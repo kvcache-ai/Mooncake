@@ -1,11 +1,6 @@
 set(MOONCAKE_STORE_TESTS_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR})
 
 # Timing arithmetic has no Store/TE dependencies and needs no hardware.
-add_executable(cache_entry_metrics_test cache_entry_metrics_test.cpp)
-target_include_directories(cache_entry_metrics_test
-                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
-target_link_libraries(cache_entry_metrics_test PRIVATE gtest gtest_main)
-add_test(NAME cache_entry_metrics_test COMMAND cache_entry_metrics_test)
 add_executable(cache_entry_metric_exporter_test
                cache_entry_metric_exporter_test.cpp)
 target_include_directories(cache_entry_metric_exporter_test

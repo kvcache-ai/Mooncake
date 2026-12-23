@@ -816,6 +816,7 @@ glog's standard flags (`--log_dir`, `--max_log_size`, `--logtostderr`, ...) cont
 | `--enable_metric_reporting` | `true` | Periodically log master metrics |
 | `--metrics_port` | `9003` | HTTP port for `/metrics` endpoints |
 | `--metrics_key_groups` | `""` | Break key count and value bytes down by key; see [Metrics Endpoints](#metrics-endpoints) |
+| `--kv_cache_metrics_sample` | `0` | Sample age since the latest write when the last valid replica is evicted. Accepts a finite rate in `0..1`; `0` disables sampling and `1` samples every eligible eviction. |
 
 ### KV Cache Event Publisher
 

@@ -27,7 +27,7 @@ class MasterMetricManager {
     // --- Singleton Access ---
     static MasterMetricManager& instance();
 
-    void observe_cache_entry_eviction(double lifetime_seconds);
+    void observe_cache_entry_eviction_age(double age_seconds);
 
     MasterMetricManager(const MasterMetricManager&) = delete;
     MasterMetricManager& operator=(const MasterMetricManager&) = delete;

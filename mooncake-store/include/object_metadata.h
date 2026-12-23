@@ -135,13 +135,6 @@ struct ObjectMetadata {
     ObjectMetadata(ObjectMetadata&&) = delete;
     ObjectMetadata& operator=(ObjectMetadata&&) = delete;
 
-    // Only fresh writes opt in. Restored entries have unknown lifetimes
-    // and must not acquire a fictitious short lifetime after master failover.
-    void StartCacheEntryMetrics(bool sampled) {
-        cache_entry_metrics_.reset();
-        if (sampled) cache_entry_metrics_.emplace();
-    }
-
     bool HasCacheStoreReplica() const {
         return HasReplica([](const Replica& replica) {
             return replica.is_completed() &&
@@ -149,24 +142,6 @@ struct ObjectMetadata {
                    !replica.has_invalid_nof_handle() &&
                    !replica.has_stale_local_disk_client();
         });
-    }
-
-    // Called on write-guard release, even when KV events are disabled. The
-    // disabled/unsampled path neither scans replicas nor reads the clock.
-    void SyncCacheEntryMetrics() const {
-        if (!cache_entry_metrics_) return;
-        cache_entry_metrics_->Sync(HasCacheStoreReplica(),
-                                   CacheEntryMetrics::Clock::now());
-    }
-
-    // A surviving replica in any tier keeps the store entry available.
-    // Call only for successful eviction, before write-guard release.
-    void RecordCacheEntryEviction() const {
-        if (!cache_entry_metrics_ || HasCacheStoreReplica()) return;
-        if (const auto lifetime =
-                cache_entry_metrics_->Evict(CacheEntryMetrics::Clock::now()))
-            MasterMetricManager::instance().observe_cache_entry_eviction(
-                *lifetime);
     }
 
     // Updated by UpsertStart (Case B) to reflect the new writer.
@@ -222,7 +197,10 @@ struct ObjectMetadata {
     const uint8_t key_group;
     const bool hard_pinned{false};  // immutable, set at creation
     bool memory_cache_total_accounted{false};
-    bool disk_cache_total_accounted{false};
+    bool disk_cache_total_accounted : 1 {false};
+    // Shares the accounting flag's byte. HA restore publishes with a
+    // synthetic put_start_time, which must not be used as a write timestamp.
+    bool restored_without_write_time : 1 {false};
     // Occupies the existing 1-byte padding slot immediately before the 16-byte
     // lease union so the tag and `inline_lease_` share one cache line with zero
     // sizeof(ObjectMetadata) growth relative to a standalone shared_ptr<Lease>.
@@ -237,9 +215,6 @@ struct ObjectMetadata {
         mutable Lease inline_lease_;
         std::shared_ptr<Lease> group_lease_;
     };
-    // One pointer per object; the fixed-size tracking state exists only for
-    // sampled entries. All access needs the key's exclusive lock.
-    mutable HeapOptional<CacheEntryMetrics> cache_entry_metrics_;
     mutable std::optional<std::chrono::system_clock::time_point>
         soft_pin_timeout GUARDED_BY(lock);  // committed object soft-pin
                                             // deadline

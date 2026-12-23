@@ -34,6 +34,7 @@ enum class DfsEvictionDecision : uint8_t {
 struct StorageEvictionHost {
     metadata::NamespaceTable* namespaces{nullptr};
     const eviction::EvictionPolicy* policy{nullptr};
+    double cache_entry_metrics_sample{0};
     std::function<DfsEvictionDecision(const metadata::ObjectView&,
                                       std::chrono::system_clock::time_point,
                                       bool fallback)>

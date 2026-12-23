@@ -54,6 +54,7 @@
 #include "kv_event/kv_event_config.h"
 #include "ha_metric_manager.h"
 #include "metadata_store.h"
+#include "eviction/cache_entry_age.h"
 #include "eviction/evictor.h"
 #include "eviction/local_disk_unit_policy.h"
 #include "eviction/offloading_reclaimer.h"
@@ -272,6 +273,8 @@ struct MasterService::MemoryEviction {
             metadata::Namespace&, const route::WriteGuard& hold,
             const eviction::Plan& plan, const eviction::Report&) override {
             ObjectMetadata& metadata = hold.metadata();
+            eviction::CacheEntryAge age(metadata,
+                                        service_.kv_cache_metrics_sample_);
             eviction::Effect effect;
             effect.detached = service_.PopReplicasWithCacheTotalAccounting(
                 metadata, [&plan](const Replica& replica) {
@@ -286,6 +289,7 @@ struct MasterService::MemoryEviction {
                                                                released_ids);
             effect.released_bytes =
                 metadata.TotalLength() * effect.detached.size();
+            age.ObserveIfEvicted();
             effect.needs_teardown = !metadata.IsValid();
             effect.outcome = effect.needs_teardown
                                  ? eviction::Outcome::kDropped
@@ -313,6 +317,8 @@ struct MasterService::MemoryEviction {
             metadata::Namespace& ns, const route::WriteGuard& hold,
             const eviction::Plan& plan, const eviction::Report&) override {
             ObjectMetadata& metadata = hold.metadata();
+            eviction::CacheEntryAge age(metadata,
+                                        service_.kv_cache_metrics_sample_);
             const std::string& key = hold.key();
             const auto in_plan = [&plan](const Replica& replica) {
                 return InPlan(plan, replica);
@@ -360,6 +366,7 @@ struct MasterService::MemoryEviction {
                 return tl::make_unexpected(persisted.error());
             }
             eviction::Effect effect;
+            age.ObserveIfEvicted();
             effect.released_bytes = metadata.TotalLength() * removed_ids.size();
             effect.outcome = remaining.empty() ? eviction::Outcome::kDropped
                                                : eviction::Outcome::kDemoted;
@@ -690,12 +697,6 @@ struct MasterService::MemoryEviction {
     eviction::Evictor evictor;
     eviction::EvictionCoordinator coordinator;
 };
-
-bool MasterService::should_sample_cache_entry() const {
-    return kv_cache_metrics_sample_ != 0 &&
-           (kv_cache_metrics_sample_ == 1 ||
-            randomBernoulli(kv_cache_metrics_sample_));
-}
 
 namespace {
 
@@ -1156,6 +1157,7 @@ StorageEvictionHost MasterService::MakeStorageEvictionHost() {
     return StorageEvictionHost{
         .namespaces = &namespaces_,
         .policy = &memory_eviction_->dfs_policy,
+        .cache_entry_metrics_sample = kv_cache_metrics_sample_,
         .decide_dfs =
             [this](const metadata::ObjectView& object,
                    std::chrono::system_clock::time_point now, bool fallback) {
@@ -3937,6 +3939,7 @@ tl::expected<void, ErrorCode> MasterService::PublishRestoredObjects(
             standby_meta.residency_affinity_id.value_or(""),
             standby_meta.kv_cache_kind.value_or(KVCacheKind::UNSPECIFIED));
         auto& metadata = accessor.Get();
+        metadata.restored_without_write_time = true;
         metadata.MutablePart(0).SetChecksum(standby_meta.object_checksum);
         metadata.session_id = standby_meta.session_id.value_or("");
         const uint8_t live_media = KvMediaMasksForMetadata(metadata).live;
@@ -5565,7 +5568,6 @@ auto MasterService::InsertMetadata(
     auto& metadata = accessor.Get();
     metadata.shared_kv_allocation_id = shared_allocation_id;
     metadata.BeginSessionTag(config.SessionId(), eligible_replica_ids);
-    metadata.StartCacheEntryMetrics(should_sample_cache_entry());
     metadata.BeginSoftPinAction(soft_pin_request,
                                 std::move(eligible_replica_ids));
     if (deadline_to_index) {
@@ -7326,6 +7328,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                     !has_bucket_dfs_replica && !restore_missing_bucket_dfs) {
                     metadata.client_id = client_id;
                     metadata.put_start_time = now;
+                    metadata.restored_without_write_time = false;
                     if (metadata.data_type == ObjectDataType::KVCACHE ||
                         allocation_config.data_type ==
                             ObjectDataType::KVCACHE) {
@@ -7333,8 +7336,6 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                     }
                     metadata.kv_cache_kind =
                         allocation_config.KVCacheKindForKey(0);
-                    metadata.StartCacheEntryMetrics(
-                        should_sample_cache_entry());
 
                     // Mark COMPLETE → PROCESSING so readers won't see stale
                     // data mid-transfer.  The key becomes unreadable until
@@ -7635,7 +7636,7 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
         return false;
     }
 
-    const bool had_target = metadata.HasReplica(target_pred);
+    eviction::CacheEntryAge age(metadata, kv_cache_metrics_sample_);
     if (ha_journal_.IsActive()) {
         auto remaining =
             BuildRemainingReplicaDescriptors(metadata, target_pred);
@@ -7674,7 +7675,7 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
         if (!persist_result) {
             return tl::make_unexpected(persist_result.error());
         }
-        if (had_target) metadata.RecordCacheEntryEviction();
+        age.ObserveIfEvicted();
         return true;
     }
 
@@ -7684,7 +7685,7 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
         EraseReplicasWithCacheTotalAccounting(accessor, target_pred);
     }
 
-    if (had_target) metadata.RecordCacheEntryEviction();
+    age.ObserveIfEvicted();
     if (!metadata.IsValid()) {
         accessor.Erase();
     }
@@ -11316,6 +11317,7 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
             continue;
         }
 
+        eviction::CacheEntryAge age(metadata, kv_cache_metrics_sample_);
         // HA strong consistency: persist BEFORE erasing NoF replicas.
         // Skip the key on persist failure.
         if (ha_journal_.IsActive()) {
@@ -11366,7 +11368,7 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
                     << ", skipping eviction";
                 continue;
             }
-            metadata.RecordCacheEntryEviction();
+            age.ObserveIfEvicted();
             total_freed_size += metadata.TotalLength() * removed_count;
             evicted_count++;
             continue;
@@ -11377,7 +11379,7 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
             continue;
         }
 
-        metadata.RecordCacheEntryEviction();
+        age.ObserveIfEvicted();
         total_freed_size += metadata.TotalLength() * erased;
         evicted_count++;
         if (!metadata.IsValid()) {
@@ -12866,7 +12868,6 @@ void MasterService::OnKvBeforeTearDown(const TenantId& tenant_id,
 
 void MasterService::OnKvWriteRelease(const TenantId& tenant_id,
                                      const route::WriteGuard& guard) {
-    if (guard.has_object()) guard.metadata().SyncCacheEntryMetrics();
     if (!kv_events_enabled_ && !kv_track_tenant_epochs_) {
         return;
     }

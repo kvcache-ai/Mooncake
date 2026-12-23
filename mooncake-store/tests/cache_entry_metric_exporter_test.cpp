@@ -32,11 +32,11 @@ TEST(CacheEntryMetricExporterTest, NoArtificialObservations) {
 TEST(CacheEntryMetricExporterTest, StoreOnlyZeroAndSubsecondSamples) {
     CacheEntryMetricExporter exporter;
     exporter.ObserveEviction(0);
-    ExpectSample(Serialize(exporter), "lifetime_seconds_count", "store", 1);
+    ExpectSample(Serialize(exporter), "eviction_age_seconds_count", "store", 1);
     exporter.ObserveEviction(0.125);
     const auto text = Serialize(exporter);
-    ExpectSample(text, "lifetime_seconds_sum", "store", 0.125);
-    ExpectSample(text, "lifetime_seconds_bucket", "store", 2,
+    ExpectSample(text, "eviction_age_seconds_sum", "store", 0.125);
+    ExpectSample(text, "eviction_age_seconds_bucket", "store", 2,
                  "le=\"5.000000\"");
     EXPECT_EQ(text.find("tier=\"memory\""), std::string::npos);
     EXPECT_EQ(text.find("tier=\"ssd\""), std::string::npos);
@@ -52,8 +52,8 @@ TEST(CacheEntryMetricExporterTest, ConcurrentObserversPreserveCounts) {
     }
     for (auto& worker : workers) worker.join();
     const auto text = Serialize(exporter);
-    ExpectSample(text, "lifetime_seconds_count", "store", 800);
-    ExpectSample(text, "lifetime_seconds_sum", "store", 800);
+    ExpectSample(text, "eviction_age_seconds_count", "store", 800);
+    ExpectSample(text, "eviction_age_seconds_sum", "store", 800);
 }
 }  // namespace
 }  // namespace mooncake

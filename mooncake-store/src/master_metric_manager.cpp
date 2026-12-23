@@ -656,9 +656,8 @@ MasterMetricManager::MasterMetricManager()
     build_info_.update(1);
 }
 
-void MasterMetricManager::observe_cache_entry_eviction(
-    double lifetime_seconds) {
-    cache_entry_metrics_.ObserveEviction(lifetime_seconds);
+void MasterMetricManager::observe_cache_entry_eviction_age(double age_seconds) {
+    cache_entry_metrics_.ObserveEviction(age_seconds);
 }
 
 // --- Metric Interface Methods ---
