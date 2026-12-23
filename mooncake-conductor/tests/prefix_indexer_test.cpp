@@ -874,7 +874,7 @@ TEST(Mutations, InvalidGroupTierAndOwnersPreserveState) {
     EXPECT_EQ(PrefixCacheTableTestPeer::Snapshot(table), before);
 }
 
-TEST(Mutations, DuplicateDeviceStoreAndRemoveAreIdempotent) {
+TEST(Mutations, VllmDeviceDuplicateStoresCountAsCopies) {
     PrefixCacheTable table;
     RegisterOrFail(table, Registration());
     const ProjectedPrefix prefix = Prefix(7);
@@ -891,11 +891,71 @@ TEST(Mutations, DuplicateDeviceStoreAndRemoveAreIdempotent) {
     EXPECT_EQ(Presence(table, prefix).device_owners,
               (std::set<EngineOwner>{DeviceOwner()}));
 
+    // Each BlockStored is one physical copy. Removing one copy must leave the
+    // owner in the index while the other copy is still cached.
+    ASSERT_EQ(table.RemoveEngine(mutation), "");
+    EXPECT_EQ(Presence(table, prefix).device_owners,
+              (std::set<EngineOwner>{DeviceOwner()}));
+
     ASSERT_EQ(table.RemoveEngine(mutation), "");
     ASSERT_EQ(table.RemoveEngine(mutation), "");
     EXPECT_TRUE(PrefixCacheTableTestPeer::Snapshot(table)
                     .contexts.at(TestContext())
                     .blocks.empty());
+}
+
+TEST(Mutations, SglangDeviceDuplicateStoreAndRemoveAreIdempotent) {
+    PrefixCacheTable table;
+    RegisterOrFail(table, Registration("instance-a", 0, PublisherKind::kSglang));
+    const ProjectedPrefix prefix = Prefix(7);
+    const auto mutation = Device({prefix});
+
+    ASSERT_EQ(table.StoreEngine(mutation), "");
+    ASSERT_EQ(table.StoreEngine(mutation), "");
+    EXPECT_EQ(Presence(table, prefix).device_owners,
+              (std::set<EngineOwner>{DeviceOwner()}));
+
+    ASSERT_EQ(table.RemoveEngine(mutation), "");
+    EXPECT_TRUE(PrefixCacheTableTestPeer::Snapshot(table)
+                    .contexts.at(TestContext())
+                    .blocks.empty());
+}
+
+// A worker can hold two physical device blocks with the same hash in one KV
+// cache group. Evicting one copy must not drop the owner while the other copy
+// is still cached, or the first-block lookup reports a false prefix miss.
+TEST(Query, VllmDeviceDuplicateHashSurvivesEvictionOfOneCopy) {
+    PrefixCacheTable table;
+    RegisterOrFail(table, Registration());
+
+    auto tokens_a = Tokens(544);  // 34 blocks of 16 tokens
+    auto tokens_b = tokens_a;
+    for (size_t i = 16; i < tokens_b.size(); ++i) {
+        tokens_b[i] = 100000 + static_cast<int32_t>(i);
+    }
+    const auto hashes_a = Hashes(tokens_a);
+    const auto hashes_b = Hashes(tokens_b);
+    ASSERT_EQ(hashes_a.size(), 34u);
+    ASSERT_EQ(hashes_b.size(), 34u);
+    ASSERT_EQ(hashes_a[0], hashes_b[0]);
+    ASSERT_NE(hashes_a[1], hashes_b[1]);
+
+    ASSERT_EQ(table.StoreEngine(Device(hashes_a)), "");
+    ASSERT_EQ(table.StoreEngine(Device(hashes_b)), "");
+    auto hit_b = [&] {
+        return table.Query(TestContext(), tokens_b)
+            .at("instance-a")
+            .rank_matches.at(0);
+    };
+    EXPECT_EQ(hit_b(), RankMatch(544, 0, 0, 0));
+
+    // vLLM emits one BlockRemoved per physical block. A's eviction removes one
+    // copy of the shared first hash; B's copy is still resident.
+    ASSERT_EQ(table.RemoveEngine(Device(hashes_a)), "");
+    EXPECT_EQ(hit_b(), RankMatch(544, 0, 0, 0));
+
+    ASSERT_EQ(table.RemoveEngine(Device(hashes_b)), "");
+    EXPECT_EQ(hit_b(), RankMatch(0, 0, 0, 0));
 }
 
 TEST(Mutations, CollidingSharedOwnersRemainIndependentlyRemovable) {

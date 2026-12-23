@@ -31,6 +31,13 @@ struct RegistrationResult {
 
 struct BlockPresence {
     std::set<EngineOwner> device_owners;
+    // vLLM device-tier copies per owner. A worker can hold more than one
+    // physical device block with the same hash in one KV cache group, and
+    // vLLM emits one BlockStored per copy and one BlockRemoved per evicted
+    // copy. The owner leaves device_owners only when its last copy is removed.
+    // This assumes incremental reporting (the vLLM default); a full-mode
+    // re-announcement of a live block is indistinguishable from a new copy.
+    std::map<EngineOwner, uint32_t> device_refs;
     std::set<EngineOwner> cpu_local_owners;
     // vLLM CPU-tier store announcements per owner. vLLM's offloading
     // connector re-announces a hash once per chunk that contains it and fans a

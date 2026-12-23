@@ -70,6 +70,16 @@ std::string ValidateEngineOwner(const EngineOwner& owner) {
     return "";
 }
 
+bool IsVllmPublisher(const ContextState& state, const EngineOwner& owner) {
+    auto instance = state.instance_publishers.find(owner.instance_id);
+    if (instance == state.instance_publishers.end()) {
+        return false;
+    }
+    auto rank = instance->second.find(owner.dp_rank);
+    return rank != instance->second.end() &&
+           rank->second == common::PublisherKind::kVllm;
+}
+
 std::string ValidateSharedOwner(const SharedObjectOwner& owner) {
     if (owner.source_stream.empty()) {
         return "shared owner source_stream is required";
@@ -678,6 +688,10 @@ std::string PrefixCacheTable::Unregister(const ContextKey& context,
         std::erase_if(presence.device_owners, [&](const EngineOwner& owner) {
             return owner.instance_id == instance_id && owner.dp_rank == dp_rank;
         });
+        std::erase_if(presence.device_refs, [&](const auto& ref) {
+            return ref.first.instance_id == instance_id &&
+                   ref.first.dp_rank == dp_rank;
+        });
         auto matches_engine = [&](const TierOwner& owner) {
             const auto* engine = std::get_if<EngineOwner>(&owner);
             return engine && engine->instance_id == instance_id &&
@@ -729,10 +743,9 @@ std::string PrefixCacheTable::StoreEngine(const EngineMutation& mutation) {
         !instance->second.contains(mutation.owner.dp_rank)) {
         return "engine owner instance/rank is not registered";
     }
+    const bool vllm_publisher = IsVllmPublisher(*state, mutation.owner);
     const bool vllm_local =
-        mutation.tier == StorageTier::kCpuLocal &&
-        state->instance_publishers.at(mutation.owner.instance_id)
-                .at(mutation.owner.dp_rank) == common::PublisherKind::kVllm;
+        mutation.tier == StorageTier::kCpuLocal && vllm_publisher;
     for (ProjectedPrefix prefix : mutation.prefixes) {
         if (vllm_local) {
             auto existing = state->blocks.find(prefix);
@@ -744,6 +757,9 @@ std::string PrefixCacheTable::StoreEngine(const EngineMutation& mutation) {
         auto& presence = state->blocks[prefix];
         if (mutation.tier == StorageTier::kDevice) {
             presence.device_owners.insert(mutation.owner);
+            if (vllm_publisher) {
+                ++presence.device_refs[mutation.owner];
+            }
         } else if (mutation.tier == StorageTier::kCpuLocal) {
             presence.cpu_local_owners.insert(mutation.owner);
             if (vllm_local) {
@@ -774,6 +790,13 @@ std::string PrefixCacheTable::RemoveEngine(const EngineMutation& mutation) {
         auto block = state->blocks.find(prefix);
         if (block != state->blocks.end()) {
             if (mutation.tier == StorageTier::kDevice) {
+                auto& refs = block->second.device_refs;
+                if (auto ref = refs.find(mutation.owner); ref != refs.end()) {
+                    if (--ref->second > 0) {
+                        continue;  // another physical copy is still cached
+                    }
+                    refs.erase(ref);
+                }
                 block->second.device_owners.erase(mutation.owner);
             } else if (mutation.tier == StorageTier::kCpuLocal) {
                 auto& refs = block->second.cpu_local_refs;
@@ -815,6 +838,7 @@ std::string PrefixCacheTable::ClearEngine(const EngineClear& clear) {
         (void)unused_prefix;
         if (!clear.tier || *clear.tier == StorageTier::kDevice) {
             presence.device_owners.erase(clear.owner);
+            presence.device_refs.erase(clear.owner);
         }
         if (!clear.tier || *clear.tier == StorageTier::kCpuLocal) {
             presence.cpu_local_owners.erase(clear.owner);
