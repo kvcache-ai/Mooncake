@@ -5593,7 +5593,7 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::Init() {
         // Initialize eviction index
         {
             MutexLocker ev(&eviction_mutex_);
-            evicting_keys_.clear();
+            evicting_objects_.clear();
             fifo_index_.clear();
             insert_seq_.store(0, std::memory_order_relaxed);
         }
@@ -6446,7 +6446,7 @@ void OffsetAllocatorStorageBackend::EvictToMakeRoom(
             DCHECK_GE(total_size_.load(std::memory_order_relaxed),
                       it->second.total_size);
             DCHECK_GE(total_keys_.load(std::memory_order_relaxed), 1);
-            evicting_keys_.insert(vkey);
+            evicting_objects_.emplace(vkey, it->second);
             out_pending.objects.emplace_back(vkey, it->second);
             total_size_.fetch_sub(it->second.total_size,
                                   std::memory_order_relaxed);
@@ -6495,7 +6495,7 @@ void OffsetAllocatorStorageBackend::RestorePreparedEviction(
             << "Failed to restore FIFO entry for evicted key: " << key;
         total_size_.fetch_add(restored_size, std::memory_order_relaxed);
         total_keys_.fetch_add(1, std::memory_order_relaxed);
-        evicting_keys_.erase(key);
+        evicting_objects_.erase(key);
     }
     pending.objects.clear();
 }
@@ -6522,7 +6522,7 @@ OffsetAllocatorStorageBackend::NotifyAndCommitPreparedEviction(
         RecordEvictionTombstones(pending);
         MutexLocker ev(&eviction_mutex_);
         for (const auto& [key, _] : pending.objects) {
-            evicting_keys_.erase(key);
+            evicting_objects_.erase(key);
         }
         pending.objects.clear();
         return {};
@@ -6556,7 +6556,7 @@ OffsetAllocatorStorageBackend::NotifyAndCommitPreparedEviction(
         RecordEvictionTombstones(approved);
         MutexLocker ev(&eviction_mutex_);
         for (const auto& [key, _] : approved.objects) {
-            evicting_keys_.erase(key);
+            evicting_objects_.erase(key);
         }
     }
     if (!protected_objects.objects.empty()) {
@@ -7405,7 +7405,7 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::ReadOffsetValues(
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
 
-    // Step 1: Build read plan by copying metadata under shard locks
+    // Step 1: Build read plans under metadata locks.
     // No locks held during actual disk I/O
     std::vector<ReadPlan> read_plans;
     read_plans.reserve(spans.size());
@@ -7414,43 +7414,58 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::ReadOffsetValues(
         const Slice& dest_slice = span.slice;
         size_t shard_idx = ShardForKey(key);
         auto& shard = shards_[shard_idx];
-        SharedMutexLocker lock(&shard.mutex, /*shared_mode=*/shared_lock);
+        auto append_read_plan =
+            [&](const ObjectEntry& entry) -> tl::expected<void, ErrorCode> {
+            if (span.offset > entry.value_size ||
+                dest_slice.size > entry.value_size - span.offset) {
+                LOG(ERROR) << "Span out of range for key: " << key
+                           << ", offset=" << span.offset
+                           << ", length=" << dest_slice.size
+                           << ", value_size=" << entry.value_size;
+                return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+            }
+            if (require_exact_size &&
+                (span.offset != 0 || dest_slice.size != entry.value_size)) {
+                LOG(ERROR) << "Size mismatch for key: " << key
+                           << ", expected: " << entry.value_size
+                           << ", got: " << dest_slice.size;
+                return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+            }
 
-        // Lookup entry in shard's map
-        auto it = shard.map.find(key);
-        if (it == shard.map.end()) {
+            // Keep the extent and file alive after releasing metadata locks.
+            read_plans.push_back(ReadPlan{key, entry.offset, entry.value_size,
+                                          span.offset, entry.allocation,
+                                          dest_slice, data_file_});
+            return {};
+        };
+
+        {
+            SharedMutexLocker lock(&shard.mutex, /*shared_mode=*/shared_lock);
+            auto it = shard.map.find(key);
+            if (it != shard.map.end()) {
+                auto planned = append_read_plan(it->second);
+                if (!planned) return planned;
+                continue;
+            }
+        }
+
+        MutexLocker ev(&eviction_mutex_);
+        auto pending = evicting_objects_.find(key);
+        if (pending != evicting_objects_.end()) {
+            auto planned = append_read_plan(pending->second);
+            if (!planned) return planned;
+            continue;
+        }
+
+        // Restoration may have completed while waiting for eviction_mutex_.
+        SharedMutexLocker lock(&shard.mutex, /*shared_mode=*/shared_lock);
+        auto restored = shard.map.find(key);
+        if (restored == shard.map.end()) {
             LOG(ERROR) << "Key not found: " << key;
             return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
         }
-
-        const auto& entry = it->second;
-
-        if (span.offset > entry.value_size ||
-            dest_slice.size > entry.value_size - span.offset) {
-            LOG(ERROR) << "Span out of range for key: " << key
-                       << ", offset=" << span.offset
-                       << ", length=" << dest_slice.size
-                       << ", value_size=" << entry.value_size;
-            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-        }
-        if (require_exact_size &&
-            (span.offset != 0 || dest_slice.size != entry.value_size)) {
-            LOG(ERROR) << "Size mismatch for key: " << key
-                       << ", expected: " << entry.value_size
-                       << ", got: " << dest_slice.size;
-            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-        }
-
-        // Copy metadata and increment refcount on allocation
-        // This keeps the physical extent alive even if key is evicted.
-        // Also pin data_file_ (shared_ptr copy) so a concurrent RemoveAll
-        // rebuild cannot close it before our phase-2 I/O completes.
-        read_plans.push_back(
-            ReadPlan{key, entry.offset, entry.value_size, span.offset,
-                     entry.allocation,  // shared_ptr copy, increments refcount
-                     dest_slice, data_file_});
-
-        // Lock released here; allocation + data_file stay alive via shared_ptr
+        auto planned = append_read_plan(restored->second);
+        if (!planned) return planned;
     }
 
     // Step 2: Perform disk I/O without holding any locks
@@ -7525,8 +7540,12 @@ tl::expected<bool, ErrorCode> OffsetAllocatorStorageBackend::IsExist(
         SharedMutexLocker lock(&shard.mutex, /*shared_mode=*/shared_lock);
         if (shard.map.find(key) != shard.map.end()) return true;
     }
+    if (test_is_exist_miss_hook_) test_is_exist_miss_hook_();
     MutexLocker ev(&eviction_mutex_);
-    return evicting_keys_.find(key) != evicting_keys_.end();
+    if (evicting_objects_.find(key) != evicting_objects_.end()) return true;
+    // The key may have been restored between the first lookup and this lock.
+    SharedMutexLocker lock(&shard.mutex, /*shared_mode=*/shared_lock);
+    return shard.map.find(key) != shard.map.end();
 }
 
 //-----------------------------------------------------------------------------

@@ -6237,27 +6237,78 @@ TEST_F(StorageBackendTest,
 
     std::vector<std::string> failed_evictions;
     std::vector<tl::expected<bool, ErrorCode>> existence_during_notification;
+    std::vector<tl::expected<void, ErrorCode>> loads_during_notification;
+    std::vector<std::string> values_during_notification;
+    std::promise<void> notification_started;
+    std::promise<void> finish_notification;
+    auto notification_ready = notification_started.get_future();
+    auto notification_gate = finish_notification.get_future().share();
     auto failing_eviction_handler = [&](const std::vector<std::string>& keys)
         -> tl::expected<void, ErrorCode> {
         failed_evictions = keys;
         for (const auto& key : keys) {
             existence_during_notification.push_back(
                 storage_backend.IsExist(key));
+            std::string value(data.size(), '\0');
+            std::unordered_map<std::string, Slice> load_batch{
+                {key, {value.data(), value.size()}}};
+            loads_during_notification.push_back(
+                storage_backend.BatchLoad(load_batch));
+            values_during_notification.push_back(std::move(value));
         }
+        notification_started.set_value();
+        notification_gate.wait();
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     };
 
+    std::atomic<bool> probe_armed{false};
+    std::promise<void> probe_started;
+    std::promise<void> finish_probe;
+    auto probe_ready = probe_started.get_future();
+    auto probe_gate = finish_probe.get_future().share();
+    storage_backend.SetIsExistMissHookForTest([&] {
+        if (!probe_armed.load(std::memory_order_acquire)) return;
+        probe_started.set_value();
+        probe_gate.wait();
+    });
+
     auto batch = MakeSingleKeyBatch("key_d", data, buffers);
-    auto failed_result = storage_backend.BatchOffload(batch, complete_handler,
-                                                      failing_eviction_handler);
+    auto failed_result_future = std::async(std::launch::async, [&] {
+        return storage_backend.BatchOffload(batch, complete_handler,
+                                            failing_eviction_handler);
+    });
+    ASSERT_EQ(notification_ready.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    probe_armed.store(true, std::memory_order_release);
+    auto restored_existence_future = std::async(
+        std::launch::async, [&] { return storage_backend.IsExist("key_a"); });
+    ASSERT_EQ(probe_ready.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+
+    finish_notification.set_value();
+    auto failed_result = failed_result_future.get();
+    finish_probe.set_value();
+    auto restored_exists = restored_existence_future.get();
+    probe_armed.store(false, std::memory_order_release);
+    storage_backend.SetIsExistMissHookForTest(nullptr);
+
     ASSERT_FALSE(failed_result.has_value());
     EXPECT_EQ(failed_result.error(), ErrorCode::INTERNAL_ERROR);
+    ASSERT_TRUE(restored_exists);
+    EXPECT_TRUE(*restored_exists) << "Restored key must remain visible";
     ASSERT_FALSE(failed_evictions.empty());
     EXPECT_EQ(failed_evictions.front(), "key_a");
     ASSERT_EQ(existence_during_notification.size(), failed_evictions.size());
     for (const auto& exists : existence_during_notification) {
         ASSERT_TRUE(exists);
         EXPECT_TRUE(*exists) << "Pending eviction must not look like data loss";
+    }
+    ASSERT_EQ(loads_during_notification.size(), failed_evictions.size());
+    ASSERT_EQ(values_during_notification.size(), failed_evictions.size());
+    for (size_t i = 0; i < loads_during_notification.size(); ++i) {
+        ASSERT_TRUE(loads_during_notification[i]);
+        EXPECT_EQ(values_during_notification[i], data)
+            << "Pending eviction must remain readable";
     }
 
     for (const auto& key : failed_evictions) {

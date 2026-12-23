@@ -1784,6 +1784,11 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
         test_failure_predicate_ = std::move(predicate);
     }
 
+    // Test-only: pause after the initial shard lookup misses.
+    void SetIsExistMissHookForTest(std::function<void()> hook) {
+        test_is_exist_miss_hook_ = std::move(hook);
+    }
+
     // Returns the number of keys skipped after fallback eviction
     // could not make enough room (fragmentation, extents pinned by
     // in-flight reads, or allocator node exhaustion).  Monotonically
@@ -2103,9 +2108,9 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
     // any shard mutex (shards_[i].mutex) when both are held.
     mutable Mutex eviction_mutex_;
 
-    // Keys removed from shard maps while their master eviction is undecided.
-    // IsExist still reports them because their records remain readable.
-    std::unordered_set<std::string> evicting_keys_;
+    // Entries removed from shard maps while their master eviction is undecided.
+    // Existence probes and reads use these entries until commit or restoration.
+    std::unordered_map<std::string, ObjectEntry> evicting_objects_;
 
     // Global FIFO index: insertion sequence number -> key.
     // begin() = oldest key, the default eviction victim.
@@ -2182,6 +2187,7 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
     // Test-only: Predicate to determine which keys should fail in BatchOffload.
     // Used for deterministic testing of partial success behavior.
     std::function<bool(const std::string& key)> test_failure_predicate_;
+    std::function<void()> test_is_exist_miss_hook_;
 
    private:
     // ---- Persistence state ----
