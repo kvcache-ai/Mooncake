@@ -1,5 +1,6 @@
 ---
 orphan: true
+no-search: true
 ---
 
 # vLLM v1 backend Disaggregated Serving with MooncakeConnector

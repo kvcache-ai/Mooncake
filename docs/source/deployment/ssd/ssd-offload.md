@@ -100,7 +100,7 @@ store.setup_dummy(
 | `--protocol` | `tcp` | Transport protocol: `tcp` or `rdma` |
 | `--global_segment_size` | `4 GB` | Memory pool size allocated for this node |
 | `--enable_offload` | `false` | **Must be set to `true` to enable SSD offload** |
-| `--start_offload_rpc_server` | `true` | Start the dedicated offload TCP RPC server on an OS-assigned ephemeral port (`batch_get_offload_object`, `batch_get_offload_object_ranges`, `release_offload_buffer`, `verify_disk_replica`, `prefetch_offload_object`). Effective only when `--enable_offload=true`; peers must be able to reach this port over TCP (leave `MC_RPC_PROTOCOL` unset or `tcp` on clients issuing SSD restore RPCs, even when `--protocol=rdma` is used for data transfers, because neither offload listener enables RDMA RPC). Keep this enabled for deployments serving DummyClient SSD reads: setting `false` routes disk reads, buffer release, and delegated prefetch onto the fixed `--port` main client RPC listener (without `verify_disk_replica` for read-side stale-replica healing), where the default `--threads=1` can stall or deadlock on both local loopback and concurrent cross-node DummyClient SSD reads |
+| `--start_offload_rpc_server` | `true` | Start the dedicated offload TCP RPC server on an OS-assigned ephemeral port (`batch_get_offload_object`, `batch_get_offload_object_ranges`, `release_offload_buffer`, `verify_disk_replica`, `prefetch_offload_object`). Effective only when `--enable_offload=true`; peers must be able to reach this port over TCP (leave `MC_RPC_PROTOCOL` unset or `tcp` on clients issuing SSD restore RPCs, even when `--protocol=rdma` is used for data transfers, because neither offload listener enables RDMA RPC). Keep this enabled for deployments serving DummyClient SSD reads: setting `false` routes disk reads, buffer release, stale-replica verification (`verify_disk_replica`), and delegated prefetch onto the fixed `--port` main client RPC listener, where the default `--threads=1` can stall or deadlock on both local loopback and concurrent cross-node DummyClient SSD reads |
 | `--enable_ssd_prefetch` | `false` | Enable best-effort SSD-to-DRAM prefetch on exist probes (callers must also pass `ExistOptions.prefetch_to_memory=true`, default `false`), demand-side get kicks (only `get_buffer`/`get`/`get_tensor` and `batch_get_into_multi_buffers`, not `batch_get_buffer`/`get_batch`, `get_into`, or `batch_get_into`), and remote delegations. For remote SSD replicas, both the requesting Real Client and the SSD holder must enable prefetch (see [SSD Prefetch](../../design/store/ssd-prefetch.md)) |
 | `--ssd_prefetch_cooldown_sec` | `5` | Memory-pressure backoff window in seconds for SSD prefetch (`0` disables). Demand-side get kicks bypass the requester's cooldown, though a remote holder still honors its own cooldown |
 | `--ssd_prefetch_dedup_ttl_sec` | `30` | Per-key prefetch trigger deduplication TTL in seconds (`0` disables) |
@@ -163,7 +163,7 @@ Requirements and fallback: the master needs `--enable_offload=true` and `--offlo
 | `--offload_force_evict` | master | `false` | See the table above. Not recommended with this mode (see the caveats) |
 | `MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS` | real clients | `10` | How often a store picks up its copies. Eviction hands work out in bursts, so a short interval (e.g. `1`) keeps the copies in flight, and the memory they pin, small |
 
-How the master keeps track: each store's offload queue on the master (`LocalSsdManager`) keeps every copy eviction queued to the store, with its token, from the moment it is queued until the store reports it (landed or failed), it expires, or the store's disk goes. That is where a store's room, its last report and the bytes it has in flight are read from; the eviction thread's pacing (the backoff, and waking up when a copy ends) is the eviction coordinator's. When an object goes while a store is copying it, its memory is detached from the object and held by that copy until it ends, so a later put does not reuse it. A managed weight member's move to cold storage is tracked the same way, but takes no eviction room.
+How the master keeps track: each store's offload queue on the master (`LocalSsdTaskDispatcher`) keeps every copy eviction queued to the store, with its token, from the moment it is queued until the store reports it (landed or failed), it expires, or the store's disk goes. That is where a store's room, its last report and the bytes it has in flight are read from; the eviction thread's pacing (the backoff, and waking up when a copy ends) is the eviction coordinator's. When an object goes while a store is copying it, its memory is detached from the object and held by that copy until it ends, so a later put does not reuse it. A managed weight member's move to cold storage is tracked the same way, but takes no eviction room.
 
 Example:
 
@@ -230,13 +230,16 @@ Caveats:
 | `MOONCAKE_OFFLOAD_SCANMETA_ITERATOR_KEYS_LIMIT` | `20000` | Max keys processed per iteration when scanning existing SSD metadata on startup |
 | `MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES` | `2199023255552` (2 TB) | Maximum disk usage |
 | `MOONCAKE_OFFLOAD_TOTAL_KEYS_LIMIT` | `10000000` | Maximum number of objects on disk |
-| `MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS` | `10` | Interval for offload heartbeat to master (seconds) |
+| `MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS` | `10` | Regular interval for offload maintenance and idle heartbeat polling (seconds) |
+| `MOONCAKE_OFFLOAD_BUSY_POLL_INTERVAL_MS` | `100` | Fast offload-only re-poll interval after productive work. Must be greater than `0`; invalid values use the default |
 | `MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_INTERVAL_SECONDS` | `1` | Interval in seconds for reclaiming expired offload buffers |
 | `MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_TTL_MS` | `5000` | Lease time for buffers returned by `batch_get_offload_object` before GC reclaims them |
 | `MOONCAKE_OFFLOAD_USE_URING` | `false` | Enable io_uring for async file I/O. If the process cannot create an io_uring (for example, a container seccomp profile blocks `io_uring_setup`), FileStorage logs an error and uses POSIX file I/O |
 | `MOONCAKE_OFFLOAD_ENABLE_DISK_WATERMARK_EVICTION` | `true` | Enable proactive local-disk eviction from the FileStorage heartbeat |
 | `MOONCAKE_OFFLOAD_DISK_EVICTION_HIGH_WATERMARK_RATIO` | `0.90` | Trigger proactive disk eviction when backend usage exceeds this ratio of its quota |
 | `MOONCAKE_OFFLOAD_DISK_EVICTION_LOW_WATERMARK_RATIO` | `0.80` | Target backend usage ratio for proactive disk eviction |
+
+A heartbeat that stored offload work re-polls immediately, then uses the busy interval for one regular heartbeat interval after the last productive tick. A heartbeat that only deferred new work is not productive: during a busy burst the next busy poll flushes the carried tail, while an idle client keeps the regular interval. Successful managed-weight `OffloadStream` writes count as stored work. A failed heartbeat ends the busy window and returns to the regular maintenance deadline. Idle clients return to the regular interval. Promotion and disk-watermark maintenance run only on regular ticks, and shutdown or disk-fence notifications still wake the heartbeat immediately.
 
 The io_uring capability probe runs when each `FileStorage` is constructed; a
 failed probe is not cached across instances. Falling back to POSIX also allows
@@ -254,7 +257,8 @@ The staging buffer is registered with the NIC so that remote readers can fetch S
 - The mapping is rounded up to whole pages, so make `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES` a multiple of the page size. The default (1.25 GiB) is a multiple of 2 MB pages but not of 512 MB or 1 GB pages: with 1 GB pages it maps 2 GiB. Startup logs a warning with the mapped, usable and wasted bytes when the size is not a multiple.
 - With the mmap arena enabled (`MC_MMAP_ARENA_POOL_SIZE`), the staging buffer is taken from the arena's HugeTLB pool when it fits, and is then released only when the process exits; otherwise it is mapped directly.
 - If the pages are not available, client setup fails with an error naming the page size and count; the staging buffer does not fall back to base pages.
-- Without `MC_STORE_USE_HUGEPAGE`, or with a protocol that allocates the staging buffer itself (`ascend`, `ubshmem`, `sunrise_link`), the switch is ignored with a warning. `MC_STORE_USE_HUGEPAGE` alone does not change the staging buffer.
+- Without `MC_STORE_USE_HUGEPAGE`, or with a protocol that must allocate the staging buffer itself (`ubshmem`, `sunrise_link`, or `ascend` with FabricMem enabled), the switch is ignored with a warning. `MC_STORE_USE_HUGEPAGE` alone does not change the staging buffer.
+- On Ascend (non-FabricMem, without HugeTLB), enabling `O_DIRECT` SSD offload (`MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE=aligned` or `MOONCAKE_OFFLOAD_USE_URING=true`) automatically backs the Store host segment and SSD staging buffer with OS-pinnable private `mmap` + THP mappings instead of `aclrtMallocHost`, avoiding `EFAULT` on `O_DIRECT` reads/writes while preserving zero-copy writes.
 
 ### Read chunking
 
@@ -284,6 +288,7 @@ Applies when `MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR=bucket_storage_backend
 | `MOONCAKE_OFFLOAD_BUCKET_SIZE_LIMIT_BYTES` | `268435456` (256 MB) | Max size per bucket |
 | `MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT` | `500` | Max keys per bucket |
 | `MOONCAKE_OFFLOAD_FLUSH_PARTIAL_BUCKETS` | `false` | Flush trailing partial buckets in the same offload cycle instead of retaining them across heartbeats |
+| `MOONCAKE_OFFLOAD_WRITE_WORKERS` | `1` | Number of concurrent bucket offload workers (1–16). Values above 1 require local bucket storage with DFS disabled. For GPU-sourced buckets, estimate in-flight pinned host memory as one bucket payload per active worker (about 4 GiB when 16 workers each stage a full bucket at the default size). |
 | `MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE` | `0` | Write mode: `0`/`false` keeps buffered writes; `packed` enables packed O_DIRECT/io_uring writes (`true`/`1` are aliases). Packed writes require a build with io_uring support and `MOONCAKE_OFFLOAD_USE_URING=true`; otherwise writes remain buffered. `aligned` enables aligned O_DIRECT writes, which do not need io_uring (see below). Unknown values fail backend initialization. `.meta` writes stay buffered with their exact protobuf length. |
 | `MOONCAKE_OFFLOAD_BUCKET_COPY_THREADS` | `1` | Threads used only by `packed` direct writes, clamped to 1–8; invalid values use 1. Buckets smaller than 16 MiB always use one thread. |
 | `MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE` | `0` | Eviction threshold in bytes, applied **per disk** when `MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE_LIST` is empty. When set to `0` and an eviction policy (`lru` or `fifo`) is active, each disk defaults to **90% of its physical disk capacity**; with `MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY=none`, no 90% default quota is synthesized. |
@@ -310,6 +315,22 @@ rate using the same replay and settings, changing only the eviction policy.
 Per-drive host-write counters can reveal uneven writes and help assess each
 SSD's endurance budget; this client counter does not measure physical NAND
 writes or device-internal garbage collection.
+
+To enable four workers with buffered writes, set these variables before
+starting the offload owner.
+
+```bash
+export MOONCAKE_OFFLOAD_WRITE_WORKERS=4
+export MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE=0
+```
+
+Buffered and aligned writes support multiple workers with or without io_uring.
+Packed writes also support multiple workers when io_uring is enabled.
+
+Capacity checks include all in-flight write reservations on the selected disk,
+even with one worker. With eviction disabled (`none`), node-wide limits and
+per-disk quotas both apply. Capacity-blocked buckets may be retried once after
+the in-flight writes finish.
 
 For `packed` direct bucket writes, each writing thread retains a 4096-byte-aligned buffer
 that grows to fit its largest bucket and is released when the thread exits.
@@ -422,6 +443,13 @@ export MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE_LIST=$((200 * 1024 * 1024 * 1024))
 - **Writes are spread round-robin** across the disks that can admit the incoming
   bucket, so all drives stay in use. Selection is not free-space-greedy: that
   collapses onto a single disk once the drives equalize.
+- **Reads run in parallel across active disks.** When more than one root is
+  configured, `BucketStorageBackend::Init()` creates a dedicated read I/O pool
+  of `min(max(4, 2 * disk_count), 16)` persistent threads, separate from
+  `MOONCAKE_OFFLOAD_WRITE_WORKERS`. Batches touching multiple disks group
+  bucket reads by disk and open at most one bucket file per disk at a time.
+  Single-root deployments allocate zero read-pool threads, and batches hitting
+  only one disk run inline on the caller thread.
 - **Adding disks to a node that already has data is a gradual rebalance, not an
   instant one.** Round-robin only steers *new* writes; it does not move
   existing buckets. The original disk keeps serving its existing buckets and
@@ -656,6 +684,53 @@ mooncake_client \
 - Each machine requires its own real client process with externally reachable `--host` and `--port`; see {ref}`Two-node example <ssd-offload-two-node-example>` above.
 
 ---
+
+## Benchmarking local storage backends
+
+Run the standalone benchmark from the build directory. For example, to measure
+concurrent Bucket reads across two disks on Linux, use
+
+```bash
+./mooncake-store/benchmarks/storage_backend_bench \
+    --backend=bucket --test=concurrent_load --num_threads=4 \
+    --storage_path=/mnt/nvme0,/mnt/nvme1 --cache_mode=fadvise_dontneed
+```
+
+Each test creates a private `mooncake-bench-*` directory under each root and
+prints its path. Only these directories are cleaned up. Use `--skip_cleanup`
+to keep them for inspection. Only Bucket accepts multiple roots.
+
+- `buffered` is the default and may measure page cache performance.
+- `fadvise_dontneed` flushes benchmark files and requests page eviction before
+  the read workload. Eviction is advisory and warmup can repopulate the cache.
+- `drop_cache_external` requests a **system-wide** Linux cache drop and requires
+  permission to write to `/proc/sys/vm/drop_caches`.
+- `direct` requires a build with io_uring and a runtime that permits it. Bucket
+  uses aligned direct data writes by default. To select packed writes, set
+  `MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE=packed`. Packed writes require
+  `--use_uring=true` (off by default) or `--cache_mode=direct`. FilePerKey
+  writes are buffered, so use a read workload such as `--test=load` with
+  direct mode.
+
+For OffsetAllocator, `--test=restart` enables relaxed persistence so the
+backend checkpoints its index on clean shutdown. Other tests keep the default
+persistence setting.
+
+In `mixed_rw`, OffsetAllocator defaults to one writer because it requires
+serialized writes. Use `--write_threads=0` for a read-only run. The other
+backends default to two writers. Readers and writers use separate keys.
+For `churn`, choose a `--fill_ratio` in (0, 1] large enough to store one value.
+When random sampling selects a key more than once in a batch, throughput counts
+the bytes submitted for that key once. Neither workload verifies value contents.
+Use `load`, `concurrent_load` or `offload` for sampled readback verification.
+With `--verify_rate=N`, sampling starts at the first measured operation and
+continues every N operations.
+
+The benchmark exits with a nonzero status on I/O errors, including cache
+preparation failures and refused aligned direct writes. Normal Store offload
+retains its buffered fallback.
+Discard results from failed runs. Failed operations do not contribute latency
+samples.
 
 ## Troubleshooting
 

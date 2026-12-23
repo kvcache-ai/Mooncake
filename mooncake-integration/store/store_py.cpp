@@ -13,10 +13,12 @@
 #include <array>
 #include <bit>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <unordered_set>
 
@@ -28,6 +30,7 @@
 #include "types.h"
 #include "kv_cache_kind.h"
 #include "replica.h"
+#include "uds_transport.h"
 #include "memory_alloc.h"
 #include "ssd_register_client.h"
 #include "device/accelerator_registry.h"
@@ -41,11 +44,71 @@
 #include "python_buffer.h"
 #include "store_py_internal.h"
 #include "store/store_key_py.h"
+#ifdef MOONCAKE_STORE_COMPRESSION
+#include "compression/block_codec.h"
+#endif
 
 namespace py = nanobind;
 
 namespace mooncake {
 namespace {
+#ifdef MOONCAKE_STORE_COMPRESSION
+compression::Backend compression_backend(const std::string &name) {
+    if (name == "cpu") return compression::Backend::Cpu;
+    if (name == "qat") return compression::Backend::Qat;
+    throw std::invalid_argument("KV backend must be 'cpu' or 'qat'");
+}
+
+std::string compressed_storage_key(const std::string &key) {
+    if (key.empty()) throw std::invalid_argument("KV key must be nonempty");
+    return "__mc_codec__/deflate-raw-v1/" + key;
+}
+
+std::string compression_result(compression::Result result,
+                               std::optional<size_t> index = std::nullopt) {
+    if (result) return std::move(*result);
+    const std::string prefix =
+        index ? "get_compressed_batch: item[" + std::to_string(*index) + "]: "
+              : "";
+    switch (result.error()) {
+        case ErrorCode::CHECKSUM_MISMATCH:
+            throw std::invalid_argument(prefix +
+                                        "compressed object checksum mismatch");
+        case ErrorCode::BUFFER_OVERFLOW:
+            throw std::length_error(prefix + "compressed object exceeds limit");
+        case ErrorCode::INVALID_PARAMS:
+            throw std::invalid_argument(
+                prefix + "invalid compressed record or codec parameters");
+        case ErrorCode::NOT_SUPPORTED:
+            throw std::runtime_error(prefix + "Mooncake built without QAT");
+        case ErrorCode::NO_AVAILABLE_HANDLE:
+            throw std::bad_alloc();
+        default:
+            throw std::runtime_error(prefix + "compression backend failed");
+    }
+}
+
+py::object decode_compressed(const std::shared_ptr<BufferHandle> &handle,
+                             compression::Backend backend, size_t max_output,
+                             std::optional<size_t> index = std::nullopt) {
+    if (!handle) return py::none();
+    std::string decoded;
+    {
+        py::gil_scoped_release release;
+        if (device::GetAcceleratorRegistry()
+                .RuntimeAccelerators()
+                .FindDeviceForPointer(handle->ptr()))
+            throw std::invalid_argument(
+                "get_compressed requires a host buffer");
+        decoded = compression_result(
+            compression::Decode(
+                {static_cast<const char *>(handle->ptr()), handle->size()},
+                backend, max_output),
+            index);
+    }
+    return py::bytes(decoded.data(), decoded.size());
+}
+#endif
 
 // A serialized tensor object is laid out as [metadata][payload].  The raw
 // *_tensor_from APIs accept host, pinned-host, and device addresses.  Reading
@@ -303,6 +366,32 @@ py::tuple serialize_tensor_metadata(py::object tensor) {
 
 size_t tensor_metadata_size() { return sizeof(TensorMetadata); }
 
+py::dict tensor_metadata_spec(py::bytes prefix, size_t object_size) {
+    const std::string bytes(prefix.c_str(), prefix.size());
+    if (bytes.size() < sizeof(TensorMetadata)) {
+        throw py::value_error("tensor metadata prefix is too short");
+    }
+    auto parsed = ParseTensorMetadata(bytes.data(), object_size);
+    if (!parsed) {
+        throw py::value_error("invalid tensor metadata");
+    }
+    const auto &metadata = parsed->metadata;
+    auto dtype = tensor_dtype_to_torch_dtype(
+        static_cast<TensorDtype>(metadata.header.dtype));
+    auto element_size = TensorDtypeElementSize(metadata.header.dtype);
+    if (dtype.is_none() || !element_size) {
+        throw py::value_error("unsupported tensor metadata dtype");
+    }
+    py::dict spec;
+    spec["encoding"] = "torch_tensor";
+    spec["dtype"] = py::str(dtype);
+    spec["shape"] =
+        TensorShapeToVector(metadata.layout.local_shape, metadata.header.ndim);
+    spec["element_size"] = *element_size;
+    spec["metadata_bytes"] = parsed->data_offset;
+    return spec;
+}
+
 bool tensor_destination_matches_metadata(const PyTensorInfo &target,
                                          const ParsedTensorMetadata &stored,
                                          const std::string &key,
@@ -390,6 +479,24 @@ inline std::span<const char> contiguous_buffer_span(const Py_buffer &info) {
     }
     return {static_cast<const char *>(info.buf), static_cast<size_t>(info.len)};
 }
+#ifdef MOONCAKE_STORE_COMPRESSION
+std::string encode_compressed(py::handle value, compression::Backend backend) {
+    PythonBuffer buffer(value);
+    const auto bytes = contiguous_buffer_span(buffer.view());
+    if (device::GetAcceleratorRegistry()
+            .RuntimeAccelerators()
+            .FindDeviceForPointer(bytes.data()))
+        throw std::invalid_argument("put_compressed requires a host buffer");
+    std::string_view input(bytes.data(), bytes.size());
+    std::string snapshot;
+    if (!PyBytes_CheckExact(value.ptr())) {
+        snapshot.assign(input);
+        input = snapshot;
+    }
+    py::gil_scoped_release release;
+    return compression_result(compression::Encode(input, backend));
+}
+#endif
 
 void append_tensor_write_buffers(const PyTensorInfo &info,
                                  std::vector<void *> &buffers,
@@ -453,6 +560,32 @@ struct KeyTemplates {
     }
 };
 
+enum class NativeInt64Kind { kNone, kSigned, kUnsigned };
+
+NativeInt64Kind parse_native_int64_format(const char *format) {
+    if (format == nullptr) return NativeInt64Kind::kNone;
+    if (*format == '@' || *format == '=') {
+        ++format;
+    } else if (*format == '<') {
+        if (std::endian::native != std::endian::little) {
+            return NativeInt64Kind::kNone;
+        }
+        ++format;
+    } else if (*format == '>' || *format == '!') {
+        if (std::endian::native != std::endian::big) {
+            return NativeInt64Kind::kNone;
+        }
+        ++format;
+    }
+    if (std::strcmp(format, "q") == 0 || std::strcmp(format, "l") == 0) {
+        return NativeInt64Kind::kSigned;
+    }
+    if (std::strcmp(format, "Q") == 0 || std::strcmp(format, "L") == 0) {
+        return NativeInt64Kind::kUnsigned;
+    }
+    return NativeInt64Kind::kNone;
+}
+
 // One lookup's arguments, copied under the GIL so the keys can be built after
 // it is released.
 struct KeyLookup {
@@ -465,12 +598,7 @@ struct KeyLookup {
     size_t num_keys = 0;
 
     static bool IsInt64Format(const char *format) {
-        if (format == nullptr) return false;
-        if (*format == '@' || *format == '=' ||
-            (*format == '<' && std::endian::native == std::endian::little)) {
-            ++format;
-        }
-        return std::strcmp(format, "q") == 0 || std::strcmp(format, "l") == 0;
+        return parse_native_int64_format(format) == NativeInt64Kind::kSigned;
     }
 
     // A 1-D int64 buffer (e.g. a numpy array) or any sequence of ints.
@@ -657,6 +785,29 @@ class MooncakeStorePyWrapper {
     bool use_dummy_client_{false};
 
     MooncakeStorePyWrapper() = default;
+
+#ifdef MOONCAKE_STORE_COMPRESSION
+    std::mutex kv_lifecycle_mutex_;
+    size_t active_kv_operations_{};
+
+    struct KvOperation {
+        explicit KvOperation(MooncakeStorePyWrapper &owner) : owner_(owner) {
+            std::lock_guard lock(owner.kv_lifecycle_mutex_);
+            if (!owner.is_client_initialized())
+                throw std::runtime_error("Store not initialized");
+            client = owner.store_;
+            ++owner.active_kv_operations_;
+        }
+        KvOperation(const KvOperation &) = delete;
+        ~KvOperation() {
+            std::lock_guard lock(owner_.kv_lifecycle_mutex_);
+            --owner_.active_kv_operations_;
+        }
+
+        MooncakeStorePyWrapper &owner_;
+        std::shared_ptr<PyClient> client;
+    };
+#endif
 
     // Helper to initialize real client and register it
     std::shared_ptr<RealClient> init_real_client() {
@@ -2469,6 +2620,333 @@ class MooncakeDistributedNoFRegisterPyWrapper {
 
 namespace {
 
+std::string py_repr_str(std::string_view value) {
+    return py::cast<std::string>(py::repr(py::str(value.data(), value.size())));
+}
+
+std::string format_piece_target_repr(const PieceTarget &t) {
+    return "PieceTarget(offset=" + std::to_string(t.offset) +
+           ", total_size=" + std::to_string(t.total_size) +
+           ", write_id=" + py_repr_str(t.write_id) + ")";
+}
+
+// Returns the uint64 value if `obj` is an integer-like scalar (excluding bool),
+// std::nullopt if `obj` is not integer-like, or raises ValueError if out of
+// [0, 2^64 - 1].
+std::optional<uint64_t> try_parse_u64_scalar(py::handle obj,
+                                             const char *field_name) {
+    if (PyBool_Check(obj.ptr())) {
+        return std::nullopt;
+    }
+    PyObject *idx = PyNumber_Index(obj.ptr());
+    if (idx == nullptr) {
+        if (PyErr_ExceptionMatches(PyExc_TypeError)) {
+            PyErr_Clear();
+            return std::nullopt;
+        }
+        throw py::python_error();
+    }
+    py::object index_obj = py::steal<py::object>(idx);
+    static_assert(sizeof(unsigned long long) == sizeof(uint64_t));
+    const unsigned long long val = PyLong_AsUnsignedLongLong(index_obj.ptr());
+    if (val == static_cast<unsigned long long>(-1) && PyErr_Occurred()) {
+        if (PyErr_ExceptionMatches(PyExc_OverflowError)) {
+            PyErr_Clear();
+            throw py::value_error(
+                (std::string(field_name) + " must be in range [0, 2^64 - 1]")
+                    .c_str());
+        }
+        throw py::python_error();
+    }
+    return static_cast<uint64_t>(val);
+}
+
+uint64_t parse_u64_scalar(py::handle obj, const char *field_name) {
+    if (const auto val = try_parse_u64_scalar(obj, field_name)) {
+        return *val;
+    }
+    throw py::type_error(
+        (std::string(field_name) + " must be an integer").c_str());
+}
+
+std::vector<uint64_t> parse_u64_column(py::handle obj, const char *field_name) {
+    if (PyBytes_Check(obj.ptr()) || PyByteArray_Check(obj.ptr()) ||
+        PyUnicode_Check(obj.ptr())) {
+        throw py::type_error(
+            (std::string(field_name) +
+             " must be a 1D uint64/int64 buffer or sequence of integers, "
+             "not bytes or str")
+                .c_str());
+    }
+    if (PyObject_CheckBuffer(obj.ptr())) {
+        const PythonBuffer buf(obj);
+        const Py_buffer &info = buf.view();
+        if (info.ndim != 1) {
+            throw py::value_error(
+                (std::string(field_name) + " buffer must be 1-dimensional")
+                    .c_str());
+        }
+        const auto span = contiguous_buffer_span(info);
+        const auto kind = parse_native_int64_format(info.format);
+        if (kind == NativeInt64Kind::kNone ||
+            info.itemsize != sizeof(uint64_t)) {
+            throw py::value_error(
+                (std::string(field_name) +
+                 " buffer must have native uint64 or int64 dtype")
+                    .c_str());
+        }
+        if (span.size() % sizeof(uint64_t) != 0 ||
+            (info.shape != nullptr &&
+             (info.shape[0] < 0 || static_cast<size_t>(info.shape[0]) !=
+                                       span.size() / sizeof(uint64_t)))) {
+            throw py::value_error(
+                (std::string(field_name) +
+                 " buffer byte length must match uint64/int64 element count")
+                    .c_str());
+        }
+        const size_t count = span.size() / sizeof(uint64_t);
+        std::vector<uint64_t> values(count);
+        if (count == 0) {
+            return values;
+        }
+        if (kind == NativeInt64Kind::kSigned) {
+            for (size_t i = 0; i < count; ++i) {
+                int64_t v = 0;
+                std::memcpy(&v, span.data() + i * sizeof(int64_t),
+                            sizeof(int64_t));
+                if (v < 0) {
+                    throw py::value_error((std::string(field_name) +
+                                           " values must be non-negative")
+                                              .c_str());
+                }
+                values[i] = static_cast<uint64_t>(v);
+            }
+        } else {
+            std::memcpy(values.data(), span.data(), count * sizeof(uint64_t));
+        }
+        return values;
+    }
+
+    // Fast path for list/tuple; fallback accepts non-Sequence indexables such
+    // as torch.Tensor while excluding dicts and Mapping subclasses.
+    if (PyList_Check(obj.ptr()) || PyTuple_Check(obj.ptr()) ||
+        (!PyDict_Check(obj.ptr()) && PySequence_Check(obj.ptr()) &&
+         py::hasattr(obj, "__len__") &&
+         !py::isinstance(
+             obj, py::module_::import_("collections.abc").attr("Mapping")))) {
+        const Py_ssize_t len = PyObject_Length(obj.ptr());
+        if (len < 0) {
+            throw py::python_error();
+        }
+        std::vector<uint64_t> values;
+        values.reserve(static_cast<size_t>(len));
+        for (py::handle item : obj) {
+            values.push_back(parse_u64_scalar(item, field_name));
+        }
+        return values;
+    }
+
+    throw py::type_error(
+        (std::string(field_name) +
+         " must be a 1D uint64/int64 buffer or sequence of integers")
+            .c_str());
+}
+
+SliceBuffer make_slice_buffer(std::span<const uint64_t> ptrs,
+                              uint64_t scalar_size) {
+    SliceBuffer buffer;
+    buffer.slices.reserve(ptrs.size());
+    for (const uint64_t p : ptrs) {
+        buffer.slices.push_back(
+            Slice{reinterpret_cast<void *>(p), scalar_size});
+    }
+    return buffer;
+}
+
+SliceBuffer make_slice_buffer(std::span<const uint64_t> ptrs,
+                              std::span<const uint64_t> sizes) {
+    if (ptrs.size() != sizes.size()) {
+        throw py::value_error(("ptrs and sizes must have the same length (" +
+                               std::to_string(ptrs.size()) +
+                               " != " + std::to_string(sizes.size()) + ")")
+                                  .c_str());
+    }
+    SliceBuffer buffer;
+    buffer.slices.reserve(ptrs.size());
+    for (size_t i = 0; i < ptrs.size(); ++i) {
+        buffer.slices.push_back(
+            Slice{reinterpret_cast<void *>(ptrs[i]), sizes[i]});
+    }
+    return buffer;
+}
+
+SliceBuffer normalize_piece_put_slices(py::handle ptrs, py::handle sizes,
+                                       py::handle ptr, py::handle size) {
+    static_assert(sizeof(uintptr_t) == sizeof(uint64_t) &&
+                  sizeof(size_t) == sizeof(uint64_t));
+    // Keyword broadcast form: PutItem(key, ptrs, *, size=..., target=...).
+    if (ptr.is_none() && !size.is_none() && !ptrs.is_none() &&
+        sizes.is_none()) {
+        return make_slice_buffer(parse_u64_column(ptrs, "ptrs"),
+                                 parse_u64_scalar(size, "size"));
+    }
+
+    if (!ptr.is_none() || !size.is_none()) {
+        if (!ptrs.is_none() || !sizes.is_none()) {
+            throw py::type_error("cannot mix ptr/size with ptrs/sizes");
+        }
+        if (ptr.is_none() || size.is_none()) {
+            throw py::type_error("both ptr and size must be provided");
+        }
+        return SliceBuffer{
+            {Slice{reinterpret_cast<void *>(parse_u64_scalar(ptr, "ptr")),
+                   parse_u64_scalar(size, "size")}}};
+    }
+
+    if (ptrs.is_none() || sizes.is_none()) {
+        throw py::type_error(
+            "ptrs and sizes (or ptr and size) must be provided");
+    }
+
+    if (const auto scalar_ptr = try_parse_u64_scalar(ptrs, "ptr")) {
+        const auto scalar_size = try_parse_u64_scalar(sizes, "size");
+        if (!scalar_size) {
+            throw py::type_error(
+                "scalar ptr requires a scalar size (got non-integer sizes)");
+        }
+        return SliceBuffer{
+            {Slice{reinterpret_cast<void *>(*scalar_ptr), *scalar_size}}};
+    }
+
+    const auto ptr_list = parse_u64_column(ptrs, "ptrs");
+    if (const auto scalar_size = try_parse_u64_scalar(sizes, "sizes")) {
+        return make_slice_buffer(ptr_list, *scalar_size);
+    }
+    return make_slice_buffer(ptr_list, parse_u64_column(sizes, "sizes"));
+}
+
+void bind_piece_put_store_api(py::module_ &m,
+                              py::class_<MooncakeStorePyWrapper> &store_cls) {
+    py::class_<PieceTarget>(
+        m, "PieceTarget",
+        "Contiguous multi-producer PiecePut target. Producers write disjoint "
+        "[offset, offset + size) pieces sharing write_id into a "
+        "total_size-byte object.")
+        .def(py::new_([](uint64_t offset, uint64_t total_size,
+                         std::string write_id) {
+                 return PieceTarget{offset, total_size, std::move(write_id)};
+             }),
+             py::arg("offset"), py::arg("total_size"), py::arg("write_id"))
+        .def_rw("offset", &PieceTarget::offset)
+        .def_rw("total_size", &PieceTarget::total_size)
+        .def_rw("write_id", &PieceTarget::write_id)
+        .def("__eq__", std::equal_to<PieceTarget>{}, py::is_operator())
+        .def("__repr__", &format_piece_target_repr);
+
+    py::class_<Client::PutItem>(
+        m, "PutItem",
+        "Piece write descriptor referencing registered memory buffer(s) and a "
+        "PieceTarget.\n\n"
+        "Callers must keep backing buffers alive until ``batch_piece_put`` "
+        "returns.\n\n"
+        "Constructor forms:\n"
+        "  - PutItem(key, ptr, size, *, target=PieceTarget(...))\n"
+        "  - PutItem(key, *, ptr=..., size=..., target=PieceTarget(...))\n"
+        "  - PutItem(key, ptrs, sizes, *, target=PieceTarget(...))\n"
+        "  - PutItem(key, ptrs, size, *, target=PieceTarget(...))  "
+        "(broadcast scalar size)\n"
+        "  - PutItem(key, ptrs, *, size=..., target=PieceTarget(...))  "
+        "(keyword broadcast scalar size)\n\n"
+        "``ptrs`` and ``sizes`` accept 1D C-contiguous native-endian "
+        "uint64/int64 buffers or non-mapping integer sequences.\n\n"
+        "Properties:\n"
+        "  - key (str, rw), target (PieceTarget, rw)\n"
+        "  - num_slices (int, ro), total_bytes (int, ro), "
+        "ptrs (list[int], ro), sizes (list[int], ro)\n\n"
+        "Validation contract: construction validates Python types, 1D "
+        "contiguous uint64/int64 shapes, matching ptrs/sizes lengths, and "
+        "[0, 2^64 - 1] bounds (raising TypeError/ValueError). Semantic checks "
+        "(non-empty key/slices, non-null pointers, non-zero sizes, int64 total "
+        "length, and PieceTarget bounds) run per item in ``batch_piece_put`` "
+        "so invalid items fail without aborting peer items.")
+        .def(py::new_([](std::string key, py::handle ptrs, py::handle sizes,
+                         py::handle ptr, py::handle size, PieceTarget target) {
+                 return Client::PutItem{
+                     .key = std::move(key),
+                     .buffer =
+                         normalize_piece_put_slices(ptrs, sizes, ptr, size),
+                     .target = std::move(target),
+                 };
+             }),
+             py::arg("key"), py::arg("ptrs").none() = py::none(),
+             py::arg("sizes").none() = py::none(), py::kw_only(),
+             py::arg("ptr").none() = py::none(),
+             py::arg("size").none() = py::none(), py::arg("target"))
+        .def_rw("key", &Client::PutItem::key)
+        .def_rw("target", &Client::PutItem::target)
+        .def_prop_ro(
+            "num_slices",
+            [](const Client::PutItem &self) { return self.buffer.size(); })
+        .def_prop_ro("total_bytes",
+                     [](const Client::PutItem &self) {
+                         return self.buffer.TotalBytes();
+                     })
+        .def_prop_ro("ptrs",
+                     [](const Client::PutItem &self) {
+                         std::vector<uintptr_t> ptrs;
+                         ptrs.reserve(self.buffer.size());
+                         for (const auto &s : self.buffer.slices) {
+                             ptrs.push_back(reinterpret_cast<uintptr_t>(s.ptr));
+                         }
+                         return ptrs;
+                     })
+        .def_prop_ro("sizes",
+                     [](const Client::PutItem &self) {
+                         std::vector<size_t> sizes;
+                         sizes.reserve(self.buffer.size());
+                         for (const auto &s : self.buffer.slices) {
+                             sizes.push_back(s.size);
+                         }
+                         return sizes;
+                     })
+        .def("__repr__", [](const Client::PutItem &self) {
+            return "PutItem(key=" + py_repr_str(self.key) +
+                   ", num_slices=" + std::to_string(self.buffer.size()) +
+                   ", total_bytes=" + std::to_string(self.buffer.TotalBytes()) +
+                   ", target=" + format_piece_target_repr(self.target) + ")";
+        });
+
+    store_cls.def(
+        "batch_piece_put",
+        [](MooncakeStorePyWrapper &self,
+           const std::vector<Client::PutItem> &items,
+           const ReplicateConfig &config) {
+            if (items.empty()) {
+                return std::vector<int>{};
+            }
+            if (!self.is_client_initialized()) {
+                LOG(ERROR) << "Client is not initialized";
+                return std::vector<int>(items.size(),
+                                        to_py_ret(ErrorCode::INVALID_PARAMS));
+            }
+            // Hold our own reference: close() may reset store_ while the GIL is
+            // released.
+            const std::shared_ptr<PyClient> store = self.store_;
+            py::gil_scoped_release release;
+            return store->batch_put(items, config);
+        },
+        py::arg("items"), py::arg("config") = ReplicateConfig{},
+        "Zero-copy batch PiecePut for a sequence of PutItem descriptors "
+        "referencing registered memory buffers. Returns per-item status codes "
+        "(0 on success, negative ErrorCode on failure); a 0 return confirms "
+        "only that producer's piece, and the object remains hidden from "
+        "exist/probe/get until committed pieces cover [0, total_size). "
+        "At most 128 disjoint spans are allowed per write_id. Unsupported "
+        "modes (HA OpLog, CXL, rpc_only, TENT, KVCS, TCP v1, object checksum, "
+        "or non-MEMORY/same-node replicas) fail with NOT_SUPPORTED. "
+        "Semantic validation failures are isolated per item.");
+}
+
 class EngramMasterClient {
     MasterClient client_{generate_uuid()};
 
@@ -2540,6 +3018,8 @@ NB_MODULE(_store, m) {
           "size, and owner.");
     m.def("_tensor_metadata_size", &tensor_metadata_size,
           "Return the serialized Mooncake tensor metadata size.");
+    m.def("_tensor_metadata_spec", &tensor_metadata_spec,
+          "Validate a tensor metadata prefix without reading its payload.");
     m.def("_deserialize_tensor", &deserialize_tensor_from_bytes,
           "Deserialize Mooncake tensor metadata plus payload bytes.");
 
@@ -2969,8 +3449,8 @@ NB_MODULE(_store, m) {
 
     // Create a wrapper that exposes DistributedObjectStore with Python-specific
     // methods
-    py::class_<MooncakeStorePyWrapper>(m, "MooncakeDistributedStore")
-        .def(py::init<>())
+    py::class_<MooncakeStorePyWrapper> store_cls(m, "MooncakeDistributedStore");
+    store_cls.def(py::init<>())
         .def(
             "begin_weight_snapshot",
             [](MooncakeStorePyWrapper &self, py::object snapshot,
@@ -3097,7 +3577,8 @@ NB_MODULE(_store, m) {
         .def(
             "setup_dummy",
             [](MooncakeStorePyWrapper &self, size_t mem_pool_size,
-               size_t local_buffer_size, const std::string &server_address) {
+               size_t local_buffer_size, const std::string &server_address,
+               const std::string &ipc_socket_path) {
                 auto &resource_tracker = ResourceTracker::getInstance();
                 self.use_dummy_client_ = true;
                 self.store_ = std::make_shared<DummyClient>();
@@ -3107,10 +3588,15 @@ NB_MODULE(_store, m) {
                 auto [ip, port] = parseHostNameWithPort(server_address);
                 return self.store_->setup_dummy(
                     mem_pool_size, local_buffer_size, server_address,
-                    "@mooncake_client_" + std::to_string(port) + ".sock");
+                    resolveClientIpcSocketName(ipc_socket_path, port));
             },
             py::arg("mem_pool_size"), py::arg("local_buffer_size"),
-            py::arg("server_address"))
+            py::arg("server_address"), py::arg("ipc_socket_path") = "",
+            "Connect to a local real client as a dummy client.\n"
+            "  ipc_socket_path: Unix socket shared with the real client for "
+            "fd passing. Empty falls back to $MOONCAKE_IPC_SOCKET_PATH, then "
+            "@mooncake_client_<port>.sock. Use a path starting with '/' when "
+            "the real client runs in another pod.")
         .def("init_all",
              [](MooncakeStorePyWrapper &self, const std::string &protocol,
                 const std::string &device_name,
@@ -3144,6 +3630,77 @@ NB_MODULE(_store, m) {
                  return self.store_->alloc_from_mem_pool(size);
              })
         .def("get", &mooncake::MooncakeStorePyWrapper::get)
+#ifdef MOONCAKE_STORE_COMPRESSION
+        .def_static("compressed_storage_key", &compressed_storage_key,
+                    py::arg("key"))
+        .def(
+            "put_compressed",
+            [](MooncakeStorePyWrapper &self, const std::string &key,
+               py::handle value, const std::string &backend,
+               const ReplicateConfig &config) {
+                MooncakeStorePyWrapper::KvOperation op(self);
+                auto frame =
+                    encode_compressed(value, compression_backend(backend));
+                py::gil_scoped_release release;
+                return op.client->put(compressed_storage_key(key), frame,
+                                      config);
+            },
+            py::arg("key"), py::arg("value"), py::arg("backend"),
+            py::arg("config") = ReplicateConfig{})
+        .def(
+            "get_compressed",
+            [](MooncakeStorePyWrapper &self, const std::string &key,
+               size_t max_output, const std::string &backend) {
+                MooncakeStorePyWrapper::KvOperation op(self);
+                auto engine = compression_backend(backend);
+                py::gil_scoped_release release;
+                auto handle =
+                    op.client->get_buffer(compressed_storage_key(key));
+                py::gil_scoped_acquire acquire;
+                return decode_compressed(handle, engine, max_output);
+            },
+            py::arg("key"), py::arg("max_output"), py::arg("backend") = "cpu")
+        .def(
+            "put_compressed_batch",
+            [](MooncakeStorePyWrapper &self, std::vector<std::string> keys,
+               const std::vector<py::object> &values,
+               const std::string &backend, const ReplicateConfig &config) {
+                MooncakeStorePyWrapper::KvOperation op(self);
+                auto engine = compression_backend(backend);
+                if (keys.size() != values.size())
+                    throw std::invalid_argument("KV batch length mismatch");
+                for (auto &key : keys) key = compressed_storage_key(key);
+                std::vector<std::string> frames;
+                frames.reserve(values.size());
+                for (const auto &value : values)
+                    frames.push_back(encode_compressed(value, engine));
+                std::vector<std::span<const char>> slices;
+                for (const auto &frame : frames) slices.emplace_back(frame);
+                py::gil_scoped_release release;
+                return op.client->put_batch(keys, slices, config);
+            },
+            py::arg("keys"), py::arg("values"), py::arg("backend"),
+            py::arg("config") = ReplicateConfig{})
+        .def(
+            "get_compressed_batch",
+            [](MooncakeStorePyWrapper &self, std::vector<std::string> keys,
+               size_t max_output, const std::string &backend) {
+                MooncakeStorePyWrapper::KvOperation op(self);
+                auto engine = compression_backend(backend);
+                for (auto &key : keys) key = compressed_storage_key(key);
+                py::gil_scoped_release release;
+                auto handles = op.client->batch_get_buffer(keys);
+                if (handles.size() != keys.size())
+                    throw std::runtime_error("KV batch read failed");
+                py::gil_scoped_acquire acquire;
+                py::list result;
+                for (size_t index = 0; index < handles.size(); ++index)
+                    result.append(decode_compressed(handles[index], engine,
+                                                    max_output, index));
+                return result;
+            },
+            py::arg("keys"), py::arg("max_output"), py::arg("backend") = "cpu")
+#endif
         .def("get_batch", &mooncake::MooncakeStorePyWrapper::get_batch)
         .def("get_offload_rpc_read_count",
              [](MooncakeStorePyWrapper &self) -> int64_t {
@@ -3302,6 +3859,11 @@ NB_MODULE(_store, m) {
         .def(
             "close",
             [](MooncakeStorePyWrapper &self) {
+#ifdef MOONCAKE_STORE_COMPRESSION
+                std::lock_guard lock(self.kv_lifecycle_mutex_);
+                if (self.active_kv_operations_)
+                    throw std::runtime_error("Store has active KV operations");
+#endif
                 int rc = self.store_ ? self.store_->tearDownAll() : 0;
                 self.store_.reset();
                 self.real_client_.reset();
@@ -3650,11 +4212,23 @@ NB_MODULE(_store, m) {
                    &all_dst_offsets,
                const std::vector<std::vector<std::vector<size_t>>>
                    &all_src_offsets,
-               const std::vector<std::vector<std::vector<size_t>>> &all_sizes) {
+               const std::vector<std::vector<std::vector<size_t>>> &all_sizes,
+               bool require_direct) {
                 std::vector<void *> buffers;
                 buffers.reserve(buffer_ptrs.size());
                 for (uintptr_t ptr : buffer_ptrs) {
                     buffers.push_back(reinterpret_cast<void *>(ptr));
+                }
+                if (require_direct) {
+                    if (!self.real_client_ || self.use_dummy_client_) {
+                        throw std::runtime_error(
+                            "direct ranged reads require an in-process "
+                            "RealClient");
+                    }
+                    py::gil_scoped_release release;
+                    return self.real_client_->get_into_ranges_direct(
+                        buffers, all_keys, all_dst_offsets, all_src_offsets,
+                        all_sizes);
                 }
                 py::gil_scoped_release release;
                 return self.store_->get_into_ranges(buffers, all_keys,
@@ -3663,7 +4237,7 @@ NB_MODULE(_store, m) {
             },
             py::arg("buffer_ptrs"), py::arg("all_keys"),
             py::arg("all_dst_offsets"), py::arg("all_src_offsets"),
-            py::arg("all_sizes"),
+            py::arg("all_sizes"), py::arg("require_direct") = false,
             "Get multiple byte ranges from multiple objects into multiple "
             "pre-allocated buffers")
         .def(
@@ -3741,19 +4315,30 @@ NB_MODULE(_store, m) {
         .def(
             "put_from",
             [](MooncakeStorePyWrapper &self, const std::string &key,
-               uintptr_t buffer_ptr, size_t size,
-               const ReplicateConfig &config = ReplicateConfig{}) {
+               uintptr_t buffer_ptr, size_t size, const ReplicateConfig &config,
+               bool require_direct) {
                 if (!self.is_client_initialized()) {
                     LOG(ERROR) << "Client is not initialized";
                     return to_py_ret(ErrorCode::INVALID_PARAMS);
                 }
                 void *buffer = reinterpret_cast<void *>(buffer_ptr);
+                if (require_direct) {
+                    if (!self.real_client_ || self.use_dummy_client_) {
+                        throw std::runtime_error(
+                            "direct writes require an in-process RealClient");
+                    }
+                    py::gil_scoped_release release;
+                    return self.real_client_->put_from_direct(key, buffer, size,
+                                                              config);
+                }
                 py::gil_scoped_release release;
                 return self.store_->put_from(key, buffer, size, config);
             },
             py::arg("key"), py::arg("buffer_ptr"), py::arg("size"),
             py::arg("config") = ReplicateConfig{},
-            "Put object data directly from a pre-allocated buffer")
+            py::arg("require_direct") = false,
+            "Put data from a buffer; require_direct enforces registered-source "
+            "classic RDMA with physical completion and no staging")
         .def(
             "put_from_with_metadata",
             [](MooncakeStorePyWrapper &self, const std::string &key,
@@ -4301,6 +4886,7 @@ NB_MODULE(_store, m) {
     m.def("get_alloc_func_addr", &get_alloc_func_addr);
     m.def("get_free_func_addr", &get_free_func_addr);
 
+    bind_piece_put_store_api(m, store_cls);
     BindEngramControl(m);
 }
 

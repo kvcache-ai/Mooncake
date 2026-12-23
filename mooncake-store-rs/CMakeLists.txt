@@ -52,6 +52,19 @@ set_target_properties(
              POSITION_INDEPENDENT_CODE ON
              INSTALL_RPATH "$ORIGIN")
 
+if(BUILD_UNIT_TESTS)
+  add_executable(store_rs_classic_notify_test tests/classic_notify_test.cpp)
+  target_link_libraries(
+    store_rs_classic_notify_test PRIVATE mooncake_store_rs_classic_shim
+                                         transfer_engine gtest gtest_main)
+  add_test(NAME store_rs_classic_notify_test
+           COMMAND store_rs_classic_notify_test)
+  set_tests_properties(
+    store_rs_classic_notify_test
+    PROPERTIES ENVIRONMENT
+               "MC_RDMA_NOTIFY_ENABLED=1;MC_USE_TENT=0;MC_USE_TEV1=0")
+endif()
+
 add_library(mooncake_store_rs_tent_shim SHARED
             ${STORE_RS_SHIM_SOURCES}/tent_shim.cc)
 target_compile_features(mooncake_store_rs_tent_shim PRIVATE cxx_std_20)

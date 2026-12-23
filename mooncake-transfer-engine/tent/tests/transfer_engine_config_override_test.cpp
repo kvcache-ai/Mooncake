@@ -301,6 +301,33 @@ TEST(HttpMetaStoreTest, BufferedPutDoesNotRequest100Continue) {
 
 #endif
 
+TEST(TransferEngineConfigOverrideTest, BatchSubmitSettingsArePerEngine) {
+    EnvVarGuard tcp("MC_FORCE_TCP", "1");
+    EnvVarGuard host("MOONCAKE_LOCAL_HOSTNAME", kLoopbackHostname);
+    EnvVarGuard conf("MC_TENT_CONF", nullptr);
+    EnvVarGuard threads("MC_BATCH_SUBMIT_THREADS", nullptr);
+    EnvVarGuard minimum("MC_BATCH_SUBMIT_MIN_SIZE", nullptr);
+    TempConfigFile file(
+        R"({"batch_submit":{"threads":2,"min_descriptors":4}})");
+
+    TransferEngine first(file.path());
+    ASSERT_TRUE(first.available());
+    EXPECT_FALSE(first.isBatchSubmitEligible(3));
+    EXPECT_TRUE(first.isBatchSubmitEligible(4));
+
+    EnvVarGuard threshold("MC_BATCH_SUBMIT_MIN_SIZE", "8");
+    TransferEngine second(file.path());
+    ASSERT_TRUE(second.available());
+    EXPECT_FALSE(second.isBatchSubmitEligible(7));
+    EXPECT_TRUE(second.isBatchSubmitEligible(8));
+    EXPECT_TRUE(first.isBatchSubmitEligible(4));
+
+    EnvVarGuard invalid("MC_BATCH_SUBMIT_THREADS", "bad");
+    TransferEngine disabled(file.path());
+    ASSERT_TRUE(disabled.available());
+    EXPECT_FALSE(disabled.isBatchSubmitEligible(8));
+}
+
 TEST(TransferEngineConfigOverrideTest,
      NullSharedConfigPreventsExplicitConstruction) {
     std::shared_ptr<Config> config;
@@ -581,11 +608,13 @@ TEST(TransferEngineConfigOverrideTest, LegacyBoolEnvAcceptsNumericValues) {
 
 TEST(TransferEngineConfigOverrideTest, InvalidConstructorFilePreventsStartup) {
     TempConfigFile file("{invalid-json");
+    EnvVarGuard threads("MC_BATCH_SUBMIT_THREADS", "2");
     EnvVarGuard conf_guard("MC_TENT_CONF", "");
     EnvVarGuard tcp_guard("MC_FORCE_TCP", "1");
     EnvVarGuard hostname_guard("MOONCAKE_LOCAL_HOSTNAME", kLoopbackHostname);
     TransferEngine engine(file.path());
     EXPECT_FALSE(engine.available());
+    EXPECT_FALSE(engine.isBatchSubmitEligible(SIZE_MAX));
     EXPECT_EQ(engine.getRpcServerPort(), 0);
     EXPECT_EQ(engine.getLocalTopology(), nullptr);
 }
@@ -669,6 +698,23 @@ TEST(TransferEngineConfigOverrideTest,
     EXPECT_FALSE(engine.available());
     EXPECT_EQ(config->getArray<std::string>("topology/rdma_whitelist"),
               explicit_filter);
+}
+
+TEST(TransferEngineConfigOverrideTest,
+     ExplicitRdmaNotificationSettingOverridesMcTentConf) {
+    EnvVarGuard conf_guard(
+        "MC_TENT_CONF",
+        R"({"transports":{"rdma":{"endpoint":{"enable_notifications":true}}}})");
+
+    auto config = std::make_shared<Config>();
+    config->set("transports/rdma/endpoint/enable_notifications", false);
+    config->set("rpc_server_hostname", kInvalidHostname);
+
+    TransferEngineImpl engine(config);
+
+    EXPECT_FALSE(engine.available());
+    EXPECT_FALSE(
+        config->get("transports/rdma/endpoint/enable_notifications", true));
 }
 
 TEST(TransferEngineConfigOverrideTest,
@@ -915,7 +961,7 @@ TEST(TransferEngineConfigOverrideTest, AscendEnvVarsConvertToTentConfig) {
         "MC_ASCEND_GLOBAL_RESOURCE_CONFIG",
         R"({"comm_resource_config":{"protocol_desc":"roce:device"}})");
     EnvVarGuard shmem_guard("MC_ASCEND_USE_SHMEM", "1");
-    EnvVarGuard single_seg_guard("MC_ASCEND_STANDALONE_SINGLE_SEGMENT", "true");
+    EnvVarGuard pairwise_guard("MC_ASCEND_STANDALONE_PAIRWISE", "true");
     EnvVarGuard fabric_guard("MC_ASCEND_ENABLE_USE_FABRIC_MEM", "1");
 
     Config p2p_conf;
@@ -932,8 +978,8 @@ TEST(TransferEngineConfigOverrideTest, AscendEnvVarsConvertToTentConfig) {
         p2p_conf.get("transports/ascend_direct/global_resource_config", ""),
         R"({"comm_resource_config":{"protocol_desc":"roce:device"}})");
     EXPECT_TRUE(p2p_conf.get("transports/ascend_direct/use_shmem", false));
-    EXPECT_TRUE(p2p_conf.get(
-        "transports/ascend_direct/standalone_single_segment", false));
+    EXPECT_TRUE(
+        p2p_conf.get("transports/ascend_direct/standalone_pairwise", false));
     EXPECT_FALSE(p2p_conf.get("transports/ascend_direct/fabric_mem", false));
 
     Config store_conf;
