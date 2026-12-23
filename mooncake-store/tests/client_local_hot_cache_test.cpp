@@ -1854,13 +1854,17 @@ TEST_F(LocalHotCacheTest, CountMinSketchPowerOfTwoAndArbitraryWidths) {
         CountMinSketch sketch(width, 4);
         EXPECT_EQ(sketch.count("alpha"), 0) << "width=" << width;
         EXPECT_EQ(sketch.increment("alpha"), 1) << "width=" << width;
-        if (width == 1) {
-            // width / 2 == 0, so every increment triggers auto-decay (1 >> 1).
-            EXPECT_EQ(sketch.count("alpha"), 0);
+        const size_t decay_period = width / 2;
+        if (decay_period <= 1) {
+            // width=1 has decay_period=0, so the 1st increment auto-decays.
+            EXPECT_EQ(sketch.count("alpha"), 0) << "width=" << width;
         } else {
             EXPECT_EQ(sketch.count("alpha"), 1) << "width=" << width;
             EXPECT_EQ(sketch.increment("alpha"), 2) << "width=" << width;
-            EXPECT_EQ(sketch.count("alpha"), 2) << "width=" << width;
+            // width=5 has decay_period=2, so the 2nd increment auto-decays.
+            const uint8_t expected_after_second = decay_period == 2 ? 1 : 2;
+            EXPECT_EQ(sketch.count("alpha"), expected_after_second)
+                << "width=" << width;
         }
     }
 }
