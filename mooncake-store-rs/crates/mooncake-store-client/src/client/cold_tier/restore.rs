@@ -71,14 +71,13 @@ pub(in super::super) fn enqueue_restore_promotion(
     resolved: &ResolvedObject,
     payload: RestorePromotionPayload<'_>,
 ) {
-    // A cold fallback must preserve the existing hot replica records.
-    if !resolved.route.replicas.is_empty() {
-        return;
-    }
     // NoF is readable by every client through its local executor. Promoting a
     // NoF hit to the target owner would add a copy and incorrectly couple reads
     // to ownership.
     if resolved.route.nof_backing.is_some() || resolved.transient_nof_read.is_some() {
+        return;
+    }
+    if !needs_restore_promotion(client, &resolved.route) {
         return;
     }
     let payload = payload.into_arc();
@@ -720,6 +719,9 @@ fn clone_restore_promotion_client(client: &StoreClient) -> StoreClient {
 }
 
 fn execute_restore_promotion(client: &StoreClient, task: &RestorePromotionTask) -> Result<()> {
+    if !needs_restore_promotion(client, &task.current) {
+        return Ok(());
+    }
     client.ensure_local_memory()?;
     client.flush_due_reclaims_best_effort();
 
@@ -777,21 +779,28 @@ fn execute_restore_promotion(client: &StoreClient, task: &RestorePromotionTask) 
     let mut next = task.current.clone();
     next.version = task.current.version.next();
     next.state = RouteState::Active;
-    next.replicas = targets
+    let next_priority = next
+        .replicas
         .iter()
-        .enumerate()
-        .map(|(priority, target)| ReplicaRoute {
-            owner: target.storage_runtime.clone(),
-            segment_name: target.segment_name.clone(),
-            allocation_id: Some(reservations[priority].allocation_id),
-            offset: None,
-            segment_offset: reservations[priority].offset_bytes,
-            length: task.payload.len() as u64,
-            checksum: Some(checksum),
-            tier: ReplicaTier::Dram,
-            priority: priority as u16,
-        })
-        .collect();
+        .map(|replica| replica.priority)
+        .max()
+        .map_or(0, |priority| priority.saturating_add(1));
+    next.replicas.extend(
+        targets
+            .iter()
+            .enumerate()
+            .map(|(priority, target)| ReplicaRoute {
+                owner: target.storage_runtime.clone(),
+                segment_name: target.segment_name.clone(),
+                allocation_id: Some(reservations[priority].allocation_id),
+                offset: None,
+                segment_offset: reservations[priority].offset_bytes,
+                length: task.payload.len() as u64,
+                checksum: Some(checksum),
+                tier: ReplicaTier::Dram,
+                priority: next_priority.saturating_add(priority as u16),
+            }),
+    );
     next.cold_backing = task.current.cold_backing.clone();
     next.nof_backing = task.current.nof_backing.clone();
     mooncake_store_core::apply_route_identity(&mut next, &task.object_id);
@@ -1334,6 +1343,11 @@ fn restore_batch_leaders_from_same_cold_tier(
     Ok(promotion_payloads)
 }
 
+fn needs_restore_promotion(client: &StoreClient, route: &ObjectRoute) -> bool {
+    route.replicas.is_empty()
+        || matches!(client.select_readable_replica_with_refresh(route), Ok(None))
+}
+
 fn owner_materialized_cold_backing(
     storage_owner: &StorageOwnerState,
     route: &ObjectRoute,
@@ -1408,7 +1422,13 @@ fn build_owner_restored_route(
         });
     let mut next = base.clone();
     next.version = base.version.next();
-    next.replicas = vec![ReplicaRoute {
+    let priority = next
+        .replicas
+        .iter()
+        .map(|replica| replica.priority)
+        .max()
+        .map_or(0, |priority| priority.saturating_add(1));
+    next.replicas.push(ReplicaRoute {
         owner: storage_owner.runtime.clone(),
         segment_name: reservation.segment_name.clone(),
         allocation_id: Some(reservation.allocation_id),
@@ -1417,8 +1437,8 @@ fn build_owner_restored_route(
         length: cold_backing.length,
         checksum: cold_backing.checksum,
         tier: ReplicaTier::Dram,
-        priority: 0,
-    }];
+        priority,
+    });
     mooncake_store_core::apply_route_identity(&mut next, object_id);
     next
 }
@@ -1577,7 +1597,8 @@ fn promote_materialized_cold_backing(
         let Some(current) = cas_owner_restored_route(storage_owner, route, &next)? else {
             return Ok(true);
         };
-        if route_restore_race_resolved(storage_owner, &current)
+        if current.replicas != route.replicas
+            || route_restore_race_resolved(storage_owner, &current)
             || current.cold_backing.as_ref() != Some(&cold_backing)
         {
             return Ok(false);
@@ -2390,7 +2411,8 @@ pub(in super::super) fn execute_owner_cold_restore_cas_phase(
         let Some(current) = cas_owner_restored_route(storage_owner, &ctx.route, &next)? else {
             return Ok(true);
         };
-        if route_restore_race_resolved(storage_owner, &current)
+        if current.replicas != ctx.route.replicas
+            || route_restore_race_resolved(storage_owner, &current)
             || current.cold_backing.as_ref() != Some(&ctx.cold_backing)
         {
             return Ok(false);
@@ -2756,7 +2778,7 @@ pub(in super::super) fn execute_owner_cold_restore_promote_phase(
         // else: reader already ACKed → drop slot → recycle buffer.
     };
 
-    // Preserve existing hot replicas; staging remains protected until reader ACK.
+    // Mixed routes are promoted by the reader, which owns the hot failure observation.
     if owner_materialized_cold_backing(storage_owner, &staging_ctx.route).is_none() {
         release_staging(staging_slot);
         return;
