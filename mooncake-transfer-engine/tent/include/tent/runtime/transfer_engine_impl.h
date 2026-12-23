@@ -23,6 +23,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -416,6 +417,7 @@ class TransferEngineImpl {
                               std::shared_ptr<Transport> xport) {
         if (type >= 0 && type < (TransportType)kSupportedTransportTypes) {
             transport_list_[type] = std::move(xport);
+            refreshRegistrationOwners();
         }
     }
 
@@ -764,6 +766,11 @@ class TransferEngineImpl {
     std::array<std::shared_ptr<Transport>, kSupportedTransportTypes>
         transport_list_;
     std::unique_ptr<SegmentTracker> local_segment_tracker_;
+    // Populated after install. Only the test hook replaces a transport.
+    std::vector<TransportType> registration_owners_;
+    void refreshRegistrationOwners();
+    Status unregisterRanges(std::span<void*> addresses,
+                            std::span<const size_t> sizes);
 
     std::vector<AllocatedMemory> allocated_memory_;
     std::mutex mutex_;

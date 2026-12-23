@@ -476,6 +476,7 @@ TEST(SegmentTrackerTest, SharedRangeFailedRemovePreservesCleanupProgress) {
         EXPECT_EQ(remaining.ref_count, 1);
         EXPECT_EQ(remaining.transports,
                   std::vector<TransportType>{AscendDirect});
+        EXPECT_TRUE(remaining.cleanup_pending);
         EXPECT_TRUE(remaining.rkey.empty());
         EXPECT_TRUE(remaining.lkey.empty());
         EXPECT_EQ(remaining.transport_attrs.find(RDMA),
@@ -485,6 +486,8 @@ TEST(SegmentTrackerTest, SharedRangeFailedRemovePreservesCleanupProgress) {
         attrs.insert(it->second);
     }
     EXPECT_EQ(attrs, (std::set<std::string>{"0", "1"}));
+    std::vector<BufferDesc> overlap{makeBuffer(buffer.addr + 1, 1)};
+    EXPECT_TRUE(tracker.addInBatch(overlap, AppendRangeAlias()).IsRdmaError());
 
     EXPECT_TRUE(tracker
                     .remove(buffer.addr, buffer.length,
@@ -519,13 +522,23 @@ TEST(SegmentTrackerTest, RefCountedAddRemove) {
         remove_callbacks++;
         return Status::OK();
     };
-    ASSERT_TRUE(tracker.remove(0x10000, 0x1000, on_remove).ok());
+    int missing = 0;
+    auto on_missing = [&](uint64_t, size_t) {
+        ++missing;
+        return Status::OK();
+    };
+    ASSERT_TRUE(tracker.remove(0x10000, 0x1000, on_remove, on_missing).ok());
+    EXPECT_EQ(missing, 0);
     EXPECT_EQ(remove_callbacks, 0);  // still referenced
     ASSERT_EQ(buffersOf(manager->getLocal()).size(), 1u);
 
-    ASSERT_TRUE(tracker.remove(0x10000, 0x1000, on_remove).ok());
+    ASSERT_TRUE(tracker.remove(0x10000, 0x1000, on_remove, on_missing).ok());
     EXPECT_EQ(remove_callbacks, 1);
+    EXPECT_EQ(missing, 0);
     EXPECT_TRUE(buffersOf(manager->getLocal()).empty());
+    ASSERT_TRUE(tracker.remove(0x10000, 0x1000, on_remove, on_missing).ok());
+    EXPECT_EQ(missing, 1);
+    EXPECT_EQ(remove_callbacks, 1);
 }
 
 TEST(SegmentTrackerTest, DuplicateOnlyBatchPublishesOnce) {
@@ -841,6 +854,37 @@ TEST(SegmentTrackerTest, FailedBatchRollbackRetainsFailedRemoval) {
     ASSERT_EQ(buffersOf(snapshot).size(), 1u);
     EXPECT_EQ(buffersOf(snapshot)[0].ref_count, 1);
     EXPECT_TRUE(tracker.remove(buffer.addr, buffer.length, ok).ok());
+}
+
+TEST(SegmentTrackerTest, PendingCleanupBlocksOverlapsBeforePublication) {
+    auto manager = makeManager();
+    SegmentTracker tracker(*manager);
+    std::vector<char> memory(3 * 4096);
+    const auto base = reinterpret_cast<uint64_t>(memory.data()) + 4096;
+    auto ok = [](auto&) { return Status::OK(); };
+    std::vector<BufferDesc> initial{makeBuffer(base, 4096)};
+    ASSERT_TRUE(tracker.addInBatch(initial, ok).ok());
+    auto partial = [](BufferDesc& desc) {
+        desc.cleanup_pending = true;
+        return Status::RdmaError("injected failure");
+    };
+    ASSERT_FALSE(tracker.remove(base, 4096, partial).ok());
+
+    // Touching either end is safe. Extending one byte into the range is not.
+    ASSERT_TRUE(tracker.add(base - 4096, 4096, ok).ok());
+    ASSERT_TRUE(tracker.add(base + 4096, 4096, ok).ok());
+    auto before = manager->getLocal();
+    auto unexpected = [](auto&) {
+        ADD_FAILURE() << "Registration callback ran during cleanup";
+        return Status::OK();
+    };
+    EXPECT_TRUE(tracker.add(base - 1, 2, unexpected).IsRdmaError());
+    EXPECT_TRUE(tracker.add(base + 4095, 2, unexpected).IsRdmaError());
+    EXPECT_TRUE(tracker.add(base + 64, 32, unexpected).IsRdmaError());
+    std::vector<BufferDesc> batch{makeBuffer(base - 4096, 4096),
+                                  makeBuffer(base - 1, 4098)};
+    EXPECT_TRUE(tracker.addInBatch(batch, unexpected).IsRdmaError());
+    EXPECT_EQ(manager->getLocal().get(), before.get());
 }
 
 TEST(SegmentTrackerTest, AddProbesRealMemoryAndRefCounts) {

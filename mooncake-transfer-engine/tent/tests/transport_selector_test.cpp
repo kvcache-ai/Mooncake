@@ -444,7 +444,11 @@ TEST(TransportTypeTest, WireValuesRemainStableWithXpuAppended) {
     EXPECT_EQ(static_cast<int>(FABRIC), 16);
     EXPECT_EQ(static_cast<int>(MLU), 17);
     EXPECT_EQ(static_cast<int>(MEMFABRIC), 18);
-    EXPECT_EQ(static_cast<int>(kNumTransportTypes), 19);
+    EXPECT_EQ(static_cast<int>(BAREX), 19);
+    EXPECT_EQ(TRANSPORT_BAREX, static_cast<int>(BAREX));
+    EXPECT_EQ(BAREX, parseTransportType(transportTypeName(BAREX)));
+    EXPECT_EQ(BAREX, c_to_transport_hint(19));
+    EXPECT_EQ(static_cast<int>(kNumTransportTypes), 20);
 }
 
 // MPComm is appended after UB, so it takes wire value 12. The same integer is

@@ -487,6 +487,12 @@ if(UNIX AND NOT APPLE)
            COMMAND tent_rdma_async_event_drain_test)
 endif()
 
+add_executable(tent_barex_attrs_test barex_attrs_test.cpp)
+target_link_libraries(tent_barex_attrs_test PRIVATE tent_common gtest
+                                                    gtest_main)
+target_include_directories(tent_barex_attrs_test PRIVATE ../include)
+add_test(NAME tent_barex_attrs_test COMMAND tent_barex_attrs_test)
+
 if(USE_HIP)
   find_package(HIP REQUIRED)
   add_executable(tent_rocm_platform_test rocm_platform_test.cpp)

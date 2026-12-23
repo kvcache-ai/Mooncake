@@ -148,6 +148,19 @@ class FaultProxyTransport : public Transport {
         return real_->removeMemoryBuffer(desc);
     }
 
+    bool tracksLocalBuffer(const BufferDesc& desc) const override {
+        return real_->tracksLocalBuffer(desc);
+    }
+    bool managesRegistrations() const override {
+        return real_->managesRegistrations();
+    }
+    RegistrationState registrationState(const BufferDesc& desc) const override {
+        return real_->registrationState(desc);
+    }
+    Status retryRegistrationCleanup(const BufferDesc& desc) override {
+        return real_->retryRegistrationCleanup(desc);
+    }
+
     Status allocateLocalMemory(void** addr, size_t size,
                                MemoryOptions& options) override {
         return real_->allocateLocalMemory(addr, size, options);

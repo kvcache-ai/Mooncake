@@ -79,12 +79,20 @@ struct BufferDesc {
     std::vector<uint32_t> lkey;  // not uploaded, available in local only
 
     bool internal{false};
+    // Local retry state only. A partially removed registration must not
+    // acquire new references, even if other transports still have keys.
+    bool cleanup_pending{false};
     // Local registration policy, deliberately excluded from JSON metadata.
     Permission permission{kGlobalReadWrite};
     // Local-only ownership token; copies in registry snapshots retain identity.
     std::shared_ptr<const uint8_t> mnnvl_host_pin;
 
    public:
+    bool overlaps(const BufferDesc& other) const {
+        return addr < other.addr ? other.addr - addr < length
+                                 : addr - other.addr < other.length;
+    }
+
     NLOHMANN_DEFINE_TYPE_INTRUSIVE(BufferDesc, addr, length, location,
                                    transports, regions, transport_attrs, rkey,
                                    shm_path, mnnvl_handle, internal);
