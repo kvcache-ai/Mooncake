@@ -18,6 +18,29 @@
 namespace mooncake::test {
 namespace {
 
+struct CountingNodeStorageStats {
+    size_t allocs = 0;
+    size_t deallocs = 0;
+    size_t last_dealloc_bytes = 0;
+    size_t expected_node_bytes = 0;
+};
+
+CountingNodeStorageStats g_counting_storage_stats{};
+
+template <typename Node>
+struct CountingNodeStorage {
+    static void* operator new(size_t bytes) {
+        ++g_counting_storage_stats.allocs;
+        g_counting_storage_stats.expected_node_bytes = sizeof(Node);
+        return ::operator new(bytes);
+    }
+    static void operator delete(void* p, size_t bytes) noexcept {
+        ++g_counting_storage_stats.deallocs;
+        g_counting_storage_stats.last_dealloc_bytes = bytes;
+        ::operator delete(p);
+    }
+};
+
 struct TransparentIdentityHash {
     using is_transparent = void;
     size_t operator()(size_t key) const noexcept { return key; }
@@ -311,14 +334,25 @@ TEST(IncrementalNodeMapTest,
             }
         }
     };
-    IncrementalNodeMap<std::string, ThrowingValue, TransparentStringHash,
-                       std::equal_to<>>
-        tmap;
-    EXPECT_THROW((void)tmap.try_emplace("bad", 1, true), std::runtime_error);
-    EXPECT_TRUE(tmap.empty());
-    EXPECT_EQ(tmap.bucket_count(), 0u);
-    ASSERT_TRUE(tmap.try_emplace("good", 7, false).second);
-    EXPECT_EQ(tmap.find("good")->second.v, 7);
+    g_counting_storage_stats = {};
+    {
+        IncrementalNodeMap<std::string, ThrowingValue, TransparentStringHash,
+                           std::equal_to<>, CountingNodeStorage>
+            tmap;
+        EXPECT_THROW((void)tmap.try_emplace("bad", 1, true),
+                     std::runtime_error);
+        EXPECT_TRUE(tmap.empty());
+        EXPECT_EQ(tmap.bucket_count(), 0u);
+        EXPECT_EQ(g_counting_storage_stats.allocs, 1u);
+        EXPECT_EQ(g_counting_storage_stats.deallocs, 1u);
+        EXPECT_EQ(g_counting_storage_stats.last_dealloc_bytes,
+                  g_counting_storage_stats.expected_node_bytes);
+        ASSERT_TRUE(tmap.try_emplace("good", 7, false).second);
+        EXPECT_EQ(tmap.find("good")->second.v, 7);
+        EXPECT_EQ(g_counting_storage_stats.allocs, 2u);
+        EXPECT_EQ(g_counting_storage_stats.deallocs, 1u);
+    }
+    EXPECT_EQ(g_counting_storage_stats.deallocs, 2u);
 
     // 4. Conditional noexcept: noexcept transparent keys stay noexcept, while a
     // throwing heterogeneous key propagates its exception cleanly instead of

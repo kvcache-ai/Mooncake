@@ -1,3 +1,4 @@
+#include "allocator_metric.h"
 #include "metadata/namespace.h"
 #include "metadata/object_route.h"
 #include "object_test_helpers.h"
@@ -1837,6 +1838,55 @@ TEST(ObjectRouteTest,
     EXPECT_EQ(route.ObjectCount(), 0u);
     EXPECT_EQ(ObjectRouteTestPeer::SlotCount(route), 0u);
     EXPECT_EQ(ObjectRouteTestPeer::StripeBucketCount(route, target_stripe), 0u);
+}
+
+TEST(ObjectRouteTest, SlotArenaHooksRouteNodesOnly) {
+    struct Stats {
+        size_t allocs = 0;
+        size_t deallocs = 0;
+    };
+    static Stats stats{};
+    stats = {};
+
+    static const SlotArenaHooks kTestHooks{
+        [](size_t bytes) -> void* {
+            ++stats.allocs;
+            EXPECT_GE(bytes, sizeof(route::KeySlot));
+            return ::operator new(bytes);
+        },
+        [](void* ptr, size_t) noexcept {
+            ++stats.deallocs;
+            ::operator delete(ptr);
+        }};
+
+    struct HookGuard {
+        const SlotArenaHooks* prev;
+        HookGuard()
+            : prev(g_slot_arena_hooks.exchange(&kTestHooks,
+                                               std::memory_order_acq_rel)) {}
+        ~HookGuard() {
+            g_slot_arena_hooks.store(prev, std::memory_order_release);
+        }
+    } hook_guard;
+
+    constexpr size_t kKeys = 64;
+    const size_t stripe = ObjectRouteTestPeer::StripeIndex("slot-arena-0");
+    const auto keys = CollectKeysInStripe(stripe, "slot-arena-key-", kKeys);
+    {
+        ObjectRoute route;
+        for (const auto& key : keys) {
+            ASSERT_NE(PublishObject(route, key), 0u);
+        }
+        EXPECT_GT(ObjectRouteTestPeer::StripeBucketCount(route, stripe),
+                  route::SlotMap::kDefaultInitialBuckets);
+        for (const auto& key : keys) {
+            EXPECT_TRUE(TearDownKey(route, key));
+        }
+        EXPECT_EQ(ObjectRouteTestPeer::StripeBucketCount(route, stripe), 0u);
+    }
+
+    EXPECT_EQ(stats.allocs, kKeys);
+    EXPECT_EQ(stats.deallocs, kKeys);
 }
 
 }  // namespace

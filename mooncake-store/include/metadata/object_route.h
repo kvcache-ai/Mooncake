@@ -48,6 +48,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <shared_mutex>
 #include <span>
@@ -61,6 +62,7 @@
 #include <boost/intrusive/list.hpp>
 #include <glog/logging.h>
 
+#include "allocator_metric.h"
 #include "common/incremental_node_map.h"
 #include "common/transparent_string_hash.h"
 #include "metadata/group_index.h"
@@ -222,11 +224,36 @@ class KeySlot {
                                                &KeySlot::eviction_hook_>>;
 };
 
+// Routes IncrementalNodeMap slot nodes to dedicated jemalloc arenas while
+// keeping transient bucket arrays on the default allocator so bucket frees
+// cannot create decay holes inside node hugepages.
+template <typename Node>
+struct SlotNodeStorage {
+    static void* operator new(std::size_t bytes) {
+        static_assert(alignof(Node) <= alignof(std::max_align_t) &&
+                      alignof(Node) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__);
+        if (const auto* hooks =
+                g_slot_arena_hooks.load(std::memory_order_acquire)) {
+            return hooks->alloc(bytes);
+        }
+        return ::operator new(bytes);
+    }
+
+    static void operator delete(void* ptr, std::size_t bytes) noexcept {
+        if (const auto* hooks =
+                g_slot_arena_hooks.load(std::memory_order_acquire)) {
+            hooks->dealloc(ptr, bytes);
+            return;
+        }
+        ::operator delete(ptr);
+    }
+};
+
 // Each slot is built in its map node and stays there across incremental
 // splits/merges and backing bucket-array swaps, so a slot's address and its
 // key's remain stable.
 using SlotMap = IncrementalNodeMap<std::string, KeySlot, TransparentStringHash,
-                                   std::equal_to<>>;
+                                   std::equal_to<>, SlotNodeStorage>;
 
 // One of a route's stripes: a share of its slots under one lock.
 // Cacheline-aligned so adjacent stripes do not false-share their shared_mutex,

@@ -8,8 +8,12 @@
 #include <jemalloc/jemalloc.h>
 #include <sys/types.h>
 
+#include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
+#include <new>
 #include <string>
 #endif
 
@@ -221,11 +225,106 @@ inline void InstallAllocatorStatsCollector() {
     SetJemallocStatsCollector(&CollectJemallocStats);
 }
 
+namespace detail {
+constexpr size_t kSlotArenaCount = 32;
+// Process-lifetime, trivially destructible: never torn down at exit so static
+// destruction cannot call sdallocx against a destroyed arena.
+inline std::array<unsigned, kSlotArenaCount> g_slot_arenas{};
+inline std::atomic<size_t> g_slot_arena_rr{0};
+
+inline thread_local bool g_slot_tls_destroyed = false;
+
+struct SlotThreadState {
+    unsigned arena{0};
+    unsigned tcache{0};
+    bool has_tcache{false};
+
+    SlotThreadState() noexcept {
+        const size_t idx =
+            g_slot_arena_rr.fetch_add(1, std::memory_order_relaxed);
+        arena = g_slot_arenas[idx % kSlotArenaCount];
+        has_tcache = ReadJemallocKnob("tcache.create", tcache);
+    }
+
+    ~SlotThreadState() {
+        g_slot_tls_destroyed = true;
+        if (has_tcache) {
+            mallctl("tcache.destroy", nullptr, nullptr, &tcache,
+                    sizeof(tcache));
+        }
+    }
+};
+
+inline SlotThreadState& GetSlotThreadState() noexcept {
+    thread_local SlotThreadState state;
+    return state;
+}
+
+inline void* JemallocSlotAlloc(size_t bytes) {
+    int flags = MALLOCX_ARENA(g_slot_arenas[0]) | MALLOCX_TCACHE_NONE;
+    if (!g_slot_tls_destroyed) {
+        const auto& st = GetSlotThreadState();
+        flags =
+            MALLOCX_ARENA(st.arena) |
+            (st.has_tcache ? MALLOCX_TCACHE(st.tcache) : MALLOCX_TCACHE_NONE);
+    }
+    void* p = mallocx(bytes ? bytes : 1, flags);
+    if (!p) {
+        throw std::bad_alloc();
+    }
+    return p;
+}
+
+inline void JemallocSlotFree(void* ptr, size_t bytes) noexcept {
+    if (!ptr) {
+        return;
+    }
+    int flags = MALLOCX_TCACHE_NONE;
+    if (!g_slot_tls_destroyed) {
+        const auto& st = GetSlotThreadState();
+        if (st.has_tcache) {
+            flags = MALLOCX_TCACHE(st.tcache);
+        }
+    }
+    sdallocx(ptr, bytes ? bytes : 1, flags);
+}
+
+inline constexpr SlotArenaHooks kJemallocSlotHooks{&JemallocSlotAlloc,
+                                                   &JemallocSlotFree};
+}  // namespace detail
+
+inline void InstallSlotArenas() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        size_t created = 0;
+        for (unsigned& a : detail::g_slot_arenas) {
+            if (!ReadJemallocKnob("arenas.create", a)) {
+                for (size_t i = 0; i < created; ++i) {
+                    const std::string cmd =
+                        "arena." + std::to_string(detail::g_slot_arenas[i]) +
+                        ".destroy";
+                    mallctl(cmd.c_str(), nullptr, nullptr, nullptr, 0);
+                }
+                LOG(WARNING)
+                    << "Failed to create dedicated jemalloc slot arenas "
+                       "at index "
+                    << created << "; falling back to default arenas";
+                return;
+            }
+            ++created;
+        }
+        g_slot_arena_hooks.store(&detail::kJemallocSlotHooks,
+                                 std::memory_order_release);
+    });
+}
+
 #else
 
 inline void LogAllocatorStatus() {}
 
 inline void InstallAllocatorStatsCollector() {}
+
+inline void InstallSlotArenas() {}
 
 #endif  // STORE_USE_JEMALLOC
 

@@ -19,6 +19,9 @@
 
 namespace mooncake {
 
+template <typename>
+struct DefaultNodeStorage {};
+
 // Externally synchronized, single-table, node-stable hash map backed by
 // Boost.Intrusive incremental linear hashing.
 //
@@ -26,7 +29,8 @@ namespace mooncake {
 // swaps (including non-movable Values). Iterators stay valid across reads;
 // mutations may step incremental rehash and invalidate iterators.
 template <typename Key, typename Value, typename Hash,
-          typename KeyEqual = std::equal_to<>>
+          typename KeyEqual = std::equal_to<>,
+          template <typename> class NodeStorage = DefaultNodeStorage>
 class IncrementalNodeMap {
     static_assert(
         std::is_empty_v<Hash> && std::is_empty_v<KeyEqual> &&
@@ -69,7 +73,9 @@ class IncrementalNodeMap {
     static constexpr size_t kMaxMinShrinkBuckets =
         kMaxPow2 < (size_t{1} << 31) ? kMaxPow2 : (size_t{1} << 31);
 
-    struct Node {
+    // Nodes must be allocated via new/make_unique (never make_shared) so
+    // optional class-specific NodeStorage operator new/delete applies.
+    struct Node : NodeStorage<Node> {
         boost::intrusive::unordered_set_member_hook<
             boost::intrusive::link_mode<boost::intrusive::normal_link>,
             boost::intrusive::store_hash<true>>
@@ -87,6 +93,9 @@ class IncrementalNodeMap {
         Node(Node&&) = delete;
         Node& operator=(Node&&) = delete;
     };
+
+    static_assert(std::is_empty_v<NodeStorage<Node>>,
+                  "IncrementalNodeMap requires a stateless NodeStorage");
 
     using NodeHandle = std::unique_ptr<Node>;
 

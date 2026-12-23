@@ -1,6 +1,8 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <mutex>
@@ -81,6 +83,14 @@ using JemallocStatsCollector = bool (*)(JemallocSnapshot&);
  *                  Passing nullptr uninstalls the current collector.
  */
 void SetJemallocStatsCollector(JemallocStatsCollector collector);
+
+struct SlotArenaHooks {
+    void* (*alloc)(size_t bytes);
+    void (*dealloc)(void* ptr, size_t bytes) noexcept;
+};
+
+// Published once at master startup before any SlotMap exists; process-lifetime.
+inline std::atomic<const SlotArenaHooks*> g_slot_arena_hooks{nullptr};
 
 // Forward declaration for cross-namespace friend access (test-only).
 namespace test {
