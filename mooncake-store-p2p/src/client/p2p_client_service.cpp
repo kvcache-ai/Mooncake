@@ -92,8 +92,8 @@ P2PClientService::P2PClientService(
         http_port_ = 0;
     }
     runtime_config_store_ = std::make_unique<RuntimeConfigStore>();
-    kvcs_peer_ = std::make_unique<P2PKvcsPeer>(
-        master_client_, [this] { return !IsLocalService(); });
+    kvcs_peer_ =
+        std::make_unique<P2PKvcsPeer>([this] { return !IsLocalService(); });
 }
 
 std::optional<std::shared_ptr<P2PClientService>> P2PClientService::Create(
@@ -131,6 +131,10 @@ tl::expected<std::string, ErrorCode> P2PClientService::SerializeMetrics() {
     }
     std::string str;
     metrics_->serialize(str);
+    if (kvcs_peer_) {
+        if (!str.empty() && str.back() != '\n') str.push_back('\n');
+        str += kvcs_peer_->Metrics();
+    }
     return str;
 }
 
@@ -497,6 +501,7 @@ void P2PClientService::Destroy() {
     recovery_worker_.reset();
     async_route_notifier_.reset();
     if (data_manager_ != nullptr) {
+        kvcs_peer_->SetDataManager(nullptr);
         data_manager_->Destroy();
     }
     data_manager_.reset();
@@ -940,22 +945,16 @@ ErrorCode P2PClientService::InitStorage(const P2PClientConfig& config) {
         dm_metrics.key_retention = metrics_->key_retention;
     }
 
-    auto data_manager = DataManager::Create(dm_config, transfer_engine_,
-                                            std::move(callbacks), dm_metrics);
+    auto data_manager =
+        DataManager::Create(dm_config, transfer_engine_, std::move(callbacks),
+                            dm_metrics, kvcs_peer_->CommitConsumer());
     if (!data_manager) {
         LOG(ERROR) << "Failed to create DataManager: "
                    << toString(data_manager.error());
         return data_manager.error();
     }
     data_manager_ = std::move(data_manager.value());
-    data_manager_->SetWriteInputObserver([this](std::string_view key,
-                                                std::span<const Slice> slices,
-                                                bool known_host) {
-        if (!kvcs_peer_->IsEnabled()) return;
-        if (known_host || IsHostMemory(slices)) {
-            kvcs_peer_->OfferWrite(key, slices);
-        }
-    });
+    kvcs_peer_->SetDataManager(data_manager_.get());
 
     // Initialize route cache
     if (config.route_cache_max_memory_bytes > 0 &&
@@ -1056,15 +1055,14 @@ tl::expected<void, ErrorCode> P2PClientService::RegisterSharedHostBuffer(
     try {
         std::lock_guard lock(host_buffers_mutex_);
         shared_host_buffers_.insert_or_assign(reinterpret_cast<uintptr_t>(addr),
-                                              usable_size);
+                                              std::min(size, usable_size));
     } catch (...) {
         LOG(WARNING) << "Cannot record shared host buffer for KVCS";
     }
     return {};
 }
 
-bool P2PClientService::IsHostMemory(std::span<const Slice> slices) const {
-    std::lock_guard lock(host_buffers_mutex_);
+bool P2PClientService::IsHostMemoryLocked(std::span<const Slice> slices) const {
     auto contains = [](const Slice& slice, uintptr_t base, size_t length) {
         const auto addr = reinterpret_cast<uintptr_t>(slice.ptr);
         return addr >= base && addr - base <= length &&
@@ -1689,13 +1687,13 @@ ErrorCode P2PClientService::HandleStopEvent() {
     }
 
     LOG(INFO) << "P2PClientService::Stop() — begin";
+    (void)kvcs_peer_->SetEnabled(false);
     if (heartbeat.joinable()) {
         heartbeat.join();
     }
     // HTTP handlers may need lifecycle_mutex_ to reject a late registration.
     local_inflight_tracker_.Wait();
     StopHttpServer();
-    (void)kvcs_peer_->SetEnabled(false);
     ErrorCode error = ErrorCode::OK;
     {
         MutexLocker lk(&lifecycle_mutex_);
@@ -2560,14 +2558,12 @@ P2PClientService::BatchGet(const std::vector<std::string>& keys,
         auto buffer = allocator->allocate(size);
         if (!buffer) return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
         std::vector<Slice> slices{{buffer->ptr(), size}};
-        if (!IsHostMemory(slices)) {
-            return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
-        }
         handle.read_buf = std::make_shared<BufferHandle>(std::move(*buffer));
         return slices;
     };
     return BatchGetImpl<std::shared_ptr<BufferHandle>>(
-        keys, create_handles, extract_buf, prepare_cold);
+        keys, create_handles, extract_buf, [](size_t) { return true; },
+        prepare_cold);
 }
 
 // TODO:
@@ -2611,6 +2607,17 @@ std::vector<tl::expected<int64_t, ErrorCode>> P2PClientService::BatchGet(
         return BatchCreateGetHandles(keys, all_slices, config);
     };
     auto extract_size = [](ReadTaskHandle& h) { return h.data_size; };
+    auto cold_eligible = [&](size_t i) {
+        // Any nonempty object must touch the first nonempty destination. The
+        // exact remainder is checked after the cold object size is known.
+        for (const auto& slice : all_slices[i]) {
+            if (slice.size == 0) continue;
+            const Slice first_byte{slice.ptr, 1};
+            std::lock_guard lock(host_buffers_mutex_);
+            return IsHostMemoryLocked({&first_byte, 1});
+        }
+        return false;
+    };
     auto prepare_cold =
         [&](size_t i, size_t remaining,
             ReadTaskHandle&) -> tl::expected<std::vector<Slice>, ErrorCode> {
@@ -2625,20 +2632,18 @@ std::vector<tl::expected<int64_t, ErrorCode>> P2PClientService::BatchGet(
             remaining -= bytes;
         }
         if (remaining) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-        if (!IsHostMemory(slices)) {
-            return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
-        }
         return slices;
     };
     return BatchGetImpl<int64_t>(keys, create_handles, extract_size,
-                                 prepare_cold);
+                                 cold_eligible, prepare_cold);
 }
 
 template <typename ResultT, typename CreateHandlesFn, typename ExtractFn,
-          typename PrepareColdFn>
+          typename ColdEligibleFn, typename PrepareColdFn>
 std::vector<tl::expected<ResultT, ErrorCode>> P2PClientService::BatchGetImpl(
     const std::vector<std::string>& keys, CreateHandlesFn&& create_handles,
-    ExtractFn&& extract, PrepareColdFn&& prepare_cold) {
+    ExtractFn&& extract, ColdEligibleFn&& cold_eligible,
+    PrepareColdFn&& prepare_cold) {
     ScopedVLogTimer timer(1, "P2PClientService::BatchGet");
     timer.LogRequest("batch_size=", keys.size());
 
@@ -2701,70 +2706,48 @@ std::vector<tl::expected<ResultT, ErrorCode>> P2PClientService::BatchGetImpl(
             }  // end for
 
             if (!IsLocalService() && kvcs_peer_->IsEnabled()) {
-                std::vector<std::string_view> miss_keys;
+                std::vector<std::string> miss_keys;
                 std::vector<size_t> miss_indices;
                 for (size_t i = 0; i < results.size(); ++i) {
                     if (!results[i] &&
-                        results[i].error() == ErrorCode::OBJECT_NOT_FOUND) {
+                        results[i].error() == ErrorCode::OBJECT_NOT_FOUND &&
+                        cold_eligible(i)) {
                         handles[i] =
                             tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
                         miss_keys.push_back(keys[i]);
                         miss_indices.push_back(i);
                     }
                 }
-                if (auto lease = miss_keys.empty() ? std::nullopt
-                                                   : kvcs_peer_->AdmitRead();
-                    lease) {
-                    const auto layouts =
-                        master_client_.BatchGetKvcsLayout(miss_keys);
-                    std::vector<P2PKvcsPeer::ReadRequest> reads;
-                    std::vector<size_t> read_indices;
+                if (!miss_keys.empty()) {
+                    // The peer owns all worker destinations. Only copy after
+                    // a complete read; cold failures leave the ordinary miss.
+                    auto cold = kvcs_peer_->Read(miss_keys);
                     for (size_t j = 0; j < miss_indices.size(); ++j) {
+                        if (IsLocalService()) break;
+                        if (j >= cold.size() || !cold[j] || !*cold[j]) continue;
+                        const auto& bytes = **cold[j];
+                        if (bytes.empty() || bytes.size() > INT64_MAX) continue;
                         const auto i = miss_indices[j];
-                        if (!layouts[j]) {
-                            if (layouts[j].error() !=
-                                ErrorCode::UNAVAILABLE_IN_CURRENT_MODE) {
-                                results[i] =
-                                    tl::make_unexpected(layouts[j].error());
-                            }
-                            continue;
-                        }
-                        const auto& layout = *layouts[j];
-                        if (layout.object_size == 0 ||
-                            layout.object_size > SIZE_MAX ||
-                            layout.object_size > INT64_MAX ||
-                            layout.chunk_size == 0 ||
-                            layout.chunk_size > layout.object_size ||
-                            IsZeroUUID(layout.generation)) {
-                            results[i] =
-                                tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-                            continue;
-                        }
                         ReadTaskHandle handle;
-                        handle.data_size = layout.object_size;
-                        auto slices =
-                            prepare_cold(i, layout.object_size, handle);
+                        handle.data_size = static_cast<int64_t>(bytes.size());
+                        auto slices = prepare_cold(i, bytes.size(), handle);
                         if (!slices) {
-                            results[i] = tl::make_unexpected(slices.error());
+                            VLOG(1)
+                                << "Cannot prepare cold read destination, key="
+                                << keys[i] << ", error=" << slices.error();
                             continue;
+                        }
+                        {
+                            std::lock_guard lock(host_buffers_mutex_);
+                            if (!IsHostMemoryLocked(*slices)) continue;
+                            const auto* src = bytes.data();
+                            for (const auto& slice : *slices) {
+                                std::memcpy(slice.ptr, src, slice.size);
+                                src += slice.size;
+                            }
                         }
                         handles[i] = std::move(handle);
-                        reads.push_back({layout, std::move(*slices)});
-                        read_indices.push_back(i);
-                    }
-                    if (!reads.empty()) {
-                        const auto statuses = lease->Read(reads);
-                        for (size_t j = 0; j < read_indices.size(); ++j) {
-                            const auto i = read_indices[j];
-                            const auto error = j < statuses.size()
-                                                   ? statuses[j]
-                                                   : ErrorCode::INTERNAL_ERROR;
-                            if (error == ErrorCode::OK) {
-                                results[i] = extract(*handles[i]);
-                            } else {
-                                results[i] = tl::make_unexpected(error);
-                            }
-                        }
+                        results[i] = extract(*handles[i]);
                     }
                 }
             }
@@ -3493,23 +3476,28 @@ std::vector<tl::expected<bool, ErrorCode>> P2PClientService::BatchIsExist(
         return results;
     }
 
-    if (!miss_keys.empty()) {
-        auto lease = kvcs_peer_->AdmitRead();
-        if (!lease) {
-            auto master_results = master_client_.BatchExistKey(miss_keys);
-            for (size_t j = 0; j < miss_indices.size(); ++j) {
-                results[miss_indices[j]] = master_results[j];
-            }
-            return results;
-        }
-        auto master_results = master_client_.BatchQueryMetadata(
-            {std::move(miss_keys), P2PMetadataQuery::EXISTS});
+    if (miss_keys.empty()) return results;
+    const auto ordinary = master_client_.BatchExistKey(miss_keys);
+    for (size_t j = 0; j < miss_indices.size(); ++j) {
+        results[miss_indices[j]] = ordinary[j];
+    }
+    if (!IsLocalService() && kvcs_peer_->IsEnabled()) {
+        std::vector<std::string> cold_keys;
+        std::vector<size_t> cold_indices;
         for (size_t j = 0; j < miss_indices.size(); ++j) {
-            const auto& result = master_results[j];
-            if (result) {
-                results[miss_indices[j]] = *result != 0;
-            } else {
-                results[miss_indices[j]] = tl::make_unexpected(result.error());
+            if (ordinary[j] && !*ordinary[j]) {
+                cold_keys.push_back(keys[miss_indices[j]]);
+                cold_indices.push_back(miss_indices[j]);
+            }
+        }
+        if (!cold_keys.empty()) {
+            const auto cold = kvcs_peer_->CheckExists(cold_keys);
+            if (!IsLocalService()) {
+                for (size_t j = 0; j < cold_indices.size(); ++j) {
+                    if (j < cold.size() && cold[j] && *cold[j]) {
+                        results[cold_indices[j]] = true;
+                    }
+                }
             }
         }
     }
@@ -3530,13 +3518,16 @@ tl::expected<uint64_t, ErrorCode> P2PClientService::GetObjectSize(
     if (local.error() != ErrorCode::OBJECT_NOT_FOUND || IsLocalService()) {
         return tl::make_unexpected(local.error());
     }
-    if (auto lease = kvcs_peer_->AdmitRead(); lease) {
-        return master_client_
-            .BatchQueryMetadata({{key}, P2PMetadataQuery::OBJECT_SIZE})
-            .front();
-    }
     const auto routes = master_client_.GetReadRoute(key, {});
     if (!routes) {
+        if (routes.error() == ErrorCode::OBJECT_NOT_FOUND &&
+            !IsLocalService() && kvcs_peer_->IsEnabled()) {
+            const auto cold = kvcs_peer_->LookupSizes({key});
+            if (!IsLocalService() && !cold.empty() && cold.front() &&
+                *cold.front() != 0) {
+                return *cold.front();
+            }
+        }
         return tl::make_unexpected(routes.error());
     }
     if (routes->empty()) {

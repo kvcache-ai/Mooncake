@@ -1,20 +1,22 @@
 #pragma once
 
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
-#include <optional>
-#include <span>
-#include <string_view>
+#include <string>
 #include <vector>
 
 #include <ylt/util/tl/expected.hpp>
 
-#include "common/p2p_rpc_types.h"
+#include "common/types.h"
 
 namespace mooncake {
 
+class DataManager;
+class EventConsumer;
 class P2PKvcsDriver;
-class P2PMasterClient;
 struct P2PKvcsDriverConfig;
 
 class P2PKvcsPeer {
@@ -24,47 +26,25 @@ class P2PKvcsPeer {
     using DriverFactory =
         std::function<tl::expected<std::unique_ptr<P2PKvcsDriver>, ErrorCode>(
             const P2PKvcsDriverConfig&)>;
+    using ReadBuffer = std::shared_ptr<const std::vector<std::byte>>;
 
-    // The master and the state observed by online must outlive the peer. The
-    // online predicate must be safe to call concurrently from worker threads.
-    explicit P2PKvcsPeer(P2PMasterClient& master, std::function<bool()> online);
-    P2PKvcsPeer(P2PMasterClient& master, std::function<bool()> online,
-                DriverFactory driver_factory);
+    explicit P2PKvcsPeer(std::function<bool()> online);
+    P2PKvcsPeer(
+        std::function<bool()> online, DriverFactory driver_factory,
+        std::chrono::milliseconds write_timeout = std::chrono::seconds(30));
     ~P2PKvcsPeer();
 
+    EventConsumer* CommitConsumer();
+    void SetDataManager(DataManager* manager);
     [[nodiscard]] ErrorCode SetEnabled(bool enabled);
     [[nodiscard]] bool IsEnabled() const;
-
-    // Host memory only. All retained bytes are copied before returning.
-    void OfferWrite(std::string_view key,
-                    std::span<const Slice> slices) noexcept;
-
-    struct ReadRequest {
-        P2PKvcsLayout layout;
-        std::vector<Slice> slices;
-    };
-
-    class ReadLease {
-       public:
-        ReadLease(ReadLease&& other) noexcept;
-        ReadLease& operator=(ReadLease&& other) noexcept;
-        ~ReadLease();
-
-        // Destinations must remain valid until Read returns.
-        [[nodiscard]] std::vector<ErrorCode> Read(
-            const std::vector<ReadRequest>& requests) const;
-
-       private:
-        friend class P2PKvcsPeer;
-        explicit ReadLease(Impl& impl) : impl_(&impl) {}
-        Impl* impl_;
-    };
-
-    // Hold across synchronous Master lookup (or a cold business Query) and
-    // any subsequent Read. Release before disabling on this same thread.
-    [[nodiscard]] std::optional<ReadLease> AdmitRead();
-    [[nodiscard]] std::vector<ErrorCode> Read(
-        const std::vector<ReadRequest>& requests);
+    [[nodiscard]] std::vector<tl::expected<bool, ErrorCode>> CheckExists(
+        const std::vector<std::string>& keys);
+    [[nodiscard]] std::vector<tl::expected<uint64_t, ErrorCode>> LookupSizes(
+        const std::vector<std::string>& keys);
+    [[nodiscard]] std::vector<tl::expected<ReadBuffer, ErrorCode>> Read(
+        const std::vector<std::string>& keys);
+    [[nodiscard]] std::string Metrics() const;
 
    private:
     std::unique_ptr<Impl> impl_;

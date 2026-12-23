@@ -2,8 +2,11 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -41,14 +44,20 @@ class P2PKvcsDriver {
     // Calls may run concurrently. The caller keeps inputs and CPU-accessible
     // slice storage alive until return, including after the deadline while
     // submitted I/O drains. Get destinations must not alias concurrent writes
-    // or one another; their contents are unspecified on failure.
+    // or one another; their contents are unspecified on failure. A completed
+    // SDK timeout is TRANSFER_FAIL; expiry before SDK admission is RPC_FAIL.
     virtual std::vector<ErrorCode> Get(const std::vector<P2PKvcsIo>& requests,
                                        Deadline deadline) = 0;
     virtual std::vector<ErrorCode> Put(const std::vector<P2PKvcsIo>& requests,
                                        Deadline deadline) = 0;
-    // Probe uses only the keys and layouts, never the slices. SDK 1.0.2
-    // conflates absence with failures, so its negative probes are uncertain.
-    virtual std::vector<ErrorCode> Probe(const std::vector<P2PKvcsIo>& requests,
+    // The sink runs on read workers; data is valid only within the callback.
+    using ValueSink =
+        std::function<ErrorCode(size_t, std::span<const std::byte>)>;
+    virtual std::vector<ErrorCode> ReadValues(
+        const std::vector<std::string>& keys, Deadline deadline,
+        const ValueSink& sink) = 0;
+    // Query reports presence of physical keys, not their sizes.
+    virtual std::vector<ErrorCode> Query(const std::vector<std::string>& keys,
                                          Deadline deadline) = 0;
 
    protected:

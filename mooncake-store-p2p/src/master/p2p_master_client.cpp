@@ -53,31 +53,6 @@ struct RpcNameTraits<&P2PMasterRpcService::BatchExistKey> {
 };
 
 template <>
-struct RpcNameTraits<&P2PMasterRpcService::RegisterKvcsObjects> {
-    static constexpr const char* value = "RegisterKvcsObjects";
-};
-
-template <>
-struct RpcNameTraits<&P2PMasterRpcService::BatchGetKvcsLayout> {
-    static constexpr const char* value = "BatchGetKvcsLayout";
-};
-
-template <>
-struct RpcNameTraits<&P2PMasterRpcService::BatchQueryMetadata> {
-    static constexpr const char* value = "BatchQueryMetadata";
-};
-
-template <>
-struct RpcNameTraits<&P2PMasterRpcService::PullKvcsProbeBatch> {
-    static constexpr const char* value = "PullKvcsProbeBatch";
-};
-
-template <>
-struct RpcNameTraits<&P2PMasterRpcService::ReportKvcsProbeMissing> {
-    static constexpr const char* value = "ReportKvcsProbeMissing";
-};
-
-template <>
 struct RpcNameTraits<&P2PMasterRpcService::BatchQueryIp> {
     static constexpr const char* value = "BatchQueryIp";
 };
@@ -311,90 +286,6 @@ std::vector<tl::expected<bool, ErrorCode>> P2PMasterClient::BatchExistKey(
                       tl::make_unexpected(ErrorCode::RPC_FAIL));
     }
     return result;
-}
-
-std::vector<tl::expected<void, ErrorCode>> P2PMasterClient::RegisterKvcsObjects(
-    const std::vector<P2PKvcsRegistration>& objects) {
-    if (objects.empty()) return {};
-    auto results =
-        invoke_batch_rpc<&P2PMasterRpcService::RegisterKvcsObjects, void>(
-            objects.size(), objects);
-    if (results.size() != objects.size()) {
-        LOG(ERROR) << "RegisterKvcsObjects RPC returned inconsistent result";
-        return std::vector<tl::expected<void, ErrorCode>>(
-            objects.size(), tl::make_unexpected(ErrorCode::RPC_FAIL));
-    }
-    return results;
-}
-
-std::vector<tl::expected<P2PKvcsLayout, ErrorCode>>
-P2PMasterClient::BatchGetKvcsLayout(const std::vector<std::string_view>& keys) {
-    if (keys.empty()) return {};
-    auto results = invoke_batch_rpc<&P2PMasterRpcService::BatchGetKvcsLayout,
-                                    P2PKvcsLayout>(keys.size(), keys);
-    if (results.size() != keys.size()) {
-        LOG(ERROR) << "BatchGetKvcsLayout RPC returned inconsistent result";
-        return std::vector<tl::expected<P2PKvcsLayout, ErrorCode>>(
-            keys.size(), tl::make_unexpected(ErrorCode::RPC_FAIL));
-    }
-    return results;
-}
-
-std::vector<tl::expected<uint64_t, ErrorCode>>
-P2PMasterClient::BatchQueryMetadata(const P2PBatchQueryMetadataRequest& req) {
-    if (req.keys.empty()) return {};
-    auto results =
-        invoke_batch_rpc<&P2PMasterRpcService::BatchQueryMetadata, uint64_t,
-                         /*OptionalHandler=*/true>(req.keys.size(), req);
-    if (results.size() != req.keys.size()) {
-        LOG(ERROR) << "BatchQueryMetadata RPC returned inconsistent result";
-        return std::vector<tl::expected<uint64_t, ErrorCode>>(
-            req.keys.size(), tl::make_unexpected(ErrorCode::RPC_FAIL));
-    }
-    if (results.front() ||
-        results.front().error() != ErrorCode::NOT_IMPLEMENTED) {
-        return results;
-    }
-
-    // Older Masters have only ordinary replica metadata.
-    if (req.query == P2PMetadataQuery::EXISTS) {
-        const auto exists = BatchExistKey(req.keys);
-        for (size_t i = 0; i < exists.size(); ++i) {
-            if (exists[i]) {
-                results[i] = static_cast<uint64_t>(*exists[i]);
-            } else {
-                results[i] = tl::make_unexpected(exists[i].error());
-            }
-        }
-    } else if (req.query == P2PMetadataQuery::OBJECT_SIZE) {
-        for (size_t i = 0; i < req.keys.size(); ++i) {
-            const auto routes = GetReadRoute(req.keys[i], {});
-            if (!routes) {
-                results[i] = tl::make_unexpected(routes.error());
-            } else if (routes->empty()) {
-                LOG(ERROR) << "Empty read route, key=" << req.keys[i];
-                results[i] = tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-            } else {
-                results[i] = routes->front().object_size;
-            }
-        }
-    } else {
-        results.assign(req.keys.size(),
-                       tl::make_unexpected(ErrorCode::INVALID_PARAMS));
-    }
-    return results;
-}
-
-tl::expected<std::vector<P2PKvcsProbeItem>, ErrorCode>
-P2PMasterClient::PullKvcsProbeBatch() {
-    return invoke_rpc<&P2PMasterRpcService::PullKvcsProbeBatch,
-                      std::vector<P2PKvcsProbeItem>>();
-}
-
-tl::expected<uint64_t, ErrorCode> P2PMasterClient::ReportKvcsProbeMissing(
-    const std::vector<P2PKvcsProbeMissing>& missing) {
-    return invoke_rpc<&P2PMasterRpcService::ReportKvcsProbeMissing, uint64_t>(
-        missing);
 }
 
 tl::expected<

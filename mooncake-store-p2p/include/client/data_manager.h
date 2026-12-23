@@ -21,7 +21,6 @@
 #include <mutex>
 #include <optional>
 #include <regex>
-#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -172,18 +171,22 @@ class DataManager final {
     // ================================================================
 
     // Return a fully initialized manager or the initialization error.
+    // The caller owns commit_consumer and keeps it alive through Stop().
     static tl::expected<std::unique_ptr<DataManager>, ErrorCode> Create(
         const DataManagerOptions& config,
         std::shared_ptr<TransferEngine> transfer_engine,
-        MetadataCallbacks callbacks, DataManagerMetrics metrics = {});
+        MetadataCallbacks callbacks, DataManagerMetrics metrics = {},
+        EventConsumer* commit_consumer = nullptr);
 
     // Direct construction from typed options requires a subsequent Init().
+    // The same commit_consumer lifetime rule applies.
     DataManager(const DataManagerOptions& config,
                 std::shared_ptr<TransferEngine> transfer_engine,
                 MetadataCallbacks callbacks,
                 std::shared_ptr<TierMetric> tier_metric = nullptr,
                 std::shared_ptr<KeyRetentionMetric> key_retention = nullptr,
-                std::shared_ptr<Clock> clock = std::make_shared<SteadyClock>());
+                std::shared_ptr<Clock> clock = std::make_shared<SteadyClock>(),
+                EventConsumer* commit_consumer = nullptr);
 
     /** Stops background work and releases the tiers. */
     ~DataManager();
@@ -236,6 +239,11 @@ class DataManager final {
     /** Exact existence check; never satisfied from a cached presence hint. */
     bool Exist(std::string_view key,
                std::optional<UUID> tier_id = std::nullopt) const;
+
+    // Pin exactly the replica named by the token without reading its bytes or
+    // recording an access. Returns OBJECT_NOT_FOUND for stale tokens.
+    tl::expected<ImmutableBlock, ErrorCode> MatchCommit(
+        const BlockToken& token) const;
 
     tl::expected<void, ErrorCode> Delete(
         std::string_view key, std::optional<UUID> tier_id = std::nullopt,
@@ -347,15 +355,6 @@ class DataManager final {
     /** Later calls replace earlier ones; an empty function disables rectify. */
     void SetRectifyCallback(RectifyRouteCallback fn);
 
-    using WriteInputObserver = std::function<void(
-        std::string_view, std::span<const Slice>, bool known_host)>;
-
-    // Install before publication; consume borrowed bytes of successful writes
-    // synchronously.
-    void SetWriteInputObserver(WriteInputObserver observer) {
-        write_input_observer_ = std::move(observer);
-    }
-
     /** Snapshot of the DataManager counters. */
     DataManagerStats Metrics() const;
 
@@ -405,9 +404,10 @@ class DataManager final {
         std::string_view key) const;
 
     /** Commit a completed block under a fresh canonical registration. */
-    tl::expected<void, ErrorCode> CommitBlock(
-        const std::string& key, TilerManager& tiler, CompletedBlock&& block,
-        size_t size_bytes, std::span<const Slice> source = {});
+    tl::expected<void, ErrorCode> CommitBlock(const std::string& key,
+                                              TilerManager& tiler,
+                                              CompletedBlock&& block,
+                                              size_t size_bytes);
 
     /**
      * @brief Resolve the tiler a forward write should land on.
@@ -442,11 +442,6 @@ class DataManager final {
     /** Resolve the source and, if needed, stage it into addressable memory. */
     tl::expected<RemoteReadPlan, ErrorCode> PrepareRemoteRead(
         std::string_view key);
-
-    void NotifyWriteInput(std::string_view key, std::span<const Slice> slices,
-                          bool known_host = false) const noexcept;
-    void NotifyWriteInput(std::string_view key, void* data,
-                          size_t size) const noexcept;
 
     void NotifyAddReplica(const std::string& key, const UUID& tier_id,
                           size_t size);
@@ -498,7 +493,6 @@ class DataManager final {
     std::unique_ptr<TransferCoordinator> transfer_coordinator_;
 
     MetadataCallbacks metadata_callbacks_;
-    WriteInputObserver write_input_observer_;
     mutable std::mutex rectify_mu_;
     RectifyRouteCallback rectify_callback_;
 
@@ -533,6 +527,7 @@ class DataManager final {
     // register with, so they outlive neither.
     std::unique_ptr<EventConsumer> offload_consumer_;
     std::unique_ptr<EventConsumer> onboard_consumer_;
+    EventConsumer* const commit_consumer_;  // Borrowed through Stop().
     std::shared_ptr<EventCenter> event_center_;
     std::unique_ptr<MigrationEngine> migration_engine_;
     std::unique_ptr<EvictEngine> evict_engine_;

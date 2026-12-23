@@ -68,15 +68,6 @@ class P2PMasterRpcService final {
 
     std::vector<tl::expected<bool, ErrorCode>> BatchExistKey(
         const std::vector<std::string_view>& keys);
-    std::vector<tl::expected<void, ErrorCode>> RegisterKvcsObjects(
-        const std::vector<P2PKvcsRegistration>& objects);
-    std::vector<tl::expected<P2PKvcsLayout, ErrorCode>> BatchGetKvcsLayout(
-        const std::vector<std::string_view>& keys);
-    std::vector<tl::expected<uint64_t, ErrorCode>> BatchQueryMetadata(
-        const P2PBatchQueryMetadataRequest& req);
-    tl::expected<std::vector<P2PKvcsProbeItem>, ErrorCode> PullKvcsProbeBatch();
-    tl::expected<uint64_t, ErrorCode> ReportKvcsProbeMissing(
-        const std::vector<P2PKvcsProbeMissing>& missing);
 
     tl::expected<
         std::unordered_map<UUID, std::vector<std::string>, boost::hash<UUID>>,

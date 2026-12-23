@@ -1,69 +1,106 @@
 #include "client/p2p_kvcs_peer.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <charconv>
 #include <chrono>
 #include <condition_variable>
-#include <cstddef>
 #include <cstdlib>
-#include <cstring>
-#include <list>
+#include <deque>
+#include <future>
 #include <mutex>
-#include <string>
+#include <optional>
+#include <span>
+#include <sstream>
+#include <string_view>
 #include <thread>
 #include <utility>
 
 #include <glog/logging.h>
+#ifdef MOONCAKE_P2P_WITH_KVCS
+#include <openssl/sha.h>
+#endif
 
+#include "client/data_manager.h"
+#include "client/data_manager/event_center.h"
 #include "client/p2p_kvcs_driver.h"
-#include "master/p2p_master_client.h"
 
 namespace mooncake {
 namespace {
 
-using Clock = std::chrono::steady_clock;
+using ColdClock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
+
+using Deadline = ColdClock::time_point;
+using SizeResult = tl::expected<std::optional<uint64_t>, ErrorCode>;
+enum class ReadPurpose { kExists, kSize, kGet };
+using ReadBuffer = P2PKvcsPeer::ReadBuffer;
+using Bytes = std::vector<std::byte>;
+using Manifest = std::array<std::byte, sizeof(uint64_t)>;
+using Counter = std::atomic<uint64_t>;
 
 constexpr size_t kMaxColdKeyBytes = 4096;
 constexpr size_t kMaxNamespaceBytes = 64;
-constexpr size_t kWriteBudgetBytes = 128 * 1024 * 1024;
-constexpr size_t kWriteBudgetItems = 256;
-constexpr size_t kWriteBatchBytes = 64 * 1024 * 1024;
+constexpr size_t kBufferBudgetBytes = 128 * 1024 * 1024;
+constexpr size_t kStageItems = 256;
+constexpr size_t kWriteItems = 256;
 constexpr size_t kWriteBatchItems = 32;
-constexpr uint64_t kWriteChunkBytes = 4 * 1024 * 1024;
+constexpr size_t kMaxObjectBytes = 64 * 1024 * 1024;
+constexpr size_t kChunkBytes = 4 * 1024 * 1024;
+constexpr size_t kReadJobs = 8;
+constexpr size_t kReadKeys = 4096;
+constexpr size_t kMaxRuntimes = 64;
 constexpr auto kWriteQueueTtl = 5s;
-constexpr auto kDataTimeout = 30s;
-constexpr int kRegisterRetries = 1;
-constexpr auto kRegisterRetryDelay = 100ms;
-
-constexpr size_t kMaxProbeBatchItems = 4096;
-constexpr int kProbeKeysPerSecond = 10000;
-constexpr auto kProbeKeyInterval =
-    std::chrono::ceil<Clock::duration>(1'000'000us / kProbeKeysPerSecond);
-constexpr int kProbeRetries = 2;
-constexpr auto kProbeTimeout = 5s;
-constexpr auto kProbeIdleDelay = 250ms;
+constexpr auto kCircuitCooldown = 1s;
+constexpr unsigned kCircuitFailures = 3;
+constexpr auto kUnavailable = ErrorCode::UNAVAILABLE_IN_CURRENT_MODE;
+constexpr auto kMiss = ErrorCode::OBJECT_NOT_FOUND;
 
 // The default targets the shared KVCacheStore mount, not EFC-local storage.
 constexpr uint32_t kDefaultMountpointIndex = 1;
 
 struct PeerConfig {
     P2PKvcsDriverConfig driver;
-    std::string key_namespace;
+    std::string key_prefix;
+    std::chrono::milliseconds read_timeout = 100ms;
+    std::chrono::milliseconds write_timeout{};
 };
+
+void AppendHex(std::string& out, std::string_view bytes) {
+    constexpr char kHex[] = "0123456789abcdef";
+    for (unsigned char byte : bytes) {
+        out.push_back(kHex[byte >> 4]);
+        out.push_back(kHex[byte & 0xf]);
+    }
+}
 
 std::optional<PeerConfig> LoadConfig() {
     const char* socket = std::getenv("MOONCAKE_KVCS_EFC_SOCKET");
     const char* name = std::getenv("MOONCAKE_KVCS_NAMESPACE");
+    const std::string_view ns = name && *name ? name : "default";
     PeerConfig config{
         {socket && *socket ? socket : "/var/run/kvcs/efc-grpc.sock",
          kDefaultMountpointIndex},
-        name && *name ? name : "default"};
-    if (config.key_namespace.size() > kMaxNamespaceBytes) {
+        "mc1:"};
+    if (ns.size() > kMaxNamespaceBytes) {
         LOG(ERROR) << "MOONCAKE_KVCS_NAMESPACE exceeds " << kMaxNamespaceBytes
                    << " bytes";
         return std::nullopt;
+    }
+    AppendHex(config.key_prefix, ns);
+    config.key_prefix.append(".p2p-v2-");
+    if (const char* timeout = std::getenv("MOONCAKE_KVCS_COLD_TIMEOUT_MS")) {
+        const std::string_view text(timeout);
+        const auto* end = text.data() + text.size();
+        int ms = 0;
+        const auto result = std::from_chars(text.data(), end, ms);
+        if (result.ec != std::errc{} || result.ptr != end || ms < 1 ||
+            ms > 30000) {
+            LOG(ERROR) << "MOONCAKE_KVCS_COLD_TIMEOUT_MS must be in [1, 30000]";
+            return std::nullopt;
+        }
+        config.read_timeout = std::chrono::milliseconds(ms);
     }
     if (const char* index = std::getenv("MOONCAKE_KVCS_MOUNTPOINT_INDEX")) {
         const std::string_view text(index);
@@ -78,66 +115,961 @@ std::optional<PeerConfig> LoadConfig() {
     return config;
 }
 
-void AppendHex(std::string& out, std::string_view bytes) {
-    constexpr char kHex[] = "0123456789abcdef";
-    for (unsigned char byte : bytes) {
-        out.push_back(kHex[byte >> 4]);
-        out.push_back(kHex[byte & 0xf]);
-    }
+bool ValidKey(std::string_view key) {
+    return !key.empty() && key.size() <= kMaxColdKeyBytes;
 }
 
-std::string EncodeRoot(std::string_view key_namespace, const UUID& generation) {
-    std::string ref = "p2p-kvcs-v1-";
-    constexpr char kHex[] = "0123456789abcdef";
-    // Format the wire fields, not native memory, so all peers derive the same
-    // physical name from the same layout regardless of host byte order.
-    for (const auto word : {generation.first, generation.second}) {
-        for (int shift = 60; shift >= 0; shift -= 4) {
-            ref.push_back(kHex[(word >> shift) & 0xf]);
-        }
+std::string EncodeRoot(const std::string& prefix, std::string_view key) {
+#ifdef MOONCAKE_P2P_WITH_KVCS
+    std::array<unsigned char, SHA256_DIGEST_LENGTH> digest;
+    if (!SHA256(reinterpret_cast<const unsigned char*>(key.data()), key.size(),
+                digest.data())) {
+        return {};
     }
-    // Same codec as no-health's EncodeKvcsKey (mc1:<hex tenant>.<hex key>).
-    std::string root = "mc1:";
-    root.reserve(root.size() + (key_namespace.size() + ref.size()) * 2 + 1);
-    AppendHex(root, key_namespace);
-    root.push_back('.');
-    AppendHex(root, ref);
+    auto root = prefix;
+    AppendHex(root,
+              {reinterpret_cast<const char*>(digest.data()), digest.size()});
     return root;
+#else
+    (void)prefix;
+    (void)key;
+    return {};
+#endif
 }
 
-bool ValidLayout(const P2PKvcsLayout& layout) {
-    return layout.chunk_size != 0 && layout.chunk_size <= layout.object_size &&
-           layout.generation != UUID{};
+Manifest EncodeLength(uint64_t length) {
+    Manifest bytes{};
+    for (auto& byte : bytes) {
+        byte = static_cast<std::byte>(length & 0xff);
+        length >>= 8;
+    }
+    return bytes;
 }
 
-bool IsRetryableProbeError(ErrorCode code) {
-    return code == ErrorCode::RPC_FAIL || code == ErrorCode::TRANSFER_FAIL ||
-           code == ErrorCode::INTERNAL_ERROR;
+uint64_t DecodeLength(const Manifest& bytes) {
+    uint64_t length = 0;
+    for (auto it = bytes.rbegin(); it != bytes.rend(); ++it) {
+        length = (length << 8) | std::to_integer<uint64_t>(*it);
+    }
+    return length;
 }
+
+P2PKvcsIo MakeIo(std::string key, std::byte* data, size_t size) {
+    return {std::move(key), size, std::min(size, kChunkBytes), {{data, size}}};
+}
+
+template <typename Visit>
+void ForParts(const std::string& root, size_t size, Visit visit) {
+    for (size_t offset = 0, part = 0; offset < size;
+         offset += kChunkBytes, ++part) {
+        visit(
+            size <= kChunkBytes ? root : root + ".part_" + std::to_string(part),
+            offset, std::min(kChunkBytes, size - offset));
+    }
+}
+
+enum class DropReason : size_t {
+    kInline,
+    kStageFull,
+    kInvalid,
+    kStale,
+    kStageError,
+    kWriteFull,
+    kExpired,
+    kUnavailable,
+    kCount
+};
+
+struct IoMetrics {
+    Counter calls{0}, items{0}, bytes{0}, latency_us{0}, errors{0}, timeouts{0};
+};
+
+struct ReadMetrics {
+    Counter hits{0}, misses{0}, errors{0};
+};
+
+struct ColdMetrics {
+    Counter offered{0}, written{0}, write_errors{0}, write_timeouts{0};
+    std::array<Counter, static_cast<size_t>(DropReason::kCount)> drops{};
+    Counter stage_queue{0}, stage_inflight{0}, write_queue{0},
+        write_inflight{0};
+    Counter read_queue{0}, read_inflight{0};
+    Counter read_buffer_bytes{0}, write_buffer_bytes{0};
+    ReadMetrics data_read, lookup;
+    Counter read_timeouts{0};
+    Counter read_rejected{0}, degraded{0}, circuit_opened{0};
+    IoMetrics get, put, query;
+
+    void Drop(DropReason reason, size_t count = 1) {
+        drops[static_cast<size_t>(reason)] += count;
+    }
+
+    std::string Text() const {
+        std::ostringstream out;
+        const auto emit = [&](std::string_view name, const Counter& counter) {
+            out << "p2p_kvcs_cold_" << name << ' ' << counter.load() << '\n';
+        };
+        emit("write_offered_total", offered);
+        emit("write_written_total", written);
+        emit("write_errors_total", write_errors);
+        emit("write_timeouts_total", write_timeouts);
+        constexpr std::array reasons{"inline",  "stage_full",  "invalid",
+                                     "stale",   "stage_error", "write_full",
+                                     "expired", "unavailable"};
+        static_assert(reasons.size() ==
+                      static_cast<size_t>(DropReason::kCount));
+        for (size_t i = 0; i < reasons.size(); ++i) {
+            emit(std::string("write_dropped_total{reason=\"") + reasons[i] +
+                     "\"}",
+                 drops[i]);
+        }
+        emit("stage_queue", stage_queue);
+        emit("stage_inflight", stage_inflight);
+        emit("write_queue", write_queue);
+        emit("write_inflight", write_inflight);
+        emit("read_queue", read_queue);
+        emit("read_inflight", read_inflight);
+        emit("read_buffer_bytes", read_buffer_bytes);
+        emit("write_buffer_bytes", write_buffer_bytes);
+        const auto read = [&](const char* op, const ReadMetrics& stats) {
+            const auto label = std::string("{op=\"") + op + "\"}";
+            emit("read_hits_total" + label, stats.hits);
+            emit("read_misses_total" + label, stats.misses);
+            emit("read_errors_total" + label, stats.errors);
+        };
+        read("get", data_read);
+        read("lookup", lookup);
+        emit("read_timeouts_total", read_timeouts);
+        emit("read_rejected_total", read_rejected);
+        emit("degraded_total", degraded);
+        emit("circuit_opened_total", circuit_opened);
+        const auto io = [&](const char* op, const IoMetrics& stats) {
+            const auto label = std::string("{op=\"") + op + "\"}";
+            emit("io_calls_total" + label, stats.calls);
+            emit("io_items_total" + label, stats.items);
+            emit("io_bytes_total" + label, stats.bytes);
+            emit("io_latency_us_total" + label, stats.latency_us);
+            emit("io_errors_total" + label, stats.errors);
+            emit("io_timeouts_total" + label, stats.timeouts);
+        };
+        io("get", get);
+        io("put", put);
+        io("query", query);
+        return out.str();
+    }
+};
+
+bool BackendError(ErrorCode status) {
+    return status != ErrorCode::OK && status != kMiss &&
+           status != kUnavailable && status != ErrorCode::INVALID_KEY &&
+           status != ErrorCode::SHUTTING_DOWN;
+}
+
+struct ReadStorage {
+    struct Charge {
+        std::shared_ptr<ColdMetrics> metrics;
+        size_t size;
+        Charge(std::shared_ptr<ColdMetrics> metrics, size_t size)
+            : metrics(std::move(metrics)), size(size) {
+            this->metrics->read_buffer_bytes += size;
+        }
+        ~Charge() { metrics->read_buffer_bytes -= size; }
+    } charge;
+    Bytes bytes;
+
+    ReadStorage(const std::shared_ptr<ColdMetrics>& metrics, size_t size)
+        : charge(metrics, size), bytes(size) {}
+};
+
+struct ColdItem {
+    SizeResult size = tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+    ReadBuffer bytes;
+};
+
+struct ReadReply {
+    std::vector<ColdItem> items;
+    ErrorCode error = ErrorCode::OK;
+};
+
+struct ReadJob {
+    std::vector<std::string> roots;
+    Deadline deadline;
+    ReadPurpose purpose;
+    std::promise<ReadReply> reply;
+    // Runtime lock: a caller and worker can race to report a timeout.
+    size_t epoch = 0;
+    bool trial = false;
+    bool reported = false;
+};
 
 struct WriteJob {
-    std::string key;
-    P2PKvcsLayout layout;
-    std::unique_ptr<std::byte[]> bytes;
-    Clock::time_point expires;
+    std::string root;
+    Bytes bytes;
+    Deadline expires;
+};
 
-    size_t Charge() const { return key.size() + layout.object_size; }
+struct StageJob {
+    BlockToken token;
+    Deadline expires;
+};
+
+struct RuntimeSlot {
+    ~RuntimeSlot() {
+        if (held) --count;
+    }
+
+    static std::shared_ptr<RuntimeSlot> Acquire() {
+        auto slot = std::make_shared<RuntimeSlot>();
+        auto current = count.load();
+        while (current < kMaxRuntimes) {
+            if (count.compare_exchange_weak(current, current + 1)) {
+                slot->held = true;
+                return slot;
+            }
+        }
+        return {};
+    }
+
+    bool held = false;
+    static inline std::atomic<size_t> count{0};
+};
+
+// Workers own this runtime, not a peer, DataManager or caller buffer. A stuck
+// SDK call cannot be forced to stop. Keep its slot through driver destruction
+// so both repeated toggles and peer recreation have bounded retention.
+class ColdRuntime {
+   public:
+    ColdRuntime(std::shared_ptr<RuntimeSlot> slot,
+                std::unique_ptr<P2PKvcsDriver> driver,
+                std::shared_ptr<ColdMetrics> metrics, PeerConfig settings)
+        : config(std::move(settings)),
+          slot_(std::move(slot)),
+          driver_(std::move(driver)),
+          metrics_(std::move(metrics)) {}
+
+    static void Start(const std::shared_ptr<ColdRuntime>& runtime) {
+        std::lock_guard lock(runtime->mutex_);
+        const auto launch = [&](auto loop) {
+            std::thread worker([runtime, loop] {
+                (runtime.get()->*loop)();
+                runtime->WorkerDone();
+            });
+            ++runtime->workers_;
+            worker.detach();
+        };
+        launch(&ColdRuntime::ReadLoop);
+        launch(&ColdRuntime::WriteLoop);
+        launch(&ColdRuntime::WatchWrites);
+    }
+
+    void Close() {
+        std::deque<std::shared_ptr<ReadJob>> reads;
+        std::shared_ptr<ReadJob> active;
+        std::deque<WriteJob> writes;
+        {
+            std::lock_guard lock(mutex_);
+            closed_ = true;
+            if (driver_) driver_->StopAdmission();
+            reads.swap(reads_);
+            active = std::move(active_read_);
+            writes.swap(writes_);
+            metrics_->read_queue -= reads.size();
+            metrics_->write_queue -= writes.size();
+            metrics_->Drop(DropReason::kUnavailable, writes.size());
+            write_items_ -= writes.size();
+            for (const auto& job : writes) write_bytes_ -= job.bytes.size();
+            metrics_->write_buffer_bytes = write_bytes_;
+        }
+        cv_.notify_all();
+        if (active) active->reply.set_value({{}, ErrorCode::SHUTTING_DOWN});
+        for (auto& job : reads) {
+            job->reply.set_value({{}, ErrorCode::SHUTTING_DOWN});
+        }
+    }
+
+    ErrorCode EnqueueRead(const std::shared_ptr<ReadJob>& job) {
+        std::lock_guard lock(mutex_);
+        if (closed_) return ErrorCode::SHUTTING_DOWN;
+        if (open_ && (!CanTrial() || read_busy_ || !reads_.empty())) {
+            ++metrics_->degraded;
+            return kUnavailable;
+        }
+        if (reads_.size() >= kReadJobs) {
+            ++metrics_->read_rejected;
+            return kUnavailable;
+        }
+        reads_.push_back(job);
+        job->epoch = epoch_;
+        job->trial = trial_ = open_;
+        ++metrics_->read_queue;
+        cv_.notify_all();
+        return ErrorCode::OK;
+    }
+
+    void ReadTimedOut(ReadJob& job) {
+        std::lock_guard lock(mutex_);
+        FinishRead(job, true, true);
+        auto it = std::find_if(
+            reads_.begin(), reads_.end(),
+            [&](const auto& pending) { return pending.get() == &job; });
+        if (it != reads_.end()) {
+            reads_.erase(it);
+            --metrics_->read_queue;
+        }
+    }
+
+    bool ReserveWrite(size_t size) {
+        std::lock_guard lock(mutex_);
+        if (closed_ ||
+            (active_write_ && ColdClock::now() >= active_write_->deadline) ||
+            (open_ && (!CanTrial() || active_write_ || !writes_.empty()))) {
+            DropUnavailable();
+            return false;
+        }
+        if (write_items_ == kWriteItems ||
+            size > kBufferBudgetBytes - write_bytes_) {
+            metrics_->Drop(DropReason::kWriteFull);
+            return false;
+        }
+        ++write_items_;
+        write_bytes_ += size;
+        metrics_->write_buffer_bytes = write_bytes_;
+        return true;
+    }
+
+    bool EnqueueWrite(WriteJob job) {
+        std::lock_guard lock(mutex_);
+        if (closed_ ||
+            (active_write_ && ColdClock::now() >= active_write_->deadline) ||
+            (open_ && (!CanTrial() || active_write_ || !writes_.empty()))) {
+            DropUnavailable();
+            return false;
+        }
+        if (ColdClock::now() >= job.expires) {
+            metrics_->Drop(DropReason::kExpired);
+            return false;
+        }
+        writes_.push_back(std::move(job));
+        ++metrics_->write_queue;
+        cv_.notify_all();
+        return true;
+    }
+
+    void ReleaseWrite(size_t size) {
+        std::lock_guard lock(mutex_);
+        --write_items_;
+        write_bytes_ -= size;
+        metrics_->write_buffer_bytes = write_bytes_;
+    }
+
+    const PeerConfig config;
+
+   private:
+    void WorkerDone() {
+        std::unique_ptr<P2PKvcsDriver> driver;
+        {
+            std::lock_guard lock(mutex_);
+            if (--workers_ == 0) driver = std::move(driver_);
+        }
+        // Even SDK client destruction belongs to the background runtime.
+    }
+
+    void DropUnavailable() {
+        metrics_->Drop(DropReason::kUnavailable);
+        if (open_) ++metrics_->degraded;
+    }
+
+    bool CanTrial() const { return !trial_ && ColdClock::now() >= retry_at_; }
+
+    bool CanCall(Deadline deadline, bool trial) {
+        std::lock_guard lock(mutex_);
+        return !closed_ && (!open_ || (trial && trial_)) &&
+               ColdClock::now() < deadline;
+    }
+
+    // Ignore completions from before the most recent circuit transition.
+    void UpdateCircuit(size_t epoch, bool trial, bool failed) {
+        if (closed_ || epoch != epoch_) return;
+        if (trial) {
+            trial_ = false;
+            if (!failed) {
+                open_ = false;
+                failures_ = 0;
+                ++epoch_;
+                return;
+            }
+        } else if (open_) {
+            return;
+        } else if (!failed) {
+            failures_ = 0;
+            return;
+        } else if (++failures_ < kCircuitFailures) {
+            return;
+        }
+        open_ = true;
+        retry_at_ = ColdClock::now() + kCircuitCooldown;
+        ++epoch_;
+        ++metrics_->circuit_opened;
+    }
+
+    void FinishRead(ReadJob& job, bool timeout, bool failed) {
+        if (job.reported) return;
+        job.reported = true;
+        if (timeout) ++metrics_->read_timeouts;
+        UpdateCircuit(job.epoch, job.trial, failed);
+    }
+
+    template <typename Result, typename Call, typename Measure>
+    std::vector<Result> CallIo(size_t count, Deadline deadline, bool trial,
+                               IoMetrics& stats, Result failure, Call call,
+                               Measure measure) {
+        if (count == 0) return {};
+        if (!CanCall(deadline, trial))
+            return std::vector<Result>(count, failure);
+        const auto start = ColdClock::now();
+        ++stats.calls;
+        stats.items += count;
+        std::vector<Result> results;
+        try {
+            results = call();
+        } catch (...) {
+            LOG_EVERY_N(WARNING, 100) << "P2P KVCS driver call threw";
+        }
+        stats.latency_us +=
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                ColdClock::now() - start)
+                .count();
+        if (results.size() != count) {
+            stats.errors += count;
+            return std::vector<Result>(count, failure);
+        }
+        for (size_t i = 0; i < count; ++i) {
+            const auto [status, bytes] = measure(results[i], i);
+            stats.bytes += bytes;
+            if (BackendError(status)) ++stats.errors;
+            if (status == ErrorCode::TRANSFER_FAIL) ++stats.timeouts;
+        }
+        return results;
+    }
+
+    std::vector<ErrorCode> Query(const std::vector<std::string>& keys,
+                                 Deadline deadline, bool trial) {
+        return CallIo<ErrorCode>(
+            keys.size(), deadline, trial, metrics_->query, ErrorCode::RPC_FAIL,
+            [&] { return driver_->Query(keys, deadline); },
+            [](ErrorCode status, size_t) { return std::pair{status, 0}; });
+    }
+
+    std::vector<ErrorCode> ReadValues(const std::vector<std::string>& keys,
+                                      Deadline deadline, bool trial,
+                                      const P2PKvcsDriver::ValueSink& sink) {
+        std::vector<size_t> lengths(keys.size());
+        return CallIo<ErrorCode>(
+            keys.size(), deadline, trial, metrics_->get, ErrorCode::RPC_FAIL,
+            [&] {
+                return driver_->ReadValues(keys, deadline,
+                                           [&](size_t i, auto data) {
+                                               lengths[i] = data.size();
+                                               return sink(i, data);
+                                           });
+            },
+            [&](ErrorCode status, size_t i) {
+                return std::pair{status, lengths[i]};
+            });
+    }
+
+    std::vector<ErrorCode> DataIo(const std::vector<P2PKvcsIo>& io,
+                                  Deadline deadline, bool put = false,
+                                  bool trial = false) {
+        return CallIo<ErrorCode>(
+            io.size(), deadline, trial, put ? metrics_->put : metrics_->get,
+            ErrorCode::RPC_FAIL,
+            [&] {
+                return put ? driver_->Put(io, deadline)
+                           : driver_->Get(io, deadline);
+            },
+            [&](ErrorCode status, size_t i) {
+                return std::pair{
+                    put && status == ErrorCode::OBJECT_ALREADY_EXISTS
+                        ? ErrorCode::OK
+                        : status,
+                    status == ErrorCode::OK ? io[i].object_size : 0};
+            });
+    }
+
+    ReadReply Resolve(const ReadJob& job) {
+        ReadReply reply{std::vector<ColdItem>(job.roots.size())};
+        std::vector<std::string> physical;
+        std::vector<size_t> indices;
+        for (size_t i = 0; i < job.roots.size(); ++i) {
+            if (job.roots[i].empty()) {
+                reply.items[i].size =
+                    tl::make_unexpected(ErrorCode::INVALID_KEY);
+                continue;
+            }
+            indices.push_back(i);
+            physical.push_back(job.roots[i]);
+            physical.push_back(job.roots[i] + ".meta");
+        }
+        const auto presence = Query(physical, job.deadline, job.trial);
+        std::vector<Manifest> manifests(indices.size());
+        std::vector<P2PKvcsIo> meta_io;
+        std::vector<size_t> meta_indices;
+        const auto invalid = tl::make_unexpected(ErrorCode::INVALID_READ);
+        for (size_t j = 0; j < indices.size(); ++j) {
+            const auto i = indices[j];
+            auto& size = reply.items[i].size;
+            const auto root = presence[2 * j];
+            const auto meta = presence[2 * j + 1];
+            if (root != ErrorCode::OK && root != kMiss) {
+                size = tl::make_unexpected(root);
+            } else if (meta != ErrorCode::OK && meta != kMiss) {
+                size = tl::make_unexpected(meta);
+            } else if (root == ErrorCode::OK) {
+                // A root hit proves presence but does not provide a length.
+                size = meta == kMiss ? SizeResult(std::nullopt)
+                                     : SizeResult(invalid);
+            } else if (meta == kMiss) {
+                size = tl::make_unexpected(kMiss);
+            } else {
+                auto& bytes = manifests[meta_io.size()];
+                meta_io.push_back(
+                    MakeIo(physical[2 * j + 1], bytes.data(), bytes.size()));
+                meta_indices.push_back(i);
+            }
+        }
+        const auto status = DataIo(meta_io, job.deadline, false, job.trial);
+        for (size_t j = 0; j < status.size(); ++j) {
+            auto& size = reply.items[meta_indices[j]].size;
+            if (status[j] != ErrorCode::OK) {
+                size = tl::make_unexpected(status[j]);
+                continue;
+            }
+            const auto length = DecodeLength(manifests[j]);
+            size = length > kChunkBytes && length <= kMaxObjectBytes
+                       ? SizeResult(std::optional<uint64_t>(length))
+                       : SizeResult(invalid);
+        }
+        if (job.purpose == ReadPurpose::kGet) {
+            GetObjects(job, reply.items);
+        } else {
+            CheckParts(job, reply.items);
+        }
+        return reply;
+    }
+
+    void CheckParts(const ReadJob& job, std::vector<ColdItem>& items) {
+        std::vector<std::string> keys;
+        std::vector<size_t> owners;
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (!items[i].size || !*items[i].size) continue;
+            ForParts(job.roots[i], **items[i].size,
+                     [&](std::string key, size_t, size_t) {
+                         keys.push_back(std::move(key));
+                         owners.push_back(i);
+                     });
+        }
+        const auto results = Query(keys, job.deadline, job.trial);
+        for (size_t j = 0; j < results.size(); ++j) {
+            auto& size = items[owners[j]].size;
+            if (results[j] != ErrorCode::OK &&
+                (size || size.error() == kMiss)) {
+                size = tl::make_unexpected(results[j]);
+            }
+        }
+    }
+
+    std::shared_ptr<Bytes> AllocateRead(size_t size) {
+        if (size > kBufferBudgetBytes - metrics_->read_buffer_bytes.load()) {
+            ++metrics_->read_rejected;
+            return {};
+        }
+        auto storage = std::make_shared<ReadStorage>(metrics_, size);
+        return std::shared_ptr<Bytes>(storage, &storage->bytes);
+    }
+
+    void GetObjects(const ReadJob& job, std::vector<ColdItem>& items) {
+        std::vector<P2PKvcsIo> io;
+        std::vector<std::shared_ptr<Bytes>> buffers(items.size());
+        std::vector<size_t> owners, inline_owners;
+        std::vector<std::string> inline_keys;
+        for (size_t i = 0; i < items.size(); ++i) {
+            auto& size = items[i].size;
+            if (!size) continue;
+            if (!CanCall(job.deadline, job.trial)) {
+                size = tl::make_unexpected(ErrorCode::RPC_FAIL);
+                continue;
+            }
+            if (!*size) {
+                inline_owners.push_back(i);
+                inline_keys.push_back(job.roots[i]);
+                continue;
+            }
+            auto& bytes = buffers[i];
+            bytes = AllocateRead(**size);
+            if (!bytes) {
+                size = tl::make_unexpected(kUnavailable);
+                continue;
+            }
+            ForParts(job.roots[i], **size,
+                     [&](std::string key, size_t offset, size_t length) {
+                         io.push_back(MakeIo(std::move(key),
+                                             bytes->data() + offset, length));
+                         owners.push_back(i);
+                     });
+        }
+        std::mutex allocation_mutex;
+        const auto inlined = ReadValues(
+            inline_keys, job.deadline, job.trial,
+            [&](size_t index, std::span<const std::byte> value) {
+                if (value.empty() || value.size() > kChunkBytes)
+                    return ErrorCode::INVALID_READ;
+                auto& bytes = buffers[inline_owners[index]];
+                {
+                    // Different SDK batches can deliver their payloads
+                    // concurrently.
+                    std::lock_guard lock(allocation_mutex);
+                    if (ColdClock::now() >= job.deadline)
+                        return ErrorCode::RPC_FAIL;
+                    bytes = AllocateRead(value.size());
+                }
+                if (!bytes) return kUnavailable;
+                std::copy(value.begin(), value.end(), bytes->begin());
+                return ErrorCode::OK;
+            });
+        for (size_t j = 0; j < inlined.size(); ++j) {
+            const auto i = inline_owners[j];
+            if (inlined[j] == ErrorCode::OK && buffers[i]) {
+                items[i].size = std::optional<uint64_t>(buffers[i]->size());
+            } else {
+                items[i].size = tl::make_unexpected(inlined[j] == ErrorCode::OK
+                                                        ? ErrorCode::RPC_FAIL
+                                                        : inlined[j]);
+            }
+        }
+        const auto results = DataIo(io, job.deadline, false, job.trial);
+        for (size_t j = 0; j < results.size(); ++j) {
+            auto& size = items[owners[j]].size;
+            // A transport error takes priority over a definitive miss from
+            // a different part. Never publish a partly filled buffer.
+            if (results[j] != ErrorCode::OK &&
+                (size || size.error() == kMiss)) {
+                size = tl::make_unexpected(results[j]);
+            }
+        }
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (items[i].size) items[i].bytes = std::move(buffers[i]);
+        }
+    }
+
+    void ReadLoop() {
+        for (;;) {
+            std::shared_ptr<ReadJob> job;
+            bool admitted;
+            {
+                std::unique_lock lock(mutex_);
+                cv_.wait(lock, [&] { return closed_ || !reads_.empty(); });
+                if (closed_) return;
+                job = std::move(reads_.front());
+                reads_.pop_front();
+                active_read_ = job;
+                --metrics_->read_queue;
+                ++metrics_->read_inflight;
+                read_busy_ = true;
+                admitted = job->epoch == epoch_ && (!open_ || job->trial);
+            }
+            ReadReply reply;
+            if (admitted && ColdClock::now() < job->deadline) {
+                try {
+                    reply = Resolve(*job);
+                } catch (...) {
+                    reply.error = ErrorCode::INTERNAL_ERROR;
+                }
+            } else {
+                reply.error = kUnavailable;
+                if (!admitted) ++metrics_->degraded;
+            }
+            const bool failed =
+                BackendError(reply.error) ||
+                std::any_of(reply.items.begin(), reply.items.end(),
+                            [](const ColdItem& item) {
+                                return !item.size &&
+                                       BackendError(item.size.error());
+                            });
+            {
+                std::lock_guard lock(mutex_);
+                const bool timeout = ColdClock::now() >= job->deadline;
+                FinishRead(*job, timeout, timeout || failed);
+                // Close can claim the reply without reclaiming the SDK buffers.
+                if (active_read_) {
+                    active_read_.reset();
+                    if (timeout) reply.error = ErrorCode::RPC_FAIL;
+                    if (reply.error == ErrorCode::OK) {
+                        job->reply.set_value(std::move(reply));
+                    } else {
+                        job->reply.set_value({{}, reply.error});
+                    }
+                }
+                read_busy_ = false;
+                --metrics_->read_inflight;
+            }
+        }
+    }
+
+    void Put(std::span<WriteJob> jobs, std::span<ErrorCode> results,
+             Deadline deadline, bool trial) {
+        std::vector<P2PKvcsIo> parts;
+        std::vector<size_t> owners;
+        for (size_t i = 0; i < jobs.size(); ++i) {
+            auto& job = jobs[i];
+            ForParts(job.root, job.bytes.size(),
+                     [&](std::string key, size_t offset, size_t size) {
+                         parts.push_back(MakeIo(
+                             std::move(key), job.bytes.data() + offset, size));
+                         owners.push_back(i);
+                     });
+        }
+        const auto set_error = [&](size_t i, ErrorCode status) {
+            if (status == ErrorCode::TRANSFER_FAIL ||
+                results[i] == ErrorCode::OK) {
+                results[i] = status;
+            }
+        };
+        const auto statuses = DataIo(parts, deadline, true, trial);
+        std::vector<std::string> duplicates;
+        std::vector<size_t> duplicate_parts;
+        for (size_t i = 0; i < statuses.size(); ++i) {
+            if (statuses[i] == ErrorCode::OBJECT_ALREADY_EXISTS) {
+                duplicates.push_back(parts[i].root_key);
+                duplicate_parts.push_back(i);
+            } else if (statuses[i] != ErrorCode::OK) {
+                set_error(owners[i], statuses[i]);
+            }
+        }
+        const auto duplicate_status =
+            ReadValues(duplicates, deadline, trial, [&](size_t i, auto value) {
+                return value.size() == parts[duplicate_parts[i]].object_size
+                           ? ErrorCode::OK
+                           : ErrorCode::INVALID_WRITE;
+            });
+        for (size_t i = 0; i < duplicate_status.size(); ++i) {
+            if (duplicate_status[i] != ErrorCode::OK) {
+                set_error(owners[duplicate_parts[i]], duplicate_status[i]);
+            }
+        }
+
+        std::vector<P2PKvcsIo> publish, verify;
+        std::vector<size_t> publishing, verifying;
+        std::array<Manifest, kWriteBatchItems> manifests{}, existing{};
+        for (size_t i = 0; i < jobs.size(); ++i) {
+            if (results[i] != ErrorCode::OK ||
+                jobs[i].bytes.size() <= kChunkBytes)
+                continue;
+            manifests[i] = EncodeLength(jobs[i].bytes.size());
+            publish.push_back(MakeIo(jobs[i].root + ".meta",
+                                     manifests[i].data(), manifests[i].size()));
+            publishing.push_back(i);
+        }
+        const auto published = DataIo(publish, deadline, true, trial);
+        for (size_t j = 0; j < published.size(); ++j) {
+            const auto i = publishing[j];
+            if (published[j] == ErrorCode::OBJECT_ALREADY_EXISTS) {
+                verify.push_back(MakeIo(publish[j].root_key, existing[i].data(),
+                                        existing[i].size()));
+                verifying.push_back(i);
+            } else {
+                results[i] = published[j];
+            }
+        }
+        const auto verified = DataIo(verify, deadline, false, trial);
+        for (size_t j = 0; j < verified.size(); ++j) {
+            const auto i = verifying[j];
+            results[i] = verified[j];
+            if (results[i] == ErrorCode::OK && existing[i] != manifests[i]) {
+                results[i] = ErrorCode::INVALID_WRITE;
+            }
+        }
+    }
+
+    struct ActiveWrite {
+        Deadline deadline;
+        size_t count;
+        size_t epoch;
+        bool trial;
+        bool reported = false;
+    };
+
+    void ReportWriteTimeout(ActiveWrite& write) {
+        if (write.reported) return;
+        write.reported = true;
+        metrics_->write_timeouts += write.count;
+        metrics_->write_errors += write.count;
+        UpdateCircuit(write.epoch, write.trial, true);
+    }
+
+    void WatchWrites() {
+        std::unique_lock lock(mutex_);
+        while (!closed_) {
+            if (!active_write_ || active_write_->reported) {
+                cv_.wait(lock);
+            } else if (ColdClock::now() >= active_write_->deadline) {
+                ReportWriteTimeout(*active_write_);
+            } else {
+                const auto deadline = active_write_->deadline;
+                cv_.wait_until(lock, deadline);
+            }
+        }
+    }
+
+    void WriteLoop() {
+        for (;;) {
+            std::array<WriteJob, kWriteBatchItems> jobs;
+            size_t count = 0;
+            size_t bytes = 0;
+            Deadline deadline;
+            bool trial = false;
+            {
+                std::unique_lock lock(mutex_);
+                cv_.wait(lock, [&] { return closed_ || !writes_.empty(); });
+                if (closed_) return;
+                while (!writes_.empty() && count < jobs.size()) {
+                    auto& job = writes_.front();
+                    const auto size = job.bytes.size();
+                    if (size > kMaxObjectBytes - bytes) break;
+                    const bool expired = ColdClock::now() >= job.expires;
+                    if (expired || (open_ && !CanTrial())) {
+                        if (expired) {
+                            metrics_->Drop(DropReason::kExpired);
+                        } else {
+                            DropUnavailable();
+                        }
+                        --write_items_;
+                        write_bytes_ -= size;
+                    } else {
+                        jobs[count++] = std::move(job);
+                        bytes += size;
+                        if (open_) trial = trial_ = true;
+                    }
+                    writes_.pop_front();
+                    --metrics_->write_queue;
+                    if (trial) break;
+                }
+                metrics_->write_buffer_bytes = write_bytes_;
+                if (count == 0) continue;
+                deadline = ColdClock::now() + config.write_timeout;
+                active_write_.emplace(
+                    ActiveWrite{deadline, count, epoch_, trial});
+                metrics_->write_inflight += count;
+                cv_.notify_all();
+            }
+            std::array<ErrorCode, kWriteBatchItems> statuses;
+            statuses.fill(ErrorCode::OK);
+            try {
+                Put(std::span(jobs).first(count),
+                    std::span(statuses).first(count), deadline, trial);
+            } catch (...) {
+                statuses.fill(ErrorCode::INTERNAL_ERROR);
+                LOG_EVERY_N(WARNING, 100) << "P2P KVCS cold write failed";
+            }
+            for (size_t i = 0; i < count; ++i) jobs[i] = {};
+            std::lock_guard lock(mutex_);
+            auto& write = *active_write_;
+            if (ColdClock::now() >= write.deadline) {
+                ReportWriteTimeout(write);
+            } else {
+                bool failed = false;
+                for (const auto status : std::span(statuses).first(count)) {
+                    if (status == ErrorCode::TRANSFER_FAIL)
+                        ++metrics_->write_timeouts;
+                    if (status != ErrorCode::OK) {
+                        ++metrics_->write_errors;
+                        failed = true;
+                    } else {
+                        ++metrics_->written;
+                    }
+                }
+                UpdateCircuit(write.epoch, write.trial, failed);
+            }
+            active_write_.reset();
+            write_items_ -= count;
+            write_bytes_ -= bytes;
+            metrics_->write_inflight -= count;
+            metrics_->write_buffer_bytes = write_bytes_;
+            cv_.notify_all();
+        }
+    }
+
+    const std::shared_ptr<RuntimeSlot> slot_;
+    std::unique_ptr<P2PKvcsDriver> driver_;
+    const std::shared_ptr<ColdMetrics> metrics_;
+    // Guards queues, worker ownership, byte reservations, and circuit state.
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::deque<std::shared_ptr<ReadJob>> reads_;
+    std::shared_ptr<ReadJob> active_read_;
+    std::deque<WriteJob> writes_;
+    bool closed_ = false;
+    unsigned workers_ = 0;
+    size_t write_items_ = 0, write_bytes_ = 0;
+    bool open_ = false, trial_ = false, read_busy_ = false;
+    std::optional<ActiveWrite> active_write_;
+    unsigned failures_ = 0;
+    size_t epoch_ = 0;
+    Deadline retry_at_{};
 };
 
 }  // namespace
 
-struct P2PKvcsPeer::Impl {
-    enum class State { kDisabled, kStarting, kEnabled, kStopping };
+struct P2PKvcsPeer::Impl final : EventConsumer {
+    Impl(std::function<bool()> online, DriverFactory factory,
+         std::chrono::milliseconds write_timeout)
+        : online_(std::move(online)),
+          driver_factory_(std::move(factory)),
+          write_timeout_(write_timeout) {}
 
-    Impl(P2PMasterClient& master, std::function<bool()> online,
-         DriverFactory driver_factory)
-        : master_(master),
-          online_(std::move(online)),
-          driver_factory_(std::move(driver_factory)) {}
-
-    bool IsEnabled() const {
-        return state_.load(std::memory_order_acquire) == State::kEnabled;
+    Subscription SubscriptionInfo() const override {
+        return {"kvcs_cold", Subscription::MaskOf(EventType::kCommit)};
     }
+
+    ConsumeResult Consume(const BlockEvent& event, DeliveryMode mode) override {
+        if (event.type != EventType::kCommit ||
+            event.commit_source != CommitSource::kUserWrite || !IsEnabled()) {
+            return ConsumeResult::kIgnored;
+        }
+        ++metrics_->offered;
+        if (mode == DeliveryMode::kInline) {
+            metrics_->Drop(DropReason::kInline);
+            return ConsumeResult::kIgnored;
+        }
+        if (!event.block_id || !event.registration || !ValidKey(event.key) ||
+            event.size_bytes == 0 || event.size_bytes > kMaxObjectBytes) {
+            metrics_->Drop(DropReason::kInvalid);
+            return ConsumeResult::kIgnored;
+        }
+        try {
+            std::lock_guard lock(stage_mutex_);
+            if (!runtime_ || !manager_) {
+                metrics_->Drop(DropReason::kUnavailable);
+                return ConsumeResult::kIgnored;
+            }
+            if (staging_.size() == kStageItems) {
+                metrics_->Drop(DropReason::kStageFull);
+                return ConsumeResult::kIgnored;
+            }
+            staging_.push_back(
+                {{event.key, event.registration->Id(), *event.registration,
+                  event.tiler_id, *event.block_id, event.size_bytes},
+                 ColdClock::now() + kWriteQueueTtl});
+            ++metrics_->stage_queue;
+            stage_cv_.notify_one();
+            return ConsumeResult::kApplied;
+        } catch (...) {
+            metrics_->Drop(DropReason::kStageError);
+            return ConsumeResult::kFailed;
+        }
+    }
+
+    bool IsEnabled() const { return enabled_.load(); }
 
     bool Online() const noexcept {
         try {
@@ -148,518 +1080,240 @@ struct P2PKvcsPeer::Impl {
         }
     }
 
-    // This is the admission point for an individual SDK call or RPC in a
-    // worker or read lease. Disable drains its owner if it has already passed.
-    bool CanStartIo() const { return IsEnabled() && Online() && IsEnabled(); }
-
     ErrorCode SetEnabled(bool enabled) {
-        {
-            std::unique_lock lock(mutex_);
-            cv_.wait(lock, [this] {
-                const auto state = state_.load();
-                return state == State::kEnabled || state == State::kDisabled;
-            });
-            if (enabled == IsEnabled()) {
-                return ErrorCode::OK;
-            }
-            if (!enabled) driver_->StopAdmission();
-            state_.store(enabled ? State::kStarting : State::kStopping);
-        }
+        std::lock_guard lock(lifecycle_mutex_);
         if (!enabled) {
             Stop();
             return ErrorCode::OK;
         }
-        const auto result = Start();
-        if (result != ErrorCode::OK) {
-            LOG(WARNING) << "P2P KVCS driver did not start: " << result;
-            Stop();
-        }
-        return result;
-    }
-
-    ErrorCode Start() {
+        if (IsEnabled()) return ErrorCode::OK;
+        if (!previous_.expired()) return kUnavailable;
+        std::shared_ptr<ColdRuntime> runtime;
         try {
-            // Keep routing stable across toggles; Table B does not carry a
-            // namespace or a target. A failed initialization can be retried.
             auto config = config_ ? config_ : LoadConfig();
-            if (!config) {
-                return ErrorCode::INVALID_PARAMS;
-            }
+            if (!config) return ErrorCode::INVALID_PARAMS;
+            config->write_timeout = write_timeout_;
+            auto slot = RuntimeSlot::Acquire();
+            if (!slot) return kUnavailable;
             auto driver = driver_factory_
                               ? driver_factory_(config->driver)
                               : P2PKvcsDriver::Create(config->driver);
-            if (!driver) {
-                return driver.error();
-            }
-            if (!*driver) {
-                return ErrorCode::INTERNAL_ERROR;
-            }
-            driver_ = std::move(*driver);
-            write_worker_ = std::thread([this] { WriteLoop(); });
-            probe_worker_ = std::thread([this] { ProbeLoop(); });
+            if (!driver) return driver.error();
+            if (!*driver) return ErrorCode::INTERNAL_ERROR;
+            runtime = std::make_shared<ColdRuntime>(slot, std::move(*driver),
+                                                    metrics_, *config);
+            previous_ = slot;
+            ColdRuntime::Start(runtime);
             config_ = std::move(config);
             {
-                std::lock_guard lock(mutex_);
-                state_.store(State::kEnabled);
+                std::lock_guard stage_lock(stage_mutex_);
+                staging_worker_ = std::thread([this] { StageLoop(); });
+                runtime_ = runtime;
+                enabled_.store(true);
             }
-            cv_.notify_all();
             return ErrorCode::OK;
         } catch (...) {
+            if (runtime) runtime->Close();
             return ErrorCode::INTERNAL_ERROR;
         }
     }
 
+    void SetDataManager(DataManager* manager) {
+        std::lock_guard lock(lifecycle_mutex_);
+        // Changing an installed manager is a lifetime boundary for staging.
+        if (manager_ && manager_ != manager) Stop();
+        std::lock_guard stage_lock(stage_mutex_);
+        manager_ = manager;
+    }
+
     void Stop() {
-        std::list<WriteJob> discarded;
+        std::shared_ptr<ColdRuntime> runtime;
         {
-            std::lock_guard lock(mutex_);
-            state_.store(State::kStopping);
-            discarded.splice(discarded.end(), writes_);
+            std::lock_guard lock(stage_mutex_);
+            enabled_.store(false);
+            runtime = std::move(runtime_);
+            metrics_->Drop(DropReason::kUnavailable, staging_.size());
+            metrics_->stage_queue -= staging_.size();
+            staging_.clear();
         }
-        cv_.notify_all();
-        discarded.clear();
-
-        if (write_worker_.joinable()) {
-            write_worker_.join();
-        }
-        if (probe_worker_.joinable()) {
-            probe_worker_.join();
-        }
-        {
-            std::unique_lock lock(mutex_);
-            cv_.wait(lock, [this] { return readers_ == 0 && copies_ == 0; });
-            // In-flight workers and copies have released their reservations.
-            // Only discarded queue entries can still be charged.
-            write_items_ = 0;
-            write_bytes_ = 0;
-        }
-        driver_.reset();
-        {
-            std::lock_guard lock(mutex_);
-            state_.store(State::kDisabled);
-        }
-        cv_.notify_all();
+        if (runtime) runtime->Close();
+        stage_cv_.notify_all();
+        if (staging_worker_.joinable()) staging_worker_.join();
     }
 
-    bool WaitForStart() {
-        std::unique_lock lock(mutex_);
-        cv_.wait(lock, [this] { return state_.load() != State::kStarting; });
-        return IsEnabled();
-    }
-
-    bool WaitUntil(Clock::time_point time) {
-        std::unique_lock lock(mutex_);
-        if (time > Clock::now()) {
-            cv_.wait_until(lock, time, [this] { return !IsEnabled(); });
-        }
-        return IsEnabled();
-    }
-
-    bool AdmitRead() {
-        if (!IsEnabled() || !Online()) {
-            return false;
-        }
-        std::lock_guard lock(mutex_);
-        if (!IsEnabled()) {
-            return false;
-        }
-        ++readers_;
-        return true;
-    }
-
-    void ReleaseRead() {
-        std::lock_guard lock(mutex_);
-        if (--readers_ == 0 && !IsEnabled()) {
-            cv_.notify_all();
-        }
-    }
-
-    P2PKvcsIo MakeIo(const P2PKvcsLayout& layout) const {
-        return {EncodeRoot(config_->key_namespace, layout.generation),
-                layout.object_size,
-                layout.chunk_size,
-                {}};
-    }
-
-    std::vector<ErrorCode> Read(const std::vector<ReadRequest>& requests) {
-        std::vector<ErrorCode> results(requests.size(),
-                                       ErrorCode::INVALID_PARAMS);
-        try {
-            std::vector<P2PKvcsIo> io;
-            std::vector<size_t> indices;
-            io.reserve(requests.size());
-            indices.reserve(requests.size());
-            for (size_t i = 0; i < requests.size(); ++i) {
-                const auto& request = requests[i];
-                if (!ValidLayout(request.layout)) {
-                    continue;
-                }
-                auto object = MakeIo(request.layout);
-                auto remaining = object.object_size;
-                for (const auto& slice : request.slices) {
-                    if (remaining == 0 || (slice.size && !slice.ptr)) {
-                        break;
-                    }
-                    const auto size = std::min<uint64_t>(remaining, slice.size);
-                    if (size != 0) {
-                        object.slices.push_back(
-                            {slice.ptr, static_cast<size_t>(size)});
-                        remaining -= size;
-                    }
-                }
-                if (remaining == 0) {
-                    io.push_back(std::move(object));
-                    indices.push_back(i);
-                }
-            }
-            if (io.empty()) {
-                return results;
-            }
-            if (!CanStartIo()) {
-                for (auto i : indices) {
-                    results[i] = ErrorCode::UNAVAILABLE_IN_CURRENT_MODE;
-                }
-                return results;
-            }
-            const auto status = driver_->Get(io, Clock::now() + kDataTimeout);
-            if (status.size() == io.size()) {
-                for (size_t i = 0; i < indices.size(); ++i) {
-                    results[indices[i]] = status[i];
-                }
-                return results;
-            }
-            LOG_EVERY_N(ERROR, 100) << "P2P KVCS Get result count mismatch";
-        } catch (...) {
-            LOG_EVERY_N(ERROR, 100) << "P2P KVCS Get failed unexpectedly";
-        }
-        std::fill(results.begin(), results.end(), ErrorCode::INTERNAL_ERROR);
-        return results;
-    }
-
-    void OfferWrite(std::string_view key,
-                    std::span<const Slice> slices) noexcept {
-        if (!IsEnabled() || !Online()) {
-            return;
-        }
-        if (key.empty() || key.size() > kMaxColdKeyBytes) {
-            LOG_EVERY_N(WARNING, 100) << "P2P KVCS skipped invalid write key";
-            return;
-        }
-        size_t size = 0;
-        for (const auto& slice : slices) {
-            if ((slice.size && !slice.ptr) ||
-                slice.size > kWriteBatchBytes - size) {
-                LOG_EVERY_N(WARNING, 100)
-                    << "P2P KVCS skipped invalid or oversized write";
-                return;
-            }
-            size += slice.size;
-        }
-        if (size == 0) {
-            LOG_EVERY_N(WARNING, 100) << "P2P KVCS skipped empty write";
-            return;
-        }
-        const auto charge = size + key.size();
-        bool reserved = false;
-        {
-            std::lock_guard lock(mutex_);
-            if (!IsEnabled()) {
-                return;
-            }
-            if (write_items_ < kWriteBudgetItems &&
-                charge <= kWriteBudgetBytes - write_bytes_) {
-                ++write_items_;
-                write_bytes_ += charge;
-                ++copies_;
-                reserved = true;
-            }
-        }
-        if (!reserved) {
-            LOG_EVERY_N(INFO, 100) << "P2P KVCS write budget exhausted";
-            return;
-        }
-
-        std::list<WriteJob> pending;
-        try {
-            const auto expires = Clock::now() + kWriteQueueTtl;
-            auto bytes = std::make_unique_for_overwrite<std::byte[]>(size);
-            auto* dst = bytes.get();
-            for (const auto& slice : slices) {
-                if (slice.size != 0) {
-                    std::memcpy(dst, slice.ptr, slice.size);
-                    dst += slice.size;
-                }
-            }
-            pending.push_back(
-                {std::string(key),
-                 {size, std::min<uint64_t>(size, kWriteChunkBytes),
-                  generate_uuid()},
-                 std::move(bytes),
-                 expires});
-        } catch (...) {
-            LOG_EVERY_N(WARNING, 100) << "P2P KVCS could not copy write input";
-        }
-
-        bool queued = false;
-        if (!pending.empty() && CanStartIo()) {
-            std::lock_guard lock(mutex_);
-            if (IsEnabled() && Clock::now() < pending.front().expires) {
-                writes_.splice(writes_.end(), pending);
-                --copies_;
-                cv_.notify_all();
-                queued = true;
-            }
-        }
-        if (!queued) {
-            // Free backing before returning its reservation to the pool.
-            pending.clear();
-            std::lock_guard lock(mutex_);
-            --copies_;
-            --write_items_;
-            write_bytes_ -= charge;
-            if (copies_ == 0 && !IsEnabled()) {
-                cv_.notify_all();
-            }
-        }
-    }
-
-    void WriteLoop() {
-        if (!WaitForStart()) {
-            return;
-        }
+    void StageLoop() {
         for (;;) {
-            std::list<WriteJob> batch;
-            size_t bytes = 0;
-            size_t charge = 0;
+            StageJob job;
+            std::shared_ptr<ColdRuntime> runtime;
+            DataManager* manager;
             {
-                std::unique_lock lock(mutex_);
-                cv_.wait(lock,
-                         [this] { return !IsEnabled() || !writes_.empty(); });
-                if (!IsEnabled()) {
-                    return;
+                std::unique_lock lock(stage_mutex_);
+                stage_cv_.wait(lock,
+                               [&] { return !runtime_ || !staging_.empty(); });
+                if (!runtime_) return;
+                runtime = runtime_;
+                manager = manager_;
+                job = std::move(staging_.front());
+                staging_.pop_front();
+                --metrics_->stage_queue;
+                ++metrics_->stage_inflight;
+            }
+            const auto size = job.token.size_bytes;
+            if (ColdClock::now() >= job.expires) {
+                metrics_->Drop(DropReason::kExpired);
+            } else if (!Online()) {
+                metrics_->Drop(DropReason::kUnavailable);
+            } else if (runtime->ReserveWrite(size)) {
+                bool queued = false;
+                try {
+                    queued = Stage(*manager, *runtime, job);
+                } catch (...) {
+                    metrics_->Drop(DropReason::kStageError);
                 }
-                while (!writes_.empty() && batch.size() < kWriteBatchItems &&
-                       writes_.front().layout.object_size <=
-                           kWriteBatchBytes - bytes) {
-                    bytes += writes_.front().layout.object_size;
-                    charge += writes_.front().Charge();
-                    batch.splice(batch.end(), writes_, writes_.begin());
-                }
+                if (!queued) runtime->ReleaseWrite(size);
             }
-            try {
-                PutBatch(batch);
-            } catch (...) {
-                LOG_EVERY_N(ERROR, 100)
-                    << "P2P KVCS write batch failed unexpectedly";
-            }
-            const auto count = batch.size();
-            batch.clear();
-            {
-                std::lock_guard lock(mutex_);
-                write_items_ -= count;
-                write_bytes_ -= charge;
-            }
+            --metrics_->stage_inflight;
         }
     }
 
-    void PutBatch(const std::list<WriteJob>& batch) {
-        std::vector<P2PKvcsIo> io;
-        std::vector<P2PKvcsRegistration> registration;
-        io.reserve(batch.size());
-        registration.reserve(batch.size());
-        for (const auto& job : batch) {
-            if (Clock::now() >= job.expires) {
-                LOG_EVERY_N(INFO, 100) << "P2P KVCS queued write expired";
-                continue;
-            }
-            auto object = MakeIo(job.layout);
-            object.slices.push_back(
-                {job.bytes.get(), static_cast<size_t>(job.layout.object_size)});
-            io.push_back(std::move(object));
-            registration.push_back({job.key, job.layout});
-        }
-        if (io.empty() || !CanStartIo()) {
-            return;
-        }
-        const auto status = driver_->Put(io, Clock::now() + kDataTimeout);
-        if (status.size() != io.size()) {
-            LOG_EVERY_N(ERROR, 100) << "P2P KVCS Put result count mismatch";
-            return;
-        }
-        size_t successful = 0;
-        for (size_t i = 0; i < status.size(); ++i) {
-            if (status[i] == ErrorCode::OK) {
-                registration[successful++] = registration[i];
-            } else {
-                LOG_EVERY_N(WARNING, 100)
-                    << "P2P KVCS Put failed: " << status[i];
-            }
-        }
-        registration.resize(successful);
-        Register(std::move(registration));
-    }
-
-    void Register(std::vector<P2PKvcsRegistration> batch) {
-        for (int attempt = 0; !batch.empty() && CanStartIo(); ++attempt) {
-            const auto status = master_.RegisterKvcsObjects(batch);
-            const bool retry = attempt < kRegisterRetries;
-            if (status.size() != batch.size()) {
-                LOG_EVERY_N(ERROR, 100)
-                    << "P2P KVCS registration result count mismatch";
-                if (!retry) {
-                    return;
-                }
-            } else {
-                size_t remaining = 0;
-                for (size_t i = 0; i < status.size(); ++i) {
-                    if (status[i]) {
-                        continue;
-                    }
-                    const auto error = status[i].error();
-                    if (retry && error == ErrorCode::RPC_FAIL) {
-                        // The Master may already have committed the first RPC.
-                        batch[remaining++] = batch[i];
-                    } else {
-                        LOG_EVERY_N(INFO, 100)
-                            << "P2P KVCS registration failed: " << error;
-                    }
-                }
-                batch.resize(remaining);
-            }
-            if (!batch.empty() &&
-                !WaitUntil(Clock::now() + kRegisterRetryDelay)) {
-                return;
-            }
-        }
-    }
-
-    void ProbeLoop() {
-        if (!WaitForStart()) {
-            return;
-        }
-        while (WaitUntil(next_probe_)) {
-            try {
-                if (CanStartIo()) {
-                    auto batch = master_.PullKvcsProbeBatch();
-                    if (!batch) {
-                        LOG_EVERY_N(INFO, 100)
-                            << "P2P KVCS probe pull failed: " << batch.error();
-                    } else if (batch->size() > kMaxProbeBatchItems) {
-                        LOG_EVERY_N(ERROR, 100)
-                            << "P2P KVCS probe pull exceeded limit";
-                    } else if (!batch->empty() && ProbeBatch(*batch)) {
-                        continue;
-                    }
-                }
-            } catch (...) {
-                LOG_EVERY_N(ERROR, 100)
-                    << "P2P KVCS probe batch failed unexpectedly";
-            }
-            if (!WaitUntil(Clock::now() + kProbeIdleDelay)) {
-                return;
-            }
-        }
-    }
-
-    bool ProbeBatch(std::vector<P2PKvcsProbeItem>& batch) {
-        std::vector<P2PKvcsIo> io;
-        std::vector<size_t> indices;
-        std::vector<P2PKvcsProbeMissing> missing;
-        io.reserve(batch.size());
-        indices.reserve(batch.size());
-        missing.reserve(batch.size());
-        for (size_t i = 0; i < batch.size(); ++i) {
-            if (!ValidLayout(batch[i].layout)) {
-                LOG_EVERY_N(WARNING, 100)
-                    << "P2P KVCS probe skipped invalid layout";
-                continue;
-            }
-            io.push_back(MakeIo(batch[i].layout));
-            indices.push_back(i);
-        }
-        if (io.empty()) {
+    bool Stage(DataManager& manager, ColdRuntime& runtime,
+               const StageJob& job) {
+        auto root = EncodeRoot(runtime.config.key_prefix, job.token.key);
+        if (root.empty()) {
+            metrics_->Drop(DropReason::kStageError);
             return false;
         }
-        for (int attempt = 0; !io.empty() && attempt <= kProbeRetries;
-             ++attempt) {
-            if (!WaitUntil(next_probe_) || !CanStartIo()) {
+        Bytes bytes;
+        {
+            auto block = manager.MatchCommit(job.token);
+            if (!block) {
+                metrics_->Drop(DropReason::kStale);
                 return false;
             }
-            const auto started = Clock::now();
-            next_probe_ = started + kProbeKeyInterval *
-                                        static_cast<Clock::rep>(io.size());
-            const auto status = driver_->Probe(io, started + kProbeTimeout);
-            if (status.size() != io.size()) {
-                LOG_EVERY_N(ERROR, 100)
-                    << "P2P KVCS Probe result count mismatch";
-                continue;
+            if (!block->DataHandleForCopy()->DirectCpuAccess()) {
+                metrics_->Drop(DropReason::kStageError);
+                return false;
             }
-            size_t remaining = 0;
-            for (size_t i = 0; i < status.size(); ++i) {
-                const auto error = status[i];
-                if (error == ErrorCode::OBJECT_NOT_FOUND) {
-                    auto& item = batch[indices[i]];
-                    missing.push_back(
-                        {std::move(item.key), item.layout.generation});
-                } else if (error != ErrorCode::OK) {
-                    if (attempt < kProbeRetries &&
-                        IsRetryableProbeError(error)) {
-                        if (remaining != i) {
-                            io[remaining] = std::move(io[i]);
-                            indices[remaining] = indices[i];
-                        }
-                        ++remaining;
-                    } else {
-                        LOG_EVERY_N(WARNING, 100)
-                            << "P2P KVCS probe unconfirmed: " << error;
-                    }
-                }
-            }
-            io.resize(remaining);
-            indices.resize(remaining);
-        }
-        if (!missing.empty() && CanStartIo()) {
-            const auto reported = master_.ReportKvcsProbeMissing(missing);
-            if (!reported) {
-                LOG_EVERY_N(WARNING, 100)
-                    << "P2P KVCS probe report failed: " << reported.error();
+            bytes.resize(block->Size());
+            if (!block->Read(0, bytes)) {
+                metrics_->Drop(DropReason::kStageError);
+                return false;
             }
         }
-        return true;
+        return runtime.EnqueueWrite(
+            {std::move(root), std::move(bytes), job.expires});
     }
 
-    P2PMasterClient& master_;
+    template <typename Value, typename Select>
+    std::vector<tl::expected<Value, ErrorCode>> Read(
+        const std::vector<std::string>& keys, ReadPurpose purpose,
+        Select select) {
+        using Result = tl::expected<Value, ErrorCode>;
+        const auto start = ColdClock::now();
+        auto& stats = purpose == ReadPurpose::kGet ? metrics_->data_read
+                                                   : metrics_->lookup;
+        const auto all = [&](ErrorCode status) {
+            if (BackendError(status)) stats.errors += keys.size();
+            return std::vector<Result>(keys.size(),
+                                       tl::make_unexpected(status));
+        };
+        if (keys.empty()) return {};
+        if (keys.size() > kReadKeys) {
+            ++metrics_->read_rejected;
+            return all(kUnavailable);
+        }
+        std::shared_ptr<ColdRuntime> runtime;
+        {
+            std::lock_guard lock(stage_mutex_);
+            runtime = runtime_;
+        }
+        if (!runtime || !Online()) return all(kUnavailable);
+        try {
+            auto job = std::make_shared<ReadJob>();
+            job->deadline = start + runtime->config.read_timeout;
+            job->purpose = purpose;
+            job->roots.reserve(keys.size());
+            bool has_key = false;
+            for (const auto& key : keys) {
+                if (ColdClock::now() >= job->deadline) {
+                    ++metrics_->read_timeouts;
+                    return all(ErrorCode::RPC_FAIL);
+                }
+                if (!ValidKey(key)) {
+                    job->roots.emplace_back();
+                    continue;
+                }
+                auto root = EncodeRoot(runtime->config.key_prefix, key);
+                if (root.empty()) return all(ErrorCode::INTERNAL_ERROR);
+                job->roots.push_back(std::move(root));
+                has_key = true;
+            }
+            if (!has_key) return all(ErrorCode::INVALID_KEY);
+            const auto future = job->reply.get_future().share();
+            const auto status = runtime->EnqueueRead(job);
+            if (status != ErrorCode::OK) return all(status);
+            if (future.wait_until(job->deadline) != std::future_status::ready) {
+                runtime->ReadTimedOut(*job);
+                return all(ErrorCode::RPC_FAIL);
+            }
+            const auto& reply = future.get();
+            if (reply.error != ErrorCode::OK) return all(reply.error);
+            std::vector<Result> results;
+            results.reserve(keys.size());
+            for (const auto& item : reply.items) {
+                if (item.size) {
+                    ++stats.hits;
+                    results.emplace_back(select(item));
+                } else {
+                    if (item.size.error() == kMiss) {
+                        ++stats.misses;
+                    } else if (BackendError(item.size.error())) {
+                        ++stats.errors;
+                    }
+                    results.emplace_back(
+                        tl::make_unexpected(item.size.error()));
+                }
+            }
+            return results;
+        } catch (...) {
+            return all(ErrorCode::INTERNAL_ERROR);
+        }
+    }
+
     const std::function<bool()> online_;
     const DriverFactory driver_factory_;
-
-    // mutex_ protects state transitions, admissions, and queue accounting.
-    // Only the active transition owns worker handles and creates/destroys the
-    // driver; readiness publishes it to workers and admitted readers.
-    std::mutex mutex_;
-    std::condition_variable cv_;
-    std::atomic<State> state_{State::kDisabled};
-    size_t readers_ = 0;
-    size_t copies_ = 0;
-    size_t write_items_ = 0;
-    size_t write_bytes_ = 0;
-    std::list<WriteJob> writes_;
+    const std::chrono::milliseconds write_timeout_;
+    const std::shared_ptr<ColdMetrics> metrics_ =
+        std::make_shared<ColdMetrics>();
+    // Serializes startup, shutdown, and replacement of the DataManager.
+    std::mutex lifecycle_mutex_;
     std::optional<PeerConfig> config_;
-    std::unique_ptr<P2PKvcsDriver> driver_;
-    std::thread write_worker_;
-    std::thread probe_worker_;
-    // Probe worker only; retained across toggles to preserve the rate limit.
-    Clock::time_point next_probe_ = Clock::time_point::min();
+    std::weak_ptr<RuntimeSlot> previous_;
+    std::thread staging_worker_;
+    std::atomic<bool> enabled_{false};
+    // Guards admission and the queue. Only the staging worker uses manager_.
+    std::mutex stage_mutex_;
+    std::condition_variable stage_cv_;
+    DataManager* manager_ = nullptr;
+    std::shared_ptr<ColdRuntime> runtime_;
+    std::deque<StageJob> staging_;
 };
 
-P2PKvcsPeer::P2PKvcsPeer(P2PMasterClient& master, std::function<bool()> online)
-    : P2PKvcsPeer(master, std::move(online), {}) {}
+P2PKvcsPeer::P2PKvcsPeer(std::function<bool()> online)
+    : P2PKvcsPeer(std::move(online), {}) {}
 
-P2PKvcsPeer::P2PKvcsPeer(P2PMasterClient& master, std::function<bool()> online,
-                         DriverFactory driver_factory)
-    : impl_(std::make_unique<Impl>(master, std::move(online),
-                                   std::move(driver_factory))) {}
+P2PKvcsPeer::P2PKvcsPeer(std::function<bool()> online, DriverFactory factory,
+                         std::chrono::milliseconds write_timeout)
+    : impl_(std::make_unique<Impl>(std::move(online), std::move(factory),
+                                   write_timeout)) {}
 
 P2PKvcsPeer::~P2PKvcsPeer() { (void)SetEnabled(false); }
+
+EventConsumer* P2PKvcsPeer::CommitConsumer() { return impl_.get(); }
+
+void P2PKvcsPeer::SetDataManager(DataManager* manager) {
+    impl_->SetDataManager(manager);
+}
 
 ErrorCode P2PKvcsPeer::SetEnabled(bool enabled) {
     return impl_->SetEnabled(enabled);
@@ -667,55 +1321,29 @@ ErrorCode P2PKvcsPeer::SetEnabled(bool enabled) {
 
 bool P2PKvcsPeer::IsEnabled() const { return impl_->IsEnabled(); }
 
-void P2PKvcsPeer::OfferWrite(std::string_view key,
-                             std::span<const Slice> slices) noexcept {
-    impl_->OfferWrite(key, slices);
+std::vector<tl::expected<bool, ErrorCode>> P2PKvcsPeer::CheckExists(
+    const std::vector<std::string>& keys) {
+    return impl_->Read<bool>(keys, ReadPurpose::kExists,
+                             [](const ColdItem&) { return true; });
 }
 
-P2PKvcsPeer::ReadLease::ReadLease(ReadLease&& other) noexcept
-    : impl_(std::exchange(other.impl_, nullptr)) {}
-
-P2PKvcsPeer::ReadLease& P2PKvcsPeer::ReadLease::operator=(
-    ReadLease&& other) noexcept {
-    if (this != &other) {
-        if (impl_) {
-            impl_->ReleaseRead();
-        }
-        impl_ = std::exchange(other.impl_, nullptr);
-    }
-    return *this;
+std::vector<tl::expected<uint64_t, ErrorCode>> P2PKvcsPeer::LookupSizes(
+    const std::vector<std::string>& keys) {
+    return impl_->Read<uint64_t>(
+        keys, ReadPurpose::kSize,
+        [](const ColdItem& item) -> tl::expected<uint64_t, ErrorCode> {
+            if (!*item.size) return tl::make_unexpected(kUnavailable);
+            return **item.size;
+        });
 }
 
-P2PKvcsPeer::ReadLease::~ReadLease() {
-    if (impl_) {
-        impl_->ReleaseRead();
-    }
+std::vector<tl::expected<P2PKvcsPeer::ReadBuffer, ErrorCode>> P2PKvcsPeer::Read(
+    const std::vector<std::string>& keys) {
+    return impl_->Read<ReadBuffer>(
+        keys, ReadPurpose::kGet,
+        [](const ColdItem& item) { return item.bytes; });
 }
 
-std::vector<ErrorCode> P2PKvcsPeer::ReadLease::Read(
-    const std::vector<ReadRequest>& requests) const {
-    if (!impl_) {
-        return std::vector<ErrorCode>(requests.size(),
-                                      ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
-    }
-    return impl_->Read(requests);
-}
-
-std::optional<P2PKvcsPeer::ReadLease> P2PKvcsPeer::AdmitRead() {
-    if (!impl_->AdmitRead()) {
-        return std::nullopt;
-    }
-    return ReadLease(*impl_);
-}
-
-std::vector<ErrorCode> P2PKvcsPeer::Read(
-    const std::vector<ReadRequest>& requests) {
-    const auto lease = AdmitRead();
-    if (!lease) {
-        return std::vector<ErrorCode>(requests.size(),
-                                      ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
-    }
-    return lease->Read(requests);
-}
+std::string P2PKvcsPeer::Metrics() const { return impl_->metrics_->Text(); }
 
 }  // namespace mooncake

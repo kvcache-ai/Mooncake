@@ -65,10 +65,6 @@ class P2PMasterRpcTest : public ::testing::Test {
         config.metrics.enable_reporting = false;
         config.metrics.http_port = 0;
         config.routes.max_clients_per_key = 0;
-        config.kvcs_enabled = true;
-        config.kvcs_index_max_bytes = 1024;
-        config.kvcs_enabled = true;
-        config.kvcs_probe_batch_size = 1;
         config.client_lifecycle.live_ttl_seconds = 60;
         config.client_lifecycle.crashed_ttl_seconds = 180;
         service_ = std::make_unique<P2PMasterRpcService>(config, kViewVersion);
@@ -137,122 +133,6 @@ class P2PMasterRpcTest : public ::testing::Test {
     P2PSegment first_;
     P2PSegment second_;
 };
-
-TEST_F(P2PMasterRpcTest, KvcsMetadataRoundTripLeavesOrdinaryRoutesUnchanged) {
-    ASSERT_TRUE(Publish("ordinary", first_.id, 64));
-    const P2PKvcsLayout cold{128, 32, {1, 2}};
-    const auto registrations = client_->RegisterKvcsObjects(
-        {{"cold", cold}, {"bad", {128, 0, {1, 2}}}});
-    ASSERT_EQ(registrations.size(), 2u);
-    ASSERT_TRUE(registrations[0]);
-    ASSERT_FALSE(registrations[1]);
-    EXPECT_EQ(registrations[1].error(), ErrorCode::INVALID_PARAMS);
-
-    const std::vector<std::string_view> keys{"cold", "ordinary", "cold"};
-    const auto layouts = client_->BatchGetKvcsLayout(keys);
-    ASSERT_EQ(layouts.size(), keys.size());
-    ASSERT_TRUE(layouts[0]);
-    EXPECT_EQ(*layouts[0], cold);
-    ASSERT_FALSE(layouts[1]);
-    EXPECT_EQ(layouts[1].error(), ErrorCode::OBJECT_NOT_FOUND);
-    ASSERT_TRUE(layouts[2]);
-    EXPECT_EQ(*layouts[2], cold);
-
-    const auto sizes =
-        client_->BatchQueryMetadata({keys, P2PMetadataQuery::OBJECT_SIZE});
-    ASSERT_EQ(sizes.size(), keys.size());
-    ASSERT_TRUE(sizes[0]);
-    ASSERT_TRUE(sizes[1]);
-    ASSERT_TRUE(sizes[2]);
-    EXPECT_EQ(*sizes[0], 128u);
-    EXPECT_EQ(*sizes[1], 64u);
-    EXPECT_EQ(*sizes[2], 128u);
-
-    const auto routes = client_->BatchGetReadRoute(keys, {});
-    ASSERT_EQ(routes.size(), keys.size());
-    ASSERT_FALSE(routes[0]);
-    EXPECT_EQ(routes[0].error(), ErrorCode::OBJECT_NOT_FOUND);
-    ASSERT_TRUE(routes[1]);
-    ASSERT_EQ(routes[1]->size(), 1u);
-    EXPECT_EQ(routes[1]->front().object_size, 64u);
-    ASSERT_FALSE(routes[2]);
-    EXPECT_EQ(routes[2].error(), ErrorCode::OBJECT_NOT_FOUND);
-}
-
-TEST_F(P2PMasterRpcTest, MetadataQueriesFallBackToLegacyMaster) {
-    ASSERT_TRUE(Publish("ordinary", first_.id, 64));
-    coro_rpc::coro_rpc_server legacy(2, 0, "127.0.0.1");
-    legacy.register_handler<&P2PMasterRpcService::ServiceReady,
-                            &P2PMasterRpcService::HeartbeatServiceReady,
-                            &P2PMasterRpcService::BatchExistKey,
-                            &P2PMasterRpcService::GetReadRoute>(service_.get());
-    auto started = legacy.async_start();
-    ASSERT_FALSE(started.hasResult());
-    P2PMasterClient client(generate_uuid());
-    ASSERT_EQ(client.Connect("127.0.0.1:" + std::to_string(legacy.port())),
-              ErrorCode::OK);
-
-    const std::vector<std::string_view> keys{"ordinary", "missing", "ordinary"};
-    const auto exists =
-        client.BatchQueryMetadata({keys, P2PMetadataQuery::EXISTS});
-    ASSERT_EQ(exists.size(), keys.size());
-    ASSERT_TRUE(exists[0]);
-    ASSERT_TRUE(exists[1]);
-    ASSERT_TRUE(exists[2]);
-    EXPECT_EQ(*exists[0], 1u);
-    EXPECT_EQ(*exists[1], 0u);
-    EXPECT_EQ(*exists[2], 1u);
-
-    const auto sizes =
-        client.BatchQueryMetadata({keys, P2PMetadataQuery::OBJECT_SIZE});
-    ASSERT_EQ(sizes.size(), keys.size());
-    ASSERT_TRUE(sizes[0]);
-    ASSERT_FALSE(sizes[1]);
-    ASSERT_TRUE(sizes[2]);
-    EXPECT_EQ(*sizes[0], 64u);
-    EXPECT_EQ(sizes[1].error(), ErrorCode::OBJECT_NOT_FOUND);
-    EXPECT_EQ(*sizes[2], 64u);
-}
-
-TEST_F(P2PMasterRpcTest, KvcsProbeRpcAndStartupOnlyConfig) {
-    ASSERT_TRUE(service_->init());
-    const auto config_url =
-        "http://127.0.0.1:" + std::to_string(service_->GetHttpPort()) +
-        "/kvcs/config?enabled=false";
-    ASSERT_TRUE(Publish("cold", first_.id, 64));
-    const P2PKvcsLayout layout{128, 32, {1, 2}};
-    const auto registered =
-        client_->RegisterKvcsObjects({{"cold", layout}, {"next", layout}});
-    ASSERT_EQ(registered.size(), 2u);
-    ASSERT_TRUE(registered[0]);
-    ASSERT_TRUE(registered[1]);
-
-    auto first = client_->PullKvcsProbeBatch();
-    ASSERT_TRUE(first);
-    ASSERT_EQ(first->size(), 1u);
-    EXPECT_EQ(first->front().key, "cold");
-    EXPECT_EQ(first->front().layout, layout);
-    EXPECT_EQ(HttpPostForTest(config_url).status, 404);
-
-    // A rejected POST neither disables the index nor resets the probe cursor.
-    auto next = client_->PullKvcsProbeBatch();
-    ASSERT_TRUE(next);
-    ASSERT_EQ(next->size(), 1u);
-    EXPECT_EQ(next->front().key, "next");
-    const std::vector<P2PKvcsProbeMissing> missing{
-        {first->front().key, first->front().layout.generation}};
-    auto reported = client_->ReportKvcsProbeMissing(missing);
-    ASSERT_TRUE(reported);
-    EXPECT_EQ(*reported, 1u);
-    auto repeated = client_->ReportKvcsProbeMissing(missing);
-    ASSERT_TRUE(repeated);
-    EXPECT_EQ(*repeated, 0u);
-    const auto read = client_->BatchGetReadRoute({"cold"}, {});
-    ASSERT_EQ(read.size(), 1u);
-    ASSERT_TRUE(read[0]);
-    ASSERT_EQ(read[0]->size(), 1u);
-    EXPECT_EQ(read[0]->front().object_size, 64u);
-}
 
 TEST_F(P2PMasterRpcTest, ClientQueriesRoundTripWithoutReadFiltering) {
     ASSERT_TRUE(Publish("owners", first_.id).has_value());

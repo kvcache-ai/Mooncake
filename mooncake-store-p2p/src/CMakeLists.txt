@@ -181,6 +181,8 @@ foreach(target mooncake_store_p2p_client_objects
 endforeach()
 
 if(WITH_STORE_P2P_KVCS)
+  find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+  target_link_libraries(mooncake_store_p2p_client_objects PRIVATE OpenSSL::Crypto)
   find_package(PkgConfig REQUIRED)
   pkg_check_modules(P2P_KVCS REQUIRED kvcs=1.0.2)
   target_compile_definitions(mooncake_store_p2p_client_objects
@@ -225,7 +227,7 @@ target_link_libraries(
   PRIVATE ${ETCD_WRAPPER_LIB} Mooncake::xxhash gflags::gflags
           $<$<PLATFORM_ID:Linux>:numa>)
 if(WITH_STORE_P2P_KVCS)
-  target_link_libraries(mooncake_store_p2p PRIVATE ${CMAKE_DL_LIBS})
+  target_link_libraries(mooncake_store_p2p PRIVATE OpenSSL::Crypto ${CMAKE_DL_LIBS})
 endif()
 
 if(STORE_USE_REDIS)

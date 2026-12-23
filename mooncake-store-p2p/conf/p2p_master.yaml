@@ -13,13 +13,6 @@ heartbeat_rpc_thread_num: 1
 client_live_ttl_sec: 60
 cluster_id: "mooncake_cluster"
 max_client_per_key: 1
-# Startup only, default off; enable on both the Master and its Real Peers.
-kvcs_enabled: false
-# Budget for key bytes plus 32 bytes per layout, excluding bookkeeping overhead.
-# 0 prevents enablement. The index is lost on restart or failover.
-kvcs_index_max_bytes: 0
-# Maximum keys per probe pull (1..4096); a tail batch may be smaller.
-kvcs_probe_batch_size: 4096
 
 enable_ha: false
 election_backend: "etcd"

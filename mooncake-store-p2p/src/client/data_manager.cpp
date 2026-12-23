@@ -9,7 +9,6 @@
 #include <limits>
 #include <regex>
 #include <set>
-#include <span>
 #include <stdexcept>
 #include <thread>
 #include <type_traits>
@@ -791,7 +790,8 @@ thread_local bool DataManager::reclaiming_ = false;
 tl::expected<std::unique_ptr<DataManager>, ErrorCode> DataManager::Create(
     const DataManagerOptions& config,
     std::shared_ptr<TransferEngine> transfer_engine,
-    MetadataCallbacks callbacks, DataManagerMetrics metrics) {
+    MetadataCallbacks callbacks, DataManagerMetrics metrics,
+    EventConsumer* commit_consumer) {
     if (!transfer_engine) {
         LOG(ERROR) << "DataManager::Create: transfer_engine must not be null";
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
@@ -799,7 +799,8 @@ tl::expected<std::unique_ptr<DataManager>, ErrorCode> DataManager::Create(
 
     auto manager = std::make_unique<DataManager>(
         config, std::move(transfer_engine), std::move(callbacks),
-        metrics.tier_metric, metrics.key_retention);
+        metrics.tier_metric, metrics.key_retention,
+        std::make_shared<SteadyClock>(), commit_consumer);
     auto initialized = manager->Init();
     if (!initialized) {
         LOG(ERROR) << "Failed to initialize DataManager: "
@@ -814,14 +815,16 @@ DataManager::DataManager(const DataManagerOptions& config,
                          MetadataCallbacks callbacks,
                          std::shared_ptr<TierMetric> tier_metric,
                          std::shared_ptr<KeyRetentionMetric> key_retention,
-                         std::shared_ptr<Clock> clock)
+                         std::shared_ptr<Clock> clock,
+                         EventConsumer* commit_consumer)
     : config_(config),
       clock_(std::move(clock)),
       block_registry_(config.registry),
       transfer_engine_(std::move(transfer_engine)),
       metadata_callbacks_(std::move(callbacks)),
       tier_metric_(std::move(tier_metric)),
-      key_retention_metric_(std::move(key_retention)) {
+      key_retention_metric_(std::move(key_retention)),
+      commit_consumer_(commit_consumer) {
     CHECK(clock_ != nullptr) << "DataManager requires a Clock";
     rectify_callback_ = metadata_callbacks_.rectify_route;
     leases_ = std::make_unique<LeaseManager>(config_.key_lease, clock_,
@@ -992,6 +995,10 @@ tl::expected<void, ErrorCode> DataManager::Init() {
     for (EventConsumer* consumer :
          {offload_consumer_.get(), onboard_consumer_.get()}) {
         auto registered = event_center_->RegisterConsumer(consumer);
+        if (!registered) return tl::make_unexpected(registered.error());
+    }
+    if (commit_consumer_ != nullptr) {
+        auto registered = event_center_->RegisterConsumer(commit_consumer_);
         if (!registered) return tl::make_unexpected(registered.error());
     }
     event_center_->Start();
@@ -1276,25 +1283,6 @@ tl::expected<size_t, ErrorCode> DataManager::LookupReplicaSize(
     return site->block.Size();
 }
 
-void DataManager::NotifyWriteInput(std::string_view key,
-                                   std::span<const Slice> slices,
-                                   bool known_host) const noexcept {
-    if (!write_input_observer_) return;
-    try {
-        write_input_observer_(key, slices, known_host);
-    } catch (...) {
-        LOG_EVERY_N(ERROR, 100)
-            << "Optional write observer failed for key=" << key;
-    }
-}
-
-void DataManager::NotifyWriteInput(std::string_view key, void* data,
-                                   size_t size) const noexcept {
-    if (data == nullptr || size == 0) return;
-    const Slice slice{data, size};
-    NotifyWriteInput(key, std::span<const Slice>(&slice, 1), true);
-}
-
 void DataManager::NotifyAddReplica(const std::string& key, const UUID& tier_id,
                                    size_t size) {
     if (!metadata_callbacks_.add_replica) return;
@@ -1315,9 +1303,10 @@ void DataManager::NotifyRemoveReplica(const std::string& key,
     }
 }
 
-tl::expected<void, ErrorCode> DataManager::CommitBlock(
-    const std::string& key, TilerManager& tiler, CompletedBlock&& block,
-    size_t size_bytes, std::span<const Slice> source) {
+tl::expected<void, ErrorCode> DataManager::CommitBlock(const std::string& key,
+                                                       TilerManager& tiler,
+                                                       CompletedBlock&& block,
+                                                       size_t size_bytes) {
     CompletedBlock owned = std::move(block);
 
     for (uint32_t attempt = 0; attempt < config_.max_registration_retry;
@@ -1327,8 +1316,7 @@ tl::expected<void, ErrorCode> DataManager::CommitBlock(
             return tl::make_unexpected(registration.error());
         }
         const BlockRegistrationHandle handle = registration.value();
-        // Pin the payload until the observer has copied it, even after detach.
-        ImmutableBlock committed;
+        BlockId committed_id;
 
         {
             auto guard = handle.LockMutation();
@@ -1346,7 +1334,7 @@ tl::expected<void, ErrorCode> DataManager::CommitBlock(
             if (!registered) {
                 return tl::make_unexpected(registered.error());
             }
-            committed = std::move(*registered);
+            committed_id = registered->Id();
         }
         // Everything below runs with the mutation guard released. Publishing
         // under it would push into an event queue -- and, on a full queue, run
@@ -1362,23 +1350,12 @@ tl::expected<void, ErrorCode> DataManager::CommitBlock(
         // hot-key reporting without inflating the read heat that triggers
         // promotion from a slower tier.
         frequency_tracker_->OnCommit(handle.Id(), key);
-        tiler.NotifyRegistered(handle, committed.Id(), size_bytes);
+        tiler.NotifyRegistered(handle, committed_id, size_bytes,
+                               CommitSource::kUserWrite);
         // A commit of a key rectify recently asked Master to drop means that
         // miss was a false positive.
         NoteCommitForRectifyWitness(key);
         NotifyAddReplica(key, tiler.Id(), size_bytes);
-        if (write_input_observer_) {
-            if (!source.empty()) {
-                NotifyWriteInput(key, source);
-            } else if (auto* data = committed.DataHandleForCopy();
-                       data && data->DirectCpuAccess()) {
-                if (const auto address = committed.GetTransferAddress()) {
-                    NotifyWriteInput(key,
-                                     reinterpret_cast<void*>(address->addr),
-                                     size_bytes);
-                }
-            }
-        }
         return {};
     }
 
@@ -1548,7 +1525,7 @@ tl::expected<std::unique_ptr<TaskHandle<void>>, ErrorCode> DataManager::Put(
         if (!completed) return tl::make_unexpected(completed.error());
 
         return CommitBlock(owned_key, *tiler, std::move(completed.value()),
-                           size_bytes, slices);
+                           size_bytes);
     };
     return DispatchLocalTask(CallableTaskHandle<void>::Create(std::move(task)));
 }
@@ -1682,6 +1659,30 @@ bool DataManager::Exist(std::string_view key,
     // Exact, never satisfied from a presence hint, and it must not disturb the
     // access statistics.
     return FindReplica(*registration, tier_id).has_value();
+}
+
+tl::expected<ImmutableBlock, ErrorCode> DataManager::MatchCommit(
+    const BlockToken& token) const {
+    const TilerManager* tiler = tilers_.Find(token.tiler_id);
+    if (tiler == nullptr) {
+        return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
+    }
+
+    auto registration = token.registration.Lock();
+    if (!registration || registration->Id() != token.registration_id ||
+        registration->Key() != token.key || registration->IsRetired() ||
+        !block_registry_.IsCanonical(*registration)) {
+        return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
+    }
+
+    // Match pins the entry under the index shard lock. Its identity and size
+    // cannot change even if the entry is detached immediately afterward.
+    auto block = tiler->Match(*registration);
+    if (!block || block->Id() != token.block_id ||
+        block->Size() != token.size_bytes) {
+        return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
+    }
+    return block;
 }
 
 std::vector<UUID> DataManager::GetReplicaTierIds(std::string_view key) const {

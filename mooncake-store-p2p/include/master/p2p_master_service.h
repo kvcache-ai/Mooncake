@@ -3,7 +3,6 @@
 #include <array>
 #include <cstddef>
 #include <functional>
-#include <list>
 #include <memory>
 #include <optional>
 #include <span>
@@ -67,21 +66,6 @@ class P2PMasterService final {
     auto ExistKey(std::string_view key) -> tl::expected<bool, ErrorCode>;
     std::vector<tl::expected<bool, ErrorCode>> BatchExistKey(
         const std::vector<std::string_view>& keys);
-    std::vector<tl::expected<void, ErrorCode>> RegisterKvcsObjects(
-        const std::vector<P2PKvcsRegistration>& objects);
-    std::vector<tl::expected<P2PKvcsLayout, ErrorCode>> BatchGetKvcsLayout(
-        const std::vector<std::string_view>& keys) const;
-    // Query ordinary metadata first, then fill misses from KVCS when enabled.
-    std::vector<tl::expected<uint64_t, ErrorCode>> BatchQueryMetadata(
-        const P2PBatchQueryMetadataRequest& req);
-    tl::expected<std::vector<P2PKvcsProbeItem>, ErrorCode> PullKvcsProbeBatch();
-    // A successful report counts only entries removed with matching
-    // generations.
-    tl::expected<uint64_t, ErrorCode> ReportKvcsProbeMissing(
-        const std::vector<P2PKvcsProbeMissing>& missing);
-    // Disable gates cold operations without clearing the index or scan
-    // position.
-    tl::expected<void, ErrorCode> SetKvcsEnabled(bool enabled);
     auto GetAllKeys() -> tl::expected<std::vector<std::string>, ErrorCode>;
     auto GetAllSegments() -> tl::expected<std::vector<std::string>, ErrorCode>;
     auto GetClientSegments(const UUID& client_id)
@@ -237,22 +221,6 @@ class P2PMasterService final {
    private:
     std::array<RouteShard, kRouteShardCount> route_shards_;
     const uint64_t max_client_per_key_;
-    const uint64_t kvcs_index_max_bytes_;
-    const uint32_t kvcs_probe_batch_size_;
-    mutable SharedMutex kvcs_index_mutex_;
-    bool kvcs_enabled_ GUARDED_BY(kvcs_index_mutex_);
-    // Stable traversal under insertions, deletions and hash-table rehashes.
-    // Map keys view the list's strings and must be erased before their nodes.
-    using KvcsScanList = std::list<P2PKvcsProbeItem>;
-    KvcsScanList kvcs_scan_order_ GUARDED_BY(kvcs_index_mutex_);
-    std::unordered_map<std::string_view, KvcsScanList::iterator> kvcs_index_
-        GUARDED_BY(kvcs_index_mutex_);
-    // The current round covers [next, last] inclusive; end() means exhausted.
-    // New registrations append beyond last and wait for the following round.
-    KvcsScanList::iterator kvcs_probe_next_ GUARDED_BY(kvcs_index_mutex_);
-    KvcsScanList::iterator kvcs_probe_last_ GUARDED_BY(kvcs_index_mutex_);
-    uint64_t kvcs_probe_round_ GUARDED_BY(kvcs_index_mutex_) = 0;
-    uint64_t kvcs_index_bytes_ GUARDED_BY(kvcs_index_mutex_) = 0;
     bool enable_async_oplog_write_{false};
     ViewVersionId view_version_;
     std::unique_ptr<OpLogManager> oplog_manager_;

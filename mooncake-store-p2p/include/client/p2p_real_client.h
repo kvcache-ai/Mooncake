@@ -373,6 +373,7 @@ class RealClient : public PyClient {
 
    private:
     friend struct RealClientTestHelper;
+    friend struct RealClientColdPeerTestAccess;
 
     struct MappedShm {
         std::string shm_name_;

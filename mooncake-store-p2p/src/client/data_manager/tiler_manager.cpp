@@ -105,8 +105,8 @@ tl::expected<ImmutableBlock, ErrorCode> TilerManager::InsertRegistered(
 }
 
 void TilerManager::NotifyRegistered(const BlockRegistrationHandle& registration,
-                                    const BlockId& block_id,
-                                    size_t size_bytes) const {
+                                    const BlockId& block_id, size_t size_bytes,
+                                    CommitSource source) const {
     // The insert is the linearization point; the presence marker is a hint
     // that follows it, and the event is a fact about something that already
     // happened. Neither may run while an index shard lock -- or the key's
@@ -120,6 +120,7 @@ void TilerManager::NotifyRegistered(const BlockRegistrationHandle& registration,
     event.block_id = block_id;
     event.registration = registration.Downgrade();
     event.size_bytes = size_bytes;
+    event.commit_source = source;
     event_publisher_.Publish(std::move(event));
 }
 

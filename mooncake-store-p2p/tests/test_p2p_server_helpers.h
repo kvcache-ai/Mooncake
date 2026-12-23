@@ -40,8 +40,6 @@ struct InProcP2PMasterConfig {
     std::optional<int64_t> client_crashed_ttl_sec;
     std::optional<int> heartbeat_rpc_port;
     std::optional<uint32_t> heartbeat_rpc_thread_num;
-    uint64_t kvcs_index_max_bytes = 0;
-    bool kvcs_enabled = false;
 };
 
 class InProcP2PMasterConfigBuilder {
@@ -102,8 +100,6 @@ class InProcP2PMaster {
             wms_cfg.metrics.http_port = 0;
             wms_cfg.rpc.heartbeat_port = config.heartbeat_rpc_port.value_or(0);
             wms_cfg.routes.max_clients_per_key = 0;  // no limit for P2P
-            wms_cfg.kvcs_index_max_bytes = config.kvcs_index_max_bytes;
-            wms_cfg.kvcs_enabled = config.kvcs_enabled;
 
             if (config.client_live_ttl_sec.has_value()) {
                 wms_cfg.client_lifecycle.live_ttl_seconds =

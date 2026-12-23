@@ -193,8 +193,17 @@ tl::expected<void, ErrorCode> MigrationEngine::Execute(
     // The deferred halves, with no lock held. Destination first: the object
     // must never appear to stop existing, so the fact that says "it is here"
     // is published before the one that says "it left there".
-    destination->NotifyRegistered(*registration, registered_id,
-                                  registered_size);
+    CommitSource commit_source = CommitSource::kUnknown;
+    switch (request.kind) {
+        case MovementKind::kMigrate:
+            commit_source = CommitSource::kMigration;
+            break;
+        case MovementKind::kReplicate:
+            commit_source = CommitSource::kReplication;
+            break;
+    }
+    destination->NotifyRegistered(*registration, registered_id, registered_size,
+                                  commit_source);
     if (source_removed) {
         source->NotifyDeleted(*registration, request.source_block_id,
                               size_bytes);

@@ -352,34 +352,6 @@ std::vector<tl::expected<bool, ErrorCode>> P2PMasterRpcService::BatchExistKey(
     return result;
 }
 
-std::vector<tl::expected<void, ErrorCode>>
-P2PMasterRpcService::RegisterKvcsObjects(
-    const std::vector<P2PKvcsRegistration>& objects) {
-    return master_service_.RegisterKvcsObjects(objects);
-}
-
-std::vector<tl::expected<P2PKvcsLayout, ErrorCode>>
-P2PMasterRpcService::BatchGetKvcsLayout(
-    const std::vector<std::string_view>& keys) {
-    return master_service_.BatchGetKvcsLayout(keys);
-}
-
-std::vector<tl::expected<uint64_t, ErrorCode>>
-P2PMasterRpcService::BatchQueryMetadata(
-    const P2PBatchQueryMetadataRequest& req) {
-    return master_service_.BatchQueryMetadata(req);
-}
-
-tl::expected<std::vector<P2PKvcsProbeItem>, ErrorCode>
-P2PMasterRpcService::PullKvcsProbeBatch() {
-    return master_service_.PullKvcsProbeBatch();
-}
-
-tl::expected<uint64_t, ErrorCode> P2PMasterRpcService::ReportKvcsProbeMissing(
-    const std::vector<P2PKvcsProbeMissing>& missing) {
-    return master_service_.ReportKvcsProbeMissing(missing);
-}
-
 tl::expected<
     std::unordered_map<UUID, std::vector<std::string>, boost::hash<UUID>>,
     ErrorCode>
@@ -751,16 +723,6 @@ void RegisterP2PRpcService(
     server.register_handler<&P2PMasterRpcService::ExistKey>(
         &wrapped_master_service);
     server.register_handler<&P2PMasterRpcService::BatchExistKey>(
-        &wrapped_master_service);
-    server.register_handler<&P2PMasterRpcService::RegisterKvcsObjects>(
-        &wrapped_master_service);
-    server.register_handler<&P2PMasterRpcService::BatchGetKvcsLayout>(
-        &wrapped_master_service);
-    server.register_handler<&P2PMasterRpcService::BatchQueryMetadata>(
-        &wrapped_master_service);
-    server.register_handler<&P2PMasterRpcService::PullKvcsProbeBatch>(
-        &wrapped_master_service);
-    server.register_handler<&P2PMasterRpcService::ReportKvcsProbeMissing>(
         &wrapped_master_service);
     server.register_handler<&P2PMasterRpcService::BatchQueryIp>(
         &wrapped_master_service);

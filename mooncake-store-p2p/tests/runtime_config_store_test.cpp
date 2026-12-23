@@ -118,14 +118,27 @@ std::string RuntimeConfigTest::http_base_url_;
 TEST_F(RuntimeConfigTest, KvcsEnablementIsStartupOnly) {
     const auto before = HttpGet(Url("/kvcs/config"));
     ASSERT_EQ(before.status, 200);
-    EXPECT_FALSE(ParseJson(before.body)["enabled"].asBool());
+    const auto status = ParseJson(before.body);
+    ASSERT_TRUE(status["enabled"].isBool());
+    EXPECT_FALSE(status["enabled"].asBool());
     EXPECT_EQ(HttpPost(Url("/kvcs/config", "enabled=true")).status, 404);
     EXPECT_EQ(
         HttpPost(Url("/config/update"), R"({"kvcs_enabled":true})").status,
         400);
     const auto after = HttpGet(Url("/kvcs/config"));
     ASSERT_EQ(after.status, 200);
-    EXPECT_EQ(after.body, before.body);
+    EXPECT_EQ(ParseJson(after.body), status);
+    const auto full = HttpGet(Url("/config"));
+    ASSERT_EQ(full.status, 200);
+    EXPECT_EQ(ParseJson(full.body)["kvcs_enabled"], status["enabled"]);
+}
+
+TEST_F(RuntimeConfigTest, KvcsStartupConfigRejectsNonBoolean) {
+    P2PClientConfig config;
+    config.runtime_config_json["kvcs_enabled"] = "true";
+    P2PClientService client("P2PHANDSHAKE", 0, /*enable_http_server=*/false, {},
+                            /*enable_metric_collection=*/false);
+    EXPECT_EQ(client.Init(config), ErrorCode::INVALID_PARAMS);
 }
 
 // ============================================================================

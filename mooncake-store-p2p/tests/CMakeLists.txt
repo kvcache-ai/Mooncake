@@ -93,6 +93,9 @@ endif()
 add_p2p_store_test(inflight_tracker_test_p2p inflight_tracker_test.cpp)
 set_tests_properties(inflight_tracker_test_p2p PROPERTIES TIMEOUT 60)
 add_p2p_store_executable(p2p_real_client_test p2p_real_client_test.cpp)
+if(WITH_STORE_P2P_KVCS)
+  target_compile_definitions(p2p_real_client_test PRIVATE MOONCAKE_P2P_WITH_KVCS)
+endif()
 add_test(NAME p2p_real_client_test COMMAND p2p_real_client_test
     --gtest_filter=-P2PRealClientTest.IPv6LoopbackPutGet)
 add_test(NAME p2p_real_client_ipv6_test COMMAND p2p_real_client_test

@@ -45,13 +45,6 @@ DEFINE_int64(client_crashed_ttl, mooncake::DEFAULT_CLIENT_CRASHED_TTL_SEC,
              "P2P client crashed timeout in seconds");
 DEFINE_uint64(max_client_per_key, 1,
               "Maximum client owners per key (0 = unlimited)");
-DEFINE_bool(kvcs_enabled, false, "Enable the P2P KVCS cold layer at startup");
-DEFINE_uint64(kvcs_index_max_bytes, 0,
-              "KVCS index key and layout bytes, excluding bookkeeping "
-              "overhead (0 = disabled)");
-DEFINE_uint32(kvcs_probe_batch_size,
-              mooncake::P2PMasterConfig::kMaxKvcsProbeBatchSize,
-              "Maximum keys per KVCS probe pull (1..4096)");
 DEFINE_string(cluster_id, mooncake::DEFAULT_CLUSTER_ID,
               "P2P master cluster ID");
 DEFINE_string(redis_endpoint, "", "Redis endpoint for P2P HA and OpLog");
@@ -154,11 +147,6 @@ void LoadConfigFile(const DefaultConfig& source, P2PMasterConfig& config,
                     &config.client_lifecycle.crashed_ttl_seconds, -1);
     source.GetUInt64("max_client_per_key", &config.routes.max_clients_per_key,
                      config.routes.max_clients_per_key);
-    source.GetBool("kvcs_enabled", &config.kvcs_enabled, config.kvcs_enabled);
-    source.GetUInt64("kvcs_index_max_bytes", &config.kvcs_index_max_bytes,
-                     config.kvcs_index_max_bytes);
-    source.GetUInt32("kvcs_probe_batch_size", &config.kvcs_probe_batch_size,
-                     config.kvcs_probe_batch_size);
     source.GetString("cluster_id", &config.cluster_id, config.cluster_id);
     source.GetString("redis_endpoint", &config.redis.endpoint,
                      config.redis.endpoint);
@@ -260,9 +248,6 @@ void ApplyCommandLineOverrides(P2PMasterConfig& config,
     APPLY_OVERRIDE(client_crashed_ttl,
                    config.client_lifecycle.crashed_ttl_seconds);
     APPLY_OVERRIDE(max_client_per_key, config.routes.max_clients_per_key);
-    APPLY_OVERRIDE(kvcs_enabled, config.kvcs_enabled);
-    APPLY_OVERRIDE(kvcs_index_max_bytes, config.kvcs_index_max_bytes);
-    APPLY_OVERRIDE(kvcs_probe_batch_size, config.kvcs_probe_batch_size);
     APPLY_OVERRIDE(cluster_id, config.cluster_id);
     APPLY_OVERRIDE(redis_endpoint, config.redis.endpoint);
     APPLY_OVERRIDE(redis_username, config.redis.username);
@@ -337,16 +322,6 @@ tl::expected<void, std::string> ValidateAndNormalize(
             "metrics_port must be in the range 0..65535");
     }
     NormalizeRedisEndpoint(config.redis.endpoint);
-
-    if (config.kvcs_probe_batch_size == 0 ||
-        config.kvcs_probe_batch_size >
-            P2PMasterConfig::kMaxKvcsProbeBatchSize) {
-        return tl::make_unexpected("kvcs_probe_batch_size must be in 1..4096");
-    }
-    if (config.kvcs_enabled && config.kvcs_index_max_bytes == 0) {
-        return tl::make_unexpected(
-            "kvcs_enabled requires kvcs_index_max_bytes > 0");
-    }
 
     if (config.client_lifecycle.crashed_ttl_seconds == -1) {
         config.client_lifecycle.crashed_ttl_seconds =

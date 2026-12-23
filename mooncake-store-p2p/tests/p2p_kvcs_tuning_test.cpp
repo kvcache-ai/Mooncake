@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <future>
@@ -32,13 +33,13 @@ constexpr const char* kWorkerVars[] = {
     "MOONCAKE_KVCS_QUERY_WORKERS", "MOONCAKE_KVCS_IO_WORKERS",
     "MOONCAKE_KVCS_WRITE_WORKERS", "MOONCAKE_KVCS_GET_WORKERS",
     "MOONCAKE_KVCS_SET_WORKERS",   "MOONCAKE_KVCS_SIMPLE_WORKERS"};
-constexpr auto kProbeMinVar = "MOONCAKE_KVCS_PROBE_MIN_ITEMS_PER_SEC";
-constexpr auto kProbeMaxVar = "MOONCAKE_KVCS_PROBE_MAX_ITEMS_PER_SEC";
 constexpr int64_t kDataValueSize = 4 * 1024 * 1024;
+using QueryResult = ErrorCode;
 const std::vector<ErrorCode> kSuccess{ErrorCode::OK};
 const std::vector<ErrorCode> kExpired{ErrorCode::RPC_FAIL};
-const P2PKvcsIo kProbeRequest{
-    .root_key = "object", .object_size = 16, .chunk_size = 1, .slices = {}};
+const std::vector<ErrorCode> kSdkTimeout{ErrorCode::TRANSFER_FAIL};
+constexpr auto kUnknown = ErrorCode::RPC_FAIL;
+constexpr auto kNotFound = ErrorCode::OBJECT_NOT_FOUND;
 
 std::vector<P2PKvcsIo> SplitObject(std::string& bytes) {
     return {{.root_key = "object",
@@ -56,8 +57,6 @@ class P2PKvcsTuningTest : public ::testing::Test {
             ASSERT_EQ(unsetenv(name), 0) << name;
         for (const char* name : kWorkerVars)
             ASSERT_EQ(unsetenv(name), 0) << name;
-        ASSERT_EQ(unsetenv(kProbeMinVar), 0);
-        ASSERT_EQ(unsetenv(kProbeMaxVar), 0);
     }
 
     void TearDown() override {
@@ -66,6 +65,11 @@ class P2PKvcsTuningTest : public ::testing::Test {
         sdk_->version_calls = 0;
         sdk_->configs.clear();
         for (auto& batch : sdk_->batches) batch.clear();
+        sdk_->query_keys.clear();
+        sdk_->batch_return = {};
+        sdk_->query_responses.clear();
+        sdk_->get_responses.clear();
+        sdk_->put_statuses.clear();
         sdk_->hold_batches = false;
     }
 
@@ -83,8 +87,8 @@ class P2PKvcsTuningTest : public ::testing::Test {
     }
 
     void ExpectConfigs(KvcsConstructorConfig data,
-                       KvcsConstructorConfig probe) {
-        EXPECT_EQ(sdk_->configs, (std::vector{data, probe}));
+                       KvcsConstructorConfig query) {
+        EXPECT_EQ(sdk_->configs, (std::vector{data, query}));
     }
 
     void ExpectBatches(BatchOp op, const std::vector<int>& expected) {
@@ -108,11 +112,10 @@ class P2PKvcsTuningTest : public ::testing::Test {
             lock, deadline, [&] { return sdk_->batches[op].size() >= count; });
     }
 
-    void UseSmallProbeWindows() {
-        ASSERT_EQ(setenv("MOONCAKE_KVCS_IO_WORKERS", "1", 1), 0);
-        ASSERT_EQ(setenv("MOONCAKE_KVCS_WRITE_WORKERS", "1", 1), 0);
-        ASSERT_EQ(setenv("MOONCAKE_KVCS_QUERY_WORKERS", "2", 1), 0);
-        ASSERT_EQ(setenv("MOONCAKE_KVCS_QUERY_KEYS_PER_BATCH", "16", 1), 0);
+    void UseSingleWorkerWindows() {
+        for (size_t i = 0; i < 3; ++i) {
+            ASSERT_EQ(setenv(kWorkerVars[i], "1", 1), 0) << kWorkerVars[i];
+        }
     }
 
     void CheckOperations(P2PKvcsDriver& driver,
@@ -122,17 +125,13 @@ class P2PKvcsTuningTest : public ::testing::Test {
         auto parts = [](const auto& batches) {
             return std::accumulate(batches.begin(), batches.end(), size_t{0});
         };
-        // Each operation submits one multipart object, with enough physical
-        // keys to fill its window. Keep all three sets of calls in flight.
+        // Use enough physical keys to fill each window. Keep all three
+        // operations in flight at once.
         std::string input(parts(write_batches), 'a');
         std::string output(parts(read_batches), '\0');
         const auto writes = SplitObject(input);
         const auto reads = SplitObject(output);
-        const std::vector<P2PKvcsIo> queries{
-            {.root_key = "object",
-             .object_size = parts(query_batches),
-             .chunk_size = 1,
-             .slices = {}}};
+        const std::vector<std::string> queries(parts(query_batches), "key");
         const auto wait_until = std::chrono::steady_clock::now() + 5s;
         const auto deadline = wait_until + 5s;
         HoldBatches(true);
@@ -150,17 +149,16 @@ class P2PKvcsTuningTest : public ::testing::Test {
                            write_batches.size();
             });
         }
-        // All GETs remain blocked in the SDK until the probes have entered it.
-        // A budget that waits for zero foreground GETs cannot pass this check.
-        auto probe = std::async(std::launch::async, [&] {
-            return driver.Probe(queries, deadline);
+        auto query = std::async(std::launch::async, [&] {
+            return driver.Query(queries, deadline);
         });
         const bool queries_admitted =
             WaitForBatches(BatchOp::kQuery, query_batches.size(), wait_until);
         HoldBatches(false);
         EXPECT_TRUE(queries_admitted);
         EXPECT_TRUE(data_admitted);
-        EXPECT_EQ(probe.get(), kSuccess);
+        EXPECT_EQ(query.get(),
+                  std::vector<QueryResult>(queries.size(), ErrorCode::OK));
         EXPECT_EQ(get.get(), kSuccess);
         EXPECT_EQ(put.get(), kSuccess);
         EXPECT_EQ(output, std::string(output.size(), 'x'));
@@ -173,10 +171,10 @@ class P2PKvcsTuningTest : public ::testing::Test {
         auto driver = Create();
         ASSERT_TRUE(driver.has_value());
         ASSERT_NO_FATAL_FAILURE(ObserveFake(RTLD_NOLOAD));
-        ExpectConfigs({64, kDataValueSize, 64, 32, 1}, {50, 32, 1, 1, 32});
+        ExpectConfigs({64, kDataValueSize, 64, 4, 1}, {50, 32, 1, 1, 32});
 
         std::vector<int> read_batches(128, 1);
-        std::vector<int> write_batches(32, 16);
+        std::vector<int> write_batches(4, 16);
         std::vector<int> query_batches(128, 50);
         write_batches.front() = 5;
         query_batches.front() = 3;
@@ -199,8 +197,6 @@ TEST_F(P2PKvcsTuningTest, EmptySettingsUseDefaults) {
         ASSERT_EQ(setenv(name, "", 1), 0) << name;
     for (const char* name : kWorkerVars)
         ASSERT_EQ(setenv(name, "", 1), 0) << name;
-    ASSERT_EQ(setenv(kProbeMinVar, "", 1), 0);
-    ASSERT_EQ(setenv(kProbeMaxVar, "", 1), 0);
     CheckDefaults();
 }
 
@@ -221,74 +217,172 @@ TEST_F(P2PKvcsTuningTest, OverridesConfigureSdkBatchesAndIndependentWindows) {
     CheckOperations(**driver, {53, 57}, {24, 43, 43}, {11, 33, 33, 33});
 }
 
-TEST_F(P2PKvcsTuningTest, ConfiguredIdleProbeRateIsSharedAcrossWorkers) {
-    ASSERT_NO_FATAL_FAILURE(UseSmallProbeWindows());
-    ASSERT_EQ(setenv(kProbeMinVar, "1", 1), 0);
-    ASSERT_EQ(setenv(kProbeMaxVar, "1", 1), 0);
+TEST_F(P2PKvcsTuningTest, QueryReportsPresenceWithNoSizes) {
+    ASSERT_NO_FATAL_FAILURE(UseSingleWorkerWindows());
+    ASSERT_EQ(setenv("MOONCAKE_KVCS_QUERY_KEYS_PER_BATCH", "4", 1), 0);
     auto driver = Create();
     ASSERT_TRUE(driver.has_value());
     ASSERT_NO_FATAL_FAILURE(ObserveFake(RTLD_NOLOAD));
-
-    auto other = kProbeRequest;
-    other.root_key = "other";
-    const auto results = (*driver)->Probe(
-        {kProbeRequest, other}, std::chrono::steady_clock::now() + 1s);
-    // The first admitted batch charges 16 items. No other worker can submit
-    // the second batch before the deadline, even though the SDK is idle.
-    EXPECT_EQ(std::count(results.begin(), results.end(), ErrorCode::OK), 1);
-    EXPECT_EQ(std::count(results.begin(), results.end(), ErrorCode::RPC_FAIL),
-              1);
-    ExpectBatches(BatchOp::kQuery, {16});
+    const std::string max_key(256, 'k');
+    sdk_->query_responses = {{"absent", "not_found"},
+                             {"incomplete", "incomplete"},
+                             {"error", "error"},
+                             {"unknown", "not_found_suffix"}};
+    const auto result = (*driver)->Query(
+        {"object.part_1", "", "root", "absent", "incomplete", "error", "other",
+         std::string(257, 'k'), std::string("a\0b", 3), "unknown", max_key,
+         "object.part_1"},
+        std::chrono::steady_clock::now() + 5s);
+    EXPECT_EQ(result, (std::vector<QueryResult>{
+                          ErrorCode::OK, kUnknown, ErrorCode::OK, kNotFound,
+                          kUnknown, kUnknown, ErrorCode::OK, kUnknown, kUnknown,
+                          kUnknown, ErrorCode::OK, ErrorCode::OK}));
+    EXPECT_EQ(sdk_->query_keys,
+              (std::vector<std::vector<std::string>>{
+                  {"object.part_1", "root", "absent", "incomplete"},
+                  {"error", "other", "unknown", max_key},
+                  {"object.part_1"}}));
 }
 
-TEST_F(P2PKvcsTuningTest, ProbeRateIncreasesAfterBlockedGetCompletes) {
-    ASSERT_NO_FATAL_FAILURE(UseSmallProbeWindows());
-    ASSERT_EQ(setenv(kProbeMinVar, "1", 1), 0);
-    const auto max_rate = std::to_string(std::numeric_limits<int>::max());
-    ASSERT_EQ(setenv(kProbeMaxVar, max_rate.c_str(), 1), 0);
+TEST_F(P2PKvcsTuningTest, QueryRejectsPartialAndFailedBatches) {
+    ASSERT_NO_FATAL_FAILURE(UseSingleWorkerWindows());
     auto driver = Create();
     ASSERT_TRUE(driver.has_value());
     ASSERT_NO_FATAL_FAILURE(ObserveFake(RTLD_NOLOAD));
+    sdk_->query_responses = {{"absent", "not_found"}};
+    for (int rc : {1, -EINVAL}) {
+        sdk_->batch_return[BatchOp::kQuery] = rc;
+        EXPECT_EQ((*driver)->Query({"absent", "hit"},
+                                   std::chrono::steady_clock::now() + 5s),
+                  std::vector<QueryResult>(2, kUnknown));
+    }
+    sdk_->batch_return[BatchOp::kQuery] = -ETIMEDOUT;
+    EXPECT_EQ((*driver)->Query({"absent", "hit"},
+                               std::chrono::steady_clock::now() + 5s),
+              std::vector<QueryResult>(2, ErrorCode::TRANSFER_FAIL));
+    (*driver)->StopAdmission();
+    EXPECT_EQ(
+        (*driver)->Query({"absent"}, std::chrono::steady_clock::now() + 5s),
+        std::vector<QueryResult>(1, kUnknown));
+    ExpectBatches(BatchOp::kQuery, {2, 2, 2});
+}
 
-    std::string output(1, '\0');
-    const auto reads = SplitObject(output);
-    const std::vector<P2PKvcsIo> probes{kProbeRequest};
+TEST_F(P2PKvcsTuningTest, QueryWindowIsSharedAcrossCallers) {
+    ASSERT_NO_FATAL_FAILURE(UseSingleWorkerWindows());
+    ASSERT_EQ(setenv("MOONCAKE_KVCS_QUERY_WORKERS", "2", 1), 0);
+    auto driver = Create();
+    ASSERT_TRUE(driver.has_value());
+    ASSERT_NO_FATAL_FAILURE(ObserveFake(RTLD_NOLOAD));
     const auto wait_until = std::chrono::steady_clock::now() + 5s;
-    const auto io_deadline = wait_until + 4s;
+    const auto deadline = wait_until + 4s;
+    HoldBatches(true);
+    auto start = [&](std::string key, P2PKvcsDriver::Deadline limit) {
+        return std::async(std::launch::async, [&, key, limit] {
+            return (*driver)->Query({key}, limit);
+        });
+    };
+    auto first = start("first", deadline);
+    auto second = start("second", deadline);
+    const bool admitted = WaitForBatches(BatchOp::kQuery, 2, wait_until);
+    const auto short_deadline = std::chrono::steady_clock::now() + 100ms;
+    auto rejected = start("third", short_deadline);
+    EXPECT_EQ(rejected.wait_until(short_deadline + 1s),
+              std::future_status::ready);
+    HoldBatches(false);
+    EXPECT_TRUE(admitted);
+    EXPECT_EQ(first.get(), std::vector<QueryResult>(1, ErrorCode::OK));
+    EXPECT_EQ(second.get(), std::vector<QueryResult>(1, ErrorCode::OK));
+    EXPECT_EQ(rejected.get(), std::vector<QueryResult>(1, kUnknown));
+    ExpectBatches(BatchOp::kQuery, {1, 1});
+    EXPECT_EQ(start("third", deadline).get(),
+              std::vector<QueryResult>(1, ErrorCode::OK));
+    ExpectBatches(BatchOp::kQuery, {1, 1, 1});
+}
+
+TEST_F(P2PKvcsTuningTest, DataOperationsPreserveStatusAndExactReadLength) {
+    ASSERT_NO_FATAL_FAILURE(UseSingleWorkerWindows());
+    auto driver = Create();
+    ASSERT_TRUE(driver.has_value());
+    ASSERT_NO_FATAL_FAILURE(ObserveFake(RTLD_NOLOAD));
+    std::string buffer(2, '\0');
+    const std::vector<P2PKvcsIo> io{
+        {.root_key = "object",
+         .object_size = 2,
+         .chunk_size = 2,
+         .slices = {{buffer.data(), buffer.size()}}}};
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    sdk_->get_responses = {{"object", {2, 1}},
+                           {"object.part_0", {-ENOENT, 0}},
+                           {"object.part_1", {-ETIMEDOUT, 0}}};
+    EXPECT_EQ((*driver)->Get(io, deadline),
+              std::vector<ErrorCode>{ErrorCode::INVALID_READ});
+    EXPECT_EQ((*driver)->Get(SplitObject(buffer), deadline), kSdkTimeout);
+    sdk_->put_statuses = {{"object", -EEXIST},
+                          {"object.part_0", -EEXIST},
+                          {"object.part_1", -ETIMEDOUT}};
+    EXPECT_EQ((*driver)->Put(io, deadline),
+              std::vector<ErrorCode>{ErrorCode::OBJECT_ALREADY_EXISTS});
+    EXPECT_EQ((*driver)->Put(SplitObject(buffer), deadline), kSdkTimeout);
+    sdk_->batch_return[BatchOp::kPut] = -ETIMEDOUT;
+    EXPECT_EQ((*driver)->Put(io, deadline), kSdkTimeout);
+    EXPECT_EQ((*driver)->Put(io, P2PKvcsDriver::Deadline::min()), kExpired);
+    EXPECT_EQ((*driver)->Get(io, P2PKvcsDriver::Deadline::min()), kExpired);
+    ExpectBatches(BatchOp::kPut, {1, 1, 2});
+    ExpectBatches(BatchOp::kGet, {1, 1, 1});
+}
+
+TEST_F(P2PKvcsTuningTest, CallbackGetUsesActualLengthAndOrderedOutcomes) {
+    ASSERT_NO_FATAL_FAILURE(UseSingleWorkerWindows());
+    ASSERT_EQ(setenv("MOONCAKE_KVCS_READ_KEYS_PER_BATCH", "6", 1), 0);
+    auto driver = Create();
+    ASSERT_TRUE(driver.has_value());
+    ASSERT_NO_FATAL_FAILURE(ObserveFake(RTLD_NOLOAD));
+    sdk_->get_responses = {{"root", {3, 3}},
+                           {"bad_length", {2, 1}},
+                           {"timeout", {-ETIMEDOUT, 0}},
+                           {"later", {7, 7}},
+                           {"inactive", {0, 0}}};
+    std::vector<std::string> values(6);
+    EXPECT_EQ(
+        (*driver)->ReadValues(
+            {"root", "missing", "bad_length", "timeout", "later", "inactive"},
+            std::chrono::steady_clock::now() + 5s,
+            [&](size_t i, std::span<const std::byte> data) {
+                values[i].assign(reinterpret_cast<const char*>(data.data()),
+                                 data.size());
+                return ErrorCode::OK;
+            }),
+        (std::vector<ErrorCode>{
+            ErrorCode::OK, kNotFound, ErrorCode::INVALID_READ,
+            ErrorCode::TRANSFER_FAIL, ErrorCode::OK, kUnknown}));
+    EXPECT_EQ(values,
+              (std::vector<std::string>{"xxx", "", "", "", "xxxxxxx", ""}));
+    ExpectBatches(BatchOp::kGet, {6});
+}
+
+TEST_F(P2PKvcsTuningTest, SubmittedDataOperationsDrainAfterDeadline) {
+    ASSERT_NO_FATAL_FAILURE(UseSingleWorkerWindows());
+    auto driver = Create();
+    ASSERT_TRUE(driver.has_value());
+    ASSERT_NO_FATAL_FAILURE(ObserveFake(RTLD_NOLOAD));
+    std::string input(1, 'a');
+    std::string output(1, '\0');
+    const auto writes = SplitObject(input);
+    const auto reads = SplitObject(output);
+    sdk_->get_responses["object"] = {-ETIMEDOUT, 0};
+    const auto deadline = std::chrono::steady_clock::now() + 1s;
     HoldBatches(true);
     auto get = std::async(std::launch::async,
-                          [&] { return (*driver)->Get(reads, io_deadline); });
-    const bool get_admitted = WaitForBatches(BatchOp::kGet, 1, wait_until);
-    auto first = std::async(std::launch::async, [&] {
-        return (*driver)->Probe(probes, io_deadline);
-    });
-    const bool probe_admitted = WaitForBatches(BatchOp::kQuery, 1, wait_until);
-    std::future<std::vector<ErrorCode>> paced;
-    if (get_admitted && probe_admitted) {
-        // The first probe is held inside the SDK but a second probe worker is
-        // free. It must expire at the busy rate without entering the SDK.
-        const auto short_deadline = std::chrono::steady_clock::now() + 500ms;
-        paced = std::async(std::launch::async, [&, short_deadline] {
-            return (*driver)->Probe(probes, short_deadline);
-        });
-        EXPECT_EQ(paced.wait_until(short_deadline + 1s),
-                  std::future_status::ready);
-    }
+                          [&] { return (*driver)->Get(reads, deadline); });
+    auto put = std::async(std::launch::async,
+                          [&] { return (*driver)->Put(writes, deadline); });
+    EXPECT_TRUE(WaitForBatches(BatchOp::kGet, 1, deadline));
+    EXPECT_TRUE(WaitForBatches(BatchOp::kPut, 1, deadline));
+    EXPECT_EQ(get.wait_until(deadline + 100ms), std::future_status::timeout);
+    EXPECT_EQ(put.wait_until(deadline + 100ms), std::future_status::timeout);
     HoldBatches(false);
-    EXPECT_TRUE(get_admitted);
-    EXPECT_TRUE(probe_admitted);
-    EXPECT_EQ(get.get(), kSuccess);
-    EXPECT_EQ(first.get(), kSuccess);
-    if (paced.valid()) {
-        EXPECT_EQ(paced.get(), kExpired);
-    }
-    ExpectBatches(BatchOp::kQuery, {16});
-
-    // Releasing the GET must not leave the next probe delayed by the full
-    // 16-second interval charged under load.
-    EXPECT_EQ((*driver)->Probe(probes, std::chrono::steady_clock::now() + 2s),
-              kSuccess);
-    ExpectBatches(BatchOp::kQuery, {16, 16});
+    EXPECT_EQ(get.get(), kSdkTimeout);
+    EXPECT_EQ(put.get(), kExpired);
 }
 
 TEST_F(P2PKvcsTuningTest, RejectsInvalidSettingsWithoutCallingSdk) {
@@ -317,17 +411,7 @@ TEST_F(P2PKvcsTuningTest, RejectsInvalidSettingsWithoutCallingSdk) {
     for (const char* value : {"-1", " 1", "1x", "99999999999999999999"}) {
         reject(kBatchVars[0], value);
     }
-    const auto above_max_rate = std::to_string(
-        static_cast<int64_t>(std::numeric_limits<int>::max()) + 1);
-    for (const char* name : {kProbeMinVar, kProbeMaxVar}) {
-        reject(name, "0");
-        reject(name, "-1");
-        reject(name, "1x");
-        reject(name, above_max_rate.c_str());
-    }
-    reject(kProbeMinVar, "10001");  // The default maximum is 10000.
-    reject(kProbeMaxVar, "2499");   // The default minimum is 2500.
-    reject(kBatchVars[0], "49");    // The default query batch is 50.
+    reject(kBatchVars[0], "49");  // The default query batch is 50.
     ASSERT_EQ(setenv(kBatchVars[0], "55", 1), 0);
     for (size_t i = 1; i < std::size(kBatchVars); ++i)
         reject(kBatchVars[i], "56");

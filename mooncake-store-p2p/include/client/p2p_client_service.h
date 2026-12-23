@@ -384,7 +384,8 @@ class P2PClientService final {
         return service_state_.load(std::memory_order_acquire);
     }
     bool IsLocalService() const;
-    bool IsHostMemory(std::span<const Slice> slices) const;
+    // Caller holds host_buffers_mutex_ through validation and any byte copy.
+    bool IsHostMemoryLocked(std::span<const Slice> slices) const;
     void PublishServiceState(P2PClientServiceState state, const char* reason)
         REQUIRES(lifecycle_mutex_);
 
@@ -577,10 +578,11 @@ class P2PClientService final {
 
    private:
     template <typename ResultT, typename CreateHandlesFn, typename ExtractFn,
-              typename PrepareColdFn>
+              typename ColdEligibleFn, typename PrepareColdFn>
     std::vector<tl::expected<ResultT, ErrorCode>> BatchGetImpl(
         const std::vector<std::string>& keys, CreateHandlesFn&& create_handles,
-        ExtractFn&& extract, PrepareColdFn&& prepare_cold);
+        ExtractFn&& extract, ColdEligibleFn&& cold_eligible,
+        PrepareColdFn&& prepare_cold);
 
     std::vector<tl::expected<ReadTaskHandle, ErrorCode>> BatchCreateGetHandles(
         const std::vector<std::string>& keys,

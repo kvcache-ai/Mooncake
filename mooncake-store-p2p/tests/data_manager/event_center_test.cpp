@@ -682,11 +682,14 @@ TEST_F(EventCenterTest, TheInlineFallbackAlsoReachesEverySubscriber) {
     // Fill the single slot, then publish a lifecycle event into a full queue.
     ASSERT_EQ(Publish(EventType::kCommit, "filler", kTilerA),
               QueuePushResult::kEnqueued);
-    ASSERT_EQ(Publish(EventType::kCommit, "inlined", kTilerA),
-              QueuePushResult::kDropped);
+    auto commit = MakeEvent(EventType::kCommit, "inlined", kTilerA);
+    commit.commit_source = CommitSource::kUserWrite;
+    ASSERT_EQ(center_->Publish(std::move(commit)), QueuePushResult::kDropped);
 
     EXPECT_EQ(policy_->CountOf(CallKind::kApplyInline), 1U);
-    EXPECT_EQ(second.CountOf(CallKind::kApplyInline), 1U);
+    const auto events = second.EventsOf(CallKind::kApplyInline);
+    ASSERT_EQ(events.size(), 1U);
+    EXPECT_EQ(events.front().commit_source, CommitSource::kUserWrite);
     EXPECT_EQ(center_->Metrics().lifecycle_event_inline_applied, 1U);
 }
 

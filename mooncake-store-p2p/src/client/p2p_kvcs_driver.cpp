@@ -13,7 +13,6 @@
 #include <cstring>
 #include <exception>
 #include <future>
-#include <limits>
 #include <mutex>
 #include <queue>
 #include <span>
@@ -42,7 +41,6 @@ constexpr std::string_view kPartSuffix = ".part_";
 constexpr int kMaxBatchKeys = 64;
 constexpr int kMaxWorkers = 128;
 constexpr size_t kPutIovLimit = 32;
-constexpr int kMaxProbeItemsPerSec = std::numeric_limits<int>::max();
 
 struct OperationTuning {
     int batch_keys;
@@ -55,8 +53,6 @@ struct KvcsTuning {
     OperationTuning read;
     OperationTuning write;
     OperationTuning query;
-    int probe_min_items_per_sec;
-    int probe_max_items_per_sec;
 };
 
 // In the pinned SDK, a positive deadline can return from PUT before the ring
@@ -77,6 +73,7 @@ struct SdkApi {
     decltype(&kvcs_ll_create) create = nullptr;
     decltype(&kvcs_ll_client_destroy) destroy = nullptr;
     decltype(&kvcs_ll_batch_get_into) get = nullptr;
+    decltype(&kvcs_ll_batch_get) read_values = nullptr;
     decltype(&kvcs_ll_batch_put) put = nullptr;
     decltype(&kvcs_ll_batch_query) query = nullptr;
     decltype(&kvcs_query_result_free) free_query = nullptr;
@@ -92,6 +89,7 @@ struct SdkApi {
                Bind(create, "kvcs_ll_create") &&
                Bind(destroy, "kvcs_ll_client_destroy") &&
                Bind(get, "kvcs_ll_batch_get_into") &&
+               Bind(read_values, "kvcs_ll_batch_get") &&
                Bind(put, "kvcs_ll_batch_put") &&
                Bind(query, "kvcs_ll_batch_query") &&
                Bind(free_query, "kvcs_query_result_free");
@@ -109,7 +107,12 @@ struct SdkApi {
 using Client =
     std::unique_ptr<kvcs_ll_client_t, decltype(&kvcs_ll_client_destroy)>;
 
-enum class Operation { kGet, kPut, kProbe };
+enum class Operation { kGet, kPut };
+
+bool IsPhysicalKey(const std::string& key, size_t max_size = kMaxKeySize) {
+    return !key.empty() && key.size() <= max_size &&
+           key.find('\0') == std::string::npos;
+}
 
 uint64_t PartCount(const P2PKvcsIo& io) {
     return 1 + (io.object_size - 1) / io.chunk_size;
@@ -124,11 +127,9 @@ ErrorCode Validate(const P2PKvcsIo& io, Operation operation) {
     const auto parts = PartCount(io);
     const auto suffix_size =
         parts == 1 ? 0 : kPartSuffix.size() + std::to_string(parts - 1).size();
-    if (io.root_key.empty() || io.root_key.size() > kMaxKeySize - suffix_size ||
-        io.root_key.find('\0') != std::string::npos) {
+    if (!IsPhysicalKey(io.root_key, kMaxKeySize - suffix_size)) {
         return ErrorCode::INVALID_KEY;
     }
-    if (operation == Operation::kProbe) return ErrorCode::OK;
 
     uint64_t remaining = io.object_size;
     for (const auto& slice : io.slices) {
@@ -198,8 +199,7 @@ struct PartStream {
     SliceCursor cursor{};
 
     Batch Next(std::span<const P2PKvcsIo> requests,
-               std::span<const ErrorCode> results, Operation operation,
-               int cap) {
+               std::span<const ErrorCode> results, int cap) {
         Batch batch;
         while (object < requests.size() && batch.count < cap) {
             const auto& io = requests[object];
@@ -208,15 +208,13 @@ struct PartStream {
                     ++object;
                     continue;
                 }
-                if (operation != Operation::kProbe) cursor = {io.slices};
+                cursor = {io.slices};
             }
             const auto size = static_cast<size_t>(std::min(
                 io.chunk_size, io.object_size - index * io.chunk_size));
-            if (operation != Operation::kProbe) cursor.SkipEmpty();
+            cursor.SkipEmpty();
             batch.parts[batch.count++] = {object, index, size, cursor};
-            if (operation != Operation::kProbe) {
-                cursor.Consume(size, [](void*, size_t) {});
-            }
+            cursor.Consume(size, [](void*, size_t) {});
             if (++index == PartCount(io)) {
                 ++object;
                 index = 0;
@@ -229,6 +227,7 @@ struct PartStream {
 // One window per operation, shared across callers. The limit includes running
 // and queued jobs, so the SDK and scratch buffers cannot grow with caller
 // count.
+template <typename Result>
 class BatchExecutor {
    public:
     explicit BatchExecutor(int limit) : limit_(limit) {
@@ -241,14 +240,14 @@ class BatchExecutor {
     size_t Size() const { return limit_; }
 
     template <typename Execute>
-    std::future<Batch> Submit(Deadline deadline, Execute execute) {
+    std::future<Result> Submit(Deadline deadline, Execute execute) {
         std::unique_lock lock(mutex_);
         if (!room_.wait_until(lock, deadline,
                               [this] { return in_flight_ < limit_; }) ||
             Clock::now() >= deadline) {
             return {};
         }
-        std::packaged_task<Batch()> task(std::move(execute));
+        std::packaged_task<Result()> task(std::move(execute));
         auto future = task.get_future();
         queue_.push(std::move(task));
         ++in_flight_;
@@ -259,7 +258,7 @@ class BatchExecutor {
    private:
     void Work(std::stop_token stop) {
         for (;;) {
-            std::packaged_task<Batch()> task;
+            std::packaged_task<Result()> task;
             {
                 std::unique_lock lock(mutex_);
                 if (!ready_.wait(lock, stop,
@@ -284,104 +283,24 @@ class BatchExecutor {
     std::mutex mutex_;
     std::condition_variable room_;
     std::condition_variable_any ready_;
-    std::queue<std::packaged_task<Batch()>> queue_;
+    std::queue<std::packaged_task<Result()>> queue_;
     int in_flight_ = 0;
     std::vector<std::jthread> workers_;
 };
 
 // std::future from a packaged task does not join in its destructor. Drain on
 // all exits so no worker can outlive the caller's inputs or destination slices.
+template <typename Result>
 struct PendingBatches {
-    std::vector<std::future<Batch>> futures;
+    explicit PendingBatches(size_t size) : futures(size) {}
+
+    std::vector<std::future<Result>> futures;
 
     ~PendingBatches() {
         for (auto& future : futures) {
             if (future.valid()) future.wait();
         }
     }
-};
-
-class ProbeBudget {
-   public:
-    ProbeBudget(int min_rate, int max_rate)
-        : min_rate_(min_rate), max_rate_(max_rate) {}
-
-    class ForegroundRead {
-       public:
-        explicit ForegroundRead(ProbeBudget& budget) : budget_(budget) {
-            budget_.ChangeReaders(true);
-        }
-        ForegroundRead(const ForegroundRead&) = delete;
-        ForegroundRead& operator=(const ForegroundRead&) = delete;
-        ~ForegroundRead() { budget_.ChangeReaders(false); }
-
-       private:
-        ProbeBudget& budget_;
-    };
-
-    bool Wait(int count, Deadline deadline) {
-        std::unique_lock lock(mutex_);
-        for (;;) {
-            const auto now = Clock::now();
-            if (now >= deadline) return false;
-            const auto ready = ReadyAt(Rate());
-            if (now >= ready) {
-                // Charge only the admitted batch. Idle time cannot buy a burst.
-                charge_ = count * kUnitsPerItem;
-                charged_at_ = now;
-                return true;
-            }
-            changed_.wait_until(lock, std::min(deadline, ready));
-        }
-    }
-
-   private:
-    // One item costs 1e9 units so a rate in items/sec pays that many units
-    // per nanosecond. Only one batch's charge can be outstanding.
-    static constexpr int64_t kUnitsPerItem = 1'000'000'000;
-
-    int Rate() const { return readers_ == 0 ? max_rate_ : min_rate_; }
-
-    Deadline ReadyAt(int rate) const {
-        const auto delay =
-            std::chrono::nanoseconds((charge_ + rate - 1) / rate);
-        return charged_at_ + std::chrono::ceil<Clock::duration>(delay);
-    }
-
-    void ChangeReaders(bool entering) {
-        {
-            std::lock_guard lock(mutex_);
-            const int old_rate = Rate();
-            if (entering) {
-                ++readers_;
-            } else {
-                --readers_;
-            }
-            if (old_rate == Rate()) return;
-
-            // Apply the new rate only to the unpaid charge. Check for full
-            // payment first so elapsed * old_rate is bounded by the charge.
-            const auto now = Clock::now();
-            if (now >= ReadyAt(old_rate)) {
-                charge_ = 0;
-            } else {
-                const auto elapsed =
-                    std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        now - charged_at_);
-                charge_ -= elapsed.count() * old_rate;
-            }
-            charged_at_ = now;
-        }
-        changed_.notify_all();
-    }
-
-    const int min_rate_;
-    const int max_rate_;
-    std::mutex mutex_;  // Protects readers_, charge_ and charged_at_.
-    std::condition_variable changed_;
-    size_t readers_ = 0;
-    int64_t charge_ = 0;
-    Deadline charged_at_ = Deadline::min();
 };
 
 using Scratch = std::unique_ptr<std::byte[]>;
@@ -436,22 +355,19 @@ struct QueryResults {
 
 class NativeDriver final : public P2PKvcsDriver {
    public:
-    NativeDriver(const std::shared_ptr<SdkApi>& api, Client data, Client probe,
+    NativeDriver(const std::shared_ptr<SdkApi>& api, Client data, Client query,
                  uint32_t mountpoint_index, const KvcsTuning& tuning)
         : api_(api),
           data_(std::move(data)),
-          probe_(std::move(probe)),
+          query_(std::move(query)),
           opts_{.mountpoint_index = mountpoint_index},
-          budget_(tuning.probe_min_items_per_sec,
-                  tuning.probe_max_items_per_sec),
           tuning_(tuning),
           reads_(tuning.read.window),
           writes_(tuning.write.window),
-          probes_(tuning.query.window) {}
+          queries_(tuning.query.window) {}
 
     std::vector<ErrorCode> Get(const std::vector<P2PKvcsIo>& requests,
                                Deadline deadline) override {
-        ProbeBudget::ForegroundRead foreground(budget_);
         return Run(requests, deadline, Operation::kGet, reads_,
                    tuning_.read.batch_keys);
     }
@@ -462,24 +378,89 @@ class NativeDriver final : public P2PKvcsDriver {
                    tuning_.write.batch_keys);
     }
 
-    std::vector<ErrorCode> Probe(const std::vector<P2PKvcsIo>& requests,
+    std::vector<ErrorCode> Query(const std::vector<std::string>& keys,
                                  Deadline deadline) override {
-        return Run(requests, deadline, Operation::kProbe, probes_,
-                   tuning_.query.batch_keys);
+        return RunKeys(keys, deadline, queries_, tuning_.query.batch_keys,
+                       [&](Batch& batch) { QueryKeys(batch, keys, deadline); });
+    }
+
+    std::vector<ErrorCode> ReadValues(const std::vector<std::string>& keys,
+                                      Deadline deadline,
+                                      const ValueSink& sink) override {
+        return RunKeys(
+            keys, deadline, reads_, tuning_.read.batch_keys,
+            [&](Batch& batch) { ReadKeys(batch, keys, deadline, sink); });
     }
 
    private:
+    template <typename ProcessKeys>
+    std::vector<ErrorCode> RunKeys(const std::vector<std::string>& keys,
+                                   Deadline deadline,
+                                   BatchExecutor<Batch>& executor, int cap,
+                                   ProcessKeys process) {
+        std::vector<ErrorCode> results(keys.size(), ErrorCode::RPC_FAIL);
+        if (keys.empty() || AdmissionError(deadline) != ErrorCode::OK) {
+            return results;
+        }
+        try {
+            const auto collect = [&results](std::future<Batch>& future) {
+                if (!future.valid()) return;
+                auto batch = future.get();
+                for (const auto& part : batch.Items()) {
+                    results[part.object] = part.result;
+                }
+            };
+            PendingBatches<Batch> pending(executor.Size());
+            size_t slot = 0;
+            size_t next = 0;
+            while (next < keys.size() &&
+                   AdmissionError(deadline) == ErrorCode::OK) {
+                auto& future = pending.futures[slot];
+                collect(future);
+                if (AdmissionError(deadline) != ErrorCode::OK) break;
+                Batch batch;
+                while (next < keys.size() && batch.count < cap &&
+                       Clock::now() < deadline) {
+                    if (IsPhysicalKey(keys[next])) {
+                        batch.parts[batch.count++].object = next;
+                    }
+                    ++next;
+                }
+                if (batch.count == 0) break;
+                future = executor.Submit(deadline, [&process, batch]() mutable {
+                    process(batch);
+                    return batch;
+                });
+                if (!future.valid()) break;
+                slot = (slot + 1) % pending.futures.size();
+            }
+            for (auto& future : pending.futures) collect(future);
+        } catch (const std::exception& e) {
+            LOG_EVERY_N(ERROR, 100)
+                << "P2P KVCS key batch failed: " << e.what();
+            std::fill(results.begin(), results.end(), ErrorCode::RPC_FAIL);
+        }
+        return results;
+    }
+
+    ErrorCode AdmissionError(Deadline deadline) const {
+        if (!IsAccepting()) return ErrorCode::SHUTTING_DOWN;
+        return Clock::now() >= deadline ? ErrorCode::RPC_FAIL : ErrorCode::OK;
+    }
+
     static void Collect(std::future<Batch>& future,
                         std::span<ErrorCode> results) {
         if (!future.valid()) return;
         auto batch = future.get();
         for (const auto& part : batch.Items()) {
             auto& result = results[part.object];
-            // A multipart object needs every part. An uncertain part must not
-            // turn into a definitive miss, even if another part is missing.
+            // One missing or existing part must not mask an uncertain part.
             if (result == ErrorCode::OK ||
-                (result == ErrorCode::OBJECT_NOT_FOUND &&
-                 part.result != ErrorCode::OK)) {
+                ((result == ErrorCode::OBJECT_NOT_FOUND ||
+                  result == ErrorCode::OBJECT_ALREADY_EXISTS) &&
+                 part.result != ErrorCode::OK) ||
+                (result == ErrorCode::RPC_FAIL &&
+                 part.result == ErrorCode::TRANSFER_FAIL)) {
                 result = part.result;
             }
         }
@@ -487,18 +468,18 @@ class NativeDriver final : public P2PKvcsDriver {
 
     std::vector<ErrorCode> Run(const std::vector<P2PKvcsIo>& requests,
                                Deadline deadline, Operation operation,
-                               BatchExecutor& executor, int cap) {
-        std::vector<ErrorCode> results(requests.size(), ErrorCode::RPC_FAIL);
-        if (requests.empty() || !IsAccepting() || Clock::now() >= deadline) {
-            return results;
-        }
+                               BatchExecutor<Batch>& executor, int cap) {
+        const auto admission = AdmissionError(deadline);
+        std::vector<ErrorCode> results(
+            requests.size(),
+            admission == ErrorCode::OK ? ErrorCode::RPC_FAIL : admission);
+        if (requests.empty() || admission != ErrorCode::OK) return results;
         try {
             for (size_t i = 0; i < requests.size() && Clock::now() < deadline;
                  ++i) {
                 results[i] = Validate(requests[i], operation);
             }
-            PendingBatches pending{
-                std::vector<std::future<Batch>>(executor.Size())};
+            PendingBatches<Batch> pending(executor.Size());
             size_t slot = 0;
             PartStream stream;
             size_t unsent = 0;
@@ -506,7 +487,7 @@ class NativeDriver final : public P2PKvcsDriver {
                 auto& future = pending.futures[slot];
                 Collect(future, results);
                 if (!IsAccepting() || Clock::now() >= deadline) break;
-                auto batch = stream.Next(requests, results, operation, cap);
+                auto batch = stream.Next(requests, results, cap);
                 if (batch.count == 0) {
                     unsent = requests.size();
                     break;
@@ -526,10 +507,13 @@ class NativeDriver final : public P2PKvcsDriver {
                 Collect(pending.futures[(slot + i) % pending.futures.size()],
                         results);
             }
+            const auto rejection =
+                IsAccepting() ? ErrorCode::RPC_FAIL : ErrorCode::SHUTTING_DOWN;
             for (size_t i = unsent; i < requests.size(); ++i) {
                 if (results[i] == ErrorCode::OK ||
-                    results[i] == ErrorCode::OBJECT_NOT_FOUND) {
-                    results[i] = ErrorCode::RPC_FAIL;
+                    results[i] == ErrorCode::OBJECT_NOT_FOUND ||
+                    results[i] == ErrorCode::OBJECT_ALREADY_EXISTS) {
+                    results[i] = rejection;
                 }
             }
         } catch (const std::exception& e) {
@@ -540,9 +524,20 @@ class NativeDriver final : public P2PKvcsDriver {
         return results;
     }
 
+    static void SetBatchResult(Batch& batch, ErrorCode result) {
+        for (auto& part : batch.Items()) part.result = result;
+    }
+
+    bool CanEnterSdk(Batch& batch, Deadline deadline) const {
+        const auto admission = AdmissionError(deadline);
+        if (admission == ErrorCode::OK) return true;
+        SetBatchResult(batch, admission);
+        return false;
+    }
+
     void Process(Batch& batch, const std::vector<P2PKvcsIo>& requests,
                  Operation operation, Deadline deadline) {
-        if (!IsAccepting() || Clock::now() >= deadline) return;
+        if (!CanEnterSdk(batch, deadline)) return;
         std::array<std::string, kMaxBatchKeys> part_keys;
         std::array<const char*, kMaxBatchKeys> keys;
         for (int i = 0; i < batch.count; ++i) {
@@ -565,10 +560,13 @@ class NativeDriver final : public P2PKvcsDriver {
             case Operation::kPut:
                 WriteBatch(batch, keys.data(), deadline);
                 break;
-            case Operation::kProbe:
-                ProbeBatch(batch, keys.data(), deadline);
-                break;
         }
+    }
+
+    static void LogSdkFailure(const char* op, int code, int count) {
+        LOG_EVERY_N(WARNING, 100)
+            << "P2P KVCS SDK " << op << " failed: code=" << code
+            << ", batch_keys=" << count;
     }
 
     void ReadBatch(Batch& batch, const char* const* keys, Deadline deadline) {
@@ -590,15 +588,28 @@ class NativeDriver final : public P2PKvcsDriver {
                 buffers[i] = scratch[i].get();
             }
         }
-        if (!IsAccepting() || Clock::now() >= deadline) return;
+        if (!CanEnterSdk(batch, deadline)) return;
         const auto rc = api_->get(data_.get(), items.data(), batch.count,
                                   buffers.data(), caps.data(), statuses.data(),
                                   lengths.data(), kWaitForCompletion, &opts_);
-        if (rc != 0 || Clock::now() >= deadline) return;
-        for (int i = 0; i < batch.count && Clock::now() < deadline; ++i) {
+        if (rc != 0) {
+            LogSdkFailure("GET", rc, batch.count);
+            if (rc == -ETIMEDOUT)
+                SetBatchResult(batch, ErrorCode::TRANSFER_FAIL);
+            return;
+        }
+        for (int i = 0; i < batch.count; ++i) {
             auto& part = batch.parts[i];
-            if (statuses[i] == static_cast<int>(part.size) &&
-                lengths[i] == part.size) {
+            if (statuses[i] < 0 && statuses[i] != -ENOENT) {
+                LogSdkFailure("GET item", statuses[i], batch.count);
+            }
+            if (statuses[i] == -ETIMEDOUT) {
+                // A completed SDK timeout is distinct from missing admission.
+                part.result = ErrorCode::TRANSFER_FAIL;
+            } else if (Clock::now() >= deadline) {
+                continue;
+            } else if (statuses[i] == static_cast<int>(part.size) &&
+                       lengths[i] == part.size) {
                 if (scratch[i]) CopyPart(part, scratch[i].get(), true);
                 if (Clock::now() < deadline) part.result = ErrorCode::OK;
             } else if (statuses[i] == -ENOENT) {
@@ -622,13 +633,27 @@ class NativeDriver final : public P2PKvcsDriver {
                         .seg_count = payload.count};
             results[i].status = -EIO;
         }
-        if (!IsAccepting() || Clock::now() >= deadline) return;
+        if (!CanEnterSdk(batch, deadline)) return;
         const auto rc =
             api_->put(data_.get(), items.data(), batch.count, results.data(),
                       batch.count, kWaitForCompletion, &opts_);
-        if (rc != 0 || Clock::now() >= deadline) return;
+        if (rc != 0) {
+            LogSdkFailure("PUT", rc, batch.count);
+            if (rc == -ETIMEDOUT)
+                SetBatchResult(batch, ErrorCode::TRANSFER_FAIL);
+            return;
+        }
+        const bool in_time = Clock::now() < deadline;
         for (int i = 0; i < batch.count; ++i) {
-            if (results[i].status == 0) {
+            const auto status = results[i].status;
+            if (status != 0 && status != -EEXIST) {
+                LogSdkFailure("PUT item", status, batch.count);
+            }
+            if (status == -ETIMEDOUT) {
+                batch.parts[i].result = ErrorCode::TRANSFER_FAIL;
+            } else if (!in_time) {
+                continue;
+            } else if (results[i].status == 0) {
                 batch.parts[i].result = ErrorCode::OK;
             } else if (results[i].status == -EEXIST) {
                 batch.parts[i].result = ErrorCode::OBJECT_ALREADY_EXISTS;
@@ -636,22 +661,99 @@ class NativeDriver final : public P2PKvcsDriver {
         }
     }
 
-    void ProbeBatch(Batch& batch, const char* const* keys, Deadline deadline) {
+    void ReadKeys(Batch& batch, const std::vector<std::string>& keys,
+                  Deadline deadline, const ValueSink& sink) {
+        std::array<kvcs_ll_get_item_t, kMaxBatchKeys> items;
+        for (int i = 0; i < batch.count; ++i) {
+            items[i] = {.key = keys[batch.parts[i].object].c_str()};
+        }
+        struct Context {
+            Batch& batch;
+            Deadline deadline;
+            const ValueSink& sink;
+            std::array<bool, kMaxBatchKeys> received{};
+            bool bad_count = false;
+        } context{batch, deadline, sink};
+        const auto consume = [](int count, const void* const* data,
+                                const size_t* lengths, const int* statuses,
+                                void* opaque) noexcept {
+            auto& ctx = *static_cast<Context*>(opaque);
+            if (count != ctx.batch.count) {
+                ctx.bad_count = true;
+                return;
+            }
+            for (int i = 0; i < count; ++i) {
+                const int status = statuses[i];
+                if (status == 0 || ctx.received[i]) continue;
+                auto& part = ctx.batch.parts[i];
+                if (status == -ETIMEDOUT) {
+                    part.result = ErrorCode::TRANSFER_FAIL;
+                } else if (Clock::now() >= ctx.deadline) {
+                    continue;
+                } else if (status == -ENOENT) {
+                    part.result = ErrorCode::OBJECT_NOT_FOUND;
+                } else if (status < 0) {
+                    LogSdkFailure("GET item", status, count);
+                    part.result = ErrorCode::RPC_FAIL;
+                } else {
+                    ctx.received[i] = true;
+                    if (!data[i] || lengths[i] > kMaxValueSize ||
+                        lengths[i] != static_cast<size_t>(status)) {
+                        part.result = ErrorCode::INVALID_READ;
+                        continue;
+                    }
+                    try {
+                        part.result =
+                            ctx.sink(part.object,
+                                     {static_cast<const std::byte*>(data[i]),
+                                      lengths[i]});
+                    } catch (...) {
+                        part.result = ErrorCode::INTERNAL_ERROR;
+                    }
+                }
+            }
+        };
+        if (!CanEnterSdk(batch, deadline)) return;
+        const auto rc =
+            api_->read_values(data_.get(), items.data(), batch.count, consume,
+                              &context, kWaitForCompletion, &opts_);
+        if (rc != 0) LogSdkFailure("GET", rc, batch.count);
+        if (rc == -ETIMEDOUT) {
+            SetBatchResult(batch, ErrorCode::TRANSFER_FAIL);
+        } else if (rc != 0 || context.bad_count) {
+            SetBatchResult(batch, ErrorCode::RPC_FAIL);
+        } else if (Clock::now() >= deadline) {
+            for (auto& part : batch.Items()) {
+                if (part.result != ErrorCode::TRANSFER_FAIL)
+                    part.result = ErrorCode::RPC_FAIL;
+            }
+        }
+    }
+
+    void QueryKeys(Batch& batch, const std::vector<std::string>& keys,
+                   Deadline deadline) {
+        std::array<const char*, kMaxBatchKeys> physical_keys;
+        for (int i = 0; i < batch.count; ++i) {
+            physical_keys[i] = keys[batch.parts[i].object].c_str();
+        }
+        if (!CanEnterSdk(batch, deadline)) return;
         QueryResults results{.api = *api_, .count = batch.count};
-        if (!budget_.Wait(batch.count, deadline) || !IsAccepting() ||
-            Clock::now() >= deadline) {
+        const auto rc = api_->query(query_.get(), physical_keys.data(),
+                                    batch.count, results.items.data(),
+                                    batch.count, kWaitForCompletion, &opts_);
+        if (rc != batch.count) LogSdkFailure("Query", rc, batch.count);
+        if (rc == -ETIMEDOUT) {
+            SetBatchResult(batch, ErrorCode::TRANSFER_FAIL);
             return;
         }
-        const auto rc =
-            api_->query(probe_.get(), keys, batch.count, results.items.data(),
-                        batch.count, kWaitForCompletion, &opts_);
+        // A partial response cannot establish correspondence with input keys.
         if (rc != batch.count || Clock::now() >= deadline) return;
         for (int i = 0; i < batch.count; ++i) {
-            const auto* status = results.items[i].status;
-            if (std::strncmp(status, "ok", sizeof("ok")) == 0) {
+            const auto& row = results.items[i];
+            if (std::strncmp(row.status, "ok", sizeof("ok")) == 0) {
                 batch.parts[i].result = ErrorCode::OK;
-            } else if (std::strncmp(status, "not_found", sizeof("not_found")) ==
-                       0) {
+            } else if (std::strncmp(row.status, "not_found",
+                                    sizeof("not_found")) == 0) {
                 batch.parts[i].result = ErrorCode::OBJECT_NOT_FOUND;
             }
         }
@@ -660,13 +762,12 @@ class NativeDriver final : public P2PKvcsDriver {
     // Workers and SDK clients must be destroyed before the library is closed.
     const std::shared_ptr<SdkApi> api_;
     Client data_;
-    Client probe_;
+    Client query_;
     const kvcs_ll_batch_opts_t opts_;
-    ProbeBudget budget_;
     const KvcsTuning tuning_;
-    BatchExecutor reads_;
-    BatchExecutor writes_;
-    BatchExecutor probes_;
+    BatchExecutor<Batch> reads_;
+    BatchExecutor<Batch> writes_;
+    BatchExecutor<Batch> queries_;
 };
 
 int Setting(const char* name, int fallback, int maximum) {
@@ -692,28 +793,14 @@ tl::expected<KvcsTuning, ErrorCode> ReadTuning() {
                  Setting("MOONCAKE_KVCS_GET_WORKERS", 64, kMaxWorkers)},
         .write = {Setting("MOONCAKE_KVCS_WRITE_KEYS_PER_BATCH", 16,
                           kMaxBatchKeys),
-                  Setting("MOONCAKE_KVCS_WRITE_WORKERS", 32, kMaxWorkers),
-                  Setting("MOONCAKE_KVCS_SET_WORKERS", 32, kMaxWorkers)},
+                  Setting("MOONCAKE_KVCS_WRITE_WORKERS", 4, kMaxWorkers),
+                  Setting("MOONCAKE_KVCS_SET_WORKERS", 4, kMaxWorkers)},
         .query = {Setting("MOONCAKE_KVCS_QUERY_KEYS_PER_BATCH", 50,
                           kMaxBatchKeys),
                   Setting("MOONCAKE_KVCS_QUERY_WORKERS", 128, kMaxWorkers),
                   Setting("MOONCAKE_KVCS_SIMPLE_WORKERS", 32, kMaxWorkers)},
-        .probe_min_items_per_sec =
-            Setting("MOONCAKE_KVCS_PROBE_MIN_ITEMS_PER_SEC", 2500,
-                    kMaxProbeItemsPerSec),
-        .probe_max_items_per_sec =
-            Setting("MOONCAKE_KVCS_PROBE_MAX_ITEMS_PER_SEC", 10000,
-                    kMaxProbeItemsPerSec),
     };
-    if (tuning.max_batch_keys == 0 || tuning.probe_min_items_per_sec == 0 ||
-        tuning.probe_max_items_per_sec == 0) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    if (tuning.probe_min_items_per_sec > tuning.probe_max_items_per_sec) {
-        LOG(ERROR) << "MOONCAKE_KVCS_PROBE_MIN_ITEMS_PER_SEC="
-                   << tuning.probe_min_items_per_sec
-                   << " exceeds MOONCAKE_KVCS_PROBE_MAX_ITEMS_PER_SEC="
-                   << tuning.probe_max_items_per_sec;
+    if (tuning.max_batch_keys == 0) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     for (const auto* operation : {&tuning.read, &tuning.write, &tuning.query}) {
@@ -782,15 +869,15 @@ tl::expected<std::unique_ptr<P2PKvcsDriver>, ErrorCode> P2PKvcsDriver::Create(
         native.get_workers = 1;
         native.set_workers = 1;
         native.simple_workers = tuning->query.sdk_workers;
-        Client probe(api->create(&native), api->destroy);
-        if (!probe) {
-            LOG(ERROR) << "Failed to create P2P KVCS probe client for "
+        Client query(api->create(&native), api->destroy);
+        if (!query) {
+            LOG(ERROR) << "Failed to create P2P KVCS query client for "
                        << config.efc_socket;
             return tl::make_unexpected(ErrorCode::RPC_FAIL);
         }
 
         return std::unique_ptr<P2PKvcsDriver>(std::make_unique<NativeDriver>(
-            api, std::move(data), std::move(probe), config.mountpoint_index,
+            api, std::move(data), std::move(query), config.mountpoint_index,
             *tuning));
     } catch (const std::exception& e) {
         LOG(ERROR) << "Failed to initialize P2P KVCS driver: " << e.what();

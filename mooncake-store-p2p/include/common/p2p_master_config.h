@@ -74,13 +74,6 @@ struct P2PMasterConfig {
         uint32_t standby_oplog_poll_batch_size = 1000;
     } ha;
 
-    static constexpr uint32_t kMaxKvcsProbeBatchSize = 4096;
-    // Runtime changes affect only this Master service instance.
-    bool kvcs_enabled = false;
-    // Key and layout bytes, excluding bookkeeping overhead. Zero disables KVCS.
-    uint64_t kvcs_index_max_bytes = 0;
-    // Startup setting, in [1, kMaxKvcsProbeBatchSize].
-    uint32_t kvcs_probe_batch_size = kMaxKvcsProbeBatchSize;
     std::string cluster_id = DEFAULT_CLUSTER_ID;
 };
 
