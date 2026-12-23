@@ -34,8 +34,8 @@
 //     back to the `(buffer_handle, offset)` required by the TPU hardware copy
 //     function (`copy_to_host` / `copy_from_host`).
 
-#ifndef TENT_PLUGINS_TPU_SYNTHETIC_ADDRESS_REGISTRY_H_
-#define TENT_PLUGINS_TPU_SYNTHETIC_ADDRESS_REGISTRY_H_
+#ifndef MOONCAKE_TPU_ALLOCATOR_SYNTHETIC_ADDRESS_REGISTRY_H_
+#define MOONCAKE_TPU_ALLOCATOR_SYNTHETIC_ADDRESS_REGISTRY_H_
 
 #include <cstddef>
 #include <cstdint>
@@ -129,4 +129,4 @@ class TpuSyntheticAddrRegistry {
 }  // namespace tent
 }  // namespace mooncake
 
-#endif  // TENT_PLUGINS_TPU_SYNTHETIC_ADDRESS_REGISTRY_H_
+#endif  // MOONCAKE_TPU_ALLOCATOR_SYNTHETIC_ADDRESS_REGISTRY_H_

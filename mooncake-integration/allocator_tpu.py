@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Register TPU framework buffers (PyTorch tensors or JAX arrays) with Mooncake TENT.
+"""Allocate synthetic addresses for PyTorch or JAX TPU buffers in Mooncake TENT.
 
 TENT's TPU adapter, ``libmooncake_tpu_pjrt.so``, delegates device copies to a
 *TPU buffer provider* built with the ML framework, such as tpu-sync's PyTorch
@@ -30,18 +30,19 @@ A Python provider object exposes two things:
 Typical use, in the process that owns the tensors/arrays (requires Mooncake
 built with ``-DUSE_TENT=ON -DUSE_TPU=ON``)::
 
-    from mooncake import tpu
+    import os
+    from mooncake import allocator_tpu
 
     # Before creating the engine, which reads the TPU topology only once.
     # Defaults to tpu-sync's PyTorch provider; pass framework="jax" for JAX.
-    shards = tpu.prepare(kv_caches)
+    shards = allocator_tpu.prepare(kv_caches)
 
     os.environ["MC_USE_TENT"] = "1"
     from mooncake.engine import TransferEngine
     engine = TransferEngine()
     engine.initialize(...)
 
-    tpu.register_with_engine(engine, shards)
+    allocator_tpu.register_with_engine(engine, shards)
 """
 
 import ctypes
@@ -232,7 +233,7 @@ def prepare(
     framework: Optional[str] = None,
     adapter: Optional[TpuAdapter] = None,
 ) -> List[List[TpuShard]]:
-    """Registers framework tensors or arrays with the TPU adapter.
+    """Allocate a synthetic address for each shard of an existing TPU buffer.
 
     Call this before creating the TransferEngine. All-or-nothing: if any shard
     fails, everything registered by this call is unregistered and every

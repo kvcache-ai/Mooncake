@@ -97,7 +97,7 @@ forwards both calls to the buffer provider (implemented in tpu-sync with
 
 ## Not yet included (follow-ups)
 
-- Serving-engine connectors that call `mooncake.tpu`.
+- Serving-engine connectors that call `mooncake.allocator_tpu`.
 - Testing DMA-mapped staging pools that are also RDMA-registered: both pin the
   same host pages, and so far only TCP and HP TCP carried the host-to-host hop.
 - Benchmarks on real TPU hardware.

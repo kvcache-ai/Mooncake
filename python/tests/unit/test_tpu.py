@@ -1,11 +1,19 @@
-"""Unit tests for mooncake.tpu against fake adapter and provider objects."""
+"""Unit tests for mooncake.allocator_tpu with a fake adapter and provider."""
 
 import os
+from pathlib import Path
+import sys
 import threading
 import unittest
 from unittest import mock
 
-from mooncake import tpu
+# In a checkout the integration module hasn't been installed into mooncake yet.
+_integration = Path(__file__).resolve().parents[3] / "mooncake-integration"
+if (_integration / "allocator_tpu.py").is_file():
+    with mock.patch.object(sys, "path", [str(_integration), *sys.path]):
+        import allocator_tpu as tpu
+else:
+    from mooncake import allocator_tpu as tpu
 
 
 class FakeAdapterLib:

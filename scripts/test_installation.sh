@@ -63,8 +63,13 @@ python -m unittest service_tests/test_http_metadata_server.py
 echo "Running mooncake config test..."
 python unit_tests/test_mooncake_config.py
 
-echo "Running mooncake.tpu helper test..."
-python unit_tests/test_tpu.py
+# TPU allocator and adapter must ship together or not at all.
+mooncake_dir=$(python -c 'from pathlib import Path; import mooncake; print(Path(mooncake.__file__).parent)')
+if [[ -f "$mooncake_dir/allocator_tpu.py" || -f "$mooncake_dir/libmooncake_tpu_pjrt.so" ]]; then
+    echo "Running TPU allocator tests..."
+    python -c "from mooncake import allocator_tpu, tpu; assert allocator_tpu is tpu; tpu.get_adapter(tpu.default_adapter_path())"
+    python unit_tests/test_tpu.py
+fi
 
 echo "Running reshard contract tests..."
 python -m pip install pytest hypothesis==6.141.0 paramiko

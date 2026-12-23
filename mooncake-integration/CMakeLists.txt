@@ -184,11 +184,11 @@ if(USE_UBSHMEM)
 endif()
 
 if(USE_TPU AND TARGET tent_tpu_pjrt_adapter)
-  # tpu.default_adapter_path() expects the adapter next to mooncake/tpu.py.
-  message(
-    STATUS
-      "USE_TPU is enabled, libmooncake_tpu_pjrt.so will be installed in the Python package"
-  )
+  # The allocator loads the adapter from the same package directory.
+  install(
+    FILES "${CMAKE_CURRENT_SOURCE_DIR}/allocator_tpu.py"
+    DESTINATION ${MOONCAKE_PYTHON_INSTALL_DIR}
+    COMPONENT python)
   install(TARGETS tent_tpu_pjrt_adapter
           LIBRARY DESTINATION ${MOONCAKE_PYTHON_INSTALL_DIR} COMPONENT python)
 endif()
@@ -327,7 +327,6 @@ if(NOT SKBUILD)
       "${CMAKE_CURRENT_SOURCE_DIR}/../python/mooncake/_launcher.py"
       "${CMAKE_CURRENT_SOURCE_DIR}/../python/mooncake/cli_bench.py"
       "${CMAKE_CURRENT_SOURCE_DIR}/../python/mooncake/transfer_engine_topology_dump.py"
-      "${CMAKE_CURRENT_SOURCE_DIR}/../python/mooncake/tpu.py"
       "${CMAKE_CURRENT_SOURCE_DIR}/../mooncake-wheel/mooncake/mooncake_connector_v1.py"
       "${CMAKE_CURRENT_SOURCE_DIR}/../mooncake-wheel/mooncake/vllm_v1_proxy_server.py"
     DESTINATION ${MOONCAKE_PYTHON_INSTALL_DIR})

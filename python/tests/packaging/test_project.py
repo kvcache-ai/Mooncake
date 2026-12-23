@@ -530,24 +530,36 @@ def test_tpu_module_and_adapter_packaging() -> None:
     package_root = REPOSITORY_ROOT / "python" / "mooncake"
     legacy_package_root = REPOSITORY_ROOT / "mooncake-wheel" / "mooncake"
 
-    assert (package_root / "tpu.py").is_file()
-    assert not (legacy_package_root / "tpu.py").exists()
+    integration = REPOSITORY_ROOT / "mooncake-integration"
+    assert (integration / "allocator_tpu.py").is_file()
+    for root in (package_root, legacy_package_root):
+        assert not (root / "allocator_tpu.py").exists()
+        assert not (root / "tpu.py").exists()
     assert (REPOSITORY_ROOT / "python" / "tests" / "unit" / "test_tpu.py").is_file()
 
-    direct_install = (
-        REPOSITORY_ROOT / "mooncake-integration" / "CMakeLists.txt"
-    ).read_text()
-    assert "../python/mooncake/tpu.py" in direct_install
-    assert "if(USE_TPU AND TARGET tent_tpu_pjrt_adapter)" in direct_install
-    assert "install(TARGETS tent_tpu_pjrt_adapter" in direct_install
+    direct_install = (integration / "CMakeLists.txt").read_text()
+    guard = "if(USE_TPU AND TARGET tent_tpu_pjrt_adapter)"
+    assert guard in direct_install
+    tpu_install = direct_install.split(guard, 1)[1].split("endif()", 1)[0]
+    assert re.search(
+        r'install\(\s*FILES "\$\{CMAKE_CURRENT_SOURCE_DIR\}/allocator_tpu\.py"\s+'
+        r"DESTINATION \$\{MOONCAKE_PYTHON_INSTALL_DIR\}\s+COMPONENT python\)",
+        tpu_install,
+    )
+    assert "install(TARGETS tent_tpu_pjrt_adapter" in tpu_install
 
     legacy_builder = (REPOSITORY_ROOT / "scripts" / "build_wheel.sh").read_text()
     migrated_modules = (
         legacy_builder.split("MIGRATED_PYTHON_MODULES=(", 1)[1].split(")", 1)[0].split()
     )
-    assert "tpu.py" in migrated_modules
+    assert "tpu.py" not in migrated_modules
+    assert "allocator_tpu.py" not in migrated_modules
+    guard = "if cmake_option_enabled USE_TPU; then"
+    assert guard in legacy_builder
+    tpu_staging = legacy_builder.split(guard, 1)[1].split("\nfi", 1)[0]
+    assert "cp mooncake-integration/allocator_tpu.py " in tpu_staging
     assert (
         "mooncake-transfer-engine/tent/plugins/tpu/libmooncake_tpu_pjrt.so"
-        in legacy_builder
+        in tpu_staging
     )
-    assert "mooncake-wheel/mooncake/libmooncake_tpu_pjrt.so" in legacy_builder
+    assert '"${MIGRATED_PYTHON_STAGING_DIR}/libmooncake_tpu_pjrt.so"' in tpu_staging

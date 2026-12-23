@@ -558,8 +558,8 @@ are available in [tpu-sync](https://github.com/google/tpu-sync).
 - KV-cache transfer between TPU nodes over RDMA/TCP
 
 **Requirements:**
-- Built with `-DUSE_TPU=ON -DUSE_TENT=ON`. This also builds the adapter,
-  `libmooncake_tpu_pjrt.so`, and installs it in the `mooncake` Python package.
+- Built with `-DUSE_TPU=ON -DUSE_TENT=ON`. Only TPU builds install both
+  `mooncake.allocator_tpu` and its adapter, `libmooncake_tpu_pjrt.so`.
 - A TPU buffer provider library implementing `tpu_buffer_provider.h`, built
   with the ML framework so that it can reach the framework's device buffers.
   No PJRT/TPU SDK is required to build Mooncake.
@@ -572,17 +572,20 @@ engine:
 
 ```python
 import os
-from mooncake import tpu
+from mooncake import allocator_tpu
 
 # Defaults to tpu-sync's PyTorch provider; pass framework="jax" for JAX,
 # or provider=... for a custom TPU buffer provider.
-shards = tpu.prepare(kv_caches)
+shards = allocator_tpu.prepare(kv_caches)
 
 os.environ["MC_USE_TENT"] = "1"
 from mooncake.engine import TransferEngine
 engine = TransferEngine()
 engine.initialize(...)
-tpu.register_with_engine(engine, shards)  # TENT records each as "tpu:N"
+flat = [shard for group in shards for shard in group]
+addresses = [shard.fake_addr for shard in flat]
+if engine.batch_register_memory(addresses, [shard.size for shard in flat]) != 0:
+    raise RuntimeError("Failed to register TPU buffers")
 ```
 
 Fake addresses are for Mooncake's bookkeeping only and must never be
@@ -605,10 +608,9 @@ Transfers at offsets the provider rejects fail; Mooncake never rounds them.
    and only then shut down the framework runtime that owns the device memory:
 
    ```python
-   engine.batch_unregister_memory(
-       [shard.fake_addr for per_array in shards for shard in per_array]
-   )
-   tpu.unregister(shards)  # The adapter then releases the provider handles.
+   if engine.batch_unregister_memory(addresses) != 0:
+       raise RuntimeError("Failed to unregister TPU buffers")
+   allocator_tpu.unregister(shards)  # Release the provider handles.
    ```
 
 **Design notes:**
@@ -620,7 +622,7 @@ Transfers at offsets the provider rejects fail; Mooncake never rounds them.
   `> 0`; non-positive values fail installation with `InvalidArgument`).
 - The adapter implements the `mc_tpu_pjrt_*` C ABI (`tpu_pjrt_abi.h`) that TENT
   resolves via `dlopen`; its path defaults to `libmooncake_tpu_pjrt.so` and can
-  be overridden with `MC_TPU_PJRT_LIB`, which `mooncake.tpu` sets to the
+  be overridden with `MC_TPU_PJRT_LIB`, which `mooncake.allocator_tpu` sets to the
   packaged adapter so that TENT and Python share one registry. A custom adapter
   implementing the same ABI can still be used instead.
 - When the adapter and provider support `dma_map`/`dma_unmap`, TENT DMA-maps

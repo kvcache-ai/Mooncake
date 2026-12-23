@@ -858,12 +858,11 @@ if(USE_TPU)
   add_executable(
     tent_tpu_fake_address_registry_test
     tpu/tpu_fake_address_registry_test.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../plugins/tpu/tpu_synthetic_address_registry.cpp
-  )
+    ${TPU_ALLOCATOR_DIR}/tpu_synthetic_address_registry.cpp)
   target_link_libraries(tent_tpu_fake_address_registry_test PRIVATE gtest
                                                                     gtest_main)
   target_include_directories(tent_tpu_fake_address_registry_test
-                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../plugins/tpu)
+                             PRIVATE ${TPU_ALLOCATOR_DIR})
   add_test(NAME tent_tpu_fake_address_registry_test
            COMMAND tent_tpu_fake_address_registry_test)
 

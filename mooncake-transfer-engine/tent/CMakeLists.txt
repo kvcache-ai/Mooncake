@@ -56,6 +56,7 @@ set(TENT_FEATURE_ASCEND_DIRECT ${USE_ASCEND_DIRECT})
 set(TENT_FEATURE_SUNRISE ${USE_SUNRISE})
 set(TENT_FEATURE_TPU ${USE_TPU})
 
+set(TPU_ALLOCATOR_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../allocator/tpu_allocator")
 add_subdirectory(src)
 add_subdirectory(plugins)
 add_subdirectory(cli)
