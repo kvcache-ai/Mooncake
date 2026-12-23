@@ -752,10 +752,9 @@ void ShmTransport::adoptPin(std::shared_ptr<OpenedShmEntry> entry,
     *pin = MappingPin(this, std::move(entry));
 }
 
-Status ShmTransport::relocateSharedMemoryAddress(uint64_t& dest_addr,
-                                                 uint64_t length,
-                                                 uint64_t target_id,
-                                                 MappingPin* pin) {
+Status ShmTransport::relocateSharedMemoryAddress(
+    uint64_t& dest_addr, uint64_t length, uint64_t target_id, MappingPin* pin,
+    uint64_t* remote_base, uint64_t* remote_span) {
     if (pin) pin->reset();
     if (!metadata_) {
         return Status::InvalidArgument("SHM transport is not installed");
@@ -781,6 +780,21 @@ Status ShmTransport::relocateSharedMemoryAddress(uint64_t& dest_addr,
                 "Requested address is not in a POSIX shm buffer");
         }
 
+        if (remote_base && remote_span) {
+            *remote_base = buffer->addr;
+            *remote_span = buffer->length;
+            // Ambiguous overlapping registrations must follow the normal
+            // lookup.
+            for (const auto& other : desc->buffers) {
+                if (&other == buffer || !isPosixShmName(other.shm_name))
+                    continue;
+                if (rangesOverlap(other.addr, other.length, buffer->addr,
+                                  buffer->length)) {
+                    *remote_span = 0;
+                    break;
+                }
+            }
+        }
         std::shared_ptr<OpenedShmEntry> hit;
         {
             RWSpinlock::ReadGuard guard(relocate_lock_);
@@ -920,6 +934,46 @@ Status ShmTransport::relocateSharedMemoryAddress(uint64_t& dest_addr,
     return attempt(true);
 }
 
+Status ShmTransport::translateBatchAddress(const TransferRequest& request,
+                                           uint64_t& dest,
+                                           std::vector<BatchMap>& maps) {
+    if (request.target_id == LOCAL_SEGMENT_ID) return Status::OK();
+
+    // Probe only the most recent mapping. Keep all pins alive through the
+    // copy phase without scanning a growing list for mixed-target batches.
+    if (!maps.empty()) {
+        const auto& last = maps.back();
+        if (last.target_id == request.target_id && last.span &&
+            rangeContains(last.base, last.span, dest, request.length)) {
+            const auto& entry = *last.pin.entry_;
+            if (entry.stale.load(std::memory_order_acquire)) {
+                return Status::AddressNotRegistered(
+                    "SHM mapping changed in batch");
+            }
+            dest =
+                reinterpret_cast<uint64_t>(entry.shm_addr) + (dest - last.base);
+            return Status::OK();
+        }
+    }
+
+    BatchMap mapping;
+    mapping.target_id = request.target_id;
+    Status status =
+        relocateSharedMemoryAddress(dest, request.length, request.target_id,
+                                    &mapping.pin, &mapping.base, &mapping.span);
+    if (!status.ok()) return status;
+    if (!mapping.pin)
+        return Status::AddressNotRegistered("Missing SHM mapping");
+    const auto& entry = *mapping.pin.entry_;
+    if (!rangeContains(reinterpret_cast<uint64_t>(entry.shm_addr), entry.length,
+                       dest, request.length)) {
+        return Status::InvalidArgument("SHM mapped length mismatch");
+    }
+    mapping.span = std::min(mapping.span, entry.length);
+    maps.push_back(std::move(mapping));
+    return Status::OK();
+}
+
 Status ShmTransport::copySlice(TransferTask& task,
                                const TransferRequest& request,
                                uint64_t dest_addr) {
@@ -976,15 +1030,12 @@ Status ShmTransport::submitTransfer(
 
     std::vector<uint64_t> dest_addrs;
     dest_addrs.reserve(entries.size());
-    std::vector<MappingPin> pins(entries.size());
+    std::vector<BatchMap> maps;
     for (size_t i = 0; i < entries.size(); ++i) {
         const auto& request = entries[i];
         uint64_t dest_addr = request.target_offset;
-        if (request.target_id != LOCAL_SEGMENT_ID) {
-            Status status = relocateSharedMemoryAddress(
-                dest_addr, request.length, request.target_id, &pins[i]);
-            if (!status.ok()) return status;
-        }
+        Status status = translateBatchAddress(request, dest_addr, maps);
+        if (!status.ok()) return status;
         dest_addrs.push_back(dest_addr);
     }
 
@@ -1003,7 +1054,7 @@ Status ShmTransport::submitTransferTask(
     const std::vector<TransferTask*>& task_list) {
     std::vector<uint64_t> dest_addrs;
     dest_addrs.reserve(task_list.size());
-    std::vector<MappingPin> pins(task_list.size());
+    std::vector<BatchMap> maps;
     Status first_error = Status::OK();
     for (size_t i = 0; i < task_list.size(); ++i) {
         auto* task = task_list[i];
@@ -1011,14 +1062,11 @@ Status ShmTransport::submitTransferTask(
         assert(task->request);
         const auto& request = *task->request;
         uint64_t dest_addr = request.target_offset;
-        if (request.target_id != LOCAL_SEGMENT_ID) {
-            Status status = relocateSharedMemoryAddress(
-                dest_addr, request.length, request.target_id, &pins[i]);
-            if (!status.ok()) {
-                if (first_error.ok()) first_error = status;
-                dest_addrs.push_back(0);
-                continue;
-            }
+        Status status = translateBatchAddress(request, dest_addr, maps);
+        if (!status.ok()) {
+            if (first_error.ok()) first_error = status;
+            dest_addrs.push_back(0);
+            continue;
         }
         dest_addrs.push_back(dest_addr);
     }
