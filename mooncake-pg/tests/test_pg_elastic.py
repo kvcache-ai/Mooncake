@@ -13,6 +13,7 @@ from pg_test_utils import (
     configure_mooncake_device_filter,
     get_mooncake_backend,
     require_test_device,
+    temporary_env,
     wait_until,
 )
 from transfer_fault_injection import (
@@ -787,6 +788,88 @@ def _graph_membership_worker(
     del _work
     torch.cuda.synchronize(ctx.device)
     ctx.record_result({"role": "joiner" if ctx.rank == joiner else "original"})
+
+
+def _recursive_doubling_graph_shrink_worker(
+    ctx: MooncakePGWorkerContext, all_ranks: mp.Barrier
+) -> None:
+    device = ctx.init_group(
+        auto_deactivate_on_failure=False, auto_sync_on_failure=False
+    )
+    backend = ctx.get_backend()
+    sentinel = -1
+
+    # Exercise both a small unaligned slot and a payload larger than the
+    # provider's maximum Simple chunk. The large input aliases its output slot.
+    generation = torch.zeros((), device=device, dtype=torch.int32)
+    cases = []
+    for width, in_place in ((3, False), ((1 << 17) + 3, True)):
+        output = torch.full(
+            (ctx.world_size, width), sentinel, device=device, dtype=torch.int32
+        )
+        source = output[ctx.rank] if in_place else torch.empty_like(output[0])
+        offsets = torch.arange(width, device=device, dtype=torch.int32)
+        source.copy_(offsets + (ctx.rank + 1) * width)
+        dist.all_gather_into_tensor(output.view(-1), source)
+        cases.append((source, output, offsets))
+    torch.cuda.synchronize(device)
+
+    graph = torch.cuda.CUDAGraph()
+    captured_work = []
+    with torch.cuda.graph(graph):
+        for source, output, offsets in cases:
+            output.fill_(sentinel)
+            source.copy_(offsets)
+            source.add_((ctx.rank + 1) * offsets.numel())
+            source.add_(generation)
+            work = dist.all_gather_into_tensor(
+                output.view(-1), source, async_op=True
+            )
+            work.wait()
+            captured_work.append((work, pg.get_failed_ranks_hint(work)))
+
+    active = list(range(ctx.world_size))
+    # Drop an interior slot first and retain the highest logical rank last.
+    drops = [1, 0] if ctx.world_size == 3 else [1, 0, 2]
+    replays = 0
+    for drop in [None, *drops]:
+        if drop is not None:
+            active.remove(drop)
+            if ctx.rank == active[-1]:
+                response = pg.deactivate_ranks(backend, [drop])
+                assert (
+                    response.status == pg.ProposalStatus.Applied
+                ), response.reject_reason
+            all_ranks.wait(timeout=30)
+        if ctx.rank in active:
+            expected_mask = [int(rank in active) for rank in range(ctx.world_size)]
+            wait_until(
+                lambda: pg.get_active_ranks(backend).cpu().tolist() == expected_mask,
+                description=f"rank {ctx.rank} waiting for view {active}",
+            )
+            for _ in range(2):
+                value = replays + 1
+                generation.fill_(value)
+                for _, hints in captured_work:
+                    hints.zero_()
+                graph.replay()
+                torch.cuda.synchronize(device)
+                for (_, output, offsets), (_, hints) in zip(cases, captured_work):
+                    assert not bool(torch.any(hints)), hints.tolist()
+                    for rank, slot in enumerate(output):
+                        expected = (
+                            offsets + (rank + 1) * offsets.numel() + value
+                            if rank in active
+                            else sentinel
+                        )
+                        assert bool(torch.all(slot == expected)), (active, rank, value)
+                replays += 1
+        all_ranks.wait(timeout=30)
+
+    graph.reset()
+    captured_work.clear()
+    torch.cuda.synchronize(device)
+    ctx.record_result({"replays": replays})
 
 
 def _graph_failure_worker(
@@ -1758,6 +1841,30 @@ class TestMooncakePGElasticCUDA(_ElasticMixin, MooncakePGCUDABackendTestCase):
         self.assert_all_ok(rows)
         self.assertEqual(sum(row["role"] == "original" for row in rows), 2)
         self.assertEqual(sum(row["role"] == "joiner" for row in rows), 1)
+
+    def test_recursive_doubling_same_graph_across_shrink(self) -> None:
+        if torch.cuda.device_count() < 4:
+            self.skipTest("recursive-doubling shrink coverage needs four CUDA devices")
+        spawn = mp.get_context("spawn")
+        with temporary_env(
+            {
+                "MOONCAKE_PG_PREFERRED_GPU_COLLECTIVE_BACKEND": "new",
+                "MOONCAKE_PG_COLLECTIVE_ALGORITHM": "allgather:recursive_doubling",
+            }
+        ):
+            for world_size in (3, 4):
+                with self.subTest(world_size=world_size):
+                    rows = self.spawn_backend_and_collect(
+                        _recursive_doubling_graph_shrink_worker,
+                        spawn.Barrier(world_size),
+                        world_size=world_size,
+                        timeout_s=120,
+                    )
+                    self.assert_all_ok(rows)
+                    expected_replays = [4, 2, 6] if world_size == 3 else [4, 2, 6, 8]
+                    self.assertEqual(
+                        [row["replays"] for row in rows], expected_replays
+                    )
 
     def test_same_graph_after_rank_failure(self) -> None:
         self._require_graph_membership_test()
