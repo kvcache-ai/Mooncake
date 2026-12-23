@@ -1350,43 +1350,42 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
     return {};
 }
 
-tl::expected<StorageBackendInterface::EvictionResults, ErrorCode>
-FileStorage::NotifyEvictedDiskReplicas(
+tl::expected<void, ErrorCode> FileStorage::NotifyEvictedDiskReplicas(
     const std::vector<std::string>& evicted_keys) {
-    StorageBackendInterface::EvictionResults final_results(
-        evicted_keys.size(), tl::make_unexpected(ErrorCode::INTERNAL_ERROR));
+    if (evicted_keys.empty()) return {};
+
+    std::optional<ErrorCode> first_error;
     std::unordered_map<TenantId, std::vector<std::string>, TenantIdHash>
         keys_by_tenant;
-    std::unordered_map<TenantId, std::vector<size_t>, TenantIdHash>
-        positions_by_tenant;
-    for (size_t i = 0; i < evicted_keys.size(); ++i) {
-        auto [tenant_id, key] = TenantId::ParseScopedKey(evicted_keys[i]);
-        keys_by_tenant[tenant_id].push_back(std::move(key));
-        positions_by_tenant[tenant_id].push_back(i);
+    for (const auto& storage_key : evicted_keys) {
+        auto [tenant_id, key] = TenantId::ParseScopedKey(storage_key);
+        keys_by_tenant[tenant_id].push_back(key);
     }
 
     for (const auto& [tenant_id, keys] : keys_by_tenant) {
-        const auto& positions = positions_by_tenant.at(tenant_id);
         auto results = client_->BatchEvictDiskReplica(keys, tenant_id.value(),
                                                       ReplicaType::LOCAL_DISK);
         if (results.size() != keys.size()) {
             LOG(ERROR) << "BatchEvictDiskReplica returned " << results.size()
                        << " result(s) for " << keys.size()
                        << " key(s), tenant_id=" << tenant_id;
+            if (!first_error.has_value()) {
+                first_error = ErrorCode::INTERNAL_ERROR;
+            }
             continue;
         }
 
         for (size_t i = 0; i < results.size(); ++i) {
-            auto& final_result = final_results[positions[i]];
-            if (!results[i] &&
-                results[i].error() == ErrorCode::OBJECT_NOT_FOUND) {
-                VLOG(1) << "Master no longer tracks evicted local disk key: "
+            if (!results[i]) {
+                if (results[i].error() == ErrorCode::OBJECT_NOT_FOUND) {
+                    VLOG(1)
+                        << "Master no longer tracks evicted local disk key: "
                         << keys[i] << ", tenant_id=" << tenant_id;
-                final_result = {};
-            } else if (results[i]) {
-                final_result = {};
-            } else {
-                final_result = tl::make_unexpected(results[i].error());
+                    continue;
+                }
+                if (!first_error.has_value()) {
+                    first_error = results[i].error();
+                }
                 LOG(WARNING)
                     << "Failed to notify master about evicted local disk key: "
                     << keys[i] << ", tenant_id=" << tenant_id
@@ -1394,7 +1393,10 @@ FileStorage::NotifyEvictedDiskReplicas(
             }
         }
     }
-    return final_results;
+    if (first_error.has_value()) {
+        return tl::make_unexpected(first_error.value());
+    }
+    return {};
 }
 
 tl::expected<void, ErrorCode> FileStorage::RunDiskWatermarkEviction() {

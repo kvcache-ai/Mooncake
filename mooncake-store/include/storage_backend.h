@@ -404,41 +404,8 @@ class StorageBackendInterface {
         : file_storage_config_(config) {}
     virtual ~StorageBackendInterface() = default;
 
-    using EvictionResults = std::vector<tl::expected<void, ErrorCode>>;
-
-    class EvictionHandler {
-       public:
-        using Result = tl::expected<EvictionResults, ErrorCode>;
-        EvictionHandler(std::nullptr_t = nullptr) {}
-
-        template <typename F, typename = std::enable_if_t<!std::is_same_v<
-                                  std::decay_t<F>, EvictionHandler>>>
-        EvictionHandler(F handler) {
-            function_ =
-                [handler = std::move(handler)](
-                    const std::vector<std::string>& keys) mutable -> Result {
-                if constexpr (std::is_same_v<decltype(handler(keys)), Result>) {
-                    return handler(keys);
-                } else {
-                    auto result = handler(keys);
-                    if (!result) return tl::make_unexpected(result.error());
-                    return EvictionResults(keys.size());
-                }
-            };
-        }
-
-        explicit operator bool() const { return bool(function_); }
-        bool operator==(std::nullptr_t) const noexcept { return !function_; }
-        bool operator!=(std::nullptr_t) const noexcept {
-            return bool(function_);
-        }
-        Result operator()(const std::vector<std::string>& keys) const {
-            return function_(keys);
-        }
-
-       private:
-        std::function<Result(const std::vector<std::string>&)> function_;
-    };
+    using EvictionHandler = std::function<tl::expected<void, ErrorCode>(
+        const std::vector<std::string>& evicted_keys)>;
 
     using StreamWriter = std::function<tl::expected<void, ErrorCode>(
         int fd, uint64_t payload_offset, uint64_t size)>;
@@ -778,11 +745,6 @@ class StorageBackend {
 
     FileRecord PopFileToEvictByFIFO();
 
-    tl::expected<void, ErrorCode> AuthorizeEviction(
-        std::vector<FileRecord>& pending, std::vector<std::string>& keys,
-        const StorageBackendInterface::EvictionHandler& handler,
-        size_t* out_rotated = nullptr,
-        ErrorCode* out_notification_error = nullptr);
     void RestoreFileToWriteQueueFront(const FileRecord& record);
     void RestoreFileToWriteQueue(const FileRecord& record, bool to_front);
 
@@ -1784,11 +1746,6 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
         test_failure_predicate_ = std::move(predicate);
     }
 
-    // Test-only: pause after the initial shard lookup misses.
-    void SetIsExistMissHookForTest(std::function<void()> hook) {
-        test_is_exist_miss_hook_ = std::move(hook);
-    }
-
     // Returns the number of keys skipped after fallback eviction
     // could not make enough room (fragmentation, extents pinned by
     // in-flight reads, or allocator node exhaustion).  Monotonically
@@ -2029,7 +1986,6 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
     // accepts the replica-removal notification.
     struct PendingEviction {
         std::vector<std::pair<std::string, ObjectEntry>> objects;
-        size_t rotated = 0;
     };
 
     // Returns full path to data file: {storage_path_}/kv_cache.data
@@ -2108,10 +2064,6 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
     // any shard mutex (shards_[i].mutex) when both are held.
     mutable Mutex eviction_mutex_;
 
-    // Entries removed from shard maps while their master eviction is undecided.
-    // Existence probes and reads use these entries until commit or restoration.
-    std::unordered_map<std::string, ObjectEntry> evicting_objects_;
-
     // Global FIFO index: insertion sequence number -> key.
     // begin() = oldest key, the default eviction victim.
     // Entries allowed to be stale; lazy-repair at eviction time.
@@ -2135,15 +2087,11 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
                          const std::unordered_set<std::string>& batch_keys,
                          PendingEviction& out_pending);
 
-    // Restore prepared victims when the master rejects their removal. When
-    // rotate_fifo is true, assign fresh FIFO sequence numbers so protected
-    // victims move behind ordinary entries instead of pinning the FIFO head.
-    void RestorePreparedEviction(PendingEviction&& pending,
-                                 bool rotate_fifo = false);
+    // Restore prepared victims when the master rejects their removal.
+    void RestorePreparedEviction(PendingEviction&& pending);
 
-    // Notify the master, then release prepared allocations on success, rotate
-    // UNAVAILABLE_IN_CURRENT_STATUS victims behind ordinary FIFO entries, or
-    // restore their metadata unchanged on failure.
+    // Notify the master, then release prepared allocations on success or
+    // restore their metadata on failure.
     tl::expected<void, ErrorCode> NotifyAndCommitPreparedEviction(
         const EvictionHandler& eviction_handler, PendingEviction& pending);
 
@@ -2187,7 +2135,6 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
     // Test-only: Predicate to determine which keys should fail in BatchOffload.
     // Used for deterministic testing of partial success behavior.
     std::function<bool(const std::string& key)> test_failure_predicate_;
-    std::function<void()> test_is_exist_miss_hook_;
 
    private:
     // ---- Persistence state ----

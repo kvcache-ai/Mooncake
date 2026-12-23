@@ -5455,27 +5455,28 @@ void Client::PutToLocalFile(const std::string& key,
         auto store_result = backend->StoreObject(
             path, value, key,
             [this, replica_type](const std::vector<std::string>& evicted_keys)
-                -> tl::expected<StorageBackendInterface::EvictionResults,
-                                ErrorCode> {
+                -> tl::expected<void, ErrorCode> {
                 auto evict_results = master_client_.BatchEvictDiskReplica(
                     evicted_keys, replica_type);
                 if (evict_results.size() != evicted_keys.size()) {
                     return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
                 }
                 for (size_t i = 0; i < evict_results.size(); ++i) {
-                    if (!evict_results[i] && evict_results[i].error() ==
-                                                 ErrorCode::OBJECT_NOT_FOUND) {
-                        VLOG(1) << "Master no longer tracks evicted key: "
-                                << evicted_keys[i];
-                        evict_results[i] = {};
-                    } else if (!evict_results[i]) {
+                    if (!evict_results[i]) {
+                        if (evict_results[i].error() ==
+                            ErrorCode::OBJECT_NOT_FOUND) {
+                            VLOG(1) << "Master no longer tracks evicted key: "
+                                    << evicted_keys[i];
+                            continue;
+                        }
                         LOG(WARNING)
                             << "Failed to notify master about evicted key: "
                             << evicted_keys[i]
                             << ", error: " << evict_results[i].error();
+                        return tl::make_unexpected(evict_results[i].error());
                     }
                 }
-                return evict_results;
+                return {};
             });
 
         if (!store_result) {
