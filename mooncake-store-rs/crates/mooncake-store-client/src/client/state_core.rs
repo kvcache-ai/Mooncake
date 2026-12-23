@@ -686,9 +686,8 @@ struct ClockEntry {
 
 /// The exact local allocator record an eviction is allowed to release.
 ///
-/// Segment names are unique for a runtime incarnation today. A future protocol
-/// that permits same-name segment recreation must add its incarnation here and
-/// to `ReplicaRoute` before treating it as destructively reusable.
+/// Allocation IDs are scoped to a segment lifetime. A recreated primary
+/// can reuse both the segment name and the allocation ID.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Ord, PartialOrd)]
 struct AllocationIdentity {
     segment_name: SegmentName,
@@ -747,6 +746,8 @@ type PendingColdDeleteQueue = ReclaimQueue<crate::control_plane::ColdDeleteTarge
 #[derive(Default)]
 struct LocalAllocatorState {
     segments: BTreeMap<SegmentName, SegmentAllocator>,
+    // Invalidate outstanding range prefetches before a segment name can be reused.
+    segment_epoch: u64,
     // Exact lookup only; the ready queues maintain retry order.
     pending_allocations: HashMap<AllocationSpan, PendingAllocation>,
     allocation_pins: BTreeMap<AllocationIdentity, AllocationPinState>,
@@ -1073,6 +1074,7 @@ impl LocalAllocatorState {
 
     fn remove(&mut self, segment_name: &SegmentName) {
         if let Some(segment) = self.segments.remove(segment_name) {
+            self.segment_epoch = self.segment_epoch.saturating_add(1);
             registry::record_segment_removed(&segment.announcement);
         }
         let pending = self

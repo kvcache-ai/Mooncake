@@ -2385,6 +2385,36 @@ impl StoreClient {
         result
     }
 
+    // Fetch only routes. Resolve membership and read each object in caller order.
+    fn prefetch_range_routes<'a>(
+        &self,
+        scope: &NamespaceScope,
+        keys: impl Iterator<Item = &'a str>,
+        cache: Option<&ReadQueryResultCache>,
+    ) -> (u64, HashMap<ObjectKey, Option<ObjectRoute>>) {
+        let mut seen = HashSet::new();
+        let pending: Vec<_> = keys
+            .filter(|&key| seen.insert(key))
+            .map(|key| ObjectKey::from_scope(scope, key))
+            .filter(|key| !cache.is_some_and(|cache| cache.entries.contains_key(key)))
+            .collect();
+        if pending.len() < 2 {
+            return Default::default();
+        }
+        // Snapshot before the lookup, without holding the allocator lock over I/O.
+        let epoch = self.allocator.lock().segment_epoch;
+        if epoch == u64::MAX {
+            return Default::default();
+        }
+        // A batch error must not turn a single unreadable key into a batch of misses.
+        match self.route_ops().load_routes(&pending) {
+            Ok(routes) if routes.len() == pending.len() => {
+                (epoch, pending.into_iter().zip(routes).collect())
+            }
+            _ => Default::default(),
+        }
+    }
+
     /// Read fragments using the same namespace for cached and fresh route lookups.
     ///
     /// # Safety
@@ -2455,6 +2485,19 @@ impl StoreClient {
         let refreshed_readable_runtimes = ReadableRuntimeRefresh::new();
         let mut results: Vec<Vec<Vec<i64>>> = Vec::with_capacity(buffer_count);
 
+        // Both route directories support batches. Only a pinned local allocation
+        // can safely reuse a route fetched before its turn.
+        let mut prefetched = None;
+        let mut range_pins = Vec::new();
+        let load_uncached = || {
+            let keys = (0..buffer_count).flat_map(|i| {
+                all_keys[i].iter().enumerate().filter_map(move |(j, &key)| {
+                    let n = all_dst_offsets[i][j].len();
+                    (n == all_src_offsets[i][j].len() && n == all_sizes[i][j].len()).then_some(key)
+                })
+            });
+            self.prefetch_range_routes(scope, keys, query_cache)
+        };
         for i in 0..buffer_count {
             let buffer_ptr = buffer_ptrs[i];
             let buffer_size = buffer_sizes[i];
@@ -2485,19 +2528,59 @@ impl StoreClient {
                             &refreshed_readable_runtimes,
                         )
                     } else {
-                        let route =
-                            self.route_ops()
-                                .load_route(&object_key)
-                                .and_then(|route| {
-                                    self.resolve_readable_route(
-                                        tenant,
-                                        key,
-                                        route,
-                                        &local_segments,
-                                        &readable_runtimes,
-                                        &refreshed_readable_runtimes,
-                                    )
-                                });
+                        // A membership refresh may coincide with a new publication.
+                        // Keep subsequent lookups lazy in that case.
+                        let lookup = if !local_segments.is_empty()
+                            && (buffer_count > 1 || key_count > 1)
+                            && refreshed_readable_runtimes.get().is_none()
+                        {
+                            let (epoch, routes) = prefetched.get_or_insert_with(load_uncached);
+                            routes
+                                .remove(&object_key)
+                                .flatten()
+                                .map(|route| (*epoch, route))
+                        } else {
+                            None
+                        };
+                        let guarded = lookup.and_then(|(epoch, route)| {
+                            if route.state != RouteState::Active {
+                                return None;
+                            }
+                            let replica = Self::select_readable_replica(
+                                &route,
+                                &self.lease.runtime,
+                                &local_segments,
+                                &readable_runtimes,
+                            )?;
+                            if replica.owner != self.lease.runtime || replica.allocation_id.is_none()
+                            {
+                                return None;
+                            }
+                            let pin = LocalAllocationPin::acquire(
+                                &self.allocator,
+                                &replica,
+                                Some(epoch),
+                            )
+                            .ok()?;
+                            // Repeated keys reuse the resolved replica across buffers.
+                            range_pins.push(pin);
+                            Some(route)
+                        });
+                        let route = guarded
+                            .map_or_else(
+                                || self.route_ops().load_route(&object_key),
+                                |route| Ok(Some(route)),
+                            )
+                            .and_then(|route| {
+                                self.resolve_readable_route(
+                                    tenant,
+                                    key,
+                                    route,
+                                    &local_segments,
+                                    &readable_runtimes,
+                                    &refreshed_readable_runtimes,
+                                )
+                            });
                         if route.is_err() {
                             warn!(
                                 runtime = %self.lease.runtime,
