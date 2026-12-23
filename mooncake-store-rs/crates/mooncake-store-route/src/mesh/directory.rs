@@ -206,7 +206,10 @@ impl ContainsVersion {
 
 fn contains_version_from_authority_value(value: RouteAuthorityValue) -> ContainsVersion {
     match value {
-        RouteAuthorityValue::Route(route) => ContainsVersion::Live(route.version),
+        RouteAuthorityValue::Route(route) if route.state == RouteState::Active => {
+            ContainsVersion::Live(route.version)
+        }
+        RouteAuthorityValue::Route(route) => ContainsVersion::Delete(route.version),
         RouteAuthorityValue::DeleteMarker(version) => ContainsVersion::Delete(version),
     }
 }
@@ -1865,7 +1868,12 @@ impl EmbeddedWrhRouteDirectory {
         }
         Ok(resolved
             .into_iter()
-            .map(|value| matches!(value, Some(RouteAuthorityValue::Route(_))))
+            .map(|value| {
+                matches!(
+                    value,
+                    Some(RouteAuthorityValue::Route(route)) if route.state == RouteState::Active
+                )
+            })
             .collect())
     }
 }
@@ -4226,6 +4234,177 @@ mod owner_page_contract_tests {
             .expect_err("the failed presence item should fail closed");
         assert!(error.to_string().contains(&keys[1].0));
         assert!(!error.to_string().contains(&keys[0].0));
+    }
+
+    #[test]
+    fn contains_validation_treats_deleting_route_as_absent_over_stale_active_mirror() {
+        let observer = test_lease("contains-deleting-observer");
+        let candidates = vec![
+            test_lease("contains-deleting-a"),
+            test_lease("contains-deleting-b"),
+        ];
+        let key = ObjectKey::new("contains-deleting-key");
+        let metadata = Arc::new(InMemoryMetadataBackend::new());
+        let namespace = metadata.route_namespace();
+        let ranked = ranked_top_authorities(&namespace, &candidates, &key, 2);
+
+        let mut stale_active = test_route(&key.0, &observer.runtime);
+        stale_active.version = RouteVersion(3);
+        stale_active.state = RouteState::Active;
+
+        let mut deleting = stale_active.clone();
+        deleting.version = RouteVersion(4);
+        deleting.state = RouteState::Deleting;
+        deleting.replicas.clear();
+        deleting.nof_backing = Some(mooncake_store_core::NofBackingRoute {
+            target_id: "nof-target".to_string(),
+            owner: observer.runtime.clone(),
+            object_locator: "nof-loc".to_string(),
+            length: 64,
+            checksum: None,
+            state: mooncake_store_core::ColdBackingState::Materialized,
+            replicas: Vec::new(),
+        });
+
+        let directory = EmbeddedWrhRouteDirectory::new(
+            2,
+            metadata,
+            &observer,
+            Arc::new(PresenceConfirmationClient {
+                inner: RecordingConfirmationClient {
+                    routes: BTreeMap::from([
+                        (ranked[0].runtime.stable_id.0.clone(), Some(deleting)),
+                        (ranked[1].runtime.stable_id.0.clone(), Some(stale_active)),
+                    ]),
+                    delete_versions: BTreeMap::new(),
+                    read_failures: BTreeSet::new(),
+                    queried_authorities: Arc::new(Mutex::new(Vec::new())),
+                },
+                presence_queries: Arc::new(Mutex::new(Vec::new())),
+                full_queries: None,
+                item_unsupported: BTreeSet::new(),
+                item_failures: BTreeSet::new(),
+                malformed: false,
+                contains_present: true,
+                // Force ranked[0] through legacy full-route read in presence validation.
+                unsupported: BTreeSet::from([ranked[0].runtime.stable_id.0.clone()]),
+            }),
+            Arc::new(TestMembership { leases: candidates }),
+        );
+
+        let keys = vec![key];
+        let ranked_vec = vec![ranked];
+        assert_eq!(
+            directory
+                .validate_contains_object_routes_presence(&keys, &ranked_vec)
+                .expect("presence validation should succeed"),
+            Some(vec![false])
+        );
+        assert_eq!(
+            directory
+                .validate_contains_object_routes_full(&keys, &ranked_vec)
+                .expect("full validation should succeed"),
+            vec![false]
+        );
+    }
+
+    #[test]
+    fn contains_validation_full_treats_equal_version_deleting_as_absent_over_readable_active() {
+        struct ReadableFilterGuard(String);
+        impl Drop for ReadableFilterGuard {
+            fn drop(&mut self) {
+                crate::update_readable_filter(&self.0, None);
+            }
+        }
+
+        let observer = test_lease("contains-eq-deleting-observer");
+        let candidates = vec![
+            test_lease("contains-eq-deleting-a"),
+            test_lease("contains-eq-deleting-b"),
+        ];
+        let key = ObjectKey::new("contains-eq-deleting-key");
+        let metadata = Arc::new(InMemoryMetadataBackend::new());
+        let namespace = metadata.route_namespace();
+        let _guard = ReadableFilterGuard(namespace.clone());
+        let ranked = ranked_top_authorities(&namespace, &candidates, &key, 2);
+
+        let nof_backing = mooncake_store_core::NofBackingRoute {
+            target_id: "nof-target".to_string(),
+            owner: observer.runtime.clone(),
+            object_locator: "nof-eq-loc".to_string(),
+            length: 64,
+            checksum: None,
+            state: mooncake_store_core::ColdBackingState::Materialized,
+            replicas: Vec::new(),
+        };
+
+        let mut active = test_route(&key.0, &observer.runtime);
+        active.version = RouteVersion(4);
+        active.state = RouteState::Active;
+        active.replicas.clear();
+        active.nof_backing = Some(nof_backing.clone());
+
+        let mut deleting = active.clone();
+        deleting.state = RouteState::Deleting;
+
+        let keys = vec![key];
+        let ranked_vec = vec![ranked.clone()];
+
+        for filter in [
+            None,
+            Some(BTreeSet::new()),
+            Some(BTreeSet::from([observer.runtime.clone()])),
+        ] {
+            crate::update_readable_filter(&namespace, filter);
+
+            for (r0, r1) in [
+                (deleting.clone(), active.clone()),
+                (active.clone(), deleting.clone()),
+            ] {
+                let directory = EmbeddedWrhRouteDirectory::new(
+                    2,
+                    metadata.clone(),
+                    &observer,
+                    Arc::new(PresenceConfirmationClient {
+                        inner: RecordingConfirmationClient {
+                            routes: BTreeMap::from([
+                                (ranked[0].runtime.stable_id.0.clone(), Some(r0)),
+                                (ranked[1].runtime.stable_id.0.clone(), Some(r1)),
+                            ]),
+                            delete_versions: BTreeMap::new(),
+                            read_failures: BTreeSet::new(),
+                            queried_authorities: Arc::new(Mutex::new(Vec::new())),
+                        },
+                        presence_queries: Arc::new(Mutex::new(Vec::new())),
+                        full_queries: None,
+                        item_unsupported: BTreeSet::new(),
+                        item_failures: BTreeSet::new(),
+                        malformed: false,
+                        contains_present: true,
+                        unsupported: BTreeSet::from([
+                            ranked[0].runtime.stable_id.0.clone(),
+                            ranked[1].runtime.stable_id.0.clone(),
+                        ]),
+                    }),
+                    Arc::new(TestMembership {
+                        leases: candidates.clone(),
+                    }),
+                );
+
+                assert_eq!(
+                    directory
+                        .validate_contains_object_routes_presence(&keys, &ranked_vec)
+                        .expect("presence validation should succeed"),
+                    Some(vec![false])
+                );
+                assert_eq!(
+                    directory
+                        .validate_contains_object_routes_full(&keys, &ranked_vec)
+                        .expect("full validation should succeed"),
+                    vec![false]
+                );
+            }
+        }
     }
 
     #[test]

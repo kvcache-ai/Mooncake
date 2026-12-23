@@ -1057,6 +1057,92 @@ TEST_F(RdmaMultiSliceSubmitTest, TaskHoldsOneReferencePerSliceAndOneForBatch) {
                       i * kMetadataLifetimeBlockSize);
 }
 
+class RdmaWorkerChoiceTest : public RdmaSliceMetadataLifetimeTest {
+   protected:
+    static constexpr size_t kSmall = 4096;
+    static constexpr size_t kLarge = 256 * 1024;
+
+    void SetUp() override {
+        RdmaSliceMetadataLifetimeTest::SetUp();
+        ASSERT_TRUE(transport_.freeSubBatch(batch_).ok());
+        RdmaTransportTestPeer::params(transport_)->workers.block_size = 1 << 20;
+        useWorkers(2);
+        ASSERT_TRUE(transport_.allocateSubBatch(batch_, 8).ok());
+    }
+
+    void useWorkers(int count) {
+        RdmaTransportTestPeer::destroyWorkerContexts(*workers_);
+        RdmaTransportTestPeer::params(transport_)->workers.num_workers = count;
+        RdmaTransportTestPeer::makeWorkerContexts(*workers_, count, true);
+    }
+
+    int submitAndGetFirstWorker(const std::vector<size_t>& lengths) {
+        std::vector<Request> requests;
+        for (size_t length : lengths) {
+            requests.push_back(request_);
+            requests.back().length = length;
+        }
+        auto* batch = static_cast<RdmaSubBatch*>(batch_);
+        const size_t first_task = batch->task_list.size();
+        EXPECT_TRUE(transport_.submitTransferTasks(batch_, requests).ok());
+        return firstWorkerOf(batch->task_list[first_task]);
+    }
+
+    int firstWorkerOf(const RdmaTask* task) {
+        for (auto* first : static_cast<RdmaSubBatch*>(batch_)->slice_chain)
+            for (auto* slice = first; slice; slice = slice->next)
+                if (slice->task == task &&
+                    slice->source_addr == task->request.source)
+                    return slice->owner_worker.load();
+        return -1;
+    }
+
+    void finishOneSliceOn(int worker) {
+        RdmaTransportTestPeer::addInflight(*workers_, worker, -1);
+    }
+};
+
+TEST_F(RdmaWorkerChoiceTest, LargeSliceReusesAnIdleWorkerAndLeavesABusyOne) {
+    const int first = submitAndGetFirstWorker({kLarge});
+    finishOneSliceOn(first);
+    EXPECT_EQ(submitAndGetFirstWorker({kLarge}), first);
+    EXPECT_NE(submitAndGetFirstWorker({kLarge}), first);
+}
+
+TEST_F(RdmaWorkerChoiceTest, LargeSlicesUseOneWorkerPerSliceInFlight) {
+    useWorkers(6);
+    const int first = submitAndGetFirstWorker({kLarge});
+    const int second = submitAndGetFirstWorker({kLarge});
+    EXPECT_NE(second, first);
+    finishOneSliceOn(first);
+    EXPECT_EQ(submitAndGetFirstWorker({kLarge}), first);
+    finishOneSliceOn(second);
+    EXPECT_EQ(submitAndGetFirstWorker({kLarge}), second);
+}
+
+TEST_F(RdmaWorkerChoiceTest, SmallSlicesStayOnTheCallersWorker) {
+    const int home = submitAndGetFirstWorker({kSmall});
+    EXPECT_EQ(submitAndGetFirstWorker({kSmall}), home);
+    EXPECT_NE(submitAndGetFirstWorker({kLarge}), home);
+    EXPECT_EQ(submitAndGetFirstWorker({kSmall}), home);
+}
+
+TEST_F(RdmaWorkerChoiceTest, SeveralSlicesStartAtTheCallersWorker) {
+    const int home = submitAndGetFirstWorker({kSmall});
+    RdmaTransportTestPeer::params(transport_)->workers.block_size = 128 * 1024;
+    EXPECT_EQ(submitAndGetFirstWorker({kLarge}), home);
+}
+
+TEST_F(RdmaWorkerChoiceTest, SmallSliceFollowsALargeOneToTheNextWorker) {
+    const int home = submitAndGetFirstWorker({kSmall});
+    finishOneSliceOn(home);
+    RdmaTransportTestPeer::addInflight(*workers_, 1 - home, 1);
+    EXPECT_EQ(submitAndGetFirstWorker({kLarge, kSmall}), home);
+    EXPECT_EQ(
+        firstWorkerOf(static_cast<RdmaSubBatch*>(batch_)->task_list.back()),
+        1 - home);
+}
+
 TEST_F(RdmaSliceMetadataLifetimeTest, AffinityRetryRechargesPinnedNic) {
     RdmaTransportTestPeer::setDestDeviceAffinity(*workers_, true);
     workers_->getDeviceSelector()->setSmartSelection(true);

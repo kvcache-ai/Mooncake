@@ -4469,7 +4469,7 @@ impl StoreClient {
                 }
                 let planning_window = &fairness_slice[cursor..capped_end];
                 match self
-                    .plan_remote_get_chunk(planning_window, lengths, 0)
+                    .plan_remote_get_chunk(planning_window, lengths, request_deadline)
                     .map_err(|e| {
                         warn!(
                             runtime = %self.lease.runtime,
@@ -4859,32 +4859,33 @@ impl StoreClient {
         &self,
         remote_indices: &[usize],
         lengths: &[usize],
-        start: usize,
+        deadline: RequestDeadline,
     ) -> Result<Option<(usize, ScratchReservation)>> {
-        if start >= remote_indices.len() {
+        let Some(&first) = remote_indices.first() else {
             return Ok(None);
-        }
-        let planned = {
+        };
+        let scratch = loop {
+            if deadline.has_expired() {
+                return Err(StoreError::Transport(
+                    "request deadline exceeded waiting for read scratch".to_string(),
+                ));
+            }
             let state = self.state.lock();
-            state.memory_ref()?.plan_scratch_prefix(
-                remote_indices[start..]
-                    .iter()
-                    .map(|&index| lengths[index]),
-            )?
+            let memory = state.memory_ref()?;
+            if let Some(prefix) =
+                memory.plan_scratch_prefix(remote_indices.iter().map(|&index| lengths[index]))?
+            {
+                break prefix;
+            }
+            let Some(waiter) = memory.scratch_waiter(lengths[first]) else {
+                return Ok(None);
+            };
+            drop(state);
+            waiter.wait_until(deadline.instant());
         };
-        let Some(scratch) = planned else {
-            debug!(
-                runtime = %self.lease.runtime,
-                remote_index = remote_indices[start],
-                requested_bytes = lengths[remote_indices[start]],
-                "remote get request exceeds scratch window; falling back to direct path"
-            );
-            return Ok(None);
-        };
-        let end = start + scratch.len();
+        let end = scratch.len();
         debug!(
             runtime = %self.lease.runtime,
-            start,
             end,
             items = scratch.len(),
             "planned remote batch get scratch window"

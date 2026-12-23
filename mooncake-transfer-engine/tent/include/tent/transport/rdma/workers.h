@@ -78,6 +78,8 @@ class Workers {
 
     Status submit(RdmaSliceList& slice_list, int worker_id = -1);
 
+    int64_t inflightSlices(int worker_id) const;
+
     Status cancel(RdmaTask* task);
 
     DeviceSelector* getDeviceSelector() const { return device_selector_.get(); }

@@ -5326,6 +5326,242 @@ TEST_F(StorageBackendTest, BucketWriteSkipsBusyBucketsAndReleasesReservation) {
     EXPECT_TRUE(ReadsBack(backend, 3));
 }
 
+TEST_F(StorageBackendTest,
+       BucketFifoRotatesProtectedBucketsAcrossWritesAndWatermark) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    auto opts = EvictReadBucketConfig();
+    opts.bucket_size_limit = 16 * 1024;
+    opts.max_total_size = 64 * 1024;
+    BucketStorageBackend backend(config, opts);
+    bool protect = true;
+    std::vector<std::set<std::string>> rounds;
+    backend.SetBucketEvictionHandler([&](const auto& keys, const auto& ends) {
+        std::vector<tl::expected<void, ErrorCode>> results(ends.size());
+        size_t begin = 0;
+        for (size_t i = 0; i < ends.size(); ++i) {
+            std::set<std::string> bucket_keys(keys.begin() + begin,
+                                              keys.begin() + ends[i]);
+            if (protect && bucket_keys.count(EvictReadKey(0))) {
+                results[i] = tl::make_unexpected(ErrorCode::OBJECT_HAS_LEASE);
+            } else if (protect && bucket_keys.count(EvictReadKey(2))) {
+                results[i] = tl::make_unexpected(
+                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+            }
+            rounds.push_back(std::move(bucket_keys));
+            begin = ends[i];
+        }
+        return results;
+    });
+    ASSERT_TRUE(backend.Init());
+    for (int b = 0; b < 5; ++b) {
+        ASSERT_TRUE(OffloadEvictReadKeys(backend, {2 * b, 2 * b + 1}, nullptr));
+    }
+    ASSERT_TRUE(rounds.empty());
+
+    // First overflow probes and rotates the two protected multi-key buckets
+    // behind cold buckets {6, 7} and {8, 9}, then evicts {4, 5}.
+    ASSERT_TRUE(OffloadEvictReadKeys(backend, {10, 11}, nullptr));
+    EXPECT_EQ(rounds, (std::vector<std::set<std::string>>{
+                          {EvictReadKey(0), EvictReadKey(1)},
+                          {EvictReadKey(2), EvictReadKey(3)},
+                          {EvictReadKey(4), EvictReadKey(5)}}));
+    EXPECT_EQ(LoadError(backend, 4), ErrorCode::INVALID_KEY);
+    EXPECT_EQ(LoadError(backend, 5), ErrorCode::INVALID_KEY);
+
+    // Next write immediately evicts {6, 7} without re-probing rotated buckets.
+    rounds.clear();
+    ASSERT_TRUE(OffloadEvictReadKeys(backend, {12, 13}, nullptr));
+    EXPECT_EQ(rounds, (std::vector<std::set<std::string>>{
+                          {EvictReadKey(6), EvictReadKey(7)}}));
+
+    // Proactive watermark eviction likewise starts at {8, 9}.
+    rounds.clear();
+    const double one_bucket_wm =
+        static_cast<double>(backend.GetStoreMetadata()->total_size - 1) /
+        opts.max_total_size;
+    auto wm_evicted =
+        backend.EvictAboveDiskWatermark(one_bucket_wm, one_bucket_wm);
+    ASSERT_TRUE(wm_evicted);
+    EXPECT_EQ(rounds, (std::vector<std::set<std::string>>{
+                          {EvictReadKey(8), EvictReadKey(9)}}));
+
+    // Once protection clears, rotated buckets evict in rotated FIFO order
+    // ahead of buckets {10, 11} and {12, 13} written after them.
+    protect = false;
+    rounds.clear();
+    const auto remaining_bytes = backend.GetStoreMetadata()->total_size;
+    const double rot_high_wm =
+        static_cast<double>(remaining_bytes - 1) / opts.max_total_size;
+    const double rot_low_wm =
+        static_cast<double>(remaining_bytes - 15 * 1024) / opts.max_total_size;
+    auto rotated_evicted =
+        backend.EvictAboveDiskWatermark(rot_high_wm, rot_low_wm);
+    ASSERT_TRUE(rotated_evicted);
+    EXPECT_EQ(rounds, (std::vector<std::set<std::string>>{
+                          {EvictReadKey(0), EvictReadKey(1)},
+                          {EvictReadKey(2), EvictReadKey(3)}}));
+    for (int k : {10, 11, 12, 13}) {
+        EXPECT_TRUE(ReadsBack(backend, k)) << k;
+    }
+}
+
+TEST_F(StorageBackendTest, BucketFifoMultiDiskRecoveryRotatesPerDisk) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path + "/disk0," + data_path + "/disk1";
+    auto opts = EvictReadBucketConfig();
+    opts.max_total_size = 24 * 1024;
+    {
+        BucketStorageBackend writer(config, opts);
+        ASSERT_TRUE(writer.Init());
+        // Round-robin places 0, 2, 4 on disk0 and 1, 3, 5 on disk1.
+        for (int i = 0; i < 6; ++i) {
+            ASSERT_TRUE(OffloadEvictReadKey(writer, i, nullptr)) << i;
+        }
+    }
+
+    BucketStorageBackend backend(config, opts);
+    std::vector<std::string> seen;
+    backend.SetBucketEvictionHandler([&](const auto& keys, const auto& ends) {
+        seen.insert(seen.end(), keys.begin(), keys.end());
+        std::vector<tl::expected<void, ErrorCode>> results(ends.size());
+        if (!keys.empty() && keys.front() == EvictReadKey(0)) {
+            results[0] = tl::make_unexpected(ErrorCode::OBJECT_HAS_LEASE);
+        } else if (!keys.empty() && keys.front() == EvictReadKey(1)) {
+            results[0] =
+                tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        }
+        return results;
+    });
+    ASSERT_TRUE(backend.Init());
+
+    // First watermark pass frees 1 bucket per disk: rotates recovered 0 on
+    // disk0 and 1 on disk1, evicting 2 and 3.
+    auto pass1 = backend.EvictAboveDiskWatermark(0.70, 0.55);
+    ASSERT_TRUE(pass1);
+    EXPECT_EQ(seen,
+              (std::vector<std::string>{EvictReadKey(0), EvictReadKey(2),
+                                        EvictReadKey(1), EvictReadKey(3)}));
+    EXPECT_EQ(*pass1,
+              (std::vector<std::string>{EvictReadKey(2), EvictReadKey(3)}));
+
+    // Second watermark pass immediately evicts 4 and 5 without re-probing 0
+    // or 1 on either disk.
+    seen.clear();
+    auto pass2 = backend.EvictAboveDiskWatermark(0.45, 0.30);
+    ASSERT_TRUE(pass2);
+    EXPECT_EQ(seen,
+              (std::vector<std::string>{EvictReadKey(4), EvictReadKey(5)}));
+    EXPECT_EQ(*pass2,
+              (std::vector<std::string>{EvictReadKey(4), EvictReadKey(5)}));
+    EXPECT_TRUE(ReadsBack(backend, 0));
+    EXPECT_TRUE(ReadsBack(backend, 1));
+}
+
+TEST_F(StorageBackendTest,
+       BucketFifoMixedReplyPreservesThrottledAndFailedOrder) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    auto opts = EvictReadBucketConfig();
+    opts.bucket_size_limit = 16 * 1024;
+    opts.max_total_size = 26 * 1024;
+    BucketStorageBackend backend(config, opts);
+    int call = 0;
+    std::vector<std::vector<std::string>> seen_calls;
+    backend.SetBucketEvictionHandler([&](const auto& keys, const auto& ends) {
+        seen_calls.push_back(keys);
+        std::vector<tl::expected<void, ErrorCode>> results(ends.size());
+        ++call;
+        if (call == 1) {
+            EXPECT_EQ(ends, (std::vector<uint32_t>{1, 2}));
+            results[0] = tl::make_unexpected(ErrorCode::OBJECT_HAS_LEASE);
+            results[1] =
+                tl::make_unexpected(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+        } else if (call == 3) {
+            EXPECT_EQ(ends, (std::vector<uint32_t>{1, 2}));
+            results[0] =
+                tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+            results[1] = tl::make_unexpected(ErrorCode::RPC_FAIL);
+        }
+        return results;
+    });
+    ASSERT_TRUE(backend.Init());
+    for (int i = 0; i < 4; ++i) {
+        ASSERT_TRUE(OffloadEvictReadKey(backend, i, nullptr));
+    }
+
+    // Call 1 rotates key 0 (OBJECT_HAS_LEASE) while leaving key 1
+    // (TASK_PENDING_LIMIT_EXCEEDED) ahead of key 0; call 2 evicts keys 2 & 3.
+    ASSERT_TRUE(OffloadEvictReadKeys(backend, {4, 5}, nullptr));
+    EXPECT_EQ(seen_calls, (std::vector<std::vector<std::string>>{
+                              {EvictReadKey(0), EvictReadKey(1)},
+                              {EvictReadKey(2), EvictReadKey(3)}}));
+
+    // Call 3 must pick unrotated key 1 before rotated key 0; it then rotates
+    // key 1 (UNAVAILABLE_IN_CURRENT_STATUS) and fails key 0 with RPC_FAIL.
+    seen_calls.clear();
+    const double high_wm =
+        static_cast<double>(backend.GetStoreMetadata()->total_size - 1) /
+        opts.max_total_size;
+    const double two_single_wm =
+        static_cast<double>(backend.GetStoreMetadata()->total_size - 8 * 1024) /
+        opts.max_total_size;
+    auto failed = backend.EvictAboveDiskWatermark(high_wm, two_single_wm);
+    ASSERT_FALSE(failed);
+    EXPECT_EQ(failed.error(), ErrorCode::RPC_FAIL);
+    EXPECT_EQ(seen_calls, (std::vector<std::vector<std::string>>{
+                              {EvictReadKey(1), EvictReadKey(0)}}));
+
+    // Call 4 must still find key 0 (RPC_FAIL was not rotated) at FIFO head.
+    seen_calls.clear();
+    auto recovered = backend.EvictAboveDiskWatermark(high_wm, high_wm);
+    ASSERT_TRUE(recovered);
+    EXPECT_EQ(*recovered, (std::vector<std::string>{EvictReadKey(0)}));
+    EXPECT_EQ(seen_calls,
+              (std::vector<std::vector<std::string>>{{EvictReadKey(0)}}));
+    EXPECT_TRUE(ReadsBack(backend, 1));
+    EXPECT_TRUE(ReadsBack(backend, 4));
+    EXPECT_TRUE(ReadsBack(backend, 5));
+}
+
+TEST_F(StorageBackendTest,
+       BucketFifoAdvancesPastLongProtectedPrefixAcrossCalls) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    auto opts = EvictReadBucketConfig();
+    opts.max_total_size = 407000;
+    BucketStorageBackend backend(config, opts);
+    std::vector<std::string> seen;
+    backend.SetBucketEvictionHandler([&](const auto& keys, const auto& ends) {
+        seen.insert(seen.end(), keys.begin(), keys.end());
+        std::vector<tl::expected<void, ErrorCode>> results(ends.size());
+        if (!keys.empty() && keys.front() != EvictReadKey(64)) {
+            results[0] = tl::make_unexpected(ErrorCode::OBJECT_HAS_LEASE);
+        }
+        return results;
+    });
+    ASSERT_TRUE(backend.Init());
+    for (int i = 0; i < 65; ++i) {
+        ASSERT_TRUE(OffloadEvictReadKey(backend, i, nullptr)) << i;
+    }
+    ASSERT_TRUE(seen.empty());
+
+    // First write attempt exhausts kMaxPasses (64) rotating 0..63 behind 64.
+    auto first = OffloadEvictReadKey(backend, 65, nullptr);
+    ASSERT_FALSE(first);
+    EXPECT_EQ(first.error(), ErrorCode::NO_AVAILABLE_DISK);
+    EXPECT_EQ(seen.size(), 64u);
+
+    // Retry immediately reaches cold bucket 64 at FIFO head without re-probing
+    // 0..63.
+    seen.clear();
+    ASSERT_TRUE(OffloadEvictReadKey(backend, 65, nullptr));
+    EXPECT_EQ(seen, (std::vector<std::string>{EvictReadKey(64)}));
+    EXPECT_EQ(LoadError(backend, 64), ErrorCode::INVALID_KEY);
+    EXPECT_TRUE(ReadsBack(backend, 0));
+    EXPECT_TRUE(ReadsBack(backend, 65));
+}
+
 TEST_F(StorageBackendTest, BucketWriteAndWatermarkSkipBackpressuredFifoHead) {
     FileStorageConfig config;
     config.storage_filepath = data_path;

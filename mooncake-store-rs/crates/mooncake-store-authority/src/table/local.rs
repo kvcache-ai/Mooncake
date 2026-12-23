@@ -24,14 +24,25 @@ use crate::{RouteAuthorityPresence, RouteAuthorityRecord};
 use crate::{RouteOwnerPage, DEFAULT_ROUTE_OWNER_PAGE_SIZE};
 
 pub fn route_has_readable_replicas(route: &ObjectRoute, readable: &ReadableOwners) -> bool {
-    replicas_are_readable(&route.replicas, route.cold_backing.as_ref(), readable)
+    replicas_are_readable(
+        route.state,
+        &route.replicas,
+        route.cold_backing.as_ref(),
+        route.nof_backing.as_ref(),
+        readable,
+    )
 }
 
 fn replicas_are_readable(
+    state: RouteState,
     replicas: &[ReplicaRoute],
     cold_backing: Option<&mooncake_store_core::ColdBackingRoute>,
+    nof_backing: Option<&mooncake_store_core::NofBackingRoute>,
     readable: &ReadableOwners,
 ) -> bool {
+    if state != RouteState::Active {
+        return false;
+    }
     replicas
         .iter()
         .any(|replica| readable.contains(replica.owner.stable_id.0.as_str(), replica.owner.epoch.0))
@@ -47,6 +58,8 @@ fn replicas_are_readable(
                         .iter()
                         .any(|replica| owner_is_readable(&replica.owner)))
         })
+        // Materialized NoF backings are readable independent of the descriptor owner's lease.
+        || nof_backing.is_some_and(|nof| nof.state == ColdBackingState::Materialized)
 }
 
 const DEFAULT_SUSPECT_BUDGET_BYTES: usize = 128 * 1024 * 1024;
@@ -57,8 +70,10 @@ struct SuspectRoute {
 }
 
 fn route_is_suspect(route: &ObjectRoute, readable: &ReadableOwners) -> bool {
-    // NoF backends have a lifecycle independent of the descriptor owner's lease.
-    !route_has_readable_replicas(route, readable)
+    // Non-active routes act as delete fences and NoF backends have a lifecycle
+    // independent of the descriptor owner's lease.
+    route.state == RouteState::Active
+        && !route_has_readable_replicas(route, readable)
         && route.nof_backing.is_none()
         && !route.is_hard_pinned()
 }
@@ -223,9 +238,17 @@ impl LocalRouteTable {
     }
 
     pub(crate) fn get_presence(&self, key: &ObjectKey) -> RouteAuthorityPresence {
+        let (live_version, non_active_version) = match self.routes.get(key.0.as_str()) {
+            Some(route) if route.state == RouteState::Active => (Some(route.version), None),
+            Some(route) => (None, Some(route.version)),
+            None => (None, None),
+        };
         RouteAuthorityPresence {
-            live_version: self.routes.get(key.0.as_str()).map(|route| route.version),
-            delete_version: self.delete_marker(key),
+            live_version,
+            delete_version: match (self.delete_marker(key), non_active_version) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            },
         }
     }
 
@@ -235,7 +258,11 @@ impl LocalRouteTable {
 
     pub fn contains_many(&self, keys: &[ObjectKey]) -> Vec<bool> {
         keys.iter()
-            .map(|key| self.routes.contains_key(key.0.as_str()))
+            .map(|key| {
+                self.routes
+                    .get(key.0.as_str())
+                    .is_some_and(|route| route.state == RouteState::Active)
+            })
             .collect()
     }
 
@@ -1256,6 +1283,134 @@ mod tests {
             assert!(table.suspects.is_empty());
             assert_eq!(table.delete_marker(&key), None);
         }
+    }
+
+    #[test]
+    fn materialized_nof_only_route_is_readable_even_with_empty_readable_set() {
+        let key = ObjectKey::new("nof-materialized-only");
+        let mut route = cold_route(&key);
+        route.replicas.clear();
+        route.nof_backing = Some(mooncake_store_core::NofBackingRoute::from_cold(
+            route.cold_backing.as_ref().unwrap(),
+        ));
+        route.cold_backing = None;
+
+        let empty = ReadableOwners::default();
+        assert!(route_has_readable_replicas(&route, &empty));
+
+        let mut table = LocalRouteTable::with_suspect_budget(0);
+        table.replace(&key, Some(&route));
+        assert_eq!(
+            table.contains_and_evict_unreadable(std::slice::from_ref(&key), &empty),
+            vec![true]
+        );
+        assert!(table.get(&key).is_some());
+        assert!(table.suspects.is_empty());
+        assert_eq!(table.delete_marker(&key), None);
+    }
+
+    #[test]
+    fn non_materialized_nof_only_route_is_unreadable_without_eviction() {
+        let key = ObjectKey::new("nof-non-materialized-only");
+        for state in [
+            ColdBackingState::PendingOffload,
+            ColdBackingState::PendingDelete,
+        ] {
+            let mut route = cold_route(&key);
+            let hot_replica = route.replicas.pop().unwrap();
+            route.cold_backing.as_mut().unwrap().state = state;
+            let nof = mooncake_store_core::NofBackingRoute::from_cold(
+                route.cold_backing.as_ref().unwrap(),
+            );
+            let nof_owner_readable =
+                ReadableOwners::from_runtimes(BTreeSet::from([nof.owner.clone()]));
+            route.nof_backing = Some(nof);
+            route.cold_backing = None;
+
+            let empty = ReadableOwners::default();
+            assert!(!route_has_readable_replicas(&route, &empty));
+            assert!(!route_has_readable_replicas(&route, &nof_owner_readable));
+
+            let mut table = LocalRouteTable::with_suspect_budget(0);
+            table.replace(&key, Some(&route));
+            assert_eq!(
+                table.contains_and_evict_unreadable(std::slice::from_ref(&key), &empty),
+                vec![false]
+            );
+            assert!(table.get(&key).is_some());
+            assert!(table.suspects.is_empty());
+            assert_eq!(table.delete_marker(&key), None);
+
+            // Adding a readable hot replica makes the route readable while pending.
+            let hot_readable =
+                ReadableOwners::from_runtimes(BTreeSet::from([hot_replica.owner.clone()]));
+            route.replicas.push(hot_replica);
+            table.replace(&key, Some(&route));
+            assert!(route_has_readable_replicas(&route, &hot_readable));
+            assert_eq!(
+                table.contains_and_evict_unreadable(std::slice::from_ref(&key), &hot_readable),
+                vec![true]
+            );
+        }
+    }
+
+    #[test]
+    fn deleting_materialized_nof_only_route_is_unreadable_without_eviction() {
+        let key = ObjectKey::new("nof-deleting-only");
+        let mut route = cold_route(&key);
+        route.version = RouteVersion(4);
+        route.state = RouteState::Deleting;
+        route.replicas.clear();
+        let nof =
+            mooncake_store_core::NofBackingRoute::from_cold(route.cold_backing.as_ref().unwrap());
+        let nof_owner_readable = ReadableOwners::from_runtimes(BTreeSet::from([nof.owner.clone()]));
+        route.nof_backing = Some(nof);
+        route.cold_backing = None;
+
+        let empty = ReadableOwners::default();
+        assert!(!route_has_readable_replicas(&route, &empty));
+        assert!(!route_has_readable_replicas(&route, &nof_owner_readable));
+
+        let mut table = LocalRouteTable::with_suspect_budget(0);
+        table.replace(&key, Some(&route));
+        assert_eq!(table.contains_many(std::slice::from_ref(&key)), vec![false]);
+        assert_eq!(
+            table.contains_and_evict_unreadable(std::slice::from_ref(&key), &empty),
+            vec![false]
+        );
+        assert_eq!(
+            table.contains_and_evict_unreadable(std::slice::from_ref(&key), &nof_owner_readable),
+            vec![false]
+        );
+        assert_eq!(
+            table.get(&key).map(|stored| stored.state),
+            Some(RouteState::Deleting)
+        );
+        assert!(table.suspects.is_empty());
+        assert_eq!(table.delete_marker(&key), None);
+        assert_eq!(
+            table.get_presence(&key),
+            RouteAuthorityPresence {
+                live_version: None,
+                delete_version: Some(RouteVersion(4)),
+            }
+        );
+
+        // Deleting non-NoF routes must also remain non-visible without being evicted as suspect.
+        let cold_key = ObjectKey::new("cold-deleting");
+        let mut deleting_cold = cold_route(&cold_key);
+        deleting_cold.version = RouteVersion(5);
+        deleting_cold.state = RouteState::Deleting;
+        table.replace(&cold_key, Some(&deleting_cold));
+        assert_eq!(
+            table.contains_and_evict_unreadable(std::slice::from_ref(&cold_key), &empty),
+            vec![false]
+        );
+        assert_eq!(
+            table.get(&cold_key).map(|stored| stored.state),
+            Some(RouteState::Deleting)
+        );
+        assert!(table.suspects.is_empty());
     }
 
     #[test]

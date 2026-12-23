@@ -10,8 +10,8 @@ use crate::lifecycle::{ClientLifecycleState, HandoffPlan};
 use crate::nof::NofBackingRouteFilter;
 use crate::route::{
     CasResult, ClientLease, ObjectKey, ObjectRoute, ReplicaRoute, RouteCasRequest, RoutePolicy,
-    RoutePolicyDomain, RouteVersion, SegmentAnnouncement, SegmentLifecycleState, SegmentName,
-    TenantObjectAccounting, TenantPolicy, TenantPolicyScope, TenantQuotaAbortOutcome,
+    RoutePolicyDomain, RouteState, RouteVersion, SegmentAnnouncement, SegmentLifecycleState,
+    SegmentName, TenantObjectAccounting, TenantPolicy, TenantPolicyScope, TenantQuotaAbortOutcome,
     TenantQuotaFinalizeOutcome, TenantQuotaFinalizeRequest, TenantQuotaReservation,
     TenantQuotaReservationOutcome, TenantQuotaReservationRequest, TenantQuotaState,
 };
@@ -473,7 +473,9 @@ pub trait RouteDirectory: Send + Sync {
     }
 
     fn contains_object_route(&self, observer: &ClientLease, key: &ObjectKey) -> Result<bool> {
-        Ok(self.get_object_route(observer, key)?.is_some())
+        Ok(self
+            .get_object_route(observer, key)?
+            .is_some_and(|route| route.state == RouteState::Active))
     }
 
     fn contains_object_routes_bounded(
@@ -484,7 +486,7 @@ pub trait RouteDirectory: Send + Sync {
         Ok(self
             .get_object_routes_bounded(observer, keys)?
             .into_iter()
-            .map(|r| r.is_some())
+            .map(|route| route.is_some_and(|route| route.state == RouteState::Active))
             .collect())
     }
 
