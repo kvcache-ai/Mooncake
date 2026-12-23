@@ -1349,8 +1349,6 @@ class Buffer:
         out: Optional[torch.Tensor] = None,
         combine_wait_recv_cost_stats: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, EventOverlap, Callable]:
-        if zero_copy:
-            raise NotImplementedError(_ZERO_COPY_COMBINE_UNSUPPORTED)
         self._require_elastic_runtime()
         if use_logfmt:
             raise NotImplementedError(
@@ -1409,7 +1407,7 @@ class Buffer:
         return_recv_hook: bool = False,
         out: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, EventOverlap, Callable]:
-        if zero_copy:
+        if zero_copy and self.device_type == "xpu":
             raise NotImplementedError(_ZERO_COPY_COMBINE_UNSUPPORTED)
         elastic = self._is_elastic
 
@@ -1560,7 +1558,62 @@ class Buffer:
         )
 
     def get_next_combine_buffer(self, handle: object):
-        raise NotImplementedError(_ZERO_COPY_COMBINE_UNSUPPORTED)
+        if self.device_type == "xpu":
+            raise NotImplementedError(_ZERO_COPY_COMBINE_UNSUPPORTED)
+        if self._use_fallback:
+            if self._fallback_next_combine_buffer is None:
+                raise RuntimeError(
+                    "Fallback combine buffer is not allocated; call dispatch() first."
+                )
+            return self._fallback_next_combine_buffer
+        elastic = self._is_elastic
+        if elastic:
+            self._require_elastic_runtime()
+            if len(handle) != 4:
+                raise ValueError("Elastic dispatch handle must contain four items.")
+            _, layout_range, max_tokens, hidden = handle
+        else:
+            if len(handle) != 5:
+                raise ValueError("Dispatch handle must contain five items.")
+            _, layout_range, max_tokens, hidden, num_experts = handle
+        if layout_range.dim() != 2 or not layout_range.is_contiguous():
+            raise ValueError("layout_range must be a contiguous rank-by-expert matrix.")
+        if elastic:
+            rank_bound = layout_range.size(1)
+            num_experts = self._num_experts_per_rank * rank_bound
+        else:
+            if layout_range.size(1) != self.group_size:
+                raise ValueError(
+                    "layout_range must have one column per configured rank."
+                )
+            rank_bound = self.group_size
+        data_ptr, logical_bytes, native_shape, native_stride, slot = (
+            self.runtime._get_next_combine_buffer_descriptor(
+                max_tokens, hidden, num_experts, rank_bound
+            )
+        )
+        size = tuple(native_shape)
+        stride = tuple(native_stride)
+        expected_size = (
+            num_experts // rank_bound,
+            rank_bound * max_tokens,
+            hidden,
+        )
+        if size != expected_size or len(stride) != len(size):
+            raise RuntimeError(
+                "Native zero-copy view shape does not match the dispatch handle."
+            )
+        tensor = self._tensor_from_native_storage(
+            data_ptr,
+            logical_bytes,
+            layout_range.device,
+            torch.bfloat16,
+            size,
+            stride,
+            self,
+        )
+        tensor._mooncake_buffer_slot = slot
+        return tensor
 
     # -----------------
     # Fallback helpers

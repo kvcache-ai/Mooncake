@@ -233,6 +233,30 @@ def test_main(
                     assert diff < 1e-5, f"Error: {diff=}, {zero_copy=}"
                     hash_value ^= hash_tensor(combined_x)
 
+                if buffer.device_type != "xpu":
+                    cb_buf = buffer.get_next_combine_buffer(handle)
+                    cb_buf[:, :, :] = simulated_gemm_x
+                    out_zc = torch.empty(
+                        (num_tokens, hidden), dtype=torch.bfloat16, device="cuda"
+                    )
+                    combined_zc, event_zc, hook_zc = buffer.combine(
+                        cb_buf,
+                        topk_idx,
+                        topk_weights,
+                        active_ranks,
+                        -1,
+                        handle,
+                        zero_copy=True,
+                        async_finish=not return_recv_hook,
+                        return_recv_hook=return_recv_hook,
+                        out=out_zc,
+                    )
+                    hook_zc() if return_recv_hook else event_zc.current_stream_wait()
+                    assert torch.equal(combined_x, combined_zc), (
+                        f"zero-copy combine mismatch: {return_recv_hook=}, "
+                        f"{dispatch_use_fp8=}"
+                    )
+
     # noinspection PyShadowingNames
     def large_gemm_with_hook(hook):
         mat_0 = torch.randn((8192, 8192), dtype=torch.float)
