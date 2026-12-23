@@ -284,6 +284,17 @@ DummyClient::DummyClient()
     mooncake::init_ylt_log_level();
 }
 
+DummyClient::HotCacheMapping::~HotCacheMapping() {
+    if (base) {
+        munmap(base, size);
+        base = nullptr;
+    }
+    if (fd >= 0) {
+        close(fd);
+        fd = -1;
+    }
+}
+
 DummyClient::~DummyClient() {
     // Teardown-order invariant (review #3943): an in-flight RPC never touches
     // the members tearDownAll() resets. The RPC path holds a ScopedCall
@@ -522,6 +533,7 @@ int DummyClient::setup_dummy(size_t mem_pool_size, size_t local_buffer_size,
         LOG(ERROR) << "Failed to connect to real client";
         return -1;
     }
+    clear_hot_cache_mapping();
 
 #ifdef USE_ASCEND_DIRECT
     // just set to true when USE_ASCEND_DIRECT
@@ -629,16 +641,7 @@ int DummyClient::tearDownAll() {
     }
     local_buffer_base_ = nullptr;
 
-    // Cleanup hot cache shm mapping
-    if (hot_cache_base_) {
-        munmap(hot_cache_base_, hot_cache_size_);
-        hot_cache_base_ = nullptr;
-        hot_cache_size_ = 0;
-    }
-    if (hot_cache_fd_ >= 0) {
-        close(hot_cache_fd_);
-        hot_cache_fd_ = -1;
-    }
+    clear_hot_cache_mapping();
 
     connected_.store(false);
     last_ping_healthy_.store(false);
@@ -1432,21 +1435,28 @@ int64_t DummyClient::getSize(const std::string& key) {
 
 std::shared_ptr<BufferHandle> DummyClient::get_buffer(const std::string& key) {
     const auto start_time = std::chrono::steady_clock::now();
+    std::shared_ptr<HotCacheMapping> hot_cache;
+    {
+        std::lock_guard<std::mutex> lock(hot_cache_mapping_mutex_);
+        hot_cache = hot_cache_mapping_;
+    }
     // Try hot cache path if shm is mapped
-    if (hot_cache_base_) {
+    if (hot_cache && hot_cache->base) {
         auto result = invoke_rpc<&RealClient::acquire_hot_cache,
                                  std::tuple<uint64_t, size_t>>(key);
         if (result.has_value()) {
             auto [offset, size] = result.value();
-            if (offset + size > hot_cache_size_) {
+            if (offset > hot_cache->size || size > hot_cache->size - offset) {
                 LOG(ERROR) << "Hot cache offset out of bounds: offset="
                            << offset << " size=" << size
-                           << " cache_size=" << hot_cache_size_;
+                           << " cache_size=" << hot_cache->size;
                 return nullptr;
             }
-            void* local_ptr = static_cast<uint8_t*>(hot_cache_base_) + offset;
+            void* local_ptr = static_cast<uint8_t*>(hot_cache->base) + offset;
             std::string key_copy = key;
-            auto release = [this, key_copy]() {
+            auto release = [this, key_copy, hot_cache]() {
+                // Keep the mapping alive until this handle is released.
+                (void)hot_cache;
                 (void)invoke_rpc<&RealClient::release_hot_cache, void>(
                     key_copy);
             };
@@ -1483,23 +1493,31 @@ std::vector<std::shared_ptr<BufferHandle>> DummyClient::batch_get_buffer(
 
     // Phase 1: batch hot cache acquire
     std::vector<size_t> miss_indices;
-    if (hot_cache_base_) {
+    std::shared_ptr<HotCacheMapping> hot_cache;
+    {
+        std::lock_guard<std::mutex> lock(hot_cache_mapping_mutex_);
+        hot_cache = hot_cache_mapping_;
+    }
+    if (hot_cache && hot_cache->base) {
         auto hot_results =
             invoke_batch_rpc<&RealClient::batch_acquire_hot_cache,
                              std::tuple<uint64_t, size_t>>(keys.size(), keys);
         for (size_t i = 0; i < keys.size(); ++i) {
             if (hot_results[i].has_value()) {
                 auto [offset, size] = hot_results[i].value();
-                if (offset + size > hot_cache_size_) {
+                if (offset > hot_cache->size ||
+                    size > hot_cache->size - offset) {
                     LOG(ERROR)
                         << "Hot cache offset out of bounds: offset=" << offset
                         << " size=" << size
-                        << " cache_size=" << hot_cache_size_;
+                        << " cache_size=" << hot_cache->size;
                     miss_indices.push_back(i);
                     continue;
                 }
-                void* ptr = static_cast<uint8_t*>(hot_cache_base_) + offset;
-                auto release = [this, key = keys[i]]() {
+                void* ptr = static_cast<uint8_t*>(hot_cache->base) + offset;
+                auto release = [this, key = keys[i], hot_cache]() {
+                    // Keep the mapping alive until this handle is released.
+                    (void)hot_cache;
                     (void)invoke_rpc<&RealClient::release_hot_cache, void>(key);
                 };
                 results[i] = std::make_shared<BufferHandle>(ptr, size,
@@ -2377,6 +2395,12 @@ TimerScheduler::Duration DummyClient::run_ping_tick() {
             invoke_rpc<&RealClient::ping, PingResponse>(client_id_);
         if (check_rpc.has_value() &&
             check_rpc.value().client_status == ClientStatus::OK) {
+            if (local_buffer_base_) {
+                if (request_hot_cache_fd() != 0) {
+                    LOG(INFO) << "Hot cache shm not available after reconnect";
+                    clear_hot_cache_mapping();
+                }
+            }
             LOG(INFO) << "RPC connection restored";
             ping_fail_count_ = 0;
             connected_.store(true);
@@ -2442,12 +2466,22 @@ int DummyClient::request_hot_cache_fd() {
         return -1;
     }
 
-    hot_cache_fd_ = fd;
-    hot_cache_base_ = base;
-    hot_cache_size_ = resp.shm_size;
+    auto mapping = std::make_shared<HotCacheMapping>();
+    mapping->base = base;
+    mapping->size = resp.shm_size;
+    mapping->fd = fd;
+    {
+        std::lock_guard<std::mutex> lock(hot_cache_mapping_mutex_);
+        hot_cache_mapping_.swap(mapping);
+    }
     LOG(INFO) << "Hot cache shm mapped at " << base
               << ", size=" << resp.shm_size;
     return 0;
+}
+
+void DummyClient::clear_hot_cache_mapping() {
+    std::lock_guard<std::mutex> lock(hot_cache_mapping_mutex_);
+    hot_cache_mapping_.reset();
 }
 
 }  // namespace mooncake
