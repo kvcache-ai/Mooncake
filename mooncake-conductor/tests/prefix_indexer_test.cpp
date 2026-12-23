@@ -584,7 +584,8 @@ TEST(Registration, DiscardUnusedContextKeepsContextWithRegisteredEngine) {
 TEST(Registration, DiscardUnusedContextRejectsDetachedStoreShared) {
     PrefixCacheTable table;
     RegisterOrFail(table, Registration("instance-a"));
-    const auto state = table.LoadContextState(TestContext());
+    const auto state =
+        PrefixCacheTableTestPeer::LoadContextState(table, TestContext());
     ASSERT_TRUE(state);
     ASSERT_EQ(table.Unregister(TestContext(), "instance-a", 0), "");
     table.DiscardUnusedContext(TestContext());
