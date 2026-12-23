@@ -576,6 +576,20 @@ impl StoreDispatcher {
         self.executor.block_on(self.run_async(f))
     }
 
+    /// Run a synchronous operation while allowing it to borrow its caller's buffers.
+    ///
+    /// The regular `run` path uses a timed blocking task. A timeout returns before that
+    /// task necessarily stops, so it cannot safely carry a borrowed buffer. This path
+    /// executes the closure before returning and is reserved for synchronous callers
+    /// that keep such buffers alive for the duration of the call.
+    pub fn run_borrowed<T, F>(&self, f: F) -> Result<T, StoreError>
+    where
+        F: FnOnce(&StoreClient) -> Result<T, StoreError>,
+    {
+        self.ensure_open()?;
+        f(self.client.as_ref())
+    }
+
     pub(crate) fn run_with_timeout<T, F>(
         &self,
         context: &'static str,

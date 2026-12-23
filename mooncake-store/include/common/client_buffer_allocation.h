@@ -43,7 +43,7 @@ class DmaBufferAllocator;
 void* allocate_buffer_allocator_memory(
     size_t total_size, const std::string& protocol = "",
     size_t alignment = facebook::cachelib::Slab::kSize,
-    DmaBufferAllocator* dma_allocator = nullptr);
+    DmaBufferAllocator* dma_allocator = nullptr, bool prefer_host_mmap = false);
 
 void free_memory(const std::string& protocol, void* ptr,
                  DmaBufferAllocator* dma_allocator = nullptr);
