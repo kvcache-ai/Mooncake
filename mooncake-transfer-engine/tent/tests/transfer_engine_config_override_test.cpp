@@ -301,6 +301,128 @@ TEST(HttpMetaStoreTest, BufferedPutDoesNotRequest100Continue) {
 
 #endif
 
+TEST(TransferEngineConfigOverrideTest, PartialOverridePreservesCallerSettings) {
+    EnvVarGuard host("MOONCAKE_LOCAL_HOSTNAME", kLoopbackHostname);
+    EnvVarGuard tcp("MC_FORCE_TCP", "1");
+    EnvVarGuard threads("MC_BATCH_SUBMIT_THREADS", nullptr);
+    EnvVarGuard minimum("MC_BATCH_SUBMIT_MIN_SIZE", nullptr);
+    EnvVarGuard depth("MC_MAX_WR", nullptr);
+    EnvVarGuard conf("MC_TENT_CONF", R"({"log_level":"warning"})");
+    auto config = std::make_shared<Config>();
+    config->set("batch_submit/threads", 2);
+    config->set("batch_submit/min_descriptors", 4);
+    config->set("transports/rdma/endpoint/max_qp_wr", 4096);
+    config->set("metrics/enabled", false);
+    TransferEngine engine(config);
+    ASSERT_TRUE(engine.available());
+    EXPECT_EQ(config->get("log_level", ""), "warning");
+    EXPECT_EQ(config->get("transports/rdma/endpoint/max_qp_wr", 256), 4096);
+    EXPECT_FALSE(config->get("metrics/enabled", true));
+    EXPECT_TRUE(engine.isBatchSubmitEligible(4));
+}
+
+template <typename Key>
+concept CanReport = requires(ConfigResolver& resolver, const Key& key) {
+    resolver.record(key, nullptr);
+};
+
+TEST(TransferEngineConfigOverrideTest, KeyDeclarationsControlReportVisibility) {
+    const auto& keys = TentConfigKeys::all();
+    static_assert(CanReport<decltype(keys.metadata_type)>);
+    static_assert(!CanReport<decltype(keys.metadata_servers)>);
+    static_assert(!CanReport<decltype(keys.rdma_enable_notifications)>);
+
+    std::unordered_map<std::string, bool> fields;
+    for (const auto& field : keys.fields()) {
+        EXPECT_TRUE(fields.emplace(field.path, field.reported).second)
+            << field.path;
+    }
+    EXPECT_TRUE(fields.at(keys.metadata_type.path));
+    EXPECT_FALSE(fields.at(keys.metadata_servers.path));
+    for (int i = 1; i < kSupportedTransportTypes; ++i) {
+        const auto& key = keys.transportEnable(static_cast<TransportType>(i));
+        EXPECT_TRUE(fields.at(key.path)) << key.path;
+    }
+}
+
+TEST(TransferEngineConfigOverrideTest, ReportDescribesInstalledComponents) {
+    EnvVarGuard tcp("MC_FORCE_TCP", "1");
+    EnvVarGuard conf("MC_TENT_CONF", R"({"batch_submit/min_descriptors":8})");
+    EnvVarGuard threads("MC_BATCH_SUBMIT_THREADS", "bad");
+    EnvVarGuard minimum("MC_BATCH_SUBMIT_MIN_SIZE", nullptr);
+    auto config = std::make_shared<Config>();
+    config->set("rpc_server_hostname", kLoopbackHostname);
+    config->set("batch_submit/threads", 2);
+    config->set("batch_submit/min_descriptors", 4);
+    config->set("transports/tcp/max_concurrent_tasks", 0);
+    config->set("metrics/enabled", false);
+
+    TransferEngine engine(config);
+    ASSERT_TRUE(engine.available());
+    std::string report;
+    ASSERT_TRUE(engine.getConfigReportJson(report).ok());
+    const auto settings = json::parse(report).at("settings");
+    const auto& workers = settings.at("mooncake.tent.batch_submit.threads");
+    EXPECT_EQ(workers.at("source"), "native_default");
+    EXPECT_EQ(workers.at("effective"), 0);
+    EXPECT_EQ(workers.at("history").at(1).at("value"), "bad");
+    const auto& threshold =
+        settings.at("mooncake.tent.batch_submit.min_descriptors");
+    EXPECT_EQ(threshold.at("resolved"), 8);
+    EXPECT_EQ(threshold.at("reason"), "inactive");
+    EXPECT_EQ(settings.at("mooncake.tent.transports.tcp.enable").at("reason"),
+              "transport_not_installed");
+
+    const auto& segment = settings.at("mooncake.tent.submit_segment_size");
+    EXPECT_EQ(segment.at("effective"), 1024);
+    EXPECT_EQ(segment.at("source"), "native_default");
+
+    config->set("enable_runtime_queue", true);
+    config->set("submit_segment_size", 4);
+    TransferEngineImpl direct(config);
+    ASSERT_TRUE(direct.available());
+    ASSERT_TRUE(direct.getConfigReportJson(report).ok());
+    const auto direct_settings = json::parse(report).at("settings");
+    const auto& inactive =
+        direct_settings.at("mooncake.tent.submit_segment_size");
+    EXPECT_EQ(inactive.at("resolved"), 4);
+    EXPECT_TRUE(inactive.at("effective").is_null());
+    EXPECT_EQ(inactive.at("reason"), "inactive");
+    EXPECT_FALSE(
+        direct_settings.contains("mooncake.tent.batch_submit.threads"));
+    EXPECT_FALSE(
+        direct_settings.contains("mooncake.tent.batch_submit.min_descriptors"));
+}
+
+TEST(TransferEngineConfigOverrideTest, ResolveAliasesBeforeSelectingSources) {
+    EnvVarGuard tcp("MC_FORCE_TCP", nullptr);
+    EnvVarGuard conf("MC_TENT_CONF",
+                     R"({"metrics":null,"metrics/http_port":9300,
+        "transports":{"tcp":{"enable":"bad"},
+                      "rdma":{"endpoint":{"enable_notifications":true}}},
+        "transports/tcp/enable":false})");
+    auto config = std::make_shared<Config>();
+    const char* caller =
+        R"({"transports/rdma/endpoint/enable_notifications":false})";
+    ASSERT_TRUE(config->load(caller).ok());
+    config->set("rpc_server_hostname", kLoopbackHostname);
+    config->set("metrics/enabled", false);
+    TransferEngineImpl engine(config);
+    std::string report;
+    ASSERT_TRUE(engine.getConfigReportJson(report).ok());
+    const auto settings = json::parse(report).at("settings");
+    EXPECT_FALSE(
+        config->get("transports/rdma/endpoint/enable_notifications", true));
+    const auto& enabled = settings.at("mooncake.tent.metrics.enabled");
+    EXPECT_EQ(enabled.at("resolved"), false);
+    EXPECT_EQ(enabled.at("source"), "caller_config");
+    EXPECT_EQ(settings.at("mooncake.tent.metrics.http_port").at("resolved"),
+              9300);
+    const auto& transport = settings.at("mooncake.tent.transports.tcp.enable");
+    EXPECT_EQ(transport.at("resolved"), true);
+    EXPECT_EQ(transport.at("source"), "native_default");
+}
+
 TEST(TransferEngineConfigOverrideTest, BatchSubmitSettingsArePerEngine) {
     EnvVarGuard tcp("MC_FORCE_TCP", "1");
     EnvVarGuard host("MOONCAKE_LOCAL_HOSTNAME", kLoopbackHostname);
@@ -413,6 +535,42 @@ TEST(TransferEngineConfigOverrideTest,
     EXPECT_EQ(config.get("transports/rdma/bind_address", ""), "10.0.0.2");
 }
 
+TEST(TransferEngineConfigOverrideTest, TentDocumentAppliesForcePolicy) {
+    EnvVarGuard tcp("MC_FORCE_TCP", nullptr);
+    EnvVarGuard conf("MC_TENT_CONF", R"({"transports/force_tcp":true,
+        "transports":{"tcp":{"enable":false},"rdma":{"enable":true}}})");
+    auto config = std::make_shared<Config>();
+    config->set("rpc_server_hostname", kLoopbackHostname);
+    config->set("transports/tcp/enable", false);
+    config->set("metrics/enabled", false);
+    TransferEngine engine(config);
+    ASSERT_TRUE(engine.available());
+    EXPECT_TRUE(config->get("transports/tcp/enable", false));
+    EXPECT_FALSE(config->get("transports/rdma/enable", true));
+    std::string report;
+    ASSERT_TRUE(engine.getConfigReportJson(report).ok());
+    const auto settings = json::parse(report).at("settings");
+    EXPECT_EQ(settings.at("mooncake.tent.transports.force_tcp").at("source"),
+              "MC_TENT_CONF");
+    const auto& enabled = settings.at("mooncake.tent.transports.tcp.enable");
+    EXPECT_EQ(enabled.at("source"), "derived");
+    EXPECT_EQ(enabled.at("effective"), true);
+    EXPECT_EQ(enabled.at("history").at(1).at("source"), "caller_config");
+    EXPECT_EQ(enabled.at("history").at(2).at("source"), "MC_TENT_CONF");
+}
+
+TEST(TransferEngineConfigOverrideTest, TentDocumentPrefersFabricToTcp) {
+    EnvVarGuard tcp("MC_FORCE_TCP", nullptr);
+    EnvVarGuard conf("MC_TENT_CONF", R"({"transports":{"force_tcp":true,
+        "force_fabric":true,"fabric":{"enable":false},"shm":{"enable":true}}})");
+    Config config;
+    ASSERT_TRUE(ConfigHelper().loadFromEnv(config).ok());
+    EXPECT_TRUE(config.get("transports/fabric/enable", false));
+    EXPECT_FALSE(config.get("transports/shm/enable", true));
+    EXPECT_FALSE(config.get("transports/force_tcp", true));
+    EXPECT_FALSE(config.get("transports/tcp/enable", true));
+}
+
 TEST(TransferEngineConfigOverrideTest, LegacyForceTcpEnvOverridesTentConfig) {
     EnvVarGuard conf_guard(
         "MC_TENT_CONF",
@@ -432,7 +590,7 @@ TEST(TransferEngineConfigOverrideTest,
      ExplicitForceTcpSurvivesMcTentConfThroughConstructor) {
     EnvVarGuard conf_guard(
         "MC_TENT_CONF",
-        R"({"transports":{"tcp":{"enable":false},"rdma":{"enable":false},"hp_tcp":{"enable":true},"mpcomm":{"enable":false},"io_uring":{"enable":false}},"metrics":{"enabled":false}})");
+        R"({"transports":{"force_fabric":true,"tcp":{"enable":false},"rdma":{"enable":false},"hp_tcp":{"enable":true},"mpcomm":{"enable":false},"io_uring":{"enable":false}},"metrics":{"enabled":false}})");
 
     auto config = std::make_shared<Config>();
     config->set("metadata_type", "p2p");
@@ -615,6 +773,8 @@ TEST(TransferEngineConfigOverrideTest, InvalidConstructorFilePreventsStartup) {
     TransferEngine engine(file.path());
     EXPECT_FALSE(engine.available());
     EXPECT_FALSE(engine.isBatchSubmitEligible(SIZE_MAX));
+    std::string report;
+    EXPECT_FALSE(engine.getConfigReportJson(report).ok());
     EXPECT_EQ(engine.getRpcServerPort(), 0);
     EXPECT_EQ(engine.getLocalTopology(), nullptr);
 }

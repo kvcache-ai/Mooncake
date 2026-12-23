@@ -292,6 +292,8 @@ class TransferEngineImpl {
 
     ~TransferEngineImpl();
 
+    Status getConfigReportJson(std::string& out) const;
+
     TransferEngineImpl(const TransferEngineImpl&) = delete;
 
     TransferEngineImpl& operator=(const TransferEngineImpl&) = delete;
@@ -470,7 +472,12 @@ class TransferEngineImpl {
    private:
     friend class ProgressWorker;
 
-    Status construct();
+    // The outer TransferEngine freezes this resolver after creating its
+    // BatchSubmitExecutor. Direct construction uses a local resolver.
+    TransferEngineImpl(std::shared_ptr<Config> config, bool config_loaded,
+                       ConfigResolver& resolver);
+    void initialize(bool config_loaded, ConfigResolver& resolver);
+    Status construct(ConfigResolver& resolver);
 
     Status deconstruct();
 
@@ -686,7 +693,7 @@ class TransferEngineImpl {
     bool producerEventHonored(const Request& req, TransportType type,
                               bool staging) const;
 
-    Status loadTransports();
+    Status loadTransports(const TransportConfig& config);
 
     // Control-plane delivery used by sendNotification() once every loaded
     // notification transport has reported its channel unavailable. Same
@@ -786,12 +793,13 @@ class TransferEngineImpl {
    private:
     std::shared_ptr<Config> conf_;
     BatchSubmitExecutor::Config batch_submit_config_;
+    std::string config_report_;
     HpTcpTransportConfig hp_tcp_transport_config_;
     MnnvlConfig mnnvl_config_;
     std::shared_ptr<ControlService> metadata_;
     std::shared_ptr<Topology> topology_;
     std::unique_ptr<TransportSelector> transport_selector_;
-    bool available_;
+    bool available_{false};
 
     std::array<std::shared_ptr<Transport>, kSupportedTransportTypes>
         transport_list_;
@@ -806,12 +814,12 @@ class TransferEngineImpl {
     std::vector<Notification> local_notifi_list_;
 
     std::string hostname_;
-    uint16_t port_;
-    bool ipv6_;
+    uint16_t port_{0};
+    bool ipv6_{false};
     std::string local_segment_name_;
 
     std::unique_ptr<ProxyManager> staging_proxy_;
-    bool merge_requests_;
+    bool merge_requests_{true};
     // About how many requests a segment holds when a direct-mode submit is
     // split so that the first segment reaches the transport before the rest
     // is prepared; 0 submits every request list in one piece

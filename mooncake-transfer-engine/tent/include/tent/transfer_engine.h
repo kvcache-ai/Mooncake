@@ -286,6 +286,10 @@ class TransferEngine {
    public:
     bool available() const;
 
+    // Redacted, immutable startup settings. Requires a successful
+    // initialization.
+    Status getConfigReportJson(std::string& out) const;
+
     const std::string getSegmentName() const;
 
     const std::string getRpcServerAddress() const;
@@ -458,7 +462,7 @@ class TransferEngine {
 
    private:
     struct TentSubBatchAdapter;
-    void initBatchSubmitExecutor();
+    void initialize(std::shared_ptr<Config> config, bool loaded);
     Status runParentBatch(size_t count, const SubBatchRequestBuilder& builder,
                           std::chrono::steady_clock::time_point deadline,
                           std::span<uint8_t> states, BatchTransferInfo& info,

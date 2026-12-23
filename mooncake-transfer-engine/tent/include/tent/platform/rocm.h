@@ -97,7 +97,8 @@ class HIPStreamPool {
 
 class RocmPlatform : public Platform {
    public:
-    RocmPlatform(std::shared_ptr<Config> config) : conf(std::move(config)) {}
+    RocmPlatform(std::shared_ptr<Config> config)
+        : Platform(std::move(config)) {}
 
     virtual ~RocmPlatform() {}
 
@@ -126,7 +127,6 @@ class RocmPlatform : public Platform {
     // Device owning `addr`, or kCurrentDevice when `addr` is not device memory.
     int getPointerDeviceId(void* addr);
 
-    std::shared_ptr<Config> conf;
     HIPStreamPool stream_pool_;
 };
 

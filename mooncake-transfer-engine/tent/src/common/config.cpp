@@ -21,6 +21,7 @@
 #include <cstring>
 #include <limits>
 #include <sstream>
+#include <string_view>
 
 namespace mooncake {
 namespace tent {
@@ -201,9 +202,10 @@ static inline void setBoolConfig(Config& config, const std::string& env_key,
 // Like setConfig, but parses the env value as a comma-separated list and
 // stores it as a string array. Empty/whitespace-only items are dropped so a
 // trailing comma or spaces around names are tolerated (e.g. "mlx5_0, mlx5_1").
-static inline void setArrayConfig(Config& config, const std::string& env_key,
-                                  const std::string& config_key) {
-    const char* val = std::getenv(env_key.c_str());
+static void setArrayConfig(
+    Config& config, ConfigResolver& resolver, const char* env_key,
+    const TentConfigKeys::ReportedKey<std::vector<std::string>>& config_key) {
+    const char* val = resolver.env.get(env_key);
     if (!val) return;
     std::vector<std::string> items;
     std::stringstream ss(val);
@@ -213,32 +215,376 @@ static inline void setArrayConfig(Config& config, const std::string& env_key,
         item.erase(item.find_last_not_of(" \t") + 1);
         if (!item.empty()) items.push_back(item);
     }
-    if (!items.empty()) config.set(config_key, items);
+    resolver.observe(config_key, env_key,
+                     items.empty() ? json(val) : json(items));
+    if (!items.empty()) {
+        config.set(config_key.path, items);
+        resolver.select(config_key, env_key);
+    }
+}
+
+namespace {
+using ForceMode = TransportConfig::ForceMode;
+
+ForceMode forceMode(const Config& config) {
+    const auto& keys = TentConfigKeys::all();
+    if (config.get(keys.force_fabric.path, false)) return ForceMode::Fabric;
+    if (config.get(keys.force_tcp.path, false)) return ForceMode::Tcp;
+    return ForceMode::None;
+}
+
+// ConfigHelper callers and engine construction share the same writes.
+void setForceMode(Config& config, ForceMode mode, const std::string& provider,
+                  ConfigResolver* resolver = nullptr,
+                  const char* source = "derived") {
+    const bool tcp = mode == ForceMode::Tcp;
+    const auto* linked =
+        std::string_view(source) == "MC_FORCE_TCP" ? source : "derived";
+    const auto& keys = TentConfigKeys::all();
+    auto set = [&](const auto& key, bool value, const char* origin) {
+        config.set(key.path, value);
+        if (resolver) resolver->select(key, origin);
+    };
+    set(keys.force_tcp, tcp, tcp ? source : linked);
+    set(keys.force_fabric, !tcp, tcp ? linked : source);
+    set(keys.transportEnable(TCP), tcp, linked);
+    set(keys.transportEnable(RDMA), false, linked);
+    set(keys.transportEnable(HP_TCP), false, linked);
+    set(keys.transportEnable(FABRIC), !tcp, linked);
+    if (!tcp) {
+        set(keys.transportEnable(SHM), false, linked);
+        config.set("transports/fabric/provider", provider);
+    }
+}
+}  // namespace
+
+TentConfigKeys::TentConfigKeys() {
+    transport_enables_.reserve(kSupportedTransportTypes - 1);
+    for (int i = 1; i < kSupportedTransportTypes; ++i) {
+        const auto type = static_cast<TransportType>(i);
+        const auto* name =
+            type == AscendDirect ? "ascend_direct" : transportTypeName(type);
+        // HP TCP reads its whole object with dumpSubtree().
+        transport_enables_.emplace_back(
+            *this, std::string("transports/") + name + "/enable",
+            TransportConfig::defaultEnabled(type),
+            type == HP_TCP ? "transports/hp_tcp" : "");
+    }
+}
+
+const TentConfigKeys& TentConfigKeys::all() {
+    static const TentConfigKeys keys;
+    return keys;
+}
+
+bool TransportConfig::defaultEnabled(TransportType type) {
+    return type != SHM && type != HP_TCP && type != UB && type != GDS &&
+           type != HYLINK && type != MEMFABRIC;
+}
+
+TransportConfig TransportConfig::fromConfig(const Config& config, bool hp_tcp,
+                                            bool enable_mnnvl,
+                                            ConfigResolver& resolver) {
+    TransportConfig result;
+    const auto& keys = TentConfigKeys::all();
+    const bool fabric = resolver.get(config, keys.force_fabric);
+    const bool tcp = resolver.get(config, keys.force_tcp);
+    if (fabric)
+        result.force_mode = ForceMode::Fabric;
+    else if (tcp)
+        result.force_mode = ForceMode::Tcp;
+    result.enable_mnnvl = enable_mnnvl;
+    for (int i = 1; i < kSupportedTransportTypes; ++i) {
+        const auto type = static_cast<TransportType>(i);
+        const auto& key = keys.transportEnable(type);
+        if (type == HP_TCP)
+            result.enabled[i] = hp_tcp;
+        else
+            result.enabled[i] = resolver.tryGet(config, key);
+        resolver.resolve(key, result.isEnabled(type));
+    }
+    return result;
 }
 
 void ConfigHelper::forceTcp(Config& config) {
-    config.set("transports/force_tcp", true);
-    config.set("transports/force_fabric", false);
-    config.set("transports/tcp/enable", true);
-    config.set("transports/rdma/enable", false);
-    config.set("transports/hp_tcp/enable", false);
-    config.set("transports/fabric/enable", false);
+    setForceMode(config, ForceMode::Tcp, "");
 }
 
 void ConfigHelper::forceFabric(Config& config, const std::string& provider) {
-    // Memory routing is pinned separately; leave file/platform paths available.
-    config.set("transports/force_tcp", false);
-    config.set("transports/force_fabric", true);
-    config.set("transports/tcp/enable", false);
-    config.set("transports/rdma/enable", false);
-    config.set("transports/hp_tcp/enable", false);
-    config.set("transports/shm/enable", false);
-    config.set("transports/fabric/enable", true);
-    config.set("transports/fabric/provider", provider);
+    setForceMode(config, ForceMode::Fabric, provider);
+}
+
+void TransportConfig::applyForce(Config& config, const Config& caller,
+                                 ConfigResolver& resolver) {
+    const auto requested = forceMode(caller);
+    const bool env_tcp = resolver.env.get("MC_FORCE_TCP") != nullptr;
+    // A caller request wins over the document. A final MC_FORCE_TCP must
+    // preserve the caller's Fabric provider, devices and SHM writebacks.
+    const auto mode =
+        requested != ForceMode::None ? requested : forceMode(config);
+    if (requested == ForceMode::Fabric &&
+        caller.contains("transports/fabric/devices"))
+        config.set("transports/fabric/devices",
+                   caller.getArray<std::string>("transports/fabric/devices"));
+    if (mode != ForceMode::None &&
+        (!env_tcp || requested == ForceMode::Fabric)) {
+        const auto provider =
+            requested == ForceMode::Fabric &&
+                    caller.contains("transports/fabric/provider")
+                ? caller.get("transports/fabric/provider", "")
+                : config.get("transports/fabric/provider", "auto");
+        setForceMode(
+            config, mode, provider, &resolver,
+            requested != ForceMode::None ? "caller_config" : "MC_TENT_CONF");
+    }
+    if (env_tcp) {
+        resolver.observe(TentConfigKeys::all().force_tcp, "MC_FORCE_TCP", true);
+        setForceMode(config, ForceMode::Tcp, "", &resolver, "MC_FORCE_TCP");
+        LOG(INFO)
+            << "MC_FORCE_TCP is set, forcing TENT memory transfers to use TCP";
+    }
+}
+
+const char* ConfigEnvironment::get(const char* name) {
+    auto [it, first] = values_.try_emplace(name);
+    if (first) {
+        if (const char* value = std::getenv(name)) it->second = value;
+    }
+    return it->second ? it->second->c_str() : nullptr;
+}
+
+namespace {
+const json* lookup(const json& document, const std::string& path) {
+    json::json_pointer pointer("/" + path);
+    return document.contains(pointer) ? &document.at(pointer) : nullptr;
+}
+
+// Unmigrated subtrees retain their original representation.
+void normalizeAliases(json& doc) {
+    for (const auto& field : TentConfigKeys::all().fields()) {
+        const auto& path =
+            field.alias_path.empty() ? field.path : field.alias_path;
+        if (path.find('/') == std::string::npos) continue;
+        auto flat = doc.find(path);
+        if (flat == doc.end()) continue;
+        auto nested = lookup(doc, path);
+        if (!nested || nested->is_null()) {
+            json value = std::move(*flat);
+            // A usable flat key can coexist with a scalar parent.
+            json* parent = &doc;
+            size_t start = 0;
+            for (auto end = path.find('/'); end != std::string::npos;
+                 end = path.find('/', start)) {
+                parent = &(*parent)[path.substr(start, end - start)];
+                if (!parent->is_object()) *parent = json::object();
+                start = end + 1;
+            }
+            (*parent)[path.substr(start)] = std::move(value);
+        }
+        doc.erase(path);
+    }
+}
+
+// JSON merge-patch would delete explicit nulls, changing per-module fallbacks.
+void merge(json& base, const json& overlay) {
+    if (!base.is_object() || !overlay.is_object()) {
+        base = overlay;
+        return;
+    }
+    for (auto it = overlay.begin(); it != overlay.end(); ++it)
+        merge(base[it.key()], it.value());
+}
+
+// Preserve the non-null fields used by the engine and the classic TE shim.
+// Use the same typed defaults as the original caller getters. In particular,
+// rpc_server_port must retain its original JSON type in the shared Config.
+void restoreCallerSettings(Config& config, const Config& caller,
+                           ConfigResolver& resolver) {
+    const auto& keys = TentConfigKeys::all();
+    auto restoreKey = [&]<typename T>(const auto& key, const T& fallback) {
+        if (!caller.contains(key.path)) return;
+        auto value = caller.tryGet<T>(key.path);
+        config.set(key.path, value.value_or(fallback));
+        resolver.select(key, value ? "caller_config" : "native_default");
+    };
+    restoreKey(keys.metadata_type, std::string{});
+    restoreKey(keys.metadata_servers, std::string{});
+    restoreKey(keys.local_segment_name, std::string{});
+    restoreKey(keys.rpc_server_hostname, std::string{});
+    restoreKey(keys.rpc_server_port, json{});
+    restoreKey(keys.rdma_whitelist, std::vector<std::string>{});
+    restoreKey(keys.rdma_enable_notifications,
+               *keys.rdma_enable_notifications.fallback);
+    auto restore = [&](const char* path, bool fallback) {
+        if (caller.contains(path)) config.set(path, caller.get(path, fallback));
+    };
+    restore("transports/ascend_direct/agent_mode", false);
+    restore("transports/ascend_direct/store_te_init", false);
+    restore("transports/ascend_direct/fabric_mem", false);
+    restore("transports/ascend_direct/standalone_pairwise", false);
+    restore("transports/memfabric/store_te_init", false);
+}
+
+}  // namespace
+
+Status ConfigResolver::prepare(Config& config) {
+    Config caller;
+    {
+        std::lock_guard<std::mutex> lock(config.mutex_);
+        caller.config_data_ = config.config_data_;
+    }
+    Config overlay;
+    auto status = ConfigHelper::loadDocument(overlay, env.get("MC_TENT_CONF"));
+    try {
+        normalizeAliases(caller.config_data_);
+        normalizeAliases(overlay.config_data_);
+        json merged = caller.config_data_;
+        if (!overlay.config_data_.is_null())
+            merge(merged, overlay.config_data_);
+        if (!merged.is_object() && !merged.is_null())
+            return Status::InvalidArgument("TENT config must be a JSON object");
+        // Resolve aliases before observing any fields. Expanding a flat
+        // sibling can turn a scalar parent into an object.
+        for (const auto& field : TentConfigKeys::all().fields()) {
+            if (!field.reported) continue;
+            const auto& path = field.path;
+            auto& trace = traces_[path];
+            const auto* input = lookup(caller.config_data_, path);
+            const auto* override_value = lookup(overlay.config_data_, path);
+            if (input) trace.observe("caller_config", *input);
+            if (override_value) trace.observe("MC_TENT_CONF", *override_value);
+            const auto* value = lookup(merged, path);
+            if (value && !value->is_null())
+                trace.source =
+                    override_value ? "MC_TENT_CONF" : "caller_config";
+        }
+        {
+            std::lock_guard<std::mutex> lock(config.mutex_);
+            config.config_data_ = std::move(merged);
+        }
+        // Keep caller-visible writes even if the environment was invalid.
+        auto applied = ConfigHelper::applyEnvironment(config, *this);
+        restoreCallerSettings(config, caller, *this);
+        TransportConfig::applyForce(config, caller, *this);
+        add("mooncake.engine.implementation", "derived", "tent", "tent");
+        return status.ok() ? applied : status;
+    } catch (const json::exception&) {
+        return Status::InvalidArgument("Invalid TENT configuration structure");
+    }
+}
+
+namespace {
+
+std::string reportKey(const std::string& path) {
+    std::string key = "mooncake.tent.";
+    for (char ch : path) {
+        if (ch == '.' || ch == '\\') key += '\\';
+        key += ch == '/' ? '.' : ch;
+    }
+    return key;
+}
+
+json safeValue(const json& value) {
+    // Only scalar knobs and device-name lists are part of the report.
+    if (value.is_object()) return "<redacted>";
+    if (value.is_array()) {
+        for (const auto& item : value)
+            if (!item.is_string() || safeValue(item) != item)
+                return "<redacted>";
+    }
+    if (value.is_string()) {
+        const auto& text = value.get_ref<const std::string&>();
+        // Never echo a URI, credentials or a serialized document, even
+        // when a malformed input appears only in history.
+        if (text.find("://") != std::string::npos ||
+            text.find_first_of("@={}\"\r\n") != std::string::npos ||
+            (text.find('[') != std::string::npos &&
+             text.find(':') == std::string::npos))
+            return "<redacted>";
+    }
+    return value;
+}
+
+}  // namespace
+
+void ConfigResolver::add(const std::string& key, const std::string& source,
+                         const json& resolved, const json& effective,
+                         const char* reason, json history, json devices) {
+    json entry = {{"source", source},
+                  {"resolved", safeValue(resolved)},
+                  {"effective", safeValue(effective)}};
+    if (effective.is_null() || effective != resolved)
+        entry["reason"] = reason ? reason : "unavailable";
+    if (!history.empty()) {
+        for (auto& input : history) input["value"] = safeValue(input["value"]);
+        entry["history"] = std::move(history);
+    }
+    if (!devices.empty()) {
+        for (auto& device : devices) {
+            device["device"] = safeValue(device["device"]);
+            device["effective"] = safeValue(device["effective"]);
+        }
+        std::sort(devices.begin(), devices.end(),
+                  [](const json& a, const json& b) {
+                      return a.at("device") < b.at("device");
+                  });
+        entry["devices"] = std::move(devices);
+    }
+    settings_[key] = std::move(entry);
+}
+
+std::string ConfigResolver::freezeReport() const {
+    return json{{"schema_version", 1}, {"settings", settings_}}.dump(
+        -1, ' ', false, json::error_handler_t::replace);
+}
+
+bool ConfigResolver::configuredPath(const std::string& path) const {
+    auto it = traces_.find(path);
+    return it != traces_.end() && (!it->second.inputs.empty() ||
+                                   it->second.source != "native_default");
+}
+
+void ConfigResolver::recordResult(const std::string& path,
+                                  const json& effective, const char* reason,
+                                  json devices) {
+    if (effective.is_null() && reason &&
+        std::string_view(reason) == "inactive" && !configuredPath(path))
+        return;
+    const auto& field = traces_[path];
+    if (field.resolved.is_null()) {
+        LOG(ERROR) << "Missing resolution for TENT setting " << path;
+        return;
+    }
+    const auto& resolved = field.resolved;
+    const auto& fallback = field.fallback;
+    json history = json::array();
+    if (field.source != "native_default")
+        history.push_back({{"source", "native_default"}, {"value", fallback}});
+    // Keep the input order, including equal values from different sources.
+    // RPC integer strings are lossless. Keep raw metrics environment
+    // text and the original values of lossy casts.
+    const auto& keys = TentConfigKeys::all();
+    const bool rpc = path == keys.rpc_server_threads.path ||
+                     path == keys.rpc_server_port.path;
+    for (const auto& input : field.inputs) {
+        if (input.at("source") == field.source &&
+            (rpc || input.at("value") == resolved))
+            continue;
+        history.push_back(input);
+    }
+    add(reportKey(path), field.source, resolved, effective, reason,
+        std::move(history), std::move(devices));
 }
 
 Status ConfigHelper::loadFromEnv(Config& config) {
-    const char* conf_str = std::getenv("MC_TENT_CONF");
+    ConfigResolver resolver;
+    auto status = loadDocument(config, resolver.env.get("MC_TENT_CONF"));
+    auto overrides = applyEnvironment(config, resolver);
+    TransportConfig::applyForce(config, Config{}, resolver);
+    return status.ok() ? overrides : status;
+}
+
+Status ConfigHelper::loadDocument(Config& config, const char* conf_str) {
     Status status = Status::OK();
     if (conf_str && *conf_str != '\0') {
         std::string conf(conf_str);
@@ -267,13 +613,20 @@ Status ConfigHelper::loadFromEnv(Config& config) {
         }
     }
 
-    // Legacy keys for backward compatibility (MC_* env vars)
-    setConfig(config, "MOONCAKE_LOCAL_HOSTNAME", "rpc_server_hostname");
-    if (std::getenv("MC_FORCE_TCP")) {
-        forceTcp(config);
-        LOG(INFO)
-            << "MC_FORCE_TCP is set, forcing TENT memory transfers to use TCP";
-    }
+    return status;
+}
+
+Status ConfigHelper::applyEnvironment(Config& config,
+                                      ConfigResolver& resolver) {
+    const auto& keys = TentConfigKeys::all();
+    auto apply = [&](const char* name, const auto& key) {
+        if (const auto* value = resolver.env.get(name)) {
+            config.setFromString(key.path, value);
+            resolver.observe(key, name, resolver.raw(config, key));
+            resolver.select(key, name);
+        }
+    };
+    apply("MOONCAKE_LOCAL_HOSTNAME", keys.rpc_server_hostname);
     setBoolConfig(config, "MC_MNNVL_EGM", "transports/mnnvl/egm");
     // Fail closed on malformed new controls instead of silently disabling them.
     for (const auto& entry :
@@ -341,8 +694,9 @@ Status ConfigHelper::loadFromEnv(Config& config) {
     // across both engines. MC_TE_FILTERS_EXCLUDE is a deny-list (new; the
     // legacy engine has no deny-list). Unset = discover all (default).
     // Consumed by filterInfiniBandDevices() in the platform probes.
-    setArrayConfig(config, "MC_TE_FILTERS", "topology/rdma_whitelist");
-    setArrayConfig(config, "MC_TE_FILTERS_EXCLUDE", "topology/rdma_blacklist");
+    setArrayConfig(config, resolver, "MC_TE_FILTERS", keys.rdma_whitelist);
+    setArrayConfig(config, resolver, "MC_TE_FILTERS_EXCLUDE",
+                   keys.rdma_blacklist);
     // Classic TE custom topology file path. Maps into TENT config so the same
     // MC_CUSTOM_TOPO_JSON works under MC_USE_TENT. Inline
     // topology/priority_matrix in MC_TENT_CONF still takes precedence.
@@ -352,7 +706,7 @@ Status ConfigHelper::loadFromEnv(Config& config) {
     // attachments. When TCP is enabled and this key is unset, the engine
     // defaults to several threads so concurrent bulk transfers are not
     // serialized on one io_context.
-    setConfig(config, "MC_TENT_RPC_THREADS", "rpc_server_threads");
+    apply("MC_TENT_RPC_THREADS", keys.rpc_server_threads);
     // io_uring staging pool: pinned host slots allocated once at install()
     // for requests that need a bounce buffer (device memory or unaligned
     // host memory). The size keys only apply when pinned_staging is on.
@@ -396,7 +750,7 @@ Status ConfigHelper::loadFromEnv(Config& config) {
     setBoolConfigWithFallback(config, "MC_ASCEND_STANDALONE_PAIRWISE",
                               "ASCEND_STANDALONE_PAIRWISE",
                               "transports/ascend_direct/standalone_pairwise");
-    return status;
+    return Status::OK();
 }
 
 Status parseMnnvlConfig(const Config& config, MnnvlConfig& options) {
@@ -483,8 +837,8 @@ bool ConfigHelper::parseBool(const std::string& str, bool default_value) {
                lower_str == "off") {
         return false;
     } else {
-        LOG(WARNING) << "Invalid boolean value '" << str
-                     << "', using default: " << default_value;
+        LOG(WARNING) << "Invalid boolean value, using default: "
+                     << default_value;
         return default_value;
     }
 }
@@ -494,13 +848,13 @@ int ConfigHelper::parseInt(const std::string& str, int default_value) {
         size_t parsed = 0;
         int value = std::stoi(str, &parsed);
         if (parsed != str.size()) {
-            LOG(WARNING) << "Invalid integer value '" << str
-                         << "', using default: " << default_value;
+            LOG(WARNING) << "Invalid integer value, using default: "
+                         << default_value;
             return default_value;
         }
         return value;
     } catch (const std::exception& e) {
-        LOG(WARNING) << "Failed to parse integer '" << str << "': " << e.what()
+        LOG(WARNING) << "Failed to parse integer: " << e.what()
                      << ", using default: " << default_value;
         return default_value;
     }
@@ -512,8 +866,8 @@ uint16_t ConfigHelper::parsePort(const std::string& str,
         size_t parsed = 0;
         int port = std::stoi(str, &parsed);
         if (parsed != str.size()) {
-            LOG(WARNING) << "Invalid port value '" << str
-                         << "', using default: " << default_value;
+            LOG(WARNING) << "Invalid port value, using default: "
+                         << default_value;
             return default_value;
         }
         if (port > 0 && port <= 65535) {
@@ -525,7 +879,7 @@ uint16_t ConfigHelper::parsePort(const std::string& str,
             return default_value;
         }
     } catch (const std::exception& e) {
-        LOG(WARNING) << "Failed to parse port '" << str << "': " << e.what()
+        LOG(WARNING) << "Failed to parse port: " << e.what()
                      << ", using default: " << default_value;
         return default_value;
     }
