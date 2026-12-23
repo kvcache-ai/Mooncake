@@ -292,7 +292,7 @@ fn allocator_pressure_batches_pending_cold_victims() {
     assert!(
         client
             .storage_owner
-            .evict_one_for_reservation_blocking(None)
+            .evict_one_for_reservation(None, &[])
             .expect("allocator-pressure eviction should succeed")
     );
     for key in &keys {
@@ -366,7 +366,7 @@ fn allocator_pressure_batches_hot_only_cold_victims() {
     assert!(
         client
             .storage_owner
-            .evict_one_for_reservation_blocking(None)
+            .evict_one_for_reservation(None, &[])
             .expect("allocator-pressure eviction should succeed")
     );
     for key in &keys {
@@ -631,6 +631,298 @@ fn forced_eviction_preserves_in_flight_offload_owner() {
     }));
 
     let _ = std::fs::remove_dir_all(cold_root);
+}
+
+#[test]
+fn mixed_route_cold_fallback_promotes_and_preserves_hot_replicas() {
+    let _cold_tier_env = enable_cold_tier_for_test();
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let cold_root = cold_tier_test_root("mixed-route-preserve-hot");
+    let backend = Arc::new(CountingStorageBackend::new(
+        LocalDirPersistentStorageBackend::new_with_root(cold_root.clone()),
+    ));
+    let transport = Arc::new(TestTransport::new("mixed-route-preserve-hot-owner"));
+    let owner = StoreClientBuilder::new(metadata.clone(), "mixed-route-preserve-hot-owner")
+        .state(ClientLifecycleState::Active)
+        .label("storage", "true")
+        .live_client_sync_interval(fast_live_client_sync_interval())
+        .transport(transport.clone())
+        .transport_factory(transport.factory())
+        .local_memory(storage_config_with_bytes(256))
+        .cold_tier_target(cold_tier_test_config_with_root(
+            "mixed-route-preserve-hot",
+            cold_root.clone(),
+        ))
+        .cold_tier_backend_override("mixed-route-preserve-hot", backend.clone())
+        .build(test_future_expiry_ms())
+        .expect("owner build should succeed");
+    owner.register_local_memory().unwrap();
+    let reader = StoreClientBuilder::new(metadata, "mixed-route-preserve-hot-reader")
+        .state(ClientLifecycleState::Active)
+        .live_client_sync_interval(fast_live_client_sync_interval())
+        .transport(Arc::new(transport.peer("mixed-route-preserve-hot-reader")))
+        .local_memory(storage_config_with_bytes(256))
+        .build(test_future_expiry_ms())
+        .expect("reader build should succeed");
+    reader.register_local_memory().unwrap();
+    wait_for_membership_convergence(&[&owner, &reader]);
+
+    for (client, key, batch) in [
+        (&owner, "mixed-route-local-single", false),
+        (&owner, "mixed-route-local-batch", true),
+        (&reader, "mixed-route-remote-single", false),
+        (&reader, "mixed-route-remote-batch", true),
+    ] {
+        let payload = b"mixed-route-cold-payload";
+        owner.put(key, payload).unwrap();
+        wait_for_materialized_cold_backing(&owner, key);
+        let route = owner.query_route(key).unwrap().unwrap();
+        assert_eq!(route.replicas.len(), 1);
+        let reads_before = backend.read_count();
+        assert_eq!(client.get(key).unwrap(), payload);
+        client.wait_for_restore_promotions();
+        assert_eq!(owner.query_route(key).unwrap().unwrap(), route);
+        assert_eq!(backend.read_count(), reads_before);
+        let mut mixed = route.clone();
+        mixed.version = route.version.next();
+        // Keep the hot record but make its runtime unavailable without waiting for lease expiry.
+        mixed.replicas[0].owner.epoch = ClientEpoch(mixed.replicas[0].owner.epoch.0 + 1);
+        assert!(
+            owner
+                .cas_route(key, Some(route.version), Some(&mixed))
+                .unwrap()
+                .applied
+        );
+
+        let cold_reads_before = backend.read_count();
+        if batch {
+            assert_eq!(
+                client.batch_get(&[ObjectRef::new(key)]).unwrap(),
+                vec![payload.to_vec()]
+            );
+        } else {
+            assert_eq!(client.get(key).unwrap(), payload);
+        }
+        client.wait_for_restore_promotions();
+        owner.wait_for_restore_promotions();
+        let promoted = owner.query_route(key).unwrap().unwrap();
+        assert_eq!(
+            promoted.replicas.len(),
+            mixed.replicas.len() + 1,
+            "cold fallback must append a readable DRAM replica for {key}"
+        );
+        for replica in &mixed.replicas {
+            assert!(
+                promoted.replicas.contains(replica),
+                "old hot record was lost"
+            );
+        }
+        let added = promoted
+            .replicas
+            .iter()
+            .find(|replica| !mixed.replicas.contains(replica))
+            .unwrap();
+        assert_eq!(added.owner, *owner.runtime_id());
+        assert_eq!(added.tier, ReplicaTier::Dram);
+        assert_eq!(promoted.version, mixed.version.next());
+        let mut preserved = promoted.clone();
+        preserved.version = mixed.version;
+        preserved.replicas = mixed.replicas.clone();
+        assert_eq!(
+            preserved, mixed,
+            "promotion must preserve cold backing and identity"
+        );
+        let cold_reads_after = backend.read_count();
+        assert!(
+            cold_reads_after > cold_reads_before,
+            "first read must use cold backing"
+        );
+        if batch {
+            assert_eq!(
+                client.batch_get(&[ObjectRef::new(key)]).unwrap(),
+                vec![payload.to_vec()]
+            );
+        } else {
+            assert_eq!(client.get(key).unwrap(), payload);
+        }
+        assert_eq!(
+            backend.read_count(),
+            cold_reads_after,
+            "second read must use the new hot replica for {key}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(cold_root);
+}
+
+fn assert_cold_restore_cas_conflict_preserves_recovered_hot_replica(batch: bool, mixed: bool) {
+    let _cold_tier_env = enable_cold_tier_for_test();
+    let key = match (batch, mixed) {
+        (false, false) => "recovered-hot-single",
+        (true, false) => "recovered-hot-batch",
+        (false, true) => "mixed-recovered-hot-single",
+        (true, true) => "mixed-recovered-hot-batch",
+    };
+    let inner = Arc::new(InMemoryMetadataBackend::new());
+    let blocking = Arc::new(BlockingCasMetadataBackend::new(
+        inner.clone(),
+        &format!("default::{key}"),
+    ));
+    let root = cold_tier_test_root(key);
+    let transport = Arc::new(TestTransport::new("recovery-cas-cold-owner"));
+    let owner = StoreClientBuilder::new(blocking.clone(), "recovery-cas-cold-owner")
+        .state(ClientLifecycleState::Active)
+        .label("storage", "true")
+        .route_control(RouteControlMode::MetadataOnly)
+        .live_client_sync_interval(fast_live_client_sync_interval())
+        .transport(transport.clone())
+        .transport_factory(transport.factory())
+        .local_memory(storage_config_with_bytes(256))
+        .cold_tier_target(cold_tier_test_config_with_root(key, root.clone()))
+        .build(test_future_expiry_ms())
+        .unwrap();
+    owner.register_local_memory().unwrap();
+    let recovered_owner = StoreClientBuilder::new(blocking.clone(), "recovery-cas-hot-owner")
+        .state(ClientLifecycleState::Active)
+        .label("storage", "true")
+        .route_control(RouteControlMode::MetadataOnly)
+        .live_client_sync_interval(fast_live_client_sync_interval())
+        .transport(Arc::new(transport.peer("recovery-cas-hot-owner")))
+        .local_memory(storage_config_with_bytes(256))
+        .build(test_future_expiry_ms())
+        .unwrap();
+    recovered_owner.register_local_memory().unwrap();
+    let reader = Arc::new(
+        StoreClientBuilder::new(blocking.clone(), "recovery-cas-reader")
+            .state(ClientLifecycleState::Active)
+            .route_control(RouteControlMode::MetadataOnly)
+            .live_client_sync_interval(fast_live_client_sync_interval())
+            .transport(Arc::new(transport.peer("recovery-cas-reader")))
+            .local_memory(storage_config_with_bytes(256))
+            .build(test_future_expiry_ms())
+            .unwrap(),
+    );
+    reader.register_local_memory().unwrap();
+    wait_for_membership_convergence(&[&owner, &recovered_owner, &reader]);
+    let payload = b"recovered-hot-payload";
+    let donor = recovered_owner
+        .put_with_policy(
+            "recovery-donor",
+            payload,
+            &ReplicationPolicy::new().prefer_local(true),
+        )
+        .unwrap();
+    assert_eq!(donor.replicas[0].owner, *recovered_owner.runtime_id());
+    let used_before = owner.allocator.lock().usage_bytes().0;
+    owner
+        .put_with_policy(key, payload, &ReplicationPolicy::new().prefer_local(true))
+        .unwrap();
+    wait_for_materialized_cold_backing(&owner, key);
+    assert!(owner.storage_owner.evict_one_blocking(None).unwrap());
+    let mut cold = owner.query_route(key).unwrap().unwrap();
+    assert!(cold.replicas.is_empty());
+    if mixed {
+        let mut original = cold.clone();
+        original.version = cold.version.next();
+        original.replicas = donor.replicas.clone();
+        original.replicas[0].owner.epoch = ClientEpoch(original.replicas[0].owner.epoch.0 + 1);
+        assert!(
+            owner
+                .cas_route(key, Some(cold.version), Some(&original))
+                .unwrap()
+                .applied
+        );
+        cold = original;
+    }
+    // The offload worker can still pin the evicted replica after publishing the cold route.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while owner.allocator.lock().usage_bytes().0 != used_before {
+        assert!(
+            Instant::now() < deadline,
+            "evicted replica was not released"
+        );
+        sleep(Duration::from_millis(1));
+    }
+    let mut recovered = cold.clone();
+    recovered.version = cold.version.next();
+    // Reuse a real allocation on another active owner with identical bytes.
+    recovered.replicas.extend(donor.replicas);
+
+    blocking.arm_blocked_cas();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let task_reader = reader.clone();
+    let read = std::thread::spawn(move || {
+        let result = if batch {
+            task_reader.batch_get(&[ObjectRef::new(key)])
+        } else {
+            task_reader.get(key).map(|bytes| vec![bytes])
+        };
+        sender.send(result).unwrap();
+    });
+    if !blocking.wait_until_blocked(Duration::from_secs(5)) {
+        blocking.release_blocked_cas();
+        read.join().unwrap();
+        panic!("cold fallback promotion must reach its first CAS");
+    }
+    // The reader must finish before recovery wins the blocked promotion CAS.
+    let result = receiver.recv_timeout(Duration::from_secs(5));
+    if !matches!(&result, Ok(Ok(bytes)) if bytes == &vec![payload.to_vec()]) {
+        blocking.release_blocked_cas();
+        read.join().unwrap();
+        panic!("cold read did not return the original payload: {result:?}");
+    }
+    let reserved = owner.allocator.lock().usage_bytes().0 > used_before;
+    let published =
+        inner.compare_and_swap_object_route(&cold.key, Some(cold.version), Some(&recovered));
+    blocking.release_blocked_cas();
+    read.join().unwrap();
+    reader.wait_for_restore_promotions();
+    owner.wait_for_restore_promotions();
+    assert!(
+        reserved,
+        "promotion must reserve memory before its first CAS"
+    );
+    assert!(published.unwrap().applied);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let current = inner.get_object_route(&cold.key).unwrap().unwrap();
+        assert_eq!(
+            current, recovered,
+            "promotion retry must retain the recovered route"
+        );
+        if owner.allocator.lock().usage_bytes().0 == used_before {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "unpublished promotion reservation must be released"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(reader.query_route(key).unwrap().unwrap(), recovered);
+    assert_eq!(reader.get(key).unwrap(), payload);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn cold_restore_single_cas_conflict_preserves_recovered_hot_replica() {
+    assert_cold_restore_cas_conflict_preserves_recovered_hot_replica(false, false);
+}
+
+#[test]
+fn cold_restore_batch_cas_conflict_preserves_recovered_hot_replica() {
+    assert_cold_restore_cas_conflict_preserves_recovered_hot_replica(true, false);
+}
+
+#[test]
+fn mixed_route_cold_restore_single_cas_conflict_preserves_recovered_hot_replica() {
+    assert_cold_restore_cas_conflict_preserves_recovered_hot_replica(false, true);
+}
+
+#[test]
+fn mixed_route_cold_restore_batch_cas_conflict_preserves_recovered_hot_replica() {
+    assert_cold_restore_cas_conflict_preserves_recovered_hot_replica(true, true);
 }
 
 #[test]

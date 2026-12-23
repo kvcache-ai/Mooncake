@@ -55,6 +55,10 @@ Real-mode `batch_put_from(...)` keeps the caller's batch together by default so 
 can coalesce placement, remote transfer, route publication, and replica tracking. Operators that
 prefer Python-side sharding for a specific workload can set
 `MC_STORE_RS_PY_BATCH_PUT_FROM_FANOUT` to an explicit positive fanout width.
+The client filters repeated keys before splitting the batch. Each shard
+protects all original keys during allocation and tenant quota eviction.
+If one shard fails, the other shards keep their individual results.
+
 Real-mode callers use `register_buffer(ptr, size)` for registered source buffers,
 matching the upstream Mooncake Python API. CUDA buffers are transferred as
 registered sources and are not read by the CPU; writes therefore require remote
@@ -329,22 +333,12 @@ store.register_buffer(ptr, 4096)
 
 `setup_dummy(...)` only needs `client_server_address` for the remote endpoint. It does not consume `transport_rpc_port`, because the standalone server owns the real store runtime and data-plane endpoint on behalf of the dummy client. Use `keyspace` to align with the intended metadata namespace and `worker_scope` when you need an explicit compat worker boundary for dummy-side cache and shm isolation. When callers omit `keyspace`, the Python wrapper now also falls back to `MC_STORE_RS_KEYSPACE` before deriving the dummy worker scope, so upstream SGLang dummy mode can share the same scoped side-channel namespace as a `mooncake-store-rs-client --keyspace ... --client-server-address ...` gateway. A standalone daemon that binds `client_server_address` on a wildcard host also publishes side-channel aliases for its advertised host address, `127.0.0.1`, `::1`, and `localhost`, so dummy buffer clients do not need the daemon to bind the exact same host string they dial.
 
-## Host Allocator and Hugepages
+## Host Allocator and Huge Pages
 
 `MooncakeHostMemAllocator` is the Python-side allocator for stable registered buffers.
 
-Default behavior:
-
-- when the native extension is available, it allocates shm regions with `memfd` and shared `mmap`
-- when the native extension is not available, it falls back to Python `mmap`
-- the pure-Python fallback does not support hugepages
-
-Hugepage options:
-
-- `use_hugepage=True`
-- `hugepage_size="2MB"` or `hugepage_size="1GB"`
-
-Example:
+By default it allocates an ordinary shared `memfd` mapping. To use reserved
+HugeTLB pages, select `2MB`, `512MB`, or `1GB` and provision a host pool of that size.
 
 ```python
 from mooncake.store import MooncakeHostMemAllocator
@@ -354,19 +348,17 @@ ptr = allocator.alloc(2 * 1024 * 1024)
 allocator.free(ptr)
 ```
 
-The same hugepage knobs are also accepted by `MooncakeDistributedStore.setup(...)` and the config-dict path. They control the store client's local storage and scratch allocator.
+`MooncakeDistributedStore.setup(...)` and the config dictionary accept the
+same HugeTLB options for local storage and scratch memory. Their environment
+variables are `MC_STORE_USE_HUGEPAGE` and `MC_STORE_HUGEPAGE_SIZE`.
 
-Supported hugepage sizes:
-
-- `2MB`
-- `1GB`
-
-Related environment variables:
-
-- `MC_STORE_USE_HUGEPAGE`
-- `MC_STORE_HUGEPAGE_SIZE`
-
-If hugepage mode is requested, the host kernel must already have compatible hugepages reserved.
+To request transparent huge pages (THP), pass `madv_hugepage=True` to
+`MooncakeHostMemAllocator` or `MooncakeDistributedStore.setup(...)`, or set
+the same key in the setup config dictionary. An explicit `True` or `False`
+overrides `MC_STORE_MADV_HUGEPAGE`. HugeTLB takes precedence when enabled.
+In THP mode the native allocator applies `MADV_HUGEPAGE` to the
+ordinary mapping. The kernel decides whether to promote it. A dummy client
+passes this choice to its server when it registers the shared buffer.
 
 ## BufferPool
 
@@ -464,6 +456,21 @@ Important notes:
 
 ### Basic I/O
 
+Public puts create a new object. Putting an existing scoped key reports a failed
+write and preserves the original payload. After a successful remove, a new put
+can create that key again.
+
+`batch_put` returns one integer status per input key in the original order.
+The first occurrence of a new scoped key can succeed. Later duplicates receive
+a negative status, and unrelated keys can still succeed.
+In dummy mode, an individual put RPC failure gives that item a negative
+status. The client continues with the remaining distinct keys.
+
+For raw multi-buffer writes, keep the source
+buffers valid and unchanged until the call returns. These calls wait for the
+client to finish using the borrowed buffers, even if that takes longer than
+the dispatcher request timeout.
+
 - `put`, `get`, `remove`
 - `batch_put`, `batch_get`, `batch_remove`
 - `query_route`, `is_exist`, `get_size`
@@ -486,8 +493,9 @@ The Python compatibility API treats KV cache data-plane failures as best-effort 
 - `get(...)` and `batch_get(...)` return empty byte payloads on soft failures
 - `get_into(...)`, `batch_get_into(...)`, and `batch_get_into_multi_buffers(...)` return copied lengths and use `-1` for soft misses
 - `put(...)`, `put_from(...)`, `batch_put_from(...)`, and related buffer write APIs return `-1` or per-item negative statuses on true write failures
-- `batch_put_from(...)` reports per-key best-effort statuses; route-CAS conflicts are success, preserving insert-if-absent cache semantics under concurrent writers, and use one exact bounded recheck only when the CAS response omits the already-published active route
-- `batch_is_exist(...)` returns `1` for hit, `0` for miss, and negative status codes for soft backend failures
+- `batch_put_from(...)` reports a status for each key. An existing object or a lost concurrent create race returns a conflict for that key. Other keys can still succeed.
+- `batch_put_from_multi_buffers(...)` returns a list of statuses in input order for both byte buffers and raw descriptors. Callers that previously checked a single integer for byte buffers must check each status. For example, two new keys around an existing key return `[0, -1, 0]` when both creates succeed. The existing value stays unchanged.
+- `is_exist(...)` and `batch_is_exist(...)` return `1` for hit, `0` for miss, and negative status codes for soft backend failures
 - soft-fail downgrade covers transient native exceptions, including metadata and transport errors, at the Python compatibility boundary
 
 ### Lifecycle and Capacity

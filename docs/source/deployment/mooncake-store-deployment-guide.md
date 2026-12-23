@@ -151,9 +151,9 @@ mooncake_master \
   --rpc_address=10.0.0.1
 ```
 
-Each instance must specify its own reachable `--rpc_address`. `--etcd_endpoints` is still accepted as a backward-compatible alias for the etcd HA backend connection string when `--ha_backend_connstring` is empty. The etcd cluster used for HA can be shared with or separate from the Transfer Engine's metadata etcd.
+Each instance must specify its own reachable `--rpc_address`. `--etcd_endpoints` is still accepted as a backward-compatible alias for the etcd HA backend connection string when `--ha_backend_connstring` is empty. The Master connection string accepts a plain endpoint list; a leading `etcd://` is also tolerated and removed. The etcd cluster used for HA can be shared with or separate from the Transfer Engine's metadata etcd.
 
-**Client addressing:** to reach an HA cluster, clients must use the `etcd://` master-address form (so they can discover the current leader) instead of a single `IP:Port` — set `master_server_addr` (Method A) / `MOONCAKE_MASTER` (Method B) / `--master_server_address` (Method C) to `etcd://10.0.0.1:2379;10.0.0.2:2379;...`.
+**Client addressing:** to reach an HA cluster, clients must use the explicit `etcd://` master-address form so they can discover the current leader. Set `master_server_addr` (Method A) / `MOONCAKE_MASTER` (Method B) / `--master_server_address` (Method C) to `etcd://10.0.0.1:2379;10.0.0.2:2379;...`. Bare `host:port` remains a direct Master address, and a scheme-less endpoint list is rejected. This is distinct from the Master-side connection string described above.
 
 Set `MC_STORE_CLUSTER_ID` in every client process, including storage-owning clients, to match the masters' `--cluster_id`. This variable selects the HA leader-discovery namespace as well as labeling client metrics. Unset or empty values use `mooncake_cluster` for discovery. A mismatch can leave clients without a leader or direct them to another cluster on the same etcd service. For the master example above, Method B clients use:
 
@@ -187,7 +187,9 @@ For Transfer Engine `metadata_server`, use bare `host:port` endpoints or the
 `etcd://host:port` backend selector with these variables. A top-level `https://`
 metadata URL selects Mooncake's HTTP metadata service instead of etcd. Store
 leader discovery also keeps its `etcd://` backend selector, for example
-`etcd://10.0.0.1:2379;10.0.0.2:2379` for `master_server_addr`.
+`etcd://10.0.0.1:2379;10.0.0.2:2379` for `master_server_addr`. With TLS
+endpoint URLs, keep the selector and endpoint scheme, for example
+`etcd://https://10.0.0.1:2379;https://10.0.0.2:2379`.
 
 For example, start an HA master against an etcd cluster requiring mutual TLS:
 
@@ -783,7 +785,6 @@ KV Cache Sharing and Isolation<kv-cache-sharing-and-isolation>
 SSD Storage<ssd/index>
 Object Storage Offload<object-storage-offload>
 HF3FS USRBIO Adapter (Experimental)<../getting_started/plugin-usage/3FS-USRBIO-Plugin>
-../getting_started/observability
 :::
 
 ---
@@ -1495,6 +1496,7 @@ mooncake_client \
 |------|---------|-------------|
 | `--host` | `0.0.0.0` | Client service bind host. Accepts `ip:port` to specify the data plane port for TransferEngine |
 | `--port` | `50052` | Client RPC listen port (dummy↔real client control plane) |
+| `--ipc_socket_path` | empty | Unix socket that dummy clients use to pass shared-memory fds. A value starting with `/` is a filesystem socket, needed when dummy clients run in another pod (share the parent directory, e.g. via `hostPath`); any other value is a Linux abstract socket. Empty falls back to `$MOONCAKE_IPC_SOCKET_PATH`, then `@mooncake_client_<port>.sock`. Dummy clients must use the same value. A filesystem socket is created with mode `0660`, so dummy clients must run with the real client's uid or in the socket's group: use the same `runAsUser`, or the same `runAsGroup`, in both Pods (`fsGroup` alone is not applied to `hostPath` volumes). The parent directory must not be writable by other users (e.g. `0750`, or `0770` owned by the shared group), since anyone who can write it can replace the socket or its `<path>.lock` file. The lock file ensures only one real client owns the path |
 | `--global_segment_size` | `4 GB` | Global segment size contributed by the client |
 | `--master_server_address` | `127.0.0.1:50051` | Master service address |
 | `--metadata_server` | `http://127.0.0.1:8080/metadata` | Transfer Engine metadata service |

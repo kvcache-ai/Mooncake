@@ -24,6 +24,7 @@
 #include <iomanip>
 #include <glog/logging.h>
 #include <vector>
+#include <functional>
 #include <algorithm>
 #include <numeric>
 #include <stdexcept>
@@ -59,10 +60,23 @@
 
 namespace mooncake {
 namespace tent {
+// Selection logic behind XferBenchConfig::resolveDramNumaNodes(), with the
+// libnuma queries passed in so tests can model sparse or memory-less nodes.
+// `usable(n)` reports whether node n is allowed for this process and has
+// memory.
+bool selectDramNumaNodes(int local_numa_id, bool numa_ok, int max_node,
+                         const std::function<bool(int)>& usable,
+                         std::vector<int>& nodes, std::string& error);
+
 struct XferBenchConfig {
     static void loadFromFlags();
     static bool validateLocalNuma(std::string& error);
-    static bool resolveDramNumaRange(int& start_idx, int& num_buffers,
+    // NUMA nodes to place DRAM buffers on, in ascending order. With
+    // --local_numa_id=-1: every node this process may allocate from that has
+    // memory (Grace exposes memory-less GPU nodes, and node IDs can be
+    // sparse), or node 0 when libnuma is unavailable. Otherwise exactly
+    // --local_numa_id. Returns false and sets `error` when nothing qualifies.
+    static bool resolveDramNumaNodes(std::vector<int>& nodes,
                                      std::string& error);
 
     static std::string seg_name;
@@ -81,12 +95,14 @@ struct XferBenchConfig {
     static size_t max_batch_size;
     static int duration;
     static int warmup_ms;
+    static bool cold_path;
     static int max_num_threads;
     static int start_num_threads;
     static size_t target_offset;
     static size_t target_range_size;
     static std::string target_access;
     static size_t target_window_size;
+    static std::string addr_layout;
     static std::string qos_classes;
     static std::string qos_classes_json;
     static std::string workload_classes_json;
@@ -215,6 +231,12 @@ class XferBenchTimer {
 
     uint64_t start_ts_;
 };
+
+void recordColdPhase(const std::string& name, double us);
+void recordColdPhaseNs(const std::string& name, uint64_t ns);
+void recordColdCount(const std::string& name, uint64_t count);
+void clearColdPhases();
+std::string coldPhaseLine(const std::string& role);
 
 void printStatsHeader();
 

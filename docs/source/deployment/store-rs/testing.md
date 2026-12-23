@@ -416,7 +416,8 @@ The current end-to-end binary covers:
 - single and batch put/get
 - registered-buffer and multi-buffer paths
 - request-level replication policy
-- overwrite reclaim and delete reclaim
+- duplicate-put conflict with the original payload and route preserved
+- reuse of reclaimed segment space by distinct new keys
 - routed writes and multi-replica publication
 - multi-tenant access
 - dynamic expansion, true client shrink, and hot-upgrade handoff
@@ -505,7 +506,7 @@ Some `src/` modules carry `#[cfg(test)] mod tests` directly:
 | `mooncake-store-client/src/route_directory.rs` | 14 | Embedded-WRH route selection |
 | `mooncake-store-client/src/transport.rs` | 12 | Transfer request assembly and registration chunk boundaries |
 | `mooncake-store-client/src/observability/mod.rs` | 12 | Metrics rendering, prometheus / stats JSON snapshots |
-| `mooncake-store-client/src/control_plane/tests.rs` | 10 | Control-plane RPC dispatch and stream-session reuse |
+| `mooncake-store-peer-rpc/src/tests.rs` | 10 | Control-plane RPC dispatch and stream-session reuse |
 | `mooncake-store-client/src/placement.rs` | 4 | Placement planner deterministic ranking |
 | `mooncake-store-client/src/client/runtime_io.rs` | 3 | Local I/O helpers |
 | `mooncake-store-client/src/client/membership_sync.rs` | 1 | Background cache refresh |
@@ -683,7 +684,7 @@ It validates:
 - `crates/mooncake-store-client/src/client/tests/route_migration_tests.rs`
   covers explicit `copy` / `move` route transitions, CAS conflict handling,
   worker-failure recovery, and the main control-plane request / reply contracts.
-- `crates/mooncake-store-client/src/control_plane/tests.rs`
+- `crates/mooncake-store-peer-rpc/src/tests.rs`
   covers migration RPC validation and client-side decoding failures.
 - `crates/mooncake-store-rs-admin/src/admin/*.rs`
   keeps admin HTTP / queue / CLI behaviour under in-process tests.

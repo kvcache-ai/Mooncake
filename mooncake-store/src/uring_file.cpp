@@ -898,7 +898,7 @@ UringFile::UringFile(const std::string& filename, int fd,
                      << filename;
     }
     if (use_direct_io_) {
-        LOG(INFO) << "[UringFile] O_DIRECT mode enabled for " << filename;
+        VLOG(1) << "[UringFile] O_DIRECT mode enabled for " << filename;
     }
 }
 
@@ -1169,7 +1169,9 @@ tl::expected<size_t, ErrorCode> UringFile::vector_write(const iovec* iov,
     // Writing nothing is a no-op success.
     if (total == 0) return 0;
 
-    auto start = std::chrono::steady_clock::now();
+    const bool trace_timing = VLOG_IS_ON(1);
+    const auto start = trace_timing ? std::chrono::steady_clock::now()
+                                    : std::chrono::steady_clock::time_point{};
     tl::expected<size_t, ErrorCode> res;
 
     if (!use_direct_io_ ||
@@ -1217,12 +1219,15 @@ tl::expected<size_t, ErrorCode> UringFile::vector_write(const iovec* iov,
     }
     if (!res) record_ring_errno();
 
-    auto us = std::chrono::duration_cast<std::chrono::microseconds>(
-                  std::chrono::steady_clock::now() - start)
-                  .count();
-    if (us > 1000)
-        LOG(INFO) << "[UringFile::vector_write] fd=" << fd_
-                  << " iovcnt=" << iovcnt << " time=" << us << "us";
+    if (trace_timing) {
+        auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                      std::chrono::steady_clock::now() - start)
+                      .count();
+        if (us > 1000) {
+            VLOG(1) << "[UringFile::vector_write] fd=" << fd_
+                    << " iovcnt=" << iovcnt << " time=" << us << "us";
+        }
+    }
     return res;
 }
 
@@ -1237,7 +1242,9 @@ tl::expected<size_t, ErrorCode> UringFile::vector_read(const iovec* iov,
     // Reading nothing is a no-op success.
     if (expected_bytes == 0) return 0;
 
-    auto start = std::chrono::steady_clock::now();
+    const bool trace_timing = VLOG_IS_ON(1);
+    const auto start = trace_timing ? std::chrono::steady_clock::now()
+                                    : std::chrono::steady_clock::time_point{};
     tl::expected<size_t, ErrorCode> res;
 
     if (!use_direct_io_ ||
@@ -1264,18 +1271,20 @@ tl::expected<size_t, ErrorCode> UringFile::vector_read(const iovec* iov,
         }
     }
 
-    auto us = std::chrono::duration_cast<std::chrono::microseconds>(
-                  std::chrono::steady_clock::now() - start)
-                  .count();
-    if (us > 1000 || expected_bytes > 1024 * 1024) {
-        double mbps = (us > 0)
-                          ? (static_cast<double>(expected_bytes) / 1048576.0) /
-                                (static_cast<double>(us) / 1e6)
-                          : 0;
-        LOG(INFO) << "[UringFile::vector_read] fd=" << fd_
-                  << " iovcnt=" << iovcnt << " bytes=" << expected_bytes
-                  << " time=" << us << "us (" << (us / 1000.0) << "ms)"
-                  << " throughput=" << mbps << "MB/s";
+    if (trace_timing) {
+        auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                      std::chrono::steady_clock::now() - start)
+                      .count();
+        if (us > 1000 || expected_bytes > 1024 * 1024) {
+            double mbps =
+                (us > 0) ? (static_cast<double>(expected_bytes) / 1048576.0) /
+                               (static_cast<double>(us) / 1e6)
+                         : 0;
+            VLOG(1) << "[UringFile::vector_read] fd=" << fd_
+                    << " iovcnt=" << iovcnt << " bytes=" << expected_bytes
+                    << " time=" << us << "us (" << (us / 1000.0) << "ms)"
+                    << " throughput=" << mbps << "MB/s";
+        }
     }
 
     if (!res) {

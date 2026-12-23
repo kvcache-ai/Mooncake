@@ -177,6 +177,35 @@ TEST(PrintStatsTest, NonEmptyRunKeepsFormula) {
     EXPECT_NE(out.find("20.0"), std::string::npos) << out;
 }
 
+class ColdPhaseTest : public ::testing::Test {
+   protected:
+    void SetUp() override {
+        clearColdPhases();
+        XferBenchConfig::cold_path = true;
+    }
+    void TearDown() override {
+        XferBenchConfig::cold_path = false;
+        clearColdPhases();
+    }
+};
+
+TEST_F(ColdPhaseTest, FormatsPhasesInRecordedOrder) {
+    EXPECT_EQ(coldPhaseLine("target"), "[cold] role=target");
+    recordColdPhase("register_us", 1234.56);
+    recordColdPhaseNs("open_segment_us", 7000);
+    recordColdCount("steady_batches", 42);
+    EXPECT_EQ(coldPhaseLine("initiator"),
+              "[cold] role=initiator register_us=1234.6 open_segment_us=7.0 "
+              "steady_batches=42");
+}
+
+TEST_F(ColdPhaseTest, RecordsNothingWithoutColdPath) {
+    XferBenchConfig::cold_path = false;
+    recordColdPhase("register_us", 1.0);
+    recordColdCount("steady_batches", 1);
+    EXPECT_EQ(coldPhaseLine("initiator"), "[cold] role=initiator");
+}
+
 }  // namespace
 }  // namespace tent
 }  // namespace mooncake

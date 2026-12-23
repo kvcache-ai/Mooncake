@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <map>
 #include <memory>
 #include <string>
 #include <thread>
@@ -776,6 +777,89 @@ TEST_F(SubmitTransferTaskTest, WriteAcrossPeerMrsSelectsEachSliceByItsGpu) {
               lkeyForDevice(global_device_id_));
     EXPECT_EQ(tasks[0].slice_list[1]->rdma.source_lkey,
               lkeyForDevice(local_device_id_));
+}
+
+// With round-robin, the default, every equally ranked HCA carries the same
+// number of slices on both sides, however many flushes a submission takes.
+TEST_F(SubmitTransferTaskTest, RoundRobinSpreadsSlicesEvenlyOnBothSides) {
+    struct RestoreConfig {
+        size_t max_wr = globalConfig().max_wr;
+        size_t num_qp = globalConfig().num_qp_per_ep;
+        ~RestoreConfig() {
+            globalConfig().max_wr = max_wr;
+            globalConfig().num_qp_per_ep = num_qp;
+        }
+    } restore_config;
+    globalConfig().max_wr = 2;
+    globalConfig().num_qp_per_ep = 2;  // A flush every 4 slices.
+    constexpr size_t kMaxSlices = 10;
+
+    const auto original = metadata_->getSegmentDescByID(LOCAL_SEGMENT_ID);
+    auto local = std::make_shared<SegmentDesc>(*original);
+    ASSERT_EQ(local->topology.parse(
+                  R"({"cpu:0": [["mlx5_local", "mlx5_global"], []]})"),
+              0);
+    ASSERT_EQ(local->topology.getHcaList(), original->topology.getHcaList());
+    local->buffers[0].length = kMaxSlices * block_size_;
+    local->rebuildBufferRangeIndex();
+
+    constexpr SegmentID kPeerId = 4242;
+    constexpr uint64_t kPeerAddr = 0x4000000;
+    auto peer = std::make_shared<SegmentDesc>(*local);
+    peer->name = "peer:1";
+    for (const auto &hca : peer->topology.getHcaList()) {
+        peer->devices.emplace_back();
+        peer->devices.back().name = hca;
+    }
+    peer->buffers[0].addr = kPeerAddr;
+    peer->rebuildBufferRangeIndex();
+    metadata_->addLocalSegment(LOCAL_SEGMENT_ID, local->name, std::move(local));
+    metadata_->addLocalSegment(kPeerId, peer->name, std::move(peer));
+
+    std::vector<std::shared_ptr<WorkerPool>> pools;
+    for (auto &context : transport_->getContextList()) {
+        RdmaContextTestPeer::setTransferWorkerCount(*context, 1);
+        RdmaContextTestPeer::bindEndpointStore(
+            *context, std::make_shared<SIEVEEndpointStore>(8));
+        auto pool = std::make_shared<WorkerPool>(*context);
+        WorkerPoolTestPeer::stopWorkers(*pool);
+        RdmaContextTestPeer::bindWorkerPool(*context, pool);
+        pools.push_back(pool);
+    }
+
+    for (size_t flushes : {1, 2, 3}) {
+        SCOPED_TRACE(::testing::Message() << flushes << " flushes");
+        const size_t slices = 4 * flushes - 2;  // The last flush is smaller.
+        std::map<uint32_t, size_t> local_slices, peer_slices;
+        for (int submission = 0; submission < 4; ++submission) {
+            Transport::TransferRequest request;
+            request.opcode = Transport::TransferRequest::WRITE;
+            request.source = reinterpret_cast<void *>(kBufferAddr);
+            request.length = slices * block_size_;
+            request.target_id = kPeerId;
+            request.target_offset = kPeerAddr;
+            const auto batch_id = transport_->allocateBatchID(1);
+            ASSERT_EQ(transport_->submitTransfer(batch_id, {request}),
+                      Status::OK());
+            for (auto &pool : pools) {
+                for (auto *slice :
+                     WorkerPoolTestPeer::takeQueuedSlices(*pool)) {
+                    ++local_slices[slice->rdma.source_lkey];
+                    ++peer_slices[slice->rdma.dest_rkey];
+                    slice->markSuccess();
+                }
+            }
+            Transport::TransferStatus status;
+            EXPECT_EQ(transport_->getTransferStatus(batch_id, 0, status),
+                      Status::OK());
+            EXPECT_EQ(status.s, Transport::COMPLETED);
+            EXPECT_EQ(transport_->freeBatchID(batch_id), Status::OK());
+        }
+        const std::map<uint32_t, size_t> even{{lkeyForDevice(0), 2 * slices},
+                                              {lkeyForDevice(1), 2 * slices}};
+        EXPECT_EQ(local_slices, even);
+        EXPECT_EQ(peer_slices, even);
+    }
 }
 
 TEST(RdmaSlicePoolTest, GrowsFifoBeyondInitialCapacity) {
