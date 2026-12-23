@@ -80,8 +80,8 @@ fn routed_batch_statuses_preserve_mixed_publish_results_without_replay() {
                 let existing = (index < 3) != fresh_first;
                 if existing {
                     assert!(
-                        status.is_ok(),
-                        "existing routes should remain accepted: {statuses:?}"
+                        matches!(status, Err(StoreError::Conflict(_))),
+                        "existing routes should report create-only conflicts: {statuses:?}"
                     );
                 } else {
                     assert!(status.is_ok(), "{statuses:?}");
@@ -115,10 +115,271 @@ fn routed_batch_statuses_preserve_mixed_publish_results_without_replay() {
         .expect("batch source should unregister");
 }
 
+#[test]
+fn routed_duplicate_cannot_evict_its_only_replica() {
+    for remote in [false, true] {
+        let (storage, writer) = pressure_clients(12);
+        let client = if remote { &writer } else { &storage };
+        let initial = client.put("existing", b"original").unwrap();
+        wait_for_storage_clock_route(&storage, &initial, false);
+
+        // Either payload fits alone. The duplicate would have to evict its
+        // own route to fit a second allocation before the create CAS.
+        let items = [PutRequest::new("existing", b"replaced")];
+        let result = client.batch_put(&items);
+        assert!(matches!(result, Err(StoreError::Conflict(_))), "{result:?}");
+        let statuses = registered_batch_statuses(client, &items);
+        assert!(
+            matches!(statuses[0], Err(StoreError::Conflict(_))),
+            "{statuses:?}"
+        );
+        assert_eq!(client.query_route("existing").unwrap(), Some(initial));
+        assert_eq!(client.get("existing").unwrap(), b"original");
+    }
+}
+
+#[test]
+fn split_batch_keeps_sibling_keys_protected_during_eviction() {
+    let (storage, writer) = pressure_clients(12);
+    let initial = writer.put("existing", b"original").unwrap();
+    wait_for_storage_clock_route(&storage, &initial, false);
+
+    // Neither write can reserve space. The fresh key must not evict its
+    // sibling when the client retries the two items separately.
+    let statuses = writer.batch_put_statuses(&[
+        PutRequest::new("fresh", b"new-data"),
+        PutRequest::new("existing", b"replaced"),
+    ]);
+    assert!(statuses[0].is_err(), "{statuses:?}");
+    assert!(
+        matches!(statuses[1], Err(StoreError::Conflict(_))),
+        "{statuses:?}"
+    );
+    assert_eq!(writer.query_route("existing").unwrap(), Some(initial));
+    assert_eq!(writer.get("existing").unwrap(), b"original");
+    assert!(!writer.is_exist("fresh").unwrap());
+}
+
+#[test]
+fn mixed_batch_evicts_only_unrelated_keys_on_a_specific_segment() {
+    let (storage, writer) = pressure_clients(24);
+    let initial = writer.put("existing", b"original").unwrap();
+    wait_for_storage_clock_route(&storage, &initial, false);
+    for key in ["victim-a", "victim-b"] {
+        let route = writer.put(key, b"evict-me").unwrap();
+        wait_for_storage_clock_route(&storage, &route, false);
+    }
+    let policy =
+        ReplicationPolicy::new().preferred_segment(initial.replicas[0].segment_name.0.clone());
+    let statuses = registered_batch_statuses(
+        &writer,
+        &[
+            PutRequest::new("fresh", b"new-data").replication(policy.clone()),
+            PutRequest::new("existing", b"replaced").replication(policy),
+        ],
+    );
+    assert!(statuses[0].is_ok(), "{statuses:?}");
+    assert!(
+        matches!(statuses[1], Err(StoreError::Conflict(_))),
+        "{statuses:?}"
+    );
+    assert_eq!(writer.query_route("existing").unwrap(), Some(initial));
+    assert_eq!(writer.get("existing").unwrap(), b"original");
+    assert_eq!(writer.get("fresh").unwrap(), b"new-data");
+}
+
+fn pressure_clients(capacity: usize) -> (StoreClient, StoreClient) {
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let transport = Arc::new(TestTransport::new("pressure-storage-segment"));
+    let peer = Arc::new(transport.peer("pressure-writer-segment"));
+    let planner = PlacementPlanner::new(metadata.clone()).require_label("storage", "true");
+    let build = |name: &str, transport: Arc<TestTransport>, bytes| {
+        let client = StoreClientBuilder::new(metadata.clone(), name)
+            .state(ClientLifecycleState::Active)
+            .label("storage", if bytes == 0 { "false" } else { "true" })
+            .live_client_sync_interval(fast_live_client_sync_interval())
+            .local_memory(storage_config_with_bytes(bytes))
+            .transport(transport)
+            .routed_writes(planner.clone(), 1)
+            .build(test_future_expiry_ms())
+            .unwrap();
+        client.register_local_memory().unwrap();
+        client
+    };
+    let storage = build("pressure-storage", transport, capacity);
+    let writer = build("pressure-writer", peer, 0);
+    wait_for_membership_convergence(&[&storage, &writer]);
+    (storage, writer)
+}
+
+#[test]
+fn routed_batch_statuses_quota_prefilters_existing_items_without_splitting() {
+    let inner = Arc::new(InMemoryMetadataBackend::new());
+    let scope = TenantPolicyScope::new("default", None::<String>, None::<String>);
+    inner
+        .put_tenant_policy(
+            &TenantPolicy {
+                scope,
+                spec: TenantPolicySpec {
+                    quota: Some(TenantQuotaPolicy {
+                        max_bytes: Some(1 << 20),
+                        max_objects: Some(1024),
+                    }),
+                    ..TenantPolicySpec::default()
+                },
+                version: 1,
+                updated_at_ms: 10,
+                updated_by: "test".to_string(),
+            },
+            None,
+        )
+        .expect("quota policy should store");
+    let (_storage, mut writer, transport) = routed_status_writer(inner, "quota-prefilter");
+    writer
+        .put("existing", b"old")
+        .expect("initial put should succeed");
+    let directory = Arc::new(CountingRouteDirectory::new(writer.route_directory.clone()));
+    writer.route_directory = directory.clone();
+
+    let reads_before = directory.full_reads() + directory.bounded_reads();
+    let transfers_before = transport.submitted_batch_bytes().len();
+    let statuses = registered_batch_statuses(
+        &writer,
+        &[
+            PutRequest::new("existing", b"replacement"),
+            PutRequest::new("new-a", b"alpha"),
+            PutRequest::new("new-b", b"bravo"),
+        ],
+    );
+
+    assert!(matches!(statuses[0], Err(StoreError::Conflict(_))));
+    assert!(statuses[1].is_ok(), "{statuses:?}");
+    assert!(statuses[2].is_ok(), "{statuses:?}");
+    assert_eq!(
+        directory.full_reads() + directory.bounded_reads() - reads_before,
+        1,
+        "quota batch should preload routes once"
+    );
+    assert_eq!(directory.batch_cas_calls(), 1);
+    assert_eq!(directory.max_cas_batch_size(), 2);
+    assert_eq!(
+        &transport.submitted_batch_bytes()[transfers_before..],
+        &[10]
+    );
+    assert_eq!(
+        writer.get("existing").expect("existing value should read"),
+        b"old"
+    );
+    assert_eq!(writer.get("new-a").expect("new-a should read"), b"alpha");
+    assert_eq!(writer.get("new-b").expect("new-b should read"), b"bravo");
+
+    let aggregate = writer.batch_put(&[
+        PutRequest::new("aggregate-new", b"new"),
+        PutRequest::new("existing", b"replacement"),
+    ]);
+    assert!(matches!(aggregate, Err(StoreError::Conflict(_))));
+    assert!(!writer.is_exist("aggregate-new").unwrap());
+}
+
+#[test]
+fn serial_and_multi_buffer_batches_keep_existing_and_new_siblings_under_pressure() {
+    for multi in [false, true] {
+        let metadata = Arc::new(InMemoryMetadataBackend::new());
+        let client = StoreClientBuilder::new(metadata, "serial-pressure")
+            .state(ClientLifecycleState::Active)
+            .label("storage", "true")
+            .transport(Arc::new(TestTransport::new("serial-pressure-seg")))
+            .local_memory(storage_config_with_bytes(12))
+            .build(test_future_expiry_ms())
+            .unwrap();
+        client.register_local_memory().unwrap();
+        let initial = client.put("existing", b"original").unwrap();
+        wait_for_storage_clock_route(&client, &initial, false);
+        let write = |first: &str, second: &str| {
+            if multi {
+                let parts = [b"orig".as_slice(), b"inal".as_slice()];
+                client.batch_put_from_multi_buffers_statuses(&[
+                    crate::MultiBufferPutRequest::new(first, &parts),
+                    crate::MultiBufferPutRequest::new(second, &parts),
+                ])
+            } else {
+                client.batch_put_statuses(&[
+                    PutRequest::new(first, b"original"),
+                    PutRequest::new(second, b"original"),
+                ])
+            }
+        };
+        let results = write("fresh", "existing");
+        assert!(results[0].is_err(), "{results:?}");
+        assert!(
+            matches!(results[1], Err(StoreError::Conflict(_))),
+            "{results:?}"
+        );
+        assert_eq!(client.query_route("existing").unwrap(), Some(initial));
+        client.remove("existing", true).unwrap();
+        let results = write("first", "second");
+        assert!(results[0].is_ok() && results[1].is_err(), "{results:?}");
+        assert_eq!(client.get("first").unwrap(), b"original");
+        assert!(!client.is_exist("second").unwrap());
+    }
+}
+
+#[test]
+fn batch_statuses_quota_protects_all_batch_keys_during_tenant_eviction() {
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    metadata
+        .put_tenant_policy(
+            &TenantPolicy {
+                scope: TenantPolicyScope::new("default", None::<String>, None::<String>),
+                spec: TenantPolicySpec {
+                    quota: Some(TenantQuotaPolicy {
+                        max_bytes: Some(8),
+                        max_objects: Some(2),
+                    }),
+                    ..TenantPolicySpec::default()
+                },
+                version: 1,
+                updated_at_ms: 10,
+                updated_by: "test".to_string(),
+            },
+            None,
+        )
+        .expect("quota policy should store");
+    let (_storage, writer, _) = routed_status_writer(metadata, "quota-protected-eviction");
+    writer
+        .put("existing", b"old!")
+        .expect("existing value should fit quota");
+    writer
+        .put("unrelated", b"keep")
+        .expect("unrelated value should fit quota");
+
+    let statuses = writer.batch_put_statuses(&[
+        PutRequest::new("fresh", b"new!"),
+        PutRequest::new("existing", b"old!"),
+    ]);
+    assert!(statuses[0].is_ok(), "{statuses:?}");
+    assert!(
+        matches!(statuses[1], Err(StoreError::Conflict(_))),
+        "{statuses:?}"
+    );
+    assert_eq!(
+        writer.get("existing").expect("existing should remain"),
+        b"old!"
+    );
+    assert_eq!(
+        writer.get("fresh").expect("fresh should be written"),
+        b"new!"
+    );
+    assert!(!writer
+        .is_exist("unrelated")
+        .expect("unrelated lookup should succeed"));
+}
+
 struct BatchReplyFaultRouteDirectory {
     inner: Arc<dyn RouteDirectory>,
     key: ObjectKey,
     version_retry: bool,
+    reply_error: fn(String) -> StoreError,
     calls: AtomicUsize,
 }
 
@@ -138,8 +399,14 @@ impl RouteDirectory for BatchReplyFaultRouteDirectory {
         expected: Option<RouteVersion>,
         next: Option<&ObjectRoute>,
     ) -> mooncake_store_core::Result<mooncake_store_core::CasResult> {
-        self.inner
-            .compare_and_swap_object_route(observer, key, expected, next)
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let result = self
+            .inner
+            .compare_and_swap_object_route(observer, key, expected, next)?;
+        if result.applied && *key == self.key {
+            return Err((self.reply_error)("injected single reply loss".to_string()));
+        }
+        Ok(result)
     }
 
     fn compare_and_swap_object_routes(
@@ -152,7 +419,7 @@ impl RouteDirectory for BatchReplyFaultRouteDirectory {
         if self.version_retry && call > 0 {
             self.inner
                 .compare_and_swap_object_routes(observer, requests)?;
-            return Err(StoreError::Transport(
+            return Err((self.reply_error)(
                 "injected version retry reply loss".to_string(),
             ));
         }
@@ -175,9 +442,7 @@ impl RouteDirectory for BatchReplyFaultRouteDirectory {
                     );
                     if request.key == self.key {
                         result?;
-                        Err(StoreError::Transport(
-                            "injected item reply loss".to_string(),
-                        ))
+                        Err((self.reply_error)("injected item reply loss".to_string()))
                     } else {
                         result
                     }
@@ -188,6 +453,78 @@ impl RouteDirectory for BatchReplyFaultRouteDirectory {
 
     fn metadata(&self) -> &dyn MetadataBackend {
         self.inner.metadata()
+    }
+}
+
+#[test]
+fn route_cas_unknown_retains_put_allocation_and_quota() {
+    for (mode, batch, version_retry) in [
+        (RouteControlMode::MetadataOnly, false, false),
+        (RouteControlMode::MetadataOnly, true, false),
+        (RouteControlMode::MetadataOnly, true, true),
+        (RouteControlMode::EmbeddedWrh, false, false),
+    ] {
+        let metadata = Arc::new(InMemoryMetadataBackend::new());
+        let name = format!("unknown-quota-{mode:?}-{batch}-{version_retry}");
+        let mut client = StoreClientBuilder::new(metadata.clone(), name.clone())
+            .state(ClientLifecycleState::Active)
+            .route_control(mode)
+            .namespace_quota(NamespaceQuota::new().max_bytes(64))
+            .label("storage", "true")
+            .transport(Arc::new(TestTransport::new(&name)))
+            .local_memory(storage_config())
+            .routed_writes(PlacementPlanner::new(metadata.clone()), 1)
+            .build(test_future_expiry_ms())
+            .unwrap();
+        client.register_local_memory().unwrap();
+        let directory = Arc::new(BatchReplyFaultRouteDirectory {
+            inner: client.route_directory.clone(),
+            key: ObjectKey::from_logical_id(&LogicalObjectId::new(
+                NamespaceScope::default(),
+                "unknown",
+            )),
+            version_retry,
+            reply_error: |message| StoreError::Transport(message).into_route_cas_unknown(),
+            calls: AtomicUsize::new(0),
+        });
+        client.route_directory = directory.clone();
+        let error = if batch {
+            client
+                .batch_put(&[
+                    PutRequest::new("success", b"first"),
+                    PutRequest::new("unknown", b"second"),
+                ])
+                .unwrap_err()
+        } else {
+            client.put("unknown", b"second").unwrap_err()
+        };
+        assert!(matches!(error, StoreError::RouteCasUnknown(_)), "{error:?}");
+        assert_eq!(
+            directory.calls.load(Ordering::SeqCst),
+            if version_retry { 2 } else { 1 }
+        );
+        let route = client.query_route("unknown").unwrap().unwrap();
+        let replica = &route.replicas[0];
+        let span = AllocationSpan {
+            segment_name: replica.segment_name.clone(),
+            offset_bytes: replica.segment_offset,
+            length_bytes: replica.length,
+        };
+        assert_eq!(
+            client.allocator.lock().allocation_id(&span),
+            replica.allocation_id
+        );
+        let quota = metadata
+            .get_tenant_quota_state(&TenantPolicyScope::new(
+                client.default_tenant(),
+                None::<String>,
+                None::<String>,
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(quota.pending_reserved_bytes, 6);
+        assert_eq!(quota.pending_reserved_objects, 1);
+        assert_eq!(quota.used_bytes, if batch { 5 } else { 0 });
     }
 }
 
@@ -240,6 +577,7 @@ fn routed_batch_statuses_preserve_success_when_another_publish_reply_is_lost() {
                 "unknown",
             )),
             version_retry,
+            reply_error: StoreError::Transport,
             calls: AtomicUsize::new(0),
         });
         writer.route_directory = directory.clone();

@@ -145,6 +145,8 @@ class FakeTransport : public Transport {
     std::vector<std::string> submitted_qp_pools;
     std::vector<size_t> submitted_request_counts;
     std::string fail_qp_pool_once;
+    // Requests of this length report FAILED when polled. Zero disables it.
+    size_t fail_length = 0;
 
     Status install(std::string&, std::shared_ptr<ControlService>,
                    std::shared_ptr<Topology>,
@@ -174,7 +176,11 @@ class FakeTransport : public Transport {
             return Status::InternalError("injected submit failure" LOC_MARK);
         }
         for (const auto& req : reqs) {
-            fb->statuses.push_back({TransferStatusEnum::COMPLETED, req.length});
+            if (fail_length && req.length == fail_length)
+                fb->statuses.push_back({TransferStatusEnum::FAILED, 0});
+            else
+                fb->statuses.push_back(
+                    {TransferStatusEnum::COMPLETED, req.length});
             fb->task_count++;
         }
         return Status::OK();
@@ -189,9 +195,13 @@ class FakeTransport : public Transport {
         return Status::OK();
     }
 
+    std::string export_attr;
+
     Status addMemoryBuffer(BufferDesc& desc, const MemoryOptions&) override {
         ++registration_calls;
         desc.transports.push_back(self_type_);
+        if (!export_attr.empty())
+            desc.transport_attrs[self_type_] = export_attr;
         return Status::OK();
     }
     Status addMemoryBuffer(std::vector<BufferDesc>& list,
@@ -937,6 +947,285 @@ TEST(TransportPolicy, DirectRouteCacheInvalidatesAfterMetadataRefresh) {
     EXPECT_TRUE(
         peer.unregisterLocalMemory(remote_buf_b.data(), remote_buf_b.size())
             .ok());
+}
+
+// ---------------------------------------------------------------------------
+// 7. Merged public aliases share one physical task with their owner. Whether
+//    the owners form one policy group or several, every owner must read back
+//    its own SubBatch slot, and every alias must report its own owner's
+//    outcome.
+// ---------------------------------------------------------------------------
+
+std::shared_ptr<Config> makeMergedPolicyConfig() {
+    auto cfg = makeMinimalP2PConfig();
+    cfg->set("merge_requests", true);
+    cfg->set("max_failover_attempts", 0);
+    json topology;
+    topology["cpu:0"] = {{"mlx5_0"}, {"mlx5_1"}};
+    cfg->set("topology/priority_matrix", topology);
+    json policy_a;
+    policy_a["name"] = "rdma-a";
+    policy_a["segment_type"] = "memory";
+    policy_a["transports"] = {"rdma"};
+    policy_a["devices"] = {"mlx5_0"};
+    policy_a["qp_pool"] = "pool-a";
+    json policy_b;
+    policy_b["name"] = "rdma-b";
+    policy_b["segment_type"] = "memory";
+    policy_b["transports"] = {"rdma"};
+    policy_b["devices"] = {"mlx5_1"};
+    policy_b["qp_pool"] = "pool-b";
+    cfg->set("policy", json::array({policy_a, policy_b}));
+    return cfg;
+}
+
+Request makePolicyWriteRequest(uint8_t* buf, size_t len, const char* policy) {
+    Request request = makeLocalWriteRequest(buf, len);
+    request.policy_name = policy;
+    return request;
+}
+
+std::vector<TransferStatusEnum> pollEachTask(
+    TransferEngineImpl& engine, BatchID batch_id,
+    const std::vector<Request>& requests) {
+    std::vector<TransferStatusEnum> result;
+    for (size_t task_id = 0; task_id < requests.size(); ++task_id) {
+        TransferStatus status;
+        EXPECT_TRUE(engine.getTransferStatus(batch_id, task_id, status).ok());
+        if (status.s == TransferStatusEnum::COMPLETED) {
+            EXPECT_EQ(status.transferred_bytes, requests[task_id].length)
+                << "task " << task_id;
+        }
+        result.push_back(status.s);
+    }
+    return result;
+}
+
+TEST(TransportPolicy, MergedAliasesFollowTheirOwnerInOnePolicyGroup) {
+    // a0 and a1 are adjacent and merge into one owner; c is a second owner.
+    constexpr size_t kA0 = 1024, kA1 = 2048, kC = 512;
+    constexpr size_t kCOffset = 4096, kBufLen = 8192;
+    constexpr auto kOk = TransferStatusEnum::COMPLETED;
+    constexpr auto kFail = TransferStatusEnum::FAILED;
+    // The alias either directly follows its owner or comes after c.
+    for (bool alias_last : {false, true}) {
+        for (size_t fail_length : {kA0 + kA1, kC}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "alias_last=" << alias_last
+                         << " fail_length=" << fail_length);
+            TransferEngineImpl engine(makeMergedPolicyConfig());
+            ASSERT_TRUE(engine.available());
+            std::shared_ptr<FakeTransport> fake_rdma, fake_tcp;
+            installFakeRdmaAndTcp(engine, fake_rdma, fake_tcp);
+            fake_rdma->fail_length = fail_length;
+
+            std::vector<uint8_t> buf(kBufLen, 0xEE);
+            ASSERT_TRUE(engine.registerLocalMemory(buf.data(), kBufLen).ok());
+            Request a0 = makePolicyWriteRequest(buf.data(), kA0, "rdma-a");
+            Request a1 =
+                makePolicyWriteRequest(buf.data() + kA0, kA1, "rdma-a");
+            Request c =
+                makePolicyWriteRequest(buf.data() + kCOffset, kC, "rdma-a");
+            std::vector<Request> requests =
+                alias_last ? std::vector<Request>{a0, c, a1}
+                           : std::vector<Request>{a0, a1, c};
+
+            BatchID batch_id = engine.allocateBatch(requests.size());
+            ASSERT_TRUE(engine.submitTransfer(batch_id, requests).ok());
+
+            // Both owners share one policy, so they go out in one call.
+            ASSERT_EQ(fake_rdma->submit_calls.load(), 1);
+            EXPECT_EQ(fake_rdma->submitted_request_counts,
+                      std::vector<size_t>{2});
+            const auto merged = fail_length == kA0 + kA1 ? kFail : kOk;
+            const auto single = fail_length == kC ? kFail : kOk;
+            std::vector<TransferStatusEnum> expected{merged, merged, single};
+            if (alias_last) expected = {merged, single, merged};
+            EXPECT_EQ(pollEachTask(engine, batch_id, requests), expected);
+
+            EXPECT_TRUE(engine.freeBatch(batch_id).ok());
+            EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), kBufLen).ok());
+        }
+    }
+}
+
+// Public order a0, b, a1, c: a0 and a1 merge under policy a, b uses policy b
+// and c is a second policy-a owner. The engine submits group A = {a0+a1, c}
+// first and group B = {b} second, so b lands in the last SubBatch slot even
+// though it is the second public task.
+struct MixedPolicyAliasLayout {
+    static constexpr size_t kA0 = 1024, kA1 = 2048, kB = 512, kC = 256;
+    static constexpr size_t kBOffset = 4096, kCOffset = 8192;
+    static constexpr size_t kBufLen = 12288;
+
+    std::vector<uint8_t> buf = std::vector<uint8_t>(kBufLen, 0xAB);
+
+    std::vector<Request> requests() {
+        return {makePolicyWriteRequest(buf.data(), kA0, "rdma-a"),
+                makePolicyWriteRequest(buf.data() + kBOffset, kB, "rdma-b"),
+                makePolicyWriteRequest(buf.data() + kA0, kA1, "rdma-a"),
+                makePolicyWriteRequest(buf.data() + kCOffset, kC, "rdma-a")};
+    }
+};
+
+TEST(TransportPolicy, MergedAliasesFollowTheirOwnerAcrossPolicyGroups) {
+    using Layout = MixedPolicyAliasLayout;
+    constexpr auto kOk = TransferStatusEnum::COMPLETED;
+    constexpr auto kFail = TransferStatusEnum::FAILED;
+    for (size_t fail_length :
+         {Layout::kA0 + Layout::kA1, Layout::kB, Layout::kC}) {
+        SCOPED_TRACE(::testing::Message() << "fail_length=" << fail_length);
+        TransferEngineImpl engine(makeMergedPolicyConfig());
+        ASSERT_TRUE(engine.available());
+        std::shared_ptr<FakeTransport> fake_rdma, fake_tcp;
+        installFakeRdmaAndTcp(engine, fake_rdma, fake_tcp);
+        fake_rdma->fail_length = fail_length;
+
+        Layout layout;
+        ASSERT_TRUE(
+            engine.registerLocalMemory(layout.buf.data(), Layout::kBufLen)
+                .ok());
+        const auto requests = layout.requests();
+        BatchID batch_id = engine.allocateBatch(requests.size());
+        ASSERT_TRUE(engine.submitTransfer(batch_id, requests).ok());
+
+        ASSERT_EQ(fake_rdma->submit_calls.load(), 2);
+        EXPECT_EQ(fake_rdma->submitted_request_counts,
+                  (std::vector<size_t>{2, 1}));
+        EXPECT_EQ(fake_rdma->submitted_qp_pools,
+                  (std::vector<std::string>{"pool-a", "pool-b"}));
+        const auto merged =
+            fail_length == Layout::kA0 + Layout::kA1 ? kFail : kOk;
+        const auto b = fail_length == Layout::kB ? kFail : kOk;
+        const auto c = fail_length == Layout::kC ? kFail : kOk;
+        EXPECT_EQ(pollEachTask(engine, batch_id, requests),
+                  (std::vector<TransferStatusEnum>{merged, b, merged, c}));
+
+        EXPECT_TRUE(engine.freeBatch(batch_id).ok());
+        EXPECT_TRUE(
+            engine.unregisterLocalMemory(layout.buf.data(), Layout::kBufLen)
+                .ok());
+    }
+}
+
+// A synchronous failure of group A must fail its merged alias with the owner,
+// and must not shift group B into a slot that was never appended.
+TEST(TransportPolicy, SyncGroupFailureFailsMergedAliasWithItsOwner) {
+    using Layout = MixedPolicyAliasLayout;
+    constexpr auto kOk = TransferStatusEnum::COMPLETED;
+    constexpr auto kFail = TransferStatusEnum::FAILED;
+    TransferEngineImpl engine(makeMergedPolicyConfig());
+    ASSERT_TRUE(engine.available());
+    std::shared_ptr<FakeTransport> fake_rdma, fake_tcp;
+    installFakeRdmaAndTcp(engine, fake_rdma, fake_tcp);
+    fake_rdma->fail_qp_pool_once = "pool-a";
+
+    Layout layout;
+    ASSERT_TRUE(
+        engine.registerLocalMemory(layout.buf.data(), Layout::kBufLen).ok());
+    const auto requests = layout.requests();
+    BatchID batch_id = engine.allocateBatch(requests.size());
+    ASSERT_TRUE(engine.submitTransfer(batch_id, requests).ok());
+
+    ASSERT_EQ(fake_rdma->submit_calls.load(), 2);
+    EXPECT_EQ(fake_rdma->submitted_request_counts, (std::vector<size_t>{2, 1}));
+    EXPECT_EQ(fake_tcp->submit_calls.load(), 0);
+    EXPECT_EQ(pollEachTask(engine, batch_id, requests),
+              (std::vector<TransferStatusEnum>{kFail, kOk, kFail, kFail}));
+
+    EXPECT_TRUE(engine.freeBatch(batch_id).ok());
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(layout.buf.data(), Layout::kBufLen).ok());
+}
+
+TEST(TransportHintTest, CrossProcessNvLinkRequiresPeerExportAttr) {
+    for (int mode : {0, 1, 2}) {
+        SCOPED_TRACE("mode=" + std::to_string(mode));
+        auto peer_cfg = makeMinimalP2PConfig();
+        auto client_cfg = makeMinimalP2PConfig();
+        if (mode == 1) {
+            json policy;
+            policy["name"] = "nvlink_first";
+            policy["segment_type"] = "memory";
+            policy["transports"] = {"nvlink", "tcp"};
+            client_cfg->set("policy", json::array({policy}));
+        } else if (mode == 2) {
+            client_cfg->set("use_legacy_transport_selection", true);
+        }
+        std::vector<uint8_t> peer_no_export(4096, 0x11);
+        std::vector<uint8_t> peer_with_export(4096, 0x22);
+        std::vector<uint8_t> local_buf(4096, 0x33);
+
+        TransferEngineImpl peer(peer_cfg);
+        TransferEngineImpl client(client_cfg);
+        ASSERT_TRUE(peer.available());
+        ASSERT_TRUE(client.available());
+
+        auto peer_nvlink = std::make_shared<FakeTransport>(NVLINK);
+        auto peer_tcp = std::make_shared<FakeTransport>(TCP);
+        auto client_nvlink = std::make_shared<FakeTransport>(NVLINK);
+        auto client_tcp = std::make_shared<FakeTransport>(TCP);
+        std::string peer_seg = peer.getSegmentName();
+        std::string client_seg = client.getSegmentName();
+        ASSERT_TRUE(peer_nvlink->install(peer_seg, nullptr, nullptr).ok());
+        ASSERT_TRUE(peer_tcp->install(peer_seg, nullptr, nullptr).ok());
+        ASSERT_TRUE(client_nvlink->install(client_seg, nullptr, nullptr).ok());
+        ASSERT_TRUE(client_tcp->install(client_seg, nullptr, nullptr).ok());
+        peer.swapTransportForTest(NVLINK, peer_nvlink);
+        peer.swapTransportForTest(TCP, peer_tcp);
+        client.swapTransportForTest(NVLINK, client_nvlink);
+        client.swapTransportForTest(TCP, client_tcp);
+
+        ASSERT_TRUE(peer.registerLocalMemory(peer_no_export.data(),
+                                             peer_no_export.size())
+                        .ok());
+        peer_nvlink->export_attr = "fake-nvlink-handle";
+        ASSERT_TRUE(peer.registerLocalMemory(peer_with_export.data(),
+                                             peer_with_export.size())
+                        .ok());
+        ASSERT_TRUE(
+            client.registerLocalMemory(local_buf.data(), local_buf.size())
+                .ok());
+
+        SegmentID peer_id = 0;
+        ASSERT_TRUE(client.openSegment(peer_id, peer.getSegmentName()).ok());
+
+        auto run_one = [&](SegmentID target_id, void* target_ptr) {
+            BatchID batch = client.allocateBatch(1);
+            Request req;
+            req.opcode = Request::READ;
+            req.source = local_buf.data();
+            req.target_id = target_id;
+            req.target_offset = reinterpret_cast<uint64_t>(target_ptr);
+            req.length = 64;
+            ASSERT_TRUE(client.submitTransfer(batch, {req}).ok());
+            ASSERT_TRUE(client.freeBatch(batch).ok());
+        };
+
+        // Peer CPU buffer tagged NVLINK+TCP without export attr skips NVLINK.
+        run_one(peer_id, peer_no_export.data());
+        EXPECT_EQ(client_nvlink->submit_calls.load(), 0);
+        EXPECT_EQ(client_tcp->submit_calls.load(), 1);
+
+        // Peer buffer with NVLink export attr still selects NVLINK.
+        run_one(peer_id, peer_with_export.data());
+        EXPECT_EQ(client_nvlink->submit_calls.load(), 1);
+
+        // Local-segment transfer without export attr still selects NVLINK.
+        run_one(LOCAL_SEGMENT_ID, local_buf.data());
+        EXPECT_EQ(client_nvlink->submit_calls.load(), 2);
+
+        EXPECT_TRUE(client.closeSegment(peer_id).ok());
+        EXPECT_TRUE(
+            client.unregisterLocalMemory(local_buf.data(), local_buf.size())
+                .ok());
+        EXPECT_TRUE(peer.unregisterLocalMemory(peer_with_export.data(),
+                                               peer_with_export.size())
+                        .ok());
+        EXPECT_TRUE(peer.unregisterLocalMemory(peer_no_export.data(),
+                                               peer_no_export.size())
+                        .ok());
+    }
 }
 
 }  // namespace

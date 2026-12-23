@@ -312,6 +312,7 @@ message BatchReserveAnyRequest {
   ClientRuntimeId owner = 1;
   repeated uint64 length_bytes = 2;
   bool pending_publication = 3;
+  repeated string protected_keys = 4;
 }
 
 message BatchReserveAnyReply {
@@ -339,6 +340,7 @@ message BatchReserveSpecificRequest {
   ClientRuntimeId owner = 1;
   repeated ReserveSpecificEntry entries = 2;
   bool pending_publication = 3;
+  repeated string protected_keys = 4;
 }
 
 message BatchReserveSpecificReply {

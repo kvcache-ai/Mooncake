@@ -631,6 +631,7 @@ class MasterServiceTestPeer {
         service_.ClearLocalDiskHandlesOwnedBy(owner);
     }
 
+    void NotifyPolicyRestored() { service_.NotifyPolicyRestored(); }
     void ClearInvalidHandles() { service_.ClearInvalidHandles(); }
 
     void DiscardExpiredProcessingReplicas(

@@ -1,5 +1,12 @@
 # Transfer Engine
 
+:::{toctree}
+:maxdepth: 1
+:hidden:
+
+TENT <../tent/overview>
+:::
+
 ## Overview
 Mooncake Transfer Engine is a high-performance, zero-copy data transfer library designed around two core abstractions: Segment and BatchTransfer.
 
@@ -659,7 +666,8 @@ increase(mooncake_te_read_size_bytes_sum[2m])
 :::{toctree}
 :maxdepth: 1
 
-task-congestion-status-api
+Task Congestion Queries <task-congestion-status-api>
+Adaptive Congestion Control <adaptive-congestion-control-startup-config>
 :::
 
 ## Supported Protocols
@@ -667,7 +675,7 @@ task-congestion-status-api
 :::{toctree}
 :maxdepth: 1
 
-../../getting_started/supported-protocols
+Supported Protocols <../../getting_started/supported-protocols>
 :::
 
 ## Benchmark and Tuning Guide
@@ -675,7 +683,7 @@ task-congestion-status-api
 :::{toctree}
 :maxdepth: 1
 
-transfer-engine-bench-tuning
+Benchmarking & Tuning <transfer-engine-bench-tuning>
 :::
 
 ## Completion notification
@@ -683,5 +691,5 @@ transfer-engine-bench-tuning
 :::{toctree}
 :maxdepth: 1
 
-completion-notification
+Completion Notification <completion-notification>
 :::

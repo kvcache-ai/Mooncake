@@ -456,15 +456,13 @@ int TransferEnginePy::initializeExt(const char* local_hostname,
 #endif
         return -1;
     };
+    // Explicit TCP must bypass HCA discovery, including the RDMA device filter.
+    const bool use_tcp = proto == "tcp";
 
 #ifdef USE_EFA
-    // Only protocol=efa is set up by hand. Every other protocol goes through
-    // the same auto-discovery as non-EFA builds, which keeps EFA NICs out of
-    // the RDMA transport, so the EFA wheel behaves like the default wheel on
-    // IB/RoCE hosts.
     bool use_efa = (proto == "efa");
-    candidate = std::make_unique<TransferEngine>(!use_efa && !use_flagcx,
-                                                 device_filter);
+    candidate = std::make_unique<TransferEngine>(
+        !use_efa && !use_flagcx && !use_tcp, device_filter);
     if (use_efa) {
         candidate->getLocalTopology()->discover(device_filter);
         LOG(INFO) << "Topology discovery complete for EFA. Found "
@@ -482,7 +480,8 @@ int TransferEnginePy::initializeExt(const char* local_hostname,
                   << " devices.";
     }
 #else
-    candidate = std::make_unique<TransferEngine>(!use_flagcx, device_filter);
+    candidate = std::make_unique<TransferEngine>(!use_flagcx && !use_tcp,
+                                                 device_filter);
 #endif
 
     if (getenv("MC_LEGACY_RPC_PORT_BINDING")) {
@@ -537,10 +536,8 @@ int TransferEnginePy::initializeExt(const char* local_hostname,
             return failInitialization();
         }
         LOG(INFO) << "FlagCX transport installed successfully";
-    } else {
-        // For non-EFA protocols (e.g. TCP), manually install TCP transport
-        // since auto_discover is disabled to prevent RDMA installation
-        // (RDMA QP creation fails on EFA devices).
+    } else if (!use_tcp) {
+        // Preserve the CXI build's TCP fallback for other protocols.
         LOG(INFO)
             << "Installing TCP transport (auto_discover disabled in CXI build)";
         auto transport = candidate->installTransport("tcp", nullptr);
@@ -563,6 +560,18 @@ int TransferEnginePy::initializeExt(const char* local_hostname,
     }
 #endif
 
+    if (use_tcp && !candidate->isUsingTent()) {
+        // init() honors MC_FORCE_TCP and, in single-protocol builds,
+        // MC_FORCE_SHM. Do not replace an exclusive SHM transport.
+        bool needs_tcp = !candidate->getTransport("tcp");
+#ifndef ENABLE_MULTI_PROTOCOL
+        if (candidate->getTransport("shm")) needs_tcp = false;
+#endif
+        if (needs_tcp && !candidate->installTransport("tcp", nullptr)) {
+            LOG(ERROR) << "Failed to install requested TCP transport";
+            return -1;
+        }
+    }
     free_list_.resize(kSlabSizeKBTabLen);
     engine_ = std::move(candidate);
     return 0;
