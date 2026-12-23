@@ -20,6 +20,14 @@
 namespace mooncake {
 
 class DummyClient : public PyClient {
+    struct HotCacheMapping {
+        void *base = nullptr;
+        size_t size = 0;
+        int fd = -1;
+
+        ~HotCacheMapping();
+    };
+
    public:
     DummyClient();
     // Drains in-flight RPCs before the pool member is released (#3909).
@@ -169,10 +177,11 @@ class DummyClient : public PyClient {
 
     // Check if a pointer falls within the hot cache shm region
     bool is_hot_cache_ptr(const void *ptr) const {
-        if (!hot_cache_base_) return false;
+        std::lock_guard<std::mutex> lock(hot_cache_mapping_mutex_);
+        if (!hot_cache_mapping_ || !hot_cache_mapping_->base) return false;
         auto p = reinterpret_cast<uintptr_t>(ptr);
-        auto base = reinterpret_cast<uintptr_t>(hot_cache_base_);
-        return p >= base && p < base + hot_cache_size_;
+        auto base = reinterpret_cast<uintptr_t>(hot_cache_mapping_->base);
+        return p >= base && p < base + hot_cache_mapping_->size;
     }
 
     int remove(const std::string &key, bool force = false);
@@ -374,12 +383,13 @@ class DummyClient : public PyClient {
     std::string ipc_socket_path_;
     void *local_buffer_base_ = nullptr;
 
-    // Hot cache shm mapping (obtained from real client via IPC)
-    void *hot_cache_base_ = nullptr;
-    size_t hot_cache_size_ = 0;
-    int hot_cache_fd_ = -1;
+    // Hot cache shm mapping (obtained from real client via IPC). Old mappings
+    // stay alive while a BufferHandle still points into them.
+    mutable std::mutex hot_cache_mapping_mutex_;
+    std::shared_ptr<HotCacheMapping> hot_cache_mapping_;
 
     int request_hot_cache_fd();
+    void clear_hot_cache_mapping();
 
     // For high availability
     TimerScheduler ping_scheduler_{1};
