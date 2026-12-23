@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <optional>
 #include <thread>
 #include <unordered_map>
@@ -15,6 +16,7 @@
 #include "file_storage.h"
 #include "pyclient.h"
 #include "replica.h"
+#include "ssd_prefetch_batch.h"
 #include "tenant_id.h"
 
 namespace mooncake {
@@ -145,9 +147,18 @@ void SsdPrefetcher::Init(std::weak_ptr<Client> client,
     file_storage_ = std::move(file_storage);
     client_requester_ = std::move(client_requester);
     local_rpc_addr_ = std::move(local_rpc_addr);
-    prefetch_pool_ = std::make_unique<ThreadPool>(kPrefetchThreadPoolSize);
+    size_t workers = kPrefetchThreadPoolSize;
+    if (const char* value = std::getenv("MC_SSD_PREFETCH_WORKERS")) {
+        if (auto count = ParseSsdPrefetchWorkerCount(value)) {
+            workers = *count;
+        } else {
+            LOG(WARNING) << "Invalid MC_SSD_PREFETCH_WORKERS, using "
+                         << workers;
+        }
+    }
+    prefetch_pool_ = std::make_unique<ThreadPool>(workers);
     initialized_.store(true);
-    LOG(INFO) << "SSD prefetch runtime: pool_size=" << kPrefetchThreadPoolSize;
+    LOG(INFO) << "SSD prefetch runtime: pool_size=" << workers;
 }
 
 void SsdPrefetcher::Shutdown() {
@@ -366,30 +377,32 @@ void SsdPrefetcher::RunLocalPrefetch(const std::vector<std::string>& keys,
             raw_keys.push_back(keys[i]);
         }
     }
-    SubmitJob([client = std::move(client),
-               file_storage = std::move(file_storage), throttle, own_tenant,
-               tenant_id, keys = std::move(raw_keys)]() {
-        std::vector<std::string> local_keys;
-        std::vector<int64_t> local_sizes;
-        local_keys.reserve(keys.size());
-        local_sizes.reserve(keys.size());
-        for (const auto& key : keys) {
-            auto local_size =
-                file_storage->LookupLocalObjectSize(key, tenant_id);
-            if (!local_size || *local_size <= 0) {
-                LOG_EVERY_N(WARNING, 100)
-                    << "SSD prefetch: delegated key=" << key
-                    << " missing in local object map";
-                file_storage->RecordPrefetchFailure();
-                throttle->markFailed(
-                    ScopeTenantKey(own_tenant, tenant_id, key));
-                continue;
-            }
-            local_keys.push_back(key);
-            local_sizes.push_back(*local_size);
-        }
-        RegisterAndPromote(*client, *file_storage, throttle, local_keys,
-                           local_sizes, tenant_id);
-    });
+    SubmitSsdPrefetchBatches(
+        std::move(raw_keys), [&](std::vector<std::string> batch) {
+            SubmitJob([client, file_storage, throttle, own_tenant, tenant_id,
+                       keys = std::move(batch)]() {
+                std::vector<std::string> local_keys;
+                std::vector<int64_t> local_sizes;
+                local_keys.reserve(keys.size());
+                local_sizes.reserve(keys.size());
+                for (const auto& key : keys) {
+                    auto local_size =
+                        file_storage->LookupLocalObjectSize(key, tenant_id);
+                    if (!local_size || *local_size <= 0) {
+                        LOG_EVERY_N(WARNING, 100)
+                            << "SSD prefetch: delegated key=" << key
+                            << " missing in local object map";
+                        file_storage->RecordPrefetchFailure();
+                        throttle->markFailed(
+                            ScopeTenantKey(own_tenant, tenant_id, key));
+                        continue;
+                    }
+                    local_keys.push_back(key);
+                    local_sizes.push_back(*local_size);
+                }
+                RegisterAndPromote(*client, *file_storage, throttle, local_keys,
+                                   local_sizes, tenant_id);
+            });
+        });
 }
 }  // namespace mooncake
