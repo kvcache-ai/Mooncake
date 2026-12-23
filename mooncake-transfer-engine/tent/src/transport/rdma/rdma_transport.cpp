@@ -1319,7 +1319,8 @@ void RdmaTransport::notifyWorkerThread() {
         } else if (notify_sleep_on_events_ &&
                    std::chrono::steady_clock::now() - last_completion >=
                        kNotifyIdleSpin) {
-            waitForNotifyCompletions();
+            if (waitForNotifyCompletions())
+                last_completion = std::chrono::steady_clock::now();
             continue;
         }
         usleep(notify_poll_interval_us_);
@@ -1343,34 +1344,36 @@ bool RdmaTransport::canSleepOnNotifyEvents() {
     return true;
 }
 
-void RdmaTransport::waitForNotifyCompletions() {
+bool RdmaTransport::waitForNotifyCompletions() {
     std::vector<pollfd> fds;
     for (auto& context : context_set_) {
         if (!context || !context->notifyCq()) continue;
         if (!context->armNotifyCq()) {
             fallBackToNotifyPolling("a notification CQ could not be armed");
-            return;
+            return false;
         }
         fds.push_back({context->notifyEventFd(), POLLIN, 0});
     }
     fds.push_back({notify_wakeup_fd_, POLLIN, 0});
     if (processNotifyCompletions() > 0) {
         drainNotifyEvents();
-        return;
+        return true;
     }
     const int ready = poll(fds.data(), fds.size(), kNotifyWaitTimeoutMs);
     if (ready < 0 && errno != EINTR) {
         fallBackToNotifyPolling(std::string("poll failed: ") + strerror(errno));
-        return;
+        return false;
     }
+    if (ready <= 0) return false;
     const bool fd_failed =
         std::any_of(fds.begin(), fds.end(),
                     [](const pollfd& fd) { return fd.revents & ~POLLIN; });
     if (fd_failed) {
         fallBackToNotifyPolling("poll reported an error on a notification fd");
-        return;
+        return false;
     }
     drainNotifyEvents();
+    return false;
 }
 
 void RdmaTransport::fallBackToNotifyPolling(const std::string& reason) {

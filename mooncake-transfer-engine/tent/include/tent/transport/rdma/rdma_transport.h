@@ -238,7 +238,7 @@ class RdmaTransport : public Transport {
     // Notification worker thread
     void notifyWorkerThread();
     bool canSleepOnNotifyEvents();
-    void waitForNotifyCompletions();
+    bool waitForNotifyCompletions();
     void fallBackToNotifyPolling(const std::string& reason);
     void drainNotifyEvents();
     std::thread notify_worker_;

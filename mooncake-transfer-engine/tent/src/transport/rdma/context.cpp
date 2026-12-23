@@ -401,12 +401,15 @@ int RdmaContext::enable() {
     if (!notify_comp_channel_) {
         PLOG(WARNING) << "ibv_create_comp_channel for notifications on "
                       << device_name_ << ", polling the notification CQ";
-    } else if (fcntl(notify_comp_channel_->fd, F_SETFL,
-                     fcntl(notify_comp_channel_->fd, F_GETFL) | O_NONBLOCK)) {
-        PLOG(WARNING) << "fcntl O_NONBLOCK on the notification channel of "
-                      << device_name_ << ", polling the notification CQ";
-        verbs_.ibv_destroy_comp_channel(notify_comp_channel_);
-        notify_comp_channel_ = nullptr;
+    } else {
+        const int flags = fcntl(notify_comp_channel_->fd, F_GETFL);
+        if (flags < 0 ||
+            fcntl(notify_comp_channel_->fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+            PLOG(WARNING) << "fcntl O_NONBLOCK on the notification channel of "
+                          << device_name_ << ", polling the notification CQ";
+            verbs_.ibv_destroy_comp_channel(notify_comp_channel_);
+            notify_comp_channel_ = nullptr;
+        }
     }
     const int notify_comp_vector =
         native_context_->num_comp_vectors == 0

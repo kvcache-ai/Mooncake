@@ -135,6 +135,10 @@ class RdmaTransportTestPeer {
         return transport.notify_sleep_on_events_;
     }
 
+    static bool waitForNotifyCompletions(RdmaTransport& transport) {
+        return transport.waitForNotifyCompletions();
+    }
+
     static bool canSleepOnNotifyEvents(RdmaTransport& transport) {
         return transport.canSleepOnNotifyEvents();
     }
@@ -2877,6 +2881,12 @@ int fakeReqNotifyCq(ibv_cq*, int) {
 
 int fakePollNoCompletion(ibv_cq*, int, ibv_wc*) { return 0; }
 
+int fakePollFlushedCompletion(ibv_cq*, int, ibv_wc* wc) {
+    wc[0] = {};
+    wc[0].status = IBV_WC_WR_FLUSH_ERR;
+    return 1;
+}
+
 int fakeGetCqEvent(ibv_comp_channel* channel, ibv_cq** cq, void** cq_context) {
     uint64_t events = 0;
     if (read(channel->fd, &events, sizeof(events)) != sizeof(events)) return -1;
@@ -3075,6 +3085,18 @@ TEST_F(RdmaNotifyWaitTest, CompletionEventWakesTheWaitAndIsAcknowledged) {
     EXPECT_TRUE(RdmaTransportTestPeer::waitKeepsSleepingOnEvents(transport_));
     EXPECT_EQ(fake_rnic.notify_cq_arms, 1);
     EXPECT_EQ(fake_rnic.cq_event_acks, 1);
+}
+
+TEST_F(RdmaNotifyWaitTest, CompletionCaughtWhileArmingIsReported) {
+    fake_rnic.native.ops.poll_cq = fakePollFlushedCompletion;
+    signal(context_shared_->notifyEventFd());
+    EXPECT_TRUE(RdmaTransportTestPeer::waitForNotifyCompletions(transport_));
+    EXPECT_EQ(fake_rnic.cq_event_acks, 1);
+}
+
+TEST_F(RdmaNotifyWaitTest, IdleTimeoutReportsNoCompletion) {
+    EXPECT_FALSE(RdmaTransportTestPeer::waitForNotifyCompletions(transport_));
+    EXPECT_EQ(fake_rnic.notify_cq_arms, 1);
 }
 
 TEST_F(RdmaNotifyWaitTest, WakeupFdEndsTheWaitAndIsDrained) {
