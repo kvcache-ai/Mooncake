@@ -417,19 +417,52 @@ def test_detached_host_view_keeps_segment_alive():
     torch = pytest.importorskip("torch")
     mod, stub = _load_shared_segment_module()
     blocks = {"k": {"count": 2, "shape": (4, 4), "dtype": torch.float32}}
-    backing = bytearray(4096)
-    base = ctypes.addressof((ctypes.c_char * len(backing)).from_buffer(backing))
 
     seg = mod.create_shared_segment("seg", blocks, world_size=1, rank_id=0)
+    backing = bytearray(seg.total_size())
+    base = ctypes.addressof((ctypes.c_char * len(backing)).from_buffer(backing))
     seg._segment._base = base
     assert isinstance(seg._segment, stub)
     views = seg.tensors("k")
+    assert views[0]._mooncake_segment is seg
+    assert views[0].untyped_storage()._mooncake_segment is seg
+    views[0][0, 0] = 1.5
     detached = views[0].detach()
+    derived = views[0].data
+    assert detached[0, 0].item() == 1.5
+    assert derived.untyped_storage()._mooncake_segment is seg
     seg_ref = weakref.ref(seg)
-    del views, seg
+    del views, derived, seg
     gc.collect()
     assert seg_ref() is not None
     assert detached.shape == (4, 4)
     del detached
     gc.collect()
     assert seg_ref() is None
+
+
+def test_device_ptr_view_attaches_holder_to_storage(monkeypatch):
+    torch = pytest.importorskip("torch")
+    mod, _ = _load_shared_segment_module()
+    calls = []
+
+    class _FakeC:
+        @staticmethod
+        def _construct_storage_from_data_pointer(ptr, device, nbytes):
+            calls.append((ptr, device, nbytes))
+            return torch.UntypedStorage(nbytes)
+
+    fake_npu = types.ModuleType("torch_npu")
+    fake_npu._C = _FakeC
+    monkeypatch.setitem(sys.modules, "torch_npu", fake_npu)
+    real_device = torch.device
+    monkeypatch.setattr(mod.torch, "device", lambda spec: real_device("cpu"))
+
+    holder = object()
+    view = mod._tensor_from_device_ptr(0x1000, 64, (4, 4), torch.float32, 0, holder)
+
+    assert calls == [(0x1000, torch.device("cpu"), 64)]
+    assert view.shape == (4, 4)
+    assert view._mooncake_segment is holder
+    assert view.untyped_storage()._mooncake_segment is holder
+    assert view.data.untyped_storage()._mooncake_segment is holder
