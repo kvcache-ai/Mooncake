@@ -4585,7 +4585,7 @@ void TransferEngineImpl::updateTaskStatusAfterPoll(Batch* batch, size_t task_id,
     // The current physical transport attempt has failed even if the logical
     // request will recover through failover. Close it before task.type is
     // overwritten by resubmitTransferTask().
-    finishTransportAttempt(task, FAILED, std::chrono::steady_clock::now());
+    finishTransportAttempt(task, FAILED, metricsNow());
     // A synchronous rejection dispatches no work, so keep trying candidates
     // within the original budget. An accepted attempt is polled on the next
     // progress step, rather than spinning here until it completes.

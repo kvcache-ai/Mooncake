@@ -2105,8 +2105,13 @@ class ScopedUnsetEnv {
     bool had_value_ = false;
 };
 
-TEST(MetricsOptInTest, ShutdownClearsRuntimeFlagWhenUninitialized) {
-    TentMetrics::instance().shutdown();
+class MetricsOptInTest : public ::testing::Test {
+   protected:
+    void SetUp() override { TentMetrics::instance().shutdown(); }
+    void TearDown() override { TentMetrics::instance().shutdown(); }
+};
+
+TEST_F(MetricsOptInTest, ShutdownClearsRuntimeFlagWhenUninitialized) {
     TentMetrics::setEnabled(true);
     ASSERT_TRUE(TentMetrics::isEnabled());
 
@@ -2115,9 +2120,8 @@ TEST(MetricsOptInTest, ShutdownClearsRuntimeFlagWhenUninitialized) {
     EXPECT_FALSE(TentMetrics::instance().isInitialized());
 }
 
-TEST(MetricsOptInTest, TransferEngineLeavesMetricsDormantByDefault) {
+TEST_F(MetricsOptInTest, TransferEngineLeavesMetricsDormantByDefault) {
     ScopedUnsetEnv unset_enabled(config_keys::ENV_METRICS_ENABLED);
-    TentMetrics::instance().shutdown();
     ASSERT_FALSE(TentMetrics::instance().isInitialized());
     ASSERT_FALSE(TentMetrics::isEnabled());
 
@@ -2147,9 +2151,8 @@ TEST(MetricsOptInTest, TransferEngineLeavesMetricsDormantByDefault) {
     EXPECT_FALSE(TentMetrics::isEnabled());
 }
 
-TEST(MetricsOptInTest, TransferEngineInitializesMetricsWhenOptedIn) {
+TEST_F(MetricsOptInTest, TransferEngineInitializesMetricsWhenOptedIn) {
     ScopedUnsetEnv unset_enabled(config_keys::ENV_METRICS_ENABLED);
-    TentMetrics::instance().shutdown();
     ASSERT_FALSE(TentMetrics::instance().isInitialized());
     ASSERT_FALSE(TentMetrics::isEnabled());
 
