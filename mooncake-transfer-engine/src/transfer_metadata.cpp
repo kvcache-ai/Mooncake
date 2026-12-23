@@ -14,6 +14,8 @@
 
 #include "transfer_metadata.h"
 
+#include "timer_scheduler.h"
+
 #include <json/value.h>
 
 #include <cassert>
@@ -25,6 +27,7 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <utility>
 
 #include "common.h"
 #include "config.h"
@@ -32,6 +35,11 @@
 #include "transfer_metadata_plugin.h"
 
 namespace mooncake {
+
+struct TransferMetadata::MetadataRefreshPoller {
+    TimerScheduler scheduler{1};
+    TimerScheduler::TimerPtr timer;
+};
 // Process-lifetime intern pool for RDMA NIC paths. Entries are never erased
 // so Slice can hold a non-owning pointer without tracking SegmentDesc.
 // Keys include the NIC-path server name (host:port, often an ephemeral RPC
@@ -365,7 +373,9 @@ TransferMetadata::TransferMetadata(
 
 TransferMetadata::~TransferMetadata() {
     stopMetadataRefreshPollingThread();
+    closeTmpFd();
     handshake_plugin_.reset();
+    if (local_rpc_meta_.sockfd >= 0) close(local_rpc_meta_.sockfd);
     storage_plugin_.reset();
 }
 
@@ -380,46 +390,42 @@ void TransferMetadata::startMetadataRefreshPollingIfNeeded() {
 
     const auto refresh_interval_seconds =
         config.te_metadata_refresh_interval_seconds;
-    should_stop_metadata_refresh_thread_ = false;
-    metadata_refresh_thread_ = std::thread([this, refresh_interval_seconds]() {
-        metadataRefreshPollingLoop(refresh_interval_seconds);
-    });
+    const auto interval =
+        TimerScheduler::ClampSeconds(refresh_interval_seconds);
+    if (!metadata_refresh_poller_) {
+        metadata_refresh_poller_ = std::make_unique<MetadataRefreshPoller>();
+    } else {
+        metadata_refresh_poller_->scheduler.Stop();
+    }
+    metadata_refresh_poller_->timer =
+        metadata_refresh_poller_->scheduler.CreateTimer(
+            [this, interval](TimerScheduler::Timer &self) {
+                try {
+                    int ret = syncSegmentCache("");
+                    if (ret) {
+                        LOG(WARNING)
+                            << "TE metadata refresh polling failed, ret="
+                            << ret;
+                    }
+                } catch (const std::exception &e) {
+                    LOG(ERROR) << "Exception in TE metadata refresh polling: "
+                               << e.what();
+                } catch (...) {
+                    LOG(ERROR)
+                        << "Unknown exception in TE metadata refresh polling";
+                }
+                self.Enable(interval);
+            });
+    metadata_refresh_poller_->timer->Enable(interval);
+    metadata_refresh_poller_->scheduler.Start();
     LOG(INFO) << "TE metadata refresh polling enabled, interval_seconds="
               << refresh_interval_seconds;
 }
 
 void TransferMetadata::stopMetadataRefreshPollingThread() {
-    should_stop_metadata_refresh_thread_ = true;
-    metadata_refresh_cv_.notify_all();
-    if (metadata_refresh_thread_.joinable()) {
-        metadata_refresh_thread_.join();
-    }
-}
-
-void TransferMetadata::metadataRefreshPollingLoop(
-    uint64_t refresh_interval_seconds) {
-    std::unique_lock<std::mutex> lock(metadata_refresh_mutex_);
-    while (!should_stop_metadata_refresh_thread_) {
-        if (metadata_refresh_cv_.wait_for(
-                lock, std::chrono::seconds(refresh_interval_seconds), [this]() {
-                    return should_stop_metadata_refresh_thread_.load();
-                })) {
-            break;
-        }
-        lock.unlock();
-        try {
-            int ret = syncSegmentCache("");
-            if (ret) {
-                LOG(WARNING)
-                    << "TE metadata refresh polling failed, ret=" << ret;
-            }
-        } catch (const std::exception &e) {
-            LOG(ERROR) << "Exception in TE metadata refresh polling: "
-                       << e.what();
-        } catch (...) {
-            LOG(ERROR) << "Unknown exception in TE metadata refresh polling";
-        }
-        lock.lock();
+    if (metadata_refresh_poller_) {
+        metadata_refresh_poller_->scheduler.Stop();
+        metadata_refresh_poller_->timer.reset();
     }
 }
 
@@ -506,6 +512,11 @@ static int encodeMultiProtocolSegmentDesc(
                 deviceJSON["name"] = device.name;
                 deviceJSON["lid"] = device.lid;
                 deviceJSON["gid"] = device.gid;
+                if (device.dct_num != 0) {
+                    deviceJSON["dct_num"] = device.dct_num;
+                    deviceJSON["dc_key"] =
+                        static_cast<Json::UInt64>(device.dc_key);
+                }
                 devicesJSON.append(deviceJSON);
             }
             segmentJSON["devices"] = devicesJSON;
@@ -621,6 +632,10 @@ int TransferMetadata::encodeSegmentDesc(const SegmentDesc &desc,
             deviceJSON["name"] = device.name;
             deviceJSON["lid"] = device.lid;
             deviceJSON["gid"] = device.gid;
+            if (device.dct_num != 0) {
+                deviceJSON["dct_num"] = device.dct_num;
+                deviceJSON["dc_key"] = static_cast<Json::UInt64>(device.dc_key);
+            }
             devicesJSON.append(deviceJSON);
         }
         segmentJSON["devices"] = devicesJSON;
@@ -737,6 +752,16 @@ int TransferMetadata::encodeSegmentDesc(const SegmentDesc &desc,
             endpointsJSON.append(endpoint);
         }
         rankInfoJSON["endpoints"] = endpointsJSON;
+        if (!desc.rank_info.endpoint_physical_ids.empty()) {
+            Json::Value endpointPhyIdsJSON(Json::arrayValue);
+            for (int32_t phy_id : desc.rank_info.endpoint_physical_ids) {
+                endpointPhyIdsJSON.append(phy_id);
+            }
+            rankInfoJSON["endpointPhyIds"] = endpointPhyIdsJSON;
+        }
+        if (!desc.rank_info.boot_id.empty()) {
+            rankInfoJSON["bootId"] = desc.rank_info.boot_id;
+        }
 
         segmentJSON["rank_info"] = rankInfoJSON;
     } else if (segmentJSON["protocol"] == "nvlink" ||
@@ -888,6 +913,14 @@ decodeMultiProtocolSegmentDesc(Json::Value &segmentJSON,
                     device.name = deviceJSON["name"].asString();
                     device.lid = deviceJSON["lid"].asUInt();
                     device.gid = deviceJSON["gid"].asString();
+                    if (deviceJSON.isMember("dct_num") &&
+                        deviceJSON["dct_num"].isUInt()) {
+                        device.dct_num = deviceJSON["dct_num"].asUInt();
+                    }
+                    if (deviceJSON.isMember("dc_key") &&
+                        deviceJSON["dc_key"].isUInt64()) {
+                        device.dc_key = deviceJSON["dc_key"].asUInt64();
+                    }
                     if (device.name.empty() || device.gid.empty()) {
                         LOG(WARNING) << "Corrupted segment descriptor, name "
                                      << segment_name << " protocol " << proto;
@@ -1088,6 +1121,14 @@ TransferMetadata::decodeSegmentDesc(Json::Value &segmentJSON,
             device.name = deviceJSON["name"].asString();
             device.lid = deviceJSON["lid"].asUInt();
             device.gid = deviceJSON["gid"].asString();
+            if (deviceJSON.isMember("dct_num") &&
+                deviceJSON["dct_num"].isUInt()) {
+                device.dct_num = deviceJSON["dct_num"].asUInt();
+            }
+            if (deviceJSON.isMember("dc_key") &&
+                deviceJSON["dc_key"].isUInt64()) {
+                device.dc_key = deviceJSON["dc_key"].asUInt64();
+            }
             if (device.name.empty() || device.gid.empty()) {
                 LOG(WARNING) << "Corrupted segment descriptor, name "
                              << segment_name << " protocol " << desc->protocol;
@@ -1310,6 +1351,19 @@ TransferMetadata::decodeSegmentDesc(Json::Value &segmentJSON,
                         endpointJSON.asString());
                 }
             }
+        }
+        if (rankInfoJSON.isMember("endpointPhyIds") &&
+            rankInfoJSON["endpointPhyIds"].isArray()) {
+            for (const auto &phyIdJSON : rankInfoJSON["endpointPhyIds"]) {
+                if (phyIdJSON.isInt()) {
+                    desc->rank_info.endpoint_physical_ids.push_back(
+                        phyIdJSON.asInt());
+                }
+            }
+        }
+        if (rankInfoJSON.isMember("bootId") &&
+            rankInfoJSON["bootId"].isString()) {
+            desc->rank_info.boot_id = rankInfoJSON["bootId"].asString();
         }
     } else if (desc->protocol == "cxl") {
         desc->cxl_name = segmentJSON["cxl_name"].asString();
@@ -1770,6 +1824,8 @@ TransferMetadata::getSegmentDescByID(SegmentID segment_id, bool force_update) {
                                              segment_desc)) {
             return old_desc;
         }
+        if (old_desc)
+            segment_desc->topology.continueRoundRobinFrom(old_desc->topology);
         segment_id_to_desc_map_[segment_id] = segment_desc;
         return segment_id_to_desc_map_[segment_id];
     } else {
@@ -1928,9 +1984,9 @@ int TransferMetadata::addRpcMetaEntry(const std::string &server_name,
         desc.metadata_version = nextWallTimeMetadataVersion(
             desc.metadata_version, published_version);
     }
-    local_rpc_meta_ = desc;
-
     if (p2p_handshake_mode_) {
+        local_rpc_meta_ = desc;
+        local_rpc_meta_.sockfd = -1;  // The daemon owns the P2P reservation.
         handshake_plugin_->registerOnMetadataCallBack(
             [this](const Json::Value &peer, Json::Value &local) -> int {
                 return receivePeerMetadata(peer, local);
@@ -1944,7 +2000,8 @@ int TransferMetadata::addRpcMetaEntry(const std::string &server_name,
                 return receivePeerProbe(peer, local);
             });
 
-        int rc = handshake_plugin_->startDaemon(desc.rpc_port, desc.sockfd);
+        int rc = handshake_plugin_->startDaemon(desc.rpc_port,
+                                                std::exchange(desc.sockfd, -1));
         if (rc != 0) {
             return rc;
         }
@@ -1957,21 +2014,39 @@ int TransferMetadata::addRpcMetaEntry(const std::string &server_name,
     rpcMetaJSON["rpc_port"] = static_cast<Json::UInt>(desc.rpc_port);
     rpcMetaJSON["metadata_version"] =
         static_cast<Json::UInt64>(desc.metadata_version);
-    if (!storage_plugin_->set(rpc_meta_prefix_ + server_name, rpcMetaJSON)) {
+    const std::string key = rpc_meta_prefix_ + server_name;
+    const auto set_result = storage_plugin_->setWithStatus(key, rpcMetaJSON);
+    if (set_result == MetadataSetResult::kRpcMetaConflict) {
+        LOG(WARNING) << "RPC metadata key already exists with a different "
+                        "value for "
+                     << server_name;
+        return ERR_RPC_META_CONFLICT;
+    }
+    if (set_result != MetadataSetResult::kSuccess) {
         LOG(ERROR) << "Failed to set location of " << server_name;
         return ERR_METADATA;
     }
+    published_rpc_meta_key_ = key;
+    published_rpc_meta_keys_.insert(key);
+    if (local_rpc_meta_.sockfd >= 0 && local_rpc_meta_.sockfd != desc.sockfd) {
+        close(std::exchange(local_rpc_meta_.sockfd, -1));
+    }
+    local_rpc_meta_ = desc;
+    desc.sockfd = -1;
     return 0;
 }
 
 int TransferMetadata::removeRpcMetaEntry(const std::string &server_name) {
-    if (p2p_handshake_mode_) {
+    const std::string key = rpc_meta_prefix_ + server_name;
+    if (p2p_handshake_mode_ || !published_rpc_meta_keys_.count(key)) {
         return 0;
     }
-    if (!storage_plugin_->remove(rpc_meta_prefix_ + server_name)) {
+    if (!storage_plugin_->remove(key)) {
         LOG(ERROR) << "Failed to remove location of " << server_name;
         return ERR_METADATA;
     }
+    published_rpc_meta_keys_.erase(key);
+    if (published_rpc_meta_key_ == key) published_rpc_meta_key_.clear();
     return 0;
 }
 
@@ -1980,6 +2055,7 @@ int TransferMetadata::rePublishRpcMetaEntry(const std::string &server_name) {
         return 0;
     }
     const std::string full_key = rpc_meta_prefix_ + server_name;
+    if (published_rpc_meta_key_ != full_key) return ERR_METADATA;
 
     Json::Value existing;
     uint64_t published_version = 0;
@@ -2103,6 +2179,11 @@ int TransferMetadata::startHandshakeDaemon(
             return receivePeerProbe(peer, local);
         });
 
+    // startDaemon consumes the descriptor, including on startup failure.
+    // Clear our ownership before the call so teardown cannot close a reused fd.
+    if (sockfd >= 0 && sockfd == local_rpc_meta_.sockfd) {
+        local_rpc_meta_.sockfd = -1;
+    }
     int rc = handshake_plugin_->startDaemon(listen_port, sockfd);
     if (rc != 0) {
         return rc;

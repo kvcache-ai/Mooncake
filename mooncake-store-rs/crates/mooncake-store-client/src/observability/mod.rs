@@ -2,8 +2,10 @@ mod cold_tier_exporter;
 mod cold_tier_registry;
 mod exporter;
 mod metadata;
+mod peer_rpc;
 mod process;
 mod profiling;
+pub(crate) use peer_rpc::install_peer_rpc_metrics;
 pub(crate) mod registry;
 
 use is_terminal::IsTerminal;
@@ -72,18 +74,26 @@ pub struct OperationTracker {
 
 impl OperationTracker {
     pub fn new(operation: &'static str) -> Self {
+        Self::with_profiling_span(operation, ProfilingSpan::start(operation))
+    }
+
+    pub(crate) fn new_detached(
+        operation: &'static str,
+        parent: Option<&profiling::ProfilingFrame>,
+    ) -> Self {
+        Self::with_profiling_span(operation, ProfilingSpan::start_detached(operation, parent))
+    }
+
+    fn with_profiling_span(operation: &'static str, mut profiling_span: ProfilingSpan) -> Self {
         let scope = default_scope(operation);
+        profiling_span.set_str("mooncake.scope", scope);
         Self {
             operation,
             scope,
             start: Instant::now(),
             bytes_in: 0,
             registry: registry::global_metrics_registry().clone(),
-            profiling_span: {
-                let mut span = ProfilingSpan::start(operation);
-                span.set_str("mooncake.scope", scope);
-                span
-            },
+            profiling_span,
             _inflight: InflightGuard::enter(operation, scope),
         }
     }
@@ -223,6 +233,7 @@ impl Drop for InflightGuard {
 }
 
 pub fn init_tracing(filter: Option<&str>) -> Result<()> {
+    install_peer_rpc_metrics();
     if TRACING_STATE.get().is_some() {
         return Ok(());
     }

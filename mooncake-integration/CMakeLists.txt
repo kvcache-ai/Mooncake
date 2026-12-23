@@ -194,8 +194,15 @@ if(WITH_STORE)
     store/store_py.cpp
     store/buffer_pool.cpp
     integration_utils.h)
+  if(TARGET mooncake_compression)
+    target_link_libraries(store PRIVATE mooncake_compression)
+    target_compile_definitions(store PRIVATE MOONCAKE_STORE_COMPRESSION)
+  endif()
   set_target_properties(store PROPERTIES OUTPUT_NAME "_store" INSTALL_RPATH
                                                               "$ORIGIN")
+  if(COMMAND mooncake_set_heavy_compile_target)
+    mooncake_set_heavy_compile_target(store)
+  endif()
   # transfer_engine provides TENT through tent_link_group. Linking tent
   # directly would move its dependencies outside that archive rescan group.
   if(USE_ASCEND_DIRECT)
@@ -226,7 +233,7 @@ if(WITH_STORE)
     # Py_Initialize so nanobind internals are set up (otherwise SEGFAULT).
     nanobind_build_library(store_key_py_nanobind-static)
     target_link_libraries(store_key_py_test PRIVATE store_key_py_nanobind-static
-                                                     Python3::Python)
+                                                    Python3::Python)
     add_test(NAME store_key_py_test COMMAND store_key_py_test)
   endif()
 endif()
@@ -374,15 +381,15 @@ endif()
 if(WITH_EP)
   install(TARGETS _ep LIBRARY DESTINATION ${MOONCAKE_PYTHON_INSTALL_DIR}
                               COMPONENT python)
-  if(USE_CUDA)
-    install(
-      FILES "${EP_PG_STAGING_DIR}/libmooncake_ep_device.so"
-      DESTINATION "${MOONCAKE_PYTHON_INSTALL_DIR}"
-      COMPONENT python)
+  if(USE_CUDA OR USE_MUSA)
+    if(USE_CUDA)
+      install(
+        FILES "${EP_PG_STAGING_DIR}/libmooncake_ep_device.so"
+        DESTINATION "${MOONCAKE_PYTHON_INSTALL_DIR}"
+        COMPONENT python)
+    endif()
 
-    # The CUDA EP JIT runs nvcc on the user's machine, so nvcc needs the kernel
-    # headers there too. Put them in the wheel, in a mooncake_ep_jit/ directory
-    # next to libmooncake_ep_device.so.
+    # Runtime EP JIT compilers need the kernel headers after installation.
     install(
       DIRECTORY "${CMAKE_BINARY_DIR}/mooncake_ep_jit/"
       DESTINATION "${MOONCAKE_PYTHON_INSTALL_DIR}/mooncake_ep_jit"

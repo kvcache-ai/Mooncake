@@ -1,5 +1,9 @@
 #pragma once
 
+#ifndef CUDA_VERSION
+#define CUDA_VERSION 12000
+#endif
+
 struct CUmod_st;
 struct CUfunc_st;
 struct CUctx_st;
@@ -9,12 +13,19 @@ using CUfunction = CUfunc_st*;
 using CUcontext = CUctx_st*;
 using CUstream = CUstream_st*;
 
-enum CUresult { CUDA_SUCCESS = 0, CUDA_ERROR_UNKNOWN = 999 };
+enum CUresult {
+    CUDA_SUCCESS = 0,
+    CUDA_ERROR_SHARED_OBJECT_SYMBOL_NOT_FOUND = 302,
+    CUDA_ERROR_SHARED_OBJECT_INIT_FAILED = 303,
+    CUDA_ERROR_UNKNOWN = 999
+};
 using CUjit_option = int;
 using CUlaunchAttributeID = int;
 
 constexpr CUlaunchAttributeID CU_LAUNCH_ATTRIBUTE_COOPERATIVE = 1;
 constexpr CUlaunchAttributeID CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION = 2;
+constexpr CUlaunchAttributeID
+    CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION = 6;
 enum CUfunction_attribute {
     CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES = 8
 };
@@ -25,6 +36,7 @@ enum CUfunction_attribute {
 
 union CUlaunchAttributeValue {
     int cooperative;
+    int programmaticStreamSerializationAllowed;
     struct {
         unsigned int x;
         unsigned int y;

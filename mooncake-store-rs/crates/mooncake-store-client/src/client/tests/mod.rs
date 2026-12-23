@@ -1,8 +1,9 @@
+use mooncake_store_lifecycle::NodeLifecycle;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::c_void;
 use std::fs;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex as StdMutex, OnceLock};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -27,18 +28,17 @@ use super::{
     align_up_u64, backend_store_cold_payload_batch, bootstrap_route_policy,
     cached_live_client_snapshot, compatibility_matches, control_bind_host, copy_into_region,
     decode_backend_payload, effective_route_policy, encode_backend_component,
-    encode_backend_payload, encode_lifecycle_state, flatten_slices, now_ms, payload_checksum,
-    record_success_metric, refresh_live_client_cache, restore_payload_from_cold_backing,
-    route_topk_from_tenant_spec, run_bounded_parallel_jobs, scatter_into_buffers,
-    shared_cold_tier_device_cache, shared_suspect_runtime_cache, stable_debug_log_sample,
-    startup_prewarm_delay, AllocationSpan, ColdObjectRead, ColdObjectWrite,
-    ColdTierBackendResolver, ColdTierKind, ColdTierOffloadMode, ColdTierOffloadPriorityConfig,
-    ColdTierRateLimitConfig, ColdTierTargetConfig, ColdTierWatermarkConfig, DeletePendingEntry,
-    LiveClientCache, LocalAllocatorAdapter, LocalAllocatorState, LocalAuthorityAdapter,
-    LocalDirPersistentStorageBackend, PendingEvictionPhase, PendingReclaim,
-    PersistentStorageBackend, ReplicaWriteTarget, ResolvedObject, RouteWriteGate, SegmentAllocator,
-    StorageOwnerColdTierConfig, StorageOwnerState, StoreState, SuspectRuntimeCache,
-    PENDING_EVICTION_RETRY_MAX_MS,
+    encode_backend_payload, flatten_slices, now_ms, payload_checksum, record_success_metric,
+    refresh_live_client_cache, restore_payload_from_cold_backing, route_topk_from_tenant_spec,
+    run_bounded_parallel_jobs, scatter_into_buffers, shared_cold_tier_device_cache,
+    shared_suspect_runtime_cache, stable_debug_log_sample, startup_prewarm_delay, AllocationSpan,
+    ColdObjectRead, ColdObjectWrite, ColdTierBackendResolver, ColdTierKind, ColdTierOffloadMode,
+    ColdTierOffloadPriorityConfig, ColdTierRateLimitConfig, ColdTierTargetConfig,
+    ColdTierWatermarkConfig, DeletePendingEntry, LiveClientCache, LocalAllocatorAdapter,
+    LocalAllocatorState, LocalAuthorityAdapter, LocalDirPersistentStorageBackend,
+    PendingEvictionPhase, PendingReclaim, PersistentStorageBackend, ReplicaWriteTarget,
+    ResolvedObject, RouteWriteGate, SegmentAllocator, SharedSuspectRuntimeCache,
+    StorageOwnerColdTierConfig, StorageOwnerState, StoreState, PENDING_EVICTION_RETRY_MAX_MS,
 };
 use crate::{
     control_plane::{
@@ -56,8 +56,8 @@ use mooncake_store_route::RouteAuthorityService;
 
 use mooncake_store_test_utils::transport::TestTransport;
 
-fn test_lifecycle_state(state: ClientLifecycleState) -> Arc<AtomicU8> {
-    Arc::new(AtomicU8::new(encode_lifecycle_state(state)))
+fn test_lifecycle_state(state: ClientLifecycleState) -> Arc<NodeLifecycle> {
+    Arc::new(NodeLifecycle::new(state))
 }
 
 fn test_route_write_gate() -> Arc<RouteWriteGate> {
@@ -1009,26 +1009,6 @@ impl MetadataBackend for RecoverableMetadataBackend {
         self.inner.update_segment_state(owner, segment, next)
     }
 
-    fn reserve_segment(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-        length_bytes: u64,
-    ) -> mooncake_store_core::Result<mooncake_store_core::SegmentReservation> {
-        self.inner.reserve_segment(owner, segment, length_bytes)
-    }
-
-    fn release_segment(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-        offset_bytes: u64,
-        length_bytes: u64,
-    ) -> mooncake_store_core::Result<()> {
-        self.inner
-            .release_segment(owner, segment, offset_bytes, length_bytes)
-    }
-
     fn get_object_route(
         &self,
         key: &ObjectKey,
@@ -1310,29 +1290,6 @@ impl MetadataBackend for NoHotPathMetadataBackend {
         self.inner.update_segment_state(owner, segment, next)
     }
 
-    fn reserve_segment(
-        &self,
-        _owner: &ClientRuntimeId,
-        _segment: &SegmentName,
-        _length_bytes: u64,
-    ) -> mooncake_store_core::Result<mooncake_store_core::SegmentReservation> {
-        Err(StoreError::Unsupported(
-            "metadata allocator hot path is disabled in this test".to_string(),
-        ))
-    }
-
-    fn release_segment(
-        &self,
-        _owner: &ClientRuntimeId,
-        _segment: &SegmentName,
-        _offset_bytes: u64,
-        _length_bytes: u64,
-    ) -> mooncake_store_core::Result<()> {
-        Err(StoreError::Unsupported(
-            "metadata allocator hot path is disabled in this test".to_string(),
-        ))
-    }
-
     fn get_object_route(
         &self,
         _key: &ObjectKey,
@@ -1572,28 +1529,6 @@ impl MetadataBackend for HotPathBlockedMetadataBackend {
         next: SegmentLifecycleState,
     ) -> mooncake_store_core::Result<()> {
         self.inner.update_segment_state(owner, segment, next)
-    }
-
-    fn reserve_segment(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-        length_bytes: u64,
-    ) -> mooncake_store_core::Result<mooncake_store_core::SegmentReservation> {
-        self.hot_path_error("reserve_segment")?;
-        self.inner.reserve_segment(owner, segment, length_bytes)
-    }
-
-    fn release_segment(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-        offset_bytes: u64,
-        length_bytes: u64,
-    ) -> mooncake_store_core::Result<()> {
-        self.hot_path_error("release_segment")?;
-        self.inner
-            .release_segment(owner, segment, offset_bytes, length_bytes)
     }
 
     fn get_object_route(
@@ -1851,26 +1786,6 @@ impl MetadataBackend for CountingMetadataBackend {
         next: SegmentLifecycleState,
     ) -> mooncake_store_core::Result<()> {
         self.inner.update_segment_state(owner, segment, next)
-    }
-
-    fn reserve_segment(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-        length_bytes: u64,
-    ) -> mooncake_store_core::Result<mooncake_store_core::SegmentReservation> {
-        self.inner.reserve_segment(owner, segment, length_bytes)
-    }
-
-    fn release_segment(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-        offset_bytes: u64,
-        length_bytes: u64,
-    ) -> mooncake_store_core::Result<()> {
-        self.inner
-            .release_segment(owner, segment, offset_bytes, length_bytes)
     }
 
     fn get_object_route(
@@ -2486,26 +2401,6 @@ impl MetadataBackend for FinalizeFailureMetadataBackend {
         self.inner.update_segment_state(owner, segment, next)
     }
 
-    fn reserve_segment(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-        length_bytes: u64,
-    ) -> mooncake_store_core::Result<mooncake_store_core::SegmentReservation> {
-        self.inner.reserve_segment(owner, segment, length_bytes)
-    }
-
-    fn release_segment(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-        offset_bytes: u64,
-        length_bytes: u64,
-    ) -> mooncake_store_core::Result<()> {
-        self.inner
-            .release_segment(owner, segment, offset_bytes, length_bytes)
-    }
-
     fn get_object_route(
         &self,
         key: &ObjectKey,
@@ -2678,6 +2573,38 @@ impl MetadataBackend for FinalizeFailureMetadataBackend {
 }
 
 impl MetadataBackend for BlockingCasMetadataBackend {
+    fn put_cold_tier_device_if_absent(
+        &self,
+        device: &mooncake_store_core::ColdTierDeviceRecord,
+    ) -> mooncake_store_core::Result<mooncake_store_core::ColdTierPutDeviceResult> {
+        self.inner.put_cold_tier_device_if_absent(device)
+    }
+
+    fn get_cold_tier_device(
+        &self,
+        device_id: &str,
+    ) -> mooncake_store_core::Result<Option<mooncake_store_core::ColdTierDeviceRecord>> {
+        self.inner.get_cold_tier_device(device_id)
+    }
+
+    fn update_cold_tier_device(
+        &self,
+        device_id: &str,
+        update: mooncake_store_core::ColdTierDeviceUpdate,
+    ) -> mooncake_store_core::Result<mooncake_store_core::ColdTierDeviceRecord> {
+        self.inner.update_cold_tier_device(device_id, update)
+    }
+
+    fn apply_cold_tier_usage_delta(
+        &self,
+        device_id: &str,
+        delta: mooncake_store_core::ColdTierUsageDelta,
+        updated_at_ms: u64,
+    ) -> mooncake_store_core::Result<mooncake_store_core::ColdTierDeviceRecord> {
+        self.inner
+            .apply_cold_tier_usage_delta(device_id, delta, updated_at_ms)
+    }
+
     fn route_namespace(&self) -> String {
         self.inner.route_namespace()
     }
@@ -2753,26 +2680,6 @@ impl MetadataBackend for BlockingCasMetadataBackend {
         next: SegmentLifecycleState,
     ) -> mooncake_store_core::Result<()> {
         self.inner.update_segment_state(owner, segment, next)
-    }
-
-    fn reserve_segment(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-        length_bytes: u64,
-    ) -> mooncake_store_core::Result<mooncake_store_core::SegmentReservation> {
-        self.inner.reserve_segment(owner, segment, length_bytes)
-    }
-
-    fn release_segment(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-        offset_bytes: u64,
-        length_bytes: u64,
-    ) -> mooncake_store_core::Result<()> {
-        self.inner
-            .release_segment(owner, segment, offset_bytes, length_bytes)
     }
 
     fn get_object_route(
@@ -3227,7 +3134,7 @@ fn test_storage_owner_state(
         &lease,
         control_client.clone(),
         live_client_cache.clone(),
-        Arc::new(Mutex::new(SuspectRuntimeCache::default())),
+        SharedSuspectRuntimeCache::default(),
     );
     Arc::new(StorageOwnerState::new(
         runtime.clone(),
@@ -4255,6 +4162,7 @@ fn remove_retries_after_route_delete_conflict_with_partial_multi_replica_handoff
     let owner_a_v2 = ClientRuntimeId::new("multi-replica-store-a", ClientEpoch(2));
     let owner_b_v1 = ClientRuntimeId::new("multi-replica-store-b", ClientEpoch(1));
     let mut route_v1 = ObjectRoute {
+        storage_policy: None,
         key: ObjectKey::from_logical_id(&object_id),
         namespace: None,
         logical_key: None,
@@ -4541,7 +4449,10 @@ fn observability_metrics_render_fast_batch_put_stages() {
     let metrics = render_prometheus_metrics();
     assert!(metrics.contains("operation=\"batch_put_stage_rank\",status=\"ok\""));
     assert!(metrics.contains("operation=\"batch_put_stage_reserve\",status=\"ok\""));
-    assert!(metrics.contains("operation=\"batch_put_stage_load_routes\",status=\"ok\""));
+    assert!(
+        !metrics.contains("operation=\"batch_put_stage_load_routes\",status=\"ok\""),
+        "quota-free batch put should skip the route preload"
+    );
     assert!(metrics.contains("operation=\"batch_put_stage_write\",status=\"ok\""));
     assert!(metrics.contains("operation=\"batch_put_stage_route_cas\",status=\"ok\""));
 }
@@ -4591,7 +4502,10 @@ fn observability_metrics_render_fast_batch_put_stages_for_shared_policy() {
     let metrics = render_prometheus_metrics();
     assert!(metrics.contains("operation=\"batch_put_stage_rank\",status=\"ok\""));
     assert!(metrics.contains("operation=\"batch_put_stage_reserve\",status=\"ok\""));
-    assert!(metrics.contains("operation=\"batch_put_stage_load_routes\",status=\"ok\""));
+    assert!(
+        !metrics.contains("operation=\"batch_put_stage_load_routes\",status=\"ok\""),
+        "quota-free shared-policy batch put should skip the route preload"
+    );
     assert!(metrics.contains("operation=\"batch_put_stage_write\",status=\"ok\""));
     assert!(metrics.contains("operation=\"batch_put_stage_route_cas\",status=\"ok\""));
 }
@@ -5918,10 +5832,7 @@ fn routed_read_probes_cached_remote_segment_before_reuse() {
         b"cached-probe-payload"
     );
     assert!(
-        reader
-            .suspect_runtime_cache
-            .lock()
-            .contains(store_a.runtime_id()),
+        reader.suspect_runtime_cache.contains(store_a.runtime_id()),
         "dead primary must be quarantined even when its segment handle is cached"
     );
     let repaired = reader
@@ -6858,20 +6769,18 @@ fn suspect_authority_quarantine_is_shared_across_clients() {
         true,
     );
     assert!(
-        suspect_runtime_cache.lock().contains(&dead_runtime),
+        suspect_runtime_cache.contains(&dead_runtime),
         "first reader should mark the dead replica runtime as suspect in the shared cache"
     );
     assert!(
         reader_a
             .suspect_runtime_cache
-            .lock()
             .contains(store_a.runtime_id()),
         "first reader should quarantine the failed storage runtime"
     );
     assert!(
         reader_b
             .suspect_runtime_cache
-            .lock()
             .contains(store_a.runtime_id()),
         "second reader should observe the shared quarantine entry"
     );
@@ -6928,6 +6837,7 @@ fn request_deadline_failure_does_not_quarantine_remote_runtime() {
         tenant: "default".to_string(),
         key: "deadline-key".to_string(),
         route: mooncake_store_core::ObjectRoute {
+            storage_policy: None,
             key: reader.scoped_key("default", "deadline-key"),
             version: RouteVersion(1),
             state: mooncake_store_core::RouteState::Active,
@@ -6954,10 +6864,7 @@ fn request_deadline_failure_does_not_quarantine_remote_runtime() {
     );
 
     assert!(
-        !reader
-            .suspect_runtime_cache
-            .lock()
-            .contains(store.runtime_id()),
+        !reader.suspect_runtime_cache.contains(store.runtime_id()),
         "request deadline exhaustion must not quarantine a runtime without a stall signal"
     );
 }
@@ -7138,10 +7045,7 @@ fn routed_put_retries_after_mid_transfer_failure_and_uses_surviving_peer() {
     assert_eq!(route.replicas.len(), 1);
     assert_eq!(route.replicas[0].owner, *store_b.runtime_id());
     assert!(
-        writer
-            .suspect_runtime_cache
-            .lock()
-            .contains(store_a.runtime_id()),
+        writer.suspect_runtime_cache.contains(store_a.runtime_id()),
         "failed write target should be quarantined before retrying placement"
     );
     assert_eq!(
@@ -7225,10 +7129,7 @@ fn routed_put_default_policy_retries_after_mid_transfer_failure() {
     assert_eq!(route.replicas.len(), 1);
     assert_eq!(route.replicas[0].owner, *store_b.runtime_id());
     assert!(
-        writer
-            .suspect_runtime_cache
-            .lock()
-            .contains(store_a.runtime_id()),
+        writer.suspect_runtime_cache.contains(store_a.runtime_id()),
         "failed write target should be quarantined before retrying placement"
     );
 }
@@ -7312,10 +7213,7 @@ fn routed_put_retries_past_default_limit_for_soft_preferred_owners() {
     assert_eq!(route.replicas[0].owner, *stores[5].runtime_id());
     for store in stores.iter().take(5) {
         assert!(
-            writer
-                .suspect_runtime_cache
-                .lock()
-                .contains(store.runtime_id()),
+            writer.suspect_runtime_cache.contains(store.runtime_id()),
             "failed write target should be quarantined before trying later soft owners"
         );
     }
@@ -7430,10 +7328,7 @@ fn routed_batch_put_from_retries_after_mid_transfer_failure_and_uses_surviving_p
         assert_eq!(route.replicas[0].owner, *store_b.runtime_id());
     }
     assert!(
-        writer
-            .suspect_runtime_cache
-            .lock()
-            .contains(store_a.runtime_id()),
+        writer.suspect_runtime_cache.contains(store_a.runtime_id()),
         "failed batch write target should be quarantined before retrying placement"
     );
     assert_eq!(
@@ -7488,7 +7383,7 @@ fn ambiguous_remote_write_failure_does_not_quarantine_every_target() {
         "test_ambiguous_remote_write_failure",
     );
 
-    let mut suspects = writer.suspect_runtime_cache.lock();
+    let suspects = &writer.suspect_runtime_cache;
     assert!(!suspects.contains(&runtime_a));
     assert!(!suspects.contains(&runtime_b));
 }
@@ -7582,10 +7477,7 @@ fn routed_put_skips_owner_with_full_publication_ledger() {
     assert_eq!(route.replicas.len(), 1);
     assert_eq!(route.replicas[0].owner, *store_b.runtime_id());
     assert!(
-        !writer
-            .suspect_runtime_cache
-            .lock()
-            .contains(store_a.runtime_id()),
+        !writer.suspect_runtime_cache.contains(store_a.runtime_id()),
         "allocator backpressure must not quarantine the saturated owner"
     );
 }
@@ -7840,10 +7732,7 @@ fn routed_batch_put_from_replans_after_membership_refresh_and_uses_new_runtime()
     assert_eq!(routes[0].replicas.len(), 1);
     assert_eq!(routes[0].replicas[0].owner, *store_b.runtime_id());
     assert!(
-        writer
-            .suspect_runtime_cache
-            .lock()
-            .contains(store_a.runtime_id()),
+        writer.suspect_runtime_cache.contains(store_a.runtime_id()),
         "failed stale target should be quarantined before replanning"
     );
     assert_eq!(
@@ -8000,6 +7889,471 @@ fn routed_batch_put_from_mixed_batch_keeps_live_targets_when_one_ranked_runtime_
             .expect("reader should fetch the second batch payload"),
         source_b
     );
+}
+
+#[test]
+fn batch_candidate_cursor_take_next_candidate_ordering_and_fallback() {
+    use super::{BatchCandidateCursor, ReplicaPlacementCandidate, ReplicaPlacementTarget};
+
+    let req_owner = ClientRuntimeId::new("req-owner", ClientEpoch(1));
+    let hint_owner = ClientRuntimeId::new("hint-owner", ClientEpoch(1));
+    let pref_owner = ClientRuntimeId::new("pref-owner", ClientEpoch(1));
+    let local_owner = ClientRuntimeId::new("local-owner", ClientEpoch(1));
+    let ranked_ok_a = ClientRuntimeId::new("ranked-a", ClientEpoch(1));
+    let ranked_suspect = ClientRuntimeId::new("ranked-suspect", ClientEpoch(1));
+    let ranked_ok_b = ClientRuntimeId::new("ranked-b", ClientEpoch(1));
+
+    let ranked_owners = vec![
+        hint_owner.clone(),
+        local_owner.clone(),
+        pref_owner.clone(),
+        ranked_ok_a.clone(),
+        ranked_ok_b.clone(),
+        ranked_suspect.clone(),
+        req_owner.clone(),
+    ];
+    let suspect_runtimes = BTreeSet::from([ranked_suspect.clone()]);
+
+    // Case 1: required preferred segment -> soft tenant policy hint -> preferred runtime
+    // -> preferred local -> ranked owners (skipping shared & suspect, no duplicate local fallback).
+    let shared_with_local = vec![
+        ReplicaPlacementCandidate {
+            target: ReplicaPlacementTarget::Segment {
+                storage_runtime: req_owner.clone(),
+                segment_name: SegmentName::new("seg-req"),
+            },
+            soft: false,
+        },
+        ReplicaPlacementCandidate {
+            target: ReplicaPlacementTarget::Segment {
+                storage_runtime: hint_owner.clone(),
+                segment_name: SegmentName::new("seg-hint"),
+            },
+            soft: true,
+        },
+        ReplicaPlacementCandidate {
+            target: ReplicaPlacementTarget::StorageRuntime(pref_owner.clone()),
+            soft: true,
+        },
+        ReplicaPlacementCandidate {
+            target: ReplicaPlacementTarget::StorageRuntime(local_owner.clone()),
+            soft: true,
+        },
+    ];
+    let shared_seen_with_local = BTreeSet::from([
+        req_owner.clone(),
+        hint_owner.clone(),
+        pref_owner.clone(),
+        local_owner.clone(),
+    ]);
+    let mut cursor = BatchCandidateCursor::new(
+        &[6, 5, 3, 1, 0, 4, 2],
+        true,
+        shared_seen_with_local.contains(&local_owner),
+        false,
+    );
+    let mut skipped_suspects = Vec::new();
+    let mut emitted = Vec::new();
+    while let Some(candidate) = cursor.take_next_candidate(
+        &shared_with_local,
+        &ranked_owners,
+        &shared_seen_with_local,
+        &suspect_runtimes,
+        &local_owner,
+        |owner| skipped_suspects.push(owner.clone()),
+    ) {
+        emitted.push((candidate.target.storage_runtime().clone(), candidate.soft));
+    }
+    assert_eq!(
+        emitted,
+        vec![
+            (req_owner.clone(), false),
+            (hint_owner.clone(), true),
+            (pref_owner.clone(), true),
+            (local_owner.clone(), true),
+            (ranked_ok_a.clone(), true),
+            (ranked_ok_b.clone(), true),
+        ]
+    );
+    assert_eq!(skipped_suspects, vec![ranked_suspect.clone()]);
+    assert!(!cursor.has_remaining_candidate(
+        &shared_with_local,
+        &ranked_owners,
+        &shared_seen_with_local,
+        &suspect_runtimes,
+        |_| {},
+    ));
+
+    // Case 2: prefer_local=false -> local fallback emitted after ranked when local not in ranked.
+    let shared_without_local = shared_with_local[..3].to_vec();
+    let shared_seen_without_local =
+        BTreeSet::from([req_owner.clone(), hint_owner.clone(), pref_owner.clone()]);
+    let mut cursor_fallback = BatchCandidateCursor::new(&[5, 3, 4], true, false, false);
+    let mut emitted_fallback = Vec::new();
+    while let Some(candidate) = cursor_fallback.take_next_candidate(
+        &shared_without_local,
+        &ranked_owners,
+        &shared_seen_without_local,
+        &suspect_runtimes,
+        &local_owner,
+        |_| {},
+    ) {
+        emitted_fallback.push((candidate.target.storage_runtime().clone(), candidate.soft));
+    }
+    assert_eq!(
+        emitted_fallback,
+        vec![
+            (req_owner.clone(), false),
+            (hint_owner.clone(), true),
+            (pref_owner.clone(), true),
+            (ranked_ok_a.clone(), true),
+            (ranked_ok_b.clone(), true),
+            (local_owner.clone(), true),
+        ]
+    );
+
+    // Case 3: local present in ranked & healthy -> emitted in ranked position, not duplicated at end.
+    let mut cursor_local_ranked = BatchCandidateCursor::new(&[3, 1, 4], true, false, false);
+    let mut emitted_local_ranked = Vec::new();
+    while let Some(candidate) = cursor_local_ranked.take_next_candidate(
+        &[],
+        &ranked_owners,
+        &BTreeSet::new(),
+        &suspect_runtimes,
+        &local_owner,
+        |_| {},
+    ) {
+        emitted_local_ranked.push(candidate.target.storage_runtime().clone());
+    }
+    assert_eq!(
+        emitted_local_ranked,
+        vec![
+            ranked_ok_a.clone(),
+            local_owner.clone(),
+            ranked_ok_b.clone()
+        ]
+    );
+
+    // Case 4: local present in ranked AND marked suspect -> skipped in ranked, still emitted as fallback.
+    let suspect_including_local = BTreeSet::from([local_owner.clone()]);
+    let mut cursor_local_suspect = BatchCandidateCursor::new(&[1, 3], true, false, false);
+    let mut emitted_local_suspect = Vec::new();
+    while let Some(candidate) = cursor_local_suspect.take_next_candidate(
+        &[],
+        &ranked_owners,
+        &BTreeSet::new(),
+        &suspect_including_local,
+        &local_owner,
+        |_| {},
+    ) {
+        emitted_local_suspect.push(candidate.target.storage_runtime().clone());
+    }
+    assert_eq!(
+        emitted_local_suspect,
+        vec![ranked_ok_a.clone(), local_owner.clone()]
+    );
+
+    // Case 5: all ranked suspect and local fallback disabled -> has_remaining_candidate is false.
+    let mut cursor_empty = BatchCandidateCursor::new(&[5], false, false, false);
+    assert!(!cursor_empty.has_remaining_candidate(
+        &[],
+        &ranked_owners,
+        &BTreeSet::new(),
+        &suspect_runtimes,
+        |_| {},
+    ));
+
+    // Case 6: dedup_ranked_owners=true deduplicates repeated runtime entries in ranked order.
+    let dup_owners = vec![
+        ranked_ok_a.clone(),
+        ranked_ok_a.clone(),
+        ranked_ok_b.clone(),
+        ranked_ok_b.clone(),
+    ];
+    let mut cursor_dedup = BatchCandidateCursor::new(&[0, 2, 1, 3], false, false, true);
+    let mut emitted_dedup = Vec::new();
+    while let Some(candidate) = cursor_dedup.take_next_candidate(
+        &[],
+        &dup_owners,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        &local_owner,
+        |_| {},
+    ) {
+        emitted_dedup.push(candidate.target.storage_runtime().clone());
+    }
+    assert_eq!(emitted_dedup, vec![ranked_ok_a, ranked_ok_b]);
+}
+
+#[test]
+fn routed_rank_many_indexed_matches_rank_many_and_batch_put_owners() {
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let store_a_transport = Arc::new(TestTransport::new("rank-indexed-store-a-segment"));
+    let store_b_transport = Arc::new(store_a_transport.peer("rank-indexed-store-b-segment"));
+    let store_c_transport = Arc::new(store_a_transport.peer("rank-indexed-store-c-segment"));
+    let writer_transport = Arc::new(store_a_transport.peer("rank-indexed-writer-segment"));
+    let planner = PlacementPlanner::new(metadata.clone()).require_label("storage", "true");
+
+    let store_a = StoreClientBuilder::new(metadata.clone(), "rank-indexed-store-a")
+        .state(ClientLifecycleState::Active)
+        .label("pool", "pool-a")
+        .label("storage", "true")
+        .route_control(RouteControlMode::MetadataOnly)
+        .transport(store_a_transport)
+        .local_memory(storage_config_with_bytes(64 * 1024))
+        .build(test_future_expiry_ms())
+        .expect("store-a build should succeed");
+    let store_b = StoreClientBuilder::new(metadata.clone(), "rank-indexed-store-b")
+        .state(ClientLifecycleState::Active)
+        .label("pool", "pool-a")
+        .label("storage", "true")
+        .route_control(RouteControlMode::MetadataOnly)
+        .transport(store_b_transport)
+        .local_memory(storage_config_with_bytes(64 * 1024))
+        .build(test_future_expiry_ms())
+        .expect("store-b build should succeed");
+    let store_c = StoreClientBuilder::new(metadata.clone(), "rank-indexed-store-c")
+        .state(ClientLifecycleState::Active)
+        .label("pool", "pool-a")
+        .label("storage", "true")
+        .route_control(RouteControlMode::MetadataOnly)
+        .transport(store_c_transport)
+        .local_memory(storage_config_with_bytes(64 * 1024))
+        .build(test_future_expiry_ms())
+        .expect("store-c build should succeed");
+    let writer = StoreClientBuilder::new(metadata.clone(), "rank-indexed-writer")
+        .state(ClientLifecycleState::Active)
+        .label("pool", "pool-a")
+        .label("storage", "false")
+        .route_control(RouteControlMode::MetadataOnly)
+        .transport(writer_transport)
+        .local_memory(rw_only_config())
+        .routed_writes(planner.clone(), 2)
+        .build(test_future_expiry_ms())
+        .expect("writer build should succeed");
+    store_a
+        .register_local_memory()
+        .expect("store-a memory should register");
+    store_b
+        .register_local_memory()
+        .expect("store-b memory should register");
+    store_c
+        .register_local_memory()
+        .expect("store-c memory should register");
+    writer
+        .register_local_memory()
+        .expect("writer memory should register");
+    wait_for_membership_convergence(&[&store_a, &store_b, &store_c, &writer]);
+
+    let keys: Vec<String> = (0..64)
+        .map(|idx| format!("indexed-put-key-{idx}"))
+        .collect();
+    let payloads: Vec<Vec<u8>> = (0..64)
+        .map(|idx| vec![(idx as u8).wrapping_mul(7).wrapping_add(13); 128])
+        .collect();
+    let refs: Vec<ObjectRef<'_>> = keys.iter().map(|key| ObjectRef::new(key)).collect();
+
+    let expected_plans = planner
+        .rank_many(&writer, &refs)
+        .expect("rank_many should succeed");
+    let indexed = planner
+        .rank_many_indexed(&writer, &refs)
+        .expect("rank_many_indexed should succeed");
+    for (object_index, expected) in expected_plans.iter().enumerate() {
+        let materialized: Vec<ClientRuntimeId> = indexed
+            .row(object_index)
+            .iter()
+            .map(|&idx| indexed.runtimes[idx].clone())
+            .collect();
+        assert_eq!(materialized, expected.owners);
+    }
+
+    let policy = ReplicationPolicy::new()
+        .replica_count(2)
+        .prefer_local(false);
+    let requests: Vec<PutRequest<'_>> = keys
+        .iter()
+        .zip(payloads.iter())
+        .map(|(key, value)| {
+            PutRequest::new(key.as_str(), value.as_slice()).replication(policy.clone())
+        })
+        .collect();
+    let routes = writer
+        .batch_put(&requests)
+        .expect("routed batch_put should succeed");
+    assert_eq!(routes.len(), keys.len());
+    for ((route, expected), (key, payload)) in routes
+        .iter()
+        .zip(expected_plans.iter())
+        .zip(keys.iter().zip(payloads.iter()))
+    {
+        let owners: Vec<ClientRuntimeId> = route
+            .replicas
+            .iter()
+            .map(|replica| replica.owner.clone())
+            .collect();
+        assert_eq!(owners, expected.owners[..2].to_vec());
+        assert_eq!(
+            writer
+                .get(key.as_str())
+                .expect("get should read back value"),
+            *payload
+        );
+    }
+}
+
+fn assert_hard_pin_recovers_suspect_owner_during_segment_lookup(with_alternate_owner: bool) {
+    let suffix = if with_alternate_owner {
+        "two-owners"
+    } else {
+        "single-owner"
+    };
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let store_a_transport = Arc::new(TestTransport::new(&format!(
+        "hard-pin-recover-{suffix}-a-segment"
+    )));
+    let writer_transport =
+        Arc::new(store_a_transport.peer(&format!("hard-pin-recover-{suffix}-writer-segment")));
+    let planner = PlacementPlanner::new(metadata.clone()).require_label("storage", "true");
+
+    let store_a = StoreClientBuilder::new(
+        metadata.clone(),
+        format!("hard-pin-recover-{suffix}-store-a"),
+    )
+    .state(ClientLifecycleState::Active)
+    .label("pool", "pool-a")
+    .label("storage", "true")
+    .route_control(RouteControlMode::MetadataOnly)
+    .live_client_sync_interval(Duration::from_secs(60))
+    .transport(store_a_transport.clone())
+    .local_memory(storage_config())
+    .build(test_future_expiry_ms())
+    .expect("store-a build should succeed");
+    store_a
+        .register_local_memory()
+        .expect("store-a memory should register");
+
+    let store_b = with_alternate_owner.then(|| {
+        let store_b_transport =
+            Arc::new(store_a_transport.peer(&format!("hard-pin-recover-{suffix}-b-segment")));
+        let client = StoreClientBuilder::new(
+            metadata.clone(),
+            format!("hard-pin-recover-{suffix}-store-b"),
+        )
+        .state(ClientLifecycleState::Active)
+        .label("pool", "pool-a")
+        .label("storage", "true")
+        .route_control(RouteControlMode::MetadataOnly)
+        .live_client_sync_interval(Duration::from_secs(60))
+        .transport(store_b_transport)
+        .local_memory(storage_config())
+        .build(test_future_expiry_ms())
+        .expect("store-b build should succeed");
+        client
+            .register_local_memory()
+            .expect("store-b memory should register");
+        client
+    });
+
+    let writer = StoreClientBuilder::new(
+        metadata.clone(),
+        format!("hard-pin-recover-{suffix}-writer"),
+    )
+    .state(ClientLifecycleState::Active)
+    .label("pool", "pool-a")
+    .label("storage", "false")
+    .route_control(RouteControlMode::MetadataOnly)
+    .live_client_sync_interval(Duration::from_secs(60))
+    .transport(writer_transport)
+    .local_memory(rw_only_config())
+    .routed_writes(planner, 1)
+    .build(test_future_expiry_ms())
+    .expect("writer build should succeed");
+    writer
+        .register_local_memory()
+        .expect("writer memory should register");
+
+    if let Some(store_b) = store_b.as_ref() {
+        wait_for_membership_convergence(&[&store_a, store_b, &writer]);
+    } else {
+        wait_for_membership_convergence(&[&store_a, &writer]);
+    }
+
+    let store_a_segment = store_a
+        .segment_name()
+        .expect("store-a segment name should exist");
+    let stale_lease = store_a.lease();
+
+    // Mark store-a suspect with an already-elapsed quarantine while keeping its stale lease
+    // inside `writer.live_client_cache`. During `batch_put`:
+    // 1. `rank_many_indexed` reconciles against the cached `stale_lease`, keeping store-a
+    //    suspect and excluding it from ranked candidates.
+    // 2. `lookup_preferred_segment` misses store-a on its cached pass, then force-refreshes
+    //    metadata, observes `renewed_lease`, and clears store-a's suspect entry.
+    let elapsed = Instant::now() - Duration::from_millis(1);
+    writer
+        .suspect_runtime_cache
+        .mark(store_a.runtime_id().clone(), elapsed, Some(&stale_lease));
+    let mut cached_leases = vec![stale_lease.clone(), writer.lease()];
+    if let Some(store_b) = store_b.as_ref() {
+        cached_leases.push(store_b.lease());
+    }
+    writer.live_client_cache.lock().store(cached_leases);
+
+    // Renew store-a's lease in metadata so the forced refresh clears the suspect entry.
+    let mut renewed_lease = stale_lease;
+    renewed_lease.expires_at_ms = renewed_lease.expires_at_ms.saturating_add(1);
+    metadata
+        .upsert_client_lease(&renewed_lease)
+        .expect("renewed store-a lease should upsert");
+    assert!(
+        writer.runtime_is_suspect(store_a.runtime_id()),
+        "store-a must remain suspect before batch_put ({suffix})"
+    );
+
+    let key = format!("hard-pin-recover-key-{suffix}");
+    let payload = b"hard-pin-recovered-payload";
+    let policy = ReplicationPolicy::new()
+        .replica_count(1)
+        .prefer_local(false)
+        .with_soft_pin(false)
+        .preferred_segment(store_a_segment.0.as_str());
+    let routes = writer
+        .batch_put(&[PutRequest::new(key.as_str(), payload.as_slice()).replication(policy)])
+        .unwrap_or_else(|err| {
+            panic!(
+                "batch_put should resolve and write to the recovered hard-pinned segment ({suffix}): {err}"
+            )
+        });
+
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0].replicas.len(), 1);
+    assert_eq!(
+        routes[0].replicas[0].owner,
+        *store_a.runtime_id(),
+        "hard-pinned batch_put must route to recovered store-a ({suffix})"
+    );
+    assert_eq!(routes[0].replicas[0].segment_name, store_a_segment);
+    assert!(
+        !writer.runtime_is_suspect(store_a.runtime_id()),
+        "suspect entry should be cleared after forced refresh observes renewed lease ({suffix})"
+    );
+    assert_eq!(
+        writer
+            .get(key.as_str())
+            .expect("reader should fetch recovered hard-pinned payload"),
+        payload
+    );
+}
+
+#[test]
+fn routed_batch_put_hard_pin_recovers_suspect_owner_during_segment_lookup() {
+    assert_hard_pin_recovers_suspect_owner_during_segment_lookup(true);
+}
+
+#[test]
+fn routed_batch_put_hard_pin_recovers_only_suspect_owner_during_segment_lookup() {
+    assert_hard_pin_recovers_suspect_owner_during_segment_lookup(false);
 }
 
 #[test]
@@ -8680,6 +9034,9 @@ fn embedded_wrh_query_route_repairs_divergent_authorities_from_old_authority() {
     assert_eq!(stale_route.version, RouteVersion(1));
 
     writer
+        .remove("route-repair-stale-old", false)
+        .expect("remove before recreate should succeed");
+    writer
         .put_with_policy(
             "route-repair-stale-old",
             b"route-repair-stale-old-v2",
@@ -8927,7 +9284,7 @@ fn routed_batch_io_works_when_metadata_hot_paths_are_disabled() {
         .register_local_memory()
         .expect("storage memory should register");
 
-    let router = StoreClientBuilder::new(metadata.clone(), "router-hot-batch")
+    let mut router = StoreClientBuilder::new(metadata.clone(), "router-hot-batch")
         .state(ClientLifecycleState::Active)
         .label("pool", "pool-a")
         .label("storage", "false")
@@ -8958,6 +9315,9 @@ fn routed_batch_io_works_when_metadata_hot_paths_are_disabled() {
         .expect("reader memory should register");
 
     wait_for_membership_convergence(&[&storage, &router, &reader]);
+
+    let route_directory = Arc::new(CountingRouteDirectory::new(router.route_directory.clone()));
+    router.route_directory = route_directory.clone();
 
     let first = router
         .batch_put(&[
@@ -8999,7 +9359,43 @@ fn routed_batch_io_works_when_metadata_hot_paths_are_disabled() {
         ]
     );
 
-    let second = router
+    let route_reads_before = route_directory.get_object_routes_calls();
+    let duplicate_statuses = router.batch_put_statuses(&[
+        PutRequest::new("hot-batch-duplicate", b"first")
+            .tenant("tenant-a")
+            .replication(ReplicationPolicy::new().prefer_local(false)),
+        PutRequest::new("hot-batch-duplicate", b"second")
+            .tenant("tenant-a")
+            .replication(ReplicationPolicy::new().prefer_local(false)),
+        PutRequest::new("hot-batch-independent", b"third")
+            .tenant("tenant-a")
+            .replication(ReplicationPolicy::new().prefer_local(false)),
+    ]);
+    assert!(duplicate_statuses[0].is_ok());
+    assert!(matches!(
+        duplicate_statuses[1],
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(duplicate_statuses[2].is_ok());
+    assert_eq!(
+        route_directory.get_object_routes_calls() - route_reads_before,
+        0,
+        "quota-free duplicate filtering should keep unique items off route lookup"
+    );
+    assert_eq!(
+        reader
+            .get_in_tenant("tenant-a", "hot-batch-duplicate")
+            .expect("reader should see first duplicate payload"),
+        b"first"
+    );
+    assert_eq!(
+        reader
+            .get_in_tenant("tenant-a", "hot-batch-independent")
+            .expect("reader should see independent payload"),
+        b"third"
+    );
+
+    let error = router
         .batch_put(&[
             PutRequest::new("hot-batch-a", b"alpha-1")
                 .tenant("tenant-a")
@@ -9011,8 +9407,8 @@ fn routed_batch_io_works_when_metadata_hot_paths_are_disabled() {
                 .tenant("tenant-a")
                 .replication(ReplicationPolicy::new().prefer_local(false)),
         ])
-        .expect("overwrite batch routed put should succeed");
-    assert_eq!(second.len(), 3);
+        .expect_err("duplicate batch routed put must fail");
+    assert!(matches!(error, StoreError::Conflict(_)));
 
     let mut buf_a = [0u8; 7];
     let mut buf_b = [0u8; 7];
@@ -9025,13 +9421,13 @@ fn routed_batch_io_works_when_metadata_hot_paths_are_disabled() {
         ])
         .expect("reader batch_get_into should succeed");
     assert_eq!(sizes, vec![7, 7, 7]);
-    assert_eq!(&buf_a, b"alpha-1");
-    assert_eq!(&buf_b, b"beta-11");
-    assert_eq!(&buf_c, b"gamma-1");
+    assert_eq!(&buf_a, b"alpha-0");
+    assert_eq!(&buf_b, b"beta-00");
+    assert_eq!(&buf_c, b"gamma-0");
 }
 
 #[test]
-fn routed_batch_put_from_treats_route_conflicts_as_per_key_success() {
+fn routed_batch_put_from_returns_conflict_to_the_losing_writer() {
     let inner = Arc::new(InMemoryMetadataBackend::new());
     let blocking = Arc::new(BlockingCasMetadataBackend::new(
         inner,
@@ -9142,18 +9538,14 @@ fn routed_batch_put_from_treats_route_conflicts_as_per_key_success() {
         );
         blocking.release_blocked_cas();
 
-        let routes_a = writer_a_result
-            .join()
-            .expect("writer-a thread should join")
-            .expect("writer-a conflict loser should still succeed");
-        let routes_b = writer_b_result
-            .join()
-            .expect("writer-b thread should join")
-            .expect("writer-b conflict loser should still succeed");
-        assert_eq!(routes_a.len(), 1);
-        assert_eq!(routes_b.len(), 1);
-        assert_eq!(routes_a[0].key, routes_b[0].key);
-        assert_eq!(routes_a[0].version, routes_b[0].version);
+        let result_a = writer_a_result.join().expect("writer-a thread should join");
+        let result_b = writer_b_result.join().expect("writer-b thread should join");
+        assert_eq!(result_a.is_ok() as usize + result_b.is_ok() as usize, 1);
+        let conflict = result_a
+            .err()
+            .or_else(|| result_b.err())
+            .expect("one conflict");
+        assert!(matches!(conflict, StoreError::Conflict(_)));
     });
 
     let value = reader
@@ -9166,7 +9558,7 @@ fn routed_batch_put_from_treats_route_conflicts_as_per_key_success() {
 }
 
 #[test]
-fn routed_batch_put_from_rechecks_active_route_when_conflict_omits_current() {
+fn routed_batch_put_from_returns_conflict_when_cas_omits_current() {
     let inner = Arc::new(InMemoryMetadataBackend::new());
     let blocking = Arc::new(BlockingCasMetadataBackend::new(
         inner,
@@ -9283,18 +9675,14 @@ fn routed_batch_put_from_rechecks_active_route_when_conflict_omits_current() {
         );
         blocking.release_blocked_cas();
 
-        let routes_a = writer_a_result
-            .join()
-            .expect("writer-a thread should join")
-            .expect("writer-a conflict loser should still succeed after recheck");
-        let routes_b = writer_b_result
-            .join()
-            .expect("writer-b thread should join")
-            .expect("writer-b conflict loser should still succeed after recheck");
-        assert_eq!(routes_a.len(), 1);
-        assert_eq!(routes_b.len(), 1);
-        assert_eq!(routes_a[0].key, routes_b[0].key);
-        assert_eq!(routes_a[0].version, routes_b[0].version);
+        let result_a = writer_a_result.join().expect("writer-a thread should join");
+        let result_b = writer_b_result.join().expect("writer-b thread should join");
+        assert_eq!(result_a.is_ok() as usize + result_b.is_ok() as usize, 1);
+        let conflict = result_a
+            .err()
+            .or_else(|| result_b.err())
+            .expect("one conflict");
+        assert!(matches!(conflict, StoreError::Conflict(_)));
     });
 
     let value = reader
@@ -9307,7 +9695,7 @@ fn routed_batch_put_from_rechecks_active_route_when_conflict_omits_current() {
 }
 
 #[test]
-fn routed_batch_put_from_uses_bounded_recheck_for_empty_conflict() {
+fn routed_batch_put_from_rejects_an_existing_route() {
     let inner = Arc::new(InMemoryMetadataBackend::new());
     let metadata: Arc<dyn MetadataBackend> = inner.clone();
     let storage_transport = Arc::new(TestTransport::new(
@@ -9354,6 +9742,7 @@ fn routed_batch_put_from_uses_bounded_recheck_for_empty_conflict() {
         .segment_name()
         .expect("storage segment should exist");
     let mut route = ObjectRoute {
+        storage_policy: None,
         key: ObjectKey::from_logical_id(&object_id),
         namespace: None,
         logical_key: None,
@@ -9394,7 +9783,7 @@ fn routed_batch_put_from_uses_bounded_recheck_for_empty_conflict() {
     writer
         .register_buffer(source.as_mut_ptr().cast(), source.len())
         .expect("writer source buffer should register");
-    let routes = writer
+    let error = writer
         .batch_put_from(&[
             PutFromRequest::new(key, source.as_ptr().cast(), source.len()).replication(
                 ReplicationPolicy::new()
@@ -9403,16 +9792,15 @@ fn routed_batch_put_from_uses_bounded_recheck_for_empty_conflict() {
                     .preferred_storage_owner(storage.runtime_id().storage_key()),
             ),
         ])
-        .expect("empty conflict should use bounded recheck to find active route");
+        .expect_err("existing route must reject put");
 
-    assert_eq!(routes.len(), 1);
-    assert_eq!(routes[0].version, RouteVersion(1));
-    assert_eq!(empty_conflict_route_directory.bounded_reads(), 1);
+    assert!(matches!(error, StoreError::Conflict(_)));
+    assert_eq!(empty_conflict_route_directory.bounded_reads(), 0);
     assert!(
         writer
             .batch_is_exist(&[ObjectRef::new(key)])
             .expect("exist check should succeed")[0],
-        "active route found by bounded conflict recheck must stay visible"
+        "existing active route must stay visible"
     );
 }
 
@@ -10811,6 +11199,194 @@ fn batch_get_chunks_remote_reads_when_scratch_window_is_small() {
 }
 
 #[test]
+fn batch_get_into_small_scratch_uses_full_window_and_falls_back_on_oversized() {
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let writer_transport = Arc::new(TestTransport::new("writer-get-chunk-size-seg"));
+    let reader_transport = Arc::new(writer_transport.peer("reader-get-chunk-size-seg"));
+    let remote_owner = publish_storage_node_with_capacity(
+        &metadata,
+        &writer_transport,
+        "storage-get-chunk-size",
+        "seg-get-chunk-size",
+        "pool-a",
+        8192,
+        64,
+    );
+    let writer = StoreClientBuilder::new(metadata.clone(), "writer-get-chunk-size")
+        .state(ClientLifecycleState::Active)
+        .label("pool", "pool-a")
+        .label("storage", "false")
+        .live_client_sync_interval(fast_live_client_sync_interval())
+        .transport(writer_transport)
+        .local_memory(storage_config())
+        .build(test_future_expiry_ms())
+        .expect("writer build should succeed");
+    let reader = StoreClientBuilder::new(metadata, "reader-get-chunk-size")
+        .request_timeout(Duration::from_millis(250))
+        .state(ClientLifecycleState::Active)
+        .label("pool", "pool-a")
+        .label("storage", "false")
+        .live_client_sync_interval(fast_live_client_sync_interval())
+        .transport(reader_transport.clone())
+        .local_memory(storage_config_with_layout(4096, 128, 64))
+        .build(test_future_expiry_ms())
+        .expect("reader build should succeed");
+    wait_for_membership_convergence(&[&writer, &reader]);
+
+    let policy = ReplicationPolicy::new()
+        .prefer_local(false)
+        .preferred_storage_owner(remote_owner.storage_key());
+    let p0 = vec![0x11u8; 64];
+    let p1 = vec![0x22u8; 64];
+    let p2 = vec![0x33u8; 64];
+    let p_big = vec![0x44u8; 256];
+    writer
+        .batch_put(&[
+            PutRequest::new("g-0", &p0).replication(policy.clone()),
+            PutRequest::new("g-1", &p1).replication(policy.clone()),
+            PutRequest::new("g-2", &p2).replication(policy.clone()),
+            PutRequest::new("g-big", &p_big).replication(policy),
+        ])
+        .expect("remote batch put should succeed");
+
+    // 128B scratch with 3 x 64B items uses 100% of scratch: [2, 1] chunks (128B then 64B).
+    let mut b0 = vec![0u8; 64];
+    let mut b1 = vec![0u8; 64];
+    let mut b2 = vec![0u8; 64];
+    let sizes = reader
+        .batch_get_into(&mut [
+            GetRequest::new("g-0", &mut b0),
+            GetRequest::new("g-1", &mut b1),
+            GetRequest::new("g-2", &mut b2),
+        ])
+        .expect("batch_get_into should chunk into 2 + 1");
+    assert_eq!(sizes, vec![64, 64, 64]);
+    assert_eq!(b0, p0);
+    assert_eq!(b1, p1);
+    assert_eq!(b2, p2);
+    let submitted_sizes = reader_transport.submitted_batch_sizes();
+    assert!(
+        submitted_sizes.windows(2).any(|w| w == [2, 1]),
+        "expected [2, 1] full-window chunking, got {submitted_sizes:?}"
+    );
+
+    // Mixed batch with an oversized 256B item (> 128B scratch) falls back cleanly.
+    let mut m0 = vec![0u8; 64];
+    let mut m_big = vec![0u8; 256];
+    let mut m2 = vec![0u8; 64];
+    let sizes = reader
+        .batch_get_into(&mut [
+            GetRequest::new("g-0", &mut m0),
+            GetRequest::new("g-big", &mut m_big),
+            GetRequest::new("g-2", &mut m2),
+        ])
+        .expect("mixed oversized batch_get_into should succeed");
+    assert_eq!(sizes, vec![64, 256, 64]);
+    assert_eq!(m0, p0);
+    assert_eq!(m_big, p_big);
+    assert_eq!(m2, p2);
+
+    // Temporary exhaustion must not register each destination as a fallback.
+    let held = reader
+        .state
+        .lock()
+        .memory_ref()
+        .unwrap()
+        .plan_scratch(&[128])
+        .unwrap();
+    let before = reader_transport.submitted_batch_sizes();
+    let error = reader
+        .batch_get_into(&mut [GetRequest::new("g-0", &mut b0)])
+        .unwrap_err();
+    assert!(error.to_string().contains("scratch"));
+    assert_eq!(reader_transport.submitted_batch_sizes(), before);
+    drop(held);
+    b0.fill(0);
+    reader
+        .batch_get_into(&mut [GetRequest::new("g-0", &mut b0)])
+        .unwrap();
+    assert_eq!(b0, p0);
+}
+
+#[test]
+fn routed_batch_put_constrained_scratch_multi_tenant_parity() {
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let transport = Arc::new(TestTransport::new("writer-constrained-scratch-seg"));
+    let reader_transport = Arc::new(transport.peer("reader-constrained-scratch-seg"));
+    let remote_owner = publish_storage_node_with_capacity(
+        &metadata,
+        &transport,
+        "storage-constrained-scratch",
+        "seg-constrained-scratch",
+        "pool-a",
+        64 * 1024,
+        64,
+    );
+    let planner = PlacementPlanner::new(metadata.clone()).require_label("storage", "true");
+    let writer = StoreClientBuilder::new(metadata.clone(), "writer-constrained-scratch")
+        .state(ClientLifecycleState::Active)
+        .label("pool", "pool-a")
+        .label("storage", "false")
+        .live_client_sync_interval(fast_live_client_sync_interval())
+        .transport(transport.clone())
+        .local_memory(storage_config_with_layout(4096, 64, 64))
+        .routed_writes(planner, 1)
+        .build(test_future_expiry_ms())
+        .expect("writer build should succeed");
+    let reader = StoreClientBuilder::new(metadata, "reader-constrained-scratch")
+        .state(ClientLifecycleState::Active)
+        .label("pool", "pool-a")
+        .label("storage", "false")
+        .live_client_sync_interval(fast_live_client_sync_interval())
+        .transport(reader_transport)
+        .local_memory(storage_config_with_layout(4096, 256, 64))
+        .build(test_future_expiry_ms())
+        .expect("reader build should succeed");
+    wait_for_membership_convergence(&[&writer, &reader]);
+
+    let policy = ReplicationPolicy::new()
+        .prefer_local(false)
+        .preferred_storage_owner(remote_owner.storage_key());
+    let keys: Vec<String> = (0..16).map(|i| format!("cs-key-{i:02}")).collect();
+    let payloads: Vec<Vec<u8>> = (0..16)
+        .map(|i| (0..64).map(|j| ((i * 13 + j) & 0xff) as u8).collect())
+        .collect();
+    let reqs: Vec<PutRequest<'_>> = keys
+        .iter()
+        .zip(payloads.iter())
+        .enumerate()
+        .map(|(i, (k, p))| {
+            PutRequest::new(k.as_str(), p.as_slice())
+                .tenant(if i % 2 == 0 { "tenant-a" } else { "tenant-b" })
+                .replication(policy.clone())
+        })
+        .collect();
+    let routes = writer
+        .batch_put(&reqs)
+        .expect("constrained-scratch batch_put should succeed");
+    assert_eq!(routes.len(), 16);
+
+    let mut out: Vec<Vec<u8>> = (0..16).map(|_| vec![0u8; 64]).collect();
+    let mut greqs: Vec<GetRequest<'_>> = keys
+        .iter()
+        .zip(out.iter_mut())
+        .enumerate()
+        .map(|(i, (k, b))| {
+            GetRequest::new(k.as_str(), b.as_mut_slice()).tenant(if i % 2 == 0 {
+                "tenant-a"
+            } else {
+                "tenant-b"
+            })
+        })
+        .collect();
+    let lens = reader
+        .batch_get_into(&mut greqs)
+        .expect("batch_get_into should read all constrained-scratch writes");
+    assert_eq!(lens, vec![64; 16]);
+    assert_eq!(out, payloads);
+}
+
+#[test]
 fn batch_get_into_falls_back_to_direct_when_value_exceeds_scratch() {
     let metadata = Arc::new(InMemoryMetadataBackend::new());
     let writer_transport = Arc::new(TestTransport::new("writer-batch-direct-segment"));
@@ -11105,7 +11681,7 @@ fn local_only_batch_put_from_uses_registered_batch_write_path() {
     assert_eq!(
         route_directory.get_object_routes_calls(),
         0,
-        "accept-existing batch_put_from should skip the publish-stage route preload"
+        "quota-free create-only batch_put_from should skip route preload"
     );
 
     let metrics = render_prometheus_metrics();
@@ -12457,6 +13033,7 @@ fn eviction_stale_prepass_keeps_same_key_pending_stale_tracked() {
         length_bytes: pending_reservation.length_bytes,
     };
     let local_route = |version: u64, reservation: &SegmentReservation| ObjectRoute {
+        storage_policy: None,
         key: key.clone(),
         namespace: None,
         logical_key: Some("mixed-pending-key".to_string()),
@@ -12490,6 +13067,7 @@ fn eviction_stale_prepass_keeps_same_key_pending_stale_tracked() {
         .mark_pending_reservation(&pending_reservation, now_ms().saturating_add(60_000));
 
     let successor_route = ObjectRoute {
+        storage_policy: None,
         key: key.clone(),
         namespace: None,
         logical_key: Some("mixed-pending-key".to_string()),
@@ -13847,7 +14425,7 @@ fn suspect_runtime_cache_requires_fresh_lease_before_recovery() {
         expires_at_ms: test_future_expiry_ms(),
     };
     let elapsed = Instant::now() - Duration::from_millis(1);
-    let mut cache = SuspectRuntimeCache::default();
+    let cache = SharedSuspectRuntimeCache::default();
     cache.mark(runtime.clone(), elapsed, Some(&lease));
     cache.reconcile_with_leases(std::slice::from_ref(&lease));
     assert!(cache.contains(&runtime));
@@ -13857,7 +14435,7 @@ fn suspect_runtime_cache_requires_fresh_lease_before_recovery() {
     cache.reconcile_with_leases(&[renewed]);
     assert!(!cache.contains(&runtime));
 
-    let mut cache = SuspectRuntimeCache::default();
+    let cache = SharedSuspectRuntimeCache::default();
     cache.mark(runtime.clone(), elapsed, Some(&lease));
     let mut moved = lease.clone();
     moved.endpoints.labels.insert(
@@ -14701,7 +15279,7 @@ fn dynamic_max_objects_shrink_allows_non_worsening_overwrite() {
     }
 
     client
-        .put("seed-00", b"x")
+        .put_object_with_mode(&ObjectRef::new("seed-00"), b"x", None, false)
         .expect("overwriting an existing object should remain admissible after shrink");
 
     let quota_after_overwrite = metadata
@@ -14815,10 +15393,10 @@ fn namespace_quota_overwrite_uses_committed_delta() {
         .put("key", b"1234")
         .expect("initial put should succeed");
     client
-        .put("key", b"12345")
+        .put_object_with_mode(&ObjectRef::new("key"), b"12345", None, false)
         .expect("same object should grow by one byte within quota");
     let error = client
-        .put("key", b"123456")
+        .put_object_with_mode(&ObjectRef::new("key"), b"123456", None, false)
         .expect_err("same object should fail once growth exceeds remaining quota");
     assert!(matches!(
         error,
@@ -16585,6 +17163,7 @@ fn pending_reclaims_split_cold_backing_from_hot_replica_releases() {
     let hot_owner = client.runtime_id().clone();
     let cold_owner = ClientRuntimeId::new("split-reclaim-cold-owner", ClientEpoch(7));
     let route = ObjectRoute {
+        storage_policy: None,
         key: ObjectKey::new("tenant-a::cold-delete"),
         namespace: None,
         logical_key: None,
@@ -17758,7 +18337,7 @@ fn evacuation_blocks_stale_release_after_incomplete_owner_scan() {
                 .expect("control client should build"),
         ),
         live_client_cache,
-        Arc::new(Mutex::new(SuspectRuntimeCache::default())),
+        SharedSuspectRuntimeCache::default(),
     );
     client.route_directory = route_directory;
 
@@ -18191,6 +18770,7 @@ fn local_read_prefers_replica_target_offset_over_segment_offset() {
 
     let object_id = LogicalObjectId::new(NamespaceScope::default(), key);
     let mut route = ObjectRoute {
+        storage_policy: None,
         key: ObjectKey::from_logical_id(&object_id),
         namespace: None,
         logical_key: None,
@@ -18272,10 +18852,10 @@ fn stale_route_checksum_mismatch_refreshes_to_latest_route() {
         .put(key, b"aaaaaaaa")
         .expect("first overwrite put should succeed");
     let _route_v2 = store
-        .put(key, b"bbbbbbbb")
+        .put_object_with_mode(&ObjectRef::new(key), b"bbbbbbbb", None, false)
         .expect("second overwrite put should succeed");
     let route_v3 = store
-        .put(key, b"cccccccc")
+        .put_object_with_mode(&ObjectRef::new(key), b"cccccccc", None, false)
         .expect("third overwrite put should succeed");
     assert_eq!(
         route_v3.replicas[0].segment_offset, route_v1.replicas[0].segment_offset,
@@ -18389,13 +18969,16 @@ fn stale_route_transport_failure_refreshes_to_republished_route() {
     assert_eq!(route_v1.replicas[0].owner, *store_a.runtime_id());
 
     let route_v2 = writer
-        .put_with_policy(
-            "refresh-route-key",
+        .put_object_with_mode(
+            &ObjectRef::new("refresh-route-key"),
             b"route-b",
-            &ReplicationPolicy::new()
-                .replica_count(1)
-                .prefer_local(false)
-                .preferred_storage_owners([store_b.runtime_id().storage_key()]),
+            Some(
+                &ReplicationPolicy::new()
+                    .replica_count(1)
+                    .prefer_local(false)
+                    .preferred_storage_owners([store_b.runtime_id().storage_key()]),
+            ),
+            false,
         )
         .expect("overwrite route should land on store-b");
     assert_eq!(route_v2.replicas[0].owner, *store_b.runtime_id());
@@ -19328,6 +19911,7 @@ fn readable_replica_selection_prefers_local_survivor() {
     let remote_segment = remote.segment_name().expect("remote segment should exist");
     let local_segment = local.segment_name().expect("local segment should exist");
     let route = ObjectRoute {
+        storage_policy: None,
         key: ObjectKey::new("default::local-survivor-key"),
         namespace: None,
         logical_key: None,
@@ -19763,6 +20347,7 @@ fn evacuate_owned_replicas_reads_the_draining_replica_source() {
     store_a_replica.priority = 1;
     store_a_replica.checksum = None;
     let mut route = ObjectRoute {
+        storage_policy: None,
         key: ObjectKey::from_logical_id(&target_id),
         namespace: None,
         logical_key: None,
@@ -20325,6 +20910,7 @@ fn internal_allocator_and_store_state_cover_edge_cases() {
             length_bytes: reused.length_bytes,
         }));
     let pending_route = mooncake_store_core::ObjectRoute {
+        storage_policy: None,
         key: ObjectKey::new("default::allocator-pending"),
         namespace: Some(NamespaceScope::with_defaults(Some("default"), None, None)),
         logical_key: Some("allocator-pending".to_string()),
@@ -20543,6 +21129,7 @@ fn local_allocator_pending_window_respects_publish_and_timeout() {
         "fresh pending allocation should not be stale"
     );
     let route = mooncake_store_core::ObjectRoute {
+        storage_policy: None,
         key: ObjectKey::new("default::pending-route"),
         namespace: Some(NamespaceScope::with_defaults(Some("default"), None, None)),
         logical_key: Some("pending-route".to_string()),
@@ -20868,7 +21455,7 @@ fn single_get_still_returns_not_found_for_missing_key() {
 }
 
 #[test]
-fn batch_put_from_overwrites_stale_route_when_readable_filter_excludes_replica_owner() {
+fn batch_put_from_rejects_stale_route_when_readable_filter_excludes_replica_owner() {
     let metadata = Arc::new(InMemoryMetadataBackend::new());
     let dead_transport = Arc::new(TestTransport::new("stale-overwrite-dead-segment"));
     let writer_transport = Arc::new(dead_transport.peer("stale-overwrite-writer-segment"));
@@ -20935,24 +21522,127 @@ fn batch_put_from_overwrites_stale_route_when_readable_filter_excludes_replica_o
         .expect("new source buffer should register");
 
     let local_policy = ReplicationPolicy::new().prefer_local(true);
-    let new_routes = writer
+    let error = writer
         .batch_put_from(&[PutFromRequest::new(
             "stale-overwrite-key",
             new_source.as_ptr().cast(),
             new_source.len(),
         )
         .replication(local_policy)])
-        .expect("put with stale route should succeed via stale overwrite");
-    assert_eq!(new_routes.len(), 1);
+        .expect_err("stale unreadable route must still reject duplicate put");
+    assert!(matches!(error, StoreError::Conflict(_)));
+    let current = metadata
+        .get_object_route(&initial_routes[0].key)
+        .expect("raw route lookup should succeed")
+        .expect("stale route should remain present");
     assert_eq!(
-        new_routes[0].replicas[0].owner,
-        *writer.runtime_id(),
-        "stale route should be overwritten to point to writer's local storage"
+        current.replicas[0].owner,
+        *dead_store.runtime_id(),
+        "duplicate put must preserve the stale route owner"
     );
-    assert!(
-        new_routes[0].version > initial_routes[0].version,
-        "overwritten route version should be higher than stale version"
+    assert_eq!(current.version, initial_routes[0].version);
+    mooncake_store_route::update_readable_filter(&namespace, None);
+}
+
+#[test]
+fn embedded_wrh_is_exist_preserves_suspect_route_until_explicit_remove() {
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let dead_transport = Arc::new(TestTransport::new("embedded-evict-dead-segment"));
+    let writer_transport = Arc::new(dead_transport.peer("embedded-evict-writer-segment"));
+
+    let dead_store = StoreClientBuilder::new(metadata.clone(), "embedded-evict-dead")
+        .state(ClientLifecycleState::Active)
+        .label("pool", "pool-a")
+        .route_control(RouteControlMode::EmbeddedWrh)
+        .live_client_sync_interval(Duration::from_secs(60))
+        .transport(dead_transport)
+        .local_memory(storage_config())
+        .build(test_future_expiry_ms())
+        .expect("dead store build should succeed");
+    let writer = StoreClientBuilder::new(metadata.clone(), "embedded-evict-writer")
+        .state(ClientLifecycleState::Active)
+        .label("pool", "pool-a")
+        .route_control(RouteControlMode::EmbeddedWrh)
+        .live_client_sync_interval(Duration::from_secs(60))
+        .transport(writer_transport)
+        .local_memory(storage_config())
+        .build(test_future_expiry_ms())
+        .expect("writer build should succeed");
+
+    dead_store
+        .register_local_memory()
+        .expect("dead store memory should register");
+    writer
+        .register_local_memory()
+        .expect("writer memory should register");
+    wait_for_membership_convergence(&[&dead_store, &writer]);
+
+    let key = "embedded-evict-key";
+    let initial_data = b"embedded-evict-initial-data";
+    let policy = ReplicationPolicy::new()
+        .prefer_local(false)
+        .preferred_storage_owner(dead_store.runtime_id().storage_key());
+    dead_store
+        .put_with_policy(key, initial_data, &policy)
+        .expect("initial put should succeed");
+    let initial_route = writer
+        .query_route(key)
+        .expect("initial route lookup should succeed")
+        .expect("initial route should exist");
+
+    let namespace = metadata.route_namespace();
+    mooncake_store_route::update_readable_filter(
+        &namespace,
+        Some(BTreeSet::from([writer.runtime_id().clone()])),
     );
+
+    let replacement = b"embedded-evict-replacement-data";
+    writer
+        .register_buffer(replacement.as_ptr() as *mut c_void, replacement.len())
+        .expect("replacement source should register");
+    let requests = [PutFromRequest::new(
+        key,
+        replacement.as_ptr().cast(),
+        replacement.len(),
+    )];
+    assert!(matches!(
+        writer.batch_put_from(&requests),
+        Err(StoreError::Conflict(_))
+    ));
+
+    assert!(!writer.is_exist(key).expect("is_exist should succeed"));
+    mooncake_store_route::update_readable_filter(&namespace, None);
+
+    // A stale membership snapshot must not turn a read miss into permission to overwrite.
+    assert!(writer
+        .is_exist(key)
+        .expect("route should be readable again"));
+    assert!(matches!(
+        writer.batch_put_from(&requests),
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(
+        writer.query_route(key).unwrap().as_ref(),
+        Some(&initial_route)
+    );
+    assert_eq!(writer.get(key).unwrap(), initial_data);
+
+    writer
+        .remove(key, true)
+        .expect("explicit remove should succeed");
+    assert!(!writer.is_exist(key).unwrap());
+    let recreated = writer
+        .batch_put_from(&requests)
+        .expect("batch put should recreate the explicitly removed route");
+    assert_eq!(recreated.len(), 1);
+    assert!(recreated[0].version > initial_route.version);
+    assert_eq!(
+        writer.get(key).expect("recreated value should be readable"),
+        replacement
+    );
+    writer
+        .unregister_buffer(replacement.as_ptr() as *mut c_void, replacement.len())
+        .expect("replacement source should unregister");
 }
 
 #[test]
@@ -21210,7 +21900,7 @@ fn put_version_floor_works_with_remote_storage_authority() {
 }
 
 #[test]
-fn batch_is_exist_returns_false_when_readable_filter_excludes_all_replica_owners() {
+fn readable_filter_miss_retains_route_until_snapshot_recovers() {
     let metadata = Arc::new(InMemoryMetadataBackend::new());
     let dead_transport = Arc::new(TestTransport::new("is-exist-filter-dead-segment"));
     let reader_transport = Arc::new(dead_transport.peer("is-exist-filter-reader-seg"));
@@ -21271,15 +21961,16 @@ fn batch_is_exist_returns_false_when_readable_filter_excludes_all_replica_owners
     mooncake_store_route::update_readable_filter(&namespace, None);
 
     assert!(
-        !reader
+        reader
             .is_exist("is-exist-filter-key")
             .expect("is_exist should succeed"),
-        "route should remain absent after eviction even when readable filter is deactivated"
+        "a suspect route should recover when the readable filter is deactivated"
     );
+    assert_eq!(reader.get("is-exist-filter-key").unwrap(), data);
 }
 
 #[test]
-fn is_exist_evicts_unreadable_route_and_sets_version_floor() {
+fn readable_filter_suspect_preserves_create_conflict_and_explicit_delete() {
     let metadata = Arc::new(InMemoryMetadataBackend::new());
     let dead_transport = Arc::new(TestTransport::new("evict-floor-dead-seg"));
     let writer_transport = Arc::new(dead_transport.peer("evict-floor-writer-seg"));
@@ -21339,9 +22030,31 @@ fn is_exist_evicts_unreadable_route_and_sets_version_floor() {
     mooncake_store_route::update_readable_filter(&namespace, None);
 
     let new_data = b"evict-floor-test-data-updated";
+    assert!(
+        !writer
+            .cas_route("evict-floor-key", None, Some(&initial_route))
+            .unwrap()
+            .applied
+    );
+    assert_eq!(writer.get("evict-floor-key").unwrap(), data);
+    assert_eq!(
+        writer
+            .query_route("evict-floor-key")
+            .unwrap()
+            .unwrap()
+            .version,
+        initial_version
+    );
+
+    // Explicit deletion still fences the retained suspect version.
+    mooncake_store_route::update_readable_filter(&namespace, Some(BTreeSet::new()));
+    assert!(!writer.is_exist("evict-floor-key").unwrap());
+    writer.remove("evict-floor-key", true).unwrap();
+    mooncake_store_route::update_readable_filter(&namespace, None);
+    assert!(!writer.is_exist("evict-floor-key").unwrap());
     writer
         .put("evict-floor-key", new_data)
-        .expect("re-put after eviction should succeed");
+        .expect("re-put after explicit deletion should succeed");
 
     let new_route = writer
         .query_route("evict-floor-key")
@@ -21349,7 +22062,7 @@ fn is_exist_evicts_unreadable_route_and_sets_version_floor() {
         .expect("route should exist after re-put");
     assert!(
         new_route.version > initial_version,
-        "re-put version {:?} must exceed evicted version {:?} due to version_floor",
+        "re-put version {:?} must exceed explicitly deleted version {:?}",
         new_route.version,
         initial_version
     );
@@ -21367,6 +22080,8 @@ mod review_gc_starvation;
 mod route_migration_tests;
 mod routing_prop;
 mod routing_tests;
+mod snapshot_cold_retention_tests;
+mod snapshot_routed_retention_tests;
 mod store_client_tests;
 mod transport_prop;
 mod unit_tests;
@@ -21952,6 +22667,7 @@ fn pending_publication_recovery_finalizes_exact_identity_without_candidate_scan(
         .reserve_any_with_pending_publication(client.runtime_id(), 16, 0)
         .expect("reservation should create a tracked pending publication");
     let route = ObjectRoute {
+        storage_policy: None,
         key: route_key,
         namespace: Some(NamespaceScope::with_defaults(Some("default"), None, None)),
         logical_key: Some("pending-publication-exact".to_string()),
@@ -22041,6 +22757,7 @@ fn pending_publication_recovery_prepares_cold_backing_before_releasing_fence() {
         .reserve_any_with_pending_publication(client.runtime_id(), 16, 0)
         .expect("reservation should create a tracked pending publication");
     let route = ObjectRoute {
+        storage_policy: None,
         key: route_key.clone(),
         namespace: Some(NamespaceScope::with_defaults(Some("default"), None, None)),
         logical_key: Some("pending-publication-cold".to_string()),
@@ -22397,6 +23114,7 @@ fn delete_pending_retains_republished_exact_identity() {
         .reserve_any_with_pending_publication(client.runtime_id(), 16, 0)
         .expect("reservation should succeed");
     let route = ObjectRoute {
+        storage_policy: None,
         key: ObjectKey::new("default::delete-pending-referenced"),
         namespace: Some(NamespaceScope::with_defaults(Some("default"), None, None)),
         logical_key: Some("delete-pending-referenced".to_string()),
@@ -22491,6 +23209,7 @@ fn delete_reclaim_does_not_downgrade_unknown_owner_to_legacy_release() {
         .expect("client should build");
     let owner = ClientRuntimeId::new("delete-unknown-remote-owner", ClientEpoch(1));
     let route = ObjectRoute {
+        storage_policy: None,
         key: ObjectKey::new("default::delete-unknown-owner"),
         namespace: None,
         logical_key: None,
@@ -22710,7 +23429,12 @@ fn overwrite_uses_delete_pending_before_releasing_replaced_allocation() {
     };
 
     let replacement = client
-        .put("overwrite-delete-pending", b"fedcba9876543210")
+        .put_object_with_mode(
+            &ObjectRef::new("overwrite-delete-pending"),
+            b"fedcba9876543210",
+            None,
+            false,
+        )
         .expect("replacement put should succeed");
     let replacement_replica = replacement
         .replicas
@@ -23714,6 +24438,7 @@ fn background_watermark_batch_retains_all_tokens_when_complete_reply_is_lost() {
 }
 
 mod batch_put_status_tests;
+mod multi_buffer_direct_metrics_tests;
 
 struct AppliedMigrationReplyLossDirectory {
     inner: Arc<dyn RouteDirectory>,
@@ -23841,8 +24566,270 @@ fn migration_applied_reply_loss_keeps_publicly_readable_generation() {
 mod allocation_lifecycle_tests;
 mod background_eviction_alignment_tests;
 mod clock_hit_alignment_tests;
+mod extent_store_orphan_publication_tests;
 mod offload_waves_alignment_tests;
 mod pinned_reconcile_review_tests;
 mod public_placement_rollback_tests;
 mod publication_failure_tests;
 mod readable_filter_baseline_tests;
+mod write_scratch_lifetime_tests;
+
+#[test]
+fn duplicate_put_preserves_original_allocation_without_pending_delete() {
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let transport = Arc::new(TestTransport::new("duplicate-put-segment"));
+    let mut local_memory = storage_config_with_bytes(64);
+    local_memory.eviction_poll_interval = Duration::ZERO;
+    let client = StoreClientBuilder::new(metadata, "duplicate-put")
+        .state(ClientLifecycleState::Active)
+        .transport(transport)
+        .local_memory(local_memory)
+        .build(test_future_expiry_ms())
+        .expect("client should build");
+    client
+        .register_local_memory()
+        .expect("client memory should register");
+
+    let original = client
+        .put("duplicate-put", b"0123456789abcdef")
+        .expect("original put should succeed");
+    let original_replica = original.replicas.first().expect("original replica");
+    let original_identity = AllocationIdentity {
+        segment_name: original_replica.segment_name.clone(),
+        offset_bytes: original_replica.segment_offset,
+        length_bytes: original_replica.length,
+        allocation_id: original_replica.allocation_id.expect("allocation id"),
+    };
+    let original_allocation = AllocationSpan {
+        segment_name: original_identity.segment_name.clone(),
+        offset_bytes: original_identity.offset_bytes,
+        length_bytes: original_identity.length_bytes,
+    };
+
+    let error = client
+        .put("duplicate-put", b"fedcba9876543210")
+        .expect_err("duplicate put must fail");
+    assert!(matches!(error, StoreError::Conflict(_)));
+    assert!(client
+        .storage_owner
+        .pending_deletes
+        .lock()
+        .entries
+        .is_empty());
+    assert_eq!(
+        client
+            .allocator
+            .lock()
+            .allocation_identity(&original_allocation),
+        Some(original_identity)
+    );
+    assert_eq!(
+        client.get("duplicate-put").expect("read original"),
+        b"0123456789abcdef"
+    );
+}
+
+#[test]
+fn namespace_quota_duplicate_put_is_rejected_before_reservation() {
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    metadata
+        .put_tenant_policy(
+            &TenantPolicy {
+                scope: TenantPolicyScope::new("tenant-a", None::<String>, None::<String>),
+                spec: TenantPolicySpec {
+                    quota: Some(TenantQuotaPolicy {
+                        max_bytes: Some(5),
+                        max_objects: Some(1),
+                    }),
+                    routing: Some(TenantRoutePolicy {
+                        route_topk: Some(2),
+                    }),
+                    ..TenantPolicySpec::default()
+                },
+                version: 1,
+                updated_at_ms: 10,
+                updated_by: "admin".to_string(),
+            },
+            None,
+        )
+        .expect("tenant quota policy should store");
+    let transport = Arc::new(TestTransport::new("overwrite-quota-segment"));
+    let client = StoreClientBuilder::new(metadata.clone(), "overwrite-quota-client")
+        .tenant("tenant-a")
+        .state(ClientLifecycleState::Active)
+        .transport(transport)
+        .local_memory(storage_config())
+        .build(10_000)
+        .expect("quota client should build");
+
+    client
+        .put("key", b"1234")
+        .expect("initial put should succeed");
+    let error = client
+        .put("key", b"12345")
+        .expect_err("same object must reject duplicate put");
+    assert!(matches!(error, StoreError::Conflict(_)));
+
+    let quota = metadata
+        .get_tenant_quota_state(&TenantPolicyScope::new(
+            "tenant-a",
+            None::<String>,
+            None::<String>,
+        ))
+        .expect("quota state should load")
+        .expect("quota state should exist");
+    assert_eq!(quota.used_bytes, 4);
+    assert_eq!(quota.used_objects, 1);
+
+    let accounting = metadata
+        .get_tenant_object_accounting(&ObjectKey::new("tenant-a::key"))
+        .expect("object accounting should load")
+        .expect("object accounting should exist");
+    assert_eq!(accounting.committed_length, 4);
+}
+
+#[test]
+fn batch_duplicate_identity_includes_domain_and_object_set() {
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let transport = Arc::new(TestTransport::new("batch-identity-segment"));
+    let client = StoreClientBuilder::new(metadata, "batch-identity")
+        .state(ClientLifecycleState::Active)
+        .transport(transport)
+        .local_memory(storage_config())
+        .build(test_future_expiry_ms())
+        .expect("client should build");
+    let requests = [
+        PutRequest::new("key", b"a")
+            .tenant("tenant")
+            .domain("domain-a")
+            .object_set("set"),
+        PutRequest::new("key", b"b")
+            .tenant("tenant")
+            .domain("domain-b")
+            .object_set("set"),
+        PutRequest::new("key", b"c")
+            .tenant("tenant")
+            .domain("domain-a")
+            .object_set("other-set"),
+    ];
+    let items = requests
+        .iter()
+        .map(BatchPutItem::from_put_request)
+        .collect::<Vec<_>>();
+
+    client
+        .validate_unique_requests(&items)
+        .expect("distinct domain/object_set identities must be accepted");
+
+    let duplicate = [
+        BatchPutItem::from_put_request(&requests[0]),
+        BatchPutItem::from_put_request(&requests[0]),
+    ];
+    assert!(matches!(
+        client.validate_unique_requests(&duplicate),
+        Err(StoreError::Conflict(_))
+    ));
+}
+
+#[test]
+fn concurrent_single_put_preserves_create_only_and_upsert_semantics() {
+    for upsert in [false, true] {
+        let key = "concurrent-single-put";
+        let object_key = ObjectKey::from_scope(
+            &NamespaceScope::with_defaults(Some("default"), None, None),
+            key,
+        );
+        let metadata = Arc::new(BlockingCasMetadataBackend::new(
+            Arc::new(InMemoryMetadataBackend::new()),
+            &object_key.0,
+        ));
+        let client = Arc::new(
+            StoreClientBuilder::new(metadata.clone(), "concurrent-single-put")
+                .state(ClientLifecycleState::Active)
+                .route_control(RouteControlMode::MetadataOnly)
+                .transport(Arc::new(TestTransport::new("concurrent-single-put")))
+                .local_memory(storage_config())
+                .build(test_future_expiry_ms())
+                .expect("client should build"),
+        );
+        client
+            .register_local_memory()
+            .expect("memory should register");
+        metadata.arm_blocked_cas();
+        let tasks = [b"first".as_slice(), b"other".as_slice()].map(|payload| {
+            let client = client.clone();
+            std::thread::spawn(move || {
+                if upsert {
+                    let buffers = [payload];
+                    let request = MultiBufferPutRequest::new(key, &buffers);
+                    client
+                        .batch_upsert_from_multi_buffers(&[request])
+                        .map(|_| ())
+                } else {
+                    client
+                        .put_request(&PutRequest::new(key, payload))
+                        .map(|_| ())
+                }
+            })
+        });
+        let both_blocked = metadata.wait_until_blocked_count(2, Duration::from_secs(5));
+        metadata.release_blocked_cas();
+        let results = tasks.map(|task| task.join().expect("writer should not panic"));
+        assert!(
+            both_blocked,
+            "both writers must reach CAS before publication"
+        );
+        let winners = results.iter().filter(|result| result.is_ok()).count();
+        assert_eq!(winners, if upsert { 2 } else { 1 }, "upsert={upsert}");
+        if !upsert {
+            assert!(results
+                .iter()
+                .any(|result| matches!(result, Err(StoreError::Conflict(_)))));
+        }
+        let payload = client.get(key).expect("published payload should read");
+        if !upsert {
+            let winner = results.iter().position(|result| result.is_ok()).unwrap();
+            assert_eq!(payload, [b"first".as_slice(), b"other".as_slice()][winner]);
+        } else {
+            assert!([b"first".as_slice(), b"other".as_slice()].contains(&payload.as_slice()));
+        }
+    }
+}
+
+#[test]
+fn observability_metrics_render_quota_batch_put_route_preload() {
+    let _guard = metrics_test_lock().lock();
+    reset_metrics();
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let transport = Arc::new(TestTransport::new("metrics-quota-batch-segment"));
+    publish_storage_node(
+        &metadata,
+        &transport,
+        "metrics-quota-storage",
+        "metrics-quota-storage-seg",
+        "pool-a",
+    );
+    let writer = StoreClientBuilder::new(metadata.clone(), "metrics-quota-writer")
+        .state(ClientLifecycleState::Active)
+        .label("pool", "pool-a")
+        .label("storage", "false")
+        .transport(transport)
+        .local_memory(storage_config())
+        .namespace_quota(NamespaceQuota::new().max_bytes(1024).max_objects(8))
+        .routed_writes(
+            PlacementPlanner::new(metadata).require_label("storage", "true"),
+            1,
+        )
+        .build(test_future_expiry_ms())
+        .expect("writer build should succeed");
+
+    writer
+        .batch_put(&[
+            PutRequest::new("quota-batch-a", b"left"),
+            PutRequest::new("quota-batch-b", b"right"),
+        ])
+        .expect("quota batch put should succeed");
+
+    let metrics = render_prometheus_metrics();
+    assert!(metrics.contains("operation=\"batch_put_stage_load_routes\",status=\"ok\""));
+}

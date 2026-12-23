@@ -23,6 +23,8 @@
 #include <cerrno>
 #include <cstring>
 #include <map>
+#include <mutex>
+#include <unordered_map>
 #include <unistd.h>
 #include <sys/syscall.h>
 
@@ -137,6 +139,53 @@ static int openIPCHandle(const std::vector<unsigned char>& buffer,
         return -1;
     }
     return 0;
+}
+
+// IPC handles exported by this process: allocation base → published handle
+// (its shm_name) → number of registrations publishing it. HIP cannot open a
+// handle in the process that exported it (hipErrorInvalidContext), so a target
+// registered by another TransferEngine in this process is copied to at its own
+// address instead. Engines exporting the same allocation can publish different
+// handles (the handle records the caller's current device), so each is tracked
+// on its own. Never destroyed, so engines torn down during static destruction
+// can still remove their entries.
+using LocalIpcExports =
+    std::unordered_map<uint64_t, std::unordered_map<std::string, size_t>>;
+
+static RWSpinlock& localIpcExportsLock() {
+    static RWSpinlock& lock = *new RWSpinlock();
+    return lock;
+}
+
+static LocalIpcExports& localIpcExports() {
+    static LocalIpcExports& exports = *new LocalIpcExports();
+    return exports;
+}
+
+static void addLocalIpcExport(uint64_t base, const std::string& shm_name) {
+    RWSpinlock::WriteGuard guard(localIpcExportsLock());
+    localIpcExports()[base][shm_name]++;
+}
+
+static void removeLocalIpcExport(uint64_t base, const std::string& shm_name) {
+    RWSpinlock::WriteGuard guard(localIpcExportsLock());
+    auto base_it = localIpcExports().find(base);
+    if (base_it == localIpcExports().end()) return;
+    auto it = base_it->second.find(shm_name);
+    if (it != base_it->second.end() && --it->second == 0) {
+        base_it->second.erase(it);
+        if (base_it->second.empty()) localIpcExports().erase(base_it);
+    }
+}
+
+// True when `shm_name` is a handle this process published for `base`.
+// Matching the handle, not just the address, keeps a peer process's buffer at
+// the same virtual address from being mistaken for a local one.
+static bool isLocalIpcExport(uint64_t base, const std::string& shm_name) {
+    RWSpinlock::ReadGuard guard(localIpcExportsLock());
+    auto base_it = localIpcExports().find(base);
+    return base_it != localIpcExports().end() &&
+           base_it->second.count(shm_name) > 0;
 }
 
 static int openShareableHandle(const std::vector<unsigned char>& buffer,
@@ -411,6 +460,15 @@ HipTransport::HipTransport()
 }
 
 HipTransport::~HipTransport() {
+    // An engine can be destroyed without unregistering its buffers
+    // (freeEngine() does not), so drop its exports here; otherwise other
+    // engines in this process would keep copying to the released buffers.
+    if (!use_fabric_mem_) {
+        std::lock_guard<std::mutex> lock(register_mutex_);
+        for (auto& [base, registration] : registered_base_refs_) {
+            removeLocalIpcExport(base, registration.shm_name);
+        }
+    }
     if (use_fabric_mem_) {
         for (auto& entry : remap_entries_) {
             freePinnedLocalMemory(entry.second.shm_addr);
@@ -782,12 +840,13 @@ int HipTransport::registerLocalMemory(void* addr, size_t length,
         }
         auto it = registered_base_refs_.find(base);
         if (it != registered_base_refs_.end()) {
-            it->second++;
+            it->second.refs++;
             return 0;
         }
 
-        // Get IPC handle
-        hipIpcMemHandle_t handle;
+        // Get IPC handle. Zeroed first: the runtime leaves its reserved tail
+        // unwritten, and the published bytes identify local exports.
+        hipIpcMemHandle_t handle{};
         if (!checkHip(hipIpcGetMemHandle(&handle, base_ptr),
                       "HipTransport: hipIpcGetMemHandle failed")) {
             registered_addr_to_base_.erase((uint64_t)addr);
@@ -804,10 +863,14 @@ int HipTransport::registerLocalMemory(void* addr, size_t length,
 #ifdef ENABLE_MULTI_PROTOCOL
         desc.protocol = "hip";
 #endif
+        // Record the export before publishing it, so a same-process engine
+        // that already sees the buffer also finds it here.
+        addLocalIpcExport(base, desc.shm_name);
         int rc = metadata_->addLocalMemoryBuffer(desc, true);
         if (rc == 0) {
-            registered_base_refs_[base] = 1;
+            registered_base_refs_[base] = {1, desc.shm_name};
         } else {
+            removeLocalIpcExport(base, desc.shm_name);
             // addLocalMemoryBuffer appends the desc before publishing it;
             // drop the leftover so a failed registration leaves nothing
             // behind for a later rollback or unregister to miss.
@@ -855,7 +918,7 @@ int HipTransport::registerLocalMemory(void* addr, size_t length,
         }
         auto refs_it = registered_base_refs_.find(page);
         if (refs_it != registered_base_refs_.end()) {
-            refs_it->second++;
+            refs_it->second.refs++;
             (void)hipMemRelease(handle);
             return 0;
         }
@@ -888,7 +951,7 @@ int HipTransport::registerLocalMemory(void* addr, size_t length,
 #endif
         int rc = metadata_->addLocalMemoryBuffer(desc, true);
         if (rc == 0) {
-            registered_base_refs_[page] = 1;
+            registered_base_refs_[page] = {1, {}};
         } else {
             // addLocalMemoryBuffer appends the desc before publishing it;
             // drop the leftover so a failed registration leaves nothing
@@ -927,8 +990,10 @@ int HipTransport::unregisterLocalMemory(void* addr, bool update_metadata) {
     // has a refcount entry here. Only the last alias removes the shared
     // registration, whether it is keyed by IPC allocation base or fabric
     // physical page.
-    if (--registered_base_refs_[base] > 0) return 0;
-    registered_base_refs_.erase(base);
+    auto reg_it = registered_base_refs_.find(base);
+    if (--reg_it->second.refs > 0) return 0;
+    if (!use_fabric_mem_) removeLocalIpcExport(base, reg_it->second.shm_name);
+    registered_base_refs_.erase(reg_it);
     return metadata_->removeLocalMemoryBuffer((void*)base, isOwnDesc,
                                               update_metadata);
 }
@@ -953,6 +1018,14 @@ int HipTransport::relocateSharedMemoryAddress(uint64_t& dest_addr,
                 return 0;
             }
             remap_lock_.unlockShared();
+
+            // Exported by this process: copy to it directly. Never cached, so
+            // once its owner unregisters it or is destroyed, the next transfer
+            // misses here and fails on the IPC path below.
+            if (!use_fabric_mem_ &&
+                isLocalIpcExport(entry.addr, entry.shm_name)) {
+                return 0;
+            }
 
             RWSpinlock::WriteGuard lock_guard(remap_lock_);
             if (!remap_entries_.count(std::make_pair(target_id, entry.addr))) {

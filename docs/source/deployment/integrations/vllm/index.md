@@ -30,7 +30,7 @@ Direct KV cache transfer between prefill and decode nodes via `MooncakeConnector
 ::::{toctree}
 :maxdepth: 1
 
-disagg-prefill-decode
+PD Disaggregation <disagg-prefill-decode>
 ::::
 
 ### KV Cache Storage & Sharing
@@ -40,7 +40,7 @@ Distributed KV cache storage via `MooncakeStore` / `MooncakeStoreConnector` for 
 ::::{toctree}
 :maxdepth: 1
 
-kv-cache-storage
+KV Cache Storage <kv-cache-storage>
 ::::
 
 ---

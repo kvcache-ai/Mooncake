@@ -68,6 +68,11 @@ TransferOpcode.WRITE  # Write operation
 
 ### Initialization Methods
 
+For both methods, passing `"tcp"` as the protocol selects TCP on the classic
+engine and skips RDMA device discovery, even when `device_name` is set.
+The existing `MC_FORCE_SHM` override still selects SHM alone in single-protocol
+builds unless `MC_FORCE_TCP` is also set.
+
 #### initialize()
 
 ```python
