@@ -652,12 +652,6 @@ int RunSupervisorLoop(const HABackendSpec& spec,
             continue;
         }
 
-        auto promotion_applied_seq = [&]() -> uint64_t {
-            return promotion_ctx->applied_cursor.last_seq != 0
-                       ? promotion_ctx->applied_cursor.last_seq
-                       : promotion_ctx->applied_seq_id;
-        };
-
         auto return_to_standby =
             [&](const std::optional<MasterView>& leader_view) {
                 if (ShutdownObserved(shutdown_requested)) {
@@ -686,7 +680,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
 
         if (renewal.Lost()) {
             LOG(WARNING) << "Leadership expired during oplog catch-up, "
-                         << "applied_seq=" << promotion_applied_seq();
+                         << "applied_seq=" << promotion_ctx->applied_seq_id();
             return_to_standby(std::nullopt);
             LogLeadershipReleaseWarning("catch-up lease loss",
                                         release_term("catch_up_loss"));
@@ -804,23 +798,17 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         // lease loss can still resume from the applied cursor; a failed
         // restore clears the store so corrupt state is never re-preserved.
         SetRuntimeState(admin_server, MasterRuntimeState::kRecovering);
-        // This review unit can replay and snapshot obligations but cannot yet
-        // resume their Master lifecycle. Never serve after dropping that state.
-        auto restore_result = [&]() -> tl::expected<void, ErrorCode> {
-            if (promotion_ctx->HasObjectReplicaState()) {
-                return tl::unexpected(ErrorCode::NOT_SUPPORTED);
-            }
-            const size_t chunk_objects =
-                config.snapshot_chunk_object_count > 0
-                    ? static_cast<size_t>(config.snapshot_chunk_object_count)
-                    : kDefaultBatchOpLogPromotionChunkObjects;
-            const auto restore_mode =
-                config.enable_oplog_snapshot
-                    ? ha::PromotionRestoreMode::kBoundedFailFast
-                    : ha::PromotionRestoreMode::kTolerantRepair;
-            return wrapped_master_service->RestoreFromPromotionContext(
+        const size_t chunk_objects =
+            config.snapshot_chunk_object_count > 0
+                ? static_cast<size_t>(config.snapshot_chunk_object_count)
+                : kDefaultBatchOpLogPromotionChunkObjects;
+        const auto restore_mode =
+            config.enable_oplog_snapshot
+                ? ha::PromotionRestoreMode::kBoundedFailFast
+                : ha::PromotionRestoreMode::kTolerantRepair;
+        auto restore_result =
+            wrapped_master_service->RestoreFromPromotionContext(
                 *promotion_ctx, chunk_objects, restore_mode);
-        }();
         if (ShutdownObserved(shutdown_requested)) {
             std::unique_ptr<LeadershipMonitorHandle> no_monitor;
             stop_term_resources(no_monitor);
@@ -848,7 +836,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         // endpoint, otherwise a lease lost mid-restore keeps recovering.
         if (renewal.Lost()) {
             LOG(WARNING) << "Leadership expired during restore, applied_seq="
-                         << promotion_applied_seq();
+                         << promotion_ctx->applied_seq_id();
             release_service();
             DeactivateServingState(admin_server, label_reconciler);
             return_to_standby(std::nullopt);

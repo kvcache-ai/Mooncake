@@ -4017,13 +4017,16 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbySnapshot(
 tl::expected<void, ErrorCode> MasterService::RestoreFromPromotionContext(
     const ha::PromotionContext& context, size_t chunk_object_count,
     ha::PromotionRestoreMode restore_mode) {
+    if (context.HasObjectReplicaState()) {
+        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+    }
     if (!context.metadata_store) {
         if (context.applied_cursor.batch_id != 0 ||
             context.applied_cursor.last_seq != 0 ||
             context.max_replica_id.has_value()) {
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
-        return RestoreFromStandbySnapshot({}, context.applied_seq_id, {}, {});
+        return RestoreFromStandbySnapshot({}, 0, {}, {});
     }
     if (chunk_object_count == 0) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
@@ -4032,9 +4035,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromPromotionContext(
         (context.applied_cursor.last_seq == 0)) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    const uint64_t initial_seq = context.applied_cursor.last_seq != 0
-                                     ? context.applied_cursor.last_seq
-                                     : context.applied_seq_id;
+    const uint64_t initial_seq = context.applied_cursor.last_seq;
     if (restore_mode == ha::PromotionRestoreMode::kTolerantRepair) {
         std::vector<StandbyObjectEntry> objects;
         std::vector<StandbySegmentInfo> segments;
@@ -4043,14 +4044,9 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromPromotionContext(
             auto reader = context.metadata_store->OpenSnapshotReader();
             segments = reader.Segments();
             weight_metadata = reader.WeightMetadata();
-            std::vector<StandbyObjectEntry> chunk;
-            while (!reader.done()) {
-                if (!reader.NextChunk(chunk_object_count, chunk)) {
-                    return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
-                }
-                objects.insert(objects.end(),
-                               std::make_move_iterator(chunk.begin()),
-                               std::make_move_iterator(chunk.end()));
+            if (!reader.done() &&
+                !reader.NextChunk(reader.remaining(), objects)) {
+                return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
             }
         }
         return RestoreFromStandbyState(
@@ -4234,20 +4230,14 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
         }
     } else {
         for (const auto& entry : legacy_source->objects) {
-            auto [tenant_id, user_key] = resolve_standby_object(entry);
-            std::unordered_set<ReplicaID> object_replica_ids;
-            for (const auto& desc : entry.metadata.replicas) {
-                if (desc.id == 0 ||
-                    desc.id == std::numeric_limits<ReplicaID>::max() ||
-                    !object_replica_ids.insert(desc.id).second) {
-                    LOG(ERROR)
-                        << "RestoreFromStandbySnapshot: invalid or duplicate "
-                        << "replica id=" << desc.id
-                        << ", tenant=" << tenant_id.value()
-                        << ", key=" << user_key;
-                    return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-                }
-                max_live_id = std::max(max_live_id, desc.id);
+            if (!ValidateReplicaDescriptors(entry.metadata.replicas,
+                                            max_live_id)) {
+                auto [tenant_id, user_key] = resolve_standby_object(entry);
+                LOG(ERROR)
+                    << "RestoreFromStandbySnapshot: invalid or duplicate "
+                    << "replica id, tenant=" << tenant_id.value()
+                    << ", key=" << user_key;
+                return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
             }
         }
         if (legacy_source->expected_max_replica_id &&

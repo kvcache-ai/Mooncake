@@ -6,7 +6,6 @@
 #include <optional>
 #include <string_view>
 #include <thread>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -368,11 +367,10 @@ AttemptResult RestorePointer(
             if (entry.key.empty() || !TenantId(entry.tenant_id).IsValid()) {
                 return Invalid();
             }
-            std::unordered_set<ReplicaID> object_ids;
-            for (const auto& replica : entry.metadata.replicas) {
-                if (replica.id == 0 || !object_ids.insert(replica.id).second) {
-                    return Invalid();
-                }
+            ReplicaID chunk_max_replica_id = 0;
+            if (!ValidateReplicaDescriptors(entry.metadata.replicas,
+                                            chunk_max_replica_id)) {
+                return Invalid();
             }
         }
         if (cancelled && cancelled()) {

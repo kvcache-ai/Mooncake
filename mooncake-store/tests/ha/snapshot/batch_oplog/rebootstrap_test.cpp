@@ -497,10 +497,12 @@ TEST_F(RebootstrapTest, RestartResumesPreservedPromotionCursor) {
     service_->Stop();
     auto metadata = std::make_unique<StandbyMetadataStore>();
     metadata->PutObject("default", "advanced", {});
-    DurablePrefix cursor{.batch_id = 50, .last_seq = 50};
+    ha::PromotionContext context;
+    context.metadata_store = std::move(metadata);
+    context.applied_cursor = {.batch_id = 50, .last_seq = 50};
+    context.producer_view_version = 7;
     ASSERT_EQ(ErrorCode::OK,
-              service_->PreservePromotionBaseline(std::move(metadata), cursor,
-                                                  /*producer_view_version=*/7));
+              service_->PreservePromotionBaseline(std::move(context)));
     Prefix(50);
     HAMetricManager::instance().set_oplog_applied_sequence_id(0);
     ASSERT_EQ(ErrorCode::OK, service_->Start("", "", "n09"));

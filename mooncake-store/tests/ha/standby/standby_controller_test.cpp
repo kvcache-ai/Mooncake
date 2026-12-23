@@ -510,7 +510,7 @@ TEST(StandbyControllerTest, HaWithoutOplogPromotesWithEmptyContext) {
 
     auto result = controller->PromoteStandbyAndExport();
     ASSERT_TRUE(result.has_value());
-    EXPECT_EQ(0u, result->applied_seq_id);
+    EXPECT_EQ(0u, result->applied_seq_id());
     EXPECT_EQ(DurablePrefix(), result->applied_cursor);
     EXPECT_FALSE(result->max_replica_id.has_value());
     EXPECT_EQ(nullptr, result->metadata_store);
@@ -553,7 +553,7 @@ TEST(StandbyControllerTest,
               promote_future.wait_for(std::chrono::seconds(5)));
     auto promoted = promote_future.get();
     ASSERT_TRUE(promoted.has_value()) << toString(promoted.error());
-    EXPECT_EQ(4u, promoted->applied_seq_id);
+    EXPECT_EQ(4u, promoted->applied_seq_id());
     EXPECT_EQ(1u, chunk_uploads.load());
     EXPECT_FALSE(h.HasLatestSnapshot());
     EXPECT_EQ(0u, h.object_store->ObjectCount());
@@ -591,7 +591,7 @@ TEST(StandbyControllerTest,
               promote_future.wait_for(std::chrono::seconds(5)));
     auto promoted = promote_future.get();
     ASSERT_TRUE(promoted.has_value()) << toString(promoted.error());
-    EXPECT_EQ(2u, promoted->applied_seq_id);
+    EXPECT_EQ(2u, promoted->applied_seq_id());
     EXPECT_TRUE(h.HasLatestSnapshot());
 }
 
@@ -822,12 +822,14 @@ TEST(StandbyControllerTest,
     ASSERT_EQ(ErrorCode::OK, controller->StartStandby(std::nullopt));
 
     // Jump compaction floor ahead of batch 1 with no replacement snapshot yet
-    // so ReplicationLoop enters kRebootstrapping.
-    h.Seed(4, 4, 4);
+    // so ReplicationLoop enters kRebootstrapping. Write the floor before
+    // seeding batch 4 so a concurrent poll cannot classify the 1->4 gap as
+    // FATAL before the floor is visible.
     ASSERT_EQ(
         ErrorCode::OK,
         h.backend->Put(
             ha::BuildBatchOpLogSnapshotCompactionFloorKey(h.cluster_id), "3"));
+    h.Seed(4, 4, 4);
     const auto recovering_deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (controller->GetStandbyRuntimeState() !=
@@ -860,7 +862,7 @@ TEST(StandbyControllerTest,
 
     auto promoted = controller->PromoteStandbyAndExport();
     ASSERT_TRUE(promoted.has_value()) << toString(promoted.error());
-    EXPECT_EQ(2u, promoted->applied_seq_id);
+    EXPECT_EQ(2u, promoted->applied_seq_id());
     EXPECT_EQ((DurablePrefix{.batch_id = 1, .last_seq = 2}),
               promoted->applied_cursor);
     EXPECT_EQ(7, promoted->producer_view_version);

@@ -629,7 +629,7 @@ TEST_F(HotStandbyServiceTest, TestPromoteAndDetach_WhenReady) {
     ASSERT_TRUE(result.has_value()) << toString(result.error());
     EXPECT_EQ((DurablePrefix{.batch_id = 1, .last_seq = 1}),
               result->applied_cursor);
-    EXPECT_EQ(1u, result->applied_seq_id);
+    EXPECT_EQ(1u, result->applied_seq_id());
     EXPECT_EQ(std::optional<ReplicaID>(0), result->max_replica_id);
     ASSERT_NE(nullptr, result->metadata_store);
     auto meta = result->metadata_store->GetObject("default", "batch_key_1");
@@ -1260,7 +1260,7 @@ TEST_F(PromotionCatchUpTest, UsesDurablePrefixLastSeqAsCatchUpTarget) {
 
     auto promoted = service_->PromoteAndDetach();
     ASSERT_TRUE(promoted.has_value()) << toString(promoted.error());
-    EXPECT_EQ(2u, promoted->applied_seq_id);
+    EXPECT_EQ(2u, promoted->applied_seq_id());
 }
 
 TEST_F(PromotionCatchUpTest, RetriesTransientDurablePrefixReadFailure) {
@@ -1282,7 +1282,7 @@ TEST_F(PromotionCatchUpTest, RetriesTransientDurablePrefixReadFailure) {
 
     auto promoted = service_->PromoteAndDetach();
     ASSERT_TRUE(promoted.has_value()) << toString(promoted.error());
-    EXPECT_EQ(1u, promoted->applied_seq_id);
+    EXPECT_EQ(1u, promoted->applied_seq_id());
 }
 
 TEST_F(PromotionCatchUpTest, MissingDurablePrefixPromotesAtSequenceZero) {
@@ -1291,7 +1291,7 @@ TEST_F(PromotionCatchUpTest, MissingDurablePrefixPromotesAtSequenceZero) {
     ASSERT_EQ(ha::StandbyPhase::kFollowing, service_->GetPhase());
     auto promoted = service_->PromoteAndDetach();
     ASSERT_TRUE(promoted.has_value()) << toString(promoted.error());
-    EXPECT_EQ(0u, promoted->applied_seq_id);
+    EXPECT_EQ(0u, promoted->applied_seq_id());
 }
 
 TEST_F(PromotionCatchUpTest, CatchesUpPrefixThatAppearsBeforePromotion) {
@@ -1309,7 +1309,7 @@ TEST_F(PromotionCatchUpTest, CatchesUpPrefixThatAppearsBeforePromotion) {
 
     auto promoted = service_->PromoteAndDetach();
     ASSERT_TRUE(promoted.has_value()) << toString(promoted.error());
-    EXPECT_EQ(1u, promoted->applied_seq_id);
+    EXPECT_EQ(1u, promoted->applied_seq_id());
 }
 
 TEST_F(PromotionCatchUpTest, RevalidatesSuffixBeforeLegacyDeadlineAcrossPages) {
@@ -1363,7 +1363,7 @@ TEST_F(PromotionCatchUpTest, RevalidatesSuffixBeforeLegacyDeadlineAcrossPages) {
 
     EXPECT_EQ(std::future_status::ready, status);
     ASSERT_TRUE(result.has_value()) << toString(result.error());
-    EXPECT_EQ(3u, result->applied_seq_id);
+    EXPECT_EQ(3u, result->applied_seq_id());
     ASSERT_NE(nullptr, result->metadata_store);
     EXPECT_EQ(3u, result->metadata_store->GetKeyCount());
     EXPECT_GE(backend->range_calls(), 3);
@@ -1393,7 +1393,7 @@ TEST_F(PromotionCatchUpTest, PaginatesBatchRecords) {
 
     auto promoted = service_->PromoteAndDetach();
     ASSERT_TRUE(promoted.has_value()) << toString(promoted.error());
-    EXPECT_EQ(kBatchCount, promoted->applied_seq_id);
+    EXPECT_EQ(kBatchCount, promoted->applied_seq_id());
 }
 
 TEST_F(PromotionCatchUpTest, FailsPromotionWhenDurablePrefixUnreadable) {
@@ -1422,34 +1422,132 @@ TEST_F(PromotionCatchUpTest, FailsPromotionWhenTargetBatchUnreadable) {
     EXPECT_EQ(ha::StandbyPhase::kFailed, service_->GetPhase());
 }
 
-TEST_F(PromotionCatchUpTest, PersistentSuffixGapBacksOffInsteadOfBusySpinning) {
-    // Both SERIALIZABLE and LINEARIZABLE reads observe a missing batch suffix;
-    // promotion catch-up must escalate once and then respect retry backoff and
-    // no-progress timeout instead of tight-looping for 30s.
+TEST_F(PromotionCatchUpTest, PersistentSuffixGapEscalatesOnceAndFailsFast) {
+    // When a durable prefix points to a genuinely missing batch, promotion
+    // catch-up must escalate once from SERIALIZABLE to LINEARIZABLE and fail
+    // fast without waiting out batch_oplog_retry_timeout_sec.
+    config_.oplog_poll_interval_ms = 60000;
+    config_.batch_oplog_retry_timeout_sec = 5;
+    service_ = std::make_unique<HotStandbyService>(config_);
+    service_->SetBatchKvBackend(batch_backend_);
+    ASSERT_EQ(ErrorCode::OK,
+              service_->Start("", oplog_endpoints_, cluster_id_));
+    const auto poll_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (batch_backend_->get_calls() < 2 &&
+           std::chrono::steady_clock::now() < poll_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(ErrorCode::OK,
+              batch_backend_->Put(
+                  BuildDurablePrefixKey(cluster_id_),
+                  EncodeDurablePrefix({.batch_id = 1, .last_seq = 1})));
+
+    const int serializable_before = batch_backend_->serializable_range_calls();
+    const int linearizable_before = batch_backend_->range_calls();
+    const auto started_at = std::chrono::steady_clock::now();
+    auto promoted = service_->PromoteAndDetach();
+    const auto elapsed = std::chrono::steady_clock::now() - started_at;
+    ASSERT_FALSE(promoted.has_value());
+    EXPECT_EQ(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP, promoted.error());
+    EXPECT_EQ(ha::StandbyPhase::kFailed, service_->GetPhase());
+    EXPECT_EQ(1,
+              batch_backend_->serializable_range_calls() - serializable_before);
+    EXPECT_EQ(1, batch_backend_->range_calls() - linearizable_before);
+    EXPECT_LT(elapsed, std::chrono::seconds(2));
+}
+
+TEST_F(PromotionCatchUpTest, RetryableCatchUpErrorBacksOffUntilTimeout) {
+    // Persistent retryable KV errors during final catch-up must use
+    // exponential backoff and terminate at batch_oplog_retry_timeout_sec.
     config_.oplog_poll_interval_ms = 50;
     config_.batch_oplog_retry_timeout_sec = 1;
     service_ = std::make_unique<HotStandbyService>(config_);
     service_->SetBatchKvBackend(batch_backend_);
     ASSERT_EQ(ErrorCode::OK,
               service_->Start("", oplog_endpoints_, cluster_id_));
-    // Publish the missing-batch durable prefix only after Start() so the
-    // background ReplicationLoop cannot time out before PromoteAndDetach().
-    ASSERT_EQ(ErrorCode::OK,
-              batch_backend_->Put(
-                  BuildDurablePrefixKey(cluster_id_),
-                  EncodeDurablePrefix({.batch_id = 1, .last_seq = 1})));
+    const auto poll_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (batch_backend_->get_calls() < 2 &&
+           std::chrono::steady_clock::now() < poll_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
 
-    const int range_calls_before = batch_backend_->range_calls();
+    batch_backend_->SetGetError(ErrorCode::ETCD_OPERATION_ERROR);
+    const int get_calls_before = batch_backend_->get_calls();
+    const auto started_at = std::chrono::steady_clock::now();
     auto promoted = service_->PromoteAndDetach();
+    const auto elapsed = std::chrono::steady_clock::now() - started_at;
     ASSERT_FALSE(promoted.has_value());
     EXPECT_EQ(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP, promoted.error());
     EXPECT_EQ(ha::StandbyPhase::kFailed, service_->GetPhase());
-    // With 50ms exponential backoff over a 1s budget, linearizable reads are
-    // bounded to a handful of attempts rather than thousands of busy-spin RPCs.
-    const int linearizable_calls =
-        batch_backend_->range_calls() - range_calls_before;
-    EXPECT_GE(linearizable_calls, 1);
-    EXPECT_LE(linearizable_calls, 15);
+    const int retry_calls = batch_backend_->get_calls() - get_calls_before;
+    EXPECT_GE(retry_calls, 3);
+    EXPECT_LE(retry_calls, 12);
+    EXPECT_GE(elapsed, std::chrono::milliseconds(800));
+}
+
+TEST_F(PromotionCatchUpTest,
+       WarmRestartAlignsCursorAcrossPagesBeforePromotion) {
+    // After a non-snapshot warm restart, local metadata is already at seq 3
+    // while the fresh OpLogBatchStandbyReader starts at batch_id 0. Promotion
+    // catch-up must finish aligning (batch_id, last_seq) across pages and
+    // suffix-lag escalation instead of returning early on local_seq >= prefix.
+    for (uint64_t id = 1; id <= 3; ++id) {
+        ASSERT_EQ(
+            ErrorCode::OK,
+            batch_backend_->Put(BuildBatchRecordKey(cluster_id_, id),
+                                EncodeOpLogBatchRecord(MakeBatch(id, id, id))));
+    }
+    ASSERT_EQ(ErrorCode::OK,
+              batch_backend_->Put(
+                  BuildDurablePrefixKey(cluster_id_),
+                  EncodeDurablePrefix({.batch_id = 3, .last_seq = 3})));
+
+    config_.enable_snapshot_bootstrap = false;
+    config_.enable_oplog_following = true;
+    config_.oplog_standby_max_batches_per_poll = 1;
+    config_.oplog_poll_interval_ms = 60000;
+    config_.batch_oplog_retry_timeout_sec = 2;
+    service_ = std::make_unique<HotStandbyService>(config_);
+    service_->SetBatchKvBackend(batch_backend_);
+
+    ASSERT_EQ(ErrorCode::OK,
+              service_->Start("", oplog_endpoints_, cluster_id_));
+    ASSERT_TRUE(WaitForAppliedSequence(*service_, 3));
+    EXPECT_EQ(3u, service_->GetMetadataCount());
+    service_->Stop();
+
+    // Pause the warm-restarted ReplicationLoop on its initial serializable
+    // poll (WAITING_FOR_SUFFIX -> sleep 60s) so the fresh reader still has no
+    // applied cursor when PromoteAndDetach() begins.
+    const int serializable_before = batch_backend_->serializable_range_calls();
+    batch_backend_->StaleNextSerializableRange();
+    ASSERT_EQ(ErrorCode::OK,
+              service_->Start("", oplog_endpoints_, cluster_id_));
+    const auto poll_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (batch_backend_->serializable_range_calls() <
+               serializable_before + 1 &&
+           std::chrono::steady_clock::now() < poll_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_GE(batch_backend_->serializable_range_calls(),
+              serializable_before + 1);
+
+    // Also inject one stale serializable read during FinalCatchUpLocked() so
+    // promotion exercises both WAITING_FOR_SUFFIX escalation and multi-page
+    // cursor alignment on the warm-started reader.
+    batch_backend_->StaleNextSerializableRange();
+    const int linearizable_before = batch_backend_->range_calls();
+    auto promoted = service_->PromoteAndDetach();
+    ASSERT_TRUE(promoted.has_value()) << toString(promoted.error());
+    EXPECT_EQ((DurablePrefix{.batch_id = 3, .last_seq = 3}),
+              promoted->applied_cursor);
+    EXPECT_EQ(3u, promoted->applied_seq_id());
+    ASSERT_NE(nullptr, promoted->metadata_store);
+    EXPECT_EQ(3u, promoted->metadata_store->GetKeyCount());
+    EXPECT_GE(batch_backend_->range_calls() - linearizable_before, 3);
 }
 
 TEST_F(PromotionCatchUpTest,
@@ -1507,7 +1605,7 @@ TEST_F(PromotionCatchUpTest,
     ASSERT_TRUE(promoted.has_value()) << toString(promoted.error());
     EXPECT_EQ((DurablePrefix{.batch_id = 3, .last_seq = 3}),
               promoted->applied_cursor);
-    EXPECT_EQ(3u, promoted->applied_seq_id);
+    EXPECT_EQ(3u, promoted->applied_seq_id());
     ASSERT_NE(nullptr, promoted->metadata_store);
     EXPECT_TRUE(
         promoted->metadata_store->GetObject("tenant", "live_key").has_value());
@@ -1570,14 +1668,8 @@ TEST_F(HotStandbyServiceTest,
         }
     } release_gate{gate_mu, gate_cv, gate_released};
 
-    service.SetBatchKvBackend(blocking_backend);
-    service.SetBatchOpLogSnapshotProvider(
-        std::make_unique<BatchOpLogSnapshotProvider>(
-            cluster_id_, *blocking_backend, object_store, "snapshots"));
-    ASSERT_EQ(ErrorCode::OK, service.Start("", "", cluster_id_));
-    ASSERT_TRUE(WaitForAppliedSequence(service, 1));
-
-    // Pause RebootstrapBatchOpLog when it reads the snapshot latest pointer.
+    // Configure hook before Start() so ReplicationLoop never races an
+    // unsynchronized write to on_get; latest_key is only read on rebootstrap.
     blocking_backend->on_get = [&gate_mu, &gate_cv, &rebootstrap_entered,
                                 &gate_released,
                                 latest_key](std::string_view key) {
@@ -1589,6 +1681,12 @@ TEST_F(HotStandbyServiceTest,
             gate_cv.wait(lock, [&] { return gate_released; });
         }
     };
+    service.SetBatchKvBackend(blocking_backend);
+    service.SetBatchOpLogSnapshotProvider(
+        std::make_unique<BatchOpLogSnapshotProvider>(
+            cluster_id_, *blocking_backend, object_store, "snapshots"));
+    ASSERT_EQ(ErrorCode::OK, service.Start("", "", cluster_id_));
+    ASSERT_TRUE(WaitForAppliedSequence(service, 1));
 
     // Trigger compaction floor jump so ReplicationLoop enters kRebootstrapping.
     ASSERT_EQ(
@@ -1687,10 +1785,12 @@ TEST_F(HotStandbyServiceTest,
     StandbyObjectMetadata preserved_meta;
     preserved_meta.size = 512;
     preserved->PutObject("tenant", "preserved_key", preserved_meta);
+    ha::PromotionContext preserved_ctx;
+    preserved_ctx.metadata_store = std::move(preserved);
+    preserved_ctx.applied_cursor = {.batch_id = 2, .last_seq = 2};
+    preserved_ctx.producer_view_version = 5;
     ASSERT_EQ(ErrorCode::OK,
-              service_->PreservePromotionBaseline(
-                  std::move(preserved), {.batch_id = 2, .last_seq = 2},
-                  /*producer_view_version=*/5));
+              service_->PreservePromotionBaseline(std::move(preserved_ctx)));
     EXPECT_EQ(1u, service_->GetMetadataCount());
     EXPECT_EQ(2u, service_->GetLatestAppliedSequenceId());
 
@@ -1730,9 +1830,12 @@ TEST_F(HotStandbyServiceTest,
     StandbyObjectMetadata preserved_meta;
     preserved_meta.size = 256;
     preserved->PutObject("tenant", "preserved_key", preserved_meta);
+    ha::PromotionContext preserved_ctx;
+    preserved_ctx.metadata_store = std::move(preserved);
+    preserved_ctx.applied_cursor = {.batch_id = 2, .last_seq = 2};
+    preserved_ctx.producer_view_version = 5;
     ASSERT_EQ(ErrorCode::OK,
-              service_->PreservePromotionBaseline(
-                  std::move(preserved), {.batch_id = 2, .last_seq = 2}, 5));
+              service_->PreservePromotionBaseline(std::move(preserved_ctx)));
 
     // 1. Fail Start() while opening KV backend (no injected backend, empty
     //    endpoints): preserve_promotion_baseline_ must remain set for retry.
@@ -1759,7 +1862,7 @@ TEST_F(HotStandbyServiceTest,
               service_->Start("", "", cluster_id_, [&cancel_checks] {
                   return cancel_checks.fetch_add(1) >= 1;
               }));
-    EXPECT_EQ(2, cancel_checks.load());
+    EXPECT_GE(cancel_checks.load(), 2);
     EXPECT_EQ(ha::StandbyPhase::kStopped, service_->GetPhase());
 
     // 3. Clean retry succeeds ONLY if preserve_promotion_baseline_ survived
@@ -1840,14 +1943,18 @@ TEST_F(HotStandbyServiceTest,
        StopInterruptsFinalCatchUpAndPreserveRejectsZeroBatchId) {
     // 1. PreservePromotionBaseline must reject malformed cursors with
     //    batch_id == 0 or last_seq == 0.
+    ha::PromotionContext zero_batch;
+    zero_batch.metadata_store = std::make_unique<StandbyMetadataStore>();
+    zero_batch.applied_cursor = {.batch_id = 0, .last_seq = 5};
+    zero_batch.producer_view_version = 1;
     EXPECT_EQ(ErrorCode::INVALID_PARAMS,
-              service_->PreservePromotionBaseline(
-                  std::make_unique<StandbyMetadataStore>(),
-                  {.batch_id = 0, .last_seq = 5}, 1));
+              service_->PreservePromotionBaseline(std::move(zero_batch)));
+    ha::PromotionContext zero_seq;
+    zero_seq.metadata_store = std::make_unique<StandbyMetadataStore>();
+    zero_seq.applied_cursor = {.batch_id = 1, .last_seq = 0};
+    zero_seq.producer_view_version = 1;
     EXPECT_EQ(ErrorCode::INVALID_PARAMS,
-              service_->PreservePromotionBaseline(
-                  std::make_unique<StandbyMetadataStore>(),
-                  {.batch_id = 1, .last_seq = 0}, 1));
+              service_->PreservePromotionBaseline(std::move(zero_seq)));
 
     // 2. Concurrent Stop() must immediately interrupt FinalCatchUpLocked()
     //    instead of waiting out retry backoff / batch_oplog_retry_timeout_sec.

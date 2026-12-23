@@ -48,6 +48,7 @@ struct HotStandbyConfig {
         kDefaultOpLogStandbyMaxBatchesPerPoll};
     uint32_t batch_oplog_retry_timeout_sec{180};
     uint32_t ha_redis_expected_replicas_per_shard{0};
+    ha::HABackendType oplog_backend_type{ha::HABackendType::ETCD};
 };
 
 /**
@@ -117,9 +118,7 @@ class HotStandbyService {
     // Reinstall a detached promotion handoff (whose StandbyMetadataStore
     // already holds both objects and segments). The following Start() resumes
     // from this cursor instead of reloading an older snapshot.
-    ErrorCode PreservePromotionBaseline(
-        std::unique_ptr<StandbyMetadataStore> metadata_store,
-        DurablePrefix applied_cursor, ViewVersionId producer_view_version);
+    ErrorCode PreservePromotionBaseline(ha::PromotionContext context);
 
     /**
      * @brief Get the number of metadata entries in the local store.
@@ -149,11 +148,6 @@ class HotStandbyService {
     // Precondition: must only be called when standby is stopped or failed
     // (ignored with an error log if running).
     void SetBatchKvBackend(std::shared_ptr<HaKvBackend> backend);
-
-    // Selects the durable OpLog backend opened by Start(). Defaults to etcd.
-    // Precondition: must only be called when standby is stopped or failed
-    // (ignored with an error log if running).
-    void SetOpLogBackendType(ha::HABackendType type);
 
     // Records a start-time failure detected by StandbyController before
     // Start() runs (e.g. failing to open the shared KV backend in snapshot
@@ -207,11 +201,13 @@ class HotStandbyService {
     HotStandbyConfig config_;
 
     // State protected by state_mutex_ (leaf lock; never held across I/O/join).
+    // Ordered for safe reverse destruction: reader -> applier -> provider ->
+    // kv_backend -> metadata_store.
     std::unique_ptr<StandbyMetadataStore> metadata_store_;
-    std::shared_ptr<BatchOpLogSnapshotProvider> batch_oplog_snapshot_provider_;
-    std::unique_ptr<OpLogApplier> oplog_applier_;
     std::shared_ptr<HaKvBackend> kv_backend_;
     bool kv_backend_injected_{false};
+    std::shared_ptr<BatchOpLogSnapshotProvider> batch_oplog_snapshot_provider_;
+    std::unique_ptr<OpLogApplier> oplog_applier_;
     std::unique_ptr<OpLogBatchStandbyReader> batch_standby_reader_;
     std::optional<DurablePrefix> batch_snapshot_baseline_;
     ViewVersionId batch_snapshot_producer_view_version_{0};
@@ -220,7 +216,6 @@ class HotStandbyService {
     // Configuration for OpLog sync (protected by lifecycle_mutex_).
     std::string oplog_endpoints_;
     std::string cluster_id_;
-    ha::HABackendType oplog_backend_type_{ha::HABackendType::ETCD};
 
     // Single source of truth for standby lifecycle & runtime state.
     std::atomic<ha::StandbyPhase> phase_{ha::StandbyPhase::kStopped};

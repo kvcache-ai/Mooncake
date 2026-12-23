@@ -6,7 +6,6 @@
 #include <limits>
 #include <mutex>
 #include <string_view>
-#include <type_traits>
 #include <unordered_set>
 
 namespace mooncake {
@@ -16,21 +15,6 @@ bool ValidTarget(const ObjectReplicaTarget& target) {
     return (target.provider == "oss" || target.provider == "s3") &&
            !target.endpoint.empty() && !target.bucket.empty() &&
            !target.prefix.empty();
-}
-
-bool ValidateMetadataReplicaIds(
-    const std::vector<Replica::Descriptor>& replicas,
-    ReplicaID& max_replica_id) {
-    std::unordered_set<ReplicaID> object_ids;
-    for (const auto& replica : replicas) {
-        if (replica.id == 0 ||
-            replica.id == std::numeric_limits<ReplicaID>::max() ||
-            !object_ids.insert(replica.id).second) {
-            return false;
-        }
-        max_replica_id = std::max(max_replica_id, replica.id);
-    }
-    return true;
 }
 
 bool ValidateObjectUploadRecord(const ObjectUploadRecord& record) {
@@ -125,54 +109,40 @@ bool ValidateCancelledOperationLineage(
     return true;
 }
 
-template <typename EntryVector>
-bool RestoreObjectChunkImpl(
-    std::unordered_map<std::string,
-                       std::unordered_map<std::string, StandbyObjectMetadata>>&
-        tenant_store,
-    EntryVector&& objects) {
-    using ObjectStore = std::unordered_map<std::string, StandbyObjectMetadata>;
-    constexpr bool kMoveMetadata = !std::is_lvalue_reference_v<EntryVector>;
+}  // namespace
 
-    std::optional<std::string_view> last_raw_tenant;
-    ObjectStore* last_tenant_store = nullptr;
-
-    for (size_t i = 0; i < objects.size(); ++i) {
-        auto& entry = objects[i];
-        if (!last_raw_tenant || *last_raw_tenant != entry.tenant_id) {
-            last_raw_tenant = entry.tenant_id;
-            last_tenant_store =
-                &tenant_store[NormalizeTenantId(entry.tenant_id)];
-        }
-        bool inserted = false;
-        if constexpr (kMoveMetadata) {
-            inserted =
-                last_tenant_store->emplace(entry.key, std::move(entry.metadata))
-                    .second;
-        } else {
-            inserted =
-                last_tenant_store->emplace(entry.key, entry.metadata).second;
-        }
-        if (!inserted) {
-            // Roll back indices 0..i-1 so intra-chunk and cross-chunk
-            // duplicates leave the store completely unchanged.
+bool ValidateReplicaDescriptors(
+    const std::vector<Replica::Descriptor>& replicas,
+    ReplicaID& max_replica_id) {
+    constexpr size_t kInlineScanThreshold = 8;
+    if (replicas.size() <= kInlineScanThreshold) {
+        for (size_t i = 0; i < replicas.size(); ++i) {
+            const ReplicaID id = replicas[i].id;
+            if (id == 0 || id == std::numeric_limits<ReplicaID>::max()) {
+                return false;
+            }
             for (size_t j = 0; j < i; ++j) {
-                auto tenant_it =
-                    tenant_store.find(NormalizeTenantId(objects[j].tenant_id));
-                if (tenant_it != tenant_store.end()) {
-                    tenant_it->second.erase(objects[j].key);
-                    if (tenant_it->second.empty()) {
-                        tenant_store.erase(tenant_it);
-                    }
+                if (replicas[j].id == id) {
+                    return false;
                 }
             }
+            max_replica_id = std::max(max_replica_id, id);
+        }
+        return true;
+    }
+
+    std::unordered_set<ReplicaID> object_ids;
+    object_ids.reserve(replicas.size());
+    for (const auto& replica : replicas) {
+        if (replica.id == 0 ||
+            replica.id == std::numeric_limits<ReplicaID>::max() ||
+            !object_ids.insert(replica.id).second) {
             return false;
         }
+        max_replica_id = std::max(max_replica_id, replica.id);
     }
     return true;
 }
-
-}  // namespace
 
 StandbyMetadataStore::ScopedSnapshotReader::ScopedSnapshotReader(
     const StandbyMetadataStore& store)
@@ -252,9 +222,9 @@ bool StandbyMetadataStore::ScopedSnapshotReader::ValidateReplicaIds(
 
 void StandbyMetadataStore::PutObject(const std::string& tenant_id,
                                      const std::string& key,
-                                     const StandbyObjectMetadata& metadata) {
+                                     StandbyObjectMetadata metadata) {
     std::unique_lock lock(mutex_);
-    state_.objects[NormalizeTenantId(tenant_id)][key] = metadata;
+    state_.objects[NormalizeTenantId(tenant_id)][key] = std::move(metadata);
 }
 
 bool StandbyMetadataStore::RemoveObject(const std::string& tenant_id,
@@ -270,9 +240,10 @@ bool StandbyMetadataStore::RemoveObject(const std::string& tenant_id,
     return true;
 }
 
-void StandbyMetadataStore::PutSegment(const StandbySegmentInfo& info) {
+void StandbyMetadataStore::PutSegment(StandbySegmentInfo info) {
     std::unique_lock lock(mutex_);
-    state_.segments[info.transport_endpoint] = info;
+    auto& slot = state_.segments[info.transport_endpoint];
+    slot = std::move(info);
 }
 
 void StandbyMetadataStore::RemoveSegment(
@@ -518,7 +489,7 @@ bool StandbyMetadataStore::Apply(const std::string& tenant_id,
     if (!mutation.metadata_payload.empty() &&
         (struct_pack::deserialize_to(payload, mutation.metadata_payload) !=
              struct_pack::errc::ok ||
-         !ValidateMetadataReplicaIds(payload.replicas, max_replica_id))) {
+         !ValidateReplicaDescriptors(payload.replicas, max_replica_id))) {
         return false;
     }
     std::unordered_set<std::string> changed;
@@ -606,15 +577,36 @@ bool StandbyMetadataStore::Apply(const std::string& tenant_id,
 }
 
 bool StandbyMetadataStore::RestoreObjectChunk(
-    const std::vector<StandbyObjectEntry>& objects) {
+    std::vector<StandbyObjectEntry> objects) {
     std::unique_lock lock(mutex_);
-    return RestoreObjectChunkImpl(state_.objects, objects);
-}
+    std::optional<std::string_view> last_raw_tenant;
+    ObjectStore* last_tenant_store = nullptr;
 
-bool StandbyMetadataStore::RestoreObjectChunk(
-    std::vector<StandbyObjectEntry>&& objects) {
-    std::unique_lock lock(mutex_);
-    return RestoreObjectChunkImpl(state_.objects, std::move(objects));
+    for (size_t i = 0; i < objects.size(); ++i) {
+        auto& entry = objects[i];
+        if (!last_raw_tenant || *last_raw_tenant != entry.tenant_id) {
+            last_raw_tenant = entry.tenant_id;
+            last_tenant_store =
+                &state_.objects[NormalizeTenantId(entry.tenant_id)];
+        }
+        if (!last_tenant_store->emplace(entry.key, std::move(entry.metadata))
+                 .second) {
+            // Roll back indices 0..i-1 so intra-chunk and cross-chunk
+            // duplicates leave the store completely unchanged.
+            for (size_t j = 0; j < i; ++j) {
+                auto tenant_it = state_.objects.find(
+                    NormalizeTenantId(objects[j].tenant_id));
+                if (tenant_it != state_.objects.end()) {
+                    tenant_it->second.erase(objects[j].key);
+                    if (tenant_it->second.empty()) {
+                        state_.objects.erase(tenant_it);
+                    }
+                }
+            }
+            return false;
+        }
+    }
+    return true;
 }
 
 bool StandbyMetadataStore::Restore(
@@ -694,8 +686,12 @@ StandbyMetadataStore::OpenSnapshotReader() const {
 }
 
 void StandbyMetadataStore::Clear() {
-    std::unique_lock lock(mutex_);
-    state_ = {};
+    State discarded;
+    {
+        std::unique_lock lock(mutex_);
+        discarded = std::move(state_);
+        state_ = {};
+    }
 }
 
 size_t StandbyMetadataStore::GetKeyCount() const {
@@ -819,7 +815,7 @@ bool StandbyMetadataStore::ValidateReplicaIdsLocked(
         (void)tenant_id;
         for (const auto& [key, metadata] : objects) {
             (void)key;
-            if (!ValidateMetadataReplicaIds(metadata.replicas, max_replica_id))
+            if (!ValidateReplicaDescriptors(metadata.replicas, max_replica_id))
                 return false;
         }
     }

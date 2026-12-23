@@ -1415,7 +1415,6 @@ TEST_F(MasterServiceHATest, PromotionRestoresObjectChecksum) {
         std::vector<StandbySegmentInfo>{MakeStandbyMemorySegment(endpoint)}));
     ha::PromotionContext handoff;
     handoff.metadata_store = std::move(source);
-    handoff.applied_seq_id = 7;
     handoff.applied_cursor = {.batch_id = 7, .last_seq = 7};
     handoff.max_replica_id = batch_object.metadata.replicas.front().id;
 
@@ -1493,7 +1492,6 @@ TEST_F(MasterServiceHATest, BatchPromotionCopiesMultipleChunksAndPreservesIds) {
         std::vector<StandbySegmentInfo>{MakeStandbyMemorySegment(endpoint)}));
     ha::PromotionContext handoff;
     handoff.metadata_store = std::move(source);
-    handoff.applied_seq_id = 7;
     handoff.applied_cursor = {.batch_id = 7, .last_seq = 7};
     handoff.max_replica_id = 42;
 
@@ -1536,7 +1534,6 @@ TEST_F(MasterServiceHATest, BatchPromotionRejectsCrossChunkOverlap) {
         std::vector<StandbySegmentInfo>{MakeStandbyMemorySegment(endpoint)}));
     ha::PromotionContext handoff;
     handoff.metadata_store = std::move(source);
-    handoff.applied_seq_id = 7;
     handoff.applied_cursor = {.batch_id = 7, .last_seq = 7};
     handoff.max_replica_id = 52;
 
@@ -1573,7 +1570,6 @@ TEST_F(MasterServiceHATest,
         std::vector<StandbySegmentInfo>{MakeStandbyMemorySegment(endpoint)}));
     ha::PromotionContext handoff;
     handoff.metadata_store = std::move(source);
-    handoff.applied_seq_id = 11;
     handoff.applied_cursor = {.batch_id = 11, .last_seq = 11};
     handoff.max_replica_id = 61;
 
@@ -1589,10 +1585,9 @@ TEST_F(MasterServiceHATest,
 
     HotStandbyConfig config;
     HotStandbyService standby(config);
+    handoff.producer_view_version = 7;
     ASSERT_EQ(ErrorCode::OK,
-              standby.PreservePromotionBaseline(
-                  std::move(handoff.metadata_store), handoff.applied_cursor,
-                  /*producer_view_version=*/7));
+              standby.PreservePromotionBaseline(std::move(handoff)));
     EXPECT_EQ(11u, standby.GetSyncStatus().applied_seq_id);
     EXPECT_EQ(11u, standby.GetLatestAppliedSequenceId());
     EXPECT_EQ(1u, standby.GetMetadataCount());
@@ -1755,7 +1750,6 @@ TEST_F(MasterServiceHATest, BatchPromotionDropsReplicasOnUnloadedSegments) {
         std::vector<StandbySegmentInfo>{MakeStandbyMemorySegment(endpoint)}));
     ha::PromotionContext handoff;
     handoff.metadata_store = std::move(source);
-    handoff.applied_seq_id = 7;
     handoff.applied_cursor = {.batch_id = 7, .last_seq = 7};
     handoff.max_replica_id = 3;
 
@@ -1795,7 +1789,6 @@ TEST_F(MasterServiceHATest, BatchPromotionSkipsObjectWhenAllReplicasAreStale) {
         std::vector<StandbySegmentInfo>{MakeStandbyMemorySegment(endpoint)}));
     ha::PromotionContext handoff;
     handoff.metadata_store = std::move(source);
-    handoff.applied_seq_id = 7;
     handoff.applied_cursor = {.batch_id = 7, .last_seq = 7};
     handoff.max_replica_id = 2;
 
@@ -3127,7 +3120,6 @@ TEST_F(MasterServiceHATest,
 
     ha::PromotionContext handoff;
     handoff.metadata_store = std::move(store);
-    handoff.applied_seq_id = 7;
     handoff.applied_cursor = {.batch_id = 7, .last_seq = 7};
     handoff.max_replica_id = 3;
 
@@ -5373,7 +5365,7 @@ TEST_F(MasterServiceBatchRecordE2ETest, PromotionCatchesUpToDurablePrefix) {
 
     auto promoted = standby.PromoteAndDetach();
     ASSERT_TRUE(promoted.has_value()) << toString(promoted.error());
-    EXPECT_EQ(2u, promoted->applied_seq_id);
+    EXPECT_EQ(2u, promoted->applied_seq_id());
     ASSERT_NE(nullptr, promoted->metadata_store);
     EXPECT_TRUE(
         promoted->metadata_store->GetObject("default", key).has_value());

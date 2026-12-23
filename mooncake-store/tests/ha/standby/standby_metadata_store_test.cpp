@@ -93,6 +93,14 @@ TEST(StandbyMetadataStoreTest,
     std::promise<void> writer_finished;
     auto writer_finished_future = writer_finished.get_future();
     std::thread writer;
+    struct ThreadJoinGuard {
+        std::thread& thread;
+        ~ThreadJoinGuard() {
+            if (thread.joinable()) {
+                thread.join();
+            }
+        }
+    } writer_guard{writer};
 
     {
         auto reader = store.OpenSnapshotReader();
@@ -177,6 +185,16 @@ TEST(StandbyMetadataStoreTest, RestoreSegmentsIsAtomicUnderConcurrentReads) {
             }
         }
     });
+    struct ReaderGuard {
+        std::atomic<bool>& stop_flag;
+        std::thread& thread;
+        ~ReaderGuard() {
+            stop_flag.store(true, std::memory_order_release);
+            if (thread.joinable()) {
+                thread.join();
+            }
+        }
+    } reader_guard{stop, reader};
 
     for (int i = 0; i < 200; ++i) {
         ASSERT_TRUE(store.Restore((i % 2 == 0) ? set_b : set_a));
@@ -244,7 +262,7 @@ TEST(StandbyMetadataStoreTest,
     EXPECT_EQ(1u, store.GetKeyCount());
 
     // Intra-chunk duplicate (including normalized default tenant alias) via
-    // lvalue overload must also roll back atomically.
+    // copied input must also roll back atomically.
     const std::vector<StandbyObjectEntry> intra_dup{
         {"new-tenant", "k1", MakeMetadata(7)},
         {"", "same-key", MakeMetadata(8)},

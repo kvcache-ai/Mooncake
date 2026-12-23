@@ -12,8 +12,17 @@
 
 #include "ha/oplog/oplog_types.h"
 #include "metadata_store.h"
+#include "storage/distributed/object_replica_state.h"
+#include "weight_metadata_store.h"
 
 namespace mooncake {
+
+// Validates replica IDs for a single object (rejecting 0, max, and duplicates)
+// and updates max_replica_id. Uses an inline O(k^2) stack scan for small
+// replica counts to avoid per-object hash-set heap allocations.
+bool ValidateReplicaDescriptors(
+    const std::vector<Replica::Descriptor>& replicas,
+    ReplicaID& max_replica_id);
 
 class StandbyMetadataStore final {
     using ObjectStore = std::unordered_map<std::string, StandbyObjectMetadata>;
@@ -50,6 +59,7 @@ class StandbyMetadataStore final {
         ~ScopedSnapshotReader() = default;
 
         bool done() const { return done_; }
+        size_t remaining() const { return remaining_; }
         bool NextChunk(size_t count, std::vector<StandbyObjectEntry>& out);
         std::vector<StandbySegmentInfo> Segments() const;
         WeightMetadataSnapshot WeightMetadata() const;
@@ -72,9 +82,9 @@ class StandbyMetadataStore final {
 
     // Incremental mutations (atomic under a single unique_lock).
     void PutObject(const std::string& tenant_id, const std::string& key,
-                   const StandbyObjectMetadata& metadata);
+                   StandbyObjectMetadata metadata);
     bool RemoveObject(const std::string& tenant_id, const std::string& key);
-    void PutSegment(const StandbySegmentInfo& info);
+    void PutSegment(StandbySegmentInfo info);
     void RemoveSegment(const std::string& transport_endpoint);
     bool Apply(const WeightMetadataUpsertOp& upsert);
     bool Apply(const WeightMetadataDeleteOp& deletion);
@@ -84,8 +94,7 @@ class StandbyMetadataStore final {
                const ObjectReplicaMutation& mutation);
 
     // Bulk snapshot baseline restore (single unique_lock per domain/chunk).
-    bool RestoreObjectChunk(const std::vector<StandbyObjectEntry>& objects);
-    bool RestoreObjectChunk(std::vector<StandbyObjectEntry>&& objects);
+    bool RestoreObjectChunk(std::vector<StandbyObjectEntry> objects);
     bool Restore(const std::vector<StandbySegmentInfo>& segments);
     bool Restore(const WeightMetadataSnapshot& snapshot);
     bool Restore(const ObjectReplicaSnapshot& snapshot);

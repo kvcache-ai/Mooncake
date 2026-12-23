@@ -159,7 +159,7 @@ TEST(BatchOpLogPromotionTest, SnapshotOnlyProviderPromotesThroughUnifiedPath) {
     ASSERT_TRUE(promoted.has_value()) << toString(promoted.error());
     EXPECT_EQ(DurablePrefix(), promoted->applied_cursor);
     EXPECT_FALSE(promoted->max_replica_id.has_value());
-    EXPECT_EQ(0u, promoted->applied_seq_id);
+    EXPECT_EQ(0u, promoted->applied_seq_id());
     ASSERT_NE(nullptr, promoted->metadata_store);
     EXPECT_EQ(0u, promoted->metadata_store->GetKeyCount());
 }
@@ -209,7 +209,6 @@ TEST(BatchOpLogPromotionTest,
 
     ha::PromotionContext context;
     context.metadata_store = std::move(metadata);
-    context.applied_seq_id = 1;
     context.applied_cursor = {.batch_id = 1, .last_seq = 1};
     context.max_replica_id = 11;
     const auto result = service.RestoreFromPromotionContext(context, 1);
@@ -245,7 +244,7 @@ TEST(BatchOpLogPromotionTest,
 
     ha::PromotionContext context;
     context.metadata_store = std::move(metadata);
-    context.applied_seq_id = 5;
+    context.applied_cursor = {.batch_id = 1, .last_seq = 5};
     const auto result = service.RestoreFromPromotionContext(context, 1);
     ASSERT_TRUE(result.has_value()) << toString(result.error());
 
@@ -274,7 +273,6 @@ TEST(BatchOpLogPromotionTest, RejectsInvalidDuplicateOrMismatchedReplicaIds) {
         metadata->PutObject("tenant", "obj", object);
         ha::PromotionContext ctx;
         ctx.metadata_store = std::move(metadata);
-        ctx.applied_seq_id = 1;
         ctx.applied_cursor = {.batch_id = 1, .last_seq = 1};
         ctx.max_replica_id = expected_max;
         return ctx;
@@ -357,7 +355,7 @@ TEST(BatchOpLogPromotionTest,
 
     auto promoted = standby.PromoteAndDetach();
     ASSERT_TRUE(promoted.has_value()) << toString(promoted.error());
-    EXPECT_EQ(3u, promoted->applied_seq_id);
+    EXPECT_EQ(3u, promoted->applied_seq_id());
     EXPECT_EQ(cursor, promoted->applied_cursor);
     EXPECT_EQ(9, promoted->producer_view_version);
     EXPECT_EQ(std::optional<ReplicaID>(42), promoted->max_replica_id);

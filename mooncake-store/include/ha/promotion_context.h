@@ -33,10 +33,11 @@ struct PromotionContext {
     PromotionContext& operator=(const PromotionContext&) = delete;
 
     std::unique_ptr<StandbyMetadataStore> metadata_store;
-    uint64_t applied_seq_id{0};
     DurablePrefix applied_cursor;
     ViewVersionId producer_view_version{0};
     std::optional<ReplicaID> max_replica_id;
+
+    uint64_t applied_seq_id() const { return applied_cursor.last_seq; }
 
     bool HasObjectReplicaState() const {
         return metadata_store && metadata_store->HasObjectReplicaState();

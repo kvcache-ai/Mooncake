@@ -15,6 +15,25 @@ bool MatchesWeightTenantAndKey(const OpLogEntry& entry,
            entry.object_key == MakeWeightRevisionMetadataKey(identity);
 }
 
+template <typename SegmentOp>
+void ApplySegmentUpsert(StandbyMetadataStore& store, const OpLogEntry& entry,
+                        const char* op_name) {
+    SegmentOp op;
+    if (struct_pack::deserialize_to(op, entry.payload) !=
+        struct_pack::errc::ok) {
+        LOG(ERROR) << "Failed to deserialize " << op_name << " payload for key "
+                   << entry.object_key;
+        return;
+    }
+    store.PutSegment(StandbySegmentInfo{
+        .segment_name = std::move(op.segment_name),
+        .transport_endpoint = std::move(op.transport_endpoint),
+        .capacity = op.capacity,
+        .is_memory_segment = op.is_memory_segment,
+        .file_path = std::move(op.file_path),
+    });
+}
+
 }  // namespace
 
 OpLogApplier::OpLogApplier(StandbyMetadataStore* metadata_store,
@@ -173,11 +192,13 @@ void OpLogApplier::ApplyPutEnd(const OpLogEntry& entry) {
     }
 
     StandbyObjectMetadata metadata = payload.ToStandbyMetadata();
-    metadata_store_->PutObject(entry.tenant_id, entry.object_key, metadata);
+    const size_t replica_count = metadata.replicas.size();
+    const uint64_t object_size = metadata.size;
+    metadata_store_->PutObject(entry.tenant_id, entry.object_key,
+                               std::move(metadata));
     VLOG(1) << "OpLogApplier: applied PUT_END, key=" << entry.object_key
             << ", sequence_id=" << entry.sequence_id
-            << ", replicas=" << metadata.replicas.size()
-            << ", size=" << metadata.size;
+            << ", replicas=" << replica_count << ", size=" << object_size;
 }
 
 void OpLogApplier::ApplyPutRevoke(const OpLogEntry& entry) {
@@ -205,20 +226,8 @@ void OpLogApplier::ApplyRemove(const OpLogEntry& entry) {
 }
 
 void OpLogApplier::ApplySegmentMount(const OpLogEntry& entry) {
-    SegmentMountOp op;
-    if (struct_pack::deserialize_to(op, entry.payload) !=
-        struct_pack::errc::ok) {
-        LOG(ERROR) << "Failed to deserialize SEGMENT_MOUNT payload for key "
-                   << entry.object_key;
-        return;
-    }
-    metadata_store_->PutSegment(StandbySegmentInfo{
-        .segment_name = std::move(op.segment_name),
-        .transport_endpoint = std::move(op.transport_endpoint),
-        .capacity = op.capacity,
-        .is_memory_segment = op.is_memory_segment,
-        .file_path = std::move(op.file_path),
-    });
+    ApplySegmentUpsert<SegmentMountOp>(*metadata_store_, entry,
+                                       "SEGMENT_MOUNT");
 }
 
 void OpLogApplier::ApplySegmentUnmount(const OpLogEntry& entry) {
@@ -233,20 +242,8 @@ void OpLogApplier::ApplySegmentUnmount(const OpLogEntry& entry) {
 }
 
 void OpLogApplier::ApplySegmentUpdate(const OpLogEntry& entry) {
-    SegmentUpdateOp op;
-    if (struct_pack::deserialize_to(op, entry.payload) !=
-        struct_pack::errc::ok) {
-        LOG(ERROR) << "Failed to deserialize SEGMENT_UPDATE payload for key "
-                   << entry.object_key;
-        return;
-    }
-    metadata_store_->PutSegment(StandbySegmentInfo{
-        .segment_name = std::move(op.segment_name),
-        .transport_endpoint = std::move(op.transport_endpoint),
-        .capacity = op.capacity,
-        .is_memory_segment = op.is_memory_segment,
-        .file_path = std::move(op.file_path),
-    });
+    ApplySegmentUpsert<SegmentUpdateOp>(*metadata_store_, entry,
+                                        "SEGMENT_UPDATE");
 }
 
 bool OpLogApplier::ApplyWeightMetadataUpsert(const OpLogEntry& entry) {

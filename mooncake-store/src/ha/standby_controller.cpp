@@ -29,7 +29,7 @@ struct StandbyRuntimeCapabilities {
 };
 
 std::unique_ptr<HotStandbyService> CreateStandbyService(
-    const MasterServiceSupervisorConfig& config,
+    const HABackendSpec& spec, const MasterServiceSupervisorConfig& config,
     const StandbyRuntimeCapabilities& capabilities) {
     return std::make_unique<HotStandbyService>(HotStandbyConfig{
         .max_replication_lag_entries = 1000,
@@ -41,6 +41,8 @@ std::unique_ptr<HotStandbyService> CreateStandbyService(
         .batch_oplog_retry_timeout_sec = config.batch_oplog_retry_timeout_sec,
         .ha_redis_expected_replicas_per_shard =
             config.ha_redis_expected_replicas_per_shard,
+        .oplog_backend_type =
+            capabilities.has_oplog_following ? spec.type : HABackendType::ETCD,
     });
 }
 
@@ -93,9 +95,8 @@ class CapabilityDrivenStandbyController final : public StandbyController {
               std::move(dependencies.snapshot_lease_factory)),
           batch_backend_(std::move(dependencies.kv_backend)),
           snapshot_object_store_(std::move(dependencies.snapshot_object_store)),
-          standby_service_(CreateStandbyService(config, capabilities_)) {
+          standby_service_(CreateStandbyService(spec, config, capabilities_)) {
         if (capabilities_.has_oplog_following) {
-            standby_service_->SetOpLogBackendType(spec_.type);
             oplog_connstring_ = config_.ha_backend_connstring.empty()
                                     ? config_.etcd_endpoints
                                     : config_.ha_backend_connstring;
@@ -172,13 +173,11 @@ class CapabilityDrivenStandbyController final : public StandbyController {
     }
 
     ErrorCode RestorePromotionBaseline(PromotionContext context) override {
-        if (!context.metadata_store || context.applied_cursor.batch_id == 0 ||
+        if (!context.metadata_store && context.applied_cursor.batch_id == 0 &&
             context.applied_cursor.last_seq == 0) {
             return ErrorCode::OK;
         }
-        return standby_service_->PreservePromotionBaseline(
-            std::move(context.metadata_store), context.applied_cursor,
-            context.producer_view_version);
+        return standby_service_->PreservePromotionBaseline(std::move(context));
     }
 
    private:

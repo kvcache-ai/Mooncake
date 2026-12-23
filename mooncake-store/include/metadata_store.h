@@ -1,15 +1,12 @@
 #pragma once
 
-#include <cstddef>
-#include <optional>
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "replica.h"
 #include "types.h"
-#include "weight_metadata_store.h"
-#include "storage/distributed/object_replica_state.h"
 
 namespace mooncake {
 
