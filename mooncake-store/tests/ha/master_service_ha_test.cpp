@@ -7136,7 +7136,7 @@ TEST_F(MasterServiceHATest, MountCommitFailureExcludesConcurrentAllocation) {
         ErrorCode::OK,
         MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend));
     auto* writer = static_cast<BlockingRejectingWriter*>(
-        MasterServiceTestPeer::OrderedOplogWriter(service).get());
+        MasterServiceTestPeer::OrderedOplogWriter(service));
     struct ReleaseOnExit {
         BlockingRejectingWriter* writer;
         ~ReleaseOnExit() { writer->ReleaseFirstCommit(); }
