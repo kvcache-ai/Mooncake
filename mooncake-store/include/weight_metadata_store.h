@@ -91,7 +91,8 @@ class WeightMetadataStore {
 
     Result<WeightMetadataMutation> PrepareBeginImport(
         const BeginWeightImportRequest& request, uint64_t now_ms,
-        bool allow_deleted_restart = false) const;
+        bool allow_deleted_restart = false,
+        bool allow_lineage_managed = false) const;
     Result<WeightMetadataMutation> PrepareCommitImport(
         const CommitWeightImportRequest& request, uint64_t now_ms,
         std::optional<WeightResidencyObservation> observation = std::nullopt);

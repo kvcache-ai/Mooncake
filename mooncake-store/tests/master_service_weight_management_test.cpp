@@ -736,7 +736,14 @@ TEST_F(MasterServiceWeightManagementTest,
             },
     };
     ASSERT_TRUE(service.RestoreFromStandbySnapshot({}, 0, {}, snapshot));
-    ASSERT_TRUE(service.BeginWeightImport(import).has_value());
+    auto importing = service.BeginWeightUpsert(BeginWeightUpsertRequest{
+        .request_id = "abort-generation-exhaustion",
+        .base_identity = base,
+        .expected_base_metadata_generation = 2,
+        .target_identity = target,
+        .import = import,
+    });
+    ASSERT_TRUE(importing.has_value());
 
     auto aborted = service.AbortWeightUpsert(AbortWeightUpsertRequest{
         .request_id = "abort-generation-exhaustion",

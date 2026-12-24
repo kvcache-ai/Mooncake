@@ -1551,11 +1551,11 @@ TEST_F(OpLogApplierTest, TestApplySegmentOperations_Mixed) {
     EXPECT_EQ(8192u, info3->capacity);
 }
 
-TEST_F(OpLogApplierTest, AppliesWeightLineageWithCasOrdering) {
+WeightLineageMetadata MakeWeightLineage() {
     const auto base = MakeWeightIdentity();
     auto target = base;
     target.weight_generation = 8;
-    const WeightLineageMetadata lineage{
+    return WeightLineageMetadata{
         .identity = ToWeightLineageIdentity(base),
         .lineage_metadata_generation = 1,
         .committed_weight_generation = base.weight_generation,
@@ -1588,6 +1588,61 @@ TEST_F(OpLogApplierTest, AppliesWeightLineageWithCasOrdering) {
                 .updated_at_ms = 100,
             },
     };
+}
+
+TEST_F(OpLogApplierTest, RestartsDeletedImportOnlyForMatchingDeleteFirstClaim) {
+    auto lineage = MakeWeightLineage();
+    auto& claim = *lineage.latest_claim;
+    claim.mode = WeightUpsertMode::DELETE_FIRST;
+    claim.phase = WeightUpsertPhase::TARGET_IMPORTING;
+    ASSERT_TRUE(ValidateWeightLineageMetadata(lineage).ok());
+
+    WeightRevisionMetadata deleted{
+        .identity = claim.target_identity,
+        .manifest =
+            WeightManifestReference{
+                .payload_group_id = claim.import.payload_group_id,
+                .payload_count = claim.import.expected_payload_count,
+                .logical_bytes = claim.import.expected_logical_bytes,
+            },
+        .policy = *claim.import.policy,
+        .availability = WeightAvailabilityState::DELETED,
+        .residency = WeightResidencyState::ABSENT,
+        .affinity_count = claim.import.affinity_summary.affinity_count,
+        .affinity_digest = claim.import.affinity_summary.affinity_digest,
+        .metadata_generation = 3,
+        .created_at_ms = 100,
+        .updated_at_ms = 110,
+        .last_accessed_at_ms = 100,
+    };
+    StandbyMetadataStore standby;
+    ASSERT_TRUE(standby.PutWeightMetadata(deleted));
+    OpLogApplier applier(&standby, cluster_id_);
+    auto restart = deleted;
+    ++restart.metadata_generation;
+    restart.availability = WeightAvailabilityState::IMPORTING;
+    restart.residency = WeightResidencyState::UNKNOWN;
+    restart.updated_at_ms = restart.last_accessed_at_ms = 120;
+    auto replay = [&] {
+        return applier.ApplyOpLogEntry(
+            MakeEntry(1, OpType::WEIGHT_METADATA_UPSERT,
+                      MakeWeightRevisionMetadataKey(restart.identity),
+                      SerializeWeightUpsert(restart)));
+    };
+    EXPECT_FALSE(replay());
+    ASSERT_TRUE(standby.PutWeightLineage(lineage));
+    restart.policy.preferred_residency = WeightResidencyState::COLD;
+    EXPECT_FALSE(replay());
+    EXPECT_EQ(deleted, standby.GetWeightMetadata(deleted.identity));
+    EXPECT_EQ(1u, applier.GetExpectedSequenceId());
+    restart.policy = deleted.policy;
+    ASSERT_TRUE(replay());
+    EXPECT_EQ(restart, standby.GetWeightMetadata(deleted.identity));
+    EXPECT_EQ(2u, applier.GetExpectedSequenceId());
+}
+
+TEST_F(OpLogApplierTest, AppliesWeightLineageWithCasOrdering) {
+    const auto lineage = MakeWeightLineage();
     auto entry =
         MakeEntry(1, OpType::WEIGHT_LINEAGE_UPSERT,
                   MakeWeightLineageMetadataKey(lineage.identity),
@@ -1597,7 +1652,8 @@ TEST_F(OpLogApplierTest, AppliesWeightLineageWithCasOrdering) {
               mock_metadata_store_->GetWeightLineage(lineage.identity));
 
     auto stale = lineage;
-    stale.committed_weight_generation = target.weight_generation;
+    ++stale.latest_claim->updated_at_ms;
+    ASSERT_TRUE(ValidateWeightLineageMetadata(stale).ok());
     entry =
         MakeEntry(2, OpType::WEIGHT_LINEAGE_UPSERT,
                   MakeWeightLineageMetadataKey(lineage.identity),
