@@ -1210,6 +1210,30 @@ if(USE_MLU)
     "-Wl,--wrap=cnQueryQueue")
 endif()
 
+add_executable(tent_rpc_timeout_test rpc_timeout_test.cpp)
+target_link_libraries(tent_rpc_timeout_test PRIVATE gtest gtest_main
+                                                    tent_link_group)
+if(TARGET asio_shared)
+  target_link_libraries(tent_rpc_timeout_test PRIVATE asio_shared)
+endif()
+target_include_directories(tent_rpc_timeout_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+add_test(NAME tent_rpc_timeout_test COMMAND tent_rpc_timeout_test)
+
+add_executable(tent_peer_health_test peer_health_test.cpp)
+target_link_libraries(tent_peer_health_test PRIVATE gtest gtest_main
+                                                    tent_link_group)
+if(TARGET asio_shared)
+  target_link_libraries(tent_peer_health_test PRIVATE asio_shared)
+endif()
+target_include_directories(tent_peer_health_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+add_test(NAME tent_peer_health_test COMMAND tent_peer_health_test)
+# Both tests stop an RPC server and restart it on the same port. Another
+# parallel TENT test could claim the port in between.
+set_tests_properties(tent_rpc_timeout_test tent_peer_health_test
+                     PROPERTIES RUN_SERIAL TRUE)
+
 # Exercise the C translation unit against the production shared library.
 enable_language(C)
 add_executable(tent_c_status_test c_status_test.cpp status_c_api_smoke.c)
