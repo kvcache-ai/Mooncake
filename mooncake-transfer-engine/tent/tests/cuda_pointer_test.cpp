@@ -41,6 +41,7 @@ struct Attributes {
 std::map<CUdeviceptr, Attributes> pointers;
 int copies, frees, host_frees, numa_probes, stream_creates, stream_destroys;
 bool fail_copy, fail_next_stream_create, fail_next_restore_device;
+bool fail_get_context = false;
 bool fail_set_device, fail_free;
 bool fail_restore_context;
 CUcontext current_context;
@@ -55,6 +56,7 @@ class CudaPointerTest : public testing::Test {
         copies = frees = host_frees = numa_probes = stream_creates =
             stream_destroys = 0;
         fail_copy = fail_next_stream_create = fail_next_restore_device = false;
+        fail_get_context = false;
         fail_set_device = fail_free = false;
         fail_restore_context = false;
         current_context = reinterpret_cast<CUcontext>(0x1234);
@@ -129,6 +131,7 @@ CUresult __wrap_cuPointerGetAttribute(void* value, CUpointer_attribute attr,
     return CUDA_SUCCESS;
 }
 CUresult __wrap_cuCtxGetCurrent(CUcontext* ctx) {
+    if (fail_get_context) return CUDA_ERROR_UNKNOWN;
     *ctx = current_context;
     return CUDA_SUCCESS;
 }
@@ -148,6 +151,10 @@ cudaError_t __wrap_cudaRuntimeGetVersion(int* version) {
     return cudaSuccess;
 }
 cudaError_t __wrap_cudaGetDevice(int* device) {
+    if (current_context == nullptr) {
+        current_device = 0;
+        current_context = reinterpret_cast<CUcontext>(0x2000);
+    }
     *device = current_device;
     return cudaSuccess;
 }
@@ -263,6 +270,35 @@ TEST_F(CudaPointerTest, StreamCreationFailureRestoresCallerDevice) {
     EXPECT_EQ(0, device);
 }
 
+TEST_F(CudaPointerTest, CurrentDeviceAcquireReportsContextQueryFailure) {
+    CUDAStreamPool pool;
+    CUDAStreamHandle stream;
+    // Keep a cached stream so falling back to cudaGetDevice would succeed.
+    ASSERT_TRUE(pool.acquire(stream, 0).ok());
+    stream = CUDAStreamHandle{};
+
+    fail_get_context = true;
+    const auto failure = pool.acquire(stream);
+    fail_get_context = false;
+    EXPECT_TRUE(failure.IsInternalError()) << failure;
+    EXPECT_NE(failure.message().find("cuCtxGetCurrent"), std::string::npos);
+    EXPECT_EQ(nullptr, stream.get());
+}
+
+TEST_F(CudaPointerTest, StreamDeviceSwitchFailureRestoresCallerState) {
+    const CUcontext callerContext = current_context;
+    const int callerDevice = current_device;
+    CUDAStreamPool pool;
+    CUDAStreamHandle stream;
+    fail_set_device = true;
+
+    const auto failure = pool.acquire(stream, 1);
+    EXPECT_TRUE(failure.IsInternalError()) << failure;
+    EXPECT_EQ(nullptr, stream.get());
+    EXPECT_EQ(callerDevice, current_device);
+    EXPECT_EQ(callerContext, current_context);
+}
+
 TEST_F(CudaPointerTest, StreamCreationRestoreFailureDestroysStream) {
     ASSERT_EQ(cudaSuccess, cudaSetDevice(0));
     CUDAStreamPool pool;
@@ -273,6 +309,60 @@ TEST_F(CudaPointerTest, StreamCreationRestoreFailureDestroysStream) {
     EXPECT_TRUE(failure.IsInternalError()) << failure;
     EXPECT_NE(failure.message().find(cudaGetErrorString(cudaErrorUnknown)),
               std::string::npos);
+    EXPECT_EQ(nullptr, stream.get());
+    EXPECT_EQ(1, stream_creates);
+    EXPECT_EQ(1, stream_destroys);
+}
+
+TEST_F(CudaPointerTest,
+       StreamCreationRestoresNonPrimaryContextAndContextFreeCaller) {
+    const CUcontext custom = current_context;
+    {
+        CUDAStreamPool pool;
+        CUDAStreamHandle other, same, failed;
+        ASSERT_TRUE(pool.acquire(other, 1).ok());
+        EXPECT_EQ(custom, current_context);
+        EXPECT_EQ(0, current_device);
+        ASSERT_TRUE(pool.acquire(same, 0).ok());
+        EXPECT_EQ(custom, current_context);
+        EXPECT_EQ(0, current_device);
+        fail_next_stream_create = true;
+        EXPECT_TRUE(pool.acquire(failed, 1).IsInternalError());
+        EXPECT_EQ(nullptr, failed.get());
+        EXPECT_EQ(custom, current_context);
+        EXPECT_EQ(0, current_device);
+    }
+    EXPECT_EQ(custom, current_context);
+    EXPECT_EQ(0, current_device);
+
+    current_context = nullptr;
+    {
+        CUDAStreamPool pool;
+        CUDAStreamHandle other, stream;
+        ASSERT_TRUE(pool.acquire(other, 1).ok());
+        EXPECT_EQ(nullptr, current_context);
+        ASSERT_TRUE(pool.acquire(stream).ok());
+        EXPECT_EQ(nullptr, current_context);
+        EXPECT_EQ(0, current_device);
+        const auto coldStream = stream.get();
+        stream = CUDAStreamHandle{};
+        const int createsBeforeWarmHit = stream_creates;
+        ASSERT_TRUE(pool.acquire(stream).ok());
+        EXPECT_EQ(coldStream, stream.get());
+        EXPECT_EQ(createsBeforeWarmHit, stream_creates);
+        EXPECT_EQ(nullptr, current_context);
+    }
+    EXPECT_EQ(nullptr, current_context);
+}
+
+TEST_F(CudaPointerTest, StreamCreationContextRestoreFailureDestroysStream) {
+    CUDAStreamPool pool;
+    CUDAStreamHandle stream;
+    fail_restore_context = true;
+
+    const auto failure = pool.acquire(stream, 1);
+    EXPECT_TRUE(failure.IsInternalError()) << failure;
+    EXPECT_NE(failure.message().find("cuCtxSetCurrent"), std::string::npos);
     EXPECT_EQ(nullptr, stream.get());
     EXPECT_EQ(1, stream_creates);
     EXPECT_EQ(1, stream_destroys);
