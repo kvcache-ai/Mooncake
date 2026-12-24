@@ -1,0 +1,187 @@
+"""CPU contracts and opt-in multi-process MemFabric Host smoke test."""
+
+import os
+
+import numpy as np
+import pytest
+
+from mooncake.engram import EngramStore, EngramStoreConfig
+
+try:
+    from mooncake._engram.remote.memfabric_gva.host_layout import HostLayout
+except ModuleNotFoundError as exc:
+    if exc.name != "mooncake._engram":
+        raise
+    # In a source checkout the wheel's private package is still named engram.
+    from engram.remote.memfabric_gva.host_layout import HostLayout
+
+
+def specs(rows=11, width=264):
+    return {"a": {"num_rows": rows, "row_bytes": width}}
+
+
+def config(rank, world, url):
+    return EngramStoreConfig(
+        backend="memfabric_gva",
+        assignment="manual",
+        group_id="host-smoke",
+        group_size=world,
+        shard_id=rank,
+        node_id=f"host-{rank}",
+        model_key="host-test",
+        caller_id=0,
+        num_callers=1,
+        max_lookup_rows=64,
+        timeout=45,
+        memfabric_store_url=url,
+        contribute=rank != 1,
+    )
+
+
+def test_host_config():
+    from dataclasses import replace
+
+    cfg = config(1, 3, "tcp://localhost:18000")
+    assert cfg.host_offload and not cfg.contribute
+    for changes in (
+        dict(contribute=1),
+        dict(contribute=None),
+        dict(memfabric_bm_id=1, memfabric_bm_direct_access=True),
+        dict(memfabric_start_store=True),
+        dict(memfabric_store_url="tcp://host"),
+    ):
+        with pytest.raises(ValueError):
+            replace(cfg, **changes)
+
+
+@pytest.mark.parametrize("owners", [[], [1, 1], [-1], [3]])
+def test_invalid_contributors(owners):
+    with pytest.raises(ValueError):
+        HostLayout(specs(), 3, owners)
+
+
+def test_ranges_and_capacity():
+    layout = HostLayout(specs(), 3, [2, 0])
+    assert layout.shards["a"].bounds(None) == (0, 0)
+    assert layout.shards["a"].bounds(0) == (0, 6)
+    assert layout.shards["a"].bounds(1) == (6, 11)
+    assert HostLayout(specs(1), 3, [0, 2]).shards["a"].bounds(1) == (1, 1)
+    assert HostLayout(specs(0), 1, [0]).slot == 1
+    for bad in (specs(1 << 32), specs(width=65537)):
+        with pytest.raises(ValueError):
+            HostLayout(bad, 3, [2, 0])
+
+
+def test_mapped_addresses_match_encoded_rows():
+    """Simulate a mapped reader with reordered, non-contiguous owners."""
+    layout = HostLayout(specs(5, 8), 3, [2, 0])
+    stride = 64
+    pool = np.zeros((3, stride), dtype=np.uint8)
+    rows = np.arange(40, dtype=np.uint8).reshape(5, 8)
+    for owner_index, rank in enumerate(layout.owners):
+        lo, hi = layout.shards["a"].bounds(owner_index)
+        pool[rank, 8 : 8 + (hi - lo) * 8] = rows[lo:hi].ravel()
+    base = pool.ctypes.data
+    bases = layout.mapped_bases("a", base, stride)
+    for index in range(5):
+        owner, local = divmod(index, layout.shards["a"].per_owner)
+        offset = bases[owner] - base + local * 8
+        actual = pool.ravel()[offset : offset + 8]
+        np.testing.assert_array_equal(actual, rows[index])
+    with pytest.raises(ValueError):
+        layout.mapped_bases("a", base, 1)
+
+
+def test_encode_cross_owner():
+    torch = pytest.importorskip("torch")
+    tables = dict(specs(), b={"num_rows": 2, "row_bytes": 264})
+    layout = HostLayout(tables, 3, [2, 0])
+    meta = torch.tensor(layout.metadata(["a", "b"], [10, 0]))
+    owners = torch.tensor(layout.owners)
+    ids = torch.tensor([[15, 1], [16, 0], [20, -1]])
+    entries, mask = layout.encode(ids, meta, owners)
+    assert entries.tolist() == [[22, 7], [1, 23], [5, 16]]
+    assert mask.tolist() == [[False, False], [False, False], [False, True]]
+    with pytest.raises(RuntimeError, match="out of bounds"):
+        layout.encode(ids + 1, meta, owners)
+
+
+def test_mapped_int8_decode_matches_gather():
+    torch = pytest.importorskip("torch")
+    layout = HostLayout(specs(5, 36), 3, [2, 0])
+    pool = np.zeros((3 * layout.slot, 36), dtype=np.uint8)
+    codes = np.arange(-80, 80, dtype=np.int8).reshape(5, 32)
+    scales = np.array([1, 0.5, 2, 4, 0.125], dtype=np.float32)
+    for i, rank in enumerate(layout.owners):
+        lo, hi = layout.shards["a"].bounds(i)
+        start = rank * layout.slot + 1
+        pool[start : start + hi - lo, :32] = codes[lo:hi].view(np.uint8)
+        pool[start : start + hi - lo, 32:] = scales[lo:hi, None].view(np.uint8)
+    ids = torch.tensor([[4], [0], [2], [3]])
+    entries, _ = layout.encode(
+        ids, torch.tensor(layout.metadata(["a"], [0])), torch.tensor(layout.owners)
+    )
+    gathered = pool[entries.numpy().ravel()]
+    expected = gathered[:, :32].view(np.int8) * gathered[:, 32:].view(np.float32)
+    bases = layout.mapped_bases("a", pool.ctypes.data, layout.slot * 36)
+    for i, idx in enumerate(ids.flatten().tolist()):
+        owner, row = divmod(idx, layout.shards["a"].per_owner)
+        offset = bases[owner] - pool.ctypes.data + row * 36
+        code = np.frombuffer(pool, np.int8, 32, offset)
+        scale = np.frombuffer(pool, np.float32, 1, offset + 32)
+        np.testing.assert_array_equal(code * scale, expected[i])
+        np.testing.assert_array_equal(expected[i], codes[idx] * scales[idx])
+
+
+@pytest.mark.skipif(
+    not os.getenv("MOONCAKE_HOST_URL"), reason="requires Ascend Host pool"
+)
+def test_host_smoke():
+    import torch
+    import torch_npu  # noqa: F401
+
+    rank = int(os.environ["RANK"])
+    world = int(os.environ["WORLD_SIZE"])
+    torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
+    cfg = config(rank, world, os.environ["MOONCAKE_HOST_URL"])
+    store = EngramStore(tables=specs(), namespace="host-lookup", config=cfg)
+    with store:
+        start, end = store.local_row_range("a")
+        assert cfg.contribute or (start, end) == (0, 0)
+        rows = np.arange(11 * 264, dtype=np.uint8).reshape(11, 264)
+        store.populate_and_sync({"a": rows[start:end]} if start < end else {})
+        stream = torch.npu.current_stream()
+        for dtype in (torch.int32, torch.int64):
+            ids = torch.tensor(
+                [[15, 16], [20, -1], [10, 12]], dtype=dtype, device="npu"
+            )
+            output = torch.full(
+                (2, 3, 264), 99, dtype=torch.uint8, device="npu"
+            ).transpose(0, 1)
+            store.lookup(
+                ["a", "a"], ids, output, offsets=[10, 10], stream=stream.npu_stream
+            )
+            stream.synchronize()
+            result = output.cpu().numpy()
+            np.testing.assert_array_equal(result[0], rows[[5, 6]])
+            np.testing.assert_array_equal(result[1, 0], rows[10])
+            assert (result[1, 1] == 99).all()
+            np.testing.assert_array_equal(result[2], rows[[0, 2]])
+        if os.getenv("MOONCAKE_HOST_GRAPH"):
+            graph = torch.npu.NPUGraph()
+            with torch.npu.graph(graph):
+                store.lookup(
+                    ["a", "a"],
+                    ids,
+                    output,
+                    offsets=[10, 10],
+                    stream=torch.npu.current_stream().npu_stream,
+                )
+            for index in (10, 0, 6):
+                ids.fill_(index + 10)
+                graph.replay()
+                stream.synchronize()
+                np.testing.assert_array_equal(
+                    output.cpu().numpy(), np.broadcast_to(rows[index], output.shape)
+                )
+            graph.reset()

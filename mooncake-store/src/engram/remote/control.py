@@ -58,10 +58,12 @@ class Assignment:
         self._stop = threading.Event()
         self._error = None
         self._thread = None
+        pool = [config.backend, config.model_key, config.assignment, config.group_id]
+        if config.host_offload:
+            # A fixed native group cannot share placement with another pool.
+            pool.extend(["host", config.memfabric_store_url])
         self._base = {
-            "pool": fingerprint(
-                [config.backend, config.model_key, config.assignment, config.group_id]
-            ),
+            "pool": fingerprint(pool),
             "node": config.node_id,
             "incarnation": process_incarnation(),
         }
