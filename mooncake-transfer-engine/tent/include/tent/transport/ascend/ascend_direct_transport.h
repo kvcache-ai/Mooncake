@@ -66,7 +66,6 @@ struct HixlTask {
     int64_t start_time_ns = 0;
     size_t local_engine_idx = 0;
     bool local_copy = false;
-    bool has_completion_events = false;
     // Set (under req_mutex_) by a transfer worker or by startLocalCopy when the
     // task is claimed for an issued request, and cleared by submitTransferTasks
     // when the task slot is (re)used. While it is set the task is about to be
@@ -76,6 +75,8 @@ struct HixlTask {
     // is then tracked like every other submitted task. Guarded by req_mutex_;
     // never read or written without it.
     bool submission_claimed = false;
+    // Borrowed from HixlSubBatch. Null for HIXL and UBDMA transfers.
+    aclrtEvent completion_event = nullptr;
     // Non-null for a transfer to a peer host buffer imported as a shared
     // memfd: the ACL local copy engine copies to/from this mapped address.
     void* mapped_remote_addr = nullptr;
