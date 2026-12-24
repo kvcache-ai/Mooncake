@@ -77,6 +77,11 @@ class TimerScheduler {
     // armed timers, and safe no-op if called from a scheduler worker thread.
     void Start();
 
+    // Non-blocking stop signal: marks the scheduler stopped and cancels
+    // pending timers without joining worker threads. In-flight callbacks run
+    // to completion and cannot re-arm until a subsequent Stop()/Start() cycle.
+    void RequestStop();
+
     // Cancel pending timers, drain in-flight callbacks, and join worker
     // threads. Existing timers remain reusable across Stop()/Start() and are
     // permanently closed on ~Timer() or ~TimerScheduler(). Idempotent and safe

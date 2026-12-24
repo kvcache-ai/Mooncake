@@ -1997,11 +1997,23 @@ int main(int argc, char* argv[]) {
             std::make_shared<mooncake::WrappedMasterService>(
                 mooncake::WrappedMasterServiceConfig(master_config, version),
                 metadata_server_ptr, http_metadata_remote_url);
+        // Resolve KV publishing and launch workers before exposing the service
+        // to admin/RPC ingress.
+        if (const mooncake::ErrorCode start_err =
+                wrapped_master_service->Start();
+            start_err != mooncake::ErrorCode::OK) {
+            LOG(ERROR) << "MasterService::Start failed to launch workers: "
+                       << mooncake::toString(start_err);
+            wrapped_master_service->Stop();
+            return 1;
+        }
+
         mooncake::MasterAdminServer admin_server(
             static_cast<uint16_t>(master_config.metrics.port),
             master_config.metrics.enabled, master_config.metrics.host);
         if (!admin_server.Start()) {
             LOG(ERROR) << "Failed to start master admin server";
+            wrapped_master_service->Stop();
             return 1;
         }
         admin_server.SetRuntimeState(
@@ -2009,25 +2021,14 @@ int main(int argc, char* argv[]) {
         admin_server.SetServiceDelegate(wrapped_master_service);
         admin_server.SetServiceAvailable(true);
 
-        // Open the restore lifecycle (RFC #4700, slice 1): the non-HA path
-        // has no promotion restore, so it moves Constructed -> Ready ->
-        // Serving explicitly, before the RPC service is registered.
-        wrapped_master_service->MarkReadyForServing();
-        wrapped_master_service->ActivateServing();
-
-        // Sibling services hold ephemeral runtime-only state with zero
-        // MasterService dependency; declared before worker_pool so queued
-        // handlers drain before either service is destroyed.
+        // Both services must outlive the handlers queued on the shared pool.
         mooncake::SiblingRpcServices sibling_services;
-
-        // Declared after the services so that it drains before they are
-        // destroyed.
-        mooncake::RpcWorkerPool worker_pool(
+        auto worker_pool = std::make_unique<mooncake::RpcWorkerPool>(
             master_config.handler_worker_thread_num);
         mooncake::RegisterRpcService(server, *wrapped_master_service,
-                                     &worker_pool);
+                                     worker_pool.get());
         mooncake::RegisterSiblingRpcServices(server, sibling_services,
-                                             &worker_pool);
+                                             worker_pool.get());
 
         static std::atomic<bool> shutdown_requested{false};
         auto signal_handler = [](int /* signum */) {
@@ -2047,8 +2048,14 @@ int main(int argc, char* argv[]) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
 
+        // Reject new admin requests before draining the RPC worker pool.
+        admin_server.SetServiceAvailable(false);
+        wrapped_master_service->RequestStop();
         server.stop();
         server_thread.join();
+        worker_pool.reset();
+        admin_server.Stop();
+        wrapped_master_service->Stop();
 
         if (shutdown_requested.load()) {
             LOG(INFO) << "Shutdown signal received, exiting gracefully";

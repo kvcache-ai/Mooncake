@@ -26,6 +26,7 @@
 #include "common/transparent_string_hash.h"
 #include "metadata/eviction_index.h"
 #include "metadata/lease_eviction_index.h"
+#include "metadata/namespace_observer.h"
 #include "metadata/namespace_policy.h"
 #include "metadata/object_route.h"
 #include "metadata/object_view.h"
@@ -34,17 +35,6 @@
 
 namespace mooncake {
 namespace metadata {
-
-// Observes object state transitions across write guards and teardowns on a
-// namespace's route, under the held key's write lock (leaf locks only).
-class NamespaceObserver {
-   public:
-    virtual ~NamespaceObserver() = default;
-    virtual void OnBeforeTearDown(const TenantId& /*tenant_id*/,
-                                  const route::WriteGuard& /*guard*/) {}
-    virtual void OnWriteRelease(const TenantId& tenant_id,
-                                const route::WriteGuard& guard) = 0;
-};
 
 class Namespace final : private route::RouteObserver {
    public:
