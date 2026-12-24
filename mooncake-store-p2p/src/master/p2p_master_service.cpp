@@ -1147,7 +1147,7 @@ auto P2PMasterService::apply_withdraw_locked_(P2PRouteTable& table,
     -> tl::expected<void, ErrorCode> {
     const P2PRouteLocation location{.client_id = client_id,
                                     .segment_id = segment_id};
-    auto record_oplog = [&] {
+    auto record_withdraw_oplog = [&] {
         if (get_op_log_manager() == nullptr) {
             return ErrorCode::OK;
         }
@@ -1166,7 +1166,7 @@ auto P2PMasterService::apply_withdraw_locked_(P2PRouteTable& table,
         }
         return error;
     };
-    auto mutation = table.withdraw(key, location, record_oplog);
+    auto mutation = table.withdraw(key, location, record_withdraw_oplog);
     if (!mutation.has_value()) {
         LOG(ERROR) << "Route changed while withdrawing after OpLog persistence"
                    << ", key=" << key << ", client_id=" << client_id

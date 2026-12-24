@@ -211,9 +211,9 @@ const TierNode* TierGraph::node(const UUID& tiler_id) const {
 }
 
 bool TierGraph::is_lowest_priority_tier(const UUID& tiler_id) const {
-    const TierNode* node = node(tiler_id);
-    return node != nullptr && lowest_priority_.has_value() &&
-           node->priority == *lowest_priority_;
+    const TierNode* tier = node(tiler_id);
+    return tier != nullptr && lowest_priority_.has_value() &&
+           tier->priority == *lowest_priority_;
 }
 
 const TierEdge* TierGraph::edge(const UUID& source,
