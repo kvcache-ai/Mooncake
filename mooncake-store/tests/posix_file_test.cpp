@@ -9,6 +9,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <memory>
@@ -1014,6 +1015,145 @@ TEST_F(PosixFileTest, UringResetRingReclonesTheRegistration) {
     EXPECT_TRUE(ok);
     EXPECT_TRUE(fixed) << "the replacement ring should clone the buffer again";
     UringFile::unregister_global_buffer();
+}
+
+// A FIFO keeps the first read in flight until feed().
+class UringFifoRead {
+   public:
+    static constexpr size_t kLen = 4096;
+
+    ~UringFifoRead() {
+        if (reader_.joinable()) {
+            feed();
+            reader_.join();
+        }
+        if (writer_ >= 0) close(writer_);
+        unlink(path_.c_str());
+        rmdir(dir_);
+    }
+
+    bool start() {
+        if (!mkdtemp(dir_)) return false;
+        path_ = std::string(dir_) + "/fifo";
+        if (mkfifo(path_.c_str(), 0600) != 0) return false;
+        writer_ = open(path_.c_str(), O_RDWR | O_NONBLOCK);
+        int fd = open(path_.c_str(), O_RDWR);
+        if (writer_ < 0 || fd < 0) {
+            if (fd >= 0) close(fd);
+            return false;
+        }
+        reader_ = std::thread([this, fd] {
+            const auto before = ringFds();
+            UringFile file(path_, fd, 32, false);  // creates this thread's ring
+            for (int ring : ringFds())
+                if (std::find(before.begin(), before.end(), ring) ==
+                    before.end())
+                    ring_fd_ = ring;
+            ready_ = true;
+            auto res = file.read_aligned(buf_.data(), kLen, 0);
+            done_ = true;
+            auto next = file.read_aligned(buf_.data() + kLen, kLen, 0);
+            ok_ = res && res.value() == kLen;
+            next_ok_ = next && next.value() == kLen;
+        });
+        while (!ready_) std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        return true;
+    }
+
+    void interrupt(int times) {
+        for (int i = 0; i < times && !done_; ++i) {
+            pthread_kill(reader_.native_handle(), SIGUSR1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+
+    void finish() {
+        feed();
+        reader_.join();
+    }
+
+    bool ok() const { return ok_ && filled(0); }
+    bool next_ok() const { return next_ok_ && filled(kLen); }
+
+    bool done() const { return done_; }
+    int ring_fd() const { return ring_fd_; }
+
+   private:
+    static std::vector<int> ringFds() {
+        std::vector<int> fds;
+        for (const auto& entry :
+             std::filesystem::directory_iterator("/proc/self/fd")) {
+            std::error_code ec;
+            if (std::filesystem::read_symlink(entry.path(), ec) ==
+                "anon_inode:[io_uring]")
+                fds.push_back(std::stoi(entry.path().filename().string()));
+        }
+        return fds;
+    }
+
+    void feed() {
+        const std::string data(2 * kLen, 'Z');
+        EXPECT_EQ(write(writer_, data.data(), data.size()),
+                  static_cast<ssize_t>(data.size()));
+    }
+
+    bool filled(size_t off) const {
+        return std::all_of(buf_.begin() + off, buf_.begin() + off + kLen,
+                           [](char c) { return c == 'Z'; });
+    }
+
+    char dir_[32] = "/tmp/uring_fifo_XXXXXX";
+    std::string path_;
+    int writer_ = -1;
+    std::array<char, 2 * kLen> buf_{};
+    std::atomic<int> ring_fd_{-1};
+    std::atomic<bool> ready_{false}, ok_{false}, next_ok_{false}, done_{false};
+    std::thread reader_;
+};
+
+class ScopedSigusr1Handler {
+   public:
+    ScopedSigusr1Handler() {
+        struct sigaction action{};
+        action.sa_handler = [](int) {};
+        sigaction(SIGUSR1, &action, &old_);
+    }
+    ~ScopedSigusr1Handler() { sigaction(SIGUSR1, &old_, nullptr); }
+
+   private:
+    struct sigaction old_{};
+};
+
+TEST_F(PosixFileTest, UringReadSurvivesManySignals) {
+    if (!UringFile::is_supported()) GTEST_SKIP() << "io_uring unavailable";
+    ScopedSigusr1Handler handler;
+    UringFifoRead read;
+    ASSERT_TRUE(read.start());
+    read.interrupt(200);
+    EXPECT_FALSE(read.done()) << "returned with the read in flight";
+    read.finish();
+    EXPECT_TRUE(read.ok());
+    EXPECT_TRUE(read.next_ok()) << "the next read should get a working ring";
+}
+
+// With /dev/null in place of the ring fd, io_uring_wait_cqe() fails, but the
+// ring stays alive through its mappings.
+TEST_F(PosixFileTest, UringReadIsReapedWhenWaitFails) {
+    if (!UringFile::is_supported()) GTEST_SKIP() << "io_uring unavailable";
+    ScopedSigusr1Handler handler;
+    UringFifoRead read;
+    ASSERT_TRUE(read.start());
+    ASSERT_GE(read.ring_fd(), 0);
+    int null_fd = open("/dev/null", O_RDONLY);
+    ASSERT_GE(null_fd, 0);
+    ASSERT_EQ(dup2(null_fd, read.ring_fd()), read.ring_fd());
+    close(null_fd);
+    read.interrupt(50);  // leave the wait on the old fd
+    EXPECT_FALSE(read.done()) << "returned with the read in flight";
+    read.finish();
+    EXPECT_TRUE(read.ok());
+    EXPECT_TRUE(read.next_ok()) << "the next read should get a working ring";
 }
 
 // An unregister that races with a thread exiting must not return while that

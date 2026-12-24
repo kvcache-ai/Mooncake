@@ -253,9 +253,7 @@ class SharedUringRing {
 
     tl::expected<size_t, ErrorCode> read(int fd, void* buf, size_t len,
                                          off_t off) {
-        cqe_errno_ = 0;
-        if (!initialized_)
-            return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+        if (!begin_io()) return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
         ensure_buf_registered();
         bool fix = in_registered_buf(buf, len);
         return submit_rw(/*write=*/false, fd, buf, len, off, fix);
@@ -263,26 +261,20 @@ class SharedUringRing {
 
     tl::expected<size_t, ErrorCode> write(int fd, const void* buf, size_t len,
                                           off_t off) {
-        cqe_errno_ = 0;
-        if (!initialized_)
-            return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+        if (!begin_io()) return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
         return submit_rw(/*write=*/true, fd, const_cast<void*>(buf), len, off,
                          /*use_fixed_buf=*/false);
     }
 
     tl::expected<size_t, ErrorCode> vector_read(int fd, const iovec* iovs,
                                                 int cnt, off_t off) {
-        cqe_errno_ = 0;
-        if (!initialized_)
-            return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+        if (!begin_io()) return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
         return submit_vector(/*write=*/false, fd, iovs, cnt, off);
     }
 
     tl::expected<size_t, ErrorCode> vector_write(int fd, const iovec* iovs,
                                                  int cnt, off_t off) {
-        cqe_errno_ = 0;
-        if (!initialized_)
-            return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+        if (!begin_io()) return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
         return submit_vector(/*write=*/true, fd, iovs, cnt, off);
     }
 
@@ -293,9 +285,7 @@ class SharedUringRing {
     /// collect completions. Repeat until all @p cnt descs are done.
     /// This gives the NVMe device queue depth > 1 within a single thread.
     tl::expected<void, ErrorCode> batch_read(int fd, ReadDesc* descs, int cnt) {
-        cqe_errno_ = 0;
-        if (!initialized_)
-            return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+        if (!begin_io()) return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
         ensure_buf_registered();
         for (int i = 0; i < cnt; ++i) {
             descs[i].bytes_read = 0;
@@ -350,9 +340,7 @@ class SharedUringRing {
 
     /// Issue IORING_FSYNC_DATASYNC.  Blocks until complete.
     tl::expected<void, ErrorCode> fsync(int fd) {
-        cqe_errno_ = 0;
-        if (!initialized_)
-            return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+        if (!begin_io()) return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
 
         struct io_uring_sqe* sqe = io_uring_get_sqe(&ring_);
         if (!sqe) {
@@ -446,8 +434,15 @@ class SharedUringRing {
         buf_size_ = 0;
     }
 
+    bool begin_io() {
+        cqe_errno_ = 0;
+        if (wait_failed_) reset_ring();
+        return initialized_;
+    }
+
     void reset_ring() {
         shutdown_ring();
+        wait_failed_ = false;
         // The new ring has no buffer table yet, so let it clone the current
         // registration instead of treating it as already tried.
         attempted_generation_ = UINT64_MAX;
@@ -465,31 +460,35 @@ class SharedUringRing {
             [] { std::this_thread::yield(); });
     }
 
-    bool wait_cqe(struct io_uring_cqe** cqe) {
-        unsigned transient_retries = 0;
-        while (true) {
-            int ret = io_uring_peek_cqe(&ring_, cqe);
-            if (ret == -EAGAIN) ret = io_uring_wait_cqe(&ring_, cqe);
-            if (ret == 0) return true;
-            if ((ret == -EINTR || ret == -EAGAIN) && transient_retries++ < 64) {
+    // Must not return early: the kernel may still write to the caller's buffer,
+    // and io_uring_queue_exit() does not wait for it.
+    struct io_uring_cqe* wait_cqe() {
+        struct io_uring_cqe* cqe = nullptr;
+        while (io_uring_peek_cqe(&ring_, &cqe) != 0) {
+            if (wait_failed_) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                continue;
+            }
+            int ret = io_uring_wait_cqe(&ring_, &cqe);
+            if (ret == 0) break;
+            if (ret == -EINTR || ret == -EAGAIN) {
                 std::this_thread::yield();
                 continue;
             }
-            LOG(ERROR) << "[SharedUringRing] CQE wait error: "
-                       << strerror(-ret);
-            return false;
+            LOG(ERROR) << "[SharedUringRing] CQE wait error: " << strerror(-ret)
+                       << "; polling for completions";
+            wait_failed_ = true;
         }
+        return cqe;
     }
 
-    bool drain_submitted(unsigned submitted, uint64_t op_id) {
+    void drain_submitted(unsigned submitted, uint64_t op_id) {
         unsigned processed = 0;
         while (processed < submitted) {
-            struct io_uring_cqe* cqe;
-            if (!wait_cqe(&cqe)) return false;
+            struct io_uring_cqe* cqe = wait_cqe();
             if ((cqe->user_data & ~BATCH_INDEX_MASK) == op_id) ++processed;
             io_uring_cq_advance(&ring_, 1);
         }
-        return true;
     }
 
     bool prepare_completions(int expected, uint64_t op_id) {
@@ -584,11 +583,7 @@ class SharedUringRing {
         int processed = 0;
 
         while (processed < expected) {
-            struct io_uring_cqe* cqe;
-            if (!wait_cqe(&cqe)) {
-                reset_ring();
-                return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
-            }
+            struct io_uring_cqe* cqe = wait_cqe();
             if (cqe->user_data != op_id) {
                 // Stale CQE from a previous failed operation.
                 io_uring_cq_advance(&ring_, 1);
@@ -618,11 +613,7 @@ class SharedUringRing {
         bool has_error = false;
         int processed = 0;
         while (processed < expected) {
-            struct io_uring_cqe* cqe;
-            if (!wait_cqe(&cqe)) {
-                reset_ring();
-                return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
-            }
+            struct io_uring_cqe* cqe = wait_cqe();
 
             const uint64_t cqe_op = cqe->user_data & ~BATCH_INDEX_MASK;
             if (cqe_op != op_id) {
@@ -849,6 +840,7 @@ class SharedUringRing {
     // -----------------------------------------------------------------
     struct io_uring ring_{};
     bool initialized_ = false;
+    bool wait_failed_ = false;
 
     // Owner-thread state of the fixed buffer this ring uses.
     bool buf_registered_ = false;
