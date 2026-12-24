@@ -222,7 +222,8 @@ TEST(WeightRevisionLeaseTest, PutFirstFencesBaseAfterTargetCommit) {
         220);
     ASSERT_TRUE(still_allowed.has_value());
 
-    auto target_begin = metadata_store.PrepareBeginImport(upsert.import, 230);
+    auto target_begin =
+        metadata_store.PrepareBeginImport(upsert.import, 230, false, true);
     ASSERT_TRUE(target_begin.has_value());
     auto importing = metadata_store.Publish(*target_begin);
     ASSERT_TRUE(importing.has_value());
