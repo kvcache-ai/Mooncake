@@ -210,6 +210,11 @@ class MasterServiceTestPeer {
         }
     }
 
+    void ScheduleWeightReconciliationForTesting(
+        std::chrono::milliseconds delay) {
+        service_.weight_reconciliation_timer_->Enable(delay);
+    }
+
     // Stop reconciliation before creating durability waits.
     void StopWeightReconciliationForTesting() {
         service_.weight_reconciliation_scheduler_.Stop();
