@@ -845,6 +845,12 @@ target_link_libraries(rdma_unregister_retry_test PUBLIC transfer_engine gtest
                                                         gtest_main)
 add_test(NAME rdma_unregister_retry_test COMMAND rdma_unregister_retry_test)
 
+add_executable(rdma_registration_lease_test
+               ${WORKSPACE}/rdma_registration_lease_test.cpp)
+target_link_libraries(rdma_registration_lease_test PUBLIC transfer_engine gtest
+                                                          gtest_main)
+add_test(NAME rdma_registration_lease_test COMMAND rdma_registration_lease_test)
+
 # Pending-cleanup state machine after a failed unregister (pending_dereg_ vs
 # pending_republish_). Interposes libibverbs, so no RDMA device or metadata
 # server is needed.
@@ -877,12 +883,6 @@ target_link_libraries(rdma_transport_submit_task_test PUBLIC transfer_engine
                                                              gtest gtest_main)
 add_test(NAME rdma_transport_submit_task_test
          COMMAND rdma_transport_submit_task_test)
-
-add_executable(rdma_registration_lease_test
-               ${WORKSPACE}/rdma_registration_lease_test.cpp)
-target_link_libraries(rdma_registration_lease_test PUBLIC transfer_engine gtest
-                                                          gtest_main)
-add_test(NAME rdma_registration_lease_test COMMAND rdma_registration_lease_test)
 
 add_executable(rdma_buffer_range_index_test
                ${WORKSPACE}/rdma_buffer_range_index_test.cpp)

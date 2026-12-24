@@ -43,6 +43,7 @@
 namespace mooncake {
 
 class RdmaEndPoint;
+class RdmaRegistrationLease;
 class TransferMetadata;
 /// By default, these functions return 0 (or non-null pointer) on success and
 /// return -1 (or null pointer) on failure. The errno is set accordingly on
@@ -221,13 +222,11 @@ class Transport {
         std::vector<mr_key_t> dest_rkeys;
         bool from_cache;
 
-        // Optional resource cleanup invoked exactly once when the slice
-        // reaches a terminal state (markSuccess/markFailed) or, if still set,
-        // when it is returned to the thread-local cache. The callback must not
-        // delete the slice. cleanup_arg is an opaque transport cookie.
+        // Optional resource cleanup invoked once on terminal completion
+        // (markSuccess/markSuccessBatch/markFailed) or cache deallocation.
+        // Must not delete the slice.
         using CleanupCallback = void (*)(Slice *);
         CleanupCallback cleanup_callback = nullptr;
-        void *cleanup_arg = nullptr;
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
         adaptive_congestion_control::Permit rdma_congestion_control_permit;
         size_t rdma_congestion_control_slice_ordinal = 0;
@@ -252,6 +251,7 @@ class Transport {
                 RdmaEndPoint *endpoint;  // Endpoint used for this transfer
                 void *dc_target;  // Resolved DcPeerTarget* when DC mode is used
                 RdmaCompletionToken auto_gid_token;
+                RdmaRegistrationLease *registration_lease;
                 int qp_index;
             } rdma;
             struct {
@@ -322,17 +322,12 @@ class Transport {
             // so its store may stay outside the pin.
             CompletionCallbackPin pin(task);
             status = Slice::SUCCESS;
+            invokeCleanupOnce();
             TransferTask *t = task.load(std::memory_order_acquire);
             __atomic_fetch_add(&t->transferred_bytes, length, __ATOMIC_RELAXED);
             __atomic_fetch_add(&t->success_slice_count, 1, __ATOMIC_ACQ_REL);
             // Second CQ RMW: handshake word. success_slice_count stays for
             // getTransferStatus; packing both into one word is a follow-up.
-            // Release transport-side resources before the terminal publish:
-            // a waiter that observes COMPLETED may immediately call
-            // unregisterLocalMemory (or tear the engine down), and that must
-            // not race the lease/event release. The CQ has already completed
-            // the WR at this point.
-            invokeCleanupOnce();
             const uint64_t state =
                 __atomic_add_fetch(&t->completion_state, 1, __ATOMIC_ACQ_REL);
             finishIfComplete(t, state);
@@ -446,6 +441,7 @@ class Transport {
                         !__atomic_load_n(&t->completion_published,
                                          __ATOMIC_RELAXED)) {
                         s->status = Slice::SUCCESS;
+                        s->invokeCleanupOnce();
                         __atomic_store_n(&t->transferred_bytes,
                                          block_lengths[k], __ATOMIC_RELAXED);
                         __atomic_store_n(&t->completion_state,
@@ -510,6 +506,7 @@ class Transport {
         void markFailed() {
             CompletionCallbackPin pin(task);
             status = Slice::FAILED;
+            invokeCleanupOnce();
             TransferTask *t = task.load(std::memory_order_acquire);
             __atomic_fetch_add(&t->failed_slice_count, 1, __ATOMIC_ACQ_REL);
             // Another slice may publish the final event or wake an EDC
@@ -518,9 +515,6 @@ class Transport {
                 toBatchDesc(t->batch_id)
                     .has_failure.store(true, std::memory_order_release);
             }
-            // Same ordering as markSuccess: cleanup before the terminal
-            // publish.
-            invokeCleanupOnce();
             const uint64_t state =
                 __atomic_add_fetch(&t->completion_state, 1, __ATOMIC_ACQ_REL);
             finishIfComplete(t, state);
@@ -698,10 +692,7 @@ class Transport {
         }
 
         void deallocate(Slice *slice) {
-            // Terminal markSuccess/markFailed already ran cleanup. This covers
-            // slices that never reached a terminal publish.
             slice->invokeCleanupOnce();
-            slice->cleanup_arg = nullptr;
             slice->interned_peer_nic_path = nullptr;
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
             Transport::releaseCongestionPermit(slice);
@@ -1059,10 +1050,6 @@ class Transport {
                                     bool remote_accessible,
                                     bool update_metadata = true) = 0;
 
-    // Returns ERR_BATCH_BUSY when a transport still has transfers in flight
-    // for this region (the caller may retry). Note that the engine tries each
-    // transport in turn, so a busy transport can leave the region still
-    // registered there while other transports have already released it.
     virtual int unregisterLocalMemory(void *addr,
                                       bool update_metadata = true) = 0;
 

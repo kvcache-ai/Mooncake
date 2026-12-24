@@ -92,35 +92,25 @@ class RdmaTransportTestPeer {
         return transport.hugetlb_registered_regions_.contains(base);
     }
 
-    static void addRegistrationLease(RdmaTransport &transport, void *addr,
-                                     size_t length) {
-        transport.registration_leases_.add(reinterpret_cast<uint64_t>(addr),
-                                           length);
-    }
-
-    static int leaseInflight(RdmaTransport &transport, void *addr) {
-        return transport.registration_leases_.inflightForTest(
+    static std::shared_ptr<RdmaRegistrationLease> findRegistrationLease(
+        RdmaTransport &transport, void *addr) {
+        std::lock_guard<std::mutex> lock(transport.registration_leases_mutex_);
+        auto it = transport.registration_leases_.find(
             reinterpret_cast<uint64_t>(addr));
+        if (it == transport.registration_leases_.end() || it->second.empty()) {
+            return nullptr;
+        }
+        return it->second.back();
     }
 
-    static bool leaseDraining(RdmaTransport &transport, void *addr) {
-        return transport.registration_leases_.drainingForTest(
-            reinterpret_cast<uint64_t>(addr));
+    static bool acquireSliceLease(Transport::Slice *slice,
+                                  RdmaRegistrationLease *lease) {
+        return RdmaTransport::acquireSliceRegistrationLease(slice, lease);
     }
 
-    static int drainRegistrationLease(RdmaTransport &transport, void *addr,
-                                      int64_t timeout_ms) {
-        return transport.registration_leases_.drain(
-            reinterpret_cast<uint64_t>(addr), timeout_ms);
-    }
-
-    static void forgetRegistrationLease(RdmaTransport &transport, void *addr) {
-        transport.registration_leases_.forget(reinterpret_cast<uint64_t>(addr));
-    }
-
-    static bool acquireSliceLease(RdmaTransport &transport,
-                                  Transport::Slice *slice) {
-        return transport.acquireSliceRegistrationLease(slice);
+    static void setUnregisterDrainTimeoutMs(RdmaTransport &transport,
+                                            int64_t timeout_ms) {
+        transport.unregister_drain_timeout_ms_ = timeout_ms;
     }
 };
 

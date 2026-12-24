@@ -70,12 +70,7 @@ class RdmaSlicePool {
     }
 
     void deallocate(Transport::Slice* slice) {
-        // Terminal markSuccess/markFailed already ran cleanup. This covers
-        // slices that never reached a terminal publish, and clearing
-        // cleanup_arg keeps a pooled slice from carrying a stale transport
-        // cookie (e.g. a registration lease) into its next use.
         slice->invokeCleanupOnce();
-        slice->cleanup_arg = nullptr;
         slice->interned_peer_nic_path = nullptr;
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
         adaptive_congestion_control::complete(
