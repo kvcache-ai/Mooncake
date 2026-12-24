@@ -1750,6 +1750,12 @@ int main(int argc, char* argv[]) {
         LOG(FATAL) << "enable_oplog requires ha_backend_type=etcd or redis";
         return 1;
     }
+    if (master_config.enable_oplog &&
+        master_config.weight_lineage_oplog_capability_confirmed &&
+        !master_config.weight_management_oplog_capability_confirmed) {
+        LOG(WARNING) << "Ignoring weight_lineage_oplog_capability_confirmed "
+                        "without weight_management_oplog_capability_confirmed";
+    }
     if (auto error = ValidateBatchOpLogSnapshotConfig(master_config)) {
         LOG(FATAL) << *error;
         return 1;

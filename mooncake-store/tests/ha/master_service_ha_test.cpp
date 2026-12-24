@@ -330,6 +330,11 @@ class GatedOrderedOpLogWriter : public OrderedOpLogWriter {
     bool stopping_{false};
 };
 
+struct ScopedResumeWriter {
+    GatedOrderedOpLogWriter& writer;
+    ~ScopedResumeWriter() { writer.ResumeCallbacks(); }
+};
+
 class RejectingOrderedOpLogWriter : public OrderedOpLogWriter {
    public:
     RejectingOrderedOpLogWriter(OrderedOpLogWriterConfig config,
@@ -419,6 +424,8 @@ class RejectOnceOrderedOpLogWriter : public OrderedOpLogWriter {
 
 class MasterServiceHATest : public ::testing::Test {
    protected:
+    void CheckDurableWeightUpsertReplay(WeightUpsertMode mode);
+
     static WeightMetadataSnapshot ReadyWeightLeaseDeletionBaseline() {
         const WeightRevisionIdentity identity{
             .tenant_id = "default",
@@ -4643,6 +4650,8 @@ TEST_F(MasterServiceHATest,
                       .set_cluster_id("weight_lineage_only_capability")
                       .build();
     MasterService service(config);
+    EXPECT_FALSE(
+        MasterStoreBackend(service).CanPublishWeightLineageMutations());
 
     const WeightRevisionIdentity base_identity{
         .tenant_id = "default",
@@ -4722,8 +4731,8 @@ TEST_F(MasterServiceHATest,
                      .has_value());
 }
 
-TEST_F(MasterServiceHATest,
-       CommittedWeightUpsertSurvivesDurableReplayAndRestore) {
+void MasterServiceHATest::CheckDurableWeightUpsertReplay(
+    WeightUpsertMode mode) {
     const std::string cluster_id = "weight_upsert_successful_replay";
     auto backend = std::make_shared<FakeBatchHaKvBackend>();
     auto config = MasterServiceConfig::builder()
@@ -4742,20 +4751,24 @@ TEST_F(MasterServiceHATest,
         ErrorCode::OK,
         MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend));
     const auto mounted = PrepareSimpleSegment(service);
-    const auto lease = service.AcquireWeightRevisionLease({
-        .identity = base.identity,
-        .expected_metadata_generation = base.metadata_generation,
-        .holder = "upsert-replay-reader",
-        .ttl_ms = 120'000,
-    });
-    ASSERT_TRUE(lease);
+    std::optional<WeightRevisionLease> lease;
+    if (mode == WeightUpsertMode::PUT_FIRST) {
+        const auto acquired = service.AcquireWeightRevisionLease({
+            .identity = base.identity,
+            .expected_metadata_generation = base.metadata_generation,
+            .holder = "upsert-replay-reader",
+            .ttl_ms = 120'000,
+        });
+        ASSERT_TRUE(acquired);
+        lease = *acquired;
+    }
 
     auto target = base.identity;
     ++target.weight_generation;
     const std::string payload_key = "upsert-replay-target";
-    const auto importing = service.BeginWeightUpsert({
+    const BeginWeightUpsertRequest request{
         .request_id = "durable-upsert",
-        .mode = WeightUpsertMode::PUT_FIRST,
+        .mode = mode,
         .base_identity = base.identity,
         .expected_base_metadata_generation = base.metadata_generation,
         .target_identity = target,
@@ -4769,9 +4782,28 @@ TEST_F(MasterServiceHATest,
                    .affinity_summary =
                        {.affinity_count = 1,
                         .affinity_digest = ComputeWeightAffinityMappingSha256(
-                            {{payload_key, 1024, payload_key}})}},
-    });
+                            {{payload_key, 1024, payload_key}})},
+                   .payload_layout = {{payload_key, 1024, payload_key}}},
+    };
+    auto importing = service.BeginWeightUpsert(request);
     ASSERT_TRUE(importing);
+    if (mode == WeightUpsertMode::DELETE_FIRST) {
+        ASSERT_TRUE(service.AbortWeightUpsert({
+            .request_id = request.request_id,
+            .base_identity = base.identity,
+            .target_identity = target,
+        }));
+        const auto deleted =
+            service.ReconcileWeightRevision({.identity = target});
+        ASSERT_TRUE(deleted);
+        ASSERT_EQ(WeightAvailabilityState::DELETED, deleted->availability);
+        std::this_thread::sleep_until(std::chrono::system_clock::time_point{
+            std::chrono::milliseconds(importing->created_at_ms + 1)});
+        importing = service.BeginWeightUpsert(request);
+        ASSERT_TRUE(importing);
+        ASSERT_EQ(WeightAvailabilityState::IMPORTING, importing->availability);
+        EXPECT_EQ(deleted->created_at_ms, importing->created_at_ms);
+    }
     ReplicateConfig put;
     put.replica_num = 1;
     put.with_hard_pin = true;
@@ -4808,7 +4840,11 @@ TEST_F(MasterServiceHATest,
         .target_identity = target,
     });
     ASSERT_TRUE(committed && committed->latest_claim);
-    ASSERT_EQ(WeightUpsertPhase::RETIRING_BASE, committed->latest_claim->phase);
+    EXPECT_TRUE(committed->latest_claim->import.payload_layout.empty());
+    ASSERT_EQ(mode == WeightUpsertMode::PUT_FIRST
+                  ? WeightUpsertPhase::RETIRING_BASE
+                  : WeightUpsertPhase::COMPLETED,
+              committed->latest_claim->phase);
     service.StopBatchOpLogWriter();
 
     StandbyMetadataStore standby;
@@ -4836,7 +4872,9 @@ TEST_F(MasterServiceHATest,
     }
     EXPECT_GE(lineage_entries, 2u);
     EXPECT_EQ(*committed, standby.GetWeightLineage(committed->identity));
-    EXPECT_EQ(*lease, standby.GetWeightLease(lease->lease_id));
+    if (lease) {
+        EXPECT_EQ(*lease, standby.GetWeightLease(lease->lease_id));
+    }
 
     MasterService restored(MasterServiceConfig::builder().build());
     MasterServiceTestPeer(restored).StopWeightReconciliationForTesting();
@@ -4855,6 +4893,11 @@ TEST_F(MasterServiceHATest,
     const auto recovered_base =
         restored.GetWeightRevision({.identity = base.identity});
     ASSERT_TRUE(recovered_base);
+    if (mode == WeightUpsertMode::DELETE_FIRST) {
+        EXPECT_EQ(WeightAvailabilityState::DELETED,
+                  recovered_base->metadata.availability);
+        return;
+    }
     EXPECT_EQ(1u, recovered_base->active_lease_count);
     EXPECT_EQ(WeightAvailabilityState::READY,
               recovered_base->metadata.availability);
@@ -4864,6 +4907,16 @@ TEST_F(MasterServiceHATest,
     });
     ASSERT_FALSE(deleted);
     EXPECT_EQ(WeightManagementError::BUSY, deleted.error());
+}
+
+TEST_F(MasterServiceHATest,
+       CommittedWeightUpsertSurvivesDurableReplayAndRestore) {
+    CheckDurableWeightUpsertReplay(WeightUpsertMode::PUT_FIRST);
+}
+
+TEST_F(MasterServiceHATest,
+       RetriedDeleteFirstUpsertSurvivesDurableReplayAndRestore) {
+    CheckDurableWeightUpsertReplay(WeightUpsertMode::DELETE_FIRST);
 }
 
 TEST_F(MasterServiceHATest, WeightMetadataRejectsOpLogSubmissionFailure) {
@@ -9029,11 +9082,13 @@ TEST_F(MasterServiceHATest,
     OpLogBatchRecord second_batch;
     auto first =
         std::async(std::launch::async, [&] { return begin(2, 2048, 'c'); });
+    decltype(first) second;
+    ScopedResumeWriter resume{*writer};
     ASSERT_EQ(std::future_status::timeout,
               first.wait_for(std::chrono::milliseconds(200)))
         << "BeginWeightImport returned before its durable callback";
     ReadBatchEventually(storage, 1, first_batch);
-    auto second =
+    second =
         std::async(std::launch::async, [&] { return begin(3, 3072, 'd'); });
     ASSERT_EQ(1u, first_batch.entries.size());
     ErrorCode second_batch_error = ErrorCode::ETCD_KEY_NOT_EXIST;
@@ -9122,7 +9177,7 @@ TEST_F(MasterServiceHATest,
             .identity = identity,
             .expected_metadata_generation = 2,
             .holder = "worker-0",
-            .ttl_ms = 5'000,
+            .ttl_ms = 1'000,
         });
     ASSERT_TRUE(acquired.has_value());
     ASSERT_TRUE(writer->PauseCallbacksAfter(1));
@@ -9133,11 +9188,19 @@ TEST_F(MasterServiceHATest,
             .ttl_ms = 120'000,
         });
     });
+    ScopedResumeWriter resume{*writer};
+    OpLogBatchStorage storage(cluster_id, *backend);
+    OpLogBatchRecord renewal;
+    ReadBatchEventually(storage, 2, renewal);
+    ASSERT_EQ(1u, renewal.entries.size());
+    ASSERT_EQ(OpType::WEIGHT_LEASE_UPSERT, renewal.entries.front().op_type);
 
-    // Cross the real cleanup thread's 30-second interval while renewal is
-    // durable but its publication callback is delayed. No private cleanup
-    // helper or synthetic expiry timestamp participates in the race.
-    const auto pending = renewing.wait_for(std::chrono::seconds(33));
+    // Run the real cleanup timer after expiry but before renewal publication.
+    std::this_thread::sleep_until(std::chrono::system_clock::time_point(
+        std::chrono::milliseconds(acquired->expires_at_ms + 1)));
+    MasterServiceTestPeer(service).ScheduleWeightReconciliationForTesting(
+        std::chrono::milliseconds(0));
+    const auto pending = renewing.wait_for(std::chrono::milliseconds(0));
     const auto cleanup_sequence = writer->WaitForCommittedType(
         OpType::WEIGHT_LEASE_DELETE, std::chrono::seconds(1));
     bool cleanup_durable = false;
@@ -9246,8 +9309,12 @@ TEST_F(MasterServiceHATest,
     // Model repeated, promptly returning etcd failures, not a test-only
     // backend that blocks forever inside a single transaction.
     backend->SetTxnError(ErrorCode::ETCD_OPERATION_ERROR);
+    std::this_thread::sleep_until(std::chrono::system_clock::time_point(
+        std::chrono::milliseconds(acquired->expires_at_ms + 1)));
+    MasterServiceTestPeer(*service).ScheduleWeightReconciliationForTesting(
+        std::chrono::milliseconds(0));
     const bool cleanup_attempted =
-        backend->WaitForTxnCalls(2, std::chrono::seconds(35));
+        backend->WaitForTxnCalls(2, std::chrono::seconds(5));
     auto shutdown = std::async(std::launch::async, [&] { service.reset(); });
     const auto completion = shutdown.wait_for(std::chrono::seconds(3));
     // Recover the backend even on RED so the real worker and writer can
@@ -9272,6 +9339,7 @@ TEST_F(MasterServiceHATest,
                       .set_oplog_batch_max_entries(1)
                       .build();
     MasterService service(config);
+    MasterServiceTestPeer(service).StopWeightReconciliationForTesting();
     const auto baseline = ReadyWeightLeaseDeletionBaseline();
     const auto& identity = baseline.metadata.front().identity;
     ASSERT_TRUE(service.RestoreFromStandbySnapshot({}, 0, {}, baseline));
@@ -9351,6 +9419,7 @@ TEST_F(MasterServiceHATest,
                       .set_oplog_batch_max_entries(1)
                       .build();
     MasterService service(config);
+    MasterServiceTestPeer(service).StopWeightReconciliationForTesting();
     const auto baseline = ReadyWeightLeaseDeletionBaseline();
     const auto& identity = baseline.metadata.front().identity;
     ASSERT_TRUE(service.RestoreFromStandbySnapshot({}, 0, {}, baseline));
@@ -10137,22 +10206,19 @@ TEST_F(MasterServiceHATest, ColdReattachCannotLeaveUnpublishedDurableLineage) {
     // callbacks before future destruction can join an in-flight API call.
     std::future<tl::expected<void, ErrorCode>> reattaching;
     std::future<WeightMetadataStore::Result<WeightRevisionMetadata>> beginning;
-    struct ResumeOnExit {
-        GatedOrderedOpLogWriter& writer;
-        ~ResumeOnExit() { writer.ResumeCallbacks(); }
-    } resume{*writer};
+    ScopedResumeWriter resume{*writer};
     ASSERT_TRUE(writer->PauseCallbacksAfter(0));
     ColdWriteRequest cold_request{original_writer, original_owner, 9, "default",
                                   "cold-payload",  1024,           0, 17};
     cold_request.group_id = base.manifest.payload_group_id;
-    reattaching = std::async(std::launch::async, [&] {
+    reattaching = std::async(std::launch::async, [&, cold_request] {
         return service.ReattachColdWrite(new_owner, cold_request);
     });
     ASSERT_TRUE(writer->WaitForSubmittedCount(1, std::chrono::seconds(3)));
 
     auto target = base.identity;
     target.weight_generation = 8;
-    beginning = std::async(std::launch::async, [&] {
+    beginning = std::async(std::launch::async, [&, target] {
         return service.BeginWeightUpsert(BeginWeightUpsertRequest{
             .request_id = "reattach-overlap",
             .mode = WeightUpsertMode::PUT_FIRST,
@@ -10175,8 +10241,7 @@ TEST_F(MasterServiceHATest, ColdReattachCannotLeaveUnpublishedDurableLineage) {
                 },
         });
     });
-    // On the candidate this proves Begin crossed the public preparation and
-    // append boundary while reattach still owns the base group lock.
+    // Check for a lineage append while reattach holds the base group lock.
     const bool overlapped =
         writer->WaitForSubmittedCount(2, std::chrono::seconds(3));
     writer->ResumeCallbacks();
