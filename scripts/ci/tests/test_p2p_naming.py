@@ -1,12 +1,15 @@
 """Regression coverage for the P2P Store naming gate."""
 
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
 
-from scripts.ci.check_p2p_naming import check
+import yaml
+
+from scripts.ci.check_p2p_naming import EXTENSIONS, check
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "check_p2p_naming.py"
@@ -119,7 +122,12 @@ class P2PNamingTest(unittest.TestCase):
     def test_bad_filename(self):
         self.assertEqual(self.names("", "", "RouteCache.cpp"), ["RouteCache.cpp"])
 
-    def test_ci_exit_status_and_scope(self):
+    def test_ci_gate_and_exit_status(self):
+        workflow = SCRIPT.parents[2] / ".github/workflows/ci.yml"
+        steps = yaml.safe_load(workflow.read_text())["jobs"]["fast-checks"]["steps"]
+        gate = next(step for step in steps if step.get("id") == "p2p_sources")
+        naming = next(step for step in steps if step.get("id") == "p2p_naming")
+        self.assertEqual(naming["if"], "steps.p2p_sources.outputs.changed == 'true'")
         with tempfile.TemporaryDirectory() as workdir:
             repo = Path(workdir)
             p2p = repo / "mooncake-store-p2p"
@@ -133,28 +141,61 @@ class P2PNamingTest(unittest.TestCase):
                 )
 
             def run_gate():
+                # Compare with the same commit as the workflow, plus staged edits.
                 return subprocess.run(
-                    [sys.executable, str(SCRIPT), "--base", "HEAD"],
+                    [sys.executable, str(SCRIPT), "--base", "HEAD^"],
                     cwd=repo,
                     text=True,
                     capture_output=True,
                 )
 
+            output = repo / "output"
+
+            def changed():
+                output.write_text("")
+                subprocess.run(
+                    ["bash", "-eo", "pipefail", "-c", gate["run"]],
+                    cwd=repo,
+                    check=True,
+                    env=dict(os.environ, BASE_REF="HEAD^", GITHUB_OUTPUT=str(output)),
+                )
+                return output.read_text().strip()
+
+            def commit():
+                git("add", ".")
+                git(
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.org",
+                    "commit",
+                    "-qm",
+                    "Update fixture",
+                )
+
             git("init", "-q")
-            git("add", ".")
-            git(
-                "-c",
-                "user.name=Fixture",
-                "-c",
-                "user.email=fixture@example.org",
-                "commit",
-                "-qm",
-                "Add fixture",
-            )
-            header.write_text("// Moved\nstruct Client { int oldName; };\n")
+            commit()
             (repo / "outside.cpp").write_text("int BadLocal;")
             (p2p / "ignored.py").write_text("def bad_helper(): pass\n")
-            source = p2p / "client.cpp"
+            (p2p / "README.md").write_text("Documentation")
+            commit()
+            self.assertEqual(changed(), "changed=false")
+
+            client = p2p / "src/client"
+            client.mkdir(parents=True)
+            source = client / "client.cpp"
+            for suffix in sorted(EXTENSIONS):
+                path = source.with_suffix(suffix)
+                path.write_text("void Read();\n")
+                commit()
+                self.assertEqual(changed(), "changed=true", suffix)
+            source.unlink()
+            commit()
+            self.assertEqual(changed(), "changed=false")
+            header.write_text("// Moved\nstruct Client { int oldName; };\n")
+            commit()
+            self.assertEqual(changed(), "changed=true")
+
             source.write_text("class ClientImpl { void BuildRequest(); };\n")
             git("add", ".")
             result = run_gate()
