@@ -189,6 +189,97 @@ bool IsDeadAllocatorReplica(const Replica& replica) {
     return replica.is_memory_replica() && replica.has_invalid_mem_handle();
 }
 
+bool IsDeadLocalDiskReplica(const Replica& replica) noexcept {
+    return replica.is_local_disk_replica() &&
+           (replica.is_completed() || replica.is_processing()) &&
+           replica.has_invalid_local_disk_handle();
+}
+
+struct LocalDiskReplicaSummary {
+    bool has_dead_disk{false};
+    bool has_remaining_replica{false};
+    bool has_live_processing{false};
+    bool has_same_owner_processing{false};
+    bool has_same_owner_complete{false};
+    bool has_other_live_complete{false};
+};
+
+LocalDiskReplicaSummary ClassifyLocalDiskReplicas(
+    const ObjectMetadata& metadata, const UUID& client_id) {
+    LocalDiskReplicaSummary summary;
+    for (const auto& replica : metadata.GetAllReplicas()) {
+        if (IsDeadLocalDiskReplica(replica)) {
+            summary.has_dead_disk = true;
+            continue;
+        }
+        summary.has_remaining_replica = true;
+        if (!replica.is_local_disk_replica()) {
+            continue;
+        }
+        if (replica.is_processing()) {
+            summary.has_live_processing = true;
+            if (replica.get_local_disk_client_id() == client_id) {
+                summary.has_same_owner_processing = true;
+            }
+        } else if (replica.is_completed()) {
+            if (replica.get_local_disk_client_id() == client_id) {
+                summary.has_same_owner_complete = true;
+            } else {
+                summary.has_other_live_complete = true;
+            }
+        }
+    }
+    return summary;
+}
+
+std::string SerializeFreshLocalDiskOpLog(const UUID& client_id,
+                                         uint64_t object_size,
+                                         const Replica::Descriptor& desc) {
+    MetadataPayload payload;
+    payload.client_id = client_id;
+    payload.size = object_size;
+    payload.replicas.push_back(desc);
+    payload.group_id = std::string{};
+    payload.session_id = std::string{};
+    payload.data_type = ObjectDataType::UNKNOWN;
+    payload.hard_pinned = false;
+    payload.residency_affinity_id = std::string{};
+    payload.kv_cache_kind = KVCacheKind::UNSPECIFIED;
+    auto serialized = struct_pack::serialize(payload);
+    return std::string(serialized.begin(), serialized.end());
+}
+
+std::vector<Replica::Descriptor> BuildLocalDiskOpLogDescriptors(
+    const ObjectMetadata& metadata, const UUID& client_id,
+    const Replica& replica, const LocalDiskDescriptor& new_desc,
+    bool has_same_owner_complete, bool replacing_existing) {
+    std::vector<Replica::Descriptor> post;
+    for (const auto& existing : metadata.GetAllReplicas()) {
+        if (existing.status() != ReplicaStatus::COMPLETE) {
+            continue;
+        }
+        if (IsDeadAllocatorReplica(existing) ||
+            IsDeadLocalDiskReplica(existing)) {
+            continue;
+        }
+        if (has_same_owner_complete && existing.is_local_disk_replica() &&
+            existing.get_local_disk_client_id() == client_id) {
+            Replica::Descriptor updated = existing.get_descriptor();
+            updated.get_local_disk_descriptor().transport_endpoint =
+                new_desc.transport_endpoint;
+            updated.get_local_disk_descriptor().object_size =
+                new_desc.object_size;
+            post.push_back(std::move(updated));
+        } else {
+            post.push_back(existing.get_descriptor());
+        }
+    }
+    if (!replacing_existing) {
+        post.push_back(replica.get_descriptor());
+    }
+    return post;
+}
+
 // Microseconds of the system clock since `since`.
 int64_t MicrosSince(std::chrono::system_clock::time_point since) {
     return std::chrono::duration_cast<std::chrono::microseconds>(
@@ -2220,11 +2311,8 @@ void MasterService::FinalizeRemovedReplicasAfterDurable(
     CancelPromotionTaskForRemovedReplicas(accessor, erased_replica_ids);
     if (!metadata.IsValid()) {
         accessor.Erase();
-    } else if (accessor.InProcessing() &&
-               metadata.AllReplicas(&Replica::fn_is_completed)) {
-        metadata.ClearPendingSoftPinIfNoViableReplica();
-        metadata.ClearSessionTagIfNoViableReplica();
-        accessor.EraseFromProcessing();
+    } else {
+        ClearProcessingIfAllCompleted(accessor);
     }
 }
 
@@ -2781,12 +2869,12 @@ void MasterService::ClearInvalidHandlesLocked() {
 
 void MasterService::ClearLocalDiskHandlesOwnedBy(const UUID& owner) {
     std::shared_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
-    (void)ClearStaleHandles([&owner](const Replica& r) {
-        return r.is_local_disk_replica() &&
-               r.get_local_disk_client_id() == owner &&
-               ((r.has_unmounted_local_disk_mount() &&
-                 (r.is_completed() || r.is_processing())) ||
-                (!r.has_local_disk_mount() && r.is_completed()));
+    (void)ClearStaleHandles([&owner](const Replica& replica) {
+        return replica.is_local_disk_replica() &&
+               replica.get_local_disk_client_id() == owner &&
+               ((replica.has_unmounted_local_disk_mount() &&
+                 (replica.is_completed() || replica.is_processing())) ||
+                (!replica.has_local_disk_mount() && replica.is_completed()));
     });
 }
 
@@ -5445,9 +5533,7 @@ auto MasterService::AllocateReplicas(const std::string& key,
             }
         } else {
             allocated_memory_replicas = allocation_result->size();
-            for (auto& replica : allocation_result.value()) {
-                replicas.push_back(std::move(replica));
-            }
+            replicas = std::move(allocation_result.value());
         }
     }
 
@@ -5665,7 +5751,7 @@ auto MasterService::AllocateAndInsertMetadata(
             std::vector<Replica> replicas;
             replicas.emplace_back(res->owner, value_length,
                                   std::move(res->write_endpoint),
-                                  ReplicaStatus::PROCESSING, nullptr, mount,
+                                  ReplicaStatus::PROCESSING, mount,
                                   /*usage_accounted=*/true);
             res->Disarm();
             auto replica_list = InsertMetadata(
@@ -5774,6 +5860,12 @@ auto MasterService::PrepareWriteStart(
     auto soft_pin_request = ResolveSoftPinRequest(config);
     if (!soft_pin_request) {
         return tl::make_unexpected(soft_pin_request.error());
+    }
+    if (config.replica_num > 0) {
+        auto placement = ResolvePlacementRequest(config);
+        if (!placement) {
+            return tl::make_unexpected(placement.error());
+        }
     }
 
     client_sessions_.UpdateHostId(client_id, config.host_id);
@@ -6671,13 +6763,10 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
         metadata.HasReplica([&is_target_replica](const Replica& replica) {
             return replica.is_processing() && is_target_replica(replica);
         });
-    const bool has_processing_local_disk =
+    if (!advanced_primary_write &&
         metadata.HasReplica([](const Replica& replica) {
             return replica.is_local_disk_replica() && replica.is_processing();
-        });
-    if ((cold_reservation || replica_type == ReplicaType::LOCAL_DISK ||
-         has_processing_local_disk) &&
-        !advanced_primary_write &&
+        }) &&
         !metadata.HasReplica([&is_target_replica](const Replica& replica) {
             return replica.is_completed() && is_target_replica(replica);
         })) {
@@ -6855,88 +6944,79 @@ auto MasterService::UpsertLocalDiskReplicaLocked(MetadataAccessorRW& accessor,
                                                  bool persist_for_ha)
     -> tl::expected<bool, ErrorCode> {
     auto& metadata = accessor.Get();
-    auto is_dead_disk = [](const Replica& rep) {
-        return rep.is_local_disk_replica() &&
-               (rep.is_completed() || rep.is_processing()) &&
-               rep.has_invalid_local_disk_handle();
-    };
-    if (metadata.HasReplica([&is_dead_disk](const Replica& rep) {
-            return rep.is_local_disk_replica() && rep.is_processing() &&
-                   !is_dead_disk(rep);
-        })) {
-        const bool same_owner_cold_weight =
-            metadata.data_type == ObjectDataType::WEIGHT &&
-            metadata.HasReplica(
-                [&is_dead_disk, &client_id](const Replica& rep) {
-                    return rep.is_local_disk_replica() && rep.is_processing() &&
-                           !is_dead_disk(rep) &&
-                           rep.get_local_disk_client_id() == client_id;
-                });
-        if (!same_owner_cold_weight) {
+    const auto new_desc = replica.get_descriptor().get_local_disk_descriptor();
+    const auto summary = ClassifyLocalDiskReplicas(metadata, client_id);
+
+    if (summary.has_live_processing) {
+        if (metadata.data_type != ObjectDataType::WEIGHT ||
+            !summary.has_same_owner_processing) {
             return tl::make_unexpected(ErrorCode::REPLICA_IS_NOT_READY);
         }
-        const auto pending_desc =
-            replica.get_descriptor().get_local_disk_descriptor();
+        if (new_desc.object_size != metadata.TotalLength()) {
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
         metadata.VisitReplicas(
-            [&is_dead_disk, &client_id](const Replica& rep) {
+            [&client_id](const Replica& rep) {
                 return rep.is_local_disk_replica() && rep.is_processing() &&
-                       !is_dead_disk(rep) &&
+                       !IsDeadLocalDiskReplica(rep) &&
                        rep.get_local_disk_client_id() == client_id;
             },
-            [&pending_desc](Replica& rep) {
-                rep.update_local_disk_metadata(pending_desc.transport_endpoint,
-                                               pending_desc.object_size);
+            [&new_desc](Replica& rep) {
+                rep.update_local_disk_metadata(new_desc.transport_endpoint,
+                                               new_desc.object_size);
             });
         return false;
     }
-    const bool replacing_existing =
-        metadata.HasReplica([&is_dead_disk](const Replica& rep) {
-            return rep.is_local_disk_replica() && rep.is_completed() &&
-                   !is_dead_disk(rep);
-        });
 
-    const auto new_desc = replica.get_descriptor().get_local_disk_descriptor();
+    const bool republish_dead_object =
+        summary.has_dead_disk && !summary.has_remaining_replica;
+    if (!republish_dead_object &&
+        new_desc.object_size != metadata.TotalLength()) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+
+    const bool replacing_existing =
+        summary.has_same_owner_complete || summary.has_other_live_complete;
     if (persist_for_ha && ha_journal_.IsActive()) {
-        std::vector<Replica::Descriptor> post;
-        for (const auto& existing : metadata.GetAllReplicas()) {
-            if (existing.status() != ReplicaStatus::COMPLETE) continue;
-            if (IsDeadAllocatorReplica(existing) || is_dead_disk(existing))
-                continue;
-            if (replacing_existing && existing.is_local_disk_replica() &&
-                existing.get_local_disk_client_id() == client_id) {
-                Replica::Descriptor updated = existing.get_descriptor();
-                updated.get_local_disk_descriptor().transport_endpoint =
-                    new_desc.transport_endpoint;
-                updated.get_local_disk_descriptor().object_size =
-                    new_desc.object_size;
-                post.push_back(std::move(updated));
-            } else {
-                post.push_back(existing.get_descriptor());
-            }
-        }
-        if (!replacing_existing) {
-            post.push_back(replica.get_descriptor());
-        }
+        std::string payload =
+            republish_dead_object
+                ? SerializeFreshLocalDiskOpLog(client_id, new_desc.object_size,
+                                               replica.get_descriptor())
+                : SerializeMetadataForOpLogFromReplicaDescriptors(
+                      metadata,
+                      BuildLocalDiskOpLogDescriptors(
+                          metadata, client_id, replica, new_desc,
+                          summary.has_same_owner_complete, replacing_existing));
         auto persist_result = AppendOpLogVisibleBeforeDurable(
             OpType::PUT_END, accessor.GetTenantId().value(), accessor.GetKey(),
-            SerializeMetadataForOpLogFromReplicaDescriptors(metadata, post));
+            payload);
         if (!persist_result) {
             return tl::make_unexpected(persist_result.error());
         }
     }
 
-    EraseReplicasWithCacheTotalAccounting(accessor, is_dead_disk);
+    if (republish_dead_object) {
+        accessor.Erase();
+        accessor.Publish(client_id, std::chrono::system_clock::now(),
+                         new_desc.object_size, std::vector<Replica>{},
+                         std::nullopt, false, ObjectDataType::UNKNOWN,
+                         std::string{});
+    } else if (summary.has_dead_disk) {
+        EraseReplicasWithCacheTotalAccounting(accessor, IsDeadLocalDiskReplica);
+    }
+
+    auto& target_metadata = accessor.Get();
     auto mount = local_ssd_manager_.GetMountState(client_id);
     bool added = false;
     if (!replacing_existing) {
         replica.BindLocalDiskMount(std::move(mount), true);
         std::vector<Replica> replicas;
         replicas.emplace_back(std::move(replica));
-        metadata.AddReplicas(std::move(replicas));
-        SyncCacheTotalAccounting(metadata);
+        target_metadata.AddReplicas(std::move(replicas));
+        SyncCacheTotalAccounting(target_metadata);
         added = true;
-    } else {
-        metadata.VisitReplicas(
+    } else if (summary.has_same_owner_complete) {
+        target_metadata.VisitReplicas(
             [client_id](const Replica& rep) {
                 return rep.is_local_disk_replica() && rep.is_completed() &&
                        rep.get_local_disk_client_id() == client_id;
@@ -6947,12 +7027,7 @@ auto MasterService::UpsertLocalDiskReplicaLocked(MetadataAccessorRW& accessor,
                                                new_desc.object_size);
             });
     }
-    if (accessor.InProcessing() &&
-        metadata.AllReplicas(&Replica::fn_is_completed)) {
-        metadata.ClearPendingSoftPinIfNoViableReplica();
-        metadata.ClearSessionTagIfNoViableReplica();
-        accessor.EraseFromProcessing();
-    }
+    ClearProcessingIfAllCompleted(accessor);
     return added;
 }
 
@@ -6999,21 +7074,25 @@ auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
         return tl::make_unexpected(ErrorCode::INVALID_WRITE);
     }
 
-    auto processing_rep = metadata.GetFirstReplica(
-        [replica_type, cold_reservation](const Replica& replica) {
-            if (cold_reservation) return false;
-            if (replica_type == ReplicaType::ALL) {
-                return (replica.is_memory_replica() ||
-                        replica.is_nof_replica() || replica.is_dfs_replica() ||
-                        replica.is_shared_kv_replica()) &&
+    if (!cold_reservation) {
+        auto processing_rep =
+            metadata.GetFirstReplica([replica_type](const Replica& replica) {
+                if (replica_type == ReplicaType::ALL) {
+                    return (replica.is_memory_replica() ||
+                            replica.is_nof_replica() ||
+                            replica.is_dfs_replica() ||
+                            replica.is_shared_kv_replica()) &&
+                           !replica.is_processing();
+                }
+                return replica.type() == replica_type &&
                        !replica.is_processing();
-            }
-            return replica.type() == replica_type && !replica.is_processing();
-        });
-    if (processing_rep != nullptr) {
-        LOG(ERROR) << "key=" << key << ", status=" << processing_rep->status()
-                   << ", error=invalid_replica_status";
-        return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+            });
+        if (processing_rep != nullptr) {
+            LOG(ERROR) << "key=" << key
+                       << ", status=" << processing_rep->status()
+                       << ", error=invalid_replica_status";
+            return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+        }
     }
 
     auto target_pred = [replica_type, cold_reservation](const Replica& r) {
@@ -7029,12 +7108,11 @@ auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
         }
         return r.type() == replica_type;
     };
-    const bool has_processing_local_disk =
-        metadata.HasReplica([](const Replica& replica) {
-            return replica.is_local_disk_replica() && replica.is_processing();
-        });
-    if ((cold_reservation || replica_type == ReplicaType::LOCAL_DISK ||
-         has_processing_local_disk) &&
+    if (!cold_reservation &&
+        (replica_type == ReplicaType::LOCAL_DISK ||
+         metadata.HasReplica([](const Replica& replica) {
+             return replica.is_local_disk_replica() && replica.is_processing();
+         })) &&
         !metadata.HasReplica(target_pred)) {
         return tl::make_unexpected(ErrorCode::INVALID_WRITE);
     }
@@ -7541,14 +7619,10 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                 allocation_session_id = metadata.session_id;
                 allocation_residency_affinity_id =
                     metadata.residency_affinity_id;
-                // A leased memory snapshot still references the old replica
-                // descriptors. Allocate the replacement before removing the
-                // old metadata so an allocation failure leaves the old object
-                // readable instead of turning it into OBJECT_NOT_FOUND.
+                // Pre-allocate before erasing so alloc failure preserves leased
+                // memory or local-disk objects instead of dropping the key.
                 std::optional<std::vector<Replica>> replacement_replicas;
-                if (has_read_lease ||
-                    (has_local_disk_replica &&
-                     !metadata.HasReplica(&Replica::fn_is_memory_replica))) {
+                if (has_read_lease || has_local_disk_replica) {
                     auto grown = accessor.Grow(SaturatingMultiply(
                         slice_length, allocation_config.replica_num));
                     if (!grown) {
@@ -9211,13 +9285,19 @@ bool MasterService::CleanupStaleHandles(
     if (!metadata.IsValid()) {
         return true;
     }
+    ClearProcessingIfAllCompleted(accessor);
+    return false;
+}
+
+void MasterService::ClearProcessingIfAllCompleted(
+    MetadataAccessorRW& accessor) {
+    auto& metadata = accessor.Get();
     if (accessor.InProcessing() &&
         metadata.AllReplicas(&Replica::fn_is_completed)) {
         metadata.ClearPendingSoftPinIfNoViableReplica();
         metadata.ClearSessionTagIfNoViableReplica();
         accessor.EraseFromProcessing();
     }
-    return false;
 }
 
 size_t MasterService::GetKeyCount() const {

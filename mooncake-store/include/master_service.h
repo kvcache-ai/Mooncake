@@ -1557,6 +1557,7 @@ class MasterService {
     bool CleanupStaleHandles(
         MetadataAccessorRW& accessor,
         const std::function<bool(const Replica&)>& is_stale);
+    static void ClearProcessingIfAllCompleted(MetadataAccessorRW& accessor);
 
     // True when client_id currently has a LOCAL_DISK registration.
     // Momentarily takes the LocalSsdManager registry lock, so callers must not

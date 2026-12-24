@@ -9,22 +9,29 @@ namespace mooncake {
 
 namespace {
 
-bool CanAdmitBytes(int64_t cur, int64_t cap, uint64_t bytes,
+bool CanAdmitBytes(int64_t used, int64_t capacity, uint64_t bytes,
                    LocalDiskCapacityPolicy policy) noexcept {
     constexpr auto kMax = std::numeric_limits<int64_t>::max();
-    if (cap <= 0 || bytes > static_cast<uint64_t>(kMax)) return false;
+    if (capacity <= 0 || bytes > static_cast<uint64_t>(kMax)) {
+        return false;
+    }
     const int64_t delta = static_cast<int64_t>(bytes);
-    if (cur > kMax - delta) return false;
-    return (cur >= 0 && cur <= cap && delta <= cap - cur) ||
-           (policy == LocalDiskCapacityPolicy::kAllowEviction && delta <= cap);
+    if (used > kMax - delta) {
+        return false;
+    }
+    const bool fits_free_space =
+        used >= 0 && used <= capacity && delta <= capacity - used;
+    const bool fits_with_eviction =
+        policy == LocalDiskCapacityPolicy::kAllowEviction && delta <= capacity;
+    return fits_free_space || fits_with_eviction;
 }
 
-bool TryAdmitBytes(std::atomic<int64_t>& used_bytes, int64_t cap,
+bool TryAdmitBytes(std::atomic<int64_t>& used_bytes, int64_t capacity,
                    uint64_t bytes, LocalDiskCapacityPolicy policy) noexcept {
-    int64_t cur = used_bytes.load(std::memory_order_relaxed);
-    while (CanAdmitBytes(cur, cap, bytes, policy)) {
+    int64_t used = used_bytes.load(std::memory_order_relaxed);
+    while (CanAdmitBytes(used, capacity, bytes, policy)) {
         if (used_bytes.compare_exchange_weak(
-                cur, cur + static_cast<int64_t>(bytes),
+                used, used + static_cast<int64_t>(bytes),
                 std::memory_order_acq_rel, std::memory_order_relaxed)) {
             return true;
         }

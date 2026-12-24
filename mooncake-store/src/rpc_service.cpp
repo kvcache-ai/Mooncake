@@ -1689,9 +1689,6 @@ WrappedMasterService::BatchFinishLocalDiskPut(
     bool commit, const std::string& tenant_id) {
     ScopedVLogTimer timer(1, "BatchFinishLocalDiskPut");
     const size_t total = objects.size();
-    auto& metrics = MasterMetricManager::instance();
-    commit ? metrics.inc_batch_put_end_requests(total)
-           : metrics.inc_batch_put_revoke_requests(total);
     timer.LogRequest("client_id=", client_id, ", keys_count=", total,
                      ", commit=", commit);
     const auto req_tenant = master_service_.IsTenantQuotaEnabled()
@@ -1702,17 +1699,34 @@ WrappedMasterService::BatchFinishLocalDiskPut(
             return master_service_.BatchFinishLocalDiskPut(client_id, objects,
                                                            commit, resolved);
         });
+    BatchErrorLogSampler error_logs("BatchFinishLocalDiskPut");
     size_t failures = 0;
-    for (const auto& r : results) {
-        if (!r.has_value()) ++failures;
+    const char* mode = commit ? "commit" : "revoke";
+    for (size_t i = 0; i < results.size(); ++i) {
+        if (!results[i].has_value()) {
+            ++failures;
+            error_logs.Record(i, objects[i].key, results[i].error(), mode);
+        }
     }
-    if (failures > 0) {
-        if (failures == total) {
-            commit ? metrics.inc_batch_put_end_failures(failures)
-                   : metrics.inc_batch_put_revoke_failures(failures);
+    error_logs.FlushSummary();
+    if (total > 0) {
+        auto& metrics = MasterMetricManager::instance();
+        const auto total_count = static_cast<int64_t>(total);
+        const auto failure_count = static_cast<int64_t>(failures);
+        if (commit) {
+            metrics.inc_batch_put_end_requests(total_count);
+            if (failures == total) {
+                metrics.inc_batch_put_end_failures(failure_count);
+            } else if (failures > 0) {
+                metrics.inc_batch_put_end_partial_success(failure_count);
+            }
         } else {
-            commit ? metrics.inc_batch_put_end_partial_success(failures)
-                   : metrics.inc_batch_put_revoke_partial_success(failures);
+            metrics.inc_batch_put_revoke_requests(total_count);
+            if (failures == total) {
+                metrics.inc_batch_put_revoke_failures(failure_count);
+            } else if (failures > 0) {
+                metrics.inc_batch_put_revoke_partial_success(failure_count);
+            }
         }
     }
     timer.LogResponse("result=", results.size(),

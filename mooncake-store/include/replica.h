@@ -455,16 +455,17 @@ struct LocalDiskReplicaData {
     std::shared_ptr<LocalDiskMountState> mount;
     mutable std::atomic<bool> usage_accounted{false};
 
-    LocalDiskReplicaData(UUID cid, uint64_t size, std::string ep,
-                         ClientSessionSharedPtr session = nullptr,
-                         std::shared_ptr<LocalDiskMountState> m = nullptr,
-                         bool accounted = false)
-        : client_id(cid),
-          object_size(size),
-          transport_endpoint(std::move(ep)),
-          owner_session(std::move(session)),
-          mount(std::move(m)),
-          usage_accounted(accounted) {}
+    LocalDiskReplicaData(UUID client_id, uint64_t object_size,
+                         std::string transport_endpoint,
+                         ClientSessionSharedPtr owner_session = nullptr,
+                         std::shared_ptr<LocalDiskMountState> mount = nullptr,
+                         bool usage_accounted = false)
+        : client_id(client_id),
+          object_size(object_size),
+          transport_endpoint(std::move(transport_endpoint)),
+          owner_session(std::move(owner_session)),
+          mount(std::move(mount)),
+          usage_accounted(usage_accounted) {}
     ~LocalDiskReplicaData() { ReleaseUsage(); }
 
     [[nodiscard]] const ClientSessionSharedPtr& Session() const noexcept {
@@ -645,7 +646,7 @@ class Replica {
         : Replica(next_id_.fetch_add(1), std::move(file_path), object_size,
                   status) {}
 
-    // local disk replica constructor
+    // local disk replica constructors
     Replica(UUID client_id, uint64_t object_size,
             std::string transport_endpoint, ReplicaStatus status,
             ClientSessionSharedPtr owner_session = nullptr,
@@ -656,6 +657,13 @@ class Replica {
                   (mount && mount->owner_session) ? nullptr
                                                   : std::move(owner_session),
                   std::move(mount), usage_accounted) {}
+
+    Replica(UUID client_id, uint64_t object_size,
+            std::string transport_endpoint, ReplicaStatus status,
+            std::shared_ptr<LocalDiskMountState> mount,
+            bool usage_accounted = false)
+        : Replica(client_id, object_size, std::move(transport_endpoint), status,
+                  nullptr, std::move(mount), usage_accounted) {}
 
     // shared KV replica constructor
     Replica(SharedKvDescriptor descriptor, ReplicaStatus status)
@@ -976,9 +984,11 @@ class Replica {
                     std::memory_order_relaxed);
             }
             auto& metrics = MasterMetricManager::instance();
-            new_size > old_size
-                ? metrics.inc_allocated_file_size(new_size - old_size)
-                : metrics.dec_allocated_file_size(old_size - new_size);
+            if (new_size > old_size) {
+                metrics.inc_allocated_file_size(new_size - old_size);
+            } else {
+                metrics.dec_allocated_file_size(old_size - new_size);
+            }
             local->object_size = new_size;
         }
         local->transport_endpoint = endpoint;
@@ -1269,13 +1279,14 @@ class Replica {
     }
     [[nodiscard]] const LocalDiskReplicaData* LocalDiskDataPtr()
         const noexcept {
-        const auto* p =
+        const auto* replica_ptr =
             std::get_if<std::unique_ptr<LocalDiskReplicaData>>(&data_);
-        return p ? p->get() : nullptr;
+        return replica_ptr ? replica_ptr->get() : nullptr;
     }
     [[nodiscard]] LocalDiskReplicaData* LocalDiskDataPtr() noexcept {
-        auto* p = std::get_if<std::unique_ptr<LocalDiskReplicaData>>(&data_);
-        return p ? p->get() : nullptr;
+        auto* replica_ptr =
+            std::get_if<std::unique_ptr<LocalDiskReplicaData>>(&data_);
+        return replica_ptr ? replica_ptr->get() : nullptr;
     }
     static const DfsReplicaData& DfsData(const Data& data) {
         return *std::get<std::unique_ptr<DfsReplicaData>>(data);

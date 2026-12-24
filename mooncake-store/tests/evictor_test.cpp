@@ -823,7 +823,7 @@ TEST_F(OffloadingReclaimerTest, AnUnmountedLocalDiskReplicaStillNeedsOffload) {
         auto hold = namespaces_.GetOrCreate(TenantId("a")).objects.Write("k");
         std::vector<Replica> disk;
         disk.emplace_back(UUID{3, 4}, 128, "endpoint", ReplicaStatus::COMPLETE,
-                          nullptr, mount, false);
+                          mount);
         hold->metadata().AddReplicas(std::move(disk));
     }
     mount->valid.store(false, std::memory_order_release);
