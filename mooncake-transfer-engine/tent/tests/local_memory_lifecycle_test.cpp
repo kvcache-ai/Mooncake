@@ -202,6 +202,54 @@ class FabricRegistrationTransport : public FailOnceRemoveTransport {
     std::unordered_set<uint64_t> tracked;
 };
 
+class BarexRegistrationTransport : public FailOnceRemoveTransport {
+   public:
+    BarexRegistrationTransport() : FailOnceRemoveTransport(BAREX) {}
+    Status addMemoryBuffer(BufferDesc& desc,
+                           const MemoryOptions& options) override {
+        base = desc.addr;
+        length = desc.length;
+        if (fail_rollback) {
+            quarantined = true;
+            return Status::RdmaError("injected rollback failure");
+        }
+        desc.transport_attrs[BAREX] = "live-key";
+        return FailOnceRemoveTransport::addMemoryBuffer(desc, options);
+    }
+    Status removeMemoryBuffer(BufferDesc& desc) override {
+        ++remove_calls;
+        if (std::exchange(busy, false))
+            return Status::TooManyRequests("injected DMA in progress");
+        desc.transport_attrs.erase(BAREX);
+        std::erase(desc.transports, BAREX);
+        if (std::exchange(fail, false)) {
+            quarantined = true;
+            return Status::RdmaError("injected partial deregistration");
+        }
+        quarantined = false;
+        length = 0;
+        return Status::OK();
+    }
+    bool tracksLocalBuffer(const BufferDesc& desc) const override {
+        return length && desc.addr == base && desc.length == length;
+    }
+    bool hasQuarantinedBuffer(const BufferDesc& desc) const override {
+        return quarantined && base < desc.addr + desc.length &&
+               desc.addr < base + length;
+    }
+    Status removeQuarantinedBuffer(const BufferDesc& desc) override {
+        if (quarantined && desc.addr == base) {
+            if (desc.length && desc.length != length)
+                return Status::InvalidArgument("size mismatch");
+            quarantined = false;
+            length = 0;
+        }
+        return Status::OK();
+    }
+    uint64_t base = 0, length = 0;
+    bool fail_rollback = false, quarantined = false, busy = false;
+};
+
 std::shared_ptr<Config> makeConfig() {
     auto config = std::make_shared<Config>();
     config->set("metadata_type", "p2p");
@@ -403,6 +451,98 @@ TEST(LocalMemoryLifecycle, FailedUnregisterRetainsRegistrationForRetry) {
         EXPECT_EQ(mlu->remove_calls, 2);
         ASSERT_TRUE(engine.getSegmentInfo(LOCAL_SEGMENT_ID, info).ok());
         EXPECT_TRUE(info.buffers.empty());
+    }
+}
+
+TEST(LocalMemoryLifecycle,
+     BarexCleanupDoesNotRepublishKeysOrAcquireReferences) {
+    for (bool partial : {false, true}) {
+        SCOPED_TRACE(partial);
+        TransferEngineImpl engine(makeConfig());
+        ASSERT_TRUE(engine.available());
+        auto barex = std::make_shared<BarexRegistrationTransport>();
+        auto rdma = std::make_shared<FailOnceRemoveTransport>(RDMA);
+        auto mlu = std::make_shared<FailOnceRemoveTransport>(MLU, true);
+        engine.swapTransportForTest(BAREX, barex);
+        engine.swapTransportForTest(RDMA, rdma);
+        engine.swapTransportForTest(MLU, mlu);
+        std::vector<char> buffer(4096);
+        ASSERT_TRUE(
+            engine.registerLocalMemory(buffer.data(), buffer.size()).ok());
+        barex->fail = partial;
+        EXPECT_FALSE(engine.unregisterLocalMemory(buffer.data()).ok());
+
+        const auto remaining = TransferEngineImplTestPeer::localBuffers(engine);
+        ASSERT_EQ(remaining.size(), 1u);
+        EXPECT_EQ(remaining[0].transports, std::vector<TransportType>{MLU});
+        EXPECT_FALSE(remaining[0].transport_attrs.count(BAREX));
+        EXPECT_FALSE(
+            engine.registerLocalMemory(buffer.data(), buffer.size()).ok());
+        ASSERT_TRUE(engine
+                        .unregisterLocalMemory(
+                            std::vector<void*>{buffer.data()}, {buffer.size()})
+                        .ok());
+        EXPECT_TRUE(TransferEngineImplTestPeer::localBuffers(engine).empty());
+        EXPECT_EQ(barex->remove_calls, partial ? 2 : 1);
+        EXPECT_EQ(rdma->remove_calls, 1);
+        EXPECT_EQ(mlu->remove_calls, 2);
+        EXPECT_FALSE(barex->quarantined);
+    }
+}
+
+TEST(LocalMemoryLifecycle, BarexRollbackBlocksFallbackAndFreeUntilCleanup) {
+    TransferEngineImpl engine(makeConfig());
+    ASSERT_TRUE(engine.available());
+    auto barex = std::make_shared<BarexRegistrationTransport>();
+    engine.swapTransportForTest(BAREX, barex);
+    engine.swapTransportForTest(
+        RDMA, std::make_shared<FailOnceRemoveTransport>(RDMA));
+    MemoryOptions options;
+    options.type = BAREX;
+    void* addr = nullptr;
+    ASSERT_TRUE(engine.allocateLocalMemory(&addr, 4096, options).ok());
+    barex->fail_rollback = true;
+    EXPECT_FALSE(engine.registerLocalMemory(addr, 4096).ok());
+    EXPECT_TRUE(TransferEngineImplTestPeer::localBuffers(engine).empty());
+    barex->fail_rollback = false;
+    EXPECT_FALSE(
+        engine.registerLocalMemory(static_cast<char*>(addr) + 1, 32).ok());
+    EXPECT_TRUE(engine.unregisterLocalMemory(addr, 32).IsInvalidArgument());
+    EXPECT_TRUE(barex->quarantined);
+    ASSERT_FALSE(engine.freeLocalMemory(addr).ok());
+    EXPECT_EQ(barex->free_calls, 0);
+    ASSERT_TRUE(engine.unregisterLocalMemory(addr).ok());
+    EXPECT_FALSE(barex->quarantined);
+    EXPECT_TRUE(engine.freeLocalMemory(addr).ok());
+}
+
+TEST(LocalMemoryLifecycle, BarexBusyPreservesOnlyIntactRegistrations) {
+    for (bool mixed : {false, true}) {
+        TransferEngineImpl engine(makeConfig());
+        ASSERT_TRUE(engine.available());
+        auto barex = std::make_shared<BarexRegistrationTransport>();
+        engine.swapTransportForTest(BAREX, barex);
+        if (mixed)
+            engine.swapTransportForTest(
+                RDMA, std::make_shared<FailOnceRemoveTransport>(RDMA));
+        char buffer[4096];
+        ASSERT_TRUE(engine.registerLocalMemory(buffer, sizeof(buffer)).ok());
+        barex->busy = true;
+        EXPECT_TRUE(engine.unregisterLocalMemory(buffer).IsTooManyRequests());
+        const auto remaining = TransferEngineImplTestPeer::localBuffers(engine);
+        ASSERT_EQ(remaining.size(), 1u);
+        EXPECT_EQ(remaining[0].transports, std::vector<TransportType>{BAREX});
+        EXPECT_EQ(remaining[0].transport_attrs.at(BAREX), "live-key");
+        EXPECT_EQ(remaining[0].cleanup_pending, mixed);
+        if (mixed) {
+            MemoryOptions opts;
+            opts.type = RDMA;
+            EXPECT_FALSE(
+                engine.registerLocalMemory({buffer}, {sizeof(buffer)}, opts)
+                    .ok());
+        }
+        EXPECT_TRUE(engine.unregisterLocalMemory(buffer).ok());
+        EXPECT_TRUE(TransferEngineImplTestPeer::localBuffers(engine).empty());
     }
 }
 
@@ -681,7 +821,8 @@ TEST(LocalMemoryLifecycle, StagePoolSelectsAllocatorFromLocalTransports) {
 }
 
 TEST(LocalMemoryLifecycle, GenericPlatformAllocationsKeepUnspecifiedType) {
-    for (TransportType allocator_type : {RDMA, UB, FABRIC, TCP, HP_TCP}) {
+    for (TransportType allocator_type :
+         {RDMA, BAREX, UB, FABRIC, TCP, HP_TCP}) {
         SCOPED_TRACE(transportTypeName(allocator_type));
         auto config = makeConfig();
         for (const char* name : {"ub", "fabric", "hp_tcp", "xpu", "mpcomm"}) {
