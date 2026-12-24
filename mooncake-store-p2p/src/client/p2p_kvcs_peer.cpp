@@ -49,6 +49,7 @@ constexpr size_t kWriteBatchItems = 32;
 constexpr size_t kMaxObjectBytes = 64 * 1024 * 1024;
 constexpr size_t kChunkBytes = 4 * 1024 * 1024;
 constexpr size_t kReadJobs = 8;
+constexpr size_t kReadSubscribers = 8;
 constexpr size_t kReadKeys = 4096;
 constexpr size_t kMaxRuntimes = 64;
 constexpr auto kWriteQueueTtl = 5s;
@@ -196,8 +197,10 @@ struct ColdMetrics {
     Counter read_queue{0}, read_inflight{0};
     Counter read_buffer_bytes{0}, write_buffer_bytes{0};
     ReadMetrics data_read, lookup;
-    Counter read_timeouts{0};
-    Counter read_rejected{0}, degraded{0}, circuit_opened{0};
+    Counter read_timeouts{0}, read_joined{0};
+    Counter read_queue_rejected{0}, read_buffer_rejected{0},
+        read_key_limit_rejected{0};
+    Counter degraded{0}, circuit_opened{0};
     IoMetrics get, put, query;
 
     void Drop(DropReason reason, size_t count = 1) {
@@ -206,8 +209,8 @@ struct ColdMetrics {
 
     std::string Text() const {
         std::ostringstream out;
-        const auto emit = [&](std::string_view name, const Counter& counter) {
-            out << "p2p_kvcs_cold_" << name << ' ' << counter.load() << '\n';
+        const auto emit = [&](std::string_view name, uint64_t value) {
+            out << "p2p_kvcs_cold_" << name << ' ' << value << '\n';
         };
         emit("write_offered_total", offered);
         emit("write_written_total", written);
@@ -240,7 +243,18 @@ struct ColdMetrics {
         read("get", data_read);
         read("lookup", lookup);
         emit("read_timeouts_total", read_timeouts);
-        emit("read_rejected_total", read_rejected);
+        emit("read_joined_total", read_joined);
+        const auto queue_rejected = read_queue_rejected.load();
+        const auto buffer_rejected = read_buffer_rejected.load();
+        const auto key_limit_rejected = read_key_limit_rejected.load();
+        emit("read_rejected_total",
+             queue_rejected + buffer_rejected + key_limit_rejected);
+        emit("read_rejected_by_reason_total{reason=\"queue_full\"}",
+             queue_rejected);
+        emit("read_rejected_by_reason_total{reason=\"buffer_full\"}",
+             buffer_rejected);
+        emit("read_rejected_by_reason_total{reason=\"key_limit\"}",
+             key_limit_rejected);
         emit("degraded_total", degraded);
         emit("circuit_opened_total", circuit_opened);
         const auto io = [&](const char* op, const IoMetrics& stats) {
@@ -296,10 +310,14 @@ struct ReadJob {
     Deadline deadline;
     ReadPurpose purpose;
     std::promise<ReadReply> reply;
-    // Runtime lock: a caller and worker can race to report a timeout.
+    const std::shared_future<ReadReply> future = reply.get_future().share();
+    bool joinable = true;
+    bool driver_called = false;  // Written only by the read worker.
+    // Protected by the runtime lock.
+    size_t subscribers = 1;
     size_t epoch = 0;
     bool trial = false;
-    bool reported = false;
+    bool timed_out = false;
 };
 
 struct WriteJob {
@@ -387,15 +405,39 @@ class ColdRuntime {
         }
     }
 
-    ErrorCode EnqueueRead(const std::shared_ptr<ReadJob>& job) {
+    ErrorCode EnqueueRead(std::shared_ptr<ReadJob>& job) {
         std::lock_guard lock(mutex_);
         if (closed_) return ErrorCode::SHUTTING_DOWN;
+        if (!open_ && job->joinable) {
+            const auto matches = [&](const std::shared_ptr<ReadJob>& pending) {
+                return pending && pending->epoch == epoch_ &&
+                       pending->deadline <= job->deadline &&
+                       pending->subscribers < kReadSubscribers &&
+                       pending->purpose == job->purpose &&
+                       pending->roots == job->roots &&
+                       ColdClock::now() < pending->deadline;
+            };
+            std::shared_ptr<ReadJob> shared;
+            if (matches(active_read_)) {
+                shared = active_read_;
+            } else if (auto it =
+                           std::find_if(reads_.begin(), reads_.end(), matches);
+                       it != reads_.end()) {
+                shared = *it;
+            }
+            if (shared) {
+                job = std::move(shared);
+                ++job->subscribers;
+                ++metrics_->read_joined;
+                return ErrorCode::OK;
+            }
+        }
         if (open_ && (!CanTrial() || read_busy_ || !reads_.empty())) {
             ++metrics_->degraded;
             return kUnavailable;
         }
         if (reads_.size() >= kReadJobs) {
-            ++metrics_->read_rejected;
+            ++metrics_->read_queue_rejected;
             return kUnavailable;
         }
         reads_.push_back(job);
@@ -408,11 +450,12 @@ class ColdRuntime {
 
     void ReadTimedOut(ReadJob& job) {
         std::lock_guard lock(mutex_);
-        FinishRead(job, true, true);
+        RecordReadTimeout(job);
         auto it = std::find_if(
             reads_.begin(), reads_.end(),
             [&](const auto& pending) { return pending.get() == &job; });
         if (it != reads_.end()) {
+            ReleaseUnusedTrial(job);
             reads_.erase(it);
             --metrics_->read_queue;
         }
@@ -512,17 +555,20 @@ class ColdRuntime {
         ++metrics_->circuit_opened;
     }
 
-    void FinishRead(ReadJob& job, bool timeout, bool failed) {
-        if (job.reported) return;
-        job.reported = true;
-        if (timeout) ++metrics_->read_timeouts;
-        UpdateCircuit(job.epoch, job.trial, failed);
+    void RecordReadTimeout(ReadJob& job) {
+        if (job.timed_out) return;
+        job.timed_out = true;
+        ++metrics_->read_timeouts;
+    }
+
+    void ReleaseUnusedTrial(const ReadJob& job) {
+        if (job.trial && !closed_ && job.epoch == epoch_) trial_ = false;
     }
 
     template <typename Result, typename Call, typename Measure>
     std::vector<Result> CallIo(size_t count, Deadline deadline, bool trial,
                                IoMetrics& stats, Result failure, Call call,
-                               Measure measure) {
+                               Measure measure, ReadJob* read = nullptr) {
         if (count == 0) return {};
         if (!CanCall(deadline, trial))
             return std::vector<Result>(count, failure);
@@ -535,6 +581,7 @@ class ColdRuntime {
         } catch (...) {
             LOG_EVERY_N(WARNING, 100) << "P2P KVCS driver call threw";
         }
+        if (read) read->driver_called = true;
         stats.latency_us +=
             std::chrono::duration_cast<std::chrono::microseconds>(
                 ColdClock::now() - start)
@@ -553,11 +600,13 @@ class ColdRuntime {
     }
 
     std::vector<ErrorCode> Query(const std::vector<std::string>& keys,
-                                 Deadline deadline, bool trial) {
+                                 Deadline deadline, bool trial,
+                                 ReadJob* read = nullptr) {
         return CallIo<ErrorCode>(
             keys.size(), deadline, trial, metrics_->query, ErrorCode::RPC_FAIL,
             [&] { return driver_->Query(keys, deadline); },
-            [](ErrorCode status, size_t) { return std::pair{status, 0}; });
+            [](ErrorCode status, size_t) { return std::pair{status, 0}; },
+            read);
     }
 
     std::vector<ErrorCode> ReadValues(const std::vector<std::string>& keys,
@@ -597,7 +646,7 @@ class ColdRuntime {
             });
     }
 
-    ReadReply Resolve(const ReadJob& job) {
+    ReadReply Resolve(ReadJob& job) {
         ReadReply reply{std::vector<ColdItem>(job.roots.size())};
         std::vector<std::string> physical;
         std::vector<size_t> indices;
@@ -611,7 +660,7 @@ class ColdRuntime {
             physical.push_back(job.roots[i]);
             physical.push_back(job.roots[i] + ".meta");
         }
-        const auto presence = Query(physical, job.deadline, job.trial);
+        const auto presence = Query(physical, job.deadline, job.trial, &job);
         std::vector<Manifest> manifests(indices.size());
         std::vector<P2PKvcsIo> meta_io;
         std::vector<size_t> meta_indices;
@@ -681,7 +730,7 @@ class ColdRuntime {
 
     std::shared_ptr<Bytes> AllocateRead(size_t size) {
         if (size > kBufferBudgetBytes - metrics_->read_buffer_bytes.load()) {
-            ++metrics_->read_rejected;
+            ++metrics_->read_buffer_rejected;
             return {};
         }
         auto storage = std::make_shared<ReadStorage>(metrics_, size);
@@ -799,7 +848,12 @@ class ColdRuntime {
             {
                 std::lock_guard lock(mutex_);
                 const bool timeout = ColdClock::now() >= job->deadline;
-                FinishRead(*job, timeout, timeout || failed);
+                if (timeout) RecordReadTimeout(*job);
+                if (job->driver_called) {
+                    UpdateCircuit(job->epoch, job->trial, timeout || failed);
+                } else {
+                    ReleaseUnusedTrial(*job);
+                }
                 // Close can claim the reply without reclaiming the SDK buffers.
                 if (active_read_) {
                     active_read_.reset();
@@ -1219,7 +1273,7 @@ struct P2PKvcsPeer::Impl final : EventConsumer {
         };
         if (keys.empty()) return {};
         if (keys.size() > kReadKeys) {
-            ++metrics_->read_rejected;
+            ++metrics_->read_key_limit_rejected;
             return all(kUnavailable);
         }
         std::shared_ptr<ColdRuntime> runtime;
@@ -1240,6 +1294,7 @@ struct P2PKvcsPeer::Impl final : EventConsumer {
                     return all(ErrorCode::RPC_FAIL);
                 }
                 if (!ValidKey(key)) {
+                    job->joinable = false;
                     job->roots.emplace_back();
                     continue;
                 }
@@ -1249,14 +1304,14 @@ struct P2PKvcsPeer::Impl final : EventConsumer {
                 has_key = true;
             }
             if (!has_key) return all(ErrorCode::INVALID_KEY);
-            const auto future = job->reply.get_future().share();
             const auto status = runtime->EnqueueRead(job);
             if (status != ErrorCode::OK) return all(status);
-            if (future.wait_until(job->deadline) != std::future_status::ready) {
+            if (job->future.wait_until(job->deadline) !=
+                std::future_status::ready) {
                 runtime->ReadTimedOut(*job);
                 return all(ErrorCode::RPC_FAIL);
             }
-            const auto& reply = future.get();
+            const auto& reply = job->future.get();
             if (reply.error != ErrorCode::OK) return all(reply.error);
             std::vector<Result> results;
             results.reserve(keys.size());

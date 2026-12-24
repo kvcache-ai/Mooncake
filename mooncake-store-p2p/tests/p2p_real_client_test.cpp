@@ -980,6 +980,175 @@ TEST_F(P2PRealClientTest, ColdTimeoutDoesNotWriteToReusedHostBuffer) {
         std::string(128, 'k'));
 }
 
+TEST_F(P2PRealClientTest, QueuedColdReadTimeoutsDoNotTripCircuit) {
+    const ScopedTestEnv timeout("MOONCAKE_KVCS_COLD_TIMEOUT_MS", "1000");
+    auto storage = std::make_shared<FakeColdStorage>();
+    storage->hold_get = true;
+    ASSERT_NO_FATAL_FAILURE(StartColdClients(storage, 1));
+    ASSERT_NO_FATAL_FAILURE(EnableFakeColdPeer(0));
+    auto& client = *clients_[0];
+    auto service = RealClientTestHelper::NativeClient(client);
+    auto& peer = *service->kvcs_peer_;
+    P2PWriteRouteConfig local;
+    local.remote_weight = 0.0;
+    const std::string key = "queued_timeout_cold";
+    const std::string value(128, 'q');
+    ASSERT_EQ(client.put(key, value, local), 0);
+    ASSERT_TRUE(storage->WaitForValue(value));
+    const auto metric_is = [&](std::string_view name, unsigned count) {
+        return peer.Metrics().find(
+                   std::string("p2p_kvcs_cold_") + std::string(name) + " " +
+                   std::to_string(count) + "\n") != std::string::npos;
+    };
+    auto active =
+        std::async(std::launch::async, [&] { return peer.Read({key}); });
+    EXPECT_TRUE(storage->WaitForGet());
+    const auto dispatched = storage->ReadCounts();
+    const auto lookup = [&] { return peer.CheckExists({key}); };
+    auto queued1 = std::async(std::launch::async, lookup);
+    EXPECT_EQ(queued1.wait_for(2s), std::future_status::ready);
+    auto queued2 = std::async(std::launch::async, lookup);
+    EXPECT_EQ(queued2.wait_for(2s), std::future_status::ready);
+    EXPECT_EQ(active.wait_for(2s), std::future_status::ready);
+    EXPECT_EQ(storage->ReadCounts(), dispatched);
+    EXPECT_TRUE(metric_is("read_timeouts_total", 3));
+    EXPECT_TRUE(metric_is("circuit_opened_total", 0));
+    storage->ReleaseGet();
+    const auto failure = tl::make_unexpected(ErrorCode::RPC_FAIL);
+    EXPECT_EQ(active.get().at(0), failure);
+    EXPECT_EQ(queued1.get().at(0), failure);
+    EXPECT_EQ(queued2.get().at(0), failure);
+    ASSERT_TRUE(
+        WaitForColdCondition([&] { return metric_is("read_inflight", 0); }));
+    const auto recovered = lookup();
+    ASSERT_TRUE(recovered.at(0));
+    EXPECT_TRUE(*recovered.at(0));
+
+    {
+        std::lock_guard lock(storage->mutex);
+        storage->failed_get_size = value.size();
+    }
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_EQ(peer.Read({key}).at(0), failure);
+    }
+    EXPECT_TRUE(metric_is("circuit_opened_total", 1));
+}
+
+TEST_F(P2PRealClientTest, ConcurrentColdReadsShareOnlyTheInFlightResult) {
+    const ScopedTestEnv timeout("MOONCAKE_KVCS_COLD_TIMEOUT_MS", "30000");
+    auto storage = std::make_shared<FakeColdStorage>();
+    storage->hold_get = true;
+    ASSERT_NO_FATAL_FAILURE(StartColdClients(storage, 1));
+    ASSERT_NO_FATAL_FAILURE(EnableFakeColdPeer(0));
+    auto& client = *clients_[0];
+    auto& peer = *RealClientTestHelper::NativeClient(client)->kvcs_peer_;
+    P2PWriteRouteConfig local;
+    local.remote_weight = 0.0;
+    const std::string key = "shared_cold_read";
+    const std::string value(128, 's');
+    ASSERT_EQ(client.put(key, value, local), 0);
+    ASSERT_TRUE(storage->WaitForValue(value));
+    const auto read = [&] { return peer.Read({key}); };
+    auto first = std::async(std::launch::async, read);
+    EXPECT_TRUE(storage->WaitForGet());
+    const auto dispatched = storage->ReadCounts();
+    auto second = std::async(std::launch::async, read);
+    EXPECT_TRUE(WaitForColdCondition([&] {
+        return peer.Metrics().find("p2p_kvcs_cold_read_joined_total 1\n") !=
+               std::string::npos;
+    }));
+    storage->ReleaseGet();
+    const auto a = first.get();
+    const auto b = second.get();
+    ASSERT_TRUE(a.at(0) && *a[0]);
+    ASSERT_TRUE(b.at(0) && *b[0]);
+    EXPECT_EQ(*a[0], *b[0]);
+    EXPECT_EQ(storage->ReadCounts(), dispatched);
+
+    const auto reread = read();
+    ASSERT_TRUE(reread.at(0) && *reread[0]);
+    EXPECT_EQ(**reread[0], **a[0]);
+    EXPECT_EQ(storage->ReadCounts().second, dispatched.second + 1);
+}
+
+TEST_F(P2PRealClientTest, ColdReadsShareQueuedIdenticalJobs) {
+    const ScopedTestEnv timeout("MOONCAKE_KVCS_COLD_TIMEOUT_MS", "30000");
+    auto storage = std::make_shared<FakeColdStorage>();
+    storage->hold_get = true;
+    ASSERT_NO_FATAL_FAILURE(StartColdClients(storage, 1));
+    ASSERT_NO_FATAL_FAILURE(EnableFakeColdPeer(0));
+    auto& client = *clients_[0];
+    auto& peer = *RealClientTestHelper::NativeClient(client)->kvcs_peer_;
+    P2PWriteRouteConfig local;
+    local.remote_weight = 0.0;
+    const std::string active_key = "active_cold_read";
+    const std::string queued_key = "queued_shared_cold_read";
+    const std::string active_value(128, 'a');
+    const std::string queued_value(128, 'q');
+    ASSERT_EQ(client.put(active_key, active_value, local), 0);
+    ASSERT_EQ(client.put(queued_key, queued_value, local), 0);
+    ASSERT_TRUE(storage->WaitForValue(active_value));
+    ASSERT_TRUE(storage->WaitForValue(queued_value));
+
+    auto active =
+        std::async(std::launch::async, [&] { return peer.Read({active_key}); });
+    EXPECT_TRUE(storage->WaitForGet());
+    const auto dispatched = storage->ReadCounts();
+    const auto read = [&] { return peer.Read({queued_key}); };
+    auto first = std::async(std::launch::async, read);
+    EXPECT_TRUE(WaitForColdCondition([&] {
+        return peer.Metrics().find("p2p_kvcs_cold_read_queue 1\n") !=
+               std::string::npos;
+    }));
+    auto second = std::async(std::launch::async, read);
+    EXPECT_TRUE(WaitForColdCondition([&] {
+        return peer.Metrics().find("p2p_kvcs_cold_read_joined_total 1\n") !=
+               std::string::npos;
+    }));
+    storage->ReleaseGet();
+    EXPECT_TRUE(active.get().at(0));
+    const auto a = first.get();
+    const auto b = second.get();
+    ASSERT_TRUE(a.at(0) && *a[0]);
+    ASSERT_TRUE(b.at(0) && *b[0]);
+    EXPECT_EQ(*a[0], *b[0]);
+    EXPECT_EQ(storage->ReadCounts().second, dispatched.second + 1);
+}
+
+TEST_F(P2PRealClientTest, ColdReadsWithInvalidKeysDoNotShareResults) {
+    const ScopedTestEnv timeout("MOONCAKE_KVCS_COLD_TIMEOUT_MS", "30000");
+    auto storage = std::make_shared<FakeColdStorage>();
+    storage->hold_get = true;
+    ASSERT_NO_FATAL_FAILURE(StartColdClients(storage, 1));
+    ASSERT_NO_FATAL_FAILURE(EnableFakeColdPeer(0));
+    auto& client = *clients_[0];
+    auto& peer = *RealClientTestHelper::NativeClient(client)->kvcs_peer_;
+    P2PWriteRouteConfig local;
+    local.remote_weight = 0.0;
+    const std::string key = "cold_read_with_invalid_keys";
+    const std::string value(128, 's');
+    ASSERT_EQ(client.put(key, value, local), 0);
+    ASSERT_TRUE(storage->WaitForValue(value));
+
+    auto first =
+        std::async(std::launch::async, [&] { return peer.Read({key, ""}); });
+    EXPECT_TRUE(storage->WaitForGet());
+    const auto dispatched = storage->ReadCounts();
+    auto second = std::async(std::launch::async, [&] {
+        return peer.Read({key, std::string(4097, 'x')});
+    });
+    EXPECT_TRUE(WaitForColdCondition([&] {
+        return peer.Metrics().find("p2p_kvcs_cold_read_queue 1\n") !=
+               std::string::npos;
+    }));
+    storage->ReleaseGet();
+    for (const auto& items : {first.get(), second.get()}) {
+        ASSERT_TRUE(items.at(0) && *items[0]);
+        EXPECT_EQ(items.at(1), tl::make_unexpected(ErrorCode::INVALID_KEY));
+    }
+    EXPECT_EQ(storage->ReadCounts().second, dispatched.second + 1);
+}
+
 TEST_F(P2PRealClientTest, StoppingColdPeerWakesReadBeforeSdkReturns) {
     const ScopedTestEnv timeout("MOONCAKE_KVCS_COLD_TIMEOUT_MS", "30000");
     auto storage = std::make_shared<FakeColdStorage>();

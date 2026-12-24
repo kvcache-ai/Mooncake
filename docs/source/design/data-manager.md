@@ -338,9 +338,14 @@ or times out, the affected key remains a miss; ordinary results and errors do
 not change. The cold budget covers queue wait, Query, and GET, rather than
 recurring per batch or part. SDK completion can occur later, but SDK workers
 own their buffers and do not write into a caller destination. Only a complete,
-in-budget result is copied back by the caller. The Peer bounds owned read and
-write payloads separately at 128 MiB each, including late operations and read
-results held by the caller. The write worker groups up to 32 logical objects or
+in-budget result is copied back by the caller. Up to eight callers with the
+same cold operation and ordered list of valid keys can share a queued or active
+job and its remaining deadline. The Peer does not retain completed results for
+later requests. Read timeouts are recorded at expiry; only completed driver
+attempts can affect the circuit. The Peer bounds owned read and write payloads
+separately at 128 MiB each, including late operations and read results held by
+callers. The write
+worker groups up to 32 logical objects or
 64 MiB per batch. A write batch is reported as timed out after 30 seconds even
 if the SDK has not returned. New cold writes are dropped until that batch drains;
 its buffers remain owned by the worker, and ordinary writes still proceed.
@@ -358,6 +363,10 @@ The Peer never deletes cold objects on Query failure or a miss.
 
 Use the Real Peer's `/metrics` endpoint to track cold write coverage and drop
 reasons, queue depth, and outstanding bytes. Read outcome counters distinguish
-data GET from metadata lookup. I/O counters report physical items, completed
-payload bytes, errors, and elapsed time at the driver boundary, not the number
-or latency of individual native SDK batches.
+data GET from metadata lookup. `p2p_kvcs_cold_read_joined_total` counts callers
+that share a queued or active cold job; timeouts are counted once per job.
+`p2p_kvcs_cold_read_rejected_by_reason_total` distinguishes full queues and
+oversized key lists (one count per job) from a full staging buffer (one count
+per rejected allocation). I/O counters report physical items, completed payload
+bytes, errors, and elapsed time at the driver boundary, not the number or
+latency of individual native SDK batches.
