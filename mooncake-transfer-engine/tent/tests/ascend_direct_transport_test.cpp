@@ -70,7 +70,6 @@ int g_stream_destroys = 0;
 std::atomic<int> g_memcpy_async_calls{0};
 bool g_memcpy_async_fail = false;
 bool g_record_fail = false;
-bool g_stream_stuck = false;
 int g_sync_failures = 0;
 std::atomic<int> g_sync_calls{0};
 bool g_skip_memcpy_copy = false;
@@ -122,7 +121,6 @@ void ResetAcl() {
     g_memcpy_async_calls = 0;
     g_memcpy_async_fail = false;
     g_record_fail = false;
-    g_stream_stuck = false;
     g_sync_failures = 0;
     g_sync_calls = 0;
     g_skip_memcpy_copy = false;
@@ -306,7 +304,6 @@ aclError aclrtCreateStreamWithConfig(aclrtStream* stream, uint32_t priority,
 }
 
 aclError aclrtDestroyStream(aclrtStream stream) {
-    if (g_stream_stuck) return 1;
     (void)stream;
     g_stream_destroys++;
     return ACL_ERROR_NONE;
@@ -314,7 +311,6 @@ aclError aclrtDestroyStream(aclrtStream stream) {
 
 aclError aclrtSynchronizeStreamWithTimeout(aclrtStream stream,
                                            int32_t timeout) {
-    if (g_stream_stuck) return 1;
     if (timeout <= 0) return 1;
     // Device work can complete even when the host sync reports an error.
     if (g_defer_copies) {
@@ -325,7 +321,6 @@ aclError aclrtSynchronizeStreamWithTimeout(aclrtStream stream,
 }
 
 aclError aclrtStreamAbort(aclrtStream stream) {
-    if (g_stream_stuck) return 1;
     if (g_defer_copies) g_copies[stream].clear();
     g_last_stream_abort_seq = ++g_acl_event_seq;
     return ACL_ERROR_NONE;
@@ -1213,31 +1208,6 @@ TEST_F(AscendDirectTransportTest, AclFailureLeavesUbDmaGroupAlone) {
         if (event) aclrtDestroyEvent(event);
 }
 
-TEST_F(AscendDirectTransportTest, FailedTeardownRetainsCopyFlagsUntilRetry) {
-    LocalCopyEngine engine;
-    ASSERT_TRUE(engine.initialize(ContextForDevice(0), 0, 1).ok());
-    g_defer_copies = true;
-    g_stream_stuck = true;
-    g_record_fail = true;
-    void* req = nullptr;
-    std::vector<void*> failed;
-    std::vector<aclrtEvent> events;
-    EXPECT_FALSE(engine.submit(true, {}, req, failed, events).ok());
-    ASSERT_EQ(g_host_allocs.size(), 1u);
-    auto* flags = g_host_allocs.front();
-    EXPECT_EQ(g_host_free_seq.count(flags), 0u);
-    for (auto event : events)
-        if (event) aclrtDestroyEvent(event);
-    events.clear();
-    g_record_fail = false;
-    g_stream_stuck = false;
-    EXPECT_FALSE(engine.submit(true, {}, req, failed, events).ok());
-    engine.finalize();
-    EXPECT_EQ(g_host_free_seq.count(flags), 1u);
-    for (auto event : events)
-        if (event) aclrtDestroyEvent(event);
-}
-
 TEST_F(AscendDirectTransportTest, FailedFirstSubmitDrainsAndReusesStreams) {
     LocalCopyEngine engine;
     ASSERT_TRUE(engine.initialize(ContextForDevice(0), 0, 1).ok());
@@ -1282,10 +1252,7 @@ TEST_F(AscendDirectTransportTest, DrainKeepsCompletedCopyDespiteSyncErrors) {
 TEST_F(AscendDirectTransportTest, A5StreamWaitUsesAclCopiesInBothDirections) {
     g_soc_name = "Ascend950";
     LocalCopyEngine engine;
-    ASSERT_TRUE(engine
-                    .initialize(ContextForDevice(0), 0, 1, 10000,
-                                /*native_stream_wait=*/true)
-                    .ok());
+    ASSERT_TRUE(engine.initialize(ContextForDevice(0), 0, 1).ok());
     uint8_t host[8]{}, device[8]{};
     g_device_pointer = device;
     g_defer_copies = true;
@@ -1301,7 +1268,11 @@ TEST_F(AscendDirectTransportTest, A5StreamWaitUsesAclCopiesInBothDirections) {
         std::vector<void*> failed;
         std::vector<aclrtEvent> events;
         if (!write) std::memset(host, 0, sizeof(host));
-        ASSERT_TRUE(engine.submit(write, ops, req, failed, events, true).ok());
+        ASSERT_TRUE(engine
+                        .submit(write, ops, req, failed, events,
+                                /*uniform_kind=*/true,
+                                /*native_stream_wait=*/true)
+                        .ok());
         ASSERT_EQ(events.size(), 6u);
         ASSERT_TRUE(
             enqueueStreamWaitOnEvents(consumer, events.data(), events.size())

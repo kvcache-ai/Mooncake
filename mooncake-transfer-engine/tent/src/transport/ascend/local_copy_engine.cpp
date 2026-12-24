@@ -85,7 +85,6 @@ LocalCopyEngine::ContextGuard::~ContextGuard() {
 LocalCopyEngine::~LocalCopyEngine() { finalize(); }
 
 void LocalCopyEngine::destroyStreamsLocked() {
-    size_t live = 0;
     for (aclrtStream stream : streams_) {
         if (stream == nullptr) {
             continue;
@@ -93,21 +92,14 @@ void LocalCopyEngine::destroyStreamsLocked() {
         // A failed submit or timeout can leave work queued on the old stream.
         // Abort it before destroying the stream so a later device copy cannot
         // observe stale work from the previous generation.
-        const auto abort = aclrtStreamAbort(stream);
-        const auto destroy = aclrtDestroyStream(stream);
-        if (destroy != ACL_ERROR_NONE) {
-            LOG(ERROR) << "ACL stream teardown failed on device " << device_id_
-                       << ", abort=" << abort << ", destroy=" << destroy;
-            if (abort != ACL_ERROR_NONE) {
-                streams_[live++] = stream;
-                initialized_ = false;
-            }
-        }
+        (void)aclrtStreamAbort(stream);
+        (void)aclrtDestroyStream(stream);
     }
-    streams_.resize(live);
+    streams_.clear();
 }
 
 Status LocalCopyEngine::createStreamsLocked() {
+    destroyStreamsLocked();
     streams_.reserve(kCopyStreamCount);
     for (size_t i = 0; i < kCopyStreamCount; ++i) {
         aclrtStream stream = nullptr;
@@ -157,16 +149,10 @@ void LocalCopyEngine::recycleGroupLocked(std::unique_ptr<Group> group) {
 
 Status LocalCopyEngine::initialize(aclrtContext context, int32_t device_id,
                                    size_t local_engine_count,
-                                   int32_t transfer_timeout_ms,
-                                   bool native_stream_wait) {
+                                   int32_t transfer_timeout_ms) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!streams_.empty() || device_one_) {
-        return Status::InternalError(
-            "Local copy engine still owns resources" LOC_MARK);
-    }
     context_ = context;
     device_id_ = device_id;
-    native_stream_wait_ = native_stream_wait;
     transfer_timeout_ms_ =
         transfer_timeout_ms > 0 ? transfer_timeout_ms : 10000;
     groups_.reserve(kMaxFreeGroups);
@@ -220,15 +206,7 @@ void LocalCopyEngine::finalize() {
     // Abort and destroy the streams before releasing the flags: a stream that
     // is still running may still be writing its group's host flag, and freeing
     // the flag first would leave that write pointing at released memory.
-    if (guard.ok()) destroyStreamsLocked();
-    if (!streams_.empty()) {
-        initialized_ = false;
-        LOG(ERROR) << "Retaining DMA buffers for live ACL streams on device "
-                   << device_id_;
-        return;
-    }
-    for (void* flags : deferred_flags_) (void)aclrtFreeHost(flags);
-    deferred_flags_.clear();
+    destroyStreamsLocked();
     if (ubdma_engine_) {
         ubdma_engine_->Finalize();
         ubdma_engine_.reset();
@@ -278,11 +256,7 @@ Status LocalCopyEngine::allocHostFlags(Group& group) {
 
 void LocalCopyEngine::freeHostFlags(Group& group) {
     if (group.host_flags != nullptr) {
-        if (!initialized_ && !streams_.empty()) {
-            deferred_flags_.push_back(group.host_flags);
-        } else {
-            (void)aclrtFreeHost(group.host_flags);
-        }
+        (void)aclrtFreeHost(group.host_flags);
         group.host_flags = nullptr;
     }
 }
@@ -363,7 +337,7 @@ std::vector<void*> LocalCopyEngine::recoverLocked(void* failed_req,
                                                   bool use_ubdma) {
     if (use_ubdma) {
         ubdma_engine_->ResetOnError();
-    } else if (initialized_ && !drainStreamsLocked()) {
+    } else if (!drainStreamsLocked()) {
         destroyStreamsLocked();
     }
     std::vector<void*> handles;
@@ -386,14 +360,13 @@ std::vector<void*> LocalCopyEngine::failAndRecreate(void* failed_req) {
     auto it = groups_.find(failed_req);
     if (it == groups_.end()) return {};
     ContextGuard guard(context_);
-    if (!guard.ok()) initialized_ = false;
     return recoverLocked(failed_req, it->second->use_ubdma);
 }
 
 Status LocalCopyEngine::submit(bool write, const std::vector<HixlOpDesc>& ops,
                                void*& req, std::vector<void*>& failed_handles,
                                std::vector<aclrtEvent>& completion_events,
-                               bool uniform_kind) {
+                               bool uniform_kind, bool native_stream_wait) {
     req = nullptr;
     failed_handles.clear();
     std::lock_guard<std::mutex> lock(mutex_);
@@ -416,7 +389,7 @@ Status LocalCopyEngine::submit(bool write, const std::vector<HixlOpDesc>& ops,
 
     // Ascend A5 (950) special path: use Host HAL UB DMA directly for uniform
     // H2D/D2H batches instead of per-slice aclrtMemcpyAsync.
-    if (!native_stream_wait_ && uniform_kind &&
+    if (!native_stream_wait && uniform_kind &&
         (hoisted_kind == ACL_MEMCPY_HOST_TO_DEVICE ||
          hoisted_kind == ACL_MEMCPY_DEVICE_TO_HOST) &&
         device_id_ >= 0 && ops.size() >= UbDmaCopyEngine::MinOpsForUbDma()) {

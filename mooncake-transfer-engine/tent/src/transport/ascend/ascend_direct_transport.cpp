@@ -478,9 +478,9 @@ Status AscendDirectTransport::initEngines() {
                          << "; retrying with a different listen port";
         }
         auto local_copy = std::make_unique<LocalCopyEngine>();
-        auto copy_status = local_copy->initialize(
-            engine->context(), device_id, local_engine_count,
-            options_.transfer_timeout_ms, options_.native_stream_wait);
+        auto copy_status = local_copy->initialize(engine->context(), device_id,
+                                                  local_engine_count,
+                                                  options_.transfer_timeout_ms);
         if (!copy_status.ok()) {
             engine->finalize();
             return copy_status;
@@ -1808,7 +1808,8 @@ void AscendDirectTransport::startLocalCopy(HixlSubBatch* batch,
     size_t completion_group = batch->completion_groups.size();
     auto& events = batch->completion_groups.emplace_back();
     auto status = local_copies_[local_engine_idx]->submit(
-        write, op_descs, req, failed_handles, events, uniform_kind);
+        write, op_descs, req, failed_handles, events, uniform_kind,
+        options_.native_stream_wait);
     // Raw HAL UBDMA submissions do not record ACL events.
     if (events.empty()) {
         batch->completion_groups.pop_back();

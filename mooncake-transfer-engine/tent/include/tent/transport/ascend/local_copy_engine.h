@@ -55,8 +55,7 @@ class LocalCopyEngine {
     // would leave most of them unused.
     Status initialize(aclrtContext context, int32_t device_id,
                       size_t local_engine_count,
-                      int32_t transfer_timeout_ms = 10000,
-                      bool native_stream_wait = false);
+                      int32_t transfer_timeout_ms = 10000);
     void finalize();
     void setTaskRunner(TaskRunner runner, size_t worker_concurrency = 0);
 
@@ -65,7 +64,7 @@ class LocalCopyEngine {
     Status submit(bool write, const std::vector<HixlOpDesc>& ops, void*& req,
                   std::vector<void*>& failed_handles,
                   std::vector<aclrtEvent>& completion_events,
-                  bool uniform_kind = false);
+                  bool uniform_kind = false, bool native_stream_wait = false);
 
     TransferStatusEnum poll(void* req);
     void release(void* req);
@@ -115,11 +114,7 @@ class LocalCopyEngine {
     mutable std::mutex mutex_;
     aclrtContext context_{nullptr};
     int32_t device_id_{-1};
-    bool native_stream_wait_{false};
     std::vector<aclrtStream> streams_;
-    // Protected by mutex_. Retain DMA targets until teardown can stop
-    // producers that failed both abort and destruction.
-    std::vector<void*> deferred_flags_;
     std::unique_ptr<UbDmaCopyEngine> ubdma_engine_;
     bool ubdma_probed_{false};
     void* device_one_{nullptr};
