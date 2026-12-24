@@ -30,9 +30,10 @@ WeightRevisionIdentity Identity() {
 template <typename T>
 const tl::expected<T, WeightManagementError>& Domain(
     const WeightRpcResult<T>& result) {
-    EXPECT_TRUE(result.has_value());
-    return *result;
+    return result.value();
 }
+
+void CheckUpsertRpcs(MasterClient& client);
 
 TEST(WeightManagementRpcTest,
      PooledHandlersPreserveWeightResultsAndTenantBinding) {
@@ -54,6 +55,7 @@ TEST(WeightManagementRpcTest,
     ASSERT_EQ(ErrorCode::OK,
               client.Connect("127.0.0.1:" + std::to_string(ports.front())));
 
+    CheckUpsertRpcs(client);
     const auto begin = client.BeginWeightImport({
         .identity = Identity(),
         .expected_payload_count = 1,
@@ -494,15 +496,11 @@ TEST_F(WeightManagementTcpTest, LeaseProtectsPublishedBytesUntilManagedDelete) {
     }
 }
 
-TEST(WeightManagementRpcTest, RegistersUpsertApisAndBindsLineageTenant) {
-    InProcMaster server;
-    ASSERT_TRUE(server.Start(InProcMasterConfigBuilder().build()));
-    MasterClient client(generate_uuid(), nullptr, "default");
-    ASSERT_EQ(ErrorCode::OK, client.Connect(server.master_address()));
-
+void CheckUpsertRpcs(MasterClient& client) {
     auto base = Identity();
     auto target = base;
     target.weight_generation = 8;
+    target.tenant_id = "forged-target";
     auto begin = client.BeginWeightUpsert(BeginWeightUpsertRequest{
         .request_id = "request-1",
         .mode = WeightUpsertMode::PUT_FIRST,
@@ -530,11 +528,36 @@ TEST(WeightManagementRpcTest, RegistersUpsertApisAndBindsLineageTenant) {
     ASSERT_FALSE(Domain(begin).has_value());
     EXPECT_EQ(WeightManagementError::NOT_FOUND, Domain(begin).error());
 
+    auto commit = client.CommitWeightUpsert({
+        .request_id = "request-1",
+        .base_identity = base,
+        .target_identity = target,
+    });
+    ASSERT_FALSE(Domain(commit).has_value());
+    EXPECT_EQ(WeightManagementError::NOT_FOUND, Domain(commit).error());
+
+    auto abort = client.AbortWeightUpsert({
+        .request_id = "request-1",
+        .base_identity = base,
+        .target_identity = target,
+    });
+    ASSERT_FALSE(Domain(abort).has_value());
+    EXPECT_EQ(WeightManagementError::NOT_FOUND, Domain(abort).error());
+
     auto lineage = client.GetWeightLineage(GetWeightLineageRequest{
         .identity = ToWeightLineageIdentity(base),
     });
     ASSERT_FALSE(Domain(lineage).has_value());
     EXPECT_EQ(WeightManagementError::NOT_FOUND, Domain(lineage).error());
+}
+
+TEST(WeightManagementRpcTest, RegistersUpsertApisAndBindsLineageTenant) {
+    InProcMaster server;
+    ASSERT_TRUE(server.Start(InProcMasterConfigBuilder().build()));
+    MasterClient client(generate_uuid(), nullptr, "default");
+    ASSERT_EQ(ErrorCode::OK, client.Connect(server.master_address()));
+
+    CheckUpsertRpcs(client);
 }
 
 TEST_F(WeightManagementTcpTest, AbortUpsertPreservesPublishedBaseBytes) {
