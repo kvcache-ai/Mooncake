@@ -111,6 +111,7 @@ class FileStorage {
     struct BatchGetResult {
         uint64_t batch_id;
         std::vector<uint64_t> pointers;
+        std::chrono::steady_clock::time_point grant_time{};
     };
 
     struct LocalBatchResult {
@@ -299,6 +300,7 @@ class FileStorage {
         std::unordered_map<std::string, Slice> slices;
         std::vector<uint64_t> pointers;
         uint64_t total_size;
+        std::shared_ptr<ClientBufferReleaseSignal> release_signal;
         bool from_pinned_arena = false;
 
         AllocatedBatch() : batch_id(0), total_size(0) {}
@@ -308,7 +310,12 @@ class FileStorage {
         AllocatedBatch(const AllocatedBatch&) = delete;
         AllocatedBatch& operator=(const AllocatedBatch&) = delete;
 
-        ~AllocatedBatch() = default;
+        ~AllocatedBatch() {
+            handles.clear();
+            if (release_signal) {
+                release_signal->NotifyReleased();
+            }
+        }
     };
 
     // Shared staging stays alive independently of each remote alias lease or
@@ -416,9 +423,12 @@ class FileStorage {
 
     tl::expected<void, ErrorCode> RegisterLocalMemory();
 
+    // Admits a whole batch of slices into the staging arena. `wait_ms` bounds
+    // how long the default arena may wait for capacity; callers that must not
+    // block (promotion) pass 0.
     tl::expected<std::shared_ptr<AllocatedBatch>, ErrorCode> AllocateBatch(
         const std::vector<std::string>& keys, const std::vector<int64_t>& sizes,
-        ClientBufferAllocator& allocator);
+        ClientBufferAllocator& allocator, int wait_ms);
 
     tl::expected<std::shared_ptr<AllocatedBatch>, ErrorCode> LoadBatch(
         const std::vector<std::string>& keys, const std::vector<int64_t>& sizes,
@@ -507,6 +517,18 @@ class FileStorage {
     ClientBufferShard& ShardFor(uint64_t batch_id) {
         return client_buffer_shards_[batch_id % kClientBufferShards];
     }
+
+    // Signals that staging-arena capacity was actually returned to
+    // client_buffer_allocator_, so readers waiting for space in AllocateBatch
+    // retry promptly instead of polling. Held by the allocator and its handles
+    // too, so a release wakes waiters even when it comes from a handle going
+    // out of scope (a failed BatchLoad, a rolled-back partial batch, or a
+    // dropped local owner) rather than ReleaseBuffer. The generation counter
+    // closes the failed-check-to-sleep lost-wakeup window.
+    std::shared_ptr<ClientBufferReleaseSignal> client_buffer_release_signal_;
+    // Serializes whole-batch staging admission attempts so concurrent readers
+    // cannot each take a partial slice and then roll back against each other.
+    std::mutex client_buffer_alloc_mutex_;
 
     std::atomic<uint64_t> next_batch_id_{1};
 

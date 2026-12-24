@@ -688,7 +688,24 @@ class RealClient::OffloadRestoreLease {
     }
 
     bool LeaseExpired() const {
-        return !local_batch_ && ElapsedMs() >= response_.gc_ttl_ms;
+        if (local_batch_) {
+            return false;
+        }
+        // The owner records the lease grant timestamp before setting the
+        // deadline and reports handler entry to that grant as pre_grant_ms.
+        // That stretch did not consume the lease even though our clock started
+        // before the request. Drop that conservative lower bound from the age
+        // we hold against the TTL; the pre-send and post-receive gaps,
+        // both-side network transit, and the TE transfer still count. An
+        // absent field (0) or one larger than our measured total keeps the old
+        // unadjusted window rather than widening it past what the owner
+        // actually observed.
+        const uint64_t elapsed = ElapsedMs();
+        const uint64_t pre_grant =
+            response_.pre_grant_ms.has_value() ? *response_.pre_grant_ms : 0;
+        const uint64_t accounted =
+            pre_grant <= elapsed ? elapsed - pre_grant : elapsed;
+        return accounted >= response_.gc_ttl_ms;
     }
 
    private:
@@ -11006,7 +11023,11 @@ RealClient::batch_get_offload_object(const std::vector<std::string> &keys,
     if (!inflight.ok()) {
         co_return tl::unexpected(ErrorCode::INTERNAL_ERROR);
     }
-
+    // Stamp handler entry so we can report the handler->grant stretch to the
+    // reader. The lease starts at the grant timestamp recorded by BatchGet, so
+    // using that timestamp excludes any delay after grant before this coroutine
+    // resumes.
+    const auto handler_entry = std::chrono::steady_clock::now();
     // Run SSD I/O on a dedicated thread pool so the coro_rpc IO thread is
     // free to handle ping and other RPCs. Same heap-owned state pattern as
     // batch_get_into_dummy_helper: the lambda captures only a raw pointer.
@@ -11028,10 +11049,19 @@ RealClient::batch_get_offload_object(const std::vector<std::string> &keys,
                    << result.error();
         co_return tl::make_unexpected(result.error());
     }
-    co_return BatchGetOffloadObjectResponse(
+    const auto grant_time = result.value().grant_time;
+    BatchGetOffloadObjectResponse response(
         result.value().batch_id, std::move(result.value().pointers),
         client_->GetSegmentEndpoint(),
         file_storage_->config_.client_buffer_gc_ttl_ms);
+    const auto pre_grant_ms =
+        grant_time > handler_entry
+            ? std::chrono::duration_cast<std::chrono::milliseconds>(
+                  grant_time - handler_entry)
+                  .count()
+            : 0;
+    response.pre_grant_ms = static_cast<std::uint64_t>(pre_grant_ms);
+    co_return response;
 }
 
 async_simple::coro::Lazy<tl::expected<BatchGetOffloadObjectResponse, ErrorCode>>
@@ -11043,7 +11073,10 @@ RealClient::batch_get_offload_object_ranges(
     if (!inflight.ok()) {
         co_return tl::unexpected(ErrorCode::INTERNAL_ERROR);
     }
-
+    // See batch_get_offload_object: report handler entry to the recorded
+    // grant timestamp so the reader can align its window to the owner's lease
+    // start without counting post-grant resume delay.
+    const auto handler_entry = std::chrono::steady_clock::now();
     struct CallState {
         std::vector<std::string> keys;
         std::vector<int64_t> offsets;
@@ -11068,10 +11101,19 @@ RealClient::batch_get_offload_object_ranges(
                    << result.error();
         co_return tl::make_unexpected(result.error());
     }
-    co_return BatchGetOffloadObjectResponse(
+    const auto grant_time = result.value().grant_time;
+    BatchGetOffloadObjectResponse response(
         result.value().batch_id, std::move(result.value().pointers),
         client_->GetSegmentEndpoint(),
         file_storage_->config_.client_buffer_gc_ttl_ms);
+    const auto pre_grant_ms =
+        grant_time > handler_entry
+            ? std::chrono::duration_cast<std::chrono::milliseconds>(
+                  grant_time - handler_entry)
+                  .count()
+            : 0;
+    response.pre_grant_ms = static_cast<std::uint64_t>(pre_grant_ms);
+    co_return response;
 }
 
 bool RealClient::release_offload_buffer(uint64_t batch_id) {

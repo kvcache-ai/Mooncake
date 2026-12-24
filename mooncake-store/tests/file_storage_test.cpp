@@ -7,6 +7,7 @@
 #include <barrier>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -26,6 +27,7 @@
 #include <unordered_set>
 #include <variant>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -1808,8 +1810,16 @@ class FileStorageTest : public ::testing::Test {
     FileStorageAllocateBatch(FileStorage& fileStorage,
                              const std::vector<std::string>& keys,
                              const std::vector<int64_t>& sizes) {
-        return fileStorage.AllocateBatch(keys, sizes,
-                                         *fileStorage.client_buffer_allocator_);
+        return fileStorage.AllocateBatch(
+            keys, sizes, *fileStorage.client_buffer_allocator_,
+            fileStorage.config_.client_buffer_alloc_wait_ms);
+    }
+
+    tl::expected<FileStorage::BatchGetResult, ErrorCode>
+    FileStorageBatchGetOnce(FileStorage& fileStorage,
+                            const std::vector<std::string>& keys,
+                            const std::vector<int64_t>& sizes) {
+        return fileStorage.BatchGetOnce(keys, sizes);
     }
 
     size_t ClientBufferBatchCount(FileStorage& fileStorage) {
@@ -1829,6 +1839,16 @@ class FileStorageTest : public ::testing::Test {
         return it == shard.batches.end() ? nullptr : it->second.batch;
     }
 
+    std::chrono::steady_clock::time_point ClientBufferLeaseTimeout(
+        FileStorage& fileStorage, uint64_t batch_id) {
+        auto& shard = fileStorage.ShardFor(batch_id);
+        MutexLocker locker(&shard.mutex);
+        auto it = shard.batches.find(batch_id);
+        return it == shard.batches.end()
+                   ? std::chrono::steady_clock::time_point{}
+                   : it->second.lease_timeout;
+    }
+
     bool ExpireClientBufferBatch(FileStorage& fileStorage, uint64_t batch_id) {
         auto& shard = fileStorage.ShardFor(batch_id);
         MutexLocker locker(&shard.mutex);
@@ -1846,6 +1866,102 @@ class FileStorageTest : public ::testing::Test {
         FileStorage& fileStorage,
         const std::shared_ptr<FileStorage::AllocatedBatch>& staging) {
         return fileStorage.ShareStagingBuffer(staging, staging->pointers);
+    }
+
+    // Registers the batch the way BatchGet does: ownership moves into the
+    // sharded table, so ReleaseBuffer (or the lease GC) is the only thing that
+    // frees its arena memory.
+    static void RegisterHolderBatch(
+        FileStorage& fileStorage,
+        std::shared_ptr<FileStorage::AllocatedBatch> batch) {
+        const uint64_t batch_id = batch->batch_id;
+        auto lease_timeout = std::chrono::steady_clock::now() +
+                             std::chrono::milliseconds(
+                                 fileStorage.config_.client_buffer_gc_ttl_ms);
+        auto& shard = fileStorage.ShardFor(batch_id);
+        MutexLocker locker(&shard.mutex);
+        shard.batches.emplace(batch_id, FileStorage::ClientBufferEntry{
+                                            std::move(batch), lease_timeout});
+    }
+
+    static void SetClientBufferLeaseTimeout(
+        FileStorage& fileStorage, uint64_t batch_id,
+        std::chrono::steady_clock::time_point lease_timeout) {
+        auto& shard = fileStorage.ShardFor(batch_id);
+        MutexLocker locker(&shard.mutex);
+        auto it = shard.batches.find(batch_id);
+        ASSERT_NE(it, shard.batches.end());
+        it->second.lease_timeout = lease_timeout;
+    }
+
+    class StagingWaitLogSink : public google::LogSink {
+       public:
+        StagingWaitLogSink() : previous_verbosity_(FLAGS_v) {
+            FLAGS_v = 1;
+            google::AddLogSink(this);
+        }
+
+        ~StagingWaitLogSink() override {
+            google::RemoveLogSink(this);
+            FLAGS_v = previous_verbosity_;
+        }
+
+        void send(google::LogSeverity, const char*, const char*, int,
+                  const struct ::tm*, const char* message,
+                  size_t message_len) override {
+            if (std::string_view(message, message_len) !=
+                "Waiting for staging arena release") {
+                return;
+            }
+            std::lock_guard<std::mutex> lock(mu_);
+            observed_ = true;
+            cv_.notify_one();
+        }
+
+        bool WaitForObserved() {
+            std::unique_lock<std::mutex> lock(mu_);
+            return cv_.wait_for(lock, std::chrono::seconds(5),
+                                [this] { return observed_; });
+        }
+
+       private:
+        int previous_verbosity_;
+        std::mutex mu_;
+        std::condition_variable cv_;
+        bool observed_ = false;
+    };
+
+    bool WaitForStagingWaiter(FileStorage& fileStorage,
+                              StagingWaitLogSink& sink) {
+        if (!sink.WaitForObserved()) return false;
+        auto& signal = fileStorage.client_buffer_release_signal_;
+        if (!signal) return false;
+        // The log is emitted with signal->mu held. Taking it here therefore
+        // completes only after the waiter has released it into cv.wait_until.
+        std::unique_lock<std::mutex> lock(signal->mu);
+        return true;
+    }
+
+    std::shared_ptr<ClientBufferReleaseSignal> ReleaseSignal(
+        FileStorage& fileStorage) {
+        return fileStorage.client_buffer_release_signal_;
+    }
+
+    // Plain-data result of one AllocateBatch call, so TEST_F bodies (not
+    // friended) never have to name the private AllocatedBatch type.
+    struct AllocOutcome {
+        ErrorCode error;
+        uint64_t total_size;
+    };
+
+    AllocOutcome TryAllocate(FileStorage& fileStorage,
+                             const std::vector<std::string>& keys,
+                             const std::vector<int64_t>& sizes) {
+        auto result = FileStorageAllocateBatch(fileStorage, keys, sizes);
+        if (!result) {
+            return AllocOutcome{result.error(), 0};
+        }
+        return AllocOutcome{ErrorCode::OK, result.value()->total_size};
     }
 
     void SetPinnedRestoreArena(FileStorage& fileStorage, void* address,
@@ -3432,6 +3548,385 @@ TEST_F(FileStorageTest, AllocateBatchAvoidsDirectIoPaddingForPosixReads) {
     for (const auto& handle : allocate_result.value()->handles) {
         EXPECT_EQ(handle.size(), 4 * 1024);
     }
+}
+
+TEST_F(FileStorageTest, StagingAllocWaitsForReleaseInsteadOfFailing) {
+    auto file_storage_config = FileStorageConfig::FromEnvironment();
+    file_storage_config.storage_filepath = data_path;
+    // The arena fits one 2 MiB batch, not two.
+    file_storage_config.local_buffer_size = 3 * 1024 * 1024;
+    file_storage_config.client_buffer_alloc_wait_ms = 5000;
+    // Keep the lease GC out of the way: this test exercises ReleaseBuffer.
+    file_storage_config.client_buffer_gc_ttl_ms = 60 * 1000;
+    FileStorage fileStorage(file_storage_config, nullptr, "localhost:9003");
+
+    auto holder =
+        FileStorageAllocateBatch(fileStorage, {"holder"}, {2 * 1024 * 1024});
+    ASSERT_TRUE(holder);
+    const uint64_t holder_id = holder.value()->batch_id;
+    RegisterHolderBatch(fileStorage, std::move(holder.value()));
+
+    StagingWaitLogSink wait_log;
+    AllocOutcome waiter_result{ErrorCode::INTERNAL_ERROR, 0};
+    std::thread waiter([&] {
+        waiter_result = TryAllocate(fileStorage, {"waiter"}, {2 * 1024 * 1024});
+    });
+    const bool waiting = WaitForStagingWaiter(fileStorage, wait_log);
+    const bool released = fileStorage.ReleaseBuffer(holder_id);
+    waiter.join();
+
+    ASSERT_TRUE(waiting);
+    ASSERT_TRUE(released) << "the holder batch must be releasable";
+
+    ASSERT_EQ(waiter_result.error, ErrorCode::OK)
+        << "waiting reader should succeed once the holder releases";
+    EXPECT_EQ(waiter_result.total_size, 2 * 1024 * 1024);
+}
+
+TEST_F(FileStorageTest, StagingAllocWaitDoesNotConsumeBatchLease) {
+    auto file_storage_config = FileStorageConfig::FromEnvironment();
+    file_storage_config.storage_filepath = data_path;
+    file_storage_config.local_buffer_size = 3 * 1024 * 1024;
+    file_storage_config.client_buffer_alloc_wait_ms = 3000;
+    file_storage_config.client_buffer_gc_ttl_ms = 1000;
+    FileStorage fileStorage(file_storage_config, nullptr, "localhost:9003");
+
+    std::vector<std::string> keys;
+    std::vector<int64_t> sizes;
+    std::unordered_map<std::string, std::string> batch_data;
+    ASSERT_TRUE(FileStorageBatchOffload(fileStorage, keys, sizes, batch_data));
+    ASSERT_FALSE(keys.empty());
+
+    // Leave less than one generated object free in the arena, forcing the real
+    // BatchGetOnce load to wait before it registers the returned lease.
+    auto holder = FileStorageAllocateBatch(fileStorage, {"holder"},
+                                           {3 * 1024 * 1024 - 1024});
+    ASSERT_TRUE(holder);
+    const uint64_t holder_id = holder.value()->batch_id;
+    RegisterHolderBatch(fileStorage, std::move(holder.value()));
+
+    StagingWaitLogSink wait_log;
+    tl::expected<FileStorage::BatchGetResult, ErrorCode> waiter_result =
+        tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+    std::chrono::steady_clock::time_point batch_returned_at;
+    std::thread waiter([&] {
+        waiter_result = FileStorageBatchGetOnce(fileStorage, keys, sizes);
+        batch_returned_at = std::chrono::steady_clock::now();
+    });
+    const bool waiting = WaitForStagingWaiter(fileStorage, wait_log);
+    const auto release_started_at = std::chrono::steady_clock::now();
+    const bool released = fileStorage.ReleaseBuffer(holder_id);
+    waiter.join();
+
+    ASSERT_TRUE(waiting);
+    ASSERT_TRUE(released);
+    ASSERT_TRUE(waiter_result);
+    const auto lease_timeout =
+        ClientBufferLeaseTimeout(fileStorage, waiter_result->batch_id);
+    const auto lease_start =
+        lease_timeout -
+        std::chrono::milliseconds(file_storage_config.client_buffer_gc_ttl_ms);
+    EXPECT_GE(lease_start, release_started_at)
+        << "the lease must begin only after arena space is released";
+    EXPECT_LE(lease_start, batch_returned_at)
+        << "the lease must already begin before the consumer receives the "
+           "batch";
+    EXPECT_EQ(waiter_result->grant_time, lease_start)
+        << "BatchGet must report the timestamp used to set lease_timeout";
+    EXPECT_TRUE(fileStorage.ReleaseBuffer(waiter_result->batch_id));
+}
+
+TEST_F(FileStorageTest, StagingAllocWaitExpiresToBufferOverflow) {
+    auto file_storage_config = FileStorageConfig::FromEnvironment();
+    file_storage_config.storage_filepath = data_path;
+    file_storage_config.local_buffer_size = 3 * 1024 * 1024;
+    file_storage_config.client_buffer_alloc_wait_ms = 400;
+    file_storage_config.client_buffer_gc_ttl_ms = 60 * 1000;
+    FileStorage fileStorage(file_storage_config, nullptr, "localhost:9003");
+
+    auto holder =
+        FileStorageAllocateBatch(fileStorage, {"holder"}, {2 * 1024 * 1024});
+    ASSERT_TRUE(holder);
+    RegisterHolderBatch(fileStorage, std::move(holder.value()));
+
+    auto start = std::chrono::steady_clock::now();
+    auto waiter_result =
+        TryAllocate(fileStorage, {"waiter"}, {2 * 1024 * 1024});
+    auto elapsed = std::chrono::steady_clock::now() - start;
+
+    EXPECT_EQ(waiter_result.error, ErrorCode::BUFFER_OVERFLOW);
+    EXPECT_GE(elapsed, std::chrono::milliseconds(350))
+        << "the bounded wait must run its budget before failing";
+    EXPECT_LT(elapsed, std::chrono::milliseconds(3000))
+        << "the wait must stay bounded";
+}
+
+TEST_F(FileStorageTest, StagingAllocRejectsOversizedBatchBeforeWaiting) {
+    auto file_storage_config = FileStorageConfig::FromEnvironment();
+    file_storage_config.storage_filepath = data_path;
+    file_storage_config.local_buffer_size = 3 * 1024 * 1024;
+    // A budget long enough that a batch that waited it out would be obvious.
+    file_storage_config.client_buffer_alloc_wait_ms = 5000;
+    file_storage_config.client_buffer_gc_ttl_ms = 60 * 1000;
+    FileStorage fileStorage(file_storage_config, nullptr, "localhost:9003");
+
+    auto start = std::chrono::steady_clock::now();
+    // Whole-batch footprint is 4 MiB (2 MiB + 2 MiB) against a 3 MiB arena, so
+    // it can never fit. Admit the batch as a unit: reject before any bounded
+    // wait instead of holding the first slice, parking for the full budget, and
+    // only then failing.
+    auto waiter_result = TryAllocate(fileStorage, {"a", "b"},
+                                     {2 * 1024 * 1024, 2 * 1024 * 1024});
+    auto elapsed = std::chrono::steady_clock::now() - start;
+
+    EXPECT_EQ(waiter_result.error, ErrorCode::BUFFER_OVERFLOW);
+    EXPECT_LT(elapsed, std::chrono::milliseconds(500))
+        << "an oversized batch must be rejected without waiting out the budget";
+}
+
+TEST_F(FileStorageTest, StagingAllocRollsBackPartialBeforeWaiting) {
+    auto file_storage_config = FileStorageConfig::FromEnvironment();
+    file_storage_config.storage_filepath = data_path;
+    file_storage_config.local_buffer_size = 3 * 1024 * 1024;
+    file_storage_config.client_buffer_alloc_wait_ms = 2500;
+    file_storage_config.client_buffer_gc_ttl_ms = 60 * 1000;
+    FileStorage fileStorage(file_storage_config, nullptr, "localhost:9003");
+
+    // A registered 1 MiB holder leaves 2 MiB free, less than the waiter's 3 MiB
+    // whole batch, so the waiter must roll back and wait rather than sit on a
+    // partial slice that another reader needs.
+    auto holder =
+        FileStorageAllocateBatch(fileStorage, {"holder"}, {1 * 1024 * 1024});
+    ASSERT_TRUE(holder);
+    const uint64_t holder_id = holder.value()->batch_id;
+    RegisterHolderBatch(fileStorage, std::move(holder.value()));
+
+    AllocOutcome waiter_result{ErrorCode::INTERNAL_ERROR, 0};
+    std::thread waiter([&] {
+        waiter_result =
+            TryAllocate(fileStorage, {"w0", "w1"},
+                        {static_cast<int64_t>(3 * 1024 * 1024 / 2),
+                         static_cast<int64_t>(3 * 1024 * 1024 / 2)});
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+
+    // While the waiter is parked it must hold no arena memory at all: the full
+    // 2 MiB still nominally free has to be allocatable right now. A waiter that
+    // kept its first slice would have consumed this space.
+    auto probe =
+        FileStorageAllocateBatch(fileStorage, {"probe"}, {2 * 1024 * 1024});
+    ASSERT_TRUE(probe) << "a waiting reader must not hold partial arena slices";
+    probe.value().reset();
+
+    ASSERT_TRUE(fileStorage.ReleaseBuffer(holder_id));
+    waiter.join();
+
+    ASSERT_EQ(waiter_result.error, ErrorCode::OK)
+        << "the waiter should succeed once the whole batch fits";
+    EXPECT_EQ(waiter_result.total_size, 3 * 1024 * 1024);
+}
+
+TEST_F(FileStorageTest, StagingAllocRaReleaseWakesWaiter) {
+    auto file_storage_config = FileStorageConfig::FromEnvironment();
+    file_storage_config.storage_filepath = data_path;
+    file_storage_config.local_buffer_size = 3 * 1024 * 1024;
+    file_storage_config.client_buffer_alloc_wait_ms = 3000;
+    file_storage_config.client_buffer_gc_ttl_ms = 60 * 1000;
+    FileStorage fileStorage(file_storage_config, nullptr, "localhost:9003");
+
+    // Held only by its RAII handles: no ReleaseBuffer, so the only way the
+    // space returns is the handle destructor signalling the release.
+    auto raii_holder =
+        FileStorageAllocateBatch(fileStorage, {"raii"}, {2 * 1024 * 1024});
+    ASSERT_TRUE(raii_holder);
+    ASSERT_EQ(ClientBufferBatchCount(fileStorage), 0u)
+        << "the holder must not be registered in the lease table";
+
+    AllocOutcome waiter_result{ErrorCode::INTERNAL_ERROR, 0};
+    std::thread waiter([&] {
+        waiter_result = TryAllocate(fileStorage, {"waiter"}, {2 * 1024 * 1024});
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    auto start = std::chrono::steady_clock::now();
+    raii_holder.value().reset();  // RAII release: no ReleaseBuffer call.
+    waiter.join();
+    auto wake = std::chrono::steady_clock::now() - start;
+
+    ASSERT_EQ(waiter_result.error, ErrorCode::OK);
+    EXPECT_LT(wake, std::chrono::milliseconds(1000))
+        << "an RAII release must wake the waiter promptly, not after the "
+           "budget";
+    EXPECT_EQ(waiter_result.total_size, 2 * 1024 * 1024);
+}
+
+TEST_F(FileStorageTest, StagingAllocReleaseInWaitGapIsNotLost) {
+    auto file_storage_config = FileStorageConfig::FromEnvironment();
+    file_storage_config.storage_filepath = data_path;
+    file_storage_config.local_buffer_size = 3 * 1024 * 1024;
+    file_storage_config.client_buffer_alloc_wait_ms = 3000;
+    file_storage_config.client_buffer_gc_ttl_ms = 60 * 1000;
+    FileStorage fileStorage(file_storage_config, nullptr, "localhost:9003");
+
+    auto holder =
+        FileStorageAllocateBatch(fileStorage, {"holder"}, {2 * 1024 * 1024});
+    ASSERT_TRUE(holder);
+    const uint64_t holder_id = holder.value()->batch_id;
+    RegisterHolderBatch(fileStorage, std::move(holder.value()));
+
+    AllocOutcome waiter_result{ErrorCode::INTERNAL_ERROR, 0};
+    std::thread waiter([&] {
+        waiter_result = TryAllocate(fileStorage, {"waiter"}, {2 * 1024 * 1024});
+    });
+    // Release with no delay so the release races the reader's
+    // failed-allocation-to-sleep transition. Whichever side of the sleep it
+    // lands on, the reader must make prompt progress: a release that lands in
+    // that gap is seen by the generation predicate, not slept through until
+    // the full budget.
+    auto start = std::chrono::steady_clock::now();
+    bool released = fileStorage.ReleaseBuffer(holder_id);
+    waiter.join();
+    auto elapsed = std::chrono::steady_clock::now() - start;
+
+    ASSERT_TRUE(released);
+    ASSERT_EQ(waiter_result.error, ErrorCode::OK);
+    EXPECT_LT(elapsed, std::chrono::milliseconds(800))
+        << "a release in the wait gap must not be lost until the budget";
+    EXPECT_EQ(waiter_result.total_size, 2 * 1024 * 1024);
+}
+
+TEST_F(FileStorageTest, StagingAllocPrecheckDoesNotNotifyWaiters) {
+    auto file_storage_config = FileStorageConfig::FromEnvironment();
+    file_storage_config.storage_filepath = data_path;
+    file_storage_config.local_buffer_size = 4 * 1024 * 1024;
+    file_storage_config.client_buffer_alloc_wait_ms = 3000;
+    file_storage_config.client_buffer_gc_ttl_ms = 60 * 1000;
+    FileStorage fileStorage(file_storage_config, nullptr, "localhost:9003");
+
+    auto holder =
+        FileStorageAllocateBatch(fileStorage, {"holder"}, {1 * 1024 * 1024});
+    ASSERT_TRUE(holder);
+    const uint64_t holder_id = holder.value()->batch_id;
+    RegisterHolderBatch(fileStorage, std::move(holder.value()));
+
+    auto signal = ReleaseSignal(fileStorage);
+    ASSERT_TRUE(signal);
+    const uint64_t before = signal->Snapshot();
+    StagingWaitLogSink wait_log;
+    AllocOutcome waiter_result{ErrorCode::INTERNAL_ERROR, 0};
+    std::thread waiter([&] {
+        waiter_result = TryAllocate(fileStorage, {"w0", "w1"},
+                                    {2 * 1024 * 1024, 2 * 1024 * 1024});
+    });
+    ASSERT_TRUE(WaitForStagingWaiter(fileStorage, wait_log));
+    EXPECT_EQ(signal->Snapshot(), before)
+        << "a waiter parked on insufficient total free space must not notify "
+           "other waiters by rolling back a partial batch";
+
+    ASSERT_TRUE(fileStorage.ReleaseBuffer(holder_id));
+    waiter.join();
+
+    ASSERT_EQ(waiter_result.error, ErrorCode::OK);
+    EXPECT_EQ(waiter_result.total_size, 4 * 1024 * 1024);
+}
+
+TEST_F(FileStorageTest, StagingAllocDeadlineRetriesInlineGC) {
+    auto file_storage_config = FileStorageConfig::FromEnvironment();
+    file_storage_config.storage_filepath = data_path;
+    file_storage_config.local_buffer_size = 3 * 1024 * 1024;
+    file_storage_config.client_buffer_alloc_wait_ms = 400;
+    file_storage_config.client_buffer_gc_ttl_ms = 60 * 1000;
+    FileStorage fileStorage(file_storage_config, nullptr, "localhost:9003");
+
+    auto holder =
+        FileStorageAllocateBatch(fileStorage, {"holder"}, {2 * 1024 * 1024});
+    ASSERT_TRUE(holder);
+    const uint64_t holder_id = holder.value()->batch_id;
+    RegisterHolderBatch(fileStorage, std::move(holder.value()));
+
+    StagingWaitLogSink wait_log;
+    AllocOutcome waiter_result{ErrorCode::INTERNAL_ERROR, 0};
+    std::thread waiter([&] {
+        waiter_result = TryAllocate(fileStorage, {"waiter"}, {2 * 1024 * 1024});
+    });
+    const bool waiting = WaitForStagingWaiter(fileStorage, wait_log);
+    ASSERT_TRUE(waiting);
+    // Expire the holder only while the waiter is parked. The initial attempts
+    // saw a live lease; only the deadline retry can run inline GC again.
+    SetClientBufferLeaseTimeout(
+        fileStorage, holder_id,
+        std::chrono::steady_clock::now() - std::chrono::milliseconds(1));
+    waiter.join();
+
+    EXPECT_EQ(waiter_result.error, ErrorCode::OK)
+        << "the deadline retry must run inline GC again and reap the lease";
+    EXPECT_EQ(waiter_result.total_size, 2 * 1024 * 1024);
+    EXPECT_EQ(ClientBufferBatch(fileStorage, holder_id), nullptr);
+}
+
+TEST_F(FileStorageTest, StagingAllocCoalescesBatchReleaseNotification) {
+    auto file_storage_config = FileStorageConfig::FromEnvironment();
+    file_storage_config.storage_filepath = data_path;
+    file_storage_config.local_buffer_size = 4 * 1024 * 1024;
+    file_storage_config.client_buffer_alloc_wait_ms = 3000;
+    file_storage_config.client_buffer_gc_ttl_ms = 60 * 1000;
+    FileStorage fileStorage(file_storage_config, nullptr, "localhost:9003");
+    auto signal = ReleaseSignal(fileStorage);
+    ASSERT_TRUE(signal);
+
+    const std::vector<std::string> keys = {"k0", "k1", "k2", "k3"};
+    const std::vector<int64_t> sizes = {1024 * 1024, 1024 * 1024, 1024 * 1024,
+                                        1024 * 1024};
+    const uint64_t start = signal->Snapshot();
+    auto batch = FileStorageAllocateBatch(fileStorage, keys, sizes);
+    ASSERT_TRUE(batch);
+    EXPECT_EQ(signal->Snapshot(), start);
+    const uint64_t batch_id = batch.value()->batch_id;
+    RegisterHolderBatch(fileStorage, std::move(batch.value()));
+    ASSERT_TRUE(fileStorage.ReleaseBuffer(batch_id));
+    EXPECT_EQ(signal->Snapshot(), start + 1)
+        << "releasing one four-slice batch must notify exactly once";
+
+    auto direct = FileStorageAllocateBatch(fileStorage, keys, sizes);
+    ASSERT_TRUE(direct);
+    const uint64_t before_direct = signal->Snapshot();
+    direct.value().reset();
+    EXPECT_EQ(signal->Snapshot(), before_direct + 1)
+        << "destroying one four-slice batch must notify exactly once";
+}
+
+TEST_F(FileStorageTest, StagingAllocTwoMultiSliceReadersDoNotDeadlock) {
+    auto file_storage_config = FileStorageConfig::FromEnvironment();
+    file_storage_config.storage_filepath = data_path;
+    // Each reader wants a 6 MiB batch (two 3 MiB slices) in an 8 MiB arena, so
+    // neither fits alongside the other and they must take turns.
+    file_storage_config.local_buffer_size = 8 * 1024 * 1024;
+    file_storage_config.client_buffer_alloc_wait_ms = 3000;
+    file_storage_config.client_buffer_gc_ttl_ms = 60 * 1000;
+    FileStorage fileStorage(file_storage_config, nullptr, "localhost:9003");
+
+    const std::vector<int64_t> two_slices = {3 * 1024 * 1024, 3 * 1024 * 1024};
+    AllocOutcome a{ErrorCode::INTERNAL_ERROR, 0};
+    AllocOutcome b{ErrorCode::INTERNAL_ERROR, 0};
+    auto start = std::chrono::steady_clock::now();
+    std::thread ra(
+        [&] { a = TryAllocate(fileStorage, {"a0", "a1"}, two_slices); });
+    std::thread rb(
+        [&] { b = TryAllocate(fileStorage, {"b0", "b1"}, two_slices); });
+    ra.join();
+    rb.join();
+    auto elapsed = std::chrono::steady_clock::now() - start;
+
+    // Before batch-level admission, each reader could park holding its first
+    // slice and leave too little for the other's second slice, so both waited
+    // out the budget. Whole-batch admission makes them take turns instead.
+    EXPECT_EQ(a.error, ErrorCode::OK) << "reader A must not time out";
+    EXPECT_EQ(b.error, ErrorCode::OK) << "reader B must not time out";
+    EXPECT_LT(elapsed, std::chrono::milliseconds(3000))
+        << "two multi-slice readers must complete by taking turns, not both "
+           "wait out the budget";
+    EXPECT_EQ(a.total_size, 6 * 1024 * 1024);
+    EXPECT_EQ(b.total_size, 6 * 1024 * 1024);
 }
 
 TEST_F(FileStorageTest, GroupOffloadingKeysByBucket_bucket_keys_limit) {
@@ -5026,6 +5521,7 @@ TEST_F(FileStorageTest, BatchGetSingleflight_LastReleaseFreesSharedStaging) {
     config.storage_filepath = data_path;
     config.local_buffer_size = kBufferSize;
     config.total_keys_limit = 1000;
+    config.client_buffer_alloc_wait_ms = 0;
     config.use_uring = false;
     FileStorage storage(config, nullptr, "localhost:9003");
     ASSERT_TRUE(FileStorageBatchOffload(storage, keys, sizes, batch_data));
@@ -5075,6 +5571,7 @@ TEST_F(FileStorageTest, BatchGetSingleflight_AliasLeasesAreIndependent) {
     file_storage_config.storage_filepath = data_path;
     file_storage_config.local_buffer_size = kBufferSize;
     file_storage_config.total_keys_limit = 1000;
+    file_storage_config.client_buffer_alloc_wait_ms = 0;
     FileStorage fileStorage(file_storage_config, nullptr, "localhost:9003");
     ASSERT_TRUE(FileStorageBatchOffload(fileStorage, keys, sizes, batch_data));
     ASSERT_FALSE(keys.empty());
@@ -5119,6 +5616,8 @@ TEST_F(FileStorageTest,
     config.storage_filepath = data_path;
     config.local_buffer_size = kBufferSize;
     config.total_keys_limit = 1000;
+    config.client_buffer_gc_ttl_ms = 2000;
+    config.client_buffer_alloc_wait_ms = 0;
     config.use_uring = false;
     FileStorage storage(config, nullptr, "localhost:9003");
     ASSERT_TRUE(FileStorageBatchOffload(storage, keys, sizes, batch_data));
