@@ -78,6 +78,8 @@ dev = [
     "pyright==1.1.411",
     "pytest",
     "ruff==0.6.9",
+    "tree-sitter==0.23.2",
+    "tree-sitter-cpp==0.23.4",
     "tomli; python_version < '3.11'",
     "twine",
 ]
