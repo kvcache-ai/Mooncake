@@ -103,6 +103,7 @@ DeviceCollectiveRuntime::create(DeviceTransferService& transfer_service,
             static_cast<const uint64_t*>(runtime->view_epoch_signals_.addr()),
         .invocation_state = runtime->invocation_state_.get(),
         .control_mailbox = runtime->control_mailbox_.device(),
+        .self_rank = self_rank,
     };
     PG_TRY(runtime->dispatcher_, DeviceCollectiveDispatcher::create(
                                      transfer_service, workspace, device_index,
@@ -157,6 +158,12 @@ PGResult<void> DeviceCollectiveRuntime::applyGroupView(const GroupView& view) {
     installed_view_epoch_ = view.epoch;
     installed_local_only_ = false;
     return {};
+}
+
+PGResult<void> DeviceCollectiveRuntime::invalidateGroupView() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (shutdown_requested_ || shutdown_complete_) return {};
+    return installGroupView(ResolvedGroupView{});
 }
 
 PGResult<void> DeviceCollectiveRuntime::enableRecovery(

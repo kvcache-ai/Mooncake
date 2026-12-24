@@ -168,6 +168,7 @@ enum class DeviceCollectiveAlgorithm : uint8_t {
     TwoShot = 4,
     Pairwise = 5,
     Star = 6,
+    RecursiveDoubling = 7,
 };
 
 // Runtime, protocol and algorithm endpoints owned by one communicator.
@@ -304,6 +305,7 @@ enum class GroupStatus : uint8_t {
     Bootstrapping = 0,
     BootstrapSyncing = 1,
     Ready = 2,
+    Failed = 3,  // terminal: view installation failed; destroy the group
 };
 
 // Coordinator-provided algorithm policy in priority order for each operation.
@@ -330,6 +332,9 @@ struct GroupView {
     int32_t max_group_size = 0;          // fixed in-group slot capacity
     std::vector<GlobalRank> rank_order;  // InGroupRank -> GlobalRank
     std::vector<GroupMember> members;    // indexed by GlobalRank
+
+    // Additive wire field: older peers ignore this reason.
+    struct_pack::compatible<std::string, 20261224> failure_reason;
 
     bool operator==(const GroupView&) const = default;
 };

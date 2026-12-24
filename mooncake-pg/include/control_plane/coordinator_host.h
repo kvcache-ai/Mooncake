@@ -146,7 +146,7 @@ class CoordinatorHost {
                               SyncAfterFailureRequest req);
 
     void postViewUpdateAck(GroupId group_id, GlobalRank rank, uint64_t epoch,
-                           bool applied);
+                           bool applied, std::string error_msg);
 
     void postTransferEndpointUpdateAck(TransferEndpointUpdateAck ack);
 

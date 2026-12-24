@@ -19,6 +19,7 @@ class AgentStateMachine {
 
     AgentApplyResult registerGroup(const GroupView& group);
     void unregisterGroup(GroupId group_id);
+    void commitGroupView(const GroupView& view);
 
     AgentApplyResult handlePeerJoined(const PeerJoinedPush& push);
     AgentApplyResult handleRankStateUpdate(const RankStatePush& push);

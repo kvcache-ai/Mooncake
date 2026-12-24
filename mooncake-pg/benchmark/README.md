@@ -43,6 +43,18 @@ smallest matching bound takes priority. Omit `@size` to cover all remaining
 sizes for an operation. Unspecified sizes above the largest explicit bound and
 other operations retain the automatic policy.
 
+Recursive doubling is an opt-in, AllGather-only algorithm. Use
+`allgather:recursive_doubling` to select it for all sizes. The bare
+`recursive_doubling` name is rejected. To limit it to small messages, use
+`allgather:recursive_doubling@<size>`. The inclusive bound counts the bytes
+contributed by one rank, and sizes above the bound retain the default Ring
+policy. Recursive doubling uses one CTA below 16 KiB per rank. For larger
+messages, it partitions each rank's contribution across channels based on
+message size and the shared workspace available to the active group. All
+participating ranks must advertise the same recursive-doubling endpoint
+version. The multi-channel layout uses endpoint version 2. Choose a bound from
+measurements on your workload.
+
 `MOONCAKE_PG_COLLECTIVE_ALGORITHM` applies only to groups that select the new
 GPU backend; legacy GPU groups log a warning and ignore it, and CPU groups are
 unaffected. Every active rank must support each algorithm in the effective

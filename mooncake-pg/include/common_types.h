@@ -8,6 +8,12 @@
 #include <cstddef>
 #include <cstdint>
 
+#if defined(__CUDACC__)
+#define MOONCAKE_PG_HOST_DEVICE __host__ __device__
+#else
+#define MOONCAKE_PG_HOST_DEVICE
+#endif
+
 namespace mooncake {
 
 // There are two rank namespaces that are easy to confuse:

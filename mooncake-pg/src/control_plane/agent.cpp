@@ -70,13 +70,16 @@ AgentApplyResult AgentStateMachine::registerGroup(const GroupView& group) {
     auto it = groups_.find(group.group_id);
     const auto need_segment_refresh = appendPeerSegmentRefreshEffects(
         it == groups_.end() ? nullptr : &it->second, group, effects);
-    groups_.insert_or_assign(group.group_id, group);
     appendApplyGroupStateEffect(group, effects);
     // As in applyGroupView, after the communicator has the view's rank order.
     for (auto gr : need_segment_refresh) {
         effects.push_back(NotifyLinkRefreshed{gr});
     }
     return effects;
+}
+
+void AgentStateMachine::commitGroupView(const GroupView& view) {
+    groups_.insert_or_assign(view.group_id, view);
 }
 
 void AgentStateMachine::unregisterGroup(GroupId group_id) {
@@ -275,7 +278,7 @@ PGResult<AgentApplyResult> AgentStateMachine::applyGroupView(
         effects.push_back(NotifyGroupReady{group_id});
     }
 
-    it->second = view;
+    // The host commits the view only after the communicator effect succeeds.
 
     // Must come AFTER ApplyGroupStateToCommunicator: refreshSegmentID requires
     // latest meta_->rank_order.
@@ -380,7 +383,6 @@ AgentApplyResult AgentStateMachine::applyRegisterAgentResponse(
     }
 
     for (const auto& view : resp.groups) {
-        groups_[view.group_id] = view;
         appendApplyGroupStateEffect(view, effects);
     }
 

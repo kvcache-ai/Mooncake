@@ -307,6 +307,7 @@ struct CollectiveRuntimeBindings {
     const uint64_t* view_epoch_signals = nullptr;
     InvocationState* invocation_state = nullptr;
     ControlMailbox* control_mailbox = nullptr;
+    InGroupRank self_rank = kInvalidInGroupRank;
 };
 
 }  // namespace mooncake

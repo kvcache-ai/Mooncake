@@ -53,10 +53,9 @@ class CoordinatorStateMachine {
     virtual CoordinatorApplyResult<void> handleSyncAfterFailure(
         uint64_t sync_id, const SyncAfterFailureRequest& req) = 0;
 
-    virtual CoordinatorApplyResult<void> handleViewUpdateAck(GroupId group_id,
-                                                             GlobalRank rank,
-                                                             uint64_t epoch,
-                                                             bool applied) = 0;
+    virtual CoordinatorApplyResult<void> handleViewUpdateAck(
+        GroupId group_id, GlobalRank rank, uint64_t epoch, bool applied,
+        std::string error_msg = {}) = 0;
 
     virtual CoordinatorApplyResult<void> handleTransferEndpointUpdateAck(
         const TransferEndpointUpdateAck& ack) = 0;
@@ -111,10 +110,9 @@ class CentralizedCoordinatorStateMachine : public CoordinatorStateMachine {
     CoordinatorApplyResult<void> handleSyncAfterFailure(
         uint64_t sync_id, const SyncAfterFailureRequest& req) override;
 
-    CoordinatorApplyResult<void> handleViewUpdateAck(GroupId group_id,
-                                                     GlobalRank rank,
-                                                     uint64_t epoch,
-                                                     bool applied) override;
+    CoordinatorApplyResult<void> handleViewUpdateAck(
+        GroupId group_id, GlobalRank rank, uint64_t epoch, bool applied,
+        std::string error_msg = {}) override;
 
     CoordinatorApplyResult<void> handleTransferEndpointUpdateAck(
         const TransferEndpointUpdateAck& ack) override;
@@ -352,6 +350,8 @@ class CentralizedCoordinatorStateMachine : public CoordinatorStateMachine {
                                      std::vector<CoordinatorEffect>& effects);
 
     // Helpers for barrier (proposal, bootstrap, ...) lifecycle.
+    void failGroupView(GroupId group_id, const std::string& reason,
+                       std::vector<CoordinatorEffect>& effects);
     void commitBarrier(PendingViewUpdateBarrier barrier,
                        std::vector<CoordinatorEffect>& effects);
 

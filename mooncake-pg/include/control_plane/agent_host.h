@@ -217,14 +217,16 @@ class AgentHost : public AgentInterface {
     bool agent_registration_done_ = false;
     std::vector<std::shared_ptr<std::promise<void>>>
         agent_registration_promises_;
+    std::unordered_map<GroupId, PGError> group_view_errors_;
 
     // Throttling state for registerAgent error logs
     std::chrono::steady_clock::time_point last_agent_register_error_log_time_;
 
     // group_ready_promises_ is fulfilled when registerGroup returns and
     // the GroupView is applied.
-    std::unordered_map<GroupId,
-                       std::vector<std::shared_ptr<std::promise<GroupView>>>>
+    std::unordered_map<
+        GroupId,
+        std::vector<std::shared_ptr<std::promise<PGResult<GroupView>>>>>
         group_ready_promises_;
 
     // rank_active_promises_[group_id][rank] is fulfilled when a ViewUpdate
@@ -232,8 +234,8 @@ class AgentHost : public AgentInterface {
     // ranks to block in MooncakeCommunicator::joinGroup() until activation.
     std::unordered_map<
         GroupId,
-        std::unordered_map<GlobalRank,
-                           std::vector<std::shared_ptr<std::promise<void>>>>>
+        std::unordered_map<GlobalRank, std::vector<std::shared_ptr<
+                                           std::promise<PGResult<void>>>>>>
         rank_active_promises_;
 
     // Communicator registry: for view application and link reset.
@@ -257,7 +259,8 @@ class AgentHost : public AgentInterface {
         GroupId group_id, const std::vector<InGroupRank>& ranks,
         bool is_activation);
 
-    void runEffects(const AgentApplyResult& effects);
+    PGResult<void> runEffects(const AgentApplyResult& effects);
+    void failGroupWaiters(GroupId group_id, const PGError& error);
     template <typename F>
     void forEachCommunicator(F&& func) {
         for (auto& [group_id, communicator] : communicators_) {

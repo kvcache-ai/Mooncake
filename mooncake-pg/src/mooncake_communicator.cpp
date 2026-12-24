@@ -879,6 +879,8 @@ int MooncakeCommunicator::getSize() const {
 }
 
 PGResult<void> MooncakeCommunicator::checkOpState(OpType op) const {
+    PG_VALIDATE_STATE(!group_view_failed_.load(std::memory_order_acquire),
+                      "group view installation failed");
     PG_VALIDATE_STATE(!shutdown_requested_, "communicator is shutting down");
     PG_ASSERT(meta_, "initialized communicator has no group metadata");
     const auto mode = meta_->extensionMode.load(std::memory_order_acquire);
@@ -1812,6 +1814,8 @@ int MooncakeCommunicator::getNumSyncedRanks() const {
 
 PGResult<void> MooncakeCommunicator::checkValidGroup(
     const char* operation) const {
+    PG_VALIDATE_STATE(!group_view_failed_.load(std::memory_order_acquire),
+                      "group view installation failed");
     PG_VALIDATE_STATE(!shutdown_requested_, "communicator is shutting down");
     if (!isValidGroup()) {
         return makePGError(
@@ -1929,16 +1933,27 @@ PGResult<SyncAfterFailureResponse> MooncakeCommunicator::syncAfterFailure() {
     return response;
 }
 
-void MooncakeCommunicator::applyGroupState(
+PGResult<void> MooncakeCommunicator::failGroupView() {
+    group_view_failed_.store(true, std::memory_order_release);
+#if MOONCAKE_PG_HAS_COLLECTIVE_V2
+    if (device_collective_) PG_TRY(device_collective_->invalidateGroupView());
+#endif
+    return {};
+}
+
+PGResult<void> MooncakeCommunicator::applyGroupState(
     const GroupView& view, const std::vector<RankState>& rank_states,
     const std::vector<uint64_t>& rank_epochs,
     const std::vector<bool>& activatable) {
-    if (!meta_) return;
+    if (!meta_) return {};
+    if (view.status == GroupStatus::Failed) return failGroupView();
+    PG_VALIDATE_STATE(!group_view_failed_.load(std::memory_order_acquire),
+                      "group view installation failed");
 
     // Ignore stale views that arrive out of order
     auto current_epoch = meta_->epoch.load(std::memory_order_acquire);
     if (view.epoch < current_epoch) {
-        return;
+        return {};
     }
 
     // Retire the mapping of a peer that exports new buffers before activeRanks
@@ -2000,6 +2015,22 @@ void MooncakeCommunicator::applyGroupState(
     PG_ASSERT(
         static_cast<int32_t>(view.rank_order.size()) <= meta_->maxGroupSize,
         "Bad group view");
+
+#if MOONCAKE_PG_HAS_COLLECTIVE_V2
+    // Runtime failures are not assertions. Validate/install the new GPU plan
+    // before changing the effective host membership or publishing its epoch.
+    if (effective_gpu_collective_backend == GpuCollectiveBackend::New) {
+        switch (next_mode) {
+            case CollectiveExtensionState::Isolated:
+            case CollectiveExtensionState::Quiescing:
+                PG_TRY(device_collective_->useLocalOnly(view));
+                break;
+            case CollectiveExtensionState::Normal:
+                PG_TRY(device_collective_->applyGroupView(view));
+                break;
+        }
+    }
+#endif
 
     // Preserve stable in-group rank slots: activeSize is the upper bound of the
     // active rank space, not the number of set bits. For example, an active
@@ -2123,20 +2154,6 @@ void MooncakeCommunicator::applyGroupState(
     // getSize() reads this from the application thread.
     meta_->activeSize.store(active_size, std::memory_order_release);
 
-#if MOONCAKE_PG_HAS_COLLECTIVE_V2
-    if (effective_gpu_collective_backend == GpuCollectiveBackend::New) {
-        switch (next_mode) {
-            case CollectiveExtensionState::Isolated:
-            case CollectiveExtensionState::Quiescing:
-                PG_ASSERT_OK(device_collective_->useLocalOnly(view));
-                break;
-            case CollectiveExtensionState::Normal:
-                PG_ASSERT_OK(device_collective_->applyGroupView(view));
-                break;
-        }
-    }
-#endif
-
     // Decide who updates a same-device mirror after the runtime's host state
     // includes this view. Recovery uses the resident kernel to avoid
     // synchronizing a CUDA copy while that kernel waits for the host.
@@ -2154,7 +2171,7 @@ void MooncakeCommunicator::applyGroupState(
         }
     }
     if (!mirror_update_in_kernel) {
-        PG_ASSERT_OK(syncActiveRanksMirror());
+        PG_TRY(syncActiveRanksMirror());
     }
 
     gpu_collective_backend_ = effective_gpu_collective_backend;
@@ -2169,6 +2186,7 @@ void MooncakeCommunicator::applyGroupState(
     if (next_mode != mode) {
         meta_->extensionMode.store(next_mode, std::memory_order_release);
     }
+    return {};
 }
 
 void MooncakeCommunicator::applyRankStateUpdate(GlobalRank rank,

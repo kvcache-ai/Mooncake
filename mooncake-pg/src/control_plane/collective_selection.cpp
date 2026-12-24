@@ -19,6 +19,7 @@ const std::unordered_map<std::string_view, DeviceCollectiveAlgorithm>
         {"twoshot", DeviceCollectiveAlgorithm::TwoShot},
         {"pairwise", DeviceCollectiveAlgorithm::Pairwise},
         {"star", DeviceCollectiveAlgorithm::Star},
+        {"recursive_doubling", DeviceCollectiveAlgorithm::RecursiveDoubling},
     };
 
 std::string_view algorithmName(DeviceCollectiveAlgorithm algorithm) {
@@ -44,6 +45,8 @@ bool algorithmSupportsOperation(DeviceCollectiveAlgorithm algorithm,
         case DeviceCollectiveAlgorithm::Tree:
         case DeviceCollectiveAlgorithm::TwoShot:
             return operation == OpType::AllReduce;
+        case DeviceCollectiveAlgorithm::RecursiveDoubling:
+            return operation == OpType::AllGather;
         case DeviceCollectiveAlgorithm::Pairwise:
             return operation == OpType::AllToAll;
         case DeviceCollectiveAlgorithm::Star:
@@ -433,8 +436,35 @@ PGResult<void> validateCollectiveSelection(
                                "GPU collective backend");
         }
     }
-    return validateAlgorithmChoices(view, view.collective_algorithm_choices,
-                                    installed_routes);
+    PG_TRY(validateAlgorithmChoices(view, view.collective_algorithm_choices,
+                                    installed_routes));
+    // An existing group must not install incompatible provider versions when
+    // admitting a rank or replacing an endpoint. Keep this independent of the
+    // selected algorithm's communication schedule and version numbering.
+    for (const auto& choice : view.collective_algorithm_choices) {
+        auto key = algorithmName(choice.algorithm);
+        if (choice.algorithm == DeviceCollectiveAlgorithm::OneShot)
+            key = "one_shot";
+        else if (choice.algorithm == DeviceCollectiveAlgorithm::TwoShot)
+            key = "two_shot";
+        std::optional<uint32_t> version;
+        for (const auto& member : view.members) {
+            if (!member.isActive()) continue;
+            const auto& endpoints =
+                member.endpoint->device_collective.algorithms;
+            const auto endpoint = std::find_if(
+                endpoints.begin(), endpoints.end(),
+                [&](const auto& entry) { return entry.key == key; });
+            if (endpoint == endpoints.end() ||
+                (version && endpoint->version != *version)) {
+                return makePGError(
+                    PGErrorCode::NotSupported,
+                    "incompatible algorithm endpoint: " + std::string(key));
+            }
+            version = endpoint->version;
+        }
+    }
+    return {};
 }
 
 }  // namespace mooncake
