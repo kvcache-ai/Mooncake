@@ -59,8 +59,8 @@ class RealHixlVendor final : public HixlEngine::Vendor {
     }
 
     uint32_t TransferAsync(const std::string& remote, bool write,
-                           const std::vector<HixlOpDesc>& descs,
-                           void*& req) override {
+                           const std::vector<HixlOpDesc>& descs, void*& req,
+                           aclrtEvent* event) override {
         std::vector<hixl::TransferOpDesc> op_descs;
         op_descs.reserve(descs.size());
         for (const auto& desc : descs) {
@@ -71,10 +71,14 @@ class RealHixlVendor final : public HixlEngine::Vendor {
             op_descs.push_back(op);
         }
         hixl::TransferReq handle = nullptr;
-        auto status =
-            hixl_.TransferAsync(hixl::AscendString(remote.c_str()),
-                                write ? hixl::WRITE : hixl::READ, op_descs,
-                                hixl::TransferArgs(), handle);
+        hixl::TransferArgs args{};
+        if (event &&
+            hixl::IsHixlFeatureSupported(hixl::TRANSFER_COMPLETION_EVENT)) {
+            args.completion_event = event;
+        }
+        auto status = hixl_.TransferAsync(hixl::AscendString(remote.c_str()),
+                                          write ? hixl::WRITE : hixl::READ,
+                                          op_descs, args, handle);
         req = handle;
         return status;
     }
@@ -283,9 +287,10 @@ Status HixlEngine::deregisterMem(void* addr) {
 
 Status HixlEngine::transferAsync(const std::string& remote, bool write,
                                  const std::vector<HixlOpDesc>& descs,
-                                 void*& req) {
+                                 void*& req, aclrtEvent* event) {
     std::shared_lock<std::shared_mutex> lock(mutex_);
     req = nullptr;
+    if (event) *event = nullptr;
     if (!vendor_) {
         return Status::InternalError("HIXL engine is not initialized" LOC_MARK);
     }
@@ -296,7 +301,7 @@ Status HixlEngine::transferAsync(const std::string& remote, bool write,
     // AutoConnect builds the session inside HIXL on first use. A failure is
     // reported to the caller and the next submission tries again; HIXL handles
     // its own reconnect/session state, so nothing is cached or forgotten here.
-    auto status = vendor_->TransferAsync(remote, write, descs, req);
+    auto status = vendor_->TransferAsync(remote, write, descs, req, event);
     if (status != kHixlOk) {
         LOG(ERROR) << "TransferAsync failed to " << remote
                    << ", status: " << status

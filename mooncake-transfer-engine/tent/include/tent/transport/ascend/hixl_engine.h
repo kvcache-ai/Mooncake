@@ -90,7 +90,7 @@ class HixlEngine {
 
         virtual uint32_t TransferAsync(const std::string& remote, bool write,
                                        const std::vector<HixlOpDesc>& descs,
-                                       void*& req) = 0;
+                                       void*& req, aclrtEvent* event) = 0;
 
         virtual uint32_t GetTransferStatus(void* req,
                                            HixlXferState& status) = 0;
@@ -125,7 +125,8 @@ class HixlEngine {
     Status deregisterMem(void* addr);
 
     Status transferAsync(const std::string& remote, bool write,
-                         const std::vector<HixlOpDesc>& descs, void*& req);
+                         const std::vector<HixlOpDesc>& descs, void*& req,
+                         aclrtEvent* event = nullptr);
     Status getTransferStatus(void* req, HixlXferState& status);
     // Aborts the peer of a route the caller judged as timed out: HIXL never
     // reports TIMEOUT and has no cancel API, so Disconnect is the only way to

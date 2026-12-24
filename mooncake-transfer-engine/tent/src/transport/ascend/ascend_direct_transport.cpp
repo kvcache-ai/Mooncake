@@ -478,9 +478,10 @@ Status AscendDirectTransport::initEngines() {
                          << "; retrying with a different listen port";
         }
         auto local_copy = std::make_unique<LocalCopyEngine>();
-        auto copy_status = local_copy->initialize(engine->context(), device_id,
-                                                  local_engine_count,
-                                                  options_.transfer_timeout_ms);
+        auto copy_status = local_copy->initialize(
+            engine->context(), device_id, local_engine_count,
+            options_.transfer_timeout_ms,
+            options_.native_stream_wait && IsAscendA5Soc());
         if (!copy_status.ok()) {
             engine->finalize();
             return copy_status;
@@ -1226,7 +1227,7 @@ Status collectAscendWaitEvents(
         if (task.completion_group == HixlTask::kNoCompletionGroup) {
             if (status == TransferStatusEnum::COMPLETED) continue;
             return Status::NotImplemented(
-                "Only local ACL copies support stream waits" LOC_MARK);
+                "Pending transfer has no native ACL completion event" LOC_MARK);
         }
         if (task.completion_group >= sub->completion_groups.size() ||
             sub->completion_groups[task.completion_group].empty()) {
@@ -1329,7 +1330,10 @@ void AscendDirectTransport::startGroup(HixlSubBatch* batch,
     AscendThreadPool* pool = local_engine_idx < transfer_pools_.size()
                                  ? transfer_pools_[local_engine_idx].get()
                                  : nullptr;
-    if (pool == nullptr || !pool->tryEnqueue(issue)) {
+    // Publish native records before submit returns. TransferAsync enqueues
+    // the transfer; we never wait for its completion here.
+    if (options_.native_stream_wait || pool == nullptr ||
+        !pool->tryEnqueue(issue)) {
         issue();
     }
 }
@@ -1446,8 +1450,20 @@ void AscendDirectTransport::issueGroup(HixlSubBatch* batch,
         prev_remote_buf_end = task->remote_buf_end;
     }
     void* req = nullptr;
-    auto status = engines_[local_engine_idx]->transferAsync(remote_hixl, write,
-                                                            op_descs, req);
+    // Only inline submitters modify completion_groups. Allocate before HIXL
+    // accepts the request so that no allocation separates submit and tracking.
+    size_t remote_group = HixlTask::kNoCompletionGroup;
+    aclrtEvent* event = nullptr;
+    if (options_.native_stream_wait) {
+        remote_group = batch->completion_groups.size();
+        event = batch->completion_groups.emplace_back(1, nullptr).data();
+    }
+    auto status = engines_[local_engine_idx]->transferAsync(
+        remote_hixl, write, op_descs, req, event);
+    if (event && !*event) {
+        batch->completion_groups.pop_back();
+        remote_group = HixlTask::kNoCompletionGroup;
+    }
     if (!status.ok() || req == nullptr) {
         releaseInflight();
         // AutoConnect already tore down the failed route inside HIXL.
@@ -1489,6 +1505,9 @@ void AscendDirectTransport::issueGroup(HixlSubBatch* batch,
                     task->start_time_ns = task->accepted_time_ns > 0
                                               ? task->accepted_time_ns
                                               : now;
+                    if (remote_group != HixlTask::kNoCompletionGroup) {
+                        task->completion_group = remote_group;
+                    }
                     task->local_copy = false;
                     task->local_engine_idx = local_engine_idx;
                 }
@@ -1788,7 +1807,7 @@ void AscendDirectTransport::startLocalCopy(HixlSubBatch* batch,
     auto& events = batch->completion_groups.emplace_back();
     auto status = local_copies_[local_engine_idx]->submit(
         write, op_descs, req, failed_handles, events, uniform_kind);
-    // UBDMA submissions do not record ACL events.
+    // Raw HAL UBDMA submissions do not record ACL events.
     if (events.empty()) {
         batch->completion_groups.pop_back();
         completion_group = HixlTask::kNoCompletionGroup;

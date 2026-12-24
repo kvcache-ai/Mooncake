@@ -63,6 +63,8 @@ bool g_context_bound = true;
 // What aclrtPointerGetAttributes() reports for unknown locations; tests change
 // it to exercise the HIXL host/device classification.
 aclrtMemLocationType g_pointer_location_type = ACL_MEM_LOCATION_TYPE_HOST;
+const void* g_device_pointer = nullptr;
+std::atomic<int> g_batch_calls{0};
 int g_stream_creates = 0;
 int g_stream_destroys = 0;
 std::atomic<int> g_memcpy_async_calls{0};
@@ -110,6 +112,8 @@ void ResetAcl() {
     g_context_bound = true;
     g_context = ContextForDevice(0);
     g_pointer_location_type = ACL_MEM_LOCATION_TYPE_HOST;
+    g_device_pointer = nullptr;
+    g_batch_calls = 0;
     g_stream_creates = 0;
     g_stream_destroys = 0;
     g_memcpy_async_calls = 0;
@@ -209,9 +213,10 @@ aclError aclrtSetCurrentContext(aclrtContext context) {
 
 aclError aclrtPointerGetAttributes(const void* ptr,
                                    aclrtPtrAttributes* attributes) {
-    (void)ptr;
     attributes->location.id = 0;
-    attributes->location.type = g_pointer_location_type;
+    attributes->location.type = ptr && ptr == g_device_pointer
+                                    ? ACL_MEM_LOCATION_TYPE_DEVICE
+                                    : g_pointer_location_type;
     return ACL_ERROR_NONE;
 }
 
@@ -247,6 +252,30 @@ aclError aclrtMemcpyAsync(void* dst, size_t destMax, const void* src,
         g_copies[stream].push_back(copy);
     } else {
         copy();
+    }
+    return ACL_ERROR_NONE;
+}
+
+aclError aclrtMemcpyBatchAsync(void** dsts, size_t* limits, void** srcs,
+                               size_t* sizes, size_t count,
+                               aclrtMemcpyBatchAttr* attrs, size_t* indices,
+                               size_t n_attrs, size_t* failed,
+                               aclrtStream stream) {
+    ++g_batch_calls;
+    if (n_attrs != 1 || indices[0] != 0) return 1;
+    const bool h2d = attrs->srcLoc.type == ACL_MEM_LOCATION_TYPE_HOST;
+    if (attrs->dstLoc.type !=
+        (h2d ? ACL_MEM_LOCATION_TYPE_DEVICE : ACL_MEM_LOCATION_TYPE_HOST))
+        return 1;
+    for (size_t i = 0; i < count; ++i) {
+        auto ret = aclrtMemcpyAsync(
+            dsts[i], limits[i], srcs[i], sizes[i],
+            h2d ? ACL_MEMCPY_HOST_TO_DEVICE : ACL_MEMCPY_DEVICE_TO_HOST,
+            stream);
+        if (ret != ACL_ERROR_NONE) {
+            *failed = i;
+            return ret;
+        }
     }
     return ACL_ERROR_NONE;
 }
@@ -372,6 +401,7 @@ struct MockHixlState {
     std::vector<bool> register_host;
     int concurrent_transfer = 0;
     int max_concurrent_transfer = 0;
+    bool export_event = false;
     bool fail_next_transfer = false;
     int fail_register_on = -1;
     int fail_deregister_on = -1;
@@ -442,8 +472,8 @@ class MockHixlVendor final : public HixlEngine::Vendor {
     }
 
     uint32_t TransferAsync(const std::string& remote, bool write,
-                           const std::vector<HixlOpDesc>& descs,
-                           void*& req) override {
+                           const std::vector<HixlOpDesc>& descs, void*& req,
+                           aclrtEvent* event) override {
         (void)write;
         (void)descs;
         int delay_ms = 0;
@@ -468,6 +498,10 @@ class MockHixlVendor final : public HixlEngine::Vendor {
         {
             std::lock_guard<std::mutex> lock(state_->mu);
             state_->concurrent_transfer--;
+            if (event && state_->export_event) {
+                aclrtCreateEventWithFlag(event, ACL_EVENT_SYNC);
+                aclrtRecordEvent(*event, reinterpret_cast<aclrtStream>(0x6000));
+            }
             req = reinterpret_cast<void*>(
                 state_->next_handle.fetch_add(1, std::memory_order_relaxed));
         }
@@ -1007,7 +1041,7 @@ TEST_F(AscendDirectTransportTest,
             .IsInternalError());
     EXPECT_TRUE(wait().IsInternalError());
     events.pop_back();
-    // A pending HIXL or UBDMA task has no ACL completion event.
+    // Pending work without a native event invalidates the entire wait.
     auto& task = sub->task_list.emplace_back();
     EXPECT_TRUE(
         tr.validateSubBatchStreamWait(batch_, consumer).IsNotImplemented());
@@ -1087,6 +1121,71 @@ TEST_F(AscendDirectTransportTest,
     auto consumer = reinterpret_cast<aclrtStream>(0x5000);
     ASSERT_TRUE(transport_->waitSubBatchOnStream(batch_, consumer).ok());
     EXPECT_EQ(g_event_waits.load(), 3);
+    WaitUntilTerminal(*transport_, batch_, 0);
+    WaitUntilTerminal(*transport_, batch_, 1);
+}
+
+TEST_F(AscendDirectTransportTest, BatchCopyEventsCoverBothDirections) {
+    LocalCopyEngine engine;
+    ASSERT_TRUE(engine.initialize(ContextForDevice(0), 0, 1, 10000, true).ok());
+    uint8_t host[8]{}, device[8]{};
+    g_device_pointer = device;
+    g_defer_copies = true;
+    std::vector<HixlOpDesc> ops;
+    for (size_t i = 0; i < 8; ++i) {
+        host[i] = i + 1;
+        ops.push_back({reinterpret_cast<uintptr_t>(host + i),
+                       reinterpret_cast<uintptr_t>(device + i), 1});
+    }
+    auto consumer = reinterpret_cast<aclrtStream>(0x5000);
+    for (bool write : {true, false}) {
+        void* req = nullptr;
+        std::vector<void*> failed;
+        std::vector<aclrtEvent> events;
+        if (!write) std::memset(host, 0, sizeof(host));
+        ASSERT_TRUE(engine.submit(write, ops, req, failed, events, true).ok());
+        ASSERT_EQ(events.size(), 6u);
+        ASSERT_TRUE(
+            enqueueStreamWaitOnEvents(consumer, events.data(), events.size())
+                .ok());
+        auto* dst = write ? device : host;
+        for (size_t i = 0; i < 8; ++i) EXPECT_EQ(dst[i], 0);
+        for (auto& op : g_copies[consumer]) op();
+        for (size_t i = 0; i < 8; ++i) EXPECT_EQ(dst[i], i + 1);
+        for (auto& [stream, queue] : g_copies) {
+            if (stream != consumer)
+                for (auto& op : queue) op();
+        }
+        g_copies.clear();
+        EXPECT_EQ(engine.poll(req), TransferStatusEnum::COMPLETED);
+        engine.release(req);
+        for (auto event : events) aclrtDestroyEvent(event);
+    }
+    EXPECT_EQ(g_batch_calls.load(), 12);
+}
+
+TEST_F(AscendDirectTransportTest, RemoteWaitRequiresNativeRecord) {
+    auto conf = std::make_shared<Config>();
+    conf->set("transports/ascend_direct/native_stream_wait", true);
+    ASSERT_TRUE(InstallAgentTwoEngines(conf).ok());
+    PublishEngineBuffers();
+    g_device_id = 0;
+    char src[16]{};
+    auto consumer = reinterpret_cast<aclrtStream>(0x5000);
+    ASSERT_TRUE(transport_->allocateSubBatch(batch_, 2).ok());
+    state_->export_event = true;
+    ASSERT_TRUE(
+        transport_->submitTransferTasks(batch_, {MakeRemoteWrite(src, 16)})
+            .ok());
+    ASSERT_TRUE(transport_->waitSubBatchOnStream(batch_, consumer).ok());
+    EXPECT_EQ(g_event_waits.load(), 1);
+    state_->export_event = false;
+    ASSERT_TRUE(
+        transport_->submitTransferTasks(batch_, {MakeRemoteWrite(src, 16)})
+            .ok());
+    EXPECT_TRUE(
+        transport_->waitSubBatchOnStream(batch_, consumer).IsNotImplemented());
+    EXPECT_EQ(g_event_waits.load(), 1);
     WaitUntilTerminal(*transport_, batch_, 0);
     WaitUntilTerminal(*transport_, batch_, 1);
 }

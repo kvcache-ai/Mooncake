@@ -56,6 +56,7 @@ constexpr Status RESOURCE_EXHAUSTED = 203900U;
 enum FeatureType : int32_t {
     AUTO_CONNECT = 0,
     CLIENT_SERVER_COMM = 1,
+    TRANSFER_COMPLETION_EVENT = 2,
 };
 
 enum MemType { MEM_DEVICE, MEM_HOST };
@@ -83,7 +84,10 @@ enum class TransferStatus { WAITING, COMPLETED, TIMEOUT, FAILED };
 
 struct TransferArgs {
     const void* user_data = nullptr;
-    uint8_t reserved[120] = {};
+    // Optional output during submission. Stock HIXL ignores the reserved
+    // bytes and leaves the caller's null event untouched.
+    void** completion_event = nullptr;
+    uint8_t reserved[120 - sizeof(void**)] = {};
 };
 
 class ASCEND_FUNC_VISIBILITY Hixl {
