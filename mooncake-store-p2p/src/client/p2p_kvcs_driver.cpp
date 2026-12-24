@@ -14,6 +14,7 @@
 #include <exception>
 #include <future>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <span>
 #include <stop_token>
@@ -33,6 +34,39 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 using Deadline = P2PKvcsDriver::Deadline;
+using DriverOp = P2PKvcsDriver::DriverOp;
+using DriverPhase = P2PKvcsDriver::DriverPhase;
+using LatencyObserver = P2PKvcsDriver::LatencyObserver;
+
+// Capture the endpoint separately so reporting stays outside the measured work
+// and can run after releasing a lock or checking the SDK result.
+class LatencySample {
+   public:
+    LatencySample(LatencyObserver* observer, DriverOp op, DriverPhase phase)
+        : observer_(observer),
+          op_(op),
+          phase_(phase),
+          start_(observer ? Clock::now() : Clock::time_point{}) {}
+
+    void Stop() {
+        if (observer_) elapsed_ = Clock::now() - start_;
+    }
+
+    void Discard() { observer_ = nullptr; }
+
+    ~LatencySample() {
+        if (!observer_) return;
+        if (!elapsed_) Stop();
+        observer_->ObserveDriverLatency(op_, phase_, *elapsed_);
+    }
+
+   private:
+    LatencyObserver* observer_;
+    DriverOp op_;
+    DriverPhase phase_;
+    Clock::time_point start_;
+    std::optional<Clock::duration> elapsed_;
+};
 
 constexpr size_t kMaxValueSize = 4 * 1024 * 1024;
 constexpr size_t kMaxKeySize = 256;
@@ -230,7 +264,8 @@ struct PartStream {
 template <typename Result>
 class BatchExecutor {
    public:
-    explicit BatchExecutor(int limit) : limit_(limit) {
+    BatchExecutor(int limit, DriverOp op, LatencyObserver* latency)
+        : limit_(limit), op_(op), latency_(latency) {
         workers_.reserve(limit);
         for (int i = 0; i < limit; ++i) {
             workers_.emplace_back([this](std::stop_token stop) { Work(stop); });
@@ -241,34 +276,47 @@ class BatchExecutor {
 
     template <typename Execute>
     std::future<Result> Submit(Deadline deadline, Execute execute) {
+        LatencySample slot_wait(latency_, op_, DriverPhase::kSlotWait);
         std::unique_lock lock(mutex_);
-        if (!room_.wait_until(lock, deadline,
-                              [this] { return in_flight_ < limit_; }) ||
-            Clock::now() >= deadline) {
-            return {};
-        }
+        const bool admitted = room_.wait_until(lock, deadline, [this] {
+            return in_flight_ < limit_;
+        }) && Clock::now() < deadline;
+        slot_wait.Stop();
+        if (!admitted) return {};
         std::packaged_task<Result()> task(std::move(execute));
         auto future = task.get_future();
-        queue_.push(std::move(task));
+        queue_.push(
+            {std::move(task), latency_ ? Clock::now() : Clock::time_point{}});
         ++in_flight_;
         ready_.notify_one();
         return future;
     }
 
    private:
+    struct QueuedBatch {
+        std::packaged_task<Result()> task;
+        Clock::time_point enqueued;
+    };
+
     void Work(std::stop_token stop) {
         for (;;) {
-            std::packaged_task<Result()> task;
+            QueuedBatch batch;
+            Clock::duration fifo_wait{};
             {
                 std::unique_lock lock(mutex_);
                 if (!ready_.wait(lock, stop,
                                  [this] { return !queue_.empty(); })) {
                     return;
                 }
-                task = std::move(queue_.front());
+                batch = std::move(queue_.front());
                 queue_.pop();
+                if (latency_) fifo_wait = Clock::now() - batch.enqueued;
             }
-            task();
+            if (latency_) {
+                latency_->ObserveDriverLatency(op_, DriverPhase::kFifoWait,
+                                               fifo_wait);
+            }
+            batch.task();
             {
                 std::lock_guard lock(mutex_);
                 --in_flight_;
@@ -279,11 +327,13 @@ class BatchExecutor {
     }
 
     const int limit_;
+    const DriverOp op_;
+    LatencyObserver* const latency_;  // Owned by NativeDriver.
     // Protects queue_ and in_flight_. jthreads stop/join before these die.
     std::mutex mutex_;
     std::condition_variable room_;
     std::condition_variable_any ready_;
-    std::queue<std::packaged_task<Result()>> queue_;
+    std::queue<QueuedBatch> queue_;
     int in_flight_ = 0;
     std::vector<std::jthread> workers_;
 };
@@ -356,15 +406,17 @@ struct QueryResults {
 class NativeDriver final : public P2PKvcsDriver {
    public:
     NativeDriver(const std::shared_ptr<SdkApi>& api, Client data, Client query,
-                 uint32_t mountpoint_index, const KvcsTuning& tuning)
+                 uint32_t mountpoint_index, const KvcsTuning& tuning,
+                 std::shared_ptr<LatencyObserver> latency)
         : api_(api),
           data_(std::move(data)),
           query_(std::move(query)),
           opts_{.mountpoint_index = mountpoint_index},
           tuning_(tuning),
-          reads_(tuning.read.window),
-          writes_(tuning.write.window),
-          queries_(tuning.query.window) {}
+          latency_(std::move(latency)),
+          reads_(tuning.read.window, DriverOp::kGet, latency_.get()),
+          writes_(tuning.write.window, DriverOp::kPut, latency_.get()),
+          queries_(tuning.query.window, DriverOp::kQuery, latency_.get()) {}
 
     std::vector<ErrorCode> Get(const std::vector<P2PKvcsIo>& requests,
                                Deadline deadline) override {
@@ -380,7 +432,8 @@ class NativeDriver final : public P2PKvcsDriver {
 
     std::vector<ErrorCode> Query(const std::vector<std::string>& keys,
                                  Deadline deadline) override {
-        return RunKeys(keys, deadline, queries_, tuning_.query.batch_keys,
+        return RunKeys(keys, deadline, DriverOp::kQuery, queries_,
+                       tuning_.query.batch_keys,
                        [&](Batch& batch) { QueryKeys(batch, keys, deadline); });
     }
 
@@ -388,14 +441,14 @@ class NativeDriver final : public P2PKvcsDriver {
                                       Deadline deadline,
                                       const ValueSink& sink) override {
         return RunKeys(
-            keys, deadline, reads_, tuning_.read.batch_keys,
+            keys, deadline, DriverOp::kGet, reads_, tuning_.read.batch_keys,
             [&](Batch& batch) { ReadKeys(batch, keys, deadline, sink); });
     }
 
    private:
     template <typename ProcessKeys>
     std::vector<ErrorCode> RunKeys(const std::vector<std::string>& keys,
-                                   Deadline deadline,
+                                   Deadline deadline, DriverOp op,
                                    BatchExecutor<Batch>& executor, int cap,
                                    ProcessKeys process) {
         std::vector<ErrorCode> results(keys.size(), ErrorCode::RPC_FAIL);
@@ -403,9 +456,12 @@ class NativeDriver final : public P2PKvcsDriver {
             return results;
         }
         try {
-            const auto collect = [&results](std::future<Batch>& future) {
+            const auto collect = [&results](
+                                     std::future<Batch>& future,
+                                     LatencySample* reuse_wait = nullptr) {
                 if (!future.valid()) return;
                 auto batch = future.get();
+                if (reuse_wait) reuse_wait->Stop();
                 for (const auto& part : batch.Items()) {
                     results[part.object] = part.result;
                 }
@@ -416,7 +472,10 @@ class NativeDriver final : public P2PKvcsDriver {
             while (next < keys.size() &&
                    AdmissionError(deadline) == ErrorCode::OK) {
                 auto& future = pending.futures[slot];
-                collect(future);
+                LatencySample reuse_wait(
+                    future.valid() ? latency_.get() : nullptr, op,
+                    DriverPhase::kSlotReuseWait);
+                collect(future, &reuse_wait);
                 if (AdmissionError(deadline) != ErrorCode::OK) break;
                 Batch batch;
                 while (next < keys.size() && batch.count < cap &&
@@ -426,7 +485,11 @@ class NativeDriver final : public P2PKvcsDriver {
                     }
                     ++next;
                 }
-                if (batch.count == 0) break;
+                if (batch.count == 0) {
+                    // An invalid-only tail does not reuse the slot.
+                    if (next == keys.size()) reuse_wait.Discard();
+                    break;
+                }
                 future = executor.Submit(deadline, [&process, batch]() mutable {
                     process(batch);
                     return batch;
@@ -449,9 +512,11 @@ class NativeDriver final : public P2PKvcsDriver {
     }
 
     static void Collect(std::future<Batch>& future,
-                        std::span<ErrorCode> results) {
+                        std::span<ErrorCode> results,
+                        LatencySample* reuse_wait = nullptr) {
         if (!future.valid()) return;
         auto batch = future.get();
+        if (reuse_wait) reuse_wait->Stop();
         for (const auto& part : batch.Items()) {
             auto& result = results[part.object];
             // One missing or existing part must not mask an uncertain part.
@@ -483,12 +548,21 @@ class NativeDriver final : public P2PKvcsDriver {
             size_t slot = 0;
             PartStream stream;
             size_t unsent = 0;
+            const auto op =
+                operation == Operation::kGet ? DriverOp::kGet : DriverOp::kPut;
             while (IsAccepting() && Clock::now() < deadline) {
                 auto& future = pending.futures[slot];
-                Collect(future, results);
+                // This loop also collects a batch after the stream is spent.
+                LatencySample reuse_wait(
+                    stream.object < requests.size() && future.valid()
+                        ? latency_.get()
+                        : nullptr,
+                    op, DriverPhase::kSlotReuseWait);
+                Collect(future, results, &reuse_wait);
                 if (!IsAccepting() || Clock::now() >= deadline) break;
                 auto batch = stream.Next(requests, results, cap);
                 if (batch.count == 0) {
+                    reuse_wait.Discard();
                     unsent = requests.size();
                     break;
                 }
@@ -589,9 +663,12 @@ class NativeDriver final : public P2PKvcsDriver {
             }
         }
         if (!CanEnterSdk(batch, deadline)) return;
+        LatencySample sdk_call(latency_.get(), DriverOp::kGet,
+                               DriverPhase::kSdkCall);
         const auto rc = api_->get(data_.get(), items.data(), batch.count,
                                   buffers.data(), caps.data(), statuses.data(),
                                   lengths.data(), kWaitForCompletion, &opts_);
+        sdk_call.Stop();
         if (rc != 0) {
             LogSdkFailure("GET", rc, batch.count);
             if (rc == -ETIMEDOUT)
@@ -634,9 +711,12 @@ class NativeDriver final : public P2PKvcsDriver {
             results[i].status = -EIO;
         }
         if (!CanEnterSdk(batch, deadline)) return;
+        LatencySample sdk_call(latency_.get(), DriverOp::kPut,
+                               DriverPhase::kSdkCall);
         const auto rc =
             api_->put(data_.get(), items.data(), batch.count, results.data(),
                       batch.count, kWaitForCompletion, &opts_);
+        sdk_call.Stop();
         if (rc != 0) {
             LogSdkFailure("PUT", rc, batch.count);
             if (rc == -ETIMEDOUT)
@@ -714,9 +794,12 @@ class NativeDriver final : public P2PKvcsDriver {
             }
         };
         if (!CanEnterSdk(batch, deadline)) return;
+        LatencySample sdk_call(latency_.get(), DriverOp::kGet,
+                               DriverPhase::kSdkCall);
         const auto rc =
             api_->read_values(data_.get(), items.data(), batch.count, consume,
                               &context, kWaitForCompletion, &opts_);
+        sdk_call.Stop();
         if (rc != 0) LogSdkFailure("GET", rc, batch.count);
         if (rc == -ETIMEDOUT) {
             SetBatchResult(batch, ErrorCode::TRANSFER_FAIL);
@@ -738,9 +821,12 @@ class NativeDriver final : public P2PKvcsDriver {
         }
         if (!CanEnterSdk(batch, deadline)) return;
         QueryResults results{.api = *api_, .count = batch.count};
+        LatencySample sdk_call(latency_.get(), DriverOp::kQuery,
+                               DriverPhase::kSdkCall);
         const auto rc = api_->query(query_.get(), physical_keys.data(),
                                     batch.count, results.items.data(),
                                     batch.count, kWaitForCompletion, &opts_);
+        sdk_call.Stop();
         if (rc != batch.count) LogSdkFailure("Query", rc, batch.count);
         if (rc == -ETIMEDOUT) {
             SetBatchResult(batch, ErrorCode::TRANSFER_FAIL);
@@ -765,6 +851,8 @@ class NativeDriver final : public P2PKvcsDriver {
     Client query_;
     const kvcs_ll_batch_opts_t opts_;
     const KvcsTuning tuning_;
+    // Executors borrow the observer and join their workers before it is freed.
+    const std::shared_ptr<LatencyObserver> latency_;
     BatchExecutor<Batch> reads_;
     BatchExecutor<Batch> writes_;
     BatchExecutor<Batch> queries_;
@@ -826,7 +914,8 @@ tl::expected<KvcsTuning, ErrorCode> ReadTuning() {
 #endif
 
 tl::expected<std::unique_ptr<P2PKvcsDriver>, ErrorCode> P2PKvcsDriver::Create(
-    const P2PKvcsDriverConfig& config) {
+    const P2PKvcsDriverConfig& config,
+    std::shared_ptr<LatencyObserver> latency) {
 #ifdef MOONCAKE_P2P_WITH_KVCS
     if (config.efc_socket.empty() ||
         config.efc_socket.find('\0') != std::string::npos) {
@@ -878,13 +967,14 @@ tl::expected<std::unique_ptr<P2PKvcsDriver>, ErrorCode> P2PKvcsDriver::Create(
 
         return std::unique_ptr<P2PKvcsDriver>(std::make_unique<NativeDriver>(
             api, std::move(data), std::move(query), config.mountpoint_index,
-            *tuning));
+            *tuning, std::move(latency)));
     } catch (const std::exception& e) {
         LOG(ERROR) << "Failed to initialize P2P KVCS driver: " << e.what();
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
 #else
     (void)config;
+    (void)latency;
     return tl::make_unexpected(ErrorCode::NOT_IMPLEMENTED);
 #endif
 }

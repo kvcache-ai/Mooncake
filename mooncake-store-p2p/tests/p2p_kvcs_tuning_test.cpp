@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
@@ -14,6 +15,7 @@
 #include <mutex>
 #include <numeric>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "fake_p2p_kvcs_sdk.h"
@@ -25,6 +27,43 @@ using namespace std::chrono_literals;
 using test::BatchOp;
 using test::FakeKvcsSdk;
 using test::KvcsConstructorConfig;
+using Clock = std::chrono::steady_clock;
+using DriverOp = P2PKvcsDriver::DriverOp;
+using DriverPhase = P2PKvcsDriver::DriverPhase;
+
+class LatencyRecorder final : public P2PKvcsDriver::LatencyObserver {
+   public:
+    void ObserveDriverLatency(DriverOp op, DriverPhase phase,
+                              Clock::duration elapsed) noexcept override {
+        std::lock_guard lock(mutex_);
+        auto& sample =
+            samples_[static_cast<size_t>(op)][static_cast<size_t>(phase)];
+        ++sample.count;
+        sample.max = std::max(sample.max, elapsed);
+    }
+
+    std::array<size_t, 4> Counts(DriverOp op) {
+        std::lock_guard lock(mutex_);
+        const auto& phases = samples_[static_cast<size_t>(op)];
+        return {phases[0].count, phases[1].count, phases[2].count,
+                phases[3].count};
+    }
+
+    Clock::duration MaxElapsed(DriverOp op, DriverPhase phase) {
+        std::lock_guard lock(mutex_);
+        return samples_[static_cast<size_t>(op)][static_cast<size_t>(phase)]
+            .max;
+    }
+
+   private:
+    struct Sample {
+        size_t count = 0;
+        Clock::duration max{};
+    };
+
+    std::mutex mutex_;
+    std::array<std::array<Sample, 4>, 3> samples_{};
+};
 
 constexpr const char* kBatchVars[] = {
     "MOONCAKE_KVCS_MAX_KEYS_PER_BATCH", "MOONCAKE_KVCS_QUERY_KEYS_PER_BATCH",
@@ -73,8 +112,10 @@ class P2PKvcsTuningTest : public ::testing::Test {
         sdk_->hold_batches = false;
     }
 
-    static auto Create() {
-        return P2PKvcsDriver::Create({.efc_socket = "/fake/kvcs.sock"});
+    static auto Create(
+        std::shared_ptr<P2PKvcsDriver::LatencyObserver> latency = {}) {
+        return P2PKvcsDriver::Create({.efc_socket = "/fake/kvcs.sock"},
+                                     std::move(latency));
     }
 
     void ObserveFake(int flags) {
@@ -270,33 +311,86 @@ TEST_F(P2PKvcsTuningTest, QueryRejectsPartialAndFailedBatches) {
 TEST_F(P2PKvcsTuningTest, QueryWindowIsSharedAcrossCallers) {
     ASSERT_NO_FATAL_FAILURE(UseSingleWorkerWindows());
     ASSERT_EQ(setenv("MOONCAKE_KVCS_QUERY_WORKERS", "2", 1), 0);
-    auto driver = Create();
+    auto latency = std::make_shared<LatencyRecorder>();
+    auto driver = Create(latency);
     ASSERT_TRUE(driver.has_value());
     ASSERT_NO_FATAL_FAILURE(ObserveFake(RTLD_NOLOAD));
-    const auto wait_until = std::chrono::steady_clock::now() + 5s;
+    const auto wait_until = Clock::now() + 5s;
     const auto deadline = wait_until + 4s;
     HoldBatches(true);
-    auto start = [&](std::string key, P2PKvcsDriver::Deadline limit) {
-        return std::async(std::launch::async, [&, key, limit] {
-            return (*driver)->Query({key}, limit);
+    auto start = [&](std::string key) {
+        return std::async(std::launch::async, [&, key] {
+            return (*driver)->Query({key}, deadline);
         });
     };
-    auto first = start("first", deadline);
-    auto second = start("second", deadline);
+    auto first = start("first");
+    auto second = start("second");
     const bool admitted = WaitForBatches(BatchOp::kQuery, 2, wait_until);
-    const auto short_deadline = std::chrono::steady_clock::now() + 100ms;
-    auto rejected = start("third", short_deadline);
-    EXPECT_EQ(rejected.wait_until(short_deadline + 1s),
-              std::future_status::ready);
+    const auto held_since = Clock::now();
+    auto rejected = std::async(std::launch::async, [&] {
+        return (*driver)->Query({"third"}, Clock::now() + 100ms);
+    });
+    EXPECT_EQ(rejected.wait_for(2s), std::future_status::ready);
+    EXPECT_EQ(latency->Counts(
+                  DriverOp::kQuery)[static_cast<size_t>(DriverPhase::kSdkCall)],
+              0U);
+    const auto held_for = Clock::now() - held_since;
     HoldBatches(false);
     EXPECT_TRUE(admitted);
-    EXPECT_EQ(first.get(), std::vector<QueryResult>(1, ErrorCode::OK));
-    EXPECT_EQ(second.get(), std::vector<QueryResult>(1, ErrorCode::OK));
-    EXPECT_EQ(rejected.get(), std::vector<QueryResult>(1, kUnknown));
+    EXPECT_EQ(first.get(), kSuccess);
+    EXPECT_EQ(second.get(), kSuccess);
+    EXPECT_EQ(rejected.get(), kExpired);
     ExpectBatches(BatchOp::kQuery, {1, 1});
-    EXPECT_EQ(start("third", deadline).get(),
-              std::vector<QueryResult>(1, ErrorCode::OK));
+    // Expiry in the shared slot wait is observed without a dequeue or SDK call.
+    EXPECT_EQ(latency->Counts(DriverOp::kQuery),
+              (std::array<size_t, 4>{3, 2, 2, 0}));
+    EXPECT_GT(latency->MaxElapsed(DriverOp::kQuery, DriverPhase::kSlotWait),
+              Clock::duration::zero());
+    EXPECT_GE(latency->MaxElapsed(DriverOp::kQuery, DriverPhase::kSdkCall),
+              held_for);
+    EXPECT_EQ(start("third").get(), kSuccess);
     ExpectBatches(BatchOp::kQuery, {1, 1, 1});
+}
+
+TEST_F(P2PKvcsTuningTest, RecordsDriverLatencyForAllSdkEntryPoints) {
+    ASSERT_NO_FATAL_FAILURE(UseSingleWorkerWindows());
+    ASSERT_EQ(setenv("MOONCAKE_KVCS_QUERY_KEYS_PER_BATCH", "1", 1), 0);
+    ASSERT_EQ(setenv("MOONCAKE_KVCS_WRITE_KEYS_PER_BATCH", "1", 1), 0);
+    auto latency = std::make_shared<LatencyRecorder>();
+    auto driver = Create(latency);
+    ASSERT_TRUE(driver.has_value());
+    ASSERT_NO_FATAL_FAILURE(ObserveFake(RTLD_NOLOAD));
+    const auto deadline = Clock::now() + 5s;
+    const std::array<size_t, 4> two_batches{2, 2, 2, 1};
+
+    // Two batches reuse one slot; the remaining future is only drained.
+    EXPECT_EQ((*driver)->Query({"first", "second", ""}, deadline),
+              (std::vector{ErrorCode::OK, ErrorCode::OK, kUnknown}));
+    EXPECT_EQ(latency->Counts(DriverOp::kQuery), two_batches);
+
+    std::string bytes(2, '\0');
+    const auto io = SplitObject(bytes);
+    EXPECT_EQ((*driver)->Get(io, deadline), kSuccess);
+    EXPECT_EQ(latency->Counts(DriverOp::kGet), two_batches);
+    EXPECT_EQ((*driver)->Put(io, deadline), kSuccess);
+    EXPECT_EQ(latency->Counts(DriverOp::kPut), two_batches);
+
+    sdk_->get_responses = {{"root", {1, 1}}};
+    size_t sdk_samples_in_callback = 0;
+    EXPECT_EQ(
+        (*driver)->ReadValues(
+            {"root"}, deadline,
+            [&](size_t, std::span<const std::byte>) {
+                sdk_samples_in_callback = latency->Counts(
+                    DriverOp::kGet)[static_cast<size_t>(DriverPhase::kSdkCall)];
+                return ErrorCode::OK;
+            }),
+        kSuccess);
+    EXPECT_EQ(sdk_samples_in_callback, 2U);
+    EXPECT_EQ(latency->Counts(DriverOp::kGet),
+              (std::array<size_t, 4>{3, 3, 3, 1}));
+    EXPECT_EQ(latency->Counts(DriverOp::kQuery), two_batches);
+    EXPECT_EQ(latency->Counts(DriverOp::kPut), two_batches);
 }
 
 TEST_F(P2PKvcsTuningTest, DataOperationsPreserveStatusAndExactReadLength) {

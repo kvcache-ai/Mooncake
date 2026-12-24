@@ -377,3 +377,24 @@ copies: wait time to acquire the final Host buffer lock and time spent copying
 all slices, respectively. Neither includes SDK I/O or Host range validation.
 I/O counters report physical items, completed payload bytes, errors, and
 elapsed time at the driver boundary, not individual native SDK batch latencies.
+
+Two additional histograms distinguish the sources of cold read delay:
+
+- `p2p_kvcs_cold_peer_phase_duration_seconds{op,phase}` uses `op=get`,
+  `exists`, or `size`. `read_total` is one sample per nonempty Peer call and
+  excludes final Host copy-back. `read_queue_wait` and `read_queue_timeout`
+  record one sample when a job is dequeued or removed on timeout, split by
+  whether it left the queue before its deadline. Callers joining a job do not
+  add queue samples; jobs discarded on shutdown do not add samples either.
+  `read_timeout_drain` measures time from the deadline until an executing
+  read releases the worker. `inline_alloc_lock_wait` measures the wait to
+  take the staging allocation lock in each eligible single-part GET callback.
+- `p2p_kvcs_cold_driver_phase_duration_seconds{op,phase}` uses `op=query`,
+  `get`, or `put`. `slot_reuse_wait` times collection of an occupied caller
+  slot before issuing another batch, not the final join. `slot_wait` measures
+  executor admission, including failed waits; `fifo_wait` measures enqueue
+  to worker dequeue. `sdk_call` measures each native C call, including any
+  callback, and does not isolate SDK-internal queues or backend service time.
+
+The histograms have different sample units (call, job, callback, or batch).
+Nested phases can overlap; do not add their percentiles.

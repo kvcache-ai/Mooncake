@@ -68,6 +68,17 @@ bool WaitForColdCondition(Predicate ready) {
     return false;
 }
 
+double PeerPhaseCount(const std::string& metrics, std::string_view op,
+                      std::string_view phase) {
+    std::string prefix =
+        "p2p_kvcs_cold_peer_phase_duration_seconds_count{op=\"";
+    prefix.append(op).append("\",phase=\"").append(phase).append("\"} ");
+    const auto pos = metrics.find(prefix);
+    return pos == std::string::npos
+               ? 0
+               : std::stod(metrics.substr(pos + prefix.size()));
+}
+
 class ScopedTestEnv {
    public:
     ScopedTestEnv(const char* name, const char* value) : name_(name) {
@@ -1090,12 +1101,23 @@ TEST_F(P2PRealClientTest, QueuedColdReadTimeoutsDoNotTripCircuit) {
     EXPECT_TRUE(metric_is("read_queue", 0));
     EXPECT_TRUE(metric_is("read_timeouts_total", 2));
     EXPECT_TRUE(metric_is("circuit_opened_total", 0));
+    const auto pending = peer.Metrics();
+    EXPECT_EQ(PeerPhaseCount(pending, "get", "read_total"), 1);
+    EXPECT_EQ(PeerPhaseCount(pending, "exists", "read_total"), 2);
+    EXPECT_EQ(PeerPhaseCount(pending, "get", "read_queue_wait"), 1);
+    EXPECT_EQ(PeerPhaseCount(pending, "exists", "read_queue_timeout"), 1);
+    EXPECT_EQ(PeerPhaseCount(pending, "get", "read_timeout_drain"), 0);
+    EXPECT_EQ(PeerPhaseCount(pending, "exists", "read_queue_wait"), 0);
     storage->ReleaseGet();
     const auto failure = tl::make_unexpected(ErrorCode::RPC_FAIL);
     EXPECT_EQ(active.get().at(0), failure);
     EXPECT_EQ(queued1.get().at(0), failure);
-    ASSERT_TRUE(
-        WaitForColdCondition([&] { return metric_is("read_inflight", 0); }));
+    ASSERT_TRUE(WaitForColdCondition([&] {
+        return PeerPhaseCount(peer.Metrics(), "get", "read_timeout_drain") == 1;
+    }));
+    const auto drained = peer.Metrics();
+    EXPECT_EQ(PeerPhaseCount(drained, "exists", "read_timeout_drain"), 0);
+    EXPECT_TRUE(metric_is("read_inflight", 0));
     const auto recovered = lookup();
     ASSERT_TRUE(recovered.at(0));
     EXPECT_TRUE(*recovered.at(0));
@@ -1140,6 +1162,10 @@ TEST_F(P2PRealClientTest, ConcurrentColdReadsShareOnlyTheInFlightResult) {
     ASSERT_TRUE(b.at(0) && *b[0]);
     EXPECT_EQ(*a[0], *b[0]);
     EXPECT_EQ(storage->ReadCounts(), dispatched);
+    const auto metrics = peer.Metrics();
+    EXPECT_EQ(PeerPhaseCount(metrics, "get", "read_total"), 2);
+    EXPECT_EQ(PeerPhaseCount(metrics, "get", "read_queue_wait"), 1);
+    EXPECT_EQ(PeerPhaseCount(metrics, "get", "inline_alloc_lock_wait"), 1);
 
     const auto reread = read();
     ASSERT_TRUE(reread.at(0) && *reread[0]);

@@ -33,10 +33,23 @@ struct P2PKvcsIo {
 class P2PKvcsDriver {
    public:
     using Deadline = std::chrono::steady_clock::time_point;
+    enum class DriverOp { kQuery, kGet, kPut };
+    enum class DriverPhase { kSlotWait, kFifoWait, kSdkCall, kSlotReuseWait };
+
+    // May be called concurrently by submitting threads and executor workers.
+    class LatencyObserver {
+       public:
+        virtual ~LatencyObserver() = default;
+        virtual void ObserveDriverLatency(
+            DriverOp op, DriverPhase phase,
+            std::chrono::steady_clock::duration elapsed) noexcept = 0;
+    };
+
     virtual ~P2PKvcsDriver() = default;
 
     static tl::expected<std::unique_ptr<P2PKvcsDriver>, ErrorCode> Create(
-        const P2PKvcsDriverConfig& config);
+        const P2PKvcsDriverConfig& config,
+        std::shared_ptr<LatencyObserver> latency = {});
 
     void StopAdmission() noexcept { accepting_.store(false); }
 

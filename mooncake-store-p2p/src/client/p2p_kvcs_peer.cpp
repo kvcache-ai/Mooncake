@@ -190,7 +190,27 @@ struct ReadMetrics {
     Counter hits{0}, misses{0}, errors{0};
 };
 
-struct ColdMetrics {
+enum class ReadPhase { kTotal, kQueueWait, kQueueTimeout, kDrain, kAllocLock };
+
+static const std::vector<double> kPhaseBuckets{
+    0.000001, 0.000005, 0.00001, 0.00005, 0.0001, 0.00025, 0.0005, 0.001,
+    0.0025,   0.005,    0.01,    0.025,   0.05,   0.1,     0.25,   0.5,
+    1,        2.5,      5,       10,      30,     60};
+
+template <size_t N, size_t M>
+auto PhaseLabels(const std::array<const char*, N>& ops,
+                 const std::array<const char*, M>& phases) {
+    std::array<std::array<std::array<std::string, 2>, M>, N> labels;
+    for (size_t i = 0; i < N; ++i) {
+        for (size_t j = 0; j < M; ++j) labels[i][j] = {ops[i], phases[j]};
+    }
+    return labels;
+}
+
+struct ColdMetrics final : P2PKvcsDriver::LatencyObserver {
+    using DriverOp = P2PKvcsDriver::DriverOp;
+    using DriverPhase = P2PKvcsDriver::DriverPhase;
+
     Counter offered{0}, written{0}, write_errors{0}, write_timeouts{0};
     std::array<Counter, static_cast<size_t>(DropReason::kCount)> drops{};
     Counter stage_queue{0}, stage_inflight{0}, write_queue{0},
@@ -215,6 +235,51 @@ struct ColdMetrics {
         "p2p_kvcs_cold_read_copy_memcpy_ns",
         "Time copying a cold object into its Host destination in nanoseconds",
         kCopyBucketsNs};
+
+    ylt::metric::dynamic_histogram_2d read_phases{
+        "p2p_kvcs_cold_peer_phase_duration_seconds",
+        "Cold read phase duration at the Peer", kPhaseBuckets,
+        std::array<std::string, 2>{"op", "phase"}};
+    ylt::metric::dynamic_histogram_2d driver_phases{
+        "p2p_kvcs_cold_driver_phase_duration_seconds",
+        "Cold I/O batch phase duration at the KVCS adapter", kPhaseBuckets,
+        std::array<std::string, 2>{"op", "phase"}};
+
+    static inline const auto kReadLabels = PhaseLabels(
+        std::array{"exists", "size", "get"},
+        std::array{"read_total", "read_queue_wait", "read_queue_timeout",
+                   "read_timeout_drain", "inline_alloc_lock_wait"});
+    static inline const auto kDriverLabels = PhaseLabels(
+        std::array{"query", "get", "put"},
+        std::array{"slot_wait", "fifo_wait", "sdk_call", "slot_reuse_wait"});
+
+    void ObserveRead(ReadPurpose op, ReadPhase phase,
+                     ColdClock::duration elapsed) noexcept {
+        Observe(
+            read_phases,
+            kReadLabels[static_cast<size_t>(op)][static_cast<size_t>(phase)],
+            elapsed);
+    }
+
+    void ObserveDriverLatency(DriverOp op, DriverPhase phase,
+                              ColdClock::duration elapsed) noexcept override {
+        Observe(
+            driver_phases,
+            kDriverLabels[static_cast<size_t>(op)][static_cast<size_t>(phase)],
+            elapsed);
+    }
+
+    static void Observe(ylt::metric::dynamic_histogram_2d& histogram,
+                        const std::array<std::string, 2>& labels,
+                        ColdClock::duration elapsed) noexcept {
+        try {
+            histogram.observe(labels,
+                              std::chrono::duration<double>(elapsed).count());
+        } catch (...) {
+            LOG_EVERY_N(WARNING, 100)
+                << "Failed to record a KVCS latency sample";
+        }
+    }
 
     void Drop(DropReason reason, size_t count = 1) {
         drops[static_cast<size_t>(reason)] += count;
@@ -290,7 +355,20 @@ struct ColdMetrics {
         auto text = out.str();
         read_copy_lock_wait.serialize(text);
         read_copy_memcpy.serialize(text);
+        read_phases.serialize(text);
+        driver_phases.serialize(text);
         return text;
+    }
+};
+
+struct ReadLatencySample {
+    ColdMetrics& metrics;
+    ReadPurpose purpose;
+    Deadline start;
+
+    ~ReadLatencySample() {
+        metrics.ObserveRead(purpose, ReadPhase::kTotal,
+                            ColdClock::now() - start);
     }
 };
 
@@ -329,6 +407,7 @@ struct ReadReply {
 struct ReadJob {
     std::vector<std::string> roots;
     Deadline deadline;
+    Deadline enqueued_at;
     ReadPurpose purpose;
     std::promise<ReadReply> reply;
     const std::shared_future<ReadReply> future = reply.get_future().share();
@@ -466,6 +545,7 @@ class ColdRuntime {
             return kUnavailable;
         }
         reads_.push_back(job);
+        job->enqueued_at = ColdClock::now();
         job->epoch = epoch_;
         job->trial = trial_ = open_;
         ++metrics_->read_queue;
@@ -474,15 +554,19 @@ class ColdRuntime {
     }
 
     void ReadTimedOut(ReadJob& job) {
-        std::lock_guard lock(mutex_);
+        std::unique_lock lock(mutex_);
         RecordReadTimeout(job);
         auto it = std::find_if(
             reads_.begin(), reads_.end(),
             [&](const auto& pending) { return pending.get() == &job; });
         if (it != reads_.end()) {
+            const auto queued = ColdClock::now() - job.enqueued_at;
             ReleaseUnusedTrial(job);
             reads_.erase(it);
             --metrics_->read_queue;
+            lock.unlock();
+            metrics_->ObserveRead(job.purpose, ReadPhase::kQueueTimeout,
+                                  queued);
         } else if (active_read_.get() == &job && job.trial &&
                    job.driver_started) {
             // Let the next trial proceed without reclaiming SDK buffers.
@@ -806,14 +890,20 @@ class ColdRuntime {
                 if (value.empty() || value.size() > kChunkBytes)
                     return ErrorCode::INVALID_READ;
                 auto& bytes = buffers[inline_owners[index]];
+                const auto waiting_since = ColdClock::now();
+                Deadline acquired_at;
                 {
                     // Different SDK batches can deliver their payloads
                     // concurrently.
                     std::lock_guard lock(allocation_mutex);
-                    if (ColdClock::now() >= job.deadline)
-                        return ErrorCode::RPC_FAIL;
-                    bytes = AllocateRead(value.size());
+                    acquired_at = ColdClock::now();
+                    if (acquired_at < job.deadline) {
+                        bytes = AllocateRead(value.size());
+                    }
                 }
+                metrics_->ObserveRead(job.purpose, ReadPhase::kAllocLock,
+                                      acquired_at - waiting_since);
+                if (acquired_at >= job.deadline) return ErrorCode::RPC_FAIL;
                 if (!bytes) return kUnavailable;
                 std::copy(value.begin(), value.end(), bytes->begin());
                 return ErrorCode::OK;
@@ -847,20 +937,28 @@ class ColdRuntime {
         for (;;) {
             std::shared_ptr<ReadJob> job;
             bool admitted;
+            Deadline dequeued_at;
             {
                 std::unique_lock lock(mutex_);
                 cv_.wait(lock, [&] { return closed_ || !reads_.empty(); });
                 if (closed_) return;
                 job = std::move(reads_.front());
                 reads_.pop_front();
+                dequeued_at = ColdClock::now();
                 active_read_ = job;
                 --metrics_->read_queue;
                 ++metrics_->read_inflight;
                 read_busy_ = true;
                 admitted = job->epoch == epoch_ && (!open_ || job->trial);
             }
+            metrics_->ObserveRead(job->purpose,
+                                  dequeued_at < job->deadline
+                                      ? ReadPhase::kQueueWait
+                                      : ReadPhase::kQueueTimeout,
+                                  dequeued_at - job->enqueued_at);
             ReadReply reply;
-            if (admitted && ColdClock::now() < job->deadline) {
+            const bool executing = admitted && ColdClock::now() < job->deadline;
+            if (executing) {
                 try {
                     reply = Resolve(*job);
                 } catch (...) {
@@ -877,6 +975,7 @@ class ColdRuntime {
                                 return !item.size &&
                                        BackendError(item.size.error());
                             });
+            ColdClock::duration drain{};
             {
                 std::lock_guard lock(mutex_);
                 const bool timeout = ColdClock::now() >= job->deadline;
@@ -898,6 +997,12 @@ class ColdRuntime {
                 }
                 read_busy_ = false;
                 --metrics_->read_inflight;
+                if (executing && timeout) {
+                    drain = ColdClock::now() - job->deadline;
+                }
+            }
+            if (drain != ColdClock::duration::zero()) {
+                metrics_->ObserveRead(job->purpose, ReadPhase::kDrain, drain);
             }
         }
     }
@@ -1183,7 +1288,7 @@ struct P2PKvcsPeer::Impl final : EventConsumer {
             if (!slot) return kUnavailable;
             auto driver = driver_factory_
                               ? driver_factory_(config->driver)
-                              : P2PKvcsDriver::Create(config->driver);
+                              : P2PKvcsDriver::Create(config->driver, metrics_);
             if (!driver) return driver.error();
             if (!*driver) return ErrorCode::INTERNAL_ERROR;
             runtime = std::make_shared<ColdRuntime>(slot, std::move(*driver),
@@ -1295,7 +1400,9 @@ struct P2PKvcsPeer::Impl final : EventConsumer {
         const std::vector<std::string>& keys, ReadPurpose purpose,
         Select select) {
         using Result = tl::expected<Value, ErrorCode>;
+        if (keys.empty()) return {};
         const auto start = ColdClock::now();
+        const ReadLatencySample latency{*metrics_, purpose, start};
         auto& stats = purpose == ReadPurpose::kGet ? metrics_->data_read
                                                    : metrics_->lookup;
         const auto all = [&](ErrorCode status) {
@@ -1303,7 +1410,6 @@ struct P2PKvcsPeer::Impl final : EventConsumer {
             return std::vector<Result>(keys.size(),
                                        tl::make_unexpected(status));
         };
-        if (keys.empty()) return {};
         if (keys.size() > kReadKeys) {
             ++metrics_->read_key_limit_rejected;
             return all(kUnavailable);
