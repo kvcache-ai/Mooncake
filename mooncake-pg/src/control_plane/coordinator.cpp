@@ -318,6 +318,10 @@ CentralizedCoordinatorStateMachine::handleConfirmReadyForActivation(
     }
 
     auto& view = group_it->second;
+    if (view.status == GroupStatus::Failed) {
+        result.response.reject_reason = "group view installation failed";
+        return result;
+    }
     auto& member = view.members[req.rank];
     if (!member.isInactive() && !member.isAwaitingActivation()) {
         result.response.reject_reason = "rank is not an inactive member";
@@ -370,6 +374,10 @@ CentralizedCoordinatorStateMachine::handleUnregisterGroup(
         return result;
     }
 
+    // An active initializer may unregister before its NACK arrives, even
+    // after its earlier ACK. Bootstrap must not commit in that race.
+    const bool abort_bootstrap =
+        view.status == GroupStatus::BootstrapSyncing && member.isActive();
     member.status = GroupMemberState::Left;
     member.endpoint = std::nullopt;
     view.epoch++;
@@ -377,7 +385,12 @@ CentralizedCoordinatorStateMachine::handleUnregisterGroup(
                            result.effects);
     rejectPendingSyncs(req.group_id, req.rank, "rank left the group",
                        result.effects);
-    dropRankFromPendingBarriers(req.group_id, req.rank, result.effects);
+    if (abort_bootstrap) {
+        failGroupView(req.group_id, "rank left before bootstrap completed",
+                      result.effects);
+    } else {
+        dropRankFromPendingBarriers(req.group_id, req.rank, result.effects);
+    }
 
     // Don't push a ViewUpdate when other members remain. The departing
     // rank's unregister races with in-flight collectives on survivors:
@@ -409,6 +422,10 @@ CentralizedCoordinatorStateMachine::handlePublishEndpoint(
         }
 
         const auto& view = it->second;
+        if (view.status == GroupStatus::Failed) {
+            result.response.reject_reason = "group view installation failed";
+            return result;
+        }
         const auto& member = view.members[req.rank];
         const auto& device_group_endpoint = ep.endpoint_info.device_collective;
         if (!device_group_endpoint.empty() &&
@@ -575,10 +592,13 @@ CentralizedCoordinatorStateMachine::handleSyncAfterFailure(
         return result;
     }
     auto view_it = group_views_.find(req.group_id);
-    if (view_it == group_views_.end()) {
+    if (view_it == group_views_.end() ||
+        view_it->second.status == GroupStatus::Failed) {
         SyncAfterFailureResponse response;
         response.status = SyncAfterFailureStatus::Rejected;
-        response.reject_reason = "group not found";
+        response.reject_reason = view_it == group_views_.end()
+                                     ? "group not found"
+                                     : "group view installation failed";
         result.effects.push_back(ReplySync{sync_id, response});
         return result;
     }
@@ -620,19 +640,25 @@ CentralizedCoordinatorStateMachine::handleViewUpdateAck(GroupId group_id,
     CoordinatorApplyResult<void> result;
 
     if (!applied) {
-        if (error_msg.empty()) return result;
+        auto view_it = group_views_.find(group_id);
+        // Ignore an obsolete NACK, a non-member, or an ACK from a rank
+        // already counted at this epoch. Do not fail an unrelated group.
+        if (error_msg.empty() || view_it == group_views_.end() ||
+            view_it->second.status == GroupStatus::Failed || rank < 0 ||
+            rank >= max_world_size_ ||
+            !view_it->second.members[rank].isMember()) {
+            return result;
+        }
         auto group_it = pending_barriers_.find(group_id);
-        if (group_it == pending_barriers_.end()) return result;
-        auto epoch_it = group_it->second.find(epoch);
-        if (epoch_it == group_it->second.end()) return result;
-        auto& barrier = epoch_it->second;
-        barrier.waiting_acks.erase(rank);
-        barrier.dropped_ranks.insert(rank);
-        if (barrier.error_msg.empty()) barrier.error_msg = std::move(error_msg);
-        auto completed = std::move(barrier);
-        group_it->second.erase(epoch_it);
-        if (group_it->second.empty()) pending_barriers_.erase(group_it);
-        commitBarrier(std::move(completed), result.effects);
+        bool required = view_it->second.epoch == epoch &&
+                        view_it->second.members[rank].isActive();
+        if (group_it != pending_barriers_.end()) {
+            auto epoch_it = group_it->second.find(epoch);
+            if (epoch_it != group_it->second.end())
+                required = epoch_it->second.waiting_acks.contains(rank);
+        }
+        if (!required) return result;
+        failGroupView(group_id, error_msg, result.effects);
         return result;
     }
 
@@ -1707,6 +1733,7 @@ void CentralizedCoordinatorStateMachine::processGroupRegistration(
     }
 
     auto& view = it->second;
+    if (view.status == GroupStatus::Failed) return;
 
     // If the request rank order is longer, the extra ranks are
     // not activated here.  They must be activated via a subsequent
@@ -1823,6 +1850,38 @@ CoordinatorEffect CentralizedCoordinatorStateMachine::makeRankStateEffect(
                                             ranks_[rank].state}};
 }
 
+void CentralizedCoordinatorStateMachine::failGroupView(
+    GroupId group_id, const std::string& reason,
+    std::vector<CoordinatorEffect>& effects) {
+    auto& view = group_views_.at(group_id);
+    if (view.status == GroupStatus::Failed) return;
+    LOG(ERROR) << "[COORD] View installation failed group=" << group_id
+               << " epoch=" << view.epoch << ": " << reason;
+    // Some peers may already have applied the proposed epoch. Rolling back
+    // locally would violate the monotonic view protocol. Abort this group.
+    view.status = GroupStatus::Failed;
+    view.failure_reason = reason;
+    ++view.epoch;
+    effects.push_back(PushViewUpdate{view});
+    auto barriers = pending_barriers_.find(group_id);
+    if (barriers != pending_barriers_.end()) {
+        for (const auto& [_, barrier] : barriers->second) {
+            if (auto* proposal =
+                    std::get_if<PendingViewUpdateBarrier::ProposalCommit>(
+                        &barrier.commit)) {
+                effects.push_back(ReplyProposal{
+                    proposal->propose_id,
+                    {ProposalStatus::Rejected, view.epoch, {}, reason}});
+            }
+        }
+        pending_barriers_.erase(barriers);
+    }
+    tryAdmitPendingProposals(group_id, effects);
+    for (GlobalRank rank = 0; rank < max_world_size_; ++rank) {
+        rejectPendingSyncs(group_id, rank, reason, effects);
+    }
+}
+
 void CentralizedCoordinatorStateMachine::commitBarrier(
     PendingViewUpdateBarrier barrier, std::vector<CoordinatorEffect>& effects) {
     std::visit(
@@ -1830,12 +1889,6 @@ void CentralizedCoordinatorStateMachine::commitBarrier(
             [&](const PendingViewUpdateBarrier::ProposalCommit& commit) {
                 ProposeViewUpdateResponse response{
                     ProposalStatus::Applied, barrier.epoch, {}, ""};
-                if (!barrier.error_msg.empty()) {
-                    response.status = ProposalStatus::Rejected;
-                    response.reject_reason = barrier.error_msg;
-                    effects.push_back(ReplyProposal{commit.propose_id, response});
-                    return;
-                }
                 if (!barrier.dropped_ranks.empty()) {
                     response.status = ProposalStatus::AppliedWithDroppedRanks;
                     const auto group_it = group_views_.find(barrier.group_id);
@@ -1873,9 +1926,10 @@ void CentralizedCoordinatorStateMachine::commitBarrier(
                 effects.push_back(ReplyProposal{commit.propose_id, response});
             },
             [&](const PendingViewUpdateBarrier::BootstrapCommit&) {
-                if (!barrier.error_msg.empty()) return;
                 auto it = group_views_.find(barrier.group_id);
-                if (it == group_views_.end()) return;
+                if (it == group_views_.end() ||
+                    it->second.status != GroupStatus::BootstrapSyncing)
+                    return;
                 GroupView& view = it->second;
                 view.status = GroupStatus::Ready;
                 view.epoch++;

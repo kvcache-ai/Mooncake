@@ -45,6 +45,7 @@ class DeviceCollectiveRuntime {
 
     PGResult<void> useLocalOnly(const GroupView& view);
     PGResult<void> applyGroupView(const GroupView& view);
+    PGResult<void> invalidateGroupView();
 
     PGResult<void> enableRecovery(DeviceCollectiveRecoveryWorker& worker,
                                   FailureRecoveryCallback callback);

@@ -254,10 +254,11 @@ class MooncakeCommunicator {
 
     // Apply an authoritative group view together with the current rank-state
     // snapshot as one communicator update.
-    void applyGroupState(const GroupView& view,
-                         const std::vector<RankState>& rank_states,
-                         const std::vector<uint64_t>& rank_epochs,
-                         const std::vector<bool>& activatable);
+    PGResult<void> applyGroupState(const GroupView& view,
+                                   const std::vector<RankState>& rank_states,
+                                   const std::vector<uint64_t>& rank_epochs,
+                                   const std::vector<bool>& activatable);
+    PGResult<void> failGroupView();
     // Apply one rank-state change without reapplying the GroupView or
     // propagating to the selected collective backend.
     void applyRankStateUpdate(GlobalRank rank, InGroupRank in_group_rank,
@@ -341,6 +342,7 @@ class MooncakeCommunicator {
     std::array<uint32_t, 2> admission_half_runs_{};
     CollectivePeerMappings peer_mappings_;
     std::shared_ptr<TransferGroupMeta> meta_;
+    std::atomic<bool> group_view_failed_{false};
 
     // P2P async infrastructure. p2p_proxy_ is created by this communicator but
     // can live longer because P2PDeviceWorker retains it until all transfers

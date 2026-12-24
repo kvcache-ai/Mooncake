@@ -100,7 +100,10 @@ prepareCollectiveInvocation(Plan* plan,
     block.sync();
     applyPendingControlUpdate(&collective.control_mailbox->control_update_slot,
                               block);
-    PG_ASSERT(plan->status == DevicePlanStatus::Ready);
+    if (plan->status != DevicePlanStatus::Ready) {
+        return {.failed_rank = collective.self_rank,
+                .failure_type = CollectiveFailureType::UnavailableParticipant};
+    }
     auto& view = *collective.group_view;
     // Single-participant execution needs no communication preparation.
     if (view.participant_count == 1 || view.synchronized) return {};

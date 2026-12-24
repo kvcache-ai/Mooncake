@@ -220,7 +220,6 @@ class CentralizedCoordinatorStateMachine : public CoordinatorStateMachine {
 
         std::variant<ProposalCommit, BootstrapCommit> commit =
             BootstrapCommit{};
-        std::string error_msg;
     };
     std::unordered_map<GroupId,
                        std::unordered_map<uint64_t, PendingViewUpdateBarrier>>
@@ -351,6 +350,8 @@ class CentralizedCoordinatorStateMachine : public CoordinatorStateMachine {
                                      std::vector<CoordinatorEffect>& effects);
 
     // Helpers for barrier (proposal, bootstrap, ...) lifecycle.
+    void failGroupView(GroupId group_id, const std::string& reason,
+                       std::vector<CoordinatorEffect>& effects);
     void commitBarrier(PendingViewUpdateBarrier barrier,
                        std::vector<CoordinatorEffect>& effects);
 

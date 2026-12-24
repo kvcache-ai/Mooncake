@@ -203,7 +203,6 @@ PGResult<void> AgentHost::waitUntilRegistered(
         return makePGError(PGErrorCode::Timeout,
                            "timed out waiting for agent registration");
     }
-    future.get();
     return {};
 }
 
@@ -215,12 +214,20 @@ PGResult<void> AgentHost::waitUntilRegistered(
 // the timeout expires.  The caller should handle this as a bootstrap failure.
 PGResult<GroupView> AgentHost::waitUntilGroupReady(
     GroupId group_id, std::chrono::milliseconds timeout) {
-    auto promise = std::make_shared<std::promise<GroupView>>();
+    auto promise = std::make_shared<std::promise<PGResult<GroupView>>>();
     auto future = promise->get_future();
 
     PG_TRY(executor_.post([this, group_id, promise]() {
+        auto failed = group_view_errors_.find(group_id);
+        if (failed != group_view_errors_.end()) {
+            promise->set_value(makePGError(failed->second));
+            return;
+        }
         auto view = agent_.getGroupView(group_id);
-        if (view.status == GroupStatus::Ready) {
+        if (view.status == GroupStatus::Failed) {
+            promise->set_value(makePGError(PGErrorCode::InvalidState,
+                                           "group view installation failed"));
+        } else if (view.status == GroupStatus::Ready) {
             promise->set_value(view);
         } else {
             group_ready_promises_[group_id].push_back(promise);
@@ -247,13 +254,22 @@ PGResult<GroupView> AgentHost::waitUntilGroupReady(
 
 PGResult<void> AgentHost::waitUntilRankActive(
     GroupId group_id, GlobalRank rank, std::chrono::milliseconds timeout) {
-    auto promise = std::make_shared<std::promise<void>>();
+    auto promise = std::make_shared<std::promise<PGResult<void>>>();
     auto future = promise->get_future();
 
     PG_TRY(executor_.post([this, group_id, rank, promise]() {
+        auto failed = group_view_errors_.find(group_id);
+        if (failed != group_view_errors_.end()) {
+            promise->set_value(makePGError(failed->second));
+            return;
+        }
         auto view = agent_.getGroupView(group_id);
-        if (view.members[rank].isActive()) {
-            promise->set_value();
+        if (view.status == GroupStatus::Failed || rank < 0 ||
+            static_cast<size_t>(rank) >= view.members.size()) {
+            promise->set_value(makePGError(PGErrorCode::InvalidState,
+                                           "group or rank is unavailable"));
+        } else if (view.members[rank].isActive()) {
+            promise->set_value(PGResult<void>{});
         } else {
             rank_active_promises_[group_id][rank].push_back(promise);
         }
@@ -277,7 +293,7 @@ PGResult<void> AgentHost::waitUntilRankActive(
                            "waitUntilRankActive timed out for rank " +
                                std::to_string(rank) + " in group " + group_id);
     }
-    return {};
+    return future.get();
 }
 
 PGResult<GroupId> AgentHost::registerGroup(
@@ -320,7 +336,25 @@ PGResult<GroupId> AgentHost::registerGroup(
 
             const auto& group_id = resp.view.group_id;
             communicators_.insert_or_assign(group_id, communicator);
-            runEffects(agent_.registerGroup(resp.view));
+            group_view_errors_.erase(group_id);
+            auto applied = runEffects(agent_.registerGroup(resp.view));
+            if (!applied) {
+                // initialize() has not yet received group_id; clean up the
+                // registry and remote membership here rather than its
+                // destructor.
+                communicators_.erase(group_id);
+                agent_.unregisterGroup(group_id);
+                group_view_errors_.erase(group_id);
+                UnregisterGroupRequest cleanup;
+                cleanup.group_id = group_id;
+                cleanup.rank = rank_;
+                cleanup.agent_session_id = agent_.getAgentSessionId();
+                auto removed =
+                    callAndCheck<&CoordinatorRpcService::unregisterGroup>(
+                        *rpc_client_, coordinator_addr_, std::move(cleanup));
+                if (!removed) LOG(WARNING) << removed.error().message;
+                return makePGError(std::move(applied).error());
+            }
             return group_id;
         });
 }
@@ -333,6 +367,7 @@ void AgentHost::detachCommunicator(GroupId group_id) {
 PGResult<void> AgentHost::unregisterGroup(GroupId group_id) {
     return executor_.postAndWait([this, group_id]() -> PGResult<void> {
         agent_.unregisterGroup(group_id);
+        group_view_errors_.erase(group_id);
 
         UnregisterGroupRequest req;
         req.group_id = group_id;
@@ -458,7 +493,7 @@ PGResult<SyncAfterFailureResponse> AgentHost::syncAfterFailure(
 
         if (response.status != SyncAfterFailureStatus::Rejected) {
             PG_TRY(auto effects, agent_.applyGroupView(response.view));
-            runEffects(effects);
+            PG_TRY(runEffects(effects));
         }
         return {};
     }));
@@ -490,10 +525,25 @@ void AgentHost::postViewUpdate(coro_rpc::context<ViewUpdateAck> ctx,
                           .applied = false,
                           .error_msg = ""};
         try {
+            // A detached communicator is on its unregister path. Let that
+            // existing path retire its barrier participation, rather than
+            // falsely acknowledging installation or failing its peers.
+            if (!communicators_.contains(group_id)) {
+                ctx.response_msg(std::move(ack));
+                return;
+            }
+            auto failed = group_view_errors_.find(group_id);
+            if (failed != group_view_errors_.end() &&
+                push.view.status != GroupStatus::Failed) {
+                ack.error_msg = failed->second.message;
+                ctx.response_msg(std::move(ack));
+                return;
+            }
             auto apply_result = agent_.handleViewUpdate(push);
             if (apply_result.has_value()) {
-                runEffects(std::move(apply_result).value());
-                ack.applied = true;
+                auto applied = runEffects(std::move(apply_result).value());
+                ack.applied = applied.has_value();
+                if (!applied) ack.error_msg = applied.error().message;
             } else {
                 ack.error_msg = std::move(apply_result).error().message;
             }
@@ -634,16 +684,11 @@ void AgentHost::startAgentRegistration(bool start_new_session) {
                 }
 
                 auto effects = agent_.applyRegisterAgentResponse(resp);
-                runEffects(effects);
-                if (last_effect_error_) {
-                    auto error = last_effect_error_;
-                    agent_.setCoordinatorConnection(
-                        AgentStateMachine::CoordinatorConnection::Disconnected);
-                    for (auto& p : agent_registration_promises_) {
-                        p->set_exception(error);
-                    }
-                    agent_registration_promises_.clear();
-                    return;
+                // A failed group is terminal for that communicator, not for
+                // the process-scoped Agent or the other restored groups.
+                auto applied = runEffects(effects);
+                if (!applied) {
+                    LOG(ERROR) << applied.error().message;
                 }
                 if (agent_.getCoordinatorConnection() !=
                     AgentStateMachine::CoordinatorConnection::Connected)
@@ -734,8 +779,25 @@ void AgentHost::tick() {
         });
 }
 
-void AgentHost::runEffects(const AgentApplyResult& effects) {
-    last_effect_error_ = nullptr;
+void AgentHost::failGroupWaiters(GroupId group_id, const PGError& error) {
+    group_view_errors_.try_emplace(group_id, error);
+    auto ready = group_ready_promises_.find(group_id);
+    if (ready != group_ready_promises_.end()) {
+        for (auto& promise : ready->second)
+            promise->set_value(makePGError(error));
+        group_ready_promises_.erase(ready);
+    }
+    auto active = rank_active_promises_.find(group_id);
+    if (active != rank_active_promises_.end()) {
+        for (auto& [_, promises] : active->second)
+            for (auto& promise : promises)
+                promise->set_value(makePGError(error));
+        rank_active_promises_.erase(active);
+    }
+}
+
+PGResult<void> AgentHost::runEffects(const AgentApplyResult& effects) {
+    std::optional<PGError> first_error;
     for (const auto& effect : effects) {
         std::visit(
             overloaded{
@@ -779,6 +841,7 @@ void AgentHost::runEffects(const AgentApplyResult& effects) {
                 },
                 [this](const ResetPeerState& e) {
                     for (auto& [group_id, communicator] : communicators_) {
+                        if (group_view_errors_.contains(group_id)) continue;
                         auto view = agent_.getGroupView(group_id);
                         for (int lr = 0;
                              lr < static_cast<int>(view.rank_order.size());
@@ -792,6 +855,7 @@ void AgentHost::runEffects(const AgentApplyResult& effects) {
                 },
                 [this](const NotifyLinkRefreshed& e) {
                     for (auto& [group_id, communicator] : communicators_) {
+                        if (group_view_errors_.contains(group_id)) continue;
                         auto view = agent_.getGroupView(group_id);
                         for (int lr = 0;
                              lr < static_cast<int>(view.rank_order.size());
@@ -817,33 +881,55 @@ void AgentHost::runEffects(const AgentApplyResult& effects) {
                         }
                     }
                 },
-                [this](const ApplyGroupStateToCommunicator& e) {
-                    auto fail_group_ready = [&](const char* message) {
-                        last_effect_error_ = std::current_exception();
-                        LOG(ERROR) << "[AGENT] applyGroupState failed for group "
-                                   << e.view.group_id << ": " << message;
-                        auto it = group_ready_promises_.find(e.view.group_id);
-                        if (it != group_ready_promises_.end()) {
-                            for (auto& p : it->second) {
-                                p->set_exception(last_effect_error_);
-                            }
-                            group_ready_promises_.erase(it);
-                        }
-                    };
+                [this, &first_error](const ApplyGroupStateToCommunicator& e) {
+                    const auto& group_id = e.view.group_id;
+                    auto comm = communicators_.find(group_id);
+                    if (comm == communicators_.end()) {
+                        // A detached communicator can no longer apply the view.
+                        PGError error{
+                            PGErrorCode::InvalidState,
+                            "communicator not found for group " + group_id};
+                        if (!first_error) first_error = error;
+                        failGroupWaiters(group_id, error);
+                        return;
+                    }
+                    PGResult<void> applied;
                     try {
-                        withCommunicator(e.view.group_id,
-                                         [&](auto communicator) {
-                                             communicator->applyGroupState(
-                                                 e.view, e.rank_states,
-                                                 e.rank_epochs, e.activatable);
-                                         });
+                        applied = comm->second->applyGroupState(
+                            e.view, e.rank_states, e.rank_epochs,
+                            e.activatable);
                     } catch (const std::exception& ex) {
-                        fail_group_ready(ex.what());
+                        applied =
+                            makePGError(PGErrorCode::InternalError, ex.what());
                     } catch (...) {
-                        fail_group_ready("unknown exception");
+                        applied =
+                            makePGError(PGErrorCode::InternalError,
+                                        "unknown view installation error");
+                    }
+                    if (!applied) {
+                        auto error = std::move(applied).error();
+                        LOG(ERROR) << "[AGENT] View installation failed group="
+                                   << group_id << ": " << error.message;
+                        auto invalidated = comm->second->failGroupView();
+                        if (!invalidated)
+                            LOG(ERROR) << invalidated.error().message;
+                        failGroupWaiters(group_id, error);
+                        if (!first_error) first_error = std::move(error);
+                        return;
+                    }
+                    // Only publish the Agent's authoritative state after the
+                    // communicator has installed it successfully.
+                    agent_.commitGroupView(e.view);
+                    if (e.view.status == GroupStatus::Failed) {
+                        failGroupWaiters(group_id,
+                                         {PGErrorCode::InvalidState,
+                                          e.view.failure_reason.value_or(
+                                              "coordinator rejected group view "
+                                              "installation")});
                     }
                 },
                 [this](const ApplyRankStateToCommunicator& e) {
+                    if (group_view_errors_.contains(e.group_id)) return;
                     withCommunicator(e.group_id, [&](auto communicator) {
                         communicator->applyRankStateUpdate(
                             e.rank, e.in_group_rank, e.state, e.rank_epoch,
@@ -851,6 +937,7 @@ void AgentHost::runEffects(const AgentApplyResult& effects) {
                     });
                 },
                 [this](const NotifyGroupReady& e) {
+                    if (group_view_errors_.contains(e.group_id)) return;
                     auto it = group_ready_promises_.find(e.group_id);
                     if (it == group_ready_promises_.end()) return;
                     auto view = agent_.getGroupView(e.group_id);
@@ -858,12 +945,14 @@ void AgentHost::runEffects(const AgentApplyResult& effects) {
                     group_ready_promises_.erase(it);
                 },
                 [this](const NotifyRanksActivated& e) {
+                    if (group_view_errors_.contains(e.group_id)) return;
                     auto it = rank_active_promises_.find(e.group_id);
                     if (it == rank_active_promises_.end()) return;
                     for (GlobalRank gr : e.ranks) {
                         auto rit = it->second.find(gr);
                         if (rit != it->second.end()) {
-                            for (auto& p : rit->second) p->set_value();
+                            for (auto& p : rit->second)
+                                p->set_value(PGResult<void>{});
                             it->second.erase(rit);
                         }
                     }
@@ -872,6 +961,8 @@ void AgentHost::runEffects(const AgentApplyResult& effects) {
             },
             effect);
     }
+    if (first_error) return makePGError(std::move(*first_error));
+    return {};
 }
 
 }  // namespace mooncake

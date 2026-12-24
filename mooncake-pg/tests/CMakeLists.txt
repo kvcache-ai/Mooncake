@@ -64,11 +64,12 @@ if(TARGET glog::glog)
     pg_recursive_doubling_selection_test
     recursive_doubling_selection_test.cpp
     ../src/control_plane/collective_selection.cpp)
-  target_compile_features(pg_recursive_doubling_selection_test PRIVATE cxx_std_20)
+  target_compile_features(pg_recursive_doubling_selection_test
+                          PRIVATE cxx_std_20)
   target_include_directories(pg_recursive_doubling_selection_test
                              PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
-  target_link_libraries(pg_recursive_doubling_selection_test
-                        PRIVATE gtest_main glog::glog)
+  target_link_libraries(pg_recursive_doubling_selection_test PRIVATE gtest_main
+                                                                     glog::glog)
   if(TARGET yalantinglibs::yalantinglibs)
     target_link_libraries(pg_recursive_doubling_selection_test
                           PRIVATE yalantinglibs::yalantinglibs)
@@ -77,8 +78,32 @@ if(TARGET glog::glog)
                                PRIVATE ${MOONCAKE_PG_YLT_INCLUDE_DIR})
   endif()
   gtest_discover_tests(pg_recursive_doubling_selection_test)
+  if(MOONCAKE_PG_HOST_TESTS_ONLY)
+    # Exercise the real coordinator and agent state machines without CUDA.
+    add_executable(
+      pg_view_update_host_test
+      group_resolution_test.cpp ../src/control_plane/agent.cpp
+      ../src/control_plane/coordinator.cpp
+      ../src/control_plane/collective_selection.cpp)
+    target_compile_features(pg_view_update_host_test PRIVATE cxx_std_20)
+    target_include_directories(pg_view_update_host_test
+                               PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+    target_link_libraries(pg_view_update_host_test PRIVATE gtest_main
+                                                           glog::glog pthread)
+    if(TARGET yalantinglibs::yalantinglibs)
+      target_link_libraries(pg_view_update_host_test
+                            PRIVATE yalantinglibs::yalantinglibs)
+    else()
+      target_include_directories(
+        pg_view_update_host_test SYSTEM
+        PRIVATE ${MOONCAKE_PG_YLT_INCLUDE_DIR}
+                ${MOONCAKE_PG_YLT_INCLUDE_DIR}/ylt/thirdparty)
+    endif()
+    gtest_discover_tests(pg_view_update_host_test)
+  endif()
 else()
-  message(STATUS "glog unavailable; skipping recursive-doubling selection tests")
+  message(
+    STATUS "glog unavailable; skipping recursive-doubling selection tests")
 endif()
 
 add_executable(pg_recursive_doubling_schedule_test
