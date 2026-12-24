@@ -72,6 +72,10 @@ Status ShmTransport::uninstall() {
             }
         }
         relocate_map_.clear();
+        for (auto &mapping : outgrown_mappings_) {
+            munmap(mapping.shm_addr, mapping.length);
+        }
+        outgrown_mappings_.clear();
         installed_ = false;
     }
     return Status::OK();
@@ -405,7 +409,8 @@ Status ShmTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
     bool mapping_found = false;
     if (target != relocate_map_.end()) {
         auto mapping = target->second.find(buffer->addr);
-        if (mapping != target->second.end()) {
+        if (mapping != target->second.end() &&
+            mapping->second.length >= buffer->length) {
             shm_addr = mapping->second.shm_addr;
             mapping_found = true;
         }
@@ -464,7 +469,12 @@ Status ShmTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
             OpenedShmEntry shm_entry;
             shm_entry.shm_addr = shm_addr;
             shm_entry.length = buffer->length;
-            relocate_map_[target_id][buffer->addr] = shm_entry;
+            auto [cached, inserted] =
+                relocate_map_[target_id].try_emplace(buffer->addr, shm_entry);
+            if (!inserted) {
+                outgrown_mappings_.push_back(cached->second);
+                cached->second = shm_entry;
+            }
         }
     }
 

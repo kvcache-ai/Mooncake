@@ -118,6 +118,7 @@ class ShmTransport : public Transport {
 
     RWSpinlock relocate_lock_;
     HashMap relocate_map_;
+    std::vector<OpenedShmEntry> outgrown_mappings_;
     std::shared_ptr<Config> conf_;
 
     std::string machine_id_;

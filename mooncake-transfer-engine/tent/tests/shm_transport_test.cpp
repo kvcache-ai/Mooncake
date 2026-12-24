@@ -521,6 +521,39 @@ TEST_F(ShmAllocationTest, PeerWriteLandsAtRegisteredOffset) {
     EXPECT_EQ(bytes_[0], 0x00);
 }
 
+TEST_F(ShmAllocationTest, PeerRemapsPrefixThatGrows) {
+    const auto base = reinterpret_cast<uint64_t>(base_);
+    ASSERT_TRUE(installLocalSegmentWithShm(*metadata_, options_.shm_path, base,
+                                           page_size_)
+                    .ok());
+    uint64_t prefix_address = base;
+    ASSERT_TRUE(ShmTransportTestPeer::relocate(transport_, prefix_address,
+                                               page_size_, LOCAL_SEGMENT_ID)
+                    .ok());
+
+    ASSERT_TRUE(installLocalSegmentWithShm(*metadata_, options_.shm_path, base,
+                                           2 * page_size_)
+                    .ok());
+    uint64_t second_page_address = base + page_size_;
+    ASSERT_TRUE(ShmTransportTestPeer::relocate(transport_, second_page_address,
+                                               page_size_, LOCAL_SEGMENT_ID)
+                    .ok());
+    ASSERT_NE(second_page_address, prefix_address + page_size_)
+        << "the one-page mapping was reused for the second page";
+    std::memset(reinterpret_cast<void*>(second_page_address), 0xAB, 16);
+    EXPECT_EQ(bytes_[page_size_], 0xAB);
+    EXPECT_EQ(bytes_[0], 0x00);
+
+    auto* prefix_mapping = reinterpret_cast<unsigned char*>(prefix_address);
+    unsigned char residency = 0;
+    ASSERT_EQ(mincore(prefix_mapping, page_size_, &residency), 0);
+    prefix_mapping[0] = 0xCD;
+    EXPECT_EQ(bytes_[0], 0xCD);
+
+    ASSERT_TRUE(transport_.uninstall().ok());
+    EXPECT_EQ(mincore(prefix_mapping, page_size_, &residency), -1);
+}
+
 TEST_F(ShmAllocationTest, AcceptsSharedMemoryCreatedOutsideTheTransport) {
     ScopedShmFile external(page_size_);
     std::vector<char> mapping(page_size_);
