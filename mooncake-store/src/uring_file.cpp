@@ -946,20 +946,6 @@ UringFile::~UringFile() {
 // Helpers
 // ---------------------------------------------------------------------------
 
-void* UringFile::alloc_aligned_buffer(size_t size) const {
-    size_t aligned = ((size + ALIGNMENT_ - 1) / ALIGNMENT_) * ALIGNMENT_;
-    void* ptr = nullptr;
-    if (posix_memalign(&ptr, ALIGNMENT_, aligned) != 0) {
-        LOG(ERROR) << "[UringFile] posix_memalign(" << aligned << ") failed";
-        return nullptr;
-    }
-    return ptr;
-}
-
-void UringFile::free_aligned_buffer(void* ptr) const {
-    if (ptr) free(ptr);
-}
-
 void UringFile::record_ring_errno() {
     record_sys_errno(SharedUringRing::instance().cqe_errno());
 }
@@ -985,6 +971,47 @@ size_t cached_device_single_sqe_write_max(dev_t dev) {
     const size_t limit = detail::read_device_single_sqe_write_max(dev);
     if (cache.size() < kMaxCachedDevices) cache.emplace(dev, limit);
     return limit;
+}
+
+struct AlignedBufferDeleter {
+    void operator()(void* ptr) const {
+        if (ptr) free(ptr);
+    }
+};
+using AlignedBufferPtr = std::unique_ptr<void, AlignedBufferDeleter>;
+
+// Reuse a per-thread 4 KiB-aligned O_DIRECT bounce buffer up to
+// kMaxRetainedBounceBytes so repeated unaligned I/O avoids
+// mmap/page-fault/munmap churn. Larger requests fall back to a one-shot
+// allocation owned by the caller.
+char* get_bounce_buffer(size_t aligned_len, AlignedBufferPtr& owned) {
+    constexpr size_t kBounceAlignment = 4096;
+    constexpr size_t kMaxRetainedBounceBytes = 8 * 1024 * 1024;
+    auto alloc = [](size_t bytes) -> void* {
+        void* p = nullptr;
+        if (posix_memalign(&p, kBounceAlignment, bytes) != 0) {
+            LOG(ERROR) << "[UringFile] posix_memalign(" << bytes << ") failed";
+            return nullptr;
+        }
+        return p;
+    };
+
+    if (aligned_len > kMaxRetainedBounceBytes) {
+        void* p = alloc(aligned_len);
+        if (!p) return nullptr;
+        owned.reset(p);
+        return static_cast<char*>(p);
+    }
+
+    thread_local AlignedBufferPtr cached;
+    thread_local size_t capacity = 0;
+    if (capacity < aligned_len) {
+        void* p = alloc(aligned_len);
+        if (!p) return nullptr;
+        cached.reset(p);
+        capacity = aligned_len;
+    }
+    return static_cast<char*>(cached.get());
 }
 }  // namespace
 
@@ -1026,25 +1053,23 @@ tl::expected<size_t, ErrorCode> UringFile::write(std::span<const char> data,
     if (fd_ < 0) return make_error<size_t>(ErrorCode::FILE_NOT_FOUND);
     if (length == 0) return make_error<size_t>(ErrorCode::FILE_INVALID_BUFFER);
 
-    void* bounce = nullptr;
+    AlignedBufferPtr owned_bounce;
     const char* src = data.data();
     size_t write_len = length;
 
     if (use_direct_io_) {
+        static_assert(ALIGNMENT_ == 4096);
         write_len = ((length + ALIGNMENT_ - 1) / ALIGNMENT_) * ALIGNMENT_;
-        bounce = alloc_aligned_buffer(write_len);
+        char* bounce = get_bounce_buffer(write_len, owned_bounce);
         if (!bounce) return make_error<size_t>(ErrorCode::FILE_WRITE_FAIL);
         std::memcpy(bounce, data.data(), length);
         if (write_len > length)
-            std::memset(static_cast<char*>(bounce) + length, 0,
-                        write_len - length);
-        src = static_cast<char*>(bounce);
+            std::memset(bounce + length, 0, write_len - length);
+        src = bounce;
     }
 
     auto res = SharedUringRing::instance().write(
         fd_, src, write_len, 0, should_use_single_sqe(write_len, 0));
-
-    if (bounce) free_aligned_buffer(bounce);
 
     if (!res) {
         record_ring_errno();
@@ -1065,15 +1090,16 @@ tl::expected<size_t, ErrorCode> UringFile::read(std::string& buffer,
     if (fd_ < 0) return make_error<size_t>(ErrorCode::FILE_NOT_FOUND);
     if (length == 0) return make_error<size_t>(ErrorCode::FILE_INVALID_BUFFER);
 
-    void* bounce = nullptr;
+    AlignedBufferPtr owned_bounce;
+    char* bounce = nullptr;
     char* read_ptr = nullptr;
     size_t read_len = length;
 
     if (use_direct_io_) {
         read_len = ((length + ALIGNMENT_ - 1) / ALIGNMENT_) * ALIGNMENT_;
-        bounce = alloc_aligned_buffer(read_len);
+        bounce = get_bounce_buffer(read_len, owned_bounce);
         if (!bounce) return make_error<size_t>(ErrorCode::FILE_READ_FAIL);
-        read_ptr = static_cast<char*>(bounce);
+        read_ptr = bounce;
     } else {
         buffer.resize(length);
         read_ptr = buffer.data();
@@ -1081,12 +1107,9 @@ tl::expected<size_t, ErrorCode> UringFile::read(std::string& buffer,
 
     auto res = SharedUringRing::instance().read(fd_, read_ptr, read_len, 0);
 
-    if (use_direct_io_) {
-        if (res) {
-            size_t actual = std::min(res.value(), length);
-            buffer.assign(static_cast<char*>(bounce), actual);
-        }
-        free_aligned_buffer(bounce);
+    if (use_direct_io_ && res) {
+        size_t actual = std::min(res.value(), length);
+        buffer.assign(bounce, actual);
     }
 
     if (!res) {
@@ -1194,13 +1217,6 @@ bool IsIovecRegionAligned(const iovec* iov, int iovcnt, off_t offset,
     return true;
 }
 
-struct AlignedBufferDeleter {
-    void operator()(void* ptr) const {
-        if (ptr) free(ptr);
-    }
-};
-using AlignedBufferPtr = std::unique_ptr<void, AlignedBufferDeleter>;
-
 void CopyFromIovec(char* dst, const iovec* iov, int iovcnt) {
     for (int i = 0; i < iovcnt; ++i) {
         std::memcpy(dst, iov[i].iov_base, iov[i].iov_len);
@@ -1243,32 +1259,49 @@ tl::expected<size_t, ErrorCode> UringFile::vector_write(const iovec* iov,
         const size_t span = head + total;
         const size_t aligned_len =
             ((span + ALIGNMENT_ - 1) / ALIGNMENT_) * ALIGNMENT_;
+        const size_t tail = aligned_len - span;
 
-        AlignedBufferPtr bounce(alloc_aligned_buffer(aligned_len));
+        AlignedBufferPtr owned_bounce;
+        char* bounce = get_bounce_buffer(aligned_len, owned_bounce);
         if (!bounce) return make_error<size_t>(ErrorCode::FILE_WRITE_FAIL);
 
         // Preserve bytes outside [offset, offset+total) within the aligned
-        // region; otherwise padding would clobber neighboring data.
-        const bool needs_rmw = (head != 0) || (aligned_len != total);
-        if (needs_rmw) {
-            auto read_res = SharedUringRing::instance().read(
-                fd_, bounce.get(), aligned_len, aligned_off);
+        // region; only the first and last blocks can hold neighboring data,
+        // because the payload overwrites every full block in between.
+        UringFile::ReadDesc edge_reads[2];
+        int edge_cnt = 0;
+        if (head != 0 || (tail != 0 && aligned_len == ALIGNMENT_)) {
+            edge_reads[edge_cnt++] =
+                UringFile::ReadDesc{bounce, ALIGNMENT_, aligned_off};
+        }
+        if (tail != 0 && aligned_len > ALIGNMENT_) {
+            const size_t tail_pos = aligned_len - ALIGNMENT_;
+            edge_reads[edge_cnt++] = UringFile::ReadDesc{
+                bounce + tail_pos, ALIGNMENT_,
+                aligned_off + static_cast<off_t>(tail_pos)};
+        }
+
+        if (edge_cnt > 0) {
+            auto read_res = this->batch_read(edge_reads, edge_cnt);
             if (!read_res) {
-                // A real read error must not proceed with a zero-filled
+                // A real read error must not proceed with an unpopulated
                 // bounce buffer — that would silently corrupt neighbors.
-                record_ring_errno();
                 return make_error<size_t>(ErrorCode::FILE_READ_FAIL);
             }
-            if (read_res.value() < aligned_len) {
-                // EOF / short read: only zero the unread suffix.
-                std::memset(static_cast<char*>(bounce.get()) + read_res.value(),
-                            0, aligned_len - read_res.value());
+            for (int i = 0; i < edge_cnt; ++i) {
+                if (edge_reads[i].bytes_read < ALIGNMENT_) {
+                    // EOF / short read: zero the unread suffix so reused
+                    // bounce bytes cannot leak into the written file.
+                    std::memset(static_cast<char*>(edge_reads[i].buf) +
+                                    edge_reads[i].bytes_read,
+                                0, ALIGNMENT_ - edge_reads[i].bytes_read);
+                }
             }
         }
-        CopyFromIovec(static_cast<char*>(bounce.get()) + head, iov, iovcnt);
+        CopyFromIovec(bounce + head, iov, iovcnt);
 
         res = SharedUringRing::instance().write(
-            fd_, bounce.get(), aligned_len, aligned_off,
+            fd_, bounce, aligned_len, aligned_off,
             should_use_single_sqe(aligned_len, aligned_off));
 
         if (res && res.value() >= span) {
@@ -1321,14 +1354,14 @@ tl::expected<size_t, ErrorCode> UringFile::vector_read(const iovec* iov,
         const size_t aligned_len =
             ((span + ALIGNMENT_ - 1) / ALIGNMENT_) * ALIGNMENT_;
 
-        AlignedBufferPtr bounce(alloc_aligned_buffer(aligned_len));
+        AlignedBufferPtr owned_bounce;
+        char* bounce = get_bounce_buffer(aligned_len, owned_bounce);
         if (!bounce) return make_error<size_t>(ErrorCode::FILE_READ_FAIL);
 
-        res = SharedUringRing::instance().read(fd_, bounce.get(), aligned_len,
+        res = SharedUringRing::instance().read(fd_, bounce, aligned_len,
                                                aligned_off);
         if (res && res.value() >= span) {
-            CopyToIovec(static_cast<char*>(bounce.get()) + head,
-                        const_cast<iovec*>(iov), iovcnt);
+            CopyToIovec(bounce + head, const_cast<iovec*>(iov), iovcnt);
             res = expected_bytes;
         } else if (res) {
             res = make_error<size_t>(ErrorCode::FILE_READ_FAIL);

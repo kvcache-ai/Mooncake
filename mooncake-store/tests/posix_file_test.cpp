@@ -1551,6 +1551,235 @@ TEST_F(PosixFileTest, UringDirectWriteRoundTrip) {
 
     unlink(path.c_str());
 }
+
+TEST_F(PosixFileTest, UringVectorWriteEdgeRmwPreservesNeighbors) {
+    if (!UringAvailable()) GTEST_SKIP() << "io_uring is unavailable";
+    struct UnlinkOnExit {
+        std::string path;
+        ~UnlinkOnExit() { unlink(path.c_str()); }
+    } cleanup{"uring_edge_rmw_" + std::to_string(getpid()) + ".tmp"};
+    const std::string& path = cleanup.path;
+    unlink(path.c_str());
+
+    constexpr size_t kFileSize = 32 * 1024;  // 8 x 4 KiB blocks
+    std::string expected(kFileSize, '\0');
+    for (size_t i = 0; i < kFileSize; ++i) {
+        expected[i] = static_cast<char>(0xA0 + (i % 29));
+    }
+
+    int fd =
+        open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC | O_DIRECT | O_CLOEXEC,
+             0644);
+    if (fd < 0 && errno == EINVAL) {
+        GTEST_SKIP() << "filesystem does not support O_DIRECT";
+    }
+    ASSERT_GE(fd, 0) << strerror(errno);
+
+    UringFile file(path, fd, 32, true);
+    auto init_res = file.write(expected, expected.size());
+    ASSERT_TRUE(init_res) << toString(init_res.error());
+    EXPECT_EQ(*init_res, expected.size());
+
+    struct Case {
+        off_t offset;
+        size_t len;
+        char fill;
+    };
+    const std::vector<Case> cases = {
+        // 1. Head=0, tail=0 (unaligned iov pointer only -> 0 edge reads).
+        {4096, 8192, 0x11},
+        // 2. Single 4 KiB block with both head and tail unaligned.
+        {100, 500, 0x22},
+        // 3. Multi-block, head-only unaligned.
+        {4096 + 333, 8192 - 333, 0x33},
+        // 4. Multi-block, tail-only unaligned.
+        {8192, 8192 + 555, 0x44},
+        // 5. Multi-block, both head and tail unaligned (batch_read of 2).
+        {4096 + 777, 16384 + 321, 0x55},
+    };
+
+    for (const auto& c : cases) {
+        // Allocate +1 byte so payload.data() + 1 is guaranteed unaligned.
+        std::vector<char> payload(c.len + 1, c.fill);
+        for (size_t i = 0; i < c.len; ++i) {
+            payload[i + 1] =
+                static_cast<char>(c.fill ^ static_cast<char>(i & 0x1F));
+        }
+        iovec iov{payload.data() + 1, c.len};
+        auto wres = file.vector_write(&iov, 1, c.offset);
+        ASSERT_TRUE(wres) << "offset=" << c.offset << " len=" << c.len
+                          << " err=" << toString(wres.error());
+        EXPECT_EQ(*wres, c.len);
+
+        std::memcpy(expected.data() + c.offset, payload.data() + 1, c.len);
+
+        std::string actual;
+        auto rres = file.read(actual, kFileSize);
+        ASSERT_TRUE(rres) << toString(rres.error());
+        ASSERT_EQ(actual.size(), kFileSize);
+        EXPECT_EQ(actual, expected)
+            << "mismatch after write offset=" << c.offset << " len=" << c.len;
+    }
+}
+
+TEST_F(PosixFileTest, UringBounceBufferReuseZeroFillsPastEofAndOversizedIo) {
+    if (!UringAvailable()) GTEST_SKIP() << "io_uring is unavailable";
+    struct UnlinkOnExit {
+        std::vector<std::string> paths;
+        ~UnlinkOnExit() {
+            for (const auto& p : paths) unlink(p.c_str());
+        }
+    } cleanup{{"uring_bounce_dirty_" + std::to_string(getpid()) + ".tmp",
+               "uring_bounce_target_" + std::to_string(getpid()) + ".tmp",
+               "uring_bounce_short_" + std::to_string(getpid()) + ".tmp",
+               "uring_bounce_write_" + std::to_string(getpid()) + ".tmp"}};
+    const std::string& dirty_path = cleanup.paths[0];
+    const std::string& target_path = cleanup.paths[1];
+    const std::string& short_path = cleanup.paths[2];
+    const std::string& write_path = cleanup.paths[3];
+    for (const auto& p : cleanup.paths) unlink(p.c_str());
+
+    auto open_direct = [](const std::string& p) {
+        return open(p.c_str(),
+                    O_CREAT | O_RDWR | O_TRUNC | O_DIRECT | O_CLOEXEC, 0644);
+    };
+    auto read_all = [](const std::string& p, size_t n) {
+        std::string buf(n, '\x7F');
+        int rfd = open(p.c_str(), O_RDONLY | O_CLOEXEC);
+        if (rfd >= 0) {
+            ssize_t got = pread(rfd, buf.data(), n, 0);
+            close(rfd);
+            if (got >= 0) buf.resize(static_cast<size_t>(got));
+        }
+        return buf;
+    };
+
+    int dirty_fd = open_direct(dirty_path);
+    if (dirty_fd < 0 && errno == EINVAL) {
+        GTEST_SKIP() << "filesystem does not support O_DIRECT";
+    }
+    ASSERT_GE(dirty_fd, 0) << strerror(errno);
+
+    // 1. Poison the thread-local bounce buffer with 0xDD.
+    {
+        UringFile dirty_file(dirty_path, dirty_fd, 32, true);
+        std::vector<char> poison(64 * 1024 + 1, static_cast<char>(0xDD));
+        iovec iov{poison.data() + 1, 64 * 1024};
+        auto res = dirty_file.vector_write(&iov, 1, 0);
+        ASSERT_TRUE(res) << toString(res.error());
+        EXPECT_EQ(*res, 64u * 1024u);
+    }
+
+    // 2. Write past EOF on a fresh file: unread head/tail bytes must be zero,
+    // not 0xDD leaked from the reused bounce buffer.
+    {
+        int fd = open_direct(target_path);
+        ASSERT_GE(fd, 0) << strerror(errno);
+        UringFile file(target_path, fd, 32, true);
+
+        std::string first(5000, 'A');
+        iovec iov1{first.data(), first.size()};
+        auto w1 = file.vector_write(&iov1, 1, 0);
+        ASSERT_TRUE(w1) << toString(w1.error());
+        EXPECT_EQ(*w1, first.size());
+
+        std::string second(5000, 'B');
+        iovec iov2{second.data(), second.size()};
+        auto w2 = file.vector_write(&iov2, 1, 8192 + 300);
+        ASSERT_TRUE(w2) << toString(w2.error());
+        EXPECT_EQ(*w2, second.size());
+
+        std::string expected(16384, '\0');
+        std::memcpy(expected.data(), first.data(), first.size());
+        std::memcpy(expected.data() + 8192 + 300, second.data(), second.size());
+        EXPECT_EQ(read_all(target_path, 16384), expected);
+    }
+
+    // 3. Mid-block EOF: head block returns a partial short read (904 B),
+    // tail block hits full EOF (0 B). Existing prefix survives and unread tail
+    // is zero-filled.
+    {
+        int init_fd = open(short_path.c_str(),
+                           O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0644);
+        ASSERT_GE(init_fd, 0) << strerror(errno);
+        std::string initial(5000, 'M');
+        ASSERT_EQ(pwrite(init_fd, initial.data(), initial.size(), 0), 5000);
+        close(init_fd);
+
+        int fd = open(short_path.c_str(), O_RDWR | O_DIRECT | O_CLOEXEC);
+        ASSERT_GE(fd, 0) << strerror(errno);
+        UringFile file(short_path, fd, 32, true);
+
+        std::string patch(5000, 'N');
+        iovec iov{patch.data(), patch.size()};
+        auto wres = file.vector_write(&iov, 1, 4500);
+        ASSERT_TRUE(wres) << toString(wres.error());
+        EXPECT_EQ(*wres, patch.size());
+
+        std::string expected(12288, '\0');
+        std::memcpy(expected.data(), initial.data(), 4500);
+        std::memcpy(expected.data() + 4500, patch.data(), patch.size());
+        EXPECT_EQ(read_all(short_path, 12288), expected);
+    }
+
+    // 4. UringFile::write / read also zero-pad and round-trip cleanly after
+    // bounce reuse.
+    {
+        int fd = open_direct(write_path);
+        ASSERT_GE(fd, 0) << strerror(errno);
+        UringFile file(write_path, fd, 32, true);
+        const std::string small(500, 'C');
+        auto wres = file.write(small, small.size());
+        ASSERT_TRUE(wres) << toString(wres.error());
+        EXPECT_EQ(*wres, small.size());
+
+        std::string out;
+        auto rres = file.read(out, small.size());
+        ASSERT_TRUE(rres) << toString(rres.error());
+        EXPECT_EQ(out, small);
+
+        std::string raw = read_all(write_path, 4096);
+        ASSERT_EQ(raw.size(), 4096u);
+        EXPECT_EQ(raw.substr(0, small.size()), small);
+        EXPECT_EQ(raw.substr(small.size()), std::string(4096 - small.size(), 0));
+    }
+
+    // 5. Oversized (> 8 MiB retained cap) unaligned vector_write + vector_read
+    // falls back to a one-shot allocation and preserves neighbors.
+    {
+        int fd = open_direct(target_path);
+        ASSERT_GE(fd, 0) << strerror(errno);
+        UringFile file(target_path, fd, 32, true);
+
+        constexpr size_t kBigLen = 9 * 1024 * 1024 + 123;
+        constexpr off_t kOffset = 77;
+        const std::string prefix(kOffset, 'P');
+        iovec prefix_iov{const_cast<char*>(prefix.data()), prefix.size()};
+        ASSERT_TRUE(file.vector_write(&prefix_iov, 1, 0));
+
+        std::string big(kBigLen, '\0');
+        for (size_t i = 0; i < kBigLen; ++i) {
+            big[i] = static_cast<char>((i * 31 + 7) & 0xFF);
+        }
+        iovec wiov{big.data(), big.size()};
+        auto wres = file.vector_write(&wiov, 1, kOffset);
+        ASSERT_TRUE(wres) << toString(wres.error());
+        EXPECT_EQ(*wres, kBigLen);
+
+        std::string read_back(kBigLen, '\0');
+        iovec riov{read_back.data(), read_back.size()};
+        auto rres = file.vector_read(&riov, 1, kOffset);
+        ASSERT_TRUE(rres) << toString(rres.error());
+        EXPECT_EQ(*rres, kBigLen);
+        EXPECT_EQ(read_back, big);
+
+        std::string check_prefix(kOffset, '\0');
+        iovec piov{check_prefix.data(), check_prefix.size()};
+        auto pres = file.vector_read(&piov, 1, 0);
+        ASSERT_TRUE(pres) << toString(pres.error());
+        EXPECT_EQ(check_prefix, prefix);
+    }
+}
 #endif
 
 TEST(UringWritePolicyTest, ExtendingDirectWriteOnLocalDeviceUsesOneSqe) {
