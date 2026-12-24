@@ -138,9 +138,10 @@ bool OffloadManager::TryDeliverMirror(OffloadTask& task, size_t mirror_idx) {
 
 std::optional<OffloadManager::MirrorState> OffloadManager::TryEndMirror(
     OffloadTask& task, size_t mirror_idx, bool pending_only) {
-    if (!TryAdvanceGateToActive(task)) {
-        return std::nullopt;
-    }
+    // Do NOT advance cancel_gate here: ending a pending mirror on one client
+    // (e.g. HandleHeartbeat(false) / UnregisterClient) does not deliver any
+    // mirror to a worker, so TryCancelPending must still succeed for any
+    // remaining pending mirrors. Only TryDeliverMirror advances cancel_gate.
     Mirror& mirror = task.mirrors[mirror_idx];
     MirrorState cur = mirror.state.load(std::memory_order_acquire);
     while (cur != MirrorState::kEnded) {
@@ -652,7 +653,7 @@ bool OffloadManager::AllFull() const {
         }
         const size_t objects = q.counted_total.load(std::memory_order_acquire);
         const bool stalled =
-            objects > 0 &&
+            window_ns > 0 && objects > 0 &&
             (now_ns - q.last_progress_ns.load(std::memory_order_acquire)) >
                 window_ns;
         if (!stalled && objects < evict_config_.owner_room &&
@@ -1050,16 +1051,18 @@ bool OffloadManager::TryCancelPending(const TenantId& tenant_id,
             return true;
         }
         // Single atomic CAS linearizes strict all-or-nothing cancel against
-        // concurrent HandleHeartbeat(true) with zero ClientQueue locks.
+        // concurrent HandleHeartbeat(true) (TryDeliverMirror) with zero
+        // ClientQueue locks. Transition each mirror via CAS (TryEndMirror) so
+        // a concurrent HandleHeartbeat(false) / UnregisterClient cannot
+        // double-release counters.
         uint8_t expected = kGateAllPending;
         if (!task.cancel_gate.compare_exchange_strong(
                 expected, kGateCancelled, std::memory_order_acq_rel,
                 std::memory_order_acquire)) {
             return false;
         }
-        for (auto& mirror : task.mirrors) {
-            mirror.state.store(MirrorState::kEnded, std::memory_order_release);
-            ReleaseEndedMirrorCounters(task, mirror, MirrorState::kPending);
+        for (size_t i = 0; i < task.mirrors.size(); ++i) {
+            (void)TryEndMirror(task, i, /*pending_only=*/true);
         }
         if (!task.mirrors.empty()) {
             cancelled_client_str = task.mirrors.front().client->client_id_str;

@@ -576,8 +576,9 @@ TEST_F(OffloadManagerTest, ReapExpiredClearsTrackedUntrackedAndStaleRetries) {
     EXPECT_FALSE(mgr.HasActiveOffload(TenantId("t"), "untracked"));
     EXPECT_EQ(r_tracked.get_refcnt(), 0u);
     EXPECT_EQ(r_untracked.get_refcnt(), 0u);
-    EXPECT_TRUE(mgr.IsRetryDue(TenantId("t"), "backed_off",
-                               t0 + std::chrono::seconds(20)));
+    // Querying at `t0` (before the `t0 + 5s` backoff) verifies the retry entry
+    // was actually erased by ReapExpired, not merely past its deadline.
+    EXPECT_TRUE(mgr.IsRetryDue(TenantId("t"), "backed_off", t0));
     EXPECT_EQ(StateOf(mgr, c.client_id).objects(), 0u);
 }
 
@@ -817,10 +818,12 @@ TEST_F(OffloadManagerTest, ReapExpiredWatermarkDoesNotSkipConcurrentInserts) {
             EXPECT_FALSE(mgr.HasActiveOffload(TenantId("t"), key))
                 << "round=" << round << " key=" << key;
             EXPECT_EQ(later_replicas[i].get_refcnt(), 0u);
+            // Querying at `due_at` (before `later_at - 2s`) verifies the retry
+            // entry was actually pruned rather than merely past its deadline.
             EXPECT_TRUE(mgr.IsRetryDue(TenantId("t"),
                                        "later_retry_" + std::to_string(round) +
                                            "_" + std::to_string(i),
-                                       later_at + std::chrono::seconds(10)));
+                                       due_at));
         }
         EXPECT_EQ(StateOf(mgr, c.client_id).objects(), 0u);
     }
@@ -900,6 +903,103 @@ TEST_F(OffloadManagerTest,
 
     stop.store(true, std::memory_order_relaxed);
     hb_worker.join();
+}
+
+TEST_F(OffloadManagerTest,
+       TwoMirrorTryCancelPendingSucceedsAfterOneClientDisablesOrUnregisters) {
+    for (const bool unregister_first : {false, true}) {
+        SCOPED_TRACE(unregister_first ? "unregister" : "heartbeat_false");
+        auto c1 = AddClient(UUID{40, 1}, "seg-2m-1", 0x600000000ULL);
+        auto c2 = AddClient(UUID{40, 2}, "seg-2m-2", 0x610000000ULL);
+        auto mgr = MakeManager();
+        ASSERT_EQ(mgr.RegisterClient(c1.client_id, true), ErrorCode::OK);
+        ASSERT_EQ(mgr.RegisterClient(c2.client_id, true), ErrorCode::OK);
+
+        Replica r1 = MakeMemoryReplica(c1, 64);
+        Replica r2 = MakeMemoryReplica(c2, 64);
+        Replica* sources[2] = {&r1, &r2};
+
+        auto opts = UntrackedOpts(100);
+        opts.best_effort_mirrors = true;
+        ASSERT_EQ(
+            mgr.Start(TenantId("t"), "k2m",
+                      std::span<Replica* const>(sources, 2), opts, Clock::now())
+                .result,
+            Pushed::Result::kQueued);
+        ASSERT_EQ(r1.get_refcnt(), 1u);
+        ASSERT_EQ(r2.get_refcnt(), 1u);
+
+        // End mirror 0 on c1 without delivering any mirror to a worker.
+        if (unregister_first) {
+            ASSERT_TRUE(mgr.UnregisterClient(c1.client_id).has_value());
+        } else {
+            auto hb = mgr.HandleHeartbeat(c1.client_id, false);
+            ASSERT_TRUE(hb.has_value());
+            EXPECT_TRUE(hb->tasks.empty());
+        }
+
+        // Mirror 1 on c2 is still pending (never delivered), so
+        // TryCancelPending must still succeed and release all pins/counters.
+        EXPECT_TRUE(mgr.TryCancelPending(TenantId("t"), "k2m"));
+        EXPECT_FALSE(mgr.HasActiveOffload(TenantId("t"), "k2m"));
+        EXPECT_EQ(r1.get_refcnt(), 0u);
+        EXPECT_EQ(r2.get_refcnt(), 0u);
+        // Subsequent heartbeat on c2 must deliver nothing.
+        auto hb2 = mgr.HandleHeartbeat(c2.client_id, true);
+        ASSERT_TRUE(hb2.has_value());
+        EXPECT_TRUE(hb2->tasks.empty());
+        // Verify pending_size on c2 (and c1 if still registered) is cleanly 0
+        // (neither leaked nor double-decremented to SIZE_MAX).
+        Replica r2_check = MakeMemoryReplica(c2, 64);
+        Replica* p2 = &r2_check;
+        EXPECT_EQ(mgr.Start(TenantId("t"), "k2m_after",
+                            std::span<Replica* const>(&p2, 1),
+                            UntrackedOpts(/*pending_limit=*/1), Clock::now())
+                      .result,
+                  Pushed::Result::kQueued);
+        EXPECT_TRUE(mgr.TryCancelPending(TenantId("t"), "k2m_after"));
+        if (!unregister_first) {
+            ASSERT_TRUE(mgr.HandleHeartbeat(c1.client_id, true).has_value());
+            Replica r1_check = MakeMemoryReplica(c1, 64);
+            Replica* p1 = &r1_check;
+            EXPECT_EQ(
+                mgr.Start(TenantId("t"), "k1m_after",
+                          std::span<Replica* const>(&p1, 1),
+                          UntrackedOpts(/*pending_limit=*/1), Clock::now())
+                    .result,
+                Pushed::Result::kQueued);
+            EXPECT_TRUE(mgr.TryCancelPending(TenantId("t"), "k1m_after"));
+        }
+    }
+}
+
+TEST_F(OffloadManagerTest, AllFullRespectsZeroStallWindow) {
+    auto c = AddClient(UUID{41, 1}, "seg-zero-stall", 0x620000000ULL);
+    auto mgr = MakeManager(
+        /*ordered=*/false,
+        {.async_enabled = true,
+         .owner_room = 4,
+         .stall_window = std::chrono::milliseconds(0)},
+        std::chrono::seconds(60), /*queue_limit=*/16);
+    ASSERT_EQ(mgr.RegisterClient(c.client_id, true), ErrorCode::OK);
+
+    Replica r = MakeMemoryReplica(c, 64);
+    Replica* p = &r;
+    auto opts = TrackedOpts(4, std::chrono::milliseconds(0));
+    ASSERT_EQ(mgr.Start(TenantId("t"), "k_zero_stall",
+                        std::span<Replica* const>(&p, 1), opts, Clock::now())
+                  .result,
+              Pushed::Result::kQueued);
+
+    // Wait briefly so steady clock advances past last_progress_ns.
+    const auto start = std::chrono::steady_clock::now();
+    while (std::chrono::steady_clock::now() == start) {
+        std::this_thread::yield();
+    }
+
+    // With stall_window == 0 (no stall gate) and objects (1) < owner_room (4),
+    // AllFull() must return false.
+    EXPECT_FALSE(mgr.AllFull());
 }
 
 }  // namespace
