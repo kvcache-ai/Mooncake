@@ -325,12 +325,12 @@ class RdmaTransportTestPeer {
     }
 
     // Rail monitor a worker lane created for a peer. Null until the first
-    // path is generated, because getOrCreateRail() runs on demand.
+    // path is generated, because rails are created on demand.
     static std::shared_ptr<RailMonitor> findRail(
         Workers& workers, size_t worker_id, const std::string& machine_id) {
         auto& rails = workers.worker_context_[worker_id].rails;
         auto it = rails.find(machine_id);
-        return it == rails.end() ? nullptr : it->second;
+        return it == rails.end() ? nullptr : it->second.monitor;
     }
 
     static bool affinityMissWarned(Workers& workers) {
@@ -346,7 +346,7 @@ class RdmaTransportTestPeer {
         auto it = workers.worker_context_[0].rails.find(machine_id);
         return it == workers.worker_context_[0].rails.end()
                    ? nullptr
-                   : it->second->local();
+                   : it->second.monitor->local();
     }
     static void retireSweptSlice(Workers& workers, WorkerContext& self,
                                  RdmaSlice* slice, uint64_t now_ns,
@@ -5084,6 +5084,41 @@ TEST_F(RdmaWorkersSharedQpTest,
     EXPECT_EQ(cq_.getQuota(), 5);
 }
 
+TEST_F(RdmaWorkersSharedQpTest, PostedSlicesShareTheirEndpointReference) {
+    RdmaEndPointTestPeer::markReady(endpoint_);
+    std::vector<RdmaSlice*> first, second;
+    for (int index = 0; index < 3; ++index) first.push_back(makeSlice());
+    for (int index = 0; index < 2; ++index) second.push_back(makeSlice());
+
+    ASSERT_EQ(endpoint_->submitSlices(first, /*qp_index=*/0, nullptr), 3);
+    ASSERT_EQ(endpoint_->submitSlices(second, /*qp_index=*/0, nullptr), 2);
+    for (auto* slice : {first[0], first[2], second[0], second[1]}) {
+        EXPECT_TRUE(slice->ep_weak_ptr.refersTo(endpoint_));
+        // The five slices and the posting thread.
+        EXPECT_EQ(slice->ep_weak_ptr.shareCount(), 6);
+    }
+}
+
+// Slices own the monitor, so it outlives the worker, but handing it to a
+// slice leaves the monitor's own reference count alone.
+TEST(WorkerRailTest, GroupsOfSlicesShareAReferenceToTheMonitor) {
+    RdmaTransportTestPeer::WorkerContext::Rail rail;
+    std::weak_ptr<RailMonitor> monitor = rail.monitor;
+    std::vector<std::shared_ptr<RailMonitor>> held;
+    for (int i = 0; i < 2 * kSlicesPerSharedRef; ++i) {
+        held.push_back(rail.forSlice());
+        ASSERT_EQ(held.back(), rail.monitor);
+    }
+    EXPECT_EQ(rail.monitor.use_count(), 3);  // the worker and two groups
+    EXPECT_EQ(held.front().use_count(), kSlicesPerSharedRef);
+
+    rail = {};
+    held.resize(1);
+    EXPECT_FALSE(monitor.expired());
+    held.clear();
+    EXPECT_TRUE(monitor.expired());
+}
+
 TEST_F(RdmaWorkersSharedQpTest,
        SelectiveSignalingCapsIntervalAtHalfTheSqDepth) {
     params_->endpoint.max_qp_wr = 8;
@@ -5172,6 +5207,91 @@ TEST_F(RdmaWorkersSharedQpTest,
         EXPECT_EQ(slice->word, PENDING);
         EXPECT_EQ(slice->completions_owed.fetch_sub(1), 1);
     }
+}
+
+// Another lane may handle a completion on a shared queue pair before
+// ibv_post_send() returns, so a slice owes its completion by then.
+TEST_F(RdmaWorkersSharedQpTest, SliceOwesItsCompletionBeforeThePost) {
+    static std::vector<int> owed_at_post;
+    owed_at_post.clear();
+    fake.native.ops.post_send = [](ibv_qp* qp, ibv_send_wr* wr,
+                                   ibv_send_wr** bad_wr) {
+        for (auto* w = wr; w; w = w->next)
+            owed_at_post.push_back(
+                reinterpret_cast<RdmaSlice*>(w->wr_id)->completions_owed);
+        return postSend(qp, wr, bad_wr);
+    };
+    RdmaEndPointTestPeer::markReady(endpoint_);
+    std::vector<RdmaSlice*> slices{makeSlice(), makeSlice()};
+    // A retry can go out while its first work request is still live.
+    slices[1]->completions_owed = 1;
+    ASSERT_EQ(endpoint_->submitSlices(slices, /*qp_index=*/0, nullptr), 2);
+    EXPECT_EQ(owed_at_post, (std::vector<int>{1, 2}));
+    EXPECT_EQ(slices[0]->completions_owed.load(), 1);
+    EXPECT_EQ(slices[1]->completions_owed.load(), 2);
+
+    // What the hardware rejects owes nothing for it.
+    fake.post_send_rc = EIO;
+    std::vector<RdmaSlice*> rejected{makeSlice(), makeSlice()};
+    rejected[1]->completions_owed = 1;
+    ASSERT_EQ(endpoint_->submitSlices(rejected, /*qp_index=*/0, nullptr), 2);
+    EXPECT_EQ(rejected[0]->completions_owed.load(), 0);
+    EXPECT_EQ(rejected[1]->completions_owed.load(), 1);
+}
+
+// The slices of one completion run tell each of their rails once, and leave
+// none out.
+TEST_F(RdmaWorkersSharedQpTest, CompletionRunClearsTheErrorsOfEveryRail) {
+    RdmaTransportTestPeer::params(transport_)->endpoint.signal_interval = 1;
+    RdmaTransportTestPeer::setSliceTimeout(*workers_, UINT64_MAX);
+    RdmaEndPointTestPeer::markReady(endpoint_);
+    auto one = std::make_shared<RailMonitor>();
+    auto other = std::make_shared<RailMonitor>();
+    for (auto& rail : {one, other}) {
+        loadRailMonitor(*rail, /*cooldown_secs=*/30, /*error_threshold=*/2);
+        rail->markFailed(kDev, kDev, /*probe_token=*/0);
+        ASSERT_TRUE(rail->isAvailable(kDev, kDev));
+    }
+    std::vector<RdmaSlice*> slices;
+    for (auto& rail : {one, one, other, one}) {
+        auto* slice = postSlice(/*lane=*/0, getCurrentTimeInNano());
+        slice->source_dev_id = kDev;
+        slice->target_dev_id = kDev;
+        slice->rail_monitor = rail;
+        slices.push_back(slice);
+        ibv_wc wc{};
+        wc.wr_id = reinterpret_cast<uint64_t>(slice);
+        wc.status = IBV_WC_SUCCESS;
+        cq_completions.push_back(wc);
+    }
+    RdmaTransportTestPeer::pollCompletions(*workers_, /*worker_id=*/0);
+    for (auto* slice : slices) {
+        EXPECT_EQ(slice->word, COMPLETED);
+        EXPECT_EQ(slice->completions_owed.load(), 0);
+    }
+    // One more error pauses a rail only if the first one still counts.
+    for (auto& rail : {one, other}) {
+        rail->markFailed(kDev, kDev, /*probe_token=*/0);
+        EXPECT_TRUE(rail->isAvailable(kDev, kDev));
+    }
+}
+
+TEST_F(RdmaWorkersSharedQpTest, PollingLooksForTimeoutsOnceInAWhile) {
+    RdmaTransportTestPeer::setSliceTimeout(*workers_, 800'000);
+    auto& lane = RdmaTransportTestPeer::workerContext(*workers_, 0);
+    auto* slice = postSlice(/*lane=*/0, /*enqueue_ts=*/0);
+
+    lane.next_expiry_scan_ns = UINT64_MAX;
+    RdmaTransportTestPeer::pollCompletions(*workers_, /*worker_id=*/0);
+    EXPECT_EQ(slice->word, PENDING);
+
+    lane.next_expiry_scan_ns = 0;
+    const uint64_t before = getCurrentTimeInNano();
+    RdmaTransportTestPeer::pollCompletions(*workers_, /*worker_id=*/0);
+    EXPECT_EQ(slice->word, TIMEOUT);
+    // Short timeouts are looked for more often.
+    EXPECT_GE(lane.next_expiry_scan_ns, before + 100'000);
+    EXPECT_LE(lane.next_expiry_scan_ns, getCurrentTimeInNano() + 100'000);
 }
 
 TEST_F(RdmaWorkersSharedQpTest, AcknowledgeBatchReportsOnlyActualTransitions) {

@@ -870,7 +870,16 @@ int RdmaEndPoint::submitSlices(std::vector<RdmaSlice*>& slice_list,
     ibv_send_wr* bad_wr = nullptr;
     int sge_idx = 0;
 
+    // The reference this thread currently gives to the slices it posts, and
+    // for how many more slices (see kSlicesPerSharedRef).
+    thread_local SliceEndpointRef tl_ref;
+    thread_local int tl_ref_left = 0;
     auto self = shared_from_this();
+    if (tl_ref_left < wr_count || !tl_ref.refersTo(self)) {
+        tl_ref = SliceEndpointRef(self);
+        tl_ref_left = kSlicesPerSharedRef;
+    }
+    tl_ref_left -= wr_count;
     for (int wr_idx = 0; wr_idx < wr_count; ++wr_idx) {
         auto current = slice_list[wr_idx];
         auto& wr = wr_list[wr_idx];
@@ -881,9 +890,16 @@ int RdmaEndPoint::submitSlices(std::vector<RdmaSlice*>& slice_list,
             sge.length = current->length;
             sge.lkey = current->source_lkey;
         }
-        current->ep_weak_ptr = self;
+        current->ep_weak_ptr = tl_ref;
         current->qp_index = qp_index;
         current->failed = false;
+        // Owed from before the post, as another lane may handle a completion
+        // on a shared queue pair before ibv_post_send() returns. A slice that
+        // owes none has no completion that could change the count meanwhile.
+        if (current->completions_owed.load(std::memory_order_relaxed) == 0)
+            current->completions_owed.store(1, std::memory_order_release);
+        else
+            current->completions_owed.fetch_add(1, std::memory_order_acq_rel);
         if (on_post) on_post(current);
         wr.wr_id = (uint64_t)current;
         wr.opcode = getOpCode(current);
@@ -921,9 +937,12 @@ int RdmaEndPoint::submitSlices(std::vector<RdmaSlice*>& slice_list,
         auto& queue = slice_queue_[qp_index];
         for (int wr_idx = 0; wr_idx < wr_count; ++wr_idx) {
             auto current = slice_list[wr_idx];
-            if (current->failed) continue;  // never reached the hardware
+            if (current->failed) {  // never reached the hardware
+                current->completions_owed.fetch_sub(1,
+                                                    std::memory_order_acq_rel);
+                continue;
+            }
             queue.push(current);
-            current->completions_owed.fetch_add(1, std::memory_order_acq_rel);
         }
     }
     if (rc) {

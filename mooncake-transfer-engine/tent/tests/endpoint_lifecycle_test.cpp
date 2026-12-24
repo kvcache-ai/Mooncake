@@ -384,6 +384,21 @@ TEST(EndpointLifecycleTest, MultipleSlicesShareEndpointLifetime) {
     }
 }
 
+TEST(EndpointLifecycleTest, SliceReferenceTellsEndpointsApart) {
+    auto endpoint = std::make_shared<RdmaEndPoint>();
+    auto other = std::make_shared<RdmaEndPoint>();
+    const SliceEndpointRef none;
+    const SliceEndpointRef ref(endpoint);
+
+    EXPECT_FALSE(none.refersTo(endpoint));
+    EXPECT_TRUE(ref.refersTo(endpoint));
+    EXPECT_FALSE(ref.refersTo(other));
+
+    endpoint.reset();
+    EXPECT_TRUE(ref.expired());
+    EXPECT_FALSE(ref.refersTo(other));
+}
+
 TEST(EndpointLifecycleTest, SliceWeakPtrResetClearsReference) {
     auto endpoint = std::make_shared<RdmaEndPoint>();
     RdmaSlice slice;
