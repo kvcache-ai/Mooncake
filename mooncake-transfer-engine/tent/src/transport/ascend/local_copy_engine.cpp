@@ -203,7 +203,8 @@ void LocalCopyEngine::finalize() {
     ContextGuard guard(context_);
     task_runner_ = nullptr;
     task_runner_concurrency_ = 0;
-    if (initialized_ && guard.ok()) (void)drainStreamsLocked();
+    if (initialized_ && guard.ok() && !groups_.empty())
+        (void)drainStreamsLocked();
     // Abort and destroy the streams before releasing the flags: a stream that
     // is still running may still be writing its group's host flag, and freeing
     // the flag first would leave that write pointing at released memory.
@@ -291,7 +292,8 @@ aclrtMemcpyKind LocalCopyEngine::memcpyKind(void* src, void* dst) {
 // StreamAbort discards that record. Drain only during recovery or teardown,
 // with a single budget independent of an already expired request deadline.
 bool LocalCopyEngine::drainStreamsLocked() {
-    if (groups_.empty() || streams_.empty()) return true;
+    // A failed submission can have queued writes before it enters groups_.
+    if (streams_.empty()) return true;
     using namespace std::chrono;
     const auto deadline = steady_clock::now() + seconds(10);
     // Share the remaining budget so one slow producer cannot starve the rest.
@@ -312,26 +314,29 @@ bool LocalCopyEngine::drainStreamsLocked() {
                        << ", stream " << i << ", ret=" << ret;
         }
     }
-    if (drained) return true;
-    // A sync error need not stop device progress. Each published ACL group
-    // writes its host flags after its records, including the failing request.
-    while (std::any_of(groups_.begin(), groups_.end(), [](const auto& entry) {
+    const auto pending = [](const auto& entry) {
         const auto& group = entry.second;
         return group && !group->failed && !group->use_ubdma &&
                !flagsReady(*group);
-    })) {
+    };
+    if (drained) return std::none_of(groups_.begin(), groups_.end(), pending);
+
+    // Flags protect published records, but cannot prove that a partially
+    // submitted copy has stopped writing. Discard these streams after waiting.
+    while (std::any_of(groups_.begin(), groups_.end(), pending)) {
         if (steady_clock::now() >= deadline) {
             LOG(ERROR) << "Unconfirmed ACL records on device " << device_id_
                        << ". Consumer waits may be incomplete";
-            return false;
+            initialized_ = false;
+            break;
         }
         std::this_thread::sleep_for(milliseconds(1));
     }
-    return true;
+    return false;
 }
 
 std::vector<void*> LocalCopyEngine::failAndRecreateLocked(void* failed_req) {
-    const bool drained = drainStreamsLocked();
+    if (!drainStreamsLocked()) destroyStreamsLocked();
     std::vector<void*> handles;
     handles.reserve(groups_.size());
     for (auto& [handle, group] : groups_) {
@@ -346,20 +351,8 @@ std::vector<void*> LocalCopyEngine::failAndRecreateLocked(void* failed_req) {
         }
         handles.push_back(handle);
     }
-    const bool had_streams = !streams_.empty();
     if (ubdma_engine_) {
         ubdma_engine_->ResetOnError();
-    }
-    if (!drained) {
-        // Never reuse an engine with unresolved consumer dependencies.
-        destroyStreamsLocked();
-        initialized_ = false;
-    } else if (had_streams) {
-        auto status = createStreamsLocked();
-        if (!status.ok()) {
-            LOG(ERROR) << "Recreate local copy streams failed: "
-                       << status.ToString();
-        }
     }
     return handles;
 }
@@ -463,8 +456,7 @@ Status LocalCopyEngine::submit(bool write, const std::vector<HixlOpDesc>& ops,
         }
     }
 
-    // An engine of a multi-engine process creates its six streams on its first
-    // submit, under the lock and with the device context already bound.
+    // Create streams on first use or after an unsuccessful drain.
     if (streams_.empty()) {
         CHECK_STATUS(createStreamsLocked());
     }

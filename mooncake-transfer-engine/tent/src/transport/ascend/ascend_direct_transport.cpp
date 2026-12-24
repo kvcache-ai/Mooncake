@@ -1879,11 +1879,9 @@ void AscendDirectTransport::startLocalCopy(HixlSubBatch* batch,
         }
     }
     if (publish_failed || !tracked) {
-        // The group is not tracked, so nothing else will release the copy
-        // request or its host flags. Abort the copy streams before releasing
-        // the flags: a memcpy can still be queued that writes this request's
-        // D2H flag, and aclrtFreeHost() does not wait for it. Propagate
-        // failures only for siblings that could not be drained.
+        // Drain or abort before releasing this untracked request.
+        // aclrtFreeHost() does not wait for queued D2H flag writes.
+        // Propagate failures only for siblings that could not be drained.
         //
         // No req_mutex_ is held here: the timeout path takes the
         // LocalCopyEngine mutex before req_mutex_, so the opposite order could

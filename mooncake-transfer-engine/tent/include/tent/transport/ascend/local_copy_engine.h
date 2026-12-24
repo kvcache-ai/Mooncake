@@ -34,9 +34,8 @@ namespace tent {
 
 // Same-engine copies: one aclrtMemcpyAsync per slice spread over several
 // streams, each closed by a D2H of a host completion flag. A group is done
-// when every stream it used has set its flag, so nothing here waits on a
-// stream. Recovery drains outstanding records before resetting the streams
-// so another batch's consumer can finish its already queued waits.
+// when every stream it used has set its flag. Recovery reuses drained streams
+// and protects consumer waits before discarding streams that failed to drain.
 class LocalCopyEngine {
    public:
     // Runs one stream's issue work. The transport supplies a pool so a group
@@ -105,6 +104,8 @@ class LocalCopyEngine {
     Status allocHostFlags(Group& group);
     void freeHostFlags(Group& group);
     static volatile uint32_t* flagAt(const Group& group, size_t index);
+    // True only when the streams are safe to reuse. A timeout with
+    // outstanding records disables further submissions.
     bool drainStreamsLocked();
     std::vector<void*> failAndRecreateLocked(void* failed_req = nullptr);
     static aclrtMemcpyKind memcpyKind(void* src, void* dst);

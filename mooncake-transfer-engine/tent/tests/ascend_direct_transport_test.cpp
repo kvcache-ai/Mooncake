@@ -1156,10 +1156,11 @@ static void CheckEarlierStreamWait(int sync_failures, bool defer = true) {
     EXPECT_FALSE(engine.submit(true, ops, second, failed, other_events).ok());
     g_record_fail = false;
     EXPECT_EQ(g_sync_calls.load(), stream_count);
+    EXPECT_EQ(g_stream_destroys, sync_failures ? stream_count : 0);
     EXPECT_EQ(second, nullptr);
     EXPECT_TRUE(failed.empty());
     EXPECT_EQ(engine.poll(first), TransferStatusEnum::COMPLETED);
-    // The original records must have executed before the producer was aborted.
+    // The original records must have executed before recovery returned.
     EXPECT_EQ(dst[0], 1);
     EXPECT_EQ(dst[1], 2);
     for (auto& op : g_copies[consumer]) op();
@@ -1171,6 +1172,38 @@ static void CheckEarlierStreamWait(int sync_failures, bool defer = true) {
 
 TEST_F(AscendDirectTransportTest, FailedRecordPreservesEarlierStreamWait) {
     CheckEarlierStreamWait(0);
+}
+
+TEST_F(AscendDirectTransportTest, FailedFirstSubmitDrainsAndReusesStreams) {
+    LocalCopyEngine engine;
+    ASSERT_TRUE(engine.initialize(ContextForDevice(0), 0, 1).ok());
+    const int streams = g_stream_creates;
+    uint8_t src = 1, dst = 0;
+    HixlOpDesc op{reinterpret_cast<uintptr_t>(&src),
+                  reinterpret_cast<uintptr_t>(&dst), 1};
+    void* req = nullptr;
+    std::vector<void*> failed;
+    std::vector<aclrtEvent> events;
+    g_defer_copies = true;
+    g_record_fail = true;
+    EXPECT_FALSE(engine.submit(true, {op}, req, failed, events).ok());
+    g_record_fail = false;
+    EXPECT_EQ(dst, 1);
+    EXPECT_EQ(g_sync_calls.load(), streams);
+    for (auto event : events)
+        if (event) aclrtDestroyEvent(event);
+    events.clear();
+
+    g_defer_copies = false;
+    src = 2;
+    ASSERT_TRUE(engine.submit(true, {op}, req, failed, events).ok());
+    EXPECT_EQ(engine.poll(req), TransferStatusEnum::COMPLETED);
+    EXPECT_EQ(dst, 2);
+    EXPECT_EQ(g_stream_creates, streams);
+    EXPECT_EQ(g_stream_destroys, 0);
+    EXPECT_EQ(g_last_stream_abort_seq, 0);
+    engine.release(req);
+    for (auto event : events) aclrtDestroyEvent(event);
 }
 
 TEST_F(AscendDirectTransportTest, DrainContinuesAfterFirstStreamError) {
