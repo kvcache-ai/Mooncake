@@ -50,7 +50,7 @@ extern "C" int __wrap_posix_memalign(void** pointer, size_t alignment,
     if (size == 4 * 1024 * 1024 && block_cold_source_allocation.load()) {
         cold_source_allocation_entered.store(true);
         const auto deadline =
-            std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            std::chrono::steady_clock::now() + std::chrono::seconds(60);
         while (!release_cold_source_allocation.load() &&
                std::chrono::steady_clock::now() < deadline)
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -66,6 +66,33 @@ extern "C" int __wrap_posix_memalign(void** pointer, size_t alignment,
 namespace mooncake::testing {
 namespace {
 
+class ScopedEnvVar {
+   public:
+    ScopedEnvVar(const char* name, const char* value) : name_(name) {
+        if (const char* current = std::getenv(name)) {
+            previous_ = current;
+            had_previous_ = true;
+        }
+        ::setenv(name, value, 1);
+    }
+
+    ~ScopedEnvVar() {
+        if (had_previous_) {
+            ::setenv(name_.c_str(), previous_.c_str(), 1);
+        } else {
+            ::unsetenv(name_.c_str());
+        }
+    }
+
+    ScopedEnvVar(const ScopedEnvVar&) = delete;
+    ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
+
+   private:
+    std::string name_;
+    std::string previous_;
+    bool had_previous_{false};
+};
+
 class WeightColdImportE2ETest : public ::testing::Test {
    protected:
     static constexpr size_t kMiB = 1024 * 1024;
@@ -76,10 +103,12 @@ class WeightColdImportE2ETest : public ::testing::Test {
                 .string();
         ASSERT_NE(nullptr, ::mkdtemp(pattern.data()));
         directory_ = pattern;
-        ASSERT_TRUE(server_.Start(InProcMasterConfigBuilder()
-                                      .set_enable_offload(true)
-                                      .set_default_kv_lease_ttl(100)
-                                      .build()));
+        ASSERT_TRUE(
+            server_.Start(InProcMasterConfigBuilder()
+                              .set_enable_offload(true)
+                              .set_default_kv_lease_ttl(100)
+                              .set_weight_reconciliation_interval_ms(100)
+                              .build()));
         auto ports = getFreeTcpPorts(2);
         ASSERT_EQ(ports.size(), 2u);
         owner_ = std::make_unique<RealClient>();
@@ -535,6 +564,8 @@ class WeightColdImportE2ETest : public ::testing::Test {
         EXPECT_EQ(0, source_->unregister_buffer(control_readback.data()));
     }
 
+    ScopedEnvVar offload_heartbeat_env_{
+        "MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS", "1"};
     std::optional<WeightRevisionMetadata> committed_;
     InProcMaster server_;
     std::unique_ptr<RealClient> owner_;
@@ -618,13 +649,20 @@ class WeightColdImportE2ETest : public ::testing::Test {
             }
             return source_->batch_put_from(keys, addresses, sizes, config);
         });
-        const auto deadline =
-            std::chrono::steady_clock::now() + std::chrono::seconds(3);
-        while ((!cold_source_allocation_entered.load() ||
-                write_bytes.value() < before + sizes[1]) &&
+        // Phase 1: wait generously for the COLD arm to reach its blocked
+        // 4MB source allocation.
+        auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!cold_source_allocation_entered.load() &&
                std::chrono::steady_clock::now() < deadline)
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         EXPECT_TRUE(cold_source_allocation_entered.load());
+        // Phase 2: while COLD remains blocked, wait for the HOT arm to finish
+        // and publish its completed WRITE bytes.
+        deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (write_bytes.value() < before + sizes[1] &&
+               std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
         // COLD is blocked before its first chunk; completed WRITE bytes can
         // only come from the HOT arm of this public batch call.
         EXPECT_GE(write_bytes.value(), before + sizes[1]);

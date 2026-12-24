@@ -448,6 +448,65 @@ int processBatchSizes(
     return 0;
 }
 
+int runColdInitiator(BenchRunner& runner, const OpMode& op_mode) {
+    AddressLayout layout;
+    std::string error;
+    if (!buildAddressLayout(
+            XferBenchConfig::addr_layout, XferBenchConfig::start_block_size,
+            XferBenchConfig::start_batch_size, &layout, &error)) {
+        LOG(ERROR) << error;
+        return -1;
+    }
+    if (runner.startInitiator(1) != 0) return -1;
+    const int rc = runner.runInitiatorTasks([&](int thread_id) -> int {
+        runner.pinThread(thread_id);
+        const auto local_addr =
+            runner.getLocalBufferBase(thread_id, layout.span_bytes);
+        const auto target_addr =
+            runner.getTargetBufferBase(thread_id, layout.span_bytes);
+        if (!local_addr || !target_addr) {
+            LOG(ERROR) << "One operation of " << layout.span_bytes
+                       << " bytes does not fit in the buffers";
+            return -1;
+        }
+        auto transfer = [&]() {
+            return runner.runSingleTransfer(
+                *local_addr, runner.getTargetSegmentId(thread_id), *target_addr,
+                XferBenchConfig::start_block_size,
+                XferBenchConfig::start_batch_size, op_mode.opcode, 0,
+                IntentType::INTENT_UNSPEC, layout.offsetData());
+        };
+        const double first_us = transfer();
+        const double second_us = first_us < 0 ? -1.0 : transfer();
+        if (second_us < 0) return -1;
+        setSplitWarmup(true);
+        XferBenchTimer timer;
+        while (timer.lap_ns(false) < XferBenchConfig::warmup_ms * 1000000ull) {
+            if (transfer() < 0) {
+                setSplitWarmup(false);
+                return -1;
+            }
+        }
+        setSplitWarmup(false);
+        XferMetricStats steady;
+        timer.reset();
+        while (timer.lap_us(false) < XferBenchConfig::duration * 1000000ull) {
+            const double us = transfer();
+            if (us < 0) return -1;
+            steady.add(us);
+        }
+        const double steady_p50 = steady.percentile(50.0);
+        recordColdPhase("first_us", first_us);
+        recordColdPhase("second_us", second_us);
+        recordColdCount("steady_batches", steady.count());
+        recordColdPhase("steady_p50_us", steady_p50);
+        recordColdPhase("first_minus_steady_us", first_us - steady_p50);
+        return 0;
+    });
+    runner.stopInitiator();
+    return rc;
+}
+
 int main(int argc, char* argv[]) {
     gflags::SetUsageMessage(
         "Mooncake Transfer Engine Benchmarking Tool\n"
@@ -494,7 +553,18 @@ int main(int argc, char* argv[]) {
                   << " --seg_type=" << XferBenchConfig::seg_type
                   << " --backend=" << XferBenchConfig::backend << std::endl
                   << "Press Ctrl-C to terminate\033[0m" << std::endl;
-        return runner->runTarget();
+        if (!XferBenchConfig::cold_path) return runner->runTarget();
+        const int rc = runner->runTarget();
+        runner.reset();
+        if (rc == 0) std::cout << coldPhaseLine("target") << std::endl;
+        return rc;
+    }
+    if (XferBenchConfig::cold_path) {
+        const int rc = runColdInitiator(*runner, config.op_mode);
+        runner.reset();
+        if (rc != 0) return EXIT_FAILURE;
+        std::cout << coldPhaseLine("initiator") << std::endl;
+        return EXIT_SUCCESS;
     }
     if (!workload_classes.empty()) {
         const int num_threads = XferBenchConfig::start_num_threads;

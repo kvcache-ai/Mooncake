@@ -277,6 +277,39 @@ bool validateDeadlineAndIntent(const BenchConfig& config, std::string* error) {
     return true;
 }
 
+bool validateColdPath(const BenchConfig& config, std::string* error) {
+    if (!XferBenchConfig::cold_path) return true;
+    const std::string& op_type = XferBenchConfig::op_type;
+    if ((op_type != "read" && op_type != "write") ||
+        XferBenchConfig::check_consistency ||
+        XferBenchConfig::target_access != "fixed") {
+        return fail(error,
+                    "--cold_path requires --op_type=read or write and "
+                    "--target_access=fixed without --check_consistency");
+    }
+    if (!config.qos_classes.empty()) {
+        return fail(error,
+                    "--cold_path cannot be combined with QoS or workload "
+                    "classes");
+    }
+    if (XferBenchConfig::deadline_us != 0 ||
+        XferBenchConfig::deadline_tight_threads != 0 ||
+        XferBenchConfig::request_interval_us != 0 ||
+        XferBenchConfig::tent_intent_type != "unspec") {
+        return fail(error,
+                    "--cold_path cannot be combined with --deadline_us, "
+                    "--deadline_tight_threads, --request_interval_us or "
+                    "--tent_intent_type");
+    }
+    if (!XferBenchConfig::result_output_jsonl.empty() ||
+        !XferBenchConfig::qos_output_jsonl.empty()) {
+        return fail(error,
+                    "--cold_path cannot be combined with "
+                    "--result_output_jsonl or --qos_output_jsonl");
+    }
+    return true;
+}
+
 bool validateSweep(std::string* error) {
     if (!validateSweepBounds("num_threads", XferBenchConfig::start_num_threads,
                              XferBenchConfig::max_num_threads, error) ||
@@ -313,7 +346,8 @@ bool validateInflight(const BenchConfig& config, std::string* error) {
                            : mode.random_access ? "--target_access=random"
                            : !config.workload_classes.empty()
                                ? "--workload_classes_json"
-                               : nullptr;
+                           : XferBenchConfig::cold_path ? "--cold_path"
+                                                        : nullptr;
     if (conflict == nullptr) return true;
     return fail(error,
                 std::string("--inflight_batches > 1 cannot be combined with ") +
@@ -451,6 +485,7 @@ bool validateConfig(BenchConfig* config, std::string* error) {
     if (!validateDeadlineAndIntent(*config, error)) return false;
     // The target ignores the operation and sweep flags.
     if (XferBenchConfig::target_seg_name.empty()) return true;
+    if (!validateColdPath(*config, error)) return false;
     if (!parseOpMode(&config->op_mode, error)) return false;
     if (!validateInflight(*config, error)) return false;
     return validateSweep(error) && validateLayouts(*config, error);

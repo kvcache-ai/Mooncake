@@ -120,6 +120,54 @@ TEST(BenchConfigTest, HpTcpDiscreteGapConsistency) {
     XferBenchConfig::check_consistency = saved_check;
 }
 
+TEST(BenchConfigTest, ColdPathChecksOnlyInitiatorFlags) {
+    XferBenchConfig::loadFromFlags();
+    XferBenchConfig::cold_path = true;
+    XferBenchConfig::check_consistency = true;
+    BenchConfig config;
+    std::string error;
+    EXPECT_TRUE(validateConfig(&config, &error)) << error;
+    XferBenchConfig::target_seg_name = "target";
+    EXPECT_FALSE(validateConfig(&config, &error));
+    EXPECT_NE(error.find("--cold_path"), std::string::npos) << error;
+    XferBenchConfig::loadFromFlags();
+}
+
+TEST(BenchConfigTest, ColdPathRejectsUnsupportedInitiatorFlags) {
+    const std::vector<std::pair<std::function<void()>, std::string>> cases = {
+        {[] { XferBenchConfig::op_type = "mix"; }, "--cold_path"},
+        {[] { XferBenchConfig::check_consistency = true; }, "--cold_path"},
+        {[] { XferBenchConfig::target_access = "random"; }, "--cold_path"},
+        {[] {
+             XferBenchConfig::qos_classes_json =
+                 R"([{"name":"a","threads":1,"slo_us":100,"weight":1}])";
+         },
+         "--cold_path"},
+        {[] { XferBenchConfig::deadline_us = 100; }, "--cold_path"},
+        {[] { XferBenchConfig::request_interval_us = 100; }, "--cold_path"},
+        {[] { XferBenchConfig::tent_intent_type = "migration"; },
+         "--cold_path"},
+        {[] { XferBenchConfig::deadline_tight_threads = 1; }, "--cold_path"},
+        {[] { XferBenchConfig::result_output_jsonl = "out.jsonl"; },
+         "--cold_path"},
+        {[] { XferBenchConfig::qos_output_jsonl = "qos.jsonl"; },
+         "--cold_path"},
+        {[] { XferBenchConfig::duration = 0; }, "--duration"},
+    };
+    for (const auto& [apply, expected] : cases) {
+        XferBenchConfig::loadFromFlags();
+        XferBenchConfig::cold_path = true;
+        XferBenchConfig::target_seg_name = "target";
+        BenchConfig config;
+        std::string error;
+        EXPECT_TRUE(validateConfig(&config, &error)) << error;
+        apply();
+        EXPECT_FALSE(validateConfig(&config, &error)) << expected;
+        EXPECT_NE(error.find(expected), std::string::npos) << error;
+    }
+    XferBenchConfig::loadFromFlags();
+}
+
 TEST(BenchConfigTest, InflightBatchesChecksOnlyInitiatorFlags) {
     XferBenchConfig::loadFromFlags();
     XferBenchConfig::inflight_batches = 0;
@@ -149,6 +197,7 @@ TEST(BenchConfigTest, InflightBatchesRejectsUnsupportedInitiatorFlags) {
                  R"("slo_us":100,"weight":1}])";
          },
          "--workload_classes_json"},
+        {[] { XferBenchConfig::cold_path = true; }, "--cold_path"},
     };
     for (const auto& [apply, expected] : cases) {
         XferBenchConfig::loadFromFlags();

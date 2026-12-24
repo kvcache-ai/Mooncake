@@ -25,12 +25,9 @@
 namespace mooncake {
 namespace tent {
 
-TransferEngine::TransferEngine()
-    : impl_(std::make_unique<TransferEngineImpl>()),
-      batch_submit_executor_(std::make_shared<BatchSubmitExecutor>()) {}
+TransferEngine::TransferEngine() : TransferEngine(std::make_shared<Config>()) {}
 
-TransferEngine::TransferEngine(const std::string config_path)
-    : batch_submit_executor_(std::make_shared<BatchSubmitExecutor>()) {
+TransferEngine::TransferEngine(const std::string config_path) {
     auto conf = std::make_shared<Config>();
     auto status = conf->loadFile(config_path);
     if (!status.ok()) {
@@ -38,13 +35,23 @@ TransferEngine::TransferEngine(const std::string config_path)
                    << status.ToString();
     }
     impl_ = std::make_unique<TransferEngineImpl>(conf, status.ok());
+    initBatchSubmitExecutor();
 }
 
 TransferEngine::TransferEngine(std::shared_ptr<Config> conf)
-    : impl_(std::make_unique<TransferEngineImpl>(conf)),
-      batch_submit_executor_(std::make_shared<BatchSubmitExecutor>()) {}
+    : impl_(std::make_unique<TransferEngineImpl>(std::move(conf))) {
+    initBatchSubmitExecutor();
+}
 
-TransferEngine::~TransferEngine() { batch_submit_executor_->shutdown(); }
+void TransferEngine::initBatchSubmitExecutor() {
+    if (!impl_->available()) return;
+    batch_submit_executor_ =
+        std::make_shared<BatchSubmitExecutor>(impl_->batch_submit_config_);
+}
+
+TransferEngine::~TransferEngine() {
+    if (batch_submit_executor_) batch_submit_executor_->shutdown();
+}
 
 bool TransferEngine::supportsParallelBatchSubmit(SegmentID peer) const {
     return impl_->supportsParallelBatchSubmit(peer);
@@ -430,6 +437,10 @@ Status TransferEngine::waitTransfer(BatchID batch_id,
                                     std::vector<TransferStatus>* status_list,
                                     uint64_t timeout_ms) {
     return impl_->waitTransfer(batch_id, status_list, timeout_ms);
+}
+
+Status TransferEngine::waitBatchOnStream(BatchID batch_id, void* stream) {
+    return impl_->waitBatchOnStream(batch_id, stream);
 }
 
 Status TransferEngine::progressBatch(BatchID batch_id,
