@@ -88,7 +88,7 @@ When a transport is supplied directly, its `segment_name()` must match any expli
 
 `tenant(...)` remains the normal way to select the default scope used for startup policy lookup and request builders. Startup policy resolution reads exact tenant-policy scopes for `tenant -> tenant/domain -> tenant/domain/object_set` instead of listing all tenant policies. `route_topk(...)`, `namespace_quota(...)`, `execution_fairness(...)`, and `bandwidth_shaping(...)` are compatibility fallbacks; admin-managed tenant policy in metadata is the preferred authoring surface when those settings are tenant-scoped. `route_control(...)` is a cluster-level deployment setting (not per-tenant) that determines whether EmbeddedWrh or MetadataOnly route storage is used.
 
-When tenant quota policy is present, single-object `put` and `remove` now use metadata-backed reservation/finalize semantics instead of relying only on the older runtime-local preflight check. The write call returns success only after route publication and quota finalization both succeed. Overwrites are charged on committed byte delta, and deletes refund quota when the route delete CAS becomes authoritative rather than waiting for later segment reclaim.
+When tenant quota policy is present, single-object `put` and `remove` now use metadata-backed reservation/finalize semantics instead of relying only on the older runtime-local preflight check. The write call returns success only after route publication and quota finalization both succeed. A duplicate put returns a conflict and preserves the committed usage. A successful route delete refunds quota before asynchronous segment reclaim.
 
 ## Transport Backends
 
@@ -203,6 +203,40 @@ The Rust client supports both object-oriented and buffer-oriented paths.
 - `batch_put`, `batch_get`, `batch_remove`
 - `is_exist`, `batch_is_exist`, `get_size`
 
+Use `put` to create a new scoped key. A second put returns
+`StoreError::Conflict` and the first value and its route stay intact.
+If two clients create the same key concurrently, only the winning route is
+published. A successful remove permits a subsequent create.
+
+Hard-pinned snapshots allow idempotent retries. When `with_hard_pin` is set,
+a retry with the same storage policy and payload length can reuse an active,
+readable route. The client keeps the original bytes without comparing payloads.
+An explicit upsert of an existing hard-pinned snapshot returns
+`StoreError::Conflict`, even when the policy and length match.
+
+A failed read alone does not make a key available for creation. In
+`EmbeddedWrh` mode, an existence probe can evict a route when the authority's
+readable set excludes every replica and the route has no materialized cold
+backing. A subsequent create uses a higher route version. This cleanup runs
+on a probe, not on a timer. In `MetadataOnly` mode, remove the stale route
+explicitly before recreating the key.
+
+`batch_put_statuses` returns a result for each input in order. For repeated
+identities within a batch, the first occurrence is eligible to create the
+object. Later occurrences report conflicts. Other distinct keys are processed
+independently. An identity includes tenant, domain, object set, and key.
+Two tenants can create the same logical key with different replication
+policies. Set the tenant on each request. A placement policy alone does
+not create a separate namespace. The client filters duplicates before
+buffer validation, so a later duplicate cannot retry an invalid first item.
+
+When a batch needs space, foreground allocation and tenant quota eviction
+skip objects named in the original batch. This also applies to serial and
+multi-buffer creates. A duplicate cannot free its own last replica to make
+a create succeed. The allocator can still evict unrelated objects. This
+protection lasts only for the reservation and does not pin objects against
+independent eviction or explicit removal.
+
 `query_route`, `get_size`, and successful reads are treated as access signals when they find active
 routes. They report route hits to the storage owners best-effort through the same CLOCK hit-report
 path used by reads, so storage-owner eviction protects recently observed replicas. `is_exist` and
@@ -219,22 +253,32 @@ path used by reads, so storage-owner eviction protects recently observed replica
 ### Multi-buffer APIs
 
 - `batch_put_from_multi_buffers`
+- `batch_put_from_multi_buffers_statuses`
+- `batch_upsert_from_multi_buffers`
 - `batch_get_into_multi_buffers`
 
 Use the buffer-oriented forms when the application already owns stable memory and wants to avoid extra copies.
+
+`StoreClient::batch_put_from_multi_buffers_statuses` returns one result per
+request in input order and continues after a conflict. The aggregate
+`batch_put_from_multi_buffers` stops at the first error. Earlier successful
+writes remain visible. Use `batch_upsert_from_multi_buffers` to explicitly
+replace mutable objects.
 
 Behavior boundary:
 
 - `put_from` and `batch_put_from` send remote writes from the registered source buffer directly
 - `batch_get_into` reads remote payloads directly into registered destination buffers
 - registered source buffers that are not host-readable, such as CUDA buffers, are used only as direct transfer sources; they cannot satisfy local-storage writes or staged scratch writes, and the published replica route omits the CPU payload checksum for those writes
-- routed `batch_put_from` treats per-key route CAS conflicts as successful cache insert races when an active route is already published, releases its own temporary reservation, and returns the published route for that key; when the CAS response omits that active route, the client does one exact bounded recheck for the conflicted key before failing
+- `put_from` and routed `batch_put_from` reject existing object routes with `StoreError::Conflict`; concurrent creators use create-only route CAS, the losing writer releases its temporary reservation, and the first published payload remains authoritative
 - `ReplicaRoute::offset` is the transport target address for the payload; `segment_offset` is allocator bookkeeping, so writers translate allocator reservations through the segment announcement's published storage target chunks, and local reads plus drain migration translate `offset` back through the same storage target map before copying from local storage
-- unregistered `get_into` targets and `batch_put_from_multi_buffers` still fall back to the staged copy paths
+- unregistered `get_into` targets use staged copies. A single host buffer can be written without flattening. Multiple buffers are combined, and device buffers that require staging are copied to host memory first.
 
-## Hugepage-Backed Local Memory
+## Huge Pages for Local Memory
 
-`LocalMemoryConfig` can request hugepage-backed local storage and scratch memory.
+`LocalMemoryConfig` can use reserved HugeTLB pages for local storage and
+scratch memory. The example below selects the 2 MiB pool. Store-RS also
+supports 512 MiB and 1 GiB HugeTLB pages.
 
 ```rust
 let local_memory = LocalMemoryConfig::new()
@@ -244,12 +288,12 @@ let local_memory = LocalMemoryConfig::new()
     .hugepage_size_bytes(2 * 1024 * 1024);
 ```
 
-Supported sizes:
-
-- `2 MiB`
-- `1 GiB`
-
-If these fields are not set explicitly, the runtime can also use `MC_STORE_USE_HUGEPAGE` and `MC_STORE_HUGEPAGE_SIZE`.
+The corresponding environment variables are `MC_STORE_USE_HUGEPAGE` and
+`MC_STORE_HUGEPAGE_SIZE`. To request transparent huge pages instead, use
+`LocalMemoryConfig::new().madv_hugepage(true)` or set
+`MC_STORE_MADV_HUGEPAGE=1`. THP uses ordinary mappings aligned to at least
+2 MiB. Linux decides whether to promote them. HugeTLB takes precedence when
+both modes are requested.
 
 ## Multi-Tenant Access
 
@@ -344,7 +388,7 @@ It covers:
 - strict tenant quota on single-object and routed batch writes
 - strict tenant quota e2e validation for Redis-backed admit/finalize/reject/delete-refund state
 - registered-buffer and multi-buffer paths
-- delete reclaim and overwrite reclaim
+- duplicate-put rejection and capacity reuse after deletion
 - dynamic expansion, true client shrink, and hot-upgrade
 
 ## Benchmarking

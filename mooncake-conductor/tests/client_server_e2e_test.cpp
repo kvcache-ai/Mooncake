@@ -29,6 +29,7 @@
 #include "conductor/zmq/transport.h"
 #include "event_manager_test_peer.h"
 #include "test_fixtures.h"
+#include "test_port.h"
 
 namespace mooncake::conductor::kvevent {
 namespace {
@@ -39,10 +40,6 @@ using mooncake::conductor::prefixindex::HashProfile;
 using mooncake::conductor::prefixindex::ProjectedPrefix;
 using mooncake::conductor::prefixindex::StorageTier;
 
-// The e2e test pins a fixed RPC port: 0 means "disabled", and a random port
-// would not exercise the production-style fixed-port scenario. On conflict,
-// StartRPCServer/Setup fail explicitly instead of silently skipping.
-constexpr int kRpcPort = 19334;
 constexpr int kConcurrencyThreadsPerChannel = 8;
 constexpr int kConcurrencyQueriesPerThread = 100;
 
@@ -439,7 +436,9 @@ void SetupWithRetry(ConductorClient& client, const std::string& addr) {
 }
 
 TEST(ClientServerE2ETest, QueryEquivalenceAcrossProtocols) {
-    EventManager manager({}, /*http_server_port=*/0, kRpcPort);
+    const int rpc_port = test::PickFreeTcpPort();
+    ASSERT_GT(rpc_port, 0);
+    EventManager manager({}, /*http_server_port=*/0, rpc_port);
     ASSERT_TRUE(manager.StartHTTPServer());
     ASSERT_TRUE(manager.StartRPCServer());
     manager.Start();
@@ -448,7 +447,7 @@ TEST(ClientServerE2ETest, QueryEquivalenceAcrossProtocols) {
 
     ConductorClient client;
     ASSERT_NO_FATAL_FAILURE(
-        SetupWithRetry(client, "127.0.0.1:" + std::to_string(kRpcPort)));
+        SetupWithRetry(client, "127.0.0.1:" + std::to_string(rpc_port)));
 
     // Send the same request over both channels: the context is
     // field-for-field identical (the HTTP side omits tenant_id, which
@@ -495,14 +494,16 @@ TEST(ClientServerE2ETest, QueryEquivalenceAcrossProtocols) {
 }
 
 TEST(ClientServerE2ETest, EmptyTenantUsesDefaultAcrossProtocols) {
-    EventManager manager({}, /*http_server_port=*/0, kRpcPort);
+    const int rpc_port = test::PickFreeTcpPort();
+    ASSERT_GT(rpc_port, 0);
+    EventManager manager({}, /*http_server_port=*/0, rpc_port);
     ASSERT_TRUE(manager.StartHTTPServer());
     ASSERT_TRUE(manager.StartRPCServer());
     manager.Start();
     const uint16_t http_port = EventManagerTestPeer::HttpPort(manager);
     ConductorClient client;
     ASSERT_NO_FATAL_FAILURE(
-        SetupWithRetry(client, "127.0.0.1:" + std::to_string(kRpcPort)));
+        SetupWithRetry(client, "127.0.0.1:" + std::to_string(rpc_port)));
     coro_http::coro_http_client http;
 
     QueryRequest request;
@@ -551,14 +552,16 @@ TEST(ClientServerE2ETest, EmptyTenantUsesDefaultAcrossProtocols) {
 }
 
 TEST(ClientServerE2ETest, InvalidQueriesRejectedAcrossProtocols) {
-    EventManager manager({}, /*http_server_port=*/0, kRpcPort);
+    const int rpc_port = test::PickFreeTcpPort();
+    ASSERT_GT(rpc_port, 0);
+    EventManager manager({}, /*http_server_port=*/0, rpc_port);
     ASSERT_TRUE(manager.StartHTTPServer());
     ASSERT_TRUE(manager.StartRPCServer());
     manager.Start();
     const uint16_t http_port = EventManagerTestPeer::HttpPort(manager);
     ConductorClient client;
     ASSERT_NO_FATAL_FAILURE(
-        SetupWithRetry(client, "127.0.0.1:" + std::to_string(kRpcPort)));
+        SetupWithRetry(client, "127.0.0.1:" + std::to_string(rpc_port)));
     coro_http::coro_http_client http;
 
     QueryRequest request;
@@ -608,7 +611,9 @@ TEST(ClientServerE2ETest, ClientAgainstDeadServerReturnsRpcFail) {
 }
 
 TEST(ClientServerE2ETest, ConcurrentQueriesAcrossProtocols) {
-    EventManager manager({}, /*http_server_port=*/0, kRpcPort);
+    const int rpc_port = test::PickFreeTcpPort();
+    ASSERT_GT(rpc_port, 0);
+    EventManager manager({}, /*http_server_port=*/0, rpc_port);
     ASSERT_TRUE(manager.StartHTTPServer());
     ASSERT_TRUE(manager.StartRPCServer());
     manager.Start();
@@ -626,7 +631,7 @@ TEST(ClientServerE2ETest, ConcurrentQueriesAcrossProtocols) {
     // across threads is the intended usage.
     ConductorClient client;
     ASSERT_NO_FATAL_FAILURE(
-        SetupWithRetry(client, "127.0.0.1:" + std::to_string(kRpcPort)));
+        SetupWithRetry(client, "127.0.0.1:" + std::to_string(rpc_port)));
 
     std::atomic<int> rpc_ok{0};
     std::atomic<int> http_ok{0};
@@ -681,7 +686,9 @@ TEST(ClientServerE2ETest, ConcurrentQueriesAcrossProtocols) {
 }
 
 TEST(ClientServerE2ETest, RegisterUnregisterEquivalenceAcrossProtocols) {
-    EventManager manager({}, /*http_server_port=*/0, kRpcPort);
+    const int rpc_port = test::PickFreeTcpPort();
+    ASSERT_GT(rpc_port, 0);
+    EventManager manager({}, /*http_server_port=*/0, rpc_port);
     ASSERT_TRUE(manager.StartHTTPServer());
     ASSERT_TRUE(manager.StartRPCServer());
     manager.Start();
@@ -690,7 +697,7 @@ TEST(ClientServerE2ETest, RegisterUnregisterEquivalenceAcrossProtocols) {
 
     ConductorClient client;
     ASSERT_NO_FATAL_FAILURE(
-        SetupWithRetry(client, "127.0.0.1:" + std::to_string(kRpcPort)));
+        SetupWithRetry(client, "127.0.0.1:" + std::to_string(rpc_port)));
     coro_http::coro_http_client http;
 
     // Register the same logical config over both channels (with different
@@ -742,7 +749,9 @@ TEST(ClientServerE2ETest, RegisterUnregisterEquivalenceAcrossProtocols) {
 }
 
 TEST(ClientServerE2ETest, ServicesGlobalViewEquivalenceAcrossProtocols) {
-    EventManager manager({}, /*http_server_port=*/0, kRpcPort);
+    const int rpc_port = test::PickFreeTcpPort();
+    ASSERT_GT(rpc_port, 0);
+    EventManager manager({}, /*http_server_port=*/0, rpc_port);
     ASSERT_TRUE(manager.StartHTTPServer());
     ASSERT_TRUE(manager.StartRPCServer());
     manager.Start();
@@ -751,7 +760,7 @@ TEST(ClientServerE2ETest, ServicesGlobalViewEquivalenceAcrossProtocols) {
 
     ConductorClient client;
     ASSERT_NO_FATAL_FAILURE(
-        SetupWithRetry(client, "127.0.0.1:" + std::to_string(kRpcPort)));
+        SetupWithRetry(client, "127.0.0.1:" + std::to_string(rpc_port)));
     coro_http::coro_http_client http;
 
     // Seed and register one service so that both /services and /global_view
@@ -787,7 +796,9 @@ TEST(ClientServerE2ETest, ServicesGlobalViewEquivalenceAcrossProtocols) {
 }
 
 TEST(ClientServerE2ETest, UnregisterMissingServiceAcrossProtocols) {
-    EventManager manager({}, /*http_server_port=*/0, kRpcPort);
+    const int rpc_port = test::PickFreeTcpPort();
+    ASSERT_GT(rpc_port, 0);
+    EventManager manager({}, /*http_server_port=*/0, rpc_port);
     ASSERT_TRUE(manager.StartHTTPServer());
     ASSERT_TRUE(manager.StartRPCServer());
     manager.Start();
@@ -796,7 +807,7 @@ TEST(ClientServerE2ETest, UnregisterMissingServiceAcrossProtocols) {
 
     ConductorClient client;
     ASSERT_NO_FATAL_FAILURE(
-        SetupWithRetry(client, "127.0.0.1:" + std::to_string(kRpcPort)));
+        SetupWithRetry(client, "127.0.0.1:" + std::to_string(rpc_port)));
 
     // RPC: a server-side business error crosses the wire in the expected
     // error state, with the code value unremapped.
@@ -1039,12 +1050,13 @@ class RouterQueryTest : public ::testing::TestWithParam<QueryProtocol> {
     void SetUp() override {
         http_.set_conn_timeout(std::chrono::seconds(1));
         http_.set_req_timeout(std::chrono::seconds(3));
+        ASSERT_GT(rpc_port_, 0);
         ASSERT_TRUE(manager_.StartHTTPServer());
         ASSERT_TRUE(manager_.StartRPCServer());
         manager_.Start();
         http_port_ = EventManagerTestPeer::HttpPort(manager_);
         ASSERT_NO_FATAL_FAILURE(
-            SetupWithRetry(client_, "127.0.0.1:" + std::to_string(kRpcPort)));
+            SetupWithRetry(client_, "127.0.0.1:" + std::to_string(rpc_port_)));
         data_ = test::LoadJsonFixture(
             "sglang_map_event_vectors.json")["integration"];
         request_.context = {.tenant_id = "default",
@@ -1221,7 +1233,8 @@ class RouterQueryTest : public ::testing::TestWithParam<QueryProtocol> {
 
     std::array<RouterEventPublisher, 2> publishers_;
     RouterEventPublisher pool_;
-    EventManager manager_{{}, 0, kRpcPort};
+    int rpc_port_ = test::PickFreeTcpPort();
+    EventManager manager_{{}, 0, rpc_port_};
     ConductorClient client_;
     coro_http::coro_http_client http_;
     uint16_t http_port_ = 0;
@@ -1278,14 +1291,16 @@ TEST(ClientServerE2ETest, VllmCpuLocalYieldsToMooncakeAcrossPublicQueries) {
     RouterEventPublisher a;
     RouterEventPublisher b;
     RouterEventPublisher pool;
-    EventManager manager({}, 0, kRpcPort);
+    const int rpc_port = test::PickFreeTcpPort();
+    ASSERT_GT(rpc_port, 0);
+    EventManager manager({}, 0, rpc_port);
     ASSERT_TRUE(manager.StartHTTPServer());
     ASSERT_TRUE(manager.StartRPCServer());
     manager.Start();
     const uint16_t http_port = EventManagerTestPeer::HttpPort(manager);
     ConductorClient client;
     ASSERT_NO_FATAL_FAILURE(
-        SetupWithRetry(client, "127.0.0.1:" + std::to_string(kRpcPort)));
+        SetupWithRetry(client, "127.0.0.1:" + std::to_string(rpc_port)));
     auto engine_a = E2EService("engine-a", a.Endpoint());
     auto engine_b = E2EService("engine-b", b.Endpoint());
     auto shared_pool = E2EService("shared-pool", pool.Endpoint());
@@ -1357,11 +1372,15 @@ TEST(ClientServerE2ETest, VllmCpuLocalYieldsToMooncakeAcrossPublicQueries) {
 
 TEST(ClientServerE2E, SpecialKVRegistrationEventsAndBothQueryTransports) {
     RouterEventPublisher publisher;
-    EventManager manager({}, 0, kRpcPort);
+    RouterEventPublisher ordinary_publisher;
+    const int rpc_port = test::PickFreeTcpPort();
+    ASSERT_GT(rpc_port, 0);
+    EventManager manager({}, 0, rpc_port);
     ASSERT_TRUE(manager.StartHTTPServer());
     ASSERT_TRUE(manager.StartRPCServer());
     ConductorClient client;
-    SetupWithRetry(client, "127.0.0.1:" + std::to_string(kRpcPort));
+    ASSERT_NO_FATAL_FAILURE(
+        SetupWithRetry(client, "127.0.0.1:" + std::to_string(rpc_port)));
     common::ServiceConfig service;
     service.endpoint = publisher.Endpoint();
     service.publisher_kind = common::PublisherKind::kVllm;
@@ -1376,12 +1395,14 @@ TEST(ClientServerE2E, SpecialKVRegistrationEventsAndBothQueryTransports) {
     request.context.model_name = service.model_name;
     const auto hashes =
         ProjectedFor(request.context, service.hash_profile, request.token_ids);
-    auto publish = [&](bool removed, int group,
+    auto publish = [&](RouterEventPublisher& target, bool removed, int group,
                        const std::vector<ProjectedPrefix>& values) {
         msgpack::sbuffer buffer;
         msgpack::packer<msgpack::sbuffer> packer(&buffer);
         packer.pack_array(3);
-        packer.pack(1.0);
+        // msgpack-c 6 packs an integral double as an integer, which the vLLM
+        // decoder rejects as a timestamp, so write the float64 encoding.
+        RouterEventPublisher::PackFloat64(buffer, 1.0);
         packer.pack_array(1);
         packer.pack_map(removed ? 4 : 9);
         packer.pack("type");
@@ -1407,7 +1428,7 @@ TEST(ClientServerE2E, SpecialKVRegistrationEventsAndBothQueryTransports) {
             packer.pack_nil();
         }
         packer.pack(0);
-        publisher.Publish(std::string(buffer.data(), buffer.size()));
+        target.Publish(std::string(buffer.data(), buffer.size()));
     };
     coro_http::coro_http_client http;
     const auto http_port = EventManagerTestPeer::HttpPort(manager);
@@ -1427,11 +1448,11 @@ TEST(ClientServerE2E, SpecialKVRegistrationEventsAndBothQueryTransports) {
         } while (std::chrono::steady_clock::now() < deadline);
         return false;
     };
-    publish(false, 0, hashes);
+    publish(publisher, false, 0, hashes);
     ASSERT_TRUE(wait_for(0));  // Full presence cannot manufacture a checkpoint.
-    publish(false, 1, {hashes.back()});
+    publish(publisher, false, 1, {hashes.back()});
     ASSERT_TRUE(wait_for(0));  // No complete deployed group inventory on wire.
-    publish(true, 1, {hashes.back()});
+    publish(publisher, true, 1, {hashes.back()});
     ASSERT_TRUE(wait_for(0));
     const auto view = client.GetGlobalView();
     ASSERT_TRUE(view);
@@ -1442,15 +1463,17 @@ TEST(ClientServerE2E, SpecialKVRegistrationEventsAndBothQueryTransports) {
     EXPECT_TRUE(empty->instances.empty());
 
     // A different, unlisted model still uses the ordinary event/query path.
+    // A fresh XPUB endpoint makes the new subscription observable.
+    service.endpoint = ordinary_publisher.Endpoint();
     service.model_name = "unlisted-model";
     request.context.model_name = service.model_name;
     ASSERT_TRUE(client.Register(service));
-    ASSERT_TRUE(publisher.WaitForSubscriber());
+    ASSERT_TRUE(ordinary_publisher.WaitForSubscriber());
     const auto ordinary_hashes =
         ProjectedFor(request.context, service.hash_profile, request.token_ids);
-    publish(false, 0, ordinary_hashes);
+    publish(ordinary_publisher, false, 0, ordinary_hashes);
     ASSERT_TRUE(wait_for(48));
-    publish(true, 0, ordinary_hashes);
+    publish(ordinary_publisher, true, 0, ordinary_hashes);
     ASSERT_TRUE(wait_for(0));
     ASSERT_TRUE(client.Unregister(service.instance_id, "default", 0));
     client.Close();

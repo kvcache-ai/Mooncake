@@ -1,15 +1,21 @@
 #include "storage/distributed/distributed_storage_backend.h"
 
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <cstring>
 #include <filesystem>
+#include <iterator>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <string_view>
 #include <unordered_set>
 #include <boost/functional/hash.hpp>
 
+#include "environ.h"
+#include "environment_variables.h"
 #include "types.h"
 
 namespace mooncake {
@@ -152,8 +158,8 @@ tl::expected<uint64_t, ErrorCode> CalculateSliceBytes(
 }
 
 std::vector<bool> ShareableReadDestinations(
-    const std::vector<DfsReadRequest>& requests,
-    const std::vector<bool>& valid) {
+    const std::vector<DfsReadRequest>& requests, const std::vector<bool>& valid,
+    bool* aliased) {
     std::vector<bool> shareable(requests.size(), false);
     size_t range_count = 0;
     for (size_t i = 0; i < requests.size(); ++i) {
@@ -161,8 +167,8 @@ std::vector<bool> ShareableReadDestinations(
         shareable[i] = requests[i].source_replica_id != 0;
         range_count += requests[i].slices.size();
     }
-    if (std::none_of(shareable.begin(), shareable.end(),
-                     [](bool value) { return value; }))
+    if (!aliased && std::none_of(shareable.begin(), shareable.end(),
+                                 [](bool value) { return value; }))
         return shareable;
     struct Range {
         uintptr_t begin;
@@ -177,6 +183,7 @@ std::vector<bool> ShareableReadDestinations(
             const auto begin = reinterpret_cast<uintptr_t>(slice.ptr);
             if (slice.size > std::numeric_limits<uintptr_t>::max() - begin) {
                 shareable[i] = false;
+                if (aliased) *aliased = true;
                 continue;
             }
             ranges.push_back({begin, begin + slice.size, i});
@@ -196,6 +203,7 @@ std::vector<bool> ShareableReadDestinations(
             ++next;
         }
         if (next - first > 1) {
+            if (aliased) *aliased = true;
             for (size_t i = first; i < next; ++i)
                 shareable[ranges[i].owner] = false;
         }
@@ -283,6 +291,30 @@ tl::expected<void, ErrorCode> DistributedStorageBackend::Init() {
     // Only descriptors returned by the master identify published shards.
     // Opening files from the configured count or a directory scan can retain
     // handles to staged shards that a failed expansion subsequently unlinks.
+
+    // Extra BatchRead workers for adapters without batch I/O (today: POSIX).
+    // Adapters with SupportsBatchIo() (hf3fs) keep their batched path.
+    constexpr int kMaxDfsReadThreads = 128;
+    const bool posix_adapter = distributed_config_.fs_adapter_type == "posix";
+    const int default_read_threads = posix_adapter ? 16 : 1;
+    dfs_read_threads_ = Environ::ReadOr(
+        DistributedStorageEnvironmentVariables::MOONCAKE_DFS_READ_THREADS,
+        default_read_threads);
+    if (dfs_read_threads_ > kMaxDfsReadThreads) {
+        LOG(WARNING) << "MOONCAKE_DFS_READ_THREADS=" << dfs_read_threads_
+                     << " exceeds the limit, using " << kMaxDfsReadThreads;
+        dfs_read_threads_ = kMaxDfsReadThreads;
+    }
+    if (dfs_read_threads_ > 1 && !fs_adapter_->SupportsBatchIo()) {
+        dfs_read_pool_ = std::make_unique<ThreadPool>(
+            static_cast<size_t>(dfs_read_threads_));
+        LOG(INFO) << "DFS BatchRead parallelism enabled, extra worker threads="
+                  << dfs_read_threads_ << " (plus the calling thread), adapter="
+                  << distributed_config_.fs_adapter_type;
+    } else {
+        dfs_read_threads_ = 1;
+    }
+
     initialized_ = true;
     return {};
 }
@@ -301,7 +333,8 @@ DistributedStorageBackend::GetOrOpenShard(
         if (existing != shard_files_.end()) shard = existing->second.get();
     }
     if (shard) {
-        std::lock_guard shard_lock(shard->mutex);
+        std::lock_guard admission(shard->admission_mutex);
+        std::shared_lock shard_lock(shard->mutex);
         // Only the exact path validated when this fd was opened can bypass
         // normalization. Aliases and changed descriptors take the full
         // validation path below. Cache entries live until backend teardown.
@@ -334,6 +367,7 @@ DistributedStorageBackend::GetOrOpenShard(
     // File validation and opening may block. Serialize them only with this
     // shard's initialization and non-batched I/O, leaving other cached shards
     // available.
+    std::lock_guard admission(shard->admission_mutex);
     std::lock_guard shard_lock(shard->mutex);
     auto file_path = path.string();
     if (shard->fd >= 0) {
@@ -382,9 +416,8 @@ tl::expected<void, ErrorCode> DistributedStorageBackend::ReopenShardLocked(
     if (shard.path.empty()) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    // Drop the stale descriptor first. The caller holds shard.mutex, which
-    // serializes all I/O on this shard, so no other thread can be reading or
-    // writing through the old fd while we close it.
+    // Drop the stale descriptor first. The caller holds shard.mutex
+    // exclusively, so no reader or writer can use the old fd while we close it.
     if (shard.fd >= 0) {
         (void)fs_adapter_->CloseFile(shard.fd);
         shard.fd = -1;
@@ -569,7 +602,8 @@ tl::expected<int64_t, ErrorCode> DistributedStorageBackend::BatchOffload(
 }
 
 struct DistributedStorageBackend::DfsIoOp {
-    size_t index;  // Position in the caller's request batch.
+    size_t index;     // Position in this execution's result vector.
+    size_t sequence;  // Position in the caller's original request batch.
     const std::string& key;
     const DistributedFSDescriptor& descriptor;
     std::vector<iovec> iovs;
@@ -595,7 +629,15 @@ tl::expected<void, ErrorCode> DistributedStorageBackend::ExecuteSingleIo(
                    << shard.error();
         return tl::make_unexpected(shard.error());
     }
-    std::lock_guard lock((*shard)->mutex);
+    std::unique_lock admission((*shard)->admission_mutex);
+    std::unique_lock lock((*shard)->mutex, std::defer_lock);
+    std::shared_lock read_lock((*shard)->mutex, std::defer_lock);
+    if (!write && fs_adapter_->SupportsConcurrentReadAt()) {
+        read_lock.lock();
+    } else {
+        lock.lock();
+    }
+    admission.unlock();
     const auto count = static_cast<int>(op.iovs.size());
     const auto offset = op.file_offset;
     auto result =
@@ -607,9 +649,15 @@ tl::expected<void, ErrorCode> DistributedStorageBackend::ExecuteSingleIo(
         // A cached descriptor can go stale (fd invalidated, shard file
         // rotated). Reopen once under the shard lock and retry before
         // surfacing the failure. A short transfer below is treated as genuine
-        // corruption and not retried. The lock already serializes shard I/O, so
-        // the reopen adds no cost to the success path. Only adapters whose I/O
-        // faults are fd-recoverable (POSIX) opt in via SupportsFdReopen.
+        // corruption and not retried. Readers must leave shared mode before
+        // closing the fd, and the exclusive lock waits for every other reader.
+        // Only fd-recoverable adapters opt in via SupportsFdReopen.
+        if (read_lock.owns_lock()) {
+            read_lock.unlock();
+            admission.lock();
+            lock.lock();
+            admission.unlock();
+        }
         LOG(WARNING) << "DFS " << op_name << " failed for key " << op.key
                      << ", error=" << result.error() << ", reopening shard "
                      << op.descriptor.shard_idx;
@@ -666,6 +714,45 @@ void DistributedStorageBackend::ExecuteShardBatchIo(
 void DistributedStorageBackend::ExecuteBucketBatchIo(
     std::vector<DfsIoOp>& ops,
     std::vector<tl::expected<void, ErrorCode>>& results, bool write) {
+    if (!fs_adapter_->SupportsBatchIo()) {
+        // Scalar adapters keep request order, including short-I/O completion.
+        // Reuse an fd only for consecutive reads of the same immutable bucket;
+        // an unlinked bucket can finish through this fd. The next call opens
+        // again rather than retaining a handle across requests.
+        auto first = ops.begin();
+        while (first != ops.end()) {
+            auto fd = OpenBucket(first->descriptor);
+            if (!fd) {
+                results[first->index] = tl::make_unexpected(fd.error());
+                ++first;
+                continue;
+            }
+            auto last = std::next(first);
+            while (last != ops.end() &&
+                   last->sequence == std::prev(last)->sequence + 1 &&
+                   last->descriptor.file_path == first->descriptor.file_path &&
+                   last->descriptor.shard_idx == first->descriptor.shard_idx) {
+                ++last;
+            }
+            for (auto it = first; it != last; ++it) {
+                results[it->index] =
+                    TransferAll(*fs_adapter_, *fd, std::move(it->iovs),
+                                it->file_offset, it->size, 0, write);
+            }
+            auto closed = fs_adapter_->CloseFile(*fd);
+            if (!closed) {
+                for (auto it = first; it != last; ++it) {
+                    if (results[it->index]) {
+                        results[it->index] =
+                            tl::make_unexpected(closed.error());
+                    }
+                }
+            }
+            first = last;
+        }
+        return;
+    }
+
     // Group ops by the full descriptor identity OpenBucket validates, so each
     // bucket is opened once per batch.
     std::map<std::pair<std::string, int>, std::vector<DfsIoOp*>> buckets;
@@ -867,9 +954,13 @@ DistributedStorageBackend::BatchWrite(
             results[i] = tl::make_unexpected(ErrorCode::INVALID_PARAMS);
             continue;
         }
-        DfsIoOp op{i,          request.key,
-                   desc,       std::move(iovs),
-                   total_size, static_cast<int64_t>(desc.offset)};
+        DfsIoOp op{i,
+                   i,
+                   request.key,
+                   desc,
+                   std::move(iovs),
+                   total_size,
+                   static_cast<int64_t>(desc.offset)};
         if (batch_io) {
             ops.push_back(std::move(op));
         } else {
@@ -967,7 +1058,10 @@ std::vector<tl::expected<void, ErrorCode>> DistributedStorageBackend::BatchRead(
         validated[i] = std::move(*request);
         valid[i] = true;
     }
-    const auto shareable = ShareableReadDestinations(validated, valid);
+    bool aliased_destinations = false;
+    const auto shareable = ShareableReadDestinations(
+        validated, valid,
+        UsesObjectStorage() ? &aliased_destinations : nullptr);
     std::vector<std::optional<ReadFlights::Ticket>> tickets(requests.size());
     std::vector<DfsReadRequest> leaders;
     std::vector<size_t> leader_indices;
@@ -986,20 +1080,17 @@ std::vector<tl::expected<void, ErrorCode>> DistributedStorageBackend::BatchRead(
         leader_indices.push_back(i);
     }
 
-    // Submit every new source before waiting for joined work. This preserves
-    // native batching and avoids cycles between partially overlapping batches.
-    auto reads = BatchReadOnce(leaders);
-    if (reads.size() != leaders.size())
-        reads.assign(leaders.size(),
-                     tl::make_unexpected(ErrorCode::INTERNAL_ERROR));
-    for (size_t j = 0; j < leaders.size(); ++j) {
+    std::vector<bool> finished(leaders.size(), false);
+    auto publish = [&](size_t j, const tl::expected<void, ErrorCode>& read) {
+        if (j >= leaders.size() || finished[j]) return;
+        finished[j] = true;
         const size_t i = leader_indices[j];
-        results[i] = reads[j];
-        if (!tickets[i]) continue;
+        results[i] = read;
+        if (!tickets[i]) return;
         const bool joined = tickets[i]->Retire();
         SharedRead shared = std::shared_ptr<const std::vector<char>>{};
-        if (!reads[j]) {
-            shared = tl::make_unexpected(reads[j].error());
+        if (!read) {
+            shared = tl::make_unexpected(read.error());
         } else if (joined) {
             try {
                 auto bytes = CalculateSliceBytes(leaders[j].slices);
@@ -1020,7 +1111,16 @@ std::vector<tl::expected<void, ErrorCode>> DistributedStorageBackend::BatchRead(
         }
         tickets[i]->Publish(std::move(shared));
         tickets[i].reset();
-    }
+    };
+    // Register every leader before any I/O or follower wait. The adapter can
+    // complete independent sub-batches without holding unrelated joined reads.
+    auto reads =
+        BatchReadOnce(leaders, publish, !aliased_destinations, leader_indices);
+    if (reads.size() != leaders.size())
+        reads.assign(leaders.size(),
+                     tl::make_unexpected(ErrorCode::INTERNAL_ERROR));
+    for (size_t j = 0; j < leaders.size(); ++j)
+        if (!finished[j]) publish(j, reads[j]);
     for (size_t i = 0; i < requests.size(); ++i) {
         if (!tickets[i]) continue;
         try {
@@ -1046,7 +1146,9 @@ std::vector<tl::expected<void, ErrorCode>> DistributedStorageBackend::BatchRead(
 
 std::vector<tl::expected<void, ErrorCode>>
 DistributedStorageBackend::BatchReadOnce(
-    const std::vector<DfsReadRequest>& requests) {
+    const std::vector<DfsReadRequest>& requests,
+    const ReadCompletion& completed, bool allow_early_completion,
+    std::span<const size_t> request_indices) {
     std::vector<tl::expected<void, ErrorCode>> results(requests.size());
     if (requests.empty()) return results;
     if (UsesObjectStorage()) {
@@ -1066,31 +1168,69 @@ DistributedStorageBackend::BatchReadOnce(
                 {request.key, buffer,
                  static_cast<size_t>(request.descriptor.object_size)});
         }
+        std::vector<bool> finished(requests.size(), false);
+        auto complete_object =
+            [&](size_t i, const tl::expected<size_t, ErrorCode>& read) {
+                if (i >= requests.size() || finished[i]) return;
+                if (!read) {
+                    results[i] = tl::make_unexpected(read.error());
+                } else if (*read != object_requests[i].size) {
+                    results[i] = tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+                } else if (!staging_buffers[i].empty()) {
+                    size_t offset = 0;
+                    for (const auto& slice : requests[i].slices) {
+                        std::memcpy(slice.ptr,
+                                    staging_buffers[i].data() + offset,
+                                    slice.size);
+                        offset += slice.size;
+                    }
+                }
+                finished[i] = true;
+                if (completed) completed(i, results[i]);
+            };
+        // Staging hides scatter aliases from the provider. For such batches,
+        // finish all provider writes before copying back in original order.
         auto object_results =
-            object_storage_adapter_->GetBatch(object_requests);
+            allow_early_completion
+                ? object_storage_adapter_->GetBatchWithCompletion(
+                      object_requests, complete_object)
+                : object_storage_adapter_->GetBatch(object_requests);
         if (object_results.size() != requests.size())
-            return std::vector<tl::expected<void, ErrorCode>>(
+            object_results.assign(
                 requests.size(),
                 tl::make_unexpected(ErrorCode::INTERNAL_ERROR));
-        for (size_t i = 0; i < object_results.size(); ++i) {
-            if (!object_results[i]) {
-                results[i] = tl::make_unexpected(object_results[i].error());
-            } else if (*object_results[i] != object_requests[i].size) {
-                results[i] = tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
-            } else if (!staging_buffers[i].empty()) {
-                size_t offset = 0;
-                for (const auto& slice : requests[i].slices) {
-                    std::memcpy(slice.ptr, staging_buffers[i].data() + offset,
-                                slice.size);
-                    offset += slice.size;
-                }
-            }
-        }
+        for (size_t i = 0; i < requests.size(); ++i)
+            if (!finished[i]) complete_object(i, object_results[i]);
         return results;
     }
-    const bool batch_io = fs_adapter_->SupportsBatchIo();
+    // Storage layout: bucket I/O uses temporary fds and completes short reads;
+    // shard I/O reuses cached fds and fails short reads.
+    const bool bucket_mode = UsesBucketAllocator();
+    // Only collect scalar bucket reads when adjacent requests can share an fd;
+    // single-item and fully interleaved batches retain their original path.
+    // Native batching and shard locking keep their existing selection.
+    const bool native_batch_io = fs_adapter_->SupportsBatchIo();
+    bool reuse_bucket_fd = false;
+    if (!native_batch_io && bucket_mode) {
+        for (size_t i = 1; i < requests.size(); ++i) {
+            if (request_indices[i] == request_indices[i - 1] + 1 &&
+                requests[i].descriptor.file_path ==
+                    requests[i - 1].descriptor.file_path &&
+                requests[i].descriptor.shard_idx ==
+                    requests[i - 1].descriptor.shard_idx) {
+                reuse_bucket_fd = true;
+                break;
+            }
+        }
+    }
+    // A batch is submitted as one batch by adapters that opt in, and by
+    // scalar bucket reads whose adjacent requests can share an fd. The rest
+    // execute one read at a time through ExecuteSingleIo, preserving
+    // per-request bucket handles and shard I/O locking, optionally fanned out
+    // over dfs_read_pool_.
+    const bool batch_io = native_batch_io || reuse_bucket_fd;
     std::vector<DfsIoOp> ops;
-    if (batch_io) ops.reserve(requests.size());
+    ops.reserve(requests.size());
     for (size_t i = 0; i < requests.size(); ++i) {
         const auto& request = requests[i];
         std::vector<iovec> iovs;
@@ -1098,24 +1238,124 @@ DistributedStorageBackend::BatchReadOnce(
         for (const auto& slice : request.slices)
             iovs.push_back({slice.ptr, slice.size});
         const auto bytes = CalculateSliceBytes(request.slices);
-        DfsIoOp op{i,
-                   request.key,
-                   request.descriptor,
-                   std::move(iovs),
-                   *bytes,
-                   static_cast<int64_t>(request.descriptor.offset +
-                                        request.value_offset)};
-        if (batch_io)
-            ops.push_back(std::move(op));
-        else
-            results[i] = ExecuteSingleIo(op, false);
+        // Ops are collected for every request, not only for the batched
+        // path: the fan-out below drains them from a shared cursor.
+        ops.push_back(DfsIoOp{i, request_indices[i], request.key,
+                              request.descriptor, std::move(iovs), *bytes,
+                              static_cast<int64_t>(request.descriptor.offset +
+                                                   request.value_offset)});
     }
+
     if (batch_io) {
-        if (UsesBucketAllocator())
+        if (bucket_mode) {
             ExecuteBucketBatchIo(ops, results, false);
-        else
+        } else {
             ExecuteShardBatchIo(ops, results, false);
+        }
+        return results;
     }
+
+    const size_t n = ops.size();
+    if (n == 0) return results;
+
+    // The caller and up to dfs_read_threads_ pool workers claim ops from a
+    // shared cursor. The caller always participates, so concurrent callers are
+    // never capped by the pool size, and with no workers this is the serial
+    // loop. The shared state is heap-owned because a worker may run after this
+    // frame returns; it then only sees next_index >= total and never touches
+    // ops or results.
+    struct ReadFanout {
+        std::atomic<size_t> next_index{0};
+        std::atomic<size_t> remaining{0};
+        std::mutex done_mutex;
+        std::condition_variable done_cv;
+        size_t total = 0;
+    };
+    auto state = std::make_shared<ReadFanout>();
+    state->total = n;
+    state->remaining.store(n, std::memory_order_relaxed);
+
+    auto* ops_ptr = &ops;
+    auto* results_ptr = &results;
+
+    // Nothing may escape drain: a throw on a pool worker terminates the
+    // process, and on the caller it would destroy results while workers still
+    // write to it. Every claimed op must also decrement remaining.
+    auto drain = [this, state, ops_ptr, results_ptr]() {
+        size_t i;
+        while ((i = state->next_index.fetch_add(1, std::memory_order_relaxed)) <
+               state->total) {
+            auto& op = (*ops_ptr)[i];
+            try {
+                (*results_ptr)[op.index] = ExecuteSingleIo(op, false);
+            } catch (...) {
+                (*results_ptr)[op.index] =
+                    tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+                try {
+                    LOG(ERROR) << "DFS read threw for key " << op.key
+                               << ", failing the request";
+                } catch (...) {
+                }
+            }
+            if (state->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                std::lock_guard<std::mutex> lock(state->done_mutex);
+                state->done_cv.notify_one();
+            }
+        }
+    };
+
+    // Each bucket read holds its own fd, so bucket layout keeps the caller plus
+    // workers within kMaxOpenBucketsPerBatch.
+    size_t pool_workers =
+        dfs_read_pool_ ? std::min(static_cast<size_t>(dfs_read_threads_), n - 1)
+                       : 0;
+    if (bucket_mode) {
+        pool_workers = std::min(pool_workers, kMaxOpenBucketsPerBatch - 1);
+    }
+    // Reads whose destinations overlap cannot run concurrently: only the serial
+    // loop orders them. BatchRead keeps such requests out of read coalescing,
+    // so every one of them arrives here as a leader, and two workers writing
+    // one buffer is a data race. The caller alone drains the cursor then.
+    bool aliased = false;
+    ShareableReadDestinations(
+        requests, std::vector<bool>(requests.size(), true), &aliased);
+    if (aliased) pool_workers = 0;
+    // Helper jobs waiting in the pool queue are bounded across calls, and a
+    // job frees its slot as soon as a worker picks it up. The bound is a
+    // safeguard rather than a scheduling knob: once it is reached, later calls
+    // get no helpers and their tail latency rises, so it is set high enough
+    // (kQueuedJobsPerThread times dfs_read_threads_) that up to that many
+    // concurrent calls can each queue a full set of helpers. A job may still
+    // start after this call returns, but busy workers cannot accumulate jobs
+    // without limit. Without a free slot, or once the pool is stopped and
+    // enqueue() throws, the caller reads the rest itself.
+    constexpr size_t kQueuedJobsPerThread = 64;
+    const auto job_limit =
+        kQueuedJobsPerThread * static_cast<size_t>(dfs_read_threads_);
+    for (size_t t = 0; t < pool_workers; ++t) {
+        size_t jobs = dfs_read_jobs_.load(std::memory_order_relaxed);
+        while (jobs < job_limit &&
+               !dfs_read_jobs_.compare_exchange_weak(
+                   jobs, jobs + 1, std::memory_order_relaxed)) {
+        }
+        if (jobs >= job_limit) break;
+        try {
+            dfs_read_pool_->enqueue([this, drain]() {
+                dfs_read_jobs_.fetch_sub(1, std::memory_order_relaxed);
+                drain();
+            });
+        } catch (...) {
+            dfs_read_jobs_.fetch_sub(1, std::memory_order_relaxed);
+            break;
+        }
+    }
+
+    drain();
+
+    std::unique_lock<std::mutex> lock(state->done_mutex);
+    state->done_cv.wait(lock, [&state] {
+        return state->remaining.load(std::memory_order_acquire) == 0;
+    });
     return results;
 }
 

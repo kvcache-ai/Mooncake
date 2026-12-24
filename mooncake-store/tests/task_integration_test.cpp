@@ -186,8 +186,22 @@ class TaskExecutorIntegrationTest : public ::testing::Test {
             << "Failed to mount segment for client2: "
             << toString(mount2_result.error());
 
-        // Wait for segments to be registered and clients to ping master
-        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+        // Wait for segments to be registered and clients to ping master.
+        ASSERT_TRUE(WaitForSegmentVisible(kClient1Endpoint));
+        ASSERT_TRUE(WaitForSegmentVisible(kClient2Endpoint));
+    }
+
+    bool WaitForSegmentVisible(
+        const std::string& endpoint,
+        std::chrono::milliseconds timeout = std::chrono::seconds(5)) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (CheckSegmentVisible(master_, endpoint).value_or(false)) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        return CheckSegmentVisible(master_, endpoint).value_or(false);
     }
 
     void TearDown() override {
@@ -229,7 +243,16 @@ class TaskExecutorIntegrationTest : public ::testing::Test {
             << "Failed to mount segment for client3: "
             << toString(mount_result.error());
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+        ASSERT_TRUE(WaitForSegmentVisible(kClient3Endpoint));
+    }
+
+    // Allocation gauges are an observability projection, so refresh them from
+    // the in-process master before reading them in assertions.
+    void ProjectStorageMetrics() {
+        auto service = master_.service();
+        ASSERT_NE(service, nullptr);
+        MasterMetricManager::instance().project_storage_usage(
+            service->GetStorageUsageSnapshot());
     }
 
     // Wait for task to complete by polling task status
@@ -246,7 +269,7 @@ class TaskExecutorIntegrationTest : public ::testing::Test {
                     return task_response.status == TaskStatus::SUCCESS;
                 }
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
         return false;
     }
@@ -309,7 +332,7 @@ class TaskExecutorIntegrationTest : public ::testing::Test {
                     return query_result->status_name == "SUCCEEDED";
                 }
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
         return false;
     }
@@ -718,6 +741,7 @@ TEST_F(TaskExecutorIntegrationTest, DrainCompletesWhileGroupedKeyStaysHot) {
                 ASSERT_EQ(endpoint(*source_query), kClient1Endpoint);
                 ASSERT_TRUE(client2_->Get(key, *source_query, destination, 0));
                 EXPECT_EQ(output, value);
+                ProjectStorageMetrics();
                 EXPECT_GE(MasterMetricManager::instance()
                               .get_segment_allocated_mem_size(kClient1Endpoint),
                           static_cast<int64_t>(value.size()));
@@ -744,6 +768,7 @@ TEST_F(TaskExecutorIntegrationTest, DrainCompletesWhileGroupedKeyStaysHot) {
     }
     ASSERT_TRUE(switched);
     ASSERT_TRUE(drained);
+    ProjectStorageMetrics();
     EXPECT_EQ(MasterMetricManager::instance().get_segment_allocated_mem_size(
                   kClient1Endpoint),
               0);

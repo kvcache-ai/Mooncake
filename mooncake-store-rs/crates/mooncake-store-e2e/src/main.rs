@@ -291,23 +291,23 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     verify_batch_put_get(&target_a, &reader, value_size)?;
     verify_batch_put_from_get_into(&target_a, &reader, value_size)?;
     verify_multi_buffer_batch_ops(&target_a, &reader, value_size)?;
-    verify_overwrite_reclaims_capacity(&reclaim_writer, &reader, value_size)?;
-    verify_request_replication_policy(&target_a, &target_b, &reader, value_size)?;
-    verify_delete_reclaim_parity(&reclaim_writer, value_size)?;
+    verify_request_replication_policy(&target_a, &target_b, &reader, &planner, value_size)?;
+    verify_duplicate_put_rejection_and_delete_reclaim(&reclaim_writer, &reader, value_size)?;
     verify_embedded_route_directory_offloads_metadata(
         metadata.as_ref(),
         &router,
         &reader,
         value_size,
     )?;
-    verify_routed_scale_out(&router, &reader, value_size)?;
-    verify_multi_replica_route_publish(&router_replica, &reader, value_size)?;
+    verify_routed_scale_out(&router, &reader, &planner, value_size)?;
+    verify_multi_replica_route_publish(&router_replica, &reader, &planner, value_size)?;
     verify_dynamic_expand_and_soft_shrink(&elastic_target, &elastic_router, &reader, value_size)?;
     verify_hot_upgrade(
         &mut target_a,
         &mut target_upgrade,
         &router_replica,
         &reader,
+        &planner,
         value_size,
     )?;
     target_c.register_local_memory()?;
@@ -380,7 +380,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     verify_true_client_shrink(&mut target_b, &router, &reader, value_size)?;
 
     println!(
-        "e2e ok: single put/get, strict tenant quota, batch put/get, request-level replication policy, true delete reclaim, routed remote write, multi-replica publish, registered-buffer path, overwrite reclaim, multi-tenant, scale-out, elastic expand-shrink, true client shrink, hot-upgrade, rdma bandwidth isolation"
+        "e2e ok: single put/get, strict tenant quota, batch put/get, request-level replication policy, duplicate put rejection, delete reclaim, routed remote write, multi-replica publish, registered-buffer path, multi-tenant, scale-out, elastic expand-shrink, true client shrink, hot-upgrade, rdma bandwidth isolation"
     );
     if env::var("MC_STORE_RS_PRINT_METRICS")
         .map(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"))
@@ -986,28 +986,36 @@ fn verify_multi_buffer_batch_ops(
     Ok(())
 }
 
-fn verify_overwrite_reclaims_capacity(
-    writer: &StoreClient,
-    reader: &StoreClient,
-    value_size: usize,
+fn wait_for_placement_candidate_count(
+    planner: &PlacementPlanner,
+    observer: &StoreClient,
+    key: &str,
+    minimum: usize,
 ) -> Result<()> {
-    let mut expected = Vec::new();
-    for round in 0..64usize {
-        let value = payload(&format!("overwrite-{round}"), value_size);
-        writer.put("overwrite-key", &value)?;
-        expected = value;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let candidates = planner.ranked_candidates(observer, &ObjectRef::new(key))?;
+        if candidates.len() >= minimum {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(StoreError::InvalidState(format!(
+                "placement membership did not converge for {key}: candidates={} need={minimum}",
+                candidates.len()
+            )));
+        }
+        sleep(Duration::from_millis(10));
     }
-    let actual = reader.get("overwrite-key")?;
-    ensure_payload("overwrite reclaim", &expected, &actual)?;
-    Ok(())
 }
 
 fn verify_request_replication_policy(
     writer: &StoreClient,
     preferred_target: &StoreClient,
     reader: &StoreClient,
+    planner: &PlacementPlanner,
     value_size: usize,
 ) -> Result<()> {
+    wait_for_placement_candidate_count(planner, writer, "policy-single-key", 2)?;
     let single_value = payload("policy-single", value_size);
     let single_route = writer.put_with_policy(
         "policy-single-key",
@@ -1075,13 +1083,49 @@ fn verify_request_replication_policy(
     Ok(())
 }
 
-fn verify_delete_reclaim_parity(writer: &StoreClient, value_size: usize) -> Result<()> {
+fn verify_duplicate_put_rejection_and_delete_reclaim(
+    writer: &StoreClient,
+    reader: &StoreClient,
+    value_size: usize,
+) -> Result<()> {
+    let segment = SegmentName::new("target-reclaim-segment");
+    let policy = ReplicationPolicy::new().preferred_segment(segment.0.clone());
     let deleted = payload("delete-reclaim-a", value_size);
-    writer.put("delete-key-a", &deleted)?;
+    writer.put_with_policy("delete-key-a", &deleted, &policy)?;
     let first_route = writer
         .query_route("delete-key-a")?
         .ok_or_else(|| StoreError::NotFound("delete-key-a".to_string()))?;
-    let first_offset = first_route.replicas[0].segment_offset;
+    let mut offsets = std::collections::BTreeSet::from([first_route.replicas[0].segment_offset]);
+    if first_route.replicas[0].owner != *writer.runtime_id()
+        || first_route.replicas[0].segment_name != segment
+    {
+        return Err(StoreError::InvalidState(
+            "delete reclaim fixture did not use the reclaim writer's segment".to_string(),
+        ));
+    }
+    let duplicate = deleted.iter().map(|byte| !byte).collect::<Vec<_>>();
+    match writer.put("delete-key-a", &duplicate) {
+        Err(StoreError::Conflict(_)) => {}
+        Err(error) => return Err(error),
+        Ok(route) => {
+            return Err(StoreError::InvalidState(format!(
+                "duplicate put succeeded for delete-key-a: {route:?}"
+            )));
+        }
+    }
+    let surviving_route = writer
+        .query_route("delete-key-a")?
+        .ok_or_else(|| StoreError::NotFound("delete-key-a".to_string()))?;
+    if surviving_route != first_route {
+        return Err(StoreError::InvalidState(format!(
+            "duplicate put changed the original route: before={first_route:?} after={surviving_route:?}"
+        )));
+    }
+    ensure_payload(
+        "after duplicate rejection",
+        &deleted,
+        &reader.get("delete-key-a")?,
+    )?;
 
     writer.remove("delete-key-a", true)?;
     if writer.is_exist("delete-key-a")? {
@@ -1100,16 +1144,29 @@ fn verify_delete_reclaim_parity(writer: &StoreClient, value_size: usize) -> Resu
         ));
     }
 
-    let replacement = payload("delete-reclaim-b", value_size);
-    writer.put("delete-key-b", &replacement)?;
-    let second_route = writer
-        .query_route("delete-key-b")?
-        .ok_or_else(|| StoreError::NotFound("delete-key-b".to_string()))?;
-    if second_route.replicas[0].segment_offset != first_offset {
-        return Err(StoreError::InvalidState(format!(
-            "delete reclaim did not reuse freed space: old={} new={}",
-            first_offset, second_route.replicas[0].segment_offset
-        )));
+    for round in 1..64 {
+        let key = format!("delete-reclaim-{round}");
+        let replacement = payload(&key, value_size);
+        let route = writer.put_with_policy(&key, &replacement, &policy)?;
+        let replica = &route.replicas[0];
+        if replica.owner != *writer.runtime_id() || replica.segment_name != segment {
+            return Err(StoreError::InvalidState(format!(
+                "delete reclaim moved {key} away from the reclaim writer's segment: {replica:?}"
+            )));
+        }
+        offsets.insert(replica.segment_offset);
+        if offsets.len() > 2 {
+            return Err(StoreError::InvalidState(format!(
+                "delete reclaim did not reuse the two available slots: {offsets:?}"
+            )));
+        }
+        ensure_payload("after slot reuse", &replacement, &reader.get(&key)?)?;
+        writer.remove(&key, true)?;
+        if writer.query_route(&key)?.is_some() {
+            return Err(StoreError::InvalidState(format!(
+                "deleted key still has a published route: {key}"
+            )));
+        }
     }
     Ok(())
 }
@@ -1140,22 +1197,34 @@ fn verify_dynamic_expand_and_soft_shrink(
     let expanded = target.expand_local_memory(value_size * 4)?;
     target.drain_segment(&primary)?;
 
-    let second = payload("elastic-updated", value_size);
+    let second_key = "elastic-expanded-key";
+    let second = payload(second_key, value_size);
     router.put_with_policy(
-        "elastic-key",
+        second_key,
         &second,
         &ReplicationPolicy::new().prefer_local(false),
     )?;
     let second_route = router
-        .query_route("elastic-key")?
-        .ok_or_else(|| StoreError::NotFound("elastic-key".to_string()))?;
+        .query_route(second_key)?
+        .ok_or_else(|| StoreError::NotFound(second_key.to_string()))?;
     if second_route.replicas[0].segment_name != expanded.segment_name {
         return Err(StoreError::InvalidState(format!(
-            "elastic overwrite did not move to expanded segment: {}",
+            "elastic write did not use expanded segment: {}",
             second_route.replicas[0].segment_name.0
         )));
     }
 
+    ensure_payload(
+        "elastic draining segment",
+        &first,
+        &reader.get("elastic-key")?,
+    )?;
+    router.remove("elastic-key", true)?;
+    if router.query_route("elastic-key")?.is_some() {
+        return Err(StoreError::InvalidState(
+            "elastic deleted key still has a published route".to_string(),
+        ));
+    }
     let reclaim_deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let segments = target.list_segments()?;
@@ -1194,7 +1263,7 @@ fn verify_dynamic_expand_and_soft_shrink(
             "elastic primary segment still published after retire".to_string(),
         ));
     }
-    let actual = reader.get("elastic-key")?;
+    let actual = reader.get(second_key)?;
     ensure_payload("elastic expand+shrink", &second, &actual)?;
     Ok(())
 }
@@ -1368,8 +1437,10 @@ fn verify_embedded_route_directory_offloads_metadata(
 fn verify_routed_scale_out(
     router: &StoreClient,
     reader: &StoreClient,
+    planner: &PlacementPlanner,
     value_size: usize,
 ) -> Result<()> {
+    wait_for_placement_candidate_count(planner, router, "scale-auto-readiness", 2)?;
     let items = build_items("tenant-a", "scale-auto", 32, value_size);
     let puts = items
         .iter()
@@ -1410,8 +1481,10 @@ fn verify_routed_scale_out(
 fn verify_multi_replica_route_publish(
     router: &StoreClient,
     reader: &StoreClient,
+    planner: &PlacementPlanner,
     value_size: usize,
 ) -> Result<()> {
+    wait_for_placement_candidate_count(planner, router, "replicated-route-readiness", 2)?;
     let items = build_items("tenant-a", "replicated", 8, value_size);
     let puts = items
         .iter()
@@ -1454,6 +1527,7 @@ fn verify_hot_upgrade(
     writer_upgrade: &mut StoreClient,
     routed_writer: &StoreClient,
     reader: &StoreClient,
+    planner: &PlacementPlanner,
     value_size: usize,
 ) -> Result<()> {
     writer_a.enter_draining()?;
@@ -1465,6 +1539,29 @@ fn verify_hot_upgrade(
         Some(now_ms() + 5_000),
     )?;
     writer_upgrade.activate()?;
+
+    // Lifecycle publication is synchronous, but placement uses a membership
+    // snapshot refreshed in the background. Wait for the routing client to
+    // observe the handoff before testing its two-replica write.
+    let membership_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let candidates =
+            planner.ranked_candidates(routed_writer, &ObjectRef::new("upgrade-routed-key"))?;
+        if candidates.len() >= 2
+            && candidates.contains(writer_upgrade.runtime_id())
+            && !candidates.contains(writer_a.runtime_id())
+        {
+            break;
+        }
+        if Instant::now() >= membership_deadline {
+            return Err(StoreError::InvalidState(format!(
+                "hot-upgrade placement did not converge: old={} successor={} candidates={candidates:?}",
+                writer_a.runtime_id(),
+                writer_upgrade.runtime_id(),
+            )));
+        }
+        sleep(Duration::from_millis(10));
+    }
 
     let preserved = payload("upgrade-preserved", value_size);
     let promoted = payload("upgrade-promoted", value_size);
@@ -1696,20 +1793,31 @@ fn verify_rdma_bandwidth_isolation(
 }
 
 fn detect_rdma_mode() -> RdmaMode {
-    let requested = env::var("MC_STORE_RS_ENABLE_RDMA")
-        .map(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"))
-        .unwrap_or(false);
+    // The variable has three states: an explicit opt-in, an explicit opt-out,
+    // and unset. Values other than the opt-in spellings used to be silently
+    // treated as "not requested", which made it impossible to disable RDMA on
+    // an RDMA-capable host — setting the variable to 0/false/no still ended up
+    // auto-enabling RDMA. Honor the opt-out spellings explicitly.
+    let setting = env::var("MC_STORE_RS_ENABLE_RDMA").ok();
+    let request_on = setting
+        .as_deref()
+        .is_some_and(|value| matches!(value, "1" | "true" | "TRUE" | "yes" | "YES"));
+    let request_off = setting
+        .as_deref()
+        .is_some_and(|value| matches!(value, "0" | "false" | "FALSE" | "no" | "NO"));
     let supported = rdma_supported();
-    let (enabled, reason) = if supported {
+    let (enabled, reason) = if request_off {
+        (false, "explicitly disabled via MC_STORE_RS_ENABLE_RDMA")
+    } else if supported {
         (
             true,
-            if requested {
+            if request_on {
                 "explicitly requested and supported"
             } else {
                 "auto-enabled on RDMA-capable host"
             },
         )
-    } else if requested {
+    } else if request_on {
         (
             false,
             "requested but ibv_devinfo is unavailable or reports no RDMA support",
@@ -1721,7 +1829,7 @@ fn detect_rdma_mode() -> RdmaMode {
         )
     };
     RdmaMode {
-        requested,
+        requested: request_on,
         supported,
         enabled,
         reason,

@@ -418,15 +418,13 @@ int TransferEnginePy::initializeExt(const char* local_hostname,
     auto device_name_safe = device_name ? std::string(device_name) : "";
     auto device_filter = buildDeviceFilter(device_name_safe);
     bool use_flagcx = (proto == "flagcx");
+    // Explicit TCP must bypass HCA discovery, including the RDMA device filter.
+    const bool use_tcp = proto == "tcp";
 
 #ifdef USE_EFA
-    // Only protocol=efa is set up by hand. Every other protocol goes through
-    // the same auto-discovery as non-EFA builds, which keeps EFA NICs out of
-    // the RDMA transport, so the EFA wheel behaves like the default wheel on
-    // IB/RoCE hosts.
     bool use_efa = (proto == "efa");
-    engine_ = std::make_unique<TransferEngine>(!use_efa && !use_flagcx,
-                                               device_filter);
+    engine_ = std::make_unique<TransferEngine>(
+        !use_efa && !use_flagcx && !use_tcp, device_filter);
     if (use_efa) {
         engine_->getLocalTopology()->discover(device_filter);
         LOG(INFO) << "Topology discovery complete for EFA. Found "
@@ -444,7 +442,8 @@ int TransferEnginePy::initializeExt(const char* local_hostname,
                   << " devices.";
     }
 #else
-    engine_ = std::make_unique<TransferEngine>(!use_flagcx, device_filter);
+    engine_ = std::make_unique<TransferEngine>(!use_flagcx && !use_tcp,
+                                               device_filter);
 #endif
 
     if (getenv("MC_LEGACY_RPC_PORT_BINDING")) {
@@ -499,10 +498,8 @@ int TransferEnginePy::initializeExt(const char* local_hostname,
             return -1;
         }
         LOG(INFO) << "FlagCX transport installed successfully";
-    } else {
-        // For non-EFA protocols (e.g. TCP), manually install TCP transport
-        // since auto_discover is disabled to prevent RDMA installation
-        // (RDMA QP creation fails on EFA devices).
+    } else if (!use_tcp) {
+        // Preserve the CXI build's TCP fallback for other protocols.
         LOG(INFO)
             << "Installing TCP transport (auto_discover disabled in CXI build)";
         auto transport = engine_->installTransport("tcp", nullptr);
@@ -525,6 +522,18 @@ int TransferEnginePy::initializeExt(const char* local_hostname,
     }
 #endif
 
+    if (use_tcp && !engine_->isUsingTent()) {
+        // init() honors MC_FORCE_TCP and, in single-protocol builds,
+        // MC_FORCE_SHM. Do not replace an exclusive SHM transport.
+        bool needs_tcp = !engine_->getTransport("tcp");
+#ifndef ENABLE_MULTI_PROTOCOL
+        if (engine_->getTransport("shm")) needs_tcp = false;
+#endif
+        if (needs_tcp && !engine_->installTransport("tcp", nullptr)) {
+            LOG(ERROR) << "Failed to install requested TCP transport";
+            return -1;
+        }
+    }
     free_list_.resize(kSlabSizeKBTabLen);
     return 0;
 }
@@ -540,8 +549,7 @@ char* TransferEnginePy::allocateRawBuffer(size_t capacity) {
     if (!buffer) return nullptr;
     int ret = engine_->registerLocalMemory(buffer, capacity, kWildcardLocation);
     if (ret) {
-        // A failed rollback leaves the engine tracking the buffer.
-        if (!engine_->checkOverlap(buffer, capacity)) freeMemory(buffer);
+        engine_->releaseFailedRegistrationBuffer({buffer, freeMemory});
         return nullptr;
     }
     return (char*)buffer;
@@ -1143,6 +1151,7 @@ int TransferEnginePy::batchTransferSync(
             opcode == TransferOpcode::WRITE ? peer_buffer_addresses : buffers,
             lengths);
     std::vector<TransferRequest> entries;
+    std::vector<uint8_t> states(notify ? 0 : batch_size);
     for (int retry = 0; retry < max_retry; ++retry) {
         const auto now = Clock::now();
         if (now >= deadline) {
@@ -1173,27 +1182,33 @@ int TransferEnginePy::batchTransferSync(
             }
             return requests;
         };
-        if (try_parallel_batch) {
-            TransferEngine::ParallelBatchTransferFailureInfo failure;
-            auto result = engine_->tryParallelBatchTransfer(
-                handle, batch_size, build_requests,
-                std::chrono::duration_cast<std::chrono::nanoseconds>(deadline -
-                                                                     now),
-                &failure);
-            if (result) {
-                if (result->ok()) return 0;
-                LOG(ERROR) << "Parallel batch transfer failed: "
-                           << result->ToString();
-                if (failure.submit_failed) {
-                    evictStaleSegment(target_hostname, handle);
-                    return -1;
-                }
-                if (!failure.retryable) return -1;
-                continue;
+        if (!notify) {
+            BatchTransferInfo info;
+            std::optional<Status> result;
+            if (try_parallel_batch)
+                result = engine_->tryParallelBatchTransfer(
+                    handle, batch_size, build_requests, deadline, states,
+                    &info);
+            if (!result)
+                result = engine_->transferSyncBatch(handle, batch_size,
+                                                    build_requests, deadline,
+                                                    states, &info);
+            if (result->ok() &&
+                info.allCompleted(states, TransferStatusEnum::COMPLETED))
+                return 0;
+            LOG(ERROR) << "Synchronous batch failed: peer=" << target_hostname
+                       << "; status=" << result->ToString()
+                       << "; stop_reason=" << static_cast<int>(info.stop_reason)
+                       << "; all_drained=" << info.all_drained
+                       << "; release=" << info.release_error;
+            if (info.submit_failed) {
+                evictStaleSegment(target_hostname, handle);
+                return -1;
             }
+            if (!info.retryable) return -1;
+            continue;
         }
-        // Build the full request vector only after parallel submission declines
-        // this attempt, before any work has been published.
+        // Notifications require one native batch for the entire request.
         if (entries.empty())
             entries = build_requests(0, batch_size);
         else
@@ -1201,12 +1216,9 @@ int TransferEnginePy::batchTransferSync(
         if (Clock::now() >= deadline) return -1;
         auto batch_id = engine_->allocateBatchID(batch_size);
         if (batch_id == INVALID_BATCH_ID) return -1;
-        Status s =
-            notify
-                ? engine_->submitTransferWithNotify(
-                      batch_id, entries,
-                      TransferMetadata::NotifyDesc{notify->name, notify->msg})
-                : engine_->submitTransfer(batch_id, entries);
+        Status s = engine_->submitTransferWithNotify(
+            batch_id, entries,
+            TransferMetadata::NotifyDesc{notify->name, notify->msg});
         if (!s.ok()) {
             LOG(ERROR) << "batchTransferSync: submitTransfer failed for "
                        << target_hostname << " (batch of " << batch_size
@@ -1601,7 +1613,7 @@ int TransferEnginePy::disconnectAllPeers() {
         return -1;
     }
     auto* transport = static_cast<AscendDirectTransport*>(base_transport);
-    pybind11::gil_scoped_release release;
+    py::gil_scoped_release release;
     return transport->disconnectAllPeers();
 #else
     LOG(ERROR) << "Mooncake was built without Ascend Direct transport";

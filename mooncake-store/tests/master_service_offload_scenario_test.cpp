@@ -10,20 +10,20 @@ namespace {
 
 MasterServiceConfig OffloadConfig(uint64_t lease_ttl_ms = 2000) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.default_kv_lease_ttl = lease_ttl_ms;
     return config;
 }
 
 MasterServiceConfig OffloadOnEvictConfig() {
     MasterServiceConfig config = OffloadConfig();
-    config.offload_on_evict = true;
+    config.offload_config.offload_on_evict = true;
     return config;
 }
 
 MasterServiceConfig OffloadForceEvictConfig() {
     MasterServiceConfig config = OffloadOnEvictConfig();
-    config.offload_force_evict = true;
+    config.offload_config.offload_force_evict = true;
     return config;
 }
 
@@ -48,7 +48,7 @@ MasterServiceConfig PressureOffloadConfig() {
 
 MasterServiceConfig PressureOffloadOnEvictConfig() {
     MasterServiceConfig config = PressureOffloadConfig();
-    config.offload_on_evict = true;
+    config.offload_config.offload_on_evict = true;
     return config;
 }
 
@@ -138,7 +138,8 @@ TEST(MasterServiceOffloadScenarioTest,
 
 TEST(MasterServiceOffloadScenarioTest, ForceEvictAloneKeepsDefaultQueueing) {
     MasterServiceConfig config = OffloadConfig();
-    config.offload_force_evict = true;  // on_evict is false, so it is ignored
+    config.offload_config.offload_force_evict =
+        true;  // on_evict is false, so it is ignored
     MasterScenario("offload_force_evict alone behaves like the default mode",
                    config)
         .Given(MemoryNode("node"))
@@ -220,6 +221,29 @@ TEST(MasterServiceOffloadScenarioTest, UpsertIsRejectedWhileOffloadInFlight) {
         .When(UpsertStart("upsert_over_inflight_offload", 1_KB)
                   .By("node")
                   .ExpectError(ErrorCode::OBJECT_HAS_REPLICATION_TASK));
+}
+
+TEST(MasterServiceOffloadScenarioTest,
+     UpsertCancelsTheAcceptedMirrorWhenAnotherClientRejects) {
+    MasterScenario(
+        "only the client that accepted the offload needs cancellation",
+        OffloadConfig())
+        .Given(MemoryNode("node-a"))
+        .Given(MemoryNode("node-b"))
+        .When(MountLocalDisk("node-a"))
+        .When(MountLocalDisk("node-b").OffloadingDisabled())
+        .When(PutStart("key", 1_KB)
+                  .By("node-a")
+                  .Replicas(2)
+                  .OnNodes({"node-a", "node-b"})
+                  .ExpectReplicas(2))
+        .When(PutEnd("key").By("node-a"))
+        .When(
+            UpsertStart("key", 1_KB).By("node-a").Replicas(2).ExpectReplicas(2))
+        .When(OffloadHeartbeat("node-a").ExpectNoTasks())
+        .When(PutEnd("key").By("node-a"))
+        .When(OffloadHeartbeat("node-a").ExpectTasks({"key"}, 1024))
+        .When(OffloadHeartbeat("node-b").ExpectNoTasks());
 }
 
 TEST(MasterServiceOffloadScenarioTest,
@@ -523,7 +547,8 @@ TEST(MasterServiceOffloadScenarioTest,
         return "combo_d_" + std::to_string(index);
     };
     MasterServiceConfig config = PressureOffloadConfig();
-    config.offload_force_evict = true;  // on_evict is false, so it is ignored
+    config.offload_config.offload_force_evict =
+        true;  // on_evict is false, so it is ignored
     MasterScenario scenario(
         "offload_force_evict alone leaves pressure eviction unchanged", config);
     scenario.Given(MemoryNode("node").Capacity(16 * 1024 * 1024))
@@ -599,7 +624,7 @@ TEST(MasterServiceOffloadScenarioTest,
         return "combo_c_" + std::to_string(index);
     };
     MasterServiceConfig config = PressureOffloadOnEvictConfig();
-    config.offload_force_evict = true;
+    config.offload_config.offload_force_evict = true;
     MasterScenario scenario(
         "offload_force_evict reclaims memory when the queue push fails",
         config);
