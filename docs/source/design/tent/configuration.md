@@ -117,10 +117,9 @@ queue requires a progress worker.
 
 History retains equal values from different sources and can include the
 original input when conversion changes its value or type. For example, with
-no JSON port setting, both `TENT_METRICS_HTTP_PORT=9100` and
-`TENT_METRICS_HTTP_PORT=bad` select the environment input and resolve to
-`9100`. The latter falls back to the default. The raw text in history
-distinguishes the two cases.
+no JSON port setting, `TENT_METRICS_HTTP_PORT=9100` selects the environment
+variable and `TENT_METRICS_HTTP_PORT=bad` falls back to `native_default`.
+Both resolve to `9100` and retain the original environment text in `history`.
 
 The report covers engine identity, RPC, runtime and failover settings,
 BatchSubmit, transport selection, RDMA filters and metrics. Individual
@@ -140,14 +139,22 @@ follow the field's validation rules. Omitting a field preserves the caller's
 value. For example, the log-level override above leaves the caller's batch
 threshold at four descriptors.
 
-For declared paths, TENT resolves aliases within each document before
-merging. A non-null nested value takes precedence over a top-level slash path,
-even if the nested value has the wrong type. For example,
+Use nested objects in both the caller configuration and `MC_TENT_CONF`.
+For individual fields declared in `TentConfigKeys`, either document can also
+use a top-level slash path. TENT resolves these aliases before merging.
+Within one document, a non-null nested value wins even if it has the wrong
+type. For example,
 `{"metrics":{"enabled":"bad"},"metrics/enabled":false}` falls back to the
 environment or default. Omit the nested value or set it to null to use the
-flat key. [HP TCP](hp-tcp.md) reads the entire `transports/hp_tcp` object.
-Use a nested object for its settings. Undeclared paths retain their original
-spelling.
+flat key.
+
+Undeclared paths keep their original spelling. For example, if a caller sets
+`transports/rdma/endpoint/max_qp_wr` to 4096 with `Config::set()`, a flat
+`{"transports/rdma/endpoint/max_qp_wr":128}` in `MC_TENT_CONF` leaves the
+nested value at 4096. To override it, use
+`{"transports":{"rdma":{"endpoint":{"max_qp_wr":128}}}}`.
+[HP TCP](hp-tcp.md) reads the entire `transports/hp_tcp` object, so keep its
+settings nested as well.
 
 ### Field-specific precedence
 
@@ -156,6 +163,10 @@ configuration resolver records inputs in `history` in the order it observes
 them and reports the value the module actually applied in `effective`.
 Use `source` to identify the selected input. The order of `history` does
 not indicate priority.
+
+For `metadata_type`, a non-null caller value takes precedence over
+`MC_TENT_CONF`. If the caller supplies a number such as `42`, TENT falls back
+to the declared default `"p2p"` and retains the bad input in `history`.
 
 ### Shared components
 
