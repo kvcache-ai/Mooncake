@@ -104,6 +104,7 @@ def test_async_wrapper_rejects_invalid_attributes(
         ("get_tensor", False),
         ("put_tensor_from", False),
         ("batch_put_tensor_with_tp_from", False),
+        ("batch_piece_put", False),
         ("upsert_from", False),
         ("batch_upsert_tensor_from", False),
     ],

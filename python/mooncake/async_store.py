@@ -37,6 +37,7 @@ class MooncakeDistributedStoreAsync(MooncakeDistributedStore):
             "get_tensor_into",
             "get_tensor_into_cuda",
             "get_tensor_with_tp_into",
+            "piece_put",
             "put_tensor_from",
             "put_tensor_with_tp_from",
             "upsert_tensor_from",
