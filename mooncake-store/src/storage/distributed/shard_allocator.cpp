@@ -66,7 +66,9 @@ tl::expected<void, ErrorCode> ShardAllocator::Init(
     }
 
     if (fs_adapter_) fs_adapter_->Shutdown();
-    if (config.fs_adapter_type == "posix") {
+    // cufile shards are plain files; only clients read them through cuFile.
+    if (config.fs_adapter_type == "posix" ||
+        config.fs_adapter_type == "cufile") {
         fs_adapter_ = std::make_unique<PosixFsAdapter>();
     } else if (config.fs_adapter_type == "hf3fs") {
 #ifdef USE_3FS

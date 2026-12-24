@@ -62,6 +62,8 @@ struct DistributedStorageEnvironment {
     ScopedEnvVar deferred_free_seconds{"MOONCAKE_DFS_DEFERRED_FREE_SECONDS"};
     ScopedEnvVar eviction_check_interval{
         "MOONCAKE_DFS_EVICTION_CHECK_INTERVAL"};
+    ScopedEnvVar cufile_io_threads{"MOONCAKE_DFS_CUFILE_IO_THREADS"};
+    ScopedEnvVar cufile_gather_bytes{"MOONCAKE_DFS_CUFILE_GATHER_BYTES"};
 };
 
 void ExpectDefaultConfig(const DistributedStorageConfig& config) {
@@ -78,6 +80,8 @@ void ExpectDefaultConfig(const DistributedStorageConfig& config) {
     EXPECT_EQ(config.deferred_free_duration, std::chrono::seconds(30));
     EXPECT_EQ(config.eviction_check_interval, std::chrono::seconds(5));
     EXPECT_TRUE(config.object_storage_config_path.empty());
+    EXPECT_EQ(config.cufile_io_threads, 16);
+    EXPECT_EQ(config.cufile_gather_bytes, 16ULL << 20);
     EXPECT_FALSE(config.UsesKvcs());
 }
 
@@ -108,6 +112,34 @@ TEST_F(DistributedStorageConfigTest, UsesDefaultsWhenEnvironmentIsUnset) {
     ExpectDefaultConfig(config);
     EXPECT_TRUE(config.Validate());
     EXPECT_TRUE(config.ValidateForAllocator());
+}
+
+TEST_F(DistributedStorageConfigTest, ReadsCufileIoThreads) {
+    env.root_dir.Set("/tmp/mooncake-dfs");
+    env.fs_adapter.Set("cufile");
+    env.cufile_io_threads.Set("0");
+    auto config = DistributedStorageConfig::FromEnvironment();
+    EXPECT_EQ(config.cufile_io_threads, 0);
+    EXPECT_TRUE(config.Validate());
+
+    env.cufile_io_threads.Set("1024");
+    config = DistributedStorageConfig::FromEnvironment();
+    EXPECT_EQ(config.cufile_io_threads, 1024);
+    EXPECT_TRUE(config.Validate());
+}
+
+TEST_F(DistributedStorageConfigTest, ReadsCufileGatherBytes) {
+    env.root_dir.Set("/tmp/mooncake-dfs");
+    env.fs_adapter.Set("cufile");
+    env.cufile_gather_bytes.Set("0");
+    auto config = DistributedStorageConfig::FromEnvironment();
+    EXPECT_EQ(config.cufile_gather_bytes, 0U);
+    EXPECT_TRUE(config.Validate());
+
+    env.cufile_gather_bytes.Set("1073741824");
+    config = DistributedStorageConfig::FromEnvironment();
+    EXPECT_EQ(config.cufile_gather_bytes, 1ULL << 30);
+    EXPECT_TRUE(config.Validate());
 }
 
 TEST_F(DistributedStorageConfigTest, ReadsValidEnvironmentValues) {
@@ -273,6 +305,41 @@ TEST(DistributedStorageConfigValidationTest, KvcsUsesDfsEvictionSettings) {
     config.eviction_enabled = false;
     config.eviction_check_interval = std::chrono::seconds(0);
     EXPECT_FALSE(config.Validate());
+}
+
+TEST(DistributedStorageConfigValidationTest, AcceptsCufileAdapter) {
+    // The cufile layout is the POSIX one; only the client read path differs.
+    auto config = ValidConfig();
+    config.fs_adapter_type = "cufile";
+    EXPECT_TRUE(config.Validate());
+    EXPECT_FALSE(config.UsesObjectStorage());
+}
+
+TEST(DistributedStorageConfigValidationTest, RejectsOutOfRangeCufileIoThreads) {
+    auto config = ValidConfig();
+    config.fs_adapter_type = "cufile";
+    config.cufile_io_threads = -1;
+    EXPECT_FALSE(config.Validate());
+    config.cufile_io_threads = 1025;
+    EXPECT_FALSE(config.Validate());
+    // Only the cufile adapter reads the setting.
+    config.fs_adapter_type = "posix";
+    EXPECT_TRUE(config.Validate());
+}
+
+TEST(DistributedStorageConfigValidationTest, RejectsInvalidCufileGatherBytes) {
+    auto config = ValidConfig();
+    config.fs_adapter_type = "cufile";
+    config.cufile_gather_bytes = 4096 + 1;
+    EXPECT_FALSE(config.Validate());
+    config.cufile_gather_bytes = (1ULL << 30) + 4096;
+    EXPECT_FALSE(config.Validate());
+    config.cufile_gather_bytes = 4096;
+    EXPECT_TRUE(config.Validate());
+    // Only the cufile adapter reads the setting.
+    config.cufile_gather_bytes = 4096 + 1;
+    config.fs_adapter_type = "posix";
+    EXPECT_TRUE(config.Validate());
 }
 
 TEST(DistributedStorageConfigValidationTest, RejectsInvalidBaseSettings) {
