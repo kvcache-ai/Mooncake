@@ -124,6 +124,17 @@ class ClientSessionRegistry {
     // cleanup has not converged. OFFLINE is itself the barrier: whoever can
     // observe it can also observe this, with no separate reservation.
     bool HasRetiredSession() const;
+    // Snapshots the sessions currently SUSPECTED so an active death probe can
+    // decide whether their owner process is gone. The shared records outlive
+    // the registry lock; callers must revalidate state before acting.
+    std::vector<std::pair<UUID, ClientSessionSharedPtr>> SnapshotSuspected()
+        const;
+    // Moves a SUSPECTED session to OFFLINE immediately, skipping the rest of
+    // the suspicion TTL, so the offboarding worker unmounts its segments.
+    // Performs the same slot-state, metric and retirement-queue bookkeeping as
+    // the TTL-driven path. Returns false when the session is missing, is not
+    // SUSPECTED, or is busy being registered/removed.
+    bool ForceRetireSuspected(const UUID& client_id);
     // Drops every session and queued retirement after expiry and delivery stop.
     void Reset();
 
