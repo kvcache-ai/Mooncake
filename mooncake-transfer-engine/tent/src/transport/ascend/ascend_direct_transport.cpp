@@ -799,10 +799,12 @@ Status AscendDirectTransport::freeSubBatch(SubBatchRef& batch) {
         }
     }
     // Sub-batches are pooled, so their destructor need not run on free.
-    for (auto event : hixl_batch->completion_events) {
-        if (event) (void)aclrtDestroyEvent(event);
+    for (const auto& events : hixl_batch->completion_groups) {
+        for (auto event : events) {
+            if (event) (void)aclrtDestroyEvent(event);
+        }
     }
-    hixl_batch->completion_events.clear();
+    hixl_batch->completion_groups.clear();
     hixl_batch->task_list.clear();
     hixl_batch->remote_names.clear();
     hixl_batch->notify_progress = nullptr;
@@ -1123,7 +1125,7 @@ Status AscendDirectTransport::submitTransferTasks(
         task.start_time_ns = 0;
         task.local_engine_idx = t_prepared_scratch[i].local_engine_idx;
         task.local_copy = false;
-        task.completion_event = nullptr;
+        task.completion_group = HixlTask::kNoCompletionGroup;
         task.submission_claimed = false;
         task.mapped_remote_addr = t_prepared_scratch[i].mapped_remote_addr;
         task.remote_buf_addr = t_prepared_scratch[i].remote_buf_addr;
@@ -1200,10 +1202,10 @@ Status AscendDirectTransport::submitTransferTasks(
 
 namespace {
 
-Status validateAscendSubBatchForWait(
+Status collectAscendWaitEvents(
     Transport::SubBatchRef batch,
     const std::vector<std::unique_ptr<HixlEngine>>& engines,
-    const HixlSubBatch** out_batch) {
+    std::vector<aclrtEvent>* out_events) {
     const auto* sub = dynamic_cast<const HixlSubBatch*>(batch);
     if (!sub || sub->task_list.empty()) {
         return Status::InvalidArgument(
@@ -1221,21 +1223,31 @@ Status validateAscendSubBatchForWait(
             return Status::InternalError(
                 "Ascend task is not waitable" LOC_MARK);
         }
-        if (!task.completion_event) {
+        if (task.completion_group == HixlTask::kNoCompletionGroup) {
             if (status == TransferStatusEnum::COMPLETED) continue;
             return Status::NotImplemented(
                 "Only local ACL copies support stream waits" LOC_MARK);
+        }
+        if (task.completion_group >= sub->completion_groups.size() ||
+            sub->completion_groups[task.completion_group].empty()) {
+            return Status::InternalError(
+                "Missing ACL completion group" LOC_MARK);
         }
         if (engines[task.local_engine_idx]->deviceId() != device) {
             return Status::InvalidArgument("Different Ascend device" LOC_MARK);
         }
     }
-    for (auto event : sub->completion_events) {
-        if (!event) {
-            return Status::InternalError("Null ACL completion event" LOC_MARK);
+    for (const auto& events : sub->completion_groups) {
+        for (auto event : events) {
+            if (!event) {
+                return Status::InternalError(
+                    "Null ACL completion event" LOC_MARK);
+            }
+        }
+        if (out_events) {
+            out_events->insert(out_events->end(), events.begin(), events.end());
         }
     }
-    if (out_batch) *out_batch = sub;
     return Status::OK();
 }
 
@@ -1243,17 +1255,16 @@ Status validateAscendSubBatchForWait(
 
 Status AscendDirectTransport::validateSubBatchStreamWait(SubBatchRef batch,
                                                          void* stream) const {
-    CHECK_STATUS(validateAscendSubBatchForWait(batch, engines_, nullptr));
+    CHECK_STATUS(collectAscendWaitEvents(batch, engines_, nullptr));
     return validateAclStreamForWait(static_cast<aclrtStream>(stream));
 }
 
 Status AscendDirectTransport::waitSubBatchOnStream(SubBatchRef batch,
                                                    void* stream) {
-    const HixlSubBatch* sub = nullptr;
-    CHECK_STATUS(validateAscendSubBatchForWait(batch, engines_, &sub));
+    std::vector<aclrtEvent> events;
+    CHECK_STATUS(collectAscendWaitEvents(batch, engines_, &events));
     return enqueueStreamWaitOnEvents(static_cast<aclrtStream>(stream),
-                                     sub->completion_events.data(),
-                                     sub->completion_events.size());
+                                     events.data(), events.size());
 }
 
 bool AscendDirectTransport::isLocalRoute(size_t engine_idx,
@@ -1648,45 +1659,62 @@ void AscendDirectTransport::startLocalCopy(HixlSubBatch* batch,
         t_local_copy_op_descs.reserve(group.tasks.size());
     }
     auto& op_descs = t_local_copy_op_descs;
-    // Sort the private group, leaving the caller's task IDs unchanged.
-    auto addresses = [use_mapped_remote](const HixlTask* task) {
-        const auto remote =
+    bool already_sorted = true;
+    uintptr_t prev_remote = 0;
+    uintptr_t prev_local = 0;
+    for (size_t i = 0; i < group.tasks.size(); ++i) {
+        auto* task = group.tasks[i];
+        HixlOpDesc desc{};
+        desc.local_addr = reinterpret_cast<uintptr_t>(task->request.source);
+        desc.remote_addr =
             use_mapped_remote
                 ? reinterpret_cast<uintptr_t>(task->mapped_remote_addr)
                 : task->request.target_offset;
-        return std::make_pair(
-            remote, reinterpret_cast<uintptr_t>(task->request.source));
-    };
-    auto by_address = [&](const HixlTask* a, const HixlTask* b) {
-        return addresses(a) < addresses(b);
-    };
-    if (!std::is_sorted(group.tasks.begin(), group.tasks.end(), by_address)) {
-        std::sort(group.tasks.begin(), group.tasks.end(), by_address);
+        desc.len = task->request.length;
+        if (i > 0 && (desc.remote_addr < prev_remote ||
+                      (desc.remote_addr == prev_remote &&
+                       desc.local_addr < prev_local))) {
+            already_sorted = false;
+        }
+        prev_remote = desc.remote_addr;
+        prev_local = desc.local_addr;
+        op_descs.push_back(desc);
     }
-
-    // Adjacent tasks coalesced into one copy share its stream's event.
-    thread_local std::vector<size_t> op_indices;
-    ScratchVectorGuard<size_t> indices_guard{op_indices};
-    op_indices.reserve(group.tasks.size());
-    for (auto* task : group.tasks) {
-        const auto [remote, local] = addresses(task);
-        const size_t len = task->request.length;
-        if (!op_descs.empty() && len > 0) {
-            auto& cur = op_descs.back();
-            if (cur.len <=
+    // Coalesce contiguous adjacent (remote_addr, local_addr) copies to match
+    // Classic LocalCopyEngine::Copy() and cut aclrtMemcpyAsync launches.
+    // Sorting by remote_addr also orders SHMEM host virtual addresses for
+    // A5 UBDMA.
+    if (op_descs.size() > 1) {
+        if (!already_sorted) {
+            std::sort(op_descs.begin(), op_descs.end(),
+                      [](const HixlOpDesc& a, const HixlOpDesc& b) {
+                          if (a.remote_addr != b.remote_addr) {
+                              return a.remote_addr < b.remote_addr;
+                          }
+                          return a.local_addr < b.local_addr;
+                      });
+        }
+        size_t write_idx = 0;
+        for (size_t i = 1; i < op_descs.size(); ++i) {
+            auto& cur = op_descs[write_idx];
+            const auto& next = op_descs[i];
+            if (next.len > 0 &&
+                cur.len <=
                     std::numeric_limits<uintptr_t>::max() - cur.local_addr &&
                 cur.len <=
                     std::numeric_limits<uintptr_t>::max() - cur.remote_addr &&
-                cur.local_addr + cur.len == local &&
-                cur.remote_addr + cur.len == remote &&
-                len <= std::numeric_limits<size_t>::max() - cur.len) {
-                cur.len += len;
-                op_indices.push_back(op_descs.size() - 1);
-                continue;
+                cur.local_addr + cur.len == next.local_addr &&
+                cur.remote_addr + cur.len == next.remote_addr &&
+                next.len <= std::numeric_limits<size_t>::max() - cur.len) {
+                cur.len += next.len;
+            } else {
+                ++write_idx;
+                if (write_idx != i) {
+                    op_descs[write_idx] = next;
+                }
             }
         }
-        op_indices.push_back(op_descs.size());
-        op_descs.push_back({local, remote, len});
+        op_descs.resize(write_idx + 1);
     }
     bool uniform_kind = false;
     if (op_descs.size() > 1) {
@@ -1756,10 +1784,15 @@ void AscendDirectTransport::startLocalCopy(HixlSubBatch* batch,
 
     void* req = nullptr;
     std::vector<void*> failed_handles;
-    const auto first_event = batch->completion_events.size();
+    size_t completion_group = batch->completion_groups.size();
+    auto& events = batch->completion_groups.emplace_back();
     auto status = local_copies_[local_engine_idx]->submit(
-        write, op_descs, req, failed_handles, batch->completion_events,
-        uniform_kind);
+        write, op_descs, req, failed_handles, events, uniform_kind);
+    // UBDMA submissions do not record ACL events.
+    if (events.empty()) {
+        batch->completion_groups.pop_back();
+        completion_group = HixlTask::kNoCompletionGroup;
+    }
     if (!failed_handles.empty()) {
         markGroupHandles(local_engine_idx, failed_handles,
                          TransferStatusEnum::FAILED);
@@ -1811,21 +1844,13 @@ void AscendDirectTransport::startLocalCopy(HixlSubBatch* batch,
             if (batch != nullptr) {
                 batch->active_groups.fetch_add(1, std::memory_order_acq_rel);
             }
-            const size_t event_count =
-                batch->completion_events.size() - first_event;
-            for (size_t i = 0; i < batch_count; ++i) {
-                auto* task = inserted_it->second.tasks[i];
+            for (auto* task : inserted_it->second.tasks) {
                 task->batch_size = batch_count;
                 // Same honest deadline as issueGroup.
                 task->start_time_ns =
                     task->accepted_time_ns > 0 ? task->accepted_time_ns : now;
                 task->local_copy = true;
-                // LocalCopyEngine stripes ops round-robin. UBDMA has no events.
-                if (event_count != 0) {
-                    const size_t stream = op_indices[i] % event_count;
-                    task->completion_event =
-                        batch->completion_events[first_event + stream];
-                }
+                task->completion_group = completion_group;
                 task->local_engine_idx = local_engine_idx;
             }
             std::atomic_thread_fence(std::memory_order_release);
@@ -2080,7 +2105,7 @@ Status AscendDirectTransport::getTransferStatus(SubBatchRef batch, int task_id,
     const bool expired = task.start_time_ns > 0 &&
                          now - task.start_time_ns > transfer_timeout_ns_;
     auto late_status = TransferStatusEnum::PENDING;
-    if (expired && task.completion_event) {
+    if (expired && task.completion_group != HixlTask::kNoCompletionGroup) {
         late_status = local_copies_[task.local_engine_idx]->poll(handle);
     }
     if (expired && late_status == TransferStatusEnum::PENDING) {

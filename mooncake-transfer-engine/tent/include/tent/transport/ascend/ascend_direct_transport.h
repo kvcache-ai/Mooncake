@@ -75,8 +75,10 @@ struct HixlTask {
     // is then tracked like every other submitted task. Guarded by req_mutex_;
     // never read or written without it.
     bool submission_claimed = false;
-    // Borrowed from HixlSubBatch. Null for HIXL and UBDMA transfers.
-    aclrtEvent completion_event = nullptr;
+    // Index into HixlSubBatch::completion_groups. HIXL and UBDMA have no
+    // ACL completion events.
+    static constexpr size_t kNoCompletionGroup = SIZE_MAX;
+    size_t completion_group = kNoCompletionGroup;
     // Non-null for a transfer to a peer host buffer imported as a shared
     // memfd: the ACL local copy engine copies to/from this mapped address.
     void* mapped_remote_addr = nullptr;
@@ -89,9 +91,9 @@ struct HixlTask {
 
 struct HixlSubBatch : public Transport::SubBatch {
     std::vector<HixlTask> task_list;
-    // One event per participating ACL stream per submission, owned until
-    // freeSubBatch even if a status poll has already released the copy group.
-    std::vector<aclrtEvent> completion_events;
+    // Each ACL submission owns one event per participating stream. Keep
+    // them until freeSubBatch even after polling releases the copy request.
+    std::vector<std::vector<aclrtEvent>> completion_groups;
     // Interned remote HIXL engine names referenced by HixlTask::remote_hixl_idx
     // (index 0 is always empty string).
     std::vector<std::string> remote_names;

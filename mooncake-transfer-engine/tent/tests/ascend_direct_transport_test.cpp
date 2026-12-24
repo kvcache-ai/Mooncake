@@ -1001,18 +1001,18 @@ TEST_F(AscendDirectTransportTest, InvalidStreamWaitDoesNotEnqueue) {
     g_capture_status = ACL_MODEL_RI_CAPTURE_STATUS_NONE;
 
     // A bad trailing event must not leave a wait on the first event queued.
-    auto& events = static_cast<HixlSubBatch*>(batch_)->completion_events;
-    events.push_back(nullptr);
+    auto& groups = static_cast<HixlSubBatch*>(batch_)->completion_groups;
+    groups.push_back({nullptr});
     EXPECT_TRUE(transport_->validateSubBatchStreamWait(batch_, consumer)
                     .IsInternalError());
     EXPECT_TRUE(
         transport_->waitSubBatchOnStream(batch_, consumer).IsInternalError());
-    events.pop_back();
+    groups.pop_back();
     EXPECT_EQ(g_event_waits.load(), 0);
     WaitUntilTerminal(*transport_, batch_, 0);
 }
 
-TEST_F(AscendDirectTransportTest, TaskEventsFollowSortedCoalescedCopies) {
+TEST_F(AscendDirectTransportTest, CompletionGroupsPreserveTaskOrder) {
     ASSERT_TRUE(Install().ok());
     ASSERT_TRUE(transport_->allocateSubBatch(batch_, 4).ok());
     char src[64]{};
@@ -1026,12 +1026,19 @@ TEST_F(AscendDirectTransportTest, TaskEventsFollowSortedCoalescedCopies) {
                                      MakeWrite(src + 16, 0x1040, 16)};
     ASSERT_TRUE(transport_->submitTransferTasks(batch_, requests).ok());
     auto* sub = static_cast<HixlSubBatch*>(batch_);
-    ASSERT_EQ(sub->completion_events.size(), 3u);
+    ASSERT_EQ(sub->completion_groups.size(), 2u);
+    EXPECT_EQ(sub->completion_groups[0].size(), 1u);
+    EXPECT_EQ(sub->completion_groups[1].size(), 2u);
     ASSERT_EQ(sub->task_list.size(), 4u);
-    EXPECT_EQ(sub->task_list[0].completion_event, sub->completion_events[0]);
-    EXPECT_EQ(sub->task_list[1].completion_event, sub->completion_events[2]);
-    EXPECT_EQ(sub->task_list[2].completion_event, sub->completion_events[1]);
-    EXPECT_EQ(sub->task_list[3].completion_event, sub->completion_events[1]);
+    EXPECT_EQ(sub->task_list[0].completion_group, 0u);
+    for (size_t i = 0; i < requests.size(); ++i) {
+        const auto& task = sub->task_list[i + 1];
+        EXPECT_EQ(task.completion_group, 1u);
+        EXPECT_EQ(task.request.target_offset, requests[i].target_offset);
+    }
+    auto consumer = reinterpret_cast<aclrtStream>(0x5000);
+    ASSERT_TRUE(transport_->waitSubBatchOnStream(batch_, consumer).ok());
+    EXPECT_EQ(g_event_waits.load(), 3);
     WaitUntilTerminal(*transport_, batch_, 0);
     WaitUntilTerminal(*transport_, batch_, 1);
 }
@@ -1160,10 +1167,10 @@ TEST_F(AscendDirectTransportTest, MultiStreamLocalCopyCompletes) {
     ASSERT_TRUE(transport_->waitSubBatchOnStream(batch_, consumer).ok());
     EXPECT_EQ(g_event_waits.load(), 6);
     auto* sub = static_cast<HixlSubBatch*>(batch_);
-    ASSERT_EQ(sub->completion_events.size(), 6u);
-    for (size_t i = 0; i < requests.size(); ++i) {
-        EXPECT_EQ(sub->task_list.at(i).completion_event,
-                  sub->completion_events[i % 6]);
+    ASSERT_EQ(sub->completion_groups.size(), 1u);
+    EXPECT_EQ(sub->completion_groups[0].size(), 6u);
+    for (const auto& task : sub->task_list) {
+        EXPECT_EQ(task.completion_group, 0u);
     }
     // One group of eight ops over the six existing streams: no stream is
     // recreated on the success path.
