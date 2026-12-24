@@ -150,7 +150,9 @@ int kvcs_ll_batch_query(kvcs_ll_client_t* client, const char* const* keys,
     for (int i = 0; i < count; ++i) {
         const auto response = state.query_responses.find(keys[i]);
         const std::string_view status =
-            response == state.query_responses.end() ? "ok" : response->second;
+            response == state.query_responses.end()
+                ? std::string_view{"ok"}
+                : std::string_view{response->second};
         std::memset(results[i].status, 0, sizeof(results[i].status));
         std::memcpy(results[i].status, status.data(),
                     std::min(sizeof(results[i].status), status.size()));
