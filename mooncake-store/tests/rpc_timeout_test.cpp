@@ -96,8 +96,9 @@ class BlackHoleServer {
                   0);
         port_ = ntohs(addr.sin_port);
 
-        // Backlog large enough that the kernel handshakes our single client.
-        EXPECT_EQ(::listen(fd_, 16), 0) << "listen failed";
+        // Backlog large enough that the kernel handshakes the initial client
+        // and every concurrent worker connection without dropping SYNs.
+        EXPECT_EQ(::listen(fd_, 256), 0) << "listen failed";
     }
 
     ~BlackHoleServer() {
@@ -162,8 +163,9 @@ TEST_F(RpcTimeoutEnvTest, RpcTimesOutAgainstUnresponsiveMaster) {
 // The destructor now drains first; this loop used to crash within a few rounds
 // when the race lost, and must run clean with the guard.
 TEST_F(RpcTimeoutEnvTest, TeardownDrainsInFlightTimeoutRequests) {
-    // Long request timeout so teardown lands squarely inside the call window.
-    ASSERT_EQ(::setenv("MC_RPC_TIMEOUT_MS", "3000", /*overwrite=*/1), 0);
+    // Request timeout long enough that teardown lands squarely inside the call
+    // window, while keeping each round short.
+    ASSERT_EQ(::setenv("MC_RPC_TIMEOUT_MS", "1500", /*overwrite=*/1), 0);
     ASSERT_EQ(::setenv("MC_RPC_CONNECT_TIMEOUT_MS", "100", /*overwrite=*/1), 0);
 
     BlackHoleServer server;
@@ -176,8 +178,8 @@ TEST_F(RpcTimeoutEnvTest, TeardownDrainsInFlightTimeoutRequests) {
 
         // Each worker issues exactly one ExistKey and never touches the
         // client again, which is the owner's actual shape: a torn-down client
-        // is never invoked after teardown. `entered` plus the 500ms sleep put
-        // every call squarely inside its 3s timeout window at reset time.
+        // is never invoked after teardown. `entered` plus the 300ms sleep put
+        // every call squarely inside its 1.5s timeout window at reset time.
         std::atomic<int> entered{0};
         std::vector<std::thread> workers;
         for (int i = 0; i < 16; ++i) {
@@ -189,7 +191,7 @@ TEST_F(RpcTimeoutEnvTest, TeardownDrainsInFlightTimeoutRequests) {
         while (entered.load() < 16) {
             std::this_thread::yield();
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
         client.reset();  // teardown with 16 requests suspended mid-flight
         for (auto& w : workers) {
             w.join();

@@ -86,7 +86,7 @@ class HealthCheckTest : public ::testing::Test {
     bool WaitForHealthCode(
         int expected_code,
         std::chrono::milliseconds timeout = std::chrono::seconds(10),
-        std::chrono::milliseconds interval = std::chrono::milliseconds(100)) {
+        std::chrono::milliseconds interval = std::chrono::milliseconds(50)) {
         const auto deadline = std::chrono::steady_clock::now() + timeout;
         while (std::chrono::steady_clock::now() < deadline) {
             if (py_client_->health_check() == expected_code) {
@@ -95,6 +95,35 @@ class HealthCheckTest : public ::testing::Test {
             std::this_thread::sleep_for(interval);
         }
         return py_client_->health_check() == expected_code;
+    }
+
+    bool WaitForHttpStatus(
+        int port, const std::string &path, int expected_status,
+        std::chrono::milliseconds timeout = std::chrono::seconds(10),
+        std::chrono::milliseconds interval = std::chrono::milliseconds(50)) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (fetch_url(port, path).http_status == expected_status) {
+                return true;
+            }
+            std::this_thread::sleep_for(interval);
+        }
+        return fetch_url(port, path).http_status == expected_status;
+    }
+
+    bool WaitForMetricsReady(
+        int port, std::chrono::milliseconds timeout = std::chrono::seconds(10),
+        std::chrono::milliseconds interval = std::chrono::milliseconds(50)) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (std::chrono::steady_clock::now() < deadline) {
+            const auto resp = fetch_url(port, "/metrics");
+            if (resp.http_status == 200 &&
+                resp.body.find("metrics not available") == std::string::npos) {
+                return true;
+            }
+            std::this_thread::sleep_for(interval);
+        }
+        return false;
     }
 };
 
@@ -108,7 +137,7 @@ TEST_F(HealthCheckTest, ReturnsZeroWhenHealthy) {
     ASSERT_EQ(StartMasterAndSetupClient(18900), 0) << "setup_real failed";
 
     // Wait for ping thread to complete at least one cycle
-    std::this_thread::sleep_for(std::chrono::seconds(2));
+    ASSERT_TRUE(WaitForHealthCode(HC_HEALTHY));
 
     EXPECT_EQ(py_client_->health_check(), HC_HEALTHY);
 
@@ -131,7 +160,7 @@ TEST_F(HealthCheckTest, ReturnsTwoWhenMasterDown) {
     ASSERT_EQ(StartMasterAndSetupClient(18902), 0);
 
     // Wait for ping to succeed
-    std::this_thread::sleep_for(std::chrono::seconds(2));
+    ASSERT_TRUE(WaitForHealthCode(HC_HEALTHY));
     EXPECT_EQ(py_client_->health_check(), HC_HEALTHY);
 
     // Stop master, wait for ping to fail
@@ -148,7 +177,7 @@ TEST_F(HealthCheckTest, HttpReturns200WhenHealthy) {
     FLAGS_http_port = http_port;
     ASSERT_EQ(StartMasterAndSetupClient(18910), 0) << "setup_real failed";
 
-    std::this_thread::sleep_for(std::chrono::seconds(2));
+    ASSERT_TRUE(WaitForHttpStatus(http_port, "/health", 200));
 
     auto resp = fetch_health(http_port);
     EXPECT_EQ(resp.http_status, 200);
@@ -165,7 +194,7 @@ TEST_F(HealthCheckTest, HttpReturns503WhenMasterDown) {
     FLAGS_http_port = http_port;
     ASSERT_EQ(StartMasterAndSetupClient(18911), 0);
 
-    std::this_thread::sleep_for(std::chrono::seconds(2));
+    ASSERT_TRUE(WaitForHealthCode(HC_HEALTHY));
     EXPECT_EQ(py_client_->health_check(), HC_HEALTHY);
 
     master_.Stop();
@@ -187,7 +216,7 @@ TEST_F(HealthCheckTest, MetricsEndpointsReturnCorrectData) {
     FLAGS_http_port = http_port;
     ASSERT_EQ(StartMasterAndSetupClient(18920), 0) << "setup_real failed";
 
-    std::this_thread::sleep_for(std::chrono::seconds(2));
+    ASSERT_TRUE(WaitForMetricsReady(http_port));
 
     // Phase 1: Verify endpoints return 200 before any transfers
     auto metrics_resp = fetch_url(http_port, "/metrics");
@@ -249,7 +278,7 @@ TEST_F(HealthCheckTest, VersionEndpointReturnsVersion) {
     FLAGS_http_port = http_port;
     ASSERT_EQ(StartMasterAndSetupClient(18930), 0) << "setup_real failed";
 
-    std::this_thread::sleep_for(std::chrono::seconds(2));
+    ASSERT_TRUE(WaitForHttpStatus(http_port, "/version", 200));
 
     auto resp = fetch_url(http_port, "/version");
     EXPECT_EQ(resp.http_status, 200);
