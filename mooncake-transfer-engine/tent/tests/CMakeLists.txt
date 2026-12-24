@@ -816,6 +816,18 @@ target_include_directories(causal_chain_test
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 add_test(NAME causal_chain_test COMMAND causal_chain_test)
 
+# Segmented submit: a large direct-mode submit reaches the transport segment by
+# segment, with the same rejection and task-id behavior as a single submit.
+add_executable(submit_segment_test submit_segment_test.cpp)
+target_link_libraries(submit_segment_test PRIVATE gtest gtest_main
+                                                  tent_link_group)
+if(TARGET asio_shared)
+  target_link_libraries(submit_segment_test PRIVATE asio_shared)
+endif()
+target_include_directories(submit_segment_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+add_test(NAME submit_segment_test COMMAND submit_segment_test)
+
 # TPU PJRT shim test: exercises the dlopen'd adapter ABI (device-pointer
 # classification, D2H/H2D copy, device topology) against an in-process mock
 # adapter, so it runs on any Linux host without TPU hardware or a PJRT runtime.

@@ -539,7 +539,8 @@ void* RunBoundAlloc(const std::function<void*()>& alloc,
     return ptr;
 }
 
-void* AllocateStoreMemoryImpl(size_t total_size, const std::string& protocol) {
+void* AllocateStoreMemoryImpl(size_t total_size, const std::string& protocol,
+                              bool use_host_mmap) {
     if (FabricMemEnabled()) {
 #ifdef ASCEND_SUPPORT_FABRIC_MEM
         return allocate_fabric_exact(total_size);
@@ -557,14 +558,15 @@ void* AllocateStoreMemoryImpl(size_t total_size, const std::string& protocol) {
         return nullptr;
     }
 
-    // A5 host RoCE cannot drive aclrtMallocHost memory. That only applies when
-    // protocol_desc contains roce:host, or the user set MC_CUSTOM_TOPO_JSON.
     // Sharing is a separate opt-in: ASCEND_USE_SHMEM asks for a memfd that a
     // peer process on this machine can map too.
     if (SharedHostMemRequested()) {
         return allocate_host_mapping(total_size, /*shared=*/true);
     }
-    if (HostMmapRequested()) {
+    // Private mmap + THP when requested by the caller (for example, Store
+    // O_DIRECT offload, which requires OS-pinnable pages that aclrtMallocHost
+    // cannot provide) or when A5 host RoCE drives the segment.
+    if (use_host_mmap || HostMmapRequested()) {
         return allocate_host_mapping(total_size, /*shared=*/false);
     }
 
@@ -585,11 +587,18 @@ void* AllocateExactOnBoundDevice(size_t total_size, const std::string& protocol,
                                  size_t* actual_size,
                                  AscendHostAllocFn host_alloc,
                                  size_t host_alignment,
-                                 bool defer_hugetlb_population) {
+                                 bool defer_hugetlb_population,
+                                 bool use_host_mmap) {
+    if (protocol == "ubshmem") {
+        LOG(ERROR) << "ubshmem protocol only support fabric mem, please "
+                      "configure MC_ASCEND_ENABLE_USE_FABRIC_MEM/"
+                      "ASCEND_ENABLE_USE_FABRIC_MEM environment.";
+        return nullptr;
+    }
     void* ptr =
         host_alloc != nullptr
             ? host_alloc(total_size, host_alignment, defer_hugetlb_population)
-            : AllocateStoreMemoryImpl(total_size, protocol);
+            : AllocateStoreMemoryImpl(total_size, protocol, use_host_mmap);
     if (ptr == nullptr) {
         return nullptr;
     }
@@ -662,7 +671,8 @@ aclrtDrvMemHandle ascend_get_physical_handle_from_va(void* va) {
 #endif
 }
 
-void* ascend_allocate_memory(size_t total_size, const std::string& protocol) {
+void* ascend_allocate_memory(size_t total_size, const std::string& protocol,
+                             bool use_host_mmap) {
     int32_t logic_device_id = -1;
     if (!BindNextAgentDevice(&logic_device_id)) {
         return nullptr;
@@ -670,7 +680,9 @@ void* ascend_allocate_memory(size_t total_size, const std::string& protocol) {
     // Fabric and non-fabric allocations both first-touch host pages, so both
     // must run on the affinity pool selected for this device slot.
     void* ptr = RunBoundAlloc(
-        [&] { return AllocateStoreMemoryImpl(total_size, protocol); },
+        [&] {
+            return AllocateStoreMemoryImpl(total_size, protocol, use_host_mmap);
+        },
         logic_device_id);
     if (ptr) {
         CommitAgentDeviceSlot();
@@ -678,12 +690,10 @@ void* ascend_allocate_memory(size_t total_size, const std::string& protocol) {
     return ptr;
 }
 
-void* ascend_allocate_memory_best_effort(size_t target_size,
-                                         const std::string& protocol,
-                                         size_t* actual_size,
-                                         AscendHostAllocFn host_alloc,
-                                         size_t host_alignment,
-                                         bool defer_hugetlb_population) {
+void* ascend_allocate_memory_best_effort(
+    size_t target_size, const std::string& protocol, size_t* actual_size,
+    AscendHostAllocFn host_alloc, size_t host_alignment,
+    bool defer_hugetlb_population, bool use_host_mmap) {
     if (actual_size == nullptr) {
         LOG(ERROR) << "ascend_allocate_memory_best_effort: actual_size is null";
         return nullptr;
@@ -698,7 +708,7 @@ void* ascend_allocate_memory_best_effort(size_t target_size,
             [&] {
                 return AllocateExactOnBoundDevice(
                     target_size, protocol, actual_size, host_alloc,
-                    host_alignment, defer_hugetlb_population);
+                    host_alignment, defer_hugetlb_population, use_host_mmap);
             },
             logic_device_id);
     }
@@ -706,6 +716,7 @@ void* ascend_allocate_memory_best_effort(size_t target_size,
     (void)host_alloc;
     (void)host_alignment;
     (void)defer_hugetlb_population;
+    (void)use_host_mmap;
 #ifdef ASCEND_SUPPORT_FABRIC_MEM
     return RunBoundAlloc(
         [&] { return AllocateFabricBestEffort(target_size, actual_size); },

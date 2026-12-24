@@ -1,5 +1,6 @@
 ---
 orphan: true
+no-search: true
 ---
 
 # vLLM V0 Disaggregated Serving Demo

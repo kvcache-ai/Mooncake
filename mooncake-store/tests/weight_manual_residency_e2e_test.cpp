@@ -15,6 +15,33 @@
 namespace mooncake::testing {
 namespace {
 
+class ScopedEnvVar {
+   public:
+    ScopedEnvVar(const char* name, const char* value) : name_(name) {
+        if (const char* current = std::getenv(name)) {
+            previous_ = current;
+            had_previous_ = true;
+        }
+        ::setenv(name, value, 1);
+    }
+
+    ~ScopedEnvVar() {
+        if (had_previous_) {
+            ::setenv(name_.c_str(), previous_.c_str(), 1);
+        } else {
+            ::unsetenv(name_.c_str());
+        }
+    }
+
+    ScopedEnvVar(const ScopedEnvVar&) = delete;
+    ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
+
+   private:
+    std::string name_;
+    std::string previous_;
+    bool had_previous_{false};
+};
+
 class WeightManualResidencyE2ETest : public ::testing::Test {
    protected:
     static constexpr size_t kBytes = 256 * 1024;
@@ -25,10 +52,12 @@ class WeightManualResidencyE2ETest : public ::testing::Test {
         std::string pattern = (root / "weight-manual-XXXXXX").string();
         ASSERT_NE(nullptr, ::mkdtemp(pattern.data()));
         directory_ = pattern;
-        ASSERT_TRUE(server_.Start(InProcMasterConfigBuilder()
-                                      .set_enable_offload(true)
-                                      .set_default_kv_lease_ttl(100)
-                                      .build()));
+        ASSERT_TRUE(
+            server_.Start(InProcMasterConfigBuilder()
+                              .set_enable_offload(true)
+                              .set_default_kv_lease_ttl(100)
+                              .set_weight_reconciliation_interval_ms(100)
+                              .build()));
         auto ports = getFreeTcpPorts(2);
         ASSERT_EQ(ports.size(), 2u);
         storage_ = std::make_unique<RealClient>();
@@ -172,6 +201,8 @@ class WeightManualResidencyE2ETest : public ::testing::Test {
         FAIL() << "Manual migration did not complete";
     }
 
+    ScopedEnvVar offload_heartbeat_env_{
+        "MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS", "1"};
     InProcMaster server_;
     std::unique_ptr<RealClient> storage_, reader_;
     std::filesystem::path directory_;
