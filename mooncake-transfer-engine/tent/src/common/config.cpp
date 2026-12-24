@@ -396,25 +396,30 @@ void merge(json& base, const json& overlay) {
 }
 
 // Preserve the non-null fields used by the engine and the classic TE shim.
-// Use the same typed defaults as the original caller getters. In particular,
-// rpc_server_port must retain its original JSON type in the shared Config.
 void restoreCallerSettings(Config& config, const Config& caller,
                            ConfigResolver& resolver) {
     const auto& keys = TentConfigKeys::all();
-    auto restoreKey = [&]<typename T>(const auto& key, const T& fallback) {
+    auto restoreKey = [&](const auto& key) {
         if (!caller.contains(key.path)) return;
-        auto value = caller.tryGet<T>(key.path);
-        config.set(key.path, value.value_or(fallback));
-        resolver.select(key, value ? "caller_config" : "native_default");
+        assert(key.fallback);
+        auto value = resolver.tryGet(caller, key);
+        config.set(key.path, value.value_or(*key.fallback));
+        if (value) resolver.select(key, "caller_config");
     };
-    restoreKey(keys.metadata_type, std::string{});
-    restoreKey(keys.metadata_servers, std::string{});
-    restoreKey(keys.local_segment_name, std::string{});
-    restoreKey(keys.rpc_server_hostname, std::string{});
-    restoreKey(keys.rpc_server_port, json{});
-    restoreKey(keys.rdma_whitelist, std::vector<std::string>{});
-    restoreKey(keys.rdma_enable_notifications,
-               *keys.rdma_enable_notifications.fallback);
+    restoreKey(keys.metadata_type);
+    restoreKey(keys.metadata_servers);
+    restoreKey(keys.local_segment_name);
+    restoreKey(keys.rpc_server_hostname);
+    restoreKey(keys.rdma_whitelist);
+    restoreKey(keys.rdma_enable_notifications);
+
+    // Keep integer strings intact for the RPC parser and the shared Config.
+    const auto port = resolver.raw(caller, keys.rpc_server_port);
+    if (!port.is_null()) {
+        config.set(keys.rpc_server_port.path, port);
+        resolver.select(keys.rpc_server_port, "caller_config");
+    }
+
     auto restore = [&](const char* path, bool fallback) {
         if (caller.contains(path)) config.set(path, caller.get(path, fallback));
     };
@@ -825,7 +830,7 @@ Status parseMnnvlConfig(const Config& config, MnnvlConfig& options) {
     return Status::OK();
 }
 
-bool ConfigHelper::parseBool(const std::string& str, bool default_value) {
+std::optional<bool> ConfigHelper::tryParseBool(const std::string& str) {
     std::string lower_str = str;
     std::transform(lower_str.begin(), lower_str.end(), lower_str.begin(),
                    [](unsigned char c) { return std::tolower(c); });
@@ -836,53 +841,46 @@ bool ConfigHelper::parseBool(const std::string& str, bool default_value) {
     } else if (lower_str == "false" || lower_str == "0" || lower_str == "no" ||
                lower_str == "off") {
         return false;
-    } else {
-        LOG(WARNING) << "Invalid boolean value, using default: "
-                     << default_value;
-        return default_value;
     }
+    return std::nullopt;
 }
 
-int ConfigHelper::parseInt(const std::string& str, int default_value) {
+std::optional<int> ConfigHelper::tryParseInt(const std::string& str) {
     try {
         size_t parsed = 0;
         int value = std::stoi(str, &parsed);
-        if (parsed != str.size()) {
-            LOG(WARNING) << "Invalid integer value, using default: "
-                         << default_value;
-            return default_value;
-        }
+        if (parsed != str.size()) return std::nullopt;
         return value;
-    } catch (const std::exception& e) {
-        LOG(WARNING) << "Failed to parse integer: " << e.what()
-                     << ", using default: " << default_value;
-        return default_value;
+    } catch (const std::exception&) {
+        return std::nullopt;
     }
+}
+
+std::optional<uint16_t> ConfigHelper::tryParsePort(const std::string& str) {
+    auto port = tryParseInt(str);
+    if (!port || *port <= 0 || *port > std::numeric_limits<uint16_t>::max())
+        return std::nullopt;
+    return static_cast<uint16_t>(*port);
+}
+
+bool ConfigHelper::parseBool(const std::string& str, bool default_value) {
+    if (auto value = tryParseBool(str)) return *value;
+    LOG(WARNING) << "Invalid boolean value, using default: " << default_value;
+    return default_value;
+}
+
+int ConfigHelper::parseInt(const std::string& str, int default_value) {
+    if (auto value = tryParseInt(str)) return *value;
+    LOG(WARNING) << "Invalid integer value, using default: " << default_value;
+    return default_value;
 }
 
 uint16_t ConfigHelper::parsePort(const std::string& str,
                                  uint16_t default_value) {
-    try {
-        size_t parsed = 0;
-        int port = std::stoi(str, &parsed);
-        if (parsed != str.size()) {
-            LOG(WARNING) << "Invalid port value, using default: "
-                         << default_value;
-            return default_value;
-        }
-        if (port > 0 && port <= 65535) {
-            return static_cast<uint16_t>(port);
-        } else {
-            LOG(WARNING) << "Port " << port
-                         << " out of range (1-65535), using default: "
-                         << default_value;
-            return default_value;
-        }
-    } catch (const std::exception& e) {
-        LOG(WARNING) << "Failed to parse port: " << e.what()
-                     << ", using default: " << default_value;
-        return default_value;
-    }
+    if (auto value = tryParsePort(str)) return *value;
+    LOG(WARNING) << "Invalid port (expected 1-65535), using default: "
+                 << default_value;
+    return default_value;
 }
 
 std::vector<double> ConfigHelper::parseDoubleArray(const std::string& str) {

@@ -345,6 +345,50 @@ TEST(TransferEngineConfigOverrideTest, KeyDeclarationsControlReportVisibility) {
     }
 }
 
+TEST(TransferEngineConfigOverrideTest, ReportRedactsSensitiveValues) {
+    const auto& keys = TentConfigKeys::all();
+    auto check = [](const auto& key, const auto& value, const json& expected) {
+        ConfigResolver resolver;
+        resolver.observe(key, "caller_config", value);
+        resolver.observe(key, "MC_TENT_CONF", json{{"token", "secret"}});
+        resolver.select(key, "caller_config");
+        resolver.resolve(key, value);
+        resolver.record(key, value);
+        const auto report = json::parse(resolver.freezeReport());
+        ASSERT_EQ(report.at("settings").size(), 1u);
+        const auto& entry = report.at("settings").front();
+        EXPECT_EQ(entry.at("resolved"), expected);
+        EXPECT_EQ(entry.at("effective"), expected);
+        EXPECT_EQ(entry.at("history").at(1).at("value"), "<redacted>");
+    };
+    check(keys.local_segment_name, std::string("redis://host"), "<redacted>");
+    check(keys.local_segment_name, std::string("user:pass@host"), "<redacted>");
+    check(keys.rpc_server_hostname, std::string("[::1]"), "[::1]");
+    check(keys.rpc_server_hostname, std::string("127.0.0.1"), "127.0.0.1");
+    const std::vector<std::string> devices{"mlx5_0", "mlx5_1"};
+    check(keys.rdma_whitelist, devices, devices);
+    check(keys.rdma_whitelist,
+          std::vector<std::string>{"mlx5_0", "token=secret"}, "<redacted>");
+}
+
+TEST(TransferEngineConfigOverrideTest,
+     InvalidCallerMetadataUsesDeclaredDefault) {
+    EnvVarGuard conf("MC_TENT_CONF", R"({"metadata_type":"http"})");
+    Config config;
+    config.set("metadata_type", 42);
+    ConfigResolver resolver;
+    ASSERT_TRUE(resolver.prepare(config).ok());
+    const auto& key = TentConfigKeys::all().metadata_type;
+    const auto value = resolver.get(config, key);
+    EXPECT_EQ(value, "p2p");
+    resolver.record(key, value);
+    const auto report = json::parse(resolver.freezeReport());
+    const auto& entry = report.at("settings").at("mooncake.tent.metadata_type");
+    EXPECT_EQ(entry.at("source"), "native_default");
+    EXPECT_EQ(entry.at("history").at(0).at("value"), 42);
+    EXPECT_EQ(entry.at("history").at(1).at("value"), "http");
+}
+
 TEST(TransferEngineConfigOverrideTest, ReportDescribesInstalledComponents) {
     EnvVarGuard tcp("MC_FORCE_TCP", "1");
     EnvVarGuard conf("MC_TENT_CONF", R"({"batch_submit/min_descriptors":8})");

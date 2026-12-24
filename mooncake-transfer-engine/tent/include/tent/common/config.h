@@ -421,7 +421,13 @@ struct ConfigHelper {
     static void forceTcp(Config& config);
     static void forceFabric(Config& config, const std::string& provider);
 
-    // Common parsing utilities for environment variable values
+    // Use tryParse* when the caller needs to distinguish an explicit value
+    // from a fallback, even when they compare equal.
+    static std::optional<bool> tryParseBool(const std::string& str);
+    static std::optional<int> tryParseInt(const std::string& str);
+    static std::optional<uint16_t> tryParsePort(const std::string& str);
+
+    // These helpers log a warning and return the supplied default on failure.
     static bool parseBool(const std::string& str, bool default_value = false);
     static int parseInt(const std::string& str, int default_value = 0);
     static uint16_t parsePort(const std::string& str,

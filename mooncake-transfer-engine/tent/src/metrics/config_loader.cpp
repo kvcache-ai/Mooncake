@@ -60,42 +60,40 @@ MetricsConfig loadSettings(const Config& config, ConfigResolver* resolver) {
 
         // JSON wins. Preserve the environment text even when it is shadowed
         // or the parser falls back to the module default.
-        const char* raw = resolver->env.get(name);
-        T candidate = fallback;
-        if (raw) {
+        if (const char* raw = resolver->env.get(name)) {
             resolver->observe(key, name, raw);
-            candidate = parse(raw);
+            const std::optional<T> parsed = parse(raw);
+            if (!parsed) {
+                LOG(WARNING) << "Ignoring invalid value for " << name;
+            } else if (!value) {
+                value = parsed;
+                resolver->select(key, name);
+            }
         }
-        if (!value && raw) resolver->select(key, name);
-        T resolved = value.value_or(candidate);
+        T resolved = value.value_or(fallback);
         resolver->resolve(key, resolved, fallback);
         return resolved;
     };
 
-    result.enabled =
-        read(keys.metrics_enabled, ENV_METRICS_ENABLED, result.enabled,
-             [&](const char* raw) {
-                 return ConfigHelper::parseBool(raw, result.enabled);
-             });
+    result.enabled = read(keys.metrics_enabled, ENV_METRICS_ENABLED,
+                          result.enabled, ConfigHelper::tryParseBool);
     result.http_host =
         read(keys.metrics_http_host, ENV_METRICS_HTTP_HOST, result.http_host,
              [](const char* raw) { return raw; });
-    result.report_interval_seconds = read(
-        keys.metrics_report_interval, ENV_METRICS_REPORT_INTERVAL,
-        result.report_interval_seconds, [&](const char* raw) {
-            return ConfigHelper::parseInt(raw, result.report_interval_seconds);
-        });
-    result.http_port =
-        read(keys.metrics_http_port, ENV_METRICS_HTTP_PORT, result.http_port,
-             [&](const char* raw) {
-                 return ConfigHelper::parsePort(raw, result.http_port);
+    result.report_interval_seconds =
+        read(keys.metrics_report_interval, ENV_METRICS_REPORT_INTERVAL,
+             result.report_interval_seconds, ConfigHelper::tryParseInt);
+    result.http_port = read(keys.metrics_http_port, ENV_METRICS_HTTP_PORT,
+                            result.http_port, ConfigHelper::tryParsePort);
+    result.http_server_threads =
+        read(keys.metrics_http_server_threads, ENV_METRICS_HTTP_SERVER_THREADS,
+             result.http_server_threads,
+             [](const char* raw) -> std::optional<uint16_t> {
+                 auto n = ConfigHelper::tryParseInt(raw);
+                 if (!n || *n <= 0 || *n > std::numeric_limits<uint16_t>::max())
+                     return std::nullopt;
+                 return static_cast<uint16_t>(*n);
              });
-    result.http_server_threads = read(
-        keys.metrics_http_server_threads, ENV_METRICS_HTTP_SERVER_THREADS,
-        result.http_server_threads, [&](const char* raw) {
-            int n = ConfigHelper::parseInt(raw, result.http_server_threads);
-            return n > 0 && n <= 65535 ? n : result.http_server_threads;
-        });
     return result;
 }
 
