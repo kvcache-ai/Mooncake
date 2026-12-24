@@ -159,6 +159,38 @@ TEST(SlabTest, ConcurrentShortLivedWavesBoundAllocations) {
                                SlabBase::kAllocateBatchSize);
 }
 
+// The handle for loops works on the same cache as allocate() and deallocate().
+TEST(SlabTest, LocalHandleSharesTheThreadCache) {
+    Slab<TestBlock> slab;
+    auto local = slab.local();
+    // More than one batch, so that the cache is refilled and spilled as well.
+    constexpr size_t kCount = 3 * SlabBase::kMaxFreeListSizeInThread;
+    std::vector<TestBlock *> blocks;
+    std::unordered_set<void *> seen;
+    for (size_t i = 0; i < kCount; ++i) {
+        TestBlock *blk = i % 2 ? local.allocate() : slab.allocate();
+        ASSERT_NE(blk, nullptr);
+        EXPECT_EQ(blk->a, 0u);  // constructed anew each time
+        blk->a = i + 1;
+        blocks.push_back(blk);
+        ASSERT_TRUE(seen.insert(blk).second);
+    }
+    for (size_t i = 0; i < kCount; ++i)
+        i % 3 ? local.deallocate(blocks[i]) : slab.deallocate(blocks[i]);
+    local.deallocate(nullptr);
+
+    // Every block is back: as many again need no new memory.
+    blocks.clear();
+    for (size_t i = 0; i < kCount; ++i) {
+        TestBlock *blk = local.allocate();
+        ASSERT_NE(blk, nullptr);
+        EXPECT_EQ(blk->a, 0u);
+        blocks.push_back(blk);
+        ASSERT_EQ(seen.count(blk), 1u);
+    }
+    for (TestBlock *blk : blocks) slab.deallocate(blk);
+}
+
 // Destroying a Slab before a thread that used it exits must be safe: the
 // exiting thread sees the dead shared state and skips returning blocks.
 TEST(SlabTest, OwnerDestroyedBeforeThreadExitIsSafe) {
