@@ -518,6 +518,64 @@ class MasterServiceTestPeer {
         service.ProcessDrainJobs();
     }
 
+    // Seed a full capacity queue deterministically, independent of scan order.
+    static void QueueLargeWaitersForTesting(MasterService& service,
+                                            const UUID& job_id,
+                                            const std::string& small) {
+        std::shared_ptr<MasterService::DrainJob> job;
+        {
+            std::lock_guard lock(service.job_mutex_);
+            job = service.drain_jobs_.at(job_id);
+        }
+        std::lock_guard lock(job->mutex);
+        service.MaybeCompleteDrainJob(*job);
+        auto& plan = *job->plan;
+        decltype(plan.ready) ready;
+        for (auto& candidate : plan.ready) {
+            if (candidate.object.key == small) {
+                ready.push_back(std::move(candidate));
+            } else {
+                candidate.blocked = true;
+                ++plan.blocked_units;
+                plan.capacity_wait.push_back(std::move(candidate));
+            }
+        }
+        plan.ready.swap(ready);
+    }
+
+    static std::string FirstCapacityWaiterForTesting(
+        MasterService& service, const UUID& job_id,
+        std::chrono::steady_clock::time_point* retry_at = nullptr) {
+        std::shared_ptr<MasterService::DrainJob> job;
+        {
+            std::lock_guard lock(service.job_mutex_);
+            job = service.drain_jobs_.at(job_id);
+        }
+        std::lock_guard lock(job->mutex);
+        if (!job->plan || job->plan->capacity_wait.empty()) return {};
+        const auto& first = job->plan->capacity_wait.front();
+        if (retry_at) *retry_at = first.retry_at;
+        return first.object.key;
+    }
+
+    static void MakeDrainRetriesDueForTesting(MasterService& service,
+                                              const UUID& job_id) {
+        std::shared_ptr<MasterService::DrainJob> job;
+        {
+            std::lock_guard lock(service.job_mutex_);
+            job = service.drain_jobs_.at(job_id);
+        }
+        std::lock_guard lock(job->mutex);
+        if (job->plan) {
+            for (auto* queue :
+                 {&job->plan->delayed, &job->plan->capacity_wait}) {
+                for (auto& candidate : *queue) {
+                    candidate.retry_at = {};
+                }
+            }
+        }
+    }
+
     static void TriggerDrainJobTimeoutForTesting(MasterService& service,
                                                  const UUID& job_id);
 

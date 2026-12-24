@@ -1854,6 +1854,7 @@ class MasterService {
     const uint64_t default_kv_lease_ttl_;     // in milliseconds
     const uint64_t default_kv_soft_pin_ttl_;  // in milliseconds
     const uint64_t max_kv_soft_pin_ttl_;      // in milliseconds
+    const bool drain_allow_eviction_;
     const bool allow_evict_soft_pinned_objects_;
     const KVCacheKindPolicy kv_cache_kind_policy_;
 
@@ -2435,6 +2436,8 @@ class MasterService {
         std::vector<DrainSourceProgress> sources;
         std::deque<DrainCandidate> ready;
         std::deque<DrainCandidate> delayed;
+        // The oldest capacity waiter gets the first probe each round.
+        std::deque<DrainCandidate> capacity_wait;
         uint64_t blocked_units{0};
     };
 
@@ -2465,8 +2468,39 @@ class MasterService {
     };
 
     struct DrainMove {
+        std::vector<std::string> existing_segments;
+        size_t bytes;
+    };
+
+    struct DrainPlacement {
         std::string target;
         size_t bytes;
+    };
+
+    struct DrainReservations {
+        size_t bytes{0};
+        std::vector<size_t> objects;
+        void Add(size_t size) {
+            bytes += size;
+            objects.push_back(size);
+        }
+    };
+
+    enum class DrainTargetMiss {
+        // No usable target remains after placement filtering.
+        kNoTarget,
+        // Every target lacks room for now, counting this job's moves.
+        kTargetsFull,
+        // As kTargetsFull, but a target could hold the object once some of
+        // its allocated bytes are freed.
+        kNoRoom,
+        // As kNoRoom, but only part of the pool may take the object: the
+        // requested targets, or the source's fabric.
+        kNoRoomInTargets,
+        // Every target with room failed to allocate the object.
+        kAllocFailed,
+        // Every target is smaller than the object.
+        kTooLarge,
     };
 
     static constexpr uint32_t kMaxDrainUnitRetries = 3;
@@ -2498,10 +2532,13 @@ class MasterService {
     bool MaybeCompleteDrainJob(DrainJob& job);
     tl::expected<DrainMove, ErrorCode> PlanDrainMove(
         DrainCandidate& candidate, const CreateDrainJobRequest& request);
-    std::optional<std::string> SelectDrainTargetForKey(
-        const std::vector<std::string>& existing_segments, size_t object_size,
-        const std::string& source_segment, const CreateDrainJobRequest& request,
-        const std::unordered_set<std::string>* failed_targets);
+    // Rank targets after releasing the object lock. Account for this job's
+    // unfinished moves as well as memory already allocated on each target.
+    tl::expected<DrainPlacement, DrainTargetMiss> SelectDrainTargetForKey(
+        const DrainMove& move, const std::string& source_segment,
+        const CreateDrainJobRequest& request,
+        const std::unordered_set<std::string>* failed_targets,
+        const std::unordered_map<std::string, DrainReservations>& pending);
 
     std::atomic<bool> job_dispatch_active_{false};
     TimerScheduler::TimerPtr job_dispatch_timer_;

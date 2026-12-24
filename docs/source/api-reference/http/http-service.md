@@ -589,6 +589,21 @@ cleanup is complete, the job reaches `CANCELED` for a user cancellation or
 `TIMED_OUT` for a deadline. After a timeout, unfinished source segments stay
 `DRAINING` so a new job can resume draining them.
 
+A drain accounts for unfinished moves on each target. When an object cannot
+fit, smaller objects can still use the available slots. Unrestricted drains
+retry capacity waiters first. With explicit targets or a fabric restriction,
+a lack of space puts the object behind ready work. Reservations alone do not
+consume retries. A full or unavailable target set consumes up to three attempts,
+spaced at least 500 ms apart. An object larger than every eligible native
+allocator fails immediately.
+
+Drains do not request eviction by default. With `--drain_allow_eviction=true`
+and a positive eviction ratio, an unrestricted drain may request pool-wide
+eviction. This can discard source replicas as well as data on unrelated
+segments. A successful drain means the sources are empty. Only completed
+moves count toward migrated bytes. Explicit targets and fabric-restricted
+moves never request eviction. Normal watermark eviction is unchanged.
+
 #### `POST /api/v1/drain_jobs`
 Create an untimed drain job for the given segments. To set a deadline, use
 {ref}`the Python DrainJob API <python-timed-drain-job>` with `timeout_ms`, or use

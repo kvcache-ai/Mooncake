@@ -738,6 +738,7 @@ MasterService::MasterService(const MasterServiceConfig& config)
       default_kv_lease_ttl_(config.default_kv_lease_ttl),
       default_kv_soft_pin_ttl_(config.default_kv_soft_pin_ttl),
       max_kv_soft_pin_ttl_(config.max_kv_soft_pin_ttl),
+      drain_allow_eviction_(config.drain_allow_eviction),
       allow_evict_soft_pinned_objects_(config.allow_evict_soft_pinned_objects),
       kv_cache_kind_policy_(
           ParseKVCacheKindPolicyOrDie(config.kv_cache_kind_evict)),
@@ -12309,25 +12310,38 @@ void MasterService::FinishDrainJobCancellation(DrainJob& job) {
     job.message = timed_out ? "Drain job timed out" : "Drain job canceled";
 }
 
-std::optional<std::string> MasterService::SelectDrainTargetForKey(
-    const std::vector<std::string>& existing_segments, size_t object_size,
-    const std::string& source_segment, const CreateDrainJobRequest& request,
-    const std::unordered_set<std::string>* failed_targets) {
+auto MasterService::SelectDrainTargetForKey(
+    const DrainMove& move, const std::string& source_segment,
+    const CreateDrainJobRequest& request,
+    const std::unordered_set<std::string>* failed_targets,
+    const std::unordered_map<std::string, DrainReservations>& pending)
+    -> tl::expected<DrainPlacement, DrainTargetMiss> {
+    if (allocation_strategy_type_ == AllocationStrategyType::CXL) {
+        // AllocateInMemorySegment cannot serve MoveStart under this policy.
+        return tl::make_unexpected(DrainTargetMiss::kNoTarget);
+    }
+    const auto& existing_segments = move.existing_segments;
+    const auto object_size = move.bytes;
     auto segment_access = segment_pool_.AcquireReadAccess();
+    const auto& placement = segment_access.Placement();
     std::vector<std::string> candidate_segments = request.target_segments;
     if (candidate_segments.empty()) {
-        for (const auto& mounted : segment_access.Catalog().Regions()) {
-            if (IsMemoryRegionKind(mounted.kind) &&
-                mounted.status == SegmentStatus::OK) {
-                candidate_segments.push_back(mounted.segment.name);
-            }
+        for (const auto* entry :
+             placement.active_entries(AllocationCandidateKind::NATIVE)) {
+            candidate_segments.push_back(entry->segment_name);
         }
     }
 
     double best_util = std::numeric_limits<double>::max();
     std::optional<std::string> best_target;
+    bool lacks_room = false;
+    bool waits_for_planned = false;
+    bool too_large = false;
+    bool other_fabric = false;
+    bool skipped_failed = false;
     for (const auto& candidate : candidate_segments) {
         if (failed_targets && failed_targets->contains(candidate)) {
+            skipped_failed = true;
             continue;
         }
         if (std::find(request.segments.begin(), request.segments.end(),
@@ -12338,15 +12352,81 @@ std::optional<std::string> MasterService::SelectDrainTargetForKey(
                       candidate) != existing_segments.end()) {
             continue;
         }
-        if (!segment_access.IsMemorySegmentAllocatable(candidate) ||
-            !segment_access.CanCopyWithinFabric(source_segment, candidate)) {
+        if (!segment_access.IsMemorySegmentAllocatable(candidate)) {
             continue;
         }
-        size_t used = 0, capacity = 0;
-        if (segment_access.QueryMemorySegmentUsage(candidate, used, capacity) !=
-                ErrorCode::OK ||
-            capacity == 0 || used > capacity || object_size > capacity - used) {
+        if (!segment_access.CanCopyWithinFabric(source_segment, candidate)) {
+            other_fabric = true;
             continue;
+        }
+        // MoveStart allocates one native buffer. A segment name may cover
+        // several allocators, whose capacities cannot be combined for a move.
+        const auto* entry =
+            placement.Find(candidate, AllocationCandidateKind::NATIVE);
+        if (!entry) {
+            continue;
+        }
+        const auto reserved = pending.find(candidate);
+        const bool check_individual =
+            reserved != pending.end() && entry->candidates.size() > 1;
+        std::vector<size_t> free_blocks;
+        size_t used = 0, capacity = 0, largest = 0, most_free = 0;
+        for (const auto* allocator : entry->candidates) {
+            if (!allocator->IsServing()) {
+                continue;
+            }
+            const size_t total = allocator->Capacity();
+            const size_t allocated = std::min(total, allocator->Used());
+            largest = std::max(largest, total);
+            most_free = std::max(most_free, total - allocated);
+            if (check_individual) free_blocks.push_back(total - allocated);
+            used += allocated;
+            capacity += total;
+        }
+        if (capacity == 0) {
+            continue;
+        }
+        if (object_size > largest) {
+            too_large = true;
+            continue;
+        }
+        if (most_free < object_size) {
+            lacks_room = true;
+            continue;
+        }
+        // Reservations may already be reflected in used. A miss caused
+        // only by reservations must never spend a retry or request eviction.
+        if (reserved != pending.end()) {
+            const auto& planned = reserved->second;
+            if (planned.bytes > capacity - used - object_size) {
+                waits_for_planned = true;
+                continue;
+            }
+            if (check_individual) {
+                // Estimate a packing, largest first. Two pending moves
+                // cannot both claim the same allocator's free bytes.
+                auto sizes = planned.objects;
+                sizes.push_back(object_size);
+                std::sort(sizes.begin(), sizes.end(), std::greater<>{});
+                std::multiset<size_t> room(free_blocks.begin(),
+                                           free_blocks.end());
+                bool fits = true;
+                for (size_t size : sizes) {
+                    auto block = room.lower_bound(size);
+                    if (block == room.end()) {
+                        fits = false;
+                        break;
+                    }
+                    const auto remaining = *block - size;
+                    room.erase(block);
+                    room.insert(remaining);
+                }
+                if (!fits) {
+                    waits_for_planned = true;
+                    continue;
+                }
+            }
+            used += planned.bytes;
         }
         const double util =
             static_cast<double>(used) / static_cast<double>(capacity);
@@ -12355,7 +12435,25 @@ std::optional<std::string> MasterService::SelectDrainTargetForKey(
             best_target = candidate;
         }
     }
-    return best_target;
+    if (best_target) {
+        return DrainPlacement{std::move(*best_target), object_size};
+    }
+    if (waits_for_planned) {
+        return tl::make_unexpected(DrainTargetMiss::kTargetsFull);
+    }
+    if (lacks_room) {
+        return tl::make_unexpected(request.target_segments.empty() &&
+                                           !other_fabric
+                                       ? DrainTargetMiss::kNoRoom
+                                       : DrainTargetMiss::kNoRoomInTargets);
+    }
+    if (skipped_failed) {
+        return tl::make_unexpected(DrainTargetMiss::kAllocFailed);
+    }
+    if (too_large) {
+        return tl::make_unexpected(DrainTargetMiss::kTooLarge);
+    }
+    return tl::make_unexpected(DrainTargetMiss::kNoTarget);
 }
 
 void MasterService::RefreshDrainJobTasks(DrainJob& job) {
@@ -12472,7 +12570,7 @@ tl::expected<MasterService::DrainMove, ErrorCode> MasterService::PlanDrainMove(
     }
 
     const auto& metadata = accessor.Get();
-    const auto segments = metadata.GetReplicaSegmentNames();
+    auto segments = metadata.GetReplicaSegmentNames();
     if (std::find(segments.begin(), segments.end(), source) == segments.end()) {
         return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
     }
@@ -12504,15 +12602,7 @@ tl::expected<MasterService::DrainMove, ErrorCode> MasterService::PlanDrainMove(
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
 
-    const size_t object_size = metadata.TotalLength();
-    auto target = SelectDrainTargetForKey(
-        segments, object_size, source, request, candidate.failed_targets.get());
-    if (!target) {
-        // The delayed queue gives targets time to recover before retrying.
-        candidate.failed_targets.reset();
-        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-    }
-    return DrainMove{std::move(*target), object_size};
+    return DrainMove{std::move(segments), metadata.TotalLength()};
 }
 
 void MasterService::ScheduleDrainJobTasks(DrainJob& job) {
@@ -12523,24 +12613,103 @@ void MasterService::ScheduleDrainJobTasks(DrainJob& job) {
     auto& plan = *job.plan;
     const auto now = std::chrono::steady_clock::now();
     size_t slots = job.request.max_concurrency - job.active_tasks.size();
-    while (slots != 0 && !DrainJobStopRequested(job)) {
-        if (plan.ready.empty() &&
-            (plan.delayed.empty() || plan.delayed.front().retry_at > now)) {
-            break;
+    std::unordered_map<std::string, DrainReservations> reservations;
+    for (const auto& [_, task] : job.active_tasks) {
+        reservations[task.target].Add(task.bytes);
+    }
+    bool request_eviction = false;
+    // Bound work on a full pool independently of the number of moves
+    // allowed in flight. Keep looking for smaller objects that can fit.
+    constexpr size_t kMaxExtraProbes = 64;
+    size_t budget = slots + kMaxExtraProbes;
+    // Probe the oldest waiter first, but leave half the budget for fresh
+    // work or due retries even when reservations block the entire prefix.
+    const size_t capacity_budget = budget / 2;
+    size_t capacity_probes = 0;
+    std::deque<DrainCandidate> blocked_on_capacity;
+    auto next_candidate = [&]() -> DrainCandidate {
+        const bool other_work =
+            !plan.ready.empty() ||
+            (!plan.delayed.empty() && plan.delayed.front().retry_at <= now);
+        if (!plan.capacity_wait.empty() &&
+            (!other_work || capacity_probes < capacity_budget)) {
+            ++capacity_probes;
+            auto pending = std::move(plan.capacity_wait.front());
+            plan.capacity_wait.pop_front();
+            --plan.blocked_units;
+            pending.blocked = false;
+            return pending;
         }
         auto& queue = plan.ready.empty() ? plan.delayed : plan.ready;
         auto candidate = std::move(queue.front());
         queue.pop_front();
         plan.blocked_units -= candidate.blocked;
         candidate.blocked = false;
+        return candidate;
+    };
+    while (budget != 0 && slots != 0 && !DrainJobStopRequested(job)) {
+        if (plan.capacity_wait.empty() && plan.ready.empty() &&
+            (plan.delayed.empty() || plan.delayed.front().retry_at > now)) {
+            break;
+        }
+        --budget;
+        auto candidate = next_candidate();
 
         auto& source = plan.sources[candidate.source_index];
-        auto move = PlanDrainMove(candidate, job.request);
-        if (!move) {
-            if (move.error() == ErrorCode::OBJECT_NOT_FOUND) {
+        auto object = PlanDrainMove(candidate, job.request);
+        if (!object) {
+            if (object.error() == ErrorCode::OBJECT_NOT_FOUND) {
                 --source.outstanding;
             } else {
                 DelayDrainCandidate(plan, std::move(candidate), true);
+            }
+            continue;
+        }
+
+        const auto& source_segment =
+            job.request.segments[candidate.source_index];
+        auto move = SelectDrainTargetForKey(
+            *object, source_segment, job.request,
+            candidate.failed_targets.get(), reservations);
+        if (!move) {
+            const auto miss = move.error();
+            // Explicit and fabric-restricted targets use the normal delayed
+            // queue, behind ready objects that can use the remaining space.
+            if (miss == DrainTargetMiss::kTargetsFull ||
+                miss == DrainTargetMiss::kNoRoom) {
+                // A task completion can free reserved space immediately.
+                // Back off charging genuine pool pressure (1s, then 2s).
+                // Still probe on every wake so freed room is usable at once.
+                if (miss == DrainTargetMiss::kNoRoom &&
+                    candidate.retry_at <= now) {
+                    if (candidate.failed_attempts + 1 >= kMaxDrainUnitRetries) {
+                        RecordDrainFailure(job, candidate);
+                        --source.outstanding;
+                        continue;
+                    }
+                    ++candidate.failed_attempts;
+                    candidate.retry_at =
+                        now + std::chrono::seconds(candidate.failed_attempts);
+                    request_eviction = true;
+                }
+                candidate.blocked = true;
+                ++plan.blocked_units;
+                blocked_on_capacity.push_back(std::move(candidate));
+                continue;
+            }
+            // Only reset failed targets once a whole allocation round failed,
+            // never while waiting for another target to free space.
+            if (miss == DrainTargetMiss::kAllocFailed) {
+                candidate.failed_targets.reset();
+            } else if (miss == DrainTargetMiss::kTooLarge) {
+                candidate.failed_attempts = kMaxDrainUnitRetries - 1;
+            }
+            if (candidate.failed_attempts + 1 < kMaxDrainUnitRetries) {
+                ++candidate.failed_attempts;
+                DelayDrainCandidate(plan, std::move(candidate), true);
+            } else {
+                RecordDrainFailure(job, candidate);
+                --source.outstanding;
             }
             continue;
         }
@@ -12548,13 +12717,12 @@ void MasterService::ScheduleDrainJobTasks(DrainJob& job) {
             return;
         }
 
-        const auto& source_segment =
-            job.request.segments[candidate.source_index];
-        --slots;
         auto task_id =
             CreateMoveTaskInternal(candidate.object.key, candidate.tenant_id,
                                    source_segment, move->target, true);
         if (task_id) {
+            --slots;
+            reservations[move->target].Add(move->bytes);
             job.active_tasks.emplace(
                 *task_id, ActiveDrainTask{std::move(candidate), move->bytes,
                                           std::move(move->target)});
@@ -12578,9 +12746,26 @@ void MasterService::ScheduleDrainJobTasks(DrainJob& job) {
         }
     }
 
+    // Preserve first refusal for the oldest waiter. Rotate the rest so
+    // smaller waiters beyond the probe budget can also use partial room.
+    if (!blocked_on_capacity.empty()) {
+        plan.capacity_wait.push_front(std::move(blocked_on_capacity.front()));
+        blocked_on_capacity.pop_front();
+        while (!blocked_on_capacity.empty()) {
+            plan.capacity_wait.push_back(
+                std::move(blocked_on_capacity.front()));
+            blocked_on_capacity.pop_front();
+        }
+    }
+    if (request_eviction && drain_allow_eviction_ && eviction_ratio_ > 0.0) {
+        need_mem_eviction_ = true;
+        memory_eviction_->coordinator.NotifyMemoryAllocFailure();
+    }
     job.status = JobStatus::RUNNING;
     job.last_updated_at = std::chrono::system_clock::now();
-    job.message = "Drain job running";
+    job.message = !plan.capacity_wait.empty()
+                      ? "Drain job running; waiting for room on targets"
+                      : "Drain job running";
 }
 
 std::vector<bool> MasterService::ScanDrainSources(
