@@ -46,6 +46,13 @@ void collectConfigPaths(const json& node, const std::string& prefix,
     }
 }
 
+void disableBarex(Config& config) {
+    // A forced transport must also work with a non-object BareX section.
+    if (!config.get("transports/barex", json::object()).is_object())
+        config.set("transports/barex", json::object());
+    config.set("transports/barex/enable", false);
+}
+
 }  // namespace
 
 Status Config::load(const std::string& content) {
@@ -221,6 +228,7 @@ void ConfigHelper::forceTcp(Config& config) {
     config.set("transports/force_fabric", false);
     config.set("transports/tcp/enable", true);
     config.set("transports/rdma/enable", false);
+    disableBarex(config);
     config.set("transports/hp_tcp/enable", false);
     config.set("transports/fabric/enable", false);
 }
@@ -231,6 +239,7 @@ void ConfigHelper::forceFabric(Config& config, const std::string& provider) {
     config.set("transports/force_fabric", true);
     config.set("transports/tcp/enable", false);
     config.set("transports/rdma/enable", false);
+    disableBarex(config);
     config.set("transports/hp_tcp/enable", false);
     config.set("transports/shm/enable", false);
     config.set("transports/fabric/enable", true);
