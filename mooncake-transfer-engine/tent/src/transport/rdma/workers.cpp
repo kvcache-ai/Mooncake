@@ -1443,9 +1443,7 @@ void Workers::asyncPollCq() {
                     } else {
                         cancelSliceProbe(s);
                     }
-                    // This was the only one (checked below), so nobody else
-                    // changes the count.
-                    s->completions_owed.store(0, std::memory_order_release);
+                    s->completions_owed.fetch_sub(1, std::memory_order_acq_rel);
                 }
                 run_count = 0;
                 run_qp = -1;
