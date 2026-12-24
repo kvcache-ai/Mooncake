@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "master_metric_manager.h"
+#include "master_service_test_fixture.h"
 #include "object_test_helpers.h"
 #include "types.h"
 #include "weight_management.h"
@@ -96,6 +97,62 @@ void PutAndOffload(MasterService& service, const UUID& client_id,
                          .size = object_size};
     ASSERT_TRUE(service.NotifyOffloadSuccess(client_id, {task}, {metadata})
                     .has_value());
+}
+
+TEST_F(MasterServiceTest, OffloadAdmissionIsTenantScoped) {
+    auto config = MakeStrictTenantConfig({"t1", "t2"});
+    config.offload_config.enable_offload = true;
+    config.offload_config.offload_admission_threshold = 2;
+    MasterService service(config);
+    const auto client = PrepareSimpleSegment(service).client_id;
+    ASSERT_TRUE(service.MountLocalDiskSegment(client, true));
+    const TenantId first("t1"), second("t2");
+    PutCompletedObject(service, client, "same", first, {});
+    PutCompletedObject(service, client, "same", second, {});
+    auto queued = service.OffloadObjectHeartbeat(client, true);
+    ASSERT_TRUE(queued);
+    EXPECT_TRUE(queued->empty());
+    ASSERT_TRUE(service.GetReplicaList("same", first));
+    queued = service.OffloadObjectHeartbeat(client, true);
+    ASSERT_TRUE(queued);
+    ASSERT_EQ(queued->size(), 1u);
+    EXPECT_EQ(queued->front().tenant_id, first.value());
+    EXPECT_EQ(queued->front().key, "same");
+}
+
+TEST_F(MasterServiceSSDTest, ManagedWeightsBypassOffloadAdmission) {
+    MasterServiceConfig config;
+    config.offload_config.enable_offload = true;
+    config.offload_config.offload_admission_threshold = 255;
+    MasterService service(config);
+    const UUID client = generate_uuid();
+    MountMemoryAndLocalDisk(service, client, "weights", 0x310000000);
+    const std::vector<WeightAffinityMappingEntry> layout{{"w", 400, "w"}};
+    const auto importing = service.BeginWeightImport({
+        .identity = {"default", "test", "model", "rev", 1},
+        .expected_payload_count = 1,
+        .expected_logical_bytes = 400,
+        .policy = WeightStoragePolicy{.preferred_residency =
+                                          WeightResidencyState::HOT},
+        .affinity_summary = {.affinity_count = 1,
+                             .affinity_digest =
+                                 ComputeWeightAffinityMappingSha256(layout)},
+    });
+    ASSERT_TRUE(importing);
+    ReplicateConfig weight;
+    weight.data_type = ObjectDataType::WEIGHT;
+    weight.with_hard_pin = true;
+    weight.group_ids =
+        std::vector<std::string>{importing->manifest.payload_group_id};
+    weight.residency_affinity_ids = std::vector<std::string>{"w"};
+    const auto tenant = TenantId::Default();
+    ASSERT_TRUE(service.PutStart(client, "w", tenant, 400, weight));
+    ASSERT_TRUE(service.PutEnd(client, "w", tenant, ReplicaType::MEMORY));
+    const auto queued = service.OffloadObjectHeartbeat(client, true);
+    ASSERT_TRUE(queued);
+    ASSERT_EQ(queued->size(), 1u);
+    EXPECT_EQ(queued->front().key, "w");
+    EXPECT_TRUE(queued->front().managed_weight);
 }
 
 TEST_F(MasterServiceSSDTest, IdleRequestPathsLeaveTaskFieldsUnallocated) {

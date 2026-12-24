@@ -1640,7 +1640,14 @@ class MasterService {
         -> tl::expected<void, ErrorCode>;
     void DiscardExpiredProcessingObjectLocked(MetadataAccessorRW& accessor);
     void FinishWritePublicationLocked(MetadataAccessorRW& accessor,
-                                      ReplicaType replica_type);
+                                      ReplicaType replica_type,
+                                      bool completed_memory);
+    void TryAdmitOffloadOnHit(const ObjectIdentity& object_id);
+    void ConsiderMemoryOffloadLocked(MetadataAccessorRW& accessor);
+    void EnqueueMemoryOffloadLocked(const ObjectIdentity& object_id,
+                                    ObjectMetadata& metadata,
+                                    route::ObjectState& state,
+                                    bool managed_weight);
     // The checks and setup PutStart and UpsertStart share before they take the
     // key: validates `config` for a write of `slice_length` bytes, records the
     // client's host, resolves the soft pin, the writer's host and the group,
@@ -2135,11 +2142,16 @@ class MasterService {
 
     // The work client reads leave for when they hold no lock on any key:
     // queueing a promotion for each read served only from LOCAL_DISK, and
-    // counting each object's access towards another memory replica once.
+    // counting each key once towards offload or another memory replica.
     class ReadFollowUps {
        public:
         void Promote(const TenantId& tenant_id, const std::string& key) {
             promotions_.push_back({tenant_id, key});
+        }
+        void AdmitOffload(const TenantId& tenant_id, const std::string& key) {
+            if (offload_keys_.insert(tenant_id.MakeScopedKey(key)).second) {
+                offloads_.push_back({tenant_id, key});
+            }
         }
         void RecordAccess(const TenantId& tenant_id, const std::string& key) {
             if (accessed_.insert(tenant_id.MakeScopedKey(key)).second) {
@@ -2151,6 +2163,8 @@ class MasterService {
 
        private:
         std::vector<ObjectIdentity> promotions_;
+        std::vector<ObjectIdentity> offloads_;
+        std::unordered_set<std::string> offload_keys_;
         std::vector<ObjectIdentity> accesses_;
         std::unordered_set<std::string> accessed_;
     };
@@ -2217,6 +2231,7 @@ class MasterService {
     // Promotion-on-hit: opt-in flag enabling LOCAL_DISK -> MEMORY promotion
     // when a Get observes a key with only LOCAL_DISK replicas.
     bool promotion_on_hit_{false};
+    uint8_t offload_admission_threshold_{1};
     uint32_t promotion_admission_threshold_{2};
     uint32_t promotion_queue_limit_{50000};
     uint32_t promotion_max_per_heartbeat_{1};

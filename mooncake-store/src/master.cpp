@@ -290,6 +290,11 @@ DEFINE_validator(nof_eviction_ratio, [](const char* flagname, double value) {
 DEFINE_bool(enable_ha, false,
             "Enable high availability using the configured HA backend");
 DEFINE_bool(enable_offload, false, "Enable offload availability");
+DEFINE_uint32(
+    offload_admission_threshold, 1,
+    "Minimum access count (writes + client reads, clamped to [1, 255]) "
+    "before an object is admitted to local SSD offload; 1 offloads on "
+    "first write/eviction, 2 requires a second hit");
 DEFINE_bool(offload_on_evict, false,
             "Defer LOCAL_DISK offload to eviction time instead of PutEnd");
 DEFINE_bool(offload_force_evict, false,
@@ -690,6 +695,9 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
                            FLAGS_enable_ha);
     default_config.GetBool("enable_offload", &master_config.enable_offload,
                            FLAGS_enable_offload);
+    default_config.GetUInt32("offload_admission_threshold",
+                             &master_config.offload_admission_threshold,
+                             FLAGS_offload_admission_threshold);
     default_config.GetBool("offload_on_evict", &master_config.offload_on_evict,
                            FLAGS_offload_on_evict);
     default_config.GetBool("offload_force_evict",
@@ -1090,6 +1098,15 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
         !conf_set) {
         master_config.enable_offload = FLAGS_enable_offload;
     }
+    if ((google::GetCommandLineFlagInfo("offload_admission_threshold", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.offload_admission_threshold =
+            FLAGS_offload_admission_threshold;
+    }
+    master_config.offload_admission_threshold =
+        mooncake::OffloadConfig::ClampAdmissionThreshold(
+            master_config.offload_admission_threshold);
     if ((google::GetCommandLineFlagInfo("offload_on_evict", &info) &&
          !info.is_default) ||
         !conf_set) {
@@ -1864,6 +1881,8 @@ int main(int argc, char* argv[]) {
         << ", enable_kv_events=" << master_config.enable_kv_events
         << ", kv_events_bind_endpoint=" << master_config.kv_events_bind_endpoint
         << ", kv_events_backend_id=" << master_config.kv_events_backend_id
+        << ", offload_admission_threshold="
+        << master_config.offload_admission_threshold
         << ", offload_on_evict=" << master_config.offload_on_evict
         << ", offload_force_evict=" << master_config.offload_force_evict
         << ", offloading_queue_limit=" << master_config.offloading_queue_limit

@@ -10,6 +10,7 @@
 //   replica that offload pinned, which no plan names while pinned, so its
 //   memory goes through the inner reclaimer too. Another offload would pin a
 //   replica nothing unpins: an object tracks one offload at a time.
+// - Objects below the admission threshold release memory without a copy.
 // - Otherwise one memory replica the plan names is pinned and queued for
 //   offload, and the rest are released now: the data survives through the
 //   pinned one, which a later run frees once the copy lands.
@@ -86,6 +87,8 @@ class OffloadingReclaimer final : public Reclaimer {
         // Async offload-on-evict: no cap, and force_evict only under
         // pressure.
         bool async = false;
+        // Drop unadmitted objects instead of queuing an SSD offload copy.
+        bool require_admission = false;
     };
 
     // `inner` and `queue` outlive the reclaimer.
