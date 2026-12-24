@@ -44,6 +44,9 @@ class FakePolicy final : public eviction::EvictionPolicy {
 
     tl::expected<eviction::Plan, SkipReason> Decide(
         const eviction::Candidate& candidate) const override {
+        if (!candidate.fallback && last.count(candidate.key()) > 0) {
+            return tl::make_unexpected(SkipReason::kDeferredLast);
+        }
         if (!candidate.fallback && soft_pinned.count(candidate.key()) > 0) {
             return tl::make_unexpected(defer_soft_pinned
                                            ? SkipReason::kDeferred
@@ -64,6 +67,7 @@ class FakePolicy final : public eviction::EvictionPolicy {
 
     bool defer_soft_pinned = false;
     std::set<std::string> soft_pinned;
+    std::set<std::string> last;
     // Whether it says it supports concurrent callbacks.
     bool parallel = false;
 };
@@ -575,6 +579,18 @@ TEST_F(EvictorTest, AGroupMemberIsDeferredOnce) {
         std::count(observer_.skipped.begin(), observer_.skipped.end(),
                    std::make_pair(std::string("g2"), SkipReason::kDeferred)),
         1);
+}
+
+TEST_F(EvictorTest, HighestDeferredPriorityAppliesToTheWholeEntry) {
+    Publish("a", "g1", seconds(10), "g");
+    Publish("a", "g2", seconds(10), "g");
+    Publish("a", "newer", seconds(3));
+    policy_.soft_pinned = {"g1", "newer"};
+    policy_.last = {"g2"};
+    policy_.defer_soft_pinned = true;
+
+    Run(ObjectGoal{.target_ratio = 1.0, .min_ratio = 0.25});
+    EXPECT_EQ(reclaimer_.applied, (std::vector<std::string>{"newer"}));
 }
 
 // The fallback asks whether the minimum is met only between entries, so a

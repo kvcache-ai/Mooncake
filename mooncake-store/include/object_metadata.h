@@ -46,7 +46,15 @@
 
 namespace mooncake {
 
+// Relative order within the memory eviction fallback, never a hard pin.
+enum class SoftPinPriority : uint8_t { kNormal, kHigh };
+
 struct ObjectMetadata {
+    struct CommittedSoftPin {
+        std::optional<std::chrono::system_clock::time_point> deadline;
+        SoftPinPriority priority{SoftPinPriority::kNormal};
+    };
+
     struct SoftPinEvaluation {
         bool active{false};
         int metric_delta{0};
@@ -187,11 +195,12 @@ struct ObjectMetadata {
     KVCacheKind kv_cache_kind{KVCacheKind::UNSPECIFIED};
     const uint8_t key_group;
     const bool hard_pinned{false};  // immutable, set at creation
-    bool memory_cache_total_accounted{false};
-    bool disk_cache_total_accounted{false};
-    // Occupies the existing 1-byte padding slot immediately before the 16-byte
-    // lease union so the tag and `inline_lease_` share one cache line with zero
-    // sizeof(ObjectMetadata) growth relative to a standalone shared_ptr<Lease>.
+    // Both accounting flags change under the exclusive key lock. Pack them
+    // together to leave room for the priority without growing the envelope.
+    bool memory_cache_total_accounted : 1 {false};
+    bool disk_cache_total_accounted : 1 {false};
+    // Written under the exclusive key lock. Ignored without an active pin.
+    SoftPinPriority soft_pin_priority{SoftPinPriority::kNormal};
     // Mutated only under the key's exclusive route lock via `SetGroupLease()`.
     bool has_group_lease_{false};
     // Authoritative lease: `inline_lease_` is active for ungrouped objects (and
@@ -565,6 +574,16 @@ struct ObjectMetadata {
         return soft_pin_timeout;
     }
 
+    // A replacement publication inherits both parts of an unexpired pin.
+    CommittedSoftPin ActiveSoftPin(
+        std::chrono::system_clock::time_point now) const {
+        const auto deadline = GetCommittedSoftPinTimeout();
+        if (!deadline || *deadline <= now) {
+            return {};
+        }
+        return {deadline, soft_pin_priority};
+    }
+
     void BeginSoftPinAction(
         const ResolvedSoftPinRequest& request,
         std::unordered_set<ReplicaID> eligible_replica_ids) {
@@ -599,7 +618,8 @@ struct ObjectMetadata {
     // not consume or replace a pending write's soft-pin action.
     SoftPinEvaluation ApplySoftPin(
         const ResolvedSoftPinRequest& request,
-        const std::chrono::system_clock::time_point& now) {
+        const std::chrono::system_clock::time_point& now,
+        SoftPinPriority priority = SoftPinPriority::kNormal) {
         SpinLocker locker(&lock);
         int metric_delta = 0;
         std::optional<std::chrono::system_clock::time_point> removed_deadline;
@@ -624,6 +644,7 @@ struct ObjectMetadata {
                     if (!soft_pin_timeout) {
                         ++metric_delta;
                     }
+                    soft_pin_priority = priority;
                     soft_pin_timeout = ComputeSoftPinDeadline(now, request.ttl);
                     deadline_to_index = soft_pin_timeout;
                     // Upserting the latest registration supersedes any

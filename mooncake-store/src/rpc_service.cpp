@@ -1261,12 +1261,20 @@ std::vector<tl::expected<void, ErrorCode>>
 WrappedMasterService::BatchUpdateSoftPin(const std::vector<std::string>& keys,
                                          uint64_t ttl_ms,
                                          const std::string& tenant_id) {
+    return BatchUpdateSoftPinWithPriority(keys, ttl_ms, tenant_id,
+                                          SoftPinPriority::kNormal);
+}
+
+std::vector<tl::expected<void, ErrorCode>>
+WrappedMasterService::BatchUpdateSoftPinWithPriority(
+    const std::vector<std::string>& keys, uint64_t ttl_ms,
+    const std::string& tenant_id, SoftPinPriority priority) {
     return WithRequestTenantBatch(
         master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
                                                : TenantId::kDefaultValue,
         keys.size(), [&](const TenantId& resolved_tenant_id) {
             return master_service_.BatchUpdateSoftPin(keys, resolved_tenant_id,
-                                                      ttl_ms);
+                                                      ttl_ms, priority);
         });
 }
 

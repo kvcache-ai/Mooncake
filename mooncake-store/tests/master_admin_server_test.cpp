@@ -1046,6 +1046,37 @@ TEST_F(MasterAdminServerWithServiceTest, StandaloneSoftPinHttp) {
         400);
 }
 
+TEST_F(MasterAdminServerWithServiceTest, SoftPinPriorityIsExplicit) {
+    const auto prefix = std::string(R"({"keys":[")") + kDefaultKey + R"("],)";
+    coro_http::coro_http_client client;
+    const auto pin =
+        client.post(BaseUrl() + "/api/v1/soft_pin",
+                    prefix + R"("ttl_ms":60000,"priority":"high"})",
+                    coro_http::req_content_type::json);
+    ASSERT_EQ(pin.status, 200);
+    EXPECT_NE(pin.resp_body.find(R"("error_code":0)"), std::string_view::npos);
+    EXPECT_TRUE(std::any_of(pin.resp_headers.begin(), pin.resp_headers.end(),
+                            [](const auto& header) {
+                                return header.name ==
+                                           "Mooncake-Soft-Pin-Priority" &&
+                                       header.value == "high";
+                            }));
+    for (const auto* invalid : {R"("ttl_ms":1,"priority":"highest"})",
+                                R"("ttl_ms":0,"priority":"high"})"}) {
+        EXPECT_EQ(
+            HttpPostJson("/api/v1/soft_pin", prefix + invalid).http_status,
+            400);
+    }
+    EXPECT_EQ(
+        HttpPostJson("/api/v1/soft_unpin", prefix + R"("priority":"high"})")
+            .http_status,
+        400);
+    EXPECT_EQ(HttpPostJson("/api/v1/soft_unpin", std::string(R"({"keys":[")") +
+                                                     kDefaultKey + R"("]})")
+                  .http_status,
+              200);
+}
+
 TEST_F(MasterAdminServerWithServiceTest,
        SoftPinRejectsTrailingContentWithoutChangingState) {
     const auto pin =

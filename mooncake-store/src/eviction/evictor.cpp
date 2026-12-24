@@ -172,6 +172,7 @@ class Evictor::Pass {
     using Entry = metadata::EvictionIndex::Entry;
 
     void RunEntry(const Entry& entry, bool nonblocking) {
+        defer_entry_to_end_ = false;
         deferred_.emplace_back();
         for (const std::string_view key : entry.keys) {
             if (Ended()) {
@@ -184,7 +185,12 @@ class Evictor::Pass {
             }
             Evict(std::move(hold), &entry);
         }
-        if (deferred_.back().empty()) {
+        // Keep deferred members of the same entry together at the highest
+        // priority any of them requested.
+        if (defer_entry_to_end_) {
+            deferred_last_.push_back(std::move(deferred_.back()));
+            deferred_.pop_back();
+        } else if (deferred_.back().empty()) {
             deferred_.pop_back();
         }
     }
@@ -196,11 +202,22 @@ class Evictor::Pass {
             deferred_.push_back(std::move(refs));
         }
         other.deferred_.clear();
+        for (auto& refs : other.deferred_last_) {
+            deferred_last_.push_back(std::move(refs));
+        }
+        other.deferred_last_.clear();
         queued_only_ += std::exchange(other.queued_only_, 0);
     }
 
+    using Deferred = std::vector<std::vector<route::ObjectRef>>;
+
     void RunFallback() {
-        for (const std::vector<route::ObjectRef>& refs : deferred_) {
+        RunFallback(deferred_);
+        RunFallback(deferred_last_);
+    }
+
+    void RunFallback(const Deferred& entries) {
+        for (const auto& refs : entries) {
             if (Ended() || Met(/*fallback=*/true)) {
                 break;
             }
@@ -316,8 +333,10 @@ class Evictor::Pass {
                 return plan;
             }
             reason = plan.error();
-            if (reason == SkipReason::kDeferred && !fallback) {
+            if (!fallback && (reason == SkipReason::kDeferred ||
+                              reason == SkipReason::kDeferredLast)) {
                 deferred_.back().push_back(hold.ref());
+                defer_entry_to_end_ |= reason == SkipReason::kDeferredLast;
             }
         }
         Skip(hold, reason);
@@ -350,7 +369,9 @@ class Evictor::Pass {
     Report& report_;
     const Clock::time_point now_;
     // In the order the walk met them, one list for each entry that had any.
-    std::vector<std::vector<route::ObjectRef>> deferred_;
+    Deferred deferred_;
+    Deferred deferred_last_;
+    bool defer_entry_to_end_ = false;
 };
 
 Evictor::Evictor(metadata::NamespaceTable& namespaces,
