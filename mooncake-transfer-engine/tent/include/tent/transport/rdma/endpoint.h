@@ -273,9 +273,11 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
     // returns, so whatever the poller must find in place (the posted
     // device, the set entry) has to be written first. Slices the hardware
     // rejects come back with `failed` set; the caller undoes what it did for
-    // them.
+    // them. `before_post`, when given, runs once after the last `on_post`
+    // and before ibv_post_send, for what the caller gathered across them.
     int submitSlices(std::vector<RdmaSlice*>& slice_list, int qp_index,
-                     const std::function<void(RdmaSlice*)>& on_post = {});
+                     const std::function<void(RdmaSlice*)>& on_post = {},
+                     const std::function<void()>& before_post = {});
 
     int submitRecvImmDataRequest(int qp_index, uint64_t id);
 
