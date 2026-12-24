@@ -521,6 +521,19 @@ TEST_F(ShmAllocationTest, PeerWriteLandsAtRegisteredOffset) {
     EXPECT_EQ(bytes_[0], 0x00);
 }
 
+TEST_F(ShmAllocationTest, AcceptsSharedMemoryCreatedOutsideTheTransport) {
+    ScopedShmFile external(page_size_);
+    std::vector<char> mapping(page_size_);
+    BufferDesc desc;
+    desc.addr = reinterpret_cast<uint64_t>(mapping.data());
+    desc.length = mapping.size();
+    MemoryOptions options;
+    options.shm_path = external.name();
+    ASSERT_TRUE(transport_.addMemoryBuffer(desc, options).ok());
+    EXPECT_EQ(desc.shm_path, external.name());
+    EXPECT_EQ(desc.transports, std::vector<TransportType>{SHM});
+}
+
 TEST_F(ShmAllocationTest, MixedBatchRejectsOnlyTheInvalidBuffer) {
     MemoryOptions split_options;
     split_options.location = "cpu:0";
@@ -532,8 +545,13 @@ TEST_F(ShmAllocationTest, MixedBatchRejectsOnlyTheInvalidBuffer) {
     inside_split.addr = reinterpret_cast<uint64_t>(split) + page_size_;
     inside_split.length = page_size_;
     inside_split.location = "cpu:0";
+    std::vector<char> heap(page_size_);
+    BufferDesc heap_buffer;
+    heap_buffer.addr = reinterpret_cast<uint64_t>(heap.data());
+    heap_buffer.length = heap.size();
+    heap_buffer.location = "cpu:0";
     const std::vector<BufferDesc> batch{makeDesc(0, 2 * page_size_),
-                                        inside_split};
+                                        inside_split, heap_buffer};
     Transport& transport = transport_;
 
     auto unspecified_batch = batch;
@@ -541,14 +559,23 @@ TEST_F(ShmAllocationTest, MixedBatchRejectsOnlyTheInvalidBuffer) {
         transport.addMemoryBuffer(unspecified_batch, split_options).ok());
     EXPECT_EQ(unspecified_batch[0].shm_path, options_.shm_path);
     EXPECT_EQ(unspecified_batch[0].transports, std::vector<TransportType>{SHM});
-    EXPECT_TRUE(unspecified_batch[1].shm_path.empty());
-    EXPECT_TRUE(unspecified_batch[1].transports.empty());
+    for (size_t rejected : {1, 2}) {
+        SCOPED_TRACE(rejected);
+        EXPECT_TRUE(unspecified_batch[rejected].shm_path.empty());
+        EXPECT_TRUE(unspecified_batch[rejected].transports.empty());
+    }
+
+    std::vector<BufferDesc> rejected_batch{inside_split, heap_buffer};
+    EXPECT_TRUE(transport.addMemoryBuffer(rejected_batch, split_options)
+                    .IsInvalidArgument());
 
     auto shm_options = split_options;
     shm_options.type = SHM;
-    auto shm_batch = batch;
-    EXPECT_TRUE(
-        transport.addMemoryBuffer(shm_batch, shm_options).IsInvalidArgument());
+    for (const auto& invalid : {inside_split, heap_buffer}) {
+        std::vector<BufferDesc> shm_batch{batch[0], invalid};
+        EXPECT_TRUE(transport.addMemoryBuffer(shm_batch, shm_options)
+                        .IsInvalidArgument());
+    }
 
     ASSERT_TRUE(transport_.freeLocalMemory(split, 2 * page_size_).ok());
 }

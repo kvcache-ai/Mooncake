@@ -181,15 +181,41 @@ Status ShmTransport::findAllocationPath(const BufferDesc &desc,
     return Status::OK();
 }
 
+bool ShmTransport::isAllocationPath(const std::string &path) {
+    std::lock_guard<std::mutex> lock(shm_path_mutex_);
+    return std::any_of(
+        shm_path_map_.begin(), shm_path_map_.end(),
+        [&](const auto &entry) { return entry.second.path == path; });
+}
+
+Status ShmTransport::resolveShmPath(const BufferDesc &desc,
+                                    const MemoryOptions &options,
+                                    std::string &path) {
+    CHECK_STATUS(findAllocationPath(desc, path));
+    if (path.empty()) {
+        if (isAllocationPath(options.shm_path))
+            return Status::InvalidArgument(
+                "SHM registration uses the shm_path of an allocation that "
+                "does not contain the buffer" LOC_MARK);
+        path = options.shm_path;
+    }
+    if (!path.empty() && options.shm_offset != 0)
+        return Status::InvalidArgument(
+            "SHM transport does not support a non-zero shm_offset" LOC_MARK);
+    return Status::OK();
+}
+
+Status ShmTransport::validateMemoryBuffer(const BufferDesc &desc,
+                                          const MemoryOptions &options) {
+    std::string shm_path;
+    return resolveShmPath(desc, options, shm_path);
+}
+
 Status ShmTransport::addMemoryBuffer(BufferDesc &desc,
                                      const MemoryOptions &options) {
     std::string shm_path;
-    CHECK_STATUS(findAllocationPath(desc, shm_path));
-    if (shm_path.empty()) shm_path = options.shm_path;
+    CHECK_STATUS(resolveShmPath(desc, options, shm_path));
     if (shm_path.empty()) return Status::OK();
-    if (options.shm_offset != 0)
-        return Status::InvalidArgument(
-            "SHM transport does not support a non-zero shm_offset" LOC_MARK);
     desc.shm_path = shm_path;
     desc.transports.push_back(TransportType::SHM);
     LOG(INFO) << "Registered shared memory: " << (void *)desc.addr << "--"
@@ -200,14 +226,20 @@ Status ShmTransport::addMemoryBuffer(BufferDesc &desc,
 Status ShmTransport::addMemoryBuffer(std::vector<BufferDesc> &desc_list,
                                      const MemoryOptions &options) {
     const bool shm_required = options.type != UNSPEC;
+    bool any_accepted = false;
+    Status first_rejection = Status::OK();
     for (auto &desc : desc_list) {
         auto status = addMemoryBuffer(desc, options);
-        if (status.ok()) continue;
+        if (status.ok()) {
+            any_accepted = true;
+            continue;
+        }
         if (shm_required) return status;
+        if (first_rejection.ok()) first_rejection = status;
         LOG(WARNING) << "Registering " << (void *)desc.addr
                      << " without SHM: " << status.ToString();
     }
-    return Status::OK();
+    return any_accepted ? Status::OK() : first_rejection;
 }
 
 Status ShmTransport::removeMemoryBuffer(BufferDesc &desc) {

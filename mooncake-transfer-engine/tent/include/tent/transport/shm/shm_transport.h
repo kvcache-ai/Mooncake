@@ -62,6 +62,9 @@ class ShmTransport : public Transport {
     virtual Status getTransferStatus(SubBatchRef batch, int task_id,
                                      TransferStatus &status);
 
+    virtual Status validateMemoryBuffer(const BufferDesc &desc,
+                                        const MemoryOptions &options);
+
     virtual Status addMemoryBuffer(BufferDesc &desc,
                                    const MemoryOptions &options);
 
@@ -87,6 +90,11 @@ class ShmTransport : public Transport {
     void *createSharedMemory(const std::string &path, size_t size);
 
     Status findAllocationPath(const BufferDesc &desc, std::string &path);
+
+    bool isAllocationPath(const std::string &path);
+
+    Status resolveShmPath(const BufferDesc &desc, const MemoryOptions &options,
+                          std::string &path);
 
     Status relocateSharedMemoryAddress(uint64_t &dest_addr, uint64_t length,
                                        uint64_t target_id);

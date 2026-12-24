@@ -1039,6 +1039,39 @@ TEST(LocalMemoryLifecycle, ShmRejectionFallsBackOnlyForTheRejectedBuffer) {
     EXPECT_TRUE(engine.freeLocalMemory(split).ok());
 }
 
+TEST(LocalMemoryLifecycle, ShmRejectionFailsWithoutAnotherTransport) {
+    auto config = makeConfig();
+    config->set("transports/shm/enable", true);
+    TransferEngineImpl engine(config);
+    ASSERT_TRUE(engine.available());
+
+    constexpr size_t kSize = 8192;
+    void* whole = nullptr;
+    void* split = nullptr;
+    ASSERT_TRUE(engine.allocateLocalMemory(&whole, kSize).ok());
+    ASSERT_TRUE(engine.allocateLocalMemory(&split, kSize).ok());
+    void* inside_split = static_cast<char*>(split) + kSize / 2;
+    MemoryOptions options;
+
+    EXPECT_TRUE(engine.registerLocalMemory({inside_split}, {kSize / 2}, options)
+                    .IsInvalidArgument());
+    EXPECT_TRUE(engine
+                    .registerLocalMemory({whole, inside_split},
+                                         {kSize, kSize / 2}, options)
+                    .IsInvalidArgument());
+    EXPECT_TRUE(TransferEngineImplTestPeer::localBuffers(engine).empty());
+
+    std::vector<char> heap(kSize);
+    EXPECT_TRUE(
+        engine
+            .registerLocalMemory({whole, heap.data()}, {kSize, kSize}, options)
+            .ok());
+    EXPECT_TRUE(engine.unregisterLocalMemory(whole, kSize).ok());
+    EXPECT_TRUE(engine.unregisterLocalMemory(heap.data(), kSize).ok());
+    EXPECT_TRUE(engine.freeLocalMemory(whole).ok());
+    EXPECT_TRUE(engine.freeLocalMemory(split).ok());
+}
+
 }  // namespace
 }  // namespace tent
 }  // namespace mooncake
