@@ -44,6 +44,8 @@ class P2PKvcsPeer {
         const std::vector<std::string>& keys);
     [[nodiscard]] std::vector<tl::expected<ReadBuffer, ErrorCode>> Read(
         const std::vector<std::string>& keys);
+    void RecordReadCopy(std::chrono::steady_clock::duration lock_wait,
+                        std::chrono::steady_clock::duration copy_time);
     [[nodiscard]] std::string Metrics() const;
 
    private:

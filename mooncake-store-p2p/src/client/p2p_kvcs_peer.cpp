@@ -25,6 +25,7 @@
 #include "client/data_manager.h"
 #include "client/data_manager/event_center.h"
 #include "client/p2p_kvcs_driver.h"
+#include "util/metric_util.h"
 
 namespace mooncake {
 namespace {
@@ -199,15 +200,27 @@ struct ColdMetrics {
     ReadMetrics data_read, lookup;
     Counter read_timeouts{0}, read_joined{0};
     Counter read_queue_rejected{0}, read_buffer_rejected{0},
-        read_key_limit_rejected{0};
+        read_key_limit_rejected{0}, read_active_timeout_rejected{0};
     Counter degraded{0}, circuit_opened{0};
     IoMetrics get, put, query;
+    static inline const std::vector<double> kCopyBucketsNs{
+        100,     250,      500,      1000,     2500,     5000,    10000,
+        25000,   50000,    100000,   250000,   500000,   1000000, 2500000,
+        5000000, 10000000, 25000000, 50000000, 100000000};
+    ylt::metric::histogram_t read_copy_lock_wait{
+        "p2p_kvcs_cold_read_copy_lock_wait_ns",
+        "Time waiting for the cold read copy lock in nanoseconds",
+        kCopyBucketsNs};
+    ylt::metric::histogram_t read_copy_memcpy{
+        "p2p_kvcs_cold_read_copy_memcpy_ns",
+        "Time copying a cold object into its Host destination in nanoseconds",
+        kCopyBucketsNs};
 
     void Drop(DropReason reason, size_t count = 1) {
         drops[static_cast<size_t>(reason)] += count;
     }
 
-    std::string Text() const {
+    std::string Text() {
         std::ostringstream out;
         const auto emit = [&](std::string_view name, uint64_t value) {
             out << "p2p_kvcs_cold_" << name << ' ' << value << '\n';
@@ -247,8 +260,13 @@ struct ColdMetrics {
         const auto queue_rejected = read_queue_rejected.load();
         const auto buffer_rejected = read_buffer_rejected.load();
         const auto key_limit_rejected = read_key_limit_rejected.load();
-        emit("read_rejected_total",
-             queue_rejected + buffer_rejected + key_limit_rejected);
+        const auto active_timeout_rejected =
+            read_active_timeout_rejected.load();
+        emit("read_rejected_total", queue_rejected + buffer_rejected +
+                                        key_limit_rejected +
+                                        active_timeout_rejected);
+        emit("read_rejected_by_reason_total{reason=\"active_read_timeout\"}",
+             active_timeout_rejected);
         emit("read_rejected_by_reason_total{reason=\"queue_full\"}",
              queue_rejected);
         emit("read_rejected_by_reason_total{reason=\"buffer_full\"}",
@@ -269,7 +287,10 @@ struct ColdMetrics {
         io("get", get);
         io("put", put);
         io("query", query);
-        return out.str();
+        auto text = out.str();
+        read_copy_lock_wait.serialize(text);
+        read_copy_memcpy.serialize(text);
+        return text;
     }
 };
 
@@ -408,6 +429,10 @@ class ColdRuntime {
     ErrorCode EnqueueRead(std::shared_ptr<ReadJob>& job) {
         std::lock_guard lock(mutex_);
         if (closed_) return ErrorCode::SHUTTING_DOWN;
+        if (active_read_ && ColdClock::now() >= active_read_->deadline) {
+            ++metrics_->read_active_timeout_rejected;
+            return kUnavailable;
+        }
         if (!open_ && job->joinable) {
             const auto matches = [&](const std::shared_ptr<ReadJob>& pending) {
                 return pending && pending->epoch == epoch_ &&
@@ -1404,6 +1429,16 @@ std::vector<tl::expected<P2PKvcsPeer::ReadBuffer, ErrorCode>> P2PKvcsPeer::Read(
     return impl_->Read<ReadBuffer>(
         keys, ReadPurpose::kGet,
         [](const ColdItem& item) { return item.bytes; });
+}
+
+void P2PKvcsPeer::RecordReadCopy(ColdClock::duration lock_wait,
+                                 ColdClock::duration copy_time) {
+    using std::chrono::duration_cast;
+    using std::chrono::nanoseconds;
+    impl_->metrics_->read_copy_lock_wait.observe(
+        duration_cast<nanoseconds>(lock_wait).count());
+    impl_->metrics_->read_copy_memcpy.observe(
+        duration_cast<nanoseconds>(copy_time).count());
 }
 
 std::string P2PKvcsPeer::Metrics() const { return impl_->metrics_->Text(); }

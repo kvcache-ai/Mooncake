@@ -801,6 +801,12 @@ TEST_F(P2PRealClientTest, ColdBatchPreservesOrdinaryErrorsAndReadDestinations) {
         (std::vector<int>{miss}));
     ExpectSentinel(*first);
     EXPECT_EQ(unknown, std::string(64, 'z'));
+
+    const auto metrics = service->kvcs_peer_->Metrics();
+    EXPECT_NE(metrics.find("p2p_kvcs_cold_read_copy_lock_wait_ns_count 3\n"),
+              std::string::npos);
+    EXPECT_NE(metrics.find("p2p_kvcs_cold_read_copy_memcpy_ns_count 3\n"),
+              std::string::npos);
 }
 
 TEST_F(P2PRealClientTest, ColdWriteTimesOutWhileSdkStillOwnsTheBuffer) {
@@ -1070,18 +1076,24 @@ TEST_F(P2PRealClientTest, QueuedColdReadTimeoutsDoNotTripCircuit) {
     const auto dispatched = storage->ReadCounts();
     const auto lookup = [&] { return peer.CheckExists({key}); };
     auto queued1 = std::async(std::launch::async, lookup);
-    EXPECT_EQ(queued1.wait_for(2s), std::future_status::ready);
-    auto queued2 = std::async(std::launch::async, lookup);
-    EXPECT_EQ(queued2.wait_for(2s), std::future_status::ready);
+    EXPECT_TRUE(
+        WaitForColdCondition([&] { return metric_is("read_queue", 1); }));
     EXPECT_EQ(active.wait_for(2s), std::future_status::ready);
+    EXPECT_EQ(queued1.wait_for(2s), std::future_status::ready);
+
+    EXPECT_EQ(lookup().at(0),
+              tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE));
+    EXPECT_TRUE(metric_is(
+        "read_rejected_by_reason_total{reason=\"active_read_timeout\"}", 1));
     EXPECT_EQ(storage->ReadCounts(), dispatched);
-    EXPECT_TRUE(metric_is("read_timeouts_total", 3));
+    EXPECT_TRUE(metric_is("read_inflight", 1));
+    EXPECT_TRUE(metric_is("read_queue", 0));
+    EXPECT_TRUE(metric_is("read_timeouts_total", 2));
     EXPECT_TRUE(metric_is("circuit_opened_total", 0));
     storage->ReleaseGet();
     const auto failure = tl::make_unexpected(ErrorCode::RPC_FAIL);
     EXPECT_EQ(active.get().at(0), failure);
     EXPECT_EQ(queued1.get().at(0), failure);
-    EXPECT_EQ(queued2.get().at(0), failure);
     ASSERT_TRUE(
         WaitForColdCondition([&] { return metric_is("read_inflight", 0); }));
     const auto recovered = lookup();

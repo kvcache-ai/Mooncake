@@ -341,13 +341,14 @@ own their buffers and do not write into a caller destination. Only a complete,
 in-budget result is copied back by the caller. Up to eight callers with the
 same cold operation and ordered list of valid keys can share a queued or active
 job and its remaining deadline. The Peer does not retain completed results for
-later requests. Queue-only read timeouts do not count against the circuit. If a
-recovery read has started driver I/O and exceeds its deadline, a new recovery
-attempt can run after cooldown even if that read is still draining. Its late
-completion cannot change the circuit. The Peer bounds owned read and write payloads
-separately at 128 MiB each, including late operations and read results held by
-callers. The write
-worker groups up to 32 logical objects or
+later requests. New cold reads are rejected while the active read is past its
+deadline but has not finished. Queue-only read timeouts and these rejections
+do not count against the circuit. If a recovery read has started driver I/O
+and exceeds its deadline, a new recovery attempt can run after cooldown even
+if that read is still draining. Its late completion cannot change the circuit.
+The Peer bounds owned read and write payloads separately at 128 MiB each,
+including late operations and read results held by callers. The write worker
+groups up to 32 logical objects or
 64 MiB per batch. A write batch is reported as timed out after 30 seconds even
 if the SDK has not returned. New cold writes are dropped until that batch drains;
 its buffers remain owned by the worker, and ordinary writes still proceed.
@@ -367,8 +368,12 @@ Use the Real Peer's `/metrics` endpoint to track cold write coverage and drop
 reasons, queue depth, and outstanding bytes. Read outcome counters distinguish
 data GET from metadata lookup. `p2p_kvcs_cold_read_joined_total` counts callers
 that share a queued or active cold job; timeouts are counted once per job.
-`p2p_kvcs_cold_read_rejected_by_reason_total` distinguishes full queues and
-oversized key lists (one count per job) from a full staging buffer (one count
-per rejected allocation). I/O counters report physical items, completed payload
-bytes, errors, and elapsed time at the driver boundary, not the number or
-latency of individual native SDK batches.
+`p2p_kvcs_cold_read_rejected_by_reason_total` distinguishes full queues,
+oversized key lists, and an expired active read (`active_read_timeout`), all
+counted once per rejected job, from a full staging buffer, counted once per
+rejected allocation. `p2p_kvcs_cold_read_copy_lock_wait_ns` and
+`p2p_kvcs_cold_read_copy_memcpy_ns` are histograms for successful cold object
+copies: wait time to acquire the final Host buffer lock and time spent copying
+all slices, respectively. Neither includes SDK I/O or Host range validation.
+I/O counters report physical items, completed payload bytes, errors, and
+elapsed time at the driver boundary, not individual native SDK batch latencies.

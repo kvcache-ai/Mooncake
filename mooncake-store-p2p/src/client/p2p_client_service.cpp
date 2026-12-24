@@ -2737,15 +2737,22 @@ std::vector<tl::expected<ResultT, ErrorCode>> P2PClientService::BatchGetImpl(
                                 << keys[i] << ", error=" << slices.error();
                             continue;
                         }
+                        using Clock = std::chrono::steady_clock;
+                        const auto wait_start = Clock::now();
+                        Clock::duration lock_wait, copy_time;
                         {
                             std::lock_guard lock(host_buffers_mutex_);
+                            lock_wait = Clock::now() - wait_start;
                             if (!IsHostMemoryLocked(*slices)) continue;
                             const auto* src = bytes.data();
+                            const auto copy_start = Clock::now();
                             for (const auto& slice : *slices) {
                                 std::memcpy(slice.ptr, src, slice.size);
                                 src += slice.size;
                             }
+                            copy_time = Clock::now() - copy_start;
                         }
+                        kvcs_peer_->RecordReadCopy(lock_wait, copy_time);
                         handles[i] = std::move(handle);
                         results[i] = extract(*handles[i]);
                     }
