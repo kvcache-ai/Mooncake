@@ -110,9 +110,7 @@ class AllocatedBuffer {
     // A buffer carved from an allocator advertises the allocator's transport
     // protocol.
     AllocatedBuffer(std::shared_ptr<BufferAllocatorBase> allocator,
-                    void* buffer_ptr, std::size_t size,
-                    std::optional<offset_allocator::OffsetAllocationHandle>&&
-                        offset_handle = std::nullopt);
+                    void* buffer_ptr, std::size_t size);
 
     AllocatedBuffer(std::shared_ptr<BufferAllocatorBase> allocator,
                     const Descriptor& descriptor);
@@ -121,8 +119,8 @@ class AllocatedBuffer {
 
     AllocatedBuffer(const AllocatedBuffer&) = delete;
     AllocatedBuffer& operator=(const AllocatedBuffer&) = delete;
-    AllocatedBuffer(AllocatedBuffer&&) noexcept;
-    AllocatedBuffer& operator=(AllocatedBuffer&&) noexcept;
+    AllocatedBuffer(AllocatedBuffer&&) = delete;
+    AllocatedBuffer& operator=(AllocatedBuffer&&) = delete;
 
     [[nodiscard]] void* data() const noexcept { return buffer_ptr_; }
 
@@ -182,6 +180,12 @@ class AllocatedBuffer {
     void* get_vaddr_from_cxl();
 
    private:
+    // Restricted to OffsetBufferAllocator so callers cannot forge raw offset
+    // allocation slots.
+    AllocatedBuffer(std::shared_ptr<BufferAllocatorBase> allocator,
+                    void* buffer_ptr, std::size_t size,
+                    offset_allocator::OffsetAllocation offset_allocation);
+
     // Override protocol state for buffers whose descriptor does not simply
     // inherit the owning allocator's mounted protocol: CXL buffers (carrying
     // their client segment name and CXL-offset address) and restored
@@ -216,9 +220,11 @@ class AllocatedBuffer {
     // Null when the buffer inherits its allocator's mounted protocol;
     // allocated only for CXL bindings or mismatched restored descriptors.
     std::unique_ptr<ProtocolState> protocol_;
-    // RAII handle for buffer allocated by offset allocator
-    std::optional<offset_allocator::OffsetAllocationHandle> offset_handle_{
-        std::nullopt};
+    // Allocation slot for buffers carved from OffsetBufferAllocator; default
+    // NO_SPACE sentinel for CacheLib, dummy, and descriptor-restored buffers.
+    // Released by OffsetBufferAllocator::deallocate() while ~AllocatedBuffer()
+    // holds a locked reference to the owning allocator.
+    offset_allocator::OffsetAllocation offset_allocation_{};
 
     friend class Replica;
     friend struct test::AllocatedBufferTestPeer;
@@ -286,6 +292,14 @@ class BufferAllocatorBase {
     void DetachUsageTracker() noexcept;
 
    protected:
+    friend class AllocatedBuffer;
+
+    // Fast path called only by ~AllocatedBuffer() while it already holds a
+    // locked reference to this allocator, avoiding a second weak_ptr::lock().
+    virtual void deallocateOwned(AllocatedBuffer* handle) {
+        deallocate(handle);
+    }
+
     [[nodiscard]] size_t GetUsageBytes() const noexcept {
         return static_cast<size_t>(
             usage_state_.load(std::memory_order_relaxed) &
@@ -468,12 +482,19 @@ class OffsetBufferAllocator
     size_t getLargestFreeRegion() const override;
 
     // Public method to get offset_allocator
+    // Returns the underlying OffsetAllocator for inspection and recovery.
+    // Buffers allocated through OffsetBufferAllocator release their slots via
+    // OffsetBufferAllocator::deallocate(); callers should not retain this
+    // handle past OffsetBufferAllocator teardown while expecting surviving
+    // AllocatedBuffers to reclaim slots.
     std::shared_ptr<offset_allocator::OffsetAllocator> getOffsetAllocator()
         const {
         return offset_allocator_;
     }
 
    private:
+    void deallocateOwned(AllocatedBuffer* handle) override;
+
     // metadata
     const std::string segment_name_;
     const size_t base_;

@@ -169,19 +169,22 @@ AllocatedBuffer::~AllocatedBuffer() {
     // (capacity/allocated) no longer need to be maintained.
     auto alloc = allocator_.lock();
     if (alloc) {
-        alloc->deallocate(this);
+        alloc->deallocateOwned(this);
         VLOG(1) << "buf_handle_deallocated size=" << size_;
     }
 }
 
+AllocatedBuffer::AllocatedBuffer(std::shared_ptr<BufferAllocatorBase> allocator,
+                                 void* buffer_ptr, std::size_t size)
+    : allocator_(std::move(allocator)), buffer_ptr_(buffer_ptr), size_(size) {}
+
 AllocatedBuffer::AllocatedBuffer(
     std::shared_ptr<BufferAllocatorBase> allocator, void* buffer_ptr,
-    std::size_t size,
-    std::optional<offset_allocator::OffsetAllocationHandle>&& offset_handle)
+    std::size_t size, offset_allocator::OffsetAllocation offset_allocation)
     : allocator_(std::move(allocator)),
       buffer_ptr_(buffer_ptr),
       size_(size),
-      offset_handle_(std::move(offset_handle)) {}
+      offset_allocation_(offset_allocation) {}
 
 AllocatedBuffer::AllocatedBuffer(std::shared_ptr<BufferAllocatorBase> allocator,
                                  const AllocatedBuffer::Descriptor& descriptor)
@@ -550,22 +553,22 @@ std::unique_ptr<AllocatedBuffer> OffsetBufferAllocator::allocate(size_t size) {
 
     std::unique_ptr<AllocatedBuffer> allocated_buffer = nullptr;
     try {
-        // Allocate memory using OffsetAllocator
-        auto allocation_handle = offset_allocator_->allocate(size);
-        if (!allocation_handle) {
+        auto raw = offset_allocator_->allocateRaw(size);
+        if (!raw) {
             VLOG(1) << "allocation_failed size=" << size
                     << " segment=" << segment_name_
                     << " current_size=" << GetUsageBytes();
             return nullptr;
         }
 
-        // Create AllocatedBuffer with the allocated memory
-        void* buffer_ptr = allocation_handle->ptr();
-
-        // Create a custom AllocatedBuffer that manages the
-        // OffsetAllocationHandle
-        allocated_buffer = std::make_unique<AllocatedBuffer>(
-            shared_from_this(), buffer_ptr, size, std::move(allocation_handle));
+        void* buffer_ptr = reinterpret_cast<void*>(raw->real_base);
+        try {
+            allocated_buffer.reset(new AllocatedBuffer(
+                shared_from_this(), buffer_ptr, size, raw->allocation));
+        } catch (...) {
+            offset_allocator_->freeAllocation(raw->allocation, size);
+            throw;
+        }
         VLOG(1) << "allocation_succeeded size=" << size
                 << " segment=" << segment_name_ << " address=" << buffer_ptr;
     } catch (const std::exception& e) {
@@ -581,11 +584,30 @@ std::unique_ptr<AllocatedBuffer> OffsetBufferAllocator::allocate(size_t size) {
 }
 
 void OffsetBufferAllocator::deallocate(AllocatedBuffer* handle) {
+    if (!handle || handle->offset_allocation_.isNoSpace()) {
+        return;
+    }
+    auto owner = handle->allocator_.lock();
+    if (owner.get() != this) {
+        LOG(ERROR) << "deallocation_owner_mismatch segment=" << segment_name_
+                   << " address=" << handle->data()
+                   << " size=" << handle->size();
+        return;
+    }
+    deallocateOwned(handle);
+}
+
+void OffsetBufferAllocator::deallocateOwned(AllocatedBuffer* handle) {
     try {
-        // The OffsetAllocator handles deallocation automatically through RAII
-        // when the OffsetAllocationHandle goes out of scope
-        size_t freed_size = handle->size();
-        handle->offset_handle_.reset();
+        if (!handle || handle->offset_allocation_.isNoSpace()) {
+            return;
+        }
+        const size_t freed_size = handle->size();
+        if (offset_allocator_) {
+            offset_allocator_->freeAllocation(handle->offset_allocation_,
+                                              freed_size);
+        }
+        handle->offset_allocation_ = {};
         RecordDeallocation(freed_size);
         VLOG(1) << "deallocation_succeeded address=" << handle->data()
                 << " size=" << freed_size << " segment=" << segment_name_;

@@ -805,11 +805,132 @@ TEST(BufferProtocolTest, MountedProtocolsAvoidPerBufferProtocolAllocation) {
 }
 
 TEST(BufferProtocolTest, AllocatedBufferLayoutDropsDeadFields) {
+    static_assert(!std::is_copy_constructible_v<AllocatedBuffer> &&
+                  !std::is_move_constructible_v<AllocatedBuffer> &&
+                  !std::is_copy_assignable_v<AllocatedBuffer> &&
+                  !std::is_move_assignable_v<AllocatedBuffer>);
     // Expect weak_ptr (16) + SegmentLifetime (16) + ptr (8) + size (8) +
-    // unique_ptr (8) + optional<OffsetAllocationHandle> (48) = 104 B on LP64.
+    // unique_ptr (8) + OffsetAllocation (8) = 64 B on LP64.
     if constexpr (sizeof(void*) == 8) {
-        EXPECT_LE(sizeof(AllocatedBuffer), 104u);
+        EXPECT_LE(sizeof(AllocatedBuffer), 64u);
     }
+}
+
+TEST_F(BufferAllocatorTest, OffsetBufferDestroyedAfterAllocatorTeardownIsSafe) {
+    constexpr size_t kCapacity = 16 * 1024 * 1024;
+    std::vector<std::unique_ptr<AllocatedBuffer>> surviving_buffers;
+    {
+        auto allocator = std::make_shared<OffsetBufferAllocator>(
+            "teardown-order-seg", 0x160000000ULL, kCapacity, "127.0.0.1:50051",
+            "tcp");
+        for (int i = 0; i < 16; ++i) {
+            auto buf = allocator->allocate(4096);
+            ASSERT_NE(buf, nullptr);
+            EXPECT_TRUE(buf->isAllocatorValid());
+            surviving_buffers.push_back(std::move(buf));
+        }
+        EXPECT_EQ(allocator->size(), 16u * 4096u);
+    }
+    // Allocator is now destroyed; surviving buffers observe an expired
+    // allocator and tear down cleanly without dereferencing freed state.
+    for (const auto& buf : surviving_buffers) {
+        EXPECT_FALSE(buf->isAllocatorValid());
+        EXPECT_EQ(buf->getAllocator(), nullptr);
+    }
+    surviving_buffers.clear();
+}
+
+TEST_F(BufferAllocatorTest, OffsetBufferReclaimsOnFreeAndCxlConversion) {
+    constexpr size_t kCapacity = 16 * 1024 * 1024;
+    auto allocator = std::make_shared<OffsetBufferAllocator>(
+        "reclaim-cxl-seg", DEFAULT_CXL_BASE, kCapacity, "cxl-endpoint", "cxl");
+    const auto internal = allocator->getOffsetAllocator();
+
+    auto b1 = allocator->allocate(4096);
+    auto b2 = allocator->allocate(8192);
+    ASSERT_NE(b1, nullptr);
+    ASSERT_NE(b2, nullptr);
+    EXPECT_EQ(internal->get_metrics().allocated_num_, 2u);
+    EXPECT_EQ(internal->get_metrics().allocated_size_, 4096u + 8192u);
+
+    // CXL conversion rewrites buffer_ptr_, which must not affect freeing via
+    // the bare OffsetAllocation slot.
+    b1->change_to_cxl("client-cxl-seg");
+    b1.reset();
+    EXPECT_EQ(internal->get_metrics().allocated_num_, 1u);
+    EXPECT_EQ(internal->get_metrics().allocated_size_, 8192u);
+
+    b2.reset();
+    EXPECT_EQ(internal->get_metrics().allocated_num_, 0u);
+    EXPECT_EQ(internal->get_metrics().allocated_size_, 0u);
+    EXPECT_EQ(allocator->size(), 0u);
+    EXPECT_EQ(allocator->getLargestFreeRegion(), kCapacity);
+}
+
+TEST_F(BufferAllocatorTest,
+       OffsetDeallocateIgnoresDescriptorBufferAndForeignOwner) {
+    constexpr size_t kCapacity = 16 * 1024 * 1024;
+    auto alloc_a = std::make_shared<OffsetBufferAllocator>(
+        "owner-a", 0x170000000ULL, kCapacity, "127.0.0.1:50051", "tcp");
+    auto alloc_b = std::make_shared<OffsetBufferAllocator>(
+        "owner-b", 0x180000000ULL, kCapacity, "127.0.0.1:50052", "tcp");
+
+    auto live_a = alloc_a->allocate(4096);
+    auto live_b = alloc_b->allocate(8192);
+    ASSERT_NE(live_a, nullptr);
+    ASSERT_NE(live_b, nullptr);
+
+    // Descriptor-restored buffer holds sentinel NO_SPACE and must not subtract
+    // from live usage when destroyed or passed to deallocate().
+    {
+        AllocatedBuffer::Descriptor desc = live_a->get_descriptor();
+        AllocatedBuffer restored(alloc_a, desc);
+        alloc_a->deallocate(&restored);
+    }
+    EXPECT_EQ(alloc_a->size(), 4096u);
+    EXPECT_EQ(alloc_a->getOffsetAllocator()->get_metrics().allocated_num_, 1u);
+
+    // Passing alloc_a's buffer to alloc_b->deallocate() must be ignored.
+    alloc_b->deallocate(live_a.get());
+    EXPECT_EQ(alloc_a->size(), 4096u);
+    EXPECT_EQ(alloc_b->size(), 8192u);
+    EXPECT_EQ(alloc_a->getOffsetAllocator()->get_metrics().allocated_num_, 1u);
+    EXPECT_EQ(alloc_b->getOffsetAllocator()->get_metrics().allocated_num_, 1u);
+
+    // Explicit repeated deallocate() on the owning allocator followed by
+    // destruction must free once and leave sibling live allocations intact.
+    auto sibling_a = alloc_a->allocate(2048);
+    ASSERT_NE(sibling_a, nullptr);
+    alloc_a->deallocate(live_a.get());
+    alloc_a->deallocate(live_a.get());
+    live_a.reset();
+    EXPECT_EQ(alloc_a->size(), 2048u);
+    EXPECT_EQ(alloc_a->getOffsetAllocator()->get_metrics().allocated_num_, 1u);
+    EXPECT_EQ(alloc_a->getOffsetAllocator()->get_metrics().allocated_size_,
+              2048u);
+
+    // Normal release on remaining owners reclaims everything cleanly.
+    sibling_a.reset();
+    live_b.reset();
+    EXPECT_EQ(alloc_a->size(), 0u);
+    EXPECT_EQ(alloc_b->size(), 0u);
+    EXPECT_EQ(alloc_a->getOffsetAllocator()->get_metrics().allocated_num_, 0u);
+    EXPECT_EQ(alloc_b->getOffsetAllocator()->get_metrics().allocated_num_, 0u);
+}
+
+TEST_F(BufferAllocatorTest, OffsetAllocateRollsBackRawSlotOnConstructionThrow) {
+    constexpr size_t kCapacity = 16 * 1024 * 1024;
+    // Stack-allocated (not managed by shared_ptr) causes shared_from_this()
+    // inside OffsetBufferAllocator::allocate() to throw std::bad_weak_ptr
+    // after allocateRaw() succeeds, exercising the rollback path.
+    OffsetBufferAllocator unmanaged("unmanaged-seg", 0x190000000ULL, kCapacity,
+                                    "127.0.0.1:50051", "tcp");
+    EXPECT_EQ(unmanaged.allocate(4096), nullptr);
+    EXPECT_EQ(unmanaged.size(), 0u);
+    EXPECT_EQ(unmanaged.getOffsetAllocator()->get_metrics().allocated_num_, 0u);
+    EXPECT_EQ(unmanaged.getOffsetAllocator()->get_metrics().allocated_size_,
+              0u);
+    EXPECT_EQ(unmanaged.getLargestFreeRegion(), kCapacity);
 }
 
 TEST_F(BufferAllocatorTest, StorageUsageTrackerCrossThreadAccounting) {
