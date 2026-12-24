@@ -572,6 +572,18 @@ class TestConverter(unittest.TestCase):
         self.assertNotEqual(replay.owner["session-a"], first_node)
         self.assertEqual((len(hits), new_keys), (3, 0))
 
+    def test_empty_trace_is_rejected_before_computing_batch_ratio(self):
+        with tempfile.TemporaryDirectory() as td:
+            trace = Path(td) / "trace.jsonl"
+            out = Path(td) / "profiles"
+            for text in ("", " \n\t\n"):
+                with self.subTest(text=text):
+                    trace.write_text(text, encoding="utf-8")
+                    completed = self.run_converter(trace, out)
+                    self.assertEqual(completed.returncode, 2, completed.stderr)
+                    self.assertIn("trace produced no batches", completed.stderr)
+                    self.assertFalse((out / "tiny-trace.json").exists())
+
     def test_zero_nodes_is_rejected(self):
         with tempfile.TemporaryDirectory() as td:
             trace = self.write_trace(td)
