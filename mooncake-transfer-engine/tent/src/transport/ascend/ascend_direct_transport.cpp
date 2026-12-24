@@ -480,8 +480,7 @@ Status AscendDirectTransport::initEngines() {
         auto local_copy = std::make_unique<LocalCopyEngine>();
         auto copy_status = local_copy->initialize(
             engine->context(), device_id, local_engine_count,
-            options_.transfer_timeout_ms,
-            options_.native_stream_wait && IsAscendA5Soc());
+            options_.transfer_timeout_ms, options_.native_stream_wait);
         if (!copy_status.ok()) {
             engine->finalize();
             return copy_status;

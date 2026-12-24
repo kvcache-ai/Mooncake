@@ -64,7 +64,6 @@ bool g_context_bound = true;
 // it to exercise the HIXL host/device classification.
 aclrtMemLocationType g_pointer_location_type = ACL_MEM_LOCATION_TYPE_HOST;
 const void* g_device_pointer = nullptr;
-std::atomic<int> g_batch_calls{0};
 int g_stream_creates = 0;
 int g_stream_destroys = 0;
 std::atomic<int> g_memcpy_async_calls{0};
@@ -113,7 +112,6 @@ void ResetAcl() {
     g_context = ContextForDevice(0);
     g_pointer_location_type = ACL_MEM_LOCATION_TYPE_HOST;
     g_device_pointer = nullptr;
-    g_batch_calls = 0;
     g_stream_creates = 0;
     g_stream_destroys = 0;
     g_memcpy_async_calls = 0;
@@ -252,30 +250,6 @@ aclError aclrtMemcpyAsync(void* dst, size_t destMax, const void* src,
         g_copies[stream].push_back(copy);
     } else {
         copy();
-    }
-    return ACL_ERROR_NONE;
-}
-
-aclError aclrtMemcpyBatchAsync(void** dsts, size_t* limits, void** srcs,
-                               size_t* sizes, size_t count,
-                               aclrtMemcpyBatchAttr* attrs, size_t* indices,
-                               size_t n_attrs, size_t* failed,
-                               aclrtStream stream) {
-    ++g_batch_calls;
-    if (n_attrs != 1 || indices[0] != 0) return 1;
-    const bool h2d = attrs->srcLoc.type == ACL_MEM_LOCATION_TYPE_HOST;
-    if (attrs->dstLoc.type !=
-        (h2d ? ACL_MEM_LOCATION_TYPE_DEVICE : ACL_MEM_LOCATION_TYPE_HOST))
-        return 1;
-    for (size_t i = 0; i < count; ++i) {
-        auto ret = aclrtMemcpyAsync(
-            dsts[i], limits[i], srcs[i], sizes[i],
-            h2d ? ACL_MEMCPY_HOST_TO_DEVICE : ACL_MEMCPY_DEVICE_TO_HOST,
-            stream);
-        if (ret != ACL_ERROR_NONE) {
-            *failed = i;
-            return ret;
-        }
     }
     return ACL_ERROR_NONE;
 }
@@ -1125,9 +1099,13 @@ TEST_F(AscendDirectTransportTest,
     WaitUntilTerminal(*transport_, batch_, 1);
 }
 
-TEST_F(AscendDirectTransportTest, BatchCopyEventsCoverBothDirections) {
+TEST_F(AscendDirectTransportTest, A5StreamWaitUsesAclCopiesInBothDirections) {
+    g_soc_name = "Ascend950";
     LocalCopyEngine engine;
-    ASSERT_TRUE(engine.initialize(ContextForDevice(0), 0, 1, 10000, true).ok());
+    ASSERT_TRUE(engine
+                    .initialize(ContextForDevice(0), 0, 1, 10000,
+                                /*native_stream_wait=*/true)
+                    .ok());
     uint8_t host[8]{}, device[8]{};
     g_device_pointer = device;
     g_defer_copies = true;
@@ -1161,7 +1139,6 @@ TEST_F(AscendDirectTransportTest, BatchCopyEventsCoverBothDirections) {
         engine.release(req);
         for (auto event : events) aclrtDestroyEvent(event);
     }
-    EXPECT_EQ(g_batch_calls.load(), 12);
 }
 
 TEST_F(AscendDirectTransportTest, RemoteWaitRequiresNativeRecord) {

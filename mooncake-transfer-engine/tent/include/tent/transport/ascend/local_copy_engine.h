@@ -57,7 +57,7 @@ class LocalCopyEngine {
     Status initialize(aclrtContext context, int32_t device_id,
                       size_t local_engine_count,
                       int32_t transfer_timeout_ms = 10000,
-                      bool use_batch_stream = false);
+                      bool native_stream_wait = false);
     void finalize();
     void setTaskRunner(TaskRunner runner, size_t worker_concurrency = 0);
 
@@ -110,7 +110,7 @@ class LocalCopyEngine {
     mutable std::mutex mutex_;
     aclrtContext context_{nullptr};
     int32_t device_id_{-1};
-    bool use_batch_stream_{false};
+    bool native_stream_wait_{false};
     std::vector<aclrtStream> streams_;
     std::unique_ptr<UbDmaCopyEngine> ubdma_engine_;
     bool ubdma_probed_{false};

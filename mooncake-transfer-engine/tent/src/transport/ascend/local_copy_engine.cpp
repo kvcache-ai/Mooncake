@@ -148,11 +148,11 @@ void LocalCopyEngine::recycleGroupLocked(std::unique_ptr<Group> group) {
 Status LocalCopyEngine::initialize(aclrtContext context, int32_t device_id,
                                    size_t local_engine_count,
                                    int32_t transfer_timeout_ms,
-                                   bool use_batch_stream) {
+                                   bool native_stream_wait) {
     std::lock_guard<std::mutex> lock(mutex_);
     context_ = context;
     device_id_ = device_id;
-    use_batch_stream_ = use_batch_stream;
+    native_stream_wait_ = native_stream_wait;
     transfer_timeout_ms_ =
         transfer_timeout_ms > 0 ? transfer_timeout_ms : 10000;
     groups_.reserve(kMaxFreeGroups);
@@ -337,14 +337,12 @@ Status LocalCopyEngine::submit(bool write, const std::vector<HixlOpDesc>& ops,
         hoisted_kind = memcpyKind(first_src, first_dst);
     }
 
-    // Raw HAL submissions track SQ progress themselves. Only the runtime
-    // batch path can order a native ACL event after these copies.
-    const bool dma_batch = uniform_kind &&
-                           (hoisted_kind == ACL_MEMCPY_HOST_TO_DEVICE ||
-                            hoisted_kind == ACL_MEMCPY_DEVICE_TO_HOST) &&
-                           device_id_ >= 0 &&
-                           ops.size() >= UbDmaCopyEngine::MinOpsForUbDma();
-    if (dma_batch && !use_batch_stream_) {
+    // Raw HAL UBDMA has no ACL completion event. Stream consumers use
+    // the same ACL copy streams on every SoC.
+    if (!native_stream_wait_ && uniform_kind &&
+        (hoisted_kind == ACL_MEMCPY_HOST_TO_DEVICE ||
+         hoisted_kind == ACL_MEMCPY_DEVICE_TO_HOST) &&
+        device_id_ >= 0 && ops.size() >= UbDmaCopyEngine::MinOpsForUbDma()) {
         if (!ubdma_probed_) {
             ubdma_probed_ = true;
             if (UbDmaCopyEngine::IsEnabledForCurrentSoc()) {
@@ -438,38 +436,8 @@ Status LocalCopyEngine::submit(bool write, const std::vector<HixlOpDesc>& ops,
     const size_t stream_count = group->stream_count;
     // Allocate slots before dispatch. Each worker writes only its own slot.
     completion_events.resize(stream_count);
-    auto issue_copies = [&](size_t stream_index, aclrtStream stream) {
-        if (dma_batch && use_batch_stream_) {
-            std::vector<void*> src, dst;
-            std::vector<size_t> sizes;
-            for (size_t i = stream_index; i < ops.size(); i += stream_count) {
-                const auto& op = ops[i];
-                if (!op.len) continue;
-                src.push_back(reinterpret_cast<void*>(write ? op.local_addr
-                                                            : op.remote_addr));
-                dst.push_back(reinterpret_cast<void*>(write ? op.remote_addr
-                                                            : op.local_addr));
-                sizes.push_back(op.len);
-            }
-            if (sizes.empty()) return true;
-            aclrtMemcpyBatchAttr attr{};
-            const bool h2d = hoisted_kind == ACL_MEMCPY_HOST_TO_DEVICE;
-            attr.srcLoc.type =
-                h2d ? ACL_MEM_LOCATION_TYPE_HOST : ACL_MEM_LOCATION_TYPE_DEVICE;
-            attr.dstLoc.type =
-                h2d ? ACL_MEM_LOCATION_TYPE_DEVICE : ACL_MEM_LOCATION_TYPE_HOST;
-            attr.srcLoc.id = attr.dstLoc.id = device_id_;
-            size_t index = 0, failed = 0;
-            auto ret = aclrtMemcpyBatchAsync(
-                dst.data(), sizes.data(), src.data(), sizes.data(),
-                sizes.size(), &attr, &index, 1, &failed, stream);
-            if (ret != ACL_ERROR_NONE) {
-                LOG(ERROR) << "aclrtMemcpyBatchAsync failed, ret:" << ret
-                           << ", index:" << failed;
-                return false;
-            }
-            return true;
-        }
+    auto issue_stream = [&](size_t stream_index) {
+        aclrtStream stream = streams_[stream_index];
         for (size_t i = stream_index; i < ops.size(); i += stream_count) {
             const auto& op = ops[i];
             void* local = reinterpret_cast<void*>(op.local_addr);
@@ -485,11 +453,6 @@ Status LocalCopyEngine::submit(bool write, const std::vector<HixlOpDesc>& ops,
                 return false;
             }
         }
-        return true;
-    };
-    auto issue_stream = [&](size_t stream_index) {
-        aclrtStream stream = streams_[stream_index];
-        if (!issue_copies(stream_index, stream)) return false;
         auto& event = completion_events[stream_index];
         if (aclrtCreateEventWithFlag(&event, ACL_EVENT_SYNC) !=
                 ACL_ERROR_NONE ||
