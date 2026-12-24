@@ -54,6 +54,7 @@ struct RdmaSubBatch : public Transport::SubBatch {
     std::vector<RdmaSlice*> slices;
     size_t max_size;
     virtual size_t size() const { return task_list.size(); }
+    bool drainedForReuse(bool uncertain_status) const override;
 };
 
 class RdmaTransport : public Transport {
@@ -78,6 +79,7 @@ class RdmaTransport : public Transport {
     virtual Status allocateSubBatch(SubBatchRef& batch, size_t max_size);
 
     virtual Status freeSubBatch(SubBatchRef& batch);
+    Status recycleSubBatch(SubBatchRef& batch) override;
 
     virtual Status submitTransferTasks(
         SubBatchRef batch, const std::vector<Request>& request_list);

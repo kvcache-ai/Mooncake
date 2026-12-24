@@ -6416,6 +6416,37 @@ TEST_F(RdmaNotifySendSlotTest, AFailedPostDoesNotTakeASendSlot) {
     EXPECT_EQ(posted.back(), 255u);
 }
 
+TEST_F(RdmaSliceOrphanTest, PreparedBatchChecksSlicesDetachedFromChain) {
+    auto* slice = postSlice(/*lane=*/0, /*enqueue_ts=*/0);
+    Transport::SubBatchRef sub = nullptr;
+    ASSERT_TRUE(transport_.allocateSubBatch(sub, 1).ok());
+    auto* batch = static_cast<RdmaSubBatch*>(sub);
+    batch->slices.push_back(slice);
+    forgetSlice(slice);
+    EXPECT_FALSE(batch->drainedForReuse(false));
+    completeWith(slice, IBV_WC_SUCCESS);
+    EXPECT_TRUE(batch->drainedForReuse(false));
+    EXPECT_TRUE(transport_.freeSubBatch(sub).ok());
+}
+
+TEST_F(RdmaSliceOrphanTest,
+       PreparedSubBatchWaitsForPhysicalCompletionBeforeReuse) {
+    auto* slice = postSlice(/*lane=*/0, /*enqueue_ts=*/0);
+    Transport::SubBatchRef sub = nullptr;
+    ASSERT_TRUE(transport_.allocateSubBatch(sub, 1).ok());
+    auto* batch = static_cast<RdmaSubBatch*>(sub);
+    batch->slice_chain.push_back(slice);
+    forgetSlice(slice);
+    EXPECT_FALSE(batch->drainedForReuse(false));
+    EXPECT_FALSE(batch->drainedForReuse(true));
+    completeWith(slice, IBV_WC_SUCCESS);
+    EXPECT_TRUE(batch->drainedForReuse(true));
+    ASSERT_TRUE(transport_.recycleSubBatch(sub).ok());
+    EXPECT_EQ(sub, batch);
+    EXPECT_TRUE(batch->slice_chain.empty());
+    EXPECT_TRUE(transport_.freeSubBatch(sub).ok());
+}
+
 // The handler reads the slice well past acknowledge(), which is what
 // publishes the terminal status the caller is waiting for. A batch freed in
 // that window must not return the storage, and the reaper must not take it

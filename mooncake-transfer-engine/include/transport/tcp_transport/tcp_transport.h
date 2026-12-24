@@ -163,6 +163,9 @@ class TcpTransport : public Transport {
     Status submitTransfer(BatchID batch_id,
                           const std::vector<TransferRequest> &entries) override;
 
+    Status prepareTransferTasks(const std::vector<TransferTask *> &tasks,
+                                PreparedPost &post) override;
+
     Status submitTransferTask(
         const std::vector<TransferTask *> &task_list) override;
 
@@ -200,9 +203,10 @@ class TcpTransport : public Transport {
 
     Slice *prepareTransfer(TransferTask *task, const TransferRequest &request);
 
-    void startTransfer(Slice *slice,
-                       std::function<void()> continuation = nullptr,
-                       bool reuse_connection = false);
+    void startTransfer(
+        Slice *slice, std::function<void()> continuation = nullptr,
+        bool reuse_connection = false,
+        const std::shared_ptr<SegmentDesc> &prepared_peer = nullptr);
 
     void startTransferSequence(std::vector<Slice *> slices);
 
@@ -487,7 +491,9 @@ class TcpTransport : public Transport {
     static void handleLaneTerminal(
         const std::shared_ptr<PeerConnectionGroup> &group,
         const std::shared_ptr<ConnectionLane> &lane, uint64_t epoch,
-        TransferStatusEnum status, bool connection_clean) noexcept;
+        TransferStatusEnum status, bool connection_clean,
+        bool write_outcome_unknown = false) noexcept;
+    static void markWriteOutcomeUnknown(Slice *slice) noexcept;
     static void completeTerminalAction(TerminalAction action) noexcept;
     static void failWorkItem(
         TcpWorkItem work, WorkFailureReason reason,

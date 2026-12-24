@@ -500,6 +500,48 @@ Submits a batch asynchronous transfer operation with specified opcode and return
 **Returns:**
 - `int`: Batch ID for tracking the operation, or 0 on failure
 
+#### Repeating a prepared batch
+
+`prepare_batch(target_hostname, buffers, peer_buffer_addresses, lengths, opcode, transport_hint="", nic_hint="")`
+returns a `PreparedTransferBatch` (also available as `PreparedBatch`) or `None` on failure.
+Preparation resolves the peer and copies the descriptors. It transfers no data.
+The lists may be discarded after preparation. Keep both engines, the segment and all
+referenced buffer registrations alive until release. Prepare a new handle after a
+peer restart, memory re-registration or change of address.
+
+Use the engine that created the handle. Each submission reads the current buffer
+contents. At most one submission may be outstanding. `initialize` and `initialize_ext`
+return -1 while a prepared handle is live or its native cleanup is pending.
+
+| Operation | 0 | 1 | -1 | -2 |
+| --- | --- | --- | --- | --- |
+| `submit_prepared_batch(handle)` | Accepted | — | Rejected or already drained on error | Failed with outstanding work. Poll until drained. |
+| `check_prepared_batch_status(handle)` | Pending | Completed | Locally drained failure, invalid handle or never submitted | Error with outstanding work. Keep polling. |
+| `free_prepared_batch(handle)` | Released | — | Invalid, foreign or released handle | Busy. Poll the outstanding submission. |
+
+Terminal results can be polled repeatedly until the next submit. After a failure,
+release the handle. Classic TCP requires protocol v2 for prepared WRITEs. A lost
+WRITE acknowledgement prevents replay even after local work has drained.
+Coordinate with the peer before reusing the destination range. Garbage collection
+can reclaim a dropped handle asynchronously. It cannot keep raw buffer addresses
+valid, so poll and release explicitly before unregistering or freeing memory.
+
+```python
+handle = engine.prepare_batch(peer, local_addrs, remote_addrs, lengths, TransferOpcode.Write)
+if handle is None:
+    raise RuntimeError("Could not prepare transfer")
+for step in steps:
+    update_registered_buffers(step)
+    submitted = engine.submit_prepared_batch(handle)
+    status = engine.check_prepared_batch_status(handle)
+    while status in (0, -2):
+        status = engine.check_prepared_batch_status(handle)
+    if submitted != 0 or status != 1:
+        engine.free_prepared_batch(handle)
+        raise RuntimeError("Transfer failed")
+engine.free_prepared_batch(handle)
+```
+
 #### get_batch_transfer_status()
 
 ```python

@@ -272,6 +272,11 @@ Status TcpTransport::allocateSubBatch(SubBatchRef &batch, size_t max_size) {
     return Status::OK();
 }
 
+Status TcpTransport::recycleSubBatch(SubBatchRef &batch) {
+    static_cast<TcpSubBatch *>(batch)->task_list.clear();
+    return Status::OK();
+}
+
 Status TcpTransport::freeSubBatch(SubBatchRef &batch) {
     auto tcp_batch = dynamic_cast<TcpSubBatch *>(batch);
     if (!tcp_batch)

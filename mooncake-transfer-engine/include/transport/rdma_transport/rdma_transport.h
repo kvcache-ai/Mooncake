@@ -145,6 +145,9 @@ class RdmaTransport : public Transport {
     Status submitTransfer(BatchID batch_id,
                           const std::vector<TransferRequest> &entries) override;
 
+    Status prepareTransferTasks(const std::vector<TransferTask *> &tasks,
+                                PreparedPost &post) override;
+
     Status submitTransferTask(
         const std::vector<TransferTask *> &task_list) override;
 
@@ -164,6 +167,10 @@ class RdmaTransport : public Transport {
     SegmentID getSegmentID(const std::string &segment_name);
 
    private:
+    template <bool prepare_only>
+    Status buildTransferTasks(const std::vector<TransferTask *> &tasks,
+                              PreparedPost *post);
+
     int allocateLocalSegmentID();
 
     int refreshLocalDeviceDesc(const std::string &device_name, uint32_t lid,

@@ -433,8 +433,8 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
 
 // Client-side session: initiates one transfer request
 struct ClientSession : public std::enable_shared_from_this<ClientSession> {
-    using OnTerminal =
-        std::function<void(TransferStatusEnum, bool connection_clean)>;
+    using OnTerminal = std::function<void(
+        TransferStatusEnum, bool connection_clean, bool write_outcome_unknown)>;
 
     explicit ClientSession(std::shared_ptr<tcpsocket> socket, bool use_v2,
                            OnTerminal on_terminal)
@@ -468,6 +468,7 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
     // full socket buffers, and delivers rejection frames before the close.
     bool write_body_done_ = false;
     bool write_acked_ok_ = false;
+    bool write_outcome_unknown_ = false;
     // An early negative/malformed ack can arrive while asio::async_write still
     // owns a buffer pointing into the caller's source memory. Do not publish a
     // terminal status until that body operation has completed or been
@@ -671,7 +672,7 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
         (void)invokeSessionProgressHook(kSessionTerminal, clean);
 #endif
         auto on_terminal = std::move(on_terminal_);
-        if (on_terminal) on_terminal(status, clean);
+        if (on_terminal) on_terminal(status, clean, write_outcome_unknown_);
     }
 
     // Abort a v2 WRITE and cancel any body operation. If asio still owns the
@@ -807,6 +808,8 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
                     abortWrite();
                     return;
                 }
+                if (frame == kStatusOk || frame == kStatusAddrRejected)
+                    write_outcome_unknown_ = false;
                 if (frame != kStatusOk) {
                     LOG(ERROR) << "ClientSession: WRITE rejected by server, "
                                   "status "
@@ -997,6 +1000,9 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
         }
 #endif
 
+        // After the first body write is initiated even an aborted socket
+        // may have delivered bytes to the peer. Only a valid ACK settles it.
+        write_outcome_unknown_ = v2_;
         write_body_in_flight_ = true;
         asio::async_write(
             *socket_, asio::buffer(dram_buffer, buffer_size),

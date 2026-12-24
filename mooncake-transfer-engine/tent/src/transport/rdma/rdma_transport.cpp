@@ -500,7 +500,26 @@ Status RdmaTransport::allocateSubBatch(SubBatchRef& batch, size_t max_size) {
     return Status::OK();
 }
 
-Status RdmaTransport::freeSubBatch(SubBatchRef& batch) {
+bool RdmaSubBatch::drainedForReuse(bool) const {
+    for (auto* task : task_list)
+        if (__atomic_load_n(&task->status_word, __ATOMIC_ACQUIRE) == PENDING)
+            return false;
+    // Workers may have relinked the submission chains. Use the same
+    // ownership list as recycleSubBatch, including slices no longer linked.
+    if (!slices.empty()) {
+        for (auto* slice : slices)
+            if (slice->completions_owed.load(std::memory_order_acquire) != 0)
+                return false;
+        return true;
+    }
+    for (auto* head : slice_chain)
+        for (auto* slice = head; slice; slice = slice->next)
+            if (slice->completions_owed.load(std::memory_order_acquire) != 0)
+                return false;
+    return true;
+}
+
+Status RdmaTransport::recycleSubBatch(SubBatchRef& batch) {
     auto rdma_batch = dynamic_cast<RdmaSubBatch*>(batch);
     if (!rdma_batch)
         return Status::InvalidArgument("Invalid RDMA sub-batch" LOC_MARK);
@@ -572,7 +591,12 @@ Status RdmaTransport::freeSubBatch(SubBatchRef& batch) {
                               orphans.end());
         orphans_pending_.store(true, std::memory_order_release);
     }
-    Slab<RdmaSubBatch>::Get().deallocate(rdma_batch);
+    return Status::OK();
+}
+
+Status RdmaTransport::freeSubBatch(SubBatchRef& batch) {
+    CHECK_STATUS(recycleSubBatch(batch));
+    Slab<RdmaSubBatch>::Get().deallocate(static_cast<RdmaSubBatch*>(batch));
     batch = nullptr;
     return Status::OK();
 }
