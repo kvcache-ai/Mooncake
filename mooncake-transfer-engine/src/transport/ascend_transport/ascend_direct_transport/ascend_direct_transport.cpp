@@ -19,6 +19,7 @@
 
 #include <glog/logging.h>
 
+#include <atomic>
 #include <cassert>
 #include <limits>
 #include <memory>
@@ -130,6 +131,11 @@ void InitializeSlice(const Transport::TransferRequest& request,
 }
 
 }  // namespace
+
+AscendSlicePool& AscendSlicePool::get() {
+    thread_local AscendSlicePool pool;
+    return pool;
+}
 
 AscendDirectTransport::AscendDirectTransport() = default;
 
@@ -382,6 +388,7 @@ Status AscendDirectTransport::submitTransfer(
     std::vector<Slice*> slice_list;
     slice_list.reserve(entries.size());
 
+    auto& slice_pool = AscendSlicePool::get();
     size_t request_index = 0;
     for (auto& request : entries) {
         TransferTask& task = batch_desc.task_list[cur_task_size];
@@ -392,8 +399,12 @@ Status AscendDirectTransport::submitTransfer(
                                    ? current_engine_id
                                    : engine_ids[request_index++];
         InitializeSlice(request, engine, &task, slice);
+        if (task.slice_list.capacity() == 0) {
+            slice_pool.acquireSliceList(task.slice_list);
+        }
         task.slice_list.push_back(slice);
-        __sync_fetch_and_add(&task.slice_count, 1);
+        __atomic_store_n(&task.slice_count, task.slice_count + 1,
+                         __ATOMIC_RELAXED);
         slice_list.push_back(slice);
     }
     if (dispatcher_) {
@@ -417,6 +428,7 @@ Status AscendDirectTransport::submitTransferTask(
     std::vector<Slice*> slice_list;
     slice_list.reserve(task_list.size());
 
+    auto& slice_pool = AscendSlicePool::get();
     for (auto index : task_list) {
         assert(index);
         auto& task = *index;
@@ -430,8 +442,12 @@ Status AscendDirectTransport::submitTransferTask(
                 : current_engine_id;
         routing_failed |= engine < 0;
         InitializeSlice(request, engine, &task, slice);
+        if (task.slice_list.capacity() == 0) {
+            slice_pool.acquireSliceList(task.slice_list);
+        }
         task.slice_list.push_back(slice);
-        __sync_fetch_and_add(&task.slice_count, 1);
+        __atomic_store_n(&task.slice_count, task.slice_count + 1,
+                         __ATOMIC_RELAXED);
         slice_list.push_back(slice);
     }
 
@@ -448,7 +464,6 @@ Status AscendDirectTransport::submitTransferTask(
     return Status::OK();
 }
 
-// actually not called, just use getTransferStatus in multi_transport
 Status AscendDirectTransport::getTransferStatus(BatchID batch_id,
                                                 size_t task_id,
                                                 TransferStatus& status) {
@@ -460,33 +475,39 @@ Status AscendDirectTransport::getTransferStatus(BatchID batch_id,
             std::to_string(batch_id));
     }
     auto& task = batch_desc.task_list[task_id];
+    const uint64_t slice_count =
+        __atomic_load_n(&task.slice_count, __ATOMIC_RELAXED);
     uint64_t success_slice_count =
-        __atomic_load_n(&task.success_slice_count, __ATOMIC_ACQUIRE);
+        __atomic_load_n(&task.success_slice_count, __ATOMIC_RELAXED);
     uint64_t failed_slice_count =
-        __atomic_load_n(&task.failed_slice_count, __ATOMIC_ACQUIRE);
+        __atomic_load_n(&task.failed_slice_count, __ATOMIC_RELAXED);
     // TENT drives local-copy completion from the transport status path; do the
     // same here instead of running a per-engine completion thread. Only poll
-    // when this task has not already reached a terminal slice count so
-    // completed large batches avoid polling on every task.
-    if (success_slice_count + failed_slice_count < task.slice_count &&
-        transfer_executor_) {
-        transfer_executor_->pollLocalCopies();
+    // when this task has not already reached a terminal slice count and only
+    // reload counters if a pending local-copy engine was actually polled.
+    if (success_slice_count + failed_slice_count < slice_count &&
+        transfer_executor_ && transfer_executor_->pollLocalCopies()) {
         success_slice_count =
-            __atomic_load_n(&task.success_slice_count, __ATOMIC_ACQUIRE);
+            __atomic_load_n(&task.success_slice_count, __ATOMIC_RELAXED);
         failed_slice_count =
-            __atomic_load_n(&task.failed_slice_count, __ATOMIC_ACQUIRE);
+            __atomic_load_n(&task.failed_slice_count, __ATOMIC_RELAXED);
     }
-    // Completion counters publish the preceding byte updates.
-    status.transferred_bytes =
-        __atomic_load_n(&task.transferred_bytes, __ATOMIC_RELAXED);
-    if (success_slice_count + failed_slice_count == task.slice_count) {
+    if (success_slice_count + failed_slice_count == slice_count) {
+        // Pair with Slice::markSuccess/markSuccessBatch/markFailed release
+        // updates before reading transferred_bytes.
+        std::atomic_thread_fence(std::memory_order_acquire);
+        status.transferred_bytes =
+            __atomic_load_n(&task.transferred_bytes, __ATOMIC_RELAXED);
         if (failed_slice_count) {
             status.s = TransferStatusEnum::FAILED;
         } else {
             status.s = TransferStatusEnum::COMPLETED;
         }
-        __atomic_store_n(&task.is_finished, true, __ATOMIC_RELEASE);
+        if (!__atomic_load_n(&task.is_finished, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&task.is_finished, true, __ATOMIC_RELEASE);
+        }
     } else {
+        status.transferred_bytes = 0;
         status.s = TransferStatusEnum::WAITING;
     }
     return Status::OK();
