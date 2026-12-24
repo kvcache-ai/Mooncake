@@ -86,7 +86,8 @@ std::unique_ptr<HashStrategy> CreateHashStrategy(
     const HashProfile& profile, std::string* error,
     HashDomain domain = HashDomain::kRaw,
     std::optional<std::string> extra_key = std::nullopt,
-    VllmExtraKeyFormat extra_key_format = VllmExtraKeyFormat::kUntagged);
+    VllmExtraKeyFormat extra_key_format = VllmExtraKeyFormat::kUntagged,
+    size_t hash_lookahead_tokens = 0);
 
 std::string DigestToHex(const std::array<uint8_t, 32>& digest);
 

@@ -77,6 +77,11 @@ registered through `POST /register` uses its context's encoding, or the vLLM
 0.29 encoding in a new context. See the
 [architecture](../../design/conductor/conductor-architecture-design.md#hash-profiles).
 
+With an EAGLE, EAGLE-3 or MTP drafter, vLLM 0.33 and later hashes each block
+together with the tokens that follow it. A block then matches only if the prompt
+also contains those tokens, so a prompt that ends at or just after a block
+boundary cannot match its last complete block on such an instance.
+
 ## HTTP APIs
 
 The HTTP server listens on `http_server_port` (default `13333`).

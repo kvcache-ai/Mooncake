@@ -29,6 +29,7 @@ struct ContextStateSnapshot {
     std::map<std::string, std::set<int64_t>> instance_ranks;
     std::map<std::string, std::map<int64_t, common::PublisherKind>>
         instance_publishers;
+    std::map<std::string, size_t> instance_lookahead;
     std::unordered_map<ProjectedPrefix, BlockPresenceSnapshot> blocks;
 
     bool operator==(const ContextStateSnapshot&) const = default;
@@ -120,6 +121,7 @@ class PrefixCacheTableTestPeer {
             state_snapshot.extra_key_format = state->extra_key_format;
             state_snapshot.instance_ranks = state->instance_ranks;
             state_snapshot.instance_publishers = state->instance_publishers;
+            state_snapshot.instance_lookahead = state->instance_lookahead;
             for (const auto& [prefix, presence] : state->blocks) {
                 state_snapshot.blocks.emplace(
                     prefix, BlockPresenceSnapshot{presence.device_owners,

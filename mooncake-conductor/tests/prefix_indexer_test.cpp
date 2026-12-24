@@ -656,6 +656,108 @@ TEST(Registration, TaggedFormatMatchesVllmSaltedBlockHashes) {
     }
 }
 
+// Block hashes vLLM publishes for a golden lookahead case.
+std::vector<ProjectedPrefix> LookaheadHashes(const std::string& name) {
+    const Json::Value fixture =
+        mooncake::conductor::test::LoadJsonFixture("hash_golden_vectors.json");
+    std::vector<ProjectedPrefix> prefixes;
+    for (const auto& test_case : fixture["lookahead_cases"]) {
+        if (test_case["name"].asString() != name) continue;
+        for (const auto& block : test_case["expected"]) {
+            prefixes.push_back(Prefix(mooncake::conductor::test::ParseU64(
+                block["projected_decimal"])));
+        }
+    }
+    EXPECT_FALSE(prefixes.empty()) << name;
+    return prefixes;
+}
+
+EngineRegistration FourTokenRegistration(const std::string& instance_id) {
+    auto registration = Registration(instance_id);
+    registration.context = TestContext(4);
+    registration.effective_block_size = 4;
+    return registration;
+}
+
+EngineMutation FourTokenDevice(const std::vector<ProjectedPrefix>& prefixes,
+                               const std::string& instance_id,
+                               size_t hash_lookahead_tokens) {
+    auto mutation = Device(prefixes, DeviceOwner(instance_id));
+    mutation.context = TestContext(4);
+    mutation.effective_block_size = 4;
+    mutation.hash_lookahead_tokens = hash_lookahead_tokens;
+    return mutation;
+}
+
+// Engines with and without an EAGLE or MTP drafter hash the same prompt
+// differently, and may serve the same model side by side.
+TEST(Lookahead, EachInstanceMatchesItsOwnHashes) {
+    PrefixCacheTable table;
+    std::string error;
+    const auto strategy = mooncake::conductor::prefixindex::CreateHashStrategy(
+        TestProfile(), &error);
+    ASSERT_NE(strategy, nullptr) << error;
+    std::vector<HashBlock> blocks;
+    ASSERT_EQ(strategy->Compute(TestContext(4), Tokens(13), {}, &blocks), "");
+    std::vector<ProjectedPrefix> plain;
+    for (const auto& block : blocks) plain.push_back(block.projected);
+    const auto hashes = LookaheadHashes("one_token");
+
+    RegisterOrFail(table, FourTokenRegistration("plain"));
+    RegisterOrFail(table, FourTokenRegistration("mtp"));
+    ASSERT_EQ(table.StoreEngine(FourTokenDevice(plain, "plain", 0)), "");
+    ASSERT_EQ(table.StoreEngine(FourTokenDevice(hashes, "mtp", 1)), "");
+
+    const auto hits = table.Query(TestContext(4), Tokens(13));
+    ASSERT_EQ(hits.size(), 2u);
+    EXPECT_EQ(hits.at("plain").device, 12);
+    EXPECT_EQ(hits.at("mtp").device, 12);
+    // The last block's hash needs a token this prompt does not have.
+    const auto shorter = table.Query(TestContext(4), Tokens(12));
+    EXPECT_EQ(shorter.at("plain").device, 12);
+    EXPECT_EQ(shorter.at("mtp").device, 8);
+    const auto filtered =
+        table.Query(TestContext(4), Tokens(13), std::nullopt, "mtp");
+    ASSERT_EQ(filtered.size(), 1u);
+    EXPECT_EQ(filtered.at("mtp").device, 12);
+
+    // The Mooncake Store names shared blocks by the same hashes.
+    ASSERT_EQ(table.RemoveEngine(FourTokenDevice(hashes, "mtp", 0)), "");
+    auto shared = Shared(hashes, StorageTier::kCpuShare);
+    shared.context = TestContext(4);
+    shared.effective_block_size = 4;
+    ASSERT_EQ(table.StoreShared(shared), "");
+    const auto shared_hits = table.Query(TestContext(4), Tokens(13));
+    EXPECT_EQ(shared_hits.at("mtp").device, 0);
+    EXPECT_EQ(shared_hits.at("mtp").cpu_share, 12);
+}
+
+TEST(Lookahead, OnlyDeviceBlocksShowThatAnEngineHasNone) {
+    PrefixCacheTable table;
+    RegisterOrFail(table, FourTokenRegistration("engine"));
+    const auto hashes = LookaheadHashes("one_token");
+    const auto matched = [&] {
+        return table.Query(TestContext(4), Tokens(13)).at("engine").device;
+    };
+    ASSERT_EQ(table.StoreEngine(FourTokenDevice(hashes, "engine", 1)), "");
+    EXPECT_EQ(matched(), 12);
+    // LMCacheConnectorV1 announces CPU blocks without lookahead_token_ids.
+    auto connector = FourTokenDevice({Prefix(1)}, "engine", 0);
+    connector.tier = StorageTier::kCpuLocal;
+    ASSERT_EQ(table.StoreEngine(connector), "");
+    // vLLM sends device events without blocks if all of them are skipped.
+    ASSERT_EQ(table.StoreEngine(FourTokenDevice({}, "engine", 0)), "");
+    EXPECT_EQ(matched(), 12);
+    // The engine restarted without a drafter.
+    ASSERT_EQ(table.StoreEngine(FourTokenDevice({Prefix(2)}, "engine", 0)), "");
+    EXPECT_EQ(matched(), 0);
+
+    ASSERT_EQ(table.Unregister(TestContext(4), "engine", 0), "");
+    EXPECT_TRUE(PrefixCacheTableTestPeer::Snapshot(table)
+                    .contexts.at(TestContext(4))
+                    .instance_lookahead.empty());
+}
+
 TEST(Registration, ExtraKeyFormatConflictIsRejectedWithoutMutation) {
     PrefixCacheTable table;
     // A Mooncake publisher may bind the context before any engine does.
