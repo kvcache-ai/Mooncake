@@ -1125,7 +1125,6 @@ Status AscendDirectTransport::submitTransferTasks(
         task.start_time_ns = 0;
         task.local_engine_idx = t_prepared_scratch[i].local_engine_idx;
         task.local_copy = false;
-        task.completion_group = HixlTask::kNoCompletionGroup;
         task.submission_claimed = false;
         task.mapped_remote_addr = t_prepared_scratch[i].mapped_remote_addr;
         task.remote_buf_addr = t_prepared_scratch[i].remote_buf_addr;

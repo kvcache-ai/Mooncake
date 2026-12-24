@@ -414,8 +414,8 @@ Status LocalCopyEngine::submit(bool write, const std::vector<HixlOpDesc>& ops,
         hoisted_kind = memcpyKind(first_src, first_dst);
     }
 
-    // Raw HAL UBDMA has no ACL completion event. Stream consumers use
-    // the same ACL copy streams on every SoC.
+    // Ascend A5 (950) special path: use Host HAL UB DMA directly for uniform
+    // H2D/D2H batches instead of per-slice aclrtMemcpyAsync.
     if (!native_stream_wait_ && uniform_kind &&
         (hoisted_kind == ACL_MEMCPY_HOST_TO_DEVICE ||
          hoisted_kind == ACL_MEMCPY_DEVICE_TO_HOST) &&
