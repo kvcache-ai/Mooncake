@@ -22,7 +22,7 @@ P2POpLogApplier::P2POpLogApplier(P2PStandbyMetadataStore* p2p_store,
       max_pending_entries_(max_pending_entries),
       p2p_store_(p2p_store) {
     CHECK_GT(max_pending_entries_, 0);
-    HAMetricManager::Instance().SetStandbyDegraded(false);
+    HAMetricManager::instance().set_standby_degraded(false);
     if (!NormalizeAndValidateClusterId(cluster_id_)) {
         LOG(FATAL) << "Invalid cluster_id for OpLogApplier: '" << cluster_id_
                    << "'. Allowed chars: [A-Za-z0-9_.-/], max_len=128.";
@@ -79,7 +79,7 @@ bool P2POpLogApplier::apply_publish_route_(const OpLogEntry& entry) {
         return false;
     }
 
-    return p2p_store_->PublishRoute(
+    return p2p_store_->publish_route(
         payload.object_key,
         P2PRouteLocation{.client_id = payload.client_id,
                          .segment_id = payload.segment_id},
@@ -96,7 +96,7 @@ bool P2POpLogApplier::apply_withdraw_route_(const OpLogEntry& entry) {
         return false;
     }
 
-    p2p_store_->WithdrawRoute(
+    p2p_store_->withdraw_route(
         payload.object_key, P2PRouteLocation{.client_id = payload.client_id,
                                              .segment_id = payload.segment_id});
     return true;
@@ -112,7 +112,7 @@ bool P2POpLogApplier::apply_mount_segment_(const OpLogEntry& entry) {
         return false;
     }
 
-    p2p_store_->MountSegment(payload.client_id, payload.segment);
+    p2p_store_->mount_segment(payload.client_id, payload.segment);
     return true;
 }
 
@@ -126,7 +126,7 @@ bool P2POpLogApplier::apply_unmount_segment_(const OpLogEntry& entry) {
         return false;
     }
 
-    p2p_store_->UnmountSegment(P2PRouteLocation{
+    p2p_store_->unmount_segment(P2PRouteLocation{
         .client_id = payload.client_id, .segment_id = payload.segment_id});
     return true;
 }
@@ -141,8 +141,8 @@ bool P2POpLogApplier::apply_register_client_(const OpLogEntry& entry) {
         return false;
     }
 
-    p2p_store_->RegisterClient(payload.client_id, payload.ip_address,
-                               payload.rpc_port, payload.segments);
+    p2p_store_->register_client(payload.client_id, payload.ip_address,
+                                payload.rpc_port, payload.segments);
     return true;
 }
 
@@ -156,18 +156,18 @@ bool P2POpLogApplier::apply_unregister_client_(const OpLogEntry& entry) {
         return false;
     }
 
-    p2p_store_->UnregisterClient(payload.client_id);
+    p2p_store_->unregister_client(payload.client_id);
     return true;
 }
 
-bool P2POpLogApplier::ApplyOpLogEntry(const OpLogEntry& entry) {
+bool P2POpLogApplier::apply_op_log_entry(const OpLogEntry& entry) {
     if (!healthy_.load()) {
         return false;
     }
 
     // Basic DoS protection: validate key/payload sizes before parsing/applying.
     std::string size_reason;
-    if (!OpLogManager::ValidateEntrySize(entry, &size_reason)) {
+    if (!OpLogManager::validate_entry_size(entry, &size_reason)) {
         LOG(ERROR) << "OpLogApplier: entry size rejected, sequence_id="
                    << entry.sequence_id << ", key=" << entry.object_key
                    << ", reason=" << size_reason;
@@ -175,12 +175,12 @@ bool P2POpLogApplier::ApplyOpLogEntry(const OpLogEntry& entry) {
     }
 
     // Verify checksum to detect data corruption or tampering.
-    if (!OpLogManager::VerifyChecksum(entry)) {
+    if (!OpLogManager::verify_checksum(entry)) {
         LOG(ERROR)
             << "OpLogApplier: checksum mismatch, sequence_id="
             << entry.sequence_id << ", key=" << entry.object_key
             << ". Possible data corruption or tampering. Discarding entry.";
-        HAMetricManager::Instance().IncOplogChecksumFailures();
+        HAMetricManager::instance().inc_oplog_checksum_failures();
         return handle_apply_failure_(entry, "checksum mismatch");
     }
 
@@ -237,7 +237,7 @@ bool P2POpLogApplier::ApplyOpLogEntry(const OpLogEntry& entry) {
         std::lock_guard<std::mutex> lock(pending_mutex_);
 
         if (pending_entries_.size() >= max_pending_entries_) {
-            HAStatusManager::Instance().RecordOpLogPendingRejection(
+            HAStatusManager::instance().record_op_log_pending_rejection(
                 entry.sequence_id, expected, pending_entries_.size(),
                 max_pending_entries_);
             LOG_EVERY_N(WARNING, 100)
@@ -250,7 +250,7 @@ bool P2POpLogApplier::ApplyOpLogEntry(const OpLogEntry& entry) {
         }
 
         pending_entries_[entry.sequence_id] = entry;
-        HAMetricManager::Instance().SetOplogPendingEntries(
+        HAMetricManager::instance().set_oplog_pending_entries(
             static_cast<int64_t>(pending_entries_.size()));
         VLOG(2) << "OpLogApplier: future entry buffered, sequence_id="
                 << entry.sequence_id << ", expected=" << expected
@@ -272,20 +272,20 @@ bool P2POpLogApplier::ApplyOpLogEntry(const OpLogEntry& entry) {
 
     // Update metrics
     if (entry.op_type == OP_TYPE_NOOP) {
-        HAMetricManager::Instance().IncOplogAppliedNoopEntries();
+        HAMetricManager::instance().inc_oplog_applied_noop_entries();
     } else {
-        HAMetricManager::Instance().IncOplogAppliedEntries();
+        HAMetricManager::instance().inc_oplog_applied_entries();
     }
-    HAMetricManager::Instance().SetOplogAppliedSequenceId(
+    HAMetricManager::instance().set_oplog_applied_sequence_id(
         static_cast<int64_t>(entry.sequence_id));
 
     // Try to process pending entries
-    ProcessPendingEntries();
+    process_pending_entries();
 
     return true;
 }
 
-std::string P2POpLogApplier::GetFailureReason() const {
+std::string P2POpLogApplier::get_failure_reason() const {
     std::lock_guard<std::mutex> lock(failure_mutex_);
     return failure_reason_;
 }
@@ -293,7 +293,7 @@ std::string P2POpLogApplier::GetFailureReason() const {
 bool P2POpLogApplier::handle_apply_failure_(const OpLogEntry& entry,
                                             const char* reason) {
     if (is_best_effort_op_log_entry_(entry)) {
-        HAMetricManager::Instance().IncOplogBestEffortApplySkipped();
+        HAMetricManager::instance().inc_oplog_best_effort_apply_skipped();
         LOG(ERROR) << "OpLogApplier: skipping best-effort entry after apply "
                       "failure"
                    << ", sequence_id=" << entry.sequence_id
@@ -309,7 +309,7 @@ bool P2POpLogApplier::handle_apply_failure_(const OpLogEntry& entry,
             return true;
         }
         expected_sequence_id_.store(entry.sequence_id + 1);
-        ProcessPendingEntries();
+        process_pending_entries();
         return true;
     }
 
@@ -320,8 +320,8 @@ bool P2POpLogApplier::handle_apply_failure_(const OpLogEntry& entry,
     failed_op_type_.store(static_cast<int>(entry.op_type));
     failed_sequence_id_.store(entry.sequence_id);
     healthy_.store(false);
-    HAMetricManager::Instance().IncOplogApplyFailures();
-    HAMetricManager::Instance().SetStandbyDegraded(true);
+    HAMetricManager::instance().inc_oplog_apply_failures();
+    HAMetricManager::instance().set_standby_degraded(true);
     LOG(ERROR) << "OpLogApplier: critical apply failure"
                << ", sequence_id=" << entry.sequence_id
                << ", op_type=" << static_cast<int>(entry.op_type)
@@ -329,29 +329,29 @@ bool P2POpLogApplier::handle_apply_failure_(const OpLogEntry& entry,
     return false;
 }
 
-size_t P2POpLogApplier::ApplyOpLogEntries(
+size_t P2POpLogApplier::apply_op_log_entries(
     const std::vector<OpLogEntry>& entries) {
     size_t applied_count = 0;
     for (const auto& entry : entries) {
-        if (ApplyOpLogEntry(entry) && entry.op_type != OP_TYPE_NOOP) {
+        if (apply_op_log_entry(entry) && entry.op_type != OP_TYPE_NOOP) {
             applied_count++;
         }
     }
     return applied_count;
 }
 
-uint64_t P2POpLogApplier::GetExpectedSequenceId() const {
+uint64_t P2POpLogApplier::get_expected_sequence_id() const {
     return expected_sequence_id_.load();
 }
 
-void P2POpLogApplier::Recover(uint64_t last_applied_sequence_id) {
+void P2POpLogApplier::recover(uint64_t last_applied_sequence_id) {
     expected_sequence_id_.store(last_applied_sequence_id + 1);
     LOG(INFO) << "OpLogApplier: recovered from sequence_id="
               << last_applied_sequence_id << ", expected_sequence_id set to="
               << expected_sequence_id_.load();
 }
 
-void P2POpLogApplier::ConfirmMissingSequenceIds(
+void P2POpLogApplier::confirm_missing_sequence_ids(
     const std::vector<uint64_t>& missing_sequence_ids) {
     std::lock_guard<std::mutex> lock(pending_mutex_);
     const uint64_t expected = expected_sequence_id_.load();
@@ -362,7 +362,7 @@ void P2POpLogApplier::ConfirmMissingSequenceIds(
     }
 }
 
-size_t P2POpLogApplier::ProcessPendingEntries() {
+size_t P2POpLogApplier::process_pending_entries() {
     if (!healthy_.load()) {
         return 0;
     }
@@ -382,7 +382,7 @@ size_t P2POpLogApplier::ProcessPendingEntries() {
                 missing_sequence_ids_.erase(expected);
                 expected_sequence_id_.store(expected + 1);
                 skipped_count++;
-                HAMetricManager::Instance().IncOplogSkippedEntries();
+                HAMetricManager::instance().inc_oplog_skipped_entries();
                 VLOG(2) << "OpLogApplier: skipped confirmed missing entry "
                            "seq="
                         << expected;
@@ -420,7 +420,7 @@ size_t P2POpLogApplier::ProcessPendingEntries() {
                 missing_sequence_ids_.erase(missing_seq);
                 expected_sequence_id_.store(missing_seq + 1);
                 skipped_count++;
-                HAMetricManager::Instance().IncOplogSkippedEntries();
+                HAMetricManager::instance().inc_oplog_skipped_entries();
                 VLOG(2) << "OpLogApplier: skipped missing entry seq="
                         << missing_seq << " after " << waited.count()
                         << "s timeout";
@@ -475,7 +475,8 @@ size_t P2POpLogApplier::ProcessPendingEntries() {
         // Apply outside lock.
         if (!apply_op_log_entry_internal_(entry_copy)) {
             if (is_best_effort_op_log_entry_(entry_copy)) {
-                HAMetricManager::Instance().IncOplogBestEffortApplySkipped();
+                HAMetricManager::instance()
+                    .inc_oplog_best_effort_apply_skipped();
                 LOG(ERROR)
                     << "OpLogApplier: skipping failed best-effort pending entry"
                     << ", sequence_id=" << entry_copy.sequence_id
@@ -496,11 +497,11 @@ size_t P2POpLogApplier::ProcessPendingEntries() {
 
         expected_sequence_id_.store(entry_copy.sequence_id + 1);
         if (entry_copy.op_type == OP_TYPE_NOOP) {
-            HAMetricManager::Instance().IncOplogAppliedNoopEntries();
+            HAMetricManager::instance().inc_oplog_applied_noop_entries();
         } else {
-            HAMetricManager::Instance().IncOplogAppliedEntries();
+            HAMetricManager::instance().inc_oplog_applied_entries();
         }
-        HAMetricManager::Instance().SetOplogAppliedSequenceId(
+        HAMetricManager::instance().set_oplog_applied_sequence_id(
             static_cast<int64_t>(entry_copy.sequence_id));
 
         {
@@ -557,7 +558,7 @@ size_t P2POpLogApplier::ProcessPendingEntries() {
     // Update pending entries metric
     {
         std::lock_guard<std::mutex> lock(pending_mutex_);
-        HAMetricManager::Instance().SetOplogPendingEntries(
+        HAMetricManager::instance().set_oplog_pending_entries(
             static_cast<int64_t>(pending_entries_.size()));
     }
 
@@ -565,7 +566,7 @@ size_t P2POpLogApplier::ProcessPendingEntries() {
 }
 
 P2POpLogApplier::GapResolveResult
-P2POpLogApplier::TryResolveGapsOnceForPromotion(size_t max_ids) {
+P2POpLogApplier::try_resolve_gaps_once_for_promotion(size_t max_ids) {
     GapResolveResult r;
     if (oplog_store_ == nullptr) {
         return r;
@@ -596,7 +597,7 @@ P2POpLogApplier::TryResolveGapsOnceForPromotion(size_t max_ids) {
     std::vector<uint64_t> successfully_processed;
     for (uint64_t seq : gap_ids) {
         OpLogEntry e;
-        ErrorCode err = oplog_store_->ReadOpLog(seq, e);
+        ErrorCode err = oplog_store_->read_op_log(seq, e);
         if (err != ErrorCode::OK) {
             // Log failed gap for monitoring, but don't clear it so it can be
             // retried later.
@@ -640,7 +641,7 @@ P2POpLogApplier::TryResolveGapsOnceForPromotion(size_t max_ids) {
 }
 
 bool P2POpLogApplier::request_missing_op_log_(uint64_t missing_seq_id) {
-    HAMetricManager::Instance().IncOplogGapResolveAttempts();
+    HAMetricManager::instance().inc_oplog_gap_resolve_attempts();
 
     if (oplog_store_ == nullptr) {
         LOG(WARNING)
@@ -649,7 +650,7 @@ bool P2POpLogApplier::request_missing_op_log_(uint64_t missing_seq_id) {
     }
 
     OpLogEntry entry;
-    ErrorCode err = oplog_store_->ReadOpLog(missing_seq_id, entry);
+    ErrorCode err = oplog_store_->read_op_log(missing_seq_id, entry);
     if (err == ErrorCode::OPLOG_ENTRY_NOT_FOUND) {
         VLOG(2) << "OpLogApplier: missing OpLog entry not found in store, "
                    "sequence_id="
@@ -664,7 +665,7 @@ bool P2POpLogApplier::request_missing_op_log_(uint64_t missing_seq_id) {
     }
 
     std::string size_reason;
-    if (!OpLogManager::ValidateEntrySize(entry, &size_reason)) {
+    if (!OpLogManager::validate_entry_size(entry, &size_reason)) {
         LOG(ERROR) << "OpLogApplier: missing entry size rejected, sequence_id="
                    << missing_seq_id << ", key=" << entry.object_key
                    << ", reason=" << size_reason;
@@ -672,12 +673,12 @@ bool P2POpLogApplier::request_missing_op_log_(uint64_t missing_seq_id) {
     }
 
     // Verify checksum before adding to pending entries.
-    if (!OpLogManager::VerifyChecksum(entry)) {
+    if (!OpLogManager::verify_checksum(entry)) {
         LOG(ERROR) << "OpLogApplier: checksum mismatch for retrieved missing "
                       "entry, sequence_id="
                    << missing_seq_id << ", key=" << entry.object_key
                    << ". Possible data corruption. Discarding entry.";
-        HAMetricManager::Instance().IncOplogChecksumFailures();
+        HAMetricManager::instance().inc_oplog_checksum_failures();
         return false;
     }
 
@@ -685,7 +686,7 @@ bool P2POpLogApplier::request_missing_op_log_(uint64_t missing_seq_id) {
     VLOG(2) << "OpLogApplier: retrieved missing OpLog entry, sequence_id="
             << missing_seq_id << ", op_type=" << static_cast<int>(entry.op_type)
             << ", key=" << entry.object_key;
-    HAMetricManager::Instance().IncOplogGapResolveSuccess();
+    HAMetricManager::instance().inc_oplog_gap_resolve_success();
 
     // Add to pending entries
     {

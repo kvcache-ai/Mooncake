@@ -59,7 +59,7 @@ LocalFsOpLogStore::~LocalFsOpLogStore() {
 // Init
 // ============================================================
 
-ErrorCode LocalFsOpLogStore::Init() {
+ErrorCode LocalFsOpLogStore::init() {
     try {
         fs::create_directories(segments_dir_());
     } catch (const fs::filesystem_error& e) {
@@ -326,7 +326,7 @@ ErrorCode LocalFsOpLogStore::normalize_batch_entries_(
 ErrorCode LocalFsOpLogStore::verify_persisted_entry_matches_(
     uint64_t sequence_id, const std::string& serialized_value) {
     OpLogEntry existing_entry;
-    ErrorCode err = ReadOpLog(sequence_id, existing_entry);
+    ErrorCode err = read_op_log(sequence_id, existing_entry);
     if (err != ErrorCode::OK) {
         if (err != ErrorCode::OPLOG_ENTRY_NOT_FOUND) {
             LOG(ERROR) << "VerifyPersistedEntryMatches: seq=" << sequence_id
@@ -347,10 +347,10 @@ ErrorCode LocalFsOpLogStore::verify_persisted_entry_matches_(
 
 ErrorCode LocalFsOpLogStore::recover_persisted_state_() {
     uint64_t max_seq = 0;
-    ErrorCode err = GetMaxSequenceId(max_seq);
+    ErrorCode err = get_max_sequence_id(max_seq);
     if (err == ErrorCode::OPLOG_ENTRY_NOT_FOUND) {
         last_persisted_seq_id_.store(0);
-        return UpdateLatestSequenceId(0);
+        return update_latest_sequence_id(0);
     }
     if (err != ErrorCode::OK) {
         LOG(ERROR) << "RecoverPersistedState: failed to inspect segments, err="
@@ -361,9 +361,9 @@ ErrorCode LocalFsOpLogStore::recover_persisted_state_() {
     last_persisted_seq_id_.store(max_seq);
 
     uint64_t latest_seq = 0;
-    ErrorCode latest_err = GetLatestSequenceId(latest_seq);
+    ErrorCode latest_err = get_latest_sequence_id(latest_seq);
     if (latest_err != ErrorCode::OK || latest_seq != max_seq) {
-        ErrorCode update_err = UpdateLatestSequenceId(max_seq);
+        ErrorCode update_err = update_latest_sequence_id(max_seq);
         if (update_err != ErrorCode::OK) {
             LOG(ERROR) << "RecoverPersistedState: failed to refresh latest "
                           "file to seq="
@@ -493,7 +493,7 @@ ErrorCode LocalFsOpLogStore::read_segment_entries_(
 // Write path (Group Commit)
 // ============================================================
 
-ErrorCode LocalFsOpLogStore::WriteOpLog(const OpLogEntry& entry, bool sync) {
+ErrorCode LocalFsOpLogStore::write_op_log(const OpLogEntry& entry, bool sync) {
     if (!enable_batch_write_) {
         LOG(ERROR) << "WriteOpLog called on READER instance";
         return ErrorCode::INVALID_PARAMS;
@@ -623,8 +623,8 @@ void LocalFsOpLogStore::flush_batch_() {
 // Read path
 // ============================================================
 
-ErrorCode LocalFsOpLogStore::ReadOpLog(uint64_t sequence_id,
-                                       OpLogEntry& entry) {
+ErrorCode LocalFsOpLogStore::read_op_log(uint64_t sequence_id,
+                                         OpLogEntry& entry) {
     auto segments = list_segments_();
 
     // Binary search for the segment containing sequence_id
@@ -656,9 +656,9 @@ ErrorCode LocalFsOpLogStore::ReadOpLog(uint64_t sequence_id,
     return ErrorCode::OPLOG_ENTRY_NOT_FOUND;
 }
 
-ErrorCode LocalFsOpLogStore::ReadOpLogSince(uint64_t start_sequence_id,
-                                            size_t limit,
-                                            std::vector<OpLogEntry>& entries) {
+ErrorCode LocalFsOpLogStore::read_op_log_since(
+    uint64_t start_sequence_id, size_t limit,
+    std::vector<OpLogEntry>& entries) {
     entries.clear();
     auto segments = list_segments_();
 
@@ -694,7 +694,7 @@ ErrorCode LocalFsOpLogStore::ReadOpLogSince(uint64_t start_sequence_id,
 // Sequence ID management
 // ============================================================
 
-ErrorCode LocalFsOpLogStore::GetLatestSequenceId(uint64_t& sequence_id) {
+ErrorCode LocalFsOpLogStore::get_latest_sequence_id(uint64_t& sequence_id) {
     std::string latest_path = latest_file_path_();
     auto err = read_uint64_from_file_(latest_path, sequence_id);
     if (err != ErrorCode::OK) {
@@ -705,7 +705,7 @@ ErrorCode LocalFsOpLogStore::GetLatestSequenceId(uint64_t& sequence_id) {
     return ErrorCode::OK;
 }
 
-ErrorCode LocalFsOpLogStore::GetMaxSequenceId(uint64_t& sequence_id) {
+ErrorCode LocalFsOpLogStore::get_max_sequence_id(uint64_t& sequence_id) {
     auto segments = list_segments_();
     if (segments.empty()) {
         return ErrorCode::OPLOG_ENTRY_NOT_FOUND;
@@ -715,7 +715,7 @@ ErrorCode LocalFsOpLogStore::GetMaxSequenceId(uint64_t& sequence_id) {
     return ErrorCode::OK;
 }
 
-ErrorCode LocalFsOpLogStore::UpdateLatestSequenceId(uint64_t sequence_id) {
+ErrorCode LocalFsOpLogStore::update_latest_sequence_id(uint64_t sequence_id) {
     return atomic_write_file_(latest_file_path_(), std::to_string(sequence_id));
 }
 
@@ -723,7 +723,7 @@ ErrorCode LocalFsOpLogStore::UpdateLatestSequenceId(uint64_t sequence_id) {
 // Snapshot operations
 // ============================================================
 
-ErrorCode LocalFsOpLogStore::RecordSnapshotSequenceId(
+ErrorCode LocalFsOpLogStore::record_snapshot_sequence_id(
     const std::string& snapshot_id, uint64_t sequence_id) {
     if (!validate_snapshot_id_(snapshot_id)) {
         return ErrorCode::INVALID_PARAMS;
@@ -740,7 +740,7 @@ ErrorCode LocalFsOpLogStore::RecordSnapshotSequenceId(
                               std::to_string(sequence_id));
 }
 
-ErrorCode LocalFsOpLogStore::GetSnapshotSequenceId(
+ErrorCode LocalFsOpLogStore::get_snapshot_sequence_id(
     const std::string& snapshot_id, uint64_t& sequence_id) {
     if (!validate_snapshot_id_(snapshot_id)) {
         return ErrorCode::INVALID_PARAMS;
@@ -759,7 +759,8 @@ ErrorCode LocalFsOpLogStore::GetSnapshotSequenceId(
 // Cleanup
 // ============================================================
 
-ErrorCode LocalFsOpLogStore::CleanupOpLogBefore(uint64_t before_sequence_id) {
+ErrorCode LocalFsOpLogStore::cleanup_op_log_before(
+    uint64_t before_sequence_id) {
     auto segments = list_segments_();
     for (const auto& seg : segments) {
         if (seg.max_seq < before_sequence_id) {
@@ -779,7 +780,7 @@ ErrorCode LocalFsOpLogStore::CleanupOpLogBefore(uint64_t before_sequence_id) {
 // Change notifier
 // ============================================================
 
-std::unique_ptr<OpLogChangeNotifier> LocalFsOpLogStore::CreateChangeNotifier(
+std::unique_ptr<OpLogChangeNotifier> LocalFsOpLogStore::create_change_notifier(
     const std::string& /*cluster_id*/, size_t poll_batch_size) {
     return std::make_unique<PollingOpLogChangeNotifier>(this, poll_interval_ms_,
                                                         poll_batch_size);

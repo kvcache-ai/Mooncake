@@ -33,32 +33,32 @@
 namespace mooncake::test {
 
 struct P2PHotStandbyServiceTestAccess {
-    static void StartRecoveryWorker(P2PHotStandbyService& service) {
+    static void start_recovery_worker(P2PHotStandbyService& service) {
         std::lock_guard<std::mutex> lock(service.mutex_);
         service.start_recovery_worker_();
     }
 
-    static std::unique_lock<std::mutex> StartWorkerWithMetadataLocked(
+    static std::unique_lock<std::mutex> start_worker_with_metadata_locked(
         P2PHotStandbyService& service) {
         std::unique_lock<std::mutex> lock(service.mutex_);
         service.start_recovery_worker_();
         return lock;
     }
 
-    static bool RecoveryRequested(P2PHotStandbyService& service) {
+    static bool recovery_requested(P2PHotStandbyService& service) {
         std::lock_guard<std::mutex> lock(service.recovery_mutex_);
         return service.recovery_requested_;
     }
 
-    static void StopRecoveryWorker(P2PHotStandbyService& service) {
+    static void stop_recovery_worker(P2PHotStandbyService& service) {
         service.stop_recovery_worker_();
     }
 
-    static bool RecoveryStopping(P2PHotStandbyService& service) {
+    static bool recovery_stopping(P2PHotStandbyService& service) {
         return service.recovery_stopping_.load();
     }
 
-    static ErrorCode ResyncFromSnapshot(P2PHotStandbyService& service) {
+    static ErrorCode resync_from_snapshot(P2PHotStandbyService& service) {
         std::lock_guard<std::mutex> lock(service.mutex_);
         return service.resync_from_snapshot_locked_();
     }
@@ -79,7 +79,7 @@ class ScopedRecoveryLogCapture : public google::LogSink {
         }
     }
 
-    std::vector<std::pair<google::LogSeverity, std::string>> Messages() const {
+    std::vector<std::pair<google::LogSeverity, std::string>> messages() const {
         std::lock_guard<std::mutex> lock(mutex_);
         return messages_;
     }
@@ -106,7 +106,7 @@ class ControlledNotifier : public OpLogChangeNotifier {
     explicit ControlledNotifier(std::shared_ptr<ControlledNotifierState> state)
         : state_(std::move(state)) {}
 
-    ErrorCode Start(uint64_t start_sequence_id, EntryCallback,
+    ErrorCode start(uint64_t start_sequence_id, EntryCallback,
                     ErrorCallback on_error, MaintenanceCallback = {}) override {
         std::lock_guard<std::mutex> lock(state_->mutex);
         state_->start_sequence_id = start_sequence_id;
@@ -115,13 +115,13 @@ class ControlledNotifier : public OpLogChangeNotifier {
         return ErrorCode::OK;
     }
 
-    void Stop() override {
+    void stop() override {
         std::unique_lock<std::mutex> lock(state_->mutex);
         state_->healthy = false;
         state_->cv.wait(lock, [this] { return state_->active_callbacks == 0; });
     }
 
-    bool IsHealthy() const override {
+    bool is_healthy() const override {
         if (state_->on_health_check) {
             state_->on_health_check();
         }
@@ -139,7 +139,7 @@ class ControlledReaderStore : public MockOpLogStore {
         std::shared_ptr<ControlledNotifierState> state)
         : state_(std::move(state)) {}
 
-    std::unique_ptr<OpLogChangeNotifier> CreateChangeNotifier(
+    std::unique_ptr<OpLogChangeNotifier> create_change_notifier(
         const std::string&, size_t poll_batch_size) override {
         std::lock_guard<std::mutex> lock(state_->mutex);
         state_->poll_batch_size = poll_batch_size;
@@ -160,7 +160,7 @@ class ForcedTrimLocalFsOpLogStore : public LocalFsOpLogStore {
                             /*poll_interval_ms=*/10),
           trimmed_sequence_id_(trimmed_sequence_id) {}
 
-    ErrorCode GetTrimmedSequenceId(uint64_t& sequence_id) override {
+    ErrorCode get_trimmed_sequence_id(uint64_t& sequence_id) override {
         sequence_id = trimmed_sequence_id_;
         return ErrorCode::OK;
     }
@@ -198,7 +198,7 @@ void InjectNotifierErrors(const std::shared_ptr<ControlledNotifierState>& state,
 
 class FlakySnapshotRpcService {
    public:
-    BeginStandbySnapshotResponse BeginSnapshot(
+    BeginStandbySnapshotResponse begin_snapshot(
         const BeginStandbySnapshotRequest& request) {
         BeginStandbySnapshotResponse response;
         if (request.cluster_id != CLUSTER_ID) {
@@ -212,7 +212,7 @@ class FlakySnapshotRpcService {
         return response;
     }
 
-    StandbySnapshotChunkResponse GetSnapshotChunk(
+    StandbySnapshotChunkResponse get_snapshot_chunk(
         const StandbySnapshotChunkRequest& request) {
         EXPECT_EQ(request.session_id, SESSION_ID);
         EXPECT_EQ(request.object_offset, 0u);
@@ -243,7 +243,7 @@ class FlakySnapshotRpcService {
         return response;
     }
 
-    int32_t EndSnapshot(const EndStandbySnapshotRequest& request) {
+    int32_t end_snapshot(const EndStandbySnapshotRequest& request) {
         EXPECT_EQ(request.session_id, SESSION_ID);
         ++end_requests;
         return ToInt(ErrorCode::OK);
@@ -275,18 +275,18 @@ class SnapshotServer {
    public:
     explicit SnapshotServer(P2PHotStandbyService& source)
         : service_(&source), server_(1, 0) {
-        server_.register_handler<&P2PStandbySnapshotService::BeginSnapshot,
-                                 &P2PStandbySnapshotService::GetSnapshotChunk,
-                                 &P2PStandbySnapshotService::EndSnapshot>(
+        server_.register_handler<&P2PStandbySnapshotService::begin_snapshot,
+                                 &P2PStandbySnapshotService::get_snapshot_chunk,
+                                 &P2PStandbySnapshotService::end_snapshot>(
             &service_);
     }
 
     ~SnapshotServer() { server_.stop(); }
 
-    bool Start() { return !server_.async_start().hasResult(); }
-    uint16_t Port() const { return server_.port(); }
-    std::string Endpoint() const {
-        return "127.0.0.1:" + std::to_string(Port());
+    bool start() { return !server_.async_start().hasResult(); }
+    uint16_t port() const { return server_.port(); }
+    std::string endpoint() const {
+        return "127.0.0.1:" + std::to_string(port());
     }
 
    private:
@@ -308,13 +308,13 @@ class SnapshotSourceServer {
         }
     }
 
-    bool Start() {
+    bool start() {
         auto start_result = server_.async_start();
         started_ = !start_result.hasResult();
         return started_;
     }
 
-    std::string Endpoint() const {
+    std::string endpoint() const {
         return "127.0.0.1:" + std::to_string(port_);
     }
 
@@ -402,9 +402,9 @@ class P2PHotStandbyServiceTest : public ::testing::Test {
         while (std::chrono::steady_clock::now() < deadline) {
             LocalFsOpLogStore reader(CLUSTER_ID, test_dir_.string(),
                                      /*enable_batch_write=*/false);
-            if (reader.Init() == ErrorCode::OK) {
+            if (reader.init() == ErrorCode::OK) {
                 OpLogEntry entry;
-                if (reader.ReadOpLog(sequence_id, entry) == ErrorCode::OK) {
+                if (reader.read_op_log(sequence_id, entry) == ErrorCode::OK) {
                     return true;
                 }
             }
@@ -420,11 +420,11 @@ class P2PHotStandbyServiceTest : public ::testing::Test {
         req.ip_address = "127.0.0.1";
         req.rpc_port = 50051;
         req.segments = {segment};
-        auto result = service.RegisterClient(req);
+        auto result = service.register_client(req);
         ASSERT_TRUE(result.has_value()) << ToString(result.error());
         ASSERT_TRUE(
             service
-                .Heartbeat({.client_id = client_id,
+                .heartbeat({.client_id = client_id,
                             .service_state = P2PClientServiceState::ONLINE})
                 .has_value());
     }
@@ -437,7 +437,7 @@ class P2PHotStandbyServiceTest : public ::testing::Test {
         req.client_id = client_id;
         req.segment_id = segment_id;
         req.object_size = size;
-        auto result = service.PublishRoute(req);
+        auto result = service.publish_route(req);
         ASSERT_TRUE(result.has_value()) << ToString(result.error());
     }
 
@@ -447,7 +447,7 @@ class P2PHotStandbyServiceTest : public ::testing::Test {
         req.key = key;
         req.client_id = client_id;
         req.segment_id = segment_id;
-        auto result = service.WithdrawRoute(req);
+        auto result = service.withdraw_route(req);
         ASSERT_TRUE(result.has_value()) << ToString(result.error());
     }
 
@@ -462,12 +462,12 @@ TEST_F(P2PHotStandbyServiceTest, UsesConfiguredOpLogPollBatchSize) {
     P2PHotStandbyService standby(
         config, [&] { return std::make_unique<ControlledReaderStore>(state); });
 
-    ASSERT_EQ(standby.Start(), ErrorCode::OK);
+    ASSERT_EQ(standby.start(), ErrorCode::OK);
     {
         std::lock_guard<std::mutex> lock(state->mutex);
         EXPECT_EQ(7u, state->poll_batch_size);
     }
-    standby.Stop();
+    standby.stop();
 }
 
 TEST_F(P2PHotStandbyServiceTest, SyncStatusDistinguishesUnknownLatestFromZero) {
@@ -477,9 +477,9 @@ TEST_F(P2PHotStandbyServiceTest, SyncStatusDistinguishesUnknownLatestFromZero) {
                                  bool& fail)
             : ControlledReaderStore(std::move(state)), fail_(fail) {}
 
-        ErrorCode GetLatestSequenceId(uint64_t& latest) override {
+        ErrorCode get_latest_sequence_id(uint64_t& latest) override {
             return fail_ ? ErrorCode::INTERNAL_ERROR
-                         : MockOpLogStore::GetLatestSequenceId(latest);
+                         : MockOpLogStore::get_latest_sequence_id(latest);
         }
 
        private:
@@ -491,15 +491,15 @@ TEST_F(P2PHotStandbyServiceTest, SyncStatusDistinguishesUnknownLatestFromZero) {
     P2PHotStandbyService standby(make_standby_config_(), [&] {
         return std::make_unique<UnknownLatestReaderStore>(state, fail_latest);
     });
-    ASSERT_EQ(standby.Start(), ErrorCode::OK);
-    EXPECT_TRUE(standby.GetSyncStatus().primary_seq_id_known);
-    EXPECT_EQ(standby.GetSyncStatus().primary_seq_id, 0u);
+    ASSERT_EQ(standby.start(), ErrorCode::OK);
+    EXPECT_TRUE(standby.get_sync_status().primary_seq_id_known);
+    EXPECT_EQ(standby.get_sync_status().primary_seq_id, 0u);
     fail_latest = true;
-    EXPECT_FALSE(standby.GetSyncStatus().primary_seq_id_known);
+    EXPECT_FALSE(standby.get_sync_status().primary_seq_id_known);
     fail_latest = false;
-    EXPECT_TRUE(standby.GetSyncStatus().primary_seq_id_known);
-    standby.Stop();
-    EXPECT_FALSE(standby.GetSyncStatus().primary_seq_id_known);
+    EXPECT_TRUE(standby.get_sync_status().primary_seq_id_known);
+    standby.stop();
+    EXPECT_FALSE(standby.get_sync_status().primary_seq_id_known);
 }
 
 TEST_F(P2PHotStandbyServiceTest, ReplicatesMasterWrittenP2POpLog) {
@@ -511,12 +511,12 @@ TEST_F(P2PHotStandbyServiceTest, ReplicatesMasterWrittenP2POpLog) {
     publish_route_(master, "key-a", client_id, segment_id, 1234);
 
     P2PHotStandbyService standby(make_standby_config_());
-    ASSERT_EQ(standby.Start(), ErrorCode::OK);
+    ASSERT_EQ(standby.start(), ErrorCode::OK);
     ASSERT_TRUE(
-        standby.WaitForAppliedSequence(2, std::chrono::milliseconds(2000)));
-    standby.Stop();
+        standby.wait_for_applied_sequence(2, std::chrono::milliseconds(2000)));
+    standby.stop();
 
-    auto exported = standby.ExportMetadata();
+    auto exported = standby.export_metadata();
     auto client_it = exported.clients.find(client_id);
     ASSERT_NE(client_it, exported.clients.end());
     EXPECT_EQ(client_it->second.ip_address, "127.0.0.1");
@@ -540,50 +540,50 @@ TEST_F(P2PHotStandbyServiceTest, BootstrapsFromStandbySnapshotSource) {
     publish_route_(master, "snapshot-key", client_id, segment_id, 8192);
 
     P2PHotStandbyService source(make_standby_config_());
-    ASSERT_EQ(source.Start(), ErrorCode::OK);
+    ASSERT_EQ(source.start(), ErrorCode::OK);
     ASSERT_TRUE(
-        source.WaitForAppliedSequence(2, std::chrono::milliseconds(2000)));
+        source.wait_for_applied_sequence(2, std::chrono::milliseconds(2000)));
     SnapshotServer snapshot(source);
-    ASSERT_TRUE(snapshot.Start());
+    ASSERT_TRUE(snapshot.start());
 
     auto target_config = make_standby_config_();
-    target_config.snapshot_source_endpoints = {snapshot.Endpoint()};
+    target_config.snapshot_source_endpoints = {snapshot.endpoint()};
     target_config.snapshot_chunk_size = 1;
     P2PHotStandbyService target(target_config);
-    ASSERT_EQ(target.Start(), ErrorCode::OK);
-    ASSERT_GE(target.GetLatestAppliedSequenceId(), 2);
+    ASSERT_EQ(target.start(), ErrorCode::OK);
+    ASSERT_GE(target.get_latest_applied_sequence_id(), 2);
 
-    auto exported = target.ExportMetadata();
+    auto exported = target.export_metadata();
     ASSERT_NE(exported.clients.find(client_id), exported.clients.end());
     auto object = exported.routes.find("snapshot-key");
     ASSERT_NE(object, exported.routes.end());
     EXPECT_EQ(object->second.object_size, 8192);
     ASSERT_EQ(object->second.locations.size(), 1);
 
-    target.Stop();
-    source.Stop();
+    target.stop();
+    source.stop();
 }
 
 TEST_F(P2PHotStandbyServiceTest,
        SnapshotBootstrapSucceedsAfterTransientChunkError) {
     FlakySnapshotRpcService rpc_service;
     coro_rpc::coro_rpc_server server(1, 0, "127.0.0.1");
-    server.register_handler<&FlakySnapshotRpcService::BeginSnapshot>(
+    server.register_handler<&FlakySnapshotRpcService::begin_snapshot>(
         &rpc_service,
-        coro_rpc::func_id<&P2PStandbySnapshotService::BeginSnapshot>());
-    server.register_handler<&FlakySnapshotRpcService::GetSnapshotChunk>(
+        coro_rpc::func_id<&P2PStandbySnapshotService::begin_snapshot>());
+    server.register_handler<&FlakySnapshotRpcService::get_snapshot_chunk>(
         &rpc_service,
-        coro_rpc::func_id<&P2PStandbySnapshotService::GetSnapshotChunk>());
-    server.register_handler<&FlakySnapshotRpcService::EndSnapshot>(
+        coro_rpc::func_id<&P2PStandbySnapshotService::get_snapshot_chunk>());
+    server.register_handler<&FlakySnapshotRpcService::end_snapshot>(
         &rpc_service,
-        coro_rpc::func_id<&P2PStandbySnapshotService::EndSnapshot>());
+        coro_rpc::func_id<&P2PStandbySnapshotService::end_snapshot>());
     auto start_result = server.async_start();
     ASSERT_FALSE(start_result.hasResult());
 
     P2PStandbyMetadataStore target;
     uint64_t baseline_sequence_id = 0;
     P2PStandbySnapshotClient client;
-    const auto result = client.Bootstrap(
+    const auto result = client.bootstrap(
         "127.0.0.1:" + std::to_string(server.port()), CLUSTER_ID, &target,
         baseline_sequence_id, /*chunk_size=*/1);
     server.stop();
@@ -594,7 +594,7 @@ TEST_F(P2PHotStandbyServiceTest,
     EXPECT_EQ(rpc_service.chunk_requests.load(), 2);
     EXPECT_EQ(rpc_service.end_requests.load(), 1);
 
-    auto exported = target.ExportMetadata();
+    auto exported = target.export_metadata();
     ASSERT_NE(exported.clients.find(FlakySnapshotRpcService::CLIENT_ID),
               exported.clients.end());
     auto object = exported.routes.find(FlakySnapshotRpcService::OBJECT_KEY);
@@ -610,68 +610,68 @@ TEST_F(P2PHotStandbyServiceTest,
     register_client_(primary, client_id, make_segment_(segment_id));
     publish_route_(primary, "primary-snapshot-key", client_id, segment_id,
                    8192);
-    ASSERT_EQ(primary.GetLatestOpLogSequenceId(), 2u);
+    ASSERT_EQ(primary.get_latest_op_log_sequence_id(), 2u);
 
     P2PStandbyMetadataStore stale_store;
     const UUID stale_client_id{15, 15};
     const UUID stale_segment_id{16, 16};
-    stale_store.RegisterClient(stale_client_id, "127.0.0.1", 50052,
-                               {make_segment_(stale_segment_id)});
-    stale_store.PublishRoute("stale-handoff-key",
-                             {stale_client_id, stale_segment_id}, 1024, 1);
+    stale_store.register_client(stale_client_id, "127.0.0.1", 50052,
+                                {make_segment_(stale_segment_id)});
+    stale_store.publish_route("stale-handoff-key",
+                              {stale_client_id, stale_segment_id}, 1024, 1);
     {
-        auto stale_metadata = stale_store.ExportMetadata();
+        auto stale_metadata = stale_store.export_metadata();
         P2PHotStandbyService current_target(
             make_standby_config_(), [&]() -> std::unique_ptr<OpLogStore> {
                 auto store = std::make_unique<ForcedTrimLocalFsOpLogStore>(
                     CLUSTER_ID, test_dir_.string(), /*trimmed_sequence_id=*/2);
-                if (store->Init() != ErrorCode::OK) {
+                if (store->init() != ErrorCode::OK) {
                     return nullptr;
                 }
                 return store;
             });
-        ASSERT_EQ(current_target.Start(/*baseline_sequence_id=*/2u,
+        ASSERT_EQ(current_target.start(/*baseline_sequence_id=*/2u,
                                        std::move(stale_metadata)),
                   ErrorCode::OK);
-        auto exported = current_target.ExportMetadata();
+        auto exported = current_target.export_metadata();
         EXPECT_NE(exported.routes.find("stale-handoff-key"),
                   exported.routes.end());
         EXPECT_EQ(exported.routes.find("primary-snapshot-key"),
                   exported.routes.end());
-        current_target.Stop();
+        current_target.stop();
     }
 
     const auto port = AllocateLoopbackPort();
     ASSERT_NE(port, 0u);
     SnapshotSourceServer server(
         port, MakeP2PPrimarySnapshotSource(CLUSTER_ID, &primary));
-    ASSERT_TRUE(server.Start());
+    ASSERT_TRUE(server.start());
 
     auto target_config = make_standby_config_();
-    target_config.snapshot_source_endpoints = {server.Endpoint()};
+    target_config.snapshot_source_endpoints = {server.endpoint()};
     target_config.snapshot_chunk_size = 1;
     P2PHotStandbyService target(target_config, [&]() {
         auto store = std::make_unique<ForcedTrimLocalFsOpLogStore>(
             CLUSTER_ID, test_dir_.string(), /*trimmed_sequence_id=*/2);
-        if (store->Init() != ErrorCode::OK) {
+        if (store->init() != ErrorCode::OK) {
             return std::unique_ptr<OpLogStore>();
         }
         return std::unique_ptr<OpLogStore>(std::move(store));
     });
 
-    auto stale_metadata = stale_store.ExportMetadata();
+    auto stale_metadata = stale_store.export_metadata();
     ASSERT_EQ(
-        target.Start(/*baseline_sequence_id=*/1u, std::move(stale_metadata)),
+        target.start(/*baseline_sequence_id=*/1u, std::move(stale_metadata)),
         ErrorCode::OK);
-    EXPECT_GE(target.GetLatestAppliedSequenceId(), 2u);
-    auto exported = target.ExportMetadata();
+    EXPECT_GE(target.get_latest_applied_sequence_id(), 2u);
+    auto exported = target.export_metadata();
     EXPECT_EQ(exported.routes.find("stale-handoff-key"), exported.routes.end());
     EXPECT_EQ(exported.clients.find(stale_client_id), exported.clients.end());
     EXPECT_NE(exported.routes.find("primary-snapshot-key"),
               exported.routes.end());
     EXPECT_NE(exported.clients.find(client_id), exported.clients.end());
 
-    target.Stop();
+    target.stop();
 }
 
 TEST_F(P2PHotStandbyServiceTest,
@@ -688,23 +688,23 @@ TEST_F(P2PHotStandbyServiceTest,
     SnapshotSourceServer server(
         port, MakeP2PPrimarySnapshotSource(CLUSTER_ID, &primary));
     auto target_config = make_standby_config_();
-    target_config.snapshot_source_endpoints = {server.Endpoint()};
+    target_config.snapshot_source_endpoints = {server.endpoint()};
     P2PHotStandbyService target(target_config);
     auto start_future =
-        std::async(std::launch::async, [&] { return target.Start(); });
+        std::async(std::launch::async, [&] { return target.start(); });
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     ASSERT_NE(start_future.wait_for(std::chrono::milliseconds(0)),
               std::future_status::ready);
 
-    ASSERT_TRUE(server.Start());
+    ASSERT_TRUE(server.start());
     ASSERT_EQ(start_future.wait_for(std::chrono::seconds(10)),
               std::future_status::ready);
     ASSERT_EQ(start_future.get(), ErrorCode::OK);
-    auto exported = target.ExportMetadata();
+    auto exported = target.export_metadata();
     EXPECT_NE(exported.routes.find("delayed-primary-snapshot-key"),
               exported.routes.end());
 
-    target.Stop();
+    target.stop();
 }
 
 TEST_F(P2PHotStandbyServiceTest,
@@ -716,27 +716,27 @@ TEST_F(P2PHotStandbyServiceTest,
     publish_route_(master, "before-snapshot", client_id, segment_id, 4096);
 
     P2PHotStandbyService source(make_standby_config_());
-    ASSERT_EQ(source.Start(), ErrorCode::OK);
+    ASSERT_EQ(source.start(), ErrorCode::OK);
     ASSERT_TRUE(
-        source.WaitForAppliedSequence(2, std::chrono::milliseconds(2000)));
+        source.wait_for_applied_sequence(2, std::chrono::milliseconds(2000)));
 
     P2PStandbySnapshotService snapshot(&source);
-    auto begin = snapshot.BeginSnapshot({CLUSTER_ID});
+    auto begin = snapshot.begin_snapshot({CLUSTER_ID});
     ASSERT_EQ(FromInt(begin.error_code), ErrorCode::OK);
     EXPECT_EQ(begin.baseline_sequence_id, 2);
 
     publish_route_(master, "after-snapshot", client_id, segment_id, 8192);
     ASSERT_TRUE(
-        source.WaitForAppliedSequence(3, std::chrono::milliseconds(2000)));
+        source.wait_for_applied_sequence(3, std::chrono::milliseconds(2000)));
 
-    auto chunk = snapshot.GetSnapshotChunk(
+    auto chunk = snapshot.get_snapshot_chunk(
         {begin.session_id, /*object_offset=*/0, /*client_offset=*/0,
          /*limit=*/100});
     ASSERT_EQ(FromInt(chunk.error_code), ErrorCode::OK);
     ASSERT_TRUE(chunk.done);
     ASSERT_EQ(chunk.objects.size(), 1);
     EXPECT_EQ(chunk.objects.front().key, "before-snapshot");
-    EXPECT_EQ(snapshot.EndSnapshot({begin.session_id}), ToInt(ErrorCode::OK));
+    EXPECT_EQ(snapshot.end_snapshot({begin.session_id}), ToInt(ErrorCode::OK));
 }
 
 TEST_F(P2PHotStandbyServiceTest,
@@ -753,10 +753,10 @@ TEST_F(P2PHotStandbyServiceTest,
     source.get_cluster_id = [] { return std::string(CLUSTER_ID); };
     source.is_ready = [] { return true; };
     source.get_baseline_sequence_id = [&primary] {
-        return primary.GetLatestOpLogSequenceId();
+        return primary.get_latest_op_log_sequence_id();
     };
     source.list_object_keys = [&] {
-        auto keys = primary.ListSnapshotObjectKeys();
+        auto keys = primary.list_snapshot_object_keys();
         bool expected = false;
         if (wrote_after_begin.compare_exchange_strong(expected, true)) {
             P2PPublishRouteRequest req;
@@ -764,36 +764,36 @@ TEST_F(P2PHotStandbyServiceTest,
             req.client_id = client_id;
             req.segment_id = segment_id;
             req.object_size = 8192;
-            auto result = primary.PublishRoute(req);
+            auto result = primary.publish_route(req);
             EXPECT_TRUE(result.has_value()) << ToString(result.error());
         }
         return keys;
     };
     source.list_client_ids = [&primary] {
-        return primary.ListSnapshotClientIds();
+        return primary.list_snapshot_client_ids();
     };
     source.get_object_metadata = [&primary](const std::string& key) {
-        return primary.GetSnapshotObjectMetadata(key);
+        return primary.get_snapshot_object_metadata(key);
     };
     source.get_client_info = [&primary](const UUID& id) {
-        return primary.GetSnapshotClientInfo(id);
+        return primary.get_snapshot_client_info(id);
     };
 
     const auto port = AllocateLoopbackPort();
     ASSERT_NE(port, 0u);
     SnapshotSourceServer server(port, std::move(source));
-    ASSERT_TRUE(server.Start());
+    ASSERT_TRUE(server.start());
 
     auto target_config = make_standby_config_();
-    target_config.snapshot_source_endpoints = {server.Endpoint()};
+    target_config.snapshot_source_endpoints = {server.endpoint()};
     target_config.snapshot_chunk_size = 1;
     P2PHotStandbyService target(target_config);
-    ASSERT_EQ(target.Start(), ErrorCode::OK);
+    ASSERT_EQ(target.start(), ErrorCode::OK);
     ASSERT_TRUE(wrote_after_begin.load());
     ASSERT_TRUE(
-        target.WaitForAppliedSequence(3, std::chrono::milliseconds(2000)));
+        target.wait_for_applied_sequence(3, std::chrono::milliseconds(2000)));
 
-    auto exported = target.ExportMetadata();
+    auto exported = target.export_metadata();
     auto before = exported.routes.find("before-primary-snapshot");
     ASSERT_NE(before, exported.routes.end());
     EXPECT_EQ(before->second.object_size, 4096u);
@@ -801,7 +801,7 @@ TEST_F(P2PHotStandbyServiceTest,
     ASSERT_NE(after, exported.routes.end());
     EXPECT_EQ(after->second.object_size, 8192u);
 
-    target.Stop();
+    target.stop();
 }
 
 TEST_F(P2PHotStandbyServiceTest, PrimarySnapshotSourceServesCurrentMetadata) {
@@ -815,13 +815,13 @@ TEST_F(P2PHotStandbyServiceTest, PrimarySnapshotSourceServesCurrentMetadata) {
     P2PStandbySnapshotService::Source source =
         MakeP2PPrimarySnapshotSource(CLUSTER_ID, &master);
     P2PStandbySnapshotService snapshot(std::move(source));
-    auto begin = snapshot.BeginSnapshot({CLUSTER_ID});
+    auto begin = snapshot.begin_snapshot({CLUSTER_ID});
     ASSERT_EQ(FromInt(begin.error_code), ErrorCode::OK);
     EXPECT_EQ(begin.baseline_sequence_id, 2);
     EXPECT_EQ(begin.object_count, 1);
     EXPECT_EQ(begin.client_count, 1);
 
-    auto chunk = snapshot.GetSnapshotChunk(
+    auto chunk = snapshot.get_snapshot_chunk(
         {begin.session_id, /*object_offset=*/0, /*client_offset=*/0,
          /*limit=*/1});
     ASSERT_EQ(FromInt(chunk.error_code), ErrorCode::OK);
@@ -851,8 +851,9 @@ TEST_F(P2PHotStandbyServiceTest,
     register_client_(primary, client_id, make_segment_(segment_id));
     publish_route_(primary, "handoff-before", client_id, segment_id, 4096);
 
-    auto handoff_metadata = primary.ExportMetadataForStandby();
-    const uint64_t handoff_sequence_id = primary.GetLatestOpLogSequenceId();
+    auto handoff_metadata = primary.export_metadata_for_standby();
+    const uint64_t handoff_sequence_id =
+        primary.get_latest_op_log_sequence_id();
     ASSERT_GT(handoff_sequence_id, 0u);
     ASSERT_NE(handoff_metadata.clients.find(client_id),
               handoff_metadata.clients.end());
@@ -860,16 +861,16 @@ TEST_F(P2PHotStandbyServiceTest,
               handoff_metadata.routes.end());
 
     publish_route_(primary, "handoff-after", client_id, segment_id, 8192);
-    const uint64_t catch_up_target = primary.GetLatestOpLogSequenceId();
+    const uint64_t catch_up_target = primary.get_latest_op_log_sequence_id();
     ASSERT_GT(catch_up_target, handoff_sequence_id);
 
     P2PHotStandbyService standby(make_standby_config_());
-    ASSERT_EQ(standby.Start(handoff_sequence_id, std::move(handoff_metadata)),
+    ASSERT_EQ(standby.start(handoff_sequence_id, std::move(handoff_metadata)),
               ErrorCode::OK);
-    ASSERT_TRUE(standby.WaitForAppliedSequence(
+    ASSERT_TRUE(standby.wait_for_applied_sequence(
         catch_up_target, std::chrono::milliseconds(2000)));
 
-    auto exported = standby.ExportMetadata();
+    auto exported = standby.export_metadata();
     ASSERT_NE(exported.clients.find(client_id), exported.clients.end());
     auto before = exported.routes.find("handoff-before");
     ASSERT_NE(before, exported.routes.end());
@@ -878,7 +879,7 @@ TEST_F(P2PHotStandbyServiceTest,
     ASSERT_NE(after, exported.routes.end());
     EXPECT_EQ(after->second.object_size, 8192);
 
-    standby.Stop();
+    standby.stop();
 }
 
 TEST_F(P2PHotStandbyServiceTest,
@@ -893,10 +894,11 @@ TEST_F(P2PHotStandbyServiceTest,
     register_client_(primary, base_client_id, make_segment_(base_segment_id));
     publish_route_(primary, "committed-key", base_client_id, base_segment_id,
                    2048);
-    const uint64_t committed_sequence_id = primary.GetLatestOpLogSequenceId();
+    const uint64_t committed_sequence_id =
+        primary.get_latest_op_log_sequence_id();
     ASSERT_EQ(committed_sequence_id, 2u);
 
-    auto mount_result = primary.MountSegment(
+    auto mount_result = primary.mount_segment(
         make_segment_(uncommitted_segment_id), base_client_id);
     ASSERT_TRUE(mount_result.has_value()) << ToString(mount_result.error());
     publish_route_(primary, "uncommitted-segment-key", base_client_id,
@@ -905,10 +907,10 @@ TEST_F(P2PHotStandbyServiceTest,
                      make_segment_(uncommitted_client_segment_id));
     publish_route_(primary, "uncommitted-client-key", uncommitted_client_id,
                    uncommitted_client_segment_id, 8192);
-    ASSERT_GT(primary.GetLatestOpLogSequenceId(), committed_sequence_id);
+    ASSERT_GT(primary.get_latest_op_log_sequence_id(), committed_sequence_id);
 
-    auto handoff =
-        primary.ExportLocalCommittedMetadataForStandby(committed_sequence_id);
+    auto handoff = primary.export_local_committed_metadata_for_standby(
+        committed_sequence_id);
     ASSERT_TRUE(handoff.has_value()) << ToString(handoff.error());
 
     ASSERT_EQ(handoff->clients.size(), 1u);
@@ -938,14 +940,16 @@ TEST_F(P2PHotStandbyServiceTest,
 
     register_client_(primary, client_id, make_segment_(segment_id));
     publish_route_(primary, "withdraw-like-key", client_id, segment_id, 2048);
-    const uint64_t committed_sequence_id = primary.GetLatestOpLogSequenceId();
+    const uint64_t committed_sequence_id =
+        primary.get_latest_op_log_sequence_id();
     ASSERT_EQ(committed_sequence_id, 2u);
 
     withdraw_route_(primary, "withdraw-like-key", client_id, segment_id);
-    ASSERT_EQ(primary.GetLatestOpLogSequenceId(), committed_sequence_id + 1);
+    ASSERT_EQ(primary.get_latest_op_log_sequence_id(),
+              committed_sequence_id + 1);
 
-    auto handoff =
-        primary.ExportLocalCommittedMetadataForStandby(committed_sequence_id);
+    auto handoff = primary.export_local_committed_metadata_for_standby(
+        committed_sequence_id);
     ASSERT_FALSE(handoff.has_value());
     EXPECT_EQ(handoff.error(), ErrorCode::INTERNAL_ERROR);
 }
@@ -953,17 +957,17 @@ TEST_F(P2PHotStandbyServiceTest,
 TEST_F(P2PHotStandbyServiceTest,
        LocalCommittedHandoffRejectsWhenBufferedEntriesAreUnavailable) {
     P2PMasterService primary(make_master_config_());
-    auto* manager = primary.GetOpLogManager();
+    auto* manager = primary.get_op_log_manager();
     ASSERT_NE(manager, nullptr);
-    manager->SetOpLogStore(nullptr);
+    manager->set_op_log_store(nullptr);
 
     constexpr size_t ENTRIES_TO_EXHAUST_BOUNDED_BUFFER = 100001;
     for (size_t i = 0; i < ENTRIES_TO_EXHAUST_BOUNDED_BUFFER; ++i) {
-        manager->Append(OP_TYPE_PUBLISH_ROUTE, "buffered-entry");
+        manager->append(OP_TYPE_PUBLISH_ROUTE, "buffered-entry");
     }
 
     auto handoff =
-        primary.ExportLocalCommittedMetadataForStandby(/*sequence_id=*/0);
+        primary.export_local_committed_metadata_for_standby(/*sequence_id=*/0);
     ASSERT_FALSE(handoff.has_value());
     EXPECT_EQ(handoff.error(), ErrorCode::OPLOG_ENTRY_NOT_FOUND);
 }
@@ -1083,10 +1087,10 @@ TEST_F(P2PHotStandbyServiceTest,
     // Exercise a whole log interval without relying on counters left by other
     // tests. No network or retry sleeps are needed for invalid endpoints.
     for (int i = 0; i < 51; ++i) {
-        ASSERT_EQ(P2PHotStandbyServiceTestAccess::ResyncFromSnapshot(standby),
+        ASSERT_EQ(P2PHotStandbyServiceTestAccess::resync_from_snapshot(standby),
                   ErrorCode::INTERNAL_ERROR);
     }
-    const auto messages = logs.Messages();
+    const auto messages = logs.messages();
     ASSERT_GE(messages.size(), 1u);
     ASSERT_LE(messages.size(), 2u);
     for (const auto& [severity, message] : messages) {
@@ -1111,10 +1115,10 @@ TEST_F(P2PHotStandbyServiceTest, SnapshotFailureSummaryBoundsReportedSources) {
     P2PHotStandbyService standby(config);
     ScopedRecoveryLogCapture logs;
     for (int i = 0; i < 51; ++i) {
-        ASSERT_EQ(P2PHotStandbyServiceTestAccess::ResyncFromSnapshot(standby),
+        ASSERT_EQ(P2PHotStandbyServiceTestAccess::resync_from_snapshot(standby),
                   ErrorCode::INTERNAL_ERROR);
     }
-    const auto messages = logs.Messages();
+    const auto messages = logs.messages();
     ASSERT_GE(messages.size(), 1u);
     ASSERT_LE(messages.size(), 2u);
     for (const auto& [severity, message] : messages) {
@@ -1135,10 +1139,10 @@ TEST_F(P2PHotStandbyServiceTest, MissingSnapshotSourcesAreRateLimited) {
     P2PHotStandbyService standby(make_standby_config_());
     ScopedRecoveryLogCapture logs;
     for (int i = 0; i < 51; ++i) {
-        ASSERT_EQ(P2PHotStandbyServiceTestAccess::ResyncFromSnapshot(standby),
+        ASSERT_EQ(P2PHotStandbyServiceTestAccess::resync_from_snapshot(standby),
                   ErrorCode::INTERNAL_ERROR);
     }
-    const auto messages = logs.Messages();
+    const auto messages = logs.messages();
     ASSERT_GE(messages.size(), 1u);
     ASSERT_LE(messages.size(), 2u);
     for (const auto& [severity, message] : messages) {
@@ -1151,43 +1155,43 @@ TEST_F(P2PHotStandbyServiceTest, MissingSnapshotSourcesAreRateLimited) {
 TEST_F(P2PHotStandbyServiceTest,
        SnapshotRejectsInvalidChunksAndLimitsSessions) {
     P2PHotStandbyService source(make_standby_config_());
-    ASSERT_EQ(source.Start(), ErrorCode::OK);
+    ASSERT_EQ(source.start(), ErrorCode::OK);
 
     P2PStandbySnapshotService snapshot(&source);
     std::vector<std::string> session_ids;
     for (size_t i = 0; i < MAX_STANDBY_SNAPSHOT_SESSIONS; ++i) {
-        auto begin = snapshot.BeginSnapshot({CLUSTER_ID});
+        auto begin = snapshot.begin_snapshot({CLUSTER_ID});
         ASSERT_EQ(FromInt(begin.error_code), ErrorCode::OK);
         session_ids.push_back(std::move(begin.session_id));
     }
 
-    auto excess_session = snapshot.BeginSnapshot({CLUSTER_ID});
+    auto excess_session = snapshot.begin_snapshot({CLUSTER_ID});
     EXPECT_EQ(FromInt(excess_session.error_code),
               ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
 
-    auto oversized_chunk = snapshot.GetSnapshotChunk(
+    auto oversized_chunk = snapshot.get_snapshot_chunk(
         {session_ids.front(), 0, 0, MAX_STANDBY_SNAPSHOT_CHUNK_SIZE + 1});
     EXPECT_EQ(FromInt(oversized_chunk.error_code), ErrorCode::INVALID_PARAMS);
 
     auto invalid_offset =
-        snapshot.GetSnapshotChunk({session_ids.front(), 1, 0, 1});
+        snapshot.get_snapshot_chunk({session_ids.front(), 1, 0, 1});
     EXPECT_EQ(FromInt(invalid_offset.error_code), ErrorCode::INVALID_PARAMS);
 
-    ASSERT_EQ(snapshot.EndSnapshot({session_ids.front()}),
+    ASSERT_EQ(snapshot.end_snapshot({session_ids.front()}),
               ToInt(ErrorCode::OK));
-    auto replacement_session = snapshot.BeginSnapshot({CLUSTER_ID});
+    auto replacement_session = snapshot.begin_snapshot({CLUSTER_ID});
     EXPECT_EQ(FromInt(replacement_session.error_code), ErrorCode::OK);
-    source.Stop();
+    source.stop();
 }
 
 TEST_F(P2PHotStandbyServiceTest, SnapshotReadinessRequiresEnabledServer) {
     P2PHotStandbyService standby(make_standby_config_());
-    EXPECT_FALSE(standby.CanServeSnapshot());
-    ASSERT_EQ(standby.Start(), ErrorCode::OK);
-    EXPECT_TRUE(standby.IsReadyForSnapshot());
-    EXPECT_FALSE(standby.CanServeSnapshot());
-    standby.Stop();
-    EXPECT_FALSE(standby.CanServeSnapshot());
+    EXPECT_FALSE(standby.can_serve_snapshot());
+    ASSERT_EQ(standby.start(), ErrorCode::OK);
+    EXPECT_TRUE(standby.is_ready_for_snapshot());
+    EXPECT_FALSE(standby.can_serve_snapshot());
+    standby.stop();
+    EXPECT_FALSE(standby.can_serve_snapshot());
 }
 
 TEST_F(P2PHotStandbyServiceTest, SnapshotReadinessFollowsServerLifecycle) {
@@ -1195,43 +1199,43 @@ TEST_F(P2PHotStandbyServiceTest, SnapshotReadinessFollowsServerLifecycle) {
     config.snapshot_service_port = AllocateLoopbackPort();
     ASSERT_NE(config.snapshot_service_port, 0);
     P2PHotStandbyService standby(config);
-    EXPECT_FALSE(standby.CanServeSnapshot());
-    ASSERT_EQ(standby.Start(), ErrorCode::OK);
-    EXPECT_TRUE(standby.CanServeSnapshot());
+    EXPECT_FALSE(standby.can_serve_snapshot());
+    ASSERT_EQ(standby.start(), ErrorCode::OK);
+    EXPECT_TRUE(standby.can_serve_snapshot());
 
     P2PStandbySnapshotClient client;
     P2PStandbyMetadataStore metadata;
     uint64_t baseline = 0;
-    ASSERT_EQ(client.Bootstrap(
+    ASSERT_EQ(client.bootstrap(
                   "127.0.0.1:" + std::to_string(config.snapshot_service_port),
                   CLUSTER_ID, &metadata, baseline, 256),
               ErrorCode::OK);
-    ASSERT_EQ(standby.Promote(), ErrorCode::OK);
-    EXPECT_FALSE(standby.CanServeSnapshot());
-    standby.Stop();
-    EXPECT_FALSE(standby.CanServeSnapshot());
+    ASSERT_EQ(standby.promote(), ErrorCode::OK);
+    EXPECT_FALSE(standby.can_serve_snapshot());
+    standby.stop();
+    EXPECT_FALSE(standby.can_serve_snapshot());
 
-    ASSERT_EQ(standby.Start(), ErrorCode::OK);
-    EXPECT_TRUE(standby.CanServeSnapshot());
-    standby.Stop();
-    EXPECT_FALSE(standby.CanServeSnapshot());
+    ASSERT_EQ(standby.start(), ErrorCode::OK);
+    EXPECT_TRUE(standby.can_serve_snapshot());
+    standby.stop();
+    EXPECT_FALSE(standby.can_serve_snapshot());
 }
 
 TEST_F(P2PHotStandbyServiceTest, SnapshotServerRejectsOccupiedPort) {
     P2PHotStandbyService first(make_standby_config_());
-    ASSERT_EQ(first.Start(), ErrorCode::OK);
+    ASSERT_EQ(first.start(), ErrorCode::OK);
     SnapshotServer snapshot(first);
-    ASSERT_TRUE(snapshot.Start());
+    ASSERT_TRUE(snapshot.start());
 
     auto config = make_standby_config_();
-    config.snapshot_service_port = snapshot.Port();
+    config.snapshot_service_port = snapshot.port();
     P2PHotStandbyService second(config);
-    EXPECT_EQ(second.Start(), ErrorCode::INTERNAL_ERROR);
-    EXPECT_FALSE(second.CanServeSnapshot());
+    EXPECT_EQ(second.start(), ErrorCode::INTERNAL_ERROR);
+    EXPECT_FALSE(second.can_serve_snapshot());
 
-    second.Stop();
-    EXPECT_FALSE(second.CanServeSnapshot());
-    first.Stop();
+    second.stop();
+    EXPECT_FALSE(second.can_serve_snapshot());
+    first.stop();
 }
 
 TEST_F(P2PHotStandbyServiceTest, TrimSignalSwitchesToSnapshotResync) {
@@ -1242,11 +1246,11 @@ TEST_F(P2PHotStandbyServiceTest, TrimSignalSwitchesToSnapshotResync) {
     publish_route_(master, "trim-resync-key", client_id, segment_id, 4096);
 
     P2PHotStandbyService source(make_standby_config_());
-    ASSERT_EQ(source.Start(), ErrorCode::OK);
+    ASSERT_EQ(source.start(), ErrorCode::OK);
     ASSERT_TRUE(
-        source.WaitForAppliedSequence(2, std::chrono::milliseconds(2000)));
+        source.wait_for_applied_sequence(2, std::chrono::milliseconds(2000)));
     SnapshotServer snapshot(source);
-    ASSERT_TRUE(snapshot.Start());
+    ASSERT_TRUE(snapshot.start());
 
     std::mutex states_mutex;
     std::vector<std::shared_ptr<ControlledNotifierState>> states;
@@ -1260,9 +1264,9 @@ TEST_F(P2PHotStandbyServiceTest, TrimSignalSwitchesToSnapshotResync) {
     };
 
     auto target_config = make_standby_config_();
-    target_config.snapshot_source_endpoints = {snapshot.Endpoint()};
+    target_config.snapshot_source_endpoints = {snapshot.endpoint()};
     P2PHotStandbyService target(target_config, factory);
-    ASSERT_EQ(target.Start(), ErrorCode::OK);
+    ASSERT_EQ(target.start(), ErrorCode::OK);
 
     std::shared_ptr<ControlledNotifierState> initial_state;
     {
@@ -1280,13 +1284,13 @@ TEST_F(P2PHotStandbyServiceTest, TrimSignalSwitchesToSnapshotResync) {
             std::lock_guard<std::mutex> lock(states_mutex);
             state_count = states.size();
         }
-        if (state_count >= 3 && target.GetState() == StandbyState::WATCHING) {
+        if (state_count >= 3 && target.get_state() == StandbyState::WATCHING) {
             break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    EXPECT_EQ(target.GetState(), StandbyState::WATCHING);
-    auto exported = target.ExportMetadata();
+    EXPECT_EQ(target.get_state(), StandbyState::WATCHING);
+    auto exported = target.export_metadata();
     EXPECT_NE(exported.routes.find("trim-resync-key"), exported.routes.end());
 }
 
@@ -1298,41 +1302,41 @@ TEST_F(P2PHotStandbyServiceTest, RestartedWorkerResumesPendingSnapshotResync) {
     publish_route_(master, "before-resync", client_id, segment_id);
 
     P2PHotStandbyService source(make_standby_config_());
-    ASSERT_EQ(source.Start(), ErrorCode::OK);
-    ASSERT_TRUE(source.WaitForAppliedSequence(2));
+    ASSERT_EQ(source.start(), ErrorCode::OK);
+    ASSERT_TRUE(source.wait_for_applied_sequence(2));
     SnapshotServer snapshot(source);
-    ASSERT_TRUE(snapshot.Start());
+    ASSERT_TRUE(snapshot.start());
 
     auto initial_state = std::make_shared<ControlledNotifierState>();
     auto config = make_standby_config_();
-    config.snapshot_source_endpoints = {snapshot.Endpoint()};
+    config.snapshot_source_endpoints = {snapshot.endpoint()};
     P2PHotStandbyService standby(config, [&] {
         return std::make_unique<ControlledReaderStore>(initial_state);
     });
-    ASSERT_EQ(standby.Start(), ErrorCode::OK);
-    ASSERT_TRUE(standby.GetMetadataStore()->RouteExists("before-resync"));
+    ASSERT_EQ(standby.start(), ErrorCode::OK);
+    ASSERT_TRUE(standby.get_metadata_store()->route_exists("before-resync"));
 
     // A trim event can arrive while promotion has stopped the recovery worker.
     // Restart must recover from the retained state without another
     // notification.
-    P2PHotStandbyServiceTestAccess::StopRecoveryWorker(standby);
+    P2PHotStandbyServiceTestAccess::stop_recovery_worker(standby);
     publish_route_(master, "after-resync", client_id, segment_id);
-    ASSERT_TRUE(source.WaitForAppliedSequence(3));
+    ASSERT_TRUE(source.wait_for_applied_sequence(3));
     InjectNotifierErrors(initial_state, ErrorCode::OPLOG_TRIMMED);
-    ASSERT_EQ(standby.GetState(), StandbyState::SYNCING);
-    ASSERT_FALSE(standby.GetMetadataStore()->RouteExists("after-resync"));
-    P2PHotStandbyServiceTestAccess::StartRecoveryWorker(standby);
+    ASSERT_EQ(standby.get_state(), StandbyState::SYNCING);
+    ASSERT_FALSE(standby.get_metadata_store()->route_exists("after-resync"));
+    P2PHotStandbyServiceTestAccess::start_recovery_worker(standby);
 
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (standby.GetState() != StandbyState::WATCHING &&
+    while (standby.get_state() != StandbyState::WATCHING &&
            std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    EXPECT_EQ(standby.GetState(), StandbyState::WATCHING);
-    EXPECT_EQ(standby.GetLatestAppliedSequenceId(), 3);
-    EXPECT_TRUE(standby.GetMetadataStore()->RouteExists("before-resync"));
-    EXPECT_TRUE(standby.GetMetadataStore()->RouteExists("after-resync"));
+    EXPECT_EQ(standby.get_state(), StandbyState::WATCHING);
+    EXPECT_EQ(standby.get_latest_applied_sequence_id(), 3);
+    EXPECT_TRUE(standby.get_metadata_store()->route_exists("before-resync"));
+    EXPECT_TRUE(standby.get_metadata_store()->route_exists("after-resync"));
 }
 
 TEST_F(P2PHotStandbyServiceTest, RestartedWorkerResumesPendingReconnect) {
@@ -1342,20 +1346,20 @@ TEST_F(P2PHotStandbyServiceTest, RestartedWorkerResumesPendingReconnect) {
         ++readers_created;
         return std::make_unique<ControlledReaderStore>(initial_state);
     });
-    ASSERT_EQ(standby.Start(/*baseline_sequence_id=*/7), ErrorCode::OK);
-    P2PHotStandbyServiceTestAccess::StopRecoveryWorker(standby);
+    ASSERT_EQ(standby.start(/*baseline_sequence_id=*/7), ErrorCode::OK);
+    P2PHotStandbyServiceTestAccess::stop_recovery_worker(standby);
     EXPECT_EQ(readers_created.load(), 1);
     InjectNotifierErrors(initial_state, ErrorCode::INTERNAL_ERROR);
-    ASSERT_EQ(standby.GetState(), StandbyState::RECONNECTING);
-    P2PHotStandbyServiceTestAccess::StartRecoveryWorker(standby);
+    ASSERT_EQ(standby.get_state(), StandbyState::RECONNECTING);
+    P2PHotStandbyServiceTestAccess::start_recovery_worker(standby);
 
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (standby.GetState() != StandbyState::WATCHING &&
+    while (standby.get_state() != StandbyState::WATCHING &&
            std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    EXPECT_EQ(standby.GetState(), StandbyState::WATCHING);
+    EXPECT_EQ(standby.get_state(), StandbyState::WATCHING);
     EXPECT_EQ(readers_created.load(), 2);
     std::lock_guard<std::mutex> lock(initial_state->mutex);
     EXPECT_EQ(initial_state->start_sequence_id, 7);
@@ -1369,10 +1373,10 @@ TEST_F(P2PHotStandbyServiceTest, StopBeforeRecoveryAcquiresMetadataLock) {
         ++readers_created;
         return std::make_unique<ControlledReaderStore>(initial_state);
     });
-    ASSERT_EQ(standby.Start(/*baseline_sequence_id=*/7), ErrorCode::OK);
-    P2PHotStandbyServiceTestAccess::StopRecoveryWorker(standby);
+    ASSERT_EQ(standby.start(/*baseline_sequence_id=*/7), ErrorCode::OK);
+    P2PHotStandbyServiceTestAccess::stop_recovery_worker(standby);
     InjectNotifierErrors(initial_state, ErrorCode::INTERNAL_ERROR);
-    ASSERT_EQ(standby.GetState(), StandbyState::RECONNECTING);
+    ASSERT_EQ(standby.get_state(), StandbyState::RECONNECTING);
 
     auto wait_until = [](auto predicate) {
         const auto deadline =
@@ -1383,28 +1387,29 @@ TEST_F(P2PHotStandbyServiceTest, StopBeforeRecoveryAcquiresMetadataLock) {
         return predicate();
     };
     auto metadata_lock =
-        P2PHotStandbyServiceTestAccess::StartWorkerWithMetadataLocked(standby);
+        P2PHotStandbyServiceTestAccess::start_worker_with_metadata_locked(
+            standby);
     ASSERT_TRUE(wait_until([&] {
-        return !P2PHotStandbyServiceTestAccess::RecoveryRequested(standby);
+        return !P2PHotStandbyServiceTestAccess::recovery_requested(standby);
     }));
     // The worker consumed its startup request but cannot begin recovery yet.
     std::thread stop_worker(
-        [&] { P2PHotStandbyServiceTestAccess::StopRecoveryWorker(standby); });
+        [&] { P2PHotStandbyServiceTestAccess::stop_recovery_worker(standby); });
     EXPECT_TRUE(wait_until([&] {
-        return P2PHotStandbyServiceTestAccess::RecoveryStopping(standby);
+        return P2PHotStandbyServiceTestAccess::recovery_stopping(standby);
     }));
     metadata_lock.unlock();
     stop_worker.join();
 
     EXPECT_EQ(readers_created.load(), 1);
-    EXPECT_EQ(standby.GetState(), StandbyState::RECONNECTING);
-    EXPECT_EQ(standby.GetLatestAppliedSequenceId(), 7);
+    EXPECT_EQ(standby.get_state(), StandbyState::RECONNECTING);
+    EXPECT_EQ(standby.get_latest_applied_sequence_id(), 7);
 }
 
 TEST_F(P2PHotStandbyServiceTest, ReconnectsFromLastAppliedSequence) {
-    auto& ha_status = HAStatusManager::Instance();
-    ha_status.Reset();
-    ha_status.Configure(true, CLUSTER_ID, "test-standby");
+    auto& ha_status = HAStatusManager::instance();
+    ha_status.reset();
+    ha_status.configure(true, CLUSTER_ID, "test-standby");
     std::mutex states_mutex;
     std::vector<std::shared_ptr<ControlledNotifierState>> states;
     std::atomic<int> factory_calls{0};
@@ -1426,7 +1431,7 @@ TEST_F(P2PHotStandbyServiceTest, ReconnectsFromLastAppliedSequence) {
     config.reconnect_initial_backoff_ms = 1;
     config.reconnect_max_backoff_ms = 5;
     P2PHotStandbyService standby(config, factory);
-    ASSERT_EQ(standby.Start(/*baseline_sequence_id=*/7), ErrorCode::OK);
+    ASSERT_EQ(standby.start(/*baseline_sequence_id=*/7), ErrorCode::OK);
     std::shared_ptr<ControlledNotifierState> first_state;
     {
         std::lock_guard<std::mutex> lock(states_mutex);
@@ -1438,11 +1443,11 @@ TEST_F(P2PHotStandbyServiceTest, ReconnectsFromLastAppliedSequence) {
     const auto failure_deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (std::chrono::steady_clock::now() < failure_deadline &&
-           ha_status.SerializeDoctorJson().find("OPLOG_RECONNECT_FAILED") ==
+           ha_status.serialize_doctor_json().find("OPLOG_RECONNECT_FAILED") ==
                std::string::npos) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    EXPECT_NE(ha_status.SerializeDoctorJson().find("OPLOG_RECONNECT_FAILED"),
+    EXPECT_NE(ha_status.serialize_doctor_json().find("OPLOG_RECONNECT_FAILED"),
               std::string::npos);
     allow_reconnect.store(true);
 
@@ -1454,8 +1459,8 @@ TEST_F(P2PHotStandbyServiceTest, ReconnectsFromLastAppliedSequence) {
             std::lock_guard<std::mutex> lock(states_mutex);
             state_count = states.size();
         }
-        if (state_count >= 2 && standby.GetState() == StandbyState::WATCHING &&
-            ha_status.SerializeDoctorJson().find("OPLOG_RECONNECT_FAILED") ==
+        if (state_count >= 2 && standby.get_state() == StandbyState::WATCHING &&
+            ha_status.serialize_doctor_json().find("OPLOG_RECONNECT_FAILED") ==
                 std::string::npos) {
             break;
         }
@@ -1473,11 +1478,11 @@ TEST_F(P2PHotStandbyServiceTest, ReconnectsFromLastAppliedSequence) {
         EXPECT_EQ(second_state->start_sequence_id, 7);
         EXPECT_TRUE(second_state->healthy);
     }
-    EXPECT_EQ(standby.GetState(), StandbyState::WATCHING);
-    EXPECT_EQ(ha_status.SerializeDoctorJson().find("OPLOG_RECONNECT_FAILED"),
+    EXPECT_EQ(standby.get_state(), StandbyState::WATCHING);
+    EXPECT_EQ(ha_status.serialize_doctor_json().find("OPLOG_RECONNECT_FAILED"),
               std::string::npos);
-    standby.Stop();
-    ha_status.Reset();
+    standby.stop();
+    ha_status.reset();
 }
 
 TEST_F(P2PHotStandbyServiceTest,
@@ -1486,14 +1491,14 @@ TEST_F(P2PHotStandbyServiceTest,
        public:
         explicit PollingReaderStore(std::atomic<bool>& reads_succeed)
             : reads_succeed_(reads_succeed) {}
-        ErrorCode ReadOpLogSince(uint64_t, size_t,
-                                 std::vector<OpLogEntry>& entries) override {
+        ErrorCode read_op_log_since(uint64_t, size_t,
+                                    std::vector<OpLogEntry>& entries) override {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
             entries.clear();
             return reads_succeed_.load() ? ErrorCode::OK
                                          : ErrorCode::INTERNAL_ERROR;
         }
-        std::unique_ptr<OpLogChangeNotifier> CreateChangeNotifier(
+        std::unique_ptr<OpLogChangeNotifier> create_change_notifier(
             const std::string&, size_t poll_batch_size) override {
             return std::make_unique<PollingOpLogChangeNotifier>(
                 this, 10, poll_batch_size);
@@ -1503,10 +1508,10 @@ TEST_F(P2PHotStandbyServiceTest,
         std::atomic<bool>& reads_succeed_;
     };
 
-    auto& status = HAStatusManager::Instance();
-    status.Reset();
-    status.Configure(true, CLUSTER_ID, "test-standby");
-    status.SetRoleState("standby", "WATCHING");
+    auto& status = HAStatusManager::instance();
+    status.reset();
+    status.configure(true, CLUSTER_ID, "test-standby");
+    status.set_role_state("standby", "WATCHING");
     std::atomic<bool> reads_succeed{true};
     std::atomic<int> readers_created{0};
     P2PHotStandbyService standby(make_standby_config_(), [&] {
@@ -1514,7 +1519,7 @@ TEST_F(P2PHotStandbyServiceTest,
         return std::make_unique<PollingReaderStore>(reads_succeed);
     });
     auto has_read_issue = [&] {
-        return status.SerializeDoctorJson().find("OPLOG_READ_FAILED") !=
+        return status.serialize_doctor_json().find("OPLOG_READ_FAILED") !=
                std::string::npos;
     };
     auto wait_until = [](auto predicate) {
@@ -1526,11 +1531,12 @@ TEST_F(P2PHotStandbyServiceTest,
         return predicate();
     };
 
-    ASSERT_EQ(standby.Start(), ErrorCode::OK);
+    ASSERT_EQ(standby.start(), ErrorCode::OK);
     reads_succeed.store(false);
     EXPECT_TRUE(wait_until([&] { return readers_created.load() >= 3; }));
     EXPECT_TRUE(has_read_issue());
-    EXPECT_NE(status.SerializeDoctorJson().find("degraded"), std::string::npos);
+    EXPECT_NE(status.serialize_doctor_json().find("degraded"),
+              std::string::npos);
 
     const int before_reconnect = readers_created.load();
     EXPECT_TRUE(
@@ -1539,28 +1545,29 @@ TEST_F(P2PHotStandbyServiceTest,
 
     reads_succeed.store(true);
     EXPECT_TRUE(wait_until([&] {
-        return standby.GetState() == StandbyState::WATCHING &&
+        return standby.get_state() == StandbyState::WATCHING &&
                !has_read_issue() &&
-               status.SerializeDoctorJson().find("\"ok\"") != std::string::npos;
+               status.serialize_doctor_json().find("\"ok\"") !=
+                   std::string::npos;
     }));
 
     reads_succeed.store(false);
     EXPECT_TRUE(wait_until(has_read_issue));
-    standby.Stop();
+    standby.stop();
     EXPECT_FALSE(has_read_issue());
-    status.Reset();
+    status.reset();
 }
 
 TEST_F(P2PHotStandbyServiceTest, StoppedRecoveryClearsIssuesBeforePromotion) {
-    auto& status = HAStatusManager::Instance();
-    status.Reset();
-    status.Configure(true, CLUSTER_ID, "test-standby");
+    auto& status = HAStatusManager::instance();
+    status.reset();
+    status.configure(true, CLUSTER_ID, "test-standby");
     auto seed_issues = [&] {
-        status.SetDoctorIssue("OPLOG_RECONNECT_FAILED", "previous reconnect");
-        status.SetDoctorIssue("SNAPSHOT_RECOVERY_FAILED", "previous resync");
+        status.set_doctor_issue("OPLOG_RECONNECT_FAILED", "previous reconnect");
+        status.set_doctor_issue("SNAPSHOT_RECOVERY_FAILED", "previous resync");
     };
     auto expect_no_recovery_issues = [&] {
-        const auto report = status.SerializeDoctorJson();
+        const auto report = status.serialize_doctor_json();
         EXPECT_EQ(report.find("OPLOG_RECONNECT_FAILED"), std::string::npos);
         EXPECT_EQ(report.find("SNAPSHOT_RECOVERY_FAILED"), std::string::npos);
     };
@@ -1585,34 +1592,34 @@ TEST_F(P2PHotStandbyServiceTest, StoppedRecoveryClearsIssuesBeforePromotion) {
         return std::make_unique<ControlledReaderStore>(state);
     });
 
-    ASSERT_EQ(standby.Start(), ErrorCode::OK);
+    ASSERT_EQ(standby.start(), ErrorCode::OK);
     seed_issues();
     InjectNotifierErrors(first_state, ErrorCode::INTERNAL_ERROR);
     EXPECT_EQ(watching_future.wait_for(std::chrono::seconds(2)),
               std::future_status::ready);
-    EXPECT_EQ(standby.GetState(), StandbyState::WATCHING);
+    EXPECT_EQ(standby.get_state(), StandbyState::WATCHING);
 
     std::thread stop_worker(
-        [&] { P2PHotStandbyServiceTestAccess::StopRecoveryWorker(standby); });
+        [&] { P2PHotStandbyServiceTestAccess::stop_recovery_worker(standby); });
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (!P2PHotStandbyServiceTestAccess::RecoveryStopping(standby) &&
+    while (!P2PHotStandbyServiceTestAccess::recovery_stopping(standby) &&
            std::chrono::steady_clock::now() < deadline) {
         std::this_thread::yield();
     }
-    EXPECT_TRUE(P2PHotStandbyServiceTestAccess::RecoveryStopping(standby));
+    EXPECT_TRUE(P2PHotStandbyServiceTestAccess::recovery_stopping(standby));
     release_recovery.set_value();
     stop_worker.join();
     expect_no_recovery_issues();
 
     seed_issues();
-    ASSERT_EQ(standby.Promote(), ErrorCode::OK);
+    ASSERT_EQ(standby.promote(), ErrorCode::OK);
     expect_no_recovery_issues();
-    status.SetLeader("test-standby", 1);
-    status.SetRoleState("primary", "RUNNING");
-    EXPECT_NE(status.SerializeDoctorJson().find("\"ok\""), std::string::npos);
-    standby.Stop();
-    status.Reset();
+    status.set_leader("test-standby", 1);
+    status.set_role_state("primary", "RUNNING");
+    EXPECT_NE(status.serialize_doctor_json().find("\"ok\""), std::string::npos);
+    standby.stop();
+    status.reset();
 }
 
 TEST_F(P2PHotStandbyServiceTest, CoalescesRepeatedWatchErrors) {
@@ -1630,7 +1637,7 @@ TEST_F(P2PHotStandbyServiceTest, CoalescesRepeatedWatchErrors) {
     };
 
     P2PHotStandbyService standby(make_standby_config_(), factory);
-    ASSERT_EQ(standby.Start(), ErrorCode::OK);
+    ASSERT_EQ(standby.start(), ErrorCode::OK);
 
     std::shared_ptr<ControlledNotifierState> first_state;
     {
@@ -1643,14 +1650,14 @@ TEST_F(P2PHotStandbyServiceTest, CoalescesRepeatedWatchErrors) {
         std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (std::chrono::steady_clock::now() < deadline &&
            (factory_calls.load() < 2 ||
-            standby.GetState() != StandbyState::WATCHING)) {
+            standby.get_state() != StandbyState::WATCHING)) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
     EXPECT_EQ(factory_calls.load(), 2);
-    EXPECT_EQ(standby.GetState(), StandbyState::WATCHING);
-    standby.Stop();
+    EXPECT_EQ(standby.get_state(), StandbyState::WATCHING);
+    standby.stop();
 }
 
 TEST_F(P2PHotStandbyServiceTest, StopInterruptsReconnectBackoff) {
@@ -1669,7 +1676,7 @@ TEST_F(P2PHotStandbyServiceTest, StopInterruptsReconnectBackoff) {
     config.reconnect_initial_backoff_ms = 1000;
     config.reconnect_max_backoff_ms = 1000;
     P2PHotStandbyService standby(config, factory);
-    ASSERT_EQ(standby.Start(), ErrorCode::OK);
+    ASSERT_EQ(standby.start(), ErrorCode::OK);
     InjectNotifierErrors(first_state, ErrorCode::INTERNAL_ERROR);
 
     const auto reconnect_deadline =
@@ -1681,13 +1688,13 @@ TEST_F(P2PHotStandbyServiceTest, StopInterruptsReconnectBackoff) {
     ASSERT_GE(factory_calls.load(), 2);
 
     const auto stop_start = std::chrono::steady_clock::now();
-    standby.Stop();
+    standby.stop();
     const auto stop_elapsed =
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - stop_start);
 
     EXPECT_LT(stop_elapsed, std::chrono::milliseconds(250));
-    EXPECT_EQ(standby.GetState(), StandbyState::STOPPED);
+    EXPECT_EQ(standby.get_state(), StandbyState::STOPPED);
     const int calls_after_stop = factory_calls.load();
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     EXPECT_EQ(factory_calls.load(), calls_after_stop);
@@ -1708,7 +1715,7 @@ TEST_F(P2PHotStandbyServiceTest, CapsInitialReconnectBackoffAtMaximum) {
     config.reconnect_initial_backoff_ms = 1000;
     config.reconnect_max_backoff_ms = 1;
     P2PHotStandbyService standby(config, factory);
-    ASSERT_EQ(standby.Start(), ErrorCode::OK);
+    ASSERT_EQ(standby.start(), ErrorCode::OK);
     InjectNotifierErrors(first_state, ErrorCode::INTERNAL_ERROR);
 
     const auto deadline =
@@ -1718,22 +1725,22 @@ TEST_F(P2PHotStandbyServiceTest, CapsInitialReconnectBackoffAtMaximum) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     EXPECT_GE(factory_calls.load(), 3);
-    standby.Stop();
+    standby.stop();
 }
 
 TEST_F(P2PHotStandbyServiceTest, SerializesConcurrentPromoteAndStop) {
     P2PHotStandbyService standby(make_standby_config_());
-    ASSERT_EQ(standby.Start(), ErrorCode::OK);
+    ASSERT_EQ(standby.start(), ErrorCode::OK);
 
     ErrorCode promote_result = ErrorCode::INTERNAL_ERROR;
-    std::thread promote_thread([&] { promote_result = standby.Promote(); });
-    std::thread stop_thread([&] { standby.Stop(); });
+    std::thread promote_thread([&] { promote_result = standby.promote(); });
+    std::thread stop_thread([&] { standby.stop(); });
     promote_thread.join();
     stop_thread.join();
 
     EXPECT_TRUE(promote_result == ErrorCode::OK ||
                 promote_result == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-    EXPECT_EQ(standby.GetState(), StandbyState::STOPPED);
+    EXPECT_EQ(standby.get_state(), StandbyState::STOPPED);
 }
 
 TEST_F(P2PHotStandbyServiceTest, UnmountSegmentCascadeIsReplayed) {
@@ -1743,16 +1750,16 @@ TEST_F(P2PHotStandbyServiceTest, UnmountSegmentCascadeIsReplayed) {
 
     register_client_(master, client_id, make_segment_(segment_id));
     publish_route_(master, "key-cascade", client_id, segment_id);
-    auto unmount = master.UnmountSegment(segment_id, client_id);
+    auto unmount = master.unmount_segment(segment_id, client_id);
     ASSERT_TRUE(unmount.has_value()) << ToString(unmount.error());
 
     P2PHotStandbyService standby(make_standby_config_());
-    ASSERT_EQ(standby.Start(), ErrorCode::OK);
+    ASSERT_EQ(standby.start(), ErrorCode::OK);
     ASSERT_TRUE(
-        standby.WaitForAppliedSequence(3, std::chrono::milliseconds(2000)));
-    standby.Stop();
+        standby.wait_for_applied_sequence(3, std::chrono::milliseconds(2000)));
+    standby.stop();
 
-    auto exported = standby.ExportMetadata();
+    auto exported = standby.export_metadata();
     EXPECT_EQ(exported.routes.find("key-cascade"), exported.routes.end());
     auto client_it = exported.clients.find(client_id);
     ASSERT_NE(client_it, exported.clients.end());
@@ -1767,17 +1774,17 @@ TEST_F(P2PHotStandbyServiceTest, PromoteFinalCatchUpExportsLateEntry) {
     register_client_(master, client_id, make_segment_(segment_id));
 
     P2PHotStandbyService standby(make_standby_config_());
-    ASSERT_EQ(standby.Start(), ErrorCode::OK);
+    ASSERT_EQ(standby.start(), ErrorCode::OK);
     ASSERT_TRUE(
-        standby.WaitForAppliedSequence(1, std::chrono::milliseconds(2000)));
+        standby.wait_for_applied_sequence(1, std::chrono::milliseconds(2000)));
 
     publish_route_(master, "key-late", client_id, segment_id, 8192);
     ASSERT_TRUE(wait_for_persisted_entry_(2, std::chrono::milliseconds(2000)));
-    ASSERT_EQ(standby.Promote(), ErrorCode::OK);
-    EXPECT_EQ(standby.GetState(), StandbyState::PROMOTED);
-    EXPECT_GE(standby.GetLatestAppliedSequenceId(), 2);
+    ASSERT_EQ(standby.promote(), ErrorCode::OK);
+    EXPECT_EQ(standby.get_state(), StandbyState::PROMOTED);
+    EXPECT_GE(standby.get_latest_applied_sequence_id(), 2);
 
-    auto exported = standby.ExportMetadata();
+    auto exported = standby.export_metadata();
     auto object_it = exported.routes.find("key-late");
     ASSERT_NE(object_it, exported.routes.end());
     EXPECT_EQ(object_it->second.object_size, 8192);
@@ -1787,12 +1794,12 @@ TEST_F(P2PHotStandbyServiceTest, PromotionFailsOnFinalCatchUpApplyFailure) {
     LocalFsOpLogStore writer(CLUSTER_ID, test_dir_.string(),
                              /*enable_batch_write=*/true,
                              /*poll_interval_ms=*/10);
-    ASSERT_EQ(writer.Init(), ErrorCode::OK);
+    ASSERT_EQ(writer.init(), ErrorCode::OK);
 
     auto config = make_standby_config_();
     config.oplog_poll_interval_ms = 10000;
     P2PHotStandbyService standby(std::move(config));
-    ASSERT_EQ(standby.Start(), ErrorCode::OK);
+    ASSERT_EQ(standby.start(), ErrorCode::OK);
 
     OpLogEntry invalid_entry;
     invalid_entry.sequence_id = 1;
@@ -1800,18 +1807,18 @@ TEST_F(P2PHotStandbyServiceTest, PromotionFailsOnFinalCatchUpApplyFailure) {
     invalid_entry.payload = "invalid-payload";
     invalid_entry.checksum =
         XXH32(invalid_entry.payload.data(), invalid_entry.payload.size(), 0);
-    ASSERT_EQ(writer.WriteOpLog(invalid_entry, /*sync=*/true), ErrorCode::OK);
+    ASSERT_EQ(writer.write_op_log(invalid_entry, /*sync=*/true), ErrorCode::OK);
 
-    EXPECT_EQ(standby.Promote(), ErrorCode::INTERNAL_ERROR);
-    EXPECT_EQ(standby.GetState(), StandbyState::FAILED);
-    EXPECT_FALSE(standby.GetSyncStatus().apply_healthy);
+    EXPECT_EQ(standby.promote(), ErrorCode::INTERNAL_ERROR);
+    EXPECT_EQ(standby.get_state(), StandbyState::FAILED);
+    EXPECT_FALSE(standby.get_sync_status().apply_healthy);
 }
 
 TEST_F(P2PHotStandbyServiceTest, ForcePromoteAfterApplyFailure) {
     LocalFsOpLogStore writer(CLUSTER_ID, test_dir_.string(),
                              /*enable_batch_write=*/true,
                              /*poll_interval_ms=*/10);
-    ASSERT_EQ(writer.Init(), ErrorCode::OK);
+    ASSERT_EQ(writer.init(), ErrorCode::OK);
 
     OpLogEntry invalid_entry;
     invalid_entry.sequence_id = 1;
@@ -1819,26 +1826,26 @@ TEST_F(P2PHotStandbyServiceTest, ForcePromoteAfterApplyFailure) {
     invalid_entry.payload = "invalid-payload";
     invalid_entry.checksum =
         XXH32(invalid_entry.payload.data(), invalid_entry.payload.size(), 0);
-    ASSERT_EQ(writer.WriteOpLog(invalid_entry, /*sync=*/true), ErrorCode::OK);
+    ASSERT_EQ(writer.write_op_log(invalid_entry, /*sync=*/true), ErrorCode::OK);
 
     P2PHotStandbyService standby(make_standby_config_());
-    ASSERT_EQ(standby.Start(), ErrorCode::OK);
-    for (int i = 0; i < 100 && standby.GetState() != StandbyState::FAILED;
+    ASSERT_EQ(standby.start(), ErrorCode::OK);
+    for (int i = 0; i < 100 && standby.get_state() != StandbyState::FAILED;
          ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 
-    auto status = standby.GetSyncStatus();
+    auto status = standby.get_sync_status();
     ASSERT_EQ(status.state, StandbyState::FAILED);
     EXPECT_FALSE(status.apply_healthy);
     EXPECT_EQ(status.failed_sequence_id, 1u);
     EXPECT_EQ(status.failed_op_type, static_cast<int>(OP_TYPE_REGISTER_CLIENT));
     EXPECT_EQ(status.failure_reason, "operation apply failed");
-    EXPECT_EQ(standby.Promote(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    EXPECT_EQ(standby.promote(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
 
-    EXPECT_EQ(standby.Promote(/*force=*/true), ErrorCode::OK);
-    EXPECT_EQ(standby.GetState(), StandbyState::PROMOTED);
-    EXPECT_EQ(standby.GetLatestAppliedSequenceId(), 0u);
+    EXPECT_EQ(standby.promote(/*force=*/true), ErrorCode::OK);
+    EXPECT_EQ(standby.get_state(), StandbyState::PROMOTED);
+    EXPECT_EQ(standby.get_latest_applied_sequence_id(), 0u);
 }
 
 TEST_F(P2PHotStandbyServiceTest, RestoreExportedMetadataIntoP2PMasterService) {
@@ -1851,20 +1858,21 @@ TEST_F(P2PHotStandbyServiceTest, RestoreExportedMetadataIntoP2PMasterService) {
     publish_route_(master, "key-restore", client_id, segment_id, 2048);
 
     P2PHotStandbyService standby(make_standby_config_());
-    ASSERT_EQ(standby.Start(), ErrorCode::OK);
+    ASSERT_EQ(standby.start(), ErrorCode::OK);
     ASSERT_TRUE(
-        standby.WaitForAppliedSequence(2, std::chrono::milliseconds(2000)));
-    ASSERT_EQ(standby.Promote(), ErrorCode::OK);
-    const uint64_t promoted_sequence_id = standby.GetLatestAppliedSequenceId();
+        standby.wait_for_applied_sequence(2, std::chrono::milliseconds(2000)));
+    ASSERT_EQ(standby.promote(), ErrorCode::OK);
+    const uint64_t promoted_sequence_id =
+        standby.get_latest_applied_sequence_id();
 
     P2PMasterService restored_master(make_master_config_());
-    ASSERT_EQ(restored_master.RestoreFromStandbyMetadata(
-                  standby.ExportMetadata(), promoted_sequence_id),
+    ASSERT_EQ(restored_master.restore_from_standby_metadata(
+                  standby.export_metadata(), promoted_sequence_id),
               ErrorCode::OK);
 
     // Promotion restores metadata, but does not infer a live client's
     // readiness.
-    auto blocked = restored_master.GetReadRoute("key-restore");
+    auto blocked = restored_master.get_read_route("key-restore");
     ASSERT_FALSE(blocked.has_value());
     EXPECT_EQ(blocked.error(), ErrorCode::REPLICA_IS_NOT_READY);
 
@@ -1876,69 +1884,69 @@ TEST_F(P2PHotStandbyServiceTest, RestoreExportedMetadataIntoP2PMasterService) {
     // Another handoff must retain unready clients and their routes without
     // making them available before the client confirms ONLINE.
     const auto exported_before_heartbeat =
-        restored_master.ExportMetadataForStandby();
+        restored_master.export_metadata_for_standby();
     ASSERT_TRUE(exported_before_heartbeat.clients.contains(client_id));
     ASSERT_TRUE(exported_before_heartbeat.routes.contains("key-restore"));
     {
         P2PMasterService next_restored_master(make_master_config_());
-        ASSERT_EQ(next_restored_master.RestoreFromStandbyMetadata(
+        ASSERT_EQ(next_restored_master.restore_from_standby_metadata(
                       exported_before_heartbeat, promoted_sequence_id),
                   ErrorCode::OK);
-        auto next_read = next_restored_master.GetReadRoute("key-restore");
+        auto next_read = next_restored_master.get_read_route("key-restore");
         ASSERT_FALSE(next_read.has_value());
         EXPECT_EQ(next_read.error(), ErrorCode::REPLICA_IS_NOT_READY);
-        auto next_write = next_restored_master.GetWriteRoute(route_req);
+        auto next_write = next_restored_master.get_write_route(route_req);
         ASSERT_FALSE(next_write.has_value());
         EXPECT_EQ(next_write.error(), ErrorCode::NO_AVAILABLE_CANDIDATE);
 
-        auto next_heartbeat = next_restored_master.Heartbeat(
+        auto next_heartbeat = next_restored_master.heartbeat(
             {.client_id = client_id, .tasks = {}});
         ASSERT_TRUE(next_heartbeat.has_value());
         EXPECT_EQ(next_heartbeat->status, P2PClientStatus::HEALTH);
-        next_read = next_restored_master.GetReadRoute("key-restore");
+        next_read = next_restored_master.get_read_route("key-restore");
         ASSERT_FALSE(next_read.has_value());
         EXPECT_EQ(next_read.error(), ErrorCode::REPLICA_IS_NOT_READY);
-        next_write = next_restored_master.GetWriteRoute(route_req);
+        next_write = next_restored_master.get_write_route(route_req);
         ASSERT_FALSE(next_write.has_value());
         EXPECT_EQ(next_write.error(), ErrorCode::NO_AVAILABLE_CANDIDATE);
 
         ASSERT_TRUE(
             next_restored_master
-                .Heartbeat({.client_id = client_id,
+                .heartbeat({.client_id = client_id,
                             .tasks = {},
                             .service_state = P2PClientServiceState::ONLINE})
                 .has_value());
-        next_read = next_restored_master.GetReadRoute("key-restore");
+        next_read = next_restored_master.get_read_route("key-restore");
         ASSERT_TRUE(next_read.has_value());
         ASSERT_EQ(next_read->size(), 1);
         EXPECT_EQ(next_read->front().client_id, client_id);
         EXPECT_EQ(next_read->front().segment_id, segment_id);
         EXPECT_EQ(next_read->front().object_size, 2048);
-        next_write = next_restored_master.GetWriteRoute(route_req);
+        next_write = next_restored_master.get_write_route(route_req);
         ASSERT_TRUE(next_write.has_value());
         ASSERT_EQ(next_write->size(), 1);
         EXPECT_EQ(next_write->front().client_id, client_id);
     }
 
-    auto heartbeat = restored_master.Heartbeat({.client_id = client_id});
+    auto heartbeat = restored_master.heartbeat({.client_id = client_id});
     ASSERT_TRUE(heartbeat.has_value());
     ASSERT_TRUE(restored_master
-                    .Heartbeat({.client_id = client_id,
+                    .heartbeat({.client_id = client_id,
                                 .service_state = P2PClientServiceState::ONLINE})
                     .has_value());
 
-    auto ip_result = restored_master.QueryIp(client_id);
+    auto ip_result = restored_master.query_ip(client_id);
     ASSERT_TRUE(ip_result.has_value()) << ToString(ip_result.error());
     ASSERT_EQ(ip_result.value().size(), 1);
     EXPECT_EQ(ip_result.value()[0], "127.0.0.1");
 
-    auto segments_result = restored_master.GetClientSegments(client_id);
+    auto segments_result = restored_master.get_client_segments(client_id);
     ASSERT_TRUE(segments_result.has_value())
         << ToString(segments_result.error());
     ASSERT_EQ(segments_result.value().size(), 1);
     EXPECT_EQ(segments_result.value()[0], segment.name);
 
-    auto replica_result = restored_master.GetReadRoute("key-restore");
+    auto replica_result = restored_master.get_read_route("key-restore");
     ASSERT_TRUE(replica_result.has_value()) << ToString(replica_result.error());
     ASSERT_EQ(replica_result.value().size(), 1);
     const auto& route = replica_result.value()[0];
@@ -1948,49 +1956,49 @@ TEST_F(P2PHotStandbyServiceTest, RestoreExportedMetadataIntoP2PMasterService) {
     EXPECT_EQ(route.rpc_port, 50051);
     EXPECT_EQ(route.object_size, 2048);
 
-    auto route_result = restored_master.GetWriteRoute(route_req);
+    auto route_result = restored_master.get_write_route(route_req);
     ASSERT_TRUE(route_result.has_value()) << ToString(route_result.error());
     ASSERT_FALSE(route_result.value().empty());
     EXPECT_EQ(route_result.value()[0].client_id, client_id);
 
     publish_route_(restored_master, "key-after-restore", client_id, segment_id,
                    1024);
-    ASSERT_NE(restored_master.GetOpLogManager(), nullptr);
-    EXPECT_EQ(restored_master.GetOpLogManager()->GetLastSequenceId(),
+    ASSERT_NE(restored_master.get_op_log_manager(), nullptr);
+    EXPECT_EQ(restored_master.get_op_log_manager()->get_last_sequence_id(),
               promoted_sequence_id + 1);
 
     auto added_replica_result =
-        restored_master.GetReadRoute("key-after-restore");
+        restored_master.get_read_route("key-after-restore");
     ASSERT_TRUE(added_replica_result.has_value())
         << ToString(added_replica_result.error());
     ASSERT_EQ(added_replica_result.value().size(), 1);
 
     withdraw_route_(restored_master, "key-after-restore", client_id,
                     segment_id);
-    EXPECT_EQ(restored_master.GetOpLogManager()->GetLastSequenceId(),
+    EXPECT_EQ(restored_master.get_op_log_manager()->get_last_sequence_id(),
               promoted_sequence_id + 2);
 }
 
 TEST_F(P2PHotStandbyServiceTest, LatestReadFailureAbortsBeforeMetadataRestore) {
     class FailedLatestStore : public MockOpLogStore {
        public:
-        ErrorCode GetLatestSequenceId(uint64_t&) override {
+        ErrorCode get_latest_sequence_id(uint64_t&) override {
             return ErrorCode::INTERNAL_ERROR;
         }
     };
 
     P2PMasterService source(make_master_config_());
     register_client_(source, UUID{71, 71}, make_segment_(UUID{72, 72}));
-    const auto metadata = source.ExportMetadataForStandby();
+    const auto metadata = source.export_metadata_for_standby();
     ASSERT_EQ(metadata.clients.size(), 1);
 
     P2PMasterService promoted(make_master_config_());
-    promoted.GetOpLogManager()->SetOpLogStore(
+    promoted.get_op_log_manager()->set_op_log_store(
         std::make_shared<FailedLatestStore>());
-    EXPECT_EQ(promoted.RestoreFromStandbyMetadata(metadata, 1),
+    EXPECT_EQ(promoted.restore_from_standby_metadata(metadata, 1),
               ErrorCode::INTERNAL_ERROR);
-    EXPECT_TRUE(promoted.GetClientManager().GetAllClients().empty());
-    EXPECT_EQ(promoted.GetOpLogManager()->GetLastSequenceId(), 0);
+    EXPECT_TRUE(promoted.get_client_manager().get_all_clients().empty());
+    EXPECT_EQ(promoted.get_op_log_manager()->get_last_sequence_id(), 0);
 }
 
 TEST_F(P2PHotStandbyServiceTest, RestorePromotedMetadataIntoWrappedRuntime) {
@@ -2003,24 +2011,25 @@ TEST_F(P2PHotStandbyServiceTest, RestorePromotedMetadataIntoWrappedRuntime) {
     publish_route_(primary_master, "runtime-key", client_id, segment_id, 4096);
 
     P2PHotStandbyService standby(make_standby_config_());
-    ASSERT_EQ(standby.Start(), ErrorCode::OK);
+    ASSERT_EQ(standby.start(), ErrorCode::OK);
     ASSERT_TRUE(
-        standby.WaitForAppliedSequence(2, std::chrono::milliseconds(2000)));
-    ASSERT_EQ(standby.Promote(), ErrorCode::OK);
-    const uint64_t promoted_sequence_id = standby.GetLatestAppliedSequenceId();
+        standby.wait_for_applied_sequence(2, std::chrono::milliseconds(2000)));
+    ASSERT_EQ(standby.promote(), ErrorCode::OK);
+    const uint64_t promoted_sequence_id =
+        standby.get_latest_applied_sequence_id();
 
     P2PMasterRpcService promoted_runtime(make_wrapped_master_config_());
     auto& promoted_master =
-        static_cast<P2PMasterService&>(promoted_runtime.GetMasterService());
-    ASSERT_EQ(promoted_master.RestoreFromStandbyMetadata(
-                  standby.ExportMetadata(), promoted_sequence_id),
+        static_cast<P2PMasterService&>(promoted_runtime.get_master_service());
+    ASSERT_EQ(promoted_master.restore_from_standby_metadata(
+                  standby.export_metadata(), promoted_sequence_id),
               ErrorCode::OK);
 
     ASSERT_TRUE(promoted_runtime
-                    .Heartbeat({.client_id = client_id,
+                    .heartbeat({.client_id = client_id,
                                 .service_state = P2PClientServiceState::ONLINE})
                     .has_value());
-    auto replica_result = promoted_runtime.GetReadRoute(
+    auto replica_result = promoted_runtime.get_read_route(
         P2PGetReadRouteRequest{.key = "runtime-key"});
     ASSERT_TRUE(replica_result.has_value()) << ToString(replica_result.error());
     ASSERT_EQ(replica_result.value().size(), 1);
@@ -2029,7 +2038,7 @@ TEST_F(P2PHotStandbyServiceTest, RestorePromotedMetadataIntoWrappedRuntime) {
     route_req.client_id = {99, 99};
     route_req.key = "runtime-key-after-promotion";
     route_req.object_size = 1024;
-    auto route_result = promoted_runtime.GetWriteRoute(route_req);
+    auto route_result = promoted_runtime.get_write_route(route_req);
     ASSERT_TRUE(route_result.has_value()) << ToString(route_result.error());
     ASSERT_FALSE(route_result.value().empty());
     EXPECT_EQ(route_result.value()[0].client_id, client_id);
@@ -2039,10 +2048,10 @@ TEST_F(P2PHotStandbyServiceTest, RestorePromotedMetadataIntoWrappedRuntime) {
     add_req.client_id = client_id;
     add_req.segment_id = segment_id;
     add_req.object_size = 1024;
-    ASSERT_TRUE(promoted_runtime.PublishRoute(add_req).has_value());
+    ASSERT_TRUE(promoted_runtime.publish_route(add_req).has_value());
 
-    ASSERT_NE(promoted_master.GetOpLogManager(), nullptr);
-    EXPECT_EQ(promoted_master.GetOpLogManager()->GetLastSequenceId(),
+    ASSERT_NE(promoted_master.get_op_log_manager(), nullptr);
+    EXPECT_EQ(promoted_master.get_op_log_manager()->get_last_sequence_id(),
               promoted_sequence_id + 1);
 }
 
@@ -2057,24 +2066,25 @@ TEST_F(P2PHotStandbyServiceTest, PromotedRuntimeContinuesP2PMasterFlow) {
                    original_client_id, original_segment_id, 4096);
 
     P2PHotStandbyService standby(make_standby_config_());
-    ASSERT_EQ(standby.Start(), ErrorCode::OK);
+    ASSERT_EQ(standby.start(), ErrorCode::OK);
     ASSERT_TRUE(
-        standby.WaitForAppliedSequence(2, std::chrono::milliseconds(2000)));
-    ASSERT_EQ(standby.Promote(), ErrorCode::OK);
-    const uint64_t promoted_sequence_id = standby.GetLatestAppliedSequenceId();
+        standby.wait_for_applied_sequence(2, std::chrono::milliseconds(2000)));
+    ASSERT_EQ(standby.promote(), ErrorCode::OK);
+    const uint64_t promoted_sequence_id =
+        standby.get_latest_applied_sequence_id();
 
     P2PMasterRpcService promoted_runtime(make_wrapped_master_config_());
     auto& promoted_master =
-        static_cast<P2PMasterService&>(promoted_runtime.GetMasterService());
-    ASSERT_EQ(promoted_master.RestoreFromStandbyMetadata(
-                  standby.ExportMetadata(), promoted_sequence_id),
+        static_cast<P2PMasterService&>(promoted_runtime.get_master_service());
+    ASSERT_EQ(promoted_master.restore_from_standby_metadata(
+                  standby.export_metadata(), promoted_sequence_id),
               ErrorCode::OK);
 
     ASSERT_TRUE(promoted_runtime
-                    .Heartbeat({.client_id = original_client_id,
+                    .heartbeat({.client_id = original_client_id,
                                 .service_state = P2PClientServiceState::ONLINE})
                     .has_value());
-    auto restored_replica = promoted_runtime.GetReadRoute(
+    auto restored_replica = promoted_runtime.get_read_route(
         P2PGetReadRouteRequest{.key = "flow-key-before-promotion"});
     ASSERT_TRUE(restored_replica.has_value())
         << ToString(restored_replica.error());
@@ -2089,7 +2099,7 @@ TEST_F(P2PHotStandbyServiceTest, PromotedRuntimeContinuesP2PMasterFlow) {
     route_req.client_id = {31, 31};
     route_req.key = "flow-key-after-promotion";
     route_req.object_size = 1024;
-    auto route_result = promoted_runtime.GetWriteRoute(route_req);
+    auto route_result = promoted_runtime.get_write_route(route_req);
     ASSERT_TRUE(route_result.has_value()) << ToString(route_result.error());
     ASSERT_FALSE(route_result.value().empty());
 
@@ -2098,9 +2108,9 @@ TEST_F(P2PHotStandbyServiceTest, PromotedRuntimeContinuesP2PMasterFlow) {
     add_req.client_id = rejoined_client_id;
     add_req.segment_id = rejoined_segment_id;
     add_req.object_size = route_req.object_size;
-    ASSERT_TRUE(promoted_runtime.PublishRoute(add_req).has_value());
+    ASSERT_TRUE(promoted_runtime.publish_route(add_req).has_value());
 
-    auto added_replica = promoted_runtime.GetReadRoute(
+    auto added_replica = promoted_runtime.get_read_route(
         P2PGetReadRouteRequest{.key = route_req.key});
     ASSERT_TRUE(added_replica.has_value()) << ToString(added_replica.error());
     ASSERT_EQ(added_replica.value().size(), 1);
@@ -2112,10 +2122,10 @@ TEST_F(P2PHotStandbyServiceTest, PromotedRuntimeContinuesP2PMasterFlow) {
     remove_req.key = route_req.key;
     remove_req.client_id = rejoined_client_id;
     remove_req.segment_id = rejoined_segment_id;
-    ASSERT_TRUE(promoted_runtime.WithdrawRoute(remove_req).has_value());
+    ASSERT_TRUE(promoted_runtime.withdraw_route(remove_req).has_value());
 
-    ASSERT_NE(promoted_master.GetOpLogManager(), nullptr);
-    EXPECT_EQ(promoted_master.GetOpLogManager()->GetLastSequenceId(),
+    ASSERT_NE(promoted_master.get_op_log_manager(), nullptr);
+    EXPECT_EQ(promoted_master.get_op_log_manager()->get_last_sequence_id(),
               promoted_sequence_id + 3);
 }
 

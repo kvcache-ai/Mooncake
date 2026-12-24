@@ -44,7 +44,7 @@ class PeerClientPerfTest : public ::testing::Test {
 
         rpc_service_ =
             std::make_unique<ClientRpcService>(*data_manager_, GenerateUuid());
-        rpc_service_->SetReady();
+        rpc_service_->set_ready();
 
         // Bind to an ephemeral port (0) so the OS assigns a free one
         server_ = std::make_unique<coro_rpc::coro_rpc_server>(
@@ -60,7 +60,7 @@ class PeerClientPerfTest : public ::testing::Test {
 
         peer_client_ = std::make_unique<PeerClient>();
         std::string endpoint = "127.0.0.1:" + std::to_string(actual_port);
-        auto connect_result = peer_client_->Connect(endpoint);
+        auto connect_result = peer_client_->connect(endpoint);
         ASSERT_TRUE(connect_result.has_value()) << "PeerClient::Connect failed";
     }
 
@@ -114,7 +114,7 @@ class PeerClientPerfTest : public ::testing::Test {
         for (size_t i = 0; i < n; ++i) {
             std::string key = "perf_key_" + std::to_string(i);
             auto req = make_read_request_(key, i);
-            auto result = peer_client_->ReadRemoteData(req);
+            auto result = peer_client_->read_remote_data(req);
             (void)result;
         }
         auto end = std::chrono::steady_clock::now();
@@ -142,7 +142,8 @@ class PeerClientPerfTest : public ::testing::Test {
                 tasks;
             tasks.reserve(n);
             for (size_t i = 0; i < n; ++i) {
-                tasks.push_back(peer_client_->AsyncReadRemoteData(requests[i]));
+                tasks.push_back(
+                    peer_client_->async_read_remote_data(requests[i]));
             }
             auto results =
                 co_await async_simple::coro::collectAllPara(std::move(tasks));
@@ -162,7 +163,7 @@ class PeerClientPerfTest : public ::testing::Test {
         for (size_t i = 0; i < n; ++i) {
             std::string key = "perf_write_key_" + std::to_string(i);
             auto req = make_write_request_(key, i);
-            auto result = peer_client_->WriteRemoteData(req);
+            auto result = peer_client_->write_remote_data(req);
             (void)result;
         }
         auto end = std::chrono::steady_clock::now();
@@ -188,7 +189,7 @@ class PeerClientPerfTest : public ::testing::Test {
             tasks.reserve(n);
             for (size_t i = 0; i < n; ++i) {
                 tasks.push_back(
-                    peer_client_->AsyncWriteRemoteData(requests[i]));
+                    peer_client_->async_write_remote_data(requests[i]));
             }
             auto results =
                 co_await async_simple::coro::collectAllPara(std::move(tasks));
@@ -375,7 +376,8 @@ TEST_F(PeerClientPerfTest, WindowedAsyncConcurrency) {
                 tasks;
             tasks.reserve(total);
             for (size_t i = 0; i < total; ++i) {
-                tasks.push_back(peer_client_->AsyncReadRemoteData(requests[i]));
+                tasks.push_back(
+                    peer_client_->async_read_remote_data(requests[i]));
             }
             auto results = co_await async_simple::coro::collectAllWindowedPara(
                 w, /*yield=*/false, std::move(tasks));
@@ -480,7 +482,7 @@ class PeerClientRdmaPerfTest : public ::testing::Test {
 
         rpc_service_ =
             std::make_unique<ClientRpcService>(*data_manager_, GenerateUuid());
-        rpc_service_->SetReady();
+        rpc_service_->set_ready();
 
         server_ = std::make_unique<coro_rpc::coro_rpc_server>(
             /*thread_num=*/4, /*port=*/0);
@@ -495,7 +497,7 @@ class PeerClientRdmaPerfTest : public ::testing::Test {
 
         peer_client_ = std::make_unique<PeerClient>();
         std::string endpoint = "127.0.0.1:" + std::to_string(actual_port);
-        auto connect_result = peer_client_->Connect(endpoint);
+        auto connect_result = peer_client_->connect(endpoint);
         ASSERT_TRUE(connect_result.has_value()) << "PeerClient::Connect failed";
     }
 
@@ -524,9 +526,9 @@ class PeerClientRdmaPerfTest : public ::testing::Test {
         auto data = std::make_unique<char[]>(data_size);
         std::memset(data.get(), 'A', data_size);
         std::vector<Slice> slices{{data.get(), data_size}};
-        auto rc = data_manager_->Put(key, slices);
+        auto rc = data_manager_->put(key, slices);
         ASSERT_TRUE(rc.has_value()) << "PopulateKey failed for " << key;
-        rc.value()->Wait();
+        rc.value()->wait();
     }
 
     RemoteReadRequest make_rdma_read_request_(std::string_view key,
@@ -576,7 +578,7 @@ class PeerClientRdmaPerfTest : public ::testing::Test {
         for (size_t i = 0; i < n; ++i) {
             std::string key = "rdma_perf_key_" + std::to_string(i);
             auto req = make_rdma_read_request_(key, i, data_size);
-            auto result = peer_client_->ReadRemoteData(req);
+            auto result = peer_client_->read_remote_data(req);
             (void)result;
         }
         auto end = std::chrono::steady_clock::now();
@@ -605,7 +607,8 @@ class PeerClientRdmaPerfTest : public ::testing::Test {
                 tasks;
             tasks.reserve(n);
             for (size_t i = 0; i < n; ++i) {
-                tasks.push_back(peer_client_->AsyncReadRemoteData(requests[i]));
+                tasks.push_back(
+                    peer_client_->async_read_remote_data(requests[i]));
             }
             if (window > 0) {
                 auto results =
@@ -632,7 +635,7 @@ class PeerClientRdmaPerfTest : public ::testing::Test {
         for (size_t i = 0; i < n; ++i) {
             std::string key = "rdma_perf_write_key_" + std::to_string(i);
             auto req = make_rdma_write_request_(key, i, data_size);
-            auto result = peer_client_->WriteRemoteData(req);
+            auto result = peer_client_->write_remote_data(req);
             (void)result;
         }
         auto end = std::chrono::steady_clock::now();
@@ -662,7 +665,7 @@ class PeerClientRdmaPerfTest : public ::testing::Test {
             tasks.reserve(n);
             for (size_t i = 0; i < n; ++i) {
                 tasks.push_back(
-                    peer_client_->AsyncWriteRemoteData(requests[i]));
+                    peer_client_->async_write_remote_data(requests[i]));
             }
             if (window > 0) {
                 auto results =
@@ -803,7 +806,7 @@ TEST_F(PeerClientRdmaPerfTest, RdmaReadConcurrencyBySizeComparison) {
             // Clean up keys for next iteration
             for (size_t i = 0; i < n; ++i) {
                 std::string key = "rdma_perf_key_" + std::to_string(i);
-                data_manager_->Delete(key);
+                data_manager_->delete_key(key);
             }
         }
     }
@@ -862,21 +865,21 @@ TEST_F(PeerClientRdmaPerfTest, RdmaWriteConcurrencyBySizeComparison) {
             // RDMA paths, QP connections, and caches
             run_rdma_sync_writes_(n, data_size);
             for (size_t i = 0; i < n; ++i) {
-                data_manager_->Delete("rdma_perf_write_key_" +
-                                      std::to_string(i));
+                data_manager_->delete_key("rdma_perf_write_key_" +
+                                          std::to_string(i));
             }
             run_rdma_async_writes_(n, data_size);
             for (size_t i = 0; i < n; ++i) {
-                data_manager_->Delete("rdma_perf_write_key_" +
-                                      std::to_string(i));
+                data_manager_->delete_key("rdma_perf_write_key_" +
+                                          std::to_string(i));
             }
 
             // Multiple iterations with median for stability
             double sync_ms = median_of_(BENCH_ITERATIONS, [&]() {
                 double ms = run_rdma_sync_writes_(n, data_size);
                 for (size_t i = 0; i < n; ++i) {
-                    data_manager_->Delete("rdma_perf_write_key_" +
-                                          std::to_string(i));
+                    data_manager_->delete_key("rdma_perf_write_key_" +
+                                              std::to_string(i));
                 }
                 return ms;
             });
@@ -884,8 +887,8 @@ TEST_F(PeerClientRdmaPerfTest, RdmaWriteConcurrencyBySizeComparison) {
             double async_ms = median_of_(BENCH_ITERATIONS, [&]() {
                 double ms = run_rdma_async_writes_(n, data_size);
                 for (size_t i = 0; i < n; ++i) {
-                    data_manager_->Delete("rdma_perf_write_key_" +
-                                          std::to_string(i));
+                    data_manager_->delete_key("rdma_perf_write_key_" +
+                                              std::to_string(i));
                 }
                 return ms;
             });
@@ -893,8 +896,8 @@ TEST_F(PeerClientRdmaPerfTest, RdmaWriteConcurrencyBySizeComparison) {
             // Verify one write for correctness (not timed)
             run_rdma_async_writes_(1, data_size);
             std::string first_key = "rdma_perf_write_key_0";
-            bool write_ok = data_manager_->Exist(first_key);
-            data_manager_->Delete(first_key);
+            bool write_ok = data_manager_->exist(first_key);
+            data_manager_->delete_key(first_key);
 
             double sync_tp = throughput_m_bps_(n, data_size, sync_ms);
             double async_tp = throughput_m_bps_(n, data_size, async_ms);
@@ -920,7 +923,7 @@ TEST_F(PeerClientRdmaPerfTest, RdmaWriteConcurrencyBySizeComparison) {
             // Clean up keys for next iteration
             for (size_t i = 0; i < n; ++i) {
                 std::string key = "rdma_perf_write_key_" + std::to_string(i);
-                data_manager_->Delete(key);
+                data_manager_->delete_key(key);
             }
         }
     }
@@ -1025,7 +1028,7 @@ TEST_F(PeerClientRdmaPerfTest, RdmaWindowedConcurrency) {
 
         // Clean up
         for (size_t i = 0; i < N; ++i) {
-            data_manager_->Delete("rdma_perf_key_" + std::to_string(i));
+            data_manager_->delete_key("rdma_perf_key_" + std::to_string(i));
         }
         std::cout << "\n";
     }

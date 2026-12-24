@@ -43,7 +43,7 @@ struct P2PRouteData {
                                        sizeof(size_t));
     }
 
-    static size_t CalculateSize(size_t replica_count) {
+    static size_t calculate_size(size_t replica_count) {
         // Ensure 8-byte alignment for the entire record
         return (sizeof(size_t) + replica_count * sizeof(Item) + 7) & ~7;
     }
@@ -52,7 +52,7 @@ struct P2PRouteData {
      * @brief Serialize replica data and key into a continuous memory block.
      * @return Total bytes written.
      */
-    static size_t Serialize(void* dest, std::string_view key,
+    static size_t serialize(void* dest, std::string_view key,
                             const std::vector<P2PRouteDescriptor>& replicas);
 };
 
@@ -71,7 +71,7 @@ class P2PRouteHandle {
         std::shared_ptr<offset_allocator::OffsetAllocationHandle> handle)
         : record_(record), handle_(std::move(handle)) {}
 
-    [[nodiscard]] std::span<const P2PRouteData::Item> Items() const {
+    [[nodiscard]] std::span<const P2PRouteData::Item> items() const {
         if (!record_ || record_->count == 0) return {};
         return {record_->data(), record_->count};
     }
@@ -123,22 +123,22 @@ class RouteCache {
     /**
      * @brief Lock-free lookup protected by EBR epoch guard.
      */
-    P2PRouteHandle Get(std::string_view key);
+    P2PRouteHandle get(std::string_view key);
 
     /**
      * @brief overwrite
      */
-    void Replace(std::string_view key,
+    void replace(std::string_view key,
                  const std::vector<P2PRouteDescriptor>& replicas);
 
     /**
      * @brief update if key exists, otherwise insert
      */
-    void Upsert(std::string_view key,
+    void upsert(std::string_view key,
                 const std::vector<P2PRouteDescriptor>& replicas);
 
-    void RemoveReplica(std::string_view key,
-                       const std::vector<P2PRouteDescriptor>& remove_replicas);
+    void remove_replica(std::string_view key,
+                        const std::vector<P2PRouteDescriptor>& remove_replicas);
 
     struct Metrics {
         size_t free_node_count;
@@ -147,7 +147,7 @@ class RouteCache {
         size_t total_memory_bytes;
     };
 
-    Metrics GetMetrics() const;
+    Metrics get_metrics() const;
 
    private:
     // ========================================================================
@@ -166,7 +166,7 @@ class RouteCache {
      *
      * While the guard is alive, sync_gc_ will not recycle any Node that was
      * retired in or after the pinned epoch. This ensures safe lock-free
-     * traversal of bucket chains in Get() and RemoveReplica().
+     * traversal of bucket chains in get() and remove_replica().
      */
     class EpochGuard {
        public:
@@ -225,9 +225,9 @@ class RouteCache {
         // Hash of the full key for fast bucket location during eviction
         uint32_t key_hash{0};
 
-        Node() : key(nullptr), key_len(0), next(nullptr) {}
+        node() : key(nullptr), key_len(0), next(nullptr) {}
 
-        void Init(
+        void init(
             const char* key, uint32_t key_len, size_t key_hash,
             std::shared_ptr<offset_allocator::OffsetAllocationHandle> handle,
             int64_t deadline_count) {
@@ -245,24 +245,26 @@ class RouteCache {
          * @brief Read handle.
          * Caller MUST be within an EpochGuard or holding the shard mutex.
          */
-        std::shared_ptr<offset_allocator::OffsetAllocationHandle> GetHandle()
+        std::shared_ptr<offset_allocator::OffsetAllocationHandle> get_handle()
             const {
             return handle;
         }
 
-        void MarkDeleted() {
+        void mark_deleted() {
             is_deleted.store(true, std::memory_order_release);
         }
 
-        bool IsDeleted() const {
+        bool is_deleted() const {
             return is_deleted.load(std::memory_order_acquire);
         }
 
-        bool IsExpired(int64_t now_count) const {
+        bool is_expired(int64_t now_count) const {
             return now_count >= deadline.load(std::memory_order_relaxed);
         }
 
-        bool IsActive(int64_t now) { return !IsDeleted() && !IsExpired(now); }
+        bool is_active(int64_t now) {
+            return !is_deleted() && !is_expired(now);
+        }
     };
 
     struct alignas(64) Shard {
@@ -278,7 +280,7 @@ class RouteCache {
             Node* free_head{nullptr};
             size_t free_count{0};
 
-            void Init(size_t count) {
+            void init(size_t count) {
                 storage = std::make_unique<Node[]>(count);
                 Node* prev = nullptr;
                 for (size_t i = 0; i < count; ++i) {
@@ -289,7 +291,7 @@ class RouteCache {
                 free_count = count;
             }
 
-            Node* Pop() {
+            Node* pop() {
                 if (!free_head) return nullptr;
                 Node* node = free_head;
                 free_head = node->next.load(std::memory_order_relaxed);
@@ -297,7 +299,7 @@ class RouteCache {
                 return node;
             }
 
-            void Push(Node* node) {
+            void push(Node* node) {
                 if (!node) return;
                 node->next.store(free_head, std::memory_order_relaxed);
                 free_head = node;

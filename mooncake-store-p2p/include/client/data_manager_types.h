@@ -109,7 +109,7 @@ struct TierView {
 
     // Segment name reported to Master ("tier_<uuid>"), also used as the
     // per-tier metric label.
-    std::string GetName() const;
+    std::string get_name() const;
 };
 
 // ---------------------------------------------------------------------------

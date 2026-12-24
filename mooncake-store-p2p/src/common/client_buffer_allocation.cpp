@@ -12,7 +12,7 @@
 namespace mooncake {
 
 size_t GetHugepageSizeFromEnv(unsigned int* out_flags, bool use_memfd) {
-    const HugepageConfig config = HugepageConfig::FromEnvironment();
+    const HugepageConfig config = HugepageConfig::from_environment();
     if (!config.enabled) {
         return 0;
     }

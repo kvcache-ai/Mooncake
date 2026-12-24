@@ -43,16 +43,16 @@ P2PMasterClientMetric::P2PMasterClientMetric(
                   "Latency of RPC calls made by the client (in us)",
                   metric_util::LatencyBuckets(), labels, rpc_names) {}
 
-void P2PMasterClientMetric::Serialize(std::string& str) {
+void P2PMasterClientMetric::serialize(std::string& str) {
     rpc_count.serialize(str);
     rpc_latency.serialize(str);
 }
 
-std::string P2PMasterClientMetric::SummaryMetrics() {
+std::string P2PMasterClientMetric::summary_metrics() {
     std::stringstream ss;
     ss << "=== RPC Metrics Summary ===\n";
 
-    if (rpc_count.LabelValueCount() == 0) {
+    if (rpc_count.label_value_count() == 0) {
         ss << "No RPC calls recorded\n";
         return ss.str();
     }
@@ -61,7 +61,7 @@ std::string P2PMasterClientMetric::SummaryMetrics() {
     // rpc_latency only observes successful calls, so its bucket counts
     // provide both the success count and the success latency distribution.
     auto count_map = rpc_count.copy();
-    auto bucket_counts = rpc_latency.GetBucketCounts();
+    auto bucket_counts = rpc_latency.get_bucket_counts();
     bool found_any = false;
 
     for (auto& entry : count_map) {
@@ -125,7 +125,7 @@ DataMetric::DataMetric(const std::string& prefix,
                           "Put latency for failed requests (us)",
                           metric_util::LatencyBuckets(), labels) {}
 
-void DataMetric::Serialize(std::string& str) {
+void DataMetric::serialize(std::string& str) {
     get_requests.serialize(str);
     get_hits.serialize(str);
     get_misses.serialize(str);
@@ -140,7 +140,7 @@ void DataMetric::Serialize(std::string& str) {
     put_latency_failure.serialize(str);
 }
 
-void DataMetric::RecordGet(int64_t elapsed_us, ErrorCode err, uint64_t bytes) {
+void DataMetric::record_get(int64_t elapsed_us, ErrorCode err, uint64_t bytes) {
     get_requests.inc();
     if (err == ErrorCode::OK) {
         get_hits.inc();
@@ -154,7 +154,7 @@ void DataMetric::RecordGet(int64_t elapsed_us, ErrorCode err, uint64_t bytes) {
     }
 }
 
-void DataMetric::RecordPut(int64_t elapsed_us, ErrorCode err, uint64_t bytes) {
+void DataMetric::record_put(int64_t elapsed_us, ErrorCode err, uint64_t bytes) {
     if (IsAlreadyExistsError(err)) {
         // ignore the exist writing
         return;
@@ -182,7 +182,7 @@ void DataMetric::append_get_put_summary_(std::ostream& ss) {
        << " | failure: " << FormatLatencySummary(put_latency_failure) << "\n";
 }
 
-std::string DataMetric::SummaryMetrics() {
+std::string DataMetric::summary_metrics() {
     std::stringstream ss;
     append_get_put_summary_(ss);
     return ss.str();
@@ -195,15 +195,15 @@ std::string DataMetric::SummaryMetrics() {
 RequestMetric::RequestMetric(const std::string& prefix,
                              const std::map<std::string, std::string>& labels)
     : DataMetric(prefix, labels),
-      Inflight(prefix + "_inflight", "Number of currently in-flight requests",
+      inflight(prefix + "_inflight", "Number of currently in-flight requests",
                labels) {}
 
-void RequestMetric::Serialize(std::string& str) {
-    DataMetric::Serialize(str);
+void RequestMetric::serialize(std::string& str) {
+    DataMetric::serialize(str);
     inflight.serialize(str);
 }
 
-std::string RequestMetric::SummaryMetrics() {
+std::string RequestMetric::summary_metrics() {
     std::stringstream ss;
     append_get_put_summary_(ss);
     ss << "In-flight: " << inflight.value() << " requests\n";
@@ -222,13 +222,13 @@ RemoteRequestMetric::RemoteRequestMetric(
       read_retries(prefix + "_read_retries_total",
                    "Total read attempts beyond the first route", labels) {}
 
-void RemoteRequestMetric::Serialize(std::string& str) {
-    DataMetric::Serialize(str);
+void RemoteRequestMetric::serialize(std::string& str) {
+    DataMetric::serialize(str);
     write_retries.serialize(str);
     read_retries.serialize(str);
 }
 
-std::string RemoteRequestMetric::SummaryMetrics() {
+std::string RemoteRequestMetric::summary_metrics() {
     std::stringstream ss;
     append_get_put_summary_(ss);
     ss << "Retries: write=" << write_retries.value()
@@ -267,7 +267,7 @@ RollbackMetric::RollbackMetric(const std::string& prefix,
                                 "requests (us)",
                                 metric_util::LatencyBuckets(), labels) {}
 
-void RollbackMetric::Serialize(std::string& str) {
+void RollbackMetric::serialize(std::string& str) {
     write_revoke_requests.serialize(str);
     write_revoke_failures.serialize(str);
     write_revoke_latency_success.serialize(str);
@@ -278,7 +278,7 @@ void RollbackMetric::Serialize(std::string& str) {
     unpin_key_latency_failure.serialize(str);
 }
 
-std::string RollbackMetric::SummaryMetrics() {
+std::string RollbackMetric::summary_metrics() {
     std::stringstream ss;
     ss << "WriteRevoke rollback: " << write_revoke_requests.value()
        << " requests, " << write_revoke_failures.value() << " failures\n";
@@ -305,14 +305,14 @@ RpcHandlerMetric::RpcHandlerMetric(
                       rpc_name + " RPC latency for failed requests (us)",
                       metric_util::LatencyBuckets(), labels) {}
 
-void RpcHandlerMetric::Serialize(std::string& str) {
+void RpcHandlerMetric::serialize(std::string& str) {
     requests.serialize(str);
     failures.serialize(str);
     latency_success.serialize(str);
     latency_failure.serialize(str);
 }
 
-std::string RpcHandlerMetric::SummaryLine(const std::string& display_name) {
+std::string RpcHandlerMetric::summary_line(const std::string& display_name) {
     std::stringstream ss;
     ss << display_name << ": " << requests.value() << " requests, "
        << failures.value() << " failures, "
@@ -329,13 +329,14 @@ ReadRpcHandlerMetric::ReadRpcHandlerMetric(
       misses(metric_prefix + "_" + rpc_name + "_misses_total",
              "Total " + rpc_name + " RPC misses (not found)", labels) {}
 
-void ReadRpcHandlerMetric::Serialize(std::string& str) {
-    RpcHandlerMetric::Serialize(str);
+void ReadRpcHandlerMetric::serialize(std::string& str) {
+    RpcHandlerMetric::serialize(str);
     hits.serialize(str);
     misses.serialize(str);
 }
 
-std::string ReadRpcHandlerMetric::SummaryLine(const std::string& display_name) {
+std::string ReadRpcHandlerMetric::summary_line(
+    const std::string& display_name) {
     std::stringstream ss;
     ss << display_name << ": " << requests.value() << " requests, "
        << hits.value() << " hits, " << misses.value() << " misses, "
@@ -357,29 +358,29 @@ PeerRequestMetrics::PeerRequestMetrics(
       write_revoke(prefix, "write_revoke", labels),
       pin_key(prefix, "pin_key", labels),
       unpin_key(prefix, "unpin_key", labels),
-      Inflight(prefix + "_inflight",
+      inflight(prefix + "_inflight",
                "Number of currently in-flight incoming peer RPCs", labels) {}
 
-void PeerRequestMetrics::Serialize(std::string& str) {
-    read_remote_data.Serialize(str);
-    write_remote_data.Serialize(str);
-    prewrite.Serialize(str);
-    write_commit.Serialize(str);
-    write_revoke.Serialize(str);
-    pin_key.Serialize(str);
-    unpin_key.Serialize(str);
+void PeerRequestMetrics::serialize(std::string& str) {
+    read_remote_data.serialize(str);
+    write_remote_data.serialize(str);
+    prewrite.serialize(str);
+    write_commit.serialize(str);
+    write_revoke.serialize(str);
+    pin_key.serialize(str);
+    unpin_key.serialize(str);
     inflight.serialize(str);
 }
 
-std::string PeerRequestMetrics::SummaryMetrics() {
+std::string PeerRequestMetrics::summary_metrics() {
     std::stringstream ss;
-    ss << read_remote_data.SummaryLine("ReadRemoteData");
-    ss << write_remote_data.SummaryLine("WriteRemoteData");
-    ss << prewrite.SummaryLine("PreWrite");
-    ss << write_commit.SummaryLine("WriteCommit");
-    ss << write_revoke.SummaryLine("WriteRevoke");
-    ss << pin_key.SummaryLine("PinKey");
-    ss << unpin_key.SummaryLine("UnPinKey");
+    ss << read_remote_data.summary_line("ReadRemoteData");
+    ss << write_remote_data.summary_line("WriteRemoteData");
+    ss << prewrite.summary_line("PreWrite");
+    ss << write_commit.summary_line("WriteCommit");
+    ss << write_revoke.summary_line("WriteRevoke");
+    ss << pin_key.summary_line("PinKey");
+    ss << unpin_key.summary_line("UnPinKey");
     ss << "In-flight: " << inflight.value() << " requests\n";
     return ss.str();
 }
@@ -394,9 +395,9 @@ std::string TierIdToString(const UUID& tier_id) {
 }
 }  // namespace
 
-void TierMetric::RegisterTier(const UUID& tier_id, const std::string& label,
-                              MemoryType memory_type, int priority,
-                              size_t capacity, TierUsageFn usage) {
+void TierMetric::register_tier(const UUID& tier_id, const std::string& label,
+                               MemoryType memory_type, int priority,
+                               size_t capacity, TierUsageFn usage) {
     if (!usage) {
         LOG(ERROR) << "TierMetric::RegisterTier: no usage source, tier_id="
                    << TierIdToString(tier_id);
@@ -428,11 +429,11 @@ void TierMetric::RegisterTier(const UUID& tier_id, const std::string& label,
     onboarded_keys.inc(label_array, 0);
 }
 
-bool TierMetric::HasTier(const UUID& tier_id) const {
+bool TierMetric::has_tier(const UUID& tier_id) const {
     return tiers_.find(tier_id) != tiers_.end();
 }
 
-void TierMetric::OnReplicaAdded(const UUID& tier_id) {
+void TierMetric::on_replica_added(const UUID& tier_id) {
     auto it = tiers_.find(tier_id);
     if (it == tiers_.end()) {
         LOG(ERROR) << "TierMetric::OnReplicaAdded: unregistered tier, tier_id="
@@ -442,7 +443,7 @@ void TierMetric::OnReplicaAdded(const UUID& tier_id) {
     key_count.inc(it->second.label_array, 1);
 }
 
-void TierMetric::OnReplicaRemoved(const UUID& tier_id) {
+void TierMetric::on_replica_removed(const UUID& tier_id) {
     auto it = tiers_.find(tier_id);
     if (it == tiers_.end()) {
         LOG(ERROR)
@@ -453,7 +454,7 @@ void TierMetric::OnReplicaRemoved(const UUID& tier_id) {
     key_count.dec(it->second.label_array, 1);
 }
 
-void TierMetric::OnEvicted(const UUID& tier_id) {
+void TierMetric::on_evicted(const UUID& tier_id) {
     auto it = tiers_.find(tier_id);
     if (it == tiers_.end()) {
         LOG(ERROR) << "TierMetric::OnEvicted: unregistered tier, tier_id="
@@ -463,7 +464,7 @@ void TierMetric::OnEvicted(const UUID& tier_id) {
     evicted_keys.inc(it->second.label_array, 1);
 }
 
-void TierMetric::OnMoved(const UUID& source_tier, const UUID& dest_tier) {
+void TierMetric::on_moved(const UUID& source_tier, const UUID& dest_tier) {
     auto src = tiers_.find(source_tier);
     auto dst = tiers_.find(dest_tier);
     if (src == tiers_.end() || dst == tiers_.end()) {
@@ -480,7 +481,7 @@ void TierMetric::OnMoved(const UUID& source_tier, const UUID& dest_tier) {
     // Same-priority movement is neither offload nor onboard; not counted.
 }
 
-void TierMetric::UnregisterTierUsage(const UUID& tier_id) {
+void TierMetric::unregister_tier_usage(const UUID& tier_id) {
     auto it = tiers_.find(tier_id);
     if (it == tiers_.end()) return;
     std::lock_guard<std::mutex> lock(*it->second.usage_mu);
@@ -500,7 +501,7 @@ void TierMetric::refresh_usage_() {
     }
 }
 
-void TierMetric::Serialize(std::string& str) {
+void TierMetric::serialize(std::string& str) {
     refresh_usage_();
     key_count.serialize(str);
     capacity_bytes.serialize(str);
@@ -510,7 +511,7 @@ void TierMetric::Serialize(std::string& str) {
     onboarded_keys.serialize(str);
 }
 
-std::string TierMetric::SummaryMetrics() {
+std::string TierMetric::summary_metrics() {
     refresh_usage_();
 
     std::stringstream ss;
@@ -593,14 +594,14 @@ std::vector<int64_t> KeyRetentionMetric::build_cohort_bounds_() {
     return bounds;
 }
 
-void KeyRetentionMetric::OnKeyCreated(
+void KeyRetentionMetric::on_key_created(
     std::chrono::steady_clock::time_point birth) {
     live_keys_.inc();
     cohorts_[cohort_index_(to_offset_seconds_(birth))].fetch_add(
         1, std::memory_order_relaxed);
 }
 
-void KeyRetentionMetric::OnKeyRemoved(
+void KeyRetentionMetric::on_key_removed(
     std::chrono::steady_clock::time_point birth) {
     const int64_t birth_offset = to_offset_seconds_(birth);
     const int64_t lifetime = std::max<int64_t>(
@@ -630,7 +631,7 @@ size_t KeyRetentionMetric::cohort_index_(int64_t birth_offset_seconds) const {
     return std::min(not_greater - 1, cohorts_.size() - 1);
 }
 
-KeyRetentionSnapshot KeyRetentionMetric::Snapshot() {
+KeyRetentionSnapshot KeyRetentionMetric::snapshot() {
     KeyRetentionSnapshot snap;
     snap.live_count = live_keys_.value();
     snap.removed_total = removed_keys_.value();
@@ -638,7 +639,7 @@ KeyRetentionSnapshot KeyRetentionMetric::Snapshot() {
     return snap;
 }
 
-void KeyRetentionMetric::Serialize(std::string& str) {
+void KeyRetentionMetric::serialize(std::string& str) {
     std::vector<int64_t> live_age_buckets;
     std::vector<int64_t> removed_buckets;
     collect_buckets_(live_age_buckets, removed_buckets);
@@ -663,7 +664,7 @@ void KeyRetentionMetric::Serialize(std::string& str) {
         labels_, metric_util::LifetimeBuckets(), all_buckets);
 }
 
-std::string KeyRetentionMetric::SummaryMetrics() {
+std::string KeyRetentionMetric::summary_metrics() {
     std::vector<int64_t> live_age_buckets;
     std::vector<int64_t> removed_buckets;
     collect_buckets_(live_age_buckets, removed_buckets);
@@ -743,7 +744,7 @@ std::vector<int64_t> KeyRetentionMetric::build_live_age_buckets_(
 // P2PClientMetric
 // ============================================================================
 
-std::unique_ptr<P2PClientMetric> P2PClientMetric::Create(
+std::unique_ptr<P2PClientMetric> P2PClientMetric::create(
     const std::map<std::string, std::string>& labels) {
     return std::make_unique<P2PClientMetric>(0, MergeLabels(labels));
 }
@@ -772,10 +773,10 @@ P2PClientMetric::P2PClientMetric(
     }
 }
 
-P2PClientMetric::~P2PClientMetric() { StopMetricReporting(); }
+P2PClientMetric::~P2PClientMetric() { stop_metric_reporting(); }
 
-void P2PClientMetric::StartMetricReporting(uint64_t interval_seconds) {
-    StopMetricReporting();
+void P2PClientMetric::start_metric_reporting(uint64_t interval_seconds) {
+    stop_metric_reporting();
     metrics_interval_seconds_ = interval_seconds;
     if (metrics_interval_seconds_ > 0) {
         start_metrics_reporting_thread_();
@@ -802,14 +803,14 @@ void P2PClientMetric::start_metrics_reporting_thread_() {
                 break;
             }
 
-            std::string summary = SummaryMetrics();
+            std::string summary = summary_metrics();
             LOG(INFO) << "Client Metrics Report:\n" << summary;
         }
         LOG(INFO) << "Client metrics reporting thread stopped";
     });
 }
 
-void P2PClientMetric::StopMetricReporting() {
+void P2PClientMetric::stop_metric_reporting() {
     should_stop_metrics_thread_ = true;
     if (metrics_reporting_thread_.joinable()) {
         LOG(INFO) << "Waiting for client metrics reporting thread to join...";
@@ -820,7 +821,7 @@ void P2PClientMetric::StopMetricReporting() {
     metrics_interval_seconds_ = 0;
 }
 
-ClientMetricSnapshot P2PClientMetric::BuildSyncSnapshot() {
+ClientMetricSnapshot P2PClientMetric::build_sync_snapshot() {
     ClientMetricSnapshot snap;
 
     snap.total_request = SnapshotDataMetric(total_request);
@@ -828,52 +829,52 @@ ClientMetricSnapshot P2PClientMetric::BuildSyncSnapshot() {
     snap.remote_request.data = SnapshotDataMetric(remote_request);
     snap.remote_request.read_retries = remote_request.read_retries.value();
     snap.remote_request.write_retries = remote_request.write_retries.value();
-    snap.key_retention = key_retention->Snapshot();
-    snap.removals.remove = remove.Snapshot();
-    snap.removals.remove_all = remove_all.Snapshot();
-    snap.removals.remove_by_regex = remove_by_regex.Snapshot();
+    snap.key_retention = key_retention->snapshot();
+    snap.removals.remove = remove.snapshot();
+    snap.removals.remove_all = remove_all.snapshot();
+    snap.removals.remove_by_regex = remove_by_regex.snapshot();
     return snap;
 }
 
-void P2PClientMetric::Serialize(std::string& str) {
-    master_client_metric.Serialize(str);
+void P2PClientMetric::serialize(std::string& str) {
+    master_client_metric.serialize(str);
     heartbeat_send_failures.serialize(str);
-    total_request.Serialize(str);
-    local_request.Serialize(str);
-    remote_request.Serialize(str);
-    rollback.Serialize(str);
-    peer_request_metrics.Serialize(str);
-    tier_metric->Serialize(str);
-    key_retention->Serialize(str);
+    total_request.serialize(str);
+    local_request.serialize(str);
+    remote_request.serialize(str);
+    rollback.serialize(str);
+    peer_request_metrics.serialize(str);
+    tier_metric->serialize(str);
+    key_retention->serialize(str);
 }
 
-std::string P2PClientMetric::SummaryMetrics() {
+std::string P2PClientMetric::summary_metrics() {
     std::stringstream ss;
     ss << "Client Metrics Summary\n";
 
-    ss << master_client_metric.SummaryMetrics();
+    ss << master_client_metric.summary_metrics();
     ss << "Heartbeat send failures=" << heartbeat_send_failures.value() << "\n";
 
     ss << "=== P2P Total (per-key) ===\n";
-    ss << total_request.SummaryMetrics();
+    ss << total_request.summary_metrics();
 
     ss << "=== P2P Local (per-attempt) ===\n";
-    ss << local_request.SummaryMetrics();
+    ss << local_request.summary_metrics();
 
     ss << "=== P2P Remote (per-attempt) ===\n";
-    ss << remote_request.SummaryMetrics();
+    ss << remote_request.summary_metrics();
 
     ss << "=== P2P Rollback ===\n";
-    ss << rollback.SummaryMetrics();
+    ss << rollback.summary_metrics();
 
     ss << "=== P2P Peer Request Metrics ===\n";
-    ss << peer_request_metrics.SummaryMetrics();
+    ss << peer_request_metrics.summary_metrics();
 
     ss << "=== P2P Tier Metrics ===\n";
-    ss << tier_metric->SummaryMetrics();
+    ss << tier_metric->summary_metrics();
 
     ss << "=== P2P Key Retention ===\n";
-    ss << key_retention->SummaryMetrics();
+    ss << key_retention->summary_metrics();
 
     return ss.str();
 }

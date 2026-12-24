@@ -77,9 +77,9 @@ TransferCoordinator::TransferCoordinator(
     : transfer_engine_(std::move(transfer_engine)),
       wait_pool_(std::move(wait_pool)) {}
 
-TransferCoordinator::~TransferCoordinator() { Stop(); }
+TransferCoordinator::~TransferCoordinator() { stop(); }
 
-void TransferCoordinator::Stop() {
+void TransferCoordinator::stop() {
     std::unique_lock<std::mutex> lock(wait_mu_);
     stopped_.store(true, std::memory_order_release);
     // In-flight waits must finish before the pool they run on can be stopped,
@@ -94,7 +94,7 @@ void TransferCoordinator::release_wait_inflight_() {
     if (wait_inflight_ == 0) wait_cv_.notify_all();
 }
 
-tl::expected<void, ErrorCode> TransferCoordinator::ValidateRemoteBuffers(
+tl::expected<void, ErrorCode> TransferCoordinator::validate_remote_buffers(
     const std::vector<RemoteBufferDesc>& buffers) {
     if (buffers.empty()) {
         LOG(ERROR) << "No peer buffers supplied";
@@ -399,11 +399,11 @@ TransferCoordinator::wait_all_coro_(std::vector<Batch> batches) {
     co_return tl::expected<void, ErrorCode>{};
 }
 
-tl::expected<void, ErrorCode> TransferCoordinator::Transfer(
+tl::expected<void, ErrorCode> TransferCoordinator::transfer(
     void* local_base, size_t total_size,
     const std::vector<RemoteBufferDesc>& peers,
     Transport::TransferRequest::OpCode opcode) {
-    auto validated = ValidateRemoteBuffers(peers);
+    auto validated = validate_remote_buffers(peers);
     if (!validated) return validated;
 
     size_t peer_total = 0;
@@ -419,7 +419,7 @@ tl::expected<void, ErrorCode> TransferCoordinator::Transfer(
     }
 
     // The synchronous path has to be accounted for too. It used to submit and
-    // poll without ever touching wait_inflight_ or stopped_, so Stop() returned
+    // poll without ever touching wait_inflight_ or stopped_, so stop() returned
     // while a poll loop was still running and ~TransferCoordinator could then
     // destroy the engine underneath it. That path is no longer only a fallback:
     // the TransferEngine copier calls Transfer directly on every local copy.
@@ -431,7 +431,7 @@ tl::expected<void, ErrorCode> TransferCoordinator::Transfer(
         ++wait_inflight_;
     }
     // RAII rather than a release on each return: Submit and wait_all_ between
-    // them have several early exits, and one missed release wedges Stop()
+    // them have several early exits, and one missed release wedges stop()
     // forever on its condition variable.
     struct InflightGuard {
         TransferCoordinator* owner;
@@ -444,14 +444,14 @@ tl::expected<void, ErrorCode> TransferCoordinator::Transfer(
 }
 
 async_simple::Future<tl::expected<void, ErrorCode>>
-TransferCoordinator::TransferAsync(void* local_base, size_t total_size,
-                                   const std::vector<RemoteBufferDesc>& peers,
-                                   Transport::TransferRequest::OpCode opcode) {
+TransferCoordinator::transfer_async(void* local_base, size_t total_size,
+                                    const std::vector<RemoteBufferDesc>& peers,
+                                    Transport::TransferRequest::OpCode opcode) {
     if (wait_pool_ == nullptr) {
-        return MakeReadyFuture(Transfer(local_base, total_size, peers, opcode));
+        return MakeReadyFuture(transfer(local_base, total_size, peers, opcode));
     }
 
-    auto validated = ValidateRemoteBuffers(peers);
+    auto validated = validate_remote_buffers(peers);
     if (!validated) return MakeReadyFuture(validated);
 
     size_t peer_total = 0;
@@ -473,7 +473,7 @@ TransferCoordinator::TransferAsync(void* local_base, size_t total_size,
             return MakeReadyFuture(
                 tl::make_unexpected(ErrorCode::SHUTTING_DOWN));
         }
-        // Counted before the launch so Stop() cannot decide the coordinator is
+        // Counted before the launch so stop() cannot decide the coordinator is
         // idle while this wait is still being set up.
         ++wait_inflight_;
         executor = wait_pool_->get_executor();

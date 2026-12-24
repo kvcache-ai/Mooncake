@@ -30,23 +30,8 @@ STYLES = {
     LOWER: "lowercase",
 }
 
-# Library hooks that are not marked override in the source.
-INTERFACES = {
-    "size",
-    "size_bytes",
-    "capacity",
-    "empty",
-    "data",
-    "begin",
-    "end",
-    "cbegin",
-    "cend",
-    "lock",
-    "try_lock",
-    "unlock",
-    "lock_shared",
-    "try_lock_shared",
-    "unlock_shared",
+# GoogleTest looks up these static hooks by name.
+GTEST_HOOKS = {
     "SetUpTestSuite",
     "TearDownTestSuite",
 }
@@ -115,7 +100,7 @@ def function_name(node, declarator, owner, private):
         return
     ident = name.text.decode()
     if (owner == "global" and ident == "main") or (
-        owner in TYPES and ident in INTERFACES
+        owner in TYPES and ident in GTEST_HOOKS
     ):
         return
     if any(
@@ -125,6 +110,8 @@ def function_name(node, declarator, owner, private):
         return
     if private:
         yield name, "nonpublic method", MEMBER
+    elif owner in TYPES:
+        yield name, "public method", SNAKE
     else:
         yield name, "function", PASCAL
 

@@ -112,7 +112,7 @@ class EvictEngine {
      * Never loops: the caller decides whether to run another round, so a
      * request thread cannot get stuck here.
      */
-    tl::expected<ReclaimResult, ErrorCode> ReclaimOneRound(
+    tl::expected<ReclaimResult, ErrorCode> reclaim_one_round(
         const ReclaimRequest& request);
 
     /**
@@ -122,10 +122,10 @@ class EvictEngine {
      * tiler-local operation, not a cross-tier movement, so it does not
      * belong in the movement pipeline and never needs a destination.
      */
-    tl::expected<void, ErrorCode> EvictOne(const BlockToken& token);
+    tl::expected<void, ErrorCode> evict_one(const BlockToken& token);
 
-    EvictStats Stats() const;
-    void SetEvictionObserver(std::function<void(UUID)> observer) {
+    EvictStats stats() const;
+    void set_eviction_observer(std::function<void(UUID)> observer) {
         eviction_observer_ = std::move(observer);
     }
 

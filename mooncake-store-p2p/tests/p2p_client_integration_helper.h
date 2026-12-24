@@ -35,7 +35,7 @@ class P2PClientIntegrationTestBase : public ::testing::Test {
             TransferDirectionMode::REVERSE,
         size_t te_async_poll_worker_num = 32) {
         auto config =
-            P2PClientConfigBuilder::BuildP2PRealClient(
+            P2PClientConfigBuilder::build_p2p_real_client(
                 host_name, "P2PHANDSHAKE", "tcp", std::nullopt, master_address_,
                 R"({"tiers": [{"type": "DRAM", "capacity": 67108864, "priority": 100}]})",
                 /*local_buffer_size=*/0, nullptr, "", rpc_port)
@@ -56,15 +56,15 @@ class P2PClientIntegrationTestBase : public ::testing::Test {
             config.metadata_connstring, config.http_port,
             config.enable_http_server, config.labels);
 
-        auto err = client->Init(config);
+        auto err = client->init(config);
         if (err != ErrorCode::OK) {
             LOG(ERROR) << "P2P fixture initialization failed: " << err;
             ADD_FAILURE() << "Init failed: " << static_cast<int>(err);
             return nullptr;
         }
 
-        if (!WaitForRoutableClient(client->GetMasterClient(),
-                                   client->GetClientID())) {
+        if (!WaitForRoutableClient(client->get_master_client(),
+                                   client->get_client_id())) {
             ADD_FAILURE() << "Client did not become routable";
             return nullptr;
         }
@@ -81,12 +81,12 @@ class P2PClientIntegrationTestBase : public ::testing::Test {
             LOG(ERROR) << "Test client has no local buffer pool";
             throw std::bad_alloc();
         }
-        auto buffer = pool->Allocate(size);
+        auto buffer = pool->allocate(size);
         if (!buffer) {
             LOG(ERROR) << "Failed to allocate test buffer, size=" << size;
             throw std::bad_alloc();
         }
-        auto* ptr = static_cast<char*>(buffer->Ptr());
+        auto* ptr = static_cast<char*>(buffer->ptr());
         buffers_.push_back(std::move(*buffer));
         std::memset(ptr, value, size);
         return {ptr, size};
@@ -108,7 +108,7 @@ class P2PClientIntegrationTestBase : public ::testing::Test {
 };
 
 inline P2PClientMetric* GetP2PMetrics(P2PClientService* c) {
-    return c->GetMetrics();
+    return c->get_metrics();
 }
 
 }  // namespace mooncake::testing

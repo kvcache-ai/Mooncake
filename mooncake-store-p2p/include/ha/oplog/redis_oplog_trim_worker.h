@@ -46,8 +46,8 @@ class RedisOpLogTrimWorker {
     RedisOpLogTrimWorker(const RedisOpLogTrimWorker&) = delete;
     RedisOpLogTrimWorker& operator=(const RedisOpLogTrimWorker&) = delete;
 
-    ErrorCode Start();
-    void Stop();
+    ErrorCode start();
+    void stop();
 
    private:
     ErrorCode validate_config_() const;

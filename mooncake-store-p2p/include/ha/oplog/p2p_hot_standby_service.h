@@ -109,33 +109,33 @@ class P2PHotStandbyService {
     P2PHotStandbyService(const P2PHotStandbyService&) = delete;
     P2PHotStandbyService& operator=(const P2PHotStandbyService&) = delete;
 
-    ErrorCode Start(uint64_t baseline_sequence_id = 0,
+    ErrorCode start(uint64_t baseline_sequence_id = 0,
                     std::optional<P2PStandbyMetadataStore::ExportedMetadata>
                         initial_metadata = std::nullopt);
-    void Stop();
+    void stop();
     // TODO(P2P HA): Expose force promotion only through an explicit operator
     // CLI/RPC that reports the failed sequence/type/reason and requires
     // confirmation. The supervisor must not enable it automatically.
-    ErrorCode Promote(bool force = false);
+    ErrorCode promote(bool force = false);
 
-    P2PStandbySyncStatus GetSyncStatus() const;
-    bool IsReadyForPromotion() const;
-    uint64_t GetLatestAppliedSequenceId() const;
+    P2PStandbySyncStatus get_sync_status() const;
+    bool is_ready_for_promotion() const;
+    uint64_t get_latest_applied_sequence_id() const;
 
-    P2PStandbyMetadataStore::ExportedMetadata ExportMetadata() const;
-    bool WaitForAppliedSequence(
+    P2PStandbyMetadataStore::ExportedMetadata export_metadata() const;
+    bool wait_for_applied_sequence(
         uint64_t sequence_id,
         std::chrono::milliseconds timeout = std::chrono::seconds(5)) const;
 
-    StandbyState GetState() const { return state_machine_.GetState(); }
-    P2PStandbyMetadataStore* GetMetadataStore() const {
+    StandbyState get_state() const { return state_machine_.get_state(); }
+    P2PStandbyMetadataStore* get_metadata_store() const {
         return metadata_store_.get();
     }
-    const std::string& GetClusterId() const { return config_.cluster_id; }
+    const std::string& get_cluster_id() const { return config_.cluster_id; }
     // Metadata readiness is also used by in-process snapshot sources.
-    bool IsReadyForSnapshot() const;
+    bool is_ready_for_snapshot() const;
     // External advertisement additionally requires a started RPC server.
-    bool CanServeSnapshot() const;
+    bool can_serve_snapshot() const;
 
    private:
     friend struct mooncake::test::P2PHotStandbyServiceTestAccess;
@@ -176,7 +176,7 @@ class P2PHotStandbyService {
     std::unique_ptr<OpLogReplicator> oplog_replicator_;
 
     StandbyStateMachine state_machine_;
-    // Serializes Start(), Stop(), and Promote().
+    // Serializes start(), stop(), and promote().
     std::mutex lifecycle_mutex_;
     mutable std::mutex mutex_;
 

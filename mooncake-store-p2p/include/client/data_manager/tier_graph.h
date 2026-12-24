@@ -73,7 +73,7 @@ struct TierEdge {
 
 /**
  * @class TierGraph
- * @brief Immutable after Build(). DataManager does not support dynamic
+ * @brief Immutable after build(). DataManager does not support dynamic
  * mount/unmount, so lookups need no lock.
  */
 class TierGraph {
@@ -89,7 +89,7 @@ class TierGraph {
      *         tier with no edges at all is legal (a single tier deployment)
      *         and is not an error.
      */
-    static tl::expected<TierGraph, ErrorCode> Build(
+    static tl::expected<TierGraph, ErrorCode> build(
         std::vector<TierNode> nodes, std::vector<TierEdge> edges);
 
     /**
@@ -100,17 +100,17 @@ class TierGraph {
      * it as an explicit construction -- rather than as a fallback inside the
      * policy -- is what stops "derive it from priority" from creeping back in.
      */
-    static tl::expected<TierGraph, ErrorCode> FromPriorityChain(
+    static tl::expected<TierGraph, ErrorCode> from_priority_chain(
         std::vector<TierNode> nodes);
 
-    const TierNode* Node(const UUID& tiler_id) const;
-    const TierEdge* Edge(const UUID& source, const UUID& destination) const;
+    const TierNode* node(const UUID& tiler_id) const;
+    const TierEdge* edge(const UUID& source, const UUID& destination) const;
 
     /** Edges leaving `source`, cheapest first. */
-    std::vector<const TierEdge*> OutgoingFrom(const UUID& source) const;
+    std::vector<const TierEdge*> outgoing_from(const UUID& source) const;
 
     /** Nodes strictly slower than `from` and reachable in one hop. */
-    std::vector<const TierNode*> SlowerNeighbours(const UUID& from) const;
+    std::vector<const TierNode*> slower_neighbours(const UUID& from) const;
     /**
      * @brief Nodes strictly faster than `from` and reachable in one hop.
      *
@@ -118,14 +118,16 @@ class TierGraph {
      * a faster tier and is still listed here. Whether it is a useful onboard
      * target is the policy's question, not the graph's.
      */
-    std::vector<const TierNode*> FasterNeighbours(const UUID& from) const;
+    std::vector<const TierNode*> faster_neighbours(const UUID& from) const;
 
-    const std::vector<TierNode>& Nodes() const { return nodes_; }
-    std::optional<int32_t> LowestPriority() const { return lowest_priority_; }
-    std::optional<int32_t> HighestPriority() const { return highest_priority_; }
-    bool IsLowestPriorityTier(const UUID& tiler_id) const;
-    size_t EdgeCount() const { return edges_.size(); }
-    bool Empty() const { return nodes_.empty(); }
+    const std::vector<TierNode>& nodes() const { return nodes_; }
+    std::optional<int32_t> lowest_priority() const { return lowest_priority_; }
+    std::optional<int32_t> highest_priority() const {
+        return highest_priority_;
+    }
+    bool is_lowest_priority_tier(const UUID& tiler_id) const;
+    size_t edge_count() const { return edges_.size(); }
+    bool empty() const { return nodes_.empty(); }
 
    private:
     struct EdgeKey {
@@ -212,7 +214,7 @@ class TierPlacementPolicy {
     virtual ~TierPlacementPolicy() = default;
 
     /** nullopt means "no legal, useful target", which is not an error. */
-    virtual std::optional<PlacementDecision> Select(
+    virtual std::optional<PlacementDecision> select(
         const PlacementContext& context) const = 0;
 };
 

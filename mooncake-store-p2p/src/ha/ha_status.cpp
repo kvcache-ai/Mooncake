@@ -47,11 +47,11 @@ int64_t RoleMetricValue(const HAStatusSnapshot& status) {
 }
 
 void UpdateMetrics(const HAStatusSnapshot& status) {
-    auto& metrics = HAMetricManager::Instance();
-    metrics.SetMasterRole(RoleMetricValue(status));
-    metrics.SetSnapshotReady(status.snapshot_ready);
-    metrics.SetRegistryHeartbeatOk(status.registry_heartbeat_ok);
-    metrics.SetStatusUpdatedTimestampMs(status.updated_at_ms);
+    auto& metrics = HAMetricManager::instance();
+    metrics.set_master_role(RoleMetricValue(status));
+    metrics.set_snapshot_ready(status.snapshot_ready);
+    metrics.set_registry_heartbeat_ok(status.registry_heartbeat_ok);
+    metrics.set_status_updated_timestamp_ms(status.updated_at_ms);
 }
 
 bool StartsWith(const std::string& value, const std::string& prefix) {
@@ -184,14 +184,14 @@ HADoctorStatus MakeDoctorStatus(const HAStatusSnapshot& status,
 
 }  // namespace
 
-HAStatusManager& HAStatusManager::Instance() {
+HAStatusManager& HAStatusManager::instance() {
     static HAStatusManager manager;
     return manager;
 }
 
 HAStatusManager::HAStatusManager() { touch_locked_(); }
 
-void HAStatusManager::Reset() {
+void HAStatusManager::reset() {
     std::lock_guard<std::mutex> lock(mutex_);
     status_ = HAStatusSnapshot{};
     master_view_refreshed_at_ms_ = 0;
@@ -209,7 +209,7 @@ void HAStatusManager::Reset() {
     touch_locked_();
 }
 
-void HAStatusManager::SetElectionReadinessBlocked(
+void HAStatusManager::set_election_readiness_blocked(
     bool blocked, uint64_t applied_sequence_id,
     std::optional<uint64_t> latest_sequence_id, uint64_t max_lag_entries) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -219,7 +219,7 @@ void HAStatusManager::SetElectionReadinessBlocked(
                 : ElectionReadiness{};
 }
 
-void HAStatusManager::Configure(bool ha_enabled, std::string cluster_id,
+void HAStatusManager::configure(bool ha_enabled, std::string cluster_id,
                                 std::string local_endpoint,
                                 uint32_t oplog_latest_stall_timeout_sec,
                                 uint32_t oplog_catchup_stall_timeout_sec) {
@@ -251,7 +251,7 @@ void HAStatusManager::Configure(bool ha_enabled, std::string cluster_id,
     touch_locked_();
 }
 
-void HAStatusManager::SetRoleState(std::string role, std::string state) {
+void HAStatusManager::set_role_state(std::string role, std::string state) {
     bool changed = false;
     std::string old_role;
     std::string old_state;
@@ -292,13 +292,13 @@ void HAStatusManager::SetRoleState(std::string role, std::string state) {
     }
 }
 
-void HAStatusManager::SetInstanceId(std::string instance_id) {
+void HAStatusManager::set_instance_id(std::string instance_id) {
     std::lock_guard<std::mutex> lock(mutex_);
     status_.instance_id = std::move(instance_id);
     touch_locked_();
 }
 
-void HAStatusManager::SetLeader(std::string leader_endpoint, uint64_t epoch) {
+void HAStatusManager::set_leader(std::string leader_endpoint, uint64_t epoch) {
     std::lock_guard<std::mutex> lock(mutex_);
     observe_leader_locked_(leader_endpoint, epoch);
     status_.leader_endpoint = leader_endpoint;
@@ -308,9 +308,9 @@ void HAStatusManager::SetLeader(std::string leader_endpoint, uint64_t epoch) {
     touch_locked_();
 }
 
-void HAStatusManager::SetMasterView(std::string address, uint64_t epoch,
-                                    int64_t timestamp_ms, int64_t ttl_sec,
-                                    std::string instance_id) {
+void HAStatusManager::set_master_view(std::string address, uint64_t epoch,
+                                      int64_t timestamp_ms, int64_t ttl_sec,
+                                      std::string instance_id) {
     std::lock_guard<std::mutex> lock(mutex_);
     observe_leader_locked_(address, epoch);
     status_.leader_endpoint = address;
@@ -324,7 +324,7 @@ void HAStatusManager::SetMasterView(std::string address, uint64_t epoch,
     touch_locked_();
 }
 
-void HAStatusManager::MarkMasterViewRefreshed() {
+void HAStatusManager::mark_master_view_refreshed() {
     std::lock_guard<std::mutex> lock(mutex_);
     // Only refresh an active view; avoids carrying a stale refresh base for a
     // non-existent leader.
@@ -496,21 +496,21 @@ std::string HAStatusManager::standby_snapshot_insufficient_message_locked_()
            ", action=ensure_standby_snapshot_source";
 }
 
-void HAStatusManager::SetSnapshotReady(bool snapshot_ready) {
+void HAStatusManager::set_snapshot_ready(bool snapshot_ready) {
     std::lock_guard<std::mutex> lock(mutex_);
     status_.snapshot_ready = snapshot_ready;
     touch_locked_();
 }
 
-void HAStatusManager::SetStandbySnapshotAvailability(uint32_t available,
-                                                     uint32_t required) {
+void HAStatusManager::set_standby_snapshot_availability(uint32_t available,
+                                                        uint32_t required) {
     std::lock_guard<std::mutex> lock(mutex_);
     standby_snapshot_.available = available;
     standby_snapshot_.required = required;
     touch_locked_();
 }
 
-void HAStatusManager::SetOpLogProgress(
+void HAStatusManager::set_op_log_progress(
     uint64_t applied_sequence_id, std::optional<uint64_t> latest_sequence_id,
     uint64_t trimmed_sequence_id, uint64_t gc_cursor_sequence_id) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -555,24 +555,24 @@ void HAStatusManager::SetOpLogProgress(
                             : 0;
     // Use the same local watermark as /ha/status. On a primary this is the
     // latest assigned sequence, which can differ from Redis's persisted latest.
-    HAMetricManager::Instance().SetOplogAppliedSequenceId(
+    HAMetricManager::instance().set_oplog_applied_sequence_id(
         static_cast<int64_t>(applied_sequence_id));
     touch_locked_();
 }
 
-void HAStatusManager::SetLastError(std::string error) {
+void HAStatusManager::set_last_error(std::string error) {
     std::lock_guard<std::mutex> lock(mutex_);
     status_.last_error = std::move(error);
     touch_locked_();
 }
 
-void HAStatusManager::ClearLastError() {
+void HAStatusManager::clear_last_error() {
     std::lock_guard<std::mutex> lock(mutex_);
     status_.last_error.clear();
     touch_locked_();
 }
 
-void HAStatusManager::ClearLastErrorIfPrefix(std::string prefix) {
+void HAStatusManager::clear_last_error_if_prefix(std::string prefix) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (status_.last_error.rfind(prefix, 0) != 0) {
         return;
@@ -581,8 +581,8 @@ void HAStatusManager::ClearLastErrorIfPrefix(std::string prefix) {
     touch_locked_();
 }
 
-void HAStatusManager::RecordRegistryHeartbeat(ErrorCode result,
-                                              std::string error) {
+void HAStatusManager::record_registry_heartbeat(ErrorCode result,
+                                                std::string error) {
     bool recovered = false;
     std::lock_guard<std::mutex> lock(mutex_);
     if (result == ErrorCode::OK) {
@@ -624,18 +624,18 @@ void HAStatusManager::RecordRegistryHeartbeat(ErrorCode result,
     }
 }
 
-HAStatusSnapshot HAStatusManager::Snapshot() const {
+HAStatusSnapshot HAStatusManager::snapshot() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return build_snapshot_locked_(now_ms_());
 }
 
-std::string HAStatusManager::SerializeJson() const {
+std::string HAStatusManager::serialize_json() const {
     std::string json;
-    struct_json::to_json(Snapshot(), json);
+    struct_json::to_json(snapshot(), json);
     return json;
 }
 
-void HAStatusManager::SetDoctorIssue(std::string code, std::string message) {
+void HAStatusManager::set_doctor_issue(std::string code, std::string message) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (message.empty()) {
         doctor_issues_.erase(code);
@@ -644,7 +644,7 @@ void HAStatusManager::SetDoctorIssue(std::string code, std::string message) {
     }
 }
 
-void HAStatusManager::ClearDoctorIssues(bool preserve_stepdown_drain) {
+void HAStatusManager::clear_doctor_issues(bool preserve_stepdown_drain) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto stepdown_drain = doctor_issues_.extract("OPLOG_DRAIN_INCOMPLETE");
     doctor_issues_.clear();
@@ -659,10 +659,9 @@ void HAStatusManager::ClearDoctorIssues(bool preserve_stepdown_drain) {
     status_.oplog_pending_writes = 0;
 }
 
-void HAStatusManager::RecordOpLogPendingRejection(uint64_t sequence_id,
-                                                  uint64_t expected_sequence_id,
-                                                  size_t pending,
-                                                  size_t capacity) {
+void HAStatusManager::record_op_log_pending_rejection(
+    uint64_t sequence_id, uint64_t expected_sequence_id, size_t pending,
+    size_t capacity) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!status_.ha_enabled) {
         return;
@@ -676,20 +675,21 @@ void HAStatusManager::RecordOpLogPendingRejection(uint64_t sequence_id,
             ", action=verify_replay_before_promotion");
 }
 
-void HAStatusManager::ResetOpLogLagGrowth() {
+void HAStatusManager::reset_op_log_lag_growth() {
     std::lock_guard<std::mutex> lock(mutex_);
     oplog_lag_growth_ = {};
 }
 
-void HAStatusManager::SetOpLogWriterRunning(bool running) {
+void HAStatusManager::set_op_log_writer_running(bool running) {
     std::lock_guard<std::mutex> lock(mutex_);
     oplog_writer_ = {};
     oplog_writer_.running = running;
     status_.oplog_pending_writes = 0;
 }
 
-void HAStatusManager::SetOpLogWriteProgress(uint64_t committed_sequence_id,
-                                            size_t pending, size_t capacity) {
+void HAStatusManager::set_op_log_write_progress(uint64_t committed_sequence_id,
+                                                size_t pending,
+                                                size_t capacity) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!oplog_writer_.running) return;
     status_.oplog_pending_writes = static_cast<uint64_t>(pending);
@@ -704,7 +704,7 @@ void HAStatusManager::SetOpLogWriteProgress(uint64_t committed_sequence_id,
     oplog_writer_.capacity = capacity;
 }
 
-void HAStatusManager::SetOpLogPollSuccess() {
+void HAStatusManager::set_op_log_poll_success() {
     std::lock_guard<std::mutex> lock(mutex_);
     oplog_poll_.last_success_at = std::chrono::steady_clock::now();
     oplog_poll_.last_success_ms = now_ms_();
@@ -813,7 +813,7 @@ std::string HAStatusManager::op_log_poll_stale_message_locked_() const {
            ", timeout_sec=" + std::to_string(oplog_catchup_stall_timeout_sec_);
 }
 
-HADoctorReport HAStatusManager::GetDoctorReport() const {
+HADoctorReport HAStatusManager::get_doctor_report() const {
     HADoctorReport report;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -935,9 +935,9 @@ HADoctorReport HAStatusManager::GetDoctorReport() const {
     return report;
 }
 
-std::string HAStatusManager::SerializeDoctorJson() const {
+std::string HAStatusManager::serialize_doctor_json() const {
     std::string json;
-    struct_json::to_json(GetDoctorReport(), json);
+    struct_json::to_json(get_doctor_report(), json);
     return json;
 }
 

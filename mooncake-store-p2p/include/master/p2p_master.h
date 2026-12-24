@@ -18,12 +18,12 @@ class P2PMaster {
    public:
     explicit P2PMaster(const P2PMasterConfig& config);
 
-    int Run();
+    int run();
 
     // A process intentionally owns one P2P master instance. The signal
     // handler and focused tests shutdown through this static request.
-    static void RequestShutdown();
-    static bool IsShutdownRequested();
+    static void request_shutdown();
+    static bool is_shutdown_requested();
 
    private:
     static void handle_signal_(int signal);

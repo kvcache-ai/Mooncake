@@ -35,21 +35,21 @@ class P2PClientMeta final {
                   int64_t crash_timeout_sec);
     ~P2PClientMeta();
 
-    auto MountSegment(const P2PSegment& segment)
+    auto mount_segment(const P2PSegment& segment)
         -> tl::expected<void, ErrorCode>;
-    auto UnmountSegment(const UUID& segment_id)
+    auto unmount_segment(const UUID& segment_id)
         -> tl::expected<void, ErrorCode>;
-    auto GetSegments() -> tl::expected<std::vector<P2PSegment>, ErrorCode>;
-    auto QuerySegments(const std::string& segment_name)
+    auto get_segments() -> tl::expected<std::vector<P2PSegment>, ErrorCode>;
+    auto query_segments(const std::string& segment_name)
         -> tl::expected<std::pair<size_t, size_t>, ErrorCode>;
-    auto QuerySegment(const UUID& segment_id)
+    auto query_segment(const UUID& segment_id)
         -> tl::expected<P2PSegment, ErrorCode>;
-    auto CheckSegmentAvailable(const UUID& segment_id) const
+    auto check_segment_available(const UUID& segment_id) const
         -> tl::expected<void, ErrorCode>;
-    auto QueryIp() -> tl::expected<std::vector<std::string>, ErrorCode>;
+    auto query_ip() -> tl::expected<std::vector<std::string>, ErrorCode>;
 
     using SegmentRemovalCallback = std::function<void(const UUID& segment_id)>;
-    void SetSegmentRemovalCallback(SegmentRemovalCallback cb);
+    void set_segment_removal_callback(SegmentRemovalCallback cb);
 
     /**
      * @brief Update heartbeat timestamp and health status.
@@ -57,28 +57,28 @@ class P2PClientMeta final {
      * @return std::pair<P2PClientStatus, P2PClientStatus> {old_status,
      * new_status}
      */
-    std::pair<P2PClientStatus, P2PClientStatus> Heartbeat();
+    std::pair<P2PClientStatus, P2PClientStatus> heartbeat();
 
     /**
      * @brief Update health status based on the last heartbeat timestamp.
      * @return std::pair<P2PClientStatus, P2PClientStatus> {old_status,
      * new_status}
      */
-    std::pair<P2PClientStatus, P2PClientStatus> CheckHealth();
-    void RecycleMeta();
+    std::pair<P2PClientStatus, P2PClientStatus> check_health();
+    void recycle_meta();
 
-    UUID GetClientId() const { return client_id_; }
-    P2PClientHealthState GetHealthState() const;
-    bool IsHealth() const;
+    UUID get_client_id() const { return client_id_; }
+    P2PClientHealthState get_health_state() const;
+    bool is_health() const;
 
-    auto UpdateSegmentUsages(const std::vector<TierUsageInfo>& usages)
+    auto update_segment_usages(const std::vector<TierUsageInfo>& usages)
         -> SyncSegmentMetaResult;
-    size_t GetAvailableCapacity() const;
+    size_t get_available_capacity() const;
 
-    const std::string& GetIpAddress() const { return ip_address_; }
-    uint16_t GetRpcPort() const { return rpc_port_; }
+    const std::string& get_ip_address() const { return ip_address_; }
+    uint16_t get_rpc_port() const { return rpc_port_; }
 
-    void MarkRegistered() { registered_ = true; }
+    void mark_registered() { registered_ = true; }
 
     /**
      * @brief Compute a write candidate from config-eligible segments.
@@ -90,18 +90,18 @@ class P2PClientMeta final {
      * @return std::nullopt for recycled metadata or no eligible capacity.
      *         A full tier still produces a candidate with zero free capacity.
      */
-    std::optional<P2PWriteCandidate> GetWriteRouteCandidate(
+    std::optional<P2PWriteCandidate> get_write_route_candidate(
         const P2PWriteRouteConfig& config) const;
 
     // Last valid client report; liveness remains in health_state_.
-    void SetServiceState(P2PClientServiceState state) {
+    void set_service_state(P2PClientServiceState state) {
         service_state_.store(state, std::memory_order_release);
     }
-    P2PClientServiceState GetServiceState() const {
+    P2PClientServiceState get_service_state() const {
         return service_state_.load(std::memory_order_acquire);
     }
-    bool IsReady() const {
-        return GetServiceState() == P2PClientServiceState::ONLINE;
+    bool is_ready() const {
+        return get_service_state() == P2PClientServiceState::ONLINE;
     }
 
    private:

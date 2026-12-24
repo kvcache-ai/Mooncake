@@ -61,8 +61,8 @@ class P2PMasterHttpEndpointsTest : public ::testing::Test {
         wms_cfg.metrics.http_port = 0;
 
         wrapped_ = std::make_unique<P2PMasterRpcService>(wms_cfg);
-        ASSERT_TRUE(wrapped_->Init().has_value());
-        const uint16_t http_port = wrapped_->GetHttpPort();
+        ASSERT_TRUE(wrapped_->init().has_value());
+        const uint16_t http_port = wrapped_->get_http_port();
         ASSERT_NE(http_port, 0);
 
         http_base_url_ = "http://127.0.0.1:" + std::to_string(http_port);
@@ -99,17 +99,17 @@ class P2PMasterHttpEndpointsTest : public ::testing::Test {
         reg_req.segments = {segment_a, segment_b};
         client_id_ = reg_req.client_id;
 
-        auto reg_res = wrapped_->RegisterClient(reg_req);
+        auto reg_res = wrapped_->register_client(reg_req);
         ASSERT_TRUE(reg_res.has_value())
             << "RegisterClient failed: " << reg_res.error();
         ASSERT_TRUE(
             wrapped_
-                ->Heartbeat({.client_id = client_id_,
+                ->heartbeat({.client_id = client_id_,
                              .service_state = P2PClientServiceState::ONLINE})
                 .has_value());
 
         // Tests populate keys themselves; start from an empty keyspace.
-        ASSERT_EQ(wrapped_->GetMasterService().GetKeyCount(), 0u);
+        ASSERT_EQ(wrapped_->get_master_service().get_key_count(), 0u);
     }
 
     static void TearDownTestSuite() {
@@ -122,7 +122,7 @@ class P2PMasterHttpEndpointsTest : public ::testing::Test {
         P2PHeartbeatRequest request;
         request.client_id = client_id_;
         request.service_state = P2PClientServiceState::ONLINE;
-        ASSERT_TRUE(wrapped_->Heartbeat(request).has_value());
+        ASSERT_TRUE(wrapped_->heartbeat(request).has_value());
     }
 
     // Owns the response body: resp_data::resp_body is a string_view into
@@ -209,7 +209,7 @@ class P2PMasterHttpEndpointsTest : public ::testing::Test {
         req.object_size = size;
         req.client_id = client_id_;
         req.segment_id = segment_id;
-        auto res = wrapped_->PublishRoute(req);
+        auto res = wrapped_->publish_route(req);
         ASSERT_TRUE(res.has_value())
             << "PublishRoute failed for " << key << ": " << res.error();
     }
@@ -219,7 +219,7 @@ class P2PMasterHttpEndpointsTest : public ::testing::Test {
         req.key = key;
         req.client_id = client_id_;
         req.segment_id = segment_id;
-        auto res = wrapped_->WithdrawRoute(req);
+        auto res = wrapped_->withdraw_route(req);
         ASSERT_TRUE(res.has_value())
             << "WithdrawRoute failed for " << key << ": " << res.error();
     }
@@ -289,7 +289,7 @@ class P2PMasterHttpEndpointsTest : public ::testing::Test {
 
 namespace {
 struct HAStatusResetGuard {
-    ~HAStatusResetGuard() { HAStatusManager::Instance().Reset(); }
+    ~HAStatusResetGuard() { HAStatusManager::instance().reset(); }
 };
 }  // namespace
 
@@ -311,13 +311,13 @@ TEST_F(P2PMasterHttpEndpointsTest, StandaloneExitsWhenHttpPortIsOccupied) {
     config.rpc.address = "127.0.0.1";
     config.rpc.port = 0;
     config.rpc.thread_num = 1;
-    config.metrics.http_port = wrapped_->GetHttpPort();
+    config.metrics.http_port = wrapped_->get_http_port();
 
     P2PMaster master(config);
-    auto run = std::async(std::launch::async, [&] { return master.Run(); });
+    auto run = std::async(std::launch::async, [&] { return master.run(); });
     if (run.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
         // Unblock the RPC loop if startup incorrectly succeeded.
-        P2PMaster::RequestShutdown();
+        P2PMaster::request_shutdown();
         FAIL() << "Master did not exit after HTTP startup failed";
     }
     EXPECT_EQ(run.get(), -1);
@@ -342,20 +342,20 @@ TEST_F(P2PMasterHttpEndpointsTest,
     // Use the supervisor-facing Run path; the closed endpoint makes Redis
     // connect fail after RunWithHA has initialized status.
     P2PMaster master(config);
-    EXPECT_EQ(master.Run(), -1);
+    EXPECT_EQ(master.run(), -1);
 
-    auto& status = HAStatusManager::Instance();
-    const auto instance_id = status.Snapshot().instance_id;
+    auto& status = HAStatusManager::instance();
+    const auto instance_id = status.snapshot().instance_id;
     EXPECT_FALSE(instance_id.empty());
 
     constexpr std::string_view LOCAL_ENDPOINT = "127.0.0.1:50051";
-    status.Configure(/*ha_enabled=*/true, config.cluster_id,
+    status.configure(/*ha_enabled=*/true, config.cluster_id,
                      std::string(LOCAL_ENDPOINT));
-    status.SetRoleState("primary", "RUNNING");
-    status.SetMasterView(std::string(LOCAL_ENDPOINT), /*epoch=*/7,
-                         /*timestamp_ms=*/123456789, /*ttl_sec=*/4,
-                         /*instance_id=*/"another-instance");
-    const auto report = status.GetDoctorReport();
+    status.set_role_state("primary", "RUNNING");
+    status.set_master_view(std::string(LOCAL_ENDPOINT), /*epoch=*/7,
+                           /*timestamp_ms=*/123456789, /*ttl_sec=*/4,
+                           /*instance_id=*/"another-instance");
+    const auto report = status.get_doctor_report();
     const auto issue = std::find_if(
         report.issues.begin(), report.issues.end(),
         [](const auto& issue) { return issue.code == "MASTER_VIEW_MISMATCH"; });
@@ -374,19 +374,19 @@ TEST_F(P2PMasterHttpEndpointsTest, StepdownEndpointInvokesCallback) {
     config.metrics.enable_reporting = false;
     config.metrics.http_port = 0;
     P2PMasterRpcService service(config);
-    HAStatusManager::Instance().SetRoleState("primary", "RUNNING");
+    HAStatusManager::instance().set_role_state("primary", "RUNNING");
     std::promise<P2PMasterRpcService::StepdownRequest> accepted_request;
     auto accepted = accepted_request.get_future();
-    service.SetStepdownCallback(
+    service.set_stepdown_callback(
         [&](const P2PMasterRpcService::StepdownRequest& request) {
             cooldown_sec.store(request.cooldown_sec);
             drain_timeout_ms.store(request.drain_timeout_ms);
             accepted_request.set_value(request);
         });
-    ASSERT_TRUE(service.Init().has_value());
+    ASSERT_TRUE(service.init().has_value());
 
     const auto url =
-        "http://127.0.0.1:" + std::to_string(service.GetHttpPort()) +
+        "http://127.0.0.1:" + std::to_string(service.get_http_port()) +
         "/ha/stepdown";
     ExpectOversizedPostRejected(url);
     ASSERT_EQ(accepted.wait_for(std::chrono::seconds(0)),
@@ -429,15 +429,15 @@ TEST_F(P2PMasterHttpEndpointsTest, StepdownEndpointValidatesCooldown) {
     config.metrics.enable_reporting = false;
     config.metrics.http_port = 0;
     P2PMasterRpcService service(config);
-    HAStatusManager::Instance().SetRoleState("primary", "RUNNING");
-    service.SetStepdownCallback(
+    HAStatusManager::instance().set_role_state("primary", "RUNNING");
+    service.set_stepdown_callback(
         [&](const P2PMasterRpcService::StepdownRequest& request) {
             cooldown_sec.store(request.cooldown_sec);
             callback_count.fetch_add(1);
         });
-    ASSERT_TRUE(service.Init().has_value());
+    ASSERT_TRUE(service.init().has_value());
     const std::string url =
-        "http://127.0.0.1:" + std::to_string(service.GetHttpPort()) +
+        "http://127.0.0.1:" + std::to_string(service.get_http_port()) +
         "/ha/stepdown?cooldown_sec=";
     for (const auto* value : {"-1", "abc", "1x", "1.5", "3601", "4294967296"}) {
         const auto response = http_post_(url + value);
@@ -487,16 +487,16 @@ TEST_F(P2PMasterHttpEndpointsTest, StepdownEndpointValidatesDrainTimeout) {
     config.metrics.enable_reporting = false;
     config.metrics.http_port = 0;
     P2PMasterRpcService service(config);
-    HAStatusManager::Instance().SetRoleState("primary", "RUNNING");
-    service.SetStepdownCallback(
+    HAStatusManager::instance().set_role_state("primary", "RUNNING");
+    service.set_stepdown_callback(
         [&](const P2PMasterRpcService::StepdownRequest& request) {
             cooldown_sec.store(request.cooldown_sec);
             drain_timeout_ms.store(request.drain_timeout_ms);
             callback_count.fetch_add(1);
         });
-    ASSERT_TRUE(service.Init().has_value());
+    ASSERT_TRUE(service.init().has_value());
     const std::string url =
-        "http://127.0.0.1:" + std::to_string(service.GetHttpPort()) +
+        "http://127.0.0.1:" + std::to_string(service.get_http_port()) +
         "/ha/stepdown?cooldown_sec=7&drain_timeout_ms=";
     for (const auto* value :
          {"-1", "abc", "1x", "1.5", "30001", "4294967296"}) {
@@ -548,8 +548,8 @@ TEST_F(P2PMasterHttpEndpointsTest,
     config.metrics.enable_reporting = false;
     config.metrics.http_port = 0;
     P2PMasterRpcService service(config);
-    HAStatusManager::Instance().SetRoleState("primary", "RUNNING");
-    service.SetStepdownCallback(
+    HAStatusManager::instance().set_role_state("primary", "RUNNING");
+    service.set_stepdown_callback(
         [&](const P2PMasterRpcService::StepdownRequest& request) {
             if (callback_count.fetch_add(1) == 0) {
                 accepted_cooldown.store(request.cooldown_sec);
@@ -559,9 +559,9 @@ TEST_F(P2PMasterHttpEndpointsTest,
             }
             released.wait();
         });
-    ASSERT_TRUE(service.Init().has_value());
+    ASSERT_TRUE(service.init().has_value());
     const std::string base_url =
-        "http://127.0.0.1:" + std::to_string(service.GetHttpPort());
+        "http://127.0.0.1:" + std::to_string(service.get_http_port());
     const std::string url = base_url + "/ha/stepdown";
     // Establish all four connections before blocking any HTTP worker: one
     // worker also runs the accept loop. Each request reuses its connection.
@@ -578,7 +578,7 @@ TEST_F(P2PMasterHttpEndpointsTest,
             std::promise<void>& start;
             std::promise<void>& callback;
             bool started{false};
-            void StartRequests() {
+            void start_requests() {
                 start.set_value();
                 started = true;
             }
@@ -600,7 +600,7 @@ TEST_F(P2PMasterHttpEndpointsTest,
                                     std::string(response.resp_body)};
             }));
         }
-        release_guard.StartRequests();
+        release_guard.start_requests();
         const auto entered_status = entered.wait_for(TEST_TIMEOUT);
         EXPECT_EQ(entered_status, std::future_status::ready);
         if (entered_status == std::future_status::ready) {
@@ -638,7 +638,7 @@ TEST_F(P2PMasterHttpEndpointsTest,
     EXPECT_EQ(callback_count.load(), 1u);
     // A cached request does not bypass parameter or role validation.
     EXPECT_EQ(http_post_(url + "?drain_timeout_ms=30001").status, 400);
-    HAStatusManager::Instance().SetRoleState("standby", "STEPPED_DOWN");
+    HAStatusManager::instance().set_role_state("standby", "STEPPED_DOWN");
     EXPECT_EQ(http_post_(url).status, 503);
     EXPECT_EQ(callback_count.load(), 1u);
 }
@@ -654,16 +654,16 @@ TEST_F(P2PMasterHttpEndpointsTest, StepdownEndpointAcceptsParameterBounds) {
         config.metrics.enable_reporting = false;
         config.metrics.http_port = 0;
         P2PMasterRpcService service(config);
-        HAStatusManager::Instance().SetRoleState("primary", "RUNNING");
-        service.SetStepdownCallback(
+        HAStatusManager::instance().set_role_state("primary", "RUNNING");
+        service.set_stepdown_callback(
             [&](const P2PMasterRpcService::StepdownRequest& request) {
                 cooldown_sec.store(request.cooldown_sec);
                 drain_timeout_ms.store(request.drain_timeout_ms);
             });
-        ASSERT_TRUE(service.Init().has_value());
+        ASSERT_TRUE(service.init().has_value());
         const auto before_ms = unix_time_ms_();
         const auto response = http_post_(
-            "http://127.0.0.1:" + std::to_string(service.GetHttpPort()) +
+            "http://127.0.0.1:" + std::to_string(service.get_http_port()) +
             "/ha/stepdown?cooldown_sec=" + std::to_string(seconds) +
             "&drain_timeout_ms=" + std::to_string(timeout_ms));
         const auto after_ms = unix_time_ms_();
@@ -694,15 +694,15 @@ TEST_F(P2PMasterHttpEndpointsTest, StepdownEndpointRequiresRunningPrimary) {
     config.metrics.enable_reporting = false;
     config.metrics.http_port = 0;
     P2PMasterRpcService service(config);
-    service.SetStepdownCallback(
+    service.set_stepdown_callback(
         [&](const P2PMasterRpcService::StepdownRequest&) {
             callback_count.fetch_add(1);
         });
-    ASSERT_TRUE(service.Init().has_value());
+    ASSERT_TRUE(service.init().has_value());
     const std::string url =
-        "http://127.0.0.1:" + std::to_string(service.GetHttpPort()) +
+        "http://127.0.0.1:" + std::to_string(service.get_http_port()) +
         "/ha/stepdown";
-    auto& status = HAStatusManager::Instance();
+    auto& status = HAStatusManager::instance();
     struct RejectedState {
         bool ha_enabled;
         const char* role;
@@ -723,8 +723,8 @@ TEST_F(P2PMasterHttpEndpointsTest, StepdownEndpointRequiresRunningPrimary) {
         SCOPED_TRACE(::testing::Message() << "ha=" << rejected.ha_enabled
                                           << ", role=" << rejected.role
                                           << ", state=" << rejected.state);
-        status.Configure(rejected.ha_enabled, config.cluster_id, "127.0.0.1:0");
-        status.SetRoleState(rejected.role, rejected.state);
+        status.configure(rejected.ha_enabled, config.cluster_id, "127.0.0.1:0");
+        status.set_role_state(rejected.role, rejected.state);
         const auto response = http_post_(url);
         EXPECT_EQ(response.status, 503) << response.resp_body;
         const auto body = parse_json_(response.resp_body, "stepdown");
@@ -735,7 +735,7 @@ TEST_F(P2PMasterHttpEndpointsTest, StepdownEndpointRequiresRunningPrimary) {
     }
     // Rejected requests must not latch the stepdown request: becoming ready
     // should allow a subsequent request to reach the callback exactly once.
-    status.SetRoleState("primary", "RUNNING");
+    status.set_role_state("primary", "RUNNING");
     const auto response = http_post_(url);
     ASSERT_EQ(response.status, 200) << response.resp_body;
     EXPECT_TRUE(
@@ -745,24 +745,25 @@ TEST_F(P2PMasterHttpEndpointsTest, StepdownEndpointRequiresRunningPrimary) {
 
 TEST_F(P2PMasterHttpEndpointsTest, HAStatusEndpointReturnsCurrentState) {
     HAStatusResetGuard reset_guard;
-    auto& status = HAStatusManager::Instance();
-    status.Configure(/*ha_enabled=*/true, "test_cluster", "127.0.0.1:50051");
-    status.SetInstanceId("test-instance");
-    status.SetRoleState("primary", "RUNNING");
-    status.SetMasterView("127.0.0.1:50051", 7,
-                         /*timestamp_ms=*/123456789,
-                         /*ttl_sec=*/4,
-                         /*instance_id=*/"candidate-1");
-    status.SetOpLogProgress(/*applied_sequence_id=*/12,
-                            /*latest_sequence_id=*/15,
-                            /*trimmed_sequence_id=*/3,
-                            /*gc_cursor_sequence_id=*/2);
-    status.SetOpLogWriterRunning(true);
-    status.SetOpLogWriteProgress(/*committed_sequence_id=*/15, /*pending=*/4,
-                                 /*capacity=*/100);
-    status.SetOpLogPollSuccess();
-    status.SetSnapshotReady(true);
-    status.RecordRegistryHeartbeat(ErrorCode::OK, "");
+    auto& status = HAStatusManager::instance();
+    status.configure(/*ha_enabled=*/true, "test_cluster", "127.0.0.1:50051");
+    status.set_instance_id("test-instance");
+    status.set_role_state("primary", "RUNNING");
+    status.set_master_view("127.0.0.1:50051", 7,
+                           /*timestamp_ms=*/123456789,
+                           /*ttl_sec=*/4,
+                           /*instance_id=*/"candidate-1");
+    status.set_op_log_progress(/*applied_sequence_id=*/12,
+                               /*latest_sequence_id=*/15,
+                               /*trimmed_sequence_id=*/3,
+                               /*gc_cursor_sequence_id=*/2);
+    status.set_op_log_writer_running(true);
+    status.set_op_log_write_progress(/*committed_sequence_id=*/15,
+                                     /*pending=*/4,
+                                     /*capacity=*/100);
+    status.set_op_log_poll_success();
+    status.set_snapshot_ready(true);
+    status.record_registry_heartbeat(ErrorCode::OK, "");
 
     auto response = http_get_(http_base_url_ + "/ha/status");
     ASSERT_EQ(response.status, 200) << "body=" << response.resp_body;
@@ -840,10 +841,10 @@ TEST_F(P2PMasterHttpEndpointsTest, HAStatusEndpointReturnsCurrentState) {
 TEST_F(P2PMasterHttpEndpointsTest,
        HADoctorReportsCurrentIssuesAndIndependentRecovery) {
     HAStatusResetGuard reset_guard;
-    auto& status = HAStatusManager::Instance();
-    status.Reset();
-    status.Configure(true, "test_cluster", "127.0.0.1:50051");
-    status.SetRoleState("standby", "WATCHING");
+    auto& status = HAStatusManager::instance();
+    status.reset();
+    status.configure(true, "test_cluster", "127.0.0.1:50051");
+    status.set_role_state("standby", "WATCHING");
 
     const auto doctor = [&] {
         auto response = http_get_(http_base_url_ + "/ha/doctor");
@@ -851,8 +852,9 @@ TEST_F(P2PMasterHttpEndpointsTest,
         return parse_json_(response.resp_body, "/ha/doctor");
     };
 
-    status.SetDoctorIssue("OPLOG_APPLY_FAILED", "seq=123: invalid payload");
-    status.RecordRegistryHeartbeat(ErrorCode::INTERNAL_ERROR, "Redis timeout");
+    status.set_doctor_issue("OPLOG_APPLY_FAILED", "seq=123: invalid payload");
+    status.record_registry_heartbeat(ErrorCode::INTERNAL_ERROR,
+                                     "Redis timeout");
     auto report = doctor();
     EXPECT_EQ(report["health"].asString(), "degraded");
     ASSERT_EQ(report["issues"].size(), 2u);
@@ -870,13 +872,13 @@ TEST_F(P2PMasterHttpEndpointsTest,
     EXPECT_EQ(report["issues"][1]["severity"].asString(), "error");
 
     // Repeated failures replace the current message without accumulating.
-    status.SetDoctorIssue("OPLOG_APPLY_FAILED", "seq=124: invalid payload");
-    status.RecordRegistryHeartbeat(ErrorCode::OK, "");
+    status.set_doctor_issue("OPLOG_APPLY_FAILED", "seq=124: invalid payload");
+    status.record_registry_heartbeat(ErrorCode::OK, "");
     report = doctor();
     ASSERT_EQ(report["issues"].size(), 1u);
     EXPECT_EQ(report["issues"][0]["message"].asString(),
               "seq=124: invalid payload");
-    status.SetDoctorIssue("OPLOG_APPLY_FAILED");
+    status.set_doctor_issue("OPLOG_APPLY_FAILED");
     report = doctor();
     EXPECT_EQ(report["health"].asString(), "ok");
     EXPECT_TRUE(report["issues"].empty());
@@ -884,13 +886,14 @@ TEST_F(P2PMasterHttpEndpointsTest,
 
 TEST_F(P2PMasterHttpEndpointsTest, HADoctorExplainsElectionReadinessOnce) {
     HAStatusResetGuard reset_guard;
-    auto& status = HAStatusManager::Instance();
-    status.Reset();
-    status.Configure(true, "test_cluster", "127.0.0.1:50051");
-    status.SetRoleState("standby", "WATCHING");
-    status.SetOpLogProgress(100, 120);
-    status.SetDoctorIssue("ELECTION_NOT_READY", "ShouldElect rejected attempt");
-    status.SetElectionReadinessBlocked(true, 100, std::nullopt, 10);
+    auto& status = HAStatusManager::instance();
+    status.reset();
+    status.configure(true, "test_cluster", "127.0.0.1:50051");
+    status.set_role_state("standby", "WATCHING");
+    status.set_op_log_progress(100, 120);
+    status.set_doctor_issue("ELECTION_NOT_READY",
+                            "ShouldElect rejected attempt");
+    status.set_election_readiness_blocked(true, 100, std::nullopt, 10);
     const auto doctor = [&] {
         auto response = http_get_(http_base_url_ + "/ha/doctor");
         EXPECT_EQ(response.status, 200) << "body=" << response.resp_body;
@@ -907,15 +910,15 @@ TEST_F(P2PMasterHttpEndpointsTest, HADoctorExplainsElectionReadinessOnce) {
     EXPECT_EQ(report["issues"][0]["message"].asString().find("exceeds"),
               std::string::npos);
 
-    status.SetElectionReadinessBlocked(true, 100, 120, 10);
+    status.set_election_readiness_blocked(true, 100, 120, 10);
     report = doctor();
     ASSERT_EQ(report["issues"].size(), 1u);
     EXPECT_EQ(report["issues"][0]["severity"].asString(), "warning");
     EXPECT_NE(report["issues"][0]["message"].asString().find("lag=20, max=10"),
               std::string::npos);
 
-    status.SetElectionReadinessBlocked(false);
-    status.SetDoctorIssue("ELECTION_NOT_READY");
+    status.set_election_readiness_blocked(false);
+    status.set_doctor_issue("ELECTION_NOT_READY");
     report = doctor();
     EXPECT_TRUE(report["issues"].empty());
     EXPECT_EQ(report["health"].asString(), "ok");
@@ -924,13 +927,13 @@ TEST_F(P2PMasterHttpEndpointsTest, HADoctorExplainsElectionReadinessOnce) {
 TEST_F(P2PMasterHttpEndpointsTest,
        HADoctorDoesNotTreatGapsOrHistoryAsFailures) {
     HAStatusResetGuard reset_guard;
-    auto& status = HAStatusManager::Instance();
-    status.Reset();
-    status.Configure(true, "test_cluster", "127.0.0.1:50051");
-    status.SetLastError("An earlier snapshot attempt failed");
-    status.SetOpLogProgress(200, 1000, 50);
+    auto& status = HAStatusManager::instance();
+    status.reset();
+    status.configure(true, "test_cluster", "127.0.0.1:50051");
+    status.set_last_error("An earlier snapshot attempt failed");
+    status.set_op_log_progress(200, 1000, 50);
     for (const auto* state : {"SYNCING", "WATCHING", "PROMOTING"}) {
-        status.SetRoleState("standby", state);
+        status.set_role_state("standby", state);
         auto response = http_get_(http_base_url_ + "/ha/doctor");
         ASSERT_EQ(response.status, 200) << "body=" << response.resp_body;
         auto report = parse_json_(response.resp_body, "/ha/doctor");
@@ -942,12 +945,12 @@ TEST_F(P2PMasterHttpEndpointsTest,
 
 TEST_F(P2PMasterHttpEndpointsTest, HADoctorReturnsElectionInstability) {
     HAStatusResetGuard reset_guard;
-    auto& status = HAStatusManager::Instance();
-    status.Reset();
-    status.Configure(true, "test_cluster", "local");
-    status.SetRoleState("standby", "WATCHING");
+    auto& status = HAStatusManager::instance();
+    status.reset();
+    status.configure(true, "test_cluster", "local");
+    status.set_role_state("standby", "WATCHING");
     for (uint64_t epoch = 1; epoch <= 4; ++epoch) {
-        status.SetMasterView("leader", epoch);
+        status.set_master_view("leader", epoch);
     }
     auto response = http_get_(http_base_url_ + "/ha/doctor");
     ASSERT_EQ(response.status, 200) << response.resp_body;
@@ -959,59 +962,59 @@ TEST_F(P2PMasterHttpEndpointsTest, HADoctorReturnsElectionInstability) {
 
 TEST_F(P2PMasterHttpEndpointsTest, HADoctorHandlesLifecycleAndFatalFailure) {
     HAStatusResetGuard reset_guard;
-    auto& status = HAStatusManager::Instance();
+    auto& status = HAStatusManager::instance();
     const auto doctor = [&] {
         auto response = http_get_(http_base_url_ + "/ha/doctor");
         EXPECT_EQ(response.status, 200) << "body=" << response.resp_body;
         return parse_json_(response.resp_body, "/ha/doctor");
     };
 
-    status.Reset();
+    status.reset();
     EXPECT_EQ(doctor()["health"].asString(), "unknown");
-    status.Configure(false, "test_cluster", "127.0.0.1:50051");
+    status.configure(false, "test_cluster", "127.0.0.1:50051");
     EXPECT_EQ(doctor()["health"].asString(), "unknown");
-    status.Configure(true, "test_cluster", "127.0.0.1:50051");
-    status.SetRoleState("promoting", "FAILED");
-    status.SetLastError("Failed to promote: INTERNAL_ERROR");
+    status.configure(true, "test_cluster", "127.0.0.1:50051");
+    status.set_role_state("promoting", "FAILED");
+    status.set_last_error("Failed to promote: INTERNAL_ERROR");
     auto report = doctor();
     EXPECT_EQ(report["health"].asString(), "degraded");
     ASSERT_EQ(report["issues"].size(), 1u);
     EXPECT_EQ(report["issues"][0]["code"].asString(), "HA_FAILED");
     EXPECT_EQ(report["issues"][0]["message"].asString(),
               "Failed to promote: INTERNAL_ERROR");
-    status.SetDoctorIssue("ELECTION_FAILED", "Redis unavailable");
-    status.ClearDoctorIssues();
-    status.ClearLastError();
-    status.SetRoleState("starting", "INITIALIZING");
+    status.set_doctor_issue("ELECTION_FAILED", "Redis unavailable");
+    status.clear_doctor_issues();
+    status.clear_last_error();
+    status.set_role_state("starting", "INITIALIZING");
     report = doctor();
     EXPECT_EQ(report["health"].asString(), "unknown");
     EXPECT_TRUE(report["issues"].empty());
-    status.SetLeader("127.0.0.1:50051", 1);
-    status.SetRoleState("primary", "RUNNING");
+    status.set_leader("127.0.0.1:50051", 1);
+    status.set_role_state("primary", "RUNNING");
     EXPECT_EQ(doctor()["health"].asString(), "ok");
 }
 
 TEST_F(P2PMasterHttpEndpointsTest,
        HADoctorKeepsIncompleteCatchupUntilRoleEnds) {
     HAStatusResetGuard reset_guard;
-    auto& status = HAStatusManager::Instance();
-    status.Reset();
-    status.Configure(true, "test_cluster", "test-primary");
-    status.SetRoleState("primary", "STARTING");
-    status.SetLeader("test-primary", 1);
-    status.SetMasterView("test-primary", 1);
-    status.SetDoctorIssue("PROMOTION_CATCHUP_INCOMPLETE",
-                          "oplog_applied_sequence_id=100, "
-                          "oplog_latest_sequence_id=200");
+    auto& status = HAStatusManager::instance();
+    status.reset();
+    status.configure(true, "test_cluster", "test-primary");
+    status.set_role_state("primary", "STARTING");
+    status.set_leader("test-primary", 1);
+    status.set_master_view("test-primary", 1);
+    status.set_doctor_issue("PROMOTION_CATCHUP_INCOMPLETE",
+                            "oplog_applied_sequence_id=100, "
+                            "oplog_latest_sequence_id=200");
     const auto doctor = [&] {
         auto response = http_get_(http_base_url_ + "/ha/doctor");
         EXPECT_EQ(response.status, 200) << "body=" << response.resp_body;
         return parse_json_(response.resp_body, "/ha/doctor");
     };
 
-    status.SetRoleState("primary", "RUNNING");
-    status.SetOpLogProgress(201, 201);
-    status.RecordRegistryHeartbeat(ErrorCode::OK, "");
+    status.set_role_state("primary", "RUNNING");
+    status.set_op_log_progress(201, 201);
+    status.record_registry_heartbeat(ErrorCode::OK, "");
     auto report = doctor();
     EXPECT_EQ(report["health"].asString(), "degraded");
     ASSERT_EQ(report["issues"].size(), 1u);
@@ -1020,41 +1023,41 @@ TEST_F(P2PMasterHttpEndpointsTest,
     EXPECT_EQ(report["issues"][0]["message"].asString(),
               "oplog_applied_sequence_id=100, oplog_latest_sequence_id=200");
 
-    status.SetDoctorIssue("OPLOG_READ_FAILED", "standby read failed");
-    status.SetRoleState("standby", "WATCHING");
+    status.set_doctor_issue("OPLOG_READ_FAILED", "standby read failed");
+    status.set_role_state("standby", "WATCHING");
     report = doctor();
     ASSERT_EQ(report["issues"].size(), 1u);
     EXPECT_EQ(report["issues"][0]["code"].asString(), "OPLOG_READ_FAILED");
-    status.ClearDoctorIssues();
+    status.clear_doctor_issues();
     EXPECT_EQ(doctor()["health"].asString(), "ok");
 }
 
 TEST_F(P2PMasterHttpEndpointsTest, HADoctorTimesOnlyBusyLatestStalls) {
     HAStatusResetGuard reset_guard;
-    auto& status = HAStatusManager::Instance();
-    status.Reset();
-    status.Configure(true, "test_cluster", "test-primary", 1);
-    status.SetLeader("test-primary", 1);
-    status.SetRoleState("primary", "RUNNING");
+    auto& status = HAStatusManager::instance();
+    status.reset();
+    status.configure(true, "test_cluster", "test-primary", 1);
+    status.set_leader("test-primary", 1);
+    status.set_role_state("primary", "RUNNING");
     // This is the assigned primary watermark, not the writer's committed
     // latest. The stall diagnosis must use the latter.
-    status.SetOpLogProgress(999, 999);
+    status.set_op_log_progress(999, 999);
     const auto doctor = [&] {
         auto response = http_get_(http_base_url_ + "/ha/doctor");
         EXPECT_EQ(response.status, 200) << response.resp_body;
         return parse_json_(response.resp_body, "/ha/doctor");
     };
 
-    status.SetOpLogWriterRunning(true);
-    status.SetOpLogWriteProgress(10, 0);
+    status.set_op_log_writer_running(true);
+    status.set_op_log_write_progress(10, 0);
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
     EXPECT_EQ(doctor()["health"].asString(), "ok");
     // New pending work begins a fresh timer. Idle time is excluded.
-    status.SetOpLogWriteProgress(10, 1);
+    status.set_op_log_write_progress(10, 1);
     EXPECT_EQ(doctor()["health"].asString(), "ok");
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
     // Additional work cannot reset the timer while confirmed latest stalls.
-    status.SetOpLogWriteProgress(10, 2);
+    status.set_op_log_write_progress(10, 2);
     auto report = doctor();
     EXPECT_EQ(report["health"].asString(), "degraded");
     ASSERT_EQ(report["issues"].size(), 1u);
@@ -1063,63 +1066,63 @@ TEST_F(P2PMasterHttpEndpointsTest, HADoctorTimesOnlyBusyLatestStalls) {
                   "latest=10, pending=2, stalled_ms="),
               std::string::npos);
 
-    status.Configure(true, "test_cluster", "test-primary", 0);
+    status.configure(true, "test_cluster", "test-primary", 0);
     EXPECT_EQ(doctor()["health"].asString(), "ok");
-    status.Configure(true, "test_cluster", "test-primary", 1);
+    status.configure(true, "test_cluster", "test-primary", 1);
     EXPECT_EQ(doctor()["health"].asString(), "degraded");
 
     // Confirmed progress restarts the timer while work remains busy.
-    status.SetOpLogWriteProgress(11, 1);
+    status.set_op_log_write_progress(11, 1);
     EXPECT_EQ(doctor()["health"].asString(), "ok");
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
     EXPECT_EQ(doctor()["health"].asString(), "degraded");
 
     // Draining work disarms the timer.
-    status.SetOpLogWriteProgress(12, 0);
+    status.set_op_log_write_progress(12, 0);
     EXPECT_EQ(doctor()["health"].asString(), "ok");
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
     EXPECT_EQ(doctor()["health"].asString(), "ok");
 
     // A stopped writer clears cache and rejects late callbacks from the
     // previous worker.
-    status.SetOpLogWriteProgress(12, 1);
-    status.SetOpLogWriterRunning(false);
-    status.SetOpLogWriteProgress(12, 1);
+    status.set_op_log_write_progress(12, 1);
+    status.set_op_log_writer_running(false);
+    status.set_op_log_write_progress(12, 1);
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
     EXPECT_EQ(doctor()["health"].asString(), "ok");
 
     // Clearing diagnostics also disarms an active writer and ignores its
     // late progress callback.
-    status.SetOpLogWriterRunning(true);
-    status.SetOpLogWriteProgress(12, 1);
-    status.ClearDoctorIssues();
-    status.SetOpLogWriteProgress(12, 1);
+    status.set_op_log_writer_running(true);
+    status.set_op_log_write_progress(12, 1);
+    status.clear_doctor_issues();
+    status.set_op_log_write_progress(12, 1);
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
     EXPECT_EQ(doctor()["health"].asString(), "ok");
 }
 
 TEST_F(P2PMasterHttpEndpointsTest, HADoctorDetectsCatchupStallAndRecovery) {
     HAStatusResetGuard reset_guard;
-    auto& status = HAStatusManager::Instance();
-    status.Reset();
-    status.Configure(true, "test_cluster", "test-standby", 10, 1);
-    status.SetRoleState("standby", "WATCHING");
+    auto& status = HAStatusManager::instance();
+    status.reset();
+    status.configure(true, "test_cluster", "test-standby", 10, 1);
+    status.set_role_state("standby", "WATCHING");
     const auto doctor = [&] {
         auto response = http_get_(http_base_url_ + "/ha/doctor");
         EXPECT_EQ(response.status, 200) << response.resp_body;
         return parse_json_(response.resp_body, "/ha/doctor");
     };
 
-    status.SetOpLogProgress(100, 100);
+    status.set_op_log_progress(100, 100);
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
     EXPECT_EQ(doctor()["health"].asString(), "ok");
-    status.SetOpLogProgress(100, 200);
+    status.set_op_log_progress(100, 200);
     EXPECT_EQ(doctor()["health"].asString(), "ok");
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
     // Repeating the current role must preserve the stall timer.
-    status.SetRoleState("standby", "WATCHING");
+    status.set_role_state("standby", "WATCHING");
     // More backlog cannot restart the timer.
-    status.SetOpLogProgress(100, 300);
+    status.set_op_log_progress(100, 300);
     auto report = doctor();
     EXPECT_EQ(report["health"].asString(), "degraded");
     ASSERT_EQ(report["issues"].size(), 1u);
@@ -1131,32 +1134,32 @@ TEST_F(P2PMasterHttpEndpointsTest, HADoctorDetectsCatchupStallAndRecovery) {
     EXPECT_NE(report["health"].asString(), "ok");
 
     // A failed latest read retains the last known latest.
-    status.SetOpLogProgress(100, std::nullopt);
-    EXPECT_EQ(status.Snapshot().latest_sequence_id, 300u);
+    status.set_op_log_progress(100, std::nullopt);
+    EXPECT_EQ(status.snapshot().latest_sequence_id, 300u);
     EXPECT_EQ(doctor()["health"].asString(), "degraded");
-    status.SetDoctorIssue("OPLOG_READ_FAILED", "Redis read failed");
+    status.set_doctor_issue("OPLOG_READ_FAILED", "Redis read failed");
     report = doctor();
     EXPECT_EQ(report["issues"].size(), 2u);
 
-    status.Configure(true, "test_cluster", "test-standby", 10, 0);
+    status.configure(true, "test_cluster", "test-standby", 10, 0);
     report = doctor();
     EXPECT_EQ(report["issues"].size(), 1u);
     EXPECT_EQ(report["issues"][0]["code"].asString(),
               std::string("OPLOG_READ_FAILED"));
-    status.Configure(true, "test_cluster", "test-standby", 10, 1);
+    status.configure(true, "test_cluster", "test-standby", 10, 1);
     EXPECT_EQ(doctor()["issues"].size(), 2u);
-    status.SetDoctorIssue("OPLOG_READ_FAILED");
+    status.set_doctor_issue("OPLOG_READ_FAILED");
     report = doctor();
     ASSERT_EQ(report["issues"].size(), 1u);
     EXPECT_EQ(report["issues"][0]["code"].asString(), "OPLOG_CATCHUP_STALLED");
 
     // Applied progress restarts the timer without requiring a new latest.
-    status.SetOpLogProgress(101, std::nullopt);
+    status.set_op_log_progress(101, std::nullopt);
     EXPECT_EQ(doctor()["health"].asString(), "ok");
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
-    status.SetOpLogProgress(101, std::nullopt);
+    status.set_op_log_progress(101, std::nullopt);
     EXPECT_EQ(doctor()["health"].asString(), "degraded");
-    status.SetOpLogProgress(300, 300);
+    status.set_op_log_progress(300, 300);
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
     EXPECT_EQ(doctor()["health"].asString(), "ok");
 }
@@ -1164,48 +1167,48 @@ TEST_F(P2PMasterHttpEndpointsTest, HADoctorDetectsCatchupStallAndRecovery) {
 TEST_F(P2PMasterHttpEndpointsTest,
        HADoctorCatchupStallFollowsStandbyLifecycle) {
     HAStatusResetGuard reset_guard;
-    auto& status = HAStatusManager::Instance();
-    status.Reset();
-    status.Configure(true, "test_cluster", "test-standby", 10, 1);
+    auto& status = HAStatusManager::instance();
+    status.reset();
+    status.configure(true, "test_cluster", "test-standby", 10, 1);
     const auto doctor = [&] {
         auto response = http_get_(http_base_url_ + "/ha/doctor");
         EXPECT_EQ(response.status, 200) << response.resp_body;
         return parse_json_(response.resp_body, "/ha/doctor");
     };
 
-    status.SetRoleState("standby", "SYNCING");
-    status.SetOpLogProgress(10, 20);
+    status.set_role_state("standby", "SYNCING");
+    status.set_op_log_progress(10, 20);
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
     EXPECT_TRUE(doctor()["issues"].empty());
-    status.SetRoleState("standby", "WATCHING");
+    status.set_role_state("standby", "WATCHING");
 
     // Unknown latest cannot initialize the timer.
-    status.SetOpLogProgress(10, std::nullopt);
+    status.set_op_log_progress(10, std::nullopt);
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
     EXPECT_EQ(doctor()["health"].asString(), "ok");
-    status.SetOpLogProgress(10, 20);
+    status.set_op_log_progress(10, 20);
     EXPECT_EQ(doctor()["health"].asString(), "ok");
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
     // No newer sample means the stall is not confirmed yet.
     EXPECT_EQ(doctor()["health"].asString(), "ok");
-    status.SetOpLogProgress(10, 20);
+    status.set_op_log_progress(10, 20);
     EXPECT_EQ(doctor()["health"].asString(), "degraded");
 
-    status.SetLeader("test-standby", 1);
-    status.SetRoleState("primary", "RUNNING");
+    status.set_leader("test-standby", 1);
+    status.set_role_state("primary", "RUNNING");
     EXPECT_EQ(doctor()["health"].asString(), "ok");
-    status.SetRoleState("standby", "WATCHING");
-    status.SetOpLogProgress(10, 20);
+    status.set_role_state("standby", "WATCHING");
+    status.set_op_log_progress(10, 20);
 
     // A new HA round discards the old timer and last-known latest.
-    status.ClearDoctorIssues();
-    status.SetOpLogProgress(10, std::nullopt);
+    status.clear_doctor_issues();
+    status.set_op_log_progress(10, std::nullopt);
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
-    status.SetOpLogProgress(10, std::nullopt);
+    status.set_op_log_progress(10, std::nullopt);
     EXPECT_EQ(doctor()["health"].asString(), "ok");
-    status.SetOpLogProgress(10, 20);
+    status.set_op_log_progress(10, 20);
 
-    status.Configure(false, "test_cluster", "test-standby", 10, 1);
+    status.configure(false, "test_cluster", "test-standby", 10, 1);
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
     EXPECT_TRUE(doctor()["issues"].empty());
 }
@@ -1227,8 +1230,9 @@ TEST_F(P2PMasterHttpEndpointsTest,
     }
 
     // Cross-check the HTTP value against the in-process service state.
-    EXPECT_EQ(http_get_key_count_(),
-              static_cast<int64_t>(wrapped_->GetMasterService().GetKeyCount()));
+    EXPECT_EQ(
+        http_get_key_count_(),
+        static_cast<int64_t>(wrapped_->get_master_service().get_key_count()));
 
     // Removing replicas of two keys must drop the count accordingly.
     remove_key_(keys[0], segment_id_a_);
@@ -1371,19 +1375,19 @@ TEST_F(P2PMasterHttpEndpointsTest, BatchQueryRoutesRejectsEmptyKeyList) {
 }
 
 TEST_F(P2PMasterHttpEndpointsTest, MetricsEndpointsExposeRedisHAHealthMetrics) {
-    auto& ha_metrics = HAMetricManager::Instance();
-    ha_metrics.SetElectionLastSuccessfulRenewTimestampMs(70);
-    ha_metrics.SetOplogLastSuccessfulWriteTimestampMs(60);
-    ha_metrics.SetOplogConsecutiveWriteFailures(1);
-    ha_metrics.SetOplogSnapshotReadyStandbyCount(2);
-    ha_metrics.IncElectionRenewFailures();
+    auto& ha_metrics = HAMetricManager::instance();
+    ha_metrics.set_election_last_successful_renew_timestamp_ms(70);
+    ha_metrics.set_oplog_last_successful_write_timestamp_ms(60);
+    ha_metrics.set_oplog_consecutive_write_failures(1);
+    ha_metrics.set_oplog_snapshot_ready_standby_count(2);
+    ha_metrics.inc_election_renew_failures();
     const auto pipeline_failures_before =
-        ha_metrics.GetOplogRedisPipelineBatchFailuresTotal();
+        ha_metrics.get_oplog_redis_pipeline_batch_failures_total();
     const auto pipeline_retries_before =
-        ha_metrics.GetOplogRedisPipelineBatchRetriesTotal();
-    ha_metrics.ObserveOplogRedisPipelineBatchSize(64);
-    ha_metrics.IncOplogRedisPipelineBatchFailures();
-    ha_metrics.IncOplogRedisPipelineBatchRetries();
+        ha_metrics.get_oplog_redis_pipeline_batch_retries_total();
+    ha_metrics.observe_oplog_redis_pipeline_batch_size(64);
+    ha_metrics.inc_oplog_redis_pipeline_batch_failures();
+    ha_metrics.inc_oplog_redis_pipeline_batch_retries();
 
     auto metrics_response = http_get_(http_base_url_ + "/metrics");
     ASSERT_EQ(metrics_response.status, 200)
@@ -1422,10 +1426,10 @@ TEST_F(P2PMasterHttpEndpointsTest, MetricsEndpointsExposeRedisHAHealthMetrics) {
     EXPECT_NE(summary_response.resp_body.find("snapshot_ready_standby=2"),
               std::string::npos);
 
-    ha_metrics.SetElectionLastSuccessfulRenewTimestampMs(0);
-    ha_metrics.SetOplogLastSuccessfulWriteTimestampMs(0);
-    ha_metrics.SetOplogConsecutiveWriteFailures(0);
-    ha_metrics.SetOplogSnapshotReadyStandbyCount(0);
+    ha_metrics.set_election_last_successful_renew_timestamp_ms(0);
+    ha_metrics.set_oplog_last_successful_write_timestamp_ms(0);
+    ha_metrics.set_oplog_consecutive_write_failures(0);
+    ha_metrics.set_oplog_snapshot_ready_standby_count(0);
 }
 
 TEST_F(P2PMasterHttpEndpointsTest,
@@ -1473,16 +1477,16 @@ TEST_F(P2PMasterHttpEndpointsTest,
 // runs while the active (primary-only) HTTP surface is absent.
 TEST_F(P2PMasterHttpEndpointsTest, StatusServerServesStandbyDiagnostics) {
     P2PStatusHttpServer status_server(/*port=*/0, "127.0.0.1");
-    status_server.Start();
-    const uint16_t status_port = status_server.Port();
+    status_server.start();
+    const uint16_t status_port = status_server.port();
     ASSERT_NE(status_port, 0);
     const std::string status_base_url =
         "http://127.0.0.1:" + std::to_string(status_port);
 
     HAStatusResetGuard reset_guard;
-    auto& status = HAStatusManager::Instance();
-    status.Configure(/*ha_enabled=*/true, "test_cluster", "");
-    status.SetRoleState("standby", "WATCHING");
+    auto& status = HAStatusManager::instance();
+    status.configure(/*ha_enabled=*/true, "test_cluster", "");
+    status.set_role_state("standby", "WATCHING");
 
     // The standby only registers GET routes. YLT checks POST length before
     // routing.
@@ -1526,13 +1530,13 @@ TEST_F(P2PMasterHttpEndpointsTest, StatusServerServesStandbyDiagnostics) {
     };
     ASSERT_NO_FATAL_FAILURE(expect_scoped_binding());
 
-    status_server.Stop();
+    status_server.stop();
     P2PMasterConfig active_config;
     active_config.metrics.enable_reporting = false;
     active_config.metrics.http_port = status_port;
     active_config.metrics.host = "127.0.0.1";
     P2PMasterRpcService active(active_config);
-    ASSERT_TRUE(active.Init().has_value());
+    ASSERT_TRUE(active.init().has_value());
     ASSERT_EQ(http_get_(status_base_url + "/health").status, 200);
     ASSERT_NO_FATAL_FAILURE(expect_scoped_binding());
 }

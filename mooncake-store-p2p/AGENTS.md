@@ -26,7 +26,8 @@ These rules apply to all P2P Store code, including public C++ APIs.
 - **Files and variables.** Use `snake_case` for filenames, parameters, local
   variables, and public struct fields.
 - **Types and functions.** Use `PascalCase` for classes, structs, enum types,
-  free functions, and public methods.
+  and free functions. Use `snake_case` for public methods, including RPC
+  handlers.
 - **Member names.** Use `snake_case_` for class data members, private and
   protected struct fields, and private and protected methods, such as
   `build_heartbeat_request_()`.

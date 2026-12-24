@@ -51,13 +51,13 @@ bool WaitForP2PElectionReadiness(const P2PMasterConfig& config,
                                  const std::function<bool()>& stopping) {
     bool waited = false;
     while (!stopping()) {
-        const auto self_status = standby.GetSyncStatus();
+        const auto self_status = standby.get_sync_status();
         auto readiness_decision = EvaluateP2PElectionStandbyReadiness(
             self_status.state, self_status.primary_seq_id_known,
             self_status.primary_seq_id, self_status.applied_seq_id,
             config.oplog.election_max_standby_lag_entries);
         if (!readiness_decision.should_wait) {
-            HAStatusManager::Instance().SetElectionReadinessBlocked(false);
+            HAStatusManager::instance().set_election_readiness_blocked(false);
             if (waited) {
                 LOG(INFO) << "P2P election readiness wait completed"
                           << ", self_instance_id=" << self_instance_id
@@ -76,7 +76,7 @@ bool WaitForP2PElectionReadiness(const P2PMasterConfig& config,
 
         waited = true;
         if (self_status.state != StandbyState::WATCHING) {
-            HAStatusManager::Instance().SetElectionReadinessBlocked(false);
+            HAStatusManager::instance().set_election_readiness_blocked(false);
             LOG_EVERY_N(WARNING, 30)
                 << "P2P election waiting for standby to become "
                    "promotion-ready"
@@ -88,7 +88,7 @@ bool WaitForP2PElectionReadiness(const P2PMasterConfig& config,
             continue;
         }
 
-        HAStatusManager::Instance().SetElectionReadinessBlocked(
+        HAStatusManager::instance().set_election_readiness_blocked(
             true, self_status.applied_seq_id,
             self_status.primary_seq_id_known
                 ? std::optional<uint64_t>(self_status.primary_seq_id)
@@ -106,7 +106,7 @@ bool WaitForP2PElectionReadiness(const P2PMasterConfig& config,
             << config.oplog.election_max_standby_lag_entries;
         std::this_thread::sleep_for(P2P_ELECTION_READINESS_CHECK_INTERVAL);
     }
-    HAStatusManager::Instance().SetElectionReadinessBlocked(false);
+    HAStatusManager::instance().set_election_readiness_blocked(false);
     return false;
 }
 

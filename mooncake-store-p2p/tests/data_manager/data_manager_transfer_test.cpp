@@ -25,10 +25,10 @@ using namespace std::chrono_literals;
 
 class ManualClock final : public Clock {
    public:
-    time_point Now() const override {
+    time_point now() const override {
         return time_point(std::chrono::milliseconds(now_ms_.load()));
     }
-    void Advance(std::chrono::milliseconds delta) {
+    void advance(std::chrono::milliseconds delta) {
         now_ms_.fetch_add(delta.count());
     }
 
@@ -36,7 +36,7 @@ class ManualClock final : public Clock {
     std::atomic<int64_t> now_ms_{3600000};
 };
 
-// A legacy TCP READ peer that withholds the response until Release(). The
+// A legacy TCP READ peer that withholds the response until release(). The
 // transfer really submits through TE, but its lifetime is controlled by the
 // test rather than by the speed of a local memcpy.
 class DelayedReadPeer {
@@ -65,13 +65,13 @@ class DelayedReadPeer {
         worker_.join();
     }
 
-    asio::ip::tcp::endpoint Endpoint() const {
+    asio::ip::tcp::endpoint endpoint() const {
         return acceptor_.local_endpoint();
     }
-    bool WaitForRequest() {
+    bool wait_for_request() {
         return request_seen_.wait_for(3s) == std::future_status::ready;
     }
-    void Release(bool fail = false) {
+    void release(bool fail = false) {
         asio::post(io_, [this, fail] {
             released_ = true;
             fail_ = fail;
@@ -157,10 +157,10 @@ class DataManagerTransferTest : public ::testing::TestWithParam<LeaseState> {
         clock_ = std::make_shared<ManualClock>();
         manager_ = std::make_unique<DataManager>(
             *config, engine_, MetadataCallbacks{}, nullptr, nullptr, clock_);
-        ASSERT_TRUE(manager_->Init().has_value());
+        ASSERT_TRUE(manager_->init().has_value());
     }
 
-    size_t usage_() const { return manager_->GetTierViews().front().usage; }
+    size_t usage_() const { return manager_->get_tier_views().front().usage; }
 
     std::shared_ptr<TransferEngine> engine_;
     std::shared_ptr<ManualClock> clock_;
@@ -171,7 +171,7 @@ TEST_P(DataManagerTransferTest, ReverseWriteOwnsTargetUntilTransferDrains) {
     const std::string key = "reverse-write";
     const std::string payload(4096, 'x');
     DelayedReadPeer peer(payload);
-    const auto endpoint = peer.Endpoint();
+    const auto endpoint = peer.endpoint();
     const auto host = endpoint.address().to_string();
     const auto port = endpoint.port();
     const auto segment_name = host + ":" + std::to_string(port);
@@ -188,22 +188,22 @@ TEST_P(DataManagerTransferTest, ReverseWriteOwnsTargetUntilTransferDrains) {
         {segment_name, 0x1000, payload.size()}};
     auto completed = std::async(std::launch::async, [&] {
         return async_simple::coro::syncAwait(
-            manager_->WriteRemoteDataAsync(key, sources, std::nullopt));
+            manager_->write_remote_data_async(key, sources, std::nullopt));
     });
     // Release before the future's destructor waits, including ASSERT failures.
     struct ReleasePeer {
         DelayedReadPeer& peer;
-        ~ReleasePeer() { peer.Release(); }
+        ~ReleasePeer() { peer.release(); }
     } release{peer};
-    ASSERT_TRUE(peer.WaitForRequest());
+    ASSERT_TRUE(peer.wait_for_request());
     const size_t retained = usage_();
     EXPECT_GE(retained, payload.size());
-    EXPECT_FALSE(manager_->Exist(key));
+    EXPECT_FALSE(manager_->exist(key));
 
     if (GetParam() == LeaseState::EXPIRED ||
         GetParam() == LeaseState::SCANNED ||
         GetParam() == LeaseState::REPLACED) {
-        clock_->Advance(1001ms);
+        clock_->advance(1001ms);
         if (GetParam() == LeaseState::SCANNED ||
             GetParam() == LeaseState::REPLACED) {
             manager_->drain_for_test_();
@@ -214,7 +214,7 @@ TEST_P(DataManagerTransferTest, ReverseWriteOwnsTargetUntilTransferDrains) {
     }
     std::optional<PreWriteResponse> replacement;
     if (GetParam() == LeaseState::REPLACED) {
-        auto reserved = manager_->PreWrite(key, payload.size(), std::nullopt);
+        auto reserved = manager_->pre_write(key, payload.size(), std::nullopt);
         ASSERT_TRUE(reserved.has_value());
         replacement = reserved.value();
         EXPECT_EQ(usage_(), retained * 2);
@@ -223,24 +223,24 @@ TEST_P(DataManagerTransferTest, ReverseWriteOwnsTargetUntilTransferDrains) {
     std::optional<std::future<void>> stopping;
     if (GetParam() == LeaseState::STOPPING) {
         stopping.emplace(
-            std::async(std::launch::async, [&] { manager_->Stop(); }));
+            std::async(std::launch::async, [&] { manager_->stop(); }));
         EXPECT_EQ(stopping->wait_for(100ms), std::future_status::timeout);
         EXPECT_EQ(usage_(), retained);
     }
     EXPECT_EQ(completed.wait_for(0ms), std::future_status::timeout);
-    peer.Release(GetParam() == LeaseState::TRANSFER_FAILED);
+    peer.release(GetParam() == LeaseState::TRANSFER_FAILED);
     EXPECT_EQ(completed.wait_for(3s), std::future_status::ready);
     auto result = completed.get();
     if (GetParam() == LeaseState::LIVE) {
         ASSERT_TRUE(result.has_value()) << ToString(result.error());
-        EXPECT_EQ(*result, manager_->GetTierViews().front().id);
+        EXPECT_EQ(*result, manager_->get_tier_views().front().id);
         std::string out(payload.size(), '\0');
         const std::vector<mooncake::Slice> slices = {{out.data(), out.size()}};
-        auto read = manager_->Get(key, slices);
+        auto read = manager_->get(key, slices);
         ASSERT_TRUE(read.has_value());
-        ASSERT_TRUE(read->task_handle->Wait().has_value());
+        ASSERT_TRUE(read->task_handle->wait().has_value());
         EXPECT_EQ(out, payload);
-        EXPECT_TRUE(manager_->Delete(key).has_value());
+        EXPECT_TRUE(manager_->delete_key(key).has_value());
     } else {
         ASSERT_FALSE(result.has_value());
         if (GetParam() == LeaseState::STOPPING) {
@@ -252,12 +252,12 @@ TEST_P(DataManagerTransferTest, ReverseWriteOwnsTargetUntilTransferDrains) {
         } else {
             EXPECT_EQ(result.error(), ErrorCode::INVALID_WRITE);
         }
-        EXPECT_FALSE(manager_->Exist(key));
+        EXPECT_FALSE(manager_->exist(key));
     }
     if (replacement.has_value()) {
         // Failure of the old transfer must not consume the replacement claim.
         EXPECT_EQ(usage_(), retained);
-        EXPECT_TRUE(manager_->WriteRevoke(key, replacement->write_operation_id)
+        EXPECT_TRUE(manager_->write_revoke(key, replacement->write_operation_id)
                         .has_value());
     }
     if (stopping) {

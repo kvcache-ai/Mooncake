@@ -24,12 +24,12 @@ class PeerClientTest : public ::testing::Test {
         google::InitGoogleLogging("PeerClientTest");
         FLAGS_logtostderr = 1;
 
-        ASSERT_TRUE(server_process_.Start())
+        ASSERT_TRUE(server_process_.start())
             << "Failed to start suite rpc-server child process";
     }
 
     static void TearDownTestSuite() {
-        EXPECT_TRUE(server_process_.Stop());
+        EXPECT_TRUE(server_process_.stop());
         google::ShutdownGoogleLogging();
     }
 
@@ -38,7 +38,7 @@ class PeerClientTest : public ::testing::Test {
     void TearDown() override {
         for (const auto& key : cleanup_keys_) {
             auto delete_result =
-                async_simple::coro::syncAwait(server_process_.DeleteKey(key));
+                async_simple::coro::syncAwait(server_process_.delete_key(key));
             ASSERT_TRUE(delete_result.has_value())
                 << "Failed to delete cleanup key " << key << ": "
                 << static_cast<int>(delete_result.error());
@@ -50,7 +50,7 @@ class PeerClientTest : public ::testing::Test {
     void start_connected_server_() {
         peer_client_.reset();
         peer_client_ = std::make_unique<PeerClient>();
-        auto connect_result = peer_client_->Connect(server_process_.Endpoint());
+        auto connect_result = peer_client_->connect(server_process_.endpoint());
         ASSERT_TRUE(connect_result.has_value()) << "PeerClient::Connect failed";
     }
 
@@ -59,7 +59,7 @@ class PeerClientTest : public ::testing::Test {
     void restart_server_with_pre_put_(const std::string& key,
                                       const std::string& data) {
         auto put_result =
-            async_simple::coro::syncAwait(server_process_.PutKey(key, data));
+            async_simple::coro::syncAwait(server_process_.put_key(key, data));
         ASSERT_TRUE(put_result.has_value())
             << "Failed to seed remote key " << key << ": "
             << static_cast<int>(put_result.error());
@@ -74,7 +74,7 @@ class PeerClientTest : public ::testing::Test {
     }
 
     std::optional<UUID> get_tier_id_() const {
-        return server_process_.TierId();
+        return server_process_.tier_id();
     }
 
     RemoteBufferDesc create_buffer_desc_(const std::string& endpoint,
@@ -131,10 +131,10 @@ class PeerClientTest : public ::testing::Test {
     }
 
     void expect_key_exists_(const std::string& key) {
-        auto pin_res = peer_client_->PinKey(make_pin_request_(key));
+        auto pin_res = peer_client_->pin_key(make_pin_request_(key));
         ASSERT_TRUE(pin_res.has_value()) << "Expected key to exist: " << key;
 
-        auto unpin_res = peer_client_->UnPinKey(
+        auto unpin_res = peer_client_->un_pin_key(
             make_unpin_request_(key, pin_res->read_operation_id));
         ASSERT_TRUE(unpin_res.has_value())
             << "Failed to unpin verification key: " << key;
@@ -152,7 +152,7 @@ testing::ScopedPeerClientRpcServerProcess PeerClientTest::server_process_;
 // ============================================================================
 
 TEST_F(PeerClientTest, ConnectSuccess) {
-    auto result = peer_client_->ReadRemoteData(
+    auto result = peer_client_->read_remote_data(
         make_read_request_("connect_test_key", 0x1000, 100));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::OBJECT_NOT_FOUND);
@@ -164,15 +164,16 @@ TEST_F(PeerClientTest, ConnectSuccess) {
 
 TEST_F(PeerClientTest, AsyncReadRemoteDataKeyNotFound) {
     auto result =
-        async_simple::coro::syncAwait(peer_client_->AsyncReadRemoteData(
+        async_simple::coro::syncAwait(peer_client_->async_read_remote_data(
             make_read_request_("non_existent_key", 0x1000, 100)));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::OBJECT_NOT_FOUND);
 }
 
 TEST_F(PeerClientTest, AsyncReadRemoteDataEmptyKey) {
-    auto result = async_simple::coro::syncAwait(
-        peer_client_->AsyncReadRemoteData(make_read_request_("", 0x1000, 100)));
+    auto result =
+        async_simple::coro::syncAwait(peer_client_->async_read_remote_data(
+            make_read_request_("", 0x1000, 100)));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
 }
@@ -181,14 +182,14 @@ TEST_F(PeerClientTest, AsyncReadRemoteDataEmptyBuffers) {
     RemoteReadRequest request;
     request.key = "test_key";
     auto result = async_simple::coro::syncAwait(
-        peer_client_->AsyncReadRemoteData(request));
+        peer_client_->async_read_remote_data(request));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
 }
 
 TEST_F(PeerClientTest, AsyncReadRemoteDataInvalidBufferZeroSize) {
     auto result =
-        async_simple::coro::syncAwait(peer_client_->AsyncReadRemoteData(
+        async_simple::coro::syncAwait(peer_client_->async_read_remote_data(
             make_read_request_("test_key", 0x1000, 0)));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
@@ -196,7 +197,7 @@ TEST_F(PeerClientTest, AsyncReadRemoteDataInvalidBufferZeroSize) {
 
 TEST_F(PeerClientTest, AsyncReadRemoteDataInvalidBufferNullAddr) {
     auto result =
-        async_simple::coro::syncAwait(peer_client_->AsyncReadRemoteData(
+        async_simple::coro::syncAwait(peer_client_->async_read_remote_data(
             make_read_request_("test_key", 0, 100)));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
@@ -208,25 +209,25 @@ TEST_F(PeerClientTest, AsyncReadRemoteDataWithExistingKey) {
     restart_server_with_pre_put_(key, data);
 
     auto result =
-        async_simple::coro::syncAwait(peer_client_->AsyncReadRemoteData(
+        async_simple::coro::syncAwait(peer_client_->async_read_remote_data(
             make_read_request_(key, 0x1000, data.size())));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::INTERNAL_ERROR);
 }
 
 // ============================================================================
-// PinKey / UnPinKey (async)
+// PinKey / un_pin_key (async)
 // ============================================================================
 
 TEST_F(PeerClientTest, AsyncPinKeyEmptyKey) {
     auto result = async_simple::coro::syncAwait(
-        peer_client_->AsyncPinKey(make_pin_request_("")));
+        peer_client_->async_pin_key(make_pin_request_("")));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
 }
 
 TEST_F(PeerClientTest, AsyncPinKeyKeyNotFound) {
-    auto result = async_simple::coro::syncAwait(peer_client_->AsyncPinKey(
+    auto result = async_simple::coro::syncAwait(peer_client_->async_pin_key(
         make_pin_request_("peer_async_pin_missing_key")));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::OBJECT_NOT_FOUND);
@@ -237,15 +238,16 @@ TEST_F(PeerClientTest, AsyncPinKeyAfterPut) {
     restart_server_with_pre_put_(key, "payload");
 
     auto pin_res = async_simple::coro::syncAwait(
-        peer_client_->AsyncPinKey(make_pin_request_(key)));
+        peer_client_->async_pin_key(make_pin_request_(key)));
     ASSERT_TRUE(pin_res.has_value())
         << "AsyncPinKey failed: " << static_cast<int>(pin_res.error());
     EXPECT_GT(pin_res->remote_buffer.size, 0u);
     EXPECT_NE(pin_res->read_operation_id.first, 0u);
     EXPECT_NE(pin_res->read_operation_id.second, 0u);
 
-    auto unpin_res = async_simple::coro::syncAwait(peer_client_->AsyncUnPinKey(
-        make_unpin_request_(key, pin_res->read_operation_id)));
+    auto unpin_res =
+        async_simple::coro::syncAwait(peer_client_->async_un_pin_key(
+            make_unpin_request_(key, pin_res->read_operation_id)));
     ASSERT_TRUE(unpin_res.has_value())
         << "AsyncUnPinKey failed: " << static_cast<int>(unpin_res.error());
 }
@@ -255,20 +257,20 @@ TEST_F(PeerClientTest, AsyncPinKeyTwiceSameTokenThenUnpinTwice) {
     restart_server_with_pre_put_(key, "ref");
 
     auto first = async_simple::coro::syncAwait(
-        peer_client_->AsyncPinKey(make_pin_request_(key)));
+        peer_client_->async_pin_key(make_pin_request_(key)));
     ASSERT_TRUE(first.has_value())
         << "first AsyncPinKey failed: " << static_cast<int>(first.error());
     auto second = async_simple::coro::syncAwait(
-        peer_client_->AsyncPinKey(make_pin_request_(key)));
+        peer_client_->async_pin_key(make_pin_request_(key)));
     ASSERT_TRUE(second.has_value())
         << "second AsyncPinKey failed: " << static_cast<int>(second.error());
     EXPECT_EQ(first->read_operation_id, second->read_operation_id);
 
-    auto u1 = async_simple::coro::syncAwait(peer_client_->AsyncUnPinKey(
+    auto u1 = async_simple::coro::syncAwait(peer_client_->async_un_pin_key(
         make_unpin_request_(key, first->read_operation_id)));
     ASSERT_TRUE(u1.has_value())
         << "first AsyncUnPinKey failed: " << static_cast<int>(u1.error());
-    auto u2 = async_simple::coro::syncAwait(peer_client_->AsyncUnPinKey(
+    auto u2 = async_simple::coro::syncAwait(peer_client_->async_un_pin_key(
         make_unpin_request_(key, first->read_operation_id)));
     ASSERT_TRUE(u2.has_value())
         << "second AsyncUnPinKey failed: " << static_cast<int>(u2.error());
@@ -286,7 +288,7 @@ TEST_F(PeerClientTest, ConcurrentAsyncPinKeySameKey) {
     auto run_pin = [&](size_t index) {
         start_future.wait();
         auto result = async_simple::coro::syncAwait(
-            peer_client_->AsyncPinKey(make_pin_request_(key)));
+            peer_client_->async_pin_key(make_pin_request_(key)));
         std::lock_guard<std::mutex> lock(results_mutex);
         results[index] = std::move(result);
     };
@@ -304,11 +306,11 @@ TEST_F(PeerClientTest, ConcurrentAsyncPinKeySameKey) {
     }
     EXPECT_EQ(results[0]->read_operation_id, results[1]->read_operation_id);
 
-    auto u1 = async_simple::coro::syncAwait(peer_client_->AsyncUnPinKey(
+    auto u1 = async_simple::coro::syncAwait(peer_client_->async_un_pin_key(
         make_unpin_request_(key, results[0]->read_operation_id)));
     ASSERT_TRUE(u1.has_value())
         << "first AsyncUnPinKey failed: " << static_cast<int>(u1.error());
-    auto u2 = async_simple::coro::syncAwait(peer_client_->AsyncUnPinKey(
+    auto u2 = async_simple::coro::syncAwait(peer_client_->async_un_pin_key(
         make_unpin_request_(key, results[0]->read_operation_id)));
     ASSERT_TRUE(u2.has_value())
         << "second AsyncUnPinKey failed: " << static_cast<int>(u2.error());
@@ -319,22 +321,22 @@ TEST_F(PeerClientTest, AsyncPinKeyAfterUnpinNewToken) {
     restart_server_with_pre_put_(key, "tok");
 
     auto pin1 = async_simple::coro::syncAwait(
-        peer_client_->AsyncPinKey(make_pin_request_(key)));
+        peer_client_->async_pin_key(make_pin_request_(key)));
     ASSERT_TRUE(pin1.has_value())
         << "first AsyncPinKey failed: " << static_cast<int>(pin1.error());
 
-    auto un1 = async_simple::coro::syncAwait(peer_client_->AsyncUnPinKey(
+    auto un1 = async_simple::coro::syncAwait(peer_client_->async_un_pin_key(
         make_unpin_request_(key, pin1->read_operation_id)));
     ASSERT_TRUE(un1.has_value())
         << "first AsyncUnPinKey failed: " << static_cast<int>(un1.error());
 
     auto pin2 = async_simple::coro::syncAwait(
-        peer_client_->AsyncPinKey(make_pin_request_(key)));
+        peer_client_->async_pin_key(make_pin_request_(key)));
     ASSERT_TRUE(pin2.has_value()) << "second AsyncPinKey after unpin failed: "
                                   << static_cast<int>(pin2.error());
     EXPECT_NE(pin1->read_operation_id, pin2->read_operation_id);
 
-    auto un2 = async_simple::coro::syncAwait(peer_client_->AsyncUnPinKey(
+    auto un2 = async_simple::coro::syncAwait(peer_client_->async_un_pin_key(
         make_unpin_request_(key, pin2->read_operation_id)));
     ASSERT_TRUE(un2.has_value())
         << "second AsyncUnPinKey failed: " << static_cast<int>(un2.error());
@@ -342,13 +344,13 @@ TEST_F(PeerClientTest, AsyncPinKeyAfterUnpinNewToken) {
 
 TEST_F(PeerClientTest, AsyncUnPinKeyEmptyKey) {
     auto result = async_simple::coro::syncAwait(
-        peer_client_->AsyncUnPinKey(make_unpin_request_("", {1, 2})));
+        peer_client_->async_un_pin_key(make_unpin_request_("", {1, 2})));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
 }
 
 TEST_F(PeerClientTest, AsyncUnPinKeyZeroToken) {
-    auto result = async_simple::coro::syncAwait(peer_client_->AsyncUnPinKey(
+    auto result = async_simple::coro::syncAwait(peer_client_->async_un_pin_key(
         make_unpin_request_("peer_async_unpin_zero_token", {0, 0})));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
@@ -359,17 +361,17 @@ TEST_F(PeerClientTest, AsyncUnPinKeyWrongTokenAfterPin) {
     restart_server_with_pre_put_(key, "x");
 
     auto pin_res = async_simple::coro::syncAwait(
-        peer_client_->AsyncPinKey(make_pin_request_(key)));
+        peer_client_->async_pin_key(make_pin_request_(key)));
     ASSERT_TRUE(pin_res.has_value());
 
     auto bad_token = pin_res->read_operation_id;
     bad_token.first += 1;
     auto bad_res = async_simple::coro::syncAwait(
-        peer_client_->AsyncUnPinKey(make_unpin_request_(key, bad_token)));
+        peer_client_->async_un_pin_key(make_unpin_request_(key, bad_token)));
     ASSERT_FALSE(bad_res.has_value());
     EXPECT_EQ(bad_res.error(), ErrorCode::INVALID_READ);
 
-    auto ok_res = async_simple::coro::syncAwait(peer_client_->AsyncUnPinKey(
+    auto ok_res = async_simple::coro::syncAwait(peer_client_->async_un_pin_key(
         make_unpin_request_(key, pin_res->read_operation_id)));
     ASSERT_TRUE(ok_res.has_value())
         << "AsyncUnPinKey with correct token failed: "
@@ -382,7 +384,7 @@ TEST_F(PeerClientTest, AsyncUnPinKeyWrongTokenAfterPin) {
 
 TEST_F(PeerClientTest, AsyncWriteRemoteDataEmptyKey) {
     auto result =
-        async_simple::coro::syncAwait(peer_client_->AsyncWriteRemoteData(
+        async_simple::coro::syncAwait(peer_client_->async_write_remote_data(
             make_write_request_("", 0x1000, 100)));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
@@ -392,14 +394,14 @@ TEST_F(PeerClientTest, AsyncWriteRemoteDataEmptyBuffers) {
     RemoteWriteRequest request;
     request.key = "test_key";
     auto result = async_simple::coro::syncAwait(
-        peer_client_->AsyncWriteRemoteData(request));
+        peer_client_->async_write_remote_data(request));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
 }
 
 TEST_F(PeerClientTest, AsyncWriteRemoteDataInvalidBufferZeroSize) {
     auto result =
-        async_simple::coro::syncAwait(peer_client_->AsyncWriteRemoteData(
+        async_simple::coro::syncAwait(peer_client_->async_write_remote_data(
             make_write_request_("test_key", 0x1000, 0)));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
@@ -407,7 +409,7 @@ TEST_F(PeerClientTest, AsyncWriteRemoteDataInvalidBufferZeroSize) {
 
 TEST_F(PeerClientTest, AsyncWriteRemoteDataInvalidBufferNullAddr) {
     auto result =
-        async_simple::coro::syncAwait(peer_client_->AsyncWriteRemoteData(
+        async_simple::coro::syncAwait(peer_client_->async_write_remote_data(
             make_write_request_("test_key", 0, 100)));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
@@ -417,7 +419,7 @@ TEST_F(PeerClientTest, AsyncWriteRemoteDataValidRequest) {
     auto request = make_write_request_("async_write_key", 0x1000, 100);
     request.target_tier_id = std::nullopt;
     auto result = async_simple::coro::syncAwait(
-        peer_client_->AsyncWriteRemoteData(request));
+        peer_client_->async_write_remote_data(request));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::INTERNAL_ERROR);
 }
@@ -430,24 +432,24 @@ TEST_F(PeerClientTest, AsyncWriteRemoteDataWithTierId) {
         make_write_request_("async_write_key_with_tier", 0x1000, 100);
     request.target_tier_id = tier_id;
     auto result = async_simple::coro::syncAwait(
-        peer_client_->AsyncWriteRemoteData(request));
+        peer_client_->async_write_remote_data(request));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::INTERNAL_ERROR);
 }
 
 // ============================================================================
-// PreWrite / WriteCommit / WriteRevoke (async)
+// PreWrite / WriteCommit / write_revoke (async)
 // ============================================================================
 
 TEST_F(PeerClientTest, AsyncPreWriteEmptyKey) {
     auto result = async_simple::coro::syncAwait(
-        peer_client_->AsyncPreWrite(make_pre_write_request_("", 64)));
+        peer_client_->async_pre_write(make_pre_write_request_("", 64)));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
 }
 
 TEST_F(PeerClientTest, AsyncPreWriteZeroSize) {
-    auto result = async_simple::coro::syncAwait(peer_client_->AsyncPreWrite(
+    auto result = async_simple::coro::syncAwait(peer_client_->async_pre_write(
         make_pre_write_request_("peer_async_pre_zero_size", 0)));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
@@ -458,7 +460,7 @@ TEST_F(PeerClientTest, AsyncPreWriteValidRequest) {
     ASSERT_TRUE(tier_id.has_value()) << "No tier available";
 
     const std::string key = "peer_async_pre_valid";
-    auto result = async_simple::coro::syncAwait(peer_client_->AsyncPreWrite(
+    auto result = async_simple::coro::syncAwait(peer_client_->async_pre_write(
         make_pre_write_request_(key, 256, tier_id)));
     ASSERT_TRUE(result.has_value())
         << "AsyncPreWrite failed: " << static_cast<int>(result.error());
@@ -470,7 +472,7 @@ TEST_F(PeerClientTest, AsyncPreWriteValidRequest) {
     revoke.key = key;
     revoke.write_operation_id = result->write_operation_id;
     auto rev =
-        async_simple::coro::syncAwait(peer_client_->AsyncWriteRevoke(revoke));
+        async_simple::coro::syncAwait(peer_client_->async_write_revoke(revoke));
     ASSERT_TRUE(rev.has_value())
         << "Cleanup AsyncWriteRevoke failed: " << static_cast<int>(rev.error());
 }
@@ -480,7 +482,7 @@ TEST_F(PeerClientTest, AsyncPreWriteWhenObjectAlreadyExists) {
     restart_server_with_pre_put_(key, "existing");
 
     auto result = async_simple::coro::syncAwait(
-        peer_client_->AsyncPreWrite(make_pre_write_request_(key, 128)));
+        peer_client_->async_pre_write(make_pre_write_request_(key, 128)));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::OBJECT_ALREADY_EXISTS);
 }
@@ -500,7 +502,7 @@ TEST_F(PeerClientTest, ConcurrentAsyncPreWriteSameKey) {
     auto run_prewrite = [&](size_t index) {
         start_future.wait();
         auto result =
-            async_simple::coro::syncAwait(peer_client_->AsyncPreWrite(pre));
+            async_simple::coro::syncAwait(peer_client_->async_pre_write(pre));
         std::lock_guard<std::mutex> lock(results_mutex);
         results[index] = std::move(result);
     };
@@ -531,7 +533,7 @@ TEST_F(PeerClientTest, ConcurrentAsyncPreWriteSameKey) {
     commit.key = key;
     commit.write_operation_id = winner->write_operation_id;
     auto commit_res =
-        async_simple::coro::syncAwait(peer_client_->AsyncWriteCommit(commit));
+        async_simple::coro::syncAwait(peer_client_->async_write_commit(commit));
     ASSERT_TRUE(commit_res.has_value()) << "Winner WriteCommit failed: "
                                         << static_cast<int>(commit_res.error());
     track_remote_key_for_cleanup_(key);
@@ -542,7 +544,7 @@ TEST_F(PeerClientTest, AsyncWriteCommitAfterPreWrite) {
     ASSERT_TRUE(tier_id.has_value()) << "No tier available";
 
     const std::string key = "peer_async_commit_after_pre";
-    auto pre_res = async_simple::coro::syncAwait(peer_client_->AsyncPreWrite(
+    auto pre_res = async_simple::coro::syncAwait(peer_client_->async_pre_write(
         make_pre_write_request_(key, 256, tier_id)));
     ASSERT_TRUE(pre_res.has_value())
         << "AsyncPreWrite failed: " << static_cast<int>(pre_res.error());
@@ -551,7 +553,7 @@ TEST_F(PeerClientTest, AsyncWriteCommitAfterPreWrite) {
     commit.key = key;
     commit.write_operation_id = pre_res->write_operation_id;
     auto commit_res =
-        async_simple::coro::syncAwait(peer_client_->AsyncWriteCommit(commit));
+        async_simple::coro::syncAwait(peer_client_->async_write_commit(commit));
     ASSERT_TRUE(commit_res.has_value())
         << "AsyncWriteCommit failed: " << static_cast<int>(commit_res.error());
 
@@ -564,7 +566,7 @@ TEST_F(PeerClientTest, AsyncWriteCommitEmptyKey) {
     commit.key = "";
     commit.write_operation_id = {1, 2};
     auto result =
-        async_simple::coro::syncAwait(peer_client_->AsyncWriteCommit(commit));
+        async_simple::coro::syncAwait(peer_client_->async_write_commit(commit));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
 }
@@ -574,7 +576,7 @@ TEST_F(PeerClientTest, AsyncWriteCommitZeroToken) {
     commit.key = "peer_async_commit_zero_token";
     commit.write_operation_id = {0, 0};
     auto result =
-        async_simple::coro::syncAwait(peer_client_->AsyncWriteCommit(commit));
+        async_simple::coro::syncAwait(peer_client_->async_write_commit(commit));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
 }
@@ -584,7 +586,7 @@ TEST_F(PeerClientTest, AsyncWriteCommitTokenMismatchAfterPreWrite) {
     ASSERT_TRUE(tier_id.has_value()) << "No tier available";
 
     const std::string key = "peer_async_commit_token_bad";
-    auto pre_res = async_simple::coro::syncAwait(peer_client_->AsyncPreWrite(
+    auto pre_res = async_simple::coro::syncAwait(peer_client_->async_pre_write(
         make_pre_write_request_(key, 128, tier_id)));
     ASSERT_TRUE(pre_res.has_value());
 
@@ -594,7 +596,7 @@ TEST_F(PeerClientTest, AsyncWriteCommitTokenMismatchAfterPreWrite) {
     commit.key = key;
     commit.write_operation_id = wrong_token;
     auto bad =
-        async_simple::coro::syncAwait(peer_client_->AsyncWriteCommit(commit));
+        async_simple::coro::syncAwait(peer_client_->async_write_commit(commit));
     ASSERT_FALSE(bad.has_value());
     EXPECT_EQ(bad.error(), ErrorCode::INVALID_WRITE);
 
@@ -602,7 +604,7 @@ TEST_F(PeerClientTest, AsyncWriteCommitTokenMismatchAfterPreWrite) {
     revoke.key = key;
     revoke.write_operation_id = pre_res->write_operation_id;
     auto rev =
-        async_simple::coro::syncAwait(peer_client_->AsyncWriteRevoke(revoke));
+        async_simple::coro::syncAwait(peer_client_->async_write_revoke(revoke));
     ASSERT_TRUE(rev.has_value());
 }
 
@@ -610,8 +612,8 @@ TEST_F(PeerClientTest, AsyncWriteRevokeEmptyKey) {
     WriteRevokeRequest request;
     request.key = "";
     request.write_operation_id = {1, 2};
-    auto result =
-        async_simple::coro::syncAwait(peer_client_->AsyncWriteRevoke(request));
+    auto result = async_simple::coro::syncAwait(
+        peer_client_->async_write_revoke(request));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
 }
@@ -620,8 +622,8 @@ TEST_F(PeerClientTest, AsyncWriteRevokeZeroToken) {
     WriteRevokeRequest request;
     request.key = "peer_async_revoke_zero_token";
     request.write_operation_id = {0, 0};
-    auto result =
-        async_simple::coro::syncAwait(peer_client_->AsyncWriteRevoke(request));
+    auto result = async_simple::coro::syncAwait(
+        peer_client_->async_write_revoke(request));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
 }
@@ -633,12 +635,12 @@ TEST_F(PeerClientTest, AsyncWriteRevokeClearsPending) {
     const std::string key = "peer_async_revoke_clears_pending";
     auto pre = make_pre_write_request_(key, 256, tier_id);
     auto pre_res =
-        async_simple::coro::syncAwait(peer_client_->AsyncPreWrite(pre));
+        async_simple::coro::syncAwait(peer_client_->async_pre_write(pre));
     ASSERT_TRUE(pre_res.has_value())
         << "First AsyncPreWrite failed: " << static_cast<int>(pre_res.error());
 
     auto blocked_pre =
-        async_simple::coro::syncAwait(peer_client_->AsyncPreWrite(pre));
+        async_simple::coro::syncAwait(peer_client_->async_pre_write(pre));
     ASSERT_FALSE(blocked_pre.has_value());
     EXPECT_EQ(blocked_pre.error(), ErrorCode::REPLICA_IS_PROCESSING);
 
@@ -646,20 +648,20 @@ TEST_F(PeerClientTest, AsyncWriteRevokeClearsPending) {
     revoke.key = key;
     revoke.write_operation_id = pre_res->write_operation_id;
     auto rev_res =
-        async_simple::coro::syncAwait(peer_client_->AsyncWriteRevoke(revoke));
+        async_simple::coro::syncAwait(peer_client_->async_write_revoke(revoke));
     ASSERT_TRUE(rev_res.has_value())
         << "AsyncWriteRevoke failed: " << static_cast<int>(rev_res.error());
 
     auto retry_pre =
-        async_simple::coro::syncAwait(peer_client_->AsyncPreWrite(pre));
+        async_simple::coro::syncAwait(peer_client_->async_pre_write(pre));
     ASSERT_TRUE(retry_pre.has_value()) << "AsyncPreWrite after revoke failed: "
                                        << static_cast<int>(retry_pre.error());
 
     WriteRevokeRequest cleanup;
     cleanup.key = key;
     cleanup.write_operation_id = retry_pre->write_operation_id;
-    auto cleanup_res =
-        async_simple::coro::syncAwait(peer_client_->AsyncWriteRevoke(cleanup));
+    auto cleanup_res = async_simple::coro::syncAwait(
+        peer_client_->async_write_revoke(cleanup));
     ASSERT_TRUE(cleanup_res.has_value())
         << "Cleanup AsyncWriteRevoke failed: "
         << static_cast<int>(cleanup_res.error());
@@ -670,7 +672,7 @@ TEST_F(PeerClientTest, AsyncWriteRevokeClearsPending) {
 // ============================================================================
 
 TEST_F(PeerClientTest, SyncReadRemoteDataKeyNotFound) {
-    auto result = peer_client_->ReadRemoteData(
+    auto result = peer_client_->read_remote_data(
         make_read_request_("non_existent_key", 0x1000, 100));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::OBJECT_NOT_FOUND);
@@ -678,7 +680,7 @@ TEST_F(PeerClientTest, SyncReadRemoteDataKeyNotFound) {
 
 TEST_F(PeerClientTest, SyncReadRemoteDataEmptyKey) {
     auto result =
-        peer_client_->ReadRemoteData(make_read_request_("", 0x1000, 100));
+        peer_client_->read_remote_data(make_read_request_("", 0x1000, 100));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
 }
@@ -686,7 +688,7 @@ TEST_F(PeerClientTest, SyncReadRemoteDataEmptyKey) {
 TEST_F(PeerClientTest, SyncReadRemoteDataEmptyBuffers) {
     RemoteReadRequest request;
     request.key = "test_key";
-    auto result = peer_client_->ReadRemoteData(request);
+    auto result = peer_client_->read_remote_data(request);
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
 }
@@ -696,7 +698,7 @@ TEST_F(PeerClientTest, SyncReadRemoteDataWithExistingKey) {
     const std::string data = "Hello, Sync Read!";
     restart_server_with_pre_put_(key, data);
 
-    auto result = peer_client_->ReadRemoteData(
+    auto result = peer_client_->read_remote_data(
         make_read_request_(key, 0x1000, data.size()));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::INTERNAL_ERROR);
@@ -707,7 +709,7 @@ TEST_F(PeerClientTest, SyncReadRemoteDataWithExistingKey) {
 // ============================================================================
 
 TEST_F(PeerClientTest, SyncPinKeyEmptyKey) {
-    auto result = peer_client_->PinKey(make_pin_request_(""));
+    auto result = peer_client_->pin_key(make_pin_request_(""));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
 }
@@ -716,12 +718,12 @@ TEST_F(PeerClientTest, SyncPinKeyAfterPut) {
     const std::string key = "peer_sync_pin_after_put";
     restart_server_with_pre_put_(key, "sync-payload");
 
-    auto pin_res = peer_client_->PinKey(make_pin_request_(key));
+    auto pin_res = peer_client_->pin_key(make_pin_request_(key));
     ASSERT_TRUE(pin_res.has_value())
         << "PinKey failed: " << static_cast<int>(pin_res.error());
     EXPECT_GT(pin_res->remote_buffer.size, 0u);
 
-    auto unpin_res = peer_client_->UnPinKey(
+    auto unpin_res = peer_client_->un_pin_key(
         make_unpin_request_(key, pin_res->read_operation_id));
     ASSERT_TRUE(unpin_res.has_value())
         << "UnPinKey failed: " << static_cast<int>(unpin_res.error());
@@ -731,19 +733,19 @@ TEST_F(PeerClientTest, SyncPinKeyTwiceSameTokenThenUnpinTwice) {
     const std::string key = "peer_sync_pin_twice_ref";
     restart_server_with_pre_put_(key, "ref");
 
-    auto first = peer_client_->PinKey(make_pin_request_(key));
+    auto first = peer_client_->pin_key(make_pin_request_(key));
     ASSERT_TRUE(first.has_value())
         << "first PinKey failed: " << static_cast<int>(first.error());
-    auto second = peer_client_->PinKey(make_pin_request_(key));
+    auto second = peer_client_->pin_key(make_pin_request_(key));
     ASSERT_TRUE(second.has_value())
         << "second PinKey failed: " << static_cast<int>(second.error());
     EXPECT_EQ(first->read_operation_id, second->read_operation_id);
 
-    auto u1 = peer_client_->UnPinKey(
+    auto u1 = peer_client_->un_pin_key(
         make_unpin_request_(key, first->read_operation_id));
     ASSERT_TRUE(u1.has_value())
         << "first UnPinKey failed: " << static_cast<int>(u1.error());
-    auto u2 = peer_client_->UnPinKey(
+    auto u2 = peer_client_->un_pin_key(
         make_unpin_request_(key, first->read_operation_id));
     ASSERT_TRUE(u2.has_value())
         << "second UnPinKey failed: " << static_cast<int>(u2.error());
@@ -753,28 +755,28 @@ TEST_F(PeerClientTest, SyncPinKeyAfterUnpinNewToken) {
     const std::string key = "peer_sync_pin_new_token_after_unpin";
     restart_server_with_pre_put_(key, "tok");
 
-    auto pin1 = peer_client_->PinKey(make_pin_request_(key));
+    auto pin1 = peer_client_->pin_key(make_pin_request_(key));
     ASSERT_TRUE(pin1.has_value())
         << "first PinKey failed: " << static_cast<int>(pin1.error());
 
-    auto un1 = peer_client_->UnPinKey(
+    auto un1 = peer_client_->un_pin_key(
         make_unpin_request_(key, pin1->read_operation_id));
     ASSERT_TRUE(un1.has_value())
         << "first UnPinKey failed: " << static_cast<int>(un1.error());
 
-    auto pin2 = peer_client_->PinKey(make_pin_request_(key));
+    auto pin2 = peer_client_->pin_key(make_pin_request_(key));
     ASSERT_TRUE(pin2.has_value()) << "second PinKey after unpin failed: "
                                   << static_cast<int>(pin2.error());
     EXPECT_NE(pin1->read_operation_id, pin2->read_operation_id);
 
-    auto un2 = peer_client_->UnPinKey(
+    auto un2 = peer_client_->un_pin_key(
         make_unpin_request_(key, pin2->read_operation_id));
     ASSERT_TRUE(un2.has_value())
         << "second UnPinKey failed: " << static_cast<int>(un2.error());
 }
 
 TEST_F(PeerClientTest, SyncUnPinKeyZeroToken) {
-    auto result = peer_client_->UnPinKey(
+    auto result = peer_client_->un_pin_key(
         make_unpin_request_("peer_sync_unpin_zero", {0, 0}));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
@@ -786,7 +788,7 @@ TEST_F(PeerClientTest, SyncUnPinKeyZeroToken) {
 
 TEST_F(PeerClientTest, SyncWriteRemoteDataEmptyKey) {
     auto result =
-        peer_client_->WriteRemoteData(make_write_request_("", 0x1000, 100));
+        peer_client_->write_remote_data(make_write_request_("", 0x1000, 100));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
 }
@@ -794,7 +796,7 @@ TEST_F(PeerClientTest, SyncWriteRemoteDataEmptyKey) {
 TEST_F(PeerClientTest, SyncWriteRemoteDataEmptyBuffers) {
     RemoteWriteRequest request;
     request.key = "test_key";
-    auto result = peer_client_->WriteRemoteData(request);
+    auto result = peer_client_->write_remote_data(request);
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
 }
@@ -802,7 +804,7 @@ TEST_F(PeerClientTest, SyncWriteRemoteDataEmptyBuffers) {
 TEST_F(PeerClientTest, SyncWriteRemoteDataValidRequest) {
     auto request = make_write_request_("sync_write_key", 0x1000, 100);
     request.target_tier_id = std::nullopt;
-    auto result = peer_client_->WriteRemoteData(request);
+    auto result = peer_client_->write_remote_data(request);
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::INTERNAL_ERROR);
 }
@@ -812,7 +814,7 @@ TEST_F(PeerClientTest, SyncWriteRemoteDataValidRequest) {
 // ============================================================================
 
 TEST_F(PeerClientTest, SyncPreWriteEmptyKey) {
-    auto result = peer_client_->PreWrite(make_pre_write_request_("", 32));
+    auto result = peer_client_->pre_write(make_pre_write_request_("", 32));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
 }
@@ -821,7 +823,7 @@ TEST_F(PeerClientTest, SyncWriteCommitEmptyKey) {
     WriteCommitRequest commit;
     commit.key = "";
     commit.write_operation_id = {5, 6};
-    auto result = peer_client_->WriteCommit(commit);
+    auto result = peer_client_->write_commit(commit);
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
 }
@@ -832,14 +834,14 @@ TEST_F(PeerClientTest, SyncWriteCommitAfterPreWrite) {
 
     const std::string key = "peer_sync_commit_after_pre";
     auto pre_res =
-        peer_client_->PreWrite(make_pre_write_request_(key, 128, tier_id));
+        peer_client_->pre_write(make_pre_write_request_(key, 128, tier_id));
     ASSERT_TRUE(pre_res.has_value())
         << "PreWrite failed: " << static_cast<int>(pre_res.error());
 
     WriteCommitRequest commit;
     commit.key = key;
     commit.write_operation_id = pre_res->write_operation_id;
-    auto commit_res = peer_client_->WriteCommit(commit);
+    auto commit_res = peer_client_->write_commit(commit);
     ASSERT_TRUE(commit_res.has_value())
         << "WriteCommit failed: " << static_cast<int>(commit_res.error());
 
@@ -851,7 +853,7 @@ TEST_F(PeerClientTest, SyncWriteRevokeEmptyKey) {
     WriteRevokeRequest request;
     request.key = "";
     request.write_operation_id = {3, 4};
-    auto result = peer_client_->WriteRevoke(request);
+    auto result = peer_client_->write_revoke(request);
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
 }
@@ -862,29 +864,29 @@ TEST_F(PeerClientTest, SyncWriteRevokeClearsPending) {
 
     const std::string key = "peer_sync_revoke_clears_pending";
     auto pre = make_pre_write_request_(key, 128, tier_id);
-    auto pre_res = peer_client_->PreWrite(pre);
+    auto pre_res = peer_client_->pre_write(pre);
     ASSERT_TRUE(pre_res.has_value())
         << "First PreWrite failed: " << static_cast<int>(pre_res.error());
 
-    auto blocked_pre = peer_client_->PreWrite(pre);
+    auto blocked_pre = peer_client_->pre_write(pre);
     ASSERT_FALSE(blocked_pre.has_value());
     EXPECT_EQ(blocked_pre.error(), ErrorCode::REPLICA_IS_PROCESSING);
 
     WriteRevokeRequest revoke;
     revoke.key = key;
     revoke.write_operation_id = pre_res->write_operation_id;
-    auto rev_res = peer_client_->WriteRevoke(revoke);
+    auto rev_res = peer_client_->write_revoke(revoke);
     ASSERT_TRUE(rev_res.has_value())
         << "WriteRevoke failed: " << static_cast<int>(rev_res.error());
 
-    auto retry_pre = peer_client_->PreWrite(pre);
+    auto retry_pre = peer_client_->pre_write(pre);
     ASSERT_TRUE(retry_pre.has_value()) << "PreWrite after revoke failed: "
                                        << static_cast<int>(retry_pre.error());
 
     WriteRevokeRequest cleanup;
     cleanup.key = key;
     cleanup.write_operation_id = retry_pre->write_operation_id;
-    auto cleanup_res = peer_client_->WriteRevoke(cleanup);
+    auto cleanup_res = peer_client_->write_revoke(cleanup);
     ASSERT_TRUE(cleanup_res.has_value())
         << "Cleanup WriteRevoke failed: "
         << static_cast<int>(cleanup_res.error());
@@ -897,7 +899,7 @@ TEST_F(PeerClientTest, SyncWriteRevokeClearsPending) {
 TEST_F(PeerClientTest, AsyncRegexDeleteWithoutConnect) {
     PeerClient unconnected_client;
     auto result = async_simple::coro::syncAwait(
-        unconnected_client.AsyncRemoveByRegexRemoteData({"key", {1, 2}}));
+        unconnected_client.async_remove_by_regex_remote_data({"key", {1, 2}}));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::RPC_FAIL);
 }
@@ -905,7 +907,7 @@ TEST_F(PeerClientTest, AsyncRegexDeleteWithoutConnect) {
 TEST_F(PeerClientTest, AsyncReadWithoutConnect) {
     PeerClient unconnected_client;
     auto result =
-        async_simple::coro::syncAwait(unconnected_client.AsyncReadRemoteData(
+        async_simple::coro::syncAwait(unconnected_client.async_read_remote_data(
             make_read_request_("test_key", 0x1000, 100)));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::RPC_FAIL);
@@ -913,8 +915,8 @@ TEST_F(PeerClientTest, AsyncReadWithoutConnect) {
 
 TEST_F(PeerClientTest, AsyncWriteWithoutConnect) {
     PeerClient unconnected_client;
-    auto result =
-        async_simple::coro::syncAwait(unconnected_client.AsyncWriteRemoteData(
+    auto result = async_simple::coro::syncAwait(
+        unconnected_client.async_write_remote_data(
             make_write_request_("test_key", 0x1000, 100)));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::RPC_FAIL);
@@ -922,7 +924,7 @@ TEST_F(PeerClientTest, AsyncWriteWithoutConnect) {
 
 TEST_F(PeerClientTest, SyncReadWithoutConnect) {
     PeerClient unconnected_client;
-    auto result = unconnected_client.ReadRemoteData(
+    auto result = unconnected_client.read_remote_data(
         make_read_request_("test_key", 0x1000, 100));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::RPC_FAIL);
@@ -930,7 +932,7 @@ TEST_F(PeerClientTest, SyncReadWithoutConnect) {
 
 TEST_F(PeerClientTest, SyncWriteWithoutConnect) {
     PeerClient unconnected_client;
-    auto result = unconnected_client.WriteRemoteData(
+    auto result = unconnected_client.write_remote_data(
         make_write_request_("test_key", 0x1000, 100));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::RPC_FAIL);
@@ -939,7 +941,7 @@ TEST_F(PeerClientTest, SyncWriteWithoutConnect) {
 TEST_F(PeerClientTest, AsyncPinKeyWithoutConnect) {
     PeerClient unconnected_client;
     auto result = async_simple::coro::syncAwait(
-        unconnected_client.AsyncPinKey(make_pin_request_("k")));
+        unconnected_client.async_pin_key(make_pin_request_("k")));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::RPC_FAIL);
 }
@@ -947,21 +949,22 @@ TEST_F(PeerClientTest, AsyncPinKeyWithoutConnect) {
 TEST_F(PeerClientTest, AsyncUnPinKeyWithoutConnect) {
     PeerClient unconnected_client;
     auto result = async_simple::coro::syncAwait(
-        unconnected_client.AsyncUnPinKey(make_unpin_request_("k", {1, 1})));
+        unconnected_client.async_un_pin_key(make_unpin_request_("k", {1, 1})));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::RPC_FAIL);
 }
 
 TEST_F(PeerClientTest, SyncPinKeyWithoutConnect) {
     PeerClient unconnected_client;
-    auto result = unconnected_client.PinKey(make_pin_request_("k"));
+    auto result = unconnected_client.pin_key(make_pin_request_("k"));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::RPC_FAIL);
 }
 
 TEST_F(PeerClientTest, SyncUnPinKeyWithoutConnect) {
     PeerClient unconnected_client;
-    auto result = unconnected_client.UnPinKey(make_unpin_request_("k", {1, 1}));
+    auto result =
+        unconnected_client.un_pin_key(make_unpin_request_("k", {1, 1}));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::RPC_FAIL);
 }
@@ -969,7 +972,7 @@ TEST_F(PeerClientTest, SyncUnPinKeyWithoutConnect) {
 TEST_F(PeerClientTest, AsyncPreWriteWithoutConnect) {
     PeerClient unconnected_client;
     auto result =
-        async_simple::coro::syncAwait(unconnected_client.AsyncPreWrite(
+        async_simple::coro::syncAwait(unconnected_client.async_pre_write(
             make_pre_write_request_("test_key", 256)));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::RPC_FAIL);
@@ -981,7 +984,7 @@ TEST_F(PeerClientTest, AsyncWriteCommitWithoutConnect) {
     commit.key = "test_key";
     commit.write_operation_id = {1, 1};
     auto result = async_simple::coro::syncAwait(
-        unconnected_client.AsyncWriteCommit(commit));
+        unconnected_client.async_write_commit(commit));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::RPC_FAIL);
 }
@@ -992,7 +995,7 @@ TEST_F(PeerClientTest, AsyncWriteRevokeWithoutConnect) {
     request.key = "test_key";
     request.write_operation_id = {1, 1};
     auto result = async_simple::coro::syncAwait(
-        unconnected_client.AsyncWriteRevoke(request));
+        unconnected_client.async_write_revoke(request));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::RPC_FAIL);
 }
@@ -1000,7 +1003,7 @@ TEST_F(PeerClientTest, AsyncWriteRevokeWithoutConnect) {
 TEST_F(PeerClientTest, SyncPreWriteWithoutConnect) {
     PeerClient unconnected_client;
     auto result =
-        unconnected_client.PreWrite(make_pre_write_request_("test_key", 256));
+        unconnected_client.pre_write(make_pre_write_request_("test_key", 256));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::RPC_FAIL);
 }
@@ -1010,7 +1013,7 @@ TEST_F(PeerClientTest, SyncWriteCommitWithoutConnect) {
     WriteCommitRequest commit;
     commit.key = "test_key";
     commit.write_operation_id = {2, 2};
-    auto result = unconnected_client.WriteCommit(commit);
+    auto result = unconnected_client.write_commit(commit);
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::RPC_FAIL);
 }
@@ -1020,7 +1023,7 @@ TEST_F(PeerClientTest, SyncWriteRevokeWithoutConnect) {
     WriteRevokeRequest request;
     request.key = "test_key";
     request.write_operation_id = {2, 2};
-    auto result = unconnected_client.WriteRevoke(request);
+    auto result = unconnected_client.write_revoke(request);
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::RPC_FAIL);
 }

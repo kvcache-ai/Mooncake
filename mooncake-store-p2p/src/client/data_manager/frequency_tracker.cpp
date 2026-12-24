@@ -91,7 +91,7 @@ void FrequencyTracker::decay_locked_(Entry& entry,
 
 FrequencySnapshot FrequencyTracker::touch_(const RegistrationId& registration,
                                            std::string_view key, bool is_read) {
-    const Clock::time_point now = clock_->Now();
+    const Clock::time_point now = clock_->now();
     Shard& shard = shard_for_(key);
     std::lock_guard<std::mutex> lock(shard.mu);
 
@@ -127,19 +127,19 @@ FrequencySnapshot FrequencyTracker::touch_(const RegistrationId& registration,
     return snapshot;
 }
 
-FrequencySnapshot FrequencyTracker::RecordAccess(
+FrequencySnapshot FrequencyTracker::record_access(
     const RegistrationId& registration, std::string_view key) {
     return touch_(registration, key, /*is_read=*/true);
 }
 
-void FrequencyTracker::OnCommit(const RegistrationId& registration,
-                                std::string_view key) {
+void FrequencyTracker::on_commit(const RegistrationId& registration,
+                                 std::string_view key) {
     (void)touch_(registration, key, /*is_read=*/false);
 }
 
-FrequencySnapshot FrequencyTracker::Get(const RegistrationId& registration,
+FrequencySnapshot FrequencyTracker::get(const RegistrationId& registration,
                                         std::string_view key) const {
-    const Clock::time_point now = clock_->Now();
+    const Clock::time_point now = clock_->now();
     const Shard& shard = shard_for_(key);
     std::lock_guard<std::mutex> lock(shard.mu);
     auto it = shard.entries.find(key);
@@ -161,8 +161,8 @@ FrequencySnapshot FrequencyTracker::Get(const RegistrationId& registration,
     return snapshot;
 }
 
-void FrequencyTracker::OnDelete(const RegistrationId& registration,
-                                std::string_view key) {
+void FrequencyTracker::on_delete(const RegistrationId& registration,
+                                 std::string_view key) {
     Shard& shard = shard_for_(key);
     std::lock_guard<std::mutex> lock(shard.mu);
     auto it = shard.entries.find(key);
@@ -171,13 +171,13 @@ void FrequencyTracker::OnDelete(const RegistrationId& registration,
     shard.entries.erase(it);
 }
 
-void FrequencyTracker::Remove(std::string_view key) {
+void FrequencyTracker::remove(std::string_view key) {
     Shard& shard = shard_for_(key);
     std::lock_guard<std::mutex> lock(shard.mu);
     shard.entries.erase(std::string(key));
 }
 
-void FrequencyTracker::Clear() {
+void FrequencyTracker::clear() {
     for (auto& shard : shards_) {
         std::lock_guard<std::mutex> lock(shard->mu);
         shard->entries.clear();
@@ -227,9 +227,9 @@ void FrequencyTracker::trim_locked_(Shard& shard, Clock::time_point now) {
                                std::memory_order_relaxed);
 }
 
-AccessStats FrequencyTracker::Snapshot(
+AccessStats FrequencyTracker::snapshot(
     std::optional<size_t> hot_key_num) const {
-    const Clock::time_point now = clock_->Now();
+    const Clock::time_point now = clock_->now();
     const size_t requested = hot_key_num.value_or(config_.default_hot_key_num);
 
     std::vector<AccessStatEntry> collected;
@@ -276,7 +276,7 @@ AccessStats FrequencyTracker::Snapshot(
     return stats;
 }
 
-size_t FrequencyTracker::TrackedKeyCount() const {
+size_t FrequencyTracker::tracked_key_count() const {
     size_t total = 0;
     for (const auto& shard : shards_) {
         std::lock_guard<std::mutex> lock(shard->mu);
@@ -285,11 +285,11 @@ size_t FrequencyTracker::TrackedKeyCount() const {
     return total;
 }
 
-uint64_t FrequencyTracker::TruncatedSnapshotCount() const {
+uint64_t FrequencyTracker::truncated_snapshot_count() const {
     return truncated_snapshots_.load(std::memory_order_relaxed);
 }
 
-uint64_t FrequencyTracker::EvictedRecordCount() const {
+uint64_t FrequencyTracker::evicted_record_count() const {
     return evicted_records_.load(std::memory_order_relaxed);
 }
 

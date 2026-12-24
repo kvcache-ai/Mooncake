@@ -21,7 +21,7 @@ MetadataRecoveryWorker::MetadataRecoveryWorker(DataManager& data_manager,
       publish_replica_(std::move(publish_replica)),
       recovery_mode_(recovery_mode) {}
 
-MetadataRecoveryWorker::~MetadataRecoveryWorker() { Stop(); }
+MetadataRecoveryWorker::~MetadataRecoveryWorker() { stop(); }
 
 void MetadataRecoveryWorker::stop_locked_() {
     if (need_abort_) {
@@ -36,12 +36,12 @@ void MetadataRecoveryWorker::stop_locked_() {
     }
 }
 
-void MetadataRecoveryWorker::Stop() {
+void MetadataRecoveryWorker::stop() {
     std::lock_guard<std::mutex> lk(mutex_);
     stop_locked_();
 }
 
-ErrorCode MetadataRecoveryWorker::Start() {
+ErrorCode MetadataRecoveryWorker::start() {
     std::lock_guard<std::mutex> lk(mutex_);
     stop_locked_();
     if (recovery_mode_ == RecoveryMode::REGISTER_ONLY) {
@@ -85,7 +85,7 @@ MetadataRecoveryWorker::Status MetadataRecoveryWorker::recovery_pipeline_main_(
     };
 
     // Replay all tracked hot keys before the remaining replicas.
-    auto hot_stats = data_manager_.GetHotKeyStats(/*hot_key_num=*/0);
+    auto hot_stats = data_manager_.get_hot_key_stats(/*hot_key_num=*/0);
     std::unordered_set<std::string> synced_keys;
     size_t hot_count = 0;
 
@@ -93,12 +93,12 @@ MetadataRecoveryWorker::Status MetadataRecoveryWorker::recovery_pipeline_main_(
         if (aborted()) {
             return Status::CANCELLED;
         }
-        auto size_result = data_manager_.QueryObjectSize(entry.key);
+        auto size_result = data_manager_.query_object_size(entry.key);
         if (!size_result || size_result.value() == 0) {
             continue;
         }
         size_t size = size_result.value();
-        auto tier_ids = data_manager_.GetReplicaTierIds(entry.key);
+        auto tier_ids = data_manager_.get_replica_tier_ids(entry.key);
         for (const auto& tier_id : tier_ids) {
             // Hot keys go through normal (high-priority) queue
             if (!enqueue_with_retry_(entry.key, tier_id, size,
@@ -118,7 +118,7 @@ MetadataRecoveryWorker::Status MetadataRecoveryWorker::recovery_pipeline_main_(
 
     // Phase 2+3: Iterate all keys in batches.
     // DRAM entries enqueued before storage entries within each batch.
-    auto tier_views = data_manager_.GetTierViews();
+    auto tier_views = data_manager_.get_tier_views();
     std::unordered_set<UUID, boost::hash<UUID>> dram_tiers;
     for (const auto& tv : tier_views) {
         if (tv.type == MemoryType::DRAM) {
@@ -129,7 +129,7 @@ MetadataRecoveryWorker::Status MetadataRecoveryWorker::recovery_pipeline_main_(
     size_t dram_count = 0, storage_count = 0;
     bool was_aborted = false;
 
-    data_manager_.ForEachKeyBatch(
+    data_manager_.for_each_key_batch(
         [&](std::vector<ReplicaLocation>&& batch) -> bool {
             if (aborted()) {
                 was_aborted = true;
@@ -187,7 +187,7 @@ MetadataRecoveryWorker::Status MetadataRecoveryWorker::recovery_pipeline_main_(
     // Wait for recovery queue to drain (all ops sent to Master).
     static constexpr auto RECOVERY_DRAIN_TIMEOUT = std::chrono::minutes(10);
     if (notifier_) {
-        bool drained = notifier_->WaitForRecoveryDrain(
+        bool drained = notifier_->wait_for_recovery_drain(
             [&]() { return aborted(); }, RECOVERY_DRAIN_TIMEOUT);
         if (!drained) {
             if (aborted()) {
@@ -234,8 +234,8 @@ bool MetadataRecoveryWorker::enqueue_with_retry_(const std::string& key,
         if (need_abort->load(std::memory_order_acquire)) {
             return false;
         }
-        auto r = is_hot ? notifier_->EnqueueAdd(key, tier_id, size)
-                        : notifier_->EnqueueRecoveryAdd(key, tier_id, size);
+        auto r = is_hot ? notifier_->enqueue_add(key, tier_id, size)
+                        : notifier_->enqueue_recovery_add(key, tier_id, size);
         if (r) {
             return true;
         }

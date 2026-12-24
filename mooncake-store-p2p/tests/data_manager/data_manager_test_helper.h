@@ -28,7 +28,7 @@ CreateDramDataManager(const std::shared_ptr<TransferEngine>& engine,
     tier.pool = DramBlockPoolConfig{{arena}};
     options.local_transfer.mode = LocalTransferMode::MEMCPY;
     options.register_tiers_with_transfer_engine = register_memory;
-    return DataManager::Create(options, engine, {});
+    return DataManager::create(options, engine, {});
 }
 
 }  // namespace mooncake

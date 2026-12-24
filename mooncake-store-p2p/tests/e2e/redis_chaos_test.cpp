@@ -181,9 +181,9 @@ class ClientCtlProcess {
     ClientCtlProcess(int index, const std::string& out_dir)
         : index_(index), out_dir_(out_dir) {}
 
-    ~ClientCtlProcess() { Stop(); }
+    ~ClientCtlProcess() { stop(); }
 
-    bool Start() {
+    bool start() {
         if (mkdir(out_dir_.c_str(), 0755) != 0 && errno != EEXIST) {
             LOG(ERROR) << "failed to create output dir: " << out_dir_
                        << ", error=" << strerror(errno);
@@ -270,9 +270,9 @@ class ClientCtlProcess {
         return true;
     }
 
-    bool SendAndWait(const std::string& command,
-                     const std::string& expected_output,
-                     std::chrono::seconds timeout) {
+    bool send_and_wait(const std::string& command,
+                       const std::string& expected_output,
+                       std::chrono::seconds timeout) {
         size_t start_pos = output_.size();
         std::string line = command + "\n";
         if (write(stdin_fd_, line.data(), line.size()) < 0) {
@@ -317,7 +317,7 @@ class ClientCtlProcess {
         return false;
     }
 
-    void Stop() {
+    void stop() {
         if (stdin_fd_ >= 0) {
             std::string command = "terminate\n";
             (void)write(stdin_fd_, command.data(), command.size());
@@ -393,7 +393,7 @@ class RedisChaosTest : public ::testing::Test {
             FLAGS_redis_cluster_id, FLAGS_redis_endpoint, FLAGS_redis_password,
             /*db_index=*/0, FLAGS_redis_master_view_ttl_sec,
             FLAGS_redis_heartbeat_interval_sec, FLAGS_redis_username);
-        ASSERT_EQ(master_view_->Connect(), ErrorCode::OK);
+        ASSERT_EQ(master_view_->connect(), ErrorCode::OK);
 
         MasterRunnerConfig config;
         config.election_backend = "redis";
@@ -410,17 +410,17 @@ class RedisChaosTest : public ::testing::Test {
         config.oplog_data_dir = FLAGS_redis_endpoint;
         config.max_client_per_key = 0;
         config.standby_snapshot_service_port_base = SNAPSHOT_PORT_BASE;
-        ConfigureMasters(config);
+        configure_masters_(config);
 
         for (int i = 0; i < MASTER_NUM; ++i) {
             masters_.emplace_back(std::make_unique<MasterProcessHandler>(
                 FLAGS_master_path, config, MASTER_PORT_BASE + i, i,
                 FLAGS_out_dir));
-            ASSERT_TRUE(masters_.back()->Start());
+            ASSERT_TRUE(masters_.back()->start());
         }
     }
 
-    virtual void ConfigureMasters(MasterRunnerConfig& config) {}
+    virtual void configure_masters_(MasterRunnerConfig& config) {}
 
     void TearDown() override {
         masters_.clear();
@@ -435,7 +435,7 @@ class RedisChaosTest : public ::testing::Test {
             std::string master_address;
             ViewVersionId next_version = 0;
             auto err =
-                master_view_->GetMasterView(master_address, next_version);
+                master_view_->get_master_view(master_address, next_version);
             if (err == ErrorCode::OK) {
                 int index = MasterIndexFromAddress(master_address);
                 if (index >= 0 && index < MASTER_NUM) {
@@ -490,7 +490,7 @@ class RedisChaosTest : public ::testing::Test {
         while (std::chrono::steady_clock::now() < deadline) {
             std::string master_address;
             ViewVersionId version = 0;
-            if (master_view_->GetMasterView(master_address, version) ==
+            if (master_view_->get_master_view(master_address, version) ==
                     ErrorCode::OK &&
                 MasterIndexFromAddress(master_address) >= 0 &&
                 TcpPortAccepting(master_address)) {
@@ -509,7 +509,7 @@ class RedisChaosTest : public ::testing::Test {
                               /*enable_write=*/false,
                               /*poll_interval_ms=*/100, FLAGS_redis_password,
                               FLAGS_redis_username);
-        if (store.Init() != ErrorCode::OK) {
+        if (store.init() != ErrorCode::OK) {
             return false;
         }
 
@@ -517,7 +517,7 @@ class RedisChaosTest : public ::testing::Test {
         auto deadline = std::chrono::steady_clock::now() + timeout;
         while (std::chrono::steady_clock::now() < deadline) {
             std::vector<OpLogEntry> entries;
-            if (store.ReadOpLogSince(read_from_seq, 100, entries) ==
+            if (store.read_op_log_since(read_from_seq, 100, entries) ==
                 ErrorCode::OK) {
                 for (const auto& entry : entries) {
                     if (entry.sequence_id > read_from_seq) {
@@ -540,8 +540,8 @@ class RedisChaosTest : public ::testing::Test {
                                       std::chrono::seconds timeout) {
         auto deadline = std::chrono::steady_clock::now() + timeout;
         while (std::chrono::steady_clock::now() < deadline) {
-            if (client.SendAndWait(command, expected_output,
-                                   std::chrono::seconds(5))) {
+            if (client.send_and_wait(command, expected_output,
+                                     std::chrono::seconds(5))) {
                 return true;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
@@ -628,11 +628,11 @@ class RedisChaosTest : public ::testing::Test {
             P2PStandbyMetadataStore metadata;
             P2PStandbySnapshotClient snapshot_client;
             uint64_t baseline_sequence_id = 0;
-            if (snapshot_client.Bootstrap(endpoint, FLAGS_redis_cluster_id,
+            if (snapshot_client.bootstrap(endpoint, FLAGS_redis_cluster_id,
                                           &metadata, baseline_sequence_id,
                                           /*chunk_size=*/256) ==
                     ErrorCode::OK &&
-                metadata.RouteExists(key)) {
+                metadata.route_exists(key)) {
                 return true;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -650,7 +650,7 @@ class RedisChaosTest : public ::testing::Test {
             P2PStandbyMetadataStore metadata;
             P2PStandbySnapshotClient snapshot_client;
             uint64_t baseline_sequence_id = 0;
-            if (snapshot_client.Bootstrap(endpoint, FLAGS_redis_cluster_id,
+            if (snapshot_client.bootstrap(endpoint, FLAGS_redis_cluster_id,
                                           &metadata, baseline_sequence_id,
                                           /*chunk_size=*/256) ==
                     ErrorCode::OK &&
@@ -675,7 +675,7 @@ class RedisGracefulShutdownTest : public RedisChaosTest {
         RedisChaosTest::SetUp();
     }
 
-    void ConfigureMasters(MasterRunnerConfig& config) override {
+    void configure_masters_(MasterRunnerConfig& config) override {
         config.metrics_port_base = METRICS_PORT_BASE;
         config.heartbeat_rpc_port_base = HEARTBEAT_PORT_BASE;
     }
@@ -701,8 +701,8 @@ class RedisGracefulShutdownTest : public RedisChaosTest {
                     status.state ==
                         (role == "primary" ? "RUNNING" : "WATCHING")) {
                     std::vector<RedisMasterRegistryEntry> entries;
-                    if (registry.DiscoverAlive(std::chrono::seconds(10),
-                                               entries) == ErrorCode::OK) {
+                    if (registry.discover_alive(std::chrono::seconds(10),
+                                                entries) == ErrorCode::OK) {
                         for (const auto& entry : entries) {
                             // Registry readiness counts standby snapshot
                             // sources; primary fallback availability is
@@ -727,7 +727,7 @@ class RedisGracefulShutdownTest : public RedisChaosTest {
                                      FLAGS_redis_endpoint, FLAGS_redis_username,
                                      FLAGS_redis_password, 0);
         std::vector<RedisMasterRegistryEntry> entries;
-        EXPECT_EQ(registry.DiscoverAlive(std::chrono::seconds(10), entries),
+        EXPECT_EQ(registry.discover_alive(std::chrono::seconds(10), entries),
                   ErrorCode::OK);
         const std::string endpoint =
             "127.0.0.1:" + std::to_string(MASTER_PORT_BASE + index);
@@ -798,7 +798,7 @@ TEST_F(RedisGracefulShutdownTest, PrimarySigtermReleasesLeaseAndRegistry) {
     ASSERT_FALSE(instance_id.empty());
 
     const auto start = std::chrono::steady_clock::now();
-    ASSERT_TRUE(masters_[leader]->Terminate(std::chrono::seconds(60)));
+    ASSERT_TRUE(masters_[leader]->terminate(std::chrono::seconds(60)));
     expect_prompt_successor_(leader, version, start);
     expect_registry_removed_(instance_id);
     EXPECT_FALSE(TcpPortAccepting("127.0.0.1:" +
@@ -819,8 +819,8 @@ TEST_F(RedisGracefulShutdownTest,
     wait_for_leader_service_ready_();
     const auto client_id = GenerateUuid();
     P2PMasterClient client(client_id);
-    client.SetHeartbeatRpcPort(HEARTBEAT_PORT_BASE + leader);
-    ASSERT_EQ(client.Connect("127.0.0.1:" +
+    client.set_heartbeat_rpc_port(HEARTBEAT_PORT_BASE + leader);
+    ASSERT_EQ(client.connect("127.0.0.1:" +
                              std::to_string(MASTER_PORT_BASE + leader)),
               ErrorCode::OK);
     P2PSegment segment;
@@ -829,13 +829,13 @@ TEST_F(RedisGracefulShutdownTest,
     segment.size = 4096;
     segment.memory_type = MemoryType::DRAM;
     ASSERT_TRUE(client
-                    .RegisterClient({.client_id = client_id,
-                                     .segments = {segment},
-                                     .ip_address = "127.0.0.1",
-                                     .rpc_port = CLIENT_PORT_BASE})
+                    .register_client({.client_id = client_id,
+                                      .segments = {segment},
+                                      .ip_address = "127.0.0.1",
+                                      .rpc_port = CLIENT_PORT_BASE})
                     .has_value());
     ASSERT_TRUE(client
-                    .Heartbeat({.client_id = client_id,
+                    .heartbeat({.client_id = client_id,
                                 .service_state = P2PClientServiceState::ONLINE})
                     .has_value());
 
@@ -901,10 +901,10 @@ TEST_F(RedisGracefulShutdownTest,
     ASSERT_TRUE(paused && paused->type == REDIS_REPLY_STATUS);
     const std::string key = "acknowledged_before_sigterm";
     ASSERT_TRUE(client
-                    .PublishRoute({.key = key,
-                                   .object_size = 128,
-                                   .client_id = client_id,
-                                   .segment_id = segment.id})
+                    .publish_route({.key = key,
+                                    .object_size = 128,
+                                    .client_id = client_id,
+                                    .segment_id = segment.id})
                     .has_value());
     auto response = http.get(status_url);
     ASSERT_EQ(response.status, 200);
@@ -916,7 +916,7 @@ TEST_F(RedisGracefulShutdownTest,
                .count()
         << ", status=" << response.resp_body;
 
-    ASSERT_TRUE(masters_[leader]->Terminate(std::chrono::seconds(8)));
+    ASSERT_TRUE(masters_[leader]->terminate(std::chrono::seconds(8)));
     EXPECT_TRUE(wait_for_master_log_order_since_(
         leader, "P2P primary shutdown OpLog drain completed", "released=1",
         log_offset, std::chrono::seconds(1)));
@@ -926,12 +926,12 @@ TEST_F(RedisGracefulShutdownTest,
     ASSERT_TRUE(
         wait_for_new_leader_(leader, version, next_leader, next_version));
     wait_for_leader_service_ready_();
-    client.SetHeartbeatRpcPort(HEARTBEAT_PORT_BASE + next_leader);
-    ASSERT_EQ(client.Connect("127.0.0.1:" +
+    client.set_heartbeat_rpc_port(HEARTBEAT_PORT_BASE + next_leader);
+    ASSERT_EQ(client.connect("127.0.0.1:" +
                              std::to_string(MASTER_PORT_BASE + next_leader)),
               ErrorCode::OK);
     // Query the recovered metadata directly: no re-registration or publish.
-    const auto owners = client.GetKeyClients(key);
+    const auto owners = client.get_key_clients(key);
     ASSERT_TRUE(owners.has_value());
     ASSERT_EQ(owners->size(), 1u);
     EXPECT_EQ(owners->front().client_id, client_id);
@@ -973,7 +973,7 @@ TEST_F(RedisGracefulShutdownTest, PrimaryStepDownReleasesLeaseBeforeTTL) {
         std::string next_address;
         ViewVersionId next_version = 0;
         // The same node may win again: this verifies release, not cooldown.
-        if (master_view_->GetMasterView(next_address, next_version) ==
+        if (master_view_->get_master_view(next_address, next_version) ==
                 ErrorCode::OK &&
             next_version > version &&
             std::chrono::steady_clock::now() < deadline) {
@@ -1052,7 +1052,7 @@ TEST_F(RedisGracefulShutdownTest, StepdownCooldownDoesNotBlockShutdown) {
     ASSERT_TRUE(
         wait_for_master_log_since_(leader, "HA election paused after stepdown",
                                    log_offset, std::chrono::seconds(3)));
-    ASSERT_TRUE(masters_[leader]->Terminate(std::chrono::seconds(3)));
+    ASSERT_TRUE(masters_[leader]->terminate(std::chrono::seconds(3)));
     EXPECT_TRUE(wait_for_master_log_since_(
         leader, "HA shutdown requested during election pause", log_offset,
         std::chrono::seconds(1)));
@@ -1060,8 +1060,8 @@ TEST_F(RedisGracefulShutdownTest, StepdownCooldownDoesNotBlockShutdown) {
 
 class RedisSnapshotDisabledTest : public RedisGracefulShutdownTest {
    protected:
-    void ConfigureMasters(MasterRunnerConfig& config) override {
-        RedisGracefulShutdownTest::ConfigureMasters(config);
+    void configure_masters_(MasterRunnerConfig& config) override {
+        RedisGracefulShutdownTest::configure_masters_(config);
         config.standby_snapshot_service_port_base = 0;
     }
 };
@@ -1106,7 +1106,7 @@ TEST_F(RedisGracefulShutdownTest, StandbySigtermPreservesLeader) {
     const auto instance_id = registry_instance_(standby);
     ASSERT_FALSE(instance_id.empty());
 
-    ASSERT_TRUE(masters_[standby]->Terminate(std::chrono::seconds(5)));
+    ASSERT_TRUE(masters_[standby]->terminate(std::chrono::seconds(5)));
     expect_registry_removed_(instance_id);
     int remaining_leader = -1;
     ViewVersionId remaining_version = 0;
@@ -1126,23 +1126,23 @@ TEST_F(RedisGracefulShutdownTest, SigtermBeforePromotionReleasesLease) {
                                   std::to_string(MASTER_PORT_BASE + leader)));
 
     const auto start = std::chrono::steady_clock::now();
-    ASSERT_TRUE(masters_[leader]->Terminate(std::chrono::seconds(5)));
+    ASSERT_TRUE(masters_[leader]->terminate(std::chrono::seconds(5)));
     expect_registry_removed_(instance_id);
     expect_prompt_successor_(leader, version, start);
 }
 
 class RedisOpLogStopTest : public RedisGracefulShutdownTest {
    protected:
-    void ConfigureMasters(MasterRunnerConfig& config) override {
-        RedisGracefulShutdownTest::ConfigureMasters(config);
+    void configure_masters_(MasterRunnerConfig& config) override {
+        RedisGracefulShutdownTest::configure_masters_(config);
         // clientctl follows the elected RPC address; keep heartbeats on it.
         // The graceful-shutdown tests above cover dedicated heartbeat ports.
         config.heartbeat_rpc_port_base = 0;
     }
 
     bool start_writer_client_(ClientCtlProcess& client) {
-        return client.Start() &&
-               client.SendAndWait(
+        return client.start() &&
+               client.send_and_wait(
                    "create c_writes " + std::to_string(CLIENT_PORT_BASE + 30),
                    "Successfully created client: c_writes",
                    std::chrono::seconds(30));
@@ -1155,9 +1155,10 @@ class RedisOpLogStopTest : public RedisGracefulShutdownTest {
             for (size_t n = 1; !stop.stop_requested(); ++n) {
                 const auto key = prefix + std::to_string(n);
                 // Role changes can fail a command; SendAndWait logs details.
-                if (client.SendAndWait("put c_writes " + key + " value",
-                                       "Successfully put value for key: " + key,
-                                       std::chrono::seconds(2))) {
+                if (client.send_and_wait(
+                        "put c_writes " + key + " value",
+                        "Successfully put value for key: " + key,
+                        std::chrono::seconds(2))) {
                     last_written.store(n);
                 }
                 // Also bound retries if clientctl exits or rejects immediately.
@@ -1236,7 +1237,7 @@ TEST_F(RedisOpLogStopTest, SigtermDuringContinuousWrites) {
 
     const auto log_offset = master_log_end_offset_(leader);
     const auto start = std::chrono::steady_clock::now();
-    ASSERT_TRUE(masters_[leader]->Terminate(std::chrono::seconds(5)));
+    ASSERT_TRUE(masters_[leader]->terminate(std::chrono::seconds(5)));
     expect_prompt_successor_(leader, version, start);
     ASSERT_FALSE(HasFatalFailure());
     expect_registry_removed_(instance_id);
@@ -1270,12 +1271,12 @@ TEST_F(RedisOpLogStopTest, LeadershipLossDuringContinuousWrites) {
     ASSERT_FALSE(wait_for_committed_write_(prefix, last_written, 2).empty());
 
     const auto log_offset = master_log_end_offset_(leader);
-    ASSERT_TRUE(masters_[leader]->Suspend());
+    ASSERT_TRUE(masters_[leader]->suspend());
     int successor = -1;
     ViewVersionId successor_version = 0;
     ASSERT_TRUE(
         wait_for_new_leader_(leader, version, successor, successor_version));
-    ASSERT_TRUE(masters_[leader]->Resume());
+    ASSERT_TRUE(masters_[leader]->resume());
     ASSERT_TRUE(wait_for_master_log_since_(
         leader, "Starting P2P standby from demoted primary handoff", log_offset,
         std::chrono::seconds(30)));
@@ -1302,7 +1303,7 @@ TEST_F(RedisChaosTest, LeaderKilledFailover) {
     ASSERT_GE(leader_index, 0);
     ASSERT_LT(leader_index, MASTER_NUM);
 
-    ASSERT_TRUE(masters_[leader_index]->Kill());
+    ASSERT_TRUE(masters_[leader_index]->kill());
 
     int new_leader_index = -1;
     ViewVersionId new_version = 0;
@@ -1319,9 +1320,9 @@ TEST_F(RedisChaosTest, RestartedPrimaryWaitsForStandbyBeforeElection) {
         wait_for_leader_(leader_index, version, std::chrono::seconds(10)));
     wait_for_leader_service_ready_();
 
-    ASSERT_TRUE(masters_[leader_index]->Kill());
+    ASSERT_TRUE(masters_[leader_index]->kill());
     const auto restart_log_offset = master_log_end_offset_(leader_index);
-    ASSERT_TRUE(masters_[leader_index]->Start());
+    ASSERT_TRUE(masters_[leader_index]->start());
 
     EXPECT_TRUE(wait_for_master_log_order_since_(
         leader_index, "Standby state transition: SYNCING -> WATCHING",
@@ -1345,39 +1346,40 @@ TEST_F(RedisChaosTest, TrimmedStandbyAutoDiscoversPeerAndBootstraps) {
     const int source_index = (leader_index + 2) % MASTER_NUM;
     ASSERT_TRUE(wait_for_master_log_(source_index, "Redis Master registered",
                                      std::chrono::seconds(10)));
-    ASSERT_TRUE(masters_[lagging_index]->Kill());
+    ASSERT_TRUE(masters_[lagging_index]->kill());
 
     ClientCtlProcess client(/*index=*/20, FLAGS_out_dir);
-    ASSERT_TRUE(client.Start());
-    ASSERT_TRUE(client.SendAndWait(
+    ASSERT_TRUE(client.start());
+    ASSERT_TRUE(client.send_and_wait(
         "create c_trim " + std::to_string(CLIENT_PORT_BASE + 20),
         "Successfully created client: c_trim", std::chrono::seconds(30)));
     const std::string key = "trim_rebootstrap_key";
     const std::string value = "trim_rebootstrap_value";
-    ASSERT_TRUE(client.SendAndWait("put c_trim " + key + " " + value,
-                                   "Successfully put value for key: " + key,
-                                   std::chrono::seconds(10)));
+    ASSERT_TRUE(client.send_and_wait("put c_trim " + key + " " + value,
+                                     "Successfully put value for key: " + key,
+                                     std::chrono::seconds(10)));
     ASSERT_TRUE(wait_for_replica_op_log_(key, std::chrono::seconds(10)));
 
     RedisOpLogStore store(FLAGS_redis_cluster_id, FLAGS_redis_endpoint,
                           /*enable_write=*/false, /*poll_interval_ms=*/100,
                           FLAGS_redis_password, FLAGS_redis_username);
-    ASSERT_EQ(store.Init(), ErrorCode::OK);
+    ASSERT_EQ(store.init(), ErrorCode::OK);
     uint64_t latest_sequence_id = 0;
-    ASSERT_EQ(store.GetLatestSequenceId(latest_sequence_id), ErrorCode::OK);
+    ASSERT_EQ(store.get_latest_sequence_id(latest_sequence_id), ErrorCode::OK);
     ASSERT_GT(latest_sequence_id, 0);
     ASSERT_TRUE(wait_for_snapshot_baseline_(source_index, latest_sequence_id,
                                             std::chrono::seconds(10)));
-    ASSERT_EQ(store.CleanupOpLogBefore(latest_sequence_id + 1), ErrorCode::OK);
+    ASSERT_EQ(store.cleanup_op_log_before(latest_sequence_id + 1),
+              ErrorCode::OK);
 
     auto lagging_log_offset = master_log_end_offset_(lagging_index);
-    ASSERT_TRUE(masters_[lagging_index]->Start());
+    ASSERT_TRUE(masters_[lagging_index]->start());
     ASSERT_TRUE(wait_for_master_log_since_(
         lagging_index, "Standby snapshot: bootstrap completed",
         lagging_log_offset, std::chrono::seconds(20)));
 
-    ASSERT_TRUE(masters_[source_index]->Kill());
-    ASSERT_TRUE(masters_[leader_index]->Kill());
+    ASSERT_TRUE(masters_[source_index]->kill());
+    ASSERT_TRUE(masters_[leader_index]->kill());
     int new_leader_index = -1;
     ViewVersionId new_version = 0;
     ASSERT_TRUE(wait_for_new_leader_(leader_index, version, new_leader_index,
@@ -1415,21 +1417,21 @@ TEST_F(RedisChaosTest, DemotedPrimaryCatchesUpFromOpLogWithoutSnapshot) {
     wait_for_leader_service_ready_();
 
     ClientCtlProcess client(/*index=*/21, FLAGS_out_dir);
-    ASSERT_TRUE(client.Start());
-    ASSERT_TRUE(client.SendAndWait(
+    ASSERT_TRUE(client.start());
+    ASSERT_TRUE(client.send_and_wait(
         "create c_handoff " + std::to_string(CLIENT_PORT_BASE + 21),
         "Successfully created client: c_handoff", std::chrono::seconds(30)));
 
     const std::string before_key = "demotion_handoff_before";
     const std::string before_value = "before_value";
     ASSERT_TRUE(
-        client.SendAndWait("put c_handoff " + before_key + " " + before_value,
-                           "Successfully put value for key: " + before_key,
-                           std::chrono::seconds(10)));
+        client.send_and_wait("put c_handoff " + before_key + " " + before_value,
+                             "Successfully put value for key: " + before_key,
+                             std::chrono::seconds(10)));
     ASSERT_TRUE(wait_for_replica_op_log_(before_key, std::chrono::seconds(10)));
 
     auto demoted_log_offset = master_log_end_offset_(leader_index);
-    ASSERT_TRUE(masters_[leader_index]->Suspend());
+    ASSERT_TRUE(masters_[leader_index]->suspend());
 
     int new_leader_index = -1;
     ViewVersionId new_version = 0;
@@ -1438,8 +1440,8 @@ TEST_F(RedisChaosTest, DemotedPrimaryCatchesUpFromOpLogWithoutSnapshot) {
     wait_for_leader_service_ready_();
 
     ClientCtlProcess after_client(/*index=*/22, FLAGS_out_dir);
-    ASSERT_TRUE(after_client.Start());
-    ASSERT_TRUE(after_client.SendAndWait(
+    ASSERT_TRUE(after_client.start());
+    ASSERT_TRUE(after_client.send_and_wait(
         "create c_handoff_after " + std::to_string(CLIENT_PORT_BASE + 22),
         "Successfully created client: c_handoff_after",
         std::chrono::seconds(30)));
@@ -1452,7 +1454,7 @@ TEST_F(RedisChaosTest, DemotedPrimaryCatchesUpFromOpLogWithoutSnapshot) {
         std::chrono::seconds(60)));
     ASSERT_TRUE(wait_for_replica_op_log_(after_key, std::chrono::seconds(10)));
 
-    ASSERT_TRUE(masters_[leader_index]->Resume());
+    ASSERT_TRUE(masters_[leader_index]->resume());
     ASSERT_TRUE(wait_for_master_log_since_(
         leader_index, "Captured P2P primary demotion handoff",
         demoted_log_offset, std::chrono::seconds(30)));
@@ -1481,23 +1483,23 @@ TEST_F(RedisChaosTest, ClientRedisDiscoverySurvivesLeaderFailover) {
     wait_for_leader_service_ready_();
 
     ClientCtlProcess client(/*index=*/0, FLAGS_out_dir);
-    ASSERT_TRUE(client.Start());
-    ASSERT_TRUE(client.SendAndWait(
+    ASSERT_TRUE(client.start());
+    ASSERT_TRUE(client.send_and_wait(
         "create c0 " + std::to_string(CLIENT_PORT_BASE),
         "Successfully created client: c0", std::chrono::seconds(30)));
 
     const std::string key = "redis_oplog_before_failover";
     const std::string value = "value_before_failover";
-    ASSERT_TRUE(client.SendAndWait("put c0 " + key + " " + value,
-                                   "Successfully put value for key: " + key,
-                                   std::chrono::seconds(10)));
+    ASSERT_TRUE(client.send_and_wait("put c0 " + key + " " + value,
+                                     "Successfully put value for key: " + key,
+                                     std::chrono::seconds(10)));
     ASSERT_TRUE(
-        client.SendAndWait("expect_get c0 " + key + " " + value,
-                           "Successfully expected value for key: " + key,
-                           std::chrono::seconds(10)));
+        client.send_and_wait("expect_get c0 " + key + " " + value,
+                             "Successfully expected value for key: " + key,
+                             std::chrono::seconds(10)));
     ASSERT_TRUE(wait_for_replica_op_log_(key, std::chrono::seconds(10)));
 
-    ASSERT_TRUE(masters_[leader_index]->Kill());
+    ASSERT_TRUE(masters_[leader_index]->kill());
 
     int new_leader_index = -1;
     ViewVersionId new_version = 0;
@@ -1506,19 +1508,19 @@ TEST_F(RedisChaosTest, ClientRedisDiscoverySurvivesLeaderFailover) {
     wait_for_leader_service_ready_();
 
     ASSERT_TRUE(
-        client.SendAndWait("expect_get c0 " + key + " " + value,
-                           "Successfully expected value for key: " + key,
-                           std::chrono::seconds(60)));
+        client.send_and_wait("expect_get c0 " + key + " " + value,
+                             "Successfully expected value for key: " + key,
+                             std::chrono::seconds(60)));
     const std::string after_key = "redis_failover_after";
     const std::string after_value = "value2";
     ASSERT_TRUE(wait_for_client_ctl_command_(
         client, "put c0 " + after_key + " " + after_value,
         "Successfully put value for key: " + after_key,
         std::chrono::seconds(60)));
-    ASSERT_TRUE(
-        client.SendAndWait("expect_get c0 " + after_key + " " + after_value,
-                           "Successfully expected value for key: " + after_key,
-                           std::chrono::seconds(30)));
+    ASSERT_TRUE(client.send_and_wait(
+        "expect_get c0 " + after_key + " " + after_value,
+        "Successfully expected value for key: " + after_key,
+        std::chrono::seconds(30)));
 }
 
 }  // namespace testing

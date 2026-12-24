@@ -15,9 +15,9 @@ AsyncMemcpyExecutor::AsyncMemcpyExecutor(size_t worker_num) {
     }
 }
 
-AsyncMemcpyExecutor::~AsyncMemcpyExecutor() { Shutdown(); }
+AsyncMemcpyExecutor::~AsyncMemcpyExecutor() { shutdown(); }
 
-void AsyncMemcpyExecutor::Shutdown() {
+void AsyncMemcpyExecutor::shutdown() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (shutting_down_) {

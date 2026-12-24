@@ -21,22 +21,22 @@ namespace mooncake {
 // allocate -> get_shm hits within the segment; get_shms contains it;
 // after free, get_shm no longer finds it.
 TEST(ShmHelperTest, AllocateFindFree) {
-    auto* h = ShmHelper::GetInstance();
+    auto* h = ShmHelper::get_instance();
     ASSERT_NE(h, nullptr);
 
     const size_t TEST_SIZE = 1 << 20;  // 1 MiB
-    void* p = h->Allocate(TEST_SIZE);
+    void* p = h->allocate(TEST_SIZE);
     ASSERT_NE(p, nullptr);
 
     // An address inside the segment resolves to it.
-    auto seg = h->GetShm(static_cast<uint8_t*>(p) + 16);
+    auto seg = h->get_shm(static_cast<uint8_t*>(p) + 16);
     ASSERT_NE(seg, nullptr);
     EXPECT_EQ(seg->base_addr, p);
     EXPECT_GE(seg->size, TEST_SIZE);
 
     // The segment list contains the freshly allocated segment.
     bool found = false;
-    for (const auto& s : h->GetShms()) {
+    for (const auto& s : h->get_shms()) {
         if (s->base_addr == p) {
             found = true;
             break;
@@ -44,9 +44,9 @@ TEST(ShmHelperTest, AllocateFindFree) {
     }
     EXPECT_TRUE(found);
 
-    EXPECT_EQ(h->Free(p), 0);
-    EXPECT_EQ(h->GetShm(p), nullptr);
-    EXPECT_EQ(h->Free(p), -1);  // freeing an unknown address fails
+    EXPECT_EQ(h->free(p), 0);
+    EXPECT_EQ(h->get_shm(p), nullptr);
+    EXPECT_EQ(h->free(p), -1);  // freeing an unknown address fails
 }
 
 TEST(ShmHelperTest, ParallelPrefaultLargeSegment) {
@@ -67,7 +67,7 @@ TEST(ShmHelperTest, ParallelPrefaultLargeSegment) {
         }
     } guard(THREADS_ENV);
 
-    auto* h = ShmHelper::GetInstance();
+    auto* h = ShmHelper::get_instance();
     ASSERT_NE(h, nullptr);
     const long raw_page_size = sysconf(_SC_PAGESIZE);
     ASSERT_GT(raw_page_size, 0);
@@ -84,7 +84,7 @@ TEST(ShmHelperTest, ParallelPrefaultLargeSegment) {
         {"abc", 0},   {"-4", 0},
         {"8x", 0},    {"99999999999999999999", 0},
     };
-    auto release = [h](void* address) { EXPECT_EQ(h->Free(address), 0); };
+    auto release = [h](void* address) { EXPECT_EQ(h->free(address), 0); };
     for (const auto& [value, expected_threads] : cases) {
         SCOPED_TRACE(value ? value : "unset");
         ASSERT_EQ(value ? setenv(THREADS_ENV, value, 1) : unsetenv(THREADS_ENV),
@@ -95,14 +95,14 @@ TEST(ShmHelperTest, ParallelPrefaultLargeSegment) {
         testing::internal::CaptureStderr();
         FLAGS_minloglevel = google::GLOG_INFO;
         FLAGS_logtostderr = true;
-        EXPECT_NO_THROW(allocation.reset(h->Allocate(TEST_SIZE)));
+        EXPECT_NO_THROW(allocation.reset(h->allocate(TEST_SIZE)));
         FLAGS_logtostderr = log_to_stderr;
         FLAGS_minloglevel = min_log_level;
         const auto logs = testing::internal::GetCapturedStderr();
 
         void* p = allocation.get();
         ASSERT_NE(p, nullptr) << logs;
-        auto seg = h->GetShm(p);
+        auto seg = h->get_shm(p);
         ASSERT_NE(seg, nullptr);
         EXPECT_EQ(seg->base_addr, p);
         EXPECT_EQ(seg->size, TEST_SIZE);

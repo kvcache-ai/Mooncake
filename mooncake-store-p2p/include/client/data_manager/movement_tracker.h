@@ -24,7 +24,7 @@
 // substitute for validating the token against the index.
 //
 // Every acquire must be settled. A lease that is never released blocks that
-// key's dedup slot for the process lifetime. MovementLease::Settle therefore
+// key's dedup slot for the process lifetime. MovementLease::settle therefore
 // runs on success, failure, stale tokens, deadlines, cancellation and shutdown.
 // The RAII lease ensures that every exit path settles.
 //
@@ -136,10 +136,10 @@ class MovementLease {
     ~MovementLease();
 
     /** Release now, recording whether the movement actually happened. */
-    void Settle(bool moved);
+    void settle(bool moved);
 
     explicit operator bool() const { return tracker_ != nullptr; }
-    const MovementDedupKey& Key() const { return key_; }
+    const MovementDedupKey& key() const { return key_; }
 
    private:
     friend class MovementTracker;
@@ -215,16 +215,16 @@ class MovementTracker {
      * Called by a consumer before it produces a command, never by the
      * executor: the point is to stop the command from being created twice.
      */
-    tl::expected<MovementLease, MovementRejection> TryAcquire(
+    tl::expected<MovementLease, MovementRejection> try_acquire(
         std::string_view key, const MovementDedupKey& dedup,
         MovementDirection direction);
 
     /** A block became visible on a tier; starts its residency clock. */
-    void OnCommitted(std::string_view key, const UUID& tiler_id,
-                     RegistrationId registration_id = {});
+    void on_committed(std::string_view key, const UUID& tiler_id,
+                      RegistrationId registration_id = {});
 
     /** Forget everything about a key. Called when its last replica goes. */
-    void OnDeleted(std::string_view key, RegistrationId registration_id = {});
+    void on_deleted(std::string_view key, RegistrationId registration_id = {});
 
     /**
      * @brief Reject further acquisitions; outstanding leases still settle.
@@ -233,9 +233,9 @@ class MovementTracker {
      * shard lock, so an acquire that already read the flag cannot slip a
      * lease past a shutdown that has been reported as complete.
      */
-    void Stop();
+    void stop();
 
-    MovementTrackerStats Stats() const;
+    MovementTrackerStats stats() const;
 
    private:
     friend class MovementLease;
@@ -279,7 +279,7 @@ class MovementTracker {
     Shard& shard_for_(std::string_view key);
     const Shard& shard_for_(std::string_view key) const;
 
-    /** Called by ~MovementLease / MovementLease::Settle. */
+    /** Called by ~MovementLease / MovementLease::settle. */
     void release_(const MovementDedupKey& dedup, MovementDirection direction,
                   std::string_view key, uint64_t lease_id, bool moved);
 

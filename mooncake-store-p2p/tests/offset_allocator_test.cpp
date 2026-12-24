@@ -91,16 +91,16 @@ class AllocationHandleWrapper {
     ~AllocationHandleWrapper();
 
     // Check if the allocation handle is valid
-    bool IsValid() const { return handle_.IsValid(); }
+    bool is_valid() const { return handle_.is_valid(); }
 
     // Get address
-    uint64_t Address() const { return handle_.Address(); }
+    uint64_t address() const { return handle_.address(); }
 
     // Get size
     uint64_t size() const { return handle_.size(); }
 
     // Get the underlying handle
-    OffsetAllocationHandle& GetHandle() { return handle_; }
+    OffsetAllocationHandle& get_handle() { return handle_; }
 
    private:
     std::shared_ptr<AllocatorWrapper> allocator_wrapper_;
@@ -111,7 +111,7 @@ class AllocationHandleWrapper {
 // allocation is legal.
 class AllocatorWrapper : public std::enable_shared_from_this<AllocatorWrapper> {
    public:
-    static std::shared_ptr<AllocatorWrapper> Create(uint64_t base, size_t size,
+    static std::shared_ptr<AllocatorWrapper> create(uint64_t base, size_t size,
                                                     uint32 max_capacity) {
         std::random_device rd;
         std::mt19937 gen(rd());
@@ -122,7 +122,7 @@ class AllocatorWrapper : public std::enable_shared_from_this<AllocatorWrapper> {
             new AllocatorWrapper(base, size, init_capacity, max_capacity));
     }
 
-    static std::shared_ptr<AllocatorWrapper> Create(uint64_t base, size_t size,
+    static std::shared_ptr<AllocatorWrapper> create(uint64_t base, size_t size,
                                                     uint32 init_capacity,
                                                     uint32 max_capacity) {
         return std::shared_ptr<AllocatorWrapper>(
@@ -136,12 +136,12 @@ class AllocatorWrapper : public std::enable_shared_from_this<AllocatorWrapper> {
     ~AllocatorWrapper() = default;
 
     // Allocate memory and return a wrapped handle
-    std::optional<AllocationHandleWrapper> Allocate(size_t size) {
+    std::optional<AllocationHandleWrapper> allocate(size_t size) {
         if (!allocator_) {
             return std::nullopt;
         }
 
-        auto handle = allocator_->Allocate(size);
+        auto handle = allocator_->allocate(size);
         if (!handle.has_value()) {
             return std::nullopt;
         }
@@ -149,38 +149,40 @@ class AllocatorWrapper : public std::enable_shared_from_this<AllocatorWrapper> {
         // Validate the allocation
         EXPECT_EQ(handle->size(), size)
             << "Allocation size mismatch: " << handle->size() << " != " << size;
-        verify_allocation_(handle->Address(),
-                           handle->Address() + handle->size());
+        verify_allocation_(handle->address(),
+                           handle->address() + handle->size());
 
         // Record the allocation
-        allocated_regions_[handle->Address()] = {
-            handle->Address(), handle->Address() + handle->size()};
+        allocated_regions_[handle->address()] = {
+            handle->address(), handle->address() + handle->size()};
 
         return AllocationHandleWrapper(shared_from_this(), std::move(*handle));
     }
 
     // Substitute the allocator with a new one.
-    void SubstituteAllocator(std::shared_ptr<OffsetAllocator> allocator) {
+    void substitute_allocator(std::shared_ptr<OffsetAllocator> allocator) {
         allocator_ = std::move(allocator);
     }
 
-    std::shared_ptr<OffsetAllocator> GetAllocator() const { return allocator_; }
+    std::shared_ptr<OffsetAllocator> get_allocator() const {
+        return allocator_;
+    }
 
     // Get storage report
-    OffsetAllocStorageReport StorageReport() const {
-        return allocator_->StorageReport();
+    OffsetAllocStorageReport storage_report() const {
+        return allocator_->storage_report();
     }
 
     // Get metrics
-    OffsetAllocatorMetrics GetMetrics() const {
-        return allocator_->GetMetrics();
+    OffsetAllocatorMetrics get_metrics() const {
+        return allocator_->get_metrics();
     }
 
    private:
     // Constructor
     AllocatorWrapper(uint64_t base, size_t size, uint32 max_allocs = 128 * 1024)
         : allocator_(
-              OffsetAllocator::Create(base, size, max_allocs / 2, max_allocs)),
+              OffsetAllocator::create(base, size, max_allocs / 2, max_allocs)),
           base_(base),
           buffer_size_(size) {
         // The allocator is created with the specified base and size
@@ -191,7 +193,7 @@ class AllocatorWrapper : public std::enable_shared_from_this<AllocatorWrapper> {
     AllocatorWrapper(uint64_t base, size_t size, uint32 init_capacity,
                      uint32 max_capacity)
         : allocator_(
-              OffsetAllocator::Create(base, size, init_capacity, max_capacity)),
+              OffsetAllocator::create(base, size, init_capacity, max_capacity)),
           base_(base),
           buffer_size_(size) {
         // The allocator is created with the specified base and size
@@ -260,8 +262,8 @@ class AllocatorWrapper : public std::enable_shared_from_this<AllocatorWrapper> {
 // Implementation of AllocationHandleWrapper methods that need AllocatorWrapper
 // to be fully defined
 AllocationHandleWrapper::~AllocationHandleWrapper() {
-    if (allocator_wrapper_ && handle_.IsValid()) {
-        allocator_wrapper_->on_handle_deallocated_(handle_.Address(),
+    if (allocator_wrapper_ && handle_.is_valid()) {
+        allocator_wrapper_->on_handle_deallocated_(handle_.address(),
                                                    handle_.size());
     }
 }
@@ -270,8 +272,8 @@ AllocationHandleWrapper& AllocationHandleWrapper::operator=(
     AllocationHandleWrapper&& other) noexcept {
     if (this != &other) {
         // Notify allocator wrapper about deallocation
-        if (allocator_wrapper_ && handle_.IsValid()) {
-            allocator_wrapper_->on_handle_deallocated_(handle_.Address(),
+        if (allocator_wrapper_ && handle_.is_valid()) {
+            allocator_wrapper_->on_handle_deallocated_(handle_.address(),
                                                        handle_.size());
         }
 
@@ -316,12 +318,12 @@ class OffsetAllocatorTest : public ::testing::Test {
             return false;
         }
 
-        auto allocation = allocator->allocator_->Allocate(
+        auto allocation = allocator->allocator_->allocate(
             static_cast<uint32>(normalized_size));
-        if (allocation.IsNoSpace()) {
+        if (allocation.is_no_space()) {
             return false;
         }
-        allocator->allocator_->Free(allocation);
+        allocator->allocator_->free(allocation);
         allocator->refresh_largest_free_region_();
         return true;
     }
@@ -342,7 +344,7 @@ class OffsetAllocatorTest : public ::testing::Test {
     void substitute_with_new_allocator_(
         AllocationHandleWrapper& handle,
         std::shared_ptr<OffsetAllocator> new_allocator) {
-        handle.GetHandle().allocator_ = new_allocator;
+        handle.get_handle().allocator_ = new_allocator;
     }
 
     void assert_allocator_eq_(const std::shared_ptr<OffsetAllocator>& a,
@@ -356,14 +358,14 @@ class OffsetAllocatorTest : public ::testing::Test {
         ASSERT_EQ(a->allocated_size_, b->allocated_size_);
         ASSERT_EQ(a->allocated_num_, b->allocated_num_);
         const uint64_t actual_largest_a =
-            a->allocator_->StorageReport().largest_free_region
+            a->allocator_->storage_report().largest_free_region
             << a->multiplier_bits_;
         const uint64_t actual_largest_b =
-            b->allocator_->StorageReport().largest_free_region
+            b->allocator_->storage_report().largest_free_region
             << b->multiplier_bits_;
         ASSERT_EQ(actual_largest_a, actual_largest_b);
-        ASSERT_GE(a->GetLargestFreeRegion(), actual_largest_a);
-        ASSERT_GE(b->GetLargestFreeRegion(), actual_largest_b);
+        ASSERT_GE(a->get_largest_free_region(), actual_largest_a);
+        ASSERT_GE(b->get_largest_free_region(), actual_largest_b);
 
         // Compare BinAllocator member variables
         ASSERT_EQ(a->allocator_->size_, b->allocator_->size_);
@@ -535,38 +537,38 @@ class OffsetAllocatorTest : public ::testing::Test {
 TEST_F(OffsetAllocatorTest, BasicAllocation) {
     constexpr uint32 ALLOCATOR_SIZE = 1024 * 1024 * 1024;  // 1GB
     constexpr uint32 MAX_ALLOCS = 1000;
-    auto allocator = AllocatorWrapper::Create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
+    auto allocator = AllocatorWrapper::create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
 
     // Allocate handle
-    auto handle = allocator->Allocate(ALLOCATOR_SIZE);
+    auto handle = allocator->allocate(ALLOCATOR_SIZE);
     ASSERT_TRUE(handle.has_value());
-    EXPECT_TRUE(handle->IsValid());
-    EXPECT_NE(handle->Address(), OffsetAllocation::NO_SPACE);
+    EXPECT_TRUE(handle->is_valid());
+    EXPECT_NE(handle->address(), OffsetAllocation::NO_SPACE);
     EXPECT_EQ(handle->size(), ALLOCATOR_SIZE);
 
     // Try allocate new handle
-    auto handle2 = allocator->Allocate(ALLOCATOR_SIZE);
+    auto handle2 = allocator->allocate(ALLOCATOR_SIZE);
     ASSERT_FALSE(handle2.has_value());
 
     // Release handle
     handle.reset();
 
     // Try allocate again
-    handle2 = allocator->Allocate(ALLOCATOR_SIZE);
+    handle2 = allocator->allocate(ALLOCATOR_SIZE);
     ASSERT_TRUE(handle2.has_value());
-    EXPECT_TRUE(handle2->IsValid());
-    EXPECT_NE(handle2->Address(), OffsetAllocation::NO_SPACE);
+    EXPECT_TRUE(handle2->is_valid());
+    EXPECT_NE(handle2->address(), OffsetAllocation::NO_SPACE);
 }
 
 // Test allocation failure when out of space
 TEST_F(OffsetAllocatorTest, AllocationFailure) {
     constexpr uint32 ALLOCATOR_SIZE = 1024 * 1024 * 1024;  // 1GB
     constexpr uint32 MAX_ALLOCS = 1000;
-    auto allocator = AllocatorWrapper::Create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
+    auto allocator = AllocatorWrapper::create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
 
     // Try to allocate more than available space
     auto handle =
-        allocator->Allocate(2 * ALLOCATOR_SIZE);  // 2GB > 1GB available
+        allocator->allocate(2 * ALLOCATOR_SIZE);  // 2GB > 1GB available
     EXPECT_FALSE(handle.has_value());
 }
 
@@ -576,16 +578,16 @@ TEST_F(OffsetAllocatorTest, FreeReturnsMergedRegionSize) {
     constexpr uint32 BLOCK_SIZE = 128;
     BinAllocator allocator(ALLOCATOR_SIZE, MAX_ALLOCS, MAX_ALLOCS);
 
-    const auto first = allocator.Allocate(BLOCK_SIZE);
-    const auto second = allocator.Allocate(BLOCK_SIZE);
-    const auto third = allocator.Allocate(BLOCK_SIZE);
-    ASSERT_FALSE(first.IsNoSpace());
-    ASSERT_FALSE(second.IsNoSpace());
-    ASSERT_FALSE(third.IsNoSpace());
+    const auto first = allocator.allocate(BLOCK_SIZE);
+    const auto second = allocator.allocate(BLOCK_SIZE);
+    const auto third = allocator.allocate(BLOCK_SIZE);
+    ASSERT_FALSE(first.is_no_space());
+    ASSERT_FALSE(second.is_no_space());
+    ASSERT_FALSE(third.is_no_space());
 
-    EXPECT_EQ(allocator.Free(first), BLOCK_SIZE);
-    EXPECT_EQ(allocator.Free(third), ALLOCATOR_SIZE - 2 * BLOCK_SIZE);
-    EXPECT_EQ(allocator.Free(second), ALLOCATOR_SIZE);
+    EXPECT_EQ(allocator.free(first), BLOCK_SIZE);
+    EXPECT_EQ(allocator.free(third), ALLOCATOR_SIZE - 2 * BLOCK_SIZE);
+    EXPECT_EQ(allocator.free(second), ALLOCATOR_SIZE);
 }
 
 TEST_F(OffsetAllocatorTest, FreeReturnsZeroWhenMetadataCapacityIsExhausted) {
@@ -594,13 +596,13 @@ TEST_F(OffsetAllocatorTest, FreeReturnsZeroWhenMetadataCapacityIsExhausted) {
     constexpr uint32 BLOCK_SIZE = 128;
     BinAllocator allocator(ALLOCATOR_SIZE, MAX_ALLOCS, MAX_ALLOCS);
 
-    const auto first = allocator.Allocate(BLOCK_SIZE);
-    const auto second = allocator.Allocate(BLOCK_SIZE);
-    ASSERT_FALSE(first.IsNoSpace());
-    ASSERT_FALSE(second.IsNoSpace());
+    const auto first = allocator.allocate(BLOCK_SIZE);
+    const auto second = allocator.allocate(BLOCK_SIZE);
+    ASSERT_FALSE(first.is_no_space());
+    ASSERT_FALSE(second.is_no_space());
 
-    EXPECT_EQ(allocator.Free(first), 0);
-    EXPECT_EQ(allocator.StorageReport().largest_free_region, 0);
+    EXPECT_EQ(allocator.free(first), 0);
+    EXPECT_EQ(allocator.storage_report().largest_free_region, 0);
 }
 
 TEST_F(OffsetAllocatorTest,
@@ -608,51 +610,51 @@ TEST_F(OffsetAllocatorTest,
     constexpr uint32 ALLOCATOR_SIZE = 1024 * 1024;
     constexpr uint32 MAX_ALLOCS = 1000;
     auto allocator =
-        OffsetAllocator::Create(0, ALLOCATOR_SIZE, MAX_ALLOCS, MAX_ALLOCS);
+        OffsetAllocator::create(0, ALLOCATOR_SIZE, MAX_ALLOCS, MAX_ALLOCS);
 
-    const uint64_t initial_largest = allocator->GetLargestFreeRegion();
-    EXPECT_EQ(initial_largest, allocator->StorageReport().largest_free_region);
+    const uint64_t initial_largest = allocator->get_largest_free_region();
+    EXPECT_EQ(initial_largest, allocator->storage_report().largest_free_region);
 
-    auto handle = allocator->Allocate(ALLOCATOR_SIZE / 2);
+    auto handle = allocator->allocate(ALLOCATOR_SIZE / 2);
     ASSERT_TRUE(handle.has_value());
     const uint64_t actual_largest =
-        allocator->StorageReport().largest_free_region;
+        allocator->storage_report().largest_free_region;
     ASSERT_LT(actual_largest, initial_largest);
 
     // A successful allocation can leave the hint conservatively high so the
     // success path does not need to publish a new atomic value.
-    EXPECT_EQ(allocator->GetLargestFreeRegion(), initial_largest);
+    EXPECT_EQ(allocator->get_largest_free_region(), initial_largest);
 
     // The first request that passes the hint but fails in the allocator
     // tightens it for subsequent requests.
-    EXPECT_FALSE(allocator->Allocate(actual_largest + 1).has_value());
-    EXPECT_EQ(allocator->GetLargestFreeRegion(), actual_largest);
+    EXPECT_FALSE(allocator->allocate(actual_largest + 1).has_value());
+    EXPECT_EQ(allocator->get_largest_free_region(), actual_largest);
 
     handle.reset();
-    EXPECT_EQ(allocator->GetLargestFreeRegion(),
-              allocator->StorageReport().largest_free_region);
-    EXPECT_EQ(allocator->GetLargestFreeRegion(), ALLOCATOR_SIZE);
+    EXPECT_EQ(allocator->get_largest_free_region(),
+              allocator->storage_report().largest_free_region);
+    EXPECT_EQ(allocator->get_largest_free_region(), ALLOCATOR_SIZE);
 }
 
 TEST_F(OffsetAllocatorTest, HintMaintenanceActivatesOnlyAfterFailure) {
     constexpr uint32 ALLOCATOR_SIZE = 1024 * 1024;
     constexpr uint32 MAX_ALLOCS = 1000;
     auto allocator =
-        OffsetAllocator::Create(0, ALLOCATOR_SIZE, MAX_ALLOCS, MAX_ALLOCS);
+        OffsetAllocator::create(0, ALLOCATOR_SIZE, MAX_ALLOCS, MAX_ALLOCS);
 
     EXPECT_FALSE(is_largest_free_region_hint_tightened_(allocator));
-    auto handle = allocator->Allocate(ALLOCATOR_SIZE / 2);
+    auto handle = allocator->allocate(ALLOCATOR_SIZE / 2);
     ASSERT_TRUE(handle.has_value());
     EXPECT_FALSE(is_largest_free_region_hint_tightened_(allocator));
 
     const uint64_t actual_largest =
-        allocator->StorageReport().largest_free_region;
-    ASSERT_FALSE(allocator->Allocate(actual_largest + 1).has_value());
+        allocator->storage_report().largest_free_region;
+    ASSERT_FALSE(allocator->allocate(actual_largest + 1).has_value());
     EXPECT_TRUE(is_largest_free_region_hint_tightened_(allocator));
 
     handle.reset();
     EXPECT_FALSE(is_largest_free_region_hint_tightened_(allocator));
-    EXPECT_EQ(allocator->GetLargestFreeRegion(), ALLOCATOR_SIZE);
+    EXPECT_EQ(allocator->get_largest_free_region(), ALLOCATOR_SIZE);
 }
 
 TEST_F(OffsetAllocatorTest,
@@ -661,42 +663,42 @@ TEST_F(OffsetAllocatorTest,
     const uint64_t allocator_size = 2 * internal_capacity + 1;
     constexpr uint32 MAX_ALLOCS = 1000;
     auto allocator =
-        OffsetAllocator::Create(0, allocator_size, MAX_ALLOCS, MAX_ALLOCS);
+        OffsetAllocator::create(0, allocator_size, MAX_ALLOCS, MAX_ALLOCS);
 
-    const uint64_t maximum_free_region = allocator->GetLargestFreeRegion();
+    const uint64_t maximum_free_region = allocator->get_largest_free_region();
     ASSERT_LT(maximum_free_region, allocator_size);
-    auto handle = allocator->Allocate(maximum_free_region / 2);
+    auto handle = allocator->allocate(maximum_free_region / 2);
     ASSERT_TRUE(handle.has_value());
 
     const uint64_t actual_largest =
-        allocator->StorageReport().largest_free_region;
-    ASSERT_FALSE(allocator->Allocate(actual_largest + 1).has_value());
+        allocator->storage_report().largest_free_region;
+    ASSERT_FALSE(allocator->allocate(actual_largest + 1).has_value());
     ASSERT_TRUE(is_largest_free_region_hint_tightened_(allocator));
 
     handle.reset();
     EXPECT_FALSE(is_largest_free_region_hint_tightened_(allocator));
-    EXPECT_EQ(allocator->GetLargestFreeRegion(), maximum_free_region);
+    EXPECT_EQ(allocator->get_largest_free_region(), maximum_free_region);
 }
 
 TEST_F(OffsetAllocatorTest, ImpossibleAllocationDoesNotAcquireMutex) {
     constexpr uint32 ALLOCATOR_SIZE = 1024 * 1024;
     constexpr uint32 MAX_ALLOCS = 1000;
     auto allocator =
-        OffsetAllocator::Create(0, ALLOCATOR_SIZE, MAX_ALLOCS, MAX_ALLOCS);
-    auto full_handle = allocator->Allocate(ALLOCATOR_SIZE);
+        OffsetAllocator::create(0, ALLOCATOR_SIZE, MAX_ALLOCS, MAX_ALLOCS);
+    auto full_handle = allocator->allocate(ALLOCATOR_SIZE);
     ASSERT_TRUE(full_handle.has_value());
 
     // The first failed request observes the exact allocator state and tightens
     // the conservative hint.
-    ASSERT_FALSE(allocator->Allocate(1).has_value());
-    ASSERT_EQ(allocator->GetLargestFreeRegion(), 0);
+    ASSERT_FALSE(allocator->allocate(1).has_value());
+    ASSERT_EQ(allocator->get_largest_free_region(), 0);
 
     lock_allocator_(allocator);
     std::promise<void> started;
     auto started_future = started.get_future();
     auto result = std::async(std::launch::async, [&] {
         started.set_value();
-        return allocator->Allocate(1);
+        return allocator->allocate(1);
     });
     started_future.wait();
     const auto status = result.wait_for(std::chrono::seconds(1));
@@ -712,13 +714,13 @@ TEST_F(OffsetAllocatorTest, FastFailMatchesAllocatorAcrossBinBoundaries) {
         const uint64_t capacity = static_cast<uint64_t>(bin_sizes[i + 1]) - 1;
         const uint64_t request_size = static_cast<uint64_t>(bin_sizes[i]) + 1;
         auto allocator =
-            OffsetAllocator::Create(0, capacity, MAX_ALLOCS, MAX_ALLOCS);
+            OffsetAllocator::create(0, capacity, MAX_ALLOCS, MAX_ALLOCS);
 
-        ASSERT_EQ(allocator->GetLargestFreeRegion(), bin_sizes[i])
+        ASSERT_EQ(allocator->get_largest_free_region(), bin_sizes[i])
             << "bin index=" << i;
         ASSERT_FALSE(can_allocate_without_fast_fail_(allocator, request_size))
             << "bin index=" << i;
-        EXPECT_FALSE(allocator->Allocate(request_size).has_value())
+        EXPECT_FALSE(allocator->allocate(request_size).has_value())
             << "bin index=" << i;
     }
 }
@@ -733,133 +735,133 @@ TEST_F(OffsetAllocatorTest, FastFailMatchesAllocatorWithMultipliers) {
          ++multiplier_bits) {
         const uint64_t capacity = INTERNAL_CAPACITY << multiplier_bits;
         auto allocator =
-            OffsetAllocator::Create(0, capacity, MAX_ALLOCS, MAX_ALLOCS);
+            OffsetAllocator::create(0, capacity, MAX_ALLOCS, MAX_ALLOCS);
         const uint64_t largest_free_region =
             static_cast<uint64_t>(bin_sizes[PREVIOUS_BIN_INDEX])
             << multiplier_bits;
         const uint64_t request_size = largest_free_region + 1;
 
         ASSERT_EQ(get_multiplier_bits_(allocator), multiplier_bits);
-        ASSERT_EQ(allocator->GetLargestFreeRegion(), largest_free_region);
+        ASSERT_EQ(allocator->get_largest_free_region(), largest_free_region);
         ASSERT_FALSE(can_allocate_without_fast_fail_(allocator, request_size));
-        EXPECT_FALSE(allocator->Allocate(request_size).has_value());
+        EXPECT_FALSE(allocator->allocate(request_size).has_value());
     }
 }
 
 TEST_F(OffsetAllocatorTest, HandleDoesNotKeepAllocatorAlive) {
-    auto allocator = OffsetAllocator::Create(0, 128, 4, 4);
-    auto handle = allocator->Allocate(64);
+    auto allocator = OffsetAllocator::create(0, 128, 4, 4);
+    auto handle = allocator->allocate(64);
     ASSERT_TRUE(handle.has_value());
-    ASSERT_TRUE(handle->IsValid());
+    ASSERT_TRUE(handle->is_valid());
 
     std::weak_ptr<OffsetAllocator> owner = allocator;
     allocator.reset();
     EXPECT_TRUE(owner.expired());
-    EXPECT_FALSE(handle->IsValid());
+    EXPECT_FALSE(handle->is_valid());
     handle.reset();
 }
 
 TEST_F(OffsetAllocatorTest, MoveAssignmentReturnsEachAllocationOnce) {
-    auto first = OffsetAllocator::Create(0, 128, 4, 4);
-    auto second = OffsetAllocator::Create(4096, 128, 4, 4);
-    auto dst = first->Allocate(17);
-    auto src = second->Allocate(31);
+    auto first = OffsetAllocator::create(0, 128, 4, 4);
+    auto second = OffsetAllocator::create(4096, 128, 4, 4);
+    auto dst = first->allocate(17);
+    auto src = second->allocate(31);
     ASSERT_TRUE(dst.has_value());
     ASSERT_TRUE(src.has_value());
-    ASSERT_FALSE(first->Allocate(128).has_value());
+    ASSERT_FALSE(first->allocate(128).has_value());
 
     *dst = std::move(*src);
-    EXPECT_FALSE(src->IsValid());
+    EXPECT_FALSE(src->is_valid());
     src.reset();
-    EXPECT_EQ(first->GetMetrics().allocated_size, 0);
-    EXPECT_EQ(first->GetMetrics().allocated_num, 0);
-    EXPECT_TRUE(first->Allocate(128).has_value());
-    EXPECT_EQ(dst->Address(), 4096);
+    EXPECT_EQ(first->get_metrics().allocated_size, 0);
+    EXPECT_EQ(first->get_metrics().allocated_num, 0);
+    EXPECT_TRUE(first->allocate(128).has_value());
+    EXPECT_EQ(dst->address(), 4096);
     EXPECT_EQ(dst->size(), 31);
-    EXPECT_EQ(second->GetMetrics().allocated_size, 31);
-    EXPECT_EQ(second->GetMetrics().allocated_num, 1);
+    EXPECT_EQ(second->get_metrics().allocated_size, 31);
+    EXPECT_EQ(second->get_metrics().allocated_num, 1);
 
     dst.reset();
-    EXPECT_EQ(second->GetMetrics().allocated_size, 0);
-    EXPECT_EQ(second->GetMetrics().allocated_num, 0);
-    EXPECT_TRUE(second->Allocate(128).has_value());
+    EXPECT_EQ(second->get_metrics().allocated_size, 0);
+    EXPECT_EQ(second->get_metrics().allocated_num, 0);
+    EXPECT_TRUE(second->allocate(128).has_value());
 }
 
 TEST_F(OffsetAllocatorTest, FragmentedFailurePreservesBalanceAndAllowsReuse) {
-    auto allocator = OffsetAllocator::Create(0, 192, 4, 4);
-    auto left = allocator->Allocate(64);
-    auto middle = allocator->Allocate(64);
+    auto allocator = OffsetAllocator::create(0, 192, 4, 4);
+    auto left = allocator->allocate(64);
+    auto middle = allocator->allocate(64);
     ASSERT_TRUE(left.has_value());
     ASSERT_TRUE(middle.has_value());
     left.reset();
 
-    const auto before = allocator->GetMetrics();
+    const auto before = allocator->get_metrics();
     ASSERT_EQ(before.total_free_space, 128);
     ASSERT_EQ(before.largest_free_region, 64);
-    EXPECT_FALSE(allocator->Allocate(128).has_value());
-    EXPECT_EQ(allocator->GetLargestFreeRegion(), 64);
-    EXPECT_FALSE(allocator->Allocate(65).has_value());
-    const auto after = allocator->GetMetrics();
+    EXPECT_FALSE(allocator->allocate(128).has_value());
+    EXPECT_EQ(allocator->get_largest_free_region(), 64);
+    EXPECT_FALSE(allocator->allocate(65).has_value());
+    const auto after = allocator->get_metrics();
     EXPECT_EQ(after.allocated_size, before.allocated_size);
     EXPECT_EQ(after.allocated_num, before.allocated_num);
     EXPECT_EQ(after.total_free_space, before.total_free_space);
     EXPECT_EQ(after.largest_free_region, before.largest_free_region);
 
-    auto exact = allocator->Allocate(64);
+    auto exact = allocator->allocate(64);
     ASSERT_TRUE(exact.has_value());
     exact.reset();
     middle.reset();
-    EXPECT_EQ(allocator->StorageReport().largest_free_region, 192);
-    EXPECT_TRUE(allocator->Allocate(192).has_value());
+    EXPECT_EQ(allocator->storage_report().largest_free_region, 192);
+    EXPECT_TRUE(allocator->allocate(192).has_value());
 }
 
 TEST_F(OffsetAllocatorTest, ReleasingMetadataExposesLargerFreeTail) {
-    auto allocator = OffsetAllocator::Create(0, 1024, 1, 4);
-    auto first = allocator->Allocate(64);
-    auto second = allocator->Allocate(64);
-    auto third = allocator->Allocate(64);
+    auto allocator = OffsetAllocator::create(0, 1024, 1, 4);
+    auto first = allocator->allocate(64);
+    auto second = allocator->allocate(64);
+    auto third = allocator->allocate(64);
     ASSERT_TRUE(first.has_value());
     ASSERT_TRUE(second.has_value());
     ASSERT_TRUE(third.has_value());
-    ASSERT_FALSE(allocator->Allocate(1).has_value());
+    ASSERT_FALSE(allocator->allocate(1).has_value());
 
     // The isolated first block still occupies a metadata slot.
     first.reset();
-    EXPECT_EQ(allocator->GetLargestFreeRegion(), 0);
-    EXPECT_EQ(allocator->GetMetrics().allocated_size, 128);
-    EXPECT_EQ(allocator->GetMetrics().allocated_num, 2);
+    EXPECT_EQ(allocator->get_largest_free_region(), 0);
+    EXPECT_EQ(allocator->get_metrics().allocated_size, 128);
+    EXPECT_EQ(allocator->get_metrics().allocated_num, 2);
 
     // Merging the first two blocks unlocks the independent 832-byte tail.
     second.reset();
-    ASSERT_EQ(allocator->StorageReport().largest_free_region, 832);
-    EXPECT_EQ(allocator->GetLargestFreeRegion(), 832);
-    auto tail = allocator->Allocate(832);
+    ASSERT_EQ(allocator->storage_report().largest_free_region, 832);
+    EXPECT_EQ(allocator->get_largest_free_region(), 832);
+    auto tail = allocator->allocate(832);
     ASSERT_TRUE(tail.has_value());
-    EXPECT_EQ(tail->Address(), 192);
+    EXPECT_EQ(tail->address(), 192);
     tail.reset();
     third.reset();
-    EXPECT_TRUE(allocator->Allocate(1024).has_value());
+    EXPECT_TRUE(allocator->allocate(1024).has_value());
 }
 
 TEST_F(OffsetAllocatorTest, ConcurrentFillFailureAndReuse) {
     constexpr size_t WORKER_COUNT = 4;
     constexpr size_t TEST_BLOCK_SIZE = 64;
     constexpr size_t BUFFER_CAPACITY = WORKER_COUNT * TEST_BLOCK_SIZE;
-    auto allocator = OffsetAllocator::Create(0, BUFFER_CAPACITY, 8, 8);
+    auto allocator = OffsetAllocator::create(0, BUFFER_CAPACITY, 8, 8);
     std::barrier phase(WORKER_COUNT);
     std::array<uint64_t, WORKER_COUNT> addresses{};
     std::vector<std::jthread> threads;
     for (size_t i = 0; i < WORKER_COUNT; ++i) {
         threads.emplace_back([&, i] {
             for (int round = 0; round < 32; ++round) {
-                auto handle = allocator->Allocate(TEST_BLOCK_SIZE);
+                auto handle = allocator->allocate(TEST_BLOCK_SIZE);
                 EXPECT_TRUE(handle.has_value());
-                addresses[i] = handle ? handle->Address() : BUFFER_CAPACITY;
+                addresses[i] = handle ? handle->address() : BUFFER_CAPACITY;
                 phase.arrive_and_wait();
                 for (size_t j = 0; j < i; ++j) {
                     EXPECT_NE(addresses[i], addresses[j]);
                 }
-                EXPECT_FALSE(allocator->Allocate(1).has_value());
+                EXPECT_FALSE(allocator->allocate(1).has_value());
                 phase.arrive_and_wait();
                 handle.reset();
                 phase.arrive_and_wait();
@@ -869,34 +871,34 @@ TEST_F(OffsetAllocatorTest, ConcurrentFillFailureAndReuse) {
     for (auto& thread : threads) {
         thread.join();
     }
-    const auto metrics = allocator->GetMetrics();
+    const auto metrics = allocator->get_metrics();
     EXPECT_EQ(metrics.allocated_size, 0);
     EXPECT_EQ(metrics.allocated_num, 0);
     EXPECT_EQ(metrics.total_free_space, BUFFER_CAPACITY);
     EXPECT_EQ(metrics.largest_free_region, BUFFER_CAPACITY);
-    EXPECT_TRUE(allocator->Allocate(BUFFER_CAPACITY).has_value());
+    EXPECT_TRUE(allocator->allocate(BUFFER_CAPACITY).has_value());
 }
 
 // Test multiple allocations
 TEST_F(OffsetAllocatorTest, MultipleAllocations) {
     constexpr uint32 ALLOCATOR_SIZE = 1024 * 1024 * 1024;  // 1GB
     constexpr uint32 MAX_ALLOCS = 1000;
-    auto allocator = AllocatorWrapper::Create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
+    auto allocator = AllocatorWrapper::create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
 
     std::vector<AllocationHandleWrapper> handles;
 
     for (int i = 0; i < 10; ++i) {
-        auto handle = allocator->Allocate(1000);
+        auto handle = allocator->allocate(1000);
         ASSERT_TRUE(handle.has_value());
         handles.push_back(std::move(*handle));
     }
 
     // All handles should be valid and have different offsets
     for (size_t i = 0; i < handles.size(); ++i) {
-        EXPECT_TRUE(handles[i].IsValid());
+        EXPECT_TRUE(handles[i].is_valid());
         EXPECT_EQ(handles[i].size(), 1000);
         for (size_t j = i + 1; j < handles.size(); ++j) {
-            EXPECT_NE(handles[i].Address(), handles[j].Address());
+            EXPECT_NE(handles[i].address(), handles[j].address());
         }
     }
 }
@@ -905,13 +907,13 @@ TEST_F(OffsetAllocatorTest, MultipleAllocations) {
 TEST_F(OffsetAllocatorTest, DifferentSizesNoOverlap) {
     constexpr uint32 ALLOCATOR_SIZE = 1024 * 1024 * 1024;  // 1GB
     constexpr uint32 MAX_ALLOCS = 1000;
-    auto allocator = AllocatorWrapper::Create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
+    auto allocator = AllocatorWrapper::create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
 
     std::vector<AllocationHandleWrapper> handles;
     std::vector<uint32> sizes = {100, 500, 1000, 2000, 50, 1500, 800, 300};
 
     for (uint32 size : sizes) {
-        auto handle = allocator->Allocate(size);
+        auto handle = allocator->allocate(size);
         ASSERT_TRUE(handle.has_value()) << "Failed to allocate size: " << size;
         EXPECT_EQ(handle->size(), size);
         handles.push_back(std::move(*handle));
@@ -919,7 +921,7 @@ TEST_F(OffsetAllocatorTest, DifferentSizesNoOverlap) {
 
     // Verify all handles are valid
     for (const auto& handle : handles) {
-        EXPECT_TRUE(handle.IsValid());
+        EXPECT_TRUE(handle.is_valid());
     }
 }
 
@@ -927,17 +929,17 @@ TEST_F(OffsetAllocatorTest, DifferentSizesNoOverlap) {
 TEST_F(OffsetAllocatorTest, StorageReports) {
     constexpr uint32 ALLOCATOR_SIZE = 1024 * 1024 * 1024;  // 1GB
     constexpr uint32 MAX_ALLOCS = 1000;
-    auto allocator = AllocatorWrapper::Create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
+    auto allocator = AllocatorWrapper::create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
 
-    OffsetAllocStorageReport report = allocator->StorageReport();
+    OffsetAllocStorageReport report = allocator->storage_report();
     EXPECT_GT(report.total_free_space, 0);
     EXPECT_GT(report.largest_free_region, 0);
 
     // Allocate some space
-    auto handle = allocator->Allocate(1000);
+    auto handle = allocator->allocate(1000);
     ASSERT_TRUE(handle.has_value());
 
-    OffsetAllocStorageReport new_report = allocator->StorageReport();
+    OffsetAllocStorageReport new_report = allocator->storage_report();
     EXPECT_LT(new_report.total_free_space, report.total_free_space);
 }
 
@@ -945,7 +947,7 @@ TEST_F(OffsetAllocatorTest, StorageReports) {
 TEST_F(OffsetAllocatorTest, ContinuousRandomAllocationDeallocation) {
     constexpr uint32 ALLOCATOR_SIZE = 1024 * 1024 * 1024;  // 1GB
     constexpr uint32 MAX_ALLOCS = 1000;
-    auto allocator = AllocatorWrapper::Create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
+    auto allocator = AllocatorWrapper::create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
 
     std::random_device rd;
     std::mt19937 gen(rd());
@@ -957,12 +959,12 @@ TEST_F(OffsetAllocatorTest, ContinuousRandomAllocationDeallocation) {
     // Allocate and deallocate random sizes
     for (int i = 0; i < max_iterations; ++i) {
         uint32_t size = size_dist(gen);
-        auto handle = allocator->Allocate(size);
+        auto handle = allocator->allocate(size);
         EXPECT_TRUE(handle.has_value()) << "Failed to allocate size: " << size;
         // It will free automatically when handle goes out of scope
     }
 
-    auto full_space_handle = allocator->Allocate(ALLOCATOR_SIZE);
+    auto full_space_handle = allocator->allocate(ALLOCATOR_SIZE);
     ASSERT_TRUE(full_space_handle.has_value());
     EXPECT_EQ(full_space_handle->size(), ALLOCATOR_SIZE);
 }
@@ -973,9 +975,9 @@ TEST_F(OffsetAllocatorTest, FullSizeAllocation) {
     for (uint32 size : bin_sizes) {
         if (size == 0) continue;  // Skip 0 size
         constexpr uint32 MAX_ALLOCS = 1000;
-        auto allocator = AllocatorWrapper::Create(0, size, MAX_ALLOCS);
+        auto allocator = AllocatorWrapper::create(0, size, MAX_ALLOCS);
 
-        auto handle = allocator->Allocate(size);
+        auto handle = allocator->allocate(size);
         ASSERT_TRUE(handle.has_value());
     }
 }
@@ -985,11 +987,11 @@ TEST_F(OffsetAllocatorTest, RepeatedLargeSizeAllocation) {
         uint32_t bin_size = bin_sizes[i];
         if (bin_size < 1024) continue;  // Skip small sizes
         constexpr uint32_t MAX_ALLOCS = 1000;
-        auto allocator = AllocatorWrapper::Create(0, bin_size + 10, MAX_ALLOCS);
-        EXPECT_EQ(allocator->StorageReport().total_free_space, bin_size + 10);
+        auto allocator = AllocatorWrapper::create(0, bin_size + 10, MAX_ALLOCS);
+        EXPECT_EQ(allocator->storage_report().total_free_space, bin_size + 10);
 
         for (uint32_t j = 0; j < 10; j++) {
-            auto handle = allocator->Allocate(bin_size - (10 - j));
+            auto handle = allocator->allocate(bin_size - (10 - j));
             ASSERT_TRUE(handle.has_value());
         }
     }
@@ -999,24 +1001,24 @@ TEST_F(OffsetAllocatorTest, RepeatedLargeSizeAllocation) {
 TEST_F(OffsetAllocatorTest, MaxNumAllocations) {
     constexpr uint32 ALLOCATOR_SIZE = 1024 * 1024 * 1024;
     constexpr uint32 MAX_ALLOCS = 1000;
-    auto allocator = AllocatorWrapper::Create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
+    auto allocator = AllocatorWrapper::create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
 
     std::vector<AllocationHandleWrapper> handles;
     for (uint32 i = 0; i < MAX_ALLOCS - 1; ++i) {
-        auto handle = allocator->Allocate(1024);
+        auto handle = allocator->allocate(1024);
         ASSERT_TRUE(handle.has_value())
             << "Failed to allocate size: " << 1024 << " at iteration: " << i;
         handles.push_back(std::move(*handle));
     }
 
-    auto handle = allocator->Allocate(1024);
+    auto handle = allocator->allocate(1024);
     ASSERT_FALSE(handle.has_value());
 }
 
 TEST_F(OffsetAllocatorTest, FullAllocationAfterRandomAllocationAndFree) {
     const uint32 ALLOCATOR_SIZE = bin_sizes[NUM_BINS - 1];
     constexpr uint32 MAX_ALLOCS = 1000;
-    auto allocator = AllocatorWrapper::Create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
+    auto allocator = AllocatorWrapper::create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
 
     std::random_device rd;
     std::mt19937 gen(rd());
@@ -1025,14 +1027,14 @@ TEST_F(OffsetAllocatorTest, FullAllocationAfterRandomAllocationAndFree) {
     std::vector<AllocationHandleWrapper> handles;
     for (uint32 i = 0; i < MAX_ALLOCS; ++i) {
         uint32 size = size_dist(gen);
-        auto handle = allocator->Allocate(size);
+        auto handle = allocator->allocate(size);
         if (handle.has_value()) {
             handles.push_back(std::move(*handle));
         }
     }
 
     handles.clear();
-    auto handle = allocator->Allocate(ALLOCATOR_SIZE);
+    auto handle = allocator->allocate(ALLOCATOR_SIZE);
     ASSERT_TRUE(handle.has_value());
 }
 
@@ -1040,16 +1042,16 @@ TEST_F(OffsetAllocatorTest, FullAllocationAfterRandomAllocationAndFree) {
 TEST_F(OffsetAllocatorTest, AllocationSameSizeAfterFree) {
     constexpr uint32 ALLOCATOR_SIZE = 2048;
     constexpr uint32 MAX_ALLOCS = 1000;
-    auto allocator = AllocatorWrapper::Create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
+    auto allocator = AllocatorWrapper::create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
 
-    auto handle = allocator->Allocate(1023);
+    auto handle = allocator->allocate(1023);
     ASSERT_TRUE(handle.has_value());
 
-    auto handle2 = allocator->Allocate(16);
+    auto handle2 = allocator->allocate(16);
     ASSERT_TRUE(handle2.has_value());
 
     handle.reset();
-    handle = allocator->Allocate(1023);
+    handle = allocator->allocate(1023);
     ASSERT_TRUE(handle.has_value());
 }
 
@@ -1057,7 +1059,7 @@ TEST_F(OffsetAllocatorTest, AllocationSameSizeAfterFree) {
 TEST_F(OffsetAllocatorTest, RandomRepeatAllocationSameSizeAfterFree) {
     const uint32 ALLOCATOR_SIZE = bin_sizes[NUM_BINS - 1];
     constexpr uint32 MAX_ALLOCS = 10000;
-    auto allocator = AllocatorWrapper::Create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
+    auto allocator = AllocatorWrapper::create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
 
     std::random_device rd;
     std::mt19937 gen(rd());
@@ -1067,7 +1069,7 @@ TEST_F(OffsetAllocatorTest, RandomRepeatAllocationSameSizeAfterFree) {
     std::vector<uint32> alloc_sizes;
     for (int i = 0; i < 2000; ++i) {
         uint32 size = size_dist(gen);
-        auto handle = allocator->Allocate(size);
+        auto handle = allocator->allocate(size);
         if (handle.has_value()) {
             handles.push_back(std::move(*handle));
             alloc_sizes.push_back(size);
@@ -1081,7 +1083,7 @@ TEST_F(OffsetAllocatorTest, RandomRepeatAllocationSameSizeAfterFree) {
         handles.pop_back();
         alloc_sizes.pop_back();
 
-        auto handle2 = allocator->Allocate(test_size);
+        auto handle2 = allocator->allocate(test_size);
         ASSERT_TRUE(handle2.has_value());
         handles.push_back(std::move(*handle2));
         alloc_sizes.push_back(test_size);
@@ -1098,21 +1100,21 @@ TEST_F(OffsetAllocatorTest, BasicLargeAllocatorSize) {
 
     for (size_t buffer_size = MIN_BUFFER_SIZE; buffer_size <= MAX_BUFFER_SIZE;
          buffer_size *= 2) {
-        auto allocator = AllocatorWrapper::Create(0, buffer_size, MAX_ALLOCS);
-        size_t max_alloc_size = allocator->StorageReport().largest_free_region;
+        auto allocator = AllocatorWrapper::create(0, buffer_size, MAX_ALLOCS);
+        size_t max_alloc_size = allocator->storage_report().largest_free_region;
         // The largest free region equals buffer size only in this specific
         // buffer size.
         ASSERT_EQ(max_alloc_size, buffer_size);
 
-        auto handle = allocator->Allocate(1);
+        auto handle = allocator->allocate(1);
         ASSERT_TRUE(handle.has_value());
         handle.reset();
 
-        handle = allocator->Allocate(max_alloc_size - 1);
+        handle = allocator->allocate(max_alloc_size - 1);
         ASSERT_TRUE(handle.has_value());
         handle.reset();
 
-        handle = allocator->Allocate(max_alloc_size);
+        handle = allocator->allocate(max_alloc_size);
         ASSERT_TRUE(handle.has_value());
         EXPECT_EQ(handle->size(), max_alloc_size);
     }
@@ -1129,7 +1131,7 @@ TEST_F(OffsetAllocatorTest, PowerOfTwoLargeAllocatorSize) {
     std::mt19937 gen(rd());
     for (size_t buffer_size = MIN_BUFFER_SIZE; buffer_size <= MAX_BUFFER_SIZE;
          buffer_size *= 2) {
-        auto allocator = AllocatorWrapper::Create(0, buffer_size, MAX_ALLOCS);
+        auto allocator = AllocatorWrapper::create(0, buffer_size, MAX_ALLOCS);
         size_t max_alloc_size = buffer_size / 100;
 
         std::vector<AllocationHandleWrapper> handles;
@@ -1137,7 +1139,7 @@ TEST_F(OffsetAllocatorTest, PowerOfTwoLargeAllocatorSize) {
         std::uniform_int_distribution<size_t> size_dist(1, max_alloc_size);
         for (int i = 0; i < 200; ++i) {
             size_t size = size_dist(gen);
-            auto handle = allocator->Allocate(size);
+            auto handle = allocator->allocate(size);
             if (handle.has_value()) {
                 handles.push_back(std::move(*handle));
                 alloc_sizes.push_back(size);
@@ -1152,7 +1154,7 @@ TEST_F(OffsetAllocatorTest, PowerOfTwoLargeAllocatorSize) {
             handles.pop_back();
             alloc_sizes.pop_back();
 
-            auto handle2 = allocator->Allocate(test_size);
+            auto handle2 = allocator->allocate(test_size);
             ASSERT_TRUE(handle2.has_value());
             handles.push_back(std::move(*handle2));
             alloc_sizes.push_back(test_size);
@@ -1173,11 +1175,11 @@ TEST_F(OffsetAllocatorTest, MaxAllocSizeWithLargeAllocatorSize) {
                                                            MAX_BUFFER_SIZE);
     for (int i = 0; i < 100; i++) {
         size_t buffer_size = buffer_size_dist(gen);
-        auto allocator = AllocatorWrapper::Create(0, buffer_size, MAX_ALLOCS);
-        size_t max_alloc_size = allocator->StorageReport().largest_free_region;
+        auto allocator = AllocatorWrapper::create(0, buffer_size, MAX_ALLOCS);
+        size_t max_alloc_size = allocator->storage_report().largest_free_region;
         ASSERT_GT(max_alloc_size, buffer_size / 2);
 
-        auto handle = allocator->Allocate(max_alloc_size);
+        auto handle = allocator->allocate(max_alloc_size);
         ASSERT_TRUE(handle.has_value());
     }
 }
@@ -1195,7 +1197,7 @@ TEST_F(OffsetAllocatorTest, RandomSmallAllocWithLargeAllocatorSize) {
                                                            MAX_BUFFER_SIZE);
     for (int i = 0; i < 100; i++) {
         size_t buffer_size = buffer_size_dist(gen);
-        auto allocator = AllocatorWrapper::Create(0, buffer_size, MAX_ALLOCS);
+        auto allocator = AllocatorWrapper::create(0, buffer_size, MAX_ALLOCS);
         size_t max_alloc_size = buffer_size / 100;
 
         std::vector<AllocationHandleWrapper> handles;
@@ -1203,7 +1205,7 @@ TEST_F(OffsetAllocatorTest, RandomSmallAllocWithLargeAllocatorSize) {
         std::uniform_int_distribution<size_t> size_dist(1, max_alloc_size);
         for (int j = 0; j < 200; ++j) {
             size_t size = size_dist(gen);
-            auto handle = allocator->Allocate(size);
+            auto handle = allocator->allocate(size);
             if (handle.has_value()) {
                 handles.push_back(std::move(*handle));
                 alloc_sizes.push_back(size);
@@ -1218,7 +1220,7 @@ TEST_F(OffsetAllocatorTest, RandomSmallAllocWithLargeAllocatorSize) {
             handles.pop_back();
             alloc_sizes.pop_back();
 
-            auto handle2 = allocator->Allocate(test_size);
+            auto handle2 = allocator->allocate(test_size);
             ASSERT_TRUE(handle2.has_value());
             handles.push_back(std::move(*handle2));
             alloc_sizes.push_back(test_size);
@@ -1232,9 +1234,9 @@ TEST_F(OffsetAllocatorTest, RandomSmallAllocWithLargeAllocatorSize) {
 TEST_F(OffsetAllocatorTest, ZeroSizeAllocation) {
     constexpr uint32 ALLOCATOR_SIZE = 1024 * 1024;  // 1MB
     constexpr uint32 MAX_ALLOCS = 1000;
-    auto allocator = AllocatorWrapper::Create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
+    auto allocator = AllocatorWrapper::create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
 
-    auto handle = allocator->Allocate(0);
+    auto handle = allocator->allocate(0);
     EXPECT_FALSE(handle.has_value()) << "Zero size allocation should fail";
 }
 
@@ -1242,28 +1244,28 @@ TEST_F(OffsetAllocatorTest, ZeroSizeAllocation) {
 TEST_F(OffsetAllocatorTest, OneByteAllocation) {
     constexpr uint32 ALLOCATOR_SIZE = 1024 * 1024;  // 1MB
     constexpr uint32 MAX_ALLOCS = 1000;
-    auto allocator = AllocatorWrapper::Create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
+    auto allocator = AllocatorWrapper::create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
 
-    auto handle = allocator->Allocate(1);
+    auto handle = allocator->allocate(1);
     ASSERT_TRUE(handle.has_value());
-    EXPECT_TRUE(handle->IsValid());
+    EXPECT_TRUE(handle->is_valid());
     EXPECT_EQ(handle->size(), 1);
-    EXPECT_NE(handle->Address(), OffsetAllocation::NO_SPACE);
+    EXPECT_NE(handle->address(), OffsetAllocation::NO_SPACE);
 }
 
 // Test allocation at exact allocator capacity
 TEST_F(OffsetAllocatorTest, ExactCapacityAllocation) {
     constexpr uint32 ALLOCATOR_SIZE = 1024 * 1024;  // 1MB
     constexpr uint32 MAX_ALLOCS = 1000;
-    auto allocator = AllocatorWrapper::Create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
+    auto allocator = AllocatorWrapper::create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
 
-    auto handle = allocator->Allocate(ALLOCATOR_SIZE);
+    auto handle = allocator->allocate(ALLOCATOR_SIZE);
     ASSERT_TRUE(handle.has_value());
     EXPECT_EQ(handle->size(), ALLOCATOR_SIZE);
-    EXPECT_EQ(handle->Address(), 0);  // Should start at base address
+    EXPECT_EQ(handle->address(), 0);  // Should start at base address
 
     // Verify no more space available
-    auto handle2 = allocator->Allocate(1);
+    auto handle2 = allocator->allocate(1);
     EXPECT_FALSE(handle2.has_value());
 }
 
@@ -1271,9 +1273,9 @@ TEST_F(OffsetAllocatorTest, ExactCapacityAllocation) {
 TEST_F(OffsetAllocatorTest, OversizeAllocation) {
     constexpr uint32 ALLOCATOR_SIZE = 1024 * 1024;  // 1MB
     constexpr uint32 MAX_ALLOCS = 1000;
-    auto allocator = AllocatorWrapper::Create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
+    auto allocator = AllocatorWrapper::create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
 
-    auto handle = allocator->Allocate(ALLOCATOR_SIZE + 1);
+    auto handle = allocator->allocate(ALLOCATOR_SIZE + 1);
     EXPECT_FALSE(handle.has_value())
         << "Allocation larger than capacity should fail";
 }
@@ -1282,15 +1284,15 @@ TEST_F(OffsetAllocatorTest, OversizeAllocation) {
 TEST_F(OffsetAllocatorTest, JustBelowBinSizeAllocation) {
     constexpr uint32 ALLOCATOR_SIZE = 2048;
     constexpr uint32 MAX_ALLOCS = 1000;
-    auto allocator = AllocatorWrapper::Create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
+    auto allocator = AllocatorWrapper::create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
 
     // Allocate size just below a bin size
-    auto handle = allocator->Allocate(1023);
+    auto handle = allocator->allocate(1023);
     ASSERT_TRUE(handle.has_value());
     EXPECT_EQ(handle->size(), 1023);
 
     // Should still be able to allocate the remainder
-    auto handle2 = allocator->Allocate(1024);
+    auto handle2 = allocator->allocate(1024);
     ASSERT_TRUE(handle2.has_value());
     EXPECT_EQ(handle2->size(), 1024);
 }
@@ -1299,26 +1301,26 @@ TEST_F(OffsetAllocatorTest, JustBelowBinSizeAllocation) {
 TEST_F(OffsetAllocatorTest, MaxAllocationCountEdgeCase) {
     constexpr uint32 ALLOCATOR_SIZE = 1024 * 1024;  // 1MB
     constexpr uint32 MAX_ALLOCS = 10;
-    auto allocator = AllocatorWrapper::Create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
+    auto allocator = AllocatorWrapper::create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
 
     std::vector<AllocationHandleWrapper> handles;
 
     // Allocate up to the limit
     for (uint32 i = 0; i < MAX_ALLOCS - 1; ++i) {
-        auto handle = allocator->Allocate(1024);
+        auto handle = allocator->allocate(1024);
         ASSERT_TRUE(handle.has_value()) << "Failed at iteration " << i;
         handles.push_back(std::move(*handle));
     }
 
     // Try one more allocation - should fail
-    auto handle = allocator->Allocate(1024);
+    auto handle = allocator->allocate(1024);
     EXPECT_FALSE(handle.has_value()) << "Should fail at max allocation count";
 
     // Free one allocation
     handles.pop_back();
 
     // Should be able to allocate again
-    handle = allocator->Allocate(1024);
+    handle = allocator->allocate(1024);
     EXPECT_TRUE(handle.has_value());
 }
 
@@ -1326,14 +1328,14 @@ TEST_F(OffsetAllocatorTest, MaxAllocationCountEdgeCase) {
 TEST_F(OffsetAllocatorTest, VerySmallAllocatorSize) {
     constexpr uint32 ALLOCATOR_SIZE = 16;  // Very small
     constexpr uint32 MAX_ALLOCS = 1000;
-    auto allocator = AllocatorWrapper::Create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
+    auto allocator = AllocatorWrapper::create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
 
-    auto handle = allocator->Allocate(16);
+    auto handle = allocator->allocate(16);
     ASSERT_TRUE(handle.has_value());
     EXPECT_EQ(handle->size(), 16);
 
     // Should not be able to allocate more
-    auto handle2 = allocator->Allocate(1);
+    auto handle2 = allocator->allocate(1);
     EXPECT_FALSE(handle2.has_value());
 }
 
@@ -1341,9 +1343,9 @@ TEST_F(OffsetAllocatorTest, VerySmallAllocatorSize) {
 TEST_F(OffsetAllocatorTest, AllocatorSizeMinusOne) {
     constexpr uint32 ALLOCATOR_SIZE = 1024;
     constexpr uint32 MAX_ALLOCS = 1000;
-    auto allocator = AllocatorWrapper::Create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
+    auto allocator = AllocatorWrapper::create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
 
-    auto handle = allocator->Allocate(ALLOCATOR_SIZE - 1);
+    auto handle = allocator->allocate(ALLOCATOR_SIZE - 1);
     ASSERT_TRUE(handle.has_value());
     EXPECT_EQ(handle->size(), ALLOCATOR_SIZE - 1);
 }
@@ -1352,7 +1354,7 @@ TEST_F(OffsetAllocatorTest, AllocatorSizeMinusOne) {
 TEST_F(OffsetAllocatorTest, PowerOfTwoAllocation) {
     constexpr uint32 ALLOCATOR_SIZE = 2048;
     constexpr uint32 MAX_ALLOCS = 1000;
-    auto allocator = AllocatorWrapper::Create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
+    auto allocator = AllocatorWrapper::create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
 
     // Test various power of 2 sizes
     std::vector<uint32> power_of_two_sizes = {1,  2,   4,   8,   16,  32,
@@ -1360,7 +1362,7 @@ TEST_F(OffsetAllocatorTest, PowerOfTwoAllocation) {
 
     for (uint32 size : power_of_two_sizes) {
         if (size <= ALLOCATOR_SIZE) {
-            auto handle = allocator->Allocate(size);
+            auto handle = allocator->allocate(size);
             ASSERT_TRUE(handle.has_value())
                 << "Failed to allocate size: " << size;
             EXPECT_EQ(handle->size(), size);
@@ -1375,30 +1377,30 @@ TEST_F(OffsetAllocatorTest, PowerOfTwoAllocation) {
 TEST_F(OffsetAllocatorTest, BinSizeCalculation) {
     constexpr uint32 ALLOCATOR_SIZE = 1024 * 1024;  // 1MB
     constexpr uint32 MAX_ALLOCS = 1000;
-    auto allocator = AllocatorWrapper::Create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
+    auto allocator = AllocatorWrapper::create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
 
     // Test that allocations are placed in appropriate bins
     // small_float::UintToFloatRoundUp should determine the bin
-    auto handle1 = allocator->Allocate(100);
+    auto handle1 = allocator->allocate(100);
     ASSERT_TRUE(handle1.has_value());
 
-    auto handle2 = allocator->Allocate(200);
+    auto handle2 = allocator->allocate(200);
     ASSERT_TRUE(handle2.has_value());
 
-    auto handle3 = allocator->Allocate(500);
+    auto handle3 = allocator->allocate(500);
     ASSERT_TRUE(handle3.has_value());
 
     // All allocations should be valid and non-overlapping
-    EXPECT_TRUE(handle1->IsValid());
-    EXPECT_TRUE(handle2->IsValid());
-    EXPECT_TRUE(handle3->IsValid());
+    EXPECT_TRUE(handle1->is_valid());
+    EXPECT_TRUE(handle2->is_valid());
+    EXPECT_TRUE(handle3->is_valid());
 }
 
 // Test bin overflow scenarios
 TEST_F(OffsetAllocatorTest, BinOverflowScenarios) {
     constexpr uint32 ALLOCATOR_SIZE = 1024 * 1024;  // 1MB
     constexpr uint32 MAX_ALLOCS = 1000;
-    auto allocator = AllocatorWrapper::Create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
+    auto allocator = AllocatorWrapper::create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
 
     // Fill up a specific bin size with many small allocations
     std::vector<AllocationHandleWrapper> handles;
@@ -1406,7 +1408,7 @@ TEST_F(OffsetAllocatorTest, BinOverflowScenarios) {
 
     // Allocate many small blocks to potentially overflow the bin
     for (int i = 0; i < 100; ++i) {
-        auto handle = allocator->Allocate(small_size);
+        auto handle = allocator->allocate(small_size);
         if (handle.has_value()) {
             handles.push_back(std::move(*handle));
         } else {
@@ -1416,7 +1418,7 @@ TEST_F(OffsetAllocatorTest, BinOverflowScenarios) {
 
     // Verify all allocations are valid
     for (const auto& handle : handles) {
-        EXPECT_TRUE(handle.IsValid());
+        EXPECT_TRUE(handle.is_valid());
         EXPECT_EQ(handle.size(), small_size);
     }
 }
@@ -1425,12 +1427,12 @@ TEST_F(OffsetAllocatorTest, BinOverflowScenarios) {
 TEST_F(OffsetAllocatorTest, BinMergingBehavior) {
     constexpr uint32 ALLOCATOR_SIZE = 1024 * 1024;  // 1MB
     constexpr uint32 MAX_ALLOCS = 1000;
-    auto allocator = AllocatorWrapper::Create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
+    auto allocator = AllocatorWrapper::create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
 
     // Allocate three adjacent blocks
-    auto handle1 = allocator->Allocate(1024);
-    auto handle2 = allocator->Allocate(1024);
-    auto handle3 = allocator->Allocate(1024);
+    auto handle1 = allocator->allocate(1024);
+    auto handle2 = allocator->allocate(1024);
+    auto handle3 = allocator->allocate(1024);
 
     ASSERT_TRUE(handle1.has_value());
     ASSERT_TRUE(handle2.has_value());
@@ -1446,7 +1448,7 @@ TEST_F(OffsetAllocatorTest, BinMergingBehavior) {
     handle3 = std::nullopt;
 
     // Now we should be able to allocate the entire space again
-    auto large_handle = allocator->Allocate(ALLOCATOR_SIZE);
+    auto large_handle = allocator->allocate(ALLOCATOR_SIZE);
     ASSERT_TRUE(large_handle.has_value());
     EXPECT_EQ(large_handle->size(), ALLOCATOR_SIZE);
 }
@@ -1455,7 +1457,7 @@ TEST_F(OffsetAllocatorTest, BinMergingBehavior) {
 TEST_F(OffsetAllocatorTest, BinSelectionEdgeCases) {
     constexpr uint32 ALLOCATOR_SIZE = 1024 * 1024;  // 1MB
     constexpr uint32 MAX_ALLOCS = 1000;
-    auto allocator = AllocatorWrapper::Create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
+    auto allocator = AllocatorWrapper::create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
 
     // Test sizes that are just below and above bin boundaries
     std::vector<uint32> edge_sizes = {
@@ -1481,7 +1483,7 @@ TEST_F(OffsetAllocatorTest, BinSelectionEdgeCases) {
     };
 
     for (uint32 size : edge_sizes) {
-        auto handle = allocator->Allocate(size);
+        auto handle = allocator->allocate(size);
         ASSERT_TRUE(handle.has_value()) << "Failed to allocate size: " << size;
         EXPECT_EQ(handle->size(), size);
         // Handle will be automatically freed when it goes out of scope
@@ -1492,7 +1494,7 @@ TEST_F(OffsetAllocatorTest, BinSelectionEdgeCases) {
 TEST_F(OffsetAllocatorTest, BinSystemLargeAllocations) {
     constexpr uint32 ALLOCATOR_SIZE = 1024 * 1024 * 1024;  // 1GB
     constexpr uint32 MAX_ALLOCS = 1000;
-    auto allocator = AllocatorWrapper::Create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
+    auto allocator = AllocatorWrapper::create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
 
     // Test large allocations that should go into high-numbered bins
     std::vector<uint32> large_sizes = {
@@ -1510,7 +1512,7 @@ TEST_F(OffsetAllocatorTest, BinSystemLargeAllocations) {
 
     for (uint32 size : large_sizes) {
         if (size <= ALLOCATOR_SIZE) {
-            auto handle = allocator->Allocate(size);
+            auto handle = allocator->allocate(size);
             ASSERT_TRUE(handle.has_value())
                 << "Failed to allocate size: " << size;
             EXPECT_EQ(handle->size(), size);
@@ -1523,7 +1525,7 @@ TEST_F(OffsetAllocatorTest, BinSystemLargeAllocations) {
 TEST_F(OffsetAllocatorTest, BinSystemMixedPatterns) {
     constexpr uint32 ALLOCATOR_SIZE = 1024 * 1024;  // 1MB
     constexpr uint32 MAX_ALLOCS = 1000;
-    auto allocator = AllocatorWrapper::Create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
+    auto allocator = AllocatorWrapper::create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
 
     std::vector<AllocationHandleWrapper> handles;
 
@@ -1531,7 +1533,7 @@ TEST_F(OffsetAllocatorTest, BinSystemMixedPatterns) {
     std::vector<uint32> mixed_sizes = {16, 64, 256, 1024, 4096, 16384, 65536};
 
     for (uint32 size : mixed_sizes) {
-        auto handle = allocator->Allocate(size);
+        auto handle = allocator->allocate(size);
         ASSERT_TRUE(handle.has_value()) << "Failed to allocate size: " << size;
         EXPECT_EQ(handle->size(), size);
         handles.push_back(std::move(*handle));
@@ -1539,7 +1541,7 @@ TEST_F(OffsetAllocatorTest, BinSystemMixedPatterns) {
 
     // Verify all allocations are valid
     for (const auto& handle : handles) {
-        EXPECT_TRUE(handle.IsValid());
+        EXPECT_TRUE(handle.is_valid());
     }
 }
 
@@ -1547,7 +1549,7 @@ TEST_F(OffsetAllocatorTest, BinSystemMixedPatterns) {
 TEST_F(OffsetAllocatorTest, BinSystemRepeatedCycles) {
     constexpr uint32 ALLOCATOR_SIZE = 1024 * 1024;  // 1MB
     constexpr uint32 MAX_ALLOCS = 1000;
-    auto allocator = AllocatorWrapper::Create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
+    auto allocator = AllocatorWrapper::create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
 
     std::vector<uint32> test_sizes = {64, 128, 256, 512, 1024, 2048, 4096};
 
@@ -1557,7 +1559,7 @@ TEST_F(OffsetAllocatorTest, BinSystemRepeatedCycles) {
 
         // Allocate blocks
         for (uint32 size : test_sizes) {
-            auto handle = allocator->Allocate(size);
+            auto handle = allocator->allocate(size);
             ASSERT_TRUE(handle.has_value())
                 << "Failed to allocate size: " << size << " in cycle " << cycle;
             EXPECT_EQ(handle->size(), size);
@@ -1566,7 +1568,7 @@ TEST_F(OffsetAllocatorTest, BinSystemRepeatedCycles) {
 
         // Verify all allocations are valid
         for (const auto& handle : cycle_handles) {
-            EXPECT_TRUE(handle.IsValid());
+            EXPECT_TRUE(handle.is_valid());
         }
 
         // All handles will be automatically freed when cycle_handles goes out
@@ -1574,7 +1576,7 @@ TEST_F(OffsetAllocatorTest, BinSystemRepeatedCycles) {
     }
 
     // After all cycles, should be able to allocate the full size again
-    auto full_handle = allocator->Allocate(ALLOCATOR_SIZE);
+    auto full_handle = allocator->allocate(ALLOCATOR_SIZE);
     ASSERT_TRUE(full_handle.has_value());
     EXPECT_EQ(full_handle->size(), ALLOCATOR_SIZE);
 }
@@ -1583,7 +1585,7 @@ TEST_F(OffsetAllocatorTest, BinSystemRepeatedCycles) {
 TEST_F(OffsetAllocatorTest, BinSystemNonAlignedSizes) {
     constexpr uint32 ALLOCATOR_SIZE = 1024 * 1024;  // 1MB
     constexpr uint32 MAX_ALLOCS = 1000;
-    auto allocator = AllocatorWrapper::Create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
+    auto allocator = AllocatorWrapper::create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
 
     // Test sizes that don't align with typical bin boundaries
     std::vector<uint32> non_aligned_sizes = {
@@ -1599,7 +1601,7 @@ TEST_F(OffsetAllocatorTest, BinSystemNonAlignedSizes) {
     };
 
     for (uint32 size : non_aligned_sizes) {
-        auto handle = allocator->Allocate(size);
+        auto handle = allocator->allocate(size);
         ASSERT_TRUE(handle.has_value()) << "Failed to allocate size: " << size;
         EXPECT_EQ(handle->size(), size);
         // Handle will be automatically freed when it goes out of scope
@@ -1610,7 +1612,7 @@ TEST_F(OffsetAllocatorTest, BinSystemNonAlignedSizes) {
 TEST_F(OffsetAllocatorTest, BinSystemPrimeSizes) {
     constexpr uint32 ALLOCATOR_SIZE = 1024 * 1024;  // 1MB
     constexpr uint32 MAX_ALLOCS = 1000;
-    auto allocator = AllocatorWrapper::Create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
+    auto allocator = AllocatorWrapper::create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
 
     // Test sizes that are prime numbers (should be challenging for bin system)
     std::vector<uint32> prime_sizes = {
@@ -1629,7 +1631,7 @@ TEST_F(OffsetAllocatorTest, BinSystemPrimeSizes) {
         1009, 1013};
 
     for (uint32 size : prime_sizes) {
-        auto handle = allocator->Allocate(size);
+        auto handle = allocator->allocate(size);
         ASSERT_TRUE(handle.has_value())
             << "Failed to allocate prime size: " << size;
         EXPECT_EQ(handle->size(), size);
@@ -1641,7 +1643,7 @@ TEST_F(OffsetAllocatorTest, BinSystemPrimeSizes) {
 TEST_F(OffsetAllocatorTest, BinSystemFibonacciSizes) {
     constexpr uint32 ALLOCATOR_SIZE = 1024 * 1024;  // 1MB
     constexpr uint32 MAX_ALLOCS = 1000;
-    auto allocator = AllocatorWrapper::Create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
+    auto allocator = AllocatorWrapper::create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
 
     // Test sizes that follow the Fibonacci sequence
     std::vector<uint32> fibonacci_sizes = {
@@ -1650,7 +1652,7 @@ TEST_F(OffsetAllocatorTest, BinSystemFibonacciSizes) {
         10946, 17711, 28657, 46368, 75025, 121393, 196418, 317811};
 
     for (uint32 size : fibonacci_sizes) {
-        auto handle = allocator->Allocate(size);
+        auto handle = allocator->allocate(size);
         ASSERT_TRUE(handle.has_value())
             << "Failed to allocate Fibonacci size: " << size;
         EXPECT_EQ(handle->size(), size);
@@ -1662,7 +1664,7 @@ TEST_F(OffsetAllocatorTest, BinSystemFibonacciSizes) {
 TEST_F(OffsetAllocatorTest, BinSystemPageSizeMultiples) {
     constexpr uint32 ALLOCATOR_SIZE = 1024 * 1024;  // 1MB
     constexpr uint32 MAX_ALLOCS = 1000;
-    auto allocator = AllocatorWrapper::Create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
+    auto allocator = AllocatorWrapper::create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
 
     // Test sizes that are multiples of common page sizes (4KB, 8KB, 16KB, 64KB)
     std::vector<uint32> page_size_multiples = {
@@ -1678,7 +1680,7 @@ TEST_F(OffsetAllocatorTest, BinSystemPageSizeMultiples) {
     };
 
     for (uint32 size : page_size_multiples) {
-        auto handle = allocator->Allocate(size);
+        auto handle = allocator->allocate(size);
         ASSERT_TRUE(handle.has_value())
             << "Failed to allocate page size multiple: " << size;
         EXPECT_EQ(handle->size(), size);
@@ -1690,10 +1692,10 @@ TEST_F(OffsetAllocatorTest, BinSystemPageSizeMultiples) {
 TEST_F(OffsetAllocatorTest, MetricsInterface) {
     constexpr uint32 ALLOCATOR_SIZE = 1024 * 1024;  // 1MB
     constexpr uint32 MAX_ALLOCS = 1000;
-    auto allocator = AllocatorWrapper::Create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
+    auto allocator = AllocatorWrapper::create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
 
     // Test initial metrics - should show empty allocator
-    OffsetAllocatorMetrics initial_metrics = allocator->GetMetrics();
+    OffsetAllocatorMetrics initial_metrics = allocator->get_metrics();
     EXPECT_EQ(initial_metrics.allocated_size, 0);
     EXPECT_EQ(initial_metrics.allocated_num, 0);
     EXPECT_EQ(initial_metrics.capacity, ALLOCATOR_SIZE);
@@ -1703,10 +1705,10 @@ TEST_F(OffsetAllocatorTest, MetricsInterface) {
 
     // Allocate some memory and verify metrics update
     constexpr size_t ALLOC_SIZE_1 = 1024;
-    auto handle1 = allocator->Allocate(ALLOC_SIZE_1);
+    auto handle1 = allocator->allocate(ALLOC_SIZE_1);
     ASSERT_TRUE(handle1.has_value());
 
-    OffsetAllocatorMetrics after_first_alloc = allocator->GetMetrics();
+    OffsetAllocatorMetrics after_first_alloc = allocator->get_metrics();
     EXPECT_EQ(after_first_alloc.allocated_size, ALLOC_SIZE_1);
     EXPECT_EQ(after_first_alloc.allocated_num, 1);
     EXPECT_EQ(after_first_alloc.capacity, ALLOCATOR_SIZE);
@@ -1717,10 +1719,10 @@ TEST_F(OffsetAllocatorTest, MetricsInterface) {
 
     // Allocate more memory and verify metrics continue to update
     constexpr size_t ALLOC_SIZE_2 = 2048;
-    auto handle2 = allocator->Allocate(ALLOC_SIZE_2);
+    auto handle2 = allocator->allocate(ALLOC_SIZE_2);
     ASSERT_TRUE(handle2.has_value());
 
-    OffsetAllocatorMetrics after_second_alloc = allocator->GetMetrics();
+    OffsetAllocatorMetrics after_second_alloc = allocator->get_metrics();
     EXPECT_EQ(after_second_alloc.allocated_size, ALLOC_SIZE_1 + ALLOC_SIZE_2);
     EXPECT_EQ(after_second_alloc.allocated_num, 2);
     EXPECT_EQ(after_second_alloc.capacity, ALLOCATOR_SIZE);
@@ -1732,7 +1734,7 @@ TEST_F(OffsetAllocatorTest, MetricsInterface) {
     // Free first allocation and verify metrics reflect the change
     handle1.reset();
 
-    OffsetAllocatorMetrics after_first_free = allocator->GetMetrics();
+    OffsetAllocatorMetrics after_first_free = allocator->get_metrics();
     EXPECT_EQ(after_first_free.allocated_size, ALLOC_SIZE_2);
     EXPECT_EQ(after_first_free.allocated_num, 1);
     EXPECT_EQ(after_first_free.capacity, ALLOCATOR_SIZE);
@@ -1743,7 +1745,7 @@ TEST_F(OffsetAllocatorTest, MetricsInterface) {
     // Free remaining allocation and verify metrics return to initial state
     handle2.reset();
 
-    OffsetAllocatorMetrics after_all_free = allocator->GetMetrics();
+    OffsetAllocatorMetrics after_all_free = allocator->get_metrics();
     EXPECT_EQ(after_all_free.allocated_size, 0);
     EXPECT_EQ(after_all_free.allocated_num, 0);
     EXPECT_EQ(after_all_free.capacity, ALLOCATOR_SIZE);
@@ -1760,7 +1762,7 @@ TEST_F(OffsetAllocatorTest, SerializationEmptyAllocator) {
     const uint32_t init_capacity = 1000;
     const uint32_t max_capacity = 10000;
     std::shared_ptr<OffsetAllocator> alloc_a =
-        OffsetAllocator::Create(base, size, init_capacity, max_capacity);
+        OffsetAllocator::create(base, size, init_capacity, max_capacity);
     // test
     test_serialize_allocator_(alloc_a, {});
 }
@@ -1772,9 +1774,9 @@ TEST_F(OffsetAllocatorTest, SerializationOneElementAllocator) {
     const uint32_t init_capacity = 1;
     const uint32_t max_capacity = 10000;
     std::shared_ptr<OffsetAllocator> alloc_a =
-        OffsetAllocator::Create(base, size, init_capacity, max_capacity);
+        OffsetAllocator::create(base, size, init_capacity, max_capacity);
     // Allocate one element
-    auto handle = alloc_a->Allocate(1024);
+    auto handle = alloc_a->allocate(1024);
     ASSERT_TRUE(handle.has_value());
     // test
     std::vector<OffsetAllocationHandle> handles;
@@ -1787,9 +1789,9 @@ TEST_F(OffsetAllocatorTest, DeserializedHintRaisesWhenAllocationsAreFreed) {
     constexpr size_t BLOCK_SIZE = ALLOCATOR_SIZE / 2;
     constexpr uint32 MAX_ALLOCS = 1000;
     auto original =
-        OffsetAllocator::Create(0, ALLOCATOR_SIZE, MAX_ALLOCS, MAX_ALLOCS);
+        OffsetAllocator::create(0, ALLOCATOR_SIZE, MAX_ALLOCS, MAX_ALLOCS);
 
-    auto handle = original->Allocate(BLOCK_SIZE);
+    auto handle = original->allocate(BLOCK_SIZE);
     ASSERT_TRUE(handle.has_value());
 
     std::vector<SerializedByte> buffer;
@@ -1801,8 +1803,8 @@ TEST_F(OffsetAllocatorTest, DeserializedHintRaisesWhenAllocationsAreFreed) {
         copy_handle_with_new_allocator_(*handle, restored));
     restored_handle.reset();
 
-    EXPECT_EQ(restored->GetLargestFreeRegion(), ALLOCATOR_SIZE);
-    EXPECT_TRUE(restored->Allocate(ALLOCATOR_SIZE).has_value());
+    EXPECT_EQ(restored->get_largest_free_region(), ALLOCATOR_SIZE);
+    EXPECT_TRUE(restored->allocate(ALLOCATOR_SIZE).has_value());
 }
 
 TEST_F(OffsetAllocatorTest, SerializationRandomAllocatedAllocator) {
@@ -1817,7 +1819,7 @@ TEST_F(OffsetAllocatorTest, SerializationRandomAllocatedAllocator) {
                                                            MAX_BUFFER_SIZE);
     for (int i = 0; i < 100; i++) {
         size_t buffer_size = buffer_size_dist(gen);
-        auto alloc_a = OffsetAllocator::Create(0, buffer_size, 1, MAX_ALLOCS);
+        auto alloc_a = OffsetAllocator::create(0, buffer_size, 1, MAX_ALLOCS);
         size_t max_alloc_size = buffer_size / 100;
 
         std::vector<OffsetAllocationHandle> handles;
@@ -1825,7 +1827,7 @@ TEST_F(OffsetAllocatorTest, SerializationRandomAllocatedAllocator) {
         std::uniform_int_distribution<size_t> size_dist(1, max_alloc_size);
         for (int j = 0; j < 200; ++j) {
             size_t size = size_dist(gen);
-            auto handle = alloc_a->Allocate(size);
+            auto handle = alloc_a->allocate(size);
             if (handle.has_value()) {
                 handles.push_back(std::move(*handle));
                 alloc_sizes.push_back(size);
@@ -1840,7 +1842,7 @@ TEST_F(OffsetAllocatorTest, SerializationRandomAllocatedAllocator) {
             handles.pop_back();
             alloc_sizes.pop_back();
 
-            auto handle2 = alloc_a->Allocate(test_size);
+            auto handle2 = alloc_a->allocate(test_size);
             ASSERT_TRUE(handle2.has_value());
             handles.push_back(std::move(*handle2));
             alloc_sizes.push_back(test_size);
@@ -1857,7 +1859,7 @@ TEST_F(OffsetAllocatorTest, AllocateAfterDeserialization) {
     const uint32_t init_capacity = 10;
     const uint32_t max_capacity = 10000;
     std::shared_ptr<AllocatorWrapper> allocator =
-        AllocatorWrapper::Create(base, size, init_capacity, max_capacity);
+        AllocatorWrapper::create(base, size, init_capacity, max_capacity);
 
     std::random_device rd;
     std::mt19937 gen(rd());
@@ -1867,7 +1869,7 @@ TEST_F(OffsetAllocatorTest, AllocateAfterDeserialization) {
     for (int i = 0; i < 100; i++) {
         std::uniform_int_distribution<size_t> size_dist(1, 1024);
         size_t size = size_dist(gen);
-        auto handle = allocator->Allocate(size);
+        auto handle = allocator->allocate(size);
         ASSERT_TRUE(handle.has_value());
         handles.push_back(std::move(*handle));
 
@@ -1884,7 +1886,7 @@ TEST_F(OffsetAllocatorTest, AllocateAfterDeserialization) {
 
     // Serialize the allocator
     std::vector<SerializedByte> buffer;
-    ASSERT_EQ(SerializeTo(allocator->GetAllocator(), buffer), ErrorCode::OK);
+    ASSERT_EQ(SerializeTo(allocator->get_allocator(), buffer), ErrorCode::OK);
 
     // Deserialize the allocator
     std::shared_ptr<OffsetAllocator> alloc_b =
@@ -1892,7 +1894,7 @@ TEST_F(OffsetAllocatorTest, AllocateAfterDeserialization) {
     ASSERT_NE(alloc_b, nullptr);
 
     // Substitute the allocator with the deserialized one.
-    allocator->SubstituteAllocator(alloc_b);
+    allocator->substitute_allocator(alloc_b);
     for (auto& handle : handles) {
         substitute_with_new_allocator_(handle, alloc_b);
     }
@@ -1901,7 +1903,7 @@ TEST_F(OffsetAllocatorTest, AllocateAfterDeserialization) {
     for (int i = 0; i < 100; i++) {
         std::uniform_int_distribution<size_t> size_dist(1, 1024);
         size_t size = size_dist(gen);
-        auto handle = allocator->Allocate(size);
+        auto handle = allocator->allocate(size);
         ASSERT_TRUE(handle.has_value());
         handles.push_back(std::move(*handle));
 
@@ -1932,7 +1934,7 @@ TEST_F(OffsetAllocatorTest, ChainedAllocationAndDeserialization) {
     for (int i = 0; i < 10; i++) {
         size_t buffer_size = buffer_size_dist(gen);
         auto allocator =
-            AllocatorWrapper::Create(0, buffer_size, INIT_CAPACITY, MAX_ALLOCS);
+            AllocatorWrapper::create(0, buffer_size, INIT_CAPACITY, MAX_ALLOCS);
         size_t max_alloc_size = buffer_size / 100;
 
         std::vector<AllocationHandleWrapper> handles;
@@ -1943,7 +1945,7 @@ TEST_F(OffsetAllocatorTest, ChainedAllocationAndDeserialization) {
             // 100 times allocation
             for (int k = 0; k < 100; k++) {
                 size_t size = size_dist(gen);
-                auto handle = allocator->Allocate(size);
+                auto handle = allocator->allocate(size);
                 if (handle.has_value()) {
                     handles.push_back(std::move(*handle));
                     alloc_sizes.push_back(size);
@@ -1958,7 +1960,7 @@ TEST_F(OffsetAllocatorTest, ChainedAllocationAndDeserialization) {
                 handles.pop_back();
                 alloc_sizes.pop_back();
 
-                auto handle2 = allocator->Allocate(test_size);
+                auto handle2 = allocator->allocate(test_size);
                 ASSERT_TRUE(handle2.has_value());
                 handles.push_back(std::move(*handle2));
                 alloc_sizes.push_back(test_size);
@@ -1966,7 +1968,7 @@ TEST_F(OffsetAllocatorTest, ChainedAllocationAndDeserialization) {
         }
         // Serialize the allocator
         std::vector<SerializedByte> buffer;
-        ASSERT_EQ(SerializeTo(allocator->GetAllocator(), buffer),
+        ASSERT_EQ(SerializeTo(allocator->get_allocator(), buffer),
                   ErrorCode::OK);
 
         // Deserialize the allocator
@@ -1975,10 +1977,10 @@ TEST_F(OffsetAllocatorTest, ChainedAllocationAndDeserialization) {
         ASSERT_NE(new_alloc, nullptr);
 
         // Verify the allocator is equal to the original one.
-        assert_allocator_eq_(allocator->GetAllocator(), new_alloc);
+        assert_allocator_eq_(allocator->get_allocator(), new_alloc);
 
         // Substitute the allocator with the deserialized one.
-        allocator->SubstituteAllocator(new_alloc);
+        allocator->substitute_allocator(new_alloc);
         // Substitute the handles with the deserialized allocator.
         for (auto& handle : handles) {
             substitute_with_new_allocator_(handle, new_alloc);

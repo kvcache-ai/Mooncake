@@ -28,8 +28,8 @@ class RedisElectionHelperTestPeer;
  *
  * Only uses standard Redis commands + Lua scripts.
  *
- * Thread safety: election_ctx_ is shared between KeepLeader (background
- * thread) and GetMasterView (called from any thread). All accesses to
+ * Thread safety: election_ctx_ is shared between keep_leader (background
+ * thread) and get_master_view (called from any thread). All accesses to
  * election_ctx_ are serialized via election_mutex_. subscribe_ctx_ is
  * serialized via subscribe_mutex_; polling connections are thread-local.
  */
@@ -52,43 +52,43 @@ class RedisElectionHelper {
      * @brief Connect to Redis. Must be called before ElectLeader.
      * @return ErrorCode::OK on success.
      */
-    ErrorCode Connect();
+    ErrorCode connect();
 
     /**
      * @brief Elect self as leader. Blocks until this node wins election.
-     *        Same semantics as P2PMasterView::ElectLeader.
+     *        Same semantics as P2PMasterView::elect_leader.
      * @param master_address The address to register as leader.
      * @param version Output: epoch (monotonic version) from INCR.
      * @param lease_id Output: opaque lease identifier (local counter).
      */
-    void ElectLeader(const std::string& master_address, ViewVersionId& version,
-                     int& lease_id);
+    void elect_leader(const std::string& master_address, ViewVersionId& version,
+                      int& lease_id);
 
     /**
      * @brief Optional check called immediately before each Redis election
      *        attempt. Returning false skips the Redis CAS and retries later.
      */
-    void SetShouldElect(ShouldElect should_elect);
+    void set_should_elect(ShouldElect should_elect);
 
     /**
      * @brief Keep leadership by periodically renewing TTL. Blocks until
      *        leadership is lost (key no longer ours, or connection error).
      * @param lease_id The lease ID returned by ElectLeader.
      */
-    void KeepLeader(int lease_id);
+    void keep_leader(int lease_id);
 
     /**
      * @brief Cancel the keep-alive loop. For graceful shutdown.
      */
-    void CancelKeepAlive();
+    void cancel_keep_alive();
 
     /**
      * @brief Cancel any in-progress ElectLeader/watch_leader_ call.
      */
-    void CancelElection();
+    void cancel_election();
 
     /** Cancel blocking operations and wait until they have exited. */
-    void Shutdown();
+    void shutdown();
 
     /**
      * @brief Release our current Redis leadership.
@@ -97,7 +97,7 @@ class RedisElectionHelper {
      * Deletes only our leader value and wakes waiting candidates. Ownership
      * is validated before deletion, so a replacement view is never removed.
      */
-    ErrorCode ReleaseLeader();
+    ErrorCode release_leader();
 
     /**
      * @brief Get current leader's address and version from Redis.
@@ -105,23 +105,23 @@ class RedisElectionHelper {
      * @param version Output: leader epoch.
      * @return ErrorCode::OK on success, error if key not found or Redis error.
      */
-    ErrorCode GetMasterView(std::string& master_address,
-                            ViewVersionId& version);
+    ErrorCode get_master_view(std::string& master_address,
+                              ViewVersionId& version);
 
     // === Serialization (public for testability) ===
 
     /**
      * @brief Serialize leader value as JSON.
      */
-    static std::string SerializeLeaderValue(const std::string& address,
-                                            ViewVersionId epoch, int ttl_sec);
+    static std::string serialize_leader_value(const std::string& address,
+                                              ViewVersionId epoch, int ttl_sec);
 
     /**
      * @brief Parse leader value from JSON. Returns false on parse failure.
      */
-    static bool ParseLeaderValue(const std::string& json,
-                                 std::string& out_address,
-                                 ViewVersionId& out_epoch);
+    static bool parse_leader_value(const std::string& json,
+                                   std::string& out_address,
+                                   ViewVersionId& out_epoch);
 
    private:
     friend class RedisElectionHelperTestPeer;

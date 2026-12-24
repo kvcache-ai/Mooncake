@@ -85,7 +85,7 @@ struct ReclaimPlan {
     double usage_ratio = 0.0;
     double write_bytes_per_second = 0.0;
 
-    bool ShouldReclaim() const { return urgency != ReclaimUrgency::NONE; }
+    bool should_reclaim() const { return urgency != ReclaimUrgency::NONE; }
 };
 
 /**
@@ -148,10 +148,10 @@ class EvictionPolicy {
      * thousand small keys and one large object load a tier very differently,
      * and only the byte rate predicts when it will fill.
      */
-    virtual void RecordWrite(size_t bytes) = 0;
+    virtual void record_write(size_t bytes) = 0;
 
     /** Plan for the current state of the tier. */
-    virtual ReclaimPlan Plan(const TierCapacitySnapshot& snapshot) = 0;
+    virtual ReclaimPlan plan(const TierCapacitySnapshot& snapshot) = 0;
 
     /**
      * @brief Plan for an allocation that just failed.
@@ -159,10 +159,10 @@ class EvictionPolicy {
      * Always foreground, and the target is at least the failed size: a caller
      * is blocked on this.
      */
-    virtual ReclaimPlan PlanForAllocationFailure(
+    virtual ReclaimPlan plan_for_allocation_failure(
         const TierCapacitySnapshot& snapshot, size_t allocation_size) = 0;
 
-    virtual EvictionPolicyStats Stats() const = 0;
+    virtual EvictionPolicyStats stats() const = 0;
 };
 
 tl::expected<std::unique_ptr<EvictionPolicy>, ErrorCode> CreateEvictionPolicy(

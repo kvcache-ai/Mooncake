@@ -87,7 +87,7 @@ ClientMetricsAggregator::ClientMetricsAggregator()
                                     0);
 }
 
-void ClientMetricsAggregator::Update(const UUID& client_id,
+void ClientMetricsAggregator::update(const UUID& client_id,
                                      const ClientMetricSnapshot& snapshot) {
     std::lock_guard<std::mutex> lock(mutex_);
 
@@ -146,20 +146,20 @@ void ClientMetricsAggregator::apply_remove_metric_delta_(
         return;
     }
 
-    auto& metrics = P2PMasterMetricManager::Instance();
-    metrics.IncRemoveRequests(new_v.remove.requests - old_v.remove.requests);
-    metrics.IncRemoveFailures(new_v.remove.failures - old_v.remove.failures);
-    metrics.IncRemoveAllRequests(new_v.remove_all.requests -
-                                 old_v.remove_all.requests);
-    metrics.IncRemoveAllFailures(new_v.remove_all.failures -
-                                 old_v.remove_all.failures);
-    metrics.IncRemoveByRegexRequests(new_v.remove_by_regex.requests -
-                                     old_v.remove_by_regex.requests);
-    metrics.IncRemoveByRegexFailures(new_v.remove_by_regex.failures -
-                                     old_v.remove_by_regex.failures);
+    auto& metrics = P2PMasterMetricManager::instance();
+    metrics.inc_remove_requests(new_v.remove.requests - old_v.remove.requests);
+    metrics.inc_remove_failures(new_v.remove.failures - old_v.remove.failures);
+    metrics.inc_remove_all_requests(new_v.remove_all.requests -
+                                    old_v.remove_all.requests);
+    metrics.inc_remove_all_failures(new_v.remove_all.failures -
+                                    old_v.remove_all.failures);
+    metrics.inc_remove_by_regex_requests(new_v.remove_by_regex.requests -
+                                         old_v.remove_by_regex.requests);
+    metrics.inc_remove_by_regex_failures(new_v.remove_by_regex.failures -
+                                         old_v.remove_by_regex.failures);
 }
 
-void ClientMetricsAggregator::OnClientRemoved(const UUID& client_id) {
+void ClientMetricsAggregator::on_client_removed(const UUID& client_id) {
     std::lock_guard<std::mutex> lock(mutex_);
 
     auto it = client_snapshots_.find(client_id);
@@ -237,7 +237,7 @@ void ClientMetricsAggregator::apply_delta_(int64_t delta,
     }
 }
 
-void ClientMetricsAggregator::Serialize(std::string& out) {
+void ClientMetricsAggregator::serialize(std::string& out) {
     std::lock_guard<std::mutex> lock(mutex_);
 
     auto serialize_metric = [&out](auto& metric) {
@@ -304,7 +304,7 @@ void ClientMetricsAggregator::Serialize(std::string& out) {
         {}, metric_util::LifetimeBuckets(), all_buckets);
 }
 
-std::string ClientMetricsAggregator::Summary() {
+std::string ClientMetricsAggregator::summary() {
     std::lock_guard<std::mutex> lock(mutex_);
 
     std::ostringstream ss;

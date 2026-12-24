@@ -158,7 +158,7 @@ class LeaseManager {
     LeaseManager(const LeaseManager&) = delete;
     LeaseManager& operator=(const LeaseManager&) = delete;
 
-    std::chrono::milliseconds LeaseDuration() const { return lease_duration_; }
+    std::chrono::milliseconds lease_duration() const { return lease_duration_; }
 
     // --- pending write: claim first, allocate second ---
 
@@ -168,11 +168,11 @@ class LeaseManager {
      *         has allocated nothing at that point, which is the whole purpose
      *         of separating claim from allocation.
      */
-    tl::expected<UUID, ErrorCode> ReservePendingWrite(
+    tl::expected<UUID, ErrorCode> reserve_pending_write(
         std::string_view key, Clock::time_point deadline);
 
     /** Attach the allocated transaction to a matching, unexpired claim. */
-    tl::expected<void, ErrorCode> AttachPendingWriteTransaction(
+    tl::expected<void, ErrorCode> attach_pending_write_transaction(
         std::string_view key, const UUID& token, const UUID& tiler_id,
         std::variant<MutableBlock, CompletedBlock> transaction);
 
@@ -198,8 +198,8 @@ class LeaseManager {
      * @return the same error codes as TakePendingWrite, plus INVALID_WRITE if
      *         the claim has no transaction attached.
      */
-    tl::expected<DetachedPendingWrite, ErrorCode> DetachPendingWriteTransaction(
-        std::string_view key, const UUID& token);
+    tl::expected<DetachedPendingWrite, ErrorCode>
+    detach_pending_write_transaction(std::string_view key, const UUID& token);
 
     /**
      * @brief Remove the claim and hand back its record. Shared by commit,
@@ -207,11 +207,11 @@ class LeaseManager {
      * @return OBJECT_NOT_FOUND when absent, LEASE_EXPIRED when the deadline has
      *         passed, INVALID_WRITE on a token mismatch.
      */
-    tl::expected<PendingWriteLease, ErrorCode> TakePendingWrite(
+    tl::expected<PendingWriteLease, ErrorCode> take_pending_write(
         std::string_view key, const UUID& token);
 
     /** True if a live (unexpired) claim exists for `key`. */
-    bool HasPendingWrite(std::string_view key) const;
+    bool has_pending_write(std::string_view key) const;
 
     // --- pinned read ---
 
@@ -222,7 +222,7 @@ class LeaseManager {
      * Reusing the token only for an exact triple match is what stops a lease
      * from surviving a delete-and-recreate of the same key.
      */
-    tl::expected<PinLeaseResult, ErrorCode> Pin(ImmutableBlock block,
+    tl::expected<PinLeaseResult, ErrorCode> pin(ImmutableBlock block,
                                                 Clock::time_point deadline);
 
     /**
@@ -231,18 +231,18 @@ class LeaseManager {
      *         when it holds one but not under this token, LEASE_EXPIRED when
      *         the lease has already timed out.
      */
-    tl::expected<void, ErrorCode> Unpin(std::string_view key,
+    tl::expected<void, ErrorCode> unpin(std::string_view key,
                                         const UUID& token);
 
     /** Stop the scanner and drop every lease, destroying records unlocked. */
-    void StopAndDrain();
+    void stop_and_drain();
 
     // --- introspection (tests and metrics) ---
-    size_t PendingWriteCount() const;
-    size_t PinnedLeaseCount() const;
-    size_t PinnedTokenIndexSize() const;
+    size_t pending_write_count() const;
+    size_t pinned_lease_count() const;
+    size_t pinned_token_index_size() const;
     /** Force one expiry sweep instead of waiting for the scanner. */
-    size_t ScanExpiredNow();
+    size_t scan_expired_now();
 
    private:
     void scanner_main_();

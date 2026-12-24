@@ -67,11 +67,11 @@ class P2PLocalCopyEngine {
      * Init only; the registry is frozen once the manager starts. Registration
      * order is priority order, so anything added here outranks the defaults.
      */
-    tl::expected<void, ErrorCode> RegisterCopier(
+    tl::expected<void, ErrorCode> register_copier(
         std::unique_ptr<Copier> copier);
 
     /** Copy an entire source block into a destination block. */
-    tl::expected<void, ErrorCode> Copy(const ImmutableBlock& source,
+    tl::expected<void, ErrorCode> copy(const ImmutableBlock& source,
                                        MutableBlock& destination) const;
 
     /**
@@ -80,22 +80,22 @@ class P2PLocalCopyEngine {
      * The slices must cover the whole object; a short destination is an error
      * rather than a truncated read.
      */
-    tl::expected<void, ErrorCode> ReadToSlices(
+    tl::expected<void, ErrorCode> read_to_slices(
         const ImmutableBlock& source, const std::vector<Slice>& slices) const;
 
     /** Gather caller slices into a freshly allocated block. */
-    tl::expected<void, ErrorCode> WriteFromSlices(
+    tl::expected<void, ErrorCode> write_from_slices(
         const std::vector<Slice>& slices, MutableBlock& destination) const;
 
     /** Copy a block into a plain buffer (the staging path). */
-    tl::expected<void, ErrorCode> ReadToBuffer(const ImmutableBlock& source,
-                                               void* destination,
-                                               size_t size) const;
+    tl::expected<void, ErrorCode> read_to_buffer(const ImmutableBlock& source,
+                                                 void* destination,
+                                                 size_t size) const;
 
-    LocalCopyStats Stats() const;
+    LocalCopyStats stats() const;
 
     /** Which copiers are registered, in priority order. */
-    std::vector<CopierCapabilities> Describe() const;
+    std::vector<CopierCapabilities> describe() const;
 
    private:
     /** Route, run, and count. */

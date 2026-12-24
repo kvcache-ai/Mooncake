@@ -11,7 +11,7 @@ namespace mooncake {
 // Route metadata
 // ============================================================================
 
-std::optional<P2PStandbyRouteEntry> P2PStandbyMetadataStore::GetRoute(
+std::optional<P2PStandbyRouteEntry> P2PStandbyMetadataStore::get_route(
     const std::string& key) const {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = routes_.find(key);
@@ -21,18 +21,18 @@ std::optional<P2PStandbyRouteEntry> P2PStandbyMetadataStore::GetRoute(
     return it->second;
 }
 
-bool P2PStandbyMetadataStore::RouteExists(const std::string& key) const {
+bool P2PStandbyMetadataStore::route_exists(const std::string& key) const {
     std::lock_guard<std::mutex> lock(mutex_);
     return routes_.find(key) != routes_.end();
 }
 
-size_t P2PStandbyMetadataStore::GetRouteKeyCount() const {
+size_t P2PStandbyMetadataStore::get_route_key_count() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return routes_.size();
 }
 
-void P2PStandbyMetadataStore::RestoreRoute(const std::string& key,
-                                           const P2PStandbyRouteEntry& route) {
+void P2PStandbyMetadataStore::restore_route(const std::string& key,
+                                            const P2PStandbyRouteEntry& route) {
     std::lock_guard<std::mutex> lock(mutex_);
     routes_[key] = route;
 }
@@ -41,10 +41,10 @@ void P2PStandbyMetadataStore::RestoreRoute(const std::string& key,
 // P2P-specific operations
 // ============================================================================
 
-bool P2PStandbyMetadataStore::PublishRoute(const std::string& key,
-                                           const P2PRouteLocation& location,
-                                           uint64_t object_size,
-                                           uint64_t sequence_id) {
+bool P2PStandbyMetadataStore::publish_route(const std::string& key,
+                                            const P2PRouteLocation& location,
+                                            uint64_t object_size,
+                                            uint64_t sequence_id) {
     if (object_size == 0) {
         LOG(ERROR) << "Standby rejected zero-sized route"
                    << ", key=" << key;
@@ -83,8 +83,8 @@ bool P2PStandbyMetadataStore::PublishRoute(const std::string& key,
     return true;
 }
 
-void P2PStandbyMetadataStore::WithdrawRoute(const std::string& key,
-                                            const P2PRouteLocation& location) {
+void P2PStandbyMetadataStore::withdraw_route(const std::string& key,
+                                             const P2PRouteLocation& location) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = routes_.find(key);
     if (it == routes_.end()) {
@@ -103,7 +103,7 @@ void P2PStandbyMetadataStore::WithdrawRoute(const std::string& key,
     }
 }
 
-void P2PStandbyMetadataStore::RegisterClient(
+void P2PStandbyMetadataStore::register_client(
     const UUID& client_id, const std::string& ip_address, uint16_t rpc_port,
     const std::vector<P2PSegment>& segments) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -112,7 +112,7 @@ void P2PStandbyMetadataStore::RegisterClient(
     info.ip_address = ip_address;
     info.rpc_port = rpc_port;
     // Merge segments instead of overwriting to preserve segments added by
-    // out-of-order MountSegment (MOUNT_SEGMENT) calls that arrived before
+    // out-of-order mount_segment (MOUNT_SEGMENT) calls that arrived before
     // REGISTER_CLIENT.
     for (const auto& seg : segments) {
         if (std::find_if(info.segments.begin(), info.segments.end(),
@@ -129,7 +129,7 @@ void P2PStandbyMetadataStore::RegisterClient(
             << " segments=" << segments.size();
 }
 
-void P2PStandbyMetadataStore::UnregisterClient(const UUID& client_id) {
+void P2PStandbyMetadataStore::unregister_client(const UUID& client_id) {
     std::lock_guard<std::mutex> lock(mutex_);
     clients_.erase(client_id);
 
@@ -150,8 +150,8 @@ void P2PStandbyMetadataStore::UnregisterClient(const UUID& client_id) {
             << "client=" << client_id.first << ":" << client_id.second;
 }
 
-void P2PStandbyMetadataStore::MountSegment(const UUID& client_id,
-                                           const P2PSegment& segment) {
+void P2PStandbyMetadataStore::mount_segment(const UUID& client_id,
+                                            const P2PSegment& segment) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto& info = clients_[client_id];
     info.client_id = client_id;  // In case client wasn't registered yet
@@ -172,7 +172,8 @@ void P2PStandbyMetadataStore::MountSegment(const UUID& client_id,
             << " total_segments=" << info.segments.size();
 }
 
-void P2PStandbyMetadataStore::UnmountSegment(const P2PRouteLocation& location) {
+void P2PStandbyMetadataStore::unmount_segment(
+    const P2PRouteLocation& location) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto client = clients_.find(location.client_id);
     if (client != clients_.end()) {
@@ -189,7 +190,7 @@ void P2PStandbyMetadataStore::UnmountSegment(const P2PRouteLocation& location) {
             << location.client_id.second;
 }
 
-void P2PStandbyMetadataStore::RemoveAllMetadata() {
+void P2PStandbyMetadataStore::remove_all_metadata() {
     std::lock_guard<std::mutex> lock(mutex_);
     routes_.clear();
     clients_.clear();
@@ -201,7 +202,7 @@ void P2PStandbyMetadataStore::RemoveAllMetadata() {
 // ============================================================================
 
 P2PStandbyMetadataStore::ExportedMetadata
-P2PStandbyMetadataStore::ExportMetadata() const {
+P2PStandbyMetadataStore::export_metadata() const {
     std::lock_guard<std::mutex> lock(mutex_);
     ExportedMetadata result;
     result.routes = routes_;
@@ -209,7 +210,7 @@ P2PStandbyMetadataStore::ExportMetadata() const {
     return result;
 }
 
-void P2PStandbyMetadataStore::RestoreMetadata(ExportedMetadata metadata) {
+void P2PStandbyMetadataStore::restore_metadata(ExportedMetadata metadata) {
     std::lock_guard<std::mutex> lock(mutex_);
     routes_ = std::move(metadata.routes);
     clients_ = std::move(metadata.clients);
@@ -217,7 +218,7 @@ void P2PStandbyMetadataStore::RestoreMetadata(ExportedMetadata metadata) {
             << ", routes=" << routes_.size() << ", clients=" << clients_.size();
 }
 
-std::vector<std::string> P2PStandbyMetadataStore::ListRouteKeys() const {
+std::vector<std::string> P2PStandbyMetadataStore::list_route_keys() const {
     std::lock_guard<std::mutex> lock(mutex_);
     std::vector<std::string> keys;
     keys.reserve(routes_.size());
@@ -227,7 +228,7 @@ std::vector<std::string> P2PStandbyMetadataStore::ListRouteKeys() const {
     return keys;
 }
 
-std::vector<UUID> P2PStandbyMetadataStore::ListClientIds() const {
+std::vector<UUID> P2PStandbyMetadataStore::list_client_ids() const {
     std::lock_guard<std::mutex> lock(mutex_);
     std::vector<UUID> ids;
     ids.reserve(clients_.size());
@@ -237,7 +238,7 @@ std::vector<UUID> P2PStandbyMetadataStore::ListClientIds() const {
     return ids;
 }
 
-std::optional<P2PStandbyClientInfo> P2PStandbyMetadataStore::GetClientInfo(
+std::optional<P2PStandbyClientInfo> P2PStandbyMetadataStore::get_client_info(
     const UUID& client_id) const {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = clients_.find(client_id);
@@ -252,13 +253,13 @@ std::optional<P2PStandbyClientInfo> P2PStandbyMetadataStore::GetClientInfo(
 // ============================================================================
 
 std::unordered_map<std::string, P2PStandbyRouteEntry>
-P2PStandbyMetadataStore::GetRoutes() const {
+P2PStandbyMetadataStore::get_routes() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return routes_;
 }
 
 std::unordered_map<UUID, P2PStandbyClientInfo, boost::hash<UUID>>
-P2PStandbyMetadataStore::GetClients() const {
+P2PStandbyMetadataStore::get_clients() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return clients_;
 }

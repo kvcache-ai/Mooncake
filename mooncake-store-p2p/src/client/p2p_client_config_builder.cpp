@@ -9,7 +9,7 @@ std::string P2PClientConfigBuilder::resolve_runtime_config_source_(
     if (!runtime_config.empty()) {
         return runtime_config;
     }
-    return Environ::Process().Get("MC_RUNTIME_CONFIG").value_or("");
+    return Environ::Process().get("MC_RUNTIME_CONFIG").value_or("");
 }
 
 }  // namespace mooncake

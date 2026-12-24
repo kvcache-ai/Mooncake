@@ -134,7 +134,7 @@ BinAllocator::BinAllocator(uint32 size, uint32 init_capacity,
     if (sizeof(NodeIndex) == 2) {
         ASSERT(max_capacity_ <= 65536);
     }
-    Reset();
+    reset();
 }
 
 BinAllocator::BinAllocator(BinAllocator&& other)
@@ -157,7 +157,7 @@ BinAllocator::BinAllocator(BinAllocator&& other)
     other.used_bins_top_ = 0;
 }
 
-void BinAllocator::Reset() {
+void BinAllocator::reset() {
     free_storage_ = 0;
     used_bins_top_ = 0;
     free_offset_ = 0;
@@ -185,7 +185,7 @@ void BinAllocator::Reset() {
     insert_node_into_bin_(size_, 0);
 }
 
-OffsetAllocation BinAllocator::Allocate(uint32 size) {
+OffsetAllocation BinAllocator::allocate(uint32 size) {
     // Out of allocations?
     if (free_offset_ == max_capacity_) {
         return OffsetAllocation(OffsetAllocation::NO_SPACE,
@@ -287,7 +287,7 @@ OffsetAllocation BinAllocator::Allocate(uint32 size) {
     return OffsetAllocation(node.data_offset, node_index);
 }
 
-uint32 BinAllocator::Free(OffsetAllocation allocation) {
+uint32 BinAllocator::free(OffsetAllocation allocation) {
     ASSERT(allocation.metadata_ != OffsetAllocation::NO_SPACE);
     if (nodes_.empty()) return 0;
 
@@ -440,14 +440,14 @@ void BinAllocator::remove_node_from_bin_(uint32 node_index) {
 #endif
 }
 
-uint32 BinAllocator::AllocationSize(OffsetAllocation allocation) const {
+uint32 BinAllocator::allocation_size(OffsetAllocation allocation) const {
     if (allocation.metadata_ == OffsetAllocation::NO_SPACE) return 0;
     if (nodes_.empty()) return 0;
 
     return nodes_[allocation.metadata_].data_size;
 }
 
-OffsetAllocStorageReport BinAllocator::StorageReport() const {
+OffsetAllocStorageReport BinAllocator::storage_report() const {
     uint32 largest_free_region = 0;
     uint32 free_storage = 0;
 
@@ -468,7 +468,7 @@ OffsetAllocStorageReport BinAllocator::StorageReport() const {
             .largest_free_region = largest_free_region};
 }
 
-OffsetAllocStorageReportFull BinAllocator::StorageReportFull() const {
+OffsetAllocStorageReportFull BinAllocator::storage_report_full() const {
     OffsetAllocStorageReportFull report;
     for (uint32 i = 0; i < NUM_LEAF_BINS; i++) {
         uint32 count = 0;
@@ -545,7 +545,7 @@ static uint64_t CalculateMultiplier(size_t size) {
 }
 
 // Thread-safe OffsetAllocator implementation
-std::shared_ptr<OffsetAllocator> OffsetAllocator::Create(uint64_t base,
+std::shared_ptr<OffsetAllocator> OffsetAllocator::create(uint64_t base,
                                                          size_t size,
                                                          uint32 init_capacity,
                                                          uint32 max_capacity) {
@@ -562,11 +562,11 @@ OffsetAllocator::OffsetAllocator(uint64_t base, size_t size,
     allocator_ = std::make_unique<BinAllocator>(size >> multiplier_bits_,
                                                 init_capacity, max_capacity);
     largest_free_region_.store(
-        allocator_->StorageReport().largest_free_region << multiplier_bits_,
+        allocator_->storage_report().largest_free_region << multiplier_bits_,
         std::memory_order_relaxed);
 }
 
-std::optional<OffsetAllocationHandle> OffsetAllocator::Allocate(size_t size) {
+std::optional<OffsetAllocationHandle> OffsetAllocator::allocate(size_t size) {
     if (size == 0) {
         return std::nullopt;
     }
@@ -575,7 +575,7 @@ std::optional<OffsetAllocationHandle> OffsetAllocator::Allocate(size_t size) {
     // highest free-bin boundary rounds up to a higher bin and cannot fit. The
     // cached value is only a fast-fail hint: a stale larger value merely falls
     // through to the mutex-protected allocator.
-    if (size > GetLargestFreeRegion()) {
+    if (size > get_largest_free_region()) {
         return std::nullopt;
     }
 
@@ -594,8 +594,8 @@ std::optional<OffsetAllocationHandle> OffsetAllocator::Allocate(size_t size) {
         return std::nullopt;
     }
 
-    OffsetAllocation allocation = allocator_->Allocate(fake_size);
-    if (allocation.IsNoSpace()) {
+    OffsetAllocation allocation = allocator_->allocate(fake_size);
+    if (allocation.is_no_space()) {
         // A request can pass the conservative hint but still fail because
         // the allocator state changed concurrently. Tighten the hint after
         // observing the authoritative state under the mutex.
@@ -614,7 +614,7 @@ std::optional<OffsetAllocationHandle> OffsetAllocator::Allocate(size_t size) {
     allocated_num_++;
 
     const uint64_t real_base =
-        base_ + (allocation.GetOffset() << multiplier_bits_);
+        base_ + (allocation.get_offset() << multiplier_bits_);
     guard.unlock();
 
     // Handle construction and weak_ptr reference-counting do not access
@@ -625,23 +625,23 @@ std::optional<OffsetAllocationHandle> OffsetAllocator::Allocate(size_t size) {
                                   size);
 }
 
-OffsetAllocStorageReport OffsetAllocator::StorageReport() const {
+OffsetAllocStorageReport OffsetAllocator::storage_report() const {
     MutexLocker guard(&mutex_);
     if (!allocator_) {
         return {0, 0};
     }
-    OffsetAllocStorageReport report = allocator_->StorageReport();
+    OffsetAllocStorageReport report = allocator_->storage_report();
     return {report.total_free_space << multiplier_bits_,
             report.largest_free_region << multiplier_bits_};
 }
 
-OffsetAllocStorageReportFull OffsetAllocator::StorageReportFull() const {
+OffsetAllocStorageReportFull OffsetAllocator::storage_report_full() const {
     MutexLocker lock(&mutex_);
     if (!allocator_) {
         OffsetAllocStorageReportFull report{};
         return report;
     }
-    OffsetAllocStorageReportFull report = allocator_->StorageReportFull();
+    OffsetAllocStorageReportFull report = allocator_->storage_report_full();
     for (uint32 i = 0; i < NUM_LEAF_BINS; i++) {
         report.free_regions[i] = {
             .size = report.free_regions[i].size << multiplier_bits_,
@@ -656,7 +656,7 @@ OffsetAllocatorMetrics OffsetAllocator::get_metrics_internal_() const {
     }
 
     // Get basic storage report
-    OffsetAllocStorageReport basic_report = allocator_->StorageReport();
+    OffsetAllocStorageReport basic_report = allocator_->storage_report();
     return {
         allocated_size_,  // allocated_size_
         allocated_num_,   // allocated_num_
@@ -667,14 +667,14 @@ OffsetAllocatorMetrics OffsetAllocator::get_metrics_internal_() const {
     };
 }
 
-OffsetAllocatorMetrics OffsetAllocator::GetMetrics() const {
+OffsetAllocatorMetrics OffsetAllocator::get_metrics() const {
     MutexLocker guard(&mutex_);
     return get_metrics_internal_();
 }
 
 void OffsetAllocator::refresh_largest_free_region_() {
     const uint64_t largest_free_region =
-        allocator_ ? allocator_->StorageReport().largest_free_region
+        allocator_ ? allocator_->storage_report().largest_free_region
                          << multiplier_bits_
                    : 0;
     largest_free_region_.store(largest_free_region, std::memory_order_relaxed);
@@ -693,7 +693,7 @@ void OffsetAllocator::free_allocation_(const OffsetAllocation& allocation,
         const bool was_out_of_nodes =
             allocator_->free_offset_ == allocator_->max_capacity_;
         const uint64_t freed_region =
-            static_cast<uint64_t>(allocator_->Free(allocation))
+            static_cast<uint64_t>(allocator_->free(allocation))
             << multiplier_bits_;
         if (largest_free_region_tightened_ && was_out_of_nodes &&
             freed_region != 0) {

@@ -33,7 +33,7 @@ P2PLocalCopyEngine::P2PLocalCopyEngine(const LocalTransferConfig& config,
     // it.
     if (config.mode == LocalTransferMode::TE) {
         if (coordinator != nullptr && !config.te_endpoint.empty()) {
-            (void)registry_.Register(
+            (void)registry_.register_copier(
                 CreateTransferEngineCopier(coordinator, config.te_endpoint));
         } else {
             LOG(WARNING)
@@ -43,18 +43,18 @@ P2PLocalCopyEngine::P2PLocalCopyEngine(const LocalTransferConfig& config,
                 << " is available; local copies will use the memory paths";
         }
     }
-    (void)registry_.Register(CreateDramMemcpyCopier());
+    (void)registry_.register_copier(CreateDramMemcpyCopier());
     // Last: it accepts everything, so anything registered after it would be
     // unreachable.
-    (void)registry_.Register(
+    (void)registry_.register_copier(
         CreateStagedReadWriteCopier(copier_config_.staging_buffer_bytes > 0
                                         ? copier_config_.staging_buffer_bytes
                                         : DEFAULT_CHUNK_BYTES));
 }
 
-tl::expected<void, ErrorCode> P2PLocalCopyEngine::RegisterCopier(
+tl::expected<void, ErrorCode> P2PLocalCopyEngine::register_copier(
     std::unique_ptr<Copier> copier) {
-    return registry_.Register(std::move(copier));
+    return registry_.register_copier(std::move(copier));
 }
 
 tl::expected<void, ErrorCode> P2PLocalCopyEngine::run_(
@@ -67,10 +67,10 @@ tl::expected<void, ErrorCode> P2PLocalCopyEngine::run_(
     CopyRequest bounded = request;
     if (!bounded.deadline.has_value() &&
         copier_config_.copy_timeout > std::chrono::milliseconds::zero()) {
-        bounded.deadline = clock_->Now() + copier_config_.copy_timeout;
+        bounded.deadline = clock_->now() + copier_config_.copy_timeout;
     }
     const CopyRequest& effective = bounded;
-    Copier* copier = registry_.Route(effective.source, effective.destination);
+    Copier* copier = registry_.route(effective.source, effective.destination);
     if (copier == nullptr) {
         // The staged copier accepts every pair, so reaching this means the
         // registry was built wrong rather than that the pair is exotic.
@@ -80,48 +80,48 @@ tl::expected<void, ErrorCode> P2PLocalCopyEngine::run_(
                    << ToString(effective.destination.domain) << " copy";
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    const CopyResult result = copier->Copy(effective);
+    const CopyResult result = copier->copy(effective);
     copies_.fetch_add(1, std::memory_order_relaxed);
     bytes_.fetch_add(result.copied_bytes, std::memory_order_relaxed);
-    if (!result.Ok()) {
+    if (!result.ok()) {
         failures_.fetch_add(1, std::memory_order_relaxed);
         return tl::make_unexpected(result.status);
     }
     return {};
 }
 
-tl::expected<void, ErrorCode> P2PLocalCopyEngine::Copy(
+tl::expected<void, ErrorCode> P2PLocalCopyEngine::copy(
     const ImmutableBlock& source, MutableBlock& destination) const {
     if (!source || !destination) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    const size_t total = source.Size();
-    if (destination.Size() < total) {
+    const size_t total = source.size();
+    if (destination.size() < total) {
         LOG(ERROR) << "Copy destination is too small, required=" << total
-                   << ", provided=" << destination.Size();
+                   << ", provided=" << destination.size();
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    BlockDataHandle* from = source.DataHandleForCopy();
-    BlockDataHandle* into = destination.DataHandleForCopy();
+    BlockDataHandle* from = source.data_handle_for_copy();
+    BlockDataHandle* into = destination.data_handle_for_copy();
     if (from == nullptr || into == nullptr) {
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
 
     CopyRequest request;
-    request.source = CopyEndpoint::FromHandle(*from, 0, total, UUID{0, 0});
+    request.source = CopyEndpoint::from_handle(*from, 0, total, UUID{0, 0});
     request.destination =
-        CopyEndpoint::FromHandle(*into, 0, destination.Size(), UUID{0, 0});
+        CopyEndpoint::from_handle(*into, 0, destination.size(), UUID{0, 0});
     request.length = total;
     return run_(request);
 }
 
-tl::expected<void, ErrorCode> P2PLocalCopyEngine::ReadToSlices(
+tl::expected<void, ErrorCode> P2PLocalCopyEngine::read_to_slices(
     const ImmutableBlock& source, const std::vector<Slice>& slices) const {
     if (!source) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    BlockDataHandle* from = source.DataHandleForCopy();
+    BlockDataHandle* from = source.data_handle_for_copy();
     if (from == nullptr) return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
 
-    const size_t total = source.Size();
+    const size_t total = source.size();
     size_t offset = 0;
     for (const auto& slice : slices) {
         if (offset >= total) break;
@@ -133,8 +133,8 @@ tl::expected<void, ErrorCode> P2PLocalCopyEngine::ReadToSlices(
         }
         CopyRequest request;
         request.source =
-            CopyEndpoint::FromHandle(*from, offset, chunk, UUID{0, 0});
-        request.destination = CopyEndpoint::FromHost(slice.ptr, chunk);
+            CopyEndpoint::from_handle(*from, offset, chunk, UUID{0, 0});
+        request.destination = CopyEndpoint::from_host(slice.ptr, chunk);
         if (config_.mode == LocalTransferMode::TE) {
             // The caller keeps the GET destination registered for TE writes.
             // Only the part of this slice covered by the object is transferred.
@@ -154,13 +154,13 @@ tl::expected<void, ErrorCode> P2PLocalCopyEngine::ReadToSlices(
     return {};
 }
 
-tl::expected<void, ErrorCode> P2PLocalCopyEngine::WriteFromSlices(
+tl::expected<void, ErrorCode> P2PLocalCopyEngine::write_from_slices(
     const std::vector<Slice>& slices, MutableBlock& destination) const {
     if (!destination) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    BlockDataHandle* into = destination.DataHandleForCopy();
+    BlockDataHandle* into = destination.data_handle_for_copy();
     if (into == nullptr) return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
 
-    const size_t capacity = destination.Size();
+    const size_t capacity = destination.size();
     size_t offset = 0;
     for (const auto& slice : slices) {
         if (slice.size == 0) continue;
@@ -174,9 +174,9 @@ tl::expected<void, ErrorCode> P2PLocalCopyEngine::WriteFromSlices(
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
         CopyRequest request;
-        request.source = CopyEndpoint::FromHost(slice.ptr, slice.size);
+        request.source = CopyEndpoint::from_host(slice.ptr, slice.size);
         request.destination =
-            CopyEndpoint::FromHandle(*into, offset, slice.size, UUID{0, 0});
+            CopyEndpoint::from_handle(*into, offset, slice.size, UUID{0, 0});
         request.length = slice.size;
         auto copied = run_(request);
         if (!copied) return copied;
@@ -195,40 +195,40 @@ tl::expected<void, ErrorCode> P2PLocalCopyEngine::WriteFromSlices(
     return {};
 }
 
-tl::expected<void, ErrorCode> P2PLocalCopyEngine::ReadToBuffer(
+tl::expected<void, ErrorCode> P2PLocalCopyEngine::read_to_buffer(
     const ImmutableBlock& source, void* destination, size_t size) const {
     if (!source || destination == nullptr) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    if (size < source.Size()) {
+    if (size < source.size()) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    BlockDataHandle* from = source.DataHandleForCopy();
+    BlockDataHandle* from = source.data_handle_for_copy();
     if (from == nullptr) return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
 
     CopyRequest request;
     request.source =
-        CopyEndpoint::FromHandle(*from, 0, source.Size(), UUID{0, 0});
-    request.destination = CopyEndpoint::FromHost(destination, size);
-    request.length = source.Size();
+        CopyEndpoint::from_handle(*from, 0, source.size(), UUID{0, 0});
+    request.destination = CopyEndpoint::from_host(destination, size);
+    request.length = source.size();
     return run_(request);
 }
 
-LocalCopyStats P2PLocalCopyEngine::Stats() const {
+LocalCopyStats P2PLocalCopyEngine::stats() const {
     LocalCopyStats stats;
     stats.copies = copies_.load(std::memory_order_relaxed);
     stats.bytes = bytes_.load(std::memory_order_relaxed);
     stats.failures = failures_.load(std::memory_order_relaxed);
     stats.unroutable = unroutable_.load(std::memory_order_relaxed);
-    for (const auto& capabilities : registry_.Describe()) {
+    for (const auto& capabilities : registry_.describe()) {
         stats.copier_names.push_back(capabilities.name);
     }
-    stats.copier_uses = registry_.Uses();
+    stats.copier_uses = registry_.uses();
     return stats;
 }
 
-std::vector<CopierCapabilities> P2PLocalCopyEngine::Describe() const {
-    return registry_.Describe();
+std::vector<CopierCapabilities> P2PLocalCopyEngine::describe() const {
+    return registry_.describe();
 }
 
 }  // namespace mooncake

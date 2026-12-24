@@ -5,10 +5,10 @@
 
 namespace mooncake {
 
-size_t P2PRouteData::Serialize(
+size_t P2PRouteData::serialize(
     void* dest, std::string_view key,
     const std::vector<P2PRouteDescriptor>& replicas) {
-    size_t record_size = P2PRouteData::CalculateSize(replicas.size());
+    size_t record_size = P2PRouteData::calculate_size(replicas.size());
     char* base_ptr = reinterpret_cast<char*>(dest);
     auto* record = reinterpret_cast<P2PRouteData*>(base_ptr);
     char* key_ptr = base_ptr + record_size;
@@ -71,7 +71,7 @@ RouteCache::RouteCache(size_t max_memory_bytes, uint64_t ttl_ms)
     for (size_t i = 0; i < shard_count_; ++i) {
         auto& shard = *shards_[i];
         shard.base_addr = static_cast<char*>(base_all_) + i * per_shard_bytes;
-        shard.allocator = offset_allocator::OffsetAllocator::Create(
+        shard.allocator = offset_allocator::OffsetAllocator::create(
             reinterpret_cast<uintptr_t>(shard.base_addr), per_shard_bytes,
             static_cast<uint32_t>(nodes_per_shard_),
             static_cast<uint32_t>(2 * nodes_per_shard_));
@@ -80,7 +80,7 @@ RouteCache::RouteCache(size_t max_memory_bytes, uint64_t ttl_ms)
             std::make_unique<std::atomic<Node*>[]>(buckets_per_shard_);
 
         // Initialize Node memory pool
-        shard.nodes.Init(nodes_per_shard_);
+        shard.nodes.init(nodes_per_shard_);
     }
 
     // Initialize EBR reader slots
@@ -122,13 +122,13 @@ uint64_t RouteCache::compute_safe_epoch_() const {
 }
 
 // Lock-Free Read, EBR PROTECTION MODEL:
-// 1. [Function Execution]: Within Get(), the Reader is protected by the
+// 1. [Function Execution]: Within get(), the Reader is protected by the
 //    EpochGuard. Nodes will not be recycled until all readers that observed
 //    them have exited their epoch.
-// 2. [Return Handle]: After Get() returns, the Caller is protected by
+// 2. [Return Handle]: After get() returns, the Caller is protected by
 //    the shared_ptr within P2PRouteHandle. Even if the Node is recycled, the
 //    underlying P2PRouteData memory remains valid and unchanged.
-P2PRouteHandle RouteCache::Get(std::string_view key) NO_THREAD_SAFETY_ANALYSIS {
+P2PRouteHandle RouteCache::get(std::string_view key) NO_THREAD_SAFETY_ANALYSIS {
     EpochGuard guard(this);
 
     size_t hash_val = std::hash<std::string_view>{}(key);
@@ -141,8 +141,8 @@ P2PRouteHandle RouteCache::Get(std::string_view key) NO_THREAD_SAFETY_ANALYSIS {
     auto result = find_node_in_bucket_(shard, bucket_idx, key.data(),
                                        (uint32_t)key.length());
     Node* curr = result.second;
-    if (curr && curr->IsActive(now_count)) {
-        auto handle = curr->GetHandle();
+    if (curr && curr->is_active(now_count)) {
+        auto handle = curr->get_handle();
 
         if (handle) {
             // Apply read-before-write strategy to avoid excessive cache-line
@@ -172,7 +172,7 @@ P2PRouteHandle RouteCache::Get(std::string_view key) NO_THREAD_SAFETY_ANALYSIS {
                 }
             }
 
-            auto* ptr = handle->Ptr();
+            auto* ptr = handle->ptr();
             if (ptr) {
                 return P2PRouteHandle(
                     reinterpret_cast<const P2PRouteData*>(ptr),
@@ -184,7 +184,7 @@ P2PRouteHandle RouteCache::Get(std::string_view key) NO_THREAD_SAFETY_ANALYSIS {
     return P2PRouteHandle();
 }
 
-void RouteCache::Replace(std::string_view key,
+void RouteCache::replace(std::string_view key,
                          const std::vector<P2PRouteDescriptor>& replicas)
     NO_THREAD_SAFETY_ANALYSIS {
     size_t hash_val = std::hash<std::string_view>{}(key);
@@ -193,7 +193,7 @@ void RouteCache::Replace(std::string_view key,
 
     MutexLocker lock(&shard.mtx, false);
     int retries = 0;
-    while (!lock.TryLock()) {
+    while (!lock.try_lock()) {
         if (++retries >= MAX_TRY_LOCK_RETRIES) {
             return;
         }
@@ -203,7 +203,7 @@ void RouteCache::Replace(std::string_view key,
     inner_put_(shard, bucket_idx, hash_val, key, replicas, false);
 }
 
-void RouteCache::Upsert(std::string_view key,
+void RouteCache::upsert(std::string_view key,
                         const std::vector<P2PRouteDescriptor>& replicas)
     NO_THREAD_SAFETY_ANALYSIS {
     size_t hash_val = std::hash<std::string_view>{}(key);
@@ -212,7 +212,7 @@ void RouteCache::Upsert(std::string_view key,
 
     MutexLocker lock(&shard.mtx, false);
     int retries = 0;
-    while (!lock.TryLock()) {
+    while (!lock.try_lock()) {
         if (++retries >= MAX_TRY_LOCK_RETRIES) {
             return;
         }
@@ -233,7 +233,7 @@ void RouteCache::inner_put_(Shard& shard, size_t bucket_idx, size_t hash_val,
     Node* target_old_node = result.second;
 
     auto now = std::chrono::steady_clock::now().time_since_epoch().count();
-    if (target_old_node && !target_old_node->IsActive(now)) {
+    if (target_old_node && !target_old_node->is_active(now)) {
         retire_node_(shard, prev, target_old_node, bucket_idx);
         target_old_node = nullptr;
     }
@@ -246,7 +246,7 @@ void RouteCache::inner_put_(Shard& shard, size_t bucket_idx, size_t hash_val,
         final_replicas = replicas;
     }
 
-    size_t record_size = P2PRouteData::CalculateSize(final_replicas.size());
+    size_t record_size = P2PRouteData::calculate_size(final_replicas.size());
     size_t total_alloc_size = record_size + key.length() + 1;
 
     // 3. Acquire Resources
@@ -257,8 +257,8 @@ void RouteCache::inner_put_(Shard& shard, size_t bucket_idx, size_t hash_val,
     }
 
     // 4. Serialize Data
-    P2PRouteData::Serialize(handle_opt->Ptr(), key, final_replicas);
-    char* key_ptr = reinterpret_cast<char*>(handle_opt->Ptr()) + record_size;
+    P2PRouteData::serialize(handle_opt->ptr(), key, final_replicas);
+    char* key_ptr = reinterpret_cast<char*>(handle_opt->ptr()) + record_size;
 
     auto handle = std::make_shared<offset_allocator::OffsetAllocationHandle>(
         std::move(*handle_opt));
@@ -267,7 +267,7 @@ void RouteCache::inner_put_(Shard& shard, size_t bucket_idx, size_t hash_val,
                   std::chrono::milliseconds(ttl_ms_))
                   .count();
 
-    new_node->Init(key_ptr, (uint32_t)key.length(), hash_val, handle,
+    new_node->init(key_ptr, (uint32_t)key.length(), hash_val, handle,
                    deadline_count);
 
     // 5. Commit Update and Retire Old Node
@@ -281,9 +281,9 @@ void RouteCache::inner_put_(Shard& shard, size_t bucket_idx, size_t hash_val,
     shard.buckets[bucket_idx].store(new_node, std::memory_order_release);
 }
 
-void RouteCache::RemoveReplica(std::string_view key,
-                               const std::vector<P2PRouteDescriptor>&
-                                   remove_replicas) NO_THREAD_SAFETY_ANALYSIS {
+void RouteCache::remove_replica(std::string_view key,
+                                const std::vector<P2PRouteDescriptor>&
+                                    remove_replicas) NO_THREAD_SAFETY_ANALYSIS {
     size_t hash_val = std::hash<std::string_view>{}(key);
     auto& shard = *shards_[hash_val % shard_count_];
     size_t bucket_idx = hash_val % buckets_per_shard_;
@@ -291,7 +291,7 @@ void RouteCache::RemoveReplica(std::string_view key,
 
     MutexLocker lock(&shard.mtx, false);
 
-    if (!lock.TryLock()) {
+    if (!lock.try_lock()) {
         // the EpochGuard ensures that the node's key and key_len won't be
         // cleared by sync_gc_ while we traverse the bucket chain.
         EpochGuard guard(this);
@@ -299,8 +299,8 @@ void RouteCache::RemoveReplica(std::string_view key,
         auto result = find_node_in_bucket_(shard, bucket_idx, key.data(),
                                            (uint32_t)key.length());
         Node* curr = result.second;
-        if (curr && curr->IsActive(now)) {
-            curr->MarkDeleted();
+        if (curr && curr->is_active(now)) {
+            curr->mark_deleted();
         }
         return;
     }
@@ -310,7 +310,7 @@ void RouteCache::RemoveReplica(std::string_view key,
     Node* prev = result.first;
     Node* curr = result.second;
 
-    if (!curr || !curr->IsActive(now)) {
+    if (!curr || !curr->is_active(now)) {
         if (curr) retire_node_(shard, prev, curr, bucket_idx);
         return;
     }
@@ -318,9 +318,9 @@ void RouteCache::RemoveReplica(std::string_view key,
     std::vector<P2PRouteDescriptor> remaining;
     build_replica_list_(curr, {}, remove_replicas, remaining);
 
-    if (auto handle = curr->GetHandle()) {
+    if (auto handle = curr->get_handle()) {
         const auto* old_rec =
-            reinterpret_cast<const P2PRouteData*>(handle->Ptr());
+            reinterpret_cast<const P2PRouteData*>(handle->ptr());
         if (remaining.size() == old_rec->count) return;
     }
 
@@ -342,7 +342,7 @@ void RouteCache::build_replica_list_(
     auto handle = old_node->handle;
     if (!old_node || !handle) return;
 
-    const auto* old_rec = reinterpret_cast<const P2PRouteData*>(handle->Ptr());
+    const auto* old_rec = reinterpret_cast<const P2PRouteData*>(handle->ptr());
     for (size_t i = 0; i < old_rec->count; ++i) {
         const auto& old_item = old_rec->data()[i];
 
@@ -380,7 +380,7 @@ void RouteCache::build_replica_list_(
 
 // Returns {prev, node} for a given key in the bucket.
 // Performance-critical: Keep the chain short and avoid complex comparisons.
-std::pair<RouteCache::Node*, RouteCache::Node*>
+std::pair<RouteCache::node*, RouteCache::node*>
 RouteCache::find_node_in_bucket_(Shard& shard, size_t bucket_idx,
                                  const char* key_ptr, uint32_t key_len)
     REQUIRES(shard.mtx) {
@@ -419,7 +419,7 @@ void RouteCache::retire_node_(Shard& shard, Node* prev, Node* node,
     }
 
     // 2. Mark deleted and enqueue for EBR reclamation
-    node->MarkDeleted();
+    node->mark_deleted();
     uint64_t current_epoch = global_epoch_.load(std::memory_order_acquire);
     shard.pending_deletes.push_back({node, current_epoch});
 }
@@ -429,12 +429,12 @@ bool RouteCache::acquire_resource_(
     std::optional<offset_allocator::OffsetAllocationHandle>& out_handle)
     REQUIRES(shard.mtx) {
     auto try_once = [&]() -> bool {
-        Node* node = shard.nodes.Pop();
+        Node* node = shard.nodes.pop();
         if (!node) return false;
 
-        auto handle_opt = shard.allocator->Allocate(total_size);
+        auto handle_opt = shard.allocator->allocate(total_size);
         if (!handle_opt) {
-            shard.nodes.Push(node);
+            shard.nodes.push(node);
             return false;
         }
         *out_node = node;
@@ -471,10 +471,10 @@ size_t RouteCache::evict_(RouteCache::Shard& shard, size_t goal_free_count)
             // If it's not yet allocated (no key), skip
             if (!node->key) continue;
 
-            bool is_deleted = node->IsDeleted();
+            bool is_deleted = node->is_deleted();
 
             if (!is_deleted) {
-                if (pass == 0 && node->IsActive(now) &&
+                if (pass == 0 && node->is_active(now) &&
                     node->accessed.load(std::memory_order_relaxed)) {
                     node->accessed.store(false, std::memory_order_relaxed);
                     continue;  // Give second chance
@@ -545,7 +545,7 @@ void RouteCache::gc_loop_() NO_THREAD_SAFETY_ANALYSIS {
             if (shard.gc_skip_count >= MAX_GC_SKIP_COUNT) {
                 lock.lock();
             } else {
-                if (!lock.TryLock()) {
+                if (!lock.try_lock()) {
                     shard.gc_skip_count++;
                     continue;
                 }
@@ -556,7 +556,7 @@ void RouteCache::gc_loop_() NO_THREAD_SAFETY_ANALYSIS {
             sync_gc_(shard);
 
             // 2. Double-watermark Check
-            auto metrics = shard.allocator->GetMetrics();
+            auto metrics = shard.allocator->get_metrics();
             double node_usage =
                 1.0 - (double)shard.nodes.free_count / nodes_per_shard_;
             double mem_usage =
@@ -606,11 +606,11 @@ void RouteCache::sync_gc_(Shard& shard) REQUIRES(shard.mtx) {
     for (auto* n : to_retire) {
         n->handle.reset();
         n->key = nullptr;
-        shard.nodes.Push(n);
+        shard.nodes.push(n);
     }
 }
 
-RouteCache::Metrics RouteCache::GetMetrics() const NO_THREAD_SAFETY_ANALYSIS {
+RouteCache::Metrics RouteCache::get_metrics() const NO_THREAD_SAFETY_ANALYSIS {
     Metrics m{0, 0, 0, 0};
     m.total_node_count = nodes_per_shard_ * shard_count_;
     m.total_memory_bytes = max_memory_bytes_;
@@ -619,7 +619,7 @@ RouteCache::Metrics RouteCache::GetMetrics() const NO_THREAD_SAFETY_ANALYSIS {
         auto& shard = *shard_ptr;
         MutexLocker lock(&shard.mtx);
         m.free_node_count += shard.nodes.free_count;
-        auto alloc_metrics = shard.allocator->GetMetrics();
+        auto alloc_metrics = shard.allocator->get_metrics();
         m.free_memory_bytes += alloc_metrics.total_free_space;
     }
     return m;

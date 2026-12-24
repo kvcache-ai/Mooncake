@@ -18,7 +18,7 @@
 
 namespace mooncake {
 
-std::shared_ptr<ClientBufferAllocator> ClientBufferAllocator::Create(
+std::shared_ptr<ClientBufferAllocator> ClientBufferAllocator::create(
     size_t size, const std::string& protocol, bool use_hugepage) {
     return std::shared_ptr<ClientBufferAllocator>(
         new ClientBufferAllocator(size, protocol, use_hugepage));
@@ -26,7 +26,7 @@ std::shared_ptr<ClientBufferAllocator> ClientBufferAllocator::Create(
 
 // The caller retains ownership of the external buffer.
 tl::expected<std::shared_ptr<ClientBufferAllocator>, ErrorCode>
-ClientBufferAllocator::Create(void* addr, size_t size,
+ClientBufferAllocator::create(void* addr, size_t size,
                               const std::string& /*protocol*/) {
     const auto base = reinterpret_cast<uintptr_t>(addr);
     if (!addr || size == 0 ||
@@ -68,7 +68,7 @@ ClientBufferAllocator::ClientBufferAllocator(size_t size,
 
     // The owner also releases the buffer if offset allocator creation throws.
     try {
-        allocator_ = offset_allocator::OffsetAllocator::Create(
+        allocator_ = offset_allocator::OffsetAllocator::create(
             reinterpret_cast<uint64_t>(owned_buffer_.get()), size);
     } catch (const std::exception& e) {
         LOG(ERROR) << "Failed to create buffer offset allocator, size=" << size
@@ -81,7 +81,7 @@ ClientBufferAllocator::ClientBufferAllocator(void* addr, size_t size)
     : owned_buffer_(nullptr, BufferDeleter{}),
       external_buffer_(addr),
       buffer_size_(size),
-      allocator_(offset_allocator::OffsetAllocator::Create(
+      allocator_(offset_allocator::OffsetAllocator::create(
           reinterpret_cast<uint64_t>(addr), size)) {}
 
 void ClientBufferAllocator::BufferDeleter::operator()(
@@ -95,12 +95,12 @@ void ClientBufferAllocator::BufferDeleter::operator()(
 
 ClientBufferAllocator::~ClientBufferAllocator() = default;
 
-std::optional<BufferHandle> ClientBufferAllocator::Allocate(size_t size) {
+std::optional<BufferHandle> ClientBufferAllocator::allocate(size_t size) {
     // Reject oversized requests before the offset allocator rounds them up.
     if (allocator_ == nullptr || size > buffer_size_) {
         return std::nullopt;
     }
-    auto handle = allocator_->Allocate(size);
+    auto handle = allocator_->allocate(size);
     if (!handle) {
         return std::nullopt;
     }
@@ -119,7 +119,7 @@ BufferHandle::~BufferHandle() {
     // No need to manually call deallocate
 }
 
-void* BufferHandle::Ptr() const { return handle_.Ptr(); }
+void* BufferHandle::ptr() const { return handle_.ptr(); }
 
 size_t BufferHandle::size() const { return handle_.size(); }
 
@@ -133,7 +133,7 @@ size_t CalculateSliceSize(std::span<const Slice> slices) {
 }
 
 std::vector<Slice> SplitIntoSlices(BufferHandle& handle) {
-    auto base = static_cast<uint8_t*>(handle.Ptr());
+    auto base = static_cast<uint8_t*>(handle.ptr());
     auto length = handle.size();
     return SplitIntoSlices(base, length);
 }

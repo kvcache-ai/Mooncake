@@ -29,13 +29,13 @@ class ClientBufferAllocator
     : public std::enable_shared_from_this<ClientBufferAllocator> {
    public:
     // Create for allocator-owned memory
-    static std::shared_ptr<ClientBufferAllocator> Create(
+    static std::shared_ptr<ClientBufferAllocator> create(
         size_t size, const std::string& protocol = "",
         bool use_hugepage = false);
 
     // Create for caller-owned memory; report allocation failures as errors.
     static tl::expected<std::shared_ptr<ClientBufferAllocator>, ErrorCode>
-    Create(void* addr, size_t size, const std::string& protocol = "");
+    create(void* addr, size_t size, const std::string& protocol = "");
 
     ~ClientBufferAllocator();
 
@@ -47,13 +47,13 @@ class ClientBufferAllocator
     ClientBufferAllocator(ClientBufferAllocator&&) = delete;
     ClientBufferAllocator& operator=(ClientBufferAllocator&&) = delete;
 
-    [[nodiscard]] void* GetBase() const {
+    [[nodiscard]] void* get_base() const {
         return external_buffer_ ? external_buffer_ : owned_buffer_.get();
     }
 
     [[nodiscard]] size_t size() const { return buffer_size_; }
 
-    [[nodiscard]] std::optional<BufferHandle> Allocate(size_t size);
+    [[nodiscard]] std::optional<BufferHandle> allocate(size_t size);
 
    private:
     friend class ClientBufferTest;
@@ -95,7 +95,7 @@ class BufferHandle {
     BufferHandle(const BufferHandle&) = delete;
     BufferHandle& operator=(const BufferHandle&) = delete;
 
-    [[nodiscard]] void* Ptr() const;
+    [[nodiscard]] void* ptr() const;
     [[nodiscard]] size_t size() const;
 
    private:

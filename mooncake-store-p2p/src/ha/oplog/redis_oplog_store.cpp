@@ -100,9 +100,9 @@ RedisOpLogStore::RedisOpLogStore(
 }
 
 RedisOpLogStore::~RedisOpLogStore() {
-    StopWriting();
+    stop_writing();
     if (enable_write_) {
-        HAStatusManager::Instance().SetDoctorIssue("OPLOG_COMMIT_FAILED");
+        HAStatusManager::instance().set_doctor_issue("OPLOG_COMMIT_FAILED");
     }
     std::lock_guard<std::mutex> lock(mutex_);
     if (ctx_) {
@@ -135,7 +135,7 @@ ErrorCode RedisOpLogStore::ensure_connected_unlocked_() {
     return ErrorCode::OK;
 }
 
-ErrorCode RedisOpLogStore::Init() {
+ErrorCode RedisOpLogStore::init() {
     std::lock_guard<std::mutex> lock(mutex_);
     auto err = ensure_connected_unlocked_();
     if (err != ErrorCode::OK) {
@@ -181,7 +181,7 @@ ErrorCode RedisOpLogStore::Init() {
         LOG(ERROR) << "RedisOpLogStore::Init: invalid latest value";
         return ErrorCode::INTERNAL_ERROR;
     }
-    HAMetricManager::Instance().SetOplogLastSequenceId(
+    HAMetricManager::instance().set_oplog_last_sequence_id(
         static_cast<int64_t>(latest));
     {
         std::lock_guard<std::mutex> async_lock(async_mutex_);
@@ -202,7 +202,7 @@ std::string RedisOpLogStore::snapshot_key_(
     return snapshot_prefix_ + snapshot_id;
 }
 
-ErrorCode RedisOpLogStore::WriteOpLog(const OpLogEntry& entry, bool sync) {
+ErrorCode RedisOpLogStore::write_op_log(const OpLogEntry& entry, bool sync) {
     return enqueue_write_(entry, sync);
 }
 
@@ -249,9 +249,9 @@ ErrorCode RedisOpLogStore::enqueue_write_(const OpLogEntry& entry, bool sync) {
                 }
                 if (async_queue_overflow_mode_ ==
                     OpLogAsyncQueueOverflowMode::BYPASS) {
-                    HAMetricManager::Instance().IncOplogQueueBypassed();
+                    HAMetricManager::instance().inc_oplog_queue_bypassed();
                 } else {
-                    HAMetricManager::Instance().IncOplogQueueRejected();
+                    HAMetricManager::instance().inc_oplog_queue_rejected();
                 }
                 return async_queue_overflow_mode_ ==
                                OpLogAsyncQueueOverflowMode::BYPASS
@@ -283,7 +283,7 @@ ErrorCode RedisOpLogStore::enqueue_write_(const OpLogEntry& entry, bool sync) {
                     << ", sequence_id=" << entry.sequence_id;
             return ErrorCode::INTERNAL_ERROR;
         }
-        HAMetricManager::Instance().IncOplogSyncWaitTimeouts();
+        HAMetricManager::instance().inc_oplog_sync_wait_timeouts();
         // TODO(P2P HA): Return an explicit commit-unknown status; this entry
         // remains pending and may still be committed.
         LOG(ERROR) << "RedisOpLogStore::WriteOpLog: sync wait timed out"
@@ -299,26 +299,26 @@ void RedisOpLogStore::start_async_workers_() {
         return;
     }
     async_stop_source_ = std::stop_source{};
-    HAStatusManager::Instance().SetOpLogWriterRunning(true);
+    HAStatusManager::instance().set_op_log_writer_running(true);
     async_workers_.reserve(ASYNC_WORKER_COUNT);
     for (size_t i = 0; i < ASYNC_WORKER_COUNT; ++i) {
         async_workers_.emplace_back(&RedisOpLogStore::async_write_loop_, this,
                                     i);
     }
-    HAMetricManager::Instance().SetOplogAsyncWorkersRunning(true);
+    HAMetricManager::instance().set_oplog_async_workers_running(true);
 }
 
-void RedisOpLogStore::RequestStopWriting() {
+void RedisOpLogStore::request_stop_writing() {
     if (!enable_write_) return;
     async_running_.store(false);
-    HAStatusManager::Instance().SetOpLogWriterRunning(false);
+    HAStatusManager::instance().set_op_log_writer_running(false);
     // Cancellation-aware waits cannot lose a stop between checking their
     // predicate and sleeping. Their notifications do not acquire async_mutex_,
     // which a worker may hold in the future while waiting for Redis I/O.
     async_stop_source_.request_stop();
 }
 
-OpLogDrainResult RedisOpLogStore::DrainWriting(uint32_t timeout_ms) {
+OpLogDrainResult RedisOpLogStore::drain_writing(uint32_t timeout_ms) {
     OpLogDrainResult result;
     if (!enable_write_) {
         return result;
@@ -351,9 +351,9 @@ OpLogDrainResult RedisOpLogStore::DrainWriting(uint32_t timeout_ms) {
     return result;
 }
 
-void RedisOpLogStore::StopWriting() {
+void RedisOpLogStore::stop_writing() {
     if (!enable_write_) return;
-    RequestStopWriting();
+    request_stop_writing();
     // Serialize cleanup and joins, including after an earlier nonblocking stop.
     std::lock_guard<std::mutex> stop_lock(async_stop_mutex_);
     {
@@ -376,15 +376,15 @@ void RedisOpLogStore::StopWriting() {
         persisted_sequences_.clear();
         dropped_sequences_.clear();
         failed_write_count_ = 0;
-        HAStatusManager::Instance().SetDoctorIssue("OPLOG_WRITE_FAILED");
-        HAMetricManager::Instance().SetOplogAsyncQueueSize(0);
+        HAStatusManager::instance().set_doctor_issue("OPLOG_WRITE_FAILED");
+        HAMetricManager::instance().set_oplog_async_queue_size(0);
         sync_cv_.notify_all();
     }
     for (auto& worker : async_workers_) {
         if (worker.joinable()) worker.join();
     }
     async_workers_.clear();
-    HAMetricManager::Instance().SetOplogAsyncWorkersRunning(false);
+    HAMetricManager::instance().set_oplog_async_workers_running(false);
 }
 
 bool RedisOpLogStore::wait_for_pending_writes_(
@@ -439,15 +439,15 @@ void RedisOpLogStore::async_write_loop_(size_t worker_id) {
 
         const auto results = persist_entries_no_latest_(ctx, batch);
         if (async_running_.load()) {
-            HAMetricManager::Instance().ObserveOplogRedisPipelineBatchSize(
+            HAMetricManager::instance().observe_oplog_redis_pipeline_batch_size(
                 static_cast<int64_t>(batch.size()));
             const bool any_failed = std::any_of(
                 results.begin(), results.end(), [](const WriteResult& result) {
                     return result.error != ErrorCode::OK;
                 });
             if (any_failed) {
-                HAMetricManager::Instance()
-                    .IncOplogRedisPipelineBatchFailures();
+                HAMetricManager::instance()
+                    .inc_oplog_redis_pipeline_batch_failures();
             }
         }
         std::vector<std::shared_ptr<PendingWrite>> retry_batch;
@@ -471,7 +471,8 @@ void RedisOpLogStore::async_write_loop_(size_t worker_id) {
         }
 
         if (!retry_batch.empty()) {
-            HAMetricManager::Instance().IncOplogRedisPipelineBatchRetries();
+            HAMetricManager::instance()
+                .inc_oplog_redis_pipeline_batch_retries();
         }
         if (!retry_batch.empty() || latest_failed) {
             std::this_thread::sleep_for(
@@ -497,12 +498,13 @@ bool RedisOpLogStore::finish_or_retry_write_(
         return false;
     }
 
-    HAMetricManager::Instance().ObserveOplogWriteLatencyUs(write_latency_us);
+    HAMetricManager::instance().observe_oplog_write_latency_us(
+        write_latency_us);
     if (err != ErrorCode::OK) {
-        HAMetricManager::Instance().IncOplogWriteFailures();
+        HAMetricManager::instance().inc_oplog_write_failures();
         const int64_t consecutive_failures =
             consecutive_write_failures_.fetch_add(1) + 1;
-        HAMetricManager::Instance().SetOplogConsecutiveWriteFailures(
+        HAMetricManager::instance().set_oplog_consecutive_write_failures(
             consecutive_failures);
         if (err == ErrorCode::INVALID_PARAMS) {
             complete_write_(pending, err);
@@ -528,7 +530,7 @@ bool RedisOpLogStore::finish_or_retry_write_(
                 inflight_writes_.erase(pending->entry.sequence_id);
                 pending->done = true;
                 pending->result = ErrorCode::INTERNAL_ERROR;
-                HAMetricManager::Instance().IncOplogBestEffortDropped();
+                HAMetricManager::instance().inc_oplog_best_effort_dropped();
                 update_write_progress_unlocked_();
                 sync_cv_.notify_all();
                 LOG(ERROR) << "RedisOpLogStore: dropping best-effort oplog"
@@ -548,13 +550,13 @@ bool RedisOpLogStore::finish_or_retry_write_(
             << ", attempts=" << attempts
             << ", consecutive_failures=" << consecutive_failures
             << ", error=" << ToString(err) << ", sample_every_n=100";
-        HAMetricManager::Instance().IncOplogWriteRetries();
+        HAMetricManager::instance().inc_oplog_write_retries();
         return true;
     }
 
     consecutive_write_failures_.store(0);
-    HAMetricManager::Instance().SetOplogConsecutiveWriteFailures(0);
-    HAMetricManager::Instance().SetOplogLastSuccessfulWriteTimestampMs(
+    HAMetricManager::instance().set_oplog_consecutive_write_failures(0);
+    HAMetricManager::instance().set_oplog_last_successful_write_timestamp_ms(
         CurrentTimestampMs());
     complete_write_(pending, ErrorCode::OK);
     return false;
@@ -681,7 +683,7 @@ void RedisOpLogStore::set_write_failed_unlocked_(PendingWrite& pending,
     }
     // Update the issue under the same queue lock as the per-entry state.
     // Write/retry logs keep concrete sequence IDs and Redis errors.
-    HAStatusManager::Instance().SetDoctorIssue(
+    HAStatusManager::instance().set_doctor_issue(
         "OPLOG_WRITE_FAILED",
         failed_write_count_ == 0
             ? ""
@@ -695,10 +697,10 @@ void RedisOpLogStore::update_write_progress_unlocked_() {
     const bool needs_commit =
         !inflight_writes_.empty() &&
         inflight_writes_.rbegin()->first > committed_sequence_id_;
-    HAStatusManager::Instance().SetOpLogWriteProgress(
+    HAStatusManager::instance().set_op_log_write_progress(
         committed_sequence_id_, needs_commit ? inflight_writes_.size() : 0,
         async_queue_max_entries_);
-    HAMetricManager::Instance().SetOplogAsyncQueueSize(
+    HAMetricManager::instance().set_oplog_async_queue_size(
         static_cast<int64_t>(inflight_writes_.size()));
 }
 
@@ -760,14 +762,14 @@ ErrorCode RedisOpLogStore::advance_committed_latest_unlocked_(
                                   latest_key_.size(), seq.data(), seq.size()));
     if (!IsRedisOkStatus(reply.get())) {
         const auto error = redis_util::FormatCommandError(ctx, reply.get());
-        HAStatusManager::Instance().SetDoctorIssue(
+        HAStatusManager::instance().set_doctor_issue(
             "OPLOG_COMMIT_FAILED",
             "target=" + std::to_string(target) + ": " + error);
         LOG(ERROR) << "RedisOpLogStore::AdvanceCommittedLatest: SET failed"
                    << ", target=" << target << ", error=" << error;
         return ErrorCode::INTERNAL_ERROR;
     }
-    HAStatusManager::Instance().SetDoctorIssue("OPLOG_COMMIT_FAILED");
+    HAStatusManager::instance().set_doctor_issue("OPLOG_COMMIT_FAILED");
 
     for (uint64_t seq_id = committed_sequence_id_ + 1; seq_id <= target;
          ++seq_id) {
@@ -782,7 +784,7 @@ ErrorCode RedisOpLogStore::advance_committed_latest_unlocked_(
         }
     }
     committed_sequence_id_ = target;
-    HAMetricManager::Instance().SetOplogLastSequenceId(
+    HAMetricManager::instance().set_oplog_last_sequence_id(
         static_cast<int64_t>(target));
     update_write_progress_unlocked_();
     sync_cv_.notify_all();
@@ -819,7 +821,8 @@ void RedisOpLogStore::complete_write_(
     update_write_progress_unlocked_();
 }
 
-ErrorCode RedisOpLogStore::ReadOpLog(uint64_t sequence_id, OpLogEntry& entry) {
+ErrorCode RedisOpLogStore::read_op_log(uint64_t sequence_id,
+                                       OpLogEntry& entry) {
     std::lock_guard<std::mutex> lock(mutex_);
     return read_op_log_unlocked_(sequence_id, entry);
 }
@@ -863,15 +866,15 @@ ErrorCode RedisOpLogStore::read_op_log_unlocked_(uint64_t sequence_id,
     return ErrorCode::OK;
 }
 
-ErrorCode RedisOpLogStore::ReadOpLogSince(uint64_t start_sequence_id,
-                                          size_t limit,
-                                          std::vector<OpLogEntry>& entries) {
+ErrorCode RedisOpLogStore::read_op_log_since(uint64_t start_sequence_id,
+                                             size_t limit,
+                                             std::vector<OpLogEntry>& entries) {
     OpLogReadProgress progress;
-    return ReadOpLogSinceWithProgress(start_sequence_id, limit, entries,
-                                      progress);
+    return read_op_log_since_with_progress(start_sequence_id, limit, entries,
+                                           progress);
 }
 
-ErrorCode RedisOpLogStore::ReadOpLogSinceWithProgress(
+ErrorCode RedisOpLogStore::read_op_log_since_with_progress(
     uint64_t start_sequence_id, size_t limit, std::vector<OpLogEntry>& entries,
     OpLogReadProgress& progress) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -904,7 +907,7 @@ ErrorCode RedisOpLogStore::ReadOpLogSinceWithProgress(
         LOG(ERROR) << "RedisOpLogStore::ReadOpLogSince: invalid latest value";
         return ErrorCode::INTERNAL_ERROR;
     }
-    HAMetricManager::Instance().SetOplogLastSequenceId(
+    HAMetricManager::instance().set_oplog_last_sequence_id(
         static_cast<int64_t>(latest_sequence_id));
 
     uint64_t trimmed_sequence_id = 0;
@@ -1020,13 +1023,13 @@ ErrorCode RedisOpLogStore::ReadOpLogSinceWithProgress(
         progress.last_scanned_sequence_id = next_sequence_id - 1;
     }
     if (missing_count > 0) {
-        HAMetricManager::Instance().IncOplogConfirmedHoles(
+        HAMetricManager::instance().inc_oplog_confirmed_holes(
             static_cast<int64_t>(missing_count));
     }
     return ErrorCode::OK;
 }
 
-ErrorCode RedisOpLogStore::GetLatestSequenceId(uint64_t& sequence_id) {
+ErrorCode RedisOpLogStore::get_latest_sequence_id(uint64_t& sequence_id) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto err = ensure_connected_unlocked_();
     if (err != ErrorCode::OK) {
@@ -1045,7 +1048,7 @@ ErrorCode RedisOpLogStore::GetLatestSequenceId(uint64_t& sequence_id) {
     }
     if (reply->type == REDIS_REPLY_NIL) {
         sequence_id = 0;
-        HAMetricManager::Instance().SetOplogLastSequenceId(0);
+        HAMetricManager::instance().set_oplog_last_sequence_id(0);
         return ErrorCode::OK;
     }
     if (reply->type != REDIS_REPLY_STRING ||
@@ -1053,19 +1056,20 @@ ErrorCode RedisOpLogStore::GetLatestSequenceId(uint64_t& sequence_id) {
         LOG(ERROR) << "RedisOpLogStore::GetLatestSequenceId: invalid value";
         return ErrorCode::INTERNAL_ERROR;
     }
-    HAMetricManager::Instance().SetOplogLastSequenceId(
+    HAMetricManager::instance().set_oplog_last_sequence_id(
         static_cast<int64_t>(sequence_id));
     return ErrorCode::OK;
 }
 
-ErrorCode RedisOpLogStore::GetLocalCommittedSequenceId(uint64_t& sequence_id) {
+ErrorCode RedisOpLogStore::get_local_committed_sequence_id(
+    uint64_t& sequence_id) {
     std::lock_guard<std::mutex> lock(async_mutex_);
     sequence_id = committed_sequence_id_;
     return ErrorCode::OK;
 }
 
-ErrorCode RedisOpLogStore::GetMaxSequenceId(uint64_t& sequence_id) {
-    auto err = GetLatestSequenceId(sequence_id);
+ErrorCode RedisOpLogStore::get_max_sequence_id(uint64_t& sequence_id) {
+    auto err = get_latest_sequence_id(sequence_id);
     if (err != ErrorCode::OK) {
         LOG(ERROR) << "RedisOpLogStore::GetMaxSequenceId: failed to get latest "
                       "sequence ID"
@@ -1078,7 +1082,7 @@ ErrorCode RedisOpLogStore::GetMaxSequenceId(uint64_t& sequence_id) {
     return ErrorCode::OK;
 }
 
-ErrorCode RedisOpLogStore::GetTrimmedSequenceId(uint64_t& sequence_id) {
+ErrorCode RedisOpLogStore::get_trimmed_sequence_id(uint64_t& sequence_id) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto err = ensure_connected_unlocked_();
     if (err != ErrorCode::OK) {
@@ -1109,7 +1113,8 @@ ErrorCode RedisOpLogStore::GetTrimmedSequenceId(uint64_t& sequence_id) {
 
 // Recovery/admin operation inherited from OpLogStore. It must not run
 // concurrently with normal writes.
-ErrorCode RedisOpLogStore::SetLocalCommittedSequenceId(uint64_t sequence_id) {
+ErrorCode RedisOpLogStore::set_local_committed_sequence_id(
+    uint64_t sequence_id) {
     if (!enable_write_) {
         LOG(ERROR) << "RedisOpLogStore::SetLocalCommittedSequenceId requires "
                       "a writer store"
@@ -1134,7 +1139,7 @@ ErrorCode RedisOpLogStore::SetLocalCommittedSequenceId(uint64_t sequence_id) {
     return ErrorCode::OK;
 }
 
-ErrorCode RedisOpLogStore::UpdateLatestSequenceId(uint64_t sequence_id) {
+ErrorCode RedisOpLogStore::update_latest_sequence_id(uint64_t sequence_id) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto err = ensure_connected_unlocked_();
     if (err != ErrorCode::OK) {
@@ -1175,7 +1180,7 @@ bool RedisOpLogStore::is_valid_snapshot_id_(
            snapshot_id.find('\0') == std::string::npos;
 }
 
-ErrorCode RedisOpLogStore::RecordSnapshotSequenceId(
+ErrorCode RedisOpLogStore::record_snapshot_sequence_id(
     const std::string& snapshot_id, uint64_t sequence_id) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!is_valid_snapshot_id_(snapshot_id)) {
@@ -1207,8 +1212,8 @@ ErrorCode RedisOpLogStore::RecordSnapshotSequenceId(
     return ErrorCode::OK;
 }
 
-ErrorCode RedisOpLogStore::GetSnapshotSequenceId(const std::string& snapshot_id,
-                                                 uint64_t& sequence_id) {
+ErrorCode RedisOpLogStore::get_snapshot_sequence_id(
+    const std::string& snapshot_id, uint64_t& sequence_id) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!is_valid_snapshot_id_(snapshot_id)) {
         LOG(ERROR) << "RedisOpLogStore::GetSnapshotSequenceId: invalid "
@@ -1244,7 +1249,7 @@ ErrorCode RedisOpLogStore::GetSnapshotSequenceId(const std::string& snapshot_id,
     return ErrorCode::OK;
 }
 
-ErrorCode RedisOpLogStore::CleanupOpLogBefore(uint64_t before_sequence_id) {
+ErrorCode RedisOpLogStore::cleanup_op_log_before(uint64_t before_sequence_id) {
     if (before_sequence_id == 0) {
         return ErrorCode::OK;
     }
@@ -1363,7 +1368,7 @@ ErrorCode RedisOpLogStore::CleanupOpLogBefore(uint64_t before_sequence_id) {
     }
 }
 
-std::unique_ptr<OpLogChangeNotifier> RedisOpLogStore::CreateChangeNotifier(
+std::unique_ptr<OpLogChangeNotifier> RedisOpLogStore::create_change_notifier(
     const std::string& /*cluster_id*/, size_t poll_batch_size) {
     return std::make_unique<PollingOpLogChangeNotifier>(this, poll_interval_ms_,
                                                         poll_batch_size);

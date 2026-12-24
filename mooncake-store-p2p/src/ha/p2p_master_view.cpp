@@ -24,18 +24,18 @@ P2PEtcdMasterView::P2PEtcdMasterView(std::string_view cluster_id)
     LOG(INFO) << "P2P master view key: " << master_view_key_;
 }
 
-ErrorCode P2PEtcdMasterView::Connect(const std::string& etcd_endpoints) {
-    return EtcdHelper::ConnectToEtcdStoreClient(etcd_endpoints);
+ErrorCode P2PEtcdMasterView::connect(const std::string& etcd_endpoints) {
+    return EtcdHelper::connect_to_etcd_store_client(etcd_endpoints);
 }
 
-void P2PEtcdMasterView::ElectLeader(const std::string& master_address,
-                                    ViewVersionId& version,
-                                    EtcdLeaseId& lease_id) {
+void P2PEtcdMasterView::elect_leader(const std::string& master_address,
+                                     ViewVersionId& version,
+                                     EtcdLeaseId& lease_id) {
     while (true) {
         ViewVersionId current_version = 0;
         std::string current_master;
         auto result =
-            EtcdHelper::Get(master_view_key_.c_str(), master_view_key_.size(),
+            EtcdHelper::get(master_view_key_.c_str(), master_view_key_.size(),
                             current_master, current_version);
         if (result != ErrorCode::OK &&
             result != ErrorCode::ETCD_KEY_NOT_EXIST) {
@@ -46,8 +46,8 @@ void P2PEtcdMasterView::ElectLeader(const std::string& master_address,
         if (result != ErrorCode::ETCD_KEY_NOT_EXIST) {
             LOG(INFO) << "CurrentLeader=" << current_master
                       << ", CurrentVersion=" << current_version;
-            result = EtcdHelper::WatchUntilDeleted(master_view_key_.c_str(),
-                                                   master_view_key_.size());
+            result = EtcdHelper::watch_until_deleted(master_view_key_.c_str(),
+                                                     master_view_key_.size());
             if (result != ErrorCode::OK) {
                 LOG(ERROR) << "Etcd error while waiting for P2P leadership "
                               "change: "
@@ -57,13 +57,13 @@ void P2PEtcdMasterView::ElectLeader(const std::string& master_address,
             }
         }
 
-        result = EtcdHelper::GrantLease(ETCD_MASTER_VIEW_LEASE_TTL, lease_id);
+        result = EtcdHelper::grant_lease(ETCD_MASTER_VIEW_LEASE_TTL, lease_id);
         if (result != ErrorCode::OK) {
             LOG(ERROR) << "Failed to grant P2P leader lease: " << result;
             std::this_thread::sleep_for(std::chrono::seconds(1));
             continue;
         }
-        result = EtcdHelper::CreateWithLease(
+        result = EtcdHelper::create_with_lease(
             master_view_key_.c_str(), master_view_key_.size(),
             master_address.c_str(), master_address.size(), lease_id, version);
         if (result == ErrorCode::ETCD_TRANSACTION_FAIL) {
@@ -79,25 +79,25 @@ void P2PEtcdMasterView::ElectLeader(const std::string& master_address,
     }
 }
 
-void P2PEtcdMasterView::KeepLeader(EtcdLeaseId lease_id) {
-    EtcdHelper::KeepAlive(lease_id);
+void P2PEtcdMasterView::keep_leader(EtcdLeaseId lease_id) {
+    EtcdHelper::keep_alive(lease_id);
 }
 
-void P2PEtcdMasterView::CancelKeepAlive(EtcdLeaseId lease_id) {
-    auto result = EtcdHelper::CancelKeepAlive(lease_id);
+void P2PEtcdMasterView::cancel_keep_alive(EtcdLeaseId lease_id) {
+    auto result = EtcdHelper::cancel_keep_alive(lease_id);
     if (result != ErrorCode::OK) {
         LOG(ERROR) << "Failed to cancel P2P etcd keep-alive, lease_id="
                    << lease_id << ", error=" << result;
     }
 }
 
-int P2PEtcdMasterView::GetLeaderLeaseTTLSeconds() const {
+int P2PEtcdMasterView::get_leader_lease_ttl_seconds() const {
     return static_cast<int>(ETCD_MASTER_VIEW_LEASE_TTL);
 }
 
-ErrorCode P2PEtcdMasterView::GetMasterView(std::string& master_address,
-                                           ViewVersionId& version) {
-    return EtcdHelper::Get(master_view_key_.c_str(), master_view_key_.size(),
+ErrorCode P2PEtcdMasterView::get_master_view(std::string& master_address,
+                                             ViewVersionId& version) {
+    return EtcdHelper::get(master_view_key_.c_str(), master_view_key_.size(),
                            master_address, version);
 }
 
@@ -114,46 +114,47 @@ P2PRedisMasterView::P2PRedisMasterView(const std::string& cluster_id,
                              instance_id),
       ttl_seconds_(ttl_seconds) {}
 
-ErrorCode P2PRedisMasterView::Connect() {
-    return redis_election_helper_.Connect();
+ErrorCode P2PRedisMasterView::connect() {
+    return redis_election_helper_.connect();
 }
 
-void P2PRedisMasterView::SetShouldElect(std::function<bool()> should_elect) {
-    redis_election_helper_.SetShouldElect(std::move(should_elect));
+void P2PRedisMasterView::set_should_elect(std::function<bool()> should_elect) {
+    redis_election_helper_.set_should_elect(std::move(should_elect));
 }
 
-void P2PRedisMasterView::CancelElection() {
-    redis_election_helper_.CancelElection();
+void P2PRedisMasterView::cancel_election() {
+    redis_election_helper_.cancel_election();
 }
 
-ErrorCode P2PRedisMasterView::ReleaseLeader() {
-    return redis_election_helper_.ReleaseLeader();
+ErrorCode P2PRedisMasterView::release_leader() {
+    return redis_election_helper_.release_leader();
 }
 
-void P2PRedisMasterView::ElectLeader(const std::string& master_address,
-                                     ViewVersionId& version,
-                                     EtcdLeaseId& lease_id) {
+void P2PRedisMasterView::elect_leader(const std::string& master_address,
+                                      ViewVersionId& version,
+                                      EtcdLeaseId& lease_id) {
     int redis_lease_id = 0;
-    redis_election_helper_.ElectLeader(master_address, version, redis_lease_id);
+    redis_election_helper_.elect_leader(master_address, version,
+                                        redis_lease_id);
     lease_id = static_cast<EtcdLeaseId>(redis_lease_id);
 }
 
-void P2PRedisMasterView::KeepLeader(EtcdLeaseId lease_id) {
-    redis_election_helper_.KeepLeader(static_cast<int>(lease_id));
+void P2PRedisMasterView::keep_leader(EtcdLeaseId lease_id) {
+    redis_election_helper_.keep_leader(static_cast<int>(lease_id));
 }
 
-void P2PRedisMasterView::CancelKeepAlive(EtcdLeaseId lease_id) {
+void P2PRedisMasterView::cancel_keep_alive(EtcdLeaseId lease_id) {
     (void)lease_id;
-    redis_election_helper_.CancelKeepAlive();
+    redis_election_helper_.cancel_keep_alive();
 }
 
-int P2PRedisMasterView::GetLeaderLeaseTTLSeconds() const {
+int P2PRedisMasterView::get_leader_lease_ttl_seconds() const {
     return ttl_seconds_;
 }
 
-ErrorCode P2PRedisMasterView::GetMasterView(std::string& master_address,
-                                            ViewVersionId& version) {
-    return redis_election_helper_.GetMasterView(master_address, version);
+ErrorCode P2PRedisMasterView::get_master_view(std::string& master_address,
+                                              ViewVersionId& version) {
+    return redis_election_helper_.get_master_view(master_address, version);
 }
 #endif
 

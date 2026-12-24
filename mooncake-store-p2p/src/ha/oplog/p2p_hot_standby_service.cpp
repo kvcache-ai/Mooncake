@@ -78,34 +78,34 @@ P2PHotStandbyService::P2PHotStandbyService(
         config_.oplog_pending_max_entries);
 }
 
-P2PHotStandbyService::~P2PHotStandbyService() { Stop(); }
+P2PHotStandbyService::~P2PHotStandbyService() { stop(); }
 
-ErrorCode P2PHotStandbyService::Start(
+ErrorCode P2PHotStandbyService::start(
     uint64_t baseline_sequence_id,
     std::optional<P2PStandbyMetadataStore::ExportedMetadata> initial_metadata) {
     std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
     std::lock_guard<std::mutex> lock(mutex_);
-    if (state_machine_.IsRunning()) {
+    if (state_machine_.is_running()) {
         LOG(WARNING) << "P2PHotStandbyService is already running";
         return ErrorCode::OK;
     }
 
-    auto start_result = state_machine_.ProcessEvent(StandbyEvent::START);
+    auto start_result = state_machine_.process_event(StandbyEvent::START);
     if (!start_result.allowed) {
         LOG(ERROR) << "P2PHotStandbyService: cannot start: "
                    << start_result.reason;
         return ErrorCode::INTERNAL_ERROR;
     }
 
-    state_machine_.ProcessEvent(StandbyEvent::CONNECTED);
+    state_machine_.process_event(StandbyEvent::CONNECTED);
     snapshot_resync_required_.store(false);
     const bool has_initial_metadata = initial_metadata.has_value();
     if (has_initial_metadata) {
-        metadata_store_->RestoreMetadata(std::move(*initial_metadata));
+        metadata_store_->restore_metadata(std::move(*initial_metadata));
         LOG(INFO) << "P2PHotStandbyService: restored initial standby metadata"
                   << ", baseline_sequence_id=" << baseline_sequence_id;
     } else {
-        metadata_store_->RemoveAllMetadata();
+        metadata_store_->remove_all_metadata();
     }
     oplog_applier_ = std::make_unique<P2POpLogApplier>(
         metadata_store_.get(), config_.cluster_id, nullptr,
@@ -114,10 +114,10 @@ ErrorCode P2PHotStandbyService::Start(
     uint64_t initial_sync_target = baseline_sequence_id;
     uint64_t trimmed_sequence_id = 0;
     auto probe_store = create_reader_store_();
-    if (!probe_store || probe_store->GetTrimmedSequenceId(
+    if (!probe_store || probe_store->get_trimmed_sequence_id(
                             trimmed_sequence_id) != ErrorCode::OK) {
         LOG(ERROR) << "P2PHotStandbyService: failed to read trim horizon";
-        state_machine_.ProcessEvent(StandbyEvent::FATAL_ERROR);
+        state_machine_.process_event(StandbyEvent::FATAL_ERROR);
         return ErrorCode::INTERNAL_ERROR;
     }
     std::vector<std::string> discovered_snapshot_sources;
@@ -153,7 +153,7 @@ ErrorCode P2PHotStandbyService::Start(
             use_cached_discovered_sources = false;
             uint64_t current_trimmed_sequence_id = 0;
             if (bootstrap_err == ErrorCode::OK &&
-                (probe_store->GetTrimmedSequenceId(
+                (probe_store->get_trimmed_sequence_id(
                      current_trimmed_sequence_id) != ErrorCode::OK ||
                  baseline_sequence_id < current_trimmed_sequence_id)) {
                 LOG_EVERY_N(WARNING, 50)
@@ -164,11 +164,11 @@ ErrorCode P2PHotStandbyService::Start(
                 bootstrap_err = ErrorCode::OPLOG_TRIMMED;
             }
             if (bootstrap_err == ErrorCode::OK || !bootstrap_required) {
-                HAStatusManager::Instance().SetDoctorIssue(
+                HAStatusManager::instance().set_doctor_issue(
                     "SNAPSHOT_RECOVERY_FAILED");
                 break;
             }
-            HAStatusManager::Instance().SetDoctorIssue(
+            HAStatusManager::instance().set_doctor_issue(
                 "SNAPSHOT_RECOVERY_FAILED",
                 "Required snapshot bootstrap failed: " +
                     std::string(ToString(bootstrap_err)));
@@ -181,7 +181,7 @@ ErrorCode P2PHotStandbyService::Start(
                            << ", error=" << ToString(bootstrap_err)
                            << ", baseline_sequence_id=" << baseline_sequence_id
                            << ", trimmed_sequence_id=" << trimmed_sequence_id;
-                state_machine_.ProcessEvent(StandbyEvent::FATAL_ERROR);
+                state_machine_.process_event(StandbyEvent::FATAL_ERROR);
                 return bootstrap_err;
             }
             // bootstrap_from_snapshot_sources_ records the aggregate failure.
@@ -191,20 +191,21 @@ ErrorCode P2PHotStandbyService::Start(
             snapshot_bootstrap_succeeded = true;
         }
     }
-    auto latest_err = probe_store->GetLatestSequenceId(initial_sync_target);
+    auto latest_err = probe_store->get_latest_sequence_id(initial_sync_target);
     if (latest_err != ErrorCode::OK) {
         LOG(ERROR) << "P2PHotStandbyService: failed to get initial sync target";
-        state_machine_.ProcessEvent(StandbyEvent::FATAL_ERROR);
+        state_machine_.process_event(StandbyEvent::FATAL_ERROR);
         return latest_err;
     }
     if (snapshot_bootstrap_succeeded) {
-        HAMetricManager::Instance().SetP2PBootstrapCatchupTargetSequenceId(
-            static_cast<int64_t>(initial_sync_target));
+        HAMetricManager::instance()
+            .set_p2p_bootstrap_catchup_target_sequence_id(
+                static_cast<int64_t>(initial_sync_target));
     }
     LOG(INFO) << "P2PHotStandbyService: initial OpLog catch-up started"
               << ", baseline_sequence_id=" << baseline_sequence_id
               << ", target_sequence_id=" << initial_sync_target;
-    oplog_applier_->Recover(baseline_sequence_id);
+    oplog_applier_->recover(baseline_sequence_id);
 
     auto err = start_oplog_following_locked_(baseline_sequence_id,
                                              std::move(probe_store));
@@ -212,7 +213,7 @@ ErrorCode P2PHotStandbyService::Start(
         LOG(ERROR) << "P2PHotStandbyService: failed to start oplog following"
                    << ", baseline_sequence_id=" << baseline_sequence_id
                    << ", err=" << err;
-        state_machine_.ProcessEvent(StandbyEvent::FATAL_ERROR);
+        state_machine_.process_event(StandbyEvent::FATAL_ERROR);
         reset_oplog_following_locked_();
         return err;
     }
@@ -231,28 +232,28 @@ ErrorCode P2PHotStandbyService::Start(
                 LOG(ERROR) << "P2PHotStandbyService: initial snapshot resync "
                               "failed"
                            << ", error=" << ToString(resync_err);
-                state_machine_.ProcessEvent(StandbyEvent::FATAL_ERROR);
+                state_machine_.process_event(StandbyEvent::FATAL_ERROR);
                 reset_oplog_following_locked_();
                 return resync_err;
             }
             snapshot_resync_required_.store(false);
         } else {
-            if (oplog_applier_ && !oplog_applier_->IsHealthy() &&
-                state_machine_.GetState() == StandbyState::FAILED) {
+            if (oplog_applier_ && !oplog_applier_->is_healthy() &&
+                state_machine_.get_state() == StandbyState::FAILED) {
                 // TODO(P2P HA): Decide whether initial apply failure should
                 // abort startup or leave a FAILED standby available for
                 // diagnostics while election is blocked.
                 LOG(ERROR) << "P2PHotStandbyService: initial apply failed; "
                               "retaining FAILED state for operator action"
                            << ", failed_sequence_id="
-                           << oplog_applier_->GetFailedSequenceId();
+                           << oplog_applier_->get_failed_sequence_id();
                 return ErrorCode::OK;
             }
             LOG(ERROR) << "P2PHotStandbyService: initial sync timed out"
                        << ", target_sequence_id=" << initial_sync_target
                        << ", applied_sequence_id="
                        << get_local_last_applied_sequence_id_locked_();
-            state_machine_.ProcessEvent(StandbyEvent::FATAL_ERROR);
+            state_machine_.process_event(StandbyEvent::FATAL_ERROR);
             reset_oplog_following_locked_();
             return ErrorCode::INTERNAL_ERROR;
         }
@@ -263,11 +264,11 @@ ErrorCode P2PHotStandbyService::Start(
                   << get_local_last_applied_sequence_id_locked_();
     }
 
-    state_machine_.ProcessEvent(StandbyEvent::SYNC_COMPLETE);
+    state_machine_.process_event(StandbyEvent::SYNC_COMPLETE);
     auto snapshot_server_err = start_snapshot_server_();
     if (snapshot_server_err != ErrorCode::OK) {
         reset_oplog_following_locked_();
-        state_machine_.ProcessEvent(StandbyEvent::FATAL_ERROR);
+        state_machine_.process_event(StandbyEvent::FATAL_ERROR);
         return snapshot_server_err;
     }
     // Finish fallible setup before the worker can wait for mutex_: startup
@@ -295,8 +296,8 @@ ErrorCode P2PHotStandbyService::start_oplog_following_locked_(
         return ErrorCode::INTERNAL_ERROR;
     }
 
-    oplog_applier_->SetOpLogStore(watcher_oplog_store_.get());
-    oplog_change_notifier_ = watcher_oplog_store_->CreateChangeNotifier(
+    oplog_applier_->set_op_log_store(watcher_oplog_store_.get());
+    oplog_change_notifier_ = watcher_oplog_store_->create_change_notifier(
         config_.cluster_id, config_.oplog_poll_batch_size);
     if (!oplog_change_notifier_) {
         LOG_EVERY_N(WARNING, 50)
@@ -307,12 +308,12 @@ ErrorCode P2PHotStandbyService::start_oplog_following_locked_(
 
     oplog_replicator_ = std::make_unique<OpLogReplicator>(
         oplog_change_notifier_.get(), oplog_applier_.get());
-    oplog_replicator_->SetStateCallback(
+    oplog_replicator_->set_state_callback(
         [this](StandbyEvent event) { on_watcher_event_(event); });
 
     static constexpr int MAX_START_RETRIES = 3;
     for (int attempt = 0; attempt < MAX_START_RETRIES; ++attempt) {
-        if (oplog_replicator_->StartFromSequenceId(baseline_sequence_id)) {
+        if (oplog_replicator_->start_from_sequence_id(baseline_sequence_id)) {
             return ErrorCode::OK;
         }
         if (attempt + 1 < MAX_START_RETRIES) {
@@ -330,7 +331,7 @@ std::unique_ptr<OpLogStore> P2PHotStandbyService::create_reader_store_() const {
     if (reader_store_factory_) {
         return reader_store_factory_();
     }
-    return OpLogStoreFactory::Create(
+    return OpLogStoreFactory::create(
         config_.oplog_store_type, config_.cluster_id, OpLogStoreRole::READER,
         config_.oplog_store_type == OpLogStoreType::REDIS
             ? config_.redis_endpoint
@@ -341,28 +342,28 @@ std::unique_ptr<OpLogStore> P2PHotStandbyService::create_reader_store_() const {
 
 void P2PHotStandbyService::reset_oplog_following_locked_() {
     if (oplog_replicator_) {
-        oplog_replicator_->Stop();
+        oplog_replicator_->stop();
         oplog_replicator_.reset();
     }
     if (oplog_applier_) {
-        oplog_applier_->SetOpLogStore(nullptr);
+        oplog_applier_->set_op_log_store(nullptr);
     }
     oplog_change_notifier_.reset();
     watcher_oplog_store_.reset();
 }
 
-void P2PHotStandbyService::Stop() {
+void P2PHotStandbyService::stop() {
     std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
     stop_recovery_worker_();
     stop_snapshot_server_();
     std::lock_guard<std::mutex> lock(mutex_);
 
     reset_oplog_following_locked_();
-    HAStatusManager::Instance().SetDoctorIssue("OPLOG_READ_FAILED");
+    HAStatusManager::instance().set_doctor_issue("OPLOG_READ_FAILED");
 
-    StandbyState state = state_machine_.GetState();
+    StandbyState state = state_machine_.get_state();
     if (state != StandbyState::STOPPED) {
-        auto result = state_machine_.ProcessEvent(StandbyEvent::STOP);
+        auto result = state_machine_.process_event(StandbyEvent::STOP);
         if (!result.allowed) {
             LOG(WARNING) << "P2PHotStandbyService: stop transition rejected: "
                          << result.reason;
@@ -370,17 +371,17 @@ void P2PHotStandbyService::Stop() {
     }
 }
 
-ErrorCode P2PHotStandbyService::Promote(bool force) {
+ErrorCode P2PHotStandbyService::promote(bool force) {
     std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
     {
         std::lock_guard<std::mutex> lock(mutex_);
         const bool apply_failed =
-            oplog_applier_ != nullptr && !oplog_applier_->IsHealthy();
+            oplog_applier_ != nullptr && !oplog_applier_->is_healthy();
         const bool force_apply_failure =
-            force && apply_failed && GetState() == StandbyState::FAILED;
-        if (!IsReadyForPromotion() && !force_apply_failure) {
+            force && apply_failed && get_state() == StandbyState::FAILED;
+        if (!is_ready_for_promotion() && !force_apply_failure) {
             LOG(ERROR) << "P2PHotStandbyService: not ready for promotion"
-                       << ", state=" << StandbyStateToString(GetState())
+                       << ", state=" << StandbyStateToString(get_state())
                        << ", apply_healthy=" << !apply_failed;
             return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
         }
@@ -389,18 +390,18 @@ ErrorCode P2PHotStandbyService::Promote(bool force) {
     stop_recovery_worker_();
     std::lock_guard<std::mutex> lock(mutex_);
     const bool apply_failed =
-        oplog_applier_ != nullptr && !oplog_applier_->IsHealthy();
+        oplog_applier_ != nullptr && !oplog_applier_->is_healthy();
     const bool force_apply_failure =
-        force && apply_failed && GetState() == StandbyState::FAILED;
-    if (!IsReadyForPromotion() && !force_apply_failure) {
+        force && apply_failed && get_state() == StandbyState::FAILED;
+    if (!is_ready_for_promotion() && !force_apply_failure) {
         LOG(ERROR) << "P2PHotStandbyService: not ready for promotion"
-                   << ", state=" << StandbyStateToString(GetState())
+                   << ", state=" << StandbyStateToString(get_state())
                    << ", apply_healthy=" << !apply_failed;
         start_recovery_worker_();
         return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
     }
 
-    auto promote_result = state_machine_.ProcessEvent(
+    auto promote_result = state_machine_.process_event(
         force_apply_failure ? StandbyEvent::FORCE_PROMOTE
                             : StandbyEvent::PROMOTE);
     if (!promote_result.allowed) {
@@ -413,22 +414,22 @@ ErrorCode P2PHotStandbyService::Promote(bool force) {
     const uint64_t applied_before_catch_up =
         get_local_last_applied_sequence_id_locked_();
     if (oplog_replicator_) {
-        oplog_replicator_->Stop();
+        oplog_replicator_->stop();
     }
 
     if (force_apply_failure) {
-        HAMetricManager::Instance().IncForcePromotions();
+        HAMetricManager::instance().inc_force_promotions();
         LOG(ERROR) << "P2PHotStandbyService: forcing promotion with unapplied "
                       "OpLog entry"
                    << ", failed_sequence_id="
-                   << oplog_applier_->GetFailedSequenceId()
+                   << oplog_applier_->get_failed_sequence_id()
                    << ", latest_applied_sequence_id="
                    << applied_before_catch_up;
     }
 
     auto gaps = force_apply_failure
                     ? P2POpLogApplier::GapResolveResult{}
-                    : oplog_applier_->TryResolveGapsOnceForPromotion();
+                    : oplog_applier_->try_resolve_gaps_once_for_promotion();
     if (gaps.attempted > 0) {
         LOG(INFO) << "P2PHotStandbyService: promotion gap resolve"
                   << ", attempted=" << gaps.attempted
@@ -445,12 +446,13 @@ ErrorCode P2PHotStandbyService::Promote(bool force) {
                       "failed"
                    << ", applied_before_catch_up=" << applied_before_catch_up
                    << ", err=" << err;
-        state_machine_.ProcessEvent(StandbyEvent::PROMOTION_FAILED);
+        state_machine_.process_event(StandbyEvent::PROMOTION_FAILED);
         reset_oplog_following_locked_();
         return err;
     }
 
-    auto success = state_machine_.ProcessEvent(StandbyEvent::PROMOTION_SUCCESS);
+    auto success =
+        state_machine_.process_event(StandbyEvent::PROMOTION_SUCCESS);
     if (!success.allowed) {
         LOG(ERROR) << "P2PHotStandbyService: cannot finish promotion: "
                    << success.reason;
@@ -458,9 +460,9 @@ ErrorCode P2PHotStandbyService::Promote(bool force) {
     }
 
     reset_oplog_following_locked_();
-    HAStatusManager::Instance().SetDoctorIssue("OPLOG_READ_FAILED");
-    HAStatusManager::Instance().SetDoctorIssue("OPLOG_RECONNECT_FAILED");
-    HAStatusManager::Instance().SetDoctorIssue("SNAPSHOT_RECOVERY_FAILED");
+    HAStatusManager::instance().set_doctor_issue("OPLOG_READ_FAILED");
+    HAStatusManager::instance().set_doctor_issue("OPLOG_RECONNECT_FAILED");
+    HAStatusManager::instance().set_doctor_issue("SNAPSHOT_RECOVERY_FAILED");
     LOG(INFO) << "P2PHotStandbyService promoted"
               << ", latest_applied_sequence_id="
               << get_local_last_applied_sequence_id_locked_();
@@ -487,10 +489,10 @@ ErrorCode P2PHotStandbyService::final_catch_up_for_promotion_locked_(
     for (; batch_count < MAX_CATCH_UP_BATCHES; ++batch_count) {
         std::vector<OpLogEntry> batch;
         OpLogReadProgress progress;
-        ErrorCode read_err = catch_up_store->ReadOpLogSinceWithProgress(
+        ErrorCode read_err = catch_up_store->read_op_log_since_with_progress(
             read_from_seq, BATCH_SIZE, batch, progress);
         if (read_err != ErrorCode::OK) {
-            HAMetricManager::Instance().IncPromotionCatchupIncomplete();
+            HAMetricManager::instance().inc_promotion_catchup_incomplete();
             if (read_err == ErrorCode::OPLOG_TRIMMED) {
                 LOG(ERROR)
                     << "P2PHotStandbyService: final catch-up history was "
@@ -508,18 +510,18 @@ ErrorCode P2PHotStandbyService::final_catch_up_for_promotion_locked_(
         // Keep promotion catch-up best-effort, matching the centralized
         // HotStandbyService availability-first behavior. Confirmed sparse
         // ranges are skipped while existing entries are applied in order.
-        total_applied += oplog_applier_->ApplyOpLogEntries(batch);
-        if (!oplog_applier_->IsHealthy()) {
+        total_applied += oplog_applier_->apply_op_log_entries(batch);
+        if (!oplog_applier_->is_healthy()) {
             LOG(ERROR) << "P2PHotStandbyService: final catch-up apply failed"
                        << ", failed_sequence_id="
-                       << oplog_applier_->GetFailedSequenceId()
+                       << oplog_applier_->get_failed_sequence_id()
                        << ", failed_op_type="
-                       << oplog_applier_->GetFailedOpType();
+                       << oplog_applier_->get_failed_op_type();
             return ErrorCode::INTERNAL_ERROR;
         }
-        oplog_applier_->ConfirmMissingSequenceIds(FindMissingSequenceIds(
+        oplog_applier_->confirm_missing_sequence_ids(FindMissingSequenceIds(
             read_from_seq, batch, progress.last_scanned_sequence_id));
-        oplog_applier_->ProcessPendingEntries();
+        oplog_applier_->process_pending_entries();
 
         if (progress.last_scanned_sequence_id == read_from_seq) {
             break;
@@ -528,7 +530,7 @@ ErrorCode P2PHotStandbyService::final_catch_up_for_promotion_locked_(
     }
 
     if (batch_count >= MAX_CATCH_UP_BATCHES) {
-        HAMetricManager::Instance().IncPromotionCatchupIncomplete();
+        HAMetricManager::instance().inc_promotion_catchup_incomplete();
         // Do not block promotion solely on the bounded catch-up loop. The
         // promoted primary continues from the best applied state in this phase.
         LOG(WARNING) << "P2PHotStandbyService: final catch-up reached batch "
@@ -541,22 +543,22 @@ ErrorCode P2PHotStandbyService::final_catch_up_for_promotion_locked_(
     return ErrorCode::OK;
 }
 
-P2PStandbySyncStatus P2PHotStandbyService::GetSyncStatus() const {
+P2PStandbySyncStatus P2PHotStandbyService::get_sync_status() const {
     std::lock_guard<std::mutex> lock(mutex_);
     P2PStandbySyncStatus status;
-    status.state = state_machine_.GetState();
-    status.time_in_state = state_machine_.GetTimeInCurrentState();
-    status.is_connected = state_machine_.IsConnected();
+    status.state = state_machine_.get_state();
+    status.time_in_state = state_machine_.get_time_in_current_state();
+    status.is_connected = state_machine_.is_connected();
     if (oplog_applier_) {
-        status.apply_healthy = oplog_applier_->IsHealthy();
-        status.failed_sequence_id = oplog_applier_->GetFailedSequenceId();
-        status.failed_op_type = oplog_applier_->GetFailedOpType();
-        status.failure_reason = oplog_applier_->GetFailureReason();
+        status.apply_healthy = oplog_applier_->is_healthy();
+        status.failed_sequence_id = oplog_applier_->get_failed_sequence_id();
+        status.failed_op_type = oplog_applier_->get_failed_op_type();
+        status.failure_reason = oplog_applier_->get_failure_reason();
     }
 
     if (watcher_oplog_store_) {
         uint64_t latest_seq = 0;
-        if (watcher_oplog_store_->GetLatestSequenceId(latest_seq) ==
+        if (watcher_oplog_store_->get_latest_sequence_id(latest_seq) ==
             ErrorCode::OK) {
             status.primary_seq_id = latest_seq;
             status.primary_seq_id_known = true;
@@ -568,22 +570,22 @@ P2PStandbySyncStatus P2PHotStandbyService::GetSyncStatus() const {
         status.primary_seq_id > status.applied_seq_id) {
         status.lag_entries = status.primary_seq_id - status.applied_seq_id;
     }
-    HAMetricManager::Instance().SetOplogStandbyLag(
+    HAMetricManager::instance().set_oplog_standby_lag(
         static_cast<int64_t>(status.lag_entries));
     return status;
 }
 
-bool P2PHotStandbyService::IsReadyForPromotion() const {
-    return state_machine_.IsReadyForPromotion();
+bool P2PHotStandbyService::is_ready_for_promotion() const {
+    return state_machine_.is_ready_for_promotion();
 }
 
-bool P2PHotStandbyService::IsReadyForSnapshot() const {
+bool P2PHotStandbyService::is_ready_for_snapshot() const {
     std::shared_ptr<OpLogStore> store;
     uint64_t applied_sequence_id = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!state_machine_.IsReadyForPromotion() || !oplog_applier_ ||
-            !oplog_applier_->IsHealthy() || !watcher_oplog_store_) {
+        if (!state_machine_.is_ready_for_promotion() || !oplog_applier_ ||
+            !oplog_applier_->is_healthy() || !watcher_oplog_store_) {
             return false;
         }
         store = watcher_oplog_store_;
@@ -591,17 +593,18 @@ bool P2PHotStandbyService::IsReadyForSnapshot() const {
     }
 
     uint64_t trimmed_sequence_id = 0;
-    return store->GetTrimmedSequenceId(trimmed_sequence_id) == ErrorCode::OK &&
+    return store->get_trimmed_sequence_id(trimmed_sequence_id) ==
+               ErrorCode::OK &&
            applied_sequence_id >= trimmed_sequence_id;
 }
 
-bool P2PHotStandbyService::CanServeSnapshot() const {
+bool P2PHotStandbyService::can_serve_snapshot() const {
     return snapshot_server_running_.load(std::memory_order_acquire) &&
-           IsReadyForSnapshot() &&
+           is_ready_for_snapshot() &&
            snapshot_server_running_.load(std::memory_order_acquire);
 }
 
-uint64_t P2PHotStandbyService::GetLatestAppliedSequenceId() const {
+uint64_t P2PHotStandbyService::get_latest_applied_sequence_id() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return get_local_last_applied_sequence_id_locked_();
 }
@@ -611,26 +614,26 @@ uint64_t P2PHotStandbyService::get_local_last_applied_sequence_id_locked_()
     if (!oplog_applier_) {
         return 0;
     }
-    uint64_t expected = oplog_applier_->GetExpectedSequenceId();
+    uint64_t expected = oplog_applier_->get_expected_sequence_id();
     return expected > 0 ? expected - 1 : 0;
 }
 
-P2PStandbyMetadataStore::ExportedMetadata P2PHotStandbyService::ExportMetadata()
-    const {
+P2PStandbyMetadataStore::ExportedMetadata
+P2PHotStandbyService::export_metadata() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return metadata_store_->ExportMetadata();
+    return metadata_store_->export_metadata();
 }
 
-bool P2PHotStandbyService::WaitForAppliedSequence(
+bool P2PHotStandbyService::wait_for_applied_sequence(
     uint64_t sequence_id, std::chrono::milliseconds timeout) const {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     while (std::chrono::steady_clock::now() < deadline) {
-        if (GetLatestAppliedSequenceId() >= sequence_id) {
+        if (get_latest_applied_sequence_id() >= sequence_id) {
             return true;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    return GetLatestAppliedSequenceId() >= sequence_id;
+    return get_latest_applied_sequence_id() >= sequence_id;
 }
 
 ErrorCode P2PHotStandbyService::bootstrap_from_snapshot_sources_(
@@ -653,7 +656,7 @@ ErrorCode P2PHotStandbyService::bootstrap_from_snapshot_sources_(
     size_t reported_errors = 0;
     for (const auto& endpoint : endpoints) {
         uint64_t source_sequence_id = 0;
-        auto err = client.Bootstrap(endpoint, config_.cluster_id,
+        auto err = client.bootstrap(endpoint, config_.cluster_id,
                                     metadata_store_.get(), source_sequence_id,
                                     config_.snapshot_chunk_size);
         if (err == ErrorCode::OK) {
@@ -661,9 +664,9 @@ ErrorCode P2PHotStandbyService::bootstrap_from_snapshot_sources_(
             // Counts only the snapshot restore RPC. The surrounding
             // bootstrap/resync flow can still fail during trim validation or
             // OpLog catch-up and is tracked by the resync failure counters.
-            HAMetricManager::Instance().IncP2PSnapshotBootstrapSuccess();
-            HAMetricManager::Instance()
-                .SetP2PSnapshotBootstrapBaselineSequenceId(
+            HAMetricManager::instance().inc_p2p_snapshot_bootstrap_success();
+            HAMetricManager::instance()
+                .set_p2p_snapshot_bootstrap_baseline_sequence_id(
                     static_cast<int64_t>(baseline_sequence_id));
             LOG(INFO) << "P2PHotStandbyService: snapshot bootstrap succeeded"
                       << ", source=" << endpoint
@@ -692,7 +695,7 @@ ErrorCode P2PHotStandbyService::bootstrap_from_snapshot_sources_(
             << source_errors << "]"
             << ", omitted_errors=" << endpoints.size() - reported_errors;
     }
-    HAMetricManager::Instance().IncP2PSnapshotBootstrapFailures();
+    HAMetricManager::instance().inc_p2p_snapshot_bootstrap_failures();
     return ErrorCode::INTERNAL_ERROR;
 }
 
@@ -704,7 +707,7 @@ ErrorCode P2PHotStandbyService::resync_from_snapshot_locked_() {
     if (err != ErrorCode::OK) {
         // The lower layer logs all failed sources together. Resync is retried
         // by recovery_loop_; only terminal startup failure is an ERROR.
-        HAMetricManager::Instance().IncP2PSnapshotResyncFailures();
+        HAMetricManager::instance().inc_p2p_snapshot_resync_failures();
         return err;
     }
 
@@ -715,11 +718,11 @@ ErrorCode P2PHotStandbyService::resync_from_snapshot_locked_() {
                "while validating snapshot resync trim horizon"
             << ", cluster_id=" << config_.cluster_id
             << ", baseline_sequence_id=" << baseline_sequence_id;
-        HAMetricManager::Instance().IncP2PSnapshotResyncFailures();
+        HAMetricManager::instance().inc_p2p_snapshot_resync_failures();
         return ErrorCode::OPLOG_TRIMMED;
     }
     uint64_t trimmed_sequence_id = 0;
-    err = trim_store->GetTrimmedSequenceId(trimmed_sequence_id);
+    err = trim_store->get_trimmed_sequence_id(trimmed_sequence_id);
     if (err != ErrorCode::OK) {
         LOG_EVERY_N(WARNING, 50)
             << "P2PHotStandbyService: failed to read trim horizon "
@@ -727,7 +730,7 @@ ErrorCode P2PHotStandbyService::resync_from_snapshot_locked_() {
             << ", cluster_id=" << config_.cluster_id
             << ", baseline_sequence_id=" << baseline_sequence_id
             << ", error=" << ToString(err);
-        HAMetricManager::Instance().IncP2PSnapshotResyncFailures();
+        HAMetricManager::instance().inc_p2p_snapshot_resync_failures();
         return ErrorCode::OPLOG_TRIMMED;
     }
     if (baseline_sequence_id < trimmed_sequence_id) {
@@ -737,18 +740,18 @@ ErrorCode P2PHotStandbyService::resync_from_snapshot_locked_() {
             << ", cluster_id=" << config_.cluster_id
             << ", baseline_sequence_id=" << baseline_sequence_id
             << ", trimmed_sequence_id=" << trimmed_sequence_id;
-        HAMetricManager::Instance().IncP2PSnapshotResyncFailures();
+        HAMetricManager::instance().inc_p2p_snapshot_resync_failures();
         return ErrorCode::OPLOG_TRIMMED;
     }
 
     // The trusted snapshot replaces metadata affected by earlier local
     // rejections. A rejection during the new replay will set this again.
-    HAStatusManager::Instance().SetDoctorIssue("OPLOG_PENDING_REJECTED", "");
-    HAStatusManager::Instance().ResetOpLogLagGrowth();
+    HAStatusManager::instance().set_doctor_issue("OPLOG_PENDING_REJECTED", "");
+    HAStatusManager::instance().reset_op_log_lag_growth();
     oplog_applier_ = std::make_unique<P2POpLogApplier>(
         metadata_store_.get(), config_.cluster_id, nullptr,
         config_.oplog_pending_max_entries);
-    oplog_applier_->Recover(baseline_sequence_id);
+    oplog_applier_->recover(baseline_sequence_id);
 
     uint64_t catch_up_target = baseline_sequence_id;
     err = get_latest_op_log_sequence_id_(catch_up_target);
@@ -759,10 +762,10 @@ ErrorCode P2PHotStandbyService::resync_from_snapshot_locked_() {
             << ", cluster_id=" << config_.cluster_id
             << ", baseline_sequence_id=" << baseline_sequence_id
             << ", error=" << ToString(err);
-        HAMetricManager::Instance().IncP2PSnapshotResyncFailures();
+        HAMetricManager::instance().inc_p2p_snapshot_resync_failures();
         return err;
     }
-    HAMetricManager::Instance().SetP2PBootstrapCatchupTargetSequenceId(
+    HAMetricManager::instance().set_p2p_bootstrap_catchup_target_sequence_id(
         static_cast<int64_t>(catch_up_target));
     err = start_oplog_following_locked_(baseline_sequence_id);
     if (err != ErrorCode::OK) {
@@ -773,7 +776,7 @@ ErrorCode P2PHotStandbyService::resync_from_snapshot_locked_() {
             << ", baseline_sequence_id=" << baseline_sequence_id
             << ", catch_up_target=" << catch_up_target
             << ", error=" << ToString(err);
-        HAMetricManager::Instance().IncP2PSnapshotResyncFailures();
+        HAMetricManager::instance().inc_p2p_snapshot_resync_failures();
         return err;
     }
     if (!wait_for_applied_sequence_locked_(catch_up_target)) {
@@ -784,10 +787,10 @@ ErrorCode P2PHotStandbyService::resync_from_snapshot_locked_() {
             << ", applied_sequence_id="
             << get_local_last_applied_sequence_id_locked_();
         reset_oplog_following_locked_();
-        HAMetricManager::Instance().IncP2PSnapshotResyncFailures();
+        HAMetricManager::instance().inc_p2p_snapshot_resync_failures();
         return ErrorCode::INTERNAL_ERROR;
     }
-    HAMetricManager::Instance().IncP2PSnapshotResyncSuccess();
+    HAMetricManager::instance().inc_p2p_snapshot_resync_success();
     LOG(INFO) << "P2PHotStandbyService: snapshot resync completed"
               << ", baseline_sequence_id=" << baseline_sequence_id
               << ", applied_sequence_id="
@@ -805,7 +808,7 @@ ErrorCode P2PHotStandbyService::get_latest_op_log_sequence_id_(
             << ", cluster_id=" << config_.cluster_id;
         return ErrorCode::INTERNAL_ERROR;
     }
-    return store->GetLatestSequenceId(sequence_id);
+    return store->get_latest_sequence_id(sequence_id);
 }
 
 bool P2PHotStandbyService::wait_for_applied_sequence_locked_(
@@ -819,7 +822,7 @@ bool P2PHotStandbyService::wait_for_applied_sequence_locked_(
         if (stop_on_snapshot_resync && snapshot_resync_required_.load()) {
             return false;
         }
-        if (state_machine_.GetState() == StandbyState::FAILED) {
+        if (state_machine_.get_state() == StandbyState::FAILED) {
             return false;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -868,7 +871,7 @@ std::vector<std::string> P2PHotStandbyService::discover_snapshot_sources_()
     auto store = create_reader_store_();
     uint64_t trimmed_sequence_id = 0;
     const auto trim_error =
-        store ? store->GetTrimmedSequenceId(trimmed_sequence_id)
+        store ? store->get_trimmed_sequence_id(trimmed_sequence_id)
               : ErrorCode::INTERNAL_ERROR;
     if (trim_error != ErrorCode::OK) {
         LOG_EVERY_N(WARNING, 50)
@@ -883,7 +886,7 @@ std::vector<std::string> P2PHotStandbyService::discover_snapshot_sources_()
                                  config_.redis_username, config_.redis_password,
                                  config_.redis_db_index);
     std::vector<RedisMasterRegistryEntry> masters;
-    auto err = registry.DiscoverAlive(
+    auto err = registry.discover_alive(
         std::chrono::seconds(config_.master_registry_ttl_sec), masters);
     if (err != ErrorCode::OK) {
         VLOG(1) << "P2PHotStandbyService: snapshot source discovery "
@@ -920,7 +923,7 @@ std::vector<std::string> P2PHotStandbyService::discover_snapshot_sources_()
 }
 
 void P2PHotStandbyService::on_watcher_event_(StandbyEvent event) {
-    auto result = state_machine_.ProcessEvent(event);
+    auto result = state_machine_.process_event(event);
     if (!result.allowed) {
         VLOG(1) << "P2PHotStandbyService: watcher event rejected"
                 << ", event=" << StandbyEventToString(event)
@@ -1000,27 +1003,27 @@ void P2PHotStandbyService::recovery_loop_() {
                 if (recovery_stopping_.load()) return;
                 const bool snapshot_resync = snapshot_resync_required_.load();
                 if (!snapshot_resync &&
-                    state_machine_.GetState() != StandbyState::RECONNECTING) {
+                    state_machine_.get_state() != StandbyState::RECONNECTING) {
                     recovery_lock.lock();
                     break;
                 }
                 if (snapshot_resync) {
                     attempted_snapshot_resync = true;
                     // TODO(P2P HA): Move remote snapshot fetch out of mutex_
-                    // and swap the restored state under lock to keep Stop()
-                    // and Promote() responsive during long RPC waits.
+                    // and swap the restored state under lock to keep stop()
+                    // and promote() responsive during long RPC waits.
                     err = resync_from_snapshot_locked_();
                     if (err == ErrorCode::OK) {
                         snapshot_resync_required_.store(false);
-                        auto result = state_machine_.ProcessEvent(
+                        auto result = state_machine_.process_event(
                             StandbyEvent::SYNC_COMPLETE);
-                        const bool watching =
-                            state_machine_.GetState() == StandbyState::WATCHING;
-                        const bool healthy =
-                            oplog_replicator_ && oplog_replicator_->IsHealthy();
+                        const bool watching = state_machine_.get_state() ==
+                                              StandbyState::WATCHING;
+                        const bool healthy = oplog_replicator_ &&
+                                             oplog_replicator_->is_healthy();
                         if ((!result.allowed && !watching) || !healthy) {
                             if (watching) {
-                                state_machine_.ProcessEvent(
+                                state_machine_.process_event(
                                     StandbyEvent::WATCH_BROKEN);
                             }
                             LOG_EVERY_N(WARNING, 50)
@@ -1028,7 +1031,7 @@ void P2PHotStandbyService::recovery_loop_() {
                                    "reader is not healthy"
                                 << ", state="
                                 << StandbyStateToString(
-                                       state_machine_.GetState())
+                                       state_machine_.get_state())
                                 << ", transition_allowed=" << result.allowed;
                             err = ErrorCode::INTERNAL_ERROR;
                         }
@@ -1036,17 +1039,17 @@ void P2PHotStandbyService::recovery_loop_() {
                 } else {
                     resume_sequence_id =
                         get_local_last_applied_sequence_id_locked_();
-                    HAMetricManager::Instance()
-                        .IncOplogReaderReconnectAttempts();
+                    HAMetricManager::instance()
+                        .inc_oplog_reader_reconnect_attempts();
                     err = start_oplog_following_locked_(resume_sequence_id);
                     if (err == ErrorCode::OK) {
-                        const bool watching =
-                            state_machine_.GetState() == StandbyState::WATCHING;
-                        const bool healthy =
-                            oplog_replicator_ && oplog_replicator_->IsHealthy();
+                        const bool watching = state_machine_.get_state() ==
+                                              StandbyState::WATCHING;
+                        const bool healthy = oplog_replicator_ &&
+                                             oplog_replicator_->is_healthy();
                         if (!watching || !healthy) {
                             if (watching) {
-                                state_machine_.ProcessEvent(
+                                state_machine_.process_event(
                                     StandbyEvent::WATCH_BROKEN);
                             }
                             LOG_EVERY_N(WARNING, 50)
@@ -1054,11 +1057,11 @@ void P2PHotStandbyService::recovery_loop_() {
                                    "reader is not healthy"
                                 << ", state="
                                 << StandbyStateToString(
-                                       state_machine_.GetState());
+                                       state_machine_.get_state());
                             err = ErrorCode::INTERNAL_ERROR;
                         }
                     } else {
-                        state_machine_.ProcessEvent(
+                        state_machine_.process_event(
                             StandbyEvent::RECOVERY_FAILED);
                     }
                 }
@@ -1067,9 +1070,9 @@ void P2PHotStandbyService::recovery_loop_() {
             if (err == ErrorCode::OK) {
                 // Commit successful recovery diagnostics before Promote can
                 // acquire mutex_ and stop this worker.
-                HAStatusManager::Instance().SetDoctorIssue(
+                HAStatusManager::instance().set_doctor_issue(
                     "SNAPSHOT_RECOVERY_FAILED");
-                HAStatusManager::Instance().SetDoctorIssue(
+                HAStatusManager::instance().set_doctor_issue(
                     "OPLOG_RECONNECT_FAILED");
             }
 
@@ -1079,7 +1082,7 @@ void P2PHotStandbyService::recovery_loop_() {
             }
             if (err == ErrorCode::OK) {
                 if (!attempted_snapshot_resync) {
-                    HAMetricManager::Instance().IncOplogReaderReconnects();
+                    HAMetricManager::instance().inc_oplog_reader_reconnects();
                     LOG(INFO)
                         << "P2PHotStandbyService: OpLog reader reconnected"
                         << ", resume_sequence_id=" << resume_sequence_id;
@@ -1087,12 +1090,13 @@ void P2PHotStandbyService::recovery_loop_() {
                 break;
             }
 
-            HAStatusManager::Instance().SetDoctorIssue(
+            HAStatusManager::instance().set_doctor_issue(
                 attempted_snapshot_resync ? "SNAPSHOT_RECOVERY_FAILED"
                                           : "OPLOG_RECONNECT_FAILED",
                 "Recovery failed, retrying: " + std::string(ToString(err)));
             if (!attempted_snapshot_resync) {
-                HAMetricManager::Instance().IncOplogReaderReconnectFailures();
+                HAMetricManager::instance()
+                    .inc_oplog_reader_reconnect_failures();
             }
             // Snapshot resync already reports a bounded, contextual failure.
             // Keep this loop's generic retry message for reader reconnection.

@@ -142,7 +142,7 @@ class MigrationEngine : public MovementSink {
      * @return OBJECT_NOT_FOUND when the proposal is stale, which is an
      *         expected outcome rather than an error worth alarming on.
      */
-    tl::expected<void, ErrorCode> Execute(const MovementRequest& request);
+    tl::expected<void, ErrorCode> execute(const MovementRequest& request);
 
     /**
      * @brief Run a whole batch, one independent outcome per item.
@@ -150,7 +150,7 @@ class MigrationEngine : public MovementSink {
      * Independent is the point: one item failing must not re-run the ones that
      * already succeeded, and a stale item must not abort its neighbours.
      */
-    std::vector<tl::expected<void, ErrorCode>> ExecuteBatch(
+    std::vector<tl::expected<void, ErrorCode>> execute_batch(
         const std::vector<MovementRequest>& requests);
 
     // --- scheduling ---
@@ -163,7 +163,7 @@ class MigrationEngine : public MovementSink {
      * or refused here. That is the only way "settle on every exit path" can be
      * true of a queue that can also be discarded wholesale.
      */
-    bool Enqueue(MovementRequest request, MovementLease lease) override;
+    bool enqueue(MovementRequest request, MovementLease lease) override;
 
     /**
      * @brief Take one ready batch and run it. Blocks until there is one.
@@ -172,18 +172,18 @@ class MigrationEngine : public MovementSink {
      * The worker loop lives in DataManager, which owns the threads: the
      * engines must outlive them, and member order is what guarantees it.
      */
-    size_t RunOnce();
+    size_t run_once();
 
     /** Stop accepting work, wake the workers and settle what is queued. */
-    void Stop();
-    bool IsStopped() const;
+    void stop();
+    bool is_stopped() const;
 
-    std::vector<RouteStats> Routes() const;
-    size_t QueuedCount() const;
-    size_t OutstandingCount() const;
+    std::vector<RouteStats> routes() const;
+    size_t queued_count() const;
+    size_t outstanding_count() const;
 
-    MigrationStats Stats() const;
-    void SetMovementObserver(std::function<void(UUID, UUID)> observer) {
+    MigrationStats stats() const;
+    void set_movement_observer(std::function<void(UUID, UUID)> observer) {
         movement_observer_ = std::move(observer);
     }
 

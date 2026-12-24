@@ -32,13 +32,13 @@
 namespace mooncake {
 class RedisElectionHelperTestPeer {
    public:
-    static bool PollLeaderOnce(RedisElectionHelper& helper,
-                               redisContext*& context) {
+    static bool poll_leader_once(RedisElectionHelper& helper,
+                                 redisContext*& context) {
         return helper.poll_leader_once_(context);
     }
 
     // Called before starting election; identify only this helper's socket.
-    static long long SubscriptionClientId(RedisElectionHelper& helper) {
+    static long long subscription_client_id(RedisElectionHelper& helper) {
         std::lock_guard<std::mutex> lock(helper.subscribe_mutex_);
         if (!helper.subscribe_ctx_) return 0;
         RedisReplyPtr reply(
@@ -118,28 +118,28 @@ class RedisElectionHelperTest : public ::testing::Test {
                                         const std::string& error) {
         struct ResetDiagnostics {
             ~ResetDiagnostics() {
-                HAStatusManager::Instance().Reset();
+                HAStatusManager::instance().reset();
                 P2PMaster::shutdown_requested_.store(false);
             }
         } reset;
-        HAStatusManager::Instance().Reset();
+        HAStatusManager::instance().reset();
         P2PMaster master(config);
         auto result = std::async(std::launch::async,
                                  [&master] { return master.run_with_ha_(); });
         const auto completed = result.wait_for(std::chrono::seconds(10));
         if (completed != std::future_status::ready) {
             // Bound a regression that accidentally reaches the serving loop.
-            P2PMaster::RequestShutdown();
+            P2PMaster::request_shutdown();
         }
         EXPECT_EQ(completed, std::future_status::ready);
         EXPECT_EQ(result.get(), -1);
-        const auto status = HAStatusManager::Instance().Snapshot();
+        const auto status = HAStatusManager::instance().snapshot();
         EXPECT_EQ(status.role, role);
         EXPECT_EQ(status.state, "FAILED");
         EXPECT_FALSE(status.snapshot_ready);
         EXPECT_NE(status.last_error.find(error), std::string::npos)
             << status.last_error;
-        const auto doctor = HAStatusManager::Instance().GetDoctorReport();
+        const auto doctor = HAStatusManager::instance().get_doctor_report();
         const auto failed = std::find_if(
             doctor.issues.begin(), doctor.issues.end(),
             [](const auto& issue) { return issue.code == "HA_FAILED"; });
@@ -150,19 +150,19 @@ class RedisElectionHelperTest : public ::testing::Test {
 
 struct ScopedElectionDiagnostics {
     ScopedElectionDiagnostics() {
-        auto& status = HAStatusManager::Instance();
-        status.Reset();
-        status.Configure(true, FLAGS_cluster_id, "10.0.0.2:50051");
-        status.SetRoleState("standby", "WATCHING");
+        auto& status = HAStatusManager::instance();
+        status.reset();
+        status.configure(true, FLAGS_cluster_id, "10.0.0.2:50051");
+        status.set_role_state("standby", "WATCHING");
     }
-    ~ScopedElectionDiagnostics() { HAStatusManager::Instance().Reset(); }
+    ~ScopedElectionDiagnostics() { HAStatusManager::instance().reset(); }
 };
 
 static bool WaitForDoctorIssue(const std::string& code) {
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(2);
     do {
-        const auto report = HAStatusManager::Instance().GetDoctorReport();
+        const auto report = HAStatusManager::instance().get_doctor_report();
         if (std::any_of(
                 report.issues.begin(), report.issues.end(),
                 [&code](const auto& issue) { return issue.code == code; })) {
@@ -200,44 +200,44 @@ TEST_F(RedisElectionHelperTest, Connect) {
     RedisElectionHelper helper(FLAGS_cluster_id, FLAGS_redis_endpoint,
                                FLAGS_redis_password, 0, FLAGS_redis_ttl_sec, 1,
                                FLAGS_redis_username);
-    ASSERT_EQ(ErrorCode::OK, helper.Connect());
+    ASSERT_EQ(ErrorCode::OK, helper.connect());
 
     // Second connection (empty password = no auth) should also work
     RedisElectionHelper helper2(FLAGS_cluster_id, FLAGS_redis_endpoint,
                                 FLAGS_redis_password, 0, FLAGS_redis_ttl_sec, 1,
                                 FLAGS_redis_username);
-    ASSERT_EQ(ErrorCode::OK, helper2.Connect());
+    ASSERT_EQ(ErrorCode::OK, helper2.connect());
 }
 
 TEST_F(RedisElectionHelperTest, ConnectFailsWithWrongPassword) {
     RedisElectionHelper reachable(FLAGS_cluster_id, FLAGS_redis_endpoint,
                                   FLAGS_redis_password, 0, FLAGS_redis_ttl_sec,
                                   1, FLAGS_redis_username);
-    ASSERT_EQ(ErrorCode::OK, reachable.Connect());
+    ASSERT_EQ(ErrorCode::OK, reachable.connect());
 
     RedisElectionHelper helper(FLAGS_cluster_id, FLAGS_redis_endpoint,
                                WrongRedisPassword(), 0, FLAGS_redis_ttl_sec, 1,
                                FLAGS_redis_username);
 
-    EXPECT_EQ(ErrorCode::INTERNAL_ERROR, helper.Connect());
+    EXPECT_EQ(ErrorCode::INTERNAL_ERROR, helper.connect());
 }
 
 TEST_F(RedisElectionHelperTest, MasterRunWithHAFailsWithWrongRedisPassword) {
     RedisElectionHelper reachable(FLAGS_cluster_id, FLAGS_redis_endpoint,
                                   FLAGS_redis_password, 0, FLAGS_redis_ttl_sec,
                                   1, FLAGS_redis_username);
-    ASSERT_EQ(ErrorCode::OK, reachable.Connect());
+    ASSERT_EQ(ErrorCode::OK, reachable.connect());
 
-    HAStatusManager::Instance().Reset();
+    HAStatusManager::instance().reset();
     P2PMaster master(MakeRedisMasterConfig(WrongRedisPassword()));
     EXPECT_EQ(-1, master.run_with_ha_());
-    const auto status = HAStatusManager::Instance().Snapshot();
+    const auto status = HAStatusManager::instance().snapshot();
     EXPECT_EQ(status.role, "starting");
     EXPECT_EQ(status.state, "FAILED");
-    EXPECT_NE(HAStatusManager::Instance().SerializeJson().find(
+    EXPECT_NE(HAStatusManager::instance().serialize_json().find(
                   "Failed to initialize P2P master view"),
               std::string::npos);
-    HAStatusManager::Instance().Reset();
+    HAStatusManager::instance().reset();
 }
 
 TEST_F(RedisElectionHelperTest, MasterRpcStartupFailureSurvivesCleanup) {
@@ -307,24 +307,24 @@ TEST_F(RedisElectionHelperTest, ElectLeaderAndGetMasterView) {
     RedisElectionHelper helper(FLAGS_cluster_id, FLAGS_redis_endpoint,
                                FLAGS_redis_password, 0, FLAGS_redis_ttl_sec, 1,
                                FLAGS_redis_username);
-    ASSERT_EQ(ErrorCode::OK, helper.Connect());
+    ASSERT_EQ(ErrorCode::OK, helper.connect());
 
     std::string master_address = "10.0.0.1:50051";
     ViewVersionId version = 0;
     int lease_id = 0;
 
-    helper.ElectLeader(master_address, version, lease_id);
+    helper.elect_leader(master_address, version, lease_id);
     ASSERT_GT(version, 0);
     ASSERT_GT(lease_id, 0);
 
     P2PRedisMasterView reader(FLAGS_cluster_id, FLAGS_redis_endpoint,
                               FLAGS_redis_password, 0, FLAGS_redis_ttl_sec, 1,
                               FLAGS_redis_username);
-    ASSERT_EQ(ErrorCode::OK, reader.Connect());
+    ASSERT_EQ(ErrorCode::OK, reader.connect());
 
     std::string got_address;
     ViewVersionId got_version = 0;
-    ASSERT_EQ(ErrorCode::OK, reader.GetMasterView(got_address, got_version));
+    ASSERT_EQ(ErrorCode::OK, reader.get_master_view(got_address, got_version));
     ASSERT_EQ(got_address, master_address);
     ASSERT_EQ(got_version, version);
 
@@ -347,11 +347,11 @@ TEST_F(RedisElectionHelperTest, ElectLeaderUsesConfiguredInstanceId) {
     RedisElectionHelper helper(FLAGS_cluster_id, FLAGS_redis_endpoint,
                                FLAGS_redis_password, 0, FLAGS_redis_ttl_sec, 1,
                                FLAGS_redis_username, instance_id);
-    ASSERT_EQ(ErrorCode::OK, helper.Connect());
+    ASSERT_EQ(ErrorCode::OK, helper.connect());
 
     ViewVersionId version = 0;
     int lease_id = 0;
-    helper.ElectLeader("10.0.0.10:50051", version, lease_id);
+    helper.elect_leader("10.0.0.10:50051", version, lease_id);
     ASSERT_GT(version, 0u);
     ASSERT_GT(lease_id, 0);
 
@@ -376,27 +376,27 @@ TEST_F(RedisElectionHelperTest, ShouldElectBlocksUntilReady) {
     RedisElectionHelper helper(FLAGS_cluster_id, FLAGS_redis_endpoint,
                                FLAGS_redis_password, 0, FLAGS_redis_ttl_sec, 1,
                                FLAGS_redis_username);
-    helper.SetShouldElect([&ready] {
+    helper.set_should_elect([&ready] {
         const bool can_elect = ready.load();
-        HAStatusManager::Instance().SetElectionReadinessBlocked(
+        HAStatusManager::instance().set_election_readiness_blocked(
             !can_elect, 100, std::nullopt, 10);
         return can_elect;
     });
-    ASSERT_EQ(ErrorCode::OK, helper.Connect());
+    ASSERT_EQ(ErrorCode::OK, helper.connect());
 
     ViewVersionId version = 0;
     int lease_id = 0;
     std::promise<void> elected;
     auto elected_future = elected.get_future();
     std::thread elect_thread([&] {
-        helper.ElectLeader("10.0.0.2:50051", version, lease_id);
+        helper.elect_leader("10.0.0.2:50051", version, lease_id);
         elected.set_value();
     });
 
     EXPECT_EQ(elected_future.wait_for(std::chrono::milliseconds(300)),
               std::future_status::timeout);
     EXPECT_TRUE(WaitForDoctorIssue("ELECTION_READINESS_BLOCKED"));
-    const auto waiting_report = HAStatusManager::Instance().GetDoctorReport();
+    const auto waiting_report = HAStatusManager::instance().get_doctor_report();
     EXPECT_EQ(waiting_report.issues.size(), 1u);
     for (const auto& issue : waiting_report.issues) {
         EXPECT_EQ(issue.code, "ELECTION_READINESS_BLOCKED");
@@ -407,20 +407,20 @@ TEST_F(RedisElectionHelperTest, ShouldElectBlocksUntilReady) {
 
     std::string current_leader;
     ViewVersionId current_version = 0;
-    EXPECT_NE(helper.GetMasterView(current_leader, current_version),
+    EXPECT_NE(helper.get_master_view(current_leader, current_version),
               ErrorCode::OK);
 
     ready.store(true);
     if (elected_future.wait_for(std::chrono::seconds(5)) !=
         std::future_status::ready) {
-        helper.CancelElection();
+        helper.cancel_election();
         elect_thread.join();
         FAIL() << "Timed out waiting for guarded Redis leader election";
     }
     elect_thread.join();
     EXPECT_GT(version, 0u);
     EXPECT_GT(lease_id, 0);
-    EXPECT_TRUE(HAStatusManager::Instance().GetDoctorReport().issues.empty());
+    EXPECT_TRUE(HAStatusManager::instance().get_doctor_report().issues.empty());
 }
 
 TEST_F(RedisElectionHelperTest, CancellationClearsOnlyReadinessDiagnostics) {
@@ -428,26 +428,26 @@ TEST_F(RedisElectionHelperTest, CancellationClearsOnlyReadinessDiagnostics) {
     RedisElectionHelper helper(FLAGS_cluster_id, FLAGS_redis_endpoint,
                                FLAGS_redis_password, 0, FLAGS_redis_ttl_sec, 1,
                                FLAGS_redis_username);
-    helper.SetShouldElect([] {
-        HAStatusManager::Instance().SetElectionReadinessBlocked(
+    helper.set_should_elect([] {
+        HAStatusManager::instance().set_election_readiness_blocked(
             true, 100, std::nullopt, 10);
         return false;
     });
-    ASSERT_EQ(ErrorCode::OK, helper.Connect());
+    ASSERT_EQ(ErrorCode::OK, helper.connect());
     ViewVersionId version = 0;
     int lease_id = 0;
     std::thread elect_thread(
-        [&] { helper.ElectLeader("10.0.0.2:50051", version, lease_id); });
+        [&] { helper.elect_leader("10.0.0.2:50051", version, lease_id); });
     // Use nonfatal assertions until the worker is cancelled and joined.
     EXPECT_TRUE(WaitForDoctorIssue("ELECTION_READINESS_BLOCKED"));
-    HAStatusManager::Instance().SetDoctorIssue("ELECTION_FAILED",
-                                               "Previous Redis failure");
-    helper.CancelElection();
+    HAStatusManager::instance().set_doctor_issue("ELECTION_FAILED",
+                                                 "Previous Redis failure");
+    helper.cancel_election();
     elect_thread.join();
 
     EXPECT_EQ(version, 0u);
     EXPECT_EQ(lease_id, 0);
-    const auto report = HAStatusManager::Instance().GetDoctorReport();
+    const auto report = HAStatusManager::instance().get_doctor_report();
     ASSERT_EQ(report.issues.size(), 1u);
     EXPECT_EQ(report.issues[0].code, "ELECTION_FAILED");
     EXPECT_EQ(report.issues[0].severity, "error");
@@ -458,15 +458,15 @@ TEST_F(RedisElectionHelperTest, ContentionDoesNotAdvanceEpoch) {
     RedisElectionHelper leader(FLAGS_cluster_id, FLAGS_redis_endpoint,
                                FLAGS_redis_password, 0, FLAGS_redis_ttl_sec, 1,
                                FLAGS_redis_username);
-    ASSERT_EQ(ErrorCode::OK, leader.Connect());
+    ASSERT_EQ(ErrorCode::OK, leader.connect());
     ViewVersionId leader_version = 0;
     int leader_lease = 0;
-    leader.ElectLeader("10.0.0.20:50051", leader_version, leader_lease);
+    leader.elect_leader("10.0.0.20:50051", leader_version, leader_lease);
 
     RedisElectionHelper contender(FLAGS_cluster_id, FLAGS_redis_endpoint,
                                   FLAGS_redis_password, 0, FLAGS_redis_ttl_sec,
                                   1, FLAGS_redis_username);
-    ASSERT_EQ(ErrorCode::OK, contender.Connect());
+    ASSERT_EQ(ErrorCode::OK, contender.connect());
     ViewVersionId contender_version = 0;
     int contender_lease = 0;
     auto [host, port] = ParseRedisEndpoint();
@@ -474,8 +474,8 @@ TEST_F(RedisElectionHelperTest, ContentionDoesNotAdvanceEpoch) {
     ASSERT_TRUE(AuthenticateRedisContext(ctx, FLAGS_redis_username,
                                          FLAGS_redis_password));
     std::thread election_thread([&] {
-        contender.ElectLeader("10.0.0.21:50051", contender_version,
-                              contender_lease);
+        contender.elect_leader("10.0.0.21:50051", contender_version,
+                               contender_lease);
     });
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
 
@@ -484,7 +484,7 @@ TEST_F(RedisElectionHelperTest, ContentionDoesNotAdvanceEpoch) {
         ctx, "GET %b", epoch_key.data(), epoch_key.size()));
     redisFree(ctx);
 
-    contender.CancelElection();
+    contender.cancel_election();
     election_thread.join();
     ASSERT_TRUE(epoch && epoch->type == REDIS_REPLY_STRING);
     EXPECT_EQ(std::stoll(std::string(epoch->str, epoch->len)), leader_version);
@@ -513,11 +513,11 @@ TEST_F(RedisElectionHelperTest, ElectionScriptPublishesEvent) {
     RedisElectionHelper helper(FLAGS_cluster_id, FLAGS_redis_endpoint,
                                FLAGS_redis_password, 0, FLAGS_redis_ttl_sec, 1,
                                FLAGS_redis_username);
-    ASSERT_EQ(ErrorCode::OK, helper.Connect());
+    ASSERT_EQ(ErrorCode::OK, helper.connect());
     const std::string address = "10.0.0.22:50051";
     ViewVersionId version = 0;
     int lease_id = 0;
-    helper.ElectLeader(address, version, lease_id);
+    helper.elect_leader(address, version, lease_id);
 
     redisReply* raw_message = nullptr;
     ASSERT_EQ(redisGetReply(subscriber, (void**)&raw_message), REDIS_OK);
@@ -541,11 +541,11 @@ TEST_F(RedisElectionHelperTest, ReleaseLeaderWakesContenderBeforeTTL) {
     RedisElectionHelper contender(FLAGS_cluster_id, FLAGS_redis_endpoint,
                                   FLAGS_redis_password, 0, 30, 1,
                                   FLAGS_redis_username);
-    ASSERT_EQ(ErrorCode::OK, leader.Connect());
-    ASSERT_EQ(ErrorCode::OK, contender.Connect());
+    ASSERT_EQ(ErrorCode::OK, leader.connect());
+    ASSERT_EQ(ErrorCode::OK, contender.connect());
     ViewVersionId version = 0;
     int lease = 0;
-    leader.ElectLeader("10.0.0.30:50051", version, lease);
+    leader.elect_leader("10.0.0.30:50051", version, lease);
 
     auto [host, port] = ParseRedisEndpoint();
     auto ctx = std::unique_ptr<redisContext, decltype(&redisFree)>(
@@ -556,7 +556,7 @@ TEST_F(RedisElectionHelperTest, ReleaseLeaderWakesContenderBeforeTTL) {
     ViewVersionId next_version = 0;
     int next_lease = 0;
     auto elected = std::async(std::launch::async, [&] {
-        contender.ElectLeader("10.0.0.31:50051", next_version, next_lease);
+        contender.elect_leader("10.0.0.31:50051", next_version, next_lease);
     });
     bool subscribed = false;
     const auto deadline =
@@ -573,9 +573,9 @@ TEST_F(RedisElectionHelperTest, ReleaseLeaderWakesContenderBeforeTTL) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     EXPECT_TRUE(subscribed);
-    EXPECT_EQ(ErrorCode::OK, leader.ReleaseLeader());
+    EXPECT_EQ(ErrorCode::OK, leader.release_leader());
     const auto result = elected.wait_for(std::chrono::seconds(3));
-    contender.CancelElection();
+    contender.cancel_election();
     elected.get();
     EXPECT_EQ(result, std::future_status::ready);
     EXPECT_GT(next_version, version);
@@ -586,12 +586,12 @@ TEST_F(RedisElectionHelperTest, ReleaseLeaderPreservesReplacementView) {
     RedisElectionHelper leader(FLAGS_cluster_id, FLAGS_redis_endpoint,
                                FLAGS_redis_password, 0, 30, 1,
                                FLAGS_redis_username);
-    ASSERT_EQ(ErrorCode::OK, leader.Connect());
-    EXPECT_EQ(ErrorCode::OK, leader.ReleaseLeader());
+    ASSERT_EQ(ErrorCode::OK, leader.connect());
+    EXPECT_EQ(ErrorCode::OK, leader.release_leader());
     ViewVersionId version = 0;
     int lease = 0;
     const std::string address = "10.0.0.32:50051";
-    leader.ElectLeader(address, version, lease);
+    leader.elect_leader(address, version, lease);
 
     auto [host, port] = ParseRedisEndpoint();
     auto ctx = std::unique_ptr<redisContext, decltype(&redisFree)>(
@@ -600,17 +600,17 @@ TEST_F(RedisElectionHelperTest, ReleaseLeaderPreservesReplacementView) {
                                          FLAGS_redis_password));
     const std::string key = "mooncake:{" + FLAGS_cluster_id + "}:master_view";
     const std::string replacement =
-        RedisElectionHelper::SerializeLeaderValue(address, version + 1, 30);
+        RedisElectionHelper::serialize_leader_value(address, version + 1, 30);
     RedisReplyPtr reply((redisReply*)redisCommand(
         ctx.get(), "SET %b %b EX 30", key.data(), key.size(),
         replacement.data(), replacement.size()));
     ASSERT_TRUE(reply && reply->type == REDIS_REPLY_STATUS);
-    EXPECT_EQ(ErrorCode::OK, leader.ReleaseLeader());
+    EXPECT_EQ(ErrorCode::OK, leader.release_leader());
     reply.reset(
         (redisReply*)redisCommand(ctx.get(), "GET %b", key.data(), key.size()));
     ASSERT_TRUE(reply && reply->type == REDIS_REPLY_STRING);
     EXPECT_EQ(std::string(reply->str, reply->len), replacement);
-    EXPECT_EQ(ErrorCode::OK, leader.ReleaseLeader());
+    EXPECT_EQ(ErrorCode::OK, leader.release_leader());
 }
 
 // === Test 3: KeepLeader keeps key alive past TTL ===
@@ -619,10 +619,10 @@ TEST_F(RedisElectionHelperTest, ReleaseLeaderReportsRedisErrorAndCanRetry) {
     RedisElectionHelper leader(FLAGS_cluster_id, FLAGS_redis_endpoint,
                                FLAGS_redis_password, 0, 30, 1,
                                FLAGS_redis_username);
-    ASSERT_EQ(ErrorCode::OK, leader.Connect());
+    ASSERT_EQ(ErrorCode::OK, leader.connect());
     ViewVersionId version = 0;
     int lease = 0;
-    leader.ElectLeader("10.0.0.33:50051", version, lease);
+    leader.elect_leader("10.0.0.33:50051", version, lease);
     auto [host, port] = ParseRedisEndpoint();
     auto ctx = std::unique_ptr<redisContext, decltype(&redisFree)>(
         redisConnect(host.c_str(), port), redisFree);
@@ -638,7 +638,7 @@ TEST_F(RedisElectionHelperTest, ReleaseLeaderReportsRedisErrorAndCanRetry) {
     reply.reset((redisReply*)redisCommand(ctx.get(), "LPUSH %b wrongtype",
                                           key.data(), key.size()));
     ASSERT_TRUE(reply && reply->type == REDIS_REPLY_INTEGER);
-    EXPECT_EQ(leader.ReleaseLeader(), ErrorCode::INTERNAL_ERROR);
+    EXPECT_EQ(leader.release_leader(), ErrorCode::INTERNAL_ERROR);
     reply.reset((redisReply*)redisCommand(ctx.get(), "LLEN %b", key.data(),
                                           key.size()));
     ASSERT_TRUE(reply && reply->type == REDIS_REPLY_INTEGER);
@@ -647,7 +647,7 @@ TEST_F(RedisElectionHelperTest, ReleaseLeaderReportsRedisErrorAndCanRetry) {
                                           key.data(), key.size(),
                                           original.data(), original.size()));
     ASSERT_TRUE(reply && reply->type == REDIS_REPLY_STATUS);
-    EXPECT_EQ(leader.ReleaseLeader(), ErrorCode::OK);
+    EXPECT_EQ(leader.release_leader(), ErrorCode::OK);
     reply.reset((redisReply*)redisCommand(ctx.get(), "EXISTS %b", key.data(),
                                           key.size()));
     ASSERT_TRUE(reply && reply->type == REDIS_REPLY_INTEGER);
@@ -655,33 +655,34 @@ TEST_F(RedisElectionHelperTest, ReleaseLeaderReportsRedisErrorAndCanRetry) {
 }
 
 TEST_F(RedisElectionHelperTest, KeepLeaderRenewsTTL) {
-    HAMetricManager::Instance().SetElectionLastSuccessfulRenewTimestampMs(0);
+    HAMetricManager::instance().set_election_last_successful_renew_timestamp_ms(
+        0);
     RedisElectionHelper helper(FLAGS_cluster_id, FLAGS_redis_endpoint,
                                FLAGS_redis_password, 0, FLAGS_redis_ttl_sec, 1,
                                FLAGS_redis_username);
-    ASSERT_EQ(ErrorCode::OK, helper.Connect());
+    ASSERT_EQ(ErrorCode::OK, helper.connect());
 
     std::string master_address = "10.0.0.2:50051";
     ViewVersionId version = 0;
     int lease_id = 0;
-    helper.ElectLeader(master_address, version, lease_id);
+    helper.elect_leader(master_address, version, lease_id);
 
     // Start keep-alive in background
-    std::thread keep_alive_thread([&]() { helper.KeepLeader(lease_id); });
+    std::thread keep_alive_thread([&]() { helper.keep_leader(lease_id); });
 
     // Wait longer than TTL — if KeepLeader works, the key should still exist
     std::this_thread::sleep_for(std::chrono::seconds(FLAGS_redis_ttl_sec * 3));
 
     std::string got_address;
     ViewVersionId got_version = 0;
-    EXPECT_EQ(ErrorCode::OK, helper.GetMasterView(got_address, got_version));
+    EXPECT_EQ(ErrorCode::OK, helper.get_master_view(got_address, got_version));
     EXPECT_EQ(got_address, master_address);
-    EXPECT_GT(
-        HAMetricManager::Instance().GetElectionLastSuccessfulRenewTimestampMs(),
-        0);
+    EXPECT_GT(HAMetricManager::instance()
+                  .get_election_last_successful_renew_timestamp_ms(),
+              0);
 
     // Cancel keep-alive and join
-    helper.CancelKeepAlive();
+    helper.cancel_keep_alive();
     keep_alive_thread.join();
 }
 
@@ -692,12 +693,12 @@ TEST_F(RedisElectionHelperTest, KeyExpiresAfterKeepLeaderStops) {
     RedisElectionHelper helper(FLAGS_cluster_id, FLAGS_redis_endpoint,
                                FLAGS_redis_password, 0, short_ttl, 1,
                                FLAGS_redis_username);
-    ASSERT_EQ(ErrorCode::OK, helper.Connect());
+    ASSERT_EQ(ErrorCode::OK, helper.connect());
 
     std::string master_address = "10.0.0.3:50051";
     ViewVersionId version = 0;
     int lease_id = 0;
-    helper.ElectLeader(master_address, version, lease_id);
+    helper.elect_leader(master_address, version, lease_id);
 
     // Don't start KeepLeader — let the key expire naturally
     std::this_thread::sleep_for(std::chrono::seconds(short_ttl * 3));
@@ -705,7 +706,7 @@ TEST_F(RedisElectionHelperTest, KeyExpiresAfterKeepLeaderStops) {
     // Key should have expired
     std::string got_address;
     ViewVersionId got_version = 0;
-    EXPECT_NE(ErrorCode::OK, helper.GetMasterView(got_address, got_version));
+    EXPECT_NE(ErrorCode::OK, helper.get_master_view(got_address, got_version));
 }
 
 // === Test 5: ElectLeader waits for key expiry, then wins ===
@@ -717,17 +718,17 @@ TEST_F(RedisElectionHelperTest, ElectLeaderWaitsForKeyExpiry) {
     RedisElectionHelper first(FLAGS_cluster_id, FLAGS_redis_endpoint,
                               FLAGS_redis_password, 0, short_ttl, 1,
                               FLAGS_redis_username);
-    ASSERT_EQ(ErrorCode::OK, first.Connect());
+    ASSERT_EQ(ErrorCode::OK, first.connect());
     std::string first_addr = "10.0.0.4:50051";
     ViewVersionId first_version = 0;
     int first_lease = 0;
-    first.ElectLeader(first_addr, first_version, first_lease);
+    first.elect_leader(first_addr, first_version, first_lease);
 
     // Second helper: try to elect — should block until key expires
     RedisElectionHelper second(FLAGS_cluster_id, FLAGS_redis_endpoint,
                                FLAGS_redis_password, 0, short_ttl, 1,
                                FLAGS_redis_username);
-    ASSERT_EQ(ErrorCode::OK, second.Connect());
+    ASSERT_EQ(ErrorCode::OK, second.connect());
     ViewVersionId second_version = 0;
     int second_lease = 0;
 
@@ -736,14 +737,14 @@ TEST_F(RedisElectionHelperTest, ElectLeaderWaitsForKeyExpiry) {
     std::promise<void> done;
     auto future = done.get_future();
     std::thread elect_thread([&]() {
-        second.ElectLeader("10.0.0.5:50051", second_version, second_lease);
+        second.elect_leader("10.0.0.5:50051", second_version, second_lease);
         done.set_value();
     });
 
     // short_ttl=1, key should expire in ~2s; allow 10s safety margin
     if (future.wait_for(std::chrono::seconds(10)) !=
         std::future_status::ready) {
-        second.CancelElection();
+        second.cancel_election();
         elect_thread.join();
         FAIL() << "Timed out waiting for Redis leader election";
     }
@@ -760,13 +761,13 @@ TEST_F(RedisElectionHelperTest, EpochMonotonicallyIncreases) {
     RedisElectionHelper helper(FLAGS_cluster_id, FLAGS_redis_endpoint,
                                FLAGS_redis_password, 0, short_ttl, 1,
                                FLAGS_redis_username);
-    ASSERT_EQ(ErrorCode::OK, helper.Connect());
+    ASSERT_EQ(ErrorCode::OK, helper.connect());
 
     ViewVersionId prev_epoch = 0;
     for (int i = 0; i < 3; i++) {
         ViewVersionId version = 0;
         int lease_id = 0;
-        helper.ElectLeader("10.0.0.6:50051", version, lease_id);
+        helper.elect_leader("10.0.0.6:50051", version, lease_id);
         ASSERT_GT(version, prev_epoch);
         prev_epoch = version;
         // Let key expire for next iteration
@@ -780,20 +781,20 @@ TEST_F(RedisElectionHelperTest, CancelKeepAliveStopsPromptly) {
     RedisElectionHelper helper(FLAGS_cluster_id, FLAGS_redis_endpoint,
                                FLAGS_redis_password, 0, FLAGS_redis_ttl_sec, 5,
                                FLAGS_redis_username);
-    ASSERT_EQ(ErrorCode::OK, helper.Connect());
+    ASSERT_EQ(ErrorCode::OK, helper.connect());
 
     std::string master_address = "10.0.0.7:50051";
     ViewVersionId version = 0;
     int lease_id = 0;
-    helper.ElectLeader(master_address, version, lease_id);
+    helper.elect_leader(master_address, version, lease_id);
 
-    std::thread keep_alive_thread([&]() { helper.KeepLeader(lease_id); });
+    std::thread keep_alive_thread([&]() { helper.keep_leader(lease_id); });
 
     // Give keep-alive a moment to start
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
     auto start = std::chrono::steady_clock::now();
-    helper.CancelKeepAlive();
+    helper.cancel_keep_alive();
     keep_alive_thread.join();
     auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                        std::chrono::steady_clock::now() - start)
@@ -806,40 +807,40 @@ TEST_F(RedisElectionHelperTest, CancelBeforeKeepAliveIsNotLost) {
     RedisElectionHelper helper(FLAGS_cluster_id, FLAGS_redis_endpoint,
                                FLAGS_redis_password, 0, 30, 1,
                                FLAGS_redis_username);
-    ASSERT_EQ(helper.Connect(), ErrorCode::OK);
+    ASSERT_EQ(helper.connect(), ErrorCode::OK);
     ViewVersionId version = 0;
     int lease = 0;
-    helper.ElectLeader("10.0.0.34:50051", version, lease);
-    helper.CancelKeepAlive();
+    helper.elect_leader("10.0.0.34:50051", version, lease);
+    helper.cancel_keep_alive();
     auto worker =
-        std::async(std::launch::async, [&] { helper.KeepLeader(lease); });
+        std::async(std::launch::async, [&] { helper.keep_leader(lease); });
     const auto result = worker.wait_for(std::chrono::seconds(1));
-    helper.Shutdown();
+    helper.shutdown();
     worker.get();
     EXPECT_EQ(result, std::future_status::ready);
-    EXPECT_EQ(helper.ReleaseLeader(), ErrorCode::OK);
+    EXPECT_EQ(helper.release_leader(), ErrorCode::OK);
     std::string address;
-    EXPECT_NE(helper.GetMasterView(address, version), ErrorCode::OK);
+    EXPECT_NE(helper.get_master_view(address, version), ErrorCode::OK);
 }
 
 TEST_F(RedisElectionHelperTest, RejectsConcurrentKeepAlive) {
     RedisElectionHelper helper(FLAGS_cluster_id, FLAGS_redis_endpoint,
                                FLAGS_redis_password, 0, FLAGS_redis_ttl_sec, 5,
                                FLAGS_redis_username);
-    ASSERT_EQ(ErrorCode::OK, helper.Connect());
+    ASSERT_EQ(ErrorCode::OK, helper.connect());
 
     ViewVersionId version = 0;
     int lease_id = 0;
-    helper.ElectLeader("10.0.0.23:50051", version, lease_id);
-    std::thread first_keep_alive([&] { helper.KeepLeader(lease_id); });
+    helper.elect_leader("10.0.0.23:50051", version, lease_id);
+    std::thread first_keep_alive([&] { helper.keep_leader(lease_id); });
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
     auto second_keep_alive =
-        std::async(std::launch::async, [&] { helper.KeepLeader(lease_id); });
+        std::async(std::launch::async, [&] { helper.keep_leader(lease_id); });
     EXPECT_EQ(second_keep_alive.wait_for(std::chrono::milliseconds(200)),
               std::future_status::ready);
 
-    helper.CancelKeepAlive();
+    helper.cancel_keep_alive();
     first_keep_alive.join();
 }
 
@@ -847,16 +848,16 @@ TEST_F(RedisElectionHelperTest, ShutdownWaitsForKeepAlive) {
     RedisElectionHelper helper(FLAGS_cluster_id, FLAGS_redis_endpoint,
                                FLAGS_redis_password, 0, FLAGS_redis_ttl_sec, 5,
                                FLAGS_redis_username);
-    ASSERT_EQ(ErrorCode::OK, helper.Connect());
+    ASSERT_EQ(ErrorCode::OK, helper.connect());
 
     ViewVersionId version = 0;
     int lease_id = 0;
-    helper.ElectLeader("10.0.0.21:50051", version, lease_id);
-    std::thread keep_alive_thread([&] { helper.KeepLeader(lease_id); });
+    helper.elect_leader("10.0.0.21:50051", version, lease_id);
+    std::thread keep_alive_thread([&] { helper.keep_leader(lease_id); });
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
     const auto start = std::chrono::steady_clock::now();
-    helper.Shutdown();
+    helper.shutdown();
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - start);
     keep_alive_thread.join();
@@ -872,7 +873,7 @@ TEST_F(RedisElectionHelperTest, CreateConnectionInvalidPort) {
     RedisElectionHelper helper(FLAGS_cluster_id, "127.0.0.1:notaport", "", 0,
                                FLAGS_redis_ttl_sec, 1);
     // Connect should fail because port is not a number (stoi throws)
-    EXPECT_NE(ErrorCode::OK, helper.Connect());
+    EXPECT_NE(ErrorCode::OK, helper.connect());
 }
 
 TEST_F(RedisElectionHelperTest, CreateConnectionHostOnlyEndpoint) {
@@ -880,7 +881,7 @@ TEST_F(RedisElectionHelperTest, CreateConnectionHostOnlyEndpoint) {
     // an explicit port.
     RedisElectionHelper helper(FLAGS_cluster_id, "127.0.0.1", "", 0,
                                FLAGS_redis_ttl_sec, 1);
-    EXPECT_NE(ErrorCode::OK, helper.Connect());
+    EXPECT_NE(ErrorCode::OK, helper.connect());
 }
 
 TEST(RedisUtilTest, ParseEndpoint) {
@@ -910,7 +911,7 @@ TEST_F(RedisElectionHelperTest, CreateConnectionUnreachable) {
     // Use a port that nobody listens on — connect should fail
     RedisElectionHelper helper(FLAGS_cluster_id, "127.0.0.1:16379", "", 0,
                                FLAGS_redis_ttl_sec, 1);
-    EXPECT_NE(ErrorCode::OK, helper.Connect());
+    EXPECT_NE(ErrorCode::OK, helper.connect());
 }
 
 // === Test 9: Connect called twice (replaces existing connections) ===
@@ -920,9 +921,9 @@ TEST_F(RedisElectionHelperTest, ConnectTwice) {
     RedisElectionHelper helper(FLAGS_cluster_id, FLAGS_redis_endpoint,
                                FLAGS_redis_password, 0, FLAGS_redis_ttl_sec, 1,
                                FLAGS_redis_username);
-    ASSERT_EQ(ErrorCode::OK, helper.Connect());
+    ASSERT_EQ(ErrorCode::OK, helper.connect());
     // Second Connect should free old contexts and create new ones
-    EXPECT_EQ(ErrorCode::OK, helper.Connect());
+    EXPECT_EQ(ErrorCode::OK, helper.connect());
 }
 
 // === Test 10: GetMasterView without Connect ===
@@ -935,7 +936,7 @@ TEST_F(RedisElectionHelperTest, GetMasterViewWithoutConnect) {
     // Don't call Connect — election_ctx_ is null
     std::string addr;
     ViewVersionId ver = 0;
-    EXPECT_EQ(ErrorCode::INTERNAL_ERROR, helper.GetMasterView(addr, ver));
+    EXPECT_EQ(ErrorCode::INTERNAL_ERROR, helper.get_master_view(addr, ver));
 }
 
 // === Test 11: ElectLeader with existing invalid (unparsable) value ===
@@ -960,11 +961,11 @@ TEST_F(RedisElectionHelperTest, ElectLeaderUnparsableExistingValue) {
     RedisElectionHelper helper(FLAGS_cluster_id, FLAGS_redis_endpoint,
                                FLAGS_redis_password, 0, short_ttl, 1,
                                FLAGS_redis_username);
-    ASSERT_EQ(ErrorCode::OK, helper.Connect());
+    ASSERT_EQ(ErrorCode::OK, helper.connect());
 
     ViewVersionId version = 0;
     int lease_id = 0;
-    helper.ElectLeader("10.0.0.8:50051", version, lease_id);
+    helper.elect_leader("10.0.0.8:50051", version, lease_id);
     ASSERT_GT(version, 0);
 
     redisFree(ctx);
@@ -980,22 +981,22 @@ TEST_F(RedisElectionHelperTest, ElectLeaderContendedThenWin) {
     RedisElectionHelper first(FLAGS_cluster_id, FLAGS_redis_endpoint,
                               FLAGS_redis_password, 0, short_ttl, 1,
                               FLAGS_redis_username);
-    ASSERT_EQ(ErrorCode::OK, first.Connect());
+    ASSERT_EQ(ErrorCode::OK, first.connect());
     ViewVersionId first_version = 0;
     int first_lease = 0;
-    first.ElectLeader("10.0.0.9:50051", first_version, first_lease);
+    first.elect_leader("10.0.0.9:50051", first_version, first_lease);
 
     // Second helper: try to elect while key exists — will watch until expiry
     // Then TryElectOnce may race and lose once before winning
     RedisElectionHelper second(FLAGS_cluster_id, FLAGS_redis_endpoint,
                                FLAGS_redis_password, 0, short_ttl, 1,
                                FLAGS_redis_username);
-    ASSERT_EQ(ErrorCode::OK, second.Connect());
+    ASSERT_EQ(ErrorCode::OK, second.connect());
 
     ViewVersionId second_version = 0;
     int second_lease = 0;
     // This blocks until first's key expires and second wins
-    second.ElectLeader("10.0.0.10:50051", second_version, second_lease);
+    second.elect_leader("10.0.0.10:50051", second_version, second_lease);
     ASSERT_GT(second_version, first_version);
 }
 
@@ -1006,12 +1007,12 @@ TEST_F(RedisElectionHelperTest, GetMasterViewNoLeader) {
     RedisElectionHelper helper(FLAGS_cluster_id, FLAGS_redis_endpoint,
                                FLAGS_redis_password, 0, FLAGS_redis_ttl_sec, 1,
                                FLAGS_redis_username);
-    ASSERT_EQ(ErrorCode::OK, helper.Connect());
+    ASSERT_EQ(ErrorCode::OK, helper.connect());
 
     // No election has happened, so master_view key should not exist
     std::string addr;
     ViewVersionId ver = 0;
-    EXPECT_EQ(ErrorCode::INTERNAL_ERROR, helper.GetMasterView(addr, ver));
+    EXPECT_EQ(ErrorCode::INTERNAL_ERROR, helper.get_master_view(addr, ver));
 }
 
 // === Test 14: GetMasterView with corrupted value in Redis ===
@@ -1021,7 +1022,7 @@ TEST_F(RedisElectionHelperTest, GetMasterViewCorruptedValue) {
     RedisElectionHelper helper(FLAGS_cluster_id, FLAGS_redis_endpoint,
                                FLAGS_redis_password, 0, FLAGS_redis_ttl_sec, 1,
                                FLAGS_redis_username);
-    ASSERT_EQ(ErrorCode::OK, helper.Connect());
+    ASSERT_EQ(ErrorCode::OK, helper.connect());
 
     // Write corrupt value directly
     std::string master_view_key =
@@ -1038,7 +1039,7 @@ TEST_F(RedisElectionHelperTest, GetMasterViewCorruptedValue) {
 
     std::string addr;
     ViewVersionId ver = 0;
-    EXPECT_EQ(ErrorCode::INTERNAL_ERROR, helper.GetMasterView(addr, ver));
+    EXPECT_EQ(ErrorCode::INTERNAL_ERROR, helper.get_master_view(addr, ver));
 }
 
 // === Test 15: ParseLeaderValue unit tests (no Redis needed) ===
@@ -1048,7 +1049,7 @@ TEST_F(RedisElectionHelperTest, ParseLeaderValueInvalidJson) {
     std::string addr;
     ViewVersionId epoch = 0;
     EXPECT_FALSE(
-        RedisElectionHelper::ParseLeaderValue("not-json", addr, epoch));
+        RedisElectionHelper::parse_leader_value("not-json", addr, epoch));
 }
 
 TEST_F(RedisElectionHelperTest, ParseLeaderValueMissingFields) {
@@ -1056,12 +1057,12 @@ TEST_F(RedisElectionHelperTest, ParseLeaderValueMissingFields) {
     ViewVersionId epoch = 0;
     // Valid JSON but missing "address" field
     EXPECT_FALSE(
-        RedisElectionHelper::ParseLeaderValue(R"({"epoch":1})", addr, epoch));
+        RedisElectionHelper::parse_leader_value(R"({"epoch":1})", addr, epoch));
     // Has address but missing "epoch"
-    EXPECT_FALSE(RedisElectionHelper::ParseLeaderValue(
+    EXPECT_FALSE(RedisElectionHelper::parse_leader_value(
         R"({"address":"10.0.0.1:50051"})", addr, epoch));
     // Has both but epoch is not integer
-    EXPECT_FALSE(RedisElectionHelper::ParseLeaderValue(
+    EXPECT_FALSE(RedisElectionHelper::parse_leader_value(
         R"({"address":"10.0.0.1:50051","epoch":"not_int"})", addr, epoch));
 }
 
@@ -1070,20 +1071,20 @@ TEST_F(RedisElectionHelperTest, ParseLeaderValueMissingFields) {
 
 TEST_F(RedisElectionHelperTest, KeepLeaderLosesLeadership) {
     const auto before_renew_failures =
-        HAMetricManager::Instance().GetElectionRenewFailuresTotal();
-    auto& ha_status = HAStatusManager::Instance();
-    ha_status.Reset();
-    ha_status.Configure(true, FLAGS_cluster_id, "test-primary");
+        HAMetricManager::instance().get_election_renew_failures_total();
+    auto& ha_status = HAStatusManager::instance();
+    ha_status.reset();
+    ha_status.configure(true, FLAGS_cluster_id, "test-primary");
     const int short_ttl = 2;
     RedisElectionHelper helper(FLAGS_cluster_id, FLAGS_redis_endpoint,
                                FLAGS_redis_password, 0, short_ttl, 1,
                                FLAGS_redis_username);
-    ASSERT_EQ(ErrorCode::OK, helper.Connect());
+    ASSERT_EQ(ErrorCode::OK, helper.connect());
 
     std::string master_address = "10.0.0.11:50051";
     ViewVersionId version = 0;
     int lease_id = 0;
-    helper.ElectLeader(master_address, version, lease_id);
+    helper.elect_leader(master_address, version, lease_id);
 
     // Overwrite the leader key with a different value (simulate another node
     // taking over)
@@ -1102,17 +1103,17 @@ TEST_F(RedisElectionHelperTest, KeepLeaderLosesLeadership) {
 
     // KeepLeader should detect the key no longer matches and exit
     auto start = std::chrono::steady_clock::now();
-    helper.KeepLeader(lease_id);
+    helper.keep_leader(lease_id);
     auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                        std::chrono::steady_clock::now() - start)
                        .count();
     // Should exit promptly (within heartbeat interval + margin), not hang
     EXPECT_LT(elapsed, (short_ttl + 5) * 1000);
     EXPECT_EQ(before_renew_failures + 1,
-              HAMetricManager::Instance().GetElectionRenewFailuresTotal());
-    EXPECT_NE(ha_status.SerializeDoctorJson().find("LEADERSHIP_LOST"),
+              HAMetricManager::instance().get_election_renew_failures_total());
+    EXPECT_NE(ha_status.serialize_doctor_json().find("LEADERSHIP_LOST"),
               std::string::npos);
-    ha_status.Reset();
+    ha_status.reset();
 }
 
 // === Test 17: WatchLeader polling fallback ===
@@ -1121,10 +1122,10 @@ TEST_F(RedisElectionHelperTest, KeepLeaderLosesLeadership) {
 // forcing WatchLeader to fall through to the pure polling path.
 
 TEST_F(RedisElectionHelperTest, PollLeaderOnceRecordsAndClearsWatchFailure) {
-    auto& ha_status = HAStatusManager::Instance();
-    ha_status.Reset();
-    ha_status.Configure(true, FLAGS_cluster_id, "test-standby");
-    ha_status.SetRoleState("standby", "WATCHING");
+    auto& ha_status = HAStatusManager::instance();
+    ha_status.reset();
+    ha_status.configure(true, FLAGS_cluster_id, "test-standby");
+    ha_status.set_role_state("standby", "WATCHING");
 
     RedisElectionHelper helper(FLAGS_cluster_id, FLAGS_redis_endpoint,
                                FLAGS_redis_password, 0, FLAGS_redis_ttl_sec, 1,
@@ -1142,12 +1143,13 @@ TEST_F(RedisElectionHelperTest, PollLeaderOnceRecordsAndClearsWatchFailure) {
     ASSERT_TRUE(reply && reply->type == REDIS_REPLY_INTEGER);
 
     redisContext* context = nullptr;
-    EXPECT_FALSE(RedisElectionHelperTestPeer::PollLeaderOnce(helper, context));
+    EXPECT_FALSE(
+        RedisElectionHelperTestPeer::poll_leader_once(helper, context));
     EXPECT_EQ(context, nullptr);
-    EXPECT_NE(ha_status.SerializeDoctorJson().find("ELECTION_WATCH_FAILED"),
+    EXPECT_NE(ha_status.serialize_doctor_json().find("ELECTION_WATCH_FAILED"),
               std::string::npos);
 
-    const auto leader_value = RedisElectionHelper::SerializeLeaderValue(
+    const auto leader_value = RedisElectionHelper::serialize_leader_value(
         "primary:50051", 1, FLAGS_redis_ttl_sec);
     reply.reset(
         (redisReply*)redisCommand(admin, "DEL %b", key.data(), key.size()));
@@ -1156,20 +1158,21 @@ TEST_F(RedisElectionHelperTest, PollLeaderOnceRecordsAndClearsWatchFailure) {
                                           key.size(), leader_value.data(),
                                           leader_value.size()));
     ASSERT_TRUE(reply && reply->type == REDIS_REPLY_STATUS);
-    EXPECT_FALSE(RedisElectionHelperTestPeer::PollLeaderOnce(helper, context));
+    EXPECT_FALSE(
+        RedisElectionHelperTestPeer::poll_leader_once(helper, context));
     ASSERT_NE(context, nullptr);
-    EXPECT_EQ(ha_status.SerializeDoctorJson().find("ELECTION_WATCH_FAILED"),
+    EXPECT_EQ(ha_status.serialize_doctor_json().find("ELECTION_WATCH_FAILED"),
               std::string::npos);
 
     reply.reset(
         (redisReply*)redisCommand(admin, "DEL %b", key.data(), key.size()));
     ASSERT_TRUE(reply && reply->type == REDIS_REPLY_INTEGER);
-    EXPECT_TRUE(RedisElectionHelperTestPeer::PollLeaderOnce(helper, context));
+    EXPECT_TRUE(RedisElectionHelperTestPeer::poll_leader_once(helper, context));
     ASSERT_NE(context, nullptr);
 
     redisFree(context);
     redisFree(admin);
-    ha_status.Reset();
+    ha_status.reset();
 }
 
 TEST_F(RedisElectionHelperTest, WatchLeaderPollingFallback) {
@@ -1183,16 +1186,16 @@ TEST_F(RedisElectionHelperTest, WatchLeaderPollingFallback) {
     RedisElectionHelper first(FLAGS_cluster_id, FLAGS_redis_endpoint,
                               FLAGS_redis_password, 0, short_ttl, 1,
                               FLAGS_redis_username);
-    ASSERT_EQ(ErrorCode::OK, first.Connect());
+    ASSERT_EQ(ErrorCode::OK, first.connect());
     ViewVersionId first_version = 0;
     int first_lease = 0;
-    first.ElectLeader("10.0.0.12:50051", first_version, first_lease);
+    first.elect_leader("10.0.0.12:50051", first_version, first_lease);
 
     // Second helper: Connect, then break its subscribe connection
     RedisElectionHelper second(FLAGS_cluster_id, FLAGS_redis_endpoint,
                                FLAGS_redis_password, 0, short_ttl, 1,
                                FLAGS_redis_username);
-    ASSERT_EQ(ErrorCode::OK, second.Connect());
+    ASSERT_EQ(ErrorCode::OK, second.connect());
 
     // Kill all normal client connections to break subscribe_ctx_
     auto [host, port] = ParseRedisEndpoint();
@@ -1209,7 +1212,7 @@ TEST_F(RedisElectionHelperTest, WatchLeaderPollingFallback) {
     // → second wins election
     ViewVersionId second_version = 0;
     int second_lease = 0;
-    second.ElectLeader("10.0.0.13:50051", second_version, second_lease);
+    second.elect_leader("10.0.0.13:50051", second_version, second_lease);
     ASSERT_GT(second_version, first_version);
 }
 
@@ -1227,16 +1230,16 @@ TEST_F(RedisElectionHelperTest, ReconnectAfterConnectionLoss) {
     RedisElectionHelper helper(FLAGS_cluster_id, FLAGS_redis_endpoint,
                                FLAGS_redis_password, 0, short_ttl, 1,
                                FLAGS_redis_username);
-    ASSERT_EQ(ErrorCode::OK, helper.Connect());
+    ASSERT_EQ(ErrorCode::OK, helper.connect());
 
     std::string master_address = "10.0.0.14:50051";
     ViewVersionId version = 0;
     int lease_id = 0;
-    helper.ElectLeader(master_address, version, lease_id);
+    helper.elect_leader(master_address, version, lease_id);
     ASSERT_GT(version, 0);
 
     // Start KeepLeader to test reconnection
-    std::thread keep_alive_thread([&]() { helper.KeepLeader(lease_id); });
+    std::thread keep_alive_thread([&]() { helper.keep_leader(lease_id); });
 
     // Let keep-alive run at least one cycle
     std::this_thread::sleep_for(std::chrono::seconds(2));
@@ -1257,12 +1260,12 @@ TEST_F(RedisElectionHelperTest, ReconnectAfterConnectionLoss) {
 
     std::string current_address;
     ViewVersionId current_version = 0;
-    EXPECT_EQ(helper.GetMasterView(current_address, current_version),
+    EXPECT_EQ(helper.get_master_view(current_address, current_version),
               ErrorCode::OK);
     EXPECT_EQ(current_address, master_address);
     EXPECT_EQ(current_version, version);
 
-    helper.CancelKeepAlive();
+    helper.cancel_keep_alive();
     keep_alive_thread.join();
 }
 
@@ -1277,35 +1280,35 @@ TEST_F(RedisElectionHelperTest, ElectLeaderCancelledViaWatchLeader) {
     RedisElectionHelper first(FLAGS_cluster_id, FLAGS_redis_endpoint,
                               FLAGS_redis_password, 0, short_ttl, 1,
                               FLAGS_redis_username);
-    ASSERT_EQ(ErrorCode::OK, first.Connect());
+    ASSERT_EQ(ErrorCode::OK, first.connect());
     ViewVersionId first_version = 0;
     int first_lease = 0;
-    first.ElectLeader("10.0.0.15:50051", first_version, first_lease);
+    first.elect_leader("10.0.0.15:50051", first_version, first_lease);
 
-    std::thread first_keep([&]() { first.KeepLeader(first_lease); });
+    std::thread first_keep([&]() { first.keep_leader(first_lease); });
 
     // Second helper: will block in ElectLeader → WatchLeader
     RedisElectionHelper second(FLAGS_cluster_id, FLAGS_redis_endpoint,
                                FLAGS_redis_password, 0, short_ttl, 1,
                                FLAGS_redis_username);
-    ASSERT_EQ(ErrorCode::OK, second.Connect());
+    ASSERT_EQ(ErrorCode::OK, second.connect());
     ViewVersionId second_version = 0;
     int second_lease = 0;
 
     std::thread elect_thread([&]() {
-        second.ElectLeader("10.0.0.16:50051", second_version, second_lease);
+        second.elect_leader("10.0.0.16:50051", second_version, second_lease);
     });
 
     // Wait for second to enter WatchLeader
     std::this_thread::sleep_for(std::chrono::seconds(1));
     auto cancel_start = std::chrono::steady_clock::now();
-    second.CancelElection();
+    second.cancel_election();
     elect_thread.join();
     auto cancel_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - cancel_start);
 
     // Clean up the first leader.
-    first.CancelKeepAlive();
+    first.cancel_keep_alive();
     first_keep.join();
 
     ASSERT_EQ(0, second_version);
@@ -1316,12 +1319,12 @@ TEST_F(RedisElectionHelperTest, ConnectResetsElectionCancellation) {
     RedisElectionHelper helper(FLAGS_cluster_id, FLAGS_redis_endpoint,
                                FLAGS_redis_password, 0, FLAGS_redis_ttl_sec, 1,
                                FLAGS_redis_username);
-    helper.CancelElection();
-    ASSERT_EQ(ErrorCode::OK, helper.Connect());
+    helper.cancel_election();
+    ASSERT_EQ(ErrorCode::OK, helper.connect());
 
     ViewVersionId version = 0;
     int lease_id = 0;
-    helper.ElectLeader("10.0.0.18:50051", version, lease_id);
+    helper.elect_leader("10.0.0.18:50051", version, lease_id);
 
     EXPECT_GT(version, 0);
     EXPECT_GT(lease_id, 0);
@@ -1332,35 +1335,35 @@ TEST_F(RedisElectionHelperTest, ConnectWaitsForActiveWatch) {
     RedisElectionHelper first(FLAGS_cluster_id, FLAGS_redis_endpoint,
                               FLAGS_redis_password, 0, short_ttl, 1,
                               FLAGS_redis_username);
-    ASSERT_EQ(ErrorCode::OK, first.Connect());
+    ASSERT_EQ(ErrorCode::OK, first.connect());
     ViewVersionId first_version = 0;
     int first_lease = 0;
-    first.ElectLeader("10.0.0.19:50051", first_version, first_lease);
-    std::thread first_keep([&] { first.KeepLeader(first_lease); });
+    first.elect_leader("10.0.0.19:50051", first_version, first_lease);
+    std::thread first_keep([&] { first.keep_leader(first_lease); });
 
     RedisElectionHelper second(FLAGS_cluster_id, FLAGS_redis_endpoint,
                                FLAGS_redis_password, 0, short_ttl, 1,
                                FLAGS_redis_username);
-    ASSERT_EQ(ErrorCode::OK, second.Connect());
+    ASSERT_EQ(ErrorCode::OK, second.connect());
     ViewVersionId second_version = 0;
     int second_lease = 0;
     std::thread elect_thread([&] {
-        second.ElectLeader("10.0.0.20:50051", second_version, second_lease);
+        second.elect_leader("10.0.0.20:50051", second_version, second_lease);
     });
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
 
     auto reconnect =
-        std::async(std::launch::async, [&] { return second.Connect(); });
+        std::async(std::launch::async, [&] { return second.connect(); });
     EXPECT_EQ(reconnect.wait_for(std::chrono::milliseconds(200)),
               std::future_status::timeout);
 
-    second.CancelElection();
+    second.cancel_election();
     elect_thread.join();
     ASSERT_EQ(reconnect.wait_for(std::chrono::seconds(5)),
               std::future_status::ready);
     EXPECT_EQ(reconnect.get(), ErrorCode::OK);
 
-    first.CancelKeepAlive();
+    first.cancel_keep_alive();
     first_keep.join();
     EXPECT_EQ(second_version, 0);
 }
@@ -1370,26 +1373,26 @@ TEST_F(RedisElectionHelperTest, ConnectDoesNotUndoElectionCancellation) {
     RedisElectionHelper first(FLAGS_cluster_id, FLAGS_redis_endpoint,
                               FLAGS_redis_password, 0, short_ttl, 1,
                               FLAGS_redis_username);
-    ASSERT_EQ(ErrorCode::OK, first.Connect());
+    ASSERT_EQ(ErrorCode::OK, first.connect());
     ViewVersionId first_version = 0;
     int first_lease = 0;
-    first.ElectLeader("10.0.0.21:50051", first_version, first_lease);
-    std::thread first_keep([&] { first.KeepLeader(first_lease); });
+    first.elect_leader("10.0.0.21:50051", first_version, first_lease);
+    std::thread first_keep([&] { first.keep_leader(first_lease); });
 
     RedisElectionHelper second(FLAGS_cluster_id, FLAGS_redis_endpoint,
                                FLAGS_redis_password, 0, short_ttl, 1,
                                FLAGS_redis_username);
-    ASSERT_EQ(ErrorCode::OK, second.Connect());
+    ASSERT_EQ(ErrorCode::OK, second.connect());
     ViewVersionId second_version = 0;
     int second_lease = 0;
     std::thread elect_thread([&] {
-        second.ElectLeader("10.0.0.22:50051", second_version, second_lease);
+        second.elect_leader("10.0.0.22:50051", second_version, second_lease);
     });
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
 
-    second.CancelElection();
+    second.cancel_election();
     auto reconnect =
-        std::async(std::launch::async, [&] { return second.Connect(); });
+        std::async(std::launch::async, [&] { return second.connect(); });
     elect_thread.join();
 
     ASSERT_EQ(reconnect.wait_for(std::chrono::seconds(2)),
@@ -1397,7 +1400,7 @@ TEST_F(RedisElectionHelperTest, ConnectDoesNotUndoElectionCancellation) {
     EXPECT_EQ(reconnect.get(), ErrorCode::OK);
     EXPECT_EQ(second_version, 0);
 
-    first.CancelKeepAlive();
+    first.cancel_keep_alive();
     first_keep.join();
 }
 
@@ -1410,24 +1413,24 @@ TEST_F(RedisElectionHelperTest, WatchLeaderDetectsExpiredLeader) {
     RedisElectionHelper first(FLAGS_cluster_id, FLAGS_redis_endpoint,
                               FLAGS_redis_password, 0, short_ttl, 1,
                               FLAGS_redis_username);
-    ASSERT_EQ(ErrorCode::OK, first.Connect());
+    ASSERT_EQ(ErrorCode::OK, first.connect());
     ViewVersionId first_version = 0;
     int first_lease = 0;
-    first.ElectLeader("10.0.0.16:50051", first_version, first_lease);
+    first.elect_leader("10.0.0.16:50051", first_version, first_lease);
 
     // Start KeepLeader so the key stays alive
-    std::thread first_keep([&]() { first.KeepLeader(first_lease); });
+    std::thread first_keep([&]() { first.keep_leader(first_lease); });
 
     // Second helper: elect — will block in WatchLeader subscribing
     RedisElectionHelper second(FLAGS_cluster_id, FLAGS_redis_endpoint,
                                FLAGS_redis_password, 0, short_ttl, 1,
                                FLAGS_redis_username);
-    ASSERT_EQ(ErrorCode::OK, second.Connect());
+    ASSERT_EQ(ErrorCode::OK, second.connect());
     ViewVersionId second_version = 0;
     int second_lease = 0;
 
     std::thread elect_thread([&]() {
-        second.ElectLeader("10.0.0.17:50051", second_version, second_lease);
+        second.elect_leader("10.0.0.17:50051", second_version, second_lease);
     });
 
     // Wait a moment for second to enter WatchLeader subscribe loop
@@ -1435,7 +1438,7 @@ TEST_F(RedisElectionHelperTest, WatchLeaderDetectsExpiredLeader) {
 
     // Cancel first's keep-alive. The subscription watch's polling backup
     // detects expiration and lets the second helper compete for leadership.
-    first.CancelKeepAlive();
+    first.cancel_keep_alive();
     first_keep.join();
 
     // Second should win election
@@ -1458,7 +1461,7 @@ class RedisElectionWatchRetryTest : public RedisElectionHelperTest,
     }
 
     bool watch_failed_() {
-        return HAStatusManager::Instance().SerializeDoctorJson().find(
+        return HAStatusManager::instance().serialize_doctor_json().find(
                    "ELECTION_WATCH_FAILED") != std::string::npos;
     }
 
@@ -1511,7 +1514,7 @@ class RedisElectionWatchRetryTest : public RedisElectionHelperTest,
 
     uint64_t polling_fallbacks_() {
         std::istringstream metrics(
-            HAMetricManager::Instance().SerializeMetrics());
+            HAMetricManager::instance().serialize_metrics());
         const std::string prefix = "ha_election_polling_fallbacks_total ";
         std::string line;
         while (std::getline(metrics, line)) {
@@ -1532,10 +1535,10 @@ class RedisElectionWatchRetryTest : public RedisElectionHelperTest,
 
     void SetUp() override {
         RedisElectionHelperTest::SetUp();
-        auto& status = HAStatusManager::Instance();
-        status.Reset();
-        status.Configure(true, FLAGS_cluster_id, "test-standby");
-        status.SetRoleState("standby", "WATCHING");
+        auto& status = HAStatusManager::instance();
+        status.reset();
+        status.configure(true, FLAGS_cluster_id, "test-standby");
+        status.set_role_state("standby", "WATCHING");
         if (GetParam() && !FLAGS_redis_supports_client_kill) {
             GTEST_SKIP() << "Polling fallback requires CLIENT KILL";
         }
@@ -1544,23 +1547,23 @@ class RedisElectionWatchRetryTest : public RedisElectionHelperTest,
         ASSERT_TRUE(AuthenticateRedisContext(admin_.get(), FLAGS_redis_username,
                                              FLAGS_redis_password));
         key_ = "mooncake:{" + FLAGS_cluster_id + "}:master_view";
-        leader_value_ = RedisElectionHelper::SerializeLeaderValue(
+        leader_value_ = RedisElectionHelper::serialize_leader_value(
             "old-primary:50051", 1, 30);
         ASSERT_NO_FATAL_FAILURE(restore_polling_get_());
         helper_ = std::make_unique<RedisElectionHelper>(
             FLAGS_cluster_id, FLAGS_redis_endpoint, FLAGS_redis_password, 0, 1,
             1, FLAGS_redis_username);
-        ASSERT_EQ(helper_->Connect(), ErrorCode::OK);
+        ASSERT_EQ(helper_->connect(), ErrorCode::OK);
         clients_before_watch_ = client_commands_();
         ASSERT_FALSE(clients_before_watch_.empty());
         const auto fallbacks = polling_fallbacks_();
         if (GetParam()) {
             // Break only the unopened subscription to force polling fallback.
             ASSERT_NO_FATAL_FAILURE(kill_client_(
-                RedisElectionHelperTestPeer::SubscriptionClientId(*helper_)));
+                RedisElectionHelperTestPeer::subscription_client_id(*helper_)));
         }
         election_ = std::async(std::launch::async, [&] {
-            helper_->ElectLeader("new-primary:50051", version_, lease_);
+            helper_->elect_leader("new-primary:50051", version_, lease_);
         });
         ASSERT_TRUE(wait_until_([&] {
             return polling_client_id_() > 0 &&
@@ -1573,10 +1576,10 @@ class RedisElectionWatchRetryTest : public RedisElectionHelperTest,
 
     void TearDown() override {
         // Cancel before waiting, including after fatal setup/test assertions.
-        if (helper_) helper_->CancelElection();
+        if (helper_) helper_->cancel_election();
         if (election_.valid()) election_.get();
         helper_.reset();
-        HAStatusManager::Instance().Reset();
+        HAStatusManager::instance().reset();
         RedisElectionHelperTest::TearDown();
     }
 
@@ -1630,13 +1633,13 @@ TEST_P(RedisElectionWatchRetryTest, RecoversGetErrorsWithoutNotification) {
     // Reconnecting successfully cannot clear a still-failing GET.
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
     EXPECT_TRUE(watch_failed_());
-    auto& status = HAStatusManager::Instance();
-    EXPECT_NE(status.SerializeDoctorJson().find("WRONGTYPE"),
+    auto& status = HAStatusManager::instance();
+    EXPECT_NE(status.serialize_doctor_json().find("WRONGTYPE"),
               std::string::npos);
-    status.SetDoctorIssue("OPLOG_READ_FAILED", "independent read failure");
+    status.set_doctor_issue("OPLOG_READ_FAILED", "independent read failure");
     ASSERT_NO_FATAL_FAILURE(restore_polling_get_());
     ASSERT_TRUE(wait_until_([&] { return !watch_failed_(); }));
-    EXPECT_NE(status.SerializeDoctorJson().find("OPLOG_READ_FAILED"),
+    EXPECT_NE(status.serialize_doctor_json().find("OPLOG_READ_FAILED"),
               std::string::npos);
     EXPECT_EQ(subscriber_count_(), GetParam() ? 0 : 1);
     ASSERT_NO_FATAL_FAILURE(expire_leader_and_expect_election_());
@@ -1645,7 +1648,7 @@ TEST_P(RedisElectionWatchRetryTest, RecoversGetErrorsWithoutNotification) {
 TEST_P(RedisElectionWatchRetryTest, CancellationClearsWatchFailure) {
     ASSERT_NO_FATAL_FAILURE(break_polling_get_());
     ASSERT_TRUE(wait_until_([&] { return watch_failed_(); }));
-    helper_->CancelElection();
+    helper_->cancel_election();
     ASSERT_EQ(election_.wait_for(std::chrono::seconds(1)),
               std::future_status::ready);
     election_.get();

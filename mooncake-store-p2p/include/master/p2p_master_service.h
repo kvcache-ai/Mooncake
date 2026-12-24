@@ -44,61 +44,63 @@ class P2PMasterService final {
                               ViewVersionId view_version = 0);
     ~P2PMasterService();
 
-    P2PClientManager& GetClientManager() { return *client_manager_; }
-    const P2PClientManager& GetClientManager() const {
+    P2PClientManager& get_client_manager() { return *client_manager_; }
+    const P2PClientManager& get_client_manager() const {
         return *client_manager_;
     }
 
-    auto RegisterClient(const P2PRegisterClientRequest& req)
+    auto register_client(const P2PRegisterClientRequest& req)
         -> tl::expected<ViewVersionId, ErrorCode>;
-    auto UnregisterClient(const UUID& client_id)
+    auto unregister_client(const UUID& client_id)
         -> tl::expected<ViewVersionId, ErrorCode>;
-    auto Heartbeat(const P2PHeartbeatRequest& req)
+    auto heartbeat(const P2PHeartbeatRequest& req)
         -> tl::expected<P2PHeartbeatResponse, ErrorCode>;
-    auto QueryClientStatus(const UUID& client_id)
+    auto query_client_status(const UUID& client_id)
         -> tl::expected<P2PClientStatus, ErrorCode>;
 
-    auto MountSegment(const P2PSegment& segment, const UUID& client_id)
+    auto mount_segment(const P2PSegment& segment, const UUID& client_id)
         -> tl::expected<void, ErrorCode>;
-    auto UnmountSegment(const UUID& segment_id, const UUID& client_id)
+    auto unmount_segment(const UUID& segment_id, const UUID& client_id)
         -> tl::expected<void, ErrorCode>;
 
-    auto ExistKey(std::string_view key) -> tl::expected<bool, ErrorCode>;
-    std::vector<tl::expected<bool, ErrorCode>> BatchExistKey(
+    auto exist_key(std::string_view key) -> tl::expected<bool, ErrorCode>;
+    std::vector<tl::expected<bool, ErrorCode>> batch_exist_key(
         const std::vector<std::string_view>& keys);
-    auto GetAllKeys() -> tl::expected<std::vector<std::string>, ErrorCode>;
-    auto GetAllSegments() -> tl::expected<std::vector<std::string>, ErrorCode>;
-    auto GetClientSegments(const UUID& client_id)
+    auto get_all_keys() -> tl::expected<std::vector<std::string>, ErrorCode>;
+    auto get_all_segments()
         -> tl::expected<std::vector<std::string>, ErrorCode>;
-    auto QuerySegments(const std::string& segment)
+    auto get_client_segments(const UUID& client_id)
+        -> tl::expected<std::vector<std::string>, ErrorCode>;
+    auto query_segments(const std::string& segment)
         -> tl::expected<std::pair<size_t, size_t>, ErrorCode>;
-    auto QueryIp(const UUID& client_id)
+    auto query_ip(const UUID& client_id)
         -> tl::expected<std::vector<std::string>, ErrorCode>;
-    auto BatchQueryIp(const std::vector<UUID>& client_ids) -> tl::expected<
+    auto batch_query_ip(const std::vector<UUID>& client_ids) -> tl::expected<
         std::unordered_map<UUID, std::vector<std::string>, boost::hash<UUID>>,
         ErrorCode>;
 
     // Return all owners/registered clients, including unavailable clients.
-    auto GetKeyClients(std::string_view key)
+    auto get_key_clients(std::string_view key)
         -> tl::expected<std::vector<P2PClientInfo>, ErrorCode>;
-    auto ListClients() -> tl::expected<std::vector<P2PClientInfo>, ErrorCode>;
+    auto list_clients() -> tl::expected<std::vector<P2PClientInfo>, ErrorCode>;
 
-    auto GetReadRouteByRegex(std::string_view regex_pattern) -> tl::expected<
-        std::unordered_map<std::string, std::vector<P2PRouteDescriptor>>,
-        ErrorCode>;
-    auto GetReadRoute(std::string_view key,
-                      const P2PReadRouteConfig& config = P2PReadRouteConfig())
+    auto get_read_route_by_regex(std::string_view regex_pattern)
+        -> tl::expected<
+            std::unordered_map<std::string, std::vector<P2PRouteDescriptor>>,
+            ErrorCode>;
+    auto get_read_route(std::string_view key,
+                        const P2PReadRouteConfig& config = P2PReadRouteConfig())
         -> tl::expected<std::vector<P2PRouteDescriptor>, ErrorCode>;
 
-    auto Remove(std::string_view key) -> tl::expected<void, ErrorCode>;
-    auto RemoveByRegex(std::string_view regex_pattern)
+    auto remove(std::string_view key) -> tl::expected<void, ErrorCode>;
+    auto remove_by_regex(std::string_view regex_pattern)
         -> tl::expected<long, ErrorCode>;
-    long RemoveAll();
-    size_t GetKeyCount() const;
+    long remove_all();
+    size_t get_key_count() const;
 
-    OpLogManager* GetOpLogManager() const { return oplog_manager_.get(); }
+    OpLogManager* get_op_log_manager() const { return oplog_manager_.get(); }
 
-    auto GetWriteRoute(const P2PGetWriteRouteRequest& req)
+    auto get_write_route(const P2PGetWriteRouteRequest& req)
         -> tl::expected<std::vector<P2PWriteCandidate>, ErrorCode>;
 
     /**
@@ -106,31 +108,31 @@ class P2PMasterService final {
      *        Reuses capacity snapshots while checking owners and health per
      * key.
      */
-    auto BatchGetWriteRoute(const P2PBatchGetWriteRouteRequest& req)
+    auto batch_get_write_route(const P2PBatchGetWriteRouteRequest& req)
         -> P2PBatchGetWriteRouteResponse;
 
     /**
      * @brief Publish a route location to master
      */
-    auto PublishRoute(const P2PPublishRouteRequest& req)
+    auto publish_route(const P2PPublishRouteRequest& req)
         -> tl::expected<void, ErrorCode>;
 
     /**
      * @brief Withdraw a route location from master
      */
-    auto WithdrawRoute(const P2PWithdrawRouteRequest& req)
+    auto withdraw_route(const P2PWithdrawRouteRequest& req)
         -> tl::expected<void, ErrorCode>;
 
     /**
      * @brief Withdraw route locations from multiple segments in one call
      */
-    auto BatchWithdrawRoute(const P2PBatchWithdrawRouteRequest& req)
+    auto batch_withdraw_route(const P2PBatchWithdrawRouteRequest& req)
         -> std::vector<tl::expected<void, ErrorCode>>;
 
     /**
      * @brief Batch sync routes with mixed publish and withdraw operations.
      */
-    auto BatchSyncRoutes(const P2PBatchSyncRoutesRequest& request)
+    auto batch_sync_routes(const P2PBatchSyncRoutesRequest& request)
         -> P2PBatchSyncRoutesResponse;
 
     /**
@@ -142,29 +144,31 @@ class P2PMasterService final {
      * OpLogManager starts future writes after that sequence.
      * Subsequent client heartbeats restore service readiness before routing.
      */
-    ErrorCode RestoreFromStandbyMetadata(
+    ErrorCode restore_from_standby_metadata(
         const P2PStandbyMetadataStore::ExportedMetadata& metadata,
         uint64_t last_applied_sequence_id = 0);
-    P2PStandbyMetadataStore::ExportedMetadata ExportMetadataForStandby() const;
+    P2PStandbyMetadataStore::ExportedMetadata export_metadata_for_standby()
+        const;
     tl::expected<P2PStandbyMetadataStore::ExportedMetadata, ErrorCode>
-    ExportLocalCommittedMetadataForStandby(
+    export_local_committed_metadata_for_standby(
         uint64_t local_committed_sequence_id) const;
 
     // Locally assigned OpLog sequence ID; this is not a store read.
-    uint64_t GetLatestOpLogSequenceId() const;
+    uint64_t get_latest_op_log_sequence_id() const;
 
     // Latest OpLog sequence ID actually read from the shared store.
-    tl::expected<uint64_t, ErrorCode> ReadLatestOpLogSequenceId() const;
-    tl::expected<uint64_t, ErrorCode> GetLocalCommittedOpLogSequenceId() const;
-    std::vector<std::string> ListSnapshotObjectKeys() const;
-    std::vector<UUID> ListSnapshotClientIds() const;
-    std::optional<P2PStandbyRouteEntry> GetSnapshotObjectMetadata(
+    tl::expected<uint64_t, ErrorCode> read_latest_op_log_sequence_id() const;
+    tl::expected<uint64_t, ErrorCode> get_local_committed_op_log_sequence_id()
+        const;
+    std::vector<std::string> list_snapshot_object_keys() const;
+    std::vector<UUID> list_snapshot_client_ids() const;
+    std::optional<P2PStandbyRouteEntry> get_snapshot_object_metadata(
         const std::string& key) const;
-    std::optional<P2PStandbyClientInfo> GetSnapshotClientInfo(
+    std::optional<P2PStandbyClientInfo> get_snapshot_client_info(
         const UUID& client_id) const;
 
-    ErrorCode RecordOplog(OpType type, const std::string& key,
-                          const std::string& payload = std::string());
+    ErrorCode record_oplog(OpType type, const std::string& key,
+                           const std::string& payload = std::string());
 
    private:
     using OwnerClientSet = std::unordered_set<UUID, boost::hash<UUID>>;

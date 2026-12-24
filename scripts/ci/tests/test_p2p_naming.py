@@ -31,13 +31,13 @@ class P2PNamingTest(unittest.TestCase):
             void Refresh();
          public:
             int retries;
-            void Publish(int badCount);
+            void publish(int badCount);
          protected:
             void reset();
         };
         struct Options {
             int capacity;
-            void Reset();
+            void reset();
          private:
             int limit;
             void Clear();
@@ -67,6 +67,27 @@ class P2PNamingTest(unittest.TestCase):
         }
         """
         self.assertEqual(self.names(source), [])
+
+    def test_public_methods_and_library_names(self):
+        source = """
+        struct Service {
+            void query_route();
+            static bool is_ready();
+            void QueryRoute();
+            void SetUp() override {}
+            static void SetUpTestSuite() {}
+            static void TearDownTestSuite() {}
+         private:
+            int size();
+            void lock();
+            void OnResult() override {}
+        };
+        void QueryRoute();
+        void query_route();
+        """
+        self.assertEqual(
+            self.names(source), ["QueryRoute", "size", "lock", "query_route"]
+        )
 
     def test_only_declarations_count(self):
         source = """

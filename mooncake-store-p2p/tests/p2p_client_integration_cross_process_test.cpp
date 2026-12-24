@@ -25,25 +25,25 @@ int RunP2PMasterTestChild() {
     if (!SetUpTestChild()) return 1;
 
     InProcP2PMaster master;
-    if (!master.Start()) return 1;
+    if (!master.start()) return 1;
     return SignalReadyAndWaitForParent(
-               {.port = static_cast<uint64_t>(master.RpcPort())})
+               {.port = static_cast<uint64_t>(master.rpc_port())})
                ? 0
                : 1;
 }
 
 class ScopedP2PMasterProcess {
    public:
-    bool Start() {
-        const auto ready = process_.Start(P2P_MASTER_CHILD_MODE);
+    bool start() {
+        const auto ready = process_.start(P2P_MASTER_CHILD_MODE);
         if (!ready) return false;
         rpc_port_ = static_cast<uint16_t>(ready->port);
         return true;
     }
 
-    bool Stop() { return process_.Stop(); }
+    bool stop() { return process_.stop(); }
 
-    std::string MasterAddress() const {
+    std::string master_address() const {
         return "127.0.0.1:" + std::to_string(rpc_port_);
     }
 
@@ -57,9 +57,9 @@ class ScopedP2PMasterProcess {
 class P2PClientCrossProcessTest : public P2PClientIntegrationTestBase {
    protected:
     static void SetUpTestSuite() {
-        ASSERT_TRUE(master_process_.Start())
+        ASSERT_TRUE(master_process_.start())
             << "Failed to start P2P master child";
-        master_address_ = master_process_.MasterAddress();
+        master_address_ = master_process_.master_address();
         LOG(INFO) << "P2P master child started at " << master_address_;
 
         client_ = create_p2p_client_("localhost");
@@ -71,7 +71,7 @@ class P2PClientCrossProcessTest : public P2PClientIntegrationTestBase {
     static void TearDownTestSuite() {
         client2_.reset();
         client_.reset();
-        EXPECT_TRUE(master_process_.Stop());
+        EXPECT_TRUE(master_process_.stop());
     }
 
     inline static std::shared_ptr<P2PClientService> client2_;
@@ -92,23 +92,23 @@ TEST_F(P2PClientCrossProcessTest, ForceLocalWriteBypass) {
 
         std::vector<Slice> slices;
         slices.emplace_back(Slice{const_cast<char*>(data.data()), data.size()});
-        auto put = client_->Put(key, slices, cfg);
+        auto put = client_->put(key, slices, cfg);
         ASSERT_TRUE(put.has_value())
             << "Force-local Put failed: " << static_cast<int>(put.error());
 
         // Readable on local client.
         auto buf = make_buffer_(client_, data.size());
-        auto get = client_->Get(key, {(void*)buf.data()}, {buf.size()});
+        auto get = client_->get(key, {(void*)buf.data()}, {buf.size()});
         ASSERT_TRUE(get.has_value());
         ASSERT_EQ(buf.size(), data.size());
         EXPECT_EQ(0, std::memcmp(buf.data(), data.data(), data.size()));
 
         // Verify via master that the replica is on client_ (local).
-        auto resp =
-            client_->GetMasterClient().GetReadRoute(key, P2PReadRouteConfig{});
+        auto resp = client_->get_master_client().get_read_route(
+            key, P2PReadRouteConfig{});
         ASSERT_TRUE(resp.has_value());
         ASSERT_FALSE(resp.value().empty());
-        EXPECT_EQ(resp.value()[0].client_id, client_->GetClientID());
+        EXPECT_EQ(resp.value()[0].client_id, client_->get_client_id());
     }
 
     // remote_weight=1: client_ writes to client2_ via master routing.
@@ -121,24 +121,24 @@ TEST_F(P2PClientCrossProcessTest, ForceLocalWriteBypass) {
 
         std::vector<Slice> slices;
         slices.emplace_back(Slice{const_cast<char*>(data.data()), data.size()});
-        auto put = client_->Put(key, slices, cfg);
+        auto put = client_->put(key, slices, cfg);
         ASSERT_TRUE(put.has_value())
             << "Force-remote Put failed: " << static_cast<int>(put.error());
 
         // Readable on remote client.
         auto buf = make_buffer_(client2_, data.size());
-        auto get = client2_->Get(key, {(void*)buf.data()}, {buf.size()});
+        auto get = client2_->get(key, {(void*)buf.data()}, {buf.size()});
         ASSERT_TRUE(get.has_value())
             << "Force-remote data should be on client2_";
         ASSERT_EQ(buf.size(), data.size());
         EXPECT_EQ(0, std::memcmp(buf.data(), data.data(), data.size()));
 
         // Verify via master that the replica is on client2_ (remote).
-        auto resp =
-            client_->GetMasterClient().GetReadRoute(key, P2PReadRouteConfig{});
+        auto resp = client_->get_master_client().get_read_route(
+            key, P2PReadRouteConfig{});
         ASSERT_TRUE(resp.has_value());
         ASSERT_FALSE(resp.value().empty());
-        EXPECT_EQ(resp.value()[0].client_id, client2_->GetClientID());
+        EXPECT_EQ(resp.value()[0].client_id, client2_->get_client_id());
     }
 }
 
@@ -157,23 +157,23 @@ TEST_F(P2PClientCrossProcessTest, WaterlineBypassWritesLocal) {
 
     std::vector<Slice> slices;
     slices.emplace_back(Slice{const_cast<char*>(data.data()), data.size()});
-    auto put = client_->Put(key, slices, cfg);
+    auto put = client_->put(key, slices, cfg);
     ASSERT_TRUE(put.has_value())
         << "Waterline-bypass Put failed: " << static_cast<int>(put.error());
 
     // Readable on local client.
     auto buf = make_buffer_(client_, data.size());
-    auto get = client_->Get(key, {(void*)buf.data()}, {buf.size()});
+    auto get = client_->get(key, {(void*)buf.data()}, {buf.size()});
     ASSERT_TRUE(get.has_value());
     ASSERT_EQ(buf.size(), data.size());
     EXPECT_EQ(0, std::memcmp(buf.data(), data.data(), data.size()));
 
     // Verify via master that the replica is on client_ (local).
     auto resp =
-        client_->GetMasterClient().GetReadRoute(key, P2PReadRouteConfig{});
+        client_->get_master_client().get_read_route(key, P2PReadRouteConfig{});
     ASSERT_TRUE(resp.has_value());
     ASSERT_FALSE(resp.value().empty());
-    EXPECT_EQ(resp.value()[0].client_id, client_->GetClientID());
+    EXPECT_EQ(resp.value()[0].client_id, client_->get_client_id());
 }
 
 TEST_F(P2PClientCrossProcessTest, NativeQueriesPreserveRoutesAndBatchOrder) {
@@ -183,18 +183,18 @@ TEST_F(P2PClientCrossProcessTest, NativeQueriesPreserveRoutesAndBatchOrder) {
     P2PWriteRouteConfig config;
     config.remote_weight = 0.0;
     std::vector<Slice> slices{{const_cast<char*>(data.data()), data.size()}};
-    auto put = client_->Put(key, slices, config);
+    auto put = client_->put(key, slices, config);
     ASSERT_TRUE(put.has_value()) << put.error();
 
-    auto local = client_->Query(key);
+    auto local = client_->query(key);
     ASSERT_TRUE(local.has_value()) << local.error();
     ASSERT_EQ(local->size(), 1u);
     const auto& route = local->front();
-    EXPECT_EQ(route.client_id, client_->GetClientID());
+    EXPECT_EQ(route.client_id, client_->get_client_id());
     EXPECT_NE(route.segment_id, (UUID{0, 0}));
     EXPECT_FALSE(route.ip_address.empty());
     EXPECT_NE(route.rpc_port, 0);
-    EXPECT_EQ(route.rpc_port, client_->GetRpcPort());
+    EXPECT_EQ(route.rpc_port, client_->get_rpc_port());
     EXPECT_EQ(route.object_size, data.size());
 
     const auto expect_same_route = [&](const P2PRouteDescriptor& actual) {
@@ -204,12 +204,12 @@ TEST_F(P2PClientCrossProcessTest, NativeQueriesPreserveRoutesAndBatchOrder) {
         EXPECT_EQ(actual.rpc_port, route.rpc_port);
         EXPECT_EQ(actual.object_size, route.object_size);
     };
-    auto remote = client2_->Query(key);
+    auto remote = client2_->query(key);
     ASSERT_TRUE(remote.has_value()) << remote.error();
     ASSERT_EQ(remote->size(), 1u);
     expect_same_route(remote->front());
 
-    auto batch = client2_->BatchQuery({key, missing, key});
+    auto batch = client2_->batch_query({key, missing, key});
     ASSERT_EQ(batch.size(), 3u);
     for (size_t index : {0u, 2u}) {
         ASSERT_TRUE(batch[index].has_value()) << batch[index].error();
@@ -218,9 +218,9 @@ TEST_F(P2PClientCrossProcessTest, NativeQueriesPreserveRoutesAndBatchOrder) {
     }
     ASSERT_FALSE(batch[1].has_value());
     EXPECT_EQ(batch[1].error(), ErrorCode::OBJECT_NOT_FOUND);
-    EXPECT_TRUE(client2_->BatchQuery({}).empty());
+    EXPECT_TRUE(client2_->batch_query({}).empty());
 
-    auto regex = client2_->QueryByRegex("^native_query_route_fields$");
+    auto regex = client2_->query_by_regex("^native_query_route_fields$");
     ASSERT_TRUE(regex.has_value()) << regex.error();
     ASSERT_EQ(regex->count(key), 1u);
     ASSERT_EQ(regex->at(key).size(), 1u);
@@ -235,39 +235,39 @@ TEST_F(P2PClientCrossProcessTest, BatchQueryKeepsLocalHitsAfterUnregister) {
     std::vector<Slice> slices{{value.data(), value.size()}};
     P2PWriteRouteConfig config;
     config.remote_weight = 0.0;
-    ASSERT_TRUE(isolated->Put(key, slices, config).has_value());
+    ASSERT_TRUE(isolated->put(key, slices, config).has_value());
     P2PReadRouteConfig filtered;
     filtered.priority_limit = 1000;
     auto master_result =
-        isolated->GetMasterClient().GetReadRoute(key, filtered);
+        isolated->get_master_client().get_read_route(key, filtered);
     ASSERT_FALSE(master_result.has_value());
-    auto healthy = isolated->BatchQuery({key}, filtered);
+    auto healthy = isolated->batch_query({key}, filtered);
     ASSERT_EQ(healthy.size(), 1u);
     ASSERT_FALSE(healthy[0].has_value());
     EXPECT_EQ(healthy[0].error(), master_result.error());
-    ASSERT_TRUE(isolated->UnregisterClient().has_value());
-    EXPECT_EQ(isolated->GetHealthStatus(), "LOCAL_ONLY");
-    auto single = isolated->Query(key);
+    ASSERT_TRUE(isolated->unregister_client().has_value());
+    EXPECT_EQ(isolated->get_health_status(), "LOCAL_ONLY");
+    auto single = isolated->query(key);
     ASSERT_TRUE(single.has_value());
-    auto batch = isolated->BatchQuery({key, "missing-local-only-key", key});
+    auto batch = isolated->batch_query({key, "missing-local-only-key", key});
     ASSERT_EQ(batch.size(), 3u);
     for (size_t i : {0u, 2u}) {
         ASSERT_TRUE(batch[i].has_value());
         ASSERT_EQ(batch[i]->size(), 1u);
-        EXPECT_EQ(batch[i]->front().client_id, isolated->GetClientID());
+        EXPECT_EQ(batch[i]->front().client_id, isolated->get_client_id());
         EXPECT_EQ(batch[i]->front().segment_id, single->front().segment_id);
         EXPECT_EQ(batch[i]->front().object_size, value.size());
     }
     ASSERT_FALSE(batch[1].has_value());
     EXPECT_EQ(batch[1].error(), ErrorCode::OBJECT_NOT_FOUND);
-    EXPECT_TRUE(isolated->BatchQuery({}).empty());
+    EXPECT_TRUE(isolated->batch_query({}).empty());
 }
 
 TEST_F(P2PClientCrossProcessTest, BatchQueryIpUsesNativeMaster) {
-    const auto first = client_->GetClientID();
-    const auto second = client2_->GetClientID();
+    const auto first = client_->get_client_id();
+    const auto second = client2_->get_client_id();
     const auto missing = GenerateUuid();
-    auto result = client_->BatchQueryIp({first, second, missing, first});
+    auto result = client_->batch_query_ip({first, second, missing, first});
     ASSERT_TRUE(result.has_value()) << result.error();
     ASSERT_EQ(result->size(), 2u);
     ASSERT_EQ(result->count(first), 1u);
@@ -319,14 +319,14 @@ TEST_F(P2PClientCrossProcessTest, RemoteBatchPutAndBatchGet) {
         remote_put_config.max_candidates =
             P2PWriteRouteConfig::RETURN_ALL_CANDIDATES;
         auto put_results =
-            remote_writer->BatchPut(keys, batched_slices, remote_put_config);
+            remote_writer->batch_put(keys, batched_slices, remote_put_config);
         ASSERT_EQ(put_results.size(), static_cast<size_t>(batch_size));
         for (const auto& r : put_results) {
             ASSERT_TRUE(r.has_value())
                 << "Remote BatchPut failed: " << static_cast<int>(r.error());
         }
 
-        // Validate remote BatchGet(raw buffers) path.
+        // Validate remote batch_get(raw buffers) path.
         std::vector<std::span<char>> read_payloads(batch_size);
         std::vector<std::vector<void*>> all_buffers(batch_size);
         std::vector<std::vector<size_t>> all_sizes(batch_size);
@@ -336,7 +336,7 @@ TEST_F(P2PClientCrossProcessTest, RemoteBatchPutAndBatchGet) {
             all_sizes[i].push_back(read_payloads[i].size());
         }
 
-        auto batch_get_results = remote_writer->BatchGet(
+        auto batch_get_results = remote_writer->batch_get(
             keys, all_buffers, all_sizes, P2PReadRouteConfig{});
         ASSERT_EQ(batch_get_results.size(), static_cast<size_t>(batch_size));
         for (int i = 0; i < batch_size; ++i) {
@@ -351,9 +351,9 @@ TEST_F(P2PClientCrossProcessTest, RemoteBatchPutAndBatchGet) {
                                      payloads[i].data(), payloads[i].size()));
         }
 
-        // Validate remote BatchGet(allocator) path.
+        // Validate remote batch_get(allocator) path.
         auto batch_get_handles =
-            remote_writer->BatchGet(keys, P2PReadRouteConfig{});
+            remote_writer->batch_get(keys, P2PReadRouteConfig{});
         ASSERT_EQ(batch_get_handles.size(), static_cast<size_t>(batch_size));
         for (int i = 0; i < batch_size; ++i) {
             ASSERT_TRUE(batch_get_handles[i].has_value())
@@ -363,7 +363,7 @@ TEST_F(P2PClientCrossProcessTest, RemoteBatchPutAndBatchGet) {
             auto buffer_handle = batch_get_handles[i].value();
             ASSERT_NE(buffer_handle, nullptr);
             ASSERT_EQ(buffer_handle->size(), payloads[i].size());
-            EXPECT_EQ(0, std::memcmp(buffer_handle->Ptr(), payloads[i].data(),
+            EXPECT_EQ(0, std::memcmp(buffer_handle->ptr(), payloads[i].data(),
                                      payloads[i].size()));
         }
     }
@@ -385,16 +385,16 @@ TEST_F(P2PClientCrossProcessTest, PutOverwrite) {
     {
         std::vector<Slice> s;
         s.emplace_back(Slice{const_cast<char*>(data1.data()), data1.size()});
-        auto r = client_->Put(key, s, P2PWriteRouteConfig{});
+        auto r = client_->put(key, s, P2PWriteRouteConfig{});
         ASSERT_TRUE(r.has_value());
 
         // Verify the master-side metadata over RPC (the master runs in a
-        // child process, so GetMasterClient().GetReadRoute() is used instead
-        // of the in-process master_.GetWrapped() access).
-        auto routes = client_->GetMasterClient().GetReadRoute(key, config);
+        // child process, so get_master_client().get_read_route() is used
+        // instead of the in-process master_.GetWrapped() access).
+        auto routes = client_->get_master_client().get_read_route(key, config);
         ASSERT_TRUE(routes.has_value());
         ASSERT_EQ(routes.value().size(), 1);
-        ASSERT_EQ(routes.value()[0].client_id, client_->GetClientID());
+        ASSERT_EQ(routes.value()[0].client_id, client_->get_client_id());
         ASSERT_EQ(routes.value()[0].object_size, data1.size());
     }
 
@@ -403,15 +403,15 @@ TEST_F(P2PClientCrossProcessTest, PutOverwrite) {
         // Overwriting is not allowed, but the error should be ignored
         std::vector<Slice> s;
         s.emplace_back(Slice{const_cast<char*>(data2.data()), data2.size()});
-        auto r = client_->Put(key, s, P2PWriteRouteConfig{});
+        auto r = client_->put(key, s, P2PWriteRouteConfig{});
         ASSERT_TRUE(r.has_value());
 
         // due to the write operation is canceled,
         // the object size of read route must not be changed
-        auto routes = client_->GetMasterClient().GetReadRoute(key, config);
+        auto routes = client_->get_master_client().get_read_route(key, config);
         ASSERT_TRUE(routes.has_value());
         ASSERT_EQ(routes.value().size(), 1);
-        ASSERT_EQ(routes.value()[0].client_id, client_->GetClientID());
+        ASSERT_EQ(routes.value()[0].client_id, client_->get_client_id());
         ASSERT_EQ(routes.value()[0].object_size, data1.size());
     }
 
@@ -419,10 +419,10 @@ TEST_F(P2PClientCrossProcessTest, PutOverwrite) {
     auto buf = make_buffer_(client_, data1.size());
     std::vector<Slice> get_slices;
     get_slices.emplace_back(Slice{buf.data(), buf.size()});
-    auto query = client_->Query(key);
+    auto query = client_->query(key);
     ASSERT_TRUE(query.has_value());
 
-    auto get = client_->Get(key, {(void*)buf.data()}, {buf.size()});
+    auto get = client_->get(key, {(void*)buf.data()}, {buf.size()});
     ASSERT_TRUE(get.has_value());
     ASSERT_EQ(buf.size(), data1.size());
     EXPECT_EQ(0, std::memcmp(buf.data(), data1.data(), data1.size()));
@@ -438,16 +438,16 @@ TEST_F(P2PClientCrossProcessTest, RemoveRemoteObject) {
 
     for (bool force : {false, true}) {
         // B owns the only replica; A initiates the global deletion.
-        ASSERT_TRUE(client2_->Put(key, slices, local).has_value());
-        auto read = client2_->Get(key);
+        ASSERT_TRUE(client2_->put(key, slices, local).has_value());
+        auto read = client2_->get(key);
         ASSERT_TRUE(read.has_value()) << read.error();
-        EXPECT_EQ(std::string(static_cast<const char*>((*read)->Ptr()),
+        EXPECT_EQ(std::string(static_cast<const char*>((*read)->ptr()),
                               (*read)->size()),
                   data);
 
-        auto removed = client_->Remove(key, force);
+        auto removed = client_->remove(key, force);
         EXPECT_TRUE(removed.has_value()) << removed.error();
-        auto missing = client2_->Get(key);
+        auto missing = client2_->get(key);
         ASSERT_FALSE(missing.has_value());
         EXPECT_EQ(missing.error(), ErrorCode::OBJECT_NOT_FOUND);
     }
@@ -462,147 +462,147 @@ TEST_F(P2PClientCrossProcessTest, RemoveAllReplicasOfOneKey) {
     for (const auto& client : {client_, client2_}) {
         auto source = make_buffer_(client, data);
         std::vector<Slice> slices{{source.data(), source.size()}};
-        ASSERT_TRUE(client->Put(key, slices, local).has_value());
-        auto read = client->Get(key);
+        ASSERT_TRUE(client->put(key, slices, local).has_value());
+        auto read = client->get(key);
         ASSERT_TRUE(read.has_value()) << read.error();
-        EXPECT_EQ(std::string(static_cast<const char*>((*read)->Ptr()),
+        EXPECT_EQ(std::string(static_cast<const char*>((*read)->ptr()),
                               (*read)->size()),
                   data);
     }
 
-    auto owners = client_->GetMasterClient().GetKeyClients(key);
+    auto owners = client_->get_master_client().get_key_clients(key);
     ASSERT_TRUE(owners.has_value());
     ASSERT_EQ(owners->size(), 2u);
-    ASSERT_NE(client_->GetMetrics(), nullptr);
-    ASSERT_NE(client2_->GetMetrics(), nullptr);
-    const auto before = client_->GetMetrics()->remove.Snapshot();
-    const auto peer_before = client2_->GetMetrics()->remove.Snapshot();
-    ASSERT_TRUE(client_->Remove(key).has_value());
-    const auto after = client_->GetMetrics()->remove.Snapshot();
+    ASSERT_NE(client_->get_metrics(), nullptr);
+    ASSERT_NE(client2_->get_metrics(), nullptr);
+    const auto before = client_->get_metrics()->remove.snapshot();
+    const auto peer_before = client2_->get_metrics()->remove.snapshot();
+    ASSERT_TRUE(client_->remove(key).has_value());
+    const auto after = client_->get_metrics()->remove.snapshot();
     EXPECT_EQ(after.requests, before.requests + 1);
     EXPECT_EQ(after.failures, before.failures);
-    EXPECT_EQ(client2_->GetMetrics()->remove.Snapshot().requests,
+    EXPECT_EQ(client2_->get_metrics()->remove.snapshot().requests,
               peer_before.requests);
     for (const auto& client : {client_, client2_}) {
-        auto missing = client->Get(key);
+        auto missing = client->get(key);
         ASSERT_FALSE(missing.has_value());
         EXPECT_EQ(missing.error(), ErrorCode::OBJECT_NOT_FOUND);
     }
 }
 
 TEST_F(P2PClientCrossProcessTest, RegexDeleteCountsEachOwnerAndSkipsOtherKeys) {
-    ASSERT_NE(client_->GetMetrics(), nullptr);
-    ASSERT_NE(client2_->GetMetrics(), nullptr);
-    const auto& metric = client_->GetMetrics()->remove_by_regex;
-    const auto& peer_metric = client2_->GetMetrics()->remove_by_regex;
+    ASSERT_NE(client_->get_metrics(), nullptr);
+    ASSERT_NE(client2_->get_metrics(), nullptr);
+    const auto& metric = client_->get_metrics()->remove_by_regex;
+    const auto& peer_metric = client2_->get_metrics()->remove_by_regex;
     const std::string shared = "p2p_regex_drop_1";
     const std::string remote = "p2p_regex_drop_2";
     const std::string keep = "p2p_regex_keep";
     const std::string pattern = "regex_drop_[0-9]$";
     P2PWriteRouteConfig local;
     local.remote_weight = 0.0;
-    auto& master = client_->GetMasterClient();
+    auto& master = client_->get_master_client();
     for (bool force : {false, true}) {
-        const auto before = metric.Snapshot();
-        const auto peer_before = peer_metric.Snapshot();
+        const auto before = metric.snapshot();
+        const auto peer_before = peer_metric.snapshot();
         for (const auto& owner : {client_, client2_}) {
             auto data = make_buffer_(owner, "regex payload");
             std::vector<Slice> slices{{data.data(), data.size()}};
-            ASSERT_TRUE(owner->Put(shared, slices, local).has_value());
+            ASSERT_TRUE(owner->put(shared, slices, local).has_value());
             if (owner == client2_) {
-                ASSERT_TRUE(owner->Put(remote, slices, local).has_value());
-                ASSERT_TRUE(owner->Put(keep, slices, local).has_value());
+                ASSERT_TRUE(owner->put(remote, slices, local).has_value());
+                ASSERT_TRUE(owner->put(keep, slices, local).has_value());
             }
         }
         // A route-only scan would miss this remote key.
-        auto route = master.GetReadRoute(remote, P2PReadRouteConfig{});
+        auto route = master.get_read_route(remote, P2PReadRouteConfig{});
         ASSERT_TRUE(route.has_value());
         ASSERT_EQ(route->size(), 1u);
-        P2PWithdrawRouteRequest hide{remote, client2_->GetClientID(),
+        P2PWithdrawRouteRequest hide{remote, client2_->get_client_id(),
                                      route->front().segment_id};
-        ASSERT_TRUE(master.WithdrawRoute(hide).has_value());
-        auto hidden = master.ExistKey(remote);
+        ASSERT_TRUE(master.withdraw_route(hide).has_value());
+        auto hidden = master.exist_key(remote);
         ASSERT_TRUE(hidden.has_value());
         ASSERT_FALSE(*hidden);
 
-        auto invalid = client_->RemoveByRegex("[", force);
+        auto invalid = client_->remove_by_regex("[", force);
         ASSERT_FALSE(invalid.has_value());
         EXPECT_EQ(invalid.error(), ErrorCode::INVALID_PARAMS);
-        const auto rejected = metric.Snapshot();
+        const auto rejected = metric.snapshot();
         EXPECT_EQ(rejected.requests, before.requests + 1);
         EXPECT_EQ(rejected.failures, before.failures + 1);
-        ASSERT_TRUE(client_->data_manager_->Exist(shared));
-        ASSERT_TRUE(client2_->data_manager_->Exist(shared));
-        ASSERT_TRUE(client2_->data_manager_->Exist(remote));
+        ASSERT_TRUE(client_->data_manager_->exist(shared));
+        ASSERT_TRUE(client2_->data_manager_->exist(shared));
+        ASSERT_TRUE(client2_->data_manager_->exist(remote));
 
-        auto removed = client_->RemoveByRegex(pattern, force);
+        auto removed = client_->remove_by_regex(pattern, force);
         ASSERT_TRUE(removed.has_value()) << removed.error();
         EXPECT_EQ(*removed, 3);
-        const auto completed = metric.Snapshot();
+        const auto completed = metric.snapshot();
         EXPECT_EQ(completed.requests, rejected.requests + 1);
         EXPECT_EQ(completed.failures, rejected.failures);
-        EXPECT_FALSE(client_->data_manager_->Exist(shared));
-        EXPECT_FALSE(client2_->data_manager_->Exist(shared));
-        EXPECT_FALSE(client2_->data_manager_->Exist(remote));
-        auto published = master.ExistKey(shared);
+        EXPECT_FALSE(client_->data_manager_->exist(shared));
+        EXPECT_FALSE(client2_->data_manager_->exist(shared));
+        EXPECT_FALSE(client2_->data_manager_->exist(remote));
+        auto published = master.exist_key(shared);
         ASSERT_TRUE(published.has_value());
         EXPECT_FALSE(*published);
-        auto retry = client_->RemoveByRegex(pattern, force);
+        auto retry = client_->remove_by_regex(pattern, force);
         ASSERT_TRUE(retry.has_value());
         EXPECT_EQ(*retry, 0);
-        ASSERT_TRUE(client2_->RemoveLocal(keep).has_value());
+        ASSERT_TRUE(client2_->remove_local(keep).has_value());
 
-        const auto after = metric.Snapshot();
+        const auto after = metric.snapshot();
         EXPECT_EQ(after.requests, completed.requests + 1);
         EXPECT_EQ(after.failures, completed.failures);
-        EXPECT_EQ(peer_metric.Snapshot().requests, peer_before.requests);
+        EXPECT_EQ(peer_metric.snapshot().requests, peer_before.requests);
     }
 }
 
 TEST_F(P2PClientCrossProcessTest, RegexDeleteReportsStalePeer) {
-    ASSERT_NE(client_->GetMetrics(), nullptr);
-    const auto& metric = client_->GetMetrics()->remove_by_regex;
+    ASSERT_NE(client_->get_metrics(), nullptr);
+    const auto& metric = client_->get_metrics()->remove_by_regex;
     const std::string key = "p2p_regex_partial";
     P2PWriteRouteConfig local;
     local.remote_weight = 0.0;
     for (const auto& owner : {client_, client2_}) {
         auto data = make_buffer_(owner, "partial");
         std::vector<Slice> slices{{data.data(), data.size()}};
-        ASSERT_TRUE(owner->Put(key, slices, local).has_value());
+        ASSERT_TRUE(owner->put(key, slices, local).has_value());
     }
     // The endpoint now belongs to a different client.
-    auto& master = client_->GetMasterClient();
+    auto& master = client_->get_master_client();
     P2PRegisterClientRequest stale;
     stale.client_id = GenerateUuid();
     stale.ip_address = client2_->local_ip_;
-    stale.rpc_port = client2_->GetRpcPort();
-    ASSERT_TRUE(master.RegisterClient(stale).has_value());
-    const auto before = metric.Snapshot();
-    auto result = client_->RemoveByRegex(key);
-    ASSERT_TRUE(master.UnregisterClient(stale.client_id).has_value());
+    stale.rpc_port = client2_->get_rpc_port();
+    ASSERT_TRUE(master.register_client(stale).has_value());
+    const auto before = metric.snapshot();
+    auto result = client_->remove_by_regex(key);
+    ASSERT_TRUE(master.unregister_client(stale.client_id).has_value());
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::CLIENT_NOT_FOUND);
-    EXPECT_FALSE(client_->data_manager_->Exist(key));
-    EXPECT_FALSE(client2_->data_manager_->Exist(key));
-    const auto partial = metric.Snapshot();
+    EXPECT_FALSE(client_->data_manager_->exist(key));
+    EXPECT_FALSE(client2_->data_manager_->exist(key));
+    const auto partial = metric.snapshot();
     EXPECT_EQ(partial.requests, before.requests + 1);
     EXPECT_EQ(partial.failures, before.failures + 1);
-    auto retry = client_->RemoveByRegex(key);
+    auto retry = client_->remove_by_regex(key);
     ASSERT_TRUE(retry.has_value());
     EXPECT_EQ(*retry, 0);
-    const auto after = metric.Snapshot();
+    const auto after = metric.snapshot();
     EXPECT_EQ(after.requests, before.requests + 2);
     EXPECT_EQ(after.failures, partial.failures);
 }
 
 TEST_F(P2PClientCrossProcessTest, RemoveAllCountsKeysOnBothClients) {
     // The existing fixture shares clients between cases.
-    ASSERT_NE(client_->GetMetrics(), nullptr);
-    ASSERT_NE(client2_->GetMetrics(), nullptr);
-    const auto before = client_->GetMetrics()->remove_all.Snapshot();
-    const auto peer_before = client2_->GetMetrics()->remove_all.Snapshot();
-    ASSERT_TRUE(client_->RemoveAllLocal().has_value());
-    ASSERT_TRUE(client2_->RemoveAllLocal().has_value());
+    ASSERT_NE(client_->get_metrics(), nullptr);
+    ASSERT_NE(client2_->get_metrics(), nullptr);
+    const auto before = client_->get_metrics()->remove_all.snapshot();
+    const auto peer_before = client2_->get_metrics()->remove_all.snapshot();
+    ASSERT_TRUE(client_->remove_all_local().has_value());
+    ASSERT_TRUE(client2_->remove_all_local().has_value());
     const std::string shared_key = "p2p_remove_all_shared";
     const std::string a_key = "p2p_remove_all_only_a";
     const std::string b_key = "p2p_remove_all_only_b";
@@ -616,61 +616,61 @@ TEST_F(P2PClientCrossProcessTest, RemoveAllCountsKeysOnBothClients) {
             std::vector<Slice> slices{{source.data(), source.size()}};
             const auto& own_key = client == client_ ? a_key : b_key;
             for (const auto& key : {shared_key, own_key}) {
-                ASSERT_TRUE(client->Put(key, slices, local).has_value());
-                auto read = client->Get(key);
+                ASSERT_TRUE(client->put(key, slices, local).has_value());
+                auto read = client->get(key);
                 ASSERT_TRUE(read.has_value()) << read.error();
-                EXPECT_EQ(std::string(static_cast<const char*>((*read)->Ptr()),
+                EXPECT_EQ(std::string(static_cast<const char*>((*read)->ptr()),
                                       (*read)->size()),
                           data);
             }
         }
 
-        auto removed = client_->RemoveAll(force);
+        auto removed = client_->remove_all(force);
         ASSERT_TRUE(removed.has_value()) << removed.error();
         // The shared key counts once on each client: 2 + 1 + 1.
         EXPECT_EQ(*removed, 4);
         for (const auto& client : {client_, client2_}) {
             for (const auto& key : {shared_key, a_key, b_key}) {
-                auto missing = client->Get(key);
+                auto missing = client->get(key);
                 ASSERT_FALSE(missing.has_value());
                 EXPECT_EQ(missing.error(), ErrorCode::OBJECT_NOT_FOUND);
             }
         }
-        auto empty = client_->RemoveAll(force);
+        auto empty = client_->remove_all(force);
         ASSERT_TRUE(empty.has_value());
         EXPECT_EQ(*empty, 0);
     }
     // Both empty calls count. Explicit local cleanup and peer work do not.
-    const auto after = client_->GetMetrics()->remove_all.Snapshot();
+    const auto after = client_->get_metrics()->remove_all.snapshot();
     EXPECT_EQ(after.requests, before.requests + 4);
     EXPECT_EQ(after.failures, before.failures);
-    EXPECT_EQ(client2_->GetMetrics()->remove_all.Snapshot().requests,
+    EXPECT_EQ(client2_->get_metrics()->remove_all.snapshot().requests,
               peer_before.requests);
 }
 
 TEST_F(P2PClientCrossProcessTest, RemoveAllCountsPartialFailureOnce) {
-    ASSERT_NE(client_->GetMetrics(), nullptr);
+    ASSERT_NE(client_->get_metrics(), nullptr);
     const std::string key = "remove_all_partial";
     auto data = make_buffer_(client_, "partial");
     std::vector<Slice> slices{{data.data(), data.size()}};
     P2PWriteRouteConfig local;
     local.remote_weight = 0.0;
-    ASSERT_TRUE(client_->Put(key, slices, local).has_value());
+    ASSERT_TRUE(client_->put(key, slices, local).has_value());
 
-    auto& master = client_->GetMasterClient();
+    auto& master = client_->get_master_client();
     P2PRegisterClientRequest stale;
     stale.client_id = GenerateUuid();
     stale.ip_address = client2_->local_ip_;
-    stale.rpc_port = client2_->GetRpcPort();
-    ASSERT_TRUE(master.RegisterClient(stale).has_value());
-    const auto before = client_->GetMetrics()->remove_all.Snapshot();
-    const auto result = client_->RemoveAll();
-    ASSERT_TRUE(master.UnregisterClient(stale.client_id).has_value());
+    stale.rpc_port = client2_->get_rpc_port();
+    ASSERT_TRUE(master.register_client(stale).has_value());
+    const auto before = client_->get_metrics()->remove_all.snapshot();
+    const auto result = client_->remove_all();
+    ASSERT_TRUE(master.unregister_client(stale.client_id).has_value());
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::CLIENT_NOT_FOUND);
-    EXPECT_FALSE(client_->data_manager_->Exist(key));
-    ASSERT_TRUE(client_->RemoveAll().has_value());
-    const auto after = client_->GetMetrics()->remove_all.Snapshot();
+    EXPECT_FALSE(client_->data_manager_->exist(key));
+    ASSERT_TRUE(client_->remove_all().has_value());
+    const auto after = client_->get_metrics()->remove_all.snapshot();
     EXPECT_EQ(after.requests, before.requests + 2);
     EXPECT_EQ(after.failures, before.failures + 1);
 }
@@ -699,13 +699,13 @@ TEST_F(P2PClientCrossProcessTest, ForwardRemotePutAndGet) {
         std::vector<Slice> slices;
         slices.emplace_back(
             Slice{const_cast<char*>(payload.data()), payload.size()});
-        auto put_res = remote_writer->Put(key, slices, route);
+        auto put_res = remote_writer->put(key, slices, route);
         ASSERT_TRUE(put_res.has_value())
             << "Forward Put failed mode=" << mode
             << " err=" << static_cast<int>(put_res.error());
 
         // confirm the object is visible on the owner peer (suite client_).
-        auto exist_on_owner = client_->IsExist(key);
+        auto exist_on_owner = client_->is_exist(key);
         ASSERT_TRUE(exist_on_owner.has_value())
             << "Owner IsExist failed mode=" << mode
             << " err=" << static_cast<int>(exist_on_owner.error());
@@ -715,12 +715,12 @@ TEST_F(P2PClientCrossProcessTest, ForwardRemotePutAndGet) {
         P2PReadRouteConfig rcfg;
         rcfg.max_candidates = P2PReadRouteConfig::RETURN_ALL_CANDIDATES;
 
-        auto* metrics = remote_writer->GetMetrics();
+        auto* metrics = remote_writer->get_metrics();
         ASSERT_NE(metrics, nullptr);
         const auto remote_hits = metrics->remote_request.get_hits.value();
         auto buf = make_buffer_(remote_writer, payload.size());
         auto get_res =
-            remote_writer->Get(key, {(void*)buf.data()}, {buf.size()}, rcfg);
+            remote_writer->get(key, {(void*)buf.data()}, {buf.size()}, rcfg);
         ASSERT_TRUE(get_res.has_value())
             << "Forward Get failed mode=" << mode
             << " err=" << static_cast<int>(get_res.error());
@@ -731,7 +731,7 @@ TEST_F(P2PClientCrossProcessTest, ForwardRemotePutAndGet) {
     }
 }
 
-// FORWARD remote BatchPut + BatchGet (raw buffers and allocator paths).
+// FORWARD remote BatchPut + batch_get (raw buffers and allocator paths).
 
 TEST_F(P2PClientCrossProcessTest, ForwardRemoteBatchPutAndBatchGet) {
     const std::vector<std::string> transfer_modes = {"te", "memcpy"};
@@ -773,7 +773,7 @@ TEST_F(P2PClientCrossProcessTest, ForwardRemoteBatchPutAndBatchGet) {
             P2PWriteRouteConfig::RETURN_ALL_CANDIDATES;
 
         auto put_results =
-            remote_writer->BatchPut(keys, batched_slices, remote_put_config);
+            remote_writer->batch_put(keys, batched_slices, remote_put_config);
         ASSERT_EQ(put_results.size(), static_cast<size_t>(batch_size));
         for (size_t i = 0; i < put_results.size(); ++i) {
             ASSERT_TRUE(put_results[i].has_value())
@@ -782,7 +782,7 @@ TEST_F(P2PClientCrossProcessTest, ForwardRemoteBatchPutAndBatchGet) {
         }
 
         for (const auto& key : keys) {
-            auto exist_on_owner = client_->IsExist(key);
+            auto exist_on_owner = client_->is_exist(key);
             ASSERT_TRUE(exist_on_owner.has_value())
                 << "Owner IsExist failed mode=" << mode << " key=" << key
                 << " err=" << static_cast<int>(exist_on_owner.error());
@@ -804,7 +804,7 @@ TEST_F(P2PClientCrossProcessTest, ForwardRemoteBatchPutAndBatchGet) {
         }
 
         auto batch_get_results =
-            remote_writer->BatchGet(keys, all_buffers, all_sizes, read_config);
+            remote_writer->batch_get(keys, all_buffers, all_sizes, read_config);
         ASSERT_EQ(batch_get_results.size(), static_cast<size_t>(batch_size));
         for (int i = 0; i < batch_size; ++i) {
             ASSERT_TRUE(batch_get_results[i].has_value())
@@ -818,7 +818,7 @@ TEST_F(P2PClientCrossProcessTest, ForwardRemoteBatchPutAndBatchGet) {
                                      payloads[i].data(), payloads[i].size()));
         }
 
-        auto batch_get_handles = remote_writer->BatchGet(keys, read_config);
+        auto batch_get_handles = remote_writer->batch_get(keys, read_config);
         ASSERT_EQ(batch_get_handles.size(), static_cast<size_t>(batch_size));
         for (int i = 0; i < batch_size; ++i) {
             ASSERT_TRUE(batch_get_handles[i].has_value())
@@ -828,7 +828,7 @@ TEST_F(P2PClientCrossProcessTest, ForwardRemoteBatchPutAndBatchGet) {
             auto buffer_handle = batch_get_handles[i].value();
             ASSERT_NE(buffer_handle, nullptr);
             ASSERT_EQ(buffer_handle->size(), payloads[i].size());
-            EXPECT_EQ(0, std::memcmp(buffer_handle->Ptr(), payloads[i].data(),
+            EXPECT_EQ(0, std::memcmp(buffer_handle->ptr(), payloads[i].data(),
                                      payloads[i].size()));
         }
     }
@@ -881,7 +881,7 @@ TEST_F(P2PClientCrossProcessTest, TeAsyncPollForwardRemoteBatchPutAndGet) {
         remote_put_config.max_candidates =
             P2PWriteRouteConfig::RETURN_ALL_CANDIDATES;
         auto put_results =
-            remote_writer->BatchPut(keys, batched_slices, remote_put_config);
+            remote_writer->batch_put(keys, batched_slices, remote_put_config);
         ASSERT_EQ(put_results.size(), static_cast<size_t>(BATCH_SIZE));
         for (size_t i = 0; i < put_results.size(); ++i) {
             ASSERT_TRUE(put_results[i].has_value())
@@ -902,7 +902,7 @@ TEST_F(P2PClientCrossProcessTest, TeAsyncPollForwardRemoteBatchPutAndGet) {
         }
 
         auto batch_get_results =
-            remote_writer->BatchGet(keys, all_buffers, all_sizes, read_config);
+            remote_writer->batch_get(keys, all_buffers, all_sizes, read_config);
         ASSERT_EQ(batch_get_results.size(), static_cast<size_t>(BATCH_SIZE));
         for (int i = 0; i < BATCH_SIZE; ++i) {
             ASSERT_TRUE(batch_get_results[i].has_value())
@@ -959,7 +959,7 @@ TEST_F(P2PClientCrossProcessTest, TeAsyncPollReverseRemoteBatchPutAndGet) {
         remote_put_config.max_candidates =
             P2PWriteRouteConfig::RETURN_ALL_CANDIDATES;
         auto put_results =
-            remote_writer->BatchPut(keys, batched_slices, remote_put_config);
+            remote_writer->batch_put(keys, batched_slices, remote_put_config);
         ASSERT_EQ(put_results.size(), static_cast<size_t>(BATCH_SIZE));
         for (size_t i = 0; i < put_results.size(); ++i) {
             ASSERT_TRUE(put_results[i].has_value())
@@ -980,7 +980,7 @@ TEST_F(P2PClientCrossProcessTest, TeAsyncPollReverseRemoteBatchPutAndGet) {
         }
 
         auto batch_get_results =
-            remote_writer->BatchGet(keys, all_buffers, all_sizes, read_config);
+            remote_writer->batch_get(keys, all_buffers, all_sizes, read_config);
         ASSERT_EQ(batch_get_results.size(), static_cast<size_t>(BATCH_SIZE));
         for (int i = 0; i < BATCH_SIZE; ++i) {
             ASSERT_TRUE(batch_get_results[i].has_value())
@@ -1003,46 +1003,46 @@ TEST_F(P2PClientCrossProcessTest, TeAsyncPollReverseRemoteBatchPutAndGet) {
 TEST_F(P2PClientCrossProcessTest, UnregisterSwitchesToLocalOnly) {
     auto c = create_p2p_client_("localhost:18821");
     ASSERT_NE(c, nullptr);
-    EXPECT_EQ(c->GetHealthStatus(), "ONLINE");
+    EXPECT_EQ(c->get_health_status(), "ONLINE");
 
     // Unregister -> stable LOCAL_ONLY (heartbeat stopped, no auto re-register).
-    auto un = c->UnregisterClient();
+    auto un = c->unregister_client();
     ASSERT_TRUE(un.has_value()) << static_cast<int>(un.error());
-    EXPECT_EQ(c->GetHealthStatus(), "LOCAL_ONLY");
+    EXPECT_EQ(c->get_health_status(), "LOCAL_ONLY");
 
     // Local read/write still works in local-only mode.
     const std::string key = "p2p_local_only_rw";
     const std::string data = "local-only-data";
     auto source = make_buffer_(c, data);
     std::vector<Slice> put_slices{{source.data(), source.size()}};
-    ASSERT_TRUE(c->Put(key, put_slices, P2PWriteRouteConfig{}).has_value());
+    ASSERT_TRUE(c->put(key, put_slices, P2PWriteRouteConfig{}).has_value());
 
-    auto get_res = c->Get(key);
+    auto get_res = c->get(key);
     ASSERT_TRUE(get_res.has_value()) << get_res.error();
-    EXPECT_EQ(std::string(static_cast<const char*>((*get_res)->Ptr()),
+    EXPECT_EQ(std::string(static_cast<const char*>((*get_res)->ptr()),
                           (*get_res)->size()),
               data);
 
-    ASSERT_TRUE(c->Remove(key).has_value());
-    auto missing = c->Get(key);
+    ASSERT_TRUE(c->remove(key).has_value());
+    auto missing = c->get(key);
     ASSERT_FALSE(missing.has_value());
     EXPECT_EQ(missing.error(), ErrorCode::OBJECT_NOT_FOUND);
-    auto again = c->Remove(key);
+    auto again = c->remove(key);
     ASSERT_FALSE(again.has_value());
     EXPECT_EQ(again.error(), ErrorCode::OBJECT_NOT_FOUND);
 
-    ASSERT_TRUE(c->Put(key, put_slices, P2PWriteRouteConfig{}).has_value());
-    auto removed_all = c->RemoveAll();
+    ASSERT_TRUE(c->put(key, put_slices, P2PWriteRouteConfig{}).has_value());
+    auto removed_all = c->remove_all();
     ASSERT_TRUE(removed_all.has_value());
     EXPECT_EQ(*removed_all, 1);
-    missing = c->Get(key);
+    missing = c->get(key);
     ASSERT_FALSE(missing.has_value());
     EXPECT_EQ(missing.error(), ErrorCode::OBJECT_NOT_FOUND);
-    auto empty = c->RemoveAll();
+    auto empty = c->remove_all();
     ASSERT_TRUE(empty.has_value());
     EXPECT_EQ(*empty, 0);
-    ASSERT_NE(c->GetMetrics(), nullptr);
-    const auto counts = c->GetMetrics()->BuildSyncSnapshot().removals;
+    ASSERT_NE(c->get_metrics(), nullptr);
+    const auto counts = c->get_metrics()->build_sync_snapshot().removals;
     EXPECT_EQ(counts.remove.requests, 2);
     EXPECT_EQ(counts.remove.failures, 1);
     EXPECT_EQ(counts.remove_all.requests, 2);
@@ -1052,7 +1052,7 @@ TEST_F(P2PClientCrossProcessTest, UnregisterSwitchesToLocalOnly) {
     // endpoint and is covered by
     // P2PClientHttpEndpointsTest.HttpUnregisterThenRegister.)
 
-    c->Stop();
+    c->stop();
     c.reset();
 }
 
@@ -1082,7 +1082,7 @@ TEST_F(P2PClientCrossProcessTest, MetricRemotePut) {
 
     std::vector<Slice> slices;
     slices.emplace_back(Slice{const_cast<char*>(data.data()), data.size()});
-    auto put_result = client_->Put(key, slices, cfg);
+    auto put_result = client_->put(key, slices, cfg);
     ASSERT_TRUE(put_result.has_value())
         << "Remote Put failed: " << static_cast<int>(put_result.error());
 
@@ -1112,7 +1112,7 @@ TEST_F(P2PClientCrossProcessTest, MetricRemoteGet) {
     // First: client_ puts locally
     std::vector<Slice> put_slices;
     put_slices.emplace_back(Slice{const_cast<char*>(data.data()), data.size()});
-    auto put_result = client_->Put(key, put_slices, P2PWriteRouteConfig{});
+    auto put_result = client_->put(key, put_slices, P2PWriteRouteConfig{});
     ASSERT_TRUE(put_result.has_value());
 
     // Snapshot reader (client2_) metrics
@@ -1131,7 +1131,7 @@ TEST_F(P2PClientCrossProcessTest, MetricRemoteGet) {
 
     // client2_ reads -> local miss -> remote read from client_
     auto buf = make_buffer_(client2_, data.size());
-    auto get_result = client2_->Get(key, {(void*)buf.data()}, {buf.size()});
+    auto get_result = client2_->get(key, {(void*)buf.data()}, {buf.size()});
     ASSERT_TRUE(get_result.has_value())
         << "Remote Get failed: " << static_cast<int>(get_result.error());
     ASSERT_EQ(buf.size(), data.size());

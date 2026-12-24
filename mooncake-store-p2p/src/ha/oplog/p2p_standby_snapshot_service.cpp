@@ -46,22 +46,22 @@ P2PStandbySnapshotService::Source MakeStandbySnapshotSource(
     if (!standby) {
         return source;
     }
-    source.get_cluster_id = [standby] { return standby->GetClusterId(); };
-    source.is_ready = [standby] { return standby->IsReadyForSnapshot(); };
+    source.get_cluster_id = [standby] { return standby->get_cluster_id(); };
+    source.is_ready = [standby] { return standby->is_ready_for_snapshot(); };
     source.get_baseline_sequence_id = [standby] {
-        return standby->GetLatestAppliedSequenceId();
+        return standby->get_latest_applied_sequence_id();
     };
     source.list_object_keys = [standby] {
-        return standby->GetMetadataStore()->ListRouteKeys();
+        return standby->get_metadata_store()->list_route_keys();
     };
     source.list_client_ids = [standby] {
-        return standby->GetMetadataStore()->ListClientIds();
+        return standby->get_metadata_store()->list_client_ids();
     };
     source.get_object_metadata = [standby](const std::string& key) {
-        return standby->GetMetadataStore()->GetRoute(key);
+        return standby->get_metadata_store()->get_route(key);
     };
     source.get_client_info = [standby](const UUID& client_id) {
-        return standby->GetMetadataStore()->GetClientInfo(client_id);
+        return standby->get_metadata_store()->get_client_info(client_id);
     };
     return source;
 }
@@ -87,7 +87,7 @@ P2PStandbySnapshotService::~P2PStandbySnapshotService() {
     }
 }
 
-BeginStandbySnapshotResponse P2PStandbySnapshotService::BeginSnapshot(
+BeginStandbySnapshotResponse P2PStandbySnapshotService::begin_snapshot(
     const BeginStandbySnapshotRequest& request) {
     BeginStandbySnapshotResponse response;
     const bool has_source = HasValidSnapshotSource(source_);
@@ -148,7 +148,7 @@ BeginStandbySnapshotResponse P2PStandbySnapshotService::BeginSnapshot(
     return response;
 }
 
-StandbySnapshotChunkResponse P2PStandbySnapshotService::GetSnapshotChunk(
+StandbySnapshotChunkResponse P2PStandbySnapshotService::get_snapshot_chunk(
     const StandbySnapshotChunkRequest& request) {
     StandbySnapshotChunkResponse response;
     const bool has_source = HasValidSnapshotSource(source_);
@@ -224,7 +224,7 @@ StandbySnapshotChunkResponse P2PStandbySnapshotService::GetSnapshotChunk(
     return response;
 }
 
-int32_t P2PStandbySnapshotService::EndSnapshot(
+int32_t P2PStandbySnapshotService::end_snapshot(
     const EndStandbySnapshotRequest& request) {
     std::lock_guard<std::mutex> lock(mutex_);
     cleanup_expired_sessions_locked_();
@@ -266,19 +266,19 @@ P2PStandbySnapshotService::Source MakeP2PPrimarySnapshotSource(
     };
     source.is_ready = [master_service] { return master_service != nullptr; };
     source.get_baseline_sequence_id = [master_service] {
-        return master_service->GetLatestOpLogSequenceId();
+        return master_service->get_latest_op_log_sequence_id();
     };
     source.list_object_keys = [master_service] {
-        return master_service->ListSnapshotObjectKeys();
+        return master_service->list_snapshot_object_keys();
     };
     source.list_client_ids = [master_service] {
-        return master_service->ListSnapshotClientIds();
+        return master_service->list_snapshot_client_ids();
     };
     source.get_object_metadata = [master_service](const std::string& key) {
-        return master_service->GetSnapshotObjectMetadata(key);
+        return master_service->get_snapshot_object_metadata(key);
     };
     source.get_client_info = [master_service](const UUID& client_id) {
-        return master_service->GetSnapshotClientInfo(client_id);
+        return master_service->get_snapshot_client_info(client_id);
     };
     return source;
 }
@@ -286,10 +286,11 @@ P2PStandbySnapshotService::Source MakeP2PPrimarySnapshotSource(
 void RegisterP2PStandbySnapshotRpcHandlers(coro_rpc::coro_rpc_server& server,
                                            P2PStandbySnapshotService* service) {
     CHECK(service != nullptr);
-    server.register_handler<&P2PStandbySnapshotService::BeginSnapshot>(service);
-    server.register_handler<&P2PStandbySnapshotService::GetSnapshotChunk>(
+    server.register_handler<&P2PStandbySnapshotService::begin_snapshot>(
         service);
-    server.register_handler<&P2PStandbySnapshotService::EndSnapshot>(service);
+    server.register_handler<&P2PStandbySnapshotService::get_snapshot_chunk>(
+        service);
+    server.register_handler<&P2PStandbySnapshotService::end_snapshot>(service);
 }
 
 namespace {
@@ -308,7 +309,7 @@ bool ParseEndpoint(const std::string& endpoint, std::string& host,
 
 }  // namespace
 
-ErrorCode P2PStandbySnapshotClient::Bootstrap(const std::string& endpoint,
+ErrorCode P2PStandbySnapshotClient::bootstrap(const std::string& endpoint,
                                               const std::string& cluster_id,
                                               P2PStandbyMetadataStore* target,
                                               uint64_t& baseline_sequence_id,
@@ -345,7 +346,7 @@ ErrorCode P2PStandbySnapshotClient::Bootstrap(const std::string& endpoint,
     }
 
     auto begin = async_simple::coro::syncAwait(
-        client.call_for<&P2PStandbySnapshotService::BeginSnapshot>(
+        client.call_for<&P2PStandbySnapshotService::begin_snapshot>(
             std::chrono::seconds(10), BeginStandbySnapshotRequest{cluster_id}));
     if (!begin || FromInt(begin->error_code) != ErrorCode::OK) {
         VLOG(1) << "Standby snapshot: BeginSnapshot RPC failed"
@@ -365,7 +366,7 @@ ErrorCode P2PStandbySnapshotClient::Bootstrap(const std::string& endpoint,
             << ", baseline_sequence_id=" << begin->baseline_sequence_id
             << ", objects=" << begin->object_count
             << ", clients=" << begin->client_count;
-    target->RemoveAllMetadata();
+    target->remove_all_metadata();
 
     ErrorCode result = ErrorCode::OK;
     uint32_t chunk_retries = 0;
@@ -391,7 +392,7 @@ ErrorCode P2PStandbySnapshotClient::Bootstrap(const std::string& endpoint,
         for (int attempt = 0; attempt <= SNAPSHOT_CHUNK_MAX_RETRIES;
              ++attempt) {
             auto chunk = async_simple::coro::syncAwait(
-                client.call_for<&P2PStandbySnapshotService::GetSnapshotChunk>(
+                client.call_for<&P2PStandbySnapshotService::get_snapshot_chunk>(
                     std::chrono::seconds(30), request));
             if (chunk && FromInt(chunk->error_code) == ErrorCode::OK) {
                 return std::optional(std::move(*chunk));
@@ -442,11 +443,11 @@ ErrorCode P2PStandbySnapshotClient::Bootstrap(const std::string& endpoint,
             break;
         }
         for (const auto& record : chunk->clients) {
-            target->RegisterClient(record.client_id, record.info.ip_address,
-                                   record.info.rpc_port, record.info.segments);
+            target->register_client(record.client_id, record.info.ip_address,
+                                    record.info.rpc_port, record.info.segments);
         }
         for (const auto& record : chunk->objects) {
-            target->RestoreRoute(record.key, record.route);
+            target->restore_route(record.key, record.route);
         }
         object_offset = chunk->next_object_offset;
         client_offset = chunk->next_client_offset;
@@ -472,7 +473,7 @@ ErrorCode P2PStandbySnapshotClient::Bootstrap(const std::string& endpoint,
                 << ", client_offset=" << client_offset
                 << ", chunk_retries=" << chunk_retries
                 << ", error=" << ToString(result);
-        target->RemoveAllMetadata();
+        target->remove_all_metadata();
     } else {
         const auto elapsed =
             std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -488,7 +489,7 @@ ErrorCode P2PStandbySnapshotClient::Bootstrap(const std::string& endpoint,
     // EndSnapshot is best-effort; the server-side cleanup_loop_ removes idle
     // sessions by timeout if this cleanup RPC fails.
     auto end = async_simple::coro::syncAwait(
-        client.call_for<&P2PStandbySnapshotService::EndSnapshot>(
+        client.call_for<&P2PStandbySnapshotService::end_snapshot>(
             std::chrono::seconds(5), EndStandbySnapshotRequest{session_id}));
     const ErrorCode end_result = end ? FromInt(*end) : ErrorCode::RPC_FAIL;
     if (end_result != ErrorCode::OK) {
@@ -569,7 +570,7 @@ RedisMasterRegistry::RedisMasterRegistry(std::string cluster_id,
       password_(std::move(password)),
       db_index_(db_index) {}
 
-ErrorCode RedisMasterRegistry::Refresh(const RedisMasterRegistryEntry& entry) {
+ErrorCode RedisMasterRegistry::refresh(const RedisMasterRegistryEntry& entry) {
     if (entry.instance_id.empty() || entry.master_endpoint.empty()) {
         LOG(ERROR) << "Redis Master registry refresh got invalid entry"
                    << ", instance_id=" << entry.instance_id
@@ -613,7 +614,7 @@ ErrorCode RedisMasterRegistry::Refresh(const RedisMasterRegistryEntry& entry) {
     return ErrorCode::OK;
 }
 
-ErrorCode RedisMasterRegistry::Remove(const std::string& instance_id) {
+ErrorCode RedisMasterRegistry::remove(const std::string& instance_id) {
     if (instance_id.empty()) {
         LOG(ERROR) << "Redis Master registry remove got empty instance_id";
         return ErrorCode::INVALID_PARAMS;
@@ -644,7 +645,7 @@ ErrorCode RedisMasterRegistry::Remove(const std::string& instance_id) {
     return ErrorCode::OK;
 }
 
-ErrorCode RedisMasterRegistry::DiscoverAlive(
+ErrorCode RedisMasterRegistry::discover_alive(
     std::chrono::seconds ttl, std::vector<RedisMasterRegistryEntry>& entries) {
     entries.clear();
     std::unique_ptr<redisContext, decltype(&redisFree)> ctx(
@@ -715,16 +716,16 @@ RedisMasterRegistryHeartbeat::RedisMasterRegistryHeartbeat(
       entry_(std::move(entry)),
       interval_(interval) {}
 
-RedisMasterRegistryHeartbeat::~RedisMasterRegistryHeartbeat() { Stop(); }
+RedisMasterRegistryHeartbeat::~RedisMasterRegistryHeartbeat() { stop(); }
 
-ErrorCode RedisMasterRegistryHeartbeat::Start() {
+ErrorCode RedisMasterRegistryHeartbeat::start() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (thread_.joinable()) {
         return ErrorCode::OK;
     }
     stopping_ = false;
-    auto err = registry_->Refresh(entry_);
-    HAStatusManager::Instance().RecordRegistryHeartbeat(
+    auto err = registry_->refresh(entry_);
+    HAStatusManager::instance().record_registry_heartbeat(
         err,
         err == ErrorCode::OK
             ? ""
@@ -746,8 +747,8 @@ ErrorCode RedisMasterRegistryHeartbeat::Start() {
     return err;
 }
 
-void RedisMasterRegistryHeartbeat::UpdateRole(std::string role,
-                                              bool snapshot_ready) {
+void RedisMasterRegistryHeartbeat::update_role(std::string role,
+                                               bool snapshot_ready) {
     std::lock_guard<std::mutex> lock(mutex_);
     entry_.role = std::move(role);
     entry_.snapshot_ready = snapshot_ready;
@@ -755,7 +756,7 @@ void RedisMasterRegistryHeartbeat::UpdateRole(std::string role,
     cv_.notify_all();
 }
 
-void RedisMasterRegistryHeartbeat::SetStandbyProviders(
+void RedisMasterRegistryHeartbeat::set_standby_providers(
     std::function<uint64_t()> applied_sequence_provider,
     std::function<bool()> snapshot_ready_provider) {
     std::unique_lock<std::mutex> lock(mutex_);
@@ -766,7 +767,7 @@ void RedisMasterRegistryHeartbeat::SetStandbyProviders(
     cv_.wait(lock, [this] { return provider_in_flight_ == 0; });
 }
 
-void RedisMasterRegistryHeartbeat::SetAppliedSequenceProvider(
+void RedisMasterRegistryHeartbeat::set_applied_sequence_provider(
     std::function<uint64_t()> provider) {
     std::unique_lock<std::mutex> lock(mutex_);
     applied_sequence_provider_ = std::move(provider);
@@ -775,7 +776,7 @@ void RedisMasterRegistryHeartbeat::SetAppliedSequenceProvider(
     cv_.wait(lock, [this] { return provider_in_flight_ == 0; });
 }
 
-void RedisMasterRegistryHeartbeat::SetSnapshotReadyProvider(
+void RedisMasterRegistryHeartbeat::set_snapshot_ready_provider(
     std::function<bool()> provider) {
     std::unique_lock<std::mutex> lock(mutex_);
     snapshot_ready_provider_ = std::move(provider);
@@ -784,11 +785,11 @@ void RedisMasterRegistryHeartbeat::SetSnapshotReadyProvider(
     cv_.wait(lock, [this] { return provider_in_flight_ == 0; });
 }
 
-void RedisMasterRegistryHeartbeat::ClearStandbyProviders() {
-    SetStandbyProviders({}, {});
+void RedisMasterRegistryHeartbeat::clear_standby_providers() {
+    set_standby_providers({}, {});
 }
 
-void RedisMasterRegistryHeartbeat::Stop() {
+void RedisMasterRegistryHeartbeat::stop() {
     std::string instance_id;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -800,7 +801,7 @@ void RedisMasterRegistryHeartbeat::Stop() {
     }
     cv_.notify_all();
     thread_.join();
-    (void)registry_->Remove(instance_id);
+    (void)registry_->remove(instance_id);
 }
 
 void RedisMasterRegistryHeartbeat::run_() {
@@ -850,8 +851,8 @@ void RedisMasterRegistryHeartbeat::run_() {
         entry_ = entry;
 
         lock.unlock();
-        const auto refresh_result = registry_->Refresh(entry);
-        HAStatusManager::Instance().RecordRegistryHeartbeat(
+        const auto refresh_result = registry_->refresh(entry);
+        HAStatusManager::instance().record_registry_heartbeat(
             refresh_result, refresh_result == ErrorCode::OK
                                 ? ""
                                 : "Redis registry heartbeat refresh failed: " +

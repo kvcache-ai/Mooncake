@@ -134,7 +134,7 @@ RedisElectionHelper::RedisElectionHelper(const std::string& cluster_id,
 }
 
 RedisElectionHelper::~RedisElectionHelper() {
-    Shutdown();
+    shutdown();
     {
         std::lock_guard<std::mutex> lock(subscribe_mutex_);
         if (subscribe_ctx_) {
@@ -165,7 +165,7 @@ redisContext* RedisElectionHelper::create_connection_() {
 // Connect
 // ============================================================
 
-ErrorCode RedisElectionHelper::Connect() {
+ErrorCode RedisElectionHelper::connect() {
     std::unique_lock<std::mutex> operation_lock(operation_mutex_);
     operation_cv_.wait(operation_lock, [this] {
         return shutting_down_ || active_blocking_operations_ == 0;
@@ -209,7 +209,7 @@ ErrorCode RedisElectionHelper::Connect() {
     return ErrorCode::OK;
 }
 
-void RedisElectionHelper::SetShouldElect(ShouldElect should_elect) {
+void RedisElectionHelper::set_should_elect(ShouldElect should_elect) {
     should_elect_ = std::move(should_elect);
 }
 
@@ -217,44 +217,44 @@ void RedisElectionHelper::SetShouldElect(ShouldElect should_elect) {
 // ElectLeader — blocks until this node wins election
 // ============================================================
 
-void RedisElectionHelper::ElectLeader(const std::string& master_address,
-                                      ViewVersionId& version, int& lease_id) {
+void RedisElectionHelper::elect_leader(const std::string& master_address,
+                                       ViewVersionId& version, int& lease_id) {
     if (!begin_blocking_operation_()) {
         return;
     }
     ScopeGuard operation([this] {
         // Cancellation can leave a rejected readiness attempt pending. Clear
         // only waiting diagnostics; preserve actual election failure details.
-        HAStatusManager::Instance().SetDoctorIssue("ELECTION_NOT_READY");
-        HAStatusManager::Instance().SetElectionReadinessBlocked(false);
+        HAStatusManager::instance().set_doctor_issue("ELECTION_NOT_READY");
+        HAStatusManager::instance().set_election_readiness_blocked(false);
         end_blocking_operation_();
     });
     const auto election_start = std::chrono::steady_clock::now();
     while (!cancel_election_) {
         if (should_elect_ && !should_elect_()) {
-            HAStatusManager::Instance().SetDoctorIssue(
+            HAStatusManager::instance().set_doctor_issue(
                 "ELECTION_NOT_READY",
                 "ShouldElect rejected this leader attempt");
             wait_for_election_cancellation_(std::chrono::milliseconds(200));
             continue;
         }
-        HAStatusManager::Instance().SetDoctorIssue("ELECTION_NOT_READY");
+        HAStatusManager::instance().set_doctor_issue("ELECTION_NOT_READY");
 
-        HAMetricManager::Instance().IncElectionAttempts();
+        HAMetricManager::instance().inc_election_attempts();
         bool connected = false;
         {
             std::lock_guard<std::mutex> lock(election_mutex_);
             if (!election_ctx_) {
                 election_ctx_ = create_connection_();
                 if (!election_ctx_) {
-                    HAMetricManager::Instance().IncElectionFailures();
+                    HAMetricManager::instance().inc_election_failures();
                     LOG(ERROR) << "ElectLeader: connect failed, retry in 1s";
                 }
             }
             connected = (election_ctx_ != nullptr);
         }
         if (!connected) {
-            HAStatusManager::Instance().SetDoctorIssue(
+            HAStatusManager::instance().set_doctor_issue(
                 "ELECTION_FAILED", "Cannot connect to Redis for election");
             wait_for_election_cancellation_(std::chrono::seconds(1));
             continue;
@@ -267,21 +267,21 @@ void RedisElectionHelper::ElectLeader(const std::string& master_address,
             attempt = try_elect_once_(master_address, version, existing_value);
         }
         if (attempt == ElectionAttemptResult::ERROR) {
-            HAStatusManager::Instance().SetDoctorIssue(
+            HAStatusManager::instance().set_doctor_issue(
                 "ELECTION_FAILED", "Redis election attempt failed; retrying");
             wait_for_election_cancellation_(std::chrono::seconds(1));
             continue;
         }
-        HAStatusManager::Instance().SetDoctorIssue("ELECTION_FAILED");
+        HAStatusManager::instance().set_doctor_issue("ELECTION_FAILED");
         if (attempt == ElectionAttemptResult::ELECTED) {
-            HAStatusManager::Instance().SetDoctorIssue("LEADERSHIP_LOST");
+            HAStatusManager::instance().set_doctor_issue("LEADERSHIP_LOST");
             {
                 std::lock_guard<std::mutex> lock(election_mutex_);
                 publish_leader_event_("elected:" + master_address + ":" +
                                       std::to_string(version));
             }
-            HAMetricManager::Instance().SetElectionIsLeader(true);
-            HAMetricManager::Instance().ObserveElectionDurationMs(
+            HAMetricManager::instance().set_election_is_leader(true);
+            HAMetricManager::instance().observe_election_duration_ms(
                 std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - election_start)
                     .count());
@@ -299,7 +299,7 @@ void RedisElectionHelper::ElectLeader(const std::string& master_address,
         if (ParseElectionValue(existing_value, current_addr, current_epoch,
                                &current_instance_id, &current_timestamp_ms,
                                &current_ttl_sec)) {
-            HAStatusManager::Instance().SetMasterView(
+            HAStatusManager::instance().set_master_view(
                 current_addr, current_epoch, current_timestamp_ms,
                 current_ttl_sec, current_instance_id);
             LOG(INFO) << "ElectLeader: current leader=" << current_addr
@@ -341,7 +341,7 @@ RedisElectionHelper::ElectionAttemptResult RedisElectionHelper::try_elect_once_(
         instance_id.size()));
 
     if (!reply) {
-        HAMetricManager::Instance().IncElectionFailures();
+        HAMetricManager::instance().inc_election_failures();
 
         // The script may have completed before the response was lost. After
         // reconnecting, identify our write by its per-attempt candidate ID.
@@ -372,7 +372,7 @@ RedisElectionHelper::ElectionAttemptResult RedisElectionHelper::try_elect_once_(
             stored_instance_id == instance_id) {
             out_epoch = epoch;
             our_value_ = std::move(value);
-            HAStatusManager::Instance().SetMasterView(
+            HAStatusManager::instance().set_master_view(
                 address, epoch, stored_timestamp_ms, stored_ttl_sec,
                 stored_instance_id);
             LOG(WARNING) << "TryElectOnce: election script response was lost; "
@@ -385,7 +385,7 @@ RedisElectionHelper::ElectionAttemptResult RedisElectionHelper::try_elect_once_(
     }
 
     if (reply->type == REDIS_REPLY_ERROR) {
-        HAMetricManager::Instance().IncElectionFailures();
+        HAMetricManager::instance().inc_election_failures();
         LOG(WARNING) << "TryElectOnce: election script failed, error="
                      << redis_util::FormatCommandError(election_ctx_,
                                                        reply.get());
@@ -402,7 +402,7 @@ RedisElectionHelper::ElectionAttemptResult RedisElectionHelper::try_elect_once_(
 
     if (reply->type != REDIS_REPLY_ARRAY || reply->elements < 2 ||
         element_type(0) != REDIS_REPLY_INTEGER) {
-        HAMetricManager::Instance().IncElectionFailures();
+        HAMetricManager::instance().inc_election_failures();
         LOG(WARNING) << "TryElectOnce: unexpected election script reply"
                      << ", type=" << reply->type
                      << ", elements=" << reply->elements
@@ -446,9 +446,9 @@ RedisElectionHelper::ElectionAttemptResult RedisElectionHelper::try_elect_once_(
     ViewVersionId parsed_epoch = 0;
     if (ParseElectionValue(our_value_, address, parsed_epoch, nullptr,
                            &written_timestamp_ms, &written_ttl_sec)) {
-        HAStatusManager::Instance().SetMasterView(master_address, parsed_epoch,
-                                                  written_timestamp_ms,
-                                                  written_ttl_sec, instance_id);
+        HAStatusManager::instance().set_master_view(
+            master_address, parsed_epoch, written_timestamp_ms, written_ttl_sec,
+            instance_id);
     }
     return ElectionAttemptResult::ELECTED;
 }
@@ -459,7 +459,7 @@ RedisElectionHelper::ElectionAttemptResult RedisElectionHelper::try_elect_once_(
 
 void RedisElectionHelper::watch_leader_() {
     ScopeGuard watch_status([] {
-        HAStatusManager::Instance().SetDoctorIssue("ELECTION_WATCH_FAILED");
+        HAStatusManager::instance().set_doctor_issue("ELECTION_WATCH_FAILED");
     });
     // Fast path: SUBSCRIBE for leader event notification
     if (watch_leader_subscribe_()) {
@@ -467,8 +467,8 @@ void RedisElectionHelper::watch_leader_() {
     }
 
     // Slow path (fallback): pure polling — use a separate connection
-    HAMetricManager::Instance().IncElectionWatchFailures();
-    HAMetricManager::Instance().IncElectionPollingFallbacks();
+    HAMetricManager::instance().inc_election_watch_failures();
+    HAMetricManager::instance().inc_election_polling_fallbacks();
     watch_leader_polling_();
 }
 
@@ -612,7 +612,7 @@ bool RedisElectionHelper::poll_leader_once_(redisContext*& context) {
         context = create_connection_();
         if (!context) {
             // create_connection_ logs the underlying connection/auth failure.
-            HAStatusManager::Instance().SetDoctorIssue(
+            HAStatusManager::instance().set_doctor_issue(
                 "ELECTION_WATCH_FAILED",
                 "Cannot connect to Redis while watching leader");
             return false;
@@ -627,13 +627,13 @@ bool RedisElectionHelper::poll_leader_once_(redisContext*& context) {
         LOG_EVERY_N(WARNING, 30)
             << "WatchLeader: polling GET failed; reconnecting on next poll"
             << ", key=" << master_view_key_ << ", error=" << error;
-        HAStatusManager::Instance().SetDoctorIssue(
+        HAStatusManager::instance().set_doctor_issue(
             "ELECTION_WATCH_FAILED", "Leader polling GET failed: " + error);
         redisFree(context);
         context = nullptr;
         return false;
     }
-    HAStatusManager::Instance().SetDoctorIssue("ELECTION_WATCH_FAILED");
+    HAStatusManager::instance().set_doctor_issue("ELECTION_WATCH_FAILED");
     return reply->type == REDIS_REPLY_NIL;
 }
 
@@ -641,7 +641,7 @@ bool RedisElectionHelper::poll_leader_once_(redisContext*& context) {
 // KeepLeader — renew TTL via Lua script, block until lost
 // ============================================================
 
-void RedisElectionHelper::KeepLeader(int lease_id) {
+void RedisElectionHelper::keep_leader(int lease_id) {
     if (!begin_keep_alive_operation_()) {
         return;
     }
@@ -718,41 +718,42 @@ void RedisElectionHelper::KeepLeader(int lease_id) {
         }
 
         if (!renewed) {
-            HAStatusManager::Instance().SetDoctorIssue(
+            HAStatusManager::instance().set_doctor_issue(
                 "LEADERSHIP_LOST",
                 "Leadership renewal failed or lease ownership changed");
-            HAMetricManager::Instance().IncElectionRenewFailures();
-            HAMetricManager::Instance().IncElectionLeadershipLost();
+            HAMetricManager::instance().inc_election_renew_failures();
+            HAMetricManager::instance().inc_election_leadership_lost();
             break;  // Lost leadership
         }
 
-        HAMetricManager::Instance().SetElectionLastSuccessfulRenewTimestampMs(
-            CurrentTimestampMs());
-        HAStatusManager::Instance().SetDoctorIssue("LEADERSHIP_LOST");
+        HAMetricManager::instance()
+            .set_election_last_successful_renew_timestamp_ms(
+                CurrentTimestampMs());
+        HAStatusManager::instance().set_doctor_issue("LEADERSHIP_LOST");
         // Refresh the reported remaining lease so /ha/status does not drift
         // negative under ongoing renewals.
-        HAStatusManager::Instance().MarkMasterViewRefreshed();
+        HAStatusManager::instance().mark_master_view_refreshed();
         wait_for_keep_alive_cancellation_(
             std::chrono::seconds(heartbeat_interval_sec_));
     }
 
     keep_alive_running_ = false;
-    HAMetricManager::Instance().SetElectionIsLeader(false);
+    HAMetricManager::instance().set_election_is_leader(false);
     LOG(INFO) << "KeepLeader: exited renewal loop";
 }
 
-void RedisElectionHelper::CancelKeepAlive() {
+void RedisElectionHelper::cancel_keep_alive() {
     cancel_keep_alive_ = true;
     keep_alive_running_ = false;
     cancel_cv_.notify_all();
 }
 
-void RedisElectionHelper::CancelElection() {
+void RedisElectionHelper::cancel_election() {
     cancel_election_ = true;
     cancel_cv_.notify_all();
 }
 
-ErrorCode RedisElectionHelper::ReleaseLeader() {
+ErrorCode RedisElectionHelper::release_leader() {
     std::lock_guard<std::mutex> lock(election_mutex_);
     if (our_value_.empty()) {
         return ErrorCode::OK;
@@ -786,13 +787,13 @@ ErrorCode RedisElectionHelper::ReleaseLeader() {
     return ErrorCode::OK;
 }
 
-void RedisElectionHelper::Shutdown() {
+void RedisElectionHelper::shutdown() {
     {
         std::lock_guard<std::mutex> lock(operation_mutex_);
         shutting_down_ = true;
     }
-    CancelElection();
-    CancelKeepAlive();
+    cancel_election();
+    cancel_keep_alive();
 
     std::unique_lock<std::mutex> lock(operation_mutex_);
     operation_cv_.wait(lock,
@@ -803,8 +804,8 @@ void RedisElectionHelper::Shutdown() {
 // GetMasterView
 // ============================================================
 
-ErrorCode RedisElectionHelper::GetMasterView(std::string& master_address,
-                                             ViewVersionId& version) {
+ErrorCode RedisElectionHelper::get_master_view(std::string& master_address,
+                                               ViewVersionId& version) {
     std::lock_guard<std::mutex> lock(election_mutex_);
     if (!election_ctx_) {
         LOG(ERROR) << "GetMasterView: not connected to Redis at "
@@ -831,15 +832,15 @@ ErrorCode RedisElectionHelper::GetMasterView(std::string& master_address,
 
     if (reply->type == REDIS_REPLY_STRING) {
         std::string value(reply->str, reply->len);
-        if (ParseLeaderValue(value, master_address, version)) {
+        if (parse_leader_value(value, master_address, version)) {
             std::string instance_id;
             int64_t timestamp_ms = 0;
             int64_t ttl_sec = 0;
             if (ParseElectionValue(value, master_address, version, &instance_id,
                                    &timestamp_ms, &ttl_sec)) {
-                HAStatusManager::Instance().SetMasterView(master_address,
-                                                          version, timestamp_ms,
-                                                          ttl_sec, instance_id);
+                HAStatusManager::instance().set_master_view(
+                    master_address, version, timestamp_ms, ttl_sec,
+                    instance_id);
             }
             return ErrorCode::OK;
         }
@@ -885,7 +886,7 @@ bool RedisElectionHelper::reconnect_(redisContext*& ctx) {
     }
 
     LOG(INFO) << "Reconnect: successfully reconnected to Redis";
-    HAMetricManager::Instance().IncElectionReconnects();
+    HAMetricManager::instance().inc_election_reconnects();
     return true;
 }
 
@@ -901,7 +902,7 @@ bool RedisElectionHelper::reconnect_subscribe_locked_(bool record_metric) {
     }
     LOG(INFO) << "ReconnectSubscribe: subscribe connection ready";
     if (record_metric) {
-        HAMetricManager::Instance().IncElectionReconnects();
+        HAMetricManager::instance().inc_election_reconnects();
     }
     return true;
 }
@@ -960,7 +961,7 @@ bool RedisElectionHelper::wait_for_keep_alive_cancellation_(
 // Serialization
 // ============================================================
 
-std::string RedisElectionHelper::SerializeLeaderValue(
+std::string RedisElectionHelper::serialize_leader_value(
     const std::string& address, ViewVersionId epoch, int ttl_sec) {
     Json::Value root;
     root["address"] = address;
@@ -978,9 +979,9 @@ std::string RedisElectionHelper::SerializeLeaderValue(
     return Json::writeString(builder, root);
 }
 
-bool RedisElectionHelper::ParseLeaderValue(const std::string& json,
-                                           std::string& out_address,
-                                           ViewVersionId& out_epoch) {
+bool RedisElectionHelper::parse_leader_value(const std::string& json,
+                                             std::string& out_address,
+                                             ViewVersionId& out_epoch) {
     return ParseElectionValue(json, out_address, out_epoch, nullptr);
 }
 

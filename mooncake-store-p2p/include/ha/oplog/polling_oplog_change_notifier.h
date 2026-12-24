@@ -17,11 +17,11 @@ class PollingOpLogChangeNotifier : public OpLogChangeNotifier {
                                size_t poll_batch_size = 1000);
     ~PollingOpLogChangeNotifier();
 
-    ErrorCode Start(uint64_t start_sequence_id, EntryCallback on_entry,
+    ErrorCode start(uint64_t start_sequence_id, EntryCallback on_entry,
                     ErrorCallback on_error,
                     MaintenanceCallback on_maintenance = {}) override;
-    void Stop() override;
-    bool IsHealthy() const override;
+    void stop() override;
+    bool is_healthy() const override;
 
    private:
     void poll_loop_();
@@ -39,7 +39,7 @@ class PollingOpLogChangeNotifier : public OpLogChangeNotifier {
     std::atomic<uint64_t> last_scanned_sequence_id_{0};
     std::atomic<bool> healthy_{false};
 
-    // For interruptible sleep on Stop()
+    // For interruptible sleep on stop()
     std::mutex stop_mutex_;
     std::condition_variable stop_cv_;
 };

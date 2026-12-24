@@ -67,7 +67,7 @@ class HeartbeatTestMaster {
     // Start the master. When `dedicated` is true a dedicated heartbeat server
     // is opened (on a fresh free port, or `hb_port` if given). `rpc_port` and
     // `hb_port` let a restart pin the same ports the previous instance used.
-    bool Start(bool dedicated, std::optional<int> rpc_port = std::nullopt,
+    bool start(bool dedicated, std::optional<int> rpc_port = std::nullopt,
                std::optional<int> hb_port = std::nullopt) {
         const bool need_rpc = !rpc_port;
         const bool need_hb = dedicated && !hb_port;
@@ -90,21 +90,21 @@ class HeartbeatTestMaster {
 
         InProcP2PMasterConfigBuilder builder;
         rpc_port_ = *rpc_port;
-        builder.SetRpcPort(rpc_port_);
+        builder.set_rpc_port(rpc_port_);
         if (dedicated) {
             heartbeat_rpc_port_ = *hb_port;
-            builder.SetHeartbeatRpcPort(heartbeat_rpc_port_);
+            builder.set_heartbeat_rpc_port(heartbeat_rpc_port_);
         } else {
             heartbeat_rpc_port_ = 0;
         }
-        return master_.Start(builder.Build());
+        return master_.start(builder.build());
     }
 
-    void Stop() { master_.Stop(); }
+    void stop() { master_.stop(); }
 
-    int RpcPort() const { return rpc_port_; }
-    int HeartbeatRpcPort() const { return heartbeat_rpc_port_; }
-    std::string MasterAddress() const { return master_.MasterAddress(); }
+    int rpc_port() const { return rpc_port_; }
+    int heartbeat_rpc_port() const { return heartbeat_rpc_port_; }
+    std::string master_address() const { return master_.master_address(); }
 
    private:
     InProcP2PMaster master_;
@@ -116,26 +116,26 @@ class HeartbeatTestClient {
    public:
     explicit HeartbeatTestClient(const UUID& client_id) : client_(client_id) {}
 
-    void SetHeartbeatRpcPort(uint16_t port) {
-        client_.SetHeartbeatRpcPort(port);
+    void set_heartbeat_rpc_port(uint16_t port) {
+        client_.set_heartbeat_rpc_port(port);
     }
 
-    ErrorCode Connect(const std::string& address) {
-        return client_.Connect(address);
+    ErrorCode connect(const std::string& address) {
+        return client_.connect(address);
     }
 
-    tl::expected<P2PHeartbeatResponse, ErrorCode> Heartbeat(
+    tl::expected<P2PHeartbeatResponse, ErrorCode> heartbeat(
         const P2PHeartbeatRequest& request) {
-        return client_.Heartbeat(request);
+        return client_.heartbeat(request);
     }
 
-    tl::expected<bool, ErrorCode> ExistKey(std::string_view key) {
-        return client_.ExistKey(key);
+    tl::expected<bool, ErrorCode> exist_key(std::string_view key) {
+        return client_.exist_key(key);
     }
 
-    std::vector<tl::expected<bool, ErrorCode>> BatchExistKey(
+    std::vector<tl::expected<bool, ErrorCode>> batch_exist_key(
         const std::vector<std::string_view>& keys) {
-        return client_.BatchExistKey(keys);
+        return client_.batch_exist_key(keys);
     }
 
    private:
@@ -152,18 +152,18 @@ class SlowHeartbeatMaster {
    public:
     uint16_t heartbeat_port = 0;
 
-    tl::expected<std::string, ErrorCode> ServiceReady() {
+    tl::expected<std::string, ErrorCode> service_ready() {
         return GetMooncakeStoreVersion();
     }
-    tl::expected<uint32_t, ErrorCode> HeartbeatServiceReady() {
+    tl::expected<uint32_t, ErrorCode> heartbeat_service_ready() {
         return heartbeat_port;
     }
-    tl::expected<P2PHeartbeatResponse, ErrorCode> Heartbeat(
+    tl::expected<P2PHeartbeatResponse, ErrorCode> heartbeat(
         const P2PHeartbeatRequest&) {
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
         return P2PHeartbeatResponse{};
     }
-    tl::expected<bool, ErrorCode> ExistKey(std::string_view) {
+    tl::expected<bool, ErrorCode> exist_key(std::string_view) {
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
         return false;
     }
@@ -177,19 +177,19 @@ TEST_P(HeartbeatTimeoutTest, TimeoutIsPerClientAndDoesNotAffectBusinessRpc) {
     SlowHeartbeatMaster handler;
     coro_rpc::coro_rpc_server main_server(2, 0, "127.0.0.1");
     coro_rpc::coro_rpc_server heartbeat_server(2, 0, "127.0.0.1");
-    main_server.register_handler<&SlowHeartbeatMaster::ServiceReady>(
-        &handler, coro_rpc::func_id<&P2PMasterRpcService::ServiceReady>());
-    main_server.register_handler<&SlowHeartbeatMaster::HeartbeatServiceReady>(
+    main_server.register_handler<&SlowHeartbeatMaster::service_ready>(
+        &handler, coro_rpc::func_id<&P2PMasterRpcService::service_ready>());
+    main_server.register_handler<&SlowHeartbeatMaster::heartbeat_service_ready>(
         &handler,
-        coro_rpc::func_id<&P2PMasterRpcService::HeartbeatServiceReady>());
-    main_server.register_handler<&SlowHeartbeatMaster::ExistKey>(
-        &handler, coro_rpc::func_id<&P2PMasterRpcService::ExistKey>());
+        coro_rpc::func_id<&P2PMasterRpcService::heartbeat_service_ready>());
+    main_server.register_handler<&SlowHeartbeatMaster::exist_key>(
+        &handler, coro_rpc::func_id<&P2PMasterRpcService::exist_key>());
     auto& heartbeat_endpoint = GetParam() ? heartbeat_server : main_server;
-    heartbeat_endpoint.register_handler<&SlowHeartbeatMaster::Heartbeat>(
-        &handler, coro_rpc::func_id<&P2PMasterRpcService::Heartbeat>());
+    heartbeat_endpoint.register_handler<&SlowHeartbeatMaster::heartbeat>(
+        &handler, coro_rpc::func_id<&P2PMasterRpcService::heartbeat>());
     if (GetParam()) {
-        heartbeat_server.register_handler<&SlowHeartbeatMaster::ServiceReady>(
-            &handler, coro_rpc::func_id<&P2PMasterRpcService::ServiceReady>());
+        heartbeat_server.register_handler<&SlowHeartbeatMaster::service_ready>(
+            &handler, coro_rpc::func_id<&P2PMasterRpcService::service_ready>());
         ASSERT_FALSE(heartbeat_server.async_start().hasResult());
         handler.heartbeat_port = heartbeat_server.port();
     }
@@ -197,30 +197,30 @@ TEST_P(HeartbeatTimeoutTest, TimeoutIsPerClientAndDoesNotAffectBusinessRpc) {
 
     P2PMasterClient short_timeout(GenerateUuid());
     P2PMasterClient long_timeout(GenerateUuid());
-    ASSERT_EQ(short_timeout.SetHeartbeatRpcTimeoutMs(0),
+    ASSERT_EQ(short_timeout.set_heartbeat_rpc_timeout_ms(0),
               ErrorCode::INVALID_PARAMS);
-    ASSERT_EQ(short_timeout.SetHeartbeatRpcTimeoutMs(-1),
+    ASSERT_EQ(short_timeout.set_heartbeat_rpc_timeout_ms(-1),
               ErrorCode::INVALID_PARAMS);
-    ASSERT_EQ(short_timeout.SetHeartbeatRpcTimeoutMs(100), ErrorCode::OK);
-    ASSERT_EQ(long_timeout.SetHeartbeatRpcTimeoutMs(5000), ErrorCode::OK);
+    ASSERT_EQ(short_timeout.set_heartbeat_rpc_timeout_ms(100), ErrorCode::OK);
+    ASSERT_EQ(long_timeout.set_heartbeat_rpc_timeout_ms(5000), ErrorCode::OK);
     for (auto* client : {&short_timeout, &long_timeout}) {
-        client->SetHeartbeatRpcPort(handler.heartbeat_port);
+        client->set_heartbeat_rpc_port(handler.heartbeat_port);
         ASSERT_EQ(
-            client->Connect("127.0.0.1:" + std::to_string(main_server.port())),
+            client->connect("127.0.0.1:" + std::to_string(main_server.port())),
             ErrorCode::OK);
     }
-    EXPECT_EQ(short_timeout.SetHeartbeatRpcTimeoutMs(200),
+    EXPECT_EQ(short_timeout.set_heartbeat_rpc_timeout_ms(200),
               ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-    EXPECT_EQ(short_timeout.SetHeartbeatRpcTimeoutMs(100), ErrorCode::OK);
+    EXPECT_EQ(short_timeout.set_heartbeat_rpc_timeout_ms(100), ErrorCode::OK);
     auto short_result =
-        short_timeout.Heartbeat(MakeHeartbeatRequest(GenerateUuid()));
+        short_timeout.heartbeat(MakeHeartbeatRequest(GenerateUuid()));
     ASSERT_FALSE(short_result.has_value());
     EXPECT_EQ(short_result.error(), ErrorCode::RPC_FAIL);
-    EXPECT_TRUE(long_timeout.Heartbeat(MakeHeartbeatRequest(GenerateUuid()))
+    EXPECT_TRUE(long_timeout.heartbeat(MakeHeartbeatRequest(GenerateUuid()))
                     .has_value());
     // The 500ms business RPC must not inherit this client's 100ms heartbeat
     // timeout.
-    auto business_result = short_timeout.ExistKey("missing");
+    auto business_result = short_timeout.exist_key("missing");
     ASSERT_TRUE(business_result.has_value());
     EXPECT_FALSE(*business_result);
 }
@@ -235,10 +235,10 @@ class HeartbeatDedicatedPortTest : public ::testing::Test {
    protected:
     void SetUp() override {
         master_ = std::make_unique<HeartbeatTestMaster>();
-        ASSERT_TRUE(master_->Start(/*dedicated=*/true))
+        ASSERT_TRUE(master_->start(/*dedicated=*/true))
             << "Failed to start InProcMaster with dedicated heartbeat port";
     }
-    void TearDown() override { master_->Stop(); }
+    void TearDown() override { master_->stop(); }
 
     std::unique_ptr<HeartbeatTestMaster> master_;
 };
@@ -252,10 +252,10 @@ class HeartbeatDedicatedPortTest : public ::testing::Test {
 TEST_F(HeartbeatDedicatedPortTest, HeartbeatRoutedToDedicatedPort) {
     UUID client_id = GenerateUuid();
     auto client = MakeClient(client_id);
-    client->SetHeartbeatRpcPort(PortOf(master_->HeartbeatRpcPort()));
-    ASSERT_EQ(client->Connect(master_->MasterAddress()), ErrorCode::OK);
+    client->set_heartbeat_rpc_port(PortOf(master_->heartbeat_rpc_port()));
+    ASSERT_EQ(client->connect(master_->master_address()), ErrorCode::OK);
 
-    auto hb = client->Heartbeat(MakeHeartbeatRequest(client_id));
+    auto hb = client->heartbeat(MakeHeartbeatRequest(client_id));
     EXPECT_TRUE(hb.has_value())
         << "Heartbeat should succeed via the dedicated heartbeat port";
 }
@@ -269,7 +269,7 @@ TEST_F(HeartbeatDedicatedPortTest,
        LegacyClientAgainstDedicatedMasterFailsConnect) {
     UUID client_id = GenerateUuid();
     auto client = MakeClient(client_id);  // heartbeat_rpc_port_ == 0
-    EXPECT_EQ(client->Connect(master_->MasterAddress()),
+    EXPECT_EQ(client->connect(master_->master_address()),
               ErrorCode::HEARTBEAT_ROUTING_MISMATCH)
         << "A legacy client must fail fast against a dedicated-port master "
         << "instead of routing heartbeats to a main server that no longer "
@@ -283,12 +283,12 @@ TEST_F(HeartbeatDedicatedPortTest,
 TEST_F(HeartbeatDedicatedPortTest, DedicatedPortValueMismatchFailsConnect) {
     int wrong_port = GetFreeTcpPort();
     ASSERT_GT(wrong_port, 0);
-    ASSERT_NE(wrong_port, master_->HeartbeatRpcPort());
+    ASSERT_NE(wrong_port, master_->heartbeat_rpc_port());
     UUID client_id = GenerateUuid();
     auto client = MakeClient(client_id);
-    client->SetHeartbeatRpcPort(PortOf(wrong_port));
+    client->set_heartbeat_rpc_port(PortOf(wrong_port));
 
-    EXPECT_EQ(client->Connect(master_->MasterAddress()),
+    EXPECT_EQ(client->connect(master_->master_address()),
               ErrorCode::HEARTBEAT_RPC_UNREACHABLE)
         << "A client pointed at the wrong dedicated port must fail fast at the "
         << "reachability probe rather than silently failing heartbeats";
@@ -300,16 +300,16 @@ TEST_F(HeartbeatDedicatedPortTest, DedicatedPortValueMismatchFailsConnect) {
 TEST_F(HeartbeatDedicatedPortTest, NonHeartbeatRpcStillServedOnMainPort) {
     UUID client_id = GenerateUuid();
     auto client = MakeClient(client_id);
-    client->SetHeartbeatRpcPort(PortOf(master_->HeartbeatRpcPort()));
-    ASSERT_EQ(client->Connect(master_->MasterAddress()), ErrorCode::OK);
+    client->set_heartbeat_rpc_port(PortOf(master_->heartbeat_rpc_port()));
+    ASSERT_EQ(client->connect(master_->master_address()), ErrorCode::OK);
 
-    auto exists = client->ExistKey("nonexistent_key_for_heartbeat_test");
+    auto exists = client->exist_key("nonexistent_key_for_heartbeat_test");
     ASSERT_TRUE(exists.has_value())
         << "ExistKey should reach the main port and succeed";
     EXPECT_FALSE(exists.value());
 
     const std::vector<std::string_view> keys{"missing-a", "missing-b"};
-    auto batch_exists = client->BatchExistKey(keys);
+    auto batch_exists = client->batch_exist_key(keys);
     ASSERT_EQ(batch_exists.size(), keys.size());
     for (const auto& result : batch_exists) {
         ASSERT_TRUE(result.has_value());
@@ -324,10 +324,10 @@ class HeartbeatLegacyMasterTest : public ::testing::Test {
    protected:
     void SetUp() override {
         master_ = std::make_unique<HeartbeatTestMaster>();
-        ASSERT_TRUE(master_->Start(/*dedicated=*/false))
+        ASSERT_TRUE(master_->start(/*dedicated=*/false))
             << "Failed to start InProcMaster (legacy, no dedicated port)";
     }
-    void TearDown() override { master_->Stop(); }
+    void TearDown() override { master_->stop(); }
 
     std::unique_ptr<HeartbeatTestMaster> master_;
 };
@@ -338,9 +338,9 @@ class HeartbeatLegacyMasterTest : public ::testing::Test {
 TEST_F(HeartbeatLegacyMasterTest, HeartbeatServedOnMainPortWhenDisabled) {
     UUID client_id = GenerateUuid();
     auto client = MakeClient(client_id);  // heartbeat_rpc_port_ == 0
-    ASSERT_EQ(client->Connect(master_->MasterAddress()), ErrorCode::OK);
+    ASSERT_EQ(client->connect(master_->master_address()), ErrorCode::OK);
 
-    auto hb = client->Heartbeat(MakeHeartbeatRequest(client_id));
+    auto hb = client->heartbeat(MakeHeartbeatRequest(client_id));
     EXPECT_TRUE(hb.has_value())
         << "Heartbeat should succeed on the main port when the dedicated "
         << "server is disabled (legacy fallback)";
@@ -357,9 +357,9 @@ TEST_F(HeartbeatLegacyMasterTest, HeartbeatPortMismatchFailsConnect) {
     ASSERT_GT(phantom_port, 0);
     UUID client_id = GenerateUuid();
     auto client = MakeClient(client_id);
-    client->SetHeartbeatRpcPort(PortOf(phantom_port));
+    client->set_heartbeat_rpc_port(PortOf(phantom_port));
 
-    EXPECT_EQ(client->Connect(master_->MasterAddress()),
+    EXPECT_EQ(client->connect(master_->master_address()),
               ErrorCode::HEARTBEAT_ROUTING_MISMATCH)
         << "Connect must fail fast when the client is dedicated but the master "
         << "runs in legacy heartbeat mode";
@@ -371,7 +371,7 @@ TEST_F(HeartbeatLegacyMasterTest, HeartbeatPortMismatchFailsConnect) {
 class HeartbeatDedicatedPortReconnectTest : public ::testing::Test {
    protected:
     void SetUp() override { master_ = std::make_unique<HeartbeatTestMaster>(); }
-    void TearDown() override { master_->Stop(); }
+    void TearDown() override { master_->stop(); }
 
     std::unique_ptr<HeartbeatTestMaster> master_;
 };
@@ -383,29 +383,29 @@ class HeartbeatDedicatedPortReconnectTest : public ::testing::Test {
 // spurious HEARTBEAT_RPC_UNREACHABLE despite the heartbeat server being up.
 TEST_F(HeartbeatDedicatedPortReconnectTest,
        ReconnectAfterMasterRestartRebuildsStalePools) {
-    ASSERT_TRUE(master_->Start(/*dedicated=*/true));
-    int rpc_port = master_->RpcPort();
-    int hb_port = master_->HeartbeatRpcPort();
-    std::string addr = master_->MasterAddress();
+    ASSERT_TRUE(master_->start(/*dedicated=*/true));
+    int rpc_port = master_->rpc_port();
+    int hb_port = master_->heartbeat_rpc_port();
+    std::string addr = master_->master_address();
 
     UUID client_id = GenerateUuid();
     auto client = MakeClient(client_id);
-    client->SetHeartbeatRpcPort(PortOf(hb_port));
-    ASSERT_EQ(client->Connect(addr), ErrorCode::OK);
+    client->set_heartbeat_rpc_port(PortOf(hb_port));
+    ASSERT_EQ(client->connect(addr), ErrorCode::OK);
 
     // Restart on the same ports -> both pooled connections go stale.
-    master_->Stop();
+    master_->stop();
     // Give the OS a moment to release the listening sockets before rebind.
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
-    ASSERT_TRUE(master_->Start(/*dedicated=*/true, rpc_port, hb_port));
+    ASSERT_TRUE(master_->start(/*dedicated=*/true, rpc_port, hb_port));
 
     // Same address -> is_same_addr=true -> stale-pool retry path.
-    EXPECT_EQ(client->Connect(addr), ErrorCode::OK)
+    EXPECT_EQ(client->connect(addr), ErrorCode::OK)
         << "Reconnect to the same address should rebuild stale pools via the "
         << "is_same_addr retry, not fail with HEARTBEAT_RPC_UNREACHABLE";
 
     // Heartbeats must still land on the restarted dedicated heartbeat server.
-    auto hb = client->Heartbeat(MakeHeartbeatRequest(client_id));
+    auto hb = client->heartbeat(MakeHeartbeatRequest(client_id));
     EXPECT_TRUE(hb.has_value())
         << "Heartbeat should succeed via the dedicated port after reconnect";
 }

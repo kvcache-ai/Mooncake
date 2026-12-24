@@ -39,31 +39,31 @@ class AsyncMetadataNotifier {
     // drop_pending=false (default): sender drains remaining ops before exiting.
     // drop_pending=true: queued ops are discarded immediately without invoking
     // failure_cb.
-    ErrorCode Start();
-    void Stop(bool drop_pending = false);
+    ErrorCode start();
+    void stop(bool drop_pending = false);
 
     // --- Normal priority ---
-    tl::expected<void, ErrorCode> EnqueueAdd(std::string_view key,
-                                             const UUID& segment_id,
-                                             size_t size);
+    tl::expected<void, ErrorCode> enqueue_add(std::string_view key,
+                                              const UUID& segment_id,
+                                              size_t size);
 
-    tl::expected<void, ErrorCode> EnqueueRemove(std::string_view key,
-                                                const UUID& segment_id);
+    tl::expected<void, ErrorCode> enqueue_remove(std::string_view key,
+                                                 const UUID& segment_id);
 
     // --- Recovery priority (lower send priority) ---
-    tl::expected<void, ErrorCode> EnqueueRecoveryAdd(std::string_view key,
-                                                     const UUID& segment_id,
-                                                     size_t size);
+    tl::expected<void, ErrorCode> enqueue_recovery_add(std::string_view key,
+                                                       const UUID& segment_id,
+                                                       size_t size);
 
     /**
      * @brief Wait until all recovery ops have been sent.
      * Only valid after the caller has finished enqueueing all recovery ops.
      * @return true if drained, false if aborted or timed out.
      */
-    bool WaitForRecoveryDrain(const std::function<bool()>& abort_fn,
-                              std::chrono::milliseconds timeout);
+    bool wait_for_recovery_drain(const std::function<bool()>& abort_fn,
+                                 std::chrono::milliseconds timeout);
 
-    bool IsPaused() const {
+    bool is_paused() const {
         return consecutive_rpc_failures_.load(std::memory_order_acquire) < 0;
     }
 
@@ -119,21 +119,21 @@ class AsyncMetadataNotifier {
         SenderShard(SenderShard&&) = delete;
         SenderShard& operator=(SenderShard&&) = delete;
 
-        bool IsFull() const { return free_stack.empty(); }
-        bool IsFullForRecovery() const {
+        bool is_full() const { return free_stack.empty(); }
+        bool is_full_for_recovery() const {
             return free_stack.size() <= normal_reserved;
         }
-        bool IsEmpty() const {
+        bool is_empty() const {
             return normal_count == 0 && recovery_count == 0;
         }
 
-        size_t AllocSlot() {
+        size_t alloc_slot() {
             size_t idx = free_stack.back();
             free_stack.pop_back();
             return idx;
         }
 
-        void FreeSlot(size_t idx) {
+        void free_slot(size_t idx) {
             slots[idx].prev = INVALID_IDX;
             slots[idx].next = INVALID_IDX;
             slots[idx].is_recovery = false;
@@ -141,7 +141,7 @@ class AsyncMetadataNotifier {
         }
 
         // Link to the tail of the appropriate list based on is_recovery flag.
-        void LinkTail(size_t idx, bool is_recovery) {
+        void link_tail(size_t idx, bool is_recovery) {
             auto& head = is_recovery ? recovery_head : normal_head;
             auto& tail = is_recovery ? recovery_tail : normal_tail;
             auto& count = is_recovery ? recovery_count : normal_count;
@@ -159,7 +159,7 @@ class AsyncMetadataNotifier {
         }
 
         // Unlink from whichever list the slot belongs to.
-        void Unlink(size_t idx) {
+        void unlink(size_t idx) {
             auto& slot = slots[idx];
             auto& head = slot.is_recovery ? recovery_head : normal_head;
             auto& tail = slot.is_recovery ? recovery_tail : normal_tail;
@@ -242,7 +242,7 @@ class AsyncMetadataNotifier {
     const size_t max_batch_size_;
     std::atomic<bool> running_{false};
 
-    // Used to wake sender threads from retry sleep during Stop().
+    // Used to wake sender threads from retry sleep during stop().
     std::mutex stop_mutex_;
     std::condition_variable stop_cv_;
 
@@ -250,7 +250,7 @@ class AsyncMetadataNotifier {
     std::vector<std::vector<PendingOp>> batch_buffers_;
     SyncFailureCallback failure_cb_;
 
-    // Set to true by Stop(drop_pending=true) before waking senders.
+    // Set to true by stop(drop_pending=true) before waking senders.
     // Tells collect_batch_ to return 0 immediately so senders exit after their
     // current in-flight send_batch_ without processing any further queued ops.
     std::atomic<bool> drop_on_stop_{false};

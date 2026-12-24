@@ -131,7 +131,7 @@ MovementLease::~MovementLease() {
     }
 }
 
-void MovementLease::Settle(bool moved) {
+void MovementLease::settle(bool moved) {
     // Silent on a second call: a moved-from or already-settled lease is a
     // legal thing to hold, and the executor should not have to track which
     // of its exit paths already ran.
@@ -195,7 +195,7 @@ uint64_t MovementTracker::next_stamp_() {
     return sequence_.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
-tl::expected<MovementLease, MovementRejection> MovementTracker::TryAcquire(
+tl::expected<MovementLease, MovementRejection> MovementTracker::try_acquire(
     std::string_view key, const MovementDedupKey& dedup,
     MovementDirection direction) {
     // The order of the checks below is the order the reasons matter to an
@@ -235,11 +235,11 @@ tl::expected<MovementLease, MovementRejection> MovementTracker::TryAcquire(
             << key;
     }
 
-    const Clock::time_point now = clock_->Now();
+    const Clock::time_point now = clock_->now();
     auto& shard = shard_for_(key);
     std::lock_guard<std::mutex> lock(shard.mu);
 
-    // Read again under the lock. Stop() passes through every shard lock, so
+    // Read again under the lock. stop() passes through every shard lock, so
     // this second read is what makes "no lease is minted once Stop returns"
     // true for a thread that was preempted between the first read and here.
     if (stopped_.load(std::memory_order_acquire)) {
@@ -301,9 +301,9 @@ tl::expected<MovementLease, MovementRejection> MovementTracker::TryAcquire(
     return MovementLease(this, dedup, direction, std::string(key), lease_id);
 }
 
-void MovementTracker::OnCommitted(std::string_view key, const UUID& tiler_id,
-                                  RegistrationId registration_id) {
-    const Clock::time_point now = clock_->Now();
+void MovementTracker::on_committed(std::string_view key, const UUID& tiler_id,
+                                   RegistrationId registration_id) {
+    const Clock::time_point now = clock_->now();
     auto& shard = shard_for_(key);
     std::lock_guard<std::mutex> lock(shard.mu);
     auto [it, inserted] = shard.records.try_emplace(std::string(key));
@@ -324,8 +324,8 @@ void MovementTracker::OnCommitted(std::string_view key, const UUID& tiler_id,
     trim_locked_(shard);
 }
 
-void MovementTracker::OnDeleted(std::string_view key,
-                                RegistrationId registration_id) {
+void MovementTracker::on_deleted(std::string_view key,
+                                 RegistrationId registration_id) {
     auto& shard = shard_for_(key);
     std::lock_guard<std::mutex> lock(shard.mu);
     auto it = shard.records.find(key);
@@ -344,7 +344,7 @@ void MovementTracker::OnDeleted(std::string_view key,
     // the record.
 }
 
-void MovementTracker::Stop() {
+void MovementTracker::stop() {
     // Only the admission side closes. Outstanding leases must still settle,
     // or a shutdown racing the executor's last commands would leave dedup
     // slots wedged for whatever lifetime this process has left.
@@ -359,7 +359,7 @@ void MovementTracker::Stop() {
     }
 }
 
-MovementTrackerStats MovementTracker::Stats() const {
+MovementTrackerStats MovementTracker::stats() const {
     MovementTrackerStats stats;
     for (const auto& shard : shards_) {
         // One shard at a time: statistics never lock the whole tracker.
@@ -385,7 +385,7 @@ void MovementTracker::release_(const MovementDedupKey& dedup,
                                MovementDirection direction,
                                std::string_view key, uint64_t lease_id,
                                bool moved) {
-    const Clock::time_point now = clock_->Now();
+    const Clock::time_point now = clock_->now();
     auto& shard = shard_for_(key);
     std::lock_guard<std::mutex> lock(shard.mu);
 

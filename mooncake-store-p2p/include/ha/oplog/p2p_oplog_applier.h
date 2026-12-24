@@ -39,48 +39,52 @@ class P2POpLogApplier {
      * @brief Set or replace the OpLogStore used for requesting missing entries
      * @param oplog_store OpLogStore pointer (caller owns the pointer)
      */
-    void SetOpLogStore(OpLogStore* oplog_store) { oplog_store_ = oplog_store; }
+    void set_op_log_store(OpLogStore* oplog_store) {
+        oplog_store_ = oplog_store;
+    }
 
     /**
      * @brief Apply a single OpLog entry (with ordering checks)
      * @param entry OpLog entry to apply
      * @return true on success, false on failure or ordering violation
      */
-    bool ApplyOpLogEntry(const OpLogEntry& entry);
+    bool apply_op_log_entry(const OpLogEntry& entry);
 
     /**
      * @brief Apply multiple OpLog entries
      * @param entries OpLog entries to apply
      * @return Number of successfully applied entries
      */
-    size_t ApplyOpLogEntries(const std::vector<OpLogEntry>& entries);
+    size_t apply_op_log_entries(const std::vector<OpLogEntry>& entries);
 
     /**
      * @brief Get the expected global sequence ID
      * @return Expected global sequence ID
      */
-    uint64_t GetExpectedSequenceId() const;
+    uint64_t get_expected_sequence_id() const;
 
-    bool IsHealthy() const { return healthy_.load(); }
-    uint64_t GetFailedSequenceId() const { return failed_sequence_id_.load(); }
-    int GetFailedOpType() const { return failed_op_type_.load(); }
-    std::string GetFailureReason() const;
+    bool is_healthy() const { return healthy_.load(); }
+    uint64_t get_failed_sequence_id() const {
+        return failed_sequence_id_.load();
+    }
+    int get_failed_op_type() const { return failed_op_type_.load(); }
+    std::string get_failure_reason() const;
 
     /**
      * @brief Recover from a given sequence ID
      * @param last_applied_sequence_id Last applied sequence ID
      */
-    void Recover(uint64_t last_applied_sequence_id);
+    void recover(uint64_t last_applied_sequence_id);
 
     /**
      * @brief Process pending entries (entries with non-continuous sequence IDs)
      * @return Number of entries processed
      */
-    size_t ProcessPendingEntries();
+    size_t process_pending_entries();
 
     // Mark sequence IDs that the store scanned but did not contain. Confirmed
     // holes can be skipped without waiting for the generic gap timeout.
-    void ConfirmMissingSequenceIds(
+    void confirm_missing_sequence_ids(
         const std::vector<uint64_t>& missing_sequence_ids);
 
     // Promotion helper:
@@ -96,7 +100,7 @@ class P2POpLogApplier {
         size_t fetched{0};
         size_t applied_deletes{0};
     };
-    GapResolveResult TryResolveGapsOnceForPromotion(size_t max_ids = 1024);
+    GapResolveResult try_resolve_gaps_once_for_promotion(size_t max_ids = 1024);
 
    private:
     bool apply_op_log_entry_internal_(const OpLogEntry& entry);

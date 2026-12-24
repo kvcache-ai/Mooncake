@@ -44,9 +44,11 @@ class MetadataRecoveryWorker {
     MetadataRecoveryWorker(const MetadataRecoveryWorker&) = delete;
     MetadataRecoveryWorker& operator=(const MetadataRecoveryWorker&) = delete;
 
-    ErrorCode Start();
-    void Stop();
-    Status GetStatus() const { return status_.load(std::memory_order_acquire); }
+    ErrorCode start();
+    void stop();
+    Status get_status() const {
+        return status_.load(std::memory_order_acquire);
+    }
 
    private:
     using AbortToken = std::shared_ptr<std::atomic<bool>>;

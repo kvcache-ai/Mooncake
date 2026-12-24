@@ -60,7 +60,7 @@ void ShutdownSocket(int fd, const char* resource) {
 
 int ListenBacklog(const Environ& env) {
     constexpr int DEFAULT_LISTEN_BACKLOG = 128;
-    if (auto value = env.Get("MOONCAKE_UDS_LISTEN_BACKLOG")) {
+    if (auto value = env.get("MOONCAKE_UDS_LISTEN_BACKLOG")) {
         auto parsed = TryParseEnvironmentValue<int>(*value);
         if (parsed && *parsed > 0) return *parsed;
         LOG(WARNING) << "Invalid MOONCAKE_UDS_LISTEN_BACKLOG, using "
@@ -72,26 +72,26 @@ int ListenBacklog(const Environ& env) {
 Connection::Connection(Connection&& other) noexcept
     : fd_(std::exchange(other.fd_, -1)) {}
 
-Connection::~Connection() { Close(); }
+Connection::~Connection() { close(); }
 
-void Connection::Close() { CloseIpcFd(fd_, "connection"); }
+void Connection::close() { CloseIpcFd(fd_, "connection"); }
 
 Connection Connect(const std::string& name) {
     sockaddr_un addr;
     socklen_t len;
     Connection connection(OpenSocket(name, addr, len));
-    if (connection.Fd() < 0) return connection;
+    if (connection.fd() < 0) return connection;
 
     // Bound connect when the listen queue is full. The registration and its
     // integer acknowledgement have no separate send or receive deadline.
     const timeval connect_timeout{5, 0};
-    if (setsockopt(connection.Fd(), SOL_SOCKET, SO_SNDTIMEO, &connect_timeout,
+    if (setsockopt(connection.fd(), SOL_SOCKET, SO_SNDTIMEO, &connect_timeout,
                    sizeof(connect_timeout)) != 0) {
         LOG(ERROR) << "Failed to set IPC connect timeout: " << strerror(errno);
         return Connection(-1);
     }
     LOG(INFO) << "Connecting to IPC socket: " << name;
-    if (connect(connection.Fd(), reinterpret_cast<sockaddr*>(&addr), len) < 0) {
+    if (connect(connection.fd(), reinterpret_cast<sockaddr*>(&addr), len) < 0) {
         const int error = errno;
         if (error == EAGAIN || error == EINPROGRESS) {
             LOG(ERROR) << "Timed out connecting to RealClient IPC socket "
@@ -104,7 +104,7 @@ Connection Connect(const std::string& name) {
     }
 
     const timeval send_timeout{};
-    if (setsockopt(connection.Fd(), SOL_SOCKET, SO_SNDTIMEO, &send_timeout,
+    if (setsockopt(connection.fd(), SOL_SOCKET, SO_SNDTIMEO, &send_timeout,
                    sizeof(send_timeout)) != 0) {
         LOG(ERROR) << "Failed to clear IPC connect timeout: "
                    << strerror(errno);
@@ -113,7 +113,7 @@ Connection Connect(const std::string& name) {
     return connection;
 }
 
-bool Connection::SendRegistration(int fd, ShmRegisterRequest& request) {
+bool Connection::send_registration(int fd, ShmRegisterRequest& request) {
     iovec iov{&request, sizeof(request)};
     alignas(cmsghdr) char control[CMSG_SPACE(sizeof(fd))]{};
     msghdr msg{};
@@ -144,7 +144,7 @@ bool Connection::SendRegistration(int fd, ShmRegisterRequest& request) {
     return true;
 }
 
-bool Connection::ReceiveStatus(int& status) {
+bool Connection::receive_status(int& status) {
     auto* bytes = reinterpret_cast<char*>(&status);
     size_t received = 0;
     while (received < sizeof(status)) {
@@ -166,7 +166,7 @@ bool Connection::ReceiveStatus(int& status) {
     return true;
 }
 
-int Connection::ReceiveRegistration(ShmRegisterRequest& request) const {
+int Connection::receive_registration(ShmRegisterRequest& request) const {
     iovec iov{&request, sizeof(request)};
     // Accept enough control space to detect a second fd even when the
     // one-fd control message has padding.
@@ -236,7 +236,7 @@ int Connection::ReceiveRegistration(ShmRegisterRequest& request) const {
     return received_fd;
 }
 
-void Connection::SendStatus(int status) const {
+void Connection::send_status(int status) const {
     const auto* bytes = reinterpret_cast<const char*>(&status);
     size_t sent = 0;
     while (sent < sizeof(status)) {
@@ -256,9 +256,9 @@ void Connection::SendStatus(int status) const {
     }
 }
 
-Acceptor::~Acceptor() { Stop(); }
+Acceptor::~Acceptor() { stop(); }
 
-bool Acceptor::Start(const std::string& name, int backlog, Handler handler) {
+bool Acceptor::start(const std::string& name, int backlog, Handler handler) {
     if (listener_ >= 0 || backlog <= 0 || !handler) {
         LOG(ERROR) << "Invalid IPC listener start: listener=" << listener_
                    << ", backlog=" << backlog
@@ -300,7 +300,7 @@ Connection Acceptor::accept_() {
     const int fd = accept(listener_, nullptr, nullptr);
     if (fd < 0) {
         const int error = errno;
-        if (error != EINTR && Running()) {
+        if (error != EINTR && running()) {
             LOG(ERROR) << "IPC accept failed: " << strerror(error);
         }
         return Connection(-1);
@@ -316,12 +316,12 @@ Connection Acceptor::accept_() {
     return connection;
 }
 
-bool Acceptor::Running() const {
+bool Acceptor::running() const {
     std::lock_guard lock(mutex_);
     return running_;
 }
 
-bool Acceptor::Stop() {
+bool Acceptor::stop() {
     if (listener_ < 0) return true;
     {
         std::lock_guard lock(mutex_);
@@ -347,14 +347,14 @@ bool Acceptor::Stop() {
 }
 
 void Acceptor::run_(Handler handler) {
-    while (Running()) {
+    while (running()) {
         auto connection = accept_();
-        if (connection.Fd() < 0) continue;
+        if (connection.fd() < 0) continue;
 
         {
             std::lock_guard lock(mutex_);
             if (!running_) break;
-            active_fd_ = connection.Fd();
+            active_fd_ = connection.fd();
         }
         try {
             handler(connection);

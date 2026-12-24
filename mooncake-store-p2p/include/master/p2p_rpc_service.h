@@ -55,68 +55,70 @@ class P2PMasterRpcService final {
     P2PMasterRpcService(const P2PMasterRpcService&) = delete;
     P2PMasterRpcService& operator=(const P2PMasterRpcService&) = delete;
 
-    [[nodiscard]] tl::expected<void, std::string> Init();
-    uint16_t GetHttpPort() const { return http_server_.port(); }
+    [[nodiscard]] tl::expected<void, std::string> init();
+    uint16_t get_http_port() const { return http_server_.port(); }
     // The embedding supervisor supplies this callback so that accepting a
     // stepdown request can stop the active RPC server, drain the OpLog, and
     // pause reelection until the accepted monotonic deadline.
-    void SetStepdownCallback(StepdownCallback callback);
-    P2PMasterService& GetMasterService() { return master_service_; }
-    const P2PMasterService& GetMasterService() const { return master_service_; }
+    void set_stepdown_callback(StepdownCallback callback);
+    P2PMasterService& get_master_service() { return master_service_; }
+    const P2PMasterService& get_master_service() const {
+        return master_service_;
+    }
 
-    tl::expected<bool, ErrorCode> ExistKey(std::string_view key);
+    tl::expected<bool, ErrorCode> exist_key(std::string_view key);
 
-    std::vector<tl::expected<bool, ErrorCode>> BatchExistKey(
+    std::vector<tl::expected<bool, ErrorCode>> batch_exist_key(
         const std::vector<std::string_view>& keys);
 
     tl::expected<
         std::unordered_map<UUID, std::vector<std::string>, boost::hash<UUID>>,
         ErrorCode>
-    BatchQueryIp(const std::vector<UUID>& client_ids);
+    batch_query_ip(const std::vector<UUID>& client_ids);
 
-    tl::expected<std::vector<P2PClientInfo>, ErrorCode> GetKeyClients(
+    tl::expected<std::vector<P2PClientInfo>, ErrorCode> get_key_clients(
         std::string_view key);
-    tl::expected<std::vector<P2PClientInfo>, ErrorCode> ListClients();
+    tl::expected<std::vector<P2PClientInfo>, ErrorCode> list_clients();
 
     tl::expected<
         std::unordered_map<std::string, std::vector<P2PRouteDescriptor>>,
         ErrorCode>
-    GetReadRouteByRegex(std::string_view regex);
+    get_read_route_by_regex(std::string_view regex);
 
-    tl::expected<std::vector<P2PRouteDescriptor>, ErrorCode> GetReadRoute(
+    tl::expected<std::vector<P2PRouteDescriptor>, ErrorCode> get_read_route(
         const P2PGetReadRouteRequest& req);
-    P2PBatchGetReadRouteResponse BatchGetReadRoute(
+    P2PBatchGetReadRouteResponse batch_get_read_route(
         const P2PBatchGetReadRouteRequest& req);
 
-    tl::expected<void, ErrorCode> UnmountSegment(
+    tl::expected<void, ErrorCode> unmount_segment(
         const P2PUnmountSegmentRequest& req);
-    tl::expected<void, ErrorCode> MountSegment(
+    tl::expected<void, ErrorCode> mount_segment(
         const P2PMountSegmentRequest& req);
 
-    tl::expected<P2PHeartbeatResponse, ErrorCode> Heartbeat(
+    tl::expected<P2PHeartbeatResponse, ErrorCode> heartbeat(
         const P2PHeartbeatRequest& req);
-    tl::expected<P2PClientStatus, ErrorCode> QueryClientStatus(
+    tl::expected<P2PClientStatus, ErrorCode> query_client_status(
         const UUID& client_id);
-    tl::expected<ViewVersionId, ErrorCode> RegisterClient(
+    tl::expected<ViewVersionId, ErrorCode> register_client(
         const P2PRegisterClientRequest& req);
-    tl::expected<ViewVersionId, ErrorCode> UnregisterClient(
+    tl::expected<ViewVersionId, ErrorCode> unregister_client(
         const UUID& client_id);
 
-    tl::expected<std::string, ErrorCode> ServiceReady();
-    tl::expected<uint32_t, ErrorCode> HeartbeatServiceReady();
+    tl::expected<std::string, ErrorCode> service_ready();
+    tl::expected<uint32_t, ErrorCode> heartbeat_service_ready();
 
-    tl::expected<std::vector<P2PWriteCandidate>, ErrorCode> GetWriteRoute(
+    tl::expected<std::vector<P2PWriteCandidate>, ErrorCode> get_write_route(
         const P2PGetWriteRouteRequest& req);
-    P2PBatchGetWriteRouteResponse BatchGetWriteRoute(
+    P2PBatchGetWriteRouteResponse batch_get_write_route(
         const P2PBatchGetWriteRouteRequest& req);
 
-    tl::expected<void, ErrorCode> PublishRoute(
+    tl::expected<void, ErrorCode> publish_route(
         const P2PPublishRouteRequest& req);
-    tl::expected<void, ErrorCode> WithdrawRoute(
+    tl::expected<void, ErrorCode> withdraw_route(
         const P2PWithdrawRouteRequest& req);
-    std::vector<tl::expected<void, ErrorCode>> BatchWithdrawRoute(
+    std::vector<tl::expected<void, ErrorCode>> batch_withdraw_route(
         const P2PBatchWithdrawRouteRequest& req);
-    P2PBatchSyncRoutesResponse BatchSyncRoutes(
+    P2PBatchSyncRoutesResponse batch_sync_routes(
         const P2PBatchSyncRoutesRequest& req);
 
    private:

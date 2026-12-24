@@ -77,10 +77,10 @@ class ScopedTestProcess {
     ScopedTestProcess() = default;
     ScopedTestProcess(const ScopedTestProcess&) = delete;
     ScopedTestProcess& operator=(const ScopedTestProcess&) = delete;
-    ~ScopedTestProcess() { Stop(); }
+    ~ScopedTestProcess() { stop(); }
 
-    std::optional<TestChildReady> Start(const char* mode) {
-        if (!Stop()) return std::nullopt;
+    std::optional<TestChildReady> start(const char* mode) {
+        if (!stop()) return std::nullopt;
 
         int channels[2];
         if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, channels) ==
@@ -115,11 +115,11 @@ class ScopedTestProcess {
 
         channel_ = channels[0];
         auto ready = wait_for_ready_();
-        if (!ready) Stop();
+        if (!ready) stop();
         return ready;
     }
 
-    bool Stop() {
+    bool stop() {
         if (channel_ >= 0) {
             close(channel_);
             channel_ = -1;

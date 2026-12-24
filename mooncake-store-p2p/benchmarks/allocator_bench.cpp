@@ -17,13 +17,13 @@ class OffsetAllocatorBenchHelper {
         : pool_size_(pool_size),
           allocated_size_(0),
           allocator_(
-              OffsetAllocator::Create(base_address, pool_size, max_allocs)),
+              OffsetAllocator::create(base_address, pool_size, max_allocs)),
           rd_(),
           gen_(rd_()) {}
 
-    void Allocate(uint32_t size) {
+    void allocate(uint32_t size) {
         while (true) {
-            auto handle = allocator_->Allocate(size);
+            auto handle = allocator_->allocate(size);
             if (handle.has_value()) {
                 allocated_.push_back(std::move(*handle));
                 allocated_sizes_.push_back(size);
@@ -44,7 +44,7 @@ class OffsetAllocatorBenchHelper {
         }
     }
 
-    double GetAllocatedRatio() const {
+    double get_allocated_ratio() const {
         return static_cast<double>(allocated_size_) / pool_size_;
     }
 
@@ -89,7 +89,7 @@ void UniformSizeAllocationBenchmark() {
         BenchHelper bench_helper(0x1000, pool_size, max_allocs);
         int warmup_num = pool_size / alloc_size;
         for (int i = 0; i < warmup_num; i++) {
-            bench_helper.Allocate(alloc_size);
+            bench_helper.allocate(alloc_size);
         }
 
         // START
@@ -98,8 +98,8 @@ void UniformSizeAllocationBenchmark() {
         double total_util_ratio = 0.0;
         int benchmark_num = 1000000;
         for (int i = 0; i < benchmark_num; i++) {
-            bench_helper.Allocate(alloc_size);
-            double util_ratio = bench_helper.GetAllocatedRatio();
+            bench_helper.allocate(alloc_size);
+            double util_ratio = bench_helper.get_allocated_ratio();
             if (util_ratio < min_util_ratio) {
                 min_util_ratio = util_ratio;
             }
@@ -136,7 +136,7 @@ void RandomSizeAllocationBenchmark() {
     BenchHelper bench_helper(0x1000, pool_size, max_allocs);
     for (size_t warmup_size = 0; warmup_size < pool_size;) {
         size_t alloc_size = dist(gen);
-        bench_helper.Allocate(alloc_size);
+        bench_helper.allocate(alloc_size);
         warmup_size += alloc_size;
     }
 
@@ -148,8 +148,8 @@ void RandomSizeAllocationBenchmark() {
     auto start_time = std::chrono::high_resolution_clock::now();
     for (int i = 0; i < benchmark_num; i++) {
         size_t alloc_size = dist(gen);
-        bench_helper.Allocate(alloc_size);
-        util_ratios.push_back(bench_helper.GetAllocatedRatio());
+        bench_helper.allocate(alloc_size);
+        util_ratios.push_back(bench_helper.get_allocated_ratio());
     }
     auto end_time = std::chrono::high_resolution_clock::now();
 

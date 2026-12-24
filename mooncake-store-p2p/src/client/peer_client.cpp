@@ -8,7 +8,7 @@
 
 namespace mooncake {
 
-tl::expected<void, ErrorCode> PeerClient::Connect(const std::string& endpoint) {
+tl::expected<void, ErrorCode> PeerClient::connect(const std::string& endpoint) {
     endpoint_ = endpoint;
 
     coro_io::client_pool<coro_rpc::coro_rpc_client>::pool_config pool_conf{};
@@ -27,14 +27,14 @@ tl::expected<void, ErrorCode> PeerClient::Connect(const std::string& endpoint) {
 }
 
 async_simple::coro::Lazy<tl::expected<void, ErrorCode>>
-PeerClient::AsyncReadRemoteData(const RemoteReadRequest& request) {
+PeerClient::async_read_remote_data(const RemoteReadRequest& request) {
     if (!client_pool_) {
         co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
     }
 
     auto ret = co_await client_pool_->send_request(
         [&](coro_io::client_reuse_hint, coro_rpc::coro_rpc_client& client) {
-            return client.send_request<&ClientRpcService::ReadRemoteData>(
+            return client.send_request<&ClientRpcService::read_remote_data>(
                 request);
         });
     if (!ret.has_value()) {
@@ -53,14 +53,14 @@ PeerClient::AsyncReadRemoteData(const RemoteReadRequest& request) {
 }
 
 async_simple::coro::Lazy<tl::expected<UUID, ErrorCode>>
-PeerClient::AsyncWriteRemoteData(const RemoteWriteRequest& request) {
+PeerClient::async_write_remote_data(const RemoteWriteRequest& request) {
     if (!client_pool_) {
         co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
     }
 
     auto ret = co_await client_pool_->send_request(
         [&](coro_io::client_reuse_hint, coro_rpc::coro_rpc_client& client) {
-            return client.send_request<&ClientRpcService::WriteRemoteData>(
+            return client.send_request<&ClientRpcService::write_remote_data>(
                 request);
         });
     if (!ret.has_value()) {
@@ -79,14 +79,14 @@ PeerClient::AsyncWriteRemoteData(const RemoteWriteRequest& request) {
 }
 
 async_simple::coro::Lazy<tl::expected<PreWriteResponse, ErrorCode>>
-PeerClient::AsyncPreWrite(const PreWriteRequest& request) {
+PeerClient::async_pre_write(const PreWriteRequest& request) {
     if (!client_pool_) {
         co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
     }
 
     auto ret = co_await client_pool_->send_request(
         [&](coro_io::client_reuse_hint, coro_rpc::coro_rpc_client& client) {
-            return client.send_request<&ClientRpcService::PreWrite>(request);
+            return client.send_request<&ClientRpcService::pre_write>(request);
         });
     if (!ret.has_value()) {
         LOG(ERROR) << "AsyncPreWrite: client not available";
@@ -103,14 +103,15 @@ PeerClient::AsyncPreWrite(const PreWriteRequest& request) {
 }
 
 async_simple::coro::Lazy<tl::expected<void, ErrorCode>>
-PeerClient::AsyncWriteCommit(const WriteCommitRequest& request) {
+PeerClient::async_write_commit(const WriteCommitRequest& request) {
     if (!client_pool_) {
         co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
     }
 
     auto ret = co_await client_pool_->send_request(
         [&](coro_io::client_reuse_hint, coro_rpc::coro_rpc_client& client) {
-            return client.send_request<&ClientRpcService::WriteCommit>(request);
+            return client.send_request<&ClientRpcService::write_commit>(
+                request);
         });
     if (!ret.has_value()) {
         LOG(ERROR) << "AsyncWriteCommit: client not available";
@@ -128,14 +129,15 @@ PeerClient::AsyncWriteCommit(const WriteCommitRequest& request) {
 }
 
 async_simple::coro::Lazy<tl::expected<void, ErrorCode>>
-PeerClient::AsyncWriteRevoke(const WriteRevokeRequest& request) {
+PeerClient::async_write_revoke(const WriteRevokeRequest& request) {
     if (!client_pool_) {
         co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
     }
 
     auto ret = co_await client_pool_->send_request(
         [&](coro_io::client_reuse_hint, coro_rpc::coro_rpc_client& client) {
-            return client.send_request<&ClientRpcService::WriteRevoke>(request);
+            return client.send_request<&ClientRpcService::write_revoke>(
+                request);
         });
     if (!ret.has_value()) {
         LOG(ERROR) << "AsyncWriteRevoke: client not available";
@@ -153,14 +155,14 @@ PeerClient::AsyncWriteRevoke(const WriteRevokeRequest& request) {
 }
 
 async_simple::coro::Lazy<tl::expected<PinKeyResponse, ErrorCode>>
-PeerClient::AsyncPinKey(const PinKeyRequest& request) {
+PeerClient::async_pin_key(const PinKeyRequest& request) {
     if (!client_pool_) {
         co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
     }
 
     auto ret = co_await client_pool_->send_request(
         [&](coro_io::client_reuse_hint, coro_rpc::coro_rpc_client& client) {
-            return client.send_request<&ClientRpcService::PinKey>(request);
+            return client.send_request<&ClientRpcService::pin_key>(request);
         });
     if (!ret.has_value()) {
         LOG(ERROR) << "AsyncPinKey: client not available";
@@ -177,14 +179,14 @@ PeerClient::AsyncPinKey(const PinKeyRequest& request) {
 }
 
 async_simple::coro::Lazy<tl::expected<void, ErrorCode>>
-PeerClient::AsyncUnPinKey(const UnPinKeyRequest& request) {
+PeerClient::async_un_pin_key(const UnPinKeyRequest& request) {
     if (!client_pool_) {
         co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
     }
 
     auto ret = co_await client_pool_->send_request(
         [&](coro_io::client_reuse_hint, coro_rpc::coro_rpc_client& client) {
-            return client.send_request<&ClientRpcService::UnPinKey>(request);
+            return client.send_request<&ClientRpcService::un_pin_key>(request);
         });
     if (!ret.has_value()) {
         LOG(ERROR) << "AsyncUnPinKey: client not available";
@@ -201,14 +203,14 @@ PeerClient::AsyncUnPinKey(const UnPinKeyRequest& request) {
 }
 
 async_simple::coro::Lazy<tl::expected<void, ErrorCode>>
-PeerClient::AsyncRemoveRemoteData(const RemoteRemoveRequest& request) {
+PeerClient::async_remove_remote_data(const RemoteRemoveRequest& request) {
     if (!client_pool_) {
         LOG(ERROR) << "AsyncRemoveRemoteData: client pool is not initialized";
         co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
     }
     auto ret = co_await client_pool_->send_request(
         [&](coro_io::client_reuse_hint, coro_rpc::coro_rpc_client& client) {
-            return client.send_request<&ClientRpcService::RemoveRemoteData>(
+            return client.send_request<&ClientRpcService::remove_remote_data>(
                 request);
         });
     if (!ret.has_value()) {
@@ -225,7 +227,8 @@ PeerClient::AsyncRemoveRemoteData(const RemoteRemoveRequest& request) {
 }
 
 async_simple::coro::Lazy<tl::expected<long, ErrorCode>>
-PeerClient::AsyncRemoveAllRemoteData(const RemoteRemoveAllRequest& request) {
+PeerClient::async_remove_all_remote_data(
+    const RemoteRemoveAllRequest& request) {
     if (!client_pool_) {
         LOG(ERROR)
             << "AsyncRemoveAllRemoteData: client pool is not initialized";
@@ -233,8 +236,9 @@ PeerClient::AsyncRemoveAllRemoteData(const RemoteRemoveAllRequest& request) {
     }
     auto ret = co_await client_pool_->send_request(
         [&](coro_io::client_reuse_hint, coro_rpc::coro_rpc_client& client) {
-            return client.send_request<&ClientRpcService::RemoveAllRemoteData>(
-                request);
+            return client
+                .send_request<&ClientRpcService::remove_all_remote_data>(
+                    request);
         });
     if (!ret.has_value()) {
         LOG(ERROR) << "AsyncRemoveAllRemoteData: client not available";
@@ -250,7 +254,7 @@ PeerClient::AsyncRemoveAllRemoteData(const RemoteRemoveAllRequest& request) {
 }
 
 async_simple::coro::Lazy<tl::expected<long, ErrorCode>>
-PeerClient::AsyncRemoveByRegexRemoteData(
+PeerClient::async_remove_by_regex_remote_data(
     const RemoteRemoveByRegexRequest& request) {
     if (!client_pool_) {
         LOG(ERROR) << "AsyncRemoveByRegexRemoteData: no client pool";
@@ -259,7 +263,7 @@ PeerClient::AsyncRemoveByRegexRemoteData(
     auto ret = co_await client_pool_->send_request(
         [&](coro_io::client_reuse_hint, coro_rpc::coro_rpc_client& client) {
             return client
-                .send_request<&ClientRpcService::RemoveByRegexRemoteData>(
+                .send_request<&ClientRpcService::remove_by_regex_remote_data>(
                     request);
         });
     if (!ret.has_value()) {
@@ -275,44 +279,44 @@ PeerClient::AsyncRemoveByRegexRemoteData(
     co_return result->result();
 }
 
-tl::expected<void, ErrorCode> PeerClient::ReadRemoteData(
+tl::expected<void, ErrorCode> PeerClient::read_remote_data(
     const RemoteReadRequest& request) {
-    return async_simple::coro::syncAwait(AsyncReadRemoteData(request));
+    return async_simple::coro::syncAwait(async_read_remote_data(request));
 }
 
-tl::expected<UUID, ErrorCode> PeerClient::WriteRemoteData(
+tl::expected<UUID, ErrorCode> PeerClient::write_remote_data(
     const RemoteWriteRequest& request) {
-    return async_simple::coro::syncAwait(AsyncWriteRemoteData(request));
+    return async_simple::coro::syncAwait(async_write_remote_data(request));
 }
 
-tl::expected<void, ErrorCode> PeerClient::RemoveRemoteData(
+tl::expected<void, ErrorCode> PeerClient::remove_remote_data(
     const RemoteRemoveRequest& request) {
-    return async_simple::coro::syncAwait(AsyncRemoveRemoteData(request));
+    return async_simple::coro::syncAwait(async_remove_remote_data(request));
 }
 
-tl::expected<PreWriteResponse, ErrorCode> PeerClient::PreWrite(
+tl::expected<PreWriteResponse, ErrorCode> PeerClient::pre_write(
     const PreWriteRequest& request) {
-    return async_simple::coro::syncAwait(AsyncPreWrite(request));
+    return async_simple::coro::syncAwait(async_pre_write(request));
 }
 
-tl::expected<void, ErrorCode> PeerClient::WriteCommit(
+tl::expected<void, ErrorCode> PeerClient::write_commit(
     const WriteCommitRequest& request) {
-    return async_simple::coro::syncAwait(AsyncWriteCommit(request));
+    return async_simple::coro::syncAwait(async_write_commit(request));
 }
 
-tl::expected<void, ErrorCode> PeerClient::WriteRevoke(
+tl::expected<void, ErrorCode> PeerClient::write_revoke(
     const WriteRevokeRequest& request) {
-    return async_simple::coro::syncAwait(AsyncWriteRevoke(request));
+    return async_simple::coro::syncAwait(async_write_revoke(request));
 }
 
-tl::expected<PinKeyResponse, ErrorCode> PeerClient::PinKey(
+tl::expected<PinKeyResponse, ErrorCode> PeerClient::pin_key(
     const PinKeyRequest& request) {
-    return async_simple::coro::syncAwait(AsyncPinKey(request));
+    return async_simple::coro::syncAwait(async_pin_key(request));
 }
 
-tl::expected<void, ErrorCode> PeerClient::UnPinKey(
+tl::expected<void, ErrorCode> PeerClient::un_pin_key(
     const UnPinKeyRequest& request) {
-    return async_simple::coro::syncAwait(AsyncUnPinKey(request));
+    return async_simple::coro::syncAwait(async_un_pin_key(request));
 }
 
 }  // namespace mooncake

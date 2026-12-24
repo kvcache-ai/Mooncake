@@ -39,9 +39,9 @@ AsyncMetadataNotifier::AsyncMetadataNotifier(P2PMasterClient& master_client,
     }
 }
 
-AsyncMetadataNotifier::~AsyncMetadataNotifier() { Stop(); }
+AsyncMetadataNotifier::~AsyncMetadataNotifier() { stop(); }
 
-ErrorCode AsyncMetadataNotifier::Start() {
+ErrorCode AsyncMetadataNotifier::start() {
     bool expected = false;
     if (!running_.compare_exchange_strong(expected, true)) {
         VLOG(1) << "AsyncMetadataNotifier already running, skip starting";
@@ -60,7 +60,7 @@ ErrorCode AsyncMetadataNotifier::Start() {
         if (error != ErrorCode::OK) {
             LOG(ERROR) << "AsyncMetadataNotifier startup failed, shard=" << i
                        << ", error=" << error << "; stopping started senders";
-            Stop(/*drop_pending=*/true);
+            stop(/*drop_pending=*/true);
             return error;
         }
     }
@@ -95,7 +95,7 @@ void AsyncMetadataNotifier::sender_thread_main_(size_t shard_idx) {
     }
 }
 
-void AsyncMetadataNotifier::Stop(bool drop_pending) {
+void AsyncMetadataNotifier::stop(bool drop_pending) {
     bool expected = true;
     if (!running_.compare_exchange_strong(expected, false)) {
         return;  // not running
@@ -120,7 +120,7 @@ void AsyncMetadataNotifier::Stop(bool drop_pending) {
         }
     }
 
-    // Clear all queues so next Start() begins clean.
+    // Clear all queues so next start() begins clean.
     for (auto& shard : shards_) {
         reset_shard_(*shard);
     }
@@ -132,7 +132,7 @@ void AsyncMetadataNotifier::Stop(bool drop_pending) {
 
 void AsyncMetadataNotifier::reset_shard_(SenderShard& shard) {
     std::lock_guard<std::mutex> lock(shard.mutex);
-    if (!shard.IsEmpty()) {
+    if (!shard.is_empty()) {
         LOG(WARNING) << "AsyncMetadataNotifier: discarding "
                      << shard.normal_count << " normal + "
                      << shard.recovery_count << " recovery pending ops";
@@ -154,7 +154,7 @@ void AsyncMetadataNotifier::reset_shard_(SenderShard& shard) {
 // Enqueue
 // ============================================================================
 
-tl::expected<void, ErrorCode> AsyncMetadataNotifier::EnqueueAdd(
+tl::expected<void, ErrorCode> AsyncMetadataNotifier::enqueue_add(
     std::string_view key, const UUID& segment_id, size_t size) {
     PendingOp op;
     op.type = PendingOp::ADD;
@@ -164,7 +164,7 @@ tl::expected<void, ErrorCode> AsyncMetadataNotifier::EnqueueAdd(
     return do_enqueue_(std::move(op), /*is_recovery=*/false);
 }
 
-tl::expected<void, ErrorCode> AsyncMetadataNotifier::EnqueueRemove(
+tl::expected<void, ErrorCode> AsyncMetadataNotifier::enqueue_remove(
     std::string_view key, const UUID& segment_id) {
     PendingOp op;
     op.type = PendingOp::REMOVE;
@@ -173,7 +173,7 @@ tl::expected<void, ErrorCode> AsyncMetadataNotifier::EnqueueRemove(
     return do_enqueue_(std::move(op), /*is_recovery=*/false);
 }
 
-tl::expected<void, ErrorCode> AsyncMetadataNotifier::EnqueueRecoveryAdd(
+tl::expected<void, ErrorCode> AsyncMetadataNotifier::enqueue_recovery_add(
     std::string_view key, const UUID& segment_id, size_t size) {
     PendingOp op;
     op.type = PendingOp::ADD;
@@ -199,14 +199,15 @@ tl::expected<void, ErrorCode> AsyncMetadataNotifier::do_enqueue_(
     std::unique_lock<std::mutex> lock(shard.mutex);
 
     // 1. Handle full pool
-    if (is_recovery ? shard.IsFullForRecovery() : shard.IsFull()) {
+    if (is_recovery ? shard.is_full_for_recovery() : shard.is_full()) {
         if (is_recovery) {
             // Recovery: non-blocking, caller retries with sleep
             return tl::unexpected(ErrorCode::ASYNC_ENQUEUE_FAILED);
         }
         // Normal: block until space available
         bool ok = shard.producer_cv.wait_for(lock, ENQUEUE_TIMEOUT, [&] {
-            return !shard.IsFull() || !running_.load(std::memory_order_relaxed);
+            return !shard.is_full() ||
+                   !running_.load(std::memory_order_relaxed);
         });
         if (!ok || !running_.load(std::memory_order_relaxed)) {
             LOG(WARNING) << "AsyncMetadataNotifier: enqueue timeout/shutdown"
@@ -233,8 +234,8 @@ tl::expected<void, ErrorCode> AsyncMetadataNotifier::do_enqueue_(
         // Cancel the pending REMOVE, don't insert this ADD
         size_t cancel_idx = entry.remove_idx;
         bool was_recovery = shard.slots[cancel_idx].is_recovery;
-        shard.Unlink(cancel_idx);
-        shard.FreeSlot(cancel_idx);
+        shard.unlink(cancel_idx);
+        shard.free_slot(cancel_idx);
         entry.remove_idx = INVALID_IDX;
         shard.coalesce_index.erase(ci);
         lock.unlock();
@@ -246,8 +247,8 @@ tl::expected<void, ErrorCode> AsyncMetadataNotifier::do_enqueue_(
         // Cancel the pending ADD, don't insert this REMOVE
         size_t cancel_idx = entry.add_idx;
         bool was_recovery = shard.slots[cancel_idx].is_recovery;
-        shard.Unlink(cancel_idx);
-        shard.FreeSlot(cancel_idx);
+        shard.unlink(cancel_idx);
+        shard.free_slot(cancel_idx);
         entry.add_idx = INVALID_IDX;
         shard.coalesce_index.erase(ci);
         lock.unlock();
@@ -257,9 +258,9 @@ tl::expected<void, ErrorCode> AsyncMetadataNotifier::do_enqueue_(
     }
 
     // 3. No coalescing: alloc slot, write data, link to tail
-    size_t idx = shard.AllocSlot();
+    size_t idx = shard.alloc_slot();
     shard.slots[idx].op = std::move(op);
-    shard.LinkTail(idx, is_recovery);
+    shard.link_tail(idx, is_recovery);
 
     if (shard.slots[idx].op.type == PendingOp::ADD) {
         entry.add_idx = idx;
@@ -281,10 +282,11 @@ void AsyncMetadataNotifier::sender_loop_(size_t shard_idx) {
     auto& batch = batch_buffers_[shard_idx];
 
     while (true) {
-        if (running_.load(std::memory_order_acquire) && IsPaused()) {
+        if (running_.load(std::memory_order_acquire) && is_paused()) {
             std::unique_lock<std::mutex> lock(shard.mutex);
             shard.sender_cv.wait_for(lock, CIRCUIT_BREAKER_COOLDOWN, [&] {
-                return !running_.load(std::memory_order_relaxed) || !IsPaused();
+                return !running_.load(std::memory_order_relaxed) ||
+                       !is_paused();
             });
         }
 
@@ -314,7 +316,7 @@ std::pair<size_t, size_t> AsyncMetadataNotifier::collect_batch_(
     std::unique_lock<std::mutex> lock(shard.mutex);
 
     shard.sender_cv.wait_for(lock, BATCH_TIMEOUT, [&] {
-        return !shard.IsEmpty() || !running_.load(std::memory_order_relaxed);
+        return !shard.is_empty() || !running_.load(std::memory_order_relaxed);
     });
 
     // drop mode: don't collect any more batches — let the sender exit cleanly
@@ -372,8 +374,8 @@ size_t AsyncMetadataNotifier::collect_from_list_(
         }
 
         batch_out[offset + collected] = std::move(slot.op);
-        shard.Unlink(idx);
-        shard.FreeSlot(idx);
+        shard.unlink(idx);
+        shard.free_slot(idx);
         collected++;
     }
     return collected;
@@ -404,7 +406,7 @@ void AsyncMetadataNotifier::send_batch_(std::vector<PendingOp>& batch,
     }
 
     for (int attempt = 0; attempt < MAX_RETRY_COUNT; ++attempt) {
-        auto result = master_client_.BatchSyncRoutes(req);
+        auto result = master_client_.batch_sync_routes(req);
         if (result.has_value()) {
             record_success_();
             auto& resp = result.value();
@@ -434,7 +436,7 @@ void AsyncMetadataNotifier::send_batch_(std::vector<PendingOp>& batch,
         LOG(WARNING) << "BatchSyncRoutes attempt " << attempt
                      << " failed: " << ToString(result.error());
         if (attempt < MAX_RETRY_COUNT - 1) {
-            // Use CV wait instead of sleep so Stop() can interrupt promptly
+            // Use CV wait instead of sleep so stop() can interrupt promptly
             auto backoff = std::chrono::milliseconds(100 * (1 << attempt));
             std::unique_lock<std::mutex> lk{stop_mutex_};
             if (stop_cv_.wait_for(lk, backoff, [&] {
@@ -483,7 +485,7 @@ void AsyncMetadataNotifier::record_failure_() {
     }
 }
 
-bool AsyncMetadataNotifier::WaitForRecoveryDrain(
+bool AsyncMetadataNotifier::wait_for_recovery_drain(
     const std::function<bool()>& abort_fn, std::chrono::milliseconds timeout) {
     auto deadline = std::chrono::steady_clock::now() + timeout;
 

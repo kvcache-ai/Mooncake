@@ -67,8 +67,8 @@ class DataManagerMetricsTest : public ::testing::Test {
 
     void TearDown() override {
         if (manager_) {
-            manager_->Stop();
-            manager_->Destroy();
+            manager_->stop();
+            manager_->destroy();
             manager_.reset();
         }
         std::filesystem::remove_all(storage_dir_);
@@ -87,16 +87,16 @@ class DataManagerMetricsTest : public ::testing::Test {
 
         manager_ = std::make_unique<DataManager>(
             *config, transfer_engine_, MetadataCallbacks{}, tier_metric_);
-        ASSERT_TRUE(manager_->Init().has_value());
+        ASSERT_TRUE(manager_->init().has_value());
     }
 
     tl::expected<void, ErrorCode> put_(const std::string& key,
                                        const std::string& payload) {
         std::vector<Slice> slices = {
             {const_cast<char*>(payload.data()), payload.size()}};
-        auto handle = manager_->Put(key, slices);
+        auto handle = manager_->put(key, slices);
         if (!handle) return tl::make_unexpected(handle.error());
-        return handle.value()->Wait();
+        return handle.value()->wait();
     }
 
     std::filesystem::path storage_dir_;
@@ -108,14 +108,14 @@ class DataManagerMetricsTest : public ::testing::Test {
 // Dashboards use the tier segment name as the series label.
 TEST_F(DataManagerMetricsTest, EveryConfiguredTierExportsItsMetricSeries) {
     build_();
-    const auto views = manager_->GetTierViews();
+    const auto views = manager_->get_tier_views();
     ASSERT_EQ(views.size(), 2U);
 
     std::string serialized;
-    tier_metric_->Serialize(serialized);
+    tier_metric_->serialize(serialized);
     for (const auto& view : views) {
-        EXPECT_TRUE(tier_metric_->HasTier(view.id))
-            << "tier " << view.GetName() << " has no metric series";
+        EXPECT_TRUE(tier_metric_->has_tier(view.id))
+            << "tier " << view.get_name() << " has no metric series";
         EXPECT_NE(serialized.find(MakeTierSegmentName(view.id)),
                   std::string::npos)
             << "tier label missing from the serialized metrics";
@@ -129,7 +129,7 @@ TEST_F(DataManagerMetricsTest, EveryConfiguredTierExportsItsMetricSeries) {
 // The usage gauge has to track the tier, not a value frozen at registration.
 TEST_F(DataManagerMetricsTest, UsageGaugeFollowsRealUsage) {
     build_();
-    const auto views = manager_->GetTierViews();
+    const auto views = manager_->get_tier_views();
     UUID fast{0, 0};
     for (const auto& view : views) {
         if (view.type == MemoryType::DRAM) fast = view.id;
@@ -137,20 +137,20 @@ TEST_F(DataManagerMetricsTest, UsageGaugeFollowsRealUsage) {
     const std::array<std::string, 1> label = {MakeTierSegmentName(fast)};
 
     std::string before;
-    tier_metric_->Serialize(before);
+    tier_metric_->serialize(before);
     const int64_t used_before = tier_metric_->used_bytes.value(label);
     const int64_t key_count_before = tier_metric_->key_count.value(label);
 
     ASSERT_TRUE(put_("metrics/key", Payload(256 * 1024, 'm')).has_value());
 
     std::string after;
-    tier_metric_->Serialize(after);
+    tier_metric_->serialize(after);
     EXPECT_GT(tier_metric_->used_bytes.value(label), used_before)
         << "the usage gauge did not follow a write";
     EXPECT_EQ(tier_metric_->key_count.value(label), key_count_before + 1)
         << "a committed replica was not counted";
 
-    ASSERT_TRUE(manager_->Delete("metrics/key").has_value());
+    ASSERT_TRUE(manager_->delete_key("metrics/key").has_value());
     EXPECT_EQ(tier_metric_->key_count.value(label), key_count_before)
         << "a removed replica was not uncounted";
 }
@@ -159,16 +159,16 @@ TEST_F(DataManagerMetricsTest, UsageGaugeFollowsRealUsage) {
 // operator must be able to see that it happened.
 TEST_F(DataManagerMetricsTest, StopDrainTimeoutIsCounted) {
     build_(TWO_TIERS, std::chrono::milliseconds(100));
-    EXPECT_EQ(manager_->Metrics().stop_drain_timeout_hit, 0U);
+    EXPECT_EQ(manager_->metrics().stop_drain_timeout_hit, 0U);
 
     const std::string payload = Payload(4096, 'p');
     std::vector<Slice> slices = {
         {const_cast<char*>(payload.data()), payload.size()}};
-    auto handle = manager_->Put("metrics/unwaited", slices);
+    auto handle = manager_->put("metrics/unwaited", slices);
     ASSERT_TRUE(handle.has_value());
 
-    manager_->Stop();
-    EXPECT_EQ(manager_->Metrics().stop_drain_timeout_hit, 1U)
+    manager_->stop();
+    EXPECT_EQ(manager_->metrics().stop_drain_timeout_hit, 1U)
         << "Stop cancelled without recording that it had to";
 }
 
@@ -178,26 +178,26 @@ TEST_F(DataManagerMetricsTest,
        ARectifiedKeyThatComesBackIsCountedAsAFalsePositive) {
     build_();
     bool rectified = false;
-    manager_->SetRectifyCallback(
+    manager_->set_rectify_callback(
         [&](std::string_view, std::optional<UUID>) { rectified = true; });
 
-    EXPECT_EQ(manager_->Metrics().rectify_false_positive_suspected, 0U);
+    EXPECT_EQ(manager_->metrics().rectify_false_positive_suspected, 0U);
 
     // A miss, so rectify asks Master to drop the replica...
-    manager_->RectifyReadRoute("metrics/racy");
+    manager_->rectify_read_route("metrics/racy");
     ASSERT_TRUE(rectified);
-    EXPECT_EQ(manager_->Metrics().rectify_false_positive_suspected, 0U)
+    EXPECT_EQ(manager_->metrics().rectify_false_positive_suspected, 0U)
         << "a plain miss is not yet a false positive";
 
     // ...and then the key turns out to exist locally after all.
     ASSERT_TRUE(put_("metrics/racy", Payload(4096, 'r')).has_value());
-    EXPECT_EQ(manager_->Metrics().rectify_false_positive_suspected, 1U)
+    EXPECT_EQ(manager_->metrics().rectify_false_positive_suspected, 1U)
         << "a rectified key that came straight back was not flagged";
 
     // Only blamed once: a second commit of the same key is a normal write.
-    ASSERT_TRUE(manager_->Delete("metrics/racy").has_value());
+    ASSERT_TRUE(manager_->delete_key("metrics/racy").has_value());
     ASSERT_TRUE(put_("metrics/racy", Payload(4096, 'r')).has_value());
-    EXPECT_EQ(manager_->Metrics().rectify_false_positive_suspected, 1U);
+    EXPECT_EQ(manager_->metrics().rectify_false_positive_suspected, 1U);
 }
 
 // A saturated event queue must not stall the writer; it applies the fact
@@ -240,7 +240,7 @@ TEST_F(DataManagerMetricsTest, InlineAppliedLifecycleEventsAreCounted) {
     // Not an exact number: how many events the single worker drains between
     // commits is a scheduling detail. That the writers never blocked, and that
     // the facts were applied rather than lost, is not.
-    EXPECT_GT(manager_->Metrics().lifecycle_event_inline_applied, 0U)
+    EXPECT_GT(manager_->metrics().lifecycle_event_inline_applied, 0U)
         << "a one-slot queue absorbed " << committed.load()
         << " concurrent commits without ever falling back";
 }
@@ -281,13 +281,13 @@ TEST_F(DataManagerMetricsTest, EventAndPolicyConfigurationIsReachableFromJson) {
     EXPECT_EQ(config->tier_placement.lowest_priority_tier_full_policy,
               "evict_coldest");
     EXPECT_DOUBLE_EQ(
-        config->tilers[0].placement_policy.EffectiveOffloadHighWatermark(),
+        config->tilers[0].placement_policy.effective_offload_high_watermark(),
         0.75);
     EXPECT_DOUBLE_EQ(
-        config->tilers[1].placement_policy.EffectiveOffloadHighWatermark(),
+        config->tilers[1].placement_policy.effective_offload_high_watermark(),
         0.8);
     EXPECT_DOUBLE_EQ(
-        config->tilers[2].placement_policy.EffectiveOffloadHighWatermark(),
+        config->tilers[2].placement_policy.effective_offload_high_watermark(),
         0.7);
     EXPECT_DOUBLE_EQ(config->movement.offload_high_watermark, 0.7);
     EXPECT_DOUBLE_EQ(config->movement.onboard_min_read_heat, 4.0);
@@ -353,10 +353,10 @@ TEST_F(DataManagerMetricsTest, ATruncatedHotKeySnapshotIsNotSilent) {
                         .has_value());
     }
 
-    auto stats = manager_->GetHotKeyStats(/*hot_key_num=*/0);
+    auto stats = manager_->get_hot_key_stats(/*hot_key_num=*/0);
     EXPECT_EQ(stats.hot_keys.size(), 4U)
         << "the configured cap was not applied";
-    EXPECT_GT(manager_->HotKeyTruncationCount(), 0U)
+    EXPECT_GT(manager_->hot_key_truncation_count(), 0U)
         << "the answer was cut short without saying so";
 }
 

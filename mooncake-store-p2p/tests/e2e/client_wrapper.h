@@ -58,22 +58,22 @@ class ClientTestWrapper {
      * @return The client wrapper.
      */
     static std::optional<std::shared_ptr<ClientTestWrapper>>
-    CreateClientWrapper(const std::string& hostname,
-                        const std::string& metadata_connstring,
-                        const std::string& protocol,
-                        const std::string& device_name,
-                        const std::string& master_server_entry,
-                        size_t local_buffer_size = 1024 * 1024 * 128,
-                        const std::string& redis_cluster_id = "",
-                        bool enable_http_server = true,
-                        const std::string& p2p_local_transfer_mode = "memcpy",
-                        uint16_t p2p_client_rpc_port = 0,
-                        const std::string& redis_username = "",
-                        const std::string& redis_password = "");
+    create_client_wrapper(const std::string& hostname,
+                          const std::string& metadata_connstring,
+                          const std::string& protocol,
+                          const std::string& device_name,
+                          const std::string& master_server_entry,
+                          size_t local_buffer_size = 1024 * 1024 * 128,
+                          const std::string& redis_cluster_id = "",
+                          bool enable_http_server = true,
+                          const std::string& p2p_local_transfer_mode = "memcpy",
+                          uint16_t p2p_client_rpc_port = 0,
+                          const std::string& redis_username = "",
+                          const std::string& redis_password = "");
 
-    ErrorCode Get(const std::string& key, std::string& value);
-    ErrorCode Put(const std::string& key, const std::string& value);
-    ErrorCode Delete(const std::string& key);
+    ErrorCode get(const std::string& key, std::string& value);
+    ErrorCode put(const std::string& key, const std::string& value);
+    ErrorCode delete_key(const std::string& key);
 
    private:
     struct SliceGuard {
@@ -89,7 +89,7 @@ class ClientTestWrapper {
                 }
                 while (size != 0) {
                     auto chunk_size = std::min(size, MAX_SLICE_SIZE);
-                    auto ptr = allocator->Allocate(chunk_size);
+                    auto ptr = allocator->allocate(chunk_size);
                     if (!ptr) {
                         throw std::runtime_error(
                             "Failed to allocate memory for slice");
@@ -101,7 +101,7 @@ class ClientTestWrapper {
                 LOG(ERROR)
                     << "Slice allocation failed; releasing partial buffers";
                 for (const auto& slice : slices) {
-                    allocator->Deallocate(slice.ptr, slice.size);
+                    allocator->deallocate(slice.ptr, slice.size);
                 }
                 throw;
             }
@@ -113,7 +113,7 @@ class ClientTestWrapper {
 
         ~SliceGuard() {
             for (auto& slice : slices) {
-                allocator->Deallocate(slice.ptr, slice.size);
+                allocator->deallocate(slice.ptr, slice.size);
             }
         }
     };

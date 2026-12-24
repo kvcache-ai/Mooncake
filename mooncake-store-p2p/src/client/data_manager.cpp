@@ -51,7 +51,7 @@ class ConfigReader {
     }
 
     template <typename T>
-    void Read(const char* field, T& out) {
+    void read(const char* field, T& out) {
         static_assert(std::is_unsigned_v<T>);
         if (!has_(field)) return;
         const auto& value = node_[field];
@@ -63,7 +63,7 @@ class ConfigReader {
         out = static_cast<T>(value.asUInt64());
     }
 
-    void Read(const char* field, bool& out) {
+    void read(const char* field, bool& out) {
         if (!has_(field)) return;
         if (!node_[field].isBool()) {
             fail_(field, "must be a boolean");
@@ -72,7 +72,7 @@ class ConfigReader {
         out = node_[field].asBool();
     }
 
-    void Read(const char* field, double& out) {
+    void read(const char* field, double& out) {
         if (!has_(field)) return;
         if (!node_[field].isNumeric() ||
             !std::isfinite(node_[field].asDouble())) {
@@ -82,7 +82,7 @@ class ConfigReader {
         out = node_[field].asDouble();
     }
 
-    void Read(const char* field, std::chrono::milliseconds& out) {
+    void read(const char* field, std::chrono::milliseconds& out) {
         if (!has_(field)) return;
         const auto& value = node_[field];
         if (!is_unsigned_(value) ||
@@ -95,7 +95,7 @@ class ConfigReader {
         out = std::chrono::milliseconds(value.asUInt64());
     }
 
-    void Read(const char* field, std::string& out) {
+    void read(const char* field, std::string& out) {
         if (!has_(field)) return;
         if (!node_[field].isString()) {
             fail_(field, "must be a string");
@@ -104,7 +104,7 @@ class ConfigReader {
         out = node_[field].asString();
     }
 
-    void NumaNode(std::optional<int>& out) {
+    void numa_node(std::optional<int>& out) {
         if (!has_("numa_node")) return;
         const auto& value = node_["numa_node"];
         if (value.isNull()) {
@@ -118,10 +118,10 @@ class ConfigReader {
         }
     }
 
-    void Bytes(const char* field, size_t& out) {
+    void bytes(const char* field, size_t& out) {
         if (!has_(field)) return;
         if (!node_[field].isString()) {
-            Read(field, out);
+            read(field, out);
             return;
         }
         const std::string text = node_[field].asString();
@@ -158,7 +158,7 @@ class ConfigReader {
         }
     }
 
-    bool Good() const { return valid_; }
+    bool good() const { return valid_; }
 
    private:
     static bool is_unsigned_(const Json::Value& value) {
@@ -181,56 +181,56 @@ class ConfigReader {
 tl::expected<void, ErrorCode> ApplyRuntimeConfig(const Json::Value& tier_config,
                                                  DataManagerOptions& config) {
     ConfigReader root(tier_config, "data_manager");
-    root.Read("register_tiers_with_transfer_engine",
+    root.read("register_tiers_with_transfer_engine",
               config.register_tiers_with_transfer_engine);
-    if (!root.Good()) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    if (!root.good()) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     if (tier_config.isMember("migration")) {
         const auto& node = tier_config["migration"];
         ConfigReader reader(node, "migration");
         auto& c = config.migration;
-        reader.Read("max_batch_items", c.max_batch_items);
-        reader.Bytes("max_batch_bytes", c.max_batch_bytes);
-        reader.Read("max_batch_delay_ms", c.max_batch_delay);
-        reader.Read("max_inflight_per_route", c.max_inflight_per_route);
-        reader.Read("max_inflight_per_device", c.max_inflight_per_device);
-        reader.Read("retry_limit", c.retry_limit);
-        reader.Read("retry_backoff_ms", c.retry_backoff);
-        reader.Read("max_queued_requests", c.max_queued_requests);
-        if (!reader.Good())
+        reader.read("max_batch_items", c.max_batch_items);
+        reader.bytes("max_batch_bytes", c.max_batch_bytes);
+        reader.read("max_batch_delay_ms", c.max_batch_delay);
+        reader.read("max_inflight_per_route", c.max_inflight_per_route);
+        reader.read("max_inflight_per_device", c.max_inflight_per_device);
+        reader.read("retry_limit", c.retry_limit);
+        reader.read("retry_backoff_ms", c.retry_backoff);
+        reader.read("max_queued_requests", c.max_queued_requests);
+        if (!reader.good())
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     if (tier_config.isMember("movement_tracker")) {
         ConfigReader reader(tier_config["movement_tracker"],
                             "movement_tracker");
         auto& c = config.movement_tracker;
-        reader.Read("shard_count", c.shard_count);
-        reader.Read("cooldown_ms", c.cooldown);
-        reader.Read("minimum_residency_ms", c.minimum_residency);
-        reader.Read("max_tracked_keys", c.max_tracked_keys);
-        if (!reader.Good())
+        reader.read("shard_count", c.shard_count);
+        reader.read("cooldown_ms", c.cooldown);
+        reader.read("minimum_residency_ms", c.minimum_residency);
+        reader.read("max_tracked_keys", c.max_tracked_keys);
+        if (!reader.good())
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     if (tier_config.isMember("frequency_tracker")) {
         ConfigReader reader(tier_config["frequency_tracker"],
                             "frequency_tracker");
         auto& c = config.frequency_tracker;
-        reader.Read("shard_count", c.shard_count);
-        reader.Read("max_snapshot_keys", c.max_snapshot_keys);
-        reader.Read("default_hot_key_num", c.default_hot_key_num);
-        reader.Read("half_life_ms", c.half_life);
-        reader.Read("entry_ttl_ms", c.entry_ttl);
-        reader.Read("expiry_threshold", c.expiry_threshold);
-        reader.Read("max_tracked_keys", c.max_tracked_keys);
-        if (!reader.Good())
+        reader.read("shard_count", c.shard_count);
+        reader.read("max_snapshot_keys", c.max_snapshot_keys);
+        reader.read("default_hot_key_num", c.default_hot_key_num);
+        reader.read("half_life_ms", c.half_life);
+        reader.read("entry_ttl_ms", c.entry_ttl);
+        reader.read("expiry_threshold", c.expiry_threshold);
+        reader.read("max_tracked_keys", c.max_tracked_keys);
+        if (!reader.good())
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     if (tier_config.isMember("movement")) {
         ConfigReader reader(tier_config["movement"], "movement");
         auto& c = config.movement;
-        reader.Read("offload_high_watermark", c.offload_high_watermark);
-        reader.Read("onboard_min_read_heat", c.onboard_min_read_heat);
-        reader.Read("movement_deadline_ms", c.movement_deadline);
-        if (!reader.Good())
+        reader.read("offload_high_watermark", c.offload_high_watermark);
+        reader.read("onboard_min_read_heat", c.onboard_min_read_heat);
+        reader.read("movement_deadline_ms", c.movement_deadline);
+        if (!reader.good())
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     return {};
@@ -325,17 +325,17 @@ tl::expected<std::string, ErrorCode> DeriveStorageFilePath(
 template <typename Target>
 bool ReadPhysicalConfig(const Json::Value& node, Target& target) {
     ConfigReader reader(node, "tier physical target");
-    reader.Bytes("capacity", target.capacity_bytes);
-    reader.Read("alignment", target.alignment);
-    reader.Read("allocator_init_capacity", target.allocator_init_capacity);
-    reader.Read("allocator_max_capacity", target.allocator_max_capacity);
+    reader.bytes("capacity", target.capacity_bytes);
+    reader.read("alignment", target.alignment);
+    reader.read("allocator_init_capacity", target.allocator_init_capacity);
+    reader.read("allocator_max_capacity", target.allocator_max_capacity);
     if constexpr (std::is_same_v<Target, DramArenaConfig>) {
-        reader.NumaNode(target.numa_node);
+        reader.numa_node(target.numa_node);
     } else {
-        reader.Read("fsync_on_commit", target.fsync_on_commit);
-        reader.Read("file_path", target.file_path);
+        reader.read("fsync_on_commit", target.fsync_on_commit);
+        reader.read("file_path", target.file_path);
     }
-    if (!reader.Good()) return false;
+    if (!reader.good()) return false;
     if (target.alignment == 0 ||
         (target.alignment & (target.alignment - 1)) != 0) {
         LOG(ERROR) << "Physical target alignment must be a power of two";
@@ -537,11 +537,11 @@ tl::expected<DataManagerOptions, ErrorCode> ParseDataManagerOptions(
     if (tier_config.isMember("events")) {
         const auto& node = tier_config["events"];
         ConfigReader reader(node, "events");
-        reader.Read("shard_count", config.events.shard_count);
-        reader.Read("event_queue_capacity", config.events.event_queue_capacity);
-        reader.Read("lifecycle_reserve", config.events.lifecycle_reserve);
-        reader.Read("movement_worker_count", config.movement_worker_count);
-        if (!reader.Good())
+        reader.read("shard_count", config.events.shard_count);
+        reader.read("event_queue_capacity", config.events.event_queue_capacity);
+        reader.read("lifecycle_reserve", config.events.lifecycle_reserve);
+        reader.read("movement_worker_count", config.movement_worker_count);
+        if (!reader.good())
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     if (tier_config.isMember("tier_placement")) {
@@ -727,7 +727,7 @@ tl::expected<void, ErrorCode> ValidateDataManagerOptions(
             tiler.pool);
         if (!allocator_valid) return allocator_valid;
         const double watermark =
-            tiler.placement_policy.EffectiveOffloadHighWatermark(
+            tiler.placement_policy.effective_offload_high_watermark(
                 config.movement.offload_high_watermark);
         if (watermark <= 0.0 || watermark >= 1.0) {
             LOG(ERROR) << "tier " << tiler.logical.tiler_id
@@ -791,7 +791,7 @@ thread_local bool DataManager::reclaiming_ = false;
 // Construction
 // ---------------------------------------------------------------------------
 
-tl::expected<std::unique_ptr<DataManager>, ErrorCode> DataManager::Create(
+tl::expected<std::unique_ptr<DataManager>, ErrorCode> DataManager::create(
     const DataManagerOptions& config,
     std::shared_ptr<TransferEngine> transfer_engine,
     MetadataCallbacks callbacks, DataManagerMetrics metrics) {
@@ -803,7 +803,7 @@ tl::expected<std::unique_ptr<DataManager>, ErrorCode> DataManager::Create(
     auto manager = std::make_unique<DataManager>(
         config, std::move(transfer_engine), std::move(callbacks),
         metrics.tier_metric, metrics.key_retention);
-    auto initialized = manager->Init();
+    auto initialized = manager->init();
     if (!initialized) {
         LOG(ERROR) << "Failed to initialize DataManager: "
                    << initialized.error();
@@ -834,8 +834,9 @@ DataManager::DataManager(const DataManagerOptions& config,
     frequency_tracker_ =
         std::make_shared<FrequencyTracker>(config_.frequency_tracker, clock_);
 
-    // GetCoroExecutor() must never return null, including after Stop(), so the
-    // pool is created up front and only stopped (never released) on shutdown.
+    // get_coro_executor() must never return null, including after stop(), so
+    // the pool is created up front and only stopped (never released) on
+    // shutdown.
     size_t coro_threads = config_.local_transfer.business_coro_worker_num;
     if (coro_threads == 0) coro_threads = std::thread::hardware_concurrency();
     if (coro_threads == 0) coro_threads = 1;
@@ -867,11 +868,11 @@ DataManager::DataManager(const DataManagerOptions& config,
 }
 
 DataManager::~DataManager() {
-    Stop();
-    Destroy();
+    stop();
+    destroy();
 }
 
-tl::expected<void, ErrorCode> DataManager::Init() {
+tl::expected<void, ErrorCode> DataManager::init() {
     if (initialized_) return {};
     if (config_.tilers.empty()) {
         LOG(ERROR) << "DataManager requires at least one tiler";
@@ -901,7 +902,7 @@ tl::expected<void, ErrorCode> DataManager::Init() {
                 : config_.block_index;
         auto index =
             CreateBlockIndex(index_config, tiler_config.logical.tiler_id,
-                             pool.value()->Capacity());
+                             pool.value()->capacity());
         if (!index) {
             LOG(ERROR) << "Failed to create the block index for tiler "
                        << tiler_config.logical.tiler_id
@@ -911,15 +912,15 @@ tl::expected<void, ErrorCode> DataManager::Init() {
         tilers_.by_priority.push_back(std::make_unique<TilerManager>(
             tiler_config.logical, std::move(index.value()),
             std::move(pool.value()), block_registry_, EventPublisher(),
-            tiler_config.placement_policy.EffectiveOffloadHighWatermark(
+            tiler_config.placement_policy.effective_offload_high_watermark(
                 config_.movement.offload_high_watermark)));
     }
-    tilers_.Rebuild();
+    tilers_.rebuild();
 
     std::vector<UUID> tiler_ids;
-    tiler_ids.reserve(tilers_.Size());
+    tiler_ids.reserve(tilers_.size());
     for (const auto& tiler : tilers_.by_priority) {
-        tiler_ids.push_back(tiler->Id());
+        tiler_ids.push_back(tiler->id());
     }
     allocation_failure_metrics_ =
         std::make_unique<AllocationFailureMetrics>(tiler_ids);
@@ -932,19 +933,19 @@ tl::expected<void, ErrorCode> DataManager::Init() {
     // chain explicitly, which is what a configuration with no explicit
     // topology means.
     std::vector<TierNode> nodes;
-    nodes.reserve(tilers_.Size());
+    nodes.reserve(tilers_.size());
     for (const auto& tiler : tilers_.by_priority) {
         TierNode node;
-        node.tiler_id = tiler->Id();
-        node.priority = tiler->Priority();
-        node.capacity = tiler->Capacity();
-        node.addressable = tiler->IsTeAddressable();
-        node.domain = tiler->Capabilities().direct_cpu_access
+        node.tiler_id = tiler->id();
+        node.priority = tiler->priority();
+        node.capacity = tiler->capacity();
+        node.addressable = tiler->is_te_addressable();
+        node.domain = tiler->capabilities().direct_cpu_access
                           ? CopyDomain::HOST_MEMORY
                           : CopyDomain::FILE_OR_BLOCK;
         nodes.push_back(node);
     }
-    auto graph = TierGraph::FromPriorityChain(std::move(nodes));
+    auto graph = TierGraph::from_priority_chain(std::move(nodes));
     if (!graph) return tl::make_unexpected(graph.error());
     tier_graph_ = std::make_shared<const TierGraph>(std::move(graph.value()));
 
@@ -965,7 +966,7 @@ tl::expected<void, ErrorCode> DataManager::Init() {
         [this](
             const UUID& tiler_id, size_t size, size_t alignment,
             AllocationSource source) -> tl::expected<MutableBlock, ErrorCode> {
-            TilerManager* tiler = tilers_.Find(tiler_id);
+            TilerManager* tiler = tilers_.find(tiler_id);
             if (tiler == nullptr) {
                 return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
             }
@@ -994,14 +995,14 @@ tl::expected<void, ErrorCode> DataManager::Init() {
     // Registered before Start, which is when the consumer set freezes.
     for (EventConsumer* consumer :
          {offload_consumer_.get(), onboard_consumer_.get()}) {
-        auto registered = event_center_->RegisterConsumer(consumer);
+        auto registered = event_center_->register_consumer(consumer);
         if (!registered) return tl::make_unexpected(registered.error());
     }
-    event_center_->Start();
+    event_center_->start();
     // Attached only now: the sink depends on the policy, which needed the full
     // topology above. Nothing has served a request yet.
     for (const auto& tiler : tilers_.by_priority) {
-        tiler->SetEventPublisher(event_center_->Publisher());
+        tiler->set_event_publisher(event_center_->publisher());
     }
 
     evict_engine_ = std::make_unique<EvictEngine>(
@@ -1010,7 +1011,7 @@ tl::expected<void, ErrorCode> DataManager::Init() {
             // Same rule Delete applies: once the last replica is gone the key
             // stops being tracked, or the tracker grows for the process
             // lifetime and reports keys that no longer exist.
-            frequency_tracker_->Remove(key);
+            frequency_tracker_->remove(key);
         });
 
     const size_t workers = std::max<size_t>(1, config_.movement_worker_count);
@@ -1021,27 +1022,27 @@ tl::expected<void, ErrorCode> DataManager::Init() {
 
     if (tier_metric_) {
         for (const auto& tiler : tilers_.by_priority) {
-            const TierView view = tiler->GetView();
-            tier_metric_->RegisterTier(view.id, view.GetName(), view.type,
-                                       view.priority, view.capacity,
-                                       tiler->UsageReader());
+            const TierView view = tiler->get_view();
+            tier_metric_->register_tier(view.id, view.get_name(), view.type,
+                                        view.priority, view.capacity,
+                                        tiler->usage_reader());
         }
     }
 
     for (const auto& tiler : tilers_.by_priority) {
-        tiler->SetReplicaObserver(
-            [this, id = tiler->Id()](
+        tiler->set_replica_observer(
+            [this, id = tiler->id()](
                 const BlockRegistrationHandle& registration, bool added) {
                 observe_replica_(registration, id, added);
             });
     }
     if (tier_metric_) {
-        migration_engine_->SetMovementObserver(
+        migration_engine_->set_movement_observer(
             [metric = tier_metric_](UUID source, UUID destination) {
-                metric->OnMoved(source, destination);
+                metric->on_moved(source, destination);
             });
-        evict_engine_->SetEvictionObserver(
-            [metric = tier_metric_](UUID id) { metric->OnEvicted(id); });
+        evict_engine_->set_eviction_observer(
+            [metric = tier_metric_](UUID id) { metric->on_evicted(id); });
     }
 
     try {
@@ -1052,9 +1053,9 @@ tl::expected<void, ErrorCode> DataManager::Init() {
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
     initialized_ = true;
-    LOG(INFO) << "DataManager initialized with " << tilers_.Size()
+    LOG(INFO) << "DataManager initialized with " << tilers_.size()
               << " logical tilers, registry_shards="
-              << block_registry_.ShardCount()
+              << block_registry_.shard_count()
               << ", index_shards=" << config_.block_index.shard_count;
     return {};
 }
@@ -1065,35 +1066,35 @@ tl::expected<void, ErrorCode> DataManager::Init() {
 
 void DataManager::observe_replica_(const BlockRegistrationHandle& registration,
                                    const UUID& tiler_id, bool added) {
-    const auto change = registration.RecordReplicaChange(added);
+    const auto change = registration.record_replica_change(added);
     if (tier_metric_) {
         if (added)
-            tier_metric_->OnReplicaAdded(tiler_id);
+            tier_metric_->on_replica_added(tiler_id);
         else
-            tier_metric_->OnReplicaRemoved(tiler_id);
+            tier_metric_->on_replica_removed(tiler_id);
     }
     if (added) {
-        movement_tracker_->OnCommitted(registration.Key(), tiler_id,
-                                       registration.Id());
+        movement_tracker_->on_committed(registration.key(), tiler_id,
+                                        registration.id());
     } else if (change.boundary) {
-        movement_tracker_->OnDeleted(registration.Key(), registration.Id());
+        movement_tracker_->on_deleted(registration.key(), registration.id());
     }
     if (change.boundary && key_retention_metric_) {
         if (added)
-            key_retention_metric_->OnKeyCreated(change.birth);
+            key_retention_metric_->on_key_created(change.birth);
         else
-            key_retention_metric_->OnKeyRemoved(change.birth);
+            key_retention_metric_->on_key_removed(change.birth);
     }
 }
 
 void DataManager::maintenance_worker_main_() {
     const SteadyClock timer;
-    auto next_offload = timer.Now();
+    auto next_offload = timer.now();
     std::unique_lock<std::mutex> lock(maintenance_mu_);
     while (!maintenance_stopped_) {
-        if (timer.Now() >= next_offload) {
+        if (timer.now() >= next_offload) {
             maintain_tiers_();
-            next_offload = timer.Now() + OFFLOAD_CHECK_INTERVAL;
+            next_offload = timer.now() + OFFLOAD_CHECK_INTERVAL;
         }
 
         // Stop joins this worker before tearing down the tiers. Do not
@@ -1101,7 +1102,7 @@ void DataManager::maintenance_worker_main_() {
         lock.unlock();
         auto wake = next_offload;
         for (const auto& tiler : tilers_.by_priority) {
-            wake = std::min(wake, tiler->Index()->MaintainIfDue(timer));
+            wake = std::min(wake, tiler->index()->maintain_if_due(timer));
         }
         lock.lock();
         maintenance_cv_.wait_until(lock, wake,
@@ -1113,9 +1114,9 @@ void DataManager::maintain_tiers_() {
     for (const auto& tiler : tilers_.by_priority) {
         BlockEvent event;
         event.type = EventType::COMMIT;
-        event.tiler_id = tiler->Id();
+        event.tiler_id = tiler->id();
         try {
-            offload_consumer_->Consume(event, DeliveryMode::QUEUED);
+            offload_consumer_->consume(event, DeliveryMode::QUEUED);
         } catch (const std::bad_alloc&) {
             LOG(WARNING)
                 << "Offload proposal deferred after allocation failure";
@@ -1127,9 +1128,9 @@ std::unique_ptr<TaskHandle<void>> DataManager::dispatch_local_task_(
     std::unique_ptr<TaskHandle<void>> task) {
     if (!local_io_executor_) return task;
     auto future =
-        local_io_executor_->SubmitSingleTask<tl::expected<void, ErrorCode>>(
-            [task = std::move(task)]() mutable { return task->Wait(); });
-    return FutureHandle<void>::Create(std::shared_ptr<void>{},
+        local_io_executor_->submit_single_task<tl::expected<void, ErrorCode>>(
+            [task = std::move(task)]() mutable { return task->wait(); });
+    return FutureHandle<void>::create(std::shared_ptr<void>{},
                                       std::move(future));
 }
 
@@ -1154,7 +1155,7 @@ std::vector<TilerManager*> DataManager::candidate_tilers_(
             // The only source allowed to target a slow tier: that is what
             // keeps slow-tier capacity an offload destination rather than a
             // write fallback.
-            return tilers_.All();
+            return tilers_.all();
         case AllocationSource::PUT:
         case AllocationSource::PRE_WRITE:
         case AllocationSource::WRITE_REMOTE_DATA:
@@ -1164,13 +1165,13 @@ std::vector<TilerManager*> DataManager::candidate_tilers_(
     }
     // Everything else is a request-path source and may only land on a tiler
     // that can expose an address, i.e. never on a slow tier.
-    return tilers_.TeAddressable();
+    return tilers_.te_addressable();
 }
 
 tl::expected<MutableBlock, ErrorCode> DataManager::allocate_with_policy_(
     TilerManager& tiler, size_t size_bytes, size_t alignment,
     AllocationSource source) {
-    auto allocated = tiler.Allocate(size_bytes, alignment);
+    auto allocated = tiler.allocate(size_bytes, alignment);
     if (allocated) return allocated;
     if (allocated.error() != ErrorCode::NO_AVAILABLE_HANDLE) {
         // Only exhaustion may trigger reclaim: IO, parameter, shutdown and
@@ -1180,12 +1181,13 @@ tl::expected<MutableBlock, ErrorCode> DataManager::allocate_with_policy_(
 
     // Counted whether or not eviction is allowed, so the metric answers "how
     // often did we run out" independently of what the policy did about it.
-    // The matching fact event was already published by TilerManager::Allocate.
-    auto& counters = allocation_failure_metrics_->For(tiler.Id(), source);
+    // The matching fact event was already published by TilerManager::allocate.
+    auto& counters =
+        allocation_failure_metrics_->counters_for(tiler.id(), source);
     counters.failures.fetch_add(1, std::memory_order_relaxed);
 
     const AllocationFailurePolicyConfig policy =
-        allocation_policy_for_(tiler.Id());
+        allocation_policy_for_(tiler.id());
     if (!policy.try_evict || evict_engine_ == nullptr) {
         counters.evict_disabled.fetch_add(1, std::memory_order_relaxed);
         return allocated;
@@ -1215,25 +1217,25 @@ tl::expected<MutableBlock, ErrorCode> DataManager::allocate_with_policy_(
 
     // One absolute deadline for the whole loop, read from the injected clock
     // so a test can drive the timeout without sleeping.
-    const auto deadline = clock_->Now() + policy.evict_timeout;
+    const auto deadline = clock_->now() + policy.evict_timeout;
     tl::expected<MutableBlock, ErrorCode> last = std::move(allocated);
 
     for (uint32_t round = 0; round < policy.max_evict_rounds; ++round) {
-        if (clock_->Now() >= deadline) {
+        if (clock_->now() >= deadline) {
             counters.evict_timed_out.fetch_add(1, std::memory_order_relaxed);
             break;
         }
         counters.evict_attempted.fetch_add(1, std::memory_order_relaxed);
 
         ReclaimRequest request;
-        request.tiler_id = tiler.Id();
+        request.tiler_id = tiler.id();
         request.source = source;
         request.allocation_size = size_bytes;
         request.reclaim_target_bytes = target_bytes;
         request.round = round;
         request.deadline = deadline;
 
-        auto reclaimed = evict_engine_->ReclaimOneRound(request);
+        auto reclaimed = evict_engine_->reclaim_one_round(request);
         if (!reclaimed) {
             // A reclaim problem must not mask the allocation error the caller
             // actually needs to see.
@@ -1245,7 +1247,7 @@ tl::expected<MutableBlock, ErrorCode> DataManager::allocate_with_policy_(
         // round reclaimed nothing, and a round that claims to have hit its
         // target can still leave the allocation failing. The allocator is the
         // only authority here.
-        last = tiler.Allocate(size_bytes, alignment);
+        last = tiler.allocate(size_bytes, alignment);
         if (last) {
             counters.retry_succeeded.fetch_add(1, std::memory_order_relaxed);
             return last;
@@ -1271,9 +1273,9 @@ std::optional<DataManager::ReplicaSite> DataManager::find_replica_(
     if (!registration) return std::nullopt;
 
     if (tier_id.has_value()) {
-        TilerManager* tiler = tilers_.Find(*tier_id);
+        TilerManager* tiler = tilers_.find(*tier_id);
         if (tiler == nullptr) return std::nullopt;
-        auto matched = tiler->Match(registration);
+        auto matched = tiler->match(registration);
         if (!matched) return std::nullopt;
         return ReplicaSite{tiler, std::move(matched.value())};
     }
@@ -1281,7 +1283,7 @@ std::optional<DataManager::ReplicaSite> DataManager::find_replica_(
     // Priority order. The registry's presence markers are only a hint, so the
     // authoritative answer always comes from a TilerManager lookup.
     for (const auto& tiler : tilers_.by_priority) {
-        auto matched = tiler->Match(registration);
+        auto matched = tiler->match(registration);
         if (matched) {
             return ReplicaSite{tiler.get(), std::move(matched.value())};
         }
@@ -1291,7 +1293,7 @@ std::optional<DataManager::ReplicaSite> DataManager::find_replica_(
 
 tl::expected<size_t, ErrorCode> DataManager::lookup_replica_size_(
     std::string_view key) const {
-    auto registration = block_registry_.Match(key);
+    auto registration = block_registry_.match(key);
     if (!registration.has_value()) {
         return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
     }
@@ -1299,7 +1301,7 @@ tl::expected<size_t, ErrorCode> DataManager::lookup_replica_size_(
     if (!site.has_value()) {
         return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
     }
-    return site->block.Size();
+    return site->block.size();
 }
 
 void DataManager::notify_add_replica_(const std::string& key,
@@ -1330,7 +1332,7 @@ tl::expected<void, ErrorCode> DataManager::commit_block_(const std::string& key,
 
     for (uint32_t attempt = 0; attempt < config_.max_registration_retry;
          ++attempt) {
-        auto registration = block_registry_.Register(key);
+        auto registration = block_registry_.register_block(key);
         if (!registration) {
             return tl::make_unexpected(registration.error());
         }
@@ -1338,8 +1340,8 @@ tl::expected<void, ErrorCode> DataManager::commit_block_(const std::string& key,
         BlockId block_id;
 
         {
-            auto guard = handle.LockMutation();
-            if (guard.IsRetired()) {
+            auto guard = handle.lock_mutation();
+            if (guard.is_retired()) {
                 // A concurrent Delete retired this identity between Register
                 // and the guard; take a fresh one and try again.
                 continue;
@@ -1348,12 +1350,13 @@ tl::expected<void, ErrorCode> DataManager::commit_block_(const std::string& key,
             if (find_replica_(handle, std::nullopt).has_value()) {
                 return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
             }
-            auto registered = tiler.RegisterWithHandle(std::move(owned), handle,
-                                                       /*defer_notify=*/true);
+            auto registered =
+                tiler.register_with_handle(std::move(owned), handle,
+                                           /*defer_notify=*/true);
             if (!registered) {
                 return tl::make_unexpected(registered.error());
             }
-            block_id = registered->Id();
+            block_id = registered->id();
         }
         // Everything below runs with the mutation guard released. Publishing
         // under it would push into an event queue -- and, on a full queue, run
@@ -1368,12 +1371,12 @@ tl::expected<void, ErrorCode> DataManager::commit_block_(const std::string& key,
         // its first read. Record the commit separately so it contributes to
         // hot-key reporting without inflating the read heat that triggers
         // promotion from a slower tier.
-        frequency_tracker_->OnCommit(handle.Id(), key);
-        tiler.NotifyRegistered(handle, block_id, size_bytes);
+        frequency_tracker_->on_commit(handle.id(), key);
+        tiler.notify_registered(handle, block_id, size_bytes);
         // A commit of a key rectify recently asked Master to drop means that
         // miss was a false positive.
         note_commit_for_rectify_witness_(key);
-        notify_add_replica_(key, tiler.Id(), size_bytes);
+        notify_add_replica_(key, tiler.id(), size_bytes);
         return {};
     }
 
@@ -1387,12 +1390,12 @@ tl::expected<void, ErrorCode> DataManager::commit_block_(const std::string& key,
 tl::expected<TilerManager*, ErrorCode>
 DataManager::resolve_forward_write_tiler_(std::optional<UUID> tier_id) const {
     if (tier_id.has_value()) {
-        TilerManager* tiler = tilers_.Find(*tier_id);
+        TilerManager* tiler = tilers_.find(*tier_id);
         if (tiler == nullptr) {
             LOG(ERROR) << "Unknown tier id requested for a forward write";
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
-        if (!tiler->IsTeAddressable()) {
+        if (!tiler->is_te_addressable()) {
             // The caller will publish this address to a peer. Redirecting
             // the request to DRAM would give the peer an address on a
             // different tier from the one the caller requested.
@@ -1435,7 +1438,7 @@ void DataManager::movement_worker_main_() {
     // before it is destroyed.
     // RunOnce returns 0 only once the engine has stopped, so this is the
     // whole loop.
-    while (migration_engine_->RunOnce() > 0) {
+    while (migration_engine_->run_once() > 0) {
     }
 }
 
@@ -1443,7 +1446,7 @@ void DataManager::movement_worker_main_() {
 // Local IO
 // ---------------------------------------------------------------------------
 
-tl::expected<std::unique_ptr<TaskHandle<void>>, ErrorCode> DataManager::Put(
+tl::expected<std::unique_ptr<TaskHandle<void>>, ErrorCode> DataManager::put(
     std::string_view key, std::vector<Slice>& slices) {
     if (key.empty() || slices.empty()) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
@@ -1452,22 +1455,22 @@ tl::expected<std::unique_ptr<TaskHandle<void>>, ErrorCode> DataManager::Put(
     if (!total) return tl::make_unexpected(total.error());
     if (*total == 0) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
 
-    auto guard = lifecycle_->Acquire();
+    auto guard = lifecycle_->acquire();
     if (!guard) return tl::make_unexpected(guard.error());
 
     // Claim the key before allocating anything: N concurrent writers of the
     // same key then produce exactly one allocation.
-    const auto deadline = clock_->Now() + leases_->LeaseDuration();
-    auto token = leases_->ReservePendingWrite(key, deadline);
+    const auto deadline = clock_->now() + leases_->lease_duration();
+    auto token = leases_->reserve_pending_write(key, deadline);
     if (!token) return tl::make_unexpected(token.error());
 
     const std::string owned_key(key);
     auto release_claim = [this, owned_key, write_token = *token]() {
-        (void)leases_->TakePendingWrite(owned_key, write_token);
+        (void)leases_->take_pending_write(owned_key, write_token);
     };
 
     // Reject a duplicate before spending an allocation on it.
-    if (auto existing = block_registry_.Match(owned_key);
+    if (auto existing = block_registry_.match(owned_key);
         existing.has_value() &&
         find_replica_(*existing, std::nullopt).has_value()) {
         release_claim();
@@ -1489,23 +1492,23 @@ tl::expected<std::unique_ptr<TaskHandle<void>>, ErrorCode> DataManager::Put(
         return tl::make_unexpected(block.error());
     }
 
-    auto attached = leases_->AttachPendingWriteTransaction(
-        owned_key, *token, target.Id(),
+    auto attached = leases_->attach_pending_write_transaction(
+        owned_key, *token, target.id(),
         std::variant<MutableBlock, CompletedBlock>(std::move(block.value())));
     if (!attached) {
         release_claim();
         return tl::make_unexpected(attached.error());
     }
 
-    // The copy and commit run on the configured executor, or at Wait() when
+    // The copy and commit run on the configured executor, or at wait() when
     // its worker count is zero. Both paths carry ownership and admission.
     auto task = [this, owned_key, write_token = *token, slices, tiler = &target,
                  execution = execution_,
                  lifecycle_guard = std::move(guard.value())]() mutable
         -> tl::expected<void, ErrorCode> {
-        auto running = execution->Acquire();
-        if (!running || !lifecycle_guard.IsUsable()) {
-            // Nothing below may touch the captured `this`. Stop() bounds its
+        auto running = execution->acquire();
+        if (!running || !lifecycle_guard.is_usable()) {
+            // Nothing below may touch the captured `this`. stop() bounds its
             // wait and then cancels, so reaching here means the manager may
             // already be gone -- the guard keeps the gate alive, not the
             // manager. The abandoned write claim needs no cleanup: it carries
@@ -1522,34 +1525,34 @@ tl::expected<std::unique_ptr<TaskHandle<void>>, ErrorCode> DataManager::Put(
             LeaseManager* leases;
             const std::string* key;
             UUID token;
-            ~ClaimGuard() { (void)leases->TakePendingWrite(*key, token); }
+            ~ClaimGuard() { (void)leases->take_pending_write(*key, token); }
         } claim{leases_.get(), &owned_key, write_token};
 
         auto detached =
-            leases_->DetachPendingWriteTransaction(owned_key, write_token);
+            leases_->detach_pending_write_transaction(owned_key, write_token);
         if (!detached) return tl::make_unexpected(detached.error());
         if (!std::holds_alternative<MutableBlock>(detached->transaction)) {
             return tl::make_unexpected(ErrorCode::INVALID_WRITE);
         }
         MutableBlock mutable_block =
             std::move(std::get<MutableBlock>(detached->transaction));
-        const size_t size_bytes = mutable_block.Size();
+        const size_t size_bytes = mutable_block.size();
 
         auto written =
-            local_copy_engine_->WriteFromSlices(slices, mutable_block);
+            local_copy_engine_->write_from_slices(slices, mutable_block);
         if (!written) return tl::make_unexpected(written.error());
 
-        auto completed = std::move(mutable_block).Complete(owned_key);
+        auto completed = std::move(mutable_block).complete(owned_key);
         if (!completed) return tl::make_unexpected(completed.error());
 
         return commit_block_(owned_key, *tiler, std::move(completed.value()),
                              size_bytes);
     };
     return dispatch_local_task_(
-        CallableTaskHandle<void>::Create(std::move(task)));
+        CallableTaskHandle<void>::create(std::move(task)));
 }
 
-tl::expected<ReadTaskHandle, ErrorCode> DataManager::Get(
+tl::expected<ReadTaskHandle, ErrorCode> DataManager::get(
     std::string_view key, const std::vector<Slice>& slices) {
     if (key.empty() || slices.empty()) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
@@ -1557,10 +1560,10 @@ tl::expected<ReadTaskHandle, ErrorCode> DataManager::Get(
     auto total = TotalSliceSize(slices);
     if (!total) return tl::make_unexpected(total.error());
 
-    auto guard = lifecycle_->Acquire();
+    auto guard = lifecycle_->acquire();
     if (!guard) return tl::make_unexpected(guard.error());
 
-    auto registration = block_registry_.Match(key);
+    auto registration = block_registry_.match(key);
     if (!registration.has_value()) {
         return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
     }
@@ -1570,7 +1573,7 @@ tl::expected<ReadTaskHandle, ErrorCode> DataManager::Get(
         return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
     }
 
-    const size_t source_size = site->block.Size();
+    const size_t source_size = site->block.size();
     if (*total < source_size) {
         LOG(ERROR) << "Get destination is too small for key=" << key
                    << ", required=" << source_size << ", provided=" << *total;
@@ -1581,30 +1584,30 @@ tl::expected<ReadTaskHandle, ErrorCode> DataManager::Get(
     // The fact is what the placement policy runs on: without it its LRU only
     // ever sees commit order, so eviction would ignore reads entirely and a
     // hot key on a slow tier could never be onboarded.
-    frequency_tracker_->RecordAccess(registration->Id(), key);
-    site->block.RecordAccess(
+    frequency_tracker_->record_access(registration->id(), key);
+    site->block.record_access(
         access_tick_.fetch_add(1, std::memory_order_relaxed));
-    site->tiler->NotifyAccess(*registration, site->block);
+    site->tiler->notify_access(*registration, site->block);
 
     ReadTaskHandle result;
     result.data_size = static_cast<int64_t>(source_size);
     result.is_local = true;
     // The snapshot travels with the task: a concurrent Delete may detach the
     // entry, but this read still completes against live memory.
-    result.task_handle = dispatch_local_task_(CallableTaskHandle<void>::Create(
+    result.task_handle = dispatch_local_task_(CallableTaskHandle<void>::create(
         [this, execution = execution_, block = std::move(site->block), slices,
          lifecycle_guard = std::move(
              guard.value())]() mutable -> tl::expected<void, ErrorCode> {
-            auto running = execution->Acquire();
-            if (!running || !lifecycle_guard.IsUsable()) {
+            auto running = execution->acquire();
+            if (!running || !lifecycle_guard.is_usable()) {
                 return tl::make_unexpected(ErrorCode::SHUTTING_DOWN);
             }
-            return local_copy_engine_->ReadToSlices(block, slices);
+            return local_copy_engine_->read_to_slices(block, slices);
         }));
     return result;
 }
 
-tl::expected<ReadTaskHandle, ErrorCode> DataManager::Get(
+tl::expected<ReadTaskHandle, ErrorCode> DataManager::get(
     std::string_view key, std::shared_ptr<ClientBufferAllocator> allocator) {
     if (key.empty() || !allocator) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
@@ -1614,15 +1617,15 @@ tl::expected<ReadTaskHandle, ErrorCode> DataManager::Get(
     auto size = lookup_replica_size_(key);
     if (!size) return tl::make_unexpected(size.error());
 
-    auto buffer = allocator->Allocate(*size);
+    auto buffer = allocator->allocate(*size);
     if (!buffer) {
         LOG(ERROR) << "Failed to allocate a read buffer for key=" << key;
         return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
     }
     auto read_buf = std::make_shared<BufferHandle>(std::move(*buffer));
-    const std::vector<Slice> slices = {{read_buf->Ptr(), *size}};
+    const std::vector<Slice> slices = {{read_buf->ptr(), *size}};
 
-    auto result = Get(key, slices);
+    auto result = get(key, slices);
     if (result) {
         result->read_buf = std::move(read_buf);
     }
@@ -1633,13 +1636,13 @@ tl::expected<ReadTaskHandle, ErrorCode> DataManager::Get(
 // Metadata
 // ---------------------------------------------------------------------------
 
-tl::expected<std::pair<UUID, uint64_t>, ErrorCode> DataManager::Query(
+tl::expected<std::pair<UUID, uint64_t>, ErrorCode> DataManager::query(
     std::string_view key) {
     if (key.empty()) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    auto guard = lifecycle_->Acquire();
+    auto guard = lifecycle_->acquire();
     if (!guard) return tl::make_unexpected(guard.error());
 
-    auto registration = block_registry_.Match(key);
+    auto registration = block_registry_.match(key);
     if (!registration.has_value()) {
         return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
     }
@@ -1648,58 +1651,58 @@ tl::expected<std::pair<UUID, uint64_t>, ErrorCode> DataManager::Query(
         return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
     }
     // A successful Query counts as an access; a miss does not.
-    frequency_tracker_->RecordAccess(registration->Id(), key);
-    return std::make_pair(site->tiler->Id(),
-                          static_cast<uint64_t>(site->block.Size()));
+    frequency_tracker_->record_access(registration->id(), key);
+    return std::make_pair(site->tiler->id(),
+                          static_cast<uint64_t>(site->block.size()));
 }
 
-tl::expected<size_t, ErrorCode> DataManager::QueryObjectSize(
+tl::expected<size_t, ErrorCode> DataManager::query_object_size(
     std::string_view key) {
     if (key.empty()) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    auto guard = lifecycle_->Acquire();
+    auto guard = lifecycle_->acquire();
     if (!guard) return tl::make_unexpected(guard.error());
 
     auto size = lookup_replica_size_(key);
     if (size) {
         // Successful size queries also count as accesses.
-        auto registration = block_registry_.Match(key);
+        auto registration = block_registry_.match(key);
         if (registration.has_value()) {
-            frequency_tracker_->RecordAccess(registration->Id(), key);
+            frequency_tracker_->record_access(registration->id(), key);
         }
     }
     return size;
 }
 
-bool DataManager::Exist(std::string_view key,
+bool DataManager::exist(std::string_view key,
                         std::optional<UUID> tier_id) const {
     if (key.empty()) return false;
-    auto registration = block_registry_.Match(key);
+    auto registration = block_registry_.match(key);
     if (!registration.has_value()) return false;
     // Exact, never satisfied from a presence hint, and it must not disturb the
     // access statistics.
     return find_replica_(*registration, tier_id).has_value();
 }
 
-std::vector<UUID> DataManager::GetReplicaTierIds(std::string_view key) const {
+std::vector<UUID> DataManager::get_replica_tier_ids(
+    std::string_view key) const {
     std::vector<UUID> out;
     if (key.empty()) return out;
-    auto registration = block_registry_.Match(key);
+    auto registration = block_registry_.match(key);
     if (!registration.has_value()) return out;
 
     for (const auto& tiler : tilers_.by_priority) {
-        if (tiler->Match(*registration)) out.push_back(tiler->Id());
+        if (tiler->match(*registration)) out.push_back(tiler->id());
     }
     return out;
 }
 
-tl::expected<void, ErrorCode> DataManager::Delete(std::string_view key,
-                                                  std::optional<UUID> tier_id,
-                                                  bool notify_master) {
+tl::expected<void, ErrorCode> DataManager::delete_key(
+    std::string_view key, std::optional<UUID> tier_id, bool notify_master) {
     if (key.empty()) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    auto guard = lifecycle_->Acquire();
+    auto guard = lifecycle_->acquire();
     if (!guard) return tl::make_unexpected(guard.error());
 
-    auto registration = block_registry_.Match(key);
+    auto registration = block_registry_.match(key);
     if (!registration.has_value()) {
         return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
     }
@@ -1713,14 +1716,14 @@ tl::expected<void, ErrorCode> DataManager::Delete(std::string_view key,
     std::vector<UUID> removed;
     std::vector<DeferredNotify> deferred;
     {
-        auto mutation = handle.LockMutation();
-        if (mutation.IsRetired()) {
+        auto mutation = handle.lock_mutation();
+        if (mutation.is_retired()) {
             return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
         }
 
         std::vector<TilerManager*> targets;
         if (tier_id.has_value()) {
-            TilerManager* tiler = tilers_.Find(*tier_id);
+            TilerManager* tiler = tilers_.find(*tier_id);
             if (tiler == nullptr) {
                 // A caller deleting one specific replica needs to distinguish
                 // an unknown tier from a missing key.
@@ -1728,7 +1731,7 @@ tl::expected<void, ErrorCode> DataManager::Delete(std::string_view key,
             }
             targets.push_back(tiler);
         } else {
-            targets = tilers_.All();
+            targets = tilers_.all();
         }
 
         // Decide, under the guard, what this call actually removes and what
@@ -1736,7 +1739,7 @@ tl::expected<void, ErrorCode> DataManager::Delete(std::string_view key,
         std::vector<TilerManager*> holding;
         size_t surviving = 0;
         for (const auto& tiler : tilers_.by_priority) {
-            if (!tiler->Match(handle)) continue;
+            if (!tiler->match(handle)) continue;
             const bool targeted = std::find(targets.begin(), targets.end(),
                                             tiler.get()) != targets.end();
             if (targeted) {
@@ -1760,32 +1763,33 @@ tl::expected<void, ErrorCode> DataManager::Delete(std::string_view key,
         if (surviving == 0) {
             // Last replica goes: retire first, so a new Get misses at once and
             // a new Put for the same key gets a fresh identity.
-            handle.Retire(mutation);
+            handle.retire(mutation);
         }
 
         for (TilerManager* tiler : holding) {
             // One tiler at a time; two index shards are never held together.
             // The notification is deferred: it publishes an event, which must
             // not happen while this key's mutation guard is held.
-            auto matched = tiler->Match(handle);
-            const BlockId block_id = matched ? matched->Id() : BlockId{};
-            const size_t size_bytes = matched ? matched->Size() : 0;
+            auto matched = tiler->match(handle);
+            const BlockId block_id = matched ? matched->id() : BlockId{};
+            const size_t size_bytes = matched ? matched->size() : 0;
             matched = tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
-            if (tiler->Delete(handle, std::nullopt, /*defer_notify=*/true)) {
-                removed.push_back(tiler->Id());
+            if (tiler->delete_key(handle, std::nullopt,
+                                  /*defer_notify=*/true)) {
+                removed.push_back(tiler->id());
                 deferred.push_back({tiler, block_id, size_bytes});
             }
         }
     }
     for (const auto& note : deferred) {
-        note.tiler->NotifyDeleted(handle, note.block_id, note.size_bytes);
+        note.tiler->notify_deleted(handle, note.block_id, note.size_bytes);
     }
 
     if (removed.empty()) {
         return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
     }
-    if (GetReplicaTierIds(key).empty()) {
-        frequency_tracker_->Remove(key);
+    if (get_replica_tier_ids(key).empty()) {
+        frequency_tracker_->remove(key);
     }
     if (notify_master) {
         const std::string owned_key(key);
@@ -1796,11 +1800,11 @@ tl::expected<void, ErrorCode> DataManager::Delete(std::string_view key,
     return {};
 }
 
-tl::expected<long, ErrorCode> DataManager::RemoveByRegex(
+tl::expected<long, ErrorCode> DataManager::remove_by_regex(
     const std::regex& pattern) {
     // Collect distinct keys before mutating the index.
     std::set<ObjectKey> keys;
-    ForEachKeyBatch([&](std::vector<ReplicaLocation>&& batch) {
+    for_each_key_batch([&](std::vector<ReplicaLocation>&& batch) {
         for (auto& replica : batch) {
             if (std::regex_search(replica.key, pattern)) {
                 keys.insert(std::move(replica.key));
@@ -1812,7 +1816,7 @@ tl::expected<long, ErrorCode> DataManager::RemoveByRegex(
     long removed = 0;
     ErrorCode first_error = ErrorCode::OK;
     for (const auto& key : keys) {
-        auto result = Delete(key);
+        auto result = delete_key(key);
         if (result) {
             ++removed;
         } else if (result.error() != ErrorCode::OBJECT_NOT_FOUND) {
@@ -1829,8 +1833,8 @@ tl::expected<long, ErrorCode> DataManager::RemoveByRegex(
     return removed;
 }
 
-tl::expected<long, ErrorCode> DataManager::RemoveAll() {
-    auto guard = lifecycle_->Acquire();
+tl::expected<long, ErrorCode> DataManager::remove_all() {
+    auto guard = lifecycle_->acquire();
     if (!guard) return tl::make_unexpected(guard.error());
 
     // Distinct keys, counted once even when replicated across tilers.
@@ -1842,11 +1846,11 @@ tl::expected<long, ErrorCode> DataManager::RemoveAll() {
     for (const auto& tiler : tilers_.by_priority) {
         // Drain works shard by shard and releases the detached entries here,
         // outside every lock.
-        auto detached = tiler->DrainAll();
+        auto detached = tiler->drain_all();
         for (const auto& entry : detached) {
             keys.insert(entry->block.key);
-            removed.emplace_back(entry->block.key, tiler->Id());
-            registrations.emplace(entry->block.registration.Id(),
+            removed.emplace_back(entry->block.key, tiler->id());
+            registrations.emplace(entry->block.registration.id(),
                                   entry->block.registration);
         }
         detached.clear();
@@ -1860,40 +1864,40 @@ tl::expected<long, ErrorCode> DataManager::RemoveAll() {
     // registration gives the replacement a fresh identity.
     std::vector<BlockRegistrationHandle> retired;
     for (const auto& [id, handle] : registrations) {
-        auto mutation = handle.LockMutation();
-        if (mutation.IsRetired()) continue;
+        auto mutation = handle.lock_mutation();
+        if (mutation.is_retired()) continue;
         // Re-checked under the guard: a Put racing the drain may already have
         // committed a fresh replica under this identity, and retiring it would
         // make that brand-new object invisible.
         if (find_replica_(handle, std::nullopt).has_value()) continue;
-        handle.Retire(mutation);
+        handle.retire(mutation);
         retired.push_back(handle);
     }
     // Presence markers are touched only after every mutation guard and index
     // shard lock has been released.
     for (const auto& handle : retired) {
         for (const auto& tiler : tilers_.by_priority) {
-            handle.MarkAbsent(tiler->Id());
+            handle.mark_absent(tiler->id());
         }
     }
 
     for (const auto& [key, tier] : removed) {
-        frequency_tracker_->Remove(key);
+        frequency_tracker_->remove(key);
         notify_remove_replica_(key, tier);
     }
     return static_cast<long>(keys.size());
 }
 
-std::vector<TierView> DataManager::GetTierViews() const {
+std::vector<TierView> DataManager::get_tier_views() const {
     std::vector<TierView> views;
-    views.reserve(tilers_.Size());
+    views.reserve(tilers_.size());
     for (const auto& tiler : tilers_.by_priority) {
-        views.push_back(tiler->GetView());
+        views.push_back(tiler->get_view());
     }
     return views;
 }
 
-void DataManager::ForEachKeyBatch(
+void DataManager::for_each_key_batch(
     const std::function<bool(std::vector<ReplicaLocation>&&)>& callback) const {
     if (!callback) return;
 
@@ -1902,12 +1906,12 @@ void DataManager::ForEachKeyBatch(
     // granularity would change both.
     std::vector<ReplicaLocation> batch;
     for (const auto& tiler : tilers_.by_priority) {
-        const size_t shard_count = tiler->ShardCount();
+        const size_t shard_count = tiler->shard_count();
         for (size_t shard = 0; shard < shard_count; ++shard) {
             // One shard snapshot at a time: the whole index is never locked.
-            auto entries = tiler->SnapshotShard(shard);
+            auto entries = tiler->snapshot_shard(shard);
             for (const auto& entry : entries) {
-                batch.push_back(ReplicaLocation{entry->block.key, tiler->Id(),
+                batch.push_back(ReplicaLocation{entry->block.key, tiler->id(),
                                                 entry->block.size_bytes});
                 if (batch.size() >= FOR_EACH_KEY_BATCH_SIZE) {
                     if (!callback(std::move(batch))) return;
@@ -1921,21 +1925,21 @@ void DataManager::ForEachKeyBatch(
     }
 }
 
-AccessStats DataManager::GetHotKeyStats(
+AccessStats DataManager::get_hot_key_stats(
     std::optional<size_t> hot_key_num) const {
-    return frequency_tracker_->Snapshot(hot_key_num);
+    return frequency_tracker_->snapshot(hot_key_num);
 }
 
 // ---------------------------------------------------------------------------
 // Forward protocol: PreWrite / WriteCommit / WriteRevoke
 // ---------------------------------------------------------------------------
 
-tl::expected<PreWriteResponse, ErrorCode> DataManager::PreWrite(
+tl::expected<PreWriteResponse, ErrorCode> DataManager::pre_write(
     std::string_view key, size_t size_bytes, std::optional<UUID> tier_id) {
     if (key.empty() || size_bytes == 0) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    auto guard = lifecycle_->Acquire();
+    auto guard = lifecycle_->acquire();
     if (!guard) return tl::make_unexpected(guard.error());
 
     // Resolve the target before claiming: a request naming an unusable tier is
@@ -1945,16 +1949,16 @@ tl::expected<PreWriteResponse, ErrorCode> DataManager::PreWrite(
 
     // Claim first, allocate second: concurrent writers of one key cost exactly
     // one allocation between them.
-    const auto deadline = clock_->Now() + leases_->LeaseDuration();
-    auto token = leases_->ReservePendingWrite(key, deadline);
+    const auto deadline = clock_->now() + leases_->lease_duration();
+    auto token = leases_->reserve_pending_write(key, deadline);
     if (!token) return tl::make_unexpected(token.error());
 
     const std::string owned_key(key);
     auto release_claim = [&] {
-        (void)leases_->TakePendingWrite(owned_key, *token);
+        (void)leases_->take_pending_write(owned_key, *token);
     };
 
-    if (auto existing = block_registry_.Match(owned_key);
+    if (auto existing = block_registry_.match(owned_key);
         existing.has_value() &&
         find_replica_(*existing, std::nullopt).has_value()) {
         release_claim();
@@ -1968,15 +1972,15 @@ tl::expected<PreWriteResponse, ErrorCode> DataManager::PreWrite(
         return tl::make_unexpected(block.error());
     }
 
-    auto desc = make_remote_buffer_desc_(block->GetTransferAddress());
+    auto desc = make_remote_buffer_desc_(block->get_transfer_address());
     if (!desc) {
         // The block is dropped here, unlocked, by MutableBlock's destructor.
         release_claim();
         return tl::make_unexpected(desc.error());
     }
 
-    auto attached = leases_->AttachPendingWriteTransaction(
-        owned_key, *token, (*target)->Id(),
+    auto attached = leases_->attach_pending_write_transaction(
+        owned_key, *token, (*target)->id(),
         std::variant<MutableBlock, CompletedBlock>(std::move(block.value())));
     if (!attached) {
         release_claim();
@@ -1989,12 +1993,12 @@ tl::expected<PreWriteResponse, ErrorCode> DataManager::PreWrite(
     return response;
 }
 
-tl::expected<void, ErrorCode> DataManager::WriteCommit(
+tl::expected<void, ErrorCode> DataManager::write_commit(
     std::string_view key, const UUID& write_operation_id) {
     if (key.empty() || IsZeroUUID(write_operation_id)) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    auto guard = lifecycle_->Acquire();
+    auto guard = lifecycle_->acquire();
     if (!guard) return tl::make_unexpected(guard.error());
 
     const std::string owned_key(key);
@@ -2002,18 +2006,18 @@ tl::expected<void, ErrorCode> DataManager::WriteCommit(
     // The block comes out of the claim, but the claim itself stays until this
     // function returns: releasing it first would let a concurrent writer of
     // the same key allocate for an object that is about to exist.
-    auto detached =
-        leases_->DetachPendingWriteTransaction(owned_key, write_operation_id);
+    auto detached = leases_->detach_pending_write_transaction(
+        owned_key, write_operation_id);
     if (!detached) return tl::make_unexpected(detached.error());
 
     struct ClaimGuard {
         LeaseManager* leases;
         const std::string* key;
         UUID token;
-        ~ClaimGuard() { (void)leases->TakePendingWrite(*key, token); }
+        ~ClaimGuard() { (void)leases->take_pending_write(*key, token); }
     } claim{leases_.get(), &owned_key, write_operation_id};
 
-    TilerManager* tiler = tilers_.Find(detached->tiler_id);
+    TilerManager* tiler = tilers_.find(detached->tiler_id);
     if (tiler == nullptr) {
         LOG(ERROR) << "WriteCommit: the tier the claim was placed on is gone, "
                       "key="
@@ -2026,21 +2030,21 @@ tl::expected<void, ErrorCode> DataManager::WriteCommit(
         completed = std::move(std::get<CompletedBlock>(detached->transaction));
     } else {
         auto finished = std::move(std::get<MutableBlock>(detached->transaction))
-                            .Complete(owned_key);
+                            .complete(owned_key);
         if (!finished) return tl::make_unexpected(finished.error());
         completed = std::move(finished.value());
     }
-    const size_t size_bytes = completed.Size();
+    const size_t size_bytes = completed.size();
     return commit_block_(owned_key, *tiler, std::move(completed), size_bytes);
 }
 
-tl::expected<void, ErrorCode> DataManager::WriteRevoke(
+tl::expected<void, ErrorCode> DataManager::write_revoke(
     std::string_view key, const UUID& write_operation_id) {
     if (key.empty() || IsZeroUUID(write_operation_id)) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
-    auto taken = leases_->TakePendingWrite(key, write_operation_id);
+    auto taken = leases_->take_pending_write(key, write_operation_id);
     if (taken) {
         // The record (and with it the untouched allocation) dies here, outside
         // every lock.
@@ -2058,13 +2062,13 @@ tl::expected<void, ErrorCode> DataManager::WriteRevoke(
 // Forward protocol: PinKey / UnPinKey
 // ---------------------------------------------------------------------------
 
-tl::expected<PinKeyResponse, ErrorCode> DataManager::PinKey(
+tl::expected<PinKeyResponse, ErrorCode> DataManager::pin_key(
     std::string_view key, std::optional<UUID> tier_id) {
     if (key.empty()) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    auto guard = lifecycle_->Acquire();
+    auto guard = lifecycle_->acquire();
     if (!guard) return tl::make_unexpected(guard.error());
 
-    auto registration = block_registry_.Match(key);
+    auto registration = block_registry_.match(key);
     if (!registration.has_value()) {
         return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
     }
@@ -2076,14 +2080,14 @@ tl::expected<PinKeyResponse, ErrorCode> DataManager::PinKey(
     if (!exact.has_value()) {
         return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
     }
-    if (!exact->tiler->IsTeAddressable()) {
+    if (!exact->tiler->is_te_addressable()) {
         LOG(ERROR) << "PinKey: the replica of key=" << key << " on tier "
-                   << exact->tiler->Id()
+                   << exact->tiler->id()
                    << " is not TE-addressable; no lease is created";
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
     }
 
-    auto desc = make_remote_buffer_desc_(exact->block.GetTransferAddress());
+    auto desc = make_remote_buffer_desc_(exact->block.get_transfer_address());
     if (!desc) return tl::make_unexpected(desc.error());
 
     // A pin publishes the block's address to a peer that is about to read it,
@@ -2091,13 +2095,13 @@ tl::expected<PinKeyResponse, ErrorCode> DataManager::PinKey(
     // forward-read workload invisible to both the heat tracker and the tier's
     // ordering: a key served entirely through PinKey looked untouched and was
     // evicted ahead of keys nobody had asked for.
-    frequency_tracker_->RecordAccess(registration->Id(), key);
-    exact->tiler->NotifyAccess(*registration, exact->block);
+    frequency_tracker_->record_access(registration->id(), key);
+    exact->tiler->notify_access(*registration, exact->block);
 
-    const auto deadline = clock_->Now() + leases_->LeaseDuration();
+    const auto deadline = clock_->now() + leases_->lease_duration();
     // The lease takes the snapshot, which is the only thing keeping the
     // published address valid until UnPin or expiry.
-    auto pinned = leases_->Pin(std::move(exact->block), deadline);
+    auto pinned = leases_->pin(std::move(exact->block), deadline);
     if (!pinned) return tl::make_unexpected(pinned.error());
 
     PinKeyResponse response;
@@ -2106,12 +2110,12 @@ tl::expected<PinKeyResponse, ErrorCode> DataManager::PinKey(
     return response;
 }
 
-tl::expected<void, ErrorCode> DataManager::UnPinKey(
+tl::expected<void, ErrorCode> DataManager::un_pin_key(
     std::string_view key, const UUID& read_operation_id) {
     if (key.empty() || IsZeroUUID(read_operation_id)) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    return leases_->Unpin(key, read_operation_id);
+    return leases_->unpin(key, read_operation_id);
 }
 
 // ---------------------------------------------------------------------------
@@ -2120,10 +2124,10 @@ tl::expected<void, ErrorCode> DataManager::UnPinKey(
 
 tl::expected<DataManager::RemoteReadPlan, ErrorCode>
 DataManager::prepare_remote_read_(std::string_view key) {
-    auto guard = lifecycle_->Acquire();
+    auto guard = lifecycle_->acquire();
     if (!guard) return tl::make_unexpected(guard.error());
 
-    auto registration = block_registry_.Match(key);
+    auto registration = block_registry_.match(key);
     if (!registration.has_value()) {
         return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
     }
@@ -2135,12 +2139,13 @@ DataManager::prepare_remote_read_(std::string_view key) {
     RemoteReadPlan plan;
     plan.guard = std::move(guard.value());
     plan.source = std::move(site->block);
-    plan.size = plan.source.Size();
+    plan.size = plan.source.size();
 
-    frequency_tracker_->RecordAccess(registration->Id(), key);
-    site->tiler->NotifyAccess(*registration, plan.source);
+    frequency_tracker_->record_access(registration->id(), key);
+    site->tiler->notify_access(*registration, plan.source);
 
-    if (auto address = plan.source.GetTransferAddress(); address.has_value()) {
+    if (auto address = plan.source.get_transfer_address();
+        address.has_value()) {
         plan.base = reinterpret_cast<void*>(address->addr);
         return plan;
     }
@@ -2160,10 +2165,10 @@ DataManager::prepare_remote_read_(std::string_view key) {
                               /*alignment=*/0, AllocationSource::ONBOARD);
     if (!staging) return tl::make_unexpected(staging.error());
 
-    auto copied = local_copy_engine_->Copy(plan.source, staging.value());
+    auto copied = local_copy_engine_->copy(plan.source, staging.value());
     if (!copied) return tl::make_unexpected(copied.error());
 
-    auto address = staging->GetTransferAddress();
+    auto address = staging->get_transfer_address();
     if (!address.has_value()) {
         LOG(ERROR) << "Staging block for key=" << key << " has no address";
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
@@ -2174,14 +2179,14 @@ DataManager::prepare_remote_read_(std::string_view key) {
 }
 
 async_simple::coro::Lazy<tl::expected<void, ErrorCode>>
-DataManager::ReadRemoteDataAsync(
+DataManager::read_remote_data_async(
     std::string_view key, const std::vector<RemoteBufferDesc>& dest_buffers) {
-    auto validated = TransferCoordinator::ValidateRemoteBuffers(dest_buffers);
+    auto validated = TransferCoordinator::validate_remote_buffers(dest_buffers);
     if (!validated) {
         co_return tl::make_unexpected(validated.error());
     }
 
-    auto running = execution_->Acquire();
+    auto running = execution_->acquire();
     if (!running) co_return tl::make_unexpected(running.error());
     auto prepared = prepare_remote_read_(key);
     if (!prepared) {
@@ -2191,24 +2196,25 @@ DataManager::ReadRemoteDataAsync(
     // the lifecycle guard all outlive the transfer.
     RemoteReadPlan plan = std::move(prepared.value());
 
-    auto result = co_await AwaitExpectedFuture(
-        transfer_coordinator_->TransferAsync(plan.base, plan.size, dest_buffers,
-                                             Transport::TransferRequest::WRITE),
-        GetCoroExecutor());
+    auto result =
+        co_await AwaitExpectedFuture(transfer_coordinator_->transfer_async(
+                                         plan.base, plan.size, dest_buffers,
+                                         Transport::TransferRequest::WRITE),
+                                     get_coro_executor());
     co_return result;
 }
 
 async_simple::coro::Lazy<tl::expected<UUID, ErrorCode>>
-DataManager::WriteRemoteDataAsync(
+DataManager::write_remote_data_async(
     std::string_view key, const std::vector<RemoteBufferDesc>& src_buffers,
     std::optional<UUID> tier_id) {
-    auto validated = TransferCoordinator::ValidateRemoteBuffers(src_buffers);
+    auto validated = TransferCoordinator::validate_remote_buffers(src_buffers);
     if (!validated) {
         co_return tl::make_unexpected(validated.error());
     }
-    auto guard = lifecycle_->Acquire();
+    auto guard = lifecycle_->acquire();
     if (!guard) co_return tl::make_unexpected(guard.error());
-    auto running = execution_->Acquire();
+    auto running = execution_->acquire();
     if (!running) co_return tl::make_unexpected(running.error());
     const std::string owned_key(key);
 
@@ -2226,11 +2232,11 @@ DataManager::WriteRemoteDataAsync(
     if (!target) {
         co_return tl::make_unexpected(target.error());
     }
-    const UUID target_id = (*target)->Id();
+    const UUID target_id = (*target)->id();
 
     // Reuse the forward claim ordering, but own the allocation across the
     // transfer: lease expiry or revoke must not free a target TE still writes.
-    auto reserved = PreWrite(owned_key, total, target_id);
+    auto reserved = pre_write(owned_key, total, target_id);
     if (!reserved) {
         co_return tl::make_unexpected(reserved.error());
     }
@@ -2239,18 +2245,18 @@ DataManager::WriteRemoteDataAsync(
         LeaseManager* leases;
         const std::string* key;
         UUID token;
-        ~ClaimGuard() { (void)leases->TakePendingWrite(*key, token); }
+        ~ClaimGuard() { (void)leases->take_pending_write(*key, token); }
     } claim{leases_.get(), &owned_key, write_token};
 
     auto detached =
-        leases_->DetachPendingWriteTransaction(owned_key, write_token);
+        leases_->detach_pending_write_transaction(owned_key, write_token);
     if (!detached) co_return tl::make_unexpected(detached.error());
     void* const base = reinterpret_cast<void*>(reserved->remote_buffer.addr);
 
     auto transferred = co_await AwaitExpectedFuture(
-        transfer_coordinator_->TransferAsync(base, total, src_buffers,
-                                             Transport::TransferRequest::READ),
-        GetCoroExecutor());
+        transfer_coordinator_->transfer_async(base, total, src_buffers,
+                                              Transport::TransferRequest::READ),
+        get_coro_executor());
     if (!transferred) {
         // Partial or failed transfer must not publish anything.
         co_return tl::make_unexpected(transferred.error());
@@ -2258,12 +2264,12 @@ DataManager::WriteRemoteDataAsync(
 
     // TE has drained. Only the original, still-live lease may publish these
     // bytes; an expired or replaced claim rejects and releases the block.
-    auto attached = leases_->AttachPendingWriteTransaction(
+    auto attached = leases_->attach_pending_write_transaction(
         owned_key, write_token, detached->tiler_id,
         std::move(detached->transaction));
     if (!attached) co_return tl::make_unexpected(attached.error());
 
-    auto committed = WriteCommit(owned_key, write_token);
+    auto committed = write_commit(owned_key, write_token);
     if (!committed) {
         co_return tl::make_unexpected(committed.error());
     }
@@ -2271,22 +2277,22 @@ DataManager::WriteRemoteDataAsync(
 }
 
 async_simple::Future<tl::expected<void, ErrorCode>>
-DataManager::TransferDataAsync(
+DataManager::transfer_data_async(
     void* local_transfer_base, size_t total_size,
     const std::vector<RemoteBufferDesc>& peer_buffers,
     Transport::TransferRequest::OpCode opcode) {
-    return transfer_coordinator_->TransferAsync(local_transfer_base, total_size,
-                                                peer_buffers, opcode);
+    return transfer_coordinator_->transfer_async(
+        local_transfer_base, total_size, peer_buffers, opcode);
 }
 
 // ---------------------------------------------------------------------------
 // Route rectification
 // ---------------------------------------------------------------------------
 
-void DataManager::RectifyReadRoute(std::string_view key,
-                                   std::optional<UUID> tier_id) {
+void DataManager::rectify_read_route(std::string_view key,
+                                     std::optional<UUID> tier_id) {
     if (key.empty()) return;
-    if (Exist(key, tier_id)) return;
+    if (exist(key, tier_id)) return;
 
     // Best effort by construction: the miss check and the callback are not
     // atomic with respect to a concurrent Put, so a false positive is possible
@@ -2322,25 +2328,25 @@ void DataManager::note_commit_for_rectify_witness_(std::string_view key) const {
     }
 }
 
-uint64_t DataManager::HotKeyTruncationCount() const {
-    return frequency_tracker_ ? frequency_tracker_->TruncatedSnapshotCount()
+uint64_t DataManager::hot_key_truncation_count() const {
+    return frequency_tracker_ ? frequency_tracker_->truncated_snapshot_count()
                               : 0;
 }
 
-DataManagerStats DataManager::Metrics() const {
+DataManagerStats DataManager::metrics() const {
     DataManagerStats metrics;
     if (event_center_) {
-        const EventCenterMetrics events = event_center_->Metrics();
+        const EventCenterMetrics events = event_center_->metrics();
         metrics.lifecycle_event_inline_applied =
             events.lifecycle_event_inline_applied;
     }
     if (migration_engine_) {
         metrics.movement_commands_dropped =
-            migration_engine_->Stats().submissions_rejected;
+            migration_engine_->stats().submissions_rejected;
     }
     if (evict_engine_) {
         metrics.reclaim_destroyed_sole_replica =
-            evict_engine_->Stats().victims_sole_replica;
+            evict_engine_->stats().victims_sole_replica;
     }
     metrics.registration_retry_exhausted =
         registration_retry_exhausted_.load(std::memory_order_relaxed);
@@ -2351,7 +2357,7 @@ DataManagerStats DataManager::Metrics() const {
     return metrics;
 }
 
-void DataManager::SetRectifyCallback(RectifyRouteCallback fn) {
+void DataManager::set_rectify_callback(RectifyRouteCallback fn) {
     std::lock_guard<std::mutex> lock(rectify_mu_);
     rectify_callback_ = std::move(fn);
 }
@@ -2360,7 +2366,7 @@ void DataManager::SetRectifyCallback(RectifyRouteCallback fn) {
 // Lifecycle
 // ---------------------------------------------------------------------------
 
-void DataManager::WaitForLeaseDrain() {
+void DataManager::wait_for_lease_drain() {
     if (!leases_) return;
 
     // New operations have drained at the service boundary. Keep the scanner
@@ -2369,8 +2375,8 @@ void DataManager::WaitForLeaseDrain() {
     auto next_report =
         std::chrono::steady_clock::now() + LEASE_DRAIN_REPORT_INTERVAL;
     while (true) {
-        const size_t pending_writes = leases_->PendingWriteCount();
-        const size_t pinned_keys = leases_->PinnedLeaseCount();
+        const size_t pending_writes = leases_->pending_write_count();
+        const size_t pinned_keys = leases_->pinned_lease_count();
         if (pending_writes == 0 && pinned_keys == 0) {
             return;
         }
@@ -2385,12 +2391,12 @@ void DataManager::WaitForLeaseDrain() {
     }
 }
 
-void DataManager::Stop() {
-    if (!lifecycle_->BeginStop()) {
+void DataManager::stop() {
+    if (!lifecycle_->begin_stop()) {
         return;  // idempotent
     }
 
-    execution_->BeginStop();
+    execution_->begin_stop();
     {
         std::lock_guard<std::mutex> lock(maintenance_mu_);
         maintenance_stopped_ = true;
@@ -2398,61 +2404,61 @@ void DataManager::Stop() {
     maintenance_cv_.notify_all();
     if (maintenance_worker_.joinable()) maintenance_worker_.join();
 
-    // Bounded: a caller may hold a TaskHandle and never call Wait(), so an
+    // Bounded: a caller may hold a TaskHandle and never call wait(), so an
     // unbounded wait here would hang shutdown forever. On timeout the gate
     // switches to Cancel and outstanding handles fail with SHUTTING_DOWN.
-    if (!lifecycle_->WaitForNoInflight(config_.stop_drain_timeout)) {
+    if (!lifecycle_->wait_for_no_inflight(config_.stop_drain_timeout)) {
         stop_drain_timeout_hit_.fetch_add(1, std::memory_order_relaxed);
         LOG(WARNING) << "DataManager::Stop timed out after "
                      << config_.stop_drain_timeout.count()
                      << "ms with in-flight work; cancelling deferred handles";
-        lifecycle_->BeginCancel();
+        lifecycle_->begin_cancel();
     }
 
     // Cancellation rejects deferred work; it is not proof that running work
     // has exited. Keep all engines and coroutine executors alive until then.
-    execution_->WaitForNoInflight();
-    if (local_io_executor_) local_io_executor_->Shutdown();
-    if (leases_) leases_->StopAndDrain();
+    execution_->wait_for_no_inflight();
+    if (local_io_executor_) local_io_executor_->shutdown();
+    if (leases_) leases_->stop_and_drain();
     // Before the pools: an outstanding wait completes its promise here, so no
     // awaiter is left hanging by the shutdown.
-    if (transfer_coordinator_) transfer_coordinator_->Stop();
+    if (transfer_coordinator_) transfer_coordinator_->stop();
 
     // The event center first, so no new command can be proposed; then the
-    // migration engine, which is what makes RunOnce() return zero and lets the
+    // migration engine, which is what makes run_once() return zero and lets the
     // workers exit. They are joined here, before the engines they call into
     // are torn down.
-    if (event_center_) event_center_->Stop(EventCenterStopMode::DRAIN);
-    if (movement_tracker_) movement_tracker_->Stop();
-    if (migration_engine_) migration_engine_->Stop();
+    if (event_center_) event_center_->stop(EventCenterStopMode::DRAIN);
+    if (movement_tracker_) movement_tracker_->stop();
+    if (migration_engine_) migration_engine_->stop();
     for (auto& worker : movement_workers_) {
         if (worker.joinable()) worker.join();
     }
     movement_workers_.clear();
 
     for (const auto& tiler : tilers_.by_priority) {
-        tiler->Stop();
+        tiler->stop();
     }
     if (te_wait_pool_) te_wait_pool_->stop();
     if (coro_executor_pool_) coro_executor_pool_->stop();
-    lifecycle_->MarkStopped();
+    lifecycle_->mark_stopped();
 }
 
-void DataManager::Destroy() {
-    if (!lifecycle_->MarkDestroyed()) {
+void DataManager::destroy() {
+    if (!lifecycle_->mark_destroyed()) {
         return;  // idempotent: never notify or free twice
     }
 
     for (const auto& tiler : tilers_.by_priority) {
-        if (tier_metric_) tier_metric_->UnregisterTierUsage(tiler->Id());
+        if (tier_metric_) tier_metric_->unregister_tier_usage(tiler->id());
         // Detached here and released here; anything a reader still holds stays
         // alive through the shared pool state until that reader is done.
-        auto detached = tiler->DrainAll();
+        auto detached = tiler->drain_all();
         if (metadata_callbacks_.segment_sync) {
             P2PSegment segment;
-            const TierView view = tiler->GetView();
+            const TierView view = tiler->get_view();
             segment.id = view.id;
-            segment.name = view.GetName();
+            segment.name = view.get_name();
             auto result = metadata_callbacks_.segment_sync(segment, false);
             if (!result) {
                 LOG(WARNING)
@@ -2464,7 +2470,7 @@ void DataManager::Destroy() {
 }
 
 void DataManager::drain_for_test_() {
-    if (leases_) leases_->ScanExpiredNow();
+    if (leases_) leases_->scan_expired_now();
     if (!event_center_) return;
 
     // Apply every published fact, then wait for the commands it produced to
@@ -2473,15 +2479,15 @@ void DataManager::drain_for_test_() {
     for (int attempt = 0; attempt < 1000; ++attempt) {
         std::lock_guard<std::mutex> lock(maintenance_mu_);
         if (!maintenance_stopped_) maintain_tiers_();
-        event_center_->DrainForTest();
-        const EventCenterMetrics metrics = event_center_->Metrics();
+        event_center_->drain_for_test();
+        const EventCenterMetrics metrics = event_center_->metrics();
         const size_t queued =
-            migration_engine_ ? migration_engine_->OutstandingCount() : 0;
+            migration_engine_ ? migration_engine_->outstanding_count() : 0;
         if (queued == 0 && metrics.event_queue_depth == 0) {
             if (!maintenance_stopped_) maintain_tiers_();
-            event_center_->DrainForTest();
+            event_center_->drain_for_test();
             if (!migration_engine_ ||
-                migration_engine_->OutstandingCount() == 0)
+                migration_engine_->outstanding_count() == 0)
                 return;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -2490,7 +2496,7 @@ void DataManager::drain_for_test_() {
     throw std::runtime_error("DataManager::DrainForTest timed out");
 }
 
-async_simple::Executor* DataManager::GetCoroExecutor() const {
+async_simple::Executor* DataManager::get_coro_executor() const {
     return coro_executor_pool_ ? coro_executor_pool_->get_executor() : nullptr;
 }
 

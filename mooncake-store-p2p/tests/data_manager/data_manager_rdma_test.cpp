@@ -88,14 +88,14 @@ class DataManagerRdmaTest : public ::testing::Test {
 
     void read_(size_t count, bool fail_last) {
         std::vector<Slice> slices{{payload_.data(), payload_.size()}};
-        auto put = manager_->Put("read", slices);
+        auto put = manager_->put("read", slices);
         ASSERT_TRUE(put);
-        ASSERT_TRUE((*put)->Wait());
-        ASSERT_TRUE(manager_->Exist("read"));
+        ASSERT_TRUE((*put)->wait());
+        ASSERT_TRUE(manager_->exist("read"));
         std::memset(buffer_, 0, TEST_SIZE);
         auto buffers = buffers_(count, fail_last);
         auto result = async_simple::coro::syncAwait(
-            manager_->ReadRemoteDataAsync("read", buffers));
+            manager_->read_remote_data_async("read", buffers));
         if (fail_last) {
             ASSERT_FALSE(result);
             EXPECT_EQ(result.error(), ErrorCode::TRANSFER_FAIL);
@@ -109,19 +109,19 @@ class DataManagerRdmaTest : public ::testing::Test {
         std::memcpy(buffer_, payload_.data(), TEST_SIZE);
         auto buffers = buffers_(4, fail_last);
         auto result = async_simple::coro::syncAwait(
-            manager_->WriteRemoteDataAsync("write", buffers));
+            manager_->write_remote_data_async("write", buffers));
         if (fail_last) {
             ASSERT_FALSE(result);
             EXPECT_EQ(result.error(), ErrorCode::TRANSFER_FAIL);
-            EXPECT_FALSE(manager_->Exist("write"));
+            EXPECT_FALSE(manager_->exist("write"));
             return;
         }
         ASSERT_TRUE(result) << result.error();
         std::string actual(TEST_SIZE, '\0');
         std::vector<Slice> slices{{actual.data(), actual.size()}};
-        auto read = manager_->Get("write", slices);
+        auto read = manager_->get("write", slices);
         ASSERT_TRUE(read);
-        ASSERT_TRUE(read->task_handle->Wait());
+        ASSERT_TRUE(read->task_handle->wait());
         EXPECT_EQ(std::memcmp(actual.data(), payload_.data(), TEST_SIZE), 0);
     }
 

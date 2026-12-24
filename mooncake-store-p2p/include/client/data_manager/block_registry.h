@@ -8,12 +8,13 @@
 // last strong handle disappearing removes the key automatically.
 //
 // Mechanism mirrors Dynamo's kvbm-logical registry:
-//   - Register(key) reuses a live, non-retired registration or mints a new
+//   - register_block(key) reuses a live, non-retired registration or mints a
+//   new
 //     identity (registry_shard, shard_sequence++).
-//   - Deleting every replica retires the registration, so Match() stops
-//     returning it and the next Register() mints a fresh identity. An async
-//     command that still carries the old weak handle is therefore detectably
-//     stale.
+//   - Deleting every replica retires the registration, so match() stops
+//     returning it and the next register_block() mints a fresh identity. An
+//     async command that still carries the old weak handle is therefore
+//     detectably stale.
 //   - The inner destructor removes the shard entry only when both the
 //     registration id and the raw pointer identity still match, which is what
 //     makes concurrent delete-then-recreate safe.
@@ -86,8 +87,8 @@ class RegistrationMutationGuard {
         delete;
 
     /** True once the registration has been retired by a delete. */
-    bool IsRetired() const;
-    bool OwnsLock() const { return lock_.owns_lock(); }
+    bool is_retired() const;
+    bool owns_lock() const { return lock_.owns_lock(); }
 
    private:
     friend class BlockRegistrationHandle;
@@ -106,24 +107,24 @@ class BlockRegistrationHandle {
    public:
     BlockRegistrationHandle() = default;
 
-    const std::string& Key() const;
-    RegistrationId Id() const;
-    bool IsRetired() const;
+    const std::string& key() const;
+    RegistrationId id() const;
+    bool is_retired() const;
 
     /** Take the per-key mutation lock. */
-    RegistrationMutationGuard LockMutation() const;
+    RegistrationMutationGuard lock_mutation() const;
 
     /**
      * @brief Mark the registration dead. Must be called under a guard obtained
      *        from this same handle.
      */
-    void Retire(const RegistrationMutationGuard& guard) const;
+    void retire(const RegistrationMutationGuard& guard) const;
 
     // Presence markers are a hint ("which tilers might hold this key"), never
     // an authority. Anything needing an exact answer must ask the TilerManager.
-    void MarkPresent(const UUID& tiler_id) const;
-    void MarkAbsent(const UUID& tiler_id) const;
-    std::vector<UUID> PresenceHint() const;
+    void mark_present(const UUID& tiler_id) const;
+    void mark_absent(const UUID& tiler_id) const;
+    std::vector<UUID> presence_hint() const;
 
     struct ReplicaChange {
         // Keep lifecycle observers ordered even when DrainAll races a commit.
@@ -133,12 +134,12 @@ class BlockRegistrationHandle {
     };
     // boundary means first addition / last removal. No events or external
     // callbacks may be invoked while the returned attachment lock is held.
-    ReplicaChange RecordReplicaChange(bool added) const;
-    WeakBlockRegistrationHandle Downgrade() const;
+    ReplicaChange record_replica_change(bool added) const;
+    WeakBlockRegistrationHandle downgrade() const;
     explicit operator bool() const { return inner_ != nullptr; }
 
     /** Raw identity, compared but never dereferenced. */
-    const BlockRegistrationHandleInner* IdentityPtr() const {
+    const BlockRegistrationHandleInner* identity_ptr() const {
         return inner_.get();
     }
 
@@ -161,8 +162,8 @@ class WeakBlockRegistrationHandle {
    public:
     WeakBlockRegistrationHandle() = default;
 
-    std::optional<BlockRegistrationHandle> Lock() const;
-    RegistrationId Id() const { return registration_id_; }
+    std::optional<BlockRegistrationHandle> lock() const;
+    RegistrationId id() const { return registration_id_; }
 
    private:
     friend class BlockRegistrationHandle;
@@ -255,20 +256,20 @@ class BlockRegistry {
      *         a sequence could collide with an in-flight async command, so the
      *         registry refuses rather than wraps.
      */
-    tl::expected<BlockRegistrationHandle, ErrorCode> Register(
+    tl::expected<BlockRegistrationHandle, ErrorCode> register_block(
         std::string_view key) const;
 
     /** @return the live, non-retired registration for `key`, if any. */
-    std::optional<BlockRegistrationHandle> Match(std::string_view key) const;
+    std::optional<BlockRegistrationHandle> match(std::string_view key) const;
 
     /** True if `handle` is still the registration stored for its key. */
-    bool IsCanonical(const BlockRegistrationHandle& handle) const;
+    bool is_canonical(const BlockRegistrationHandle& handle) const;
 
-    std::vector<RegistryKeySnapshot> SnapshotShard(size_t shard_id) const;
-    size_t ShardCount() const;
+    std::vector<RegistryKeySnapshot> snapshot_shard(size_t shard_id) const;
+    size_t shard_count() const;
 
     /** Live entries across all shards. Test/metric use only. */
-    size_t SizeForTest() const;
+    size_t size_for_test() const;
 
     explicit operator bool() const { return state_ != nullptr; }
 

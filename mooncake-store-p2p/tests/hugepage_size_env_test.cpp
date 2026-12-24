@@ -31,11 +31,11 @@ class ScopedEnvVar {
     ScopedEnvVar(const ScopedEnvVar&) = delete;
     ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
 
-    void Set(const char* value) {
+    void set(const char* value) {
         ASSERT_EQ(setenv(name_.c_str(), value, 1), 0);
     }
 
-    void Unset() { ASSERT_EQ(unsetenv(name_.c_str()), 0); }
+    void unset() { ASSERT_EQ(unsetenv(name_.c_str()), 0); }
 
    private:
     std::string name_;
@@ -65,10 +65,10 @@ TEST_F(HugepageSizeEnvTest, AppliesMmapAndMemfdFlagsForEachSupportedSize) {
         {"1GB", MAP_HUGE_1GB, MFD_HUGE_1GB},
     };
 
-    use_hugepage_.Set("1");
+    use_hugepage_.set("1");
     for (const auto& entry : cases) {
         SCOPED_TRACE(entry.value);
-        hugepage_size_.Set(entry.value);
+        hugepage_size_.set(entry.value);
 
         unsigned int mmap_flags = MAP_PRIVATE;
         EXPECT_NE(GetHugepageSizeFromEnv(&mmap_flags), 0);
@@ -82,8 +82,8 @@ TEST_F(HugepageSizeEnvTest, AppliesMmapAndMemfdFlagsForEachSupportedSize) {
 }
 
 TEST_F(HugepageSizeEnvTest, LogsSelectedSizeOnlyWhenFlagsAreRequested) {
-    use_hugepage_.Set("1");
-    hugepage_size_.Set("512MB");
+    use_hugepage_.set("1");
+    hugepage_size_.set("512MB");
 
     ::testing::internal::CaptureStderr();
     EXPECT_EQ(GetHugepageSizeFromEnv(), 512ULL * 1024 * 1024);

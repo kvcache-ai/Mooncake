@@ -42,7 +42,7 @@ class P2PClientHttpEndpointsTest : public ::testing::Test {
     static std::shared_ptr<P2PClientService> create_p2p_client_(
         const std::string& host_name, uint32_t rpc_port, uint16_t http_port) {
         auto config =
-            P2PClientConfigBuilder::BuildP2PRealClient(
+            P2PClientConfigBuilder::build_p2p_real_client(
                 host_name, "P2PHANDSHAKE", "tcp", std::nullopt, master_address_,
                 R"({"tiers": [{"type": "DRAM", "capacity": 67108864, "priority": 100}]})",
                 /*local_buffer_size=*/0, nullptr, "", rpc_port,
@@ -58,14 +58,14 @@ class P2PClientHttpEndpointsTest : public ::testing::Test {
             config.metadata_connstring, config.http_port,
             config.enable_http_server, config.labels);
 
-        auto err = client->Init(config);
+        auto err = client->init(config);
         if (err != ErrorCode::OK) {
             LOG(ERROR) << "P2P fixture initialization failed: " << err;
             ADD_FAILURE() << "Init failed: " << static_cast<int>(err);
             return nullptr;
         }
-        EXPECT_TRUE(WaitForRoutableClient(client->GetMasterClient(),
-                                          client->GetClientID()));
+        EXPECT_TRUE(WaitForRoutableClient(client->get_master_client(),
+                                          client->get_client_id()));
         return client;
     }
 
@@ -73,16 +73,16 @@ class P2PClientHttpEndpointsTest : public ::testing::Test {
         google::InitGoogleLogging("P2PClientHttpEndpointsTest");
         FLAGS_logtostderr = 1;
 
-        ASSERT_TRUE(master_.Start()) << "Failed to start P2P master";
-        master_address_ = master_.MasterAddress();
+        ASSERT_TRUE(master_.start()) << "Failed to start P2P master";
+        master_address_ = master_.master_address();
         LOG(INFO) << "P2P master started at " << master_address_;
 
         const uint32_t rpc_port = 0;
         client_ =
             create_p2p_client_("localhost:18901", rpc_port, /*http_port=*/0);
         ASSERT_NE(client_, nullptr);
-        ASSERT_TRUE(client_->IsHttpServerEnabled());
-        const auto http_port = client_->GetHttpPort();
+        ASSERT_TRUE(client_->is_http_server_enabled());
+        const auto http_port = client_->get_http_port();
         ASSERT_NE(http_port, 0);
         http_base_url_ = "http://127.0.0.1:" + std::to_string(http_port);
         LOG(INFO) << "P2P client HTTP server at " << http_base_url_;
@@ -90,7 +90,7 @@ class P2PClientHttpEndpointsTest : public ::testing::Test {
 
     static void TearDownTestSuite() {
         client_.reset();
-        master_.Stop();
+        master_.stop();
         google::ShutdownGoogleLogging();
     }
 
@@ -169,7 +169,7 @@ TEST_F(P2PClientHttpEndpointsTest, HttpPutThenGet) {
 
 TEST_F(P2PClientHttpEndpointsTest, HttpBodyLimitAppliesWithLargerBufferPool) {
     // Leave room in both pools for a write larger than the HTTP limit.
-    auto config = P2PClientConfigBuilder::BuildP2PRealClient(
+    auto config = P2PClientConfigBuilder::build_p2p_real_client(
         "localhost:" + std::to_string(GetFreeTcpPort()), "P2PHANDSHAKE", "tcp",
         std::nullopt, master_address_,
         R"({"tiers": [{"type": "DRAM", "capacity": 134217728, "priority": 100}]})",
@@ -179,9 +179,9 @@ TEST_F(P2PClientHttpEndpointsTest, HttpBodyLimitAppliesWithLargerBufferPool) {
     config->client_rpc_port = 0;
     config->http_port = 0;
     config->local_transfer_mode = LocalTransferMode::MEMCPY;
-    auto created = P2PClientService::Create(*config);
+    auto created = P2PClientService::create(*config);
     ASSERT_TRUE(created.has_value());
-    const auto port = (*created)->GetHttpPort();
+    const auto port = (*created)->get_http_port();
     ASSERT_NE(port, 0);
     const auto base = "http://127.0.0.1:" + std::to_string(port);
     const auto put = base + "/put?key=http_body_limit";
@@ -225,7 +225,7 @@ TEST_F(P2PClientHttpEndpointsTest, HttpPutRecoversAfterPoolExhaustion) {
     {
         const auto& pool = client_->local_buffer_allocator_;
         ASSERT_NE(pool, nullptr);
-        auto held = pool->Allocate(pool->size());
+        auto held = pool->allocate(pool->size());
         ASSERT_TRUE(held);
         EXPECT_EQ(http_post_(url, "value").status, 400);
         EXPECT_EQ(http_post_(url, "").status, 400);
@@ -399,8 +399,8 @@ TEST_F(P2PClientHttpEndpointsTest, MetricsUseConcreteClientOutput) {
         http_post_(url_("/put", "key=http_metrics_probe"), "metrics").status,
         200);
     ASSERT_EQ(http_get_(url_("/get", "key=http_metrics_probe")).status, 200);
-    ASSERT_TRUE(client_->SerializeMetrics().has_value());
-    ASSERT_TRUE(client_->GetSummaryMetrics().has_value());
+    ASSERT_TRUE(client_->serialize_metrics().has_value());
+    ASSERT_TRUE(client_->get_summary_metrics().has_value());
 
     const auto metrics = http_get_(url_("/metrics"));
     ASSERT_EQ(metrics.status, 200);
@@ -416,10 +416,10 @@ TEST_F(P2PClientHttpEndpointsTest, MetricsUseConcreteClientOutput) {
 
 TEST_F(P2PClientHttpEndpointsTest, DisabledMetricsPreserveErrors) {
     P2PClientService disabled_client("P2PHANDSHAKE", 0, false, {}, false);
-    const auto metrics = disabled_client.SerializeMetrics();
+    const auto metrics = disabled_client.serialize_metrics();
     ASSERT_FALSE(metrics.has_value());
     EXPECT_EQ(metrics.error(), ErrorCode::INVALID_PARAMS);
-    const auto summary = disabled_client.GetSummaryMetrics();
+    const auto summary = disabled_client.get_summary_metrics();
     ASSERT_FALSE(summary.has_value());
     EXPECT_EQ(summary.error(), ErrorCode::INVALID_PARAMS);
 }
@@ -433,7 +433,7 @@ TEST_F(P2PClientHttpEndpointsTest, LocalStartupCanJoinThroughHttp) {
         const int port = GetFreeTcpPort();
         ASSERT_GT(port, 0);
         auto config =
-            P2PClientConfigBuilder::BuildP2PRealClient(
+            P2PClientConfigBuilder::build_p2p_real_client(
                 "localhost:" + std::to_string(port), "P2PHANDSHAKE", "tcp",
                 std::nullopt, master_address_,
                 R"({"tiers": [{"type": "DRAM", "capacity": 67108864, "priority": 100}]})")
@@ -443,27 +443,27 @@ TEST_F(P2PClientHttpEndpointsTest, LocalStartupCanJoinThroughHttp) {
         config.http_port = 0;
         config.local_transfer_mode = LocalTransferMode::MEMCPY;
         config.async_sender_thread_count = senders;
-        auto created = P2PClientService::Create(config);
+        auto created = P2PClientService::create(config);
         ASSERT_TRUE(created.has_value());
         auto local = *created;
-        ASSERT_TRUE(local->IsHttpServerEnabled());
-        ASSERT_NE(local->GetHttpPort(), 0);
+        ASSERT_TRUE(local->is_http_server_enabled());
+        ASSERT_NE(local->get_http_port(), 0);
         const auto base =
-            "http://127.0.0.1:" + std::to_string(local->GetHttpPort());
+            "http://127.0.0.1:" + std::to_string(local->get_http_port());
         const auto key = "http-local-join-" + std::to_string(senders);
-        EXPECT_EQ(local->GetHealthStatus(), "LOCAL_ONLY");
-        EXPECT_EQ(master_.GetWrapped()
-                      .GetMasterService()
-                      .GetClientManager()
-                      .GetClient(local->GetClientID()),
+        EXPECT_EQ(local->get_health_status(), "LOCAL_ONLY");
+        EXPECT_EQ(master_.get_wrapped()
+                      .get_master_service()
+                      .get_client_manager()
+                      .get_client(local->get_client_id()),
                   nullptr);
         ASSERT_EQ(http_post_(base + "/put?key=" + key, "local-value").status,
                   200);
         EXPECT_EQ(http_get_(base + "/get?key=" + key).resp_body, "local-value");
         ASSERT_EQ(http_post_(base + "/register").status, 200);
-        EXPECT_EQ(local->GetHealthStatus(), "ONLINE");
-        ASSERT_TRUE(WaitForRoutableClient(local->GetMasterClient(),
-                                          local->GetClientID()));
+        EXPECT_EQ(local->get_health_status(), "ONLINE");
+        ASSERT_TRUE(WaitForRoutableClient(local->get_master_client(),
+                                          local->get_client_id()));
         const auto deadline =
             std::chrono::steady_clock::now() + std::chrono::seconds(5);
         auto remote = http_get_(url_("/get", "key=" + key));
@@ -476,7 +476,7 @@ TEST_F(P2PClientHttpEndpointsTest, LocalStartupCanJoinThroughHttp) {
         EXPECT_EQ(remote.resp_body, "local-value");
         ASSERT_EQ(http_post_(base + "/register").status, 200);
         ASSERT_EQ(http_post_(base + "/unregister").status, 200);
-        EXPECT_EQ(local->GetHealthStatus(), "LOCAL_ONLY");
+        EXPECT_EQ(local->get_health_status(), "LOCAL_ONLY");
         EXPECT_EQ(http_get_(base + "/get?key=" + key).resp_body, "local-value");
     }
 }
@@ -487,7 +487,7 @@ TEST_F(P2PClientHttpEndpointsTest, HttpUnregisterThenRegister) {
     ASSERT_EQ(un.status, 200)
         << "status=" << un.status << " body=" << un.resp_body;
     EXPECT_EQ(un.resp_body, "OK");
-    EXPECT_EQ(client_->GetHealthStatus(), "LOCAL_ONLY");
+    EXPECT_EQ(client_->get_health_status(), "LOCAL_ONLY");
 
     // Local data ops still work while unregistered (local-only service).
     const std::string key = "http_unreg_local";
@@ -503,15 +503,15 @@ TEST_F(P2PClientHttpEndpointsTest, HttpUnregisterThenRegister) {
     // Service readiness does not wait for historical metadata recovery.
     bool full = false;
     for (int i = 0; i < 50; ++i) {
-        if (client_->GetHealthStatus() == "ONLINE") {
+        if (client_->get_health_status() == "ONLINE") {
             full = true;
             break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
-    EXPECT_TRUE(full) << "health=" << client_->GetHealthStatus();
-    EXPECT_TRUE(WaitForRoutableClient(client_->GetMasterClient(),
-                                      client_->GetClientID()));
+    EXPECT_TRUE(full) << "health=" << client_->get_health_status();
+    EXPECT_TRUE(WaitForRoutableClient(client_->get_master_client(),
+                                      client_->get_client_id()));
 }
 
 }  // namespace testing

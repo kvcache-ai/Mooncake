@@ -10,14 +10,14 @@
 
 namespace mooncake {
 
-P2PMasterMetricManager& P2PMasterMetricManager::Instance() {
+P2PMasterMetricManager& P2PMasterMetricManager::instance() {
     static P2PMasterMetricManager static_instance;
     return static_instance;
 }
 
 P2PMasterMetricManager::~P2PMasterMetricManager() = default;
 
-void P2PMasterMetricManager::SetComponentInfo(
+void P2PMasterMetricManager::set_component_info(
     const std::string& component_name, const std::string& component_version,
     const std::string& architecture) {
     if (component_info_initialized_) {
@@ -221,7 +221,7 @@ P2PMasterMetricManager::P2PMasterMetricManager()
     update_arch_metrics_for_zero_output_();
 }
 
-void P2PMasterMetricManager::ResetAllMetrics() {
+void P2PMasterMetricManager::reset_all_metrics() {
     this->~P2PMasterMetricManager();
     new (this) P2PMasterMetricManager();
 }
@@ -284,55 +284,55 @@ void P2PMasterMetricManager::update_metrics_for_zero_output_() {
 }
 
 // Memory Storage Metrics
-void P2PMasterMetricManager::IncAllocatedMemSize(const std::string& segment,
-                                                 int64_t val) {
+void P2PMasterMetricManager::inc_allocated_mem_size(const std::string& segment,
+                                                    int64_t val) {
     mem_allocated_size_.inc(val);
     if (!segment.empty()) mem_allocated_size_per_segment_.inc({segment}, val);
 }
 
-void P2PMasterMetricManager::IncAllocatedMemSize(int64_t val) {
+void P2PMasterMetricManager::inc_allocated_mem_size(int64_t val) {
     mem_allocated_size_.inc(val);
 }
 
-void P2PMasterMetricManager::DecAllocatedMemSize(const std::string& segment,
-                                                 int64_t val) {
+void P2PMasterMetricManager::dec_allocated_mem_size(const std::string& segment,
+                                                    int64_t val) {
     mem_allocated_size_.dec(val);
     if (!segment.empty()) mem_allocated_size_per_segment_.dec({segment}, val);
 }
 
-void P2PMasterMetricManager::DecAllocatedMemSize(int64_t val) {
+void P2PMasterMetricManager::dec_allocated_mem_size(int64_t val) {
     mem_allocated_size_.dec(val);
 }
 
-void P2PMasterMetricManager::ResetAllocatedMemSize() {
+void P2PMasterMetricManager::reset_allocated_mem_size() {
     mem_allocated_size_.reset();
 }
 
-void P2PMasterMetricManager::IncTotalMemCapacity(const std::string& segment,
-                                                 int64_t val) {
+void P2PMasterMetricManager::inc_total_mem_capacity(const std::string& segment,
+                                                    int64_t val) {
     mem_total_capacity_.inc(val);
     if (!segment.empty()) mem_total_capacity_per_segment_.inc({segment}, val);
 }
 
-void P2PMasterMetricManager::DecTotalMemCapacity(const std::string& segment,
-                                                 int64_t val) {
+void P2PMasterMetricManager::dec_total_mem_capacity(const std::string& segment,
+                                                    int64_t val) {
     mem_total_capacity_.dec(val);
     if (!segment.empty()) mem_total_capacity_per_segment_.dec({segment}, val);
 }
 
-void P2PMasterMetricManager::ResetTotalMemCapacity() {
+void P2PMasterMetricManager::reset_total_mem_capacity() {
     mem_total_capacity_.reset();
 }
 
-int64_t P2PMasterMetricManager::GetAllocatedMemSize() {
+int64_t P2PMasterMetricManager::get_allocated_mem_size() {
     return mem_allocated_size_.value();
 }
 
-int64_t P2PMasterMetricManager::GetTotalMemCapacity() {
+int64_t P2PMasterMetricManager::get_total_mem_capacity() {
     return mem_total_capacity_.value();
 }
 
-double P2PMasterMetricManager::GetGlobalMemUsedRatio(void) {
+double P2PMasterMetricManager::get_global_mem_used_ratio(void) {
     double allocated = mem_allocated_size_.value();
     double capacity = mem_total_capacity_.value();
     if (capacity == 0) {
@@ -341,20 +341,20 @@ double P2PMasterMetricManager::GetGlobalMemUsedRatio(void) {
     return allocated / capacity;
 }
 
-int64_t P2PMasterMetricManager::GetSegmentAllocatedMemSize(
+int64_t P2PMasterMetricManager::get_segment_allocated_mem_size(
     const std::string& segment) {
     return mem_allocated_size_per_segment_.value({segment});
 }
 
-int64_t P2PMasterMetricManager::GetSegmentTotalMemCapacity(
+int64_t P2PMasterMetricManager::get_segment_total_mem_capacity(
     const std::string& segment) {
     return mem_total_capacity_per_segment_.value({segment});
 }
 
-double P2PMasterMetricManager::GetSegmentMemUsedRatio(
+double P2PMasterMetricManager::get_segment_mem_used_ratio(
     const std::string& segment) {
-    double allocated = GetSegmentAllocatedMemSize(segment);
-    double capacity = GetSegmentTotalMemCapacity(segment);
+    double allocated = get_segment_allocated_mem_size(segment);
+    double capacity = get_segment_total_mem_capacity(segment);
     if (capacity == 0) {
         return 0.0;
     }
@@ -362,29 +362,29 @@ double P2PMasterMetricManager::GetSegmentMemUsedRatio(
 }
 
 // File Storage Metrics
-void P2PMasterMetricManager::IncAllocatedFileSize(int64_t val) {
+void P2PMasterMetricManager::inc_allocated_file_size(int64_t val) {
     file_allocated_size_.inc(val);
 }
-void P2PMasterMetricManager::DecAllocatedFileSize(int64_t val) {
+void P2PMasterMetricManager::dec_allocated_file_size(int64_t val) {
     file_allocated_size_.dec(val);
 }
 
-void P2PMasterMetricManager::IncTotalFileCapacity(int64_t val) {
+void P2PMasterMetricManager::inc_total_file_capacity(int64_t val) {
     file_total_capacity_.inc(val);
 }
-void P2PMasterMetricManager::DecTotalFileCapacity(int64_t val) {
+void P2PMasterMetricManager::dec_total_file_capacity(int64_t val) {
     file_total_capacity_.dec(val);
 }
 
-int64_t P2PMasterMetricManager::GetAllocatedFileSize() {
+int64_t P2PMasterMetricManager::get_allocated_file_size() {
     return file_allocated_size_.value();
 }
 
-int64_t P2PMasterMetricManager::GetTotalFileCapacity() {
+int64_t P2PMasterMetricManager::get_total_file_capacity() {
     return file_total_capacity_.value();
 }
 
-double P2PMasterMetricManager::GetGlobalFileUsedRatio(void) {
+double P2PMasterMetricManager::get_global_file_used_ratio(void) {
     double allocated = file_allocated_size_.value();
     double capacity = file_total_capacity_.value();
     if (capacity == 0) {
@@ -394,322 +394,323 @@ double P2PMasterMetricManager::GetGlobalFileUsedRatio(void) {
 }
 
 // Key/Value Metrics
-void P2PMasterMetricManager::IncKeyCount(int64_t val) { key_count_.inc(val); }
-void P2PMasterMetricManager::DecKeyCount(int64_t val) { key_count_.dec(val); }
+void P2PMasterMetricManager::inc_key_count(int64_t val) { key_count_.inc(val); }
+void P2PMasterMetricManager::dec_key_count(int64_t val) { key_count_.dec(val); }
 
-void P2PMasterMetricManager::ObserveValueSize(int64_t size) {
+void P2PMasterMetricManager::observe_value_size(int64_t size) {
     value_size_distribution_.observe(size);
 }
 
-int64_t P2PMasterMetricManager::GetKeyCount() { return key_count_.value(); }
+int64_t P2PMasterMetricManager::get_key_count() { return key_count_.value(); }
 
 // Cluster Metrics
-void P2PMasterMetricManager::IncActiveClients(int64_t val) {
+void P2PMasterMetricManager::inc_active_clients(int64_t val) {
     active_clients_.inc(val);
 }
 
-void P2PMasterMetricManager::DecActiveClients(int64_t val) {
+void P2PMasterMetricManager::dec_active_clients(int64_t val) {
     active_clients_.dec(val);
 }
 
-int64_t P2PMasterMetricManager::GetActiveClients() {
+int64_t P2PMasterMetricManager::get_active_clients() {
     return active_clients_.value();
 }
 
 // Client RPC Metrics (requests / failures)
-void P2PMasterMetricManager::IncRegisterClientRequests(int64_t val) {
+void P2PMasterMetricManager::inc_register_client_requests(int64_t val) {
     register_client_requests_.inc(val);
 }
-void P2PMasterMetricManager::IncRegisterClientFailures(int64_t val) {
+void P2PMasterMetricManager::inc_register_client_failures(int64_t val) {
     register_client_failures_.inc(val);
 }
-void P2PMasterMetricManager::IncUnregisterClientRequests(int64_t val) {
+void P2PMasterMetricManager::inc_unregister_client_requests(int64_t val) {
     unregister_client_requests_.inc(val);
 }
-void P2PMasterMetricManager::IncUnregisterClientFailures(int64_t val) {
+void P2PMasterMetricManager::inc_unregister_client_failures(int64_t val) {
     unregister_client_failures_.inc(val);
 }
 
 // Client Lifecycle Metrics
-void P2PMasterMetricManager::IncClientsDisconnectedTotal(int64_t val) {
+void P2PMasterMetricManager::inc_clients_disconnected_total(int64_t val) {
     clients_disconnected_total_.inc(val);
 }
-void P2PMasterMetricManager::IncClientsRecoveredTotal(int64_t val) {
+void P2PMasterMetricManager::inc_clients_recovered_total(int64_t val) {
     clients_recovered_total_.inc(val);
 }
-void P2PMasterMetricManager::IncClientsCrashedTotal(int64_t val) {
+void P2PMasterMetricManager::inc_clients_crashed_total(int64_t val) {
     clients_crashed_total_.inc(val);
 }
-int64_t P2PMasterMetricManager::GetRegisterClientRequests() {
+int64_t P2PMasterMetricManager::get_register_client_requests() {
     return register_client_requests_.value();
 }
-int64_t P2PMasterMetricManager::GetRegisterClientFailures() {
+int64_t P2PMasterMetricManager::get_register_client_failures() {
     return register_client_failures_.value();
 }
-int64_t P2PMasterMetricManager::GetUnregisterClientRequests() {
+int64_t P2PMasterMetricManager::get_unregister_client_requests() {
     return unregister_client_requests_.value();
 }
-int64_t P2PMasterMetricManager::GetUnregisterClientFailures() {
+int64_t P2PMasterMetricManager::get_unregister_client_failures() {
     return unregister_client_failures_.value();
 }
-int64_t P2PMasterMetricManager::GetClientsDisconnectedTotal() {
+int64_t P2PMasterMetricManager::get_clients_disconnected_total() {
     return clients_disconnected_total_.value();
 }
-int64_t P2PMasterMetricManager::GetClientsRecoveredTotal() {
+int64_t P2PMasterMetricManager::get_clients_recovered_total() {
     return clients_recovered_total_.value();
 }
-int64_t P2PMasterMetricManager::GetClientsCrashedTotal() {
+int64_t P2PMasterMetricManager::get_clients_crashed_total() {
     return clients_crashed_total_.value();
 }
 
 // Operation Statistics (Counters)
-void P2PMasterMetricManager::IncExistKeyRequests(int64_t val) {
+void P2PMasterMetricManager::inc_exist_key_requests(int64_t val) {
     exist_key_requests_.inc(val);
 }
 
-void P2PMasterMetricManager::IncExistKeyFailures(int64_t val) {
+void P2PMasterMetricManager::inc_exist_key_failures(int64_t val) {
     exist_key_failures_.inc(val);
 }
 
-void P2PMasterMetricManager::IncGetReadRouteRequests(int64_t val) {
+void P2PMasterMetricManager::inc_get_read_route_requests(int64_t val) {
     get_read_route_requests_.inc(val);
 }
 
-void P2PMasterMetricManager::IncGetReadRouteFailures(int64_t val) {
+void P2PMasterMetricManager::inc_get_read_route_failures(int64_t val) {
     get_read_route_failures_.inc(val);
 }
 
-void P2PMasterMetricManager::IncGetReadRouteByRegexRequests(int64_t val) {
+void P2PMasterMetricManager::inc_get_read_route_by_regex_requests(int64_t val) {
     get_read_route_by_regex_requests_.inc(val);
 }
 
-void P2PMasterMetricManager::IncGetReadRouteByRegexFailures(int64_t val) {
+void P2PMasterMetricManager::inc_get_read_route_by_regex_failures(int64_t val) {
     get_read_route_by_regex_failures_.inc(val);
 }
 
-void P2PMasterMetricManager::IncRemoveRequests(int64_t val) {
+void P2PMasterMetricManager::inc_remove_requests(int64_t val) {
     remove_requests_.inc(val);
 }
 
-void P2PMasterMetricManager::IncRemoveFailures(int64_t val) {
+void P2PMasterMetricManager::inc_remove_failures(int64_t val) {
     remove_failures_.inc(val);
 }
 
-void P2PMasterMetricManager::IncRemoveByRegexRequests(int64_t val) {
+void P2PMasterMetricManager::inc_remove_by_regex_requests(int64_t val) {
     remove_by_regex_requests_.inc(val);
 }
 
-void P2PMasterMetricManager::IncRemoveByRegexFailures(int64_t val) {
+void P2PMasterMetricManager::inc_remove_by_regex_failures(int64_t val) {
     remove_by_regex_failures_.inc(val);
 }
-void P2PMasterMetricManager::IncRemoveAllRequests(int64_t val) {
+void P2PMasterMetricManager::inc_remove_all_requests(int64_t val) {
     remove_all_requests_.inc(val);
 }
-void P2PMasterMetricManager::IncRemoveAllFailures(int64_t val) {
+void P2PMasterMetricManager::inc_remove_all_failures(int64_t val) {
     remove_all_failures_.inc(val);
 }
 
-void P2PMasterMetricManager::IncMountSegmentRequests(int64_t val) {
+void P2PMasterMetricManager::inc_mount_segment_requests(int64_t val) {
     mount_segment_requests_.inc(val);
 }
 
-void P2PMasterMetricManager::IncMountSegmentFailures(int64_t val) {
+void P2PMasterMetricManager::inc_mount_segment_failures(int64_t val) {
     mount_segment_failures_.inc(val);
 }
 
-void P2PMasterMetricManager::IncUnmountSegmentRequests(int64_t val) {
+void P2PMasterMetricManager::inc_unmount_segment_requests(int64_t val) {
     unmount_segment_requests_.inc(val);
 }
 
-void P2PMasterMetricManager::IncUnmountSegmentFailures(int64_t val) {
+void P2PMasterMetricManager::inc_unmount_segment_failures(int64_t val) {
     unmount_segment_failures_.inc(val);
 }
 
-void P2PMasterMetricManager::IncHeartbeatRequests(int64_t val) {
+void P2PMasterMetricManager::inc_heartbeat_requests(int64_t val) {
     heartbeat_requests_.inc(val);
 }
 
-void P2PMasterMetricManager::IncHeartbeatFailures(int64_t val) {
+void P2PMasterMetricManager::inc_heartbeat_failures(int64_t val) {
     heartbeat_failures_.inc(val);
 }
 
 // Batch Operation Statistics (Counters)
-void P2PMasterMetricManager::IncBatchExistKeyRequests(int64_t items) {
+void P2PMasterMetricManager::inc_batch_exist_key_requests(int64_t items) {
     batch_exist_key_requests_.inc(1);
     batch_exist_key_items_.inc(items);
 }
-void P2PMasterMetricManager::IncBatchExistKeyFailures(int64_t failed_items) {
+void P2PMasterMetricManager::inc_batch_exist_key_failures(
+    int64_t failed_items) {
     batch_exist_key_failures_.inc(1);
     batch_exist_key_failed_items_.inc(failed_items);
 }
-void P2PMasterMetricManager::IncBatchExistKeyPartialSuccess(
+void P2PMasterMetricManager::inc_batch_exist_key_partial_success(
     int64_t failed_items) {
     batch_exist_key_partial_successes_.inc(1);
     batch_exist_key_failed_items_.inc(failed_items);
 }
-void P2PMasterMetricManager::IncBatchQueryIpRequests(int64_t items) {
+void P2PMasterMetricManager::inc_batch_query_ip_requests(int64_t items) {
     batch_query_ip_requests_.inc(1);
     batch_query_ip_items_.inc(items);
 }
-void P2PMasterMetricManager::IncBatchQueryIpFailures(int64_t failed_items) {
+void P2PMasterMetricManager::inc_batch_query_ip_failures(int64_t failed_items) {
     batch_query_ip_failures_.inc(1);
     batch_query_ip_failed_items_.inc(failed_items);
 }
-void P2PMasterMetricManager::IncBatchQueryIpPartialSuccess(
+void P2PMasterMetricManager::inc_batch_query_ip_partial_success(
     int64_t failed_items) {
     batch_query_ip_partial_successes_.inc(1);
     batch_query_ip_failed_items_.inc(failed_items);
 }
-void P2PMasterMetricManager::IncBatchGetReadRouteRequests(int64_t items) {
+void P2PMasterMetricManager::inc_batch_get_read_route_requests(int64_t items) {
     batch_get_read_route_requests_.inc(1);
     batch_get_read_route_items_.inc(items);
 }
-void P2PMasterMetricManager::IncBatchGetReadRouteFailures(
+void P2PMasterMetricManager::inc_batch_get_read_route_failures(
     int64_t failed_items) {
     batch_get_read_route_failures_.inc(1);
     batch_get_read_route_failed_items_.inc(failed_items);
 }
-void P2PMasterMetricManager::IncBatchGetReadRoutePartialSuccess(
+void P2PMasterMetricManager::inc_batch_get_read_route_partial_success(
     int64_t failed_items) {
     batch_get_read_route_partial_successes_.inc(1);
     batch_get_read_route_failed_items_.inc(failed_items);
 }
 
 // Operation Statistics Getters
-int64_t P2PMasterMetricManager::GetGetReadRouteRequests() {
+int64_t P2PMasterMetricManager::get_get_read_route_requests() {
     return get_read_route_requests_.value();
 }
 
-int64_t P2PMasterMetricManager::GetGetReadRouteFailures() {
+int64_t P2PMasterMetricManager::get_get_read_route_failures() {
     return get_read_route_failures_.value();
 }
 
-int64_t P2PMasterMetricManager::GetGetReadRouteByRegexRequests() {
+int64_t P2PMasterMetricManager::get_get_read_route_by_regex_requests() {
     return get_read_route_by_regex_requests_.value();
 }
 
-int64_t P2PMasterMetricManager::GetGetReadRouteByRegexFailures() {
+int64_t P2PMasterMetricManager::get_get_read_route_by_regex_failures() {
     return get_read_route_by_regex_failures_.value();
 }
 
-int64_t P2PMasterMetricManager::GetExistKeyRequests() {
+int64_t P2PMasterMetricManager::get_exist_key_requests() {
     return exist_key_requests_.value();
 }
 
-int64_t P2PMasterMetricManager::GetExistKeyFailures() {
+int64_t P2PMasterMetricManager::get_exist_key_failures() {
     return exist_key_failures_.value();
 }
 
-int64_t P2PMasterMetricManager::GetRemoveByRegexRequests() {
+int64_t P2PMasterMetricManager::get_remove_by_regex_requests() {
     return remove_by_regex_requests_.value();
 }
 
-int64_t P2PMasterMetricManager::GetRemoveByRegexFailures() {
+int64_t P2PMasterMetricManager::get_remove_by_regex_failures() {
     return remove_by_regex_failures_.value();
 }
 
-int64_t P2PMasterMetricManager::GetRemoveRequests() {
+int64_t P2PMasterMetricManager::get_remove_requests() {
     return remove_requests_.value();
 }
 
-int64_t P2PMasterMetricManager::GetRemoveFailures() {
+int64_t P2PMasterMetricManager::get_remove_failures() {
     return remove_failures_.value();
 }
 
-int64_t P2PMasterMetricManager::GetRemoveAllRequests() {
+int64_t P2PMasterMetricManager::get_remove_all_requests() {
     return remove_all_requests_.value();
 }
 
-int64_t P2PMasterMetricManager::GetRemoveAllFailures() {
+int64_t P2PMasterMetricManager::get_remove_all_failures() {
     return remove_all_failures_.value();
 }
 
-int64_t P2PMasterMetricManager::GetMountSegmentRequests() {
+int64_t P2PMasterMetricManager::get_mount_segment_requests() {
     return mount_segment_requests_.value();
 }
 
-int64_t P2PMasterMetricManager::GetMountSegmentFailures() {
+int64_t P2PMasterMetricManager::get_mount_segment_failures() {
     return mount_segment_failures_.value();
 }
 
-int64_t P2PMasterMetricManager::GetUnmountSegmentRequests() {
+int64_t P2PMasterMetricManager::get_unmount_segment_requests() {
     return unmount_segment_requests_.value();
 }
 
-int64_t P2PMasterMetricManager::GetUnmountSegmentFailures() {
+int64_t P2PMasterMetricManager::get_unmount_segment_failures() {
     return unmount_segment_failures_.value();
 }
 
-int64_t P2PMasterMetricManager::GetHeartbeatRequests() {
+int64_t P2PMasterMetricManager::get_heartbeat_requests() {
     return heartbeat_requests_.value();
 }
 
-int64_t P2PMasterMetricManager::GetHeartbeatFailures() {
+int64_t P2PMasterMetricManager::get_heartbeat_failures() {
     return heartbeat_failures_.value();
 }
 
-int64_t P2PMasterMetricManager::GetBatchExistKeyRequests() {
+int64_t P2PMasterMetricManager::get_batch_exist_key_requests() {
     return batch_exist_key_requests_.value();
 }
 
-int64_t P2PMasterMetricManager::GetBatchExistKeyFailures() {
+int64_t P2PMasterMetricManager::get_batch_exist_key_failures() {
     return batch_exist_key_failures_.value();
 }
 
-int64_t P2PMasterMetricManager::GetBatchExistKeyPartialSuccesses() {
+int64_t P2PMasterMetricManager::get_batch_exist_key_partial_successes() {
     return batch_exist_key_partial_successes_.value();
 }
 
-int64_t P2PMasterMetricManager::GetBatchExistKeyItems() {
+int64_t P2PMasterMetricManager::get_batch_exist_key_items() {
     return batch_exist_key_items_.value();
 }
 
-int64_t P2PMasterMetricManager::GetBatchExistKeyFailedItems() {
+int64_t P2PMasterMetricManager::get_batch_exist_key_failed_items() {
     return batch_exist_key_failed_items_.value();
 }
 
-int64_t P2PMasterMetricManager::GetBatchQueryIpRequests() {
+int64_t P2PMasterMetricManager::get_batch_query_ip_requests() {
     return batch_query_ip_requests_.value();
 }
 
-int64_t P2PMasterMetricManager::GetBatchQueryIpFailures() {
+int64_t P2PMasterMetricManager::get_batch_query_ip_failures() {
     return batch_query_ip_failures_.value();
 }
 
-int64_t P2PMasterMetricManager::GetBatchQueryIpPartialSuccesses() {
+int64_t P2PMasterMetricManager::get_batch_query_ip_partial_successes() {
     return batch_query_ip_partial_successes_.value();
 }
 
-int64_t P2PMasterMetricManager::GetBatchQueryIpItems() {
+int64_t P2PMasterMetricManager::get_batch_query_ip_items() {
     return batch_query_ip_items_.value();
 }
 
-int64_t P2PMasterMetricManager::GetBatchQueryIpFailedItems() {
+int64_t P2PMasterMetricManager::get_batch_query_ip_failed_items() {
     return batch_query_ip_failed_items_.value();
 }
 
-int64_t P2PMasterMetricManager::GetBatchGetReadRouteRequests() {
+int64_t P2PMasterMetricManager::get_batch_get_read_route_requests() {
     return batch_get_read_route_requests_.value();
 }
 
-int64_t P2PMasterMetricManager::GetBatchGetReadRouteFailures() {
+int64_t P2PMasterMetricManager::get_batch_get_read_route_failures() {
     return batch_get_read_route_failures_.value();
 }
 
-int64_t P2PMasterMetricManager::GetBatchGetReadRoutePartialSuccesses() {
+int64_t P2PMasterMetricManager::get_batch_get_read_route_partial_successes() {
     return batch_get_read_route_partial_successes_.value();
 }
 
-int64_t P2PMasterMetricManager::GetBatchGetReadRouteItems() {
+int64_t P2PMasterMetricManager::get_batch_get_read_route_items() {
     return batch_get_read_route_items_.value();
 }
 
-int64_t P2PMasterMetricManager::GetBatchGetReadRouteFailedItems() {
+int64_t P2PMasterMetricManager::get_batch_get_read_route_failed_items() {
     return batch_get_read_route_failed_items_.value();
 }
 
 // --- Serialization ---
-std::string P2PMasterMetricManager::SerializeMetrics() {
+std::string P2PMasterMetricManager::serialize_metrics() {
     // Note: Following Prometheus style, metrics with value 0 that haven't
     // changed will not be included in the output. If all metrics are 0 and
     // unchanged, this function will return an empty string.
@@ -794,14 +795,14 @@ std::string P2PMasterMetricManager::SerializeMetrics() {
     serialize_metric(component_info_);
 
     std::string cluster_part;
-    client_metrics_aggregator_.Serialize(cluster_part);
+    client_metrics_aggregator_.serialize(cluster_part);
     ss << cluster_part;
 
     return ss.str();
 }
 
 // --- Human-Readable Summary ---
-std::string P2PMasterMetricManager::GetSummaryString() {
+std::string P2PMasterMetricManager::get_summary_string() {
     std::stringstream ss;
 
     // --- Get current values ---
@@ -946,7 +947,7 @@ std::string P2PMasterMetricManager::GetSummaryString() {
 
     summary += " | ";
     summary += arch_ss.str();
-    summary += client_metrics_aggregator_.Summary();
+    summary += client_metrics_aggregator_.summary();
     return summary;
 }
 
@@ -972,122 +973,122 @@ void P2PMasterMetricManager::update_arch_metrics_for_zero_output_() {
 }
 
 // Operation Statistics (Counters)
-void P2PMasterMetricManager::IncGetWriteRouteRequests(int64_t val) {
+void P2PMasterMetricManager::inc_get_write_route_requests(int64_t val) {
     get_write_route_requests_.inc(val);
 }
-void P2PMasterMetricManager::IncGetWriteRouteFailures(int64_t val) {
+void P2PMasterMetricManager::inc_get_write_route_failures(int64_t val) {
     get_write_route_failures_.inc(val);
 }
-void P2PMasterMetricManager::IncPublishRouteRequests(int64_t val) {
+void P2PMasterMetricManager::inc_publish_route_requests(int64_t val) {
     publish_route_requests_.inc(val);
 }
-void P2PMasterMetricManager::IncPublishRouteFailures(int64_t val) {
+void P2PMasterMetricManager::inc_publish_route_failures(int64_t val) {
     publish_route_failures_.inc(val);
 }
-void P2PMasterMetricManager::IncWithdrawRouteRequests(int64_t val) {
+void P2PMasterMetricManager::inc_withdraw_route_requests(int64_t val) {
     withdraw_route_requests_.inc(val);
 }
-void P2PMasterMetricManager::IncWithdrawRouteFailures(int64_t val) {
+void P2PMasterMetricManager::inc_withdraw_route_failures(int64_t val) {
     withdraw_route_failures_.inc(val);
 }
 
 // Batch Operation Statistics (Counters)
-void P2PMasterMetricManager::IncBatchWithdrawRouteRequests(int64_t items) {
+void P2PMasterMetricManager::inc_batch_withdraw_route_requests(int64_t items) {
     batch_withdraw_route_requests_.inc(1);
     batch_withdraw_route_items_.inc(items);
 }
-void P2PMasterMetricManager::IncBatchWithdrawRouteFailures(
+void P2PMasterMetricManager::inc_batch_withdraw_route_failures(
     int64_t failed_items) {
     batch_withdraw_route_failures_.inc(1);
     batch_withdraw_route_failed_items_.inc(failed_items);
 }
-void P2PMasterMetricManager::IncBatchWithdrawRoutePartialSuccess(
+void P2PMasterMetricManager::inc_batch_withdraw_route_partial_success(
     int64_t failed_items) {
     batch_withdraw_route_partial_successes_.inc(1);
     batch_withdraw_route_failed_items_.inc(failed_items);
 }
-void P2PMasterMetricManager::IncBatchGetWriteRouteRequests(int64_t items) {
+void P2PMasterMetricManager::inc_batch_get_write_route_requests(int64_t items) {
     batch_get_write_route_requests_.inc(1);
     batch_get_write_route_items_.inc(items);
 }
-void P2PMasterMetricManager::IncBatchGetWriteRouteFailures(
+void P2PMasterMetricManager::inc_batch_get_write_route_failures(
     int64_t failed_items) {
     batch_get_write_route_failures_.inc(1);
     batch_get_write_route_failed_items_.inc(failed_items);
 }
-void P2PMasterMetricManager::IncBatchGetWriteRoutePartialSuccess(
+void P2PMasterMetricManager::inc_batch_get_write_route_partial_success(
     int64_t failed_items) {
     batch_get_write_route_partial_successes_.inc(1);
     batch_get_write_route_failed_items_.inc(failed_items);
 }
 
-void P2PMasterMetricManager::UpdateClientMetrics(
+void P2PMasterMetricManager::update_client_metrics(
     const UUID& client_id, const ClientMetricSnapshot& snapshot) {
-    client_metrics_aggregator_.Update(client_id, snapshot);
+    client_metrics_aggregator_.update(client_id, snapshot);
 }
 
-void P2PMasterMetricManager::OnClientRemoved(const UUID& client_id) {
-    client_metrics_aggregator_.OnClientRemoved(client_id);
+void P2PMasterMetricManager::on_client_removed(const UUID& client_id) {
+    client_metrics_aggregator_.on_client_removed(client_id);
 }
 
 // Operation Statistics Getters
-int64_t P2PMasterMetricManager::GetGetWriteRouteRequests() {
+int64_t P2PMasterMetricManager::get_get_write_route_requests() {
     return get_write_route_requests_.value();
 }
-int64_t P2PMasterMetricManager::GetGetWriteRouteFailures() {
+int64_t P2PMasterMetricManager::get_get_write_route_failures() {
     return get_write_route_failures_.value();
 }
-int64_t P2PMasterMetricManager::GetPublishRouteRequests() {
+int64_t P2PMasterMetricManager::get_publish_route_requests() {
     return publish_route_requests_.value();
 }
-int64_t P2PMasterMetricManager::GetPublishRouteFailures() {
+int64_t P2PMasterMetricManager::get_publish_route_failures() {
     return publish_route_failures_.value();
 }
-int64_t P2PMasterMetricManager::GetWithdrawRouteRequests() {
+int64_t P2PMasterMetricManager::get_withdraw_route_requests() {
     return withdraw_route_requests_.value();
 }
-int64_t P2PMasterMetricManager::GetWithdrawRouteFailures() {
+int64_t P2PMasterMetricManager::get_withdraw_route_failures() {
     return withdraw_route_failures_.value();
 }
 
 // Batch Operation Statistics Getters
-int64_t P2PMasterMetricManager::GetBatchWithdrawRouteRequests() {
+int64_t P2PMasterMetricManager::get_batch_withdraw_route_requests() {
     return batch_withdraw_route_requests_.value();
 }
 
-int64_t P2PMasterMetricManager::GetBatchWithdrawRouteFailures() {
+int64_t P2PMasterMetricManager::get_batch_withdraw_route_failures() {
     return batch_withdraw_route_failures_.value();
 }
 
-int64_t P2PMasterMetricManager::GetBatchWithdrawRoutePartialSuccesses() {
+int64_t P2PMasterMetricManager::get_batch_withdraw_route_partial_successes() {
     return batch_withdraw_route_partial_successes_.value();
 }
 
-int64_t P2PMasterMetricManager::GetBatchWithdrawRouteItems() {
+int64_t P2PMasterMetricManager::get_batch_withdraw_route_items() {
     return batch_withdraw_route_items_.value();
 }
 
-int64_t P2PMasterMetricManager::GetBatchWithdrawRouteFailedItems() {
+int64_t P2PMasterMetricManager::get_batch_withdraw_route_failed_items() {
     return batch_withdraw_route_failed_items_.value();
 }
 
-int64_t P2PMasterMetricManager::GetBatchGetWriteRouteRequests() {
+int64_t P2PMasterMetricManager::get_batch_get_write_route_requests() {
     return batch_get_write_route_requests_.value();
 }
 
-int64_t P2PMasterMetricManager::GetBatchGetWriteRouteFailures() {
+int64_t P2PMasterMetricManager::get_batch_get_write_route_failures() {
     return batch_get_write_route_failures_.value();
 }
 
-int64_t P2PMasterMetricManager::GetBatchGetWriteRoutePartialSuccesses() {
+int64_t P2PMasterMetricManager::get_batch_get_write_route_partial_successes() {
     return batch_get_write_route_partial_successes_.value();
 }
 
-int64_t P2PMasterMetricManager::GetBatchGetWriteRouteItems() {
+int64_t P2PMasterMetricManager::get_batch_get_write_route_items() {
     return batch_get_write_route_items_.value();
 }
 
-int64_t P2PMasterMetricManager::GetBatchGetWriteRouteFailedItems() {
+int64_t P2PMasterMetricManager::get_batch_get_write_route_failed_items() {
     return batch_get_write_route_failed_items_.value();
 }
 

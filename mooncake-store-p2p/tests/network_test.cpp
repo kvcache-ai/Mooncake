@@ -93,8 +93,8 @@ TEST(UtilsTest, AutoPortBinderMultipleInstances) {
     AutoPortBinder binder1;
     AutoPortBinder binder2;
 
-    int port1 = binder1.GetPort();
-    int port2 = binder2.GetPort();
+    int port1 = binder1.get_port();
+    int port2 = binder2.get_port();
 
     EXPECT_GT(port1, 0);
     EXPECT_GT(port2, 0);
@@ -125,7 +125,7 @@ TEST(UtilsTest, AutoPortBinderRAII) {
     int port;
     {
         AutoPortBinder binder;
-        port = binder.GetPort();
+        port = binder.get_port();
         EXPECT_GT(port, 0);  // Should successfully get a port
 
         // Try to bind to the same port - should fail due to conflict
@@ -165,7 +165,7 @@ TEST(UtilsTest, AutoPortBinderRAII) {
 TEST(UtilsTest, AutoPortBinderCustomRange) {
     // Test custom port range
     AutoPortBinder binder(50000, 50100);
-    int port = binder.GetPort();
+    int port = binder.get_port();
 
     EXPECT_GE(port, 50000);
     EXPECT_LE(port, 50100);
@@ -201,9 +201,9 @@ TEST(UtilsTest, AutoPortBinderRebindRecoversAndReleasesPort) {
     {
         // A single-port range makes the conflict deterministic.
         AutoPortBinder binder(port, port);
-        ASSERT_EQ(binder.GetPort(), -1);
-        ASSERT_EQ(binder.Rebind(), -1);
-        EXPECT_EQ(binder.GetPort(), -1);
+        ASSERT_EQ(binder.get_port(), -1);
+        ASSERT_EQ(binder.rebind(), -1);
+        EXPECT_EQ(binder.get_port(), -1);
 
         const int close_result = close(occupied.fd);
         occupied.fd = -1;
@@ -212,8 +212,8 @@ TEST(UtilsTest, AutoPortBinderRebindRecoversAndReleasesPort) {
         // Recover from failure, then rebind an already reserved port.
         for (int attempt = 0; attempt < 2; ++attempt) {
             SCOPED_TRACE(attempt);
-            ASSERT_EQ(binder.Rebind(), port);
-            EXPECT_EQ(binder.GetPort(), port);
+            ASSERT_EQ(binder.rebind(), port);
+            EXPECT_EQ(binder.get_port(), port);
 
             const int bind_result = bind(
                 probe.fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));

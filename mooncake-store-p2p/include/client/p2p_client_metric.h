@@ -29,9 +29,9 @@ struct P2PMasterClientMetric {
     ylt::metric::hybrid_counter_1t rpc_count;
     ylt::metric::hybrid_histogram_1t rpc_latency;
 
-    void Serialize(std::string& str);
+    void serialize(std::string& str);
 
-    std::string SummaryMetrics();
+    std::string summary_metrics();
 };
 
 // Read/write data metrics (per single-op dimension)
@@ -55,12 +55,12 @@ struct DataMetric {
     explicit DataMetric(const std::string& prefix,
                         const std::map<std::string, std::string>& labels = {});
 
-    void Serialize(std::string& str);
-    std::string SummaryMetrics();
+    void serialize(std::string& str);
+    std::string summary_metrics();
 
-    void RecordGet(int64_t elapsed_us, ErrorCode err, uint64_t bytes);
+    void record_get(int64_t elapsed_us, ErrorCode err, uint64_t bytes);
 
-    void RecordPut(int64_t elapsed_us, ErrorCode err, uint64_t bytes);
+    void record_put(int64_t elapsed_us, ErrorCode err, uint64_t bytes);
 
    protected:
     void append_get_put_summary_(std::ostream& ss);
@@ -74,8 +74,8 @@ struct RequestMetric : public DataMetric {
         const std::string& prefix,
         const std::map<std::string, std::string>& labels = {});
 
-    void Serialize(std::string& str);
-    std::string SummaryMetrics();
+    void serialize(std::string& str);
+    std::string summary_metrics();
 };
 
 // Remote data metrics = DataMetric + retry counters (retries only happen on
@@ -88,8 +88,8 @@ struct RemoteRequestMetric : public DataMetric {
         const std::string& prefix,
         const std::map<std::string, std::string>& labels = {});
 
-    void Serialize(std::string& str);
-    std::string SummaryMetrics();
+    void serialize(std::string& str);
+    std::string summary_metrics();
 };
 
 // Rollback metrics (WriteRevoke / UnPinKey).
@@ -108,8 +108,8 @@ struct RollbackMetric {
         const std::string& prefix,
         const std::map<std::string, std::string>& labels = {});
 
-    void Serialize(std::string& str);
-    std::string SummaryMetrics();
+    void serialize(std::string& str);
+    std::string summary_metrics();
 };
 
 // Per-RPC metrics for peer incoming handlers.
@@ -123,8 +123,8 @@ struct RpcHandlerMetric {
                      const std::string& rpc_name,
                      const std::map<std::string, std::string>& labels = {});
 
-    void Serialize(std::string& str);
-    std::string SummaryLine(const std::string& display_name);
+    void serialize(std::string& str);
+    std::string summary_line(const std::string& display_name);
 };
 
 // Read-semantics peer RPC metrics (ReadRemoteData, PinKey).
@@ -136,8 +136,8 @@ struct ReadRpcHandlerMetric : RpcHandlerMetric {
                          const std::string& rpc_name,
                          const std::map<std::string, std::string>& labels = {});
 
-    void Serialize(std::string& str);
-    std::string SummaryLine(const std::string& display_name);
+    void serialize(std::string& str);
+    std::string summary_line(const std::string& display_name);
 };
 
 struct PeerRequestMetrics {
@@ -155,8 +155,8 @@ struct PeerRequestMetrics {
         const std::string& prefix = "mooncake_p2p_peer",
         const std::map<std::string, std::string>& labels = {});
 
-    void Serialize(std::string& str);
-    std::string SummaryMetrics();
+    void serialize(std::string& str);
+    std::string summary_metrics();
 };
 
 // Per-tier storage metrics (key count / capacity / current usage).
@@ -203,27 +203,27 @@ struct TierMetric {
      *        owner and return zero after expiry: externally retained metrics
      *        and the reporting thread may outlive the storage owner.
      */
-    void RegisterTier(const UUID& tier_id, const std::string& label,
-                      MemoryType memory_type, int priority, size_t capacity,
-                      TierUsageFn usage);
+    void register_tier(const UUID& tier_id, const std::string& label,
+                       MemoryType memory_type, int priority, size_t capacity,
+                       TierUsageFn usage);
 
     // Stop sampling and wait for any current usage callback before freeing
     // storage. Keeps metric series available to externally retained sinks.
-    void UnregisterTierUsage(const UUID& tier_id);
+    void unregister_tier_usage(const UUID& tier_id);
 
     /** True once a tier id has a series. Lets a caller avoid double work. */
-    bool HasTier(const UUID& tier_id) const;
+    bool has_tier(const UUID& tier_id) const;
 
-    void OnReplicaAdded(const UUID& tier_id);
-    void OnReplicaRemoved(const UUID& tier_id);
+    void on_replica_added(const UUID& tier_id);
+    void on_replica_removed(const UUID& tier_id);
 
-    void OnEvicted(const UUID& tier_id);
+    void on_evicted(const UUID& tier_id);
     // OnMoved classifies by priority: down = offload, up = onboard, both
     // counted on the source tier.
-    void OnMoved(const UUID& source_tier, const UUID& dest_tier);
+    void on_moved(const UUID& source_tier, const UUID& dest_tier);
 
-    void Serialize(std::string& str);
-    std::string SummaryMetrics();
+    void serialize(std::string& str);
+    std::string summary_metrics();
 
    private:
     struct TierEntry {
@@ -252,12 +252,12 @@ struct KeyRetentionMetric {
             std::chrono::steady_clock::now());
 
     // Data path hooks: lock-free, O(1).
-    void OnKeyCreated(std::chrono::steady_clock::time_point birth);
-    void OnKeyRemoved(std::chrono::steady_clock::time_point birth);
+    void on_key_created(std::chrono::steady_clock::time_point birth);
+    void on_key_removed(std::chrono::steady_clock::time_point birth);
 
-    KeyRetentionSnapshot Snapshot();
-    void Serialize(std::string& str);
-    std::string SummaryMetrics();
+    KeyRetentionSnapshot snapshot();
+    void serialize(std::string& str);
+    std::string summary_metrics();
 
    private:
     void collect_buckets_(std::vector<int64_t>& live_age_buckets,
@@ -295,12 +295,12 @@ struct KeyRetentionMetric {
 // Keep these totals internal to avoid exporting a second set of delete metrics.
 class RemoveRequestMetric {
    public:
-    void Record(bool success) {
+    void record(bool success) {
         auto& counter = success ? successes_ : failures_;
         counter.fetch_add(1, std::memory_order_relaxed);
     }
 
-    RemoveCounts Snapshot() const {
+    RemoveCounts snapshot() const {
         // Count each outcome once, even if a deletion finishes during the read.
         const auto failures = failures_.load(std::memory_order_relaxed);
         const auto successes = successes_.load(std::memory_order_relaxed);
@@ -335,7 +335,7 @@ struct P2PClientMetric {
     RemoveRequestMetric remove_by_regex;
 
    public:
-    static std::unique_ptr<P2PClientMetric> Create(
+    static std::unique_ptr<P2PClientMetric> create(
         const std::map<std::string, std::string>& labels = {});
 
     explicit P2PClientMetric(
@@ -343,15 +343,17 @@ struct P2PClientMetric {
         const std::map<std::string, std::string>& labels = {});
     ~P2PClientMetric();
 
-    uint64_t GetReportingInterval() const { return metrics_interval_seconds_; }
-    void StartMetricReporting(uint64_t interval_seconds);
+    uint64_t get_reporting_interval() const {
+        return metrics_interval_seconds_;
+    }
+    void start_metric_reporting(uint64_t interval_seconds);
     // Stop and join the reporter, then clear the reporting interval.
-    void StopMetricReporting();
+    void stop_metric_reporting();
 
-    ClientMetricSnapshot BuildSyncSnapshot();
+    ClientMetricSnapshot build_sync_snapshot();
 
-    void Serialize(std::string& str);
-    std::string SummaryMetrics();
+    void serialize(std::string& str);
+    std::string summary_metrics();
 
    private:
     std::jthread metrics_reporting_thread_;

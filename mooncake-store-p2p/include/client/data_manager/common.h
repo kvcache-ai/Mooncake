@@ -90,8 +90,8 @@ class AllocationFailureMetrics {
      * than inserting: inserting would break the "fixed after construction"
      * property that makes this lock-free.
      */
-    AllocationFailureCounters& For(const UUID& tiler_id,
-                                   AllocationSource source);
+    AllocationFailureCounters& counters_for(const UUID& tiler_id,
+                                            AllocationSource source);
 
    private:
     std::unordered_map<UUID,
@@ -115,12 +115,12 @@ class Clock {
    public:
     using time_point = std::chrono::steady_clock::time_point;
     virtual ~Clock() = default;
-    virtual time_point Now() const = 0;
+    virtual time_point now() const = 0;
 };
 
 class SteadyClock final : public Clock {
    public:
-    time_point Now() const override { return std::chrono::steady_clock::now(); }
+    time_point now() const override { return std::chrono::steady_clock::now(); }
 };
 
 /**
@@ -146,7 +146,7 @@ const char* ToString(LifecycleState state);
  * Stop drains without a timeout. Dropping the
  * handle without ever calling Wait() releases the guard, which is why Stop()
  * can bound its wait: after `stop_drain_timeout` it switches to Cancel mode,
- * every outstanding Guard reports IsUsable() == false, and their holders must
+ * every outstanding Guard reports is_usable() == false, and their holders must
  * fail with SHUTTING_DOWN without touching any tiler.
  */
 class LifecycleGate : public std::enable_shared_from_this<LifecycleGate> {
@@ -171,7 +171,7 @@ class LifecycleGate : public std::enable_shared_from_this<LifecycleGate> {
         ~Guard();
 
         /** False once Stop() gave up waiting and switched to Cancel mode. */
-        bool IsUsable() const;
+        bool is_usable() const;
         explicit operator bool() const { return owner_ != nullptr; }
 
        private:
@@ -182,24 +182,24 @@ class LifecycleGate : public std::enable_shared_from_this<LifecycleGate> {
     };
 
     /** SHUTTING_DOWN once Stop() has begun. */
-    tl::expected<Guard, ErrorCode> Acquire();
+    tl::expected<Guard, ErrorCode> acquire();
 
     /** @return false if a Stop was already in progress. */
-    bool BeginStop();
+    bool begin_stop();
 
-    /** @return false on timeout; the caller should then BeginCancel(). */
-    bool WaitForNoInflight(std::chrono::milliseconds timeout);
+    /** @return false on timeout; the caller should then begin_cancel(). */
+    bool wait_for_no_inflight(std::chrono::milliseconds timeout);
 
-    void WaitForNoInflight();
-    void BeginCancel();
-    bool IsCancelled() const;
-    void MarkStopped();
+    void wait_for_no_inflight();
+    void begin_cancel();
+    bool is_cancelled() const;
+    void mark_stopped();
 
     /** @return false if Destroy already ran (so callbacks fire only once). */
-    bool MarkDestroyed();
+    bool mark_destroyed();
 
-    LifecycleState State() const;
-    uint64_t InflightForTest() const;
+    LifecycleState state() const;
+    uint64_t inflight_for_test() const;
 
    private:
     friend class Guard;

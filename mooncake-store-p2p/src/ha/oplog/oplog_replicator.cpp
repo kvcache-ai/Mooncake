@@ -20,14 +20,14 @@ OpLogReplicator::OpLogReplicator(OpLogChangeNotifier* notifier,
     }
 }
 
-OpLogReplicator::~OpLogReplicator() { Stop(); }
+OpLogReplicator::~OpLogReplicator() { stop(); }
 
-void OpLogReplicator::Start() {
+void OpLogReplicator::start() {
     // Backward-compatible: start from the last processed sequence id.
-    (void)StartFromSequenceId(last_processed_sequence_id_.load());
+    (void)start_from_sequence_id(last_processed_sequence_id_.load());
 }
 
-bool OpLogReplicator::StartFromSequenceId(uint64_t start_seq_id) {
+bool OpLogReplicator::start_from_sequence_id(uint64_t start_seq_id) {
     if (running_.load()) {
         LOG(WARNING) << "OpLogReplicator is already running";
         return true;
@@ -36,7 +36,7 @@ bool OpLogReplicator::StartFromSequenceId(uint64_t start_seq_id) {
     apply_failure_reported_.store(false);
 
     auto on_entry = [this](const OpLogEntry& entry) {
-        if (applier_->ApplyOpLogEntry(entry)) {
+        if (applier_->apply_op_log_entry(entry)) {
             advance_last_processed_sequence_id_(entry.sequence_id);
         }
         report_apply_failure_if_needed_();
@@ -52,22 +52,22 @@ bool OpLogReplicator::StartFromSequenceId(uint64_t start_seq_id) {
 
     auto on_maintenance =
         [this](const std::vector<uint64_t>& missing_sequences) {
-            applier_->ConfirmMissingSequenceIds(missing_sequences);
-            applier_->ProcessPendingEntries();
+            applier_->confirm_missing_sequence_ids(missing_sequences);
+            applier_->process_pending_entries();
             report_apply_failure_if_needed_();
-            const uint64_t expected = applier_->GetExpectedSequenceId();
+            const uint64_t expected = applier_->get_expected_sequence_id();
             if (expected > 0) {
                 advance_last_processed_sequence_id_(expected - 1);
                 const int64_t latest =
-                    HAMetricManager::Instance().GetOplogLastSequenceId();
+                    HAMetricManager::instance().get_oplog_last_sequence_id();
                 const int64_t applied = static_cast<int64_t>(expected - 1);
-                HAMetricManager::Instance().SetOplogStandbyLag(
+                HAMetricManager::instance().set_oplog_standby_lag(
                     std::max<int64_t>(0, latest - applied));
             }
         };
 
     ErrorCode err =
-        notifier_->Start(start_seq_id, on_entry, on_error, on_maintenance);
+        notifier_->start(start_seq_id, on_entry, on_error, on_maintenance);
     if (err != ErrorCode::OK) {
         LOG(ERROR) << "Failed to start OpLogChangeNotifier, error="
                    << static_cast<int>(err);
@@ -80,13 +80,13 @@ bool OpLogReplicator::StartFromSequenceId(uint64_t start_seq_id) {
     return true;
 }
 
-void OpLogReplicator::Stop() {
+void OpLogReplicator::stop() {
     if (!running_.load()) {
         return;
     }
 
     running_.store(false);
-    notifier_->Stop();
+    notifier_->stop();
     LOG(INFO) << "OpLogReplicator stopped";
 }
 
@@ -100,20 +100,20 @@ void OpLogReplicator::advance_last_processed_sequence_id_(
 }
 
 void OpLogReplicator::report_apply_failure_if_needed_() {
-    if (applier_->IsHealthy() || apply_failure_reported_.exchange(true)) {
+    if (applier_->is_healthy() || apply_failure_reported_.exchange(true)) {
         return;
     }
     LOG(ERROR) << "OpLogReplicator: critical apply failure"
-               << ", sequence_id=" << applier_->GetFailedSequenceId();
+               << ", sequence_id=" << applier_->get_failed_sequence_id();
     notify_state_event_(StandbyEvent::FATAL_ERROR);
 }
 
-uint64_t OpLogReplicator::GetLastProcessedSequenceId() const {
+uint64_t OpLogReplicator::get_last_processed_sequence_id() const {
     return last_processed_sequence_id_.load();
 }
 
-bool OpLogReplicator::IsHealthy() const {
-    return running_.load() && notifier_->IsHealthy() && applier_->IsHealthy();
+bool OpLogReplicator::is_healthy() const {
+    return running_.load() && notifier_->is_healthy() && applier_->is_healthy();
 }
 
 }  // namespace mooncake

@@ -24,20 +24,20 @@ class LocalFsOpLogStore : public OpLogStore {
                                int poll_interval_ms = 1000);
     ~LocalFsOpLogStore();
 
-    ErrorCode Init() override;
-    ErrorCode WriteOpLog(const OpLogEntry& entry, bool sync = true) override;
-    ErrorCode ReadOpLog(uint64_t sequence_id, OpLogEntry& entry) override;
-    ErrorCode ReadOpLogSince(uint64_t start_sequence_id, size_t limit,
-                             std::vector<OpLogEntry>& entries) override;
-    ErrorCode GetLatestSequenceId(uint64_t& sequence_id) override;
-    ErrorCode GetMaxSequenceId(uint64_t& sequence_id) override;
-    ErrorCode UpdateLatestSequenceId(uint64_t sequence_id) override;
-    ErrorCode RecordSnapshotSequenceId(const std::string& snapshot_id,
-                                       uint64_t sequence_id) override;
-    ErrorCode GetSnapshotSequenceId(const std::string& snapshot_id,
-                                    uint64_t& sequence_id) override;
-    ErrorCode CleanupOpLogBefore(uint64_t before_sequence_id) override;
-    std::unique_ptr<OpLogChangeNotifier> CreateChangeNotifier(
+    ErrorCode init() override;
+    ErrorCode write_op_log(const OpLogEntry& entry, bool sync = true) override;
+    ErrorCode read_op_log(uint64_t sequence_id, OpLogEntry& entry) override;
+    ErrorCode read_op_log_since(uint64_t start_sequence_id, size_t limit,
+                                std::vector<OpLogEntry>& entries) override;
+    ErrorCode get_latest_sequence_id(uint64_t& sequence_id) override;
+    ErrorCode get_max_sequence_id(uint64_t& sequence_id) override;
+    ErrorCode update_latest_sequence_id(uint64_t sequence_id) override;
+    ErrorCode record_snapshot_sequence_id(const std::string& snapshot_id,
+                                          uint64_t sequence_id) override;
+    ErrorCode get_snapshot_sequence_id(const std::string& snapshot_id,
+                                       uint64_t& sequence_id) override;
+    ErrorCode cleanup_op_log_before(uint64_t before_sequence_id) override;
+    std::unique_ptr<OpLogChangeNotifier> create_change_notifier(
         const std::string& cluster_id, size_t poll_batch_size = 1000) override;
 
    private:

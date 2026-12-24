@@ -37,12 +37,12 @@ class P2PRegisterConcurrencyTest : public ::testing::Test {
     static void SetUpTestSuite() {
         google::InitGoogleLogging("P2PRegisterConcurrencyTest");
         FLAGS_logtostderr = 1;
-        ASSERT_TRUE(master_.Start()) << "Failed to start P2P master";
-        master_address_ = master_.MasterAddress();
+        ASSERT_TRUE(master_.start()) << "Failed to start P2P master";
+        master_address_ = master_.master_address();
     }
 
     static void TearDownTestSuite() {
-        master_.Stop();
+        master_.stop();
         google::ShutdownGoogleLogging();
     }
 
@@ -54,7 +54,7 @@ class P2PRegisterConcurrencyTest : public ::testing::Test {
         const std::string host_name = "localhost:0";
 
         auto config =
-            P2PClientConfigBuilder::BuildP2PRealClient(
+            P2PClientConfigBuilder::build_p2p_real_client(
                 host_name, "P2PHANDSHAKE", "tcp", std::nullopt, master_address_,
                 R"({"tiers": [{"type": "DRAM", "capacity": 67108864, "priority": 100}]})",
                 /*local_buffer_size=*/0, nullptr, "", /*client_rpc_port=*/0,
@@ -69,15 +69,15 @@ class P2PRegisterConcurrencyTest : public ::testing::Test {
         auto client = std::make_shared<P2PClientService>(
             config.metadata_connstring, config.http_port,
             config.enable_http_server, config.labels);
-        EXPECT_EQ(client->Init(config), ErrorCode::OK);
-        EXPECT_TRUE(WaitForRoutableClient(client->GetMasterClient(),
-                                          client->GetClientID()));
+        EXPECT_EQ(client->init(config), ErrorCode::OK);
+        EXPECT_TRUE(WaitForRoutableClient(client->get_master_client(),
+                                          client->get_client_id()));
         return client;
     }
 
     static std::string url_(const std::shared_ptr<P2PClientService>& c,
                             const std::string& path) {
-        return "http://127.0.0.1:" + std::to_string(c->GetHttpPort()) + path;
+        return "http://127.0.0.1:" + std::to_string(c->get_http_port()) + path;
     }
 
     static int http_post_(const std::string& url) {
@@ -112,7 +112,7 @@ TEST_F(P2PRegisterConcurrencyTest, ConcurrentRegisterNoCrash) {
     ASSERT_TRUE(client->heartbeat_thread_.joinable());
     EXPECT_FALSE(
         (client->get_service_state_() == P2PClientServiceState::ONLINE));
-    EXPECT_EQ(client->GetHealthStatus(), "LOCAL_ONLY");
+    EXPECT_EQ(client->get_health_status(), "LOCAL_ONLY");
 
     constexpr int THREADS = 16;
     std::atomic<bool> go{false};
@@ -138,7 +138,7 @@ TEST_F(P2PRegisterConcurrencyTest, ConcurrentRegisterNoCrash) {
     EXPECT_TRUE(
         (client->get_service_state_() == P2PClientServiceState::ONLINE));
 
-    client->Stop();
+    client->stop();
 }
 
 // Concurrent register/unregister must finish in a consistent state.
@@ -169,9 +169,9 @@ TEST_F(P2PRegisterConcurrencyTest, RegisterUnregisterInterleaving) {
     ASSERT_TRUE(client->heartbeat_thread_.joinable());
     EXPECT_FALSE(
         (client->get_service_state_() == P2PClientServiceState::ONLINE));
-    EXPECT_EQ(client->GetHealthStatus(), "LOCAL_ONLY");
+    EXPECT_EQ(client->get_health_status(), "LOCAL_ONLY");
 
-    client->Stop();
+    client->stop();
 }
 
 // Shutdown must not race registration into use-after-free or restart heartbeat.
@@ -186,7 +186,7 @@ TEST_F(P2PRegisterConcurrencyTest, StopDuringRegister) {
     });
 
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    client->Stop();
+    client->stop();
 
     // Heartbeat is stopped and stays stopped while /register keeps being tried.
     EXPECT_FALSE(client->heartbeat_thread_.joinable());
@@ -207,16 +207,16 @@ TEST_F(P2PRegisterConcurrencyTest, UnregisterAlwaysLocalOnly) {
     ASSERT_TRUE(client->heartbeat_thread_.joinable());
     EXPECT_FALSE(
         (client->get_service_state_() == P2PClientServiceState::ONLINE));
-    EXPECT_EQ(client->GetHealthStatus(), "LOCAL_ONLY");
+    EXPECT_EQ(client->get_health_status(), "LOCAL_ONLY");
 
     // Second unregister: still OK, still local-only, heartbeat still parked.
     ASSERT_EQ(http_post_(url_(client, "/unregister")), 200);
     EXPECT_FALSE(
         (client->get_service_state_() == P2PClientServiceState::ONLINE));
     EXPECT_TRUE(client->heartbeat_thread_.joinable());
-    EXPECT_EQ(client->GetHealthStatus(), "LOCAL_ONLY");
+    EXPECT_EQ(client->get_health_status(), "LOCAL_ONLY");
 
-    client->Stop();
+    client->stop();
 }
 
 // Register from LOCAL_ONLY resumes the heartbeat and starts metadata recovery
@@ -226,17 +226,18 @@ TEST_F(P2PRegisterConcurrencyTest, RegisterFromLocalOnlyRecovers) {
 
     ASSERT_EQ(http_post_(url_(client, "/unregister")), 200);
     ASSERT_TRUE(client->heartbeat_thread_.joinable());
-    EXPECT_EQ(client->GetHealthStatus(), "LOCAL_ONLY");
+    EXPECT_EQ(client->get_health_status(), "LOCAL_ONLY");
 
     ASSERT_EQ(http_post_(url_(client, "/register")), 200);
     EXPECT_TRUE(
         (client->get_service_state_() == P2PClientServiceState::ONLINE));
     ASSERT_TRUE(client->heartbeat_thread_.joinable());
-    EXPECT_TRUE(wait_for_([&] { return client->GetHealthStatus() == "ONLINE"; },
-                          std::chrono::seconds(10)))
-        << "health=" << client->GetHealthStatus();
+    EXPECT_TRUE(
+        wait_for_([&] { return client->get_health_status() == "ONLINE"; },
+                  std::chrono::seconds(10)))
+        << "health=" << client->get_health_status();
 
-    client->Stop();
+    client->stop();
 }
 
 // A redundant /register while already registered must not crash nor change
@@ -253,7 +254,7 @@ TEST_F(P2PRegisterConcurrencyTest, DuplicateRegisterIsNoop) {
         (client->get_service_state_() == P2PClientServiceState::ONLINE));
     EXPECT_EQ(client->heartbeat_thread_.get_id(), hb_before);
 
-    client->Stop();
+    client->stop();
 }
 
 }  // namespace testing

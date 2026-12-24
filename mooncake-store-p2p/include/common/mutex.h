@@ -151,7 +151,7 @@ class CAPABILITY("mutex") SpinLock {
     void unlock() RELEASE() { flag_.clear(std::memory_order_release); }
 
     // Check whether the spinlock is locked.
-    bool IsLocked() const { return flag_.test(std::memory_order_relaxed); }
+    bool is_locked() const { return flag_.test(std::memory_order_relaxed); }
 };
 
 // MutexLocker is an RAII class that acquires a mutex in its constructor, and
@@ -187,7 +187,7 @@ class SCOPED_CAPABILITY MutexLocker {
     }
 
     // Try to acquire the mutex exclusively.
-    bool TryLock() TRY_ACQUIRE(true) { return locked_ = mut_->try_lock(); }
+    bool try_lock() TRY_ACQUIRE(true) { return locked_ = mut_->try_lock(); }
 
     // Release the mutex.
     void unlock() RELEASE() {

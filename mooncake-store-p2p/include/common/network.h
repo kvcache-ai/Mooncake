@@ -19,10 +19,10 @@ class AutoPortBinder {
     AutoPortBinder(AutoPortBinder&&) = delete;
     AutoPortBinder& operator=(AutoPortBinder&&) = delete;
 
-    int GetPort() const { return port_; }
+    int get_port() const { return port_; }
 
     // Release the current port and retry in the original range.
-    int Rebind();
+    int rebind();
 
    private:
     int try_bind_port_();

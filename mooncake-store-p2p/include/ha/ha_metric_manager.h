@@ -25,7 +25,7 @@ namespace mooncake {
 class HAMetricManager {
    public:
     // --- Singleton Access ---
-    static HAMetricManager& Instance();
+    static HAMetricManager& instance();
 
     HAMetricManager(const HAMetricManager&) = delete;
     HAMetricManager& operator=(const HAMetricManager&) = delete;
@@ -37,188 +37,188 @@ class HAMetricManager {
     /**
      * @brief Set the latest OpLog sequence ID on Primary
      */
-    void SetOplogLastSequenceId(int64_t seq_id);
-    int64_t GetOplogLastSequenceId();
+    void set_oplog_last_sequence_id(int64_t seq_id);
+    int64_t get_oplog_last_sequence_id();
 
     /**
      * @brief Set the Standby's applied sequence ID
      */
-    void SetOplogAppliedSequenceId(int64_t seq_id);
-    int64_t GetOplogAppliedSequenceId();
+    void set_oplog_applied_sequence_id(int64_t seq_id);
+    int64_t get_oplog_applied_sequence_id();
 
     /**
      * @brief Set the replication lag (entries behind Primary)
      */
-    void SetOplogStandbyLag(int64_t lag);
-    int64_t GetOplogStandbyLag();
+    void set_oplog_standby_lag(int64_t lag);
+    int64_t get_oplog_standby_lag();
 
     /**
      * @brief Set the number of pending (out-of-order) entries in OpLogApplier
      */
-    void SetOplogPendingEntries(int64_t count);
-    int64_t GetOplogPendingEntries();
+    void set_oplog_pending_entries(int64_t count);
+    int64_t get_oplog_pending_entries();
 
     /**
      * @brief Set the asynchronous OpLog queue size
      */
-    void SetOplogAsyncQueueSize(int64_t size);
-    int64_t GetOplogAsyncQueueSize();
-    void SetElectionIsLeader(bool value);
-    void SetElectionLastSuccessfulRenewTimestampMs(int64_t timestamp_ms);
-    int64_t GetElectionLastSuccessfulRenewTimestampMs();
-    void SetOplogAsyncWorkersRunning(bool value);
-    void SetStandbyDegraded(bool value);
-    void SetPrimaryDegraded(bool value);
-    void SetOplogLastSuccessfulPollTimestampMs(int64_t timestamp_ms);
-    void SetOplogLastSuccessfulWriteTimestampMs(int64_t timestamp_ms);
-    int64_t GetOplogLastSuccessfulWriteTimestampMs();
-    void SetP2PSnapshotBootstrapBaselineSequenceId(int64_t seq_id);
-    void SetP2PBootstrapCatchupTargetSequenceId(int64_t seq_id);
-    void SetOplogTrimmedSequenceId(int64_t seq_id);
-    int64_t GetOplogTrimmedSequenceId();
-    void SetOplogGcCursorSequenceId(int64_t seq_id);
-    int64_t GetOplogGcCursorSequenceId();
-    void SetMasterRole(int64_t role);
-    int64_t GetMasterRole();
-    void SetSnapshotReady(bool value);
-    int64_t GetSnapshotReady();
-    void SetRegistryHeartbeatOk(bool value);
-    int64_t GetRegistryHeartbeatOk();
-    void SetStatusUpdatedTimestampMs(int64_t timestamp_ms);
-    int64_t GetStatusUpdatedTimestampMs();
-    void SetOplogConsecutiveWriteFailures(int64_t count);
-    int64_t GetOplogConsecutiveWriteFailures();
-    void SetOplogSnapshotReadyStandbyCount(int64_t count);
-    int64_t GetOplogSnapshotReadyStandbyCount();
+    void set_oplog_async_queue_size(int64_t size);
+    int64_t get_oplog_async_queue_size();
+    void set_election_is_leader(bool value);
+    void set_election_last_successful_renew_timestamp_ms(int64_t timestamp_ms);
+    int64_t get_election_last_successful_renew_timestamp_ms();
+    void set_oplog_async_workers_running(bool value);
+    void set_standby_degraded(bool value);
+    void set_primary_degraded(bool value);
+    void set_oplog_last_successful_poll_timestamp_ms(int64_t timestamp_ms);
+    void set_oplog_last_successful_write_timestamp_ms(int64_t timestamp_ms);
+    int64_t get_oplog_last_successful_write_timestamp_ms();
+    void set_p2p_snapshot_bootstrap_baseline_sequence_id(int64_t seq_id);
+    void set_p2p_bootstrap_catchup_target_sequence_id(int64_t seq_id);
+    void set_oplog_trimmed_sequence_id(int64_t seq_id);
+    int64_t get_oplog_trimmed_sequence_id();
+    void set_oplog_gc_cursor_sequence_id(int64_t seq_id);
+    int64_t get_oplog_gc_cursor_sequence_id();
+    void set_master_role(int64_t role);
+    int64_t get_master_role();
+    void set_snapshot_ready(bool value);
+    int64_t get_snapshot_ready();
+    void set_registry_heartbeat_ok(bool value);
+    int64_t get_registry_heartbeat_ok();
+    void set_status_updated_timestamp_ms(int64_t timestamp_ms);
+    int64_t get_status_updated_timestamp_ms();
+    void set_oplog_consecutive_write_failures(int64_t count);
+    int64_t get_oplog_consecutive_write_failures();
+    void set_oplog_snapshot_ready_standby_count(int64_t count);
+    int64_t get_oplog_snapshot_ready_standby_count();
 
     // ========== Error Counters ==========
 
     /**
      * @brief Increment counter for skipped OpLog entries
      */
-    void IncOplogSkippedEntries(int64_t val = 1);
-    int64_t GetOplogSkippedEntriesTotal();
+    void inc_oplog_skipped_entries(int64_t val = 1);
+    int64_t get_oplog_skipped_entries_total();
 
     /**
      * @brief Increment counter for checksum verification failures
      */
-    void IncOplogChecksumFailures(int64_t val = 1);
-    int64_t GetOplogChecksumFailuresTotal();
+    void inc_oplog_checksum_failures(int64_t val = 1);
+    int64_t get_oplog_checksum_failures_total();
 
     /**
      * @brief Increment counter for gap resolve attempts
      */
-    void IncOplogGapResolveAttempts(int64_t val = 1);
-    int64_t GetOplogGapResolveAttemptsTotal();
+    void inc_oplog_gap_resolve_attempts(int64_t val = 1);
+    int64_t get_oplog_gap_resolve_attempts_total();
 
     /**
      * @brief Increment counter for successful gap resolves
      */
-    void IncOplogGapResolveSuccess(int64_t val = 1);
-    int64_t GetOplogGapResolveSuccessTotal();
+    void inc_oplog_gap_resolve_success(int64_t val = 1);
+    int64_t get_oplog_gap_resolve_success_total();
 
     /**
      * @brief Increment counter for OpLog persistence failures
      */
-    void IncOplogWriteFailures(int64_t val = 1);
-    int64_t GetOplogWriteFailuresTotal();
+    void inc_oplog_write_failures(int64_t val = 1);
+    int64_t get_oplog_write_failures_total();
 
     /**
      * @brief Increment counter for OpLog persistence retries
      */
-    void IncOplogWriteRetries(int64_t val = 1);
-    int64_t GetOplogWriteRetriesTotal();
-    void IncOplogRedisPipelineBatchFailures(int64_t val = 1);
-    int64_t GetOplogRedisPipelineBatchFailuresTotal();
-    void IncOplogRedisPipelineBatchRetries(int64_t val = 1);
-    int64_t GetOplogRedisPipelineBatchRetriesTotal();
+    void inc_oplog_write_retries(int64_t val = 1);
+    int64_t get_oplog_write_retries_total();
+    void inc_oplog_redis_pipeline_batch_failures(int64_t val = 1);
+    int64_t get_oplog_redis_pipeline_batch_failures_total();
+    void inc_oplog_redis_pipeline_batch_retries(int64_t val = 1);
+    int64_t get_oplog_redis_pipeline_batch_retries_total();
 
-    void IncElectionAttempts(int64_t val = 1);
-    void IncElectionFailures(int64_t val = 1);
-    void IncElectionLeadershipLost(int64_t val = 1);
-    void IncElectionRenewFailures(int64_t val = 1);
-    int64_t GetElectionRenewFailuresTotal();
-    void IncElectionReconnects(int64_t val = 1);
-    void IncElectionWatchFailures(int64_t val = 1);
-    void IncElectionPollingFallbacks(int64_t val = 1);
+    void inc_election_attempts(int64_t val = 1);
+    void inc_election_failures(int64_t val = 1);
+    void inc_election_leadership_lost(int64_t val = 1);
+    void inc_election_renew_failures(int64_t val = 1);
+    int64_t get_election_renew_failures_total();
+    void inc_election_reconnects(int64_t val = 1);
+    void inc_election_watch_failures(int64_t val = 1);
+    void inc_election_polling_fallbacks(int64_t val = 1);
 
-    void IncOplogBestEffortDropped(int64_t val = 1);
-    void IncOplogQueueRejected(int64_t val = 1);
-    void IncOplogQueueBypassed(int64_t val = 1);
-    void IncOplogSyncWaitTimeouts(int64_t val = 1);
-    void IncOplogReadFailures(int64_t val = 1);
-    void IncOplogReaderReconnectAttempts(int64_t val = 1);
-    void IncOplogReaderReconnectFailures(int64_t val = 1);
-    void IncOplogReaderReconnects(int64_t val = 1);
-    void IncOplogApplyFailures(int64_t val = 1);
-    void IncOplogBestEffortApplySkipped(int64_t val = 1);
+    void inc_oplog_best_effort_dropped(int64_t val = 1);
+    void inc_oplog_queue_rejected(int64_t val = 1);
+    void inc_oplog_queue_bypassed(int64_t val = 1);
+    void inc_oplog_sync_wait_timeouts(int64_t val = 1);
+    void inc_oplog_read_failures(int64_t val = 1);
+    void inc_oplog_reader_reconnect_attempts(int64_t val = 1);
+    void inc_oplog_reader_reconnect_failures(int64_t val = 1);
+    void inc_oplog_reader_reconnects(int64_t val = 1);
+    void inc_oplog_apply_failures(int64_t val = 1);
+    void inc_oplog_best_effort_apply_skipped(int64_t val = 1);
     // Counts missing-ID observations, including Redis NIL replies. A reread
     // can count the same ID again; this is not a unique-hole count.
-    void IncOplogConfirmedHoles(int64_t val = 1);
+    void inc_oplog_confirmed_holes(int64_t val = 1);
 
-    void IncForcePromotions(int64_t val = 1);
-    void IncPromotionCatchupIncomplete(int64_t val = 1);
-    void IncPromotionRestoreFailures(int64_t val = 1);
-    void IncPromotionSkippedReplicas(int64_t val = 1);
-    void IncPromotionSkippedObjects(int64_t val = 1);
-    void IncP2PSnapshotBootstrapSuccess(int64_t val = 1);
-    void IncP2PSnapshotBootstrapFailures(int64_t val = 1);
-    void IncP2PSnapshotResyncSuccess(int64_t val = 1);
-    void IncP2PSnapshotResyncFailures(int64_t val = 1);
+    void inc_force_promotions(int64_t val = 1);
+    void inc_promotion_catchup_incomplete(int64_t val = 1);
+    void inc_promotion_restore_failures(int64_t val = 1);
+    void inc_promotion_skipped_replicas(int64_t val = 1);
+    void inc_promotion_skipped_objects(int64_t val = 1);
+    void inc_p2p_snapshot_bootstrap_success(int64_t val = 1);
+    void inc_p2p_snapshot_bootstrap_failures(int64_t val = 1);
+    void inc_p2p_snapshot_resync_success(int64_t val = 1);
+    void inc_p2p_snapshot_resync_failures(int64_t val = 1);
 
     /**
      * @brief Increment counter for watch disconnections
      */
-    void IncOplogWatchDisconnections(int64_t val = 1);
-    int64_t GetOplogWatchDisconnectionsTotal();
+    void inc_oplog_watch_disconnections(int64_t val = 1);
+    int64_t get_oplog_watch_disconnections_total();
 
     /**
      * @brief Increment counter for successfully applied OpLog entries
      */
-    void IncOplogAppliedEntries(int64_t val = 1);
-    int64_t GetOplogAppliedEntriesTotal();
-    void IncOplogAppliedNoopEntries(int64_t val = 1);
-    int64_t GetOplogAppliedNoopEntriesTotal();
+    void inc_oplog_applied_entries(int64_t val = 1);
+    int64_t get_oplog_applied_entries_total();
+    void inc_oplog_applied_noop_entries(int64_t val = 1);
+    int64_t get_oplog_applied_noop_entries_total();
 
     /**
      * @brief Increment counter for dropped PUT_END operations (late arrival
      * after skip)
      */
-    void IncOplogDroppedPutEnd(int64_t val = 1);
-    int64_t GetOplogDroppedPutEndTotal();
+    void inc_oplog_dropped_put_end(int64_t val = 1);
+    int64_t get_oplog_dropped_put_end_total();
 
     /**
      * @brief Increase the total number of OpLog batch commits (Group Commit)
      */
-    void IncOplogBatchCommits(int64_t count = 1);
-    int64_t GetOplogBatchCommitsTotal();
+    void inc_oplog_batch_commits(int64_t count = 1);
+    int64_t get_oplog_batch_commits_total();
 
     /**
      * @brief Increase the number of sync batch commits (triggered by
      * DELETE/Sync ops)
      */
-    void IncOplogSyncBatchCommits(int64_t count = 1);
-    int64_t GetOplogSyncBatchCommitsTotal();
-    void IncOplogTrimAdvanceSuccess(int64_t val = 1);
-    int64_t GetOplogTrimAdvanceSuccessTotal();
-    void IncOplogGcDeletedEntries(int64_t val = 1);
-    int64_t GetOplogGcDeletedEntriesTotal();
-    void IncOplogTrimFailures(int64_t val = 1);
-    int64_t GetOplogTrimFailuresTotal();
+    void inc_oplog_sync_batch_commits(int64_t count = 1);
+    int64_t get_oplog_sync_batch_commits_total();
+    void inc_oplog_trim_advance_success(int64_t val = 1);
+    int64_t get_oplog_trim_advance_success_total();
+    void inc_oplog_gc_deleted_entries(int64_t val = 1);
+    int64_t get_oplog_gc_deleted_entries_total();
+    void inc_oplog_trim_failures(int64_t val = 1);
+    int64_t get_oplog_trim_failures_total();
 
     // ========== Latency Histograms ==========
 
     /**
      * @brief Record OpLog persistence latency in microseconds
      */
-    void ObserveOplogWriteLatencyUs(int64_t latency_us);
-    void ObserveOplogRedisPipelineBatchSize(int64_t batch_size);
-    void ObserveElectionDurationMs(int64_t duration_ms);
+    void observe_oplog_write_latency_us(int64_t latency_us);
+    void observe_oplog_redis_pipeline_batch_size(int64_t batch_size);
+    void observe_election_duration_ms(int64_t duration_ms);
 
     /**
      * @brief Record OpLog apply latency in microseconds
      */
-    void ObserveOplogApplyLatencyUs(int64_t latency_us);
+    void observe_oplog_apply_latency_us(int64_t latency_us);
 
     // ========== State Machine Metrics ==========
 
@@ -226,14 +226,14 @@ class HAMetricManager {
      * @brief Set the current Standby state (as integer for Prometheus)
      * @param state_value Integer representation of StandbyState
      */
-    void SetStandbyState(int64_t state_value);
-    int64_t GetStandbyState();
+    void set_standby_state(int64_t state_value);
+    int64_t get_standby_state();
 
     /**
      * @brief Increment state transition counter
      */
-    void IncStateTransitions(int64_t val = 1);
-    int64_t GetStateTransitionsTotal();
+    void inc_state_transitions(int64_t val = 1);
+    int64_t get_state_transitions_total();
 
     // ========== Serialization ==========
 
@@ -241,13 +241,13 @@ class HAMetricManager {
      * @brief Serializes all HA metrics into Prometheus text format.
      * @return A string containing the metrics in Prometheus format.
      */
-    std::string SerializeMetrics();
+    std::string serialize_metrics();
 
     /**
      * @brief Generates a concise, human-readable summary of HA metrics.
      * @return A string containing the formatted summary.
      */
-    std::string GetSummaryString();
+    std::string get_summary_string();
 
    private:
     // --- Private Constructor & Destructor ---

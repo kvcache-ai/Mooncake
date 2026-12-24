@@ -37,7 +37,7 @@ class AsyncMemcpyExecutor {
     struct BatchHandle {
         std::shared_ptr<BatchState<ResultType>> state;
 
-        std::vector<ResultType> Wait() const {
+        std::vector<ResultType> wait() const {
             if (!state) {
                 return {};
             }
@@ -55,14 +55,14 @@ class AsyncMemcpyExecutor {
     ~AsyncMemcpyExecutor();
 
     template <typename ResultType, typename TaskFn, typename ErrorFn>
-    BatchHandle<ResultType> SubmitBatchTasks(const std::vector<size_t>& indices,
-                                             TaskFn&& task_fn,
-                                             ErrorFn&& on_error);
+    BatchHandle<ResultType> submit_batch_tasks(
+        const std::vector<size_t>& indices, TaskFn&& task_fn,
+        ErrorFn&& on_error);
 
     template <typename ResultType, typename Fn>
-    async_simple::Future<ResultType> SubmitSingleTask(Fn&& fn);
+    async_simple::Future<ResultType> submit_single_task(Fn&& fn);
 
-    void Shutdown();
+    void shutdown();
 
    private:
     struct QueueTask {
@@ -100,8 +100,8 @@ class AsyncMemcpyExecutor {
 
 template <typename ResultType, typename TaskFn, typename ErrorFn>
 AsyncMemcpyExecutor::BatchHandle<ResultType>
-AsyncMemcpyExecutor::SubmitBatchTasks(const std::vector<size_t>& indices,
-                                      TaskFn&& task_fn, ErrorFn&& on_error) {
+AsyncMemcpyExecutor::submit_batch_tasks(const std::vector<size_t>& indices,
+                                        TaskFn&& task_fn, ErrorFn&& on_error) {
     auto batch_state = std::make_shared<BatchState<ResultType>>();
     batch_state->results.reserve(indices.size());
 
@@ -164,7 +164,7 @@ AsyncMemcpyExecutor::SubmitBatchTasks(const std::vector<size_t>& indices,
 }
 
 template <typename ResultType, typename Fn>
-async_simple::Future<ResultType> AsyncMemcpyExecutor::SubmitSingleTask(
+async_simple::Future<ResultType> AsyncMemcpyExecutor::submit_single_task(
     Fn&& fn) {
     auto promise = std::make_shared<async_simple::Promise<ResultType>>();
     auto future = promise->getFuture();

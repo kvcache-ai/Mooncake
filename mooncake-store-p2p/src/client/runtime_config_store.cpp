@@ -4,27 +4,27 @@
 
 namespace mooncake {
 
-P2PWriteRouteConfig RuntimeConfigStore::GetDefaultWriteConfig() const {
+P2PWriteRouteConfig RuntimeConfigStore::get_default_write_config() const {
     std::shared_lock lock(mu_);
     return write_;
 }
 
-P2PReadRouteConfig RuntimeConfigStore::GetDefaultReadConfig() const {
+P2PReadRouteConfig RuntimeConfigStore::get_default_read_config() const {
     std::shared_lock lock(mu_);
     return read_;
 }
 
-bool RuntimeConfigStore::UpdateWriteConfig(const Json::Value& json) {
+bool RuntimeConfigStore::update_write_config(const Json::Value& json) {
     std::unique_lock lock(mu_);
     return apply_patch_(write_, json);
 }
 
-void RuntimeConfigStore::UpdateReadConfig(const Json::Value& json) {
+void RuntimeConfigStore::update_read_config(const Json::Value& json) {
     std::unique_lock lock(mu_);
     apply_patch_(read_, json);
 }
 
-Json::Value RuntimeConfigStore::ExportConfig() const {
+Json::Value RuntimeConfigStore::export_config() const {
     std::shared_lock lock(mu_);
     Json::Value root;
     root["write"] = to_json_(write_);
@@ -32,7 +32,7 @@ Json::Value RuntimeConfigStore::ExportConfig() const {
     return root;
 }
 
-bool RuntimeConfigStore::LoadFromJson(const Json::Value& root) {
+bool RuntimeConfigStore::load_from_json(const Json::Value& root) {
     if (root.isNull() || !root.isObject()) return true;
 
     std::unique_lock lock(mu_);
@@ -93,7 +93,7 @@ bool RuntimeConfigStore::apply_patch_(P2PWriteRouteConfig& config,
         patched.priority_limit = json["priority_limit"].asInt();
     }
 
-    if (!patched.IsValid()) {
+    if (!patched.is_valid()) {
         LOG(WARNING) << "write config patch would produce an invalid config"
                      << ", rejected: " << patched;
         return false;

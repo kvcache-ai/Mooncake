@@ -103,11 +103,11 @@ class P2PStandbySnapshotService {
     P2PStandbySnapshotService& operator=(const P2PStandbySnapshotService&) =
         delete;
 
-    BeginStandbySnapshotResponse BeginSnapshot(
+    BeginStandbySnapshotResponse begin_snapshot(
         const BeginStandbySnapshotRequest& request);
-    StandbySnapshotChunkResponse GetSnapshotChunk(
+    StandbySnapshotChunkResponse get_snapshot_chunk(
         const StandbySnapshotChunkRequest& request);
-    int32_t EndSnapshot(const EndStandbySnapshotRequest& request);
+    int32_t end_snapshot(const EndStandbySnapshotRequest& request);
 
    private:
     struct Session {
@@ -136,7 +136,7 @@ void RegisterP2PStandbySnapshotRpcHandlers(coro_rpc::coro_rpc_server& server,
 
 class P2PStandbySnapshotClient {
    public:
-    ErrorCode Bootstrap(const std::string& endpoint,
+    ErrorCode bootstrap(const std::string& endpoint,
                         const std::string& cluster_id,
                         P2PStandbyMetadataStore* target,
                         uint64_t& baseline_sequence_id,
@@ -159,10 +159,10 @@ class RedisMasterRegistry {
                         std::string username, std::string password,
                         int db_index);
 
-    ErrorCode Refresh(const RedisMasterRegistryEntry& entry);
-    ErrorCode Remove(const std::string& instance_id);
-    ErrorCode DiscoverAlive(std::chrono::seconds ttl,
-                            std::vector<RedisMasterRegistryEntry>& entries);
+    ErrorCode refresh(const RedisMasterRegistryEntry& entry);
+    ErrorCode remove(const std::string& instance_id);
+    ErrorCode discover_alive(std::chrono::seconds ttl,
+                             std::vector<RedisMasterRegistryEntry>& entries);
 
    private:
     std::string heartbeat_key_;
@@ -181,15 +181,15 @@ class RedisMasterRegistryHeartbeat {
         std::chrono::seconds interval = std::chrono::seconds(2));
     ~RedisMasterRegistryHeartbeat();
 
-    ErrorCode Start();
-    void UpdateRole(std::string role, bool snapshot_ready);
-    void SetStandbyProviders(
+    ErrorCode start();
+    void update_role(std::string role, bool snapshot_ready);
+    void set_standby_providers(
         std::function<uint64_t()> applied_sequence_provider,
         std::function<bool()> snapshot_ready_provider);
-    void SetAppliedSequenceProvider(std::function<uint64_t()> provider);
-    void SetSnapshotReadyProvider(std::function<bool()> provider);
-    void ClearStandbyProviders();
-    void Stop();
+    void set_applied_sequence_provider(std::function<uint64_t()> provider);
+    void set_snapshot_ready_provider(std::function<bool()> provider);
+    void clear_standby_providers();
+    void stop();
 
    private:
     void run_();

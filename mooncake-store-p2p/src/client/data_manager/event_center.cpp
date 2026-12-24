@@ -42,7 +42,7 @@ const char* ToString(ConsumeResult result) {
 
 uint32_t SubscriptionMask(std::initializer_list<EventType> types) {
     uint32_t mask = 0;
-    for (EventType type : types) mask |= Subscription::MaskOf(type);
+    for (EventType type : types) mask |= Subscription::mask_of(type);
     return mask;
 }
 
@@ -93,9 +93,9 @@ EventCenter::EventCenter(const EventCenterConfig& config) : config_(config) {
     }
 }
 
-EventCenter::~EventCenter() { Stop(EventCenterStopMode::CANCEL); }
+EventCenter::~EventCenter() { stop(EventCenterStopMode::CANCEL); }
 
-tl::expected<void, ErrorCode> EventCenter::RegisterConsumer(
+tl::expected<void, ErrorCode> EventCenter::register_consumer(
     EventConsumer* consumer) {
     if (started_.load(std::memory_order_acquire)) {
         LOG(ERROR) << "EventCenter consumers are frozen once it has started";
@@ -104,7 +104,7 @@ tl::expected<void, ErrorCode> EventCenter::RegisterConsumer(
     if (consumer == nullptr) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    Subscription subscription = consumer->SubscriptionInfo();
+    Subscription subscription = consumer->subscription_info();
     if (subscription.event_mask == 0) {
         LOG(ERROR) << "EventConsumer '" << subscription.name
                    << "' subscribes to nothing";
@@ -126,19 +126,19 @@ tl::expected<void, ErrorCode> EventCenter::RegisterConsumer(
     slot->subscription = subscription;
     consumers_.push_back(std::move(slot));
 
-    // Indexed here rather than at Start(): a center with no workers is a
+    // Indexed here rather than at start(): a center with no workers is a
     // legitimate configuration -- a test drains it on the calling thread --
     // and building the index at Start would leave that mode with no
     // subscribers at all, silently delivering nothing.
     for (size_t type = 0; type < subscribers_.size(); ++type) {
-        if (subscription.Wants(static_cast<EventType>(type))) {
+        if (subscription.wants(static_cast<EventType>(type))) {
             subscribers_[type].push_back(index);
         }
     }
     return {};
 }
 
-void EventCenter::Start() {
+void EventCenter::start() {
     // Freezing the set is what makes the per-type index safe to read without a
     // lock for the rest of the process: an event's fan-out target cannot
     // change while it is being delivered.
@@ -151,7 +151,7 @@ void EventCenter::Start() {
             // keeps two events for the same key in the order they were
             // published.
             for (;;) {
-                auto event = event_queues_[i]->Pop();
+                auto event = event_queues_[i]->pop();
                 if (!event.has_value()) return;
                 processing_.fetch_add(1, std::memory_order_acq_rel);
                 process_event_(*event, DeliveryMode::QUEUED);
@@ -188,7 +188,7 @@ void EventCenter::count_result_(size_t consumer_index, ConsumeResult result) {
     }
 }
 
-QueuePushResult EventCenter::Publish(BlockEvent event) {
+QueuePushResult EventCenter::publish(BlockEvent event) {
     if (stopped_.load(std::memory_order_acquire)) {
         return QueuePushResult::CLOSED;
     }
@@ -201,7 +201,7 @@ QueuePushResult EventCenter::Publish(BlockEvent event) {
     BlockEvent fallback;
     if (reliable) fallback = event;
 
-    const QueuePushResult result = event_queues_[shard]->Push(
+    const QueuePushResult result = event_queues_[shard]->push(
         std::move(event),
         reliable ? QueuePushMode::RELIABLE : QueuePushMode::BEST_EFFORT);
 
@@ -234,29 +234,29 @@ void EventCenter::process_event_(const BlockEvent& event, DeliveryMode mode) {
     events_broadcast_.fetch_add(1, std::memory_order_relaxed);
     for (size_t index : targets) {
         const ConsumeResult result =
-            consumers_[index]->consumer->Consume(event, mode);
+            consumers_[index]->consumer->consume(event, mode);
         consumer_deliveries_.fetch_add(1, std::memory_order_relaxed);
         count_result_(index, result);
     }
 }
 
-EventPublisher EventCenter::Publisher() {
+EventPublisher EventCenter::publisher() {
     return EventPublisher(
         std::static_pointer_cast<EventSink>(shared_from_this()));
 }
 
-void EventCenter::Stop(EventCenterStopMode mode) {
+void EventCenter::stop(EventCenterStopMode mode) {
     if (stopped_.exchange(true, std::memory_order_acq_rel)) return;
 
     if (mode == EventCenterStopMode::CANCEL) {
-        for (auto& queue : event_queues_) queue->Clear();
+        for (auto& queue : event_queues_) queue->clear();
     }
     // Closed first, then joined. Pop keeps handing out queued items after
     // Close and only reports nothing once the queue is empty, so a draining
     // stop finishes the backlog through the workers -- in order, and with the
     // single consumer per shard that ordering depends on. Draining alongside
     // them would race a Commit against the Delete that follows it.
-    for (auto& queue : event_queues_) queue->Close();
+    for (auto& queue : event_queues_) queue->close();
     for (auto& worker : workers_) {
         if (worker.joinable()) worker.join();
     }
@@ -270,21 +270,21 @@ void EventCenter::Stop(EventCenterStopMode mode) {
     }
 }
 
-bool EventCenter::IsStopped() const {
+bool EventCenter::is_stopped() const {
     return stopped_.load(std::memory_order_acquire);
 }
 
 void EventCenter::pump_queued_events_() {
     for (auto& queue : event_queues_) {
         for (;;) {
-            auto event = queue->TryPop();
+            auto event = queue->try_pop();
             if (!event.has_value()) break;
             process_event_(*event, DeliveryMode::QUEUED);
         }
     }
 }
 
-void EventCenter::DrainForTest() {
+void EventCenter::drain_for_test() {
     if (workers_.empty()) {
         // Nothing else is consuming, so pumping here is both safe and the
         // only way the backlog gets applied.
@@ -297,7 +297,7 @@ void EventCenter::DrainForTest() {
     for (int attempt = 0; attempt < 2000; ++attempt) {
         bool idle = processing_.load(std::memory_order_acquire) == 0;
         for (const auto& queue : event_queues_) {
-            if (queue->Size() != 0) idle = false;
+            if (queue->size() != 0) idle = false;
         }
         if (idle) return;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -305,7 +305,7 @@ void EventCenter::DrainForTest() {
     LOG(WARNING) << "EventCenter::DrainForTest gave up waiting for its workers";
 }
 
-EventCenterMetrics EventCenter::Metrics() const {
+EventCenterMetrics EventCenter::metrics() const {
     EventCenterMetrics metrics;
     metrics.events_enqueued = events_enqueued_.load(std::memory_order_relaxed);
     metrics.events_broadcast =
@@ -315,9 +315,9 @@ EventCenterMetrics EventCenter::Metrics() const {
     metrics.lifecycle_event_inline_applied =
         inline_applied_.load(std::memory_order_relaxed);
     for (const auto& queue : event_queues_) {
-        metrics.events_coalesced += queue->CoalescedCount();
-        metrics.event_queue_depth += queue->Size();
-        metrics.events_dropped += queue->DroppedCount();
+        metrics.events_coalesced += queue->coalesced_count();
+        metrics.event_queue_depth += queue->size();
+        metrics.events_dropped += queue->dropped_count();
     }
     metrics.consumers.reserve(consumers_.size());
     for (const auto& slot : consumers_) {
@@ -333,13 +333,13 @@ EventCenterMetrics EventCenter::Metrics() const {
     return metrics;
 }
 
-QueuePushResult EventPublisher::Publish(BlockEvent event) const {
+QueuePushResult EventPublisher::publish(BlockEvent event) const {
     // Weak on purpose: a producer may still be running while the sink is being
     // torn down, and losing an event during shutdown is preferable to keeping
     // the sink alive from the producer side.
     auto sink = sink_.lock();
     if (!sink) return QueuePushResult::CLOSED;
-    return sink->Publish(std::move(event));
+    return sink->publish(std::move(event));
 }
 
 }  // namespace mooncake

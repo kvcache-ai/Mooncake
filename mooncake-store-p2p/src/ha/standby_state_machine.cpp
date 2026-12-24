@@ -223,7 +223,7 @@ StateTransitionResult StandbyStateMachine::validate_transition_(
     return result;
 }
 
-StateTransitionResult StandbyStateMachine::ProcessEvent(StandbyEvent event) {
+StateTransitionResult StandbyStateMachine::process_event(StandbyEvent event) {
     StandbyState old_state = current_state_.load(std::memory_order_acquire);
     StateTransitionResult result = validate_transition_(old_state, event);
 
@@ -258,9 +258,9 @@ StateTransitionResult StandbyStateMachine::ProcessEvent(StandbyEvent event) {
         // Update state
         current_state_.store(result.new_state, std::memory_order_release);
         state_enter_time_ = record.timestamp;
-        HAMetricManager::Instance().SetStandbyState(
+        HAMetricManager::instance().set_standby_state(
             static_cast<int64_t>(result.new_state));
-        HAMetricManager::Instance().IncStateTransitions();
+        HAMetricManager::instance().inc_state_transitions();
 
         LOG(INFO) << "Standby state transition: "
                   << StandbyStateToString(old_state) << " -> "
@@ -275,7 +275,7 @@ StateTransitionResult StandbyStateMachine::ProcessEvent(StandbyEvent event) {
     }
 
     // Notify callbacks outside the lock to avoid deadlock when callbacks
-    // re-enter ProcessEvent (e.g. IncrementErrors -> MAX_ERRORS_REACHED).
+    // re-enter process_event (e.g. IncrementErrors -> MAX_ERRORS_REACHED).
     for (const auto& callback : callbacks_copy) {
         if (callback) {
             callback(old_state, result.new_state, event);
@@ -285,13 +285,13 @@ StateTransitionResult StandbyStateMachine::ProcessEvent(StandbyEvent event) {
     return result;
 }
 
-void StandbyStateMachine::RegisterCallback(StateChangeCallback callback) {
+void StandbyStateMachine::register_callback(StateChangeCallback callback) {
     std::lock_guard<std::mutex> lock(mutex_);
     callbacks_.push_back(std::move(callback));
 }
 
 std::vector<StandbyStateMachine::TransitionRecord>
-StandbyStateMachine::GetTransitionHistory(size_t max_records) const {
+StandbyStateMachine::get_transition_history(size_t max_records) const {
     std::lock_guard<std::mutex> lock(mutex_);
 
     if (transition_history_.size() <= max_records) {
@@ -302,18 +302,19 @@ StandbyStateMachine::GetTransitionHistory(size_t max_records) const {
         transition_history_.end() - max_records, transition_history_.end());
 }
 
-std::chrono::milliseconds StandbyStateMachine::GetTimeInCurrentState() const {
+std::chrono::milliseconds StandbyStateMachine::get_time_in_current_state()
+    const {
     std::lock_guard<std::mutex> lock(mutex_);
     auto now = std::chrono::steady_clock::now();
     return std::chrono::duration_cast<std::chrono::milliseconds>(
         now - state_enter_time_);
 }
 
-int StandbyStateMachine::IncrementErrors() {
+int StandbyStateMachine::increment_errors() {
     int new_count = consecutive_errors_.fetch_add(1) + 1;
     if (new_count >= MAX_CONSECUTIVE_ERRORS) {
         // Trigger MAX_ERRORS_REACHED event
-        ProcessEvent(StandbyEvent::MAX_ERRORS_REACHED);
+        process_event(StandbyEvent::MAX_ERRORS_REACHED);
     }
     return new_count;
 }

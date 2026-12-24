@@ -25,7 +25,7 @@
 namespace mooncake {
 class P2PRecordOpLogTestPeer {
    public:
-    static void RunMonitor(P2PClientManager& manager) {
+    static void run_monitor(P2PClientManager& manager) {
         manager.client_monitor_func_();
     }
 };
@@ -36,8 +36,8 @@ namespace {
 
 class FailingOpLogStore : public OpLogStore {
    public:
-    ErrorCode Init() override { return ErrorCode::OK; }
-    ErrorCode WriteOpLog(const OpLogEntry& entry, bool sync) override {
+    ErrorCode init() override { return ErrorCode::OK; }
+    ErrorCode write_op_log(const OpLogEntry& entry, bool sync) override {
         (void)entry;
         ++write_attempts;
         last_sync = sync;
@@ -46,43 +46,43 @@ class FailingOpLogStore : public OpLogStore {
 
     size_t write_attempts{0};
     bool last_sync{true};
-    ErrorCode ReadOpLog(uint64_t sequence_id, OpLogEntry& entry) override {
+    ErrorCode read_op_log(uint64_t sequence_id, OpLogEntry& entry) override {
         (void)sequence_id;
         (void)entry;
         return ErrorCode::OPLOG_ENTRY_NOT_FOUND;
     }
-    ErrorCode ReadOpLogSince(uint64_t start_sequence_id, size_t limit,
-                             std::vector<OpLogEntry>& entries) override {
+    ErrorCode read_op_log_since(uint64_t start_sequence_id, size_t limit,
+                                std::vector<OpLogEntry>& entries) override {
         (void)start_sequence_id;
         (void)limit;
         entries.clear();
         return ErrorCode::OK;
     }
-    ErrorCode GetLatestSequenceId(uint64_t& sequence_id) override {
+    ErrorCode get_latest_sequence_id(uint64_t& sequence_id) override {
         sequence_id = 0;
         return ErrorCode::OK;
     }
-    ErrorCode GetMaxSequenceId(uint64_t& sequence_id) override {
+    ErrorCode get_max_sequence_id(uint64_t& sequence_id) override {
         sequence_id = 0;
         return ErrorCode::OK;
     }
-    ErrorCode UpdateLatestSequenceId(uint64_t sequence_id) override {
+    ErrorCode update_latest_sequence_id(uint64_t sequence_id) override {
         (void)sequence_id;
         return ErrorCode::OK;
     }
-    ErrorCode RecordSnapshotSequenceId(const std::string& snapshot_id,
-                                       uint64_t sequence_id) override {
+    ErrorCode record_snapshot_sequence_id(const std::string& snapshot_id,
+                                          uint64_t sequence_id) override {
         (void)snapshot_id;
         (void)sequence_id;
         return ErrorCode::OK;
     }
-    ErrorCode GetSnapshotSequenceId(const std::string& snapshot_id,
-                                    uint64_t& sequence_id) override {
+    ErrorCode get_snapshot_sequence_id(const std::string& snapshot_id,
+                                       uint64_t& sequence_id) override {
         (void)snapshot_id;
         sequence_id = 0;
         return ErrorCode::OPLOG_ENTRY_NOT_FOUND;
     }
-    ErrorCode CleanupOpLogBefore(uint64_t before_sequence_id) override {
+    ErrorCode cleanup_op_log_before(uint64_t before_sequence_id) override {
         (void)before_sequence_id;
         return ErrorCode::OK;
     }
@@ -129,30 +129,30 @@ class P2PRecordOpLogTest : public ::testing::Test {
         req.ip_address = "127.0.0.1";
         req.rpc_port = 50051;
         req.segments = {segment};
-        auto result = service.RegisterClient(req);
+        auto result = service.register_client(req);
         ASSERT_TRUE(result.has_value()) << ToString(result.error());
         if (!send_heartbeat) return;
         P2PHeartbeatRequest heartbeat;
         heartbeat.client_id = client_id;
         heartbeat.service_state = P2PClientServiceState::ONLINE;
-        ASSERT_TRUE(service.Heartbeat(heartbeat).has_value());
+        ASSERT_TRUE(service.heartbeat(heartbeat).has_value());
     }
 
     void unregister_client_(P2PMasterService& service,
                             const UUID& client_id) const {
-        auto result = service.UnregisterClient(client_id);
+        auto result = service.unregister_client(client_id);
         ASSERT_TRUE(result.has_value()) << ToString(result.error());
     }
 
     void mount_segment_(P2PMasterService& service, const P2PSegment& segment,
                         const UUID& client_id) const {
-        auto result = service.MountSegment(segment, client_id);
+        auto result = service.mount_segment(segment, client_id);
         ASSERT_TRUE(result.has_value()) << ToString(result.error());
     }
 
     void unmount_segment_(P2PMasterService& service, const UUID& segment_id,
                           const UUID& client_id) const {
-        auto result = service.UnmountSegment(segment_id, client_id);
+        auto result = service.unmount_segment(segment_id, client_id);
         ASSERT_TRUE(result.has_value()) << ToString(result.error());
     }
 
@@ -164,7 +164,7 @@ class P2PRecordOpLogTest : public ::testing::Test {
         req.client_id = client_id;
         req.segment_id = segment_id;
         req.object_size = size;
-        auto result = service.PublishRoute(req);
+        auto result = service.publish_route(req);
         ASSERT_TRUE(result.has_value()) << ToString(result.error());
     }
 
@@ -174,7 +174,7 @@ class P2PRecordOpLogTest : public ::testing::Test {
         req.key = key;
         req.client_id = client_id;
         req.segment_id = segment_id;
-        auto result = service.WithdrawRoute(req);
+        auto result = service.withdraw_route(req);
         ASSERT_TRUE(result.has_value()) << ToString(result.error());
     }
 
@@ -183,8 +183,8 @@ class P2PRecordOpLogTest : public ::testing::Test {
         for (int i = 0; i < 100; ++i) {
             LocalFsOpLogStore reader(CLUSTER_ID, test_dir_.string(),
                                      /*enable_batch_write=*/false);
-            EXPECT_EQ(reader.Init(), ErrorCode::OK);
-            if (reader.ReadOpLog(sequence_id, entry) == ErrorCode::OK) {
+            EXPECT_EQ(reader.init(), ErrorCode::OK);
+            if (reader.read_op_log(sequence_id, entry) == ErrorCode::OK) {
                 return entry;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -192,15 +192,15 @@ class P2PRecordOpLogTest : public ::testing::Test {
 
         LocalFsOpLogStore reader(CLUSTER_ID, test_dir_.string(),
                                  /*enable_batch_write=*/false);
-        EXPECT_EQ(reader.Init(), ErrorCode::OK);
-        EXPECT_EQ(reader.ReadOpLog(sequence_id, entry), ErrorCode::OK);
+        EXPECT_EQ(reader.init(), ErrorCode::OK);
+        EXPECT_EQ(reader.read_op_log(sequence_id, entry), ErrorCode::OK);
         return entry;
     }
 
     void inject_failing_op_log_store_(P2PMasterService& service) const {
-        auto* manager = service.GetOpLogManager();
+        auto* manager = service.get_op_log_manager();
         ASSERT_NE(manager, nullptr);
-        manager->SetOpLogStore(std::make_shared<FailingOpLogStore>());
+        manager->set_op_log_store(std::make_shared<FailingOpLogStore>());
     }
 
     static constexpr const char* CLUSTER_ID = "p2p-record-oplog-test";
@@ -212,7 +212,7 @@ TEST_F(P2PRecordOpLogTest, CrashRecordsUnregisterAndCleansStandbyReplicas) {
     config.client_lifecycle.live_ttl_seconds = 0;
     config.client_lifecycle.crashed_ttl_seconds = 1;
     P2PMasterService service(config);
-    service.GetClientManager().Stop();
+    service.get_client_manager().stop();
 
     const UUID client_id{1, 1};
     const UUID segment_id{2, 2};
@@ -222,37 +222,38 @@ TEST_F(P2PRecordOpLogTest, CrashRecordsUnregisterAndCleansStandbyReplicas) {
     mount_segment_(service, make_segment_(second_segment_id), client_id);
     publish_route_(service, "first", client_id, segment_id);
     publish_route_(service, "second", client_id, second_segment_id);
-    auto* manager = service.GetOpLogManager();
+    auto* manager = service.get_op_log_manager();
     ASSERT_NE(manager, nullptr);
-    EXPECT_EQ(manager->GetLastSequenceId(), 4u);
+    EXPECT_EQ(manager->get_last_sequence_id(), 4u);
 
     P2PStandbyMetadataStore standby;
     P2POpLogApplier applier(&standby, CLUSTER_ID);
     for (uint64_t sequence_id = 1; sequence_id <= 4; ++sequence_id) {
-        ASSERT_TRUE(applier.ApplyOpLogEntry(read_entry_(sequence_id)));
+        ASSERT_TRUE(applier.apply_op_log_entry(read_entry_(sequence_id)));
     }
-    auto standby_metadata = standby.ExportMetadata();
+    auto standby_metadata = standby.export_metadata();
     EXPECT_EQ(standby_metadata.routes.size(), 2u);
     ASSERT_NE(standby_metadata.clients.find(client_id),
               standby_metadata.clients.end());
     EXPECT_EQ(standby_metadata.clients.at(client_id).segments.size(), 2u);
 
-    P2PRecordOpLogTestPeer::RunMonitor(service.GetClientManager());
-    auto client = service.GetClientManager().GetClient(client_id);
+    P2PRecordOpLogTestPeer::run_monitor(service.get_client_manager());
+    auto client = service.get_client_manager().get_client(client_id);
     ASSERT_NE(client, nullptr);
-    EXPECT_EQ(client->GetHealthState().status, P2PClientStatus::DISCONNECTION);
-    EXPECT_EQ(manager->GetLastSequenceId(), 4u);
-    EXPECT_EQ(service.GetKeyCount(), 2u);
+    EXPECT_EQ(client->get_health_state().status,
+              P2PClientStatus::DISCONNECTION);
+    EXPECT_EQ(manager->get_last_sequence_id(), 4u);
+    EXPECT_EQ(service.get_key_count(), 2u);
 
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
-    P2PRecordOpLogTestPeer::RunMonitor(service.GetClientManager());
-    EXPECT_EQ(service.GetClientManager().GetClient(client_id), nullptr);
-    EXPECT_EQ(service.GetKeyCount(), 0u);
-    ASSERT_EQ(manager->GetLastSequenceId(), 5u);
+    P2PRecordOpLogTestPeer::run_monitor(service.get_client_manager());
+    EXPECT_EQ(service.get_client_manager().get_client(client_id), nullptr);
+    EXPECT_EQ(service.get_key_count(), 0u);
+    ASSERT_EQ(manager->get_last_sequence_id(), 5u);
 
     tl::expected<uint64_t, ErrorCode> committed_sequence_id;
     for (int attempts = 0; attempts < 1000; ++attempts) {
-        committed_sequence_id = manager->GetLocalCommittedSequenceId();
+        committed_sequence_id = manager->get_local_committed_sequence_id();
         if (committed_sequence_id.has_value() &&
             committed_sequence_id.value() >= 5) {
             break;
@@ -268,13 +269,13 @@ TEST_F(P2PRecordOpLogTest, CrashRecordsUnregisterAndCleansStandbyReplicas) {
     ASSERT_TRUE(DeserializeP2PPayload(entry.payload, payload));
     EXPECT_EQ(payload.client_id, client_id);
 
-    ASSERT_TRUE(applier.ApplyOpLogEntry(entry));
-    auto exported = standby.ExportMetadata();
+    ASSERT_TRUE(applier.apply_op_log_entry(entry));
+    auto exported = standby.export_metadata();
     EXPECT_TRUE(exported.clients.empty());
     EXPECT_TRUE(exported.routes.empty());
 
-    P2PRecordOpLogTestPeer::RunMonitor(service.GetClientManager());
-    EXPECT_EQ(manager->GetLastSequenceId(), 5u);
+    P2PRecordOpLogTestPeer::run_monitor(service.get_client_manager());
+    EXPECT_EQ(manager->get_last_sequence_id(), 5u);
 }
 
 TEST_F(P2PRecordOpLogTest, CrashEnqueueFailureStillCleansLocallyWithoutRetry) {
@@ -282,7 +283,7 @@ TEST_F(P2PRecordOpLogTest, CrashEnqueueFailureStillCleansLocallyWithoutRetry) {
     config.client_lifecycle.live_ttl_seconds = 0;
     config.client_lifecycle.crashed_ttl_seconds = 0;
     P2PMasterService service(config);
-    service.GetClientManager().Stop();
+    service.get_client_manager().stop();
 
     const UUID client_id{1, 1};
     const UUID segment_id{2, 2};
@@ -291,15 +292,15 @@ TEST_F(P2PRecordOpLogTest, CrashEnqueueFailureStillCleansLocallyWithoutRetry) {
     publish_route_(service, "key", client_id, segment_id);
 
     auto failing_store = std::make_shared<FailingOpLogStore>();
-    service.GetOpLogManager()->SetOpLogStore(failing_store);
-    P2PRecordOpLogTestPeer::RunMonitor(service.GetClientManager());
+    service.get_op_log_manager()->set_op_log_store(failing_store);
+    P2PRecordOpLogTestPeer::run_monitor(service.get_client_manager());
 
-    EXPECT_EQ(service.GetClientManager().GetClient(client_id), nullptr);
-    EXPECT_EQ(service.GetKeyCount(), 0u);
+    EXPECT_EQ(service.get_client_manager().get_client(client_id), nullptr);
+    EXPECT_EQ(service.get_key_count(), 0u);
     EXPECT_EQ(failing_store->write_attempts, 1u);
     EXPECT_FALSE(failing_store->last_sync);
 
-    P2PRecordOpLogTestPeer::RunMonitor(service.GetClientManager());
+    P2PRecordOpLogTestPeer::run_monitor(service.get_client_manager());
     EXPECT_EQ(failing_store->write_attempts, 1u);
 }
 
@@ -310,9 +311,9 @@ TEST_F(P2PRecordOpLogTest, RegisterClientRecordsOpLog) {
     P2PSegment segment = make_segment_(segment_id);
     register_client_(service, client_id, segment);
 
-    auto* manager = service.GetOpLogManager();
+    auto* manager = service.get_op_log_manager();
     ASSERT_NE(manager, nullptr);
-    EXPECT_EQ(manager->GetLastSequenceId(), 1);
+    EXPECT_EQ(manager->get_last_sequence_id(), 1);
 
     OpLogEntry entry = read_entry_(1);
     EXPECT_EQ(entry.op_type, OP_TYPE_REGISTER_CLIENT);
@@ -340,13 +341,13 @@ TEST_F(P2PRecordOpLogTest, DuplicateRegisterClientRecordsSegmentOpLog) {
     req.rpc_port = 50051;
     req.segments = {make_segment_({3, 3})};
 
-    auto duplicate_result = service.RegisterClient(req);
+    auto duplicate_result = service.register_client(req);
     ASSERT_TRUE(duplicate_result.has_value())
         << ToString(duplicate_result.error());
 
-    auto* manager = service.GetOpLogManager();
+    auto* manager = service.get_op_log_manager();
     ASSERT_NE(manager, nullptr);
-    EXPECT_EQ(manager->GetLastSequenceId(), 2);
+    EXPECT_EQ(manager->get_last_sequence_id(), 2);
     OpLogEntry entry = read_entry_(2);
     EXPECT_EQ(entry.op_type, OP_TYPE_MOUNT_SEGMENT);
     MountSegmentPayload payload;
@@ -361,26 +362,26 @@ TEST_F(P2PRecordOpLogTest, DuplicateRegisterClientRetriesFailedSegmentOpLog) {
     register_client_(service, client_id, make_segment_({2, 2}));
 
     auto store = std::make_shared<MockOpLogStore>();
-    auto* manager = service.GetOpLogManager();
+    auto* manager = service.get_op_log_manager();
     ASSERT_NE(manager, nullptr);
-    manager->SetOpLogStore(store);
-    store->SetWriteError(ErrorCode::INTERNAL_ERROR);
+    manager->set_op_log_store(store);
+    store->set_write_error(ErrorCode::INTERNAL_ERROR);
 
     P2PRegisterClientRequest req;
     req.client_id = client_id;
     req.ip_address = "127.0.0.1";
     req.rpc_port = 50051;
     req.segments = {make_segment_({3, 3})};
-    auto failed = service.RegisterClient(req);
+    auto failed = service.register_client(req);
     ASSERT_FALSE(failed.has_value());
     EXPECT_EQ(failed.error(), ErrorCode::INTERNAL_ERROR);
     // The mount already succeeded in memory; a retry must still persist it.
-    EXPECT_TRUE(service.QuerySegments(req.segments.front().name).has_value());
+    EXPECT_TRUE(service.query_segments(req.segments.front().name).has_value());
 
-    store->SetWriteError(ErrorCode::OK);
-    ASSERT_TRUE(service.RegisterClient(req).has_value());
+    store->set_write_error(ErrorCode::OK);
+    ASSERT_TRUE(service.register_client(req).has_value());
     OpLogEntry entry;
-    ASSERT_EQ(store->ReadOpLog(manager->GetLastSequenceId(), entry),
+    ASSERT_EQ(store->read_op_log(manager->get_last_sequence_id(), entry),
               ErrorCode::OK);
     EXPECT_EQ(entry.op_type, OP_TYPE_MOUNT_SEGMENT);
     MountSegmentPayload payload;
@@ -397,7 +398,7 @@ TEST_F(P2PRecordOpLogTest, RegisterClientRejectsMissingEndpoint) {
     missing_ip.client_id = {1, 1};
     missing_ip.rpc_port = 50051;
     missing_ip.segments = {make_segment_(segment_id)};
-    auto missing_ip_result = service.RegisterClient(missing_ip);
+    auto missing_ip_result = service.register_client(missing_ip);
     ASSERT_FALSE(missing_ip_result.has_value());
     EXPECT_EQ(missing_ip_result.error(), ErrorCode::INVALID_PARAMS);
 
@@ -405,13 +406,13 @@ TEST_F(P2PRecordOpLogTest, RegisterClientRejectsMissingEndpoint) {
     missing_port.client_id = {3, 3};
     missing_port.ip_address = "127.0.0.1";
     missing_port.segments = {make_segment_(segment_id)};
-    auto missing_port_result = service.RegisterClient(missing_port);
+    auto missing_port_result = service.register_client(missing_port);
     ASSERT_FALSE(missing_port_result.has_value());
     EXPECT_EQ(missing_port_result.error(), ErrorCode::INVALID_PARAMS);
 
-    auto* manager = service.GetOpLogManager();
+    auto* manager = service.get_op_log_manager();
     ASSERT_NE(manager, nullptr);
-    EXPECT_EQ(manager->GetLastSequenceId(), 0);
+    EXPECT_EQ(manager->get_last_sequence_id(), 0);
 }
 
 TEST_F(P2PRecordOpLogTest, MountAndUnmountSegmentRecordOpLog) {
@@ -425,9 +426,9 @@ TEST_F(P2PRecordOpLogTest, MountAndUnmountSegmentRecordOpLog) {
     mount_segment_(service, extra_segment, client_id);
     unmount_segment_(service, extra_segment_id, client_id);
 
-    auto* manager = service.GetOpLogManager();
+    auto* manager = service.get_op_log_manager();
     ASSERT_NE(manager, nullptr);
-    EXPECT_EQ(manager->GetLastSequenceId(), 3);
+    EXPECT_EQ(manager->get_last_sequence_id(), 3);
 
     OpLogEntry mount_entry = read_entry_(2);
     EXPECT_EQ(mount_entry.op_type, OP_TYPE_MOUNT_SEGMENT);
@@ -457,9 +458,9 @@ TEST_F(P2PRecordOpLogTest, UnregisterClientRecordsOpLog) {
 
     unregister_client_(service, client_id);
 
-    auto* manager = service.GetOpLogManager();
+    auto* manager = service.get_op_log_manager();
     ASSERT_NE(manager, nullptr);
-    EXPECT_EQ(manager->GetLastSequenceId(), 2);
+    EXPECT_EQ(manager->get_last_sequence_id(), 2);
 
     OpLogEntry entry = read_entry_(2);
     EXPECT_EQ(entry.op_type, OP_TYPE_UNREGISTER_CLIENT);
@@ -478,9 +479,9 @@ TEST_F(P2PRecordOpLogTest, AddReplicaRecordsOpLog) {
 
     publish_route_(service, "key-a", client_id, segment_id, 1234);
 
-    auto* manager = service.GetOpLogManager();
+    auto* manager = service.get_op_log_manager();
     ASSERT_NE(manager, nullptr);
-    EXPECT_EQ(manager->GetLastSequenceId(), 2);
+    EXPECT_EQ(manager->get_last_sequence_id(), 2);
 
     OpLogEntry entry = read_entry_(2);
     EXPECT_EQ(entry.op_type, OP_TYPE_PUBLISH_ROUTE);
@@ -503,9 +504,9 @@ TEST_F(P2PRecordOpLogTest, RemoveReplicaRecordsOpLog) {
 
     withdraw_route_(service, "key-r", client_id, segment_id);
 
-    auto* manager = service.GetOpLogManager();
+    auto* manager = service.get_op_log_manager();
     ASSERT_NE(manager, nullptr);
-    EXPECT_EQ(manager->GetLastSequenceId(), 3);
+    EXPECT_EQ(manager->get_last_sequence_id(), 3);
 
     OpLogEntry entry = read_entry_(3);
     EXPECT_EQ(entry.op_type, OP_TYPE_WITHDRAW_ROUTE);
@@ -537,15 +538,15 @@ TEST_F(P2PRecordOpLogTest, BatchSyncRoutesRecordsSuccessfulOps) {
         .segment_id = segment_id,
     }};
 
-    auto response = service.BatchSyncRoutes(req);
+    auto response = service.batch_sync_routes(req);
     ASSERT_EQ(response.publish_results.size(), 1);
     ASSERT_EQ(response.withdraw_results.size(), 1);
     EXPECT_EQ(response.publish_results[0], ErrorCode::OK);
     EXPECT_EQ(response.withdraw_results[0], ErrorCode::OK);
 
-    auto* manager = service.GetOpLogManager();
+    auto* manager = service.get_op_log_manager();
     ASSERT_NE(manager, nullptr);
-    EXPECT_EQ(manager->GetLastSequenceId(), 4);
+    EXPECT_EQ(manager->get_last_sequence_id(), 4);
 
     std::vector<OpLogEntry> entries = {read_entry_(3), read_entry_(4)};
     auto has_entry = [&](OpType type, const std::string& key) {
@@ -580,17 +581,17 @@ TEST_F(P2PRecordOpLogTest,
         .segment_id = segment_id,
     }};
 
-    auto response = service.BatchSyncRoutes(req);
+    auto response = service.batch_sync_routes(req);
     ASSERT_EQ(response.publish_results.size(), 1);
     ASSERT_EQ(response.withdraw_results.size(), 1);
     EXPECT_EQ(response.publish_results[0], ErrorCode::OK);
     EXPECT_EQ(response.withdraw_results[0], ErrorCode::INTERNAL_ERROR);
 
-    auto published = service.GetReadRoute("new-key");
+    auto published = service.get_read_route("new-key");
     ASSERT_TRUE(published.has_value());
     EXPECT_EQ(published->size(), 1);
 
-    auto retained = service.GetReadRoute("old-key");
+    auto retained = service.get_read_route("old-key");
     ASSERT_TRUE(retained.has_value());
     EXPECT_EQ(retained->size(), 1);
 }
@@ -606,14 +607,14 @@ TEST_F(P2PRecordOpLogTest,
     req.rpc_port = 50051;
     req.segments = {make_segment_({31, 31})};
 
-    auto result = service.RegisterClient(req);
+    auto result = service.register_client(req);
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::INTERNAL_ERROR);
 
     // Current primary-side policy is apply-memory-then-record for lifecycle
     // operations. Do not silently roll this back in the error path; a follow-up
     // durable retry/outbox or prepare-log-apply flow should make this stronger.
-    EXPECT_NE(service.GetClientManager().GetClient(req.client_id), nullptr);
+    EXPECT_NE(service.get_client_manager().get_client(req.client_id), nullptr);
 }
 
 TEST_F(P2PRecordOpLogTest, AddReplicaSucceedsWhenOpLogPersistenceFails) {
@@ -629,10 +630,10 @@ TEST_F(P2PRecordOpLogTest, AddReplicaSucceedsWhenOpLogPersistenceFails) {
     req.segment_id = segment_id;
     req.object_size = 4096;
 
-    auto result = service.PublishRoute(req);
+    auto result = service.publish_route(req);
     ASSERT_TRUE(result.has_value());
 
-    auto replicas = service.GetReadRoute(req.key);
+    auto replicas = service.get_read_route(req.key);
     ASSERT_TRUE(replicas.has_value());
     ASSERT_EQ(1u, replicas.value().size());
 }
@@ -650,11 +651,11 @@ TEST_F(P2PRecordOpLogTest, RemoveReplicaDoesNotApplyWhenOpLogPersistenceFails) {
     req.client_id = client_id;
     req.segment_id = segment_id;
 
-    auto result = service.WithdrawRoute(req);
+    auto result = service.withdraw_route(req);
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::INTERNAL_ERROR);
 
-    auto replicas = service.GetReadRoute(req.key);
+    auto replicas = service.get_read_route(req.key);
     ASSERT_TRUE(replicas.has_value()) << ToString(replicas.error());
     ASSERT_EQ(replicas.value().size(), 1);
     EXPECT_EQ(replicas.value()[0].client_id, client_id);
@@ -680,7 +681,7 @@ TEST_F(P2PRecordOpLogTest, DisabledOpLogDoesNotCreateManager) {
 
     publish_route_(service, "key-disabled", client_id, segment_id);
 
-    EXPECT_EQ(service.GetOpLogManager(), nullptr);
+    EXPECT_EQ(service.get_op_log_manager(), nullptr);
 }
 
 }  // namespace

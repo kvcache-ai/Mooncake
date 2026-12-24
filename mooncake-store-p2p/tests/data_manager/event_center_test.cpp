@@ -71,7 +71,7 @@ class RecordingConsumer final : public EventConsumer {
     RecordingConsumer(std::string name, uint32_t mask)
         : name_(std::move(name)), mask_(mask) {}
 
-    Subscription SubscriptionInfo() const override {
+    Subscription subscription_info() const override {
         Subscription subscription;
         subscription.name = name_;
         subscription.event_mask = mask_;
@@ -79,12 +79,12 @@ class RecordingConsumer final : public EventConsumer {
     }
 
     /** The Nth Consume returns the Nth scripted list, then nothing. */
-    void ScriptNext(std::vector<MovementRequest> commands) {
+    void script_next(std::vector<MovementRequest> commands) {
         std::lock_guard<std::mutex> lock(mu_);
         scripted_.push_back(std::move(commands));
     }
 
-    ConsumeResult Consume(const BlockEvent& event, DeliveryMode mode) override {
+    ConsumeResult consume(const BlockEvent& event, DeliveryMode mode) override {
         std::vector<MovementRequest> commands;
         {
             std::lock_guard<std::mutex> lock(mu_);
@@ -102,7 +102,7 @@ class RecordingConsumer final : public EventConsumer {
                                 : ConsumeResult::COMMAND_ENQUEUED;
     }
 
-    std::vector<BlockEvent> EventsOf(CallKind kind) const {
+    std::vector<BlockEvent> events_of(CallKind kind) const {
         std::lock_guard<std::mutex> lock(mu_);
         std::vector<BlockEvent> events;
         for (const auto& call : calls_) {
@@ -111,15 +111,15 @@ class RecordingConsumer final : public EventConsumer {
         return events;
     }
 
-    size_t CountOf(CallKind kind) const { return EventsOf(kind).size(); }
+    size_t count_of(CallKind kind) const { return events_of(kind).size(); }
 
-    size_t TotalCalls() const {
+    size_t total_calls() const {
         std::lock_guard<std::mutex> lock(mu_);
         return calls_.size();
     }
 
     /** False if the calls never arrived, which means a worker is stuck. */
-    bool WaitForTotalCalls(size_t expected) const {
+    bool wait_for_total_calls(size_t expected) const {
         std::unique_lock<std::mutex> lock(mu_);
         return cv_.wait_for(lock, LIVENESS_BOUND,
                             [&] { return calls_.size() >= expected; });
@@ -163,20 +163,20 @@ BoundedQueue<Sample>::Coalescer SumSamplesWithTheSameKey() {
 
 TEST(BoundedQueueTest, PushAndPopRoundTripInOrder) {
     BoundedQueue<int> queue(4);
-    EXPECT_EQ(queue.Capacity(), 4U);
-    EXPECT_EQ(queue.Size(), 0U);
+    EXPECT_EQ(queue.capacity(), 4U);
+    EXPECT_EQ(queue.size(), 0U);
 
-    EXPECT_EQ(queue.Push(1, QueuePushMode::BEST_EFFORT),
+    EXPECT_EQ(queue.push(1, QueuePushMode::BEST_EFFORT),
               QueuePushResult::ENQUEUED);
-    EXPECT_EQ(queue.Push(2, QueuePushMode::RELIABLE),
+    EXPECT_EQ(queue.push(2, QueuePushMode::RELIABLE),
               QueuePushResult::ENQUEUED);
-    EXPECT_EQ(queue.Size(), 2U);
+    EXPECT_EQ(queue.size(), 2U);
 
-    EXPECT_EQ(queue.Pop(), std::optional<int>(1));
-    EXPECT_EQ(queue.Pop(), std::optional<int>(2));
-    EXPECT_EQ(queue.Size(), 0U);
-    EXPECT_EQ(queue.DroppedCount(), 0U);
-    EXPECT_EQ(queue.CoalescedCount(), 0U);
+    EXPECT_EQ(queue.pop(), std::optional<int>(1));
+    EXPECT_EQ(queue.pop(), std::optional<int>(2));
+    EXPECT_EQ(queue.size(), 0U);
+    EXPECT_EQ(queue.dropped_count(), 0U);
+    EXPECT_EQ(queue.coalesced_count(), 0U);
 }
 
 // The answer to a full queue is the same for both modes on purpose: a
@@ -185,107 +185,107 @@ TEST(BoundedQueueTest, PushAndPopRoundTripInOrder) {
 // every write path.
 TEST(BoundedQueueTest, AFullQueueReportsDroppedForEveryPushMode) {
     BoundedQueue<int> queue(2);
-    ASSERT_EQ(queue.Push(1, QueuePushMode::BEST_EFFORT),
+    ASSERT_EQ(queue.push(1, QueuePushMode::BEST_EFFORT),
               QueuePushResult::ENQUEUED);
-    ASSERT_EQ(queue.Push(2, QueuePushMode::BEST_EFFORT),
+    ASSERT_EQ(queue.push(2, QueuePushMode::BEST_EFFORT),
               QueuePushResult::ENQUEUED);
 
-    EXPECT_EQ(queue.Push(3, QueuePushMode::BEST_EFFORT),
+    EXPECT_EQ(queue.push(3, QueuePushMode::BEST_EFFORT),
               QueuePushResult::DROPPED);
-    EXPECT_EQ(queue.Push(4, QueuePushMode::RELIABLE), QueuePushResult::DROPPED);
+    EXPECT_EQ(queue.push(4, QueuePushMode::RELIABLE), QueuePushResult::DROPPED);
 
-    EXPECT_EQ(queue.DroppedCount(), 2U);
+    EXPECT_EQ(queue.dropped_count(), 2U);
     // The queued values are the ones that arrived first; a full queue rejects
     // newcomers rather than evicting what a consumer is about to read.
-    EXPECT_EQ(queue.Size(), 2U);
-    EXPECT_EQ(queue.Pop(), std::optional<int>(1));
-    EXPECT_EQ(queue.Pop(), std::optional<int>(2));
+    EXPECT_EQ(queue.size(), 2U);
+    EXPECT_EQ(queue.pop(), std::optional<int>(1));
+    EXPECT_EQ(queue.pop(), std::optional<int>(2));
 }
 
-// Shutdown has to release a consumer that is already parked, or Stop() would
+// Shutdown has to release a consumer that is already parked, or stop() would
 // join a thread that never returns.
 TEST(BoundedQueueTest, CloseWakesABlockedPopWithNoValue) {
     BoundedQueue<int> queue(2);
     auto popped =
-        std::async(std::launch::async, [&queue] { return queue.Pop(); });
+        std::async(std::launch::async, [&queue] { return queue.pop(); });
 
-    queue.Close();
+    queue.close();
     ASSERT_EQ(popped.wait_for(LIVENESS_BOUND), std::future_status::ready)
         << "Close() left a consumer parked in Pop()";
     EXPECT_FALSE(popped.get().has_value());
 
     // Still empty and still closed: every later Pop answers at once.
-    EXPECT_FALSE(queue.Pop().has_value());
+    EXPECT_FALSE(queue.pop().has_value());
 }
 
 TEST(BoundedQueueTest, PushOnAClosedQueueIsRejectedRatherThanQueued) {
     BoundedQueue<int> queue(4);
-    ASSERT_EQ(queue.Push(1, QueuePushMode::BEST_EFFORT),
+    ASSERT_EQ(queue.push(1, QueuePushMode::BEST_EFFORT),
               QueuePushResult::ENQUEUED);
-    queue.Close();
+    queue.close();
 
-    EXPECT_EQ(queue.Push(2, QueuePushMode::BEST_EFFORT),
+    EXPECT_EQ(queue.push(2, QueuePushMode::BEST_EFFORT),
               QueuePushResult::CLOSED);
-    EXPECT_EQ(queue.Push(3, QueuePushMode::RELIABLE), QueuePushResult::CLOSED);
+    EXPECT_EQ(queue.push(3, QueuePushMode::RELIABLE), QueuePushResult::CLOSED);
     // CLOSED is not DROPPED: nothing was lost, so the drop counter must not
     // move and a draining shutdown still sees what was already queued.
-    EXPECT_EQ(queue.DroppedCount(), 0U);
-    EXPECT_EQ(queue.Size(), 1U);
-    EXPECT_EQ(queue.TryPop(), std::optional<int>(1));
+    EXPECT_EQ(queue.dropped_count(), 0U);
+    EXPECT_EQ(queue.size(), 1U);
+    EXPECT_EQ(queue.try_pop(), std::optional<int>(1));
 }
 
 TEST(BoundedQueueTest, TryPopNeverWaitsForAProducer) {
     BoundedQueue<int> queue(4);
-    EXPECT_FALSE(queue.TryPop().has_value());
+    EXPECT_FALSE(queue.try_pop().has_value());
 
-    ASSERT_EQ(queue.Push(7, QueuePushMode::BEST_EFFORT),
+    ASSERT_EQ(queue.push(7, QueuePushMode::BEST_EFFORT),
               QueuePushResult::ENQUEUED);
-    EXPECT_EQ(queue.TryPop(), std::optional<int>(7));
-    EXPECT_FALSE(queue.TryPop().has_value());
+    EXPECT_EQ(queue.try_pop(), std::optional<int>(7));
+    EXPECT_FALSE(queue.try_pop().has_value());
 }
 
 TEST(BoundedQueueTest, ClearDiscardsEverythingQueuedAndLeavesTheQueueUsable) {
     BoundedQueue<int> queue(4);
-    ASSERT_EQ(queue.Push(1, QueuePushMode::BEST_EFFORT),
+    ASSERT_EQ(queue.push(1, QueuePushMode::BEST_EFFORT),
               QueuePushResult::ENQUEUED);
-    ASSERT_EQ(queue.Push(2, QueuePushMode::RELIABLE),
+    ASSERT_EQ(queue.push(2, QueuePushMode::RELIABLE),
               QueuePushResult::ENQUEUED);
 
-    queue.Clear();
-    EXPECT_EQ(queue.Size(), 0U);
-    EXPECT_FALSE(queue.TryPop().has_value());
-    // Clear() drops content, not the queue itself: a cancelling shutdown
+    queue.clear();
+    EXPECT_EQ(queue.size(), 0U);
+    EXPECT_FALSE(queue.try_pop().has_value());
+    // clear() drops content, not the queue itself: a cancelling shutdown
     // clears before it closes, and the two steps must stay independent.
-    EXPECT_EQ(queue.Push(3, QueuePushMode::BEST_EFFORT),
+    EXPECT_EQ(queue.push(3, QueuePushMode::BEST_EFFORT),
               QueuePushResult::ENQUEUED);
-    EXPECT_EQ(queue.TryPop(), std::optional<int>(3));
+    EXPECT_EQ(queue.try_pop(), std::optional<int>(3));
 }
 
 TEST(BoundedQueueTest, TheCoalescerFoldsAMatchingEntryWhenTheQueueIsFull) {
     BoundedQueue<Sample> queue(1, SumSamplesWithTheSameKey());
-    ASSERT_EQ(queue.Push(Sample{"a", 1}, QueuePushMode::BEST_EFFORT),
+    ASSERT_EQ(queue.push(Sample{"a", 1}, QueuePushMode::BEST_EFFORT),
               QueuePushResult::ENQUEUED);
 
-    EXPECT_EQ(queue.Push(Sample{"a", 1}, QueuePushMode::BEST_EFFORT),
+    EXPECT_EQ(queue.push(Sample{"a", 1}, QueuePushMode::BEST_EFFORT),
               QueuePushResult::COALESCED);
-    EXPECT_EQ(queue.Push(Sample{"a", 1}, QueuePushMode::BEST_EFFORT),
+    EXPECT_EQ(queue.push(Sample{"a", 1}, QueuePushMode::BEST_EFFORT),
               QueuePushResult::COALESCED);
     // A fold that never reaches the queued value would be a silent drop
     // wearing a different name, so the merged payload is what is checked.
-    EXPECT_EQ(queue.CoalescedCount(), 2U);
-    EXPECT_EQ(queue.DroppedCount(), 0U);
-    ASSERT_EQ(queue.Size(), 1U);
-    auto merged = queue.TryPop();
+    EXPECT_EQ(queue.coalesced_count(), 2U);
+    EXPECT_EQ(queue.dropped_count(), 0U);
+    ASSERT_EQ(queue.size(), 1U);
+    auto merged = queue.try_pop();
     ASSERT_TRUE(merged.has_value());
     EXPECT_EQ(merged->count, 3);
 
     // Nothing to fold into means the value is simply lost.
-    ASSERT_EQ(queue.Push(Sample{"a", 1}, QueuePushMode::BEST_EFFORT),
+    ASSERT_EQ(queue.push(Sample{"a", 1}, QueuePushMode::BEST_EFFORT),
               QueuePushResult::ENQUEUED);
-    EXPECT_EQ(queue.Push(Sample{"b", 1}, QueuePushMode::BEST_EFFORT),
+    EXPECT_EQ(queue.push(Sample{"b", 1}, QueuePushMode::BEST_EFFORT),
               QueuePushResult::DROPPED);
-    EXPECT_EQ(queue.DroppedCount(), 1U);
-    EXPECT_EQ(queue.CoalescedCount(), 2U);
+    EXPECT_EQ(queue.dropped_count(), 1U);
+    EXPECT_EQ(queue.coalesced_count(), 2U);
 }
 
 // This is what separates BoundedQueue from bounded_dedup_queue: coalescing is
@@ -294,25 +294,25 @@ TEST(BoundedQueueTest, TheCoalescerFoldsAMatchingEntryWhenTheQueueIsFull) {
 // processed individually.
 TEST(BoundedQueueTest, TheCoalescerIsOnlyConsultedOnAFullQueue) {
     BoundedQueue<Sample> queue(2, SumSamplesWithTheSameKey());
-    ASSERT_EQ(queue.Push(Sample{"a", 1}, QueuePushMode::BEST_EFFORT),
+    ASSERT_EQ(queue.push(Sample{"a", 1}, QueuePushMode::BEST_EFFORT),
               QueuePushResult::ENQUEUED);
-    EXPECT_EQ(queue.Push(Sample{"a", 1}, QueuePushMode::BEST_EFFORT),
+    EXPECT_EQ(queue.push(Sample{"a", 1}, QueuePushMode::BEST_EFFORT),
               QueuePushResult::ENQUEUED);
 
-    EXPECT_EQ(queue.CoalescedCount(), 0U);
-    EXPECT_EQ(queue.Size(), 2U);
-    EXPECT_EQ(queue.TryPop()->count, 1);
-    EXPECT_EQ(queue.TryPop()->count, 1);
+    EXPECT_EQ(queue.coalesced_count(), 0U);
+    EXPECT_EQ(queue.size(), 2U);
+    EXPECT_EQ(queue.try_pop()->count, 1);
+    EXPECT_EQ(queue.try_pop()->count, 1);
 }
 
 // A capacity of zero would make every push fail forever, which for the
 // movement queue means no command is ever executed again.
 TEST(BoundedQueueTest, ZeroCapacityIsClampedToOne) {
     BoundedQueue<int> queue(0);
-    EXPECT_EQ(queue.Capacity(), 1U);
-    EXPECT_EQ(queue.Push(1, QueuePushMode::BEST_EFFORT),
+    EXPECT_EQ(queue.capacity(), 1U);
+    EXPECT_EQ(queue.push(1, QueuePushMode::BEST_EFFORT),
               QueuePushResult::ENQUEUED);
-    EXPECT_EQ(queue.Push(2, QueuePushMode::BEST_EFFORT),
+    EXPECT_EQ(queue.push(2, QueuePushMode::BEST_EFFORT),
               QueuePushResult::DROPPED);
 }
 
@@ -338,7 +338,7 @@ class EventCenterTest : public ::testing::Test {
     }
 
     void TearDown() override {
-        if (center_) center_->Stop(EventCenterStopMode::CANCEL);
+        if (center_) center_->stop(EventCenterStopMode::CANCEL);
         center_.reset();
     }
 
@@ -349,20 +349,20 @@ class EventCenterTest : public ::testing::Test {
         config.shard_count = 1;
         config.event_queue_capacity = event_capacity;
         center_ = std::make_shared<EventCenter>(config);
-        CHECK(center_->RegisterConsumer(policy_.get()).has_value());
+        CHECK(center_->register_consumer(policy_.get()).has_value());
     }
 
     QueuePushResult publish_(EventType type, std::string key,
                              const UUID& tiler) {
-        return center_->Publish(MakeEvent(type, std::move(key), tiler));
+        return center_->publish(MakeEvent(type, std::move(key), tiler));
     }
 
     /** A live registration, kept strong so its weak handles stay upgradable. */
     WeakBlockRegistrationHandle registration_(std::string_view key) {
-        auto handle = registry_.Register(key);
+        auto handle = registry_.register_block(key);
         CHECK(handle.has_value()) << "test setup: Register failed";
         registrations_.push_back(handle.value());
-        return handle->Downgrade();
+        return handle->downgrade();
     }
 
     static MovementRequest make_request_(
@@ -396,13 +396,13 @@ TEST_F(EventCenterTest, RepeatedAccessOnOneKeyAndTierFoldsIntoTheQueuedFact) {
     EXPECT_EQ(publish_(EventType::ACCESS, "hot", TILER_A),
               QueuePushResult::COALESCED);
 
-    const EventCenterMetrics metrics = center_->Metrics();
+    const EventCenterMetrics metrics = center_->metrics();
     EXPECT_EQ(metrics.events_coalesced, 2U);
     EXPECT_EQ(metrics.events_enqueued, 1U);
     EXPECT_EQ(metrics.event_queue_depth, 1U);
 
-    center_->DrainForTest();
-    EXPECT_EQ(policy_->CountOf(CallKind::CONSUME), 1U);
+    center_->drain_for_test();
+    EXPECT_EQ(policy_->count_of(CallKind::CONSUME), 1U);
 }
 
 // Coalescing is only sound when the two facts really are the same fact: a
@@ -420,7 +420,7 @@ TEST_F(EventCenterTest, OnlyAccessOnTheSameKeyAndTierIsAllowedToFold) {
     EXPECT_EQ(publish_(EventType::ALLOCATION_FAILURE, "hot", TILER_A),
               QueuePushResult::DROPPED);
 
-    const EventCenterMetrics metrics = center_->Metrics();
+    const EventCenterMetrics metrics = center_->metrics();
     EXPECT_EQ(metrics.events_coalesced, 0U);
     EXPECT_EQ(metrics.event_queue_depth, 1U);
 }
@@ -435,9 +435,9 @@ TEST_F(EventCenterTest, AnAccessEventThatCannotBeQueuedIsSimplyLost) {
 
     // Best effort means exactly that: no synchronous policy work on the
     // reader's thread, and no inline accounting either.
-    EXPECT_EQ(policy_->CountOf(CallKind::APPLY_INLINE), 0U);
-    EXPECT_EQ(center_->Metrics().lifecycle_event_inline_applied, 0U);
-    EXPECT_EQ(center_->Metrics().events_enqueued, 1U);
+    EXPECT_EQ(policy_->count_of(CallKind::APPLY_INLINE), 0U);
+    EXPECT_EQ(center_->metrics().lifecycle_event_inline_applied, 0U);
+    EXPECT_EQ(center_->metrics().events_enqueued, 1U);
 }
 
 // Commit and Delete events may not be silently
@@ -466,25 +466,25 @@ TEST_F(EventCenterTest, ALifecycleEventThatCannotBeQueuedIsAppliedInline) {
     EXPECT_EQ(results[1], QueuePushResult::DROPPED);
 
     const std::vector<BlockEvent> applied =
-        policy_->EventsOf(CallKind::APPLY_INLINE);
+        policy_->events_of(CallKind::APPLY_INLINE);
     ASSERT_EQ(applied.size(), 2U);
     EXPECT_EQ(applied[0].type, EventType::COMMIT);
     EXPECT_EQ(applied[0].key, "commit_key");
     EXPECT_EQ(applied[1].type, EventType::DELETE);
     EXPECT_EQ(applied[1].key, "delete_key");
 
-    const EventCenterMetrics metrics = center_->Metrics();
+    const EventCenterMetrics metrics = center_->metrics();
     EXPECT_EQ(metrics.lifecycle_event_inline_applied, 2U);
     // Applied, not queued: the queue is exactly as full as it was, and the
     // asynchronous path never ran for these two facts.
     EXPECT_EQ(metrics.events_enqueued, 1U);
     EXPECT_EQ(metrics.event_queue_depth, 1U);
-    EXPECT_EQ(policy_->CountOf(CallKind::CONSUME), 0U);
+    EXPECT_EQ(policy_->count_of(CallKind::CONSUME), 0U);
 }
 
 TEST_F(EventCenterTest, PublishAfterStopIsRejectedAndNotAppliedInline) {
     make_center_(/*event_capacity=*/8, /*movement_capacity=*/8);
-    center_->Stop(EventCenterStopMode::DRAIN);
+    center_->stop(EventCenterStopMode::DRAIN);
 
     EXPECT_EQ(publish_(EventType::COMMIT, "late_commit", TILER_A),
               QueuePushResult::CLOSED);
@@ -493,8 +493,8 @@ TEST_F(EventCenterTest, PublishAfterStopIsRejectedAndNotAppliedInline) {
     EXPECT_EQ(publish_(EventType::ACCESS, "late_access", TILER_A),
               QueuePushResult::CLOSED);
 
-    EXPECT_EQ(policy_->TotalCalls(), 0U);
-    EXPECT_EQ(center_->Metrics().lifecycle_event_inline_applied, 0U);
+    EXPECT_EQ(policy_->total_calls(), 0U);
+    EXPECT_EQ(center_->metrics().lifecycle_event_inline_applied, 0U);
 }
 
 // A Commit published just before Stop still has to reach the policy, so a
@@ -506,14 +506,14 @@ TEST_F(EventCenterTest, ADrainingStopAppliesWhatWasStillQueued) {
     ASSERT_EQ(publish_(EventType::ACCESS, "drain_second", TILER_A),
               QueuePushResult::ENQUEUED);
 
-    center_->Stop(EventCenterStopMode::DRAIN);
+    center_->stop(EventCenterStopMode::DRAIN);
 
     const std::vector<BlockEvent> consumed =
-        policy_->EventsOf(CallKind::CONSUME);
+        policy_->events_of(CallKind::CONSUME);
     ASSERT_EQ(consumed.size(), 2U);
     EXPECT_EQ(consumed[0].key, "drain_first");
     EXPECT_EQ(consumed[1].key, "drain_second");
-    EXPECT_TRUE(center_->IsStopped());
+    EXPECT_TRUE(center_->is_stopped());
 }
 
 // The other half of the choice: a cancelling stop is for a teardown that can
@@ -525,11 +525,11 @@ TEST_F(EventCenterTest, ACancellingStopDiscardsWhatWasStillQueued) {
     ASSERT_EQ(publish_(EventType::ACCESS, "cancel_second", TILER_A),
               QueuePushResult::ENQUEUED);
 
-    center_->Stop(EventCenterStopMode::CANCEL);
+    center_->stop(EventCenterStopMode::CANCEL);
 
-    EXPECT_EQ(policy_->TotalCalls(), 0U);
-    EXPECT_TRUE(center_->IsStopped());
-    EXPECT_EQ(center_->Metrics().event_queue_depth, 0U);
+    EXPECT_EQ(policy_->total_calls(), 0U);
+    EXPECT_TRUE(center_->is_stopped());
+    EXPECT_EQ(center_->metrics().event_queue_depth, 0U);
 }
 
 // The destructor calls Stop as well, so a second Stop must be a no-op rather
@@ -537,25 +537,25 @@ TEST_F(EventCenterTest, ACancellingStopDiscardsWhatWasStillQueued) {
 TEST_F(EventCenterTest, StopIsIdempotentAndLeavesNoWorkerRunning) {
     make_center_(/*event_capacity=*/8, /*movement_capacity=*/8);
     const WeakBlockRegistrationHandle registration = registration_("worker");
-    policy_->ScriptNext(
+    policy_->script_next(
         {make_request_(MovementKind::REPLICATE, registration,
                        BlockId{TILER_A, 3, 1}, TILER_A, TILER_B)});
-    center_->Start();
+    center_->start();
 
     ASSERT_EQ(publish_(EventType::COMMIT, "worker", TILER_A),
               QueuePushResult::ENQUEUED);
     // The shard worker, not the test thread, is what turns the fact into a
     // command here.
-    ASSERT_TRUE(policy_->WaitForTotalCalls(1))
+    ASSERT_TRUE(policy_->wait_for_total_calls(1))
         << "the shard worker never consumed the queued fact";
 
-    center_->Stop(EventCenterStopMode::DRAIN);
-    const size_t calls_after_stop = policy_->TotalCalls();
+    center_->stop(EventCenterStopMode::DRAIN);
+    const size_t calls_after_stop = policy_->total_calls();
 
-    center_->Stop(EventCenterStopMode::CANCEL);
-    center_->Stop(EventCenterStopMode::DRAIN);
-    EXPECT_TRUE(center_->IsStopped());
-    EXPECT_EQ(policy_->TotalCalls(), calls_after_stop);
+    center_->stop(EventCenterStopMode::CANCEL);
+    center_->stop(EventCenterStopMode::DRAIN);
+    EXPECT_TRUE(center_->is_stopped());
+    EXPECT_EQ(policy_->total_calls(), calls_after_stop);
 }
 
 // ---------------------------------------------------------------------------
@@ -566,9 +566,9 @@ TEST_F(EventCenterTest, StopIsIdempotentAndLeavesNoWorkerRunning) {
 // must degrade to "closed", not to a null dereference.
 TEST_F(EventCenterTest, ADefaultConstructedPublisherReportsClosed) {
     EventPublisher publisher;
-    EXPECT_FALSE(publisher.IsAttached());
+    EXPECT_FALSE(publisher.is_attached());
     EXPECT_EQ(
-        publisher.Publish(MakeEvent(EventType::COMMIT, "orphan", TILER_A)),
+        publisher.publish(MakeEvent(EventType::COMMIT, "orphan", TILER_A)),
         QueuePushResult::CLOSED);
 }
 
@@ -577,17 +577,17 @@ TEST_F(EventCenterTest, ADefaultConstructedPublisherReportsClosed) {
 // the producer side.
 TEST_F(EventCenterTest, APublisherWhoseSinkIsGoneReportsClosed) {
     make_center_(/*event_capacity=*/8, /*movement_capacity=*/8);
-    EventPublisher publisher = center_->Publisher();
-    ASSERT_TRUE(publisher.IsAttached());
-    ASSERT_EQ(publisher.Publish(MakeEvent(EventType::ACCESS, "live", TILER_A)),
+    EventPublisher publisher = center_->publisher();
+    ASSERT_TRUE(publisher.is_attached());
+    ASSERT_EQ(publisher.publish(MakeEvent(EventType::ACCESS, "live", TILER_A)),
               QueuePushResult::ENQUEUED);
 
-    center_->Stop(EventCenterStopMode::CANCEL);
+    center_->stop(EventCenterStopMode::CANCEL);
     center_.reset();
 
-    EXPECT_FALSE(publisher.IsAttached());
+    EXPECT_FALSE(publisher.is_attached());
     EXPECT_EQ(
-        publisher.Publish(MakeEvent(EventType::COMMIT, "after_sink", TILER_A)),
+        publisher.publish(MakeEvent(EventType::COMMIT, "after_sink", TILER_A)),
         QueuePushResult::CLOSED);
 }
 
@@ -603,18 +603,18 @@ TEST_F(EventCenterTest, EveryAcceptedEventReachesEverySubscriberExactlyOnce) {
     make_center_(/*event_capacity=*/16, /*movement_capacity=*/8);
     RecordingConsumer second("second", SubscriptionMask({EventType::COMMIT}));
     RecordingConsumer third("third", SubscriptionMask({EventType::COMMIT}));
-    ASSERT_TRUE(center_->RegisterConsumer(&second).has_value());
-    ASSERT_TRUE(center_->RegisterConsumer(&third).has_value());
+    ASSERT_TRUE(center_->register_consumer(&second).has_value());
+    ASSERT_TRUE(center_->register_consumer(&third).has_value());
 
     ASSERT_EQ(publish_(EventType::COMMIT, "fan", TILER_A),
               QueuePushResult::ENQUEUED);
-    center_->DrainForTest();
+    center_->drain_for_test();
 
-    EXPECT_EQ(policy_->CountOf(CallKind::CONSUME), 1U);
-    EXPECT_EQ(second.CountOf(CallKind::CONSUME), 1U);
-    EXPECT_EQ(third.CountOf(CallKind::CONSUME), 1U);
+    EXPECT_EQ(policy_->count_of(CallKind::CONSUME), 1U);
+    EXPECT_EQ(second.count_of(CallKind::CONSUME), 1U);
+    EXPECT_EQ(third.count_of(CallKind::CONSUME), 1U);
 
-    const EventCenterMetrics metrics = center_->Metrics();
+    const EventCenterMetrics metrics = center_->metrics();
     EXPECT_EQ(metrics.events_broadcast, 1U);
     EXPECT_EQ(metrics.consumer_deliveries, 3U);
 }
@@ -625,20 +625,20 @@ TEST_F(EventCenterTest, AConsumerNeverSeesATypeItDidNotSubscribeTo) {
     make_center_(/*event_capacity=*/16, /*movement_capacity=*/8);
     RecordingConsumer commits_only("commits",
                                    SubscriptionMask({EventType::COMMIT}));
-    ASSERT_TRUE(center_->RegisterConsumer(&commits_only).has_value());
+    ASSERT_TRUE(center_->register_consumer(&commits_only).has_value());
 
     ASSERT_EQ(publish_(EventType::ACCESS, "only_access", TILER_A),
               QueuePushResult::ENQUEUED);
     ASSERT_EQ(publish_(EventType::COMMIT, "a_commit", TILER_A),
               QueuePushResult::ENQUEUED);
-    center_->DrainForTest();
+    center_->drain_for_test();
 
-    EXPECT_EQ(commits_only.CountOf(CallKind::CONSUME), 1U);
-    const auto seen = commits_only.EventsOf(CallKind::CONSUME);
+    EXPECT_EQ(commits_only.count_of(CallKind::CONSUME), 1U);
+    const auto seen = commits_only.events_of(CallKind::CONSUME);
     ASSERT_EQ(seen.size(), 1U);
     EXPECT_EQ(seen[0].type, EventType::COMMIT);
     // The subscriber to everything still saw both.
-    EXPECT_EQ(policy_->CountOf(CallKind::CONSUME), 2U);
+    EXPECT_EQ(policy_->count_of(CallKind::CONSUME), 2U);
 }
 
 // Ordering is per consumer, not merely global: two consumers must each see a
@@ -649,7 +649,7 @@ TEST_F(EventCenterTest, EveryConsumerSeesOneKeysEventsInOrder) {
     RecordingConsumer second(
         "second", SubscriptionMask({EventType::COMMIT, EventType::ACCESS,
                                     EventType::DELETE}));
-    ASSERT_TRUE(center_->RegisterConsumer(&second).has_value());
+    ASSERT_TRUE(center_->register_consumer(&second).has_value());
 
     ASSERT_EQ(publish_(EventType::COMMIT, "ordered", TILER_A),
               QueuePushResult::ENQUEUED);
@@ -657,10 +657,10 @@ TEST_F(EventCenterTest, EveryConsumerSeesOneKeysEventsInOrder) {
               QueuePushResult::ENQUEUED);
     ASSERT_EQ(publish_(EventType::DELETE, "ordered", TILER_A),
               QueuePushResult::ENQUEUED);
-    center_->DrainForTest();
+    center_->drain_for_test();
 
     for (const RecordingConsumer* consumer : {policy_.get(), &second}) {
-        const auto seen = consumer->EventsOf(CallKind::CONSUME);
+        const auto seen = consumer->events_of(CallKind::CONSUME);
         ASSERT_EQ(seen.size(), 3U);
         EXPECT_EQ(seen[0].type, EventType::COMMIT);
         EXPECT_EQ(seen[1].type, EventType::ACCESS);
@@ -675,7 +675,7 @@ TEST_F(EventCenterTest, EveryConsumerSeesOneKeysEventsInOrder) {
 TEST_F(EventCenterTest, TheInlineFallbackAlsoReachesEverySubscriber) {
     make_center_(/*event_capacity=*/1, /*movement_capacity=*/8);
     RecordingConsumer second("second", SubscriptionMask({EventType::COMMIT}));
-    ASSERT_TRUE(center_->RegisterConsumer(&second).has_value());
+    ASSERT_TRUE(center_->register_consumer(&second).has_value());
 
     // Fill the single slot, then publish a lifecycle event into a full queue.
     ASSERT_EQ(publish_(EventType::COMMIT, "filler", TILER_A),
@@ -683,9 +683,9 @@ TEST_F(EventCenterTest, TheInlineFallbackAlsoReachesEverySubscriber) {
     ASSERT_EQ(publish_(EventType::COMMIT, "inlined", TILER_A),
               QueuePushResult::DROPPED);
 
-    EXPECT_EQ(policy_->CountOf(CallKind::APPLY_INLINE), 1U);
-    EXPECT_EQ(second.CountOf(CallKind::APPLY_INLINE), 1U);
-    EXPECT_EQ(center_->Metrics().lifecycle_event_inline_applied, 1U);
+    EXPECT_EQ(policy_->count_of(CallKind::APPLY_INLINE), 1U);
+    EXPECT_EQ(second.count_of(CallKind::APPLY_INLINE), 1U);
+    EXPECT_EQ(center_->metrics().lifecycle_event_inline_applied, 1U);
 }
 
 // A read burst must not push a lifecycle event onto the inline path. The
@@ -713,9 +713,9 @@ TEST_F(EventCenterTest, AReadBurstDoesNotPushLifecycleEventsInline) {
     // The lifecycle event still gets a slot.
     EXPECT_EQ(publish_(EventType::COMMIT, "after_burst", TILER_A),
               QueuePushResult::ENQUEUED);
-    EXPECT_EQ(center_->Metrics().lifecycle_event_inline_applied, 0U);
+    EXPECT_EQ(center_->metrics().lifecycle_event_inline_applied, 0U);
     // And the dropped reads are visible rather than silent.
-    EXPECT_GT(center_->Metrics().events_dropped, 0U);
+    EXPECT_GT(center_->metrics().events_dropped, 0U);
 }
 
 // ---------------------------------------------------------------------------
@@ -724,10 +724,10 @@ TEST_F(EventCenterTest, AReadBurstDoesNotPushLifecycleEventsInline) {
 
 TEST_F(EventCenterTest, RegistrationIsFrozenOnceTheCenterStarts) {
     make_center_(/*event_capacity=*/8, /*movement_capacity=*/8);
-    center_->Start();
+    center_->start();
 
     RecordingConsumer late("late", SubscriptionMask({EventType::COMMIT}));
-    auto refused = center_->RegisterConsumer(&late);
+    auto refused = center_->register_consumer(&late);
     ASSERT_FALSE(refused.has_value());
     EXPECT_EQ(refused.error(), ErrorCode::INVALID_PARAMS);
 }
@@ -737,7 +737,7 @@ TEST_F(EventCenterTest, ADuplicateConsumerNameIsRefused) {
     // Same name as the fixture's consumer: names are metric labels, and two
     // consumers sharing one would merge their counters into nonsense.
     RecordingConsumer clash("recording", SubscriptionMask({EventType::COMMIT}));
-    auto refused = center_->RegisterConsumer(&clash);
+    auto refused = center_->register_consumer(&clash);
     ASSERT_FALSE(refused.has_value());
     EXPECT_EQ(refused.error(), ErrorCode::INVALID_PARAMS);
 }
@@ -745,11 +745,11 @@ TEST_F(EventCenterTest, ADuplicateConsumerNameIsRefused) {
 TEST_F(EventCenterTest, AConsumerThatWantsNothingIsRefused) {
     make_center_(/*event_capacity=*/8, /*movement_capacity=*/8);
     RecordingConsumer silent("silent", 0);
-    auto refused = center_->RegisterConsumer(&silent);
+    auto refused = center_->register_consumer(&silent);
     ASSERT_FALSE(refused.has_value());
     EXPECT_EQ(refused.error(), ErrorCode::INVALID_PARAMS);
 
-    EXPECT_FALSE(center_->RegisterConsumer(nullptr).has_value());
+    EXPECT_FALSE(center_->register_consumer(nullptr).has_value());
 }
 
 // ---------------------------------------------------------------------------
@@ -762,15 +762,15 @@ TEST_F(EventCenterTest, AConsumerThatWantsNothingIsRefused) {
 TEST_F(EventCenterTest, EachConsumersOutcomesAreCountedSeparately) {
     make_center_(/*event_capacity=*/16, /*movement_capacity=*/8);
     RecordingConsumer second("second", SubscriptionMask({EventType::COMMIT}));
-    ASSERT_TRUE(center_->RegisterConsumer(&second).has_value());
+    ASSERT_TRUE(center_->register_consumer(&second).has_value());
 
     ASSERT_EQ(publish_(EventType::COMMIT, "counted", TILER_A),
               QueuePushResult::ENQUEUED);
     ASSERT_EQ(publish_(EventType::ACCESS, "counted", TILER_A),
               QueuePushResult::ENQUEUED);
-    center_->DrainForTest();
+    center_->drain_for_test();
 
-    const EventCenterMetrics metrics = center_->Metrics();
+    const EventCenterMetrics metrics = center_->metrics();
     ASSERT_EQ(metrics.consumers.size(), 2U);
     EXPECT_EQ(metrics.consumers[0].name, "recording");
     EXPECT_EQ(metrics.consumers[1].name, "second");

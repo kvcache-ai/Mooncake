@@ -20,7 +20,7 @@ std::mutex EtcdHelper::etcd_mutex_;
 bool EtcdHelper::etcd_connected_ = false;
 
 #ifdef STORE_USE_ETCD
-ErrorCode EtcdHelper::ConnectToEtcdStoreClient(
+ErrorCode EtcdHelper::connect_to_etcd_store_client(
     const std::string& etcd_endpoints) {
     std::lock_guard<std::mutex> lock(etcd_mutex_);
     if (etcd_connected_) {
@@ -48,7 +48,7 @@ ErrorCode EtcdHelper::ConnectToEtcdStoreClient(
     }
 }
 
-ErrorCode EtcdHelper::Get(const char* key, const size_t key_size,
+ErrorCode EtcdHelper::get(const char* key, const size_t key_size,
                           std::string& value, EtcdRevisionId& revision_id) {
     char* err_msg = nullptr;
     char* value_ptr = nullptr;
@@ -72,11 +72,11 @@ ErrorCode EtcdHelper::Get(const char* key, const size_t key_size,
     return ErrorCode::OK;
 }
 
-ErrorCode EtcdHelper::CreateWithLease(const char* key, const size_t key_size,
-                                      const char* value,
-                                      const size_t value_size,
-                                      EtcdLeaseId lease_id,
-                                      EtcdRevisionId& revision_id) {
+ErrorCode EtcdHelper::create_with_lease(const char* key, const size_t key_size,
+                                        const char* value,
+                                        const size_t value_size,
+                                        EtcdLeaseId lease_id,
+                                        EtcdRevisionId& revision_id) {
     char* err_msg = nullptr;
     int ret = EtcdStoreCreateWithLeaseWrapper((char*)key, (int)key_size,
                                               (char*)value, (int)value_size,
@@ -96,7 +96,7 @@ ErrorCode EtcdHelper::CreateWithLease(const char* key, const size_t key_size,
     }
 }
 
-ErrorCode EtcdHelper::GrantLease(int64_t lease_ttl, EtcdLeaseId& lease_id) {
+ErrorCode EtcdHelper::grant_lease(int64_t lease_ttl, EtcdLeaseId& lease_id) {
     char* err_msg = nullptr;
     if (0 != EtcdStoreGrantLeaseWrapper(lease_ttl, &lease_id, &err_msg)) {
         LOG(ERROR) << "lease_ttl=" << lease_ttl << ", error=" << err_msg;
@@ -106,8 +106,8 @@ ErrorCode EtcdHelper::GrantLease(int64_t lease_ttl, EtcdLeaseId& lease_id) {
     return ErrorCode::OK;
 }
 
-ErrorCode EtcdHelper::WatchUntilDeleted(const char* key,
-                                        const size_t key_size) {
+ErrorCode EtcdHelper::watch_until_deleted(const char* key,
+                                          const size_t key_size) {
     char* err_msg = nullptr;
     int err_code =
         EtcdStoreWatchUntilDeletedWrapper((char*)key, (int)key_size, &err_msg);
@@ -124,7 +124,7 @@ ErrorCode EtcdHelper::WatchUntilDeleted(const char* key,
     return ErrorCode::OK;
 }
 
-ErrorCode EtcdHelper::CancelWatch(const char* key, const size_t key_size) {
+ErrorCode EtcdHelper::cancel_watch(const char* key, const size_t key_size) {
     char* err_msg = nullptr;
     if (0 != EtcdStoreCancelWatchWrapper((char*)key, (int)key_size, &err_msg)) {
         LOG(ERROR) << "key=" << std::string(key, key_size)
@@ -135,7 +135,7 @@ ErrorCode EtcdHelper::CancelWatch(const char* key, const size_t key_size) {
     return ErrorCode::OK;
 }
 
-ErrorCode EtcdHelper::KeepAlive(EtcdLeaseId lease_id) {
+ErrorCode EtcdHelper::keep_alive(EtcdLeaseId lease_id) {
     char* err_msg = nullptr;
     int err_code = EtcdStoreKeepAliveWrapper(lease_id, &err_msg);
     if (err_code != 0) {
@@ -150,7 +150,7 @@ ErrorCode EtcdHelper::KeepAlive(EtcdLeaseId lease_id) {
     return ErrorCode::OK;
 }
 
-ErrorCode EtcdHelper::CancelKeepAlive(EtcdLeaseId lease_id) {
+ErrorCode EtcdHelper::cancel_keep_alive(EtcdLeaseId lease_id) {
     char* err_msg = nullptr;
     if (0 != EtcdStoreCancelKeepAliveWrapper(lease_id, &err_msg)) {
         LOG(ERROR) << "Failed to cancel keep lease: " << err_msg;
@@ -160,50 +160,50 @@ ErrorCode EtcdHelper::CancelKeepAlive(EtcdLeaseId lease_id) {
     return ErrorCode::OK;
 }
 #else
-ErrorCode EtcdHelper::ConnectToEtcdStoreClient(
+ErrorCode EtcdHelper::connect_to_etcd_store_client(
     const std::string& etcd_endpoints) {
     (void)etcd_endpoints;
     LOG(FATAL) << "Etcd is not enabled in compilation";
     return ErrorCode::ETCD_OPERATION_ERROR;
 }
 
-ErrorCode EtcdHelper::Get(const char* key, const size_t key_size,
+ErrorCode EtcdHelper::get(const char* key, const size_t key_size,
                           std::string& value, EtcdRevisionId& revision_id) {
     LOG(FATAL) << "Etcd is not enabled in compilation";
     return ErrorCode::ETCD_OPERATION_ERROR;
 }
 
-ErrorCode EtcdHelper::CreateWithLease(const char* key, const size_t key_size,
-                                      const char* value,
-                                      const size_t value_size,
-                                      EtcdLeaseId lease_id,
-                                      EtcdRevisionId& revision_id) {
+ErrorCode EtcdHelper::create_with_lease(const char* key, const size_t key_size,
+                                        const char* value,
+                                        const size_t value_size,
+                                        EtcdLeaseId lease_id,
+                                        EtcdRevisionId& revision_id) {
     LOG(FATAL) << "Etcd is not enabled in compilation";
     return ErrorCode::ETCD_OPERATION_ERROR;
 }
 
-ErrorCode EtcdHelper::GrantLease(int64_t lease_ttl, EtcdLeaseId& lease_id) {
+ErrorCode EtcdHelper::grant_lease(int64_t lease_ttl, EtcdLeaseId& lease_id) {
     LOG(FATAL) << "Etcd is not enabled in compilation";
     return ErrorCode::ETCD_OPERATION_ERROR;
 }
 
-ErrorCode EtcdHelper::WatchUntilDeleted(const char* key,
-                                        const size_t key_size) {
+ErrorCode EtcdHelper::watch_until_deleted(const char* key,
+                                          const size_t key_size) {
     LOG(FATAL) << "Etcd is not enabled in compilation";
     return ErrorCode::ETCD_OPERATION_ERROR;
 }
 
-ErrorCode EtcdHelper::CancelWatch(const char* key, const size_t key_size) {
+ErrorCode EtcdHelper::cancel_watch(const char* key, const size_t key_size) {
     LOG(FATAL) << "Etcd is not enabled in compilation";
     return ErrorCode::ETCD_OPERATION_ERROR;
 }
 
-ErrorCode EtcdHelper::KeepAlive(EtcdLeaseId lease_id) {
+ErrorCode EtcdHelper::keep_alive(EtcdLeaseId lease_id) {
     LOG(FATAL) << "Etcd is not enabled in compilation";
     return ErrorCode::ETCD_OPERATION_ERROR;
 }
 
-ErrorCode EtcdHelper::CancelKeepAlive(EtcdLeaseId lease_id) {
+ErrorCode EtcdHelper::cancel_keep_alive(EtcdLeaseId lease_id) {
     LOG(FATAL) << "Etcd is not enabled in compilation";
     return ErrorCode::ETCD_OPERATION_ERROR;
 }

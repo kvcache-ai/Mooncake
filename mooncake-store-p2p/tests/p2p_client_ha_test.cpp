@@ -20,17 +20,17 @@ P2PClientService MakeClient() {
 
 class FailingP2PMasterView : public P2PMasterView {
    public:
-    void ElectLeader(const std::string& master_address, ViewVersionId& version,
-                     EtcdLeaseId& lease_id) override {
+    void elect_leader(const std::string& master_address, ViewVersionId& version,
+                      EtcdLeaseId& lease_id) override {
         (void)master_address;
         (void)version;
         (void)lease_id;
     }
-    void KeepLeader(EtcdLeaseId lease_id) override { (void)lease_id; }
-    void CancelKeepAlive(EtcdLeaseId lease_id) override { (void)lease_id; }
-    int GetLeaderLeaseTTLSeconds() const override { return 1; }
-    ErrorCode GetMasterView(std::string& master_address,
-                            ViewVersionId& version) override {
+    void keep_leader(EtcdLeaseId lease_id) override { (void)lease_id; }
+    void cancel_keep_alive(EtcdLeaseId lease_id) override { (void)lease_id; }
+    int get_leader_lease_ttl_seconds() const override { return 1; }
+    ErrorCode get_master_view(std::string& master_address,
+                              ViewVersionId& version) override {
         (void)master_address;
         (void)version;
         return ErrorCode::INTERNAL_ERROR;
@@ -52,8 +52,8 @@ void WriteRedisMasterViewOrSkip(const std::string& cluster_id,
     }
 
     std::string key = RedisMasterViewKey(cluster_id);
-    std::string value =
-        RedisElectionHelper::SerializeLeaderValue(master_address, version, 30);
+    std::string value = RedisElectionHelper::serialize_leader_value(
+        master_address, version, 30);
     RedisReplyPtr reply(static_cast<redisReply*>(
         redisCommand(ctx, "SET %b %b EX 30", key.data(), key.size(),
                      value.data(), value.size())));

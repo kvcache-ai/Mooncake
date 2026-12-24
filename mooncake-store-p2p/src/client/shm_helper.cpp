@@ -32,16 +32,16 @@ static int MemfdCreateWrapper(const char* name, unsigned int flags) {
 #endif
 }
 
-ShmHelper* ShmHelper::GetInstance() {
+ShmHelper* ShmHelper::get_instance() {
     static ShmHelper instance;
     return &instance;
 }
 
 ShmHelper::ShmHelper() {
-    use_hugepage_ = HugepageConfig::IsEnabledFromEnvironment();
+    use_hugepage_ = HugepageConfig::is_enabled_from_environment();
 }
 
-ShmHelper::~ShmHelper() { Cleanup(); }
+ShmHelper::~ShmHelper() { cleanup(); }
 
 static unsigned int GetShmPrefaultThreads() {
     constexpr EnvironmentVariable<unsigned int> PREFAULT_THREADS{
@@ -88,7 +88,7 @@ static void ParallelPrefaultRange(void* base, size_t len,
     }
 }
 
-bool ShmHelper::Cleanup() {
+bool ShmHelper::cleanup() {
     std::lock_guard<std::mutex> lock(shm_mutex_);
     bool ret = true;
     for (auto& shm : shms_) {
@@ -109,7 +109,7 @@ bool ShmHelper::Cleanup() {
     return ret;
 }
 
-void* ShmHelper::Allocate(size_t size) {
+void* ShmHelper::allocate(size_t size) {
     std::lock_guard<std::mutex> lock(shm_mutex_);
 
     const size_t requested_size = size;
@@ -205,11 +205,11 @@ void* ShmHelper::Allocate(size_t size) {
     return unpublished.release();
 }
 
-std::shared_ptr<ShmHelper::ShmSegment> ShmHelper::GetShm(void* addr) {
+std::shared_ptr<ShmHelper::ShmSegment> ShmHelper::get_shm(void* addr) {
     return find_segment_(addr, /*include_padding=*/false);
 }
 
-std::shared_ptr<ShmHelper::ShmSegment> ShmHelper::GetMappingForRegistration(
+std::shared_ptr<ShmHelper::ShmSegment> ShmHelper::get_mapping_for_registration(
     void* addr) {
     return find_segment_(addr, /*include_padding=*/true);
 }
@@ -228,7 +228,7 @@ std::shared_ptr<ShmHelper::ShmSegment> ShmHelper::find_segment_(
     return nullptr;
 }
 
-int ShmHelper::Free(void* addr) {
+int ShmHelper::free(void* addr) {
     std::lock_guard<std::mutex> lock(shm_mutex_);
     for (auto it = shms_.begin(); it != shms_.end(); ++it) {
         if ((*it)->base_addr == addr) {

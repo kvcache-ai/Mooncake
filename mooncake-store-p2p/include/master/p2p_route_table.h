@@ -39,23 +39,23 @@ class P2PRouteTable final {
     using Mutation = tl::expected<MutationResult, ErrorCode>;
     using PreWithdraw = std::function<ErrorCode()>;
 
-    auto Publish(std::string_view key, uint64_t object_size,
+    auto publish(std::string_view key, uint64_t object_size,
                  const P2PRouteLocation& location,
                  uint64_t max_client_per_key = 0) -> Mutation;
 
-    auto Withdraw(std::string_view key, const P2PRouteLocation& location)
+    auto withdraw(std::string_view key, const P2PRouteLocation& location)
         -> Mutation;
-    auto Withdraw(std::string_view key, const P2PRouteLocation& location,
+    auto withdraw(std::string_view key, const P2PRouteLocation& location,
                   const PreWithdraw& pre_withdraw) -> Mutation;
 
-    bool RouteExists(std::string_view key) const;
-    std::optional<P2PRouteEntry> GetRoute(std::string_view key) const;
-    std::vector<std::string> ListRouteKeys() const;
-    size_t GetRouteKeyCount() const;
+    bool route_exists(std::string_view key) const;
+    std::optional<P2PRouteEntry> get_route(std::string_view key) const;
+    std::vector<std::string> list_route_keys() const;
+    size_t get_route_key_count() const;
 
-    CleanupResult RemoveLocation(const P2PRouteLocation& location);
-    bool RemoveKey(std::string_view key);
-    size_t Clear();
+    CleanupResult remove_location(const P2PRouteLocation& location);
+    bool remove_key(std::string_view key);
+    size_t clear();
 
    private:
     static size_t count_owner_clients_(const P2PRouteEntry& entry);

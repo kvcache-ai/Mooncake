@@ -21,13 +21,13 @@ class P2PStatusHttpServer {
     P2PStatusHttpServer(const P2PStatusHttpServer&) = delete;
     P2PStatusHttpServer& operator=(const P2PStatusHttpServer&) = delete;
 
-    ~P2PStatusHttpServer() { Stop(); }
+    ~P2PStatusHttpServer() { stop(); }
 
-    void Start();
-    void Stop();
+    void start();
+    void stop();
 
     // Returns the actually bound port; useful when constructed with port 0.
-    uint16_t Port() const;
+    uint16_t port() const;
 
    private:
     uint16_t port_;

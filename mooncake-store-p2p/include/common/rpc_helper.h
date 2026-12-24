@@ -52,7 +52,7 @@ auto ExecuteRpc(std::string_view rpc_name, RpcCallable&& rpc_call,
     if (!result.has_value()) {
         inc_fail_metric();
     }
-    timer.LogResponseExpected(result);
+    timer.log_response_expected(result);
 
     return result;
 }

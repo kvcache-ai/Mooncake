@@ -43,33 +43,32 @@ class RedisOpLogStore : public OpLogStore {
     RedisOpLogStore(const RedisOpLogStore&) = delete;
     RedisOpLogStore& operator=(const RedisOpLogStore&) = delete;
 
-    ErrorCode Init() override;
-    ErrorCode WriteOpLog(const OpLogEntry& entry, bool sync = true) override;
+    ErrorCode init() override;
+    ErrorCode write_op_log(const OpLogEntry& entry, bool sync = true) override;
     // Signal cancellation without waiting for the queue lock or Redis I/O.
     // Commands already in progress may finish.
-    void RequestStopWriting() override;
+    void request_stop_writing() override;
     // Once this returns, all workers have exited and no async writes remain.
-    void StopWriting() override;
-    OpLogDrainResult DrainWriting(uint32_t timeout_ms) override;
-    ErrorCode ReadOpLog(uint64_t sequence_id, OpLogEntry& entry) override;
-    ErrorCode ReadOpLogSince(uint64_t start_sequence_id, size_t limit,
-                             std::vector<OpLogEntry>& entries) override;
-    ErrorCode ReadOpLogSinceWithProgress(uint64_t start_sequence_id,
-                                         size_t limit,
-                                         std::vector<OpLogEntry>& entries,
-                                         OpLogReadProgress& progress) override;
-    ErrorCode GetLatestSequenceId(uint64_t& sequence_id) override;
-    ErrorCode GetLocalCommittedSequenceId(uint64_t& sequence_id) override;
-    ErrorCode GetMaxSequenceId(uint64_t& sequence_id) override;
-    ErrorCode GetTrimmedSequenceId(uint64_t& sequence_id) override;
-    ErrorCode UpdateLatestSequenceId(uint64_t sequence_id) override;
-    ErrorCode SetLocalCommittedSequenceId(uint64_t sequence_id) override;
-    ErrorCode RecordSnapshotSequenceId(const std::string& snapshot_id,
-                                       uint64_t sequence_id) override;
-    ErrorCode GetSnapshotSequenceId(const std::string& snapshot_id,
-                                    uint64_t& sequence_id) override;
-    ErrorCode CleanupOpLogBefore(uint64_t before_sequence_id) override;
-    std::unique_ptr<OpLogChangeNotifier> CreateChangeNotifier(
+    void stop_writing() override;
+    OpLogDrainResult drain_writing(uint32_t timeout_ms) override;
+    ErrorCode read_op_log(uint64_t sequence_id, OpLogEntry& entry) override;
+    ErrorCode read_op_log_since(uint64_t start_sequence_id, size_t limit,
+                                std::vector<OpLogEntry>& entries) override;
+    ErrorCode read_op_log_since_with_progress(
+        uint64_t start_sequence_id, size_t limit,
+        std::vector<OpLogEntry>& entries, OpLogReadProgress& progress) override;
+    ErrorCode get_latest_sequence_id(uint64_t& sequence_id) override;
+    ErrorCode get_local_committed_sequence_id(uint64_t& sequence_id) override;
+    ErrorCode get_max_sequence_id(uint64_t& sequence_id) override;
+    ErrorCode get_trimmed_sequence_id(uint64_t& sequence_id) override;
+    ErrorCode update_latest_sequence_id(uint64_t sequence_id) override;
+    ErrorCode set_local_committed_sequence_id(uint64_t sequence_id) override;
+    ErrorCode record_snapshot_sequence_id(const std::string& snapshot_id,
+                                          uint64_t sequence_id) override;
+    ErrorCode get_snapshot_sequence_id(const std::string& snapshot_id,
+                                       uint64_t& sequence_id) override;
+    ErrorCode cleanup_op_log_before(uint64_t before_sequence_id) override;
+    std::unique_ptr<OpLogChangeNotifier> create_change_notifier(
         const std::string& cluster_id, size_t poll_batch_size = 1000) override;
 
    private:

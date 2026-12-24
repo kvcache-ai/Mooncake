@@ -139,19 +139,19 @@ class DynamicWatermarkEvictionPolicy final : public EvictionPolicy {
           // cannot tell an idle node from one that is about to be hammered,
           // and only the floor is safe in both readings.
           dynamic_target_(config.base_target_watermark),
-          last_decay_(clock_->Now()),
+          last_decay_(clock_->now()),
           last_slew_(last_decay_) {}
 
-    void RecordWrite(size_t bytes) override {
+    void record_write(size_t bytes) override {
         if (bytes == 0) return;
         std::lock_guard<std::mutex> lock(mu_);
-        decay_locked_(clock_->Now());
+        decay_locked_(clock_->now());
         accumulated_bytes_ += static_cast<double>(bytes);
     }
 
-    ReclaimPlan Plan(const TierCapacitySnapshot& snapshot) override {
+    ReclaimPlan plan(const TierCapacitySnapshot& snapshot) override {
         std::lock_guard<std::mutex> lock(mu_);
-        const auto now = clock_->Now();
+        const auto now = clock_->now();
         decay_locked_(now);
         slew_target_locked_(snapshot.capacity, now);
         ReclaimPlan plan = build_plan_locked_(snapshot, now);
@@ -160,10 +160,10 @@ class DynamicWatermarkEvictionPolicy final : public EvictionPolicy {
         return plan;
     }
 
-    ReclaimPlan PlanForAllocationFailure(const TierCapacitySnapshot& snapshot,
-                                         size_t allocation_size) override {
+    ReclaimPlan plan_for_allocation_failure(
+        const TierCapacitySnapshot& snapshot, size_t allocation_size) override {
         std::lock_guard<std::mutex> lock(mu_);
-        const auto now = clock_->Now();
+        const auto now = clock_->now();
         decay_locked_(now);
         slew_target_locked_(snapshot.capacity, now);
         ReclaimPlan plan = build_plan_locked_(snapshot, now);
@@ -187,15 +187,15 @@ class DynamicWatermarkEvictionPolicy final : public EvictionPolicy {
         return plan;
     }
 
-    EvictionPolicyStats Stats() const override {
+    EvictionPolicyStats stats() const override {
         std::lock_guard<std::mutex> lock(mu_);
         EvictionPolicyStats stats;
         stats.dynamic_target = dynamic_target_;
         stats.trigger_watermark = trigger_locked_();
         // Decayed to *now* without mutating: a rate that only moved when
-        // someone happened to call Plan() would keep reporting a busy tier
+        // someone happened to call plan() would keep reporting a busy tier
         // long after the writes stopped.
-        stats.write_bytes_per_second = rate_locked_(clock_->Now());
+        stats.write_bytes_per_second = rate_locked_(clock_->now());
         stats.plans = plans_;
         stats.background_triggers = background_triggers_;
         stats.foreground_triggers = foreground_triggers_;

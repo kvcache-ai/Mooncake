@@ -19,7 +19,7 @@ ClientTestWrapper::~ClientTestWrapper() {
 }
 
 std::optional<std::shared_ptr<ClientTestWrapper>>
-ClientTestWrapper::CreateClientWrapper(
+ClientTestWrapper::create_client_wrapper(
     const std::string& hostname, const std::string& metadata_connstring,
     const std::string& protocol, const std::string& device_name,
     const std::string& master_server_entry, size_t local_buffer_size,
@@ -29,7 +29,7 @@ ClientTestWrapper::CreateClientWrapper(
     std::shared_ptr<P2PClientService> client;
     static constexpr const char* P2P_TIER_CONFIG =
         R"({"tiers": [{"type": "DRAM", "capacity": 67108864, "priority": 100}]})";
-    auto config = P2PClientConfigBuilder::BuildP2PRealClient(
+    auto config = P2PClientConfigBuilder::build_p2p_real_client(
         hostname, metadata_connstring, protocol, device_name,
         master_server_entry, P2P_TIER_CONFIG, local_buffer_size, nullptr, "",
         p2p_client_rpc_port, /*rpc_thread_num=*/2,
@@ -48,7 +48,7 @@ ClientTestWrapper::CreateClientWrapper(
     client = std::make_shared<P2PClientService>(
         config->metadata_connstring, config->http_port,
         config->enable_http_server, config->labels);
-    auto err = client->Init(*config);
+    auto err = client->init(*config);
     if (err != ErrorCode::OK) {
         LOG(ERROR) << "failed to init P2P client, error=" << err;
         return std::nullopt;
@@ -61,22 +61,22 @@ ClientTestWrapper::CreateClientWrapper(
         return std::nullopt;
     }
 
-    auto register_result = client->RegisterTransferBuffer(
-        allocator->GetBase(), local_buffer_size, "cpu:0");
+    auto register_result = client->register_transfer_buffer(
+        allocator->get_base(), local_buffer_size, "cpu:0");
     ErrorCode error_code =
         register_result.has_value() ? ErrorCode::OK : register_result.error();
     if (error_code != ErrorCode::OK) {
         LOG(ERROR) << "register_local_memory_failed base="
-                   << allocator->GetBase() << " size=" << local_buffer_size
+                   << allocator->get_base() << " size=" << local_buffer_size
                    << ", error=" << error_code;
         return std::nullopt;
     }
     return std::make_shared<ClientTestWrapper>(client, allocator);
 }
 
-ErrorCode ClientTestWrapper::Get(const std::string& key, std::string& value) {
+ErrorCode ClientTestWrapper::get(const std::string& key, std::string& value) {
     uint64_t total_size;
-    auto query_result = client_->Query(key);
+    auto query_result = client_->query(key);
     if (!query_result.has_value()) {
         return query_result.error();
     }
@@ -97,7 +97,7 @@ ErrorCode ClientTestWrapper::Get(const std::string& key, std::string& value) {
         sizes.push_back(slice.size);
     }
 
-    auto get_result = client_->Get(key, pointers, sizes);
+    auto get_result = client_->get(key, pointers, sizes);
     if (!get_result.has_value()) {
         return get_result.error();
     }
@@ -110,7 +110,7 @@ ErrorCode ClientTestWrapper::Get(const std::string& key, std::string& value) {
     return ErrorCode::OK;
 }
 
-ErrorCode ClientTestWrapper::Put(const std::string& key,
+ErrorCode ClientTestWrapper::put(const std::string& key,
                                  const std::string& value) {
     // Create slices
     SliceGuard slice_guard(value.size(), allocator_);
@@ -122,12 +122,12 @@ ErrorCode ClientTestWrapper::Put(const std::string& key,
 
     // Perform put operation
     auto put_result =
-        client_->Put(key, slice_guard.slices_, P2PWriteRouteConfig{});
+        client_->put(key, slice_guard.slices_, P2PWriteRouteConfig{});
     return put_result.has_value() ? ErrorCode::OK : put_result.error();
 }
 
-ErrorCode ClientTestWrapper::Delete(const std::string& key) {
-    auto remove_result = client_->Remove(key);
+ErrorCode ClientTestWrapper::delete_key(const std::string& key) {
+    auto remove_result = client_->remove(key);
     return remove_result.has_value() ? ErrorCode::OK : remove_result.error();
 }
 

@@ -68,7 +68,7 @@ class OrderedBlockIndex : public BlockIndex {
         }
     }
 
-    tl::expected<ImmutableBlock, ErrorCode> Insert(
+    tl::expected<ImmutableBlock, ErrorCode> insert(
         CompletedBlock&& block,
         const BlockRegistrationHandle& registration) final {
         // Consume before validation, including failures before entry creation.
@@ -82,8 +82,8 @@ class OrderedBlockIndex : public BlockIndex {
             // constructing a map node: a failed allocation must never perform
             // the physical free while holding an index lock.
             auto entry = make_entry_(std::move(owned), registration, tiler_id_);
-            const RegistrationId registration_id = registration.Id();
-            const size_t shard_id = ShardFor(registration_id);
+            const RegistrationId registration_id = registration.id();
+            const size_t shard_id = shard_for(registration_id);
             auto& shard = *shards_[shard_id];
             {
                 auto order_lock = lock_ordering_();
@@ -122,11 +122,11 @@ class OrderedBlockIndex : public BlockIndex {
         }
     }
 
-    std::optional<ImmutableBlock> Lookup(
+    std::optional<ImmutableBlock> lookup(
         const BlockRegistrationHandle& registration) const final {
         if (!registration) return std::nullopt;
-        const RegistrationId id = registration.Id();
-        const auto& shard = *shards_[ShardFor(id)];
+        const RegistrationId id = registration.id();
+        const auto& shard = *shards_[shard_for(id)];
         BlockEntryPtr entry;
         {
             std::shared_lock<std::shared_mutex> lock(shard.mu);
@@ -137,15 +137,15 @@ class OrderedBlockIndex : public BlockIndex {
         return ImmutableBlock(std::move(entry));
     }
 
-    BlockEntryPtr Erase(const BlockRegistrationHandle& registration,
+    BlockEntryPtr erase(const BlockRegistrationHandle& registration,
                         std::optional<BlockId> expected_id) final {
         if (!registration) return nullptr;
-        return EraseById(registration.Id(), expected_id);
+        return erase_by_id(registration.id(), expected_id);
     }
 
-    BlockEntryPtr EraseById(RegistrationId registration_id,
-                            std::optional<BlockId> expected_id) final {
-        auto& shard = *shards_[ShardFor(registration_id)];
+    BlockEntryPtr erase_by_id(RegistrationId registration_id,
+                              std::optional<BlockId> expected_id) final {
+        auto& shard = *shards_[shard_for(registration_id)];
         BlockEntryPtr detached;
         {
             auto order_lock = lock_ordering_();
@@ -164,9 +164,9 @@ class OrderedBlockIndex : public BlockIndex {
         return detached;
     }
 
-    void OnAccess(const BlockToken& token) final {
+    void on_access(const BlockToken& token) final {
         if (!(token.tiler_id == tiler_id_)) return;
-        auto& shard = *shards_[ShardFor(token.registration_id)];
+        auto& shard = *shards_[shard_for(token.registration_id)];
         auto order_lock = lock_ordering_();
         std::unique_lock<std::shared_mutex> shard_lock(shard.mu);
         const auto it = shard.entries.find(token.registration_id);
@@ -180,7 +180,7 @@ class OrderedBlockIndex : public BlockIndex {
         link_mru_(node, band);
     }
 
-    std::vector<BlockToken> SelectVictims(size_t target_bytes) final {
+    std::vector<BlockToken> select_victims(size_t target_bytes) final {
         std::vector<BlockToken> victims;
         if (target_bytes == 0) return victims;
         size_t collected = 0;
@@ -190,8 +190,8 @@ class OrderedBlockIndex : public BlockIndex {
                 const Block& block = node->entry->block;
                 BlockToken token;
                 token.key = block.key;
-                token.registration_id = block.registration.Id();
-                token.registration = block.registration.Downgrade();
+                token.registration_id = block.registration.id();
+                token.registration = block.registration.downgrade();
                 token.tiler_id = tiler_id_;
                 token.block_id = block.id;
                 token.size_bytes = block.size_bytes;
@@ -208,7 +208,7 @@ class OrderedBlockIndex : public BlockIndex {
         return victims;
     }
 
-    std::vector<BlockEntryPtr> SnapshotShard(size_t shard_id) const final {
+    std::vector<BlockEntryPtr> snapshot_shard(size_t shard_id) const final {
         std::vector<BlockEntryPtr> out;
         if (shard_id >= shards_.size()) return out;
         const auto& shard = *shards_[shard_id];
@@ -220,7 +220,7 @@ class OrderedBlockIndex : public BlockIndex {
         return out;
     }
 
-    std::vector<BlockEntryPtr> Drain() final {
+    std::vector<BlockEntryPtr> drain() final {
         std::vector<BlockEntryPtr> out;
         for (auto& shard : shards_) {
             EntryMap taken;
@@ -242,9 +242,9 @@ class OrderedBlockIndex : public BlockIndex {
         return out;
     }
 
-    size_t ShardCount() const final { return shards_.size(); }
+    size_t shard_count() const final { return shards_.size(); }
 
-    BlockIndexStats Stats() const final {
+    BlockIndexStats stats() const final {
         BlockIndexStats stats;
         for (const auto& shard : shards_) {
             std::shared_lock<std::shared_mutex> lock(shard->mu);
@@ -254,15 +254,15 @@ class OrderedBlockIndex : public BlockIndex {
         return stats;
     }
 
-    UUID TilerId() const final { return tiler_id_; }
+    UUID tiler_id() const final { return tiler_id_; }
 
-    size_t ShardFor(RegistrationId id) const final {
+    size_t shard_for(RegistrationId id) const final {
         return RegistrationIdHash{}(id) % shards_.size();
     }
 
    protected:
     struct Node {
-        explicit Node(BlockEntryPtr value) : entry(std::move(value)) {}
+        explicit node(BlockEntryPtr value) : entry(std::move(value)) {}
         BlockEntryPtr entry;
         uint64_t access_count = 0;
         size_t band = 0;
@@ -371,11 +371,11 @@ class TinyLfuLruBlockIndex final : public OrderedBlockIndex {
         : OrderedBlockIndex(config, tiler_id),
           sketch_(resolve_sketch_capacity_(config, capacity)) {}
 
-    Clock::time_point MaintainIfDue(const Clock& clock) override {
-        if (clock.Now() < scan_.next_scan) return scan_.next_scan;
+    Clock::time_point maintain_if_due(const Clock& clock) override {
+        if (clock.now() < scan_.next_scan) return scan_.next_scan;
 
         const auto interval = scan_decayed_bands_();
-        scan_.next_scan = clock.Now() + interval;
+        scan_.next_scan = clock.now() + interval;
         return scan_.next_scan;
     }
 
@@ -410,7 +410,7 @@ class TinyLfuLruBlockIndex final : public OrderedBlockIndex {
 
     size_t record_touch_(Node& node) noexcept override {
         const auto hash = StringHash{}(node.entry->block.key);
-        return band_for_(sketch_.IncrementAndEstimate(hash));
+        return band_for_(sketch_.increment_and_estimate(hash));
     }
 
     void before_unlink_(const Node& node) noexcept override {
@@ -422,7 +422,7 @@ class TinyLfuLruBlockIndex final : public OrderedBlockIndex {
         auto order_lock = lock_ordering_();
         const auto deadline =
             std::chrono::steady_clock::now() + SCAN_LOCK_BUDGET;
-        const uint64_t latest_epoch = sketch_.ResetCount();
+        const uint64_t latest_epoch = sketch_.reset_count();
         if (scan_.band == NUM_HEAT_BANDS) {
             if (latest_epoch == scan_.epoch) return IDLE_POLL_INTERVAL;
             scan_.epoch = latest_epoch;
@@ -455,7 +455,7 @@ class TinyLfuLruBlockIndex final : public OrderedBlockIndex {
             scan_.cursor = node.next;
             ++examined;
             const auto hash = StringHash{}(node.entry->block.key);
-            const size_t band = band_for_(sketch_.Estimate(hash));
+            const size_t band = band_for_(sketch_.estimate(hash));
             if (band < node.band) move_to_lru_(node, band);
         }
     }
@@ -471,8 +471,8 @@ std::shared_ptr<BlockEntry> BlockIndex::make_entry_(
     const UUID& tiler_id) {
     Block value;
     value.id.tiler_id = tiler_id;
-    value.id.generation = block.PhysicalId().generation;
-    value.size_bytes = block.Size();
+    value.id.generation = block.physical_id().generation;
+    value.size_bytes = block.size();
     value.key = std::move(block.key_);
     value.allocation = std::move(block.allocation_);
     value.registration = registration;

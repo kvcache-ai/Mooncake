@@ -148,13 +148,13 @@ int main(int argc, char* argv[]) {
     // Initialize ResourceTracker before any business threads are started.
     // Otherwise, the main thread will not apply signal mask before other
     // spawning threads, leading to missing signal processing.
-    mooncake::ResourceTracker::GetInstance();
+    mooncake::ResourceTracker::get_instance();
 
     LOG(INFO) << "Using P2P client type"
               << ", client_rpc_port=" << FLAGS_client_rpc_port;
 
     const auto dummy_rpc_port = static_cast<uint16_t>(FLAGS_port);
-    auto config = P2PClientConfigBuilder::BuildP2PRealClient(
+    auto config = P2PClientConfigBuilder::build_p2p_real_client(
         FLAGS_host, FLAGS_metadata_server, FLAGS_protocol,
         FLAGS_device_names.empty()
             ? std::nullopt
@@ -186,8 +186,8 @@ int main(int argc, char* argv[]) {
         return -1;
     }
 
-    auto client_inst = RealClient::Create();
-    auto res = client_inst->SetupInternal(
+    auto client_inst = RealClient::create();
+    auto res = client_inst->setup_internal(
         *config, /*enable_dummy_service=*/true, FLAGS_threads, dummy_rpc_port,
         static_cast<uint16_t>(FLAGS_dummy_heartbeat_rpc_port));
     if (!res) {
@@ -195,7 +195,7 @@ int main(int argc, char* argv[]) {
         return -1;
     }
 
-    auto result = client_inst->WaitDummyRpcServer();
+    auto result = client_inst->wait_dummy_rpc_server();
     if (result != 0) {
         LOG(ERROR) << "P2P client RPC service failed: " << result;
     }

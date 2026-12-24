@@ -21,16 +21,16 @@ class BasicHybridCounter
                              std::move(help), std::move(static_labels),
                              std::move(labels_name)) {}
     using label_key_type = const std::array<std::string, N>&;
-    void Inc(label_key_type labels_value, value_type value = 1) {
+    void inc(label_key_type labels_value, value_type value = 1) {
         detail::inc_impl(Base::try_emplace(labels_value).first->value, value);
     }
 
-    value_type Update(label_key_type labels_value, value_type value) {
+    value_type update(label_key_type labels_value, value_type value) {
         return Base::try_emplace(labels_value)
             .first->value.exchange(value, std::memory_order::relaxed);
     }
 
-    value_type Value(label_key_type labels_value) {
+    value_type value(label_key_type labels_value) {
         if (auto ptr = Base::find(labels_value); ptr != nullptr) {
             return ptr->value.load(std::memory_order::relaxed);
         } else {
@@ -38,7 +38,7 @@ class BasicHybridCounter
         }
     }
 
-    void RemoveLabelValue(
+    void remove_label_value(
         const std::map<std::string, std::string>& labels) override {
         if (Base::empty()) {
             return;
@@ -135,11 +135,11 @@ class BasicHybridCounter
     void serialize_to_json(std::string& str) override {
         auto map = Base::copy();
         json_counter_t counter{Base::name_, Base::help_, Base::metric_name()};
-        ToJson(counter, map, str);
+        to_json(counter, map, str);
     }
 
     template <typename T>
-    void ToJson(json_counter_t& counter, T& map, std::string& str) {
+    void to_json(json_counter_t& counter, T& map, std::string& str) {
         for (auto& e : map) {
             auto& k = e->label;
             auto& val = e->value;
@@ -276,7 +276,7 @@ class BasicHybridHistogram : public dynamic_metric {
         }
     }
 
-    void Observe(const std::array<std::string, N>& labels_value,
+    void observe(const std::array<std::string, N>& labels_value,
                  value_type value) {
         const auto bucket_index = static_cast<std::size_t>(
             std::distance(bucket_boundaries_.begin(),
@@ -293,7 +293,7 @@ class BasicHybridHistogram : public dynamic_metric {
         }
     }
 
-    auto GetBucketCounts() { return bucket_counts_; }
+    auto get_bucket_counts() { return bucket_counts_; }
 
     bool has_label_value(const std::string& label_val) override {
         return sum_->has_label_value(label_val);
@@ -307,7 +307,7 @@ class BasicHybridHistogram : public dynamic_metric {
         return sum_->has_label_value(label_value);
     }
 
-    size_t LabelValueCount() const { return sum_->label_value_count(); }
+    size_t label_value_count() const { return sum_->label_value_count(); }
 
     void serialize(std::string& str) override {
         auto value_map = sum_->copy();
@@ -320,7 +320,7 @@ class BasicHybridHistogram : public dynamic_metric {
 
         bool emitted_any = false;
         std::string value_str;
-        auto bucket_counts = GetBucketCounts();
+        auto bucket_counts = get_bucket_counts();
         for (auto& e : value_map) {
             auto& labels_value = e->label;
             auto& value = e->value;
@@ -334,8 +334,8 @@ class BasicHybridHistogram : public dynamic_metric {
                 auto counter = bucket_counts[i];
                 value_str.append(name_).append("_bucket{");
                 if (!labels_name_.empty()) {
-                    BuildLabelStringWithStatic(value_str, labels_name_,
-                                               labels_value);
+                    build_label_string_with_static(value_str, labels_name_,
+                                                   labels_value);
                     value_str.append(",");
                 }
 
@@ -356,8 +356,8 @@ class BasicHybridHistogram : public dynamic_metric {
             emitted_any = true;
 
             std::string labels_str;
-            BuildLabelStringWithStatic(labels_str, sum_->labels_name(),
-                                       labels_value);
+            build_label_string_with_static(labels_str, sum_->labels_name(),
+                                           labels_value);
 
             str.append(name_);
             str.append("_sum{");
@@ -376,9 +376,9 @@ class BasicHybridHistogram : public dynamic_metric {
         }
     }
 
-    void BuildLabelStringWithStatic(std::string& str,
-                                    const std::vector<std::string>& label_name,
-                                    const auto& label_value) {
+    void build_label_string_with_static(
+        std::string& str, const std::vector<std::string>& label_name,
+        const auto& label_value) {
         str.append(static_labels_str_);
         for (size_t i = 0; i < label_name.size(); i++) {
             str.append(label_name[i])
@@ -397,7 +397,7 @@ class BasicHybridHistogram : public dynamic_metric {
         }
 
         json_histogram_t hist{name_, help_, std::string(metric_name())};
-        auto bucket_counts = GetBucketCounts();
+        auto bucket_counts = get_bucket_counts();
 
         for (auto& e : value_map) {
             auto& labels_value = e->label;

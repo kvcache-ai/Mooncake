@@ -24,7 +24,7 @@ TilerManager::TilerManager(const LogicalTilerConfig& logical_config,
       event_publisher_(std::move(event_publisher)) {
     CHECK(block_pool_ != nullptr) << "TilerManager requires a BlockPool";
     CHECK(block_index_ != nullptr) << "TilerManager requires a BlockIndex";
-    CHECK(block_index_->TilerId() == tiler_id_)
+    CHECK(block_index_->tiler_id() == tiler_id_)
         << "TilerManager requires an index for its own tiler";
 }
 
@@ -35,9 +35,9 @@ BlockToken TokenOf(const BlockRegistrationHandle& registration,
                    const UUID& tiler_id, const BlockId& block_id,
                    size_t size_bytes) {
     BlockToken token;
-    token.key = registration.Key();
-    token.registration_id = registration.Id();
-    token.registration = registration.Downgrade();
+    token.key = registration.key();
+    token.registration_id = registration.id();
+    token.registration = registration.downgrade();
     token.tiler_id = tiler_id;
     token.block_id = block_id;
     token.size_bytes = size_bytes;
@@ -46,12 +46,12 @@ BlockToken TokenOf(const BlockRegistrationHandle& registration,
 
 }  // namespace
 
-tl::expected<MutableBlock, ErrorCode> TilerManager::Allocate(size_t size,
+tl::expected<MutableBlock, ErrorCode> TilerManager::allocate(size_t size,
                                                              size_t alignment) {
-    if (IsStopped()) return tl::make_unexpected(ErrorCode::SHUTTING_DOWN);
+    if (is_stopped()) return tl::make_unexpected(ErrorCode::SHUTTING_DOWN);
     // alignment == 0 defers to the pool's minimum; this layer does not know
     // where that number comes from.
-    auto allocation = block_pool_->Allocate(size, alignment);
+    auto allocation = block_pool_->allocate(size, alignment);
     if (!allocation) {
         if (allocation.error() == ErrorCode::NO_AVAILABLE_HANDLE) {
             BlockEvent event;
@@ -59,19 +59,19 @@ tl::expected<MutableBlock, ErrorCode> TilerManager::Allocate(size_t size,
             event.tiler_id = tiler_id_;
             event.size_bytes = size;
             event.error = allocation.error();
-            event_publisher_.Publish(std::move(event));
+            event_publisher_.publish(std::move(event));
         }
         return tl::make_unexpected(allocation.error());
     }
-    return MutableBlock::MakeForTiler(std::move(allocation.value()));
+    return MutableBlock::make_for_tiler(std::move(allocation.value()));
 }
 
-tl::expected<ImmutableBlock, ErrorCode> TilerManager::Register(
+tl::expected<ImmutableBlock, ErrorCode> TilerManager::register_block(
     std::string_view key, CompletedBlock&& block) {
     CompletedBlock owned = std::move(block);
-    if (IsStopped()) return tl::make_unexpected(ErrorCode::SHUTTING_DOWN);
+    if (is_stopped()) return tl::make_unexpected(ErrorCode::SHUTTING_DOWN);
 
-    auto registration = block_registry_.Register(key);
+    auto registration = block_registry_.register_block(key);
     if (!registration) {
         return tl::make_unexpected(registration.error());
     }
@@ -79,11 +79,11 @@ tl::expected<ImmutableBlock, ErrorCode> TilerManager::Register(
                               /*defer_notify=*/false);
 }
 
-tl::expected<ImmutableBlock, ErrorCode> TilerManager::RegisterWithHandle(
+tl::expected<ImmutableBlock, ErrorCode> TilerManager::register_with_handle(
     CompletedBlock&& block, const BlockRegistrationHandle& registration,
     bool defer_notify) {
     CompletedBlock owned = std::move(block);
-    if (IsStopped()) return tl::make_unexpected(ErrorCode::SHUTTING_DOWN);
+    if (is_stopped()) return tl::make_unexpected(ErrorCode::SHUTTING_DOWN);
     if (!registration) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     return insert_registered_(std::move(owned), registration, defer_notify);
 }
@@ -92,63 +92,63 @@ tl::expected<ImmutableBlock, ErrorCode> TilerManager::insert_registered_(
     CompletedBlock&& block, const BlockRegistrationHandle& registration,
     bool defer_notify) {
     std::shared_lock<std::shared_mutex> mutation(replica_mutation_mu_);
-    const size_t size_bytes = block.Size();
-    auto inserted = block_index_->Insert(std::move(block), registration);
+    const size_t size_bytes = block.size();
+    auto inserted = block_index_->insert(std::move(block), registration);
     if (!inserted) {
         return tl::make_unexpected(inserted.error());
     }
     if (replica_observer_) replica_observer_(registration, true);
     if (!defer_notify) {
-        NotifyRegistered(registration, inserted->Id(), size_bytes);
+        notify_registered(registration, inserted->id(), size_bytes);
     }
     return inserted;
 }
 
-void TilerManager::NotifyRegistered(const BlockRegistrationHandle& registration,
-                                    const BlockId& block_id,
-                                    size_t size_bytes) const {
+void TilerManager::notify_registered(
+    const BlockRegistrationHandle& registration, const BlockId& block_id,
+    size_t size_bytes) const {
     // The insert is the linearization point; the presence marker is a hint
     // that follows it, and the event is a fact about something that already
     // happened. Neither may run while an index shard lock -- or the key's
     // mutation guard -- is held.
-    registration.MarkPresent(tiler_id_);
+    registration.mark_present(tiler_id_);
 
     BlockEvent event;
     event.type = EventType::COMMIT;
-    event.key = registration.Key();
+    event.key = registration.key();
     event.tiler_id = tiler_id_;
     event.block_id = block_id;
-    event.registration = registration.Downgrade();
+    event.registration = registration.downgrade();
     event.size_bytes = size_bytes;
-    event_publisher_.Publish(std::move(event));
+    event_publisher_.publish(std::move(event));
 }
 
-void TilerManager::NotifyAccess(const BlockRegistrationHandle& registration,
-                                const ImmutableBlock& block) const {
+void TilerManager::notify_access(const BlockRegistrationHandle& registration,
+                                 const ImmutableBlock& block) const {
     if (!registration || !block) return;
     // Applied here rather than carried through the event queue. The design
     // permits the asynchronous route, but the queue is allowed to drop and
     // coalesce access events under pressure -- and dropping exactly the reads
     // that arrive while the tier is busiest is when the ordering matters most.
     // This call takes only the index's own lock and holds nothing else.
-    block_index_->OnAccess(
-        TokenOf(registration, tiler_id_, block.Id(), block.Size()));
+    block_index_->on_access(
+        TokenOf(registration, tiler_id_, block.id(), block.size()));
 
     BlockEvent event;
     event.type = EventType::ACCESS;
-    event.key = registration.Key();
+    event.key = registration.key();
     event.tiler_id = tiler_id_;
-    event.block_id = block.Id();
-    event.registration = registration.Downgrade();
-    event.size_bytes = block.Size();
+    event.block_id = block.id();
+    event.registration = registration.downgrade();
+    event.size_bytes = block.size();
     // Best-effort by design: access is a sampling signal, so a full queue
     // folds or drops it rather than making a reader wait.
-    event_publisher_.Publish(std::move(event));
+    event_publisher_.publish(std::move(event));
 }
 
-tl::expected<ImmutableBlock, ErrorCode> TilerManager::Match(
+tl::expected<ImmutableBlock, ErrorCode> TilerManager::match(
     const BlockRegistrationHandle& registration) const {
-    // Deliberately still served after Stop(). Stop() rejects new *work*
+    // Deliberately still served after stop(). stop() rejects new *work*
     // (Allocate, Register); the committed index is untouched until Destroy()
     // drains it. Refusing reads here would make Exist() -- which returns a
     // plain bool and cannot report "shutting down" -- answer "absent" for a
@@ -156,12 +156,12 @@ tl::expected<ImmutableBlock, ErrorCode> TilerManager::Match(
     // Master to drop a good replica during shutdown.
     if (!registration) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
 
-    auto found = block_index_->Lookup(registration);
+    auto found = block_index_->lookup(registration);
     if (!found) return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
     return std::move(*found);
 }
 
-tl::expected<void, ErrorCode> TilerManager::Delete(
+tl::expected<void, ErrorCode> TilerManager::delete_key(
     const BlockRegistrationHandle& registration,
     std::optional<BlockId> expected_id, bool defer_notify) {
     if (!registration) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
@@ -169,7 +169,7 @@ tl::expected<void, ErrorCode> TilerManager::Delete(
     std::shared_lock<std::shared_mutex> mutation(replica_mutation_mu_);
     // Detached under the shard lock, released here: if a reader still holds a
     // snapshot the physical block survives until that reader is done.
-    BlockEntryPtr detached = block_index_->Erase(registration, expected_id);
+    BlockEntryPtr detached = block_index_->erase(registration, expected_id);
     if (!detached) return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
 
     const BlockId block_id = detached->block.id;
@@ -178,29 +178,29 @@ tl::expected<void, ErrorCode> TilerManager::Delete(
 
     if (replica_observer_) replica_observer_(registration, false);
     if (!defer_notify) {
-        NotifyDeleted(registration, block_id, size_bytes);
+        notify_deleted(registration, block_id, size_bytes);
     }
     return {};
 }
 
-void TilerManager::NotifyDeleted(const BlockRegistrationHandle& registration,
-                                 const BlockId& block_id,
-                                 size_t size_bytes) const {
-    registration.MarkAbsent(tiler_id_);
+void TilerManager::notify_deleted(const BlockRegistrationHandle& registration,
+                                  const BlockId& block_id,
+                                  size_t size_bytes) const {
+    registration.mark_absent(tiler_id_);
 
     BlockEvent event;
     event.type = EventType::DELETE;
-    event.key = registration.Key();
+    event.key = registration.key();
     event.tiler_id = tiler_id_;
     event.block_id = block_id;
-    event.registration = registration.Downgrade();
+    event.registration = registration.downgrade();
     event.size_bytes = size_bytes;
-    event_publisher_.Publish(std::move(event));
+    event_publisher_.publish(std::move(event));
 }
 
-std::vector<BlockEntryPtr> TilerManager::DrainAll() {
+std::vector<BlockEntryPtr> TilerManager::drain_all() {
     std::unique_lock<std::shared_mutex> mutation(replica_mutation_mu_);
-    auto detached = block_index_->Drain();
+    auto detached = block_index_->drain();
     if (replica_observer_) {
         for (const auto& entry : detached) {
             replica_observer_(entry->block.registration, false);
@@ -209,61 +209,61 @@ std::vector<BlockEntryPtr> TilerManager::DrainAll() {
     return detached;
 }
 
-std::vector<BlockEntryPtr> TilerManager::SnapshotShard(size_t shard_id) const {
-    return block_index_->SnapshotShard(shard_id);
+std::vector<BlockEntryPtr> TilerManager::snapshot_shard(size_t shard_id) const {
+    return block_index_->snapshot_shard(shard_id);
 }
 
-size_t TilerManager::ShardCount() const { return block_index_->ShardCount(); }
+size_t TilerManager::shard_count() const { return block_index_->shard_count(); }
 
-TierView TilerManager::GetView() const {
+TierView TilerManager::get_view() const {
     TierView view;
     view.id = tiler_id_;
     // Display and capability label only: nothing routes on it.
     view.type = memory_type_;
-    view.capacity = block_pool_->Capacity();
-    view.usage = block_pool_->Usage();
+    view.capacity = block_pool_->capacity();
+    view.usage = block_pool_->usage();
     view.free_space = view.capacity - std::min(view.capacity, view.usage);
     view.priority = priority_;
     view.tags = tags_;
     return view;
 }
 
-BlockPoolCapabilities TilerManager::Capabilities() const {
-    return block_pool_->Capabilities();
+BlockPoolCapabilities TilerManager::capabilities() const {
+    return block_pool_->capabilities();
 }
 
-bool TilerManager::IsTeAddressable() const {
-    return block_pool_->Capabilities().te_addressable;
+bool TilerManager::is_te_addressable() const {
+    return block_pool_->capabilities().te_addressable;
 }
 
-size_t TilerManager::Capacity() const { return block_pool_->Capacity(); }
+size_t TilerManager::capacity() const { return block_pool_->capacity(); }
 
-size_t TilerManager::Usage() const { return block_pool_->Usage(); }
+size_t TilerManager::usage() const { return block_pool_->usage(); }
 
-std::function<size_t()> TilerManager::UsageReader() const {
+std::function<size_t()> TilerManager::usage_reader() const {
     return [weak = std::weak_ptr<BlockPool>(block_pool_)] {
         auto pool = weak.lock();
-        return pool ? pool->Usage() : 0;
+        return pool ? pool->usage() : 0;
     };
 }
 
-size_t TilerManager::FreeBytes() const {
-    const size_t capacity = block_pool_->Capacity();
-    const size_t usage = block_pool_->Usage();
+size_t TilerManager::free_bytes() const {
+    const size_t capacity = block_pool_->capacity();
+    const size_t usage = block_pool_->usage();
     return capacity - std::min(capacity, usage);
 }
 
-BlockIndexStats TilerManager::IndexStats() const {
-    return block_index_->Stats();
+BlockIndexStats TilerManager::index_stats() const {
+    return block_index_->stats();
 }
 
-void TilerManager::SetEventPublisher(EventPublisher publisher) {
+void TilerManager::set_event_publisher(EventPublisher publisher) {
     event_publisher_ = std::move(publisher);
 }
 
-void TilerManager::Stop() { stopped_.store(true, std::memory_order_release); }
+void TilerManager::stop() { stopped_.store(true, std::memory_order_release); }
 
-bool TilerManager::IsStopped() const {
+bool TilerManager::is_stopped() const {
     return stopped_.load(std::memory_order_acquire);
 }
 
@@ -271,37 +271,37 @@ bool TilerManager::IsStopped() const {
 // MultiTiler
 // ---------------------------------------------------------------------------
 
-TilerManager* MultiTiler::Find(const UUID& tiler_id) const {
+TilerManager* MultiTiler::find(const UUID& tiler_id) const {
     auto it = by_id.find(tiler_id);
     return it == by_id.end() ? nullptr : it->second;
 }
 
-std::vector<TilerManager*> MultiTiler::TeAddressable() const {
+std::vector<TilerManager*> MultiTiler::te_addressable() const {
     std::vector<TilerManager*> out;
     out.reserve(by_priority.size());
     for (const auto& tiler : by_priority) {
-        if (tiler->IsTeAddressable()) out.push_back(tiler.get());
+        if (tiler->is_te_addressable()) out.push_back(tiler.get());
     }
     return out;
 }
 
-std::vector<TilerManager*> MultiTiler::All() const {
+std::vector<TilerManager*> MultiTiler::all() const {
     std::vector<TilerManager*> out;
     out.reserve(by_priority.size());
     for (const auto& tiler : by_priority) out.push_back(tiler.get());
     return out;
 }
 
-void MultiTiler::Rebuild() {
+void MultiTiler::rebuild() {
     std::stable_sort(by_priority.begin(), by_priority.end(),
                      [](const std::unique_ptr<TilerManager>& lhs,
                         const std::unique_ptr<TilerManager>& rhs) {
-                         return lhs->Priority() > rhs->Priority();
+                         return lhs->priority() > rhs->priority();
                      });
     by_id.clear();
     by_id.reserve(by_priority.size());
     for (const auto& tiler : by_priority) {
-        by_id.emplace(tiler->Id(), tiler.get());
+        by_id.emplace(tiler->id(), tiler.get());
     }
 }
 

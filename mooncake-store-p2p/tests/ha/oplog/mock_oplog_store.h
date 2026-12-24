@@ -17,10 +17,10 @@ class MockOpLogStore : public OpLogStore {
    public:
     MockOpLogStore() = default;
 
-    ErrorCode Init() override { return ErrorCode::OK; }
+    ErrorCode init() override { return ErrorCode::OK; }
 
-    ErrorCode WriteOpLog(const OpLogEntry& entry,
-                         bool /*sync*/ = true) override {
+    ErrorCode write_op_log(const OpLogEntry& entry,
+                           bool /*sync*/ = true) override {
         std::lock_guard<std::mutex> lock(mutex_);
         if (write_error_ != ErrorCode::OK) {
             return write_error_;
@@ -32,7 +32,7 @@ class MockOpLogStore : public OpLogStore {
         return ErrorCode::OK;
     }
 
-    ErrorCode ReadOpLog(uint64_t sequence_id, OpLogEntry& entry) override {
+    ErrorCode read_op_log(uint64_t sequence_id, OpLogEntry& entry) override {
         std::lock_guard<std::mutex> lock(mutex_);
         if (read_error_ != ErrorCode::OK) {
             return read_error_;
@@ -45,8 +45,8 @@ class MockOpLogStore : public OpLogStore {
         return ErrorCode::OK;
     }
 
-    ErrorCode ReadOpLogSince(uint64_t start_sequence_id, size_t limit,
-                             std::vector<OpLogEntry>& entries) override {
+    ErrorCode read_op_log_since(uint64_t start_sequence_id, size_t limit,
+                                std::vector<OpLogEntry>& entries) override {
         std::lock_guard<std::mutex> lock(mutex_);
         if (read_error_ != ErrorCode::OK) {
             return read_error_;
@@ -61,13 +61,13 @@ class MockOpLogStore : public OpLogStore {
         return ErrorCode::OK;
     }
 
-    ErrorCode GetLatestSequenceId(uint64_t& sequence_id) override {
+    ErrorCode get_latest_sequence_id(uint64_t& sequence_id) override {
         std::lock_guard<std::mutex> lock(mutex_);
         sequence_id = latest_seq_id_;
         return ErrorCode::OK;
     }
 
-    ErrorCode GetMaxSequenceId(uint64_t& sequence_id) override {
+    ErrorCode get_max_sequence_id(uint64_t& sequence_id) override {
         std::lock_guard<std::mutex> lock(mutex_);
         if (entries_.empty()) {
             return ErrorCode::OPLOG_ENTRY_NOT_FOUND;
@@ -76,21 +76,21 @@ class MockOpLogStore : public OpLogStore {
         return ErrorCode::OK;
     }
 
-    ErrorCode UpdateLatestSequenceId(uint64_t sequence_id) override {
+    ErrorCode update_latest_sequence_id(uint64_t sequence_id) override {
         std::lock_guard<std::mutex> lock(mutex_);
         latest_seq_id_ = sequence_id;
         return ErrorCode::OK;
     }
 
-    ErrorCode RecordSnapshotSequenceId(const std::string& snapshot_id,
-                                       uint64_t sequence_id) override {
+    ErrorCode record_snapshot_sequence_id(const std::string& snapshot_id,
+                                          uint64_t sequence_id) override {
         std::lock_guard<std::mutex> lock(mutex_);
         snapshots_[snapshot_id] = sequence_id;
         return ErrorCode::OK;
     }
 
-    ErrorCode GetSnapshotSequenceId(const std::string& snapshot_id,
-                                    uint64_t& sequence_id) override {
+    ErrorCode get_snapshot_sequence_id(const std::string& snapshot_id,
+                                       uint64_t& sequence_id) override {
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = snapshots_.find(snapshot_id);
         if (it == snapshots_.end()) {
@@ -100,7 +100,7 @@ class MockOpLogStore : public OpLogStore {
         return ErrorCode::OK;
     }
 
-    ErrorCode CleanupOpLogBefore(uint64_t before_sequence_id) override {
+    ErrorCode cleanup_op_log_before(uint64_t before_sequence_id) override {
         std::lock_guard<std::mutex> lock(mutex_);
         for (auto it = entries_.begin(); it != entries_.end();) {
             if (it->first < before_sequence_id) {
@@ -114,15 +114,15 @@ class MockOpLogStore : public OpLogStore {
 
     // === Test control methods ===
 
-    void SetWriteError(ErrorCode err) { write_error_ = err; }
-    void SetReadError(ErrorCode err) { read_error_ = err; }
-    void Clear() {
+    void set_write_error(ErrorCode err) { write_error_ = err; }
+    void set_read_error(ErrorCode err) { read_error_ = err; }
+    void clear() {
         std::lock_guard<std::mutex> lock(mutex_);
         entries_.clear();
         snapshots_.clear();
         latest_seq_id_ = 0;
     }
-    size_t EntryCount() const {
+    size_t entry_count() const {
         std::lock_guard<std::mutex> lock(mutex_);
         return entries_.size();
     }

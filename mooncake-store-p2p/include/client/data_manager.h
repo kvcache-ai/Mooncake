@@ -88,7 +88,7 @@ struct DataManagerOptions {
     uint32_t max_registration_retry = 8;
 
     // Initial in-flight wait. On timeout deferred handles are cancelled;
-    // already executing I/O still drains. Service callers drain before Stop().
+    // already executing I/O still drains. Service callers drain before stop().
     std::chrono::milliseconds stop_drain_timeout{5000};
 
     // Shard count for the lease tables.
@@ -158,7 +158,7 @@ struct DataManagerStats {
  *        PreWrite/Pin forward protocol, topology reporting and route rectify.
  *
  * Lifetime rules:
- *  - `Stop()` and `Destroy()` are idempotent.
+ *  - `stop()` and `destroy()` are idempotent.
  *  - No `std::string_view` argument may be retained past the call. Task
  *    handles returned by Put/Get own a copy of the key; the caller only has to
  *    keep the *slices* alive until I/O completes. Zero local workers defer the
@@ -171,12 +171,12 @@ class DataManager final {
     // ================================================================
 
     // Return a fully initialized manager or the initialization error.
-    static tl::expected<std::unique_ptr<DataManager>, ErrorCode> Create(
+    static tl::expected<std::unique_ptr<DataManager>, ErrorCode> create(
         const DataManagerOptions& config,
         std::shared_ptr<TransferEngine> transfer_engine,
         MetadataCallbacks callbacks, DataManagerMetrics metrics = {});
 
-    // Direct construction from typed options requires a subsequent Init().
+    // Direct construction from typed options requires a subsequent init().
     DataManager(const DataManagerOptions& config,
                 std::shared_ptr<TransferEngine> transfer_engine,
                 MetadataCallbacks callbacks,
@@ -187,15 +187,15 @@ class DataManager final {
     /** Stops background work and releases the tiers. */
     ~DataManager();
 
-    tl::expected<void, ErrorCode> Init();
+    tl::expected<void, ErrorCode> init();
 
     /** After callers and peer leases drain, stop internal background work. */
-    void Stop();
+    void stop();
 
-    void WaitForLeaseDrain();
+    void wait_for_lease_drain();
 
-    /** Release tiers and notify the external metadata system. After Stop(). */
-    void Destroy();
+    /** Release tiers and notify the external metadata system. After stop(). */
+    void destroy();
 
     // ================================================================
     // Local IO
@@ -207,19 +207,19 @@ class DataManager final {
     // 3. Commit: make the object visible
     //
     // IMPORTANT: the caller must keep the memory referenced by `slices` alive
-    // from the time Put() returns until TaskHandle::Wait() completes. The key
+    // from the time put() returns until TaskHandle::Wait() completes. The key
     // does NOT have to outlive the call: the manager copies it.
-    tl::expected<std::unique_ptr<TaskHandle<void>>, ErrorCode> Put(
+    tl::expected<std::unique_ptr<TaskHandle<void>>, ErrorCode> put(
         std::string_view key, std::vector<Slice>& slices);
 
     // Keep the destination memory alive through TaskHandle::Wait(). In TE
     // mode, callers must also keep the destination registered for TE writes
     // throughout the read, including buffers supplied by a custom allocator.
     // The key does not have to outlive the call.
-    tl::expected<ReadTaskHandle, ErrorCode> Get(
+    tl::expected<ReadTaskHandle, ErrorCode> get(
         std::string_view key, const std::vector<Slice>& slices);
 
-    tl::expected<ReadTaskHandle, ErrorCode> Get(
+    tl::expected<ReadTaskHandle, ErrorCode> get(
         std::string_view key, std::shared_ptr<ClientBufferAllocator> allocator);
 
     // ================================================================
@@ -227,32 +227,32 @@ class DataManager final {
     // ================================================================
 
     /** @return (tier id of a readable replica, object size). */
-    tl::expected<std::pair<UUID, uint64_t>, ErrorCode> Query(
+    tl::expected<std::pair<UUID, uint64_t>, ErrorCode> query(
         std::string_view key);
 
-    tl::expected<size_t, ErrorCode> QueryObjectSize(std::string_view key);
+    tl::expected<size_t, ErrorCode> query_object_size(std::string_view key);
 
     /** Exact existence check; never satisfied from a cached presence hint. */
-    bool Exist(std::string_view key,
+    bool exist(std::string_view key,
                std::optional<UUID> tier_id = std::nullopt) const;
 
-    tl::expected<void, ErrorCode> Delete(
+    tl::expected<void, ErrorCode> delete_key(
         std::string_view key, std::optional<UUID> tier_id = std::nullopt,
         bool notify_master = true);
 
     /** @return number of distinct keys removed. */
-    tl::expected<long, ErrorCode> RemoveAll();
+    tl::expected<long, ErrorCode> remove_all();
 
-    tl::expected<long, ErrorCode> RemoveByRegex(const std::regex& pattern);
+    tl::expected<long, ErrorCode> remove_by_regex(const std::regex& pattern);
 
     // ================================================================
     // Topology / HA
     // ================================================================
 
-    std::vector<TierView> GetTierViews() const;
+    std::vector<TierView> get_tier_views() const;
 
     /** All tier ids that currently hold an exact replica of `key`. */
-    std::vector<UUID> GetReplicaTierIds(std::string_view key) const;
+    std::vector<UUID> get_replica_tier_ids(std::string_view key) const;
 
     /**
      * @brief Iterate all local replicas in batches.
@@ -263,7 +263,7 @@ class DataManager final {
      * changing this to per-key would change both. Returning false stops the
      * walk.
      */
-    void ForEachKeyBatch(
+    void for_each_key_batch(
         const std::function<bool(std::vector<ReplicaLocation>&&)>& callback)
         const;
 
@@ -271,7 +271,7 @@ class DataManager final {
      * @param hot_key_num nullopt = implementation default; 0 = all tracked
      *        keys (subject to an internal snapshot cap).
      */
-    AccessStats GetHotKeyStats(
+    AccessStats get_hot_key_stats(
         std::optional<size_t> hot_key_num = std::nullopt) const;
 
     // ================================================================
@@ -279,35 +279,35 @@ class DataManager final {
     // ================================================================
 
     /** Reverse read: local object -> peer buffers, via TransferEngine. */
-    async_simple::coro::Lazy<tl::expected<void, ErrorCode>> ReadRemoteDataAsync(
-        std::string_view key,
-        const std::vector<RemoteBufferDesc>& dest_buffers);
+    async_simple::coro::Lazy<tl::expected<void, ErrorCode>>
+    read_remote_data_async(std::string_view key,
+                           const std::vector<RemoteBufferDesc>& dest_buffers);
 
     /** Reverse write: peer buffers -> local object. @return target tier id. */
     async_simple::coro::Lazy<tl::expected<UUID, ErrorCode>>
-    WriteRemoteDataAsync(std::string_view key,
-                         const std::vector<RemoteBufferDesc>& src_buffers,
-                         std::optional<UUID> tier_id = std::nullopt);
+    write_remote_data_async(std::string_view key,
+                            const std::vector<RemoteBufferDesc>& src_buffers,
+                            std::optional<UUID> tier_id = std::nullopt);
 
     // ================================================================
     // Forward (PreWrite / Pin) protocol
     // ================================================================
 
-    tl::expected<PreWriteResponse, ErrorCode> PreWrite(
+    tl::expected<PreWriteResponse, ErrorCode> pre_write(
         std::string_view key, size_t size_bytes,
         std::optional<UUID> tier_id = std::nullopt);
 
-    tl::expected<void, ErrorCode> WriteCommit(std::string_view key,
-                                              const UUID& write_operation_id);
+    tl::expected<void, ErrorCode> write_commit(std::string_view key,
+                                               const UUID& write_operation_id);
 
-    tl::expected<void, ErrorCode> WriteRevoke(std::string_view key,
-                                              const UUID& write_operation_id);
+    tl::expected<void, ErrorCode> write_revoke(std::string_view key,
+                                               const UUID& write_operation_id);
 
-    tl::expected<PinKeyResponse, ErrorCode> PinKey(
+    tl::expected<PinKeyResponse, ErrorCode> pin_key(
         std::string_view key, std::optional<UUID> tier_id = std::nullopt);
 
-    tl::expected<void, ErrorCode> UnPinKey(std::string_view key,
-                                           const UUID& read_operation_id);
+    tl::expected<void, ErrorCode> un_pin_key(std::string_view key,
+                                             const UUID& read_operation_id);
 
     // ================================================================
     // TransferEngine
@@ -317,15 +317,15 @@ class DataManager final {
      * @brief Transfer between local TE-ready memory and remote buffers.
      * @param opcode WRITE: local -> peer_buffers; READ: peer_buffers -> local
      *
-     * The returned Future must always complete, including after Stop().
+     * The returned Future must always complete, including after stop().
      */
-    async_simple::Future<tl::expected<void, ErrorCode>> TransferDataAsync(
+    async_simple::Future<tl::expected<void, ErrorCode>> transfer_data_async(
         void* local_transfer_base, size_t total_size,
         const std::vector<RemoteBufferDesc>& peer_buffers,
         Transport::TransferRequest::OpCode opcode);
 
     /** Never null; owned by the DataManager. */
-    async_simple::Executor* GetCoroExecutor() const;
+    async_simple::Executor* get_coro_executor() const;
 
     // ================================================================
     // Route rectification
@@ -340,17 +340,17 @@ class DataManager final {
      * replica that has just become visible) is possible and accepted; holding
      * a metadata lock across a Master RPC costs more.
      */
-    void RectifyReadRoute(std::string_view key,
-                          std::optional<UUID> tier_id = std::nullopt);
+    void rectify_read_route(std::string_view key,
+                            std::optional<UUID> tier_id = std::nullopt);
 
     /** Later calls replace earlier ones; an empty function disables rectify. */
-    void SetRectifyCallback(RectifyRouteCallback fn);
+    void set_rectify_callback(RectifyRouteCallback fn);
 
     /** Snapshot of the DataManager counters. */
-    DataManagerStats Metrics() const;
+    DataManagerStats metrics() const;
 
     /** Hot-key snapshots that returned a partial answer because of the cap. */
-    uint64_t HotKeyTruncationCount() const;
+    uint64_t hot_key_truncation_count() const;
 
    private:
     // Wait for background events and the migrations they trigger to settle.
@@ -386,7 +386,7 @@ class DataManager final {
      * @brief Size of any exact replica of `key`, without touching the access
      *        statistics.
      *
-     * Get(key, allocator) needs the size before it can size its buffer, and it
+     * get(key, allocator) needs the size before it can size its buffer, and it
      * then delegates to the slice-based Get, which records the access itself.
      * Going through the public QueryObjectSize would count that one read
      * twice.
@@ -463,7 +463,7 @@ class DataManager final {
      * space independently.
      */
     static thread_local bool reclaiming_;
-    // Held by pointer so an outstanding Guard -- which Stop() explicitly
+    // Held by pointer so an outstanding Guard -- which stop() explicitly
     // allows to survive this object -- keeps the gate alive.
     std::shared_ptr<LifecycleGate> lifecycle_ =
         std::make_shared<LifecycleGate>();
@@ -514,7 +514,7 @@ class DataManager final {
     // movement_workers_ is destroyed first, so the threads are joined before
     // the engines, the EventCenter and the policy they call into disappear.
     // If the EventCenter owned the workers instead, a destructor that skipped
-    // Stop() would be a use-after-free.
+    // stop() would be a use-after-free.
     std::shared_ptr<const TierGraph> tier_graph_;
     std::unique_ptr<TierPlacementPolicy> tier_placement_;
     std::unique_ptr<MovementTracker> movement_tracker_;

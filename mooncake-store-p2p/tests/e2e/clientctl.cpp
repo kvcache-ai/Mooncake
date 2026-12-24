@@ -31,7 +31,7 @@ namespace testing {
 
 class ClientCtl {
    public:
-    void Run() {
+    void run() {
         std::string line;
         while (std::getline(std::cin, line)) {
             std::istringstream iss(line);
@@ -76,7 +76,7 @@ class ClientCtl {
 
         std::string hostname = "localhost:" + port;
 
-        auto client_opt = ClientTestWrapper::CreateClientWrapper(
+        auto client_opt = ClientTestWrapper::create_client_wrapper(
             hostname, FLAGS_engine_meta_url, FLAGS_protocol, FLAGS_device_name,
             FLAGS_master_server_entry,
             /*local_buffer_size=*/1024 * 1024 * 128, FLAGS_redis_cluster_id,
@@ -108,7 +108,7 @@ class ClientCtl {
             return;
         }
 
-        ErrorCode error_code = it->second->Put(key, value);
+        ErrorCode error_code = it->second->put(key, value);
 
         if (error_code != ErrorCode::OK) {
             std::cout << "Failed to put value: " << ToString(error_code)
@@ -135,7 +135,7 @@ class ClientCtl {
         }
 
         std::string value;
-        ErrorCode error_code = it->second->Get(key, value);
+        ErrorCode error_code = it->second->get(key, value);
         if (error_code != ErrorCode::OK) {
             std::cout << "Failed to get value: " << ToString(error_code)
                       << std::endl;
@@ -162,7 +162,7 @@ class ClientCtl {
         }
 
         std::string value;
-        ErrorCode error_code = it->second->Get(key, value);
+        ErrorCode error_code = it->second->get(key, value);
         if (error_code != ErrorCode::OK) {
             std::cout << "Failed to expect value: " << ToString(error_code)
                       << std::endl;
@@ -223,7 +223,7 @@ int main(int argc, char** argv) {
     FLAGS_logtostderr = 1;
 
     mooncake::testing::ClientCtl ctl;
-    ctl.Run();
+    ctl.run();
 
     return 0;
 }

@@ -15,34 +15,34 @@ class ExampleClass {
 
     // Serialization method (works with both counter and writer)
     template <typename T>
-    void SerializeTo(T& serializer) const {
-        serializer.Write(&id_, sizeof(id_));
-        serializer.Write(&value_, sizeof(value_));
+    void serialize_to(T& serializer) const {
+        serializer.write(&id_, sizeof(id_));
+        serializer.write(&value_, sizeof(value_));
 
         // Serialize string length first, then string data
         size_t name_length = name_.length();
-        serializer.Write(&name_length, sizeof(name_length));
+        serializer.write(&name_length, sizeof(name_length));
         if (!name_.empty()) {
-            serializer.Write(name_.data(), name_.length());
+            serializer.write(name_.data(), name_.length());
         }
     }
 
     // Deserialization method
     template <typename T>
-    static std::shared_ptr<ExampleClass> DeserializeFrom(T& serializer) {
+    static std::shared_ptr<ExampleClass> deserialize_from(T& serializer) {
         try {
             auto obj = std::make_shared<ExampleClass>();
 
             // Deserialize basic members
-            serializer.Read(&obj->id_, sizeof(obj->id_));
-            serializer.Read(&obj->value_, sizeof(obj->value_));
+            serializer.read(&obj->id_, sizeof(obj->id_));
+            serializer.read(&obj->value_, sizeof(obj->value_));
 
             // Deserialize string
             size_t name_length;
-            serializer.Read(&name_length, sizeof(name_length));
+            serializer.read(&name_length, sizeof(name_length));
             if (name_length > 0) {
                 obj->name_.resize(name_length);
-                serializer.Read(&obj->name_[0], name_length);
+                serializer.read(&obj->name_[0], name_length);
             }
 
             return obj;
@@ -52,9 +52,9 @@ class ExampleClass {
     }
 
     // Getters for testing
-    int GetId() const { return id_; }
-    double GetValue() const { return value_; }
-    const std::string& GetName() const { return name_; }
+    int get_id() const { return id_; }
+    double get_value() const { return value_; }
+    const std::string& get_name() const { return name_; }
 
     // Equality operator for testing
     bool operator==(const ExampleClass& other) const {
@@ -74,12 +74,12 @@ class ExampleClassWithException {
     ExampleClassWithException(int value) : value_(value) {}
 
     template <typename T>
-    void SerializeTo(T& serializer) const {
-        serializer.Write(&value_, sizeof(value_));
+    void serialize_to(T& serializer) const {
+        serializer.write(&value_, sizeof(value_));
     }
 
     template <typename T>
-    static std::shared_ptr<ExampleClassWithException> DeserializeFrom(
+    static std::shared_ptr<ExampleClassWithException> deserialize_from(
         T& serializer) {
         throw std::runtime_error("throw_exception");
     }
@@ -112,9 +112,9 @@ TEST_F(SerializerTest, ExampleClassSerialization) {
     ASSERT_NE(restored, nullptr);
 
     // Verify the deserialized object matches the original
-    EXPECT_EQ(restored->GetId(), original.GetId());
-    EXPECT_DOUBLE_EQ(restored->GetValue(), original.GetValue());
-    EXPECT_EQ(restored->GetName(), original.GetName());
+    EXPECT_EQ(restored->get_id(), original.get_id());
+    EXPECT_DOUBLE_EQ(restored->get_value(), original.get_value());
+    EXPECT_EQ(restored->get_name(), original.get_name());
     EXPECT_TRUE(*restored == original);
 }
 

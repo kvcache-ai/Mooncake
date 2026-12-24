@@ -107,7 +107,7 @@ bool InitializeClient() {
                         std::to_string(capacity_bytes) +
                         ", \"priority\": 10}]}";
     }
-    auto config = P2PClientConfigBuilder::BuildP2PRealClient(
+    auto config = P2PClientConfigBuilder::build_p2p_real_client(
         FLAGS_local_hostname, FLAGS_metadata_connection_string, FLAGS_protocol,
         device_names, FLAGS_master_address, tiered_config, 0, nullptr, "",
         12345,
@@ -120,7 +120,7 @@ bool InitializeClient() {
         LOG(ERROR) << "Failed to build P2P client config: " << config.error();
         return false;
     }
-    auto client_opt = P2PClientService::Create(*config);
+    auto client_opt = P2PClientService::create(*config);
 
     if (!client_opt.has_value()) {
         LOG(ERROR) << "Failed to create client";
@@ -177,8 +177,8 @@ bool InitializeClient() {
         return false;
     }
 
-    auto result = g_client->RegisterTransferBuffer(g_worker_buffer_base,
-                                                   total_buffer_size, "cpu:0");
+    auto result = g_client->register_transfer_buffer(
+        g_worker_buffer_base, total_buffer_size, "cpu:0");
 
     if (!result.has_value()) {
         std::free(g_worker_buffer_base);
@@ -257,7 +257,7 @@ void WorkerThread(int thread_id, std::atomic<bool>& stop_flag,
             wkeys.push_back("warmup_" + std::to_string(thread_id) + "_" +
                             std::to_string(w) + "_" + std::to_string(j));
         }
-        auto wres = g_client->BatchPut(wkeys, wslices, config);
+        auto wres = g_client->batch_put(wkeys, wslices, config);
         for (auto& r : wres) {
             if (r.has_value()) ++warmup_successes;
         }
@@ -290,7 +290,7 @@ void WorkerThread(int thread_id, std::atomic<bool>& stop_flag,
         }
 
         auto start_time = std::chrono::high_resolution_clock::now();
-        auto results = g_client->BatchPut(batch_keys, batch_slices, config);
+        auto results = g_client->batch_put(batch_keys, batch_slices, config);
         auto end_time = std::chrono::high_resolution_clock::now();
 
         auto latency_us = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -345,7 +345,7 @@ void WorkerThread(int thread_id, std::atomic<bool>& stop_flag,
         }
 
         auto start_time = std::chrono::high_resolution_clock::now();
-        auto results = g_client->BatchGet(batch_keys, all_buffers, all_sizes);
+        auto results = g_client->batch_get(batch_keys, all_buffers, all_sizes);
         auto end_time = std::chrono::high_resolution_clock::now();
 
         auto latency_us = std::chrono::duration_cast<std::chrono::microseconds>(

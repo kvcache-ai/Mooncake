@@ -397,7 +397,7 @@ struct P2PWriteRouteConfig {
     // filter the segments whose priority is lower than priority_limit
     int priority_limit = 0;
 
-    bool IsValid() const {
+    bool is_valid() const {
         // waterline extremes:
         //   <= 0  -> local-write bypass disabled (forbid local write)
         //   >= 1  -> always bypass to local when free (forbid remote write)

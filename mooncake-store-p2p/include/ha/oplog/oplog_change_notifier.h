@@ -38,11 +38,11 @@ class OpLogChangeNotifier {
     using MaintenanceCallback =
         std::function<void(const std::vector<uint64_t>&)>;
 
-    virtual ErrorCode Start(uint64_t start_sequence_id, EntryCallback on_entry,
+    virtual ErrorCode start(uint64_t start_sequence_id, EntryCallback on_entry,
                             ErrorCallback on_error,
                             MaintenanceCallback on_maintenance = {}) = 0;
-    virtual void Stop() = 0;
-    virtual bool IsHealthy() const = 0;
+    virtual void stop() = 0;
+    virtual bool is_healthy() const = 0;
 };
 
 }  // namespace mooncake

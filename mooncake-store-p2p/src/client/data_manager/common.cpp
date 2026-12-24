@@ -82,7 +82,7 @@ AllocationFailureMetrics::AllocationFailureMetrics(
     }
 }
 
-AllocationFailureCounters& AllocationFailureMetrics::For(
+AllocationFailureCounters& AllocationFailureMetrics::counters_for(
     const UUID& tiler_id, AllocationSource source) {
     const size_t index = static_cast<size_t>(source);
     auto it = counters_.find(tiler_id);
@@ -123,15 +123,15 @@ LifecycleGate::Guard::~Guard() {
     }
 }
 
-bool LifecycleGate::Guard::IsUsable() const {
-    return owner_ != nullptr && !owner_->IsCancelled();
+bool LifecycleGate::Guard::is_usable() const {
+    return owner_ != nullptr && !owner_->is_cancelled();
 }
 
 // ---------------------------------------------------------------------------
 // LifecycleGate
 // ---------------------------------------------------------------------------
 
-tl::expected<LifecycleGate::Guard, ErrorCode> LifecycleGate::Acquire() {
+tl::expected<LifecycleGate::Guard, ErrorCode> LifecycleGate::acquire() {
     // Count first, then re-check: a Stop() that slips in between is caught by
     // the second read, and the guard we hand back is already accounted for so
     // Stop cannot conclude "no in-flight work" while we are still here.
@@ -154,53 +154,53 @@ void LifecycleGate::release_() {
     }
 }
 
-bool LifecycleGate::BeginStop() {
+bool LifecycleGate::begin_stop() {
     LifecycleState expected = LifecycleState::RUNNING;
     return state_.compare_exchange_strong(expected, LifecycleState::STOPPING,
                                           std::memory_order_acq_rel);
 }
 
-bool LifecycleGate::WaitForNoInflight(std::chrono::milliseconds timeout) {
+bool LifecycleGate::wait_for_no_inflight(std::chrono::milliseconds timeout) {
     std::unique_lock<std::mutex> lock(wait_mu_);
     return wait_cv_.wait_for(lock, timeout, [this] {
         return inflight_.load(std::memory_order_acquire) == 0;
     });
 }
 
-void LifecycleGate::WaitForNoInflight() {
+void LifecycleGate::wait_for_no_inflight() {
     std::unique_lock<std::mutex> lock(wait_mu_);
     wait_cv_.wait(lock, [this] {
         return inflight_.load(std::memory_order_acquire) == 0;
     });
 }
 
-void LifecycleGate::BeginCancel() {
+void LifecycleGate::begin_cancel() {
     cancelled_.store(true, std::memory_order_release);
     std::lock_guard<std::mutex> lock(wait_mu_);
     wait_cv_.notify_all();
 }
 
-bool LifecycleGate::IsCancelled() const {
+bool LifecycleGate::is_cancelled() const {
     return cancelled_.load(std::memory_order_acquire);
 }
 
-void LifecycleGate::MarkStopped() {
+void LifecycleGate::mark_stopped() {
     LifecycleState expected = LifecycleState::STOPPING;
     state_.compare_exchange_strong(expected, LifecycleState::STOPPED,
                                    std::memory_order_acq_rel);
 }
 
-bool LifecycleGate::MarkDestroyed() {
+bool LifecycleGate::mark_destroyed() {
     LifecycleState previous =
         state_.exchange(LifecycleState::DESTROYED, std::memory_order_acq_rel);
     return previous != LifecycleState::DESTROYED;
 }
 
-LifecycleState LifecycleGate::State() const {
+LifecycleState LifecycleGate::state() const {
     return state_.load(std::memory_order_acquire);
 }
 
-uint64_t LifecycleGate::InflightForTest() const {
+uint64_t LifecycleGate::inflight_for_test() const {
     return inflight_.load(std::memory_order_acquire);
 }
 

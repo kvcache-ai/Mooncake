@@ -136,11 +136,11 @@ struct Subscription {
     /** Bitmask over EventType. */
     uint32_t event_mask = 0;
 
-    static constexpr uint32_t MaskOf(EventType type) {
+    static constexpr uint32_t mask_of(EventType type) {
         return 1U << static_cast<uint32_t>(type);
     }
-    bool Wants(EventType type) const {
-        return (event_mask & MaskOf(type)) != 0;
+    bool wants(EventType type) const {
+        return (event_mask & mask_of(type)) != 0;
     }
 };
 
@@ -162,8 +162,8 @@ uint32_t SubscriptionMask(std::initializer_list<EventType> types);
 class EventConsumer {
    public:
     virtual ~EventConsumer() = default;
-    virtual Subscription SubscriptionInfo() const = 0;
-    virtual ConsumeResult Consume(const BlockEvent& event,
+    virtual Subscription subscription_info() const = 0;
+    virtual ConsumeResult consume(const BlockEvent& event,
                                   DeliveryMode mode) = 0;
 };
 
@@ -188,7 +188,7 @@ class MovementSink {
      *
      * @return false when the sink refused it. The lease is settled either way.
      */
-    virtual bool Enqueue(MovementRequest request, MovementLease lease) = 0;
+    virtual bool enqueue(MovementRequest request, MovementLease lease) = 0;
 };
 
 /**
@@ -199,7 +199,7 @@ class MovementSink {
 class EventSink {
    public:
     virtual ~EventSink() = default;
-    virtual QueuePushResult Publish(BlockEvent event) = 0;
+    virtual QueuePushResult publish(BlockEvent event) = 0;
 };
 
 /**
@@ -214,9 +214,9 @@ class EventPublisher {
         : sink_(std::move(sink)) {}
 
     /** CLOSED when no sink is attached or it has already been destroyed. */
-    QueuePushResult Publish(BlockEvent event) const;
+    QueuePushResult publish(BlockEvent event) const;
 
-    bool IsAttached() const { return !sink_.expired(); }
+    bool is_attached() const { return !sink_.expired(); }
 
    private:
     std::weak_ptr<EventSink> sink_;
@@ -259,7 +259,7 @@ class BoundedQueue {
           reserved_(std::min(reserved, (capacity == 0 ? 1 : capacity) / 4)),
           coalescer_(std::move(coalescer)) {}
 
-    QueuePushResult Push(T value, QueuePushMode mode) {
+    QueuePushResult push(T value, QueuePushMode mode) {
         std::lock_guard<std::mutex> lock(mu_);
         if (closed_) return QueuePushResult::CLOSED;
 
@@ -285,7 +285,7 @@ class BoundedQueue {
     }
 
     /** Blocks until an item is available or the queue closes. */
-    std::optional<T> Pop() {
+    std::optional<T> pop() {
         std::unique_lock<std::mutex> lock(mu_);
         not_empty_.wait(lock, [this] { return closed_ || !queue_.empty(); });
         if (queue_.empty()) return std::nullopt;
@@ -295,7 +295,7 @@ class BoundedQueue {
     }
 
     /** Non-blocking; used to drain what is already queued. */
-    std::optional<T> TryPop() {
+    std::optional<T> try_pop() {
         std::lock_guard<std::mutex> lock(mu_);
         if (queue_.empty()) return std::nullopt;
         T value = std::move(queue_.front());
@@ -303,33 +303,33 @@ class BoundedQueue {
         return value;
     }
 
-    void Close() {
+    void close() {
         std::lock_guard<std::mutex> lock(mu_);
         closed_ = true;
         not_empty_.notify_all();
     }
 
     /** Discard everything queued. Used by a cancelling shutdown. */
-    void Clear() {
+    void clear() {
         std::lock_guard<std::mutex> lock(mu_);
         queue_.clear();
     }
 
-    size_t Size() const {
+    size_t size() const {
         std::lock_guard<std::mutex> lock(mu_);
         return queue_.size();
     }
-    size_t Capacity() const { return capacity_; }
-    uint64_t DroppedCount() const {
+    size_t capacity() const { return capacity_; }
+    uint64_t dropped_count() const {
         std::lock_guard<std::mutex> lock(mu_);
         return dropped_;
     }
-    uint64_t CoalescedCount() const {
+    uint64_t coalesced_count() const {
         std::lock_guard<std::mutex> lock(mu_);
         return coalesced_;
     }
 
-    size_t Reserved() const { return reserved_; }
+    size_t reserved() const { return reserved_; }
 
    private:
     const size_t capacity_;
@@ -400,7 +400,7 @@ enum class EventCenterStopMode : uint8_t {
  * consume its output belong to DataManager, because they call the migration
  * and eviction engines: if the EventCenter owned them, member destruction
  * order would tear those engines down first and a destructor that skipped
- * Stop() would be a use-after-free.
+ * stop() would be a use-after-free.
  */
 class EventCenter final : public EventSink,
                           public std::enable_shared_from_this<EventCenter> {
@@ -412,14 +412,14 @@ class EventCenter final : public EventSink,
      * @brief Add a consumer. Initialization only.
      *
      * @return INVALID_PARAMS for a null consumer, an empty subscription mask,
-     *         a duplicate name, or a call after Start(). The set is frozen at
+     *         a duplicate name, or a call after start(). The set is frozen at
      *         Start so the fan-out target of an event is fixed and no consumer
      *         can appear part-way through a key's history.
      */
-    tl::expected<void, ErrorCode> RegisterConsumer(EventConsumer* consumer);
+    tl::expected<void, ErrorCode> register_consumer(EventConsumer* consumer);
 
     /** Freeze the consumer set and start one worker per shard. */
-    void Start();
+    void start();
 
     /**
      * @brief Enqueue a fact.
@@ -428,17 +428,17 @@ class EventCenter final : public EventSink,
      * then apply it inline -- which Publish does for its own callers via
      * ApplyInlineIfDropped, so producers never have to remember.
      */
-    QueuePushResult Publish(BlockEvent event) override;
+    QueuePushResult publish(BlockEvent event) override;
 
-    EventPublisher Publisher();
+    EventPublisher publisher();
 
-    void Stop(EventCenterStopMode mode);
-    bool IsStopped() const;
+    void stop(EventCenterStopMode mode);
+    bool is_stopped() const;
 
-    EventCenterMetrics Metrics() const;
+    EventCenterMetrics metrics() const;
 
     /** Apply everything queued right now, for deterministic tests. */
-    void DrainForTest();
+    void drain_for_test();
 
    private:
     void worker_main_();

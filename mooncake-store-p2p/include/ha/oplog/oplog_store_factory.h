@@ -73,7 +73,7 @@ class OpLogStoreFactory {
      * Returns nullptr if the requested backend is unavailable or
      * initialization fails.
      */
-    static std::unique_ptr<OpLogStore> Create(
+    static std::unique_ptr<OpLogStore> create(
         OpLogStoreType type, const std::string& cluster_id, OpLogStoreRole role,
         const std::string& oplog_root_dir = DEFAULT_OP_LOG_ROOT_DIR,
         int poll_interval_ms = DEFAULT_OP_LOG_POLL_INTERVAL_MS,

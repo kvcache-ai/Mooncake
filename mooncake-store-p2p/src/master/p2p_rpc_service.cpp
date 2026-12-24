@@ -50,9 +50,10 @@ tl::expected<uint32_t, std::string> ParseUint32Query(std::string_view value,
 }
 
 std::string GetMasterMetricsSummary() {
-    std::string summary = P2PMasterMetricManager::Instance().GetSummaryString();
+    std::string summary =
+        P2PMasterMetricManager::instance().get_summary_string();
     summary += " | ";
-    summary += HAMetricManager::Instance().GetSummaryString();
+    summary += HAMetricManager::instance().get_summary_string();
     return summary;
 }
 
@@ -67,12 +68,12 @@ P2PMasterRpcService::P2PMasterRpcService(const P2PMasterConfig& config,
       heartbeat_rpc_port_(config.rpc.heartbeat_port) {
     // Copied onto each connection at accept time.
     http_server_.set_max_http_body_size(kMaxHttpBodyBytes);
-    HAStatusManager::Instance().Configure(
+    HAStatusManager::instance().configure(
         config.ha.enabled, config.cluster_id,
         buildHostNameWithPort(config.rpc.address, config.rpc.port),
         config.oplog.latest_stall_timeout_sec,
         config.oplog.catchup_stall_timeout_sec);
-    P2PMasterMetricManager::Instance().SetComponentInfo(
+    P2PMasterMetricManager::instance().set_component_info(
         "p2p_master", GetMooncakeStoreVersion(), "p2p");
 }
 
@@ -88,11 +89,11 @@ P2PMasterRpcService::~P2PMasterRpcService() {
     }
 }
 
-void P2PMasterRpcService::SetStepdownCallback(StepdownCallback callback) {
+void P2PMasterRpcService::set_stepdown_callback(StepdownCallback callback) {
     stepdown_callback_ = std::move(callback);
 }
 
-tl::expected<void, std::string> P2PMasterRpcService::Init() {
+tl::expected<void, std::string> P2PMasterRpcService::init() {
     register_http_handlers_();
     // Binding is synchronous. The future completes when the server exits.
     auto result = http_server_.async_start();
@@ -131,7 +132,7 @@ void P2PMasterRpcService::register_http_handlers_() {
         "/get_all_keys", [&](coro_http_request& req, coro_http_response& resp) {
             resp.add_header("Content-Type", "text/plain; version=0.0.4");
 
-            auto result = master_service_.GetAllKeys();
+            auto result = master_service_.get_all_keys();
             if (result) {
                 std::string keys_text;
                 for (const auto& key : result.value()) {
@@ -151,7 +152,8 @@ void P2PMasterRpcService::register_http_handlers_() {
         [&](coro_http_request& req, coro_http_response& resp) {
             resp.add_header("Content-Type", "text/plain; version=0.0.4");
             resp.set_status_and_content(
-                status_type::ok, std::to_string(master_service_.GetKeyCount()));
+                status_type::ok,
+                std::to_string(master_service_.get_key_count()));
         });
 
     http_server_.set_http_handler<
@@ -188,7 +190,7 @@ void P2PMasterRpcService::register_http_handlers_() {
                 "installed\"}");
             return;
         }
-        const auto status = HAStatusManager::Instance().Snapshot();
+        const auto status = HAStatusManager::instance().snapshot();
         if (!status.ha_enabled || status.role != "primary" ||
             status.state != "RUNNING") {
             LOG_EVERY_N(WARNING, 30)
@@ -278,7 +280,7 @@ void P2PMasterRpcService::register_http_handlers_() {
             for (const auto& key : keys) {
                 key_views.push_back(key);
             }
-            const auto results = BatchGetReadRoute(
+            const auto results = batch_get_read_route(
                 P2PBatchGetReadRouteRequest{.keys = std::move(key_views)});
             // UUID is a std::pair, which YLT treats as a JSON object entry.
             // Encode both halves explicitly as an array for the HTTP API.
@@ -314,23 +316,23 @@ void P2PMasterRpcService::register_http_handlers_() {
         });
 }
 
-tl::expected<bool, ErrorCode> P2PMasterRpcService::ExistKey(
+tl::expected<bool, ErrorCode> P2PMasterRpcService::exist_key(
     std::string_view key) {
     return ExecuteRpc(
-        "ExistKey", [&] { return master_service_.ExistKey(key); },
-        [&](auto& timer) { timer.LogRequest("key=", key); },
-        [] { P2PMasterMetricManager::Instance().IncExistKeyRequests(); },
-        [] { P2PMasterMetricManager::Instance().IncExistKeyFailures(); });
+        "ExistKey", [&] { return master_service_.exist_key(key); },
+        [&](auto& timer) { timer.log_request("key=", key); },
+        [] { P2PMasterMetricManager::instance().inc_exist_key_requests(); },
+        [] { P2PMasterMetricManager::instance().inc_exist_key_failures(); });
 }
 
-std::vector<tl::expected<bool, ErrorCode>> P2PMasterRpcService::BatchExistKey(
+std::vector<tl::expected<bool, ErrorCode>> P2PMasterRpcService::batch_exist_key(
     const std::vector<std::string_view>& keys) {
     ScopedVLogTimer timer(1, "BatchExistKey");
     const size_t total_keys = keys.size();
-    timer.LogRequest("keys_count=", total_keys);
-    P2PMasterMetricManager::Instance().IncBatchExistKeyRequests(total_keys);
+    timer.log_request("keys_count=", total_keys);
+    P2PMasterMetricManager::instance().inc_batch_exist_key_requests(total_keys);
 
-    auto result = master_service_.BatchExistKey(keys);
+    auto result = master_service_.batch_exist_key(keys);
     size_t failure_count = 0;
     for (size_t i = 0; i < result.size(); ++i) {
         if (!result[i].has_value()) {
@@ -340,29 +342,29 @@ std::vector<tl::expected<bool, ErrorCode>> P2PMasterRpcService::BatchExistKey(
         }
     }
     if (failure_count == total_keys) {
-        P2PMasterMetricManager::Instance().IncBatchExistKeyFailures(
+        P2PMasterMetricManager::instance().inc_batch_exist_key_failures(
             failure_count);
     } else if (failure_count != 0) {
-        P2PMasterMetricManager::Instance().IncBatchExistKeyPartialSuccess(
+        P2PMasterMetricManager::instance().inc_batch_exist_key_partial_success(
             failure_count);
     }
-    timer.LogResponse("total=", result.size(),
-                      ", success=", result.size() - failure_count,
-                      ", failures=", failure_count);
+    timer.log_response("total=", result.size(),
+                       ", success=", result.size() - failure_count,
+                       ", failures=", failure_count);
     return result;
 }
 
 tl::expected<
     std::unordered_map<UUID, std::vector<std::string>, boost::hash<UUID>>,
     ErrorCode>
-P2PMasterRpcService::BatchQueryIp(const std::vector<UUID>& client_ids) {
+P2PMasterRpcService::batch_query_ip(const std::vector<UUID>& client_ids) {
     ScopedVLogTimer timer(1, "BatchQueryIp");
     const size_t total_client_ids = client_ids.size();
-    timer.LogRequest("client_ids_count=", total_client_ids);
-    P2PMasterMetricManager::Instance().IncBatchQueryIpRequests(
+    timer.log_request("client_ids_count=", total_client_ids);
+    P2PMasterMetricManager::instance().inc_batch_query_ip_requests(
         total_client_ids);
 
-    auto result = master_service_.BatchQueryIp(client_ids);
+    auto result = master_service_.batch_query_ip(client_ids);
 
     size_t failure_count = 0;
     if (!result.has_value()) {
@@ -379,74 +381,80 @@ P2PMasterRpcService::BatchQueryIp(const std::vector<UUID>& client_ids) {
     }
 
     if (failure_count != 0 && failure_count == total_client_ids) {
-        P2PMasterMetricManager::Instance().IncBatchQueryIpFailures(
+        P2PMasterMetricManager::instance().inc_batch_query_ip_failures(
             failure_count);
     } else if (failure_count != 0) {
-        P2PMasterMetricManager::Instance().IncBatchQueryIpPartialSuccess(
+        P2PMasterMetricManager::instance().inc_batch_query_ip_partial_success(
             failure_count);
     }
 
-    timer.LogResponse("total=", total_client_ids,
-                      ", success=", total_client_ids - failure_count,
-                      ", failures=", failure_count);
+    timer.log_response("total=", total_client_ids,
+                       ", success=", total_client_ids - failure_count,
+                       ", failures=", failure_count);
     return result;
 }
 
 tl::expected<std::vector<P2PClientInfo>, ErrorCode>
-P2PMasterRpcService::GetKeyClients(std::string_view key) {
+P2PMasterRpcService::get_key_clients(std::string_view key) {
     ScopedVLogTimer timer(1, "GetKeyClients");
-    timer.LogRequest("key=", key);
-    auto result = master_service_.GetKeyClients(key);
-    timer.LogResponseExpected(result);
+    timer.log_request("key=", key);
+    auto result = master_service_.get_key_clients(key);
+    timer.log_response_expected(result);
     return result;
 }
 
 tl::expected<std::vector<P2PClientInfo>, ErrorCode>
-P2PMasterRpcService::ListClients() {
+P2PMasterRpcService::list_clients() {
     ScopedVLogTimer timer(1, "ListClients");
-    auto result = master_service_.ListClients();
-    timer.LogResponseExpected(result);
+    auto result = master_service_.list_clients();
+    timer.log_response_expected(result);
     return result;
 }
 
 tl::expected<std::unordered_map<std::string, std::vector<P2PRouteDescriptor>>,
              ErrorCode>
-P2PMasterRpcService::GetReadRouteByRegex(std::string_view regex) {
+P2PMasterRpcService::get_read_route_by_regex(std::string_view regex) {
     return ExecuteRpc(
         "GetReadRouteByRegex",
-        [&] { return master_service_.GetReadRouteByRegex(regex); },
-        [&](auto& timer) { timer.LogRequest("Regex=", regex); },
+        [&] { return master_service_.get_read_route_by_regex(regex); },
+        [&](auto& timer) { timer.log_request("Regex=", regex); },
         [] {
-            P2PMasterMetricManager::Instance().IncGetReadRouteByRegexRequests();
+            P2PMasterMetricManager::instance()
+                .inc_get_read_route_by_regex_requests();
         },
         [] {
-            P2PMasterMetricManager::Instance().IncGetReadRouteByRegexFailures();
+            P2PMasterMetricManager::instance()
+                .inc_get_read_route_by_regex_failures();
         });
 }
 
 tl::expected<std::vector<P2PRouteDescriptor>, ErrorCode>
-P2PMasterRpcService::GetReadRoute(const P2PGetReadRouteRequest& req) {
+P2PMasterRpcService::get_read_route(const P2PGetReadRouteRequest& req) {
     return ExecuteRpc(
         "GetReadRoute",
-        [&] { return master_service_.GetReadRoute(req.key, req.config); },
-        [&](auto& timer) { timer.LogRequest("key=", req.key); },
-        [] { P2PMasterMetricManager::Instance().IncGetReadRouteRequests(); },
-        [] { P2PMasterMetricManager::Instance().IncGetReadRouteFailures(); });
+        [&] { return master_service_.get_read_route(req.key, req.config); },
+        [&](auto& timer) { timer.log_request("key=", req.key); },
+        [] {
+            P2PMasterMetricManager::instance().inc_get_read_route_requests();
+        },
+        [] {
+            P2PMasterMetricManager::instance().inc_get_read_route_failures();
+        });
 }
 
-P2PBatchGetReadRouteResponse P2PMasterRpcService::BatchGetReadRoute(
+P2PBatchGetReadRouteResponse P2PMasterRpcService::batch_get_read_route(
     const P2PBatchGetReadRouteRequest& req) {
     ScopedVLogTimer timer(1, "BatchGetReadRoute");
     const size_t total_requests = req.keys.size();
-    timer.LogRequest("requests_count=", total_requests);
-    P2PMasterMetricManager::Instance().IncBatchGetReadRouteRequests(
+    timer.log_request("requests_count=", total_requests);
+    P2PMasterMetricManager::instance().inc_batch_get_read_route_requests(
         total_requests);
 
     std::vector<tl::expected<std::vector<P2PRouteDescriptor>, ErrorCode>>
         results;
     results.reserve(total_requests);
     for (const auto& key : req.keys) {
-        results.emplace_back(master_service_.GetReadRoute(key, req.config));
+        results.emplace_back(master_service_.get_read_route(key, req.config));
     }
 
     P2PBatchGetReadRouteResponse response;
@@ -471,119 +479,135 @@ P2PBatchGetReadRouteResponse P2PMasterRpcService::BatchGetReadRoute(
         }
     }
     if (failure_count == total_requests) {
-        P2PMasterMetricManager::Instance().IncBatchGetReadRouteFailures(
+        P2PMasterMetricManager::instance().inc_batch_get_read_route_failures(
             failure_count);
     } else if (failure_count != 0) {
-        P2PMasterMetricManager::Instance().IncBatchGetReadRoutePartialSuccess(
-            failure_count);
+        P2PMasterMetricManager::instance()
+            .inc_batch_get_read_route_partial_success(failure_count);
     }
-    timer.LogResponse("total=", results.size(),
-                      ", success=", results.size() - failure_count,
-                      ", failures=", failure_count);
+    timer.log_response("total=", results.size(),
+                       ", success=", results.size() - failure_count,
+                       ", failures=", failure_count);
     return response;
 }
 
-tl::expected<void, ErrorCode> P2PMasterRpcService::UnmountSegment(
+tl::expected<void, ErrorCode> P2PMasterRpcService::unmount_segment(
     const P2PUnmountSegmentRequest& req) {
     return ExecuteRpc(
         "UnmountSegment",
         [&] {
-            return master_service_.UnmountSegment(req.segment_id,
-                                                  req.client_id);
+            return master_service_.unmount_segment(req.segment_id,
+                                                   req.client_id);
         },
         [&](auto& timer) {
-            timer.LogRequest("segment_id=", req.segment_id,
-                             ", client_id=", req.client_id);
+            timer.log_request("segment_id=", req.segment_id,
+                              ", client_id=", req.client_id);
         },
-        [] { P2PMasterMetricManager::Instance().IncUnmountSegmentRequests(); },
-        [] { P2PMasterMetricManager::Instance().IncUnmountSegmentFailures(); });
+        [] {
+            P2PMasterMetricManager::instance().inc_unmount_segment_requests();
+        },
+        [] {
+            P2PMasterMetricManager::instance().inc_unmount_segment_failures();
+        });
 }
 
-tl::expected<void, ErrorCode> P2PMasterRpcService::MountSegment(
+tl::expected<void, ErrorCode> P2PMasterRpcService::mount_segment(
     const P2PMountSegmentRequest& req) {
     return ExecuteRpc(
         "MountSegment",
         [&] {
-            return master_service_.MountSegment(req.segment, req.client_id);
+            return master_service_.mount_segment(req.segment, req.client_id);
         },
         [&](auto& timer) {
-            timer.LogRequest("segment_name=", req.segment.name,
-                             ", client_id=", req.client_id);
+            timer.log_request("segment_name=", req.segment.name,
+                              ", client_id=", req.client_id);
         },
-        [] { P2PMasterMetricManager::Instance().IncMountSegmentRequests(); },
-        [] { P2PMasterMetricManager::Instance().IncMountSegmentFailures(); });
-}
-
-tl::expected<P2PHeartbeatResponse, ErrorCode> P2PMasterRpcService::Heartbeat(
-    const P2PHeartbeatRequest& req) {
-    ScopedVLogTimer timer(1, "Heartbeat");
-    timer.LogRequest("client_id=", req.client_id);
-    P2PMasterMetricManager::Instance().IncHeartbeatRequests();
-    auto result = master_service_.Heartbeat(req);
-    timer.LogResponseExpected(result);
-    return result;
-}
-
-tl::expected<P2PClientStatus, ErrorCode> P2PMasterRpcService::QueryClientStatus(
-    const UUID& client_id) {
-    ScopedVLogTimer timer(1, "QueryClientStatus");
-    timer.LogRequest("client_id=", client_id);
-    auto result = master_service_.QueryClientStatus(client_id);
-    timer.LogResponseExpected(result);
-    return result;
-}
-
-tl::expected<ViewVersionId, ErrorCode> P2PMasterRpcService::RegisterClient(
-    const P2PRegisterClientRequest& req) {
-    return ExecuteRpc(
-        "RegisterClient", [&] { return master_service_.RegisterClient(req); },
-        [&](auto& timer) {
-            timer.LogRequest("client_id=", req.client_id,
-                             ", segments=", req.segments.size());
-        },
-        [] { P2PMasterMetricManager::Instance().IncRegisterClientRequests(); },
-        [] { P2PMasterMetricManager::Instance().IncRegisterClientFailures(); });
-}
-
-tl::expected<ViewVersionId, ErrorCode> P2PMasterRpcService::UnregisterClient(
-    const UUID& client_id) {
-    return ExecuteRpc(
-        "UnregisterClient",
-        [&] { return master_service_.UnregisterClient(client_id); },
-        [&](auto& timer) { timer.LogRequest("client_id=", client_id); },
+        [] { P2PMasterMetricManager::instance().inc_mount_segment_requests(); },
         [] {
-            P2PMasterMetricManager::Instance().IncUnregisterClientRequests();
-        },
-        [] {
-            P2PMasterMetricManager::Instance().IncUnregisterClientFailures();
+            P2PMasterMetricManager::instance().inc_mount_segment_failures();
         });
 }
 
-tl::expected<std::string, ErrorCode> P2PMasterRpcService::ServiceReady() {
+tl::expected<P2PHeartbeatResponse, ErrorCode> P2PMasterRpcService::heartbeat(
+    const P2PHeartbeatRequest& req) {
+    ScopedVLogTimer timer(1, "Heartbeat");
+    timer.log_request("client_id=", req.client_id);
+    P2PMasterMetricManager::instance().inc_heartbeat_requests();
+    auto result = master_service_.heartbeat(req);
+    timer.log_response_expected(result);
+    return result;
+}
+
+tl::expected<P2PClientStatus, ErrorCode>
+P2PMasterRpcService::query_client_status(const UUID& client_id) {
+    ScopedVLogTimer timer(1, "QueryClientStatus");
+    timer.log_request("client_id=", client_id);
+    auto result = master_service_.query_client_status(client_id);
+    timer.log_response_expected(result);
+    return result;
+}
+
+tl::expected<ViewVersionId, ErrorCode> P2PMasterRpcService::register_client(
+    const P2PRegisterClientRequest& req) {
+    return ExecuteRpc(
+        "RegisterClient", [&] { return master_service_.register_client(req); },
+        [&](auto& timer) {
+            timer.log_request("client_id=", req.client_id,
+                              ", segments=", req.segments.size());
+        },
+        [] {
+            P2PMasterMetricManager::instance().inc_register_client_requests();
+        },
+        [] {
+            P2PMasterMetricManager::instance().inc_register_client_failures();
+        });
+}
+
+tl::expected<ViewVersionId, ErrorCode> P2PMasterRpcService::unregister_client(
+    const UUID& client_id) {
+    return ExecuteRpc(
+        "UnregisterClient",
+        [&] { return master_service_.unregister_client(client_id); },
+        [&](auto& timer) { timer.log_request("client_id=", client_id); },
+        [] {
+            P2PMasterMetricManager::instance().inc_unregister_client_requests();
+        },
+        [] {
+            P2PMasterMetricManager::instance().inc_unregister_client_failures();
+        });
+}
+
+tl::expected<std::string, ErrorCode> P2PMasterRpcService::service_ready() {
     return GetMooncakeStoreVersion();
 }
 
-tl::expected<uint32_t, ErrorCode> P2PMasterRpcService::HeartbeatServiceReady() {
+tl::expected<uint32_t, ErrorCode>
+P2PMasterRpcService::heartbeat_service_ready() {
     return heartbeat_rpc_port_;
 }
 
 tl::expected<std::vector<P2PWriteCandidate>, ErrorCode>
-P2PMasterRpcService::GetWriteRoute(const P2PGetWriteRouteRequest& req) {
+P2PMasterRpcService::get_write_route(const P2PGetWriteRouteRequest& req) {
     return ExecuteRpc(
-        "GetWriteRoute", [&] { return master_service_.GetWriteRoute(req); },
-        [&](auto& timer) { timer.LogRequest("key=", req.key); },
-        [] { P2PMasterMetricManager::Instance().IncGetWriteRouteRequests(); },
-        [] { P2PMasterMetricManager::Instance().IncGetWriteRouteFailures(); });
+        "GetWriteRoute", [&] { return master_service_.get_write_route(req); },
+        [&](auto& timer) { timer.log_request("key=", req.key); },
+        [] {
+            P2PMasterMetricManager::instance().inc_get_write_route_requests();
+        },
+        [] {
+            P2PMasterMetricManager::instance().inc_get_write_route_failures();
+        });
 }
 
-P2PBatchGetWriteRouteResponse P2PMasterRpcService::BatchGetWriteRoute(
+P2PBatchGetWriteRouteResponse P2PMasterRpcService::batch_get_write_route(
     const P2PBatchGetWriteRouteRequest& req) {
     ScopedVLogTimer timer(1, "BatchGetWriteRoute");
     const size_t total = req.keys.size();
-    timer.LogRequest("client_id=", req.client_id, ", key_count=", total);
-    P2PMasterMetricManager::Instance().IncBatchGetWriteRouteRequests(total);
+    timer.log_request("client_id=", req.client_id, ", key_count=", total);
+    P2PMasterMetricManager::instance().inc_batch_get_write_route_requests(
+        total);
 
-    auto response = master_service_.BatchGetWriteRoute(req);
+    auto response = master_service_.batch_get_write_route(req);
 
     size_t failure_count = 0;
     for (size_t i = 0; i < response.error_codes.size(); ++i) {
@@ -594,45 +618,51 @@ P2PBatchGetWriteRouteResponse P2PMasterRpcService::BatchGetWriteRoute(
         }
     }
     if (failure_count == total && total > 0) {
-        P2PMasterMetricManager::Instance().IncBatchGetWriteRouteFailures(
+        P2PMasterMetricManager::instance().inc_batch_get_write_route_failures(
             failure_count);
     } else if (failure_count != 0) {
-        P2PMasterMetricManager::Instance().IncBatchGetWriteRoutePartialSuccess(
-            failure_count);
+        P2PMasterMetricManager::instance()
+            .inc_batch_get_write_route_partial_success(failure_count);
     }
-    timer.LogResponse("total=", total, ", success=", total - failure_count,
-                      ", failures=", failure_count);
+    timer.log_response("total=", total, ", success=", total - failure_count,
+                       ", failures=", failure_count);
     return response;
 }
 
-tl::expected<void, ErrorCode> P2PMasterRpcService::PublishRoute(
+tl::expected<void, ErrorCode> P2PMasterRpcService::publish_route(
     const P2PPublishRouteRequest& req) {
     return ExecuteRpc(
-        "PublishRoute", [&] { return master_service_.PublishRoute(req); },
-        [&](auto& timer) { timer.LogRequest("key=", req.key); },
-        [] { P2PMasterMetricManager::Instance().IncPublishRouteRequests(); },
-        [] { P2PMasterMetricManager::Instance().IncPublishRouteFailures(); });
+        "PublishRoute", [&] { return master_service_.publish_route(req); },
+        [&](auto& timer) { timer.log_request("key=", req.key); },
+        [] { P2PMasterMetricManager::instance().inc_publish_route_requests(); },
+        [] {
+            P2PMasterMetricManager::instance().inc_publish_route_failures();
+        });
 }
 
-tl::expected<void, ErrorCode> P2PMasterRpcService::WithdrawRoute(
+tl::expected<void, ErrorCode> P2PMasterRpcService::withdraw_route(
     const P2PWithdrawRouteRequest& req) {
     return ExecuteRpc(
-        "WithdrawRoute", [&] { return master_service_.WithdrawRoute(req); },
-        [&](auto& timer) { timer.LogRequest("key=", req.key); },
-        [] { P2PMasterMetricManager::Instance().IncWithdrawRouteRequests(); },
-        [] { P2PMasterMetricManager::Instance().IncWithdrawRouteFailures(); });
+        "WithdrawRoute", [&] { return master_service_.withdraw_route(req); },
+        [&](auto& timer) { timer.log_request("key=", req.key); },
+        [] {
+            P2PMasterMetricManager::instance().inc_withdraw_route_requests();
+        },
+        [] {
+            P2PMasterMetricManager::instance().inc_withdraw_route_failures();
+        });
 }
 
 std::vector<tl::expected<void, ErrorCode>>
-P2PMasterRpcService::BatchWithdrawRoute(
+P2PMasterRpcService::batch_withdraw_route(
     const P2PBatchWithdrawRouteRequest& req) {
     ScopedVLogTimer timer(1, "BatchWithdrawRoute");
     const size_t total_requests = req.segment_ids.size();
-    timer.LogRequest("key=", req.key, "segment_count=", total_requests);
-    P2PMasterMetricManager::Instance().IncBatchWithdrawRouteRequests(
+    timer.log_request("key=", req.key, "segment_count=", total_requests);
+    P2PMasterMetricManager::instance().inc_batch_withdraw_route_requests(
         total_requests);
 
-    auto results = master_service_.BatchWithdrawRoute(req);
+    auto results = master_service_.batch_withdraw_route(req);
 
     size_t failure_count = 0;
     for (size_t i = 0; i < results.size(); ++i) {
@@ -646,27 +676,27 @@ P2PMasterRpcService::BatchWithdrawRoute(
     }
 
     if (failure_count == total_requests && total_requests > 0) {
-        P2PMasterMetricManager::Instance().IncBatchWithdrawRouteFailures(
+        P2PMasterMetricManager::instance().inc_batch_withdraw_route_failures(
             failure_count);
     } else if (failure_count != 0) {
-        P2PMasterMetricManager::Instance().IncBatchWithdrawRoutePartialSuccess(
-            failure_count);
+        P2PMasterMetricManager::instance()
+            .inc_batch_withdraw_route_partial_success(failure_count);
     }
 
-    timer.LogResponse("total=", results.size(),
-                      ", success=", results.size() - failure_count,
-                      ", failures=", failure_count);
+    timer.log_response("total=", results.size(),
+                       ", success=", results.size() - failure_count,
+                       ", failures=", failure_count);
     return results;
 }
 
-P2PBatchSyncRoutesResponse P2PMasterRpcService::BatchSyncRoutes(
+P2PBatchSyncRoutesResponse P2PMasterRpcService::batch_sync_routes(
     const P2PBatchSyncRoutesRequest& req) {
     ScopedVLogTimer timer(1, "BatchSyncRoutes");
-    timer.LogRequest("client_id=", req.client_id,
-                     ", adds=", req.publish_operations.size(),
-                     ", removes=", req.withdraw_operations.size());
+    timer.log_request("client_id=", req.client_id,
+                      ", adds=", req.publish_operations.size(),
+                      ", removes=", req.withdraw_operations.size());
 
-    auto response = master_service_.BatchSyncRoutes(req);
+    auto response = master_service_.batch_sync_routes(req);
 
     size_t add_failures = 0;
     for (auto ec : response.publish_results) {
@@ -677,15 +707,15 @@ P2PBatchSyncRoutesResponse P2PMasterRpcService::BatchSyncRoutes(
         if (ec != ErrorCode::OK) remove_failures++;
     }
 
-    P2PMasterMetricManager::Instance().IncPublishRouteRequests(
+    P2PMasterMetricManager::instance().inc_publish_route_requests(
         req.publish_operations.size());
-    P2PMasterMetricManager::Instance().IncPublishRouteFailures(add_failures);
-    P2PMasterMetricManager::Instance().IncWithdrawRouteRequests(
+    P2PMasterMetricManager::instance().inc_publish_route_failures(add_failures);
+    P2PMasterMetricManager::instance().inc_withdraw_route_requests(
         req.withdraw_operations.size());
-    P2PMasterMetricManager::Instance().IncWithdrawRouteFailures(
+    P2PMasterMetricManager::instance().inc_withdraw_route_failures(
         remove_failures);
-    timer.LogResponse("add_failures=", add_failures,
-                      ", remove_failures=", remove_failures);
+    timer.log_response("add_failures=", add_failures,
+                       ", remove_failures=", remove_failures);
     return response;
 }
 
@@ -693,61 +723,61 @@ void RegisterP2PRpcService(
     coro_rpc::coro_rpc_server& server,
     mooncake::P2PMasterRpcService& wrapped_master_service,
     bool include_heartbeat) {
-    server.register_handler<&P2PMasterRpcService::ExistKey>(
+    server.register_handler<&P2PMasterRpcService::exist_key>(
         &wrapped_master_service);
-    server.register_handler<&P2PMasterRpcService::BatchExistKey>(
+    server.register_handler<&P2PMasterRpcService::batch_exist_key>(
         &wrapped_master_service);
-    server.register_handler<&P2PMasterRpcService::BatchQueryIp>(
+    server.register_handler<&P2PMasterRpcService::batch_query_ip>(
         &wrapped_master_service);
-    server.register_handler<&P2PMasterRpcService::GetKeyClients>(
+    server.register_handler<&P2PMasterRpcService::get_key_clients>(
         &wrapped_master_service);
-    server.register_handler<&P2PMasterRpcService::ListClients>(
+    server.register_handler<&P2PMasterRpcService::list_clients>(
         &wrapped_master_service);
-    server.register_handler<&P2PMasterRpcService::GetReadRouteByRegex>(
+    server.register_handler<&P2PMasterRpcService::get_read_route_by_regex>(
         &wrapped_master_service);
-    server.register_handler<&P2PMasterRpcService::GetReadRoute>(
+    server.register_handler<&P2PMasterRpcService::get_read_route>(
         &wrapped_master_service);
-    server.register_handler<&P2PMasterRpcService::BatchGetReadRoute>(
+    server.register_handler<&P2PMasterRpcService::batch_get_read_route>(
         &wrapped_master_service);
-    server.register_handler<&P2PMasterRpcService::UnmountSegment>(
+    server.register_handler<&P2PMasterRpcService::unmount_segment>(
         &wrapped_master_service);
-    server.register_handler<&P2PMasterRpcService::MountSegment>(
+    server.register_handler<&P2PMasterRpcService::mount_segment>(
         &wrapped_master_service);
     if (include_heartbeat) {
-        server.register_handler<&P2PMasterRpcService::Heartbeat>(
+        server.register_handler<&P2PMasterRpcService::heartbeat>(
             &wrapped_master_service);
     }
-    server.register_handler<&P2PMasterRpcService::QueryClientStatus>(
+    server.register_handler<&P2PMasterRpcService::query_client_status>(
         &wrapped_master_service);
-    server.register_handler<&P2PMasterRpcService::RegisterClient>(
+    server.register_handler<&P2PMasterRpcService::register_client>(
         &wrapped_master_service);
-    server.register_handler<&P2PMasterRpcService::UnregisterClient>(
+    server.register_handler<&P2PMasterRpcService::unregister_client>(
         &wrapped_master_service);
-    server.register_handler<&P2PMasterRpcService::ServiceReady>(
+    server.register_handler<&P2PMasterRpcService::service_ready>(
         &wrapped_master_service);
-    server.register_handler<&P2PMasterRpcService::HeartbeatServiceReady>(
+    server.register_handler<&P2PMasterRpcService::heartbeat_service_ready>(
         &wrapped_master_service);
 
-    server.register_handler<&P2PMasterRpcService::GetWriteRoute>(
+    server.register_handler<&P2PMasterRpcService::get_write_route>(
         &wrapped_master_service);
-    server.register_handler<&P2PMasterRpcService::BatchGetWriteRoute>(
+    server.register_handler<&P2PMasterRpcService::batch_get_write_route>(
         &wrapped_master_service);
-    server.register_handler<&P2PMasterRpcService::PublishRoute>(
+    server.register_handler<&P2PMasterRpcService::publish_route>(
         &wrapped_master_service);
-    server.register_handler<&P2PMasterRpcService::WithdrawRoute>(
+    server.register_handler<&P2PMasterRpcService::withdraw_route>(
         &wrapped_master_service);
-    server.register_handler<&P2PMasterRpcService::BatchWithdrawRoute>(
+    server.register_handler<&P2PMasterRpcService::batch_withdraw_route>(
         &wrapped_master_service);
-    server.register_handler<&P2PMasterRpcService::BatchSyncRoutes>(
+    server.register_handler<&P2PMasterRpcService::batch_sync_routes>(
         &wrapped_master_service);
 }
 
 void RegisterP2PHeartbeatRpcService(
     coro_rpc::coro_rpc_server& server,
     mooncake::P2PMasterRpcService& wrapped_master_service) {
-    server.register_handler<&P2PMasterRpcService::Heartbeat>(
+    server.register_handler<&P2PMasterRpcService::heartbeat>(
         &wrapped_master_service);
-    server.register_handler<&P2PMasterRpcService::ServiceReady>(
+    server.register_handler<&P2PMasterRpcService::service_ready>(
         &wrapped_master_service);
 }
 

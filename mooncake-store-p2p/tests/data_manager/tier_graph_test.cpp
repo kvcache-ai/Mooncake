@@ -199,14 +199,14 @@ class TierGraphTest : public ::testing::Test {
     }
 
     std::shared_ptr<const TierGraph> chain_(std::vector<TierNode> nodes) {
-        auto graph = TierGraph::FromPriorityChain(std::move(nodes));
+        auto graph = TierGraph::from_priority_chain(std::move(nodes));
         CHECK(graph.has_value()) << "test setup: FromPriorityChain failed";
         return std::make_shared<const TierGraph>(std::move(graph.value()));
     }
 
     std::shared_ptr<const TierGraph> explicit_(std::vector<TierNode> nodes,
                                                std::vector<TierEdge> edges) {
-        auto graph = TierGraph::Build(std::move(nodes), std::move(edges));
+        auto graph = TierGraph::build(std::move(nodes), std::move(edges));
         CHECK(graph.has_value()) << "test setup: Build failed";
         return std::make_shared<const TierGraph>(std::move(graph.value()));
     }
@@ -251,17 +251,17 @@ TEST_F(TierGraphTest, OffloadWalksTheChainOneHopAtATime) {
     auto graph = three_level_chain_();
     auto policy = make_policy_(graph);
 
-    ASSERT_TRUE(graph->LowestPriority().has_value());
-    ASSERT_TRUE(graph->HighestPriority().has_value());
-    EXPECT_EQ(*graph->LowestPriority(), graph->Node(SSD)->priority);
-    EXPECT_EQ(*graph->HighestPriority(), graph->Node(DRAM)->priority);
-    EXPECT_TRUE(graph->IsLowestPriorityTier(SSD));
-    EXPECT_FALSE(graph->IsLowestPriorityTier(DRAM));
+    ASSERT_TRUE(graph->lowest_priority().has_value());
+    ASSERT_TRUE(graph->highest_priority().has_value());
+    EXPECT_EQ(*graph->lowest_priority(), graph->node(SSD)->priority);
+    EXPECT_EQ(*graph->highest_priority(), graph->node(DRAM)->priority);
+    EXPECT_TRUE(graph->is_lowest_priority_tier(SSD));
+    EXPECT_FALSE(graph->is_lowest_priority_tier(DRAM));
 
     // If this jumped straight to the SSD, the CXL tier a deployment paid for
     // would never hold anything and every DRAM eviction would pay disk cost.
-    EXPECT_EQ(IdsOf(graph->SlowerNeighbours(DRAM)), (std::vector<UUID>{CXL}));
-    auto first_hop = policy->Select(context_(DRAM, MovementDirection::OFFLOAD));
+    EXPECT_EQ(IdsOf(graph->slower_neighbours(DRAM)), (std::vector<UUID>{CXL}));
+    auto first_hop = policy->select(context_(DRAM, MovementDirection::OFFLOAD));
     ASSERT_TRUE(first_hop.has_value());
     EXPECT_EQ(first_hop->destination_tiler, CXL);
     // An offload exists to free the source; keeping the DRAM copy would leave
@@ -276,7 +276,7 @@ TEST_F(TierGraphTest, OffloadWalksTheChainOneHopAtATime) {
     EXPECT_EQ(first_hop->route.source_domain, CopyDomain::HOST_MEMORY);
     EXPECT_EQ(first_hop->route.destination_domain, CopyDomain::HOST_MEMORY);
 
-    auto second_hop = policy->Select(context_(CXL, MovementDirection::OFFLOAD));
+    auto second_hop = policy->select(context_(CXL, MovementDirection::OFFLOAD));
     ASSERT_TRUE(second_hop.has_value());
     EXPECT_EQ(second_hop->destination_tiler, SSD);
     EXPECT_EQ(second_hop->route.destination_domain, CopyDomain::FILE_OR_BLOCK);
@@ -284,15 +284,15 @@ TEST_F(TierGraphTest, OffloadWalksTheChainOneHopAtATime) {
     // The bottom of the chain has nowhere to go, which is a normal steady
     // state and not an error the caller has to handle.
     EXPECT_FALSE(
-        policy->Select(context_(SSD, MovementDirection::OFFLOAD)).has_value());
+        policy->select(context_(SSD, MovementDirection::OFFLOAD)).has_value());
 }
 
 TEST_F(TierGraphTest, OnboardWalksTheChainOneHopAtATime) {
     auto graph = three_level_chain_();
     auto policy = make_policy_(graph);
 
-    EXPECT_EQ(IdsOf(graph->FasterNeighbours(SSD)), (std::vector<UUID>{CXL}));
-    auto decision = policy->Select(context_(SSD, MovementDirection::ONBOARD));
+    EXPECT_EQ(IdsOf(graph->faster_neighbours(SSD)), (std::vector<UUID>{CXL}));
+    auto decision = policy->select(context_(SSD, MovementDirection::ONBOARD));
     ASSERT_TRUE(decision.has_value());
     // Promoting straight to DRAM would evict from the tier under the most
     // pressure to serve a key that CXL can already serve fast.
@@ -301,7 +301,7 @@ TEST_F(TierGraphTest, OnboardWalksTheChainOneHopAtATime) {
     EXPECT_EQ(decision->route.destination_domain, CopyDomain::HOST_MEMORY);
 
     EXPECT_FALSE(
-        policy->Select(context_(DRAM, MovementDirection::ONBOARD)).has_value());
+        policy->select(context_(DRAM, MovementDirection::ONBOARD)).has_value());
 }
 
 TEST_F(TierGraphTest, OnboardIntoATierTheRequestPathCannotReadIsNotADecision) {
@@ -312,23 +312,23 @@ TEST_F(TierGraphTest, OnboardIntoATierTheRequestPathCannotReadIsNotADecision) {
     auto policy = make_policy_(graph);
 
     // The topology query is unchanged: the cache really is one hop faster.
-    EXPECT_EQ(IdsOf(graph->FasterNeighbours(SSD)), (std::vector<UUID>{NVME}));
+    EXPECT_EQ(IdsOf(graph->faster_neighbours(SSD)), (std::vector<UUID>{NVME}));
 
     // Promoting into it spends the copy and leaves the block exactly as
     // unreachable as it was -- and then reports the destination as already
     // holding the key, which suppresses the onboard that would have helped.
     EXPECT_FALSE(
-        policy->Select(context_(SSD, MovementDirection::ONBOARD)).has_value());
+        policy->select(context_(SSD, MovementDirection::ONBOARD)).has_value());
 
     // Offload is untouched: migration is the one source allowed to target a
     // tier the request path cannot read.
-    auto offload = policy->Select(context_(DRAM, MovementDirection::OFFLOAD));
+    auto offload = policy->select(context_(DRAM, MovementDirection::OFFLOAD));
     ASSERT_TRUE(offload.has_value());
     EXPECT_EQ(offload->destination_tiler, NVME);
 
     // And onboarding out of the unservable tier still works, because the tier
     // above it can serve what arrives.
-    auto onboard = policy->Select(context_(NVME, MovementDirection::ONBOARD));
+    auto onboard = policy->select(context_(NVME, MovementDirection::ONBOARD));
     ASSERT_TRUE(onboard.has_value());
     EXPECT_EQ(onboard->destination_tiler, DRAM);
 }
@@ -341,10 +341,10 @@ TEST_F(TierGraphTest, OnboardSkipsACheaperEdgeIntoAnUnservableTier) {
         {MakeEdge(SSD, NVME, /*cost=*/1.0), MakeEdge(SSD, DRAM, /*cost=*/5.0)});
     auto policy = make_policy_(graph);
 
-    EXPECT_EQ(IdsOf(graph->FasterNeighbours(SSD)),
+    EXPECT_EQ(IdsOf(graph->faster_neighbours(SSD)),
               (std::vector<UUID>{NVME, DRAM}));
 
-    auto decision = policy->Select(context_(SSD, MovementDirection::ONBOARD));
+    auto decision = policy->select(context_(SSD, MovementDirection::ONBOARD));
     ASSERT_TRUE(decision.has_value());
     // Cheapest-first is a tie-break between targets that would serve the
     // request, not a reason to spend the copy on one that serves nothing.
@@ -359,15 +359,15 @@ TEST_F(TierGraphTest, EqualPriorityTiersAreNeverConnectedToEachOther) {
     // Peers, not a hierarchy. An edge here would let a full DRAM tier push
     // its blocks onto an equally full DRAM tier, which frees nothing and
     // arrives back as another offload one event later.
-    EXPECT_EQ(graph->Edge(DRAM, DRAM_B), nullptr);
-    EXPECT_EQ(graph->Edge(DRAM_B, DRAM), nullptr);
-    EXPECT_EQ(IdsOf(graph->SlowerNeighbours(DRAM)), (std::vector<UUID>{SSD}));
-    EXPECT_EQ(IdsOf(graph->FasterNeighbours(DRAM)), (std::vector<UUID>{}));
+    EXPECT_EQ(graph->edge(DRAM, DRAM_B), nullptr);
+    EXPECT_EQ(graph->edge(DRAM_B, DRAM), nullptr);
+    EXPECT_EQ(IdsOf(graph->slower_neighbours(DRAM)), (std::vector<UUID>{SSD}));
+    EXPECT_EQ(IdsOf(graph->faster_neighbours(DRAM)), (std::vector<UUID>{}));
     // Two levels, two nodes on the fast one: one down-edge and one up-edge
     // per (fast, slow) pair and nothing else.
-    EXPECT_EQ(graph->EdgeCount(), 4u);
+    EXPECT_EQ(graph->edge_count(), 4u);
 
-    auto decision = policy->Select(context_(DRAM, MovementDirection::OFFLOAD));
+    auto decision = policy->select(context_(DRAM, MovementDirection::OFFLOAD));
     ASSERT_TRUE(decision.has_value());
     EXPECT_EQ(decision->destination_tiler, SSD);
 }
@@ -381,36 +381,36 @@ TEST_F(TierGraphTest, AnUnreachableTargetIsNotADecision) {
 
     // The SSD is slower and empty, so a priority-derived rule would offload
     // into it. There is no DRAM -> SSD edge, so this must not.
-    EXPECT_EQ(graph->Edge(DRAM, SSD), nullptr);
-    EXPECT_NE(graph->Edge(SSD, DRAM), nullptr);
-    EXPECT_TRUE(graph->SlowerNeighbours(DRAM).empty());
+    EXPECT_EQ(graph->edge(DRAM, SSD), nullptr);
+    EXPECT_NE(graph->edge(SSD, DRAM), nullptr);
+    EXPECT_TRUE(graph->slower_neighbours(DRAM).empty());
     EXPECT_FALSE(
-        policy->Select(context_(DRAM, MovementDirection::OFFLOAD)).has_value());
+        policy->select(context_(DRAM, MovementDirection::OFFLOAD)).has_value());
 
     // The declared direction still works.
-    auto onboard = policy->Select(context_(SSD, MovementDirection::ONBOARD));
+    auto onboard = policy->select(context_(SSD, MovementDirection::ONBOARD));
     ASSERT_TRUE(onboard.has_value());
     EXPECT_EQ(onboard->destination_tiler, DRAM);
 
     // A tier that is not in the graph at all is a miss, not a crash: a stale
     // event can name a tiler that was never configured.
-    EXPECT_FALSE(policy->Select(context_(UNKNOWN, MovementDirection::OFFLOAD))
+    EXPECT_FALSE(policy->select(context_(UNKNOWN, MovementDirection::OFFLOAD))
                      .has_value());
-    EXPECT_EQ(graph->Node(UNKNOWN), nullptr);
-    EXPECT_TRUE(graph->SlowerNeighbours(UNKNOWN).empty());
-    EXPECT_TRUE(graph->FasterNeighbours(UNKNOWN).empty());
-    EXPECT_TRUE(graph->OutgoingFrom(UNKNOWN).empty());
+    EXPECT_EQ(graph->node(UNKNOWN), nullptr);
+    EXPECT_TRUE(graph->slower_neighbours(UNKNOWN).empty());
+    EXPECT_TRUE(graph->faster_neighbours(UNKNOWN).empty());
+    EXPECT_TRUE(graph->outgoing_from(UNKNOWN).empty());
 }
 
 TEST_F(TierGraphTest, BuildRejectsAnEdgeThatNamesAnUnknownTier) {
     // Accepting it and dropping the edge would ship a deployment that starts
     // clean, reports a healthy topology and silently never offloads.
-    auto graph = TierGraph::Build({DramNode(), SsdNode()},
+    auto graph = TierGraph::build({DramNode(), SsdNode()},
                                   {MakeEdge(DRAM, CXL, /*cost=*/1.0)});
     ASSERT_FALSE(graph.has_value());
     EXPECT_EQ(graph.error(), ErrorCode::INVALID_PARAMS);
 
-    auto reversed = TierGraph::Build({DramNode(), SsdNode()},
+    auto reversed = TierGraph::build({DramNode(), SsdNode()},
                                      {MakeEdge(CXL, DRAM, /*cost=*/1.0)});
     ASSERT_FALSE(reversed.has_value());
     EXPECT_EQ(reversed.error(), ErrorCode::INVALID_PARAMS);
@@ -419,17 +419,17 @@ TEST_F(TierGraphTest, BuildRejectsAnEdgeThatNamesAnUnknownTier) {
 TEST_F(TierGraphTest, BuildRejectsASelfEdge) {
     // Taken literally a self-migration copies a block onto its own tier and
     // then deletes the source, which is the one route that loses data.
-    auto graph = TierGraph::Build({DramNode(), SsdNode()},
+    auto graph = TierGraph::build({DramNode(), SsdNode()},
                                   {MakeEdge(DRAM, DRAM, /*cost=*/1.0)});
     ASSERT_FALSE(graph.has_value());
     EXPECT_EQ(graph.error(), ErrorCode::INVALID_PARAMS);
 }
 
 TEST_F(TierGraphTest, BuildRejectsADuplicateEdgeAndADuplicateNode) {
-    // Two edges for one pair: Edge() can return only one of them, so the
+    // Two edges for one pair: edge() can return only one of them, so the
     // other's cost would be used to choose the target and then ignored when
     // the route -- and therefore the queue -- was built from it.
-    auto duplicate_edge = TierGraph::Build(
+    auto duplicate_edge = TierGraph::build(
         {DramNode(), SsdNode()},
         {MakeEdge(DRAM, SSD, /*cost=*/1.0), MakeEdge(DRAM, SSD, /*cost=*/2.0)});
     ASSERT_FALSE(duplicate_edge.has_value());
@@ -438,31 +438,31 @@ TEST_F(TierGraphTest, BuildRejectsADuplicateEdgeAndADuplicateNode) {
     // Two tiers under one id: one of them could never be looked up, routed to
     // or diagnosed.
     auto duplicate_node =
-        TierGraph::Build({DramNode(), DramNode(), SsdNode()}, {});
+        TierGraph::build({DramNode(), DramNode(), SsdNode()}, {});
     ASSERT_FALSE(duplicate_node.has_value());
     EXPECT_EQ(duplicate_node.error(), ErrorCode::INVALID_PARAMS);
 
     // The opposite direction is a different edge and must stay legal.
-    auto both_ways = TierGraph::Build(
+    auto both_ways = TierGraph::build(
         {DramNode(), SsdNode()},
         {MakeEdge(DRAM, SSD, /*cost=*/1.0), MakeEdge(SSD, DRAM, /*cost=*/4.0)});
     ASSERT_TRUE(both_ways.has_value());
-    EXPECT_EQ(both_ways->EdgeCount(), 2u);
+    EXPECT_EQ(both_ways->edge_count(), 2u);
     // Each direction answers with its own edge: one shared entry would price
     // the climb back up at the cost of the trip down.
-    ASSERT_NE(both_ways->Edge(DRAM, SSD), nullptr);
-    ASSERT_NE(both_ways->Edge(SSD, DRAM), nullptr);
-    EXPECT_EQ(both_ways->Edge(DRAM, SSD)->cost, 1.0);
-    EXPECT_EQ(both_ways->Edge(SSD, DRAM)->cost, 4.0);
+    ASSERT_NE(both_ways->edge(DRAM, SSD), nullptr);
+    ASSERT_NE(both_ways->edge(SSD, DRAM), nullptr);
+    EXPECT_EQ(both_ways->edge(DRAM, SSD)->cost, 1.0);
+    EXPECT_EQ(both_ways->edge(SSD, DRAM)->cost, 4.0);
 }
 
 TEST_F(TierGraphTest, BuildRejectsAnEdgeBetweenTwoTiersOfEqualPriority) {
-    // Storing it would put a configured rebalance path in EdgeCount() and in
-    // OutgoingFrom() that neither SlowerNeighbours nor FasterNeighbours can
+    // Storing it would put a configured rebalance path in edge_count() and in
+    // outgoing_from() that neither SlowerNeighbours nor FasterNeighbours can
     // ever return, so no direction a policy can ask for would select it: a
     // deployment that declares one gets a graph that starts, looks healthy
     // and quietly never moves anything along that edge.
-    auto peers = TierGraph::Build({DramNode(DRAM), DramNode(DRAM_B), SsdNode()},
+    auto peers = TierGraph::build({DramNode(DRAM), DramNode(DRAM_B), SsdNode()},
                                   {MakeEdge(DRAM, DRAM_B, /*cost=*/1.0)});
     ASSERT_FALSE(peers.has_value());
     EXPECT_EQ(peers.error(), ErrorCode::INVALID_PARAMS);
@@ -470,67 +470,67 @@ TEST_F(TierGraphTest, BuildRejectsAnEdgeBetweenTwoTiersOfEqualPriority) {
     // What is refused is the equal priority, not the shared device class:
     // two SSDs fed from one DRAM tier is the several-devices-of-one-type
     // deployment the explicit graph exists to express.
-    auto same_class = TierGraph::Build({DramNode(), SsdNode(), SsdNode(SSD_B)},
+    auto same_class = TierGraph::build({DramNode(), SsdNode(), SsdNode(SSD_B)},
                                        {MakeEdge(DRAM, SSD, /*cost=*/1.0),
                                         MakeEdge(DRAM, SSD_B, /*cost=*/1.0)});
     ASSERT_TRUE(same_class.has_value());
-    EXPECT_EQ(same_class->EdgeCount(), 2u);
+    EXPECT_EQ(same_class->edge_count(), 2u);
 
     // The peers themselves are still a legal deployment; it is only the edge
     // between them that nothing could have used.
-    auto unlinked = TierGraph::Build({DramNode(DRAM), DramNode(DRAM_B)}, {});
+    auto unlinked = TierGraph::build({DramNode(DRAM), DramNode(DRAM_B)}, {});
     ASSERT_TRUE(unlinked.has_value());
-    EXPECT_EQ(unlinked->EdgeCount(), 0u);
+    EXPECT_EQ(unlinked->edge_count(), 0u);
 }
 
 TEST_F(TierGraphTest, AGraphWithNoTiersIsLegalAndDecidesNothing) {
     // Legal, because "how many tiers must exist" belongs to whoever reads the
     // configuration, not to the topology. The policy must still answer rather
     // than dereference its way through an empty graph.
-    auto empty = TierGraph::Build({}, {});
+    auto empty = TierGraph::build({}, {});
     ASSERT_TRUE(empty.has_value());
-    EXPECT_TRUE(empty->Empty());
-    EXPECT_EQ(empty->EdgeCount(), 0u);
-    EXPECT_EQ(empty->Node(DRAM), nullptr);
-    EXPECT_TRUE(empty->OutgoingFrom(DRAM).empty());
+    EXPECT_TRUE(empty->empty());
+    EXPECT_EQ(empty->edge_count(), 0u);
+    EXPECT_EQ(empty->node(DRAM), nullptr);
+    EXPECT_TRUE(empty->outgoing_from(DRAM).empty());
 
     auto graph = std::make_shared<const TierGraph>(std::move(empty.value()));
     auto policy = make_policy_(graph);
     EXPECT_FALSE(
-        policy->Select(context_(DRAM, MovementDirection::OFFLOAD)).has_value());
+        policy->select(context_(DRAM, MovementDirection::OFFLOAD)).has_value());
     EXPECT_FALSE(
-        policy->Select(context_(DRAM, MovementDirection::ONBOARD)).has_value());
+        policy->select(context_(DRAM, MovementDirection::ONBOARD)).has_value());
 }
 
 TEST_F(TierGraphTest, ASingleTierWithNoEdgesIsALegalGraph) {
     // The most common small deployment. Rejecting it would make every caller
     // special-case "one tier" before it could build a graph at all.
-    auto built = TierGraph::Build({DramNode()}, {});
+    auto built = TierGraph::build({DramNode()}, {});
     ASSERT_TRUE(built.has_value());
-    EXPECT_FALSE(built->Empty());
-    EXPECT_EQ(built->Nodes().size(), 1u);
-    EXPECT_EQ(built->EdgeCount(), 0u);
-    ASSERT_NE(built->Node(DRAM), nullptr);
-    EXPECT_EQ(built->Node(DRAM)->priority, DRAM_PRIORITY);
+    EXPECT_FALSE(built->empty());
+    EXPECT_EQ(built->nodes().size(), 1u);
+    EXPECT_EQ(built->edge_count(), 0u);
+    ASSERT_NE(built->node(DRAM), nullptr);
+    EXPECT_EQ(built->node(DRAM)->priority, DRAM_PRIORITY);
     // The graph hands back the tier as configured: capacity feeds the
     // caller's usage ratio, addressable decides whether an onboard may aim
     // here, and the domain decides which copier can serve the pair.
-    EXPECT_EQ(built->Node(DRAM)->capacity, size_t{1} << 20);
-    EXPECT_TRUE(built->Node(DRAM)->addressable);
-    EXPECT_EQ(built->Node(DRAM)->domain, CopyDomain::HOST_MEMORY);
-    EXPECT_TRUE(built->OutgoingFrom(DRAM).empty());
+    EXPECT_EQ(built->node(DRAM)->capacity, size_t{1} << 20);
+    EXPECT_TRUE(built->node(DRAM)->addressable);
+    EXPECT_EQ(built->node(DRAM)->domain, CopyDomain::HOST_MEMORY);
+    EXPECT_TRUE(built->outgoing_from(DRAM).empty());
 
-    auto chained = TierGraph::FromPriorityChain({DramNode()});
+    auto chained = TierGraph::from_priority_chain({DramNode()});
     ASSERT_TRUE(chained.has_value());
-    EXPECT_EQ(chained->EdgeCount(), 0u);
+    EXPECT_EQ(chained->edge_count(), 0u);
 
     auto graph = std::make_shared<const TierGraph>(std::move(chained.value()));
     auto policy = make_policy_(graph);
     // Nothing to decide, in either direction, and neither is a failure.
     EXPECT_FALSE(
-        policy->Select(context_(DRAM, MovementDirection::OFFLOAD)).has_value());
+        policy->select(context_(DRAM, MovementDirection::OFFLOAD)).has_value());
     EXPECT_FALSE(
-        policy->Select(context_(DRAM, MovementDirection::ONBOARD)).has_value());
+        policy->select(context_(DRAM, MovementDirection::ONBOARD)).has_value());
 }
 
 TEST_F(TierGraphTest, OutgoingEdgesAreCheapestFirst) {
@@ -546,13 +546,13 @@ TEST_F(TierGraphTest, OutgoingEdgesAreCheapestFirst) {
     // something else; with three edges an unstable sort would keep this order
     // too, so the tie-break itself is pinned by
     // EqualCostEdgesKeepTheirConfiguredOrder below.
-    EXPECT_EQ(DestinationsOf(graph->OutgoingFrom(DRAM)),
+    EXPECT_EQ(DestinationsOf(graph->outgoing_from(DRAM)),
               (std::vector<UUID>{CXL, SSD, SSD_B}));
-    EXPECT_EQ(IdsOf(graph->SlowerNeighbours(DRAM)),
+    EXPECT_EQ(IdsOf(graph->slower_neighbours(DRAM)),
               (std::vector<UUID>{CXL, SSD, SSD_B}));
 
     auto policy = make_policy_(graph);
-    auto decision = policy->Select(context_(DRAM, MovementDirection::OFFLOAD));
+    auto decision = policy->select(context_(DRAM, MovementDirection::OFFLOAD));
     ASSERT_TRUE(decision.has_value());
     EXPECT_EQ(decision->destination_tiler, CXL);
 }
@@ -579,11 +579,11 @@ TEST_F(TierGraphTest, EqualCostEdgesKeepTheirConfiguredOrder) {
     // The order a deployment listed is the order it gets: identical devices
     // are filled in a predictable sequence, and the same configuration picks
     // the same target on every run and on every node.
-    EXPECT_EQ(DestinationsOf(graph->OutgoingFrom(DRAM)), declared);
-    EXPECT_EQ(IdsOf(graph->SlowerNeighbours(DRAM)), declared);
+    EXPECT_EQ(DestinationsOf(graph->outgoing_from(DRAM)), declared);
+    EXPECT_EQ(IdsOf(graph->slower_neighbours(DRAM)), declared);
 
     auto policy = make_policy_(graph);
-    auto decision = policy->Select(context_(DRAM, MovementDirection::OFFLOAD));
+    auto decision = policy->select(context_(DRAM, MovementDirection::OFFLOAD));
     ASSERT_TRUE(decision.has_value());
     EXPECT_EQ(decision->destination_tiler, declared.front())
         << "offload landed on " << Describe(decision->destination_tiler);
@@ -609,11 +609,11 @@ TEST_F(TierGraphTest, PriorityChainKeepsTheConfiguredOrderWithinALevel) {
     // The chain links level to level, so every fast tier is one hop up from
     // the SSD; which of them the SSD onboards to is decided by the level's
     // own order, and that order is the configured one.
-    EXPECT_EQ(IdsOf(graph->FasterNeighbours(SSD)), declared);
-    EXPECT_EQ(graph->EdgeCount(), 2 * FAST_TIERS);
+    EXPECT_EQ(IdsOf(graph->faster_neighbours(SSD)), declared);
+    EXPECT_EQ(graph->edge_count(), 2 * FAST_TIERS);
 
     auto policy = make_policy_(graph);
-    auto decision = policy->Select(context_(SSD, MovementDirection::ONBOARD));
+    auto decision = policy->select(context_(SSD, MovementDirection::ONBOARD));
     ASSERT_TRUE(decision.has_value());
     EXPECT_EQ(decision->destination_tiler, declared.front())
         << "onboard landed on " << Describe(decision->destination_tiler);
@@ -631,7 +631,7 @@ TEST_F(TierGraphTest, TheDecisionCarriesTheChosenEdgesCopyRequirements) {
                                      /*requires_staging=*/true)});
     auto policy = make_policy_(graph);
 
-    auto direct = policy->Select(context_(DRAM, MovementDirection::OFFLOAD));
+    auto direct = policy->select(context_(DRAM, MovementDirection::OFFLOAD));
     ASSERT_TRUE(direct.has_value());
     ASSERT_EQ(direct->destination_tiler, CXL);
     EXPECT_FALSE(direct->requires_staging);
@@ -640,7 +640,7 @@ TEST_F(TierGraphTest, TheDecisionCarriesTheChosenEdgesCopyRequirements) {
     // Push the cheap edge out of reach. The facts must follow the edge the
     // policy actually took, not the first one leaving the source.
     usage_[CXL] = 0.99;
-    auto staged = policy->Select(context_(DRAM, MovementDirection::OFFLOAD));
+    auto staged = policy->select(context_(DRAM, MovementDirection::OFFLOAD));
     ASSERT_TRUE(staged.has_value());
     ASSERT_EQ(staged->destination_tiler, SSD);
     // A deployment that declares a staging-only link and gets a direct copy
@@ -667,9 +667,9 @@ TEST_F(TierGraphTest, SelectIsSafeFromEveryConsumerThreadAtOnce) {
         threads.emplace_back([&] {
             for (int round = 0; round < ROUNDS; ++round) {
                 auto offload =
-                    policy->Select(context_(DRAM, MovementDirection::OFFLOAD));
+                    policy->select(context_(DRAM, MovementDirection::OFFLOAD));
                 auto onboard =
-                    policy->Select(context_(SSD, MovementDirection::ONBOARD));
+                    policy->select(context_(SSD, MovementDirection::ONBOARD));
                 if (!offload.has_value() || offload->destination_tiler != CXL ||
                     !onboard.has_value() || onboard->destination_tiler != CXL) {
                     wrong.fetch_add(1, std::memory_order_relaxed);
@@ -690,14 +690,14 @@ TEST_F(TierGraphTest, AFullDestinationIsSkippedForTheNextCandidate) {
 
     // Below the limit: the cheapest edge still wins.
     usage_[CXL] = 0.90;
-    auto below = policy->Select(context_(DRAM, MovementDirection::OFFLOAD));
+    auto below = policy->select(context_(DRAM, MovementDirection::OFFLOAD));
     ASSERT_TRUE(below.has_value());
     EXPECT_EQ(below->destination_tiler, CXL);
 
     // At the limit exactly. A tier at its cap is already reclaiming, so
     // sending it more just converts one tier's pressure into two.
     usage_[CXL] = 0.95;
-    auto at_limit = policy->Select(context_(DRAM, MovementDirection::OFFLOAD));
+    auto at_limit = policy->select(context_(DRAM, MovementDirection::OFFLOAD));
     ASSERT_TRUE(at_limit.has_value());
     EXPECT_EQ(at_limit->destination_tiler, SSD);
 
@@ -705,14 +705,14 @@ TEST_F(TierGraphTest, AFullDestinationIsSkippedForTheNextCandidate) {
     // giving up at the first full tier.
     usage_[CXL] = 0.99;
     usage_[SSD] = 0.97;
-    auto skipped = policy->Select(context_(DRAM, MovementDirection::OFFLOAD));
+    auto skipped = policy->select(context_(DRAM, MovementDirection::OFFLOAD));
     ASSERT_TRUE(skipped.has_value());
     EXPECT_EQ(skipped->destination_tiler, SSD_B);
 
     // Everything full: no target, and still not an error.
     usage_[SSD_B] = 1.0;
     EXPECT_FALSE(
-        policy->Select(context_(DRAM, MovementDirection::OFFLOAD)).has_value());
+        policy->select(context_(DRAM, MovementDirection::OFFLOAD)).has_value());
 }
 
 TEST_F(TierGraphTest, FullLowestPriorityTierFollowsItsFullPolicy) {
@@ -723,14 +723,14 @@ TEST_F(TierGraphTest, FullLowestPriorityTierFollowsItsFullPolicy) {
     TierPlacementPolicyConfig retain_config;
     retain_config.lowest_priority_tier_full_policy = "retain";
     auto retaining = make_policy_(graph, retain_config);
-    EXPECT_FALSE(retaining->Select(context_(CXL, MovementDirection::OFFLOAD))
+    EXPECT_FALSE(retaining->select(context_(CXL, MovementDirection::OFFLOAD))
                      .has_value());
 
     TierPlacementPolicyConfig replace_config;
     replace_config.lowest_priority_tier_full_policy = "evict_coldest";
     auto replacing = make_policy_(graph, replace_config);
     auto decision =
-        replacing->Select(context_(CXL, MovementDirection::OFFLOAD));
+        replacing->select(context_(CXL, MovementDirection::OFFLOAD));
     ASSERT_TRUE(decision.has_value());
     EXPECT_EQ(decision->destination_tiler, SSD);
     EXPECT_EQ(decision->kind, MovementKind::MIGRATE);
@@ -746,14 +746,14 @@ TEST_F(TierGraphTest, ADestinationThatAlreadyHoldsTheBlockIsSuppressed) {
     // real movement is queued behind and, for a migrate, would delete the
     // source in favour of a copy that was already there.
     present_[CXL] = true;
-    auto decision = policy->Select(context_(DRAM, MovementDirection::OFFLOAD));
+    auto decision = policy->select(context_(DRAM, MovementDirection::OFFLOAD));
     ASSERT_TRUE(decision.has_value());
     EXPECT_EQ(decision->destination_tiler, SSD);
 
     // The only candidate holding it means there is nothing useful to do.
     auto chain_policy = make_policy_(three_level_chain_());
     EXPECT_FALSE(
-        chain_policy->Select(context_(DRAM, MovementDirection::OFFLOAD))
+        chain_policy->select(context_(DRAM, MovementDirection::OFFLOAD))
             .has_value());
 }
 
@@ -764,7 +764,7 @@ TEST_F(TierGraphTest, OnboardAlwaysKeepsTheSourceCopy) {
     // drop it just because the key turned hot.
     auto keeping = make_policy_(graph);
     auto replicated =
-        keeping->Select(context_(SSD, MovementDirection::ONBOARD));
+        keeping->select(context_(SSD, MovementDirection::ONBOARD));
     ASSERT_TRUE(replicated.has_value());
     EXPECT_EQ(replicated->kind, MovementKind::REPLICATE);
     EXPECT_EQ(replicated->route.kind, MovementKind::REPLICATE);
@@ -783,7 +783,7 @@ TEST_F(TierGraphTest, OnboardAlwaysKeepsTheSourceCopy) {
 
     // An offload still migrates: moving a cold block down is the whole point,
     // and the destination keeps it, so nothing is lost.
-    auto offload = keeping->Select(context_(DRAM, MovementDirection::OFFLOAD));
+    auto offload = keeping->select(context_(DRAM, MovementDirection::OFFLOAD));
     ASSERT_TRUE(offload.has_value());
     EXPECT_EQ(offload->kind, MovementKind::MIGRATE);
 }
@@ -812,7 +812,7 @@ TEST_F(TierGraphTest, PriorityChainReproducesTheLegacySlowerThanAnswer) {
         auto graph = chain_(nodes);
         for (const auto& node : nodes) {
             const TierNode* legacy = LegacySlowerThan(nodes, node.tiler_id);
-            const auto neighbours = graph->SlowerNeighbours(node.tiler_id);
+            const auto neighbours = graph->slower_neighbours(node.tiler_id);
             if (legacy == nullptr) {
                 EXPECT_TRUE(neighbours.empty())
                     << "tier " << Describe(node.tiler_id)
@@ -835,10 +835,10 @@ TEST_F(TierGraphTest, PriorityChainReproducesTheLegacySlowerThanAnswer) {
         auto policy = make_policy_(graph);
         const TierNode* servable = LegacyFastestAddressable(nodes);
         for (const auto& node : nodes) {
-            auto onboard = policy->Select(
+            auto onboard = policy->select(
                 context_(node.tiler_id, MovementDirection::ONBOARD));
             if (!onboard.has_value()) continue;
-            const TierNode* target = graph->Node(onboard->destination_tiler);
+            const TierNode* target = graph->node(onboard->destination_tiler);
             ASSERT_NE(target, nullptr);
             EXPECT_TRUE(target->addressable)
                 << "tier " << Describe(node.tiler_id)

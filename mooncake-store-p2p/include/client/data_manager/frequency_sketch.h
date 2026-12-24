@@ -37,7 +37,7 @@ namespace mooncake {
  *
  * Threading:
  *   Thread-safe — every public method locks an internal mutex (except
- *   `MemoryBytes()`, as `table_.size()` is immutable after construction).
+ *   `memory_bytes()`, as `table_.size()` is immutable after construction).
  */
 class FixedDecayPolicy {
    public:
@@ -47,7 +47,7 @@ class FixedDecayPolicy {
         : sample_size_(sample_size) {}
 
     // min(capacity * 10, UINT32_MAX), with saturating multiply.
-    static FixedDecayPolicy FromCapacity(size_t capacity) {
+    static FixedDecayPolicy from_capacity(size_t capacity) {
         constexpr size_t MAX_CAP =
             std::numeric_limits<uint32_t>::max() / DEFAULT_SAMPLE_MULTIPLIER;
         const uint32_t sample =
@@ -57,11 +57,11 @@ class FixedDecayPolicy {
         return FixedDecayPolicy(sample);
     }
 
-    bool ShouldDecay(uint32_t increments_since_last_reset) const {
+    bool should_decay(uint32_t increments_since_last_reset) const {
         return increments_since_last_reset >= sample_size_;
     }
 
-    uint32_t SampleSize() const { return sample_size_; }
+    uint32_t sample_size() const { return sample_size_; }
 
    private:
     uint32_t sample_size_;
@@ -76,20 +76,20 @@ class FrequencySketch {
         : table_(std::max<size_t>(1, capacity), 0),
           sample_size_(
               sample_size == 0
-                  ? FixedDecayPolicy::FromCapacity(table_.size()).SampleSize()
+                  ? FixedDecayPolicy::from_capacity(table_.size()).sample_size()
                   : sample_size) {}
 
     // Bump all 4 rows (saturating at 15). Triggers a halving reset on
     // threshold.
-    void Increment(uint64_t key) {
+    void increment(uint64_t key) {
         std::lock_guard<std::mutex> lock(mu_);
         increment_locked_(key);
     }
 
     // Fused Increment + Estimate: bump all 4 rows AND return the post-increment
     // Count-Min estimate in a single pass — one Hash() per row instead of the
-    // two passes (8 hashes) that Increment() then Estimate() would do.
-    uint32_t IncrementAndEstimate(uint64_t key) {
+    // two passes (8 hashes) that increment() then estimate() would do.
+    uint32_t increment_and_estimate(uint64_t key) {
         std::lock_guard<std::mutex> lock(mu_);
         bool added = false;
         uint32_t min_count = std::numeric_limits<uint32_t>::max();
@@ -113,14 +113,14 @@ class FrequencySketch {
     }
 
     // Count-Min estimate: min across the 4 rows. Range [0, 15].
-    uint32_t Estimate(uint64_t key) const {
+    uint32_t estimate(uint64_t key) const {
         std::lock_guard<std::mutex> lock(mu_);
         return estimate_locked_(key);
     }
 
     // Halving decay: every nibble >>= 1; size_ is adjusted for lost odd low
     // bits before halving.
-    void Reset() {
+    void reset() {
         std::lock_guard<std::mutex> lock(mu_);
         reset_locked_();
     }
@@ -131,16 +131,16 @@ class FrequencySketch {
         return size_;
     }
 
-    uint64_t ResetCount() const {
+    uint64_t reset_count() const {
         std::lock_guard<std::mutex> lock(mu_);
         return reset_count_;
     }
 
     // Resident memory of the sketch table: 8 * max(1, capacity) bytes.
     // table_ size is fixed after construction.
-    size_t MemoryBytes() const { return table_.size() * sizeof(uint64_t); }
+    size_t memory_bytes() const { return table_.size() * sizeof(uint64_t); }
 
-    size_t NonZeroCounterCount() const {
+    size_t non_zero_counter_count() const {
         std::lock_guard<std::mutex> lock(mu_);
         size_t nonzero = 0;
         for (uint64_t word : table_) {

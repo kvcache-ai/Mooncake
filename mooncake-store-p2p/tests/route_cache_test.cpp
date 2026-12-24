@@ -35,23 +35,23 @@ class RouteCacheTest : public ::testing::Test {
 
 TEST_F(RouteCacheTest, BasicOperations) {
     // 1. Get Miss
-    EXPECT_TRUE(cache_.Get("nonexistent").Items().empty());
+    EXPECT_TRUE(cache_.get("nonexistent").items().empty());
 
     // 2. Replace & Get
     auto proxy1 = MakeP2PProxy(1, 100);
-    cache_.Replace("key1", {proxy1});
-    auto result = cache_.Get("key1");
-    ASSERT_FALSE(result.Items().empty());
-    ASSERT_EQ(result.Items().size(), 1u);
-    EXPECT_EQ(result.Items()[0].segment_id, (UUID{100, 0}));
+    cache_.replace("key1", {proxy1});
+    auto result = cache_.get("key1");
+    ASSERT_FALSE(result.items().empty());
+    ASSERT_EQ(result.items().size(), 1u);
+    EXPECT_EQ(result.items()[0].segment_id, (UUID{100, 0}));
 
     // 3. Replace Overwrites Existing
     auto proxy2 = MakeP2PProxy(2, 200);
-    cache_.Replace("key1", {proxy2});
+    cache_.replace("key1", {proxy2});
 
-    result = cache_.Get("key1");
-    ASSERT_EQ(result.Items().size(), 1u);
-    EXPECT_EQ(result.Items()[0].segment_id, (UUID{200, 0}));
+    result = cache_.get("key1");
+    ASSERT_EQ(result.items().size(), 1u);
+    EXPECT_EQ(result.items()[0].segment_id, (UUID{200, 0}));
 }
 
 // ============================================================================
@@ -64,28 +64,28 @@ TEST_F(RouteCacheTest, TTLExpirationAndRenewal) {
     auto proxy1 = MakeP2PProxy(1, 100);
     auto proxy2 = MakeP2PProxy(2, 200);
 
-    cache.Replace("key_expire", {proxy1});
-    cache.Replace("key_renew", {proxy1});
-    cache.Replace("key_merge", {proxy1});
+    cache.replace("key_expire", {proxy1});
+    cache.replace("key_renew", {proxy1});
+    cache.replace("key_merge", {proxy1});
 
     // Keep renewing 'key_renew'
     for (int i = 0; i < 3; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(60));
-        ASSERT_FALSE(cache.Get("key_renew").Items().empty());
+        ASSERT_FALSE(cache.get("key_renew").items().empty());
     }
     // Total elapsed: ~180ms. 'key_expire' and 'key_merge' should be expired.
 
-    EXPECT_TRUE(cache.Get("key_expire").Items().empty());
+    EXPECT_TRUE(cache.get("key_expire").items().empty());
 
     // Merge with expired should ignore the old expired entry
-    cache.Upsert("key_merge", {proxy2});
-    auto result = cache.Get("key_merge");
-    ASSERT_EQ(result.Items().size(), 1u);
-    EXPECT_EQ(result.Items()[0].segment_id, (UUID{200, 0}));
+    cache.upsert("key_merge", {proxy2});
+    auto result = cache.get("key_merge");
+    ASSERT_EQ(result.items().size(), 1u);
+    EXPECT_EQ(result.items()[0].segment_id, (UUID{200, 0}));
 
     // Wait for the renewed key to finally expire
     std::this_thread::sleep_for(std::chrono::milliseconds(150));
-    EXPECT_TRUE(cache.Get("key_renew").Items().empty());
+    EXPECT_TRUE(cache.get("key_renew").items().empty());
 }
 
 // ============================================================================
@@ -96,17 +96,17 @@ TEST_F(RouteCacheTest, RemoveReplicaScenarios) {
     // 1. Remove single replica from multiple
     auto proxy1 = MakeP2PProxy(1, 100);
     auto proxy2 = MakeP2PProxy(1, 200);
-    cache_.Replace("key_rm1", {proxy1, proxy2});
+    cache_.replace("key_rm1", {proxy1, proxy2});
 
-    cache_.RemoveReplica("key_rm1", {proxy1});
-    auto result = cache_.Get("key_rm1");
-    ASSERT_EQ(result.Items().size(), 1u);
-    EXPECT_EQ(result.Items()[0].segment_id, (UUID{200, 0}));
+    cache_.remove_replica("key_rm1", {proxy1});
+    auto result = cache_.get("key_rm1");
+    ASSERT_EQ(result.items().size(), 1u);
+    EXPECT_EQ(result.items()[0].segment_id, (UUID{200, 0}));
 
     // 2. Remove last replica removes entire entry
-    cache_.Replace("key_rm2", {proxy1});
-    cache_.RemoveReplica("key_rm2", {proxy1});
-    EXPECT_TRUE(cache_.Get("key_rm2").Items().empty());
+    cache_.replace("key_rm2", {proxy1});
+    cache_.remove_replica("key_rm2", {proxy1});
+    EXPECT_TRUE(cache_.get("key_rm2").items().empty());
 }
 
 // ============================================================================
@@ -118,18 +118,18 @@ TEST_F(RouteCacheTest, MergeScenarios) {
     auto proxy2 = MakeP2PProxy(2, 200);
 
     // 1. Upsert Append
-    cache_.Replace("key_merge", {proxy1});
-    cache_.Upsert("key_merge", {proxy2});
+    cache_.replace("key_merge", {proxy1});
+    cache_.upsert("key_merge", {proxy2});
 
-    auto result = cache_.Get("key_merge");
-    ASSERT_EQ(result.Items().size(), 2u);
+    auto result = cache_.get("key_merge");
+    ASSERT_EQ(result.items().size(), 2u);
 
     // 2. Upsert Deduplicate
-    cache_.Replace("key_dedup", {proxy1, proxy2});
-    cache_.Upsert("key_dedup", {proxy1});  // Should be deduplicated
+    cache_.replace("key_dedup", {proxy1, proxy2});
+    cache_.upsert("key_dedup", {proxy1});  // Should be deduplicated
 
-    result = cache_.Get("key_dedup");
-    ASSERT_EQ(result.Items().size(), 2u);
+    result = cache_.get("key_dedup");
+    ASSERT_EQ(result.items().size(), 2u);
 }
 
 // ============================================================================
@@ -151,14 +151,14 @@ TEST_F(RouteCacheTest, SharedKeyConcurrencyStress) {
 
                 // Mix of Upsert, Get, and Invalidate
                 if (i % 2 == 0) {
-                    cache_.Upsert(key, {proxy});
+                    cache_.upsert(key, {proxy});
                 } else if (i % 3 == 0) {
-                    cache_.RemoveReplica(key, {proxy});
+                    cache_.remove_replica(key, {proxy});
                 } else {
-                    auto result = cache_.Get(key);
-                    if (!result.Items().empty()) {
+                    auto result = cache_.get(key);
+                    if (!result.items().empty()) {
                         // Do something with the handle to ensure handle usage
-                        ASSERT_GE(result.Items().size(), 0u);
+                        ASSERT_GE(result.items().size(), 0u);
                     }
                 }
 
@@ -182,20 +182,20 @@ TEST_F(RouteCacheTest, ABACorruptionAfterRecycle) {
     // 1. Put keys to form bucket chains
     for (int i = 0; i < 2000; ++i) {
         keys.push_back("key_aba_" + std::to_string(i));
-        cache.Replace(keys.back(), {MakeP2PProxy(i, i)});
+        cache.replace(keys.back(), {MakeP2PProxy(i, i)});
     }
 
     // 2. Trigger updates on ALL keys to ensure some are not at the head of
     // their buckets. In buggy code, this retires their old nodes with
     // bucket_idx=-1, leaving them physically linked in prev->next_.
     for (int i = 0; i < 2000; ++i) {
-        cache.Replace(keys[i], {MakeP2PProxy(i, i + 10000)});
+        cache.replace(keys[i], {MakeP2PProxy(i, i + 10000)});
     }
 
     // 3. Wait for GC to recycle those retired nodes
-    auto current_free = cache.GetMetrics().free_node_count;
+    auto current_free = cache.get_metrics().free_node_count;
     for (int i = 0; i < 30; ++i) {
-        if (cache.GetMetrics().free_node_count > current_free) break;
+        if (cache.get_metrics().free_node_count > current_free) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
 
@@ -206,17 +206,17 @@ TEST_F(RouteCacheTest, ABACorruptionAfterRecycle) {
     std::vector<std::string> new_keys;
     for (int i = 0; i < 2000; ++i) {
         new_keys.push_back("key_new_" + std::to_string(i));
-        cache.Replace(new_keys.back(), {MakeP2PProxy(i, i + 20000)});
+        cache.replace(new_keys.back(), {MakeP2PProxy(i, i + 20000)});
     }
 
     // 5. Verify we can still Get all the original keys!
     int lost = 0;
     for (int i = 0; i < 2000; ++i) {
-        auto view = cache.Get(keys[i]);
-        if (view.Items().empty()) {
+        auto view = cache.get(keys[i]);
+        if (view.items().empty()) {
             lost++;
         } else {
-            EXPECT_EQ(view.Items()[0].segment_id,
+            EXPECT_EQ(view.items()[0].segment_id,
                       (UUID{uint64_t(i + 10000), 0}));
         }
     }
@@ -232,29 +232,29 @@ TEST_F(RouteCacheTest, UpdatePreservesBucketChain) {
     constexpr int NUM_INITIAL_KEYS = 5000;
     for (int i = 0; i < NUM_INITIAL_KEYS; ++i) {
         std::string key = "key_" + std::to_string(i);
-        cache.Replace(key, {MakeP2PProxy(i, i)});
+        cache.replace(key, {MakeP2PProxy(i, i)});
     }
 
     for (int i = 0; i < NUM_INITIAL_KEYS; ++i) {
-        ASSERT_FALSE(cache.Get("key_" + std::to_string(i)).Items().empty());
+        ASSERT_FALSE(cache.get("key_" + std::to_string(i)).items().empty());
     }
 
     // 2. Perform updates on some keys.
     for (int i = 0; i < NUM_INITIAL_KEYS; i += 10) {
         std::string key = "key_" + std::to_string(i);
-        cache.Replace(key, {MakeP2PProxy(i, i + 100000)});
+        cache.replace(key, {MakeP2PProxy(i, i + 100000)});
     }
 
     // Update one specific key multiple times
     for (int i = 0; i < 10; ++i) {
-        cache.Replace("key_50", {MakeP2PProxy(50, 200000 + i)});
+        cache.replace("key_50", {MakeP2PProxy(50, 200000 + i)});
     }
 
     // 3. Final Verification: ALL keys should still be present!
     int lost_count = 0;
     for (int i = 0; i < NUM_INITIAL_KEYS; ++i) {
         std::string key = "key_" + std::to_string(i);
-        if (cache.Get(key).Items().empty()) {
+        if (cache.get(key).items().empty()) {
             lost_count++;
         }
     }
@@ -285,14 +285,14 @@ TEST_F(RouteCacheTest, HighConcurrencyRCUStress) {
                     t, i, "192.168.1." + std::to_string(t), (uint16_t)i);
 
                 if (i % 5 == 0) {
-                    small_cache.Upsert(key, {proxy});
+                    small_cache.upsert(key, {proxy});
                 } else if (i % 7 == 0) {
-                    small_cache.RemoveReplica(key, {proxy});
+                    small_cache.remove_replica(key, {proxy});
                 } else {
-                    auto view = small_cache.Get(key);
-                    if (!view.Items().empty()) {
+                    auto view = small_cache.get(key);
+                    if (!view.items().empty()) {
                         // Data Integrity Check
-                        for (const auto& item : view.Items()) {
+                        for (const auto& item : view.items()) {
                             if (item.rpc_port > OPS_PER_THREAD) {
                                 errors.fetch_add(1);
                             }
@@ -342,13 +342,13 @@ TEST_F(RouteCacheTest, PerformanceComparison) {
                             .count();
 
     // 2. With Cache
-    cache_.Replace(key, {proxy});
+    cache_.replace(key, {proxy});
     auto start_with_cache = std::chrono::steady_clock::now();
     for (int i = 0; i < NUM_QUERIES; ++i) {
-        auto view = cache_.Get(key);
-        if (view.Items().empty()) {
+        auto view = cache_.get(key);
+        if (view.items().empty()) {
             simulate_master_query();
-            cache_.Replace(key, {proxy});
+            cache_.replace(key, {proxy});
         }
     }
     auto end_with_cache = std::chrono::steady_clock::now();
@@ -374,7 +374,7 @@ TEST_F(RouteCacheTest, EvictionImpactOnWrite) {
     auto start = std::chrono::steady_clock::now();
     for (int i = 0; i < ENTRIES; ++i) {
         std::string key = "key_" + std::to_string(i);
-        tiny_cache.Replace(key, {MakeP2PProxy(i, i)});
+        tiny_cache.replace(key, {MakeP2PProxy(i, i)});
     }
     auto end = std::chrono::steady_clock::now();
     auto dur =
@@ -393,12 +393,12 @@ TEST_F(RouteCacheTest, DifferentCacheSizes) {
 
         // Warm up / Fill
         for (int i = 0; i < KEYS; ++i) {
-            c.Replace("key_" + std::to_string(i), {MakeP2PProxy(i, i)});
+            c.replace("key_" + std::to_string(i), {MakeP2PProxy(i, i)});
         }
 
         // Query
         for (int i = 0; i < KEYS; ++i) {
-            if (!c.Get("key_" + std::to_string(i)).Items().empty()) hits++;
+            if (!c.get("key_" + std::to_string(i)).items().empty()) hits++;
         }
         return (double)hits / KEYS * 100.0;
     };
@@ -417,16 +417,16 @@ TEST_F(RouteCacheTest, EBRPreventsReclaimWhileReaderActive) {
     RouteCache cache(1024 * 1024, 600000);
 
     // 1. Insert a key
-    cache.Replace("ebr_key", {MakeP2PProxy(1, 100)});
+    cache.replace("ebr_key", {MakeP2PProxy(1, 100)});
 
     // 2. Get a handle (enters and exits EpochGuard internally)
-    auto handle = cache.Get("ebr_key");
-    ASSERT_FALSE(handle.Items().empty());
+    auto handle = cache.get("ebr_key");
+    ASSERT_FALSE(handle.items().empty());
 
     // 3. Overwrite the key many times to retire old nodes, then trigger GC
     //    by filling the cache to force eviction and SyncGC.
     for (int i = 0; i < 3000; ++i) {
-        cache.Replace("flood_" + std::to_string(i), {MakeP2PProxy(i, i)});
+        cache.replace("flood_" + std::to_string(i), {MakeP2PProxy(i, i)});
     }
 
     // 4. Wait for GC to run
@@ -434,8 +434,8 @@ TEST_F(RouteCacheTest, EBRPreventsReclaimWhileReaderActive) {
 
     // 5. The handle obtained in step 2 must still be valid.
     //    shared_ptr protects the data memory even after the node is recycled.
-    ASSERT_EQ(handle.Items().size(), 1u);
-    EXPECT_EQ(handle.Items()[0].segment_id, (UUID{100, 0}));
+    ASSERT_EQ(handle.items().size(), 1u);
+    EXPECT_EQ(handle.items()[0].segment_id, (UUID{100, 0}));
 }
 
 // ============================================================================
@@ -445,23 +445,23 @@ TEST_F(RouteCacheTest, EBRPreventsReclaimWhileReaderActive) {
 TEST_F(RouteCacheTest, WatermarkGCStrategy) {
     // 1MB tiny cache to trigger watermark quickly
     RouteCache tiny(1024 * 1024, 600000);
-    auto metrics = tiny.GetMetrics();
+    auto metrics = tiny.get_metrics();
     size_t total = metrics.total_node_count;
 
     // 1. Fill until usage > 90%
     size_t to_fill = total * 0.92;
     for (size_t i = 0; i < to_fill; ++i) {
-        tiny.Replace("key_" + std::to_string(i), {MakeP2PProxy(i, i)});
+        tiny.replace("key_" + std::to_string(i), {MakeP2PProxy(i, i)});
     }
 
-    auto m1 = tiny.GetMetrics();
+    auto m1 = tiny.get_metrics();
     double usage1 = 1.0 - (double)m1.free_node_count / m1.total_node_count;
     EXPECT_GT(usage1, 0.9);
 
     // 2. Wait for GCLoop to detect and act (HIGH_WATERMARK -> LOW_WATERMARK)
     double usage2 = 1.0;
     for (int i = 0; i < 50; ++i) {
-        auto m2 = tiny.GetMetrics();
+        auto m2 = tiny.get_metrics();
         usage2 = 1.0 - (double)m2.free_node_count / m2.total_node_count;
         if (usage2 < 0.75) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -488,10 +488,10 @@ TEST_F(RouteCacheTest, HighPressureStress) {
                 std::string key = "key_" + std::to_string((t * OPS + i) % 1000);
                 auto proxy = MakeP2PProxy(t, i);
 
-                stress_cache.Replace(key, {proxy});
+                stress_cache.replace(key, {proxy});
 
-                auto res = stress_cache.Get(key);
-                if (res.Items().empty()) fail_count++;
+                auto res = stress_cache.get(key);
+                if (res.items().empty()) fail_count++;
 
                 if (i % 100 == 0) std::this_thread::yield();
             }
@@ -500,7 +500,7 @@ TEST_F(RouteCacheTest, HighPressureStress) {
 
     for (auto& w : workers) w.join();
 
-    auto m = stress_cache.GetMetrics();
+    auto m = stress_cache.get_metrics();
     printf(
         "[ INFO ] Stress Done. FailCount: %zu, "
         "FinalUsage: %.2f%%\n",
@@ -520,7 +520,7 @@ TEST_F(RouteCacheTest, TryLockYieldBehavior) {
     auto proxy = MakeP2PProxy(1, 100);
     std::string key = "yield_key";
 
-    cache_.Upsert(key, {proxy});
+    cache_.upsert(key, {proxy});
 
     std::atomic<bool> stop{false};
 
@@ -528,7 +528,7 @@ TEST_F(RouteCacheTest, TryLockYieldBehavior) {
     std::thread blocker([&]() {
         for (int i = 0; i < 2000 && !stop; ++i) {
             std::vector<P2PRouteDescriptor> huge_list(10, proxy);
-            cache_.Replace(key, huge_list);
+            cache_.replace(key, huge_list);
         }
     });
 
@@ -536,7 +536,7 @@ TEST_F(RouteCacheTest, TryLockYieldBehavior) {
 
     // Some of them should gracefully fail (return early) under contention.
     for (int i = 0; i < 500; ++i) {
-        cache_.Upsert(key, {MakeP2PProxy(2, i)});
+        cache_.upsert(key, {MakeP2PProxy(2, i)});
     }
 
     stop = true;
@@ -548,7 +548,7 @@ TEST_F(RouteCacheTest, RemoveReplicaLockFreeFallback) {
     auto proxy2 = MakeP2PProxy(2, 200);
     std::string key = "fallback_key";
 
-    cache_.Upsert(key, {proxy1, proxy2});
+    cache_.upsert(key, {proxy1, proxy2});
 
     std::atomic<bool> stop{false};
 
@@ -556,19 +556,19 @@ TEST_F(RouteCacheTest, RemoveReplicaLockFreeFallback) {
     std::thread blocker([&]() {
         for (int i = 0; i < 2000 && !stop; ++i) {
             std::vector<P2PRouteDescriptor> huge_list(10, proxy1);
-            cache_.Replace(key, huge_list);
+            cache_.replace(key, huge_list);
         }
     });
 
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
 
     // This may hit the lock-free Plan A (MarkDeleted) if contention is high
-    cache_.RemoveReplica(key, {proxy1});
+    cache_.remove_replica(key, {proxy1});
 
     stop = true;
     blocker.join();
 
-    auto result = cache_.Get(key);
+    auto result = cache_.get(key);
 }
 
 }  // namespace

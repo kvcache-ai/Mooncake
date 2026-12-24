@@ -16,9 +16,9 @@ PollingOpLogChangeNotifier::PollingOpLogChangeNotifier(OpLogStore* store,
     CHECK_GT(poll_batch_size_, 0);
 }
 
-PollingOpLogChangeNotifier::~PollingOpLogChangeNotifier() { Stop(); }
+PollingOpLogChangeNotifier::~PollingOpLogChangeNotifier() { stop(); }
 
-ErrorCode PollingOpLogChangeNotifier::Start(
+ErrorCode PollingOpLogChangeNotifier::start(
     uint64_t start_sequence_id, EntryCallback on_entry, ErrorCallback on_error,
     MaintenanceCallback on_maintenance) {
     if (running_.load()) {
@@ -36,7 +36,7 @@ ErrorCode PollingOpLogChangeNotifier::Start(
     return ErrorCode::OK;
 }
 
-void PollingOpLogChangeNotifier::Stop() {
+void PollingOpLogChangeNotifier::stop() {
     running_.store(false);
     stop_cv_.notify_all();
     if (poll_thread_.joinable()) {
@@ -45,7 +45,7 @@ void PollingOpLogChangeNotifier::Stop() {
     healthy_.store(false);
 }
 
-bool PollingOpLogChangeNotifier::IsHealthy() const {
+bool PollingOpLogChangeNotifier::is_healthy() const {
     return running_.load() && healthy_.load();
 }
 
@@ -54,22 +54,23 @@ void PollingOpLogChangeNotifier::poll_loop_() {
         uint64_t last_seq = last_scanned_sequence_id_.load();
         std::vector<OpLogEntry> entries;
         OpLogReadProgress progress;
-        auto err = store_->ReadOpLogSinceWithProgress(
+        auto err = store_->read_op_log_since_with_progress(
             last_seq, poll_batch_size_, entries, progress);
         std::vector<uint64_t> missing_sequence_ids;
         if (err == ErrorCode::OK) {
             // Keep the issue active until an actual poll succeeds, even if it
             // returns no entries. Restarting the reader must not clear it.
-            HAStatusManager::Instance().SetDoctorIssue("OPLOG_READ_FAILED");
-            HAStatusManager::Instance().SetOpLogPollSuccess();
+            HAStatusManager::instance().set_doctor_issue("OPLOG_READ_FAILED");
+            HAStatusManager::instance().set_op_log_poll_success();
             missing_sequence_ids = FindMissingSequenceIds(
                 last_seq, entries, progress.last_scanned_sequence_id);
-            HAMetricManager::Instance().SetOplogLastSuccessfulPollTimestampMs(
-                std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::system_clock::now().time_since_epoch())
-                    .count());
+            HAMetricManager::instance()
+                .set_oplog_last_successful_poll_timestamp_ms(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::system_clock::now().time_since_epoch())
+                        .count());
             if (!missing_sequence_ids.empty()) {
-                HAMetricManager::Instance().IncOplogConfirmedHoles(
+                HAMetricManager::instance().inc_oplog_confirmed_holes(
                     static_cast<int64_t>(missing_sequence_ids.size()));
             }
         }
@@ -85,11 +86,11 @@ void PollingOpLogChangeNotifier::poll_loop_() {
         } else if (err != ErrorCode::OK) {
             // Store and replicator logs already describe the failure; persist
             // the doctor issue across notifier restarts.
-            HAStatusManager::Instance().SetDoctorIssue(
+            HAStatusManager::instance().set_doctor_issue(
                 "OPLOG_READ_FAILED",
                 "Read after seq=" + std::to_string(last_seq) + ": " +
                     std::string(ToString(err)));
-            HAMetricManager::Instance().IncOplogReadFailures();
+            HAMetricManager::instance().inc_oplog_read_failures();
             if (on_error_) {
                 on_error_(err);
             }
@@ -109,7 +110,7 @@ void PollingOpLogChangeNotifier::poll_loop_() {
             continue;
         }
 
-        // Interruptible sleep: wakes immediately on Stop()
+        // Interruptible sleep: wakes immediately on stop()
         {
             std::unique_lock<std::mutex> lock(stop_mutex_);
             stop_cv_.wait_for(lock,

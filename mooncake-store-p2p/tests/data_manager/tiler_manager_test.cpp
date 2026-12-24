@@ -52,18 +52,18 @@ std::span<std::byte> AsWritableBytes(std::vector<uint8_t>& data) {
  */
 class RecordingSink final : public EventSink {
    public:
-    QueuePushResult Publish(BlockEvent event) override {
+    QueuePushResult publish(BlockEvent event) override {
         std::lock_guard<std::mutex> lock(mu_);
         events_.push_back(std::move(event));
         return QueuePushResult::ENQUEUED;
     }
 
-    std::vector<BlockEvent> Snapshot() const {
+    std::vector<BlockEvent> snapshot() const {
         std::lock_guard<std::mutex> lock(mu_);
         return events_;
     }
 
-    size_t CountOf(EventType type) const {
+    size_t count_of(EventType type) const {
         std::lock_guard<std::mutex> lock(mu_);
         size_t count = 0;
         for (const auto& event : events_) {
@@ -131,7 +131,7 @@ class TilerManagerTest : public ::testing::Test {
         logical.priority = priority;
         logical.tags = {"fast"};
         auto index = CreateBlockIndex(BlockIndexConfig{}, logical.tiler_id,
-                                      (*pool)->Capacity());
+                                      (*pool)->capacity());
         if (!index) {
             ADD_FAILURE() << "CreateBlockIndex failed: "
                           << ToString(index.error());
@@ -163,7 +163,7 @@ class TilerManagerTest : public ::testing::Test {
         logical.priority = priority;
         logical.tags = {"slow"};
         auto index = CreateBlockIndex(BlockIndexConfig{}, logical.tiler_id,
-                                      (*pool)->Capacity());
+                                      (*pool)->capacity());
         if (!index) {
             ADD_FAILURE() << "CreateBlockIndex failed: "
                           << ToString(index.error());
@@ -177,14 +177,15 @@ class TilerManagerTest : public ::testing::Test {
     /** Allocate, fill and register `key` on `tiler`. */
     ImmutableBlock commit_(TilerManager& tiler, const std::string& key,
                            const std::vector<uint8_t>& payload) {
-        auto allocated = tiler.Allocate(payload.size());
+        auto allocated = tiler.allocate(payload.size());
         EXPECT_TRUE(allocated.has_value());
         if (!allocated) return ImmutableBlock();
-        EXPECT_TRUE(allocated->Write(0, AsBytes(payload)).has_value());
-        auto completed = std::move(allocated.value()).Complete(key);
+        EXPECT_TRUE(allocated->write(0, AsBytes(payload)).has_value());
+        auto completed = std::move(allocated.value()).complete(key);
         EXPECT_TRUE(completed.has_value());
         if (!completed) return ImmutableBlock();
-        auto registered = tiler.Register(key, std::move(completed.value()));
+        auto registered =
+            tiler.register_block(key, std::move(completed.value()));
         EXPECT_TRUE(registered.has_value());
         if (!registered) return ImmutableBlock();
         return std::move(registered.value());
@@ -207,27 +208,27 @@ class TilerManagerTest : public ::testing::Test {
 TEST_F(TilerManagerTest, IdentityIsTheUuidAndMediumIsOnlyALabel) {
     auto second_dram = make_dram_tiler_(/*priority=*/50, 1024 * 1024);
     ASSERT_NE(second_dram, nullptr);
-    EXPECT_NE(fast_->Id(), second_dram->Id());
-    EXPECT_EQ(fast_->Medium(), second_dram->Medium());
+    EXPECT_NE(fast_->id(), second_dram->id());
+    EXPECT_EQ(fast_->medium(), second_dram->medium());
 
-    const TierView view = fast_->GetView();
-    EXPECT_EQ(view.id, fast_->Id());
+    const TierView view = fast_->get_view();
+    EXPECT_EQ(view.id, fast_->id());
     EXPECT_EQ(view.type, MemoryType::DRAM);
     EXPECT_EQ(view.capacity, 8ULL * 1024 * 1024);
     EXPECT_EQ(view.priority, 100);
-    EXPECT_EQ(view.GetName(), MakeTierSegmentName(fast_->Id()));
+    EXPECT_EQ(view.get_name(), MakeTierSegmentName(fast_->id()));
     ASSERT_EQ(view.tags.size(), 1U);
     EXPECT_EQ(view.tags[0], "fast");
 }
 
 TEST_F(TilerManagerTest, OnlyTheFastTierCanExposeAnAddress) {
-    EXPECT_TRUE(fast_->IsTeAddressable());
-    EXPECT_TRUE(fast_->Capabilities().direct_cpu_access);
-    EXPECT_FALSE(fast_->Capabilities().persistent);
+    EXPECT_TRUE(fast_->is_te_addressable());
+    EXPECT_TRUE(fast_->capabilities().direct_cpu_access);
+    EXPECT_FALSE(fast_->capabilities().persistent);
 
-    EXPECT_FALSE(slow_->IsTeAddressable());
-    EXPECT_FALSE(slow_->Capabilities().direct_cpu_access);
-    EXPECT_TRUE(slow_->Capabilities().persistent);
+    EXPECT_FALSE(slow_->is_te_addressable());
+    EXPECT_FALSE(slow_->capabilities().direct_cpu_access);
+    EXPECT_TRUE(slow_->capabilities().persistent);
 }
 
 // ---------------------------------------------------------------------------
@@ -244,36 +245,36 @@ TEST_F(TilerManagerTest, ReplicasAcrossTiersShareOneRegistration) {
     ImmutableBlock fast_block = commit_(*fast_, key, payload);
     ASSERT_TRUE(static_cast<bool>(fast_block));
 
-    auto registration = registry_.Match(key);
+    auto registration = registry_.match(key);
     ASSERT_TRUE(registration.has_value());
-    EXPECT_EQ(fast_block.Registration(), registration->Id());
+    EXPECT_EQ(fast_block.registration(), registration->id());
 
     // Copy across the medium boundary using only the generic handle
     // interface: the destination never has to be addressable.
-    auto slow_allocation = slow_->Allocate(payload.size());
+    auto slow_allocation = slow_->allocate(payload.size());
     ASSERT_TRUE(slow_allocation.has_value())
         << ToString(slow_allocation.error());
-    ASSERT_TRUE(copier_.Copy(fast_block, slow_allocation.value()).has_value());
-    auto slow_completed = std::move(slow_allocation.value()).Complete(key);
+    ASSERT_TRUE(copier_.copy(fast_block, slow_allocation.value()).has_value());
+    auto slow_completed = std::move(slow_allocation.value()).complete(key);
     ASSERT_TRUE(slow_completed.has_value());
 
-    auto slow_block = slow_->RegisterWithHandle(
+    auto slow_block = slow_->register_with_handle(
         std::move(slow_completed.value()), *registration);
     ASSERT_TRUE(slow_block.has_value()) << ToString(slow_block.error());
 
     // One identity, two blocks, two tiers.
-    EXPECT_EQ(slow_block->Registration(), fast_block.Registration());
-    EXPECT_NE(slow_block->Id(), fast_block.Id());
-    EXPECT_EQ(slow_block->Id().tiler_id, slow_->Id());
-    EXPECT_EQ(fast_block.Id().tiler_id, fast_->Id());
+    EXPECT_EQ(slow_block->registration(), fast_block.registration());
+    EXPECT_NE(slow_block->id(), fast_block.id());
+    EXPECT_EQ(slow_block->id().tiler_id, slow_->id());
+    EXPECT_EQ(fast_block.id().tiler_id, fast_->id());
 
     // The bytes really made it across.
     std::vector<uint8_t> readback(payload.size(), 0);
-    ASSERT_TRUE(slow_block->Read(0, AsWritableBytes(readback)).has_value());
+    ASSERT_TRUE(slow_block->read(0, AsWritableBytes(readback)).has_value());
     EXPECT_EQ(readback, payload);
 
-    EXPECT_TRUE(fast_->Match(*registration).has_value());
-    EXPECT_TRUE(slow_->Match(*registration).has_value());
+    EXPECT_TRUE(fast_->match(*registration).has_value());
+    EXPECT_TRUE(slow_->match(*registration).has_value());
 }
 
 TEST_F(TilerManagerTest, DeletingOneReplicaLeavesTheOtherAndTheRegistration) {
@@ -282,29 +283,29 @@ TEST_F(TilerManagerTest, DeletingOneReplicaLeavesTheOtherAndTheRegistration) {
 
     ImmutableBlock fast_block = commit_(*fast_, key, payload);
     ASSERT_TRUE(static_cast<bool>(fast_block));
-    auto registration = registry_.Match(key);
+    auto registration = registry_.match(key);
     ASSERT_TRUE(registration.has_value());
 
-    auto slow_allocation = slow_->Allocate(payload.size());
+    auto slow_allocation = slow_->allocate(payload.size());
     ASSERT_TRUE(slow_allocation.has_value());
-    ASSERT_TRUE(copier_.Copy(fast_block, slow_allocation.value()).has_value());
-    auto slow_completed = std::move(slow_allocation.value()).Complete(key);
+    ASSERT_TRUE(copier_.copy(fast_block, slow_allocation.value()).has_value());
+    auto slow_completed = std::move(slow_allocation.value()).complete(key);
     ASSERT_TRUE(slow_completed.has_value());
     ASSERT_TRUE(slow_
-                    ->RegisterWithHandle(std::move(slow_completed.value()),
-                                         *registration)
+                    ->register_with_handle(std::move(slow_completed.value()),
+                                           *registration)
                     .has_value());
 
-    ASSERT_TRUE(fast_->Delete(*registration).has_value());
-    EXPECT_FALSE(fast_->Match(*registration).has_value());
+    ASSERT_TRUE(fast_->delete_key(*registration).has_value());
+    EXPECT_FALSE(fast_->match(*registration).has_value());
 
     // The registration survives because a replica does, and the surviving copy
     // is still readable.
-    ASSERT_TRUE(registry_.Match(key).has_value());
-    auto surviving = slow_->Match(*registration);
+    ASSERT_TRUE(registry_.match(key).has_value());
+    auto surviving = slow_->match(*registration);
     ASSERT_TRUE(surviving.has_value());
     std::vector<uint8_t> readback(payload.size(), 0);
-    ASSERT_TRUE(surviving->Read(0, AsWritableBytes(readback)).has_value());
+    ASSERT_TRUE(surviving->read(0, AsWritableBytes(readback)).has_value());
     EXPECT_EQ(readback, payload);
 }
 
@@ -314,39 +315,39 @@ TEST_F(TilerManagerTest, DeleteWithAMismatchedBlockIdIsRefused) {
     const std::string key = "tiler_stale_token";
     ImmutableBlock block = commit_(*fast_, key, Pattern(TEST_BLOCK_SIZE, 0x44));
     ASSERT_TRUE(static_cast<bool>(block));
-    auto registration = registry_.Match(key);
+    auto registration = registry_.match(key);
     ASSERT_TRUE(registration.has_value());
 
-    BlockId wrong = block.Id();
+    BlockId wrong = block.id();
     wrong.local_id += 1;
-    auto refused = fast_->Delete(*registration, wrong);
+    auto refused = fast_->delete_key(*registration, wrong);
     ASSERT_FALSE(refused.has_value());
     EXPECT_EQ(refused.error(), ErrorCode::OBJECT_NOT_FOUND);
-    EXPECT_TRUE(fast_->Match(*registration).has_value());
+    EXPECT_TRUE(fast_->match(*registration).has_value());
 
-    ASSERT_TRUE(fast_->Delete(*registration, block.Id()).has_value());
-    EXPECT_FALSE(fast_->Match(*registration).has_value());
+    ASSERT_TRUE(fast_->delete_key(*registration, block.id()).has_value());
+    EXPECT_FALSE(fast_->match(*registration).has_value());
 }
 
 TEST_F(TilerManagerTest, RegisteringTheSameRegistrationTwiceIsRefused) {
     const std::string key = "tiler_duplicate";
     ImmutableBlock block = commit_(*fast_, key, Pattern(TEST_BLOCK_SIZE, 0x55));
     ASSERT_TRUE(static_cast<bool>(block));
-    auto registration = registry_.Match(key);
+    auto registration = registry_.match(key);
     ASSERT_TRUE(registration.has_value());
 
-    const size_t before = fast_->Usage();
-    auto allocated = fast_->Allocate(TEST_BLOCK_SIZE);
+    const size_t before = fast_->usage();
+    auto allocated = fast_->allocate(TEST_BLOCK_SIZE);
     ASSERT_TRUE(allocated.has_value());
-    auto completed = std::move(allocated.value()).Complete(key);
+    auto completed = std::move(allocated.value()).complete(key);
     ASSERT_TRUE(completed.has_value());
 
-    auto duplicate =
-        fast_->RegisterWithHandle(std::move(completed.value()), *registration);
+    auto duplicate = fast_->register_with_handle(std::move(completed.value()),
+                                                 *registration);
     ASSERT_FALSE(duplicate.has_value());
     EXPECT_EQ(duplicate.error(), ErrorCode::OBJECT_ALREADY_EXISTS);
     // The rejected block's space went straight back to the pool.
-    EXPECT_EQ(fast_->Usage(), before);
+    EXPECT_EQ(fast_->usage(), before);
 }
 
 // ---------------------------------------------------------------------------
@@ -358,22 +359,22 @@ TEST_F(TilerManagerTest, CommitAndDeletePublishFactsNamingTheirTier) {
     ImmutableBlock block = commit_(*fast_, key, Pattern(TEST_BLOCK_SIZE, 0x66));
     ASSERT_TRUE(static_cast<bool>(block));
 
-    EXPECT_EQ(sink_->CountOf(EventType::COMMIT), 1U);
-    for (const auto& event : sink_->Snapshot()) {
+    EXPECT_EQ(sink_->count_of(EventType::COMMIT), 1U);
+    for (const auto& event : sink_->snapshot()) {
         if (event.type != EventType::COMMIT) continue;
         EXPECT_EQ(event.key, key);
-        EXPECT_EQ(event.tiler_id, fast_->Id());
+        EXPECT_EQ(event.tiler_id, fast_->id());
         EXPECT_EQ(event.size_bytes, TEST_BLOCK_SIZE);
         ASSERT_TRUE(event.block_id.has_value());
-        EXPECT_EQ(*event.block_id, block.Id());
+        EXPECT_EQ(*event.block_id, block.id());
         ASSERT_TRUE(event.registration.has_value());
-        EXPECT_EQ(event.registration->Id(), block.Registration());
+        EXPECT_EQ(event.registration->id(), block.registration());
     }
 
-    auto registration = registry_.Match(key);
+    auto registration = registry_.match(key);
     ASSERT_TRUE(registration.has_value());
-    ASSERT_TRUE(fast_->Delete(*registration).has_value());
-    EXPECT_EQ(sink_->CountOf(EventType::DELETE), 1U);
+    ASSERT_TRUE(fast_->delete_key(*registration).has_value());
+    EXPECT_EQ(sink_->count_of(EventType::DELETE), 1U);
 }
 
 // Exhaustion is a fact worth reporting, but it must not be turned into a
@@ -382,17 +383,17 @@ TEST_F(TilerManagerTest, AllocationFailurePublishesAFactAndStillFails) {
     auto tiny = make_dram_tiler_(/*priority=*/1, 1024 * 1024);
     ASSERT_NE(tiny, nullptr);
 
-    auto oversized = tiny->Allocate(64ULL * 1024 * 1024);
+    auto oversized = tiny->allocate(64ULL * 1024 * 1024);
     ASSERT_FALSE(oversized.has_value());
     EXPECT_EQ(oversized.error(), ErrorCode::NO_AVAILABLE_HANDLE);
-    EXPECT_GE(sink_->CountOf(EventType::ALLOCATION_FAILURE), 1U);
+    EXPECT_GE(sink_->count_of(EventType::ALLOCATION_FAILURE), 1U);
 }
 
 // ---------------------------------------------------------------------------
 // Lifecycle
 // ---------------------------------------------------------------------------
 
-// Stop() rejects new work but keeps serving the committed index: Exist() above
+// stop() rejects new work but keeps serving the committed index: Exist() above
 // returns a bool and cannot say "shutting down", so a read that answered
 // "absent" here would be a wrong answer, not a rejection.
 TEST_F(TilerManagerTest, StopRejectsNewWorkButKeepsServingReads) {
@@ -400,20 +401,20 @@ TEST_F(TilerManagerTest, StopRejectsNewWorkButKeepsServingReads) {
     const std::vector<uint8_t> payload = Pattern(TEST_BLOCK_SIZE, 0x77);
     ImmutableBlock block = commit_(*fast_, key, payload);
     ASSERT_TRUE(static_cast<bool>(block));
-    auto registration = registry_.Match(key);
+    auto registration = registry_.match(key);
     ASSERT_TRUE(registration.has_value());
 
-    fast_->Stop();
-    EXPECT_TRUE(fast_->IsStopped());
+    fast_->stop();
+    EXPECT_TRUE(fast_->is_stopped());
 
-    auto allocated = fast_->Allocate(TEST_BLOCK_SIZE);
+    auto allocated = fast_->allocate(TEST_BLOCK_SIZE);
     ASSERT_FALSE(allocated.has_value());
     EXPECT_EQ(allocated.error(), ErrorCode::SHUTTING_DOWN);
 
-    auto matched = fast_->Match(*registration);
+    auto matched = fast_->match(*registration);
     ASSERT_TRUE(matched.has_value());
     std::vector<uint8_t> readback(payload.size(), 0);
-    ASSERT_TRUE(matched->Read(0, AsWritableBytes(readback)).has_value());
+    ASSERT_TRUE(matched->read(0, AsWritableBytes(readback)).has_value());
     EXPECT_EQ(readback, payload);
 }
 
@@ -424,17 +425,17 @@ TEST_F(TilerManagerTest, DrainAllEmptiesTheIndexAndReleasesTheSpace) {
                     Pattern(TEST_BLOCK_SIZE, static_cast<uint8_t>(i)));
         ASSERT_TRUE(static_cast<bool>(block));
     }
-    EXPECT_EQ(fast_->IndexStats().entry_count, 8U);
-    EXPECT_GT(fast_->Usage(), 0u);
+    EXPECT_EQ(fast_->index_stats().entry_count, 8U);
+    EXPECT_GT(fast_->usage(), 0u);
 
-    auto drained = fast_->DrainAll();
+    auto drained = fast_->drain_all();
     EXPECT_EQ(drained.size(), 8U);
-    EXPECT_EQ(fast_->IndexStats().entry_count, 0U);
+    EXPECT_EQ(fast_->index_stats().entry_count, 0U);
     // Still held by the returned pointers: the caller decides when the space
     // actually goes back.
-    EXPECT_GT(fast_->Usage(), 0u);
+    EXPECT_GT(fast_->usage(), 0u);
     drained.clear();
-    EXPECT_EQ(fast_->Usage(), 0u);
+    EXPECT_EQ(fast_->usage(), 0u);
 }
 
 // Snapshots and victim selection enumerate the same unified membership.
@@ -446,29 +447,29 @@ TEST_F(TilerManagerTest, ShardSnapshotsAndVictimsCoverTheSameBlocks) {
                     Pattern(TEST_BLOCK_SIZE, static_cast<uint8_t>(i)));
         ASSERT_TRUE(static_cast<bool>(block));
     }
-    ASSERT_EQ(fast_->IndexStats().entry_count, KEYS);
+    ASSERT_EQ(fast_->index_stats().entry_count, KEYS);
     size_t snapshots = 0;
-    for (size_t shard = 0; shard < fast_->ShardCount(); ++shard) {
-        for (const auto& entry : fast_->SnapshotShard(shard)) {
+    for (size_t shard = 0; shard < fast_->shard_count(); ++shard) {
+        for (const auto& entry : fast_->snapshot_shard(shard)) {
             ++snapshots;
-            EXPECT_EQ(fast_->Index()->ShardFor(entry->block.registration.Id()),
+            EXPECT_EQ(fast_->index()->shard_for(entry->block.registration.id()),
                       shard);
         }
     }
     EXPECT_EQ(snapshots, KEYS);
-    const auto victims = fast_->Index()->SelectVictims(KEYS * TEST_BLOCK_SIZE);
+    const auto victims = fast_->index()->select_victims(KEYS * TEST_BLOCK_SIZE);
     ASSERT_EQ(victims.size(), KEYS);
     for (const auto& victim : victims) {
-        auto registration = victim.registration.Lock();
+        auto registration = victim.registration.lock();
         ASSERT_TRUE(registration.has_value());
-        auto block = fast_->Match(*registration);
+        auto block = fast_->match(*registration);
         ASSERT_TRUE(block.has_value());
-        EXPECT_EQ(block->Id(), victim.block_id);
+        EXPECT_EQ(block->id(), victim.block_id);
     }
-    auto detached = fast_->DrainAll();
+    auto detached = fast_->drain_all();
     EXPECT_EQ(detached.size(), KEYS);
-    EXPECT_EQ(fast_->IndexStats().entry_count, 0U);
-    EXPECT_TRUE(fast_->Index()->SelectVictims(KEYS * TEST_BLOCK_SIZE).empty());
+    EXPECT_EQ(fast_->index_stats().entry_count, 0U);
+    EXPECT_TRUE(fast_->index()->select_victims(KEYS * TEST_BLOCK_SIZE).empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -477,28 +478,28 @@ TEST_F(TilerManagerTest, ShardSnapshotsAndVictimsCoverTheSameBlocks) {
 
 TEST_F(TilerManagerTest, MultiTilerOrdersByPriorityAndIndexesByUuid) {
     MultiTiler tilers;
-    // Deliberately inserted low-priority first, to prove Rebuild() sorts.
-    const UUID slow_id = slow_->Id();
-    const UUID fast_id = fast_->Id();
+    // Deliberately inserted low-priority first, to prove rebuild() sorts.
+    const UUID slow_id = slow_->id();
+    const UUID fast_id = fast_->id();
     tilers.by_priority.push_back(std::move(slow_));
     tilers.by_priority.push_back(std::move(fast_));
-    tilers.Rebuild();
+    tilers.rebuild();
 
-    ASSERT_EQ(tilers.Size(), 2U);
-    EXPECT_EQ(tilers.by_priority[0]->Id(), fast_id);
-    EXPECT_EQ(tilers.by_priority[1]->Id(), slow_id);
+    ASSERT_EQ(tilers.size(), 2U);
+    EXPECT_EQ(tilers.by_priority[0]->id(), fast_id);
+    EXPECT_EQ(tilers.by_priority[1]->id(), slow_id);
 
-    ASSERT_NE(tilers.Find(fast_id), nullptr);
-    ASSERT_NE(tilers.Find(slow_id), nullptr);
-    EXPECT_EQ(tilers.Find(UUID{0xdead, 0xbeef}), nullptr);
+    ASSERT_NE(tilers.find(fast_id), nullptr);
+    ASSERT_NE(tilers.find(slow_id), nullptr);
+    EXPECT_EQ(tilers.find(UUID{0xdead, 0xbeef}), nullptr);
 
     // Only the addressable tier may receive a request-path allocation, which
     // is what keeps slow-tier capacity an offload destination rather than a
     // write fallback.
-    auto addressable = tilers.TeAddressable();
+    auto addressable = tilers.te_addressable();
     ASSERT_EQ(addressable.size(), 1U);
-    EXPECT_EQ(addressable[0]->Id(), fast_id);
-    EXPECT_EQ(tilers.All().size(), 2U);
+    EXPECT_EQ(addressable[0]->id(), fast_id);
+    EXPECT_EQ(tilers.all().size(), 2U);
 }
 
 }  // namespace mooncake

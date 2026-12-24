@@ -68,7 +68,7 @@ int AutoPortBinder::try_bind_port_() {
     return -1;
 }
 
-int AutoPortBinder::Rebind() {
+int AutoPortBinder::rebind() {
     if (socket_fd_ >= 0) {
         close(socket_fd_);
         socket_fd_ = -1;

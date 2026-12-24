@@ -478,5 +478,5 @@ int main(int argc, char* argv[]) {
         LOG(ERROR) << config.error();
         return 1;
     }
-    return mooncake::P2PMaster(config.value()).Run();
+    return mooncake::P2PMaster(config.value()).run();
 }

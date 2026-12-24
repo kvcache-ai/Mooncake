@@ -71,7 +71,7 @@ class Stopwatch {
    public:
     Stopwatch() : start_time_(std::chrono::steady_clock::now()) {}
 
-    int64_t ElapsedUs() const {
+    int64_t elapsed_us() const {
         auto now = std::chrono::steady_clock::now();
         return std::chrono::duration_cast<std::chrono::microseconds>(
                    now - start_time_)

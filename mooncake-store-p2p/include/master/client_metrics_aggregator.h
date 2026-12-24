@@ -19,11 +19,11 @@ class ClientMetricsAggregator {
    public:
     ClientMetricsAggregator();
 
-    void Update(const UUID& client_id, const ClientMetricSnapshot& snapshot);
-    void OnClientRemoved(const UUID& client_id);
+    void update(const UUID& client_id, const ClientMetricSnapshot& snapshot);
+    void on_client_removed(const UUID& client_id);
 
-    void Serialize(std::string& out);
-    std::string Summary();
+    void serialize(std::string& out);
+    std::string summary();
 
    private:
     struct CounterGroup {

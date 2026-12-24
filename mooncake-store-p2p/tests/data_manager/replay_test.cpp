@@ -69,11 +69,11 @@ struct CallbackLog {
     mutable std::mutex mu;
     std::vector<std::string> entries;
 
-    void Add(std::string entry) {
+    void add(std::string entry) {
         std::lock_guard<std::mutex> lock(mu);
         entries.push_back(std::move(entry));
     }
-    std::vector<std::string> TakeSorted() {
+    std::vector<std::string> take_sorted() {
         std::lock_guard<std::mutex> lock(mu);
         std::vector<std::string> out;
         out.swap(entries);
@@ -112,16 +112,16 @@ class Replay {
         callbacks.add_replica =
             [this](std::string_view key, const UUID& tier_id,
                    size_t size) -> tl::expected<void, ErrorCode> {
-            callbacks_.Add("add " + std::string(key) +
-                           " tier=" + std::to_string(RankOf(tier_id)) +
+            callbacks_.add("add " + std::string(key) +
+                           " tier=" + std::to_string(rank_of(tier_id)) +
                            " size=" + std::to_string(size));
             return {};
         };
         callbacks.remove_replica =
             [this](std::string_view key,
                    const UUID& tier_id) -> tl::expected<void, ErrorCode> {
-            callbacks_.Add("remove " + std::string(key) +
-                           " tier=" + std::to_string(RankOf(tier_id)));
+            callbacks_.add("remove " + std::string(key) +
+                           " tier=" + std::to_string(rank_of(tier_id)));
             return {};
         };
         callbacks.segment_sync = [](const P2PSegment&,
@@ -136,14 +136,14 @@ class Replay {
             (void)key;
         };
 
-        auto created = DataManager::Create(*options, transfer_engine_,
+        auto created = DataManager::create(*options, transfer_engine_,
                                            std::move(callbacks), {});
         CHECK(created.has_value())
             << "DataManager::Create failed: " << ToString(created.error());
         manager_ = std::move(created.value());
 
         // Priority order is stable across initializations. UUIDs are not.
-        auto views = manager_->GetTierViews();
+        auto views = manager_->get_tier_views();
         std::sort(views.begin(), views.end(),
                   [](const TierView& lhs, const TierView& rhs) {
                       return lhs.priority > rhs.priority;
@@ -155,30 +155,32 @@ class Replay {
 
     ~Replay() {
         if (manager_) {
-            manager_->Stop();
-            manager_->Destroy();
+            manager_->stop();
+            manager_->destroy();
         }
     }
 
     DataManager& manager() { return *manager_; }
 
-    int RankOf(const UUID& tier_id) const {
+    int rank_of(const UUID& tier_id) const {
         auto it = rank_.find(tier_id);
         return it == rank_.end() ? -1 : it->second;
     }
 
     /** Tier id at a placement rank, so a step can name a tier portably. */
-    UUID TierAtRank(int rank) const {
+    UUID tier_at_rank(int rank) const {
         for (const auto& [id, r] : rank_) {
             if (r == rank) return id;
         }
         return UUID{0, 0};
     }
 
-    void Drain() { manager_->drain_for_test_(); }
+    void drain() { manager_->drain_for_test_(); }
 
-    std::vector<std::string> TakeCallbacks() { return callbacks_.TakeSorted(); }
-    uint64_t RectifyCalls() const { return rectify_calls_; }
+    std::vector<std::string> take_callbacks() {
+        return callbacks_.take_sorted();
+    }
+    uint64_t rectify_calls() const { return rectify_calls_; }
 
     /** Tokens minted during the trace, addressed by name rather than value. */
     std::map<std::string, UUID> tokens;
@@ -201,9 +203,9 @@ std::string DoPut(Replay& replay, const std::string& key, size_t size) {
     const std::string payload = Payload(key, size);
     std::vector<Slice> slices = {
         {const_cast<char*>(payload.data()), payload.size()}};
-    auto handle = replay.manager().Put(key, slices);
+    auto handle = replay.manager().put(key, slices);
     if (!handle) return Err(handle.error());
-    auto waited = handle.value()->Wait();
+    auto waited = handle.value()->wait();
     if (!waited) return Err(waited.error());
     return "ok";
 }
@@ -211,25 +213,25 @@ std::string DoPut(Replay& replay, const std::string& key, size_t size) {
 std::string DoGet(Replay& replay, const std::string& key, size_t size) {
     std::string out(size, '\0');
     std::vector<Slice> slices = {{out.data(), out.size()}};
-    auto handle = replay.manager().Get(key, slices);
+    auto handle = replay.manager().get(key, slices);
     if (!handle) return Err(handle.error());
-    auto waited = handle.value().task_handle->Wait();
+    auto waited = handle.value().task_handle->wait();
     if (!waited) return Err(waited.error());
     return "ok " + Digest(out);
 }
 
 std::string DoQuery(Replay& replay, const std::string& key) {
-    auto result = replay.manager().Query(key);
+    auto result = replay.manager().query(key);
     if (!result) return Err(result.error());
-    return "ok tier=" + std::to_string(replay.RankOf(result->first)) +
+    return "ok tier=" + std::to_string(replay.rank_of(result->first)) +
            " size=" + std::to_string(result->second);
 }
 
 std::string DoReplicaTiers(Replay& replay, const std::string& key) {
-    auto ids = replay.manager().GetReplicaTierIds(key);
+    auto ids = replay.manager().get_replica_tier_ids(key);
     std::vector<int> ranks;
     ranks.reserve(ids.size());
-    for (const auto& id : ids) ranks.push_back(replay.RankOf(id));
+    for (const auto& id : ids) ranks.push_back(replay.rank_of(id));
     std::sort(ranks.begin(), ranks.end());
     std::string out = "tiers=[";
     for (size_t i = 0; i < ranks.size(); ++i) {
@@ -240,16 +242,17 @@ std::string DoReplicaTiers(Replay& replay, const std::string& key) {
 }
 
 std::string DoWalk(Replay& replay) {
-    replay.Drain();
+    replay.drain();
     std::vector<std::string> rows;
-    replay.manager().ForEachKeyBatch([&](std::vector<ReplicaLocation>&& batch) {
-        for (const auto& entry : batch) {
-            rows.push_back(entry.key + "@" +
-                           std::to_string(replay.RankOf(entry.tier_id)) + ":" +
-                           std::to_string(entry.size));
-        }
-        return true;
-    });
+    replay.manager().for_each_key_batch(
+        [&](std::vector<ReplicaLocation>&& batch) {
+            for (const auto& entry : batch) {
+                rows.push_back(entry.key + "@" +
+                               std::to_string(replay.rank_of(entry.tier_id)) +
+                               ":" + std::to_string(entry.size));
+            }
+            return true;
+        });
     std::sort(rows.begin(), rows.end());
     std::string out = "walk=";
     for (const auto& row : rows) out += row + ";";
@@ -295,9 +298,9 @@ std::vector<Step> BuildTrace() {
         const std::string payload = Payload("x", 16);
         std::vector<Slice> slices = {
             {const_cast<char*>(payload.data()), payload.size()}};
-        auto handle = r.manager().Put("", slices);
+        auto handle = r.manager().put("", slices);
         if (!handle) return Err(handle.error());
-        auto waited = handle.value()->Wait();
+        auto waited = handle.value()->wait();
         return waited ? std::string("ok") : Err(waited.error());
     });
     steps.emplace_back("put duplicate", [SMALL](Replay& r) {
@@ -309,28 +312,28 @@ std::vector<Step> BuildTrace() {
     steps.emplace_back("query missing",
                        [](Replay& r) { return DoQuery(r, "diff/absent"); });
     steps.emplace_back("size missing", [](Replay& r) {
-        auto result = r.manager().QueryObjectSize("diff/absent");
+        auto result = r.manager().query_object_size("diff/absent");
         return result ? "ok size=" + std::to_string(*result)
                       : Err(result.error());
     });
     steps.emplace_back("exist missing", [](Replay& r) {
-        return r.manager().Exist("diff/absent") ? "true" : "false";
+        return r.manager().exist("diff/absent") ? "true" : "false";
     });
     steps.emplace_back("exist present", [](Replay& r) {
-        return r.manager().Exist("diff/obj/1") ? "true" : "false";
+        return r.manager().exist("diff/obj/1") ? "true" : "false";
     });
     steps.emplace_back("exist on fast tier", [](Replay& r) {
-        return r.manager().Exist("diff/obj/1", r.TierAtRank(0)) ? "true"
-                                                                : "false";
+        return r.manager().exist("diff/obj/1", r.tier_at_rank(0)) ? "true"
+                                                                  : "false";
     });
     steps.emplace_back("exist on slow tier", [](Replay& r) {
-        return r.manager().Exist("diff/obj/1", r.TierAtRank(1)) ? "true"
-                                                                : "false";
+        return r.manager().exist("diff/obj/1", r.tier_at_rank(1)) ? "true"
+                                                                  : "false";
     });
 
     // --- the forward write protocol ---
     steps.emplace_back("prewrite", [SMALL](Replay& r) {
-        auto result = r.manager().PreWrite("diff/forward", SMALL);
+        auto result = r.manager().pre_write("diff/forward", SMALL);
         if (!result) return Err(result.error());
         r.tokens["forward"] = result->write_operation_id;
         r.buffers["forward"] = result->remote_buffer;
@@ -338,11 +341,11 @@ std::vector<Step> BuildTrace() {
         return "ok size=" + std::to_string(result->remote_buffer.size);
     });
     steps.emplace_back("prewrite same key again", [SMALL](Replay& r) {
-        auto result = r.manager().PreWrite("diff/forward", SMALL);
+        auto result = r.manager().pre_write("diff/forward", SMALL);
         return result ? std::string("ok") : Err(result.error());
     });
     steps.emplace_back("commit wrong token", [](Replay& r) {
-        auto result = r.manager().WriteCommit("diff/forward", GenerateUuid());
+        auto result = r.manager().write_commit("diff/forward", GenerateUuid());
         return result ? std::string("ok") : Err(result.error());
     });
     steps.emplace_back("commit", [SMALL](Replay& r) {
@@ -361,7 +364,7 @@ std::vector<Step> BuildTrace() {
         }
         std::memcpy(reinterpret_cast<void*>(buffer->second.addr),
                     payload.data(), payload.size());
-        auto result = r.manager().WriteCommit("diff/forward", pre->second);
+        auto result = r.manager().write_commit("diff/forward", pre->second);
         return result ? std::string("ok") : Err(result.error());
     });
     steps.emplace_back(
@@ -371,80 +374,80 @@ std::vector<Step> BuildTrace() {
                        [](Replay& r) { return DoQuery(r, "diff/forward"); });
     steps.emplace_back("commit again", [](Replay& r) {
         auto result =
-            r.manager().WriteCommit("diff/forward", r.tokens["forward"]);
+            r.manager().write_commit("diff/forward", r.tokens["forward"]);
         return result ? std::string("ok") : Err(result.error());
     });
     steps.emplace_back("revoke unknown", [](Replay& r) {
-        auto result = r.manager().WriteRevoke("diff/never", GenerateUuid());
+        auto result = r.manager().write_revoke("diff/never", GenerateUuid());
         return result ? std::string("ok") : Err(result.error());
     });
     steps.emplace_back("prewrite then revoke", [SMALL](Replay& r) {
-        auto pre = r.manager().PreWrite("diff/revoked", SMALL);
+        auto pre = r.manager().pre_write("diff/revoked", SMALL);
         if (!pre) return Err(pre.error());
         auto revoked =
-            r.manager().WriteRevoke("diff/revoked", pre->write_operation_id);
+            r.manager().write_revoke("diff/revoked", pre->write_operation_id);
         if (!revoked) return Err(revoked.error());
-        return r.manager().Exist("diff/revoked") ? std::string("visible")
+        return r.manager().exist("diff/revoked") ? std::string("visible")
                                                  : std::string("gone");
     });
 
     // --- pin protocol ---
     steps.emplace_back("pin", [](Replay& r) {
-        auto result = r.manager().PinKey("diff/obj/1");
+        auto result = r.manager().pin_key("diff/obj/1");
         if (!result) return Err(result.error());
         r.tokens["pin1"] = result->read_operation_id;
         return "ok size=" + std::to_string(result->remote_buffer.size);
     });
     steps.emplace_back("pin again", [](Replay& r) {
-        auto result = r.manager().PinKey("diff/obj/1");
+        auto result = r.manager().pin_key("diff/obj/1");
         if (!result) return Err(result.error());
         return std::string(result->read_operation_id == r.tokens["pin1"]
                                ? "ok same-token"
                                : "ok new-token");
     });
     steps.emplace_back("unpin wrong token", [](Replay& r) {
-        auto result = r.manager().UnPinKey("diff/obj/1", GenerateUuid());
+        auto result = r.manager().un_pin_key("diff/obj/1", GenerateUuid());
         return result ? std::string("ok") : Err(result.error());
     });
     steps.emplace_back("unpin missing key", [](Replay& r) {
-        auto result = r.manager().UnPinKey("diff/absent", GenerateUuid());
+        auto result = r.manager().un_pin_key("diff/absent", GenerateUuid());
         return result ? std::string("ok") : Err(result.error());
     });
     steps.emplace_back("unpin twice", [](Replay& r) {
-        auto first = r.manager().UnPinKey("diff/obj/1", r.tokens["pin1"]);
-        auto second = r.manager().UnPinKey("diff/obj/1", r.tokens["pin1"]);
+        auto first = r.manager().un_pin_key("diff/obj/1", r.tokens["pin1"]);
+        auto second = r.manager().un_pin_key("diff/obj/1", r.tokens["pin1"]);
         return (first ? std::string("ok") : Err(first.error())) + "/" +
                (second ? std::string("ok") : Err(second.error()));
     });
     steps.emplace_back("pin missing key", [](Replay& r) {
-        auto result = r.manager().PinKey("diff/absent");
+        auto result = r.manager().pin_key("diff/absent");
         return result ? std::string("ok") : Err(result.error());
     });
 
     // --- deletes ---
     steps.emplace_back("delete", [](Replay& r) {
-        auto result = r.manager().Delete("diff/obj/2");
+        auto result = r.manager().delete_key("diff/obj/2");
         return result ? std::string("ok") : Err(result.error());
     });
     steps.emplace_back("delete again", [](Replay& r) {
-        auto result = r.manager().Delete("diff/obj/2");
+        auto result = r.manager().delete_key("diff/obj/2");
         return result ? std::string("ok") : Err(result.error());
     });
     steps.emplace_back("exist after delete", [](Replay& r) {
-        return r.manager().Exist("diff/obj/2") ? "true" : "false";
+        return r.manager().exist("diff/obj/2") ? "true" : "false";
     });
     steps.emplace_back("replicas after delete", [](Replay& r) {
         return DoReplicaTiers(r, "diff/obj/2");
     });
     steps.emplace_back("delete on wrong tier", [](Replay& r) {
-        auto result = r.manager().Delete("diff/obj/3", r.TierAtRank(1));
+        auto result = r.manager().delete_key("diff/obj/3", r.tier_at_rank(1));
         return result ? std::string("ok") : Err(result.error());
     });
     steps.emplace_back("survives wrong-tier delete", [](Replay& r) {
-        return r.manager().Exist("diff/obj/3") ? "true" : "false";
+        return r.manager().exist("diff/obj/3") ? "true" : "false";
     });
     steps.emplace_back("delete on right tier", [](Replay& r) {
-        auto result = r.manager().Delete("diff/obj/3", r.TierAtRank(0));
+        auto result = r.manager().delete_key("diff/obj/3", r.tier_at_rank(0));
         return result ? std::string("ok") : Err(result.error());
     });
     steps.emplace_back("recreate deleted key", [SMALL](Replay& r) {
@@ -457,7 +460,7 @@ std::vector<Step> BuildTrace() {
     // --- traversal and topology ---
     steps.emplace_back("walk", [](Replay& r) { return DoWalk(r); });
     steps.emplace_back("tier views", [](Replay& r) {
-        auto views = r.manager().GetTierViews();
+        auto views = r.manager().get_tier_views();
         std::sort(views.begin(), views.end(),
                   [](const TierView& lhs, const TierView& rhs) {
                       return lhs.priority > rhs.priority;
@@ -474,38 +477,39 @@ std::vector<Step> BuildTrace() {
 
     // --- route rectification: fires only on a local miss ---
     steps.emplace_back("rectify present key", [](Replay& r) {
-        const uint64_t before = r.RectifyCalls();
-        r.manager().RectifyReadRoute("diff/obj/1");
-        return "delta=" + std::to_string(r.RectifyCalls() - before);
+        const uint64_t before = r.rectify_calls();
+        r.manager().rectify_read_route("diff/obj/1");
+        return "delta=" + std::to_string(r.rectify_calls() - before);
     });
     steps.emplace_back("rectify missing key", [](Replay& r) {
-        const uint64_t before = r.RectifyCalls();
-        r.manager().RectifyReadRoute("diff/absent");
-        return "delta=" + std::to_string(r.RectifyCalls() - before);
+        const uint64_t before = r.rectify_calls();
+        r.manager().rectify_read_route("diff/absent");
+        return "delta=" + std::to_string(r.rectify_calls() - before);
     });
 
     steps.emplace_back("prewrite onto the slow tier", [SMALL](Replay& r) {
-        auto result = r.manager().PreWrite("diff/slow", SMALL, r.TierAtRank(1));
+        auto result =
+            r.manager().pre_write("diff/slow", SMALL, r.tier_at_rank(1));
         if (!result) {
             EXPECT_EQ(result.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
             return Err(result.error());
         }
         ADD_FAILURE() << "PreWrite returned a descriptor for the SSD tier";
-        (void)r.manager().WriteRevoke("diff/slow", result->write_operation_id);
+        (void)r.manager().write_revoke("diff/slow", result->write_operation_id);
         return std::string("ok");
     });
     steps.emplace_back("pin a recreated key", [](Replay& r) {
         const std::string key = "diff/obj/4";
-        auto first = r.manager().PinKey(key);
+        auto first = r.manager().pin_key(key);
         EXPECT_TRUE(first);
         if (!first) return Err(first.error());
         // Keep the old lease alive until the replacement is pinned.
-        auto removed = r.manager().Delete(key);
+        auto removed = r.manager().delete_key(key);
         EXPECT_TRUE(removed);
         if (!removed) return Err(removed.error());
         auto written = DoPut(r, key, 4096);
         EXPECT_EQ(written, "ok");
-        auto again = r.manager().PinKey(key);
+        auto again = r.manager().pin_key(key);
         EXPECT_TRUE(again);
         if (!again) return Err(again.error());
         EXPECT_NE(again->read_operation_id, first->read_operation_id);
@@ -516,14 +520,14 @@ std::vector<Step> BuildTrace() {
 
     // --- teardown ---
     steps.emplace_back("remove all", [](Replay& r) {
-        auto result = r.manager().RemoveAll();
+        auto result = r.manager().remove_all();
         return result ? "ok removed=" + std::to_string(*result)
                       : Err(result.error());
     });
     steps.emplace_back("walk after remove all",
                        [](Replay& r) { return DoWalk(r); });
     steps.emplace_back("remove all again", [](Replay& r) {
-        auto result = r.manager().RemoveAll();
+        auto result = r.manager().remove_all();
         return result ? "ok removed=" + std::to_string(*result)
                       : Err(result.error());
     });
@@ -547,8 +551,8 @@ std::vector<StepResult> RunTrace(const std::vector<Step>& steps,
     for (const auto& step : steps) {
         StepResult result;
         result.answer = step.run(replay);
-        replay.Drain();
-        result.callbacks = replay.TakeCallbacks();
+        replay.drain();
+        result.callbacks = replay.take_callbacks();
         results.push_back(std::move(result));
     }
     return results;

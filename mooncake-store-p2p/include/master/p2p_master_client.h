@@ -46,99 +46,100 @@ class P2PMasterClient final {
     P2PMasterClient(const P2PMasterClient&) = delete;
     P2PMasterClient& operator=(const P2PMasterClient&) = delete;
 
-    [[nodiscard]] ErrorCode Connect(
+    [[nodiscard]] ErrorCode connect(
         const std::string& master_addr = DEFAULT_P2P_MASTER_ADDRESS);
 
-    void SetHeartbeatRpcPort(uint16_t port) { heartbeat_rpc_port_ = port; }
+    void set_heartbeat_rpc_port(uint16_t port) { heartbeat_rpc_port_ = port; }
 
     // Configure before the first Connect; also applies when using the main
     // port.
-    [[nodiscard]] ErrorCode SetHeartbeatRpcTimeoutMs(int32_t timeout_ms);
+    [[nodiscard]] ErrorCode set_heartbeat_rpc_timeout_ms(int32_t timeout_ms);
 
-    [[nodiscard]] tl::expected<bool, ErrorCode> ExistKey(
+    [[nodiscard]] tl::expected<bool, ErrorCode> exist_key(
         std::string_view object_key);
 
-    [[nodiscard]] std::vector<tl::expected<bool, ErrorCode>> BatchExistKey(
+    [[nodiscard]] std::vector<tl::expected<bool, ErrorCode>> batch_exist_key(
         const std::vector<std::string_view>& object_keys);
 
     [[nodiscard]] tl::expected<
         std::unordered_map<UUID, std::vector<std::string>, boost::hash<UUID>>,
         ErrorCode>
-    BatchQueryIp(const std::vector<UUID>& client_ids);
+    batch_query_ip(const std::vector<UUID>& client_ids);
 
     [[nodiscard]] tl::expected<std::vector<P2PClientInfo>, ErrorCode>
-    GetKeyClients(std::string_view key);
+    get_key_clients(std::string_view key);
 
     [[nodiscard]] tl::expected<std::vector<P2PClientInfo>, ErrorCode>
-    ListClients();
+    list_clients();
 
     [[nodiscard]] tl::expected<
         std::unordered_map<std::string, std::vector<P2PRouteDescriptor>>,
         ErrorCode>
-    GetReadRouteByRegex(std::string_view regex);
+    get_read_route_by_regex(std::string_view regex);
 
     [[nodiscard]] tl::expected<std::vector<P2PRouteDescriptor>, ErrorCode>
-    GetReadRoute(std::string_view key, const P2PReadRouteConfig& config);
+    get_read_route(std::string_view key, const P2PReadRouteConfig& config);
 
     [[nodiscard]] async_simple::coro::Lazy<
         tl::expected<std::vector<P2PRouteDescriptor>, ErrorCode>>
-    AsyncGetReadRoute(std::string_view key, const P2PReadRouteConfig& config);
+    async_get_read_route(std::string_view key,
+                         const P2PReadRouteConfig& config);
 
     [[nodiscard]] std::vector<
         tl::expected<std::vector<P2PRouteDescriptor>, ErrorCode>>
-    BatchGetReadRoute(const std::vector<std::string_view>& keys,
-                      const P2PReadRouteConfig& config);
+    batch_get_read_route(const std::vector<std::string_view>& keys,
+                         const P2PReadRouteConfig& config);
 
-    [[nodiscard]] tl::expected<void, ErrorCode> UnmountSegment(
+    [[nodiscard]] tl::expected<void, ErrorCode> unmount_segment(
         const UUID& segment_id);
 
-    [[nodiscard]] tl::expected<P2PClientStatus, ErrorCode> QueryClientStatus(
+    [[nodiscard]] tl::expected<P2PClientStatus, ErrorCode> query_client_status(
         const UUID& client_id);
 
-    [[nodiscard]] tl::expected<P2PHeartbeatResponse, ErrorCode> Heartbeat(
+    [[nodiscard]] tl::expected<P2PHeartbeatResponse, ErrorCode> heartbeat(
         const P2PHeartbeatRequest& req);
 
-    [[nodiscard]] tl::expected<void, ErrorCode> MountSegment(
+    [[nodiscard]] tl::expected<void, ErrorCode> mount_segment(
         const P2PSegment& segment);
 
-    [[nodiscard]] tl::expected<ViewVersionId, ErrorCode> RegisterClient(
+    [[nodiscard]] tl::expected<ViewVersionId, ErrorCode> register_client(
         const P2PRegisterClientRequest& req);
 
-    [[nodiscard]] tl::expected<ViewVersionId, ErrorCode> UnregisterClient(
+    [[nodiscard]] tl::expected<ViewVersionId, ErrorCode> unregister_client(
         const UUID& client_id);
 
     [[nodiscard]] tl::expected<std::vector<P2PWriteCandidate>, ErrorCode>
-    GetWriteRoute(const P2PGetWriteRouteRequest& req);
+    get_write_route(const P2PGetWriteRouteRequest& req);
 
     /**
      * @brief Batch gets write candidate routes for multiple keys in one RPC
      */
     [[nodiscard]] tl::expected<P2PBatchGetWriteRouteResponse, ErrorCode>
-    BatchGetWriteRoute(const P2PBatchGetWriteRouteRequest& req);
+    batch_get_write_route(const P2PBatchGetWriteRouteRequest& req);
 
     /**
      * @brief Publishes a route to master
      */
-    [[nodiscard]] tl::expected<void, ErrorCode> PublishRoute(
+    [[nodiscard]] tl::expected<void, ErrorCode> publish_route(
         const P2PPublishRouteRequest& req);
 
     /**
      * @brief Withdraws a route from master
      */
-    [[nodiscard]] tl::expected<void, ErrorCode> WithdrawRoute(
+    [[nodiscard]] tl::expected<void, ErrorCode> withdraw_route(
         const P2PWithdrawRouteRequest& req);
 
     /**
      * @brief Withdraws routes from multiple segments in one call
      */
-    [[nodiscard]] std::vector<tl::expected<void, ErrorCode>> BatchWithdrawRoute(
-        const P2PBatchWithdrawRouteRequest& req);
+    [[nodiscard]] std::vector<tl::expected<void, ErrorCode>>
+    batch_withdraw_route(const P2PBatchWithdrawRouteRequest& req);
 
     /**
      * @brief Batch sync routes with mixed publish and withdraw operations
      */
     [[nodiscard]] tl::expected<P2PBatchSyncRoutesResponse, ErrorCode>
-    BatchSyncRoutes(const P2PBatchSyncRoutesRequest& req);
+    batch_sync_routes(const P2PBatchSyncRoutesRequest& req);
 
    private:
     // Pool access, invocation and RPC metrics stay with the P2P protocol owner.
@@ -146,7 +147,7 @@ class P2PMasterClient final {
     [[nodiscard]] async_simple::coro::Lazy<tl::expected<ReturnType, ErrorCode>>
     invoke_rpc_async_(Args&&... args) {
         return invoke_rpc_async_with_pool_<ServiceMethod, ReturnType>(
-            client_accessor_.GetClientPool(), std::forward<Args>(args)...);
+            client_accessor_.get_client_pool(), std::forward<Args>(args)...);
     }
 
     template <auto ServiceMethod, typename ReturnType, typename... Args>
@@ -164,7 +165,7 @@ class P2PMasterClient final {
         std::shared_ptr<coro_io::client_pool<coro_rpc::coro_rpc_client>> pool,
         coro_rpc::request_config_t config, Args&&... args) {
         if (metrics_) {
-            metrics_->rpc_count.Inc({RpcNameTraits<ServiceMethod>::value});
+            metrics_->rpc_count.inc({RpcNameTraits<ServiceMethod>::value});
         }
 
         if (!pool) {
@@ -193,7 +194,7 @@ class P2PMasterClient final {
             auto latency =
                 std::chrono::duration_cast<std::chrono::microseconds>(
                     end_time - start_time);
-            metrics_->rpc_latency.Observe({RpcNameTraits<ServiceMethod>::value},
+            metrics_->rpc_latency.observe({RpcNameTraits<ServiceMethod>::value},
                                           latency.count());
         }
         co_return result->result();
@@ -209,10 +210,10 @@ class P2PMasterClient final {
     template <auto ServiceMethod, typename ResultType, typename... Args>
     [[nodiscard]] std::vector<tl::expected<ResultType, ErrorCode>>
     invoke_batch_rpc_(size_t input_size, Args&&... args) {
-        auto pool = client_accessor_.GetClientPool();
+        auto pool = client_accessor_.get_client_pool();
 
         if (metrics_) {
-            metrics_->rpc_count.Inc({RpcNameTraits<ServiceMethod>::value});
+            metrics_->rpc_count.inc({RpcNameTraits<ServiceMethod>::value});
         }
 
         if (!pool) {
@@ -255,7 +256,7 @@ class P2PMasterClient final {
                     auto latency =
                         std::chrono::duration_cast<std::chrono::microseconds>(
                             end_time - start_time);
-                    metrics_->rpc_latency.Observe(
+                    metrics_->rpc_latency.observe(
                         {RpcNameTraits<ServiceMethod>::value}, latency.count());
                 }
                 co_return result->result();
@@ -264,7 +265,7 @@ class P2PMasterClient final {
 
     class RpcClientAccessor {
        public:
-        void SetClientPool(
+        void set_client_pool(
             std::shared_ptr<coro_io::client_pool<coro_rpc::coro_rpc_client>>
                 client_pool) {
             std::lock_guard<std::shared_mutex> lock(client_mutex_);
@@ -272,7 +273,7 @@ class P2PMasterClient final {
         }
 
         std::shared_ptr<coro_io::client_pool<coro_rpc::coro_rpc_client>>
-        GetClientPool() {
+        get_client_pool() {
             std::shared_lock<std::shared_mutex> lock(client_mutex_);
             return client_pool_;
         }
@@ -298,7 +299,7 @@ class P2PMasterClient final {
         try {
             return async_simple::coro::syncAwait(
                 invoke_rpc_async_with_pool_config_<ServiceMethod, ReturnType>(
-                    accessor.GetClientPool(), config,
+                    accessor.get_client_pool(), config,
                     std::forward<Args>(args)...));
         } catch (const std::exception& e) {
             LOG(ERROR) << "P2P master RPC threw: "

@@ -210,9 +210,9 @@ extern "C" int __wrap_redisGetReply(redisContext* ctx, void** reply) {
 TEST(RedisOpLogStoreStandaloneTest, InvalidEndpointReturnsError) {
     RedisOpLogStore store("invalid_endpoint_test", "127.0.0.1:notaport",
                           /*enable_write=*/true, /*poll_interval_ms=*/10);
-    EXPECT_EQ(ErrorCode::INTERNAL_ERROR, store.Init());
+    EXPECT_EQ(ErrorCode::INTERNAL_ERROR, store.init());
 
-    auto factory_store = OpLogStoreFactory::Create(
+    auto factory_store = OpLogStoreFactory::create(
         OpLogStoreType::REDIS, "invalid_endpoint_test", OpLogStoreRole::WRITER,
         "127.0.0.1:notaport",
         /*poll_interval_ms=*/10);
@@ -224,7 +224,7 @@ TEST(RedisOpLogStoreStandaloneTest, EndpointRequiresExplicitPort) {
         RedisOpLogStore store("invalid_endpoint_test", endpoint,
                               /*enable_write=*/true,
                               /*poll_interval_ms=*/10);
-        EXPECT_EQ(ErrorCode::INTERNAL_ERROR, store.Init())
+        EXPECT_EQ(ErrorCode::INTERNAL_ERROR, store.init())
             << "endpoint=" << endpoint;
     }
 }
@@ -339,7 +339,7 @@ class RedisOpLogStoreTest : public ::testing::Test {
         auto store = std::make_unique<RedisOpLogStore>(
             cluster_id_, redis_endpoint_, /*enable_write=*/true,
             /*poll_interval_ms=*/10, redis_password_, redis_username_);
-        EXPECT_EQ(ErrorCode::OK, store->Init());
+        EXPECT_EQ(ErrorCode::OK, store->init());
         return store;
     }
 
@@ -347,7 +347,7 @@ class RedisOpLogStoreTest : public ::testing::Test {
         auto store = std::make_unique<RedisOpLogStore>(
             cluster_id_, redis_endpoint_, /*enable_write=*/false,
             /*poll_interval_ms=*/10, redis_password_, redis_username_);
-        EXPECT_EQ(ErrorCode::OK, store->Init());
+        EXPECT_EQ(ErrorCode::OK, store->init());
         return store;
     }
 
@@ -391,17 +391,17 @@ class RedisOpLogStoreTest : public ::testing::Test {
         max_pipelined_sets.store(0);
         fail_one_pipelined_reply.store(reply_read_failure);
         fail_one_pipelined_status.store(!reply_read_failure);
-        auto& metrics = HAMetricManager::Instance();
+        auto& metrics = HAMetricManager::instance();
         const auto failures_before =
-            metrics.GetOplogRedisPipelineBatchFailuresTotal();
+            metrics.get_oplog_redis_pipeline_batch_failures_total();
         const auto retries_before =
-            metrics.GetOplogRedisPipelineBatchRetriesTotal();
+            metrics.get_oplog_redis_pipeline_batch_retries_total();
 
         // With the initial appends held, four workers cannot drain these
         // entries one at a time; at least one batch must contain multiple SETs.
         for (uint64_t seq = 1; seq <= 40; ++seq) {
             ASSERT_EQ(ErrorCode::OK,
-                      writer->WriteOpLog(make_entry_(seq), false));
+                      writer->write_op_log(make_entry_(seq), false));
         }
         hold_initial_pipeline.store(false);
         const auto deadline =
@@ -420,21 +420,22 @@ class RedisOpLogStoreTest : public ::testing::Test {
         const auto failed_sequence =
             std::stoull(retry_key.substr(retry_key.rfind(':') + 1));
         uint64_t latest = 0;
-        ASSERT_EQ(ErrorCode::OK, writer->GetLatestSequenceId(latest));
+        ASSERT_EQ(ErrorCode::OK, writer->get_latest_sequence_id(latest));
         EXPECT_LT(latest, failed_sequence);
-        ASSERT_EQ(ErrorCode::OK, writer->GetLocalCommittedSequenceId(latest));
+        ASSERT_EQ(ErrorCode::OK,
+                  writer->get_local_committed_sequence_id(latest));
         EXPECT_LT(latest, failed_sequence);
 
         hold_failed_retry.store(false);
-        ASSERT_TRUE(writer->DrainWriting(5000).drained);
+        ASSERT_TRUE(writer->drain_writing(5000).drained);
         // Join before inspecting attempts or disabling tracing.
-        writer->StopWriting();
+        writer->stop_writing();
         EXPECT_GT(max_pipelined_sets.load(), 1u);
         EXPECT_FALSE(fail_one_pipelined_reply.load());
         EXPECT_FALSE(fail_one_pipelined_status.load());
-        EXPECT_GT(metrics.GetOplogRedisPipelineBatchFailuresTotal(),
+        EXPECT_GT(metrics.get_oplog_redis_pipeline_batch_failures_total(),
                   failures_before);
-        EXPECT_GT(metrics.GetOplogRedisPipelineBatchRetriesTotal(),
+        EXPECT_GT(metrics.get_oplog_redis_pipeline_batch_retries_total(),
                   retries_before);
 
         std::vector<std::string> failed_keys;
@@ -452,11 +453,11 @@ class RedisOpLogStoreTest : public ::testing::Test {
         }
 
         auto reader = create_reader_();
-        ASSERT_EQ(ErrorCode::OK, reader->GetLatestSequenceId(latest));
+        ASSERT_EQ(ErrorCode::OK, reader->get_latest_sequence_id(latest));
         EXPECT_EQ(40u, latest);
         for (uint64_t seq = 1; seq <= 40; ++seq) {
             OpLogEntry entry;
-            ASSERT_EQ(ErrorCode::OK, reader->ReadOpLog(seq, entry)) << seq;
+            ASSERT_EQ(ErrorCode::OK, reader->read_op_log(seq, entry)) << seq;
             EXPECT_EQ("payload_" + std::to_string(seq), entry.payload);
         }
     }
@@ -469,79 +470,79 @@ class RedisOpLogStoreTest : public ::testing::Test {
 };
 
 TEST_F(RedisOpLogStoreTest, WriteReadAndLatestSequence) {
-    HAMetricManager::Instance().SetOplogLastSuccessfulWriteTimestampMs(0);
-    HAMetricManager::Instance().SetOplogConsecutiveWriteFailures(7);
+    HAMetricManager::instance().set_oplog_last_successful_write_timestamp_ms(0);
+    HAMetricManager::instance().set_oplog_consecutive_write_failures(7);
 
     auto writer = create_writer_();
-    ASSERT_EQ(ErrorCode::OK, writer->WriteOpLog(make_entry_(1), true));
-    ASSERT_EQ(ErrorCode::OK, writer->WriteOpLog(make_entry_(2), true));
-    EXPECT_GT(
-        HAMetricManager::Instance().GetOplogLastSuccessfulWriteTimestampMs(),
-        0);
-    EXPECT_EQ(0,
-              HAMetricManager::Instance().GetOplogConsecutiveWriteFailures());
+    ASSERT_EQ(ErrorCode::OK, writer->write_op_log(make_entry_(1), true));
+    ASSERT_EQ(ErrorCode::OK, writer->write_op_log(make_entry_(2), true));
+    EXPECT_GT(HAMetricManager::instance()
+                  .get_oplog_last_successful_write_timestamp_ms(),
+              0);
+    EXPECT_EQ(
+        0, HAMetricManager::instance().get_oplog_consecutive_write_failures());
 
     auto reader = create_reader_();
     OpLogEntry entry;
-    ASSERT_EQ(ErrorCode::OK, reader->ReadOpLog(2, entry));
+    ASSERT_EQ(ErrorCode::OK, reader->read_op_log(2, entry));
     EXPECT_EQ(2u, entry.sequence_id);
     EXPECT_EQ("payload_2", entry.payload);
 
     uint64_t latest = 0;
-    ASSERT_EQ(ErrorCode::OK, reader->GetLatestSequenceId(latest));
+    ASSERT_EQ(ErrorCode::OK, reader->get_latest_sequence_id(latest));
     EXPECT_EQ(2u, latest);
 }
 
 TEST_F(RedisOpLogStoreTest, LatestReadsPreserveLocalAppliedMetric) {
     struct StatusResetGuard {
-        ~StatusResetGuard() { HAStatusManager::Instance().Reset(); }
+        ~StatusResetGuard() { HAStatusManager::instance().reset(); }
     } reset_guard;
-    auto& status = HAStatusManager::Instance();
-    auto& metrics = HAMetricManager::Instance();
-    status.Reset();
-    status.Configure(true, cluster_id_, "local");
-    status.SetRoleState("primary", "RUNNING");
+    auto& status = HAStatusManager::instance();
+    auto& metrics = HAMetricManager::instance();
+    status.reset();
+    status.configure(true, cluster_id_, "local");
+    status.set_role_state("primary", "RUNNING");
 
     std::shared_ptr<RedisOpLogStore> writer(create_writer_());
-    ASSERT_EQ(ErrorCode::OK, writer->WriteOpLog(make_entry_(1), true));
-    ASSERT_EQ(ErrorCode::OK, writer->WriteOpLog(make_entry_(2), true));
+    ASSERT_EQ(ErrorCode::OK, writer->write_op_log(make_entry_(1), true));
+    ASSERT_EQ(ErrorCode::OK, writer->write_op_log(make_entry_(2), true));
     OpLogManager manager;
-    manager.SetOpLogStore(writer);
-    ASSERT_EQ(manager.SetInitialSequenceId(2), ErrorCode::OK);
+    manager.set_op_log_store(writer);
+    ASSERT_EQ(manager.set_initial_sequence_id(2), ErrorCode::OK);
     // Leave an allocated entry unpersisted so the two watermarks differ
     // deterministically, without racing an asynchronous Redis writer.
     const auto pending =
-        manager.AllocateEntry(OpType::PUT_END, "pending", "payload");
+        manager.allocate_entry(OpType::PUT_END, "pending", "payload");
     ASSERT_EQ(pending.sequence_id, 3u);
-    const auto persisted = manager.ReadLatestOpLogSequenceId();
+    const auto persisted = manager.read_latest_op_log_sequence_id();
     ASSERT_TRUE(persisted.has_value());
     ASSERT_EQ(*persisted, 2u);
-    status.SetOpLogProgress(manager.GetLastSequenceId(), *persisted);
-    EXPECT_EQ(status.Snapshot().applied_sequence_id, 3u);
-    EXPECT_EQ(status.Snapshot().latest_sequence_id, 2u);
-    EXPECT_EQ(metrics.GetOplogAppliedSequenceId(), 3);
+    status.set_op_log_progress(manager.get_last_sequence_id(), *persisted);
+    EXPECT_EQ(status.snapshot().applied_sequence_id, 3u);
+    EXPECT_EQ(status.snapshot().latest_sequence_id, 2u);
+    EXPECT_EQ(metrics.get_oplog_applied_sequence_id(), 3);
 
     uint64_t latest = 0;
-    ASSERT_EQ(ErrorCode::OK, writer->GetLatestSequenceId(latest));
+    ASSERT_EQ(ErrorCode::OK, writer->get_latest_sequence_id(latest));
     EXPECT_EQ(2u, latest);
-    EXPECT_EQ(metrics.GetOplogLastSequenceId(), 2);
-    EXPECT_EQ(metrics.GetOplogAppliedSequenceId(), 3);
+    EXPECT_EQ(metrics.get_oplog_last_sequence_id(), 2);
+    EXPECT_EQ(metrics.get_oplog_applied_sequence_id(), 3);
     auto reader = create_reader_();
-    ASSERT_EQ(reader->GetLatestSequenceId(latest), ErrorCode::OK);
+    ASSERT_EQ(reader->get_latest_sequence_id(latest), ErrorCode::OK);
     EXPECT_EQ(latest, 2u);
-    EXPECT_EQ(metrics.GetOplogAppliedSequenceId(), 3);
+    EXPECT_EQ(metrics.get_oplog_applied_sequence_id(), 3);
 
-    ASSERT_EQ(manager.PersistEntry(pending, /*sync=*/true), ErrorCode::OK);
-    ASSERT_EQ(writer->GetLatestSequenceId(latest), ErrorCode::OK);
+    ASSERT_EQ(manager.persist_entry(pending, /*sync=*/true), ErrorCode::OK);
+    ASSERT_EQ(writer->get_latest_sequence_id(latest), ErrorCode::OK);
     EXPECT_EQ(latest, 3u);
-    EXPECT_EQ(metrics.GetOplogLastSequenceId(), 3);
-    EXPECT_EQ(metrics.GetOplogAppliedSequenceId(), 3);
+    EXPECT_EQ(metrics.get_oplog_last_sequence_id(), 3);
+    EXPECT_EQ(metrics.get_oplog_applied_sequence_id(), 3);
 }
 
 TEST_F(RedisOpLogStoreTest, OpLogKeysDoNotUseRedisHashTags) {
     auto writer = create_writer_();
-    ASSERT_EQ(ErrorCode::OK, writer->WriteOpLog(make_entry_(1), true));
-    ASSERT_EQ(ErrorCode::OK, writer->RecordSnapshotSequenceId("snap-a", 1));
+    ASSERT_EQ(ErrorCode::OK, writer->write_op_log(make_entry_(1), true));
+    ASSERT_EQ(ErrorCode::OK, writer->record_snapshot_sequence_id("snap-a", 1));
 
     const std::string key_prefix = "mooncake:" + cluster_id_ + ":oplog";
     auto keys = scan_keys_(key_prefix + "*");
@@ -567,12 +568,12 @@ TEST_F(RedisOpLogStoreTest, OpLogKeysDoNotUseRedisHashTags) {
 
 TEST_F(RedisOpLogStoreTest, ReadSinceReturnsOrderedEntries) {
     auto writer = create_writer_();
-    ASSERT_EQ(ErrorCode::OK, writer->WriteOpLog(make_entry_(1), true));
-    ASSERT_EQ(ErrorCode::OK, writer->WriteOpLog(make_entry_(2), true));
-    ASSERT_EQ(ErrorCode::OK, writer->WriteOpLog(make_entry_(3), true));
+    ASSERT_EQ(ErrorCode::OK, writer->write_op_log(make_entry_(1), true));
+    ASSERT_EQ(ErrorCode::OK, writer->write_op_log(make_entry_(2), true));
+    ASSERT_EQ(ErrorCode::OK, writer->write_op_log(make_entry_(3), true));
 
     std::vector<OpLogEntry> entries;
-    ASSERT_EQ(ErrorCode::OK, writer->ReadOpLogSince(1, 10, entries));
+    ASSERT_EQ(ErrorCode::OK, writer->read_op_log_since(1, 10, entries));
     ASSERT_EQ(2u, entries.size());
     EXPECT_EQ(2u, entries[0].sequence_id);
     EXPECT_EQ(3u, entries[1].sequence_id);
@@ -581,36 +582,38 @@ TEST_F(RedisOpLogStoreTest, ReadSinceReturnsOrderedEntries) {
 TEST_F(RedisOpLogStoreTest, ReadSinceKeepsUint64Ordering) {
     auto writer = create_writer_();
     constexpr uint64_t BASE_VALUE = 9007199254740993ULL;
-    ASSERT_EQ(ErrorCode::OK, writer->UpdateLatestSequenceId(BASE_VALUE - 1));
-    ASSERT_EQ(ErrorCode::OK, writer->WriteOpLog(make_entry_(BASE_VALUE), true));
+    ASSERT_EQ(ErrorCode::OK, writer->update_latest_sequence_id(BASE_VALUE - 1));
     ASSERT_EQ(ErrorCode::OK,
-              writer->WriteOpLog(make_entry_(BASE_VALUE + 1), true));
+              writer->write_op_log(make_entry_(BASE_VALUE), true));
     ASSERT_EQ(ErrorCode::OK,
-              writer->WriteOpLog(make_entry_(BASE_VALUE + 2), true));
+              writer->write_op_log(make_entry_(BASE_VALUE + 1), true));
+    ASSERT_EQ(ErrorCode::OK,
+              writer->write_op_log(make_entry_(BASE_VALUE + 2), true));
 
     std::vector<OpLogEntry> entries;
-    ASSERT_EQ(ErrorCode::OK, writer->ReadOpLogSince(BASE_VALUE, 10, entries));
+    ASSERT_EQ(ErrorCode::OK,
+              writer->read_op_log_since(BASE_VALUE, 10, entries));
     ASSERT_EQ(2u, entries.size());
     EXPECT_EQ(BASE_VALUE + 1, entries[0].sequence_id);
     EXPECT_EQ(BASE_VALUE + 2, entries[1].sequence_id);
 
     uint64_t latest = 0;
-    ASSERT_EQ(ErrorCode::OK, writer->GetLatestSequenceId(latest));
+    ASSERT_EQ(ErrorCode::OK, writer->get_latest_sequence_id(latest));
     EXPECT_EQ(BASE_VALUE + 2, latest);
 
     uint64_t max_sequence_id = 0;
-    ASSERT_EQ(ErrorCode::OK, writer->GetMaxSequenceId(max_sequence_id));
+    ASSERT_EQ(ErrorCode::OK, writer->get_max_sequence_id(max_sequence_id));
     EXPECT_EQ(BASE_VALUE + 2, max_sequence_id);
 }
 
 TEST_F(RedisOpLogStoreTest, AsyncWriteEventuallyAdvancesLatest) {
     auto writer = create_writer_();
-    ASSERT_EQ(ErrorCode::OK, writer->WriteOpLog(make_entry_(1), false));
-    ASSERT_EQ(ErrorCode::OK, writer->WriteOpLog(make_entry_(2), false));
+    ASSERT_EQ(ErrorCode::OK, writer->write_op_log(make_entry_(1), false));
+    ASSERT_EQ(ErrorCode::OK, writer->write_op_log(make_entry_(2), false));
 
     uint64_t latest = 0;
     for (int i = 0; i < 100; ++i) {
-        ASSERT_EQ(ErrorCode::OK, writer->GetLatestSequenceId(latest));
+        ASSERT_EQ(ErrorCode::OK, writer->get_latest_sequence_id(latest));
         if (latest == 2) {
             break;
         }
@@ -619,7 +622,7 @@ TEST_F(RedisOpLogStoreTest, AsyncWriteEventuallyAdvancesLatest) {
     EXPECT_EQ(2u, latest);
 
     std::vector<OpLogEntry> entries;
-    ASSERT_EQ(ErrorCode::OK, writer->ReadOpLogSince(0, 10, entries));
+    ASSERT_EQ(ErrorCode::OK, writer->read_op_log_since(0, 10, entries));
     ASSERT_EQ(2u, entries.size());
     EXPECT_EQ(1u, entries[0].sequence_id);
     EXPECT_EQ(2u, entries[1].sequence_id);
@@ -628,12 +631,12 @@ TEST_F(RedisOpLogStoreTest, AsyncWriteEventuallyAdvancesLatest) {
 TEST_F(RedisOpLogStoreTest, DrainWritingWaitsForCommits) {
     std::shared_ptr<RedisOpLogStore> writer(create_writer_());
     OpLogManager manager;
-    manager.SetOpLogStore(writer);
+    manager.set_op_log_store(writer);
 
-    ASSERT_EQ(ErrorCode::OK, writer->WriteOpLog(make_entry_(1), false));
-    ASSERT_EQ(ErrorCode::OK, writer->WriteOpLog(make_entry_(2), false));
+    ASSERT_EQ(ErrorCode::OK, writer->write_op_log(make_entry_(1), false));
+    ASSERT_EQ(ErrorCode::OK, writer->write_op_log(make_entry_(2), false));
 
-    const auto drain = manager.DrainWriting(3000);
+    const auto drain = manager.drain_writing(3000);
     EXPECT_TRUE(drain.drained);
     EXPECT_EQ(2u, drain.committed_sequence_id);
     EXPECT_EQ(2u, drain.max_known_sequence_id);
@@ -641,67 +644,67 @@ TEST_F(RedisOpLogStoreTest, DrainWritingWaitsForCommits) {
 
 TEST_F(RedisOpLogStoreTest, ReadSinceHonorsCommittedLatest) {
     auto writer = create_writer_();
-    ASSERT_EQ(ErrorCode::OK, writer->WriteOpLog(make_entry_(1), true));
-    ASSERT_EQ(ErrorCode::OK, writer->WriteOpLog(make_entry_(2), true));
-    ASSERT_EQ(ErrorCode::OK, writer->UpdateLatestSequenceId(1));
+    ASSERT_EQ(ErrorCode::OK, writer->write_op_log(make_entry_(1), true));
+    ASSERT_EQ(ErrorCode::OK, writer->write_op_log(make_entry_(2), true));
+    ASSERT_EQ(ErrorCode::OK, writer->update_latest_sequence_id(1));
 
     std::vector<OpLogEntry> entries;
-    ASSERT_EQ(ErrorCode::OK, writer->ReadOpLogSince(0, 10, entries));
+    ASSERT_EQ(ErrorCode::OK, writer->read_op_log_since(0, 10, entries));
     ASSERT_EQ(1u, entries.size());
     EXPECT_EQ(1u, entries[0].sequence_id);
 }
 
 TEST_F(RedisOpLogStoreTest, AsyncWriteDoesNotAdvanceLatestPastGap) {
     auto writer = create_writer_();
-    ASSERT_EQ(ErrorCode::OK, writer->WriteOpLog(make_entry_(2), false));
+    ASSERT_EQ(ErrorCode::OK, writer->write_op_log(make_entry_(2), false));
 
     uint64_t latest = 0;
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    ASSERT_EQ(ErrorCode::OK, writer->GetLatestSequenceId(latest));
+    ASSERT_EQ(ErrorCode::OK, writer->get_latest_sequence_id(latest));
     EXPECT_EQ(0u, latest);
 
-    ASSERT_EQ(ErrorCode::OK, writer->WriteOpLog(make_entry_(1), true));
-    ASSERT_EQ(ErrorCode::OK, writer->GetLatestSequenceId(latest));
+    ASSERT_EQ(ErrorCode::OK, writer->write_op_log(make_entry_(1), true));
+    ASSERT_EQ(ErrorCode::OK, writer->get_latest_sequence_id(latest));
     EXPECT_EQ(2u, latest);
 }
 
 TEST_F(RedisOpLogStoreTest, StopWritingAbortsSyncWaitAndRejectsNewWrites) {
     std::shared_ptr<RedisOpLogStore> writer(create_writer_());
     OpLogManager manager;
-    manager.SetOpLogStore(writer);
+    manager.set_op_log_store(writer);
     auto pending = std::async(std::launch::async, [&] {
         // seq=2 cannot commit while seq=1 is missing.
-        return manager.PersistEntry(make_entry_(2), true);
+        return manager.persist_entry(make_entry_(2), true);
     });
     OpLogEntry stored;
     for (int i = 0; i < 200; ++i) {
-        if (writer->ReadOpLog(2, stored) == ErrorCode::OK) break;
+        if (writer->read_op_log(2, stored) == ErrorCode::OK) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     ASSERT_EQ(2u, stored.sequence_id);
-    ASSERT_EQ(1, HAMetricManager::Instance().GetOplogAsyncQueueSize());
+    ASSERT_EQ(1, HAMetricManager::instance().get_oplog_async_queue_size());
     EXPECT_EQ(pending.wait_for(std::chrono::milliseconds(0)),
               std::future_status::timeout);
 
-    manager.RequestStopWriting();
+    manager.request_stop_writing();
     ASSERT_EQ(pending.wait_for(std::chrono::seconds(1)),
               std::future_status::ready);
     EXPECT_EQ(pending.get(), ErrorCode::INTERNAL_ERROR);
-    EXPECT_EQ(manager.PersistEntry(make_entry_(1), true),
+    EXPECT_EQ(manager.persist_entry(make_entry_(1), true),
               ErrorCode::INTERNAL_ERROR);
-    EXPECT_EQ(manager.PersistEntry(make_entry_(1), false),
+    EXPECT_EQ(manager.persist_entry(make_entry_(1), false),
               ErrorCode::INTERNAL_ERROR);
 
     // Concurrent blocking stops and destruction must still join after
-    // RequestStopWriting().
-    auto stop = std::async(std::launch::async, [&] { manager.StopWriting(); });
-    manager.StopWriting();
+    // request_stop_writing().
+    auto stop = std::async(std::launch::async, [&] { manager.stop_writing(); });
+    manager.stop_writing();
     stop.get();
     uint64_t latest = 99;
-    ASSERT_EQ(writer->GetLatestSequenceId(latest), ErrorCode::OK);
+    ASSERT_EQ(writer->get_latest_sequence_id(latest), ErrorCode::OK);
     EXPECT_EQ(0u, latest);
-    EXPECT_EQ(writer->ReadOpLog(1, stored), ErrorCode::OPLOG_ENTRY_NOT_FOUND);
-    EXPECT_EQ(0, HAMetricManager::Instance().GetOplogAsyncQueueSize());
+    EXPECT_EQ(writer->read_op_log(1, stored), ErrorCode::OPLOG_ENTRY_NOT_FOUND);
+    EXPECT_EQ(0, HAMetricManager::instance().get_oplog_async_queue_size());
 }
 
 TEST_F(RedisOpLogStoreTest, NonblockingStopDoesNotWaitForLatestReply) {
@@ -721,22 +724,22 @@ TEST_F(RedisOpLogStoreTest, NonblockingStopDoesNotWaitForLatestReply) {
             ~ReleaseReply() {
                 delayed_latest_reply.store(nullptr);
                 delay.release.set_value();
-                writer.StopWriting();
+                writer.stop_writing();
             }
         } release{delay, *writer};
         delayed_latest_reply.store(&delay);
         pending = std::async(std::launch::async, [&] {
-            return writer->WriteOpLog(make_entry_(1), true);
+            return writer->write_op_log(make_entry_(1), true);
         });
         ASSERT_EQ(entered.wait_for(std::chrono::seconds(2)),
                   std::future_status::ready);
         stop = std::async(std::launch::async,
-                          [&] { writer->RequestStopWriting(); });
+                          [&] { writer->request_stop_writing(); });
         EXPECT_EQ(stop.wait_for(std::chrono::milliseconds(200)),
                   std::future_status::ready);
         cleanup = std::async(std::launch::async, [&] {
             cleanup_started.set_value();
-            writer->StopWriting();
+            writer->stop_writing();
         });
         ASSERT_EQ(cleanup_entered.wait_for(std::chrono::seconds(2)),
                   std::future_status::ready);
@@ -750,11 +753,11 @@ TEST_F(RedisOpLogStoreTest, NonblockingStopDoesNotWaitForLatestReply) {
     // The latest command already in flight may succeed despite cancellation.
     const auto result = pending.get();
     EXPECT_TRUE(result == ErrorCode::OK || result == ErrorCode::INTERNAL_ERROR);
-    EXPECT_EQ(writer->WriteOpLog(make_entry_(2), true),
+    EXPECT_EQ(writer->write_op_log(make_entry_(2), true),
               ErrorCode::INTERNAL_ERROR);
-    EXPECT_EQ(writer->WriteOpLog(make_entry_(2), false),
+    EXPECT_EQ(writer->write_op_log(make_entry_(2), false),
               ErrorCode::INTERNAL_ERROR);
-    EXPECT_EQ(HAMetricManager::Instance().GetOplogAsyncQueueSize(), 0);
+    EXPECT_EQ(HAMetricManager::instance().get_oplog_async_queue_size(), 0);
 }
 
 TEST_F(RedisOpLogStoreTest, DrainWritingReturnsAfterLeaseLossStopRequest) {
@@ -762,27 +765,27 @@ TEST_F(RedisOpLogStoreTest, DrainWritingReturnsAfterLeaseLossStopRequest) {
     // seq=2 cannot commit while seq=1 is missing, so the writer keeps it
     // inflight and a drain cannot complete normally.
     auto pending = std::async(std::launch::async, [&] {
-        return writer->WriteOpLog(make_entry_(2), true);
+        return writer->write_op_log(make_entry_(2), true);
     });
     OpLogEntry stored;
     for (int i = 0; i < 200; ++i) {
-        if (writer->ReadOpLog(2, stored) == ErrorCode::OK) break;
+        if (writer->read_op_log(2, stored) == ErrorCode::OK) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     ASSERT_EQ(2u, stored.sequence_id);
-    ASSERT_EQ(1, HAMetricManager::Instance().GetOplogAsyncQueueSize());
+    ASSERT_EQ(1, HAMetricManager::instance().get_oplog_async_queue_size());
     EXPECT_EQ(pending.wait_for(std::chrono::milliseconds(0)),
               std::future_status::timeout);
 
     auto draining = std::async(std::launch::async,
-                               [&] { return writer->DrainWriting(5000); });
+                               [&] { return writer->drain_writing(5000); });
     EXPECT_EQ(draining.wait_for(std::chrono::milliseconds(200)),
               std::future_status::timeout);
 
     // A lost lease cancels the writer while the active stepdown drain is in
     // progress. The drain must return promptly instead of waiting for a
     // timeout.
-    writer->RequestStopWriting();
+    writer->request_stop_writing();
     ASSERT_EQ(draining.wait_for(std::chrono::seconds(1)),
               std::future_status::ready);
     EXPECT_FALSE(draining.get().drained);
@@ -790,29 +793,29 @@ TEST_F(RedisOpLogStoreTest, DrainWritingReturnsAfterLeaseLossStopRequest) {
     EXPECT_EQ(pending.wait_for(std::chrono::seconds(1)),
               std::future_status::ready);
     EXPECT_EQ(pending.get(), ErrorCode::INTERNAL_ERROR);
-    writer->StopWriting();
+    writer->stop_writing();
 }
 
 TEST_F(RedisOpLogStoreTest,
        CancelledWriterDoesNotReportPendingWritesAsDrained) {
     auto writer = create_writer_();
     // A missing seq=1 keeps seq=2 uncommitted without relying on Redis timing.
-    ASSERT_EQ(writer->WriteOpLog(make_entry_(2), false), ErrorCode::OK);
+    ASSERT_EQ(writer->write_op_log(make_entry_(2), false), ErrorCode::OK);
     const auto start = std::chrono::steady_clock::now();
-    const auto timed_out = writer->DrainWriting(50);
+    const auto timed_out = writer->drain_writing(50);
     EXPECT_FALSE(timed_out.drained);
     EXPECT_EQ(timed_out.inflight_count, 1u);
     EXPECT_LT(std::chrono::steady_clock::now() - start,
               std::chrono::seconds(1));
 
     // Cancellation can precede entry to DrainWriting, not only interrupt it.
-    writer->RequestStopWriting();
-    const auto cancelled = writer->DrainWriting(5000);
+    writer->request_stop_writing();
+    const auto cancelled = writer->drain_writing(5000);
     EXPECT_FALSE(cancelled.drained);
     EXPECT_EQ(cancelled.inflight_count, 1u);
     EXPECT_EQ(cancelled.committed_sequence_id, 0u);
     EXPECT_EQ(cancelled.max_known_sequence_id, 2u);
-    writer->StopWriting();
+    writer->stop_writing();
 }
 
 TEST_F(RedisOpLogStoreTest, StopRacesWithSyncWaitAndIdleWorkers) {
@@ -821,13 +824,13 @@ TEST_F(RedisOpLogStoreTest, StopRacesWithSyncWaitAndIdleWorkers) {
         auto writer = create_writer_();
         // A missing seq=1 keeps seq=2 uncommitted, even if it reaches Redis.
         auto pending = std::async(std::launch::async, [&] {
-            return writer->WriteOpLog(make_entry_(2), true);
+            return writer->write_op_log(make_entry_(2), true);
         });
         std::this_thread::yield();
-        writer->RequestStopWriting();
+        writer->request_stop_writing();
         EXPECT_EQ(pending.wait_for(std::chrono::seconds(1)),
                   std::future_status::ready);
-        writer->StopWriting();
+        writer->stop_writing();
         EXPECT_EQ(pending.get(), ErrorCode::INTERNAL_ERROR);
     }
 }
@@ -835,7 +838,7 @@ TEST_F(RedisOpLogStoreTest, StopRacesWithSyncWaitAndIdleWorkers) {
 TEST_F(RedisOpLogStoreTest, StopWritingWhileEntriesAreBeingPersisted) {
     auto writer = create_writer_();
     const auto first = make_entry_(1);
-    ASSERT_EQ(writer->WriteOpLog(first, true), ErrorCode::OK);
+    ASSERT_EQ(writer->write_op_log(first, true), ErrorCode::OK);
     std::promise<void> producer_ready;
     auto ready = producer_ready.get_future();
     std::future<ErrorCode> producer;
@@ -843,7 +846,7 @@ TEST_F(RedisOpLogStoreTest, StopWritingWhileEntriesAreBeingPersisted) {
         // Stop on every exit before the producer future is joined/destroyed.
         struct StopWriter {
             RedisOpLogStore& writer;
-            ~StopWriter() { writer.StopWriting(); }
+            ~StopWriter() { writer.stop_writing(); }
         } cleanup{*writer};
         producer = std::async(std::launch::async, [&] {
             const auto deadline =
@@ -851,7 +854,8 @@ TEST_F(RedisOpLogStoreTest, StopWritingWhileEntriesAreBeingPersisted) {
             // Missing seq=2 keeps the committed prefix at 1 while writes run.
             for (uint64_t seq = 3; std::chrono::steady_clock::now() < deadline;
                  ++seq) {
-                const auto result = writer->WriteOpLog(make_entry_(seq), false);
+                const auto result =
+                    writer->write_op_log(make_entry_(seq), false);
                 if (result != ErrorCode::OK) return result;
                 if (seq == 102) producer_ready.set_value();
                 // Stay below queue capacity until stop rejects a write.
@@ -864,13 +868,13 @@ TEST_F(RedisOpLogStoreTest, StopWritingWhileEntriesAreBeingPersisted) {
                   std::future_status::ready);
         OpLogEntry persisted;
         for (int i = 0; i < 200; ++i) {
-            if (writer->ReadOpLog(3, persisted) == ErrorCode::OK) break;
+            if (writer->read_op_log(3, persisted) == ErrorCode::OK) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         ASSERT_EQ(persisted.sequence_id, 3u);
         EXPECT_EQ(producer.wait_for(std::chrono::milliseconds(0)),
                   std::future_status::timeout);
-        writer->RequestStopWriting();
+        writer->request_stop_writing();
         ASSERT_EQ(producer.wait_for(std::chrono::seconds(2)),
                   std::future_status::ready);
         EXPECT_EQ(producer.get(), ErrorCode::INTERNAL_ERROR);
@@ -881,16 +885,16 @@ TEST_F(RedisOpLogStoreTest, StopWritingWhileEntriesAreBeingPersisted) {
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     EXPECT_EQ(scan_keys_(pattern).size(), count);
     uint64_t latest = 0;
-    ASSERT_EQ(writer->GetLatestSequenceId(latest), ErrorCode::OK);
+    ASSERT_EQ(writer->get_latest_sequence_id(latest), ErrorCode::OK);
     EXPECT_EQ(latest, 1u);
     OpLogEntry stored;
-    ASSERT_EQ(writer->ReadOpLog(1, stored), ErrorCode::OK);
+    ASSERT_EQ(writer->read_op_log(1, stored), ErrorCode::OK);
     EXPECT_EQ(stored.payload, first.payload);
-    EXPECT_EQ(writer->WriteOpLog(make_entry_(2), true),
+    EXPECT_EQ(writer->write_op_log(make_entry_(2), true),
               ErrorCode::INTERNAL_ERROR);
-    EXPECT_EQ(writer->WriteOpLog(make_entry_(2), false),
+    EXPECT_EQ(writer->write_op_log(make_entry_(2), false),
               ErrorCode::INTERNAL_ERROR);
-    EXPECT_EQ(HAMetricManager::Instance().GetOplogAsyncQueueSize(), 0);
+    EXPECT_EQ(HAMetricManager::instance().get_oplog_async_queue_size(), 0);
 }
 
 TEST_F(RedisOpLogStoreTest, PipelineReplyReadFailureRetriesWholeBatch) {
@@ -904,18 +908,18 @@ TEST_F(RedisOpLogStoreTest, PipelineNonOkReplyRetriesOnlyFailedEntry) {
 TEST_F(RedisOpLogStoreTest, LatestWriteFailureRetriesWithoutNewEntry) {
     auto writer = create_writer_();
     fail_one_latest_write.store(true);
-    ASSERT_EQ(ErrorCode::OK, writer->WriteOpLog(make_entry_(1), true));
+    ASSERT_EQ(ErrorCode::OK, writer->write_op_log(make_entry_(1), true));
     EXPECT_FALSE(fail_one_latest_write.load());
 
     uint64_t latest = 0;
-    ASSERT_EQ(ErrorCode::OK, writer->GetLatestSequenceId(latest));
+    ASSERT_EQ(ErrorCode::OK, writer->get_latest_sequence_id(latest));
     EXPECT_EQ(1u, latest);
 }
 
 TEST_F(RedisOpLogStoreTest, RejectsInvalidWriteBatchSize) {
     for (size_t batch_size :
          {size_t{0}, MAX_REDIS_OP_LOG_WRITE_BATCH_SIZE + 1}) {
-        auto writer = OpLogStoreFactory::Create(
+        auto writer = OpLogStoreFactory::create(
             OpLogStoreType::REDIS, cluster_id_, OpLogStoreRole::WRITER,
             redis_endpoint_, /*poll_interval_ms=*/10, redis_password_,
             redis_username_, /*db_index=*/0,
@@ -926,7 +930,7 @@ TEST_F(RedisOpLogStoreTest, RejectsInvalidWriteBatchSize) {
 }
 
 TEST_F(RedisOpLogStoreTest, ConfiguredBatchSizeAboveDefaultIsUsed) {
-    auto writer = OpLogStoreFactory::Create(
+    auto writer = OpLogStoreFactory::create(
         OpLogStoreType::REDIS, cluster_id_, OpLogStoreRole::WRITER,
         redis_endpoint_, /*poll_interval_ms=*/10, redis_password_,
         redis_username_, /*db_index=*/0,
@@ -943,16 +947,16 @@ TEST_F(RedisOpLogStoreTest, ConfiguredBatchSizeAboveDefaultIsUsed) {
     // Hold each worker's first append until enough entries are queued to
     // require a batch larger than the default, regardless of scheduling.
     for (uint64_t seq = 2; seq <= 1000; ++seq) {
-        ASSERT_EQ(ErrorCode::OK, writer->WriteOpLog(make_entry_(seq), false));
+        ASSERT_EQ(ErrorCode::OK, writer->write_op_log(make_entry_(seq), false));
     }
     hold_initial_pipeline.store(false);
-    ASSERT_EQ(ErrorCode::OK, writer->WriteOpLog(make_entry_(1), true));
-    ASSERT_TRUE(writer->DrainWriting(10000).drained);
-    writer->StopWriting();
+    ASSERT_EQ(ErrorCode::OK, writer->write_op_log(make_entry_(1), true));
+    ASSERT_TRUE(writer->drain_writing(10000).drained);
+    writer->stop_writing();
 
     auto reader = create_reader_();
     uint64_t latest = 0;
-    ASSERT_EQ(ErrorCode::OK, reader->GetLatestSequenceId(latest));
+    ASSERT_EQ(ErrorCode::OK, reader->get_latest_sequence_id(latest));
     EXPECT_EQ(1000u, latest);
     EXPECT_GT(max_pipelined_sets.load(), 64u);
     EXPECT_LE(max_pipelined_sets.load(), 128u);
@@ -969,14 +973,14 @@ class RedisOpLogDoctorTest : public RedisOpLogStoreTest {
             admin_.get(), redis_username_, redis_password_));
         user_ = cluster_id_ + "_doctor";
         ASSERT_TRUE(allow_entries_("*[3-9]"));
-        status_.Reset();
-        status_.Configure(true, cluster_id_, "test-primary", 1);
-        status_.SetLeader("test-primary", 1);
-        status_.SetMasterView("test-primary", 1);
-        status_.SetRoleState("primary", "RUNNING");
+        status_.reset();
+        status_.configure(true, cluster_id_, "test-primary", 1);
+        status_.set_leader("test-primary", 1);
+        status_.set_master_view("test-primary", 1);
+        status_.set_role_state("primary", "RUNNING");
         writer_ = std::make_unique<RedisOpLogStore>(
             cluster_id_, redis_endpoint_, true, 10, "doctor-test", user_);
-        ASSERT_EQ(writer_->Init(), ErrorCode::OK);
+        ASSERT_EQ(writer_->init(), ErrorCode::OK);
     }
 
     void TearDown() override {
@@ -985,7 +989,7 @@ class RedisOpLogDoctorTest : public RedisOpLogStoreTest {
             RedisReplyPtr reply((redisReply*)redisCommand(
                 admin_.get(), "ACL DELUSER %s", user_.c_str()));
         }
-        status_.Reset();
+        status_.reset();
         RedisOpLogStoreTest::TearDown();
     }
 
@@ -1012,7 +1016,7 @@ class RedisOpLogDoctorTest : public RedisOpLogStoreTest {
     }
 
     bool has_failure_count_(size_t count) {
-        const auto report = status_.SerializeDoctorJson();
+        const auto report = status_.serialize_doctor_json();
         return count == 0
                    ? report.find("OPLOG_WRITE_FAILED") == std::string::npos
                    : report.find("unrecovered_writes=" +
@@ -1020,11 +1024,11 @@ class RedisOpLogDoctorTest : public RedisOpLogStoreTest {
     }
 
     bool has_latest_stall_() {
-        return status_.SerializeDoctorJson().find("OPLOG_LATEST_STALLED") !=
+        return status_.serialize_doctor_json().find("OPLOG_LATEST_STALLED") !=
                std::string::npos;
     }
 
-    HAStatusManager& status_{HAStatusManager::Instance()};
+    HAStatusManager& status_{HAStatusManager::instance()};
     std::unique_ptr<redisContext, decltype(&redisFree)> admin_{nullptr,
                                                                &redisFree};
     std::string user_;
@@ -1032,43 +1036,44 @@ class RedisOpLogDoctorTest : public RedisOpLogStoreTest {
 };
 
 TEST_F(RedisOpLogDoctorTest, StopWritingPreventsRetryAfterRedisRecovers) {
-    auto& metrics = HAMetricManager::Instance();
-    const auto retries = metrics.GetOplogWriteRetriesTotal();
+    auto& metrics = HAMetricManager::instance();
+    const auto retries = metrics.get_oplog_write_retries_total();
     std::future<ErrorCode> pending;
     {
         // Also cancel the synchronous write before future destruction on
         // ASSERT.
         struct StopWriter {
             RedisOpLogStore& writer;
-            ~StopWriter() { writer.StopWriting(); }
+            ~StopWriter() { writer.stop_writing(); }
         } cleanup{*writer_};
         pending = std::async(std::launch::async, [&] {
-            return writer_->WriteOpLog(make_entry_(1), true);
+            return writer_->write_op_log(make_entry_(1), true);
         });
         // The fixture denies seq=1. Observe a failed retry, not only admission.
         ASSERT_TRUE(wait_until_([&] {
-            return metrics.GetOplogWriteRetriesTotal() >= retries + 2;
+            return metrics.get_oplog_write_retries_total() >= retries + 2;
         }));
         EXPECT_TRUE(has_failure_count_(1));
-        writer_->RequestStopWriting();
+        writer_->request_stop_writing();
         ASSERT_EQ(pending.wait_for(std::chrono::seconds(1)),
                   std::future_status::ready);
         EXPECT_EQ(pending.get(), ErrorCode::INTERNAL_ERROR);
     }
     // Restore access only after joining: an in-flight SET may otherwise
     // succeed.
-    const auto stopped_retries = metrics.GetOplogWriteRetriesTotal();
+    const auto stopped_retries = metrics.get_oplog_write_retries_total();
     ASSERT_TRUE(allow_entries_("*"));
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    EXPECT_EQ(metrics.GetOplogWriteRetriesTotal(), stopped_retries);
+    EXPECT_EQ(metrics.get_oplog_write_retries_total(), stopped_retries);
     OpLogEntry stored;
-    EXPECT_EQ(writer_->ReadOpLog(1, stored), ErrorCode::OPLOG_ENTRY_NOT_FOUND);
+    EXPECT_EQ(writer_->read_op_log(1, stored),
+              ErrorCode::OPLOG_ENTRY_NOT_FOUND);
     uint64_t latest = 99;
-    ASSERT_EQ(writer_->GetLatestSequenceId(latest), ErrorCode::OK);
+    ASSERT_EQ(writer_->get_latest_sequence_id(latest), ErrorCode::OK);
     EXPECT_EQ(latest, 0u);
-    EXPECT_EQ(writer_->WriteOpLog(make_entry_(2), false),
+    EXPECT_EQ(writer_->write_op_log(make_entry_(2), false),
               ErrorCode::INTERNAL_ERROR);
-    EXPECT_EQ(metrics.GetOplogAsyncQueueSize(), 0);
+    EXPECT_EQ(metrics.get_oplog_async_queue_size(), 0);
 }
 
 TEST_F(RedisOpLogDoctorTest, CommitFailureReportsReasonAndClearsOnRecovery) {
@@ -1077,12 +1082,12 @@ TEST_F(RedisOpLogDoctorTest, CommitFailureReportsReasonAndClearsOnRecovery) {
         admin_.get(), "ACL SETUSER %s resetkeys ~mooncake:%s:oplog:entry:*",
         user_.c_str(), cluster_id_.c_str()));
     ASSERT_TRUE(reply && reply->type == REDIS_REPLY_STATUS);
-    ASSERT_EQ(writer_->WriteOpLog(make_entry_(1), false), ErrorCode::OK);
+    ASSERT_EQ(writer_->write_op_log(make_entry_(1), false), ErrorCode::OK);
     ASSERT_TRUE(wait_until_([&] {
-        return status_.SerializeDoctorJson().find("OPLOG_COMMIT_FAILED") !=
+        return status_.serialize_doctor_json().find("OPLOG_COMMIT_FAILED") !=
                std::string::npos;
     }));
-    const auto report = status_.GetDoctorReport();
+    const auto report = status_.get_doctor_report();
     const auto failure = std::find_if(
         report.issues.begin(), report.issues.end(),
         [](const auto& issue) { return issue.code == "OPLOG_COMMIT_FAILED"; });
@@ -1093,43 +1098,44 @@ TEST_F(RedisOpLogDoctorTest, CommitFailureReportsReasonAndClearsOnRecovery) {
     ASSERT_TRUE(allow_entries_("*"));
     ASSERT_TRUE(wait_until_([&] {
         uint64_t committed = 0;
-        return writer_->GetLocalCommittedSequenceId(committed) ==
+        return writer_->get_local_committed_sequence_id(committed) ==
                    ErrorCode::OK &&
                committed == 1;
     }));
-    EXPECT_EQ(status_.SerializeDoctorJson().find("OPLOG_COMMIT_FAILED"),
+    EXPECT_EQ(status_.serialize_doctor_json().find("OPLOG_COMMIT_FAILED"),
               std::string::npos);
 }
 
 TEST_F(RedisOpLogDoctorTest, LatestStallSurvivesRetriesAndNewEntries) {
     // The fixture's ACL keeps seq=1 failing, so new work cannot advance latest.
-    ASSERT_EQ(writer_->WriteOpLog(make_entry_(1), false), ErrorCode::OK);
+    ASSERT_EQ(writer_->write_op_log(make_entry_(1), false), ErrorCode::OK);
     ASSERT_TRUE(wait_until_([&] { return has_latest_stall_(); }));
     const auto retries =
-        HAMetricManager::Instance().GetOplogWriteRetriesTotal();
-    ASSERT_EQ(writer_->WriteOpLog(make_entry_(3), false), ErrorCode::OK);
+        HAMetricManager::instance().get_oplog_write_retries_total();
+    ASSERT_EQ(writer_->write_op_log(make_entry_(3), false), ErrorCode::OK);
     OpLogEntry entry;
     ASSERT_TRUE(wait_until_([&] {
-        return writer_->ReadOpLog(3, entry) == ErrorCode::OK &&
-               HAMetricManager::Instance().GetOplogWriteRetriesTotal() >
+        return writer_->read_op_log(3, entry) == ErrorCode::OK &&
+               HAMetricManager::instance().get_oplog_write_retries_total() >
                    retries;
     }));
     EXPECT_TRUE(has_failure_count_(1));
     EXPECT_TRUE(has_latest_stall_());
     uint64_t latest = 0;
-    ASSERT_EQ(writer_->GetLocalCommittedSequenceId(latest), ErrorCode::OK);
+    ASSERT_EQ(writer_->get_local_committed_sequence_id(latest), ErrorCode::OK);
     EXPECT_EQ(latest, 0u);
 
     ASSERT_TRUE(allow_entries_("*"));
     ASSERT_TRUE(wait_until_([&] {
-        return writer_->GetLocalCommittedSequenceId(latest) == ErrorCode::OK &&
+        return writer_->get_local_committed_sequence_id(latest) ==
+                   ErrorCode::OK &&
                latest == 1;
     }));
     EXPECT_FALSE(
         has_latest_stall_());  // Progress resets the timer, not new work.
     ASSERT_TRUE(wait_until_([&] { return has_latest_stall_(); }));
     EXPECT_TRUE(has_failure_count_(0));  // Seq=3 still waits for missing seq=2.
-    ASSERT_EQ(writer_->WriteOpLog(make_entry_(2), true), ErrorCode::OK);
+    ASSERT_EQ(writer_->write_op_log(make_entry_(2), true), ErrorCode::OK);
     EXPECT_FALSE(has_latest_stall_());
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
     EXPECT_FALSE(
@@ -1137,21 +1143,21 @@ TEST_F(RedisOpLogDoctorTest, LatestStallSurvivesRetriesAndNewEntries) {
 }
 
 TEST_F(RedisOpLogDoctorTest, CommittedRewritesDoNotStartLatestStallTimer) {
-    ASSERT_EQ(writer_->UpdateLatestSequenceId(1), ErrorCode::OK);
-    ASSERT_EQ(writer_->WriteOpLog(make_entry_(1), false), ErrorCode::OK);
+    ASSERT_EQ(writer_->update_latest_sequence_id(1), ErrorCode::OK);
+    ASSERT_EQ(writer_->write_op_log(make_entry_(1), false), ErrorCode::OK);
     ASSERT_TRUE(wait_until_([&] { return has_failure_count_(1); }));
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
     EXPECT_FALSE(
         has_latest_stall_());  // Even a failed rewrite needs no advance.
 
-    ASSERT_EQ(writer_->WriteOpLog(make_entry_(2), false), ErrorCode::OK);
+    ASSERT_EQ(writer_->write_op_log(make_entry_(2), false), ErrorCode::OK);
     EXPECT_FALSE(has_latest_stall_());
     ASSERT_TRUE(wait_until_([&] { return has_latest_stall_(); }));
     ASSERT_TRUE(allow_entries_("*"));
-    ASSERT_TRUE(writer_->DrainWriting(3000).drained);
+    ASSERT_TRUE(writer_->drain_writing(3000).drained);
     EXPECT_FALSE(has_latest_stall_());
     // Preserve the old test's coverage of successful committed rewrites too.
-    ASSERT_EQ(writer_->WriteOpLog(make_entry_(2), true), ErrorCode::OK);
+    ASSERT_EQ(writer_->write_op_log(make_entry_(2), true), ErrorCode::OK);
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
     EXPECT_FALSE(has_latest_stall_());
 }
@@ -1170,20 +1176,20 @@ TEST_F(RedisOpLogDoctorTest, LatestStallIsReadableWhileRedisReplyIsBlocked) {
             ~ReleaseReply() {
                 delayed_latest_reply.store(nullptr);
                 delay.release.set_value();
-                writer.StopWriting();
+                writer.stop_writing();
             }
         } cleanup{delay, *writer_};
         delayed_latest_reply.store(&delay);
-        ASSERT_EQ(writer_->WriteOpLog(make_entry_(1), false), ErrorCode::OK);
+        ASSERT_EQ(writer_->write_op_log(make_entry_(1), false), ErrorCode::OK);
         ASSERT_EQ(entered.wait_for(std::chrono::seconds(2)),
                   std::future_status::ready);
         std::this_thread::sleep_for(std::chrono::milliseconds(1100));
         diagnosis = std::async(std::launch::async,
-                               [&] { return status_.SerializeDoctorJson(); });
+                               [&] { return status_.serialize_doctor_json(); });
         EXPECT_EQ(diagnosis.wait_for(std::chrono::milliseconds(200)),
                   std::future_status::ready);
         stop = std::async(std::launch::async,
-                          [&] { writer_->RequestStopWriting(); });
+                          [&] { writer_->request_stop_writing(); });
         EXPECT_EQ(stop.wait_for(std::chrono::milliseconds(200)),
                   std::future_status::ready);
     }
@@ -1194,67 +1200,68 @@ TEST_F(RedisOpLogDoctorTest, LatestStallIsReadableWhileRedisReplyIsBlocked) {
 
 TEST_F(RedisOpLogDoctorTest, TracksFailuresUntilEachEntryRecovers) {
     const auto retries =
-        HAMetricManager::Instance().GetOplogWriteRetriesTotal();
-    ASSERT_EQ(writer_->WriteOpLog(make_entry_(1), false), ErrorCode::OK);
-    ASSERT_EQ(writer_->WriteOpLog(make_entry_(2), false), ErrorCode::OK);
+        HAMetricManager::instance().get_oplog_write_retries_total();
+    ASSERT_EQ(writer_->write_op_log(make_entry_(1), false), ErrorCode::OK);
+    ASSERT_EQ(writer_->write_op_log(make_entry_(2), false), ErrorCode::OK);
     ASSERT_TRUE(wait_until_([&] {
-        return HAMetricManager::Instance().GetOplogWriteRetriesTotal() >=
+        return HAMetricManager::instance().get_oplog_write_retries_total() >=
                retries + 6;
     }));
     EXPECT_TRUE(
         has_failure_count_(2));  // Repeated retries do not add failures.
-    ASSERT_EQ(writer_->WriteOpLog(make_entry_(3), false), ErrorCode::OK);
+    ASSERT_EQ(writer_->write_op_log(make_entry_(3), false), ErrorCode::OK);
     OpLogEntry entry;
     ASSERT_TRUE(wait_until_(
-        [&] { return writer_->ReadOpLog(3, entry) == ErrorCode::OK; }));
+        [&] { return writer_->read_op_log(3, entry) == ErrorCode::OK; }));
     EXPECT_TRUE(
         has_failure_count_(2));  // Another worker's success cannot clear it.
 
     ASSERT_TRUE(allow_entries_("*[2-9]"));
     ASSERT_TRUE(wait_until_([&] { return has_failure_count_(1); }));
-    EXPECT_NE(status_.SerializeDoctorJson().find("degraded"),
+    EXPECT_NE(status_.serialize_doctor_json().find("degraded"),
               std::string::npos);
     // Leave seq=5 waiting for missing seq=4, so recovery need not drain the
     // queue.
-    ASSERT_EQ(writer_->WriteOpLog(make_entry_(5), false), ErrorCode::OK);
+    ASSERT_EQ(writer_->write_op_log(make_entry_(5), false), ErrorCode::OK);
     ASSERT_TRUE(allow_entries_("*"));
     ASSERT_TRUE(wait_until_([&] { return has_failure_count_(0); }));
-    EXPECT_GT(HAMetricManager::Instance().GetOplogAsyncQueueSize(), 0);
-    EXPECT_NE(status_.SerializeDoctorJson().find("\"ok\""), std::string::npos);
+    EXPECT_GT(HAMetricManager::instance().get_oplog_async_queue_size(), 0);
+    EXPECT_NE(status_.serialize_doctor_json().find("\"ok\""),
+              std::string::npos);
 }
 
 TEST_F(RedisOpLogDoctorTest, ClearsDroppedAndStoppedFailuresIndependently) {
-    ASSERT_EQ(writer_->WriteOpLog(make_entry_(1, "required"), false),
+    ASSERT_EQ(writer_->write_op_log(make_entry_(1, "required"), false),
               ErrorCode::OK);
-    ASSERT_EQ(writer_->WriteOpLog(
+    ASSERT_EQ(writer_->write_op_log(
                   make_entry_(2, "optional", OP_TYPE_PUBLISH_ROUTE), false),
               ErrorCode::OK);
     ASSERT_TRUE(wait_until_([&] { return has_failure_count_(2); }));
     ASSERT_TRUE(wait_until_([&] {
-        return HAMetricManager::Instance().GetOplogAsyncQueueSize() == 1;
+        return HAMetricManager::instance().get_oplog_async_queue_size() == 1;
     }));
     EXPECT_TRUE(has_failure_count_(1));
-    writer_->StopWriting();
+    writer_->stop_writing();
     EXPECT_TRUE(has_failure_count_(0));
 }
 
 TEST_F(RedisOpLogDoctorTest, DroppingLastFailedEntryClearsIssue) {
-    ASSERT_EQ(writer_->WriteOpLog(
+    ASSERT_EQ(writer_->write_op_log(
                   make_entry_(1, "optional", OP_TYPE_PUBLISH_ROUTE), false),
               ErrorCode::OK);
     ASSERT_TRUE(wait_until_([&] { return has_failure_count_(1); }));
     ASSERT_TRUE(wait_until_([&] {
-        return HAMetricManager::Instance().GetOplogAsyncQueueSize() == 0;
+        return HAMetricManager::instance().get_oplog_async_queue_size() == 0;
     }));
     EXPECT_TRUE(has_failure_count_(0));
     uint64_t latest = 0;
-    ASSERT_EQ(writer_->GetLocalCommittedSequenceId(latest), ErrorCode::OK);
+    ASSERT_EQ(writer_->get_local_committed_sequence_id(latest), ErrorCode::OK);
     EXPECT_EQ(latest, 0u);
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
     EXPECT_FALSE(has_latest_stall_());  // A dropped-only tail is idle.
     ASSERT_TRUE(allow_entries_("*"));
-    ASSERT_EQ(writer_->WriteOpLog(make_entry_(2), true), ErrorCode::OK);
-    ASSERT_EQ(writer_->GetLocalCommittedSequenceId(latest), ErrorCode::OK);
+    ASSERT_EQ(writer_->write_op_log(make_entry_(2), true), ErrorCode::OK);
+    ASSERT_EQ(writer_->get_local_committed_sequence_id(latest), ErrorCode::OK);
     EXPECT_EQ(latest, 2u);  // Later progress can bridge the allowed hole.
     EXPECT_FALSE(has_latest_stall_());
 }
@@ -1266,32 +1273,32 @@ TEST_F(RedisOpLogStoreTest, BypassOverflowCreatesReadableGap) {
         /*db_index=*/0, /*async_queue_max_entries=*/1,
         OpLogAsyncQueueOverflowMode::BYPASS,
         /*best_effort_max_retries=*/3);
-    ASSERT_EQ(ErrorCode::OK, writer->Init());
+    ASSERT_EQ(ErrorCode::OK, writer->init());
 
     // seq=2 is persisted but retained in-flight because seq=1 is missing,
     // making the one-entry queue deterministically full.
     const auto remove = make_withdraw_entry_(2);
-    ASSERT_EQ(ErrorCode::OK, writer->WriteOpLog(remove, false));
+    ASSERT_EQ(ErrorCode::OK, writer->write_op_log(remove, false));
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    ASSERT_EQ(ErrorCode::OK, writer->WriteOpLog(make_entry_(1), false));
+    ASSERT_EQ(ErrorCode::OK, writer->write_op_log(make_entry_(1), false));
 
     uint64_t latest = 0;
     for (int i = 0; i < 100 && latest != 2; ++i) {
-        ASSERT_EQ(ErrorCode::OK, writer->GetLatestSequenceId(latest));
+        ASSERT_EQ(ErrorCode::OK, writer->get_latest_sequence_id(latest));
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     ASSERT_EQ(2u, latest);
 
     std::vector<OpLogEntry> entries;
-    ASSERT_EQ(ErrorCode::OK, writer->ReadOpLogSince(0, 10, entries));
+    ASSERT_EQ(ErrorCode::OK, writer->read_op_log_since(0, 10, entries));
     ASSERT_EQ(2u, entries.size());
     EXPECT_EQ(1u, entries[0].sequence_id);
     EXPECT_EQ(OP_TYPE_NOOP, entries[0].op_type);
     EXPECT_EQ(2u, entries[1].sequence_id);
 
     OpLogReadProgress progress;
-    ASSERT_EQ(ErrorCode::OK,
-              writer->ReadOpLogSinceWithProgress(0, 10, entries, progress));
+    ASSERT_EQ(ErrorCode::OK, writer->read_op_log_since_with_progress(
+                                 0, 10, entries, progress));
     ASSERT_EQ(2u, entries.size());
     EXPECT_EQ(OP_TYPE_NOOP, entries[0].op_type);
     EXPECT_EQ(2u, progress.last_scanned_sequence_id);
@@ -1302,26 +1309,27 @@ TEST_F(RedisOpLogStoreTest, BypassOverflowCreatesReadableGap) {
     auto reader = create_reader_();
     P2PStandbyMetadataStore metadata_store;
     const P2PRouteLocation location{UUID{1, 2}, UUID{3, 4}};
-    ASSERT_TRUE(metadata_store.PublishRoute("redis_key", location,
-                                            /*object_size=*/1024,
-                                            /*sequence_id=*/0));
+    ASSERT_TRUE(metadata_store.publish_route("redis_key", location,
+                                             /*object_size=*/1024,
+                                             /*sequence_id=*/0));
     P2POpLogApplier applier(&metadata_store, cluster_id_);
-    auto notifier = reader->CreateChangeNotifier(cluster_id_);
+    auto notifier = reader->create_change_notifier(cluster_id_);
     OpLogReplicator replicator(notifier.get(), &applier);
     const auto noops_before =
-        HAMetricManager::Instance().GetOplogAppliedNoopEntriesTotal();
-    ASSERT_TRUE(replicator.StartFromSequenceId(0));
-    for (int i = 0; i < 100 && replicator.GetLastProcessedSequenceId() < 2;
+        HAMetricManager::instance().get_oplog_applied_noop_entries_total();
+    ASSERT_TRUE(replicator.start_from_sequence_id(0));
+    for (int i = 0; i < 100 && replicator.get_last_processed_sequence_id() < 2;
          ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    replicator.Stop();
-    EXPECT_EQ(2u, replicator.GetLastProcessedSequenceId());
-    EXPECT_TRUE(applier.IsHealthy());
-    EXPECT_EQ(3u, applier.GetExpectedSequenceId());
-    EXPECT_FALSE(metadata_store.RouteExists("redis_key"));
-    EXPECT_EQ(noops_before + 1,
-              HAMetricManager::Instance().GetOplogAppliedNoopEntriesTotal());
+    replicator.stop();
+    EXPECT_EQ(2u, replicator.get_last_processed_sequence_id());
+    EXPECT_TRUE(applier.is_healthy());
+    EXPECT_EQ(3u, applier.get_expected_sequence_id());
+    EXPECT_FALSE(metadata_store.route_exists("redis_key"));
+    EXPECT_EQ(
+        noops_before + 1,
+        HAMetricManager::instance().get_oplog_applied_noop_entries_total());
 }
 
 TEST_F(RedisOpLogStoreTest, DroppedSequenceNeedsLaterPersistedEntry) {
@@ -1331,12 +1339,12 @@ TEST_F(RedisOpLogStoreTest, DroppedSequenceNeedsLaterPersistedEntry) {
         /*db_index=*/0, /*async_queue_max_entries=*/1,
         OpLogAsyncQueueOverflowMode::BYPASS,
         /*best_effort_max_retries=*/3);
-    ASSERT_EQ(ErrorCode::OK, writer->Init());
+    ASSERT_EQ(ErrorCode::OK, writer->init());
 
-    ASSERT_EQ(ErrorCode::OK, writer->WriteOpLog(make_entry_(3), false));
+    ASSERT_EQ(ErrorCode::OK, writer->write_op_log(make_entry_(3), false));
     OpLogEntry stored;
     for (int i = 0; i < 100; ++i) {
-        if (writer->ReadOpLog(3, stored) == ErrorCode::OK) {
+        if (writer->read_op_log(3, stored) == ErrorCode::OK) {
             break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -1344,24 +1352,24 @@ TEST_F(RedisOpLogStoreTest, DroppedSequenceNeedsLaterPersistedEntry) {
     ASSERT_EQ(3u, stored.sequence_id);
 
     ASSERT_EQ(ErrorCode::OK,
-              writer->WriteOpLog(
+              writer->write_op_log(
                   make_entry_(1, "best_effort", OP_TYPE_PUBLISH_ROUTE), false));
 
     uint64_t latest = 0;
     for (int i = 0; i < 20; ++i) {
-        ASSERT_EQ(ErrorCode::OK, writer->GetLatestSequenceId(latest));
+        ASSERT_EQ(ErrorCode::OK, writer->get_latest_sequence_id(latest));
         EXPECT_EQ(0u, latest);
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 
-    ASSERT_EQ(ErrorCode::OK, writer->WriteOpLog(make_entry_(2), true));
-    ASSERT_EQ(ErrorCode::OK, writer->GetLatestSequenceId(latest));
+    ASSERT_EQ(ErrorCode::OK, writer->write_op_log(make_entry_(2), true));
+    ASSERT_EQ(ErrorCode::OK, writer->get_latest_sequence_id(latest));
     EXPECT_EQ(3u, latest);
 
     std::vector<OpLogEntry> entries;
     OpLogReadProgress progress;
-    ASSERT_EQ(ErrorCode::OK,
-              writer->ReadOpLogSinceWithProgress(0, 10, entries, progress));
+    ASSERT_EQ(ErrorCode::OK, writer->read_op_log_since_with_progress(
+                                 0, 10, entries, progress));
     ASSERT_EQ(3u, entries.size());
     EXPECT_EQ(1u, entries[0].sequence_id);
     EXPECT_EQ(OP_TYPE_NOOP, entries[0].op_type);
@@ -1374,12 +1382,12 @@ TEST_F(RedisOpLogStoreTest, DroppedSequenceNeedsLaterPersistedEntry) {
 
 TEST_F(RedisOpLogStoreTest, SparseReadLimitsScannedSequenceRange) {
     auto writer = create_writer_();
-    ASSERT_EQ(ErrorCode::OK, writer->UpdateLatestSequenceId(2500));
-    ASSERT_EQ(ErrorCode::OK, writer->WriteOpLog(make_entry_(2500), false));
+    ASSERT_EQ(ErrorCode::OK, writer->update_latest_sequence_id(2500));
+    ASSERT_EQ(ErrorCode::OK, writer->write_op_log(make_entry_(2500), false));
 
     OpLogEntry stored;
     for (int i = 0; i < 100; ++i) {
-        if (writer->ReadOpLog(2500, stored) == ErrorCode::OK) {
+        if (writer->read_op_log(2500, stored) == ErrorCode::OK) {
             break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -1388,8 +1396,8 @@ TEST_F(RedisOpLogStoreTest, SparseReadLimitsScannedSequenceRange) {
 
     std::vector<OpLogEntry> entries;
     OpLogReadProgress progress;
-    ASSERT_EQ(ErrorCode::OK,
-              writer->ReadOpLogSinceWithProgress(0, 1000, entries, progress));
+    ASSERT_EQ(ErrorCode::OK, writer->read_op_log_since_with_progress(
+                                 0, 1000, entries, progress));
     ASSERT_EQ(1000u, entries.size());
     EXPECT_EQ(1u, entries.front().sequence_id);
     EXPECT_EQ(1000u, entries.back().sequence_id);
@@ -1397,7 +1405,7 @@ TEST_F(RedisOpLogStoreTest, SparseReadLimitsScannedSequenceRange) {
     EXPECT_EQ(1000u, progress.last_scanned_sequence_id);
 
     ASSERT_EQ(ErrorCode::OK,
-              writer->ReadOpLogSinceWithProgress(
+              writer->read_op_log_since_with_progress(
                   progress.last_scanned_sequence_id, 1000, entries, progress));
     ASSERT_EQ(1000u, entries.size());
     EXPECT_EQ(1001u, entries.front().sequence_id);
@@ -1406,7 +1414,7 @@ TEST_F(RedisOpLogStoreTest, SparseReadLimitsScannedSequenceRange) {
     EXPECT_EQ(2000u, progress.last_scanned_sequence_id);
 
     ASSERT_EQ(ErrorCode::OK,
-              writer->ReadOpLogSinceWithProgress(
+              writer->read_op_log_since_with_progress(
                   progress.last_scanned_sequence_id, 1000, entries, progress));
     ASSERT_EQ(500u, entries.size());
     EXPECT_EQ(2001u, entries.front().sequence_id);
@@ -1419,13 +1427,13 @@ TEST_F(RedisOpLogStoreTest, ReplaysLargeSparseRangeAcrossPollBatches) {
     constexpr uint64_t NOOP_COUNT = 1500;
     constexpr uint64_t LAST_SEQUENCE = NOOP_COUNT + 1;
     auto writer = create_writer_();
-    ASSERT_EQ(ErrorCode::OK, writer->UpdateLatestSequenceId(LAST_SEQUENCE));
+    ASSERT_EQ(ErrorCode::OK, writer->update_latest_sequence_id(LAST_SEQUENCE));
     ASSERT_EQ(ErrorCode::OK,
-              writer->WriteOpLog(make_withdraw_entry_(LAST_SEQUENCE), false));
+              writer->write_op_log(make_withdraw_entry_(LAST_SEQUENCE), false));
 
     OpLogEntry stored;
     for (int i = 0; i < 100; ++i) {
-        if (writer->ReadOpLog(LAST_SEQUENCE, stored) == ErrorCode::OK) {
+        if (writer->read_op_log(LAST_SEQUENCE, stored) == ErrorCode::OK) {
             break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -1435,39 +1443,40 @@ TEST_F(RedisOpLogStoreTest, ReplaysLargeSparseRangeAcrossPollBatches) {
     auto reader = create_reader_();
     P2PStandbyMetadataStore metadata_store;
     const P2PRouteLocation location{UUID{1, 2}, UUID{3, 4}};
-    ASSERT_TRUE(metadata_store.PublishRoute("redis_key", location,
-                                            /*object_size=*/1024,
-                                            /*sequence_id=*/0));
+    ASSERT_TRUE(metadata_store.publish_route("redis_key", location,
+                                             /*object_size=*/1024,
+                                             /*sequence_id=*/0));
     P2POpLogApplier applier(&metadata_store, cluster_id_);
-    auto notifier = reader->CreateChangeNotifier(cluster_id_);
+    auto notifier = reader->create_change_notifier(cluster_id_);
     OpLogReplicator replicator(notifier.get(), &applier);
     const auto noops_before =
-        HAMetricManager::Instance().GetOplogAppliedNoopEntriesTotal();
-    ASSERT_TRUE(replicator.StartFromSequenceId(0));
+        HAMetricManager::instance().get_oplog_applied_noop_entries_total();
+    ASSERT_TRUE(replicator.start_from_sequence_id(0));
     for (int i = 0;
-         i < 500 && replicator.GetLastProcessedSequenceId() < LAST_SEQUENCE;
+         i < 500 && replicator.get_last_processed_sequence_id() < LAST_SEQUENCE;
          ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    replicator.Stop();
+    replicator.stop();
 
-    EXPECT_EQ(LAST_SEQUENCE, replicator.GetLastProcessedSequenceId());
-    EXPECT_TRUE(applier.IsHealthy());
-    EXPECT_EQ(LAST_SEQUENCE + 1, applier.GetExpectedSequenceId());
-    EXPECT_FALSE(metadata_store.RouteExists("redis_key"));
-    EXPECT_EQ(0, HAMetricManager::Instance().GetOplogPendingEntries());
-    EXPECT_EQ(noops_before + NOOP_COUNT,
-              HAMetricManager::Instance().GetOplogAppliedNoopEntriesTotal());
+    EXPECT_EQ(LAST_SEQUENCE, replicator.get_last_processed_sequence_id());
+    EXPECT_TRUE(applier.is_healthy());
+    EXPECT_EQ(LAST_SEQUENCE + 1, applier.get_expected_sequence_id());
+    EXPECT_FALSE(metadata_store.route_exists("redis_key"));
+    EXPECT_EQ(0, HAMetricManager::instance().get_oplog_pending_entries());
+    EXPECT_EQ(
+        noops_before + NOOP_COUNT,
+        HAMetricManager::instance().get_oplog_applied_noop_entries_total());
 }
 
 TEST_F(RedisOpLogStoreTest, FactoryRejectsInvalidAsyncConfiguration) {
     EXPECT_EQ(nullptr,
-              OpLogStoreFactory::Create(OpLogStoreType::REDIS, cluster_id_,
+              OpLogStoreFactory::create(OpLogStoreType::REDIS, cluster_id_,
                                         OpLogStoreRole::WRITER, redis_endpoint_,
                                         10, redis_password_, redis_username_, 0,
                                         0, "reject", 3));
     EXPECT_EQ(nullptr,
-              OpLogStoreFactory::Create(OpLogStoreType::REDIS, cluster_id_,
+              OpLogStoreFactory::create(OpLogStoreType::REDIS, cluster_id_,
                                         OpLogStoreRole::WRITER, redis_endpoint_,
                                         10, redis_password_, redis_username_, 0,
                                         10, "invalid", 3));
@@ -1476,41 +1485,43 @@ TEST_F(RedisOpLogStoreTest, FactoryRejectsInvalidAsyncConfiguration) {
 TEST_F(RedisOpLogStoreTest, RewriteExistingSequenceOverwritesEntry) {
     auto writer = create_writer_();
     auto entry = make_entry_(1);
-    ASSERT_EQ(ErrorCode::OK, writer->WriteOpLog(entry, true));
-    EXPECT_EQ(ErrorCode::OK, writer->WriteOpLog(entry, true));
+    ASSERT_EQ(ErrorCode::OK, writer->write_op_log(entry, true));
+    EXPECT_EQ(ErrorCode::OK, writer->write_op_log(entry, true));
 
     auto replacement = entry;
     replacement.payload = "different_payload";
-    EXPECT_EQ(ErrorCode::OK, writer->WriteOpLog(replacement, true));
+    EXPECT_EQ(ErrorCode::OK, writer->write_op_log(replacement, true));
 
     OpLogEntry stored;
-    ASSERT_EQ(ErrorCode::OK, writer->ReadOpLog(1, stored));
+    ASSERT_EQ(ErrorCode::OK, writer->read_op_log(1, stored));
     EXPECT_EQ(replacement.payload, stored.payload);
 }
 
 TEST_F(RedisOpLogStoreTest, CleanupRemovesOldEntries) {
     auto writer = create_writer_();
     for (uint64_t i = 1; i <= 5; ++i) {
-        ASSERT_EQ(ErrorCode::OK, writer->WriteOpLog(make_entry_(i), true));
+        ASSERT_EQ(ErrorCode::OK, writer->write_op_log(make_entry_(i), true));
     }
-    ASSERT_EQ(ErrorCode::OK, writer->CleanupOpLogBefore(4));
+    ASSERT_EQ(ErrorCode::OK, writer->cleanup_op_log_before(4));
 
     OpLogEntry entry;
-    EXPECT_EQ(ErrorCode::OPLOG_ENTRY_NOT_FOUND, writer->ReadOpLog(3, entry));
-    ASSERT_EQ(ErrorCode::OK, writer->ReadOpLog(4, entry));
+    EXPECT_EQ(ErrorCode::OPLOG_ENTRY_NOT_FOUND, writer->read_op_log(3, entry));
+    ASSERT_EQ(ErrorCode::OK, writer->read_op_log(4, entry));
 
     std::vector<OpLogEntry> entries;
-    EXPECT_EQ(ErrorCode::OPLOG_TRIMMED, writer->ReadOpLogSince(0, 10, entries));
+    EXPECT_EQ(ErrorCode::OPLOG_TRIMMED,
+              writer->read_op_log_since(0, 10, entries));
     uint64_t trimmed_sequence_id = 0;
-    ASSERT_EQ(ErrorCode::OK, writer->GetTrimmedSequenceId(trimmed_sequence_id));
+    ASSERT_EQ(ErrorCode::OK,
+              writer->get_trimmed_sequence_id(trimmed_sequence_id));
     EXPECT_EQ(3u, trimmed_sequence_id);
-    ASSERT_EQ(ErrorCode::OK, writer->ReadOpLogSince(3, 10, entries));
+    ASSERT_EQ(ErrorCode::OK, writer->read_op_log_since(3, 10, entries));
     ASSERT_EQ(2u, entries.size());
     EXPECT_EQ(4u, entries[0].sequence_id);
     EXPECT_EQ(5u, entries[1].sequence_id);
 
     uint64_t max_sequence_id = 0;
-    ASSERT_EQ(ErrorCode::OK, writer->GetMaxSequenceId(max_sequence_id));
+    ASSERT_EQ(ErrorCode::OK, writer->get_max_sequence_id(max_sequence_id));
     EXPECT_EQ(5u, max_sequence_id);
 }
 
@@ -1529,11 +1540,11 @@ TEST_F(RedisOpLogStoreTest, MasterRegistryDiscoversAliveInstances) {
                                      "primary",
                                      false,
                                      43};
-    ASSERT_EQ(registry.Refresh(standby), ErrorCode::OK);
-    ASSERT_EQ(registry.Refresh(primary), ErrorCode::OK);
+    ASSERT_EQ(registry.refresh(standby), ErrorCode::OK);
+    ASSERT_EQ(registry.refresh(primary), ErrorCode::OK);
 
     std::vector<RedisMasterRegistryEntry> masters;
-    ASSERT_EQ(registry.DiscoverAlive(std::chrono::seconds(10), masters),
+    ASSERT_EQ(registry.discover_alive(std::chrono::seconds(10), masters),
               ErrorCode::OK);
     ASSERT_EQ(masters.size(), 2);
     auto standby_it = std::find_if(
@@ -1546,8 +1557,8 @@ TEST_F(RedisOpLogStoreTest, MasterRegistryDiscoversAliveInstances) {
     EXPECT_TRUE(standby_it->snapshot_ready);
     EXPECT_EQ(standby_it->applied_sequence_id, 42);
 
-    EXPECT_EQ(registry.Remove(standby.instance_id), ErrorCode::OK);
-    EXPECT_EQ(registry.Remove(primary.instance_id), ErrorCode::OK);
+    EXPECT_EQ(registry.remove(standby.instance_id), ErrorCode::OK);
+    EXPECT_EQ(registry.remove(primary.instance_id), ErrorCode::OK);
 }
 
 TEST_F(RedisOpLogStoreTest, MasterRegistryHeartbeatUpdatesAndUnregisters) {
@@ -1558,13 +1569,13 @@ TEST_F(RedisOpLogStoreTest, MasterRegistryHeartbeatUpdatesAndUnregisters) {
         RedisMasterRegistryEntry{"heartbeat-instance", "127.0.0.1:51051",
                                  "127.0.0.1:53051", "starting", false},
         std::chrono::seconds(10));
-    ASSERT_EQ(heartbeat.Start(), ErrorCode::OK);
+    ASSERT_EQ(heartbeat.start(), ErrorCode::OK);
     std::atomic<bool> snapshot_ready{false};
-    heartbeat.SetAppliedSequenceProvider([] { return 42; });
-    heartbeat.SetSnapshotReadyProvider(
+    heartbeat.set_applied_sequence_provider([] { return 42; });
+    heartbeat.set_snapshot_ready_provider(
         [&snapshot_ready] { return snapshot_ready.load(); });
     snapshot_ready.store(true);
-    heartbeat.UpdateRole("standby", false);
+    heartbeat.update_role("standby", false);
 
     RedisMasterRegistry reader(cluster_id_, redis_endpoint_, redis_username_,
                                redis_password_, 0);
@@ -1572,7 +1583,7 @@ TEST_F(RedisOpLogStoreTest, MasterRegistryHeartbeatUpdatesAndUnregisters) {
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(2);
     do {
-        ASSERT_EQ(reader.DiscoverAlive(std::chrono::seconds(10), masters),
+        ASSERT_EQ(reader.discover_alive(std::chrono::seconds(10), masters),
                   ErrorCode::OK);
         if (masters.size() == 1 && masters.front().role == "standby" &&
             masters.front().snapshot_ready &&
@@ -1587,8 +1598,8 @@ TEST_F(RedisOpLogStoreTest, MasterRegistryHeartbeatUpdatesAndUnregisters) {
     EXPECT_TRUE(masters.front().snapshot_ready);
     EXPECT_EQ(masters.front().applied_sequence_id, 42);
 
-    heartbeat.Stop();
-    ASSERT_EQ(reader.DiscoverAlive(std::chrono::seconds(10), masters),
+    heartbeat.stop();
+    ASSERT_EQ(reader.discover_alive(std::chrono::seconds(10), masters),
               ErrorCode::OK);
     EXPECT_TRUE(masters.empty());
 }
@@ -1601,12 +1612,12 @@ TEST_F(RedisOpLogStoreTest, ClearingProvidersWaitsForInflightCallback) {
         RedisMasterRegistryEntry{"provider-instance", "127.0.0.1:51051",
                                  "127.0.0.1:53051", "starting", false},
         std::chrono::seconds(10));
-    ASSERT_EQ(heartbeat.Start(), ErrorCode::OK);
+    ASSERT_EQ(heartbeat.start(), ErrorCode::OK);
 
     std::atomic<bool> provider_entered{false};
     std::atomic<bool> release_provider{false};
     std::atomic<bool> providers_cleared{false};
-    heartbeat.SetStandbyProviders(
+    heartbeat.set_standby_providers(
         [&] {
             provider_entered.store(true, std::memory_order_release);
             while (!release_provider.load(std::memory_order_acquire)) {
@@ -1615,7 +1626,7 @@ TEST_F(RedisOpLogStoreTest, ClearingProvidersWaitsForInflightCallback) {
             return uint64_t{42};
         },
         [] { return true; });
-    heartbeat.UpdateRole("standby", false);
+    heartbeat.update_role("standby", false);
 
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(2);
@@ -1626,7 +1637,7 @@ TEST_F(RedisOpLogStoreTest, ClearingProvidersWaitsForInflightCallback) {
     ASSERT_TRUE(provider_entered.load(std::memory_order_acquire));
 
     std::thread clear_thread([&] {
-        heartbeat.ClearStandbyProviders();
+        heartbeat.clear_standby_providers();
         providers_cleared.store(true, std::memory_order_release);
     });
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -1635,28 +1646,28 @@ TEST_F(RedisOpLogStoreTest, ClearingProvidersWaitsForInflightCallback) {
     release_provider.store(true, std::memory_order_release);
     clear_thread.join();
     EXPECT_TRUE(providers_cleared.load(std::memory_order_acquire));
-    heartbeat.Stop();
+    heartbeat.stop();
 }
 
 TEST_F(RedisOpLogStoreTest, SnapshotSequenceRoundTrip) {
     auto writer = create_writer_();
-    ASSERT_EQ(ErrorCode::OK, writer->RecordSnapshotSequenceId("snap-a", 42));
+    ASSERT_EQ(ErrorCode::OK, writer->record_snapshot_sequence_id("snap-a", 42));
 
     uint64_t sequence_id = 0;
     ASSERT_EQ(ErrorCode::OK,
-              writer->GetSnapshotSequenceId("snap-a", sequence_id));
+              writer->get_snapshot_sequence_id("snap-a", sequence_id));
     EXPECT_EQ(42u, sequence_id);
     EXPECT_EQ(ErrorCode::OPLOG_ENTRY_NOT_FOUND,
-              writer->GetSnapshotSequenceId("missing", sequence_id));
+              writer->get_snapshot_sequence_id("missing", sequence_id));
 }
 
 TEST_F(RedisOpLogStoreTest, FactoryCreatesRedisStore) {
-    auto store = OpLogStoreFactory::Create(
+    auto store = OpLogStoreFactory::create(
         OpLogStoreType::REDIS, cluster_id_, OpLogStoreRole::WRITER,
         redis_endpoint_, /*poll_interval_ms=*/10, redis_password_,
         redis_username_);
     ASSERT_NE(store, nullptr);
-    ASSERT_EQ(ErrorCode::OK, store->WriteOpLog(make_entry_(1), true));
+    ASSERT_EQ(ErrorCode::OK, store->write_op_log(make_entry_(1), true));
 }
 
 TEST_F(RedisOpLogStoreTest, RejectsInvalidDatabaseIndex) {
@@ -1664,7 +1675,7 @@ TEST_F(RedisOpLogStoreTest, RejectsInvalidDatabaseIndex) {
                           /*enable_write=*/true,
                           /*poll_interval_ms=*/10, redis_password_,
                           redis_username_, /*db_index=*/-1);
-    EXPECT_EQ(ErrorCode::INTERNAL_ERROR, store.Init());
+    EXPECT_EQ(ErrorCode::INTERNAL_ERROR, store.init());
 }
 
 class RedisPromotionTest : public RedisOpLogStoreTest {
@@ -1672,15 +1683,15 @@ class RedisPromotionTest : public RedisOpLogStoreTest {
     void SetUp() override {
         RedisOpLogStoreTest::SetUp();
         if (IsSkipped()) return;
-        auto& status = HAStatusManager::Instance();
-        status.Reset();
-        status.Configure(true, cluster_id_, "test-primary");
-        status.SetRoleState("primary", "STARTING");
+        auto& status = HAStatusManager::instance();
+        status.reset();
+        status.configure(true, cluster_id_, "test-primary");
+        status.set_role_state("primary", "STARTING");
     }
 
     void TearDown() override {
         RedisOpLogStoreTest::TearDown();
-        HAStatusManager::Instance().Reset();
+        HAStatusManager::instance().reset();
     }
 };
 
@@ -1692,7 +1703,7 @@ TEST_P(RedisPromotionSequenceTest, NewWritesPreserveUnappliedCommittedEntries) {
     {
         auto old_writer = create_writer_();
         for (uint64_t sequence_id = 1; sequence_id <= 3; ++sequence_id) {
-            ASSERT_EQ(old_writer->WriteOpLog(make_entry_(sequence_id), true),
+            ASSERT_EQ(old_writer->write_op_log(make_entry_(sequence_id), true),
                       ErrorCode::OK);
         }
     }
@@ -1708,12 +1719,13 @@ TEST_P(RedisPromotionSequenceTest, NewWritesPreserveUnappliedCommittedEntries) {
 
     P2PMasterService promoted(config);
     // Empty metadata isolates sequence initialization from metadata replay.
-    ASSERT_EQ(promoted.RestoreFromStandbyMetadata(/*metadata=*/{}, GetParam()),
-              ErrorCode::OK);
-    ASSERT_NE(promoted.GetOpLogManager(), nullptr);
-    EXPECT_EQ(promoted.GetOpLogManager()->GetLastSequenceId(), 3);
+    ASSERT_EQ(
+        promoted.restore_from_standby_metadata(/*metadata=*/{}, GetParam()),
+        ErrorCode::OK);
+    ASSERT_NE(promoted.get_op_log_manager(), nullptr);
+    EXPECT_EQ(promoted.get_op_log_manager()->get_last_sequence_id(), 3);
     const auto expect_diagnosis = [&] {
-        const auto report = HAStatusManager::Instance().GetDoctorReport();
+        const auto report = HAStatusManager::instance().get_doctor_report();
         const auto issue = std::find_if(
             report.issues.begin(), report.issues.end(), [](const auto& item) {
                 return item.code == "PROMOTION_CATCHUP_INCOMPLETE";
@@ -1730,25 +1742,25 @@ TEST_P(RedisPromotionSequenceTest, NewWritesPreserveUnappliedCommittedEntries) {
     };
     expect_diagnosis();
 
-    auto sequence = promoted.GetOpLogManager()->AppendAndPersist(
+    auto sequence = promoted.get_op_log_manager()->append_and_persist(
         OpType::PUT_END, "new-primary", "new-payload", true);
     ASSERT_TRUE(sequence.has_value());
     EXPECT_EQ(sequence.value(), 4);
 
     auto reader = create_reader_();
     uint64_t latest = 0;
-    ASSERT_EQ(reader->GetLatestSequenceId(latest), ErrorCode::OK);
+    ASSERT_EQ(reader->get_latest_sequence_id(latest), ErrorCode::OK);
     EXPECT_EQ(latest, 4);
     // New writes must not clear or rewrite the original promotion event.
     expect_diagnosis();
     for (uint64_t sequence_id = 1; sequence_id <= 3; ++sequence_id) {
         OpLogEntry entry;
-        ASSERT_EQ(reader->ReadOpLog(sequence_id, entry), ErrorCode::OK);
+        ASSERT_EQ(reader->read_op_log(sequence_id, entry), ErrorCode::OK);
         EXPECT_EQ(entry.object_key, make_entry_(sequence_id).object_key);
         EXPECT_EQ(entry.payload, make_entry_(sequence_id).payload);
     }
     OpLogEntry new_entry;
-    ASSERT_EQ(reader->ReadOpLog(4, new_entry), ErrorCode::OK);
+    ASSERT_EQ(reader->read_op_log(4, new_entry), ErrorCode::OK);
     EXPECT_EQ(new_entry.object_key, "new-primary");
     EXPECT_EQ(new_entry.payload, "new-payload");
 }
@@ -1757,16 +1769,16 @@ INSTANTIATE_TEST_SUITE_P(RestoredProgress, RedisPromotionSequenceTest,
                          ::testing::Values(0, 1, 3));
 
 TEST_F(RedisPromotionTest, BatchLimitPromotionPreservesTailAndReportsCatchup) {
-    // Keep background delivery paused so the real Promote() loop does all
+    // Keep background delivery paused so the real promote() loop does all
     // replay. The counting reader still executes the real Redis scans.
     class PausedNotifier : public OpLogChangeNotifier {
        public:
-        ErrorCode Start(uint64_t, EntryCallback, ErrorCallback,
+        ErrorCode start(uint64_t, EntryCallback, ErrorCallback,
                         MaintenanceCallback = {}) override {
             return ErrorCode::OK;
         }
-        void Stop() override {}
-        bool IsHealthy() const override { return true; }
+        void stop() override {}
+        bool is_healthy() const override { return true; }
     };
     class CountingReader : public RedisOpLogStore {
        public:
@@ -1775,16 +1787,16 @@ TEST_F(RedisPromotionTest, BatchLimitPromotionPreservesTailAndReportsCatchup) {
             : RedisOpLogStore(config.cluster_id, config.redis_endpoint, false,
                               10, config.redis_password, config.redis_username),
               batch_reads_(batch_reads) {}
-        std::unique_ptr<OpLogChangeNotifier> CreateChangeNotifier(
+        std::unique_ptr<OpLogChangeNotifier> create_change_notifier(
             const std::string&, size_t = 1000) override {
             return std::make_unique<PausedNotifier>();
         }
-        ErrorCode ReadOpLogSinceWithProgress(
+        ErrorCode read_op_log_since_with_progress(
             uint64_t start, size_t limit, std::vector<OpLogEntry>& entries,
             OpLogReadProgress& progress) override {
             EXPECT_EQ(start, batch_reads_.fetch_add(1) * 1000);
             EXPECT_EQ(limit, 1000u);
-            return RedisOpLogStore::ReadOpLogSinceWithProgress(
+            return RedisOpLogStore::read_op_log_since_with_progress(
                 start, limit, entries, progress);
         }
 
@@ -1804,12 +1816,12 @@ TEST_F(RedisPromotionTest, BatchLimitPromotionPreservesTailAndReportsCatchup) {
     P2PHotStandbyService standby(standby_config, [&] {
         auto reader =
             std::make_unique<CountingReader>(standby_config, batch_reads);
-        EXPECT_EQ(reader->Init(), ErrorCode::OK);
+        EXPECT_EQ(reader->init(), ErrorCode::OK);
         return reader;
     });
-    auto& status = HAStatusManager::Instance();
-    status.SetRoleState("standby", "WATCHING");
-    ASSERT_EQ(standby.Start(), ErrorCode::OK);
+    auto& status = HAStatusManager::instance();
+    status.set_role_state("standby", "WATCHING");
+    ASSERT_EQ(standby.start(), ErrorCode::OK);
 
     constexpr uint64_t CAUGHT_UP = 100 * 1000;
     constexpr uint64_t LATEST = CAUGHT_UP + 1;
@@ -1827,23 +1839,24 @@ TEST_F(RedisPromotionTest, BatchLimitPromotionPreservesTailAndReportsCatchup) {
     const auto tail = make_registration(LATEST, tail_client);
     {
         auto writer = create_writer_();
-        ASSERT_EQ(writer->WriteOpLog(first, true), ErrorCode::OK);
+        ASSERT_EQ(writer->write_op_log(first, true), ErrorCode::OK);
         // Sparse committed IDs exercise 100 real scan batches without
         // constructing 100,000 unrelated metadata records.
-        ASSERT_EQ(writer->UpdateLatestSequenceId(CAUGHT_UP), ErrorCode::OK);
-        ASSERT_EQ(writer->WriteOpLog(tail, true), ErrorCode::OK);
+        ASSERT_EQ(writer->update_latest_sequence_id(CAUGHT_UP), ErrorCode::OK);
+        ASSERT_EQ(writer->write_op_log(tail, true), ErrorCode::OK);
     }
-    ASSERT_EQ(standby.GetLatestAppliedSequenceId(), 0u);
+    ASSERT_EQ(standby.get_latest_applied_sequence_id(), 0u);
     EXPECT_EQ(batch_reads.load(), 0u);
-    EXPECT_EQ(status.SerializeDoctorJson().find("PROMOTION_CATCHUP_INCOMPLETE"),
-              std::string::npos);
+    EXPECT_EQ(
+        status.serialize_doctor_json().find("PROMOTION_CATCHUP_INCOMPLETE"),
+        std::string::npos);
 
-    ASSERT_EQ(standby.Promote(), ErrorCode::OK);
-    EXPECT_EQ(standby.GetState(), StandbyState::PROMOTED);
+    ASSERT_EQ(standby.promote(), ErrorCode::OK);
+    EXPECT_EQ(standby.get_state(), StandbyState::PROMOTED);
     EXPECT_EQ(batch_reads.load(), 100u);
-    const auto applied = standby.GetLatestAppliedSequenceId();
+    const auto applied = standby.get_latest_applied_sequence_id();
     ASSERT_EQ(applied, CAUGHT_UP);
-    const auto metadata = standby.ExportMetadata();
+    const auto metadata = standby.export_metadata();
     ASSERT_EQ(metadata.clients.size(), 1u);
     EXPECT_EQ(metadata.clients.count(first_client), 1u);
     EXPECT_EQ(metadata.clients.count(tail_client), 0u);
@@ -1855,14 +1868,14 @@ TEST_F(RedisPromotionTest, BatchLimitPromotionPreservesTailAndReportsCatchup) {
     master_config.redis.endpoint = redis_endpoint_;
     master_config.redis.username = redis_username_;
     master_config.redis.password = redis_password_;
-    status.SetRoleState("primary", "STARTING");
+    status.set_role_state("primary", "STARTING");
     P2PMasterService promoted(master_config);
-    ASSERT_EQ(promoted.RestoreFromStandbyMetadata(metadata, applied),
+    ASSERT_EQ(promoted.restore_from_standby_metadata(metadata, applied),
               ErrorCode::OK);
-    status.SetLeader("test-primary", 1);
-    status.SetRoleState("primary", "RUNNING");
+    status.set_leader("test-primary", 1);
+    status.set_role_state("primary", "RUNNING");
     const auto expect_diagnosis = [&] {
-        const auto report = status.GetDoctorReport();
+        const auto report = status.get_doctor_report();
         EXPECT_EQ(report.health, "degraded");
         const auto issue = std::find_if(
             report.issues.begin(), report.issues.end(), [](const auto& item) {
@@ -1879,18 +1892,19 @@ TEST_F(RedisPromotionTest, BatchLimitPromotionPreservesTailAndReportsCatchup) {
     request.client_id = UUID{3, 3};
     request.ip_address = "127.0.0.1";
     request.rpc_port = 50051;
-    ASSERT_TRUE(promoted.RegisterClient(request).has_value());
-    ASSERT_NE(promoted.GetOpLogManager(), nullptr);
-    EXPECT_EQ(promoted.GetOpLogManager()->GetLastSequenceId(), LATEST + 1);
-    ASSERT_TRUE(promoted.GetOpLogManager()->DrainWriting(5000).drained);
+    ASSERT_TRUE(promoted.register_client(request).has_value());
+    ASSERT_NE(promoted.get_op_log_manager(), nullptr);
+    EXPECT_EQ(promoted.get_op_log_manager()->get_last_sequence_id(),
+              LATEST + 1);
+    ASSERT_TRUE(promoted.get_op_log_manager()->drain_writing(5000).drained);
     auto reader = create_reader_();
     uint64_t latest = 0;
-    ASSERT_EQ(reader->GetLatestSequenceId(latest), ErrorCode::OK);
+    ASSERT_EQ(reader->get_latest_sequence_id(latest), ErrorCode::OK);
     EXPECT_EQ(latest, LATEST + 1);
     for (const auto& original :
          {first, tail, make_registration(LATEST + 1, request.client_id)}) {
         OpLogEntry stored;
-        ASSERT_EQ(reader->ReadOpLog(original.sequence_id, stored),
+        ASSERT_EQ(reader->read_op_log(original.sequence_id, stored),
                   ErrorCode::OK);
         EXPECT_EQ(stored.op_type, original.op_type);
         EXPECT_EQ(stored.payload, original.payload);
@@ -1900,32 +1914,32 @@ TEST_F(RedisPromotionTest, BatchLimitPromotionPreservesTailAndReportsCatchup) {
 
 TEST_F(RedisOpLogStoreTest, PromotionWriterStartSkipsSnapshotCoveredGap) {
     std::shared_ptr<RedisOpLogStore> writer(create_writer_());
-    ASSERT_EQ(ErrorCode::OK, writer->UpdateLatestSequenceId(100));
+    ASSERT_EQ(ErrorCode::OK, writer->update_latest_sequence_id(100));
 
     OpLogManager manager;
-    manager.SetOpLogStore(writer);
-    ASSERT_EQ(manager.SetInitialSequenceId(101), ErrorCode::OK);
-    ASSERT_EQ(manager.GetLastSequenceId(), 101u);
+    manager.set_op_log_store(writer);
+    ASSERT_EQ(manager.set_initial_sequence_id(101), ErrorCode::OK);
+    ASSERT_EQ(manager.get_last_sequence_id(), 101u);
 
     {
         auto reader = create_reader_();
         uint64_t latest = 0;
-        ASSERT_EQ(reader->GetLatestSequenceId(latest), ErrorCode::OK);
+        ASSERT_EQ(reader->get_latest_sequence_id(latest), ErrorCode::OK);
         EXPECT_EQ(latest, 100u);
     }
 
-    const auto sequence = manager.AppendAndPersist(
+    const auto sequence = manager.append_and_persist(
         OpType::PUT_END, "promoted-key", "promoted-payload", /*sync=*/true);
     ASSERT_TRUE(sequence.has_value());
     EXPECT_EQ(sequence.value(), 102u);
 
     auto reader = create_reader_();
     uint64_t latest = 0;
-    ASSERT_EQ(reader->GetLatestSequenceId(latest), ErrorCode::OK);
+    ASSERT_EQ(reader->get_latest_sequence_id(latest), ErrorCode::OK);
     EXPECT_EQ(latest, 102u);
 
     std::vector<OpLogEntry> entries;
-    ASSERT_EQ(reader->ReadOpLogSince(100, 10, entries), ErrorCode::OK);
+    ASSERT_EQ(reader->read_op_log_since(100, 10, entries), ErrorCode::OK);
     ASSERT_EQ(entries.size(), 2u);
     EXPECT_EQ(entries[0].sequence_id, 101u);
     EXPECT_EQ(entries[0].op_type, OP_TYPE_NOOP);
@@ -1937,7 +1951,7 @@ TEST_F(RedisOpLogStoreTest, PromotionWriterStartSkipsSnapshotCoveredGap) {
 TEST_F(RedisOpLogStoreTest, PromotionRejectsUnreadableOrChangedLatest) {
     {
         auto old_writer = create_writer_();
-        ASSERT_EQ(old_writer->UpdateLatestSequenceId(200), ErrorCode::OK);
+        ASSERT_EQ(old_writer->update_latest_sequence_id(200), ErrorCode::OK);
     }
 
     P2PMasterConfig config;
@@ -1960,30 +1974,30 @@ TEST_F(RedisOpLogStoreTest, PromotionRejectsUnreadableOrChangedLatest) {
     RedisReplyPtr corrupt(
         (redisReply*)redisCommand(admin.get(), "SET %s invalid", key.c_str()));
     ASSERT_TRUE(corrupt);
-    EXPECT_EQ(promoted.RestoreFromStandbyMetadata(/*metadata=*/{}, 0),
+    EXPECT_EQ(promoted.restore_from_standby_metadata(/*metadata=*/{}, 0),
               ErrorCode::INTERNAL_ERROR);
-    EXPECT_EQ(promoted.GetOpLogManager()->GetLastSequenceId(), 0);
+    EXPECT_EQ(promoted.get_op_log_manager()->get_last_sequence_id(), 0);
 
     RedisReplyPtr changed(
         (redisReply*)redisCommand(admin.get(), "SET %s 300", key.c_str()));
     ASSERT_TRUE(changed);
-    EXPECT_EQ(promoted.RestoreFromStandbyMetadata(/*metadata=*/{}, 100),
+    EXPECT_EQ(promoted.restore_from_standby_metadata(/*metadata=*/{}, 100),
               ErrorCode::INTERNAL_ERROR);
-    EXPECT_EQ(promoted.GetOpLogManager()->GetLastSequenceId(), 0);
+    EXPECT_EQ(promoted.get_op_log_manager()->get_last_sequence_id(), 0);
 
     RedisReplyPtr repair(
         (redisReply*)redisCommand(admin.get(), "SET %s 200", key.c_str()));
     ASSERT_TRUE(repair);
-    ASSERT_EQ(promoted.RestoreFromStandbyMetadata(/*metadata=*/{}, 100),
+    ASSERT_EQ(promoted.restore_from_standby_metadata(/*metadata=*/{}, 100),
               ErrorCode::OK);
-    auto sequence = promoted.GetOpLogManager()->AppendAndPersist(
+    auto sequence = promoted.get_op_log_manager()->append_and_persist(
         OpType::PUT_END, "new-key", "new-payload", true);
     ASSERT_TRUE(sequence.has_value());
     EXPECT_EQ(sequence.value(), 201);
 
     auto reader = create_reader_();
     uint64_t latest = 0;
-    ASSERT_EQ(reader->GetLatestSequenceId(latest), ErrorCode::OK);
+    ASSERT_EQ(reader->get_latest_sequence_id(latest), ErrorCode::OK);
     EXPECT_EQ(latest, 201);
 }
 
