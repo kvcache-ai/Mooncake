@@ -41,6 +41,10 @@ class RealHixlVendor final : public HixlEngine::Vendor {
 
     void Finalize() override { hixl_.Finalize(); }
 
+    bool SupportsCompletionEvent() const override {
+        return hixl::IsHixlFeatureSupported(hixl::TRANSFER_COMPLETION_EVENT);
+    }
+
     uint32_t RegisterMem(uint64_t addr, size_t len, bool host, bool local_only,
                          void*& handle) override {
         hixl::MemDesc mem_desc{};
@@ -72,10 +76,7 @@ class RealHixlVendor final : public HixlEngine::Vendor {
         }
         hixl::TransferReq handle = nullptr;
         hixl::TransferArgs args{};
-        if (event &&
-            hixl::IsHixlFeatureSupported(hixl::TRANSFER_COMPLETION_EVENT)) {
-            args.completion_event = event;
-        }
+        args.completion_event = event;
         auto status = hixl_.TransferAsync(hixl::AscendString(remote.c_str()),
                                           write ? hixl::WRITE : hixl::READ,
                                           op_descs, args, handle);
@@ -196,6 +197,7 @@ Status HixlEngine::initialize(
         vendor_.reset();
         return Status::InternalError("Initialize hixl failed" LOC_MARK);
     }
+    supports_completion_event_ = vendor_->SupportsCompletionEvent();
     initialized_ = true;
     LOG(INFO) << "Initialized HIXL engine " << name_
               << " device_id=" << device_id_;
@@ -204,6 +206,7 @@ Status HixlEngine::initialize(
 
 void HixlEngine::finalize() {
     std::unique_lock<std::shared_mutex> lock(mutex_);
+    supports_completion_event_ = false;
     if (!vendor_) {
         addr_to_handle_.clear();
         initialized_ = false;
@@ -301,7 +304,9 @@ Status HixlEngine::transferAsync(const std::string& remote, bool write,
     // AutoConnect builds the session inside HIXL on first use. A failure is
     // reported to the caller and the next submission tries again; HIXL handles
     // its own reconnect/session state, so nothing is cached or forgotten here.
-    auto status = vendor_->TransferAsync(remote, write, descs, req, event);
+    auto status =
+        vendor_->TransferAsync(remote, write, descs, req,
+                               supports_completion_event_ ? event : nullptr);
     if (status != kHixlOk) {
         LOG(ERROR) << "TransferAsync failed to " << remote
                    << ", status: " << status

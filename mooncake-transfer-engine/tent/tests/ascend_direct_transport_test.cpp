@@ -70,6 +70,7 @@ int g_stream_destroys = 0;
 std::atomic<int> g_memcpy_async_calls{0};
 bool g_memcpy_async_fail = false;
 bool g_record_fail = false;
+bool g_stream_stuck = false;
 int g_sync_failures = 0;
 std::atomic<int> g_sync_calls{0};
 bool g_skip_memcpy_copy = false;
@@ -121,6 +122,7 @@ void ResetAcl() {
     g_memcpy_async_calls = 0;
     g_memcpy_async_fail = false;
     g_record_fail = false;
+    g_stream_stuck = false;
     g_sync_failures = 0;
     g_sync_calls = 0;
     g_skip_memcpy_copy = false;
@@ -304,6 +306,7 @@ aclError aclrtCreateStreamWithConfig(aclrtStream* stream, uint32_t priority,
 }
 
 aclError aclrtDestroyStream(aclrtStream stream) {
+    if (g_stream_stuck) return 1;
     (void)stream;
     g_stream_destroys++;
     return ACL_ERROR_NONE;
@@ -311,6 +314,7 @@ aclError aclrtDestroyStream(aclrtStream stream) {
 
 aclError aclrtSynchronizeStreamWithTimeout(aclrtStream stream,
                                            int32_t timeout) {
+    if (g_stream_stuck) return 1;
     if (timeout <= 0) return 1;
     // Device work can complete even when the host sync reports an error.
     if (g_defer_copies) {
@@ -321,6 +325,7 @@ aclError aclrtSynchronizeStreamWithTimeout(aclrtStream stream,
 }
 
 aclError aclrtStreamAbort(aclrtStream stream) {
+    if (g_stream_stuck) return 1;
     if (g_defer_copies) g_copies[stream].clear();
     g_last_stream_abort_seq = ++g_acl_event_seq;
     return ACL_ERROR_NONE;
@@ -352,6 +357,18 @@ aclError aclrtGetLogicDevIdByUserDevId(int32_t user_dev_id,
 
 namespace mooncake {
 namespace tent {
+
+// The ACL mock cannot open a HAL jetty. Model an outstanding UBDMA
+// submission to check which handles ACL recovery retires.
+class LocalCopyEngineTestPeer {
+   public:
+    static void addUbDmaGroup(LocalCopyEngine& engine, void* handle) {
+        auto group = engine.acquireGroupLocked();
+        group->use_ubdma = true;
+        engine.groups_[handle] = std::move(group);
+    }
+};
+
 namespace {
 
 const char* kEnvKeys[] = {
@@ -401,6 +418,7 @@ struct MockHixlState {
     std::vector<bool> register_host;
     int concurrent_transfer = 0;
     int max_concurrent_transfer = 0;
+    std::thread::id submit_thread;
     bool export_event = false;
     bool fail_next_transfer = false;
     int fail_register_on = -1;
@@ -444,6 +462,10 @@ class MockHixlVendor final : public HixlEngine::Vendor {
 
     void Finalize() override {}
 
+    bool SupportsCompletionEvent() const override {
+        return state_->export_event;
+    }
+
     uint32_t RegisterMem(uint64_t addr, size_t len, bool host, bool local_only,
                          void*& handle) override {
         (void)addr;
@@ -480,6 +502,7 @@ class MockHixlVendor final : public HixlEngine::Vendor {
         {
             std::lock_guard<std::mutex> lock(state_->mu);
             state_->transfer_async_calls++;
+            state_->submit_thread = std::this_thread::get_id();
             state_->concurrent_transfer++;
             state_->max_concurrent_transfer = std::max(
                 state_->max_concurrent_transfer, state_->concurrent_transfer);
@@ -1174,6 +1197,47 @@ TEST_F(AscendDirectTransportTest, FailedRecordPreservesEarlierStreamWait) {
     CheckEarlierStreamWait(0);
 }
 
+TEST_F(AscendDirectTransportTest, AclFailureLeavesUbDmaGroupAlone) {
+    LocalCopyEngine engine;
+    ASSERT_TRUE(engine.initialize(ContextForDevice(0), 0, 1).ok());
+    int token;
+    LocalCopyEngineTestPeer::addUbDmaGroup(engine, &token);
+    g_record_fail = true;
+    void* req = nullptr;
+    std::vector<void*> failed;
+    std::vector<aclrtEvent> events;
+    EXPECT_FALSE(engine.submit(true, {}, req, failed, events).ok());
+    EXPECT_TRUE(failed.empty());
+    engine.release(&token);
+    for (auto event : events)
+        if (event) aclrtDestroyEvent(event);
+}
+
+TEST_F(AscendDirectTransportTest, FailedTeardownRetainsCopyFlagsUntilRetry) {
+    LocalCopyEngine engine;
+    ASSERT_TRUE(engine.initialize(ContextForDevice(0), 0, 1).ok());
+    g_defer_copies = true;
+    g_stream_stuck = true;
+    g_record_fail = true;
+    void* req = nullptr;
+    std::vector<void*> failed;
+    std::vector<aclrtEvent> events;
+    EXPECT_FALSE(engine.submit(true, {}, req, failed, events).ok());
+    ASSERT_EQ(g_host_allocs.size(), 1u);
+    auto* flags = g_host_allocs.front();
+    EXPECT_EQ(g_host_free_seq.count(flags), 0u);
+    for (auto event : events)
+        if (event) aclrtDestroyEvent(event);
+    events.clear();
+    g_record_fail = false;
+    g_stream_stuck = false;
+    EXPECT_FALSE(engine.submit(true, {}, req, failed, events).ok());
+    engine.finalize();
+    EXPECT_EQ(g_host_free_seq.count(flags), 1u);
+    for (auto event : events)
+        if (event) aclrtDestroyEvent(event);
+}
+
 TEST_F(AscendDirectTransportTest, FailedFirstSubmitDrainsAndReusesStreams) {
     LocalCopyEngine engine;
     ASSERT_TRUE(engine.initialize(ContextForDevice(0), 0, 1).ok());
@@ -1257,16 +1321,37 @@ TEST_F(AscendDirectTransportTest, A5StreamWaitUsesAclCopiesInBothDirections) {
     }
 }
 
-TEST_F(AscendDirectTransportTest, RemoteWaitRequiresNativeRecord) {
+TEST_F(AscendDirectTransportTest, NoHixlEventKeepsRemoteSubmitOnWorker) {
     auto conf = std::make_shared<Config>();
     conf->set("transports/ascend_direct/native_stream_wait", true);
     ASSERT_TRUE(InstallAgentTwoEngines(conf).ok());
     PublishEngineBuffers();
     g_device_id = 0;
     char src[16]{};
+    ASSERT_TRUE(transport_->allocateSubBatch(batch_, 1).ok());
+    ASSERT_TRUE(
+        transport_->submitTransferTasks(batch_, {MakeRemoteWrite(src, 16)})
+            .ok());
+    EXPECT_TRUE(transport_
+                    ->waitSubBatchOnStream(
+                        batch_, reinterpret_cast<aclrtStream>(0x5000))
+                    .IsNotImplemented());
+    WaitUntilTerminal(*transport_, batch_, 0);
+    std::lock_guard<std::mutex> lock(state_->mu);
+    ASSERT_EQ(state_->transfer_async_calls, 1);
+    EXPECT_NE(state_->submit_thread, std::this_thread::get_id());
+}
+
+TEST_F(AscendDirectTransportTest, RemoteWaitRequiresNativeRecord) {
+    auto conf = std::make_shared<Config>();
+    conf->set("transports/ascend_direct/native_stream_wait", true);
+    state_->export_event = true;
+    ASSERT_TRUE(InstallAgentTwoEngines(conf).ok());
+    PublishEngineBuffers();
+    g_device_id = 0;
+    char src[16]{};
     auto consumer = reinterpret_cast<aclrtStream>(0x5000);
     ASSERT_TRUE(transport_->allocateSubBatch(batch_, 2).ok());
-    state_->export_event = true;
     ASSERT_TRUE(
         transport_->submitTransferTasks(batch_, {MakeRemoteWrite(src, 16)})
             .ok());

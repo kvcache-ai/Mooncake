@@ -75,8 +75,7 @@ struct HixlTask {
     // is then tracked like every other submitted task. Guarded by req_mutex_;
     // never read or written without it.
     bool submission_claimed = false;
-    // Index into HixlSubBatch::completion_groups. HIXL and UBDMA have no
-    // ACL completion events.
+    // Index into HixlSubBatch::completion_groups for native ACL records.
     static constexpr size_t kNoCompletionGroup = SIZE_MAX;
     size_t completion_group = kNoCompletionGroup;
     // Non-null for a transfer to a peer host buffer imported as a shared
@@ -260,7 +259,7 @@ class AscendDirectTransport : public Transport {
                     size_t local_engine_idx, bool write,
                     std::vector<HixlTask*> tasks);
     void issueGroup(HixlSubBatch* batch, const std::string& remote_hixl,
-                    size_t local_engine_idx, bool write,
+                    size_t local_engine_idx, bool write, bool request_event,
                     const std::vector<HixlTask*>& tasks);
     void startLocalCopy(HixlSubBatch* batch, size_t local_engine_idx,
                         bool write, std::vector<HixlTask*> tasks,

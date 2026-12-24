@@ -72,6 +72,8 @@ class LocalCopyEngine {
     std::vector<void*> failAndRecreate(void* failed_req);
 
    private:
+    friend class LocalCopyEngineTestPeer;
+
     struct Group {
         // One flag per stream this group used, padded apart so two streams
         // never land their completion write in the same cache line.
@@ -107,7 +109,7 @@ class LocalCopyEngine {
     // True only when the streams are safe to reuse. A timeout with
     // outstanding records disables further submissions.
     bool drainStreamsLocked();
-    std::vector<void*> failAndRecreateLocked(void* failed_req = nullptr);
+    std::vector<void*> recoverLocked(void* failed_req, bool use_ubdma);
     static aclrtMemcpyKind memcpyKind(void* src, void* dst);
 
     mutable std::mutex mutex_;
@@ -115,6 +117,9 @@ class LocalCopyEngine {
     int32_t device_id_{-1};
     bool native_stream_wait_{false};
     std::vector<aclrtStream> streams_;
+    // Protected by mutex_. Retain DMA targets until teardown can stop
+    // producers that failed both abort and destruction.
+    std::vector<void*> deferred_flags_;
     std::unique_ptr<UbDmaCopyEngine> ubdma_engine_;
     bool ubdma_probed_{false};
     void* device_one_{nullptr};

@@ -79,6 +79,7 @@ class HixlEngine {
             const std::map<std::string, std::string>& options) = 0;
 
         virtual void Finalize() = 0;
+        virtual bool SupportsCompletionEvent() const { return false; }
 
         // local_only keeps the range out of the HIXL export table: a buffer
         // the upper layer marked as not remotely accessible must not be
@@ -143,6 +144,7 @@ class HixlEngine {
     int32_t deviceId() const { return device_id_; }
     aclrtContext context() const { return context_; }
     bool initialized() const { return initialized_; }
+    bool supportsCompletionEvent() const { return supports_completion_event_; }
 
    private:
     class ContextGuard {
@@ -169,6 +171,7 @@ class HixlEngine {
     aclrtContext context_{nullptr};
     int32_t device_id_{-1};
     bool initialized_{false};
+    bool supports_completion_event_{false};
 };
 
 }  // namespace tent

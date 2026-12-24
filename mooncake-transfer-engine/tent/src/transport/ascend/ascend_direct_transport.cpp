@@ -1303,14 +1303,20 @@ void AscendDirectTransport::startGroup(HixlSubBatch* batch,
     }
 
     batch->pending_submits.fetch_add(1, std::memory_order_relaxed);
+    // Only an event-capable vendor must publish the record before return.
+    const bool request_event =
+        options_.native_stream_wait &&
+        engines_[local_engine_idx]->supportsCompletionEvent();
     std::function<void()> issue = [this, batch, remote_hixl, local_engine_idx,
-                                   write, tasks = std::move(tasks)]() {
+                                   write, request_event,
+                                   tasks = std::move(tasks)]() {
         // A worker task must never let an exception escape (std::terminate),
         // and a failed submission must still mark the tasks and return the
         // group reservation exactly once.
         bool submitted = false;
         try {
-            issueGroup(batch, remote_hixl, local_engine_idx, write, tasks);
+            issueGroup(batch, remote_hixl, local_engine_idx, write,
+                       request_event, tasks);
             submitted = true;
         } catch (const std::exception& e) {
             LOG(ERROR) << "AscendDirectTransport: submitting a group threw: "
@@ -1329,10 +1335,7 @@ void AscendDirectTransport::startGroup(HixlSubBatch* batch,
     AscendThreadPool* pool = local_engine_idx < transfer_pools_.size()
                                  ? transfer_pools_[local_engine_idx].get()
                                  : nullptr;
-    // Publish native records before submit returns. TransferAsync enqueues
-    // the transfer; we never wait for its completion here.
-    if (options_.native_stream_wait || pool == nullptr ||
-        !pool->tryEnqueue(issue)) {
+    if (request_event || pool == nullptr || !pool->tryEnqueue(issue)) {
         issue();
     }
 }
@@ -1340,6 +1343,7 @@ void AscendDirectTransport::startGroup(HixlSubBatch* batch,
 void AscendDirectTransport::issueGroup(HixlSubBatch* batch,
                                        const std::string& remote_hixl,
                                        size_t local_engine_idx, bool write,
+                                       bool request_event,
                                        const std::vector<HixlTask*>& tasks) {
     // Only tasks that are still queued are handed to HIXL. The poller cancels a
     // queued task under req_mutex_, and this claim runs under the same mutex,
@@ -1453,7 +1457,7 @@ void AscendDirectTransport::issueGroup(HixlSubBatch* batch,
     // accepts the request so that no allocation separates submit and tracking.
     size_t remote_group = HixlTask::kNoCompletionGroup;
     aclrtEvent* event = nullptr;
-    if (options_.native_stream_wait) {
+    if (request_event) {
         remote_group = batch->completion_groups.size();
         event = batch->completion_groups.emplace_back(1, nullptr).data();
     }
