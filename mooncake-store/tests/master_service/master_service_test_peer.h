@@ -425,10 +425,10 @@ class MasterServiceTestPeer {
     }
 
     static auto& NeedMemEviction(MasterService& service) {
-        return service.need_mem_eviction_;
+        return service.memory_pressure_bytes_;
     }
     static const auto& NeedMemEviction(const MasterService& service) {
-        return service.need_mem_eviction_;
+        return service.memory_pressure_bytes_;
     }
 
     static auto* OrderedOplogWriter(MasterService& service) {
