@@ -18,12 +18,16 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "mock_tpu_env.h"
@@ -51,7 +55,67 @@ class TransferEngineImplTestPeer {
             std::make_unique<tent::ProxyManager>(&engine, 1UL << 20, 4);
     }
     static tent::Status stopStaging(tent::TransferEngineImpl& engine) {
+        if (!engine.staging_proxy_) return tent::Status::OK();
         return engine.staging_proxy_->deconstruct();
+    }
+    static tent::Status freeStageBuffers(tent::TransferEngineImpl& engine,
+                                         const std::string& location) {
+        if (!engine.staging_proxy_) {
+            return tent::Status::InvalidArgument("No staging proxy" LOC_MARK);
+        }
+        return engine.staging_proxy_->freeStageBuffers(location);
+    }
+    static void resetStagingProxy(tent::TransferEngineImpl& engine) {
+        engine.staging_proxy_.reset();
+    }
+    static size_t allocatedMemoryCount(tent::TransferEngineImpl& engine) {
+        std::lock_guard<std::mutex> lock(engine.mutex_);
+        return engine.allocated_memory_.size();
+    }
+    static size_t deferredStageBufferCount(tent::TransferEngineImpl& engine) {
+        std::lock_guard<std::recursive_mutex> lock(engine.progress_mutex_);
+        return engine.deferred_stage_teardown_.stage_buffers.size();
+    }
+    static std::vector<tent::BufferDesc> localBuffers(
+        tent::TransferEngineImpl& engine) {
+        auto desc = engine.metadata_->segmentManager().getLocal();
+        return std::get<tent::MemorySegmentDesc>(desc->detail).buffers;
+    }
+    static tent::Status uninstallTpuTransport(
+        tent::TransferEngineImpl& engine) {
+        if (!engine.transport_list_[tent::TPU]) {
+            return tent::Status::InvalidArgument("No TPU transport" LOC_MARK);
+        }
+        return engine.transport_list_[tent::TPU]->uninstall();
+    }
+    static std::pair<size_t, size_t> stagingWorkersAndChunks(
+        tent::TransferEngineImpl& engine) {
+        return {engine.staging_proxy_->worker_count_,
+                engine.staging_proxy_->chunk_count_};
+    }
+    static void setReserveWaitTimeout(tent::TransferEngineImpl& engine,
+                                      std::chrono::milliseconds timeout) {
+        engine.staging_proxy_->reserve_wait_timeout_ms_.store(
+            timeout.count(), std::memory_order_release);
+    }
+    static bool hasActiveStagingWorker(tent::TransferEngineImpl& engine) {
+        auto& proxy = *engine.staging_proxy_;
+        size_t total_pending = 0;
+        for (size_t i = 0; i < proxy.worker_count_; ++i) {
+            std::lock_guard<std::mutex> lk(proxy.shards_[i].mu);
+            if (!proxy.shards_[i].queue.empty()) return false;
+            total_pending +=
+                proxy.shards_[i].pending.load(std::memory_order_acquire);
+        }
+        return total_pending > 0;
+    }
+    static uint64_t stagingSubmitCount(tent::TransferEngineImpl& engine) {
+        return engine.staging_proxy_->submitted_count_.load(
+            std::memory_order_acquire);
+    }
+    static bool batchSuppressesFailover(tent::TransferEngineImpl& engine,
+                                        tent::BatchID batch_id) {
+        return engine.batchSuppressesFailover(batch_id);
     }
     static tent::Status sweep(tent::TransferEngineImpl& engine) {
         return engine.lazyFreeBatch();
@@ -145,6 +209,8 @@ class TpuAdapterEngineTest : public ::testing::TestWithParam<Params> {
     void TearDown() override {
         env().setFailCopies(false);
         env().setDeviceAlignment(0);
+        env().setFailDmaMap(false);
+        env().setFailDmaUnmapCount(0);
         // Stop staging while transports and registrations are still alive.
         for (auto* engine : {a_.get(), b_.get()}) {
             if (!engine) continue;
@@ -192,36 +258,48 @@ class TpuAdapterEngineTest : public ::testing::TestWithParam<Params> {
         return {address, static_cast<uint8_t*>(address), size};
     }
 
-    Request request(Request::OpCode opcode, const Side& local, size_t local_off,
-                    const Side& peer, size_t peer_off, size_t length) {
+    Request requestTo(SegmentID target_id, Request::OpCode opcode,
+                      const Side& local, size_t local_off, const Side& peer,
+                      size_t peer_off, size_t length) {
         Request r{};
         r.opcode = opcode;
         r.source = static_cast<uint8_t*>(local.addr) + local_off;
-        r.target_id = peer_;
+        r.target_id = target_id;
         r.target_offset = reinterpret_cast<uint64_t>(peer.addr) + peer_off;
         r.length = length;
         return r;
     }
 
-    TransferStatus run(const std::vector<Request>& requests) {
+    Request request(Request::OpCode opcode, const Side& local, size_t local_off,
+                    const Side& peer, size_t peer_off, size_t length) {
+        return requestTo(peer_, opcode, local, local_off, peer, peer_off,
+                         length);
+    }
+
+    TransferStatus runOn(TransferEngineImpl& engine,
+                         const std::vector<Request>& requests) {
         TransferStatus status{};
-        auto batch = a_->allocateBatch(requests.size());
+        auto batch = engine.allocateBatch(requests.size());
         EXPECT_NE(batch, 0u);
         if (!batch) return status;
-        auto submitted = a_->submitTransfer(batch, requests);
+        auto submitted = engine.submitTransfer(batch, requests);
         EXPECT_TRUE(submitted.ok()) << submitted.ToString();
         auto deadline =
             std::chrono::steady_clock::now() + std::chrono::seconds(15);
         while (submitted.ok()) {
-            auto s = a_->progressBatch(batch, status);
+            auto s = engine.progressBatch(batch, status);
             EXPECT_TRUE(s.ok()) << s.ToString();
             if (!s.ok() || status.s != PENDING ||
                 std::chrono::steady_clock::now() > deadline)
                 break;
             std::this_thread::yield();
         }
-        EXPECT_TRUE(a_->freeBatch(batch).ok());
+        EXPECT_TRUE(engine.freeBatch(batch).ok());
         return status;
+    }
+
+    TransferStatus run(const std::vector<Request>& requests) {
+        return runOn(*a_, requests);
     }
 
     // Copies one range and checks that no other destination byte changed.
@@ -449,6 +527,207 @@ TEST_P(TpuAdapterEngineTest, BatchOfRequestsAcrossManyBuffers) {
     }
 }
 
+// Each request needs every pool slot; concurrent ones wait instead of failing.
+TEST_P(TpuAdapterEngineTest, BatchLargerThanTheStagePoolWaitsForBuffers) {
+    constexpr int kRequests = 3;
+    std::vector<Side> local, peer;
+    for (int i = 0; i < kRequests; ++i) {
+        local.push_back(tpu(*a_, kLength));
+        peer.push_back(tpu(*b_, kLength));
+    }
+    for (auto op : {Request::WRITE, Request::READ}) {
+        SCOPED_TRACE(op == Request::WRITE ? "WRITE" : "READ");
+        auto& src = op == Request::WRITE ? local : peer;
+        auto& dst = op == Request::WRITE ? peer : local;
+        std::vector<Request> requests;
+        std::vector<std::vector<uint8_t>> expected;
+        for (int i = 0; i < kRequests; ++i) {
+            expected.push_back(pattern(kLength, ++seed_));
+            std::memcpy(src[i].bytes, expected.back().data(), kLength);
+            std::memset(dst[i].bytes, kGuard, kLength);
+            requests.push_back(request(op, local[i], 0, peer[i], 0, kLength));
+        }
+        auto status = run(requests);
+        ASSERT_EQ(status.s, COMPLETED);
+        EXPECT_EQ(status.transferred_bytes, kRequests * kLength);
+        for (int i = 0; i < kRequests; ++i) {
+            EXPECT_EQ(0, std::memcmp(dst[i].bytes, expected[i].data(), kLength))
+                << "request " << i;
+        }
+    }
+    expectIdle();
+}
+
+// Symmetric engines concurrently reserving the whole 4-slot pool on both sides
+// must back off with jitter and finish without deadlock or livelock.
+TEST_P(TpuAdapterEngineTest, BidirectionalConcurrentStagingAvoidsDeadlock) {
+    SegmentID a_id = LOCAL_SEGMENT_ID;
+    ASSERT_TRUE(b_->openSegment(a_id, a_->getSegmentName()).ok());
+    ASSERT_NE(a_id, LOCAL_SEGMENT_ID);
+    constexpr int kRequests = 3;
+    std::vector<Side> a_to_b_local, a_to_b_peer, b_to_a_local, b_to_a_peer;
+    for (int i = 0; i < kRequests; ++i) {
+        a_to_b_local.push_back(tpu(*a_, kLength));
+        a_to_b_peer.push_back(tpu(*b_, kLength));
+        b_to_a_local.push_back(tpu(*b_, kLength));
+        b_to_a_peer.push_back(tpu(*a_, kLength));
+    }
+    for (auto op : {Request::WRITE, Request::READ}) {
+        SCOPED_TRACE(op == Request::WRITE ? "WRITE" : "READ");
+        auto& a_src = op == Request::WRITE ? a_to_b_local : a_to_b_peer;
+        auto& a_dst = op == Request::WRITE ? a_to_b_peer : a_to_b_local;
+        auto& b_src = op == Request::WRITE ? b_to_a_local : b_to_a_peer;
+        auto& b_dst = op == Request::WRITE ? b_to_a_peer : b_to_a_local;
+        std::vector<Request> reqs_a_to_b, reqs_b_to_a;
+        std::vector<std::vector<uint8_t>> exp_a_to_b, exp_b_to_a;
+        for (int i = 0; i < kRequests; ++i) {
+            exp_a_to_b.push_back(pattern(kLength, ++seed_));
+            std::memcpy(a_src[i].bytes, exp_a_to_b.back().data(), kLength);
+            std::memset(a_dst[i].bytes, kGuard, kLength);
+            reqs_a_to_b.push_back(requestTo(peer_, op, a_to_b_local[i], 0,
+                                            a_to_b_peer[i], 0, kLength));
+
+            exp_b_to_a.push_back(pattern(kLength, ++seed_));
+            std::memcpy(b_src[i].bytes, exp_b_to_a.back().data(), kLength);
+            std::memset(b_dst[i].bytes, kGuard, kLength);
+            reqs_b_to_a.push_back(requestTo(a_id, op, b_to_a_local[i], 0,
+                                            b_to_a_peer[i], 0, kLength));
+        }
+        std::atomic<bool> go{false};
+        TransferStatus status_a_to_b{}, status_b_to_a{};
+        std::thread t_a_to_b([&] {
+            while (!go.load(std::memory_order_acquire))
+                std::this_thread::yield();
+            status_a_to_b = runOn(*a_, reqs_a_to_b);
+        });
+        std::thread t_b_to_a([&] {
+            while (!go.load(std::memory_order_acquire))
+                std::this_thread::yield();
+            status_b_to_a = runOn(*b_, reqs_b_to_a);
+        });
+        go.store(true, std::memory_order_release);
+        t_a_to_b.join();
+        t_b_to_a.join();
+        ASSERT_EQ(status_a_to_b.s, COMPLETED);
+        ASSERT_EQ(status_b_to_a.s, COMPLETED);
+        EXPECT_EQ(status_a_to_b.transferred_bytes, kRequests * kLength);
+        EXPECT_EQ(status_b_to_a.transferred_bytes, kRequests * kLength);
+        for (int i = 0; i < kRequests; ++i) {
+            EXPECT_EQ(
+                0, std::memcmp(a_dst[i].bytes, exp_a_to_b[i].data(), kLength))
+                << "A->B request " << i;
+            EXPECT_EQ(
+                0, std::memcmp(b_dst[i].bytes, exp_b_to_a[i].data(), kLength))
+                << "B->A request " << i;
+        }
+    }
+    expectIdle();
+}
+
+// Stopping staging while a worker waits for peer stage buffers must abort
+// promptly without waiting for the 30 s reservation deadline.
+TEST_P(TpuAdapterEngineTest, ShutdownInterruptsWaitingStageReservation) {
+    auto location = b_->getLocalTopology()->findNearMem("tpu:0");
+    std::vector<uint64_t> pins;
+    for (int i = 0; i < 4; ++i) {
+        uint64_t pin = b_->lockStageBuffer(location);
+        ASSERT_NE(pin, 0u);
+        pins.push_back(pin);
+    }
+    Side local = tpu(*a_, kLength);
+    Side peer = tpu(*b_, kLength);
+    std::memset(peer.bytes, kGuard, kLength);
+
+    auto batch = a_->allocateBatch(1);
+    ASSERT_NE(batch, 0u);
+    auto req = request(Request::WRITE, local, 0, peer, 0, kLength);
+    ASSERT_TRUE(a_->submitTransfer(batch, {req}).ok());
+    const auto wait_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool worker_active = false;
+    while (std::chrono::steady_clock::now() < wait_deadline) {
+        if (TransferEngineImplTestPeer::hasActiveStagingWorker(*a_)) {
+            worker_active = true;
+            break;
+        }
+        std::this_thread::yield();
+    }
+    ASSERT_TRUE(worker_active);
+
+    const auto start = std::chrono::steady_clock::now();
+    EXPECT_TRUE(TransferEngineImplTestPeer::stopStaging(*a_).ok());
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    EXPECT_LT(elapsed, std::chrono::seconds(2));
+
+    TransferStatus status{};
+    ASSERT_TRUE(a_->progressBatch(batch, status).ok());
+    EXPECT_EQ(status.s, FAILED);
+    EXPECT_TRUE(a_->freeBatch(batch).ok());
+    EXPECT_TRUE(TransferEngineImplTestPeer::sweep(*a_).ok());
+    for (size_t i = 0; i < kLength; ++i)
+        ASSERT_EQ(peer.bytes[i], kGuard) << "byte " << i;
+    for (auto pin : pins) EXPECT_TRUE(b_->unlockStageBuffer(pin).ok());
+}
+
+// Expiring the stage-buffer reservation wait must fail once rather than
+// triggering a failover restage that stalls for a second full wait window.
+TEST_P(TpuAdapterEngineTest, StageBufferReservationTimeoutSuppressesRestage) {
+    TransferEngineImplTestPeer::setReserveWaitTimeout(
+        *a_, std::chrono::milliseconds(50));
+    auto location = b_->getLocalTopology()->findNearMem("tpu:0");
+    std::vector<uint64_t> pins;
+    for (int i = 0; i < 4; ++i) {
+        uint64_t pin = b_->lockStageBuffer(location);
+        ASSERT_NE(pin, 0u);
+        pins.push_back(pin);
+    }
+    Side local = tpu(*a_, kLength);
+    Side peer = tpu(*b_, kLength);
+    std::memset(peer.bytes, kGuard, kLength);
+
+    auto batch = a_->allocateBatch(1);
+    ASSERT_NE(batch, 0u);
+    const uint64_t submits_before =
+        TransferEngineImplTestPeer::stagingSubmitCount(*a_);
+    auto req = request(Request::WRITE, local, 0, peer, 0, kLength);
+    ASSERT_TRUE(a_->submitTransfer(batch, {req}).ok());
+
+    TransferStatus status{};
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    do {
+        ASSERT_TRUE(a_->progressBatch(batch, status).ok());
+        if (status.s != PENDING) break;
+        std::this_thread::yield();
+    } while (std::chrono::steady_clock::now() < deadline);
+
+    EXPECT_EQ(status.s, FAILED);
+    EXPECT_EQ(
+        TransferEngineImplTestPeer::stagingSubmitCount(*a_) - submits_before,
+        1u);
+    EXPECT_TRUE(
+        TransferEngineImplTestPeer::batchSuppressesFailover(*a_, batch));
+
+    EXPECT_TRUE(a_->freeBatch(batch).ok());
+    EXPECT_TRUE(TransferEngineImplTestPeer::sweep(*a_).ok());
+    for (size_t i = 0; i < kLength; ++i)
+        ASSERT_EQ(peer.bytes[i], kGuard) << "byte " << i;
+    for (auto pin : pins) EXPECT_TRUE(b_->unlockStageBuffer(pin).ok());
+    expectIdle();
+}
+
+TEST_P(TpuAdapterEngineTest, OnlyEnginesWithTpuTransportGetMoreStaging) {
+    auto host_config = config();
+    host_config->set("transports/tpu/enable", false);
+    TransferEngineImpl tpu_engine(config()), host_engine(host_config);
+    ASSERT_TRUE(tpu_engine.available());
+    ASSERT_TRUE(host_engine.available());
+    EXPECT_EQ(TransferEngineImplTestPeer::stagingWorkersAndChunks(tpu_engine),
+              std::make_pair(size_t{32}, size_t{256}));
+    EXPECT_EQ(TransferEngineImplTestPeer::stagingWorkersAndChunks(host_engine),
+              std::make_pair(size_t{8}, size_t{64}));
+}
+
 TEST_P(TpuAdapterEngineTest, ProviderCopyFailureFailsThenRecovers) {
     Side local = tpu(*a_, kLength);
     Side peer = tpu(*b_, kLength);
@@ -483,6 +762,222 @@ TEST_P(TpuAdapterEngineTest, UnregisterReleasesProviderHandles) {
     EXPECT_FALSE(env().unregister(buffer));
 
     roundTrip(tpu(*a_, kLength), peer, kLength);
+}
+
+TEST_P(TpuAdapterEngineTest, StagingPoolsAreDmaMappedWhileStaging) {
+    const int mappings = env().dmaMappingCount();
+    const int unmapped_copies = env().unmappedCopyCount();
+    // User host memory (even when page aligned) must never be DMA-mapped.
+    Side user_host = host(*a_, 4 * kChunk);
+    ASSERT_NE(user_host.addr, nullptr);
+    EXPECT_EQ(env().dmaMappingCount(), mappings);
+
+    roundTrip(tpu(*a_, kLength), tpu(*b_, kLength), kLength);
+    EXPECT_GT(env().dmaMappingCount(), mappings);
+    EXPECT_EQ(env().unmappedCopyCount(), unmapped_copies);
+
+    for (auto* engine : {a_.get(), b_.get()})
+        ASSERT_TRUE(TransferEngineImplTestPeer::stopStaging(*engine).ok());
+    EXPECT_EQ(env().dmaMappingCount(), mappings);
+}
+
+TEST_P(TpuAdapterEngineTest, StagesWhenDmaMappingFails) {
+    env().setFailDmaMap(true);
+    const int mappings = env().dmaMappingCount();
+    const int unmapped_copies = env().unmappedCopyCount();
+    roundTrip(tpu(*a_, kLength), tpu(*b_, kLength), kLength);
+    EXPECT_EQ(env().dmaMappingCount(), mappings);
+    EXPECT_GT(env().unmappedCopyCount(), unmapped_copies);
+}
+
+TEST_P(TpuAdapterEngineTest, DmaUnmapMatchesInternalBufferRange) {
+    void* addr = nullptr;
+    MemoryOptions alloc_opts;
+    alloc_opts.location = "cpu:0";
+    ASSERT_TRUE(a_->allocateLocalMemory(&addr, 2 * kChunk, alloc_opts).ok());
+    allocations_.push_back({a_.get(), addr});
+
+    const int before = env().dmaMappingCount();
+
+    // Unaligned internal registration is skipped rather than failing.
+    MemoryOptions internal_opts;
+    internal_opts.location = "cpu:0";
+    internal_opts.internal = true;
+    ASSERT_TRUE(
+        a_->registerLocalMemory({addr}, {kChunk + 3}, internal_opts).ok());
+    EXPECT_EQ(env().dmaMappingCount(), before);
+    ASSERT_TRUE(a_->unregisterLocalMemory(addr, kChunk + 3).ok());
+
+    // Register a mapped internal range and a non-internal range at the same
+    // base address; removing the latter must not unmap the live internal range.
+    MemoryOptions user_opts;
+    user_opts.location = "cpu:0";
+    ASSERT_TRUE(
+        a_->registerLocalMemory({addr}, {2 * kChunk}, internal_opts).ok());
+    EXPECT_EQ(env().dmaMappingCount(), before + 1);
+    ASSERT_TRUE(a_->registerLocalMemory({addr}, {kChunk}, user_opts).ok());
+    EXPECT_EQ(env().dmaMappingCount(), before + 1);
+
+    ASSERT_TRUE(a_->unregisterLocalMemory(addr, kChunk).ok());
+    EXPECT_EQ(env().dmaMappingCount(), before + 1);
+
+    ASSERT_TRUE(a_->unregisterLocalMemory(addr, 2 * kChunk).ok());
+    EXPECT_EQ(env().dmaMappingCount(), before);
+}
+
+TEST_P(TpuAdapterEngineTest, FailedDmaUnmapRetainsInternalRegistrationRetry) {
+    void* addr = nullptr;
+    MemoryOptions alloc_opts;
+    alloc_opts.location = "cpu:0";
+    ASSERT_TRUE(a_->allocateLocalMemory(&addr, 2 * kChunk, alloc_opts).ok());
+    allocations_.push_back({a_.get(), addr});
+
+    const int before = env().dmaMappingCount();
+    MemoryOptions internal_opts;
+    internal_opts.location = "cpu:0";
+    internal_opts.internal = true;
+    ASSERT_TRUE(
+        a_->registerLocalMemory({addr}, {2 * kChunk}, internal_opts).ok());
+    ASSERT_EQ(env().dmaMappingCount(), before + 1);
+
+    env().setFailDmaUnmapCount(1);
+    EXPECT_FALSE(a_->unregisterLocalMemory(addr, 2 * kChunk).ok());
+    EXPECT_EQ(env().dmaMappingCount(), before + 1);
+
+    const auto buffers = TransferEngineImplTestPeer::localBuffers(*a_);
+    auto it = std::find_if(
+        buffers.begin(), buffers.end(), [addr](const BufferDesc& desc) {
+            return desc.addr == reinterpret_cast<uint64_t>(addr) &&
+                   desc.length == 2 * kChunk;
+        });
+    ASSERT_NE(it, buffers.end());
+    EXPECT_TRUE(it->internal);
+    EXPECT_NE(std::find(it->transports.begin(), it->transports.end(), TPU),
+              it->transports.end());
+    EXPECT_EQ(std::find(it->transports.begin(), it->transports.end(), TCP),
+              it->transports.end());
+
+    ASSERT_TRUE(a_->unregisterLocalMemory(addr, 2 * kChunk).ok());
+    EXPECT_EQ(env().dmaMappingCount(), before);
+    const auto after = TransferEngineImplTestPeer::localBuffers(*a_);
+    EXPECT_EQ(std::find_if(after.begin(), after.end(),
+                           [addr](const BufferDesc& desc) {
+                               return desc.addr ==
+                                          reinterpret_cast<uint64_t>(addr) &&
+                                      desc.length == 2 * kChunk;
+                           }),
+              after.end());
+}
+
+TEST_P(TpuAdapterEngineTest, StopStagingRetriesFailedDmaUnmapAndRetainsMemory) {
+    const int before = env().dmaMappingCount();
+    const int unmapped_before = env().unmappedCopyCount();
+    roundTrip(tpu(*a_, kLength), host(*b_, kLength), kLength);
+    ASSERT_EQ(env().dmaMappingCount(), before + 1);
+    EXPECT_EQ(env().unmappedCopyCount(), unmapped_before);
+
+    const size_t allocs_with_stage =
+        TransferEngineImplTestPeer::allocatedMemoryCount(*a_);
+    const auto location = a_->getLocalTopology()->findNearMem("tpu:0");
+
+    env().setFailDmaUnmapCount(1);
+    EXPECT_FALSE(TransferEngineImplTestPeer::stopStaging(*a_).ok());
+    EXPECT_EQ(env().dmaMappingCount(), before + 1);
+    EXPECT_EQ(TransferEngineImplTestPeer::allocatedMemoryCount(*a_),
+              allocs_with_stage);
+    // Post-shutdown pins must be rejected rather than allocating a new pool.
+    EXPECT_EQ(a_->lockStageBuffer(location), 0u);
+
+    ASSERT_TRUE(TransferEngineImplTestPeer::stopStaging(*a_).ok());
+    EXPECT_EQ(env().dmaMappingCount(), before);
+    EXPECT_EQ(TransferEngineImplTestPeer::allocatedMemoryCount(*a_),
+              allocs_with_stage - 1);
+    EXPECT_TRUE(TransferEngineImplTestPeer::stopStaging(*a_).ok());
+}
+
+TEST_P(TpuAdapterEngineTest, FreeStageBuffersDetachesAndRetriesFailedDmaUnmap) {
+    const int before = env().dmaMappingCount();
+    const auto location = a_->getLocalTopology()->findNearMem("tpu:0");
+    const uint64_t first_pin = a_->lockStageBuffer(location);
+    ASSERT_NE(first_pin, 0u);
+    ASSERT_TRUE(a_->unlockStageBuffer(first_pin).ok());
+    ASSERT_EQ(env().dmaMappingCount(), before + 1);
+    const size_t allocs_one =
+        TransferEngineImplTestPeer::allocatedMemoryCount(*a_);
+
+    env().setFailDmaUnmapCount(1);
+    EXPECT_FALSE(
+        TransferEngineImplTestPeer::freeStageBuffers(*a_, location).ok());
+    EXPECT_EQ(env().dmaMappingCount(), before + 1);
+    EXPECT_EQ(TransferEngineImplTestPeer::allocatedMemoryCount(*a_),
+              allocs_one);
+
+    // The half-unregistered arena was detached, so a new pin allocates a fresh
+    // arena rather than handing out the retained one.
+    const uint64_t second_pin = a_->lockStageBuffer(location);
+    ASSERT_NE(second_pin, 0u);
+    EXPECT_TRUE(second_pin < first_pin || second_pin >= first_pin + 4 * kChunk);
+    EXPECT_EQ(env().dmaMappingCount(), before + 2);
+    EXPECT_EQ(TransferEngineImplTestPeer::allocatedMemoryCount(*a_),
+              allocs_one + 1);
+    ASSERT_TRUE(a_->unlockStageBuffer(second_pin).ok());
+
+    ASSERT_TRUE(
+        TransferEngineImplTestPeer::freeStageBuffers(*a_, location).ok());
+    EXPECT_EQ(env().dmaMappingCount(), before);
+    EXPECT_EQ(TransferEngineImplTestPeer::allocatedMemoryCount(*a_),
+              allocs_one - 1);
+    EXPECT_TRUE(TransferEngineImplTestPeer::freeStageBuffers(*a_, location)
+                    .IsInvalidArgument());
+}
+
+TEST_P(TpuAdapterEngineTest,
+       ProxyDestructorDefersRetainedStageBufferUntilEngineTeardown) {
+    const int before = env().dmaMappingCount();
+    const auto location = a_->getLocalTopology()->findNearMem("tpu:0");
+    const uint64_t pin = a_->lockStageBuffer(location);
+    ASSERT_NE(pin, 0u);
+    ASSERT_TRUE(a_->unlockStageBuffer(pin).ok());
+    ASSERT_EQ(env().dmaMappingCount(), before + 1);
+    const size_t allocs_one =
+        TransferEngineImplTestPeer::allocatedMemoryCount(*a_);
+
+    env().setFailDmaUnmapCount(1);
+    TransferEngineImplTestPeer::resetStagingProxy(*a_);
+    EXPECT_EQ(env().dmaMappingCount(), before + 1);
+    EXPECT_EQ(TransferEngineImplTestPeer::allocatedMemoryCount(*a_),
+              allocs_one);
+    EXPECT_EQ(TransferEngineImplTestPeer::deferredStageBufferCount(*a_), 1u);
+
+    // TransferEngineImpl teardown retries deregistration via
+    // local_segment_tracker_ / TpuTransport::uninstall().
+    a_.reset();
+    EXPECT_EQ(env().dmaMappingCount(), before);
+}
+
+TEST_P(TpuAdapterEngineTest, TpuTransportUninstallRetriesFailedDmaUnmap) {
+    void* addr = nullptr;
+    MemoryOptions alloc_opts;
+    alloc_opts.location = "cpu:0";
+    ASSERT_TRUE(a_->allocateLocalMemory(&addr, 2 * kChunk, alloc_opts).ok());
+    allocations_.push_back({a_.get(), addr});
+
+    const int before = env().dmaMappingCount();
+    MemoryOptions internal_opts;
+    internal_opts.location = "cpu:0";
+    internal_opts.internal = true;
+    ASSERT_TRUE(
+        a_->registerLocalMemory({addr}, {2 * kChunk}, internal_opts).ok());
+    ASSERT_EQ(env().dmaMappingCount(), before + 1);
+
+    env().setFailDmaUnmapCount(1);
+    EXPECT_FALSE(TransferEngineImplTestPeer::uninstallTpuTransport(*a_).ok());
+    EXPECT_EQ(env().dmaMappingCount(), before + 1);
+
+    ASSERT_TRUE(TransferEngineImplTestPeer::uninstallTpuTransport(*a_).ok());
+    EXPECT_EQ(env().dmaMappingCount(), before);
+
+    ASSERT_TRUE(a_->unregisterLocalMemory(addr, 2 * kChunk).ok());
 }
 
 INSTANTIATE_TEST_SUITE_P(

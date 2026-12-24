@@ -1,12 +1,14 @@
 #pragma once
 
 #include <algorithm>
-#include <cstdint>
 #include <charconv>
+#include <cstdint>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <optional>
 #include <ostream>
+#include <span>
 #include <string>
 #include <string_view>
 #include <limits>
@@ -200,6 +202,17 @@ enum class ObjectDataType : uint8_t {
     // 10-255 reserved for future types
 };
 
+static_assert(static_cast<uint8_t>(ObjectDataType::UNKNOWN) == 0);
+static_assert(static_cast<uint8_t>(ObjectDataType::KVCACHE) == 1);
+static_assert(static_cast<uint8_t>(ObjectDataType::TENSOR) == 2);
+static_assert(static_cast<uint8_t>(ObjectDataType::WEIGHT) == 3);
+static_assert(static_cast<uint8_t>(ObjectDataType::SAMPLE) == 4);
+static_assert(static_cast<uint8_t>(ObjectDataType::ACTIVATION) == 5);
+static_assert(static_cast<uint8_t>(ObjectDataType::GRADIENT) == 6);
+static_assert(static_cast<uint8_t>(ObjectDataType::OPTIMIZER_STATE) == 7);
+static_assert(static_cast<uint8_t>(ObjectDataType::METADATA) == 8);
+static_assert(static_cast<uint8_t>(ObjectDataType::GENERAL) == 9);
+
 inline std::ostream& operator<<(std::ostream& os,
                                 const ObjectDataType& type) noexcept {
     static const std::unordered_map<ObjectDataType, std::string_view>
@@ -297,13 +310,20 @@ struct OffloadTaskItem {
     std::string tenant_id;
     std::string key;
     int64_t size;
+    // Async offload-on-evict: the master's id for this one copy; absent for
+    // write-through and legacy offload-on-evict copies, for rescans, and
+    // from older masters. A store reports the copy with it, so the master
+    // registers only the copy it is still waiting for. A compatible field,
+    // so peers on either side of the change still talk.
+    struct_pack::compatible<uint64_t, 1> token;
+    bool managed_weight{false};
 
     bool operator==(const OffloadTaskItem& other) const {
         return tenant_id == other.tenant_id && key == other.key &&
                size == other.size;
     }
 };
-YLT_REFL(OffloadTaskItem, tenant_id, key, size);
+YLT_REFL(OffloadTaskItem, tenant_id, key, size, token, managed_weight);
 
 struct PromotionTaskItem {
     std::string tenant_id;
@@ -417,6 +437,11 @@ enum class ErrorCode : int32_t {
     // RPC errors (Range: -900 to -999)
     RPC_FAIL = -900,     ///< RPC operation failed.
     RPC_TIMEOUT = -901,  ///< RPC call timed out (client-side deadline hit).
+    RPC_NOT_SUPPORTED = -902,  ///< RPC method is not registered on the peer
+                               ///< (e.g. older server).
+    RPC_INCOMPATIBLE =
+        -903,  ///< RPC argument or result layout is incompatible with the peer
+               ///< (e.g. client/server schema mismatch).
 
     // High availability errors (Range: -1000 to -1099)
     ETCD_OPERATION_ERROR = -1000,   ///< etcd operation failed.
@@ -495,6 +520,60 @@ struct Slice {
     size_t size{0};
 };
 
+/**
+ * @brief Scatter-gather buffer composed of one or more contiguous memory
+ * slices. Encapsulates slice validation, total byte length calculation, and
+ * zero-based relative offset planning.
+ */
+struct SliceBuffer {
+    std::vector<Slice> slices;
+
+    SliceBuffer() = default;
+    explicit SliceBuffer(std::vector<Slice> s) : slices(std::move(s)) {}
+    SliceBuffer(std::initializer_list<Slice> s) : slices(s) {}
+
+    [[nodiscard]] bool empty() const noexcept { return slices.empty(); }
+    [[nodiscard]] size_t size() const noexcept { return slices.size(); }
+
+    // Total byte length across slices (unvalidated, for display / metrics).
+    [[nodiscard]] uint64_t TotalBytes() const noexcept {
+        uint64_t total = 0;
+        for (const auto& s : slices) {
+            total += static_cast<uint64_t>(s.size);
+        }
+        return total;
+    }
+
+    // Validates that the buffer is non-empty, every slice has a non-null
+    // pointer and non-zero size, and total length fits in int64_t.
+    [[nodiscard]] std::optional<uint64_t> ValidatedTotalBytes() const noexcept {
+        if (slices.empty()) {
+            return std::nullopt;
+        }
+        uint64_t length = 0;
+        for (const auto& s : slices) {
+            if (!s.ptr || s.size == 0 ||
+                s.size > std::numeric_limits<int64_t>::max() - length) {
+                return std::nullopt;
+            }
+            length += s.size;
+        }
+        return length;
+    }
+
+    // Builds zero-based relative byte offsets matching `slices`.
+    [[nodiscard]] std::vector<uint64_t> ZeroBasedOffsets() const {
+        std::vector<uint64_t> offsets;
+        offsets.reserve(slices.size());
+        uint64_t offset = 0;
+        for (const auto& s : slices) {
+            offsets.push_back(offset);
+            offset += s.size;
+        }
+        return offsets;
+    }
+};
+
 const static uint64_t kMinSliceSize = facebook::cachelib::Slab::kMinAllocSize;
 const static uint64_t kMaxSliceSize =
     facebook::cachelib::Slab::kSize - 16;  // should be lower than limit
@@ -511,7 +590,7 @@ YLT_REFL(SegmentLocality, numa_node, hca_names);
 
 // Match HCA names on the receiver; unknown locality precedes a known mismatch.
 inline int HcaAffinityTier(const SegmentLocality* locality,
-                           const std::vector<std::string>& hcas) {
+                           std::span<const std::string> hcas) {
     if (hcas.empty()) return 0;
     if (!locality || locality->numa_node < 0 || locality->hca_names.empty())
         return 1;
@@ -526,7 +605,18 @@ inline int HcaAffinityTier(const SegmentLocality* locality,
 }
 
 inline int HcaAffinityTier(const std::optional<SegmentLocality>& locality,
-                           const std::vector<std::string>& hcas) {
+                           std::span<const std::string> hcas) {
+    return HcaAffinityTier(locality ? &*locality : nullptr, hcas);
+}
+
+inline int HcaAffinityTier(const SegmentLocality* locality,
+                           std::initializer_list<std::string> hcas) {
+    return HcaAffinityTier(
+        locality, std::span<const std::string>(hcas.begin(), hcas.size()));
+}
+
+inline int HcaAffinityTier(const std::optional<SegmentLocality>& locality,
+                           std::initializer_list<std::string> hcas) {
     return HcaAffinityTier(locality ? &*locality : nullptr, hcas);
 }
 // Placement identity is never a routable TE address. The fabric domain is

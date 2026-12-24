@@ -101,7 +101,8 @@ class WorkerPool {
     ~WorkerPool();
 
     // Add slices to queue, called by Transport
-    int submitPostSend(const std::vector<Transport::Slice *> &slice_list);
+    int submitPostSend(const std::vector<Transport::Slice *> &slice_list,
+                       LastPeerDevice *last_peer = nullptr);
 
     void trackPostedSlices(const std::vector<Transport::Slice *> &slice_list,
                            size_t first, size_t count);
@@ -128,6 +129,9 @@ class WorkerPool {
 
     int performPollCq(int thread_id, bool defer_local_redispatch = false);
     void processCompletions(int thread_id, const std::vector<ibv_wc> &wc_list,
+                            bool defer_local_redispatch = false);
+    void processCompletions(int thread_id, const ibv_wc *wc_arr,
+                            size_t wc_count,
                             bool defer_local_redispatch = false);
 
     void redispatch(std::vector<Transport::Slice *> &slice_list, int thread_id,
@@ -165,6 +169,11 @@ class WorkerPool {
 
     // Retry helper: increment retry count and return whether retry is allowed
     static bool shouldRetrySlice(Transport::Slice *slice);
+
+    size_t failCancelledSlices(SliceList &slice_list);
+    size_t failLeftoverCancelledSlices(
+        SliceList &slice_list, uint64_t worker_cancel_epoch,
+        std::unique_lock<std::mutex> *endpoint_lifecycle_lock = nullptr);
 
     void refreshPublishedLocalTopology();
     GidRefreshResult refreshPublishedLocalGid();
@@ -204,6 +213,10 @@ class WorkerPool {
     // Serialize breaker transitions with physical-event recovery so a late
     // completion cannot arm TTL recovery after a fatal event.
     void resetContextBreaker(bool context_active);
+    // Pause this context when local DCT recovery recreated a DCT whose
+    // metadata publication failed, and retry publication in monitorWorker().
+    void pauseContextForDctRecovery();
+    void maybeRecoverLocalDct(uint64_t now_ns);
 
    private:
     RdmaContext &context_;
@@ -232,6 +245,9 @@ class WorkerPool {
 
     std::vector<std::unordered_map<std::string, SliceList>>
         collective_slice_queue_;
+    // Last BatchDesc::cancel_epoch observed as clean for each worker's
+    // collective_slice_queue_.
+    std::vector<uint64_t> collective_slice_cancel_epoch_;
     std::vector<std::unordered_map<std::string, SliceList>> worker_slice_queue_;
     std::vector<std::mutex> worker_slice_queue_lock_;
 
@@ -249,6 +265,7 @@ class WorkerPool {
         SliceList slices;
         std::future<int> result;
         std::chrono::steady_clock::time_point deadline;
+        uint64_t clean_cancel_epoch = 0;
     };
     std::vector<std::unordered_map<SegmentID, PendingRedispatch>>
         pending_redispatch_;
@@ -281,6 +298,7 @@ class WorkerPool {
     std::mutex context_state_lock_;
     std::atomic<int> context_failure_count_{0};
     uint64_t breaker_reactivate_after_ns_{0};
+    std::atomic<bool> dct_recovery_pending_{false};
     static constexpr int kLocalCompletionFailureThreshold = 32;
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
     ClassicRdmaCongestionControl adaptive_congestion_control_;

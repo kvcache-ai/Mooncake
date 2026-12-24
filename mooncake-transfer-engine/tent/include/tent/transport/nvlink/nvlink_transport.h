@@ -18,6 +18,7 @@
 #include <atomic>
 #include <functional>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <queue>
 #include <string>
@@ -90,14 +91,25 @@ class NVLinkTransport : public Transport {
     virtual Status removeMemoryBuffer(BufferDesc &desc);
 
     virtual const char *getName() const { return "nvlink"; }
+    bool supportsGlobalAddressing() const override { return true; }
+    Status mapRemoteMemory(SegmentID peer, void *address, size_t size) override;
+    Status unmapRemoteMemory(SegmentID peer, void *address) override;
+
+    Status allocateLocalMemory(void **addr, size_t size,
+                               MemoryOptions &options) override;
+    Status freeLocalMemory(void *addr, size_t size) override;
 
    private:
     void startTransfer(std::vector<NVLinkTask *> &tasks, NVLinkSubBatch *batch);
 
-    void *createSharedMemory(const std::string &path, size_t size);
-
     Status relocateSharedMemoryAddress(uint64_t &dest_addr, uint64_t length,
-                                       uint64_t target_id, int src_device);
+                                       uint64_t target_id, int src_device,
+                                       bool fixed_address = false);
+
+    void retireMissingLocked(SegmentID peer, const MemorySegmentDesc &segment);
+    Status mapVmmLocked(const BufferDesc &buffer, SegmentID peer,
+                        bool fixed_address, int device,
+                        std::shared_ptr<CudaSharedMemory> &memory);
 
     Status setPeerAccess();
 
@@ -111,9 +123,10 @@ class NVLinkTransport : public Transport {
     CudaPlatform *platform_;
 
     struct OpenedShmEntry {
-        void *shm_addr;
-        uint64_t length;
-        int cuda_id;
+        void *shm_addr = nullptr;
+        uint64_t length = 0;
+        int cuda_id = -1;
+        cudaIpcMemHandle_t handle{};
     };
 
     // OpenedShmEntry::shm_addr comes from cudaIpcOpenMemHandle, which is only
@@ -125,8 +138,20 @@ class NVLinkTransport : public Transport {
         SegmentID,
         std::unordered_map<uint64_t, std::unordered_map<int, OpenedShmEntry>>>;
 
-    RWSpinlock relocate_lock_;
+    // CUDA mapping operations can block. Never hold this mutex across RPC.
+    std::mutex relocate_lock_;
     HashMap relocate_map_;
+    // Superseded IPC mappings stay open until uninstall() so copies already
+    // queued on async_stream never hit use-after-unmap.
+    std::unordered_map<SegmentID, std::vector<OpenedShmEntry>>
+        retired_shm_entries_;
+
+    struct PeerState {
+        std::atomic<uint64_t> generation{0};
+        // Protected by relocate_lock_.
+        std::weak_ptr<const SegmentDesc> snapshot;
+    };
+    std::unordered_map<SegmentID, std::shared_ptr<PeerState>> peer_states_;
 
     // Thread-local relocate caches (built inside
     // relocateSharedMemoryAddress) outlive the transport object: a cache a
@@ -150,12 +175,32 @@ class NVLinkTransport : public Transport {
     uint64_t async_memcpy_threshold_;
     bool host_register_;
 
+    std::mutex allocate_mutex_;
+    // Only allocations explicitly requested through global_address live here.
+    // Explicit uninstall requires callers to release these allocations first.
+    std::unordered_map<void *, std::unique_ptr<CudaSharedMemory>>
+        gva_allocations_;
+    struct OpenedVmmEntry {
+        std::shared_ptr<CudaSharedMemory> memory;
+        std::string exported_handle;
+        bool fixed_address;
+    };
+    using VmmMap =
+        std::unordered_map<SegmentID,
+                           std::unordered_map<uint64_t, OpenedVmmEntry>>;
+    VmmMap vmm_mappings_;
+    // Superseded VMM mappings stay mapped until uninstall() so copies already
+    // queued on async_stream never hit use-after-unmap.
+    std::vector<std::shared_ptr<CudaSharedMemory>> retired_vmm_entries_;
+
+    struct RegisteredSegment {
+        uint64_t alloc_size = 0;
+        std::string encoded_attr;
+        size_t ref_count = 0;
+    };
+
     mutable std::mutex register_mutex_;
-    // cudaMalloc base address -> serialized cudaIpcMemHandle_t for that
-    // segment. Multiple BufferDescs can sub-allocate within one cudaMalloc
-    // segment (torch caching allocator); every one of them must carry the
-    // segment's IPC handle or NVLink submission for that buffer fails.
-    std::unordered_map<uint64_t, std::string> registered_base_addrs_;
+    std::unordered_map<uint64_t, RegisteredSegment> registered_base_addrs_;
 };
 }  // namespace tent
 }  // namespace mooncake

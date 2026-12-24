@@ -1,5 +1,12 @@
 # Transfer Engine
 
+:::{toctree}
+:maxdepth: 1
+:hidden:
+
+TENT <../tent/overview>
+:::
+
 ## Overview
 Mooncake Transfer Engine is a high-performance, zero-copy data transfer library designed around two core abstractions: Segment and BatchTransfer.
 
@@ -475,9 +482,13 @@ For advanced users, TransferEngine provides the following advanced runtime optio
 - `MC_IB_PORT` The IB port number used per device instance, default value 1
 - `MC_IB_TC` Adjust RDMA NIC Traffic Class when switch/NIC defaults differ or for traffic planning. Default value -1
 - `MC_IB_SL` Set the InfiniBand Service Level (0-15) of RDMA QPs. The switch maps SL to a Virtual Lane for QoS isolation, e.g. to steer KV-cache traffic into a different VL than Expert-Parallel all-to-all traffic that shares the same NIC. -1 keeps the default (0). Default value -1
+- `MC_IB_TIMEOUT` RC local ACK timeout exponent, an integer from 1 to 31. The timeout is `4.096 microseconds * 2^n`; default 14 (about 67 ms), and 18 is about 1.07 s. Zero (infinite timeout), out-of-range values, and malformed values are rejected with a warning. Longer timeouts delay recovery from packet loss or a stalled peer. This controls the ACK timeout of the RDMA transport's QPs, both the data QPs and each endpoint's notification QP. It does not change the transfer deadline, RNR timeout, retry count, the `rdma_twosided` control channel, or TENT transport (whose equivalent is `endpoint.send_timeout`).
 - `MC_IB_PCI_RELAXED_ORDERING` Controls PCIe Relaxed Ordering (RO) for RDMA memory regions. `0`: disabled, `1`: enabled if supported by hardware (default), `2`: auto. Requires `ibv_reg_mr_iova2` (libibverbs ≥ 1.8); falls back to strict ordering if unavailable.
 - `MC_MLX5_QP_UDP_SPORTS` Comma-separated list of UDP source ports (0-65535) used to override the RoCEv2 UDP source port of each QP, for spreading traffic across different ECMP/LAG paths. QP at index *i* uses `list[i % size]`. Default empty (driver chooses). **Requires** an mlx5 NIC + RoCEv2, and the binary built with `-DUSE_MLX5DV=ON`. Recommend ports in the dynamic range 49152-65535. Example: `MC_MLX5_QP_UDP_SPORTS="49152,49153,49154,49155"`
 - `MC_MLX5_QP_LAG_PORT_BALANCE` Set to `1` or `true` to enable automatic LAG port balancing across bonded physical ports. QP at index *i* is pinned to port `(i % num_lag_ports) + 1`; the number of LAG ports is queried from hardware via `mlx5dv_query_device` at startup and printed in the device log. If the device is not in LAG mode the setting is a no-op. Default: disabled. **Requires** the binary built with `-DUSE_MLX5DV=ON`. Example: `MC_MLX5_QP_LAG_PORT_BALANCE=1`
+- `MC_USE_RDMA_DC` Set to `1`, `true`, `yes`, or `on` (case-insensitive) to enable experimental RDMA Dynamically Connected (DC, mlx5dv DCI/DCT) mode for classic `RdmaTransport` one-sided `READ`/`WRITE`. Default: `false` (classic RC). **Requires** an mlx5 NIC supporting DC and a binary built with `-DUSE_MLX5DV=ON`; fails explicitly with `ERR_NOT_IMPLEMENTED` (no silent fallback to RC) when `-DUSE_MLX5DV=ON` was not compiled in or the device does not support mlx5dv DC. Each RNIC context automatically generates a random non-zero 64-bit DCT access key published in segment metadata. Both peers must enable `MC_USE_RDMA_DC` (mixed RC/DC peers are rejected explicitly). In DC mode, `MC_RDMA_SIGNAL_INTERVAL > 1` is ignored (every WR is signaled) and native RDMA notifications are disabled (falling back to OOB TCP when `MC_RDMA_NOTIFY_OOB_FALLBACK=1`, the default). Applies to classic `rdma` transport only (not `rdma_twosided` or TENT).
+- `MC_RDMA_DC_NUM_DCI` Number of DCI QPs created per transfer worker thread on each RNIC when `MC_USE_RDMA_DC` is enabled. Valid range: `1` to `64`; default `4`. Invalid or out-of-range values are ignored with a warning. Total QPs per RNIC context is `1 + MC_WORKERS_PER_CTX * MC_RDMA_DC_NUM_DCI` (1 shared DCT plus per-worker DCIs), which stays constant per process regardless of peer count.
+- `MC_RDMA_DC_DCI_SELECTION` Policy for selecting DCI QPs within a worker thread when `MC_USE_RDMA_DC` is enabled. Valid values: `peer_hash` (default, case-insensitive) or `round_robin`. `peer_hash` hashes the peer NIC path to a single preferred DCI to preserve per-peer affinity; `round_robin` stripes each posted batch across all available healthy DCIs and is recommended on dual-port bonded LAG devices (`mlx5_bond_*`) to utilize aggregate link bandwidth. Invalid values are ignored with a warning.
 - `MC_GID_INDEX` The GID index used per device instance. Unset (the default): automatic selection — the engine ranks the device's GID table and picks the best candidate, preferring an entry with a network device. Set to `0` or higher to pin a specific GID index. When `MC_GID_INDEX` is unset, `NCCL_IB_GID_INDEX` is read as a fallback. On nodes where several pods share one RDMA device the GID table holds entries for the interfaces of all pods on the node, so pinning a fixed index (for example 3) can select another pod's interface — leave it unset to let the engine pick per instance
 - `MC_PKEY_INDEX` The QP `pkey_index` (partition key table index) used when transitioning the QP to the INIT state. Valid range: 0 to 65535. Default value 0. Set this when the partition key required for your fabric is not at index 0 of the HCA's pkey table
 - `MC_MAX_CQE_PER_CTX` The CQ buffer size per device instance, default value 4096
@@ -488,7 +499,7 @@ For advanced users, TransferEngine provides the following advanced runtime optio
 - `MC_MAX_RECV_WR` Receive queue depth of the classic RDMA transport's data RC QPs, 1-65535, clamped to the device's `max_qp_wr`. These QPs only carry one-sided READ/WRITE and never post a receive, so the receive queue is unused; when unset (the default) it equals `MC_MAX_WR` as before. Setting a small value (e.g. 16) reduces per-QP receive-queue memory on hosts with many endpoints. The native notification QP is not affected. Invalid values are ignored.
 - `MC_MAX_RD_ATOMIC` Initiator RD-atomic depth (`max_rd_atomic`, set when the QP moves to RTS): how many RDMA READ/atomic operations a data RC QP may have outstanding. 1-255, clamped to the device's `max_qp_init_rd_atom`. When unset (the default) the transport uses the device limit capped at 16.
 - `MC_MAX_DEST_RD_ATOMIC` Responder RD-atomic depth (`max_dest_rd_atomic`, set when the QP moves to RTR): how many incoming RDMA READ/atomic operations a data RC QP accepts. 1-255, clamped to the device's `max_qp_rd_atom`. When unset (the default) the transport uses the device limit capped at 16. Lower these on NICs that misbehave at a deeper READ depth; use the same value on both sides, because the responder depth must be at least the peer's initiator depth. The effective per-device values are logged at startup when either variable is set.
-- `MC_RDMA_SIGNAL_INTERVAL` How often classic RDMA posts a signaled WR. Default 1 (every WR produces a CQE, the historical path). Values greater than 1 post unsignaled WRs and complete them from a per-QP FIFO when a signaled CQE arrives; the last WR of each `ibv_post_send` chain is always signaled so the SQ cannot fill with only unsignaled WRs. Unsignaled WRs occupy SQ slots until that CQE, so large intervals may need a larger `MC_MAX_WR`. Interval `>1` also requires that failed and flushed WRs still generate CQEs without `IBV_SEND_SIGNALED` (InfiniBand RC). Providers that omit those CQEs must keep the default of 1. Invalid values are ignored. This option applies to classic `RdmaTransport` only.
+- `MC_RDMA_SIGNAL_INTERVAL` How often classic RDMA posts a signaled WR. Default 1 (every WR produces a CQE, the historical path). Values greater than 1 post unsignaled WRs and complete them from a per-QP FIFO when a signaled CQE arrives; the last WR of each `ibv_post_send` chain is always signaled so the SQ cannot fill with only unsignaled WRs. Unsignaled WRs occupy SQ slots until that CQE, so large intervals may need a larger `MC_MAX_WR`. Interval `>1` also requires that failed and flushed WRs still generate CQEs without `IBV_SEND_SIGNALED` (InfiniBand RC). Providers that omit those CQEs must keep the default of 1. Invalid values are ignored. This option applies to classic `RdmaTransport` only. Ignored when `MC_USE_RDMA_DC` is enabled (DC mode forces every WR signaled).
 - `MC_MAX_INLINE` The maximum Inline write data volume (bytes) supported per QP, default value 64 (or the highest value supported by the platform)
 - `MC_MTU` The MTU length used per device instance, can be 512, 1024, 2048, 4096, default value 4096 (or the maximum length supported by the platform)
 - `MC_WORKERS_PER_CTX` The number of asynchronous worker threads corresponding to each device instance
@@ -506,6 +517,7 @@ For advanced users, TransferEngine provides the following advanced runtime optio
 - `MC_TE_METADATA_REFRESH_INTERVAL_SECONDS` Periodically refresh Transfer Engine metadata-derived local caches. Currently refreshes cached remote segment descriptors from the metadata service. Default value 0 disables background polling; callers may still manually invoke `syncSegmentCache()`. Set a positive interval in seconds when peers may re-register the same segment name after restart and cached descriptors must converge automatically
 - `MC_HANDSHAKE_LISTEN_BACKLOG` The backlog size of socket listening for handshaking, default value is 128
 - `MC_HANDSHAKE_CONNECT_TIMEOUT` Connect timeout in seconds for outbound handshake-port requests (QP handshake, probe, notify, metadata exchange), default value is 5. Bounds the stall when the peer address is unreachable; without it, a connect to an unroutable address (e.g. a removed node) blocks for the kernel's full TCP SYN retry cycle, which can take minutes
+- `MC_HANDSHAKE_RECV_TIMEOUT` sets the receive timeout (`SO_RCVTIMEO`) for each blocking read on an outbound handshake socket. It accepts 1 to 3599 seconds and defaults to 60. Active RDMA handshakes run asynchronously on `ActiveEndpointSetupExecutor`, so a stalled read leaves the posting worker free to process cancellations and other peers. A reply may require multiple reads. This timeout does not bound the full RPC or the time needed to drain a batch.
 - `MC_HANDSHAKE_MAX_LENGTH` The maximum handshake message length in bytes for P2P mode. Valid range: 1MB to 128MB. Default value is 1MB (1048576 bytes). Increase this value when using a single RDMA instance with many registered memory buffers (>10,000) to avoid handshake failures. Example: set to 10485760 for 10MB
 - `MC_LOG_DIR` Specify the directory path for log redirection files. If invalid, log to stderr instead.
 - `MC_REDIS_PASSWORD` The password for Redis storage plugin, only takes effect when Redis is specified as the metadata server. If not set, no authentication will be attempted to log in to the Redis.
@@ -524,6 +536,7 @@ For advanced users, TransferEngine provides the following advanced runtime optio
 - `MC_FORCE_MUSA` (MUSA only) Force the `musa` GPU IPC transport even when RDMA devices are installed. `MC_FORCE_MNNVL` remains accepted as a compatibility alias in MUSA builds.
 - `MC_INTRA_NVLINK` Enable intra-node NVLINK transport, and cannot be used together with MC_FORCE_MNNVL.
 - `MC_USE_NVLINK_IPC` How GPU memory is shared over NVLink. `0` uses fabric (MNNVL) memory where every visible GPU supports it; any other value uses CUDA IPC. Unset keeps each component's default: the NVLink transport and HOST_NUMA allocations use fabric memory when supported, while the Device API P2P transport, Mooncake PG and the HIP transport use IPC.
+- `MC_NVLINK_REMAP_IDLE_SEC` Seconds a peer buffer mapped by the NVLink transport may stay unused before it is unmapped. The default is 60 and the maximum 86400; an invalid value logs a warning and uses the default. `0` keeps mappings until the transport is destroyed. A mapping replaced by a new allocation at the same address is unmapped as soon as its in-flight copies complete. A mapping keeps the peer's memory allocated, so this bounds how long the memory of an exited peer, or of a segment its owner unmounted, stays resident. With CUDA IPC, freeing memory that an importer still has open is undefined behavior, so an owner that stays alive should keep an unmounted segment allocated for longer than this window before freeing it.
 - `MC_MUSA_IPC_OPEN_DEVICE` (`musa` transport only) Select the device context used to open imported IPC memory. The default `current` preserves the caller's context; `metadata` is an opt-in that uses the runtime-visible logical ordinal advertised by the remote buffer. With `metadata`, every peer must map each logical ordinal to the same physical GPU. `MTHREADS_VISIBLE_DEVICES` is a container-toolkit setting and is not used by Mooncake to infer this mapping.
 - `MC_MUSA_COPY_API` (`musa` transport only) Select `auto` (default), `transfer_batch`, or `default`. On MUSA SDK 5.2 or newer, `auto` uses `muMemoryTransferBatchAsync` when every copy in a batch meets `MC_MUSA_TRANSFER_BATCH_MIN_BYTES`; `default` uses per-slice CUDA-compatible copies.
 - `MC_MUSA_TRANSFER_BATCH_MIN_BYTES` (`musa` transport only) Minimum copy size selected by `MC_MUSA_COPY_API=auto`. The default is 1048576 (1 MiB).
@@ -653,7 +666,8 @@ increase(mooncake_te_read_size_bytes_sum[2m])
 :::{toctree}
 :maxdepth: 1
 
-task-congestion-status-api
+Task Congestion Queries <task-congestion-status-api>
+Adaptive Congestion Control <adaptive-congestion-control-startup-config>
 :::
 
 ## Supported Protocols
@@ -661,7 +675,7 @@ task-congestion-status-api
 :::{toctree}
 :maxdepth: 1
 
-../../getting_started/supported-protocols
+Supported Protocols <../../getting_started/supported-protocols>
 :::
 
 ## Benchmark and Tuning Guide
@@ -669,7 +683,7 @@ task-congestion-status-api
 :::{toctree}
 :maxdepth: 1
 
-transfer-engine-bench-tuning
+Benchmarking & Tuning <transfer-engine-bench-tuning>
 :::
 
 ## Completion notification
@@ -677,5 +691,5 @@ transfer-engine-bench-tuning
 :::{toctree}
 :maxdepth: 1
 
-completion-notification
+Completion Notification <completion-notification>
 :::

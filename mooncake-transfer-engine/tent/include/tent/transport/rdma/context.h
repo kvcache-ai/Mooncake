@@ -239,6 +239,14 @@ class RdmaContext {
         return requested;
     }
 
+    // Ask libibverbs for fork protection, once per process. A failure is
+    // logged and the context goes on: kernels with copy-on-fork support do
+    // not need it (ibv_is_fork_initialized() reports IBV_FORK_UNNEEDED), yet
+    // ibv_fork_init() still returns EINVAL there once any memory region has
+    // been registered in the process. The classic engine handles it the same
+    // way.
+    static void initForkCompatibility(const IbvSymbols &verbs);
+
     int openDevice(const std::string &device_name, uint8_t port);
     // Decode one ibv_query_port result into active_speed_/active_width_.
     void recordPortSpeed(const ibv_port_attr &port_attr);

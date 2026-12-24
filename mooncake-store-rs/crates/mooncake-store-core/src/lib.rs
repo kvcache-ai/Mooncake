@@ -18,10 +18,11 @@ pub use cold_tier::{
 };
 pub use compat::{
     CompatibilityDescriptor, ALLOCATION_LIFECYCLE_CLOCK_CAPABILITY,
-    ROUTE_OWNER_LIST_PAGINATION_CAPABILITY, ROUTE_OWNER_LIST_SNAPSHOT_CAPABILITY,
+    BATCH_CREATE_PROTECTION_CAPABILITY, ROUTE_OWNER_LIST_PAGINATION_CAPABILITY,
+    ROUTE_OWNER_LIST_SNAPSHOT_CAPABILITY,
 };
 pub use error::{Result, StoreError};
-pub use hugepage::{parse_hugepage_size, HugePageConfig};
+pub use hugepage::{parse_hugepage_size, HugePageConfig, PageMode};
 pub use identity::{
     ClientEndpointSet, ClientEpoch, ClientRuntimeId, ClientStableId, LogicalObjectId,
     NamespaceScope, ReuseIdentity, COLD_TIER_MIGRATION_SOURCE_SEGMENT, CONTROL_ADDR_LABEL,
@@ -34,8 +35,8 @@ pub use identity_codec::{
 pub use lifecycle::{ClientLifecycleState, HandoffKind, HandoffPlan};
 pub use route::{
     AllocationRouteIdentity, AllocationRouteReference, AllocationRouteReferenceState, CasResult,
-    ClientLease, ObjectKey, ObjectRoute, ReplicaRoute, ReplicaTier, RouteCasRequest,
-    RouteControlMode, RoutePolicy, RoutePolicyDomain, RouteState, RouteVersion,
+    ClientLease, ObjectKey, ObjectRoute, ObjectStoragePolicy, ReplicaRoute, ReplicaTier,
+    RouteCasRequest, RouteControlMode, RoutePolicy, RoutePolicyDomain, RouteState, RouteVersion,
     SegmentAnnouncement, SegmentLifecycleState, SegmentName, SegmentReservation,
     SegmentTargetChunk, TenantBandwidthShapingPolicy, TenantExecutionFairnessPolicy,
     TenantObjectAccounting, TenantObjectAccountingState, TenantPlacementPolicy, TenantPolicy,

@@ -36,6 +36,8 @@
 #ifndef _WIN32
 #include <asio.hpp>
 #include <ylt/coro_http/coro_http_server.hpp>
+
+#include "http_body_limit.h"
 #endif
 
 namespace mooncake {
@@ -138,6 +140,8 @@ class TestHttpMetadataServer {
     explicit TestHttpMetadataServer(uint16_t port)
         : port_(port),
           server_(std::make_unique<coro_http::coro_http_server>(1, port)) {
+        // Copied onto each connection at accept time.
+        server_->set_max_http_body_size(kMaxHttpBodyBytes);
         initServer();
     }
 
@@ -668,6 +672,23 @@ TEST(TransferEngineConfigOverrideTest,
 }
 
 TEST(TransferEngineConfigOverrideTest,
+     ExplicitRdmaNotificationSettingOverridesMcTentConf) {
+    EnvVarGuard conf_guard(
+        "MC_TENT_CONF",
+        R"({"transports":{"rdma":{"endpoint":{"enable_notifications":true}}}})");
+
+    auto config = std::make_shared<Config>();
+    config->set("transports/rdma/endpoint/enable_notifications", false);
+    config->set("rpc_server_hostname", kInvalidHostname);
+
+    TransferEngineImpl engine(config);
+
+    EXPECT_FALSE(engine.available());
+    EXPECT_FALSE(
+        config->get("transports/rdma/endpoint/enable_notifications", true));
+}
+
+TEST(TransferEngineConfigOverrideTest,
      ExplicitRdmaWhitelistOverridesMcTentConf) {
     TempConfigFile conf_file(R"({
         "topology": {
@@ -911,7 +932,7 @@ TEST(TransferEngineConfigOverrideTest, AscendEnvVarsConvertToTentConfig) {
         "MC_ASCEND_GLOBAL_RESOURCE_CONFIG",
         R"({"comm_resource_config":{"protocol_desc":"roce:device"}})");
     EnvVarGuard shmem_guard("MC_ASCEND_USE_SHMEM", "1");
-    EnvVarGuard single_seg_guard("MC_ASCEND_STANDALONE_SINGLE_SEGMENT", "true");
+    EnvVarGuard pairwise_guard("MC_ASCEND_STANDALONE_PAIRWISE", "true");
     EnvVarGuard fabric_guard("MC_ASCEND_ENABLE_USE_FABRIC_MEM", "1");
 
     Config p2p_conf;
@@ -928,8 +949,8 @@ TEST(TransferEngineConfigOverrideTest, AscendEnvVarsConvertToTentConfig) {
         p2p_conf.get("transports/ascend_direct/global_resource_config", ""),
         R"({"comm_resource_config":{"protocol_desc":"roce:device"}})");
     EXPECT_TRUE(p2p_conf.get("transports/ascend_direct/use_shmem", false));
-    EXPECT_TRUE(p2p_conf.get(
-        "transports/ascend_direct/standalone_single_segment", false));
+    EXPECT_TRUE(
+        p2p_conf.get("transports/ascend_direct/standalone_pairwise", false));
     EXPECT_FALSE(p2p_conf.get("transports/ascend_direct/fabric_mem", false));
 
     Config store_conf;
