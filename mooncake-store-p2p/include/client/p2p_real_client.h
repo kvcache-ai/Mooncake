@@ -295,45 +295,45 @@ class RealClient : public PyClient {
     int64_t GetSize(const std::string& key) override;
 
     // Dummy client helper functions that return tl::expected
-    tl::expected<std::string, ErrorCode> get_dummy_helper(
+    tl::expected<std::string, ErrorCode> GetDummyHelper(
         const std::string& key, const std::optional<ReadConfig>& config,
         const UUID& client_id);
 
-    std::vector<tl::expected<std::string, ErrorCode>> get_batch_dummy_helper(
+    std::vector<tl::expected<std::string, ErrorCode>> GetBatchDummyHelper(
         const std::vector<std::string>& keys,
         const std::optional<ReadConfig>& config, const UUID& client_id);
 
-    tl::expected<void, ErrorCode> put_dummy_helper(
+    tl::expected<void, ErrorCode> PutDummyHelper(
         const std::string& key, std::span<const char> value,
         const std::optional<WriteConfig>& config, const UUID& client_id);
 
-    tl::expected<void, ErrorCode> put_batch_dummy_helper(
+    tl::expected<void, ErrorCode> PutBatchDummyHelper(
         const std::vector<std::string>& keys,
         const std::vector<std::span<const char>>& values,
         const std::optional<WriteConfig>& config, const UUID& client_id);
 
-    tl::expected<void, ErrorCode> put_parts_dummy_helper(
+    tl::expected<void, ErrorCode> PutPartsDummyHelper(
         const std::string& key, std::vector<std::span<const char>> values,
         const std::optional<WriteConfig>& config, const UUID& client_id);
 
-    std::vector<tl::expected<int64_t, ErrorCode>> batch_get_into_dummy_helper(
+    std::vector<tl::expected<int64_t, ErrorCode>> BatchGetIntoDummyHelper(
         const std::vector<std::string>& keys,
         const std::vector<uint64_t>& buffers, const std::vector<size_t>& sizes,
         const std::optional<ReadConfig>& config, const UUID& client_id);
 
-    std::vector<tl::expected<void, ErrorCode>> batch_put_from_dummy_helper(
+    std::vector<tl::expected<void, ErrorCode>> BatchPutFromDummyHelper(
         const std::vector<std::string>& keys,
         const std::vector<uint64_t>& dummy_buffers,
         const std::vector<size_t>& sizes,
         const std::optional<WriteConfig>& config, const UUID& client_id);
 
-    tl::expected<void, ErrorCode> unmap_shm_internal(const UUID& client_id);
+    tl::expected<void, ErrorCode> UnmapShmInternal(const UUID& client_id);
 
-    tl::expected<void, ErrorCode> unregister_shm_buffer_internal(
+    tl::expected<void, ErrorCode> UnregisterShmBufferInternal(
         uint64_t dummy_base_addr, const UUID& client_id);
 
     // Dummy connection handshake: readiness and deployment architecture.
-    tl::expected<DeploymentMode, ErrorCode> service_ready_internal();
+    tl::expected<DeploymentMode, ErrorCode> ServiceReadyInternal();
 
     // Standalone deployment enables both Dummy RPC and heartbeat monitoring.
     tl::expected<void, ErrorCode> SetupInternal(
@@ -341,30 +341,30 @@ class RealClient : public PyClient {
         size_t rpc_thread_count = 1, uint16_t rpc_port = 50052,
         uint16_t dummy_heartbeat_rpc_port = 0);
 
-    tl::expected<void, ErrorCode> remove_internal(const std::string& key,
-                                                  bool force = false);
+    tl::expected<void, ErrorCode> RemoveInternal(const std::string& key,
+                                                 bool force = false);
 
-    tl::expected<long, ErrorCode> removeByRegex_internal(const std::string& str,
-                                                         bool force = false);
+    tl::expected<long, ErrorCode> RemoveByRegexInternal(const std::string& str,
+                                                        bool force = false);
 
-    tl::expected<int64_t, ErrorCode> removeAll_internal(bool force = false);
+    tl::expected<int64_t, ErrorCode> RemoveAllInternal(bool force = false);
 
-    tl::expected<int64_t, ErrorCode> removeAllLocal_internal();
+    tl::expected<int64_t, ErrorCode> RemoveAllLocalInternal();
 
-    tl::expected<void, ErrorCode> removeLocal_internal(const std::string& key);
+    tl::expected<void, ErrorCode> RemoveLocalInternal(const std::string& key);
 
-    tl::expected<bool, ErrorCode> isExist_internal(const std::string& key);
+    tl::expected<bool, ErrorCode> IsExistInternal(const std::string& key);
 
-    std::vector<tl::expected<bool, ErrorCode>> batchIsExist_internal(
+    std::vector<tl::expected<bool, ErrorCode>> BatchIsExistInternal(
         const std::vector<std::string>& keys);
 
-    tl::expected<int64_t, ErrorCode> getSize_internal(const std::string& key);
+    tl::expected<int64_t, ErrorCode> GetSizeInternal(const std::string& key);
 
-    std::map<std::string, std::vector<ObjectDescriptor>> batch_get_replica_desc(
+    std::map<std::string, std::vector<ObjectDescriptor>> BatchGetReplicaDesc(
         const std::vector<std::string>& keys);
-    std::vector<ObjectDescriptor> get_replica_desc(const std::string& key);
+    std::vector<ObjectDescriptor> GetReplicaDesc(const std::string& key);
 
-    tl::expected<DummyHeartbeatResponse, ErrorCode> ping(const UUID& client_id);
+    tl::expected<DummyHeartbeatResponse, ErrorCode> Ping(const UUID& client_id);
 
    private:
     friend struct RealClientTestHelper;

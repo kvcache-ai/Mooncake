@@ -129,9 +129,9 @@ class DummyClient : public PyClient {
 
     int64_t GetSize(const std::string& key) override;
 
-    std::map<std::string, std::vector<ObjectDescriptor>> batch_get_replica_desc(
+    std::map<std::string, std::vector<ObjectDescriptor>> BatchGetReplicaDesc(
         const std::vector<std::string>& keys);
-    std::vector<ObjectDescriptor> get_replica_desc(const std::string& key);
+    std::vector<ObjectDescriptor> GetReplicaDesc(const std::string& key);
 
     int TearDownAll() override;
 

@@ -1662,7 +1662,7 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
                 }
                 auto client = self.store_;
                 py::gil_scoped_release release;
-                return client->get_replica_desc(key);
+                return client->GetReplicaDesc(key);
             },
             py::arg("key"))
         .def(
@@ -1677,7 +1677,7 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
                 }
                 auto client = self.store_;
                 py::gil_scoped_release release;
-                return client->batch_get_replica_desc(keys);
+                return client->BatchGetReplicaDesc(keys);
             },
             py::arg("keys"));
 

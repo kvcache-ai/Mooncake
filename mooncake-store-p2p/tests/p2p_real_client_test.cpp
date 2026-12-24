@@ -80,7 +80,7 @@ class P2PRealClientTest : public ::testing::Test {
             P2PWriteRouteConfig local;
             local.remote_weight = 0.0;
             ASSERT_EQ(client->Put(key, value, local), 0);
-            auto descriptors = client->get_replica_desc(key);
+            auto descriptors = client->GetReplicaDesc(key);
             ASSERT_EQ(descriptors.size(), 1);
             client_ids_.push_back(descriptors.front().client_id);
             ASSERT_TRUE(WaitForRoutableClient(observer, client_ids_.back()));
@@ -106,7 +106,7 @@ class P2PRealClientTest : public ::testing::Test {
 
     void expect_owner_(const std::string& key, const UUID& client_id,
                        size_t object_size) {
-        const auto descriptors = clients_[0]->get_replica_desc(key);
+        const auto descriptors = clients_[0]->GetReplicaDesc(key);
         ASSERT_EQ(descriptors.size(), 1);
         EXPECT_EQ(descriptors.front().client_id, client_id);
         EXPECT_EQ(descriptors.front().object_size, object_size);
@@ -199,14 +199,14 @@ TEST_F(P2PRealClientTest, SetupAndIdempotentClose) {
         ASSERT_NE(service, nullptr);
         ASSERT_NE(service->local_buffer_allocator_, nullptr);
     }
-    ASSERT_TRUE(client->service_ready_internal());
+    ASSERT_TRUE(client->ServiceReadyInternal());
 
     EXPECT_EQ(client->TearDownAll(), 0);
     EXPECT_FALSE(client->IsInitialized());
     EXPECT_EQ(client->GetDeploymentMode(), DeploymentMode::P2P);
     EXPECT_TRUE(client->GetHostname().empty());
     EXPECT_EQ(client->TearDownAll(), 0);
-    auto readiness = client->service_ready_internal();
+    auto readiness = client->ServiceReadyInternal();
     ASSERT_FALSE(readiness);
     EXPECT_EQ(readiness.error(), ErrorCode::SHUTTING_DOWN);
     const std::string value = "closed";
@@ -215,7 +215,7 @@ TEST_F(P2PRealClientTest, SetupAndIdempotentClose) {
 
 TEST_F(P2PRealClientTest, LegacyInitAllReportsNotImplemented) {
     RealClient client;
-    auto readiness = client.service_ready_internal();
+    auto readiness = client.ServiceReadyInternal();
     ASSERT_FALSE(readiness);
     EXPECT_EQ(readiness.error(), ErrorCode::INTERNAL_ERROR);
     EXPECT_EQ(client.InitAll("tcp", "", 16 * 1024 * 1024),
@@ -239,7 +239,7 @@ TEST_F(P2PRealClientTest, OmittedConfigsUseRuntimeDefaultsForSingleAndBatch) {
     ASSERT_EQ(clients_[0]->PutBatch(keys, spans), 0);
     const auto buffers = clients_[0]->BatchGetBuffer(keys);
     ASSERT_EQ(buffers.size(), keys.size());
-    const auto descriptors = clients_[0]->batch_get_replica_desc(keys);
+    const auto descriptors = clients_[0]->BatchGetReplicaDesc(keys);
     ASSERT_EQ(descriptors.size(), keys.size());
     for (size_t i = 0; i < keys.size(); ++i) {
         SCOPED_TRACE(keys[i]);
@@ -532,7 +532,7 @@ TEST_F(P2PRealClientTest, PeerReadRequiresExactTransferLength) {
     P2PWriteRouteConfig local;
     local.remote_weight = 0.0;
     ASSERT_EQ(clients_[0]->Put(key, value, local), 0);
-    const auto descriptors = clients_[0]->get_replica_desc(key);
+    const auto descriptors = clients_[0]->GetReplicaDesc(key);
     ASSERT_EQ(descriptors.size(), 1);
     PeerClient peer;
     ASSERT_TRUE(peer.Connect(descriptors.front().ip_address + ":" +
@@ -646,7 +646,7 @@ TEST_F(P2PRealClientTest, IPv6LoopbackPutGet) {
     expect_value_(clients_[0]->GetBuffer("ipv6_loopback"), value);
     // The second client must contact the published IPv6 peer RPC endpoint.
     expect_value_(clients_[1]->GetBuffer("ipv6_loopback"), value);
-    const auto descriptors = clients_[0]->get_replica_desc("ipv6_loopback");
+    const auto descriptors = clients_[0]->GetReplicaDesc("ipv6_loopback");
     ASSERT_EQ(descriptors.size(), 1);
     EXPECT_EQ(descriptors.front().ip_address, "::1");
     EXPECT_NE(descriptors.front().rpc_port, 0);

@@ -119,8 +119,8 @@ class PyClient {
     virtual int64_t GetSize(const std::string& key) = 0;
 
     virtual std::map<std::string, std::vector<ObjectDescriptor>>
-    batch_get_replica_desc(const std::vector<std::string>& keys) = 0;
-    virtual std::vector<ObjectDescriptor> get_replica_desc(
+    BatchGetReplicaDesc(const std::vector<std::string>& keys) = 0;
+    virtual std::vector<ObjectDescriptor> GetReplicaDesc(
         const std::string& key) = 0;
 
     virtual int TearDownAll() = 0;
