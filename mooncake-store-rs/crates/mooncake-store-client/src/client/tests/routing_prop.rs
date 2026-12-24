@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
 use mooncake_store_core::{
-    CasResult, ClientEpoch, ClientRuntimeId, CompatibilityDescriptor, MetadataBackend, ObjectKey,
-    ObjectRoute, ReplicaRoute, ReplicaTier, RouteControlMode, RoutePolicy, RoutePolicyDomain,
-    RouteState, RouteVersion, SegmentName, StoreError,
+    ClientEpoch, ClientRuntimeId, CompatibilityDescriptor, MetadataBackend, ObjectKey, ObjectRoute,
+    ReplicaRoute, ReplicaTier, RouteControlMode, RoutePolicy, RoutePolicyDomain, RouteState,
+    RouteVersion, SegmentName, StoreError,
 };
+use mooncake_store_core::{RouteStore, RouteWriteResult};
 use mooncake_store_rs_metadata::InMemoryMetadataBackend;
 use mooncake_store_test_utils::metadata::{CountingMetadataBackend, FaultyMetadataBackend};
 use proptest::prelude::*;
@@ -80,7 +81,7 @@ proptest! {
         let route = make_route(&obj_key, &segment);
 
         let result = meta
-            .compare_and_swap_object_route(&obj_key, None, Some(&route))
+            .compare_exchange(&obj_key, None, Some(&route))
             .expect("CAS insert should not error");
         prop_assert!(result.applied, "first CAS insert must be applied");
 
@@ -94,12 +95,12 @@ proptest! {
         let obj_key = make_object_key("ns", &key);
         let route = make_route(&obj_key, "seg");
 
-        meta.compare_and_swap_object_route(&obj_key, None, Some(&route))
+        meta.compare_exchange(&obj_key, None, Some(&route))
             .expect("insert");
 
         let wrong = RouteVersion(999);
         let result = meta
-            .compare_and_swap_object_route(&obj_key, Some(wrong), Some(&route))
+            .compare_exchange(&obj_key, Some(wrong), Some(&route))
             .expect("stale CAS should not error");
         prop_assert!(!result.applied, "stale CAS must not be applied");
     }
@@ -148,7 +149,7 @@ proptest! {
         let mut success = 0u64;
         let mut failures = 0u64;
         for _ in 0..=fail_after + 2 {
-            match faulty.compare_and_swap_object_route(&obj_key, None, Some(&route)) {
+            match faulty.compare_exchange(&obj_key, None, Some(&route)) {
                 Ok(_) => success += 1,
                 Err(StoreError::Metadata(_)) => failures += 1,
                 Err(other) => panic!("unexpected error: {other:?}"),
@@ -238,7 +239,7 @@ fn object_route_cas_delete_existing() {
     let obj_key = make_object_key("ns", "deletable-key");
     let route = make_route(&obj_key, "seg");
 
-    meta.compare_and_swap_object_route(&obj_key, None, Some(&route))
+    meta.compare_exchange(&obj_key, None, Some(&route))
         .expect("insert");
     let fetched = meta
         .get_object_route(&obj_key)
@@ -246,7 +247,7 @@ fn object_route_cas_delete_existing() {
         .expect("must exist");
 
     let result = meta
-        .compare_and_swap_object_route(&obj_key, Some(fetched.version), None)
+        .compare_exchange(&obj_key, Some(fetched.version), None)
         .expect("delete CAS");
     assert!(result.applied, "delete CAS must apply");
     assert!(
@@ -264,7 +265,7 @@ fn object_routes_listed_after_insert() {
     for k in &keys {
         let obj_key = make_object_key("ns", k);
         let route = make_route(&obj_key, "seg");
-        meta.compare_and_swap_object_route(&obj_key, None, Some(&route))
+        meta.compare_exchange(&obj_key, None, Some(&route))
             .expect("insert");
     }
     let all = meta.list_object_routes().expect("list");
@@ -281,10 +282,10 @@ fn counting_backend_cas_route_increments_counter() {
     let route = make_route(&obj_key, "seg");
 
     backend
-        .compare_and_swap_object_route(&obj_key, None, Some(&route))
+        .compare_exchange(&obj_key, None, Some(&route))
         .expect("insert");
     backend
-        .compare_and_swap_object_route(&obj_key, None, Some(&route))
+        .compare_exchange(&obj_key, None, Some(&route))
         .expect("second cas (conflict)");
 
     assert_eq!(
@@ -359,13 +360,13 @@ fn cas_result_exposes_current_route_on_conflict() {
     let obj_key = make_object_key("ns", "cas-current");
     let route = make_route(&obj_key, "seg");
 
-    meta.compare_and_swap_object_route(&obj_key, None, Some(&route))
+    meta.compare_exchange(&obj_key, None, Some(&route))
         .expect("insert");
 
-    let CasResult {
+    let RouteWriteResult {
         applied, current, ..
     } = meta
-        .compare_and_swap_object_route(&obj_key, None, Some(&route))
+        .compare_exchange(&obj_key, None, Some(&route))
         .expect("conflict CAS");
     assert!(!applied, "duplicate insert must conflict");
     assert!(current.is_some(), "conflict must include current value");

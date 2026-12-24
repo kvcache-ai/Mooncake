@@ -13,7 +13,7 @@ The long-lived `mooncake-store-rs-admin server` exposes:
 
 - `POST /v1/route-migrations/copy`
 - `POST /v1/route-migrations/move`
-- `GET /v1/route-migrations`
+- `GET /v1/route-migrations` or `GET /v1/route-migrations?tenant=<tenant>`
 - `GET /v1/route-migrations/<task_id>`
 
 Implementation entry points:
@@ -26,7 +26,7 @@ Implementation entry points:
 The current request surface uses these key fields:
 
 - `authority`
-  - route authority stable id
+  - preferred Store coordinator stable ID
 - `tenant`
   - required
 - `domain`
@@ -42,31 +42,31 @@ The current request surface uses these key fields:
 - `task_executor`
   - stable id of the runtime that executes the task
 - `max_retries`
-  - admin-side retry budget override; default is `5`
+  - attempt limit on the coordinating Store runtime, default `5`
 
 Constraints:
 
 - `copy` requires at least one target
 - `move` currently requires exactly one target
 - `task_executor` must not be empty
-- the admin queue is not persisted; queued tasks are lost if the admin server
-  restarts
+- save the opaque task ID from the submission response
 
 ### Retry and completion
 
-Retry is owned by the admin server, not by the CLI.
+The coordinating Store node owns the queue. It checks the live route after
+errors and polls the same execution after transient status failures. The
+default attempt limit is five. Restarting the HTTP server leaves accepted tasks
+running. The coordinator retains up to 1,024 tasks and evicts the oldest
+finished record first. Its queue is lost when the coordinator exits.
 
-Current semantics:
+Use the tenant query parameter to discover tasks in a specific tenant,
+including tenants with no policy entry. An unscoped list uses the default
+tenant and indexed tenants. A lookup by ID targets the original coordinator
+and epoch directly. A list request checks at most 1,024 tenant scopes and
+1,024 lease records per scope. It queries at most 1,024 coordinators. It returns
+an error if any limit is exceeded or a peer request fails.
 
-- while admin is alive, it automatically retries executor loss and transient RPC
-  failures
-- the default retry budget is `5`
-- if executor status is lost but the authoritative route already shows the task
-  is complete, admin marks the task as `succeeded`
-- if the admin process restarts, the in-memory queue is lost; the durable truth
-  remains the route
-
-Task states currently exposed to callers:
+Callers can observe these task states.
 
 - `pending`
 - `dispatching`

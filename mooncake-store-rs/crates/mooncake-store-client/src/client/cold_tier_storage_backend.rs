@@ -58,6 +58,7 @@
 //! ```
 
 use super::*;
+use mooncake_store_route::RouteRecoveryIndex;
 
 const COLD_OBJECT_MANIFEST_SCHEMA_VERSION: u16 = 1;
 const COLD_OBJECT_SNAPSHOT_MANIFEST_SCHEMA_VERSION: u16 = 2;
@@ -871,7 +872,7 @@ pub(in crate::client) use local_dir_cold_backend::{
 use local_dir_cold_backend::{try_register_recovered_cold_object, RecoveredBackingKind};
 
 fn reconcile_extent_store_startup(
-    metadata: &dyn MetadataBackend,
+    device_manager: &ColdTierDeviceManager,
     route_directory: &dyn RouteDirectory,
     observer: &ClientLease,
     backend: &ExtentStoreStorageBackend,
@@ -894,7 +895,6 @@ fn reconcile_extent_store_startup(
         if manifest_scan_clean {
             for recovered in &recovered_objects {
                 match try_register_recovered_cold_object(
-                    metadata,
                     route_directory,
                     observer,
                     recovered,
@@ -997,12 +997,12 @@ fn reconcile_extent_store_startup(
         }
 
         let used_bytes = routes_used_bytes.max(recovered_used_bytes);
-        if let Some(existing) = metadata.get_cold_tier_device(&device.cold_tier_id)? {
+        if let Some(existing) = device_manager.get_device(&device.cold_tier_id)? {
             let mut update = mooncake_store_core::ColdTierDeviceUpdate::new(current_time_ms());
             update.expected_updated_at_ms = Some(existing.updated_at_ms);
             update.used_bytes = Some(used_bytes.max(existing.used_bytes));
             update.reserved_bytes = Some(0);
-            metadata.update_cold_tier_device(&device.cold_tier_id, update)?;
+            device_manager.update_device(&device.cold_tier_id, update)?;
         }
     }
     Ok(())
@@ -1010,10 +1010,10 @@ fn reconcile_extent_store_startup(
 
 pub(in crate::client) fn reconcile_nof_managed_startup(
     route_ops: &mooncake_store_route::RouteOperations,
+    index: &RouteRecoveryIndex,
     target_id: &str,
     backend: &cold_tier::nof::NofBackend,
 ) -> Result<()> {
-    let metadata = route_ops.metadata();
     let route_directory = route_ops.directory();
     let observer = route_ops.observer();
     let recovery = backend.backing.managed_recovery().ok_or_else(|| {
@@ -1037,7 +1037,6 @@ pub(in crate::client) fn reconcile_nof_managed_startup(
             continue;
         }
         match try_register_recovered_cold_object(
-            metadata,
             route_directory.as_ref(),
             observer,
             recovered,
@@ -1056,7 +1055,7 @@ pub(in crate::client) fn reconcile_nof_managed_startup(
                     },
                 );
                 if let Some(route) = route_ops.load_route(&recovered.manifest.key)? {
-                    cold_tier::nof::mirror_managed_route_index(metadata, &route)?;
+                    index.mirror_nof(&route)?;
                 }
             }
             Ok(RecoveredObjectOutcome::Superseded) => {}
@@ -1065,30 +1064,15 @@ pub(in crate::client) fn reconcile_nof_managed_startup(
     }
     route_directory.flush_pending_route_mirrors();
 
-    let indexed_routes = metadata.list_object_routes_by_nof_backing(
-        &mooncake_store_core::NofBackingRouteFilter {
-            target_id: Some(target_id.to_string()),
-            state: None,
-            limit: None,
-        },
-    )?;
+    let indexed_routes = index.list_nof_routes(target_id)?;
     for indexed in indexed_routes {
         let Some(route) = route_ops.load_route(&indexed.key)? else {
-            let cas = metadata.compare_and_swap_object_route(
-                &indexed.key,
-                Some(indexed.version),
-                None,
-            )?;
-            if !cas.applied {
-                return Err(StoreError::Conflict(format!(
-                    "managed NoF mirror {} changed while removing a stale route",
-                    indexed.key.0
-                )));
-            }
+            index.remove_stale_nof(&indexed)?;
             continue;
         };
         let route = cold_tier::nof::adopt_managed_target_owner(
             route_ops,
+            index,
             route,
             target_id,
             &observer.runtime,
@@ -1096,21 +1080,8 @@ pub(in crate::client) fn reconcile_nof_managed_startup(
         let backing = match cold_tier::nof::managed_target_cold_backing(&route, target_id) {
             Ok(backing) => backing,
             Err(StoreError::NotFound(_)) => {
-                cold_tier::nof::mirror_managed_route_index(metadata, &route)?;
-                let stale = metadata
-                    .get_object_route(&route.key)?
-                    .and_then(|route| route.nof_backing)
-                    .is_some_and(|backing| {
-                        backing
-                            .all_targets()
-                            .any(|(backing_target_id, _, _)| backing_target_id == target_id)
-                    });
-                if stale {
-                    return Err(StoreError::Conflict(format!(
-                        "managed NoF mirror {} still references stale target {}",
-                        route.key.0, target_id
-                    )));
-                }
+                index.mirror_nof(&route)?;
+                index.verify_nof_target_removed(&route.key, target_id)?;
                 continue;
             }
             Err(error) => return Err(error),
@@ -1135,7 +1106,7 @@ pub(in crate::client) fn reconcile_nof_managed_startup(
         let cas = if cold_tier::nof::route_has_payload(&next) {
             route_ops.compare_and_swap_route(&route.key, Some(route.version), Some(&next))?
         } else {
-            route_ops.delete_route_with_version_fence(&route)?
+            route_ops.remove_route(&route)?
         };
         if !cas.applied {
             return Err(StoreError::Conflict(format!(
@@ -1143,7 +1114,7 @@ pub(in crate::client) fn reconcile_nof_managed_startup(
                 route.key.0
             )));
         }
-        cold_tier::nof::mirror_managed_route_index(metadata, &next)?;
+        index.mirror_nof(&next)?;
     }
     let live_records = live_records.into_values().collect::<Vec<_>>();
     backend
@@ -1164,7 +1135,7 @@ pub(super) enum DeferredColdTierReconcile {
 
 pub(super) fn run_deferred_cold_tier_reconciles(
     deferred: Vec<DeferredColdTierReconcile>,
-    metadata: &dyn MetadataBackend,
+    device_manager: &ColdTierDeviceManager,
     route_directory: &dyn RouteDirectory,
     lease: &ClientLease,
 ) {
@@ -1177,7 +1148,7 @@ pub(super) fn run_deferred_cold_tier_reconciles(
         let result = match &item {
             DeferredColdTierReconcile::ExtentStore(backend, devices) => {
                 reconcile_extent_store_startup(
-                    metadata,
+                    device_manager,
                     route_directory,
                     lease,
                     backend.as_ref(),
@@ -1185,7 +1156,7 @@ pub(super) fn run_deferred_cold_tier_reconciles(
                 )
             }
             DeferredColdTierReconcile::LocalDir(backend, devices) => reconcile_cold_tier_startup(
-                metadata,
+                device_manager,
                 route_directory,
                 lease,
                 backend.as_ref(),
@@ -1257,72 +1228,6 @@ fn validate_cold_tier_id(cold_tier_id: &str) -> Result<()> {
 
 pub(super) fn cold_tier_device_id(cold_backing: &mooncake_store_core::ColdBackingRoute) -> &str {
     cold_backing.cold_tier_id.as_str()
-}
-
-fn cold_tier_kind_name(kind: ColdTierKind) -> &'static str {
-    match kind {
-        ColdTierKind::Ssd => "ssd",
-        ColdTierKind::Nfs => "nfs",
-    }
-}
-
-pub(super) fn find_existing_device_by_target(
-    metadata: &dyn MetadataBackend,
-    resolved: &ResolvedColdTierTarget,
-) -> Result<Option<mooncake_store_core::ColdTierDeviceRecord>> {
-    let devices =
-        metadata.list_cold_tier_devices(&mooncake_store_core::ColdTierDeviceFilter::default())?;
-    Ok(devices
-        .into_iter()
-        .find(|d| d.target == resolved.target && d.device_id != resolved.cold_tier_id))
-}
-
-pub(super) fn bootstrap_cold_tier_device(
-    metadata: &dyn MetadataBackend,
-    runtime: &ClientRuntimeId,
-    resolved: &ResolvedColdTierTarget,
-) -> Result<()> {
-    let device_id = resolved.cold_tier_id.clone();
-    let record = mooncake_store_core::ColdTierDeviceRecord {
-        device_id: device_id.clone(),
-        stable_id: runtime.stable_id.0.clone(),
-        epoch: Some(runtime.epoch.0),
-        cold_tier_id: resolved.cold_tier_id.clone(),
-        kind: cold_tier_kind_name(resolved.kind).to_string(),
-        target: resolved.target.clone(),
-        root_dir: Some(resolved.root_dir.display().to_string()),
-        state: mooncake_store_core::ColdTierDeviceState::Healthy,
-        capacity_bytes: resolved.capacity_override_bytes,
-        used_bytes: 0,
-        reserved_bytes: 0,
-        failure_count: 0,
-        last_error: None,
-        tags: resolved.tags.clone(),
-        updated_at_ms: super::current_time_ms(),
-    };
-    match metadata.put_cold_tier_device_if_absent(&record)? {
-        mooncake_store_core::ColdTierPutDeviceResult::Created(_) => Ok(()),
-        mooncake_store_core::ColdTierPutDeviceResult::Existing(existing) => {
-            if existing.kind != record.kind || existing.target != record.target {
-                return Err(StoreError::Conflict(format!(
-                    "cold tier bootstrap device {} already exists with a different definition",
-                    resolved.cold_tier_id
-                )));
-            }
-            let mut update =
-                mooncake_store_core::ColdTierDeviceUpdate::new(super::current_time_ms());
-            update.expected_updated_at_ms = Some(existing.updated_at_ms);
-            update.stable_id = Some(runtime.stable_id.0.clone());
-            update.epoch = Some(Some(runtime.epoch.0));
-            update.root_dir = Some(Some(resolved.root_dir.display().to_string()));
-            update.state = Some(mooncake_store_core::ColdTierDeviceState::Healthy);
-            update.capacity_bytes = Some(resolved.capacity_override_bytes);
-            update.tags = Some(resolved.tags.clone());
-            update.last_error = Some(None);
-            metadata.update_cold_tier_device(&device_id, update)?;
-            Ok(())
-        }
-    }
 }
 
 /// Returns `(total_capacity_bytes, available_bytes)` for the filesystem containing `directory`.

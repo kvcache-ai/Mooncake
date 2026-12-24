@@ -1,9 +1,9 @@
+use mooncake_store_core::{ClientLease, ClientLifecycleState, Result};
 use std::sync::Arc;
-
-use mooncake_store_core::{ClientLease, ClientLifecycleState, MetadataBackend, Result};
 use tracing::info_span;
 
-use super::{cold_tier, OperationTracker};
+use super::OperationTracker;
+use mooncake_store_lifecycle::NodeRegistry;
 
 pub struct HealthUpdate(pub(super) mooncake_store_lifecycle::LeaseUpdate);
 
@@ -19,9 +19,9 @@ pub type HeartbeatLease = HealthUpdate;
 pub struct HealthChannel(mooncake_store_lifecycle::LeaseChannel);
 
 impl HealthChannel {
-    pub fn new(metadata: Arc<dyn MetadataBackend>, lease: ClientLease, lease_ttl_ms: u64) -> Self {
+    pub fn new(nodes: NodeRegistry, lease: ClientLease, lease_ttl_ms: u64) -> Self {
         Self(mooncake_store_lifecycle::LeaseChannel::new(
-            Arc::new(ClientLeasePublisher(metadata)),
+            Arc::new(ClientLeasePublisher(nodes)),
             lease,
             lease_ttl_ms,
         ))
@@ -48,7 +48,7 @@ impl HealthChannel {
     }
 }
 
-pub(super) struct ClientLeasePublisher(pub(super) Arc<dyn MetadataBackend>);
+pub(super) struct ClientLeasePublisher(pub(super) NodeRegistry);
 
 impl mooncake_store_lifecycle::LeasePublisher for ClientLeasePublisher {
     fn publish_lease(
@@ -80,8 +80,7 @@ impl mooncake_store_lifecycle::LeasePublisher for ClientLeasePublisher {
         };
         let _span = span.entered();
         let tracker = OperationTracker::new(operation);
-        let result =
-            cold_tier::nof::upsert_client_lease_preserving_nof_labels(self.0.as_ref(), lease);
+        let result = self.0.publish_lease(lease);
         tracker.finish(&result, 0);
         result
     }

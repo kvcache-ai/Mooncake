@@ -1,15 +1,21 @@
+use super::super::cold_tier_storage_backend::{
+    run_deferred_cold_tier_reconciles, DeferredColdTierReconcile,
+};
 use super::super::{
     cold_tier_device_visible_in_cache, current_time_ms, pending_publish_deadline_ms,
     refresh_cold_tier_device_cache, ClientRuntimeId, ColdTierAdmission, ColdTierAdmissionBucket,
     ColdTierAdmissionOp, ColdTierAdmissionPermit, ColdTierAdmissionRejection,
-    ColdTierDeviceAdmissionState, ColdTierDeviceManager, ColdTierRateLimitConfig, MetadataBackend,
-    ObjectRoute, PersistentStorageBackend, Result, StorageOwnerColdTierConfig, StorageOwnerState,
-    StoreError, DEFAULT_TRANSFER_STALL_TIMEOUT,
+    ColdTierDeviceAdmissionState, ColdTierRateLimitConfig, ObjectRoute, PersistentStorageBackend,
+    Result, StorageOwnerColdTierConfig, StorageOwnerState, StoreError,
+    DEFAULT_TRANSFER_STALL_TIMEOUT,
 };
+use super::super::{ColdTierBackendResolver, ColdTierWatermarkConfig, SharedColdTierDeviceCache};
 use super::replica_policy::{
     ReplicaLoadBalanceStrategy, ReplicaWriteCandidate, DEFAULT_REPLICA_LOAD_BALANCE_STRATEGY,
 };
+use mooncake_store_core::MetadataBackend;
 use mooncake_store_core::{ColdTierDeviceRecord, ColdTierUsageDelta};
+use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -55,6 +61,19 @@ fn io_score_weight() -> f64 {
 }
 
 impl StorageOwnerState {
+    pub(in super::super) fn run_deferred_reconciles(
+        &self,
+        deferred: Vec<DeferredColdTierReconcile>,
+        lease: &mooncake_store_core::ClientLease,
+    ) {
+        run_deferred_cold_tier_reconciles(
+            deferred,
+            &self.cold_tier_devices,
+            self.route_ops.directory().as_ref(),
+            lease,
+        );
+    }
+
     pub(in super::super) fn new(
         runtime: ClientRuntimeId,
         route_ops: mooncake_store_route::RouteOperations,
@@ -78,10 +97,11 @@ impl StorageOwnerState {
         Self {
             runtime,
             route_ops,
-            metadata,
+            nodes: mooncake_store_lifecycle::NodeRegistry::new(metadata.clone()),
+            route_namespace: metadata.route_namespace(),
             allocator: allocator.clone(),
             state,
-            cold_tier_devices: ColdTierDeviceManager::new(cold_tier),
+            cold_tier_devices: ColdTierDeviceManager::new(metadata, cold_tier),
             hot_replicas,
             nof_backing_tracking_enabled,
             nof_backings: super::super::HotReplicaTracker::default(),
@@ -124,17 +144,12 @@ impl StorageOwnerState {
     }
 
     fn select_cold_tier_device(&self, length: u64) -> Result<Option<ColdTierDeviceRecord>> {
-        self.cold_tier_devices
-            .select_for_offload(self.route_ops.directory().metadata(), length)
+        self.cold_tier_devices.select_for_offload(length)
     }
 
     /// Select up to `n` distinct devices for multi-replica offload.
     fn select_cold_tier_devices(&self, length: u64, n: usize) -> Result<Vec<ColdTierDeviceRecord>> {
-        self.cold_tier_devices.select_n_for_offload(
-            self.route_ops.directory().metadata(),
-            length,
-            n,
-        )
+        self.cold_tier_devices.select_n_for_offload(length, n)
     }
 
     pub(in super::super) fn cold_tier_device_crosses_critical(
@@ -400,14 +415,9 @@ impl StorageOwnerState {
         used_bytes: i64,
         reserved_bytes: i64,
     ) -> Result<()> {
-        let device = self.route_ops.metadata().apply_cold_tier_usage_delta(
-            device_id,
-            ColdTierUsageDelta {
-                used_bytes,
-                reserved_bytes,
-            },
-            current_time_ms(),
-        )?;
+        let device =
+            self.cold_tier_devices
+                .apply_usage_delta(device_id, used_bytes, reserved_bytes)?;
         self.cold_tier_devices.upsert(device);
         Ok(())
     }
@@ -737,9 +747,62 @@ pub(crate) fn cold_tier_free_percentage(device: &ColdTierDeviceRecord) -> f64 {
     }
 }
 
+pub(in crate::client) struct ColdTierDeviceManager {
+    metadata: Arc<dyn MetadataBackend>,
+    pub(in crate::client) resolver: Mutex<ColdTierBackendResolver>,
+    pub(in crate::client) nof_targets: super::nof::NofTargetManager,
+    pub(in crate::client) devices: SharedColdTierDeviceCache,
+    pub(in crate::client) watermarks: ColdTierWatermarkConfig,
+    pub(in crate::client) admission: Arc<ColdTierAdmission>,
+    pub(in crate::client) accumulated_write_bytes: Mutex<BTreeMap<String, u64>>,
+    pub(in crate::client) runtime: ClientRuntimeId,
+}
+
 impl ColdTierDeviceManager {
-    pub(in super::super) fn new(config: StorageOwnerColdTierConfig) -> Self {
+    pub(in super::super) fn get_device(
+        &self,
+        device_id: &str,
+    ) -> Result<Option<ColdTierDeviceRecord>> {
+        self.metadata.get_cold_tier_device(device_id)
+    }
+
+    pub(in super::super) fn list_devices(
+        &self,
+        filter: &mooncake_store_core::ColdTierDeviceFilter,
+    ) -> Result<Vec<ColdTierDeviceRecord>> {
+        self.metadata.list_cold_tier_devices(filter)
+    }
+
+    pub(in super::super) fn update_device(
+        &self,
+        device_id: &str,
+        update: mooncake_store_core::ColdTierDeviceUpdate,
+    ) -> Result<ColdTierDeviceRecord> {
+        self.metadata.update_cold_tier_device(device_id, update)
+    }
+
+    pub(in super::super) fn apply_usage_delta(
+        &self,
+        device_id: &str,
+        used_bytes: i64,
+        reserved_bytes: i64,
+    ) -> Result<ColdTierDeviceRecord> {
+        self.metadata.apply_cold_tier_usage_delta(
+            device_id,
+            ColdTierUsageDelta {
+                used_bytes,
+                reserved_bytes,
+            },
+            current_time_ms(),
+        )
+    }
+
+    pub(in super::super) fn new(
+        metadata: Arc<dyn MetadataBackend>,
+        config: StorageOwnerColdTierConfig,
+    ) -> Self {
         Self {
+            metadata,
             resolver: parking_lot::Mutex::new(config.resolver),
             nof_targets: config.nof_targets,
             devices: config.devices,
@@ -802,15 +865,12 @@ impl ColdTierDeviceManager {
             .map(|d| d.state)
     }
 
-    fn select_for_offload(
-        &self,
-        metadata: &dyn MetadataBackend,
-        length: u64,
-    ) -> Result<Option<ColdTierDeviceRecord>> {
-        let snapshot = match self.devices.lock().snapshot() {
+    fn select_for_offload(&self, length: u64) -> Result<Option<ColdTierDeviceRecord>> {
+        let cached = self.devices.lock().snapshot();
+        let snapshot = match cached {
             Some(devices) => devices,
             None => refresh_cold_tier_device_cache(
-                metadata,
+                self.metadata.as_ref(),
                 &self.devices,
                 "cold_tier_device_snapshot_admission",
             )?,
@@ -819,7 +879,7 @@ impl ColdTierDeviceManager {
             Some(device) => Ok(Some(device)),
             None => {
                 let refreshed = refresh_cold_tier_device_cache(
-                    metadata,
+                    self.metadata.as_ref(),
                     &self.devices,
                     "cold_tier_device_snapshot_admission_retry",
                 )?;
@@ -828,16 +888,12 @@ impl ColdTierDeviceManager {
         }
     }
 
-    fn select_n_for_offload(
-        &self,
-        metadata: &dyn MetadataBackend,
-        length: u64,
-        n: usize,
-    ) -> Result<Vec<ColdTierDeviceRecord>> {
-        let snapshot = match self.devices.lock().snapshot() {
+    fn select_n_for_offload(&self, length: u64, n: usize) -> Result<Vec<ColdTierDeviceRecord>> {
+        let cached = self.devices.lock().snapshot();
+        let snapshot = match cached {
             Some(devices) => devices,
             None => refresh_cold_tier_device_cache(
-                metadata,
+                self.metadata.as_ref(),
                 &self.devices,
                 "cold_tier_device_snapshot_admission_n",
             )?,
@@ -847,21 +903,19 @@ impl ColdTierDeviceManager {
             return Ok(selected);
         }
         let refreshed = refresh_cold_tier_device_cache(
-            metadata,
+            self.metadata.as_ref(),
             &self.devices,
             "cold_tier_device_snapshot_admission_n_retry",
         )?;
         Ok(self.select_n_from(refreshed, length, n))
     }
 
-    pub(in super::super) fn has_usable_device(
-        &self,
-        metadata: &dyn MetadataBackend,
-    ) -> Result<bool> {
-        let snapshot = match self.devices.lock().snapshot() {
+    pub(in super::super) fn has_usable_device(&self) -> Result<bool> {
+        let cached = self.devices.lock().snapshot();
+        let snapshot = match cached {
             Some(devices) => devices,
             None => refresh_cold_tier_device_cache(
-                metadata,
+                self.metadata.as_ref(),
                 &self.devices,
                 "cold_tier_device_snapshot_eviction",
             )?,
@@ -869,6 +923,13 @@ impl ColdTierDeviceManager {
         Ok(snapshot
             .into_iter()
             .any(|device| self.usable_device(&device)))
+    }
+
+    pub(in super::super) fn refresh_device_cache(
+        &self,
+        operation: &'static str,
+    ) -> Result<Vec<ColdTierDeviceRecord>> {
+        refresh_cold_tier_device_cache(self.metadata.as_ref(), &self.devices, operation)
     }
 
     fn select_from(
@@ -1054,7 +1115,6 @@ impl ColdTierDeviceManager {
 
     pub(in super::super) fn backend_for_with_refresh(
         &self,
-        metadata: &dyn MetadataBackend,
         cold_backing: &mooncake_store_core::ColdBackingRoute,
         operation: &'static str,
     ) -> Result<Arc<dyn PersistentStorageBackend>> {
@@ -1064,7 +1124,11 @@ impl ColdTierDeviceManager {
         match self.backend_for(cold_backing) {
             Ok(backend) => Ok(backend),
             Err(first_error) => {
-                let refreshed = refresh_cold_tier_device_cache(metadata, &self.devices, operation)?;
+                let refreshed = refresh_cold_tier_device_cache(
+                    self.metadata.as_ref(),
+                    &self.devices,
+                    operation,
+                )?;
                 self.backend_for_from_snapshot(cold_backing, Some(refreshed))
                     .map_err(|_| first_error)
             }

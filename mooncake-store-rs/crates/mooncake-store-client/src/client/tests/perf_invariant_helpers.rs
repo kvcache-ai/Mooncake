@@ -40,7 +40,7 @@ pub(super) fn build_perf_client(
 ) -> StoreClient {
     let segment_name = format!("{stable_id}-segment");
     let local_transport = Arc::new(transport.peer(&segment_name));
-    let client = StoreClientBuilder::new(metadata, stable_id)
+    let client = StoreClientBuilder::new_embedded(metadata, stable_id)
         .state(ClientLifecycleState::Active)
         .tenant(tenant)
         .label("pool", "perf-pool")

@@ -23,10 +23,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use mooncake_store_rs_metadata::InMemoryMetadataBackend;
-use mooncake_store_core::{
-    ClientLifecycleState, MetadataBackend, TenantPolicy, TenantPolicyScope, TenantPolicySpec,
-    TenantQuotaPolicy,
-};
+use mooncake_store_core::{MetadataBackend, ClientLifecycleState, TenantPolicy, TenantPolicyScope, TenantPolicySpec, TenantQuotaPolicy};
 use mooncake_store_test_utils::fixtures::test_future_expiry_ms;
 use mooncake_store_test_utils::transport::TestTransport;
 

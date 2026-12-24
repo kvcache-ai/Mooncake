@@ -3,15 +3,24 @@ name = "mooncake-store-route"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+default = ["embedded-wrh"]
+embedded-wrh = ["dep:mooncake-store-authority"]
+
 [dependencies]
 dashmap.workspace = true
-mooncake-store-authority = { path = "../mooncake-store-authority" }
+mooncake-store-authority = { path = "../mooncake-store-authority", optional = true }
 mooncake-store-core = { path = "../mooncake-store-core" }
+mooncake-store-lifecycle = { path = "../mooncake-store-lifecycle" }
 parking_lot.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 mooncake-store-rs-metadata = { path = "../mooncake-store-rs-metadata" }
+
+[[test]]
+name = "authority_cas"
+required-features = ["embedded-wrh"]
 
 [lints]
 workspace = true

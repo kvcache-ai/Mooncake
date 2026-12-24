@@ -177,7 +177,7 @@ fn routed_put_reuses_prewarmed_segment_target_chunks() {
     let metadata = backend.clone() as Arc<dyn MetadataBackend>;
 
     let storage_transport = Arc::new(TestTransport::new("perf-target-storage-segment"));
-    let storage = StoreClientBuilder::new(metadata.clone(), "perf-target-storage")
+    let storage = StoreClientBuilder::new_embedded(metadata.clone(), "perf-target-storage")
         .state(ClientLifecycleState::Active)
         .tenant("tenant-target")
         .label("pool", "perf-target-pool")
@@ -191,7 +191,7 @@ fn routed_put_reuses_prewarmed_segment_target_chunks() {
         .expect("storage memory should register");
 
     let writer_transport = Arc::new(storage_transport.peer("perf-target-writer-segment"));
-    let writer = StoreClientBuilder::new(metadata.clone(), "perf-target-writer")
+    let writer = StoreClientBuilder::new_embedded(metadata.clone(), "perf-target-writer")
         .state(ClientLifecycleState::Active)
         .tenant("tenant-target")
         .label("pool", "perf-target-pool")

@@ -149,7 +149,7 @@ impl StoreClient {
                 let refreshed_for_cold = self.readable_runtime_set(true)?;
                 if !refreshed_for_cold.contains(&cold_backing.owner) {
                     let has_live_incarnation = self
-                        .metadata
+                        .nodes
                         .get_live_runtime_by_stable_id(&cold_backing.owner.stable_id)
                         .ok()
                         .flatten()

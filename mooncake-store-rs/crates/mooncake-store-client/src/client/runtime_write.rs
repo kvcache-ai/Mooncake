@@ -246,19 +246,9 @@ impl StoreClient {
     }
 
     fn batch_put_reserve_needs_current_routes(&self, requests: &[BatchPutItem<'_>]) -> Result<bool> {
-        if self.namespace_quota.is_some() {
-            return Ok(true);
-        }
-        let tenants = requests
-            .iter()
-            .map(|request| request.tenant.unwrap_or(self.default_tenant()).to_string())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        Ok(self
-            .load_tenant_quota_policies(&tenants)?
-            .values()
-            .any(Option::is_some))
+        self.tenant_quota.requires_current_routes(
+            requests.iter().map(|request| request.tenant.unwrap_or(self.default_tenant())),
+        )
     }
 
     fn invalidate_remote_write_segments(&self, targets: &[ReplicaWriteTarget]) {
@@ -727,7 +717,7 @@ impl StoreClient {
             for entry in entries {
                 self.release_reservations_or_enqueue(&entry.reservations, context);
                 let _ =
-                    self.abort_tenant_quota_reservation(entry.quota_reservation.as_ref(), context);
+                    self.tenant_quota.abort(entry.quota_reservation.as_ref(), context);
             }
         };
         let (routes, prepared) = loop {
@@ -767,7 +757,7 @@ impl StoreClient {
             let release_pending = |entries: &[PendingBatchReservation<'_, '_>], context: &str| {
                 for entry in entries {
                     self.release_reservations_or_enqueue(&entry.reservations, context);
-                    let _ = self.abort_tenant_quota_reservation(
+                    let _ = self.tenant_quota.abort(
                         entry.quota_reservation.as_ref(),
                         context,
                     );
@@ -969,7 +959,7 @@ impl StoreClient {
                     }
                     Err(error) => {
                         for reserved_index in reserved_indices {
-                            let _ = self.abort_tenant_quota_reservation(
+                            let _ = self.tenant_quota.abort(
                                 pending[reserved_index].quota_reservation.as_ref(),
                                 "batch_put_quota_reserve_failed",
                             );
@@ -1169,7 +1159,7 @@ impl StoreClient {
                         sleep(retry_delay);
                     }
                     let _ = refresh_live_client_cache(
-                        self.metadata.as_ref(),
+                        &self.nodes,
                         &self.live_client_cache,
                         "live_client_snapshot_batch_put_reserve_failure",
                     );
@@ -1648,8 +1638,7 @@ impl StoreClient {
             };
         };
 
-        let (mut routes, prepared) = (routes, prepared);
-        let cas_requests = routes
+        let mut cas_requests = routes
             .iter()
             .map(|pending| RouteCasRequest {
                 key: pending.key.clone(),
@@ -1693,58 +1682,31 @@ impl StoreClient {
                 return Ok(vec![Err(error); requests.len()]);
             }
         };
-        let mut floor_retry_requests = Vec::new();
-        let mut floor_retry_indices = Vec::new();
-        for (index, result) in cas_results.iter().enumerate() {
-            if let Ok(cas) = result {
-                if !cas.applied && cas.current.is_none() {
-                    if cas.delete_version.is_none() && cas.version_floor.is_some() {
-                        registry::record_delete_marker_event("legacy_floor_retry", 1);
-                    }
-                    let retry_version = cas
-                        .delete_version
-                        .or(cas.version_floor)
-                        .map(|version| version.next())
-                        .unwrap_or_else(|| {
-                            let keys = &[routes[index].key.clone()];
-                            let current = vec![None; 1];
-                            next_route_versions(&current, &self.route_ops(), keys)[0]
-                        });
-                    if retry_version > routes[index].route.version {
-                        routes[index].route.version = retry_version;
-                        floor_retry_indices.push(index);
-                        floor_retry_requests.push(RouteCasRequest {
-                            key: routes[index].key.clone(),
-                            expected: None,
-                            next: Some(routes[index].route.clone()),
-                        });
-                    }
-                }
-            }
-        }
-        if !floor_retry_requests.is_empty() {
-            debug!(
-                runtime = %self.lease.runtime,
-                items = floor_retry_requests.len(),
-                "floor retry: using version_floor from CAS response for version correction"
+        // A custom directory can return an explicit legacy floor. The built-in
+        // MetadataOnly directory only reports the observed route and applied flag.
+        if self.route_control == RouteControlMode::EmbeddedWrh
+            || cas_results.iter().any(|result| {
+                result.as_ref().is_ok_and(|cas| cas.version_floor.is_some())
+            })
+        {
+            <dyn mooncake_store_authority::RouteCas>::retry_publications(
+                &mut cas_requests,
+                &mut cas_results,
+                |key| next_route_versions(&[None], &self.route_ops(), std::slice::from_ref(key))[0],
+                |requests| {
+                    let tracker = OperationTracker::new("batch_put_stage_route_cas_floor_retry");
+                    let result = self.route_ops().publish_routes(requests);
+                    tracker.finish(&result, 0);
+                    result
+                },
             );
-            let retry_tracker =
-                OperationTracker::new("batch_put_stage_route_cas_floor_retry");
-            let retry_result = self.route_ops().publish_routes(&floor_retry_requests);
-            retry_tracker.finish(&retry_result, 0);
-            let retry_results = match retry_result {
-                Ok(results) => results,
-                Err(error) => vec![Err(error); floor_retry_indices.len()],
-            };
-            for (index, result) in floor_retry_indices.into_iter().zip(retry_results) {
-                cas_results[index] = result;
-            }
         }
         let mut published = Vec::with_capacity(routes.len());
         let mut statuses = Vec::with_capacity(routes.len());
-        for ((index, pending), cas_result) in
-            routes.into_iter().enumerate().zip(cas_results)
+        for ((index, mut pending), (request, cas_result)) in
+            routes.into_iter().enumerate().zip(cas_requests.into_iter().zip(cas_results))
         {
+            pending.route = request.next.expect("batch publication has a proposed route");
             match cas_result {
                 Ok(cas) if cas.applied => {
                     let route = match self.finalize_published_route(
@@ -1769,7 +1731,7 @@ impl StoreClient {
                         &prepared[index].reservations,
                         "batch_put_route_compare_and_swap_conflict",
                     );
-                    let _ = self.abort_tenant_quota_reservation(
+                    let _ = self.tenant_quota.abort(
                         prepared[index].quota_reservation.as_ref(),
                         "batch_put_route_compare_and_swap_conflict",
                     );

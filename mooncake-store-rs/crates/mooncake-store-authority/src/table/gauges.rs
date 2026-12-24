@@ -1,18 +1,6 @@
-use std::collections::BTreeMap;
-
+use crate::RouteGaugeSnapshot;
 use mooncake_store_core::{ClientRuntimeId, ObjectKey, ReplicaTier};
-
-/// Aggregate counts of locally retained authority entries, including mirrors.
-///
-/// Distinct authority tables contribute independently, even for the same object
-/// key. Counts include non-Tombstone routes and retain duplicate replica entries.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct RouteGaugeSnapshot {
-    /// Route counts by tenant, using the existing scoped-key tenant convention.
-    pub objects_by_tenant: BTreeMap<String, u64>,
-    /// Replica counts by owner and tier (`dram`, `nvme`, `file`, or `unknown`).
-    pub replicas_by_runtime: BTreeMap<ClientRuntimeId, BTreeMap<&'static str, u64>>,
-}
+use std::collections::BTreeMap;
 
 impl RouteGaugeSnapshot {
     pub(crate) fn update_resolved(
@@ -84,18 +72,6 @@ impl RouteGaugeSnapshot {
                             .insert(owner.clone(), BTreeMap::from([(tier, 1)]));
                     }
                 }
-            }
-        }
-    }
-
-    pub fn merge(&mut self, other: &Self) {
-        for (tenant, count) in &other.objects_by_tenant {
-            *self.objects_by_tenant.entry(tenant.clone()).or_default() += *count;
-        }
-        for (runtime, tiers) in &other.replicas_by_runtime {
-            let counts = self.replicas_by_runtime.entry(runtime.clone()).or_default();
-            for (tier, count) in tiers {
-                *counts.entry(*tier).or_default() += *count;
             }
         }
     }

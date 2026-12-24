@@ -8,9 +8,6 @@ pub(crate) mod registry;
 pub(crate) mod selection;
 
 pub use local_authority::LocalRouteAuthority;
-pub use registry::{
-    is_readable_filter_active, route_has_readable_replicas, snapshot_route_gauges,
-    update_readable_filter,
-};
+pub use registry::snapshot_route_gauges;
 
-pub(crate) use directory::build_embedded_wrh_route_directory;
+pub use directory::build_embedded_wrh_route_directory;

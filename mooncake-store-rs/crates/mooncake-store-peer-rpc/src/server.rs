@@ -2,8 +2,8 @@ use super::codec::*;
 use super::cold_tier_server::{
     handle_ack_cold_read_complete, handle_batch_read_from_cold, handle_batch_reclaim_cold_backings,
     handle_manage_nof_backing, handle_manual_cold_tier_free, handle_manual_cold_tier_gc,
-    handle_pin_for_read, handle_probe_cold_tier_device, handle_read_from_cold,
-    handle_transfer_nof_owner_snapshot, handle_trigger_cold_tier_offload,
+    handle_probe_cold_tier_device, handle_read_from_cold, handle_transfer_nof_owner_snapshot,
+    handle_trigger_cold_tier_offload,
 };
 use super::pb::control_plane_service_server::ControlPlaneService as _;
 use super::*;
@@ -16,6 +16,27 @@ use mooncake_store_route::{
 use prost::Message;
 use std::time::{Duration, Instant};
 use tonic::transport::server::TcpIncoming;
+
+async fn handle_pin_for_read(
+    allocator: Arc<dyn AllocatorService>,
+    request: Request<pb::PinForReadRequest>,
+) -> std::result::Result<Response<pb::PinForReadReply>, Status> {
+    let request = request.into_inner();
+    if request.segment_names.len() != request.segment_offsets.len() {
+        return Err(Status::invalid_argument(
+            "pin_for_read requires equal segment_names and segment_offsets lengths",
+        ));
+    }
+    let pinned = super::cold_tier_server::run_blocking_control("pin_for_read", move || {
+        let slots = super::cold_tier_server::cold_read_slots_from_pb(
+            request.segment_names,
+            request.segment_offsets,
+        );
+        allocator.pin_for_read(&slots)
+    })
+    .await?;
+    Ok(Response::new(pb::PinForReadReply { pinned }))
+}
 
 const LOG_TARGET: &str = "mooncake_store_client::control_plane::server";
 
@@ -158,7 +179,7 @@ impl ControlPlaneHandle {
     ) -> Result<Self> {
         Self::spawn_with_migration(
             bind_host,
-            authority,
+            Some(authority),
             allocator,
             eviction,
             Arc::new(UnsupportedMigrationService),
@@ -168,7 +189,7 @@ impl ControlPlaneHandle {
 
     pub fn spawn_with_migration(
         bind_host: &str,
-        authority: Arc<dyn RouteAuthorityService>,
+        authority: Option<Arc<dyn RouteAuthorityService>>,
         allocator: Arc<dyn AllocatorService>,
         eviction: Arc<dyn EvictionService>,
         migration: Arc<dyn MigrationService>,
@@ -188,7 +209,7 @@ impl ControlPlaneHandle {
     ) -> Result<Self> {
         Self::spawn_with_migration_mode(
             bind_host,
-            authority,
+            Some(authority),
             allocator,
             eviction,
             Arc::new(UnsupportedMigrationService),
@@ -199,7 +220,7 @@ impl ControlPlaneHandle {
 
     fn spawn_with_migration_mode(
         bind_host: &str,
-        authority: Arc<dyn RouteAuthorityService>,
+        authority: Option<Arc<dyn RouteAuthorityService>>,
         allocator: Arc<dyn AllocatorService>,
         eviction: Arc<dyn EvictionService>,
         migration: Arc<dyn MigrationService>,
@@ -287,7 +308,7 @@ pub(super) fn control_plane_server_threads_from_env() -> usize {
 }
 
 struct ControlPlaneServices {
-    authority: Arc<dyn RouteAuthorityService>,
+    authority: Option<Arc<dyn RouteAuthorityService>>,
     allocator: Arc<dyn AllocatorService>,
     eviction: Arc<dyn EvictionService>,
     migration: Arc<dyn MigrationService>,
@@ -362,7 +383,7 @@ pub(super) fn control_plane_incoming(listener: tokio::net::TcpListener) -> Resul
 }
 
 pub(super) struct GrpcControlPlaneService {
-    authority: Arc<dyn RouteAuthorityService>,
+    authority: Option<Arc<dyn RouteAuthorityService>>,
     allocator: Arc<dyn AllocatorService>,
     eviction: Arc<dyn EvictionService>,
     migration: Arc<dyn MigrationService>,
@@ -372,8 +393,15 @@ pub(super) struct GrpcControlPlaneService {
 }
 
 impl GrpcControlPlaneService {
+    fn serve_route_request(&self, request: RouteControlRequest) -> Result<RouteControlResponse> {
+        let authority = self.authority.as_deref().ok_or_else(|| {
+            StoreError::Unsupported("MetadataOnly does not serve embedded route RPCs".into())
+        })?;
+        serve_route_control_request(authority, request)
+    }
+
     pub(super) fn new(
-        authority: Arc<dyn RouteAuthorityService>,
+        authority: Option<Arc<dyn RouteAuthorityService>>,
         allocator: Arc<dyn AllocatorService>,
         eviction: Arc<dyn EvictionService>,
     ) -> Self {
@@ -387,7 +415,7 @@ impl GrpcControlPlaneService {
     }
 
     pub(super) fn new_with_migration(
-        authority: Arc<dyn RouteAuthorityService>,
+        authority: Option<Arc<dyn RouteAuthorityService>>,
         allocator: Arc<dyn AllocatorService>,
         eviction: Arc<dyn EvictionService>,
         migration: Arc<dyn MigrationService>,
@@ -472,6 +500,61 @@ impl pb::control_plane_service_server::ControlPlaneService for GrpcControlPlaneS
         Ok(Response::new(reply))
     }
 
+    async fn submit_route_migration(
+        &self,
+        request: Request<pb::SubmitMigrationTaskRequest>,
+    ) -> std::result::Result<Response<pb::RouteMigrationTask>, Status> {
+        let request = request.into_inner();
+        let reply = match validate_submit_migration_task_request(&request) {
+            Ok(()) => self.migration.submit_route_migration(&request),
+            Err(error) => Err(error),
+        };
+        Ok(Response::new(match reply {
+            Ok(task) => task,
+            Err(error) => pb::RouteMigrationTask {
+                error: Some(pb_error(error)),
+                ..Default::default()
+            },
+        }))
+    }
+
+    async fn get_route_migration(
+        &self,
+        request: Request<pb::GetRouteMigrationRequest>,
+    ) -> std::result::Result<Response<pb::RouteMigrationTask>, Status> {
+        let request = request.into_inner();
+        let reply = if request.task_id.trim().is_empty() {
+            Err(StoreError::InvalidState(
+                "get_route_migration task_id must not be empty".to_string(),
+            ))
+        } else {
+            self.migration.get_route_migration(&request.task_id)
+        };
+        Ok(Response::new(match reply {
+            Ok(task) => task,
+            Err(error) => pb::RouteMigrationTask {
+                task_id: request.task_id,
+                error: Some(pb_error(error)),
+                ..Default::default()
+            },
+        }))
+    }
+
+    async fn list_route_migrations(
+        &self,
+        _request: Request<pb::ListRouteMigrationsRequest>,
+    ) -> std::result::Result<Response<pb::ListRouteMigrationsReply>, Status> {
+        Ok(Response::new(
+            match self.migration.list_route_migrations() {
+                Ok(tasks) => pb::ListRouteMigrationsReply { tasks, error: None },
+                Err(error) => pb::ListRouteMigrationsReply {
+                    tasks: Vec::new(),
+                    error: Some(pb_error(error)),
+                },
+            },
+        ))
+    }
+
     async fn trigger_cold_tier_offload(
         &self,
         request: Request<pb::TriggerColdTierOffloadRequest>,
@@ -546,7 +629,7 @@ impl pb::control_plane_service_server::ControlPlaneService for GrpcControlPlaneS
         &self,
         request: Request<pb::PinForReadRequest>,
     ) -> std::result::Result<Response<pb::PinForReadReply>, Status> {
-        handle_pin_for_read(self.cold_tier.clone(), request).await
+        handle_pin_for_read(self.allocator.clone(), request).await
     }
 
     async fn get_route(
@@ -559,7 +642,7 @@ impl pb::control_plane_service_server::ControlPlaneService for GrpcControlPlaneS
             authority: ClientStableId::new(request.authority),
             keys: vec![ObjectKey::new(request.key)],
         };
-        let reply = match serve_route_control_request(self.authority.as_ref(), route_request) {
+        let reply = match self.serve_route_request(route_request) {
             Ok(RouteControlResponse::BatchGet(mut records)) => match records.pop() {
                 Some(Ok(record)) => pb::GetRouteReply {
                     route: record.route.as_ref().map(pb_object_route),
@@ -611,7 +694,7 @@ impl pb::control_plane_service_server::ControlPlaneService for GrpcControlPlaneS
             authority: ClientStableId::new(request.authority),
             keys,
         };
-        let replies = match serve_route_control_request(self.authority.as_ref(), route_request) {
+        let replies = match self.serve_route_request(route_request) {
             Ok(RouteControlResponse::BatchGet(records)) => records
                 .into_iter()
                 .map(|result| match result {
@@ -671,7 +754,7 @@ impl pb::control_plane_service_server::ControlPlaneService for GrpcControlPlaneS
             keys,
             include_presence,
         };
-        let replies = match serve_route_control_request(self.authority.as_ref(), route_request) {
+        let replies = match self.serve_route_request(route_request) {
             Ok(RouteControlResponse::BatchContains(results)) => results
                 .into_iter()
                 .map(|result| match result {
@@ -754,7 +837,7 @@ impl pb::control_plane_service_server::ControlPlaneService for GrpcControlPlaneS
                     next,
                 }],
             };
-            match serve_route_control_request(self.authority.as_ref(), route_request)? {
+            match self.serve_route_request(route_request)? {
                 RouteControlResponse::BatchCompareAndSwap(mut results) => {
                     results.pop().ok_or_else(|| {
                         StoreError::Transport(
@@ -816,7 +899,7 @@ impl pb::control_plane_service_server::ControlPlaneService for GrpcControlPlaneS
                     .clamp(1, DEFAULT_ROUTE_OWNER_PAGE_SIZE)
             },
         };
-        let reply = match serve_route_control_request(self.authority.as_ref(), route_request) {
+        let reply = match self.serve_route_request(route_request) {
             Ok(RouteControlResponse::ListByReplicaOwner(page)) => match pb_route_owner_page(page) {
                 Ok(reply) => reply,
                 Err(error) => pb::ListRoutesByReplicaOwnerReply {
@@ -868,7 +951,7 @@ impl pb::control_plane_service_server::ControlPlaneService for GrpcControlPlaneS
             identities,
             include_route_key: request.include_route_key,
         };
-        let reply = match serve_route_control_request(self.authority.as_ref(), route_request) {
+        let reply = match self.serve_route_request(route_request) {
             Ok(RouteControlResponse::AllocationReferences(references)) => {
                 pb::GetAllocationRouteReferencesReply {
                     references: references
@@ -1027,10 +1110,7 @@ impl pb::control_plane_service_server::ControlPlaneService for GrpcControlPlaneS
                     authority,
                     requests: entries,
                 };
-                let results = match serve_route_control_request(
-                    self.authority.as_ref(),
-                    route_request,
-                ) {
+                let results = match self.serve_route_request(route_request) {
                     Ok(RouteControlResponse::BatchCompareAndSwap(results)) => results,
                     Ok(_) => {
                         let error = StoreError::Transport(
@@ -1095,7 +1175,7 @@ impl pb::control_plane_service_server::ControlPlaneService for GrpcControlPlaneS
                         next,
                     }],
                 };
-                match serve_route_control_request(self.authority.as_ref(), route_request)? {
+                match self.serve_route_request(route_request)? {
                     RouteControlResponse::BatchReplace(mut results) => {
                         results.pop().ok_or_else(|| {
                             StoreError::Transport(
@@ -1148,7 +1228,7 @@ impl pb::control_plane_service_server::ControlPlaneService for GrpcControlPlaneS
                     authority,
                     requests: entries,
                 };
-                match serve_route_control_request(self.authority.as_ref(), route_request) {
+                match self.serve_route_request(route_request) {
                     Ok(RouteControlResponse::BatchReplace(results)) => results
                         .into_iter()
                         .map(|result| match result {

@@ -5,7 +5,7 @@ include!("cold_tier_state.rs");
 #[derive(Default)]
 pub(crate) struct LiveClientCache {
     membership: LiveMembership,
-    tenant_quota_policies: BTreeMap<String, TenantQuotaPolicyCacheEntry>,
+    quota_policies: Arc<QuotaPolicyCache>,
 }
 
 impl LiveClientCache {
@@ -21,56 +21,6 @@ impl LiveClientCache {
         self.membership.retained_snapshot()
     }
 
-    pub(crate) fn tenant_quota_policy(
-        &mut self,
-        tenant: &str,
-        now_ms: u64,
-        ttl_ms: u64,
-    ) -> Option<Option<TenantQuotaPolicy>> {
-        let entry = self.tenant_quota_policies.get_mut(tenant)?;
-        entry.last_accessed_ms = now_ms;
-        (now_ms.saturating_sub(entry.refreshed_at_ms) <= ttl_ms).then(|| entry.quota.clone())
-    }
-
-    pub(crate) fn store_tenant_quota_policy(
-        &mut self,
-        tenant: String,
-        version: Option<u64>,
-        quota: Option<TenantQuotaPolicy>,
-        now_ms: u64,
-    ) {
-        self.tenant_quota_policies.insert(
-            tenant,
-            TenantQuotaPolicyCacheEntry {
-                version,
-                quota,
-                refreshed_at_ms: now_ms,
-                last_accessed_ms: now_ms,
-            },
-        );
-    }
-
-    pub(crate) fn due_tenant_quota_policy_refreshes(
-        &mut self,
-        now_ms: u64,
-        refresh_ttl_ms: u64,
-        idle_ttl_ms: u64,
-    ) -> Vec<String> {
-        self.tenant_quota_policies
-            .retain(|_, entry| now_ms.saturating_sub(entry.last_accessed_ms) <= idle_ttl_ms);
-        self.tenant_quota_policies
-            .iter_mut()
-            .filter_map(|(tenant, entry)| {
-                let _ = entry.version;
-                (now_ms.saturating_sub(entry.refreshed_at_ms) > refresh_ttl_ms
-                    && now_ms.saturating_sub(entry.last_accessed_ms) <= refresh_ttl_ms)
-                    .then(|| {
-                        entry.last_accessed_ms = now_ms;
-                        tenant.clone()
-                    })
-            })
-            .collect()
-    }
 }
 
 pub(crate) fn cached_live_client_snapshot(
@@ -621,7 +571,8 @@ struct SegmentTransportMetadata {
 struct StorageOwnerState {
     runtime: ClientRuntimeId,
     route_ops: RouteOperations,
-    metadata: Arc<dyn MetadataBackend>,
+    nodes: NodeRegistry,
+    route_namespace: String,
     allocator: Arc<Mutex<LocalAllocatorState>>,
     state: Arc<Mutex<StoreState>>,
     cold_tier_devices: ColdTierDeviceManager,
@@ -739,8 +690,8 @@ type PendingDeleteQueue = ReclaimQueue<AllocationIdentity>;
 /// used for DRAM allocation deletes. The queue carries only protocol state;
 /// the physical cold payload deletion and used_bytes release reuse the
 /// existing pending-delete GC reclaim path.
-type PendingColdDelete = ReclaimToken<crate::control_plane::ColdDeleteTarget>;
-type PendingColdDeleteQueue = ReclaimQueue<crate::control_plane::ColdDeleteTarget>;
+type PendingColdDelete = ReclaimToken<ColdDeleteTarget>;
+type PendingColdDeleteQueue = ReclaimQueue<ColdDeleteTarget>;
 
 
 
@@ -2203,15 +2154,7 @@ struct PendingRoutePublish {
     route: ObjectRoute,
 }
 
-#[derive(Clone, Debug)]
-struct ResolvedReplicationPolicy {
-    storage_policy: mooncake_store_core::ObjectStoragePolicy,
-    replica_count: usize,
-    required_preferred_segments: Vec<SegmentName>,
-    hint_preferred_segments: Vec<SegmentName>,
-    preferred_storage_runtimes: Vec<ClientRuntimeId>,
-    prefer_local: bool,
-}
+use mooncake_store_route::placement::ResolvedReplicationPolicy;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PreferredSegmentSource {

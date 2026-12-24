@@ -1,21 +1,19 @@
-use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 
 use dashmap::DashMap;
+use mooncake_store_authority::{CasResult, RouteCasRequest};
 use mooncake_store_core::{
-    AllocationRouteIdentity, AllocationRouteReference, AllocationRouteReferenceState, CasResult,
+    AllocationRouteIdentity, AllocationRouteReference, AllocationRouteReferenceState,
     ClientRuntimeId, ClientStableId, NamespaceScope, ObjectKey, ObjectRoute, Result, ReuseIdentity,
-    RouteCasRequest, RouteVersion, StoreError,
+    RouteVersion, StoreError,
 };
-use parking_lot::Mutex as ParkingMutex;
 
 use crate::metrics::record_delete_marker_state;
 use crate::shim::RouteAuthorityService;
 use crate::{
     RouteAuthorityPresence, RouteAuthorityRecord, RouteOwnerPage, DEFAULT_ROUTE_OWNER_PAGE_SIZE,
 };
-use mooncake_store_authority::ReadableOwners;
-use mooncake_store_authority::{LocalRouteTable, RouteGaugeSnapshot};
+use mooncake_store_authority::{RouteGaugeSnapshot, RouteTable};
 
 #[cfg(test)]
 mod readable_filter_tests;
@@ -118,7 +116,7 @@ pub(crate) fn authority_contains_many(
     keys: &[ObjectKey],
 ) -> Result<Vec<bool>> {
     let mesh = route_mesh(namespace);
-    let filter_disabled = mesh.readable_filter.lock().is_none();
+    let filter_disabled = !crate::is_readable_filter_active(namespace);
     if filter_disabled {
         let slot = mesh
             .authorities
@@ -128,7 +126,7 @@ pub(crate) fn authority_contains_many(
             return Err(not_attached(authority));
         }
         // Recheck membership under the table guard before taking the read-only path.
-        if mesh.readable_filter.lock().is_none() && !slot.table.has_suspects(keys) {
+        if !crate::is_readable_filter_active(namespace) && !slot.table.has_suspects(keys) {
             return Ok(slot.table.contains_many(keys));
         }
     }
@@ -140,7 +138,7 @@ pub(crate) fn authority_contains_many(
         return Err(not_attached(authority));
     }
     // Sample membership after acquiring the table, not before waiting for it.
-    let filter = mesh.readable_filter.lock().clone();
+    let filter = crate::readability::readable_filter(namespace);
     match filter {
         None => {
             slot.table.clear_suspects(keys);
@@ -367,43 +365,19 @@ pub(crate) fn authority_replace_many(
 
 struct ClusterRouteMesh {
     authorities: DashMap<String, AuthoritySlot>,
-    readable_filter: ParkingMutex<Option<Arc<ReadableOwners>>>,
 }
 
 impl ClusterRouteMesh {
     fn new() -> Self {
         Self {
             authorities: DashMap::new(),
-            readable_filter: ParkingMutex::new(None),
         }
     }
 }
 
-pub fn update_readable_filter(namespace: &str, filter: Option<BTreeSet<ClientRuntimeId>>) {
-    let mesh = route_mesh(namespace);
-    *mesh.readable_filter.lock() =
-        filter.map(|runtimes| Arc::new(ReadableOwners::from_runtimes(runtimes)));
-}
-
-pub fn is_readable_filter_active(namespace: &str) -> bool {
-    let mesh = route_mesh(namespace);
-    let active = mesh.readable_filter.lock().is_some();
-    active
-}
-
-pub fn route_has_readable_replicas(namespace: &str, route: &ObjectRoute) -> bool {
-    let mesh = route_mesh(namespace);
-    let filter = mesh.readable_filter.lock().clone();
-    match filter {
-        None => true,
-        Some(readable) => mooncake_store_authority::route_has_readable_replicas(route, &readable),
-    }
-}
-
-#[derive(Default)]
 struct AuthoritySlot {
     ref_count: usize,
-    table: LocalRouteTable,
+    table: Box<dyn RouteTable>,
     service: Option<Arc<dyn RouteAuthorityService>>,
 }
 
@@ -417,8 +391,9 @@ pub(crate) fn register_local_authority(
         .authorities
         .entry(authority.0.clone())
         .or_insert_with(|| AuthoritySlot {
-            table: LocalRouteTable::with_delete_marker_budget(delete_marker_budget_bytes),
-            ..AuthoritySlot::default()
+            ref_count: 0,
+            table: <dyn RouteTable>::new(delete_marker_budget_bytes),
+            service: None,
         });
     slot.ref_count += 1;
     slot.table.record_delete_marker_state();

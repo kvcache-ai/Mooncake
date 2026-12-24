@@ -1,4 +1,5 @@
 mod cold_tier;
+mod route_store;
 
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
@@ -14,14 +15,14 @@ use crate::MetadataKeyspace;
 use etcd_client::{Client, Compare, CompareOp, GetOptions, Txn, TxnOp};
 use mooncake_store_core::error::QuotaKind;
 use mooncake_store_core::{
-    CasResult, ClientEpoch, ClientLease, ClientLifecycleState, ClientRuntimeId, ClientStableId,
+    ClientEpoch, ClientLease, ClientLifecycleState, ClientRuntimeId, ClientStableId,
     ColdTierDeviceFilter, ColdTierDeviceRecord, ColdTierDeviceUpdate, ColdTierPutDeviceResult,
-    ColdTierUsageDelta, HandoffPlan, MetadataBackend, ObjectKey, ObjectRoute, Result, RoutePolicy,
-    RoutePolicyDomain, RouteVersion, SegmentAnnouncement, SegmentLifecycleState, SegmentName,
-    StoreError, TenantObjectAccounting, TenantObjectAccountingState, TenantPolicy,
-    TenantPolicyScope, TenantQuotaAbortOutcome, TenantQuotaFinalizeOutcome,
-    TenantQuotaFinalizeRequest, TenantQuotaReservation, TenantQuotaReservationOutcome,
-    TenantQuotaReservationRequest, TenantQuotaReservationState, TenantQuotaState,
+    ColdTierUsageDelta, HandoffPlan, MetadataBackend, ObjectKey, Result, RoutePolicy,
+    RoutePolicyDomain, SegmentAnnouncement, SegmentLifecycleState, SegmentName, StoreError,
+    TenantObjectAccounting, TenantObjectAccountingState, TenantPolicy, TenantPolicyScope,
+    TenantQuotaAbortOutcome, TenantQuotaFinalizeOutcome, TenantQuotaFinalizeRequest,
+    TenantQuotaReservation, TenantQuotaReservationOutcome, TenantQuotaReservationRequest,
+    TenantQuotaReservationState, TenantQuotaState,
 };
 
 #[derive(Clone, Debug)]
@@ -76,7 +77,7 @@ struct EvictionCandidate {
 }
 
 pub struct EtcdMetadataBackend {
-    runtime: tokio::runtime::Runtime,
+    runtime: Arc<tokio::runtime::Runtime>,
     config: EtcdMetadataConfig,
     tenant_index_keyspace: MetadataKeyspace,
 }
@@ -148,7 +149,7 @@ impl EtcdMetadataBackend {
         let runtime = tokio::runtime::Runtime::new()
             .map_err(|error| StoreError::Metadata(format!("tokio runtime build: {error}")))?;
         Ok(Self {
-            runtime,
+            runtime: Arc::new(runtime),
             config,
             tenant_index_keyspace,
         })
@@ -476,6 +477,27 @@ impl EtcdMetadataBackend {
     }
 }
 
+impl EtcdMetadataBackend {
+    fn tenant_view(&self, tenant: &str) -> Option<Arc<Self>> {
+        if self
+            .bound_tenant()
+            .is_some_and(|bound_tenant| bound_tenant != tenant)
+        {
+            return None;
+        }
+        let config = if self.bound_tenant() == Some(tenant) {
+            self.config.clone()
+        } else {
+            self.config.clone().tenant(tenant)
+        };
+        Some(Arc::new(Self {
+            runtime: self.runtime.clone(),
+            config,
+            tenant_index_keyspace: self.tenant_index_keyspace.clone(),
+        }))
+    }
+}
+
 impl MetadataBackend for EtcdMetadataBackend {
     fn route_namespace(&self) -> String {
         format!(
@@ -494,23 +516,8 @@ impl MetadataBackend for EtcdMetadataBackend {
     }
 
     fn for_tenant(&self, tenant: &str) -> Option<Arc<dyn MetadataBackend>> {
-        if self
-            .bound_tenant()
-            .is_some_and(|bound_tenant| bound_tenant != tenant)
-        {
-            return None;
-        }
-        let config = if self.bound_tenant() == Some(tenant) {
-            self.config.clone()
-        } else {
-            self.config.clone().tenant(tenant)
-        };
-        EtcdMetadataBackend::from_config_with_tenant_index(
-            config,
-            self.tenant_index_keyspace.clone(),
-        )
-        .ok()
-        .map(|backend| Arc::new(backend) as Arc<dyn MetadataBackend>)
+        self.tenant_view(tenant)
+            .map(|view| view as Arc<dyn MetadataBackend>)
     }
 
     fn upsert_client_lease(&self, lease: &ClientLease) -> Result<()> {
@@ -914,6 +921,40 @@ impl MetadataBackend for EtcdMetadataBackend {
         })
     }
 
+    fn list_live_clients_bounded(&self, limit: usize) -> Result<Vec<ClientLease>> {
+        let prefix = self
+            .config
+            .keyspace
+            .client_pattern()
+            .trim_end_matches('*')
+            .to_string();
+        let read_limit = limit.saturating_add(1).min(i64::MAX as usize) as i64;
+        self.block_on(async {
+            let mut client = self.client().await?;
+            let response = client
+                .get(
+                    prefix,
+                    Some(GetOptions::new().with_prefix().with_limit(read_limit)),
+                )
+                .await
+                .map_err(etcd_error("etcd list bounded client leases"))?;
+            if response.more() || response.kvs().len() > limit {
+                return Err(StoreError::InvalidState(format!(
+                    "client lease index exceeds limit {limit}"
+                )));
+            }
+            let now = now_ms();
+            let mut live = Vec::with_capacity(response.kvs().len());
+            for kv in response.kvs() {
+                let lease: ClientLease = serde_json::from_slice(kv.value()).map_err(json_error)?;
+                if lease.expires_at_ms >= now {
+                    live.push(lease);
+                }
+            }
+            Ok(live)
+        })
+    }
+
     fn publish_segment(&self, segment: &SegmentAnnouncement) -> Result<()> {
         let key = self
             .config
@@ -1073,117 +1114,6 @@ impl MetadataBackend for EtcdMetadataBackend {
                     .map_err(etcd_error("etcd update segment state"))?;
                 if txn_response.succeeded() {
                     return Ok(());
-                }
-            }
-        })
-    }
-
-    fn get_object_route(&self, key: &ObjectKey) -> Result<Option<ObjectRoute>> {
-        let key = self.config.keyspace.object(key);
-        self.block_on(async {
-            let mut client = self.client().await?;
-            let response = client
-                .get(key, None)
-                .await
-                .map_err(etcd_error("etcd get object route"))?;
-            response
-                .kvs()
-                .first()
-                .map(|kv| serde_json::from_slice(kv.value()).map_err(json_error))
-                .transpose()
-        })
-    }
-
-    fn list_object_routes(&self) -> Result<Vec<ObjectRoute>> {
-        let prefix = self.config.keyspace.object_prefix();
-        self.block_on(async {
-            let mut client = self.client().await?;
-            let response = client
-                .get(prefix, Some(GetOptions::new().with_prefix()))
-                .await
-                .map_err(etcd_error("etcd list object routes"))?;
-            let mut routes = Vec::with_capacity(response.kvs().len());
-            for kv in response.kvs() {
-                routes.push(serde_json::from_slice(kv.value()).map_err(json_error)?);
-            }
-            Ok(routes)
-        })
-    }
-
-    fn compare_and_swap_object_route(
-        &self,
-        key: &ObjectKey,
-        expected: Option<RouteVersion>,
-        next: Option<&ObjectRoute>,
-    ) -> Result<CasResult> {
-        let key = self.config.keyspace.object(key);
-        self.block_on(async {
-            let mut client = self.client().await?;
-            loop {
-                let response = client
-                    .get(key.clone(), None)
-                    .await
-                    .map_err(etcd_error("etcd get object route"))?;
-                let current = response
-                    .kvs()
-                    .first()
-                    .map(|kv| serde_json::from_slice::<ObjectRoute>(kv.value()).map_err(json_error))
-                    .transpose()?;
-                let matches = match (expected, current.as_ref()) {
-                    (None, None) => true,
-                    (Some(version), Some(route)) => route.version == version,
-                    _ => false,
-                };
-                if !matches {
-                    return Ok(CasResult {
-                        applied: false,
-                        current,
-                        delete_version: None,
-                        version_floor: None,
-                    });
-                }
-
-                let txn = if let Some(kv) = response.kvs().first() {
-                    let compare =
-                        Compare::mod_revision(key.clone(), CompareOp::Equal, kv.mod_revision());
-                    let op = match next {
-                        Some(route) => TxnOp::put(
-                            key.clone(),
-                            serde_json::to_string(route).map_err(json_error)?,
-                            None,
-                        ),
-                        None => TxnOp::delete(key.clone(), None),
-                    };
-                    Txn::new().when([compare]).and_then([op])
-                } else {
-                    if next.is_none() {
-                        return Ok(CasResult {
-                            applied: true,
-                            current: None,
-                            delete_version: None,
-                            version_floor: None,
-                        });
-                    }
-                    Txn::new()
-                        .when([Compare::version(key.clone(), CompareOp::Equal, 0)])
-                        .and_then([TxnOp::put(
-                            key.clone(),
-                            serde_json::to_string(next.expect("checked above"))
-                                .map_err(json_error)?,
-                            None,
-                        )])
-                };
-                let txn_response = client
-                    .txn(txn)
-                    .await
-                    .map_err(etcd_error("etcd cas object route"))?;
-                if txn_response.succeeded() {
-                    return Ok(CasResult {
-                        applied: true,
-                        current: next.cloned(),
-                        delete_version: None,
-                        version_floor: None,
-                    });
                 }
             }
         })
@@ -2582,6 +2512,7 @@ fn apply_signed_delta(base: u64, delta: i64, field: &str) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use mooncake_store_core::error::QuotaKind;
+    use mooncake_store_core::RouteStore;
     use std::collections::BTreeMap;
     use std::net::TcpListener;
     use std::path::PathBuf;
@@ -2827,20 +2758,20 @@ mod tests {
 
         let route_v1 = sample_route(1);
         let created = backend
-            .compare_and_swap_object_route(&route_key, None, Some(&route_v1))
+            .compare_exchange(&route_key, None, Some(&route_v1))
             .expect("route create should succeed");
         assert!(created.applied);
         assert_eq!(created.current, Some(route_v1.clone()));
 
         let route_v2 = sample_route(2);
         let rejected = backend
-            .compare_and_swap_object_route(&route_key, None, Some(&route_v2))
+            .compare_exchange(&route_key, None, Some(&route_v2))
             .expect("route cas rejection should succeed");
         assert!(!rejected.applied);
         assert_eq!(rejected.current, Some(route_v1.clone()));
 
         let replaced = backend
-            .compare_and_swap_object_route(&route_key, Some(RouteVersion(1)), Some(&route_v2))
+            .compare_exchange(&route_key, Some(RouteVersion(1)), Some(&route_v2))
             .expect("route cas update should succeed");
         assert!(replaced.applied);
         assert_eq!(replaced.current, Some(route_v2.clone()));
@@ -2858,7 +2789,7 @@ mod tests {
         );
 
         let deleted = backend
-            .compare_and_swap_object_route(&route_key, Some(RouteVersion(2)), None)
+            .compare_exchange(&route_key, Some(RouteVersion(2)), None)
             .expect("route delete should succeed");
         assert!(deleted.applied);
         assert!(deleted.current.is_none());
@@ -3003,6 +2934,30 @@ mod tests {
             .list_live_clients()
             .expect("live client listing should succeed");
         assert_eq!(live, vec![draining]);
+    }
+
+    #[test]
+    fn etcd_bounded_live_clients_rejects_overflow() {
+        let Some(server) = EtcdTestServer::start() else {
+            return;
+        };
+        let backend = EtcdMetadataBackend::from_config(
+            EtcdMetadataConfig::new([server.endpoint()])
+                .keyspace(MetadataKeyspace::new("test/etcd-bounded-live")),
+        )
+        .expect("etcd backend should initialize");
+        for id in ["writer-a", "writer-b", "writer-c"] {
+            let mut lease = sample_lease(ClientLifecycleState::Active);
+            lease.runtime = ClientRuntimeId::new(id, ClientEpoch(1));
+            backend
+                .upsert_client_lease(&lease)
+                .expect("lease should publish");
+        }
+        assert_eq!(backend.list_live_clients_bounded(3).unwrap().len(), 3);
+        assert!(matches!(
+            backend.list_live_clients_bounded(2),
+            Err(StoreError::InvalidState(_))
+        ));
     }
 
     fn publish_predecessor_and_successor(

@@ -41,7 +41,7 @@ impl StoreClient {
             }
         }
         let segment = self
-            .metadata
+            .nodes
             .get_segment(storage_runtime, segment_name)?
             .ok_or_else(|| {
                 StoreError::NotFound(format!(
@@ -152,7 +152,7 @@ impl StoreClient {
             }
         }
         self.release_reservations_or_enqueue(&legacy, reason);
-        let _ = self.abort_tenant_quota_reservation(quota, reason);
+        let _ = self.tenant_quota.abort(quota, reason);
     }
 
     fn release_reservation_or_enqueue(
@@ -302,32 +302,7 @@ impl StoreClient {
         let mut resolved = std::iter::repeat_with(|| None)
             .take(requests.len())
             .collect::<Vec<_>>();
-        struct RemoteReservationGroup {
-            lease: ClientLease,
-            pending_publication: bool,
-            any_indices: Vec<usize>,
-            specific_indices: Vec<usize>,
-        }
-
-        struct RemoteReservationJob {
-            storage_runtime: ClientRuntimeId,
-            lease: ClientLease,
-            pending_publication: bool,
-            any_indices: Vec<usize>,
-            any_lengths: Vec<u64>,
-            specific_indices: Vec<usize>,
-            specific_ops: Vec<ReserveSpecificOp>,
-        }
-
-        struct RemoteReservationJobResult {
-            storage_runtime: ClientRuntimeId,
-            any_indices: Vec<usize>,
-            any_results: Option<Result<Vec<Result<mooncake_store_core::SegmentReservation>>>>,
-            specific_indices: Vec<usize>,
-            specific_results: Option<Result<Vec<Result<mooncake_store_core::SegmentReservation>>>>,
-        }
-
-        let mut remote_groups = BTreeMap::<ClientRuntimeId, RemoteReservationGroup>::new();
+        let mut remote_groups = remote::ReservationBatch::default();
         for (index, request) in requests.iter().enumerate() {
             if request.storage_runtime == self.lease.runtime {
                 resolved[index] = Some(
@@ -369,85 +344,10 @@ impl StoreClient {
                 ))));
                 continue;
             }
-            remote_groups
-                .entry(request.storage_runtime.clone())
-                .or_insert_with(|| RemoteReservationGroup {
-                    pending_publication: lease
-                        .compatibility
-                        .supports(ALLOCATION_LIFECYCLE_CLOCK_CAPABILITY),
-                    lease,
-                    any_indices: Vec::new(),
-                    specific_indices: Vec::new(),
-                });
-            let group = remote_groups
-                .get_mut(&request.storage_runtime)
-                .expect("remote reservation group should exist");
-            if request.segment_name.is_some() {
-                group.specific_indices.push(index);
-            } else {
-                group.any_indices.push(index);
-            }
+            remote_groups.push(lease, index, request);
         }
 
-        let control_client = self.control_client.clone();
-        let remote_jobs = remote_groups
-            .into_iter()
-            .map(|(storage_runtime, group)| {
-                let any_lengths = group
-                    .any_indices
-                    .iter()
-                    .map(|index| requests[*index].length_bytes)
-                    .collect::<Vec<_>>();
-                let specific_ops = group
-                    .specific_indices
-                    .iter()
-                    .map(|index| ReserveSpecificOp {
-                        segment_name: requests[*index]
-                            .segment_name
-                            .clone()
-                        .expect("specific reservation batch item must carry a segment name"),
-                        length_bytes: requests[*index].length_bytes,
-                    })
-                    .collect::<Vec<_>>();
-                RemoteReservationJob {
-                    storage_runtime,
-                    lease: group.lease,
-                    pending_publication: group.pending_publication,
-                    any_indices: group.any_indices,
-                    any_lengths,
-                    specific_indices: group.specific_indices,
-                    specific_ops,
-                }
-            })
-            .collect::<Vec<_>>();
-        let remote_results = run_bounded_parallel_jobs(remote_jobs, 8, move |job| {
-            let any_results = (!job.any_lengths.is_empty()).then(|| {
-                control_client.batch_reserve_any_for_create(
-                    &job.lease,
-                    &job.storage_runtime,
-                    &job.any_lengths,
-                    job.pending_publication,
-                    protected_keys,
-                )
-            });
-            let specific_results = (!job.specific_ops.is_empty()).then(|| {
-                control_client.batch_reserve_specific_for_create(
-                    &job.lease,
-                    &job.storage_runtime,
-                    &job.specific_ops,
-                    job.pending_publication,
-                    protected_keys,
-                )
-            });
-            RemoteReservationJobResult {
-                storage_runtime: job.storage_runtime,
-                any_indices: job.any_indices,
-                any_results,
-                specific_indices: job.specific_indices,
-                specific_results,
-            }
-        });
-
+        let remote_results = self.remote.reserve_batch(remote_groups, protected_keys);
         for job in remote_results {
             if let Some(any_results) = job.any_results {
                 match any_results {
@@ -579,19 +479,7 @@ impl StoreClient {
         }
 
         for (storage_runtime, (lease, indices)) in remote_groups {
-            let ops = indices
-                .iter()
-                .map(|index| ReleaseOp {
-                    segment_name: requests[*index].segment_name.clone(),
-                    offset_bytes: requests[*index].offset_bytes,
-                    length_bytes: requests[*index].length_bytes,
-                    allocation_id: requests[*index].allocation_id,
-                })
-                .collect::<Vec<_>>();
-            match self
-                .control_client
-                .batch_release(&lease, &storage_runtime, &ops)
-            {
+            match self.remote.release_batch(&lease, &storage_runtime, requests, &indices) {
                 Ok(results) => {
                     for (index, result) in indices.iter().copied().zip(results) {
                         if let Err(error) = result {
@@ -769,19 +657,7 @@ impl StoreClient {
         }
 
         for (storage_runtime, (lease, indices)) in remote_groups {
-            let ops = indices
-                .iter()
-                .map(|index| ReleaseOp {
-                    segment_name: requests[*index].segment_name.clone(),
-                    offset_bytes: requests[*index].offset_bytes,
-                    length_bytes: requests[*index].length_bytes,
-                    allocation_id: requests[*index].allocation_id,
-                })
-                .collect::<Vec<_>>();
-            match self
-                .control_client
-                .batch_release(&lease, &storage_runtime, &ops)
-            {
+            match self.remote.release_batch(&lease, &storage_runtime, requests, &indices) {
                 Ok(results) => {
                     for (index, result) in indices.iter().copied().zip(results) {
                         if let Err(error) = result {
@@ -1108,7 +984,7 @@ impl StoreClient {
                 .current_target_owner(&target.cold_tier_id, Some(&target.owner))?;
             groups.entry(owner).or_default().push(target);
         }
-        let namespace = self.metadata.route_namespace();
+        let namespace = self.route_namespace.clone();
         for (owner, targets) in groups {
             let results = if owner == self.lease.runtime {
                 targets
@@ -1120,10 +996,9 @@ impl StoreClient {
                     .collect::<Vec<_>>()
             } else {
                 let lease = self.lookup_runtime_lease(&owner)?;
-                self.control_client.batch_reclaim_cold_backings(
+                self.remote.reclaim_cold_backings(
                     &lease,
                     &namespace,
-                    &owner.stable_id.0,
                     route_key,
                     &targets,
                 )?
@@ -1402,7 +1277,7 @@ impl StoreClient {
         announcement.transport_endpoint = transport_endpoint;
         announcement.transport_segment_descriptor = transport_segment_descriptor;
         self.allocator.lock().upsert(&announcement);
-        self.metadata.publish_segment(&announcement)
+        self.nodes.publish_segment(&announcement)
     }
 
     fn local_transport_endpoint(&self, segment_name: &SegmentName) -> Option<String> {
@@ -1445,10 +1320,7 @@ impl StoreClient {
                 self.lease_ttl_ms
                     .max(DEFAULT_SEGMENT_PUBLISH_LEASE_TTL_MS),
             ));
-        cold_tier::nof::upsert_client_lease_preserving_nof_labels(
-            self.metadata.as_ref(),
-            &mut lease,
-        )
+        self.nodes.publish_lease(&mut lease)
     }
 
     fn publish_local_segments(&self, segments: &[StorageExtentInfo], used_bytes: u64) -> Result<()> {

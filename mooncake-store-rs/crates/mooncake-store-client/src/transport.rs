@@ -2790,26 +2790,6 @@ mod tests {
             Err(StoreError::Unsupported("unused in test".to_string()))
         }
 
-        fn get_object_route(
-            &self,
-            _key: &mooncake_store_core::ObjectKey,
-        ) -> Result<Option<mooncake_store_core::ObjectRoute>> {
-            Err(StoreError::Unsupported("unused in test".to_string()))
-        }
-
-        fn list_object_routes(&self) -> Result<Vec<mooncake_store_core::ObjectRoute>> {
-            Err(StoreError::Unsupported("unused in test".to_string()))
-        }
-
-        fn compare_and_swap_object_route(
-            &self,
-            _key: &mooncake_store_core::ObjectKey,
-            _expected: Option<mooncake_store_core::RouteVersion>,
-            _next: Option<&mooncake_store_core::ObjectRoute>,
-        ) -> Result<mooncake_store_core::CasResult> {
-            Err(StoreError::Unsupported("unused in test".to_string()))
-        }
-
         fn get_route_policy(
             &self,
             _domain: &mooncake_store_core::RoutePolicyDomain,

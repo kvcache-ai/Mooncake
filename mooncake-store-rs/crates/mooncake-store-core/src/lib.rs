@@ -6,7 +6,9 @@ pub mod identity;
 pub mod identity_codec;
 pub mod lifecycle;
 mod nof;
+mod readable;
 pub mod route;
+mod route_store;
 pub mod traits;
 
 pub use nof::{NofBackingReplica, NofBackingRoute, NofBackingRouteFilter};
@@ -33,10 +35,11 @@ pub use identity_codec::{
     scoped_logical_object_id, scoped_object_key,
 };
 pub use lifecycle::{ClientLifecycleState, HandoffKind, HandoffPlan};
+pub use readable::ReadableOwners;
 pub use route::{
-    AllocationRouteIdentity, AllocationRouteReference, AllocationRouteReferenceState, CasResult,
-    ClientLease, ObjectKey, ObjectRoute, ObjectStoragePolicy, ReplicaRoute, ReplicaTier,
-    RouteCasRequest, RouteControlMode, RoutePolicy, RoutePolicyDomain, RouteState, RouteVersion,
+    AllocationRouteIdentity, AllocationRouteReference, AllocationRouteReferenceState, ClientLease,
+    ObjectKey, ObjectRoute, ObjectStoragePolicy, ReplicaRoute, ReplicaTier, RouteControlMode,
+    RoutePolicy, RoutePolicyDomain, RouteState, RouteUpdate, RouteUpdateResult, RouteVersion,
     SegmentAnnouncement, SegmentLifecycleState, SegmentName, SegmentReservation,
     SegmentTargetChunk, TenantBandwidthShapingPolicy, TenantExecutionFairnessPolicy,
     TenantObjectAccounting, TenantObjectAccountingState, TenantPlacementPolicy, TenantPolicy,
@@ -45,6 +48,5 @@ pub use route::{
     TenantQuotaReservationOutcome, TenantQuotaReservationRequest, TenantQuotaReservationState,
     TenantQuotaState, TenantRoutePolicy,
 };
-pub use traits::{
-    MetadataBackend, PlacementStrategy, RouteDirectory, RouteOwnerScanStatus, RouteReplicaReference,
-};
+pub use route_store::{RouteStore, RouteWriteResult};
+pub use traits::{MetadataBackend, PlacementStrategy};

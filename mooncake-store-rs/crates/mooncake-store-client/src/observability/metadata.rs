@@ -2,18 +2,34 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use mooncake_store_core::{
-    CasResult, ClientLease, ClientLifecycleState, ClientRuntimeId, ClientStableId,
-    ColdBackingRouteFilter, ColdTierDeviceFilter, ColdTierDeviceRecord, ColdTierDeviceUpdate,
-    ColdTierPutDeviceResult, ColdTierUsageDelta, HandoffPlan, LogicalObjectId, MetadataBackend,
-    NamespaceScope, ObjectKey, ObjectRoute, Result, ReuseIdentity, RoutePolicy, RoutePolicyDomain,
-    RouteVersion, SegmentAnnouncement, SegmentLifecycleState, SegmentName, StoreError,
-    TenantObjectAccounting, TenantPolicy, TenantPolicyScope, TenantQuotaAbortOutcome,
-    TenantQuotaFinalizeOutcome, TenantQuotaFinalizeRequest, TenantQuotaReservation,
-    TenantQuotaReservationOutcome, TenantQuotaReservationRequest, TenantQuotaState,
+    ClientLease, ClientLifecycleState, ClientRuntimeId, ClientStableId, ColdBackingRouteFilter,
+    ColdTierDeviceFilter, ColdTierDeviceRecord, ColdTierDeviceUpdate, ColdTierPutDeviceResult,
+    ColdTierUsageDelta, HandoffPlan, LogicalObjectId, MetadataBackend, NamespaceScope, ObjectKey,
+    ObjectRoute, Result, ReuseIdentity, RoutePolicy, RoutePolicyDomain, RouteVersion,
+    SegmentAnnouncement, SegmentLifecycleState, SegmentName, StoreError, TenantObjectAccounting,
+    TenantPolicy, TenantPolicyScope, TenantQuotaAbortOutcome, TenantQuotaFinalizeOutcome,
+    TenantQuotaFinalizeRequest, TenantQuotaReservation, TenantQuotaReservationOutcome,
+    TenantQuotaReservationRequest, TenantQuotaState,
 };
+use mooncake_store_core::{RouteStore, RouteWriteResult};
 
 use super::registry;
 use super::ProfilingSpan;
+
+pub(crate) fn observe_route_store(routes: Arc<dyn RouteStore>) -> Arc<dyn RouteStore> {
+    observe_route_store_with_registry(routes, registry::global_metrics_registry().clone())
+}
+
+pub(super) fn observe_route_store_with_registry(
+    routes: Arc<dyn RouteStore>,
+    registry: registry::SharedMetricsRegistry,
+) -> Arc<dyn RouteStore> {
+    Arc::new(ObservedBackend {
+        backend: routes.route_store_kind(),
+        inner: routes,
+        registry,
+    })
+}
 
 pub(crate) fn observe_metadata_backend(
     metadata: Arc<dyn MetadataBackend>,
@@ -28,20 +44,27 @@ pub(crate) fn observe_metadata_backend_with_registry(
     if metadata.metrics_observed() {
         return metadata;
     }
-    Arc::new(ObservedMetadataBackend {
-        backend: metadata.backend_kind(),
-        inner: metadata,
-        registry,
-    })
+    ObservedBackend::new(metadata, registry)
 }
 
-struct ObservedMetadataBackend {
+struct ObservedBackend<B: ?Sized> {
     backend: &'static str,
-    inner: Arc<dyn MetadataBackend>,
+    inner: Arc<B>,
     registry: registry::SharedMetricsRegistry,
 }
 
-impl ObservedMetadataBackend {
+impl<B: ?Sized> ObservedBackend<B> {
+    fn new(inner: Arc<B>, registry: registry::SharedMetricsRegistry) -> Arc<Self>
+    where
+        B: MetadataBackend,
+    {
+        Arc::new(Self {
+            backend: inner.backend_kind(),
+            inner,
+            registry,
+        })
+    }
+
     fn observe<T>(&self, operation: &'static str, call: impl FnOnce() -> Result<T>) -> Result<T> {
         let profiling_span = ProfilingSpan::start_metadata(self.backend, operation);
         let _inflight =
@@ -108,98 +131,34 @@ pub(super) fn metadata_result_label<T>(result: &Result<T>) -> &'static str {
     }
 }
 
-impl MetadataBackend for ObservedMetadataBackend {
-    fn route_namespace(&self) -> String {
-        self.inner.route_namespace()
+impl RouteStore for ObservedBackend<dyn RouteStore> {
+    fn compare_exchange(
+        &self,
+        key: &ObjectKey,
+        expected: Option<RouteVersion>,
+        next: Option<&ObjectRoute>,
+    ) -> Result<RouteWriteResult> {
+        self.observe("compare_and_swap_object_route", || {
+            let write = self.inner.compare_exchange(key, expected, next)?;
+            registry::record_route_cas(if write.applied { "ok" } else { "conflict" });
+            Ok(write)
+        })
     }
 
-    fn bound_tenant(&self) -> Option<&str> {
-        self.inner.bound_tenant()
+    fn bound_route_tenant(&self) -> Option<&str> {
+        self.inner.bound_route_tenant()
     }
 
-    fn backend_kind(&self) -> &'static str {
+    fn route_store_kind(&self) -> &'static str {
         self.backend
     }
 
-    fn metrics_observed(&self) -> bool {
-        true
-    }
-
-    fn for_tenant(&self, tenant: &str) -> Option<Arc<dyn MetadataBackend>> {
-        self.inner
-            .for_tenant(tenant)
-            .map(|metadata| observe_metadata_backend_with_registry(metadata, self.registry.clone()))
-    }
-
-    fn upsert_client_lease(&self, lease: &ClientLease) -> Result<()> {
-        self.observe("upsert_client_lease", || {
-            self.inner.upsert_client_lease(lease)
-        })
-    }
-
-    fn allocate_client_lease(&self, template: &ClientLease) -> Result<ClientRuntimeId> {
-        self.observe("allocate_client_lease", || {
-            self.inner.allocate_client_lease(template)
-        })
-    }
-
-    fn update_client_state(
+    fn list_object_routes_by_nof_backing(
         &self,
-        runtime: &ClientRuntimeId,
-        next: ClientLifecycleState,
-    ) -> Result<()> {
-        self.observe("update_client_state", || {
-            self.inner.update_client_state(runtime, next)
-        })
-    }
-
-    fn get_client_lease(&self, runtime: &ClientRuntimeId) -> Result<Option<ClientLease>> {
-        self.observe("get_client_lease", || self.inner.get_client_lease(runtime))
-    }
-
-    fn get_live_runtime_by_stable_id(
-        &self,
-        stable_id: &ClientStableId,
-    ) -> Result<Option<ClientLease>> {
-        self.observe("get_live_runtime_by_stable_id", || {
-            self.inner.get_live_runtime_by_stable_id(stable_id)
-        })
-    }
-
-    fn list_live_clients(&self) -> Result<Vec<ClientLease>> {
-        self.observe("list_live_clients", || self.inner.list_live_clients())
-    }
-
-    fn publish_segment(&self, segment: &SegmentAnnouncement) -> Result<()> {
-        self.observe("publish_segment", || self.inner.publish_segment(segment))
-    }
-
-    fn unpublish_segment(&self, owner: &ClientRuntimeId, segment: &SegmentName) -> Result<()> {
-        self.observe("unpublish_segment", || {
-            self.inner.unpublish_segment(owner, segment)
-        })
-    }
-
-    fn get_segment(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-    ) -> Result<Option<SegmentAnnouncement>> {
-        self.observe("get_segment", || self.inner.get_segment(owner, segment))
-    }
-
-    fn list_segments(&self, owner: Option<&ClientRuntimeId>) -> Result<Vec<SegmentAnnouncement>> {
-        self.observe("list_segments", || self.inner.list_segments(owner))
-    }
-
-    fn update_segment_state(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-        next: SegmentLifecycleState,
-    ) -> Result<()> {
-        self.observe("update_segment_state", || {
-            self.inner.update_segment_state(owner, segment, next)
+        filter: &mooncake_store_core::NofBackingRouteFilter,
+    ) -> Result<Vec<ObjectRoute>> {
+        self.observe("list_object_routes_by_nof_backing", || {
+            self.inner.list_object_routes_by_nof_backing(filter)
         })
     }
 
@@ -242,15 +201,111 @@ impl MetadataBackend for ObservedMetadataBackend {
         })
     }
 
-    fn compare_and_swap_object_route(
+    fn for_route_tenant(&self, tenant: &str) -> Option<Arc<dyn RouteStore>> {
+        self.inner
+            .for_route_tenant(tenant)
+            .map(|metadata| observe_route_store_with_registry(metadata, self.registry.clone()))
+    }
+}
+
+impl<B: MetadataBackend + ?Sized> MetadataBackend for ObservedBackend<B> {
+    fn route_namespace(&self) -> String {
+        self.inner.route_namespace()
+    }
+
+    fn bound_tenant(&self) -> Option<&str> {
+        self.inner.bound_tenant()
+    }
+
+    fn backend_kind(&self) -> &'static str {
+        self.backend
+    }
+
+    fn metrics_observed(&self) -> bool {
+        true
+    }
+
+    fn for_tenant(&self, tenant: &str) -> Option<Arc<dyn MetadataBackend>> {
+        self.inner
+            .for_tenant(tenant)
+            .map(|view| observe_metadata_backend_with_registry(view, self.registry.clone()))
+    }
+
+    fn upsert_client_lease(&self, lease: &ClientLease) -> Result<()> {
+        self.observe("upsert_client_lease", || {
+            self.inner.upsert_client_lease(lease)
+        })
+    }
+
+    fn allocate_client_lease(&self, template: &ClientLease) -> Result<ClientRuntimeId> {
+        self.observe("allocate_client_lease", || {
+            self.inner.allocate_client_lease(template)
+        })
+    }
+
+    fn update_client_state(
         &self,
-        key: &ObjectKey,
-        expected: Option<RouteVersion>,
-        next: Option<&ObjectRoute>,
-    ) -> Result<CasResult> {
-        self.observe("compare_and_swap_object_route", || {
-            self.inner
-                .compare_and_swap_object_route(key, expected, next)
+        runtime: &ClientRuntimeId,
+        next: ClientLifecycleState,
+    ) -> Result<()> {
+        self.observe("update_client_state", || {
+            self.inner.update_client_state(runtime, next)
+        })
+    }
+
+    fn get_client_lease(&self, runtime: &ClientRuntimeId) -> Result<Option<ClientLease>> {
+        self.observe("get_client_lease", || self.inner.get_client_lease(runtime))
+    }
+
+    fn get_live_runtime_by_stable_id(
+        &self,
+        stable_id: &ClientStableId,
+    ) -> Result<Option<ClientLease>> {
+        self.observe("get_live_runtime_by_stable_id", || {
+            self.inner.get_live_runtime_by_stable_id(stable_id)
+        })
+    }
+
+    fn list_live_clients(&self) -> Result<Vec<ClientLease>> {
+        self.observe("list_live_clients", || self.inner.list_live_clients())
+    }
+
+    fn list_live_clients_bounded(&self, limit: usize) -> Result<Vec<ClientLease>> {
+        self.observe("list_live_clients", || {
+            self.inner.list_live_clients_bounded(limit)
+        })
+    }
+
+    fn publish_segment(&self, segment: &SegmentAnnouncement) -> Result<()> {
+        self.observe("publish_segment", || self.inner.publish_segment(segment))
+    }
+
+    fn unpublish_segment(&self, owner: &ClientRuntimeId, segment: &SegmentName) -> Result<()> {
+        self.observe("unpublish_segment", || {
+            self.inner.unpublish_segment(owner, segment)
+        })
+    }
+
+    fn get_segment(
+        &self,
+        owner: &ClientRuntimeId,
+        segment: &SegmentName,
+    ) -> Result<Option<SegmentAnnouncement>> {
+        self.observe("get_segment", || self.inner.get_segment(owner, segment))
+    }
+
+    fn list_segments(&self, owner: Option<&ClientRuntimeId>) -> Result<Vec<SegmentAnnouncement>> {
+        self.observe("list_segments", || self.inner.list_segments(owner))
+    }
+
+    fn update_segment_state(
+        &self,
+        owner: &ClientRuntimeId,
+        segment: &SegmentName,
+        next: SegmentLifecycleState,
+    ) -> Result<()> {
+        self.observe("update_segment_state", || {
+            self.inner.update_segment_state(owner, segment, next)
         })
     }
 

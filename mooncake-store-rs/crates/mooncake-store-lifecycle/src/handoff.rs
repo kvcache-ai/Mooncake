@@ -1,11 +1,33 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use mooncake_store_core::{
-    ClientLease, ClientLifecycleState, ClientRuntimeId, HandoffKind, HandoffPlan, MetadataBackend,
-    Result,
-};
+use mooncake_store_core::{ClientLease, ClientLifecycleState, ClientRuntimeId, Result};
 
 use crate::NodeLifecycle;
+
+/// Enter Draining before scheduling evacuation. A retry resumes the existing drain.
+pub fn prepare_evacuation(
+    current: ClientLifecycleState,
+    enter_draining: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if current != ClientLifecycleState::Draining {
+        enter_draining()?;
+    }
+    Ok(())
+}
+
+/// A handoff may only migrate to an active successor. Refresh a stale snapshot once.
+pub fn require_active_successor(
+    successor: &ClientRuntimeId,
+    mut active: impl FnMut(bool) -> Result<bool>,
+) -> Result<()> {
+    if active(false)? || active(true)? {
+        return Ok(());
+    }
+    Err(mooncake_store_core::StoreError::InvalidState(format!(
+        "hot-upgrade successor {} is not active",
+        successor
+    )))
+}
 
 /// Chooses the newest active or standby incarnation from the compatible live set.
 pub fn hot_upgrade_successor(
@@ -23,27 +45,6 @@ pub fn hot_upgrade_successor(
             )
         })
         .max_by_key(|lease| lease.runtime.epoch)
-}
-
-pub fn targeted_handoff(
-    metadata: &dyn MetadataBackend,
-    runtime: &ClientRuntimeId,
-    current: ClientLifecycleState,
-    now_ms: impl FnOnce() -> u64,
-) -> Result<Option<HandoffPlan>> {
-    if current != ClientLifecycleState::Standby {
-        return Ok(None);
-    }
-    Ok(metadata.get_handoff(&runtime.stable_id)?.filter(|handoff| {
-        handoff.to == *runtime
-            && matches!(
-                handoff.kind,
-                HandoffKind::HotUpgrade | HandoffKind::HotStandbyPromotion
-            )
-            && handoff
-                .deadline_ms
-                .is_none_or(|deadline_ms| now_ms() <= deadline_ms)
-    }))
 }
 
 /// Protects the predecessor lease while its draining segments are evacuated.

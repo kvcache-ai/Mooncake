@@ -1,4 +1,5 @@
 mod cold_tier;
+mod route_store;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -7,14 +8,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use mooncake_store_core::error::QuotaKind;
 use mooncake_store_core::{
-    CasResult, ClientEpoch, ClientLease, ClientLifecycleState, ClientRuntimeId, ClientStableId,
+    ClientEpoch, ClientLease, ClientLifecycleState, ClientRuntimeId, ClientStableId,
     ColdTierDeviceFilter, ColdTierDeviceRecord, ColdTierDeviceUpdate, ColdTierPutDeviceResult,
-    ColdTierUsageDelta, HandoffPlan, MetadataBackend, ObjectKey, ObjectRoute, Result, RoutePolicy,
-    RoutePolicyDomain, RouteVersion, SegmentAnnouncement, SegmentLifecycleState, SegmentName,
-    StoreError, TenantObjectAccounting, TenantObjectAccountingState, TenantPolicy,
-    TenantPolicyScope, TenantQuotaAbortOutcome, TenantQuotaFinalizeOutcome,
-    TenantQuotaFinalizeRequest, TenantQuotaReservation, TenantQuotaReservationOutcome,
-    TenantQuotaReservationRequest, TenantQuotaReservationState, TenantQuotaState,
+    ColdTierUsageDelta, HandoffPlan, MetadataBackend, ObjectKey, Result, RoutePolicy,
+    RoutePolicyDomain, SegmentAnnouncement, SegmentLifecycleState, SegmentName, StoreError,
+    TenantObjectAccounting, TenantObjectAccountingState, TenantPolicy, TenantPolicyScope,
+    TenantQuotaAbortOutcome, TenantQuotaFinalizeOutcome, TenantQuotaFinalizeRequest,
+    TenantQuotaReservation, TenantQuotaReservationOutcome, TenantQuotaReservationRequest,
+    TenantQuotaReservationState, TenantQuotaState,
 };
 use parking_lot::RwLock;
 
@@ -30,7 +31,6 @@ struct InMemoryState {
     client_epoch_hwm: BTreeMap<String, u64>,
     stable_runtimes: BTreeMap<ClientStableId, String>,
     handoffs: BTreeMap<String, HandoffPlan>,
-    objects: BTreeMap<String, ObjectRoute>,
     cold_tier_devices: BTreeMap<String, ColdTierDeviceRecord>,
     route_policies: BTreeMap<RoutePolicyDomain, RoutePolicy>,
     tenant_index: BTreeSet<String>,
@@ -43,6 +43,7 @@ struct InMemoryState {
 
 pub struct InMemoryMetadataBackend {
     state: Arc<RwLock<InMemoryState>>,
+    routes: Arc<route_store::InMemoryRoutes>,
     namespace_id: u64,
     tenant_prefix: Option<String>,
     default_tenant_legacy_mode: bool,
@@ -58,6 +59,7 @@ impl InMemoryMetadataBackend {
     pub fn new() -> Self {
         Self {
             state: Arc::new(RwLock::new(InMemoryState::default())),
+            routes: Arc::default(),
             namespace_id: NEXT_NAMESPACE_ID.fetch_add(1, Ordering::Relaxed),
             tenant_prefix: None,
             default_tenant_legacy_mode: true,
@@ -67,6 +69,7 @@ impl InMemoryMetadataBackend {
     pub fn new_hard_isolated() -> Self {
         Self {
             state: Arc::new(RwLock::new(InMemoryState::default())),
+            routes: Arc::default(),
             namespace_id: NEXT_NAMESPACE_ID.fetch_add(1, Ordering::Relaxed),
             tenant_prefix: None,
             default_tenant_legacy_mode: false,
@@ -258,6 +261,24 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+impl InMemoryMetadataBackend {
+    fn tenant_view(&self, tenant: &str) -> Option<Arc<Self>> {
+        if self
+            .bound_tenant()
+            .is_some_and(|bound_tenant| bound_tenant != tenant)
+        {
+            return None;
+        }
+        Some(Arc::new(Self {
+            state: self.state.clone(),
+            routes: self.routes.clone(),
+            namespace_id: self.namespace_id,
+            tenant_prefix: Some(tenant.to_string()),
+            default_tenant_legacy_mode: self.default_tenant_legacy_mode,
+        }))
+    }
+}
+
 impl MetadataBackend for InMemoryMetadataBackend {
     fn route_namespace(&self) -> String {
         match self.effective_tenant_prefix() {
@@ -271,18 +292,8 @@ impl MetadataBackend for InMemoryMetadataBackend {
     }
 
     fn for_tenant(&self, tenant: &str) -> Option<Arc<dyn MetadataBackend>> {
-        if self
-            .bound_tenant()
-            .is_some_and(|bound_tenant| bound_tenant != tenant)
-        {
-            return None;
-        }
-        Some(Arc::new(Self {
-            state: self.state.clone(),
-            namespace_id: self.namespace_id,
-            tenant_prefix: Some(tenant.to_string()),
-            default_tenant_legacy_mode: self.default_tenant_legacy_mode,
-        }))
+        self.tenant_view(tenant)
+            .map(|view| view as Arc<dyn MetadataBackend>)
     }
 
     fn backend_kind(&self) -> &'static str {
@@ -434,6 +445,32 @@ impl MetadataBackend for InMemoryMetadataBackend {
             .collect())
     }
 
+    fn list_live_clients_bounded(&self, limit: usize) -> Result<Vec<ClientLease>> {
+        let state = self.state.read();
+        let prefix = self
+            .tenant_storage_prefix()
+            .map(|prefix| format!("{prefix}/"))
+            .unwrap_or_default();
+        let now = now_ms();
+        let mut leases = Vec::new();
+        for (index, (_, lease)) in state
+            .clients
+            .range(prefix.clone()..)
+            .take_while(|(key, _)| key.starts_with(&prefix))
+            .enumerate()
+        {
+            if index == limit {
+                return Err(StoreError::InvalidState(format!(
+                    "client lease index exceeds limit {limit}"
+                )));
+            }
+            if lease.expires_at_ms >= now {
+                leases.push(self.unscope_lease(lease.clone()));
+            }
+        }
+        Ok(leases)
+    }
+
     fn publish_segment(&self, segment: &SegmentAnnouncement) -> Result<()> {
         let key = self.segment_key(&segment.owner, &segment.segment_name);
         let mut segment = segment.clone();
@@ -516,71 +553,6 @@ impl MetadataBackend for InMemoryMetadataBackend {
             .ok_or_else(|| StoreError::NotFound(key.clone()))?;
         segment_state.announcement.state = next;
         Ok(())
-    }
-
-    fn get_object_route(&self, key: &ObjectKey) -> Result<Option<ObjectRoute>> {
-        Ok(self
-            .state
-            .read()
-            .objects
-            .get(&self.scoped_key(&key.0))
-            .cloned())
-    }
-
-    fn list_object_routes(&self) -> Result<Vec<ObjectRoute>> {
-        Ok(self
-            .state
-            .read()
-            .objects
-            .iter()
-            .filter(|(key, _)| {
-                self.tenant_storage_prefix()
-                    .as_deref()
-                    .is_none_or(|prefix| key.starts_with(&format!("{prefix}/")))
-            })
-            .map(|(_, route)| route.clone())
-            .collect())
-    }
-
-    fn compare_and_swap_object_route(
-        &self,
-        key: &ObjectKey,
-        expected: Option<RouteVersion>,
-        next: Option<&ObjectRoute>,
-    ) -> Result<CasResult> {
-        let mut state = self.state.write();
-        let storage_key = self.scoped_key(&key.0);
-        let current = state.objects.get(&storage_key).cloned();
-        let matches = match (expected, current.as_ref()) {
-            (None, None) => true,
-            (Some(version), Some(route)) => route.version == version,
-            _ => false,
-        };
-
-        if !matches {
-            return Ok(CasResult {
-                applied: false,
-                current,
-                delete_version: None,
-                version_floor: None,
-            });
-        }
-
-        match next {
-            Some(route) => {
-                state.objects.insert(storage_key.clone(), route.clone());
-            }
-            None => {
-                state.objects.remove(&storage_key);
-            }
-        }
-
-        Ok(CasResult {
-            applied: true,
-            current: next.cloned(),
-            delete_version: None,
-            version_floor: None,
-        })
     }
 
     fn put_cold_tier_device_if_absent(
@@ -1313,6 +1285,7 @@ impl MetadataBackend for InMemoryMetadataBackend {
 #[cfg(test)]
 mod tests {
     use mooncake_store_core::error::QuotaKind;
+    use mooncake_store_core::RouteStore;
     use mooncake_store_core::{
         ClientEpoch, ClientLease, ClientLifecycleState, ClientRuntimeId, ClientStableId,
         CompatibilityDescriptor, HandoffKind, MetadataBackend, ObjectKey, RouteControlMode,
@@ -1383,7 +1356,13 @@ mod tests {
     fn tenant_views_isolate_runtime_segments_objects_and_handoffs() {
         let metadata = InMemoryMetadataBackend::new_hard_isolated();
         let tenant_a = metadata.for_tenant("tenant-a").expect("tenant view");
+        let routes_a = metadata
+            .for_route_tenant("tenant-a")
+            .expect("tenant routes");
         let tenant_b = metadata.for_tenant("tenant-b").expect("tenant view");
+        let routes_b = metadata
+            .for_route_tenant("tenant-b")
+            .expect("tenant routes");
         assert_ne!(tenant_a.route_namespace(), tenant_b.route_namespace());
 
         let lease = active_lease("writer", 1);
@@ -1413,15 +1392,15 @@ mod tests {
         let key = ObjectKey::new("object-a");
         let route = sample_route("object-a", "writer", "seg-a");
         assert!(
-            tenant_a
-                .compare_and_swap_object_route(&key, None, Some(&route))
+            routes_a
+                .compare_exchange(&key, None, Some(&route))
                 .unwrap()
                 .applied
         );
-        assert!(tenant_a.get_object_route(&key).unwrap().is_some());
-        assert!(tenant_b.get_object_route(&key).unwrap().is_none());
-        assert_eq!(tenant_a.list_object_routes().unwrap().len(), 1);
-        assert!(tenant_b.list_object_routes().unwrap().is_empty());
+        assert!(routes_a.get_object_route(&key).unwrap().is_some());
+        assert!(routes_b.get_object_route(&key).unwrap().is_none());
+        assert_eq!(routes_a.list_object_routes().unwrap().len(), 1);
+        assert!(routes_b.list_object_routes().unwrap().is_empty());
 
         let handoff = mooncake_store_core::HandoffPlan {
             stable_id: ClientStableId::new("writer"),
@@ -1442,6 +1421,29 @@ mod tests {
             .get_handoff(&ClientStableId::new("writer"))
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn bounded_live_clients_preserves_tenant_scope_and_rejects_overflow() {
+        let metadata = InMemoryMetadataBackend::new_hard_isolated();
+        let tenant = metadata.for_tenant("tenant-a").expect("tenant view");
+        for id in ["writer-a", "writer-b", "writer-c"] {
+            tenant
+                .upsert_client_lease(&active_lease(id, 1))
+                .expect("lease should publish");
+        }
+
+        assert_eq!(tenant.list_live_clients_bounded(3).unwrap().len(), 3);
+        assert!(matches!(
+            tenant.list_live_clients_bounded(2),
+            Err(StoreError::InvalidState(_))
+        ));
+        assert!(metadata
+            .for_tenant("tenant-b")
+            .unwrap()
+            .list_live_clients_bounded(1)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -1497,7 +1499,9 @@ mod tests {
     fn tenant_views_do_not_overlap_when_tenant_names_share_prefixes() {
         let metadata = InMemoryMetadataBackend::new_hard_isolated();
         let tenant_a = metadata.for_tenant("a").expect("tenant view");
+        let routes_a = metadata.for_route_tenant("a").expect("tenant routes");
         let tenant_ab = metadata.for_tenant("a/b").expect("tenant view");
+        let routes_ab = metadata.for_route_tenant("a/b").expect("tenant routes");
         let lease = active_lease("writer", 1);
 
         tenant_ab
@@ -1508,25 +1512,21 @@ mod tests {
             .expect("tenant a/b segment should write");
         let key = ObjectKey::new("object");
         assert!(
-            tenant_ab
-                .compare_and_swap_object_route(
-                    &key,
-                    None,
-                    Some(&sample_route("object", "writer", "seg"))
-                )
+            routes_ab
+                .compare_exchange(&key, None, Some(&sample_route("object", "writer", "seg")))
                 .unwrap()
                 .applied
         );
 
         assert!(tenant_a.list_live_clients().unwrap().is_empty());
         assert!(tenant_a.list_segments(None).unwrap().is_empty());
-        assert!(tenant_a.list_object_routes().unwrap().is_empty());
+        assert!(routes_a.list_object_routes().unwrap().is_empty());
         assert!(tenant_a.get_client_lease(&lease.runtime).unwrap().is_none());
         assert!(tenant_a
             .get_segment(&lease.runtime, &SegmentName::new("seg"))
             .unwrap()
             .is_none());
-        assert!(tenant_a.get_object_route(&key).unwrap().is_none());
+        assert!(routes_a.get_object_route(&key).unwrap().is_none());
     }
 
     #[test]
@@ -2384,9 +2384,7 @@ mod tests {
             handles.push(thread::spawn(move || {
                 let owner_id = format!("racer-{i}");
                 let route = sample_route("cas-race-key", &owner_id, "seg");
-                let result = meta
-                    .compare_and_swap_object_route(&k, None, Some(&route))
-                    .unwrap();
+                let result = meta.compare_exchange(&k, None, Some(&route)).unwrap();
                 if result.applied {
                     w.fetch_add(1, Ordering::Relaxed);
                 }
@@ -2514,14 +2512,12 @@ mod tests {
         let metadata = InMemoryMetadataBackend::new();
         let key = ObjectKey::new("stale-cas");
         let route = sample_route("stale-cas", "owner", "seg");
-        metadata
-            .compare_and_swap_object_route(&key, None, Some(&route))
-            .unwrap();
+        metadata.compare_exchange(&key, None, Some(&route)).unwrap();
 
         let mut updated = route.clone();
         updated.version = RouteVersion(2);
         let result = metadata
-            .compare_and_swap_object_route(&key, Some(RouteVersion(999)), Some(&updated))
+            .compare_exchange(&key, Some(RouteVersion(999)), Some(&updated))
             .unwrap();
         assert!(!result.applied);
         // Current stored version must still be 1
@@ -2533,9 +2529,7 @@ mod tests {
     fn cas_delete_on_nonexistent_with_expected_none_succeeds() {
         let metadata = InMemoryMetadataBackend::new();
         let key = ObjectKey::new("ghost");
-        let result = metadata
-            .compare_and_swap_object_route(&key, None, None)
-            .unwrap();
+        let result = metadata.compare_exchange(&key, None, None).unwrap();
         assert!(
             result.applied,
             "expected=None with next=None on absent key is a no-op apply"
@@ -2559,9 +2553,7 @@ mod tests {
         let metadata = InMemoryMetadataBackend::new();
         let key = ObjectKey::new("α-tenant/β-set/layer-42");
         let route = sample_route("α-tenant/β-set/layer-42", "owner-1", "seg-1");
-        let result = metadata
-            .compare_and_swap_object_route(&key, None, Some(&route))
-            .unwrap();
+        let result = metadata.compare_exchange(&key, None, Some(&route)).unwrap();
         assert!(result.applied);
         let found = metadata.get_object_route(&key).unwrap();
         assert!(found.is_some());

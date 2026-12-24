@@ -435,6 +435,21 @@ fn single_physical_nof_client(
 }
 
 #[test]
+fn managed_nof_requires_metadata_route_cas_before_registering_a_lease() {
+    let metadata: Arc<dyn MetadataBackend> = Arc::new(InMemoryMetadataBackend::new());
+    let target = NofTargetConfig::new(
+        "managed-no-cas",
+        NofBackend::new(Arc::new(FakeManagedNof::default())).unwrap(),
+    )
+    .unwrap();
+    let result = StoreClientBuilder::new_embedded(metadata.clone(), "managed-no-cas-client")
+        .nof_target(target)
+        .build(test_future_expiry_ms());
+    assert!(matches!(result, Err(StoreError::Unsupported(message)) if message.contains("route CAS")));
+    assert!(metadata.list_live_clients().unwrap().is_empty());
+}
+
+#[test]
 fn nof_targets_require_shared_embedded_route_metadata() {
     let metadata = Arc::new(InMemoryMetadataBackend::new());
     let target = NofTargetConfig::new(
@@ -1252,7 +1267,6 @@ fn concurrent_managed_nof_recovery_keeps_every_target_for_the_same_object() {
     let barrier = Arc::new(std::sync::Barrier::new(workers));
     let handles = (0..workers)
         .map(|index| {
-            let metadata = metadata.clone();
             let directory = directory.clone();
             let observer = observer.clone();
             let barrier = barrier.clone();
@@ -1281,7 +1295,6 @@ fn concurrent_managed_nof_recovery_keeps_every_target_for_the_same_object() {
                 };
                 barrier.wait();
                 super::cold_tier_storage_backend::try_register_recovered_cold_object(
-                    metadata.as_ref(),
                     directory.as_ref(),
                     &observer,
                     &recovered,

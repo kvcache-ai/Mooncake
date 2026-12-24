@@ -25,14 +25,16 @@ use mooncake_store_client::{
     snapshot_metrics, LocalMemoryConfig, MooncakeCompatibilityFacade, PlacementPlanner,
     RouteControlMode, StoreClient, StoreClientBuilder, StoreTransport,
 };
+use mooncake_store_core::MetadataBackend;
+use mooncake_store_core::RouteWriteResult;
 use mooncake_store_core::{
-    CasResult, ClientEpoch, ClientLease, ClientLifecycleState, ClientRuntimeId, ClientStableId,
-    CompatibilityDescriptor, HandoffKind, HandoffPlan, MetadataBackend, ObjectKey, ObjectRoute,
-    ReplicaRoute, ReplicaTier, RoutePolicy, RoutePolicyDomain, RouteState, RouteVersion,
-    SegmentAnnouncement, SegmentLifecycleState, SegmentName, SegmentReservation, StoreError,
-    TenantObjectAccounting, TenantPolicy, TenantPolicyScope, TenantQuotaAbortOutcome,
-    TenantQuotaFinalizeOutcome, TenantQuotaFinalizeRequest, TenantQuotaReservation,
-    TenantQuotaReservationOutcome, TenantQuotaReservationRequest, TenantQuotaState,
+    ClientEpoch, ClientLease, ClientLifecycleState, ClientRuntimeId, ClientStableId,
+    CompatibilityDescriptor, HandoffKind, HandoffPlan, ObjectKey, ObjectRoute, ReplicaRoute,
+    ReplicaTier, RoutePolicy, RoutePolicyDomain, RouteState, RouteVersion, SegmentAnnouncement,
+    SegmentLifecycleState, SegmentName, SegmentReservation, StoreError, TenantObjectAccounting,
+    TenantPolicy, TenantPolicyScope, TenantQuotaAbortOutcome, TenantQuotaFinalizeOutcome,
+    TenantQuotaFinalizeRequest, TenantQuotaReservation, TenantQuotaReservationOutcome,
+    TenantQuotaReservationRequest, TenantQuotaState,
 };
 use mooncake_store_rs_metadata::InMemoryMetadataBackend;
 use parking_lot::Mutex;

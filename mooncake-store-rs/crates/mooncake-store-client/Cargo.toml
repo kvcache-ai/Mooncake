@@ -12,6 +12,7 @@ kvcs-capi = []
 nof-spdk = []
 
 [dependencies]
+mooncake-store-authority = { path = "../mooncake-store-authority" }
 libc = "0.2"
 io-uring = "0.7"
 mooncake-store-lifecycle      = { path = "../mooncake-store-lifecycle" }

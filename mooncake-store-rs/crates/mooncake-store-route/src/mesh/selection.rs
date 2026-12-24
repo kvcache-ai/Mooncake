@@ -1,7 +1,8 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use mooncake_store_core::{ClientLease, ClientLifecycleState, ObjectKey, Result, RouteCasRequest};
+use mooncake_store_authority::RouteCasRequest;
+use mooncake_store_core::{ClientLease, ClientLifecycleState, ObjectKey, Result};
 
 use crate::shim::RouteMembershipProvider;
 use crate::util::{

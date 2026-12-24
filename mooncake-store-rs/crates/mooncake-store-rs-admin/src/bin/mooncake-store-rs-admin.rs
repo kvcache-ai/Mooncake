@@ -162,7 +162,10 @@ enum MigrateCommand {
 
 #[derive(Subcommand, Debug)]
 enum MigrateTaskCommand {
-    List,
+    List {
+        #[arg(long)]
+        tenant: Option<String>,
+    },
     Get {
         #[arg(long, env = "MC_STORE_ADMIN_TASK_ID")]
         task_id: String,
@@ -522,9 +525,17 @@ fn run_migrate_task_command(
     command: &MigrateTaskCommand,
 ) -> Result<(), Box<dyn Error>> {
     match command {
-        MigrateTaskCommand::List => {
-            let response: RouteMigrationTaskListResponse =
-                admin_http_get_json(args, "/v1/route-migrations")?;
+        MigrateTaskCommand::List { tenant } => {
+            let mut path = "/v1/route-migrations".to_owned();
+            if let Some(tenant) = tenant {
+                path.push('?');
+                path.push_str(
+                    &url::form_urlencoded::Serializer::new(String::new())
+                        .append_pair("tenant", tenant)
+                        .finish(),
+                );
+            }
+            let response: RouteMigrationTaskListResponse = admin_http_get_json(args, &path)?;
             println!("route migration tasks:");
             println!("  admin_url: {}", admin_base_url(args)?);
             println!("  metadata_url: {}", redact_redis_url(&args.metadata_url));
@@ -1361,7 +1372,7 @@ mod tests {
     use std::time::Duration;
 
     use clap::Parser;
-    use mooncake_store_core::{MetadataBackend, TenantQuotaPolicy, TenantRoutePolicy};
+    use mooncake_store_core::{TenantQuotaPolicy, TenantRoutePolicy};
     use mooncake_store_rs_metadata::InMemoryMetadataBackend;
 
     use super::*;
@@ -2217,7 +2228,7 @@ mod tests {
 
     #[test]
     fn admin_service_round_trips_policy_and_route_mirror() {
-        let backend: Arc<dyn MetadataBackend> = Arc::new(InMemoryMetadataBackend::new());
+        let backend = Arc::new(InMemoryMetadataBackend::new());
         let service = AdminService::new(
             backend.clone(),
             "memory://test",
@@ -2259,7 +2270,7 @@ mod tests {
 
     #[test]
     fn cleanup_stale_segments_rejects_non_redis_metadata() {
-        let backend: Arc<dyn MetadataBackend> = Arc::new(InMemoryMetadataBackend::new());
+        let backend = Arc::new(InMemoryMetadataBackend::new());
         let service = AdminService::new(backend, "memory://test", MetadataKeyspace::default());
         let error = service
             .cleanup_stale_segments()

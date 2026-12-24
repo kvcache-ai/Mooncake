@@ -257,88 +257,6 @@ impl StoreClient {
         self.filter_routes_to_readable(self.query_routes_by_object_keys_bounded(keys)?)
     }
 
-    fn route_delete_can_follow_rollout_handoff(
-        &self,
-        previous: &ObjectRoute,
-        current: &ObjectRoute,
-    ) -> bool {
-        if current.state != RouteState::Active
-            || previous.compatibility != current.compatibility
-            || previous.replicas.len() != current.replicas.len()
-        {
-            return false;
-        }
-
-        let mut changed_replica = false;
-        let mut handoffs =
-            std::collections::BTreeMap::<String, Option<mooncake_store_core::HandoffPlan>>::new();
-        for (before, after) in previous.replicas.iter().zip(current.replicas.iter()) {
-            if before.owner.stable_id != after.owner.stable_id
-                || before.length != after.length
-                || before.checksum.is_none()
-                || before.checksum != after.checksum
-                || before.tier != after.tier
-                || before.priority != after.priority
-            {
-                return false;
-            }
-            if before.owner == after.owner {
-                continue;
-            }
-            if after.owner.epoch <= before.owner.epoch {
-                return false;
-            }
-
-            changed_replica = true;
-            let handoff = handoffs
-                .entry(before.owner.stable_id.0.clone())
-                .or_insert_with(|| match self.metadata.get_handoff(&before.owner.stable_id) {
-                    Ok(handoff) => handoff,
-                    Err(error) => {
-                        warn!(
-                            runtime = %self.lease.runtime,
-                            stable_id = %before.owner.stable_id,
-                            error = %error,
-                            "failed to load handoff plan while validating rollout delete follow"
-                        );
-                        None
-                    }
-                });
-            let Some(handoff) = handoff.as_ref() else {
-                return false;
-            };
-            if !matches!(
-                handoff.kind,
-                HandoffKind::HotUpgrade | HandoffKind::HotStandbyPromotion
-            ) || handoff.from != before.owner
-                || handoff.to != after.owner
-            {
-                return false;
-            }
-        }
-
-        changed_replica
-    }
-
-    fn route_delete_can_follow_cold_restore(
-        previous: &ObjectRoute,
-        current: &ObjectRoute,
-    ) -> bool {
-        if previous.state != RouteState::Active
-            || current.state != RouteState::Active
-            || !previous.replicas.is_empty()
-            || current.replicas.is_empty()
-            || current.version <= previous.version
-        {
-            return false;
-        }
-
-        let mut restored = current.clone();
-        restored.version = previous.version;
-        restored.replicas.clear();
-        restored == *previous
-    }
-
     fn delete_nof_content(&self, route: &ObjectRoute) -> Result<()> {
         self
             .storage_owner
@@ -357,24 +275,22 @@ impl StoreClient {
         tenant: &str,
         key: &str,
     ) -> Result<Option<ObjectRoute>> {
-        match current {
-            Some(current)
-                if force
-                    && attempt < DEFAULT_PUT_WRITE_RETRY_LIMIT
-                    && (Self::route_delete_can_follow_cold_restore(previous, &current)
-                        || self.route_delete_can_follow_rollout_handoff(previous, &current)) =>
-            {
-                Ok(Some(current))
-            }
-            Some(current) if current.state == RouteState::Active => Err(StoreError::Conflict(
-                format!("route delete lost race for tenant={tenant} key={key}"),
-            )),
-            _ if force => Ok(None),
-            _ => Err(StoreError::NotFound(format!("tenant={tenant} key={key}"))),
-        }
+        RouteDeleteAction::after_conflict(
+            previous, current, force, attempt < DEFAULT_PUT_WRITE_RETRY_LIMIT, tenant, key,
+            |stable_id| match self.nodes.get_handoff(stable_id) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    warn!(
+                        runtime = %self.lease.runtime,
+                        %stable_id,
+                        %error,
+                        "failed to load handoff plan while validating rollout delete follow"
+                    );
+                    None
+                }
+            },
+        )
     }
-
-
 
     /// Prepare every lifecycle-capable allocation owner before deleting the route.
     /// The same owner-local queue used by post-delete notifications is used as the
@@ -435,7 +351,7 @@ impl StoreClient {
                     owner
                 )));
             }
-            self.control_client.batch_notify_delete_pending(&lease, &entries)?;
+            self.remote.batch_notify_delete_pending(&lease, &entries)?;
         }
         Ok(())
     }
@@ -458,66 +374,40 @@ impl StoreClient {
         let mut attempt = 0usize;
 
         loop {
-            let Some(mut route) = current.take() else {
-                return if force {
-                    Ok(())
-                } else {
-                    Err(StoreError::NotFound(format!("tenant={tenant} key={key}")))
-                };
+            let Some((mut route, action)) = RouteDeleteAction::prepare(
+                current.take(),
+                force,
+                !self.storage_owner.cold_tier_devices.nof_targets.is_empty(),
+                tenant,
+                key,
+            )? else {
+                return Ok(());
             };
-            if route.is_hard_pinned() && !force {
-                return Err(StoreError::Conflict(format!(
-                    "snapshot object requires explicit force removal: tenant={tenant} key={key}"
-                )));
-            }
-            let has_nof = !self.storage_owner.cold_tier_devices.nof_targets.is_empty();
-            let has_cold_backing = route.cold_backing.is_some();
-            if route.state != RouteState::Active
-                && !(has_nof && route.state == RouteState::Deleting)
-                && !(has_cold_backing && route.state == RouteState::Deleting)
-            {
-                return if force {
-                    Ok(())
-                } else {
-                    Err(StoreError::NotFound(format!("tenant={tenant} key={key}")))
-                };
-            }
-
             attempt = attempt.saturating_add(1);
-            if route.state == RouteState::Active {
+            if action.prepare_reclaim() {
                 self.prepare_route_storage_reclaim(&route)?;
             }
-            if !has_nof && has_cold_backing {
-                if route.state == RouteState::Deleting {
-                    // A re-delete of an already-Deleting cold route re-arms the
-                    // owner-local reclaim token (idempotent: the queue dedups by
-                    // cold target and the drain is a version-fenced point lookup).
-                    // This recovers the window where a prior delete was killed
-                    // between the route CAS and the enqueue, which under
-                    // EmbeddedWrh has no index-scan fallback.
-                    self.dispatch_cold_backing_delete(&route);
-                    return Ok(());
-                }
-                let mut deleting = route.clone();
-                deleting.version = route.version.next();
-                deleting.state = RouteState::Deleting;
-                if let Some(backing) = deleting.cold_backing.as_mut() {
-                    backing.state = mooncake_store_core::ColdBackingState::PendingDelete;
-                }
+            if action == RouteDeleteAction::RearmCold {
+                // Recover the window between committing Deleting and queueing reclaim.
+                self.dispatch_cold_backing_delete(&route);
+                return Ok(());
+            }
+            if action == RouteDeleteAction::MarkCold {
+                let deleting = action.deleting_route(&route);
                 let quota_reservation =
-                    self.reserve_tenant_quota_for_delete(object_id, object_key, &route)?;
+                    self.tenant_quota.reserve_delete(object_id, object_key, &route)?;
                 let cas = self.route_ops().compare_and_swap_route(
                     object_key,
                     Some(route.version),
                     Some(&deleting),
                 )?;
                 if cas.applied {
-                    self.finalize_tenant_quota_delete(quota_reservation.as_ref())?;
+                    self.tenant_quota.finalize_delete(quota_reservation.as_ref())?;
                     self.storage_owner.sync_route(&deleting);
                     self.dispatch_cold_backing_delete(&deleting);
                     return Ok(());
                 }
-                let _ = self.abort_tenant_quota_reservation(
+                let _ = self.tenant_quota.abort(
                     quota_reservation.as_ref(),
                     "cold_route_delete_compare_and_swap_conflict",
                 );
@@ -531,10 +421,8 @@ impl StoreClient {
                 )?;
                 continue;
             }
-            if has_nof && route.state == RouteState::Active {
-                let mut deleting = route.clone();
-                deleting.version = route.version.next();
-                deleting.state = RouteState::Deleting;
+            if action == RouteDeleteAction::MarkNof {
+                let deleting = action.deleting_route(&route);
                 let cas = self.route_ops().compare_and_swap_route(
                     object_key,
                     Some(route.version),
@@ -554,27 +442,27 @@ impl StoreClient {
                     continue;
                 }
             }
-            if has_nof {
+            if action.requires_provider_delete() {
                 // Keep a deleting route while the provider delete is in progress so a failed
                 // provider operation remains retryable without persisted provider placement.
                 self.delete_nof_content(&route)?;
             }
             let quota_reservation =
-                self.reserve_tenant_quota_for_delete(object_id, object_key, &route)?;
-            let cas = if has_nof {
+                self.tenant_quota.reserve_delete(object_id, object_key, &route)?;
+            let cas = if action.requires_provider_delete() {
                 self.route_ops()
                     .delete_route(object_key, Some(route.version))?
             } else {
-                self.route_ops().delete_route_with_version_fence(&route)?
+                self.route_ops().remove_route(&route)?
             };
             if cas.applied {
-                let finalize_result = self.finalize_tenant_quota_delete(quota_reservation.as_ref());
+                let finalize_result = self.tenant_quota.finalize_delete(quota_reservation.as_ref());
                 self.schedule_reclaim_after_logical_remove(&route);
                 finalize_result?;
                 return Ok(());
             }
 
-            let _ = self.abort_tenant_quota_reservation(
+            let _ = self.tenant_quota.abort(
                 quota_reservation.as_ref(),
                 "route_delete_compare_and_swap_conflict",
             );
@@ -1239,7 +1127,7 @@ impl StoreClient {
         let cold_entry = DeletePendingEntry {
             route_key: route.key.clone(),
             identity: None,
-            cold_backing: Some(crate::control_plane::ColdDeleteTarget {
+            cold_backing: Some(ColdDeleteTarget {
                 owner: cold_backing.owner.clone(),
                 cold_tier_id: cold_backing.cold_tier_id.clone(),
                 object_locator: cold_backing.object_locator.clone(),
@@ -1296,8 +1184,8 @@ impl StoreClient {
         }
         flush_async_delete_pending(
             &self.lease.runtime,
-            self.metadata.as_ref(),
-            self.control_client.as_ref(),
+            &self.nodes,
+            &self.remote,
             &self.live_client_cache,
             &forced,
         );
@@ -1356,22 +1244,16 @@ impl MooncakeCompatibilityFacade for StoreClient {
         )
         .entered();
         let tracker = OperationTracker::new("plan_handoff");
-        let plan = HandoffPlan {
-            stable_id: self.lease.runtime.stable_id.clone(),
-            from: self.lease.runtime.clone(),
-            to: ClientRuntimeId {
-                stable_id: self.lease.runtime.stable_id.clone(),
-                epoch: successor_epoch,
-            },
+        let result = self.nodes.plan_handoff(
+            &self.lease.runtime,
+            successor_epoch,
             kind,
             barrier_version,
             created_at_ms,
             deadline_ms,
-        };
-        let put_result = self.metadata.put_handoff(&plan);
-        tracker.finish(&put_result, 0);
-        put_result?;
-        Ok(plan)
+        );
+        tracker.finish(&result, 0);
+        result
     }
 
     fn mount_segment(&self, capacity_bytes: u64, used_bytes: u64, tags: Vec<String>) -> Result<()> {
@@ -1397,7 +1279,7 @@ impl MooncakeCompatibilityFacade for StoreClient {
             tags,
         };
         self.allocator.lock().upsert(&segment);
-        let result = self.metadata.publish_segment(&segment);
+        let result = self.nodes.publish_segment(&segment);
         tracker.finish(&result, used_bytes);
         registry::record_segment_lifecycle(
             "mount_segment",
@@ -1411,7 +1293,7 @@ impl MooncakeCompatibilityFacade for StoreClient {
         if !local.is_empty() {
             return Ok(local);
         }
-        self.metadata.list_segments(Some(&self.lease.runtime))
+        self.nodes.list_segments(Some(&self.lease.runtime))
     }
 
     fn expand_local_memory(&self, storage_bytes: usize) -> Result<SegmentAnnouncement> {
@@ -1498,7 +1380,7 @@ impl MooncakeCompatibilityFacade for StoreClient {
                 storage_bytes = announcement.capacity_bytes,
                 "expanded local memory with a new active segment"
             );
-            self.metadata.publish_segment(&announcement)?;
+            self.nodes.publish_segment(&announcement)?;
             announcements.push(announcement);
         }
         let result = announcements.into_iter().next().ok_or_else(|| {
@@ -1588,7 +1470,7 @@ impl MooncakeCompatibilityFacade for StoreClient {
             "retired drained segment"
         );
         let result = self
-            .metadata
+            .nodes
             .unpublish_segment(&self.lease.runtime, segment)
             .map(|_| true);
         tracker.finish(&result, 0);
@@ -1609,9 +1491,7 @@ impl MooncakeCompatibilityFacade for StoreClient {
         let tracker = OperationTracker::new("evacuate_owned_replicas");
         let result: Result<usize> = (|| {
             self.ensure_local_memory()?;
-            if self.lifecycle_state() != ClientLifecycleState::Draining {
-                self.enter_draining()?;
-            }
+            mooncake_store_lifecycle::prepare_evacuation(self.lifecycle_state(), || self.enter_draining())?;
             self.evacuate_owned_replicas_when_draining()
         })();
         tracker.finish(&result, 0);
@@ -2565,7 +2445,7 @@ impl StoreClient {
     }
 
     pub fn health_channel(&self) -> HealthChannel {
-        HealthChannel::new(self.metadata.clone(), self.lease(), self.lease_ttl_ms)
+        HealthChannel::new(self.nodes.clone(), self.lease(), self.lease_ttl_ms)
     }
 
     pub fn evacuate_owned_replicas_when_draining(&self) -> Result<usize> {
@@ -2586,7 +2466,7 @@ impl StoreClient {
     pub fn prepare_heartbeat(&mut self, expires_at_ms: u64) -> HeartbeatLease {
         let state = self.lifecycle_state();
         HealthUpdate(mooncake_store_lifecycle::LeaseUpdate::heartbeat(
-            Arc::new(ClientLeasePublisher(self.metadata.clone())),
+            Arc::new(ClientLeasePublisher(self.nodes.clone())),
             &mut self.lease,
             state,
             expires_at_ms,
@@ -2606,7 +2486,7 @@ impl StoreClient {
         );
         self.set_lifecycle_state(next_state);
         HealthUpdate(mooncake_store_lifecycle::LeaseUpdate::transition(
-            Arc::new(ClientLeasePublisher(self.metadata.clone())),
+            Arc::new(ClientLeasePublisher(self.nodes.clone())),
             &self.lease,
             operation,
         ))
@@ -2633,7 +2513,7 @@ impl Drop for StoreClient {
             // targets. Only then withdraw the owner label so a replacement
             // cannot start recovery while accepted writes are still flushing.
             self.storage_owner
-                .release_nof_ownership_on_shutdown(self.control_client.as_ref());
+                .release_nof_ownership_on_shutdown(&self.remote);
         }
         self.cold_tier.shutdown();
         if self.owns_local_state_lifecycle
@@ -2646,7 +2526,7 @@ impl Drop for StoreClient {
             self.storage_owner.unregister_cold_tier_devices_on_shutdown();
         }
         if !self.owns_local_state_lifecycle {
-            self._control_plane.shutdown();
+            self.peer_server.shutdown(&self.remote);
             return;
         }
         match self.cold_tier_shutdown_mode {
@@ -2659,8 +2539,7 @@ impl Drop for StoreClient {
                 let _ = self.flush_all_reclaims();
             }
         }
-        self.control_client.clear_channels();
-        self._control_plane.shutdown();
+        self.peer_server.shutdown(&self.remote);
         // Worker clones (restore-promotion threads) share the same
         // Arc<Mutex<StoreState>> as the primary client.  They must NOT
         // clean up shared state (memory, remote segments, local transports)
