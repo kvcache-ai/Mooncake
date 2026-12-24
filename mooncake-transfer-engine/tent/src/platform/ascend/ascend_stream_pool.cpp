@@ -14,7 +14,6 @@
 
 #include "tent/platform/ascend.h"
 
-#if defined(USE_ASCEND) || defined(USE_ASCEND_DIRECT)
 namespace mooncake {
 namespace tent {
 
@@ -55,4 +54,3 @@ Status enqueueStreamWaitOnEvents(aclrtStream stream, const aclrtEvent* events,
 
 }  // namespace tent
 }  // namespace mooncake
-#endif

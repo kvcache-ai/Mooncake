@@ -433,8 +433,7 @@ Status LocalCopyEngine::submit(bool write, const std::vector<HixlOpDesc>& ops,
 
     const size_t stream_count = group->stream_count;
     // Allocate slots before dispatch. Each worker writes only its own slot.
-    const size_t first = completion_events.size();
-    completion_events.resize(first + stream_count);
+    completion_events.resize(stream_count);
     auto issue_stream = [&](size_t stream_index) {
         aclrtStream stream = streams_[stream_index];
         for (size_t i = stream_index; i < ops.size(); i += stream_count) {
@@ -452,7 +451,7 @@ Status LocalCopyEngine::submit(bool write, const std::vector<HixlOpDesc>& ops,
                 return false;
             }
         }
-        auto& event = completion_events[first + stream_index];
+        auto& event = completion_events[stream_index];
         if (aclrtCreateEventWithFlag(&event, ACL_EVENT_SYNC) !=
                 ACL_ERROR_NONE ||
             aclrtRecordEvent(event, stream) != ACL_ERROR_NONE) {
