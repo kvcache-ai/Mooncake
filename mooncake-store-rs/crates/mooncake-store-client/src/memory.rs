@@ -3,14 +3,14 @@ use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mooncake_store_core::{
     ClientRuntimeId, HugePageConfig, PageMode, Result, SegmentAnnouncement, SegmentLifecycleState,
     SegmentName, SegmentTargetChunk, StoreError,
 };
 use mooncake_store_rs_transport::SegmentInfo;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 
 use crate::transport::{registration_chunks, StoreTransport};
 use mooncake_store_transport_core::MemoryRegistration;
@@ -408,6 +408,22 @@ impl LocalMemoryState {
         self.scratch.plan(lengths)
     }
 
+    pub(crate) fn scratch_waiter(&self, length: usize) -> Option<ScratchWaiter> {
+        let region = self.scratch.regions.iter().find(|region| {
+            length != 0
+                && length <= region.capacity
+                && align_up(length, region.alignment) <= region.capacity
+        })?;
+        let bytes = align_up(length, region.alignment);
+        if !self.scratch.state.lock().can_fit_later(bytes) {
+            return None;
+        }
+        Some(ScratchWaiter {
+            state: Arc::clone(&self.scratch.state),
+            bytes,
+        })
+    }
+
     pub(crate) fn plan_scratch_prefix<I>(&self, lengths: I) -> Result<Option<ScratchReservation>>
     where
         I: IntoIterator<Item = usize>,
@@ -726,11 +742,29 @@ impl ScratchSpace {
         I: IntoIterator<Item = usize>,
     {
         let mut state = self.state.lock();
+        // Reservations and waiters also own the allocator. Use that only as a
+        // contention hint, never to decide whether a range is safe to reuse.
+        let mut budget = if Arc::strong_count(&self.state) > 1 {
+            state
+                .regions
+                .iter()
+                .flat_map(|region| &region.free_ranges)
+                .map(|range| range.len)
+                .sum::<usize>()
+                / 2
+        } else {
+            usize::MAX
+        };
         let mut allocations = Vec::new();
         let mut reservations = Vec::new();
         for (index, length) in lengths.into_iter().enumerate() {
+            // Finish the object crossing the midpoint, even for a single large item.
+            if index != 0 && budget == 0 {
+                break;
+            }
             match self.reserve_next(&mut state, index, length) {
                 Ok((allocation, reservation)) => {
+                    budget = budget.saturating_sub(reservation.len);
                     allocations.push(allocation);
                     reservations.push(reservation);
                 }
@@ -803,14 +837,18 @@ impl ScratchSpace {
 #[derive(Debug)]
 struct ScratchAllocatorState {
     regions: Vec<ScratchRegionState>,
+    capacities: Vec<usize>,
     /// Ranges read by a transfer whose completion was never confirmed. They
     /// stay out of the free lists, since the engine may still read them.
     quarantined: Vec<ScratchRegionReservation>,
+    available: Arc<Condvar>,
 }
 
 impl ScratchAllocatorState {
     fn new(regions: &[RegisteredRegion]) -> Self {
         Self {
+            capacities: regions.iter().map(|region| region.capacity).collect(),
+            available: Arc::new(Condvar::new()),
             regions: regions
                 .iter()
                 .map(|region| ScratchRegionState::new(region.capacity))
@@ -826,6 +864,30 @@ impl ScratchAllocatorState {
         length: usize,
     ) -> Result<(RegionAllocation, ScratchRegionReservation)> {
         self.regions[region_index].reserve(region, region_index, length)
+    }
+
+    /// Whether `len` contiguous bytes can become free again. Quarantined ranges
+    /// never do, and waiting for one would end at the request's deadline.
+    fn can_fit_later(&self, len: usize) -> bool {
+        self.capacities
+            .iter()
+            .enumerate()
+            .any(|(region_index, &capacity)| {
+                let mut held: Vec<_> = self
+                    .quarantined
+                    .iter()
+                    .filter(|range| range.region_index == region_index)
+                    .map(|range| (range.offset, range.len))
+                    .collect();
+                held.sort_unstable();
+                held.push((capacity, 0));
+                let mut start = 0;
+                held.into_iter().any(|(offset, held_len)| {
+                    let gap = offset - start;
+                    start = offset + held_len;
+                    gap >= len
+                })
+            })
     }
 
     fn release_all(&mut self, reservations: &[ScratchRegionReservation]) {
@@ -988,6 +1050,32 @@ impl Deref for ScratchReservation {
     }
 }
 
+pub(crate) struct ScratchWaiter {
+    state: Arc<Mutex<ScratchAllocatorState>>,
+    bytes: usize,
+}
+
+impl ScratchWaiter {
+    pub(crate) fn wait_until(self, deadline: Instant) {
+        let mut state = self.state.lock();
+        // A release may have raced with dropping the client lock.
+        let available = Arc::clone(&state.available);
+        available.wait_while_until(
+            &mut state,
+            |state| {
+                state.can_fit_later(self.bytes)
+                    && !state.regions.iter().any(|region| {
+                        region
+                            .free_ranges
+                            .iter()
+                            .any(|range| range.len >= self.bytes)
+                    })
+            },
+            deadline,
+        );
+    }
+}
+
 impl ScratchReservation {
     /// Keeps the reserved ranges out of the allocator instead of freeing them,
     /// and returns their size in bytes. Use it when a transfer that reads the
@@ -1005,6 +1093,7 @@ impl Drop for ScratchReservation {
     fn drop(&mut self) {
         let mut state = self.state.lock();
         state.release_all(&self.reservations);
+        state.available.notify_all();
     }
 }
 
@@ -3185,6 +3274,33 @@ mod tests {
     }
 
     #[test]
+    fn scratch_waiter_does_not_wait_for_quarantined_ranges() {
+        let transport = RecordingTransport::default();
+        let config = LocalMemoryConfig::new()
+            .numa_aware(false)
+            .storage_bytes(0)
+            .scratch_bytes(128)
+            .alignment(16);
+        let state = LocalMemoryState::register(
+            &transport,
+            &SegmentName::new("scratch-quarantine-test"),
+            &config,
+        )
+        .expect("scratch-only state should register");
+
+        let lost = state.plan_scratch(&[64]).unwrap();
+        let waiter = state.scratch_waiter(96).unwrap();
+        lost.quarantine();
+
+        // 96 bytes fit only with the lost range, which never comes back.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        waiter.wait_until(deadline);
+        assert!(std::time::Instant::now() < deadline);
+        assert!(state.scratch_waiter(96).is_none());
+        assert!(state.scratch_waiter(64).is_some());
+    }
+
+    #[test]
     fn plan_scratch_prefix_and_batch_match_plan_scratch_semantics() {
         let transport = RecordingTransport::default();
         let config = LocalMemoryConfig::new()
@@ -3205,6 +3321,28 @@ mod tests {
             .is_none());
         assert!(state.plan_scratch_prefix([256usize, 16]).unwrap().is_none());
         assert!(state.plan_scratch_prefix([0usize, 16]).unwrap().is_none());
+        assert!(state.scratch_waiter(0).is_none());
+        assert!(state.scratch_waiter(129).is_none());
+        let busy = state.plan_scratch(&[16]).unwrap();
+        let shared = state.plan_scratch_prefix([16; 8]).unwrap().unwrap();
+        assert_eq!(shared.len(), 4);
+        let other = state.plan_scratch_prefix([16; 3]).unwrap().unwrap();
+        assert_eq!(other.len(), 2);
+        let last = state.plan_scratch_prefix([16]).unwrap().unwrap();
+        drop((shared, other, last));
+        let large = state.plan_scratch_prefix([96]).unwrap().unwrap();
+        assert_eq!(large.len(), 1);
+        drop((large, busy));
+        let exclusive = state.plan_scratch_prefix([16; 8]).unwrap().unwrap();
+        assert_eq!(exclusive.len(), 8);
+        drop(exclusive);
+        let held = state.plan_scratch(&[128]).unwrap();
+        let waiter = state.scratch_waiter(64).unwrap();
+        drop(held);
+        // A release before the waiter starts must not be lost.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        waiter.wait_until(deadline);
+        assert!(std::time::Instant::now() < deadline);
 
         let prefix = state
             .plan_scratch_prefix([20usize, 25, 32, 17, 16])

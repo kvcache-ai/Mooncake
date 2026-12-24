@@ -38,12 +38,14 @@
 #include "ascend_device_index.h"
 #include "shared_segment/host_memfd.h"
 #ifdef TENT_HAS_ASCEND_ALLOCATOR
+#include "ascend_affinity.h"
 #include "ascend_allocator.h"
 #endif
 #include "tent/common/config.h"
 #include "tent/runtime/control_plane.h"
 #include "tent/transport/ascend/ascend_direct_transport.h"
 #include "tent/transport/ascend/hixl_engine.h"
+#include "tent/transport/ascend/local_copy_engine.h"
 #include "tent/transport/ascend/resource_config.h"
 
 namespace {
@@ -927,6 +929,59 @@ TEST_F(AscendDirectTransportTest, LocalCopyTimeoutRecreatesStream) {
     EXPECT_EQ(state_->transfer_async_calls, 0);
     // A local copy has no HIXL route to tear down.
     EXPECT_EQ(state_->disconnect_calls, 0);
+}
+
+TEST_F(AscendDirectTransportTest, LocalCopyEngineCustomTimeoutPropagation) {
+    // 1. Transport-level config propagation into AscendDirectOptions and local
+    // copy deadline checks: stays PENDING well before 40 ms and times out once
+    // 40 ms elapses.
+    auto conf = std::make_shared<Config>();
+    conf->set("transports/ascend_direct/transfer_timeout_ms", 40);
+    ASSERT_TRUE(Install(conf).ok());
+    EXPECT_EQ(
+        AscendDirectTransportTestPeer::options(*transport_).transfer_timeout_ms,
+        40);
+    ASSERT_TRUE(transport_->allocateSubBatch(batch_, 2).ok());
+    char src[16]{};
+    g_skip_memcpy_copy = true;
+    ASSERT_TRUE(
+        transport_->submitTransferTasks(batch_, {MakeWrite(src, 0x1000, 16)})
+            .ok());
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    TransferStatus early_status{};
+    ASSERT_TRUE(transport_->getTransferStatus(batch_, 0, early_status).ok());
+    EXPECT_EQ(early_status.s, TransferStatusEnum::PENDING);
+
+    WaitUntilTerminal(*transport_, batch_, 0, 2000);
+    TransferStatus late_status{};
+    ASSERT_TRUE(transport_->getTransferStatus(batch_, 0, late_status).ok());
+    EXPECT_EQ(late_status.s, TransferStatusEnum::TIMEOUT);
+
+    // 2. Direct tent::LocalCopyEngine::initialize(..., custom_timeout_ms) and
+    // fallback non-positive timeout (0 -> default 10000 ms) submit/poll/release
+    // lifecycle.
+    g_skip_memcpy_copy = false;
+    for (int32_t timeout_ms : {2500, 0}) {
+        LocalCopyEngine engine;
+        ASSERT_TRUE(
+            engine.initialize(ContextForDevice(0), 0, 1, timeout_ms).ok());
+        char dst[32]{};
+        std::memset(src, 0x5c, sizeof(src));
+        HixlOpDesc op{};
+        op.local_addr = reinterpret_cast<uintptr_t>(src);
+        op.remote_addr = reinterpret_cast<uintptr_t>(dst);
+        op.len = sizeof(src);
+        void* req = nullptr;
+        std::vector<void*> failed_handles;
+        ASSERT_TRUE(engine.submit(true, {op}, req, failed_handles, true).ok());
+        ASSERT_NE(req, nullptr);
+        EXPECT_TRUE(failed_handles.empty());
+        EXPECT_EQ(engine.poll(req), TransferStatusEnum::COMPLETED);
+        EXPECT_EQ(std::memcmp(dst, src, sizeof(src)), 0);
+        engine.release(req);
+        engine.finalize();
+    }
 }
 
 // A group larger than the six copy streams is spread over all of them, and the
@@ -1893,8 +1948,9 @@ TEST_F(AscendDirectTransportTest, PairwiseRejectsBufferPool) {
 TEST_F(AscendDirectTransportTest, MultiEngineRoutesLikeClassic) {
     const uint64_t dest = 0x60000;
     const std::map<uint32_t, std::vector<uint32_t>> expected = {
-        {8, {7, 6, 5, 4, 3, 2, 1, 0}},
-        {4, {3, 2, 1, 0, 3, 2, 1, 0}},
+        {8, {1, 0, 3, 2, 5, 4, 7, 6}},
+        {4, {1, 0, 3, 2, 1, 0, 3, 2}},
+        {3, {1, 2, 0, 1, 2, 0, 1, 2}},
         {2, {1, 0, 1, 0, 1, 0, 1, 0}},
         {1, {0, 0, 0, 0, 0, 0, 0, 0}}};
     for (const auto& [servers, indices] : expected) {
@@ -2005,7 +2061,11 @@ TEST_F(AscendDirectTransportTest,
                                 return Status::OK();
                             })
                             .ok());
-            const uint32_t selected = servers - 1 - (phy % servers);
+            const uint32_t selected =
+                servers <= 1
+                    ? 0u
+                    : static_cast<uint32_t>(
+                          mooncake::PartnerEngineIndex(phy % servers, servers));
             ++hits[selected];
             ASSERT_TRUE(transport_->allocateSubBatch(batch_, 2).ok());
             char src[16]{};
@@ -2059,7 +2119,7 @@ TEST_F(AscendDirectTransportTest, MultiEngineUsesSparsePhysicalModulo) {
     TransferStatus status{};
     ASSERT_TRUE(transport_->getTransferStatus(batch_, 0, status).ok());
     ASSERT_EQ(status.s, TransferStatusEnum::COMPLETED);
-    // Physical 6 with 2 candidates selects 2 - 1 - (6 % 2) = 1.
+    // Physical 6 with 2 candidates uses partner of (6 % 2 = 0) -> 1.
     EXPECT_EQ(state_->last_remote, "phy-7");
 }
 
@@ -2417,6 +2477,181 @@ TEST_F(AscendDirectTransportTest,
     ASSERT_TRUE(transport_->freeSubBatch(batch_).ok());
     batch_ = nullptr;
 }
+
+TEST_F(AscendDirectTransportTest, LocalCopyAndHixlSameRawHandleDoNotCollide) {
+    ASSERT_TRUE(InstallAgentTwoEngines().ok());
+    BufferDesc buf0{};
+    buf0.addr = 0x1000;
+    buf0.length = 0x1000;
+    buf0.transport_attrs[AscendDirect] = "0";
+    BufferDesc buf1{};
+    buf1.addr = 0x2000;
+    buf1.length = 0x1000;
+    buf1.transport_attrs[AscendDirect] = "1";
+    ASSERT_TRUE(metadata_->segmentManager()
+                    .updateLocal([&](SegmentDesc& segment) {
+                        auto& mem = std::get<MemorySegmentDesc>(segment.detail);
+                        mem.buffers.push_back(buf0);
+                        mem.buffers.push_back(buf1);
+                        return Status::OK();
+                    })
+                    .ok());
+
+    // Force HIXL TransferAsync to return raw handle 0x1, matching the first
+    // monotonic synthetic handle produced by LocalCopyEngine::submit() (as
+    // CANN hixl_cs does in RoCE mode).
+    state_->next_handle.store(1, std::memory_order_relaxed);
+    state_->transfer_delay_ms = 0;
+
+    ASSERT_TRUE(transport_->allocateSubBatch(batch_, 4).ok());
+    char src[64]{};
+    ASSERT_TRUE(transport_
+                    ->submitTransferTasks(batch_, {MakeWrite(src, 0x1000, 32),
+                                                   MakeWrite(src, 0x2000, 64)})
+                    .ok());
+
+    WaitUntilTerminal(*transport_, batch_, 1);
+    TransferStatus local_status{};
+    TransferStatus remote_status{};
+    ASSERT_TRUE(transport_->getTransferStatus(batch_, 0, local_status).ok());
+    ASSERT_TRUE(transport_->getTransferStatus(batch_, 1, remote_status).ok());
+    EXPECT_EQ(local_status.s, TransferStatusEnum::COMPLETED);
+    EXPECT_EQ(local_status.transferred_bytes, 32u);
+    EXPECT_EQ(remote_status.s, TransferStatusEnum::COMPLETED);
+    EXPECT_EQ(remote_status.transferred_bytes, 64u);
+    EXPECT_EQ(state_->transfer_async_calls, 1);
+    EXPECT_EQ(state_->disconnect_calls, 0);
+    EXPECT_EQ(AscendDirectTransportTestPeer::inflight(*transport_), 0);
+    ASSERT_TRUE(transport_->freeSubBatch(batch_).ok());
+    batch_ = nullptr;
+}
+
+TEST_F(AscendDirectTransportTest,
+       LocalCopyFailureDoesNotAffectSameHandleHixlGroup) {
+    ASSERT_TRUE(InstallAgentTwoEngines().ok());
+    BufferDesc buf0{};
+    buf0.addr = 0x1000;
+    buf0.length = 0x1000;
+    buf0.transport_attrs[AscendDirect] = "0";
+    BufferDesc buf1{};
+    buf1.addr = 0x2000;
+    buf1.length = 0x1000;
+    buf1.transport_attrs[AscendDirect] = "1";
+    ASSERT_TRUE(metadata_->segmentManager()
+                    .updateLocal([&](SegmentDesc& segment) {
+                        auto& mem = std::get<MemorySegmentDesc>(segment.detail);
+                        mem.buffers.push_back(buf0);
+                        mem.buffers.push_back(buf1);
+                        return Status::OK();
+                    })
+                    .ok());
+
+    // Keep both LocalCopyEngine (handle 0x1) and HIXL (handle 0x1) pending in
+    // groups_ simultaneously.
+    g_skip_memcpy_copy = true;
+    state_->next_handle.store(1, std::memory_order_relaxed);
+    state_->transfer_delay_ms = 0;
+    state_->xfer_state = HixlXferState::Waiting;
+
+    ASSERT_TRUE(transport_->allocateSubBatch(batch_, 4).ok());
+    char src[64]{};
+    ASSERT_TRUE(transport_
+                    ->submitTransferTasks(batch_, {MakeWrite(src, 0x1000, 32),
+                                                   MakeWrite(src, 0x2000, 64)})
+                    .ok());
+
+    ASSERT_TRUE(WaitUntil(
+        [&] {
+            std::lock_guard<std::mutex> lock(state_->mu);
+            return state_->transfer_async_calls == 1;
+        },
+        2000));
+    ASSERT_TRUE(WaitUntil(
+        [&] {
+            TransferStatus s{};
+            if (!transport_->getTransferStatus(batch_, 1, s).ok()) {
+                return false;
+            }
+            std::lock_guard<std::mutex> lock(state_->mu);
+            return state_->get_status_calls >= 1;
+        },
+        2000));
+
+    // Trigger LocalCopyEngine::failAndRecreate() on engine 0, which marks local
+    // copy handle 0x1 FAILED. The HIXL group sharing raw handle 0x1 must stay
+    // untouched and complete cleanly once HIXL finishes.
+    Transport::SubBatchRef fail_batch = nullptr;
+    ASSERT_TRUE(transport_->allocateSubBatch(fail_batch, 2).ok());
+    g_memcpy_async_fail = true;
+    ASSERT_TRUE(
+        transport_
+            ->submitTransferTasks(fail_batch, {MakeWrite(src, 0x1000, 16)})
+            .ok());
+    g_memcpy_async_fail = false;
+
+    TransferStatus local_status{};
+    ASSERT_TRUE(transport_->getTransferStatus(batch_, 0, local_status).ok());
+    EXPECT_EQ(local_status.s, TransferStatusEnum::FAILED);
+
+    TransferStatus remote_status{};
+    ASSERT_TRUE(transport_->getTransferStatus(batch_, 1, remote_status).ok());
+    EXPECT_EQ(remote_status.s, TransferStatusEnum::PENDING);
+    EXPECT_EQ(state_->disconnect_calls, 0);
+
+    {
+        std::lock_guard<std::mutex> lock(state_->mu);
+        state_->xfer_state = HixlXferState::Completed;
+    }
+    WaitUntilTerminal(*transport_, batch_, 1);
+    ASSERT_TRUE(transport_->getTransferStatus(batch_, 1, remote_status).ok());
+    EXPECT_EQ(remote_status.s, TransferStatusEnum::COMPLETED);
+    EXPECT_EQ(remote_status.transferred_bytes, 64u);
+    EXPECT_EQ(AscendDirectTransportTestPeer::inflight(*transport_), 0);
+    ASSERT_TRUE(transport_->freeSubBatch(fail_batch).ok());
+    ASSERT_TRUE(transport_->freeSubBatch(batch_).ok());
+    batch_ = nullptr;
+}
+
+#ifdef TENT_HAS_ASCEND_ALLOCATOR
+TEST(TentAscendAffinityPlanTest, SelectNumaNodeForDeviceMapsByPhysicalId) {
+    const std::vector<std::pair<int, std::vector<int>>> nodes8{
+        {0, {0}}, {1, {1}}, {2, {2}}, {3, {3}},
+        {4, {4}}, {5, {5}}, {6, {6}}, {7, {7}},
+    };
+    for (int32_t phy = 0; phy < 16; ++phy) {
+        EXPECT_EQ(SelectNumaNodeForDevice(phy, nodes8),
+                  static_cast<size_t>(phy % 8));
+    }
+    EXPECT_EQ(SelectNumaNodeForDevice(-1, nodes8), 0U);
+    EXPECT_FALSE(SelectNumaNodeForDevice(0, {{0, {0, 1}}}).has_value());
+}
+
+TEST(TentAscendAffinityPlanTest, SingleDeviceNonA5MapsDirectlyWithoutUrma) {
+    ResetAcl();
+    g_soc_name = "Ascend910C";
+    g_physical_by_logic[0] = 6;
+    const auto plan = BuildAscendAffinityPlan({0});
+    ASSERT_EQ(plan.per_device_cpus.size(), 1U);
+    EXPECT_EQ(plan.shared_cpus, plan.per_device_cpus[0]);
+    const auto& nodes = NumaNodeCpuLists();
+    if (nodes.size() >= 2) {
+        const size_t expected_idx = 6U % nodes.size();
+        EXPECT_EQ(plan.shared_cpus, nodes[expected_idx].second);
+    }
+    ResetAcl();
+}
+
+TEST(TentAscendAffinityPlanTest, SingleDeviceA5KeepsOriginalUrmaBehavior) {
+    ResetAcl();
+    g_soc_name = "Ascend950";
+    // Unit test process has no NPU/URMA sysfs: A5 single-device stays unbound.
+    const auto plan = BuildAscendAffinityPlan({0});
+    ASSERT_EQ(plan.per_device_cpus.size(), 1U);
+    EXPECT_TRUE(plan.per_device_cpus[0].empty());
+    EXPECT_TRUE(plan.shared_cpus.empty());
+    ResetAcl();
+}
+#endif  // TENT_HAS_ASCEND_ALLOCATOR
 
 }  // namespace
 }  // namespace tent

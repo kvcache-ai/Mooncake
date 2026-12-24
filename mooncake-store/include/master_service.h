@@ -95,11 +95,10 @@ class PrefetchTaskMasterTest;
  * @brief MasterService is the main class for the master server.
  * Lock order: To avoid deadlocks, the following lock order should be followed:
  * 1. the session registry mutex
- * 2. the namespace policy's admission token (NamespacePolicy::AdmitWrite;
- *    the tenant quota policy's policy lock)
+ * 2. the policy read lock held by TenantQuotaPolicy::AdmitWrite
  * 3. master_state_mutex_
  * 4. local_ssd_mount_lock_ (per-client shared/exclusive mount lock)
- * 5. one key of a namespace (see metadata::Namespace)
+ * 5. one key of a namespace (additional bucket keys by try-lock only)
  * 6. the tenant quota policy's recompute lock
  * 7. the quota table's shard locks or SegmentPool::pool_mutex_ (and leaf
  *    Tier 5 locks such as LocalSsdManager / LocalSsdTaskDispatcher)
@@ -139,7 +138,9 @@ class MasterService {
     }
 
     [[nodiscard]] TieredStorageUsageSnapshot GetStorageUsageSnapshot() const;
-    // Whether requests name their tenant, which multi-tenancy turns on.
+    tl::expected<std::optional<TenantQuotaSnapshot>, ErrorCode>
+    DeleteTenantQuotaPolicy(const TenantId& tenant_id);
+    // Multi-tenancy enables named tenants and their quota policies.
     bool IsTenantQuotaEnabled() const {
         return tenant_quota_policy_ != nullptr;
     }
@@ -630,6 +631,12 @@ class MasterService {
     std::vector<tl::expected<void, ErrorCode>> BatchEvictDiskReplica(
         const UUID& client_id, const std::vector<std::string>& keys,
         const TenantId& tenant_id, ReplicaType replica_type);
+
+    // Quota eviction only. Each cumulative end delimits the keys still in
+    // one physical bucket. A leased last copy vetoes its entire bucket.
+    std::vector<tl::expected<void, ErrorCode>> BatchEvictLocalDiskBuckets(
+        const UUID& client_id, const std::vector<std::string>& scoped_keys,
+        const std::vector<uint32_t>& bucket_ends);
 
     /**
      * @brief Start a copy operation
@@ -1240,10 +1247,14 @@ class MasterService {
                                 bool queue_offloads = true);
     void NoFBatchEvict(double evict_ratio_target,
                        double evict_ratio_lowerbound);
-    using NamespaceEvictionResult = StoreControl::EvictionResult;
+    void RunTenantEviction();
+    struct NamespaceEvictionResult {
+        uint64_t freed_bytes{0};
+        uint64_t evicted_objects{0};
+    };
     // Evicts memory replicas of one namespace's objects, oldest lease first,
     // until `target_bytes` are freed or nothing more qualifies (see
-    // eviction::Evictor); what a policy asks for through StoreControl.
+    // eviction::Evictor).
     NamespaceEvictionResult EvictNamespaceMemory(const TenantId& tenant_id,
                                                  uint64_t target_bytes);
 
@@ -1283,29 +1294,9 @@ class MasterService {
         std::string user_key;
     };
 
-    // What the namespace policy may see and ask of this service.
-    class PolicyStoreAccess final : public StoreControl {
-       public:
-        explicit PolicyStoreAccess(MasterService& service)
-            : service_(service) {}
-        void VisitNamespaces(
-            const std::function<void(const TenantId&, route::ObjectRoute&)>& fn)
-            override;
-        size_t ObjectCount(const TenantId& tenant_id) const override;
-        uint64_t AllocatableMemoryBytes() const override;
-        EvictionResult EvictNamespaceMemory(const TenantId& tenant_id,
-                                            uint64_t target_bytes) override;
-
-       private:
-        MasterService& service_;
-    };
-    PolicyStoreAccess policy_store_access_{*this};
-    // Multi-tenancy, when enabled; the namespace policy below points at it.
+    // Multi-tenancy, when enabled; declared before `namespaces_` so it
+    // outlives every namespace created under it.
     std::unique_ptr<TenantQuotaPolicy> tenant_quota_policy_;
-    // The policy every namespace is created under; null without one. Set in
-    // the constructor, before any namespace is created, and declared before
-    // the namespaces so that it outlives them.
-    NamespacePolicy* policy_ = nullptr;
 
     // Subscribes KV event state transitions to every namespace's object route.
     // Declared before `namespaces_` so it outlives every namespace.
@@ -1334,9 +1325,10 @@ class MasterService {
     // (declared below) is in by then.
     metadata::NamespaceTable namespaces_{[this](const TenantId& tenant_id) {
         return std::make_unique<metadata::Namespace>(
-            tenant_id, policy_,
-            policy_ == nullptr ? nullptr
-                               : policy_->OnNamespaceCreated(tenant_id),
+            tenant_id, tenant_quota_policy_.get(),
+            tenant_quota_policy_
+                ? tenant_quota_policy_->OnNamespaceCreated(tenant_id)
+                : nullptr,
             std::make_unique<metadata::LeaseEvictionIndex>(
                 metadata::LeaseEvictionIndex::Options{
                     .defer_until_soft_pin_expiry =
@@ -1403,6 +1395,10 @@ class MasterService {
     std::vector<Replica> PopReplicasWithCacheTotalAccounting(
         ObjectMetadata& metadata);
     class MetadataAccessorRW;
+    tl::expected<void, ErrorCode> JournalLocalDiskBucketEviction(
+        std::deque<MetadataAccessorRW>& victims,
+        const std::function<bool(const Replica&)>& target,
+        std::vector<std::vector<ReplicaID>> removed_ids);
     size_t EraseReplicasWithCacheTotalAccounting(
         MetadataAccessorRW& accessor,
         const std::function<bool(const Replica&)>& pred_fn,
@@ -1441,9 +1437,6 @@ class MasterService {
         kFull,
         kReplace,
     };
-    // The memory every segment mounted on this service adds up to,
-    // saturating at the 64-bit range; what tenant quotas are carved from.
-    uint64_t AllocatableMemoryBytes();
     // Restore: lets the namespace policy rebuild what it derives from the
     // restored metadata.
     void NotifyPolicyRestored();
@@ -1954,6 +1947,10 @@ class MasterService {
               guard_(ns_ == nullptr ? std::optional<route::WriteGuard>()
                                     : ns_->objects.Write(ref)) {}
 
+        // Adopt the key already locked by the bucket's preflight.
+        MetadataAccessorRW(MasterService* service, metadata::Namespace& ns,
+                           route::WriteGuard&& guard)
+            : service_(service), ns_(&ns), guard_(std::move(guard)) {}
         MetadataAccessorRW(const MetadataAccessorRW&) = delete;
         MetadataAccessorRW& operator=(const MetadataAccessorRW&) = delete;
 

@@ -141,6 +141,10 @@ class MasterServiceTestPeer {
         return service_.memory_coordinator().waiting_.load(
             std::memory_order_acquire);
     }
+    void SetMemoryEvictionIdleSleepForTesting(
+        std::chrono::milliseconds idle_sleep) {
+        service_.memory_coordinator().SetIdleSleepForTesting(idle_sleep);
+    }
     // Waits out the coordinator's backoff as the eviction thread does (or
     // until a copy ends), for a test that stopped the thread. False if it
     // has not ended by `limit`.
@@ -627,6 +631,7 @@ class MasterServiceTestPeer {
         service_.ClearLocalDiskHandlesOwnedBy(owner);
     }
 
+    void NotifyPolicyRestored() { service_.NotifyPolicyRestored(); }
     void ClearInvalidHandles() { service_.ClearInvalidHandles(); }
 
     void DiscardExpiredProcessingReplicas(

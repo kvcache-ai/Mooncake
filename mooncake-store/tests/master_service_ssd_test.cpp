@@ -399,6 +399,125 @@ TEST_F(MasterServiceSSDTest, EvictDiskReplicaDecrementsFileCacheNums) {
     EXPECT_EQ(metrics.get_mem_cache_nums(), baseline_mem + 1);
 }
 
+TEST_F(MasterServiceSSDTest, LocalDiskLeaseVetoesOnlyItsPhysicalBucket) {
+    MasterServiceConfig config;
+    config.offload_config.enable_offload = true;
+    config.default_kv_lease_ttl = 11000;
+    MasterService service(config);
+    const UUID owner = generate_uuid();
+    const auto tenant = TenantId::Default();
+    MountMemoryAndLocalDisk(service, owner, "bucket-node", 0x1800000000);
+    const auto baseline = MasterMetricManager::instance().get_file_cache_nums();
+    for (const auto* key : {"cold", "hot", "other"}) {
+        // A rescan registers a disk-only object without a read lease.
+        StorageObjectMetadata metadata;
+        metadata.data_size = 128;
+        metadata.transport_endpoint = "bucket-node";
+        OffloadTaskItem task{
+            .tenant_id = tenant.value(), .key = key, .size = 128};
+        ASSERT_TRUE(service.NotifyOffloadSuccess(owner, {task}, {metadata}));
+    }
+    auto hits = service.BatchExistKey({"hot"}, tenant);
+    ASSERT_EQ(hits.size(), 1u);
+    ASSERT_TRUE(hits[0].value_or(false));
+
+    auto results = service.BatchEvictLocalDiskBuckets(
+        owner, {"cold", tenant.MakeScopedKey("hot"), "other", "absent"},
+        {2, 2, 4});
+    ASSERT_EQ(results.size(), 3u);
+    ASSERT_FALSE(results[0]);
+    EXPECT_EQ(results[0].error(), ErrorCode::OBJECT_HAS_LEASE);
+    EXPECT_TRUE(results[1]);
+    EXPECT_TRUE(results[2]);
+    EXPECT_TRUE(MasterServiceTestPeer::ReadObject(service, {tenant, "cold"}));
+    EXPECT_TRUE(MasterServiceTestPeer::ReadObject(service, {tenant, "hot"}));
+    EXPECT_FALSE(MasterServiceTestPeer::ReadObject(service, {tenant, "other"}));
+    EXPECT_EQ(MasterMetricManager::instance().get_file_cache_nums(),
+              baseline + 2);
+
+    // The bucket is reclaimable again after expiry, without sleeping.
+    {
+        auto hot = MasterServiceTestPeer::WriteObject(service, {tenant, "hot"});
+        ASSERT_TRUE(hot);
+        hot->metadata().SetLeaseDeadline(
+            std::chrono::system_clock::time_point{});
+    }
+    results = service.BatchEvictLocalDiskBuckets(owner, {"cold", "hot"}, {2});
+    ASSERT_EQ(results.size(), 1u);
+    ASSERT_TRUE(results[0]);
+    EXPECT_EQ(MasterMetricManager::instance().get_file_cache_nums(), baseline);
+}
+
+TEST_F(MasterServiceSSDTest, LocalDiskBucketChecksBoundsOwnerAndFallback) {
+    auto service = CreateSsdAwareOffloadService();
+    const UUID owner = generate_uuid();
+    const auto tenant = TenantId::Default();
+    MountMemoryAndLocalDisk(*service, owner, "bucket-node", 0x1800000000);
+    PutAndOffload(*service, owner, "both", 128, "bucket-node");
+    const auto baseline = MasterMetricManager::instance().get_file_cache_nums();
+    const auto evict = [&](const UUID& client,
+                           const std::vector<std::string>& keys,
+                           const std::vector<uint32_t>& ends) {
+        return service->BatchEvictLocalDiskBuckets(client, keys, ends);
+    };
+    for (const auto& ends :
+         std::vector<std::vector<uint32_t>>{{1, 0, 1}, {1, 2}, {0}}) {
+        auto results = evict(owner, {"both"}, ends);
+        ASSERT_EQ(results.size(), ends.size());
+        for (const auto& result : results) {
+            ASSERT_FALSE(result);
+            EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
+        }
+    }
+    const auto invalid = TenantId("_reserved").MakeScopedKey("both");
+    auto results = evict(owner, {invalid}, {1});
+    ASSERT_EQ(results.size(), 1u);
+    ASSERT_FALSE(results[0]);
+    EXPECT_EQ(results[0].error(), ErrorCode::INVALID_PARAMS);
+    EXPECT_TRUE(evict(generate_uuid(), {"both"}, {1}).at(0));
+    EXPECT_EQ(MasterMetricManager::instance().get_file_cache_nums(), baseline);
+
+    // A live lease can lose the SSD copy if another replica is readable.
+    {
+        auto object =
+            MasterServiceTestPeer::ReadObject(*service, {tenant, "both"});
+        ASSERT_TRUE(object);
+        object->metadata().GrantReadLease(std::chrono::seconds(60));
+    }
+    const auto alias = TenantId("alias").MakeScopedKey("both");
+    ASSERT_TRUE(evict(owner, {alias, "both", alias}, {3}).at(0));
+    EXPECT_EQ(MasterMetricManager::instance().get_file_cache_nums(),
+              baseline - 1);
+    auto replicas = service->GetReplicaList("both", tenant);
+    ASSERT_TRUE(replicas);
+    ASSERT_EQ(replicas->replicas.size(), 1u);
+    EXPECT_TRUE(replicas->replicas.front().is_memory_replica());
+}
+
+TEST_F(MasterServiceSSDTest, LocalDiskBucketNeverTreatsBusyKeyAsAbsent) {
+    auto service = CreateSsdAwareOffloadService();
+    const UUID owner = generate_uuid();
+    MountMemoryAndLocalDisk(*service, owner, "bucket-node", 0x1800000000);
+    PutAndOffload(*service, owner, "a", 128, "bucket-node");
+    PutAndOffload(*service, owner, "b", 128, "bucket-node");
+    auto hold =
+        MasterServiceTestPeer::ReadObject(*service, {TenantId::Default(), "b"});
+    ASSERT_TRUE(hold);
+    auto pending = std::async(std::launch::async, [&] {
+        return service->BatchEvictLocalDiskBuckets(owner, {"a", "b"}, {2});
+    });
+    const auto status = pending.wait_for(std::chrono::seconds(5));
+    hold.reset();
+    ASSERT_EQ(status, std::future_status::ready);
+    auto results = pending.get();
+    ASSERT_EQ(results.size(), 1u);
+    ASSERT_FALSE(results[0]);
+    EXPECT_EQ(results[0].error(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    auto replicas = service->GetReplicaList("a", TenantId::Default());
+    ASSERT_TRUE(replicas);
+    EXPECT_EQ(replicas->replicas.size(), 2u);
+}
+
 // Real-path performance comparison: MasterService PutStart throughput for
 // three configurations:
 //   (A) RANDOM, no offload        — baseline, original behavior

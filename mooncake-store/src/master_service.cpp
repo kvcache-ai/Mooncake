@@ -55,6 +55,7 @@
 #include "ha_metric_manager.h"
 #include "metadata_store.h"
 #include "eviction/evictor.h"
+#include "eviction/local_disk_unit_policy.h"
 #include "eviction/offloading_reclaimer.h"
 #include "eviction/report_observers.h"
 
@@ -854,7 +855,7 @@ MasterService::MasterService(const MasterServiceConfig& config)
     // so it is in place before the first one is.
     if (enable_multi_tenants_) {
         tenant_quota_policy_ = std::make_unique<TenantQuotaPolicy>(
-            policy_store_access_,
+            [this] { return segment_pool_.AllocatableMemoryBytes(); },
             TenantQuotaPolicy::Options{
                 .eviction_high_watermark_ratio =
                     config.tenant_eviction_high_watermark_ratio,
@@ -862,7 +863,6 @@ MasterService::MasterService(const MasterServiceConfig& config)
         tenant_quota_policy_->OpenPolicyStoreOrThrow(
             config.tenant_quota_connector_type,
             config.tenant_quota_connector_uri, cluster_id_);
-        policy_ = tenant_quota_policy_.get();
     }
 
     // Validate offload tuning knobs here (not only via gflags validator),
@@ -1769,56 +1769,38 @@ tl::expected<TenantId, ErrorCode> MasterService::ResolveTenantIdForWrite(
     return tenant_id;
 }
 
-uint64_t MasterService::AllocatableMemoryBytes() {
-    uint64_t capacity = 0;
-    auto read_access = segment_pool_.AcquireReadAccess();
-    for (const auto& mounted : read_access.Catalog().Regions()) {
-        if (!IsMemoryRegionKind(mounted.kind)) {
-            continue;
-        }
-        if (capacity >
-            std::numeric_limits<uint64_t>::max() - mounted.segment.size) {
-            return std::numeric_limits<uint64_t>::max();
-        }
-        capacity += mounted.segment.size;
+tl::expected<std::optional<TenantQuotaSnapshot>, ErrorCode>
+MasterService::DeleteTenantQuotaPolicy(const TenantId& tenant_id) {
+    if (!tenant_quota_policy_) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
     }
-    return capacity;
+    return tenant_quota_policy_->DeletePolicy(tenant_id, namespaces_);
 }
 
 void MasterService::NotifyPolicyRestored() {
-    if (policy_ != nullptr) {
-        policy_->OnRestored();
+    if (tenant_quota_policy_) {
+        tenant_quota_policy_->OnRestored(namespaces_);
     }
 }
 
 void MasterService::NotifyPolicyCapacityChanged() {
-    if (policy_ != nullptr) {
-        policy_->OnCapacityChanged();
+    if (tenant_quota_policy_) {
+        tenant_quota_policy_->OnCapacityChanged();
     }
 }
 
-void MasterService::PolicyStoreAccess::VisitNamespaces(
-    const std::function<void(const TenantId&, route::ObjectRoute&)>& fn) {
-    service_.namespaces_.Visit(
-        [&](const TenantId& tenant_id, metadata::Namespace& ns) {
-            fn(tenant_id, ns.objects);
-        });
-}
-
-size_t MasterService::PolicyStoreAccess::ObjectCount(
-    const TenantId& tenant_id) const {
-    const metadata::Namespace* ns = service_.namespaces_.Lookup(tenant_id);
-    return ns == nullptr ? 0 : ns->objects.ObjectCount();
-}
-
-uint64_t MasterService::PolicyStoreAccess::AllocatableMemoryBytes() const {
-    return service_.AllocatableMemoryBytes();
-}
-
-StoreControl::EvictionResult
-MasterService::PolicyStoreAccess::EvictNamespaceMemory(
-    const TenantId& tenant_id, uint64_t target_bytes) {
-    return service_.EvictNamespaceMemory(tenant_id, target_bytes);
+void MasterService::RunTenantEviction() {
+    if (!tenant_quota_policy_) {
+        return;
+    }
+    for (const auto& target : tenant_quota_policy_->CollectEvictionTargets(
+             std::chrono::steady_clock::now())) {
+        const auto result =
+            EvictNamespaceMemory(target.tenant_id, target.target_bytes);
+        VLOG(1) << "[TENANT-EVICT-DONE] tenant=" << target.tenant_id
+                << " freed_bytes=" << result.freed_bytes
+                << " evicted_objects=" << result.evicted_objects;
+    }
 }
 
 WeightMetadataStore::Result<WeightRevisionMetadata>
@@ -6745,9 +6727,9 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
     const TenantId& normalized_tenant = ResolveRequestTenantId(tenant_id);
     // Held for the whole request, so the policy's control plane cannot revoke
     // the tenant between the admission and the write.
-    std::unique_ptr<AdmissionToken> admission;
-    if (policy_ != nullptr) {
-        auto admitted = policy_->AdmitWrite(normalized_tenant);
+    TenantQuotaPolicy::AdmissionGuard admission;
+    if (tenant_quota_policy_) {
+        auto admitted = tenant_quota_policy_->AdmitWrite(normalized_tenant);
         if (!admitted) {
             return tl::make_unexpected(admitted.error());
         }
@@ -7729,6 +7711,153 @@ std::vector<tl::expected<void, ErrorCode>> MasterService::BatchEvictDiskReplica(
             EvictDiskReplica(client_id, key, tenant_id, replica_type));
     }
     return results;
+}
+
+std::vector<tl::expected<void, ErrorCode>>
+MasterService::BatchEvictLocalDiskBuckets(
+    const UUID& client_id, const std::vector<std::string>& scoped_keys,
+    const std::vector<uint32_t>& bucket_ends) {
+    using Result = tl::expected<void, ErrorCode>;
+    if (!std::is_sorted(bucket_ends.begin(), bucket_ends.end()) ||
+        (bucket_ends.empty() ? 0 : bucket_ends.back()) != scoped_keys.size()) {
+        return std::vector<Result>(
+            bucket_ends.size(), tl::make_unexpected(ErrorCode::INVALID_PARAMS));
+    }
+
+    const eviction::LocalDiskUnitPolicy policy(
+        client_id,
+        {.managed_group =
+             [this](const std::string& group) {
+                 return weight_manager_.IsManagedGroup(group);
+             },
+         .readable = [this](const Replica& r) { return IsReplicaReadable(r); },
+         .kind_control =
+             [this](const ObjectMetadata& meta) {
+                 return KindEvictControl(meta);
+             },
+         .soft_pin_active =
+             [this](const eviction::Candidate& c) {
+                 return IsSoftPinActive(c.object, c.now);
+             },
+         .allow_soft_pinned = allow_evict_soft_pinned_objects_});
+    const auto target = [&policy](const Replica& r) {
+        return policy.Targets(r);
+    };
+    auto evict = [&](size_t begin, size_t end) -> Result {
+        if (begin == end) return {};
+        std::vector<std::pair<TenantId, std::string>> keys;
+        keys.reserve(end - begin);
+        for (size_t i = begin; i < end; ++i) {
+            auto [tenant, key] = TenantId::ParseScopedKey(scoped_keys[i]);
+            if (!tenant.IsValid() || key.empty()) {
+                return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+            }
+            keys.emplace_back(ResolveRequestTenantId(tenant), std::move(key));
+        }
+        // Normalize before deduplication: different wire keys may name
+        // the same slot when multi-tenancy is off.
+        std::sort(keys.begin(), keys.end());
+        keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+
+        std::shared_lock state_lock(master_state_mutex_);
+        std::deque<MetadataAccessorRW> victims;
+        for (const auto& [tenant, key] : keys) {
+            auto* ns = namespaces_.Lookup(tenant);
+            if (!ns) continue;
+            bool busy;
+            auto guard = ns->objects.TryWrite(key, &busy);
+            if (busy) {
+                return tl::make_unexpected(
+                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+            }
+            if (!guard || !guard->metadata().HasReplica(target)) continue;
+            victims.emplace_back(this, *ns, std::move(*guard));
+        }
+
+        // Hold every target through commit. A concurrent lookup of any
+        // target either grants its lease before this check or sees removal.
+        if (victims.empty()) return {};
+        const bool journal = ha_journal_.IsActive();
+        std::vector<std::vector<ReplicaID>> removed_ids;
+        if (journal) removed_ids.reserve(victims.size());
+        const auto now = eviction::Clock::now();
+        for (auto& victim : victims) {
+            auto plan = policy.Decide({victim.View(), now, /*fallback=*/false});
+            if (!plan) {
+                return tl::make_unexpected(
+                    plan.error() == eviction::SkipReason::kLeaseActive
+                        ? ErrorCode::OBJECT_HAS_LEASE
+                        : ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+            }
+            if (journal) removed_ids.push_back(std::move(plan->release));
+        }
+        if (journal) {
+            return JournalLocalDiskBucketEviction(victims, target,
+                                                  std::move(removed_ids));
+        }
+        for (auto& victim : victims) {
+            EraseReplicasWithCacheTotalAccounting(victim, target);
+            if (!victim.Get().IsValid()) victim.Erase();
+        }
+        return {};
+    };
+
+    std::vector<Result> results;
+    results.reserve(bucket_ends.size());
+    size_t begin = 0;
+    for (auto end : bucket_ends) {
+        results.push_back(evict(begin, end));
+        begin = end;
+    }
+    return results;
+}
+
+tl::expected<void, ErrorCode> MasterService::JournalLocalDiskBucketEviction(
+    std::deque<MetadataAccessorRW>& victims,
+    const std::function<bool(const Replica&)>& target,
+    std::vector<std::vector<ReplicaID>> removed_ids) {
+    // Admit the whole bucket to the journal before changing any replica.
+    auto reservation = ha_journal_.Reserve(victims.size());
+    if (!reservation) return tl::make_unexpected(reservation.error());
+    std::vector<OpLogEntry> entries;
+    entries.reserve(victims.size());
+    for (auto& victim : victims) {
+        const auto& meta = victim.Get();
+        auto& entry = entries.emplace_back();
+        entry.tenant_id = victim.GetTenantId().value();
+        entry.object_key = victim.GetKey();
+        auto remaining = BuildRemainingReplicaDescriptors(meta, target);
+        entry.op_type = remaining.empty() ? OpType::REMOVE : OpType::PUT_END;
+        if (!remaining.empty()) {
+            entry.payload = SerializeMetadataForOpLogFromReplicaDescriptors(
+                meta, remaining);
+        }
+    }
+    // CommitBatch copies its callback per entry but invokes those copies
+    // serially in journal order. Share one cursor for this bucket only.
+    struct Cleanup {
+        std::vector<std::vector<ReplicaID>> ids;
+        size_t next = 0;
+    };
+    auto cleanup = std::make_shared<Cleanup>();
+    cleanup->ids = std::move(removed_ids);
+    auto committed = reservation->Commit(
+        std::move(entries), [this, cleanup](const OpLogEntry& entry) {
+            if (cleanup->next >= cleanup->ids.size()) {
+                LOG(ERROR) << "Unexpected bucket eviction callback, sequence="
+                           << entry.sequence_id;
+                return;
+            }
+            FinalizeRemovedReplicasAfterDurable(entry,
+                                                cleanup->ids[cleanup->next++]);
+        });
+    if (!committed) return tl::make_unexpected(committed.error());
+    // Durable callbacks take the same key locks and will see these marks.
+    for (auto& victim : victims) {
+        victim.Get().VisitReplicas(target,
+                                   [](Replica& r) { r.mark_removed(); });
+    }
+    return {};
 }
 
 tl::expected<CopyStartResponse, ErrorCode> MasterService::CopyStart(
@@ -10533,9 +10662,7 @@ void MasterService::EvictionThreadFunc() {
         // The namespace policy's own round, such as a tenant over its OWN
         // watermark while the pool is still under the pool-wide one, so it is
         // not gated on the pool-level condition having fired.
-        if (policy_ != nullptr) {
-            policy_->OnMaintenance();
-        }
+        RunTenantEviction();
 
 #ifdef USE_NOF
         if (std::chrono::steady_clock::now() >= next_nof_eviction_time) {

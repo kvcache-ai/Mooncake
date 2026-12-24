@@ -56,7 +56,7 @@ if(USE_CUDA)
   find_package(CUDAToolkit REQUIRED)
   add_executable(cuda_ipc_buffer_test cuda_ipc_buffer_test.cpp)
   target_link_libraries(cuda_ipc_buffer_test
-                        PRIVATE mooncake_store CUDA::cuda_driver CUDA::cudart)
+                        PRIVATE mooncake_store ${CMAKE_DL_LIBS} CUDA::cudart)
   add_test(NAME cuda_ipc_buffer_test COMMAND cuda_ipc_buffer_test)
   set_tests_properties(cuda_ipc_buffer_test PROPERTIES SKIP_RETURN_CODE 77
                                                        TIMEOUT 60)
@@ -90,6 +90,32 @@ add_store_test(real_client_heartbeat_test real_client_heartbeat_test.cpp)
 add_store_test(real_client_heartbeat_progress_test
                real_client_heartbeat_progress_test.cpp)
 add_store_test(real_client_direct_read_test real_client_direct_read_test.cpp)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  find_package(
+    Python3
+    COMPONENTS Interpreter
+    REQUIRED)
+  add_executable(ssd_fallback_node ssd_fallback_node.cpp)
+  target_link_libraries(
+    ssd_fallback_node PRIVATE mooncake_store transfer_engine asio_shared
+                              gflags::gflags)
+  foreach(read_mode single batch)
+    foreach(fault pause crash)
+      set(test_name ssd_fallback_${read_mode}_${fault})
+      add_test(
+        NAME ${test_name}
+        COMMAND
+          ${Python3_EXECUTABLE}
+          ${CMAKE_CURRENT_SOURCE_DIR}/ssd_fallback_test.py --master
+          $<TARGET_FILE:mooncake_master> --node
+          $<TARGET_FILE:ssd_fallback_node> --work-dir
+          ${CMAKE_CURRENT_BINARY_DIR}/${test_name} --read-mode ${read_mode}
+          --fault ${fault})
+      set_tests_properties(${test_name} PROPERTIES TIMEOUT 150 ENVIRONMENT
+                                                   "MOONCAKE_STORE_CHECKSUM=1")
+    endforeach()
+  endforeach()
+endif()
 add_store_test(local_shm_conflict_test local_shm_conflict_test.cpp)
 add_store_test(ranged_disk_lease_test ranged_disk_lease_test.cpp)
 add_store_test(registered_pinned_memory_test registered_pinned_memory_test.cpp)
@@ -497,6 +523,7 @@ add_store_test(nvme_kv_object_store_test nvme_kv/object_store_test.cpp)
 add_store_test(shared_nvme_kv_key_test shared_nvme_kv_key_test.cpp)
 add_store_test(storage_backend_test storage_backend_test.cpp)
 add_store_test(sharded_map_test sharded_map_test.cpp)
+add_store_test(incremental_node_map_test incremental_node_map_test.cpp)
 add_store_test(bucket_direct_write_test bucket_direct_write_test.cpp)
 if(TARGET Mooncake::liburing)
   target_compile_definitions(bucket_direct_write_test PRIVATE USE_URING)

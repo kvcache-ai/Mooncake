@@ -167,6 +167,32 @@ class AscendDirectTransport : public Transport {
         uint64_t remote_buf_end = 0;
     };
 
+    // Handles from HixlEngine (e.g. sequential RoCE TransferReq IDs 0x1, 0x2,
+    // ...) and LocalCopyEngine (monotonic synthetic handles 0x1, 0x2, ...) live
+    // in independent per-engine namespaces. Keying groups_ on (handle,
+    // engine_idx, local_copy) prevents concurrent groups from colliding.
+    struct GroupKey {
+        void* handle = nullptr;
+        size_t engine_idx = 0;
+        bool local_copy = false;
+
+        bool operator==(const GroupKey& other) const {
+            return handle == other.handle && engine_idx == other.engine_idx &&
+                   local_copy == other.local_copy;
+        }
+    };
+
+    struct GroupKeyHash {
+        size_t operator()(const GroupKey& key) const noexcept {
+            size_t h = std::hash<void*>{}(key.handle);
+            h ^= std::hash<size_t>{}(key.engine_idx) + 0x9e3779b97f4a7c15ULL +
+                 (h << 6) + (h >> 2);
+            h ^= static_cast<size_t>(key.local_copy) + 0x9e3779b97f4a7c15ULL +
+                 (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+
     struct GroupState {
         TransferStatusEnum status = TransferStatusEnum::PENDING;
         size_t engine_idx = 0;
@@ -209,10 +235,11 @@ class AscendDirectTransport : public Transport {
     Status resolveRequestWithSegment(const Request& request,
                                      PreparedRequest& prepared,
                                      SegmentDesc* desc, size_t local_engine_idx,
-                                     const HixlNameResolver* resolver,
+                                     HixlNameResolver& resolver,
+                                     bool& resolver_initialized,
+                                     bool& same_host,
                                      std::vector<size_t>& candidate_scratch,
-                                     SegmentResolveCache& cache,
-                                     bool same_host = true) const;
+                                     SegmentResolveCache& cache) const;
     const std::string& selectRemoteHixl(const HixlNameResolver& resolver,
                                         uint64_t dest_addr, size_t length,
                                         size_t local_engine_idx,
@@ -225,12 +252,13 @@ class AscendDirectTransport : public Transport {
                     size_t local_engine_idx, bool write,
                     const std::vector<HixlTask*>& tasks);
     void startLocalCopy(HixlSubBatch* batch, size_t local_engine_idx,
-                        bool write, const std::vector<HixlTask*>& tasks,
+                        bool write, std::vector<HixlTask*> tasks,
                         bool use_mapped_remote = false);
     void failLocalCopyStream(size_t engine_idx, TransferStatusEnum status);
-    void markGroupHandles(const std::vector<void*>& handles,
+    void markGroupHandles(size_t engine_idx, const std::vector<void*>& handles,
                           TransferStatusEnum status);
-    bool finalizeGroupLocked(void* handle, TransferStatusEnum terminal_status,
+    bool finalizeGroupLocked(const GroupKey& key,
+                             TransferStatusEnum terminal_status,
                              void** local_release_handle = nullptr,
                              size_t* local_release_engine = nullptr,
                              bool allow_disconnecting = false);
@@ -249,6 +277,9 @@ class AscendDirectTransport : public Transport {
 
     friend class AscendDirectTransportTestPeer;
 
+    // Monotonic instance ID used to key the thread-local poll cache without
+    // ABA collisions if a destroyed transport's address is later reused.
+    const uint64_t transport_id_;
     bool installed_{false};
     std::string local_segment_name_;
     std::string local_boot_id_;
@@ -288,7 +319,7 @@ class AscendDirectTransport : public Transport {
     bool fail_local_copy_publish_{false};
 
     std::mutex req_mutex_;
-    std::unordered_map<void*, GroupState> groups_;
+    std::unordered_map<GroupKey, GroupState, GroupKeyHash> groups_;
     std::map<std::pair<size_t, std::string>, std::vector<void*>> route_groups_;
 
     struct LocalMemRange {
@@ -296,9 +327,21 @@ class AscendDirectTransport : public Transport {
         bool is_host = false;
     };
 
+    struct LocalRangeSnapshotEntry {
+        uint64_t addr = 0;
+        uint64_t length = 0;
+        bool is_host = false;
+    };
+
     mutable std::mutex local_mem_mutex_;
     std::unordered_map<uint64_t, LocalMemRange> local_mem_ranges_;
+    std::shared_ptr<const std::vector<LocalRangeSnapshotEntry>>
+        local_ranges_snapshot_;
     std::unordered_map<uint64_t, HostPinHandle> addr_to_host_pins_;
+
+    void rebuildLocalRangesSnapshotLocked();
+    std::shared_ptr<const std::vector<LocalRangeSnapshotEntry>>
+    localRangesSnapshot() const;
 
     void pinHostMemoryForAddrLocked(void* addr, size_t length,
                                     void* acl_context);
