@@ -18,8 +18,10 @@ import json
 import os
 import socket
 import subprocess
+import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.request import Request, urlopen
 
@@ -328,6 +330,34 @@ def test_query_rank_keys_match_http(conductor_endpoints, rank):
             assert client.unregister("rank-test", dp_rank=rank) == -2001
         finally:
             client.close()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux listen(0) backlog semantics")
+@pytest.mark.parametrize("timeouts", [(-1, -1), (100, 300)])
+@pytest.mark.parametrize("replace", [False, True])
+def test_cancel_connecting_pool_clients(timeouts, replace):
+    # The seed fills the accept queue. New connections cannot complete until
+    # we release the listener, including any started after cancellation.
+    with ThreadPoolExecutor(max_workers=17) as workers, socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(0)
+        client = ConductorClient()
+        assert client.setup(f"127.0.0.1:{listener.getsockname()[1]}", *timeouts) == 0
+        start = threading.Barrier(17, timeout=5)
+
+        def query():
+            start.wait()
+            return client.query("m", block_size=16, token_ids=[1])["ret"]
+
+        calls = [workers.submit(query) for _ in range(16)]
+        start.wait()
+        stop = (
+            workers.submit(client.setup, "bad", -1, -1)
+            if replace
+            else workers.submit(client.close)
+        )
+        assert stop.result(timeout=2) == (-600 if replace else 0)
+        assert all(call.result(timeout=2) < 0 for call in calls)
 
 
 def test_lifecycle_and_health_check_release_gil(conductor_server):

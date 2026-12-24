@@ -4,12 +4,16 @@
 // include that disappears under ASIO_SEPARATE_COMPILATION (top-level build).
 #include <csignal>
 
+#include <asio/as_tuple.hpp>
+#include <asio/bind_executor.hpp>
+#include <asio/use_future.hpp>
 #include <async_simple/coro/SyncAwait.h>
 #include <ylt/coro_rpc/impl/coro_rpc_client.hpp>
 
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -33,6 +37,48 @@ auto RunOnClientExecutor(coro_rpc::coro_rpc_client& c, LazyType&& lazy) {
         return async_simple::coro::syncAwait(std::forward<LazyType>(lazy));
     }
     return async_simple::coro::syncAwait(std::forward<LazyType>(lazy), &ex);
+}
+
+coro_rpc::err_code ConnectFresh(coro_rpc::coro_rpc_client& client,
+                                const std::string& host,
+                                const std::string& port,
+                                std::chrono::milliseconds timeout) {
+    using namespace std::chrono;
+    using Tcp = asio::ip::tcp;
+    // Resolve every attempt, including retries. A running getaddrinfo may
+    // outlive cancellation, so its completion owns only the result promise.
+    const auto start = steady_clock::now();
+    Tcp::resolver resolver(client.get_executor().get_asio_executor());
+    auto result = resolver.async_resolve(
+        host, port,
+        asio::bind_executor(resolver.get_executor(),
+                            asio::as_tuple(asio::use_future)));
+    auto remaining = timeout;
+    constexpr auto slice = milliseconds(20);
+    for (;;) {
+        if (client.has_closed()) return coro_rpc::errc::not_connected;
+        const auto status = result.wait_for(
+            timeout.count() < 0 ? slice : std::min(slice, remaining));
+        if (timeout.count() >= 0) {
+            remaining = timeout - duration_cast<milliseconds>(
+                                      steady_clock::now() - start);
+            if (remaining.count() <= 0) return coro_rpc::errc::timed_out;
+        }
+        if (status == std::future_status::ready) break;
+    }
+    auto [ec, addresses] = result.get();
+    if (ec || addresses.empty()) return coro_rpc::errc::not_connected;
+    std::vector<Tcp::endpoint> endpoints;
+    for (const auto& entry : addresses) endpoints.push_back(entry.endpoint());
+
+    // YLT clears has_closed on entry and can reopen a closed socket after
+    // its own async_resolve. Check and start connect on the close executor
+    // with a nonempty endpoint list so there is no suspension between them.
+    auto connect = [&]() -> async_simple::coro::Lazy<coro_rpc::err_code> {
+        if (client.has_closed()) co_return coro_rpc::errc::not_connected;
+        co_return co_await client.connect(host, port, remaining, &endpoints);
+    };
+    return RunOnClientExecutor(client, connect());
 }
 
 // Wait on cv with an overflow-safe timeout budget in milliseconds.
@@ -118,21 +164,6 @@ struct ConductorClient::Impl {
         }
     }
 
-    static void CancelClientOnExecutorNoexcept(
-        const std::shared_ptr<coro_rpc::coro_rpc_client>& c) noexcept {
-        if (!c) return;
-        try {
-            auto ex = c->get_executor().get_asio_executor();
-            asio::dispatch(ex, [c] {
-                try {
-                    c->close();
-                } catch (...) {
-                }
-            });
-        } catch (...) {
-        }
-    }
-
     void RemoveActiveClientLocked(
         const coro_rpc::coro_rpc_client* ptr) noexcept {
         for (size_t i = 0; i < active_clients.size(); ++i) {
@@ -188,28 +219,11 @@ struct ConductorClient::Impl {
         for (auto& entry : idle_to_close) {
             if (entry.client) DrainClientNoexcept(*entry.client);
         }
-        idle_to_close.clear();
-        for (auto& c : active_to_cancel) {
-            CancelClientOnExecutorNoexcept(c);
-        }
-        active_to_cancel.clear();
-
-        // Wait until all active calls drain, cancelling any in-flight sockets
-        // that finished registering while CloseLocked was starting.
+        // Both checkout and fresh registration check the generation under
+        // mu. No more clients can join this snapshot after disconnection.
+        for (auto& c : active_to_cancel) DrainClientNoexcept(*c);
         std::unique_lock lock(mu);
-        while (active_calls > 0) {
-            active_to_cancel = active_clients;
-            if (cv.wait_for(lock, std::chrono::milliseconds(20),
-                            [this] { return active_calls == 0; })) {
-                break;
-            }
-            lock.unlock();
-            for (auto& c : active_to_cancel) {
-                CancelClientOnExecutorNoexcept(c);
-            }
-            active_to_cancel.clear();
-            lock.lock();
-        }
+        cv.wait(lock, [this] { return active_calls == 0; });
     }
 
     void FinishCall(std::shared_ptr<coro_rpc::coro_rpc_client> c, uint64_t gen,
@@ -299,7 +313,8 @@ tl::expected<void, ErrorCode> ConductorClient::Setup(
 
     {
         std::lock_guard lock(impl_->mu);
-        impl_->host = std::move(host);
+        // Use YLT's normalized host (notably for bracketed IPv6).
+        impl_->host = seeded.front().client->get_host();
         impl_->port = std::move(port);
         impl_->connect_timeout_ms = connect_timeout_ms;
         impl_->request_timeout_ms = request_timeout_ms;
@@ -417,10 +432,8 @@ tl::expected<Ret, ErrorCode> Invoke(ImplT& impl, const Args&... args) {
             client = std::move(fresh);
             impl.active_clients.push_back(client);
         }
-        auto ec = RunOnClientExecutor(
-            *client,
-            client->connect(host, port,
-                            std::chrono::milliseconds(connect_timeout_ms)));
+        auto ec = ConnectFresh(*client, host, port,
+                               std::chrono::milliseconds(connect_timeout_ms));
         if (ec) {
             return tl::make_unexpected(ec == coro_rpc::errc::timed_out
                                            ? ErrorCode::RPC_TIMEOUT
