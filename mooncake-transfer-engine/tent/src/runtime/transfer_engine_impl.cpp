@@ -2633,6 +2633,7 @@ MergeResult mergeRequests(const std::vector<Request>& requests,
             last.intent_type != curr.intent_type) {
             return false;
         }
+        if (last.deadline_ns != curr.deadline_ns) return false;
         // A merged request carries one producer dependency; mixing events
         // would drop the ordering of the other half.
         if (last.producer_event != curr.producer_event) return false;
