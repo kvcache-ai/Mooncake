@@ -1169,7 +1169,8 @@ tl::expected<size_t, ErrorCode> UringFile::read_aligned(void* buffer,
 // ---------------------------------------------------------------------------
 
 tl::expected<void, ErrorCode> UringFile::batch_read(ReadDesc* descs, int cnt) {
-    if (cnt <= 0) return make_error<void>(ErrorCode::FILE_INVALID_BUFFER);
+    if (!descs || cnt <= 0)
+        return make_error<void>(ErrorCode::FILE_INVALID_BUFFER);
     std::vector<BatchReadItem> items(static_cast<size_t>(cnt));
     for (int i = 0; i < cnt; ++i) {
         items[i] = BatchReadItem{this, &descs[i]};

@@ -2361,6 +2361,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
     auto read_one_disk =
         [this](int disk_index, const std::vector<DiskBucketEntry>& disk_buckets)
         -> tl::expected<void, ErrorCode> {
+#ifdef USE_URING
         // The reads of several buckets of this disk are issued together, so
         // that they are in flight at once. At most kMaxOpenBucketFiles files
         // are open at a time: the ring's window holds 32 reads, so more open
@@ -2479,6 +2480,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
             uring_files.clear();  // closes the group's files
             return {};
         };
+#endif
 
         for (const auto& [bucket_id, read_plans_ptr] : disk_buckets) {
             const auto& read_plans = *read_plans_ptr;
@@ -2531,8 +2533,10 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
                 }
             }
         }
+#ifdef USE_URING
         auto group_result = read_uring_group();
         if (!group_result) return group_result;
+#endif
         return {};
     };
 
