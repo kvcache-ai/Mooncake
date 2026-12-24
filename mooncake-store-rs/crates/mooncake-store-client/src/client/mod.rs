@@ -12,37 +12,42 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+mod allocator;
+mod publication;
+use allocator::ReadPinRegistry;
 use mooncake_store_core::ALLOCATION_LIFECYCLE_CLOCK_CAPABILITY;
 use mooncake_store_core::{
-    AllocationRouteIdentity, CasResult, ClientEndpointSet, ClientEpoch, ClientLease,
-    ClientLifecycleState, ClientRuntimeId, ClientStableId, ColdTierDeviceRecord,
-    ColdTierDeviceState, ColdTierDeviceUpdate, CompatibilityDescriptor, HandoffKind, HandoffPlan,
-    LogicalObjectId, MetadataBackend, NamespaceScope, ObjectKey, ObjectRoute, ReplicaRoute,
-    ReplicaTier, Result, RouteCasRequest, RouteControlMode, RouteDirectory, RoutePolicy,
-    RoutePolicyDomain, RouteState, RouteVersion, SegmentAnnouncement, SegmentLifecycleState,
-    SegmentName, SegmentTargetChunk, StoreError, TenantObjectAccountingState,
-    TenantPlacementPolicy, TenantPolicyScope, TenantPolicySpec, TenantQuotaFinalizeRequest,
-    TenantQuotaPolicy, TenantQuotaReservationRequest,
+    AllocationRouteIdentity, ClientEndpointSet, ClientEpoch, ClientLease, ClientLifecycleState,
+    ClientRuntimeId, ClientStableId, ColdTierDeviceRecord, ColdTierDeviceState,
+    ColdTierDeviceUpdate, CompatibilityDescriptor, HandoffKind, HandoffPlan, LogicalObjectId,
+    NamespaceScope, ObjectKey, ObjectRoute, ReplicaRoute, ReplicaTier, Result, RouteControlMode,
+    RouteState, RouteVersion, SegmentAnnouncement, SegmentLifecycleState, SegmentName,
+    SegmentTargetChunk, StoreError, TenantPlacementPolicy, TenantPolicySpec, TenantQuotaPolicy,
+    TenantQuotaReservationRequest,
 };
+use mooncake_store_core::{RouteUpdate as RouteCasRequest, RouteUpdateResult as CasResult};
 pub(crate) use mooncake_store_lifecycle::SharedSuspectRuntimeCache;
 use mooncake_store_lifecycle::{
     filter_live_client_leases, shared_suspect_runtime_cache, LiveMembership, MembershipSyncHandle,
     NodeLifecycle, RouteWriteGate, RouteWritePermit,
 };
-use mooncake_store_route::{RouteHitReporter, RouteOperations};
+use mooncake_store_route::policy::{
+    bootstrap_route_policy, resolve_effective_tenant_policy, route_topk_from_tenant_spec,
+};
+use mooncake_store_route::quota::{QuotaOperation, QuotaPolicyCache, TenantQuota};
+use mooncake_store_route::{RouteDirectory, RouteHitReporter, RouteOperations};
 use mooncake_store_rs_transport::{
     Opcode, SegmentBuffer, SegmentInfo, TentEngine, TransferBatchHints, TransferPacingMode,
     TransferRequest,
 };
 use parking_lot::Mutex;
+use publication::Publication;
 use tracing::{debug, info, info_span, trace, warn};
 
-use crate::control_plane::pb;
-use crate::control_plane::{
-    control_address_label, AllocatorService, ControlPlaneClient, ControlPlaneHandle,
-    DeletePendingEntry, EvictionService, MigrationExecutionStatus, MigrationService, ReleaseOp,
-    ReserveSpecificOp, RouteTrafficReport, UnsupportedColdTierControlService,
-};
+use mooncake_store_route::reporting::{AsyncReplicaTrackHandle, AsyncRouteHitReportHandle};
+mod remote;
+use remote::{ColdDeleteTarget, DeletePendingEntry, RemoteAccess};
+
 use crate::memory::{
     execute_copy_instructions, LocalMemoryConfig, LocalMemoryState, PreparedCopy, RegionAllocation,
     ScratchReservation, StorageExtentInfo, StorageRegionSlice, StorageSegmentSpec,
@@ -71,12 +76,8 @@ const DEFAULT_REQUEST_TIMEOUT_CAP: Duration = Duration::from_secs(60);
 const DEFAULT_REQUEST_FAILOVER_SLACK: Duration = Duration::from_millis(250);
 const DEFAULT_REQUEST_THROUGHPUT_FLOOR_BYTES_PER_SEC: u64 = 32 * 1024 * 1024;
 const DEFAULT_ROUTE_REFRESH_RETRY_DELAY: Duration = Duration::from_millis(25);
-const DEFAULT_REMOTE_COLD_RESTORE_RECHECK_DELAY: Duration = Duration::from_millis(10);
 const DEFAULT_PUT_WRITE_RETRY_LIMIT: usize = 4;
 const DEFAULT_SEGMENT_PUBLISH_LEASE_TTL_MS: u64 = 30_000;
-const DEFAULT_TENANT_QUOTA_RESERVATION_TTL_MS: u64 = 60_000;
-const DEFAULT_TENANT_POLICY_CACHE_TTL_MS: u64 = 1_000;
-const DEFAULT_TENANT_POLICY_CACHE_IDLE_TTL_MS: u64 = 30_000;
 const DEBUG_PER_KEY_SAMPLE_MODULUS: u64 = 128;
 const STABLE_PHASE_HASH_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const STABLE_PHASE_HASH_PRIME: u64 = 0x0000_0001_0000_01b3;
@@ -99,22 +100,34 @@ const REQUEST_TIMEOUT_ENV: &str = "MC_STORE_RS_REQUEST_TIMEOUT_MS";
 
 type SharedLifecycleState = Arc<NodeLifecycle>;
 
-#[derive(Clone, Debug)]
-struct TenantQuotaPolicyCacheEntry {
-    version: Option<u64>,
-    quota: Option<TenantQuotaPolicy>,
-    refreshed_at_ms: u64,
-    last_accessed_ms: u64,
+fn record_quota_event(operation: QuotaOperation, outcome: &'static str) {
+    match operation {
+        QuotaOperation::Reserve => registry::record_tenant_quota_reservation(outcome),
+        QuotaOperation::Finalize => registry::record_tenant_quota_finalize(outcome),
+        QuotaOperation::Abort => registry::record_tenant_quota_abort(outcome),
+        QuotaOperation::Evict => registry::record_tenant_local_eviction(outcome),
+    }
 }
 
 include!("types.rs");
 include!("cold_tier_types.rs");
-include!("builder.rs");
+mod builder;
+pub mod migration;
+#[cfg(test)]
+use builder::startup_prewarm_delay;
+use builder::HelperClientFactory;
+pub use builder::StoreClientBuilder;
+use migration::{LocalMigrationAdapter, LocalMigrationExecutionContext, NodeMigrations};
+#[cfg(test)]
+use migration::{MigrationExecutionRecord, MigrationWorkItem};
+use mooncake_store_lifecycle::{NodeReachability, NodeRegistry};
 include!("state_core.rs");
 include!("membership_sync.rs");
 include!("state_adapters.rs");
 include!("state_store.rs");
 include!("helpers.rs");
+mod deletion;
+use deletion::RouteDeleteAction;
 mod reclaim;
 use reclaim::{ReclaimQueue, ReclaimToken};
 
@@ -141,14 +154,20 @@ use self::cold_tier::{
 };
 #[cfg(test)]
 use self::cold_tier::{backend_store_cold_payload_batch, restore_payload_from_cold_backing};
+use cold_tier::{refresh_cold_tier_device_cache, ColdTierDeviceManager};
 
 type SharedRouteWriteGate = Arc<RouteWriteGate>;
 
 pub struct StoreClient {
-    metadata: Arc<dyn MetadataBackend>,
+    nodes: NodeRegistry,
+    reachability: NodeReachability,
+    route_namespace: String,
+    bound_tenant: Option<String>,
+    helpers: HelperClientFactory,
     route_directory: Arc<dyn RouteDirectory>,
-    _control_plane: ControlPlaneHandle,
-    control_client: Arc<ControlPlaneClient>,
+    peer_server: remote::PeerServer,
+    migrations: Arc<NodeMigrations>,
+    remote: RemoteAccess,
     allocator: Arc<Mutex<LocalAllocatorState>>,
     storage_owner: Arc<StorageOwnerState>,
     lease: ClientLease,
@@ -173,8 +192,7 @@ pub struct StoreClient {
     route_write_gate: SharedRouteWriteGate,
     startup_activation: mooncake_store_lifecycle::StartupActivation,
     heartbeat_recovery: mooncake_store_lifecycle::DirectHeartbeatRecovery,
-    tenant_quota_reservation_counter: Arc<AtomicU64>,
-    namespace_quota: Option<NamespaceQuota>,
+    tenant_quota: Arc<TenantQuota>,
     execution_fairness: Option<ExecutionFairness>,
     bandwidth_shaping: Option<BandwidthShaping>,
     allocation_lifecycle: AllocationLifecycleConfig,

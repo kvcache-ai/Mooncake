@@ -1,14 +1,14 @@
 use super::super::{
-    cold_tier_device_id, current_time_ms, refresh_cold_tier_device_cache, registry, CasResult,
-    ColdBackingIdentity, ColdObjectWrite, ColdTierCleanupGuard, ColdTierCleanupManager,
-    ColdTierDeviceRecord, ColdTierOffloadManager, ColdTierOffloadMode,
-    ColdTierOffloadPriorityConfig, ColdTierOffloadRunGuard, ColdTierPendingOffloadPolicy,
-    FreeSchedulerState, ObjectKey, ObjectRoute, OperationTracker, PendingOffloadCasContext,
-    PendingOffloadCasOutcome, PendingOffloadEntry, PendingOffloadKey,
-    PendingOffloadMaterialization, PendingOffloadPayload, PendingOffloadPrepareOutcome,
-    PendingOffloadQueue, PendingOffloadQueueSnapshot, PendingOffloadReadyRoute,
-    PersistentStorageBackend, Result, RouteCasRequest, RouteState, RouteVersion, StorageOwnerState,
-    StoreError, DEFAULT_PENDING_OFFLOAD_RETRY_BASE_MS, DEFAULT_PENDING_OFFLOAD_RETRY_MAX_MS,
+    cold_tier_device_id, current_time_ms, registry, CasResult, ColdBackingIdentity,
+    ColdObjectWrite, ColdTierCleanupGuard, ColdTierCleanupManager, ColdTierDeviceRecord,
+    ColdTierOffloadManager, ColdTierOffloadMode, ColdTierOffloadPriorityConfig,
+    ColdTierOffloadRunGuard, ColdTierPendingOffloadPolicy, FreeSchedulerState, ObjectKey,
+    ObjectRoute, OperationTracker, PendingOffloadCasContext, PendingOffloadCasOutcome,
+    PendingOffloadEntry, PendingOffloadKey, PendingOffloadMaterialization, PendingOffloadPayload,
+    PendingOffloadPrepareOutcome, PendingOffloadQueue, PendingOffloadQueueSnapshot,
+    PendingOffloadReadyRoute, PersistentStorageBackend, Result, RouteCasRequest, RouteState,
+    RouteVersion, StorageOwnerState, StoreError, DEFAULT_PENDING_OFFLOAD_RETRY_BASE_MS,
+    DEFAULT_PENDING_OFFLOAD_RETRY_MAX_MS,
 };
 use super::{
     backend_remove_cold_payload, backend_remove_pending_source, backend_store_cold_payload_batch,
@@ -482,13 +482,13 @@ fn prepare_pending_offload_entries_partitioned(
         }
     };
     let devices = if storage_owner.cold_tier_devices.has_any_local_backend() {
-        let devices = match storage_owner.cold_tier_devices.devices.lock().snapshot() {
+        let cached = storage_owner.cold_tier_devices.devices.lock().snapshot();
+        let devices = match cached {
             Some(devices) => devices,
-            None => match refresh_cold_tier_device_cache(
-                storage_owner.metadata.as_ref(),
-                &storage_owner.cold_tier_devices.devices,
-                "cold_tier_device_snapshot_offload_prepare",
-            ) {
+            None => match storage_owner
+                .cold_tier_devices
+                .refresh_device_cache("cold_tier_device_snapshot_offload_prepare")
+            {
                 Ok(devices) => devices,
                 Err(error) => {
                     for entry in entries {
@@ -705,9 +705,8 @@ pub(in super::super) fn prepare_pending_offload_entry(
             update.expected_updated_at_ms = Some(device.updated_at_ms);
             update.state = Some(mooncake_store_core::ColdTierDeviceState::Full);
             let updated = storage_owner
-                .metadata
-                .as_ref()
-                .update_cold_tier_device(device_id, update)?;
+                .cold_tier_devices
+                .update_device(device_id, update)?;
             storage_owner.cold_tier_devices.upsert(updated);
             return Ok(PendingOffloadPrepareOutcome::Retry(entry));
         }
@@ -1544,9 +1543,8 @@ fn record_failed_pending_offload_write(
         update.failure_count = Some(device.failure_count.saturating_add(1));
         update.last_error = Some(Some(error.to_string()));
         let _ = storage_owner
-            .metadata
-            .as_ref()
-            .update_cold_tier_device(cold_tier_device_id(&prepared.cold_backing), update);
+            .cold_tier_devices
+            .update_device(cold_tier_device_id(&prepared.cold_backing), update);
     }
     registry::record_cold_tier_operation(
         "offload",
@@ -1612,14 +1610,13 @@ fn rebuild_pending_offload_queue_with(
     let device_ids = storage_owner.cold_tier_devices.local_device_ids();
     let mut queue = PendingOffloadQueue::new(offload_priority);
     for device_id in device_ids {
-        let routes = storage_owner
-            .metadata
-            .as_ref()
-            .list_object_routes_by_cold_backing(&mooncake_store_core::ColdBackingRouteFilter {
+        let routes = storage_owner.route_ops.list_routes_by_cold_backing(
+            &mooncake_store_core::ColdBackingRouteFilter {
                 device_id: Some(device_id.clone()),
                 state: Some(mooncake_store_core::ColdBackingState::PendingOffload),
                 ..mooncake_store_core::ColdBackingRouteFilter::default()
-            })?;
+            },
+        )?;
         for route in routes {
             let Some(cold_backing) = route.cold_backing.as_ref() else {
                 continue;

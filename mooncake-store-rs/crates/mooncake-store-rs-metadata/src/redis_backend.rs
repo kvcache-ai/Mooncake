@@ -1,4 +1,5 @@
 mod cold_tier;
+mod route_store;
 
 use std::error::Error;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -7,11 +8,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mooncake_store_core::error::QuotaKind;
 use mooncake_store_core::{
-    CasResult, ClientEpoch, ClientLease, ClientLifecycleState, ClientRuntimeId, ClientStableId,
-    ColdBackingRouteFilter, ColdTierDeviceFilter, ColdTierDeviceRecord, ColdTierDeviceUpdate,
-    ColdTierPutDeviceResult, ColdTierUsageDelta, HandoffPlan, MetadataBackend,
-    NofBackingRouteFilter, ObjectKey, ObjectRoute, Result, RoutePolicy, RoutePolicyDomain,
-    RouteVersion, SegmentAnnouncement, SegmentLifecycleState, SegmentName, StoreError,
+    ClientEpoch, ClientLease, ClientLifecycleState, ClientRuntimeId, ClientStableId,
+    ColdTierDeviceFilter, ColdTierDeviceRecord, ColdTierDeviceUpdate, ColdTierPutDeviceResult,
+    ColdTierUsageDelta, HandoffPlan, MetadataBackend, ObjectKey, Result, RoutePolicy,
+    RoutePolicyDomain, SegmentAnnouncement, SegmentLifecycleState, SegmentName, StoreError,
     TenantObjectAccounting, TenantObjectAccountingState, TenantPolicy, TenantPolicyScope,
     TenantQuotaAbortOutcome, TenantQuotaFinalizeOutcome, TenantQuotaFinalizeRequest,
     TenantQuotaReservation, TenantQuotaReservationOutcome, TenantQuotaReservationRequest,
@@ -28,65 +28,6 @@ use crate::keyspace::{
 };
 use crate::segment_state::StoredSegmentState;
 use crate::MetadataKeyspace;
-
-const CAS_OBJECT_ROUTE_SCRIPT: &str = r#"
-local key = KEYS[1]
-local index = KEYS[2]
-local old_state_index = KEYS[3]
-local old_owner_index = KEYS[4]
-local new_state_index = KEYS[5]
-local new_owner_index = KEYS[6]
-local expected = ARGV[1]
-local next_version = ARGV[2]
-local payload = ARGV[3]
-local has_old_state_index = ARGV[4]
-local has_old_owner_index = ARGV[5]
-local has_new_state_index = ARGV[6]
-local has_new_owner_index = ARGV[7]
-local old_device_index_count = tonumber(ARGV[8])
-local new_device_index_count = tonumber(ARGV[9])
-local old_nof_index_count = tonumber(ARGV[10])
-local new_nof_index_count = tonumber(ARGV[11])
-local current_payload = redis.call('HGET', key, 'payload')
-local current_version = redis.call('HGET', key, 'version')
-if expected == '__none__' then
-    if current_payload then
-        return {0, current_payload}
-    end
-else
-    if (not current_version) or current_version ~= expected then
-        return {0, current_payload or ''}
-    end
-end
-if has_old_state_index == '1' then redis.call('SREM', old_state_index, key) end
-if has_old_owner_index == '1' then redis.call('SREM', old_owner_index, key) end
-local old_device_index_offset = 6
-for i = 1, old_device_index_count do
-    redis.call('SREM', KEYS[old_device_index_offset + i], key)
-end
-local old_nof_index_offset = old_device_index_offset + old_device_index_count
-for i = 1, old_nof_index_count do
-    redis.call('SREM', KEYS[old_nof_index_offset + i], key)
-end
-if payload == '__delete__' then
-    redis.call('DEL', key)
-    redis.call('SREM', index, key)
-    return {1, ''}
-end
-redis.call('HSET', key, 'version', next_version, 'payload', payload)
-redis.call('SADD', index, key)
-if has_new_state_index == '1' then redis.call('SADD', new_state_index, key) end
-if has_new_owner_index == '1' then redis.call('SADD', new_owner_index, key) end
-local new_device_index_offset = old_nof_index_offset + old_nof_index_count
-for i = 1, new_device_index_count do
-    redis.call('SADD', KEYS[new_device_index_offset + i], key)
-end
-local new_nof_index_offset = new_device_index_offset + new_device_index_count
-for i = 1, new_nof_index_count do
-    redis.call('SADD', KEYS[new_nof_index_offset + i], key)
-end
-return {1, payload}
-"#;
 
 const PRUNE_MISSING_TENANT_POLICY_INDEX_SCRIPT: &str = r#"
 local index_key = KEYS[1]
@@ -1464,20 +1405,8 @@ fn scan_keys_bounded(
     )))
 }
 
-impl MetadataBackend for RedisMetadataBackend {
-    fn route_namespace(&self) -> String {
-        self.route_namespace.clone()
-    }
-
-    fn bound_tenant(&self) -> Option<&str> {
-        self.keyspace.bound_tenant()
-    }
-
-    fn backend_kind(&self) -> &'static str {
-        "redis"
-    }
-
-    fn for_tenant(&self, tenant: &str) -> Option<Arc<dyn MetadataBackend>> {
+impl RedisMetadataBackend {
+    fn tenant_view(&self, tenant: &str) -> Option<Arc<Self>> {
         if self
             .bound_tenant()
             .is_some_and(|bound_tenant| bound_tenant != tenant)
@@ -1501,6 +1430,25 @@ impl MetadataBackend for RedisMetadataBackend {
             route_namespace,
             tenant_quota_terminal_ttl: self.tenant_quota_terminal_ttl,
         }))
+    }
+}
+
+impl MetadataBackend for RedisMetadataBackend {
+    fn route_namespace(&self) -> String {
+        self.route_namespace.clone()
+    }
+
+    fn bound_tenant(&self) -> Option<&str> {
+        self.keyspace.bound_tenant()
+    }
+
+    fn backend_kind(&self) -> &'static str {
+        "redis"
+    }
+
+    fn for_tenant(&self, tenant: &str) -> Option<Arc<dyn MetadataBackend>> {
+        self.tenant_view(tenant)
+            .map(|view| view as Arc<dyn MetadataBackend>)
     }
 
     fn upsert_client_lease(&self, lease: &ClientLease) -> Result<()> {
@@ -1658,16 +1606,21 @@ impl MetadataBackend for RedisMetadataBackend {
         Ok(lease.filter(|lease| lease.state.serves_reads() && lease.expires_at_ms >= now_ms()))
     }
 
-    fn list_live_clients(&self) -> Result<Vec<ClientLease>> {
+    fn list_live_clients_bounded(&self, limit: usize) -> Result<Vec<ClientLease>> {
         let index = self.keyspace.client_index();
         let keys: Vec<String> = self.query_readonly("redis list live clients", |connection| {
             scan_set_members_bounded(
                 connection,
                 &index,
-                MAX_REDIS_LIST_ITEMS,
+                limit.saturating_add(1).min(MAX_REDIS_LIST_ITEMS),
                 MAX_REDIS_SCAN_PAGES,
             )
         })?;
+        if keys.len() > limit {
+            return Err(StoreError::InvalidState(format!(
+                "client lease index exceeds limit {limit}"
+            )));
+        }
         let entries = self.query_readonly("redis fetch client leases", |connection| {
             if keys.is_empty() {
                 return Ok(Vec::new());
@@ -1749,6 +1702,10 @@ impl MetadataBackend for RedisMetadataBackend {
             }
         }
         Ok(leases)
+    }
+
+    fn list_live_clients(&self) -> Result<Vec<ClientLease>> {
+        self.list_live_clients_bounded(MAX_REDIS_LIST_ITEMS)
     }
 
     fn publish_segment(&self, segment: &SegmentAnnouncement) -> Result<()> {
@@ -1865,116 +1822,6 @@ impl MetadataBackend for RedisMetadataBackend {
             self.store_segment_state(connection, &state)
                 .map_err(store_error_to_redis_error)
         })
-    }
-
-    fn get_object_route(&self, key: &ObjectKey) -> Result<Option<ObjectRoute>> {
-        let key = self.keyspace.object(key);
-        let payload: Option<String> =
-            self.query_readonly("redis hget route payload", |connection| {
-                redis::cmd("HGET")
-                    .arg(key.as_str())
-                    .arg("payload")
-                    .query(connection)
-            })?;
-        payload
-            .map(|payload| serde_json::from_str(&payload).map_err(json_error))
-            .transpose()
-    }
-
-    fn get_object_routes(&self, keys: &[ObjectKey]) -> Result<Vec<Option<ObjectRoute>>> {
-        let mut routes = Vec::with_capacity(keys.len());
-        for chunk in keys.chunks(ROUTE_READ_PIPELINE_SIZE) {
-            let mut pipeline = redis::pipe();
-            for key in chunk {
-                pipeline
-                    .cmd("HGET")
-                    .arg(self.keyspace.object(key))
-                    .arg("payload");
-            }
-            let payloads: Vec<Option<String>> = self
-                .query_readonly("redis hget route payloads", |connection| {
-                    pipeline.query(connection)
-                })?;
-            if payloads.len() != chunk.len() {
-                return Err(StoreError::Metadata(format!(
-                    "Redis route pipeline returned {} replies for {} keys",
-                    payloads.len(),
-                    chunk.len()
-                )));
-            }
-            for payload in payloads {
-                routes.push(
-                    payload
-                        .map(|value| serde_json::from_str(&value).map_err(json_error))
-                        .transpose()?,
-                );
-            }
-        }
-        Ok(routes)
-    }
-
-    fn list_object_routes(&self) -> Result<Vec<ObjectRoute>> {
-        let index = self.keyspace.object_index();
-        let keys: Vec<String> =
-            self.query_readonly("redis list object route index", |connection| {
-                scan_set_members_bounded(
-                    connection,
-                    &index,
-                    MAX_REDIS_LIST_ITEMS,
-                    MAX_REDIS_SCAN_PAGES,
-                )
-            })?;
-        let entries = self.query_readonly("redis list object routes", |connection| {
-            let mut entries = Vec::with_capacity(keys.len());
-            for key in &keys {
-                let payload: Option<String> = redis::cmd("HGET")
-                    .arg(key.as_str())
-                    .arg("payload")
-                    .query(connection)?;
-                entries.push((key, payload));
-            }
-            Ok(entries)
-        })?;
-
-        let mut stale = Vec::new();
-        let mut routes = Vec::with_capacity(entries.len());
-        for (key, payload) in entries {
-            if let Some(payload) = payload {
-                routes.push(serde_json::from_str(&payload).map_err(json_error)?);
-            } else {
-                stale.push(key);
-            }
-        }
-        if !stale.is_empty() {
-            let mut connection = self.connection("redis srem stale object index")?;
-            connection
-                .srem::<_, _, ()>(&index, stale)
-                .map_err(|error| metadata_error("redis srem stale object index", error))?;
-        }
-        Ok(routes)
-    }
-
-    fn list_object_routes_by_cold_backing(
-        &self,
-        filter: &ColdBackingRouteFilter,
-    ) -> Result<Vec<ObjectRoute>> {
-        self.redis_list_object_routes_by_cold_backing(filter)
-    }
-
-    fn list_object_routes_by_nof_backing(
-        &self,
-        filter: &NofBackingRouteFilter,
-    ) -> Result<Vec<ObjectRoute>> {
-        self.redis_list_object_routes_by_nof_backing(filter)
-    }
-
-    fn compare_and_swap_object_route(
-        &self,
-        key: &ObjectKey,
-        expected: Option<RouteVersion>,
-        next: Option<&ObjectRoute>,
-    ) -> Result<CasResult> {
-        self.redis_compare_and_swap_object_route(key, expected, next)
     }
 
     fn put_cold_tier_device_if_absent(
@@ -3068,6 +2915,7 @@ fn version_conflict(
 #[cfg(test)]
 mod tests {
     use mooncake_store_core::error::QuotaKind;
+    use mooncake_store_core::RouteStore;
     use std::collections::BTreeMap;
     use std::net::TcpListener;
     use std::path::PathBuf;
@@ -3292,7 +3140,7 @@ mod tests {
                 let route = sample_route(1);
                 assert!(
                     backend
-                        .compare_and_swap_object_route(&route.key, None, Some(&route))
+                        .compare_exchange(&route.key, None, Some(&route))
                         .unwrap()
                         .applied
                 );
@@ -3311,6 +3159,26 @@ mod tests {
                     .is_empty());
             }
         }
+    }
+
+    #[test]
+    fn redis_bounded_live_clients_rejects_overflow() {
+        let Some(server) = RedisTestServer::start() else {
+            return;
+        };
+        let backend = RedisMetadataBackend::new(RedisMetadataConfig::new(server.url()))
+            .expect("redis backend");
+        for id in ["writer-a", "writer-b", "writer-c"] {
+            let lease = active_lease_for(&ClientRuntimeId::new(id, ClientEpoch(1)));
+            backend
+                .upsert_client_lease(&lease)
+                .expect("lease should publish");
+        }
+        assert_eq!(backend.list_live_clients_bounded(3).unwrap().len(), 3);
+        assert!(matches!(
+            backend.list_live_clients_bounded(2),
+            Err(StoreError::InvalidState(_))
+        ));
     }
 
     #[test]
@@ -3349,7 +3217,7 @@ mod tests {
         for route in [&cold, &nof, &sample_route(1)] {
             assert!(
                 backend
-                    .compare_and_swap_object_route(&route.key, None, Some(route))
+                    .compare_exchange(&route.key, None, Some(route))
                     .unwrap()
                     .applied
             );
@@ -3504,20 +3372,20 @@ mod tests {
 
         let route_v1 = sample_route(1);
         let created = backend
-            .compare_and_swap_object_route(&route_key, None, Some(&route_v1))
+            .compare_exchange(&route_key, None, Some(&route_v1))
             .expect("route create should succeed");
         assert!(created.applied);
         assert_eq!(created.current, Some(route_v1.clone()));
 
         let route_v2 = sample_route(2);
         let rejected = backend
-            .compare_and_swap_object_route(&route_key, None, Some(&route_v2))
+            .compare_exchange(&route_key, None, Some(&route_v2))
             .expect("route cas rejection should succeed");
         assert!(!rejected.applied);
         assert_eq!(rejected.current, Some(route_v1.clone()));
 
         let replaced = backend
-            .compare_and_swap_object_route(&route_key, Some(RouteVersion(1)), Some(&route_v2))
+            .compare_exchange(&route_key, Some(RouteVersion(1)), Some(&route_v2))
             .expect("route cas update should succeed");
         assert!(replaced.applied);
         assert_eq!(replaced.current, Some(route_v2.clone()));
@@ -3535,7 +3403,7 @@ mod tests {
         );
 
         let deleted = backend
-            .compare_and_swap_object_route(&route_key, Some(RouteVersion(2)), None)
+            .compare_exchange(&route_key, Some(RouteVersion(2)), None)
             .expect("route delete should succeed");
         assert!(deleted.applied);
         assert!(deleted.current.is_none());
@@ -4158,7 +4026,7 @@ mod tests {
             });
             assert!(
                 backend
-                    .compare_and_swap_object_route(&route.key, None, Some(&route))
+                    .compare_exchange(&route.key, None, Some(&route))
                     .unwrap()
                     .applied
             );
@@ -4198,7 +4066,7 @@ mod tests {
         assert_eq!(first[0].key, ObjectKey::new("a-cold"));
         assert!(
             backend
-                .compare_and_swap_object_route(&first[0].key, Some(first[0].version), None)
+                .compare_exchange(&first[0].key, Some(first[0].version), None)
                 .unwrap()
                 .applied
         );
@@ -4251,7 +4119,7 @@ mod tests {
         for route in [&primary_only, &replicated] {
             assert!(
                 backend
-                    .compare_and_swap_object_route(&route.key, None, Some(route))
+                    .compare_exchange(&route.key, None, Some(route))
                     .unwrap()
                     .applied
             );
@@ -4287,7 +4155,7 @@ mod tests {
         assert!(members.iter().any(|member| member == &replicated_member));
         assert!(
             backend
-                .compare_and_swap_object_route(&replicated.key, Some(replicated.version), None)
+                .compare_exchange(&replicated.key, Some(replicated.version), None)
                 .unwrap()
                 .applied
         );
@@ -4321,7 +4189,7 @@ mod tests {
 
         let route = sample_route(3);
         backend
-            .compare_and_swap_object_route(&route.key, None, Some(&route))
+            .compare_exchange(&route.key, None, Some(&route))
             .expect("route create should succeed");
 
         let client = redis::Client::open(server.url()).expect("redis client should open");
@@ -6861,7 +6729,7 @@ mod tests {
             route.key = key.clone();
             assert!(
                 backend
-                    .compare_and_swap_object_route(&key, None, Some(&route))
+                    .compare_exchange(&key, None, Some(&route))
                     .unwrap()
                     .applied
             );
@@ -6912,9 +6780,7 @@ mod tests {
                     route.key = key.clone();
                     route.replicas[0].owner =
                         ClientRuntimeId::new(format!("racer-{i}"), ClientEpoch(1));
-                    let res = backend
-                        .compare_and_swap_object_route(&key, None, Some(&route))
-                        .unwrap();
+                    let res = backend.compare_exchange(&key, None, Some(&route)).unwrap();
                     if res.applied {
                         wins.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -6948,7 +6814,7 @@ mod tests {
         let mut route = sample_route(1);
         route.key = key.clone();
         let result = backend
-            .compare_and_swap_object_route(&key, None, Some(&route))
+            .compare_exchange(&key, None, Some(&route))
             .expect("CAS must not require a second pooled connection");
 
         assert!(result.applied);
@@ -6972,12 +6838,12 @@ mod tests {
         let key = ObjectKey::new("delete-me");
         let route = sample_route(1);
         let inserted = backend
-            .compare_and_swap_object_route(&key, None, Some(&route))
+            .compare_exchange(&key, None, Some(&route))
             .expect("insert");
         assert!(inserted.applied);
 
         let wrong = backend
-            .compare_and_swap_object_route(&key, Some(RouteVersion(99)), None)
+            .compare_exchange(&key, Some(RouteVersion(99)), None)
             .expect("cas must not crash on wrong version");
         assert!(!wrong.applied);
         assert!(
@@ -7015,19 +6881,19 @@ mod tests {
         };
         assert!(
             backend
-                .compare_and_swap_object_route(&key, None, Some(&r1))
+                .compare_exchange(&key, None, Some(&r1))
                 .unwrap()
                 .applied
         );
         assert!(
             backend
-                .compare_and_swap_object_route(&key, Some(RouteVersion(1)), Some(&r2))
+                .compare_exchange(&key, Some(RouteVersion(1)), Some(&r2))
                 .unwrap()
                 .applied
         );
         assert!(
             backend
-                .compare_and_swap_object_route(&key, Some(RouteVersion(2)), Some(&r3))
+                .compare_exchange(&key, Some(RouteVersion(2)), Some(&r3))
                 .unwrap()
                 .applied
         );

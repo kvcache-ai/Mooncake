@@ -133,7 +133,7 @@ fn env_only_cold_tier_does_not_register_fallback_backend_for_eviction() {
         !client
             .storage_owner
             .cold_tier_devices
-            .has_usable_device(scoped.as_ref())
+            .has_usable_device()
             .expect("usable-device check should succeed"),
         "metadata-only device must not make eviction use cold offload without a local backend"
     );
@@ -873,7 +873,7 @@ fn assert_cold_restore_cas_conflict_preserves_recovered_hot_replica(batch: bool,
     }
     let reserved = owner.allocator.lock().usage_bytes().0 > used_before;
     let published =
-        inner.compare_and_swap_object_route(&cold.key, Some(cold.version), Some(&recovered));
+        inner.compare_exchange(&cold.key, Some(cold.version), Some(&recovered));
     blocking.release_blocked_cas();
     read.join().unwrap();
     reader.wait_for_restore_promotions();
@@ -1302,7 +1302,7 @@ fn batch_get_restores_cold_only_entry_mixed_with_hot_entry() {
 #[ignore = "too slow for default CI gate"]
 fn cold_put_conflict_removes_unpublished_pending_source() {
     let inner = Arc::new(InMemoryMetadataBackend::new());
-    let metadata: Arc<dyn MetadataBackend> =
+    let metadata =
         Arc::new(BlockingCasMetadataBackend::with_empty_conflict(
             inner,
             "default::ns/default/default/pending-conflict-key",
@@ -1348,7 +1348,7 @@ fn cold_put_conflict_removes_unpublished_pending_source() {
 #[ignore = "too slow for default CI gate"]
 fn cold_put_cas_error_removes_unpublished_pending_source() {
     let inner = Arc::new(InMemoryMetadataBackend::new());
-    let metadata: Arc<dyn MetadataBackend> =
+    let metadata =
         Arc::new(BlockingCasMetadataBackend::with_route_error(
             inner,
             "default::ns/default/default/pending-error-key",

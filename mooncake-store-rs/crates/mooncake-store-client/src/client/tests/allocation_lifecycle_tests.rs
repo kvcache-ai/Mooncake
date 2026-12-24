@@ -22,7 +22,7 @@ fn expired_pending_publication_cannot_publish_after_owner_reuses_span() {
             key: &ObjectKey,
             expected: Option<RouteVersion>,
             next: Option<&ObjectRoute>,
-        ) -> mooncake_store_core::Result<mooncake_store_core::CasResult> {
+        ) -> mooncake_store_core::Result<mooncake_store_authority::CasResult> {
             let (lock, changed) = &*self.gate;
             let mut state = lock.lock().expect("gate lock should succeed");
             state.0 = true;

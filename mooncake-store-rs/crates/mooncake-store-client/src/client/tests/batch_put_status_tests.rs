@@ -6,7 +6,7 @@ fn routed_status_writer(
 ) -> (StoreClient, StoreClient, Arc<TestTransport>) {
     let storage_transport = Arc::new(TestTransport::new(&format!("{name}-storage-segment")));
     let writer_transport = Arc::new(storage_transport.peer(&format!("{name}-writer-segment")));
-    let storage = StoreClientBuilder::new(metadata.clone(), format!("{name}-storage"))
+    let storage = StoreClientBuilder::new_embedded(metadata.clone(), format!("{name}-storage"))
         .state(ClientLifecycleState::Active)
         .label("storage", "true")
         .live_client_sync_interval(fast_live_client_sync_interval())
@@ -17,7 +17,7 @@ fn routed_status_writer(
     storage
         .register_local_memory()
         .expect("storage should register");
-    let writer = StoreClientBuilder::new(metadata.clone(), name)
+    let writer = StoreClientBuilder::new_embedded(metadata.clone(), name)
         .state(ClientLifecycleState::Active)
         .label("storage", "false")
         .live_client_sync_interval(fast_live_client_sync_interval())
@@ -398,7 +398,7 @@ impl RouteDirectory for BatchReplyFaultRouteDirectory {
         key: &ObjectKey,
         expected: Option<RouteVersion>,
         next: Option<&ObjectRoute>,
-    ) -> mooncake_store_core::Result<mooncake_store_core::CasResult> {
+    ) -> mooncake_store_core::Result<mooncake_store_authority::CasResult> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let result = self
             .inner
@@ -413,8 +413,9 @@ impl RouteDirectory for BatchReplyFaultRouteDirectory {
         &self,
         observer: &ClientLease,
         requests: &[RouteCasRequest],
-    ) -> mooncake_store_core::Result<Vec<mooncake_store_core::Result<mooncake_store_core::CasResult>>>
-    {
+    ) -> mooncake_store_core::Result<
+        Vec<mooncake_store_core::Result<mooncake_store_authority::CasResult>>,
+    > {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         if self.version_retry && call > 0 {
             self.inner
@@ -427,7 +428,7 @@ impl RouteDirectory for BatchReplyFaultRouteDirectory {
             .iter()
             .map(|request| {
                 if request.key == self.key && self.version_retry {
-                    Ok(mooncake_store_core::CasResult {
+                    Ok(mooncake_store_authority::CasResult {
                         applied: false,
                         current: None,
                         delete_version: None,

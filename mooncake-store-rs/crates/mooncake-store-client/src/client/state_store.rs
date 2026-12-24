@@ -1735,7 +1735,7 @@ impl StorageOwnerState {
     fn enqueue_cold_delete_pending(
         &self,
         entry: &DeletePendingEntry,
-        cold: &crate::control_plane::ColdDeleteTarget,
+        cold: &ColdDeleteTarget,
         now_ms: u64,
     ) -> Result<usize> {
         if cold.owner != self.runtime {
@@ -1780,13 +1780,13 @@ impl StorageOwnerState {
         self.pending_cold_deletes.lock().claim_due(now_ms, limit)
     }
 
-    fn complete_cold_delete(&self, identity: &crate::control_plane::ColdDeleteTarget) {
+    fn complete_cold_delete(&self, identity: &ColdDeleteTarget) {
         self.pending_cold_deletes.lock().complete(identity);
     }
 
     fn defer_cold_delete(
         &self,
-        identity: &crate::control_plane::ColdDeleteTarget,
+        identity: &ColdDeleteTarget,
         reason: &str,
     ) {
         let now_ms = now_ms();
@@ -1996,7 +1996,7 @@ impl StorageOwnerState {
                         .route_ops
                         .confirm_replica_reference(&route_key, &replica)
                     {
-                        Ok(mooncake_store_core::RouteReplicaReference::Referenced(route)) => {
+                        Ok(mooncake_store_route::RouteReplicaReference::Referenced(route)) => {
                             self.track_route(&route);
                             let prepared_expired = entry.prepare_only
                                 && now_ms().saturating_sub(entry.prepared_at_ms)
@@ -2011,7 +2011,7 @@ impl StorageOwnerState {
                             }
                             registry::record_eviction_guard_event("delete_pending", "retained");
                         }
-                        Ok(mooncake_store_core::RouteReplicaReference::Absent) => {
+                        Ok(mooncake_store_route::RouteReplicaReference::Absent) => {
                             self.defer_pending_delete(
                                 &entry.identity,
                                 "delete reference changed during confirmation",
@@ -2589,7 +2589,7 @@ impl StorageOwnerState {
                         .route_ops
                         .confirm_replica_reference(&route_key, &replica)
                     {
-                        Ok(mooncake_store_core::RouteReplicaReference::Referenced(route)) => {
+                        Ok(mooncake_store_route::RouteReplicaReference::Referenced(route)) => {
                             match self.track_routes_with_initial_cold_backing(
                                 std::slice::from_ref(&route),
                             ) {
@@ -2614,7 +2614,7 @@ impl StorageOwnerState {
                                 }
                             }
                         }
-                        Ok(mooncake_store_core::RouteReplicaReference::Absent) => {
+                        Ok(mooncake_store_route::RouteReplicaReference::Absent) => {
                             self.retry_pending_publications(
                                 std::slice::from_ref(publication),
                                 now_ms.saturating_add(PENDING_PUBLICATION_LOCAL_RETRY_DELAY_MS),
@@ -2998,7 +2998,7 @@ impl StorageOwnerState {
             return Ok(!self.cold_tier_devices.nof_targets.is_empty());
         }
         self.cold_tier_devices
-            .has_usable_device(self.metadata.as_ref())
+            .has_usable_device()
     }
 
     fn replica_index_for_victim(
@@ -3532,7 +3532,7 @@ impl StorageOwnerState {
                         .route_ops
                         .confirm_replica_reference(route_key, evicted_replica)
                     {
-                        Ok(mooncake_store_core::RouteReplicaReference::Referenced(route)) => {
+                        Ok(mooncake_store_route::RouteReplicaReference::Referenced(route)) => {
                             registry::record_eviction_guard_event(
                                 "route_confirmation",
                                 "referenced",
@@ -3548,7 +3548,7 @@ impl StorageOwnerState {
                             );
                             self.abort_eviction(&token, Some(&route));
                         }
-                        Ok(mooncake_store_core::RouteReplicaReference::Absent) => {
+                        Ok(mooncake_store_route::RouteReplicaReference::Absent) => {
                             registry::record_eviction_guard_event("route_confirmation", "absent");
                             debug!(
                                 runtime = %self.runtime,

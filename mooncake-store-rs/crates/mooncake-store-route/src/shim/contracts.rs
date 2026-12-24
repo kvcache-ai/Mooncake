@@ -2,15 +2,15 @@
 
 use std::time::Instant;
 
+use mooncake_store_authority::{CasResult, RouteCasRequest};
 use mooncake_store_core::{
-    AllocationRouteIdentity, AllocationRouteReference, AllocationRouteReferenceState, CasResult,
-    ClientLease, ClientRuntimeId, ClientStableId, ObjectKey, ObjectRoute, Result, RouteCasRequest,
-    RouteVersion, StoreError,
+    AllocationRouteIdentity, AllocationRouteReference, AllocationRouteReferenceState, ClientLease,
+    ClientRuntimeId, ClientStableId, ObjectKey, ObjectRoute, Result, RouteVersion, StoreError,
 };
 
-pub use mooncake_store_authority::{
-    RouteAuthorityPresence, RouteAuthorityRecord, RouteOwnerPage, DEFAULT_ROUTE_OWNER_PAGE_SIZE,
-};
+pub use mooncake_store_authority::{RouteAuthorityPresence, RouteAuthorityRecord, RouteOwnerPage};
+
+pub const DEFAULT_ROUTE_OWNER_PAGE_SIZE: usize = RouteOwnerPage::DEFAULT_PAGE_SIZE;
 
 /// Parameters for one bounded owner-route page request.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -312,7 +312,7 @@ pub trait RouteAuthorityService: Send + Sync {
         requests
             .iter()
             .map(|request| {
-                if request.next.is_none() && request.expected.is_some() {
+                if <dyn mooncake_store_authority::RouteCas>::is_versioned_delete(request) {
                     return Err(StoreError::Unsupported(
                         "route authority must implement versioned delete marker replacement"
                             .to_string(),

@@ -1,6 +1,11 @@
 mod cleanup;
 mod control;
 mod device;
+mod registry;
+pub(in crate::client) use device::ColdTierDeviceManager;
+#[cfg(feature = "kvcs-capi")]
+pub(in crate::client) use registry::bootstrap_cold_tier_device_record;
+pub(in crate::client) use registry::{refresh_cold_tier_device_cache, register_devices};
 mod eviction;
 mod helpers;
 pub(crate) mod layout;
@@ -85,8 +90,8 @@ pub(super) use restore::{
     batch_read_from_cold_staged, enqueue_restore_promotion, execute_local_restore_batch_reads,
     execute_owner_cold_restore_promote_phase, execute_owner_cold_restore_ssd_phase_staging,
     promote_owned_materialized_route_by_key, read_from_cold_one_shot,
-    restore_payload_from_cold_backing, trigger_remote_owner_cold_restore, try_init_staging_pool,
-    wait_for_restore_promotions, PromoteTimingBreakdown,
+    restore_payload_from_cold_backing, try_init_staging_pool, wait_for_restore_promotions,
+    PromoteTimingBreakdown,
 };
 pub(super) use scheduler::ColdTierHandle;
 pub(super) use staging_pool::{ColdRestoreStagingPool, StagingSlot};

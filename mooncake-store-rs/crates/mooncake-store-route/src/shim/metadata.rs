@@ -1,22 +1,24 @@
 use std::sync::Arc;
 
+use crate::{RouteDirectory, RouteReplicaReference};
 use mooncake_store_core::{
-    CasResult, ClientLease, ClientRuntimeId, MetadataBackend, NamespaceScope, ObjectKey,
-    ObjectRoute, ReplicaRoute, Result, ReuseIdentity, RouteDirectory, RouteReplicaReference,
-    RouteVersion,
+    ClientLease, ClientRuntimeId, MetadataBackend, NamespaceScope, ObjectKey, ObjectRoute,
+    ReplicaRoute, Result, ReuseIdentity, RouteVersion,
 };
+use mooncake_store_core::{ColdBackingRouteFilter, RouteStore, RouteUpdateResult};
 
-use crate::metrics::record_cas_outcome;
-use crate::DEFAULT_ROUTE_OWNER_PAGE_SIZE;
+const METADATA_OWNER_LIMIT: usize = 256;
 
-pub(crate) fn build_metadata_route_directory(
+pub fn build_metadata_route_directory(
     metadata: Arc<dyn MetadataBackend>,
+    routes: Arc<dyn RouteStore>,
 ) -> Arc<dyn RouteDirectory> {
-    Arc::new(MetadataRouteDirectory { metadata })
+    Arc::new(MetadataRouteDirectory { metadata, routes })
 }
 
 struct MetadataRouteDirectory {
     metadata: Arc<dyn MetadataBackend>,
+    routes: Arc<dyn RouteStore>,
 }
 
 impl RouteDirectory for MetadataRouteDirectory {
@@ -24,12 +26,24 @@ impl RouteDirectory for MetadataRouteDirectory {
         self.metadata.as_ref()
     }
 
+    fn cold_backing_route(&self, key: &ObjectKey) -> Result<Option<ObjectRoute>> {
+        self.routes.get_object_route(key)
+    }
+
+    fn list_routes_by_cold_backing(
+        &self,
+        _observer: &ClientLease,
+        filter: &ColdBackingRouteFilter,
+    ) -> Result<Vec<ObjectRoute>> {
+        self.routes.list_object_routes_by_cold_backing(filter)
+    }
+
     fn get_object_route(
         &self,
         _observer: &ClientLease,
         key: &ObjectKey,
     ) -> Result<Option<ObjectRoute>> {
-        self.metadata.get_object_route(key)
+        self.routes.get_object_route(key)
     }
 
     fn get_object_routes(
@@ -39,8 +53,8 @@ impl RouteDirectory for MetadataRouteDirectory {
     ) -> Result<Vec<Option<ObjectRoute>>> {
         match keys {
             [] => Ok(Vec::new()),
-            [key] => Ok(vec![self.metadata.get_object_route(key)?]),
-            _ => self.metadata.get_object_routes(keys),
+            [key] => Ok(vec![self.routes.get_object_route(key)?]),
+            _ => self.routes.get_object_routes(keys),
         }
     }
 
@@ -50,12 +64,12 @@ impl RouteDirectory for MetadataRouteDirectory {
         key: &ObjectKey,
         replica: &ReplicaRoute,
     ) -> Result<RouteReplicaReference> {
-        match self.metadata.get_object_route(key)? {
+        match self.routes.get_object_route(key)? {
             Some(route)
                 if route
                     .replicas
                     .iter()
-                    .any(|candidate| replica_has_same_allocation_identity(candidate, replica)) =>
+                    .any(|candidate| candidate.same_allocation(replica)) =>
             {
                 Ok(RouteReplicaReference::Referenced(Box::new(route)))
             }
@@ -69,14 +83,14 @@ impl RouteDirectory for MetadataRouteDirectory {
         key: &ObjectKey,
         expected: Option<RouteVersion>,
         next: Option<&ObjectRoute>,
-    ) -> Result<CasResult> {
-        let result = self
-            .metadata
-            .compare_and_swap_object_route(key, expected, next);
-        if let Ok(cas) = &result {
-            record_cas_outcome(cas);
-        }
-        result
+    ) -> Result<RouteUpdateResult> {
+        let write = self.routes.compare_exchange(key, expected, next)?;
+        Ok(RouteUpdateResult {
+            applied: write.applied,
+            current: write.current,
+            delete_version: None,
+            version_floor: None,
+        })
     }
 
     fn list_routes_by_replica_owner(
@@ -85,13 +99,13 @@ impl RouteDirectory for MetadataRouteDirectory {
         owner: &ClientRuntimeId,
     ) -> Result<Vec<ObjectRoute>> {
         let mut routes = self
-            .metadata
+            .routes
             .list_object_routes()?
             .into_iter()
             .filter(|route| route.replicas.iter().any(|replica| replica.owner == *owner))
-            .take(DEFAULT_ROUTE_OWNER_PAGE_SIZE.saturating_add(1))
+            .take(METADATA_OWNER_LIMIT.saturating_add(1))
             .collect::<Vec<_>>();
-        if routes.len() > DEFAULT_ROUTE_OWNER_PAGE_SIZE {
+        if routes.len() > METADATA_OWNER_LIMIT {
             return Err(mooncake_store_core::StoreError::Unsupported(
                 "MetadataOnly owner-route listing exceeds the fixed compatibility limit"
                     .to_string(),
@@ -106,7 +120,7 @@ impl RouteDirectory for MetadataRouteDirectory {
         _observer: &ClientLease,
         scope: &NamespaceScope,
     ) -> Result<Vec<ObjectRoute>> {
-        self.metadata.list_object_routes_in_scope(scope)
+        self.routes.list_object_routes_in_scope(scope)
     }
 
     fn list_reuse_candidates(
@@ -114,16 +128,6 @@ impl RouteDirectory for MetadataRouteDirectory {
         _observer: &ClientLease,
         reuse: &ReuseIdentity,
     ) -> Result<Vec<ObjectRoute>> {
-        self.metadata.list_reuse_candidates(reuse)
+        self.routes.list_reuse_candidates(reuse)
     }
-}
-
-fn replica_has_same_allocation_identity(candidate: &ReplicaRoute, expected: &ReplicaRoute) -> bool {
-    candidate.owner == expected.owner
-        && candidate.segment_name == expected.segment_name
-        && candidate.segment_offset == expected.segment_offset
-        && candidate.allocation_id == expected.allocation_id
-        && expected
-            .allocation_id
-            .is_some_and(|allocation_id| allocation_id != 0)
 }

@@ -27,5 +27,5 @@ pub use service::{
     format_route_policy_domain, format_tenant_object_accounting_state,
     format_tenant_quota_reservation_state, is_root_tenant_scope, merge_tenant_policy,
     policy_patch_is_empty, redact_redis_url, root_tenant_scope, route_policy_domain,
-    tenant_policy_patch, tenant_policy_scope, AdminResult, AdminService, MigrationQueueConfig,
+    tenant_policy_patch, tenant_policy_scope, AdminResult, AdminService,
 };

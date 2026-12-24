@@ -13,4 +13,4 @@ pub use redis_backend::{
     is_legacy_redis_auth_arity_error, resolve_redis_auth, ClientLeaseLiveness,
     RedisMetadataBackend, RedisMetadataCleanupReport, RedisMetadataConfig, ResolvedRedisAuth,
 };
-pub use store_backend::build_store_metadata_backend;
+pub use store_backend::{build_store_backends, build_store_metadata_backend, StoreBackends};

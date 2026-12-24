@@ -18,12 +18,15 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant};
 
+use mooncake_store_authority::RouteCas;
+use mooncake_store_authority::{CasResult, RouteCasRequest};
 use mooncake_store_core::{
-    CasResult, ClientEpoch, ClientLease, ClientLifecycleState, ClientRuntimeId, ClientStableId,
+    ClientEpoch, ClientLease, ClientLifecycleState, ClientRuntimeId, ClientStableId,
     CompatibilityDescriptor, MetadataBackend, ObjectKey, ObjectRoute, ReplicaRoute, ReplicaTier,
-    RouteCasRequest, RouteDirectory, RouteState, RouteVersion, SegmentName, StoreError,
+    RouteState, RouteVersion, SegmentName, StoreError,
 };
 use mooncake_store_route::LocalRouteAuthority;
+use mooncake_store_route::RouteDirectory;
 use mooncake_store_rs_metadata::InMemoryMetadataBackend;
 use mooncake_store_test_utils::transport::{FaultyTransport, TestTransport};
 
@@ -175,7 +178,7 @@ fn route_gauges_follow_authority_updates() {
 
     assert!(
         authority
-            .compare_and_swap_route(&key, None, Some(&old))
+            .compare_and_swap_object_route(&key, None, Some(&old))
             .unwrap()
             .applied
     );
@@ -183,7 +186,7 @@ fn route_gauges_follow_authority_updates() {
 
     assert!(
         authority
-            .compare_and_swap_route(&key, Some(old.version), Some(&next))
+            .compare_and_swap_object_route(&key, Some(old.version), Some(&next))
             .unwrap()
             .applied
     );

@@ -130,7 +130,7 @@ Server and migration knobs:
 | `migrate copy --target-segment` | `MC_STORE_ADMIN_TARGET_SEGMENTS` | required | comma-separated copy target segments |
 | `migrate move --target-segment` | `MC_STORE_ADMIN_TARGET_SEGMENT` | required | move target segment |
 | `migrate --task-executor` | `MC_STORE_ADMIN_TASK_EXECUTOR` | required | executor runtime id |
-| `migrate --max-retries` | `MC_STORE_ADMIN_MIGRATION_TASK_MAX_RETRIES` | admin queue default | per-task retry override |
+| `migrate --max-retries` | `MC_STORE_ADMIN_MIGRATION_TASK_MAX_RETRIES` | coordinator default | per-task retry override |
 | `migrate task get --task-id` | `MC_STORE_ADMIN_TASK_ID` | required | route-migration task id |
 
 Policy and quota knobs:
@@ -168,24 +168,22 @@ Policy and quota knobs:
 Boolean admin environment variables use falsey parsing: `0`, `false`, `no`,
 and `off` disable the flag; other non-empty values enable it.
 
-## Admin route-migration queue
+## Store migration queue
 
-The standalone admin HTTP server keeps explicit route-migration tasks in process memory and retries transient executor failures automatically while the server remains alive.
-
-Environment knobs:
+Set these environment variables on the Store runtime that coordinates the
+task. The runtime reads them when it creates its queue on first submission.
+Each setting accepts an unsigned 32-bit integer. Zero is raised to one.
 
 | Variable | Default | Meaning |
 |----------|---------|---------|
 | `MC_STORE_ADMIN_MIGRATION_MAX_RETRIES` | `5` | default retry budget for tasks that do not override `max_retries` |
-| `MC_STORE_ADMIN_MIGRATION_RETRY_BASE_DELAY_MS` | `3000` | base delay used by the admin retry backoff |
-| `MC_STORE_ADMIN_MIGRATION_RETRY_MAX_DELAY_MS` | `30000` | maximum delay cap for the admin retry backoff |
-| `MC_STORE_ADMIN_MIGRATION_POLL_INTERVAL_MS` | `100` | background admin polling interval for task dispatch and executor status refresh |
+| `MC_STORE_ADMIN_MIGRATION_RETRY_BASE_DELAY_MS` | `3000` | base delay used by the coordinator retry backoff |
+| `MC_STORE_ADMIN_MIGRATION_RETRY_MAX_DELAY_MS` | `30000` | maximum delay cap for the coordinator retry backoff |
+| `MC_STORE_ADMIN_MIGRATION_POLL_INTERVAL_MS` | `100` | coordinator polling interval for task dispatch and executor status refresh |
 
-Notes:
-
-- these knobs are read by `mooncake-store-rs-admin server` through `AdminService::from_config(...)`
-- the same defaults apply to tasks submitted through the long-lived admin HTTP server
-- task state is not persisted in metadata, so these settings control a live in-memory queue rather than a durable scheduler
+Each coordinator retains at most 1,024 tasks in memory. At capacity, a new
+submission evicts the oldest finished task. If all slots are active, submission
+returns a backpressure error. Restarting the Store coordinator clears its queue.
 
 ## `StoreClientBuilder`
 

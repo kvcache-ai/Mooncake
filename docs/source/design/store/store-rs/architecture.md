@@ -7,7 +7,7 @@ This document describes the runtime architecture implemented in `mooncake-store-
 - Keep the public store programming model close to Mooncake
 - Reuse Mooncake TE/TENT for the data path
 - Avoid a dedicated master on the route hot path
-- Keep metadata backends responsible for leases, segments, route policy, handoff, and `MetadataOnly` route persistence
+- Keep leases, segments, policies and handoff in control-plane metadata. Store object routes through a separate route interface.
 - Make lifecycle changes, reclaim, and routing explicit in the client
 
 ## Hot-Path Invariant
@@ -24,10 +24,12 @@ Steady-state request hot paths must not depend on backend round trips.
 | Component | Responsibility | Hot Path |
 |-----------|----------------|----------|
 | `StoreClient` | User-facing API, local state, batching, reclaim scheduling | Yes |
-| `RouteOperations` / `RouteDirectory` | Operation-level route table facade plus lookup/CAS implementation | Yes |
-| `ControlPlaneClient` | Peer-to-peer control transport for route, allocator, eviction, and migration RPC | Yes |
+| `RouteOperations` / `RouteDirectory` | Route lookup, authority selection and request scheduling | Yes |
+| `RemoteAccess` | Remote allocation, read pins, cold reads, acknowledgements, reporting and migration transport | Yes |
+| `ControlPlaneClient` | Shared peer connections and RPC transport | Yes |
 | `StorageOwnerState` | Local replica tracking, CLOCK eviction, route-aware reclaim | Yes on storage nodes |
-| `MetadataBackend` | Leases, segments, route policy, handoff, and `MetadataOnly` route persistence | No for default `EmbeddedWrh` route lookups |
+| `MetadataBackend` | Leases, segments, policies, quotas, devices and handoff | No for default `EmbeddedWrh` route lookups |
+| `RouteStore` | Conditional writes, object lookups and backing indexes | Yes for `MetadataOnly` |
 | `TentEngine` / `TentTransportFactory` | Data transfer and remote segment access | Yes |
 | `LocalAllocatorState` | Local segment reservation and release | Yes for local storage |
 
@@ -36,15 +38,38 @@ graph LR
     A["Store API"] --> B["StoreClient"]
     B --> C["RouteOperations / RouteDirectory"]
     B --> D["Allocator"]
-    B --> E["ControlPlaneClient"]
+    B --> A2["client / RemoteAccess"]
+    A2 -->|Shared connection pool| E["peer-rpc / ControlPlaneClient"]
+    B --> R1["route / reporting"]
+    R1 -->|Owner batches| A2
+    A1["Admin HTTP / CLI"] -->|Submit or query| M1["Store migration coordinator"]
+    B --> M1
+    M1 -->|Remote attempt| A2
+    M1 -->|Verify result| C
     B --> J["StorageOwnerState"]
     B --> F["TentEngine / Transport"]
-    C --> G["MetadataBackend"]
-    D --> G
+    B --> P["route / policy and placement"]
+    B --> Q["route / TenantQuota"]
+    P -->|Policy lookup| G["MetadataBackend"]
+    Q -->|Reservations and accounting| G
+    B --> L["lifecycle / NodeRegistry"]
+    B --> L1["lifecycle / NodeReachability"]
+    L1 -->|PeerConnector| E
+    L -->|Leases, segments and handoff| G
+    J --> T["cold_tier / device management"]
+    T -->|Device records and usage| G
+    T -->|Owner leases| L
+    T -->|Remote storage| A2
+    C -->|MetadataOnly| K["RouteStore"]
+    C -->|EmbeddedWrh| M["WRH mesh and route authorities"]
+    M -->|RouteControlTransport| E
+    C -.->|Cold tier recovery| R["RouteRecoveryIndex - pending removal"]
+    T -.->|Managed NoF| R
+    R -.-> K
     J --> C
     J --> D
     E --> H["Peer client control plane"]
-    E --> J
+    H -->|Owner operations| J
     F --> I["Peer client segment"]
 
     style B fill:#e3f2fd
@@ -54,6 +79,65 @@ graph LR
     style J fill:#fce4ec
     style G fill:#f3e5f5
 ```
+
+## Node and device management
+
+`StoreClientBuilder` selects the tenant and injects the providers. The running
+`StoreClient` keeps the namespace, tenant binding and service handles. It
+has no direct access to `MetadataBackend`. Migration and hot-upgrade helpers
+use a factory that creates a builder with the same scoped providers.
+
+- `lifecycle::NodeRegistry` allocates and renews leases, queries live members,
+  checks segment ownership, publishes and withdraws segment announcements,
+  and records handoffs. A standby accepts the matching successor epoch up to
+  and including the handoff deadline.
+- `cold_tier` registers device records, refreshes the device snapshot, selects
+  devices and accounts for usage. Managed NoF supplies the labels it owns.
+  Lifecycle serializes updates to those labels with heartbeat publication so
+  a delayed heartbeat cannot restore withdrawn ownership.
+- The membership worker schedules node, quota and device refreshes. Each
+  service owns its backend operations. The worker holds a weak reference to
+  the storage owner for optional device refreshes.
+
+The allocator manages local ranges. The transfer engine publishes transport
+descriptors. The node registry publishes the corresponding segment records
+in the cluster metadata store.
+
+## Migration ownership
+
+The coordinating Store runtime owns the task ID, execution attempts, backoff
+and terminal status. It dispatches to its local worker or to the designated
+peer, then checks the object route if an attempt or status query fails. The
+Admin service resolves the coordinator and forwards operator requests. It
+holds no migration queue. Restarting Admin leaves accepted tasks running.
+
+Lifecycle prepares evacuation by publishing the draining state and checking
+a hot-upgrade successor when required. The client executes the drain using
+the existing migration and reclamation paths. These flows work without an
+Admin process. See the [route migration guide](../../../deployment/store-rs/route-migration.md).
+
+## Tenant policy, placement and quota
+
+Both route modes use the same policy, placement and quota modules in
+`mooncake-store-route`. The client coordinates a request across those modules,
+the allocator, transport and route directory.
+
+- **Policy.** At startup the policy resolver merges tenant, domain and object-set
+  settings in that order. More specific values override inherited settings.
+  The route module also initializes and validates the routing mode and fanout.
+  The client applies the resolved fairness and bandwidth limits to transfers.
+- **Placement.** The client supplies the membership snapshot. Placement filters
+  eligible owners and ranks them per object. The client reserves physical space
+  on the selected owners and handles allocation failures.
+- **Quota.** `TenantQuota` calculates logical byte and object deltas, reserves
+  quota, and settles or aborts reservations. When a tenant exceeds its limit,
+  it selects same-tenant candidates within a bounded retry budget. The client
+  performs each removal through the normal deletion path. The quota module
+  then refreshes the accounting version before retrying.
+
+Choosing a storage owner determines where object bytes can reside. Choosing
+an embedded authority determines which node maintains the route record.
+These decisions use different candidate sets.
 
 ## Route Control
 
@@ -71,7 +155,7 @@ In the default route mode, the client chooses route authorities with embedded we
 
 This keeps object route lookups on the authority mesh and off the metadata hot path in normal `EmbeddedWrh` deployments.
 
-`mooncake-store-route` owns the route-control request semantics. It defines the
+`mooncake-store-route` schedules control-plane operations. It defines the
 route control request/response envelope, dispatches inbound route-authority
 requests to the local authority service, and turns outbound transport replies
 back into route lookup/CAS/list results. `mooncake-store-peer-rpc` owns the
@@ -84,9 +168,73 @@ not write directly to selected route authorities.
 
 Route operations use the following components:
 
-- `shim`: public object route operation and integration shim, including `RouteOperations`, `build_route_directory`, hit reporting, and authority/membership contracts
-- `mooncake-store-authority`: single-authority storage, CAS, delete markers and reverse indexes
-- `mesh`: distributed route-authority protocol, including Embedded WRH selection, primary CAS, mirror/repair/fallback, local authority binding, and per-authority table registration
+- `shim`: public object route operation and integration shim, including `RouteOperations`, `build_metadata_route_directory`, hit reporting, and authority/membership contracts
+- `mooncake-store-authority` owns the CAS protocol, versioned route table, delete markers and reverse indexes.
+- `mesh` ranks authorities, groups requests by destination, schedules primary, mirror and repair calls, retries transport errors and manages local table registrations.
+
+### EmbeddedWrh updates and convergence
+
+In `EmbeddedWrh`, `mooncake-store-authority` defines the protocol for updates and exchanges
+between authorities. A `RouteCasRequest` carries the key, the expected version
+and the proposed route or deletion. Each item has its own `CasResult`.
+A conflict returns `applied = false` with the observed state. A backend failure
+returns `Err`.
+
+- **Publish and update.** An absent expectation requires an absent live route.
+  An explicit version must match the live route or, when the live route is
+  absent, a retained delete marker. A marker rejects proposals at or below its
+  version. Authority code computes the next version and determines whether a
+  conflict permits a retry. A create can advance past a retained delete version.
+  A live object blocks a competing create. After a lost reply, the client checks
+  the published route and retains reservations and quota if the outcome remains
+  unknown.
+- **Delete.** A fenced delete first publishes a tombstone at the successor
+  version. Compaction targets that exact version so it cannot remove a later
+  publish. The client determines when a cold or managed NoF object
+  needs a pending delete before physical cleanup.
+- **Mirror.** Only committed updates generate mirrors. The serving authority
+  is excluded. Deletions carry the committed delete version and may reach
+  retained members outside the normal mirror set.
+- **Read and repair.** The highest observed version wins. A delete marker wins a tie.
+  At equal versions, a deleting route takes precedence over an active route.
+  Between different active routes at the same version, the
+  protocol prefers a readable copy and then compares canonical route keys.
+  Repairs target missing, stale or divergent observations. An unanswered
+  request provides no evidence of absence.
+
+`MetadataBackend` in `mooncake-store-core` handles control-plane state.
+The independent `RouteStore` trait in the same crate provides conditional writes, object reads,
+batch lookups, scope and reuse queries, and cold and NoF backing indexes.
+The client binds the two handles to the same tenant through `for_tenant` and
+`for_route_tenant`. A store already bound to a different tenant is rejected
+before the client registers its lease.
+
+In `EmbeddedWrh`, the mesh resolves live object routes. The authority protocol
+has no dependency on `RouteStore`.
+
+> **Design deviation — pending removal.** Cold storage and managed NoF still
+> use `RouteRecoveryIndex` to access auxiliary records in `RouteStore`. This
+> temporary path is isolated in `mooncake-store-route/src/recovery_index.rs`.
+> The direct `MetadataOnly` path remains independent.
+
+On a mesh miss during startup, the recovery index can supply a hint. It clears
+stale memory replicas and advances the version on a copy. The client combines
+that copy with the local manifest and publishes through the route directory.
+Managed NoF also uses the index to find objects by target, refresh records and
+remove stale entries with a version check.
+
+The embedded directory selects the authority for an update. The primary checks
+the version and updates its table under the registry's write guard.
+
+The mesh registry creates a `Box<dyn RouteTable>` for each namespace and authority
+pair with `<dyn RouteTable>::new(delete_marker_budget_bytes)`. The in-memory table
+and its indexes stay private. `RouteMetricsSink` receives routing events.
+
+`RouteAuthorityService` in `mooncake-store-route` handles requests addressed to a
+namespace and authority. The route crate re-exports four query types from
+`mooncake-store-authority`. Use `RouteAuthorityRecord` for a route and its delete
+version, `RouteAuthorityPresence` for versions alone, `RouteOwnerPage` for a page
+of routes and `RouteGaugeSnapshot` for aggregate counts.
 
 Each route authority maintains an exact `replica owner -> ordered object key` index. Owner maintenance
 queries use cursor pagination with a fixed 256-route default and maximum page size; compatibility
@@ -106,14 +254,26 @@ Route authority policy is bootstrap-validated through metadata:
 
 This keeps route-authority fanout deterministic across the cluster instead of letting each client silently pick a different authority set size.
 
-### Alternative mode: `MetadataOnly`
+### Centralized routing with `MetadataOnly`
 
-`MetadataOnly` bypasses client authorities and stores object routes directly in the metadata backend.
+The metadata directory reads the injected `RouteStore` directly. Each item in
+a batch uses its own `RouteStore::compare_exchange`. An absent expectation
+requires an absent key. A supplied version must equal the live version.
+A mismatch returns the current record with `applied = false`. Storage failures
+return an error. Redis checks the version and updates indexes in one Lua script.
+Etcd uses a revision-guarded transaction. The in-memory backend holds a route
+write lock across the check and mutation.
+
+Ordinary removal is one conditional delete. A subsequent create can start at
+version 1. The store keeps no delete marker or version floor. Cold storage may
+still require a pending delete while physical cleanup runs. Recovery reads the
+same store once and propagates storage errors. The client registers no local
+authority and rejects distributed route RPCs in this mode.
 
 | Route Mode | Route Read Path | Route Write Path | Best For |
 |------------|-----------------|------------------|----------|
 | `EmbeddedWrh` | Authority RPC across ranked WRH authorities | Authority CAS with mirrored top-k publication | Normal deployments |
-| `MetadataOnly` | Metadata backend | Metadata backend | Simpler debugging and bring-up |
+| `MetadataOnly` | Route store | `RouteStore::compare_exchange` | Simpler debugging and bring-up |
 
 ## Membership Snapshot Model
 
@@ -129,7 +289,9 @@ The shared snapshot is the membership truth used by the hot request path.
 
 This keeps `list_live_clients()` off the normal request path. Metadata still owns the durable lease set, but request-path consumers read a locally cached view that is refreshed asynchronously.
 
-The same background worker now also maintains the tenant-root quota-policy hot cache used by write admission:
+The membership worker also schedules refreshes for the route module's
+`QuotaPolicyCache`. Clients in one route namespace share this cache. Policy
+lookups release its lock before calling the metadata backend.
 
 - tenant quota policy is cached per tenant root instead of being re-read from metadata for every object write
 - the default tenant's root quota policy or cached absence is seeded during client build, so the first steady-state request does not need a backend lookup just to learn that default-tenant policy state
@@ -385,15 +547,27 @@ Startup also normalizes the storage role:
 
 ## Control Plane
 
-The control plane is implemented with protobuf and tonic.
+`StoreClientBuilder` creates one peer transport per runtime. The route directory,
+reachability probe and remote storage adapters share it. The runtime owns the
+listener. Borrowed restore workers share outbound connections and cannot stop
+the listener or clear the channel pool.
 
-It handles three categories of RPC:
-
-- route RPC: batch get, compare-and-swap, replace
-- allocator RPC: batch reserve any, reserve specific, release
-- eviction RPC: batch report route hits, batch track replica routes
-
-Single-item calls are intentionally folded into the batch path so that the implementation can reuse streaming sessions and keep the control-plane logic uniform.
+- `lifecycle::NodeReachability` decides how to handle a connection failure
+  during takeover and reads. Its `PeerConnector` attempts the connection.
+  An invalid endpoint returns an error without marking the peer unreachable.
+- `client::remote::allocator` groups remote reservations by owner and by
+  segment constraint. It uses the owner's publication capability and keeps
+  original request indices for partial results and rollback.
+- `client::remote::cold` batches initial reads and backpressure retries by
+  owner, converts replies and sends completion acknowledgements. TE/TENT
+  carries the payload. The allocator's `ReadPinRegistry` counts readers of
+  staging slots. `PinForRead` confirms existing pins without incrementing
+  the count. The final acknowledgement allows the owner to release the slot.
+- `route::reporting` groups hits and replica updates, deduplicates keys and
+  schedules asynchronous owner reports through `RouteReportTransport`.
+  Storage owners update their own replica trackers and CLOCK state.
+- `client::migration` submits and monitors migration attempts, including
+  owner-side cold restore. Remote attempts use the shared transport.
 
 For route control, that batch substrate serves both the CAS primary and the mirrored remainder of the `route_topk` authority set.
 
@@ -410,17 +584,18 @@ For membership specifically, metadata is the authoritative lease store, while th
 
 Client-lease registration uses `allocate_client_lease`: the metadata backend atomically derives the next epoch from `max(active epochs for stable_id, persistent HWM) + 1`, writes the lease under that epoch, and returns the assigned `ClientRuntimeId`. Republishing the same `(stable_id, epoch)` through `upsert_client_lease` is a refresh and extends the lease TTL in place — heartbeat and lifecycle-state updates use that path. The backends implement the allocation differently: the in-memory backend holds the active-epoch set and HWM under its write lock, Redis uses a dedicated Lua script over a `by-stable` set and an HWM key, and etcd uses a txn loop over per-epoch marker keys and the HWM key. Callers never supply an epoch; the `ClientEpoch` type remains internal to serialization, handoff plans, and metadata keys.
 
-For strict quota rollout, the metadata model now also includes tenant-root quota primitives:
+The metadata backend stores committed and pending tenant usage, per-object
+accounting and reservation records. In memory, each transition runs under a
+write lock. Redis uses Lua scripts and etcd uses conditional transactions.
 
-- `TenantQuotaState` for committed and pending usage
-- `TenantObjectAccounting` for authoritative committed object size/version
-- `TenantQuotaReservation` for reserve/finalize/abort coordination
+For a put, the client requests quota before allocation and data transfer.
+After route publication succeeds, the client asks `TenantQuota` to finalize
+the reservation. A remove applies a negative delta at logical deletion, even
+when physical reclamation runs later. A failed write can abort its reservation.
 
-In Phase 1, these primitives exist in the shared contracts and all three metadata backends. The in-memory backend applies them under one write lock, Redis uses backend-atomic Lua reserve/finalize/abort scripts, and etcd uses multi-key compare-and-swap txn loops.
-
-Phase 3 now wires those primitives into the single-object client path: `put` reserves tenant quota before allocation/write, publishes the route, then finalizes quota before returning success. `remove` now reserves and finalizes the negative delta at delete CAS time, so quota/accounting state tracks authoritative object visibility rather than delayed storage reclaim.
-
-Phase 4 extends the same model to routed `batch_put`: the client sorts entries by scoped key before quota admission, reserves quota for every item before storage reservation proceeds, aborts already-acquired reservations if later admission fails, and finalizes quota only after each route CAS is authoritative. That keeps routed batch admission deterministic and prevents partial failures from leaving pending quota behind.
+A routed batch reserves quota in scoped-key order. If admission fails, the
+client aborts reservations it acquired for earlier items. Each successfully
+published item finalizes its own reservation.
 
 ### Backend support
 
@@ -532,10 +707,10 @@ This preserves compatibility for integrations that expect a dummy client / exter
 | Path | Role |
 |------|------|
 | `crates/mooncake-store-core` | Shared contracts and store model |
-| `crates/mooncake-store-rs-metadata` | Backend implementations for metadata |
-| `crates/mooncake-store-lifecycle` | Node lifecycle, lease updates and membership snapshots |
-| `crates/mooncake-store-route` | Object route operations, metadata directory and distributed authority mesh |
-| `crates/mooncake-store-authority` | Single-authority route table and versioned indexes |
+| `crates/mooncake-store-rs-metadata` | Redis, etcd and in-memory adapters for metadata and route storage |
+| `crates/mooncake-store-lifecycle` | Node registry, lease publication, membership, segment announcements and handoff |
+| `crates/mooncake-store-route` | Policy resolution, quota accounting, replica placement and both route directories |
+| `crates/mooncake-store-authority` | Publication, deletion, mirror and recovery rules, route storage and versioned indexes |
 | `crates/mooncake-store-client/src/client/mod.rs` | `StoreClient` assembly and module composition |
 | `crates/mooncake-store-client/src/client/builder.rs` | builder defaults, lease publication, membership prewarm |
 | `crates/mooncake-store-client/src/client/runtime_core.rs` | runtime lookup, placement, lifecycle, allocator helpers |

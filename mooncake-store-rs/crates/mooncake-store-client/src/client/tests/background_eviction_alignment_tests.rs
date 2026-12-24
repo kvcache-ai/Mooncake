@@ -42,7 +42,7 @@ impl RouteDirectory for BackgroundEvictionRouteDirectory {
         observer: &ClientLease,
         key: &ObjectKey,
         replica: &ReplicaRoute,
-    ) -> mooncake_store_core::Result<mooncake_store_core::RouteReplicaReference> {
+    ) -> mooncake_store_core::Result<mooncake_store_route::RouteReplicaReference> {
         self.inner.confirm_replica_reference(observer, key, replica)
     }
 
@@ -52,7 +52,7 @@ impl RouteDirectory for BackgroundEvictionRouteDirectory {
         key: &ObjectKey,
         expected: Option<RouteVersion>,
         next: Option<&ObjectRoute>,
-    ) -> mooncake_store_core::Result<mooncake_store_core::CasResult> {
+    ) -> mooncake_store_core::Result<mooncake_store_authority::CasResult> {
         self.single_cas_calls.fetch_add(1, Ordering::Relaxed);
         self.inner
             .compare_and_swap_object_route(observer, key, expected, next)
@@ -62,8 +62,9 @@ impl RouteDirectory for BackgroundEvictionRouteDirectory {
         &self,
         observer: &ClientLease,
         requests: &[RouteCasRequest],
-    ) -> mooncake_store_core::Result<Vec<mooncake_store_core::Result<mooncake_store_core::CasResult>>>
-    {
+    ) -> mooncake_store_core::Result<
+        Vec<mooncake_store_core::Result<mooncake_store_authority::CasResult>>,
+    > {
         self.batch_cas_calls.fetch_add(1, Ordering::Relaxed);
         self.max_cas_batch_size
             .fetch_max(requests.len(), Ordering::Relaxed);

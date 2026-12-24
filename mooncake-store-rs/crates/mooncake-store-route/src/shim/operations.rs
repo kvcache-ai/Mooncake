@@ -2,12 +2,13 @@
 
 use std::sync::Arc;
 
+use crate::{RouteDirectory, RouteOwnerScanStatus, RouteReplicaReference};
 use mooncake_store_core::{
-    AllocationRouteIdentity, AllocationRouteReference, AllocationRouteReferenceState, CasResult,
-    ClientLease, ClientRuntimeId, ColdBackingRouteFilter, MetadataBackend, NamespaceScope,
-    ObjectKey, ObjectRoute, ReplicaRoute, Result, ReuseIdentity, RouteCasRequest, RouteDirectory,
-    RouteOwnerScanStatus, RouteReplicaReference, RouteState, RouteVersion,
+    AllocationRouteIdentity, AllocationRouteReference, AllocationRouteReferenceState, ClientLease,
+    ClientRuntimeId, ColdBackingRouteFilter, NamespaceScope, ObjectKey, ObjectRoute, ReplicaRoute,
+    Result, ReuseIdentity, RouteState, RouteVersion,
 };
+use mooncake_store_core::{RouteUpdate, RouteUpdateResult};
 
 pub trait RouteHitReporter {
     fn report_route_hits(&self, routes: &[&ObjectRoute]);
@@ -35,8 +36,19 @@ impl RouteOperations {
         &self.directory
     }
 
-    pub fn metadata(&self) -> &dyn MetadataBackend {
-        self.directory.metadata()
+    pub fn restore_route_policy(
+        &self,
+        tenant: &str,
+        mode: mooncake_store_core::RouteControlMode,
+        topk: usize,
+    ) -> Result<()> {
+        crate::policy::bootstrap_route_policy(
+            self.directory.metadata(),
+            &self.observer,
+            tenant,
+            mode,
+            topk,
+        )
     }
 
     pub fn load_route(&self, key: &ObjectKey) -> Result<Option<ObjectRoute>> {
@@ -129,11 +141,14 @@ impl RouteOperations {
         key: &ObjectKey,
         expected: Option<RouteVersion>,
         next: &ObjectRoute,
-    ) -> Result<CasResult> {
+    ) -> Result<RouteUpdateResult> {
         self.compare_and_swap_route(key, expected, Some(next))
     }
 
-    pub fn publish_routes(&self, requests: &[RouteCasRequest]) -> Result<Vec<Result<CasResult>>> {
+    pub fn publish_routes(
+        &self,
+        requests: &[RouteUpdate],
+    ) -> Result<Vec<Result<RouteUpdateResult>>> {
         self.directory
             .compare_and_swap_object_routes(&self.observer, requests)
     }
@@ -143,7 +158,7 @@ impl RouteOperations {
         key: &ObjectKey,
         expected: Option<RouteVersion>,
         next: &ObjectRoute,
-    ) -> Result<CasResult> {
+    ) -> Result<RouteUpdateResult> {
         self.compare_and_swap_route(key, expected, Some(next))
     }
 
@@ -152,7 +167,7 @@ impl RouteOperations {
         key: &ObjectKey,
         expected: Option<RouteVersion>,
         next: &ObjectRoute,
-    ) -> Result<CasResult> {
+    ) -> Result<RouteUpdateResult> {
         self.compare_and_swap_route(key, expected, Some(next))
     }
 
@@ -160,36 +175,12 @@ impl RouteOperations {
         &self,
         key: &ObjectKey,
         expected: Option<RouteVersion>,
-    ) -> Result<CasResult> {
+    ) -> Result<RouteUpdateResult> {
         self.compare_and_swap_route(key, expected, None)
     }
 
-    /// Delete an existing route after advancing its version floor.
-    ///
-    /// A plain delete records the deleted route's version. That permits a
-    /// legitimate successor write, but it also means an asynchronous update
-    /// prepared from the deleted route can publish `version.next()` and
-    /// accidentally resurrect it. Publishing a tombstone at `version.next()`
-    /// first makes such stale updates conflict while preserving normal
-    /// recreate-after-delete semantics.
-    pub fn delete_route_with_version_fence(&self, current: &ObjectRoute) -> Result<CasResult> {
-        let mut tombstone = current.clone();
-        tombstone.version = current.version.next();
-        tombstone.state = RouteState::Tombstone;
-        tombstone.replicas.clear();
-        tombstone.cold_backing = None;
-        tombstone.nof_backing = None;
-
-        let result =
-            self.compare_and_swap_route(&current.key, Some(current.version), Some(&tombstone))?;
-        if result.applied {
-            // Mesh authorities store tombstones as delete markers. Metadata-only
-            // directories may retain the tombstone as a route, so compact it when
-            // possible. The version fence remains authoritative if cleanup races
-            // with a newer writer or its outcome is unknown.
-            let _ = self.compare_and_swap_route(&current.key, Some(tombstone.version), None);
-        }
-        Ok(result)
+    pub fn remove_route(&self, current: &ObjectRoute) -> Result<RouteUpdateResult> {
+        self.directory.remove_route(&self.observer, current)
     }
 
     pub fn compare_and_swap_route(
@@ -197,7 +188,7 @@ impl RouteOperations {
         key: &ObjectKey,
         expected: Option<RouteVersion>,
         next: Option<&ObjectRoute>,
-    ) -> Result<CasResult> {
+    ) -> Result<RouteUpdateResult> {
         self.directory
             .compare_and_swap_object_route(&self.observer, key, expected, next)
     }
@@ -250,14 +241,8 @@ impl RouteOperations {
         current: Option<&ObjectRoute>,
         key: &ObjectKey,
     ) -> RouteVersion {
-        current
-            .map(|route| route.version.next())
-            .unwrap_or_else(|| {
-                self.directory
-                    .get_delete_marker(&self.observer, key)
-                    .map(|version| version.next())
-                    .unwrap_or(RouteVersion(1))
-            })
+        self.directory
+            .next_route_version(&self.observer, current, key)
     }
 
     pub fn list_routes_by_cold_backing(
@@ -273,31 +258,7 @@ impl RouteOperations {
         current: &[Option<ObjectRoute>],
         keys: &[ObjectKey],
     ) -> Vec<RouteVersion> {
-        debug_assert_eq!(current.len(), keys.len());
-        let mut versions = vec![None; current.len()];
-        let mut missing_indices = Vec::new();
-        let mut missing_keys = Vec::new();
-        for (index, (route, key)) in current.iter().zip(keys.iter()).enumerate() {
-            if let Some(route) = route.as_ref() {
-                versions[index] = Some(route.version.next());
-            } else {
-                missing_indices.push(index);
-                missing_keys.push(key.clone());
-            }
-        }
-        let floors = self
-            .directory
-            .get_delete_markers(&self.observer, &missing_keys);
-        for (index, floor) in missing_indices.into_iter().zip(floors) {
-            versions[index] = Some(
-                floor
-                    .map(|version| version.next())
-                    .unwrap_or(RouteVersion(1)),
-            );
-        }
-        versions
-            .into_iter()
-            .map(|version| version.unwrap_or(RouteVersion(1)))
-            .collect()
+        self.directory
+            .next_route_versions(&self.observer, current, keys)
     }
 }

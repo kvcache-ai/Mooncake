@@ -1316,6 +1316,7 @@ dependencies = [
  "hashlink",
  "mooncake-store-core",
  "parking_lot",
+ "tracing",
 ]
 
 [[package]]
@@ -1326,6 +1327,7 @@ dependencies = [
  "io-uring",
  "is-terminal",
  "libc",
+ "mooncake-store-authority",
  "mooncake-store-core",
  "mooncake-store-lifecycle",
  "mooncake-store-peer-rpc",
@@ -1375,6 +1377,7 @@ name = "mooncake-store-lifecycle"
 version = "0.1.0"
 dependencies = [
  "mooncake-store-core",
+ "mooncake-store-rs-metadata",
  "parking_lot",
  "tracing",
 ]
@@ -1384,7 +1387,9 @@ name = "mooncake-store-peer-rpc"
 version = "0.1.0"
 dependencies = [
  "futures-util",
+ "mooncake-store-authority",
  "mooncake-store-core",
+ "mooncake-store-lifecycle",
  "mooncake-store-route",
  "mooncake-store-rs-metadata",
  "parking_lot",
@@ -1420,6 +1425,7 @@ dependencies = [
  "dashmap",
  "mooncake-store-authority",
  "mooncake-store-core",
+ "mooncake-store-lifecycle",
  "mooncake-store-rs-metadata",
  "parking_lot",
  "tracing",

@@ -6,11 +6,12 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use mooncake_store_authority::{CasResult, RouteCasRequest};
 use mooncake_store_core::{
-    AllocationRouteIdentity, AllocationRouteReference, AllocationRouteReferenceState, CasResult,
-    ClientEpoch, ClientLease, ClientRuntimeId, ClientStableId, CompatibilityDescriptor, ObjectKey,
-    ObjectRoute, ReplicaRoute, ReplicaTier, Result, RouteCasRequest, RouteVersion, SegmentName,
-    SegmentReservation, SegmentTargetChunk, StoreError, CONTROL_ADDR_LABEL,
+    AllocationRouteIdentity, AllocationRouteReference, AllocationRouteReferenceState, ClientEpoch,
+    ClientLease, ClientRuntimeId, ClientStableId, CompatibilityDescriptor, ObjectKey, ObjectRoute,
+    ReplicaRoute, ReplicaTier, Result, RouteVersion, SegmentName, SegmentReservation,
+    SegmentTargetChunk, StoreError, CONTROL_ADDR_LABEL,
 };
 use parking_lot::Mutex;
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
@@ -41,6 +42,11 @@ const DEFAULT_CONTROL_PLANE_SERVER_THREADS: usize = 4;
 const CONTROL_PLANE_SERVER_THREADS_ENV: &str = "MC_STORE_RS_CONTROL_PLANE_SERVER_THREADS";
 
 pub trait AllocatorService: Send + Sync {
+    /// Return the number of staged slots that are still pinned.
+    fn pin_for_read(&self, _slots: &[(SegmentName, u64)]) -> u64 {
+        0
+    }
+
     fn reserve_any(&self, owner: &ClientRuntimeId, length_bytes: u64)
         -> Result<SegmentReservation>;
 
@@ -233,6 +239,27 @@ pub trait MigrationService: Send + Sync {
     fn submit_task(&self, request: &pb::SubmitMigrationTaskRequest) -> Result<String>;
 
     fn get_execution_status(&self, execution_id: &str) -> Result<MigrationExecutionStatus>;
+
+    fn submit_route_migration(
+        &self,
+        _request: &pb::SubmitMigrationTaskRequest,
+    ) -> Result<pb::RouteMigrationTask> {
+        Err(StoreError::Unsupported(
+            "route migration task management is not wired yet".to_string(),
+        ))
+    }
+
+    fn get_route_migration(&self, _task_id: &str) -> Result<pb::RouteMigrationTask> {
+        Err(StoreError::Unsupported(
+            "route migration task management is not wired yet".to_string(),
+        ))
+    }
+
+    fn list_route_migrations(&self) -> Result<Vec<pb::RouteMigrationTask>> {
+        Err(StoreError::Unsupported(
+            "route migration task management is not wired yet".to_string(),
+        ))
+    }
 }
 
 struct UnsupportedMigrationService;
@@ -308,6 +335,29 @@ impl MigrationControlClient {
             .get_migration_execution_status_detail(lease, request)
     }
 
+    pub fn submit_route_migration(
+        &self,
+        lease: &ClientLease,
+        request: pb::SubmitMigrationTaskRequest,
+    ) -> Result<pb::RouteMigrationTask> {
+        self.inner.submit_route_migration(lease, request)
+    }
+
+    pub fn get_route_migration(
+        &self,
+        lease: &ClientLease,
+        task_id: &str,
+    ) -> Result<pb::RouteMigrationTask> {
+        self.inner.get_route_migration(lease, task_id)
+    }
+
+    pub fn list_route_migrations(
+        &self,
+        lease: &ClientLease,
+    ) -> Result<Vec<pb::RouteMigrationTask>> {
+        self.inner.list_route_migrations(lease)
+    }
+
     pub fn get_route(
         &self,
         lease: &ClientLease,
@@ -349,13 +399,6 @@ impl MigrationControlClient {
     ) -> Result<pb::ProbeColdTierDeviceReply> {
         self.inner.probe_cold_tier_device(lease, device_id)
     }
-}
-
-#[derive(Debug)]
-pub enum ControlPlaneReachability {
-    Reachable,
-    Unreachable,
-    Unknown(StoreError),
 }
 
 struct ControlStreamSession {

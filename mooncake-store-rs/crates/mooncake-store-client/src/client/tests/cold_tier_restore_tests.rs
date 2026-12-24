@@ -236,7 +236,7 @@ fn cold_restore_checksum_mismatch_does_not_promote() {
         nof_backing: None,
     };
     metadata
-        .compare_and_swap_object_route(&key, None, Some(&route))
+        .compare_exchange(&key, None, Some(&route))
         .expect("route seed should succeed");
     let backend = LocalDirPersistentStorageBackend::new_with_root(root);
     fs::create_dir_all(
@@ -312,7 +312,7 @@ fn cold_restore_missing_backend_object_does_not_promote_or_return_empty() {
         nof_backing: None,
     };
     metadata
-        .compare_and_swap_object_route(&key, None, Some(&route))
+        .compare_exchange(&key, None, Some(&route))
         .expect("route seed should succeed");
 
     let error = client
@@ -379,7 +379,7 @@ fn cold_restore_unknown_cold_tier_id_does_not_use_default_backend() {
         nof_backing: None,
     };
     metadata
-        .compare_and_swap_object_route(&key, None, Some(&route))
+        .compare_exchange(&key, None, Some(&route))
         .expect("route seed should succeed");
 
     let error = client
@@ -445,7 +445,7 @@ fn seed_materialized_cold_only_route(
         nof_backing: None,
     };
     metadata
-        .compare_and_swap_object_route(&key, None, Some(&route))
+        .compare_exchange(&key, None, Some(&route))
         .expect("route seed should succeed");
     cold_backing
 }
@@ -1027,7 +1027,7 @@ fn cold_restore_promotion_enqueues_on_first_cold_hit() {
         inner.clone(),
         "default::ns/default/default/promotion-hot-key",
     ));
-    let metadata: Arc<dyn MetadataBackend> = blocking.clone();
+    let metadata = blocking.clone();
     let root = cold_tier_test_root("promotion-hot-gate");
     let transport = Arc::new(TestTransport::new("promotion-hot-gate-segment"));
     let client = Arc::new(
@@ -1069,7 +1069,7 @@ fn cold_restore_promotion_enqueues_on_first_cold_hit() {
         nof_backing: None,
     };
     inner
-        .compare_and_swap_object_route(&key, None, Some(&route))
+        .compare_exchange(&key, None, Some(&route))
         .expect("route seed should succeed");
     LocalDirPersistentStorageBackend::new_with_root(root.clone())
         .put_object(&cold_backing, payload)
@@ -1116,7 +1116,7 @@ fn cold_restore_promotion_conflict_returns_payload_without_overwrite() {
         inner.clone(),
         "default::ns/default/default/promotion-race-key",
     ));
-    let metadata: Arc<dyn MetadataBackend> = blocking.clone();
+    let metadata = blocking.clone();
     let root = cold_tier_test_root("promotion-race");
     let transport = Arc::new(TestTransport::new("promotion-race-segment"));
     let client = Arc::new(
@@ -1158,7 +1158,7 @@ fn cold_restore_promotion_conflict_returns_payload_without_overwrite() {
         nof_backing: None,
     };
     inner
-        .compare_and_swap_object_route(&key, None, Some(&route))
+        .compare_exchange(&key, None, Some(&route))
         .expect("route seed should succeed");
     LocalDirPersistentStorageBackend::new_with_root(root)
         .put_object(&cold_backing, payload)
@@ -1180,7 +1180,7 @@ fn cold_restore_promotion_conflict_returns_payload_without_overwrite() {
     newer.cold_backing = None;
     assert!(
         inner
-            .compare_and_swap_object_route(&key, Some(route.version), Some(&newer))
+            .compare_exchange(&key, Some(route.version), Some(&newer))
             .expect("newer route publish should succeed")
             .applied
     );
@@ -1696,7 +1696,7 @@ fn concurrent_cold_restore_dedupes_in_flight_promotion() {
         inner.clone(),
         "default::ns/default/default/restore-stampede-key",
     ));
-    let metadata: Arc<dyn MetadataBackend> = blocking.clone();
+    let metadata = blocking.clone();
     let root = cold_tier_test_root("restore-stampede");
     let transport = Arc::new(TestTransport::new("restore-stampede-segment"));
     let client = Arc::new(
@@ -1738,7 +1738,7 @@ fn concurrent_cold_restore_dedupes_in_flight_promotion() {
         nof_backing: None,
     };
     inner
-        .compare_and_swap_object_route(&key, None, Some(&route))
+        .compare_exchange(&key, None, Some(&route))
         .expect("route seed should succeed");
     LocalDirPersistentStorageBackend::new_with_root(root.clone())
         .put_object(&cold_backing, payload)
@@ -1798,7 +1798,7 @@ fn metadata_route_cas_rejects_stale_restore_after_reconnect() {
         inner.clone(),
         "default::ns/default/default/reconnect-fence-key",
     ));
-    let metadata: Arc<dyn MetadataBackend> = blocking.clone();
+    let metadata = blocking.clone();
     let root = cold_tier_test_root("reconnect-fence");
     let transport = Arc::new(TestTransport::new("reconnect-fence-segment"));
     let client = Arc::new(
@@ -1840,7 +1840,7 @@ fn metadata_route_cas_rejects_stale_restore_after_reconnect() {
         nof_backing: None,
     };
     inner
-        .compare_and_swap_object_route(&key, None, Some(&original))
+        .compare_exchange(&key, None, Some(&original))
         .expect("route seed should succeed");
     LocalDirPersistentStorageBackend::new_with_root(root)
         .put_object(&cold_backing, payload)
@@ -1874,7 +1874,7 @@ fn metadata_route_cas_rejects_stale_restore_after_reconnect() {
     };
     assert!(
         inner
-            .compare_and_swap_object_route(&key, Some(original.version), Some(&reconnected_route))
+            .compare_exchange(&key, Some(original.version), Some(&reconnected_route))
             .expect("reconnect replay should publish newer authoritative route")
             .applied
     );
@@ -1910,7 +1910,7 @@ fn cold_restore_delete_race_does_not_republish_deleted_route() {
         inner.clone(),
         "default::ns/default/default/delete-race-key",
     ));
-    let metadata: Arc<dyn MetadataBackend> = blocking.clone();
+    let metadata = blocking.clone();
     let root = cold_tier_test_root("delete-race");
     let client = Arc::new(
         StoreClientBuilder::new(metadata, "delete-race")
@@ -1959,7 +1959,7 @@ fn cold_restore_delete_race_does_not_republish_deleted_route() {
         nof_backing: None,
     };
     inner
-        .compare_and_swap_object_route(&key, None, Some(&route))
+        .compare_exchange(&key, None, Some(&route))
         .expect("route seed should succeed");
     LocalDirPersistentStorageBackend::new_with_root(root)
         .put_object(&cold_backing, payload)
@@ -1980,7 +1980,7 @@ fn cold_restore_delete_race_does_not_republish_deleted_route() {
     );
     assert!(
         inner
-            .compare_and_swap_object_route(&key, Some(route.version), None)
+            .compare_exchange(&key, Some(route.version), None)
             .expect("delete route CAS should succeed")
             .applied
     );

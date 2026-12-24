@@ -27,12 +27,12 @@ use super::{
 use crate::pb;
 use crate::pb::control_plane_service_server::ControlPlaneService as _;
 use crate::{init_peer_rpc_metrics_sink, MetricEvent, PeerRpcMetricsSink};
+use mooncake_store_authority::{CasResult, RouteCasRequest};
 use mooncake_store_core::{
-    AllocationRouteIdentity, CasResult, ClientEndpointSet, ClientEpoch, ClientLease,
-    ClientLifecycleState, ClientRuntimeId, ClientStableId, ColdBackingReplica, ColdBackingRoute,
-    ColdBackingState, CompatibilityDescriptor, NamespaceScope, ObjectKey, ObjectRoute,
-    ReplicaRoute, ReplicaTier, RouteCasRequest, RouteState, RouteVersion, SegmentName,
-    SegmentReservation, StoreError,
+    AllocationRouteIdentity, ClientEndpointSet, ClientEpoch, ClientLease, ClientLifecycleState,
+    ClientRuntimeId, ClientStableId, ColdBackingReplica, ColdBackingRoute, ColdBackingState,
+    CompatibilityDescriptor, NamespaceScope, ObjectKey, ObjectRoute, ReplicaRoute, ReplicaTier,
+    RouteState, RouteVersion, SegmentName, SegmentReservation, StoreError,
 };
 use mooncake_store_route::RouteOwnerPageQuery;
 use tonic::transport::Server;
@@ -700,6 +700,27 @@ impl pb::control_plane_service_server::ControlPlaneService for ClosingStreamServ
         self.inner.get_migration_execution_status(request).await
     }
 
+    async fn submit_route_migration(
+        &self,
+        request: Request<pb::SubmitMigrationTaskRequest>,
+    ) -> std::result::Result<Response<pb::RouteMigrationTask>, Status> {
+        self.inner.submit_route_migration(request).await
+    }
+
+    async fn get_route_migration(
+        &self,
+        request: Request<pb::GetRouteMigrationRequest>,
+    ) -> std::result::Result<Response<pb::RouteMigrationTask>, Status> {
+        self.inner.get_route_migration(request).await
+    }
+
+    async fn list_route_migrations(
+        &self,
+        request: Request<pb::ListRouteMigrationsRequest>,
+    ) -> std::result::Result<Response<pb::ListRouteMigrationsReply>, Status> {
+        self.inner.list_route_migrations(request).await
+    }
+
     async fn control_stream(
         &self,
         request: Request<tonic::Streaming<pb::ControlStreamRequest>>,
@@ -766,7 +787,7 @@ impl ClosingStreamHandle {
                     .build()
                     .expect("test runtime should start");
                 let service = ClosingStreamService {
-                    inner: GrpcControlPlaneService::new(authority, allocator, eviction),
+                    inner: GrpcControlPlaneService::new(Some(authority), allocator, eviction),
                     fault: Mutex::new(fault),
                 };
                 runtime.block_on(async move {
@@ -1037,6 +1058,27 @@ impl pb::control_plane_service_server::ControlPlaneService for DelayedUnaryServi
         self.inner.get_migration_execution_status(request).await
     }
 
+    async fn submit_route_migration(
+        &self,
+        request: Request<pb::SubmitMigrationTaskRequest>,
+    ) -> std::result::Result<Response<pb::RouteMigrationTask>, Status> {
+        self.inner.submit_route_migration(request).await
+    }
+
+    async fn get_route_migration(
+        &self,
+        request: Request<pb::GetRouteMigrationRequest>,
+    ) -> std::result::Result<Response<pb::RouteMigrationTask>, Status> {
+        self.inner.get_route_migration(request).await
+    }
+
+    async fn list_route_migrations(
+        &self,
+        request: Request<pb::ListRouteMigrationsRequest>,
+    ) -> std::result::Result<Response<pb::ListRouteMigrationsReply>, Status> {
+        self.inner.list_route_migrations(request).await
+    }
+
     async fn control_stream(
         &self,
         _request: Request<tonic::Streaming<pb::ControlStreamRequest>>,
@@ -1085,7 +1127,7 @@ impl DelayedUnaryHandle {
                     .build()
                     .expect("test runtime should start");
                 let service = DelayedUnaryService {
-                    inner: GrpcControlPlaneService::new(authority, allocator, eviction),
+                    inner: GrpcControlPlaneService::new(Some(authority), allocator, eviction),
                     batch_get_delay,
                 };
                 runtime.block_on(async move {
@@ -1362,6 +1404,34 @@ impl pb::control_plane_service_server::ControlPlaneService for InvalidMigrationS
         }))
     }
 
+    async fn submit_route_migration(
+        &self,
+        _request: Request<pb::SubmitMigrationTaskRequest>,
+    ) -> std::result::Result<Response<pb::RouteMigrationTask>, Status> {
+        Ok(Response::new(pb::RouteMigrationTask {
+            state: self.invalid_state,
+            ..Default::default()
+        }))
+    }
+
+    async fn get_route_migration(
+        &self,
+        request: Request<pb::GetRouteMigrationRequest>,
+    ) -> std::result::Result<Response<pb::RouteMigrationTask>, Status> {
+        Ok(Response::new(pb::RouteMigrationTask {
+            task_id: request.into_inner().task_id,
+            state: self.invalid_state,
+            ..Default::default()
+        }))
+    }
+
+    async fn list_route_migrations(
+        &self,
+        _request: Request<pb::ListRouteMigrationsRequest>,
+    ) -> std::result::Result<Response<pb::ListRouteMigrationsReply>, Status> {
+        Ok(Response::new(pb::ListRouteMigrationsReply::default()))
+    }
+
     async fn control_stream(
         &self,
         _request: Request<tonic::Streaming<pb::ControlStreamRequest>>,
@@ -1410,7 +1480,7 @@ impl InvalidMigrationStatusHandle {
                     .build()
                     .expect("test runtime should start");
                 let service = InvalidMigrationStatusService {
-                    inner: GrpcControlPlaneService::new(authority, allocator, eviction),
+                    inner: GrpcControlPlaneService::new(Some(authority), allocator, eviction),
                     invalid_state,
                 };
                 runtime.block_on(async move {
@@ -2649,7 +2719,6 @@ fn route_get_preserves_delete_marker_over_control_plane_transport() {
 
 #[test]
 fn route_contains_overlaps_remote_presence_authorities() {
-    use mooncake_store_core::RouteControlMode;
     use mooncake_store_route::RouteMembershipProvider;
     use mooncake_store_rs_metadata::InMemoryMetadataBackend;
 
@@ -2697,11 +2766,11 @@ fn route_contains_overlaps_remote_presence_authorities() {
     }
     let mut observer = sample_lease("127.0.0.1:1");
     observer.runtime = ClientRuntimeId::new("overlap-observer", ClientEpoch(1));
-    let directory = mooncake_store_route::build_route_directory(
-        RouteControlMode::EmbeddedWrh,
+    let directory = mooncake_store_route::build_embedded_wrh_route_directory(
         2,
         1024 * 1024,
         Arc::new(InMemoryMetadataBackend::new()),
+        None,
         &observer,
         Arc::new(ControlPlaneClient::new().expect("client should build")),
         Arc::new(Membership(leases)),
@@ -2907,7 +2976,7 @@ fn control_plane_server_direct_paths_cover_validation_and_stream_dispatch() {
     let eviction = Arc::new(TestEviction::default());
     let owner = sample_owner();
     authority.insert(sample_route("alpha", 1, &owner));
-    let service = GrpcControlPlaneService::new(authority, allocator, eviction.clone());
+    let service = GrpcControlPlaneService::new(Some(authority), allocator, eviction.clone());
     let runtime = RuntimeBuilder::new_current_thread()
         .enable_all()
         .build()
@@ -3273,7 +3342,7 @@ fn owner_route_rpc_defaults_and_clamps_page_limit() {
         authority.insert(sample_route(&format!("route-{index:04}"), 1, &owner));
     }
     let service = GrpcControlPlaneService::new(
-        authority,
+        Some(authority),
         Arc::new(TestAllocator::default()),
         Arc::new(TestEviction::default()),
     );
@@ -3840,4 +3909,34 @@ impl PeerRpcMetricsSink for RecordingMetrics {
     fn record(&self, event: MetricEvent) {
         self.events.lock().push(event);
     }
+}
+
+#[test]
+fn metadata_only_rejects_distributed_route_cas() {
+    let service = GrpcControlPlaneService::new(
+        None,
+        Arc::new(TestAllocator::default()),
+        Arc::new(TestEviction::default()),
+    );
+    let runtime = RuntimeBuilder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let route = sample_route("central", 1, &sample_owner());
+    let reply = runtime
+        .block_on(
+            service.compare_and_swap_route(Request::new(pb::CompareAndSwapRouteRequest {
+                namespace: "central".to_owned(),
+                authority: "peer".to_owned(),
+                key: route.key.0.clone(),
+                expected_version: None,
+                next: Some(pb_object_route(&route)),
+            })),
+        )
+        .unwrap()
+        .into_inner();
+    assert!(matches!(
+        store_error_from_pb(reply.error.unwrap()),
+        StoreError::Unsupported(_)
+    ));
 }

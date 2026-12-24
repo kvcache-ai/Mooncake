@@ -1,5 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::env;
+use mooncake_store_core::RouteStore;
+use mooncake_store_rs_metadata::StoreBackends;
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
@@ -23,7 +24,7 @@ use mooncake_store_core::{
     DEFAULT_DOMAIN, DEFAULT_OBJECT_SET, METRICS_PORT_LABEL,
 };
 use mooncake_store_rs_metadata::{
-    build_store_metadata_backend, ClientLeaseLiveness, EtcdMetadataBackend, EtcdMetadataConfig,
+    build_store_backends, ClientLeaseLiveness, EtcdMetadataBackend, EtcdMetadataConfig,
     MetadataKeyspace, RedisMetadataBackend, RedisMetadataCleanupReport, RedisMetadataConfig,
 };
 use parking_lot::Mutex;
@@ -43,25 +44,17 @@ use super::models::{
     DeleteTenantPolicyResponse, GetColdTierObjectResponse, GetTenantObjectAccountingResponse,
     GetTenantPolicyResponse, GetTenantQuotaStateResponse, ListColdTierDevicesResponse,
     ListColdTierOffloadTasksResponse, ListTenantQuotaReservationsResponse, PolicyPatchInput,
-    RouteMigrationMode, RouteMigrationTaskListResponse, RouteMigrationTaskState,
-    RouteMigrationTaskStatusResponse, RouteMigrationTaskSubmitRequest, RoutePolicyResponse,
-    TenantQuotaAbortResponse, TenantQuotaReconcileAction, TenantQuotaReconcileReport,
-    TracingAction, TracingClusterResponse, TracingNodeResponse, TracingUpdateRequest,
-    TriggerColdTierOffloadRequest, TriggerColdTierOffloadResponse,
+    RouteMigrationMode, RouteMigrationTaskListResponse, RouteMigrationTaskStatusResponse,
+    RouteMigrationTaskSubmitRequest, RoutePolicyResponse, TenantQuotaAbortResponse,
+    TenantQuotaReconcileAction, TenantQuotaReconcileReport, TracingAction, TracingClusterResponse,
+    TracingNodeResponse, TracingUpdateRequest, TriggerColdTierOffloadRequest,
+    TriggerColdTierOffloadResponse,
 };
 
 pub type AdminResult<T> = mooncake_store_core::Result<T>;
 
-const DEFAULT_MIGRATION_MAX_RETRIES: u32 = 5;
-const DEFAULT_MIGRATION_RETRY_BASE_DELAY: Duration = Duration::from_secs(3);
-const DEFAULT_MIGRATION_RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
-const DEFAULT_MIGRATION_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const ADMIN_LIVE_LEASE_RESOLVE_ATTEMPTS: usize = 8;
 const ADMIN_LIVE_LEASE_RESOLVE_BACKOFF: Duration = Duration::from_millis(50);
-const MIGRATION_MAX_RETRIES_ENV: &str = "MC_STORE_ADMIN_MIGRATION_MAX_RETRIES";
-const MIGRATION_RETRY_BASE_DELAY_MS_ENV: &str = "MC_STORE_ADMIN_MIGRATION_RETRY_BASE_DELAY_MS";
-const MIGRATION_RETRY_MAX_DELAY_MS_ENV: &str = "MC_STORE_ADMIN_MIGRATION_RETRY_MAX_DELAY_MS";
-const MIGRATION_POLL_INTERVAL_MS_ENV: &str = "MC_STORE_ADMIN_MIGRATION_POLL_INTERVAL_MS";
 const DEFAULT_STORE_METRICS_PORT: u16 = 9300;
 const DEFAULT_TRACING_FANOUT_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_TRACING_MAX_TARGETS: usize = 1024;
@@ -74,64 +67,38 @@ pub(crate) struct TracingTarget {
     port: u16,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct MigrationQueueConfig {
-    pub default_max_retries: u32,
-    pub retry_base_delay: Duration,
-    pub retry_max_delay: Duration,
-    pub poll_interval: Duration,
-}
+#[path = "migration_gateway.rs"]
+mod migration_gateway;
+use migration_gateway::{MigrationGateway, StoreGateway};
+#[cfg(test)]
+#[path = "migration_fixture.rs"]
+mod migration_fixture;
+#[cfg(test)]
+pub(crate) use mooncake_store_client::migration::MigrationExecutionProbe;
+#[cfg(test)]
+pub(crate) use mooncake_store_client::migration::MigrationQueueConfig;
+#[cfg(test)]
+use mooncake_store_client::migration::{
+    evaluate_route_completion, validate_route_migration_request, RouteCompletionCheck,
+    RouteMigrationTaskState,
+};
 
-impl Default for MigrationQueueConfig {
-    fn default() -> Self {
-        Self {
-            default_max_retries: DEFAULT_MIGRATION_MAX_RETRIES,
-            retry_base_delay: DEFAULT_MIGRATION_RETRY_BASE_DELAY,
-            retry_max_delay: DEFAULT_MIGRATION_RETRY_MAX_DELAY,
-            poll_interval: DEFAULT_MIGRATION_POLL_INTERVAL,
-        }
-    }
-}
-
-impl MigrationQueueConfig {
-    fn from_env() -> AdminResult<Self> {
-        let mut config = Self::default();
-        if let Some(value) = parse_env_u32(MIGRATION_MAX_RETRIES_ENV)? {
-            config.default_max_retries = value.max(1);
-        }
-        if let Some(value) = parse_env_duration_ms(MIGRATION_RETRY_BASE_DELAY_MS_ENV)? {
-            config.retry_base_delay = value.max(Duration::from_millis(1));
-        }
-        if let Some(value) = parse_env_duration_ms(MIGRATION_RETRY_MAX_DELAY_MS_ENV)? {
-            config.retry_max_delay = value.max(config.retry_base_delay);
-        }
-        if let Some(value) = parse_env_duration_ms(MIGRATION_POLL_INTERVAL_MS_ENV)? {
-            config.poll_interval = value.max(Duration::from_millis(1));
-        }
-        Ok(config)
-    }
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct MigrationExecutionProbe {
-    pub(crate) state: control_plane_pb::MigrationExecutionState,
-    pub(crate) attempts: u32,
-    pub(crate) last_error: String,
-}
-
-pub(crate) trait MigrationRpc: Send + Sync {
+pub(crate) trait AdminPeerRpc: Send + Sync {
+    #[cfg(test)]
     fn submit_migration_task(
         &self,
         lease: &ClientLease,
         request: control_plane_pb::SubmitMigrationTaskRequest,
     ) -> AdminResult<String>;
 
+    #[cfg(test)]
     fn get_migration_execution_status(
         &self,
         lease: &ClientLease,
         request: control_plane_pb::GetMigrationExecutionStatusRequest,
     ) -> AdminResult<MigrationExecutionProbe>;
 
+    #[cfg(test)]
     fn get_route(
         &self,
         lease: &ClientLease,
@@ -163,9 +130,10 @@ pub(crate) trait MigrationRpc: Send + Sync {
     ) -> AdminResult<control_plane_pb::ProbeColdTierDeviceReply>;
 }
 
-struct ControlPlaneMigrationRpc;
+struct ControlPlaneAdminRpc;
 
-impl MigrationRpc for ControlPlaneMigrationRpc {
+impl AdminPeerRpc for ControlPlaneAdminRpc {
+    #[cfg(test)]
     fn submit_migration_task(
         &self,
         lease: &ClientLease,
@@ -174,6 +142,7 @@ impl MigrationRpc for ControlPlaneMigrationRpc {
         MigrationControlClient::new()?.submit_migration_task(lease, request)
     }
 
+    #[cfg(test)]
     fn get_migration_execution_status(
         &self,
         lease: &ClientLease,
@@ -195,6 +164,7 @@ impl MigrationRpc for ControlPlaneMigrationRpc {
         })
     }
 
+    #[cfg(test)]
     fn get_route(
         &self,
         lease: &ClientLease,
@@ -236,678 +206,6 @@ impl MigrationRpc for ControlPlaneMigrationRpc {
     }
 }
 
-#[derive(Clone, Debug)]
-struct RouteMigrationTaskRecord {
-    task_id: String,
-    namespace: String,
-    authority: String,
-    tenant: String,
-    domain: Option<String>,
-    object_set: Option<String>,
-    key: String,
-    mode: RouteMigrationMode,
-    source_segment: String,
-    target_segments: Vec<String>,
-    task_executor: String,
-    state: RouteMigrationTaskState,
-    attempts: u32,
-    status_failures: u32,
-    max_retries: u32,
-    execution_id: Option<String>,
-    next_retry_at_ms: Option<u64>,
-    last_error: String,
-    created_at_ms: u64,
-    updated_at_ms: u64,
-}
-
-impl RouteMigrationTaskRecord {
-    fn to_response(&self) -> RouteMigrationTaskStatusResponse {
-        RouteMigrationTaskStatusResponse {
-            task_id: self.task_id.clone(),
-            namespace: self.namespace.clone(),
-            authority: self.authority.clone(),
-            tenant: self.tenant.clone(),
-            domain: self.domain.clone(),
-            object_set: self.object_set.clone(),
-            key: self.key.clone(),
-            mode: self.mode,
-            source_segment: self.source_segment.clone(),
-            target_segments: self.target_segments.clone(),
-            task_executor: self.task_executor.clone(),
-            state: self.state,
-            attempts: self.attempts,
-            max_retries: self.max_retries,
-            execution_id: self.execution_id.clone(),
-            next_retry_at_ms: self.next_retry_at_ms,
-            last_error: self.last_error.clone(),
-            created_at_ms: self.created_at_ms,
-            updated_at_ms: self.updated_at_ms,
-        }
-    }
-}
-
-#[derive(Clone)]
-struct MigrationTaskManager {
-    state: Arc<MigrationTaskManagerState>,
-}
-
-struct MigrationTaskManagerState {
-    backend: Arc<dyn MetadataBackend>,
-    rpc: Arc<dyn MigrationRpc>,
-    config: MigrationQueueConfig,
-    next_task_id: AtomicU64,
-    tasks: Mutex<BTreeMap<String, RouteMigrationTaskRecord>>,
-}
-
-#[derive(Clone, Debug)]
-enum RouteCompletionCheck {
-    Pending,
-    Completed,
-    Conflict(String),
-}
-
-impl MigrationTaskManager {
-    fn new(
-        backend: Arc<dyn MetadataBackend>,
-        rpc: Arc<dyn MigrationRpc>,
-        config: MigrationQueueConfig,
-    ) -> Self {
-        let state = Arc::new(MigrationTaskManagerState {
-            backend,
-            rpc,
-            config,
-            next_task_id: AtomicU64::new(1),
-            tasks: Mutex::new(BTreeMap::new()),
-        });
-        let weak = Arc::downgrade(&state);
-        let poll_interval = state.config.poll_interval.max(Duration::from_millis(1));
-        let _ = thread::Builder::new()
-            .name("mooncake-admin-migration".to_string())
-            .spawn(move || {
-                while let Some(state) = weak.upgrade() {
-                    state.tick();
-                    thread::sleep(poll_interval);
-                }
-            });
-        Self { state }
-    }
-
-    fn submit(
-        &self,
-        mode: RouteMigrationMode,
-        request: RouteMigrationTaskSubmitRequest,
-    ) -> AdminResult<RouteMigrationTaskStatusResponse> {
-        validate_route_migration_request(mode, &request)?;
-        let now = now_ms();
-        let sequence = self.state.next_task_id.fetch_add(1, Ordering::SeqCst);
-        let task_id = format!("route-migration-{sequence}");
-        let max_retries = request
-            .max_retries
-            .unwrap_or(self.state.config.default_max_retries)
-            .max(1);
-        let record = RouteMigrationTaskRecord {
-            task_id: task_id.clone(),
-            namespace: self.state.backend.route_namespace(),
-            authority: request.authority,
-            tenant: request.tenant,
-            domain: request.domain,
-            object_set: request.object_set,
-            key: request.key,
-            mode,
-            source_segment: request.source_segment,
-            target_segments: request.target_segments,
-            task_executor: request.task_executor,
-            state: RouteMigrationTaskState::Pending,
-            attempts: 0,
-            status_failures: 0,
-            max_retries,
-            execution_id: None,
-            next_retry_at_ms: None,
-            last_error: String::new(),
-            created_at_ms: now,
-            updated_at_ms: now,
-        };
-        let response = record.to_response();
-        self.state.tasks.lock().insert(task_id, record);
-        Ok(response)
-    }
-
-    fn get(&self, task_id: &str) -> AdminResult<RouteMigrationTaskStatusResponse> {
-        self.state
-            .tasks
-            .lock()
-            .get(task_id)
-            .cloned()
-            .map(|record| record.to_response())
-            .ok_or_else(|| {
-                StoreError::NotFound(format!("route migration task {task_id} was not found"))
-            })
-    }
-
-    fn list(&self) -> RouteMigrationTaskListResponse {
-        let mut tasks = self
-            .state
-            .tasks
-            .lock()
-            .values()
-            .map(|record| record.to_response())
-            .collect::<Vec<_>>();
-        tasks.sort_by(|left, right| {
-            left.created_at_ms
-                .cmp(&right.created_at_ms)
-                .then_with(|| left.task_id.cmp(&right.task_id))
-        });
-        RouteMigrationTaskListResponse {
-            count: tasks.len(),
-            tasks,
-        }
-    }
-}
-
-impl MigrationTaskManagerState {
-    fn tick(&self) {
-        let now = now_ms();
-        let task_ids = self.tasks.lock().keys().cloned().collect::<Vec<_>>();
-        for task_id in task_ids {
-            let action = {
-                let tasks = self.tasks.lock();
-                let Some(record) = tasks.get(&task_id).cloned() else {
-                    continue;
-                };
-                match record.state {
-                    RouteMigrationTaskState::Pending => Some(MigrationTaskAction::Dispatch(record)),
-                    RouteMigrationTaskState::RetryWait
-                        if record
-                            .next_retry_at_ms
-                            .is_some_and(|retry_at| retry_at <= now) =>
-                    {
-                        if record.execution_id.is_some() {
-                            Some(MigrationTaskAction::Poll(record))
-                        } else {
-                            Some(MigrationTaskAction::Dispatch(record))
-                        }
-                    }
-                    RouteMigrationTaskState::Dispatching | RouteMigrationTaskState::Running => {
-                        Some(MigrationTaskAction::Poll(record))
-                    }
-                    _ => None,
-                }
-            };
-            match action {
-                Some(MigrationTaskAction::Dispatch(record)) => self.dispatch(record),
-                Some(MigrationTaskAction::Poll(record)) => self.poll(record),
-                None => {}
-            }
-        }
-    }
-
-    fn dispatch(&self, record: RouteMigrationTaskRecord) {
-        let attempted_dispatches = record.attempts.saturating_add(1);
-        let result = self
-            .resolve_live_lease(&record.task_executor)
-            .and_then(|lease| {
-                self.rpc.submit_migration_task(
-                    &lease,
-                    control_plane_pb::SubmitMigrationTaskRequest {
-                        namespace: record.namespace.clone(),
-                        authority: record.authority.clone(),
-                        tenant: record.tenant.clone(),
-                        domain: record.domain.clone().unwrap_or_default(),
-                        object_set: record.object_set.clone().unwrap_or_default(),
-                        key: record.key.clone(),
-                        mode: migration_mode_to_proto(record.mode) as i32,
-                        source_segment: record.source_segment.clone(),
-                        target_segments: record.target_segments.clone(),
-                        task_executor: record.task_executor.clone(),
-                        max_retries: record.max_retries as u64,
-                    },
-                )
-            });
-        match result {
-            Ok(execution_id) => self.update_task(
-                &record.task_id,
-                task_update(
-                    RouteMigrationTaskState::Dispatching,
-                    attempted_dispatches,
-                    0,
-                    Some(execution_id),
-                    None,
-                    String::new(),
-                ),
-            ),
-            Err(error) => {
-                self.handle_attempt_failure(record, attempted_dispatches, error.to_string())
-            }
-        }
-    }
-
-    fn poll(&self, record: RouteMigrationTaskRecord) {
-        let Some(execution_id) = record.execution_id.clone() else {
-            self.handle_execution_failure(record, "route migration task is missing execution_id");
-            return;
-        };
-        let lease = match self.resolve_live_lease(&record.task_executor) {
-            Ok(lease) => lease,
-            Err(error) => {
-                self.handle_execution_failure(record, &error.to_string());
-                return;
-            }
-        };
-        let result = self.rpc.get_migration_execution_status(
-            &lease,
-            control_plane_pb::GetMigrationExecutionStatusRequest {
-                namespace: record.namespace.clone(),
-                authority: record.authority.clone(),
-                execution_id: execution_id.clone(),
-            },
-        );
-        match result {
-            Ok(status) => match status.state {
-                control_plane_pb::MigrationExecutionState::Pending
-                | control_plane_pb::MigrationExecutionState::Dispatching => self.update_task(
-                    &record.task_id,
-                    task_update(
-                        RouteMigrationTaskState::Dispatching,
-                        record.attempts.max(status.attempts),
-                        0,
-                        Some(execution_id),
-                        None,
-                        status.last_error,
-                    ),
-                ),
-                control_plane_pb::MigrationExecutionState::Running
-                | control_plane_pb::MigrationExecutionState::RetryWait => self.update_task(
-                    &record.task_id,
-                    task_update(
-                        RouteMigrationTaskState::Running,
-                        record.attempts.max(status.attempts),
-                        0,
-                        Some(execution_id),
-                        None,
-                        status.last_error,
-                    ),
-                ),
-                control_plane_pb::MigrationExecutionState::Succeeded => self.update_task(
-                    &record.task_id,
-                    task_update(
-                        RouteMigrationTaskState::Succeeded,
-                        record.attempts.max(status.attempts),
-                        0,
-                        Some(execution_id),
-                        None,
-                        status.last_error,
-                    ),
-                ),
-                control_plane_pb::MigrationExecutionState::Failed
-                | control_plane_pb::MigrationExecutionState::Cancelled
-                | control_plane_pb::MigrationExecutionState::Unspecified => {
-                    let last_error = if status.last_error.is_empty() {
-                        format!("task executor reported {:?}", status.state)
-                    } else {
-                        status.last_error
-                    };
-                    self.handle_execution_failure(record, &last_error);
-                }
-            },
-            Err(error) => self.handle_status_query_failure(record, &error.to_string()),
-        }
-    }
-
-    fn handle_status_query_failure(&self, record: RouteMigrationTaskRecord, error: &str) {
-        let status_failures = record.status_failures.saturating_add(1);
-        match self.check_route_completion(&record) {
-            RouteCompletionCheck::Completed => self.update_task(
-                &record.task_id,
-                task_update(
-                    RouteMigrationTaskState::Succeeded,
-                    record.attempts,
-                    status_failures,
-                    record.execution_id.clone(),
-                    None,
-                    String::new(),
-                ),
-            ),
-            RouteCompletionCheck::Conflict(message) => self.update_task(
-                &record.task_id,
-                task_update(
-                    RouteMigrationTaskState::Failed,
-                    record.attempts,
-                    status_failures,
-                    record.execution_id.clone(),
-                    None,
-                    format!("{error}; {message}"),
-                ),
-            ),
-            RouteCompletionCheck::Pending => {
-                if status_failures < record.max_retries {
-                    self.update_task(
-                        &record.task_id,
-                        task_update(
-                            RouteMigrationTaskState::RetryWait,
-                            record.attempts,
-                            status_failures,
-                            record.execution_id.clone(),
-                            Some(self.next_retry_at_ms(status_failures)),
-                            error.to_string(),
-                        ),
-                    );
-                } else {
-                    self.update_task(
-                        &record.task_id,
-                        task_update(
-                            RouteMigrationTaskState::Failed,
-                            record.attempts,
-                            status_failures,
-                            record.execution_id.clone(),
-                            None,
-                            error.to_string(),
-                        ),
-                    );
-                }
-            }
-        }
-    }
-
-    fn handle_execution_failure(&self, record: RouteMigrationTaskRecord, error: &str) {
-        match self.check_route_completion(&record) {
-            RouteCompletionCheck::Completed => self.update_task(
-                &record.task_id,
-                task_update(
-                    RouteMigrationTaskState::Succeeded,
-                    record.attempts,
-                    record.status_failures,
-                    record.execution_id.clone(),
-                    None,
-                    String::new(),
-                ),
-            ),
-            RouteCompletionCheck::Conflict(message) => self.update_task(
-                &record.task_id,
-                task_update(
-                    RouteMigrationTaskState::Failed,
-                    record.attempts,
-                    record.status_failures,
-                    record.execution_id.clone(),
-                    None,
-                    format!("{error}; {message}"),
-                ),
-            ),
-            RouteCompletionCheck::Pending => {
-                if record.attempts < record.max_retries {
-                    self.update_task(
-                        &record.task_id,
-                        task_update(
-                            RouteMigrationTaskState::RetryWait,
-                            record.attempts,
-                            0,
-                            None,
-                            Some(self.next_retry_at_ms(record.attempts)),
-                            error.to_string(),
-                        ),
-                    );
-                } else {
-                    self.update_task(
-                        &record.task_id,
-                        task_update(
-                            RouteMigrationTaskState::Failed,
-                            record.attempts,
-                            0,
-                            record.execution_id.clone(),
-                            None,
-                            error.to_string(),
-                        ),
-                    );
-                }
-            }
-        }
-    }
-
-    fn handle_attempt_failure(
-        &self,
-        record: RouteMigrationTaskRecord,
-        attempted_dispatches: u32,
-        error: String,
-    ) {
-        match self.check_route_completion(&record) {
-            RouteCompletionCheck::Completed => self.update_task(
-                &record.task_id,
-                task_update(
-                    RouteMigrationTaskState::Succeeded,
-                    attempted_dispatches,
-                    record.status_failures,
-                    record.execution_id.clone(),
-                    None,
-                    String::new(),
-                ),
-            ),
-            RouteCompletionCheck::Conflict(message) => self.update_task(
-                &record.task_id,
-                task_update(
-                    RouteMigrationTaskState::Failed,
-                    attempted_dispatches,
-                    record.status_failures,
-                    record.execution_id.clone(),
-                    None,
-                    format!("{error}; {message}"),
-                ),
-            ),
-            RouteCompletionCheck::Pending => {
-                if attempted_dispatches < record.max_retries {
-                    self.update_task(
-                        &record.task_id,
-                        task_update(
-                            RouteMigrationTaskState::RetryWait,
-                            attempted_dispatches,
-                            0,
-                            None,
-                            Some(self.next_retry_at_ms(attempted_dispatches)),
-                            error,
-                        ),
-                    );
-                } else {
-                    self.update_task(
-                        &record.task_id,
-                        task_update(
-                            RouteMigrationTaskState::Failed,
-                            attempted_dispatches,
-                            0,
-                            record.execution_id.clone(),
-                            None,
-                            error,
-                        ),
-                    );
-                }
-            }
-        }
-    }
-
-    fn check_route_completion(&self, record: &RouteMigrationTaskRecord) -> RouteCompletionCheck {
-        let object_key = ObjectKey::from_logical_id(&LogicalObjectId::new(
-            NamespaceScope::with_defaults(
-                Some(record.tenant.as_str()),
-                record.domain.as_deref(),
-                record.object_set.as_deref(),
-            ),
-            record.key.clone(),
-        ));
-        if let Ok(authorities) = self.route_authority_leases(&record.authority) {
-            for authority in authorities {
-                let authority_id = authority.runtime.stable_id.clone();
-                if let Ok(route) =
-                    self.rpc
-                        .get_route(&authority, &record.namespace, &authority_id, &object_key)
-                {
-                    let completion = evaluate_route_completion(record, route.as_ref());
-                    if !matches!(completion, RouteCompletionCheck::Pending) {
-                        return completion;
-                    }
-                }
-            }
-        }
-        let route = match self.backend.get_object_route(&object_key) {
-            Ok(route) => route,
-            Err(_) => return RouteCompletionCheck::Pending,
-        };
-        evaluate_route_completion(record, route.as_ref())
-    }
-
-    fn route_authority_leases(&self, preferred: &str) -> AdminResult<Vec<ClientLease>> {
-        let mut leases = self
-            .backend
-            .list_live_clients()?
-            .into_iter()
-            .filter(|lease| lease.endpoints.labels.get("route").map(String::as_str) == Some("true"))
-            .collect::<Vec<_>>();
-        leases.sort_by(|left, right| {
-            let left_key = (
-                left.runtime.stable_id.0 != preferred,
-                left.runtime.stable_id.0.clone(),
-                u64::MAX - left.runtime.epoch.0,
-                u64::MAX - left.expires_at_ms,
-            );
-            let right_key = (
-                right.runtime.stable_id.0 != preferred,
-                right.runtime.stable_id.0.clone(),
-                u64::MAX - right.runtime.epoch.0,
-                u64::MAX - right.expires_at_ms,
-            );
-            left_key.cmp(&right_key)
-        });
-        let mut seen = BTreeSet::new();
-        let mut authorities = Vec::new();
-        for lease in leases {
-            if seen.insert(lease.runtime.stable_id.0.clone()) {
-                authorities.push(lease);
-            }
-        }
-        if authorities.is_empty() {
-            return Err(StoreError::NotFound(
-                "no live route-capable client lease was found".to_string(),
-            ));
-        }
-        Ok(authorities)
-    }
-
-    fn resolve_live_lease(&self, stable_id: &str) -> AdminResult<ClientLease> {
-        let mut last_error = None;
-        for attempt in 0..ADMIN_LIVE_LEASE_RESOLVE_ATTEMPTS {
-            match self.resolve_live_lease_once(stable_id) {
-                Ok(lease) => return Ok(lease),
-                Err(error @ StoreError::NotFound(_)) => {
-                    last_error = Some(error);
-                    if attempt + 1 < ADMIN_LIVE_LEASE_RESOLVE_ATTEMPTS {
-                        thread::sleep(ADMIN_LIVE_LEASE_RESOLVE_BACKOFF);
-                    }
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        Err(last_error.unwrap_or_else(|| {
-            StoreError::NotFound(format!("live client lease for {stable_id} was not found"))
-        }))
-    }
-
-    fn resolve_live_lease_once(&self, stable_id: &str) -> AdminResult<ClientLease> {
-        let mut matches = self
-            .backend
-            .list_live_clients()?
-            .into_iter()
-            .filter(|lease| lease.runtime.stable_id.0 == stable_id)
-            .collect::<Vec<_>>();
-        matches.sort_by(|left, right| {
-            right
-                .runtime
-                .epoch
-                .0
-                .cmp(&left.runtime.epoch.0)
-                .then_with(|| right.expires_at_ms.cmp(&left.expires_at_ms))
-        });
-        matches.into_iter().next().ok_or_else(|| {
-            StoreError::NotFound(format!("live client lease for {stable_id} was not found"))
-        })
-    }
-
-    fn next_retry_at_ms(&self, attempts: u32) -> u64 {
-        let exponent = attempts.saturating_sub(1).min(16);
-        let multiplier = 1u32.checked_shl(exponent).unwrap_or(u32::MAX);
-        let delay = self
-            .config
-            .retry_base_delay
-            .saturating_mul(multiplier)
-            .min(self.config.retry_max_delay);
-        now_ms().saturating_add(delay.as_millis() as u64)
-    }
-
-    fn update_task(&self, task_id: &str, update: RouteMigrationTaskUpdate) {
-        if let Some(record) = self.tasks.lock().get_mut(task_id) {
-            record.state = update.state;
-            record.attempts = update.attempts;
-            record.status_failures = update.status_failures;
-            record.execution_id = update.execution_id;
-            record.next_retry_at_ms = update.next_retry_at_ms;
-            record.last_error = update.last_error;
-            record.updated_at_ms = now_ms();
-        }
-    }
-}
-
-struct RouteMigrationTaskUpdate {
-    state: RouteMigrationTaskState,
-    attempts: u32,
-    status_failures: u32,
-    execution_id: Option<String>,
-    next_retry_at_ms: Option<u64>,
-    last_error: String,
-}
-
-fn task_update(
-    state: RouteMigrationTaskState,
-    attempts: u32,
-    status_failures: u32,
-    execution_id: Option<String>,
-    next_retry_at_ms: Option<u64>,
-    last_error: String,
-) -> RouteMigrationTaskUpdate {
-    RouteMigrationTaskUpdate {
-        state,
-        attempts,
-        status_failures,
-        execution_id,
-        next_retry_at_ms,
-        last_error,
-    }
-}
-
-enum MigrationTaskAction {
-    Dispatch(RouteMigrationTaskRecord),
-    Poll(RouteMigrationTaskRecord),
-}
-
-fn migration_mode_to_proto(mode: RouteMigrationMode) -> control_plane_pb::MigrationMode {
-    match mode {
-        RouteMigrationMode::Copy => control_plane_pb::MigrationMode::Copy,
-        RouteMigrationMode::Move => control_plane_pb::MigrationMode::Move,
-    }
-}
-
-fn parse_env_u32(name: &str) -> AdminResult<Option<u32>> {
-    match env::var(name) {
-        Ok(value) => value.parse::<u32>().map(Some).map_err(|error| {
-            StoreError::InvalidState(format!(
-                "invalid {name} environment variable value {value:?}: {error}"
-            ))
-        }),
-        Err(env::VarError::NotPresent) => Ok(None),
-        Err(error) => Err(StoreError::InvalidState(format!(
-            "failed to read {name} environment variable: {error}"
-        ))),
-    }
-}
-
-fn parse_env_duration_ms(name: &str) -> AdminResult<Option<Duration>> {
-    Ok(parse_env_u32(name)?.map(|value| Duration::from_millis(value as u64)))
-}
-
 fn resolve_live_lease_from_backend(
     backend: &dyn MetadataBackend,
     stable_id: &str,
@@ -938,115 +236,14 @@ fn current_live_epoch(backend: &dyn MetadataBackend, stable_id: &str) -> AdminRe
         .0)
 }
 
-fn validate_route_migration_request(
-    mode: RouteMigrationMode,
-    request: &RouteMigrationTaskSubmitRequest,
-) -> AdminResult<()> {
-    if request.authority.trim().is_empty() {
-        return Err(StoreError::InvalidState(
-            "route migration task is missing authority".to_string(),
-        ));
-    }
-    if request.tenant.trim().is_empty() {
-        return Err(StoreError::InvalidState(
-            "route migration task is missing tenant".to_string(),
-        ));
-    }
-    if request.key.trim().is_empty() {
-        return Err(StoreError::InvalidState(
-            "route migration task is missing key".to_string(),
-        ));
-    }
-    if request.source_segment.trim().is_empty() {
-        return Err(StoreError::InvalidState(
-            "route migration task is missing source_segment".to_string(),
-        ));
-    }
-    if request.task_executor.trim().is_empty() {
-        return Err(StoreError::InvalidState(
-            "route migration task is missing task_executor".to_string(),
-        ));
-    }
-    if request.max_retries == Some(0) {
-        return Err(StoreError::InvalidState(
-            "route migration task max_retries must be greater than zero".to_string(),
-        ));
-    }
-    match mode {
-        RouteMigrationMode::Copy if request.target_segments.is_empty() => {
-            Err(StoreError::InvalidState(
-                "route migration copy tasks require at least one target_segment".to_string(),
-            ))
-        }
-        RouteMigrationMode::Move if request.target_segments.len() != 1 => {
-            Err(StoreError::InvalidState(
-                "route migration move tasks require exactly one target_segment".to_string(),
-            ))
-        }
-        _ => Ok(()),
-    }
-}
-
-fn evaluate_route_completion(
-    record: &RouteMigrationTaskRecord,
-    route: Option<&ObjectRoute>,
-) -> RouteCompletionCheck {
-    let Some(route) = route else {
-        return RouteCompletionCheck::Pending;
-    };
-    let has_source = route
-        .replicas
-        .iter()
-        .any(|replica| replica.segment_name.0 == record.source_segment);
-    let target_matches = record
-        .target_segments
-        .iter()
-        .map(|target| {
-            route
-                .replicas
-                .iter()
-                .any(|replica| replica.segment_name.0 == *target)
-        })
-        .collect::<Vec<_>>();
-    match record.mode {
-        RouteMigrationMode::Copy => {
-            if has_source && target_matches.iter().all(|present| *present) {
-                RouteCompletionCheck::Completed
-            } else if target_matches.iter().any(|present| *present) || !has_source {
-                RouteCompletionCheck::Conflict(
-                    "route migration copy requires source visibility plus all requested targets"
-                        .to_string(),
-                )
-            } else {
-                RouteCompletionCheck::Pending
-            }
-        }
-        RouteMigrationMode::Move => {
-            let has_target = target_matches.first().copied().unwrap_or(false);
-            if has_target && !has_source {
-                RouteCompletionCheck::Completed
-            } else if has_target && has_source {
-                RouteCompletionCheck::Conflict(
-                    "route migration move left both source and target replicas visible".to_string(),
-                )
-            } else if !has_target && !has_source {
-                RouteCompletionCheck::Conflict(
-                    "route migration move lost the source replica before the target became visible"
-                        .to_string(),
-                )
-            } else {
-                RouteCompletionCheck::Pending
-            }
-        }
-    }
-}
-
 #[derive(Clone)]
 pub struct AdminService {
     backend: Arc<dyn MetadataBackend>,
+    routes: Arc<dyn RouteStore>,
     metadata_url: String,
     keyspace: MetadataKeyspace,
-    migrations: MigrationTaskManager,
+    migrations: Arc<dyn MigrationGateway>,
+    peer: Arc<dyn AdminPeerRpc>,
     cold_tier_offloads: ColdTierOffloadTaskManager,
 }
 
@@ -1389,48 +586,68 @@ impl AdminService {
 
     pub fn from_config(metadata_url: &str, keyspace: Option<String>) -> AdminResult<Self> {
         let keyspace = keyspace.map(MetadataKeyspace::new).unwrap_or_default();
-        let backend = build_store_metadata_backend(metadata_url, keyspace.clone())?;
-        Ok(Self::new_with_migration_support(
-            backend,
-            metadata_url.to_string(),
-            keyspace,
-            MigrationQueueConfig::from_env()?,
-            Arc::new(ControlPlaneMigrationRpc),
-        ))
+        let backend = build_store_backends(metadata_url, keyspace.clone())?;
+        Ok(Self::new(backend, metadata_url, keyspace))
     }
 
     pub fn new(
-        backend: Arc<dyn MetadataBackend>,
+        backend: impl Into<StoreBackends>,
         metadata_url: impl Into<String>,
         keyspace: MetadataKeyspace,
     ) -> Self {
-        Self::new_with_migration_support(
+        let backend = backend.into();
+        let migrations = Arc::new(StoreGateway {
+            metadata: backend.metadata.clone(),
+        });
+        Self::with_services(
             backend,
             metadata_url,
             keyspace,
-            MigrationQueueConfig::default(),
-            Arc::new(ControlPlaneMigrationRpc),
+            migrations,
+            Arc::new(ControlPlaneAdminRpc),
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn new_with_migration_support(
-        backend: Arc<dyn MetadataBackend>,
+        backend: impl Into<StoreBackends>,
         metadata_url: impl Into<String>,
         keyspace: MetadataKeyspace,
-        migration_config: MigrationQueueConfig,
-        migration_rpc: Arc<dyn MigrationRpc>,
+        config: MigrationQueueConfig,
+        rpc: Arc<dyn AdminPeerRpc>,
+    ) -> Self {
+        let backend = backend.into();
+        let migrations = Arc::new(migration_fixture::TestMigrationNode::new(
+            backend.clone(),
+            rpc.clone(),
+            config,
+        ));
+        Self::with_services(backend, metadata_url, keyspace, migrations, rpc)
+    }
+
+    fn with_services(
+        backend: StoreBackends,
+        metadata_url: impl Into<String>,
+        keyspace: MetadataKeyspace,
+        migrations: Arc<dyn MigrationGateway>,
+        peer: Arc<dyn AdminPeerRpc>,
     ) -> Self {
         Self {
-            migrations: MigrationTaskManager::new(
-                backend.clone(),
-                migration_rpc.clone(),
-                migration_config,
+            migrations,
+            cold_tier_offloads: ColdTierOffloadTaskManager::new(
+                backend.metadata.clone(),
+                peer.clone(),
             ),
-            cold_tier_offloads: ColdTierOffloadTaskManager::new(backend.clone(), migration_rpc),
-            backend,
+            peer,
+            backend: backend.metadata,
+            routes: backend.routes,
             metadata_url: metadata_url.into(),
             keyspace,
         }
+    }
+
+    pub fn route_store(&self) -> &dyn RouteStore {
+        self.routes.as_ref()
     }
 
     pub fn backend(&self) -> &dyn MetadataBackend {
@@ -1512,6 +729,15 @@ impl AdminService {
         })
     }
 
+    fn routes_for_tenant(&self, tenant: Option<&str>) -> AdminResult<Arc<dyn RouteStore>> {
+        match tenant.map(str::trim).filter(|tenant| !tenant.is_empty()) {
+            Some(tenant) => self.routes.for_route_tenant(tenant).ok_or_else(|| {
+                StoreError::Unsupported(format!("route store cannot bind tenant {tenant}"))
+            }),
+            None => Ok(self.routes.clone()),
+        }
+    }
+
     fn backend_for_tenant(&self, tenant: Option<&str>) -> AdminResult<Arc<dyn MetadataBackend>> {
         match tenant.map(str::trim).filter(|tenant| !tenant.is_empty()) {
             Some(tenant) => self.backend.for_tenant(tenant).ok_or_else(|| {
@@ -1539,15 +765,22 @@ impl AdminService {
         self.migrations.get(task_id)
     }
 
-    pub fn list_route_migration_tasks(&self) -> RouteMigrationTaskListResponse {
-        self.migrations.list()
+    pub fn list_route_migration_tasks(&self) -> AdminResult<RouteMigrationTaskListResponse> {
+        self.migrations.list(None)
+    }
+
+    pub fn list_tenant_route_migrations(
+        &self,
+        tenant: &str,
+    ) -> AdminResult<RouteMigrationTaskListResponse> {
+        self.migrations.list(Some(tenant))
     }
 
     pub fn list_debug_routes(&self, tenant: Option<&str>) -> AdminResult<DebugRouteListResponse> {
         const MAX_ROUTES: usize = 10_000;
         let tenant = tenant.map(str::trim).filter(|tenant| !tenant.is_empty());
         let mut routes = self
-            .backend
+            .routes
             .list_object_routes()?
             .into_iter()
             .filter(|route| self.debug_route_matches_tenant(route, tenant))
@@ -1568,7 +801,7 @@ impl AdminService {
     ) -> AdminResult<Option<DebugRouteResponse>> {
         let tenant = tenant.map(str::trim).filter(|tenant| !tenant.is_empty());
         let route = self
-            .backend
+            .routes
             .get_object_route(&ObjectKey::new(key))?
             .filter(|route| self.debug_route_matches_tenant(route, tenant))
             .map(|route| self.debug_route_response(&route));
@@ -1867,6 +1100,7 @@ impl AdminService {
             skipped: 0,
             actions: Vec::new(),
         };
+        let routes = self.routes_for_tenant(Some(tenant))?;
         for reservation in reservations {
             if reservation.state != TenantQuotaReservationState::Pending {
                 report.skipped = report.skipped.saturating_add(1);
@@ -1890,7 +1124,7 @@ impl AdminService {
                 });
                 continue;
             }
-            let route = backend.get_object_route(&reservation.key)?;
+            let route = routes.get_object_route(&reservation.key)?;
             let accounting = backend.get_tenant_object_accounting(&reservation.key)?;
             let route_matches_accounting = route
                 .as_ref()
@@ -2310,6 +1544,32 @@ mod tests {
         }
     }
 
+    impl RouteStore for NoTenantPolicyListBackend {
+        fn compare_exchange(
+            &self,
+            key: &ObjectKey,
+            expected: Option<mooncake_store_core::RouteVersion>,
+            next: Option<&ObjectRoute>,
+        ) -> mooncake_store_core::Result<mooncake_store_core::RouteWriteResult> {
+            self.inner.compare_exchange(key, expected, next)
+        }
+
+        fn get_object_route(
+            &self,
+            key: &ObjectKey,
+        ) -> mooncake_store_core::Result<Option<ObjectRoute>> {
+            self.inner.get_object_route(key)
+        }
+
+        fn list_object_routes(&self) -> mooncake_store_core::Result<Vec<ObjectRoute>> {
+            self.inner.list_object_routes()
+        }
+
+        fn for_route_tenant(&self, tenant: &str) -> Option<Arc<dyn RouteStore>> {
+            self.inner.for_route_tenant(tenant)
+        }
+    }
+
     impl MetadataBackend for NoTenantPolicyListBackend {
         fn route_namespace(&self) -> String {
             self.inner.route_namespace()
@@ -2398,27 +1658,6 @@ mod tests {
             next: mooncake_store_core::SegmentLifecycleState,
         ) -> mooncake_store_core::Result<()> {
             self.inner.update_segment_state(owner, segment, next)
-        }
-
-        fn get_object_route(
-            &self,
-            key: &ObjectKey,
-        ) -> mooncake_store_core::Result<Option<ObjectRoute>> {
-            self.inner.get_object_route(key)
-        }
-
-        fn list_object_routes(&self) -> mooncake_store_core::Result<Vec<ObjectRoute>> {
-            self.inner.list_object_routes()
-        }
-
-        fn compare_and_swap_object_route(
-            &self,
-            key: &ObjectKey,
-            expected: Option<mooncake_store_core::RouteVersion>,
-            next: Option<&ObjectRoute>,
-        ) -> mooncake_store_core::Result<mooncake_store_core::CasResult> {
-            self.inner
-                .compare_and_swap_object_route(key, expected, next)
         }
 
         fn get_route_policy(
@@ -2602,11 +1841,11 @@ mod tests {
     }
 
     fn test_service() -> AdminService {
-        let backend: Arc<dyn MetadataBackend> = Arc::new(InMemoryMetadataBackend::new());
+        let backend = Arc::new(InMemoryMetadataBackend::new());
         AdminService::new(backend, "memory://test", MetadataKeyspace::default())
     }
 
-    fn test_service_with_backend(backend: Arc<dyn MetadataBackend>) -> AdminService {
+    fn test_service_with_backend(backend: impl Into<StoreBackends>) -> AdminService {
         AdminService::new(backend, "memory://test", MetadataKeyspace::default())
     }
 
@@ -2892,7 +2131,7 @@ mod tests {
         }
     }
 
-    impl MigrationRpc for FakeMigrationRpc {
+    impl AdminPeerRpc for FakeMigrationRpc {
         fn submit_migration_task(
             &self,
             _lease: &ClientLease,
@@ -3002,8 +2241,8 @@ mod tests {
     }
 
     fn test_migration_service_with_rpc(
-        backend: Arc<dyn MetadataBackend>,
-        rpc: Arc<dyn MigrationRpc>,
+        backend: Arc<impl MetadataBackend + RouteStore + 'static>,
+        rpc: Arc<dyn AdminPeerRpc>,
         config: MigrationQueueConfig,
     ) -> AdminService {
         AdminService::new_with_migration_support(
@@ -3190,6 +2429,49 @@ mod tests {
         }
     }
 
+    #[test]
+    fn migration_task_lookup_survives_admin_restart() {
+        let backend = Arc::new(InMemoryMetadataBackend::new_hard_isolated());
+        let mut request = sample_move_request();
+        request.max_retries = Some(1);
+        let coordinator = mooncake_store_client::StoreClientBuilder::new(
+            backend.clone(),
+            request.authority.clone(),
+        )
+        .tenant(request.tenant.clone())
+        .state(ClientLifecycleState::Active)
+        .build(now_ms() + 60_000)
+        .unwrap();
+        let new_admin =
+            || AdminService::new(backend.clone(), "memory", MetadataKeyspace::default());
+        // The executor is absent. Even a failed task must remain queryable
+        // through a new Admin instance while the coordinator is alive.
+        let id = new_admin()
+            .submit_route_migration_task(RouteMigrationMode::Move, request.clone())
+            .unwrap()
+            .task_id;
+        let restarted = new_admin();
+        let status = restarted.get_route_migration_task(&id).unwrap();
+        assert_eq!(status.task_id, id);
+        assert_eq!(status.key, request.key);
+        assert_eq!(
+            coordinator.get_route_migration_task(&id).unwrap().task_id,
+            id
+        );
+        let listed = restarted
+            .list_tenant_route_migrations(&request.tenant)
+            .unwrap();
+        assert_eq!(listed.count, 1);
+        assert_eq!(listed.tasks[0].task_id, id);
+        assert_eq!(
+            restarted
+                .list_tenant_route_migrations("tenant-b")
+                .unwrap()
+                .count,
+            0
+        );
+    }
+
     fn sample_move_request() -> RouteMigrationTaskSubmitRequest {
         RouteMigrationTaskSubmitRequest {
             authority: "authority-a".to_string(),
@@ -3249,8 +2531,8 @@ mod tests {
         mode: RouteMigrationMode,
         source_segment: &str,
         target_segments: &[&str],
-    ) -> RouteMigrationTaskRecord {
-        RouteMigrationTaskRecord {
+    ) -> RouteMigrationTaskStatusResponse {
+        RouteMigrationTaskStatusResponse {
             task_id: "route-migration-test".to_string(),
             namespace: "mooncake/routes".to_string(),
             authority: "authority-a".to_string(),
@@ -3267,7 +2549,6 @@ mod tests {
             task_executor: "executor-a".to_string(),
             state: RouteMigrationTaskState::Pending,
             attempts: 0,
-            status_failures: 0,
             max_retries: 3,
             execution_id: None,
             next_retry_at_ms: None,
@@ -3462,7 +2743,7 @@ mod tests {
             )
             .expect("object-set tenant policy should be stored");
 
-        let backend: Arc<dyn MetadataBackend> = Arc::new(NoTenantPolicyListBackend::new(inner));
+        let backend = Arc::new(NoTenantPolicyListBackend::new(inner));
         let service = AdminService::new(backend, "memory://test", MetadataKeyspace::default());
         let effective = service
             .get_tenant_policy("tenant-a", None, None, true)
@@ -3521,7 +2802,7 @@ mod tests {
             }),
         };
         shared
-            .compare_and_swap_object_route(&route.key, None, Some(&route))
+            .compare_exchange(&route.key, None, Some(&route))
             .expect("route should store");
 
         let service = test_service_with_backend(shared);
@@ -3589,7 +2870,7 @@ mod tests {
             }),
         };
         shared
-            .compare_and_swap_object_route(&route.key, None, Some(&route))
+            .compare_exchange(&route.key, None, Some(&route))
             .expect("route should store");
 
         let service = test_service_with_backend(shared);
@@ -3745,8 +3026,8 @@ mod tests {
         put_quota_policy(&service);
         reserve_quota(&service, "res-seed", "tenant-a::object-visible", u64::MAX);
         service
-            .backend()
-            .compare_and_swap_object_route(
+            .route_store()
+            .compare_exchange(
                 &ObjectKey::new("tenant-a::object-visible"),
                 None,
                 Some(&ObjectRoute {
@@ -4078,7 +3359,7 @@ mod tests {
 
     #[test]
     fn admin_service_route_migration_succeeds_after_executor_reports_success() {
-        let backend: Arc<dyn MetadataBackend> = Arc::new(InMemoryMetadataBackend::new());
+        let backend = Arc::new(InMemoryMetadataBackend::new());
         backend
             .upsert_client_lease(&live_lease("authority-a", 1))
             .expect("authority lease should store");
@@ -4131,7 +3412,7 @@ mod tests {
 
     #[test]
     fn admin_service_route_migration_marks_succeeded_when_route_is_already_visible() {
-        let backend: Arc<dyn MetadataBackend> = Arc::new(InMemoryMetadataBackend::new());
+        let backend = Arc::new(InMemoryMetadataBackend::new());
         backend
             .upsert_client_lease(&live_lease("authority-a", 1))
             .expect("authority lease should store");
@@ -4178,7 +3459,7 @@ mod tests {
 
     #[test]
     fn admin_service_route_migration_retries_and_fails_after_budget() {
-        let backend: Arc<dyn MetadataBackend> = Arc::new(InMemoryMetadataBackend::new());
+        let backend = Arc::new(InMemoryMetadataBackend::new());
         backend
             .upsert_client_lease(&live_lease("authority-a", 1))
             .expect("authority lease should store");
@@ -4222,12 +3503,12 @@ mod tests {
 
     #[test]
     fn admin_service_route_migration_uses_metadata_fallback_when_authority_is_missing() {
-        let backend: Arc<dyn MetadataBackend> = Arc::new(InMemoryMetadataBackend::new());
+        let backend = Arc::new(InMemoryMetadataBackend::new());
         backend
             .upsert_client_lease(&live_lease("executor-a", 1))
             .expect("executor lease should store");
         backend
-            .compare_and_swap_object_route(
+            .compare_exchange(
                 &ObjectKey::new("tenant-a::object-a"),
                 None,
                 Some(&sample_active_route("object-a", "", &["segment-b"])),
@@ -4265,7 +3546,7 @@ mod tests {
 
     #[test]
     fn admin_service_route_migration_checks_other_live_authorities_before_failing() {
-        let backend: Arc<dyn MetadataBackend> = Arc::new(InMemoryMetadataBackend::new());
+        let backend = Arc::new(InMemoryMetadataBackend::new());
         backend
             .upsert_client_lease(&live_lease("authority-a", 1))
             .expect("preferred authority lease should store");
@@ -4313,7 +3594,7 @@ mod tests {
 
     #[test]
     fn admin_service_route_migration_copy_requires_source_visibility_for_success() {
-        let backend: Arc<dyn MetadataBackend> = Arc::new(InMemoryMetadataBackend::new());
+        let backend = Arc::new(InMemoryMetadataBackend::new());
         backend
             .upsert_client_lease(&live_lease("authority-a", 1))
             .expect("authority lease should store");
@@ -4359,7 +3640,7 @@ mod tests {
 
     #[test]
     fn admin_service_route_migration_fails_on_route_conflict_after_executor_loss() {
-        let backend: Arc<dyn MetadataBackend> = Arc::new(InMemoryMetadataBackend::new());
+        let backend = Arc::new(InMemoryMetadataBackend::new());
         backend
             .upsert_client_lease(&live_lease("authority-a", 1))
             .expect("authority lease should store");
@@ -4471,7 +3752,7 @@ mod tests {
 
     #[test]
     fn admin_service_route_migration_status_retry_does_not_resubmit_task() {
-        let backend: Arc<dyn MetadataBackend> = Arc::new(InMemoryMetadataBackend::new());
+        let backend = Arc::new(InMemoryMetadataBackend::new());
         backend
             .upsert_client_lease(&live_lease("authority-a", 1))
             .expect("authority lease should store");
@@ -4519,7 +3800,7 @@ mod tests {
 
     #[test]
     fn admin_service_route_migration_status_failures_exhaust_retry_budget() {
-        let backend: Arc<dyn MetadataBackend> = Arc::new(InMemoryMetadataBackend::new());
+        let backend = Arc::new(InMemoryMetadataBackend::new());
         backend
             .upsert_client_lease(&live_lease("authority-a", 1))
             .expect("authority lease should store");
@@ -4565,7 +3846,7 @@ mod tests {
 
     #[test]
     fn admin_service_route_migration_rejects_zero_max_retries() {
-        let backend: Arc<dyn MetadataBackend> = Arc::new(InMemoryMetadataBackend::new());
+        let backend = Arc::new(InMemoryMetadataBackend::new());
         backend
             .upsert_client_lease(&live_lease("authority-a", 1))
             .expect("authority lease should store");
@@ -4590,7 +3871,7 @@ mod tests {
 
     #[test]
     fn admin_service_route_migration_rejects_missing_required_fields() {
-        let backend: Arc<dyn MetadataBackend> = Arc::new(InMemoryMetadataBackend::new());
+        let backend = Arc::new(InMemoryMetadataBackend::new());
         backend
             .upsert_client_lease(&live_lease("authority-a", 1))
             .expect("authority lease should store");
@@ -4646,7 +3927,7 @@ mod tests {
 
     #[test]
     fn admin_service_route_migration_accepts_copy_with_multiple_targets() {
-        let backend: Arc<dyn MetadataBackend> = Arc::new(InMemoryMetadataBackend::new());
+        let backend = Arc::new(InMemoryMetadataBackend::new());
         backend
             .upsert_client_lease(&live_lease("authority-a", 1))
             .expect("authority lease should store");
@@ -4696,12 +3977,12 @@ mod tests {
 
     #[test]
     fn admin_service_route_migration_respects_domain_and_object_set() {
-        let backend: Arc<dyn MetadataBackend> = Arc::new(InMemoryMetadataBackend::new());
+        let backend = Arc::new(InMemoryMetadataBackend::new());
         backend
             .upsert_client_lease(&live_lease("executor-a", 1))
             .expect("executor lease should store");
         backend
-            .compare_and_swap_object_route(
+            .compare_exchange(
                 &ObjectKey::from_logical_id(&LogicalObjectId::new(
                     NamespaceScope::with_defaults(
                         Some("tenant-a"),
@@ -4756,8 +4037,7 @@ mod tests {
     }
 
     fn hard_isolated_service() -> AdminService {
-        let backend: Arc<dyn MetadataBackend> =
-            Arc::new(InMemoryMetadataBackend::new_hard_isolated());
+        let backend = Arc::new(InMemoryMetadataBackend::new_hard_isolated());
         AdminService::new(
             backend,
             "memory://hard-isolated",

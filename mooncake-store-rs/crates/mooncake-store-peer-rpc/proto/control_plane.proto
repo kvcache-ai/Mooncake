@@ -23,6 +23,9 @@ service ControlPlaneService {
   rpc BatchNotifyDeletePending(BatchNotifyDeletePendingRequest) returns (BatchNotifyDeletePendingReply);
   rpc SubmitMigrationTask(SubmitMigrationTaskRequest) returns (SubmitMigrationTaskReply);
   rpc GetMigrationExecutionStatus(GetMigrationExecutionStatusRequest) returns (GetMigrationExecutionStatusReply);
+  rpc SubmitRouteMigration(SubmitMigrationTaskRequest) returns (RouteMigrationTask);
+  rpc GetRouteMigration(GetRouteMigrationRequest) returns (RouteMigrationTask);
+  rpc ListRouteMigrations(ListRouteMigrationsRequest) returns (ListRouteMigrationsReply);
   rpc TriggerColdTierOffload(TriggerColdTierOffloadRequest) returns (TriggerColdTierOffloadReply);
   rpc ManualColdTierGc(ManualColdTierGcRequest) returns (ManualColdTierGcReply);
   rpc ManualColdTierFree(ManualColdTierFreeRequest) returns (ManualColdTierFreeReply);
@@ -97,7 +100,7 @@ enum MigrationExecutionState {
   MIGRATION_EXECUTION_STATE_DISPATCHING = 2;
   // Executor helper runtime is actively executing migration work.
   MIGRATION_EXECUTION_STATE_RUNNING = 3;
-  // Reserved for future executor-local retry support. P1 retries are admin-owned.
+  // The coordinating Store node schedules another attempt after backoff.
   MIGRATION_EXECUTION_STATE_RETRY_WAIT = 4;
   MIGRATION_EXECUTION_STATE_SUCCEEDED = 5;
   MIGRATION_EXECUTION_STATE_FAILED = 6;
@@ -465,7 +468,7 @@ message SubmitMigrationTaskRequest {
   string source_segment = 6;
   repeated string target_segments = 7;
   string task_executor = 8;
-  // Admin-owned retry budget. P1 executor implementations do not retry a submitted execution.
+  // Maximum retries for the Store-node migration task. Zero uses the node default.
   uint64 max_retries = 9;
   // Optional domain scope. Empty means the default domain.
   string domain = 10;
@@ -487,10 +490,34 @@ message GetMigrationExecutionStatusRequest {
 message GetMigrationExecutionStatusReply {
   string execution_id = 1;
   MigrationExecutionState state = 2;
-  // Executor-local attempt count. P1 reports 0 before dispatch and 1 after dispatch.
+  // Executor-local attempt count for one dispatched execution.
   uint32 attempts = 3;
   string last_error = 4;
   ErrorDetail error = 5;
+}
+
+message GetRouteMigrationRequest {
+  string task_id = 1;
+}
+
+message ListRouteMigrationsRequest {}
+
+message RouteMigrationTask {
+  string task_id = 1;
+  SubmitMigrationTaskRequest request = 2;
+  MigrationExecutionState state = 3;
+  uint32 attempts = 4;
+  string execution_id = 5;
+  uint64 next_retry_at_ms = 6;
+  string last_error = 7;
+  uint64 created_at_ms = 8;
+  uint64 updated_at_ms = 9;
+  ErrorDetail error = 10;
+}
+
+message ListRouteMigrationsReply {
+  repeated RouteMigrationTask tasks = 1;
+  ErrorDetail error = 2;
 }
 
 message SegmentTargetChunk {

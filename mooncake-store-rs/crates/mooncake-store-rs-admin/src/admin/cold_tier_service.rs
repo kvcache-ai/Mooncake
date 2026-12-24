@@ -17,7 +17,7 @@ struct ColdTierOffloadTaskManager {
 
 struct ColdTierOffloadTaskManagerState {
     backend: Arc<dyn MetadataBackend>,
-    rpc: Arc<dyn MigrationRpc>,
+    rpc: Arc<dyn AdminPeerRpc>,
     next_task_id: AtomicU64,
     tasks: Mutex<BTreeMap<String, ColdTierOffloadTaskRecord>>,
 }
@@ -59,7 +59,7 @@ impl ColdTierOffloadTaskRecord {
 const COLD_TIER_OFFLOAD_TASK_RETAIN_MS: u64 = 10 * 60 * 1000;
 
 impl ColdTierOffloadTaskManager {
-    fn new(backend: Arc<dyn MetadataBackend>, rpc: Arc<dyn MigrationRpc>) -> Self {
+    fn new(backend: Arc<dyn MetadataBackend>, rpc: Arc<dyn AdminPeerRpc>) -> Self {
         let state = Arc::new(ColdTierOffloadTaskManagerState {
             backend,
             rpc,
@@ -580,9 +580,7 @@ pub fn get_cold_tier_device(
     let mut device = require_device(backend.as_ref(), device_id)?;
     if let Ok(lease) = resolve_live_lease_from_backend(backend.as_ref(), &device.stable_id) {
         if let Ok(probe) = self
-            .migrations
-            .state
-            .rpc
+            .peer
             .probe_cold_tier_device(&lease, device_id)
         {
             device.capacity_bytes = Some(probe.capacity_bytes);
@@ -605,6 +603,7 @@ pub fn register_cold_tier_device(
     request: ColdTierRegisterRequest,
 ) -> AdminResult<ColdTierRegisterResponse> {
     let backend = self.backend_for_tenant(tenant)?;
+    let routes = self.routes_for_tenant(tenant)?;
     let device = require_device(backend.as_ref(), device_id)?;
     let epoch = current_live_epoch(backend.as_ref(), &device.stable_id)?;
     let next = if request.dry_run {
@@ -626,7 +625,7 @@ pub fn register_cold_tier_device(
         schedulable: next.schedulable(),
         dry_run: request.dry_run,
         scanned_objects: if request.scan_existing {
-            Self::count_cold_tier_backing_objects(backend.as_ref(), device_id)?
+            Self::count_cold_tier_backing_objects(routes.as_ref(), device_id)?
         } else {
             0
         },
@@ -647,8 +646,9 @@ pub fn unregister_cold_tier_device(
     request: ColdTierUnregisterRequest,
 ) -> AdminResult<ColdTierUnregisterResponse> {
     let backend = self.backend_for_tenant(tenant)?;
+    let routes = self.routes_for_tenant(tenant)?;
     let device = require_device(backend.as_ref(), device_id)?;
-    let blockers = Self::cold_tier_blocker_summary(backend.as_ref(), device_id)?;
+    let blockers = Self::cold_tier_blocker_summary(routes.as_ref(), device_id)?;
     let (blocked_objects, reclaimable_objects) =
         (blockers.blocked_objects, blockers.reclaimable_objects);
     if request.dry_run {
@@ -695,7 +695,7 @@ pub fn unregister_cold_tier_device(
         )));
     }
     if blocked_objects > 0 {
-        Self::mark_cold_tier_backings_pending_delete(backend.as_ref(), device_id)?;
+        Self::mark_cold_tier_backings_pending_delete(routes.as_ref(), device_id)?;
     }
     let latest = require_device(backend.as_ref(), device_id)?;
     if latest.reserved_bytes > 0 {
@@ -808,8 +808,9 @@ pub fn get_cold_tier_blockers(
     device_id: &str,
 ) -> AdminResult<ColdTierBlockersResponse> {
     let backend = self.backend_for_tenant(tenant)?;
+    let routes = self.routes_for_tenant(tenant)?;
     let device = require_device(backend.as_ref(), device_id)?;
-    let blockers = Self::cold_tier_blocker_summary(backend.as_ref(), device_id)?;
+    let blockers = Self::cold_tier_blocker_summary(routes.as_ref(), device_id)?;
     Ok(ColdTierBlockersResponse {
         device_id: device.device_id.clone(),
         state: device.state,
@@ -828,8 +829,9 @@ pub fn drain_cold_tier_device(
     request: ColdTierDrainRequest,
 ) -> AdminResult<ColdTierDrainResponse> {
     let backend = self.backend_for_tenant(tenant)?;
+    let routes = self.routes_for_tenant(tenant)?;
     let device = require_device(backend.as_ref(), device_id)?;
-    let blockers = Self::cold_tier_blocker_summary(backend.as_ref(), device_id)?;
+    let blockers = Self::cold_tier_blocker_summary(routes.as_ref(), device_id)?;
     if request.dry_run {
         return Ok(ColdTierDrainResponse {
             device_id: device.device_id.clone(),
@@ -845,15 +847,15 @@ pub fn drain_cold_tier_device(
         });
     }
     let migration_tasks =
-        self.submit_cold_tier_drain_migrations(backend.as_ref(), device_id, &request)?;
+        self.submit_cold_tier_drain_migrations(routes.as_ref(), device_id, &request)?;
     let blockers_after_migration =
-        Self::cold_tier_blocker_summary(backend.as_ref(), device_id)?;
+        Self::cold_tier_blocker_summary(routes.as_ref(), device_id)?;
     let marked = if blockers_after_migration.blocked_objects == 0 {
         0
     } else if blockers_after_migration.reclaimable_objects
         == blockers_after_migration.blocked_objects
     {
-        Self::mark_cold_tier_backings_pending_delete(backend.as_ref(), device_id)?
+        Self::mark_cold_tier_backings_pending_delete(routes.as_ref(), device_id)?
     } else if migration_tasks > 0 {
         0
     } else {
@@ -870,7 +872,7 @@ pub fn drain_cold_tier_device(
         } else {
             0
         };
-    let final_blockers = Self::cold_tier_blocker_summary(backend.as_ref(), device_id)?;
+    let final_blockers = Self::cold_tier_blocker_summary(routes.as_ref(), device_id)?;
     // Re-fetch device to get fresh updated_at_ms after intervening mutations.
     let device = require_device(backend.as_ref(), device_id)?;
     let mut update = ColdTierDeviceUpdate::new(now_ms());
@@ -912,11 +914,12 @@ pub fn manual_gc_cold_tier_device(
     device_id: &str,
 ) -> AdminResult<ColdTierManualGcResponse> {
     let backend = self.backend_for_tenant(tenant)?;
+    let routes = self.routes_for_tenant(tenant)?;
     let device = require_device(backend.as_ref(), device_id)?;
     let pending_delete_objects =
-        Self::count_pending_delete_cold_tier_objects(backend.as_ref(), device_id)?;
+        Self::count_pending_delete_cold_tier_objects(routes.as_ref(), device_id)?;
     let lease = resolve_live_lease_from_backend(backend.as_ref(), &device.stable_id)?;
-    let collected_objects = self.migrations.state.rpc.manual_cold_tier_gc(
+    let collected_objects = self.peer.manual_cold_tier_gc(
         &lease,
         device_id,
         pending_delete_objects.max(1),
@@ -940,9 +943,7 @@ pub fn manual_free_cold_tier_device(
     let device = require_device(backend.as_ref(), device_id)?;
     let lease = resolve_live_lease_from_backend(backend.as_ref(), &device.stable_id)?;
     let free = self
-        .migrations
-        .state
-        .rpc
+        .peer
         .manual_cold_tier_free(&lease, device_id, 64)?;
     Ok(ColdTierManualFreeResponse {
         device_id: device.device_id,
@@ -1004,7 +1005,7 @@ pub fn get_cold_tier_object(
     key: &str,
 ) -> AdminResult<GetColdTierObjectResponse> {
     let backend = self.backend_for_tenant(tenant)?;
-    let route = backend.get_object_route(&ObjectKey::new(key))?;
+    let route = self.routes_for_tenant(tenant)?.get_object_route(&ObjectKey::new(key))?;
     let cold_backing = route
         .as_ref()
         .and_then(|route| self.debug_route_cold_backing(backend.as_ref(), route));
@@ -1046,7 +1047,7 @@ fn cold_tier_id_for_device(&self, backend: &dyn MetadataBackend, device_id: &str
 }
 
 fn count_cold_tier_backing_objects(
-    backend: &dyn MetadataBackend,
+    backend: &dyn RouteStore,
     device_id: &str,
 ) -> AdminResult<u64> {
     Ok(backend
@@ -1065,7 +1066,7 @@ fn count_cold_tier_backing_objects(
 }
 
 fn cold_tier_blocker_summary(
-    backend: &dyn MetadataBackend,
+    backend: &dyn RouteStore,
     device_id: &str,
 ) -> AdminResult<ColdTierBlockerSummary> {
     let mut summary = ColdTierBlockerSummary::default();
@@ -1094,7 +1095,7 @@ fn cold_tier_blocker_summary(
 }
 
 fn count_pending_delete_cold_tier_objects(
-    backend: &dyn MetadataBackend,
+    backend: &dyn RouteStore,
     device_id: &str,
 ) -> AdminResult<u64> {
     Ok(Self::cold_tier_blocker_summary(backend, device_id)?.pending_delete_objects)
@@ -1102,7 +1103,7 @@ fn count_pending_delete_cold_tier_objects(
 
 fn submit_cold_tier_drain_migrations(
     &self,
-    backend: &dyn MetadataBackend,
+    backend: &dyn RouteStore,
     device_id: &str,
     request: &ColdTierDrainRequest,
 ) -> AdminResult<u64> {
@@ -1157,7 +1158,7 @@ fn submit_cold_tier_drain_migrations(
 }
 
 fn mark_cold_tier_backings_pending_delete(
-    backend: &dyn MetadataBackend,
+    backend: &dyn RouteStore,
     device_id: &str,
 ) -> AdminResult<u64> {
     let mut marked = 0u64;
@@ -1185,7 +1186,7 @@ fn mark_cold_tier_backings_pending_delete(
         if let Some(next_backing) = next.cold_backing.as_mut() {
             next_backing.state = ColdBackingState::PendingDelete;
         }
-        let cas = backend.compare_and_swap_object_route(
+        let cas = backend.compare_exchange(
             &route.key,
             Some(route.version),
             Some(&next),

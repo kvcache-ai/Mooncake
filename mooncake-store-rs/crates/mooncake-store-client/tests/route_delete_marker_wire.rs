@@ -1,13 +1,13 @@
+use mooncake_store_authority::RouteCasRequest;
 use mooncake_store_core::{
-    ClientLifecycleState, ClientRuntimeId, CompatibilityDescriptor, ObjectKey, ObjectRoute,
-    ReplicaRoute, ReplicaTier, RouteCasRequest, RouteState, RouteVersion, SegmentName,
+    ClientLifecycleState, ClientRuntimeId, CompatibilityDescriptor, MetadataBackend, ObjectKey,
+    ObjectRoute, ReplicaRoute, ReplicaTier, RouteState, RouteVersion, SegmentName,
 };
 use mooncake_store_peer_rpc::ControlPlaneClient;
 use std::sync::Arc;
 
 #[test]
 fn versioned_delete_markers_cross_control_plane_without_tombstone_routes() {
-    use mooncake_store_core::MetadataBackend;
     use mooncake_store_route::{
         RouteAuthorityPresence, RouteControlRequest, RouteControlResponse, RouteControlTransport,
     };
