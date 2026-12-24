@@ -221,20 +221,32 @@ class BatchSubmitExecutor {
     };
 
     struct Config {
+        static constexpr size_t kMaxThreads = 32;
         size_t threads = 0;
         size_t min_descriptors = 4096;
         size_t max_parents = 16;
 
         static Config fromEnvironment() {
-            return {read("MC_BATCH_SUBMIT_THREADS", 0, 0, 32),
-                    read("MC_BATCH_SUBMIT_MIN_SIZE", 4096, 1, SIZE_MAX), 16};
+            Config config;
+            config.applyEnvironmentOverrides();
+            return config;
+        }
+
+        // Missing variables leave the engine's settings intact. Invalid
+        // variables retain the original fallback to the built-in defaults.
+        void applyEnvironmentOverrides() {
+            const Config defaults;
+            read("MC_BATCH_SUBMIT_THREADS", threads, defaults.threads, 0,
+                 kMaxThreads);
+            read("MC_BATCH_SUBMIT_MIN_SIZE", min_descriptors,
+                 defaults.min_descriptors, 1, SIZE_MAX);
         }
 
        private:
-        static size_t read(const char* name, size_t fallback, size_t low,
-                           size_t high) {
+        static void read(const char* name, size_t& out, size_t fallback,
+                         size_t low, size_t high) {
             const char* value = std::getenv(name);
-            if (!value) return fallback;
+            if (!value) return;
             const std::string text(value);
             size_t parsed = 0;
             auto [end, ec] =
@@ -243,17 +255,17 @@ class BatchSubmitExecutor {
                 parsed < low || parsed > high) {
                 LOG(WARNING) << "Invalid " << name << " environment value: '"
                              << value << "', using default " << fallback;
-                return fallback;
+                parsed = fallback;
             }
-            return parsed;
+            out = parsed;
         }
     };
 
     BatchSubmitExecutor() : BatchSubmitExecutor(Config::fromEnvironment()) {}
 
     explicit BatchSubmitExecutor(Config config) : config_(config) {
-        if (config.threads > 32 || config.min_descriptors == 0 ||
-            config.max_parents == 0)
+        if (config.threads > Config::kMaxThreads ||
+            config.min_descriptors == 0 || config.max_parents == 0)
             throw std::invalid_argument("Invalid batch submit config");
         try {
             for (size_t i = 0; i < config_.threads; ++i)

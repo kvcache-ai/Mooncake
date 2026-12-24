@@ -9,7 +9,9 @@ The design has two layers:
 1. **Cross-transport failover** in `TransferEngineImpl`. When a transport fails a task at the completion stage, the engine moves that task to the next available transport (for example RDMA → TCP). Submit-stage failures are not retried today; see Known Gaps.
 2. **Intra-RDMA rail recovery** in `RailMonitor`. When a specific (local NIC, remote NIC) rail keeps failing, the monitor pauses it with exponential cooldown; a successful transfer, or a probe / Half-Open trial on the paused rail, brings it back early.
 
-Application code submits a batch and polls `getTransferStatus`. It never sees a `FAILED` task as long as any healthy path remains and the failover budget is not exhausted.
+Application code submits a batch and polls `getTransferStatus`. When failover is enabled, the engine can retry a failed task on another healthy path within the failover budget.
+
+`waitBatchOnStream` checks the batch and all active sub-batches for stream-wait eligibility before sealing the batch. If these checks fail, the batch stays unchanged. Once TENT calls the first transport, it rejects further submissions and stream waits and disables failover for the batch. A transport can enqueue some event waits before returning an error. In that case, poll `getTransferStatus` until all tasks reach a terminal state before reusing the buffers.
 
 ## Fault Model
 

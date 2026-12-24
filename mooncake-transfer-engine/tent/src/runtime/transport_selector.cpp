@@ -495,6 +495,11 @@ bool TransportSelector::isTransportAvailable(
         return false;
     }
 
+    if (type == NVLINK && context.segment_type == SegmentType::Memory &&
+        !context.local_segment && !context.nvlink_peer_ready) {
+        return false;
+    }
+
     // Device IPC makes a same-host peer's buffer locally addressable.
     const bool mlu_ipc =
         type == MLU && !context.local_segment && context.mlu_ipc;

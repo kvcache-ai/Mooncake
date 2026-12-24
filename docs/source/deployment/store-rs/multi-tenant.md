@@ -90,7 +90,6 @@ mooncake-store-rs-admin \
   policy set \
   --tenant tenant-a \
   --route-topk 3 \
-  --route-control embedded-wrh \
   --max-bytes 1048576 \
   --max-objects 10 \
   --max-remote-batch-items-per-tenant 16 \
@@ -98,6 +97,8 @@ mooncake-store-rs-admin \
   --max-remote-batch-burst-items 32 \
   --max-inflight-bytes-per-batch 4194304
 ```
+
+`route_control` is a cluster-level client startup setting (`--route-control` / `MC_STORE_RS_ROUTE_CONTROL`), not part of the tenant policy patch.
 
 Common related commands:
 

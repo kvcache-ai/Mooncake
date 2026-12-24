@@ -855,7 +855,7 @@ MasterService::MasterService(const MasterServiceConfig& config)
     // so it is in place before the first one is.
     if (enable_multi_tenants_) {
         tenant_quota_policy_ = std::make_unique<TenantQuotaPolicy>(
-            policy_store_access_,
+            [this] { return segment_pool_.AllocatableMemoryBytes(); },
             TenantQuotaPolicy::Options{
                 .eviction_high_watermark_ratio =
                     config.tenant_eviction_high_watermark_ratio,
@@ -863,7 +863,6 @@ MasterService::MasterService(const MasterServiceConfig& config)
         tenant_quota_policy_->OpenPolicyStoreOrThrow(
             config.tenant_quota_connector_type,
             config.tenant_quota_connector_uri, cluster_id_);
-        policy_ = tenant_quota_policy_.get();
     }
 
     // Validate offload tuning knobs here (not only via gflags validator),
@@ -1770,56 +1769,38 @@ tl::expected<TenantId, ErrorCode> MasterService::ResolveTenantIdForWrite(
     return tenant_id;
 }
 
-uint64_t MasterService::AllocatableMemoryBytes() {
-    uint64_t capacity = 0;
-    auto read_access = segment_pool_.AcquireReadAccess();
-    for (const auto& mounted : read_access.Catalog().Regions()) {
-        if (!IsMemoryRegionKind(mounted.kind)) {
-            continue;
-        }
-        if (capacity >
-            std::numeric_limits<uint64_t>::max() - mounted.segment.size) {
-            return std::numeric_limits<uint64_t>::max();
-        }
-        capacity += mounted.segment.size;
+tl::expected<std::optional<TenantQuotaSnapshot>, ErrorCode>
+MasterService::DeleteTenantQuotaPolicy(const TenantId& tenant_id) {
+    if (!tenant_quota_policy_) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
     }
-    return capacity;
+    return tenant_quota_policy_->DeletePolicy(tenant_id, namespaces_);
 }
 
 void MasterService::NotifyPolicyRestored() {
-    if (policy_ != nullptr) {
-        policy_->OnRestored();
+    if (tenant_quota_policy_) {
+        tenant_quota_policy_->OnRestored(namespaces_);
     }
 }
 
 void MasterService::NotifyPolicyCapacityChanged() {
-    if (policy_ != nullptr) {
-        policy_->OnCapacityChanged();
+    if (tenant_quota_policy_) {
+        tenant_quota_policy_->OnCapacityChanged();
     }
 }
 
-void MasterService::PolicyStoreAccess::VisitNamespaces(
-    const std::function<void(const TenantId&, route::ObjectRoute&)>& fn) {
-    service_.namespaces_.Visit(
-        [&](const TenantId& tenant_id, metadata::Namespace& ns) {
-            fn(tenant_id, ns.objects);
-        });
-}
-
-size_t MasterService::PolicyStoreAccess::ObjectCount(
-    const TenantId& tenant_id) const {
-    const metadata::Namespace* ns = service_.namespaces_.Lookup(tenant_id);
-    return ns == nullptr ? 0 : ns->objects.ObjectCount();
-}
-
-uint64_t MasterService::PolicyStoreAccess::AllocatableMemoryBytes() const {
-    return service_.AllocatableMemoryBytes();
-}
-
-StoreControl::EvictionResult
-MasterService::PolicyStoreAccess::EvictNamespaceMemory(
-    const TenantId& tenant_id, uint64_t target_bytes) {
-    return service_.EvictNamespaceMemory(tenant_id, target_bytes);
+void MasterService::RunTenantEviction() {
+    if (!tenant_quota_policy_) {
+        return;
+    }
+    for (const auto& target : tenant_quota_policy_->CollectEvictionTargets(
+             std::chrono::steady_clock::now())) {
+        const auto result =
+            EvictNamespaceMemory(target.tenant_id, target.target_bytes);
+        VLOG(1) << "[TENANT-EVICT-DONE] tenant=" << target.tenant_id
+                << " freed_bytes=" << result.freed_bytes
+                << " evicted_objects=" << result.evicted_objects;
+    }
 }
 
 WeightMetadataStore::Result<WeightRevisionMetadata>
@@ -6746,9 +6727,9 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
     const TenantId& normalized_tenant = ResolveRequestTenantId(tenant_id);
     // Held for the whole request, so the policy's control plane cannot revoke
     // the tenant between the admission and the write.
-    std::unique_ptr<AdmissionToken> admission;
-    if (policy_ != nullptr) {
-        auto admitted = policy_->AdmitWrite(normalized_tenant);
+    TenantQuotaPolicy::AdmissionGuard admission;
+    if (tenant_quota_policy_) {
+        auto admitted = tenant_quota_policy_->AdmitWrite(normalized_tenant);
         if (!admitted) {
             return tl::make_unexpected(admitted.error());
         }
@@ -10681,9 +10662,7 @@ void MasterService::EvictionThreadFunc() {
         // The namespace policy's own round, such as a tenant over its OWN
         // watermark while the pool is still under the pool-wide one, so it is
         // not gated on the pool-level condition having fired.
-        if (policy_ != nullptr) {
-            policy_->OnMaintenance();
-        }
+        RunTenantEviction();
 
 #ifdef USE_NOF
         if (std::chrono::steady_clock::now() >= next_nof_eviction_time) {

@@ -114,11 +114,17 @@ impl StoreClient {
         }
     }
 
-    fn release_only_legacy_reservations_after_unknown_route_publish(
+    fn handle_route_publish_error(
         &self,
+        error: &StoreError,
         reservations: &[mooncake_store_core::SegmentReservation],
+        quota: Option<&TenantQuotaReservationRequest>,
         reason: &str,
     ) {
+        // The route may own even legacy spans and the corresponding quota.
+        if matches!(error, StoreError::RouteCasUnknown(_)) {
+            return;
+        }
         let mut legacy = Vec::new();
         for reservation in reservations {
             match self.allocation_lifecycle_owner_mode(&reservation.owner) {
@@ -146,6 +152,7 @@ impl StoreClient {
             }
         }
         self.release_reservations_or_enqueue(&legacy, reason);
+        let _ = self.abort_tenant_quota_reservation(quota, reason);
     }
 
     fn release_reservation_or_enqueue(
