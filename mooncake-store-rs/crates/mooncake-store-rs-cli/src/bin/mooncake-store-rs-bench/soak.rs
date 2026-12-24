@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use mooncake_store_client::{
     GetRequest, MooncakeCompatibilityFacade, ObjectRef, PutFromRequest, PutRequest, StoreClient,
 };
+use mooncake_store_core::StoreError;
 use tracing::{debug, error, info, warn};
 
 use crate::aligned_buffer::AlignedBuffer;
@@ -330,7 +331,7 @@ pub fn run_soak(
         } else {
             let keys = soak_keys(
                 key_index,
-                write_operation_width(write_interface, batch_size),
+                write_operation_width(write_interface, batch_size).min(key_space_size.max(1)),
                 key_space_size,
             );
             let generations = keys
@@ -350,19 +351,32 @@ pub fn run_soak(
                 .map(|(key, value)| (key.as_str(), value.as_slice()))
                 .collect::<Vec<_>>();
 
-            let t0 = Instant::now();
-            match execute_soak_write(
-                &cluster.writers[0].runtime.client,
-                write_interface,
-                &tenant,
-                &entries,
-                batch_put_from_buffers.as_mut(),
-            ) {
-                Ok(total_bytes) => {
+            let writer = &cluster.writers[0].runtime.client;
+            let result = (|| -> Result<_, Box<dyn std::error::Error>> {
+                for key in &keys {
+                    match writer.remove_in_tenant(&tenant, key, false) {
+                        Ok(()) | Err(StoreError::NotFound(_)) => {
+                            key_generations.remove(key);
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                let start = Instant::now();
+                let bytes = execute_soak_write(
+                    writer,
+                    write_interface,
+                    &tenant,
+                    &entries,
+                    batch_put_from_buffers.as_mut(),
+                )?;
+                Ok((start.elapsed(), bytes))
+            })();
+            match result {
+                Ok((elapsed, total_bytes)) => {
                     for (generation, key) in generations {
                         key_generations.insert(key, generation + 1);
                     }
-                    put_stats.record(t0.elapsed(), total_bytes)
+                    put_stats.record(elapsed, total_bytes)
                 }
                 Err(e) => {
                     debug!(

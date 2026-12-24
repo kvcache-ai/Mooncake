@@ -118,6 +118,19 @@ class Transport {
             "getTransferStatus not implemented" LOC_MARK);
     }
 
+    // Read-only preflight check: verify `batch` and `stream` are eligible for
+    // waitSubBatchOnStream() without mutating state or enqueuing device waits.
+    virtual Status validateSubBatchStreamWait(SubBatchRef batch,
+                                              void* stream) const {
+        return Status::NotImplemented(
+            "waitSubBatchOnStream not implemented" LOC_MARK);
+    }
+
+    virtual Status waitSubBatchOnStream(SubBatchRef batch, void* stream) {
+        return Status::NotImplemented(
+            "waitSubBatchOnStream not implemented" LOC_MARK);
+    }
+
     virtual Status retryTransferTask(SubBatchRef batch, int task_id,
                                      const Request& request) {
         return Status::NotImplemented(

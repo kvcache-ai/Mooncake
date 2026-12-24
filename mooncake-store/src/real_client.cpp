@@ -134,20 +134,22 @@ bool RestoreAgentModeDeviceZero() {
 
 void *AllocateAscendStoreSegment(size_t segment_size,
                                  const std::string &protocol, bool use_hugepage,
-                                 bool defer_hugetlb, size_t *mapped_size) {
+                                 bool defer_hugetlb, bool prefer_host_mmap,
+                                 size_t *mapped_size) {
     size_t actual_size = 0;
     AscendHostAllocFn host_alloc = nullptr;
     size_t host_align = 0;
     size_t alloc_size = segment_size;
-    if (use_hugepage && !globalConfig().ascend_use_fabric_mem) {
+    if (use_hugepage && protocol != "ubshmem" &&
+        !globalConfig().ascend_use_fabric_mem) {
         host_align = get_hugepage_size_from_env();
         alloc_size = align_up(segment_size, host_align);
         host_alloc =
             static_cast<AscendHostAllocFn>(allocate_buffer_mmap_memory);
     }
-    void *ptr = ascend_allocate_memory_best_effort(alloc_size, protocol,
-                                                   &actual_size, host_alloc,
-                                                   host_align, defer_hugetlb);
+    void *ptr = ascend_allocate_memory_best_effort(
+        alloc_size, protocol, &actual_size, host_alloc, host_align,
+        defer_hugetlb, prefer_host_mmap);
     if (ptr != nullptr) {
         *mapped_size = actual_size;
     }
@@ -538,6 +540,18 @@ inline QueryResult FilterQueryResult(const QueryResult &qr,
         qr.resolved_tenant_id, qr.hot_cache_token);
 }
 
+const Replica::Descriptor *SelectLocalDiskFallback(const QueryResult &query,
+                                                   uint64_t total_size) {
+    for (const auto &replica : query.replicas) {
+        if (replica.status == ReplicaStatus::COMPLETE &&
+            replica.is_local_disk_replica() &&
+            calculate_total_size(replica) == total_size) {
+            return &replica;
+        }
+    }
+    return nullptr;
+}
+
 bool IsLocalDiskMasterLeaseExpired(const QueryResult &query_result,
                                    const std::string &key) {
     if (!query_result.IsLeaseExpired()) return false;
@@ -633,12 +647,16 @@ class RealClient::OffloadRestoreLease {
    public:
     OffloadRestoreLease(
         RealClient *owner, std::string endpoint, bool local_batch,
+        bool use_local_address,
+        std::unique_ptr<RpcDrainGuard::ScopedCall> local_inflight,
         std::optional<FileStorage::LocalBatchResult> local_owner,
         BatchGetOffloadObjectResponse response,
         std::chrono::steady_clock::time_point start_time)
         : owner_(owner),
           endpoint_(std::move(endpoint)),
           local_batch_(local_batch),
+          use_local_address_(use_local_address),
+          local_inflight_(std::move(local_inflight)),
           local_owner_(std::move(local_owner)),
           response_(std::move(response)),
           start_time_(start_time) {}
@@ -658,6 +676,7 @@ class RealClient::OffloadRestoreLease {
     OffloadRestoreLease &operator=(OffloadRestoreLease &&) = delete;
 
     bool local_batch() const { return local_batch_; }
+    bool use_local_address() const { return use_local_address_; }
     BatchGetOffloadObjectResponse &response() { return response_; }
     const BatchGetOffloadObjectResponse &response() const { return response_; }
 
@@ -676,6 +695,10 @@ class RealClient::OffloadRestoreLease {
     RealClient *owner_;
     std::string endpoint_;
     bool local_batch_;
+    bool use_local_address_;
+    // Declared before local_owner_ so staging buffers free before teardown
+    // drain unblocks.
+    std::unique_ptr<RpcDrainGuard::ScopedCall> local_inflight_;
     std::optional<FileStorage::LocalBatchResult> local_owner_;
     BatchGetOffloadObjectResponse response_;
     std::chrono::steady_clock::time_point start_time_;
@@ -1258,8 +1281,9 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     // fail in some rdma implementations.
     // Dummy Client can create shm and share it with Real Client, so Real Client
     // can create client buffer allocator on the shared memory later.
-    bool use_hugepage_for_client_buffer =
-        use_hugepage_ && !globalConfig().ascend_use_fabric_mem;
+    bool use_hugepage_for_client_buffer = use_hugepage_ &&
+                                          this->protocol != "ubshmem" &&
+                                          !globalConfig().ascend_use_fabric_mem;
 #ifdef USE_MEMFABRIC
     use_hugepage_for_client_buffer &= !memfabric_use_fabric_mem(this->protocol);
 #endif
@@ -1302,6 +1326,10 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     } else {
         LOG(INFO) << "Local buffer size is 0, skip registering local memory";
     }
+
+    prefer_direct_io_host_mmap_ =
+        enable_ssd_offload &&
+        FileStorage::NeedsDirectIOMemory(FileStorageConfig::FromEnvironment());
 
     // If global_segment_size is 0, skip mount segment. Transports with a
     // registration limit split it into balanced chunks; other transports use
@@ -1488,7 +1516,8 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             } else if (protocol == "ascend" || protocol == "ubshmem") {
                 ptr = AllocateAscendStoreSegment(
                     segment_size, this->protocol, use_hugepage_,
-                    parallel_hugetlb_population, &mapped_size);
+                    parallel_hugetlb_population, prefer_direct_io_host_mmap_,
+                    &mapped_size);
 #elif defined(USE_MEMFABRIC)
             } else if (protocol == "ascend") {
                 ptr = AllocateMemFabricStoreSegment(
@@ -1518,8 +1547,10 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                 use_mmap_segment = true;
 #endif
             } else {
-                ptr = allocate_buffer_allocator_memory(segment_size,
-                                                       this->protocol);
+                ptr = allocate_buffer_allocator_memory(
+                    segment_size, this->protocol,
+                    facebook::cachelib::Slab::kSize, /*dma_allocator=*/nullptr,
+                    prefer_direct_io_host_mmap_);
             }
 
             if (!ptr) {
@@ -1548,7 +1579,8 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                         ptr, MemFabricSegmentDeleter{this->protocol});
                 }
 #else
-                if (use_hugepage_ && !globalConfig().ascend_use_fabric_mem) {
+                if (use_hugepage_ && this->protocol != "ubshmem" &&
+                    !globalConfig().ascend_use_fabric_mem) {
                     hugepage_segment_ptrs_.emplace_back(
                         ptr, HugepageSegmentDeleter{mapped_size});
                 } else {
@@ -2132,6 +2164,7 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
     local_hostname = "";
     device_name = "";
     protocol = "";
+    prefer_direct_io_host_mmap_ = false;
     auto shm_it = shm_contexts_.begin();
     while (shm_it != shm_contexts_.end()) {
         auto &context = shm_it->second;
@@ -2599,7 +2632,9 @@ int RealClient::allocateAndMountSegment(
             GetNextSegmentSize(remaining, split_limit, slab_size);
         if (chunk_size == 0) break;
 
-        void *ptr = allocate_buffer_allocator_memory(chunk_size, protocol);
+        void *ptr = allocate_buffer_allocator_memory(
+            chunk_size, protocol, slab_size, /*dma_allocator=*/nullptr,
+            prefer_direct_io_host_mmap_);
         if (!ptr) {
             LOG(ERROR) << "allocate_buffer_allocator_memory failed for size "
                        << chunk_size;
@@ -4265,8 +4300,51 @@ std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
     auto buffer_handle =
         std::make_shared<BufferHandle>(std::move(*alloc_result));
 
+    std::optional<QueryResult> disk_query;
+    if (!best_replica->is_local_disk_replica()) {
+        // MEMORY / DISK / DFS: use client_->Get. FilterQueryResult preserves
+        // the selected medium while allowing memory affinity to follow the
+        // destination.
+        auto runtime_accelerator =
+            device::GetAcceleratorRegistry().RuntimeAccelerators();
+        if ((replica.is_disk_replica() || replica.is_dfs_replica()) &&
+            runtime_accelerator.FindDeviceForPointer(buffer_handle->ptr())) {
+            LOG(WARNING)
+                << (replica.is_dfs_replica() ? "DFS" : "DISK")
+                << " replica for key '" << key
+                << "' received a device pointer from the allocator; "
+                << "file I/O cannot write to GPU memory — read will fail. "
+                << "Ensure client_buffer_allocator_ returns host memory.";
+        }
+
+        std::vector<Slice> slices;
+        allocateSlices(slices, replica, buffer_handle->ptr());
+        auto filtered_qr = FilterQueryResult(query_result.value(), replica);
+        auto get_result = client_->Get(key, filtered_qr, slices);
+        if (get_result) {
+            return buffer_handle;
+        }
+        LOG(ERROR) << "Get failed for key: " << key
+                   << " with error: " << toString(get_result.error());
+        if (!replica.is_memory_replica() ||
+            get_result.error() != ErrorCode::TRANSFER_FAIL) {
+            return nullptr;
+        }
+        // The hot transfer may have outlived the original read lease.
+        auto refreshed = client_->Query(key);
+        if (!refreshed) {
+            return nullptr;
+        }
+        disk_query.emplace(std::move(*refreshed));
+        best_replica = SelectLocalDiskFallback(*disk_query, total_length);
+        if (!best_replica) {
+            return nullptr;
+        }
+    }
+
     if (best_replica->is_local_disk_replica()) {
         // LOCAL_DISK: data is on remote node's SSD. Use offload RPC.
+        const auto &read_query = disk_query ? *disk_query : *query_result;
         const auto &endpoint =
             best_replica->get_local_disk_descriptor().transport_endpoint;
         std::unordered_map<std::string, std::vector<Slice>> objects;
@@ -4282,8 +4360,7 @@ std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
             // once). kUnknown surfaces the plain miss.
             if (heal_dangling_disk_replica) {
                 const auto heal = heal_disk_replica_for_read(
-                    key, *best_replica,
-                    query_result.value().resolved_tenant_id);
+                    key, *best_replica, read_query.resolved_tenant_id);
                 if (heal != DiskReadHealResult::kUnknown) {
                     return get_buffer_internal(key, client_buffer_allocator,
                                                /*heal_dangling_disk_replica=*/
@@ -4292,44 +4369,20 @@ std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
             }
             return nullptr;
         }
-        auto checksum_result =
-            client_->VerifyObjectChecksum(key, objects.at(key), total_length,
-                                          query_result.value().object_checksum);
+        auto checksum_result = client_->VerifyObjectChecksum(
+            key, objects.at(key), total_length, read_query.object_checksum);
         if (!checksum_result) {
             LOG(ERROR) << "SSD checksum verification failed for key '" << key
                        << "': " << toString(checksum_result.error());
             return nullptr;
         }
-        if (IsLocalDiskMasterLeaseExpired(query_result.value(), key)) {
+        if (IsLocalDiskMasterLeaseExpired(read_query, key)) {
             return nullptr;
         }
         return buffer_handle;
     }
 
-    // MEMORY / DISK / DFS: use client_->Get. FilterQueryResult preserves the
-    // selected medium while allowing memory affinity to follow the destination.
-    auto runtime_accelerator =
-        device::GetAcceleratorRegistry().RuntimeAccelerators();
-    if ((replica.is_disk_replica() || replica.is_dfs_replica()) &&
-        runtime_accelerator.FindDeviceForPointer(buffer_handle->ptr())) {
-        LOG(WARNING) << (replica.is_dfs_replica() ? "DFS" : "DISK")
-                     << " replica for key '" << key
-                     << "' received a device pointer from the allocator; "
-                     << "file I/O cannot write to GPU memory — read will fail. "
-                     << "Ensure client_buffer_allocator_ returns host memory.";
-    }
-
-    std::vector<Slice> slices;
-    allocateSlices(slices, replica, buffer_handle->ptr());
-    auto filtered_qr = FilterQueryResult(query_result.value(), replica);
-    auto get_result = client_->Get(key, filtered_qr, slices);
-    if (!get_result) {
-        LOG(ERROR) << "Get failed for key: " << key
-                   << " with error: " << toString(get_result.error());
-        return nullptr;
-    }
-
-    return buffer_handle;
+    return nullptr;
 }
 
 // Implementation of get_buffer method
@@ -4745,6 +4798,10 @@ RealClient::batch_get_buffer_internal(
         }
         FanOutDuplicates(dup_jobs, op_status);
 
+        std::vector<std::string> fallback_keys;
+        std::unordered_map<std::string, size_t> fallback_query_indices;
+        std::vector<std::pair<size_t, size_t>> fallback_ops;
+
         // 4. Process results and create BufferHandles. Duplicates copied from
         // their primary above, before any handle is moved out here.
         for (size_t i = 0; i < valid_ops.size(); ++i) {
@@ -4753,6 +4810,38 @@ RealClient::batch_get_buffer_internal(
                 final_results[op.original_index] =
                     std::make_shared<BufferHandle>(
                         std::move(*op.buffer_handle));
+            } else if (op_status[i].error() == ErrorCode::TRANSFER_FAIL &&
+                       valid_ops[i]
+                           .query_result.replicas.front()
+                           .is_memory_replica()) {
+                auto &op = valid_ops[i];
+                auto [entry, inserted] = fallback_query_indices.try_emplace(
+                    op.key, fallback_keys.size());
+                if (inserted) {
+                    fallback_keys.push_back(op.key);
+                }
+                fallback_ops.emplace_back(i, entry->second);
+            }
+        }
+
+        if (!fallback_keys.empty()) {
+            auto disk_queries = client_->BatchQuery(fallback_keys);
+            for (const auto &[op_index, query_index] : fallback_ops) {
+                auto &op = valid_ops[op_index];
+                const auto &disk_query = disk_queries[query_index];
+                if (!disk_query) {
+                    continue;
+                }
+                const auto *disk =
+                    SelectLocalDiskFallback(*disk_query, op.total_size);
+                if (disk) {
+                    disk_ops.emplace_back(DiskKeyOp{
+                        .original_index = op.original_index,
+                        .key = op.key,
+                        .query_result = FilterQueryResult(*disk_query, *disk),
+                        .buffer_handle = std::move(op.buffer_handle),
+                        .total_size = op.total_size});
+                }
             }
         }
     }
@@ -5546,7 +5635,8 @@ RealClient::get_into_ranges_internal(
     const std::vector<std::vector<std::vector<size_t>>> &all_src_offsets,
     const std::vector<std::vector<std::vector<size_t>>> &all_sizes,
     const std::vector<size_t> *buffer_capacities,
-    const QueryResultCache *query_result_cache, bool allow_query_refresh) {
+    const QueryResultCache *query_result_cache, bool allow_query_refresh,
+    bool direct_only) {
     auto results = build_ranged_read_internal_error_results(
         buffers.size(), all_keys, all_dst_offsets, ErrorCode::INVALID_PARAMS);
     if (!client_) {
@@ -5644,8 +5734,19 @@ RealClient::get_into_ranges_internal(
             }
 
             const auto &metadata = metadata_result.value();
+            if (direct_only &&
+                (!metadata.replica.is_memory_replica() ||
+                 (runtime_accelerator.FindDeviceForPointer(buffers[i]) &&
+                  !client_->CanReadDirectToDevice(metadata.replica, true)))) {
+                LOG(ERROR) << "Strict direct read has no supported memory path "
+                           << "for key " << keys[j];
+                std::fill(range_results.begin(), range_results.end(),
+                          tl::unexpected(ErrorCode::INVALID_REPLICA));
+                continue;
+            }
             if (metadata.replica.is_memory_replica()) {
-                if (client_->CanUseLocalMemcpy(metadata.replica) &&
+                if (!direct_only &&
+                    client_->CanUseLocalMemcpy(metadata.replica) &&
                     runtime_accelerator.FindDeviceForPointer(buffers[i])) {
                     if (!allow_query_refresh) {
                         for (size_t k = 0; k < range_results.size(); ++k) {
@@ -5782,7 +5883,11 @@ RealClient::get_into_ranges_internal(
                     if (select_replica(candidates.replicas,
                                        std::span<const Slice>(&destination, 1),
                                        selected) != ErrorCode::OK ||
-                        !selected.is_memory_replica()) {
+                        !selected.is_memory_replica() ||
+                        (direct_only &&
+                         runtime_accelerator.FindDeviceForPointer(
+                             destination.ptr) &&
+                         !client_->CanReadDirectToDevice(selected, true))) {
                         range_results[k] =
                             tl::unexpected(ErrorCode::INVALID_REPLICA);
                         continue;
@@ -5897,7 +6002,7 @@ RealClient::get_into_ranges_internal(
     // Choose only compatible contiguous-output groups. Both ordinary and
     // snapshot reads share this planner and preserve their lease semantics.
     auto plans =
-        client_->SupportsGatherRead()
+        !direct_only && client_->SupportsGatherRead()
             ? store::PlanGatherReads(memory_transfers, gather_endpoints)
             : std::vector<store::GatherReadPlan>{};
     std::vector<std::pair<size_t, store::GatherReadOperation>> gathered;
@@ -6016,6 +6121,27 @@ RealClient::get_into_ranges_internal(
         refresh_leases();
     }
     return results;
+}
+
+std::vector<std::vector<std::vector<int64_t>>>
+RealClient::get_into_ranges_direct(
+    const std::vector<void *> &buffers,
+    const std::vector<std::vector<std::string>> &all_keys,
+    const std::vector<std::vector<std::vector<size_t>>> &all_dst_offsets,
+    const std::vector<std::vector<std::vector<size_t>>> &all_src_offsets,
+    const std::vector<std::vector<std::vector<size_t>>> &all_sizes) {
+    // Strict reads must retain the caller's destination until physical drain.
+    // The Store TENT scatter timeout currently releases its logical batch
+    // first. Check the active engine, not whether TENT was compiled in.
+    if (client_ && !client_->SupportsStrictDirectRead()) {
+        return convert_ranged_read_results(
+            build_ranged_read_internal_error_results(buffers.size(), all_keys,
+                                                     all_dst_offsets,
+                                                     ErrorCode::NOT_SUPPORTED));
+    }
+    return convert_ranged_read_results(get_into_ranges_internal(
+        buffers, all_keys, all_dst_offsets, all_src_offsets, all_sizes, nullptr,
+        nullptr, true, true));
 }
 
 std::vector<std::vector<std::vector<int64_t>>>
@@ -6238,6 +6364,23 @@ tl::expected<void, ErrorCode> RealClient::put_from_internal(
     }
 
     return {};
+}
+
+int RealClient::put_from_direct(const std::string &key, void *buffer,
+                                size_t size, const ReplicateConfig &config) {
+    if (!client_ || config.prefer_alloc_in_same_node) {
+        return static_cast<int>(ErrorCode::INVALID_PARAMS);
+    }
+    if (!client_->SupportsStrictDirectRead()) {
+        return static_cast<int>(ErrorCode::NOT_SUPPORTED);
+    }
+    if (size == 0) return 0;
+    const auto region = resolve_writable_buffer_region(buffer);
+    if (!region || size > region->size - region->offset) {
+        return static_cast<int>(ErrorCode::INVALID_PARAMS);
+    }
+    auto slices = split_into_slices(buffer, size);
+    return to_py_ret(client_->Put(key, slices, config, true));
 }
 
 int RealClient::put_from(const std::string &key, void *buffer, size_t size,
@@ -11155,9 +11298,11 @@ RealClient::restore_offload_objects(
     }
     offload_rpc_read_count_.fetch_add(1, std::memory_order_relaxed);
     const auto start_time = std::chrono::steady_clock::now();
-    const bool local_batch =
+    const bool prefer_pinned =
         allow_pinned &&
         can_use_pinned_restore_arena(target_rpc_service_addr, objects);
+    const bool local_batch = file_storage_ && !local_rpc_addr.empty() &&
+                             target_rpc_service_addr == local_rpc_addr;
 
     const TenantId tenant_id(client_->tenant_id());
     std::vector<std::string> storage_keys;
@@ -11166,6 +11311,7 @@ RealClient::restore_offload_objects(
         storage_keys.emplace_back(tenant_id.MakeScopedKey(key));
     }
 
+    std::unique_ptr<RpcDrainGuard::ScopedCall> local_inflight;
     std::optional<FileStorage::LocalBatchResult> local_owner;
     auto response =
         [&]() -> tl::expected<BatchGetOffloadObjectResponse, ErrorCode> {
@@ -11178,12 +11324,17 @@ RealClient::restore_offload_objects(
             return client_requester_->batch_get_offload_object(
                 target_rpc_service_addr, storage_keys, restore_sizes);
         }
-        auto result =
-            value_offsets != nullptr
-                ? file_storage_->BatchGetLocalRanges(
-                      storage_keys, *value_offsets, restore_sizes,
-                      *object_sizes)
-                : file_storage_->BatchGetLocal(storage_keys, restore_sizes);
+        local_inflight =
+            std::make_unique<RpcDrainGuard::ScopedCall>(offload_rpc_drain_);
+        if (!local_inflight->ok() || closed_.load(std::memory_order_acquire)) {
+            return tl::unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        }
+        auto result = value_offsets != nullptr
+                          ? file_storage_->BatchGetLocalRanges(
+                                storage_keys, *value_offsets, restore_sizes,
+                                *object_sizes, prefer_pinned)
+                          : file_storage_->BatchGetLocal(
+                                storage_keys, restore_sizes, prefer_pinned);
         if (!result) {
             return tl::unexpected(result.error());
         }
@@ -11198,9 +11349,12 @@ RealClient::restore_offload_objects(
         return tl::unexpected(response.error());
     }
 
+    const bool use_local_address =
+        local_owner.has_value() && local_owner->from_pinned_arena;
     auto lease = std::make_unique<OffloadRestoreLease>(
-        this, target_rpc_service_addr, local_batch, std::move(local_owner),
-        std::move(*response), start_time);
+        this, target_rpc_service_addr, local_batch, use_local_address,
+        std::move(local_inflight), std::move(local_owner), std::move(*response),
+        start_time);
     if (lease->response().pointers.size() != keys.size()) {
         LOG(ERROR) << "Pointer count mismatch from owner: expected="
                    << keys.size()
@@ -11295,8 +11449,8 @@ RealClient::batch_get_into_offload_object_internal(
     auto result = client_->BatchGetOffloadObject(
         lease.response().transfer_engine_addr, keys, lease.response().pointers,
         objects,
-        lease.local_batch() ? OffloadBufferAccess::kLocalAddress
-                            : OffloadBufferAccess::kTransferEngine);
+        lease.use_local_address() ? OffloadBufferAccess::kLocalAddress
+                                  : OffloadBufferAccess::kTransferEngine);
     const auto elapsed_time = lease.ElapsedMs();
     if (!chunk_of_split_read || VLOG_IS_ON(1)) {
         LOG(INFO) << "Time taken for batch_get_into_offload_object_internal: "

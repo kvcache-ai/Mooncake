@@ -6,7 +6,6 @@ import io
 import json
 import os
 from pathlib import Path
-import re
 import signal
 import subprocess
 import sys
@@ -986,14 +985,44 @@ class ReportTest(unittest.TestCase):
                 for identity in sorted(identities)
             )
 
-        for store_report, valid in (
-            (True, True),
-            (False, False),
+        fixture_inventories = {
+            "tent_xpu_platform_test": {
+                "XpuPlatformTest.DeviceAllocCopyFreeRoundTrip",
+                "XpuPlatformTest.NewlyAddedPlatformCase",
+            },
+            "tent_xpu_transport_test": {"XpuTransportTest.CopiesDeviceToDevice"},
+            "tent_xpu_engine_test": {
+                "NetworkAndDispatchModes/XpuEngineTest.DefaultRegistrationSelectsLocalXpuCopy/0",
+                "NetworkAndDispatchModes/XpuEngineTest.NewlyAddedEngineCase/0",
+                "NetworkAndDispatchModes/XpuEngineTest.RetryKeepsHostTransportBehindStaging/0",
+                "SelectionModes/XpuDirectRdmaTest.DeviceToDeviceReadAndWrite/0",
+            },
+            "tent_xpu_ipc_process_test": {
+                "SelectionModes/XpuIpcProcessTest.DeviceToPeerDeviceReadAndWrite/0"
+            },
+            "pybind_client_test": {
+                "RealClientTest.HostOnlyPutGet",
+                "RealClientTest.XpuDeviceBufferPutGetRoundTrips",
+            },
+        }
+        expected_selected = {
+            name: VERIFY.select_suite_cases(name, cases)[0]
+            for name, cases in fixture_inventories.items()
+        }
+
+        for store_report, runtime_drift, valid in (
+            (True, False, True),
+            (False, False, False),
+            (True, True, False),
         ):
-            with self.subTest(store_report=store_report, valid=valid):
+            with self.subTest(
+                store_report=store_report,
+                runtime_drift=runtime_drift,
+                valid=valid,
+            ):
                 with tempfile.TemporaryDirectory() as temporary:
                     root = Path(temporary)
-                    for name, (inventory, _) in VERIFY.SUITES.items():
+                    for name, inventory in fixture_inventories.items():
                         (root / f"{name}.list").write_text(inventory_text(inventory))
 
                     def run_command(args, log, timeout=600):
@@ -1001,12 +1030,16 @@ class ReportTest(unittest.TestCase):
                             self.assertEqual(args, [sys.executable, VERIFY.__file__])
                             self.assertTrue(Path(args[1]).is_file())
                         if "--gtest_list_tests" in args:
-                            return inventory_text(VERIFY.SUITES[Path(args[0]).name][0])
+                            suite_name = Path(args[0]).name
+                            listed = set(fixture_inventories[suite_name])
+                            if runtime_drift and suite_name == "tent_xpu_engine_test":
+                                listed.add("XpuEngineTest.UnexpectedRuntimeCase")
+                            return inventory_text(listed)
                         for argument in args:
                             if argument.startswith("--gtest_output=xml:"):
                                 write_report(
                                     Path(argument.split("xml:", 1)[1]),
-                                    VERIFY.SUITES[Path(args[0]).name][1],
+                                    expected_selected[Path(args[0]).name],
                                 )
                         if len(args) > 2 and args[2] == "store" and store_report:
                             write_report(
@@ -1037,12 +1070,29 @@ class ReportTest(unittest.TestCase):
                             for call in validate.call_args_list:
                                 self.assertTrue(call.kwargs["require_gtest_status"])
                                 self.assertTrue(call.args[1])
+                            selection = json.loads(
+                                (root / "selection.json").read_text()
+                            )
+                            self.assertEqual(
+                                selection["required"],
+                                {
+                                    name: sorted(selected)
+                                    for name, selected in expected_selected.items()
+                                },
+                            )
+                            self.assertEqual(
+                                selection["excluded"],
+                                {
+                                    "NetworkAndDispatchModes/XpuEngineTest.RetryKeepsHostTransportBehindStaging/0": "TCP recovers inside the device stage",
+                                    "SelectionModes/XpuDirectRdmaTest.DeviceToDeviceReadAndWrite/0": "No RDMA hardware",
+                                },
+                            )
                             result = json.loads((root / "result.json").read_text())
                             self.assertEqual(
                                 result["cpp_cases"],
                                 sum(
                                     len(selected)
-                                    for _, selected in VERIFY.SUITES.values()
+                                    for selected in expected_selected.values()
                                 ),
                             )
                             self.assertEqual(result["ep_rounds"], 8)
@@ -1062,46 +1112,72 @@ class ReportTest(unittest.TestCase):
             with self.subTest(text=text), self.assertRaises(RuntimeError):
                 VERIFY.parse_inventory(text)
 
-    def test_required_inventory_matches_cpp_sources(self):
-        tent = ROOT / "mooncake-transfer-engine/tent/tests/xpu"
-        for filename, names in (
-            ("xpu_platform_test.cpp", VERIFY.PLATFORM),
-            ("xpu_transport_test.cpp", VERIFY.TRANSPORT),
-            ("xpu_engine_test.cpp", VERIFY.ENGINE | VERIFY.RDMA),
-            ("xpu_ipc_process_test.cpp", VERIFY.IPC),
+    def test_adaptive_suite_selection(self):
+        for name in (
+            "tent_xpu_platform_test",
+            "tent_xpu_transport_test",
+            "tent_xpu_ipc_process_test",
         ):
-            source = (tent / filename).read_text()
-            instances = {}
-            for prefix, suite, generator in re.findall(
-                r"INSTANTIATE_TEST_SUITE_P\(\s*(\w+),\s*(\w+),\s*" r"(.*?)\);",
-                source,
-                re.DOTALL,
-            ):
-                booleans = len(re.findall(r"::testing::Bool\(\)", generator))
-                self.assertGreater(booleans, 0, generator)
-                instances.setdefault(suite, []).append((prefix, 2**booleans))
-            declared = set()
-            for kind, suite, name in re.findall(
-                r"TEST_([FP])\(\s*(\w+),\s*(\w+)\s*\)", source
-            ):
-                if kind == "P":
-                    self.assertIn(suite, instances, filename)
-                    for prefix, count in instances[suite]:
-                        declared.update(
-                            VERIFY.case_names(f"{prefix}/{suite}", name, count)
-                        )
-                else:
-                    declared.add(f"{suite}.{name}")
-            self.assertEqual(names, declared, filename)
-        self.assertEqual(len(VERIFY.ENGINE), 124)
-        self.assertEqual(len(VERIFY.IPC), 10)
-        self.assertEqual(len(VERIFY.INAPPLICABLE), 10)
-        self.assertEqual(
-            sum(len(selected) for _, selected in VERIFY.SUITES.values()), 155
+            cases = {"Suite.ExistingCase", "Modes/Suite.NewlyAddedCase/0"}
+            selected, excluded = VERIFY.select_suite_cases(name, cases)
+            self.assertEqual(selected, cases)
+            self.assertEqual(excluded, {})
+
+        engine_cases = {
+            "NetworkAndDispatchModes/XpuEngineTest.NewCaseWithoutScriptEdit/0",
+            "XpuStandaloneSuite.UnparameterizedCase",
+            "SelectionModes/XpuDirectRdmaTest.AnyRdmaCase/0",
+            "XpuDirectRdmaTest.UnparameterizedRdmaCase",
+            "DispatchModes/XpuIpcEngineTest.PolicyWithoutXpuStaysStaged/2",
+        }
+        selected_engine, excluded_engine = VERIFY.select_suite_cases(
+            "tent_xpu_engine_test", engine_cases
         )
-        selected_engine = VERIFY.SUITES["tent_xpu_engine_test"][1]
-        self.assertFalse(selected_engine & VERIFY.RDMA)
-        self.assertFalse(selected_engine & VERIFY.INAPPLICABLE.keys())
+        self.assertEqual(
+            selected_engine,
+            {
+                "NetworkAndDispatchModes/XpuEngineTest.NewCaseWithoutScriptEdit/0",
+                "XpuStandaloneSuite.UnparameterizedCase",
+            },
+        )
+        self.assertEqual(
+            excluded_engine,
+            {
+                "DispatchModes/XpuIpcEngineTest.PolicyWithoutXpuStaysStaged/2": "Policies apply to selector mode only",
+                "SelectionModes/XpuDirectRdmaTest.AnyRdmaCase/0": "No RDMA hardware",
+                "XpuDirectRdmaTest.UnparameterizedRdmaCase": "No RDMA hardware",
+            },
+        )
+        with self.assertRaisesRegex(RuntimeError, "No runnable tests selected"):
+            VERIFY.select_suite_cases(
+                "tent_xpu_engine_test",
+                {"SelectionModes/XpuDirectRdmaTest.OnlyExcludedCase/0"},
+            )
+
+        selected_store, excluded_store = VERIFY.select_suite_cases(
+            "pybind_client_test",
+            {
+                "RealClientTest.HostOnlyCase",
+                "RealClientTest.XpuDeviceBufferPutGetRoundTrips",
+                "RealClientTest.FutureXpuBatchCase",
+            },
+        )
+        self.assertEqual(
+            selected_store,
+            {
+                "RealClientTest.XpuDeviceBufferPutGetRoundTrips",
+                "RealClientTest.FutureXpuBatchCase",
+            },
+        )
+        self.assertEqual(excluded_store, {})
+        with self.assertRaisesRegex(RuntimeError, "Missing required Store XPU tests"):
+            VERIFY.select_suite_cases(
+                "pybind_client_test", {"RealClientTest.HostOnlyCase"}
+            )
+        with self.assertRaisesRegex(RuntimeError, "Empty test inventory"):
+            VERIFY.select_suite_cases("tent_xpu_platform_test", set())
+        with self.assertRaisesRegex(RuntimeError, "Unknown XPU test suite"):
+            VERIFY.select_suite_cases("unknown_test", {"Suite.Case"})
 
     def test_command_exit_and_timeout_propagate(self):
         with tempfile.TemporaryDirectory() as temporary:

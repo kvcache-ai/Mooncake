@@ -1266,6 +1266,14 @@ TEST_F(MasterServiceTest, SoftPinDeadlineCalculationSaturatesAtMaximum) {
     EXPECT_EQ(
         ComputeSoftPinDeadlineForTest(near_max, std::chrono::milliseconds(10)),
         Clock::time_point::max());
+
+    const auto pre_epoch_now = Clock::time_point(-std::chrono::seconds(2600));
+    EXPECT_EQ(
+        ComputeSoftPinDeadlineForTest(pre_epoch_now, std::chrono::hours(1)),
+        pre_epoch_now + std::chrono::hours(1));
+    EXPECT_EQ(ComputeSoftPinDeadlineForTest(Clock::time_point::min(),
+                                            std::chrono::milliseconds::max()),
+              Clock::time_point::max());
 }
 
 #ifdef USE_NOF
@@ -3179,6 +3187,66 @@ TEST_F(MasterServiceTest, CleanupStaleHandlesTest) {
     auto remove_result = service_->Remove(key2, TenantId::Default());
     EXPECT_FALSE(remove_result.has_value());
     EXPECT_EQ(ErrorCode::OBJECT_NOT_FOUND, remove_result.error());
+}
+
+TEST_F(MasterServiceTest, LocalDiskBucketProtectsLastReadableReplica) {
+    const auto tenant = TenantId::Default();
+    const std::vector<std::string> keys{"hard", "protected", "soft"};
+    for (const bool allow_soft : {false, true}) {
+        SCOPED_TRACE(allow_soft);
+        MasterServiceConfig config;
+        config.default_kv_lease_ttl = 0;
+        config.allow_evict_soft_pinned_objects = allow_soft;
+        config.kv_cache_kind_evict = "MAMBA=PROTECT";
+        MasterService service(config);
+        const auto memory = PrepareSimpleSegment(service);
+        for (const auto& key : keys) {
+            ReplicateConfig replicate;
+            replicate.with_hard_pin = key == "hard";
+            if (key == "protected") {
+                replicate.data_type = ObjectDataType::KVCACHE;
+                replicate.kv_cache_kinds =
+                    std::vector<KVCacheKind>{KVCacheKind::MAMBA};
+            }
+            ASSERT_TRUE(service.PutStart(memory.client_id, key, tenant, 1024,
+                                         replicate));
+            ASSERT_TRUE(service.PutEnd(memory.client_id, key, tenant,
+                                       ReplicaType::MEMORY));
+        }
+        ASSERT_TRUE(service.BatchUpdateSoftPin({"soft"}, tenant, 60'000)[0]);
+        const auto owner =
+            PrepareSimpleSegment(service, "ssd_owner", 0x400000000).client_id;
+        const auto add_disk_replicas = [&] {
+            for (const auto& key : keys) {
+                Replica disk(owner, 1024, "ssd_owner", ReplicaStatus::COMPLETE);
+                ASSERT_TRUE(service.AddReplica(owner, key, tenant, disk)
+                                .value_or(false));
+            }
+        };
+
+        // All three objects remain readable from memory.
+        add_disk_replicas();
+        ASSERT_TRUE(service.BatchEvictLocalDiskBuckets(owner, keys, {3})[0]);
+        add_disk_replicas();
+        PauseReplicaCleanup(service);
+        ASSERT_TRUE(
+            service.UnmountSegment(memory.segment_id, memory.client_id));
+
+        // Check each policy independently once the memory copy is unavailable.
+        auto results =
+            service.BatchEvictLocalDiskBuckets(owner, keys, {1, 2, 3});
+        ASSERT_EQ(results.size(), keys.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (allow_soft && keys[i] == "soft") {
+                EXPECT_TRUE(results[i]);
+                continue;
+            }
+            ASSERT_FALSE(results[i]) << keys[i];
+            EXPECT_EQ(results[i].error(),
+                      ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+            EXPECT_TRUE(service.ProbeKey(keys[i], tenant).value_or(false));
+        }
+    }
 }
 
 TEST_F(MasterServiceTest, StaleCleanupUsesLocalDiskSessionState) {

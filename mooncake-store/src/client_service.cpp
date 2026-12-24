@@ -1485,6 +1485,7 @@ Client::CreateWithError(const std::string& local_hostname,
                 CreateFailure{err, retryable_on_new_endpoint});
         }
     } else {
+        client->owns_transfer_engine_ = false;
         client->transfer_engine_ = transfer_engine;
         LOG(INFO) << "Use existing transfer engine instance. Skip its "
                      "initialization.";
@@ -1905,6 +1906,29 @@ tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
     return {};
 }
 
+bool Client::CanReadDirectToDevice(const Replica::Descriptor& replica,
+                                   bool destination_registered) const {
+    return CanTransferDirectMemory(replica, destination_registered, true);
+}
+
+bool Client::CanTransferDirectMemory(const Replica::Descriptor& replica,
+                                     bool registered, bool allow_nvlink) const {
+    if (!replica.is_memory_replica() || !transfer_engine_ ||
+        transfer_engine_->isUsingTent()) {
+        return false;
+    }
+    const auto& endpoint =
+        replica.get_memory_descriptor().buffer_descriptor.transport_endpoint_;
+    auto metadata = transfer_engine_->getMetadata();
+    auto segment = metadata->getSegmentDescByName(endpoint);
+    // Only homogeneous transports with a direct device-memory path qualify.
+    // Mixed-protocol selection is address-dependent; do not guess its route.
+    return segment &&
+           ((allow_nvlink && segment->protocol == "nvlink") ||
+            (segment->protocol == "rdma" && registered)) &&
+           HasClassicTransport(segment->protocol);
+}
+
 std::optional<TransferEngine::ScatterTransferOperation> Client::SubmitScatter(
     const std::vector<TransferEngine::ScatterTransferRange>& transfers,
     TransferIntent intent) {
@@ -2307,9 +2331,21 @@ ErrorCode Client::ReadColdStagingChunk(const std::string& endpoint,
     return TransferRead(source, slices);
 }
 
+tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
+                                          std::vector<Slice>& slices,
+                                          const ReplicateConfig& config,
+                                          bool require_direct) {
+    return Put(key, slices, config, {}, require_direct);
+}
+
 tl::expected<void, ErrorCode> Client::Put(
     const ObjectKey& key, std::vector<Slice>& slices,
-    const ReplicateConfig& config, const WriteBufferStager& prepare_memory) {
+    const ReplicateConfig& config, const WriteBufferStager& prepare_memory,
+    bool require_direct) {
+    if (require_direct &&
+        (object_checksum_enabled_ || !HasClassicTransport("rdma"))) {
+        return tl::unexpected(ErrorCode::NOT_SUPPORTED);
+    }
     std::optional<uint64_t> object_checksum;
     if (object_checksum_enabled_) {
         auto checksum_result = ComputeObjectChecksumForSlices(
@@ -2385,6 +2421,18 @@ tl::expected<void, ErrorCode> Client::Put(
     }
 
     ReplicaTransferSummary transfer_summary;
+    if (require_direct &&
+        std::any_of(start_result->begin(), start_result->end(),
+                    [this](const auto& replica) {
+                        return !CanTransferDirectMemory(replica, true, false);
+                    })) {
+        auto revoked = master_client_.PutRevoke(key, ReplicaType::ALL);
+        if (!revoked) {
+            LOG(ERROR) << "Strict direct put revoke failed for key=" << key
+                       << ": " << toString(revoked.error());
+        }
+        return tl::unexpected(ErrorCode::NOT_SUPPORTED);
+    }
     for (const auto& replica : start_result.value()) {
         transfer_summary.RecordAllocatedReplica(replica);
         if (replica.is_shared_kv_replica()) {
@@ -2413,7 +2461,8 @@ tl::expected<void, ErrorCode> Client::Put(
 
     std::vector<std::string> unreachable_nof_endpoints;
     for (const auto& [replica_type, transfer_err] : WriteMemoryAndNofReplicas(
-             start_result.value(), slices, &unreachable_nof_endpoints)) {
+             start_result.value(), slices, &unreachable_nof_endpoints,
+             require_direct)) {
         if (transfer_err != ErrorCode::OK) {
             transfer_summary.RecordFailure(replica_type, transfer_err);
             continue;
@@ -6095,7 +6144,40 @@ std::vector<std::pair<ReplicaType, ErrorCode>>
 Client::WriteMemoryAndNofReplicas(
     const std::vector<Replica::Descriptor>& replicas,
     std::vector<Slice>& slices,
-    std::vector<std::string>* unreachable_nof_endpoints) {
+    std::vector<std::string>* unreachable_nof_endpoints, bool require_direct) {
+    if (require_direct) {
+        // The strict Put preflight accepts only direct MEMORY replicas.
+        // One scatter submit covers all replicas so their writes overlap and
+        // wait for physical completion collectively. Each replica keeps its
+        // own entry so one failed replica does not mask another.
+        std::vector<uint64_t> offsets;
+        offsets.reserve(slices.size());
+        uint64_t offset = 0;
+        for (const auto& slice : slices) {
+            offsets.push_back(offset);
+            offset += slice.size;
+        }
+        std::vector<std::vector<Replica::Descriptor>> replicas_per_entry;
+        std::vector<std::vector<Slice>> slices_per_entry;
+        std::vector<std::vector<uint64_t>> offsets_per_entry;
+        replicas_per_entry.reserve(replicas.size());
+        slices_per_entry.reserve(replicas.size());
+        offsets_per_entry.reserve(replicas.size());
+        for (const auto& replica : replicas) {
+            replicas_per_entry.push_back({replica});
+            slices_per_entry.push_back(slices);
+            offsets_per_entry.push_back(offsets);
+        }
+        auto transferred = BatchTransferWriteRanges(
+            replicas_per_entry, slices_per_entry, offsets_per_entry);
+        std::vector<std::pair<ReplicaType, ErrorCode>> results;
+        results.reserve(transferred.size());
+        for (const auto& result : transferred) {
+            results.emplace_back(ReplicaType::MEMORY,
+                                 result ? ErrorCode::OK : result.error());
+        }
+        return results;
+    }
     // Submit all before waiting, as BatchPut does, so the writes overlap.
     struct PendingWrite {
         ReplicaType type;
