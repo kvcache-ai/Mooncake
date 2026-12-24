@@ -51,14 +51,14 @@ ClientBufferAllocator::ClientBufferAllocator(size_t size,
     : owned_buffer_(nullptr, BufferDeleter{protocol}), buffer_size_(size) {
     if (size == 0) return;
 
-    constexpr size_t alignment = 64;
+    constexpr size_t ALIGNMENT = 64;
     if (use_hugepage) {
         auto& mapped_size = owned_buffer_.get_deleter().mapped_size;
         owned_buffer_.reset(
-            allocate_buffer_mmap_memory(size, alignment, mapped_size));
+            allocate_buffer_mmap_memory(size, ALIGNMENT, mapped_size));
     } else {
         owned_buffer_.reset(
-            allocate_buffer_allocator_memory(size, protocol, alignment));
+            allocate_buffer_allocator_memory(size, protocol, ALIGNMENT));
     }
     if (!owned_buffer_) {
         LOG(ERROR) << "Failed to allocate client buffer, size=" << size

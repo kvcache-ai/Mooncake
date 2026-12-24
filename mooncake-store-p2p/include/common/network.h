@@ -25,7 +25,7 @@ class AutoPortBinder {
     int rebind();
 
    private:
-    int tryBindPort();
+    int try_bind_port_();
 
     int socket_fd_;
     int port_;

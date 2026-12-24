@@ -8,8 +8,8 @@
 
 namespace mooncake {
 
-const std::string& toString(ErrorCode errorCode) noexcept {
-    static const std::unordered_map<ErrorCode, std::string> errorCodeMap = {
+const std::string& toString(ErrorCode error_code) noexcept {
+    static const std::unordered_map<ErrorCode, std::string> ERROR_CODE_MAP = {
         {ErrorCode::OK, "OK"},
         {ErrorCode::INTERNAL_ERROR, "INTERNAL_ERROR"},
         {ErrorCode::NOT_IMPLEMENTED, "NOT_IMPLEMENTED"},
@@ -76,17 +76,17 @@ const std::string& toString(ErrorCode errorCode) noexcept {
         {ErrorCode::ASYNC_ENQUEUE_FAILED, "ASYNC_ENQUEUE_FAILED"},
     };
 
-    auto it = errorCodeMap.find(errorCode);
-    static const std::string unknownError = "UNKNOWN_ERROR";
-    return (it != errorCodeMap.end()) ? it->second : unknownError;
+    auto it = ERROR_CODE_MAP.find(error_code);
+    static const std::string UNKNOWN_ERROR = "UNKNOWN_ERROR";
+    return (it != ERROR_CODE_MAP.end()) ? it->second : UNKNOWN_ERROR;
 }
 
-int32_t toInt(ErrorCode errorCode) noexcept {
-    return static_cast<int32_t>(errorCode);
+int32_t toInt(ErrorCode error_code) noexcept {
+    return static_cast<int32_t>(error_code);
 }
 
-ErrorCode fromInt(int32_t errorCode) noexcept {
-    return static_cast<ErrorCode>(errorCode);
+ErrorCode fromInt(int32_t error_code) noexcept {
+    return static_cast<ErrorCode>(error_code);
 }
 
 UUID generate_uuid() {

@@ -28,7 +28,7 @@ class InflightTracker {
     class Guard {
        public:
         explicit Guard(InflightTracker* tracker) {
-            if (tracker->Admit()) {
+            if (tracker->admit_()) {
                 tracker_ = tracker;
             }
         }
@@ -38,7 +38,7 @@ class InflightTracker {
         }
         Guard& operator=(Guard&& other) noexcept {
             if (this != &other) {
-                if (tracker_) tracker_->Retire();
+                if (tracker_) tracker_->retire_();
                 tracker_ = other.tracker_;
                 other.tracker_ = nullptr;
             }
@@ -50,7 +50,7 @@ class InflightTracker {
 
         ~Guard() {
             if (tracker_) {
-                tracker_->Retire();
+                tracker_->retire_();
             }
         }
         bool is_valid() const { return tracker_ != nullptr; }
@@ -81,25 +81,26 @@ class InflightTracker {
     int inflight() const { return inflight_.load(std::memory_order_acquire); }
 
    private:
-    bool Admit() {
+    bool admit_() {
         if (!running_.load(std::memory_order_acquire)) return false;
         inflight_.fetch_add(1, std::memory_order_acq_rel);
         // Close() may have raced after the first check; undo and reject.
         if (!running_.load(std::memory_order_acquire)) {
-            NotifyIfDrained(inflight_.fetch_sub(1, std::memory_order_acq_rel) ==
-                            1);
+            notify_if_drained_(
+                inflight_.fetch_sub(1, std::memory_order_acq_rel) == 1);
             return false;
         }
         if (on_entering_) on_entering_();
         return true;
     }
 
-    void Retire() {
+    void retire_() {
         if (on_leaving_) on_leaving_();
-        NotifyIfDrained(inflight_.fetch_sub(1, std::memory_order_acq_rel) == 1);
+        notify_if_drained_(inflight_.fetch_sub(1, std::memory_order_acq_rel) ==
+                           1);
     }
 
-    void NotifyIfDrained(bool became_zero) {
+    void notify_if_drained_(bool became_zero) {
         if (!became_zero) return;
         std::lock_guard<std::mutex> lock(mu_);
         cv_.notify_all();

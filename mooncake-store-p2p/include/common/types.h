@@ -161,14 +161,14 @@ enum class ErrorCode : int32_t {
                                    ///< (queue full/stopped).
 };
 
-int32_t toInt(ErrorCode errorCode) noexcept;
-ErrorCode fromInt(int32_t errorCode) noexcept;
+int32_t toInt(ErrorCode error_code) noexcept;
+ErrorCode fromInt(int32_t error_code) noexcept;
 
-const std::string& toString(ErrorCode errorCode) noexcept;
+const std::string& toString(ErrorCode error_code) noexcept;
 
 inline std::ostream& operator<<(std::ostream& os,
-                                const ErrorCode& errorCode) noexcept {
-    return os << toString(errorCode);
+                                const ErrorCode& error_code) noexcept {
+    return os << toString(error_code);
 }
 
 /**

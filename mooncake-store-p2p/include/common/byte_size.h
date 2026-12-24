@@ -13,23 +13,23 @@
 namespace mooncake {
 
 [[nodiscard]] inline std::string byte_size_to_string(uint64_t bytes) {
-    constexpr double kKiB = 1024.0;
-    constexpr double kMiB = kKiB * 1024.0;
-    constexpr double kGiB = kMiB * 1024.0;
-    constexpr double kTiB = kGiB * 1024.0;
+    constexpr double KIB = 1024.0;
+    constexpr double MIB = KIB * 1024.0;
+    constexpr double GIB = MIB * 1024.0;
+    constexpr double TIB = GIB * 1024.0;
 
     std::ostringstream oss;
     oss << std::fixed << std::setprecision(2);
     if (static_cast<int64_t>(bytes) == std::numeric_limits<int64_t>::max()) {
         oss << "infinite";
-    } else if (bytes >= static_cast<uint64_t>(kTiB)) {
-        oss << bytes / kTiB << " TB";
-    } else if (bytes >= static_cast<uint64_t>(kGiB)) {
-        oss << bytes / kGiB << " GB";
-    } else if (bytes >= static_cast<uint64_t>(kMiB)) {
-        oss << bytes / kMiB << " MB";
-    } else if (bytes >= static_cast<uint64_t>(kKiB)) {
-        oss << bytes / kKiB << " KB";
+    } else if (bytes >= static_cast<uint64_t>(TIB)) {
+        oss << bytes / TIB << " TB";
+    } else if (bytes >= static_cast<uint64_t>(GIB)) {
+        oss << bytes / GIB << " GB";
+    } else if (bytes >= static_cast<uint64_t>(MIB)) {
+        oss << bytes / MIB << " MB";
+    } else if (bytes >= static_cast<uint64_t>(KIB)) {
+        oss << bytes / KIB << " KB";
     } else {
         oss.unsetf(std::ios::fixed);
         oss << bytes << " B";
@@ -72,21 +72,21 @@ namespace mooncake {
     std::transform(unit.begin(), unit.end(), unit.begin(),
                    [](unsigned char c) -> char { return std::toupper(c); });
 
-    constexpr double kKiB = 1024.0;
-    constexpr double kMiB = kKiB * 1024.0;
-    constexpr double kGiB = kMiB * 1024.0;
-    constexpr double kTiB = kGiB * 1024.0;
+    constexpr double KIB = 1024.0;
+    constexpr double MIB = KIB * 1024.0;
+    constexpr double GIB = MIB * 1024.0;
+    constexpr double TIB = GIB * 1024.0;
     if (unit == "KB" || unit == "K") {
-        return static_cast<uint64_t>(value * kKiB);
+        return static_cast<uint64_t>(value * KIB);
     }
     if (unit == "MB" || unit == "M") {
-        return static_cast<uint64_t>(value * kMiB);
+        return static_cast<uint64_t>(value * MIB);
     }
     if (unit == "GB" || unit == "G") {
-        return static_cast<uint64_t>(value * kGiB);
+        return static_cast<uint64_t>(value * GIB);
     }
     if (unit == "TB" || unit == "T") {
-        return static_cast<uint64_t>(value * kTiB);
+        return static_cast<uint64_t>(value * TIB);
     }
     if (unit == "B" || unit.empty()) {
         return static_cast<uint64_t>(value);

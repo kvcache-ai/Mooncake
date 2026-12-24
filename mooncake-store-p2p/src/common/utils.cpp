@@ -9,7 +9,7 @@
 namespace mooncake {
 
 namespace {
-const std::string kMetricClusterID = [] {
+const std::string METRIC_CLUSTER_ID = [] {
     const char* value = std::getenv("MC_STORE_CLUSTER_ID");
     return value ? std::string(value) : std::string();
 }();
@@ -18,8 +18,8 @@ const std::string kMetricClusterID = [] {
 std::map<std::string, std::string> merge_labels(
     const std::map<std::string, std::string>& labels) {
     std::map<std::string, std::string> merged_labels;
-    if (!kMetricClusterID.empty()) {
-        merged_labels["cluster_id"] = kMetricClusterID;
+    if (!METRIC_CLUSTER_ID.empty()) {
+        merged_labels["cluster_id"] = METRIC_CLUSTER_ID;
     }
     merged_labels.insert(labels.begin(), labels.end());
     return merged_labels;

@@ -124,7 +124,7 @@ class basic_hybrid_counter
         }
 
         std::string value_str;
-        serialize_map(map, value_str);
+        serialize_map_(map, value_str);
         if (!value_str.empty()) {
             Base::serialize_head(str);
             str.append(value_str);
@@ -176,7 +176,7 @@ class basic_hybrid_counter
     }
 
     template <typename T>
-    void serialize_map(T& value_map, std::string& str) {
+    void serialize_map_(T& value_map, std::string& str) {
         for (auto& e : value_map) {
             auto& labels_value = e->label;
             auto val = e->value.load(std::memory_order::relaxed);
@@ -185,7 +185,8 @@ class basic_hybrid_counter
                 str.append(" ");
             } else {
                 str.append("{");
-                build_string_with_static(str, Base::labels_name_, labels_value);
+                build_string_with_static_(str, Base::labels_name_,
+                                          labels_value);
                 str.append("} ");
             }
 
@@ -196,15 +197,15 @@ class basic_hybrid_counter
     }
 
     template <class T, std::size_t Size>
-    bool equal(const std::vector<T>& v, const std::array<T, Size>& a) {
+    bool equal_(const std::vector<T>& v, const std::array<T, Size>& a) {
         if (v.size() != N) return false;
 
         return std::equal(v.begin(), v.end(), a.begin());
     }
 
-    void build_string_with_static(std::string& str,
-                                  const std::vector<std::string>& v1,
-                                  const auto& v2) {
+    void build_string_with_static_(std::string& str,
+                                   const std::vector<std::string>& v1,
+                                   const auto& v2) {
         str.append(static_labels_str_);
         for (size_t i = 0; i < v1.size(); i++) {
             str.append(v1[i]).append("=\"").append(v2[i]).append("\"").append(
@@ -442,7 +443,7 @@ class basic_hybrid_histogram : public dynamic_metric {
 
    private:
     template <class ForwardIterator>
-    bool is_strict_sorted(ForwardIterator first, ForwardIterator last) {
+    bool is_strict_sorted_(ForwardIterator first, ForwardIterator last) {
         return std::adjacent_find(
                    first, last,
                    std::greater_equal<typename std::iterator_traits<

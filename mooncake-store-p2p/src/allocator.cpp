@@ -201,8 +201,8 @@ SimpleAllocator::~SimpleAllocator() = default;
 
 void* SimpleAllocator::allocate(size_t size) {
     // Keep the original per-allocation limit, even for larger pools.
-    constexpr size_t kMaxAllocationSize = 16 * 1024 * 1024;
-    if (size > kMaxAllocationSize) {
+    constexpr size_t MAX_ALLOCATION_SIZE = 16 * 1024 * 1024;
+    if (size > MAX_ALLOCATION_SIZE) {
         LOG(ERROR) << "allocation_too_large size=" << size;
         return nullptr;
     }

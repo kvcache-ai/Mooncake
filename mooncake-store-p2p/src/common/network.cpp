@@ -38,10 +38,10 @@ bool isPortAvailable(int port) {
 // AutoPortBinder implementation
 AutoPortBinder::AutoPortBinder(int min_port, int max_port)
     : socket_fd_(-1), port_(-1), min_port_(min_port), max_port_(max_port) {
-    tryBindPort();
+    try_bind_port_();
 }
 
-int AutoPortBinder::tryBindPort() {
+int AutoPortBinder::try_bind_port_() {
     static std::random_device rand_gen;
     std::mt19937 gen(rand_gen());
     std::uniform_int_distribution<> rand_dist(min_port_, max_port_);
@@ -74,7 +74,7 @@ int AutoPortBinder::rebind() {
         socket_fd_ = -1;
     }
     port_ = -1;
-    return tryBindPort();
+    return try_bind_port_();
 }
 
 AutoPortBinder::~AutoPortBinder() {
