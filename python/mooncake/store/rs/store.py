@@ -1116,11 +1116,17 @@ def _tensor_from_read_result(result, *, owner):
     if dtype_str is None:
         raise ValueError(f"unsupported dtype code: {result.dtype}")
     torch_dtype = getattr(torch, dtype_str)
-    if result.data_bytes == 0:
-        return torch.empty(result.shape, dtype=torch_dtype)
     numel = 1
     for d in result.shape:
         numel *= d
+    expected_bytes = numel * torch_dtype.itemsize
+    if result.data_bytes != expected_bytes:
+        raise ValueError(
+            f"tensor byte count {result.data_bytes} does not match shape "
+            f"{result.shape} and dtype {torch_dtype} (expected {expected_bytes})"
+        )
+    if result.data_bytes == 0:
+        return torch.empty(result.shape, dtype=torch_dtype, device="cpu")
     # from_address borrows memory. Keep the owner on the buffer that PyTorch
     # retains for the lifetime of the shared storage, including derived views.
     buffer = (_ctypes.c_char * result.data_bytes).from_address(result.data_ptr)

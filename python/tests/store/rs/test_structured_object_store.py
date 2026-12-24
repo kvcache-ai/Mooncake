@@ -398,6 +398,32 @@ def test_tensor_from_read_result_empty_without_redis(
     assert tuple(result.shape) == (0, 4)
     assert result.dtype == torch.float32
     assert result.numel() == 0
+    assert result.device.type == "cpu"
+
+    with torch.device("meta"):
+        meta_result = convert(
+            types.SimpleNamespace(
+                dtype=0,
+                shape=(0, 4),
+                data_ptr=backing.data_ptr(),
+                data_bytes=0,
+            ),
+            owner=backing,
+        )
+    assert tuple(meta_result.shape) == (0, 4)
+    assert meta_result.dtype == torch.float32
+    assert meta_result.device.type == "cpu"
+
+    with pytest.raises(ValueError, match="byte count"):
+        convert(
+            types.SimpleNamespace(
+                dtype=0,
+                shape=(1, 4),
+                data_ptr=backing.data_ptr(),
+                data_bytes=0,
+            ),
+            owner=backing,
+        )
 
 
 def test_get_tensor_keeps_destination_alive_for_derived_views(rs_store) -> None:
