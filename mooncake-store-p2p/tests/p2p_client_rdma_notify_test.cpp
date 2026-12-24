@@ -24,7 +24,7 @@ namespace {
 
 // MC_TEST_DEVICE_NAME, or the first RDMA device the engine would accept: an
 // active port with GID table entries.
-std::string pickRdmaDevice() {
+std::string PickRdmaDevice() {
     const char* override_name = std::getenv("MC_TEST_DEVICE_NAME");
     if (override_name && *override_name) return override_name;
     int count = 0;
@@ -82,7 +82,7 @@ class ScopedEnvVar {
 class ClientRdmaNotifyTest : public ::testing::Test {
    protected:
     void SetUp() override {
-        device_ = pickRdmaDevice();
+        device_ = PickRdmaDevice();
         if (device_.empty()) GTEST_SKIP() << "no usable RDMA device";
     }
 
@@ -90,7 +90,7 @@ class ClientRdmaNotifyTest : public ::testing::Test {
 
     // Installs ordinary rdma on the test device. The engine follows
     // MC_RDMA_NOTIFY_ENABLED, so it has the notification channel.
-    void startRdmaEngine(TransferEngine& engine) {
+    void start_rdma_engine_(TransferEngine& engine) {
         ASSERT_EQ(engine.getLocalTopology()->discover({device_},
                                                       /*exclude_efa=*/true),
                   0);
@@ -101,20 +101,20 @@ class ClientRdmaNotifyTest : public ::testing::Test {
     // Creates a Store client and sends it a notification from an engine that
     // has the channel. The send succeeds only if the client's engine has the
     // channel too.
-    void expectClientHasNoNotifyChannel(
+    void expect_client_has_no_notify_channel_(
         const std::string& protocol,
         const std::optional<std::string>& device_names) {
         loadGlobalConfig(globalConfig());
         TransferEngine sender(/*auto_discover=*/false);
         if (sender.isUsingTent()) GTEST_SKIP() << "requires classic RDMA";
-        ASSERT_NO_FATAL_FAILURE(startRdmaEngine(sender));
+        ASSERT_NO_FATAL_FAILURE(start_rdma_engine_(sender));
 
         P2PClientConfig config;
         config.local_hostname = "127.0.0.1:0";
         config.protocol = protocol;
         config.rdma_devices = device_names;
         P2PClientService client("P2PHANDSHAKE", 0, false, {}, false);
-        ASSERT_EQ(client.InitTransferEngine(config), ErrorCode::OK);
+        ASSERT_EQ(client.init_transfer_engine_(config), ErrorCode::OK);
         ASSERT_NE(client.transfer_engine_, nullptr);
         ASSERT_FALSE(client.transfer_engine_->isUsingTent());
         ASSERT_NE(client.transfer_engine_->getTransport("rdma"), nullptr);
@@ -134,7 +134,7 @@ class ClientRdmaNotifyTest : public ::testing::Test {
 TEST_F(ClientRdmaNotifyTest, DeviceNamesWithTwosidedFlag) {
     ScopedEnvVar twosided("MC_USE_RDMA_TWOSIDED", "1");
     ScopedEnvVar auto_discovery("MC_MS_AUTO_DISC", nullptr);
-    expectClientHasNoNotifyChannel("rdma", device_);
+    expect_client_has_no_notify_channel_("rdma", device_);
 }
 
 // Auto-discovery installs ordinary rdma on a host with an RDMA device,
@@ -143,7 +143,7 @@ TEST_F(ClientRdmaNotifyTest, AutoDiscoveryWithAnotherProtocol) {
     ScopedEnvVar twosided("MC_USE_RDMA_TWOSIDED", "0");
     ScopedEnvVar auto_discovery("MC_MS_AUTO_DISC", "1");
     ScopedEnvVar filters("MC_MS_FILTERS", device_.c_str());
-    expectClientHasNoNotifyChannel("tcp", std::nullopt);
+    expect_client_has_no_notify_channel_("tcp", std::nullopt);
 }
 
 // The Store does not configure an engine the caller passes in, so that
@@ -153,9 +153,9 @@ TEST_F(ClientRdmaNotifyTest, PassedEngineKeepsNotifyChannel) {
     loadGlobalConfig(globalConfig());
     TransferEngine sender(/*auto_discover=*/false);
     if (sender.isUsingTent()) GTEST_SKIP() << "requires classic RDMA";
-    ASSERT_NO_FATAL_FAILURE(startRdmaEngine(sender));
+    ASSERT_NO_FATAL_FAILURE(start_rdma_engine_(sender));
     auto engine = std::make_shared<TransferEngine>(/*auto_discover=*/false);
-    ASSERT_NO_FATAL_FAILURE(startRdmaEngine(*engine));
+    ASSERT_NO_FATAL_FAILURE(start_rdma_engine_(*engine));
 
     const std::string endpoint = engine->getLocalIpAndPort();
     P2PClientConfig config;
@@ -163,7 +163,7 @@ TEST_F(ClientRdmaNotifyTest, PassedEngineKeepsNotifyChannel) {
     config.protocol = "rdma";
     config.transfer_engine = engine;
     P2PClientService client("P2PHANDSHAKE", 0, false, {}, false);
-    ASSERT_EQ(client.InitTransferEngine(config), ErrorCode::OK);
+    ASSERT_EQ(client.init_transfer_engine_(config), ErrorCode::OK);
     ASSERT_EQ(client.transfer_engine_, engine);
     ASSERT_EQ(sender.sendNotifyByName(endpoint, {"probe", "message"}), 0);
 

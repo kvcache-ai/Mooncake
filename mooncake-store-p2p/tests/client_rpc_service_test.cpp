@@ -49,7 +49,7 @@ class ClientRpcServiceTest : public ::testing::Test {
     }
 
     // Helper: Get tier ID from backend
-    std::optional<UUID> GetTierId() {
+    std::optional<UUID> get_tier_id_() {
         if (saved_tier_id_.has_value()) {
             return saved_tier_id_;
         }
@@ -57,15 +57,15 @@ class ClientRpcServiceTest : public ::testing::Test {
     }
 
     // Helper: Create test data buffer
-    std::unique_ptr<char[]> StringToBuffer(const std::string& str) {
+    std::unique_ptr<char[]> string_to_buffer_(const std::string& str) {
         auto buffer = std::make_unique<char[]>(str.size());
         std::memcpy(buffer.get(), str.data(), str.size());
         return buffer;
     }
 
     // Helper: Create a valid RemoteBufferDesc
-    RemoteBufferDesc CreateBufferDesc(const std::string& segment_endpoint,
-                                      uintptr_t addr, uint64_t size) {
+    RemoteBufferDesc create_buffer_desc_(const std::string& segment_endpoint,
+                                         uintptr_t addr, uint64_t size) {
         RemoteBufferDesc desc;
         desc.segment_endpoint = segment_endpoint;
         desc.addr = addr;
@@ -154,7 +154,7 @@ TEST_F(ClientRpcServiceTest, ReadRemoteDataSuccess) {
     // First, put some data
     const std::string key = "test_read_key";
     const std::string test_data = "Hello, World!";
-    auto buffer = StringToBuffer(test_data);
+    auto buffer = string_to_buffer_(test_data);
     std::vector<Slice> put_slices{{buffer.get(), test_data.size()}};
     auto put_result = data_manager_->Put(key, put_slices);
     ASSERT_TRUE(put_result.has_value()) << "Put failed";
@@ -164,7 +164,7 @@ TEST_F(ClientRpcServiceTest, ReadRemoteDataSuccess) {
     RemoteReadRequest request;
     request.key = key;
     request.dest_buffers.push_back(
-        CreateBufferDesc("test_segment", 0x1000, test_data.size()));
+        create_buffer_desc_("test_segment", 0x1000, test_data.size()));
 
     // ReadRemoteData will fail because TransferEngine is not fully initialized
     // (no metadata connection). This is expected in unit test environment.
@@ -179,7 +179,7 @@ TEST_F(ClientRpcServiceTest, ReadRemoteDataEmptyKey) {
     RemoteReadRequest request;
     request.key = "";  // Empty key
     request.dest_buffers.push_back(
-        CreateBufferDesc("test_segment", 0x1000, 100));
+        create_buffer_desc_("test_segment", 0x1000, 100));
 
     auto result =
         async_simple::coro::syncAwait(rpc_service_->ReadRemoteData(request));
@@ -204,7 +204,7 @@ TEST_F(ClientRpcServiceTest, ReadRemoteDataInvalidBufferZeroSize) {
     RemoteReadRequest request;
     request.key = "test_key";
     request.dest_buffers.push_back(
-        CreateBufferDesc("test_segment", 0x1000, 0));  // Zero size
+        create_buffer_desc_("test_segment", 0x1000, 0));  // Zero size
 
     auto result =
         async_simple::coro::syncAwait(rpc_service_->ReadRemoteData(request));
@@ -217,7 +217,7 @@ TEST_F(ClientRpcServiceTest, ReadRemoteDataInvalidBufferNullAddr) {
     RemoteReadRequest request;
     request.key = "test_key";
     request.dest_buffers.push_back(
-        CreateBufferDesc("test_segment", 0, 100));  // Null address
+        create_buffer_desc_("test_segment", 0, 100));  // Null address
 
     auto result =
         async_simple::coro::syncAwait(rpc_service_->ReadRemoteData(request));
@@ -230,7 +230,7 @@ TEST_F(ClientRpcServiceTest, ReadRemoteDataKeyNotFound) {
     RemoteReadRequest request;
     request.key = "non_existent_key";
     request.dest_buffers.push_back(
-        CreateBufferDesc("test_segment", 0x1000, 100));
+        create_buffer_desc_("test_segment", 0x1000, 100));
 
     auto result =
         async_simple::coro::syncAwait(rpc_service_->ReadRemoteData(request));
@@ -265,7 +265,7 @@ TEST_F(ClientRpcServiceTest, PinKeyObjectNotFound) {
 TEST_F(ClientRpcServiceTest, PinKeyAfterPutThenUnPin) {
     const std::string key = "rpc_svc_pin_after_put";
     const std::string blob = "payload";
-    auto buf = StringToBuffer(blob);
+    auto buf = string_to_buffer_(blob);
     std::vector<Slice> slices{{buf.get(), blob.size()}};
     auto put = data_manager_->Put(key, slices);
     ASSERT_TRUE(put.has_value()) << "Put failed";
@@ -295,7 +295,7 @@ TEST_F(ClientRpcServiceTest, PinKeyAfterPutThenUnPin) {
 TEST_F(ClientRpcServiceTest, PinKeyTwiceSameTokenThenUnpinTwice) {
     const std::string key = "rpc_svc_pin_twice_ref";
     const std::string blob = "ref";
-    auto buf = StringToBuffer(blob);
+    auto buf = string_to_buffer_(blob);
     std::vector<Slice> slices{{buf.get(), blob.size()}};
     auto put = data_manager_->Put(key, slices);
     ASSERT_TRUE(put.has_value());
@@ -331,7 +331,7 @@ TEST_F(ClientRpcServiceTest, PinKeyTwiceSameTokenThenUnpinTwice) {
 TEST_F(ClientRpcServiceTest, PinKeyAfterUnpinNewToken) {
     const std::string key = "rpc_svc_pin_new_token_after_unpin";
     const std::string blob = "tok";
-    auto buf = StringToBuffer(blob);
+    auto buf = string_to_buffer_(blob);
     std::vector<Slice> slices{{buf.get(), blob.size()}};
     auto put = data_manager_->Put(key, slices);
     ASSERT_TRUE(put.has_value());
@@ -390,7 +390,7 @@ TEST_F(ClientRpcServiceTest, UnPinKeyZeroToken) {
 TEST_F(ClientRpcServiceTest, UnPinKeyWrongTokenAfterPin) {
     const std::string key = "rpc_svc_unpin_wrong_token";
     const std::string blob = "x";
-    auto buf = StringToBuffer(blob);
+    auto buf = string_to_buffer_(blob);
     std::vector<Slice> slices{{buf.get(), blob.size()}};
     auto put = data_manager_->Put(key, slices);
     ASSERT_TRUE(put.has_value());
@@ -427,7 +427,7 @@ TEST_F(ClientRpcServiceTest, WriteRemoteDataSuccess) {
     RemoteWriteRequest request;
     request.key = "test_write_key";
     request.src_buffers.push_back(
-        CreateBufferDesc("test_segment", 0x1000, 100));
+        create_buffer_desc_("test_segment", 0x1000, 100));
     request.target_tier_id = std::nullopt;
 
     // WriteRemoteData will fail because TransferEngine is not fully initialized
@@ -443,7 +443,7 @@ TEST_F(ClientRpcServiceTest, WriteRemoteDataEmptyKey) {
     RemoteWriteRequest request;
     request.key = "";  // Empty key
     request.src_buffers.push_back(
-        CreateBufferDesc("test_segment", 0x1000, 100));
+        create_buffer_desc_("test_segment", 0x1000, 100));
 
     auto result =
         async_simple::coro::syncAwait(rpc_service_->WriteRemoteData(request));
@@ -468,7 +468,7 @@ TEST_F(ClientRpcServiceTest, WriteRemoteDataInvalidBufferZeroSize) {
     RemoteWriteRequest request;
     request.key = "test_key";
     request.src_buffers.push_back(
-        CreateBufferDesc("test_segment", 0x1000, 0));  // Zero size
+        create_buffer_desc_("test_segment", 0x1000, 0));  // Zero size
 
     auto result =
         async_simple::coro::syncAwait(rpc_service_->WriteRemoteData(request));
@@ -481,7 +481,7 @@ TEST_F(ClientRpcServiceTest, WriteRemoteDataInvalidBufferNullAddr) {
     RemoteWriteRequest request;
     request.key = "test_key";
     request.src_buffers.push_back(
-        CreateBufferDesc("test_segment", 0, 100));  // Null address
+        create_buffer_desc_("test_segment", 0, 100));  // Null address
 
     auto result =
         async_simple::coro::syncAwait(rpc_service_->WriteRemoteData(request));
@@ -491,14 +491,14 @@ TEST_F(ClientRpcServiceTest, WriteRemoteDataInvalidBufferNullAddr) {
 
 // Test WriteRemoteData - with tier_id
 TEST_F(ClientRpcServiceTest, WriteRemoteDataWithTierId) {
-    auto tier_id = GetTierId();
+    auto tier_id = get_tier_id_();
 
     ASSERT_TRUE(tier_id.has_value()) << "No tier available";
 
     RemoteWriteRequest request;
     request.key = "test_write_key_with_tier";
     request.src_buffers.push_back(
-        CreateBufferDesc("test_segment", 0x1000, 100));
+        create_buffer_desc_("test_segment", 0x1000, 100));
     request.target_tier_id = tier_id;
 
     // Will fail because TransferEngine is not fully initialized
@@ -545,7 +545,7 @@ TEST_F(ClientRpcServiceTest, WriteRevokeIdempotentNoPendingRecord) {
 }
 
 TEST_F(ClientRpcServiceTest, WriteRevokeAfterPreWrite) {
-    auto tier_id = GetTierId();
+    auto tier_id = get_tier_id_();
     ASSERT_TRUE(tier_id.has_value()) << "No tier available";
 
     const std::string key = "rpc_svc_revoke_after_prewrite";
@@ -571,7 +571,7 @@ TEST_F(ClientRpcServiceTest, WriteRevokeAfterPreWrite) {
 }
 
 TEST_F(ClientRpcServiceTest, WriteRevokeTokenMismatch) {
-    auto tier_id = GetTierId();
+    auto tier_id = get_tier_id_();
     ASSERT_TRUE(tier_id.has_value()) << "No tier available";
 
     const std::string key = "rpc_svc_revoke_token_mismatch";
@@ -608,21 +608,21 @@ TEST_F(ClientRpcServiceTest, DrainKeepsCompletionRpcsUntilAllTokensReturn) {
     const std::string commit_key = "drain_commit";
     const std::string revoke_key = "drain_revoke";
     const std::string pin_key = "drain_pin";
-    auto commit = rpc_service_->PreWrite({commit_key, 64, GetTierId()});
-    auto revoke = rpc_service_->PreWrite({revoke_key, 64, GetTierId()});
+    auto commit = rpc_service_->PreWrite({commit_key, 64, get_tier_id_()});
+    auto revoke = rpc_service_->PreWrite({revoke_key, 64, get_tier_id_()});
     ASSERT_TRUE(commit.has_value());
     ASSERT_TRUE(revoke.has_value());
     // No TE operation is submitted by this test: initialize the exported
     // memory directly before completing the write protocol.
     std::memset(reinterpret_cast<void*>(commit->remote_buffer.addr), 1, 64);
     const std::string data = "pinned data";
-    auto buffer = StringToBuffer(data);
+    auto buffer = string_to_buffer_(data);
     std::vector<Slice> slices{{buffer.get(), data.size()}};
     auto put = data_manager_->Put(pin_key, slices);
     ASSERT_TRUE(put.has_value());
     ASSERT_TRUE(put.value()->Wait().has_value());
-    auto pin = rpc_service_->PinKey({pin_key, GetTierId()});
-    auto second_pin = rpc_service_->PinKey({pin_key, GetTierId()});
+    auto pin = rpc_service_->PinKey({pin_key, get_tier_id_()});
+    auto second_pin = rpc_service_->PinKey({pin_key, get_tier_id_()});
     ASSERT_TRUE(pin.has_value());
     ASSERT_TRUE(second_pin.has_value());
 
@@ -639,8 +639,8 @@ TEST_F(ClientRpcServiceTest, DrainKeepsCompletionRpcsUntilAllTokensReturn) {
         ASSERT_FALSE(result.has_value());
         EXPECT_EQ(result.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     };
-    unavailable(rpc_service_->PreWrite({"new_write", 64, GetTierId()}));
-    unavailable(rpc_service_->PinKey({pin_key, GetTierId()}));
+    unavailable(rpc_service_->PreWrite({"new_write", 64, get_tier_id_()}));
+    unavailable(rpc_service_->PinKey({pin_key, get_tier_id_()}));
     unavailable(async_simple::coro::syncAwait(
         rpc_service_->ReadRemoteData(RemoteReadRequest{})));
     unavailable(async_simple::coro::syncAwait(
@@ -680,7 +680,7 @@ TEST_F(ClientRpcServiceTest, DrainKeepsCompletionRpcsUntilAllTokensReturn) {
 }
 
 TEST_F(ClientRpcServiceTest, StopRejectsNewPeerRpcs) {
-    auto tier_id = GetTierId();
+    auto tier_id = get_tier_id_();
     ASSERT_TRUE(tier_id.has_value()) << "No tier available";
 
     // Before stopping: a PreWrite is admitted and reaches the backend.
@@ -709,7 +709,7 @@ TEST_F(ClientRpcServiceTest, StopRejectsNewPeerRpcs) {
 
     RemoteReadRequest read;
     read.key = "k";
-    read.dest_buffers.push_back(CreateBufferDesc("seg", 0x1000, 100));
+    read.dest_buffers.push_back(create_buffer_desc_("seg", 0x1000, 100));
     auto read_res =
         async_simple::coro::syncAwait(rpc_service_->ReadRemoteData(read));
     ASSERT_FALSE(read_res.has_value());
@@ -717,7 +717,7 @@ TEST_F(ClientRpcServiceTest, StopRejectsNewPeerRpcs) {
 
     RemoteWriteRequest write;
     write.key = "k";
-    write.src_buffers.push_back(CreateBufferDesc("seg", 0x1000, 100));
+    write.src_buffers.push_back(create_buffer_desc_("seg", 0x1000, 100));
     auto write_res =
         async_simple::coro::syncAwait(rpc_service_->WriteRemoteData(write));
     ASSERT_FALSE(write_res.has_value());

@@ -41,7 +41,7 @@ tl::expected<void, ErrorCode> ValidateAllocatorCapacity(uint32_t init_capacity,
 
 namespace {
 
-constexpr const char* kWildcardLocation = "*";
+constexpr const char* WILDCARD_LOCATION = "*";
 
 bool IsPowerOfTwo(size_t value) {
     return value != 0 && (value & (value - 1)) == 0;
@@ -81,7 +81,7 @@ class DramBlockDataHandle final : public BlockDataHandle {
 
     tl::expected<void, ErrorCode> Read(
         size_t offset, std::span<std::byte> dst) const override {
-        auto checked = CheckRange(offset, dst.size());
+        auto checked = check_range_(offset, dst.size());
         if (!checked) return checked;
         if (!dst.empty()) {
             std::memcpy(dst.data(), base_ + offset, dst.size());
@@ -91,7 +91,7 @@ class DramBlockDataHandle final : public BlockDataHandle {
 
     tl::expected<void, ErrorCode> Write(
         size_t offset, std::span<const std::byte> src) override {
-        auto checked = CheckRange(offset, src.size());
+        auto checked = check_range_(offset, src.size());
         if (!checked) return checked;
         if (!src.empty()) {
             std::memcpy(base_ + offset, src.data(), src.size());
@@ -115,8 +115,8 @@ class DramBlockDataHandle final : public BlockDataHandle {
     }
 
    private:
-    tl::expected<void, ErrorCode> CheckRange(size_t offset,
-                                             size_t length) const {
+    tl::expected<void, ErrorCode> check_range_(size_t offset,
+                                               size_t length) const {
         // Overflow first: offset + length can wrap before the bound check.
         if (offset > size_ || length > size_ - offset) {
             LOG(ERROR) << "DRAM block access out of range, offset=" << offset
@@ -179,7 +179,7 @@ class DramBlockPoolState final : public BlockPoolState {
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
         for (const auto& arena_config : config.arenas) {
-            auto arena = CreateArena(arena_config);
+            auto arena = create_arena_(arena_config);
             if (!arena) return tl::make_unexpected(arena.error());
             arenas_.push_back(std::move(arena.value()));
         }
@@ -221,7 +221,8 @@ class DramBlockPoolState final : public BlockPoolState {
             next_arena_.fetch_add(1, std::memory_order_relaxed) % arena_count;
         for (size_t i = 0; i < arena_count; ++i) {
             const size_t index = (start + i) % arena_count;
-            auto allocated = AllocateFrom(index, size, padded, alignment, self);
+            auto allocated =
+                allocate_from_(index, size, padded, alignment, self);
             if (allocated) return allocated;
             if (allocated.error() != ErrorCode::NO_AVAILABLE_HANDLE) {
                 return allocated;
@@ -301,7 +302,7 @@ class DramBlockPoolState final : public BlockPoolState {
     UUID PoolId() const { return pool_id_; }
 
    private:
-    tl::expected<BlockAllocation, ErrorCode> AllocateFrom(
+    tl::expected<BlockAllocation, ErrorCode> allocate_from_(
         size_t index, size_t usable_size, size_t padded, size_t alignment,
         const std::shared_ptr<BlockPoolState>& self) {
         auto& arena = *arenas_[index];
@@ -336,7 +337,7 @@ class DramBlockPoolState final : public BlockPoolState {
         return BlockAllocation::MakeForPool(id, usable_size, borrowed, self);
     }
 
-    tl::expected<std::unique_ptr<DramArena>, ErrorCode> CreateArena(
+    tl::expected<std::unique_ptr<DramArena>, ErrorCode> create_arena_(
         const DramArenaConfig& config) {
         auto valid = ValidateAllocatorCapacity(config.allocator_init_capacity,
                                                config.allocator_max_capacity);
@@ -356,7 +357,7 @@ class DramBlockPoolState final : public BlockPoolState {
         arena->capacity = config.capacity_bytes;
         arena->alignment = config.alignment;
 
-        std::string location(kWildcardLocation);
+        std::string location(WILDCARD_LOCATION);
         if (config.numa_node.has_value()) {
             if (numa_available() < 0) {
                 LOG(ERROR) << "NUMA requested but not available";
@@ -457,7 +458,7 @@ class SSDBlockDataHandle final : public BlockDataHandle {
 
     tl::expected<void, ErrorCode> Read(
         size_t offset, std::span<std::byte> dst) const override {
-        auto checked = CheckRange(offset, dst.size());
+        auto checked = check_range_(offset, dst.size());
         if (!checked) return checked;
 
         size_t done = 0;
@@ -487,7 +488,7 @@ class SSDBlockDataHandle final : public BlockDataHandle {
 
     tl::expected<void, ErrorCode> Write(
         size_t offset, std::span<const std::byte> src) override {
-        auto checked = CheckRange(offset, src.size());
+        auto checked = check_range_(offset, src.size());
         if (!checked) return checked;
 
         size_t done = 0;
@@ -524,8 +525,8 @@ class SSDBlockDataHandle final : public BlockDataHandle {
     }
 
    private:
-    tl::expected<void, ErrorCode> CheckRange(size_t offset,
-                                             size_t length) const {
+    tl::expected<void, ErrorCode> check_range_(size_t offset,
+                                               size_t length) const {
         if (offset > size_ || length > size_ - offset) {
             LOG(ERROR) << "SSD block access out of range, offset=" << offset
                        << ", length=" << length << ", size=" << size_;
@@ -581,7 +582,7 @@ class SSDBlockPoolState final : public BlockPoolState {
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
         for (const auto& device_config : config.devices) {
-            auto device = CreateDevice(device_config);
+            auto device = create_device_(device_config);
             if (!device) return tl::make_unexpected(device.error());
             devices_.push_back(std::move(device.value()));
         }
@@ -613,7 +614,8 @@ class SSDBlockPoolState final : public BlockPoolState {
             next_device_.fetch_add(1, std::memory_order_relaxed) % device_count;
         for (size_t i = 0; i < device_count; ++i) {
             const size_t index = (start + i) % device_count;
-            auto allocated = AllocateFrom(index, size, padded, alignment, self);
+            auto allocated =
+                allocate_from_(index, size, padded, alignment, self);
             if (allocated) return allocated;
             if (allocated.error() != ErrorCode::NO_AVAILABLE_HANDLE) {
                 return allocated;
@@ -689,7 +691,7 @@ class SSDBlockPoolState final : public BlockPoolState {
     UUID PoolId() const { return pool_id_; }
 
    private:
-    tl::expected<BlockAllocation, ErrorCode> AllocateFrom(
+    tl::expected<BlockAllocation, ErrorCode> allocate_from_(
         size_t index, size_t usable_size, size_t padded, size_t alignment,
         const std::shared_ptr<BlockPoolState>& self) {
         auto& device = *devices_[index];
@@ -719,7 +721,7 @@ class SSDBlockPoolState final : public BlockPoolState {
         return BlockAllocation::MakeForPool(id, usable_size, borrowed, self);
     }
 
-    tl::expected<std::unique_ptr<SSDDevice>, ErrorCode> CreateDevice(
+    tl::expected<std::unique_ptr<SSDDevice>, ErrorCode> create_device_(
         const SSDDeviceConfig& config) {
         auto valid = ValidateAllocatorCapacity(config.allocator_init_capacity,
                                                config.allocator_max_capacity);

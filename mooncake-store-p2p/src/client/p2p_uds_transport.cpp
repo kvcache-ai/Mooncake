@@ -59,14 +59,14 @@ void ShutdownSocket(int fd, const char* resource) {
 }  // namespace
 
 int ListenBacklog(const Environ& env) {
-    constexpr int kDefaultBacklog = 128;
+    constexpr int DEFAULT_LISTEN_BACKLOG = 128;
     if (auto value = env.Get("MOONCAKE_UDS_LISTEN_BACKLOG")) {
         auto parsed = TryParseEnvironmentValue<int>(*value);
         if (parsed && *parsed > 0) return *parsed;
         LOG(WARNING) << "Invalid MOONCAKE_UDS_LISTEN_BACKLOG, using "
-                     << kDefaultBacklog;
+                     << DEFAULT_LISTEN_BACKLOG;
     }
-    return kDefaultBacklog;
+    return DEFAULT_LISTEN_BACKLOG;
 }
 
 Connection::Connection(Connection&& other) noexcept
@@ -284,7 +284,7 @@ bool Acceptor::Start(const std::string& name, int backlog, Handler handler) {
 
     try {
         std::lock_guard lock(mutex_);
-        thread_ = std::jthread(&Acceptor::Run, this, std::move(handler));
+        thread_ = std::jthread(&Acceptor::run_, this, std::move(handler));
         running_ = true;
     } catch (const std::exception& e) {
         LOG(ERROR) << "Failed to start IPC worker: " << e.what();
@@ -296,7 +296,7 @@ bool Acceptor::Start(const std::string& name, int backlog, Handler handler) {
     return true;
 }
 
-Connection Acceptor::Accept() {
+Connection Acceptor::accept_() {
     const int fd = accept(listener_, nullptr, nullptr);
     if (fd < 0) {
         const int error = errno;
@@ -346,9 +346,9 @@ bool Acceptor::Stop() {
     return true;
 }
 
-void Acceptor::Run(Handler handler) {
+void Acceptor::run_(Handler handler) {
     while (Running()) {
-        auto connection = Accept();
+        auto connection = accept_();
         if (connection.Fd() < 0) continue;
 
         {

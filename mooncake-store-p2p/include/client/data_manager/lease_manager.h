@@ -245,13 +245,13 @@ class LeaseManager {
     size_t ScanExpiredNow();
 
    private:
-    void ScannerMain();
-    size_t ScanPendingWrites(Clock::time_point now,
-                             std::vector<PendingWriteLease>& detached);
-    size_t ScanPinnedReads(Clock::time_point now,
-                           std::vector<PinnedReadLease>& detached);
+    void scanner_main_();
+    size_t scan_pending_writes_(Clock::time_point now,
+                                std::vector<PendingWriteLease>& detached);
+    size_t scan_pinned_reads_(Clock::time_point now,
+                              std::vector<PinnedReadLease>& detached);
 
-    size_t ShardFor(std::string_view key) const;
+    size_t shard_for_(std::string_view key) const;
 
     std::chrono::milliseconds lease_duration_;
     std::chrono::milliseconds scan_interval_;

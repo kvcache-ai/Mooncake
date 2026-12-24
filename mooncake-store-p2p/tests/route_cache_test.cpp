@@ -137,16 +137,16 @@ TEST_F(RouteCacheTest, MergeScenarios) {
 // ============================================================================
 
 TEST_F(RouteCacheTest, SharedKeyConcurrencyStress) {
-    constexpr int kNumThreads = 16;
-    constexpr int kOpsPerThread = 2000;
+    constexpr int NUM_THREADS = 16;
+    constexpr int OPS_PER_THREAD = 2000;
     std::string key = "shared_stress_key";
 
     std::vector<std::thread> threads;
-    threads.reserve(kNumThreads);
+    threads.reserve(NUM_THREADS);
 
-    for (int t = 0; t < kNumThreads; ++t) {
+    for (int t = 0; t < NUM_THREADS; ++t) {
         threads.emplace_back([this, t, key]() {
-            for (int i = 0; i < kOpsPerThread; ++i) {
+            for (int i = 0; i < OPS_PER_THREAD; ++i) {
                 auto proxy = MakeP2PProxy(t, i);
 
                 // Mix of Upsert, Get, and Invalidate
@@ -229,18 +229,18 @@ TEST_F(RouteCacheTest, UpdatePreservesBucketChain) {
     RouteCache cache(100 * 1024 * 1024, 600000);
 
     // 1. Fill the cache with enough keys to guarantee bucket collisions
-    constexpr int kNumInitialKeys = 5000;
-    for (int i = 0; i < kNumInitialKeys; ++i) {
+    constexpr int NUM_INITIAL_KEYS = 5000;
+    for (int i = 0; i < NUM_INITIAL_KEYS; ++i) {
         std::string key = "key_" + std::to_string(i);
         cache.Replace(key, {MakeP2PProxy(i, i)});
     }
 
-    for (int i = 0; i < kNumInitialKeys; ++i) {
+    for (int i = 0; i < NUM_INITIAL_KEYS; ++i) {
         ASSERT_FALSE(cache.Get("key_" + std::to_string(i)).items().empty());
     }
 
     // 2. Perform updates on some keys.
-    for (int i = 0; i < kNumInitialKeys; i += 10) {
+    for (int i = 0; i < NUM_INITIAL_KEYS; i += 10) {
         std::string key = "key_" + std::to_string(i);
         cache.Replace(key, {MakeP2PProxy(i, i + 100000)});
     }
@@ -252,7 +252,7 @@ TEST_F(RouteCacheTest, UpdatePreservesBucketChain) {
 
     // 3. Final Verification: ALL keys should still be present!
     int lost_count = 0;
-    for (int i = 0; i < kNumInitialKeys; ++i) {
+    for (int i = 0; i < NUM_INITIAL_KEYS; ++i) {
         std::string key = "key_" + std::to_string(i);
         if (cache.Get(key).items().empty()) {
             lost_count++;
@@ -270,17 +270,17 @@ TEST_F(RouteCacheTest, UpdatePreservesBucketChain) {
 TEST_F(RouteCacheTest, HighConcurrencyRCUStress) {
     // 1MB cache, auto shards. Very small to trigger frequent evictions.
     RouteCache small_cache(1024 * 1024, 60000);
-    constexpr int kNumThreads = 16;
-    constexpr int kOpsPerThread = 2000;
+    constexpr int NUM_THREADS = 16;
+    constexpr int OPS_PER_THREAD = 2000;
     std::atomic<bool> stop{false};
     std::atomic<int> errors{0};
 
     std::vector<std::thread> threads;
-    for (int t = 0; t < kNumThreads; ++t) {
+    for (int t = 0; t < NUM_THREADS; ++t) {
         threads.emplace_back([&, t]() {
-            for (int i = 0; i < kOpsPerThread && !stop; ++i) {
+            for (int i = 0; i < OPS_PER_THREAD && !stop; ++i) {
                 std::string key =
-                    "key_" + std::to_string((t * kOpsPerThread + i) % 500);
+                    "key_" + std::to_string((t * OPS_PER_THREAD + i) % 500);
                 auto proxy = MakeP2PProxy(
                     t, i, "192.168.1." + std::to_string(t), (uint16_t)i);
 
@@ -293,7 +293,7 @@ TEST_F(RouteCacheTest, HighConcurrencyRCUStress) {
                     if (!view.items().empty()) {
                         // Data Integrity Check
                         for (const auto& item : view.items()) {
-                            if (item.rpc_port > kOpsPerThread) {
+                            if (item.rpc_port > OPS_PER_THREAD) {
                                 errors.fetch_add(1);
                             }
                             // Accessing IP address to ensure no crash
@@ -320,20 +320,20 @@ TEST_F(RouteCacheTest, HighConcurrencyRCUStress) {
 // ============================================================================
 
 TEST_F(RouteCacheTest, PerformanceComparison) {
-    constexpr int kNumQueries = 100;
-    constexpr int kMasterLatencyMs = 2;  // Simulated latency
+    constexpr int NUM_QUERIES = 100;
+    constexpr int MASTER_LATENCY_MS = 2;  // Simulated latency
     std::string key = "perf_key";
     auto proxy = MakeP2PProxy(1, 1);
 
-    auto simulate_master_query = [kMasterLatencyMs]() {
+    auto simulate_master_query = [MASTER_LATENCY_MS]() {
         std::this_thread::sleep_for(
-            std::chrono::milliseconds(kMasterLatencyMs));
+            std::chrono::milliseconds(MASTER_LATENCY_MS));
         return true;
     };
 
     // 1. Without Cache (always query "master")
     auto start_no_cache = std::chrono::steady_clock::now();
-    for (int i = 0; i < kNumQueries; ++i) {
+    for (int i = 0; i < NUM_QUERIES; ++i) {
         simulate_master_query();
     }
     auto end_no_cache = std::chrono::steady_clock::now();
@@ -344,7 +344,7 @@ TEST_F(RouteCacheTest, PerformanceComparison) {
     // 2. With Cache
     cache_.Replace(key, {proxy});
     auto start_with_cache = std::chrono::steady_clock::now();
-    for (int i = 0; i < kNumQueries; ++i) {
+    for (int i = 0; i < NUM_QUERIES; ++i) {
         auto view = cache_.Get(key);
         if (view.items().empty()) {
             simulate_master_query();
@@ -356,8 +356,8 @@ TEST_F(RouteCacheTest, PerformanceComparison) {
                               end_with_cache - start_with_cache)
                               .count();
 
-    printf("\n[ PERF ] Queries: %d, Master Latency: %dms\n", kNumQueries,
-           kMasterLatencyMs);
+    printf("\n[ PERF ] Queries: %d, Master Latency: %dms\n", NUM_QUERIES,
+           MASTER_LATENCY_MS);
     printf("[ PERF ] Duration WITHOUT cache: %ld ms\n", dur_no_cache);
     printf("[ PERF ] Duration WITH cache:    %ld ms\n", dur_with_cache);
     printf("[ PERF ] Speedup: %.2fx\n", (double)dur_no_cache / dur_with_cache);
@@ -369,10 +369,10 @@ TEST_F(RouteCacheTest, PerformanceComparison) {
 TEST_F(RouteCacheTest, EvictionImpactOnWrite) {
     // Stress the allocator and eviction by putting more data than capacity
     RouteCache tiny_cache(64 * 1024, 60000);  // Only 64KB, auto shards
-    constexpr int kEntries = 2000;
+    constexpr int ENTRIES = 2000;
 
     auto start = std::chrono::steady_clock::now();
-    for (int i = 0; i < kEntries; ++i) {
+    for (int i = 0; i < ENTRIES; ++i) {
         std::string key = "key_" + std::to_string(i);
         tiny_cache.Replace(key, {MakeP2PProxy(i, i)});
     }
@@ -382,25 +382,25 @@ TEST_F(RouteCacheTest, EvictionImpactOnWrite) {
             .count();
 
     printf("\n[ PERF ] Tiny Cache (64KB) Put %d entries: %ld us (%.2f us/op)\n",
-           kEntries, dur, (double)dur / kEntries);
+           ENTRIES, dur, (double)dur / ENTRIES);
 }
 
 TEST_F(RouteCacheTest, DifferentCacheSizes) {
     auto run_test = [&](size_t size_mb) {
         RouteCache c(size_mb * 1024 * 1024, 60000);
-        constexpr int kKeys = 20000;
+        constexpr int KEYS = 20000;
         int hits = 0;
 
         // Warm up / Fill
-        for (int i = 0; i < kKeys; ++i) {
+        for (int i = 0; i < KEYS; ++i) {
             c.Replace("key_" + std::to_string(i), {MakeP2PProxy(i, i)});
         }
 
         // Query
-        for (int i = 0; i < kKeys; ++i) {
+        for (int i = 0; i < KEYS; ++i) {
             if (!c.Get("key_" + std::to_string(i)).items().empty()) hits++;
         }
-        return (double)hits / kKeys * 100.0;
+        return (double)hits / KEYS * 100.0;
     };
 
     printf("\n[ PERF ] Cache Size Hit Rate (for %d keys):\n", 20000);
@@ -476,17 +476,16 @@ TEST_F(RouteCacheTest, WatermarkGCStrategy) {
 TEST_F(RouteCacheTest, HighPressureStress) {
     // Small cache to ensure contention
     RouteCache stress_cache(2 * 1024 * 1024, 60000);
-    constexpr int kThreads = 16;
-    constexpr int kOps = 2000;
+    constexpr int THREADS = 16;
+    constexpr int OPS = 2000;
 
     std::atomic<size_t> fail_count{0};
 
     std::vector<std::thread> workers;
-    for (int t = 0; t < kThreads; ++t) {
+    for (int t = 0; t < THREADS; ++t) {
         workers.emplace_back([&, t]() {
-            for (int i = 0; i < kOps; ++i) {
-                std::string key =
-                    "key_" + std::to_string((t * kOps + i) % 1000);
+            for (int i = 0; i < OPS; ++i) {
+                std::string key = "key_" + std::to_string((t * OPS + i) % 1000);
                 auto proxy = MakeP2PProxy(t, i);
 
                 stress_cache.Replace(key, {proxy});

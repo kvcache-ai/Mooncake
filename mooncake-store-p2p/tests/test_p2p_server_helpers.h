@@ -44,32 +44,32 @@ struct InProcP2PMasterConfig {
 
 class InProcP2PMasterConfigBuilder {
    public:
-    InProcP2PMasterConfigBuilder& set_rpc_port(int value) {
+    InProcP2PMasterConfigBuilder& SetRpcPort(int value) {
         config_.rpc_port = value;
         return *this;
     }
 
-    InProcP2PMasterConfigBuilder& set_client_live_ttl_sec(int64_t value) {
+    InProcP2PMasterConfigBuilder& SetClientLiveTTLSec(int64_t value) {
         config_.client_live_ttl_sec = value;
         return *this;
     }
 
-    InProcP2PMasterConfigBuilder& set_client_crashed_ttl_sec(int64_t value) {
+    InProcP2PMasterConfigBuilder& SetClientCrashedTTLSec(int64_t value) {
         config_.client_crashed_ttl_sec = value;
         return *this;
     }
 
-    InProcP2PMasterConfigBuilder& set_heartbeat_rpc_port(int value) {
+    InProcP2PMasterConfigBuilder& SetHeartbeatRpcPort(int value) {
         config_.heartbeat_rpc_port = value;
         return *this;
     }
 
-    InProcP2PMasterConfigBuilder& set_heartbeat_rpc_thread_num(uint32_t value) {
+    InProcP2PMasterConfigBuilder& SetHeartbeatRpcThreadNum(uint32_t value) {
         config_.heartbeat_rpc_thread_num = value;
         return *this;
     }
 
-    InProcP2PMasterConfig build() const { return config_; }
+    InProcP2PMasterConfig Build() const { return config_; }
 
    private:
     InProcP2PMasterConfig config_;
@@ -186,9 +186,9 @@ class InProcP2PMaster {
         wrapped_.reset();
     }
 
-    int rpc_port() const { return rpc_port_; }
-    int heartbeat_rpc_port() const { return heartbeat_rpc_port_; }
-    std::string master_address() const {
+    int RpcPort() const { return rpc_port_; }
+    int HeartbeatRpcPort() const { return heartbeat_rpc_port_; }
+    std::string MasterAddress() const {
         return std::string("127.0.0.1:") + std::to_string(rpc_port_);
     }
     P2PMasterRpcService& GetWrapped() { return *wrapped_; }

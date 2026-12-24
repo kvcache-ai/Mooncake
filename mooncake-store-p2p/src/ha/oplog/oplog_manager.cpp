@@ -51,15 +51,15 @@ uint64_t OpLogManager::Append(OpType type, const std::string& key,
     entry.op_type = type;
     entry.object_key = key;
     entry.payload = payload;
-    entry.timestamp_ms = NowMs();
-    entry.checksum = ComputeChecksum(entry.payload);
-    entry.prefix_hash = ComputePrefixHash(entry.object_key);
+    entry.timestamp_ms = now_ms_();
+    entry.checksum = compute_checksum_(entry.payload);
+    entry.prefix_hash = compute_prefix_hash_(entry.object_key);
 
     std::unique_lock<std::shared_mutex> lock(mutex_);
     entry.sequence_id = ++last_seq_id_;
     const uint64_t seq = entry.sequence_id;  // save before potential unlock
 
-    if (buffer_.size() >= kMaxBufferEntries_) {
+    if (buffer_.size() >= MAX_BUFFER_ENTRIES) {
         buffer_.pop_front();
         ++first_seq_id_;
     }
@@ -96,14 +96,14 @@ OpLogEntry OpLogManager::AllocateEntry(OpType type, const std::string& key,
     entry.op_type = type;
     entry.object_key = key;
     entry.payload = payload;
-    entry.timestamp_ms = NowMs();
-    entry.checksum = ComputeChecksum(entry.payload);
-    entry.prefix_hash = ComputePrefixHash(entry.object_key);
+    entry.timestamp_ms = now_ms_();
+    entry.checksum = compute_checksum_(entry.payload);
+    entry.prefix_hash = compute_prefix_hash_(entry.object_key);
 
     std::unique_lock<std::shared_mutex> lock(mutex_);
     entry.sequence_id = ++last_seq_id_;
 
-    if (buffer_.size() >= kMaxBufferEntries_) {
+    if (buffer_.size() >= MAX_BUFFER_ENTRIES) {
         buffer_.pop_front();
         ++first_seq_id_;
     }
@@ -270,24 +270,24 @@ ErrorCode OpLogManager::CleanupOpLogBefore(uint64_t before_sequence_id) {
     return oplog_store_->CleanupOpLogBefore(before_sequence_id);
 }
 
-uint64_t OpLogManager::NowMs() {
+uint64_t OpLogManager::now_ms_() {
     using namespace std::chrono;
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch())
         .count();
 }
 
-uint32_t OpLogManager::ComputeChecksum(const std::string& data) {
+uint32_t OpLogManager::compute_checksum_(const std::string& data) {
     // Use xxHash XXH32 for a fast, deterministic 32-bit checksum.
     // Requires linking against xxHash (e.g., libxxhash) and including
     // <xxhash.h>.
     return static_cast<uint32_t>(XXH32(data.data(), data.size(), 0));
 }
 
-uint32_t OpLogManager::ComputePrefixHash(const std::string& key) {
+uint32_t OpLogManager::compute_prefix_hash_(const std::string& key) {
     if (key.empty()) {
         return 0;
     }
-    // Use XXH32 for consistency with ComputeChecksum and better performance.
+    // Use XXH32 for consistency with compute_checksum_ and better performance.
     // XXH32 provides faster hashing and lower collision rate than std::hash.
     // Computing hash for the entire key ensures better distribution and fewer
     // collisions.
@@ -295,7 +295,7 @@ uint32_t OpLogManager::ComputePrefixHash(const std::string& key) {
 }
 
 bool OpLogManager::VerifyChecksum(const OpLogEntry& entry) {
-    uint32_t computed = ComputeChecksum(entry.payload);
+    uint32_t computed = compute_checksum_(entry.payload);
     return computed == entry.checksum;
 }
 

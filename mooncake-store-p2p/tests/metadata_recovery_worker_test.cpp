@@ -41,7 +41,7 @@ class MetadataRecoveryWorkerTest : public ::testing::Test {
         FLAGS_logtostderr = 1;
 
         ASSERT_TRUE(master_.Start()) << "Failed to start in-proc P2P master";
-        master_addr_ = master_.master_address();
+        master_addr_ = master_.MasterAddress();
     }
 
     static void TearDownTestSuite() {
@@ -51,7 +51,7 @@ class MetadataRecoveryWorkerTest : public ::testing::Test {
 
     void SetUp() override {
         client_id_ = generate_uuid();
-        segment_ = MakeSegment();
+        segment_ = make_segment_();
 
         // Register client + segment with master
         P2PRegisterClientRequest reg;
@@ -85,7 +85,7 @@ class MetadataRecoveryWorkerTest : public ::testing::Test {
         master_client_.reset();
     }
 
-    static P2PSegment MakeSegment(size_t size = 16 * 1024 * 1024) {
+    static P2PSegment make_segment_(size_t size = 16 * 1024 * 1024) {
         P2PSegment seg;
         seg.id = generate_uuid();
         seg.name = "test_segment";
@@ -95,9 +95,9 @@ class MetadataRecoveryWorkerTest : public ::testing::Test {
         return seg;
     }
 
-    std::unique_ptr<MetadataRecoveryWorker> CreateWorker(
+    std::unique_ptr<MetadataRecoveryWorker> create_worker_(
         MetadataRecoveryWorker::RecoveryMode mode =
-            MetadataRecoveryWorker::RecoveryMode::FullMetadataSync) {
+            MetadataRecoveryWorker::RecoveryMode::FULL_METADATA_SYNC) {
         return std::make_unique<MetadataRecoveryWorker>(
             *data_manager_, notifier_.get(),
             [this](std::string_view key, const UUID& tier_id, size_t size) {
@@ -107,17 +107,17 @@ class MetadataRecoveryWorkerTest : public ::testing::Test {
             mode);
     }
 
-    std::unique_ptr<MetadataRecoveryWorker> CreateWorkerWithNotifier(
+    std::unique_ptr<MetadataRecoveryWorker> create_worker_with_notifier_(
         MetadataRecoveryWorker::RecoveryMode mode =
-            MetadataRecoveryWorker::RecoveryMode::FullMetadataSync) {
+            MetadataRecoveryWorker::RecoveryMode::FULL_METADATA_SYNC) {
         notifier_ = std::make_unique<AsyncMetadataNotifier>(
             *master_client_, client_id_, 1, 2000, 4000);
         EXPECT_EQ(notifier_->Start(), ErrorCode::OK);
-        return CreateWorker(mode);
+        return create_worker_(mode);
     }
 
-    std::optional<UUID> InitLocalDataManagerAndPut(const std::string& key,
-                                                   const std::string& value) {
+    std::optional<UUID> init_local_data_manager_and_put_(
+        const std::string& key, const std::string& value) {
         auto manager = CreateDramDataManager(
             std::make_shared<TransferEngine>(false), 64U << 20);
         if (!manager) {
@@ -151,8 +151,8 @@ class MetadataRecoveryWorkerTest : public ::testing::Test {
         return tier_ids[0];
     }
 
-    void MountLocalTierOnMaster(const UUID& tier_id) {
-        P2PSegment local_segment = MakeSegment();
+    void mount_local_tier_on_master_(const UUID& tier_id) {
+        P2PSegment local_segment = make_segment_();
         local_segment.id = tier_id;
         local_segment.name =
             "local_recovery_tier_" + std::to_string(tier_id.first);
@@ -162,7 +162,7 @@ class MetadataRecoveryWorkerTest : public ::testing::Test {
             << "MountSegment failed: " << result.error();
     }
 
-    void WaitUntilCompleted(MetadataRecoveryWorker& worker) {
+    void wait_until_completed_(MetadataRecoveryWorker& worker) {
         const auto deadline =
             std::chrono::steady_clock::now() + std::chrono::seconds(5);
         while (worker.GetStatus() == MetadataRecoveryWorker::Status::RUNNING &&
@@ -173,7 +173,7 @@ class MetadataRecoveryWorkerTest : public ::testing::Test {
                   MetadataRecoveryWorker::Status::COMPLETED);
     }
 
-    bool WaitUntilReplicaVisible(
+    bool wait_until_replica_visible_(
         const std::string& key,
         std::chrono::milliseconds timeout = std::chrono::seconds(5)) {
         auto& svc = master_.GetWrapped().GetMasterService();
@@ -201,20 +201,20 @@ testing::InProcP2PMaster MetadataRecoveryWorkerTest::master_;
 std::string MetadataRecoveryWorkerTest::master_addr_;
 
 TEST_F(MetadataRecoveryWorkerTest, EmptyRecoveryAndRepeatedStop) {
-    auto worker = CreateWorkerWithNotifier();
+    auto worker = create_worker_with_notifier_();
     EXPECT_EQ(worker->GetStatus(), MetadataRecoveryWorker::Status::IDLE);
     EXPECT_EQ(worker->Start(), ErrorCode::OK);
-    WaitUntilCompleted(*worker);
+    wait_until_completed_(*worker);
     worker->Stop();
     worker->Stop();
     // Stopping a recovery task must not stop the Service-owned sender.
     EXPECT_TRUE(notifier_->running_.load());
     EXPECT_EQ(worker->Start(), ErrorCode::OK);
-    WaitUntilCompleted(*worker);
+    wait_until_completed_(*worker);
 }
 
 TEST_F(MetadataRecoveryWorkerTest, ConcurrentStartAndStopOwnOneTask) {
-    auto worker = CreateWorkerWithNotifier();
+    auto worker = create_worker_with_notifier_();
     std::thread starts([&] {
         for (int i = 0; i < 10; ++i) {
             EXPECT_EQ(worker->Start(), ErrorCode::OK);
@@ -236,14 +236,14 @@ TEST_F(MetadataRecoveryWorkerTest, ReplaysLocalReplicaWithOrWithoutNotifier) {
     for (bool use_notifier : {false, true}) {
         SCOPED_TRACE(use_notifier);
         const std::string key = "recovery-" + std::to_string(use_notifier);
-        auto tier_id = InitLocalDataManagerAndPut(key, "recovery-value");
+        auto tier_id = init_local_data_manager_and_put_(key, "recovery-value");
         ASSERT_TRUE(tier_id.has_value());
-        MountLocalTierOnMaster(*tier_id);
+        mount_local_tier_on_master_(*tier_id);
         auto worker =
-            use_notifier ? CreateWorkerWithNotifier() : CreateWorker();
+            use_notifier ? create_worker_with_notifier_() : create_worker_();
         EXPECT_EQ(worker->Start(), ErrorCode::OK);
-        WaitUntilCompleted(*worker);
-        ASSERT_TRUE(WaitUntilReplicaVisible(key));
+        wait_until_completed_(*worker);
+        ASSERT_TRUE(wait_until_replica_visible_(key));
         auto route = master_.GetWrapped().GetMasterService().GetReadRoute(key);
         ASSERT_TRUE(route.has_value());
         ASSERT_EQ(route->size(), 1);
@@ -254,20 +254,21 @@ TEST_F(MetadataRecoveryWorkerTest, ReplaysLocalReplicaWithOrWithoutNotifier) {
 }
 
 TEST_F(MetadataRecoveryWorkerTest, RegisterOnlySkipsReplicaScan) {
-    auto tier_id = InitLocalDataManagerAndPut("register-only", "local-value");
+    auto tier_id =
+        init_local_data_manager_and_put_("register-only", "local-value");
     ASSERT_TRUE(tier_id.has_value());
-    MountLocalTierOnMaster(*tier_id);
-    auto worker = CreateWorkerWithNotifier(
-        MetadataRecoveryWorker::RecoveryMode::RegisterOnly);
+    mount_local_tier_on_master_(*tier_id);
+    auto worker = create_worker_with_notifier_(
+        MetadataRecoveryWorker::RecoveryMode::REGISTER_ONLY);
     EXPECT_EQ(worker->Start(), ErrorCode::OK);
-    WaitUntilCompleted(*worker);
+    wait_until_completed_(*worker);
     EXPECT_FALSE(master_.GetWrapped()
                      .GetMasterService()
                      .GetReadRoute("register-only")
                      .has_value());
     EXPECT_FALSE(worker->recovery_thread_.joinable());
     EXPECT_EQ(worker->Start(), ErrorCode::OK);
-    WaitUntilCompleted(*worker);
+    wait_until_completed_(*worker);
     EXPECT_FALSE(master_.GetWrapped()
                      .GetMasterService()
                      .GetReadRoute("register-only")
@@ -275,7 +276,8 @@ TEST_F(MetadataRecoveryWorkerTest, RegisterOnlySkipsReplicaScan) {
 }
 
 TEST_F(MetadataRecoveryWorkerTest, SynchronousBusinessFailureIsReported) {
-    auto tier_id = InitLocalDataManagerAndPut("failed-recovery", "local-value");
+    auto tier_id =
+        init_local_data_manager_and_put_("failed-recovery", "local-value");
     ASSERT_TRUE(tier_id.has_value());
     MetadataRecoveryWorker worker(
         *data_manager_, nullptr,
@@ -295,15 +297,16 @@ TEST_F(MetadataRecoveryWorkerTest, SynchronousBusinessFailureIsReported) {
 
 TEST_F(MetadataRecoveryWorkerTest,
        ExistingReplicaDoesNotAbortRemainingRecovery) {
-    auto tier_id = InitLocalDataManagerAndPut("existing-recovery", "value");
+    auto tier_id =
+        init_local_data_manager_and_put_("existing-recovery", "value");
     ASSERT_TRUE(tier_id.has_value());
-    MountLocalTierOnMaster(*tier_id);
+    mount_local_tier_on_master_(*tier_id);
     std::string value = "value";
     std::vector<Slice> slices{{value.data(), value.size()}};
     auto put = data_manager_->Put("missing-recovery", slices);
     ASSERT_TRUE(put.has_value());
     ASSERT_TRUE((*put)->Wait().has_value());
-    auto worker = CreateWorker();
+    auto worker = create_worker_();
     std::atomic<int> publications{0};
     worker->publish_replica_ = [&](std::string_view key, const UUID& tier,
                                    size_t size) {
@@ -317,19 +320,19 @@ TEST_F(MetadataRecoveryWorkerTest,
         return master_client_->PublishRoute({key, size, client_id_, tier});
     };
     EXPECT_EQ(worker->Start(), ErrorCode::OK);
-    WaitUntilCompleted(*worker);
+    wait_until_completed_(*worker);
     worker->Stop();
     EXPECT_EQ(publications.load(), 2);
-    EXPECT_TRUE(WaitUntilReplicaVisible("existing-recovery"));
-    EXPECT_TRUE(WaitUntilReplicaVisible("missing-recovery"));
+    EXPECT_TRUE(wait_until_replica_visible_("existing-recovery"));
+    EXPECT_TRUE(wait_until_replica_visible_("missing-recovery"));
 }
 
 TEST_F(MetadataRecoveryWorkerTest, SynchronousRpcFailureRetriesUntilPublished) {
-    auto tier_id = InitLocalDataManagerAndPut("retry-recovery", "value");
+    auto tier_id = init_local_data_manager_and_put_("retry-recovery", "value");
     ASSERT_TRUE(tier_id.has_value());
-    MountLocalTierOnMaster(*tier_id);
+    mount_local_tier_on_master_(*tier_id);
     std::atomic<int> attempts{0};
-    auto worker = CreateWorker();
+    auto worker = create_worker_();
     worker->publish_replica_ =
         [&](std::string_view key, const UUID& tier,
             size_t size) -> tl::expected<void, ErrorCode> {
@@ -339,18 +342,18 @@ TEST_F(MetadataRecoveryWorkerTest, SynchronousRpcFailureRetriesUntilPublished) {
         return master_client_->PublishRoute({key, size, client_id_, tier});
     };
     EXPECT_EQ(worker->Start(), ErrorCode::OK);
-    WaitUntilCompleted(*worker);
+    wait_until_completed_(*worker);
     worker->Stop();
     EXPECT_EQ(attempts.load(), 3);
-    EXPECT_TRUE(WaitUntilReplicaVisible("retry-recovery"));
+    EXPECT_TRUE(wait_until_replica_visible_("retry-recovery"));
 }
 
 TEST_F(MetadataRecoveryWorkerTest, StopCancelsSynchronousRetryBackoff) {
-    auto tier_id = InitLocalDataManagerAndPut("cancel-retry", "value");
+    auto tier_id = init_local_data_manager_and_put_("cancel-retry", "value");
     ASSERT_TRUE(tier_id.has_value());
     std::promise<void> retrying;
     std::atomic<int> attempts{0};
-    auto worker = CreateWorker();
+    auto worker = create_worker_();
     worker->publish_replica_ = [&](std::string_view, const UUID&,
                                    size_t) -> tl::expected<void, ErrorCode> {
         if (attempts.fetch_add(1) == 4) {
@@ -370,7 +373,8 @@ TEST_F(MetadataRecoveryWorkerTest, StopCancelsSynchronousRetryBackoff) {
 }
 
 TEST_F(MetadataRecoveryWorkerTest, CancellationWaitsForInflightPublication) {
-    auto tier_id = InitLocalDataManagerAndPut("cancel-recovery", "local-value");
+    auto tier_id =
+        init_local_data_manager_and_put_("cancel-recovery", "local-value");
     ASSERT_TRUE(tier_id.has_value());
     std::promise<void> entered;
     std::promise<void> release;

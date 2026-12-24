@@ -20,7 +20,7 @@ namespace testing {
 
 class RuntimeConfigTest : public ::testing::Test {
    protected:
-    static std::shared_ptr<P2PClientService> CreateP2PClient(
+    static std::shared_ptr<P2PClientService> create_p2p_client_(
         const std::string& host_name, uint32_t rpc_port, uint16_t http_port) {
         auto config =
             P2PClientConfigBuilder::build_p2p_real_client(
@@ -50,10 +50,11 @@ class RuntimeConfigTest : public ::testing::Test {
         FLAGS_logtostderr = 1;
 
         ASSERT_TRUE(master_.Start());
-        master_address_ = master_.master_address();
+        master_address_ = master_.MasterAddress();
 
         const uint32_t rpc_port = 0;
-        client_ = CreateP2PClient("localhost:18951", rpc_port, /*http_port=*/0);
+        client_ =
+            create_p2p_client_("localhost:18951", rpc_port, /*http_port=*/0);
         ASSERT_NE(client_, nullptr);
         ASSERT_TRUE(client_->IsHttpServerEnabled());
         const auto http_port = client_->GetHttpPort();
@@ -67,10 +68,12 @@ class RuntimeConfigTest : public ::testing::Test {
         google::ShutdownGoogleLogging();
     }
 
-    RuntimeConfigStore& p2p_store() { return client_->getRuntimeConfigStore(); }
+    RuntimeConfigStore& p2p_store_() {
+        return client_->getRuntimeConfigStore();
+    }
 
-    static std::string Url(const std::string& path,
-                           const std::string& query = "") {
+    static std::string url_(const std::string& path,
+                            const std::string& query = "") {
         return query.empty() ? http_base_url_ + path
                              : http_base_url_ + path + "?" + query;
     }
@@ -80,21 +83,21 @@ class RuntimeConfigTest : public ::testing::Test {
         std::string body;
     };
 
-    static HttpResponse HttpGet(const std::string& url) {
+    static HttpResponse http_get_(const std::string& url) {
         coro_http::coro_http_client c;
         auto resp = c.get(url);
         return {resp.status, std::string(resp.resp_body)};
     }
 
-    static HttpResponse HttpPost(const std::string& url,
-                                 std::string body = "") {
+    static HttpResponse http_post_(const std::string& url,
+                                   std::string body = "") {
         coro_http::coro_http_client c;
         auto resp =
             c.post(url, std::move(body), coro_http::req_content_type::json);
         return {resp.status, std::string(resp.resp_body)};
     }
 
-    static Json::Value ParseJson(std::string_view str) {
+    static Json::Value parse_json_(std::string_view str) {
         Json::Value val;
         Json::CharReaderBuilder builder;
         auto reader =
@@ -120,29 +123,30 @@ std::string RuntimeConfigTest::http_base_url_;
 // ============================================================================
 
 TEST_F(RuntimeConfigTest, P2PStoreReturnsNativeDefaults) {
-    auto wc = p2p_store().getDefaultWriteConfig();
+    auto wc = p2p_store_().getDefaultWriteConfig();
     auto& cfg = wc;
     EXPECT_EQ(cfg.strategy, P2PClientSelectionStrategy::RANDOM);
     EXPECT_DOUBLE_EQ(cfg.remote_weight, 0.5);
     EXPECT_DOUBLE_EQ(cfg.local_write_waterline, 0.5);
     EXPECT_TRUE(cfg.top_tier_only);
     EXPECT_EQ(cfg.max_candidates, 2u);
-    auto rc = p2p_store().getDefaultReadConfig();
+    auto rc = p2p_store_().getDefaultReadConfig();
     EXPECT_EQ(rc.max_candidates, 0u);
-    EXPECT_TRUE(p2p_store().exportConfig()["read"].isMember("p2p_config"));
+    EXPECT_TRUE(p2p_store_().exportConfig()["read"].isMember("p2p_config"));
     EXPECT_TRUE(rc.tag_filters.empty());
     EXPECT_EQ(rc.priority_limit, 0);
 
-    auto response = HttpGet(Url("/config/get", "section=read&key=p2p_config"));
+    auto response =
+        http_get_(url_("/config/get", "section=read&key=p2p_config"));
     ASSERT_EQ(response.status, 200);
-    auto json = ParseJson(response.body);
+    auto json = parse_json_(response.body);
     ASSERT_TRUE(json["tag_filters"].isArray());
     EXPECT_TRUE(json["tag_filters"].empty());
     EXPECT_EQ(json["priority_limit"].asInt(), 0);
     auto set_default =
-        HttpPost(Url("/config/set", "section=read&key=p2p_config"), "{}");
+        http_post_(url_("/config/set", "section=read&key=p2p_config"), "{}");
     ASSERT_EQ(set_default.status, 200);
-    EXPECT_EQ(ParseJson(set_default.body)["p2p_config"], json);
+    EXPECT_EQ(parse_json_(set_default.body)["p2p_config"], json);
 }
 
 // ============================================================================
@@ -155,9 +159,9 @@ TEST_F(RuntimeConfigTest, UpdateP2PWriteConfigPatch) {
     patch["top_tier_only"] = true;
     patch["max_candidates"] = 5;
     patch["priority_limit"] = 10;
-    p2p_store().updateWriteConfig(patch);
+    p2p_store_().updateWriteConfig(patch);
 
-    auto wc = p2p_store().getDefaultWriteConfig();
+    auto wc = p2p_store_().getDefaultWriteConfig();
     auto& cfg = wc;
     EXPECT_DOUBLE_EQ(cfg.remote_weight, 0.75);
     EXPECT_TRUE(cfg.top_tier_only);
@@ -168,27 +172,27 @@ TEST_F(RuntimeConfigTest, UpdateP2PWriteConfigPatch) {
 TEST_F(RuntimeConfigTest, UpdateP2PWriteConfigRemoteWeightClamped) {
     Json::Value patch;
     patch["remote_weight"] = 5.0;  // out of range -> clamped to 1.0
-    p2p_store().updateWriteConfig(patch);
-    EXPECT_DOUBLE_EQ(p2p_store().getDefaultWriteConfig().remote_weight, 1.0);
+    p2p_store_().updateWriteConfig(patch);
+    EXPECT_DOUBLE_EQ(p2p_store_().getDefaultWriteConfig().remote_weight, 1.0);
 
     Json::Value patch2;
     patch2["remote_weight"] = -1.0;  // out of range -> clamped to 0.0
-    p2p_store().updateWriteConfig(patch2);
-    EXPECT_DOUBLE_EQ(p2p_store().getDefaultWriteConfig().remote_weight, 0.0);
+    p2p_store_().updateWriteConfig(patch2);
+    EXPECT_DOUBLE_EQ(p2p_store_().getDefaultWriteConfig().remote_weight, 0.0);
 }
 
 TEST_F(RuntimeConfigTest, UpdateP2PWriteConfigLocalWriteWaterline) {
     Json::Value patch;
     patch["local_write_waterline"] = 0.8;
-    p2p_store().updateWriteConfig(patch);
-    EXPECT_DOUBLE_EQ(p2p_store().getDefaultWriteConfig().local_write_waterline,
+    p2p_store_().updateWriteConfig(patch);
+    EXPECT_DOUBLE_EQ(p2p_store_().getDefaultWriteConfig().local_write_waterline,
                      0.8);
 
     // Clamp test
     Json::Value patch2;
     patch2["local_write_waterline"] = 2.0;
-    p2p_store().updateWriteConfig(patch2);
-    EXPECT_DOUBLE_EQ(p2p_store().getDefaultWriteConfig().local_write_waterline,
+    p2p_store_().updateWriteConfig(patch2);
+    EXPECT_DOUBLE_EQ(p2p_store_().getDefaultWriteConfig().local_write_waterline,
                      1.0);
 }
 
@@ -221,8 +225,8 @@ TEST_F(RuntimeConfigTest, ValidateWriteConfigAllowsValidCombos) {
     Json::Value patch;
     patch["remote_weight"] = 0.5;
     patch["local_write_waterline"] = 0.0;
-    EXPECT_TRUE(p2p_store().updateWriteConfig(patch));
-    const auto cfg1 = p2p_store().getDefaultWriteConfig();
+    EXPECT_TRUE(p2p_store_().updateWriteConfig(patch));
+    const auto cfg1 = p2p_store_().getDefaultWriteConfig();
     EXPECT_DOUBLE_EQ(cfg1.remote_weight, 0.5);
     EXPECT_DOUBLE_EQ(cfg1.local_write_waterline, 0.0);
 
@@ -230,8 +234,8 @@ TEST_F(RuntimeConfigTest, ValidateWriteConfigAllowsValidCombos) {
     Json::Value patch2;
     patch2["remote_weight"] = 0.0;
     patch2["local_write_waterline"] = 0.8;
-    EXPECT_TRUE(p2p_store().updateWriteConfig(patch2));
-    const auto cfg2 = p2p_store().getDefaultWriteConfig();
+    EXPECT_TRUE(p2p_store_().updateWriteConfig(patch2));
+    const auto cfg2 = p2p_store_().getDefaultWriteConfig();
     EXPECT_DOUBLE_EQ(cfg2.remote_weight, 0.0);
     EXPECT_DOUBLE_EQ(cfg2.local_write_waterline, 0.8);
 
@@ -240,8 +244,8 @@ TEST_F(RuntimeConfigTest, ValidateWriteConfigAllowsValidCombos) {
     Json::Value patch3;
     patch3["remote_weight"] = 1.0;
     patch3["local_write_waterline"] = 0.0;
-    EXPECT_TRUE(p2p_store().updateWriteConfig(patch3));
-    const auto cfg3 = p2p_store().getDefaultWriteConfig();
+    EXPECT_TRUE(p2p_store_().updateWriteConfig(patch3));
+    const auto cfg3 = p2p_store_().getDefaultWriteConfig();
     EXPECT_DOUBLE_EQ(cfg3.remote_weight, 1.0);
     EXPECT_DOUBLE_EQ(cfg3.local_write_waterline, 0.0);
 
@@ -250,8 +254,8 @@ TEST_F(RuntimeConfigTest, ValidateWriteConfigAllowsValidCombos) {
     Json::Value patch4;
     patch4["remote_weight"] = 0.0;
     patch4["local_write_waterline"] = 1.0;
-    EXPECT_TRUE(p2p_store().updateWriteConfig(patch4));
-    const auto cfg4 = p2p_store().getDefaultWriteConfig();
+    EXPECT_TRUE(p2p_store_().updateWriteConfig(patch4));
+    const auto cfg4 = p2p_store_().getDefaultWriteConfig();
     EXPECT_DOUBLE_EQ(cfg4.remote_weight, 0.0);
     EXPECT_DOUBLE_EQ(cfg4.local_write_waterline, 1.0);
 }
@@ -261,8 +265,8 @@ TEST_F(RuntimeConfigTest, UpdateP2PWriteConfigStrategy) {
                           P2PClientSelectionStrategy::RANDOM}) {
         Json::Value patch;
         patch["strategy"] = static_cast<int>(strategy);
-        ASSERT_TRUE(p2p_store().updateWriteConfig(patch));
-        EXPECT_EQ(p2p_store().getDefaultWriteConfig().strategy, strategy);
+        ASSERT_TRUE(p2p_store_().updateWriteConfig(patch));
+        EXPECT_EQ(p2p_store_().getDefaultWriteConfig().strategy, strategy);
     }
 }
 
@@ -272,9 +276,9 @@ TEST_F(RuntimeConfigTest, UpdateP2PWriteConfigTagFilters) {
     tags.append("gpu");
     tags.append("high_priority");
     patch["tag_filters"] = tags;
-    p2p_store().updateWriteConfig(patch);
+    p2p_store_().updateWriteConfig(patch);
 
-    auto wc3 = p2p_store().getDefaultWriteConfig();
+    auto wc3 = p2p_store_().getDefaultWriteConfig();
     auto& cfg3 = wc3;
     ASSERT_EQ(cfg3.tag_filters.size(), 2u);
     EXPECT_EQ(cfg3.tag_filters[0], "gpu");
@@ -287,8 +291,8 @@ TEST_F(RuntimeConfigTest, UpdateP2PWriteConfigTagFilters) {
 TEST_F(RuntimeConfigTest, UpdateReadConfigPatch) {
     Json::Value patch;
     patch["max_candidates"] = 10;
-    p2p_store().updateReadConfig(patch);
-    EXPECT_EQ(p2p_store().getDefaultReadConfig().max_candidates, 10u);
+    p2p_store_().updateReadConfig(patch);
+    EXPECT_EQ(p2p_store_().getDefaultReadConfig().max_candidates, 10u);
 }
 
 TEST_F(RuntimeConfigTest, UpdateReadConfigP2PExtra) {
@@ -299,10 +303,10 @@ TEST_F(RuntimeConfigTest, UpdateReadConfigP2PExtra) {
     p2p["tag_filters"] = tags;
     p2p["priority_limit"] = 5;
     patch["p2p_config"] = p2p;
-    p2p_store().updateReadConfig(patch);
+    p2p_store_().updateReadConfig(patch);
 
-    auto rc = p2p_store().getDefaultReadConfig();
-    ASSERT_TRUE(p2p_store().exportConfig()["read"].isMember("p2p_config"));
+    auto rc = p2p_store_().getDefaultReadConfig();
+    ASSERT_TRUE(p2p_store_().exportConfig()["read"].isMember("p2p_config"));
     EXPECT_EQ(rc.priority_limit, 5);
     ASSERT_EQ(rc.tag_filters.size(), 1u);
     EXPECT_EQ(rc.tag_filters[0], "ssd");
@@ -315,12 +319,12 @@ TEST_F(RuntimeConfigTest, UpdateReadConfigP2PExtra) {
 TEST_F(RuntimeConfigTest, PatchPreservesUnmentionedFields) {
     Json::Value p1;
     p1["remote_weight"] = 0.9;
-    p2p_store().updateWriteConfig(p1);
+    p2p_store_().updateWriteConfig(p1);
     Json::Value p2;
     p2["max_candidates"] = 7;
-    p2p_store().updateWriteConfig(p2);
+    p2p_store_().updateWriteConfig(p2);
 
-    auto wc = p2p_store().getDefaultWriteConfig();
+    auto wc = p2p_store_().getDefaultWriteConfig();
     auto& cfg = wc;
     EXPECT_DOUBLE_EQ(cfg.remote_weight, 0.9);
     EXPECT_EQ(cfg.max_candidates, 7u);
@@ -436,26 +440,26 @@ TEST_F(RuntimeConfigTest, NativeReadConfigAlwaysExportsCompleteJson) {
 // ============================================================================
 
 TEST_F(RuntimeConfigTest, HttpGetAllConfig) {
-    auto resp = HttpGet(Url("/config"));
+    auto resp = http_get_(url_("/config"));
     ASSERT_EQ(resp.status, 200);
-    auto json = ParseJson(resp.body);
+    auto json = parse_json_(resp.body);
     EXPECT_TRUE(json.isMember("write"));
     EXPECT_TRUE(json.isMember("read"));
 }
 
 TEST_F(RuntimeConfigTest, HttpGetWriteConfig) {
-    auto resp = HttpGet(Url("/config/write"));
+    auto resp = http_get_(url_("/config/write"));
     ASSERT_EQ(resp.status, 200);
-    auto json = ParseJson(resp.body);
+    auto json = parse_json_(resp.body);
     EXPECT_TRUE(json.isMember("remote_weight"));
     EXPECT_TRUE(json.isMember("local_write_waterline"));
     EXPECT_TRUE(json.isMember("max_candidates"));
 }
 
 TEST_F(RuntimeConfigTest, HttpGetReadConfig) {
-    auto resp = HttpGet(Url("/config/read"));
+    auto resp = http_get_(url_("/config/read"));
     ASSERT_EQ(resp.status, 200);
-    EXPECT_TRUE(ParseJson(resp.body).isMember("max_candidates"));
+    EXPECT_TRUE(parse_json_(resp.body).isMember("max_candidates"));
 }
 
 // ============================================================================
@@ -463,34 +467,34 @@ TEST_F(RuntimeConfigTest, HttpGetReadConfig) {
 // ============================================================================
 
 TEST_F(RuntimeConfigTest, HttpUpdateWriteConfig) {
-    auto resp = HttpPost(Url("/config/update_write"),
-                         R"({"remote_weight": 0.9, "max_candidates": 5})");
+    auto resp = http_post_(url_("/config/update_write"),
+                           R"({"remote_weight": 0.9, "max_candidates": 5})");
     ASSERT_EQ(resp.status, 200);
-    auto json = ParseJson(resp.body);
+    auto json = parse_json_(resp.body);
     EXPECT_DOUBLE_EQ(json["remote_weight"].asDouble(), 0.9);
     EXPECT_EQ(json["max_candidates"].asUInt64(), 5u);
 
-    auto get_json = ParseJson(HttpGet(Url("/config/write")).body);
+    auto get_json = parse_json_(http_get_(url_("/config/write")).body);
     EXPECT_EQ(get_json["max_candidates"].asUInt64(), 5u);
 }
 
 TEST_F(RuntimeConfigTest, HttpUpdateWriteConfigInvalidJson) {
-    EXPECT_EQ(HttpPost(Url("/config/update_write"), "not json").status, 400);
+    EXPECT_EQ(http_post_(url_("/config/update_write"), "not json").status, 400);
 }
 
 TEST_F(RuntimeConfigTest, HttpUpdateReadConfig) {
     auto resp =
-        HttpPost(Url("/config/update_read"), R"({"max_candidates": 8})");
+        http_post_(url_("/config/update_read"), R"({"max_candidates": 8})");
     ASSERT_EQ(resp.status, 200);
-    EXPECT_EQ(ParseJson(resp.body)["max_candidates"].asUInt64(), 8u);
+    EXPECT_EQ(parse_json_(resp.body)["max_candidates"].asUInt64(), 8u);
 }
 
 TEST_F(RuntimeConfigTest, HttpUpdateFull) {
-    auto resp = HttpPost(
-        Url("/config/update"),
+    auto resp = http_post_(
+        url_("/config/update"),
         R"({"write":{"max_candidates":3},"read":{"max_candidates":7}})");
     ASSERT_EQ(resp.status, 200);
-    auto json = ParseJson(resp.body);
+    auto json = parse_json_(resp.body);
     EXPECT_EQ(json["write"]["max_candidates"].asUInt64(), 3u);
     EXPECT_EQ(json["read"]["max_candidates"].asUInt64(), 7u);
 }
@@ -500,49 +504,51 @@ TEST_F(RuntimeConfigTest, HttpUpdateFull) {
 // ============================================================================
 
 TEST_F(RuntimeConfigTest, HttpGetSingleField) {
-    HttpPost(Url("/config/update_write"), R"({"priority_limit": 42})");
-    auto resp = HttpGet(Url("/config/get", "section=write&key=priority_limit"));
+    http_post_(url_("/config/update_write"), R"({"priority_limit": 42})");
+    auto resp =
+        http_get_(url_("/config/get", "section=write&key=priority_limit"));
     ASSERT_EQ(resp.status, 200);
-    EXPECT_EQ(ParseJson(resp.body).asInt(), 42);
+    EXPECT_EQ(parse_json_(resp.body).asInt(), 42);
 }
 
 TEST_F(RuntimeConfigTest, HttpGetSingleFieldMissingParams) {
-    EXPECT_EQ(HttpGet(Url("/config/get", "section=write")).status, 400);
-    EXPECT_EQ(HttpGet(Url("/config/get")).status, 400);
+    EXPECT_EQ(http_get_(url_("/config/get", "section=write")).status, 400);
+    EXPECT_EQ(http_get_(url_("/config/get")).status, 400);
 }
 
 TEST_F(RuntimeConfigTest, HttpGetSingleFieldNotFound) {
     EXPECT_EQ(
-        HttpGet(Url("/config/get", "section=write&key=nonexistent")).status,
+        http_get_(url_("/config/get", "section=write&key=nonexistent")).status,
         404);
 }
 
 TEST_F(RuntimeConfigTest, HttpSetSingleField) {
-    auto resp =
-        HttpPost(Url("/config/set", "section=write&key=early_return"), "false");
+    auto resp = http_post_(
+        url_("/config/set", "section=write&key=early_return"), "false");
     ASSERT_EQ(resp.status, 200);
-    auto json = ParseJson(HttpGet(Url("/config/write")).body);
+    auto json = parse_json_(http_get_(url_("/config/write")).body);
     EXPECT_FALSE(json["early_return"].asBool());
 }
 
 TEST_F(RuntimeConfigTest, HttpSetSingleFieldReadSection) {
-    auto resp =
-        HttpPost(Url("/config/set", "section=read&key=max_candidates"), "99");
+    auto resp = http_post_(
+        url_("/config/set", "section=read&key=max_candidates"), "99");
     ASSERT_EQ(resp.status, 200);
-    auto json2 = ParseJson(HttpGet(Url("/config/read")).body);
+    auto json2 = parse_json_(http_get_(url_("/config/read")).body);
     EXPECT_EQ(json2["max_candidates"].asUInt64(), 99u);
 }
 
 TEST_F(RuntimeConfigTest, HttpSetSingleFieldReadP2PObject) {
-    auto response = HttpPost(Url("/config/set", "section=read&key=p2p_config"),
-                             R"({"tag_filters":["ssd"],"priority_limit":7})");
+    auto response =
+        http_post_(url_("/config/set", "section=read&key=p2p_config"),
+                   R"({"tag_filters":["ssd"],"priority_limit":7})");
     ASSERT_EQ(response.status, 200);
-    auto exported = ParseJson(response.body);
+    auto exported = parse_json_(response.body);
     EXPECT_EQ(exported["p2p_config"]["priority_limit"].asInt(), 7);
 
-    auto field = HttpGet(Url("/config/get", "section=read&key=p2p_config"));
+    auto field = http_get_(url_("/config/get", "section=read&key=p2p_config"));
     ASSERT_EQ(field.status, 200);
-    auto config = ParseJson(field.body);
+    auto config = parse_json_(field.body);
     ASSERT_TRUE(config["tag_filters"].isArray());
     ASSERT_EQ(config["tag_filters"].size(), 1u);
     EXPECT_EQ(config["tag_filters"][0].asString(), "ssd");
@@ -550,27 +556,27 @@ TEST_F(RuntimeConfigTest, HttpSetSingleFieldReadP2PObject) {
 }
 
 TEST_F(RuntimeConfigTest, HttpSetSingleFieldMissingParams) {
-    EXPECT_EQ(HttpPost(Url("/config/set", "section=write"), "false").status,
+    EXPECT_EQ(http_post_(url_("/config/set", "section=write"), "false").status,
               400);
 }
 
 TEST_F(RuntimeConfigTest, HttpSetSingleFieldUnknownSection) {
     EXPECT_EQ(
-        HttpPost(Url("/config/set", "section=unknown&key=foo"), "1").status,
+        http_post_(url_("/config/set", "section=unknown&key=foo"), "1").status,
         400);
 }
 
 // /config/set returns 404 for unknown keys.
 
 TEST_F(RuntimeConfigTest, HttpSetSingleFieldUnknownKey) {
-    auto resp =
-        HttpPost(Url("/config/set", "section=write&key=nonexistent_key"), "42");
+    auto resp = http_post_(
+        url_("/config/set", "section=write&key=nonexistent_key"), "42");
     EXPECT_EQ(resp.status, 404);
 }
 
 TEST_F(RuntimeConfigTest, HttpSetSingleFieldUnknownKeyReadSection) {
-    auto resp =
-        HttpPost(Url("/config/set", "section=read&key=nonexistent_key"), "42");
+    auto resp = http_post_(
+        url_("/config/set", "section=read&key=nonexistent_key"), "42");
     EXPECT_EQ(resp.status, 404);
 }
 
@@ -601,15 +607,15 @@ TEST_F(RuntimeConfigTest, ApplyPatchIgnoresWrongTypes) {
 }
 
 TEST_F(RuntimeConfigTest, HttpUpdateWriteConfigWrongTypesNoEffect) {
-    HttpPost(Url("/config/update_write"),
-             R"({"max_candidates": 10, "remote_weight": 0.9})");
+    http_post_(url_("/config/update_write"),
+               R"({"max_candidates": 10, "remote_weight": 0.9})");
 
     auto resp =
-        HttpPost(Url("/config/update_write"),
-                 R"({"max_candidates": "bad", "remote_weight": "bad"})");
+        http_post_(url_("/config/update_write"),
+                   R"({"max_candidates": "bad", "remote_weight": "bad"})");
     ASSERT_EQ(resp.status, 200);
 
-    auto json = ParseJson(HttpGet(Url("/config/write")).body);
+    auto json = parse_json_(http_get_(url_("/config/write")).body);
     EXPECT_EQ(json["max_candidates"].asUInt64(), 10u);
     EXPECT_DOUBLE_EQ(json["remote_weight"].asDouble(), 0.9);
 }
@@ -683,15 +689,15 @@ TEST_F(RuntimeConfigTest, UpdateReadConfigNonObjectIsNoOp) {
 // ============================================================================
 
 TEST_F(RuntimeConfigTest, HttpUpdateWriteEmptyBody) {
-    EXPECT_EQ(HttpPost(Url("/config/update_write"), "").status, 400);
+    EXPECT_EQ(http_post_(url_("/config/update_write"), "").status, 400);
 }
 
 TEST_F(RuntimeConfigTest, HttpUpdateReadEmptyBody) {
-    EXPECT_EQ(HttpPost(Url("/config/update_read"), "").status, 400);
+    EXPECT_EQ(http_post_(url_("/config/update_read"), "").status, 400);
 }
 
 TEST_F(RuntimeConfigTest, HttpUpdateFullEmptyBody) {
-    EXPECT_EQ(HttpPost(Url("/config/update"), "").status, 400);
+    EXPECT_EQ(http_post_(url_("/config/update"), "").status, 400);
 }
 
 // ============================================================================
@@ -699,15 +705,16 @@ TEST_F(RuntimeConfigTest, HttpUpdateFullEmptyBody) {
 // ============================================================================
 
 TEST_F(RuntimeConfigTest, HttpUpdateWriteArrayBody) {
-    EXPECT_EQ(HttpPost(Url("/config/update_write"), "[1,2,3]").status, 400);
+    EXPECT_EQ(http_post_(url_("/config/update_write"), "[1,2,3]").status, 400);
 }
 
 TEST_F(RuntimeConfigTest, HttpUpdateReadStringBody) {
-    EXPECT_EQ(HttpPost(Url("/config/update_read"), R"("hello")").status, 400);
+    EXPECT_EQ(http_post_(url_("/config/update_read"), R"("hello")").status,
+              400);
 }
 
 TEST_F(RuntimeConfigTest, HttpUpdateFullNumberBody) {
-    EXPECT_EQ(HttpPost(Url("/config/update"), "42").status, 400);
+    EXPECT_EQ(http_post_(url_("/config/update"), "42").status, 400);
 }
 
 // ============================================================================
@@ -715,27 +722,27 @@ TEST_F(RuntimeConfigTest, HttpUpdateFullNumberBody) {
 // ============================================================================
 
 TEST_F(RuntimeConfigTest, HttpSetPrimitiveBool) {
-    HttpPost(Url("/config/update_write"), R"({"top_tier_only": false})");
-    auto resp =
-        HttpPost(Url("/config/set", "section=write&key=top_tier_only"), "true");
+    http_post_(url_("/config/update_write"), R"({"top_tier_only": false})");
+    auto resp = http_post_(
+        url_("/config/set", "section=write&key=top_tier_only"), "true");
     ASSERT_EQ(resp.status, 200);
-    auto json = ParseJson(HttpGet(Url("/config/write")).body);
+    auto json = parse_json_(http_get_(url_("/config/write")).body);
     EXPECT_TRUE(json["top_tier_only"].asBool());
 }
 
 TEST_F(RuntimeConfigTest, HttpSetPrimitiveInt) {
-    auto resp =
-        HttpPost(Url("/config/set", "section=write&key=max_candidates"), "7");
+    auto resp = http_post_(
+        url_("/config/set", "section=write&key=max_candidates"), "7");
     ASSERT_EQ(resp.status, 200);
-    auto json = ParseJson(HttpGet(Url("/config/write")).body);
+    auto json = parse_json_(http_get_(url_("/config/write")).body);
     EXPECT_EQ(json["max_candidates"].asUInt64(), 7u);
 }
 
 TEST_F(RuntimeConfigTest, HttpUpdateWriteConfigRejectsInvalid) {
     // POST /config/update_write with contradictory config -> 400
     auto resp =
-        HttpPost(Url("/config/update_write"),
-                 R"({"remote_weight": 0.0, "local_write_waterline": 0.0})");
+        http_post_(url_("/config/update_write"),
+                   R"({"remote_weight": 0.0, "local_write_waterline": 0.0})");
     EXPECT_EQ(resp.status, 400);
 }
 
@@ -744,14 +751,14 @@ TEST_F(RuntimeConfigTest, HttpSetRejectsInvalid) {
     // Then setting waterline=0 while remote_weight=0 is contradictory
     // (forbid local write + forbid remote route = dead end) -> 400.
     // First ensure remote_weight is 0.5 (already the default, but be explicit).
-    HttpPost(Url("/config/set", "section=write&key=remote_weight"), "0.5");
+    http_post_(url_("/config/set", "section=write&key=remote_weight"), "0.5");
     // remote_weight=0 is valid because waterline=0.5 > 0 (not an extreme).
-    auto ok =
-        HttpPost(Url("/config/set", "section=write&key=remote_weight"), "0.0");
+    auto ok = http_post_(url_("/config/set", "section=write&key=remote_weight"),
+                         "0.0");
     EXPECT_EQ(ok.status, 200);
     // Now try to set waterline=0 while remote_weight=0 -> 400
-    auto bad = HttpPost(
-        Url("/config/set", "section=write&key=local_write_waterline"), "0.0");
+    auto bad = http_post_(
+        url_("/config/set", "section=write&key=local_write_waterline"), "0.0");
     EXPECT_EQ(bad.status, 400);
 }
 

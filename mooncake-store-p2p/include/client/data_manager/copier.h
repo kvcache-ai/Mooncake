@@ -33,19 +33,19 @@ namespace mooncake {
  * @enum CopyDomain
  * @brief Where the bytes physically live, at the granularity routing cares
  *        about. Deliberately coarser than MemoryType on one axis (several
- *        media share kFileOrBlock) and finer on another (host memory that a
- *        device cannot reach is still kHostMemory, but the endpoint's
+ *        media share FILE_OR_BLOCK) and finer on another (host memory that a
+ *        device cannot reach is still HOST_MEMORY, but the endpoint's
  *        capability flags say what may touch it).
  */
 enum class CopyDomain : uint8_t {
     /** Directly addressable by the calling CPU. */
-    kHostMemory,
+    HOST_MEMORY,
     /** Reached through offsets and IO calls: SSD, file, block device. */
-    kFileOrBlock,
+    FILE_OR_BLOCK,
     /** Behind a device runtime (Ascend, GPU) that owns its own copy calls. */
-    kDevice,
+    DEVICE,
     /** Anything else; only the generic Read/Write path can serve it. */
-    kOpaque,
+    OPAQUE,
 };
 
 const char* ToString(CopyDomain domain);
@@ -70,7 +70,7 @@ struct CopyEndpoint {
     /** Bytes available from `offset`. */
     size_t capacity = 0;
 
-    CopyDomain domain = CopyDomain::kOpaque;
+    CopyDomain domain = CopyDomain::OPAQUE;
     /** The calling CPU may dereference this endpoint directly. */
     bool direct_cpu_access = false;
     /** TE registration guaranteed by the block pool or the GET caller. */

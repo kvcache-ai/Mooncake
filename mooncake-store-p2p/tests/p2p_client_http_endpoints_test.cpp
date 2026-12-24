@@ -39,7 +39,7 @@ namespace testing {
 
 class P2PClientHttpEndpointsTest : public ::testing::Test {
    protected:
-    static std::shared_ptr<P2PClientService> CreateP2PClient(
+    static std::shared_ptr<P2PClientService> create_p2p_client_(
         const std::string& host_name, uint32_t rpc_port, uint16_t http_port) {
         auto config =
             P2PClientConfigBuilder::build_p2p_real_client(
@@ -74,11 +74,12 @@ class P2PClientHttpEndpointsTest : public ::testing::Test {
         FLAGS_logtostderr = 1;
 
         ASSERT_TRUE(master_.Start()) << "Failed to start P2P master";
-        master_address_ = master_.master_address();
+        master_address_ = master_.MasterAddress();
         LOG(INFO) << "P2P master started at " << master_address_;
 
         const uint32_t rpc_port = 0;
-        client_ = CreateP2PClient("localhost:18901", rpc_port, /*http_port=*/0);
+        client_ =
+            create_p2p_client_("localhost:18901", rpc_port, /*http_port=*/0);
         ASSERT_NE(client_, nullptr);
         ASSERT_TRUE(client_->IsHttpServerEnabled());
         const auto http_port = client_->GetHttpPort();
@@ -94,8 +95,8 @@ class P2PClientHttpEndpointsTest : public ::testing::Test {
     }
 
     // Build a URL like "http://127.0.0.1:PORT/get?key=k".
-    static std::string Url(const std::string& path,
-                           const std::string& query = "") {
+    static std::string url_(const std::string& path,
+                            const std::string& query = "") {
         return query.empty() ? http_base_url_ + path
                              : http_base_url_ + path + "?" + query;
     }
@@ -108,21 +109,21 @@ class P2PClientHttpEndpointsTest : public ::testing::Test {
         std::string resp_body;
     };
 
-    static HttpResponse HttpGet(const std::string& url) {
+    static HttpResponse http_get_(const std::string& url) {
         coro_http::coro_http_client client;
         auto resp = client.get(url);
         return {resp.status, std::string(resp.resp_body)};
     }
 
-    static HttpResponse HttpPost(const std::string& url,
-                                 std::string body = "") {
+    static HttpResponse http_post_(const std::string& url,
+                                   std::string body = "") {
         coro_http::coro_http_client client;
         auto resp = client.post(url, std::move(body),
                                 coro_http::req_content_type::octet_stream);
         return {resp.status, std::string(resp.resp_body)};
     }
 
-    static std::vector<std::string> SplitLines(std::string_view body) {
+    static std::vector<std::string> split_lines_(std::string_view body) {
         std::vector<std::string> lines;
         size_t start = 0;
         while (start < body.size()) {
@@ -156,11 +157,11 @@ TEST_F(P2PClientHttpEndpointsTest, HttpPutThenGet) {
     const std::string key = "http_put_then_get";
     const std::string body = "hello-from-http";
 
-    auto put_resp = HttpPost(Url("/put", "key=" + key), body);
+    auto put_resp = http_post_(url_("/put", "key=" + key), body);
     ASSERT_EQ(put_resp.status, 200) << "PUT failed: status=" << put_resp.status
                                     << " body=" << put_resp.resp_body;
 
-    auto get_resp = HttpGet(Url("/get", "key=" + key));
+    auto get_resp = http_get_(url_("/get", "key=" + key));
     ASSERT_EQ(get_resp.status, 200) << "GET failed: status=" << get_resp.status
                                     << " body=" << get_resp.resp_body;
     EXPECT_EQ(get_resp.resp_body, body);
@@ -187,60 +188,60 @@ TEST_F(P2PClientHttpEndpointsTest, HttpBodyLimitAppliesWithLargerBufferPool) {
     const auto get = base + "/get?key=http_body_limit";
 
     ExpectOversizedPostRejected(put);
-    EXPECT_EQ(HttpGet(base + "/get_key_count").resp_body, "0");
-    const auto original = HttpGet(base + "/config/write");
+    EXPECT_EQ(http_get_(base + "/get_key_count").resp_body, "0");
+    const auto original = http_get_(base + "/config/write");
     ASSERT_EQ(original.status, 200);
     ExpectOversizedPostRejected(base + "/config/update_write");
-    EXPECT_EQ(HttpGet(base + "/config/write").resp_body, original.resp_body);
+    EXPECT_EQ(http_get_(base + "/config/write").resp_body, original.resp_body);
 
-    const auto result = HttpPost(put, std::string(kMaxHttpBodyBytes, 'x'));
+    const auto result = http_post_(put, std::string(kMaxHttpBodyBytes, 'x'));
     ASSERT_EQ(result.status, 200) << result.resp_body;
-    const auto read = HttpGet(get);
+    const auto read = http_get_(get);
     ASSERT_EQ(read.status, 200);
     ASSERT_EQ(read.resp_body.size(), static_cast<size_t>(kMaxHttpBodyBytes));
     EXPECT_EQ(read.resp_body.find_first_not_of('x'), std::string::npos);
 }
 
 TEST_F(P2PClientHttpEndpointsTest, HttpPutUsesCurrentWriteConfig) {
-    const auto original = HttpGet(Url("/config/write"));
+    const auto original = http_get_(url_("/config/write"));
     ASSERT_EQ(original.status, 200);
-    const auto update = Url("/config/update_write");
-    const auto put = Url("/put", "key=http_runtime_write");
+    const auto update = url_("/config/update_write");
+    const auto put = url_("/put", "key=http_runtime_write");
 
     // The only client in this fixture cannot satisfy a remote-only write.
-    ASSERT_EQ(HttpPost(update, R"({"remote_weight":1.0})").status, 200);
-    const auto blocked = HttpPost(put, "blocked");
-    ASSERT_EQ(HttpPost(update, original.resp_body).status, 200);
+    ASSERT_EQ(http_post_(update, R"({"remote_weight":1.0})").status, 200);
+    const auto blocked = http_post_(put, "blocked");
+    ASSERT_EQ(http_post_(update, original.resp_body).status, 200);
     EXPECT_EQ(blocked.status, 500);
     EXPECT_EQ(blocked.resp_body, toString(ErrorCode::NO_AVAILABLE_CANDIDATE));
 
-    ASSERT_EQ(HttpPost(put, "allowed").status, 200);
-    EXPECT_EQ(HttpGet(Url("/get", "key=http_runtime_write")).resp_body,
+    ASSERT_EQ(http_post_(put, "allowed").status, 200);
+    EXPECT_EQ(http_get_(url_("/get", "key=http_runtime_write")).resp_body,
               "allowed");
 }
 
 TEST_F(P2PClientHttpEndpointsTest, HttpPutRecoversAfterPoolExhaustion) {
-    const auto url = Url("/put", "key=http_pool_full");
+    const auto url = url_("/put", "key=http_pool_full");
     {
         const auto& pool = client_->local_buffer_allocator_;
         ASSERT_NE(pool, nullptr);
         auto held = pool->allocate(pool->size());
         ASSERT_TRUE(held);
-        EXPECT_EQ(HttpPost(url, "value").status, 400);
-        EXPECT_EQ(HttpPost(url, "").status, 400);
+        EXPECT_EQ(http_post_(url, "value").status, 400);
+        EXPECT_EQ(http_post_(url, "").status, 400);
     }
-    EXPECT_EQ(HttpPost(url, "value").status, 200);
-    EXPECT_EQ(HttpGet(Url("/get", "key=http_pool_full")).resp_body, "value");
+    EXPECT_EQ(http_post_(url, "value").status, 200);
+    EXPECT_EQ(http_get_(url_("/get", "key=http_pool_full")).resp_body, "value");
 }
 
 TEST_F(P2PClientHttpEndpointsTest, HttpGetMissingKeyParam) {
-    auto resp = HttpGet(Url("/get"));
+    auto resp = http_get_(url_("/get"));
     EXPECT_NE(resp.status, 200)
         << "Server unexpectedly accepted /get without ?key=";
 }
 
 TEST_F(P2PClientHttpEndpointsTest, HttpGetUnknownKey) {
-    auto resp = HttpGet(Url("/get", "key=http_does_not_exist_xyz"));
+    auto resp = http_get_(url_("/get", "key=http_does_not_exist_xyz"));
     EXPECT_EQ(resp.status, 404)
         << "Unexpected status=" << resp.status << " body=" << resp.resp_body;
 }
@@ -253,20 +254,20 @@ TEST_F(P2PClientHttpEndpointsTest, HttpRemoveLocalCycle) {
     const std::string key = "http_remove_local_cycle";
     const std::string body = "to_be_removed_via_http";
 
-    ASSERT_EQ(HttpPost(Url("/put", "key=" + key), body).status, 200);
+    ASSERT_EQ(http_post_(url_("/put", "key=" + key), body).status, 200);
 
-    auto del_resp = HttpPost(Url("/remove_local", "key=" + key));
+    auto del_resp = http_post_(url_("/remove_local", "key=" + key));
     ASSERT_EQ(del_resp.status, 200)
         << "DELETE failed: status=" << del_resp.status
         << " body=" << del_resp.resp_body;
     EXPECT_EQ(del_resp.resp_body, "OK");
 
-    auto get_resp = HttpGet(Url("/get", "key=" + key));
+    auto get_resp = http_get_(url_("/get", "key=" + key));
     EXPECT_EQ(get_resp.status, 404);
 }
 
 TEST_F(P2PClientHttpEndpointsTest, HttpRemoveLocalMissingKeyParam) {
-    auto resp = HttpPost(Url("/remove_local"));
+    auto resp = http_post_(url_("/remove_local"));
     EXPECT_NE(resp.status, 200)
         << "Server unexpectedly accepted /remove_local without ?key=";
 }
@@ -277,28 +278,28 @@ TEST_F(P2PClientHttpEndpointsTest, HttpRemoveLocalMissingKeyParam) {
 
 TEST_F(P2PClientHttpEndpointsTest, HttpRemoveAllLocal) {
     // Baseline so the count assertion below is exact.
-    auto baseline = HttpPost(Url("/remove_all_local"));
+    auto baseline = http_post_(url_("/remove_all_local"));
     ASSERT_EQ(baseline.status, 200)
         << "Baseline /remove_all_local failed: " << baseline.resp_body;
 
-    const int kNumKeys = 4;
+    const int NUM_KEYS = 4;
     std::vector<std::string> keys;
-    for (int i = 0; i < kNumKeys; ++i) {
+    for (int i = 0; i < NUM_KEYS; ++i) {
         std::string key = "http_remove_all_local_" + std::to_string(i);
         std::string body = "payload_" + std::to_string(i);
-        ASSERT_EQ(HttpPost(Url("/put", "key=" + key), body).status, 200)
+        ASSERT_EQ(http_post_(url_("/put", "key=" + key), body).status, 200)
             << "PUT failed for " << key;
         keys.push_back(std::move(key));
     }
 
-    auto del_resp = HttpPost(Url("/remove_all_local"));
+    auto del_resp = http_post_(url_("/remove_all_local"));
     ASSERT_EQ(del_resp.status, 200)
         << "DELETE /remove_all_local failed: status=" << del_resp.status
         << " body=" << del_resp.resp_body;
-    EXPECT_EQ(del_resp.resp_body, std::to_string(kNumKeys));
+    EXPECT_EQ(del_resp.resp_body, std::to_string(NUM_KEYS));
 
     for (const auto& key : keys) {
-        auto get_resp = HttpGet(Url("/get", "key=" + key));
+        auto get_resp = http_get_(url_("/get", "key=" + key));
         EXPECT_EQ(get_resp.status, 404)
             << "Get unexpectedly returned " << get_resp.status
             << " for key=" << key;
@@ -311,32 +312,33 @@ TEST_F(P2PClientHttpEndpointsTest, HttpRemoveAllLocal) {
 
 TEST_F(P2PClientHttpEndpointsTest, HttpGetKeyCountAndGetAllKeys) {
     // Baseline so the count assertion below is exact.
-    ASSERT_EQ(HttpPost(Url("/remove_all_local")).status, 200);
+    ASSERT_EQ(http_post_(url_("/remove_all_local")).status, 200);
 
-    auto count_resp = HttpGet(Url("/get_key_count"));
+    auto count_resp = http_get_(url_("/get_key_count"));
     ASSERT_EQ(count_resp.status, 200)
         << "status=" << count_resp.status << " body=" << count_resp.resp_body;
     EXPECT_EQ(count_resp.resp_body, "0");
 
-    auto empty_resp = HttpGet(Url("/get_all_keys"));
+    auto empty_resp = http_get_(url_("/get_all_keys"));
     ASSERT_EQ(empty_resp.status, 200);
     EXPECT_TRUE(empty_resp.resp_body.empty());
 
     const std::vector<std::string> keys = {"http_keys_b", "http_keys_a",
                                            "http_keys_c"};
     for (const auto& key : keys) {
-        ASSERT_EQ(HttpPost(Url("/put", "key=" + key), "v_" + key).status, 200)
+        ASSERT_EQ(http_post_(url_("/put", "key=" + key), "v_" + key).status,
+                  200)
             << "PUT failed for " << key;
     }
 
-    count_resp = HttpGet(Url("/get_key_count"));
+    count_resp = http_get_(url_("/get_key_count"));
     ASSERT_EQ(count_resp.status, 200);
     EXPECT_EQ(count_resp.resp_body, std::to_string(keys.size()));
 
     // Single-tier deployment: one entry per key; order is unspecified.
-    auto list_resp = HttpGet(Url("/get_all_keys"));
+    auto list_resp = http_get_(url_("/get_all_keys"));
     ASSERT_EQ(list_resp.status, 200);
-    auto lines = SplitLines(list_resp.resp_body);
+    auto lines = split_lines_(list_resp.resp_body);
     ASSERT_EQ(lines.size(), keys.size());
     for (const auto& key : keys) {
         EXPECT_TRUE(std::find(lines.begin(), lines.end(), key) != lines.end())
@@ -344,26 +346,26 @@ TEST_F(P2PClientHttpEndpointsTest, HttpGetKeyCountAndGetAllKeys) {
     }
 
     // Count and listing drop back to zero after removing everything.
-    ASSERT_EQ(HttpPost(Url("/remove_all_local")).status, 200);
-    count_resp = HttpGet(Url("/get_key_count"));
+    ASSERT_EQ(http_post_(url_("/remove_all_local")).status, 200);
+    count_resp = http_get_(url_("/get_key_count"));
     ASSERT_EQ(count_resp.status, 200);
     EXPECT_EQ(count_resp.resp_body, "0");
-    list_resp = HttpGet(Url("/get_all_keys"));
+    list_resp = http_get_(url_("/get_all_keys"));
     ASSERT_EQ(list_resp.status, 200);
     EXPECT_TRUE(list_resp.resp_body.empty());
 }
 
 TEST_F(P2PClientHttpEndpointsTest, HttpGetAllKeysWithLimit) {
-    ASSERT_EQ(HttpPost(Url("/remove_all_local")).status, 200);
+    ASSERT_EQ(http_post_(url_("/remove_all_local")).status, 200);
     const std::vector<std::string> keys = {"http_limit_x", "http_limit_y",
                                            "http_limit_z"};
     for (const auto& key : keys) {
-        ASSERT_EQ(HttpPost(Url("/put", "key=" + key), "v").status, 200);
+        ASSERT_EQ(http_post_(url_("/put", "key=" + key), "v").status, 200);
     }
 
-    auto resp = HttpGet(Url("/get_all_keys", "limit=2"));
+    auto resp = http_get_(url_("/get_all_keys", "limit=2"));
     ASSERT_EQ(resp.status, 200);
-    auto lines = SplitLines(resp.resp_body);
+    auto lines = split_lines_(resp.resp_body);
     ASSERT_EQ(lines.size(), 2u);
     for (const auto& line : lines) {
         EXPECT_TRUE(std::find(keys.begin(), keys.end(), line) != keys.end())
@@ -372,9 +374,9 @@ TEST_F(P2PClientHttpEndpointsTest, HttpGetAllKeysWithLimit) {
     EXPECT_NE(lines[0], lines[1]);
 
     // limit larger than the number of keys returns everything.
-    resp = HttpGet(Url("/get_all_keys", "limit=100"));
+    resp = http_get_(url_("/get_all_keys", "limit=100"));
     ASSERT_EQ(resp.status, 200);
-    lines = SplitLines(resp.resp_body);
+    lines = split_lines_(resp.resp_body);
     ASSERT_EQ(lines.size(), keys.size());
     for (const auto& key : keys) {
         EXPECT_TRUE(std::find(lines.begin(), lines.end(), key) != lines.end())
@@ -383,9 +385,9 @@ TEST_F(P2PClientHttpEndpointsTest, HttpGetAllKeysWithLimit) {
 }
 
 TEST_F(P2PClientHttpEndpointsTest, HttpGetAllKeysInvalidLimit) {
-    EXPECT_EQ(HttpGet(Url("/get_all_keys", "limit=0")).status, 400);
-    EXPECT_EQ(HttpGet(Url("/get_all_keys", "limit=abc")).status, 400);
-    EXPECT_EQ(HttpGet(Url("/get_all_keys", "limit=-1")).status, 400);
+    EXPECT_EQ(http_get_(url_("/get_all_keys", "limit=0")).status, 400);
+    EXPECT_EQ(http_get_(url_("/get_all_keys", "limit=abc")).status, 400);
+    EXPECT_EQ(http_get_(url_("/get_all_keys", "limit=-1")).status, 400);
 }
 
 // ============================================================================
@@ -393,20 +395,21 @@ TEST_F(P2PClientHttpEndpointsTest, HttpGetAllKeysInvalidLimit) {
 // ============================================================================
 
 TEST_F(P2PClientHttpEndpointsTest, MetricsUseConcreteClientOutput) {
-    ASSERT_EQ(HttpPost(Url("/put", "key=http_metrics_probe"), "metrics").status,
-              200);
-    ASSERT_EQ(HttpGet(Url("/get", "key=http_metrics_probe")).status, 200);
+    ASSERT_EQ(
+        http_post_(url_("/put", "key=http_metrics_probe"), "metrics").status,
+        200);
+    ASSERT_EQ(http_get_(url_("/get", "key=http_metrics_probe")).status, 200);
     ASSERT_TRUE(client_->SerializeMetrics().has_value());
     ASSERT_TRUE(client_->GetSummaryMetrics().has_value());
 
-    const auto metrics = HttpGet(Url("/metrics"));
+    const auto metrics = http_get_(url_("/metrics"));
     ASSERT_EQ(metrics.status, 200);
     EXPECT_NE(metrics.resp_body.find("mooncake_p2p_total_get_requests_total"),
               std::string::npos);
     EXPECT_NE(metrics.resp_body.find("mooncake_p2p_local_get_bytes_total"),
               std::string::npos);
 
-    const auto summary = HttpGet(Url("/metrics/summary"));
+    const auto summary = http_get_(url_("/metrics/summary"));
     ASSERT_EQ(summary.status, 200);
     EXPECT_NE(summary.resp_body.find("P2P Total (per-key)"), std::string::npos);
 }
@@ -454,33 +457,33 @@ TEST_F(P2PClientHttpEndpointsTest, LocalStartupCanJoinThroughHttp) {
                       .GetClientManager()
                       .GetClient(local->GetClientID()),
                   nullptr);
-        ASSERT_EQ(HttpPost(base + "/put?key=" + key, "local-value").status,
+        ASSERT_EQ(http_post_(base + "/put?key=" + key, "local-value").status,
                   200);
-        EXPECT_EQ(HttpGet(base + "/get?key=" + key).resp_body, "local-value");
-        ASSERT_EQ(HttpPost(base + "/register").status, 200);
+        EXPECT_EQ(http_get_(base + "/get?key=" + key).resp_body, "local-value");
+        ASSERT_EQ(http_post_(base + "/register").status, 200);
         EXPECT_EQ(local->GetHealthStatus(), "ONLINE");
         ASSERT_TRUE(WaitForRoutableClient(local->GetMasterClient(),
                                           local->GetClientID()));
         const auto deadline =
             std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        auto remote = HttpGet(Url("/get", "key=" + key));
+        auto remote = http_get_(url_("/get", "key=" + key));
         while (remote.status != 200 &&
                std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            remote = HttpGet(Url("/get", "key=" + key));
+            remote = http_get_(url_("/get", "key=" + key));
         }
         EXPECT_EQ(remote.status, 200);
         EXPECT_EQ(remote.resp_body, "local-value");
-        ASSERT_EQ(HttpPost(base + "/register").status, 200);
-        ASSERT_EQ(HttpPost(base + "/unregister").status, 200);
+        ASSERT_EQ(http_post_(base + "/register").status, 200);
+        ASSERT_EQ(http_post_(base + "/unregister").status, 200);
         EXPECT_EQ(local->GetHealthStatus(), "LOCAL_ONLY");
-        EXPECT_EQ(HttpGet(base + "/get?key=" + key).resp_body, "local-value");
+        EXPECT_EQ(http_get_(base + "/get?key=" + key).resp_body, "local-value");
     }
 }
 
 TEST_F(P2PClientHttpEndpointsTest, HttpUnregisterThenRegister) {
     // Unregister via HTTP -> 200, client switches to LOCAL_ONLY.
-    auto un = HttpPost(Url("/unregister"));
+    auto un = http_post_(url_("/unregister"));
     ASSERT_EQ(un.status, 200)
         << "status=" << un.status << " body=" << un.resp_body;
     EXPECT_EQ(un.resp_body, "OK");
@@ -488,11 +491,11 @@ TEST_F(P2PClientHttpEndpointsTest, HttpUnregisterThenRegister) {
 
     // Local data ops still work while unregistered (local-only service).
     const std::string key = "http_unreg_local";
-    ASSERT_EQ(HttpPost(Url("/put", "key=" + key), "v").status, 200);
-    EXPECT_EQ(HttpGet(Url("/get", "key=" + key)).status, 200);
+    ASSERT_EQ(http_post_(url_("/put", "key=" + key), "v").status, 200);
+    EXPECT_EQ(http_get_(url_("/get", "key=" + key)).status, 200);
 
     // Re-register via HTTP -> 200, restoring routing for subsequent tests.
-    auto re = HttpPost(Url("/register"));
+    auto re = http_post_(url_("/register"));
     ASSERT_EQ(re.status, 200)
         << "status=" << re.status << " body=" << re.resp_body;
     EXPECT_EQ(re.resp_body, "OK");

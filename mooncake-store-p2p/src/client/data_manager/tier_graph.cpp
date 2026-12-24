@@ -16,13 +16,13 @@ namespace {
  * independent measurements, and the cheapest-first ordering would then look
  * like it came from the hardware.
  */
-constexpr double kChainEdgeCost = 1.0;
+constexpr double CHAIN_EDGE_COST = 1.0;
 
 TierEdge ChainEdge(const UUID& source, const UUID& destination) {
     TierEdge edge;
     edge.source = source;
     edge.destination = destination;
-    edge.cost = kChainEdgeCost;
+    edge.cost = CHAIN_EDGE_COST;
     return edge;
 }
 
@@ -309,7 +309,7 @@ class NearestNeighbourPolicy final : public TierPlacementPolicy {
         const TierNode* source = graph_->Node(context.source_tiler);
         if (source == nullptr) return std::nullopt;
 
-        const bool offload = context.direction == MovementDirection::kOffload;
+        const bool offload = context.direction == MovementDirection::OFFLOAD;
         const std::vector<const TierNode*> candidates =
             offload ? graph_->SlowerNeighbours(context.source_tiler)
                     : graph_->FasterNeighbours(context.source_tiler);
@@ -319,7 +319,7 @@ class NearestNeighbourPolicy final : public TierPlacementPolicy {
             // BlockIndex and the tier accounting: there is no point asking
             // about a candidate the direction has already ruled out.
             if (!offload && !candidate->addressable) continue;
-            if (!Admits(context, candidate->tiler_id)) continue;
+            if (!admits_(context, candidate->tiler_id)) continue;
             // The neighbour lists are derived from the edges, so this can
             // only miss if the two ever disagree. Asking anyway keeps the
             // target, the route it travels on and the copy requirements
@@ -330,7 +330,7 @@ class NearestNeighbourPolicy final : public TierPlacementPolicy {
 
             PlacementDecision decision;
             decision.destination_tiler = candidate->tiler_id;
-            decision.kind = KindFor(offload);
+            decision.kind = kind_for_(offload);
             decision.route.kind = decision.kind;
             decision.route.source_tiler = source->tiler_id;
             decision.route.destination_tiler = candidate->tiler_id;
@@ -354,23 +354,23 @@ class NearestNeighbourPolicy final : public TierPlacementPolicy {
     }
 
    private:
-    MovementKind KindFor(bool offload) const {
+    MovementKind kind_for_(bool offload) const {
         // An offload always migrates -- its whole purpose is to free the
         // source. An onboard keeps the slow copy unless the deployment says
         // otherwise, because that copy is usually the durable one.
-        if (offload) return MovementKind::kMigrate;
-        return config_.onboard_keeps_source ? MovementKind::kReplicate
-                                            : MovementKind::kMigrate;
+        if (offload) return MovementKind::MIGRATE;
+        return config_.onboard_keeps_source ? MovementKind::REPLICATE
+                                            : MovementKind::MIGRATE;
     }
 
-    bool Admits(const PlacementContext& context, const UUID& candidate) const {
+    bool admits_(const PlacementContext& context, const UUID& candidate) const {
         // A tier already at the limit is itself about to reclaim; feeding it
         // turns one tier's pressure into two tiers' pressure. The explicit
         // replacement mode is the exception for the slowest tier: admitting
         // here lets its allocation-failure path evict a cold block only when
         // the allocator actually needs room.
         const bool replace_coldest =
-            context.direction == MovementDirection::kOffload &&
+            context.direction == MovementDirection::OFFLOAD &&
             graph_->IsLowestPriorityTier(candidate) &&
             config_.lowest_priority_tier_full_policy == "evict_coldest";
         if (!replace_coldest && context.usage_ratio &&

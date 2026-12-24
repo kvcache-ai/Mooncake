@@ -81,7 +81,7 @@ tl::expected<void, ErrorCode> MigrationEngine::Execute(
     ImmutableBlock source_block = std::move(matched.value());
     const size_t size_bytes = source_block.Size();
 
-    if (request.kind == MovementKind::kMigrate) {
+    if (request.kind == MovementKind::MIGRATE) {
         bool backed = false;
         {
             auto guard = registration->LockMutation();
@@ -113,9 +113,8 @@ tl::expected<void, ErrorCode> MigrationEngine::Execute(
         }
     }
 
-    auto target =
-        allocate_block_(destination->Id(), size_bytes,
-                        /*alignment=*/0, AllocationSource::kMigration);
+    auto target = allocate_block_(destination->Id(), size_bytes,
+                                  /*alignment=*/0, AllocationSource::MIGRATION);
     if (!target) {
         std::lock_guard<std::mutex> lock(stats_mu_);
         ++stats_.allocate_failed;
@@ -175,7 +174,7 @@ tl::expected<void, ErrorCode> MigrationEngine::Execute(
         registered_id = registered->Id();
         registered_size = registered->Size();
 
-        if (request.kind == MovementKind::kMigrate) {
+        if (request.kind == MovementKind::MIGRATE) {
             // Only now: the destination is registered and matchable, so the
             // object never stops existing somewhere.
             auto removed =
@@ -210,7 +209,7 @@ tl::expected<void, ErrorCode> MigrationEngine::Execute(
                              << registration->Key();
             }
         }
-        if (request.kind == MovementKind::kMigrate &&
+        if (request.kind == MovementKind::MIGRATE &&
             callbacks_->remove_replica) {
             auto removed =
                 callbacks_->remove_replica(registration->Key(), source->Id());
@@ -310,9 +309,9 @@ bool MigrationEngine::Enqueue(MovementRequest request, MovementLease lease) {
     return true;
 }
 
-bool MigrationEngine::ReadyLocked(const RouteQueue& queue,
-                                  Clock::time_point now,
-                                  const char** reason) const {
+bool MigrationEngine::ready_locked_(const RouteQueue& queue,
+                                    Clock::time_point now,
+                                    const char** reason) const {
     if (queue.items.empty()) return false;
     if (queue.items.size() >= scheduler_.max_batch_items) {
         *reason = "items";
@@ -331,7 +330,7 @@ bool MigrationEngine::ReadyLocked(const RouteQueue& queue,
     return false;
 }
 
-bool MigrationEngine::AdmissibleLocked(const RouteQueue& queue) const {
+bool MigrationEngine::admissible_locked_(const RouteQueue& queue) const {
     if (queue.inflight >= scheduler_.max_inflight_per_route) return false;
     auto device = device_inflight_.find(queue.route.destination_tiler);
     const size_t on_device =
@@ -339,7 +338,7 @@ bool MigrationEngine::AdmissibleLocked(const RouteQueue& queue) const {
     return on_device < scheduler_.max_inflight_per_device;
 }
 
-MigrationEngine::RouteQueue* MigrationEngine::SelectRouteLocked(
+MigrationEngine::RouteQueue* MigrationEngine::select_route_locked_(
     Clock::time_point now, const char** reason) {
     // Two passes: foreground first, then background. A warm-up batch must
     // never delay reclamation a writer is blocked on, and a single ordering
@@ -347,8 +346,8 @@ MigrationEngine::RouteQueue* MigrationEngine::SelectRouteLocked(
     // happened to be next in the rotation.
     for (int pass = 0; pass < 2; ++pass) {
         const MovementPriority wanted = pass == 0
-                                            ? MovementPriority::kForeground
-                                            : MovementPriority::kBackground;
+                                            ? MovementPriority::FOREGROUND
+                                            : MovementPriority::BACKGROUND;
         // Round-robin from where the last selection stopped, so a busy route
         // cannot hold every worker while its neighbours wait.
         for (size_t step = 0; step < route_order_.size(); ++step) {
@@ -358,8 +357,8 @@ MigrationEngine::RouteQueue* MigrationEngine::SelectRouteLocked(
             RouteQueue& queue = found->second;
             if (queue.items.empty()) continue;
             if (queue.items.front().request.priority != wanted) continue;
-            if (!ReadyLocked(queue, now, reason)) continue;
-            if (!AdmissibleLocked(queue)) continue;
+            if (!ready_locked_(queue, now, reason)) continue;
+            if (!admissible_locked_(queue)) continue;
             next_route_ = (index + 1) % route_order_.size();
             return &queue;
         }
@@ -379,7 +378,7 @@ size_t MigrationEngine::RunOnce() {
         RouteQueue* queue = nullptr;
         for (;;) {
             if (stopped_) return 0;
-            queue = SelectRouteLocked(clock_->Now(), &reason);
+            queue = select_route_locked_(clock_->Now(), &reason);
             if (queue != nullptr) break;
             // A route may be waiting only on its delay, so this cannot block
             // forever on the condition variable alone.

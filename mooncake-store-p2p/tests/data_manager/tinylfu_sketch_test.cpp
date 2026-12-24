@@ -117,12 +117,12 @@ TEST(TinyLFUSketchTest, FixedDecayFromCapacity) {
 
     // Exact boundary fits without saturating; one above saturates cleanly
     // without 64-bit multiplication wraparound.
-    constexpr size_t kMaxExactCap = std::numeric_limits<uint32_t>::max() /
-                                    FixedDecayPolicy::kDefaultSampleMultiplier;
-    EXPECT_EQ(FixedDecayPolicy::FromCapacity(kMaxExactCap).sample_size(),
+    constexpr size_t MAX_EXACT_CAP = std::numeric_limits<uint32_t>::max() /
+                                     FixedDecayPolicy::kDefaultSampleMultiplier;
+    EXPECT_EQ(FixedDecayPolicy::FromCapacity(MAX_EXACT_CAP).sample_size(),
               static_cast<uint32_t>(
-                  kMaxExactCap * FixedDecayPolicy::kDefaultSampleMultiplier));
-    EXPECT_EQ(FixedDecayPolicy::FromCapacity(kMaxExactCap + 1).sample_size(),
+                  MAX_EXACT_CAP * FixedDecayPolicy::kDefaultSampleMultiplier));
+    EXPECT_EQ(FixedDecayPolicy::FromCapacity(MAX_EXACT_CAP + 1).sample_size(),
               std::numeric_limits<uint32_t>::max());
     const size_t huge_cap = std::numeric_limits<size_t>::max() / 10 + 1;
     EXPECT_EQ(FixedDecayPolicy::FromCapacity(huge_cap).sample_size(),
@@ -156,15 +156,15 @@ TEST(TinyLFUSketchTest, AllSixteenNibblesReachableForPowerOfTwoCapacity) {
     // Regression: previously `cell = h % table_.size()` and `nibble = h & 15`
     // shared the low 4 bits for power-of-2 table sizes, leaving 15/16 nibbles
     // per 64-bit word permanently unreachable.
-    constexpr size_t kCap = 1024;
-    FrequencySketch s(kCap, /*sample_size=*/1'000'000);
+    constexpr size_t CAP = 1024;
+    FrequencySketch s(CAP, /*sample_size=*/1'000'000);
     for (uint64_t k = 1; k <= 50'000; ++k) {
         s.Increment(k);
     }
     const size_t nonzero_nibbles = s.NonZeroCounterCount();
-    // Previously at most kCap (6.25%) nibbles were reachable; with disjoint
-    // row-partitioned indexing nearly all 16 * kCap nibbles are populated.
-    EXPECT_GT(nonzero_nibbles, kCap * 15);
+    // Previously at most CAP (6.25%) nibbles were reachable; with disjoint
+    // row-partitioned indexing nearly all 16 * CAP nibbles are populated.
+    EXPECT_GT(nonzero_nibbles, CAP * 15);
 }
 
 TEST(TinyLFUSketchTest, DefaultAutoResetTriggersAndBoundsFalsePositives) {
@@ -172,27 +172,27 @@ TEST(TinyLFUSketchTest, DefaultAutoResetTriggersAndBoundsFalsePositives) {
     // increments (3.75 * cap) was strictly below default sample_size (10 *
     // cap), so auto-reset never triggered and unseen keys saturated to
     // warm/very-hot.
-    constexpr size_t kCap = 4096;
-    constexpr uint64_t kSampleSize = kCap * 10;
-    FrequencySketch s(kCap);  // default sample_size = 40,960
+    constexpr size_t CAP = 4096;
+    constexpr uint64_t SAMPLE_SIZE = CAP * 10;
+    FrequencySketch s(CAP);  // default sample_size = 40,960
     ASSERT_EQ(s.reset_count(), 0u);
 
-    for (uint64_t k = 1; k <= kSampleSize * 2; ++k) {
+    for (uint64_t k = 1; k <= SAMPLE_SIZE * 2; ++k) {
         s.IncrementAndEstimate(k);
     }
     EXPECT_GE(s.reset_count(), 2u);
 
     // Probe brand-new unseen keys: pre-reset load (~2.5 first cycle) must keep
     // false positives into warm (>=3) low and hot (>=8) zero.
-    constexpr uint64_t kProbes = 4000;
+    constexpr uint64_t PROBES = 4000;
     uint64_t fp_warm = 0;
     uint64_t fp_hot = 0;
-    for (uint64_t i = 0; i < kProbes; ++i) {
+    for (uint64_t i = 0; i < PROBES; ++i) {
         const uint32_t est = s.Estimate(10'000'000ULL + i);
         if (est >= 3) ++fp_warm;
         if (est >= 8) ++fp_hot;
     }
-    EXPECT_LT(fp_warm, kProbes / 10);  // < 10% warm FP (was ~99%+)
+    EXPECT_LT(fp_warm, PROBES / 10);  // < 10% warm FP (was ~99%+)
     EXPECT_EQ(fp_hot, 0u);
 }
 

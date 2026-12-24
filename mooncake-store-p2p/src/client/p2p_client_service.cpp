@@ -45,16 +45,16 @@ namespace mooncake {
 
 namespace {
 
-constexpr const char* kEtcdPrefix = "etcd://";
-constexpr const char* kRedisPrefix = "redis://";
-constexpr int kDefaultHeartbeatFailureThreshold = 10;
-constexpr int kMinHAHeartbeatFailureThreshold = 2;
-constexpr int kHeartbeatIntervalMs = 1000;
+constexpr const char* ETCD_PREFIX = "etcd://";
+constexpr const char* REDIS_PREFIX = "redis://";
+constexpr int DEFAULT_HEARTBEAT_FAILURE_THRESHOLD = 10;
+constexpr int MIN_HA_HEARTBEAT_FAILURE_THRESHOLD = 2;
+constexpr int HEARTBEAT_INTERVAL_MS = 1000;
 
 // Max retries when AsyncWriteRevoke or AsyncUnPinKey fails on the forward path
 // (e.g. after TE write failure, or read cleanup). LEASE_EXPIRED is treated as
 // success; a missing owner record is already OK (idempotent).
-constexpr int kRevokeRetryMaxCnt = 3;
+constexpr int REVOKE_RETRY_MAX_CNT = 3;
 
 }  // namespace
 
@@ -131,12 +131,14 @@ tl::expected<std::string, ErrorCode> P2PClientService::SerializeMetrics() {
     return str;
 }
 
-bool P2PClientService::IsHAMode(const std::string& master_server_entry) const {
-    return master_server_entry.rfind(kEtcdPrefix, 0) == 0 ||
-           master_server_entry.rfind(kRedisPrefix, 0) == 0;
+bool P2PClientService::is_ha_mode_(
+    const std::string& master_server_entry) const {
+    return master_server_entry.rfind(ETCD_PREFIX, 0) == 0 ||
+           master_server_entry.rfind(REDIS_PREFIX, 0) == 0;
 }
 
-void P2PClientService::SetMasterDiscoveryConfig(const P2PClientConfig& config) {
+void P2PClientService::set_master_discovery_config_(
+    const P2PClientConfig& config) {
     master_view_.reset();
     master_view_entry_.clear();
     master_discovery_config_.cluster_id = config.redis_cluster_id.empty()
@@ -151,19 +153,19 @@ void P2PClientService::SetMasterDiscoveryConfig(const P2PClientConfig& config) {
         config.redis_heartbeat_interval_sec;
 }
 
-ErrorCode P2PClientService::ResolveMasterAddress(
+ErrorCode P2PClientService::resolve_master_address_(
     const std::string& master_server_entry, std::string& master_address) {
     try {
         if (!master_view_ || master_view_entry_ != master_server_entry) {
             std::unique_ptr<P2PMasterView> view;
             ErrorCode connect_result = ErrorCode::INVALID_PARAMS;
-            if (master_server_entry.rfind(kEtcdPrefix, 0) == 0) {
+            if (master_server_entry.rfind(ETCD_PREFIX, 0) == 0) {
                 auto etcd_view = std::make_unique<P2PEtcdMasterView>(
                     master_discovery_config_.cluster_id);
                 connect_result = etcd_view->Connect(
-                    master_server_entry.substr(std::strlen(kEtcdPrefix)));
+                    master_server_entry.substr(std::strlen(ETCD_PREFIX)));
                 view = std::move(etcd_view);
-            } else if (master_server_entry.rfind(kRedisPrefix, 0) == 0) {
+            } else if (master_server_entry.rfind(REDIS_PREFIX, 0) == 0) {
                 if (master_discovery_config_.redis_db_index < 0 ||
                     master_discovery_config_.redis_master_view_ttl_sec <= 0 ||
                     master_discovery_config_.redis_heartbeat_interval_sec <=
@@ -176,7 +178,7 @@ ErrorCode P2PClientService::ResolveMasterAddress(
 #ifdef STORE_USE_REDIS
                 auto redis_view = std::make_unique<P2PRedisMasterView>(
                     master_discovery_config_.cluster_id,
-                    master_server_entry.substr(std::strlen(kRedisPrefix)),
+                    master_server_entry.substr(std::strlen(REDIS_PREFIX)),
                     master_discovery_config_.redis_password,
                     master_discovery_config_.redis_db_index,
                     master_discovery_config_.redis_master_view_ttl_sec,
@@ -218,11 +220,11 @@ ErrorCode P2PClientService::ResolveMasterAddress(
     return ErrorCode::INTERNAL_ERROR;
 }
 
-ErrorCode P2PClientService::ConnectToMaster(
+ErrorCode P2PClientService::connect_to_master_(
     const std::string& master_server_entry) {
-    if (IsHAMode(master_server_entry)) {
+    if (is_ha_mode_(master_server_entry)) {
         std::string master_address;
-        auto err = ResolveMasterAddress(master_server_entry, master_address);
+        auto err = resolve_master_address_(master_server_entry, master_address);
         if (err != ErrorCode::OK) {
             LOG(ERROR) << "Failed to resolve P2P master address";
             return err;
@@ -241,13 +243,13 @@ ErrorCode P2PClientService::ConnectToMaster(
     return error;
 }
 
-ErrorCode P2PClientService::StartHeartbeat() {
+ErrorCode P2PClientService::start_heartbeat_() {
     if (heartbeat_thread_.joinable()) {
         LOG(WARNING) << "Heartbeat thread already running, skip starting";
         return ErrorCode::OK;
     }
     try {
-        heartbeat_thread_ = std::thread([this] { HeartbeatThreadMain(); });
+        heartbeat_thread_ = std::thread([this] { heartbeat_thread_main_(); });
         return ErrorCode::OK;
     } catch (const std::exception& e) {
         LOG(ERROR) << "Failed to start P2P heartbeat thread: " << e.what();
@@ -257,10 +259,10 @@ ErrorCode P2PClientService::StartHeartbeat() {
     return ErrorCode::INTERNAL_ERROR;
 }
 
-void P2PClientService::HeartbeatThreadMain() {
-    const int max_heartbeat_fail_count = GetHeartbeatFailureThreshold();
-    const auto kHeartbeatInterval =
-        std::chrono::milliseconds(kHeartbeatIntervalMs);
+void P2PClientService::heartbeat_thread_main_() {
+    const int max_heartbeat_fail_count = get_heartbeat_failure_threshold_();
+    const auto HEARTBEAT_INTERVAL =
+        std::chrono::milliseconds(HEARTBEAT_INTERVAL_MS);
     LOG(INFO) << "P2P heartbeat thread start"
               << ", max_heartbeat_fail_count=" << max_heartbeat_fail_count
               << ", master_entry=" << master_server_entry_;
@@ -269,7 +271,7 @@ void P2PClientService::HeartbeatThreadMain() {
     while (true) {
         MutexLocker lk(&lifecycle_mutex_);
         lifecycle_cv_.wait(lk, [this, &heartbeat_fail_count] {
-            const auto state = GetServiceState();
+            const auto state = get_service_state_();
             if (state == P2PClientServiceState::INITIALIZING ||
                 state == P2PClientServiceState::LOCAL_ONLY) {
                 heartbeat_fail_count = 0;
@@ -277,18 +279,18 @@ void P2PClientService::HeartbeatThreadMain() {
             }
             return true;
         });
-        const auto state = GetServiceState();
+        const auto state = get_service_state_();
         if (state == P2PClientServiceState::STOPPING ||
             state == P2PClientServiceState::STOPPED) {
             return;
         }
         try {
-            auto result = master_client_.Heartbeat(build_heartbeat_request());
+            auto result = master_client_.Heartbeat(build_heartbeat_request_());
             if (result) {
                 heartbeat_fail_count = 0;
-                auto event = HandleHeartbeatResponse(*result);
+                auto event = handle_heartbeat_response_(*result);
                 if (event) {
-                    (void)HandleEventLocked(*event);
+                    (void)handle_event_locked_(*event);
                 }
             } else {
                 LOG(ERROR) << "Failed to send heartbeat to P2P master"
@@ -301,7 +303,7 @@ void P2PClientService::HeartbeatThreadMain() {
                     ++heartbeat_fail_count;
                 }
                 if (heartbeat_fail_count == max_heartbeat_fail_count &&
-                    HandleEventLocked(ClientEvent::MASTER_UNREACHABLE) ==
+                    handle_event_locked_(ClientEvent::MASTER_UNREACHABLE) ==
                         ErrorCode::OK) {
                     heartbeat_fail_count = 0;
                     continue;
@@ -314,12 +316,12 @@ void P2PClientService::HeartbeatThreadMain() {
             LOG(ERROR) << "Heartbeat processing threw unknown, client_id="
                        << client_id_;
         }
-        lifecycle_cv_.wait_for(lk, kHeartbeatInterval);
+        lifecycle_cv_.wait_for(lk, HEARTBEAT_INTERVAL);
     }
 }
 
 std::optional<P2PClientService::ClientEvent>
-P2PClientService::HandleHeartbeatResponse(
+P2PClientService::handle_heartbeat_response_(
     const P2PHeartbeatResponse& response) {
     const auto previous_view_version = view_version_.load();
     if (response.view_version != previous_view_version) {
@@ -332,7 +334,7 @@ P2PClientService::HandleHeartbeatResponse(
     }
     bool registration_required = false;
     for (const auto& task_result : response.task_results) {
-        if (HandleHeartbeatTaskResult(task_result)) {
+        if (handle_heartbeat_task_result_(task_result)) {
             registration_required = true;
         }
     }
@@ -344,9 +346,9 @@ P2PClientService::HandleHeartbeatResponse(
                 return ClientEvent::REGISTRATION_REQUIRED;
             }
             // A promoted master may already have our registration. Only
-            // EnterOnline can reset the view to an earlier epoch.
+            // enter_online_ can reset the view to an earlier epoch.
             if (response.view_version > previous_view_version &&
-                GetServiceState() == P2PClientServiceState::ONLINE) {
+                get_service_state_() == P2PClientServiceState::ONLINE) {
                 view_version_.store(response.view_version);
             }
             return ClientEvent::HEARTBEAT_HEALTHY;
@@ -358,7 +360,7 @@ P2PClientService::HandleHeartbeatResponse(
     }
 }
 
-bool P2PClientService::HandleHeartbeatTaskResult(
+bool P2PClientService::handle_heartbeat_task_result_(
     const HeartbeatTaskResult& task_result) {
     if (task_result.error != ErrorCode::OK) {
         LOG(ERROR) << "Failed to process heartbeat task"
@@ -385,8 +387,8 @@ bool P2PClientService::HandleHeartbeatTaskResult(
     return registration_required;
 }
 
-ErrorCode P2PClientService::ReconnectToMaster() {
-    auto error = ConnectToMaster(master_server_entry_);
+ErrorCode P2PClientService::reconnect_to_master_() {
+    auto error = connect_to_master_(master_server_entry_);
     if (error != ErrorCode::OK) {
         LOG(ERROR) << "Reconnect failed for " << master_server_entry_ << ": "
                    << toString(error);
@@ -396,21 +398,21 @@ ErrorCode P2PClientService::ReconnectToMaster() {
     return ErrorCode::OK;
 }
 
-int P2PClientService::GetHeartbeatFailureThreshold() const {
-    if (!IsHAMode(master_server_entry_) ||
-        master_server_entry_.rfind(kRedisPrefix, 0) != 0) {
-        return kDefaultHeartbeatFailureThreshold;
+int P2PClientService::get_heartbeat_failure_threshold_() const {
+    if (!is_ha_mode_(master_server_entry_) ||
+        master_server_entry_.rfind(REDIS_PREFIX, 0) != 0) {
+        return DEFAULT_HEARTBEAT_FAILURE_THRESHOLD;
     }
 
     const int ttl_sec = master_discovery_config_.redis_master_view_ttl_sec;
     if (ttl_sec <= 0) {
-        return kDefaultHeartbeatFailureThreshold;
+        return DEFAULT_HEARTBEAT_FAILURE_THRESHOLD;
     }
 
     const int64_t threshold =
-        static_cast<int64_t>(ttl_sec) * 1000 + kHeartbeatIntervalMs - 1;
-    return static_cast<int>(std::max<int>(kMinHAHeartbeatFailureThreshold,
-                                          threshold / kHeartbeatIntervalMs));
+        static_cast<int64_t>(ttl_sec) * 1000 + HEARTBEAT_INTERVAL_MS - 1;
+    return static_cast<int>(std::max<int>(MIN_HA_HEARTBEAT_FAILURE_THRESHOLD,
+                                          threshold / HEARTBEAT_INTERVAL_MS));
 }
 
 namespace {
@@ -477,7 +479,7 @@ P2PClientService::~P2PClientService() {
 }
 
 void P2PClientService::Stop() {
-    (void)HandleEvent(ClientEvent::STOP_REQUESTED);
+    (void)handle_event_(ClientEvent::STOP_REQUESTED);
 }
 
 void P2PClientService::Destroy() {
@@ -498,7 +500,7 @@ void P2PClientService::Destroy() {
     }
     data_manager_.reset();
 
-    const auto error = ReleaseLocalBuffer();
+    const auto error = release_local_buffer_();
     if (error != ErrorCode::OK) {
         LOG(ERROR) << "Destroy: local buffer release failed, error=" << error;
     }
@@ -506,7 +508,7 @@ void P2PClientService::Destroy() {
     LOG(INFO) << "P2PClientService::Destroy() — complete";
 }
 
-ErrorCode P2PClientService::ReleaseLocalBuffer() {
+ErrorCode P2PClientService::release_local_buffer_() {
     if (!local_buffer_allocator_) {
         return ErrorCode::OK;
     }
@@ -530,7 +532,7 @@ ErrorCode P2PClientService::ReleaseLocalBuffer() {
 
 ErrorCode P2PClientService::Init(const P2PClientConfig& config) {
     MutexLocker lk(&lifecycle_mutex_);
-    if (GetServiceState() != P2PClientServiceState::INITIALIZING ||
+    if (get_service_state_() != P2PClientServiceState::INITIALIZING ||
         heartbeat_thread_.joinable()) {
         LOG(ERROR) << "Cannot initialize an active or stopped P2P service";
         return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
@@ -551,7 +553,7 @@ ErrorCode P2PClientService::Init(const P2PClientConfig& config) {
     master_client_.SetHeartbeatRpcPort(config.heartbeat_rpc_port);
     // Reuse this entry when a LOCAL_ONLY service rejoins the cluster.
     master_server_entry_ = config.master_server_entry;
-    SetMasterDiscoveryConfig(config);
+    set_master_discovery_config_(config);
 
     // Validate runtime settings before starting any background service.
     if (!runtime_config_store_->loadFromJson(config.runtime_config_json)) {
@@ -561,24 +563,25 @@ ErrorCode P2PClientService::Init(const P2PClientConfig& config) {
     }
 
     // 1. Initialize transfer engine (local operation, no master dependency)
-    auto err = InitTransferEngine(config);
+    auto err = init_transfer_engine_(config);
     if (err != ErrorCode::OK) return err;
 
     // 2. Initialize the DataManager.
     //    Callbacks stay local until registration is published below.
-    err = InitStorage(config);
+    err = init_storage_(config);
     if (err != ErrorCode::OK) {
         LOG(ERROR) << "Failed to initialize storage";
         return err;
     }
 
     // 3. Initialize shared buffer allocator
-    constexpr size_t kDefaultHttpPoolSize = 64ULL * 1024 * 1024;
+    constexpr size_t DEFAULT_HTTP_POOL_SIZE = 64ULL * 1024 * 1024;
     size_t pool_size = config.local_buffer_size > 0 ? config.local_buffer_size
-                                                    : kDefaultHttpPoolSize;
-    err = InitLocalBufferAllocator(pool_size, config.protocol,
-                                   HugepageConfig::IsEnabledFromEnvironment() &&
-                                       config.protocol != "ascend");
+                                                    : DEFAULT_HTTP_POOL_SIZE;
+    err = init_local_buffer_allocator_(
+        pool_size, config.protocol,
+        HugepageConfig::IsEnabledFromEnvironment() &&
+            config.protocol != "ascend");
     if (err != ErrorCode::OK) {
         LOG(ERROR) << "Failed to allocate/register the P2P local buffer"
                    << ", error=" << err;
@@ -613,13 +616,13 @@ ErrorCode P2PClientService::Init(const P2PClientConfig& config) {
     }
 
     const auto recovery_mode =
-        config.master_server_entry.rfind(kRedisPrefix, 0) == 0
-            ? MetadataRecoveryWorker::RecoveryMode::RegisterOnly
-            : MetadataRecoveryWorker::RecoveryMode::FullMetadataSync;
+        config.master_server_entry.rfind(REDIS_PREFIX, 0) == 0
+            ? MetadataRecoveryWorker::RecoveryMode::REGISTER_ONLY
+            : MetadataRecoveryWorker::RecoveryMode::FULL_METADATA_SYNC;
     recovery_worker_ = std::make_unique<MetadataRecoveryWorker>(
         *data_manager_, async_route_notifier_.get(),
         [this](std::string_view key, const UUID& tier_id, size_t size) {
-            return SyncAddReplica(key, tier_id, size);
+            return sync_add_replica_(key, tier_id, size);
         },
         recovery_mode);
 
@@ -653,16 +656,17 @@ ErrorCode P2PClientService::Init(const P2PClientConfig& config) {
     if (metrics_) {
         metrics_->StartMetricReporting(config.metric_report_interval_seconds);
     }
-    StartHttpServer();
+    start_http_server_();
 
-    return HandleEventLocked(config.start_local_only
-                                 ? ClientEvent::INITIALIZE_LOCAL
-                                 : ClientEvent::INITIALIZE_ONLINE);
+    return handle_event_locked_(config.start_local_only
+                                    ? ClientEvent::INITIALIZE_LOCAL
+                                    : ClientEvent::INITIALIZE_ONLINE);
 }
 
-ErrorCode P2PClientService::InitTransferEngine(const P2PClientConfig& config) {
+ErrorCode P2PClientService::init_transfer_engine_(
+    const P2PClientConfig& config) {
     auto [host, port, device_suffix] =
-        ParseTransferEngineAddress(config.local_hostname);
+        parse_transfer_engine_address_(config.local_hostname);
     std::unique_ptr<AutoPortBinder> binder;
     auto engine = config.transfer_engine;
     if (engine) {
@@ -685,9 +689,9 @@ ErrorCode P2PClientService::InitTransferEngine(const P2PClientConfig& config) {
             // Destroy the candidate before releasing its port and waiting.
             std::unique_ptr<AutoPortBinder> reservation;
             ErrorCode error;
-            engine = CreateTransferEngine(config, host, device_suffix,
-                                          auto_port ? &ports : nullptr,
-                                          reservation, error);
+            engine = create_transfer_engine_(config, host, device_suffix,
+                                             auto_port ? &ports : nullptr,
+                                             reservation, error);
             if (engine) {
                 binder = std::move(reservation);
                 break;
@@ -720,7 +724,7 @@ ErrorCode P2PClientService::InitTransferEngine(const P2PClientConfig& config) {
     return ErrorCode::OK;
 }
 
-std::shared_ptr<TransferEngine> P2PClientService::CreateTransferEngine(
+std::shared_ptr<TransferEngine> P2PClientService::create_transfer_engine_(
     const P2PClientConfig& config, const std::string& host,
     const std::string& device_suffix, const ClientAutoPortConfig* auto_ports,
     std::unique_ptr<AutoPortBinder>& reservation, ErrorCode& error) const {
@@ -828,7 +832,7 @@ std::shared_ptr<TransferEngine> P2PClientService::CreateTransferEngine(
 }
 
 std::tuple<std::string, uint16_t, std::string>
-P2PClientService::ParseTransferEngineAddress(const std::string& hostname) {
+P2PClientService::parse_transfer_engine_address_(const std::string& hostname) {
     auto [is_ipv6, host, suffix] = extractIPv6HostAndPort(hostname);
     if (!is_ipv6) {
         const auto colon = hostname.find(':');
@@ -851,7 +855,7 @@ std::string P2PClientService::local_endpoint() const {
     return buildHostNameWithPort(local_ip_, te_port_);
 }
 
-ErrorCode P2PClientService::InitStorage(const P2PClientConfig& config) {
+ErrorCode P2PClientService::init_storage_(const P2PClientConfig& config) {
     auto options = ParseDataManagerOptions(config.tiered_backend_config);
     if (!options) {
         LOG(ERROR) << "Invalid DataManager configuration: " << options.error();
@@ -871,13 +875,13 @@ ErrorCode P2PClientService::InitStorage(const P2PClientConfig& config) {
         config.p2p_key_lease_scan_interval_ms;
 
     MetadataCallbacks callbacks;
-    callbacks.add_replica = BuildAddReplicaCallback();
-    callbacks.remove_replica = BuildRemoveReplicaCallback();
-    callbacks.segment_sync = BuildSegmentSyncCallback();
+    callbacks.add_replica = build_add_replica_callback_();
+    callbacks.remove_replica = build_remove_replica_callback_();
+    callbacks.segment_sync = build_segment_sync_callback_();
     // Remove stale replicas from master when a read misses locally.
     callbacks.rectify_route = [this](std::string_view key,
                                      std::optional<UUID> tier_id) {
-        if (GetServiceState() != P2PClientServiceState::ONLINE) {
+        if (get_service_state_() != P2PClientServiceState::ONLINE) {
             return;
         }
         if (async_route_notifier_) {
@@ -905,9 +909,9 @@ ErrorCode P2PClientService::InitStorage(const P2PClientConfig& config) {
                 for (const auto& tv : tier_views) {
                     segment_ids.push_back(tv.id);
                 }
-                SyncBatchRemoveReplica(key, std::move(segment_ids));
+                sync_batch_remove_replica_(key, std::move(segment_ids));
             } else {
-                SyncRemoveReplica(key, *tier_id);
+                sync_remove_replica_(key, *tier_id);
             }
         }
     };
@@ -937,7 +941,7 @@ ErrorCode P2PClientService::InitStorage(const P2PClientConfig& config) {
     return ErrorCode::OK;
 }
 
-ErrorCode P2PClientService::InitLocalBufferAllocator(
+ErrorCode P2PClientService::init_local_buffer_allocator_(
     size_t pool_size, const std::string& protocol, bool use_hugepage) {
     if (pool_size == 0) {
         LOG(INFO) << "Local buffer size is 0, skip registering local memory";
@@ -973,7 +977,7 @@ ErrorCode P2PClientService::InitLocalBufferAllocator(
 // Memory registration
 // ============================================================================
 
-bool P2PClientService::TransferBufferNeedsRemoteAccess() const {
+bool P2PClientService::transfer_buffer_needs_remote_access_() const {
     // REVERSE uses the request buffer on the peer. Local TE copies also use
     // it as a target on the local segment, which can require an RDMA rkey.
     return transfer_direction_mode_ == TransferDirectionMode::REVERSE ||
@@ -984,14 +988,14 @@ tl::expected<void, ErrorCode> P2PClientService::RegisterTransferBuffer(
     void* addr, size_t length, const std::string& location,
     bool update_metadata) {
     return RegisterLocalMemory(addr, length, location,
-                               TransferBufferNeedsRemoteAccess(),
+                               transfer_buffer_needs_remote_access_(),
                                update_metadata);
 }
 
 tl::expected<void, ErrorCode> P2PClientService::RegisterLocalMemory(
     void* addr, size_t length, const std::string& location,
     bool remote_accessible, bool update_metadata) {
-    auto guard = AcquireInflightGuard();
+    auto guard = acquire_inflight_guard_();
     if (!guard.is_valid()) {
         LOG(ERROR) << "Cannot register memory during shutdown";
         return tl::unexpected(ErrorCode::SHUTTING_DOWN);
@@ -1037,33 +1041,33 @@ tl::expected<void, ErrorCode> P2PClientService::unregisterLocalMemory(
     return {};
 }
 
-AddReplicaCallback P2PClientService::BuildAddReplicaCallback() {
+AddReplicaCallback P2PClientService::build_add_replica_callback_() {
     return [this](std::string_view key, const UUID& tier_id,
                   size_t size) -> tl::expected<void, ErrorCode> {
-        if (GetServiceState() != P2PClientServiceState::ONLINE) {
+        if (get_service_state_() != P2PClientServiceState::ONLINE) {
             return {};
         }
         if (async_route_notifier_) {
             return async_route_notifier_->EnqueueAdd(key, tier_id, size);
         }
-        return SyncAddReplica(key, tier_id, size);
+        return sync_add_replica_(key, tier_id, size);
     };
 }
 
-RemoveReplicaCallback P2PClientService::BuildRemoveReplicaCallback() {
+RemoveReplicaCallback P2PClientService::build_remove_replica_callback_() {
     return [this](std::string_view key,
                   const UUID& tier_id) -> tl::expected<void, ErrorCode> {
-        if (GetServiceState() != P2PClientServiceState::ONLINE) {
+        if (get_service_state_() != P2PClientServiceState::ONLINE) {
             return {};
         }
         if (async_route_notifier_) {
             return async_route_notifier_->EnqueueRemove(key, tier_id);
         }
-        return SyncRemoveReplica(key, tier_id);
+        return sync_remove_replica_(key, tier_id);
     };
 }
 
-tl::expected<void, ErrorCode> P2PClientService::SyncAddReplica(
+tl::expected<void, ErrorCode> P2PClientService::sync_add_replica_(
     std::string_view key, const UUID& tier_id, size_t size) {
     P2PPublishRouteRequest req;
     req.key = key;
@@ -1079,7 +1083,7 @@ tl::expected<void, ErrorCode> P2PClientService::SyncAddReplica(
     return {};
 }
 
-tl::expected<void, ErrorCode> P2PClientService::SyncRemoveReplica(
+tl::expected<void, ErrorCode> P2PClientService::sync_remove_replica_(
     std::string_view key, const UUID& tier_id) {
     P2PWithdrawRouteRequest req;
     req.key = key;
@@ -1095,8 +1099,8 @@ tl::expected<void, ErrorCode> P2PClientService::SyncRemoveReplica(
 }
 
 std::vector<tl::expected<void, ErrorCode>>
-P2PClientService::SyncBatchRemoveReplica(std::string_view key,
-                                         std::vector<UUID> segment_ids) {
+P2PClientService::sync_batch_remove_replica_(std::string_view key,
+                                             std::vector<UUID> segment_ids) {
     P2PBatchWithdrawRouteRequest req;
     req.key = key;
     req.client_id = client_id_;
@@ -1112,12 +1116,12 @@ P2PClientService::SyncBatchRemoveReplica(std::string_view key,
     return results;
 }
 
-SegmentSyncCallback P2PClientService::BuildSegmentSyncCallback() {
+SegmentSyncCallback P2PClientService::build_segment_sync_callback_() {
     return [this](const P2PSegment& segment,
                   bool mount) -> tl::expected<void, ErrorCode> {
         // Initial registration includes all segments. Later re-registration
         // reports the current set after a degraded/local-only interval.
-        if (GetServiceState() != P2PClientServiceState::ONLINE) {
+        if (get_service_state_() != P2PClientServiceState::ONLINE) {
             LOG(INFO) << "Skipping segment sync while local-only: id="
                       << segment.id << ", name=" << segment.name;
             return {};
@@ -1152,10 +1156,10 @@ SegmentSyncCallback P2PClientService::BuildSegmentSyncCallback() {
 // Heartbeat & Registration
 // ============================================================================
 
-P2PHeartbeatRequest P2PClientService::build_heartbeat_request() {
+P2PHeartbeatRequest P2PClientService::build_heartbeat_request_() {
     P2PHeartbeatRequest req;
     req.client_id = client_id_;
-    req.service_state = GetServiceState();
+    req.service_state = get_service_state_();
 
     if (data_manager_ != nullptr) {
         SyncSegmentMetaParam param;
@@ -1181,7 +1185,7 @@ P2PHeartbeatRequest P2PClientService::build_heartbeat_request() {
     return req;
 }
 
-std::vector<P2PSegment> P2PClientService::CollectTierSegments() const {
+std::vector<P2PSegment> P2PClientService::collect_tier_segments_() const {
     std::vector<P2PSegment> segments;
     if (data_manager_ == nullptr) {
         return segments;
@@ -1203,9 +1207,9 @@ std::vector<P2PSegment> P2PClientService::CollectTierSegments() const {
     return segments;
 }
 
-tl::expected<ViewVersionId, ErrorCode> P2PClientService::RegisterClient() {
+tl::expected<ViewVersionId, ErrorCode> P2PClientService::register_client_() {
     MutexLocker lk(&lifecycle_mutex_);
-    auto error = HandleEventLocked(ClientEvent::REGISTER_REQUESTED);
+    auto error = handle_event_locked_(ClientEvent::REGISTER_REQUESTED);
     if (error != ErrorCode::OK) {
         LOG(ERROR) << "RegisterClient failed, client_id=" << client_id_
                    << ", state=" << GetHealthStatus() << ", error=" << error;
@@ -1216,7 +1220,7 @@ tl::expected<ViewVersionId, ErrorCode> P2PClientService::RegisterClient() {
 
 tl::expected<void, ErrorCode> P2PClientService::UnregisterClient() {
     MutexLocker lk(&lifecycle_mutex_);
-    auto error = HandleEventLocked(ClientEvent::UNREGISTER_REQUESTED);
+    auto error = handle_event_locked_(ClientEvent::UNREGISTER_REQUESTED);
     if (error != ErrorCode::OK) {
         LOG(ERROR) << "UnregisterClient failed, client_id=" << client_id_
                    << ", state=" << GetHealthStatus() << ", error=" << error;
@@ -1225,10 +1229,11 @@ tl::expected<void, ErrorCode> P2PClientService::UnregisterClient() {
     return {};
 }
 
-tl::expected<ViewVersionId, ErrorCode> P2PClientService::InnerRegisterClient() {
+tl::expected<ViewVersionId, ErrorCode>
+P2PClientService::inner_register_client_() {
     P2PRegisterClientRequest req;
     req.client_id = client_id_;
-    req.segments = CollectTierSegments();
+    req.segments = collect_tier_segments_();
     req.ip_address = local_ip_;
     req.rpc_port = client_rpc_port_;
     auto result = master_client_.RegisterClient(req);
@@ -1243,12 +1248,12 @@ tl::expected<
     std::unordered_map<UUID, std::vector<std::string>, boost::hash<UUID>>,
     ErrorCode>
 P2PClientService::BatchQueryIp(const std::vector<UUID>& client_ids) {
-    auto guard = AcquireInflightGuard();
+    auto guard = acquire_inflight_guard_();
     if (!guard.is_valid()) {
         LOG(ERROR) << "client is shutting down";
         return tl::make_unexpected(ErrorCode::SHUTTING_DOWN);
     }
-    if (IsLocalService()) {
+    if (is_local_service_()) {
         LOG(ERROR) << "Master query unavailable in " << GetHealthStatus();
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
@@ -1262,12 +1267,12 @@ P2PClientService::BatchQueryIp(const std::vector<UUID>& client_ids) {
 tl::expected<std::unordered_map<std::string, std::vector<P2PRouteDescriptor>>,
              ErrorCode>
 P2PClientService::QueryByRegex(const std::string& regex) {
-    auto guard = AcquireInflightGuard();
+    auto guard = acquire_inflight_guard_();
     if (!guard.is_valid()) {
         LOG(ERROR) << "client is shutting down";
         return tl::make_unexpected(ErrorCode::SHUTTING_DOWN);
     }
-    if (IsLocalService()) {
+    if (is_local_service_()) {
         LOG(ERROR) << "Master query unavailable in " << GetHealthStatus();
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
@@ -1286,9 +1291,9 @@ P2PClientService::QueryByRegex(const std::string& regex) {
 // Service state and metadata recovery orchestration
 // ============================================================================
 
-void P2PClientService::PublishServiceState(P2PClientServiceState state,
-                                           const char* reason) {
-    const auto old = GetServiceState();
+void P2PClientService::publish_service_state_(P2PClientServiceState state,
+                                              const char* reason) {
+    const auto old = get_service_state_();
     if (old == state) {
         return;
     }
@@ -1298,11 +1303,11 @@ void P2PClientService::PublishServiceState(P2PClientServiceState state,
     lifecycle_cv_.notify_all();
 }
 
-bool P2PClientService::IsLocalService() const {
-    return GetServiceState() != P2PClientServiceState::ONLINE;
+bool P2PClientService::is_local_service_() const {
+    return get_service_state_() != P2PClientServiceState::ONLINE;
 }
 
-ErrorCode P2PClientService::StopClusterResources(bool unregister) {
+ErrorCode P2PClientService::stop_cluster_resources_(bool unregister) {
     if (recovery_worker_) {
         recovery_worker_->Stop();
     }
@@ -1320,19 +1325,20 @@ ErrorCode P2PClientService::StopClusterResources(bool unregister) {
     return ErrorCode::OK;
 }
 
-ErrorCode P2PClientService::EnterOnline(P2PClientServiceState rollback_state) {
+ErrorCode P2PClientService::enter_online_(
+    P2PClientServiceState rollback_state) {
     // TODO: Reconcile Master's routes with local
     // replicas after metadata loss, even if the client entry survives.
     // Non-Redis rejoin already replays replicas, but pre-registration writes
     // and Redis-mode DEGRADED/LOCAL_ONLY writes remain uncovered. Also repair
     // routes removed by delayed cleanup callbacks after re-registration.
-    const auto origin = GetServiceState();
-    auto error = ConnectToMaster(master_server_entry_);
+    const auto origin = get_service_state_();
+    auto error = connect_to_master_(master_server_entry_);
     if (error != ErrorCode::OK) {
         LOG(ERROR) << "Cluster join could not connect to Master: " << error;
         if (origin == P2PClientServiceState::INITIALIZING) {
             const auto degrade_error =
-                EnterDegraded("initial Master connection failed");
+                enter_degraded_("initial Master connection failed");
             if (degrade_error != ErrorCode::OK) {
                 LOG(ERROR) << "EnterOnline: failed to enter DEGRADED, error="
                            << degrade_error;
@@ -1341,13 +1347,13 @@ ErrorCode P2PClientService::EnterOnline(P2PClientServiceState rollback_state) {
         }
         return error;
     }
-    auto registration = InnerRegisterClient();
+    auto registration = inner_register_client_();
     if (!registration) {
         LOG(ERROR) << "EnterOnline: registration failed, client_id="
                    << client_id_ << ", error=" << registration.error();
         if (origin == P2PClientServiceState::INITIALIZING) {
             const auto degrade_error =
-                EnterDegraded("initial registration failed");
+                enter_degraded_("initial registration failed");
             if (degrade_error != ErrorCode::OK) {
                 LOG(ERROR) << "EnterOnline: failed to enter DEGRADED, error="
                            << degrade_error;
@@ -1361,8 +1367,8 @@ ErrorCode P2PClientService::EnterOnline(P2PClientServiceState rollback_state) {
         if (error != ErrorCode::OK) {
             LOG(ERROR) << "EnterOnline: notifier startup failed, error="
                        << error;
-            PublishServiceState(rollback_state, "notifier startup failed");
-            auto cleanup_error = StopClusterResources(/*unregister=*/true);
+            publish_service_state_(rollback_state, "notifier startup failed");
+            auto cleanup_error = stop_cluster_resources_(/*unregister=*/true);
             if (cleanup_error != ErrorCode::OK) {
                 LOG(ERROR)
                     << "EnterOnline: notifier startup rollback failed, error="
@@ -1372,15 +1378,15 @@ ErrorCode P2PClientService::EnterOnline(P2PClientServiceState rollback_state) {
         }
     }
     view_version_ = *registration;
-    PublishServiceState(P2PClientServiceState::ONLINE,
-                        "registration confirmed");
+    publish_service_state_(P2PClientServiceState::ONLINE,
+                           "registration confirmed");
     if (origin != P2PClientServiceState::INITIALIZING) {
         error = recovery_worker_->Start();
         if (error != ErrorCode::OK) {
             LOG(ERROR) << "EnterOnline: recovery startup failed, error="
                        << error;
-            PublishServiceState(rollback_state, "recovery startup failed");
-            auto cleanup_error = StopClusterResources(/*unregister=*/true);
+            publish_service_state_(rollback_state, "recovery startup failed");
+            auto cleanup_error = stop_cluster_resources_(/*unregister=*/true);
             if (cleanup_error != ErrorCode::OK) {
                 LOG(ERROR)
                     << "EnterOnline: recovery startup rollback failed, error="
@@ -1392,36 +1398,38 @@ ErrorCode P2PClientService::EnterOnline(P2PClientServiceState rollback_state) {
     return ErrorCode::OK;
 }
 
-ErrorCode P2PClientService::EnterLocalOnly() {
-    const bool was_online = GetServiceState() == P2PClientServiceState::ONLINE;
-    PublishServiceState(P2PClientServiceState::LOCAL_ONLY, "manual unregister");
-    auto error = StopClusterResources(/*unregister=*/was_online);
+ErrorCode P2PClientService::enter_local_only_() {
+    const bool was_online =
+        get_service_state_() == P2PClientServiceState::ONLINE;
+    publish_service_state_(P2PClientServiceState::LOCAL_ONLY,
+                           "manual unregister");
+    auto error = stop_cluster_resources_(/*unregister=*/was_online);
     if (error != ErrorCode::OK) {
         LOG(ERROR) << "EnterLocalOnly: cluster cleanup failed, error=" << error;
     }
     return error;
 }
 
-ErrorCode P2PClientService::EnterDegraded(const char* reason) {
-    if (GetServiceState() == P2PClientServiceState::DEGRADED) {
+ErrorCode P2PClientService::enter_degraded_(const char* reason) {
+    if (get_service_state_() == P2PClientServiceState::DEGRADED) {
         return ErrorCode::OK;
     }
-    PublishServiceState(P2PClientServiceState::DEGRADED, reason);
-    auto error = StopClusterResources(/*unregister=*/false);
+    publish_service_state_(P2PClientServiceState::DEGRADED, reason);
+    auto error = stop_cluster_resources_(/*unregister=*/false);
     if (error != ErrorCode::OK) {
         LOG(ERROR) << "EnterDegraded: cluster cleanup failed, error=" << error;
     }
     return error;
 }
 
-ErrorCode P2PClientService::HandleEvent(ClientEvent event) {
+ErrorCode P2PClientService::handle_event_(ClientEvent event) {
     if (event != ClientEvent::STOP_REQUESTED) {
         MutexLocker lk(&lifecycle_mutex_);
-        return HandleEventLocked(event);
+        return handle_event_locked_(event);
     }
 
     // Shutdown joins threads and drains handlers outside lifecycle_mutex_.
-    auto error = HandleStopEvent();
+    auto error = handle_stop_event_();
     if (error != ErrorCode::OK) {
         LOG(ERROR) << "Client stop event failed, client_id=" << client_id_
                    << ", state=" << GetHealthStatus() << ", error=" << error;
@@ -1429,24 +1437,24 @@ ErrorCode P2PClientService::HandleEvent(ClientEvent event) {
     return error;
 }
 
-ErrorCode P2PClientService::HandleEventLocked(ClientEvent event) {
-    const auto state = GetServiceState();
+ErrorCode P2PClientService::handle_event_locked_(ClientEvent event) {
+    const auto state = get_service_state_();
     ErrorCode error = ErrorCode::INTERNAL_ERROR;
     switch (event) {
         case ClientEvent::INITIALIZE_LOCAL:
         case ClientEvent::INITIALIZE_ONLINE:
-            error = HandleInitializeEventLocked(event);
+            error = handle_initialize_event_locked_(event);
             break;
         case ClientEvent::REGISTER_REQUESTED:
-            error = HandleRegisterEventLocked();
+            error = handle_register_event_locked_();
             break;
         case ClientEvent::UNREGISTER_REQUESTED:
-            error = HandleUnregisterEventLocked();
+            error = handle_unregister_event_locked_();
             break;
         case ClientEvent::HEARTBEAT_HEALTHY:
         case ClientEvent::REGISTRATION_REQUIRED:
         case ClientEvent::MASTER_UNREACHABLE:
-            error = HandleHeartbeatEventLocked(event);
+            error = handle_heartbeat_event_locked_(event);
             break;
         case ClientEvent::STOP_REQUESTED:
             LOG(ERROR) << "Stop requires the unlocked event entry";
@@ -1466,29 +1474,29 @@ ErrorCode P2PClientService::HandleEventLocked(ClientEvent event) {
     return error;
 }
 
-ErrorCode P2PClientService::HandleInitializeEventLocked(ClientEvent event) {
-    if (GetServiceState() != P2PClientServiceState::INITIALIZING) {
+ErrorCode P2PClientService::handle_initialize_event_locked_(ClientEvent event) {
+    if (get_service_state_() != P2PClientServiceState::INITIALIZING) {
         LOG(ERROR) << "Cannot initialize in state " << GetHealthStatus();
         return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
     }
-    auto error = StartHeartbeat();
+    auto error = start_heartbeat_();
     if (error != ErrorCode::OK) {
         LOG(ERROR) << "Initialization: heartbeat startup failed, error="
                    << error;
         return error;
     }
     if (event == ClientEvent::INITIALIZE_LOCAL) {
-        PublishServiceState(P2PClientServiceState::LOCAL_ONLY,
-                            "local initialization completed");
+        publish_service_state_(P2PClientServiceState::LOCAL_ONLY,
+                               "local initialization completed");
         return ErrorCode::OK;
     } else {
-        error = EnterOnline(P2PClientServiceState::INITIALIZING);
+        error = enter_online_(P2PClientServiceState::INITIALIZING);
         if (error == ErrorCode::OK) {
             return ErrorCode::OK;
         } else {
             LOG(ERROR) << "Initialization: cluster join failed, state="
                        << GetHealthStatus() << ", error=" << error;
-            if (GetServiceState() == P2PClientServiceState::DEGRADED) {
+            if (get_service_state_() == P2PClientServiceState::DEGRADED) {
                 return ErrorCode::OK;
             } else {
                 return error;
@@ -1497,8 +1505,8 @@ ErrorCode P2PClientService::HandleInitializeEventLocked(ClientEvent event) {
     }
 }
 
-ErrorCode P2PClientService::HandleRegisterEventLocked() {
-    const auto state = GetServiceState();
+ErrorCode P2PClientService::handle_register_event_locked_() {
+    const auto state = get_service_state_();
     if (state == P2PClientServiceState::ONLINE) {
         return ErrorCode::OK;
     } else if (state == P2PClientServiceState::INITIALIZING) {
@@ -1510,7 +1518,7 @@ ErrorCode P2PClientService::HandleRegisterEventLocked() {
         return ErrorCode::SHUTTING_DOWN;
     } else if (state == P2PClientServiceState::LOCAL_ONLY ||
                state == P2PClientServiceState::DEGRADED) {
-        auto error = EnterOnline(P2PClientServiceState::LOCAL_ONLY);
+        auto error = enter_online_(P2PClientServiceState::LOCAL_ONLY);
         if (error != ErrorCode::OK) {
             LOG(ERROR) << "Register event: cluster join failed, error="
                        << error;
@@ -1522,8 +1530,8 @@ ErrorCode P2PClientService::HandleRegisterEventLocked() {
     }
 }
 
-ErrorCode P2PClientService::HandleUnregisterEventLocked() {
-    const auto state = GetServiceState();
+ErrorCode P2PClientService::handle_unregister_event_locked_() {
+    const auto state = get_service_state_();
     if (state == P2PClientServiceState::LOCAL_ONLY) {
         return ErrorCode::OK;
     } else if (state == P2PClientServiceState::INITIALIZING) {
@@ -1535,7 +1543,7 @@ ErrorCode P2PClientService::HandleUnregisterEventLocked() {
         return ErrorCode::SHUTTING_DOWN;
     } else if (state == P2PClientServiceState::ONLINE ||
                state == P2PClientServiceState::DEGRADED) {
-        auto error = EnterLocalOnly();
+        auto error = enter_local_only_();
         if (error != ErrorCode::OK) {
             LOG(ERROR) << "Unregister event: cluster leave failed, error="
                        << error;
@@ -1548,8 +1556,8 @@ ErrorCode P2PClientService::HandleUnregisterEventLocked() {
     }
 }
 
-ErrorCode P2PClientService::HandleHeartbeatEventLocked(ClientEvent event) {
-    const auto state = GetServiceState();
+ErrorCode P2PClientService::handle_heartbeat_event_locked_(ClientEvent event) {
+    const auto state = get_service_state_();
     if (state == P2PClientServiceState::LOCAL_ONLY ||
         state == P2PClientServiceState::STOPPING ||
         state == P2PClientServiceState::STOPPED) {
@@ -1565,22 +1573,22 @@ ErrorCode P2PClientService::HandleHeartbeatEventLocked(ClientEvent event) {
     switch (event) {
         case ClientEvent::MASTER_UNREACHABLE:
             error =
-                EnterDegraded("Master heartbeat failure threshold exceeded");
+                enter_degraded_("Master heartbeat failure threshold exceeded");
             if (error == ErrorCode::OK) {
-                error = ReconnectToMaster();
+                error = reconnect_to_master_();
             }
             break;
         case ClientEvent::REGISTRATION_REQUIRED:
             // Stop publishing metadata until Master confirms registration.
             error =
-                EnterDegraded("Master is missing client or segment metadata");
+                enter_degraded_("Master is missing client or segment metadata");
             if (error == ErrorCode::OK) {
-                error = EnterOnline(P2PClientServiceState::DEGRADED);
+                error = enter_online_(P2PClientServiceState::DEGRADED);
             }
             break;
         case ClientEvent::HEARTBEAT_HEALTHY:
             if (state == P2PClientServiceState::DEGRADED) {
-                error = EnterOnline(P2PClientServiceState::DEGRADED);
+                error = enter_online_(P2PClientServiceState::DEGRADED);
             }
             break;
         default:
@@ -1595,22 +1603,22 @@ ErrorCode P2PClientService::HandleHeartbeatEventLocked(ClientEvent event) {
     return error;
 }
 
-ErrorCode P2PClientService::HandleStopEvent() {
+ErrorCode P2PClientService::handle_stop_event_() {
     std::thread heartbeat;
     P2PClientServiceState previous_state;
     {
         MutexLocker lk(&lifecycle_mutex_);
-        previous_state = GetServiceState();
+        previous_state = get_service_state_();
         if (previous_state == P2PClientServiceState::STOPPING) {
             lifecycle_cv_.wait(lk, [this] {
-                return GetServiceState() == P2PClientServiceState::STOPPED;
+                return get_service_state_() == P2PClientServiceState::STOPPED;
             });
             return ErrorCode::OK;
         }
         if (previous_state == P2PClientServiceState::STOPPED) {
             return ErrorCode::OK;
         }
-        PublishServiceState(P2PClientServiceState::STOPPING, "shutdown");
+        publish_service_state_(P2PClientServiceState::STOPPING, "shutdown");
         local_inflight_tracker_.Close();
         heartbeat = std::move(heartbeat_thread_);
     }
@@ -1621,12 +1629,12 @@ ErrorCode P2PClientService::HandleStopEvent() {
     }
     // HTTP handlers may need lifecycle_mutex_ to reject a late registration.
     local_inflight_tracker_.Wait();
-    StopHttpServer();
+    stop_http_server_();
     ErrorCode error = ErrorCode::OK;
     {
         MutexLocker lk(&lifecycle_mutex_);
-        error = StopClusterResources(previous_state ==
-                                     P2PClientServiceState::ONLINE);
+        error = stop_cluster_resources_(previous_state ==
+                                        P2PClientServiceState::ONLINE);
         if (error != ErrorCode::OK) {
             LOG(ERROR) << "Stop event: cluster cleanup failed, error=" << error;
         }
@@ -1647,14 +1655,14 @@ ErrorCode P2PClientService::HandleStopEvent() {
     }
     {
         MutexLocker lk(&lifecycle_mutex_);
-        PublishServiceState(P2PClientServiceState::STOPPED,
-                            "shutdown completed");
+        publish_service_state_(P2PClientServiceState::STOPPED,
+                               "shutdown completed");
     }
     LOG(INFO) << "P2PClientService::Stop() — complete";
     return error;
 }
 
-void P2PClientService::RecordLocalInflight(bool entering) {
+void P2PClientService::record_local_inflight_(bool entering) {
     if (!metrics_) return;
     if (entering) {
         metrics_->total_request.inflight.inc();
@@ -1664,13 +1672,13 @@ void P2PClientService::RecordLocalInflight(bool entering) {
 }
 
 std::string P2PClientService::GetHealthStatus() const {
-    const auto state = GetServiceState();
+    const auto state = get_service_state_();
     return state == P2PClientServiceState::INITIALIZING ? "INITIALIZING"
                                                         : toString(state);
 }
 
 DummyClientStatus P2PClientService::GetServiceStatus() const {
-    switch (GetServiceState()) {
+    switch (get_service_state_()) {
         case P2PClientServiceState::ONLINE:
         case P2PClientServiceState::DEGRADED:
         case P2PClientServiceState::LOCAL_ONLY:
@@ -1757,7 +1765,7 @@ tl::expected<void, ErrorCode> P2PClientService::Put(
                    ? ErrorCode::INVALID_PARAMS
                    : error;
     };
-    return BatchPutImpl({key}, slices, config, prepare).front();
+    return batch_put_impl_({key}, slices, config, prepare).front();
 }
 
 std::vector<tl::expected<void, ErrorCode>> P2PClientService::BatchPut(
@@ -1765,8 +1773,8 @@ std::vector<tl::expected<void, ErrorCode>> P2PClientService::BatchPut(
     std::vector<std::vector<Slice>>& batched_slices,
     const std::optional<P2PWriteRouteConfig>& config_opt) {
     // The caller already owns registered slices. No allocation or copy.
-    return BatchPutImpl(keys, batched_slices, config_opt,
-                        [](auto&) { return ErrorCode::OK; });
+    return batch_put_impl_(keys, batched_slices, config_opt,
+                           [](auto&) { return ErrorCode::OK; });
 }
 
 std::vector<tl::expected<void, ErrorCode>> P2PClientService::BatchPut(
@@ -1794,7 +1802,7 @@ std::vector<tl::expected<void, ErrorCode>> P2PClientService::BatchPut(
         }
         return ErrorCode::OK;
     };
-    return BatchPutImpl(keys, slices, config, prepare);
+    return batch_put_impl_(keys, slices, config, prepare);
 }
 
 std::vector<tl::expected<void, ErrorCode>> P2PClientService::BatchPut(
@@ -1828,15 +1836,15 @@ std::vector<tl::expected<void, ErrorCode>> P2PClientService::BatchPut(
         }
         return ErrorCode::OK;
     };
-    return BatchPutImpl(keys, slices, config, prepare);
+    return batch_put_impl_(keys, slices, config, prepare);
 }
 
 template <typename Prepare>
-std::vector<tl::expected<void, ErrorCode>> P2PClientService::BatchPutImpl(
+std::vector<tl::expected<void, ErrorCode>> P2PClientService::batch_put_impl_(
     const std::vector<ObjectKey>& keys,
     std::vector<std::vector<Slice>>& batched_slices,
     const std::optional<P2PWriteRouteConfig>& config_opt, Prepare&& prepare) {
-    auto guard = AcquireInflightGuard();
+    auto guard = acquire_inflight_guard_();
     // Release the temporary buffers before retiring the request.
     std::vector<BufferHandle> buffers;
     P2PWriteRouteConfig default_config;
@@ -1868,7 +1876,7 @@ std::vector<tl::expected<void, ErrorCode>> P2PClientService::BatchPutImpl(
         LOG(ERROR) << "invalid P2PWriteRouteConfig: " << config;
         std::fill(results.begin(), results.end(),
                   tl::unexpected(ErrorCode::INVALID_PARAMS));
-    } else if (GetServiceState() == P2PClientServiceState::INITIALIZING) {
+    } else if (get_service_state_() == P2PClientServiceState::INITIALIZING) {
         LOG(ERROR) << "Client is not initialized";
         std::fill(results.begin(), results.end(),
                   tl::unexpected(ErrorCode::INVALID_PARAMS));
@@ -1881,10 +1889,11 @@ std::vector<tl::expected<void, ErrorCode>> P2PClientService::BatchPutImpl(
         for (size_t i = 0; i < keys.size(); ++i) {
             sizes[i] = CalculateSliceSize(batched_slices[i]);
         }
-        if (IsLocalWrite(config)) {
-            results = InnerBatchPutLocalOnly(keys, batched_slices, sizes);
+        if (is_local_write_(config)) {
+            results = inner_batch_put_local_only_(keys, batched_slices, sizes);
         } else {
-            results = InnerBatchPutNormal(keys, batched_slices, sizes, config);
+            results =
+                inner_batch_put_normal_(keys, batched_slices, sizes, config);
         }
     }
 
@@ -1918,14 +1927,14 @@ std::vector<tl::expected<void, ErrorCode>> P2PClientService::BatchPutImpl(
     return results;
 }
 
-bool P2PClientService::IsLocalWrite(const P2PWriteRouteConfig& cfg) const {
-    if (IsLocalService()) return true;
+bool P2PClientService::is_local_write_(const P2PWriteRouteConfig& cfg) const {
+    if (is_local_service_()) return true;
     if (cfg.remote_weight <= 0.0) return true;   // force local
     if (cfg.remote_weight >= 1.0) return false;  // force remote
-    return IsBelowLocalWaterline(cfg);
+    return is_below_local_waterline_(cfg);
 }
 
-bool P2PClientService::IsBelowLocalWaterline(
+bool P2PClientService::is_below_local_waterline_(
     const P2PWriteRouteConfig& cfg) const {
     if (cfg.local_write_waterline <= 0.0 || !data_manager_) return false;
 
@@ -1963,7 +1972,7 @@ bool P2PClientService::IsBelowLocalWaterline(
 }
 
 std::vector<tl::expected<void, ErrorCode>>
-P2PClientService::InnerBatchPutLocalOnly(
+P2PClientService::inner_batch_put_local_only_(
     const std::vector<ObjectKey>& keys,
     std::vector<std::vector<Slice>>& batched_slices,
     const std::vector<size_t>& sizes) {
@@ -1978,16 +1987,17 @@ P2PClientService::InnerBatchPutLocalOnly(
         handles;
     handles.reserve(keys.size());
     for (size_t i = 0; i < keys.size(); ++i) {
-        handles.push_back(CreatePutHandleFromLocal(keys[i], batched_slices[i]));
+        handles.push_back(
+            create_put_handle_from_local_(keys[i], batched_slices[i]));
     }
 
     // Phase 2: wait each handle and collect results.
-    return CollectResults(handles, keys, metrics_.get(), &sizes);
+    return collect_results_(handles, keys, metrics_.get(), &sizes);
 }
 
 tl::expected<std::unique_ptr<TaskHandle<void>>, ErrorCode>
-P2PClientService::CreatePutHandleFromLocal(std::string_view key,
-                                           std::vector<Slice>& slices) {
+P2PClientService::create_put_handle_from_local_(std::string_view key,
+                                                std::vector<Slice>& slices) {
     if (data_manager_ == nullptr) {
         LOG(ERROR) << "Data manager not initialized";
         return tl::unexpected(ErrorCode::INTERNAL_ERROR);
@@ -2004,7 +2014,7 @@ P2PClientService::CreatePutHandleFromLocal(std::string_view key,
     return tl::unexpected(local_handle.error());
 }
 
-std::vector<tl::expected<void, ErrorCode>> P2PClientService::CollectResults(
+std::vector<tl::expected<void, ErrorCode>> P2PClientService::collect_results_(
     std::vector<tl::expected<std::unique_ptr<TaskHandle<void>>, ErrorCode>>&
         handles,
     const std::vector<ObjectKey>& keys, P2PClientMetric* metrics,
@@ -2057,12 +2067,12 @@ std::vector<tl::expected<void, ErrorCode>> P2PClientService::CollectResults(
 }
 
 std::vector<tl::expected<void, ErrorCode>>
-P2PClientService::InnerBatchPutNormal(
+P2PClientService::inner_batch_put_normal_(
     const std::vector<ObjectKey>& keys,
     std::vector<std::vector<Slice>>& batched_slices,
     const std::vector<size_t>& sizes, const P2PWriteRouteConfig& route_config) {
     // Phase 1: fetch write routes from master.
-    auto batch_routes = BatchFetchWriteRoutes(keys, sizes, route_config);
+    auto batch_routes = batch_fetch_write_routes_(keys, sizes, route_config);
     if (!batch_routes) {
         LOG(ERROR) << "BatchGetWriteRoute RPC failed: " << batch_routes.error();
         return std::vector<tl::expected<void, ErrorCode>>(
@@ -2072,17 +2082,17 @@ P2PClientService::InnerBatchPutNormal(
     // Phase 2:
     // 2.1: async dispatch first-candidate writes for each key
     // 2.2: wrap each key in a retry chain based on rotute
-    auto handles = CreatePutHandlesFromRoute(
+    auto handles = create_put_handles_from_route_(
         keys, batched_slices, sizes, route_config, batch_routes.value());
 
     // Phase 3: wait every retry chain and collect results.
-    return CollectResults(handles, keys);
+    return collect_results_(handles, keys);
 }
 
 tl::expected<P2PBatchGetWriteRouteResponse, ErrorCode>
-P2PClientService::BatchFetchWriteRoutes(const std::vector<ObjectKey>& keys,
-                                        const std::vector<size_t>& sizes,
-                                        const P2PWriteRouteConfig& config) {
+P2PClientService::batch_fetch_write_routes_(const std::vector<ObjectKey>& keys,
+                                            const std::vector<size_t>& sizes,
+                                            const P2PWriteRouteConfig& config) {
     P2PBatchGetWriteRouteRequest req;
     req.client_id = client_id_;
     req.config = config;
@@ -2098,7 +2108,7 @@ P2PClientService::BatchFetchWriteRoutes(const std::vector<ObjectKey>& keys,
 }
 
 std::vector<tl::expected<std::unique_ptr<TaskHandle<void>>, ErrorCode>>
-P2PClientService::CreatePutHandlesFromRoute(
+P2PClientService::create_put_handles_from_route_(
     const std::vector<ObjectKey>& keys,
     std::vector<std::vector<Slice>>& batched_slices,
     const std::vector<size_t>& sizes, const P2PWriteRouteConfig& route_config,
@@ -2119,8 +2129,8 @@ P2PClientService::CreatePutHandlesFromRoute(
             continue;
         }
         auto ops =
-            BuildWriteOps(keys[i], batched_slices[i], sizes[i], route_config,
-                          std::move(batch_resp.responses[i]));
+            build_write_ops_(keys[i], batched_slices[i], sizes[i], route_config,
+                             std::move(batch_resp.responses[i]));
         if (!ops) {
             LOG(ERROR) << "fail to build write ops"
                        << ", key=" << keys[i] << ", error=" << ops.error();
@@ -2162,10 +2172,10 @@ P2PClientService::CreatePutHandlesFromRoute(
         auto promise = std::make_shared<
             async_simple::Promise<tl::expected<void, ErrorCode>>>();
         auto future = promise->getFuture();
-        RunWriteWithRetry(std::move(promise), std::move(task.first_task),
-                          std::move(task.first_op),
-                          std::move(task.retry_op_list), keys[i], sizes[i])
-            .via(GetCoroExecutor())
+        run_write_with_retry_(std::move(promise), std::move(task.first_task),
+                              std::move(task.first_op),
+                              std::move(task.retry_op_list), keys[i], sizes[i])
+            .via(get_coro_executor_())
             .start([](auto&&) {});
         handles.push_back(FutureHandle<void>::Create(std::shared_ptr<void>{},
                                                      std::move(future)));
@@ -2173,11 +2183,10 @@ P2PClientService::CreatePutHandlesFromRoute(
     return handles;
 }
 
-auto P2PClientService::BuildWriteOps(std::string_view key,
-                                     std::vector<Slice>& slices,
-                                     size_t object_size,
-                                     const P2PWriteRouteConfig& config,
-                                     std::vector<P2PWriteCandidate> candidates)
+auto P2PClientService::build_write_ops_(
+    std::string_view key, std::vector<Slice>& slices, size_t object_size,
+    const P2PWriteRouteConfig& config,
+    std::vector<P2PWriteCandidate> candidates)
     -> tl::expected<std::vector<std::unique_ptr<WriteOp>>, ErrorCode> {
     if (candidates.empty()) {
         LOG(ERROR) << "No write candidates for key: " << key;
@@ -2212,7 +2221,7 @@ auto P2PClientService::BuildWriteOps(std::string_view key,
         } else {
             std::string endpoint =
                 buildHostNameWithPort(candidate.ip_address, candidate.rpc_port);
-            auto* peer = &GetOrCreatePeerClient(endpoint);
+            auto* peer = &get_or_create_peer_client_(endpoint);
             if (transfer_direction_mode_ == TransferDirectionMode::FORWARD) {
                 if (data_manager_ == nullptr) {
                     LOG(ERROR) << "Data manager not initialized";
@@ -2292,7 +2301,7 @@ P2PClientService::RemoteForwardWriteOp::Dispatch() {
     }
     auto promise = std::make_shared<WritePromise>();
     auto future = promise->getFuture();
-    RemoteForwardWriteOp::RunForwardRemotePut(
+    RemoteForwardWriteOp::run_forward_remote_put_(
         std::move(promise), peer_ptr, metrics, te_transfer, write_req, slices)
         .via(coro_executor != nullptr ? coro_executor
                                       : coro_io::get_global_executor())
@@ -2353,7 +2362,7 @@ P2PClientService::RemoteReverseWriteOp::Dispatch() {
     return FutureHandle<void>::Create(req, std::move(future));
 }
 
-async_simple::coro::Lazy<void> P2PClientService::RunWriteWithRetry(
+async_simple::coro::Lazy<void> P2PClientService::run_write_with_retry_(
     std::shared_ptr<async_simple::Promise<tl::expected<void, ErrorCode>>>
         promise,
     std::unique_ptr<TaskHandle<void>> current_task,
@@ -2474,12 +2483,12 @@ P2PClientService::BatchGet(const std::vector<std::string>& keys,
     }
 
     auto create_handles = [&] {
-        return BatchCreateGetHandles(keys, allocator, config);
+        return batch_create_get_handles_(keys, allocator, config);
     };
     auto extract_buf = [](ReadTaskHandle& h) { return h.read_buf; };
 
-    return BatchGetImpl<std::shared_ptr<BufferHandle>>(keys, create_handles,
-                                                       extract_buf);
+    return batch_get_impl_<std::shared_ptr<BufferHandle>>(keys, create_handles,
+                                                          extract_buf);
 }
 
 std::vector<tl::expected<int64_t, ErrorCode>> P2PClientService::BatchGet(
@@ -2517,15 +2526,15 @@ std::vector<tl::expected<int64_t, ErrorCode>> P2PClientService::BatchGet(
     }
 
     auto create_handles = [&] {
-        return BatchCreateGetHandles(keys, all_slices, config);
+        return batch_create_get_handles_(keys, all_slices, config);
     };
     auto extract_size = [](ReadTaskHandle& h) { return h.data_size; };
 
-    return BatchGetImpl<int64_t>(keys, create_handles, extract_size);
+    return batch_get_impl_<int64_t>(keys, create_handles, extract_size);
 }
 
 template <typename ResultT, typename CreateHandlesFn, typename ExtractFn>
-std::vector<tl::expected<ResultT, ErrorCode>> P2PClientService::BatchGetImpl(
+std::vector<tl::expected<ResultT, ErrorCode>> P2PClientService::batch_get_impl_(
     const std::vector<std::string>& keys, CreateHandlesFn&& create_handles,
     ExtractFn&& extract) {
     ScopedVLogTimer timer(1, "P2PClientService::BatchGet");
@@ -2535,7 +2544,7 @@ std::vector<tl::expected<ResultT, ErrorCode>> P2PClientService::BatchGetImpl(
 
     std::vector<tl::expected<ResultT, ErrorCode>> results(
         keys.size(), tl::unexpected(ErrorCode::INTERNAL_ERROR));
-    auto guard = AcquireInflightGuard();
+    auto guard = acquire_inflight_guard_();
     std::vector<tl::expected<ReadTaskHandle, ErrorCode>> handles;
     if (!guard.is_valid()) {
         LOG(ERROR) << "client is shutting down";
@@ -2616,7 +2625,7 @@ std::vector<tl::expected<ResultT, ErrorCode>> P2PClientService::BatchGetImpl(
 }
 
 std::vector<tl::expected<ReadTaskHandle, ErrorCode>>
-P2PClientService::BatchCreateGetHandles(
+P2PClientService::batch_create_get_handles_(
     const std::vector<std::string>& keys,
     std::shared_ptr<ClientBufferAllocator> allocator,
     const P2PReadRouteConfig& config) {
@@ -2630,13 +2639,14 @@ P2PClientService::BatchCreateGetHandles(
     };
     auto remote_get = [&](std::string_view key, size_t,
                           std::vector<ResolvedRoute> routes) {
-        return CreateRemoteGetHandle(key, allocator, config, std::move(routes));
+        return create_remote_get_handle_(key, allocator, config,
+                                         std::move(routes));
     };
-    return BatchCreateGetHandlesImpl(keys, config, local_get, remote_get);
+    return batch_create_get_handles_impl_(keys, config, local_get, remote_get);
 }
 
 std::vector<tl::expected<ReadTaskHandle, ErrorCode>>
-P2PClientService::BatchCreateGetHandles(
+P2PClientService::batch_create_get_handles_(
     const std::vector<std::string>& keys,
     std::vector<std::vector<Slice>>& all_slices,
     const P2PReadRouteConfig& config) {
@@ -2650,15 +2660,15 @@ P2PClientService::BatchCreateGetHandles(
     };
     auto remote_get = [&](std::string_view key, size_t i,
                           std::vector<ResolvedRoute> routes) {
-        return CreateRemoteGetHandle(key, all_slices[i], config,
-                                     std::move(routes));
+        return create_remote_get_handle_(key, all_slices[i], config,
+                                         std::move(routes));
     };
-    return BatchCreateGetHandlesImpl(keys, config, local_get, remote_get);
+    return batch_create_get_handles_impl_(keys, config, local_get, remote_get);
 }
 
 template <typename LocalGetFn, typename RemoteGetFn>
 std::vector<tl::expected<ReadTaskHandle, ErrorCode>>
-P2PClientService::BatchCreateGetHandlesImpl(
+P2PClientService::batch_create_get_handles_impl_(
     const std::vector<std::string>& keys, const P2PReadRouteConfig& config,
     LocalGetFn&& local_get, RemoteGetFn&& remote_get) {
     std::vector<tl::expected<ReadTaskHandle, ErrorCode>> handles;
@@ -2679,7 +2689,7 @@ P2PClientService::BatchCreateGetHandlesImpl(
             handles[i] = std::move(local.value());
             handles[i]->is_local = true;
             // Local hit: per-attempt metric recorded after Wait() in
-            // BatchGetImpl.
+            // batch_get_impl_.
         } else if (local.error() != ErrorCode::OBJECT_NOT_FOUND) {
             LOG(ERROR) << "Failed to get from local, key: " << keys[i]
                        << ", error: " << local.error();
@@ -2701,7 +2711,7 @@ P2PClientService::BatchCreateGetHandlesImpl(
         return handles;
     }
 
-    if (IsLocalService()) {
+    if (is_local_service_()) {
         // A local miss is final while the master is unreachable.
         for (size_t i : miss_indices) {
             LOG(WARNING) << "degraded service: key not found locally"
@@ -2716,7 +2726,7 @@ P2PClientService::BatchCreateGetHandlesImpl(
     for (size_t i : miss_indices) {
         miss_key_views.emplace_back(keys[i]);
     }
-    auto routes = BatchFetchReadRoutes(miss_key_views, config);
+    auto routes = batch_fetch_read_routes_(miss_key_views, config);
 
     // Phase C: remote get for each miss
     for (size_t j = 0; j < miss_indices.size(); ++j) {
@@ -2739,7 +2749,7 @@ P2PClientService::BatchCreateGetHandlesImpl(
 
 std::vector<
     tl::expected<std::vector<P2PClientService::ResolvedRoute>, ErrorCode>>
-P2PClientService::BatchFetchReadRoutes(
+P2PClientService::batch_fetch_read_routes_(
     const std::vector<std::string_view>& keys,
     const P2PReadRouteConfig& config) {
     std::vector<tl::expected<std::vector<ResolvedRoute>, ErrorCode>> result(
@@ -2749,7 +2759,7 @@ P2PClientService::BatchFetchReadRoutes(
     std::vector<std::string_view> miss_keys;
     std::vector<size_t> miss_pos;
     for (size_t i = 0; i < keys.size(); ++i) {
-        auto cached = LoadCachedRoutes(keys[i]);
+        auto cached = load_cached_routes_(keys[i]);
         if (!cached.empty()) {
             result[i] = std::move(cached);
         } else {
@@ -2775,7 +2785,7 @@ P2PClientService::BatchFetchReadRoutes(
             result[miss_pos[k]] = tl::unexpected(responses[k].error());
             continue;
         }
-        auto routes = RouteDescriptorsToRoutes(responses[k].value());
+        auto routes = route_descriptors_to_routes_(responses[k].value());
         if (routes.empty()) {
             LOG(ERROR) << "invalid route, key=" << miss_keys[k];
             result[miss_pos[k]] = tl::unexpected(ErrorCode::INTERNAL_ERROR);
@@ -2794,8 +2804,8 @@ P2PClientService::BatchFetchReadRoutes(
     return result;
 }
 
-std::vector<P2PClientService::ResolvedRoute> P2PClientService::LoadCachedRoutes(
-    std::string_view key) {
+std::vector<P2PClientService::ResolvedRoute>
+P2PClientService::load_cached_routes_(std::string_view key) {
     std::vector<ResolvedRoute> routes;
     if (route_cache_) {
         // The handle owns the storage referenced by items() during iteration.
@@ -2817,7 +2827,7 @@ std::vector<P2PClientService::ResolvedRoute> P2PClientService::LoadCachedRoutes(
             }
             std::string endpoint =
                 buildHostNameWithPort(proxy.ip_address, proxy.rpc_port);
-            auto& peer = GetOrCreatePeerClient(endpoint);
+            auto& peer = get_or_create_peer_client_(endpoint);
             routes.push_back(
                 {&peer, proxy.object_size, /*is_cached=*/true, proxy});
         }
@@ -2826,7 +2836,7 @@ std::vector<P2PClientService::ResolvedRoute> P2PClientService::LoadCachedRoutes(
 }
 
 std::vector<P2PClientService::ResolvedRoute>
-P2PClientService::RouteDescriptorsToRoutes(
+P2PClientService::route_descriptors_to_routes_(
     const std::vector<P2PRouteDescriptor>& descriptors) {
     std::vector<ResolvedRoute> routes;
     if (descriptors.empty()) {
@@ -2849,16 +2859,17 @@ P2PClientService::RouteDescriptorsToRoutes(
         }
         std::string endpoint =
             buildHostNameWithPort(proxy.ip_address, proxy.rpc_port);
-        auto& peer = GetOrCreatePeerClient(endpoint);
+        auto& peer = get_or_create_peer_client_(endpoint);
         routes.push_back({&peer, total_size, /*is_cached=*/false, proxy});
     }
     return routes;
 }
 
-tl::expected<ReadTaskHandle, ErrorCode> P2PClientService::CreateRemoteGetHandle(
+tl::expected<ReadTaskHandle, ErrorCode>
+P2PClientService::create_remote_get_handle_(
     std::string_view key, std::shared_ptr<ClientBufferAllocator> allocator,
     const P2PReadRouteConfig& config, std::vector<ResolvedRoute> pre_fetched) {
-    auto iter = BuildRouteIter(key, config, std::move(pre_fetched));
+    auto iter = build_route_iter_(key, config, std::move(pre_fetched));
     if (!iter) {
         if (iter.error() != ErrorCode::OBJECT_NOT_FOUND) {
             LOG(ERROR) << "Failed to build route iterator, key=" << key
@@ -2876,7 +2887,7 @@ tl::expected<ReadTaskHandle, ErrorCode> P2PClientService::CreateRemoteGetHandle(
     auto read_buf = std::make_shared<BufferHandle>(std::move(*alloc_result));
     std::vector<Slice> slices = {{read_buf->ptr(), object_size}};
 
-    auto result = InnerGetViaRoute(key, slices, std::move(*iter));
+    auto result = inner_get_via_route_(key, slices, std::move(*iter));
     if (!result) {
         LOG(ERROR) << "Failed to get via route, key=" << key
                    << ", error=" << result.error();
@@ -2889,10 +2900,11 @@ tl::expected<ReadTaskHandle, ErrorCode> P2PClientService::CreateRemoteGetHandle(
     return result;
 }
 
-tl::expected<ReadTaskHandle, ErrorCode> P2PClientService::CreateRemoteGetHandle(
+tl::expected<ReadTaskHandle, ErrorCode>
+P2PClientService::create_remote_get_handle_(
     std::string_view key, std::vector<Slice>& slices,
     const P2PReadRouteConfig& config, std::vector<ResolvedRoute> pre_fetched) {
-    auto iter = BuildRouteIter(key, config, std::move(pre_fetched));
+    auto iter = build_route_iter_(key, config, std::move(pre_fetched));
     if (!iter) {
         if (iter.error() != ErrorCode::OBJECT_NOT_FOUND) {
             LOG(ERROR) << "Failed to build route iterator, key=" << key
@@ -2900,7 +2912,7 @@ tl::expected<ReadTaskHandle, ErrorCode> P2PClientService::CreateRemoteGetHandle(
         }
         return tl::unexpected(iter.error());
     }
-    auto result = InnerGetViaRoute(key, slices, std::move(*iter));
+    auto result = inner_get_via_route_(key, slices, std::move(*iter));
     if (!result) {
         LOG(ERROR) << "Failed to get via route, key=" << key
                    << ", error=" << result.error();
@@ -2909,7 +2921,7 @@ tl::expected<ReadTaskHandle, ErrorCode> P2PClientService::CreateRemoteGetHandle(
     return result;
 }
 
-tl::expected<ReadTaskHandle, ErrorCode> P2PClientService::InnerGetViaRoute(
+tl::expected<ReadTaskHandle, ErrorCode> P2PClientService::inner_get_via_route_(
     std::string_view key, std::vector<Slice>& slices, RouteIterator iter) {
     const uint64_t object_size = iter.object_size();
     auto req = std::make_shared<RemoteReadRequest>();
@@ -2937,8 +2949,8 @@ tl::expected<ReadTaskHandle, ErrorCode> P2PClientService::InnerGetViaRoute(
         async_simple::Promise<tl::expected<void, ErrorCode>>>();
     auto future = promise->getFuture();
 
-    RunReadWithRetry(std::move(iter), req, promise)
-        .via(GetCoroExecutor())
+    run_read_with_retry_(std::move(iter), req, promise)
+        .via(get_coro_executor_())
         .start([](auto&&) {});
 
     ReadTaskHandle res;
@@ -2948,7 +2960,8 @@ tl::expected<ReadTaskHandle, ErrorCode> P2PClientService::InnerGetViaRoute(
     return res;
 }
 
-async_simple::coro::Lazy<ErrorCode> P2PClientService::RunForwardReadOnRoute(
+async_simple::coro::Lazy<ErrorCode>
+P2PClientService::run_forward_read_on_route_(
     const ResolvedRoute& route, std::shared_ptr<RemoteReadRequest> req) {
     if (data_manager_ == nullptr) {
         LOG(ERROR) << "Forward transfer read requires DataManager";
@@ -2985,7 +2998,7 @@ async_simple::coro::Lazy<ErrorCode> P2PClientService::RunForwardReadOnRoute(
     }
 
     auto tr = co_await AwaitExpectedFuture(std::move(*transfer_fut),
-                                           GetCoroExecutor());
+                                           get_coro_executor_());
     if (!tr) {
         LOG(ERROR) << "Forward TE read failed, key=" << req->key
                    << ", error=" << tr.error();
@@ -2995,7 +3008,7 @@ async_simple::coro::Lazy<ErrorCode> P2PClientService::RunForwardReadOnRoute(
         metric_util::Stopwatch rollback_sw;
         bool cleanup_ok = false;
         ErrorCode cleanup_error = ErrorCode::OK;
-        for (int attempt = 0; attempt < kRevokeRetryMaxCnt; ++attempt) {
+        for (int attempt = 0; attempt < REVOKE_RETRY_MAX_CNT; ++attempt) {
             if (metrics_) {
                 metrics_->rollback.unpin_key_requests.inc();
             }
@@ -3009,7 +3022,7 @@ async_simple::coro::Lazy<ErrorCode> P2PClientService::RunForwardReadOnRoute(
                 cleanup_ok = true;
                 break;
             }
-            if (attempt + 1 < kRevokeRetryMaxCnt) {
+            if (attempt + 1 < REVOKE_RETRY_MAX_CNT) {
                 LOG(WARNING)
                     << "AsyncUnPinKey retry after TE failure, key=" << req->key
                     << ", attempt=" << (attempt + 1)
@@ -3038,7 +3051,7 @@ async_simple::coro::Lazy<ErrorCode> P2PClientService::RunForwardReadOnRoute(
 }
 
 // Coroutine iterates route candidates and retries on failure.
-async_simple::coro::Lazy<void> P2PClientService::RunReadWithRetry(
+async_simple::coro::Lazy<void> P2PClientService::run_read_with_retry_(
     RouteIterator iter, std::shared_ptr<RemoteReadRequest> req,
     std::shared_ptr<async_simple::Promise<tl::expected<void, ErrorCode>>>
         promise) {
@@ -3058,7 +3071,8 @@ async_simple::coro::Lazy<void> P2PClientService::RunReadWithRetry(
                     transfer_direction_mode_ == TransferDirectionMode::FORWARD;
                 ErrorCode route_result;
                 if (forward_read) {
-                    route_result = co_await RunForwardReadOnRoute(*route, req);
+                    route_result =
+                        co_await run_forward_read_on_route_(*route, req);
                 } else {
                     auto result =
                         co_await route->peer->AsyncReadRemoteData(*req);
@@ -3169,7 +3183,7 @@ void P2PClientService::RouteIterator::Prime() {
     if (master_routes.empty()) {
         return;
     }
-    UpsertToCache(master_routes);
+    upsert_to_cache_(master_routes);
     routes_.insert(routes_.end(),
                    std::make_move_iterator(master_routes.begin()),
                    std::make_move_iterator(master_routes.end()));
@@ -3191,7 +3205,7 @@ auto P2PClientService::RouteIterator::AsyncNext()
     if (master_routes.empty()) {
         co_return std::nullopt;
     }
-    UpsertToCache(master_routes);
+    upsert_to_cache_(master_routes);
     routes_.insert(routes_.end(),
                    std::make_move_iterator(master_routes.begin()),
                    std::make_move_iterator(master_routes.end()));
@@ -3204,7 +3218,7 @@ auto P2PClientService::RouteIterator::AsyncNext()
     co_return std::nullopt;
 }
 
-void P2PClientService::RouteIterator::UpsertToCache(
+void P2PClientService::RouteIterator::upsert_to_cache_(
     const std::vector<ResolvedRoute>& routes) {
     if (!route_cache_ || routes.empty()) {
         return;
@@ -3224,16 +3238,16 @@ void P2PClientService::RouteIterator::Evict(const ResolvedRoute& route) {
 }
 
 tl::expected<P2PClientService::RouteIterator, ErrorCode>
-P2PClientService::BuildRouteIter(std::string_view key,
-                                 const P2PReadRouteConfig& config,
-                                 std::vector<ResolvedRoute> pre_fetched) {
+P2PClientService::build_route_iter_(std::string_view key,
+                                    const P2PReadRouteConfig& config,
+                                    std::vector<ResolvedRoute> pre_fetched) {
     auto routes = std::move(pre_fetched);
     uint64_t object_size = routes.empty() ? 0 : routes.front().object_size;
-    RouteIterator iter(key, std::move(routes), object_size,
-                       route_cache_ ? &(*route_cache_) : nullptr,
-                       [this, key, config]() {
-                           return AsyncResolveRoutesFromMaster(key, config);
-                       });
+    RouteIterator iter(
+        key, std::move(routes), object_size,
+        route_cache_ ? &(*route_cache_) : nullptr, [this, key, config]() {
+            return async_resolve_routes_from_master_(key, config);
+        });
     if (iter.empty()) {
         iter.Prime();
         if (iter.empty()) {
@@ -3244,7 +3258,7 @@ P2PClientService::BuildRouteIter(std::string_view key,
 }
 
 async_simple::coro::Lazy<std::vector<P2PClientService::ResolvedRoute>>
-P2PClientService::AsyncResolveRoutesFromMaster(
+P2PClientService::async_resolve_routes_from_master_(
     std::string_view key, const P2PReadRouteConfig& config) {
     auto replica_result =
         co_await master_client_.AsyncGetReadRoute(key, config);
@@ -3255,7 +3269,7 @@ P2PClientService::AsyncResolveRoutesFromMaster(
         }
         co_return std::vector<ResolvedRoute>{};
     }
-    auto routes = RouteDescriptorsToRoutes(replica_result.value());
+    auto routes = route_descriptors_to_routes_(replica_result.value());
     if (routes.empty()) {
         LOG(ERROR) << "Cannot determine size for key: " << key;
     }
@@ -3268,7 +3282,7 @@ P2PClientService::AsyncResolveRoutesFromMaster(
 
 tl::expected<bool, ErrorCode> P2PClientService::IsExist(
     const std::string& key) {
-    auto guard = AcquireInflightGuard();
+    auto guard = acquire_inflight_guard_();
     if (!guard.is_valid()) {
         LOG(ERROR) << "client is shutting down";
         return tl::unexpected(ErrorCode::SHUTTING_DOWN);
@@ -3280,7 +3294,7 @@ tl::expected<bool, ErrorCode> P2PClientService::IsExist(
     }
 
     // DEGRADED: skip Master fallback, return local-only result
-    if (IsLocalService()) {
+    if (is_local_service_()) {
         return false;
     }
 
@@ -3290,7 +3304,7 @@ tl::expected<bool, ErrorCode> P2PClientService::IsExist(
 
 std::vector<tl::expected<bool, ErrorCode>> P2PClientService::BatchIsExist(
     const std::vector<std::string>& keys) {
-    auto guard = AcquireInflightGuard();
+    auto guard = acquire_inflight_guard_();
     if (!guard.is_valid()) {
         LOG(ERROR) << "client is shutting down";
         return std::vector<tl::expected<bool, ErrorCode>>(
@@ -3315,7 +3329,7 @@ std::vector<tl::expected<bool, ErrorCode>> P2PClientService::BatchIsExist(
 
     // Local-only service (LOCAL_ONLY/DEGRADED): skip the master fallback and
     // report misses as not-found, matching the singular IsExist().
-    if (IsLocalService()) {
+    if (is_local_service_()) {
         for (size_t idx : miss_indices) {
             results[idx] = false;
         }
@@ -3340,14 +3354,14 @@ std::vector<tl::expected<bool, ErrorCode>> P2PClientService::BatchIsExist(
 tl::expected<std::vector<P2PRouteDescriptor>, ErrorCode>
 P2PClientService::Query(const std::string& object_key,
                         const P2PReadRouteConfig& config) {
-    auto guard = AcquireInflightGuard();
+    auto guard = acquire_inflight_guard_();
     if (!guard.is_valid()) {
         LOG(ERROR) << "client is shutting down";
         return tl::make_unexpected(ErrorCode::SHUTTING_DOWN);
     }
 
     // 1) Local first, shared with the batch query path.
-    auto local = QueryLocalRoute(object_key);
+    auto local = query_local_route_(object_key);
     if (local) {
         return std::vector<P2PRouteDescriptor>{std::move(*local)};
     } else if (local.error() != ErrorCode::OBJECT_NOT_FOUND) {
@@ -3359,7 +3373,7 @@ P2PClientService::Query(const std::string& object_key,
     }
 
     // 2) Local miss + DEGRADED: master unreachable, treat as not found.
-    if (IsLocalService()) {
+    if (is_local_service_()) {
         LOG(WARNING) << "fail to access master"
                      << ", key=" << object_key;
         return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
@@ -3379,7 +3393,7 @@ P2PClientService::Query(const std::string& object_key,
 std::vector<tl::expected<std::vector<P2PRouteDescriptor>, ErrorCode>>
 P2PClientService::BatchQuery(const std::vector<std::string>& object_keys,
                              const P2PReadRouteConfig& config) {
-    auto guard = AcquireInflightGuard();
+    auto guard = acquire_inflight_guard_();
     if (!guard.is_valid()) {
         LOG(ERROR) << "client is shutting down";
         std::vector<tl::expected<std::vector<P2PRouteDescriptor>, ErrorCode>>
@@ -3390,12 +3404,12 @@ P2PClientService::BatchQuery(const std::vector<std::string>& object_keys,
         }
         return results;
     }
-    if (IsLocalService()) {
+    if (is_local_service_()) {
         std::vector<tl::expected<std::vector<P2PRouteDescriptor>, ErrorCode>>
             results;
         results.reserve(object_keys.size());
         for (const auto& key : object_keys) {
-            auto local = QueryLocalRoute(key);
+            auto local = query_local_route_(key);
             if (local) {
                 results.emplace_back(
                     std::vector<P2PRouteDescriptor>{std::move(*local)});
@@ -3411,8 +3425,8 @@ P2PClientService::BatchQuery(const std::vector<std::string>& object_keys,
     return master_client_.BatchGetReadRoute(key_views, config);
 }
 
-tl::expected<P2PRouteDescriptor, ErrorCode> P2PClientService::QueryLocalRoute(
-    const std::string& key) {
+tl::expected<P2PRouteDescriptor, ErrorCode>
+P2PClientService::query_local_route_(const std::string& key) {
     if (!data_manager_) {
         LOG(ERROR) << "data manager is null, failed to query local route, "
                    << "key=" << key;
@@ -3437,19 +3451,19 @@ tl::expected<P2PRouteDescriptor, ErrorCode> P2PClientService::QueryLocalRoute(
 
 tl::expected<void, ErrorCode> P2PClientService::Remove(const ObjectKey& key,
                                                        bool /*force*/) {
-    auto guard = AcquireInflightGuard();
+    auto guard = acquire_inflight_guard_();
     tl::expected<void, ErrorCode> result;
     if (!guard.is_valid()) {
         LOG(ERROR) << "client is shutting down";
         result = tl::unexpected(ErrorCode::SHUTTING_DOWN);
     } else {
-        result = InnerRemove(key);
+        result = inner_remove_(key);
     }
     if (metrics_) metrics_->remove.Record(result.has_value());
     return result;
 }
 
-tl::expected<void, ErrorCode> P2PClientService::InnerRemove(
+tl::expected<void, ErrorCode> P2PClientService::inner_remove_(
     const ObjectKey& key) {
     if (key.empty()) {
         LOG(ERROR) << "Remove: empty key";
@@ -3459,7 +3473,7 @@ tl::expected<void, ErrorCode> P2PClientService::InnerRemove(
         LOG(ERROR) << "Remove: data manager is not initialized";
         return tl::unexpected(ErrorCode::INTERNAL_ERROR);
     }
-    if (IsLocalService()) {
+    if (is_local_service_()) {
         auto result = data_manager_->Delete(key);
         if (!result) {
             LOG(ERROR) << "Remove: local deletion failed, key=" << key
@@ -3501,7 +3515,7 @@ tl::expected<void, ErrorCode> P2PClientService::InnerRemove(
                 continue;
             }
         } else {
-            auto& peer = GetOrCreatePeerClient(
+            auto& peer = get_or_create_peer_client_(
                 buildHostNameWithPort(client.ip_address, client.rpc_port));
             RemoteRemoveRequest request{key, client.client_id};
             result = peer.RemoveRemoteData(request);
@@ -3519,19 +3533,19 @@ tl::expected<void, ErrorCode> P2PClientService::InnerRemove(
 
 tl::expected<long, ErrorCode> P2PClientService::RemoveByRegex(
     const ObjectKey& pattern, bool /*force*/) {
-    auto guard = AcquireInflightGuard();
+    auto guard = acquire_inflight_guard_();
     tl::expected<long, ErrorCode> result;
     if (!guard.is_valid()) {
         LOG(ERROR) << "client is shutting down";
         result = tl::unexpected(ErrorCode::SHUTTING_DOWN);
     } else {
-        result = InnerRemoveByRegex(pattern);
+        result = inner_remove_by_regex_(pattern);
     }
     if (metrics_) metrics_->remove_by_regex.Record(result.has_value());
     return result;
 }
 
-tl::expected<long, ErrorCode> P2PClientService::InnerRemoveByRegex(
+tl::expected<long, ErrorCode> P2PClientService::inner_remove_by_regex_(
     const ObjectKey& pattern) {
     if (!data_manager_) {
         LOG(ERROR) << "RemoveByRegex: data manager is not initialized";
@@ -3545,7 +3559,7 @@ tl::expected<long, ErrorCode> P2PClientService::InnerRemoveByRegex(
         LOG(ERROR) << "RemoveByRegex: invalid regex: " << e.what();
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    if (IsLocalService()) {
+    if (is_local_service_()) {
         return data_manager_->RemoveByRegex(regex);
     }
 
@@ -3566,14 +3580,14 @@ tl::expected<long, ErrorCode> P2PClientService::InnerRemoveByRegex(
     tasks.reserve(clients->size());
     for (const auto& client : *clients) {
         if (client.client_id == client_id_) continue;
-        auto& peer = GetOrCreatePeerClient(
+        auto& peer = get_or_create_peer_client_(
             buildHostNameWithPort(client.ip_address, client.rpc_port));
         requests.push_back({pattern, client.client_id});
         tasks.push_back(peer.AsyncRemoveByRegexRemoteData(requests.back()));
     }
     auto results = async_simple::coro::syncAwait(
         async_simple::coro::collectAllPara(std::move(tasks))
-            .via(GetCoroExecutor()));
+            .via(get_coro_executor_()));
 
     long removed = 0;
     ErrorCode first_error = ErrorCode::OK;
@@ -3606,24 +3620,24 @@ tl::expected<long, ErrorCode> P2PClientService::InnerRemoveByRegex(
 }
 
 tl::expected<long, ErrorCode> P2PClientService::RemoveAll(bool /*force*/) {
-    auto guard = AcquireInflightGuard();
+    auto guard = acquire_inflight_guard_();
     tl::expected<long, ErrorCode> result;
     if (!guard.is_valid()) {
         LOG(ERROR) << "client is shutting down";
         result = tl::unexpected(ErrorCode::SHUTTING_DOWN);
     } else {
-        result = InnerRemoveAll();
+        result = inner_remove_all_();
     }
     if (metrics_) metrics_->remove_all.Record(result.has_value());
     return result;
 }
 
-tl::expected<long, ErrorCode> P2PClientService::InnerRemoveAll() {
+tl::expected<long, ErrorCode> P2PClientService::inner_remove_all_() {
     if (!data_manager_) {
         LOG(ERROR) << "RemoveAll: data manager is not initialized";
         return tl::unexpected(ErrorCode::INTERNAL_ERROR);
     }
-    if (IsLocalService()) {
+    if (is_local_service_()) {
         auto result = data_manager_->RemoveAll();
         if (!result) {
             LOG(ERROR) << "RemoveAll: local deletion failed, error="
@@ -3646,14 +3660,14 @@ tl::expected<long, ErrorCode> P2PClientService::InnerRemoveAll() {
     tasks.reserve(clients->size());
     for (const auto& client : *clients) {
         if (client.client_id == client_id_) continue;
-        auto& peer = GetOrCreatePeerClient(
+        auto& peer = get_or_create_peer_client_(
             buildHostNameWithPort(client.ip_address, client.rpc_port));
         requests.push_back({client.client_id});
         tasks.push_back(peer.AsyncRemoveAllRemoteData(requests.back()));
     }
     auto results = async_simple::coro::syncAwait(
         async_simple::coro::collectAllPara(std::move(tasks))
-            .via(GetCoroExecutor()));
+            .via(get_coro_executor_()));
     ErrorCode first_error = ErrorCode::OK;
     long removed = 0;
     for (size_t i = 0; i < results.size(); ++i) {
@@ -3688,7 +3702,7 @@ tl::expected<long, ErrorCode> P2PClientService::InnerRemoveAll() {
 }
 
 tl::expected<long, ErrorCode> P2PClientService::RemoveAllLocal() {
-    auto guard = AcquireInflightGuard();
+    auto guard = acquire_inflight_guard_();
     if (!guard.is_valid()) {
         LOG(ERROR) << "client is shutting down";
         return tl::make_unexpected(ErrorCode::SHUTTING_DOWN);
@@ -3710,7 +3724,7 @@ tl::expected<long, ErrorCode> P2PClientService::RemoveAllLocal() {
 
 tl::expected<void, ErrorCode> P2PClientService::RemoveLocal(
     const ObjectKey& key) {
-    auto guard = AcquireInflightGuard();
+    auto guard = acquire_inflight_guard_();
     if (!guard.is_valid()) {
         LOG(ERROR) << "client is shutting down";
         return tl::make_unexpected(ErrorCode::SHUTTING_DOWN);
@@ -3730,8 +3744,8 @@ tl::expected<void, ErrorCode> P2PClientService::RemoveLocal(
     return {};
 }
 
-tl::expected<size_t, ErrorCode> P2PClientService::GetLocalKeyCount() {
-    auto guard = AcquireInflightGuard();
+tl::expected<size_t, ErrorCode> P2PClientService::get_local_key_count_() {
+    auto guard = acquire_inflight_guard_();
     if (!guard.is_valid()) {
         LOG(ERROR) << "client is shutting down";
         return tl::make_unexpected(ErrorCode::SHUTTING_DOWN);
@@ -3751,8 +3765,8 @@ tl::expected<size_t, ErrorCode> P2PClientService::GetLocalKeyCount() {
 }
 
 tl::expected<std::vector<std::string>, ErrorCode>
-P2PClientService::GetLocalKeys(size_t limit) {
-    auto guard = AcquireInflightGuard();
+P2PClientService::get_local_keys_(size_t limit) {
+    auto guard = acquire_inflight_guard_();
     if (!guard.is_valid()) {
         LOG(ERROR) << "client is shutting down";
         return tl::make_unexpected(ErrorCode::SHUTTING_DOWN);
@@ -3783,7 +3797,7 @@ P2PClientService::GetLocalKeys(size_t limit) {
 // PeerClient management
 // ============================================================================
 
-async_simple::Executor* P2PClientService::GetCoroExecutor() const {
+async_simple::Executor* P2PClientService::get_coro_executor_() const {
     if (data_manager_ != nullptr) {
         if (async_simple::Executor* ex = data_manager_->GetCoroExecutor()) {
             return ex;
@@ -3792,7 +3806,7 @@ async_simple::Executor* P2PClientService::GetCoroExecutor() const {
     return coro_io::get_global_executor();
 }
 
-PeerClient& P2PClientService::GetOrCreatePeerClient(
+PeerClient& P2PClientService::get_or_create_peer_client_(
     const std::string& endpoint) {
     std::lock_guard<std::mutex> lock(peer_clients_mutex_);
     auto it = peer_clients_.find(endpoint);
@@ -3813,7 +3827,7 @@ PeerClient& P2PClientService::GetOrCreatePeerClient(
 }
 
 async_simple::coro::Lazy<void>
-P2PClientService::RemoteForwardWriteOp::RunForwardRemotePut(
+P2PClientService::RemoteForwardWriteOp::run_forward_remote_put_(
     std::shared_ptr<WritePromise> promise, PeerClient* peer,
     std::shared_ptr<P2PClientMetric> metrics, TeTransferFn te_transfer,
     std::shared_ptr<RemoteWriteRequest> write_req, std::vector<Slice>* slices) {
@@ -3862,7 +3876,7 @@ P2PClientService::RemoteForwardWriteOp::RunForwardRemotePut(
             revoke_req.write_operation_id = pre.value().write_operation_id;
             metric_util::Stopwatch rollback_sw;
             tl::expected<void, ErrorCode> revoke_res;
-            for (int attempt = 0; attempt < kRevokeRetryMaxCnt; ++attempt) {
+            for (int attempt = 0; attempt < REVOKE_RETRY_MAX_CNT; ++attempt) {
                 if (metrics) {
                     metrics->rollback.write_revoke_requests.inc();
                 }
@@ -3874,7 +3888,7 @@ P2PClientService::RemoteForwardWriteOp::RunForwardRemotePut(
                     revoke_res = tl::expected<void, ErrorCode>{};
                     break;
                 }
-                if (attempt + 1 < kRevokeRetryMaxCnt) {
+                if (attempt + 1 < REVOKE_RETRY_MAX_CNT) {
                     LOG(WARNING)
                         << "AsyncWriteRevoke retry after TE failure, key="
                         << write_req->key << ", attempt=" << (attempt + 1)
@@ -3948,7 +3962,7 @@ coro_http::status_type ErrorToHttpStatus(ErrorCode err) {
 
 }  // namespace
 
-void P2PClientService::RegisterStatusHttpMethods() {
+void P2PClientService::register_status_http_methods_() {
     if (!http_server_) return;
 
     using namespace coro_http;
@@ -3990,7 +4004,7 @@ void P2PClientService::RegisterStatusHttpMethods() {
         });
 }
 
-void P2PClientService::RegisterRuntimeConfigHttpMethods() {
+void P2PClientService::register_runtime_config_http_methods_() {
     if (!http_server_) return;
 
     using namespace coro_http;
@@ -4173,13 +4187,13 @@ void P2PClientService::RegisterRuntimeConfigHttpMethods() {
         });
 }
 
-void P2PClientService::RegisterHttpMethods() {
-    RegisterStatusHttpMethods();
-    RegisterRuntimeConfigHttpMethods();
-    RegisterBusinessHttpMethods();
+void P2PClientService::register_http_methods_() {
+    register_status_http_methods_();
+    register_runtime_config_http_methods_();
+    register_business_http_methods_();
 }
 
-void P2PClientService::RegisterBusinessHttpMethods() {
+void P2PClientService::register_business_http_methods_() {
     if (!http_server_) return;
 
     using namespace coro_http;
@@ -4280,7 +4294,7 @@ void P2PClientService::RegisterBusinessHttpMethods() {
     http_server_->set_http_handler<GET>(
         "/get_key_count",
         [this](coro_http_request& req, coro_http_response& resp) {
-            auto result = GetLocalKeyCount();
+            auto result = get_local_key_count_();
             if (!result) {
                 resp.set_status_and_content(
                     ErrorToHttpStatus(result.error()),
@@ -4316,7 +4330,7 @@ void P2PClientService::RegisterBusinessHttpMethods() {
                 }
             }
 
-            auto result = GetLocalKeys(limit);
+            auto result = get_local_keys_(limit);
             if (!result) {
                 resp.set_status_and_content(
                     ErrorToHttpStatus(result.error()),
@@ -4337,7 +4351,7 @@ void P2PClientService::RegisterBusinessHttpMethods() {
     // global routing. curl -X POST "localhost:9003/register"
     http_server_->set_http_handler<POST>(
         "/register", [this](coro_http_request& req, coro_http_response& resp) {
-            auto result = RegisterClient();
+            auto result = register_client_();
             if (!result) {
                 resp.set_status_and_content(
                     ErrorToHttpStatus(result.error()),
@@ -4363,11 +4377,11 @@ void P2PClientService::RegisterBusinessHttpMethods() {
         });
 }
 
-void P2PClientService::StartHttpServer() {
+void P2PClientService::start_http_server_() {
     if (!http_server_) return;
     std::string error;
     try {
-        RegisterHttpMethods();
+        register_http_methods_();
         // Binding is synchronous. The future completes when the server exits.
         auto result = http_server_->async_start();
         if (!result.hasResult()) {
@@ -4386,7 +4400,7 @@ void P2PClientService::StartHttpServer() {
     LOG(WARNING) << "Continuing without client HTTP endpoints";
 }
 
-void P2PClientService::StopHttpServer() {
+void P2PClientService::stop_http_server_() {
     if (http_server_) {
         LOG(INFO) << "Stopping client HTTP server on port " << http_port_;
         http_server_->stop();

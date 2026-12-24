@@ -24,9 +24,9 @@
 namespace mooncake {
 namespace {
 
-constexpr UUID kTilerId{0xA11CE, 0xB10C};
-constexpr size_t kArenaBytes = 4u << 20;
-constexpr size_t kBlockBytes = 64;
+constexpr UUID TILER_ID{0xA11CE, 0xB10C};
+constexpr size_t ARENA_BYTES = 4u << 20;
+constexpr size_t BLOCK_BYTES = 64;
 
 std::span<const std::byte> AsBytes(std::string_view s) {
     return std::as_bytes(std::span<const char>(s.data(), s.size()));
@@ -40,7 +40,7 @@ std::span<std::byte> AsWritableBytes(std::string& s) {
 // be proven to still see *its* data rather than a recycled neighbour's.
 std::string PayloadFor(std::string_view key) {
     std::string payload(key);
-    payload.resize(kBlockBytes, '.');
+    payload.resize(BLOCK_BYTES, '.');
     return payload;
 }
 
@@ -56,7 +56,7 @@ class BlockIndexTest : public ::testing::TestWithParam<const char*> {
 
     void SetUp() override {
         DramArenaConfig arena;
-        arena.capacity_bytes = kArenaBytes;
+        arena.capacity_bytes = ARENA_BYTES;
         // A single arena with alignment 1 makes Usage() exactly the sum of the
         // block sizes, so the deferred-reclaim assertions can be equalities
         // instead of inequalities.
@@ -73,19 +73,19 @@ class BlockIndexTest : public ::testing::TestWithParam<const char*> {
         BlockIndexConfig config;
         config.type = GetParam();
         config.max_victim_candidates = 1024;
-        auto index = CreateBlockIndex(config, kTilerId, kArenaBytes);
+        auto index = CreateBlockIndex(config, TILER_ID, ARENA_BYTES);
         ASSERT_TRUE(index.has_value()) << toString(index.error());
         index_ = std::move(index.value());
     }
 
-    BlockRegistrationHandle Register(std::string_view key) {
+    BlockRegistrationHandle register_(std::string_view key) {
         auto handle = registry_.Register(key);
         CHECK(handle.has_value()) << "test setup: Register failed";
         return handle.value();
     }
 
-    CompletedBlock MakeCompleted(std::string_view key,
-                                 std::string_view payload) {
+    CompletedBlock make_completed_(std::string_view key,
+                                   std::string_view payload) {
         auto allocation = pool_->Allocate(payload.size(), /*alignment=*/1);
         CHECK(allocation.has_value()) << "test setup: Allocate failed";
         auto mutable_block =
@@ -96,22 +96,22 @@ class BlockIndexTest : public ::testing::TestWithParam<const char*> {
         return std::move(completed.value());
     }
 
-    tl::expected<ImmutableBlock, ErrorCode> InsertPayload(
+    tl::expected<ImmutableBlock, ErrorCode> insert_payload_(
         const BlockRegistrationHandle& registration, std::string_view payload) {
-        return index_->Insert(MakeCompleted(registration.Key(), payload),
+        return index_->Insert(make_completed_(registration.Key(), payload),
                               registration);
     }
 
     // Drops the snapshot Insert returns, so a test that reasons about
     // reference counts starts from "the index is the only holder".
-    void InsertAndForget(const BlockRegistrationHandle& registration,
-                         std::string_view payload) {
-        auto inserted = InsertPayload(registration, payload);
+    void insert_and_forget_(const BlockRegistrationHandle& registration,
+                            std::string_view payload) {
+        auto inserted = insert_payload_(registration, payload);
         CHECK(inserted.has_value()) << "test setup: Insert failed, error="
                                     << toString(inserted.error());
     }
 
-    std::string ReadAll(const ImmutableBlock& block) {
+    std::string read_all_(const ImmutableBlock& block) {
         std::string out(block.Size(), '\0');
         auto read = block.Read(0, AsWritableBytes(out));
         CHECK(read.has_value()) << "Read failed on a live snapshot";
@@ -125,9 +125,9 @@ class BlockIndexTest : public ::testing::TestWithParam<const char*> {
 
 TEST_P(BlockIndexTest, InsertedBlockIsVisibleWithItsKeySizeAndRegistration) {
     const std::string payload = PayloadFor("alpha");
-    auto registration = Register("alpha");
+    auto registration = register_("alpha");
 
-    auto inserted = InsertPayload(registration, payload);
+    auto inserted = insert_payload_(registration, payload);
     ASSERT_TRUE(inserted.has_value());
     EXPECT_TRUE(static_cast<bool>(inserted.value()));
 
@@ -138,16 +138,16 @@ TEST_P(BlockIndexTest, InsertedBlockIsVisibleWithItsKeySizeAndRegistration) {
     EXPECT_EQ(found->Registration(), registration.Id());
     // The entry is owned by this tiler and by no other, which is what makes a
     // BlockId from another tiler's policy token impossible to confuse here.
-    EXPECT_EQ(found->Id().tiler_id, kTilerId);
+    EXPECT_EQ(found->Id().tiler_id, TILER_ID);
     EXPECT_EQ(found->Id(), inserted->Id());
-    EXPECT_EQ(ReadAll(*found), payload);
+    EXPECT_EQ(read_all_(*found), payload);
     // Lookup hands out a second reference to the same entry, never a copy.
     EXPECT_EQ(found->Entry().get(), inserted->Entry().get());
 }
 
 TEST_P(BlockIndexTest, InsertConsumesTheCompletedBlockOnSuccess) {
-    auto registration = Register("consumed");
-    CompletedBlock block = MakeCompleted("consumed", PayloadFor("consumed"));
+    auto registration = register_("consumed");
+    CompletedBlock block = make_completed_("consumed", PayloadFor("consumed"));
     ASSERT_TRUE(static_cast<bool>(block));
 
     auto inserted = index_->Insert(std::move(block), registration);
@@ -159,11 +159,11 @@ TEST_P(BlockIndexTest, InsertConsumesTheCompletedBlockOnSuccess) {
 
 TEST_P(BlockIndexTest,
        DuplicateRegistrationIsRejectedAndTheRejectedBlockIsReclaimed) {
-    auto registration = Register("dup");
-    InsertAndForget(registration, PayloadFor("dup"));
+    auto registration = register_("dup");
+    insert_and_forget_(registration, PayloadFor("dup"));
     const size_t usage_after_first = pool_->Usage();
 
-    CompletedBlock second = MakeCompleted("dup", PayloadFor("dup-second"));
+    CompletedBlock second = make_completed_("dup", PayloadFor("dup-second"));
     ASSERT_TRUE(static_cast<bool>(second));
     EXPECT_GT(pool_->Usage(), usage_after_first);
 
@@ -178,13 +178,13 @@ TEST_P(BlockIndexTest,
     // The rejected insert must not have disturbed the winner.
     auto found = index_->Lookup(registration);
     ASSERT_TRUE(found.has_value());
-    EXPECT_EQ(ReadAll(*found), PayloadFor("dup"));
+    EXPECT_EQ(read_all_(*found), PayloadFor("dup"));
     EXPECT_EQ(index_->Stats().entry_count, 1u);
 }
 
 TEST_P(BlockIndexTest,
        InsertWithoutARegistrationIsRejectedAndStillConsumesTheBlock) {
-    CompletedBlock block = MakeCompleted("orphan", PayloadFor("orphan"));
+    CompletedBlock block = make_completed_("orphan", PayloadFor("orphan"));
     ASSERT_TRUE(static_cast<bool>(block));
 
     auto rejected = index_->Insert(std::move(block), BlockRegistrationHandle{});
@@ -196,12 +196,12 @@ TEST_P(BlockIndexTest,
 }
 
 TEST_P(BlockIndexTest, LookupOfAnUnindexedRegistrationMisses) {
-    auto indexed = Register("present");
-    InsertAndForget(indexed, PayloadFor("present"));
+    auto indexed = register_("present");
+    insert_and_forget_(indexed, PayloadFor("present"));
 
     // A registration that exists in the registry but was never inserted here
     // is the normal "this tiler does not hold the key" answer.
-    auto absent = Register("absent");
+    auto absent = register_("absent");
     EXPECT_FALSE(index_->Lookup(absent).has_value());
     // An empty handle must miss rather than dereference anything.
     EXPECT_FALSE(index_->Lookup(BlockRegistrationHandle{}).has_value());
@@ -210,8 +210,8 @@ TEST_P(BlockIndexTest, LookupOfAnUnindexedRegistrationMisses) {
 }
 
 TEST_P(BlockIndexTest, EraseDetachesTheEntryAndSubsequentLookupsMiss) {
-    auto registration = Register("gone");
-    InsertAndForget(registration, PayloadFor("gone"));
+    auto registration = register_("gone");
+    insert_and_forget_(registration, PayloadFor("gone"));
 
     BlockEntryPtr detached = index_->Erase(registration);
     ASSERT_NE(detached, nullptr);
@@ -227,8 +227,8 @@ TEST_P(BlockIndexTest, EraseDetachesTheEntryAndSubsequentLookupsMiss) {
 }
 
 TEST_P(BlockIndexTest, EraseWithAStaleBlockIdLeavesTheEntryInPlace) {
-    auto registration = Register("guarded");
-    InsertAndForget(registration, PayloadFor("guarded"));
+    auto registration = register_("guarded");
+    insert_and_forget_(registration, PayloadFor("guarded"));
 
     auto live = index_->Lookup(registration);
     ASSERT_TRUE(live.has_value());
@@ -253,9 +253,9 @@ TEST_P(BlockIndexTest, EraseWithAStaleBlockIdLeavesTheEntryInPlace) {
 
 TEST_P(BlockIndexTest, PhysicalMemoryIsHeldUntilTheLastSnapshotIsReleased) {
     const std::string payload = PayloadFor("deferred-snapshot");
-    auto registration = Register("deferred-snapshot");
+    auto registration = register_("deferred-snapshot");
     ASSERT_EQ(pool_->Usage(), 0u);
-    InsertAndForget(registration, payload);
+    insert_and_forget_(registration, payload);
     ASSERT_EQ(pool_->Usage(), payload.size());
 
     auto snapshot = index_->Lookup(registration);
@@ -268,7 +268,7 @@ TEST_P(BlockIndexTest, PhysicalMemoryIsHeldUntilTheLastSnapshotIsReleased) {
 
     // An in-flight read started before the Erase must still see its own data;
     // this is the invariant that lets Delete run without draining readers.
-    EXPECT_EQ(ReadAll(*snapshot), payload);
+    EXPECT_EQ(read_all_(*snapshot), payload);
 
     detached.reset();
     EXPECT_EQ(pool_->Usage(), payload.size());
@@ -279,8 +279,8 @@ TEST_P(BlockIndexTest, PhysicalMemoryIsHeldUntilTheLastSnapshotIsReleased) {
 
 TEST_P(BlockIndexTest, PhysicalMemoryIsHeldUntilTheDetachedEntryIsReleased) {
     const std::string payload = PayloadFor("deferred-detached");
-    auto registration = Register("deferred-detached");
-    InsertAndForget(registration, payload);
+    auto registration = register_("deferred-detached");
+    insert_and_forget_(registration, payload);
     ASSERT_EQ(pool_->Usage(), payload.size());
 
     auto snapshot = index_->Lookup(registration);
@@ -298,12 +298,12 @@ TEST_P(BlockIndexTest, PhysicalMemoryIsHeldUntilTheDetachedEntryIsReleased) {
 }
 
 TEST_P(BlockIndexTest, EveryEntryLivesOnlyInTheShardShardForSelects) {
-    constexpr int kKeys = 200;
+    constexpr int KEYS = 200;
     std::vector<BlockRegistrationHandle> registrations;
-    for (int i = 0; i < kKeys; ++i) {
+    for (int i = 0; i < KEYS; ++i) {
         const std::string key = "route-" + std::to_string(i);
-        registrations.push_back(Register(key));
-        InsertAndForget(registrations.back(), PayloadFor(key));
+        registrations.push_back(register_(key));
+        insert_and_forget_(registrations.back(), PayloadFor(key));
     }
 
     // Nothing may be reachable through a shard other than the one the hash
@@ -315,7 +315,7 @@ TEST_P(BlockIndexTest, EveryEntryLivesOnlyInTheShardShardForSelects) {
             ++seen;
         }
     }
-    EXPECT_EQ(seen, static_cast<size_t>(kKeys));
+    EXPECT_EQ(seen, static_cast<size_t>(KEYS));
 
     for (const auto& registration : registrations) {
         const size_t owner = index_->ShardFor(registration.Id());
@@ -330,15 +330,15 @@ TEST_P(BlockIndexTest, EveryEntryLivesOnlyInTheShardShardForSelects) {
 }
 
 TEST_P(BlockIndexTest, SnapshotOfEveryShardYieldsEachEntryExactlyOnce) {
-    constexpr int kKeys = 128;
+    constexpr int KEYS = 128;
     // The handles are dropped at the end of each iteration on purpose: the
     // registry only holds weak references, so the walk below is also a check
     // that the entry keeps its registration identity alive on its own.
     std::unordered_set<std::string> expected_keys;
-    for (int i = 0; i < kKeys; ++i) {
+    for (int i = 0; i < KEYS; ++i) {
         const std::string key = "walk-" + std::to_string(i);
-        auto registration = Register(key);
-        InsertAndForget(registration, PayloadFor(key));
+        auto registration = register_(key);
+        insert_and_forget_(registration, PayloadFor(key));
         expected_keys.insert(key);
     }
 
@@ -350,7 +350,7 @@ TEST_P(BlockIndexTest, SnapshotOfEveryShardYieldsEachEntryExactlyOnce) {
             walked.insert(entry->block.key);
         }
     }
-    EXPECT_EQ(total, static_cast<size_t>(kKeys));
+    EXPECT_EQ(total, static_cast<size_t>(KEYS));
     EXPECT_EQ(walked, expected_keys);
 
     // An out-of-range shard is an empty batch, not a crash: callers iterate
@@ -366,12 +366,12 @@ TEST_P(BlockIndexTest, StatsFollowInsertedAndErasedBytes) {
     const std::string small(16, 'a');
     const std::string medium(128, 'b');
     const std::string large(512, 'c');
-    auto small_reg = Register("small");
-    auto medium_reg = Register("medium");
-    auto large_reg = Register("large");
-    InsertAndForget(small_reg, small);
-    InsertAndForget(medium_reg, medium);
-    InsertAndForget(large_reg, large);
+    auto small_reg = register_("small");
+    auto medium_reg = register_("medium");
+    auto large_reg = register_("large");
+    insert_and_forget_(small_reg, small);
+    insert_and_forget_(medium_reg, medium);
+    insert_and_forget_(large_reg, large);
 
     stats = index_->Stats();
     EXPECT_EQ(stats.entry_count, 3u);
@@ -384,7 +384,7 @@ TEST_P(BlockIndexTest, StatsFollowInsertedAndErasedBytes) {
     EXPECT_EQ(stats.indexed_bytes, small.size() + large.size());
 
     // A rejected Erase must not move the counters at all.
-    BlockId stale{kTilerId, 999999, 1};
+    BlockId stale{TILER_ID, 999999, 1};
     EXPECT_EQ(index_->Erase(large_reg, stale), nullptr);
     stats = index_->Stats();
     EXPECT_EQ(stats.entry_count, 2u);
@@ -392,18 +392,18 @@ TEST_P(BlockIndexTest, StatsFollowInsertedAndErasedBytes) {
 }
 
 TEST_P(BlockIndexTest, DrainEmptiesEveryShardAndHandsBackEveryEntry) {
-    constexpr int kKeys = 100;
+    constexpr int KEYS = 100;
     std::vector<BlockRegistrationHandle> registrations;
-    for (int i = 0; i < kKeys; ++i) {
+    for (int i = 0; i < KEYS; ++i) {
         const std::string key = "drain-" + std::to_string(i);
-        registrations.push_back(Register(key));
-        InsertAndForget(registrations.back(), PayloadFor(key));
+        registrations.push_back(register_(key));
+        insert_and_forget_(registrations.back(), PayloadFor(key));
     }
     const size_t usage_before = pool_->Usage();
-    ASSERT_EQ(usage_before, static_cast<size_t>(kKeys) * kBlockBytes);
+    ASSERT_EQ(usage_before, static_cast<size_t>(KEYS) * BLOCK_BYTES);
 
     std::vector<BlockEntryPtr> drained = index_->Drain();
-    EXPECT_EQ(drained.size(), static_cast<size_t>(kKeys));
+    EXPECT_EQ(drained.size(), static_cast<size_t>(KEYS));
 
     auto stats = index_->Stats();
     EXPECT_EQ(stats.entry_count, 0u);
@@ -422,48 +422,48 @@ TEST_P(BlockIndexTest, DrainEmptiesEveryShardAndHandsBackEveryEntry) {
     EXPECT_EQ(pool_->Usage(), 0u);
 
     EXPECT_TRUE(index_->Drain().empty());
-    EXPECT_TRUE(index_->SelectVictims(kArenaBytes).empty());
+    EXPECT_TRUE(index_->SelectVictims(ARENA_BYTES).empty());
 }
 
 TEST_P(BlockIndexTest, BlockLocalIdsAreUniqueAcrossShards) {
-    constexpr int kKeys = 500;
+    constexpr int KEYS = 500;
     std::unordered_set<uint64_t> local_ids;
-    for (int i = 0; i < kKeys; ++i) {
+    for (int i = 0; i < KEYS; ++i) {
         const std::string key = "id-" + std::to_string(i);
-        auto registration = Register(key);
-        auto inserted = InsertPayload(registration, PayloadFor(key));
+        auto registration = register_(key);
+        auto inserted = insert_payload_(registration, PayloadFor(key));
         ASSERT_TRUE(inserted.has_value());
         // Per-shard sequences are interleaved by shard id; a collision would
         // let a stale policy token match a block it never named.
         EXPECT_TRUE(local_ids.insert(inserted->Id().local_id).second)
             << "duplicate local_id " << inserted->Id().local_id;
     }
-    EXPECT_EQ(local_ids.size(), static_cast<size_t>(kKeys));
+    EXPECT_EQ(local_ids.size(), static_cast<size_t>(KEYS));
 }
 
 TEST_P(BlockIndexTest,
        ConcurrentInsertsOfDistinctRegistrationsAllBecomeVisible) {
-    constexpr int kThreads = 8;
-    constexpr int kPerThread = 64;
+    constexpr int THREADS = 8;
+    constexpr int PER_THREAD = 64;
     std::vector<std::string> keys;
     std::vector<BlockRegistrationHandle> registrations;
-    for (int i = 0; i < kThreads * kPerThread; ++i) {
+    for (int i = 0; i < THREADS * PER_THREAD; ++i) {
         keys.push_back("concurrent-" + std::to_string(i));
-        registrations.push_back(Register(keys.back()));
+        registrations.push_back(register_(keys.back()));
     }
 
     std::atomic<bool> go{false};
     std::atomic<int> failures{0};
     std::vector<std::thread> writers;
-    for (int t = 0; t < kThreads; ++t) {
+    for (int t = 0; t < THREADS; ++t) {
         writers.emplace_back([&, t] {
             while (!go.load(std::memory_order_acquire)) {
                 std::this_thread::yield();
             }
-            for (int i = 0; i < kPerThread; ++i) {
-                const int index = t * kPerThread + i;
+            for (int i = 0; i < PER_THREAD; ++i) {
+                const int index = t * PER_THREAD + i;
                 auto inserted = index_->Insert(
-                    MakeCompleted(keys[index], PayloadFor(keys[index])),
+                    make_completed_(keys[index], PayloadFor(keys[index])),
                     registrations[index]);
                 if (!inserted) ++failures;
             }
@@ -475,8 +475,8 @@ TEST_P(BlockIndexTest,
     EXPECT_EQ(failures.load(), 0);
     auto stats = index_->Stats();
     EXPECT_EQ(stats.entry_count, keys.size());
-    EXPECT_EQ(stats.indexed_bytes, keys.size() * kBlockBytes);
-    EXPECT_EQ(index_->SelectVictims(kArenaBytes).size(), keys.size());
+    EXPECT_EQ(stats.indexed_bytes, keys.size() * BLOCK_BYTES);
+    EXPECT_EQ(index_->SelectVictims(ARENA_BYTES).size(), keys.size());
 
     // Every writer's entry must be readable and carry its own bytes: a lost
     // update or a crossed allocation would show up here.
@@ -484,29 +484,29 @@ TEST_P(BlockIndexTest,
     for (size_t i = 0; i < keys.size(); ++i) {
         auto found = index_->Lookup(registrations[i]);
         ASSERT_TRUE(found.has_value()) << "missing key " << keys[i];
-        EXPECT_EQ(ReadAll(*found), PayloadFor(keys[i]));
+        EXPECT_EQ(read_all_(*found), PayloadFor(keys[i]));
         EXPECT_TRUE(local_ids.insert(found->Id().local_id).second);
     }
 }
 
 TEST_P(BlockIndexTest, LookupRacingEraseNeverReadsTornOrFreedBytes) {
-    constexpr int kKeys = 128;
-    constexpr int kReaders = 2;
+    constexpr int KEYS = 128;
+    constexpr int READERS = 2;
     std::vector<std::string> keys;
     std::vector<BlockRegistrationHandle> registrations;
-    for (int i = 0; i < kKeys; ++i) {
+    for (int i = 0; i < KEYS; ++i) {
         keys.push_back("race-" + std::to_string(i));
-        registrations.push_back(Register(keys.back()));
-        InsertAndForget(registrations.back(), PayloadFor(keys.back()));
+        registrations.push_back(register_(keys.back()));
+        insert_and_forget_(registrations.back(), PayloadFor(keys.back()));
     }
 
-    std::latch snapshots_ready{kReaders};
+    std::latch snapshots_ready{READERS};
     std::latch first_erased{1};
     std::atomic<int> corrupted{0};
     std::atomic<int> hits{0};
     auto reader = [&] {
         for (int round = 0; round < 8; ++round) {
-            for (int i = 0; i < kKeys; ++i) {
+            for (int i = 0; i < KEYS; ++i) {
                 auto found = index_->Lookup(registrations[i]);
                 if (round == 0 && i == 0) {
                     // Pin the first block in every reader before Erase, then
@@ -529,7 +529,7 @@ TEST_P(BlockIndexTest, LookupRacingEraseNeverReadsTornOrFreedBytes) {
     };
 
     std::vector<std::thread> threads;
-    for (int i = 0; i < kReaders; ++i) {
+    for (int i = 0; i < READERS; ++i) {
         threads.emplace_back(reader);
     }
     threads.emplace_back([&] {
@@ -538,18 +538,18 @@ TEST_P(BlockIndexTest, LookupRacingEraseNeverReadsTornOrFreedBytes) {
         first_erased.count_down();
         // Dropping the detached pointer immediately is the aggressive case:
         // the free lands while readers may still hold a snapshot.
-        for (int i = 1; i < kKeys; ++i) {
+        for (int i = 1; i < KEYS; ++i) {
             index_->Erase(registrations[i]);
         }
     });
     for (auto& thread : threads) thread.join();
 
     EXPECT_EQ(corrupted.load(), 0);
-    EXPECT_GE(hits.load(), kReaders)
+    EXPECT_GE(hits.load(), READERS)
         << "every reader must read a snapshot held across Erase";
     EXPECT_EQ(index_->Stats().entry_count, 0u);
     EXPECT_EQ(index_->Stats().indexed_bytes, 0u);
-    EXPECT_TRUE(index_->SelectVictims(kArenaBytes).empty());
+    EXPECT_TRUE(index_->SelectVictims(ARENA_BYTES).empty());
     for (const auto& registration : registrations) {
         EXPECT_FALSE(index_->Lookup(registration).has_value());
     }

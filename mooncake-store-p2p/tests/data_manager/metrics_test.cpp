@@ -22,7 +22,7 @@
 namespace mooncake {
 namespace {
 
-constexpr const char* kTwoTiers = R"({
+constexpr const char* TWO_TIERS = R"({
     "tiers": [
         {"type": "DRAM", "capacity": 8388608, "priority": 100},
         {"type": "SSD", "capacity": 67108864, "priority": 10}
@@ -75,9 +75,9 @@ class DataManagerMetricsTest : public ::testing::Test {
     }
 
     /** Build a manager, optionally overriding the defaults. */
-    void Build(const std::string& tiers_json = kTwoTiers,
-               std::chrono::milliseconds stop_timeout =
-                   std::chrono::milliseconds(200)) {
+    void build_(const std::string& tiers_json = TWO_TIERS,
+                std::chrono::milliseconds stop_timeout =
+                    std::chrono::milliseconds(200)) {
         auto config = ParseDataManagerOptions(ParseJson(tiers_json));
         ASSERT_TRUE(config.has_value()) << toString(config.error());
         config->register_tiers_with_transfer_engine = false;
@@ -90,8 +90,8 @@ class DataManagerMetricsTest : public ::testing::Test {
         ASSERT_TRUE(manager_->Init().has_value());
     }
 
-    tl::expected<void, ErrorCode> Put(const std::string& key,
-                                      const std::string& payload) {
+    tl::expected<void, ErrorCode> put_(const std::string& key,
+                                       const std::string& payload) {
         std::vector<Slice> slices = {
             {const_cast<char*>(payload.data()), payload.size()}};
         auto handle = manager_->Put(key, slices);
@@ -107,7 +107,7 @@ class DataManagerMetricsTest : public ::testing::Test {
 
 // Dashboards use the tier segment name as the series label.
 TEST_F(DataManagerMetricsTest, EveryConfiguredTierExportsItsMetricSeries) {
-    Build();
+    build_();
     const auto views = manager_->GetTierViews();
     ASSERT_EQ(views.size(), 2U);
 
@@ -128,7 +128,7 @@ TEST_F(DataManagerMetricsTest, EveryConfiguredTierExportsItsMetricSeries) {
 
 // The usage gauge has to track the tier, not a value frozen at registration.
 TEST_F(DataManagerMetricsTest, UsageGaugeFollowsRealUsage) {
-    Build();
+    build_();
     const auto views = manager_->GetTierViews();
     UUID fast{0, 0};
     for (const auto& view : views) {
@@ -141,7 +141,7 @@ TEST_F(DataManagerMetricsTest, UsageGaugeFollowsRealUsage) {
     const int64_t used_before = tier_metric_->used_bytes.value(label);
     const int64_t key_count_before = tier_metric_->key_count.value(label);
 
-    ASSERT_TRUE(Put("metrics/key", Payload(256 * 1024, 'm')).has_value());
+    ASSERT_TRUE(put_("metrics/key", Payload(256 * 1024, 'm')).has_value());
 
     std::string after;
     tier_metric_->serialize(after);
@@ -158,7 +158,7 @@ TEST_F(DataManagerMetricsTest, UsageGaugeFollowsRealUsage) {
 // A caller that never waits on its handle must not stall shutdown, and the
 // operator must be able to see that it happened.
 TEST_F(DataManagerMetricsTest, StopDrainTimeoutIsCounted) {
-    Build(kTwoTiers, std::chrono::milliseconds(100));
+    build_(TWO_TIERS, std::chrono::milliseconds(100));
     EXPECT_EQ(manager_->Metrics().stop_drain_timeout_hit, 0U);
 
     const std::string payload = Payload(4096, 'p');
@@ -176,7 +176,7 @@ TEST_F(DataManagerMetricsTest, StopDrainTimeoutIsCounted) {
 // Accepting a risk is only reasonable while it stays visible.
 TEST_F(DataManagerMetricsTest,
        ARectifiedKeyThatComesBackIsCountedAsAFalsePositive) {
-    Build();
+    build_();
     bool rectified = false;
     manager_->SetRectifyCallback(
         [&](std::string_view, std::optional<UUID>) { rectified = true; });
@@ -190,13 +190,13 @@ TEST_F(DataManagerMetricsTest,
         << "a plain miss is not yet a false positive";
 
     // ...and then the key turns out to exist locally after all.
-    ASSERT_TRUE(Put("metrics/racy", Payload(4096, 'r')).has_value());
+    ASSERT_TRUE(put_("metrics/racy", Payload(4096, 'r')).has_value());
     EXPECT_EQ(manager_->Metrics().rectify_false_positive_suspected, 1U)
         << "a rectified key that came straight back was not flagged";
 
     // Only blamed once: a second commit of the same key is a normal write.
     ASSERT_TRUE(manager_->Delete("metrics/racy").has_value());
-    ASSERT_TRUE(Put("metrics/racy", Payload(4096, 'r')).has_value());
+    ASSERT_TRUE(put_("metrics/racy", Payload(4096, 'r')).has_value());
     EXPECT_EQ(manager_->Metrics().rectify_false_positive_suspected, 1U);
 }
 
@@ -205,7 +205,7 @@ TEST_F(DataManagerMetricsTest,
 TEST_F(DataManagerMetricsTest, InlineAppliedLifecycleEventsAreCounted) {
     // One shard, one slot: the second lifecycle event of any burst cannot be
     // queued, which is the situation the counter exists for.
-    static constexpr const char* kTinyQueue = R"({
+    static constexpr const char* TINY_QUEUE = R"({
         "tiers": [
             {"type": "DRAM", "capacity": 8388608, "priority": 100}
         ],
@@ -213,22 +213,22 @@ TEST_F(DataManagerMetricsTest, InlineAppliedLifecycleEventsAreCounted) {
                           "movement_worker_count": 1},
                "migration": {"max_queued_requests": 1}
     })";
-    Build(kTinyQueue);
+    build_(TINY_QUEUE);
 
     // Written concurrently on purpose: one writer at a time gives the single
     // worker time to drain the slot between commits, and the queue is never
     // actually full. A burst is what a saturated queue looks like in practice.
-    constexpr int kThreads = 8;
-    constexpr int kPerThread = 40;
+    constexpr int THREADS = 8;
+    constexpr int PER_THREAD = 40;
     std::vector<std::thread> writers;
     std::atomic<int> committed{0};
-    writers.reserve(kThreads);
-    for (int t = 0; t < kThreads; ++t) {
+    writers.reserve(THREADS);
+    for (int t = 0; t < THREADS; ++t) {
         writers.emplace_back([&, t] {
-            for (int i = 0; i < kPerThread; ++i) {
+            for (int i = 0; i < PER_THREAD; ++i) {
                 const std::string key = "metrics/burst/" + std::to_string(t) +
                                         "/" + std::to_string(i);
-                if (Put(key, Payload(4096, 'b')).has_value()) {
+                if (put_(key, Payload(4096, 'b')).has_value()) {
                     committed.fetch_add(1, std::memory_order_relaxed);
                 }
             }
@@ -340,16 +340,16 @@ TEST_F(DataManagerMetricsTest, InvalidEventAndPolicyConfigurationIsRejected) {
 // A capped snapshot is a partial answer to "everything you track", and
 // HARecoveryManager acts on exactly what it gets back.
 TEST_F(DataManagerMetricsTest, ATruncatedHotKeySnapshotIsNotSilent) {
-    static constexpr const char* kTinyLimit = R"({
+    static constexpr const char* TINY_LIMIT = R"({
         "tiers": [
             {"type": "DRAM", "capacity": 8388608, "priority": 100}
         ],
         "frequency_tracker": {"max_snapshot_keys": 4}
     })";
-    Build(kTinyLimit);
+    build_(TINY_LIMIT);
 
     for (int i = 0; i < 12; ++i) {
-        ASSERT_TRUE(Put("metrics/hot/" + std::to_string(i), Payload(1024, 'h'))
+        ASSERT_TRUE(put_("metrics/hot/" + std::to_string(i), Payload(1024, 'h'))
                         .has_value());
     }
 

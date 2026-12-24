@@ -42,15 +42,16 @@ class TransferCoordinatorTest : public ::testing::Test {
         coordinator_ = std::make_unique<TransferCoordinator>(engine_, nullptr);
     }
 
-    void Cancel(BatchID batch) { coordinator_->CancelBatch(batch, 1); }
-    void CancelCoro(BatchID batch) {
-        async_simple::coro::syncAwait(coordinator_->CancelBatchCoro(batch, 1));
+    void cancel_(BatchID batch) { coordinator_->cancel_batch_(batch, 1); }
+    void cancel_coro_(BatchID batch) {
+        async_simple::coro::syncAwait(
+            coordinator_->cancel_batch_coro_(batch, 1));
     }
-    bool IsDrained(BatchID batch, bool uses_tent) {
-        return coordinator_->IsDrained(batch, 1, uses_tent);
+    bool is_drained_(BatchID batch, bool uses_tent) {
+        return coordinator_->is_drained_(batch, 1, uses_tent);
     }
 
-    BatchID MakePendingBatch() {
+    BatchID make_pending_batch_() {
         const auto batch = engine_->allocateBatchID(1);
         auto& task = Transport::toBatchDesc(batch).task_list.emplace_back();
         task.slice_count = 1;
@@ -62,8 +63,8 @@ class TransferCoordinatorTest : public ::testing::Test {
 };
 
 TEST_F(TransferCoordinatorTest, CleanupRetainsBuffersBeyondReportingTimeout) {
-    const auto sync_batch = MakePendingBatch();
-    const auto coro_batch = MakePendingBatch();
+    const auto sync_batch = make_pending_batch_();
+    const auto coro_batch = make_pending_batch_();
     auto& sync_task = Transport::toBatchDesc(sync_batch).task_list.front();
     auto& coro_task = Transport::toBatchDesc(coro_batch).task_list.front();
     auto sync_buffer = std::make_shared<std::vector<char>>(64);
@@ -75,13 +76,13 @@ TEST_F(TransferCoordinatorTest, CleanupRetainsBuffersBeyondReportingTimeout) {
     auto sync_done = std::async(std::launch::async,
                                 [&, owner = std::move(sync_buffer)]() mutable {
                                     started.count_down();
-                                    Cancel(sync_batch);
+                                    cancel_(sync_batch);
                                     owner.reset();
                                 });
     auto coro_done = std::async(std::launch::async,
                                 [&, owner = std::move(coro_buffer)]() mutable {
                                     started.count_down();
-                                    CancelCoro(coro_batch);
+                                    cancel_coro_(coro_batch);
                                     owner.reset();
                                 });
     started.wait();
@@ -104,7 +105,7 @@ TEST_F(TransferCoordinatorTest, CleanupRetainsBuffersBeyondReportingTimeout) {
 }
 
 TEST_F(TransferCoordinatorTest, ClassicTimeoutDoesNotEstablishDrain) {
-    const auto batch = MakePendingBatch();
+    const auto batch = make_pending_batch_();
     auto& task = Transport::toBatchDesc(batch).task_list.front();
     const auto old_timeout = globalConfig().slice_timeout;
     globalConfig().slice_timeout = 1;
@@ -112,14 +113,14 @@ TEST_F(TransferCoordinatorTest, ClassicTimeoutDoesNotEstablishDrain) {
     slice.ts = getCurrentTimeInNano() - 2000000000LL;
     task.slice_list.push_back(&slice);
 
-    EXPECT_FALSE(IsDrained(batch, /*uses_tent=*/false));
+    EXPECT_FALSE(is_drained_(batch, /*uses_tent=*/false));
     EXPECT_FALSE(task.is_finished);
     // The same reported status is terminal for TENT, which resolves slices
     // before reporting TIMEOUT. It must not be treated as terminal for Classic.
-    EXPECT_TRUE(IsDrained(batch, /*uses_tent=*/true));
+    EXPECT_TRUE(is_drained_(batch, /*uses_tent=*/true));
 
     task.failed_slice_count = 1;
-    EXPECT_TRUE(IsDrained(batch, /*uses_tent=*/false));
+    EXPECT_TRUE(is_drained_(batch, /*uses_tent=*/false));
     task.slice_list.clear();  // The synthetic slice belongs to this stack.
     EXPECT_TRUE(engine_->freeBatchID(batch).ok());
     globalConfig().slice_timeout = old_timeout;

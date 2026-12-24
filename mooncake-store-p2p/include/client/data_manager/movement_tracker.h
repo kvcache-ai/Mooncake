@@ -62,8 +62,8 @@ namespace mooncake {
  *        but the two decisions have different natural timescales.
  */
 enum class MovementDirection : uint8_t {
-    kOffload,  // towards a slower tier
-    kOnboard,  // towards a faster tier
+    OFFLOAD,  // towards a slower tier
+    ONBOARD,  // towards a faster tier
 };
 
 const char* ToString(MovementDirection direction);
@@ -98,20 +98,20 @@ struct MovementDedupKeyHash {
  * @enum MovementRejection
  * @brief Why TryAcquire said no. Reported separately because they mean very
  *        different things to an operator: cooldown and residency are the
- *        policy working, while a permanent stream of kInflight means commands
+ *        policy working, while a permanent stream of INFLIGHT means commands
  *        are being proposed faster than they execute.
  */
 enum class MovementRejection : uint8_t {
-    kInflight,
-    kCooldown,
-    kMinimumResidency,
-    kStopped,
+    INFLIGHT,
+    COOLDOWN,
+    MINIMUM_RESIDENCY,
+    STOPPED,
     /**
      * The dedup key itself is unusable -- today, no source tier to ask the
      * residency question about. Kept apart from the policy reasons because it
      * is a caller bug: unlike a cooldown, waiting will not change the answer.
      */
-    kInvalid,
+    INVALID,
 };
 
 const char* ToString(MovementRejection rejection);
@@ -149,7 +149,7 @@ class MovementLease {
 
     MovementTracker* tracker_ = nullptr;
     MovementDedupKey key_{};
-    MovementDirection direction_ = MovementDirection::kOffload;
+    MovementDirection direction_ = MovementDirection::OFFLOAD;
     std::string owner_key_;
     /**
      * Names this lease's dedup slot. The dedup key alone cannot: a slot left
@@ -276,18 +276,18 @@ class MovementTracker {
             inflight;
     };
 
-    Shard& ShardFor(std::string_view key);
-    const Shard& ShardFor(std::string_view key) const;
+    Shard& shard_for_(std::string_view key);
+    const Shard& shard_for_(std::string_view key) const;
 
     /** Called by ~MovementLease / MovementLease::Settle. */
-    void Release(const MovementDedupKey& dedup, MovementDirection direction,
-                 std::string_view key, uint64_t lease_id, bool moved);
+    void release_(const MovementDedupKey& dedup, MovementDirection direction,
+                  std::string_view key, uint64_t lease_id, bool moved);
 
     /** Monotone stamp for record births and record touches. */
-    uint64_t NextStamp();
+    uint64_t next_stamp_();
 
     /** Drop the least recently touched settled records. Caller holds `mu`. */
-    void TrimLocked(Shard& shard);
+    void trim_locked_(Shard& shard);
 
     MovementTrackerConfig config_;
     std::shared_ptr<Clock> clock_;

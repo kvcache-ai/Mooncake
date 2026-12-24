@@ -46,7 +46,7 @@ struct TierNode {
      * tier the request path cannot read serves nothing.
      */
     bool addressable = false;
-    CopyDomain domain = CopyDomain::kOpaque;
+    CopyDomain domain = CopyDomain::OPAQUE;
 };
 
 /**
@@ -156,7 +156,7 @@ class TierGraph {
 struct PlacementContext {
     std::string_view key;
     UUID source_tiler{0, 0};
-    MovementDirection direction = MovementDirection::kOffload;
+    MovementDirection direction = MovementDirection::OFFLOAD;
     size_t size_bytes = 0;
     /** Current window frequency from the FrequencyTracker. */
     double frequency = 0.0;
@@ -179,7 +179,7 @@ struct PlacementContext {
  */
 struct PlacementDecision {
     UUID destination_tiler{0, 0};
-    MovementKind kind = MovementKind::kReplicate;
+    MovementKind kind = MovementKind::REPLICATE;
     /**
      * The queue this movement belongs to: the tiler pair plus the two copy
      * domains it crosses, which are the two nodes' own.

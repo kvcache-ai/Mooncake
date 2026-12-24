@@ -160,9 +160,9 @@ class OpLogManager {
                                   std::string* reason = nullptr);
 
    private:
-    static uint64_t NowMs();
-    static uint32_t ComputeChecksum(const std::string& data);
-    static uint32_t ComputePrefixHash(const std::string& key);
+    static uint64_t now_ms_();
+    static uint32_t compute_checksum_(const std::string& data);
+    static uint32_t compute_prefix_hash_(const std::string& key);
 
     mutable std::shared_mutex mutex_;
     std::deque<OpLogEntry> buffer_;
@@ -178,7 +178,7 @@ class OpLogManager {
     std::shared_ptr<OpLogStore> oplog_store_;
 
     // Simple bounds to avoid unbounded memory growth.
-    static constexpr size_t kMaxBufferEntries_ = 100000;
+    static constexpr size_t MAX_BUFFER_ENTRIES = 100000;
 };
 
 }  // namespace mooncake

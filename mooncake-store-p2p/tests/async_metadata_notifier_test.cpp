@@ -39,7 +39,7 @@ class AsyncMetadataNotifierTest : public ::testing::Test {
         FLAGS_logtostderr = 1;
 
         ASSERT_TRUE(master_.Start()) << "Failed to start in-proc P2P master";
-        master_addr_ = master_.master_address();
+        master_addr_ = master_.MasterAddress();
     }
 
     static void TearDownTestSuite() {
@@ -49,7 +49,7 @@ class AsyncMetadataNotifierTest : public ::testing::Test {
 
     void SetUp() override {
         client_id_ = generate_uuid();
-        segment_ = MakeSegment();
+        segment_ = make_segment_();
 
         // Register client + segment with master
         P2PRegisterClientRequest reg;
@@ -74,7 +74,7 @@ class AsyncMetadataNotifierTest : public ::testing::Test {
 
     void TearDown() override { master_client_.reset(); }
 
-    static P2PSegment MakeSegment(size_t size = 16 * 1024 * 1024) {
+    static P2PSegment make_segment_(size_t size = 16 * 1024 * 1024) {
         P2PSegment seg;
         seg.id = generate_uuid();
         seg.name = "test_segment";
@@ -85,7 +85,7 @@ class AsyncMetadataNotifierTest : public ::testing::Test {
     }
 
     // Helper: query replicas for a key via the master service directly
-    size_t CountReplicas(const std::string& key) {
+    size_t count_replicas_(const std::string& key) {
         auto& svc = master_.GetWrapped().GetMasterService();
         auto res = svc.GetReadRoute(key);
         if (!res.has_value()) return 0;
@@ -119,13 +119,13 @@ TEST_F(AsyncMetadataNotifierTest, BasicAddAndRemove) {
 
     // Give sender time to flush
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    EXPECT_EQ(CountReplicas("key1"), 1u);
+    EXPECT_EQ(count_replicas_("key1"), 1u);
 
     // Remove
     r = notifier.EnqueueRemove("key1", segment_.id);
     ASSERT_TRUE(r.has_value());
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    EXPECT_EQ(CountReplicas("key1"), 0u);
+    EXPECT_EQ(count_replicas_("key1"), 0u);
 
     notifier.Stop();
 }
@@ -180,8 +180,8 @@ TEST_F(AsyncMetadataNotifierTest, BatchMultipleKeys) {
                                    /*queue_capacity=*/8000);
     EXPECT_EQ(notifier.Start(), ErrorCode::OK);
 
-    constexpr int kNumKeys = 50;
-    for (int i = 0; i < kNumKeys; ++i) {
+    constexpr int NUM_KEYS = 50;
+    for (int i = 0; i < NUM_KEYS; ++i) {
         auto r = notifier.EnqueueAdd("batch_key_" + std::to_string(i),
                                      segment_.id, 256);
         ASSERT_TRUE(r.has_value()) << "EnqueueAdd failed for key " << i;
@@ -190,8 +190,8 @@ TEST_F(AsyncMetadataNotifierTest, BatchMultipleKeys) {
     // Wait for all to flush
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
 
-    for (int i = 0; i < kNumKeys; ++i) {
-        EXPECT_EQ(CountReplicas("batch_key_" + std::to_string(i)), 1u)
+    for (int i = 0; i < NUM_KEYS; ++i) {
+        EXPECT_EQ(count_replicas_("batch_key_" + std::to_string(i)), 1u)
             << "Missing replica for batch_key_" << i;
     }
 
@@ -226,7 +226,7 @@ TEST_F(AsyncMetadataNotifierTest, StopDrainsQueue) {
     notifier.Stop();
 
     for (int i = 0; i < 10; ++i) {
-        EXPECT_EQ(CountReplicas("drain_key_" + std::to_string(i)), 1u)
+        EXPECT_EQ(count_replicas_("drain_key_" + std::to_string(i)), 1u)
             << "drain_key_" << i << " was not sent before Stop()";
     }
 }
@@ -305,14 +305,14 @@ TEST_F(AsyncMetadataNotifierTest, MultipleStartStop) {
     notifier.EnqueueAdd("cycle1_key", segment_.id, 100);
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     notifier.Stop();
-    EXPECT_EQ(CountReplicas("cycle1_key"), 1u);
+    EXPECT_EQ(count_replicas_("cycle1_key"), 1u);
 
     // Second cycle — should work cleanly
     EXPECT_EQ(notifier.Start(), ErrorCode::OK);
     notifier.EnqueueAdd("cycle2_key", segment_.id, 100);
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     notifier.Stop();
-    EXPECT_EQ(CountReplicas("cycle2_key"), 1u);
+    EXPECT_EQ(count_replicas_("cycle2_key"), 1u);
 }
 
 TEST_F(AsyncMetadataNotifierTest, ConfigurableMaxBatchSize) {
@@ -332,7 +332,7 @@ TEST_F(AsyncMetadataNotifierTest, ConfigurableMaxBatchSize) {
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
 
     for (int i = 0; i < 20; ++i) {
-        EXPECT_EQ(CountReplicas("small_batch_" + std::to_string(i)), 1u)
+        EXPECT_EQ(count_replicas_("small_batch_" + std::to_string(i)), 1u)
             << "Missing replica for small_batch_" << i;
     }
 
@@ -384,7 +384,7 @@ TEST_F(AsyncMetadataNotifierTest, RecoveryAddEnqueueAndFlush) {
 
     // Give sender time to flush
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    EXPECT_EQ(CountReplicas("recovery_key1"), 1u);
+    EXPECT_EQ(count_replicas_("recovery_key1"), 1u);
 
     notifier.Stop();
 }
@@ -440,8 +440,8 @@ TEST_F(AsyncMetadataNotifierTest, RecoveryQueueReservesSlots) {
 }
 
 TEST_F(AsyncMetadataNotifierTest, NormalPriorityOverRecovery) {
-    // Verify that CollectBatch drains normal ops before recovery ops.
-    // Use max_batch_size=5 and no sender thread so we can call CollectBatch
+    // Verify that collect_batch_ drains normal ops before recovery ops.
+    // Use max_batch_size=5 and no sender thread so we can call collect_batch_
     // directly and observe which list is dequeued first.
     AsyncMetadataNotifier notifier(*master_client_, client_id_,
                                    /*sender_thread_count=*/1,
@@ -462,9 +462,9 @@ TEST_F(AsyncMetadataNotifierTest, NormalPriorityOverRecovery) {
     ASSERT_EQ(notifier.shards_[0]->normal_count, 5u);
     ASSERT_EQ(notifier.shards_[0]->recovery_count, 5u);
 
-    // CollectBatch with max_batch_size=5 must return only normal ops
-    auto [n, recovery_n] =
-        notifier.CollectBatch(*notifier.shards_[0], notifier.batch_buffers_[0]);
+    // collect_batch_ with max_batch_size=5 must return only normal ops
+    auto [n, recovery_n] = notifier.collect_batch_(*notifier.shards_[0],
+                                                   notifier.batch_buffers_[0]);
     ASSERT_EQ(n, 5u);
     ASSERT_EQ(recovery_n, 0u);
 
@@ -493,8 +493,8 @@ TEST_F(AsyncMetadataNotifierTest, WaitForRecoveryDrainSuccess) {
                                    /*queue_capacity=*/4000);
     EXPECT_EQ(notifier.Start(), ErrorCode::OK);
 
-    constexpr int kNumKeys = 15;
-    for (int i = 0; i < kNumKeys; ++i) {
+    constexpr int NUM_KEYS = 15;
+    for (int i = 0; i < NUM_KEYS; ++i) {
         notifier.EnqueueRecoveryAdd("wfd_key_" + std::to_string(i), segment_.id,
                                     64);
     }
@@ -506,8 +506,8 @@ TEST_F(AsyncMetadataNotifierTest, WaitForRecoveryDrainSuccess) {
     // Verify BEFORE Stop(): Stop() also drains the queue, which would mask a
     // buggy WaitForRecoveryDrain that returned before all ops were actually
     // sent.
-    for (int i = 0; i < kNumKeys; ++i) {
-        EXPECT_EQ(CountReplicas("wfd_key_" + std::to_string(i)), 1u);
+    for (int i = 0; i < NUM_KEYS; ++i) {
+        EXPECT_EQ(count_replicas_("wfd_key_" + std::to_string(i)), 1u);
     }
 
     notifier.Stop();
@@ -592,8 +592,8 @@ TEST_F(AsyncMetadataNotifierTest, RecoveryBatchMultipleKeys) {
                                    /*queue_capacity=*/8000);
     EXPECT_EQ(notifier.Start(), ErrorCode::OK);
 
-    constexpr int kNumKeys = 50;
-    for (int i = 0; i < kNumKeys; ++i) {
+    constexpr int NUM_KEYS = 50;
+    for (int i = 0; i < NUM_KEYS; ++i) {
         auto r = notifier.EnqueueRecoveryAdd("rec_batch_" + std::to_string(i),
                                              segment_.id, 128);
         ASSERT_TRUE(r.has_value());
@@ -604,8 +604,8 @@ TEST_F(AsyncMetadataNotifierTest, RecoveryBatchMultipleKeys) {
         notifier.WaitForRecoveryDrain(nullptr, std::chrono::milliseconds(5000));
     EXPECT_TRUE(drained);
 
-    for (int i = 0; i < kNumKeys; ++i) {
-        EXPECT_EQ(CountReplicas("rec_batch_" + std::to_string(i)), 1u)
+    for (int i = 0; i < NUM_KEYS; ++i) {
+        EXPECT_EQ(count_replicas_("rec_batch_" + std::to_string(i)), 1u)
             << "Missing replica for rec_batch_" << i;
     }
 
@@ -626,7 +626,7 @@ TEST_F(AsyncMetadataNotifierTest, StopDrainsRecoveryQueue) {
     notifier.Stop();
 
     for (int i = 0; i < 10; ++i) {
-        EXPECT_EQ(CountReplicas("rec_drain_stop_" + std::to_string(i)), 1u)
+        EXPECT_EQ(count_replicas_("rec_drain_stop_" + std::to_string(i)), 1u)
             << "rec_drain_stop_" << i << " was not sent before Stop()";
     }
 }
@@ -637,8 +637,8 @@ TEST_F(AsyncMetadataNotifierTest, StopDropsPendingOps) {
     //   false — sender drains the full queue before exiting.
     //
     // max_batch_size=1 limits throughput so the sender cannot process all
-    // kNumKeys ops in the time it takes the enqueue loop + Stop() to run.
-    constexpr int kNumKeys = 200;
+    // NUM_KEYS ops in the time it takes the enqueue loop + Stop() to run.
+    constexpr int NUM_KEYS = 200;
 
     // --- Part 1: Stop(drop_pending=true) ---
     {
@@ -647,16 +647,17 @@ TEST_F(AsyncMetadataNotifierTest, StopDropsPendingOps) {
                                        /*max_batch_size=*/1,
                                        /*queue_capacity=*/4000);
         EXPECT_EQ(notifier.Start(), ErrorCode::OK);
-        for (int i = 0; i < kNumKeys; ++i)
+        for (int i = 0; i < NUM_KEYS; ++i)
             notifier.EnqueueAdd("drop_" + std::to_string(i), segment_.id, 64);
         notifier.Stop(/*drop_pending=*/true);
 
         int sent = 0;
-        for (int i = 0; i < kNumKeys; ++i)
-            sent += (CountReplicas("drop_" + std::to_string(i)) == 1u) ? 1 : 0;
+        for (int i = 0; i < NUM_KEYS; ++i)
+            sent +=
+                (count_replicas_("drop_" + std::to_string(i)) == 1u) ? 1 : 0;
         // With max_batch_size=1 the sender processes one RPC at a time; 200 ops
         // cannot all be sent in the time the enqueue loop + Stop() take to run.
-        EXPECT_LT(sent, kNumKeys)
+        EXPECT_LT(sent, NUM_KEYS)
             << "Stop(drop_pending=true) should leave some ops unsent";
     }
 
@@ -667,12 +668,12 @@ TEST_F(AsyncMetadataNotifierTest, StopDropsPendingOps) {
                                        /*max_batch_size=*/1,
                                        /*queue_capacity=*/4000);
         EXPECT_EQ(notifier.Start(), ErrorCode::OK);
-        for (int i = 0; i < kNumKeys; ++i)
+        for (int i = 0; i < NUM_KEYS; ++i)
             notifier.EnqueueAdd("drain_" + std::to_string(i), segment_.id, 64);
         notifier.Stop(/*drop_pending=*/false);
 
-        for (int i = 0; i < kNumKeys; ++i)
-            EXPECT_EQ(CountReplicas("drain_" + std::to_string(i)), 1u)
+        for (int i = 0; i < NUM_KEYS; ++i)
+            EXPECT_EQ(count_replicas_("drain_" + std::to_string(i)), 1u)
                 << "Stop(drop_pending=false) should drain all ops";
     }
 }

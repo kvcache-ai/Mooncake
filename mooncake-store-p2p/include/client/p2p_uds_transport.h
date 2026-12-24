@@ -52,8 +52,8 @@ class Acceptor {
     bool Joinable() const { return thread_.joinable(); }
 
    private:
-    Connection Accept();
-    void Run(Handler handler);
+    Connection accept_();
+    void run_(Handler handler);
 
     int listener_ = -1;
     mutable std::mutex mutex_;

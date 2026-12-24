@@ -134,12 +134,12 @@ class DummyClient : public PyClient {
     int tearDownAll() override;
 
    private:
-    ErrorCode connect(const std::string& server_address);
+    ErrorCode connect_(const std::string& server_address);
 
-    int register_shm_via_ipc(const ShmHelper::ShmSegment* shm,
-                             bool is_local = false);
+    int register_shm_via_ipc_(const ShmHelper::ShmSegment* shm,
+                              bool is_local = false);
 
-    bool reregister_all_shms();
+    bool reregister_all_shms_();
 
     /**
      * @brief Generic RPC invocation helper for single-result operations
@@ -150,7 +150,7 @@ class DummyClient : public PyClient {
      * @return The result of the RPC call
      */
     template <auto ServiceMethod, typename ReturnType, typename... Args>
-    [[nodiscard]] tl::expected<ReturnType, ErrorCode> invoke_rpc(
+    [[nodiscard]] tl::expected<ReturnType, ErrorCode> invoke_rpc_(
         Args&&... args);
 
     /**
@@ -164,7 +164,7 @@ class DummyClient : public PyClient {
      */
     template <auto ServiceMethod, typename ResultType, typename... Args>
     [[nodiscard]] std::vector<tl::expected<ResultType, ErrorCode>>
-    invoke_batch_rpc(size_t input_size, Args&&... args);
+    invoke_batch_rpc_(size_t input_size, Args&&... args);
 
     /**
      * @brief Accessor for the coro_rpc_client pool. Since coro_rpc_client
@@ -217,7 +217,7 @@ class DummyClient : public PyClient {
         heartbeat_pool_;
     std::thread ping_thread_;
     std::atomic<bool> ping_running_{false};
-    void ping_thread_main();
+    void ping_thread_main_();
     std::atomic<bool> connected_{false};
 };
 

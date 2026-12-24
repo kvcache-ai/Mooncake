@@ -180,7 +180,7 @@ void P2PStandbyMetadataStore::UnmountSegment(const P2PRouteLocation& location) {
             return segment.id == location.segment_id;
         });
     }
-    RemoveLocationLocked(location);
+    remove_location_locked_(location);
 
     VLOG(2) << "P2PStandbyMetadataStore::UnmountSegment "
             << "segment=" << location.segment_id.first << ":"
@@ -267,7 +267,7 @@ P2PStandbyMetadataStore::GetClients() const {
 // Internal helpers
 // ============================================================================
 
-void P2PStandbyMetadataStore::RemoveLocationLocked(
+void P2PStandbyMetadataStore::remove_location_locked_(
     const P2PRouteLocation& location) {
     for (auto it = routes_.begin(); it != routes_.end();) {
         std::erase(it->second.locations, location);

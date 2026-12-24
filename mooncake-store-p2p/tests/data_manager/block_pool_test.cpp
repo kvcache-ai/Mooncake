@@ -32,12 +32,12 @@
 namespace mooncake {
 namespace {
 
-constexpr size_t kArenaCapacity = 1u << 20;  // 1 MiB
-constexpr size_t kBlockSize = 4096;
-constexpr size_t kDefaultAlignment = 64;
+constexpr size_t ARENA_CAPACITY = 1u << 20;  // 1 MiB
+constexpr size_t TEST_BLOCK_SIZE = 4096;
+constexpr size_t DEFAULT_ALIGNMENT = 64;
 
 DramArenaConfig Arena(size_t capacity_bytes,
-                      size_t alignment = kDefaultAlignment) {
+                      size_t alignment = DEFAULT_ALIGNMENT) {
     DramArenaConfig arena;
     arena.capacity_bytes = capacity_bytes;
     arena.alignment = alignment;
@@ -101,18 +101,19 @@ class BlockPoolTest : public ::testing::Test {
 
     void TearDown() override { std::filesystem::remove_all(storage_dir_); }
 
-    std::string StoragePath(const std::string& name) const {
+    std::string storage_path_(const std::string& name) const {
         return (storage_dir_ / name).string();
     }
 
-    SSDDeviceConfig SsdDevice(const std::string& name, size_t capacity) const {
+    SSDDeviceConfig ssd_device_(const std::string& name,
+                                size_t capacity) const {
         SSDDeviceConfig device;
-        device.file_path = StoragePath(name);
+        device.file_path = storage_path_(name);
         device.capacity_bytes = capacity;
         return device;
     }
 
-    std::unique_ptr<SSDBlockPool> MakeSsdPool(
+    std::unique_ptr<SSDBlockPool> make_ssd_pool_(
         const std::vector<SSDDeviceConfig>& devices) const {
         SSDBlockPoolConfig config;
         config.devices = devices;
@@ -134,30 +135,31 @@ class BlockPoolTest : public ::testing::Test {
 // ---------------------------------------------------------------------------
 
 TEST_F(BlockPoolTest, AllocatedBlockRoundTripsTheBytesItWasGiven) {
-    auto pool = MakePool({Arena(kArenaCapacity)});
+    auto pool = MakePool({Arena(ARENA_CAPACITY)});
     ASSERT_NE(pool, nullptr);
 
-    auto allocated = pool->Allocate(kBlockSize, 0);
+    auto allocated = pool->Allocate(TEST_BLOCK_SIZE, 0);
     ASSERT_TRUE(allocated.has_value()) << toString(allocated.error());
     EXPECT_TRUE(static_cast<bool>(*allocated));
-    EXPECT_EQ(allocated->Size(), kBlockSize);
+    EXPECT_EQ(allocated->Size(), TEST_BLOCK_SIZE);
     EXPECT_EQ(allocated->Id().pool_id, pool->Id());
 
     BlockDataHandle& handle = allocated->Data();
-    EXPECT_EQ(handle.Size(), kBlockSize);
+    EXPECT_EQ(handle.Size(), TEST_BLOCK_SIZE);
 
-    const std::vector<uint8_t> payload = Pattern(kBlockSize, 0x5a);
+    const std::vector<uint8_t> payload = Pattern(TEST_BLOCK_SIZE, 0x5a);
     ASSERT_TRUE(handle.Write(0, AsBytes(payload)).has_value());
 
-    std::vector<uint8_t> readback(kBlockSize, 0);
+    std::vector<uint8_t> readback(TEST_BLOCK_SIZE, 0);
     ASSERT_TRUE(handle.Read(0, AsWritableBytes(readback)).has_value());
     EXPECT_EQ(readback, payload);
 
     // A partial read must see the same bytes at the same offsets, i.e. the
     // handle addresses its own extent and not the arena base.
     std::vector<uint8_t> tail(16, 0);
-    ASSERT_TRUE(handle.Read(kBlockSize - tail.size(), AsWritableBytes(tail))
-                    .has_value());
+    ASSERT_TRUE(
+        handle.Read(TEST_BLOCK_SIZE - tail.size(), AsWritableBytes(tail))
+            .has_value());
     EXPECT_EQ(tail, std::vector<uint8_t>(payload.end() - 16, payload.end()));
 
     // A partial write must not disturb its neighbours.
@@ -177,9 +179,9 @@ TEST_F(BlockPoolTest, AllocatedBlockRoundTripsTheBytesItWasGiven) {
 }
 
 TEST_F(BlockPoolTest, ReadAndWritePastTheEndOfTheBlockAreRejected) {
-    auto pool = MakePool({Arena(kArenaCapacity)});
+    auto pool = MakePool({Arena(ARENA_CAPACITY)});
     ASSERT_NE(pool, nullptr);
-    auto allocated = pool->Allocate(kBlockSize, 0);
+    auto allocated = pool->Allocate(TEST_BLOCK_SIZE, 0);
     ASSERT_TRUE(allocated.has_value());
     BlockDataHandle& handle = allocated->Data();
 
@@ -187,19 +189,19 @@ TEST_F(BlockPoolTest, ReadAndWritePastTheEndOfTheBlockAreRejected) {
 
     // Offset inside the block but the range runs off the end: the check has to
     // be on offset+length, not on offset alone.
-    auto straddling = handle.Read(kBlockSize - 4, AsWritableBytes(buffer));
+    auto straddling = handle.Read(TEST_BLOCK_SIZE - 4, AsWritableBytes(buffer));
     ASSERT_FALSE(straddling.has_value());
     EXPECT_EQ(straddling.error(), ErrorCode::INVALID_PARAMS);
 
-    auto straddling_write = handle.Write(kBlockSize - 4, AsBytes(buffer));
+    auto straddling_write = handle.Write(TEST_BLOCK_SIZE - 4, AsBytes(buffer));
     ASSERT_FALSE(straddling_write.has_value());
     EXPECT_EQ(straddling_write.error(), ErrorCode::INVALID_PARAMS);
 
-    auto past_end = handle.Read(kBlockSize, AsWritableBytes(buffer));
+    auto past_end = handle.Read(TEST_BLOCK_SIZE, AsWritableBytes(buffer));
     ASSERT_FALSE(past_end.has_value());
     EXPECT_EQ(past_end.error(), ErrorCode::INVALID_PARAMS);
 
-    std::vector<uint8_t> whole_block_plus_one(kBlockSize + 1, 0);
+    std::vector<uint8_t> whole_block_plus_one(TEST_BLOCK_SIZE + 1, 0);
     auto too_long = handle.Write(0, AsBytes(whole_block_plus_one));
     ASSERT_FALSE(too_long.has_value());
     EXPECT_EQ(too_long.error(), ErrorCode::INVALID_PARAMS);
@@ -207,32 +209,34 @@ TEST_F(BlockPoolTest, ReadAndWritePastTheEndOfTheBlockAreRejected) {
     // An offset beyond the block is rejected even with nothing to copy, so a
     // caller cannot probe the arena with empty requests.
     std::vector<uint8_t> nothing;
-    auto empty_past_end = handle.Read(kBlockSize + 1, AsWritableBytes(nothing));
+    auto empty_past_end =
+        handle.Read(TEST_BLOCK_SIZE + 1, AsWritableBytes(nothing));
     ASSERT_FALSE(empty_past_end.has_value());
     EXPECT_EQ(empty_past_end.error(), ErrorCode::INVALID_PARAMS);
 
     // The one-past-the-end boundary with an empty span is the legal edge.
-    EXPECT_TRUE(handle.Read(kBlockSize, AsWritableBytes(nothing)).has_value());
-    EXPECT_TRUE(handle.Write(kBlockSize, AsBytes(nothing)).has_value());
+    EXPECT_TRUE(
+        handle.Read(TEST_BLOCK_SIZE, AsWritableBytes(nothing)).has_value());
+    EXPECT_TRUE(handle.Write(TEST_BLOCK_SIZE, AsBytes(nothing)).has_value());
 }
 
 TEST_F(BlockPoolTest, OffsetPlusLengthThatOverflowsIsRejected) {
-    auto pool = MakePool({Arena(kArenaCapacity)});
+    auto pool = MakePool({Arena(ARENA_CAPACITY)});
     ASSERT_NE(pool, nullptr);
-    auto allocated = pool->Allocate(kBlockSize, 0);
+    auto allocated = pool->Allocate(TEST_BLOCK_SIZE, 0);
     ASSERT_TRUE(allocated.has_value());
     BlockDataHandle& handle = allocated->Data();
 
     // offset + length wraps around SIZE_MAX; a naive bound check would let
     // this through and memcpy far outside the arena.
-    constexpr size_t kNearMax = std::numeric_limits<size_t>::max() - 8;
+    constexpr size_t NEAR_MAX = std::numeric_limits<size_t>::max() - 8;
     std::vector<uint8_t> buffer(16, 0);
 
-    auto overflowing_read = handle.Read(kNearMax, AsWritableBytes(buffer));
+    auto overflowing_read = handle.Read(NEAR_MAX, AsWritableBytes(buffer));
     ASSERT_FALSE(overflowing_read.has_value());
     EXPECT_EQ(overflowing_read.error(), ErrorCode::INVALID_PARAMS);
 
-    auto overflowing_write = handle.Write(kNearMax, AsBytes(buffer));
+    auto overflowing_write = handle.Write(NEAR_MAX, AsBytes(buffer));
     ASSERT_FALSE(overflowing_write.has_value());
     EXPECT_EQ(overflowing_write.error(), ErrorCode::INVALID_PARAMS);
 
@@ -247,57 +251,57 @@ TEST_F(BlockPoolTest, OffsetPlusLengthThatOverflowsIsRejected) {
 // ---------------------------------------------------------------------------
 
 TEST_F(BlockPoolTest, StricterAlignmentThanTheArenaIsHonoured) {
-    constexpr size_t kAlignment = 4096;
-    auto pool = MakePool({Arena(kArenaCapacity, kDefaultAlignment)});
+    constexpr size_t BUFFER_ALIGNMENT = 4096;
+    auto pool = MakePool({Arena(ARENA_CAPACITY, DEFAULT_ALIGNMENT)});
     ASSERT_NE(pool, nullptr);
 
-    auto allocated = pool->Allocate(kBlockSize, kAlignment);
+    auto allocated = pool->Allocate(TEST_BLOCK_SIZE, BUFFER_ALIGNMENT);
     ASSERT_TRUE(allocated.has_value()) << toString(allocated.error());
 
     auto address = allocated->Data().GetTransferAddress();
     ASSERT_TRUE(address.has_value());
-    EXPECT_EQ(address->addr % kAlignment, 0u)
+    EXPECT_EQ(address->addr % BUFFER_ALIGNMENT, 0u)
         << "the requested alignment was not honoured";
-    EXPECT_EQ(address->size, kBlockSize);
-    EXPECT_EQ(allocated->Data().Size(), kBlockSize);
+    EXPECT_EQ(address->size, TEST_BLOCK_SIZE);
+    EXPECT_EQ(allocated->Data().Size(), TEST_BLOCK_SIZE);
     // The arena is charged for the padding the alignment required.
-    EXPECT_GE(pool->Usage(), kBlockSize + kAlignment - 1);
+    EXPECT_GE(pool->Usage(), TEST_BLOCK_SIZE + BUFFER_ALIGNMENT - 1);
 
-    const std::vector<uint8_t> payload = Pattern(kBlockSize, 0x11);
+    const std::vector<uint8_t> payload = Pattern(TEST_BLOCK_SIZE, 0x11);
     ASSERT_TRUE(allocated->Data().Write(0, AsBytes(payload)).has_value());
-    std::vector<uint8_t> readback(kBlockSize, 0);
+    std::vector<uint8_t> readback(TEST_BLOCK_SIZE, 0);
     ASSERT_TRUE(
         allocated->Data().Read(0, AsWritableBytes(readback)).has_value());
     EXPECT_EQ(readback, payload);
 }
 
 TEST_F(BlockPoolTest, ZeroAlignmentMeansThePoolMinimum) {
-    constexpr size_t kArenaAlignment = 4096;
-    auto pool = MakePool({Arena(kArenaCapacity, kArenaAlignment)});
+    constexpr size_t ARENA_ALIGNMENT = 4096;
+    auto pool = MakePool({Arena(ARENA_CAPACITY, ARENA_ALIGNMENT)});
     ASSERT_NE(pool, nullptr);
-    EXPECT_EQ(pool->Capabilities().minimum_alignment, kArenaAlignment);
+    EXPECT_EQ(pool->Capabilities().minimum_alignment, ARENA_ALIGNMENT);
 
     {
-        auto allocated = pool->Allocate(kBlockSize, 0);
+        auto allocated = pool->Allocate(TEST_BLOCK_SIZE, 0);
         ASSERT_TRUE(allocated.has_value());
-        EXPECT_EQ(allocated->Size(), kBlockSize);
+        EXPECT_EQ(allocated->Size(), TEST_BLOCK_SIZE);
         // Charged as if the caller had asked for the arena's alignment.
-        EXPECT_GE(pool->Usage(), kBlockSize + kArenaAlignment - 1);
+        EXPECT_GE(pool->Usage(), TEST_BLOCK_SIZE + ARENA_ALIGNMENT - 1);
     }
     EXPECT_EQ(pool->Usage(), 0u);
 }
 
 TEST_F(BlockPoolTest, NonPowerOfTwoAlignmentAndZeroSizeAreRejected) {
-    auto pool = MakePool({Arena(kArenaCapacity)});
+    auto pool = MakePool({Arena(ARENA_CAPACITY)});
     ASSERT_NE(pool, nullptr);
 
     for (size_t alignment : {size_t{3}, size_t{48}, size_t{1000}}) {
-        auto rejected = pool->Allocate(kBlockSize, alignment);
+        auto rejected = pool->Allocate(TEST_BLOCK_SIZE, alignment);
         ASSERT_FALSE(rejected.has_value()) << "alignment " << alignment;
         EXPECT_EQ(rejected.error(), ErrorCode::INVALID_PARAMS);
     }
 
-    auto empty = pool->Allocate(0, kDefaultAlignment);
+    auto empty = pool->Allocate(0, DEFAULT_ALIGNMENT);
     ASSERT_FALSE(empty.has_value());
     EXPECT_EQ(empty.error(), ErrorCode::INVALID_PARAMS);
 
@@ -315,19 +319,19 @@ TEST_F(BlockPoolTest, NonPowerOfTwoAlignmentAndZeroSizeAreRejected) {
 // init). Modelling it the other way would make a missing TransferEngine
 // silently reroute writes to a different tier.
 TEST_F(BlockPoolTest, DramReportsAnAddressEvenWithoutATransferEngine) {
-    auto pool = MakePool({Arena(kArenaCapacity)});
+    auto pool = MakePool({Arena(ARENA_CAPACITY)});
     ASSERT_NE(pool, nullptr);
     EXPECT_TRUE(pool->Capabilities().te_addressable);
     EXPECT_TRUE(pool->Capabilities().direct_cpu_access);
     EXPECT_FALSE(pool->Capabilities().persistent);
 
-    auto allocated = pool->Allocate(kBlockSize, 0);
+    auto allocated = pool->Allocate(TEST_BLOCK_SIZE, 0);
     ASSERT_TRUE(allocated.has_value());
     auto address = allocated->Data().GetTransferAddress();
     ASSERT_TRUE(address.has_value());
     // Only addressable blocks expose a usable pointer.
     EXPECT_NE(address->addr, 0u);
-    EXPECT_EQ(address->size, kBlockSize);
+    EXPECT_EQ(address->size, TEST_BLOCK_SIZE);
 
     auto block = MutableBlock::MakeForTiler(std::move(*allocated));
     ASSERT_TRUE(block.GetTransferAddress().has_value());
@@ -341,33 +345,33 @@ TEST_F(BlockPoolTest, DramReportsAnAddressEvenWithoutATransferEngine) {
 TEST_F(BlockPoolTest, InvalidArenaConfigurationIsRejectedAtInit) {
     EXPECT_EQ(InitErrorOf({}), ErrorCode::INVALID_PARAMS);
     EXPECT_EQ(InitErrorOf({Arena(0)}), ErrorCode::INVALID_PARAMS);
-    EXPECT_EQ(InitErrorOf({Arena(kArenaCapacity, 0)}),
+    EXPECT_EQ(InitErrorOf({Arena(ARENA_CAPACITY, 0)}),
               ErrorCode::INVALID_PARAMS);
-    EXPECT_EQ(InitErrorOf({Arena(kArenaCapacity, 96)}),
+    EXPECT_EQ(InitErrorOf({Arena(ARENA_CAPACITY, 96)}),
               ErrorCode::INVALID_PARAMS);
     // A bad arena anywhere in the list fails the whole pool: a partially
     // built pool would silently under-provision.
-    EXPECT_EQ(InitErrorOf({Arena(kArenaCapacity), Arena(0)}),
+    EXPECT_EQ(InitErrorOf({Arena(ARENA_CAPACITY), Arena(0)}),
               ErrorCode::INVALID_PARAMS);
-    EXPECT_EQ(InitErrorOf({Arena(kArenaCapacity), Arena(kArenaCapacity)}),
+    EXPECT_EQ(InitErrorOf({Arena(ARENA_CAPACITY), Arena(ARENA_CAPACITY)}),
               ErrorCode::OK);
 }
 
 TEST_F(BlockPoolTest, CapacityIsTheSumOfTheConfiguredArenas) {
-    auto single = MakePool({Arena(kArenaCapacity)});
+    auto single = MakePool({Arena(ARENA_CAPACITY)});
     ASSERT_NE(single, nullptr);
-    EXPECT_EQ(single->Capacity(), kArenaCapacity);
+    EXPECT_EQ(single->Capacity(), ARENA_CAPACITY);
 
-    auto multi = MakePool({Arena(kArenaCapacity), Arena(2 * kArenaCapacity),
-                           Arena(kArenaCapacity / 2)});
+    auto multi = MakePool({Arena(ARENA_CAPACITY), Arena(2 * ARENA_CAPACITY),
+                           Arena(ARENA_CAPACITY / 2)});
     ASSERT_NE(multi, nullptr);
     EXPECT_EQ(multi->Capacity(),
-              kArenaCapacity + 2 * kArenaCapacity + kArenaCapacity / 2);
+              ARENA_CAPACITY + 2 * ARENA_CAPACITY + ARENA_CAPACITY / 2);
     // Capacity is a static property of the configuration, not of usage.
-    auto allocated = multi->Allocate(kBlockSize, 0);
+    auto allocated = multi->Allocate(TEST_BLOCK_SIZE, 0);
     ASSERT_TRUE(allocated.has_value());
     EXPECT_EQ(multi->Capacity(),
-              kArenaCapacity + 2 * kArenaCapacity + kArenaCapacity / 2);
+              ARENA_CAPACITY + 2 * ARENA_CAPACITY + ARENA_CAPACITY / 2);
 }
 
 // ---------------------------------------------------------------------------
@@ -375,25 +379,25 @@ TEST_F(BlockPoolTest, CapacityIsTheSumOfTheConfiguredArenas) {
 // ---------------------------------------------------------------------------
 
 TEST_F(BlockPoolTest, UsageRisesOnAllocateAndFallsWhenTheLeaseDies) {
-    auto pool = MakePool({Arena(kArenaCapacity, kDefaultAlignment)});
+    auto pool = MakePool({Arena(ARENA_CAPACITY, DEFAULT_ALIGNMENT)});
     ASSERT_NE(pool, nullptr);
     EXPECT_EQ(pool->Usage(), 0u);
 
     size_t after_first = 0;
     {
-        auto first = pool->Allocate(kBlockSize, 0);
+        auto first = pool->Allocate(TEST_BLOCK_SIZE, 0);
         ASSERT_TRUE(first.has_value());
         after_first = pool->Usage();
         // The charge covers the block plus at most alignment-1 of padding,
         // which is the headroom used to slide the base to an aligned address.
-        EXPECT_GE(after_first, kBlockSize);
-        EXPECT_LE(after_first, kBlockSize + kDefaultAlignment - 1);
+        EXPECT_GE(after_first, TEST_BLOCK_SIZE);
+        EXPECT_LE(after_first, TEST_BLOCK_SIZE + DEFAULT_ALIGNMENT - 1);
         EXPECT_LE(after_first, pool->Capacity());
 
         {
-            auto second = pool->Allocate(kBlockSize, 0);
+            auto second = pool->Allocate(TEST_BLOCK_SIZE, 0);
             ASSERT_TRUE(second.has_value());
-            EXPECT_GE(pool->Usage(), 2 * kBlockSize);
+            EXPECT_GE(pool->Usage(), 2 * TEST_BLOCK_SIZE);
         }
         // Dropping the second lease returns exactly its own space.
         EXPECT_EQ(pool->Usage(), after_first);
@@ -402,22 +406,22 @@ TEST_F(BlockPoolTest, UsageRisesOnAllocateAndFallsWhenTheLeaseDies) {
 }
 
 TEST_F(BlockPoolTest, ExhaustedPoolReturnsNoAvailableHandleAndKeepsLiveBlocks) {
-    constexpr size_t kBigBlock = 32u << 10;
-    constexpr size_t kMarkerBytes = 32;
-    constexpr int kSafetyBound = 4096;
-    auto pool = MakePool({Arena(kArenaCapacity)});
+    constexpr size_t BIG_BLOCK = 32u << 10;
+    constexpr size_t MARKER_BYTES = 32;
+    constexpr int SAFETY_BOUND = 4096;
+    auto pool = MakePool({Arena(ARENA_CAPACITY)});
     ASSERT_NE(pool, nullptr);
 
     std::vector<BlockAllocation> live;
     ErrorCode exhaustion = ErrorCode::OK;
-    for (int i = 0; i < kSafetyBound; ++i) {
-        auto allocated = pool->Allocate(kBigBlock, 0);
+    for (int i = 0; i < SAFETY_BOUND; ++i) {
+        auto allocated = pool->Allocate(BIG_BLOCK, 0);
         if (!allocated.has_value()) {
             exhaustion = allocated.error();
             break;
         }
         const std::vector<uint8_t> marker =
-            Pattern(kMarkerBytes, static_cast<uint8_t>(i));
+            Pattern(MARKER_BYTES, static_cast<uint8_t>(i));
         ASSERT_TRUE(allocated->Data().Write(0, AsBytes(marker)).has_value());
         live.push_back(std::move(*allocated));
     }
@@ -428,7 +432,7 @@ TEST_F(BlockPoolTest, ExhaustedPoolReturnsNoAvailableHandleAndKeepsLiveBlocks) {
     const size_t live_count = live.size();
 
     // A repeated allocation attempt must preserve all live blocks.
-    auto retried = pool->Allocate(kBigBlock, 0);
+    auto retried = pool->Allocate(BIG_BLOCK, 0);
     ASSERT_FALSE(retried.has_value());
     EXPECT_EQ(retried.error(), ErrorCode::NO_AVAILABLE_HANDLE);
     EXPECT_EQ(pool->Usage(), used_at_exhaustion);
@@ -438,10 +442,10 @@ TEST_F(BlockPoolTest, ExhaustedPoolReturnsNoAvailableHandleAndKeepsLiveBlocks) {
     // its own bytes, so no extent was handed to somebody else.
     for (size_t i = 0; i < live.size(); ++i) {
         ASSERT_TRUE(static_cast<bool>(live[i]));
-        std::vector<uint8_t> readback(kMarkerBytes, 0);
+        std::vector<uint8_t> readback(MARKER_BYTES, 0);
         ASSERT_TRUE(
             live[i].Data().Read(0, AsWritableBytes(readback)).has_value());
-        EXPECT_EQ(readback, Pattern(kMarkerBytes, static_cast<uint8_t>(i)))
+        EXPECT_EQ(readback, Pattern(MARKER_BYTES, static_cast<uint8_t>(i)))
             << "block " << i << " was recycled under its holder";
         EXPECT_EQ(pool->Get(live[i].Id()), &live[i].Data());
     }
@@ -449,7 +453,7 @@ TEST_F(BlockPoolTest, ExhaustedPoolReturnsNoAvailableHandleAndKeepsLiveBlocks) {
     // Releasing leases is the one and only way space comes back.
     live.clear();
     EXPECT_EQ(pool->Usage(), 0u);
-    EXPECT_TRUE(pool->Allocate(kBigBlock, 0).has_value());
+    EXPECT_TRUE(pool->Allocate(BIG_BLOCK, 0).has_value());
 }
 
 // ---------------------------------------------------------------------------
@@ -457,14 +461,14 @@ TEST_F(BlockPoolTest, ExhaustedPoolReturnsNoAvailableHandleAndKeepsLiveBlocks) {
 // ---------------------------------------------------------------------------
 
 TEST_F(BlockPoolTest, AllocationsSpreadAcrossEveryArena) {
-    auto pool = MakePool({Arena(kArenaCapacity), Arena(kArenaCapacity)});
+    auto pool = MakePool({Arena(ARENA_CAPACITY), Arena(ARENA_CAPACITY)});
     ASSERT_NE(pool, nullptr);
-    EXPECT_EQ(pool->Capacity(), 2 * kArenaCapacity);
+    EXPECT_EQ(pool->Capacity(), 2 * ARENA_CAPACITY);
 
     std::vector<BlockAllocation> live;
     std::set<uint32_t> targets;
     for (int i = 0; i < 4; ++i) {
-        auto allocated = pool->Allocate(kBlockSize, 0);
+        auto allocated = pool->Allocate(TEST_BLOCK_SIZE, 0);
         ASSERT_TRUE(allocated.has_value());
         // target_index is opaque above the pool; it is read here only to
         // prove that placement really did use both arenas.
@@ -472,34 +476,34 @@ TEST_F(BlockPoolTest, AllocationsSpreadAcrossEveryArena) {
         live.push_back(std::move(*allocated));
     }
     EXPECT_EQ(targets.size(), 2u) << "placement never left the first arena";
-    EXPECT_GE(pool->Usage(), 4 * kBlockSize);
+    EXPECT_GE(pool->Usage(), 4 * TEST_BLOCK_SIZE);
 
     live.clear();
     EXPECT_EQ(pool->Usage(), 0u);
 }
 
 TEST_F(BlockPoolTest, AllocationFallsThroughWhenOneArenaCannotServeIt) {
-    constexpr size_t kSmallArena = 64u << 10;
-    constexpr size_t kLargeArena = 1u << 20;
-    constexpr size_t kOversizedForSmall = 128u << 10;
-    auto pool = MakePool({Arena(kSmallArena), Arena(kLargeArena)});
+    constexpr size_t SMALL_ARENA = 64u << 10;
+    constexpr size_t LARGE_ARENA = 1u << 20;
+    constexpr size_t OVERSIZED_FOR_SMALL = 128u << 10;
+    auto pool = MakePool({Arena(SMALL_ARENA), Arena(LARGE_ARENA)});
     ASSERT_NE(pool, nullptr);
-    EXPECT_EQ(pool->Capacity(), kSmallArena + kLargeArena);
+    EXPECT_EQ(pool->Capacity(), SMALL_ARENA + LARGE_ARENA);
 
     // No request of this size can ever fit the first arena, so success proves
     // the pool failed over internally instead of surfacing the miss.
     std::vector<BlockAllocation> live;
     for (int i = 0; i < 4; ++i) {
-        auto allocated = pool->Allocate(kOversizedForSmall, 0);
+        auto allocated = pool->Allocate(OVERSIZED_FOR_SMALL, 0);
         ASSERT_TRUE(allocated.has_value()) << "iteration " << i;
         EXPECT_EQ(allocated->Id().target_index, 1u);
         live.push_back(std::move(*allocated));
     }
-    EXPECT_GE(pool->Usage(), 4 * kOversizedForSmall);
+    EXPECT_GE(pool->Usage(), 4 * OVERSIZED_FOR_SMALL);
 
     // A block that no arena can hold is still NO_AVAILABLE_HANDLE, not a
     // partial or split allocation.
-    auto impossible = pool->Allocate(kSmallArena + kLargeArena, 0);
+    auto impossible = pool->Allocate(SMALL_ARENA + LARGE_ARENA, 0);
     ASSERT_FALSE(impossible.has_value());
     EXPECT_EQ(impossible.error(), ErrorCode::NO_AVAILABLE_HANDLE);
 
@@ -512,10 +516,10 @@ TEST_F(BlockPoolTest, AllocationFallsThroughWhenOneArenaCannotServeIt) {
 // ---------------------------------------------------------------------------
 
 TEST_F(BlockPoolTest, FreeingTheSamePhysicalIdTwiceIsRejected) {
-    auto pool = MakePool({Arena(kArenaCapacity)});
+    auto pool = MakePool({Arena(ARENA_CAPACITY)});
     ASSERT_NE(pool, nullptr);
 
-    auto allocated = pool->Allocate(kBlockSize, 0);
+    auto allocated = pool->Allocate(TEST_BLOCK_SIZE, 0);
     ASSERT_TRUE(allocated.has_value());
     const PhysicalBlockId id = allocated->Id();
     ASSERT_GT(pool->Usage(), 0u);
@@ -536,23 +540,23 @@ TEST_F(BlockPoolTest, FreeingTheSamePhysicalIdTwiceIsRejected) {
     allocated->Reset();
     EXPECT_EQ(pool->Usage(), 0u);
 
-    auto reused = pool->Allocate(kBlockSize, 0);
+    auto reused = pool->Allocate(TEST_BLOCK_SIZE, 0);
     ASSERT_TRUE(reused.has_value());
-    const std::vector<uint8_t> payload = Pattern(kBlockSize, 0x77);
+    const std::vector<uint8_t> payload = Pattern(TEST_BLOCK_SIZE, 0x77);
     ASSERT_TRUE(reused->Data().Write(0, AsBytes(payload)).has_value());
-    std::vector<uint8_t> readback(kBlockSize, 0);
+    std::vector<uint8_t> readback(TEST_BLOCK_SIZE, 0);
     ASSERT_TRUE(reused->Data().Read(0, AsWritableBytes(readback)).has_value());
     EXPECT_EQ(readback, payload);
 }
 
 TEST_F(BlockPoolTest, FreeWithAForeignOrUnknownIdIsRejected) {
-    auto pool = MakePool({Arena(kArenaCapacity)});
-    auto other = MakePool({Arena(kArenaCapacity)});
+    auto pool = MakePool({Arena(ARENA_CAPACITY)});
+    auto other = MakePool({Arena(ARENA_CAPACITY)});
     ASSERT_NE(pool, nullptr);
     ASSERT_NE(other, nullptr);
     ASSERT_NE(pool->Id(), other->Id());
 
-    auto foreign = other->Allocate(kBlockSize, 0);
+    auto foreign = other->Allocate(TEST_BLOCK_SIZE, 0);
     ASSERT_TRUE(foreign.has_value());
     const size_t other_usage = other->Usage();
 
@@ -585,12 +589,12 @@ TEST_F(BlockPoolTest, FreeWithAForeignOrUnknownIdIsRejected) {
 }
 
 TEST_F(BlockPoolTest, GetReturnsTheBorrowedHandleOnlyWhileTheLeaseIsAlive) {
-    auto pool = MakePool({Arena(kArenaCapacity)});
+    auto pool = MakePool({Arena(ARENA_CAPACITY)});
     ASSERT_NE(pool, nullptr);
 
     PhysicalBlockId id{};
     {
-        auto allocated = pool->Allocate(kBlockSize, 0);
+        auto allocated = pool->Allocate(TEST_BLOCK_SIZE, 0);
         ASSERT_TRUE(allocated.has_value());
         id = allocated->Id();
         BlockDataHandle* borrowed = pool->Get(id);
@@ -598,7 +602,7 @@ TEST_F(BlockPoolTest, GetReturnsTheBorrowedHandleOnlyWhileTheLeaseIsAlive) {
         // The lease and the pool must name the same handle, otherwise the two
         // views of a block could diverge.
         EXPECT_EQ(borrowed, &allocated->Data());
-        EXPECT_EQ(borrowed->Size(), kBlockSize);
+        EXPECT_EQ(borrowed->Size(), TEST_BLOCK_SIZE);
     }
     EXPECT_EQ(pool->Get(id), nullptr);
 }
@@ -614,11 +618,11 @@ TEST_F(BlockPoolTest, BlockAllocationIsMoveOnlyAndMovesDisarmTheSource) {
     static_assert(std::is_move_constructible_v<BlockAllocation>);
     static_assert(std::is_move_assignable_v<BlockAllocation>);
 
-    auto pool = MakePool({Arena(kArenaCapacity)});
+    auto pool = MakePool({Arena(ARENA_CAPACITY)});
     ASSERT_NE(pool, nullptr);
 
-    auto first = pool->Allocate(kBlockSize, 0);
-    auto second = pool->Allocate(kBlockSize, 0);
+    auto first = pool->Allocate(TEST_BLOCK_SIZE, 0);
+    auto second = pool->Allocate(TEST_BLOCK_SIZE, 0);
     ASSERT_TRUE(first.has_value());
     ASSERT_TRUE(second.has_value());
     const PhysicalBlockId first_id = first->Id();
@@ -629,7 +633,7 @@ TEST_F(BlockPoolTest, BlockAllocationIsMoveOnlyAndMovesDisarmTheSource) {
     EXPECT_FALSE(static_cast<bool>(*first));
     EXPECT_EQ(first->Size(), 0u);
     EXPECT_EQ(moved.Id(), first_id);
-    EXPECT_EQ(moved.Size(), kBlockSize);
+    EXPECT_EQ(moved.Size(), TEST_BLOCK_SIZE);
     // A move transfers the lease; it does not release anything.
     EXPECT_EQ(pool->Usage(), both_alive);
     EXPECT_NE(pool->Get(first_id), nullptr);
@@ -649,10 +653,10 @@ TEST_F(BlockPoolTest, BlockAllocationIsMoveOnlyAndMovesDisarmTheSource) {
 }
 
 TEST_F(BlockPoolTest, BlockAllocationResetIsIdempotentAndFreesExactlyOnce) {
-    auto pool = MakePool({Arena(kArenaCapacity)});
+    auto pool = MakePool({Arena(ARENA_CAPACITY)});
     ASSERT_NE(pool, nullptr);
 
-    auto allocated = pool->Allocate(kBlockSize, 0);
+    auto allocated = pool->Allocate(TEST_BLOCK_SIZE, 0);
     ASSERT_TRUE(allocated.has_value());
     const PhysicalBlockId id = allocated->Id();
     ASSERT_GT(pool->Usage(), 0u);
@@ -667,7 +671,7 @@ TEST_F(BlockPoolTest, BlockAllocationResetIsIdempotentAndFreesExactlyOnce) {
     allocated->Reset();
     EXPECT_EQ(pool->Usage(), 0u);
 
-    auto reallocated = pool->Allocate(kBlockSize, 0);
+    auto reallocated = pool->Allocate(TEST_BLOCK_SIZE, 0);
     ASSERT_TRUE(reallocated.has_value());
     const size_t used = pool->Usage();
     allocated->Reset();
@@ -688,23 +692,23 @@ TEST_F(BlockPoolTest, BlockAllocationResetIsIdempotentAndFreesExactlyOnce) {
 // ---------------------------------------------------------------------------
 
 TEST_F(BlockPoolTest, UnconsumedMutableBlockReturnsItsSpaceOnDestruction) {
-    auto pool = MakePool({Arena(kArenaCapacity)});
+    auto pool = MakePool({Arena(ARENA_CAPACITY)});
     ASSERT_NE(pool, nullptr);
 
     PhysicalBlockId id{};
     {
-        auto allocated = pool->Allocate(kBlockSize, 0);
+        auto allocated = pool->Allocate(TEST_BLOCK_SIZE, 0);
         ASSERT_TRUE(allocated.has_value());
         auto block = MutableBlock::MakeForTiler(std::move(*allocated));
         EXPECT_TRUE(static_cast<bool>(block));
-        EXPECT_EQ(block.Size(), kBlockSize);
+        EXPECT_EQ(block.Size(), TEST_BLOCK_SIZE);
         id = block.PhysicalId();
         EXPECT_GT(pool->Usage(), 0u);
 
-        const std::vector<uint8_t> payload = Pattern(kBlockSize, 0x2a);
+        const std::vector<uint8_t> payload = Pattern(TEST_BLOCK_SIZE, 0x2a);
         EXPECT_TRUE(block.Write(0, AsBytes(payload)).has_value());
         // The range guard still applies through the wrapper.
-        auto past_end = block.Write(kBlockSize, AsBytes(payload));
+        auto past_end = block.Write(TEST_BLOCK_SIZE, AsBytes(payload));
         ASSERT_FALSE(past_end.has_value());
         EXPECT_EQ(past_end.error(), ErrorCode::INVALID_PARAMS);
     }
@@ -715,10 +719,10 @@ TEST_F(BlockPoolTest, UnconsumedMutableBlockReturnsItsSpaceOnDestruction) {
 }
 
 TEST_F(BlockPoolTest, ExplicitAbortReleasesTheMutableBlockImmediately) {
-    auto pool = MakePool({Arena(kArenaCapacity)});
+    auto pool = MakePool({Arena(ARENA_CAPACITY)});
     ASSERT_NE(pool, nullptr);
 
-    auto allocated = pool->Allocate(kBlockSize, 0);
+    auto allocated = pool->Allocate(TEST_BLOCK_SIZE, 0);
     ASSERT_TRUE(allocated.has_value());
     auto block = MutableBlock::MakeForTiler(std::move(*allocated));
     const PhysicalBlockId id = block.PhysicalId();
@@ -743,13 +747,13 @@ TEST_F(BlockPoolTest, ExplicitAbortReleasesTheMutableBlockImmediately) {
 }
 
 TEST_F(BlockPoolTest, CompleteConsumesTheMutableBlockAndKeepsTheData) {
-    auto pool = MakePool({Arena(kArenaCapacity)});
+    auto pool = MakePool({Arena(ARENA_CAPACITY)});
     ASSERT_NE(pool, nullptr);
 
-    const std::vector<uint8_t> payload = Pattern(kBlockSize, 0x3c);
+    const std::vector<uint8_t> payload = Pattern(TEST_BLOCK_SIZE, 0x3c);
     PhysicalBlockId id{};
     {
-        auto allocated = pool->Allocate(kBlockSize, 0);
+        auto allocated = pool->Allocate(TEST_BLOCK_SIZE, 0);
         ASSERT_TRUE(allocated.has_value());
         auto block = MutableBlock::MakeForTiler(std::move(*allocated));
         id = block.PhysicalId();
@@ -760,7 +764,7 @@ TEST_F(BlockPoolTest, CompleteConsumesTheMutableBlockAndKeepsTheData) {
         ASSERT_TRUE(completed.has_value()) << toString(completed.error());
         EXPECT_TRUE(static_cast<bool>(*completed));
         EXPECT_EQ(completed->Key(), "tiler/key");
-        EXPECT_EQ(completed->Size(), kBlockSize);
+        EXPECT_EQ(completed->Size(), TEST_BLOCK_SIZE);
         EXPECT_EQ(completed->PhysicalId(), id);
 
         // The source is consumed, so nothing can write to a completed block.
@@ -774,7 +778,7 @@ TEST_F(BlockPoolTest, CompleteConsumesTheMutableBlockAndKeepsTheData) {
         EXPECT_EQ(pool->Usage(), used_before);
         BlockDataHandle* handle = pool->Get(id);
         ASSERT_NE(handle, nullptr);
-        std::vector<uint8_t> readback(kBlockSize, 0);
+        std::vector<uint8_t> readback(TEST_BLOCK_SIZE, 0);
         ASSERT_TRUE(handle->Read(0, AsWritableBytes(readback)).has_value());
         EXPECT_EQ(readback, payload);
     }
@@ -784,10 +788,10 @@ TEST_F(BlockPoolTest, CompleteConsumesTheMutableBlockAndKeepsTheData) {
 }
 
 TEST_F(BlockPoolTest, AbortedCompletedBlockReturnsItsSpaceImmediately) {
-    auto pool = MakePool({Arena(kArenaCapacity)});
+    auto pool = MakePool({Arena(ARENA_CAPACITY)});
     ASSERT_NE(pool, nullptr);
 
-    auto allocated = pool->Allocate(kBlockSize, 0);
+    auto allocated = pool->Allocate(TEST_BLOCK_SIZE, 0);
     ASSERT_TRUE(allocated.has_value());
     auto block = MutableBlock::MakeForTiler(std::move(*allocated));
     auto completed = std::move(block).Complete("aborted/key");
@@ -821,11 +825,11 @@ TEST_F(BlockPoolTest, UsageAccountingIsExactWhenAlignmentsDiffer) {
     ASSERT_NE(pool, nullptr);
     ASSERT_EQ(pool->Usage(), 0u);
 
-    constexpr size_t kBlockSize = 4096;
+    constexpr size_t TEST_BLOCK_SIZE = 4096;
     for (int i = 0; i < 32; ++i) {
         // Stricter than the arena, so the charged and credited paddings differ
         // if they are derived from different alignments.
-        auto block = pool->Allocate(kBlockSize, 4096);
+        auto block = pool->Allocate(TEST_BLOCK_SIZE, 4096);
         ASSERT_TRUE(block.has_value()) << "iteration " << i;
         EXPECT_GT(pool->Usage(), 0u);
     }
@@ -834,7 +838,7 @@ TEST_F(BlockPoolTest, UsageAccountingIsExactWhenAlignmentsDiffer) {
 
     // Looser than the arena, which drifts the other way.
     for (int i = 0; i < 32; ++i) {
-        auto block = pool->Allocate(kBlockSize, 1);
+        auto block = pool->Allocate(TEST_BLOCK_SIZE, 1);
         ASSERT_TRUE(block.has_value()) << "iteration " << i;
     }
     EXPECT_EQ(pool->Usage(), 0u);
@@ -842,8 +846,8 @@ TEST_F(BlockPoolTest, UsageAccountingIsExactWhenAlignmentsDiffer) {
 
 TEST_F(BlockPoolTest, CreateBlockPoolBuildsAnInitializedDramPool) {
     DramBlockPoolConfig dram;
-    dram.arenas.push_back(Arena(kArenaCapacity));
-    dram.arenas.push_back(Arena(2 * kArenaCapacity, 4096));
+    dram.arenas.push_back(Arena(ARENA_CAPACITY));
+    dram.arenas.push_back(Arena(2 * ARENA_CAPACITY, 4096));
     const BlockPoolConfig config = dram;
 
     auto pool = CreateBlockPool(config, std::shared_ptr<TransferEngine>{});
@@ -851,7 +855,7 @@ TEST_F(BlockPoolTest, CreateBlockPoolBuildsAnInitializedDramPool) {
     ASSERT_NE(pool.value(), nullptr);
     // The factory returns an already-initialized pool: callers above it never
     // see an Init() step, only the BlockPool interface.
-    EXPECT_EQ(pool.value()->Capacity(), 3 * kArenaCapacity);
+    EXPECT_EQ(pool.value()->Capacity(), 3 * ARENA_CAPACITY);
     EXPECT_EQ(pool.value()->Usage(), 0u);
 
     const BlockPoolCapabilities caps = pool.value()->Capabilities();
@@ -860,12 +864,12 @@ TEST_F(BlockPoolTest, CreateBlockPoolBuildsAnInitializedDramPool) {
     EXPECT_FALSE(caps.persistent);
     EXPECT_EQ(caps.minimum_alignment, 4096u);
 
-    auto allocated = pool.value()->Allocate(kBlockSize, 0);
+    auto allocated = pool.value()->Allocate(TEST_BLOCK_SIZE, 0);
     ASSERT_TRUE(allocated.has_value());
     EXPECT_EQ(allocated->Id().pool_id, pool.value()->Id());
-    const std::vector<uint8_t> payload = Pattern(kBlockSize, 0x09);
+    const std::vector<uint8_t> payload = Pattern(TEST_BLOCK_SIZE, 0x09);
     ASSERT_TRUE(allocated->Data().Write(0, AsBytes(payload)).has_value());
-    std::vector<uint8_t> readback(kBlockSize, 0);
+    std::vector<uint8_t> readback(TEST_BLOCK_SIZE, 0);
     ASSERT_TRUE(
         allocated->Data().Read(0, AsWritableBytes(readback)).has_value());
     EXPECT_EQ(readback, payload);
@@ -884,7 +888,7 @@ TEST_F(BlockPoolTest, CreateBlockPoolPropagatesAnInvalidDramConfiguration) {
 TEST_F(BlockPoolTest, CreateBlockPoolBuildsAnInitializedSsdPool) {
     SSDBlockPoolConfig ssd;
     SSDDeviceConfig device;
-    device.file_path = StoragePath("factory.data");
+    device.file_path = storage_path_("factory.data");
     device.capacity_bytes = 1024 * 1024;
     ssd.devices.push_back(device);
     const BlockPoolConfig config = ssd;
@@ -905,17 +909,18 @@ TEST_F(BlockPoolTest, CreateBlockPoolBuildsAnInitializedSsdPool) {
 // ---------------------------------------------------------------------------
 
 TEST_F(BlockPoolTest, SsdBlockRoundTripsThroughTheFile) {
-    auto pool = MakeSsdPool({SsdDevice("roundtrip.data", 4 * 1024 * 1024)});
+    auto pool =
+        make_ssd_pool_({ssd_device_("roundtrip.data", 4 * 1024 * 1024)});
     ASSERT_NE(pool, nullptr);
 
-    auto allocated = pool->Allocate(kBlockSize, 0);
+    auto allocated = pool->Allocate(TEST_BLOCK_SIZE, 0);
     ASSERT_TRUE(allocated.has_value()) << toString(allocated.error());
 
-    const std::vector<uint8_t> payload = Pattern(kBlockSize, 0x5a);
+    const std::vector<uint8_t> payload = Pattern(TEST_BLOCK_SIZE, 0x5a);
     ASSERT_TRUE(allocated->Data().Write(0, AsBytes(payload)).has_value());
     ASSERT_TRUE(allocated->Data().Commit().has_value());
 
-    std::vector<uint8_t> readback(kBlockSize, 0);
+    std::vector<uint8_t> readback(TEST_BLOCK_SIZE, 0);
     ASSERT_TRUE(
         allocated->Data().Read(0, AsWritableBytes(readback)).has_value());
     EXPECT_EQ(readback, payload);
@@ -924,7 +929,7 @@ TEST_F(BlockPoolTest, SsdBlockRoundTripsThroughTheFile) {
     // non-zero start rather than only whole-block IO.
     std::vector<uint8_t> tail(64, 0);
     ASSERT_TRUE(allocated->Data()
-                    .Read(kBlockSize - 64, AsWritableBytes(tail))
+                    .Read(TEST_BLOCK_SIZE - 64, AsWritableBytes(tail))
                     .has_value());
     EXPECT_EQ(tail, std::vector<uint8_t>(payload.end() - 64, payload.end()));
 }
@@ -933,10 +938,10 @@ TEST_F(BlockPoolTest, SsdBlockRoundTripsThroughTheFile) {
 // pointer, so nothing above it can publish an address for storage that is not
 // memory.
 TEST_F(BlockPoolTest, SsdBlocksNeverExposeAnAddress) {
-    auto pool = MakeSsdPool({SsdDevice("noaddr.data", 1024 * 1024)});
+    auto pool = make_ssd_pool_({ssd_device_("noaddr.data", 1024 * 1024)});
     ASSERT_NE(pool, nullptr);
 
-    auto allocated = pool->Allocate(kBlockSize, 0);
+    auto allocated = pool->Allocate(TEST_BLOCK_SIZE, 0);
     ASSERT_TRUE(allocated.has_value());
     EXPECT_FALSE(allocated->Data().GetTransferAddress().has_value());
 
@@ -945,17 +950,17 @@ TEST_F(BlockPoolTest, SsdBlocksNeverExposeAnAddress) {
 }
 
 TEST_F(BlockPoolTest, SsdReadAndWriteOutsideTheBlockAreRejected) {
-    auto pool = MakeSsdPool({SsdDevice("range.data", 1024 * 1024)});
+    auto pool = make_ssd_pool_({ssd_device_("range.data", 1024 * 1024)});
     ASSERT_NE(pool, nullptr);
-    auto allocated = pool->Allocate(kBlockSize, 0);
+    auto allocated = pool->Allocate(TEST_BLOCK_SIZE, 0);
     ASSERT_TRUE(allocated.has_value());
 
-    std::vector<uint8_t> buffer(kBlockSize, 0);
+    std::vector<uint8_t> buffer(TEST_BLOCK_SIZE, 0);
     auto past_end = allocated->Data().Read(1, AsWritableBytes(buffer));
     ASSERT_FALSE(past_end.has_value());
     EXPECT_EQ(past_end.error(), ErrorCode::INVALID_PARAMS);
 
-    auto beyond = allocated->Data().Write(kBlockSize + 1, AsBytes(buffer));
+    auto beyond = allocated->Data().Write(TEST_BLOCK_SIZE + 1, AsBytes(buffer));
     ASSERT_FALSE(beyond.has_value());
     EXPECT_EQ(beyond.error(), ErrorCode::INVALID_PARAMS);
 
@@ -970,29 +975,30 @@ TEST_F(BlockPoolTest, SsdReadAndWriteOutsideTheBlockAreRejected) {
 // One extent must not overlap another: writing through one block cannot be
 // visible through a different one.
 TEST_F(BlockPoolTest, SsdExtentsDoNotOverlap) {
-    auto pool = MakeSsdPool({SsdDevice("extents.data", 4 * 1024 * 1024)});
+    auto pool = make_ssd_pool_({ssd_device_("extents.data", 4 * 1024 * 1024)});
     ASSERT_NE(pool, nullptr);
 
     std::vector<BlockAllocation> blocks;
     for (int i = 0; i < 8; ++i) {
-        auto allocated = pool->Allocate(kBlockSize, 0);
+        auto allocated = pool->Allocate(TEST_BLOCK_SIZE, 0);
         ASSERT_TRUE(allocated.has_value()) << "block " << i;
         const std::vector<uint8_t> payload =
-            Pattern(kBlockSize, static_cast<uint8_t>(0x10 + i));
+            Pattern(TEST_BLOCK_SIZE, static_cast<uint8_t>(0x10 + i));
         ASSERT_TRUE(allocated->Data().Write(0, AsBytes(payload)).has_value());
         blocks.push_back(std::move(*allocated));
     }
     for (int i = 0; i < 8; ++i) {
-        std::vector<uint8_t> readback(kBlockSize, 0);
+        std::vector<uint8_t> readback(TEST_BLOCK_SIZE, 0);
         ASSERT_TRUE(
             blocks[i].Data().Read(0, AsWritableBytes(readback)).has_value());
-        EXPECT_EQ(readback, Pattern(kBlockSize, static_cast<uint8_t>(0x10 + i)))
+        EXPECT_EQ(readback,
+                  Pattern(TEST_BLOCK_SIZE, static_cast<uint8_t>(0x10 + i)))
             << "block " << i << " was overwritten by a neighbour";
     }
 }
 
 TEST_F(BlockPoolTest, SsdExtentsAreReusedAfterRelease) {
-    auto pool = MakeSsdPool({SsdDevice("reuse.data", 256 * 1024)});
+    auto pool = make_ssd_pool_({ssd_device_("reuse.data", 256 * 1024)});
     ASSERT_NE(pool, nullptr);
 
     // Fill the device, drop everything, then fill it again: a pure extent
@@ -1001,7 +1007,7 @@ TEST_F(BlockPoolTest, SsdExtentsAreReusedAfterRelease) {
     {
         std::vector<BlockAllocation> blocks;
         for (;;) {
-            auto allocated = pool->Allocate(kBlockSize, 0);
+            auto allocated = pool->Allocate(TEST_BLOCK_SIZE, 0);
             if (!allocated.has_value()) {
                 EXPECT_EQ(allocated.error(), ErrorCode::NO_AVAILABLE_HANDLE);
                 break;
@@ -1016,7 +1022,7 @@ TEST_F(BlockPoolTest, SsdExtentsAreReusedAfterRelease) {
     size_t second_round = 0;
     std::vector<BlockAllocation> blocks;
     for (;;) {
-        auto allocated = pool->Allocate(kBlockSize, 0);
+        auto allocated = pool->Allocate(TEST_BLOCK_SIZE, 0);
         if (!allocated.has_value()) break;
         blocks.push_back(std::move(*allocated));
         ++second_round;
@@ -1026,48 +1032,50 @@ TEST_F(BlockPoolTest, SsdExtentsAreReusedAfterRelease) {
 
 // Exhaustion must leave live SSD allocations intact.
 TEST_F(BlockPoolTest, ExhaustedSsdPoolKeepsEveryLiveBlock) {
-    auto pool = MakeSsdPool({SsdDevice("exhaust.data", 256 * 1024)});
+    auto pool = make_ssd_pool_({ssd_device_("exhaust.data", 256 * 1024)});
     ASSERT_NE(pool, nullptr);
 
     std::vector<BlockAllocation> blocks;
     for (;;) {
-        auto allocated = pool->Allocate(kBlockSize, 0);
+        auto allocated = pool->Allocate(TEST_BLOCK_SIZE, 0);
         if (!allocated.has_value()) {
             EXPECT_EQ(allocated.error(), ErrorCode::NO_AVAILABLE_HANDLE);
             break;
         }
-        const std::vector<uint8_t> payload =
-            Pattern(kBlockSize, static_cast<uint8_t>(blocks.size() & 0xff));
+        const std::vector<uint8_t> payload = Pattern(
+            TEST_BLOCK_SIZE, static_cast<uint8_t>(blocks.size() & 0xff));
         ASSERT_TRUE(allocated->Data().Write(0, AsBytes(payload)).has_value());
         blocks.push_back(std::move(*allocated));
     }
     ASSERT_GT(blocks.size(), 1u);
 
     const size_t used_at_exhaustion = pool->Usage();
-    auto retry = pool->Allocate(kBlockSize, 0);
+    auto retry = pool->Allocate(TEST_BLOCK_SIZE, 0);
     ASSERT_FALSE(retry.has_value());
     EXPECT_EQ(pool->Usage(), used_at_exhaustion)
         << "the pool reclaimed space on its own";
 
     for (size_t i = 0; i < blocks.size(); ++i) {
-        std::vector<uint8_t> readback(kBlockSize, 0);
+        std::vector<uint8_t> readback(TEST_BLOCK_SIZE, 0);
         ASSERT_TRUE(
             blocks[i].Data().Read(0, AsWritableBytes(readback)).has_value());
-        EXPECT_EQ(readback, Pattern(kBlockSize, static_cast<uint8_t>(i & 0xff)))
+        EXPECT_EQ(readback,
+                  Pattern(TEST_BLOCK_SIZE, static_cast<uint8_t>(i & 0xff)))
             << "block " << i << " was evicted underneath its owner";
     }
 }
 
 TEST_F(BlockPoolTest, SsdPoolSpreadsAcrossDevicesAndFallsThrough) {
-    auto pool = MakeSsdPool({SsdDevice("dev_small.data", 128 * 1024),
-                             SsdDevice("dev_large.data", 4 * 1024 * 1024)});
+    auto pool =
+        make_ssd_pool_({ssd_device_("dev_small.data", 128 * 1024),
+                        ssd_device_("dev_large.data", 4 * 1024 * 1024)});
     ASSERT_NE(pool, nullptr);
     EXPECT_EQ(pool->Capacity(), 128u * 1024u + 4u * 1024u * 1024u);
 
     std::vector<BlockAllocation> blocks;
     std::set<uint32_t> devices_used;
     for (int i = 0; i < 16; ++i) {
-        auto allocated = pool->Allocate(kBlockSize, 0);
+        auto allocated = pool->Allocate(TEST_BLOCK_SIZE, 0);
         ASSERT_TRUE(allocated.has_value()) << "block " << i;
         devices_used.insert(allocated->Id().target_index);
         blocks.push_back(std::move(*allocated));
@@ -1077,7 +1085,7 @@ TEST_F(BlockPoolTest, SsdPoolSpreadsAcrossDevicesAndFallsThrough) {
     // Keep going past the small device's capacity: the pool must fall through
     // to the large one rather than reporting exhaustion.
     for (int i = 0; i < 64; ++i) {
-        auto allocated = pool->Allocate(kBlockSize, 0);
+        auto allocated = pool->Allocate(TEST_BLOCK_SIZE, 0);
         ASSERT_TRUE(allocated.has_value())
             << "fallthrough failed at block " << i;
         blocks.push_back(std::move(*allocated));
@@ -1085,31 +1093,31 @@ TEST_F(BlockPoolTest, SsdPoolSpreadsAcrossDevicesAndFallsThrough) {
 }
 
 TEST_F(BlockPoolTest, SsdFsyncOnCommitIsHonoured) {
-    SSDDeviceConfig device = SsdDevice("fsync.data", 1024 * 1024);
+    SSDDeviceConfig device = ssd_device_("fsync.data", 1024 * 1024);
     device.fsync_on_commit = true;
-    auto pool = MakeSsdPool({device});
+    auto pool = make_ssd_pool_({device});
     ASSERT_NE(pool, nullptr);
 
-    auto allocated = pool->Allocate(kBlockSize, 0);
+    auto allocated = pool->Allocate(TEST_BLOCK_SIZE, 0);
     ASSERT_TRUE(allocated.has_value());
-    const std::vector<uint8_t> payload = Pattern(kBlockSize, 0x77);
+    const std::vector<uint8_t> payload = Pattern(TEST_BLOCK_SIZE, 0x77);
     ASSERT_TRUE(allocated->Data().Write(0, AsBytes(payload)).has_value());
     ASSERT_TRUE(allocated->Data().Commit().has_value());
 
-    std::vector<uint8_t> readback(kBlockSize, 0);
+    std::vector<uint8_t> readback(TEST_BLOCK_SIZE, 0);
     ASSERT_TRUE(
         allocated->Data().Read(0, AsWritableBytes(readback)).has_value());
     EXPECT_EQ(readback, payload);
 }
 
 TEST_F(BlockPoolTest, SsdUsageAccountingIsExactWhenAlignmentsDiffer) {
-    SSDDeviceConfig device = SsdDevice("align.data", 4 * 1024 * 1024);
+    SSDDeviceConfig device = ssd_device_("align.data", 4 * 1024 * 1024);
     device.alignment = 512;
-    auto pool = MakeSsdPool({device});
+    auto pool = make_ssd_pool_({device});
     ASSERT_NE(pool, nullptr);
 
     for (int i = 0; i < 32; ++i) {
-        auto block = pool->Allocate(kBlockSize, 4096);
+        auto block = pool->Allocate(TEST_BLOCK_SIZE, 4096);
         ASSERT_TRUE(block.has_value()) << "iteration " << i;
     }
     EXPECT_EQ(pool->Usage(), 0u) << "usage drifted across allocate/free cycles";
@@ -1126,12 +1134,12 @@ TEST_F(BlockPoolTest, InvalidSsdConfigurationIsRejected) {
     EXPECT_EQ(SSDBlockPool(no_path).Init().error(), ErrorCode::INVALID_PARAMS);
 
     SSDBlockPoolConfig zero_capacity;
-    zero_capacity.devices.push_back(SsdDevice("zero.data", 0));
+    zero_capacity.devices.push_back(ssd_device_("zero.data", 0));
     EXPECT_EQ(SSDBlockPool(zero_capacity).Init().error(),
               ErrorCode::INVALID_PARAMS);
 
     SSDBlockPoolConfig bad_alignment;
-    SSDDeviceConfig odd = SsdDevice("odd.data", 1024 * 1024);
+    SSDDeviceConfig odd = ssd_device_("odd.data", 1024 * 1024);
     odd.alignment = 3000;
     bad_alignment.devices.push_back(odd);
     EXPECT_EQ(SSDBlockPool(bad_alignment).Init().error(),
@@ -1147,12 +1155,12 @@ TEST_F(BlockPoolTest, PerTargetNodeBudgetControlsExhaustionAndReuse) {
                          << "ssd=" << ssd << ", max_nodes=" << max_nodes);
             BlockPoolConfig config;
             if (ssd) {
-                auto device = SsdDevice("node-budget.data", kArenaCapacity);
+                auto device = ssd_device_("node-budget.data", ARENA_CAPACITY);
                 device.allocator_init_capacity = 1;
                 device.allocator_max_capacity = max_nodes;
                 config = SSDBlockPoolConfig{{device}};
             } else {
-                auto arena = Arena(kArenaCapacity);
+                auto arena = Arena(ARENA_CAPACITY);
                 arena.allocator_init_capacity = 1;
                 arena.allocator_max_capacity = max_nodes;
                 config = DramBlockPoolConfig{{arena}};
@@ -1161,30 +1169,30 @@ TEST_F(BlockPoolTest, PerTargetNodeBudgetControlsExhaustionAndReuse) {
             ASSERT_TRUE(pool.has_value());
             std::vector<BlockAllocation> blocks;
             for (uint32_t i = 0; i < max_nodes - 1; ++i) {
-                auto block = (*pool)->Allocate(kBlockSize, 1);
+                auto block = (*pool)->Allocate(TEST_BLOCK_SIZE, 1);
                 ASSERT_TRUE(block.has_value()) << "block " << i;
-                const auto payload = Pattern(kBlockSize, i);
+                const auto payload = Pattern(TEST_BLOCK_SIZE, i);
                 ASSERT_TRUE(
                     block->Data().Write(0, AsBytes(payload)).has_value());
                 blocks.push_back(std::move(*block));
             }
-            auto full = (*pool)->Allocate(kBlockSize, 1);
+            auto full = (*pool)->Allocate(TEST_BLOCK_SIZE, 1);
             ASSERT_FALSE(full.has_value());
             EXPECT_EQ(full.error(), ErrorCode::NO_AVAILABLE_HANDLE);
             EXPECT_LT((*pool)->Usage(), (*pool)->Capacity() / 10);
 
             // Exhaustion never evicts or corrupts an existing block.
             for (uint32_t i = 0; i < blocks.size(); ++i) {
-                std::vector<uint8_t> readback(kBlockSize);
+                std::vector<uint8_t> readback(TEST_BLOCK_SIZE);
                 ASSERT_TRUE(blocks[i]
                                 .Data()
                                 .Read(0, AsWritableBytes(readback))
                                 .has_value());
-                EXPECT_EQ(readback, Pattern(kBlockSize, i));
+                EXPECT_EQ(readback, Pattern(TEST_BLOCK_SIZE, i));
             }
             blocks.pop_back();  // merge the last allocation with the free tail
             {
-                auto reused = (*pool)->Allocate(kBlockSize, 1);
+                auto reused = (*pool)->Allocate(TEST_BLOCK_SIZE, 1);
                 ASSERT_TRUE(reused.has_value());
             }
             blocks.clear();
@@ -1197,12 +1205,12 @@ TEST_F(BlockPoolTest, InvalidNodeBudgetsFailBeforeAllocatingOrOpeningFiles) {
     for (const auto [init, max] :
          {std::pair{0u, 8u}, std::pair{1u, 1u}, std::pair{9u, 8u},
           std::pair{1u, std::numeric_limits<uint32_t>::max()}}) {
-        auto arena = Arena(kArenaCapacity);
+        auto arena = Arena(ARENA_CAPACITY);
         arena.allocator_init_capacity = init;
         arena.allocator_max_capacity = max;
         EXPECT_EQ(InitErrorOf({arena}), ErrorCode::INVALID_PARAMS);
 
-        auto device = SsdDevice("invalid-nodes.data", kArenaCapacity);
+        auto device = ssd_device_("invalid-nodes.data", ARENA_CAPACITY);
         device.allocator_init_capacity = init;
         device.allocator_max_capacity = max;
         EXPECT_EQ(SSDBlockPool(SSDBlockPoolConfig{{device}}).Init().error(),
@@ -1212,23 +1220,23 @@ TEST_F(BlockPoolTest, InvalidNodeBudgetsFailBeforeAllocatingOrOpeningFiles) {
 }
 
 TEST_F(BlockPoolTest, SsdNodeBudgetCanExceedTheLegacyMillionNodeLimit) {
-    constexpr uint32_t kBlocks = (1u << 20) + 1;
-    auto device = SsdDevice("million-nodes.data", 2 * kBlocks);
+    constexpr uint32_t BLOCKS = (1u << 20) + 1;
+    auto device = ssd_device_("million-nodes.data", 2 * BLOCKS);
     device.alignment = 1;
     device.allocator_init_capacity = 2;
-    device.allocator_max_capacity = kBlocks + 1;  // one free tail node
-    auto pool = MakeSsdPool({device});
+    device.allocator_max_capacity = BLOCKS + 1;  // one free tail node
+    auto pool = make_ssd_pool_({device});
     ASSERT_NE(pool, nullptr);
     // Tiny extents and a sparse backing file keep this a metadata regression,
     // rather than writing gigabytes just to cross the old allocation limit.
     std::vector<BlockAllocation> blocks;
-    blocks.reserve(kBlocks);
-    for (uint32_t i = 0; i < kBlocks; ++i) {
+    blocks.reserve(BLOCKS);
+    for (uint32_t i = 0; i < BLOCKS; ++i) {
         auto block = pool->Allocate(1, 1);
         ASSERT_TRUE(block.has_value()) << "block " << i;
         blocks.push_back(std::move(*block));
     }
-    EXPECT_EQ(pool->Usage(), kBlocks);
+    EXPECT_EQ(pool->Usage(), BLOCKS);
     EXPECT_EQ(pool->Allocate(1, 1).error(), ErrorCode::NO_AVAILABLE_HANDLE);
     blocks.clear();
     EXPECT_EQ(pool->Usage(), 0u);
@@ -1236,21 +1244,21 @@ TEST_F(BlockPoolTest, SsdNodeBudgetCanExceedTheLegacyMillionNodeLimit) {
 }
 
 TEST_F(BlockPoolTest, DevicesSharingAnInodeAreRejectedBeforeTheSecondResize) {
-    auto first = SsdDevice("shared-file.data", kArenaCapacity);
+    auto first = ssd_device_("shared-file.data", ARENA_CAPACITY);
     {
-        auto pool = MakeSsdPool({first});
+        auto pool = make_ssd_pool_({first});
         ASSERT_NE(pool, nullptr);
     }
-    const auto alias = StoragePath("hardlink.data");
+    const auto alias = storage_path_("hardlink.data");
     std::filesystem::create_hard_link(first.file_path, alias);
     for (const auto& path : {first.file_path, alias}) {
-        auto second = SsdDevice("unused.data", 2 * kArenaCapacity);
+        auto second = ssd_device_("unused.data", 2 * ARENA_CAPACITY);
         second.file_path = path;
         SSDBlockPool pool(SSDBlockPoolConfig{{first, second}});
         auto initialized = pool.Init();
         ASSERT_FALSE(initialized.has_value());
         EXPECT_EQ(initialized.error(), ErrorCode::INVALID_PARAMS);
-        EXPECT_EQ(std::filesystem::file_size(first.file_path), kArenaCapacity);
+        EXPECT_EQ(std::filesystem::file_size(first.file_path), ARENA_CAPACITY);
     }
 }
 

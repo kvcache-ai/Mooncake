@@ -15,7 +15,7 @@ struct RealClientTestHelper {
     }
 
     static auto FindShmContext(RealClient& client, const UUID& id) {
-        return client.find_shm_context(id);
+        return client.find_shm_context_(id);
     }
 
     static bool ShmMappingsEmpty(const ShmContext& context) {

@@ -763,13 +763,13 @@ TEST_F(P2PClientMetricsTest, KeyRetentionConcurrentHooksStayConsistent) {
     using Clock = std::chrono::steady_clock;
     KeyRetentionMetric metric("test_retention", {});
 
-    constexpr int kThreads = 4;
-    constexpr int kPerThread = 250;
+    constexpr int THREADS = 4;
+    constexpr int PER_THREAD = 250;
     std::vector<std::thread> threads;
-    threads.reserve(kThreads);
-    for (int t = 0; t < kThreads; ++t) {
+    threads.reserve(THREADS);
+    for (int t = 0; t < THREADS; ++t) {
         threads.emplace_back([&metric]() {
-            for (int i = 0; i < kPerThread; ++i) {
+            for (int i = 0; i < PER_THREAD; ++i) {
                 const auto birth = Clock::now();
                 metric.OnKeyCreated(birth);
                 metric.OnKeyRemoved(birth);
@@ -782,9 +782,9 @@ TEST_F(P2PClientMetricsTest, KeyRetentionConcurrentHooksStayConsistent) {
 
     auto snap = metric.Snapshot();
     EXPECT_EQ(snap.live_count, 0);
-    EXPECT_EQ(snap.removed_total, kThreads * kPerThread);
+    EXPECT_EQ(snap.removed_total, THREADS * PER_THREAD);
     EXPECT_EQ(SumBuckets(snap.live_age_buckets), 0);
-    EXPECT_EQ(SumBuckets(snap.removed_buckets), kThreads * kPerThread);
+    EXPECT_EQ(SumBuckets(snap.removed_buckets), THREADS * PER_THREAD);
 }
 
 TEST_F(P2PClientMetricsTest, KeyRetentionSerializeAndSummary) {

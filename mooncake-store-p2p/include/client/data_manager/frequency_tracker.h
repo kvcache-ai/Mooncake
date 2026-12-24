@@ -172,18 +172,18 @@ class FrequencyTracker {
             entries;
     };
 
-    Shard& ShardFor(std::string_view key);
-    const Shard& ShardFor(std::string_view key) const;
+    Shard& shard_for_(std::string_view key);
+    const Shard& shard_for_(std::string_view key) const;
 
     /** Decay `entry` forward to `now`. Caller holds the shard lock. */
-    void DecayLocked(Entry& entry, Clock::time_point now) const;
+    void decay_locked_(Entry& entry, Clock::time_point now) const;
 
     /** Common body of RecordAccess and OnCommit. */
-    FrequencySnapshot Touch(const RegistrationId& registration,
-                            std::string_view key, bool is_read);
+    FrequencySnapshot touch_(const RegistrationId& registration,
+                             std::string_view key, bool is_read);
 
     /** Drop expired and, if over the cap, coldest records in one shard. */
-    void TrimLocked(Shard& shard, Clock::time_point now);
+    void trim_locked_(Shard& shard, Clock::time_point now);
 
     FrequencyTrackerConfig config_;
     std::shared_ptr<Clock> clock_;

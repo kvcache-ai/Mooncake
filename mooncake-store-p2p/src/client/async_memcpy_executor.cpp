@@ -11,7 +11,7 @@ namespace mooncake {
 AsyncMemcpyExecutor::AsyncMemcpyExecutor(size_t worker_num) {
     workers_.reserve(std::max<size_t>(1, worker_num));
     for (size_t i = 0; i < std::max<size_t>(1, worker_num); ++i) {
-        workers_.emplace_back(&AsyncMemcpyExecutor::WorkerMain, this);
+        workers_.emplace_back(&AsyncMemcpyExecutor::worker_main_, this);
     }
 }
 
@@ -48,7 +48,7 @@ void AsyncMemcpyExecutor::Shutdown() {
     }
 }
 
-void AsyncMemcpyExecutor::WorkerMain() {
+void AsyncMemcpyExecutor::worker_main_() {
     while (true) {
         QueueTask task;
         {

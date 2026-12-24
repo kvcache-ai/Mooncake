@@ -51,7 +51,7 @@ Json::Value ParseJson(const std::string& text) {
     return value;
 }
 
-constexpr const char* kDramOnlyTiers = R"({
+constexpr const char* DRAM_ONLY_TIERS = R"({
     "tiers": [
         {
             "type": "DRAM",
@@ -64,7 +64,7 @@ constexpr const char* kDramOnlyTiers = R"({
 
 // A small DRAM tier next to a large storage tier. Used to show that the local
 // write path never spills onto the slow tier when DRAM is full.
-constexpr const char* kSmallDramPlusStorageTiers = R"({
+constexpr const char* SMALL_DRAM_PLUS_STORAGE_TIERS = R"({
     "tiers": [
         {
             "type": "DRAM",
@@ -83,7 +83,7 @@ constexpr const char* kSmallDramPlusStorageTiers = R"({
 
 // A fast tier small enough that reclaim is the only way a further write can
 // succeed, next to a slow tier with room to spare.
-constexpr const char* kTinyDramPlusStorageTiers = R"({
+constexpr const char* TINY_DRAM_PLUS_STORAGE_TIERS = R"({
     "tiers": [
         {
             "type": "DRAM",
@@ -103,7 +103,7 @@ constexpr const char* kTinyDramPlusStorageTiers = R"({
 })";
 
 // The same topology with reclaim switched off, so exhaustion stays exhaustion.
-constexpr const char* kTinyDramNoEvictTiers = R"({
+constexpr const char* TINY_DRAM_NO_EVICT_TIERS = R"({
     "tiers": [
         {
             "type": "DRAM",
@@ -260,9 +260,9 @@ class DataManagerContractTest : public ::testing::Test {
         });
     }
 
-    void SetUp() override { SetUpWith(kDramOnlyTiers); }
+    void SetUp() override { set_up_with_(DRAM_ONLY_TIERS); }
 
-    void SetUpWith(const char* tiers_json) {
+    void set_up_with_(const char* tiers_json) {
         env_ = MakeManager(tiers_json, storage_file_);
         ASSERT_NE(env_, nullptr);
     }
@@ -272,12 +272,12 @@ class DataManagerContractTest : public ::testing::Test {
         std::filesystem::remove(storage_file_);
     }
 
-    DataManager& dm() { return *env_->manager; }
-    CallbackRecorder& recorder() { return *env_->recorder; }
+    DataManager& dm_() { return *env_->manager; }
+    CallbackRecorder& recorder_() { return *env_->recorder; }
 
     // --- helpers -----------------------------------------------------------
 
-    static std::string MakePayload(size_t size, char seed = 'a') {
+    static std::string make_payload_(size_t size, char seed = 'a') {
         std::string out(size, seed);
         for (size_t i = 0; i < size; ++i) {
             out[i] = static_cast<char>('a' + ((i + seed) % 26));
@@ -285,9 +285,9 @@ class DataManagerContractTest : public ::testing::Test {
         return out;
     }
 
-    tl::expected<void, ErrorCode> Put(DataManager& target,
-                                      const std::string& key,
-                                      const std::string& payload) {
+    tl::expected<void, ErrorCode> put_(DataManager& target,
+                                       const std::string& key,
+                                       const std::string& payload) {
         std::vector<Slice> slices = {
             {const_cast<char*>(payload.data()), payload.size()}};
         auto handle = target.Put(key, slices);
@@ -295,16 +295,16 @@ class DataManagerContractTest : public ::testing::Test {
         return handle.value()->Wait();
     }
 
-    tl::expected<void, ErrorCode> Put(const std::string& key,
-                                      const std::string& payload) {
-        return Put(dm(), key, payload);
+    tl::expected<void, ErrorCode> put_(const std::string& key,
+                                       const std::string& payload) {
+        return put_(dm_(), key, payload);
     }
 
-    tl::expected<std::string, ErrorCode> Get(const std::string& key,
-                                             size_t size) {
+    tl::expected<std::string, ErrorCode> get_(const std::string& key,
+                                              size_t size) {
         std::string out(size, '\0');
         std::vector<Slice> slices = {{out.data(), out.size()}};
-        auto handle = dm().Get(key, slices);
+        auto handle = dm_().Get(key, slices);
         if (!handle) return tl::make_unexpected(handle.error());
         auto waited = handle.value().task_handle->Wait();
         if (!waited) return tl::make_unexpected(waited.error());
@@ -324,20 +324,20 @@ class DataManagerContractTest : public ::testing::Test {
 
 TEST_F(DataManagerContractTest, PutThenGetSingleSlice) {
     const std::string key = "contract_single";
-    const std::string payload = MakePayload(4096);
+    const std::string payload = make_payload_(4096);
 
-    ASSERT_TRUE(Put(key, payload).has_value());
-    EXPECT_TRUE(dm().Exist(key));
+    ASSERT_TRUE(put_(key, payload).has_value());
+    EXPECT_TRUE(dm_().Exist(key));
 
-    auto got = Get(key, payload.size());
+    auto got = get_(key, payload.size());
     ASSERT_TRUE(got.has_value()) << toString(got.error());
     EXPECT_EQ(*got, payload);
 }
 
 TEST_F(DataManagerContractTest, GetScattersIntoMultipleSlices) {
     const std::string key = "contract_multi_slice";
-    const std::string payload = MakePayload(3000);
-    ASSERT_TRUE(Put(key, payload).has_value());
+    const std::string payload = make_payload_(3000);
+    ASSERT_TRUE(put_(key, payload).has_value());
 
     std::string part_a(1000, '\0');
     std::string part_b(1000, '\0');
@@ -345,7 +345,7 @@ TEST_F(DataManagerContractTest, GetScattersIntoMultipleSlices) {
     std::vector<Slice> slices = {{part_a.data(), part_a.size()},
                                  {part_b.data(), part_b.size()},
                                  {part_c.data(), part_c.size()}};
-    auto handle = dm().Get(key, slices);
+    auto handle = dm_().Get(key, slices);
     ASSERT_TRUE(handle.has_value()) << toString(handle.error());
     ASSERT_TRUE(handle.value().task_handle->Wait().has_value());
     EXPECT_EQ(part_a + part_b + part_c, payload);
@@ -354,12 +354,12 @@ TEST_F(DataManagerContractTest, GetScattersIntoMultipleSlices) {
 
 TEST_F(DataManagerContractTest, GetWithAllocatorReturnsExactSizedBuffer) {
     const std::string key = "contract_allocator";
-    const std::string payload = MakePayload(2048);
-    ASSERT_TRUE(Put(key, payload).has_value());
+    const std::string payload = make_payload_(2048);
+    ASSERT_TRUE(put_(key, payload).has_value());
 
     auto allocator = ClientBufferAllocator::create(64ULL * 1024 * 1024);
     ASSERT_NE(allocator, nullptr);
-    auto handle = dm().Get(key, allocator);
+    auto handle = dm_().Get(key, allocator);
     ASSERT_TRUE(handle.has_value()) << toString(handle.error());
     ASSERT_TRUE(handle.value().task_handle->Wait().has_value());
     ASSERT_NE(handle.value().read_buf, nullptr);
@@ -375,10 +375,10 @@ TEST_F(DataManagerContractTest, GetWithAllocatorReturnsExactSizedBuffer) {
 // ===========================================================================
 
 TEST_F(DataManagerContractTest, PutRejectsEmptyKey) {
-    const std::string payload = MakePayload(16);
+    const std::string payload = make_payload_(16);
     std::vector<Slice> slices = {
         {const_cast<char*>(payload.data()), payload.size()}};
-    auto handle = dm().Put("", slices);
+    auto handle = dm_().Put("", slices);
     if (handle.has_value()) {
         auto waited = handle.value()->Wait();
         ASSERT_FALSE(waited.has_value()) << "empty key must not commit";
@@ -386,14 +386,14 @@ TEST_F(DataManagerContractTest, PutRejectsEmptyKey) {
     } else {
         EXPECT_EQ(handle.error(), ErrorCode::INVALID_PARAMS);
     }
-    EXPECT_FALSE(dm().Exist(""));
+    EXPECT_FALSE(dm_().Exist(""));
 }
 
 TEST_F(DataManagerContractTest, PutRejectsZeroLengthPayload) {
     const std::string key = "contract_zero_len";
     char dummy = 0;
     std::vector<Slice> slices = {{&dummy, 0}};
-    auto handle = dm().Put(key, slices);
+    auto handle = dm_().Put(key, slices);
     if (handle.has_value()) {
         auto waited = handle.value()->Wait();
         ASSERT_FALSE(waited.has_value());
@@ -401,29 +401,29 @@ TEST_F(DataManagerContractTest, PutRejectsZeroLengthPayload) {
     } else {
         EXPECT_EQ(handle.error(), ErrorCode::INVALID_PARAMS);
     }
-    EXPECT_FALSE(dm().Exist(key));
+    EXPECT_FALSE(dm_().Exist(key));
 }
 
 TEST_F(DataManagerContractTest, PutRejectsAllocationLargerThanCapacity) {
     const std::string key = "contract_too_big";
-    const std::string payload = MakePayload(1024);
+    const std::string payload = make_payload_(1024);
     // Far beyond the configured 256MiB DRAM tier.
     std::vector<Slice> slices = {
         {const_cast<char*>(payload.data()), 4ULL * 1024 * 1024 * 1024}};
-    auto handle = dm().Put(key, slices);
+    auto handle = dm_().Put(key, slices);
     ASSERT_FALSE(handle.has_value());
     EXPECT_EQ(handle.error(), ErrorCode::NO_AVAILABLE_HANDLE);
-    EXPECT_FALSE(dm().Exist(key));
+    EXPECT_FALSE(dm_().Exist(key));
 }
 
 TEST_F(DataManagerContractTest, GetRejectsTooSmallDestination) {
     const std::string key = "contract_small_dest";
-    const std::string payload = MakePayload(4096);
-    ASSERT_TRUE(Put(key, payload).has_value());
+    const std::string payload = make_payload_(4096);
+    ASSERT_TRUE(put_(key, payload).has_value());
 
     std::string too_small(16, '\0');
     std::vector<Slice> slices = {{too_small.data(), too_small.size()}};
-    auto handle = dm().Get(key, slices);
+    auto handle = dm_().Get(key, slices);
     if (handle.has_value()) {
         auto waited = handle.value().task_handle->Wait();
         ASSERT_FALSE(waited.has_value());
@@ -436,7 +436,7 @@ TEST_F(DataManagerContractTest, GetRejectsTooSmallDestination) {
 TEST_F(DataManagerContractTest, GetMissingKeyReturnsObjectNotFound) {
     std::string out(16, '\0');
     std::vector<Slice> slices = {{out.data(), out.size()}};
-    auto handle = dm().Get("contract_absent", slices);
+    auto handle = dm_().Get("contract_absent", slices);
     ASSERT_FALSE(handle.has_value());
     EXPECT_EQ(handle.error(), ErrorCode::OBJECT_NOT_FOUND);
 }
@@ -447,30 +447,30 @@ TEST_F(DataManagerContractTest, GetMissingKeyReturnsObjectNotFound) {
 
 TEST_F(DataManagerContractTest, DuplicatePutIsRejected) {
     const std::string key = "contract_dup";
-    const std::string payload = MakePayload(512);
-    ASSERT_TRUE(Put(key, payload).has_value());
+    const std::string payload = make_payload_(512);
+    ASSERT_TRUE(put_(key, payload).has_value());
 
-    auto second = Put(key, payload);
+    auto second = put_(key, payload);
     ASSERT_FALSE(second.has_value());
     EXPECT_EQ(second.error(), ErrorCode::OBJECT_ALREADY_EXISTS);
 
     // The original value survives.
-    auto got = Get(key, payload.size());
+    auto got = get_(key, payload.size());
     ASSERT_TRUE(got.has_value());
     EXPECT_EQ(*got, payload);
 }
 
 TEST_F(DataManagerContractTest, ConcurrentSameKeyPutHasExactlyOneWinner) {
     const std::string key = "contract_race";
-    const std::string payload = MakePayload(1024);
-    constexpr int kThreads = 8;
+    const std::string payload = make_payload_(1024);
+    constexpr int THREADS = 8;
 
     std::atomic<int> winners{0};
     std::vector<std::thread> threads;
-    threads.reserve(kThreads);
-    for (int i = 0; i < kThreads; ++i) {
+    threads.reserve(THREADS);
+    for (int i = 0; i < THREADS; ++i) {
         threads.emplace_back([&] {
-            if (Put(key, payload).has_value()) {
+            if (put_(key, payload).has_value()) {
                 winners.fetch_add(1, std::memory_order_relaxed);
             }
         });
@@ -478,8 +478,8 @@ TEST_F(DataManagerContractTest, ConcurrentSameKeyPutHasExactlyOneWinner) {
     for (auto& t : threads) t.join();
 
     EXPECT_EQ(winners.load(), 1);
-    EXPECT_TRUE(dm().Exist(key));
-    auto got = Get(key, payload.size());
+    EXPECT_TRUE(dm_().Exist(key));
+    auto got = get_(key, payload.size());
     ASSERT_TRUE(got.has_value());
     EXPECT_EQ(*got, payload);
 }
@@ -491,27 +491,27 @@ TEST_F(DataManagerContractTest, ConcurrentSameKeyPutHasExactlyOneWinner) {
 // allocations are what turn write contention into an eviction storm.
 TEST_F(DataManagerContractTest, WriteClaimIsHeldUntilThePutTaskCompletes) {
     const std::string key = "contract_claim_span";
-    const std::string payload = MakePayload(4096);
+    const std::string payload = make_payload_(4096);
     std::vector<Slice> slices = {
         {const_cast<char*>(payload.data()), payload.size()}};
 
-    auto first = dm().Put(key, slices);
+    auto first = dm_().Put(key, slices);
     ASSERT_TRUE(first.has_value());
 
     // The first Put has returned but has not run yet: the key is claimed and
     // not yet visible, and a second writer must be told so.
-    EXPECT_FALSE(dm().Exist(key));
-    auto second = dm().Put(key, slices);
+    EXPECT_FALSE(dm_().Exist(key));
+    auto second = dm_().Put(key, slices);
     ASSERT_FALSE(second.has_value())
         << "the claim must still exclude a second writer";
     EXPECT_EQ(second.error(), ErrorCode::REPLICA_IS_PROCESSING);
 
     ASSERT_TRUE(first.value()->Wait().has_value());
-    EXPECT_TRUE(dm().Exist(key));
+    EXPECT_TRUE(dm_().Exist(key));
 
     // Once committed the key is rejected for a different reason, and that
     // reason is permanent rather than retryable.
-    auto third = Put(key, payload);
+    auto third = put_(key, payload);
     ASSERT_FALSE(third.has_value());
     EXPECT_EQ(third.error(), ErrorCode::OBJECT_ALREADY_EXISTS);
 }
@@ -523,11 +523,11 @@ TEST_F(DataManagerContractTest, WriteClaimIsHeldUntilThePutTaskCompletes) {
 // a correct implementation simply never hands out a second handle.
 TEST_F(DataManagerContractTest, NoSecondWriterSlipsInWhileAPutIsCopying) {
     const std::string key = "contract_claim_during_copy";
-    const std::string payload = MakePayload(32ULL * 1024 * 1024);
+    const std::string payload = make_payload_(32ULL * 1024 * 1024);
     std::vector<Slice> slices = {
         {const_cast<char*>(payload.data()), payload.size()}};
 
-    auto first = dm().Put(key, slices);
+    auto first = dm_().Put(key, slices);
     ASSERT_TRUE(first.has_value());
 
     std::atomic<bool> writing{true};
@@ -538,7 +538,7 @@ TEST_F(DataManagerContractTest, NoSecondWriterSlipsInWhileAPutIsCopying) {
             {const_cast<char*>(payload.data()), payload.size()}};
         while (writing.load(std::memory_order_acquire)) {
             attempts.fetch_add(1, std::memory_order_relaxed);
-            auto handle = dm().Put(key, other);
+            auto handle = dm_().Put(key, other);
             if (handle.has_value()) {
                 // Getting a handle here means the claim was already gone while
                 // the first writer was still copying: this attempt has taken a
@@ -557,30 +557,31 @@ TEST_F(DataManagerContractTest, NoSecondWriterSlipsInWhileAPutIsCopying) {
     EXPECT_GT(attempts.load(), 0);
     EXPECT_EQ(intruders.load(), 0)
         << "a second writer allocated while the first was still copying";
-    auto got = Get(key, payload.size());
+    auto got = get_(key, payload.size());
     ASSERT_TRUE(got.has_value());
     EXPECT_EQ(*got, payload);
 }
 
 TEST_F(DataManagerContractTest, ConcurrentDistinctKeyPutAllSucceed) {
-    constexpr int kThreads = 8;
-    const std::string payload = MakePayload(1024);
+    constexpr int THREADS = 8;
+    const std::string payload = make_payload_(1024);
 
     std::atomic<int> ok{0};
     std::vector<std::thread> threads;
-    threads.reserve(kThreads);
-    for (int i = 0; i < kThreads; ++i) {
+    threads.reserve(THREADS);
+    for (int i = 0; i < THREADS; ++i) {
         threads.emplace_back([&, i] {
-            if (Put("contract_par_" + std::to_string(i), payload).has_value()) {
+            if (put_("contract_par_" + std::to_string(i), payload)
+                    .has_value()) {
                 ok.fetch_add(1, std::memory_order_relaxed);
             }
         });
     }
     for (auto& t : threads) t.join();
 
-    EXPECT_EQ(ok.load(), kThreads);
-    for (int i = 0; i < kThreads; ++i) {
-        EXPECT_TRUE(dm().Exist("contract_par_" + std::to_string(i)));
+    EXPECT_EQ(ok.load(), THREADS);
+    for (int i = 0; i < THREADS; ++i) {
+        EXPECT_TRUE(dm_().Exist("contract_par_" + std::to_string(i)));
     }
 }
 
@@ -590,31 +591,31 @@ TEST_F(DataManagerContractTest, ConcurrentDistinctKeyPutAllSucceed) {
 
 TEST_F(DataManagerContractTest, PutTaskOutlivesCallerKeyStorage) {
     const std::string key_value(64, 'k');
-    const std::string payload = MakePayload(1024);
+    const std::string payload = make_payload_(1024);
     std::vector<Slice> slices = {
         {const_cast<char*>(payload.data()), payload.size()}};
 
     auto key_storage = std::make_unique<std::string>(key_value);
-    auto handle = dm().Put(*key_storage, slices);
+    auto handle = dm_().Put(*key_storage, slices);
     ASSERT_TRUE(handle.has_value());
     key_storage.reset();
 
     ASSERT_TRUE(handle.value()->Wait().has_value());
-    EXPECT_TRUE(dm().Exist(key_value));
-    auto got = Get(key_value, payload.size());
+    EXPECT_TRUE(dm_().Exist(key_value));
+    auto got = get_(key_value, payload.size());
     ASSERT_TRUE(got.has_value());
     EXPECT_EQ(*got, payload);
 }
 
 TEST_F(DataManagerContractTest, GetTaskOutlivesCallerKeyStorage) {
     const std::string key_value(64, 'g');
-    const std::string payload = MakePayload(1024);
-    ASSERT_TRUE(Put(key_value, payload).has_value());
+    const std::string payload = make_payload_(1024);
+    ASSERT_TRUE(put_(key_value, payload).has_value());
 
     std::string out(payload.size(), '\0');
     std::vector<Slice> slices = {{out.data(), out.size()}};
     auto key_storage = std::make_unique<std::string>(key_value);
-    auto handle = dm().Get(*key_storage, slices);
+    auto handle = dm_().Get(*key_storage, slices);
     ASSERT_TRUE(handle.has_value());
     key_storage.reset();
 
@@ -628,13 +629,13 @@ TEST_F(DataManagerContractTest, GetTaskOutlivesCallerKeyStorage) {
 
 TEST_F(DataManagerContractTest, QueryReturnsTierAndSize) {
     const std::string key = "contract_query";
-    const std::string payload = MakePayload(777);
-    ASSERT_TRUE(Put(key, payload).has_value());
+    const std::string payload = make_payload_(777);
+    ASSERT_TRUE(put_(key, payload).has_value());
 
-    auto tier_views = dm().GetTierViews();
+    auto tier_views = dm_().GetTierViews();
     ASSERT_FALSE(tier_views.empty());
 
-    auto query = dm().Query(key);
+    auto query = dm_().Query(key);
     ASSERT_TRUE(query.has_value()) << toString(query.error());
     EXPECT_EQ(query->second, payload.size());
     bool known_tier = false;
@@ -643,52 +644,52 @@ TEST_F(DataManagerContractTest, QueryReturnsTierAndSize) {
     }
     EXPECT_TRUE(known_tier) << "Query must name a tier from GetTierViews()";
 
-    auto missing = dm().Query("contract_query_absent");
+    auto missing = dm_().Query("contract_query_absent");
     ASSERT_FALSE(missing.has_value());
     EXPECT_EQ(missing.error(), ErrorCode::OBJECT_NOT_FOUND);
 }
 
 TEST_F(DataManagerContractTest, QueryObjectSizeMatchesPayload) {
     const std::string key = "contract_size";
-    const std::string payload = MakePayload(1234);
-    ASSERT_TRUE(Put(key, payload).has_value());
+    const std::string payload = make_payload_(1234);
+    ASSERT_TRUE(put_(key, payload).has_value());
 
-    auto size = dm().QueryObjectSize(key);
+    auto size = dm_().QueryObjectSize(key);
     ASSERT_TRUE(size.has_value());
     EXPECT_EQ(*size, payload.size());
 
-    auto missing = dm().QueryObjectSize("contract_size_absent");
+    auto missing = dm_().QueryObjectSize("contract_size_absent");
     ASSERT_FALSE(missing.has_value());
     EXPECT_EQ(missing.error(), ErrorCode::OBJECT_NOT_FOUND);
 }
 
 TEST_F(DataManagerContractTest, ExistHonoursTierFilter) {
     const std::string key = "contract_exist";
-    ASSERT_TRUE(Put(key, MakePayload(64)).has_value());
+    ASSERT_TRUE(put_(key, make_payload_(64)).has_value());
 
-    EXPECT_TRUE(dm().Exist(key));
-    EXPECT_FALSE(dm().Exist("contract_exist_absent"));
+    EXPECT_TRUE(dm_().Exist(key));
+    EXPECT_FALSE(dm_().Exist("contract_exist_absent"));
 
-    auto tier_views = dm().GetTierViews();
+    auto tier_views = dm_().GetTierViews();
     ASSERT_EQ(tier_views.size(), 1U);
-    EXPECT_TRUE(dm().Exist(key, tier_views[0].id));
-    EXPECT_FALSE(dm().Exist(key, UUID{0xdead, 0xbeef}));
+    EXPECT_TRUE(dm_().Exist(key, tier_views[0].id));
+    EXPECT_FALSE(dm_().Exist(key, UUID{0xdead, 0xbeef}));
 }
 
 TEST_F(DataManagerContractTest, GetReplicaTierIdsListsExactReplicas) {
     const std::string key = "contract_replicas";
-    ASSERT_TRUE(Put(key, MakePayload(64)).has_value());
+    ASSERT_TRUE(put_(key, make_payload_(64)).has_value());
 
-    auto tier_ids = dm().GetReplicaTierIds(key);
+    auto tier_ids = dm_().GetReplicaTierIds(key);
     ASSERT_EQ(tier_ids.size(), 1U);
-    EXPECT_EQ(tier_ids[0], dm().GetTierViews()[0].id);
+    EXPECT_EQ(tier_ids[0], dm_().GetTierViews()[0].id);
 
     // Absent key: empty vector, never an error.
-    EXPECT_TRUE(dm().GetReplicaTierIds("contract_replicas_absent").empty());
+    EXPECT_TRUE(dm_().GetReplicaTierIds("contract_replicas_absent").empty());
 }
 
 TEST_F(DataManagerContractTest, GetTierViewsReportsConfiguredTopology) {
-    auto views = dm().GetTierViews();
+    auto views = dm_().GetTierViews();
     ASSERT_EQ(views.size(), 1U);
     EXPECT_EQ(views[0].type, MemoryType::DRAM);
     EXPECT_EQ(views[0].capacity, 268435456U);
@@ -703,127 +704,128 @@ TEST_F(DataManagerContractTest, GetTierViewsReportsConfiguredTopology) {
 
 TEST_F(DataManagerContractTest, DeleteRemovesKeyAndNotifiesMaster) {
     const std::string key = "contract_delete";
-    ASSERT_TRUE(Put(key, MakePayload(128)).has_value());
-    ASSERT_TRUE(dm().Exist(key));
+    ASSERT_TRUE(put_(key, make_payload_(128)).has_value());
+    ASSERT_TRUE(dm_().Exist(key));
 
-    ASSERT_TRUE(dm().Delete(key).has_value());
-    EXPECT_FALSE(dm().Exist(key));
-    EXPECT_TRUE(dm().GetReplicaTierIds(key).empty());
-    EXPECT_TRUE(recorder().SawRemove(key));
+    ASSERT_TRUE(dm_().Delete(key).has_value());
+    EXPECT_FALSE(dm_().Exist(key));
+    EXPECT_TRUE(dm_().GetReplicaTierIds(key).empty());
+    EXPECT_TRUE(recorder_().SawRemove(key));
 }
 
 TEST_F(DataManagerContractTest, DeleteWithNotifyMasterFalseSkipsCallback) {
     const std::string key = "contract_delete_silent";
-    ASSERT_TRUE(Put(key, MakePayload(128)).has_value());
-    const size_t before = recorder().RemoveCount();
+    ASSERT_TRUE(put_(key, make_payload_(128)).has_value());
+    const size_t before = recorder_().RemoveCount();
 
     ASSERT_TRUE(
-        dm().Delete(key, std::nullopt, /*notify_master=*/false).has_value());
-    EXPECT_FALSE(dm().Exist(key));
-    EXPECT_EQ(recorder().RemoveCount(), before);
+        dm_().Delete(key, std::nullopt, /*notify_master=*/false).has_value());
+    EXPECT_FALSE(dm_().Exist(key));
+    EXPECT_EQ(recorder_().RemoveCount(), before);
 }
 
 TEST_F(DataManagerContractTest, DeleteMissingKeyReturnsObjectNotFound) {
-    auto result = dm().Delete("contract_delete_absent");
+    auto result = dm_().Delete("contract_delete_absent");
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::OBJECT_NOT_FOUND);
 }
 
 TEST_F(DataManagerContractTest, DeleteOnWrongTierLeavesReplicaIntact) {
     const std::string key = "contract_delete_wrong_tier";
-    ASSERT_TRUE(Put(key, MakePayload(128)).has_value());
+    ASSERT_TRUE(put_(key, make_payload_(128)).has_value());
 
-    auto result = dm().Delete(key, UUID{0xdead, 0xbeef});
+    auto result = dm_().Delete(key, UUID{0xdead, 0xbeef});
     ASSERT_FALSE(result.has_value());
     // Distinct from OBJECT_NOT_FOUND on purpose: a caller deleting one
     // specific replica has to be able to tell "no such tier" from "no such
     // key".
     EXPECT_EQ(result.error(), ErrorCode::TIER_NOT_FOUND);
-    EXPECT_TRUE(dm().Exist(key)) << "a wrong tier id must not drop the replica";
+    EXPECT_TRUE(dm_().Exist(key))
+        << "a wrong tier id must not drop the replica";
 }
 
 TEST_F(DataManagerContractTest, RegexDeleteMatchesSubstringsAndKeepsOtherData) {
-    const auto payload = MakePayload(128);
-    ASSERT_TRUE(Put("item-17-end", payload).has_value());
-    ASSERT_TRUE(Put("item-xy-end", payload).has_value());
+    const auto payload = make_payload_(128);
+    ASSERT_TRUE(put_("item-17-end", payload).has_value());
+    ASSERT_TRUE(put_("item-xy-end", payload).has_value());
 
-    auto none = dm().RemoveByRegex(std::regex("^17$"));
+    auto none = dm_().RemoveByRegex(std::regex("^17$"));
     ASSERT_TRUE(none.has_value());
     EXPECT_EQ(*none, 0);
-    EXPECT_EQ(recorder().RemoveCount(), 0u);
+    EXPECT_EQ(recorder_().RemoveCount(), 0u);
 
     const std::regex digits("[0-9]+");
-    auto removed = dm().RemoveByRegex(digits);
+    auto removed = dm_().RemoveByRegex(digits);
     ASSERT_TRUE(removed.has_value());
     EXPECT_EQ(*removed, 1);
-    EXPECT_FALSE(dm().Exist("item-17-end"));
-    EXPECT_TRUE(recorder().SawRemove("item-17-end"));
-    EXPECT_FALSE(recorder().SawRemove("item-xy-end"));
-    auto kept = Get("item-xy-end", payload.size());
+    EXPECT_FALSE(dm_().Exist("item-17-end"));
+    EXPECT_TRUE(recorder_().SawRemove("item-17-end"));
+    EXPECT_FALSE(recorder_().SawRemove("item-xy-end"));
+    auto kept = get_("item-xy-end", payload.size());
     ASSERT_TRUE(kept.has_value());
     EXPECT_EQ(*kept, payload);
 
-    auto retry = dm().RemoveByRegex(digits);
+    auto retry = dm_().RemoveByRegex(digits);
     ASSERT_TRUE(retry.has_value());
     EXPECT_EQ(*retry, 0);
-    auto all = dm().RemoveByRegex(std::regex(""));
+    auto all = dm_().RemoveByRegex(std::regex(""));
     ASSERT_TRUE(all.has_value());
     EXPECT_EQ(*all, 1);
-    EXPECT_FALSE(dm().Exist("item-xy-end"));
-    EXPECT_EQ(recorder().RemoveCount(), 2u);
+    EXPECT_FALSE(dm_().Exist("item-xy-end"));
+    EXPECT_EQ(recorder_().RemoveCount(), 2u);
 }
 
 TEST_F(DataManagerContractTest, ConcurrentRegexDeletesCountEachKeyOnce) {
     constexpr long count = 32;
     for (long i = 0; i < count; ++i) {
         ASSERT_TRUE(
-            Put("race_" + std::to_string(i), MakePayload(64)).has_value());
+            put_("race_" + std::to_string(i), make_payload_(64)).has_value());
     }
     const std::regex pattern("^race_");
     auto other = std::async(std::launch::async,
-                            [&] { return dm().RemoveByRegex(pattern); });
-    auto first = dm().RemoveByRegex(pattern);
+                            [&] { return dm_().RemoveByRegex(pattern); });
+    auto first = dm_().RemoveByRegex(pattern);
     auto second = other.get();
     ASSERT_TRUE(first.has_value()) << first.error();
     ASSERT_TRUE(second.has_value()) << second.error();
     EXPECT_EQ(*first + *second, count);
-    EXPECT_EQ(recorder().RemoveCount(), static_cast<size_t>(count));
+    EXPECT_EQ(recorder_().RemoveCount(), static_cast<size_t>(count));
 }
 
 TEST_F(DataManagerContractTest, RemoveAllReturnsDistinctKeyCount) {
-    constexpr int kKeys = 5;
-    for (int i = 0; i < kKeys; ++i) {
+    constexpr int KEYS = 5;
+    for (int i = 0; i < KEYS; ++i) {
         ASSERT_TRUE(
-            Put("contract_removeall_" + std::to_string(i), MakePayload(64))
+            put_("contract_removeall_" + std::to_string(i), make_payload_(64))
                 .has_value());
     }
 
-    auto removed = dm().RemoveAll();
+    auto removed = dm_().RemoveAll();
     ASSERT_TRUE(removed.has_value()) << toString(removed.error());
-    EXPECT_EQ(*removed, kKeys);
-    for (int i = 0; i < kKeys; ++i) {
-        EXPECT_FALSE(dm().Exist("contract_removeall_" + std::to_string(i)));
+    EXPECT_EQ(*removed, KEYS);
+    for (int i = 0; i < KEYS; ++i) {
+        EXPECT_FALSE(dm_().Exist("contract_removeall_" + std::to_string(i)));
     }
 
     // Idempotent: nothing left to remove.
-    auto again = dm().RemoveAll();
+    auto again = dm_().RemoveAll();
     ASSERT_TRUE(again.has_value());
     EXPECT_EQ(*again, 0);
 }
 
 TEST_F(DataManagerContractTest, InFlightGetSurvivesConcurrentDelete) {
     const std::string key = "contract_delete_race";
-    const std::string payload = MakePayload(8192);
-    ASSERT_TRUE(Put(key, payload).has_value());
+    const std::string payload = make_payload_(8192);
+    ASSERT_TRUE(put_(key, payload).has_value());
 
     std::string out(payload.size(), '\0');
     std::vector<Slice> slices = {{out.data(), out.size()}};
-    auto handle = dm().Get(key, slices);
+    auto handle = dm_().Get(key, slices);
     ASSERT_TRUE(handle.has_value());
 
     // Delete while the read task has been handed out but not run yet.
-    ASSERT_TRUE(dm().Delete(key).has_value());
-    EXPECT_FALSE(dm().Exist(key));
+    ASSERT_TRUE(dm_().Delete(key).has_value());
+    EXPECT_FALSE(dm_().Exist(key));
 
     // The already-issued read still completes with the right bytes.
     ASSERT_TRUE(handle.value().task_handle->Wait().has_value());
@@ -832,7 +834,7 @@ TEST_F(DataManagerContractTest, InFlightGetSurvivesConcurrentDelete) {
     // A read issued after the delete misses.
     std::string out2(payload.size(), '\0');
     std::vector<Slice> slices2 = {{out2.data(), out2.size()}};
-    auto after = dm().Get(key, slices2);
+    auto after = dm_().Get(key, slices2);
     ASSERT_FALSE(after.has_value());
     EXPECT_EQ(after.error(), ErrorCode::OBJECT_NOT_FOUND);
 }
@@ -842,21 +844,22 @@ TEST_F(DataManagerContractTest, InFlightGetSurvivesConcurrentDelete) {
 // ===========================================================================
 
 TEST_F(DataManagerContractTest, ForEachKeyBatchEmitsOneEntryPerReplica) {
-    constexpr int kKeys = 6;
-    for (int i = 0; i < kKeys; ++i) {
-        ASSERT_TRUE(Put("contract_walk_" + std::to_string(i), MakePayload(100))
-                        .has_value());
+    constexpr int KEYS = 6;
+    for (int i = 0; i < KEYS; ++i) {
+        ASSERT_TRUE(
+            put_("contract_walk_" + std::to_string(i), make_payload_(100))
+                .has_value());
     }
 
     std::vector<ReplicaLocation> seen;
-    dm().ForEachKeyBatch([&](std::vector<ReplicaLocation>&& batch) {
+    dm_().ForEachKeyBatch([&](std::vector<ReplicaLocation>&& batch) {
         for (auto& entry : batch) seen.push_back(std::move(entry));
         return true;
     });
 
     // One DRAM tier is configured, so exactly one replica per key.
-    EXPECT_EQ(seen.size(), static_cast<size_t>(kKeys));
-    const UUID tier_id = dm().GetTierViews()[0].id;
+    EXPECT_EQ(seen.size(), static_cast<size_t>(KEYS));
+    const UUID tier_id = dm_().GetTierViews()[0].id;
     for (const auto& entry : seen) {
         EXPECT_EQ(entry.tier_id, tier_id);
         EXPECT_EQ(entry.size, 100U);
@@ -867,12 +870,12 @@ TEST_F(DataManagerContractTest, ForEachKeyBatchEmitsOneEntryPerReplica) {
 TEST_F(DataManagerContractTest, ForEachKeyBatchStopsWhenCallbackReturnsFalse) {
     for (int i = 0; i < 50; ++i) {
         ASSERT_TRUE(
-            Put("contract_stopwalk_" + std::to_string(i), MakePayload(64))
+            put_("contract_stopwalk_" + std::to_string(i), make_payload_(64))
                 .has_value());
     }
 
     int batches = 0;
-    dm().ForEachKeyBatch([&](std::vector<ReplicaLocation>&&) {
+    dm_().ForEachKeyBatch([&](std::vector<ReplicaLocation>&&) {
         ++batches;
         return false;
     });
@@ -881,7 +884,7 @@ TEST_F(DataManagerContractTest, ForEachKeyBatchStopsWhenCallbackReturnsFalse) {
 
 TEST_F(DataManagerContractTest, ForEachKeyBatchOnEmptyStoreEmitsNothing) {
     size_t entries = 0;
-    dm().ForEachKeyBatch([&](std::vector<ReplicaLocation>&& batch) {
+    dm_().ForEachKeyBatch([&](std::vector<ReplicaLocation>&& batch) {
         entries += batch.size();
         return true;
     });
@@ -894,17 +897,17 @@ TEST_F(DataManagerContractTest, ForEachKeyBatchOnEmptyStoreEmitsNothing) {
 
 TEST_F(DataManagerContractTest, SuccessfulQueryCountsTowardsHotKeyStats) {
     const std::string key = "contract_hot";
-    ASSERT_TRUE(Put(key, MakePayload(64)).has_value());
+    ASSERT_TRUE(put_(key, make_payload_(64)).has_value());
 
     for (int i = 0; i < 20; ++i) {
-        ASSERT_TRUE(dm().Query(key).has_value());
+        ASSERT_TRUE(dm_().Query(key).has_value());
     }
     // Failed queries must not be recorded.
     for (int i = 0; i < 20; ++i) {
-        ASSERT_FALSE(dm().Query("contract_hot_absent").has_value());
+        ASSERT_FALSE(dm_().Query("contract_hot_absent").has_value());
     }
 
-    auto stats = dm().GetHotKeyStats(/*hot_key_num=*/0);
+    auto stats = dm_().GetHotKeyStats(/*hot_key_num=*/0);
     bool saw_key = false;
     bool saw_absent = false;
     for (const auto& entry : stats.hot_keys) {
@@ -922,10 +925,10 @@ TEST_F(DataManagerContractTest, SuccessfulQueryCountsTowardsHotKeyStats) {
 // once. Counting both gives two accesses before decay.
 TEST_F(DataManagerContractTest, CommitCountsAsAnAccess) {
     const std::string key = "contract_warm_on_commit";
-    ASSERT_TRUE(Put(key, MakePayload(64)).has_value());
-    ASSERT_TRUE(dm().Query(key).has_value());
+    ASSERT_TRUE(put_(key, make_payload_(64)).has_value());
+    ASSERT_TRUE(dm_().Query(key).has_value());
 
-    auto stats = dm().GetHotKeyStats(/*hot_key_num=*/0);
+    auto stats = dm_().GetHotKeyStats(/*hot_key_num=*/0);
     const AccessStatEntry* found = nullptr;
     for (const auto& entry : stats.hot_keys) {
         if (entry.key == key) found = &entry;
@@ -940,14 +943,14 @@ TEST_F(DataManagerContractTest, CommitCountsAsAnAccess) {
 TEST_F(DataManagerContractTest, SuccessfulQueryObjectSizeCountsAsAnAccess) {
     const std::string present = "contract_size_heat_present";
     const std::string absent = "contract_size_heat_absent";
-    ASSERT_TRUE(Put(present, MakePayload(64)).has_value());
+    ASSERT_TRUE(put_(present, make_payload_(64)).has_value());
 
     for (int i = 0; i < 20; ++i) {
-        ASSERT_TRUE(dm().QueryObjectSize(present).has_value());
-        ASSERT_FALSE(dm().QueryObjectSize(absent).has_value());
+        ASSERT_TRUE(dm_().QueryObjectSize(present).has_value());
+        ASSERT_FALSE(dm_().QueryObjectSize(absent).has_value());
     }
 
-    auto stats = dm().GetHotKeyStats(/*hot_key_num=*/0);
+    auto stats = dm_().GetHotKeyStats(/*hot_key_num=*/0);
     bool saw_absent = false;
     for (const auto& entry : stats.hot_keys) {
         if (entry.key == absent) saw_absent = true;
@@ -956,8 +959,8 @@ TEST_F(DataManagerContractTest, SuccessfulQueryObjectSizeCountsAsAnAccess) {
 
     // The present key outranks a key that was only written, never queried.
     const std::string cold = "contract_size_heat_cold";
-    ASSERT_TRUE(Put(cold, MakePayload(64)).has_value());
-    auto top = dm().GetHotKeyStats(/*hot_key_num=*/1);
+    ASSERT_TRUE(put_(cold, make_payload_(64)).has_value());
+    auto top = dm_().GetHotKeyStats(/*hot_key_num=*/1);
     ASSERT_EQ(top.hot_keys.size(), 1U);
     EXPECT_EQ(top.hot_keys[0].key, present);
 }
@@ -965,16 +968,16 @@ TEST_F(DataManagerContractTest, SuccessfulQueryObjectSizeCountsAsAnAccess) {
 TEST_F(DataManagerContractTest, HotKeyStatsRespectRequestedLimit) {
     for (int i = 0; i < 10; ++i) {
         const std::string key = "contract_hotlimit_" + std::to_string(i);
-        ASSERT_TRUE(Put(key, MakePayload(64)).has_value());
+        ASSERT_TRUE(put_(key, make_payload_(64)).has_value());
         for (int j = 0; j <= i; ++j) {
-            ASSERT_TRUE(dm().Query(key).has_value());
+            ASSERT_TRUE(dm_().Query(key).has_value());
         }
     }
 
-    auto limited = dm().GetHotKeyStats(/*hot_key_num=*/3);
+    auto limited = dm_().GetHotKeyStats(/*hot_key_num=*/3);
     EXPECT_LE(limited.hot_keys.size(), 3U);
 
-    auto all = dm().GetHotKeyStats(/*hot_key_num=*/0);
+    auto all = dm_().GetHotKeyStats(/*hot_key_num=*/0);
     EXPECT_GE(all.hot_keys.size(), limited.hot_keys.size());
 }
 
@@ -984,123 +987,123 @@ TEST_F(DataManagerContractTest, HotKeyStatsRespectRequestedLimit) {
 
 TEST_F(DataManagerContractTest, PreWriteCommitMakesObjectVisible) {
     const std::string key = "contract_prewrite";
-    const std::string payload = MakePayload(256);
+    const std::string payload = make_payload_(256);
 
-    auto pre = dm().PreWrite(key, payload.size());
+    auto pre = dm_().PreWrite(key, payload.size());
     ASSERT_TRUE(pre.has_value()) << toString(pre.error());
     EXPECT_NE(pre->remote_buffer.addr, 0U);
     EXPECT_EQ(pre->remote_buffer.size, payload.size());
     EXPECT_FALSE(IsZeroUUID(pre->write_operation_id));
     // Not visible before commit.
-    EXPECT_FALSE(dm().Exist(key));
+    EXPECT_FALSE(dm_().Exist(key));
 
     std::memcpy(reinterpret_cast<void*>(pre->remote_buffer.addr),
                 payload.data(), payload.size());
-    ASSERT_TRUE(dm().WriteCommit(key, pre->write_operation_id).has_value());
+    ASSERT_TRUE(dm_().WriteCommit(key, pre->write_operation_id).has_value());
 
-    EXPECT_TRUE(dm().Exist(key));
-    auto got = Get(key, payload.size());
+    EXPECT_TRUE(dm_().Exist(key));
+    auto got = get_(key, payload.size());
     ASSERT_TRUE(got.has_value());
     EXPECT_EQ(*got, payload);
-    EXPECT_TRUE(recorder().SawAdd(key));
+    EXPECT_TRUE(recorder_().SawAdd(key));
 }
 
 TEST_F(DataManagerContractTest, PreWriteRejectsInvalidArguments) {
-    auto empty_key = dm().PreWrite("", 128);
+    auto empty_key = dm_().PreWrite("", 128);
     ASSERT_FALSE(empty_key.has_value());
     EXPECT_EQ(empty_key.error(), ErrorCode::INVALID_PARAMS);
 
-    auto zero_size = dm().PreWrite("contract_prewrite_zero", 0);
+    auto zero_size = dm_().PreWrite("contract_prewrite_zero", 0);
     ASSERT_FALSE(zero_size.has_value());
     EXPECT_EQ(zero_size.error(), ErrorCode::INVALID_PARAMS);
 }
 
 TEST_F(DataManagerContractTest, ConcurrentPreWriteOnSameKeyHasOneWinner) {
     const std::string key = "contract_prewrite_race";
-    auto first = dm().PreWrite(key, 128);
+    auto first = dm_().PreWrite(key, 128);
     ASSERT_TRUE(first.has_value());
 
-    auto second = dm().PreWrite(key, 128);
+    auto second = dm_().PreWrite(key, 128);
     ASSERT_FALSE(second.has_value())
         << "a live write lease must exclude a second PreWrite";
     // A live lease and an already-committed object are distinguishable: the
     // former is retryable once the lease clears, the latter never is.
     EXPECT_EQ(second.error(), ErrorCode::REPLICA_IS_PROCESSING);
 
-    ASSERT_TRUE(dm().WriteRevoke(key, first->write_operation_id).has_value());
+    ASSERT_TRUE(dm_().WriteRevoke(key, first->write_operation_id).has_value());
 }
 
 TEST_F(DataManagerContractTest, PreWriteOnCommittedKeyIsRejected) {
     const std::string key = "contract_prewrite_exists";
-    ASSERT_TRUE(Put(key, MakePayload(64)).has_value());
+    ASSERT_TRUE(put_(key, make_payload_(64)).has_value());
 
-    auto pre = dm().PreWrite(key, 64);
+    auto pre = dm_().PreWrite(key, 64);
     ASSERT_FALSE(pre.has_value());
     EXPECT_EQ(pre.error(), ErrorCode::OBJECT_ALREADY_EXISTS);
 }
 
 TEST_F(DataManagerContractTest, WriteCommitRejectsWrongToken) {
     const std::string key = "contract_commit_token";
-    auto pre = dm().PreWrite(key, 128);
+    auto pre = dm_().PreWrite(key, 128);
     ASSERT_TRUE(pre.has_value());
 
-    auto wrong = dm().WriteCommit(key, generate_uuid());
+    auto wrong = dm_().WriteCommit(key, generate_uuid());
     ASSERT_FALSE(wrong.has_value());
     EXPECT_EQ(wrong.error(), ErrorCode::INVALID_WRITE);
-    EXPECT_FALSE(dm().Exist(key));
+    EXPECT_FALSE(dm_().Exist(key));
 
     // The real token still works afterwards.
-    ASSERT_TRUE(dm().WriteCommit(key, pre->write_operation_id).has_value());
-    EXPECT_TRUE(dm().Exist(key));
+    ASSERT_TRUE(dm_().WriteCommit(key, pre->write_operation_id).has_value());
+    EXPECT_TRUE(dm_().Exist(key));
 }
 
 TEST_F(DataManagerContractTest, WriteCommitRejectsInvalidArguments) {
-    auto empty_key = dm().WriteCommit("", generate_uuid());
+    auto empty_key = dm_().WriteCommit("", generate_uuid());
     ASSERT_FALSE(empty_key.has_value());
     EXPECT_EQ(empty_key.error(), ErrorCode::INVALID_PARAMS);
 
-    auto zero_token = dm().WriteCommit("contract_commit_zero", UUID{0, 0});
+    auto zero_token = dm_().WriteCommit("contract_commit_zero", UUID{0, 0});
     ASSERT_FALSE(zero_token.has_value());
     EXPECT_EQ(zero_token.error(), ErrorCode::INVALID_PARAMS);
 }
 
 TEST_F(DataManagerContractTest, WriteCommitWithoutPreWriteFails) {
-    auto result = dm().WriteCommit("contract_commit_orphan", generate_uuid());
+    auto result = dm_().WriteCommit("contract_commit_orphan", generate_uuid());
     ASSERT_FALSE(result.has_value());
-    EXPECT_FALSE(dm().Exist("contract_commit_orphan"));
+    EXPECT_FALSE(dm_().Exist("contract_commit_orphan"));
 }
 
 TEST_F(DataManagerContractTest, WriteRevokeReleasesTheLease) {
     const std::string key = "contract_revoke";
-    auto pre = dm().PreWrite(key, 128);
+    auto pre = dm_().PreWrite(key, 128);
     ASSERT_TRUE(pre.has_value());
 
-    ASSERT_TRUE(dm().WriteRevoke(key, pre->write_operation_id).has_value());
-    EXPECT_FALSE(dm().Exist(key));
+    ASSERT_TRUE(dm_().WriteRevoke(key, pre->write_operation_id).has_value());
+    EXPECT_FALSE(dm_().Exist(key));
 
     // The key is writable again.
-    auto again = dm().PreWrite(key, 128);
+    auto again = dm_().PreWrite(key, 128);
     ASSERT_TRUE(again.has_value());
-    ASSERT_TRUE(dm().WriteRevoke(key, again->write_operation_id).has_value());
+    ASSERT_TRUE(dm_().WriteRevoke(key, again->write_operation_id).has_value());
 }
 
 TEST_F(DataManagerContractTest, WriteRevokeIsIdempotentForUnknownKey) {
-    auto result = dm().WriteRevoke("contract_revoke_absent", generate_uuid());
+    auto result = dm_().WriteRevoke("contract_revoke_absent", generate_uuid());
     EXPECT_TRUE(result.has_value())
         << "revoking a lease that does not exist must be a no-op success";
 }
 
 TEST_F(DataManagerContractTest, WriteRevokeRejectsForeignToken) {
     const std::string key = "contract_revoke_token";
-    auto pre = dm().PreWrite(key, 128);
+    auto pre = dm_().PreWrite(key, 128);
     ASSERT_TRUE(pre.has_value());
 
-    auto wrong = dm().WriteRevoke(key, generate_uuid());
+    auto wrong = dm_().WriteRevoke(key, generate_uuid());
     ASSERT_FALSE(wrong.has_value());
     EXPECT_EQ(wrong.error(), ErrorCode::INVALID_WRITE);
 
     // The original lease is untouched, so its own commit still works.
-    ASSERT_TRUE(dm().WriteCommit(key, pre->write_operation_id).has_value());
+    ASSERT_TRUE(dm_().WriteCommit(key, pre->write_operation_id).has_value());
 }
 
 // ===========================================================================
@@ -1109,10 +1112,10 @@ TEST_F(DataManagerContractTest, WriteRevokeRejectsForeignToken) {
 
 TEST_F(DataManagerContractTest, PinKeyReturnsUsableAddressAndRefCounts) {
     const std::string key = "contract_pin";
-    const std::string payload = MakePayload(512);
-    ASSERT_TRUE(Put(key, payload).has_value());
+    const std::string payload = make_payload_(512);
+    ASSERT_TRUE(put_(key, payload).has_value());
 
-    auto first = dm().PinKey(key);
+    auto first = dm_().PinKey(key);
     ASSERT_TRUE(first.has_value()) << toString(first.error());
     EXPECT_NE(first->remote_buffer.addr, 0U);
     EXPECT_EQ(first->remote_buffer.size, payload.size());
@@ -1122,74 +1125,74 @@ TEST_F(DataManagerContractTest, PinKeyReturnsUsableAddressAndRefCounts) {
         payload);
 
     // Second pin on the same replica reuses the token and bumps the refcount.
-    auto second = dm().PinKey(key);
+    auto second = dm_().PinKey(key);
     ASSERT_TRUE(second.has_value());
     EXPECT_EQ(second->read_operation_id, first->read_operation_id);
 
     // Two unpins are needed to release it.
-    ASSERT_TRUE(dm().UnPinKey(key, first->read_operation_id).has_value());
-    ASSERT_TRUE(dm().UnPinKey(key, first->read_operation_id).has_value());
+    ASSERT_TRUE(dm_().UnPinKey(key, first->read_operation_id).has_value());
+    ASSERT_TRUE(dm_().UnPinKey(key, first->read_operation_id).has_value());
 }
 
 TEST_F(DataManagerContractTest, PinKeyOnMissingKeyReturnsObjectNotFound) {
-    auto pin = dm().PinKey("contract_pin_absent");
+    auto pin = dm_().PinKey("contract_pin_absent");
     ASSERT_FALSE(pin.has_value());
     EXPECT_EQ(pin.error(), ErrorCode::OBJECT_NOT_FOUND);
 }
 
 TEST_F(DataManagerContractTest, PinKeyRejectsEmptyKey) {
-    auto pin = dm().PinKey("");
+    auto pin = dm_().PinKey("");
     ASSERT_FALSE(pin.has_value());
     EXPECT_EQ(pin.error(), ErrorCode::INVALID_PARAMS);
 }
 
 TEST_F(DataManagerContractTest, UnPinKeyRejectsForeignToken) {
     const std::string key = "contract_unpin_token";
-    ASSERT_TRUE(Put(key, MakePayload(64)).has_value());
-    auto pin = dm().PinKey(key);
+    ASSERT_TRUE(put_(key, make_payload_(64)).has_value());
+    auto pin = dm_().PinKey(key);
     ASSERT_TRUE(pin.has_value());
 
-    auto wrong = dm().UnPinKey(key, generate_uuid());
+    auto wrong = dm_().UnPinKey(key, generate_uuid());
     ASSERT_FALSE(wrong.has_value());
     EXPECT_EQ(wrong.error(), ErrorCode::INVALID_READ);
 
-    ASSERT_TRUE(dm().UnPinKey(key, pin->read_operation_id).has_value());
+    ASSERT_TRUE(dm_().UnPinKey(key, pin->read_operation_id).has_value());
 }
 
 TEST_F(DataManagerContractTest, UnPinKeyIsIdempotentWithoutLease) {
     const std::string key = "contract_unpin_absent";
-    ASSERT_TRUE(Put(key, MakePayload(64)).has_value());
+    ASSERT_TRUE(put_(key, make_payload_(64)).has_value());
     // Never pinned: unpinning is a no-op success.
-    EXPECT_TRUE(dm().UnPinKey(key, generate_uuid()).has_value());
+    EXPECT_TRUE(dm_().UnPinKey(key, generate_uuid()).has_value());
 }
 
 TEST_F(DataManagerContractTest, UnPinKeyRejectsInvalidArguments) {
-    auto empty_key = dm().UnPinKey("", generate_uuid());
+    auto empty_key = dm_().UnPinKey("", generate_uuid());
     ASSERT_FALSE(empty_key.has_value());
     EXPECT_EQ(empty_key.error(), ErrorCode::INVALID_PARAMS);
 
-    auto zero_token = dm().UnPinKey("contract_unpin_zero", UUID{0, 0});
+    auto zero_token = dm_().UnPinKey("contract_unpin_zero", UUID{0, 0});
     ASSERT_FALSE(zero_token.has_value());
     EXPECT_EQ(zero_token.error(), ErrorCode::INVALID_PARAMS);
 }
 
 TEST_F(DataManagerContractTest, PinnedDataStaysReadableAfterDelete) {
     const std::string key = "contract_pin_delete";
-    const std::string payload = MakePayload(1024);
-    ASSERT_TRUE(Put(key, payload).has_value());
+    const std::string payload = make_payload_(1024);
+    ASSERT_TRUE(put_(key, payload).has_value());
 
-    auto pin = dm().PinKey(key);
+    auto pin = dm_().PinKey(key);
     ASSERT_TRUE(pin.has_value());
 
-    ASSERT_TRUE(dm().Delete(key).has_value());
-    EXPECT_FALSE(dm().Exist(key));
+    ASSERT_TRUE(dm_().Delete(key).has_value());
+    EXPECT_FALSE(dm_().Exist(key));
 
     // The lease keeps the physical resource alive.
     EXPECT_EQ(
         std::string(reinterpret_cast<const char*>(pin->remote_buffer.addr),
                     payload.size()),
         payload);
-    EXPECT_TRUE(dm().UnPinKey(key, pin->read_operation_id).has_value());
+    EXPECT_TRUE(dm_().UnPinKey(key, pin->read_operation_id).has_value());
 }
 
 // ===========================================================================
@@ -1205,14 +1208,14 @@ TEST_F(DataManagerContractTest, ReadRemoteDataAsyncMissingKeyIsNotFound) {
     dest.push_back(desc);
 
     auto result = async_simple::coro::syncAwait(
-        dm().ReadRemoteDataAsync("contract_remote_absent", dest));
+        dm_().ReadRemoteDataAsync("contract_remote_absent", dest));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::OBJECT_NOT_FOUND);
 }
 
 TEST_F(DataManagerContractTest, ReadRemoteDataAsyncRejectsInvalidBuffers) {
     const std::string key = "contract_remote_invalid";
-    ASSERT_TRUE(Put(key, MakePayload(64)).has_value());
+    ASSERT_TRUE(put_(key, make_payload_(64)).has_value());
 
     std::vector<RemoteBufferDesc> dest;
     RemoteBufferDesc desc;
@@ -1222,7 +1225,7 @@ TEST_F(DataManagerContractTest, ReadRemoteDataAsyncRejectsInvalidBuffers) {
     dest.push_back(desc);
 
     auto result =
-        async_simple::coro::syncAwait(dm().ReadRemoteDataAsync(key, dest));
+        async_simple::coro::syncAwait(dm_().ReadRemoteDataAsync(key, dest));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
 }
@@ -1236,16 +1239,16 @@ TEST_F(DataManagerContractTest, TransferDataAsyncRejectsInvalidPeerBuffers) {
     desc.size = 0;
     peers.push_back(desc);
 
-    auto result = AwaitVoidFuture(dm().TransferDataAsync(
+    auto result = AwaitVoidFuture(dm_().TransferDataAsync(
         local.data(), local.size(), peers, Transport::TransferRequest::WRITE));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
 }
 
 TEST_F(DataManagerContractTest, GetCoroExecutorIsNeverNull) {
-    EXPECT_NE(dm().GetCoroExecutor(), nullptr);
-    dm().Stop();
-    EXPECT_NE(dm().GetCoroExecutor(), nullptr)
+    EXPECT_NE(dm_().GetCoroExecutor(), nullptr);
+    dm_().Stop();
+    EXPECT_NE(dm_().GetCoroExecutor(), nullptr)
         << "GetCoroExecutor must stay callable after Stop()";
 }
 
@@ -1255,28 +1258,28 @@ TEST_F(DataManagerContractTest, GetCoroExecutorIsNeverNull) {
 
 TEST_F(DataManagerContractTest, RectifyReadRouteFiresOnlyOnLocalMiss) {
     const std::string present = "contract_rectify_present";
-    ASSERT_TRUE(Put(present, MakePayload(64)).has_value());
+    ASSERT_TRUE(put_(present, make_payload_(64)).has_value());
 
-    dm().RectifyReadRoute(present);
-    EXPECT_EQ(recorder().RectifyCount(), 0U)
+    dm_().RectifyReadRoute(present);
+    EXPECT_EQ(recorder_().RectifyCount(), 0U)
         << "a key that exists locally must not be rectified";
 
-    dm().RectifyReadRoute("contract_rectify_absent");
-    EXPECT_EQ(recorder().RectifyCount(), 1U);
+    dm_().RectifyReadRoute("contract_rectify_absent");
+    EXPECT_EQ(recorder_().RectifyCount(), 1U);
 }
 
 TEST_F(DataManagerContractTest, SetRectifyCallbackReplacesAndDisables) {
     std::atomic<int> calls{0};
-    dm().SetRectifyCallback(
+    dm_().SetRectifyCallback(
         [&](std::string_view, std::optional<UUID>) { calls.fetch_add(1); });
-    dm().RectifyReadRoute("contract_rectify_a");
+    dm_().RectifyReadRoute("contract_rectify_a");
     EXPECT_EQ(calls.load(), 1);
     // The original recorder callback has been replaced, not chained.
-    EXPECT_EQ(recorder().RectifyCount(), 0U);
+    EXPECT_EQ(recorder_().RectifyCount(), 0U);
 
     // An empty function disables rectification without crashing.
     dm().SetRectifyCallback({});
-    dm().RectifyReadRoute("contract_rectify_b");
+    dm_().RectifyReadRoute("contract_rectify_b");
     EXPECT_EQ(calls.load(), 1);
 }
 
@@ -1287,64 +1290,64 @@ TEST_F(DataManagerContractTest, SetRectifyCallbackReplacesAndDisables) {
 TEST_F(DataManagerContractTest, LeaseDrainKeepsCompletionOperationsAvailable) {
     const std::string read_key = "contract_drain_read";
     const std::string write_key = "contract_drain_write";
-    ASSERT_TRUE(Put(read_key, MakePayload(64)).has_value());
-    auto pin = dm().PinKey(read_key);
+    ASSERT_TRUE(put_(read_key, make_payload_(64)).has_value());
+    auto pin = dm_().PinKey(read_key);
     ASSERT_TRUE(pin.has_value());
-    auto pre = dm().PreWrite(write_key, 64);
+    auto pre = dm_().PreWrite(write_key, 64);
     ASSERT_TRUE(pre.has_value());
 
     std::promise<void> started;
     auto drained = std::async(std::launch::async, [&] {
         started.set_value();
-        dm().WaitForLeaseDrain();
+        dm_().WaitForLeaseDrain();
     });
     started.get_future().wait();
     EXPECT_EQ(drained.wait_for(std::chrono::milliseconds(50)),
               std::future_status::timeout);
 
     EXPECT_TRUE(
-        dm().WriteCommit(write_key, pre->write_operation_id).has_value());
+        dm_().WriteCommit(write_key, pre->write_operation_id).has_value());
     // Also release the lease if a broken drain closed commit admission.
     EXPECT_TRUE(
-        dm().WriteRevoke(write_key, pre->write_operation_id).has_value());
+        dm_().WriteRevoke(write_key, pre->write_operation_id).has_value());
     EXPECT_EQ(drained.wait_for(std::chrono::milliseconds(50)),
               std::future_status::timeout);
-    EXPECT_TRUE(dm().UnPinKey(read_key, pin->read_operation_id).has_value());
+    EXPECT_TRUE(dm_().UnPinKey(read_key, pin->read_operation_id).has_value());
     EXPECT_EQ(drained.wait_for(std::chrono::seconds(2)),
               std::future_status::ready);
     drained.get();
 
-    EXPECT_TRUE(dm().Exist(write_key));
-    dm().WaitForLeaseDrain();
+    EXPECT_TRUE(dm_().Exist(write_key));
+    dm_().WaitForLeaseDrain();
 }
 
 TEST_F(DataManagerContractTest, StopAndDestroyAreIdempotent) {
-    ASSERT_TRUE(Put("contract_stop", MakePayload(64)).has_value());
-    dm().Stop();
-    dm().Stop();
-    dm().Destroy();
-    dm().Destroy();
+    ASSERT_TRUE(put_("contract_stop", make_payload_(64)).has_value());
+    dm_().Stop();
+    dm_().Stop();
+    dm_().Destroy();
+    dm_().Destroy();
     // The ManagerEnv destructor calls both again; reaching TearDown without a
     // crash or a hang is the assertion.
 }
 
 TEST_F(DataManagerContractTest, MutatingApisFailAfterStop) {
     const std::string key = "contract_after_stop";
-    ASSERT_TRUE(Put(key, MakePayload(64)).has_value());
-    dm().Stop();
+    ASSERT_TRUE(put_(key, make_payload_(64)).has_value());
+    dm_().Stop();
 
-    const std::string payload = MakePayload(64);
-    auto put = Put("contract_after_stop_new", payload);
+    const std::string payload = make_payload_(64);
+    auto put = put_("contract_after_stop_new", payload);
     EXPECT_FALSE(put.has_value()) << "Put must not succeed after Stop()";
 
-    auto pre = dm().PreWrite("contract_after_stop_pre", 64);
+    auto pre = dm_().PreWrite("contract_after_stop_pre", 64);
     EXPECT_FALSE(pre.has_value()) << "PreWrite must not succeed after Stop()";
 
-    auto regex = dm().RemoveByRegex(std::regex("after_stop"));
+    auto regex = dm_().RemoveByRegex(std::regex("after_stop"));
     ASSERT_FALSE(regex.has_value());
     EXPECT_EQ(regex.error(), ErrorCode::SHUTTING_DOWN);
 
-    auto remove_all = dm().RemoveAll();
+    auto remove_all = dm_().RemoveAll();
     EXPECT_FALSE(remove_all.has_value())
         << "RemoveAll must report shutdown after Stop()";
     EXPECT_EQ(remove_all.error(), ErrorCode::SHUTTING_DOWN);
@@ -1356,53 +1359,53 @@ TEST_F(DataManagerContractTest, MutatingApisFailAfterStop) {
 // RectifyReadRoute would then ask Master to drop a perfectly good replica.
 TEST_F(DataManagerContractTest, CommittedDataStaysVisibleAfterStop) {
     const std::string key = "contract_visible_after_stop";
-    ASSERT_TRUE(Put(key, MakePayload(256)).has_value());
-    const auto tier_ids_before = dm().GetReplicaTierIds(key);
+    ASSERT_TRUE(put_(key, make_payload_(256)).has_value());
+    const auto tier_ids_before = dm_().GetReplicaTierIds(key);
     ASSERT_EQ(tier_ids_before.size(), 1U);
 
-    dm().Stop();
+    dm_().Stop();
 
-    EXPECT_TRUE(dm().Exist(key));
-    EXPECT_EQ(dm().GetReplicaTierIds(key), tier_ids_before);
+    EXPECT_TRUE(dm_().Exist(key));
+    EXPECT_EQ(dm_().GetReplicaTierIds(key), tier_ids_before);
 
-    const size_t rectifies_before = recorder().RectifyCount();
-    dm().RectifyReadRoute(key);
-    EXPECT_EQ(recorder().RectifyCount(), rectifies_before)
+    const size_t rectifies_before = recorder_().RectifyCount();
+    dm_().RectifyReadRoute(key);
+    EXPECT_EQ(recorder_().RectifyCount(), rectifies_before)
         << "shutting down must not be mistaken for a local miss";
 }
 
 TEST_F(DataManagerContractTest, UnwaitedPutHandleDestructionDoesNotBlockStop) {
-    const std::string payload = MakePayload(4096);
+    const std::string payload = make_payload_(4096);
     std::vector<Slice> slices = {
         {const_cast<char*>(payload.data()), payload.size()}};
 
     {
-        auto handle = dm().Put("contract_unwaited", slices);
+        auto handle = dm_().Put("contract_unwaited", slices);
         ASSERT_TRUE(handle.has_value());
         // Deliberately dropped without Wait().
     }
 
     const auto start = std::chrono::steady_clock::now();
-    dm().Stop();
+    dm_().Stop();
     const auto elapsed = std::chrono::steady_clock::now() - start;
     EXPECT_LT(elapsed, std::chrono::seconds(10))
         << "Stop() must not wait forever for a handle the caller never ran";
 }
 
 TEST_F(DataManagerContractTest, WaitAfterStopCompletesWithAnError) {
-    const std::string payload = MakePayload(4096);
+    const std::string payload = make_payload_(4096);
     std::vector<Slice> slices = {
         {const_cast<char*>(payload.data()), payload.size()}};
-    auto handle = dm().Put("contract_wait_after_stop", slices);
+    auto handle = dm_().Put("contract_wait_after_stop", slices);
     ASSERT_TRUE(handle.has_value());
 
-    dm().Stop();
+    dm_().Stop();
 
     // Must terminate (not hang) and must not report success: the object was
     // never committed.
     auto waited = handle.value()->Wait();
     EXPECT_FALSE(waited.has_value());
-    EXPECT_FALSE(dm().Exist("contract_wait_after_stop"));
+    EXPECT_FALSE(dm_().Exist("contract_wait_after_stop"));
 }
 
 // ===========================================================================
@@ -1411,9 +1414,9 @@ TEST_F(DataManagerContractTest, WaitAfterStopCompletesWithAnError) {
 
 class DataManagerTieredContractTest : public DataManagerContractTest {
    protected:
-    void SetUp() override { SetUpWith(kSmallDramPlusStorageTiers); }
+    void SetUp() override { set_up_with_(SMALL_DRAM_PLUS_STORAGE_TIERS); }
 
-    UUID DramTierId() {
+    UUID dram_tier_id_() {
         for (const auto& view : env_->manager->GetTierViews()) {
             if (view.type == MemoryType::DRAM) return view.id;
         }
@@ -1421,7 +1424,7 @@ class DataManagerTieredContractTest : public DataManagerContractTest {
         return UUID{0, 0};
     }
 
-    UUID StorageTierId() {
+    UUID storage_tier_id_() {
         for (const auto& view : env_->manager->GetTierViews()) {
             if (view.type == MemoryType::NVME) return view.id;
         }
@@ -1433,15 +1436,15 @@ class DataManagerTieredContractTest : public DataManagerContractTest {
 TEST_F(DataManagerTieredContractTest, TierViewsCoverEveryConfiguredTier) {
     auto views = env_->manager->GetTierViews();
     ASSERT_EQ(views.size(), 2U);
-    EXPECT_NE(DramTierId(), StorageTierId());
+    EXPECT_NE(dram_tier_id_(), storage_tier_id_());
     for (const auto& view : views) {
         EXPECT_EQ(view.GetName(), MakeTierSegmentName(view.id));
     }
 }
 
 TEST_F(DataManagerTieredContractTest, SlowTierIsReportedAsItsOwnMedium) {
-    UUID dram = DramTierId();
-    UUID storage = StorageTierId();
+    UUID dram = dram_tier_id_();
+    UUID storage = storage_tier_id_();
     for (const auto& view : env_->manager->GetTierViews()) {
         if (view.id == dram) {
             EXPECT_EQ(view.type, MemoryType::DRAM);
@@ -1461,15 +1464,15 @@ TEST_F(DataManagerTieredContractTest, SlowTierIsReportedAsItsOwnMedium) {
 // a much larger slow tier is configured and free.
 TEST_F(DataManagerTieredContractTest, LocalWritesLandOnTheFastTierOnly) {
     const std::string key = "contract_tiered_placement";
-    const std::string payload = MakePayload(4096);
+    const std::string payload = make_payload_(4096);
     std::vector<Slice> slices = {
         {const_cast<char*>(payload.data()), payload.size()}};
     auto handle = env_->manager->Put(key, slices);
     ASSERT_TRUE(handle.has_value()) << toString(handle.error());
     ASSERT_TRUE(handle.value()->Wait().has_value());
 
-    const UUID dram = DramTierId();
-    const UUID storage = StorageTierId();
+    const UUID dram = dram_tier_id_();
+    const UUID storage = storage_tier_id_();
     EXPECT_TRUE(env_->manager->Exist(key, dram));
     EXPECT_FALSE(env_->manager->Exist(key, storage));
 
@@ -1491,7 +1494,7 @@ TEST_F(DataManagerTieredContractTest, LocalWritesLandOnTheFastTierOnly) {
 }
 
 TEST_F(DataManagerTieredContractTest, ForEachKeyBatchReportsTheHoldingTier) {
-    const std::string payload = MakePayload(1024);
+    const std::string payload = make_payload_(1024);
     for (int i = 0; i < 4; ++i) {
         const std::string key = "contract_tiered_walk_" + std::to_string(i);
         std::vector<Slice> slices = {
@@ -1511,14 +1514,14 @@ TEST_F(DataManagerTieredContractTest, ForEachKeyBatchReportsTheHoldingTier) {
     // actually holds the bytes, not merely the key.
     EXPECT_EQ(seen.size(), 4U);
     for (const auto& entry : seen) {
-        EXPECT_EQ(entry.tier_id, DramTierId());
+        EXPECT_EQ(entry.tier_id, dram_tier_id_());
         EXPECT_EQ(entry.size, payload.size());
     }
 }
 
 TEST_F(DataManagerTieredContractTest, PreWriteRejectsNonAddressableTier) {
     const std::string key = "contract_tiered_prewrite";
-    auto result = env_->manager->PreWrite(key, 4096, StorageTierId());
+    auto result = env_->manager->PreWrite(key, 4096, storage_tier_id_());
 
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
@@ -1547,7 +1550,7 @@ class DataManagerDecayTest : public DataManagerContractTest {
    protected:
     void SetUp() override {
         // Two 1 MiB blocks must fit without alignment padding before reclaim.
-        SetUpWith(R"({
+        set_up_with_(R"({
             "tiers": [{"type": "DRAM", "capacity": "2MB",
                        "alignment": 1, "priority": 10}],
             "block_index": {"sketch_capacity": 1, "band_warm_threshold": 7}
@@ -1557,14 +1560,14 @@ class DataManagerDecayTest : public DataManagerContractTest {
 
 TEST_F(DataManagerDecayTest, WorkerDemotesBeforeTheNextAllocationFailure) {
     const std::string payload(1u << 20, 'x');
-    ASSERT_TRUE(Put("old", payload));
-    for (int i = 0; i < 8; ++i) ASSERT_TRUE(Get("old", payload.size()));
-    ASSERT_TRUE(Put("new", payload));  // Tenth increment triggers decay.
-    ASSERT_TRUE(dm().Exist("old"));
-    ASSERT_TRUE(dm().Exist("new"));
+    ASSERT_TRUE(put_("old", payload));
+    for (int i = 0; i < 8; ++i) ASSERT_TRUE(get_("old", payload.size()));
+    ASSERT_TRUE(put_("new", payload));  // Tenth increment triggers decay.
+    ASSERT_TRUE(dm_().Exist("old"));
+    ASSERT_TRUE(dm_().Exist("new"));
 
     // Observe the real worker without helping it or touching either key.
-    auto* index = dm().tilers_.by_priority.front()->Index();
+    auto* index = dm_().tilers_.by_priority.front()->Index();
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(2);
     for (;;) {
@@ -1574,10 +1577,10 @@ TEST_F(DataManagerDecayTest, WorkerDemotesBeforeTheNextAllocationFailure) {
         ASSERT_LT(std::chrono::steady_clock::now(), deadline);
         std::this_thread::yield();
     }
-    ASSERT_TRUE(Put("next", payload));
-    EXPECT_FALSE(dm().Exist("old"));
-    EXPECT_TRUE(dm().Exist("new"));
-    EXPECT_TRUE(dm().Exist("next"));
+    ASSERT_TRUE(put_("next", payload));
+    EXPECT_FALSE(dm_().Exist("old"));
+    EXPECT_TRUE(dm_().Exist("new"));
+    EXPECT_TRUE(dm_().Exist("next"));
 }
 
 /**
@@ -1587,9 +1590,9 @@ TEST_F(DataManagerDecayTest, WorkerDemotesBeforeTheNextAllocationFailure) {
  */
 class DataManagerEvictionContractTest : public DataManagerContractTest {
    protected:
-    void SetUp() override { SetUpWith(kTinyDramPlusStorageTiers); }
+    void SetUp() override { set_up_with_(TINY_DRAM_PLUS_STORAGE_TIERS); }
 
-    UUID DramTierId() {
+    UUID dram_tier_id_() {
         for (const auto& view : env_->manager->GetTierViews()) {
             if (view.type == MemoryType::DRAM) return view.id;
         }
@@ -1597,7 +1600,7 @@ class DataManagerEvictionContractTest : public DataManagerContractTest {
         return UUID{0, 0};
     }
 
-    UUID StorageTierId() {
+    UUID storage_tier_id_() {
         for (const auto& view : env_->manager->GetTierViews()) {
             if (view.type == MemoryType::NVME) return view.id;
         }
@@ -1606,65 +1609,67 @@ class DataManagerEvictionContractTest : public DataManagerContractTest {
     }
 
     /** Write `count` blocks of `size` bytes, stopping at the first failure. */
-    size_t FillFastTier(size_t size, size_t count, const std::string& prefix) {
+    size_t fill_fast_tier_(size_t size, size_t count,
+                           const std::string& prefix) {
         size_t written = 0;
         for (size_t i = 0; i < count; ++i) {
             const std::string payload(size, static_cast<char>('a' + (i % 26)));
-            if (!Put(prefix + std::to_string(i), payload).has_value()) break;
+            if (!put_(prefix + std::to_string(i), payload).has_value()) break;
             ++written;
         }
-        dm().DrainForTest();
+        dm_().drain_for_test_();
         return written;
     }
 };
 
 TEST_F(DataManagerEvictionContractTest, FullFastTierReclaimsSpace) {
-    constexpr size_t kBlock = 256 * 1024;
-    const size_t written = FillFastTier(kBlock, 24, "evict_fill_");
+    constexpr size_t BLOCK = 256 * 1024;
+    const size_t written = fill_fast_tier_(BLOCK, 24, "evict_fill_");
     ASSERT_GT(written, 4U) << "the tier should have taken several blocks";
 
-    const std::string payload(kBlock, 'z');
-    auto extra = Put("evict_new_key", payload);
+    const std::string payload(BLOCK, 'z');
+    auto extra = put_("evict_new_key", payload);
 
     ASSERT_TRUE(extra.has_value()) << toString(extra.error());
-    EXPECT_TRUE(dm().Exist("evict_new_key"));
-    auto got = Get("evict_new_key", payload.size());
+    EXPECT_TRUE(dm_().Exist("evict_new_key"));
+    auto got = get_("evict_new_key", payload.size());
     ASSERT_TRUE(got.has_value());
     EXPECT_EQ(*got, payload);
-    EXPECT_FALSE(dm().Exist("evict_new_key", StorageTierId()));
+    EXPECT_FALSE(dm_().Exist("evict_new_key", storage_tier_id_()));
 }
 
 // Reclaim chooses what to drop; it must never damage what it keeps. Every key
 // still visible after a run of reclaiming writes has to read back byte-exact.
 TEST_F(DataManagerEvictionContractTest, SurvivorsRemainReadableAfterReclaim) {
-    constexpr size_t kBlock = 256 * 1024;
-    const size_t written = FillFastTier(kBlock, 24, "evict_survivor_");
+    constexpr size_t BLOCK = 256 * 1024;
+    const size_t written = fill_fast_tier_(BLOCK, 24, "evict_survivor_");
     ASSERT_GT(written, 4U);
 
     size_t rounds_written = 0;
     for (size_t round = 0; round < 8; ++round) {
-        const std::string payload(kBlock, static_cast<char>('A' + round));
-        if (!Put("evict_round_" + std::to_string(round), payload).has_value()) {
+        const std::string payload(BLOCK, static_cast<char>('A' + round));
+        if (!put_("evict_round_" + std::to_string(round), payload)
+                 .has_value()) {
             break;
         }
         ++rounds_written;
     }
-    dm().DrainForTest();
+    dm_().drain_for_test_();
     ASSERT_GT(rounds_written, 0U);
 
     for (size_t i = 0; i < written; ++i) {
         const std::string key = "evict_survivor_" + std::to_string(i);
-        if (!dm().Exist(key)) continue;  // reclaimed, which is allowed
-        const std::string expected(kBlock, static_cast<char>('a' + (i % 26)));
-        auto got = Get(key, kBlock);
+        if (!dm_().Exist(key)) continue;  // reclaimed, which is allowed
+        const std::string expected(BLOCK, static_cast<char>('a' + (i % 26)));
+        auto got = get_(key, BLOCK);
         ASSERT_TRUE(got.has_value()) << key << " is visible but unreadable";
         EXPECT_EQ(*got, expected) << key << " was corrupted by reclaim";
     }
     for (size_t round = 0; round < rounds_written; ++round) {
         const std::string key = "evict_round_" + std::to_string(round);
-        if (!dm().Exist(key)) continue;
-        const std::string expected(kBlock, static_cast<char>('A' + round));
-        auto got = Get(key, kBlock);
+        if (!dm_().Exist(key)) continue;
+        const std::string expected(BLOCK, static_cast<char>('A' + round));
+        auto got = get_(key, BLOCK);
         ASSERT_TRUE(got.has_value()) << key;
         EXPECT_EQ(*got, expected) << key << " was corrupted by reclaim";
     }
@@ -1675,39 +1680,39 @@ TEST_F(DataManagerEvictionContractTest, SurvivorsRemainReadableAfterReclaim) {
 // would only know commit order and would move the older -- read -- key off the
 // fast tier first, which is exactly the failure this pins.
 TEST_F(DataManagerEvictionContractTest, ReadKeysOutliveUnreadOnesUnderReclaim) {
-    constexpr size_t kBlock = 256 * 1024;
-    const std::string warm_payload = MakePayload(kBlock, 'w');
-    const std::string cold_payload = MakePayload(kBlock, 'c');
-    ASSERT_TRUE(Put("evict_warm", warm_payload).has_value());
-    ASSERT_TRUE(Put("evict_cold", cold_payload).has_value());
+    constexpr size_t BLOCK = 256 * 1024;
+    const std::string warm_payload = make_payload_(BLOCK, 'w');
+    const std::string cold_payload = make_payload_(BLOCK, 'c');
+    ASSERT_TRUE(put_("evict_warm", warm_payload).has_value());
+    ASSERT_TRUE(put_("evict_cold", cold_payload).has_value());
 
     for (int i = 0; i < 12; ++i) {
-        auto got = Get("evict_warm", kBlock);
+        auto got = get_("evict_warm", BLOCK);
         ASSERT_TRUE(got.has_value()) << toString(got.error());
     }
-    dm().DrainForTest();
+    dm_().drain_for_test_();
 
     // Just enough pressure to force a handful of demotions. Filling harder
     // would push both keys off the fast tier and the comparison would say
     // nothing.
-    const size_t written = FillFastTier(kBlock, 14, "evict_pressure_");
+    const size_t written = fill_fast_tier_(BLOCK, 14, "evict_pressure_");
     ASSERT_GT(written, 0U);
-    dm().DrainForTest();
+    dm_().drain_for_test_();
 
-    const UUID fast = DramTierId();
-    EXPECT_TRUE(dm().Exist("evict_warm", fast))
+    const UUID fast = dram_tier_id_();
+    EXPECT_TRUE(dm_().Exist("evict_warm", fast))
         << "the read key left the fast tier, so reads are not reaching the "
            "placement policy -- its LRU only knows commit order";
-    ASSERT_FALSE(dm().GetReplicaTierIds("evict_warm").empty())
+    ASSERT_FALSE(dm_().GetReplicaTierIds("evict_warm").empty())
         << "the key that was read 12 times was reclaimed";
-    auto warm = Get("evict_warm", kBlock);
+    auto warm = get_("evict_warm", BLOCK);
     ASSERT_TRUE(warm.has_value());
     EXPECT_EQ(*warm, warm_payload);
 
     // Tier-local reclaim can drop the last replica before offload completes.
     // Reads and replica listings must agree on whether the cold key survived.
-    const bool cold_survives = !dm().GetReplicaTierIds("evict_cold").empty();
-    auto cold = Get("evict_cold", kBlock);
+    const bool cold_survives = !dm_().GetReplicaTierIds("evict_cold").empty();
+    auto cold = get_("evict_cold", BLOCK);
     if (cold_survives) {
         ASSERT_TRUE(cold.has_value()) << toString(cold.error());
         EXPECT_EQ(*cold, cold_payload);
@@ -1725,30 +1730,30 @@ TEST_F(DataManagerEvictionContractTest, ReadKeysOutliveUnreadOnesUnderReclaim) {
  */
 class DataManagerNoEvictContractTest : public DataManagerEvictionContractTest {
    protected:
-    void SetUp() override { SetUpWith(kTinyDramNoEvictTiers); }
+    void SetUp() override { set_up_with_(TINY_DRAM_NO_EVICT_TIERS); }
 };
 
 // With reclaim disabled, a full fast tier is simply full: no victim is chosen,
 // nothing is evicted, and the write fails rather than silently landing on the
 // slow tier.
 TEST_F(DataManagerNoEvictContractTest, ExhaustionIsReportedWhenEvictIsOff) {
-    constexpr size_t kBlock = 256 * 1024;
-    const size_t written = FillFastTier(kBlock, 64, "noevict_fill_");
+    constexpr size_t BLOCK = 256 * 1024;
+    const size_t written = fill_fast_tier_(BLOCK, 64, "noevict_fill_");
     ASSERT_GT(written, 4U);
 
-    const std::string payload(kBlock, 'z');
-    auto extra = Put("noevict_new_key", payload);
+    const std::string payload(BLOCK, 'z');
+    auto extra = put_("noevict_new_key", payload);
     ASSERT_FALSE(extra.has_value())
         << "reclaim is disabled, so exhaustion must be reported";
     EXPECT_EQ(extra.error(), ErrorCode::NO_AVAILABLE_HANDLE);
 
     // And nothing was thrown away to make room.
     for (size_t i = 0; i < written; ++i) {
-        EXPECT_TRUE(dm().Exist("noevict_fill_" + std::to_string(i)))
+        EXPECT_TRUE(dm_().Exist("noevict_fill_" + std::to_string(i)))
             << "block " << i << " was evicted even though try_evict is false";
     }
     // Nor did it quietly land on the slow tier.
-    EXPECT_FALSE(dm().Exist("noevict_new_key"));
+    EXPECT_FALSE(dm_().Exist("noevict_new_key"));
 }
 
 }  // namespace mooncake

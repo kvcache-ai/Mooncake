@@ -24,12 +24,13 @@ class RuntimeConfigStore {
     void updateReadConfig(const Json::Value& json);
 
    private:
-    static bool applyPatch(P2PWriteRouteConfig& config,
-                           const Json::Value& json);
-    static void applyPatch(P2PReadRouteConfig& config, const Json::Value& json);
+    static bool apply_patch_(P2PWriteRouteConfig& config,
+                             const Json::Value& json);
+    static void apply_patch_(P2PReadRouteConfig& config,
+                             const Json::Value& json);
 
-    static Json::Value toJson(const P2PWriteRouteConfig& config);
-    static Json::Value toJson(const P2PReadRouteConfig& config);
+    static Json::Value to_json_(const P2PWriteRouteConfig& config);
+    static Json::Value to_json_(const P2PReadRouteConfig& config);
 
     mutable std::shared_mutex mu_;
     P2PWriteRouteConfig write_;

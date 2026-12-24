@@ -325,14 +325,14 @@ class StandbyStateMachine {
     /**
      * @brief Check if a transition is valid and get new state
      */
-    StateTransitionResult ValidateTransition(StandbyState from,
-                                             StandbyEvent event) const;
+    StateTransitionResult validate_transition_(StandbyState from,
+                                               StandbyEvent event) const;
 
     /**
      * @brief Notify all registered callbacks
      */
-    void NotifyCallbacks(StandbyState old_state, StandbyState new_state,
-                         StandbyEvent event);
+    void notify_callbacks_(StandbyState old_state, StandbyState new_state,
+                           StandbyEvent event);
 
     std::atomic<StandbyState> current_state_{StandbyState::STOPPED};
     std::atomic<int> consecutive_errors_{0};
@@ -343,7 +343,7 @@ class StandbyStateMachine {
     std::vector<StateChangeCallback> callbacks_;
     std::vector<TransitionRecord> transition_history_;
 
-    static constexpr size_t kMaxHistorySize = 1000;
+    static constexpr size_t MAX_HISTORY_SIZE = 1000;
 };
 
 }  // namespace mooncake

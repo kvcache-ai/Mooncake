@@ -23,7 +23,7 @@ MetadataRecoveryWorker::MetadataRecoveryWorker(DataManager& data_manager,
 
 MetadataRecoveryWorker::~MetadataRecoveryWorker() { Stop(); }
 
-void MetadataRecoveryWorker::StopLocked() {
+void MetadataRecoveryWorker::stop_locked_() {
     if (need_abort_) {
         {
             std::lock_guard<std::mutex> lk(retry_mutex_);
@@ -38,13 +38,13 @@ void MetadataRecoveryWorker::StopLocked() {
 
 void MetadataRecoveryWorker::Stop() {
     std::lock_guard<std::mutex> lk(mutex_);
-    StopLocked();
+    stop_locked_();
 }
 
 ErrorCode MetadataRecoveryWorker::Start() {
     std::lock_guard<std::mutex> lk(mutex_);
-    StopLocked();
-    if (recovery_mode_ == RecoveryMode::RegisterOnly) {
+    stop_locked_();
+    if (recovery_mode_ == RecoveryMode::REGISTER_ONLY) {
         status_.store(Status::COMPLETED, std::memory_order_release);
         return ErrorCode::OK;
     }
@@ -54,7 +54,7 @@ ErrorCode MetadataRecoveryWorker::Start() {
         auto need_abort = need_abort_;
         recovery_thread_ = std::thread([this, need_abort]() {
             try {
-                status_.store(RecoveryPipelineMain(need_abort),
+                status_.store(recovery_pipeline_main_(need_abort),
                               std::memory_order_release);
             } catch (const std::exception& e) {
                 LOG(ERROR) << "Metadata recovery threw: " << e.what();
@@ -76,7 +76,7 @@ ErrorCode MetadataRecoveryWorker::Start() {
     return ErrorCode::INTERNAL_ERROR;
 }
 
-MetadataRecoveryWorker::Status MetadataRecoveryWorker::RecoveryPipelineMain(
+MetadataRecoveryWorker::Status MetadataRecoveryWorker::recovery_pipeline_main_(
     AbortToken need_abort) {
     LOG(INFO) << "Recovery pipeline started";
 
@@ -101,8 +101,8 @@ MetadataRecoveryWorker::Status MetadataRecoveryWorker::RecoveryPipelineMain(
         auto tier_ids = data_manager_.GetReplicaTierIds(entry.key);
         for (const auto& tier_id : tier_ids) {
             // Hot keys go through normal (high-priority) queue
-            if (!EnqueueWithRetry(entry.key, tier_id, size,
-                                  /*is_hot=*/true, need_abort)) {
+            if (!enqueue_with_retry_(entry.key, tier_id, size,
+                                     /*is_hot=*/true, need_abort)) {
                 return aborted() ? Status::CANCELLED : Status::FAILED;
             }
             hot_count++;
@@ -145,8 +145,8 @@ MetadataRecoveryWorker::Status MetadataRecoveryWorker::RecoveryPipelineMain(
                     if (e.size == 0) {
                         continue;
                     }
-                    if (!EnqueueWithRetry(e.key, e.tier_id, e.size,
-                                          /*is_hot=*/false, need_abort)) {
+                    if (!enqueue_with_retry_(e.key, e.tier_id, e.size,
+                                             /*is_hot=*/false, need_abort)) {
                         was_aborted = true;
                         LOG(WARNING) << "fail to enqueue route recovery list";
                         return false;
@@ -165,8 +165,8 @@ MetadataRecoveryWorker::Status MetadataRecoveryWorker::RecoveryPipelineMain(
                 if (e.size == 0) {
                     continue;
                 }
-                if (!EnqueueWithRetry(e.key, e.tier_id, e.size,
-                                      /*is_hot=*/false, need_abort)) {
+                if (!enqueue_with_retry_(e.key, e.tier_id, e.size,
+                                         /*is_hot=*/false, need_abort)) {
                     was_aborted = true;
                     LOG(WARNING) << "fail to enqueue route recovery list";
                     return false;
@@ -185,10 +185,10 @@ MetadataRecoveryWorker::Status MetadataRecoveryWorker::RecoveryPipelineMain(
               << ", dram=" << dram_count << ", storage=" << storage_count;
 
     // Wait for recovery queue to drain (all ops sent to Master).
-    static constexpr auto kRecoveryDrainTimeout = std::chrono::minutes(10);
+    static constexpr auto RECOVERY_DRAIN_TIMEOUT = std::chrono::minutes(10);
     if (notifier_) {
         bool drained = notifier_->WaitForRecoveryDrain(
-            [&]() { return aborted(); }, kRecoveryDrainTimeout);
+            [&]() { return aborted(); }, RECOVERY_DRAIN_TIMEOUT);
         if (!drained) {
             if (aborted()) {
                 LOG(INFO) << "Recovery aborted during drain wait";
@@ -203,13 +203,13 @@ MetadataRecoveryWorker::Status MetadataRecoveryWorker::RecoveryPipelineMain(
     return aborted() ? Status::CANCELLED : Status::COMPLETED;
 }
 
-bool MetadataRecoveryWorker::EnqueueWithRetry(const std::string& key,
-                                              const UUID& tier_id, size_t size,
-                                              bool is_hot,
-                                              const AbortToken& need_abort) {
+bool MetadataRecoveryWorker::enqueue_with_retry_(const std::string& key,
+                                                 const UUID& tier_id,
+                                                 size_t size, bool is_hot,
+                                                 const AbortToken& need_abort) {
     if (!notifier_) {
         auto backoff = std::chrono::milliseconds(100);
-        constexpr auto kMaxBackoff = std::chrono::milliseconds(1000);
+        constexpr auto MAX_BACKOFF = std::chrono::milliseconds(1000);
         while (!need_abort->load(std::memory_order_acquire)) {
             auto result = publish_replica_(key, tier_id, size);
             if (result || result.error() == ErrorCode::REPLICA_ALREADY_EXISTS) {
@@ -226,7 +226,7 @@ bool MetadataRecoveryWorker::EnqueueWithRetry(const std::string& key,
                 })) {
                 return false;
             }
-            backoff = std::min(backoff * 2, kMaxBackoff);
+            backoff = std::min(backoff * 2, MAX_BACKOFF);
         }
         return false;
     }

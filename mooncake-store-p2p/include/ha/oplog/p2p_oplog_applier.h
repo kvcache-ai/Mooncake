@@ -99,26 +99,27 @@ class P2POpLogApplier {
     GapResolveResult TryResolveGapsOnceForPromotion(size_t max_ids = 1024);
 
    private:
-    bool ApplyOpLogEntryInternal(const OpLogEntry& entry);
-    bool IsBestEffortOpLogEntry(const OpLogEntry& entry) const;
-    bool IsLateSkippedDeleteLikeOpLogEntry(const OpLogEntry& entry) const;
+    bool apply_op_log_entry_internal_(const OpLogEntry& entry);
+    bool is_best_effort_op_log_entry_(const OpLogEntry& entry) const;
+    bool is_late_skipped_delete_like_op_log_entry_(
+        const OpLogEntry& entry) const;
 
     // Apply individual P2P OpTypes. Return true on success.
-    bool ApplyPublishRoute(const OpLogEntry& entry);
-    bool ApplyWithdrawRoute(const OpLogEntry& entry);
-    bool ApplyMountSegment(const OpLogEntry& entry);
-    bool ApplyUnmountSegment(const OpLogEntry& entry);
-    bool ApplyRegisterClient(const OpLogEntry& entry);
-    bool ApplyUnregisterClient(const OpLogEntry& entry);
+    bool apply_publish_route_(const OpLogEntry& entry);
+    bool apply_withdraw_route_(const OpLogEntry& entry);
+    bool apply_mount_segment_(const OpLogEntry& entry);
+    bool apply_unmount_segment_(const OpLogEntry& entry);
+    bool apply_register_client_(const OpLogEntry& entry);
+    bool apply_unregister_client_(const OpLogEntry& entry);
 
     /**
      * @brief Request missing OpLog entry from the store
      * @param missing_seq_id Missing sequence ID
      * @return true if entry was found and applied, false otherwise
      */
-    bool RequestMissingOpLog(uint64_t missing_seq_id);
+    bool request_missing_op_log_(uint64_t missing_seq_id);
 
-    bool HandleApplyFailure(const OpLogEntry& entry, const char* reason);
+    bool handle_apply_failure_(const OpLogEntry& entry, const char* reason);
 
     // OpLogStore for requesting missing OpLog entries (optional, not owned)
     std::string cluster_id_;
@@ -156,9 +157,9 @@ class P2POpLogApplier {
     // Constants for missing entry handling
     // IMPORTANT: request must happen BEFORE skip, otherwise we will never
     // request.
-    static constexpr int kMissingEntryRequestSeconds =
+    static constexpr int MISSING_ENTRY_REQUEST_SECONDS =
         1;  // request from the store after 1s
-    static constexpr int kMissingEntrySkipSeconds =
+    static constexpr int MISSING_ENTRY_SKIP_SECONDS =
         3;  // skip after 3s (avoid global stall)
 
     P2PStandbyMetadataStore* p2p_store_;

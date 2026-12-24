@@ -120,7 +120,7 @@ class P2PMasterRpcService final {
         const P2PBatchSyncRoutesRequest& req);
 
    private:
-    void RegisterHttpHandlers();
+    void register_http_handlers_();
 
     P2PMasterService master_service_;
     std::thread metric_report_thread_;

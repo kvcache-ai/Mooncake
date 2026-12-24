@@ -67,9 +67,9 @@ class P2PMasterHttpEndpointsTest : public ::testing::Test {
 
         http_base_url_ = "http://127.0.0.1:" + std::to_string(http_port);
         LOG(INFO) << "P2P master HTTP server at " << http_base_url_;
-        ASSERT_EQ(HttpGet(http_base_url_ + "/health").status, 200);
+        ASSERT_EQ(http_get_(http_base_url_ + "/health").status, 200);
 
-        const auto server_info = HttpGet(http_base_url_ + "/server_info");
+        const auto server_info = http_get_(http_base_url_ + "/server_info");
         ASSERT_EQ(server_info.status, 200);
         EXPECT_NE(server_info.resp_body.find("store_version="),
                   std::string::npos);
@@ -82,7 +82,7 @@ class P2PMasterHttpEndpointsTest : public ::testing::Test {
         // JSON must preserve both zero and full-width unsigned UUID halves.
         segment_a.id = {0, std::numeric_limits<uint64_t>::max()};
         segment_a.name = "p2p_master_http_segment_a";
-        segment_a.size = kSegmentSize;
+        segment_a.size = SEGMENT_SIZE;
         segment_a.priority = 0;
         segment_a.memory_type = MemoryType::DRAM;
         P2PSegment segment_b = segment_a;
@@ -134,7 +134,7 @@ class P2PMasterHttpEndpointsTest : public ::testing::Test {
         std::string content_type{};
     };
 
-    static HttpResponse HttpGet(const std::string& url) {
+    static HttpResponse http_get_(const std::string& url) {
         coro_http::coro_http_client client;
         auto resp = client.get(url);
         HttpResponse result{resp.status, std::string(resp.resp_body)};
@@ -147,20 +147,20 @@ class P2PMasterHttpEndpointsTest : public ::testing::Test {
         return result;
     }
 
-    static HttpResponse HttpPost(const std::string& url) {
+    static HttpResponse http_post_(const std::string& url) {
         coro_http::coro_http_client client;
         auto resp =
             client.post(url, "", coro_http::req_content_type::octet_stream);
         return {resp.status, std::string(resp.resp_body)};
     }
 
-    static int64_t UnixTimeMs() {
+    static int64_t unix_time_ms_() {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
                    std::chrono::system_clock::now().time_since_epoch())
             .count();
     }
 
-    static std::vector<std::string> SplitLines(std::string_view body) {
+    static std::vector<std::string> split_lines_(std::string_view body) {
         std::vector<std::string> lines;
         size_t start = 0;
         while (start < body.size()) {
@@ -177,8 +177,8 @@ class P2PMasterHttpEndpointsTest : public ::testing::Test {
 
     // ---- HTTP accessors -------------------------------------------------
 
-    static int64_t HttpGetKeyCount() {
-        auto resp = HttpGet(http_base_url_ + "/get_key_count");
+    static int64_t http_get_key_count_() {
+        auto resp = http_get_(http_base_url_ + "/get_key_count");
         EXPECT_EQ(resp.status, 200) << "body=" << resp.resp_body;
         try {
             size_t consumed = 0;
@@ -194,16 +194,16 @@ class P2PMasterHttpEndpointsTest : public ::testing::Test {
         }
     }
 
-    static std::vector<std::string> HttpGetAllKeys() {
-        auto resp = HttpGet(http_base_url_ + "/get_all_keys");
+    static std::vector<std::string> http_get_all_keys_() {
+        auto resp = http_get_(http_base_url_ + "/get_all_keys");
         EXPECT_EQ(resp.status, 200) << "body=" << resp.resp_body;
-        return SplitLines(resp.resp_body);
+        return split_lines_(resp.resp_body);
     }
 
     // ---- Data population helpers (drive the master via the service API) -
 
-    static void AddKey(const std::string& key, size_t size,
-                       const UUID& segment_id) {
+    static void add_key_(const std::string& key, size_t size,
+                         const UUID& segment_id) {
         P2PPublishRouteRequest req;
         req.key = key;
         req.object_size = size;
@@ -214,7 +214,7 @@ class P2PMasterHttpEndpointsTest : public ::testing::Test {
             << "PublishRoute failed for " << key << ": " << res.error();
     }
 
-    static void RemoveKey(const std::string& key, const UUID& segment_id) {
+    static void remove_key_(const std::string& key, const UUID& segment_id) {
         P2PWithdrawRouteRequest req;
         req.key = key;
         req.client_id = client_id_;
@@ -229,8 +229,8 @@ class P2PMasterHttpEndpointsTest : public ::testing::Test {
     // Returns std::nullopt when the metric line is absent. ylt omits
     // metrics whose value is 0 and which never changed, so callers should
     // treat "absent" as 0.
-    static std::optional<int64_t> ParseMetricValue(const std::string& text,
-                                                   const std::string& name) {
+    static std::optional<int64_t> parse_metric_value_(const std::string& text,
+                                                      const std::string& name) {
         std::istringstream iss(text);
         std::string line;
         while (std::getline(iss, line)) {
@@ -241,15 +241,15 @@ class P2PMasterHttpEndpointsTest : public ::testing::Test {
         return std::nullopt;
     }
 
-    static int64_t GetMetricViaHttp(const std::string& name) {
-        auto resp = HttpGet(http_base_url_ + "/metrics");
+    static int64_t get_metric_via_http_(const std::string& name) {
+        auto resp = http_get_(http_base_url_ + "/metrics");
         EXPECT_EQ(resp.status, 200) << "body=" << resp.resp_body;
-        return ParseMetricValue(resp.resp_body, name).value_or(0);
+        return parse_metric_value_(resp.resp_body, name).value_or(0);
     }
 
     // ---- JSON helpers -----------------------------------------------------
 
-    static Json::Value ParseJson(const std::string& body, const char* what) {
+    static Json::Value parse_json_(const std::string& body, const char* what) {
         Json::Value parsed;
         Json::CharReaderBuilder builder;
         std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
@@ -262,7 +262,7 @@ class P2PMasterHttpEndpointsTest : public ::testing::Test {
         return parsed;
     }
 
-    static void ExpectUuid(const Json::Value& value, const UUID& expected) {
+    static void expect_uuid_(const Json::Value& value, const UUID& expected) {
         ASSERT_TRUE(value.isArray());
         ASSERT_EQ(value.size(), 2u);
         ASSERT_TRUE(value[0].isUInt64());
@@ -271,7 +271,7 @@ class P2PMasterHttpEndpointsTest : public ::testing::Test {
         EXPECT_EQ(value[1].asUInt64(), expected.second);
     }
 
-    static Json::Value ErrorCodes(std::initializer_list<ErrorCode> codes) {
+    static Json::Value error_codes_(std::initializer_list<ErrorCode> codes) {
         Json::Value value(Json::arrayValue);
         for (const auto code : codes) {
             value.append(static_cast<int>(code));
@@ -279,7 +279,7 @@ class P2PMasterHttpEndpointsTest : public ::testing::Test {
         return value;
     }
 
-    static constexpr size_t kSegmentSize = 16 * 1024 * 1024;
+    static constexpr size_t SEGMENT_SIZE = 16 * 1024 * 1024;
     static std::unique_ptr<P2PMasterRpcService> wrapped_;
     static std::string http_base_url_;
     static UUID client_id_;
@@ -300,7 +300,7 @@ UUID P2PMasterHttpEndpointsTest::segment_id_a_;
 UUID P2PMasterHttpEndpointsTest::segment_id_b_;
 
 TEST_F(P2PMasterHttpEndpointsTest, HealthEndpointReturnsOk) {
-    auto resp = HttpGet(http_base_url_ + "/health");
+    auto resp = http_get_(http_base_url_ + "/health");
     ASSERT_EQ(resp.status, 200) << "body=" << resp.resp_body;
     EXPECT_EQ(resp.resp_body, "OK");
 }
@@ -321,7 +321,7 @@ TEST_F(P2PMasterHttpEndpointsTest, StandaloneExitsWhenHttpPortIsOccupied) {
         FAIL() << "Master did not exit after HTTP startup failed";
     }
     EXPECT_EQ(run.get(), -1);
-    EXPECT_EQ(HttpGet(http_base_url_ + "/health").status, 200);
+    EXPECT_EQ(http_get_(http_base_url_ + "/health").status, 200);
 }
 
 #ifdef STORE_USE_REDIS
@@ -348,11 +348,11 @@ TEST_F(P2PMasterHttpEndpointsTest,
     const auto instance_id = status.Snapshot().instance_id;
     EXPECT_FALSE(instance_id.empty());
 
-    constexpr std::string_view kLocalEndpoint = "127.0.0.1:50051";
+    constexpr std::string_view LOCAL_ENDPOINT = "127.0.0.1:50051";
     status.Configure(/*ha_enabled=*/true, config.cluster_id,
-                     std::string(kLocalEndpoint));
+                     std::string(LOCAL_ENDPOINT));
     status.SetRoleState("primary", "RUNNING");
-    status.SetMasterView(std::string(kLocalEndpoint), /*epoch=*/7,
+    status.SetMasterView(std::string(LOCAL_ENDPOINT), /*epoch=*/7,
                          /*timestamp_ms=*/123456789, /*ttl_sec=*/4,
                          /*instance_id=*/"another-instance");
     const auto report = status.GetDoctorReport();
@@ -392,13 +392,13 @@ TEST_F(P2PMasterHttpEndpointsTest, StepdownEndpointInvokesCallback) {
     ASSERT_EQ(accepted.wait_for(std::chrono::seconds(0)),
               std::future_status::timeout);
 
-    const auto before_ms = UnixTimeMs();
+    const auto before_ms = unix_time_ms_();
     const auto steady_before = std::chrono::steady_clock::now();
-    const auto response = HttpPost(url);
+    const auto response = http_post_(url);
     const auto steady_after = std::chrono::steady_clock::now();
-    const auto after_ms = UnixTimeMs();
+    const auto after_ms = unix_time_ms_();
     ASSERT_EQ(response.status, 200) << "body=" << response.resp_body;
-    const auto body = ParseJson(response.resp_body, "stepdown");
+    const auto body = parse_json_(response.resp_body, "stepdown");
     EXPECT_TRUE(body["success"].asBool());
     EXPECT_TRUE(body["already_requested"].isBool());
     EXPECT_FALSE(body["already_requested"].asBool());
@@ -440,31 +440,33 @@ TEST_F(P2PMasterHttpEndpointsTest, StepdownEndpointValidatesCooldown) {
         "http://127.0.0.1:" + std::to_string(service.GetHttpPort()) +
         "/ha/stepdown?cooldown_sec=";
     for (const auto* value : {"-1", "abc", "1x", "1.5", "3601", "4294967296"}) {
-        const auto response = HttpPost(url + value);
+        const auto response = http_post_(url + value);
         EXPECT_EQ(response.status, 400) << value << ": " << response.resp_body;
         EXPECT_EQ(callback_count.load(), 0u);
     }
     // Rejected parameters must not latch the one-shot stepdown flag.
-    const auto accepted = HttpPost(url + "7");
+    const auto accepted = http_post_(url + "7");
     ASSERT_EQ(accepted.status, 200) << accepted.resp_body;
     EXPECT_EQ(
-        ParseJson(accepted.resp_body, "stepdown")["cooldown_sec"].asUInt(), 7u);
+        parse_json_(accepted.resp_body, "stepdown")["cooldown_sec"].asUInt(),
+        7u);
     EXPECT_EQ(cooldown_sec.load(), 7u);
     EXPECT_EQ(callback_count.load(), 1u);
     const auto deadline_ms =
-        ParseJson(accepted.resp_body, "stepdown")["election_paused_until_ms"]
+        parse_json_(accepted.resp_body, "stepdown")["election_paused_until_ms"]
             .asInt64();
     // A later retry must not refresh the deadline, even with the same cooldown.
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    const auto retry = HttpPost(url + "7");
+    const auto retry = http_post_(url + "7");
     ASSERT_EQ(retry.status, 200) << retry.resp_body;
-    EXPECT_EQ(ParseJson(retry.resp_body, "stepdown")["election_paused_until_ms"]
-                  .asInt64(),
-              deadline_ms);
+    EXPECT_EQ(
+        parse_json_(retry.resp_body, "stepdown")["election_paused_until_ms"]
+            .asInt64(),
+        deadline_ms);
     // A duplicate request must not overwrite the accepted cooldown.
-    const auto duplicate = HttpPost(url + "0");
+    const auto duplicate = http_post_(url + "0");
     ASSERT_EQ(duplicate.status, 200) << duplicate.resp_body;
-    const auto duplicate_body = ParseJson(duplicate.resp_body, "stepdown");
+    const auto duplicate_body = parse_json_(duplicate.resp_body, "stepdown");
     EXPECT_TRUE(duplicate_body["success"].asBool());
     EXPECT_TRUE(duplicate_body["already_requested"].asBool());
     EXPECT_EQ(duplicate_body["cooldown_sec"].asUInt(), 7u);
@@ -498,26 +500,26 @@ TEST_F(P2PMasterHttpEndpointsTest, StepdownEndpointValidatesDrainTimeout) {
         "/ha/stepdown?cooldown_sec=7&drain_timeout_ms=";
     for (const auto* value :
          {"-1", "abc", "1x", "1.5", "30001", "4294967296"}) {
-        const auto response = HttpPost(url + value);
+        const auto response = http_post_(url + value);
         EXPECT_EQ(response.status, 400) << value << ": " << response.resp_body;
-        EXPECT_NE(
-            ParseJson(response.resp_body, "stepdown")["error"].asString().find(
-                "drain_timeout_ms"),
-            std::string::npos);
+        EXPECT_NE(parse_json_(response.resp_body, "stepdown")["error"]
+                      .asString()
+                      .find("drain_timeout_ms"),
+                  std::string::npos);
         EXPECT_EQ(callback_count.load(), 0u);
     }
     // Invalid requests must not prevent a later valid request.
-    const auto accepted = HttpPost(url + "1234");
+    const auto accepted = http_post_(url + "1234");
     ASSERT_EQ(accepted.status, 200) << accepted.resp_body;
-    const auto body = ParseJson(accepted.resp_body, "stepdown");
+    const auto body = parse_json_(accepted.resp_body, "stepdown");
     EXPECT_EQ(body["cooldown_sec"].asUInt(), 7u);
     EXPECT_EQ(body["drain_timeout_ms"].asUInt(), 1234u);
     EXPECT_EQ(cooldown_sec.load(), 7u);
     EXPECT_EQ(drain_timeout_ms.load(), 1234u);
     EXPECT_EQ(callback_count.load(), 1u);
-    const auto duplicate = HttpPost(url + "0");
+    const auto duplicate = http_post_(url + "0");
     ASSERT_EQ(duplicate.status, 200) << duplicate.resp_body;
-    const auto duplicate_body = ParseJson(duplicate.resp_body, "stepdown");
+    const auto duplicate_body = parse_json_(duplicate.resp_body, "stepdown");
     EXPECT_TRUE(duplicate_body["success"].asBool());
     EXPECT_TRUE(duplicate_body["already_requested"].asBool());
     EXPECT_EQ(duplicate_body["cooldown_sec"].asUInt(), 7u);
@@ -529,8 +531,8 @@ TEST_F(P2PMasterHttpEndpointsTest, StepdownEndpointValidatesDrainTimeout) {
 TEST_F(P2PMasterHttpEndpointsTest,
        ConcurrentStepdownRequestsKeepFirstParameters) {
     HAStatusResetGuard reset_guard;
-    constexpr auto kTimeout = std::chrono::seconds(3);
-    constexpr size_t kRequests = 4;
+    constexpr auto TEST_TIMEOUT = std::chrono::seconds(3);
+    constexpr size_t REQUESTS = 4;
     std::atomic<uint32_t> callback_count{0};
     std::atomic<uint32_t> accepted_cooldown{0};
     std::atomic<uint32_t> accepted_drain{0};
@@ -564,7 +566,7 @@ TEST_F(P2PMasterHttpEndpointsTest,
     // Establish all four connections before blocking any HTTP worker: one
     // worker also runs the accept loop. Each request reuses its connection.
     std::vector<std::unique_ptr<coro_http::coro_http_client>> clients;
-    for (size_t i = 0; i < kRequests; ++i) {
+    for (size_t i = 0; i < REQUESTS; ++i) {
         clients.emplace_back(std::make_unique<coro_http::coro_http_client>());
         ASSERT_EQ(clients.back()->get(base_url + "/health").status, 200);
     }
@@ -587,7 +589,7 @@ TEST_F(P2PMasterHttpEndpointsTest,
                 callback.set_value();
             }
         } release_guard{start_requests, release_callback};
-        for (size_t i = 0; i < kRequests; ++i) {
+        for (size_t i = 0; i < REQUESTS; ++i) {
             requests.emplace_back(std::async(std::launch::async, [&, i] {
                 start.wait();
                 auto response = clients[i]->post(
@@ -599,16 +601,16 @@ TEST_F(P2PMasterHttpEndpointsTest,
             }));
         }
         release_guard.StartRequests();
-        const auto entered_status = entered.wait_for(kTimeout);
+        const auto entered_status = entered.wait_for(TEST_TIMEOUT);
         EXPECT_EQ(entered_status, std::future_status::ready);
         if (entered_status == std::future_status::ready) {
             const size_t first = accepted_cooldown.load() - 7;
-            EXPECT_LT(first, kRequests);
+            EXPECT_LT(first, REQUESTS);
             for (size_t i = 0; i < requests.size(); ++i) {
                 if (i != first) {
                     // Retries must complete while the first callback is still
                     // waiting for active RPC handlers to stop.
-                    EXPECT_EQ(requests[i].wait_for(kTimeout),
+                    EXPECT_EQ(requests[i].wait_for(TEST_TIMEOUT),
                               std::future_status::ready);
                 }
             }
@@ -619,7 +621,7 @@ TEST_F(P2PMasterHttpEndpointsTest,
     for (auto& request : requests) {
         const auto response = request.get();
         EXPECT_EQ(response.status, 200) << response.resp_body;
-        const auto body = ParseJson(response.resp_body, "stepdown");
+        const auto body = parse_json_(response.resp_body, "stepdown");
         EXPECT_TRUE(body["success"].asBool());
         EXPECT_TRUE(body["already_requested"].isBool());
         if (!body["already_requested"].asBool()) {
@@ -635,9 +637,9 @@ TEST_F(P2PMasterHttpEndpointsTest,
     EXPECT_EQ(first_responses, 1u);
     EXPECT_EQ(callback_count.load(), 1u);
     // A cached request does not bypass parameter or role validation.
-    EXPECT_EQ(HttpPost(url + "?drain_timeout_ms=30001").status, 400);
+    EXPECT_EQ(http_post_(url + "?drain_timeout_ms=30001").status, 400);
     HAStatusManager::instance().SetRoleState("standby", "STEPPED_DOWN");
-    EXPECT_EQ(HttpPost(url).status, 503);
+    EXPECT_EQ(http_post_(url).status, 503);
     EXPECT_EQ(callback_count.load(), 1u);
 }
 
@@ -659,22 +661,23 @@ TEST_F(P2PMasterHttpEndpointsTest, StepdownEndpointAcceptsParameterBounds) {
                 drain_timeout_ms.store(request.drain_timeout_ms);
             });
         ASSERT_TRUE(service.init().has_value());
-        const auto before_ms = UnixTimeMs();
-        const auto response = HttpPost(
+        const auto before_ms = unix_time_ms_();
+        const auto response = http_post_(
             "http://127.0.0.1:" + std::to_string(service.GetHttpPort()) +
             "/ha/stepdown?cooldown_sec=" + std::to_string(seconds) +
             "&drain_timeout_ms=" + std::to_string(timeout_ms));
-        const auto after_ms = UnixTimeMs();
+        const auto after_ms = unix_time_ms_();
         ASSERT_EQ(response.status, 200) << response.resp_body;
         EXPECT_EQ(cooldown_sec.load(), seconds);
-        EXPECT_EQ(
-            ParseJson(response.resp_body, "stepdown")["cooldown_sec"].asUInt(),
-            seconds);
-        EXPECT_EQ(drain_timeout_ms.load(), timeout_ms);
-        EXPECT_EQ(ParseJson(response.resp_body, "stepdown")["drain_timeout_ms"]
+        EXPECT_EQ(parse_json_(response.resp_body, "stepdown")["cooldown_sec"]
                       .asUInt(),
-                  timeout_ms);
-        const auto body = ParseJson(response.resp_body, "stepdown");
+                  seconds);
+        EXPECT_EQ(drain_timeout_ms.load(), timeout_ms);
+        EXPECT_EQ(
+            parse_json_(response.resp_body, "stepdown")["drain_timeout_ms"]
+                .asUInt(),
+            timeout_ms);
+        const auto body = parse_json_(response.resp_body, "stepdown");
         ASSERT_TRUE(body["election_paused_until_ms"].isInt64());
         const auto deadline_ms = body["election_paused_until_ms"].asInt64();
         EXPECT_GE(deadline_ms,
@@ -722,9 +725,9 @@ TEST_F(P2PMasterHttpEndpointsTest, StepdownEndpointRequiresRunningPrimary) {
                                           << ", state=" << rejected.state);
         status.Configure(rejected.ha_enabled, config.cluster_id, "127.0.0.1:0");
         status.SetRoleState(rejected.role, rejected.state);
-        const auto response = HttpPost(url);
+        const auto response = http_post_(url);
         EXPECT_EQ(response.status, 503) << response.resp_body;
-        const auto body = ParseJson(response.resp_body, "stepdown");
+        const auto body = parse_json_(response.resp_body, "stepdown");
         EXPECT_FALSE(body["success"].asBool());
         EXPECT_NE(body["error"].asString().find("primary/RUNNING"),
                   std::string::npos);
@@ -733,9 +736,10 @@ TEST_F(P2PMasterHttpEndpointsTest, StepdownEndpointRequiresRunningPrimary) {
     // Rejected requests must not latch the stepdown request: becoming ready
     // should allow a subsequent request to reach the callback exactly once.
     status.SetRoleState("primary", "RUNNING");
-    const auto response = HttpPost(url);
+    const auto response = http_post_(url);
     ASSERT_EQ(response.status, 200) << response.resp_body;
-    EXPECT_TRUE(ParseJson(response.resp_body, "stepdown")["success"].asBool());
+    EXPECT_TRUE(
+        parse_json_(response.resp_body, "stepdown")["success"].asBool());
     EXPECT_EQ(callback_count.load(), 1u);
 }
 
@@ -760,9 +764,9 @@ TEST_F(P2PMasterHttpEndpointsTest, HAStatusEndpointReturnsCurrentState) {
     status.SetSnapshotReady(true);
     status.RecordRegistryHeartbeat(ErrorCode::OK, "");
 
-    auto response = HttpGet(http_base_url_ + "/ha/status");
+    auto response = http_get_(http_base_url_ + "/ha/status");
     ASSERT_EQ(response.status, 200) << "body=" << response.resp_body;
-    const auto body = ParseJson(response.resp_body, "/ha/status");
+    const auto body = parse_json_(response.resp_body, "/ha/status");
     EXPECT_EQ(body["ha_enabled"].asBool(), true);
     EXPECT_EQ(body["cluster_id"].asString(), "test_cluster");
     EXPECT_EQ(body["local_endpoint"].asString(), "127.0.0.1:50051");
@@ -810,24 +814,25 @@ TEST_F(P2PMasterHttpEndpointsTest, HAStatusEndpointReturnsCurrentState) {
               body["updated_at_ms"].asInt64());
     EXPECT_GT(body["updated_at_ms"].asInt64(), 0);
 
-    auto metrics_response = HttpGet(http_base_url_ + "/metrics");
+    auto metrics_response = http_get_(http_base_url_ + "/metrics");
     ASSERT_EQ(metrics_response.status, 200)
         << "body=" << metrics_response.resp_body;
-    EXPECT_EQ(ParseMetricValue(metrics_response.resp_body, "ha_master_role")
+    EXPECT_EQ(parse_metric_value_(metrics_response.resp_body, "ha_master_role")
                   .value_or(0),
               5);
-    EXPECT_EQ(ParseMetricValue(metrics_response.resp_body, "ha_snapshot_ready")
-                  .value_or(0),
-              1);
     EXPECT_EQ(
-        ParseMetricValue(metrics_response.resp_body, "ha_registry_heartbeat_ok")
+        parse_metric_value_(metrics_response.resp_body, "ha_snapshot_ready")
             .value_or(0),
         1);
-    EXPECT_EQ(ParseMetricValue(metrics_response.resp_body,
-                               "ha_oplog_applied_sequence_id"),
+    EXPECT_EQ(parse_metric_value_(metrics_response.resp_body,
+                                  "ha_registry_heartbeat_ok")
+                  .value_or(0),
+              1);
+    EXPECT_EQ(parse_metric_value_(metrics_response.resp_body,
+                                  "ha_oplog_applied_sequence_id"),
               std::optional<int64_t>(12));
-    EXPECT_GT(ParseMetricValue(metrics_response.resp_body,
-                               "ha_status_updated_timestamp_ms")
+    EXPECT_GT(parse_metric_value_(metrics_response.resp_body,
+                                  "ha_status_updated_timestamp_ms")
                   .value_or(0),
               0);
 }
@@ -841,9 +846,9 @@ TEST_F(P2PMasterHttpEndpointsTest,
     status.SetRoleState("standby", "WATCHING");
 
     const auto doctor = [&] {
-        auto response = HttpGet(http_base_url_ + "/ha/doctor");
+        auto response = http_get_(http_base_url_ + "/ha/doctor");
         EXPECT_EQ(response.status, 200) << "body=" << response.resp_body;
-        return ParseJson(response.resp_body, "/ha/doctor");
+        return parse_json_(response.resp_body, "/ha/doctor");
     };
 
     status.SetDoctorIssue("OPLOG_APPLY_FAILED", "seq=123: invalid payload");
@@ -887,9 +892,9 @@ TEST_F(P2PMasterHttpEndpointsTest, HADoctorExplainsElectionReadinessOnce) {
     status.SetDoctorIssue("ELECTION_NOT_READY", "ShouldElect rejected attempt");
     status.SetElectionReadinessBlocked(true, 100, std::nullopt, 10);
     const auto doctor = [&] {
-        auto response = HttpGet(http_base_url_ + "/ha/doctor");
+        auto response = http_get_(http_base_url_ + "/ha/doctor");
         EXPECT_EQ(response.status, 200) << "body=" << response.resp_body;
-        return ParseJson(response.resp_body, "/ha/doctor");
+        return parse_json_(response.resp_body, "/ha/doctor");
     };
     auto report = doctor();
     ASSERT_EQ(report["issues"].size(), 1u);
@@ -926,9 +931,9 @@ TEST_F(P2PMasterHttpEndpointsTest,
     status.SetOpLogProgress(200, 1000, 50);
     for (const auto* state : {"SYNCING", "WATCHING", "PROMOTING"}) {
         status.SetRoleState("standby", state);
-        auto response = HttpGet(http_base_url_ + "/ha/doctor");
+        auto response = http_get_(http_base_url_ + "/ha/doctor");
         ASSERT_EQ(response.status, 200) << "body=" << response.resp_body;
-        auto report = ParseJson(response.resp_body, "/ha/doctor");
+        auto report = parse_json_(response.resp_body, "/ha/doctor");
         EXPECT_TRUE(report["issues"].empty());
         EXPECT_EQ(report["health"].asString(),
                   std::string(state) == "WATCHING" ? "ok" : "unknown");
@@ -944,9 +949,9 @@ TEST_F(P2PMasterHttpEndpointsTest, HADoctorReturnsElectionInstability) {
     for (uint64_t epoch = 1; epoch <= 4; ++epoch) {
         status.SetMasterView("leader", epoch);
     }
-    auto response = HttpGet(http_base_url_ + "/ha/doctor");
+    auto response = http_get_(http_base_url_ + "/ha/doctor");
     ASSERT_EQ(response.status, 200) << response.resp_body;
-    const auto report = ParseJson(response.resp_body, "/ha/doctor");
+    const auto report = parse_json_(response.resp_body, "/ha/doctor");
     EXPECT_EQ(report["health"].asString(), "degraded");
     ASSERT_EQ(report["issues"].size(), 1u);
     EXPECT_EQ(report["issues"][0]["code"].asString(), "ELECTION_UNSTABLE");
@@ -956,9 +961,9 @@ TEST_F(P2PMasterHttpEndpointsTest, HADoctorHandlesLifecycleAndFatalFailure) {
     HAStatusResetGuard reset_guard;
     auto& status = HAStatusManager::instance();
     const auto doctor = [&] {
-        auto response = HttpGet(http_base_url_ + "/ha/doctor");
+        auto response = http_get_(http_base_url_ + "/ha/doctor");
         EXPECT_EQ(response.status, 200) << "body=" << response.resp_body;
-        return ParseJson(response.resp_body, "/ha/doctor");
+        return parse_json_(response.resp_body, "/ha/doctor");
     };
 
     status.Reset();
@@ -999,9 +1004,9 @@ TEST_F(P2PMasterHttpEndpointsTest,
                           "oplog_applied_sequence_id=100, "
                           "oplog_latest_sequence_id=200");
     const auto doctor = [&] {
-        auto response = HttpGet(http_base_url_ + "/ha/doctor");
+        auto response = http_get_(http_base_url_ + "/ha/doctor");
         EXPECT_EQ(response.status, 200) << "body=" << response.resp_body;
-        return ParseJson(response.resp_body, "/ha/doctor");
+        return parse_json_(response.resp_body, "/ha/doctor");
     };
 
     status.SetRoleState("primary", "RUNNING");
@@ -1035,9 +1040,9 @@ TEST_F(P2PMasterHttpEndpointsTest, HADoctorTimesOnlyBusyLatestStalls) {
     // latest. The stall diagnosis must use the latter.
     status.SetOpLogProgress(999, 999);
     const auto doctor = [&] {
-        auto response = HttpGet(http_base_url_ + "/ha/doctor");
+        auto response = http_get_(http_base_url_ + "/ha/doctor");
         EXPECT_EQ(response.status, 200) << response.resp_body;
-        return ParseJson(response.resp_body, "/ha/doctor");
+        return parse_json_(response.resp_body, "/ha/doctor");
     };
 
     status.SetOpLogWriterRunning(true);
@@ -1100,9 +1105,9 @@ TEST_F(P2PMasterHttpEndpointsTest, HADoctorDetectsCatchupStallAndRecovery) {
     status.Configure(true, "test_cluster", "test-standby", 10, 1);
     status.SetRoleState("standby", "WATCHING");
     const auto doctor = [&] {
-        auto response = HttpGet(http_base_url_ + "/ha/doctor");
+        auto response = http_get_(http_base_url_ + "/ha/doctor");
         EXPECT_EQ(response.status, 200) << response.resp_body;
-        return ParseJson(response.resp_body, "/ha/doctor");
+        return parse_json_(response.resp_body, "/ha/doctor");
     };
 
     status.SetOpLogProgress(100, 100);
@@ -1163,9 +1168,9 @@ TEST_F(P2PMasterHttpEndpointsTest,
     status.Reset();
     status.Configure(true, "test_cluster", "test-standby", 10, 1);
     const auto doctor = [&] {
-        auto response = HttpGet(http_base_url_ + "/ha/doctor");
+        auto response = http_get_(http_base_url_ + "/ha/doctor");
         EXPECT_EQ(response.status, 200) << response.resp_body;
-        return ParseJson(response.resp_body, "/ha/doctor");
+        return parse_json_(response.resp_body, "/ha/doctor");
     };
 
     status.SetRoleState("standby", "SYNCING");
@@ -1207,7 +1212,7 @@ TEST_F(P2PMasterHttpEndpointsTest,
 
 TEST_F(P2PMasterHttpEndpointsTest,
        GetKeyCountTracksReplicaAdditionsAndRemovals) {
-    const int64_t baseline = HttpGetKeyCount();
+    const int64_t baseline = http_get_key_count_();
 
     const std::vector<std::string> keys = {
         "count_test_key_0", "count_test_key_1", "count_test_key_2",
@@ -1216,29 +1221,29 @@ TEST_F(P2PMasterHttpEndpointsTest,
 
     // The counter must follow every single addition.
     for (size_t i = 0; i < keys.size(); ++i) {
-        AddKey(keys[i], /*size=*/1024 + i, segment_id_a_);
-        EXPECT_EQ(HttpGetKeyCount(), baseline + static_cast<int64_t>(i) + 1)
+        add_key_(keys[i], /*size=*/1024 + i, segment_id_a_);
+        EXPECT_EQ(http_get_key_count_(), baseline + static_cast<int64_t>(i) + 1)
             << "key count not updated after adding " << keys[i];
     }
 
     // Cross-check the HTTP value against the in-process service state.
-    EXPECT_EQ(HttpGetKeyCount(),
+    EXPECT_EQ(http_get_key_count_(),
               static_cast<int64_t>(wrapped_->GetMasterService().GetKeyCount()));
 
     // Removing replicas of two keys must drop the count accordingly.
-    RemoveKey(keys[0], segment_id_a_);
-    RemoveKey(keys[1], segment_id_a_);
-    EXPECT_EQ(HttpGetKeyCount(), baseline + 3);
+    remove_key_(keys[0], segment_id_a_);
+    remove_key_(keys[1], segment_id_a_);
+    EXPECT_EQ(http_get_key_count_(), baseline + 3);
 
     // Clean up the remaining keys; the count must return to the baseline.
     for (size_t i = 2; i < keys.size(); ++i) {
-        RemoveKey(keys[i], segment_id_a_);
+        remove_key_(keys[i], segment_id_a_);
     }
-    EXPECT_EQ(HttpGetKeyCount(), baseline);
+    EXPECT_EQ(http_get_key_count_(), baseline);
 }
 
 TEST_F(P2PMasterHttpEndpointsTest, GetAllKeysReturnsExactlyThePopulatedKeySet) {
-    const auto baseline_lines = HttpGetAllKeys();
+    const auto baseline_lines = http_get_all_keys_();
     const std::set<std::string> baseline(baseline_lines.begin(),
                                          baseline_lines.end());
     ASSERT_EQ(baseline.size(), baseline_lines.size())
@@ -1251,10 +1256,10 @@ TEST_F(P2PMasterHttpEndpointsTest, GetAllKeysReturnsExactlyThePopulatedKeySet) {
         "allkeys_test_key_3",
     };
     for (size_t i = 0; i < keys.size(); ++i) {
-        AddKey(keys[i], /*size=*/512 * (i + 1), segment_id_a_);
+        add_key_(keys[i], /*size=*/512 * (i + 1), segment_id_a_);
     }
 
-    const auto lines = HttpGetAllKeys();
+    const auto lines = http_get_all_keys_();
     const std::set<std::string> got(lines.begin(), lines.end());
     ASSERT_EQ(lines.size(), got.size())
         << "duplicate keys in /get_all_keys response";
@@ -1265,8 +1270,8 @@ TEST_F(P2PMasterHttpEndpointsTest, GetAllKeysReturnsExactlyThePopulatedKeySet) {
     EXPECT_EQ(got, expected);
 
     // Removing one key must make it disappear from the listing.
-    RemoveKey(keys[0], segment_id_a_);
-    const auto lines_after_remove = HttpGetAllKeys();
+    remove_key_(keys[0], segment_id_a_);
+    const auto lines_after_remove = http_get_all_keys_();
     const std::set<std::string> got_after_remove(lines_after_remove.begin(),
                                                  lines_after_remove.end());
     expected.erase(keys[0]);
@@ -1274,9 +1279,9 @@ TEST_F(P2PMasterHttpEndpointsTest, GetAllKeysReturnsExactlyThePopulatedKeySet) {
 
     // Clean up; the listing must return to the baseline set.
     for (size_t i = 1; i < keys.size(); ++i) {
-        RemoveKey(keys[i], segment_id_a_);
+        remove_key_(keys[i], segment_id_a_);
     }
-    const auto final_lines = HttpGetAllKeys();
+    const auto final_lines = http_get_all_keys_();
     const std::set<std::string> final_set(final_lines.begin(),
                                           final_lines.end());
     EXPECT_EQ(final_set, baseline);
@@ -1288,79 +1293,80 @@ TEST_F(P2PMasterHttpEndpointsTest,
     const std::string key1 = "batchquery_test_key_1";
     const std::string missing_key = "batchquery_test_missing_key";
 
-    AddKey(key0, /*size=*/1024, segment_id_a_);
-    AddKey(key1, /*size=*/2048, segment_id_b_);
+    add_key_(key0, /*size=*/1024, segment_id_a_);
+    add_key_(key1, /*size=*/2048, segment_id_b_);
 
-    auto resp = HttpGet(http_base_url_ + "/batch_query_routes?keys=" + key0 +
-                        "," + key1 + "," + missing_key);
+    auto resp = http_get_(http_base_url_ + "/batch_query_routes?keys=" + key0 +
+                          "," + key1 + "," + missing_key);
     ASSERT_EQ(resp.status, 200) << "body=" << resp.resp_body;
 
-    const auto body = ParseJson(resp.resp_body, "batch routes");
+    const auto body = parse_json_(resp.resp_body, "batch routes");
     ASSERT_TRUE(body["responses"].isArray());
     ASSERT_EQ(body["responses"].size(), 3u);
-    EXPECT_EQ(body["error_codes"], ErrorCodes({ErrorCode::OK, ErrorCode::OK,
-                                               ErrorCode::OBJECT_NOT_FOUND}));
+    EXPECT_EQ(body["error_codes"], error_codes_({ErrorCode::OK, ErrorCode::OK,
+                                                 ErrorCode::OBJECT_NOT_FOUND}));
     ASSERT_EQ(body["responses"][0].size(), 1u);
     ASSERT_EQ(body["responses"][1].size(), 1u);
     EXPECT_EQ(body["responses"][2], Json::Value(Json::arrayValue));
     const auto& route = body["responses"][0][0];
-    ExpectUuid(route["client_id"], client_id_);
-    ExpectUuid(route["segment_id"], segment_id_a_);
+    expect_uuid_(route["client_id"], client_id_);
+    expect_uuid_(route["segment_id"], segment_id_a_);
     EXPECT_EQ(route["ip_address"].asString(), "127.0.0.1");
     EXPECT_EQ(route["rpc_port"].asUInt(), 50051u);
     EXPECT_EQ(route["object_size"].asUInt64(), 1024u);
-    ExpectUuid(body["responses"][1][0]["segment_id"], segment_id_b_);
+    expect_uuid_(body["responses"][1][0]["segment_id"], segment_id_b_);
     EXPECT_EQ(body["responses"][1][0]["object_size"].asUInt64(), 2048u);
 
-    RemoveKey(key0, segment_id_a_);
-    RemoveKey(key1, segment_id_b_);
+    remove_key_(key0, segment_id_a_);
+    remove_key_(key1, segment_id_b_);
 
     // Once removed, the same keys must now be reported as missing.
-    auto resp_after_remove = HttpGet(
+    auto resp_after_remove = http_get_(
         http_base_url_ + "/batch_query_routes?keys=" + key0 + "," + key1);
     ASSERT_EQ(resp_after_remove.status, 200)
         << "body=" << resp_after_remove.resp_body;
     const auto removed =
-        ParseJson(resp_after_remove.resp_body, "removed routes");
+        parse_json_(resp_after_remove.resp_body, "removed routes");
     ASSERT_EQ(removed["responses"].size(), 2u);
     EXPECT_EQ(removed["responses"][0], Json::Value(Json::arrayValue));
     EXPECT_EQ(removed["responses"][1], Json::Value(Json::arrayValue));
-    EXPECT_EQ(
-        removed["error_codes"],
-        ErrorCodes({ErrorCode::OBJECT_NOT_FOUND, ErrorCode::OBJECT_NOT_FOUND}));
+    EXPECT_EQ(removed["error_codes"],
+              error_codes_(
+                  {ErrorCode::OBJECT_NOT_FOUND, ErrorCode::OBJECT_NOT_FOUND}));
 }
 
 TEST_F(P2PMasterHttpEndpointsTest,
        BatchQueryRoutesPreservesDuplicatePositions) {
     const std::string key = "batchquery_duplicate";
-    AddKey(key, 1024, segment_id_a_);
-    const auto response =
-        HttpGet(http_base_url_ + "/batch_query_routes?keys=" + key + "," + key);
+    add_key_(key, 1024, segment_id_a_);
+    const auto response = http_get_(
+        http_base_url_ + "/batch_query_routes?keys=" + key + "," + key);
     ASSERT_EQ(response.status, 200);
-    const auto body = ParseJson(response.resp_body, "duplicate routes");
+    const auto body = parse_json_(response.resp_body, "duplicate routes");
     ASSERT_EQ(body["responses"].size(), 2u);
-    EXPECT_EQ(body["error_codes"], ErrorCodes({ErrorCode::OK, ErrorCode::OK}));
+    EXPECT_EQ(body["error_codes"],
+              error_codes_({ErrorCode::OK, ErrorCode::OK}));
     for (const auto& routes : body["responses"]) {
         ASSERT_EQ(routes.size(), 1u);
-        ExpectUuid(routes[0]["segment_id"], segment_id_a_);
+        expect_uuid_(routes[0]["segment_id"], segment_id_a_);
     }
-    RemoveKey(key, segment_id_a_);
+    remove_key_(key, segment_id_a_);
 }
 
 TEST_F(P2PMasterHttpEndpointsTest, CentralizedBatchQueryEndpointIsAbsent) {
     const auto response =
-        HttpGet(http_base_url_ + "/batch_query_keys?keys=key");
+        http_get_(http_base_url_ + "/batch_query_keys?keys=key");
     EXPECT_EQ(response.status, 404);
 }
 
 TEST_F(P2PMasterHttpEndpointsTest, BatchQueryRoutesRejectsEmptyKeyList) {
     // No query parameter at all.
-    auto resp = HttpGet(http_base_url_ + "/batch_query_routes");
+    auto resp = http_get_(http_base_url_ + "/batch_query_routes");
     ASSERT_EQ(resp.status, 400) << "body=" << resp.resp_body;
     EXPECT_NE(resp.resp_body.find("No keys provided"), std::string::npos);
 
     // Empty `keys` query parameter.
-    auto resp_empty = HttpGet(http_base_url_ + "/batch_query_routes?keys=");
+    auto resp_empty = http_get_(http_base_url_ + "/batch_query_routes?keys=");
     ASSERT_EQ(resp_empty.status, 400) << "body=" << resp_empty.resp_body;
 }
 
@@ -1379,7 +1385,7 @@ TEST_F(P2PMasterHttpEndpointsTest, MetricsEndpointsExposeRedisHAHealthMetrics) {
     ha_metrics.inc_oplog_redis_pipeline_batch_failures();
     ha_metrics.inc_oplog_redis_pipeline_batch_retries();
 
-    auto metrics_response = HttpGet(http_base_url_ + "/metrics");
+    auto metrics_response = http_get_(http_base_url_ + "/metrics");
     ASSERT_EQ(metrics_response.status, 200)
         << "body=" << metrics_response.resp_body;
     EXPECT_EQ(metrics_response.content_type, "text/plain; version=0.0.4");
@@ -1396,14 +1402,16 @@ TEST_F(P2PMasterHttpEndpointsTest, MetricsEndpointsExposeRedisHAHealthMetrics) {
         EXPECT_NE(metrics_response.resp_body.find(name), std::string::npos)
             << name;
     }
-    EXPECT_EQ(ParseMetricValue(metrics_response.resp_body,
-                               "ha_oplog_redis_pipeline_batch_failures_total"),
-              pipeline_failures_before + 1);
-    EXPECT_EQ(ParseMetricValue(metrics_response.resp_body,
-                               "ha_oplog_redis_pipeline_batch_retries_total"),
-              pipeline_retries_before + 1);
+    EXPECT_EQ(
+        parse_metric_value_(metrics_response.resp_body,
+                            "ha_oplog_redis_pipeline_batch_failures_total"),
+        pipeline_failures_before + 1);
+    EXPECT_EQ(
+        parse_metric_value_(metrics_response.resp_body,
+                            "ha_oplog_redis_pipeline_batch_retries_total"),
+        pipeline_retries_before + 1);
 
-    auto summary_response = HttpGet(http_base_url_ + "/metrics/summary");
+    auto summary_response = http_get_(http_base_url_ + "/metrics/summary");
     ASSERT_EQ(summary_response.status, 200)
         << "body=" << summary_response.resp_body;
     EXPECT_EQ(summary_response.content_type, "text/plain");
@@ -1422,14 +1430,14 @@ TEST_F(P2PMasterHttpEndpointsTest, MetricsEndpointsExposeRedisHAHealthMetrics) {
 
 TEST_F(P2PMasterHttpEndpointsTest,
        MetricsEndpointReflectsPopulatedDataAndOperations) {
-    const std::string kKeyCountMetric = "master_key_count";
-    const std::string kAddReplicaMetric = "master_add_replica_requests_total";
-    const std::string kRemoveReplicaMetric =
+    const std::string KEY_COUNT_METRIC = "master_key_count";
+    const std::string ADD_REPLICA_METRIC = "master_add_replica_requests_total";
+    const std::string REMOVE_REPLICA_METRIC =
         "master_remove_replica_requests_total";
 
-    const int64_t key_count_baseline = GetMetricViaHttp(kKeyCountMetric);
-    const int64_t add_baseline = GetMetricViaHttp(kAddReplicaMetric);
-    const int64_t remove_baseline = GetMetricViaHttp(kRemoveReplicaMetric);
+    const int64_t key_count_baseline = get_metric_via_http_(KEY_COUNT_METRIC);
+    const int64_t add_baseline = get_metric_via_http_(ADD_REPLICA_METRIC);
+    const int64_t remove_baseline = get_metric_via_http_(REMOVE_REPLICA_METRIC);
 
     const std::vector<std::string> keys = {
         "metrics_test_key_0",
@@ -1437,25 +1445,25 @@ TEST_F(P2PMasterHttpEndpointsTest,
         "metrics_test_key_2",
     };
     for (const auto& key : keys) {
-        AddKey(key, /*size=*/4096, segment_id_a_);
+        add_key_(key, /*size=*/4096, segment_id_a_);
     }
 
     // The key-count gauge and the add-replica counter must follow the
     // populated data.
-    EXPECT_EQ(GetMetricViaHttp(kKeyCountMetric), key_count_baseline + 3);
-    EXPECT_EQ(GetMetricViaHttp(kAddReplicaMetric), add_baseline + 3);
+    EXPECT_EQ(get_metric_via_http_(KEY_COUNT_METRIC), key_count_baseline + 3);
+    EXPECT_EQ(get_metric_via_http_(ADD_REPLICA_METRIC), add_baseline + 3);
 
     for (const auto& key : keys) {
-        RemoveKey(key, segment_id_a_);
+        remove_key_(key, segment_id_a_);
     }
 
     // The gauge must drop back to the baseline and the remove-replica
     // counter must have advanced by the number of removals.
-    EXPECT_EQ(GetMetricViaHttp(kKeyCountMetric), key_count_baseline);
-    EXPECT_EQ(GetMetricViaHttp(kRemoveReplicaMetric), remove_baseline + 3);
+    EXPECT_EQ(get_metric_via_http_(KEY_COUNT_METRIC), key_count_baseline);
+    EXPECT_EQ(get_metric_via_http_(REMOVE_REPLICA_METRIC), remove_baseline + 3);
 
     // Cluster data-plane series are always emitted (zero values included).
-    auto resp = HttpGet(http_base_url_ + "/metrics");
+    auto resp = http_get_(http_base_url_ + "/metrics");
     ASSERT_EQ(resp.status, 200) << "body=" << resp.resp_body;
     EXPECT_NE(resp.resp_body.find("master_cluster_total_get_requests"),
               std::string::npos);
@@ -1480,25 +1488,25 @@ TEST_F(P2PMasterHttpEndpointsTest, StatusServerServesStandbyDiagnostics) {
     // routing.
     ExpectOversizedPostRejected(status_base_url + "/ha/status");
 
-    auto health = HttpGet(status_base_url + "/health");
+    auto health = http_get_(status_base_url + "/health");
     ASSERT_EQ(health.status, 200) << "body=" << health.resp_body;
     EXPECT_EQ(health.resp_body, "OK");
 
-    auto ha_status = HttpGet(status_base_url + "/ha/status");
+    auto ha_status = http_get_(status_base_url + "/ha/status");
     ASSERT_EQ(ha_status.status, 200) << "body=" << ha_status.resp_body;
-    const auto status_body = ParseJson(ha_status.resp_body, "/ha/status");
+    const auto status_body = parse_json_(ha_status.resp_body, "/ha/status");
     EXPECT_EQ(status_body["role"].asString(), "standby");
     EXPECT_EQ(status_body["state"].asString(), "WATCHING");
 
-    auto doctor = HttpGet(status_base_url + "/ha/doctor");
+    auto doctor = http_get_(status_base_url + "/ha/doctor");
     ASSERT_EQ(doctor.status, 200) << "body=" << doctor.resp_body;
-    const auto doctor_body = ParseJson(doctor.resp_body, "/ha/doctor");
+    const auto doctor_body = parse_json_(doctor.resp_body, "/ha/doctor");
     EXPECT_EQ(doctor_body["status"]["role"].asString(), "standby");
 
-    auto metrics = HttpGet(status_base_url + "/metrics");
+    auto metrics = http_get_(status_base_url + "/metrics");
     ASSERT_EQ(metrics.status, 200);
     EXPECT_EQ(metrics.content_type, "text/plain; version=0.0.4");
-    auto summary = HttpGet(status_base_url + "/metrics/summary");
+    auto summary = http_get_(status_base_url + "/metrics/summary");
     ASSERT_EQ(summary.status, 200);
     EXPECT_EQ(summary.content_type, "text/plain");
 
@@ -1525,7 +1533,7 @@ TEST_F(P2PMasterHttpEndpointsTest, StatusServerServesStandbyDiagnostics) {
     active_config.metrics.host = "127.0.0.1";
     P2PMasterRpcService active(active_config);
     ASSERT_TRUE(active.init().has_value());
-    ASSERT_EQ(HttpGet(status_base_url + "/health").status, 200);
+    ASSERT_EQ(http_get_(status_base_url + "/health").status, 200);
     ASSERT_NO_FATAL_FAILURE(expect_scoped_binding());
 }
 

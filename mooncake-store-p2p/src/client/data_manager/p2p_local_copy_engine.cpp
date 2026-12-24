@@ -10,7 +10,7 @@
 namespace mooncake {
 namespace {
 
-constexpr size_t kDefaultChunkBytes = 4ULL * 1024 * 1024;
+constexpr size_t DEFAULT_CHUNK_BYTES = 4ULL * 1024 * 1024;
 
 }  // namespace
 
@@ -49,7 +49,7 @@ P2PLocalCopyEngine::P2PLocalCopyEngine(const LocalTransferConfig& config,
     (void)registry_.Register(
         CreateStagedReadWriteCopier(copier_config_.staging_buffer_bytes > 0
                                         ? copier_config_.staging_buffer_bytes
-                                        : kDefaultChunkBytes));
+                                        : DEFAULT_CHUNK_BYTES));
 }
 
 tl::expected<void, ErrorCode> P2PLocalCopyEngine::RegisterCopier(
@@ -57,7 +57,7 @@ tl::expected<void, ErrorCode> P2PLocalCopyEngine::RegisterCopier(
     return registry_.Register(std::move(copier));
 }
 
-tl::expected<void, ErrorCode> P2PLocalCopyEngine::Run(
+tl::expected<void, ErrorCode> P2PLocalCopyEngine::run_(
     const CopyRequest& request) const {
     if (request.length == 0) return {};
     // The configured backstop, applied only when the caller has not set one of
@@ -112,7 +112,7 @@ tl::expected<void, ErrorCode> P2PLocalCopyEngine::Copy(
     request.destination =
         CopyEndpoint::FromHandle(*into, 0, destination.Size(), UUID{0, 0});
     request.length = total;
-    return Run(request);
+    return run_(request);
 }
 
 tl::expected<void, ErrorCode> P2PLocalCopyEngine::ReadToSlices(
@@ -143,7 +143,7 @@ tl::expected<void, ErrorCode> P2PLocalCopyEngine::ReadToSlices(
             request.destination.te_addressable = true;
         }
         request.length = chunk;
-        auto copied = Run(request);
+        auto copied = run_(request);
         if (!copied) return copied;
         offset += chunk;
     }
@@ -178,7 +178,7 @@ tl::expected<void, ErrorCode> P2PLocalCopyEngine::WriteFromSlices(
         request.destination =
             CopyEndpoint::FromHandle(*into, offset, slice.size, UUID{0, 0});
         request.length = slice.size;
-        auto copied = Run(request);
+        auto copied = run_(request);
         if (!copied) return copied;
         offset += slice.size;
     }
@@ -211,7 +211,7 @@ tl::expected<void, ErrorCode> P2PLocalCopyEngine::ReadToBuffer(
         CopyEndpoint::FromHandle(*from, 0, source.Size(), UUID{0, 0});
     request.destination = CopyEndpoint::FromHost(destination, size);
     request.length = source.Size();
-    return Run(request);
+    return run_(request);
 }
 
 LocalCopyStats P2PLocalCopyEngine::Stats() const {

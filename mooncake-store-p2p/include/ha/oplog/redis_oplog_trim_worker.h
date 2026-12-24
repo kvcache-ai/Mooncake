@@ -50,17 +50,17 @@ class RedisOpLogTrimWorker {
     void Stop();
 
    private:
-    ErrorCode ValidateConfig() const;
-    ErrorCode TrimOnce();
-    void Run();
+    ErrorCode validate_config_() const;
+    ErrorCode trim_once_();
+    void run_();
 
-    std::string KeyPrefix() const;
-    ErrorCode ReadSequenceKey(redisContext* ctx, const std::string& key,
-                              uint64_t& sequence_id) const;
-    ErrorCode AdvanceTrimmed(redisContext* ctx, uint64_t target,
-                             uint64_t& sequence_id) const;
-    ErrorCode CollectGarbage(redisContext* ctx, uint64_t latest,
-                             uint64_t trimmed, uint64_t& deleted_to) const;
+    std::string key_prefix_() const;
+    ErrorCode read_sequence_key_(redisContext* ctx, const std::string& key,
+                                 uint64_t& sequence_id) const;
+    ErrorCode advance_trimmed_(redisContext* ctx, uint64_t target,
+                               uint64_t& sequence_id) const;
+    ErrorCode collect_garbage_(redisContext* ctx, uint64_t latest,
+                               uint64_t trimmed, uint64_t& deleted_to) const;
 
     RedisOpLogTrimWorkerConfig config_;
     std::mutex mutex_;

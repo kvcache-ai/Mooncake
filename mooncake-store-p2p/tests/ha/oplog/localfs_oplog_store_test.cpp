@@ -22,21 +22,22 @@ class LocalFsOpLogStoreTest : public ::testing::Test {
 
     void TearDown() override { fs::remove_all(test_dir_); }
 
-    std::unique_ptr<LocalFsOpLogStore> CreateWriter() {
+    std::unique_ptr<LocalFsOpLogStore> create_writer_() {
         auto store = std::make_unique<LocalFsOpLogStore>(
             cluster_id_, test_dir_, /*enable_batch_write=*/true);
         EXPECT_EQ(ErrorCode::OK, store->Init());
         return store;
     }
 
-    std::unique_ptr<LocalFsOpLogStore> CreateReader() {
+    std::unique_ptr<LocalFsOpLogStore> create_reader_() {
         auto store = std::make_unique<LocalFsOpLogStore>(
             cluster_id_, test_dir_, /*enable_batch_write=*/false);
         EXPECT_EQ(ErrorCode::OK, store->Init());
         return store;
     }
 
-    OpLogEntry MakeEntry(uint64_t seq_id, const std::string& key = "test_key") {
+    OpLogEntry make_entry_(uint64_t seq_id,
+                           const std::string& key = "test_key") {
         OpLogEntry entry;
         entry.sequence_id = seq_id;
         entry.op_type = OpType::PUT_END;
@@ -53,7 +54,7 @@ class LocalFsOpLogStoreTest : public ::testing::Test {
 // --- Init tests ---
 
 TEST_F(LocalFsOpLogStoreTest, InitCreatesDirectoryStructure) {
-    auto store = CreateWriter();
+    auto store = create_writer_();
     EXPECT_TRUE(fs::exists(test_dir_ + "/" + cluster_id_ + "/segments"));
     // snapshots dir is created lazily on first RecordSnapshotSequenceId
     EXPECT_FALSE(fs::exists(test_dir_ + "/" + cluster_id_ + "/snapshots"));
@@ -61,7 +62,7 @@ TEST_F(LocalFsOpLogStoreTest, InitCreatesDirectoryStructure) {
 }
 
 TEST_F(LocalFsOpLogStoreTest, InitWriterCreatesLatestFile) {
-    auto store = CreateWriter();
+    auto store = create_writer_();
     std::string latest_path = test_dir_ + "/" + cluster_id_ + "/latest";
     std::ifstream f(latest_path);
     std::string content;
@@ -92,7 +93,7 @@ TEST_F(LocalFsOpLogStoreTest, InitCleansTmpFiles) {
     EXPECT_TRUE(fs::exists(
         seg_dir + "/seg_00000000000000000001_00000000000000000010.tmp"));
 
-    auto store = CreateWriter();
+    auto store = create_writer_();
     EXPECT_FALSE(fs::exists(
         seg_dir + "/seg_00000000000000000001_00000000000000000010.tmp"));
 }
@@ -100,8 +101,8 @@ TEST_F(LocalFsOpLogStoreTest, InitCleansTmpFiles) {
 // --- Write tests ---
 
 TEST_F(LocalFsOpLogStoreTest, WriteSyncEntry) {
-    auto store = CreateWriter();
-    auto entry = MakeEntry(1);
+    auto store = create_writer_();
+    auto entry = make_entry_(1);
     EXPECT_EQ(ErrorCode::OK, store->WriteOpLog(entry, /*sync=*/true));
 
     // Verify it was flushed to a segment file
@@ -114,14 +115,14 @@ TEST_F(LocalFsOpLogStoreTest, WriteSyncEntry) {
 }
 
 TEST_F(LocalFsOpLogStoreTest, WriteAsyncBatchFlush) {
-    auto store = CreateWriter();
+    auto store = create_writer_();
     // Write several async entries
     for (uint64_t i = 1; i <= 5; i++) {
         EXPECT_EQ(ErrorCode::OK,
-                  store->WriteOpLog(MakeEntry(i), /*sync=*/false));
+                  store->WriteOpLog(make_entry_(i), /*sync=*/false));
     }
     // Force flush by writing a sync entry
-    EXPECT_EQ(ErrorCode::OK, store->WriteOpLog(MakeEntry(6), /*sync=*/true));
+    EXPECT_EQ(ErrorCode::OK, store->WriteOpLog(make_entry_(6), /*sync=*/true));
 
     // All entries should be readable
     OpLogEntry read_entry;
@@ -132,17 +133,17 @@ TEST_F(LocalFsOpLogStoreTest, WriteAsyncBatchFlush) {
 }
 
 TEST_F(LocalFsOpLogStoreTest, WriteReaderReturnsError) {
-    auto store = CreateReader();
-    auto entry = MakeEntry(1);
+    auto store = create_reader_();
+    auto entry = make_entry_(1);
     EXPECT_EQ(ErrorCode::INVALID_PARAMS, store->WriteOpLog(entry, true));
 }
 
 TEST_F(LocalFsOpLogStoreTest, WriteUpdatesLatestFile) {
-    auto store = CreateWriter();
+    auto store = create_writer_();
     for (uint64_t i = 1; i <= 3; i++) {
-        store->WriteOpLog(MakeEntry(i), /*sync=*/false);
+        store->WriteOpLog(make_entry_(i), /*sync=*/false);
     }
-    store->WriteOpLog(MakeEntry(4), /*sync=*/true);
+    store->WriteOpLog(make_entry_(4), /*sync=*/true);
 
     uint64_t latest = 0;
     EXPECT_EQ(ErrorCode::OK, store->GetLatestSequenceId(latest));
@@ -150,10 +151,10 @@ TEST_F(LocalFsOpLogStoreTest, WriteUpdatesLatestFile) {
 }
 
 TEST_F(LocalFsOpLogStoreTest, WriteOutOfOrderBatchStillReadableBySequenceId) {
-    auto store = CreateWriter();
+    auto store = create_writer_();
 
-    EXPECT_EQ(ErrorCode::OK, store->WriteOpLog(MakeEntry(2), /*sync=*/false));
-    EXPECT_EQ(ErrorCode::OK, store->WriteOpLog(MakeEntry(1), /*sync=*/true));
+    EXPECT_EQ(ErrorCode::OK, store->WriteOpLog(make_entry_(2), /*sync=*/false));
+    EXPECT_EQ(ErrorCode::OK, store->WriteOpLog(make_entry_(1), /*sync=*/true));
 
     OpLogEntry entry1;
     OpLogEntry entry2;
@@ -171,8 +172,8 @@ TEST_F(LocalFsOpLogStoreTest, WriteOutOfOrderBatchStillReadableBySequenceId) {
 
 TEST_F(LocalFsOpLogStoreTest,
        RewritePersistedSequenceWithDifferentPayloadFails) {
-    auto store = CreateWriter();
-    auto entry = MakeEntry(1);
+    auto store = create_writer_();
+    auto entry = make_entry_(1);
     ASSERT_EQ(ErrorCode::OK, store->WriteOpLog(entry, /*sync=*/true));
 
     auto conflicting = entry;
@@ -187,13 +188,13 @@ TEST_F(LocalFsOpLogStoreTest,
 TEST_F(LocalFsOpLogStoreTest,
        RewritePersistedSequenceAfterRestartWithDifferentPayloadFails) {
     {
-        auto store = CreateWriter();
-        auto entry = MakeEntry(1);
+        auto store = create_writer_();
+        auto entry = make_entry_(1);
         ASSERT_EQ(ErrorCode::OK, store->WriteOpLog(entry, /*sync=*/true));
     }
 
-    auto reopened = CreateWriter();
-    auto conflicting = MakeEntry(1);
+    auto reopened = create_writer_();
+    auto conflicting = make_entry_(1);
     conflicting.payload = "payload_after_restart_conflict";
     EXPECT_NE(ErrorCode::OK, reopened->WriteOpLog(conflicting, /*sync=*/true));
 
@@ -205,8 +206,8 @@ TEST_F(LocalFsOpLogStoreTest,
 // --- Read tests ---
 
 TEST_F(LocalFsOpLogStoreTest, ReadOpLogSingleEntry) {
-    auto store = CreateWriter();
-    store->WriteOpLog(MakeEntry(1), true);
+    auto store = create_writer_();
+    store->WriteOpLog(make_entry_(1), true);
 
     OpLogEntry entry;
     EXPECT_EQ(ErrorCode::OK, store->ReadOpLog(1, entry));
@@ -215,15 +216,15 @@ TEST_F(LocalFsOpLogStoreTest, ReadOpLogSingleEntry) {
 }
 
 TEST_F(LocalFsOpLogStoreTest, ReadOpLogNotFound) {
-    auto store = CreateWriter();
+    auto store = create_writer_();
     OpLogEntry entry;
     EXPECT_EQ(ErrorCode::OPLOG_ENTRY_NOT_FOUND, store->ReadOpLog(999, entry));
 }
 
 TEST_F(LocalFsOpLogStoreTest, ReadOpLogSinceBasic) {
-    auto store = CreateWriter();
+    auto store = create_writer_();
     for (uint64_t i = 1; i <= 10; i++) {
-        store->WriteOpLog(MakeEntry(i), /*sync=*/(i == 10));
+        store->WriteOpLog(make_entry_(i), /*sync=*/(i == 10));
     }
 
     std::vector<OpLogEntry> entries;
@@ -234,9 +235,9 @@ TEST_F(LocalFsOpLogStoreTest, ReadOpLogSinceBasic) {
 }
 
 TEST_F(LocalFsOpLogStoreTest, ReadOpLogSinceWithOffset) {
-    auto store = CreateWriter();
+    auto store = create_writer_();
     for (uint64_t i = 1; i <= 10; i++) {
-        store->WriteOpLog(MakeEntry(i), /*sync=*/(i == 10));
+        store->WriteOpLog(make_entry_(i), /*sync=*/(i == 10));
     }
 
     std::vector<OpLogEntry> entries;
@@ -246,9 +247,9 @@ TEST_F(LocalFsOpLogStoreTest, ReadOpLogSinceWithOffset) {
 }
 
 TEST_F(LocalFsOpLogStoreTest, ReadOpLogSinceWithLimit) {
-    auto store = CreateWriter();
+    auto store = create_writer_();
     for (uint64_t i = 1; i <= 10; i++) {
-        store->WriteOpLog(MakeEntry(i), /*sync=*/(i == 10));
+        store->WriteOpLog(make_entry_(i), /*sync=*/(i == 10));
     }
 
     std::vector<OpLogEntry> entries;
@@ -257,10 +258,10 @@ TEST_F(LocalFsOpLogStoreTest, ReadOpLogSinceWithLimit) {
 }
 
 TEST_F(LocalFsOpLogStoreTest, ReadOpLogSinceAcrossSegments) {
-    auto store = CreateWriter();
+    auto store = create_writer_();
     // Write entries with sync=true to force separate segments
     for (uint64_t i = 1; i <= 3; i++) {
-        store->WriteOpLog(MakeEntry(i), /*sync=*/true);
+        store->WriteOpLog(make_entry_(i), /*sync=*/true);
     }
 
     std::vector<OpLogEntry> entries;
@@ -269,22 +270,22 @@ TEST_F(LocalFsOpLogStoreTest, ReadOpLogSinceAcrossSegments) {
 }
 
 TEST_F(LocalFsOpLogStoreTest, GetLatestSequenceIdFirstBoot) {
-    auto store = CreateWriter();
+    auto store = create_writer_();
     uint64_t seq = 999;
     EXPECT_EQ(ErrorCode::OK, store->GetLatestSequenceId(seq));
     EXPECT_EQ(0, seq);
 }
 
 TEST_F(LocalFsOpLogStoreTest, GetMaxSequenceIdEmpty) {
-    auto store = CreateWriter();
+    auto store = create_writer_();
     uint64_t seq = 0;
     EXPECT_EQ(ErrorCode::OPLOG_ENTRY_NOT_FOUND, store->GetMaxSequenceId(seq));
 }
 
 TEST_F(LocalFsOpLogStoreTest, GetMaxSequenceIdAfterWrite) {
-    auto store = CreateWriter();
+    auto store = create_writer_();
     for (uint64_t i = 1; i <= 5; i++) {
-        store->WriteOpLog(MakeEntry(i), /*sync=*/(i == 5));
+        store->WriteOpLog(make_entry_(i), /*sync=*/(i == 5));
     }
     uint64_t seq = 0;
     EXPECT_EQ(ErrorCode::OK, store->GetMaxSequenceId(seq));
@@ -294,8 +295,8 @@ TEST_F(LocalFsOpLogStoreTest, GetMaxSequenceIdAfterWrite) {
 // --- Corrupted segment file tests ---
 
 TEST_F(LocalFsOpLogStoreTest, ReadCorruptedSegmentBadMagic) {
-    auto store = CreateWriter();
-    store->WriteOpLog(MakeEntry(1), /*sync=*/true);
+    auto store = create_writer_();
+    store->WriteOpLog(make_entry_(1), /*sync=*/true);
 
     // Corrupt the segment file by overwriting magic bytes
     auto seg_dir = test_dir_ + "/" + cluster_id_ + "/segments";
@@ -314,8 +315,8 @@ TEST_F(LocalFsOpLogStoreTest, ReadCorruptedSegmentBadMagic) {
 }
 
 TEST_F(LocalFsOpLogStoreTest, ReadCorruptedSegmentWrongVersion) {
-    auto store = CreateWriter();
-    store->WriteOpLog(MakeEntry(1), /*sync=*/true);
+    auto store = create_writer_();
+    store->WriteOpLog(make_entry_(1), /*sync=*/true);
 
     auto seg_dir = test_dir_ + "/" + cluster_id_ + "/segments";
     for (auto& p : fs::directory_iterator(seg_dir)) {
@@ -336,8 +337,8 @@ TEST_F(LocalFsOpLogStoreTest, ReadCorruptedSegmentWrongVersion) {
 }
 
 TEST_F(LocalFsOpLogStoreTest, ReadCorruptedSegmentTruncated) {
-    auto store = CreateWriter();
-    store->WriteOpLog(MakeEntry(1), /*sync=*/true);
+    auto store = create_writer_();
+    store->WriteOpLog(make_entry_(1), /*sync=*/true);
 
     auto seg_dir = test_dir_ + "/" + cluster_id_ + "/segments";
     for (auto& p : fs::directory_iterator(seg_dir)) {
@@ -355,7 +356,7 @@ TEST_F(LocalFsOpLogStoreTest, ReadCorruptedSegmentTruncated) {
 // --- Snapshot tests ---
 
 TEST_F(LocalFsOpLogStoreTest, SnapshotRecordAndGet) {
-    auto store = CreateWriter();
+    auto store = create_writer_();
     EXPECT_EQ(ErrorCode::OK, store->RecordSnapshotSequenceId("snap1", 42));
 
     uint64_t seq = 0;
@@ -364,13 +365,13 @@ TEST_F(LocalFsOpLogStoreTest, SnapshotRecordAndGet) {
 }
 
 TEST_F(LocalFsOpLogStoreTest, SnapshotNotFound) {
-    auto store = CreateWriter();
+    auto store = create_writer_();
     uint64_t seq = 0;
     EXPECT_NE(ErrorCode::OK, store->GetSnapshotSequenceId("nonexistent", seq));
 }
 
 TEST_F(LocalFsOpLogStoreTest, SnapshotIdValidation) {
-    auto store = CreateWriter();
+    auto store = create_writer_();
     EXPECT_EQ(ErrorCode::INVALID_PARAMS,
               store->RecordSnapshotSequenceId("../escape", 1));
     EXPECT_EQ(ErrorCode::INVALID_PARAMS,
@@ -382,10 +383,10 @@ TEST_F(LocalFsOpLogStoreTest, SnapshotIdValidation) {
 // --- Cleanup tests ---
 
 TEST_F(LocalFsOpLogStoreTest, CleanupRemovesOldSegments) {
-    auto store = CreateWriter();
+    auto store = create_writer_();
     // Write entries in separate segments (sync=true each time)
     for (uint64_t i = 1; i <= 5; i++) {
-        store->WriteOpLog(MakeEntry(i), /*sync=*/true);
+        store->WriteOpLog(make_entry_(i), /*sync=*/true);
     }
 
     // Count segments before cleanup
@@ -407,15 +408,15 @@ TEST_F(LocalFsOpLogStoreTest, CleanupRemovesOldSegments) {
 }
 
 TEST_F(LocalFsOpLogStoreTest, CleanupEmptyDir) {
-    auto store = CreateWriter();
+    auto store = create_writer_();
     EXPECT_EQ(ErrorCode::OK, store->CleanupOpLogBefore(100));
 }
 
 // --- ChangeNotifier tests ---
 
 TEST_F(LocalFsOpLogStoreTest, ChangeNotifierBasic) {
-    auto writer = CreateWriter();
-    auto reader = CreateReader();
+    auto writer = create_writer_();
+    auto reader = create_reader_();
 
     auto notifier = reader->CreateChangeNotifier(cluster_id_);
     ASSERT_NE(nullptr, notifier);
@@ -435,7 +436,7 @@ TEST_F(LocalFsOpLogStoreTest, ChangeNotifierBasic) {
     EXPECT_TRUE(notifier->IsHealthy());
 
     // Write an entry from writer
-    writer->WriteOpLog(MakeEntry(1), /*sync=*/true);
+    writer->WriteOpLog(make_entry_(1), /*sync=*/true);
 
     // Wait for notifier to deliver it (with timeout)
     {
@@ -450,13 +451,13 @@ TEST_F(LocalFsOpLogStoreTest, ChangeNotifierBasic) {
 }
 
 TEST_F(LocalFsOpLogStoreTest, ChangeNotifierCatchUp) {
-    auto writer = CreateWriter();
+    auto writer = create_writer_();
     // Write entries BEFORE starting notifier
     for (uint64_t i = 1; i <= 5; i++) {
-        writer->WriteOpLog(MakeEntry(i), /*sync=*/(i == 5));
+        writer->WriteOpLog(make_entry_(i), /*sync=*/(i == 5));
     }
 
-    auto reader = CreateReader();
+    auto reader = create_reader_();
     auto notifier = reader->CreateChangeNotifier(cluster_id_);
     ASSERT_NE(nullptr, notifier);
 
@@ -487,8 +488,8 @@ TEST_F(LocalFsOpLogStoreTest, ChangeNotifierCatchUp) {
 }
 
 TEST_F(LocalFsOpLogStoreTest, ChangeNotifierStopNoMoreCallbacks) {
-    auto writer = CreateWriter();
-    auto reader = CreateReader();
+    auto writer = create_writer_();
+    auto reader = create_reader_();
 
     auto notifier = reader->CreateChangeNotifier(cluster_id_);
     ASSERT_NE(nullptr, notifier);
@@ -501,7 +502,7 @@ TEST_F(LocalFsOpLogStoreTest, ChangeNotifierStopNoMoreCallbacks) {
     notifier->Stop();
 
     // Write after stop - should not trigger callback
-    writer->WriteOpLog(MakeEntry(1), /*sync=*/true);
+    writer->WriteOpLog(make_entry_(1), /*sync=*/true);
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     EXPECT_EQ(0, callback_count.load());
 }

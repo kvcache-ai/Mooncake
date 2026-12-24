@@ -144,23 +144,23 @@ class P2PMasterClient final {
     // Pool access, invocation and RPC metrics stay with the P2P protocol owner.
     template <auto ServiceMethod, typename ReturnType, typename... Args>
     [[nodiscard]] async_simple::coro::Lazy<tl::expected<ReturnType, ErrorCode>>
-    invoke_rpc_async(Args&&... args) {
-        return invoke_rpc_async_with_pool<ServiceMethod, ReturnType>(
+    invoke_rpc_async_(Args&&... args) {
+        return invoke_rpc_async_with_pool_<ServiceMethod, ReturnType>(
             client_accessor_.GetClientPool(), std::forward<Args>(args)...);
     }
 
     template <auto ServiceMethod, typename ReturnType, typename... Args>
     [[nodiscard]] async_simple::coro::Lazy<tl::expected<ReturnType, ErrorCode>>
-    invoke_rpc_async_with_pool(
+    invoke_rpc_async_with_pool_(
         std::shared_ptr<coro_io::client_pool<coro_rpc::coro_rpc_client>> pool,
         Args&&... args) {
-        return invoke_rpc_async_with_pool_config<ServiceMethod, ReturnType>(
+        return invoke_rpc_async_with_pool_config_<ServiceMethod, ReturnType>(
             pool, coro_rpc::request_config_t{}, std::forward<Args>(args)...);
     }
 
     template <auto ServiceMethod, typename ReturnType, typename... Args>
     [[nodiscard]] async_simple::coro::Lazy<tl::expected<ReturnType, ErrorCode>>
-    invoke_rpc_async_with_pool_config(
+    invoke_rpc_async_with_pool_config_(
         std::shared_ptr<coro_io::client_pool<coro_rpc::coro_rpc_client>> pool,
         coro_rpc::request_config_t config, Args&&... args) {
         if (metrics_) {
@@ -200,15 +200,15 @@ class P2PMasterClient final {
     }
 
     template <auto ServiceMethod, typename ReturnType, typename... Args>
-    [[nodiscard]] tl::expected<ReturnType, ErrorCode> invoke_rpc(
+    [[nodiscard]] tl::expected<ReturnType, ErrorCode> invoke_rpc_(
         Args&&... args) {
-        return invoke_rpc_via<ServiceMethod, ReturnType>(
+        return invoke_rpc_via_<ServiceMethod, ReturnType>(
             client_accessor_, std::forward<Args>(args)...);
     }
 
     template <auto ServiceMethod, typename ResultType, typename... Args>
     [[nodiscard]] std::vector<tl::expected<ResultType, ErrorCode>>
-    invoke_batch_rpc(size_t input_size, Args&&... args) {
+    invoke_batch_rpc_(size_t input_size, Args&&... args) {
         auto pool = client_accessor_.GetClientPool();
 
         if (metrics_) {
@@ -284,20 +284,20 @@ class P2PMasterClient final {
     };
 
     template <auto ServiceMethod, typename ReturnType, typename... Args>
-    [[nodiscard]] tl::expected<ReturnType, ErrorCode> invoke_rpc_via(
+    [[nodiscard]] tl::expected<ReturnType, ErrorCode> invoke_rpc_via_(
         RpcClientAccessor& accessor, Args&&... args) {
-        return invoke_rpc_via_config<ServiceMethod, ReturnType>(
+        return invoke_rpc_via_config_<ServiceMethod, ReturnType>(
             accessor, coro_rpc::request_config_t{},
             std::forward<Args>(args)...);
     }
 
     template <auto ServiceMethod, typename ReturnType, typename... Args>
-    [[nodiscard]] tl::expected<ReturnType, ErrorCode> invoke_rpc_via_config(
+    [[nodiscard]] tl::expected<ReturnType, ErrorCode> invoke_rpc_via_config_(
         RpcClientAccessor& accessor, coro_rpc::request_config_t config,
         Args&&... args) {
         try {
             return async_simple::coro::syncAwait(
-                invoke_rpc_async_with_pool_config<ServiceMethod, ReturnType>(
+                invoke_rpc_async_with_pool_config_<ServiceMethod, ReturnType>(
                     accessor.GetClientPool(), config,
                     std::forward<Args>(args)...));
         } catch (const std::exception& e) {

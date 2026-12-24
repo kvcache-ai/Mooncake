@@ -55,7 +55,7 @@ tl::expected<MutableBlock, ErrorCode> TilerManager::Allocate(size_t size,
     if (!allocation) {
         if (allocation.error() == ErrorCode::NO_AVAILABLE_HANDLE) {
             BlockEvent event;
-            event.type = EventType::kAllocationFailure;
+            event.type = EventType::ALLOCATION_FAILURE;
             event.tiler_id = tiler_id_;
             event.size_bytes = size;
             event.error = allocation.error();
@@ -75,8 +75,8 @@ tl::expected<ImmutableBlock, ErrorCode> TilerManager::Register(
     if (!registration) {
         return tl::make_unexpected(registration.error());
     }
-    return InsertRegistered(std::move(owned), registration.value(),
-                            /*defer_notify=*/false);
+    return insert_registered_(std::move(owned), registration.value(),
+                              /*defer_notify=*/false);
 }
 
 tl::expected<ImmutableBlock, ErrorCode> TilerManager::RegisterWithHandle(
@@ -85,10 +85,10 @@ tl::expected<ImmutableBlock, ErrorCode> TilerManager::RegisterWithHandle(
     CompletedBlock owned = std::move(block);
     if (IsStopped()) return tl::make_unexpected(ErrorCode::SHUTTING_DOWN);
     if (!registration) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    return InsertRegistered(std::move(owned), registration, defer_notify);
+    return insert_registered_(std::move(owned), registration, defer_notify);
 }
 
-tl::expected<ImmutableBlock, ErrorCode> TilerManager::InsertRegistered(
+tl::expected<ImmutableBlock, ErrorCode> TilerManager::insert_registered_(
     CompletedBlock&& block, const BlockRegistrationHandle& registration,
     bool defer_notify) {
     std::shared_lock<std::shared_mutex> mutation(replica_mutation_mu_);
@@ -114,7 +114,7 @@ void TilerManager::NotifyRegistered(const BlockRegistrationHandle& registration,
     registration.MarkPresent(tiler_id_);
 
     BlockEvent event;
-    event.type = EventType::kCommit;
+    event.type = EventType::COMMIT;
     event.key = registration.Key();
     event.tiler_id = tiler_id_;
     event.block_id = block_id;
@@ -135,7 +135,7 @@ void TilerManager::NotifyAccess(const BlockRegistrationHandle& registration,
         TokenOf(registration, tiler_id_, block.Id(), block.Size()));
 
     BlockEvent event;
-    event.type = EventType::kAccess;
+    event.type = EventType::ACCESS;
     event.key = registration.Key();
     event.tiler_id = tiler_id_;
     event.block_id = block.Id();
@@ -189,7 +189,7 @@ void TilerManager::NotifyDeleted(const BlockRegistrationHandle& registration,
     registration.MarkAbsent(tiler_id_);
 
     BlockEvent event;
-    event.type = EventType::kDelete;
+    event.type = EventType::DELETE;
     event.key = registration.Key();
     event.tiler_id = tiler_id_;
     event.block_id = block_id;

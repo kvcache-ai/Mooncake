@@ -95,17 +95,17 @@ class P2PRouteHandle {
  * Known bugs reproduced on 2026-11-10:
  * - EpochGuard hashes threads into shared reader slots. Overlapping readers
  *   can overwrite or clear another reader's epoch, allowing early reclamation.
- * - InnerPut retains the old node and predecessor across acquireResource(),
- *   whose eviction/GC can unlink or reuse them. retireNode() enqueues even if
+ * - inner_put_ retains the old node and predecessor across acquire_resource_(),
+ *   whose eviction/GC can unlink or reuse them. retire_node_() enqueues even if
  *   unlinking fails, causing duplicate retirement and free-list corruption.
- * - ComputeSafeEpoch() returns 0 for an active epoch-0 reader, while SyncGC()
- *   reclaims retire_epoch <= safe_epoch, prematurely reclaiming epoch-0 nodes.
- * These bugs can recycle nodes still in use and cause invalid memory access,
- * including a null-pointer memcmp. They have not been fixed by disabling the
- * default configuration.
- * Representative batch/local-first workloads have not established a net
- * benefit from this cache. Validate master load and end-to-end latency savings
- * against client memory/CPU and invalidation costs before enabling by default.
+ * - compute_safe_epoch_() returns 0 for an active epoch-0 reader, while
+ *   sync_gc_() reclaims retire_epoch <= safe_epoch, prematurely reclaiming
+ * epoch-0 nodes. These bugs can recycle nodes still in use and cause invalid
+ * memory access, including a null-pointer memcmp. They have not been fixed by
+ * disabling the default configuration. Representative batch/local-first
+ * workloads have not established a net benefit from this cache. Validate master
+ * load and end-to-end latency savings against client memory/CPU and
+ * invalidation costs before enabling by default.
  *
  * INTENDED PROTECTION MODEL (currently violated by the bugs above):
  * 1. [Node Metadata]: Readers enter an epoch guard before traversing bucket
@@ -164,14 +164,14 @@ class RouteCache {
     /**
      * @brief RAII guard that pins the current epoch for the calling thread.
      *
-     * While the guard is alive, SyncGC will not recycle any Node that was
+     * While the guard is alive, sync_gc_ will not recycle any Node that was
      * retired in or after the pinned epoch. This ensures safe lock-free
      * traversal of bucket chains in Get() and RemoveReplica().
      */
     class EpochGuard {
        public:
         explicit EpochGuard(RouteCache* cache) : cache_(cache) {
-            slot_ = GetReaderSlot();
+            slot_ = get_reader_slot_();
             cache_->reader_slots_[slot_].epoch.store(
                 cache_->global_epoch_.load(std::memory_order_acquire),
                 std::memory_order_release);
@@ -186,7 +186,7 @@ class RouteCache {
         EpochGuard& operator=(const EpochGuard&) = delete;
 
        private:
-        static size_t GetReaderSlot() {
+        static size_t get_reader_slot_() {
             static thread_local size_t slot =
                 std::hash<std::thread::id>{}(std::this_thread::get_id()) %
                 MAX_READER_SLOTS;
@@ -203,7 +203,7 @@ class RouteCache {
      * Returns the maximum epoch E such that no active reader is in epoch <= E.
      * Nodes retired at epoch <= E can be safely recycled.
      */
-    uint64_t ComputeSafeEpoch() const;
+    uint64_t compute_safe_epoch_() const;
 
     std::atomic<uint64_t> global_epoch_{0};
     std::unique_ptr<ReaderSlot[]> reader_slots_;
@@ -325,31 +325,33 @@ class RouteCache {
     };
 
    private:
-    void InnerPut(Shard& shard, size_t bucket_idx, size_t hash_val,
-                  std::string_view key,
-                  const std::vector<P2PRouteDescriptor>& replicas, bool merge);
+    void inner_put_(Shard& shard, size_t bucket_idx, size_t hash_val,
+                    std::string_view key,
+                    const std::vector<P2PRouteDescriptor>& replicas,
+                    bool merge);
 
-    void BuildReplicaList(
+    void build_replica_list_(
         Node* old_node,
         const std::vector<P2PRouteDescriptor>& increment_replicas,
         const std::vector<P2PRouteDescriptor>& remove_replicas,
         std::vector<P2PRouteDescriptor>& out);
 
-    size_t Evict(Shard& shard, size_t goal_free_count) REQUIRES(shard.mtx_);
-    void GCLoop();
-    void SyncGC(Shard& shard) REQUIRES(shard.mtx_);
+    size_t evict_(Shard& shard, size_t goal_free_count) REQUIRES(shard.mtx_);
+    void gc_loop_();
+    void sync_gc_(Shard& shard) REQUIRES(shard.mtx_);
 
     // Internal Helpers
 
     // Returns {prev, node} for a given key in the bucket.
-    std::pair<Node*, Node*> findNodeInBucket(Shard& shard, size_t bucket_idx,
-                                             const char* key_ptr,
-                                             uint32_t key_len);
+    std::pair<Node*, Node*> find_node_in_bucket_(Shard& shard,
+                                                 size_t bucket_idx,
+                                                 const char* key_ptr,
+                                                 uint32_t key_len);
 
-    void retireNode(Shard& shard, Node* prev, Node* node, size_t bucket_idx)
+    void retire_node_(Shard& shard, Node* prev, Node* node, size_t bucket_idx)
         REQUIRES(shard.mtx_);
 
-    bool acquireResource(
+    bool acquire_resource_(
         Shard& shard, size_t total_size, Node** out_node,
         std::optional<offset_allocator::OffsetAllocationHandle>& out_handle)
         REQUIRES(shard.mtx_);

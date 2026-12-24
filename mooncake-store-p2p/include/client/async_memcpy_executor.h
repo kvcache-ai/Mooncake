@@ -70,10 +70,10 @@ class AsyncMemcpyExecutor {
         std::function<void()> cancel;
     };
 
-    void WorkerMain();
+    void worker_main_();
 
     template <typename ResultType>
-    static void FinishBatchTask(
+    static void finish_batch_task_(
         const std::shared_ptr<BatchState<ResultType>>& state,
         size_t batch_index, ResultType result) {
         if (!state || batch_index >= state->results.size()) {
@@ -127,8 +127,8 @@ AsyncMemcpyExecutor::SubmitBatchTasks(const std::vector<size_t>& indices,
             if (shutting_down_) {
                 // Cancel remaining slots synchronously.
                 for (size_t slot = enqueued; slot < indices.size(); ++slot) {
-                    FinishBatchTask(batch_state, slot,
-                                    (*on_error_ptr)(indices[slot]));
+                    finish_batch_task_(batch_state, slot,
+                                       (*on_error_ptr)(indices[slot]));
                 }
                 return BatchHandle<ResultType>{batch_state};
             }
@@ -151,10 +151,10 @@ AsyncMemcpyExecutor::SubmitBatchTasks(const std::vector<size_t>& indices,
                                << index;
                     result = (*on_error_ptr)(index);
                 }
-                FinishBatchTask(batch_state, slot, std::move(result));
+                finish_batch_task_(batch_state, slot, std::move(result));
             };
             queue_task.cancel = [batch_state, on_error_ptr, slot, index]() {
-                FinishBatchTask(batch_state, slot, (*on_error_ptr)(index));
+                finish_batch_task_(batch_state, slot, (*on_error_ptr)(index));
             };
             tasks_.push(std::move(queue_task));
         }

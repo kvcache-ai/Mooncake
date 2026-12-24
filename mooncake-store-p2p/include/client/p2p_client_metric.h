@@ -63,7 +63,7 @@ struct DataMetric {
     void RecordPut(int64_t elapsed_us, ErrorCode err, uint64_t bytes);
 
    protected:
-    void append_get_put_summary(std::ostream& ss);
+    void append_get_put_summary_(std::ostream& ss);
 };
 
 // Request metrics = DataMetric + inflight (end-to-end dimension).
@@ -237,7 +237,7 @@ struct TierMetric {
 
     // Polls each tier's usage into used_bytes. Only called from
     // serialize()/summary_metrics(), never from the data path.
-    void RefreshUsage();
+    void refresh_usage_();
 
     std::unordered_map<UUID, TierEntry> tiers_;
 };
@@ -260,13 +260,13 @@ struct KeyRetentionMetric {
     std::string summary_metrics();
 
    private:
-    void CollectBuckets(std::vector<int64_t>& live_age_buckets,
-                        std::vector<int64_t>& removed_buckets);
-    std::vector<int64_t> BuildLiveAgeBuckets(int64_t t) const;
-    int64_t ToOffsetSeconds(std::chrono::steady_clock::time_point tp) const;
-    size_t CohortIndex(int64_t birth_offset_seconds) const;
+    void collect_buckets_(std::vector<int64_t>& live_age_buckets,
+                          std::vector<int64_t>& removed_buckets);
+    std::vector<int64_t> build_live_age_buckets_(int64_t t) const;
+    int64_t to_offset_seconds_(std::chrono::steady_clock::time_point tp) const;
+    size_t cohort_index_(int64_t birth_offset_seconds) const;
     // Geometric (~1.3x) birth-offset boundaries for the cohort counters.
-    static std::vector<int64_t> BuildCohortBounds();
+    static std::vector<int64_t> build_cohort_bounds_();
 
    private:
     const std::chrono::steady_clock::time_point anchor_;
@@ -274,19 +274,19 @@ struct KeyRetentionMetric {
     const std::string prefix_;
     const std::map<std::string, std::string> labels_;
 
-    ylt::metric::gauge_t live_keys;
-    ylt::metric::counter_t removed_keys;
-    ylt::metric::histogram_t removed_age;
+    ylt::metric::gauge_t live_keys_;
+    ylt::metric::counter_t removed_keys_;
+    ylt::metric::histogram_t removed_age_;
 
     // Birth cohorts for the live-age distribution. cohorts_[i] counts
     // live keys whose birth offset (seconds since anchor_) falls in
     // [cohort_bounds_[i], cohort_bounds_[i+1]); the last slot extends to
-    // +inf (births beyond kCohortCoverageSeconds clamp into it).
+    // +inf (births beyond COHORT_COVERAGE_SECONDS clamp into it).
     // At scrape time a slot's keys are all estimated at "now - midpoint(slot)",
     // so the error is at most one slot width.
     // Example: a key born 100s after anchor lands in slot [81, 106);
     // at t=1000s its age is estimated as 1000 - 93 = 907s (true: 900s).
-    static constexpr int64_t kCohortCoverageSeconds = 365 * 24 * 3600;
+    static constexpr int64_t COHORT_COVERAGE_SECONDS = 365 * 24 * 3600;
     std::vector<int64_t> cohort_bounds_;
     std::vector<std::atomic<int64_t>> cohorts_;
 };
@@ -358,7 +358,7 @@ struct P2PClientMetric {
     std::atomic<bool> should_stop_metrics_thread_{false};
     uint64_t metrics_interval_seconds_{0};
 
-    void StartMetricsReportingThread();
+    void start_metrics_reporting_thread_();
 };
 
 }  // namespace mooncake

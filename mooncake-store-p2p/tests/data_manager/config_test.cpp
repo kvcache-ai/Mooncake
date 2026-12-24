@@ -52,7 +52,8 @@ tl::expected<DataManagerOptions, ErrorCode> Parse(const std::string& text) {
 
 class DataManagerConfigTest : public ::testing::Test {
    protected:
-    static void CheckWorkerPools(size_t business_workers, size_t poll_workers) {
+    static void check_worker_pools_(size_t business_workers,
+                                    size_t poll_workers) {
         DataManagerOptions options;
         options.local_transfer.business_coro_worker_num = business_workers;
         options.local_transfer.te_async_poll_worker_num = poll_workers;
@@ -88,12 +89,12 @@ class DataManagerConfigTest : public ::testing::Test {
 TEST_F(DataManagerConfigTest, BusinessWorkersAreIndependentOfTePolling) {
     for (size_t poll_workers : {0u, 2u, 4u}) {
         SCOPED_TRACE(poll_workers);
-        CheckWorkerPools(3, poll_workers);
+        check_worker_pools_(3, poll_workers);
     }
 }
 
 TEST_F(DataManagerConfigTest, ZeroBusinessWorkersUseHardwareConcurrency) {
-    CheckWorkerPools(0, 0);
+    check_worker_pools_(0, 0);
 }
 
 TEST_F(DataManagerConfigTest, ShippedDefaultBuildsOneDramTier) {
@@ -752,12 +753,12 @@ TEST_F(DataManagerConfigTest,
 
 // An unwaited handle makes the configured drain timeout observable.
 TEST_F(DataManagerConfigTest, TheTierFileSetsTheStopDrainTimeout) {
-    static constexpr const char* kJson = R"({
+    static constexpr const char* JSON = R"({
   "stop_drain_timeout_ms": 100,
   "tiers": [{"type": "DRAM", "capacity": 4194304, "priority": 10}]
 })";
 
-    auto options = Parse(kJson);
+    auto options = Parse(JSON);
     ASSERT_TRUE(options);
     ASSERT_EQ(options->stop_drain_timeout, std::chrono::milliseconds(100));
     options->register_tiers_with_transfer_engine = false;

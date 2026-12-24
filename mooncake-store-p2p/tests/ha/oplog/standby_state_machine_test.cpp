@@ -23,7 +23,7 @@ class StandbyStateMachineTest : public ::testing::Test {
     std::unique_ptr<StandbyStateMachine> machine_;
 
     // Helper function to reach WATCHING state
-    void ReachWatchingState() {
+    void reach_watching_state_() {
         machine_->ProcessEvent(StandbyEvent::START);
         machine_->ProcessEvent(StandbyEvent::CONNECTED);
         machine_->ProcessEvent(StandbyEvent::SYNC_COMPLETE);
@@ -31,7 +31,7 @@ class StandbyStateMachineTest : public ::testing::Test {
     }
 
     // Helper function to reach SYNCING state
-    void ReachSyncingState() {
+    void reach_syncing_state_() {
         machine_->ProcessEvent(StandbyEvent::START);
         machine_->ProcessEvent(StandbyEvent::CONNECTED);
         EXPECT_EQ(StandbyState::SYNCING, machine_->GetState());
@@ -78,7 +78,7 @@ TEST_F(StandbyStateMachineTest, TestConnectedTransition) {
 }
 
 TEST_F(StandbyStateMachineTest, TestSyncCompleteTransition) {
-    ReachSyncingState();
+    reach_syncing_state_();
 
     auto result = machine_->ProcessEvent(StandbyEvent::SYNC_COMPLETE);
     EXPECT_TRUE(result.allowed);
@@ -92,7 +92,7 @@ TEST_F(StandbyStateMachineTest, TestSyncCompleteTransition) {
 }
 
 TEST_F(StandbyStateMachineTest, TestWatchHealthyNoOp) {
-    ReachWatchingState();
+    reach_watching_state_();
 
     // WATCH_HEALTHY in WATCHING state is a no-op (stays in WATCHING)
     auto result = machine_->ProcessEvent(StandbyEvent::WATCH_HEALTHY);
@@ -103,7 +103,7 @@ TEST_F(StandbyStateMachineTest, TestWatchHealthyNoOp) {
 }
 
 TEST_F(StandbyStateMachineTest, TestWatchBrokenTransition) {
-    ReachWatchingState();
+    reach_watching_state_();
 
     auto result = machine_->ProcessEvent(StandbyEvent::WATCH_BROKEN);
     EXPECT_TRUE(result.allowed);
@@ -116,7 +116,7 @@ TEST_F(StandbyStateMachineTest, TestWatchBrokenTransition) {
 }
 
 TEST_F(StandbyStateMachineTest, TestResyncRequiredTransition) {
-    ReachWatchingState();
+    reach_watching_state_();
 
     auto result = machine_->ProcessEvent(StandbyEvent::RESYNC_REQUIRED);
     EXPECT_TRUE(result.allowed);
@@ -127,7 +127,7 @@ TEST_F(StandbyStateMachineTest, TestResyncRequiredTransition) {
 }
 
 TEST_F(StandbyStateMachineTest, TestResyncRequiredWhileSyncing) {
-    ReachSyncingState();
+    reach_syncing_state_();
 
     auto result = machine_->ProcessEvent(StandbyEvent::RESYNC_REQUIRED);
     EXPECT_TRUE(result.allowed);
@@ -137,7 +137,7 @@ TEST_F(StandbyStateMachineTest, TestResyncRequiredWhileSyncing) {
 }
 
 TEST_F(StandbyStateMachineTest, TestDisconnectedFromWatching) {
-    ReachWatchingState();
+    reach_watching_state_();
 
     auto result = machine_->ProcessEvent(StandbyEvent::DISCONNECTED);
     EXPECT_TRUE(result.allowed);
@@ -147,7 +147,7 @@ TEST_F(StandbyStateMachineTest, TestDisconnectedFromWatching) {
 }
 
 TEST_F(StandbyStateMachineTest, TestPromoteTransition) {
-    ReachWatchingState();
+    reach_watching_state_();
 
     auto result = machine_->ProcessEvent(StandbyEvent::PROMOTE);
     EXPECT_TRUE(result.allowed);
@@ -161,7 +161,7 @@ TEST_F(StandbyStateMachineTest, TestPromoteTransition) {
 }
 
 TEST_F(StandbyStateMachineTest, TestPromotionSuccessTransition) {
-    ReachWatchingState();
+    reach_watching_state_();
     machine_->ProcessEvent(StandbyEvent::PROMOTE);
     EXPECT_EQ(StandbyState::PROMOTING, machine_->GetState());
 
@@ -175,7 +175,7 @@ TEST_F(StandbyStateMachineTest, TestPromotionSuccessTransition) {
 }
 
 TEST_F(StandbyStateMachineTest, TestPromotionFailedTransition) {
-    ReachWatchingState();
+    reach_watching_state_();
     machine_->ProcessEvent(StandbyEvent::PROMOTE);
     EXPECT_EQ(StandbyState::PROMOTING, machine_->GetState());
 
@@ -188,7 +188,7 @@ TEST_F(StandbyStateMachineTest, TestPromotionFailedTransition) {
 }
 
 TEST_F(StandbyStateMachineTest, TestStopTransition) {
-    ReachWatchingState();
+    reach_watching_state_();
 
     auto result = machine_->ProcessEvent(StandbyEvent::STOP);
     EXPECT_TRUE(result.allowed);
@@ -225,7 +225,7 @@ TEST_F(StandbyStateMachineTest, TestFatalErrorFromConnecting) {
 }
 
 TEST_F(StandbyStateMachineTest, TestSyncFailedFromSyncing) {
-    ReachSyncingState();
+    reach_syncing_state_();
 
     auto result = machine_->ProcessEvent(StandbyEvent::SYNC_FAILED);
     EXPECT_TRUE(result.allowed);
@@ -236,7 +236,7 @@ TEST_F(StandbyStateMachineTest, TestSyncFailedFromSyncing) {
 }
 
 TEST_F(StandbyStateMachineTest, TestDisconnectedFromSyncing) {
-    ReachSyncingState();
+    reach_syncing_state_();
 
     auto result = machine_->ProcessEvent(StandbyEvent::DISCONNECTED);
     EXPECT_TRUE(result.allowed);
@@ -246,7 +246,7 @@ TEST_F(StandbyStateMachineTest, TestDisconnectedFromSyncing) {
 }
 
 TEST_F(StandbyStateMachineTest, TestFatalErrorFromSyncing) {
-    ReachSyncingState();
+    reach_syncing_state_();
 
     auto result = machine_->ProcessEvent(StandbyEvent::FATAL_ERROR);
     EXPECT_TRUE(result.allowed);
@@ -256,7 +256,7 @@ TEST_F(StandbyStateMachineTest, TestFatalErrorFromSyncing) {
 }
 
 TEST_F(StandbyStateMachineTest, TestFatalErrorFromWatching) {
-    ReachWatchingState();
+    reach_watching_state_();
 
     auto result = machine_->ProcessEvent(StandbyEvent::FATAL_ERROR);
     EXPECT_TRUE(result.allowed);
@@ -268,7 +268,7 @@ TEST_F(StandbyStateMachineTest, TestFatalErrorFromWatching) {
 // ========== Reconnecting State Tests ==========
 
 TEST_F(StandbyStateMachineTest, TestReconnectingToSyncing) {
-    ReachWatchingState();
+    reach_watching_state_();
     machine_->ProcessEvent(StandbyEvent::WATCH_BROKEN);
     EXPECT_EQ(StandbyState::RECONNECTING, machine_->GetState());
 
@@ -280,7 +280,7 @@ TEST_F(StandbyStateMachineTest, TestReconnectingToSyncing) {
 }
 
 TEST_F(StandbyStateMachineTest, TestReconnectingToFailed) {
-    ReachWatchingState();
+    reach_watching_state_();
     machine_->ProcessEvent(StandbyEvent::WATCH_BROKEN);
     EXPECT_EQ(StandbyState::RECONNECTING, machine_->GetState());
 
@@ -292,7 +292,7 @@ TEST_F(StandbyStateMachineTest, TestReconnectingToFailed) {
 }
 
 TEST_F(StandbyStateMachineTest, TestReconnectingMaxErrors) {
-    ReachWatchingState();
+    reach_watching_state_();
     machine_->ProcessEvent(StandbyEvent::WATCH_BROKEN);
     EXPECT_EQ(StandbyState::RECONNECTING, machine_->GetState());
 
@@ -306,7 +306,7 @@ TEST_F(StandbyStateMachineTest, TestReconnectingMaxErrors) {
 // ========== Recovering State Tests ==========
 
 TEST_F(StandbyStateMachineTest, TestRecoveringToWatching) {
-    ReachWatchingState();
+    reach_watching_state_();
     machine_->ProcessEvent(StandbyEvent::MAX_ERRORS_REACHED);
     EXPECT_EQ(StandbyState::RECOVERING, machine_->GetState());
 
@@ -318,7 +318,7 @@ TEST_F(StandbyStateMachineTest, TestRecoveringToWatching) {
 }
 
 TEST_F(StandbyStateMachineTest, TestRecoveringToReconnecting) {
-    ReachWatchingState();
+    reach_watching_state_();
     machine_->ProcessEvent(StandbyEvent::MAX_ERRORS_REACHED);
     EXPECT_EQ(StandbyState::RECOVERING, machine_->GetState());
 
@@ -330,7 +330,7 @@ TEST_F(StandbyStateMachineTest, TestRecoveringToReconnecting) {
 }
 
 TEST_F(StandbyStateMachineTest, TestRecoveringDisconnected) {
-    ReachWatchingState();
+    reach_watching_state_();
     machine_->ProcessEvent(StandbyEvent::MAX_ERRORS_REACHED);
     EXPECT_EQ(StandbyState::RECOVERING, machine_->GetState());
 
@@ -342,7 +342,7 @@ TEST_F(StandbyStateMachineTest, TestRecoveringDisconnected) {
 }
 
 TEST_F(StandbyStateMachineTest, TestRecoveringFatalError) {
-    ReachWatchingState();
+    reach_watching_state_();
     machine_->ProcessEvent(StandbyEvent::MAX_ERRORS_REACHED);
     EXPECT_EQ(StandbyState::RECOVERING, machine_->GetState());
 
@@ -393,7 +393,7 @@ TEST_F(StandbyStateMachineTest, TestForcePromoteFromFailed) {
 // ========== Promoted State Tests ==========
 
 TEST_F(StandbyStateMachineTest, TestPromotedToStopped) {
-    ReachWatchingState();
+    reach_watching_state_();
     machine_->ProcessEvent(StandbyEvent::PROMOTE);
     machine_->ProcessEvent(StandbyEvent::PROMOTION_SUCCESS);
     EXPECT_EQ(StandbyState::PROMOTED, machine_->GetState());
@@ -414,7 +414,7 @@ TEST_F(StandbyStateMachineTest, TestInvalidTransitions) {
     EXPECT_EQ(StandbyState::STOPPED, machine_->GetState());
 
     // Cannot promote when not in WATCHING state
-    ReachSyncingState();
+    reach_syncing_state_();
     auto result2 = machine_->ProcessEvent(StandbyEvent::PROMOTE);
     EXPECT_FALSE(result2.allowed);
     EXPECT_EQ(StandbyState::SYNCING, machine_->GetState());
@@ -429,7 +429,7 @@ TEST_F(StandbyStateMachineTest, TestInvalidTransitions) {
 // ========== Error Handling Tests ==========
 
 TEST_F(StandbyStateMachineTest, TestConsecutiveErrors) {
-    ReachWatchingState();
+    reach_watching_state_();
 
     // Simulate multiple errors
     for (int i = 0; i < 5; ++i) {
@@ -443,7 +443,7 @@ TEST_F(StandbyStateMachineTest, TestConsecutiveErrors) {
 }
 
 TEST_F(StandbyStateMachineTest, TestMaxErrorsReachedAutoTransition) {
-    ReachWatchingState();
+    reach_watching_state_();
 
     // IncrementErrors() automatically triggers MAX_ERRORS_REACHED when
     // threshold is reached
@@ -459,7 +459,7 @@ TEST_F(StandbyStateMachineTest, TestMaxErrorsReachedAutoTransition) {
 }
 
 TEST_F(StandbyStateMachineTest, TestMaxErrorsReachedManual) {
-    ReachWatchingState();
+    reach_watching_state_();
 
     // Manually trigger MAX_ERRORS_REACHED
     auto result = machine_->ProcessEvent(StandbyEvent::MAX_ERRORS_REACHED);
@@ -591,7 +591,7 @@ TEST_F(StandbyStateMachineTest, TestTimeInState) {
 // ========== Concurrent Tests ==========
 
 TEST_F(StandbyStateMachineTest, TestConcurrentStateQueries) {
-    ReachWatchingState();
+    reach_watching_state_();
 
     // Multiple threads querying state concurrently
     std::vector<std::thread> threads;
@@ -616,7 +616,7 @@ TEST_F(StandbyStateMachineTest, TestConcurrentStateQueries) {
 }
 
 TEST_F(StandbyStateMachineTest, TestConcurrentEventProcessing) {
-    ReachWatchingState();
+    reach_watching_state_();
 
     // Multiple threads trying to process events concurrently
     // Only one should succeed (state machine should serialize)
@@ -684,7 +684,7 @@ TEST_F(StandbyStateMachineTest, TestIsConnected) {
 TEST_F(StandbyStateMachineTest, TestIsWatchHealthy) {
     EXPECT_FALSE(machine_->IsWatchHealthy());  // STOPPED
 
-    ReachWatchingState();
+    reach_watching_state_();
     EXPECT_TRUE(machine_->IsWatchHealthy());  // WATCHING
 
     machine_->ProcessEvent(StandbyEvent::WATCH_BROKEN);
@@ -694,7 +694,7 @@ TEST_F(StandbyStateMachineTest, TestIsWatchHealthy) {
 TEST_F(StandbyStateMachineTest, TestIsReadyForPromotion) {
     EXPECT_FALSE(machine_->IsReadyForPromotion());  // STOPPED
 
-    ReachWatchingState();
+    reach_watching_state_();
     EXPECT_TRUE(machine_->IsReadyForPromotion());  // WATCHING
 
     machine_->ProcessEvent(StandbyEvent::PROMOTE);
@@ -720,7 +720,7 @@ TEST_F(StandbyStateMachineTest, TestCompleteNormalFlow) {
 
 TEST_F(StandbyStateMachineTest, TestCompletePromotionFlow) {
     // Complete promotion flow
-    ReachWatchingState();
+    reach_watching_state_();
 
     machine_->ProcessEvent(StandbyEvent::PROMOTE);
     EXPECT_EQ(StandbyState::PROMOTING, machine_->GetState());
@@ -731,7 +731,7 @@ TEST_F(StandbyStateMachineTest, TestCompletePromotionFlow) {
 
 TEST_F(StandbyStateMachineTest, TestCompleteReconnectFlow) {
     // Complete reconnect flow: WATCHING -> RECONNECTING -> SYNCING -> WATCHING
-    ReachWatchingState();
+    reach_watching_state_();
 
     machine_->ProcessEvent(StandbyEvent::WATCH_BROKEN);
     EXPECT_EQ(StandbyState::RECONNECTING, machine_->GetState());
@@ -745,7 +745,7 @@ TEST_F(StandbyStateMachineTest, TestCompleteReconnectFlow) {
 
 TEST_F(StandbyStateMachineTest, TestCompleteRecoveryFlow) {
     // Complete recovery flow: WATCHING -> RECOVERING -> WATCHING
-    ReachWatchingState();
+    reach_watching_state_();
 
     machine_->ProcessEvent(StandbyEvent::MAX_ERRORS_REACHED);
     EXPECT_EQ(StandbyState::RECOVERING, machine_->GetState());

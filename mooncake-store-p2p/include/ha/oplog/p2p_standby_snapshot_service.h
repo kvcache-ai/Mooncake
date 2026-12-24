@@ -117,8 +117,8 @@ class P2PStandbySnapshotService {
         std::chrono::steady_clock::time_point last_access;
     };
 
-    void CleanupExpiredSessionsLocked();
-    void CleanupLoop();
+    void cleanup_expired_sessions_locked_();
+    void cleanup_loop_();
 
     Source source_;
     std::mutex mutex_;
@@ -192,7 +192,7 @@ class RedisMasterRegistryHeartbeat {
     void Stop();
 
    private:
-    void Run();
+    void run_();
 
     std::unique_ptr<RedisMasterRegistry> registry_;
     RedisMasterRegistryEntry entry_;

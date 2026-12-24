@@ -22,8 +22,8 @@ class P2PClientIntegrationTest : public P2PClientIntegrationTestBase {
         FLAGS_logtostderr = 1;
 
         ASSERT_TRUE(master_.Start()) << "Failed to start in-process P2P master";
-        master_address_ = master_.master_address();
-        client_ = CreateP2PClient("localhost");
+        master_address_ = master_.MasterAddress();
+        client_ = create_p2p_client_("localhost");
         ASSERT_NE(client_, nullptr);
     }
 
@@ -43,7 +43,7 @@ class P2PClientIntegrationTest : public P2PClientIntegrationTestBase {
 
 TEST_F(P2PClientIntegrationTest, PutAndGetLocal) {
     const std::string key = "p2p_local_put_get";
-    const auto data = MakeBuffer(client_, "Hello P2P world!");
+    const auto data = make_buffer_(client_, "Hello P2P world!");
 
     // Get metrics baseline before operations
     auto metrics_before = client_->SerializeMetrics();
@@ -67,7 +67,7 @@ TEST_F(P2PClientIntegrationTest, PutAndGetLocal) {
                     std::to_string(data.size())) != std::string::npos);
 
     // Get (local mode reads from DataManager directly)
-    auto buf = MakeBuffer(client_, data.size());
+    auto buf = make_buffer_(client_, data.size());
     std::vector<Slice> get_slices;
     get_slices.emplace_back(Slice{buf.data(), buf.size()});
 
@@ -100,7 +100,7 @@ TEST_F(P2PClientIntegrationTest, PutAndGetLocal) {
 // is rejected by BatchPut at the client side.
 
 TEST_F(P2PClientIntegrationTest, ContradictoryConfigRejected) {
-    const auto data = MakeBuffer(client_, "contradictory_payload");
+    const auto data = make_buffer_(client_, "contradictory_payload");
     P2PWriteRouteConfig cfg;
     cfg.remote_weight = 0.0;
     cfg.local_write_waterline =
@@ -119,7 +119,7 @@ TEST_F(P2PClientIntegrationTest, ContradictoryConfigRejected) {
 
 TEST_F(P2PClientIntegrationTest, IsExist) {
     const std::string key = "p2p_exist_test";
-    const auto data = MakeBuffer(client_, "exist_data");
+    const auto data = make_buffer_(client_, "exist_data");
 
     // Before put: key should be reported by master as non-existent
     auto exist_before = client_->IsExist(key);
@@ -150,7 +150,7 @@ TEST_F(P2PClientIntegrationTest, GetMissMetrics) {
     ASSERT_TRUE(metrics_before.has_value());
 
     // Try to get a non-existent key (should be a miss)
-    auto buf = MakeBuffer(client_, 100);
+    auto buf = make_buffer_(client_, 100);
     auto get_result = client_->Get(key, {(void*)buf.data()}, {buf.size()});
     EXPECT_FALSE(get_result.has_value());
     EXPECT_EQ(get_result.error(), ErrorCode::OBJECT_NOT_FOUND);
@@ -205,7 +205,7 @@ TEST_F(P2PClientIntegrationTest, RejectsInvalidProtocolBeforeBorrowingEngine) {
 
 TEST_F(P2PClientIntegrationTest, QueryReturnsReplicas) {
     const std::string key = "p2p_query_replica";
-    const auto data = MakeBuffer(client_, "replica_data");
+    const auto data = make_buffer_(client_, "replica_data");
 
     std::vector<Slice> slices;
     slices.emplace_back(Slice{const_cast<char*>(data.data()), data.size()});
@@ -232,7 +232,7 @@ TEST_F(P2PClientIntegrationTest, BatchIsExist) {
     for (int i = 0; i < 3; ++i) {
         std::string key = "p2p_batch_exist_" + std::to_string(i);
         existing_keys.push_back(key);
-        auto data = MakeBuffer(client_, "data_" + std::to_string(i));
+        auto data = make_buffer_(client_, "data_" + std::to_string(i));
         std::vector<Slice> slices;
         slices.emplace_back(Slice{const_cast<char*>(data.data()), data.size()});
         auto put = client_->Put(key, slices, P2PWriteRouteConfig{});
@@ -271,7 +271,8 @@ TEST_F(P2PClientIntegrationTest, BatchPutAndBatchQuery) {
 
     for (int i = 0; i < batch_size; ++i) {
         keys.push_back("p2p_batch_pq_" + std::to_string(i));
-        payloads.push_back(MakeBuffer(client_, "payload_" + std::to_string(i)));
+        payloads.push_back(
+            make_buffer_(client_, "payload_" + std::to_string(i)));
     }
     for (int i = 0; i < batch_size; ++i) {
         std::vector<Slice> s;
@@ -322,19 +323,19 @@ TEST_F(P2PClientIntegrationTest, RemoveAllLocalRemovesPutKeys) {
     ASSERT_TRUE(baseline.has_value()) << "Baseline RemoveAllLocal failed: "
                                       << static_cast<int>(baseline.error());
 
-    const int kNumKeys = 3;
+    const int NUM_KEYS = 3;
     std::vector<std::string> keys;
     std::vector<std::span<char>> payloads;
-    keys.reserve(kNumKeys);
-    payloads.reserve(kNumKeys);
-    for (int i = 0; i < kNumKeys; ++i) {
+    keys.reserve(NUM_KEYS);
+    payloads.reserve(NUM_KEYS);
+    for (int i = 0; i < NUM_KEYS; ++i) {
         keys.push_back("p2p_remove_all_local_basic_" + std::to_string(i));
         payloads.push_back(
-            MakeBuffer(client_, "payload_basic_" + std::to_string(i)));
+            make_buffer_(client_, "payload_basic_" + std::to_string(i)));
     }
 
     // Put several keys to populate local tiered cache.
-    for (int i = 0; i < kNumKeys; ++i) {
+    for (int i = 0; i < NUM_KEYS; ++i) {
         std::vector<Slice> slices;
         slices.emplace_back(
             Slice{const_cast<char*>(payloads[i].data()), payloads[i].size()});
@@ -343,16 +344,16 @@ TEST_F(P2PClientIntegrationTest, RemoveAllLocalRemovesPutKeys) {
                                      << static_cast<int>(put.error());
     }
 
-    // RemoveAllLocal should remove at least the kNumKeys we just put.
+    // RemoveAllLocal should remove at least the NUM_KEYS we just put.
     auto removed = client_->RemoveAllLocal();
     ASSERT_TRUE(removed.has_value())
         << "RemoveAllLocal failed: " << static_cast<int>(removed.error());
-    EXPECT_EQ(removed.value(), static_cast<long>(kNumKeys));
+    EXPECT_EQ(removed.value(), static_cast<long>(NUM_KEYS));
 
     // After RemoveAllLocal, local Get for each key must return
     // OBJECT_NOT_FOUND, confirming local tiered cache has been cleared.
-    for (int i = 0; i < kNumKeys; ++i) {
-        auto buf = MakeBuffer(client_, payloads[i].size());
+    for (int i = 0; i < NUM_KEYS; ++i) {
+        auto buf = make_buffer_(client_, payloads[i].size());
         auto get = client_->Get(keys[i], {(void*)buf.data()}, {buf.size()});
         ASSERT_FALSE(get.has_value())
             << "Get unexpectedly succeeded after RemoveAllLocal for "
@@ -367,10 +368,10 @@ TEST_F(P2PClientIntegrationTest, RemoveAllLocalIdempotent) {
     ASSERT_TRUE(baseline.has_value()) << "Baseline RemoveAllLocal failed: "
                                       << static_cast<int>(baseline.error());
 
-    const int kNumKeys = 4;
-    for (int i = 0; i < kNumKeys; ++i) {
+    const int NUM_KEYS = 4;
+    for (int i = 0; i < NUM_KEYS; ++i) {
         std::string key = "p2p_remove_all_local_idem_" + std::to_string(i);
-        auto data = MakeBuffer(client_, "idem_payload_" + std::to_string(i));
+        auto data = make_buffer_(client_, "idem_payload_" + std::to_string(i));
         std::vector<Slice> slices;
         slices.emplace_back(Slice{const_cast<char*>(data.data()), data.size()});
         auto put = client_->Put(key, slices, P2PWriteRouteConfig{});
@@ -398,7 +399,7 @@ TEST_F(P2PClientIntegrationTest, RemoveAllLocalIdempotent) {
 
 TEST_F(P2PClientIntegrationTest, RemoveLocalAfterPut) {
     const std::string key = "p2p_remove_local_after_put";
-    const auto data = MakeBuffer(client_, "to_be_removed");
+    const auto data = make_buffer_(client_, "to_be_removed");
 
     std::vector<Slice> slices;
     slices.emplace_back(Slice{const_cast<char*>(data.data()), data.size()});
@@ -410,7 +411,7 @@ TEST_F(P2PClientIntegrationTest, RemoveLocalAfterPut) {
     ASSERT_TRUE(removed.has_value())
         << "RemoveLocal failed: " << static_cast<int>(removed.error());
 
-    auto buf = MakeBuffer(client_, data.size());
+    auto buf = make_buffer_(client_, data.size());
     auto get = client_->Get(key, {(void*)buf.data()}, {buf.size()});
     ASSERT_FALSE(get.has_value())
         << "Get unexpectedly succeeded after RemoveLocal";
@@ -432,7 +433,7 @@ TEST_F(P2PClientIntegrationTest, RemoveLocalNonExistent) {
 TEST_F(P2PClientIntegrationTest, RemoveLocalObject) {
     const std::string key = "p2p_remove_local_object";
     const std::string data = "local-remove-data";
-    auto source = MakeBuffer(client_, data);
+    auto source = make_buffer_(client_, data);
     std::vector<Slice> slices{{source.data(), source.size()}};
     P2PWriteRouteConfig local;
     local.remote_weight = 0.0;
@@ -470,7 +471,7 @@ TEST_F(P2PClientIntegrationTest, RemoveByRegexIncludesUnpublishedKeys) {
     const std::string unpublished = "local_regex_drop_2";
     const std::string keep = "local_regex_keep";
     const std::string pattern = "regex_drop_[0-9]";
-    auto data = MakeBuffer(client_, "regex_payload");
+    auto data = make_buffer_(client_, "regex_payload");
     std::vector<Slice> slices{{data.data(), data.size()}};
     P2PWriteRouteConfig local;
     local.remote_weight = 0.0;
@@ -537,7 +538,7 @@ TEST_F(P2PClientIntegrationTest, QueryNonExistentKey) {
 TEST_F(P2PClientIntegrationTest, LargePutGet) {
     const std::string key = "p2p_large_data";
     const size_t size = 4 * 1024 * 1024;  // 4 MB
-    auto payload = MakeBuffer(client_, size, 'X');
+    auto payload = make_buffer_(client_, size, 'X');
 
     // Put
     std::vector<Slice> put_slices;
@@ -547,7 +548,7 @@ TEST_F(P2PClientIntegrationTest, LargePutGet) {
         << "Large Put failed: " << static_cast<int>(put.error());
 
     // Get
-    auto read_buf = MakeBuffer(client_, size);
+    auto read_buf = make_buffer_(client_, size);
     std::vector<Slice> get_slices;
     get_slices.emplace_back(Slice{read_buf.data(), read_buf.size()});
 
@@ -565,15 +566,15 @@ TEST_F(P2PClientIntegrationTest, LargePutGet) {
 TEST_F(P2PClientIntegrationTest, LocalPutGetWithTeTransferMode) {
     const int port = getFreeTcpPort();
     ASSERT_GT(port, 0);
-    auto te_client = CreateP2PClient("localhost:" + std::to_string(port),
-                                     /*rpc_port=*/0, "te");
+    auto te_client = create_p2p_client_("localhost:" + std::to_string(port),
+                                        /*rpc_port=*/0, "te");
     ASSERT_NE(te_client, nullptr);
 
     const std::string key = "p2p_local_te_put_get";
-    const size_t kHalf = 1024;
-    std::vector<char> part1(kHalf, 'A');
-    std::vector<char> part2(kHalf, 'B');
-    std::vector<char> read_buf(kHalf * 2, 0);
+    const size_t HALF = 1024;
+    std::vector<char> part1(HALF, 'A');
+    std::vector<char> part2(HALF, 'B');
+    std::vector<char> read_buf(HALF * 2, 0);
 
     // TE local transfer path needs registered source/destination buffers.
     auto reg1 = te_client->RegisterLocalMemory(part1.data(), part1.size(), "*",
@@ -613,8 +614,8 @@ TEST_F(P2PClientIntegrationTest, LocalPutGetWithTeTransferMode) {
 TEST_F(P2PClientIntegrationTest, LocalGetBufferHandleWithTeTransferMode) {
     const int port = getFreeTcpPort();
     ASSERT_GT(port, 0);
-    auto te_client = CreateP2PClient("localhost:" + std::to_string(port),
-                                     /*rpc_port=*/0, "te");
+    auto te_client = create_p2p_client_("localhost:" + std::to_string(port),
+                                        /*rpc_port=*/0, "te");
     ASSERT_NE(te_client, nullptr);
 
     const std::string key = "p2p_local_te_get_buffer";
@@ -660,7 +661,7 @@ TEST_F(P2PClientIntegrationTest, MetricLocalPutGet_TE) {
     ASSERT_NE(m, nullptr);
 
     const std::string key = "metric_local_te_key";
-    const auto data = MakeBuffer(client_, "metric_te_payload_data");
+    const auto data = make_buffer_(client_, "metric_te_payload_data");
 
     // Snapshot before
     auto before_total_put_req = m->total_request.put_requests.value();
@@ -694,7 +695,7 @@ TEST_F(P2PClientIntegrationTest, MetricLocalPutGet_TE) {
     auto before_remote_get_req = m->remote_request.get_requests.value();
 
     // Get (local hit)
-    auto buf = MakeBuffer(client_, data.size());
+    auto buf = make_buffer_(client_, data.size());
     auto get_result = client_->Get(key, {(void*)buf.data()}, {buf.size()});
     ASSERT_TRUE(get_result.has_value())
         << "Get failed: " << static_cast<int>(get_result.error());
@@ -712,14 +713,14 @@ TEST_F(P2PClientIntegrationTest, MetricLocalPutGet_TE) {
 }
 
 TEST_F(P2PClientIntegrationTest, MetricLocalPutGet_Memcpy) {
-    auto c = CreateP2PClient("localhost:18830", 0, "memcpy");
+    auto c = create_p2p_client_("localhost:18830", 0, "memcpy");
     ASSERT_NE(c, nullptr);
 
     auto* m = GetP2PMetrics(c.get());
     ASSERT_NE(m, nullptr);
 
     const std::string key = "metric_local_memcpy_key";
-    const auto data = MakeBuffer(c, "metric_memcpy_payload");
+    const auto data = make_buffer_(c, "metric_memcpy_payload");
 
     // Put
     std::vector<Slice> put_slices;
@@ -737,7 +738,7 @@ TEST_F(P2PClientIntegrationTest, MetricLocalPutGet_Memcpy) {
     EXPECT_EQ(m->remote_request.put_requests.value(), 0);
 
     // Get
-    auto buf = MakeBuffer(c, data.size());
+    auto buf = make_buffer_(c, data.size());
     auto get_result = c->Get(key, {(void*)buf.data()}, {buf.size()});
     ASSERT_TRUE(get_result.has_value())
         << "Memcpy Get failed: " << static_cast<int>(get_result.error());
@@ -771,7 +772,7 @@ TEST_F(P2PClientIntegrationTest, MetricGetMiss) {
     auto before_local_get = m->local_request.get_requests.value();
     auto before_local_misses = m->local_request.get_misses.value();
 
-    auto buf = MakeBuffer(client_, 64);
+    auto buf = make_buffer_(client_, 64);
     auto get_result = client_->Get(key, {(void*)buf.data()}, {buf.size()});
     EXPECT_FALSE(get_result.has_value());
     EXPECT_EQ(get_result.error(), ErrorCode::OBJECT_NOT_FOUND);
@@ -796,7 +797,7 @@ TEST_F(P2PClientIntegrationTest, MetricBatchPutGet) {
     for (int i = 0; i < batch_size; ++i) {
         keys.push_back("metric_batch_key_" + std::to_string(i));
         payloads.push_back(
-            MakeBuffer(client_, "metric_batch_payload_" + std::to_string(i)));
+            make_buffer_(client_, "metric_batch_payload_" + std::to_string(i)));
         total_bytes += static_cast<int64_t>(payloads[i].size());
     }
     for (int i = 0; i < batch_size; ++i) {
@@ -836,7 +837,7 @@ TEST_F(P2PClientIntegrationTest, MetricBatchPutGet) {
     std::vector<std::vector<void*>> all_buffers(batch_size);
     std::vector<std::vector<size_t>> all_sizes(batch_size);
     for (int i = 0; i < batch_size; ++i) {
-        bufs[i] = MakeBuffer(client_, payloads[i].size());
+        bufs[i] = make_buffer_(client_, payloads[i].size());
         all_buffers[i].push_back(bufs[i].data());
         all_sizes[i].push_back(bufs[i].size());
     }
@@ -864,7 +865,7 @@ TEST_F(P2PClientIntegrationTest, MetricPutAlreadyExists) {
     ASSERT_NE(m, nullptr);
 
     const std::string key = "metric_already_exists_key";
-    const auto data = MakeBuffer(client_, "metric_already_exists_payload");
+    const auto data = make_buffer_(client_, "metric_already_exists_payload");
 
     std::vector<Slice> slices;
     slices.emplace_back(Slice{const_cast<char*>(data.data()), data.size()});
@@ -902,7 +903,7 @@ TEST_F(P2PClientIntegrationTest, MetricPutFailure) {
     // Mismatched keys/slices sizes fail validation with INVALID_PARAMS for
     // every key.
     std::vector<std::string> keys = {"metric_fail_key_0", "metric_fail_key_1"};
-    auto payload = MakeBuffer(client_, "metric_fail_payload");
+    auto payload = make_buffer_(client_, "metric_fail_payload");
     std::vector<std::vector<Slice>> slices;
     slices.emplace_back(std::vector<Slice>{
         Slice{const_cast<char*>(payload.data()), payload.size()}});
@@ -928,7 +929,7 @@ TEST_F(P2PClientIntegrationTest, KeyRetentionMetricsLifecycle) {
     ASSERT_NE(m->key_retention, nullptr);
 
     const std::string key = "p2p_key_retention_metric";
-    const auto data = MakeBuffer(client_, "retention payload");
+    const auto data = make_buffer_(client_, "retention payload");
     const auto before = m->key_retention->Snapshot();
 
     std::vector<Slice> put_slices;

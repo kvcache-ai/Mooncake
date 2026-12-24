@@ -52,9 +52,9 @@ class ExampleClass {
     }
 
     // Getters for testing
-    int getId() const { return id_; }
-    double getValue() const { return value_; }
-    const std::string& getName() const { return name_; }
+    int GetId() const { return id_; }
+    double GetValue() const { return value_; }
+    const std::string& GetName() const { return name_; }
 
     // Equality operator for testing
     bool operator==(const ExampleClass& other) const {
@@ -112,9 +112,9 @@ TEST_F(SerializerTest, ExampleClassSerialization) {
     ASSERT_NE(restored, nullptr);
 
     // Verify the deserialized object matches the original
-    EXPECT_EQ(restored->getId(), original.getId());
-    EXPECT_DOUBLE_EQ(restored->getValue(), original.getValue());
-    EXPECT_EQ(restored->getName(), original.getName());
+    EXPECT_EQ(restored->GetId(), original.GetId());
+    EXPECT_DOUBLE_EQ(restored->GetValue(), original.GetValue());
+    EXPECT_EQ(restored->GetName(), original.GetName());
     EXPECT_TRUE(*restored == original);
 }
 

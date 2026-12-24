@@ -70,10 +70,10 @@ class OpLogReplicator {
     bool IsHealthy() const;
 
    private:
-    void AdvanceLastProcessedSequenceId(uint64_t sequence_id);
-    void ReportApplyFailureIfNeeded();
+    void advance_last_processed_sequence_id_(uint64_t sequence_id);
+    void report_apply_failure_if_needed_();
 
-    void NotifyStateEvent(StandbyEvent event) {
+    void notify_state_event_(StandbyEvent event) {
         if (state_callback_) {
             state_callback_(event);
         }

@@ -24,13 +24,14 @@ namespace mooncake {
 
 namespace {
 
-constexpr auto kSnapshotSessionIdleTimeout = std::chrono::minutes(5);
-constexpr auto kSnapshotSessionCleanupInterval = std::chrono::minutes(1);
-constexpr int kSnapshotChunkMaxRetries = 3;
-constexpr auto kSnapshotConnectTimeout = std::chrono::seconds(5);
-constexpr auto kSnapshotChunkRetryInitialBackoff =
+constexpr auto SNAPSHOT_SESSION_IDLE_TIMEOUT = std::chrono::minutes(5);
+constexpr auto SNAPSHOT_SESSION_CLEANUP_INTERVAL = std::chrono::minutes(1);
+constexpr int SNAPSHOT_CHUNK_MAX_RETRIES = 3;
+constexpr auto SNAPSHOT_CONNECT_TIMEOUT = std::chrono::seconds(5);
+constexpr auto SNAPSHOT_CHUNK_RETRY_INITIAL_BACKOFF =
     std::chrono::milliseconds(200);
-constexpr auto kSnapshotChunkRetryMaxBackoff = std::chrono::milliseconds(2000);
+constexpr auto SNAPSHOT_CHUNK_RETRY_MAX_BACKOFF =
+    std::chrono::milliseconds(2000);
 
 bool HasValidSnapshotSource(const P2PStandbySnapshotService::Source& source) {
     return source.get_cluster_id && source.is_ready &&
@@ -72,7 +73,8 @@ P2PStandbySnapshotService::P2PStandbySnapshotService(
     : P2PStandbySnapshotService(MakeStandbySnapshotSource(standby)) {}
 
 P2PStandbySnapshotService::P2PStandbySnapshotService(Source source)
-    : source_(std::move(source)), cleanup_thread_([this] { CleanupLoop(); }) {}
+    : source_(std::move(source)),
+      cleanup_thread_([this] { cleanup_loop_(); }) {}
 
 P2PStandbySnapshotService::~P2PStandbySnapshotService() {
     {
@@ -123,7 +125,7 @@ BeginStandbySnapshotResponse P2PStandbySnapshotService::BeginSnapshot(
     session.last_access = std::chrono::steady_clock::now();
 
     std::lock_guard<std::mutex> lock(mutex_);
-    CleanupExpiredSessionsLocked();
+    cleanup_expired_sessions_locked_();
     if (sessions_.size() >= kMaxStandbySnapshotSessions) {
         LOG_EVERY_N(WARNING, 50)
             << "Standby snapshot: BeginSnapshot rejected, too many "
@@ -163,7 +165,7 @@ StandbySnapshotChunkResponse P2PStandbySnapshotService::GetSnapshotChunk(
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
-    CleanupExpiredSessionsLocked();
+    cleanup_expired_sessions_locked_();
     auto session_it = sessions_.find(request.session_id);
     if (session_it == sessions_.end()) {
         LOG_EVERY_N(WARNING, 50)
@@ -225,16 +227,16 @@ StandbySnapshotChunkResponse P2PStandbySnapshotService::GetSnapshotChunk(
 int32_t P2PStandbySnapshotService::EndSnapshot(
     const EndStandbySnapshotRequest& request) {
     std::lock_guard<std::mutex> lock(mutex_);
-    CleanupExpiredSessionsLocked();
+    cleanup_expired_sessions_locked_();
     return sessions_.erase(request.session_id) == 1
                ? toInt(ErrorCode::OK)
                : toInt(ErrorCode::INVALID_PARAMS);
 }
 
-void P2PStandbySnapshotService::CleanupExpiredSessionsLocked() {
+void P2PStandbySnapshotService::cleanup_expired_sessions_locked_() {
     const auto now = std::chrono::steady_clock::now();
     for (auto it = sessions_.begin(); it != sessions_.end();) {
-        if (now - it->second.last_access > kSnapshotSessionIdleTimeout) {
+        if (now - it->second.last_access > SNAPSHOT_SESSION_IDLE_TIMEOUT) {
             it = sessions_.erase(it);
         } else {
             ++it;
@@ -242,13 +244,13 @@ void P2PStandbySnapshotService::CleanupExpiredSessionsLocked() {
     }
 }
 
-void P2PStandbySnapshotService::CleanupLoop() {
+void P2PStandbySnapshotService::cleanup_loop_() {
     std::unique_lock<std::mutex> lock(mutex_);
     while (!stopping_) {
-        cleanup_cv_.wait_for(lock, kSnapshotSessionCleanupInterval,
+        cleanup_cv_.wait_for(lock, SNAPSHOT_SESSION_CLEANUP_INTERVAL,
                              [this] { return stopping_; });
         if (!stopping_) {
-            CleanupExpiredSessionsLocked();
+            cleanup_expired_sessions_locked_();
         }
     }
 }
@@ -334,7 +336,7 @@ ErrorCode P2PStandbySnapshotClient::Bootstrap(const std::string& endpoint,
 
     coro_rpc::coro_rpc_client client;
     auto connect_error = async_simple::coro::syncAwait(
-        client.connect(host, port, kSnapshotConnectTimeout));
+        client.connect(host, port, SNAPSHOT_CONNECT_TIMEOUT));
     if (connect_error) {
         VLOG(1) << "Standby snapshot: connect failed"
                 << ", endpoint=" << endpoint
@@ -369,7 +371,7 @@ ErrorCode P2PStandbySnapshotClient::Bootstrap(const std::string& endpoint,
     uint32_t chunk_retries = 0;
     auto reconnect_snapshot_client = [&]() {
         auto reconnect_error = async_simple::coro::syncAwait(
-            client.connect(host, port, kSnapshotConnectTimeout));
+            client.connect(host, port, SNAPSHOT_CONNECT_TIMEOUT));
         if (reconnect_error) {
             VLOG(1) << "Standby snapshot: reconnect failed"
                     << ", endpoint=" << endpoint
@@ -386,7 +388,8 @@ ErrorCode P2PStandbySnapshotClient::Bootstrap(const std::string& endpoint,
     auto fetch_chunk_with_retry =
         [&](const StandbySnapshotChunkRequest& request)
         -> std::optional<StandbySnapshotChunkResponse> {
-        for (int attempt = 0; attempt <= kSnapshotChunkMaxRetries; ++attempt) {
+        for (int attempt = 0; attempt <= SNAPSHOT_CHUNK_MAX_RETRIES;
+             ++attempt) {
             auto chunk = async_simple::coro::syncAwait(
                 client.call_for<&P2PStandbySnapshotService::GetSnapshotChunk>(
                     std::chrono::seconds(30), request));
@@ -397,7 +400,7 @@ ErrorCode P2PStandbySnapshotClient::Bootstrap(const std::string& endpoint,
                 chunk ? fromInt(chunk->error_code) : ErrorCode::RPC_FAIL;
             const bool transient = chunk_error == ErrorCode::RPC_FAIL ||
                                    chunk_error == ErrorCode::INTERNAL_ERROR;
-            if (!transient || attempt == kSnapshotChunkMaxRetries) {
+            if (!transient || attempt == SNAPSHOT_CHUNK_MAX_RETRIES) {
                 result = chunk_error;
                 VLOG(1) << "Standby snapshot: GetSnapshotChunk failed"
                         << ", endpoint=" << endpoint
@@ -410,8 +413,8 @@ ErrorCode P2PStandbySnapshotClient::Bootstrap(const std::string& endpoint,
             }
             ++chunk_retries;
             const auto backoff =
-                std::min(kSnapshotChunkRetryInitialBackoff * (1 << attempt),
-                         kSnapshotChunkRetryMaxBackoff);
+                std::min(SNAPSHOT_CHUNK_RETRY_INITIAL_BACKOFF * (1 << attempt),
+                         SNAPSHOT_CHUNK_RETRY_MAX_BACKOFF);
             VLOG(2) << "Standby snapshot: GetSnapshotChunk retrying"
                     << ", endpoint=" << endpoint
                     << ", session_id=" << session_id
@@ -419,7 +422,7 @@ ErrorCode P2PStandbySnapshotClient::Bootstrap(const std::string& endpoint,
                     << ", client_offset=" << client_offset
                     << ", error=" << toString(chunk_error)
                     << ", retry=" << attempt + 1 << "/"
-                    << kSnapshotChunkMaxRetries
+                    << SNAPSHOT_CHUNK_MAX_RETRIES
                     << ", backoff_ms=" << backoff.count();
             std::this_thread::sleep_for(backoff);
             if (chunk_error == ErrorCode::RPC_FAIL) {
@@ -482,7 +485,7 @@ ErrorCode P2PStandbySnapshotClient::Bootstrap(const std::string& endpoint,
                   << ", elapsed_ms=" << elapsed.count();
     }
 
-    // EndSnapshot is best-effort; the server-side CleanupLoop removes idle
+    // EndSnapshot is best-effort; the server-side cleanup_loop_ removes idle
     // sessions by timeout if this cleanup RPC fails.
     auto end = async_simple::coro::syncAwait(
         client.call_for<&P2PStandbySnapshotService::EndSnapshot>(
@@ -589,12 +592,12 @@ ErrorCode RedisMasterRegistry::Refresh(const RedisMasterRegistryEntry& entry) {
                             std::chrono::system_clock::now().time_since_epoch())
                             .count();
     const std::string metadata = SerializeMasterRegistryEntry(entry);
-    static constexpr const char* kRefreshScript =
+    static constexpr const char* REFRESH_SCRIPT =
         "redis.call('HSET', KEYS[2], ARGV[1], ARGV[3]); "
         "redis.call('ZADD', KEYS[1], ARGV[2], ARGV[1]); "
         "return 1";
     RedisReplyPtr reply((redisReply*)redisCommand(
-        ctx.get(), "EVAL %s 2 %b %b %b %lld %b", kRefreshScript,
+        ctx.get(), "EVAL %s 2 %b %b %b %lld %b", REFRESH_SCRIPT,
         heartbeat_key_.data(), heartbeat_key_.size(), metadata_key_.data(),
         metadata_key_.size(), entry.instance_id.data(),
         entry.instance_id.size(), static_cast<long long>(now_ms),
@@ -624,12 +627,12 @@ ErrorCode RedisMasterRegistry::Remove(const std::string& instance_id) {
                    << ", instance_id=" << instance_id;
         return ErrorCode::INTERNAL_ERROR;
     }
-    static constexpr const char* kRemoveScript =
+    static constexpr const char* REMOVE_SCRIPT =
         "redis.call('ZREM', KEYS[1], ARGV[1]); "
         "redis.call('HDEL', KEYS[2], ARGV[1]); "
         "return 1";
     RedisReplyPtr reply((redisReply*)redisCommand(
-        ctx.get(), "EVAL %s 2 %b %b %b", kRemoveScript, heartbeat_key_.data(),
+        ctx.get(), "EVAL %s 2 %b %b %b", REMOVE_SCRIPT, heartbeat_key_.data(),
         heartbeat_key_.size(), metadata_key_.data(), metadata_key_.size(),
         instance_id.data(), instance_id.size()));
     if (!reply || reply->type == REDIS_REPLY_ERROR) {
@@ -659,7 +662,7 @@ ErrorCode RedisMasterRegistry::DiscoverAlive(
             std::chrono::system_clock::now().time_since_epoch() - ttl)
             .count();
     // Entries exactly at cutoff are conservatively treated as stale.
-    static constexpr const char* kDiscoverScript =
+    static constexpr const char* DISCOVER_SCRIPT =
         "local stale = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1]); "
         "for _, id in ipairs(stale) do redis.call('HDEL', KEYS[2], id); end; "
         "redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[1]); "
@@ -671,7 +674,7 @@ ErrorCode RedisMasterRegistry::DiscoverAlive(
         "table.insert(result, metadata); end; end; "
         "return result";
     RedisReplyPtr reply((redisReply*)redisCommand(
-        ctx.get(), "EVAL %s 2 %b %b %lld", kDiscoverScript,
+        ctx.get(), "EVAL %s 2 %b %b %lld", DISCOVER_SCRIPT,
         heartbeat_key_.data(), heartbeat_key_.size(), metadata_key_.data(),
         metadata_key_.size(), static_cast<long long>(cutoff_ms)));
     if (!reply || reply->type == REDIS_REPLY_ERROR) {
@@ -726,7 +729,7 @@ ErrorCode RedisMasterRegistryHeartbeat::Start() {
         err == ErrorCode::OK
             ? ""
             : "Redis registry initial registration failed: " + toString(err));
-    thread_ = std::thread(&RedisMasterRegistryHeartbeat::Run, this);
+    thread_ = std::thread(&RedisMasterRegistryHeartbeat::run_, this);
     if (err == ErrorCode::OK) {
         LOG(INFO) << "Redis Master registered"
                   << ", instance_id=" << entry_.instance_id
@@ -800,7 +803,7 @@ void RedisMasterRegistryHeartbeat::Stop() {
     (void)registry_->Remove(instance_id);
 }
 
-void RedisMasterRegistryHeartbeat::Run() {
+void RedisMasterRegistryHeartbeat::run_() {
     std::unique_lock<std::mutex> lock(mutex_);
     while (!stopping_) {
         cv_.wait_for(lock, interval_,

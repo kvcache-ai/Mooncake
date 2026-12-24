@@ -30,16 +30,16 @@ struct OffsetAllocation {
     static constexpr uint32 NO_SPACE = 0xffffffff;
 
    private:
-    uint32 offset = NO_SPACE;
-    NodeIndex metadata = NO_SPACE;  // internal: node index
+    uint32 offset_ = NO_SPACE;
+    NodeIndex metadata_ = NO_SPACE;  // internal: node index
 
    public:
     OffsetAllocation(uint32 offset_param, NodeIndex metadata_param)
-        : offset(offset_param), metadata(metadata_param) {}
+        : offset_(offset_param), metadata_(metadata_param) {}
     // The real offset could be larger than uint32, so we need to cast it to
     // uint64_t
-    uint64_t getOffset() const { return static_cast<uint64_t>(offset); }
-    bool isNoSpace() const { return offset == NO_SPACE; }
+    uint64_t getOffset() const { return static_cast<uint64_t>(offset_); }
+    bool isNoSpace() const { return offset_ == NO_SPACE; }
 
     friend class __Allocator;
 };
@@ -80,23 +80,23 @@ class OffsetAllocationHandle {
     ~OffsetAllocationHandle();
 
     // Check if the allocation handle is valid
-    bool isValid() const { return !m_allocator.expired(); }
+    bool isValid() const { return !allocator_.expired(); }
 
     // Get offset
-    uint64_t address() const { return real_base; }
+    uint64_t address() const { return real_base_; }
 
     void* ptr() const { return reinterpret_cast<void*>(address()); }
 
     // Get size
-    uint64_t size() const { return requested_size; }
+    uint64_t size() const { return requested_size_; }
 
    private:
-    std::weak_ptr<OffsetAllocator> m_allocator;
-    // The offset in m_allocation may not be equal to the real offset.
-    OffsetAllocation m_allocation;
+    std::weak_ptr<OffsetAllocator> allocator_;
+    // The offset in allocation_ may not be equal to the real offset.
+    OffsetAllocation allocation_;
     // The real base and requested size of the allocated memory.
-    uint64_t real_base;
-    uint64_t requested_size;
+    uint64_t real_base_;
+    uint64_t requested_size_;
 
     friend class OffsetAllocatorTest;  // for unit tests
 };
@@ -153,7 +153,7 @@ class OffsetAllocator : public std::enable_shared_from_this<OffsetAllocator> {
     // successful allocation, is tightened on a locked allocation failure, and
     // is raised when free creates a larger region.
     [[nodiscard]] uint64_t getLargestFreeRegion() const noexcept {
-        return m_largest_free_region.load(std::memory_order_relaxed);
+        return largest_free_region_.load(std::memory_order_relaxed);
     }
 
     // Get storage report (thread-safe)
@@ -179,27 +179,27 @@ class OffsetAllocator : public std::enable_shared_from_this<OffsetAllocator> {
     friend class OffsetAllocationHandle;
 
     // Internal method for Handle to free allocation (thread-safe)
-    void freeAllocation(const OffsetAllocation& allocation, uint64_t size);
+    void free_allocation_(const OffsetAllocation& allocation, uint64_t size);
 
-    // Internal method to get metrics without locking (caller must hold m_mutex)
+    // Internal method to get metrics without locking (caller must hold mutex_)
     [[nodiscard]]
-    OffsetAllocatorMetrics get_metrics_internal() const REQUIRES(m_mutex);
+    OffsetAllocatorMetrics get_metrics_internal_() const REQUIRES(mutex_);
 
-    void refreshLargestFreeRegion() REQUIRES(m_mutex);
+    void refresh_largest_free_region_() REQUIRES(mutex_);
 
-    std::unique_ptr<__Allocator> m_allocator GUARDED_BY(m_mutex);
-    uint64_t m_base;
+    std::unique_ptr<__Allocator> allocator_ GUARDED_BY(mutex_);
+    uint64_t base_;
     // The real offset and size of the allocated memory need to be multiplied by
-    // m_multiplier
-    uint64_t m_multiplier_bits;
-    uint64_t m_capacity;
-    mutable Mutex m_mutex;
+    // multiplier_bits_
+    uint64_t multiplier_bits_;
+    uint64_t capacity_;
+    mutable Mutex mutex_;
 
     // Lightweight metrics maintained during allocation/deallocation
-    uint64_t m_allocated_size GUARDED_BY(m_mutex) = 0;
-    uint64_t m_allocated_num GUARDED_BY(m_mutex) = 0;
-    std::atomic<uint64_t> m_largest_free_region{0};
-    bool m_largest_free_region_tightened GUARDED_BY(m_mutex) = false;
+    uint64_t allocated_size_ GUARDED_BY(mutex_) = 0;
+    uint64_t allocated_num_ GUARDED_BY(mutex_) = 0;
+    std::atomic<uint64_t> largest_free_region_{0};
+    bool largest_free_region_tightened_ GUARDED_BY(mutex_) = false;
 
     // Private constructor - use create() factory method instead
     OffsetAllocator(uint64_t base, size_t size, uint32 init_capacity,
@@ -235,33 +235,33 @@ class __Allocator {
     void serialize_to(T& serializer) const;
 
    private:
-    uint32 insertNodeIntoBin(uint32 size, uint32 dataOffset);
-    void removeNodeFromBin(uint32 nodeIndex);
+    uint32 insert_node_into_bin_(uint32 size, uint32 data_offset);
+    void remove_node_from_bin_(uint32 node_index);
 
     struct Node {
-        static constexpr NodeIndex unused = 0xffffffff;
+        static constexpr NodeIndex UNUSED = 0xffffffff;
 
-        uint32 dataOffset = 0;
-        uint32 dataSize = 0;
-        NodeIndex binListPrev = unused;
-        NodeIndex binListNext = unused;
-        NodeIndex neighborPrev = unused;
-        NodeIndex neighborNext = unused;
-        bool used = false;  // TODO: Merge as bit flag
+        uint32 data_offset_ = 0;
+        uint32 data_size_ = 0;
+        NodeIndex bin_list_prev_ = UNUSED;
+        NodeIndex bin_list_next_ = UNUSED;
+        NodeIndex neighbor_prev_ = UNUSED;
+        NodeIndex neighbor_next_ = UNUSED;
+        bool used_ = false;  // TODO: Merge as bit flag
     };
 
-    uint32 m_size;
-    uint32 m_current_capacity;
-    uint32 m_max_capacity;
-    uint32 m_freeStorage;
+    uint32 size_;
+    uint32 current_capacity_;
+    uint32 max_capacity_;
+    uint32 free_storage_;
 
-    uint32 m_usedBinsTop;
-    uint8 m_usedBins[NUM_TOP_BINS];
-    NodeIndex m_binIndices[NUM_LEAF_BINS];
+    uint32 used_bins_top_;
+    uint8 used_bins_[NUM_TOP_BINS];
+    NodeIndex bin_indices_[NUM_LEAF_BINS];
 
-    std::vector<Node> m_nodes;
-    std::vector<NodeIndex> m_freeNodes;
-    uint32 m_freeOffset;
+    std::vector<Node> nodes_;
+    std::vector<NodeIndex> free_nodes_;
+    uint32 free_offset_;
 
     friend class OffsetAllocatorTest;  // for unit tests
     friend class OffsetAllocator;
@@ -270,21 +270,21 @@ class __Allocator {
 // Template method implementations
 template <typename T>
 void OffsetAllocator::serialize_to(T& serializer) const {
-    MutexLocker guard(&m_mutex);
+    MutexLocker guard(&mutex_);
 
-    if (!m_allocator) {
+    if (!allocator_) {
         serializer.set_error("Allocator is not initialized");
         return;
     }
 
     // Basic member variables
-    serializer.write(&m_base, sizeof(m_base));
-    serializer.write(&m_multiplier_bits, sizeof(m_multiplier_bits));
-    serializer.write(&m_capacity, sizeof(m_capacity));
-    serializer.write(&m_allocated_size, sizeof(m_allocated_size));
-    serializer.write(&m_allocated_num, sizeof(m_allocated_num));
+    serializer.write(&base_, sizeof(base_));
+    serializer.write(&multiplier_bits_, sizeof(multiplier_bits_));
+    serializer.write(&capacity_, sizeof(capacity_));
+    serializer.write(&allocated_size_, sizeof(allocated_size_));
+    serializer.write(&allocated_num_, sizeof(allocated_num_));
     // Serialize the allocator
-    m_allocator->serialize_to(serializer);
+    allocator_->serialize_to(serializer);
 }
 
 template <typename T>
@@ -297,19 +297,19 @@ template <typename T>
 OffsetAllocator::OffsetAllocator(T& serializer) {
     // serializer.read() will throw an exception if the buffer is corrupted.
     try {
-        serializer.read(&m_base, sizeof(m_base));
-        serializer.read(&m_multiplier_bits, sizeof(m_multiplier_bits));
-        serializer.read(&m_capacity, sizeof(m_capacity));
-        serializer.read(&m_allocated_size, sizeof(m_allocated_size));
-        serializer.read(&m_allocated_num, sizeof(m_allocated_num));
-        m_allocator = std::make_unique<__Allocator>(serializer);
+        serializer.read(&base_, sizeof(base_));
+        serializer.read(&multiplier_bits_, sizeof(multiplier_bits_));
+        serializer.read(&capacity_, sizeof(capacity_));
+        serializer.read(&allocated_size_, sizeof(allocated_size_));
+        serializer.read(&allocated_num_, sizeof(allocated_num_));
+        allocator_ = std::make_unique<__Allocator>(serializer);
         const uint64_t largest_free_region =
-            m_allocator->storageReport().largestFreeRegion << m_multiplier_bits;
-        m_largest_free_region.store(largest_free_region,
-                                    std::memory_order_relaxed);
+            allocator_->storageReport().largestFreeRegion << multiplier_bits_;
+        largest_free_region_.store(largest_free_region,
+                                   std::memory_order_relaxed);
         const uint64_t allocator_capacity =
-            static_cast<uint64_t>(m_allocator->m_size) << m_multiplier_bits;
-        m_largest_free_region_tightened =
+            static_cast<uint64_t>(allocator_->size_) << multiplier_bits_;
+        largest_free_region_tightened_ =
             largest_free_region < allocator_capacity;
     } catch (const std::exception& e) {
         LOG(ERROR) << "Deserializing OffsetAllocator failed, error="
@@ -320,22 +320,21 @@ OffsetAllocator::OffsetAllocator(T& serializer) {
 
 template <typename T>
 void __Allocator::serialize_to(T& serializer) const {
-    if (m_nodes.empty() || m_freeNodes.empty()) {
+    if (nodes_.empty() || free_nodes_.empty()) {
         serializer.set_error("Allocator is not initialized");
         return;
     }
 
-    serializer.write(&m_size, sizeof(m_size));
-    serializer.write(&m_current_capacity, sizeof(m_current_capacity));
-    serializer.write(&m_max_capacity, sizeof(m_max_capacity));
-    serializer.write(&m_freeStorage, sizeof(m_freeStorage));
-    serializer.write(&m_usedBinsTop, sizeof(m_usedBinsTop));
-    serializer.write(&m_usedBins, sizeof(m_usedBins));
-    serializer.write(&m_binIndices, sizeof(m_binIndices));
-    serializer.write(&m_freeOffset, sizeof(m_freeOffset));
-    serializer.write(m_nodes.data(), m_current_capacity * sizeof(Node));
-    serializer.write(m_freeNodes.data(),
-                     m_current_capacity * sizeof(NodeIndex));
+    serializer.write(&size_, sizeof(size_));
+    serializer.write(&current_capacity_, sizeof(current_capacity_));
+    serializer.write(&max_capacity_, sizeof(max_capacity_));
+    serializer.write(&free_storage_, sizeof(free_storage_));
+    serializer.write(&used_bins_top_, sizeof(used_bins_top_));
+    serializer.write(&used_bins_, sizeof(used_bins_));
+    serializer.write(&bin_indices_, sizeof(bin_indices_));
+    serializer.write(&free_offset_, sizeof(free_offset_));
+    serializer.write(nodes_.data(), current_capacity_ * sizeof(Node));
+    serializer.write(free_nodes_.data(), current_capacity_ * sizeof(NodeIndex));
 }
 
 template <typename T>
@@ -343,26 +342,26 @@ __Allocator::__Allocator(T& serializer) {
     // serializer.read() will throw an exception if the buffer is corrupted.
     try {
         // Deserialize basic member variables
-        serializer.read(&m_size, sizeof(m_size));
-        serializer.read(&m_current_capacity, sizeof(m_current_capacity));
-        serializer.read(&m_max_capacity, sizeof(m_max_capacity));
-        serializer.read(&m_freeStorage, sizeof(m_freeStorage));
-        serializer.read(&m_usedBinsTop, sizeof(m_usedBinsTop));
-        serializer.read(&m_usedBins, sizeof(m_usedBins));
-        serializer.read(&m_binIndices, sizeof(m_binIndices));
-        serializer.read(&m_freeOffset, sizeof(m_freeOffset));
+        serializer.read(&size_, sizeof(size_));
+        serializer.read(&current_capacity_, sizeof(current_capacity_));
+        serializer.read(&max_capacity_, sizeof(max_capacity_));
+        serializer.read(&free_storage_, sizeof(free_storage_));
+        serializer.read(&used_bins_top_, sizeof(used_bins_top_));
+        serializer.read(&used_bins_, sizeof(used_bins_));
+        serializer.read(&bin_indices_, sizeof(bin_indices_));
+        serializer.read(&free_offset_, sizeof(free_offset_));
 
         // Allocate memory for nodes and freeNodes
-        m_nodes.reserve(m_max_capacity);
-        m_freeNodes.reserve(m_max_capacity);
+        nodes_.reserve(max_capacity_);
+        free_nodes_.reserve(max_capacity_);
 
-        m_nodes.resize(m_current_capacity);
-        m_freeNodes.resize(m_current_capacity);
+        nodes_.resize(current_capacity_);
+        free_nodes_.resize(current_capacity_);
 
         // Deserialize the arrays
-        serializer.read(m_nodes.data(), m_current_capacity * sizeof(Node));
-        serializer.read(m_freeNodes.data(),
-                        m_current_capacity * sizeof(NodeIndex));
+        serializer.read(nodes_.data(), current_capacity_ * sizeof(Node));
+        serializer.read(free_nodes_.data(),
+                        current_capacity_ * sizeof(NodeIndex));
     } catch (const std::exception& e) {
         LOG(ERROR) << "Deserializing __Allocator failed, error=" << e.what();
         throw std::runtime_error("Deserializing __Allocator failed");

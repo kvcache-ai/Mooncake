@@ -140,30 +140,31 @@ class P2PHotStandbyService {
    private:
     friend struct mooncake::test::P2PHotStandbyServiceTestAccess;
 
-    ErrorCode StartOplogFollowingLocked(
+    ErrorCode start_oplog_following_locked_(
         uint64_t baseline_sequence_id,
         std::unique_ptr<OpLogStore> prepared_reader_store = nullptr);
-    std::unique_ptr<OpLogStore> CreateReaderStore() const;
-    void ResetOplogFollowingLocked();
-    ErrorCode FinalCatchUpForPromotionLocked(uint64_t current_applied_seq_id);
-    uint64_t GetLocalLastAppliedSequenceIdLocked() const;
-    void OnWatcherEvent(StandbyEvent event);
-    void StartRecoveryWorker();
-    void StopRecoveryWorker();
-    void RequestRecovery();
-    void RecoveryLoop();
-    ErrorCode BootstrapFromSnapshotSources(
+    std::unique_ptr<OpLogStore> create_reader_store_() const;
+    void reset_oplog_following_locked_();
+    ErrorCode final_catch_up_for_promotion_locked_(
+        uint64_t current_applied_seq_id);
+    uint64_t get_local_last_applied_sequence_id_locked_() const;
+    void on_watcher_event_(StandbyEvent event);
+    void start_recovery_worker_();
+    void stop_recovery_worker_();
+    void request_recovery_();
+    void recovery_loop_();
+    ErrorCode bootstrap_from_snapshot_sources_(
         uint64_t& baseline_sequence_id,
         const std::vector<std::string>& discovered_endpoints = {});
-    ErrorCode ResyncFromSnapshotLocked();
-    ErrorCode GetLatestOpLogSequenceId(uint64_t& sequence_id) const;
-    bool WaitForAppliedSequenceLocked(
+    ErrorCode resync_from_snapshot_locked_();
+    ErrorCode get_latest_op_log_sequence_id_(uint64_t& sequence_id) const;
+    bool wait_for_applied_sequence_locked_(
         uint64_t sequence_id,
         std::chrono::milliseconds timeout = std::chrono::seconds(30),
         bool stop_on_snapshot_resync = false) const;
-    ErrorCode StartSnapshotServer();
-    void StopSnapshotServer();
-    std::vector<std::string> DiscoverSnapshotSources() const;
+    ErrorCode start_snapshot_server_();
+    void stop_snapshot_server_();
+    std::vector<std::string> discover_snapshot_sources_() const;
 
     P2PHotStandbyConfig config_;
     ReaderStoreFactory reader_store_factory_;
@@ -189,7 +190,7 @@ class P2PHotStandbyService {
 
     std::unique_ptr<P2PStandbySnapshotService> snapshot_service_;
     std::unique_ptr<coro_rpc::coro_rpc_server> snapshot_server_;
-    // StopSnapshotServer cannot hold mutex_ while joining snapshot handlers.
+    // stop_snapshot_server_ cannot hold mutex_ while joining snapshot handlers.
     // Publish availability separately so heartbeat readers never race the
     // pointer.
     std::atomic<bool> snapshot_server_running_{false};

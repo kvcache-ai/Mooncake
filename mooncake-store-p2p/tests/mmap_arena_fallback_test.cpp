@@ -98,16 +98,16 @@ TEST_F(MmapArenaFallbackTest, NoHugepagesAllocFree) {
 }
 
 TEST_F(MmapArenaFallbackTest, PageAlignmentBoundaries) {
-    constexpr size_t kMax = std::numeric_limits<size_t>::max();
-    EXPECT_EQ(try_align_to_page(kMax, 0), kMax);
+    constexpr size_t MAX = std::numeric_limits<size_t>::max();
+    EXPECT_EQ(try_align_to_page(MAX, 0), MAX);
     for (const size_t page : {SZ_2MB, SZ_512MB, SZ_1GB}) {
         SCOPED_TRACE(page);
-        const size_t last = kMax - (page - 1);
+        const size_t last = MAX - (page - 1);
         EXPECT_EQ(try_align_to_page(0, page), 0u);
         EXPECT_EQ(try_align_to_page(last - 1, page), last);
         EXPECT_EQ(try_align_to_page(last, page), last);
         EXPECT_FALSE(try_align_to_page(last + 1, page));
-        EXPECT_FALSE(try_align_to_page(kMax, page));
+        EXPECT_FALSE(try_align_to_page(MAX, page));
     }
 }
 
@@ -152,11 +152,11 @@ TEST_F(MmapArenaFallbackTest, PublishesMappedSizeOnlyOnSuccess) {
 }
 
 TEST_F(MmapArenaFallbackTest, AllocateFreeCycle) {
-    constexpr int kCycles = 8;
+    constexpr int CYCLES = 8;
     constexpr size_t alloc_size = 128 * 1024;
     constexpr size_t alignment = 64;
 
-    for (int i = 0; i < kCycles; ++i) {
+    for (int i = 0; i < CYCLES; ++i) {
         void* ptr = allocate_buffer_mmap_memory(alloc_size, alignment);
         ASSERT_NE(ptr, nullptr) << "Allocation failed on cycle " << i;
         EXPECT_EQ(reinterpret_cast<uintptr_t>(ptr) % alignment, 0u);

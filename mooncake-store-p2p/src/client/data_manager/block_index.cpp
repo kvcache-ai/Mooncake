@@ -20,12 +20,12 @@
 namespace mooncake {
 namespace {
 
-enum class Ordering { kLru, kMultiLru, kTinyLfuLru };
+enum class Ordering { LRU, MULTI_LRU, TINY_LFU_LRU };
 
 std::optional<Ordering> OrderingFromType(std::string_view type) {
-    if (type == "lru") return Ordering::kLru;
-    if (type == "multi_lru") return Ordering::kMultiLru;
-    if (type == "tinylfu_lru") return Ordering::kTinyLfuLru;
+    if (type == "lru") return Ordering::LRU;
+    if (type == "multi_lru") return Ordering::MULTI_LRU;
+    if (type == "tinylfu_lru") return Ordering::TINY_LFU_LRU;
     return std::nullopt;
 }
 
@@ -81,12 +81,12 @@ class OrderedBlockIndex : public BlockIndex {
             // Keep an owner outside the lock scope even while emplace is
             // constructing a map node: a failed allocation must never perform
             // the physical free while holding an index lock.
-            auto entry = MakeEntry(std::move(owned), registration, tiler_id_);
+            auto entry = make_entry_(std::move(owned), registration, tiler_id_);
             const RegistrationId registration_id = registration.Id();
             const size_t shard_id = ShardFor(registration_id);
             auto& shard = *shards_[shard_id];
             {
-                auto order_lock = LockOrdering();
+                auto order_lock = lock_ordering_();
                 std::unique_lock<std::shared_mutex> shard_lock(shard.mu);
                 if (shard.entries.find(registration_id) !=
                     shard.entries.end()) {
@@ -110,7 +110,7 @@ class OrderedBlockIndex : public BlockIndex {
                 Node& node = it->second;
                 // No allocations follow emplace: publication and attachment
                 // either both succeed or leave the shard entirely unchanged.
-                LinkMru(node, RecordTouch(node));
+                link_mru_(node, record_touch_(node));
                 ++shard.next_block_sequence;
                 shard.indexed_bytes += entry->block.size_bytes;
             }
@@ -148,7 +148,7 @@ class OrderedBlockIndex : public BlockIndex {
         auto& shard = *shards_[ShardFor(registration_id)];
         BlockEntryPtr detached;
         {
-            auto order_lock = LockOrdering();
+            auto order_lock = lock_ordering_();
             std::unique_lock<std::shared_mutex> shard_lock(shard.mu);
             auto it = shard.entries.find(registration_id);
             if (it == shard.entries.end()) return nullptr;
@@ -156,7 +156,7 @@ class OrderedBlockIndex : public BlockIndex {
             if (expected_id && !(node.entry->block.id == *expected_id)) {
                 return nullptr;
             }
-            Unlink(node);
+            unlink_(node);
             detached = std::move(node.entry);
             shard.indexed_bytes -= detached->block.size_bytes;
             shard.entries.erase(it);
@@ -167,7 +167,7 @@ class OrderedBlockIndex : public BlockIndex {
     void OnAccess(const BlockToken& token) final {
         if (!(token.tiler_id == tiler_id_)) return;
         auto& shard = *shards_[ShardFor(token.registration_id)];
-        auto order_lock = LockOrdering();
+        auto order_lock = lock_ordering_();
         std::unique_lock<std::shared_mutex> shard_lock(shard.mu);
         const auto it = shard.entries.find(token.registration_id);
         if (it == shard.entries.end()) return;
@@ -175,16 +175,16 @@ class OrderedBlockIndex : public BlockIndex {
         if (!(node.entry->block.id == token.block_id)) return;
         // Validate before recording frequency: a delayed access must not heat
         // the newer block that replaced the one its token names.
-        const size_t band = RecordTouch(node);
-        Unlink(node);
-        LinkMru(node, band);
+        const size_t band = record_touch_(node);
+        unlink_(node);
+        link_mru_(node, band);
     }
 
     std::vector<BlockToken> SelectVictims(size_t target_bytes) final {
         std::vector<BlockToken> victims;
         if (target_bytes == 0) return victims;
         size_t collected = 0;
-        auto order_lock = LockOrdering();
+        auto order_lock = lock_ordering_();
         for (size_t band = 0; band < tails_.size(); ++band) {
             for (const Node* node = tails_[band]; node; node = node->previous) {
                 const Block& block = node->entry->block;
@@ -226,9 +226,9 @@ class OrderedBlockIndex : public BlockIndex {
             EntryMap taken;
             taken.max_load_factor(max_load_factor_);
             {
-                auto order_lock = LockOrdering();
+                auto order_lock = lock_ordering_();
                 std::unique_lock<std::shared_mutex> shard_lock(shard->mu);
-                for (auto& [id, node] : shard->entries) Unlink(node);
+                for (auto& [id, node] : shard->entries) unlink_(node);
                 taken.swap(shard->entries);
                 shard->indexed_bytes = 0;
             }
@@ -270,19 +270,19 @@ class OrderedBlockIndex : public BlockIndex {
         Node* next = nullptr;      // toward the band's LRU
     };
 
-    size_t BandFor(uint64_t frequency) const noexcept {
+    size_t band_for_(uint64_t frequency) const noexcept {
         return static_cast<size_t>(BandOf(frequency, thresholds_));
     }
 
     // Keep the ordering lock for the entire traversal, including any moves.
-    [[nodiscard]] std::lock_guard<std::mutex> LockOrdering() {
+    [[nodiscard]] std::lock_guard<std::mutex> lock_ordering_() {
         return std::lock_guard<std::mutex>(ordering_mu_);
     }
 
-    Node* BandHead(size_t band) noexcept { return heads_[band]; }
+    Node* band_head_(size_t band) noexcept { return heads_[band]; }
 
-    void MoveToLru(Node& node, size_t band) noexcept {
-        Unlink(node);
+    void move_to_lru_(Node& node, size_t band) noexcept {
+        unlink_(node);
         node.band = band;
         node.next = nullptr;
         node.previous = tails_[band];
@@ -294,8 +294,8 @@ class OrderedBlockIndex : public BlockIndex {
    private:
     // Hooks run under ordering_mu_ and must not allocate or throw. Record
     // one touch per successful insertion or validated access.
-    virtual size_t RecordTouch(Node& node) noexcept = 0;
-    virtual void BeforeUnlink(const Node&) noexcept {}
+    virtual size_t record_touch_(Node& node) noexcept = 0;
+    virtual void before_unlink_(const Node&) noexcept {}
 
     using EntryMap =
         std::unordered_map<RegistrationId, Node, RegistrationIdHash>;
@@ -306,7 +306,7 @@ class OrderedBlockIndex : public BlockIndex {
         size_t indexed_bytes = 0;
     };
 
-    void LinkMru(Node& node, size_t band) noexcept {
+    void link_mru_(Node& node, size_t band) noexcept {
         node.band = band;
         node.previous = nullptr;
         node.next = heads_[band];
@@ -315,8 +315,8 @@ class OrderedBlockIndex : public BlockIndex {
         heads_[band] = &node;
     }
 
-    void Unlink(Node& node) noexcept {
-        BeforeUnlink(node);
+    void unlink_(Node& node) noexcept {
+        before_unlink_(node);
         if (node.previous) {
             node.previous->next = node.next;
         } else {
@@ -346,8 +346,8 @@ class LruBlockIndex final : public OrderedBlockIndex {
     using OrderedBlockIndex::OrderedBlockIndex;
 
    private:
-    size_t RecordTouch(Node&) noexcept override {
-        return static_cast<size_t>(HeatBand::kCold);
+    size_t record_touch_(Node&) noexcept override {
+        return static_cast<size_t>(HeatBand::COLD);
     }
 };
 
@@ -356,11 +356,11 @@ class MultiLruBlockIndex final : public OrderedBlockIndex {
     using OrderedBlockIndex::OrderedBlockIndex;
 
    private:
-    size_t RecordTouch(Node& node) noexcept override {
+    size_t record_touch_(Node& node) noexcept override {
         if (node.access_count < std::numeric_limits<uint64_t>::max()) {
             ++node.access_count;
         }
-        return BandFor(node.access_count);
+        return band_for_(node.access_count);
     }
 };
 
@@ -369,31 +369,31 @@ class TinyLfuLruBlockIndex final : public OrderedBlockIndex {
     TinyLfuLruBlockIndex(const BlockIndexConfig& config, const UUID& tiler_id,
                          size_t capacity)
         : OrderedBlockIndex(config, tiler_id),
-          sketch_(ResolveSketchCapacity(config, capacity)) {}
+          sketch_(resolve_sketch_capacity_(config, capacity)) {}
 
     Clock::time_point MaintainIfDue(const Clock& clock) override {
         if (clock.Now() < scan_.next_scan) return scan_.next_scan;
 
-        const auto interval = ScanDecayedBands();
+        const auto interval = scan_decayed_bands_();
         scan_.next_scan = clock.Now() + interval;
         return scan_.next_scan;
     }
 
    private:
-    static constexpr size_t kScanBatchSize = 32;
-    static constexpr auto kScanLockBudget = std::chrono::microseconds(10);
-    static constexpr auto kIdlePollInterval = std::chrono::milliseconds(20);
-    static constexpr auto kScanInterval = std::chrono::milliseconds(1);
-    static constexpr auto kCatchUpInterval = std::chrono::microseconds(250);
+    static constexpr size_t SCAN_BATCH_SIZE = 32;
+    static constexpr auto SCAN_LOCK_BUDGET = std::chrono::microseconds(10);
+    static constexpr auto IDLE_POLL_INTERVAL = std::chrono::milliseconds(20);
+    static constexpr auto SCAN_INTERVAL = std::chrono::milliseconds(1);
+    static constexpr auto CATCH_UP_INTERVAL = std::chrono::microseconds(250);
 
-    static size_t ResolveSketchCapacity(const BlockIndexConfig& config,
-                                        size_t capacity) {
-        constexpr size_t kDefaultSketchCapacity = 1u << 16;
-        constexpr size_t kMinSketchCapacity = 1u << 10;
-        constexpr size_t kMaxSketchCapacity = 1u << 20;
+    static size_t resolve_sketch_capacity_(const BlockIndexConfig& config,
+                                           size_t capacity) {
+        constexpr size_t DEFAULT_SKETCH_CAPACITY = 1u << 16;
+        constexpr size_t MIN_SKETCH_CAPACITY = 1u << 10;
+        constexpr size_t MAX_SKETCH_CAPACITY = 1u << 20;
         if (config.sketch_capacity > 0) return config.sketch_capacity;
-        if (capacity == 0) return kDefaultSketchCapacity;
-        return std::clamp(capacity, kMinSketchCapacity, kMaxSketchCapacity);
+        if (capacity == 0) return DEFAULT_SKETCH_CAPACITY;
+        return std::clamp(capacity, MIN_SKETCH_CAPACITY, MAX_SKETCH_CAPACITY);
     }
 
     struct DecayScanState {
@@ -405,33 +405,33 @@ class TinyLfuLruBlockIndex final : public OrderedBlockIndex {
         size_t band = kNumHeatBands;
         Node* cursor = nullptr;
         uint64_t epoch = 0;
-        std::chrono::microseconds batch_interval = kScanInterval;
+        std::chrono::microseconds batch_interval = SCAN_INTERVAL;
     };
 
-    size_t RecordTouch(Node& node) noexcept override {
+    size_t record_touch_(Node& node) noexcept override {
         const auto hash = StringHash{}(node.entry->block.key);
-        return BandFor(sketch_.IncrementAndEstimate(hash));
+        return band_for_(sketch_.IncrementAndEstimate(hash));
     }
 
-    void BeforeUnlink(const Node& node) noexcept override {
+    void before_unlink_(const Node& node) noexcept override {
         // Access, erase and drain can detach the next node between batches.
         if (scan_.cursor == &node) scan_.cursor = node.next;
     }
 
-    std::chrono::microseconds ScanDecayedBands() {
-        auto order_lock = LockOrdering();
+    std::chrono::microseconds scan_decayed_bands_() {
+        auto order_lock = lock_ordering_();
         const auto deadline =
-            std::chrono::steady_clock::now() + kScanLockBudget;
+            std::chrono::steady_clock::now() + SCAN_LOCK_BUDGET;
         const uint64_t latest_epoch = sketch_.reset_count();
         if (scan_.band == kNumHeatBands) {
-            if (latest_epoch == scan_.epoch) return kIdlePollInterval;
+            if (latest_epoch == scan_.epoch) return IDLE_POLL_INTERVAL;
             scan_.epoch = latest_epoch;
-            scan_.band = static_cast<size_t>(HeatBand::kWarm);
-            scan_.cursor = BandHead(scan_.band);
+            scan_.band = static_cast<size_t>(HeatBand::WARM);
+            scan_.cursor = band_head_(scan_.band);
         } else if (latest_epoch != scan_.epoch) {
             // Finish the current sweep even if resets outpace the worker.
             // The next sweep will fold all intervening resets into one.
-            scan_.batch_interval = kCatchUpInterval;
+            scan_.batch_interval = CATCH_UP_INTERVAL;
         }
 
         size_t examined = 0;
@@ -440,14 +440,14 @@ class TinyLfuLruBlockIndex final : public OrderedBlockIndex {
             // ends. New insertions and accesses land behind us at the MRU.
             while (!scan_.cursor) {
                 if (++scan_.band == kNumHeatBands) {
-                    if (latest_epoch != scan_.epoch) return kCatchUpInterval;
-                    scan_.batch_interval = kScanInterval;
-                    return kIdlePollInterval;
+                    if (latest_epoch != scan_.epoch) return CATCH_UP_INTERVAL;
+                    scan_.batch_interval = SCAN_INTERVAL;
+                    return IDLE_POLL_INTERVAL;
                 }
-                scan_.cursor = BandHead(scan_.band);
+                scan_.cursor = band_head_(scan_.band);
             }
             // Always make progress, even if the first node uses the budget.
-            if (examined == kScanBatchSize ||
+            if (examined == SCAN_BATCH_SIZE ||
                 (examined && std::chrono::steady_clock::now() >= deadline)) {
                 return scan_.batch_interval;
             }
@@ -455,8 +455,8 @@ class TinyLfuLruBlockIndex final : public OrderedBlockIndex {
             scan_.cursor = node.next;
             ++examined;
             const auto hash = StringHash{}(node.entry->block.key);
-            const size_t band = BandFor(sketch_.Estimate(hash));
-            if (band < node.band) MoveToLru(node, band);
+            const size_t band = band_for_(sketch_.Estimate(hash));
+            if (band < node.band) move_to_lru_(node, band);
         }
     }
 
@@ -466,7 +466,7 @@ class TinyLfuLruBlockIndex final : public OrderedBlockIndex {
 
 }  // namespace
 
-std::shared_ptr<BlockEntry> BlockIndex::MakeEntry(
+std::shared_ptr<BlockEntry> BlockIndex::make_entry_(
     CompletedBlock&& block, const BlockRegistrationHandle& registration,
     const UUID& tiler_id) {
     Block value;
@@ -524,13 +524,13 @@ tl::expected<std::unique_ptr<BlockIndex>, ErrorCode> CreateBlockIndex(
     try {
         std::unique_ptr<BlockIndex> index;
         switch (*OrderingFromType(config.type)) {
-            case Ordering::kLru:
+            case Ordering::LRU:
                 index = std::make_unique<LruBlockIndex>(config, tiler_id);
                 break;
-            case Ordering::kMultiLru:
+            case Ordering::MULTI_LRU:
                 index = std::make_unique<MultiLruBlockIndex>(config, tiler_id);
                 break;
-            case Ordering::kTinyLfuLru:
+            case Ordering::TINY_LFU_LRU:
                 index = std::make_unique<TinyLfuLruBlockIndex>(config, tiler_id,
                                                                capacity);
                 break;

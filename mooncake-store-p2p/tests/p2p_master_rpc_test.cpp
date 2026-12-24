@@ -67,7 +67,7 @@ class P2PMasterRpcTest : public ::testing::Test {
         config.routes.max_clients_per_key = 0;
         config.client_lifecycle.live_ttl_seconds = 60;
         config.client_lifecycle.crashed_ttl_seconds = 180;
-        service_ = std::make_unique<P2PMasterRpcService>(config, kViewVersion);
+        service_ = std::make_unique<P2PMasterRpcService>(config, VIEW_VERSION);
 
         const int port = getFreeTcpPort();
         ASSERT_GT(port, 0);
@@ -81,15 +81,15 @@ class P2PMasterRpcTest : public ::testing::Test {
         client_ = std::make_unique<P2PMasterClient>(client_id_);
         ASSERT_EQ(client_->Connect("127.0.0.1:" + std::to_string(port)),
                   ErrorCode::OK);
-        first_ = MakeSegment("first");
-        second_ = MakeSegment("second");
+        first_ = make_segment_("first");
+        second_ = make_segment_("second");
         auto registered =
             client_->RegisterClient({.client_id = client_id_,
                                      .segments = {first_, second_},
                                      .ip_address = "127.0.0.1",
-                                     .rpc_port = kClientPort});
+                                     .rpc_port = CLIENT_PORT});
         ASSERT_TRUE(registered.has_value()) << registered.error();
-        EXPECT_EQ(*registered, kViewVersion);
+        EXPECT_EQ(*registered, VIEW_VERSION);
         ASSERT_TRUE(
             client_
                 ->Heartbeat({.client_id = client_id_,
@@ -106,26 +106,26 @@ class P2PMasterRpcTest : public ::testing::Test {
         service_.reset();
     }
 
-    static P2PSegment MakeSegment(std::string name) {
+    static P2PSegment make_segment_(std::string name) {
         P2PSegment segment;
         segment.id = generate_uuid();
         segment.name = std::move(name);
-        segment.size = kSegmentSize;
+        segment.size = SEGMENT_SIZE;
         segment.memory_type = MemoryType::DRAM;
         return segment;
     }
 
-    auto Publish(std::string_view key, const UUID& segment_id,
-                 uint64_t size = 1024) {
+    auto publish_(std::string_view key, const UUID& segment_id,
+                  uint64_t size = 1024) {
         return client_->PublishRoute({.key = key,
                                       .object_size = size,
                                       .client_id = client_id_,
                                       .segment_id = segment_id});
     }
 
-    static constexpr ViewVersionId kViewVersion = 42;
-    static constexpr uint16_t kClientPort = 50052;
-    static constexpr size_t kSegmentSize = 8192;
+    static constexpr ViewVersionId VIEW_VERSION = 42;
+    static constexpr uint16_t CLIENT_PORT = 50052;
+    static constexpr size_t SEGMENT_SIZE = 8192;
     std::unique_ptr<P2PMasterRpcService> service_;
     std::unique_ptr<coro_rpc::coro_rpc_server> server_;
     std::unique_ptr<P2PMasterClient> client_;
@@ -135,8 +135,8 @@ class P2PMasterRpcTest : public ::testing::Test {
 };
 
 TEST_F(P2PMasterRpcTest, ClientQueriesRoundTripWithoutReadFiltering) {
-    ASSERT_TRUE(Publish("owners", first_.id).has_value());
-    ASSERT_TRUE(Publish("owners", second_.id).has_value());
+    ASSERT_TRUE(publish_("owners", first_.id).has_value());
+    ASSERT_TRUE(publish_("owners", second_.id).has_value());
     ASSERT_TRUE(
         client_
             ->Heartbeat({.client_id = client_id_,
@@ -147,12 +147,12 @@ TEST_F(P2PMasterRpcTest, ClientQueriesRoundTripWithoutReadFiltering) {
     ASSERT_EQ(owners->size(), 1u);
     EXPECT_EQ(owners->front().client_id, client_id_);
     EXPECT_EQ(owners->front().ip_address, "127.0.0.1");
-    EXPECT_EQ(owners->front().rpc_port, kClientPort);
+    EXPECT_EQ(owners->front().rpc_port, CLIENT_PORT);
     auto all = client_->ListClients();
     ASSERT_TRUE(all.has_value());
     ASSERT_EQ(all->size(), 1u);
     EXPECT_EQ(all->front().client_id, client_id_);
-    EXPECT_EQ(all->front().rpc_port, kClientPort);
+    EXPECT_EQ(all->front().rpc_port, CLIENT_PORT);
     auto missing = client_->GetKeyClients("absent");
     ASSERT_FALSE(missing.has_value());
     EXPECT_EQ(missing.error(), ErrorCode::OBJECT_NOT_FOUND);
@@ -201,7 +201,7 @@ TEST_F(P2PMasterRpcTest, BatchQueryIpPreservesPartialResultsAndItemMetrics) {
 }
 
 TEST_F(P2PMasterRpcTest, MixedSyncPreservesItemErrorsAndReadOrder) {
-    ASSERT_TRUE(Publish("existing", first_.id).has_value());
+    ASSERT_TRUE(publish_("existing", first_.id).has_value());
     auto& metrics = P2PMasterMetricManager::instance();
     const auto published = metrics.get_publish_route_requests();
     const auto publish_failures = metrics.get_publish_route_failures();
@@ -248,7 +248,7 @@ TEST_F(P2PMasterRpcTest, MixedSyncPreservesItemErrorsAndReadOrder) {
         EXPECT_EQ(route.client_id, client_id_);
         EXPECT_EQ(route.segment_id, first_.id);
         EXPECT_EQ(route.ip_address, "127.0.0.1");
-        EXPECT_EQ(route.rpc_port, kClientPort);
+        EXPECT_EQ(route.rpc_port, CLIENT_PORT);
         EXPECT_EQ(route.object_size, 2048u);
     }
     for (size_t index : {1u, 2u, 3u}) {
@@ -274,8 +274,8 @@ TEST_F(P2PMasterRpcTest, MixedSyncPreservesItemErrorsAndReadOrder) {
 }
 
 TEST_F(P2PMasterRpcTest, BatchWithdrawMissingAndRepeatedLocationsIsIdempotent) {
-    ASSERT_TRUE(Publish("shared", first_.id).has_value());
-    ASSERT_TRUE(Publish("shared", second_.id).has_value());
+    ASSERT_TRUE(publish_("shared", first_.id).has_value());
+    ASSERT_TRUE(publish_("shared", second_.id).has_value());
     auto& metrics = P2PMasterMetricManager::instance();
     const auto requests = metrics.get_batch_withdraw_route_requests();
     const auto items = metrics.get_batch_withdraw_route_items();
@@ -306,7 +306,7 @@ TEST_F(P2PMasterRpcTest, BatchWithdrawMissingAndRepeatedLocationsIsIdempotent) {
 
 TEST_F(P2PMasterRpcTest, BatchReadRoutesWaitForReadyAndPreserveOrder) {
     const auto cold = generate_uuid();
-    const auto segment = MakeSegment("not-ready");
+    const auto segment = make_segment_("not-ready");
     P2PRegisterClientRequest registration;
     registration.client_id = cold;
     registration.segments = {segment};
@@ -347,10 +347,10 @@ TEST_F(P2PMasterRpcTest, BatchReadRoutesWaitForReadyAndPreserveOrder) {
 }
 
 TEST_F(P2PMasterRpcTest, LifecycleRemovesRoutesAndUpdatesClientStatus) {
-    const auto extra = MakeSegment("extra");
+    const auto extra = make_segment_("extra");
     ASSERT_TRUE(client_->MountSegment(extra).has_value());
-    ASSERT_TRUE(Publish("unmounted", extra.id).has_value());
-    ASSERT_TRUE(Publish("unregistered", first_.id).has_value());
+    ASSERT_TRUE(publish_("unmounted", extra.id).has_value());
+    ASSERT_TRUE(publish_("unregistered", first_.id).has_value());
     ASSERT_TRUE(client_->UnmountSegment(extra.id).has_value());
     auto exists = client_->BatchExistKey({"unmounted", "unregistered"});
     ASSERT_EQ(exists.size(), 2u);
@@ -364,14 +364,14 @@ TEST_F(P2PMasterRpcTest, LifecycleRemovesRoutesAndUpdatesClientStatus) {
         client_->Heartbeat({.client_id = client_id_,
                             .service_state = P2PClientServiceState::ONLINE});
     ASSERT_TRUE(heartbeat.has_value()) << heartbeat.error();
-    EXPECT_EQ(heartbeat->view_version, kViewVersion);
+    EXPECT_EQ(heartbeat->view_version, VIEW_VERSION);
     EXPECT_EQ(heartbeat->status, P2PClientStatus::HEALTH);
     auto status = client_->QueryClientStatus(client_id_);
     ASSERT_TRUE(status.has_value()) << status.error();
     EXPECT_EQ(*status, P2PClientStatus::HEALTH);
     auto unregistered = client_->UnregisterClient(client_id_);
     ASSERT_TRUE(unregistered.has_value()) << unregistered.error();
-    EXPECT_EQ(*unregistered, kViewVersion);
+    EXPECT_EQ(*unregistered, VIEW_VERSION);
     auto missing = client_->GetReadRoute("unregistered", {});
     ASSERT_FALSE(missing.has_value());
     EXPECT_EQ(missing.error(), ErrorCode::OBJECT_NOT_FOUND);
@@ -390,7 +390,7 @@ TEST_F(P2PMasterRpcTest, BatchWriteReturnsAlignedCandidateAndValidationErrors) {
     P2PBatchGetWriteRouteRequest request;
     request.client_id = client_id_;
     request.keys = {"fits", "too-large"};
-    request.object_sizes = {1024, 4 * kSegmentSize};
+    request.object_sizes = {1024, 4 * SEGMENT_SIZE};
     request.config.remote_weight = 0.0;
     auto candidates = client_->BatchGetWriteRoute(request);
     ASSERT_TRUE(candidates.has_value()) << candidates.error();
@@ -568,7 +568,7 @@ TEST_F(P2PMasterRpcTest, StartupCancellationDoesNotPublishRunningOrFailure) {
         server.stop();
         bool running = false;
         std::string startup_error = "previous error";
-        EXPECT_EQ(master.RunActiveRpcServers(
+        EXPECT_EQ(master.run_active_rpc_servers_(
                       server, service, [&] { running = true; }, {}, {}, {},
                       &startup_error),
                   0);
@@ -606,7 +606,7 @@ TEST_F(P2PMasterRpcTest, RpcStartupFailureDoesNotPublishRunning) {
         coro_rpc::coro_rpc_server server(1, config.rpc.port, "127.0.0.1");
         bool running = false;
         std::string startup_error;
-        EXPECT_EQ(master.RunActiveRpcServers(
+        EXPECT_EQ(master.run_active_rpc_servers_(
                       server, service, [&] { running = true; }, {}, {}, {},
                       &startup_error),
                   -1);
@@ -647,7 +647,7 @@ class P2PMasterRpcShutdownTest : public ::testing::TestWithParam<bool> {
         server_->register_handler<&GatedRpcHandler::WaitForRelease>(&handler_);
 
         std::packaged_task<int()> run([this] {
-            return master_->RunActiveRpcServers(
+            return master_->run_active_rpc_servers_(
                 *server_, *service_, {},
                 [this] {
                     handler_exited_before_drain_ = handler_.HasExited();
@@ -659,7 +659,7 @@ class P2PMasterRpcShutdownTest : public ::testing::TestWithParam<bool> {
         run_thread_ = std::thread(std::move(run));
 
         // An ephemeral port is published only after the listener is bound.
-        const auto deadline = std::chrono::steady_clock::now() + kTimeout;
+        const auto deadline = std::chrono::steady_clock::now() + TEST_TIMEOUT;
         while (server_->port() == 0 &&
                std::chrono::steady_clock::now() < deadline &&
                run_result_.wait_for(std::chrono::milliseconds(1)) ==
@@ -668,7 +668,7 @@ class P2PMasterRpcShutdownTest : public ::testing::TestWithParam<bool> {
         ASSERT_NE(server_->port(), 0);
         client_ = std::make_unique<coro_rpc::coro_rpc_client>();
         auto connected = async_simple::coro::syncAwait(client_->connect(
-            "127.0.0.1", std::to_string(server_->port()), kTimeout));
+            "127.0.0.1", std::to_string(server_->port()), TEST_TIMEOUT));
         ASSERT_FALSE(connected) << connected.message();
     }
 
@@ -690,11 +690,11 @@ class P2PMasterRpcShutdownTest : public ::testing::TestWithParam<bool> {
         master_.reset();
     }
 
-    bool WaitForListenerClosed(uint16_t port) {
+    bool wait_for_listener_closed_(uint16_t port) {
         asio::io_context context;
         const asio::ip::tcp::endpoint endpoint(
             asio::ip::make_address("127.0.0.1"), port);
-        const auto deadline = std::chrono::steady_clock::now() + kTimeout;
+        const auto deadline = std::chrono::steady_clock::now() + TEST_TIMEOUT;
         while (std::chrono::steady_clock::now() < deadline) {
             asio::ip::tcp::socket socket(context);
             asio::error_code error;
@@ -720,7 +720,7 @@ class P2PMasterRpcShutdownTest : public ::testing::TestWithParam<bool> {
         return false;
     }
 
-    static constexpr auto kTimeout = std::chrono::seconds(5);
+    static constexpr auto TEST_TIMEOUT = std::chrono::seconds(5);
     uint16_t heartbeat_port_{0};
     GatedRpcHandler handler_;
     std::unique_ptr<P2PMaster> master_;
@@ -743,16 +743,16 @@ TEST_P(P2PMasterRpcShutdownTest, RunnerWaitsForInFlightRpcAfterListenerCloses) {
         // Closing the connection may fail the client call; the server handler
         // must still finish before the production runner returns.
         (void)async_simple::coro::syncAwait(
-            client_->call_for<&GatedRpcHandler::WaitForRelease>(kTimeout));
+            client_->call_for<&GatedRpcHandler::WaitForRelease>(TEST_TIMEOUT));
     });
     request_result_ = request.get_future();
     request_thread_ = std::thread(std::move(request));
-    ASSERT_EQ(handler_.WaitForEntry(kTimeout), std::future_status::ready);
+    ASSERT_EQ(handler_.WaitForEntry(TEST_TIMEOUT), std::future_status::ready);
 
     std::packaged_task<void()> stop([this] { server_->stop(); });
     stop_result_ = stop.get_future();
     stop_thread_ = std::thread(std::move(stop));
-    ASSERT_TRUE(WaitForListenerClosed(server_->port()));
+    ASSERT_TRUE(wait_for_listener_closed_(server_->port()));
 
     EXPECT_EQ(run_result_.wait_for(std::chrono::milliseconds(200)),
               std::future_status::timeout);
@@ -762,7 +762,7 @@ TEST_P(P2PMasterRpcShutdownTest, RunnerWaitsForInFlightRpcAfterListenerCloses) {
     EXPECT_FALSE(after_stop_called_.load());
 
     handler_.Release();
-    ASSERT_EQ(run_result_.wait_for(kTimeout), std::future_status::ready);
+    ASSERT_EQ(run_result_.wait_for(TEST_TIMEOUT), std::future_status::ready);
     // An immediate stop can complete the start future before the runner's
     // startup check. Both existing exit classifications must drain the RPCs.
     const int run_result = run_result_.get();
@@ -770,35 +770,36 @@ TEST_P(P2PMasterRpcShutdownTest, RunnerWaitsForInFlightRpcAfterListenerCloses) {
     EXPECT_TRUE(handler_.HasExited());
     EXPECT_TRUE(after_stop_called_.load());
     EXPECT_TRUE(handler_exited_before_drain_);
-    ASSERT_EQ(stop_result_.wait_for(kTimeout), std::future_status::ready);
+    ASSERT_EQ(stop_result_.wait_for(TEST_TIMEOUT), std::future_status::ready);
     stop_result_.get();
-    ASSERT_EQ(request_result_.wait_for(kTimeout), std::future_status::ready);
+    ASSERT_EQ(request_result_.wait_for(TEST_TIMEOUT),
+              std::future_status::ready);
     request_result_.get();
     if (heartbeat_port_ > 0) {
-        EXPECT_TRUE(WaitForListenerClosed(heartbeat_port_));
+        EXPECT_TRUE(wait_for_listener_closed_(heartbeat_port_));
     }
 }
 
 TEST_P(P2PMasterRpcShutdownTest, ShutdownDrainsOnlyAfterInFlightRpcReturns) {
     std::packaged_task<void()> request([this] {
         (void)async_simple::coro::syncAwait(
-            client_->call_for<&GatedRpcHandler::WaitForRelease>(kTimeout));
+            client_->call_for<&GatedRpcHandler::WaitForRelease>(TEST_TIMEOUT));
     });
     request_result_ = request.get_future();
     request_thread_ = std::thread(std::move(request));
-    ASSERT_EQ(handler_.WaitForEntry(kTimeout), std::future_status::ready);
+    ASSERT_EQ(handler_.WaitForEntry(TEST_TIMEOUT), std::future_status::ready);
     shutdown_requested_ = true;
-    ASSERT_TRUE(WaitForListenerClosed(server_->port()));
+    ASSERT_TRUE(wait_for_listener_closed_(server_->port()));
     EXPECT_FALSE(after_stop_called_.load());
     EXPECT_EQ(run_result_.wait_for(std::chrono::milliseconds(100)),
               std::future_status::timeout);
     handler_.Release();
-    ASSERT_EQ(run_result_.wait_for(kTimeout), std::future_status::ready);
+    ASSERT_EQ(run_result_.wait_for(TEST_TIMEOUT), std::future_status::ready);
     EXPECT_EQ(run_result_.get(), 0);
     EXPECT_TRUE(after_stop_called_.load());
     EXPECT_TRUE(handler_exited_before_drain_);
     if (heartbeat_port_ > 0) {
-        EXPECT_TRUE(WaitForListenerClosed(heartbeat_port_));
+        EXPECT_TRUE(wait_for_listener_closed_(heartbeat_port_));
     }
 }
 
@@ -806,7 +807,7 @@ INSTANTIATE_TEST_SUITE_P(HeartbeatModes, P2PMasterRpcShutdownTest,
                          ::testing::Bool());
 
 TEST_F(P2PMasterRpcTest, StepdownDrainsOpLogAfterActiveWritesStop) {
-    constexpr auto kTimeout = std::chrono::seconds(5);
+    constexpr auto TEST_TIMEOUT = std::chrono::seconds(5);
     struct StatusResetGuard {
         ~StatusResetGuard() { HAStatusManager::instance().Reset(); }
     } reset_guard;
@@ -828,7 +829,7 @@ TEST_F(P2PMasterRpcTest, StepdownDrainsOpLogAfterActiveWritesStop) {
     config.cluster_id = "p2p_rpc_stepdown";
 
     P2PMaster master(config);
-    auto service = std::make_unique<P2PMasterRpcService>(config, kViewVersion);
+    auto service = std::make_unique<P2PMasterRpcService>(config, VIEW_VERSION);
     auto oplog_store = std::make_shared<GatedOpLogStore>();
     auto* oplog_manager = service->GetMasterService().GetOpLogManager();
     ASSERT_NE(oplog_manager, nullptr);
@@ -851,14 +852,14 @@ TEST_F(P2PMasterRpcTest, StepdownDrainsOpLogAfterActiveWritesStop) {
 
     std::packaged_task<int()> run([&master, &server, &service, oplog_manager,
                                    &drain_timeout_ms, &stepdown_requested] {
-        return master.RunActiveRpcServers(
+        return master.run_active_rpc_servers_(
             *server, *service,
             [] {
                 HAStatusManager::instance().SetRoleState("primary", "RUNNING");
             },
             [oplog_manager, &drain_timeout_ms] {
-                P2PMaster::DrainOpLogBeforeStop(*oplog_manager,
-                                                drain_timeout_ms.load());
+                P2PMaster::drain_op_log_before_stop_(*oplog_manager,
+                                                     drain_timeout_ms.load());
             },
             /*stopping=*/{},
             [&stepdown_requested] { return stepdown_requested.load(); });
@@ -878,12 +879,12 @@ TEST_F(P2PMasterRpcTest, StepdownDrainsOpLogAfterActiveWritesStop) {
         clients[i] = std::make_unique<P2PMasterClient>(client_ids[i]);
         ASSERT_EQ(clients[i]->Connect("127.0.0.1:" + std::to_string(port)),
                   ErrorCode::OK);
-        segments[i] = MakeSegment("stepdown-oplog-" + std::to_string(i));
+        segments[i] = make_segment_("stepdown-oplog-" + std::to_string(i));
         ASSERT_TRUE(clients[i]
                         ->RegisterClient({.client_id = client_ids[i],
                                           .segments = {segments[i]},
                                           .ip_address = "127.0.0.1",
-                                          .rpc_port = kClientPort})
+                                          .rpc_port = CLIENT_PORT})
                         .has_value());
     }
     // Establish both business connections before opening the separate
@@ -913,7 +914,7 @@ TEST_F(P2PMasterRpcTest, StepdownDrainsOpLogAfterActiveWritesStop) {
             }
         }
     });
-    EXPECT_EQ(oplog_store->WaitForFirstWrite(kTimeout),
+    EXPECT_EQ(oplog_store->WaitForFirstWrite(TEST_TIMEOUT),
               std::future_status::ready);
     writers.emplace_back([&clients, &client_ids, &segments] {
         for (int i = 0;; ++i) {
@@ -928,7 +929,7 @@ TEST_F(P2PMasterRpcTest, StepdownDrainsOpLogAfterActiveWritesStop) {
         }
     });
 
-    EXPECT_EQ(oplog_store->WaitForSecondWrite(kTimeout),
+    EXPECT_EQ(oplog_store->WaitForSecondWrite(TEST_TIMEOUT),
               std::future_status::ready);
 
     std::thread stepdown([&service] {
@@ -1012,7 +1013,7 @@ TEST_F(P2PMasterRpcTest, StepdownDrainDiagnosticsSurviveDemotionAndRecover) {
     };
 
     // Exercise the same drain/diagnostic path as the real HA supervisor.
-    P2PMaster::DrainOpLogBeforeStop(manager, 1234);
+    P2PMaster::drain_op_log_before_stop_(manager, 1234);
     EXPECT_EQ(store->last_timeout_ms, 1234u);
     auto report = read_doctor();
     auto issue = find_drain(report);
@@ -1050,7 +1051,7 @@ TEST_F(P2PMasterRpcTest, StepdownDrainDiagnosticsSurviveDemotionAndRecover) {
     // A later successful drain clears this failure and its last_error.
     status.SetRoleState("primary", "RUNNING");
     store->result = {true, 0, 0, 13, 13};
-    P2PMaster::DrainOpLogBeforeStop(manager, 3000);
+    P2PMaster::drain_op_log_before_stop_(manager, 3000);
     report = read_doctor();
     EXPECT_EQ(find_drain(report), report.issues.end());
     EXPECT_EQ(report.health, "ok");
@@ -1058,30 +1059,31 @@ TEST_F(P2PMasterRpcTest, StepdownDrainDiagnosticsSurviveDemotionAndRecover) {
 
     // Recovery must not erase an unrelated, more recent error.
     store->result = {false, 2, 1, 10, 13};
-    P2PMaster::DrainOpLogBeforeStop(manager, 0);
+    P2PMaster::drain_op_log_before_stop_(manager, 0);
     status.SetLastError("unrelated registry failure");
     store->result = {true, 0, 0, 13, 13};
-    P2PMaster::DrainOpLogBeforeStop(manager, 3000);
+    P2PMaster::drain_op_log_before_stop_(manager, 3000);
     report = read_doctor();
     EXPECT_EQ(find_drain(report), report.issues.end());
     EXPECT_EQ(read_last_error(), "unrelated registry failure");
 
     store->result = {false, 2, 1, 10, 13};
-    EXPECT_FALSE(P2PMaster::DrainOpLogBeforeStop(manager, 50, "shutdown"));
+    EXPECT_FALSE(P2PMaster::drain_op_log_before_stop_(manager, 50, "shutdown"));
     EXPECT_NE(read_last_error().find("shutdown OpLog drain incomplete"),
               std::string::npos);
     // A successful drain clears an older drain failure from either reason.
     store->result = {true, 0, 0, 13, 13};
-    EXPECT_TRUE(P2PMaster::DrainOpLogBeforeStop(manager, 3000));
+    EXPECT_TRUE(P2PMaster::drain_op_log_before_stop_(manager, 3000));
     EXPECT_TRUE(read_last_error().empty());
     store->result = {false, 2, 1, 10, 13};
-    EXPECT_FALSE(P2PMaster::DrainOpLogBeforeStop(manager, 0));
+    EXPECT_FALSE(P2PMaster::drain_op_log_before_stop_(manager, 0));
     store->result = {true, 0, 0, 13, 13};
-    EXPECT_TRUE(P2PMaster::DrainOpLogBeforeStop(manager, 3000, "shutdown"));
+    EXPECT_TRUE(
+        P2PMaster::drain_op_log_before_stop_(manager, 3000, "shutdown"));
     EXPECT_TRUE(read_last_error().empty());
 
     store->result = {false, 2, 1, 10, 13};
-    P2PMaster::DrainOpLogBeforeStop(manager, 0);
+    P2PMaster::drain_op_log_before_stop_(manager, 0);
     status
         .ClearDoctorIssues();  // Explicit clearing keeps its original meaning.
     report = read_doctor();

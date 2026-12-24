@@ -67,17 +67,17 @@ P2PMasterService::P2PMasterService(const P2PMasterConfig& config,
     client_manager_ = std::make_shared<P2PClientManager>(
         config.client_lifecycle.live_ttl_seconds,
         config.client_lifecycle.crashed_ttl_seconds, view_version);
-    InitializeClientManager();
+    initialize_client_manager_();
     // TODO: The monitor starts before promotion
     // restore and RPC readiness, so a slow restore can expire restored clients.
     // Coordinate heartbeat monitoring and timeout baselines with HA readiness.
     client_manager_->Start();
 }
 
-void P2PMasterService::InitializeClientManager() {
+void P2PMasterService::initialize_client_manager_() {
     client_manager_->SetSegmentRemovalCallback(
         [this](const P2PRouteLocation& location) {
-            OnSegmentRemoved(location);
+            on_segment_removed_(location);
         });
     client_manager_->SetClientCrashedCallback([this](const UUID& client_id) {
         auto* manager = GetOpLogManager();
@@ -101,14 +101,14 @@ void P2PMasterService::InitializeClientManager() {
     });
 }
 
-std::optional<P2PRouteEntry> P2PMasterService::GetRouteSnapshot(
+std::optional<P2PRouteEntry> P2PMasterService::get_route_snapshot_(
     std::string_view key) const {
-    const auto& shard = route_shards_[GetRouteShardIndex(key)];
+    const auto& shard = route_shards_[get_route_shard_index_(key)];
     SharedMutexLocker lock(&shard.mutex, shared_lock);
     return shard.table.GetRoute(key);
 }
 
-std::vector<std::string> P2PMasterService::ListRouteKeys() const {
+std::vector<std::string> P2PMasterService::list_route_keys_() const {
     std::vector<std::string> keys;
     for (const auto& shard : route_shards_) {
         SharedMutexLocker lock(&shard.mutex, shared_lock);
@@ -131,7 +131,7 @@ auto P2PMasterService::QueryClientStatus(const UUID& client_id)
 
 auto P2PMasterService::ExistKey(std::string_view key)
     -> tl::expected<bool, ErrorCode> {
-    const auto& shard = route_shards_[GetRouteShardIndex(key)];
+    const auto& shard = route_shards_[get_route_shard_index_(key)];
     SharedMutexLocker lock(&shard.mutex, shared_lock);
     return shard.table.RouteExists(key);
 }
@@ -148,7 +148,7 @@ std::vector<tl::expected<bool, ErrorCode>> P2PMasterService::BatchExistKey(
 
 auto P2PMasterService::GetAllKeys()
     -> tl::expected<std::vector<std::string>, ErrorCode> {
-    return ListRouteKeys();
+    return list_route_keys_();
 }
 
 auto P2PMasterService::GetAllSegments()
@@ -226,12 +226,12 @@ auto P2PMasterService::GetKeyClients(std::string_view key)
         LOG(ERROR) << "GetKeyClients: empty key";
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    auto route = GetRouteSnapshot(key);
+    auto route = get_route_snapshot_(key);
     if (!route) {
         return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
     }
 
-    const auto owners = CollectRouteOwnerClients(*route);
+    const auto owners = collect_route_owner_clients_(*route);
     std::vector<P2PClientInfo> result;
     result.reserve(owners.size());
     for (const auto& client_id : owners) {
@@ -287,7 +287,7 @@ auto P2PMasterService::GetReadRouteByRegex(std::string_view regex_pattern)
             if (!std::regex_search(key, pattern)) {
                 continue;
             }
-            auto route = GetRouteSnapshot(key);
+            auto route = get_route_snapshot_(key);
             if (!route.has_value()) {
                 VLOG(1) << "Route was removed during regex query"
                         << ", key=" << key;
@@ -297,7 +297,7 @@ auto P2PMasterService::GetReadRouteByRegex(std::string_view regex_pattern)
             descriptors.reserve(route->locations.size());
             for (const auto& location : route->locations) {
                 auto descriptor =
-                    BuildRouteDescriptor(location, route->object_size);
+                    build_route_descriptor_(location, route->object_size);
                 if (descriptor.has_value()) {
                     descriptors.push_back(std::move(*descriptor));
                 }
@@ -317,14 +317,14 @@ auto P2PMasterService::GetReadRouteByRegex(std::string_view regex_pattern)
 auto P2PMasterService::GetReadRoute(std::string_view key,
                                     const P2PReadRouteConfig& config)
     -> tl::expected<std::vector<P2PRouteDescriptor>, ErrorCode> {
-    auto route = GetRouteSnapshot(key);
+    auto route = get_route_snapshot_(key);
     if (!route.has_value()) {
         VLOG(1) << "GetReadRoute failed: key not found"
                 << ", key=" << key;
         return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
     }
 
-    auto descriptors = FilterRoutes(config, *route);
+    auto descriptors = filter_routes_(config, *route);
     if (descriptors.empty()) {
         LOG(WARNING) << "key=" << key << ", error=route_not_ready";
         return tl::make_unexpected(ErrorCode::REPLICA_IS_NOT_READY);
@@ -335,7 +335,7 @@ auto P2PMasterService::GetReadRoute(std::string_view key,
 
 auto P2PMasterService::Remove(std::string_view key)
     -> tl::expected<void, ErrorCode> {
-    auto& shard = route_shards_[GetRouteShardIndex(key)];
+    auto& shard = route_shards_[get_route_shard_index_(key)];
     SharedMutexLocker lock(&shard.mutex);
     if (!shard.table.RemoveKey(key)) {
         LOG(WARNING) << "Remove route failed: key not found"
@@ -413,7 +413,7 @@ size_t P2PMasterService::GetKeyCount() const {
     return count;
 }
 
-void P2PMasterService::OnSegmentRemoved(const P2PRouteLocation& location) {
+void P2PMasterService::on_segment_removed_(const P2PRouteLocation& location) {
     size_t removed_key_count = 0;
     for (auto& shard : route_shards_) {
         SharedMutexLocker lock(&shard.mutex);
@@ -467,7 +467,7 @@ P2PMasterService::GetLocalCommittedOpLogSequenceId() const {
 }
 
 std::vector<std::string> P2PMasterService::ListSnapshotObjectKeys() const {
-    return ListRouteKeys();
+    return list_route_keys_();
 }
 
 std::vector<UUID> P2PMasterService::ListSnapshotClientIds() const {
@@ -482,7 +482,7 @@ std::vector<UUID> P2PMasterService::ListSnapshotClientIds() const {
 
 std::optional<P2PStandbyRouteEntry> P2PMasterService::GetSnapshotObjectMetadata(
     const std::string& key) const {
-    auto route = GetRouteSnapshot(key);
+    auto route = get_route_snapshot_(key);
     if (!route) {
         return std::nullopt;
     }
@@ -786,7 +786,7 @@ auto P2PMasterService::UnmountSegment(const UUID& segment_id,
     return {};
 }
 
-P2PMasterService::OwnerClientSet P2PMasterService::CollectRouteOwnerClients(
+P2PMasterService::OwnerClientSet P2PMasterService::collect_route_owner_clients_(
     const P2PRouteEntry& route) {
     OwnerClientSet clients;
     for (const auto& location : route.locations) {
@@ -795,8 +795,8 @@ P2PMasterService::OwnerClientSet P2PMasterService::CollectRouteOwnerClients(
     return clients;
 }
 
-auto P2PMasterService::BuildRouteDescriptor(const P2PRouteLocation& location,
-                                            uint64_t object_size) const
+auto P2PMasterService::build_route_descriptor_(const P2PRouteLocation& location,
+                                               uint64_t object_size) const
     -> tl::expected<P2PRouteDescriptor, ErrorCode> {
     auto client = client_manager_->GetClient(location.client_id);
     if (!client) {
@@ -828,7 +828,7 @@ auto P2PMasterService::BuildRouteDescriptor(const P2PRouteLocation& location,
     };
 }
 
-std::vector<P2PRouteDescriptor> P2PMasterService::FilterRoutes(
+std::vector<P2PRouteDescriptor> P2PMasterService::filter_routes_(
     const P2PReadRouteConfig& config, const P2PRouteEntry& route) const {
     // Candidates are kept at client granularity.
     std::vector<std::pair<int, P2PRouteDescriptor>> candidates;
@@ -911,8 +911,8 @@ std::vector<P2PRouteDescriptor> P2PMasterService::FilterRoutes(
 
 auto P2PMasterService::GetWriteRoute(const P2PGetWriteRouteRequest& req)
     -> tl::expected<std::vector<P2PWriteCandidate>, ErrorCode> {
-    auto response = SelectWriteRoutes({&req.key, 1}, {&req.object_size, 1},
-                                      req.client_id, req.config);
+    auto response = select_write_routes_({&req.key, 1}, {&req.object_size, 1},
+                                         req.client_id, req.config);
     if (response.error_codes.front() != ErrorCode::OK) {
         LOG(ERROR) << "GetWriteRoute(P2P): failed to select write routes"
                    << ", client_id=" << req.client_id
@@ -924,11 +924,11 @@ auto P2PMasterService::GetWriteRoute(const P2PGetWriteRouteRequest& req)
 
 auto P2PMasterService::BatchGetWriteRoute(
     const P2PBatchGetWriteRouteRequest& req) -> P2PBatchGetWriteRouteResponse {
-    return SelectWriteRoutes(req.keys, req.object_sizes, req.client_id,
-                             req.config);
+    return select_write_routes_(req.keys, req.object_sizes, req.client_id,
+                                req.config);
 }
 
-P2PBatchGetWriteRouteResponse P2PMasterService::SelectWriteRoutes(
+P2PBatchGetWriteRouteResponse P2PMasterService::select_write_routes_(
     std::span<const std::string_view> keys,
     std::span<const uint64_t> object_sizes, const UUID& requester_id,
     const P2PWriteRouteConfig& config) const {
@@ -959,9 +959,9 @@ P2PBatchGetWriteRouteResponse P2PMasterService::SelectWriteRoutes(
     pending_keys.reserve(keys.size());
     for (size_t index = 0; index < keys.size(); ++index) {
         if (!keys[index].empty()) {
-            auto route = GetRouteSnapshot(keys[index]);
+            auto route = get_route_snapshot_(keys[index]);
             if (route) {
-                owners[index] = CollectRouteOwnerClients(*route);
+                owners[index] = collect_route_owner_clients_(*route);
             }
         }
         if (max_client_per_key_ > 0 &&
@@ -1063,21 +1063,21 @@ auto P2PMasterService::PublishRoute(const P2PPublishRouteRequest& req)
                    << ", client_id: " << req.client_id;
         return tl::make_unexpected(ErrorCode::CLIENT_NOT_FOUND);
     }
-    return InnerPublishRoute(req.key, req.client_id, req.segment_id,
-                             req.object_size, client);
+    return inner_publish_route_(req.key, req.client_id, req.segment_id,
+                                req.object_size, client);
 }
 
-auto P2PMasterService::InnerPublishRoute(
+auto P2PMasterService::inner_publish_route_(
     std::string_view key, const UUID& client_id, const UUID& segment_id,
     size_t size, const std::shared_ptr<P2PClientMeta>& client)
     -> tl::expected<void, ErrorCode> {
-    auto& shard = route_shards_[GetRouteShardIndex(key)];
+    auto& shard = route_shards_[get_route_shard_index_(key)];
     SharedMutexLocker lock(&shard.mutex);
-    return ApplyPublishLocked(shard.table, key, client_id, segment_id, size,
-                              client);
+    return apply_publish_locked_(shard.table, key, client_id, segment_id, size,
+                                 client);
 }
 
-auto P2PMasterService::ApplyPublishLocked(
+auto P2PMasterService::apply_publish_locked_(
     P2PRouteTable& table, std::string_view key, const UUID& client_id,
     const UUID& segment_id, size_t size,
     const std::shared_ptr<P2PClientMeta>& client)
@@ -1127,22 +1127,22 @@ auto P2PMasterService::ApplyPublishLocked(
 
 auto P2PMasterService::WithdrawRoute(const P2PWithdrawRouteRequest& req)
     -> tl::expected<void, ErrorCode> {
-    return InnerWithdrawRoute(req.key, req.client_id, req.segment_id);
+    return inner_withdraw_route_(req.key, req.client_id, req.segment_id);
 }
 
-auto P2PMasterService::InnerWithdrawRoute(std::string_view key,
-                                          const UUID& client_id,
-                                          const UUID& segment_id)
+auto P2PMasterService::inner_withdraw_route_(std::string_view key,
+                                             const UUID& client_id,
+                                             const UUID& segment_id)
     -> tl::expected<void, ErrorCode> {
-    auto& shard = route_shards_[GetRouteShardIndex(key)];
+    auto& shard = route_shards_[get_route_shard_index_(key)];
     SharedMutexLocker lock(&shard.mutex);
-    return ApplyWithdrawLocked(shard.table, key, client_id, segment_id);
+    return apply_withdraw_locked_(shard.table, key, client_id, segment_id);
 }
 
-auto P2PMasterService::ApplyWithdrawLocked(P2PRouteTable& table,
-                                           std::string_view key,
-                                           const UUID& client_id,
-                                           const UUID& segment_id)
+auto P2PMasterService::apply_withdraw_locked_(P2PRouteTable& table,
+                                              std::string_view key,
+                                              const UUID& client_id,
+                                              const UUID& segment_id)
     -> tl::expected<void, ErrorCode> {
     const P2PRouteLocation location{.client_id = client_id,
                                     .segment_id = segment_id};
@@ -1184,11 +1184,11 @@ auto P2PMasterService::BatchWithdrawRoute(
     -> std::vector<tl::expected<void, ErrorCode>> {
     std::vector<tl::expected<void, ErrorCode>> results;
     results.reserve(req.segment_ids.size());
-    auto& shard = route_shards_[GetRouteShardIndex(req.key)];
+    auto& shard = route_shards_[get_route_shard_index_(req.key)];
     SharedMutexLocker lock(&shard.mutex);
     for (const auto& segment_id : req.segment_ids) {
-        auto result = ApplyWithdrawLocked(shard.table, req.key, req.client_id,
-                                          segment_id);
+        auto result = apply_withdraw_locked_(shard.table, req.key,
+                                             req.client_id, segment_id);
         if (!result.has_value()) {
             if (result.error() == ErrorCode::OBJECT_NOT_FOUND) {
                 // The object may have been removed by another thread.
@@ -1245,16 +1245,16 @@ auto P2PMasterService::BatchSyncRoutes(const P2PBatchSyncRoutesRequest& request)
     std::unordered_map<size_t, ShardBatch> batches;
     const size_t operation_count =
         request.publish_operations.size() + request.withdraw_operations.size();
-    batches.reserve(std::min(operation_count, kRouteShardCount));
+    batches.reserve(std::min(operation_count, ROUTE_SHARD_COUNT));
     for (size_t index = 0; index < request.publish_operations.size(); ++index) {
         const auto shard_index =
-            GetRouteShardIndex(request.publish_operations[index].key);
+            get_route_shard_index_(request.publish_operations[index].key);
         batches[shard_index].publish_indices.push_back(index);
     }
     for (size_t index = 0; index < request.withdraw_operations.size();
          ++index) {
         const auto shard_index =
-            GetRouteShardIndex(request.withdraw_operations[index].key);
+            get_route_shard_index_(request.withdraw_operations[index].key);
         batches[shard_index].withdraw_indices.push_back(index);
     }
 
@@ -1263,7 +1263,7 @@ auto P2PMasterService::BatchSyncRoutes(const P2PBatchSyncRoutesRequest& request)
         SharedMutexLocker lock(&shard.mutex);
         for (size_t index : batch.publish_indices) {
             const auto& operation = request.publish_operations[index];
-            auto result = ApplyPublishLocked(
+            auto result = apply_publish_locked_(
                 shard.table, operation.key, request.client_id,
                 operation.segment_id, operation.object_size, client);
             if (!result.has_value()) {
@@ -1273,8 +1273,8 @@ auto P2PMasterService::BatchSyncRoutes(const P2PBatchSyncRoutesRequest& request)
         for (size_t index : batch.withdraw_indices) {
             const auto& operation = request.withdraw_operations[index];
             auto result =
-                ApplyWithdrawLocked(shard.table, operation.key,
-                                    request.client_id, operation.segment_id);
+                apply_withdraw_locked_(shard.table, operation.key,
+                                       request.client_id, operation.segment_id);
             if (!result.has_value() &&
                 result.error() != ErrorCode::OBJECT_NOT_FOUND &&
                 result.error() != ErrorCode::REPLICA_NOT_FOUND) {
@@ -1358,7 +1358,7 @@ ErrorCode P2PMasterService::RestoreFromStandbyMetadata(
                 continue;
             }
 
-            auto& shard = route_shards_[GetRouteShardIndex(key)];
+            auto& shard = route_shards_[get_route_shard_index_(key)];
             SharedMutexLocker lock(&shard.mutex);
             auto mutation = shard.table.Publish(key, standby_route.object_size,
                                                 location, max_client_per_key_);
@@ -1380,7 +1380,7 @@ ErrorCode P2PMasterService::RestoreFromStandbyMetadata(
         }
         if (restored_object) {
             ++restored_objects;
-        } else if (!GetRouteSnapshot(key).has_value()) {
+        } else if (!get_route_snapshot_(key).has_value()) {
             ++skipped_objects;
         }
     }

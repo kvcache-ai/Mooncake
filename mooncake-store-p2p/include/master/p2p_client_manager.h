@@ -85,13 +85,13 @@ class P2PClientManager final {
    private:
     friend class P2PRecordOpLogTestPeer;
 
-    static constexpr uint64_t kClientMonitorSleepMs = 1000;
+    static constexpr uint64_t CLIENT_MONITOR_SLEEP_MS = 1000;
 
-    void ClientMonitorFunc();
-    HeartbeatTaskResult ProcessTask(
+    void client_monitor_func_();
+    HeartbeatTaskResult process_task_(
         const std::shared_ptr<P2PClientMeta>& client,
         const HeartbeatTask& task);
-    auto BuildClientList(P2PClientSelectionStrategy strategy) const
+    auto build_client_list_(P2PClientSelectionStrategy strategy) const
         -> std::optional<std::vector<std::shared_ptr<P2PClientMeta>>>;
 
     mutable SharedMutex clients_mutex_;

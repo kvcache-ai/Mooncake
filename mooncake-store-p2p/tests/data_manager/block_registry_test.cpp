@@ -433,22 +433,22 @@ TEST_F(BlockRegistryTest, SnapshotShardHandsOutWeakHandlesOnly) {
 }
 
 TEST_F(BlockRegistryTest, ConcurrentRegisterOfTheSameKeyYieldsOneIdentity) {
-    constexpr int kThreads = 16;
-    constexpr int kRounds = 200;
+    constexpr int THREADS = 16;
+    constexpr int ROUNDS = 200;
 
     // Held for the whole race so no legal re-mint can happen: any divergence
     // below is a dedup bug, not a registration that expired and came back.
     auto anchor = MustRegister(registry_, "hot-key");
 
     StartGate gate;
-    std::vector<std::vector<BlockRegistrationHandle>> observed(kThreads);
+    std::vector<std::vector<BlockRegistrationHandle>> observed(THREADS);
     std::atomic<int> failures{0};
     std::vector<std::thread> threads;
-    for (int t = 0; t < kThreads; ++t) {
+    for (int t = 0; t < THREADS; ++t) {
         threads.emplace_back([&, t] {
-            observed[t].reserve(kRounds);
+            observed[t].reserve(ROUNDS);
             gate.Wait();
-            for (int i = 0; i < kRounds; ++i) {
+            for (int i = 0; i < ROUNDS; ++i) {
                 auto result = registry_.Register("hot-key");
                 if (!result.has_value()) {
                     failures.fetch_add(1, std::memory_order_relaxed);
@@ -466,7 +466,7 @@ TEST_F(BlockRegistryTest, ConcurrentRegisterOfTheSameKeyYieldsOneIdentity) {
     EXPECT_EQ(failures.load(), 0);
     size_t divergent = 0;
     for (const auto& handles : observed) {
-        EXPECT_EQ(handles.size(), static_cast<size_t>(kRounds));
+        EXPECT_EQ(handles.size(), static_cast<size_t>(ROUNDS));
         for (const auto& handle : handles) {
             if (handle.Id() != anchor.Id() ||
                 handle.IdentityPtr() != anchor.IdentityPtr()) {
@@ -479,18 +479,18 @@ TEST_F(BlockRegistryTest, ConcurrentRegisterOfTheSameKeyYieldsOneIdentity) {
 }
 
 TEST_F(BlockRegistryTest, ConcurrentRegisterOfDistinctKeysAllSucceed) {
-    constexpr int kThreads = 8;
-    constexpr int kKeysPerThread = 250;
+    constexpr int THREADS = 8;
+    constexpr int KEYS_PER_THREAD = 250;
 
     StartGate gate;
-    std::vector<std::vector<BlockRegistrationHandle>> observed(kThreads);
+    std::vector<std::vector<BlockRegistrationHandle>> observed(THREADS);
     std::atomic<int> failures{0};
     std::vector<std::thread> threads;
-    for (int t = 0; t < kThreads; ++t) {
+    for (int t = 0; t < THREADS; ++t) {
         threads.emplace_back([&, t] {
-            observed[t].reserve(kKeysPerThread);
+            observed[t].reserve(KEYS_PER_THREAD);
             gate.Wait();
-            for (int i = 0; i < kKeysPerThread; ++i) {
+            for (int i = 0; i < KEYS_PER_THREAD; ++i) {
                 const std::string key =
                     "key-" + std::to_string(t) + "-" + std::to_string(i);
                 auto result = registry_.Register(key);
@@ -512,7 +512,7 @@ TEST_F(BlockRegistryTest, ConcurrentRegisterOfDistinctKeysAllSucceed) {
     // globally unique even when unrelated keys race through different shards.
     std::unordered_set<RegistrationId, RegistrationIdHash> ids;
     size_t total = 0;
-    for (int t = 0; t < kThreads; ++t) {
+    for (int t = 0; t < THREADS; ++t) {
         for (int i = 0; i < static_cast<int>(observed[t].size()); ++i) {
             const auto& handle = observed[t][i];
             EXPECT_EQ(handle.Key(),
@@ -521,22 +521,22 @@ TEST_F(BlockRegistryTest, ConcurrentRegisterOfDistinctKeysAllSucceed) {
             ++total;
         }
     }
-    EXPECT_EQ(total, static_cast<size_t>(kThreads) * kKeysPerThread);
+    EXPECT_EQ(total, static_cast<size_t>(THREADS) * KEYS_PER_THREAD);
     EXPECT_EQ(registry_.SizeForTest(), total);
 }
 
 TEST_F(BlockRegistryTest, ConcurrentRetireAndReRegisterLeavesNoStaleEntry) {
-    constexpr int kThreads = 8;
-    constexpr int kRounds = 200;
+    constexpr int THREADS = 8;
+    constexpr int ROUNDS = 200;
 
     StartGate gate;
     std::atomic<int> failures{0};
     std::atomic<int> resurrected{0};
     std::vector<std::thread> threads;
-    for (int t = 0; t < kThreads; ++t) {
+    for (int t = 0; t < THREADS; ++t) {
         threads.emplace_back([&] {
             gate.Wait();
-            for (int i = 0; i < kRounds; ++i) {
+            for (int i = 0; i < ROUNDS; ++i) {
                 auto result = registry_.Register("churn");
                 if (!result.has_value()) {
                     failures.fetch_add(1, std::memory_order_relaxed);
@@ -575,8 +575,8 @@ TEST_F(BlockRegistryTest, ConcurrentRetireAndReRegisterLeavesNoStaleEntry) {
 }
 
 TEST_F(BlockRegistryTest, MutationGuardSerializesMutationsOnTheSameIdentity) {
-    constexpr int kThreads = 8;
-    constexpr int kRounds = 500;
+    constexpr int THREADS = 8;
+    constexpr int ROUNDS = 500;
 
     auto anchor = MustRegister(registry_, "serialized");
 
@@ -585,13 +585,13 @@ TEST_F(BlockRegistryTest, MutationGuardSerializesMutationsOnTheSameIdentity) {
     std::atomic<int> overlaps{0};
     int guarded_counter = 0;  // deliberately unsynchronized
     std::vector<std::thread> threads;
-    for (int t = 0; t < kThreads; ++t) {
+    for (int t = 0; t < THREADS; ++t) {
         threads.emplace_back([&] {
             // Each thread locks through its own handle: the mutex belongs to
             // the identity, not to a particular handle copy.
             auto handle = MustRegister(registry_, "serialized");
             gate.Wait();
-            for (int i = 0; i < kRounds; ++i) {
+            for (int i = 0; i < ROUNDS; ++i) {
                 auto guard = handle.LockMutation();
                 if (concurrent.fetch_add(1, std::memory_order_acq_rel) != 0) {
                     overlaps.fetch_add(1, std::memory_order_relaxed);
@@ -607,7 +607,7 @@ TEST_F(BlockRegistryTest, MutationGuardSerializesMutationsOnTheSameIdentity) {
     }
 
     EXPECT_EQ(overlaps.load(), 0);
-    EXPECT_EQ(guarded_counter, kThreads * kRounds);
+    EXPECT_EQ(guarded_counter, THREADS * ROUNDS);
     EXPECT_TRUE(registry_.IsCanonical(anchor));
 }
 

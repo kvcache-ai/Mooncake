@@ -92,7 +92,7 @@ class P2PStandbyMetadataStore final {
     GetClients() const;
 
    private:
-    void RemoveLocationLocked(const P2PRouteLocation& location);
+    void remove_location_locked_(const P2PRouteLocation& location);
 
     std::unordered_map<std::string, P2PStandbyRouteEntry> routes_;
     std::unordered_map<UUID, P2PStandbyClientInfo, boost::hash<UUID>> clients_;

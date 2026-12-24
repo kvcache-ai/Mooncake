@@ -13,20 +13,20 @@ namespace mooncake {
 
 namespace {
 
-const char* kTotalGranularityHelp =
+const char* TOTAL_GRANULARITY_HELP =
     "at per-key granularity, including individual BatchGet/BatchPut results";
 
-const char* kLocalGranularityHelp =
+const char* LOCAL_GRANULARITY_HELP =
     "at per-operation granularity: each individual local op contributes its "
     "own sample; local + remote op counts may exceed per-key request "
     "counts due to multi-replica reads or retries";
 
-const char* kRemoteGranularityHelp =
+const char* REMOTE_GRANULARITY_HELP =
     "at per-operation granularity: each individual remote op contributes its "
     "own sample; local + remote op counts may exceed per-key request "
     "counts due to multi-replica reads or retries";
 
-const ClientMetricSnapshot kZeroSnapshot{};
+const ClientMetricSnapshot ZERO_SNAPSHOT{};
 
 }  // namespace
 
@@ -61,9 +61,9 @@ ClientMetricsAggregator::CounterGroup::CounterGroup(
 }
 
 ClientMetricsAggregator::ClientMetricsAggregator()
-    : total_("master_cluster_total", kTotalGranularityHelp),
-      local_("master_cluster_local", kLocalGranularityHelp),
-      remote_("master_cluster_remote", kRemoteGranularityHelp),
+    : total_("master_cluster_total", TOTAL_GRANULARITY_HELP),
+      local_("master_cluster_local", LOCAL_GRANULARITY_HELP),
+      remote_("master_cluster_remote", REMOTE_GRANULARITY_HELP),
       remote_read_retries_(
           "master_cluster_remote_read_retries",
           "Cluster-wide remote read retries (route-based remote flow)"),
@@ -93,42 +93,42 @@ void ClientMetricsAggregator::Update(const UUID& client_id,
 
     auto it = client_snapshots_.find(client_id);
     const ClientMetricSnapshot& previous =
-        it != client_snapshots_.end() ? it->second : kZeroSnapshot;
-    ApplyDataMetricDelta(previous.total_request, snapshot.total_request,
-                         total_);
-    ApplyDataMetricDelta(previous.local_request, snapshot.local_request,
-                         local_);
-    ApplyDataMetricDelta(previous.remote_request.data,
-                         snapshot.remote_request.data, remote_);
-    ApplyDelta(snapshot.remote_request.read_retries -
-                   previous.remote_request.read_retries,
-               remote_read_retries_);
-    ApplyDelta(snapshot.remote_request.write_retries -
-                   previous.remote_request.write_retries,
-               remote_write_retries_);
+        it != client_snapshots_.end() ? it->second : ZERO_SNAPSHOT;
+    apply_data_metric_delta_(previous.total_request, snapshot.total_request,
+                             total_);
+    apply_data_metric_delta_(previous.local_request, snapshot.local_request,
+                             local_);
+    apply_data_metric_delta_(previous.remote_request.data,
+                             snapshot.remote_request.data, remote_);
+    apply_delta_(snapshot.remote_request.read_retries -
+                     previous.remote_request.read_retries,
+                 remote_read_retries_);
+    apply_delta_(snapshot.remote_request.write_retries -
+                     previous.remote_request.write_retries,
+                 remote_write_retries_);
     // Replace the stored baseline only after subtracting its contribution.
-    UpdateRetention(client_id, snapshot.key_retention);
+    update_retention_(client_id, snapshot.key_retention);
     const auto old_removals = previous.removals;
     auto& stored = client_snapshots_[client_id];
     stored = snapshot;
-    ApplyRemoveMetricDelta(client_id, old_removals, stored.removals);
+    apply_remove_metric_delta_(client_id, old_removals, stored.removals);
 }
 
-void ClientMetricsAggregator::ApplyDataMetricDelta(
+void ClientMetricsAggregator::apply_data_metric_delta_(
     const DataMetricSnapshot& old_v, const DataMetricSnapshot& new_v,
     CounterGroup& group) {
-    ApplyDelta(new_v.get_requests - old_v.get_requests, group.get_requests);
-    ApplyDelta(new_v.get_hits - old_v.get_hits, group.get_hits);
-    ApplyDelta(new_v.get_misses - old_v.get_misses, group.get_misses);
-    ApplyDelta(new_v.get_failures - old_v.get_failures, group.get_failures);
-    ApplyDelta(new_v.get_bytes - old_v.get_bytes, group.get_bytes);
+    apply_delta_(new_v.get_requests - old_v.get_requests, group.get_requests);
+    apply_delta_(new_v.get_hits - old_v.get_hits, group.get_hits);
+    apply_delta_(new_v.get_misses - old_v.get_misses, group.get_misses);
+    apply_delta_(new_v.get_failures - old_v.get_failures, group.get_failures);
+    apply_delta_(new_v.get_bytes - old_v.get_bytes, group.get_bytes);
 
-    ApplyDelta(new_v.put_requests - old_v.put_requests, group.put_requests);
-    ApplyDelta(new_v.put_failures - old_v.put_failures, group.put_failures);
-    ApplyDelta(new_v.put_bytes - old_v.put_bytes, group.put_bytes);
+    apply_delta_(new_v.put_requests - old_v.put_requests, group.put_requests);
+    apply_delta_(new_v.put_failures - old_v.put_failures, group.put_failures);
+    apply_delta_(new_v.put_bytes - old_v.put_bytes, group.put_bytes);
 }
 
-void ClientMetricsAggregator::ApplyRemoveMetricDelta(
+void ClientMetricsAggregator::apply_remove_metric_delta_(
     const UUID& client_id, const ClientRemovalMetrics& old_v,
     ClientRemovalMetrics& new_v) {
     // A late or inconsistent report must not lower the counter baseline.
@@ -169,29 +169,29 @@ void ClientMetricsAggregator::OnClientRemoved(const UUID& client_id) {
 
     // Remove only live gauges. Completed removal counts stay on the master.
     const ClientMetricSnapshot& snap = it->second;
-    ApplyDataMetricDelta(snap.total_request, kZeroSnapshot.total_request,
-                         total_);
-    ApplyDataMetricDelta(snap.local_request, kZeroSnapshot.local_request,
-                         local_);
-    ApplyDataMetricDelta(snap.remote_request.data,
-                         kZeroSnapshot.remote_request.data, remote_);
-    ApplyDelta(-snap.remote_request.read_retries, remote_read_retries_);
-    ApplyDelta(-snap.remote_request.write_retries, remote_write_retries_);
-    UpdateRetention(client_id, kZeroSnapshot.key_retention);
+    apply_data_metric_delta_(snap.total_request, ZERO_SNAPSHOT.total_request,
+                             total_);
+    apply_data_metric_delta_(snap.local_request, ZERO_SNAPSHOT.local_request,
+                             local_);
+    apply_data_metric_delta_(snap.remote_request.data,
+                             ZERO_SNAPSHOT.remote_request.data, remote_);
+    apply_delta_(-snap.remote_request.read_retries, remote_read_retries_);
+    apply_delta_(-snap.remote_request.write_retries, remote_write_retries_);
+    update_retention_(client_id, ZERO_SNAPSHOT.key_retention);
     client_snapshots_.erase(it);
 }
 
-void ClientMetricsAggregator::UpdateRetention(
+void ClientMetricsAggregator::update_retention_(
     const UUID& client_id, const KeyRetentionSnapshot& current) {
     const auto it = client_snapshots_.find(client_id);
     const auto& previous = it != client_snapshots_.end()
                                ? it->second.key_retention
-                               : kZeroSnapshot.key_retention;
+                               : ZERO_SNAPSHOT.key_retention;
     const size_t num_buckets = metric_util::LifetimeBuckets().size() + 1;
 
-    ApplyDelta(current.live_count - previous.live_count, key_live_count_);
-    ApplyDelta(current.removed_total - previous.removed_total,
-               key_removed_count_);
+    apply_delta_(current.live_count - previous.live_count, key_live_count_);
+    apply_delta_(current.removed_total - previous.removed_total,
+                 key_removed_count_);
 
     const bool previous_live_valid =
         previous.live_age_buckets.size() == num_buckets;
@@ -228,8 +228,8 @@ void ClientMetricsAggregator::UpdateRetention(
     }
 }
 
-void ClientMetricsAggregator::ApplyDelta(int64_t delta,
-                                         ylt::metric::gauge_t& gauge) {
+void ClientMetricsAggregator::apply_delta_(int64_t delta,
+                                           ylt::metric::gauge_t& gauge) {
     if (delta >= 0) {
         gauge.inc(delta);
     } else {
@@ -345,7 +345,7 @@ std::string ClientMetricsAggregator::Summary() {
     ss << " | Retries: read=" << remote_read_retries_.value()
        << ", write=" << remote_write_retries_.value();
 
-    const std::vector<double> kQuantiles = {0.30, 0.50, 0.80, 0.95};
+    const std::vector<double> QUANTILES = {0.30, 0.50, 0.80, 0.95};
     const std::vector<double>& lifetime_buckets =
         metric_util::LifetimeBuckets();
     std::vector<int64_t> all_buckets(key_live_age_buckets_.size(), 0);
@@ -354,11 +354,11 @@ std::string ClientMetricsAggregator::Summary() {
         all_buckets[i] = key_live_age_buckets_[i] + key_removed_age_buckets_[i];
     }
     const std::vector<int64_t> live_q = metric_util::InterpolateQuantiles(
-        lifetime_buckets, key_live_age_buckets_, kQuantiles);
+        lifetime_buckets, key_live_age_buckets_, QUANTILES);
     const std::vector<int64_t> removed_q = metric_util::InterpolateQuantiles(
-        lifetime_buckets, key_removed_age_buckets_, kQuantiles);
+        lifetime_buckets, key_removed_age_buckets_, QUANTILES);
     const std::vector<int64_t> all_q = metric_util::InterpolateQuantiles(
-        lifetime_buckets, all_buckets, kQuantiles);
+        lifetime_buckets, all_buckets, QUANTILES);
     ss << " | Retention: live=" << key_live_count_.value()
        << ", removed=" << key_removed_count_.value()
        << ", live_age p50=" << live_q[1] << "s, p95=" << live_q[3]

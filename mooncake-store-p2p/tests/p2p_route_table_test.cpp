@@ -8,9 +8,9 @@
 namespace mooncake {
 namespace {
 
-const UUID kClientA{1, 1};
-const UUID kClientB{2, 2};
-const UUID kSharedSegment{9, 9};
+const UUID CLIENT_A{1, 1};
+const UUID CLIENT_B{2, 2};
+const UUID SHARED_SEGMENT{9, 9};
 
 P2PRouteLocation Location(const UUID& client, const UUID& segment) {
     return P2PRouteLocation{.client_id = client, .segment_id = segment};
@@ -18,8 +18,8 @@ P2PRouteLocation Location(const UUID& client, const UUID& segment) {
 
 TEST(P2PRouteTableTest, PublishAppendAndWithdrawLastRoute) {
     P2PRouteTable table;
-    const auto location_a = Location(kClientA, UUID{11, 11});
-    const auto location_b = Location(kClientB, UUID{12, 12});
+    const auto location_a = Location(CLIENT_A, UUID{11, 11});
+    const auto location_b = Location(CLIENT_B, UUID{12, 12});
 
     auto first = table.Publish("key", 1024, location_a);
     ASSERT_TRUE(first.has_value());
@@ -46,7 +46,7 @@ TEST(P2PRouteTableTest, PublishAppendAndWithdrawLastRoute) {
 
 TEST(P2PRouteTableTest, RejectsInvalidSizeAndDuplicateLocation) {
     P2PRouteTable table;
-    const auto location = Location(kClientA, UUID{11, 11});
+    const auto location = Location(CLIENT_A, UUID{11, 11});
 
     auto zero_size = table.Publish("key", 0, location);
     ASSERT_FALSE(zero_size.has_value());
@@ -58,7 +58,7 @@ TEST(P2PRouteTableTest, RejectsInvalidSizeAndDuplicateLocation) {
     EXPECT_EQ(duplicate.error(), ErrorCode::REPLICA_ALREADY_EXISTS);
 
     auto size_mismatch =
-        table.Publish("key", 2048, Location(kClientB, UUID{12, 12}));
+        table.Publish("key", 2048, Location(CLIENT_B, UUID{12, 12}));
     ASSERT_FALSE(size_mismatch.has_value());
     EXPECT_EQ(size_mismatch.error(), ErrorCode::INVALID_PARAMS);
 }
@@ -66,16 +66,16 @@ TEST(P2PRouteTableTest, RejectsInvalidSizeAndDuplicateLocation) {
 TEST(P2PRouteTableTest, CountsUniqueClientsForRouteLimit) {
     P2PRouteTable table;
     ASSERT_TRUE(table
-                    .Publish("key", 1024, Location(kClientA, UUID{11, 11}),
+                    .Publish("key", 1024, Location(CLIENT_A, UUID{11, 11}),
                              /*max_client_per_key=*/1)
                     .has_value());
     EXPECT_TRUE(table
-                    .Publish("key", 1024, Location(kClientA, UUID{12, 12}),
+                    .Publish("key", 1024, Location(CLIENT_A, UUID{12, 12}),
                              /*max_client_per_key=*/1)
                     .has_value());
 
     auto second_client =
-        table.Publish("key", 1024, Location(kClientB, UUID{13, 13}),
+        table.Publish("key", 1024, Location(CLIENT_B, UUID{13, 13}),
                       /*max_client_per_key=*/1);
     ASSERT_FALSE(second_client.has_value());
     EXPECT_EQ(second_client.error(), ErrorCode::REPLICA_NUM_EXCEEDED);
@@ -84,7 +84,7 @@ TEST(P2PRouteTableTest, CountsUniqueClientsForRouteLimit) {
 TEST(P2PRouteTableTest, WithdrawPreconditionFailureKeepsRoute) {
     P2PRouteTable table;
     const UUID segment_id{11, 11};
-    const auto location = Location(kClientA, segment_id);
+    const auto location = Location(CLIENT_A, segment_id);
     ASSERT_TRUE(table.Publish("key", 1024, location).has_value());
 
     auto result = table.Withdraw("key", location,
@@ -96,8 +96,8 @@ TEST(P2PRouteTableTest, WithdrawPreconditionFailureKeepsRoute) {
 
 TEST(P2PRouteTableTest, WithdrawSkipsPreconditionForMissingTarget) {
     P2PRouteTable table;
-    const auto location = Location(kClientA, UUID{11, 11});
-    const auto other_location = Location(kClientA, UUID{12, 12});
+    const auto location = Location(CLIENT_A, UUID{11, 11});
+    const auto other_location = Location(CLIENT_A, UUID{12, 12});
     ASSERT_TRUE(table.Publish("key", 1024, location).has_value());
 
     bool precondition_called = false;
@@ -119,8 +119,8 @@ TEST(P2PRouteTableTest, WithdrawSkipsPreconditionForMissingTarget) {
 
 TEST(P2PRouteTableTest, CleanupUsesClientAndSegmentIdentity) {
     P2PRouteTable table;
-    const auto location_a = Location(kClientA, kSharedSegment);
-    const auto location_b = Location(kClientB, kSharedSegment);
+    const auto location_a = Location(CLIENT_A, SHARED_SEGMENT);
+    const auto location_b = Location(CLIENT_B, SHARED_SEGMENT);
     ASSERT_TRUE(table.Publish("shared", 1024, location_a).has_value());
     ASSERT_TRUE(table.Publish("shared", 1024, location_b).has_value());
     ASSERT_TRUE(table.Publish("only-a", 1024, location_a).has_value());
@@ -138,7 +138,7 @@ TEST(P2PRouteTableTest, CleanupUsesClientAndSegmentIdentity) {
 
 TEST(P2PRouteTableTest, RepeatedCleanupLeavesNoDanglingReverseKeys) {
     P2PRouteTable table;
-    const auto location = Location(kClientA, UUID{11, 11});
+    const auto location = Location(CLIENT_A, UUID{11, 11});
 
     for (size_t i = 0; i < 2000; ++i) {
         std::string key = "route-" + std::to_string(i);
@@ -158,8 +158,8 @@ TEST(P2PRouteTableTest, RepeatedCleanupLeavesNoDanglingReverseKeys) {
 
 TEST(P2PRouteTableTest, RemoveAndClearAllowLongKeyRepublishAndLocationCleanup) {
     P2PRouteTable table;
-    const auto first = Location(kClientA, kSharedSegment);
-    const auto second = Location(kClientB, kSharedSegment);
+    const auto first = Location(CLIENT_A, SHARED_SEGMENT);
+    const auto second = Location(CLIENT_B, SHARED_SEGMENT);
     std::vector<std::string> keys;
     for (size_t i = 0; i < 2000; ++i) {
         keys.push_back(std::string(256, 'k') + std::to_string(i));

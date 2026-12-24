@@ -47,11 +47,11 @@ bool P2PMaster::IsShutdownRequested() {
     return shutdown_requested_.load(std::memory_order_acquire);
 }
 
-void P2PMaster::HandleSignal(int signal) { RequestShutdown(); }
+void P2PMaster::handle_signal_(int signal) { RequestShutdown(); }
 
 namespace {
 
-constexpr uint32_t kShutdownDrainTimeoutMs = 3000;
+constexpr uint32_t SHUTDOWN_DRAIN_TIMEOUT_MS = 3000;
 
 // Callers retain their contextual startup log; lower layers log the detailed
 // failure. Updating the diagnostic cache must not emit another error log.
@@ -237,13 +237,13 @@ bool WaitForElectionPause(std::chrono::steady_clock::time_point deadline,
 
 }  // namespace
 
-int P2PMaster::RunActiveRpcServers(coro_rpc::coro_rpc_server& server,
-                                   P2PMasterRpcService& p2p_service,
-                                   std::function<void()> after_start,
-                                   std::function<void()> after_stop,
-                                   std::function<bool()> stopping,
-                                   std::function<bool()> stepping_down,
-                                   std::string* startup_error) {
+int P2PMaster::run_active_rpc_servers_(coro_rpc::coro_rpc_server& server,
+                                       P2PMasterRpcService& p2p_service,
+                                       std::function<void()> after_start,
+                                       std::function<void()> after_stop,
+                                       std::function<bool()> stopping,
+                                       std::function<bool()> stepping_down,
+                                       std::string* startup_error) {
     if (startup_error) {
         startup_error->clear();
     }
@@ -345,8 +345,9 @@ int P2PMaster::RunActiveRpcServers(coro_rpc::coro_rpc_server& server,
     return 0;
 }
 
-bool P2PMaster::DrainOpLogBeforeStop(OpLogManager& manager, uint32_t timeout_ms,
-                                     const char* reason) {
+bool P2PMaster::drain_op_log_before_stop_(OpLogManager& manager,
+                                          uint32_t timeout_ms,
+                                          const char* reason) {
     const std::string prefix = std::string("P2P primary ") + reason;
     LOG(INFO) << prefix << " OpLog drain started"
               << ", drain_timeout_ms=" << timeout_ms;
@@ -379,7 +380,7 @@ bool P2PMaster::DrainOpLogBeforeStop(OpLogManager& manager, uint32_t timeout_ms,
     return false;
 }
 
-int P2PMaster::RunStandalone() {
+int P2PMaster::run_standalone_() {
     HAStatusManager::instance().Configure(
         /*ha_enabled=*/false, config_.cluster_id,
         buildHostNameWithPort(config_.rpc.address, config_.rpc.port),
@@ -391,12 +392,12 @@ int P2PMaster::RunStandalone() {
     if (!active_service->init()) {
         return -1;
     }
-    return RunActiveRpcServers(
+    return run_active_rpc_servers_(
         *server, *active_service, /*after_start=*/{}, /*after_stop=*/{},
         [this] { return P2PMaster::IsShutdownRequested(); });
 }
 
-int P2PMaster::RunWithHA() {
+int P2PMaster::run_with_ha_() {
     const SnapshotReadinessResetOnExit snapshot_readiness_reset;
     auto stopping = [] { return P2PMaster::IsShutdownRequested(); };
     HAStatusManager::instance().Configure(
@@ -687,7 +688,7 @@ int P2PMaster::RunWithHA() {
                 election_paused_until = request.election_paused_until;
                 stepdown_drain_timeout_ms = request.drain_timeout_ms;
                 // Active stepdown is voluntary: close the write request entry
-                // first, then let RunActiveRpcServers wait for accepted
+                // first, then let run_active_rpc_servers_ wait for accepted
                 // handlers and drain confirmed writes while this primary still
                 // renews its lease.
                 active_stepdown_requested.store(true,
@@ -785,10 +786,11 @@ int P2PMaster::RunWithHA() {
                     << "Skipping graceful OpLog drain after lease loss";
                 return;
             }
-            graceful_drain_complete = DrainOpLogBeforeStop(
-                *manager,
-                shutdown ? kShutdownDrainTimeoutMs : stepdown_drain_timeout_ms,
-                shutdown ? "shutdown" : "stepdown");
+            graceful_drain_complete =
+                drain_op_log_before_stop_(*manager,
+                                          shutdown ? SHUTDOWN_DRAIN_TIMEOUT_MS
+                                                   : stepdown_drain_timeout_ms,
+                                          shutdown ? "shutdown" : "stepdown");
         };
         // The active service serves the full HTTP surface (including
         // business endpoints) on the same metrics port, so hand it over now.
@@ -951,7 +953,7 @@ int P2PMaster::RunWithHA() {
         auto mark_primary = std::move(mark_primary_running);
 #endif
         std::string rpc_startup_error;
-        const int run_result = RunActiveRpcServers(
+        const int run_result = run_active_rpc_servers_(
             *server, *active_service, std::move(mark_primary),
             std::move(drain_before_stop), stopping,
             [&active_stepdown_requested, &leadership_lost] {
@@ -1092,10 +1094,10 @@ P2PMaster::P2PMaster(const P2PMasterConfig& config) : config_(config) {}
 int P2PMaster::Run() {
     // TODO(P2P HA): graceful HA shutdown currently supports Redis only.
     // The etcd view does not implement CancelElection(), so SIGINT/SIGTERM
-    // during an etcd election can leave RunWithHA() waiting for that thread.
-    const auto previous_sigint_handler = std::signal(SIGINT, HandleSignal);
-    const auto previous_sigterm_handler = std::signal(SIGTERM, HandleSignal);
-    const int result = config_.ha.enabled ? RunWithHA() : RunStandalone();
+    // during an etcd election can leave run_with_ha_() waiting for that thread.
+    const auto previous_sigint_handler = std::signal(SIGINT, handle_signal_);
+    const auto previous_sigterm_handler = std::signal(SIGTERM, handle_signal_);
+    const int result = config_.ha.enabled ? run_with_ha_() : run_standalone_();
     if (previous_sigint_handler != SIG_ERR) {
         std::signal(SIGINT, previous_sigint_handler);
     }

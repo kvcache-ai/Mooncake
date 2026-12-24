@@ -25,10 +25,10 @@ namespace mooncake {
 
 namespace {
 
-constexpr uint32_t kDefaultStepDownCooldownSec = 30;
-constexpr uint32_t kMaxStepDownCooldownSec = 3600;
-constexpr uint32_t kDefaultStepDownDrainTimeoutMs = 3000;
-constexpr uint32_t kMaxStepDownDrainTimeoutMs = 30000;
+constexpr uint32_t DEFAULT_STEP_DOWN_COOLDOWN_SEC = 30;
+constexpr uint32_t MAX_STEP_DOWN_COOLDOWN_SEC = 3600;
+constexpr uint32_t DEFAULT_STEP_DOWN_DRAIN_TIMEOUT_MS = 3000;
+constexpr uint32_t MAX_STEP_DOWN_DRAIN_TIMEOUT_MS = 30000;
 
 tl::expected<uint32_t, std::string> ParseUint32Query(std::string_view value,
                                                      uint32_t default_value,
@@ -94,7 +94,7 @@ void P2PMasterRpcService::SetStepdownCallback(StepdownCallback callback) {
 }
 
 tl::expected<void, std::string> P2PMasterRpcService::init() {
-    RegisterHttpHandlers();
+    register_http_handlers_();
     // Binding is synchronous. The future completes when the server exits.
     auto result = http_server_.async_start();
     if (result.hasResult()) {
@@ -122,7 +122,7 @@ tl::expected<void, std::string> P2PMasterRpcService::init() {
     return {};
 }
 
-void P2PMasterRpcService::RegisterHttpHandlers() {
+void P2PMasterRpcService::register_http_handlers_() {
     using namespace coro_http;
 
     RegisterStatusHttpHandlers(http_server_);
@@ -159,8 +159,8 @@ void P2PMasterRpcService::RegisterHttpHandlers() {
                                      coro_http_response& resp) {
         resp.add_header("Content-Type", "application/json; charset=utf-8");
         const auto cooldown = ParseUint32Query(
-            req.get_query_value("cooldown_sec"), kDefaultStepDownCooldownSec,
-            kMaxStepDownCooldownSec, "cooldown_sec");
+            req.get_query_value("cooldown_sec"), DEFAULT_STEP_DOWN_COOLDOWN_SEC,
+            MAX_STEP_DOWN_COOLDOWN_SEC, "cooldown_sec");
         if (!cooldown) {
             LOG_EVERY_N(WARNING, 30)
                 << "Rejected P2P master stepdown: " << cooldown.error();
@@ -169,10 +169,10 @@ void P2PMasterRpcService::RegisterHttpHandlers() {
                 "{\"success\":false,\"error\":\"" + cooldown.error() + "\"}");
             return;
         }
-        const auto drain_timeout =
-            ParseUint32Query(req.get_query_value("drain_timeout_ms"),
-                             kDefaultStepDownDrainTimeoutMs,
-                             kMaxStepDownDrainTimeoutMs, "drain_timeout_ms");
+        const auto drain_timeout = ParseUint32Query(
+            req.get_query_value("drain_timeout_ms"),
+            DEFAULT_STEP_DOWN_DRAIN_TIMEOUT_MS, MAX_STEP_DOWN_DRAIN_TIMEOUT_MS,
+            "drain_timeout_ms");
         if (!drain_timeout) {
             LOG_EVERY_N(WARNING, 30)
                 << "Rejected P2P master stepdown: " << drain_timeout.error();

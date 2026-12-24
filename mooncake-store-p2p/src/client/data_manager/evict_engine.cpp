@@ -21,8 +21,8 @@ EvictEngine::EvictEngine(MultiTiler* tilers, BlockRegistry* registry,
         << "EvictEngine requires tilers, a registry and a clock";
 }
 
-EvictEngine::EvictOutcome EvictEngine::EvictVictim(TilerManager& tiler,
-                                                   const BlockToken& victim) {
+EvictEngine::EvictOutcome EvictEngine::evict_victim_(TilerManager& tiler,
+                                                     const BlockToken& victim) {
     auto registration = victim.registration.Lock();
     if (!registration.has_value() || registration->IsRetired()) return {};
     if (!registry_->IsCanonical(*registration)) return {};
@@ -126,7 +126,7 @@ tl::expected<ReclaimResult, ErrorCode> EvictEngine::ReclaimOneRound(
             break;
         }
         ++result.candidates_examined;
-        const EvictOutcome outcome = EvictVictim(*tiler, victim);
+        const EvictOutcome outcome = evict_victim_(*tiler, victim);
         if (outcome.bytes == 0) {
             std::lock_guard<std::mutex> lock(stats_mu_);
             ++stats_.victims_stale;
@@ -178,7 +178,7 @@ tl::expected<void, ErrorCode> EvictEngine::EvictOne(const BlockToken& token) {
         return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
     }
 
-    const EvictOutcome outcome = EvictVictim(*tiler, token);
+    const EvictOutcome outcome = evict_victim_(*tiler, token);
     if (outcome.bytes == 0) {
         std::lock_guard<std::mutex> lock(stats_mu_);
         ++stats_.victims_stale;

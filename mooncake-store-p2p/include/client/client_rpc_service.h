@@ -99,7 +99,7 @@ class ClientRpcService {
     tl::expected<void, ErrorCode> UnPinKey(const UnPinKeyRequest& request);
 
    private:
-    void RecordPeerInflight(bool entering);
+    void record_peer_inflight_(bool entering);
 
    private:
     DataManager& data_manager_;  // Reference: owned by Client, same lifetime

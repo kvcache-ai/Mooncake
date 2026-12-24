@@ -51,21 +51,22 @@ ResourceTracker& ResourceTracker::getInstance() {
 ResourceTracker::ResourceTracker() {
     // In embedded environments (e.g. Python), the host runtime owns signal
     // handling.  Blocking SIGINT with pthread_sigmask (done inside
-    // startSignalThread) would prevent Python from raising KeyboardInterrupt,
-    // causing the process to hang on Ctrl-C.  Detect Python at runtime via
-    // dlsym so we don't need to include <Python.h> or change any public API.
+    // start_signal_thread_) would prevent Python from raising
+    // KeyboardInterrupt, causing the process to hang on Ctrl-C.  Detect Python
+    // at runtime via dlsym so we don't need to include <Python.h> or change any
+    // public API.
     if (!dlsym(RTLD_DEFAULT, "Py_IsInitialized")) {
         // Standalone C/C++ process – install our own signal handling.
-        startSignalThread();
+        start_signal_thread_();
     }
 
     // Register exit handler as a backstop (works in both standalone and
     // embedded modes).
-    std::atexit(exitHandler);
+    std::atexit(exit_handler_);
 }
 
 ResourceTracker::~ResourceTracker() {
-    // Cleanup is handled by exitHandler
+    // Cleanup is handled by exit_handler_
 }
 
 void ResourceTracker::registerInstance(
@@ -74,7 +75,7 @@ void ResourceTracker::registerInstance(
     instances_.push_back(instance);
 }
 
-void ResourceTracker::cleanupAllResources() {
+void ResourceTracker::cleanup_all_resources_() {
     // Ensure this runs only once
     bool expected = false;
     if (!cleaned_.compare_exchange_strong(expected, true,
@@ -92,10 +93,10 @@ void ResourceTracker::cleanupAllResources() {
     }
 }
 
-void ResourceTracker::signalHandler(int signal) {
+void ResourceTracker::signal_handler_(int signal) {
     // Legacy path (kept for compatibility if handlers are ever installed).
     // Prefer dedicated signal thread; avoid doing heavy work here.
-    getInstance().cleanupAllResources();
+    getInstance().cleanup_all_resources_();
     struct sigaction sa;
     sa.sa_handler = SIG_DFL;
     sigemptyset(&sa.sa_mask);
@@ -104,9 +105,11 @@ void ResourceTracker::signalHandler(int signal) {
     raise(signal);
 }
 
-void ResourceTracker::exitHandler() { getInstance().cleanupAllResources(); }
+void ResourceTracker::exit_handler_() {
+    getInstance().cleanup_all_resources_();
+}
 
-void ResourceTracker::startSignalThread() {
+void ResourceTracker::start_signal_thread_() {
     std::call_once(signal_once_, [this]() {
         // Wait signal thread start
         std::promise<void> ready;
@@ -146,7 +149,7 @@ void ResourceTracker::startSignalThread() {
                     // Perform cleanup in normal thread context
                     LOG(INFO) << "Received signal " << sig
                               << ", cleaning up resources";
-                    ResourceTracker::getInstance().cleanupAllResources();
+                    ResourceTracker::getInstance().cleanup_all_resources_();
 
                     // Restore default action and re-raise to terminate normally
                     struct sigaction sa;
@@ -182,7 +185,7 @@ RealClient::RealClient() {
 
 RealClient::~RealClient() {
     // Ensure resources are cleaned even if not explicitly closed
-    Destroy();
+    destroy_();
 }
 
 std::shared_ptr<RealClient> RealClient::create() {
@@ -205,7 +208,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         LOG(ERROR) << "Cannot setup a closed or initialized RealClient";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    auto client = CreateService(config);
+    auto client = create_service_(config);
     if (!client) {
         LOG(ERROR) << "Failed to create native client: " << client.error();
         return tl::unexpected(client.error());
@@ -213,16 +216,16 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     protocol_ = config.protocol;
     ipc_socket_path_ = config.ipc_socket_path;
     if (!ipc_socket_path_.empty()) {
-        startup_result = start_ipc_server();
+        startup_result = start_ipc_server_();
     }
     if (startup_result != ErrorCode::OK) {
         LOG(ERROR) << "Failed to start IPC server: " << startup_result;
     } else if (enable_dummy_service &&
-               (startup_result = start_dummy_client_monitor()) !=
+               (startup_result = start_dummy_client_monitor_()) !=
                    ErrorCode::OK) {
         LOG(ERROR) << "Failed to start Dummy monitor: " << startup_result;
     } else if (enable_dummy_service &&
-               (startup_result = start_dummy_rpc_server(
+               (startup_result = start_dummy_rpc_server_(
                     rpc_thread_count, rpc_port, dummy_heartbeat_rpc_port)) !=
                    ErrorCode::OK) {
         LOG(ERROR) << "Failed to start Dummy RPC server: " << startup_result;
@@ -234,7 +237,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     }
 
     // Roll back the unpublished service under the same lifecycle lock.
-    auto cleanup = DestroyLocked(std::move(*client));
+    auto cleanup = destroy_locked_(std::move(*client));
     if (!cleanup) {
         LOG(ERROR) << "Deployment startup cleanup failed: " << cleanup.error();
     }
@@ -242,7 +245,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
 }
 
 tl::expected<std::shared_ptr<ClientServiceImpl>, ErrorCode>
-RealClient::CreateService(const ClientConfig& config) {
+RealClient::create_service_(const ClientConfig& config) {
     auto client = P2PClientService::Create(config);
     if (!client) {
         LOG(ERROR) << "Failed to create native client";
@@ -252,7 +255,7 @@ RealClient::CreateService(const ClientConfig& config) {
 }
 
 tl::expected<std::shared_ptr<ClientServiceImpl>, ErrorCode>
-RealClient::GetService() const {
+RealClient::get_service_() const {
     auto service =
         std::atomic_load_explicit(&client_service_, std::memory_order_acquire);
     if (service) return service;
@@ -268,24 +271,24 @@ int RealClient::initAll(const std::string& protocol_,
                         const std::string& device_name,
                         size_t mount_segment_size) {
     return to_py_ret(
-        initAll_internal(protocol_, device_name, mount_segment_size));
+        init_all_internal_(protocol_, device_name, mount_segment_size));
 }
 
-tl::expected<void, ErrorCode> RealClient::initAll_internal(
+tl::expected<void, ErrorCode> RealClient::init_all_internal_(
     const std::string& /*protocol*/, const std::string& /*device_name*/,
     size_t /*mount_segment_size*/) {
     LOG(ERROR) << "initAll is not supported by the P2P build; use setup";
     return tl::unexpected(ErrorCode::NOT_IMPLEMENTED);
 }
 
-int RealClient::tearDownAll() { return to_py_ret(Destroy()); }
+int RealClient::tearDownAll() { return to_py_ret(destroy_()); }
 
-tl::expected<void, ErrorCode> RealClient::Destroy() {
+tl::expected<void, ErrorCode> RealClient::destroy_() {
     std::lock_guard lock(lifecycle_mutex_);
-    return DestroyLocked();
+    return destroy_locked_();
 }
 
-tl::expected<void, ErrorCode> RealClient::DestroyLocked(
+tl::expected<void, ErrorCode> RealClient::destroy_locked_(
     std::shared_ptr<ClientServiceImpl> service) {
     if (state_.load(std::memory_order_acquire) == State::CLOSED) {
         if (shm_shutdown_failed_) {
@@ -314,8 +317,8 @@ tl::expected<void, ErrorCode> RealClient::DestroyLocked(
 
     // Handlers have finished. Stop SHM reclamation and registration before
     // releasing mappings or their native owner.
-    auto monitor_result = stop_dummy_client_monitor();
-    auto ipc_result = stop_ipc_server();
+    auto monitor_result = stop_dummy_client_monitor_();
+    auto ipc_result = stop_ipc_server_();
     if (ipc_result != ErrorCode::OK || monitor_result != ErrorCode::OK) {
         LOG(ERROR) << "Failed to stop deployment workers: IPC=" << ipc_result
                    << ", Dummy monitor=" << monitor_result;
@@ -329,9 +332,9 @@ tl::expected<void, ErrorCode> RealClient::DestroyLocked(
     }
     if (service) {
         shm_shutdown_failed_ =
-            retry_quarantined_shms(*service) != ErrorCode::OK;
+            retry_quarantined_shms_(*service) != ErrorCode::OK;
         for (auto& [id, context] : contexts) {
-            if (release_shm_context(*service, *context, std::nullopt) !=
+            if (release_shm_context_(*service, *context, std::nullopt) !=
                 ErrorCode::OK) {
                 LOG(ERROR) << "Failed to release SHM at shutdown, client_id="
                            << id;
@@ -357,7 +360,7 @@ tl::expected<void, ErrorCode> RealClient::DestroyLocked(
 // Dummy service lifecycle
 // ============================================================================
 
-ErrorCode RealClient::start_ipc_server() {
+ErrorCode RealClient::start_ipc_server_() {
     const int backlog = p2p_uds::ListenBacklog(Environ::Process());
     auto handle = [this](const p2p_uds::Connection& connection) {
         ShmRegisterRequest req{};
@@ -378,15 +381,15 @@ ErrorCode RealClient::start_ipc_server() {
                : ErrorCode::INTERNAL_ERROR;
 }
 
-ErrorCode RealClient::stop_ipc_server() {
+ErrorCode RealClient::stop_ipc_server_() {
     return ipc_acceptor_.Stop() ? ErrorCode::OK : ErrorCode::INTERNAL_ERROR;
 }
 
-ErrorCode RealClient::start_dummy_client_monitor() {
+ErrorCode RealClient::start_dummy_client_monitor_() {
     dummy_client_monitor_running_ = true;
     try {
         dummy_client_monitor_thread_ =
-            std::thread(&RealClient::dummy_client_monitor_func, this);
+            std::thread(&RealClient::dummy_client_monitor_func_, this);
     } catch (const std::exception& e) {
         dummy_client_monitor_running_ = false;
         LOG(ERROR) << "Failed to start Dummy monitor: " << e.what();
@@ -396,7 +399,7 @@ ErrorCode RealClient::start_dummy_client_monitor() {
     return ErrorCode::OK;
 }
 
-void RealClient::dummy_client_monitor_func() {
+void RealClient::dummy_client_monitor_func_() {
     std::unordered_map<UUID, std::chrono::steady_clock::time_point,
                        boost::hash<UUID>>
         client_ttl;
@@ -437,11 +440,11 @@ void RealClient::dummy_client_monitor_func() {
         }
 
         std::this_thread::sleep_for(
-            std::chrono::milliseconds(kDummyClientMonitorSleepMs));
+            std::chrono::milliseconds(DUMMY_CLIENT_MONITOR_SLEEP_MS));
     }
 }
 
-ErrorCode RealClient::stop_dummy_client_monitor() {
+ErrorCode RealClient::stop_dummy_client_monitor_() {
     dummy_client_monitor_running_ = false;
     if (dummy_client_monitor_thread_.joinable()) {
         try {
@@ -454,8 +457,9 @@ ErrorCode RealClient::stop_dummy_client_monitor() {
     return ErrorCode::OK;
 }
 
-ErrorCode RealClient::start_dummy_rpc_server(size_t thread_count, uint16_t port,
-                                             uint16_t heartbeat_port) {
+ErrorCode RealClient::start_dummy_rpc_server_(size_t thread_count,
+                                              uint16_t port,
+                                              uint16_t heartbeat_port) {
     if (heartbeat_port != 0 && heartbeat_port == port) {
         LOG(ERROR) << "Dummy RPC and heartbeat ports must differ: " << port;
         return ErrorCode::INVALID_PARAMS;
@@ -479,7 +483,7 @@ ErrorCode RealClient::start_dummy_rpc_server(size_t thread_count, uint16_t port,
 
         dummy_rpc_server_ = std::make_unique<coro_rpc::coro_rpc_server>(
             thread_count, port, "127.0.0.1");
-        register_dummy_rpc_handlers();
+        register_dummy_rpc_handlers_();
         // async_start() binds and listens before returning the exit future.
         dummy_rpc_exit_ = dummy_rpc_server_->async_start();
     } catch (const std::exception& e) {
@@ -511,7 +515,7 @@ int RealClient::wait_dummy_rpc_server() {
                    << error.message();
         result = toInt(ErrorCode::INTERNAL_ERROR);
     }
-    auto cleanup = Destroy();
+    auto cleanup = destroy_();
     if (!cleanup) {
         LOG(ERROR) << "Failed to close real client: " << cleanup.error();
         return toInt(cleanup.error());
@@ -523,7 +527,7 @@ int RealClient::wait_dummy_rpc_server() {
 // Dummy RPC registration and client status
 // ============================================================================
 
-void RealClient::register_dummy_rpc_handlers() {
+void RealClient::register_dummy_rpc_handlers_() {
     auto& server = *dummy_rpc_server_;
     server.register_handler<&RealClient::put_dummy_helper>(this);
     server.register_handler<&RealClient::put_batch_dummy_helper>(this);
@@ -567,7 +571,7 @@ DeploymentMode RealClient::deployment_mode() const {
 }
 
 std::string RealClient::get_service_state() const {
-    auto service = GetService();
+    auto service = get_service_();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return "";
@@ -576,7 +580,7 @@ std::string RealClient::get_service_state() const {
 }
 
 std::string RealClient::get_hostname() const {
-    auto service = GetService();
+    auto service = get_service_();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return "";
@@ -586,13 +590,13 @@ std::string RealClient::get_hostname() const {
 
 tl::expected<DummyHeartbeatResponse, ErrorCode> RealClient::ping(
     const UUID& client_id) {
-    auto service = GetService();
+    auto service = get_service_();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return tl::unexpected(service.error());
     }
     DummyHeartbeatResponse resp;
-    auto context = find_shm_context(client_id);
+    auto context = find_shm_context_(client_id);
     resp.status = (*service)->GetServiceStatus();
 
     if (context) {
@@ -616,7 +620,7 @@ tl::expected<DummyHeartbeatResponse, ErrorCode> RealClient::ping(
 // Shared memory mappings and address translation
 // ============================================================================
 
-std::shared_ptr<RealClient::ShmContext> RealClient::find_shm_context(
+std::shared_ptr<RealClient::ShmContext> RealClient::find_shm_context_(
     const UUID& client_id) {
     SharedMutexLocker lock(&dummy_client_mutex_, shared_lock);
     auto it = shm_contexts_.find(client_id);
@@ -630,7 +634,7 @@ std::shared_ptr<RealClient::ShmContext> RealClient::find_shm_context(
 tl::expected<void, ErrorCode> RealClient::map_shm_internal(
     int fd, uint64_t dummy_base_addr, size_t requested_size,
     bool is_local_buffer, const UUID& client_id) {
-    auto service = GetService();
+    auto service = get_service_();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         if (fd >= 0 && close(fd) != 0) {
@@ -807,7 +811,7 @@ tl::expected<void, ErrorCode> RealClient::unmap_shm_internal(
 
 tl::expected<void, ErrorCode> RealClient::cleanup_shm(
     const UUID& client_id, std::optional<uint64_t> base) {
-    auto service = GetService();
+    auto service = get_service_();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         // INTERNAL_ERROR on the single-buffer RPC acknowledges detachment.
@@ -837,9 +841,9 @@ tl::expected<void, ErrorCode> RealClient::cleanup_shm(
 
     // A retry cannot change the result of the current request. A missing
     // group or segment is a successful replay of an earlier removal.
-    (void)retry_quarantined_shms(**service);
+    (void)retry_quarantined_shms_(**service);
     if (!context) return {};
-    const auto result = release_shm_context(**service, *context, base);
+    const auto result = release_shm_context_(**service, *context, base);
     {
         SharedMutexLocker lock(&dummy_client_mutex_);
         context->state_ = ShmState::ACTIVE;
@@ -858,9 +862,9 @@ tl::expected<void, ErrorCode> RealClient::cleanup_shm(
     return {};
 }
 
-ErrorCode RealClient::release_shm_context(ClientServiceImpl& service,
-                                          ShmContext& context,
-                                          std::optional<uint64_t> base) {
+ErrorCode RealClient::release_shm_context_(ClientServiceImpl& service,
+                                           ShmContext& context,
+                                           std::optional<uint64_t> base) {
     std::list<MappedShm> detached;
     try {
         // Wait for this Dummy's synchronous readers only. Allocate the list
@@ -889,20 +893,20 @@ ErrorCode RealClient::release_shm_context(ClientServiceImpl& service,
         // No detachment was confirmed. Keep the registration retryable.
         return ErrorCode::RPC_FAIL;
     }
-    return release_shms(service, detached);
+    return release_shms_(service, detached);
 }
 
-ErrorCode RealClient::retry_quarantined_shms(ClientServiceImpl& service) {
+ErrorCode RealClient::retry_quarantined_shms_(ClientServiceImpl& service) {
     std::list<MappedShm> retry;
     {
         MutexLocker lock(&quarantine_mutex_);
         retry.swap(quarantine_shms_);
     }
-    return release_shms(service, retry);
+    return release_shms_(service, retry);
 }
 
-ErrorCode RealClient::release_shms(ClientServiceImpl& service,
-                                   std::list<MappedShm>& mappings) {
+ErrorCode RealClient::release_shms_(ClientServiceImpl& service,
+                                    std::list<MappedShm>& mappings) {
     // Each batch has a single owner. Retry by the original Real address,
     // never by a Dummy address that may now refer to a new mapping.
     for (auto it = mappings.begin(); it != mappings.end();) {
@@ -951,10 +955,11 @@ ErrorCode RealClient::MappedShm::release(ClientServiceImpl& service) {
     return ErrorCode::OK;
 }
 
-tl::expected<std::vector<void*>, ErrorCode> RealClient::translate_dummy_buffers(
-    const std::vector<MappedShm>& mappings,
-    const std::vector<uint64_t>& addresses, const std::vector<size_t>& sizes,
-    const UUID& client_id) {
+tl::expected<std::vector<void*>, ErrorCode>
+RealClient::translate_dummy_buffers_(const std::vector<MappedShm>& mappings,
+                                     const std::vector<uint64_t>& addresses,
+                                     const std::vector<size_t>& sizes,
+                                     const UUID& client_id) {
     // Both callers validate the vector lengths and hold the context read lock.
     std::vector<void*> buffers;
     buffers.reserve(addresses.size());
@@ -1001,7 +1006,7 @@ int RealClient::register_buffer(void* buffer, size_t size) {
 
 tl::expected<void, ErrorCode> RealClient::register_buffer_internal(
     void* buffer, size_t size) {
-    auto service = GetService();
+    auto service = get_service_();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return tl::unexpected(service.error());
@@ -1048,7 +1053,7 @@ int RealClient::unregister_buffer(void* buffer) {
 
 tl::expected<void, ErrorCode> RealClient::unregister_buffer_internal(
     void* buffer) {
-    auto service = GetService();
+    auto service = get_service_();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return tl::unexpected(service.error());
@@ -1074,7 +1079,7 @@ int RealClient::put(const std::string& key, std::span<const char> value,
 tl::expected<void, ErrorCode> RealClient::put_dummy_helper(
     const std::string& key, std::span<const char> value,
     const std::optional<WriteConfig>& config, const UUID& client_id) {
-    auto context_ptr = find_shm_context(client_id);
+    auto context_ptr = find_shm_context_(client_id);
     if (!context_ptr) {
         LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
@@ -1093,7 +1098,7 @@ tl::expected<void, ErrorCode> RealClient::put_internal(
     const std::string& key, std::span<const char> value,
     const std::optional<WriteConfig>& config,
     std::shared_ptr<ClientBufferAllocator> client_buffer_allocator) {
-    auto service = GetService();
+    auto service = get_service_();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return tl::unexpected(service.error());
@@ -1118,7 +1123,7 @@ int RealClient::put_parts(const std::string& key,
 tl::expected<void, ErrorCode> RealClient::put_parts_dummy_helper(
     const std::string& key, std::vector<std::span<const char>> values,
     const std::optional<WriteConfig>& config, const UUID& client_id) {
-    auto context_ptr = find_shm_context(client_id);
+    auto context_ptr = find_shm_context_(client_id);
     if (!context_ptr) {
         LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
@@ -1138,7 +1143,7 @@ tl::expected<void, ErrorCode> RealClient::put_parts_internal(
     const std::string& key, std::vector<std::span<const char>> values,
     const std::optional<WriteConfig>& config,
     std::shared_ptr<ClientBufferAllocator> client_buffer_allocator) {
-    auto service = GetService();
+    auto service = get_service_();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return tl::unexpected(service.error());
@@ -1170,7 +1175,7 @@ tl::expected<void, ErrorCode> RealClient::put_batch_dummy_helper(
     const std::vector<std::string>& keys,
     const std::vector<std::span<const char>>& values,
     const std::optional<WriteConfig>& config, const UUID& client_id) {
-    auto context_ptr = find_shm_context(client_id);
+    auto context_ptr = find_shm_context_(client_id);
     if (!context_ptr) {
         LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
@@ -1191,7 +1196,7 @@ tl::expected<void, ErrorCode> RealClient::put_batch_internal(
     const std::vector<std::span<const char>>& values,
     const std::optional<WriteConfig>& config,
     std::shared_ptr<ClientBufferAllocator> client_buffer_allocator) {
-    auto service = GetService();
+    auto service = get_service_();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return tl::unexpected(service.error());
@@ -1223,7 +1228,7 @@ std::vector<int> RealClient::batch_put_with_metadata(
         LOG(ERROR) << "Mismatched metadata and value counts for batch put";
         return std::vector<int>(keys.size(), toInt(ErrorCode::INVALID_PARAMS));
     }
-    auto service = GetService();
+    auto service = get_service_();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return std::vector<int>(keys.size(), toInt(service.error()));
@@ -1258,7 +1263,7 @@ tl::expected<void, ErrorCode> RealClient::put_from_internal(
     const std::optional<WriteConfig>& config) {
     // NOTE: The buffer address must be previously registered with
     // register_buffer() for zero-copy RDMA operations to work correctly
-    auto service = GetService();
+    auto service = get_service_();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return tl::unexpected(service.error());
@@ -1295,7 +1300,7 @@ int RealClient::put_from_with_metadata(
     size_t metadata_size, const std::optional<WriteConfig>& config) {
     // NOTE: The buffer address must be previously registered with
     // register_buffer() for zero-copy RDMA operations to work correctly
-    auto service = GetService();
+    auto service = get_service_();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return -1;
@@ -1361,7 +1366,7 @@ RealClient::batch_put_from_dummy_helper(
     if (keys.empty()) {
         return {};
     }
-    auto context_ptr = find_shm_context(client_id);
+    auto context_ptr = find_shm_context_(client_id);
     if (!context_ptr) {
         LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
         return std::vector<tl::expected<void, ErrorCode>>(
@@ -1372,8 +1377,8 @@ RealClient::batch_put_from_dummy_helper(
     ShmContext& context = *context_ptr;
     SharedMutexLocker lock(&context.mutex_, shared_lock);
 
-    auto buffers = translate_dummy_buffers(context.mapped_shms_, dummy_buffers,
-                                           sizes, client_id);
+    auto buffers = translate_dummy_buffers_(context.mapped_shms_, dummy_buffers,
+                                            sizes, client_id);
     if (!buffers) {
         return std::vector<tl::expected<void, ErrorCode>>(
             keys.size(), tl::unexpected(buffers.error()));
@@ -1385,7 +1390,7 @@ std::vector<tl::expected<void, ErrorCode>> RealClient::batch_put_from_internal(
     const std::vector<std::string>& keys, const std::vector<void*>& buffers,
     const std::vector<size_t>& sizes,
     const std::optional<WriteConfig>& config) {
-    auto service = GetService();
+    auto service = get_service_();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return std::vector<tl::expected<void, ErrorCode>>(
@@ -1472,7 +1477,7 @@ RealClient::batch_put_from_multi_buffers_internal(
     const std::vector<std::vector<void*>>& all_buffers,
     const std::vector<std::vector<size_t>>& all_sizes,
     const std::optional<WriteConfig>& config) {
-    auto service = GetService();
+    auto service = get_service_();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return std::vector<tl::expected<void, ErrorCode>>(
@@ -1536,12 +1541,12 @@ RealClient::get_batch_dummy_helper(const std::vector<std::string>& keys,
                                    const UUID& client_id) {
     using Results = std::vector<tl::expected<std::string, ErrorCode>>;
     if (keys.empty()) return {};
-    auto service = GetService();
+    auto service = get_service_();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return Results(keys.size(), tl::unexpected(service.error()));
     }
-    auto context = find_shm_context(client_id);
+    auto context = find_shm_context_(client_id);
     if (!context) {
         LOG(ERROR) << "No SHM context for Dummy get, client_id=" << client_id;
         return Results(keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
@@ -1593,7 +1598,7 @@ std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
     const std::string& key,
     std::shared_ptr<ClientBufferAllocator> client_buffer_allocator,
     const std::optional<ReadConfig>& config) {
-    auto service = GetService();
+    auto service = get_service_();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return nullptr;
@@ -1623,7 +1628,7 @@ RealClient::batch_get_buffer_internal(const std::vector<std::string>& keys,
     std::vector<std::shared_ptr<BufferHandle>> final_results(keys.size(),
                                                              nullptr);
 
-    auto service = GetService();
+    auto service = get_service_();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return final_results;
@@ -1661,7 +1666,7 @@ tl::expected<int64_t, ErrorCode> RealClient::get_into_internal(
     const std::optional<ReadConfig>& config) {
     // NOTE: The buffer address must be previously registered with
     // register_buffer() for zero-copy RDMA operations to work correctly
-    auto service = GetService();
+    auto service = get_service_();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return tl::unexpected(service.error());
@@ -1705,7 +1710,7 @@ RealClient::batch_get_into_dummy_helper(
     if (keys.empty()) {
         return {};
     }
-    auto context_ptr = find_shm_context(client_id);
+    auto context_ptr = find_shm_context_(client_id);
     if (!context_ptr) {
         LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
         return std::vector<tl::expected<int64_t, ErrorCode>>(
@@ -1716,8 +1721,8 @@ RealClient::batch_get_into_dummy_helper(
     ShmContext& context = *context_ptr;
     SharedMutexLocker lock(&context.mutex_, shared_lock);
 
-    auto buffers = translate_dummy_buffers(context.mapped_shms_, dummy_buffers,
-                                           sizes, client_id);
+    auto buffers = translate_dummy_buffers_(context.mapped_shms_, dummy_buffers,
+                                            sizes, client_id);
     if (!buffers) {
         return std::vector<tl::expected<int64_t, ErrorCode>>(
             keys.size(), tl::unexpected(buffers.error()));
@@ -1731,7 +1736,7 @@ RealClient::batch_get_into_internal(const std::vector<std::string>& keys,
                                     const std::vector<size_t>& sizes,
                                     const std::optional<ReadConfig>& config) {
     // Validate preconditions
-    auto service = GetService();
+    auto service = get_service_();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return std::vector<tl::expected<int64_t, ErrorCode>>(
@@ -1794,7 +1799,7 @@ RealClient::batch_get_into_multi_buffers_internal(
     const std::vector<std::vector<size_t>>& all_sizes,
     bool prefer_alloc_in_same_node, const std::optional<ReadConfig>& config) {
     // Validate preconditions
-    auto service = GetService();
+    auto service = get_service_();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return std::vector<tl::expected<int64_t, ErrorCode>>(
@@ -1840,7 +1845,7 @@ int RealClient::isExist(const std::string& key) {
 
 tl::expected<bool, ErrorCode> RealClient::isExist_internal(
     const std::string& key) {
-    auto service = GetService();
+    auto service = get_service_();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return tl::unexpected(service.error());
@@ -1872,7 +1877,7 @@ std::vector<int> RealClient::batchIsExist(
 
 std::vector<tl::expected<bool, ErrorCode>> RealClient::batchIsExist_internal(
     const std::vector<std::string>& keys) {
-    auto service = GetService();
+    auto service = get_service_();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return std::vector<tl::expected<bool, ErrorCode>>(
@@ -1901,7 +1906,7 @@ int64_t RealClient::getSize(const std::string& key) {
 
 tl::expected<int64_t, ErrorCode> RealClient::getSize_internal(
     const std::string& key) {
-    auto service = GetService();
+    auto service = get_service_();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return tl::unexpected(service.error());
@@ -1924,7 +1929,7 @@ tl::expected<int64_t, ErrorCode> RealClient::getSize_internal(
 
 std::vector<ObjectDescriptor> RealClient::get_replica_desc(
     const std::string& key) {
-    auto service = GetService();
+    auto service = get_service_();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return {};
@@ -1947,7 +1952,7 @@ std::vector<ObjectDescriptor> RealClient::get_replica_desc(
 
 std::map<std::string, std::vector<ObjectDescriptor>>
 RealClient::batch_get_replica_desc(const std::vector<std::string>& keys) {
-    auto service = GetService();
+    auto service = get_service_();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return {};
@@ -1982,7 +1987,7 @@ int RealClient::remove(const std::string& key, bool force) {
 
 tl::expected<void, ErrorCode> RealClient::remove_internal(
     const std::string& key, bool force) {
-    auto service = GetService();
+    auto service = get_service_();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return tl::unexpected(service.error());
@@ -2002,7 +2007,7 @@ long RealClient::removeByRegex(const std::string& str, bool force) {
 
 tl::expected<long, ErrorCode> RealClient::removeByRegex_internal(
     const std::string& str, bool force) {
-    auto service = GetService();
+    auto service = get_service_();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return tl::unexpected(service.error());
@@ -2020,7 +2025,7 @@ long RealClient::removeAll(bool force) {
 }
 
 tl::expected<int64_t, ErrorCode> RealClient::removeAll_internal(bool force) {
-    auto service = GetService();
+    auto service = get_service_();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return tl::unexpected(service.error());
@@ -2039,7 +2044,7 @@ int RealClient::removeLocal(const std::string& key) {
 
 tl::expected<void, ErrorCode> RealClient::removeLocal_internal(
     const std::string& key) {
-    auto service = GetService();
+    auto service = get_service_();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return tl::unexpected(service.error());
@@ -2056,7 +2061,7 @@ long RealClient::removeAllLocal() {
 }
 
 tl::expected<int64_t, ErrorCode> RealClient::removeAllLocal_internal() {
-    auto service = GetService();
+    auto service = get_service_();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return tl::unexpected(service.error());

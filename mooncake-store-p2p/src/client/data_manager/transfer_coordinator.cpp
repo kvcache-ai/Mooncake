@@ -17,9 +17,9 @@
 namespace mooncake {
 namespace {
 
-constexpr int64_t kWaitTimeoutSeconds = 10;
-constexpr auto kDrainReportInterval = std::chrono::seconds(10);
-constexpr auto kPollInterval = std::chrono::microseconds(100);
+constexpr int64_t WAIT_TIMEOUT_SECONDS = 10;
+constexpr auto DRAIN_REPORT_INTERVAL = std::chrono::seconds(10);
+constexpr auto POLL_INTERVAL = std::chrono::microseconds(100);
 
 async_simple::Future<tl::expected<void, ErrorCode>> MakeReadyFuture(
     tl::expected<void, ErrorCode> value) {
@@ -88,7 +88,7 @@ void TransferCoordinator::Stop() {
     wait_cv_.wait(lock, [this] { return wait_inflight_ == 0; });
 }
 
-void TransferCoordinator::ReleaseWaitInflight() {
+void TransferCoordinator::release_wait_inflight_() {
     std::lock_guard<std::mutex> lock(wait_mu_);
     --wait_inflight_;
     if (wait_inflight_ == 0) wait_cv_.notify_all();
@@ -117,7 +117,8 @@ tl::expected<void, ErrorCode> TransferCoordinator::ValidateRemoteBuffers(
     return {};
 }
 
-tl::expected<Transport::BatchID, ErrorCode> TransferCoordinator::SubmitRequests(
+tl::expected<Transport::BatchID, ErrorCode>
+TransferCoordinator::submit_requests_(
     const std::string& endpoint,
     const std::vector<Transport::TransferRequest>& requests) {
     Transport::BatchID batch_id =
@@ -145,9 +146,9 @@ tl::expected<Transport::BatchID, ErrorCode> TransferCoordinator::SubmitRequests(
 }
 
 tl::expected<std::vector<TransferCoordinator::Batch>, ErrorCode>
-TransferCoordinator::Submit(void* local_base, size_t total_size,
-                            const std::vector<RemoteBufferDesc>& peers,
-                            Transport::TransferRequest::OpCode opcode) {
+TransferCoordinator::submit_(void* local_base, size_t total_size,
+                             const std::vector<RemoteBufferDesc>& peers,
+                             Transport::TransferRequest::OpCode opcode) {
     if (local_base == nullptr || total_size == 0) {
         LOG(ERROR) << "Transfer needs a non-empty local buffer";
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
@@ -173,7 +174,7 @@ TransferCoordinator::Submit(void* local_base, size_t total_size,
         if (segment == static_cast<uint64_t>(ERR_INVALID_ARGUMENT)) {
             LOG(ERROR) << "Failed to open segment '" << endpoint << "'";
             for (const auto& [id, tasks, ep] : submitted) {
-                CancelBatch(id, tasks);
+                cancel_batch_(id, tasks);
             }
             return tl::make_unexpected(ErrorCode::TRANSFER_FAIL);
         }
@@ -197,10 +198,10 @@ TransferCoordinator::Submit(void* local_base, size_t total_size,
         }
         if (requests.empty()) continue;
 
-        auto batch = SubmitRequests(endpoint, requests);
+        auto batch = submit_requests_(endpoint, requests);
         if (!batch) {
             for (const auto& [id, tasks, ep] : submitted) {
-                CancelBatch(id, tasks);
+                cancel_batch_(id, tasks);
             }
             return tl::make_unexpected(batch.error());
         }
@@ -214,16 +215,16 @@ TransferCoordinator::Submit(void* local_base, size_t total_size,
     return submitted;
 }
 
-TransferCoordinator::PollResult TransferCoordinator::PollOnce(
+TransferCoordinator::PollResult TransferCoordinator::poll_once_(
     Transport::BatchID batch_id, size_t num_tasks, const std::string& endpoint,
     std::chrono::steady_clock::time_point start) {
     const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
                              std::chrono::steady_clock::now() - start)
                              .count();
-    if (elapsed >= kWaitTimeoutSeconds) {
+    if (elapsed >= WAIT_TIMEOUT_SECONDS) {
         LOG(ERROR) << "Transfer batch " << batch_id << " to '" << endpoint
                    << "' timed out after " << elapsed << "s";
-        return PollResult::kFailed;
+        return PollResult::FAILED;
     }
 
     bool all_completed = true;
@@ -234,7 +235,7 @@ TransferCoordinator::PollResult TransferCoordinator::PollOnce(
             LOG(ERROR) << "getTransferStatus failed for task " << i
                        << " of batch " << batch_id << " to '" << endpoint
                        << "': " << s.message();
-            return PollResult::kFailed;
+            return PollResult::FAILED;
         }
         if (status.s == TransferStatusEnum::COMPLETED) continue;
         if (status.s == TransferStatusEnum::FAILED ||
@@ -244,15 +245,15 @@ TransferCoordinator::PollResult TransferCoordinator::PollOnce(
             LOG(ERROR) << "Transfer task " << i << " of batch " << batch_id
                        << " to '" << endpoint << "' ended in status "
                        << static_cast<int>(status.s);
-            return PollResult::kFailed;
+            return PollResult::FAILED;
         }
         all_completed = false;
     }
-    return all_completed ? PollResult::kCompleted : PollResult::kPending;
+    return all_completed ? PollResult::COMPLETED : PollResult::PENDING;
 }
 
-bool TransferCoordinator::IsDrained(Transport::BatchID batch_id,
-                                    size_t num_tasks, bool uses_tent) {
+bool TransferCoordinator::is_drained_(Transport::BatchID batch_id,
+                                      size_t num_tasks, bool uses_tent) {
     for (size_t i = 0; i < num_tasks; ++i) {
         TransferStatus status;
         Status s = transfer_engine_->getTransferStatus(batch_id, i, status);
@@ -272,18 +273,18 @@ bool TransferCoordinator::IsDrained(Transport::BatchID batch_id,
     return true;
 }
 
-void TransferCoordinator::CancelBatch(Transport::BatchID batch_id,
-                                      size_t num_tasks) {
+void TransferCoordinator::cancel_batch_(Transport::BatchID batch_id,
+                                        size_t num_tasks) {
     const bool uses_tent = transfer_engine_->isUsingTent();
-    auto next_report = std::chrono::steady_clock::now() + kDrainReportInterval;
-    while (!IsDrained(batch_id, num_tasks, uses_tent)) {
+    auto next_report = std::chrono::steady_clock::now() + DRAIN_REPORT_INTERVAL;
+    while (!is_drained_(batch_id, num_tasks, uses_tent)) {
         const auto now = std::chrono::steady_clock::now();
         if (now >= next_report) {
             LOG(ERROR) << "Still draining batch " << batch_id
                        << "; retaining buffers until tasks finish";
-            next_report = now + kDrainReportInterval;
+            next_report = now + DRAIN_REPORT_INTERVAL;
         }
-        std::this_thread::sleep_for(kPollInterval);
+        std::this_thread::sleep_for(POLL_INTERVAL);
     }
     auto freed = transfer_engine_->freeBatchID(batch_id);
     if (!freed.ok()) {
@@ -292,18 +293,18 @@ void TransferCoordinator::CancelBatch(Transport::BatchID batch_id,
     }
 }
 
-async_simple::coro::Lazy<void> TransferCoordinator::CancelBatchCoro(
+async_simple::coro::Lazy<void> TransferCoordinator::cancel_batch_coro_(
     Transport::BatchID batch_id, size_t num_tasks) {
     const bool uses_tent = transfer_engine_->isUsingTent();
-    auto next_report = std::chrono::steady_clock::now() + kDrainReportInterval;
-    while (!IsDrained(batch_id, num_tasks, uses_tent)) {
+    auto next_report = std::chrono::steady_clock::now() + DRAIN_REPORT_INTERVAL;
+    while (!is_drained_(batch_id, num_tasks, uses_tent)) {
         const auto now = std::chrono::steady_clock::now();
         if (now >= next_report) {
             LOG(ERROR) << "Still draining batch " << batch_id
                        << "; retaining buffers until tasks finish";
-            next_report = now + kDrainReportInterval;
+            next_report = now + DRAIN_REPORT_INTERVAL;
         }
-        (void)co_await coro_io::sleep_for(kPollInterval);
+        (void)co_await coro_io::sleep_for(POLL_INTERVAL);
     }
     auto freed = transfer_engine_->freeBatchID(batch_id);
     if (!freed.ok()) {
@@ -313,44 +314,45 @@ async_simple::coro::Lazy<void> TransferCoordinator::CancelBatchCoro(
     co_return;
 }
 
-async_simple::coro::Lazy<void> TransferCoordinator::CancelRemainingCoro(
+async_simple::coro::Lazy<void> TransferCoordinator::cancel_remaining_coro_(
     const std::vector<Batch>& batches, size_t from_index) {
     for (size_t i = from_index; i < batches.size(); ++i) {
-        co_await CancelBatchCoro(std::get<0>(batches[i]),
-                                 std::get<1>(batches[i]));
+        co_await cancel_batch_coro_(std::get<0>(batches[i]),
+                                    std::get<1>(batches[i]));
     }
     co_return;
 }
 
-tl::expected<void, ErrorCode> TransferCoordinator::WaitBatch(
+tl::expected<void, ErrorCode> TransferCoordinator::wait_batch_(
     Transport::BatchID batch_id, size_t num_tasks,
     const std::string& endpoint) {
     const auto start = std::chrono::steady_clock::now();
     for (;;) {
-        const PollResult poll = PollOnce(batch_id, num_tasks, endpoint, start);
-        if (poll == PollResult::kFailed) {
-            CancelBatch(batch_id, num_tasks);
+        const PollResult poll =
+            poll_once_(batch_id, num_tasks, endpoint, start);
+        if (poll == PollResult::FAILED) {
+            cancel_batch_(batch_id, num_tasks);
             return tl::make_unexpected(ErrorCode::TRANSFER_FAIL);
         }
-        if (poll == PollResult::kCompleted) {
+        if (poll == PollResult::COMPLETED) {
             transfer_engine_->freeBatchID(batch_id);
             return {};
         }
-        std::this_thread::sleep_for(kPollInterval);
+        std::this_thread::sleep_for(POLL_INTERVAL);
     }
 }
 
-tl::expected<void, ErrorCode> TransferCoordinator::WaitAll(
+tl::expected<void, ErrorCode> TransferCoordinator::wait_all_(
     const std::vector<Batch>& batches) {
     for (size_t i = 0; i < batches.size(); ++i) {
         auto waited =
-            WaitBatch(std::get<0>(batches[i]), std::get<1>(batches[i]),
-                      std::get<2>(batches[i]));
+            wait_batch_(std::get<0>(batches[i]), std::get<1>(batches[i]),
+                        std::get<2>(batches[i]));
         if (!waited) {
             // Partial success is not success: everything still outstanding is
             // cancelled before the caller is told the transfer failed.
             for (size_t j = i + 1; j < batches.size(); ++j) {
-                CancelBatch(std::get<0>(batches[j]), std::get<1>(batches[j]));
+                cancel_batch_(std::get<0>(batches[j]), std::get<1>(batches[j]));
             }
             return waited;
         }
@@ -359,37 +361,38 @@ tl::expected<void, ErrorCode> TransferCoordinator::WaitAll(
 }
 
 async_simple::coro::Lazy<tl::expected<void, ErrorCode>>
-TransferCoordinator::WaitBatchCoro(Transport::BatchID batch_id,
-                                   size_t num_tasks, std::string endpoint) {
+TransferCoordinator::wait_batch_coro_(Transport::BatchID batch_id,
+                                      size_t num_tasks, std::string endpoint) {
     const auto start = std::chrono::steady_clock::now();
     for (;;) {
         if (stopped_.load(std::memory_order_acquire)) {
             LOG(WARNING) << "Transfer wait for batch " << batch_id
                          << " cancelled by shutdown";
-            co_await CancelBatchCoro(batch_id, num_tasks);
+            co_await cancel_batch_coro_(batch_id, num_tasks);
             co_return tl::make_unexpected(ErrorCode::SHUTTING_DOWN);
         }
-        const PollResult poll = PollOnce(batch_id, num_tasks, endpoint, start);
-        if (poll == PollResult::kFailed) {
-            co_await CancelBatchCoro(batch_id, num_tasks);
+        const PollResult poll =
+            poll_once_(batch_id, num_tasks, endpoint, start);
+        if (poll == PollResult::FAILED) {
+            co_await cancel_batch_coro_(batch_id, num_tasks);
             co_return tl::make_unexpected(ErrorCode::TRANSFER_FAIL);
         }
-        if (poll == PollResult::kCompleted) {
+        if (poll == PollResult::COMPLETED) {
             transfer_engine_->freeBatchID(batch_id);
             co_return tl::expected<void, ErrorCode>{};
         }
-        (void)co_await coro_io::sleep_for(kPollInterval);
+        (void)co_await coro_io::sleep_for(POLL_INTERVAL);
     }
 }
 
 async_simple::coro::Lazy<tl::expected<void, ErrorCode>>
-TransferCoordinator::WaitAllCoro(std::vector<Batch> batches) {
+TransferCoordinator::wait_all_coro_(std::vector<Batch> batches) {
     for (size_t i = 0; i < batches.size(); ++i) {
-        auto waited = co_await WaitBatchCoro(std::get<0>(batches[i]),
-                                             std::get<1>(batches[i]),
-                                             std::get<2>(batches[i]));
+        auto waited = co_await wait_batch_coro_(std::get<0>(batches[i]),
+                                                std::get<1>(batches[i]),
+                                                std::get<2>(batches[i]));
         if (!waited) {
-            co_await CancelRemainingCoro(batches, i + 1);
+            co_await cancel_remaining_coro_(batches, i + 1);
             co_return waited;
         }
     }
@@ -427,17 +430,17 @@ tl::expected<void, ErrorCode> TransferCoordinator::Transfer(
         }
         ++wait_inflight_;
     }
-    // RAII rather than a release on each return: Submit and WaitAll between
+    // RAII rather than a release on each return: Submit and wait_all_ between
     // them have several early exits, and one missed release wedges Stop()
     // forever on its condition variable.
     struct InflightGuard {
         TransferCoordinator* owner;
-        ~InflightGuard() { owner->ReleaseWaitInflight(); }
+        ~InflightGuard() { owner->release_wait_inflight_(); }
     } guard{this};
 
-    auto batches = Submit(local_base, total_size, peers, opcode);
+    auto batches = submit_(local_base, total_size, peers, opcode);
     if (!batches) return tl::make_unexpected(batches.error());
-    return WaitAll(batches.value());
+    return wait_all_(batches.value());
 }
 
 async_simple::Future<tl::expected<void, ErrorCode>>
@@ -476,13 +479,13 @@ TransferCoordinator::TransferAsync(void* local_base, size_t total_size,
         executor = wait_pool_->get_executor();
     }
 
-    auto batches = Submit(local_base, total_size, peers, opcode);
+    auto batches = submit_(local_base, total_size, peers, opcode);
     if (!batches) {
-        ReleaseWaitInflight();
+        release_wait_inflight_();
         return MakeReadyFuture(tl::make_unexpected(batches.error()));
     }
-    return LaunchOnExecutor(WaitAllCoro(std::move(batches.value())), executor,
-                            [this] { ReleaseWaitInflight(); });
+    return LaunchOnExecutor(wait_all_coro_(std::move(batches.value())),
+                            executor, [this] { release_wait_inflight_(); });
 }
 
 }  // namespace mooncake

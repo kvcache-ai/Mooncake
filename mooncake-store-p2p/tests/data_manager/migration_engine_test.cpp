@@ -5,7 +5,7 @@
 // each of the three staleness checks must abort the command before a single
 // byte is written, leaving the source exactly as it was and nothing at all on
 // the destination. The two successful shapes differ in one point only --
-// kReplicate keeps the source, kMigrate drops it once the destination is
+// REPLICATE keeps the source, MIGRATE drops it once the destination is
 // matchable -- and that difference is visible in the metadata callbacks too.
 
 #include <glog/logging.h>
@@ -58,8 +58,8 @@ class ManualClock final : public Clock {
                     std::chrono::hours(1)};
 };
 
-constexpr size_t kBlockSize = 8192;
-constexpr size_t kTierCapacity = 8ULL * 1024 * 1024;
+constexpr size_t TEST_BLOCK_SIZE = 8192;
+constexpr size_t TIER_CAPACITY = 8ULL * 1024 * 1024;
 
 std::vector<uint8_t> Pattern(size_t size, uint8_t seed) {
     std::vector<uint8_t> out(size);
@@ -88,7 +88,7 @@ struct ReplicaCall {
 struct AllocateCall {
     UUID tiler_id{0, 0};
     size_t size_bytes = 0;
-    AllocationSource source = AllocationSource::kPut;
+    AllocationSource source = AllocationSource::PUT;
 };
 
 }  // namespace
@@ -112,8 +112,8 @@ class MigrationEngineTest : public ::testing::Test {
 
         registry_ = BlockRegistry(BlockRegistryConfig{/*shard_count=*/8});
 
-        auto fast = MakeDramTiler(/*priority=*/100, kTierCapacity);
-        auto slow = MakeSsdTiler(/*priority=*/10, kTierCapacity);
+        auto fast = make_dram_tiler_(/*priority=*/100, TIER_CAPACITY);
+        auto slow = make_ssd_tiler_(/*priority=*/10, TIER_CAPACITY);
         ASSERT_NE(fast, nullptr);
         ASSERT_NE(slow, nullptr);
         const UUID fast_id = fast->Id();
@@ -175,8 +175,8 @@ class MigrationEngineTest : public ::testing::Test {
         std::filesystem::remove_all(storage_dir_);
     }
 
-    std::unique_ptr<TilerManager> MakeDramTiler(int32_t priority,
-                                                size_t capacity) {
+    std::unique_ptr<TilerManager> make_dram_tiler_(int32_t priority,
+                                                   size_t capacity) {
         DramArenaConfig arena;
         arena.capacity_bytes = capacity;
         DramBlockPoolConfig pool_config;
@@ -208,8 +208,8 @@ class MigrationEngineTest : public ::testing::Test {
                                               registry_, EventPublisher());
     }
 
-    std::unique_ptr<TilerManager> MakeSsdTiler(int32_t priority,
-                                               size_t capacity) {
+    std::unique_ptr<TilerManager> make_ssd_tiler_(int32_t priority,
+                                                  size_t capacity) {
         SSDDeviceConfig device;
         device.file_path = (storage_dir_ / "slow.data").string();
         device.capacity_bytes = capacity;
@@ -241,8 +241,8 @@ class MigrationEngineTest : public ::testing::Test {
     }
 
     /** Allocate, fill and register `key` on `tiler`. */
-    ImmutableBlock Commit(TilerManager& tiler, const std::string& key,
-                          const std::vector<uint8_t>& payload) {
+    ImmutableBlock commit_(TilerManager& tiler, const std::string& key,
+                           const std::vector<uint8_t>& payload) {
         auto allocated = tiler.Allocate(payload.size());
         EXPECT_TRUE(allocated.has_value());
         if (!allocated) return ImmutableBlock();
@@ -259,10 +259,10 @@ class MigrationEngineTest : public ::testing::Test {
     std::shared_ptr<ManualClock> clock_ = std::make_shared<ManualClock>();
     std::function<void()> on_allocate_;
 
-    MovementRequest MakeRequest(MovementKind kind, const std::string& key,
-                                const BlockRegistrationHandle& registration,
-                                BlockId source_block_id, TilerManager* source,
-                                TilerManager* destination) {
+    MovementRequest make_request_(MovementKind kind, const std::string& key,
+                                  const BlockRegistrationHandle& registration,
+                                  BlockId source_block_id, TilerManager* source,
+                                  TilerManager* destination) {
         MovementRequest request;
         request.kind = kind;
         request.key = key;
@@ -274,14 +274,14 @@ class MigrationEngineTest : public ::testing::Test {
         return request;
     }
 
-    std::vector<uint8_t> ReadAll(const ImmutableBlock& block) {
+    std::vector<uint8_t> read_all_(const ImmutableBlock& block) {
         std::vector<uint8_t> out(block.Size(), 0);
         EXPECT_TRUE(block.Read(0, AsWritableBytes(out)).has_value());
         return out;
     }
 
     /** What every rejected command must leave behind: nothing. */
-    void ExpectDestinationUntouched() const {
+    void expect_destination_untouched_() const {
         EXPECT_EQ(slow_->IndexStats().entry_count, 0U);
         EXPECT_EQ(slow_->Usage(), 0U);
         EXPECT_TRUE(added_.empty());
@@ -305,17 +305,17 @@ class MigrationEngineTest : public ::testing::Test {
 
 TEST_F(MigrationEngineTest, ReplicateCopiesTheBytesAndKeepsBothReplicas) {
     const std::string key = "migration_replicate";
-    const std::vector<uint8_t> payload = Pattern(kBlockSize, 0x11);
+    const std::vector<uint8_t> payload = Pattern(TEST_BLOCK_SIZE, 0x11);
 
-    ImmutableBlock source_block = Commit(*fast_, key, payload);
+    ImmutableBlock source_block = commit_(*fast_, key, payload);
     ASSERT_TRUE(static_cast<bool>(source_block));
     auto registration = registry_.Match(key);
     ASSERT_TRUE(registration.has_value());
     const BlockId source_id = source_block.Id();
     source_block = ImmutableBlock();
 
-    auto result = engine_->Execute(MakeRequest(
-        MovementKind::kReplicate, key, *registration, source_id, fast_, slow_));
+    auto result = engine_->Execute(make_request_(
+        MovementKind::REPLICATE, key, *registration, source_id, fast_, slow_));
     ASSERT_TRUE(result.has_value()) << toString(result.error());
 
     auto on_fast = fast_->Match(*registration);
@@ -331,16 +331,16 @@ TEST_F(MigrationEngineTest, ReplicateCopiesTheBytesAndKeepsBothReplicas) {
     EXPECT_NE(on_slow->Id(), on_fast->Id());
     EXPECT_EQ(on_slow->Id().tiler_id, slow_->Id());
 
-    EXPECT_EQ(ReadAll(*on_fast), payload);
-    EXPECT_EQ(ReadAll(*on_slow), payload);
+    EXPECT_EQ(read_all_(*on_fast), payload);
+    EXPECT_EQ(read_all_(*on_slow), payload);
 
-    // kMigration is the only allocation source permitted to target a tier
+    // MIGRATION is the only allocation source permitted to target a tier
     // that exposes no address, so the engine must not borrow a request-path
     // source to get its destination block.
     ASSERT_EQ(allocations_.size(), 1U);
     EXPECT_EQ(allocations_[0].tiler_id, slow_->Id());
     EXPECT_EQ(allocations_[0].size_bytes, payload.size());
-    EXPECT_EQ(allocations_[0].source, AllocationSource::kMigration);
+    EXPECT_EQ(allocations_[0].source, AllocationSource::MIGRATION);
 
     const MigrationStats stats = engine_->Stats();
     EXPECT_EQ(stats.executed, 1U);
@@ -350,23 +350,23 @@ TEST_F(MigrationEngineTest, ReplicateCopiesTheBytesAndKeepsBothReplicas) {
 TEST_F(MigrationEngineTest,
        AlreadyBackedMigrationDropsSourceWithoutAllocation) {
     const std::string key = "backed";
-    auto payload = Pattern(kBlockSize, 0x41);
-    auto source = Commit(*fast_, key, payload);
+    auto payload = Pattern(TEST_BLOCK_SIZE, 0x41);
+    auto source = commit_(*fast_, key, payload);
     auto registration = registry_.Match(key);
     ASSERT_TRUE(registration);
-    auto replicate = MakeRequest(MovementKind::kReplicate, key, *registration,
-                                 source.Id(), fast_, slow_);
+    auto replicate = make_request_(MovementKind::REPLICATE, key, *registration,
+                                   source.Id(), fast_, slow_);
     ASSERT_TRUE(engine_->Execute(replicate));
     const auto allocations = allocations_.size();
     const auto slow_usage = slow_->Usage();
-    auto migrate = MakeRequest(MovementKind::kMigrate, key, *registration,
-                               source.Id(), fast_, slow_);
+    auto migrate = make_request_(MovementKind::MIGRATE, key, *registration,
+                                 source.Id(), fast_, slow_);
     allocate_failure_ = ErrorCode::NO_AVAILABLE_HANDLE;
     ASSERT_TRUE(engine_->Execute(migrate));
     EXPECT_FALSE(fast_->Match(*registration));
     auto destination = slow_->Match(*registration);
     ASSERT_TRUE(destination);
-    EXPECT_EQ(ReadAll(*destination), payload);
+    EXPECT_EQ(read_all_(*destination), payload);
     EXPECT_EQ(allocations_.size(), allocations);
     EXPECT_EQ(slow_->Usage(), slow_usage);
     EXPECT_EQ(added_.size(), 1u);
@@ -374,12 +374,12 @@ TEST_F(MigrationEngineTest,
 }
 
 TEST_F(MigrationEngineTest, SelfMigrationNeverRemovesTheOnlyReplica) {
-    auto source = Commit(*fast_, "self", Pattern(kBlockSize, 0x42));
+    auto source = commit_(*fast_, "self", Pattern(TEST_BLOCK_SIZE, 0x42));
     auto registration = registry_.Match("self");
     ASSERT_TRUE(registration);
-    auto result =
-        engine_->Execute(MakeRequest(MovementKind::kMigrate, "self",
-                                     *registration, source.Id(), fast_, fast_));
+    auto result = engine_->Execute(make_request_(MovementKind::MIGRATE, "self",
+                                                 *registration, source.Id(),
+                                                 fast_, fast_));
     ASSERT_FALSE(result);
     EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
     EXPECT_TRUE(fast_->Match(*registration));
@@ -387,9 +387,9 @@ TEST_F(MigrationEngineTest, SelfMigrationNeverRemovesTheOnlyReplica) {
 
 TEST_F(MigrationEngineTest, MigrateRemovesTheSourceOnceTheDestinationIsUp) {
     const std::string key = "migration_migrate";
-    const std::vector<uint8_t> payload = Pattern(kBlockSize, 0x22);
+    const std::vector<uint8_t> payload = Pattern(TEST_BLOCK_SIZE, 0x22);
 
-    ImmutableBlock source_block = Commit(*fast_, key, payload);
+    ImmutableBlock source_block = commit_(*fast_, key, payload);
     ASSERT_TRUE(static_cast<bool>(source_block));
     auto registration = registry_.Match(key);
     ASSERT_TRUE(registration.has_value());
@@ -407,15 +407,15 @@ TEST_F(MigrationEngineTest, MigrateRemovesTheSourceOnceTheDestinationIsUp) {
         source_gone_when_published = !fast_->Match(*registration).has_value();
     };
 
-    auto result = engine_->Execute(MakeRequest(
-        MovementKind::kMigrate, key, *registration, source_id, fast_, slow_));
+    auto result = engine_->Execute(make_request_(
+        MovementKind::MIGRATE, key, *registration, source_id, fast_, slow_));
     ASSERT_TRUE(result.has_value()) << toString(result.error());
     EXPECT_TRUE(destination_live_when_published);
     EXPECT_TRUE(source_gone_when_published);
 
     auto on_slow = slow_->Match(*registration);
     ASSERT_TRUE(on_slow.has_value()) << toString(on_slow.error());
-    EXPECT_EQ(ReadAll(*on_slow), payload);
+    EXPECT_EQ(read_all_(*on_slow), payload);
 
     auto on_fast = fast_->Match(*registration);
     ASSERT_FALSE(on_fast.has_value());
@@ -428,17 +428,17 @@ TEST_F(MigrationEngineTest, MigrateRemovesTheSourceOnceTheDestinationIsUp) {
 
 TEST_F(MigrationEngineTest, ReplicateAnnouncesTheNewReplicaAndRemovesNone) {
     const std::string key = "migration_replicate_callbacks";
-    const std::vector<uint8_t> payload = Pattern(kBlockSize, 0x33);
+    const std::vector<uint8_t> payload = Pattern(TEST_BLOCK_SIZE, 0x33);
 
-    ImmutableBlock source_block = Commit(*fast_, key, payload);
+    ImmutableBlock source_block = commit_(*fast_, key, payload);
     ASSERT_TRUE(static_cast<bool>(source_block));
     auto registration = registry_.Match(key);
     ASSERT_TRUE(registration.has_value());
     const BlockId source_id = source_block.Id();
     source_block = ImmutableBlock();
 
-    auto result = engine_->Execute(MakeRequest(
-        MovementKind::kReplicate, key, *registration, source_id, fast_, slow_));
+    auto result = engine_->Execute(make_request_(
+        MovementKind::REPLICATE, key, *registration, source_id, fast_, slow_));
     ASSERT_TRUE(result.has_value()) << toString(result.error());
 
     ASSERT_EQ(added_.size(), 1U);
@@ -451,17 +451,17 @@ TEST_F(MigrationEngineTest, ReplicateAnnouncesTheNewReplicaAndRemovesNone) {
 
 TEST_F(MigrationEngineTest, MigrateAnnouncesTheDestinationAndTheLostSource) {
     const std::string key = "migration_migrate_callbacks";
-    const std::vector<uint8_t> payload = Pattern(kBlockSize, 0x44);
+    const std::vector<uint8_t> payload = Pattern(TEST_BLOCK_SIZE, 0x44);
 
-    ImmutableBlock source_block = Commit(*fast_, key, payload);
+    ImmutableBlock source_block = commit_(*fast_, key, payload);
     ASSERT_TRUE(static_cast<bool>(source_block));
     auto registration = registry_.Match(key);
     ASSERT_TRUE(registration.has_value());
     const BlockId source_id = source_block.Id();
     source_block = ImmutableBlock();
 
-    auto result = engine_->Execute(MakeRequest(
-        MovementKind::kMigrate, key, *registration, source_id, fast_, slow_));
+    auto result = engine_->Execute(make_request_(
+        MovementKind::MIGRATE, key, *registration, source_id, fast_, slow_));
     ASSERT_TRUE(result.has_value()) << toString(result.error());
 
     ASSERT_EQ(added_.size(), 1U);
@@ -481,21 +481,23 @@ TEST_F(MigrationEngineTest, MigrateAnnouncesTheDestinationAndTheLostSource) {
 TEST_F(MigrationEngineTest, ARegistrationThatCannotBeUpgradedIsRejected) {
     const std::string key = "migration_upgrade_fails";
     const std::string neighbour_key = "migration_neighbour";
-    const std::vector<uint8_t> neighbour_payload = Pattern(kBlockSize, 0x56);
+    const std::vector<uint8_t> neighbour_payload =
+        Pattern(TEST_BLOCK_SIZE, 0x56);
 
     MovementRequest request;
     {
         ImmutableBlock source_block =
-            Commit(*fast_, key, Pattern(kBlockSize, 0x55));
+            commit_(*fast_, key, Pattern(TEST_BLOCK_SIZE, 0x55));
         ASSERT_TRUE(static_cast<bool>(source_block));
         auto registration = registry_.Match(key);
         ASSERT_TRUE(registration.has_value());
-        request = MakeRequest(MovementKind::kMigrate, key, *registration,
-                              source_block.Id(), fast_, slow_);
+        request = make_request_(MovementKind::MIGRATE, key, *registration,
+                                source_block.Id(), fast_, slow_);
         source_block = ImmutableBlock();
         ASSERT_TRUE(fast_->Delete(*registration).has_value());
     }
-    ImmutableBlock neighbour = Commit(*fast_, neighbour_key, neighbour_payload);
+    ImmutableBlock neighbour =
+        commit_(*fast_, neighbour_key, neighbour_payload);
     ASSERT_TRUE(static_cast<bool>(neighbour));
     ASSERT_FALSE(request.registration.Lock().has_value());
 
@@ -508,14 +510,14 @@ TEST_F(MigrationEngineTest, ARegistrationThatCannotBeUpgradedIsRejected) {
     EXPECT_EQ(stats.stale, 1U);
     EXPECT_EQ(stats.succeeded, 0U);
     EXPECT_TRUE(allocations_.empty());
-    ExpectDestinationUntouched();
+    expect_destination_untouched_();
 
     // The rest of the source tier is exactly as it was.
     auto neighbour_registration = registry_.Match(neighbour_key);
     ASSERT_TRUE(neighbour_registration.has_value());
     auto still_there = fast_->Match(*neighbour_registration);
     ASSERT_TRUE(still_there.has_value());
-    EXPECT_EQ(ReadAll(*still_there), neighbour_payload);
+    EXPECT_EQ(read_all_(*still_there), neighbour_payload);
 }
 
 // Check 2. Delete-then-recreate mints a fresh identity for the same key. The
@@ -523,17 +525,17 @@ TEST_F(MigrationEngineTest, ARegistrationThatCannotBeUpgradedIsRejected) {
 // the canonical comparison can tell that it now names a detached object.
 TEST_F(MigrationEngineTest, ARetiredAndRecreatedRegistrationIsRejected) {
     const std::string key = "migration_recreated";
-    const std::vector<uint8_t> replacement = Pattern(kBlockSize, 0x67);
+    const std::vector<uint8_t> replacement = Pattern(TEST_BLOCK_SIZE, 0x67);
 
     ImmutableBlock source_block =
-        Commit(*fast_, key, Pattern(kBlockSize, 0x66));
+        commit_(*fast_, key, Pattern(TEST_BLOCK_SIZE, 0x66));
     ASSERT_TRUE(static_cast<bool>(source_block));
     auto old_registration = registry_.Match(key);
     ASSERT_TRUE(old_registration.has_value());
     const BlockId old_id = source_block.Id();
     source_block = ImmutableBlock();
-    auto request = MakeRequest(MovementKind::kReplicate, key, *old_registration,
-                               old_id, fast_, slow_);
+    auto request = make_request_(MovementKind::REPLICATE, key,
+                                 *old_registration, old_id, fast_, slow_);
 
     // A full delete of the last replica: retire under the mutation guard
     // first, then drop the block.
@@ -543,7 +545,7 @@ TEST_F(MigrationEngineTest, ARetiredAndRecreatedRegistrationIsRejected) {
     }
     ASSERT_TRUE(fast_->Delete(*old_registration, old_id).has_value());
 
-    ImmutableBlock recreated = Commit(*fast_, key, replacement);
+    ImmutableBlock recreated = commit_(*fast_, key, replacement);
     ASSERT_TRUE(static_cast<bool>(recreated));
     auto new_registration = registry_.Match(key);
     ASSERT_TRUE(new_registration.has_value());
@@ -560,30 +562,30 @@ TEST_F(MigrationEngineTest, ARetiredAndRecreatedRegistrationIsRejected) {
     EXPECT_EQ(result.error(), ErrorCode::OBJECT_NOT_FOUND);
     EXPECT_EQ(engine_->Stats().stale, 1U);
     EXPECT_TRUE(allocations_.empty());
-    ExpectDestinationUntouched();
+    expect_destination_untouched_();
 
     // Copying here would have published the deleted object's bytes under the
     // recreated key; the recreated one is untouched instead.
     auto current = fast_->Match(*new_registration);
     ASSERT_TRUE(current.has_value());
-    EXPECT_EQ(ReadAll(*current), replacement);
+    EXPECT_EQ(read_all_(*current), replacement);
 }
 
 // Check 3. The identity can be alive and canonical while the block under it
 // has been replaced, and only the BlockId comparison catches that.
 TEST_F(MigrationEngineTest, ASourceBlockIdThatNoLongerMatchesIsRejected) {
     const std::string key = "migration_rewritten";
-    const std::vector<uint8_t> rewritten = Pattern(kBlockSize, 0x78);
+    const std::vector<uint8_t> rewritten = Pattern(TEST_BLOCK_SIZE, 0x78);
 
     ImmutableBlock source_block =
-        Commit(*fast_, key, Pattern(kBlockSize, 0x77));
+        commit_(*fast_, key, Pattern(TEST_BLOCK_SIZE, 0x77));
     ASSERT_TRUE(static_cast<bool>(source_block));
     auto registration = registry_.Match(key);
     ASSERT_TRUE(registration.has_value());
     const BlockId stale_id = source_block.Id();
     source_block = ImmutableBlock();
-    auto request = MakeRequest(MovementKind::kMigrate, key, *registration,
-                               stale_id, fast_, slow_);
+    auto request = make_request_(MovementKind::MIGRATE, key, *registration,
+                                 stale_id, fast_, slow_);
 
     // Rewritten in place: same key, same registration, a different block.
     ASSERT_TRUE(fast_->Delete(*registration, stale_id).has_value());
@@ -606,12 +608,12 @@ TEST_F(MigrationEngineTest, ASourceBlockIdThatNoLongerMatchesIsRejected) {
     EXPECT_EQ(result.error(), ErrorCode::OBJECT_NOT_FOUND);
     EXPECT_EQ(engine_->Stats().stale, 1U);
     EXPECT_TRUE(allocations_.empty());
-    ExpectDestinationUntouched();
+    expect_destination_untouched_();
 
     auto current = fast_->Match(*registration);
     ASSERT_TRUE(current.has_value());
     EXPECT_EQ(current->Id(), fresh->Id());
-    EXPECT_EQ(ReadAll(*current), rewritten);
+    EXPECT_EQ(read_all_(*current), rewritten);
 }
 
 // The tiler set is fixed at initialization, so an unknown tier means the
@@ -619,13 +621,13 @@ TEST_F(MigrationEngineTest, ASourceBlockIdThatNoLongerMatchesIsRejected) {
 TEST_F(MigrationEngineTest, AnUnknownSourceTierIsRejected) {
     const std::string key = "migration_unknown_source";
     ImmutableBlock source_block =
-        Commit(*fast_, key, Pattern(kBlockSize, 0x88));
+        commit_(*fast_, key, Pattern(TEST_BLOCK_SIZE, 0x88));
     ASSERT_TRUE(static_cast<bool>(source_block));
     auto registration = registry_.Match(key);
     ASSERT_TRUE(registration.has_value());
 
-    auto request = MakeRequest(MovementKind::kMigrate, key, *registration,
-                               source_block.Id(), fast_, slow_);
+    auto request = make_request_(MovementKind::MIGRATE, key, *registration,
+                                 source_block.Id(), fast_, slow_);
     request.source_tiler = UUID{0xdead, 0xbeef};
 
     auto result = engine_->Execute(request);
@@ -633,19 +635,19 @@ TEST_F(MigrationEngineTest, AnUnknownSourceTierIsRejected) {
     EXPECT_EQ(result.error(), ErrorCode::OBJECT_NOT_FOUND);
     EXPECT_EQ(engine_->Stats().stale, 1U);
     EXPECT_TRUE(fast_->Match(*registration).has_value());
-    ExpectDestinationUntouched();
+    expect_destination_untouched_();
 }
 
 TEST_F(MigrationEngineTest, AnUnknownDestinationTierIsRejected) {
     const std::string key = "migration_unknown_dest";
     ImmutableBlock source_block =
-        Commit(*fast_, key, Pattern(kBlockSize, 0x99));
+        commit_(*fast_, key, Pattern(TEST_BLOCK_SIZE, 0x99));
     ASSERT_TRUE(static_cast<bool>(source_block));
     auto registration = registry_.Match(key);
     ASSERT_TRUE(registration.has_value());
 
-    auto request = MakeRequest(MovementKind::kMigrate, key, *registration,
-                               source_block.Id(), fast_, slow_);
+    auto request = make_request_(MovementKind::MIGRATE, key, *registration,
+                                 source_block.Id(), fast_, slow_);
     request.destination_tiler = UUID{0xdead, 0xbeef};
 
     auto result = engine_->Execute(request);
@@ -654,7 +656,7 @@ TEST_F(MigrationEngineTest, AnUnknownDestinationTierIsRejected) {
     EXPECT_EQ(engine_->Stats().stale, 1U);
     EXPECT_TRUE(allocations_.empty());
     EXPECT_TRUE(fast_->Match(*registration).has_value());
-    ExpectDestinationUntouched();
+    expect_destination_untouched_();
 }
 
 // A destination-less command is a planner bug, not a lost race: counting it as
@@ -662,13 +664,13 @@ TEST_F(MigrationEngineTest, AnUnknownDestinationTierIsRejected) {
 TEST_F(MigrationEngineTest, ACommandWithoutADestinationIsRejected) {
     const std::string key = "migration_no_dest";
     ImmutableBlock source_block =
-        Commit(*fast_, key, Pattern(kBlockSize, 0xaa));
+        commit_(*fast_, key, Pattern(TEST_BLOCK_SIZE, 0xaa));
     ASSERT_TRUE(static_cast<bool>(source_block));
     auto registration = registry_.Match(key);
     ASSERT_TRUE(registration.has_value());
 
-    auto request = MakeRequest(MovementKind::kReplicate, key, *registration,
-                               source_block.Id(), fast_, slow_);
+    auto request = make_request_(MovementKind::REPLICATE, key, *registration,
+                                 source_block.Id(), fast_, slow_);
     request.destination_tiler = UUID{0, 0};
 
     auto result = engine_->Execute(request);
@@ -679,16 +681,16 @@ TEST_F(MigrationEngineTest, ACommandWithoutADestinationIsRejected) {
     EXPECT_EQ(stats.executed, 1U);
     EXPECT_EQ(stats.stale, 0U);
     EXPECT_TRUE(fast_->Match(*registration).has_value());
-    ExpectDestinationUntouched();
+    expect_destination_untouched_();
 }
 
 // A full destination tier is routine; it must cost the caller nothing beyond
 // the skipped offload.
 TEST_F(MigrationEngineTest, ADestinationAllocationFailureLeavesTheSourceAlone) {
     const std::string key = "migration_alloc_failure";
-    const std::vector<uint8_t> payload = Pattern(kBlockSize, 0xbb);
+    const std::vector<uint8_t> payload = Pattern(TEST_BLOCK_SIZE, 0xbb);
 
-    ImmutableBlock source_block = Commit(*fast_, key, payload);
+    ImmutableBlock source_block = commit_(*fast_, key, payload);
     ASSERT_TRUE(static_cast<bool>(source_block));
     auto registration = registry_.Match(key);
     ASSERT_TRUE(registration.has_value());
@@ -696,8 +698,8 @@ TEST_F(MigrationEngineTest, ADestinationAllocationFailureLeavesTheSourceAlone) {
     source_block = ImmutableBlock();
 
     allocate_failure_ = ErrorCode::NO_AVAILABLE_HANDLE;
-    auto result = engine_->Execute(MakeRequest(
-        MovementKind::kMigrate, key, *registration, source_id, fast_, slow_));
+    auto result = engine_->Execute(make_request_(
+        MovementKind::MIGRATE, key, *registration, source_id, fast_, slow_));
     ASSERT_FALSE(result.has_value());
     // The allocator's own error is reported, not a generic failure: the
     // caller distinguishes "no room" from "the object is gone".
@@ -713,41 +715,41 @@ TEST_F(MigrationEngineTest, ADestinationAllocationFailureLeavesTheSourceAlone) {
     auto on_fast = fast_->Match(*registration);
     ASSERT_TRUE(on_fast.has_value());
     EXPECT_EQ(on_fast->Id(), source_id);
-    EXPECT_EQ(ReadAll(*on_fast), payload);
-    ExpectDestinationUntouched();
+    EXPECT_EQ(read_all_(*on_fast), payload);
+    expect_destination_untouched_();
 }
 
 TEST_F(MigrationEngineTest, StatsCountEveryOutcomeExactlyOnce) {
-    const std::vector<uint8_t> payload = Pattern(kBlockSize, 0xcc);
+    const std::vector<uint8_t> payload = Pattern(TEST_BLOCK_SIZE, 0xcc);
 
     const std::string moved_key = "migration_stats_moved";
-    ImmutableBlock moved = Commit(*fast_, moved_key, payload);
+    ImmutableBlock moved = commit_(*fast_, moved_key, payload);
     ASSERT_TRUE(static_cast<bool>(moved));
     auto moved_registration = registry_.Match(moved_key);
     ASSERT_TRUE(moved_registration.has_value());
     const BlockId moved_id = moved.Id();
     moved = ImmutableBlock();
     auto moved_result = engine_->Execute(
-        MakeRequest(MovementKind::kReplicate, moved_key, *moved_registration,
-                    moved_id, fast_, slow_));
+        make_request_(MovementKind::REPLICATE, moved_key, *moved_registration,
+                      moved_id, fast_, slow_));
     ASSERT_TRUE(moved_result.has_value()) << toString(moved_result.error());
 
     MovementRequest stale;
     {
         const std::string stale_key = "migration_stats_stale";
-        ImmutableBlock block = Commit(*fast_, stale_key, payload);
+        ImmutableBlock block = commit_(*fast_, stale_key, payload);
         ASSERT_TRUE(static_cast<bool>(block));
         auto registration = registry_.Match(stale_key);
         ASSERT_TRUE(registration.has_value());
-        stale = MakeRequest(MovementKind::kReplicate, stale_key, *registration,
-                            block.Id(), fast_, slow_);
+        stale = make_request_(MovementKind::REPLICATE, stale_key, *registration,
+                              block.Id(), fast_, slow_);
         block = ImmutableBlock();
         ASSERT_TRUE(fast_->Delete(*registration).has_value());
     }
     EXPECT_FALSE(engine_->Execute(stale).has_value());
 
     const std::string starved_key = "migration_stats_starved";
-    ImmutableBlock starved = Commit(*fast_, starved_key, payload);
+    ImmutableBlock starved = commit_(*fast_, starved_key, payload);
     ASSERT_TRUE(static_cast<bool>(starved));
     auto starved_registration = registry_.Match(starved_key);
     ASSERT_TRUE(starved_registration.has_value());
@@ -755,14 +757,14 @@ TEST_F(MigrationEngineTest, StatsCountEveryOutcomeExactlyOnce) {
     starved = ImmutableBlock();
     allocate_failure_ = ErrorCode::NO_AVAILABLE_HANDLE;
     auto starved_result = engine_->Execute(
-        MakeRequest(MovementKind::kReplicate, starved_key,
-                    *starved_registration, starved_id, fast_, slow_));
+        make_request_(MovementKind::REPLICATE, starved_key,
+                      *starved_registration, starved_id, fast_, slow_));
     EXPECT_FALSE(starved_result.has_value());
     allocate_failure_.reset();
 
     auto malformed =
-        MakeRequest(MovementKind::kReplicate, starved_key,
-                    *starved_registration, starved_id, fast_, slow_);
+        make_request_(MovementKind::REPLICATE, starved_key,
+                      *starved_registration, starved_id, fast_, slow_);
     malformed.destination_tiler = UUID{0, 0};
     EXPECT_FALSE(engine_->Execute(malformed).has_value());
 
@@ -786,12 +788,12 @@ TEST_F(MigrationEngineTest, DeletingTheKeyInFlightCreatesNothingDownstream) {
     MovementRequest request;
     {
         ImmutableBlock source_block =
-            Commit(*fast_, key, Pattern(kBlockSize, 0xdd));
+            commit_(*fast_, key, Pattern(TEST_BLOCK_SIZE, 0xdd));
         ASSERT_TRUE(static_cast<bool>(source_block));
         auto registration = registry_.Match(key);
         ASSERT_TRUE(registration.has_value());
-        request = MakeRequest(MovementKind::kReplicate, key, *registration,
-                              source_block.Id(), fast_, slow_);
+        request = make_request_(MovementKind::REPLICATE, key, *registration,
+                                source_block.Id(), fast_, slow_);
         source_block = ImmutableBlock();
 
         // The command is already queued when the caller deletes the key.
@@ -808,7 +810,7 @@ TEST_F(MigrationEngineTest, DeletingTheKeyInFlightCreatesNothingDownstream) {
     EXPECT_EQ(result.error(), ErrorCode::OBJECT_NOT_FOUND);
     EXPECT_EQ(engine_->Stats().stale, 1U);
     EXPECT_TRUE(allocations_.empty());
-    ExpectDestinationUntouched();
+    expect_destination_untouched_();
     EXPECT_EQ(fast_->IndexStats().entry_count, 0U);
     // The identity itself is gone once its last replica and handle are.
     EXPECT_EQ(registry_.SizeForTest(), 0U);
@@ -824,13 +826,13 @@ TEST_F(MigrationEngineTest, DeletingTheKeyInFlightCreatesNothingDownstream) {
 TEST_F(MigrationEngineTest, AnExpiredCommandIsAbandonedBeforeItAllocates) {
     const std::string key = "migrate/deadline/before";
     ImmutableBlock source_block =
-        Commit(*fast_, key, Pattern(kBlockSize, 0x31));
+        commit_(*fast_, key, Pattern(TEST_BLOCK_SIZE, 0x31));
     ASSERT_TRUE(static_cast<bool>(source_block));
     auto registration = registry_.Match(key);
     ASSERT_TRUE(registration.has_value());
 
-    auto request = MakeRequest(MovementKind::kReplicate, key, *registration,
-                               source_block.Id(), fast_, slow_);
+    auto request = make_request_(MovementKind::REPLICATE, key, *registration,
+                                 source_block.Id(), fast_, slow_);
     request.deadline = clock_->Now() + std::chrono::seconds(5);
     clock_->Advance(std::chrono::seconds(6));
 
@@ -854,13 +856,13 @@ TEST_F(MigrationEngineTest, AnExpiredCommandIsAbandonedBeforeItAllocates) {
 TEST_F(MigrationEngineTest, ADeadlineThatPassesDuringTheCopyStopsTheMove) {
     const std::string key = "migrate/deadline/during";
     ImmutableBlock source_block =
-        Commit(*fast_, key, Pattern(kBlockSize, 0x32));
+        commit_(*fast_, key, Pattern(TEST_BLOCK_SIZE, 0x32));
     ASSERT_TRUE(static_cast<bool>(source_block));
     auto registration = registry_.Match(key);
     ASSERT_TRUE(registration.has_value());
 
-    auto request = MakeRequest(MovementKind::kMigrate, key, *registration,
-                               source_block.Id(), fast_, slow_);
+    auto request = make_request_(MovementKind::MIGRATE, key, *registration,
+                                 source_block.Id(), fast_, slow_);
     // Still in the future when Execute starts; the allocate callback pushes
     // the clock past it, standing in for a copy that took too long.
     request.deadline = clock_->Now() + std::chrono::seconds(5);
@@ -884,13 +886,13 @@ TEST_F(MigrationEngineTest, ADeadlineThatPassesDuringTheCopyStopsTheMove) {
 TEST_F(MigrationEngineTest, ACommandWithNoDeadlineIsNeverExpired) {
     const std::string key = "migrate/deadline/none";
     ImmutableBlock source_block =
-        Commit(*fast_, key, Pattern(kBlockSize, 0x33));
+        commit_(*fast_, key, Pattern(TEST_BLOCK_SIZE, 0x33));
     ASSERT_TRUE(static_cast<bool>(source_block));
     auto registration = registry_.Match(key);
     ASSERT_TRUE(registration.has_value());
 
-    auto request = MakeRequest(MovementKind::kReplicate, key, *registration,
-                               source_block.Id(), fast_, slow_);
+    auto request = make_request_(MovementKind::REPLICATE, key, *registration,
+                                 source_block.Id(), fast_, slow_);
     ASSERT_FALSE(request.deadline.has_value());
     clock_->Advance(std::chrono::hours(24));
 
@@ -918,11 +920,11 @@ class MigrationSchedulerTest : public MigrationEngineTest {
         scheduler.max_batch_items = 4;
         scheduler.max_batch_bytes = 64ULL * 1024 * 1024;
         scheduler.max_batch_delay = std::chrono::milliseconds(20);
-        Rebuild(scheduler);
+        rebuild_(scheduler);
     }
 
     /** Replace the engine with one using `scheduler`. */
-    void Rebuild(const MigrationSchedulerConfig& scheduler) {
+    void rebuild_(const MigrationSchedulerConfig& scheduler) {
         engine_ = std::make_unique<MigrationEngine>(
             &tilers_, &registry_, &copier_, &callbacks_,
             [this](const UUID& tiler_id, size_t size, size_t alignment,
@@ -943,38 +945,39 @@ class MigrationSchedulerTest : public MigrationEngineTest {
     }
 
     /** A lease for a request, taken the way a consumer takes one. */
-    MovementLease LeaseFor(const MovementRequest& request) {
+    MovementLease lease_for_(const MovementRequest& request) {
         MovementDedupKey dedup;
         dedup.registration_id = request.registration.Id();
         dedup.source_block_id = request.source_block_id;
         dedup.source_tiler = request.source_tiler;
         dedup.destination_tiler = request.destination_tiler;
         auto lease = tracker_->TryAcquire(request.key, dedup,
-                                          MovementDirection::kOffload);
+                                          MovementDirection::OFFLOAD);
         CHECK(lease.has_value()) << "test setup: the tracker refused a lease";
         return std::move(lease.value());
     }
 
     /** A request that will be rejected as stale, so no data has to exist. */
-    MovementRequest StaleRequest(const std::string& key, size_t length,
-                                 MovementPriority priority, const UUID& source,
-                                 const UUID& destination) {
+    MovementRequest stale_request_(const std::string& key, size_t length,
+                                   MovementPriority priority,
+                                   const UUID& source,
+                                   const UUID& destination) {
         MovementRequest request;
-        request.kind = MovementKind::kMigrate;
+        request.kind = MovementKind::MIGRATE;
         request.key = key;
         request.source_tiler = source;
         request.destination_tiler = destination;
         request.source_block_id = BlockId{source, next_block_++, 1};
         request.length = length;
         request.priority = priority;
-        request.route.kind = MovementKind::kMigrate;
+        request.route.kind = MovementKind::MIGRATE;
         request.route.source_tiler = source;
         request.route.destination_tiler = destination;
         return request;
     }
 
-    bool Submit(MovementRequest request) {
-        MovementLease lease = LeaseFor(request);
+    bool submit_(MovementRequest request) {
+        MovementLease lease = lease_for_(request);
         return engine_->Enqueue(std::move(request), std::move(lease));
     }
 
@@ -988,13 +991,13 @@ class MigrationSchedulerTest : public MigrationEngineTest {
 TEST_F(MigrationSchedulerTest, OutstandingIncludesRunningBatchAndSettlement) {
     MigrationSchedulerConfig scheduler;
     scheduler.max_batch_items = 1;
-    Rebuild(scheduler);
-    auto source = Commit(*fast_, "running", Pattern(kBlockSize, 0x51));
+    rebuild_(scheduler);
+    auto source = commit_(*fast_, "running", Pattern(TEST_BLOCK_SIZE, 0x51));
     auto registration = registry_.Match("running");
     ASSERT_TRUE(registration);
-    auto request = MakeRequest(MovementKind::kMigrate, "running", *registration,
-                               source.Id(), fast_, slow_);
-    request.route.kind = MovementKind::kMigrate;
+    auto request = make_request_(MovementKind::MIGRATE, "running",
+                                 *registration, source.Id(), fast_, slow_);
+    request.route.kind = MovementKind::MIGRATE;
     request.route.source_tiler = fast_->Id();
     request.route.destination_tiler = slow_->Id();
     std::promise<void> entered, release;
@@ -1003,7 +1006,7 @@ TEST_F(MigrationSchedulerTest, OutstandingIncludesRunningBatchAndSettlement) {
         entered.set_value();
         released.wait();
     };
-    ASSERT_TRUE(Submit(std::move(request)));
+    ASSERT_TRUE(submit_(std::move(request)));
     auto worker =
         std::async(std::launch::async, [&] { return engine_->RunOnce(); });
     entered.get_future().wait();
@@ -1017,9 +1020,9 @@ TEST_F(MigrationSchedulerTest, OutstandingIncludesRunningBatchAndSettlement) {
 
 TEST_F(MigrationSchedulerTest, ABatchFormsWhenEnoughItemsAreQueued) {
     for (int i = 0; i < 4; ++i) {
-        ASSERT_TRUE(Submit(StaleRequest("items/" + std::to_string(i), 16,
-                                        MovementPriority::kBackground,
-                                        fast_->Id(), slow_->Id())));
+        ASSERT_TRUE(submit_(stale_request_("items/" + std::to_string(i), 16,
+                                           MovementPriority::BACKGROUND,
+                                           fast_->Id(), slow_->Id())));
     }
     EXPECT_EQ(engine_->QueuedCount(), 4U);
     EXPECT_EQ(engine_->RunOnce(), 4U);
@@ -1030,12 +1033,12 @@ TEST_F(MigrationSchedulerTest, ABatchFormsWhenEnoughItemsAreQueued) {
 
 TEST_F(MigrationSchedulerTest, ABatchFormsWhenEnoughBytesAreQueued) {
     // Two large items reach the byte bound before the item bound of four.
-    ASSERT_TRUE(Submit(StaleRequest("bytes/0", 40ULL * 1024 * 1024,
-                                    MovementPriority::kBackground, fast_->Id(),
-                                    slow_->Id())));
-    ASSERT_TRUE(Submit(StaleRequest("bytes/1", 40ULL * 1024 * 1024,
-                                    MovementPriority::kBackground, fast_->Id(),
-                                    slow_->Id())));
+    ASSERT_TRUE(submit_(stale_request_("bytes/0", 40ULL * 1024 * 1024,
+                                       MovementPriority::BACKGROUND,
+                                       fast_->Id(), slow_->Id())));
+    ASSERT_TRUE(submit_(stale_request_("bytes/1", 40ULL * 1024 * 1024,
+                                       MovementPriority::BACKGROUND,
+                                       fast_->Id(), slow_->Id())));
     EXPECT_GT(engine_->RunOnce(), 0U);
     EXPECT_EQ(engine_->Stats().batches_by_bytes, 1U);
     EXPECT_EQ(engine_->Stats().batches_by_items, 0U);
@@ -1045,8 +1048,8 @@ TEST_F(MigrationSchedulerTest, ABatchFormsWhenEnoughBytesAreQueued) {
 // oldest request's arrival; timing it from the end of the previous batch is
 // what makes a lone request wait behind whatever the busy routes are doing.
 TEST_F(MigrationSchedulerTest, ASingleRequestGoesOnceItsDelayExpires) {
-    ASSERT_TRUE(Submit(StaleRequest("lonely", 16, MovementPriority::kBackground,
-                                    fast_->Id(), slow_->Id())));
+    ASSERT_TRUE(submit_(stale_request_(
+        "lonely", 16, MovementPriority::BACKGROUND, fast_->Id(), slow_->Id())));
     // Not ready yet on the manual clock.
     EXPECT_EQ(engine_->QueuedCount(), 1U);
     clock_->Advance(std::chrono::milliseconds(100));
@@ -1059,11 +1062,11 @@ TEST_F(MigrationSchedulerTest, ASingleRequestGoesOnceItsDelayExpires) {
 TEST_F(MigrationSchedulerTest, ForegroundWorkIsServedBeforeBackgroundWork) {
     // Background first, and on a different route so both are ready.
     ASSERT_TRUE(
-        Submit(StaleRequest("background", 16, MovementPriority::kBackground,
-                            fast_->Id(), slow_->Id())));
+        submit_(stale_request_("background", 16, MovementPriority::BACKGROUND,
+                               fast_->Id(), slow_->Id())));
     ASSERT_TRUE(
-        Submit(StaleRequest("foreground", 16, MovementPriority::kForeground,
-                            slow_->Id(), fast_->Id())));
+        submit_(stale_request_("foreground", 16, MovementPriority::FOREGROUND,
+                               slow_->Id(), fast_->Id())));
     clock_->Advance(std::chrono::milliseconds(100));
 
     // The engine must pick the foreground route even though the background one
@@ -1071,7 +1074,7 @@ TEST_F(MigrationSchedulerTest, ForegroundWorkIsServedBeforeBackgroundWork) {
     EXPECT_EQ(engine_->RunOnce(), 1U);
     ASSERT_EQ(engine_->QueuedCount(), 1U);
 
-    // Named by route, not by kind: both of these are kMigrate, so a check on
+    // Named by route, not by kind: both of these are MIGRATE, so a check on
     // the kind alone would pass whatever the engine chose.
     bool background_still_queued = false;
     bool foreground_still_queued = false;
@@ -1093,12 +1096,12 @@ TEST_F(MigrationSchedulerTest, ForegroundWorkIsServedBeforeBackgroundWork) {
 // One busy route must not hold every worker while its neighbours wait.
 TEST_F(MigrationSchedulerTest, RoutesAreServedInRotation) {
     for (int i = 0; i < 3; ++i) {
-        ASSERT_TRUE(Submit(StaleRequest("busy/" + std::to_string(i), 16,
-                                        MovementPriority::kBackground,
-                                        fast_->Id(), slow_->Id())));
+        ASSERT_TRUE(submit_(stale_request_("busy/" + std::to_string(i), 16,
+                                           MovementPriority::BACKGROUND,
+                                           fast_->Id(), slow_->Id())));
     }
-    ASSERT_TRUE(Submit(StaleRequest("quiet", 16, MovementPriority::kBackground,
-                                    slow_->Id(), fast_->Id())));
+    ASSERT_TRUE(submit_(stale_request_(
+        "quiet", 16, MovementPriority::BACKGROUND, slow_->Id(), fast_->Id())));
     clock_->Advance(std::chrono::milliseconds(100));
 
     // First pass takes one route, second pass must take the other.
@@ -1115,9 +1118,9 @@ TEST_F(MigrationSchedulerTest, RoutesAreServedInRotation) {
 // nothing would ever propose them again.
 TEST_F(MigrationSchedulerTest, StopSettlesEveryQueuedLease) {
     for (int i = 0; i < 3; ++i) {
-        ASSERT_TRUE(Submit(StaleRequest("shutdown/" + std::to_string(i), 16,
-                                        MovementPriority::kBackground,
-                                        fast_->Id(), slow_->Id())));
+        ASSERT_TRUE(submit_(stale_request_("shutdown/" + std::to_string(i), 16,
+                                           MovementPriority::BACKGROUND,
+                                           fast_->Id(), slow_->Id())));
     }
     EXPECT_EQ(tracker_->Stats().inflight, 3U);
 
@@ -1134,9 +1137,9 @@ TEST_F(MigrationSchedulerTest, StopSettlesEveryQueuedLease) {
 // A refused submission is an exit path like any other.
 TEST_F(MigrationSchedulerTest, ARefusedSubmissionSettlesItsLease) {
     engine_->Stop();
-    MovementRequest request = StaleRequest(
-        "refused", 16, MovementPriority::kBackground, fast_->Id(), slow_->Id());
-    MovementLease lease = LeaseFor(request);
+    MovementRequest request = stale_request_(
+        "refused", 16, MovementPriority::BACKGROUND, fast_->Id(), slow_->Id());
+    MovementLease lease = lease_for_(request);
     EXPECT_FALSE(engine_->Enqueue(std::move(request), std::move(lease)));
     EXPECT_EQ(tracker_->Stats().inflight, 0U);
 }
@@ -1145,17 +1148,17 @@ TEST_F(MigrationSchedulerTest, ARefusedSubmissionSettlesItsLease) {
 TEST_F(MigrationSchedulerTest, EachItemInABatchGetsItsOwnOutcome) {
     const std::string key = "batch/live";
     ImmutableBlock source_block =
-        Commit(*fast_, key, Pattern(kBlockSize, 0x91));
+        commit_(*fast_, key, Pattern(TEST_BLOCK_SIZE, 0x91));
     ASSERT_TRUE(static_cast<bool>(source_block));
     auto registration = registry_.Match(key);
     ASSERT_TRUE(registration.has_value());
 
     std::vector<MovementRequest> batch;
-    batch.push_back(MakeRequest(MovementKind::kReplicate, key, *registration,
-                                source_block.Id(), fast_, slow_));
-    batch.push_back(StaleRequest("batch/stale", 16,
-                                 MovementPriority::kBackground, fast_->Id(),
-                                 slow_->Id()));
+    batch.push_back(make_request_(MovementKind::REPLICATE, key, *registration,
+                                  source_block.Id(), fast_, slow_));
+    batch.push_back(stale_request_("batch/stale", 16,
+                                   MovementPriority::BACKGROUND, fast_->Id(),
+                                   slow_->Id()));
 
     const auto results = engine_->ExecuteBatch(batch);
     ASSERT_EQ(results.size(), 2U);
@@ -1170,14 +1173,14 @@ TEST_F(MigrationSchedulerTest,
     MigrationSchedulerConfig scheduler;
     scheduler.retry_limit = 1;
     scheduler.retry_backoff = std::chrono::milliseconds(0);
-    Rebuild(scheduler);
+    rebuild_(scheduler);
     std::vector<MovementRequest> batch;
     for (const std::string key : {"retry/ok", "retry/transient"}) {
-        auto block = Commit(*fast_, key, Pattern(kBlockSize, 0x51));
+        auto block = commit_(*fast_, key, Pattern(TEST_BLOCK_SIZE, 0x51));
         auto registration = registry_.Match(key);
         ASSERT_TRUE(registration.has_value());
-        batch.push_back(MakeRequest(MovementKind::kReplicate, key,
-                                    *registration, block.Id(), fast_, slow_));
+        batch.push_back(make_request_(MovementKind::REPLICATE, key,
+                                      *registration, block.Id(), fast_, slow_));
     }
     on_allocate_ = [&] {
         if (allocations_.size() == 2) {
@@ -1197,11 +1200,11 @@ TEST_F(MigrationSchedulerTest,
 }
 
 TEST_F(MigrationSchedulerTest, RetryLimitAppliesOnlyToTransientErrors) {
-    auto block = Commit(*fast_, "retry/limit", Pattern(kBlockSize, 0x51));
+    auto block = commit_(*fast_, "retry/limit", Pattern(TEST_BLOCK_SIZE, 0x51));
     auto registration = registry_.Match("retry/limit");
     ASSERT_TRUE(registration.has_value());
-    auto request = MakeRequest(MovementKind::kReplicate, "retry/limit",
-                               *registration, block.Id(), fast_, slow_);
+    auto request = make_request_(MovementKind::REPLICATE, "retry/limit",
+                                 *registration, block.Id(), fast_, slow_);
     for (uint32_t limit : {0u, 2u}) {
         for (ErrorCode error :
              {ErrorCode::NO_AVAILABLE_HANDLE, ErrorCode::TRANSFER_FAIL,
@@ -1210,7 +1213,7 @@ TEST_F(MigrationSchedulerTest, RetryLimitAppliesOnlyToTransientErrors) {
             MigrationSchedulerConfig scheduler;
             scheduler.retry_limit = limit;
             scheduler.retry_backoff = std::chrono::milliseconds(0);
-            Rebuild(scheduler);
+            rebuild_(scheduler);
             allocations_.clear();
             allocate_failure_ = error;
             const auto results = engine_->ExecuteBatch({request});
@@ -1231,12 +1234,13 @@ TEST_F(MigrationSchedulerTest, RetryLimitAppliesOnlyToTransientErrors) {
 TEST_F(MigrationSchedulerTest, ExpiredCommandsAreNotRetried) {
     MigrationSchedulerConfig scheduler;
     scheduler.retry_backoff = std::chrono::milliseconds(0);
-    Rebuild(scheduler);
-    auto block = Commit(*fast_, "retry/expired", Pattern(kBlockSize, 0x51));
+    rebuild_(scheduler);
+    auto block =
+        commit_(*fast_, "retry/expired", Pattern(TEST_BLOCK_SIZE, 0x51));
     auto registration = registry_.Match("retry/expired");
     ASSERT_TRUE(registration.has_value());
-    auto request = MakeRequest(MovementKind::kReplicate, "retry/expired",
-                               *registration, block.Id(), fast_, slow_);
+    auto request = make_request_(MovementKind::REPLICATE, "retry/expired",
+                                 *registration, block.Id(), fast_, slow_);
     request.deadline = clock_->Now() + std::chrono::milliseconds(10);
     allocate_failure_ = ErrorCode::NO_AVAILABLE_HANDLE;
     on_allocate_ = [&] { clock_->Advance(std::chrono::milliseconds(20)); };
@@ -1250,12 +1254,12 @@ TEST_F(MigrationSchedulerTest, StopInterruptsRetryBackoffAndSettlesLease) {
     MigrationSchedulerConfig scheduler;
     scheduler.max_batch_items = 1;
     scheduler.retry_backoff = std::chrono::hours(1);
-    Rebuild(scheduler);
-    auto block = Commit(*fast_, "retry/stop", Pattern(kBlockSize, 0x51));
+    rebuild_(scheduler);
+    auto block = commit_(*fast_, "retry/stop", Pattern(TEST_BLOCK_SIZE, 0x51));
     auto registration = registry_.Match("retry/stop");
     ASSERT_TRUE(registration.has_value());
-    auto request = MakeRequest(MovementKind::kReplicate, "retry/stop",
-                               *registration, block.Id(), fast_, slow_);
+    auto request = make_request_(MovementKind::REPLICATE, "retry/stop",
+                                 *registration, block.Id(), fast_, slow_);
     request.route.kind = request.kind;
     request.route.source_tiler = fast_->Id();
     request.route.destination_tiler = slow_->Id();
@@ -1263,7 +1267,7 @@ TEST_F(MigrationSchedulerTest, StopInterruptsRetryBackoffAndSettlesLease) {
     std::promise<void> entered;
     auto allocated = entered.get_future();
     on_allocate_ = [&] { entered.set_value(); };
-    ASSERT_TRUE(Submit(std::move(request)));
+    ASSERT_TRUE(submit_(std::move(request)));
     auto worker =
         std::async(std::launch::async, [&] { return engine_->RunOnce(); });
     const auto state = allocated.wait_for(std::chrono::seconds(2));
@@ -1279,9 +1283,9 @@ TEST_F(MigrationSchedulerTest, StopInterruptsRetryBackoffAndSettlesLease) {
 // Route labels are a metric dimension, so their cardinality has to be bounded
 // by the topology rather than by the workload.
 TEST_F(MigrationSchedulerTest, RouteStatsAreLabelledByRouteNotByKey) {
-    ASSERT_TRUE(Submit(StaleRequest("secret-key-name", 4096,
-                                    MovementPriority::kBackground, fast_->Id(),
-                                    slow_->Id())));
+    ASSERT_TRUE(submit_(stale_request_("secret-key-name", 4096,
+                                       MovementPriority::BACKGROUND,
+                                       fast_->Id(), slow_->Id())));
     const auto routes = engine_->Routes();
     ASSERT_EQ(routes.size(), 1U);
     EXPECT_EQ(routes[0].queued_items, 1U);

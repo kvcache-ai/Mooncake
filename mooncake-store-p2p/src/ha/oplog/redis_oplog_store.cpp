@@ -20,9 +20,9 @@ namespace mooncake {
 
 namespace {
 
-constexpr int kConnectTimeoutMs = 5000;
-constexpr int kCommandTimeoutMs = 3000;
-constexpr auto kQueueWarningInterval = std::chrono::seconds(5);
+constexpr int CONNECT_TIMEOUT_MS = 5000;
+constexpr int COMMAND_TIMEOUT_MS = 3000;
+constexpr auto QUEUE_WARNING_INTERVAL = std::chrono::seconds(5);
 
 bool IsRedisOkStatus(const redisReply* reply) {
     return reply && reply->type == REDIS_REPLY_STATUS && reply->str &&
@@ -111,13 +111,13 @@ RedisOpLogStore::~RedisOpLogStore() {
     }
 }
 
-redisContext* RedisOpLogStore::CreateConnection() const {
+redisContext* RedisOpLogStore::create_connection_() const {
     return RedisUtil::CreateConnection(redis_endpoint_, username_, password_,
-                                       db_index_, kConnectTimeoutMs,
-                                       kCommandTimeoutMs);
+                                       db_index_, CONNECT_TIMEOUT_MS,
+                                       COMMAND_TIMEOUT_MS);
 }
 
-ErrorCode RedisOpLogStore::EnsureConnectedUnlocked() {
+ErrorCode RedisOpLogStore::ensure_connected_unlocked_() {
     if (ctx_ && ctx_->err == 0) {
         return ErrorCode::OK;
     }
@@ -125,7 +125,7 @@ ErrorCode RedisOpLogStore::EnsureConnectedUnlocked() {
         redisFree(ctx_);
         ctx_ = nullptr;
     }
-    ctx_ = CreateConnection();
+    ctx_ = create_connection_();
     if (!ctx_) {
         LOG(ERROR) << "RedisOpLogStore: failed to create Redis connection"
                    << ", endpoint=" << redis_endpoint_
@@ -137,7 +137,7 @@ ErrorCode RedisOpLogStore::EnsureConnectedUnlocked() {
 
 ErrorCode RedisOpLogStore::Init() {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto err = EnsureConnectedUnlocked();
+    auto err = ensure_connected_unlocked_();
     if (err != ErrorCode::OK) {
         LOG(ERROR) << "RedisOpLogStore::Init: failed to ensure Redis "
                       "connection"
@@ -187,24 +187,25 @@ ErrorCode RedisOpLogStore::Init() {
         committed_sequence_id_ = latest;
     }
     if (enable_write_) {
-        StartAsyncWorkers();
+        start_async_workers_();
     }
     return ErrorCode::OK;
 }
 
-std::string RedisOpLogStore::EntryKey(uint64_t sequence_id) const {
+std::string RedisOpLogStore::entry_key_(uint64_t sequence_id) const {
     return key_prefix_ + ":entry:" + SequenceMember(sequence_id);
 }
 
-std::string RedisOpLogStore::SnapshotKey(const std::string& snapshot_id) const {
+std::string RedisOpLogStore::snapshot_key_(
+    const std::string& snapshot_id) const {
     return snapshot_prefix_ + snapshot_id;
 }
 
 ErrorCode RedisOpLogStore::WriteOpLog(const OpLogEntry& entry, bool sync) {
-    return EnqueueWrite(entry, sync);
+    return enqueue_write_(entry, sync);
 }
 
-ErrorCode RedisOpLogStore::EnqueueWrite(const OpLogEntry& entry, bool sync) {
+ErrorCode RedisOpLogStore::enqueue_write_(const OpLogEntry& entry, bool sync) {
     if (!enable_write_) {
         LOG(ERROR) << "RedisOpLogStore::WriteOpLog called on reader";
         return ErrorCode::INVALID_PARAMS;
@@ -243,7 +244,7 @@ ErrorCode RedisOpLogStore::EnqueueWrite(const OpLogEntry& entry, bool sync) {
                                  << ", occurrences_since_last_log="
                                  << queue_overflows_since_last_log_;
                     queue_overflows_since_last_log_ = 0;
-                    next_queue_warning_at_ = now + kQueueWarningInterval;
+                    next_queue_warning_at_ = now + QUEUE_WARNING_INTERVAL;
                 }
                 if (async_queue_overflow_mode_ ==
                     OpLogAsyncQueueOverflowMode::BYPASS) {
@@ -259,7 +260,7 @@ ErrorCode RedisOpLogStore::EnqueueWrite(const OpLogEntry& entry, bool sync) {
             pending = std::make_shared<PendingWrite>(entry, sync);
             inflight_writes_[entry.sequence_id] = pending;
             pending_writes_.push_back(pending);
-            UpdateWriteProgressUnlocked();
+            update_write_progress_unlocked_();
         }
     }
     async_cv_.notify_one();
@@ -271,7 +272,7 @@ ErrorCode RedisOpLogStore::EnqueueWrite(const OpLogEntry& entry, bool sync) {
     std::unique_lock<std::mutex> lock(async_mutex_);
     const bool completed = sync_cv_.wait_for(
         lock, async_stop_source_.get_token(),
-        std::chrono::milliseconds(kSyncWaitTimeoutMs),
+        std::chrono::milliseconds(SYNC_WAIT_TIMEOUT_MS),
         [&] { return pending->done || !async_running_.load(); });
     if (!completed || !pending->done) {
         if (!async_running_.load()) {
@@ -291,16 +292,17 @@ ErrorCode RedisOpLogStore::EnqueueWrite(const OpLogEntry& entry, bool sync) {
     return pending->result;
 }
 
-void RedisOpLogStore::StartAsyncWorkers() {
+void RedisOpLogStore::start_async_workers_() {
     bool expected = false;
     if (!async_running_.compare_exchange_strong(expected, true)) {
         return;
     }
     async_stop_source_ = std::stop_source{};
     HAStatusManager::instance().SetOpLogWriterRunning(true);
-    async_workers_.reserve(kAsyncWorkerCount);
-    for (size_t i = 0; i < kAsyncWorkerCount; ++i) {
-        async_workers_.emplace_back(&RedisOpLogStore::AsyncWriteLoop, this, i);
+    async_workers_.reserve(ASYNC_WORKER_COUNT);
+    for (size_t i = 0; i < ASYNC_WORKER_COUNT; ++i) {
+        async_workers_.emplace_back(&RedisOpLogStore::async_write_loop_, this,
+                                    i);
     }
     HAMetricManager::instance().set_oplog_async_workers_running(true);
 }
@@ -326,7 +328,7 @@ OpLogDrainResult RedisOpLogStore::DrainWriting(uint32_t timeout_ms) {
         result.queued_count = pending_writes_.size();
         result.inflight_count = inflight_writes_.size();
         result.committed_sequence_id = committed_sequence_id_;
-        result.max_known_sequence_id = MaxKnownSequenceUnlocked();
+        result.max_known_sequence_id = max_known_sequence_unlocked_();
         result.drained = pending_writes_.empty() && inflight_writes_.empty();
     };
 
@@ -384,13 +386,13 @@ void RedisOpLogStore::StopWriting() {
     HAMetricManager::instance().set_oplog_async_workers_running(false);
 }
 
-bool RedisOpLogStore::WaitForPendingWrites(
+bool RedisOpLogStore::wait_for_pending_writes_(
     std::vector<std::shared_ptr<PendingWrite>>& batch) {
     batch.clear();
     std::unique_lock<std::mutex> lock(async_mutex_);
     async_cv_.wait(lock, async_stop_source_.get_token(), [&] {
         return !async_running_.load() || !pending_writes_.empty() ||
-               HasCommittableLatestUnlocked();
+               has_committable_latest_unlocked_();
     });
     if (!async_running_.load()) {
         return false;
@@ -402,25 +404,25 @@ bool RedisOpLogStore::WaitForPendingWrites(
     return true;
 }
 
-void RedisOpLogStore::AsyncWriteLoop(size_t worker_id) {
-    redisContext* ctx = CreateConnection();
+void RedisOpLogStore::async_write_loop_(size_t worker_id) {
+    redisContext* ctx = create_connection_();
     std::vector<std::shared_ptr<PendingWrite>> batch;
     batch.reserve(async_write_batch_size_);
-    while (WaitForPendingWrites(batch)) {
+    while (wait_for_pending_writes_(batch)) {
         if (!ctx || ctx->err) {
             if (ctx) {
                 redisFree(ctx);
                 ctx = nullptr;
             }
-            ctx = CreateConnection();
+            ctx = create_connection_();
         }
 
         if (batch.empty()) {
             bool advanced = false;
             {
                 std::lock_guard<std::mutex> lock(async_mutex_);
-                advanced =
-                    ctx && AdvanceCommittedLatestUnlocked(ctx) == ErrorCode::OK;
+                advanced = ctx && advance_committed_latest_unlocked_(ctx) ==
+                                      ErrorCode::OK;
             }
             if (advanced) {
                 continue;
@@ -430,11 +432,11 @@ void RedisOpLogStore::AsyncWriteLoop(size_t worker_id) {
                 ctx = nullptr;
             }
             std::this_thread::sleep_for(
-                std::chrono::milliseconds(kAsyncRetryDelayMs));
+                std::chrono::milliseconds(ASYNC_RETRY_DELAY_MS));
             continue;
         }
 
-        const auto results = PersistEntriesNoLatest(ctx, batch);
+        const auto results = persist_entries_no_latest_(ctx, batch);
         if (async_running_.load()) {
             HAMetricManager::instance().observe_oplog_redis_pipeline_batch_size(
                 static_cast<int64_t>(batch.size()));
@@ -450,8 +452,8 @@ void RedisOpLogStore::AsyncWriteLoop(size_t worker_id) {
         std::vector<std::shared_ptr<PendingWrite>> retry_batch;
         for (size_t i = batch.size(); i > 0; --i) {
             const size_t index = i - 1;
-            if (FinishOrRetryWrite(ctx, batch[index], results[index].error,
-                                   worker_id, results[index].latency_us)) {
+            if (finish_or_retry_write_(ctx, batch[index], results[index].error,
+                                       worker_id, results[index].latency_us)) {
                 retry_batch.push_back(batch[index]);
             }
         }
@@ -460,7 +462,7 @@ void RedisOpLogStore::AsyncWriteLoop(size_t worker_id) {
         if (async_running_.load()) {
             std::lock_guard<std::mutex> lock(async_mutex_);
             latest_failed =
-                ctx && AdvanceCommittedLatestUnlocked(ctx) != ErrorCode::OK;
+                ctx && advance_committed_latest_unlocked_(ctx) != ErrorCode::OK;
         }
         if (latest_failed && ctx) {
             redisFree(ctx);
@@ -473,7 +475,7 @@ void RedisOpLogStore::AsyncWriteLoop(size_t worker_id) {
         }
         if (!retry_batch.empty() || latest_failed) {
             std::this_thread::sleep_for(
-                std::chrono::milliseconds(kAsyncRetryDelayMs));
+                std::chrono::milliseconds(ASYNC_RETRY_DELAY_MS));
             {
                 std::lock_guard<std::mutex> lock(async_mutex_);
                 if (async_running_.load()) {
@@ -488,7 +490,7 @@ void RedisOpLogStore::AsyncWriteLoop(size_t worker_id) {
     if (ctx) redisFree(ctx);
 }
 
-bool RedisOpLogStore::FinishOrRetryWrite(
+bool RedisOpLogStore::finish_or_retry_write_(
     redisContext*& ctx, const std::shared_ptr<PendingWrite>& pending,
     ErrorCode err, size_t worker_id, int64_t write_latency_us) {
     if (!async_running_.load()) {
@@ -504,7 +506,7 @@ bool RedisOpLogStore::FinishOrRetryWrite(
         HAMetricManager::instance().set_oplog_consecutive_write_failures(
             consecutive_failures);
         if (err == ErrorCode::INVALID_PARAMS) {
-            CompleteWrite(pending, err);
+            complete_write_(pending, err);
             return false;
         }
         if (ctx) {
@@ -518,17 +520,17 @@ bool RedisOpLogStore::FinishOrRetryWrite(
             if (!async_running_.load() || pending->done) {
                 return false;
             }
-            SetWriteFailedUnlocked(*pending, true);
+            set_write_failed_unlocked_(*pending, true);
             attempts = ++pending->attempts;
             if (IsBestEffortP2POpLog(pending->entry.op_type) &&
                 attempts >= best_effort_max_retries_) {
                 dropped_sequences_.insert(pending->entry.sequence_id);
-                SetWriteFailedUnlocked(*pending, false);
+                set_write_failed_unlocked_(*pending, false);
                 inflight_writes_.erase(pending->entry.sequence_id);
                 pending->done = true;
                 pending->result = ErrorCode::INTERNAL_ERROR;
                 HAMetricManager::instance().inc_oplog_best_effort_dropped();
-                UpdateWriteProgressUnlocked();
+                update_write_progress_unlocked_();
                 sync_cv_.notify_all();
                 LOG(ERROR) << "RedisOpLogStore: dropping best-effort oplog"
                            << ", sequence_id=" << pending->entry.sequence_id
@@ -555,12 +557,12 @@ bool RedisOpLogStore::FinishOrRetryWrite(
     HAMetricManager::instance().set_oplog_consecutive_write_failures(0);
     HAMetricManager::instance().set_oplog_last_successful_write_timestamp_ms(
         CurrentTimestampMs());
-    CompleteWrite(pending, ErrorCode::OK);
+    complete_write_(pending, ErrorCode::OK);
     return false;
 }
 
 std::vector<RedisOpLogStore::WriteResult>
-RedisOpLogStore::PersistEntriesNoLatest(
+RedisOpLogStore::persist_entries_no_latest_(
     redisContext* ctx,
     const std::vector<std::shared_ptr<PendingWrite>>& batch) {
     std::vector<WriteResult> results(batch.size());
@@ -571,7 +573,7 @@ RedisOpLogStore::PersistEntriesNoLatest(
 
     const auto started = std::chrono::steady_clock::now();
     const auto deadline =
-        started + std::chrono::milliseconds(kCommandTimeoutMs);
+        started + std::chrono::milliseconds(COMMAND_TIMEOUT_MS);
     std::vector<std::chrono::steady_clock::time_point> entry_starts(
         batch.size(), started);
 
@@ -600,7 +602,7 @@ RedisOpLogStore::PersistEntriesNoLatest(
         }
         entry_starts[i] = std::chrono::steady_clock::now();
         const auto& pending = batch[i];
-        const auto entry_key = EntryKey(pending->entry.sequence_id);
+        const auto entry_key = entry_key_(pending->entry.sequence_id);
         const auto serialized = SerializeOpLogEntry(pending->entry);
         if (redisAppendCommand(ctx, "SET %b %b", entry_key.data(),
                                entry_key.size(), serialized.data(),
@@ -654,8 +656,8 @@ RedisOpLogStore::PersistEntriesNoLatest(
         }
     }
 
-    const struct timeval default_timeout = {kCommandTimeoutMs / 1000,
-                                            (kCommandTimeoutMs % 1000) * 1000};
+    const struct timeval default_timeout = {COMMAND_TIMEOUT_MS / 1000,
+                                            (COMMAND_TIMEOUT_MS % 1000) * 1000};
     if (redisSetTimeout(ctx, default_timeout) != REDIS_OK) {
         LOG_EVERY_N(WARNING, 100)
             << "RedisOpLogStore: failed to restore Redis command timeout"
@@ -668,8 +670,8 @@ RedisOpLogStore::PersistEntriesNoLatest(
     return results;
 }
 
-void RedisOpLogStore::SetWriteFailedUnlocked(PendingWrite& pending,
-                                             bool failed) {
+void RedisOpLogStore::set_write_failed_unlocked_(PendingWrite& pending,
+                                                 bool failed) {
     if (pending.write_failed == failed) return;
     pending.write_failed = failed;
     if (failed) {
@@ -687,7 +689,7 @@ void RedisOpLogStore::SetWriteFailedUnlocked(PendingWrite& pending,
             : "unrecovered_writes=" + std::to_string(failed_write_count_));
 }
 
-void RedisOpLogStore::UpdateWriteProgressUnlocked() {
+void RedisOpLogStore::update_write_progress_unlocked_() {
     // In-flight includes queued, retrying and persisted-but-uncommitted work.
     // Dropped-only tails intentionally do not keep the stall timer alive.
     // Rewrites at/below committed latest do not require another advance.
@@ -701,7 +703,7 @@ void RedisOpLogStore::UpdateWriteProgressUnlocked() {
         static_cast<int64_t>(inflight_writes_.size()));
 }
 
-uint64_t RedisOpLogStore::MaxKnownSequenceUnlocked() const {
+uint64_t RedisOpLogStore::max_known_sequence_unlocked_() const {
     uint64_t max_known_sequence = committed_sequence_id_;
     if (!persisted_sequences_.empty() &&
         *persisted_sequences_.rbegin() > max_known_sequence) {
@@ -714,9 +716,9 @@ uint64_t RedisOpLogStore::MaxKnownSequenceUnlocked() const {
     return max_known_sequence;
 }
 
-bool RedisOpLogStore::HasCommittableLatestUnlocked() const {
+bool RedisOpLogStore::has_committable_latest_unlocked_() const {
     uint64_t scan = committed_sequence_id_;
-    const uint64_t max_known_sequence = MaxKnownSequenceUnlocked();
+    const uint64_t max_known_sequence = max_known_sequence_unlocked_();
     while (scan < max_known_sequence) {
         const uint64_t next = scan + 1;
         if (persisted_sequences_.count(next) != 0) {
@@ -730,11 +732,12 @@ bool RedisOpLogStore::HasCommittableLatestUnlocked() const {
     return false;
 }
 
-ErrorCode RedisOpLogStore::AdvanceCommittedLatestUnlocked(redisContext* ctx) {
+ErrorCode RedisOpLogStore::advance_committed_latest_unlocked_(
+    redisContext* ctx) {
     if (!async_running_.load()) return ErrorCode::INTERNAL_ERROR;
     uint64_t scan = committed_sequence_id_;
     uint64_t target = committed_sequence_id_;
-    const uint64_t max_known_sequence = MaxKnownSequenceUnlocked();
+    const uint64_t max_known_sequence = max_known_sequence_unlocked_();
     while (scan < max_known_sequence) {
         const uint64_t next = scan + 1;
         if (persisted_sequences_.count(next) != 0) {
@@ -773,7 +776,7 @@ ErrorCode RedisOpLogStore::AdvanceCommittedLatestUnlocked(redisContext* ctx) {
         dropped_sequences_.erase(seq_id);
         auto it = inflight_writes_.find(seq_id);
         if (it != inflight_writes_.end()) {
-            SetWriteFailedUnlocked(*it->second, false);
+            set_write_failed_unlocked_(*it->second, false);
             it->second->done = true;
             it->second->result = ErrorCode::OK;
             inflight_writes_.erase(it);
@@ -782,24 +785,24 @@ ErrorCode RedisOpLogStore::AdvanceCommittedLatestUnlocked(redisContext* ctx) {
     committed_sequence_id_ = target;
     HAMetricManager::instance().set_oplog_last_sequence_id(
         static_cast<int64_t>(target));
-    UpdateWriteProgressUnlocked();
+    update_write_progress_unlocked_();
     sync_cv_.notify_all();
     return ErrorCode::OK;
 }
 
-void RedisOpLogStore::CompleteWrite(
+void RedisOpLogStore::complete_write_(
     const std::shared_ptr<PendingWrite>& pending, ErrorCode result) {
     std::lock_guard<std::mutex> lock(async_mutex_);
     if (!async_running_.load() || pending->done) {
         return;
     }
-    SetWriteFailedUnlocked(*pending, false);
+    set_write_failed_unlocked_(*pending, false);
 
     if (result != ErrorCode::OK) {
         pending->done = true;
         pending->result = result;
         inflight_writes_.erase(pending->entry.sequence_id);
-        UpdateWriteProgressUnlocked();
+        update_write_progress_unlocked_();
         sync_cv_.notify_all();
         return;
     }
@@ -808,23 +811,23 @@ void RedisOpLogStore::CompleteWrite(
         pending->done = true;
         pending->result = ErrorCode::OK;
         inflight_writes_.erase(pending->entry.sequence_id);
-        UpdateWriteProgressUnlocked();
+        update_write_progress_unlocked_();
         sync_cv_.notify_all();
         return;
     }
 
     persisted_sequences_.insert(pending->entry.sequence_id);
-    UpdateWriteProgressUnlocked();
+    update_write_progress_unlocked_();
 }
 
 ErrorCode RedisOpLogStore::ReadOpLog(uint64_t sequence_id, OpLogEntry& entry) {
     std::lock_guard<std::mutex> lock(mutex_);
-    return ReadOpLogUnlocked(sequence_id, entry);
+    return read_op_log_unlocked_(sequence_id, entry);
 }
 
-ErrorCode RedisOpLogStore::ReadOpLogUnlocked(uint64_t sequence_id,
-                                             OpLogEntry& entry) {
-    auto err = EnsureConnectedUnlocked();
+ErrorCode RedisOpLogStore::read_op_log_unlocked_(uint64_t sequence_id,
+                                                 OpLogEntry& entry) {
+    auto err = ensure_connected_unlocked_();
     if (err != ErrorCode::OK) {
         LOG(ERROR) << "RedisOpLogStore::ReadOpLog: failed to ensure Redis "
                       "connection"
@@ -833,7 +836,7 @@ ErrorCode RedisOpLogStore::ReadOpLogUnlocked(uint64_t sequence_id,
         return err;
     }
 
-    const std::string entry_key = EntryKey(sequence_id);
+    const std::string entry_key = entry_key_(sequence_id);
     RedisReplyPtr reply((redisReply*)redisCommand(
         ctx_, "GET %b", entry_key.data(), entry_key.size()));
     if (!reply || reply->type == REDIS_REPLY_ERROR) {
@@ -878,7 +881,7 @@ ErrorCode RedisOpLogStore::ReadOpLogSinceWithProgress(
     if (limit == 0) {
         return ErrorCode::OK;
     }
-    auto err = EnsureConnectedUnlocked();
+    auto err = ensure_connected_unlocked_();
     if (err != ErrorCode::OK) {
         LOG(ERROR) << "RedisOpLogStore::ReadOpLogSince: failed to ensure "
                       "Redis connection"
@@ -946,7 +949,7 @@ ErrorCode RedisOpLogStore::ReadOpLogSinceWithProgress(
 
         for (size_t i = 0; i < batch_size; ++i) {
             const uint64_t sequence_id = batch_start + i;
-            const std::string entry_key = EntryKey(sequence_id);
+            const std::string entry_key = entry_key_(sequence_id);
             if (redisAppendCommand(ctx_, "GET %b", entry_key.data(),
                                    entry_key.size()) != REDIS_OK) {
                 LOG(ERROR)
@@ -1026,7 +1029,7 @@ ErrorCode RedisOpLogStore::ReadOpLogSinceWithProgress(
 
 ErrorCode RedisOpLogStore::GetLatestSequenceId(uint64_t& sequence_id) {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto err = EnsureConnectedUnlocked();
+    auto err = ensure_connected_unlocked_();
     if (err != ErrorCode::OK) {
         LOG(ERROR) << "RedisOpLogStore::GetLatestSequenceId: failed to ensure "
                       "Redis connection"
@@ -1078,7 +1081,7 @@ ErrorCode RedisOpLogStore::GetMaxSequenceId(uint64_t& sequence_id) {
 
 ErrorCode RedisOpLogStore::GetTrimmedSequenceId(uint64_t& sequence_id) {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto err = EnsureConnectedUnlocked();
+    auto err = ensure_connected_unlocked_();
     if (err != ErrorCode::OK) {
         LOG(ERROR) << "RedisOpLogStore::GetTrimmedSequenceId: failed to "
                       "ensure Redis connection"
@@ -1134,7 +1137,7 @@ ErrorCode RedisOpLogStore::SetLocalCommittedSequenceId(uint64_t sequence_id) {
 
 ErrorCode RedisOpLogStore::UpdateLatestSequenceId(uint64_t sequence_id) {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto err = EnsureConnectedUnlocked();
+    auto err = ensure_connected_unlocked_();
     if (err != ErrorCode::OK) {
         LOG(ERROR) << "RedisOpLogStore::UpdateLatestSequenceId: failed to "
                       "ensure Redis connection"
@@ -1160,13 +1163,14 @@ ErrorCode RedisOpLogStore::UpdateLatestSequenceId(uint64_t sequence_id) {
             persisted_sequences_.upper_bound(sequence_id));
         dropped_sequences_.erase(dropped_sequences_.begin(),
                                  dropped_sequences_.upper_bound(sequence_id));
-        if (enable_write_) UpdateWriteProgressUnlocked();
+        if (enable_write_) update_write_progress_unlocked_();
     }
     sync_cv_.notify_all();
     return ErrorCode::OK;
 }
 
-bool RedisOpLogStore::IsValidSnapshotId(const std::string& snapshot_id) const {
+bool RedisOpLogStore::is_valid_snapshot_id_(
+    const std::string& snapshot_id) const {
     return !snapshot_id.empty() && snapshot_id.find('/') == std::string::npos &&
            snapshot_id.find("..") == std::string::npos &&
            snapshot_id.find('\0') == std::string::npos;
@@ -1175,13 +1179,13 @@ bool RedisOpLogStore::IsValidSnapshotId(const std::string& snapshot_id) const {
 ErrorCode RedisOpLogStore::RecordSnapshotSequenceId(
     const std::string& snapshot_id, uint64_t sequence_id) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!IsValidSnapshotId(snapshot_id)) {
+    if (!is_valid_snapshot_id_(snapshot_id)) {
         LOG(ERROR) << "RedisOpLogStore::RecordSnapshotSequenceId: invalid "
                       "snapshot_id"
                    << ", snapshot_id=" << snapshot_id;
         return ErrorCode::INVALID_PARAMS;
     }
-    auto err = EnsureConnectedUnlocked();
+    auto err = ensure_connected_unlocked_();
     if (err != ErrorCode::OK) {
         LOG(ERROR) << "RedisOpLogStore::RecordSnapshotSequenceId: failed to "
                       "ensure Redis connection"
@@ -1190,7 +1194,7 @@ ErrorCode RedisOpLogStore::RecordSnapshotSequenceId(
                    << ", error=" << toString(err);
         return err;
     }
-    const std::string key = SnapshotKey(snapshot_id);
+    const std::string key = snapshot_key_(snapshot_id);
     const std::string seq = Uint64ToString(sequence_id);
     RedisReplyPtr reply((redisReply*)redisCommand(
         ctx_, "SET %b %b", key.data(), key.size(), seq.data(), seq.size()));
@@ -1207,13 +1211,13 @@ ErrorCode RedisOpLogStore::RecordSnapshotSequenceId(
 ErrorCode RedisOpLogStore::GetSnapshotSequenceId(const std::string& snapshot_id,
                                                  uint64_t& sequence_id) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!IsValidSnapshotId(snapshot_id)) {
+    if (!is_valid_snapshot_id_(snapshot_id)) {
         LOG(ERROR) << "RedisOpLogStore::GetSnapshotSequenceId: invalid "
                       "snapshot_id"
                    << ", snapshot_id=" << snapshot_id;
         return ErrorCode::INVALID_PARAMS;
     }
-    auto err = EnsureConnectedUnlocked();
+    auto err = ensure_connected_unlocked_();
     if (err != ErrorCode::OK) {
         LOG(ERROR) << "RedisOpLogStore::GetSnapshotSequenceId: failed to "
                       "ensure Redis connection"
@@ -1221,7 +1225,7 @@ ErrorCode RedisOpLogStore::GetSnapshotSequenceId(const std::string& snapshot_id,
                    << ", error=" << toString(err);
         return err;
     }
-    const std::string key = SnapshotKey(snapshot_id);
+    const std::string key = snapshot_key_(snapshot_id);
     RedisReplyPtr reply(
         (redisReply*)redisCommand(ctx_, "GET %b", key.data(), key.size()));
     if (!reply || reply->type == REDIS_REPLY_ERROR) {
@@ -1249,7 +1253,7 @@ ErrorCode RedisOpLogStore::CleanupOpLogBefore(uint64_t before_sequence_id) {
 
     while (true) {
         std::lock_guard<std::mutex> lock(mutex_);
-        auto err = EnsureConnectedUnlocked();
+        auto err = ensure_connected_unlocked_();
         if (err != ErrorCode::OK) {
             LOG(ERROR) << "RedisOpLogStore::CleanupOpLogBefore: failed to "
                           "ensure Redis connection"
@@ -1303,12 +1307,12 @@ ErrorCode RedisOpLogStore::CleanupOpLogBefore(uint64_t before_sequence_id) {
         const uint64_t batch_start = trimmed_sequence_id + 1;
         const uint64_t remaining = cleanup_target - trimmed_sequence_id;
         const uint64_t batch_count =
-            std::min<uint64_t>(remaining, kCleanupBatchSize);
+            std::min<uint64_t>(remaining, CLEANUP_BATCH_SIZE);
         const uint64_t batch_end = batch_start + batch_count - 1;
 
         for (uint64_t sequence_id = batch_start; sequence_id <= batch_end;
              ++sequence_id) {
-            const std::string entry_key = EntryKey(sequence_id);
+            const std::string entry_key = entry_key_(sequence_id);
             if (redisAppendCommand(ctx_, "DEL %b", entry_key.data(),
                                    entry_key.size()) != REDIS_OK) {
                 LOG(ERROR)

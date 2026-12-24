@@ -9,7 +9,7 @@ namespace mooncake {
 StandbyStateMachine::StandbyStateMachine()
     : state_enter_time_(std::chrono::steady_clock::now()) {}
 
-StateTransitionResult StandbyStateMachine::ValidateTransition(
+StateTransitionResult StandbyStateMachine::validate_transition_(
     StandbyState from, StandbyEvent event) const {
     StateTransitionResult result;
     result.allowed = false;
@@ -225,7 +225,7 @@ StateTransitionResult StandbyStateMachine::ValidateTransition(
 
 StateTransitionResult StandbyStateMachine::ProcessEvent(StandbyEvent event) {
     StandbyState old_state = current_state_.load(std::memory_order_acquire);
-    StateTransitionResult result = ValidateTransition(old_state, event);
+    StateTransitionResult result = validate_transition_(old_state, event);
 
     std::vector<StateChangeCallback> callbacks_copy;
     if (result.allowed && result.new_state != old_state) {
@@ -235,7 +235,7 @@ StateTransitionResult StandbyStateMachine::ProcessEvent(StandbyEvent event) {
         StandbyState current = current_state_.load(std::memory_order_acquire);
         if (current != old_state) {
             // State changed by another thread, re-validate
-            result = ValidateTransition(current, event);
+            result = validate_transition_(current, event);
             old_state = current;
             result.old_state = current;
             if (!result.allowed || result.new_state == old_state) {
@@ -251,7 +251,7 @@ StateTransitionResult StandbyStateMachine::ProcessEvent(StandbyEvent event) {
         record.event = event;
 
         transition_history_.push_back(record);
-        if (transition_history_.size() > kMaxHistorySize) {
+        if (transition_history_.size() > MAX_HISTORY_SIZE) {
             transition_history_.erase(transition_history_.begin());
         }
 

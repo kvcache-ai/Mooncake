@@ -211,12 +211,13 @@ class MigrationEngine : public MovementSink {
     };
 
     /** Caller holds `queue_mu_`. Is this route ready to form a batch? */
-    bool ReadyLocked(const RouteQueue& queue, Clock::time_point now,
-                     const char** reason) const;
+    bool ready_locked_(const RouteQueue& queue, Clock::time_point now,
+                       const char** reason) const;
     /** Caller holds `queue_mu_`. Quota check for one route. */
-    bool AdmissibleLocked(const RouteQueue& queue) const;
+    bool admissible_locked_(const RouteQueue& queue) const;
     /** Caller holds `queue_mu_`. Pick the next route to serve, or nullptr. */
-    RouteQueue* SelectRouteLocked(Clock::time_point now, const char** reason);
+    RouteQueue* select_route_locked_(Clock::time_point now,
+                                     const char** reason);
 
     mutable std::mutex queue_mu_;
     std::condition_variable queue_cv_;

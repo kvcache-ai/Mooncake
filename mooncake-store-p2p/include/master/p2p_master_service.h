@@ -169,57 +169,59 @@ class P2PMasterService final {
    private:
     using OwnerClientSet = std::unordered_set<UUID, boost::hash<UUID>>;
 
-    void InitializeClientManager();
-    void OnSegmentRemoved(const P2PRouteLocation& location);
-    static OwnerClientSet CollectRouteOwnerClients(const P2PRouteEntry& route);
+    void initialize_client_manager_();
+    void on_segment_removed_(const P2PRouteLocation& location);
+    static OwnerClientSet collect_route_owner_clients_(
+        const P2PRouteEntry& route);
 
     // Shared single/batch selection: snapshot owners, then visit each client
     // once and assign its candidate only to keys still needing candidates.
-    P2PBatchGetWriteRouteResponse SelectWriteRoutes(
+    P2PBatchGetWriteRouteResponse select_write_routes_(
         std::span<const std::string_view> keys,
         std::span<const uint64_t> object_sizes, const UUID& requester_id,
         const P2PWriteRouteConfig& config) const;
 
-    auto BuildRouteDescriptor(const P2PRouteLocation& location,
-                              uint64_t object_size) const
+    auto build_route_descriptor_(const P2PRouteLocation& location,
+                                 uint64_t object_size) const
         -> tl::expected<P2PRouteDescriptor, ErrorCode>;
 
-    std::vector<P2PRouteDescriptor> FilterRoutes(
+    std::vector<P2PRouteDescriptor> filter_routes_(
         const P2PReadRouteConfig& config, const P2PRouteEntry& route) const;
 
-    auto InnerPublishRoute(std::string_view key, const UUID& client_id,
-                           const UUID& segment_id, size_t size,
-                           const std::shared_ptr<P2PClientMeta>& client)
+    auto inner_publish_route_(std::string_view key, const UUID& client_id,
+                              const UUID& segment_id, size_t size,
+                              const std::shared_ptr<P2PClientMeta>& client)
         -> tl::expected<void, ErrorCode>;
-    auto InnerWithdrawRoute(std::string_view key, const UUID& client_id,
-                            const UUID& segment_id)
+    auto inner_withdraw_route_(std::string_view key, const UUID& client_id,
+                               const UUID& segment_id)
         -> tl::expected<void, ErrorCode>;
 
-    auto ApplyPublishLocked(P2PRouteTable& table, std::string_view key,
-                            const UUID& client_id, const UUID& segment_id,
-                            size_t size,
-                            const std::shared_ptr<P2PClientMeta>& client)
+    auto apply_publish_locked_(P2PRouteTable& table, std::string_view key,
+                               const UUID& client_id, const UUID& segment_id,
+                               size_t size,
+                               const std::shared_ptr<P2PClientMeta>& client)
         -> tl::expected<void, ErrorCode> NO_THREAD_SAFETY_ANALYSIS;
-    auto ApplyWithdrawLocked(P2PRouteTable& table, std::string_view key,
-                             const UUID& client_id, const UUID& segment_id)
+    auto apply_withdraw_locked_(P2PRouteTable& table, std::string_view key,
+                                const UUID& client_id, const UUID& segment_id)
         -> tl::expected<void, ErrorCode> NO_THREAD_SAFETY_ANALYSIS;
 
    private:
-    static constexpr size_t kRouteShardCount = 1024;
+    static constexpr size_t ROUTE_SHARD_COUNT = 1024;
 
     struct RouteShard {
         mutable SharedMutex mutex;
         P2PRouteTable table GUARDED_BY(mutex);
     };
 
-    size_t GetRouteShardIndex(std::string_view key) const {
-        return std::hash<std::string_view>{}(key) % kRouteShardCount;
+    size_t get_route_shard_index_(std::string_view key) const {
+        return std::hash<std::string_view>{}(key) % ROUTE_SHARD_COUNT;
     }
-    std::optional<P2PRouteEntry> GetRouteSnapshot(std::string_view key) const;
-    std::vector<std::string> ListRouteKeys() const;
+    std::optional<P2PRouteEntry> get_route_snapshot_(
+        std::string_view key) const;
+    std::vector<std::string> list_route_keys_() const;
 
    private:
-    std::array<RouteShard, kRouteShardCount> route_shards_;
+    std::array<RouteShard, ROUTE_SHARD_COUNT> route_shards_;
     const uint64_t max_client_per_key_;
     bool enable_async_oplog_write_{false};
     ViewVersionId view_version_;

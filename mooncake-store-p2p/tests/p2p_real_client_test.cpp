@@ -38,20 +38,20 @@ class P2PRealClientTest : public ::testing::Test {
 
     static void TearDownTestSuite() { google::ShutdownGoogleLogging(); }
 
-    void StartClients(
+    void start_clients_(
         size_t count = 2, const std::string& host = "127.0.0.1",
         int default_read_priority = 0,
         TransferDirectionMode direction = TransferDirectionMode::REVERSE,
         LocalTransferMode local_mode = LocalTransferMode::TE) {
         ASSERT_TRUE(master_.Start());
         P2PMasterClient observer(generate_uuid());
-        ASSERT_EQ(observer.Connect(master_.master_address()), ErrorCode::OK);
+        ASSERT_EQ(observer.Connect(master_.MasterAddress()), ErrorCode::OK);
 
         for (size_t i = 0; i < count; ++i) {
             auto config =
                 P2PClientConfigBuilder::build_p2p_real_client(
                     host, "P2PHANDSHAKE", "tcp", std::nullopt,
-                    master_.master_address(),
+                    master_.MasterAddress(),
                     R"({"tiers":[{"type":"DRAM","capacity":67108864,"priority":100}]})",
                     /*local_buffer_size=*/16 * 1024 * 1024, nullptr, "",
                     /*client_rpc_port=*/0)
@@ -95,8 +95,8 @@ class P2PRealClientTest : public ::testing::Test {
         master_.Stop();
     }
 
-    void ExpectValue(const std::shared_ptr<BufferHandle>& buffer,
-                     const std::string& value) {
+    void expect_value_(const std::shared_ptr<BufferHandle>& buffer,
+                       const std::string& value) {
         ASSERT_NE(buffer, nullptr);
         EXPECT_EQ(buffer->size(), value.size());
         EXPECT_EQ(std::string(static_cast<const char*>(buffer->ptr()),
@@ -104,8 +104,8 @@ class P2PRealClientTest : public ::testing::Test {
                   value);
     }
 
-    void ExpectOwner(const std::string& key, const UUID& client_id,
-                     size_t object_size) {
+    void expect_owner_(const std::string& key, const UUID& client_id,
+                       size_t object_size) {
         const auto descriptors = clients_[0]->get_replica_desc(key);
         ASSERT_EQ(descriptors.size(), 1);
         EXPECT_EQ(descriptors.front().client_id, client_id);
@@ -113,13 +113,14 @@ class P2PRealClientTest : public ::testing::Test {
         EXPECT_NE(descriptors.front().rpc_port, 0);
     }
 
-    static void ExpectSentinel(const BufferHandle& buffer, size_t offset = 0) {
+    static void expect_sentinel_(const BufferHandle& buffer,
+                                 size_t offset = 0) {
         const auto* begin = static_cast<const unsigned char*>(buffer.ptr());
         EXPECT_TRUE(std::all_of(begin + offset, begin + buffer.size(),
                                 [](unsigned char c) { return c == 0x5a; }));
     }
 
-    void CheckReadIntoCapacities() {
+    void check_read_into_capacities_() {
         constexpr size_t capacity = 1024 * 1024;
         const std::vector<std::string> keys = {"capacity_a", "capacity_b"};
         const std::vector<std::string> values = {std::string(3000, 'a'),
@@ -146,7 +147,7 @@ class P2PRealClientTest : public ::testing::Test {
             EXPECT_EQ(
                 std::memcmp(first->ptr(), values[0].data(), values[0].size()),
                 0);
-            ExpectSentinel(*first, values[0].size());
+            expect_sentinel_(*first, values[0].size());
 
             std::memset(first->ptr(), 0x5a, capacity);
             std::memset(second->ptr(), 0x5a, capacity);
@@ -160,25 +161,25 @@ class P2PRealClientTest : public ::testing::Test {
             EXPECT_EQ(
                 std::memcmp(second->ptr(), values[1].data(), values[1].size()),
                 0);
-            ExpectSentinel(*first, values[0].size());
-            ExpectSentinel(*second, values[1].size());
+            expect_sentinel_(*first, values[0].size());
+            expect_sentinel_(*second, values[1].size());
 
             std::memset(first->ptr(), 0x5a, capacity);
             EXPECT_EQ(clients_[reader]->get_into(keys[0], first->ptr(),
                                                  values[0].size() - 1),
                       toInt(ErrorCode::INVALID_PARAMS));
-            ExpectSentinel(*first);
+            expect_sentinel_(*first);
             std::memset(second->ptr(), 0x5a, capacity);
             EXPECT_EQ(
                 clients_[reader]->batch_get_into(
                     keys, {first->ptr(), second->ptr()},
                     {values[0].size() - 1, capacity}),
                 (std::vector<int64_t>{toInt(ErrorCode::INVALID_PARAMS), 5100}));
-            ExpectSentinel(*first);
+            expect_sentinel_(*first);
             EXPECT_EQ(
                 std::memcmp(second->ptr(), values[1].data(), values[1].size()),
                 0);
-            ExpectSentinel(*second, values[1].size());
+            expect_sentinel_(*second, values[1].size());
         }
     }
 
@@ -188,7 +189,7 @@ class P2PRealClientTest : public ::testing::Test {
 };
 
 TEST_F(P2PRealClientTest, SetupAndIdempotentClose) {
-    ASSERT_NO_FATAL_FAILURE(StartClients(1));
+    ASSERT_NO_FATAL_FAILURE(start_clients_(1));
     auto& client = clients_[0];
     EXPECT_TRUE(client->is_initialized());
     EXPECT_EQ(client->deployment_mode(), DeploymentMode::P2P);
@@ -223,11 +224,11 @@ TEST_F(P2PRealClientTest, LegacyInitAllReportsNotImplemented) {
 }
 
 TEST_F(P2PRealClientTest, OmittedConfigsUseRuntimeDefaultsForSingleAndBatch) {
-    ASSERT_NO_FATAL_FAILURE(StartClients());
+    ASSERT_NO_FATAL_FAILURE(start_clients_());
     const std::string value("single\0payload", 14);
     ASSERT_EQ(clients_[0]->put("default_single", value), 0);
-    ExpectOwner("default_single", client_ids_[1], value.size());
-    ExpectValue(clients_[0]->get_buffer("default_single"), value);
+    expect_owner_("default_single", client_ids_[1], value.size());
+    expect_value_(clients_[0]->get_buffer("default_single"), value);
     EXPECT_EQ(clients_[0]->isExist("default_single"), 1);
     EXPECT_EQ(clients_[0]->getSize("default_single"), value.size());
 
@@ -242,7 +243,7 @@ TEST_F(P2PRealClientTest, OmittedConfigsUseRuntimeDefaultsForSingleAndBatch) {
     ASSERT_EQ(descriptors.size(), keys.size());
     for (size_t i = 0; i < keys.size(); ++i) {
         SCOPED_TRACE(keys[i]);
-        ExpectValue(buffers[i], values[i]);
+        expect_value_(buffers[i], values[i]);
         ASSERT_TRUE(descriptors.contains(keys[i]));
         ASSERT_EQ(descriptors.at(keys[i]).size(), 1);
         EXPECT_EQ(descriptors.at(keys[i]).front().client_id, client_ids_[1]);
@@ -253,7 +254,7 @@ TEST_F(P2PRealClientTest, OmittedConfigsUseRuntimeDefaultsForSingleAndBatch) {
 }
 
 TEST_F(P2PRealClientTest, ExplicitConfigsOverrideRuntimeDefaults) {
-    ASSERT_NO_FATAL_FAILURE(StartClients());
+    ASSERT_NO_FATAL_FAILURE(start_clients_());
     P2PWriteRouteConfig local;
     local.remote_weight = 0.0;
     P2PReadRouteConfig read;
@@ -261,8 +262,8 @@ TEST_F(P2PRealClientTest, ExplicitConfigsOverrideRuntimeDefaults) {
 
     const std::string value = "explicit configuration";
     ASSERT_EQ(clients_[0]->put("explicit_single", value, local), 0);
-    ExpectOwner("explicit_single", client_ids_[0], value.size());
-    ExpectValue(clients_[1]->get_buffer("explicit_single", read), value);
+    expect_owner_("explicit_single", client_ids_[0], value.size());
+    expect_value_(clients_[1]->get_buffer("explicit_single", read), value);
 
     const std::vector<std::string> keys = {"explicit_batch_a",
                                            "explicit_batch_b"};
@@ -274,14 +275,14 @@ TEST_F(P2PRealClientTest, ExplicitConfigsOverrideRuntimeDefaults) {
     ASSERT_EQ(buffers.size(), keys.size());
     for (size_t i = 0; i < keys.size(); ++i) {
         SCOPED_TRACE(keys[i]);
-        ExpectOwner(keys[i], client_ids_[0], values[i].size());
-        ExpectValue(buffers[i], values[i]);
+        expect_owner_(keys[i], client_ids_[0], values[i].size());
+        expect_value_(buffers[i], values[i]);
     }
 }
 
 TEST_F(P2PRealClientTest,
        ReadConfigsPreserveRuntimeDefaultsAndExplicitOverrides) {
-    ASSERT_NO_FATAL_FAILURE(StartClients(2, "127.0.0.1", 101));
+    ASSERT_NO_FATAL_FAILURE(start_clients_(2, "127.0.0.1", 101));
     P2PWriteRouteConfig local;
     local.remote_weight = 0.0;
     P2PReadRouteConfig allowed;
@@ -293,9 +294,9 @@ TEST_F(P2PRealClientTest,
     const std::string single_key = "read_config_single";
     const std::string single_value = "filtered remote single";
     ASSERT_EQ(clients_[0]->put(single_key, single_value, local), 0);
-    ExpectOwner(single_key, client_ids_[0], single_value.size());
+    expect_owner_(single_key, client_ids_[0], single_value.size());
     EXPECT_EQ(clients_[1]->get_buffer(single_key), nullptr);
-    ExpectValue(clients_[1]->get_buffer(single_key, allowed), single_value);
+    expect_value_(clients_[1]->get_buffer(single_key, allowed), single_value);
 
     const std::vector<std::string> keys = {"read_config_batch_a",
                                            "read_config_batch_b"};
@@ -311,12 +312,12 @@ TEST_F(P2PRealClientTest,
     ASSERT_EQ(buffers.size(), keys.size());
     for (size_t i = 0; i < keys.size(); ++i) {
         SCOPED_TRACE(keys[i]);
-        ExpectValue(buffers[i], values[i]);
+        expect_value_(buffers[i], values[i]);
     }
 }
 
 TEST_F(P2PRealClientTest, RegisteredBufferSingleAndBatchRoundTrips) {
-    ASSERT_NO_FATAL_FAILURE(StartClients());
+    ASSERT_NO_FATAL_FAILURE(start_clients_());
     auto service = RealClientTestHelper::NativeClient(*clients_[0]);
     ASSERT_NE(service, nullptr);
     const auto& allocator = service->local_buffer_allocator_;
@@ -351,7 +352,7 @@ TEST_F(P2PRealClientTest, RegisteredBufferSingleAndBatchRoundTrips) {
 
 TEST_F(P2PRealClientTest, PutFromWithMetadataPreservesNonEmptyParts) {
     ASSERT_NO_FATAL_FAILURE(
-        StartClients(2, "127.0.0.1", 0, TransferDirectionMode::FORWARD));
+        start_clients_(2, "127.0.0.1", 0, TransferDirectionMode::FORWARD));
     auto& client = *clients_[0];
     auto service = RealClientTestHelper::NativeClient(client);
     ASSERT_NE(service, nullptr);
@@ -372,16 +373,16 @@ TEST_F(P2PRealClientTest, PutFromWithMetadataPreservesNonEmptyParts) {
         client.put_from_with_metadata("metadata_only", nullptr, header->ptr(),
                                       0, metadata.size(), local),
         0);
-    ExpectValue(client.get_buffer("metadata_only"), metadata);
+    expect_value_(client.get_buffer("metadata_only"), metadata);
     ASSERT_EQ(client.put_from_with_metadata("data_only", body->ptr(), nullptr,
                                             data.size(), 0, local),
               0);
-    ExpectValue(client.get_buffer("data_only"), data);
+    expect_value_(client.get_buffer("data_only"), data);
     ASSERT_EQ(
         client.put_from_with_metadata("combined", body->ptr(), header->ptr(),
                                       data.size(), metadata.size(), local),
         0);
-    ExpectValue(client.get_buffer("combined"), metadata + data);
+    expect_value_(client.get_buffer("combined"), metadata + data);
     EXPECT_EQ(
         client.put_from_with_metadata("empty", nullptr, nullptr, 0, 0, local),
         0);
@@ -391,7 +392,7 @@ TEST_F(P2PRealClientTest, PutFromWithMetadataPreservesNonEmptyParts) {
     ASSERT_EQ(client.put_from_with_metadata("remote_metadata", nullptr,
                                             header->ptr(), 0, metadata.size()),
               0);
-    ExpectValue(clients_[1]->get_buffer("remote_metadata"), metadata);
+    expect_value_(clients_[1]->get_buffer("remote_metadata"), metadata);
     EXPECT_EQ(client.put_from_with_metadata("remote_combined", body->ptr(),
                                             header->ptr(), data.size(),
                                             metadata.size()),
@@ -405,7 +406,7 @@ TEST_F(P2PRealClientTest, PutFromWithMetadataRejectsInvalidInputs) {
         uninitialized.put_from_with_metadata("empty", nullptr, nullptr, 0, 0),
         -1);
 
-    ASSERT_NO_FATAL_FAILURE(StartClients(1));
+    ASSERT_NO_FATAL_FAILURE(start_clients_(1));
     auto& client = *clients_[0];
     auto service = RealClientTestHelper::NativeClient(client);
     ASSERT_NE(service, nullptr);
@@ -433,26 +434,26 @@ TEST_F(P2PRealClientTest, PutFromWithMetadataRejectsInvalidInputs) {
 }
 
 TEST_F(P2PRealClientTest, ReadIntoAcceptsCapacityAndRejectsShortBuffers) {
-    ASSERT_NO_FATAL_FAILURE(StartClients());
-    CheckReadIntoCapacities();
+    ASSERT_NO_FATAL_FAILURE(start_clients_());
+    check_read_into_capacities_();
 }
 
 TEST_F(P2PRealClientTest,
        ForwardReadIntoAcceptsCapacityAndRejectsShortBuffers) {
     ASSERT_NO_FATAL_FAILURE(
-        StartClients(2, "127.0.0.1", 0, TransferDirectionMode::FORWARD));
-    CheckReadIntoCapacities();
+        start_clients_(2, "127.0.0.1", 0, TransferDirectionMode::FORWARD));
+    check_read_into_capacities_();
 }
 
 TEST_F(P2PRealClientTest, MemcpyReadIntoAcceptsCapacityAndRejectsShortBuffers) {
-    ASSERT_NO_FATAL_FAILURE(StartClients(2, "127.0.0.1", 0,
-                                         TransferDirectionMode::REVERSE,
-                                         LocalTransferMode::MEMCPY));
-    CheckReadIntoCapacities();
+    ASSERT_NO_FATAL_FAILURE(start_clients_(2, "127.0.0.1", 0,
+                                           TransferDirectionMode::REVERSE,
+                                           LocalTransferMode::MEMCPY));
+    check_read_into_capacities_();
 }
 
 TEST_F(P2PRealClientTest, ScatterReadPreservesUnusedDestinationBytes) {
-    ASSERT_NO_FATAL_FAILURE(StartClients());
+    ASSERT_NO_FATAL_FAILURE(start_clients_());
     const std::string key = "scatter_capacity";
     const std::string value = std::string(1024, 'a') + std::string(1976, 'b');
     P2PWriteRouteConfig local;
@@ -479,8 +480,8 @@ TEST_F(P2PRealClientTest, ScatterReadPreservesUnusedDestinationBytes) {
                   (std::vector<int>{3000}));
         EXPECT_EQ(std::memcmp(first->ptr(), value.data(), 1024), 0);
         EXPECT_EQ(std::memcmp(second->ptr(), value.data() + 1024, 1976), 0);
-        ExpectSentinel(*second, 1976);
-        ExpectSentinel(*unused);
+        expect_sentinel_(*second, 1976);
+        expect_sentinel_(*unused);
 
         std::memset(first->ptr(), 0x5a, first->size());
         std::memset(second->ptr(), 0x5a, second->size());
@@ -488,13 +489,13 @@ TEST_F(P2PRealClientTest, ScatterReadPreservesUnusedDestinationBytes) {
             clients_[reader]->batch_get_into_multi_buffers(
                 {key}, {{first->ptr(), second->ptr()}}, {{1024, 1975}}, false),
             (std::vector<int>{toInt(ErrorCode::INVALID_PARAMS)}));
-        ExpectSentinel(*first);
-        ExpectSentinel(*second);
+        expect_sentinel_(*first);
+        expect_sentinel_(*second);
     }
 }
 
 TEST_F(P2PRealClientTest, ScatterReadRejectsMismatchedInnerSizes) {
-    ASSERT_NO_FATAL_FAILURE(StartClients(1));
+    ASSERT_NO_FATAL_FAILURE(start_clients_(1));
     const std::string key = "scatter_shape";
     const std::string value = "shape validation";
     P2PWriteRouteConfig local;
@@ -513,7 +514,7 @@ TEST_F(P2PRealClientTest, ScatterReadRejectsMismatchedInnerSizes) {
         EXPECT_EQ(clients_[0]->batch_get_into_multi_buffers(
                       {key}, {{buffer->ptr()}}, {sizes}, false),
                   (std::vector<int>{toInt(ErrorCode::INVALID_PARAMS)}));
-        ExpectSentinel(*buffer);
+        expect_sentinel_(*buffer);
     }
 
     // Reject the entire batch before writing even the valid first entry.
@@ -524,11 +525,11 @@ TEST_F(P2PRealClientTest, ScatterReadRejectsMismatchedInnerSizes) {
         ASSERT_FALSE(result);
         EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
     }
-    ExpectSentinel(*buffer);
+    expect_sentinel_(*buffer);
 }
 
 TEST_F(P2PRealClientTest, PeerReadRequiresExactTransferLength) {
-    ASSERT_NO_FATAL_FAILURE(StartClients(1));
+    ASSERT_NO_FATAL_FAILURE(start_clients_(1));
     const std::string key = "peer_capacity";
     const std::string value(3000, 'p');
     P2PWriteRouteConfig local;
@@ -561,7 +562,7 @@ TEST_F(P2PRealClientTest, PeerReadRequiresExactTransferLength) {
     std::memset(destination->ptr(), 0x5a, destination->size());
     ASSERT_TRUE(peer.ReadRemoteData(request));
     EXPECT_EQ(std::memcmp(destination->ptr(), value.data(), value.size()), 0);
-    ExpectSentinel(*destination, value.size());
+    expect_sentinel_(*destination, value.size());
 
     for (const auto size : {value.size() - 1, destination->size()}) {
         SCOPED_TRACE(size);
@@ -570,13 +571,13 @@ TEST_F(P2PRealClientTest, PeerReadRequiresExactTransferLength) {
         auto result = peer.ReadRemoteData(request);
         ASSERT_FALSE(result.has_value());
         EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
-        ExpectSentinel(*destination);
+        expect_sentinel_(*destination);
     }
     EXPECT_EQ(receiver.unregisterLocalMemory(pool->getBase()), 0);
 }
 
 TEST_F(P2PRealClientTest, StaleReadRouteCannotReportUnwrittenBytes) {
-    ASSERT_NO_FATAL_FAILURE(StartClients());
+    ASSERT_NO_FATAL_FAILURE(start_clients_());
     const std::string key = "replaced_object_size";
     const std::string original(3000, 'a');
     const std::string replacement(1000, 'b');
@@ -599,17 +600,17 @@ TEST_F(P2PRealClientTest, StaleReadRouteCannotReportUnwrittenBytes) {
         clients_[1]->get_into(key, destination->ptr(), destination->size());
     EXPECT_TRUE(size < 0 || size == static_cast<int64_t>(replacement.size()));
     if (size < 0) {
-        ExpectSentinel(*destination);
+        expect_sentinel_(*destination);
     } else if (size == static_cast<int64_t>(replacement.size())) {
         EXPECT_EQ(std::memcmp(destination->ptr(), replacement.data(),
                               replacement.size()),
                   0);
-        ExpectSentinel(*destination, replacement.size());
+        expect_sentinel_(*destination, replacement.size());
     }
 
     auto buffer = clients_[1]->get_buffer(key);
     if (buffer) {
-        ExpectValue(buffer, replacement);
+        expect_value_(buffer, replacement);
     }
 }
 
@@ -640,14 +641,14 @@ TEST_F(P2PRealClientTest, IPv6LoopbackPutGet) {
         GTEST_SKIP() << "IPv6 loopback unavailable: " << std::strerror(error);
     }
 
-    ASSERT_NO_FATAL_FAILURE(StartClients(2, "[::1]"));
+    ASSERT_NO_FATAL_FAILURE(start_clients_(2, "[::1]"));
     P2PWriteRouteConfig local;
     local.remote_weight = 0.0;
     const std::string value = "P2P RealClient IPv6 loopback";
     ASSERT_EQ(clients_[0]->put("ipv6_loopback", value, local), 0);
-    ExpectValue(clients_[0]->get_buffer("ipv6_loopback"), value);
+    expect_value_(clients_[0]->get_buffer("ipv6_loopback"), value);
     // The second client must contact the published IPv6 peer RPC endpoint.
-    ExpectValue(clients_[1]->get_buffer("ipv6_loopback"), value);
+    expect_value_(clients_[1]->get_buffer("ipv6_loopback"), value);
     const auto descriptors = clients_[0]->get_replica_desc("ipv6_loopback");
     ASSERT_EQ(descriptors.size(), 1);
     EXPECT_EQ(descriptors.front().ip_address, "::1");

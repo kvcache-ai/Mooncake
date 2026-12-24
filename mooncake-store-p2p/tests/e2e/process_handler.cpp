@@ -37,11 +37,11 @@ MasterProcessHandler::MasterProcessHandler(const std::string& path,
 
 MasterProcessHandler::~MasterProcessHandler() {
     if (master_pid_ != 0) {
-        kill();
+        Kill();
     }
 }
 
-bool MasterProcessHandler::start() {
+bool MasterProcessHandler::Start() {
     if (master_pid_ != 0) {
         LOG(ERROR) << "[m" << index_
                    << "] Master process already running with PID: "
@@ -222,7 +222,7 @@ bool MasterProcessHandler::start() {
     }
 }
 
-bool MasterProcessHandler::terminate(std::chrono::seconds timeout) {
+bool MasterProcessHandler::Terminate(std::chrono::seconds timeout) {
     if (master_pid_ == 0 || ::kill(master_pid_, SIGTERM) != 0) {
         LOG(ERROR) << "[m" << index_ << "] Failed to send SIGTERM"
                    << ", pid=" << master_pid_ << ", error=" << strerror(errno);
@@ -255,7 +255,7 @@ bool MasterProcessHandler::terminate(std::chrono::seconds timeout) {
     return false;
 }
 
-bool MasterProcessHandler::kill() {
+bool MasterProcessHandler::Kill() {
     if (master_pid_ == 0) {
         LOG(ERROR) << "[m" << index_ << "] Master process not running";
         return false;
@@ -283,7 +283,7 @@ bool MasterProcessHandler::kill() {
     return success;
 }
 
-bool MasterProcessHandler::suspend() {
+bool MasterProcessHandler::Suspend() {
     if (master_pid_ == 0) {
         LOG(ERROR) << "[m" << index_ << "] Master process not running";
         return false;
@@ -299,7 +299,7 @@ bool MasterProcessHandler::suspend() {
     return true;
 }
 
-bool MasterProcessHandler::resume() {
+bool MasterProcessHandler::Resume() {
     if (master_pid_ == 0) {
         LOG(ERROR) << "[m" << index_ << "] Master process not running";
         return false;
@@ -315,7 +315,7 @@ bool MasterProcessHandler::resume() {
     return true;
 }
 
-bool MasterProcessHandler::is_running() const { return master_pid_ != 0; }
+bool MasterProcessHandler::IsRunning() const { return master_pid_ != 0; }
 
 }  // namespace testing
 }  // namespace mooncake

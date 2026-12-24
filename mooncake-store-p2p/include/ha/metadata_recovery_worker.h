@@ -21,7 +21,7 @@ class DataManager;
 // notifier lifetime; this worker owns only one cancellable recovery task.
 class MetadataRecoveryWorker {
    public:
-    enum class RecoveryMode { FullMetadataSync, RegisterOnly };
+    enum class RecoveryMode { FULL_METADATA_SYNC, REGISTER_ONLY };
     enum class Status {
         IDLE,
         RUNNING,
@@ -38,7 +38,7 @@ class MetadataRecoveryWorker {
     MetadataRecoveryWorker(
         DataManager& data_manager, AsyncMetadataNotifier* notifier,
         PublishReplica publish_replica,
-        RecoveryMode recovery_mode = RecoveryMode::FullMetadataSync);
+        RecoveryMode recovery_mode = RecoveryMode::FULL_METADATA_SYNC);
     ~MetadataRecoveryWorker();
 
     MetadataRecoveryWorker(const MetadataRecoveryWorker&) = delete;
@@ -50,11 +50,11 @@ class MetadataRecoveryWorker {
 
    private:
     using AbortToken = std::shared_ptr<std::atomic<bool>>;
-    void StopLocked();
-    Status RecoveryPipelineMain(AbortToken need_abort);
-    bool EnqueueWithRetry(const std::string& key, const UUID& tier_id,
-                          size_t size, bool is_hot,
-                          const AbortToken& need_abort);
+    void stop_locked_();
+    Status recovery_pipeline_main_(AbortToken need_abort);
+    bool enqueue_with_retry_(const std::string& key, const UUID& tier_id,
+                             size_t size, bool is_hot,
+                             const AbortToken& need_abort);
 
     DataManager& data_manager_;
     AsyncMetadataNotifier* notifier_;

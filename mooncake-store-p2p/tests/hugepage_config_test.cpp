@@ -49,12 +49,12 @@ class HugepageConfigTest : public ::testing::Test {
         FLAGS_minloglevel = google::WARNING;
     }
 
-    ScopedEnvVar use_hugepage{"MC_STORE_USE_HUGEPAGE"};
-    ScopedEnvVar hugepage_size{"MC_STORE_HUGEPAGE_SIZE"};
+    ScopedEnvVar use_hugepage_{"MC_STORE_USE_HUGEPAGE"};
+    ScopedEnvVar hugepage_size_{"MC_STORE_HUGEPAGE_SIZE"};
 };
 
 TEST_F(HugepageConfigTest, UnsetDisablesHugepagesAndSkipsSizeValidation) {
-    hugepage_size.Set("invalid");
+    hugepage_size_.Set("invalid");
     ::testing::internal::CaptureStderr();
 
     const HugepageConfig config = HugepageConfig::FromEnvironment();
@@ -68,7 +68,7 @@ TEST_F(HugepageConfigTest, UnsetDisablesHugepagesAndSkipsSizeValidation) {
 TEST_F(HugepageConfigTest, AnyPresentEnableValueRequestsHugepages) {
     for (const char* value : {"", "0"}) {
         SCOPED_TRACE(value);
-        use_hugepage.Set(value);
+        use_hugepage_.Set(value);
 
         EXPECT_TRUE(HugepageConfig::IsEnabledFromEnvironment());
         const HugepageConfig config = HugepageConfig::FromEnvironment();
@@ -78,8 +78,8 @@ TEST_F(HugepageConfigTest, AnyPresentEnableValueRequestsHugepages) {
 }
 
 TEST_F(HugepageConfigTest, UnsetSizeDefaultsTo2Mb) {
-    use_hugepage.Set("1");
-    hugepage_size.Unset();
+    use_hugepage_.Set("1");
+    hugepage_size_.Unset();
 
     const HugepageConfig config = HugepageConfig::FromEnvironment();
 
@@ -99,10 +99,10 @@ TEST_F(HugepageConfigTest, AcceptsLegacyByteSizeSyntaxForSupportedSizes) {
         {"2048K", 2ULL * 1024 * 1024},
     };
 
-    use_hugepage.Set("1");
+    use_hugepage_.Set("1");
     for (const auto& entry : cases) {
         SCOPED_TRACE(entry.value);
-        hugepage_size.Set(entry.value);
+        hugepage_size_.Set(entry.value);
 
         const HugepageConfig config = HugepageConfig::FromEnvironment();
 
@@ -112,11 +112,11 @@ TEST_F(HugepageConfigTest, AcceptsLegacyByteSizeSyntaxForSupportedSizes) {
 }
 
 TEST_F(HugepageConfigTest, InvalidSizesWarnAndFallBackTo2Mb) {
-    use_hugepage.Set("1");
+    use_hugepage_.Set("1");
     for (const char* value :
          {"", " ", "2MiB", "2MBjunk", "1e999", "infinite", "256MB", "1.5GB"}) {
         SCOPED_TRACE(value);
-        hugepage_size.Set(value);
+        hugepage_size_.Set(value);
         ::testing::internal::CaptureStderr();
 
         const HugepageConfig config = HugepageConfig::FromEnvironment();
@@ -132,15 +132,15 @@ TEST_F(HugepageConfigTest, InvalidSizesWarnAndFallBackTo2Mb) {
 }
 
 TEST_F(HugepageConfigTest, EachCallReadsCurrentEnvironment) {
-    use_hugepage.Set("1");
-    hugepage_size.Set("2MB");
+    use_hugepage_.Set("1");
+    hugepage_size_.Set("2MB");
     EXPECT_EQ(HugepageConfig::FromEnvironment().page_size, 2ULL * 1024 * 1024);
 
-    hugepage_size.Set("1GB");
+    hugepage_size_.Set("1GB");
     EXPECT_EQ(HugepageConfig::FromEnvironment().page_size,
               1024ULL * 1024 * 1024);
 
-    use_hugepage.Unset();
+    use_hugepage_.Unset();
     EXPECT_FALSE(HugepageConfig::IsEnabledFromEnvironment());
     EXPECT_EQ(HugepageConfig::FromEnvironment().page_size, 0);
 }

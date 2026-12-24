@@ -64,7 +64,8 @@ class FrequencyTrackerTest : public ::testing::Test {
 
     void SetUp() override { clock_ = std::make_shared<ManualClock>(); }
 
-    std::unique_ptr<FrequencyTracker> Make(FrequencyTrackerConfig config = {}) {
+    std::unique_ptr<FrequencyTracker> make_(
+        FrequencyTrackerConfig config = {}) {
         return std::make_unique<FrequencyTracker>(config, clock_);
     }
 
@@ -81,7 +82,7 @@ class FrequencyTrackerTest : public ::testing::Test {
 TEST_F(FrequencyTrackerTest, HeatHalvesOverOneHalfLife) {
     FrequencyTrackerConfig config;
     config.half_life = 1000ms;
-    auto tracker = Make(config);
+    auto tracker = make_(config);
     const RegistrationId id = MakeId(1, 1);
 
     for (int i = 0; i < 8; ++i) tracker->RecordAccess(id, "decay");
@@ -100,7 +101,7 @@ TEST_F(FrequencyTrackerTest, HeatHalvesOverOneHalfLife) {
 TEST_F(FrequencyTrackerTest, ASustainedReaderOutranksAnOldBurst) {
     FrequencyTrackerConfig config;
     config.half_life = 1000ms;
-    auto tracker = Make(config);
+    auto tracker = make_(config);
     const RegistrationId burst_id = MakeId(1, 1);
     const RegistrationId steady_id = MakeId(1, 2);
 
@@ -119,7 +120,7 @@ TEST_F(FrequencyTrackerTest, ASustainedReaderOutranksAnOldBurst) {
 // Get answers the decayed value but must not itself be a touch, or a policy
 // that polls the tracker would keep the key it is deciding about warm.
 TEST_F(FrequencyTrackerTest, GetDoesNotCountAsATouch) {
-    auto tracker = Make();
+    auto tracker = make_();
     const RegistrationId id = MakeId(1, 1);
     tracker->RecordAccess(id, "peek");
     const uint64_t touches = tracker->Get(id, "peek").raw_touches;
@@ -136,7 +137,7 @@ TEST_F(FrequencyTrackerTest, GetDoesNotCountAsATouch) {
 // a counter that commits also bumped, so writing a key made it look like
 // demand for that key on a slow tier.
 TEST_F(FrequencyTrackerTest, ACommitCountsTowardsHeatButNotTowardsReadHeat) {
-    auto tracker = Make();
+    auto tracker = make_();
     const RegistrationId id = MakeId(1, 1);
 
     tracker->OnCommit(id, "written");
@@ -153,7 +154,7 @@ TEST_F(FrequencyTrackerTest, ACommitCountsTowardsHeatButNotTowardsReadHeat) {
 // A freshly written key must still be visible to hot-key recovery, which is
 // why a commit counts towards heat at all.
 TEST_F(FrequencyTrackerTest, AFreshlyCommittedKeyAppearsInTheSnapshot) {
-    auto tracker = Make();
+    auto tracker = make_();
     tracker->OnCommit(MakeId(1, 1), "fresh");
     const AccessStats stats = tracker->Snapshot(std::nullopt);
     ASSERT_EQ(stats.hot_keys.size(), 1U);
@@ -165,7 +166,7 @@ TEST_F(FrequencyTrackerTest, AFreshlyCommittedKeyAppearsInTheSnapshot) {
 // access path record before publishing and still guarantee a consumer sees the
 // access it is reacting to.
 TEST_F(FrequencyTrackerTest, RecordAccessReturnsTheStateIncludingItself) {
-    auto tracker = Make();
+    auto tracker = make_();
     const RegistrationId id = MakeId(1, 1);
     FrequencySnapshot first = tracker->RecordAccess(id, "self");
     EXPECT_FALSE(first.missing);
@@ -181,7 +182,7 @@ TEST_F(FrequencyTrackerTest, RecordAccessReturnsTheStateIncludingItself) {
 // Delete-then-recreate of the same name is a different object. Inheriting the
 // dead key's heat would pull a brand new, unread object up a tier.
 TEST_F(FrequencyTrackerTest, ANewRegistrationForTheSameNameStartsCold) {
-    auto tracker = Make();
+    auto tracker = make_();
     const RegistrationId first = MakeId(1, 1);
     const RegistrationId second = MakeId(1, 2);
 
@@ -196,7 +197,7 @@ TEST_F(FrequencyTrackerTest, ANewRegistrationForTheSameNameStartsCold) {
 
 // A delete for the previous incarnation must not erase the live one's heat.
 TEST_F(FrequencyTrackerTest, OnDeleteIsScopedToItsRegistration) {
-    auto tracker = Make();
+    auto tracker = make_();
     const RegistrationId first = MakeId(1, 1);
     const RegistrationId second = MakeId(1, 2);
 
@@ -209,7 +210,7 @@ TEST_F(FrequencyTrackerTest, OnDeleteIsScopedToItsRegistration) {
 }
 
 TEST_F(FrequencyTrackerTest, OnDeleteRemovesItsOwnRecord) {
-    auto tracker = Make();
+    auto tracker = make_();
     const RegistrationId id = MakeId(1, 1);
     tracker->RecordAccess(id, "gone");
     tracker->OnDelete(id, "gone");
@@ -220,14 +221,14 @@ TEST_F(FrequencyTrackerTest, OnDeleteRemovesItsOwnRecord) {
 // The eviction path learns a key's last replica is gone without holding its
 // identity, so the name-only form has to work.
 TEST_F(FrequencyTrackerTest, RemoveByNameForgetsWhateverRegistrationIsThere) {
-    auto tracker = Make();
+    auto tracker = make_();
     tracker->RecordAccess(MakeId(1, 7), "anon");
     tracker->Remove("anon");
     EXPECT_EQ(tracker->TrackedKeyCount(), 0U);
 }
 
 TEST_F(FrequencyTrackerTest, AnUnknownKeyReportsMissing) {
-    auto tracker = Make();
+    auto tracker = make_();
     FrequencySnapshot snapshot = tracker->Get(MakeId(1, 1), "never-seen");
     EXPECT_TRUE(snapshot.missing);
     EXPECT_DOUBLE_EQ(snapshot.heat, 0.0);
@@ -238,7 +239,7 @@ TEST_F(FrequencyTrackerTest, AnUnknownKeyReportsMissing) {
 // ---------------------------------------------------------------------------
 
 TEST_F(FrequencyTrackerTest, SnapshotIsHottestFirstWithARankAndATieBreak) {
-    auto tracker = Make();
+    auto tracker = make_();
     tracker->RecordAccess(MakeId(1, 1), "cold");
     for (int i = 0; i < 5; ++i) tracker->RecordAccess(MakeId(1, 2), "hot");
     // Equal scores must have a stable order.
@@ -251,7 +252,7 @@ TEST_F(FrequencyTrackerTest, SnapshotIsHottestFirstWithARankAndATieBreak) {
     EXPECT_EQ(stats.hot_keys[2].key, "cold");
     EXPECT_EQ(stats.hot_keys[0].recency_rank, 0U);
     EXPECT_EQ(stats.hot_keys[2].recency_rank, 2U);
-    EXPECT_EQ(stats.metric, AccessStatMetric::kFrequency);
+    EXPECT_EQ(stats.metric, AccessStatMetric::FREQUENCY);
 }
 
 // hot_key_num == 0 is HARecoveryManager's "everything you track", and it still
@@ -259,7 +260,7 @@ TEST_F(FrequencyTrackerTest, SnapshotIsHottestFirstWithARankAndATieBreak) {
 TEST_F(FrequencyTrackerTest, ZeroMeansEverythingButStillRespectsTheCap) {
     FrequencyTrackerConfig config;
     config.max_snapshot_keys = 3;
-    auto tracker = Make(config);
+    auto tracker = make_(config);
     for (int i = 0; i < 10; ++i) {
         tracker->RecordAccess(MakeId(1, static_cast<uint64_t>(i)),
                               "key" + std::to_string(i));
@@ -270,7 +271,7 @@ TEST_F(FrequencyTrackerTest, ZeroMeansEverythingButStillRespectsTheCap) {
 }
 
 TEST_F(FrequencyTrackerTest, AnUntruncatedSnapshotIsNotCounted) {
-    auto tracker = Make();
+    auto tracker = make_();
     tracker->RecordAccess(MakeId(1, 1), "only");
     tracker->Snapshot(std::nullopt);
     EXPECT_EQ(tracker->TruncatedSnapshotCount(), 0U);
@@ -281,14 +282,14 @@ TEST_F(FrequencyTrackerTest, AnUntruncatedSnapshotIsNotCounted) {
 TEST_F(FrequencyTrackerTest, FullyDecayedKeysDropOutOfTheSnapshot) {
     FrequencyTrackerConfig config;
     config.half_life = 100ms;
-    auto tracker = Make(config);
+    auto tracker = make_(config);
     tracker->RecordAccess(MakeId(1, 1), "faded");
     clock_->Advance(10s);
     EXPECT_TRUE(tracker->Snapshot(std::nullopt).hot_keys.empty());
 }
 
 TEST_F(FrequencyTrackerTest, ClearForgetsEverything) {
-    auto tracker = Make();
+    auto tracker = make_();
     tracker->RecordAccess(MakeId(1, 1), "a");
     tracker->RecordAccess(MakeId(1, 2), "b");
     tracker->Clear();
@@ -308,7 +309,7 @@ TEST_F(FrequencyTrackerTest, TheTrackedSetIsBounded) {
     config.max_tracked_keys = 16;
     config.half_life = 100ms;
     config.entry_ttl = 1s;
-    auto tracker = Make(config);
+    auto tracker = make_(config);
 
     for (int i = 0; i < 200; ++i) {
         tracker->RecordAccess(MakeId(1, static_cast<uint64_t>(i)),
@@ -326,7 +327,7 @@ TEST_F(FrequencyTrackerTest, TheHotKeySurvivesTheCap) {
     config.max_tracked_keys = 16;
     config.half_life = 10s;
     config.entry_ttl = 1s;
-    auto tracker = Make(config);
+    auto tracker = make_(config);
     const RegistrationId hot = MakeId(9, 9);
 
     for (int i = 0; i < 100; ++i) {

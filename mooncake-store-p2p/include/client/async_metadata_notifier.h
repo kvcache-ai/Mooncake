@@ -96,18 +96,18 @@ class AsyncMetadataNotifier {
     };
 
     // Coalescing entry: tracks slot index of a pending op for a key.
-    // InvalidIdx means no pending op of that type.
-    static constexpr size_t InvalidIdx = SIZE_MAX;
+    // INVALID_IDX means no pending op of that type.
+    static constexpr size_t INVALID_IDX = SIZE_MAX;
     struct CoalesceEntry {
-        size_t add_idx = InvalidIdx;
-        size_t remove_idx = InvalidIdx;
+        size_t add_idx = INVALID_IDX;
+        size_t remove_idx = INVALID_IDX;
     };
 
     // Pool node: PendingOp data + intrusive doubly-linked list pointers.
     struct Slot {
         PendingOp op;
-        size_t prev = InvalidIdx;
-        size_t next = InvalidIdx;
+        size_t prev = INVALID_IDX;
+        size_t next = INVALID_IDX;
         bool is_recovery = false;  // which list this slot belongs to
     };
 
@@ -134,8 +134,8 @@ class AsyncMetadataNotifier {
         }
 
         void FreeSlot(size_t idx) {
-            slots[idx].prev = InvalidIdx;
-            slots[idx].next = InvalidIdx;
+            slots[idx].prev = INVALID_IDX;
+            slots[idx].next = INVALID_IDX;
             slots[idx].is_recovery = false;
             free_stack.push_back(idx);
         }
@@ -147,9 +147,9 @@ class AsyncMetadataNotifier {
             auto& count = is_recovery ? recovery_count : normal_count;
 
             slots[idx].prev = tail;
-            slots[idx].next = InvalidIdx;
+            slots[idx].next = INVALID_IDX;
             slots[idx].is_recovery = is_recovery;
-            if (tail != InvalidIdx) {
+            if (tail != INVALID_IDX) {
                 slots[tail].next = idx;
             } else {
                 head = idx;
@@ -165,12 +165,12 @@ class AsyncMetadataNotifier {
             auto& tail = slot.is_recovery ? recovery_tail : normal_tail;
             auto& count = slot.is_recovery ? recovery_count : normal_count;
 
-            if (slot.prev != InvalidIdx) {
+            if (slot.prev != INVALID_IDX) {
                 slots[slot.prev].next = slot.next;
             } else {
                 head = slot.next;
             }
-            if (slot.next != InvalidIdx) {
+            if (slot.next != INVALID_IDX) {
                 slots[slot.next].prev = slot.prev;
             } else {
                 tail = slot.prev;
@@ -191,21 +191,21 @@ class AsyncMetadataNotifier {
         size_t normal_reserved = 0;  // slots reserved for normal ops
 
         // Normal priority linked list
-        size_t normal_head = InvalidIdx;
-        size_t normal_tail = InvalidIdx;
+        size_t normal_head = INVALID_IDX;
+        size_t normal_tail = INVALID_IDX;
         size_t normal_count = 0;
 
         // Recovery (low priority) linked list
-        size_t recovery_head = InvalidIdx;
-        size_t recovery_tail = InvalidIdx;
+        size_t recovery_head = INVALID_IDX;
+        size_t recovery_tail = INVALID_IDX;
         size_t recovery_count = 0;
 
         // Shared coalesce index (covers both queues)
         std::unordered_map<CoalesceKey, CoalesceEntry, CoalesceKeyHash>
             coalesce_index;
 
-        // Recovery ops that have been dequeued by CollectBatch but whose
-        // SendBatch has not yet completed. WaitForRecoveryDrain waits for
+        // Recovery ops that have been dequeued by collect_batch_ but whose
+        // send_batch_ has not yet completed. WaitForRecoveryDrain waits for
         // both recovery_count and recovery_in_flight to reach zero.
         size_t recovery_in_flight = 0;
 
@@ -213,28 +213,28 @@ class AsyncMetadataNotifier {
     };
 
    private:
-    tl::expected<void, ErrorCode> DoEnqueue(PendingOp&& op, bool is_recovery);
+    tl::expected<void, ErrorCode> do_enqueue_(PendingOp&& op, bool is_recovery);
 
-    ErrorCode StartSenderThread(size_t shard_idx);
-    void SenderThreadMain(size_t shard_idx);
-    void SenderLoop(size_t shard_idx);
+    ErrorCode start_sender_thread_(size_t shard_idx);
+    void sender_thread_main_(size_t shard_idx);
+    void sender_loop_(size_t shard_idx);
     // Returns (total_collected, recovery_collected)
-    std::pair<size_t, size_t> CollectBatch(SenderShard& shard,
-                                           std::vector<PendingOp>& batch_out);
-    size_t CollectFromList(SenderShard& shard,
-                           std::vector<PendingOp>& batch_out, size_t offset,
-                           size_t max_count, bool from_recovery);
-    void SendBatch(std::vector<PendingOp>& batch, size_t count);
-    void RecordSuccess();
-    void RecordFailure();
-    void ResetShard(SenderShard& shard);
+    std::pair<size_t, size_t> collect_batch_(SenderShard& shard,
+                                             std::vector<PendingOp>& batch_out);
+    size_t collect_from_list_(SenderShard& shard,
+                              std::vector<PendingOp>& batch_out, size_t offset,
+                              size_t max_count, bool from_recovery);
+    void send_batch_(std::vector<PendingOp>& batch, size_t count);
+    void record_success_();
+    void record_failure_();
+    void reset_shard_(SenderShard& shard);
 
    private:
-    static constexpr int MaxRetryCount = 3;
-    static constexpr int CircuitBreakerThreshold = 5;
-    static constexpr auto BatchTimeout = std::chrono::milliseconds(20);
-    static constexpr auto EnqueueTimeout = std::chrono::milliseconds(1000);
-    static constexpr auto CircuitBreakerCooldown = std::chrono::seconds(2);
+    static constexpr int MAX_RETRY_COUNT = 3;
+    static constexpr int CIRCUIT_BREAKER_THRESHOLD = 5;
+    static constexpr auto BATCH_TIMEOUT = std::chrono::milliseconds(20);
+    static constexpr auto ENQUEUE_TIMEOUT = std::chrono::milliseconds(1000);
+    static constexpr auto CIRCUIT_BREAKER_COOLDOWN = std::chrono::seconds(2);
 
     P2PMasterClient& master_client_;
     const UUID client_id_;
@@ -251,8 +251,8 @@ class AsyncMetadataNotifier {
     SyncFailureCallback failure_cb_;
 
     // Set to true by Stop(drop_pending=true) before waking senders.
-    // Tells CollectBatch to return 0 immediately so senders exit after their
-    // current in-flight SendBatch without processing any further queued ops.
+    // Tells collect_batch_ to return 0 immediately so senders exit after their
+    // current in-flight send_batch_ without processing any further queued ops.
     std::atomic<bool> drop_on_stop_{false};
 
     // Circuit breaker via consecutive failure count:

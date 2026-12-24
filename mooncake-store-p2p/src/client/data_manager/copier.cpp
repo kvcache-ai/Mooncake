@@ -13,7 +13,7 @@ namespace {
 
 // Bounds one Read/Write call against a slow medium so a large object cannot
 // monopolise a device queue in a single request.
-constexpr size_t kDefaultChunkBytes = 4ULL * 1024 * 1024;
+constexpr size_t DEFAULT_CHUNK_BYTES = 4ULL * 1024 * 1024;
 
 std::span<const std::byte> AsBytes(const void* ptr, size_t size) {
     return {static_cast<const std::byte*>(ptr), size};
@@ -87,7 +87,7 @@ class DramMemcpyCopier final : public Copier {
 class StagedReadWriteCopier final : public Copier {
    public:
     explicit StagedReadWriteCopier(size_t default_chunk_bytes)
-        : default_chunk_bytes_(default_chunk_bytes == 0 ? kDefaultChunkBytes
+        : default_chunk_bytes_(default_chunk_bytes == 0 ? DEFAULT_CHUNK_BYTES
                                                         : default_chunk_bytes) {
     }
 
@@ -101,8 +101,8 @@ class StagedReadWriteCopier final : public Copier {
         if (invalid != ErrorCode::OK) return CopyResult::Failure(invalid);
         if (request.length == 0) return CopyResult::Success(0);
 
-        const size_t chunk_bytes = ChunkBytesFor(request);
-        std::vector<std::byte>& scratch = Scratch();
+        const size_t chunk_bytes = chunk_bytes_for_(request);
+        std::vector<std::byte>& scratch = scratch_();
         if (scratch.size() < chunk_bytes) scratch.resize(chunk_bytes);
 
         size_t done = 0;
@@ -116,10 +116,11 @@ class StagedReadWriteCopier final : public Copier {
                 return CopyResult{ErrorCode::TRANSFER_FAIL, done, true};
             }
             const size_t chunk = std::min(chunk_bytes, request.length - done);
-            auto read = ReadChunk(request.source, done, scratch.data(), chunk);
+            auto read =
+                read_chunk_(request.source, done, scratch.data(), chunk);
             if (!read) return CopyResult{read.error(), done, false};
             auto written =
-                WriteChunk(request.destination, done, scratch.data(), chunk);
+                write_chunk_(request.destination, done, scratch.data(), chunk);
             if (!written) return CopyResult{written.error(), done, false};
             done += chunk;
         }
@@ -142,12 +143,12 @@ class StagedReadWriteCopier final : public Copier {
      * multi-megabyte buffer for each one is pure overhead, and a shared pool
      * would need a lock on the copy path.
      */
-    static std::vector<std::byte>& Scratch() {
+    static std::vector<std::byte>& scratch_() {
         static thread_local std::vector<std::byte> scratch;
         return scratch;
     }
 
-    size_t ChunkBytesFor(const CopyRequest& request) const {
+    size_t chunk_bytes_for_(const CopyRequest& request) const {
         // The slower side sets the pace: a 1 MiB SSD preferred IO beats a
         // 4 KiB DRAM page hint, because the SSD is what the copy waits on.
         const size_t hint = std::max(request.source.preferred_io_size,
@@ -156,9 +157,8 @@ class StagedReadWriteCopier final : public Copier {
         return std::min(std::max(chunk, size_t{1}), request.length);
     }
 
-    static tl::expected<void, ErrorCode> ReadChunk(const CopyEndpoint& endpoint,
-                                                   size_t offset, void* into,
-                                                   size_t size) {
+    static tl::expected<void, ErrorCode> read_chunk_(
+        const CopyEndpoint& endpoint, size_t offset, void* into, size_t size) {
         if (endpoint.handle != nullptr) {
             return endpoint.handle->Read(endpoint.offset + offset,
                                          AsWritableBytes(into, size));
@@ -170,7 +170,7 @@ class StagedReadWriteCopier final : public Copier {
         return {};
     }
 
-    static tl::expected<void, ErrorCode> WriteChunk(
+    static tl::expected<void, ErrorCode> write_chunk_(
         const CopyEndpoint& endpoint, size_t offset, const void* from,
         size_t size) {
         if (endpoint.handle != nullptr) {
@@ -251,13 +251,13 @@ class TransferEngineCopier final : public Copier {
 
 const char* ToString(CopyDomain domain) {
     switch (domain) {
-        case CopyDomain::kHostMemory:
+        case CopyDomain::HOST_MEMORY:
             return "host";
-        case CopyDomain::kFileOrBlock:
+        case CopyDomain::FILE_OR_BLOCK:
             return "file";
-        case CopyDomain::kDevice:
+        case CopyDomain::DEVICE:
             return "device";
-        case CopyDomain::kOpaque:
+        case CopyDomain::OPAQUE:
             return "opaque";
     }
     return "unknown";
@@ -290,8 +290,9 @@ CopyEndpoint CopyEndpoint::FromBlock(BlockDataHandle& handle, size_t offset,
     // Derived from what the pool can do, never from a MemoryType: two pools
     // with the same medium can differ here, and one of them being reachable by
     // the CPU is exactly the fact routing needs.
-    endpoint.domain = capabilities.direct_cpu_access ? CopyDomain::kHostMemory
-                                                     : CopyDomain::kFileOrBlock;
+    endpoint.domain = capabilities.direct_cpu_access
+                          ? CopyDomain::HOST_MEMORY
+                          : CopyDomain::FILE_OR_BLOCK;
     endpoint.direct_cpu_access = capabilities.direct_cpu_access;
     endpoint.te_addressable = capabilities.te_addressable;
     endpoint.preferred_io_size = capabilities.preferred_io_size;
@@ -316,8 +317,8 @@ CopyEndpoint CopyEndpoint::FromHandle(BlockDataHandle& handle, size_t offset,
     // taking the address as proof would submit unregistered memory to RDMA.
     endpoint.te_addressable =
         handle.TeRegistered() && endpoint.address.has_value();
-    endpoint.domain = endpoint.direct_cpu_access ? CopyDomain::kHostMemory
-                                                 : CopyDomain::kFileOrBlock;
+    endpoint.domain = endpoint.direct_cpu_access ? CopyDomain::HOST_MEMORY
+                                                 : CopyDomain::FILE_OR_BLOCK;
     endpoint.tiler_id = tiler_id;
     return endpoint;
 }
@@ -326,7 +327,7 @@ CopyEndpoint CopyEndpoint::FromHost(void* buffer, size_t size) {
     CopyEndpoint endpoint;
     endpoint.host_buffer = buffer;
     endpoint.capacity = size;
-    endpoint.domain = CopyDomain::kHostMemory;
+    endpoint.domain = CopyDomain::HOST_MEMORY;
     endpoint.direct_cpu_access = true;
     return endpoint;
 }

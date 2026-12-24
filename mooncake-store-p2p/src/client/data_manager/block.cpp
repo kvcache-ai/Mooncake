@@ -194,8 +194,8 @@ void CompletedBlock::Abort() {
 
 namespace {
 const std::string& EmptyKey() {
-    static const std::string kEmpty;
-    return kEmpty;
+    static const std::string EMPTY_STRING;
+    return EMPTY_STRING;
 }
 }  // namespace
 

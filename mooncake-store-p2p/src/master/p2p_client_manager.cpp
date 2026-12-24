@@ -22,15 +22,15 @@ void P2PClientManager::Start() { StartClientMonitor(); }
 void P2PClientManager::StartClientMonitor() {
     client_monitor_thread_ = std::jthread([this](std::stop_token stop_token) {
         while (!stop_token.stop_requested()) {
-            constexpr auto kPollInterval = std::chrono::milliseconds(10);
+            constexpr auto POLL_INTERVAL = std::chrono::milliseconds(10);
             uint64_t waited_ms = 0;
             while (!stop_token.stop_requested() &&
-                   waited_ms < kClientMonitorSleepMs) {
-                std::this_thread::sleep_for(kPollInterval);
-                waited_ms += kPollInterval.count();
+                   waited_ms < CLIENT_MONITOR_SLEEP_MS) {
+                std::this_thread::sleep_for(POLL_INTERVAL);
+                waited_ms += POLL_INTERVAL.count();
             }
             if (!stop_token.stop_requested()) {
-                ClientMonitorFunc();
+                client_monitor_func_();
             }
         }
     });
@@ -67,7 +67,7 @@ std::vector<std::shared_ptr<P2PClientMeta>> P2PClientManager::GetAllClients() {
     return clients;
 }
 
-auto P2PClientManager::BuildClientList(P2PClientSelectionStrategy strategy)
+auto P2PClientManager::build_client_list_(P2PClientSelectionStrategy strategy)
     const -> std::optional<std::vector<std::shared_ptr<P2PClientMeta>>> {
     std::vector<std::shared_ptr<P2PClientMeta>> clients;
     clients.reserve(client_metas_.size());
@@ -116,7 +116,7 @@ auto P2PClientManager::GetClientSnapshot(
     P2PClientSelectionStrategy strategy) const
     -> tl::expected<std::vector<std::shared_ptr<P2PClientMeta>>, ErrorCode> {
     SharedMutexLocker lock(&clients_mutex_, shared_lock);
-    auto clients = BuildClientList(strategy);
+    auto clients = build_client_list_(strategy);
     if (!clients) {
         LOG(WARNING) << "fail to get client snapshot"
                      << ", strategy=" << strategy;
@@ -129,7 +129,7 @@ auto P2PClientManager::ForEachClient(P2PClientSelectionStrategy strategy,
                                      const ClientVisitor& visitor)
     -> tl::expected<void, ErrorCode> {
     SharedMutexLocker lock(&clients_mutex_, shared_lock);
-    auto clients = BuildClientList(strategy);
+    auto clients = build_client_list_(strategy);
     if (!clients) {
         LOG(WARNING) << "fail to get client iterator"
                      << ", strategy=" << strategy;
@@ -406,7 +406,7 @@ auto P2PClientManager::Heartbeat(const P2PHeartbeatRequest& req)
     if (new_status == P2PClientStatus::HEALTH) {
         response.task_results.reserve(req.tasks.size());
         for (const auto& task : req.tasks) {
-            response.task_results.push_back(ProcessTask(meta, task));
+            response.task_results.push_back(process_task_(meta, task));
         }
     }
     return response;
@@ -420,7 +420,7 @@ auto P2PClientManager::QueryClientStatus(const UUID& client_id)
                                      : it->second->get_health_state().status;
 }
 
-HeartbeatTaskResult P2PClientManager::ProcessTask(
+HeartbeatTaskResult P2PClientManager::process_task_(
     const std::shared_ptr<P2PClientMeta>& client_meta,
     const HeartbeatTask& task) {
     HeartbeatTaskResult result;
@@ -475,7 +475,7 @@ HeartbeatTaskResult P2PClientManager::ProcessTask(
 // 1. Phase 1 (Shared Lock): Check health status
 // 2. Phase 2 (No Lock): Recycle crashed clients
 // 3. Phase 3 (Write Lock): Clean up crashed clients
-void P2PClientManager::ClientMonitorFunc() {
+void P2PClientManager::client_monitor_func_() {
     // Attention:
     // 1. DISCONNECTION is not final status. A concurrent heartbeat may recover
     // the client after this health check.

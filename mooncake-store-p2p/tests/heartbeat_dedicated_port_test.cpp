@@ -90,21 +90,21 @@ class HeartbeatTestMaster {
 
         InProcP2PMasterConfigBuilder builder;
         rpc_port_ = *rpc_port;
-        builder.set_rpc_port(rpc_port_);
+        builder.SetRpcPort(rpc_port_);
         if (dedicated) {
             heartbeat_rpc_port_ = *hb_port;
-            builder.set_heartbeat_rpc_port(heartbeat_rpc_port_);
+            builder.SetHeartbeatRpcPort(heartbeat_rpc_port_);
         } else {
             heartbeat_rpc_port_ = 0;
         }
-        return master_.Start(builder.build());
+        return master_.Start(builder.Build());
     }
 
     void Stop() { master_.Stop(); }
 
-    int rpc_port() const { return rpc_port_; }
-    int heartbeat_rpc_port() const { return heartbeat_rpc_port_; }
-    std::string master_address() const { return master_.master_address(); }
+    int RpcPort() const { return rpc_port_; }
+    int HeartbeatRpcPort() const { return heartbeat_rpc_port_; }
+    std::string MasterAddress() const { return master_.MasterAddress(); }
 
    private:
     InProcP2PMaster master_;
@@ -252,8 +252,8 @@ class HeartbeatDedicatedPortTest : public ::testing::Test {
 TEST_F(HeartbeatDedicatedPortTest, HeartbeatRoutedToDedicatedPort) {
     UUID client_id = generate_uuid();
     auto client = MakeClient(client_id);
-    client->SetHeartbeatRpcPort(PortOf(master_->heartbeat_rpc_port()));
-    ASSERT_EQ(client->Connect(master_->master_address()), ErrorCode::OK);
+    client->SetHeartbeatRpcPort(PortOf(master_->HeartbeatRpcPort()));
+    ASSERT_EQ(client->Connect(master_->MasterAddress()), ErrorCode::OK);
 
     auto hb = client->Heartbeat(MakeHeartbeatRequest(client_id));
     EXPECT_TRUE(hb.has_value())
@@ -269,7 +269,7 @@ TEST_F(HeartbeatDedicatedPortTest,
        LegacyClientAgainstDedicatedMasterFailsConnect) {
     UUID client_id = generate_uuid();
     auto client = MakeClient(client_id);  // heartbeat_rpc_port_ == 0
-    EXPECT_EQ(client->Connect(master_->master_address()),
+    EXPECT_EQ(client->Connect(master_->MasterAddress()),
               ErrorCode::HEARTBEAT_ROUTING_MISMATCH)
         << "A legacy client must fail fast against a dedicated-port master "
         << "instead of routing heartbeats to a main server that no longer "
@@ -283,12 +283,12 @@ TEST_F(HeartbeatDedicatedPortTest,
 TEST_F(HeartbeatDedicatedPortTest, DedicatedPortValueMismatchFailsConnect) {
     int wrong_port = getFreeTcpPort();
     ASSERT_GT(wrong_port, 0);
-    ASSERT_NE(wrong_port, master_->heartbeat_rpc_port());
+    ASSERT_NE(wrong_port, master_->HeartbeatRpcPort());
     UUID client_id = generate_uuid();
     auto client = MakeClient(client_id);
     client->SetHeartbeatRpcPort(PortOf(wrong_port));
 
-    EXPECT_EQ(client->Connect(master_->master_address()),
+    EXPECT_EQ(client->Connect(master_->MasterAddress()),
               ErrorCode::HEARTBEAT_RPC_UNREACHABLE)
         << "A client pointed at the wrong dedicated port must fail fast at the "
         << "reachability probe rather than silently failing heartbeats";
@@ -300,8 +300,8 @@ TEST_F(HeartbeatDedicatedPortTest, DedicatedPortValueMismatchFailsConnect) {
 TEST_F(HeartbeatDedicatedPortTest, NonHeartbeatRpcStillServedOnMainPort) {
     UUID client_id = generate_uuid();
     auto client = MakeClient(client_id);
-    client->SetHeartbeatRpcPort(PortOf(master_->heartbeat_rpc_port()));
-    ASSERT_EQ(client->Connect(master_->master_address()), ErrorCode::OK);
+    client->SetHeartbeatRpcPort(PortOf(master_->HeartbeatRpcPort()));
+    ASSERT_EQ(client->Connect(master_->MasterAddress()), ErrorCode::OK);
 
     auto exists = client->ExistKey("nonexistent_key_for_heartbeat_test");
     ASSERT_TRUE(exists.has_value())
@@ -338,7 +338,7 @@ class HeartbeatLegacyMasterTest : public ::testing::Test {
 TEST_F(HeartbeatLegacyMasterTest, HeartbeatServedOnMainPortWhenDisabled) {
     UUID client_id = generate_uuid();
     auto client = MakeClient(client_id);  // heartbeat_rpc_port_ == 0
-    ASSERT_EQ(client->Connect(master_->master_address()), ErrorCode::OK);
+    ASSERT_EQ(client->Connect(master_->MasterAddress()), ErrorCode::OK);
 
     auto hb = client->Heartbeat(MakeHeartbeatRequest(client_id));
     EXPECT_TRUE(hb.has_value())
@@ -359,7 +359,7 @@ TEST_F(HeartbeatLegacyMasterTest, HeartbeatPortMismatchFailsConnect) {
     auto client = MakeClient(client_id);
     client->SetHeartbeatRpcPort(PortOf(phantom_port));
 
-    EXPECT_EQ(client->Connect(master_->master_address()),
+    EXPECT_EQ(client->Connect(master_->MasterAddress()),
               ErrorCode::HEARTBEAT_ROUTING_MISMATCH)
         << "Connect must fail fast when the client is dedicated but the master "
         << "runs in legacy heartbeat mode";
@@ -384,9 +384,9 @@ class HeartbeatDedicatedPortReconnectTest : public ::testing::Test {
 TEST_F(HeartbeatDedicatedPortReconnectTest,
        ReconnectAfterMasterRestartRebuildsStalePools) {
     ASSERT_TRUE(master_->Start(/*dedicated=*/true));
-    int rpc_port = master_->rpc_port();
-    int hb_port = master_->heartbeat_rpc_port();
-    std::string addr = master_->master_address();
+    int rpc_port = master_->RpcPort();
+    int hb_port = master_->HeartbeatRpcPort();
+    std::string addr = master_->MasterAddress();
 
     UUID client_id = generate_uuid();
     auto client = MakeClient(client_id);

@@ -108,17 +108,17 @@ class SharedFile {
     void Init() {
         file_.reset(std::tmpfile());
         ASSERT_NE(file_, nullptr);
-        ASSERT_EQ(ftruncate(fileno(file_.get()), kSize), 0);
-        data = mmap(nullptr, kSize, PROT_READ | PROT_WRITE, MAP_SHARED,
+        ASSERT_EQ(ftruncate(fileno(file_.get()), TEST_SIZE), 0);
+        data = mmap(nullptr, TEST_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED,
                     fileno(file_.get()), 0);
         ASSERT_NE(data, MAP_FAILED);
-        std::memset(data, 0x5a, kSize);
+        std::memset(data, 0x5a, TEST_SIZE);
     }
     ~SharedFile() {
-        if (data != MAP_FAILED) EXPECT_EQ(munmap(data, kSize), 0);
+        if (data != MAP_FAILED) EXPECT_EQ(munmap(data, TEST_SIZE), 0);
     }
     int fd() const { return fileno(file_.get()); }
-    static constexpr size_t kSize = 4096;
+    static constexpr size_t TEST_SIZE = 4096;
     void* data = MAP_FAILED;
 
    private:
@@ -523,10 +523,10 @@ struct DummyDeployment {
         // This segment models application-owned host pages, separate from the
         // Dummy local_buffer allocator used by ordinary put/get.
         host_buffer = reinterpret_cast<char*>(
-            dummy.alloc_from_mem_pool(SharedFile::kSize));
+            dummy.alloc_from_mem_pool(SharedFile::TEST_SIZE));
         ASSERT_NE(host_buffer, nullptr);
-        ASSERT_EQ(dummy.register_buffer(host_buffer, SharedFile::kSize), 0);
-        std::memset(host_buffer, 0x5a, SharedFile::kSize);
+        ASSERT_EQ(dummy.register_buffer(host_buffer, SharedFile::TEST_SIZE), 0);
+        std::memset(host_buffer, 0x5a, SharedFile::TEST_SIZE);
     }
 
     std::pair<UUID, std::shared_ptr<RealClientTestHelper::ShmContext>>
@@ -621,7 +621,7 @@ void RegisterShm(const std::string& path, int fd, const UUID& id, uint64_t base,
                  bool local = false) {
     Socket peer(ConnectIpc(path));
     ASSERT_GE(peer.fd, 0);
-    ShmRegisterRequest request{id.first, id.second, base, SharedFile::kSize,
+    ShmRegisterRequest request{id.first, id.second, base, SharedFile::TEST_SIZE,
                                local};
     int response = -1;
     ASSERT_NO_FATAL_FAILURE(
@@ -686,8 +686,8 @@ void CheckIpcRecovery(Config config, const WriteConfig& write_config) {
         config, /*enable_dummy_service=*/true, 4, 0));
     ShmRpcPeer rpc;
     ASSERT_TRUE(rpc.Connect(RealClientTestHelper::DummyRpcPort(*owner.client)));
-    ShmRegisterRequest request{id.first, id.second, 0x100000, SharedFile::kSize,
-                               false};
+    ShmRegisterRequest request{id.first, id.second, 0x100000,
+                               SharedFile::TEST_SIZE, false};
     {
         Socket peer(ConnectIpc(config.ipc_socket_path));
         ASSERT_GE(peer.fd, 0);
@@ -773,7 +773,7 @@ void CheckUnmapWaitsForContext(Config config, const WriteConfig& write_config,
         RealClientTestHelper::FindShmContext(*owner.client, id);
     ASSERT_NE(context, nullptr);
     auto read = std::async(std::launch::async, [&] {
-        return reader.Read({"paused_read"}, {0x100000}, {SharedFile::kSize},
+        return reader.Read({"paused_read"}, {0x100000}, {SharedFile::TEST_SIZE},
                            id);
     });
     if (!master.WaitForRead()) {
@@ -849,16 +849,16 @@ void CheckUnmapWaitsForContext(Config config, const WriteConfig& write_config,
     ASSERT_NO_FATAL_FAILURE(
         observer.ExpectStatus(id, DummyClientStatus::HEALTH, 0));
     // Once detached, a new read must fail without modifying shared memory.
-    std::memset(file.data, 0x5a, SharedFile::kSize);
+    std::memset(file.data, 0x5a, SharedFile::TEST_SIZE);
     auto response_late =
-        reader.Read({"paused_read"}, {0x100000}, {SharedFile::kSize}, id);
+        reader.Read({"paused_read"}, {0x100000}, {SharedFile::TEST_SIZE}, id);
     ASSERT_TRUE(response_late) << response_late.error().msg;
     const auto& late = *response_late;
     ASSERT_EQ(late.size(), 1);
     ASSERT_FALSE(late.front());
     EXPECT_EQ(late.front().error(), ErrorCode::INVALID_PARAMS);
-    EXPECT_EQ(std::string(static_cast<char*>(file.data), SharedFile::kSize),
-              std::string(SharedFile::kSize, 0x5a));
+    EXPECT_EQ(std::string(static_cast<char*>(file.data), SharedFile::TEST_SIZE),
+              std::string(SharedFile::TEST_SIZE, 0x5a));
 }
 
 }  // namespace
@@ -877,11 +877,11 @@ class RealClientDeploymentTest : public ::testing::Test {
 
     void TearDown() override { master_.Stop(); }
 
-    auto DeploymentConfig() {
+    auto deployment_config_() {
         auto config =
             P2PClientConfigBuilder::build_p2p_real_client(
                 "127.0.0.1", "P2PHANDSHAKE", "tcp", std::nullopt,
-                master_.master_address(),
+                master_.MasterAddress(),
                 R"({"tiers":[{"type":"DRAM","capacity":67108864,"priority":100}]})",
                 4 * 1024 * 1024, nullptr, "", 0)
                 .value();
@@ -892,7 +892,7 @@ class RealClientDeploymentTest : public ::testing::Test {
         return config;
     }
 
-    WriteConfig LocalWriteConfig() {
+    WriteConfig local_write_config_() {
         WriteConfig config;
         config.remote_weight = 0.0;
         return config;
@@ -904,7 +904,7 @@ class RealClientDeploymentTest : public ::testing::Test {
 // Availability stays healthy while only this Dummy's mapping count changes.
 TEST_F(RealClientDeploymentTest, PingTracksShmMappingChanges) {
     ClientOwner owner;
-    ASSERT_EQ(owner.client->setup(DeploymentConfig()), 0);
+    ASSERT_EQ(owner.client->setup(deployment_config_()), 0);
     auto& rc = *owner.client;
     const UUID id{5, 6};
     const auto expect_count = [&](uint64_t count) {
@@ -928,7 +928,7 @@ TEST_F(RealClientDeploymentTest, PingTracksShmMappingChanges) {
 // Mapped and unmapped clients are reported independently.
 TEST_F(RealClientDeploymentTest, PingCountsArePerClient) {
     ClientOwner owner;
-    ASSERT_EQ(owner.client->setup(DeploymentConfig()), 0);
+    ASSERT_EQ(owner.client->setup(deployment_config_()), 0);
     auto& rc = *owner.client;
     UUID mapped{1, 2};
     UUID absent{3, 4};
@@ -943,7 +943,7 @@ TEST_F(RealClientDeploymentTest, PingCountsArePerClient) {
 // including when the wait times out.
 TEST_F(RealClientDeploymentTest, PingNotBlockedByConcurrentReader) {
     ClientOwner owner;
-    ASSERT_EQ(owner.client->setup(DeploymentConfig()), 0);
+    ASSERT_EQ(owner.client->setup(deployment_config_()), 0);
     auto& rc = *owner.client;
     UUID id{7, 8};
 
@@ -966,16 +966,16 @@ TEST_F(RealClientDeploymentTest, PingNotBlockedByConcurrentReader) {
 // Each thread owns its UUID, so its expected mapping count is deterministic.
 TEST_F(RealClientDeploymentTest, PingConcurrentWithMapMutation) {
     ClientOwner owner;
-    ASSERT_EQ(owner.client->setup(DeploymentConfig()), 0);
+    ASSERT_EQ(owner.client->setup(deployment_config_()), 0);
     auto& rc = *owner.client;
-    constexpr int kThreads = 8;
-    constexpr int kIters = 2000;
+    constexpr int THREADS = 8;
+    constexpr int ITERS = 2000;
 
     std::vector<std::thread> threads;
-    for (int t = 0; t < kThreads; ++t) {
+    for (int t = 0; t < THREADS; ++t) {
         threads.emplace_back([&rc, t] {
             UUID id{static_cast<uint64_t>(t), 0};
-            for (int i = 0; i < kIters; ++i) {
+            for (int i = 0; i < ITERS; ++i) {
                 if (i & 1) {
                     AddShmContext(rc, id, 1);
                 } else {
@@ -995,7 +995,7 @@ TEST_F(RealClientDeploymentTest, PingConcurrentWithMapMutation) {
 TEST_F(RealClientDeploymentTest,
        RejectedShmRegistrationClosesFdAndLeavesNoContext) {
     auto client = RealClient::create();
-    auto config = DeploymentConfig();
+    auto config = deployment_config_();
     ASSERT_EQ(client->setup(config), 0);
     std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::tmpfile(),
                                                             std::fclose);
@@ -1027,11 +1027,11 @@ TEST_F(RealClientDeploymentTest, CompetingShmPoolsPublishExactlyOne) {
     SharedFile file;
     ASSERT_NO_FATAL_FAILURE(file.Init());
     ClientOwner owner;
-    ASSERT_EQ(owner.client->setup(DeploymentConfig()), 0);
+    ASSERT_EQ(owner.client->setup(deployment_config_()), 0);
     const auto id = generate_uuid();
     auto attempt = [&](uint64_t base) {
         return RealClientTestHelper::MapShm(*owner.client, dup(file.fd()), base,
-                                            SharedFile::kSize, true, id);
+                                            SharedFile::TEST_SIZE, true, id);
     };
     auto first = std::async(std::launch::async, attempt, 0x100000);
     auto second = attempt(0x200000);
@@ -1058,7 +1058,7 @@ TEST_F(RealClientDeploymentTest, ShmBatchBoundsOnFirstLookupAndCacheHit) {
     SharedFile file;
     ASSERT_NO_FATAL_FAILURE(file.Init());
     ClientOwner owner;
-    ASSERT_EQ(owner.client->setup(DeploymentConfig()), 0);
+    ASSERT_EQ(owner.client->setup(deployment_config_()), 0);
     const auto id = generate_uuid();
     constexpr uint64_t base = 0x100000;
     constexpr size_t requested = 3073;
@@ -1066,7 +1066,7 @@ TEST_F(RealClientDeploymentTest, ShmBatchBoundsOnFirstLookupAndCacheHit) {
     // A regression must not submit huge transfers or touch invalid memory.
     RealClientTestHelper::MappedShm range;
     range.shm_buffer_ = file.data;
-    range.shm_size_ = SharedFile::kSize;
+    range.shm_size_ = SharedFile::TEST_SIZE;
     range.requested_size_ = requested;
     range.dummy_base_addr_ = base;
     ASSERT_EQ(range.translate(std::numeric_limits<uint64_t>::max() - 1, 4),
@@ -1081,7 +1081,7 @@ TEST_F(RealClientDeploymentTest, ShmBatchBoundsOnFirstLookupAndCacheHit) {
     auto* data = static_cast<char*>(file.data);
     std::memset(data + requested - 16, 'z', 16);
     auto writes = owner.client->batch_put_from_dummy_helper(
-        keys, addresses, sizes, LocalWriteConfig(), id);
+        keys, addresses, sizes, local_write_config_(), id);
     ASSERT_EQ(writes.size(), keys.size());
     ASSERT_TRUE(writes[0]);
     ASSERT_TRUE(writes[1]);
@@ -1108,7 +1108,7 @@ TEST_F(RealClientDeploymentTest, ShmBatchBoundsOnFirstLookupAndCacheHit) {
             bad_addresses[index] = address;
             bad_sizes[index] = length;
             expect_rejected(owner.client->batch_put_from_dummy_helper(
-                keys, bad_addresses, bad_sizes, LocalWriteConfig(), id));
+                keys, bad_addresses, bad_sizes, local_write_config_(), id));
             expect_rejected(owner.client->batch_get_into_dummy_helper(
                 keys, bad_addresses, bad_sizes, std::nullopt, id));
         };
@@ -1118,8 +1118,8 @@ TEST_F(RealClientDeploymentTest, ShmBatchBoundsOnFirstLookupAndCacheHit) {
         reject(std::numeric_limits<uint64_t>::max() - 1, 4);
         reject(base + 1, std::numeric_limits<size_t>::max());
     }
-    EXPECT_EQ(std::string(data + requested, SharedFile::kSize - requested),
-              std::string(SharedFile::kSize - requested, 0x5a));
+    EXPECT_EQ(std::string(data + requested, SharedFile::TEST_SIZE - requested),
+              std::string(SharedFile::TEST_SIZE - requested, 0x5a));
 
     // The cached segment can miss while another segment satisfies the range.
     SharedFile other;
@@ -1141,7 +1141,7 @@ TEST_F(RealClientDeploymentTest, TcpIgnoresMrLimitForPoolAndUserBuffer) {
     ASSERT_NO_FATAL_FAILURE(file.Init());
     ScopedMaxMrSize limit(1);
     ClientOwner owner;
-    auto config = DeploymentConfig();
+    auto config = deployment_config_();
     ASSERT_EQ(owner.client->setup(config), 0);
     auto native = RealClientTestHelper::NativeClient(*owner.client);
     auto& engine = *native->transfer_engine_;
@@ -1156,8 +1156,9 @@ TEST_F(RealClientDeploymentTest, TcpIgnoresMrLimitForPoolAndUserBuffer) {
                                             std::numeric_limits<size_t>::max()),
               invalid);
     EXPECT_EQ(owner.client->unregister_buffer(nullptr), invalid);
-    ASSERT_EQ(owner.client->register_buffer(file.data, SharedFile::kSize), 0);
-    ExpectRegistration(engine, file.data, SharedFile::kSize);
+    ASSERT_EQ(owner.client->register_buffer(file.data, SharedFile::TEST_SIZE),
+              0);
+    ExpectRegistration(engine, file.data, SharedFile::TEST_SIZE);
     ASSERT_EQ(owner.client->unregister_buffer(file.data), 0);
     ExpectRegistration(engine, file.data, 0);
     auto observer = native->transfer_engine_;
@@ -1231,7 +1232,7 @@ size_t QuarantineSize(RealClient& real) {
 TEST_F(RealClientDeploymentTest, ShmRetriesAfterClassicTcpUnregisterError) {
     ClientOwner owner;
     auto& real = *owner.client;
-    ASSERT_EQ(real.setup(DeploymentConfig()), 0);
+    ASSERT_EQ(real.setup(deployment_config_()), 0);
     auto service = RealClientTestHelper::NativeClient(real);
     auto engine = service->transfer_engine_;
     if (engine->isUsingTent()) {
@@ -1243,7 +1244,7 @@ TEST_F(RealClientDeploymentTest, ShmRetriesAfterClassicTcpUnregisterError) {
     ASSERT_NO_FATAL_FAILURE(mapping.Map(real, file));
     // An isolated TCP engine has no such registration. Its nonzero return
     // must not invalidate the original engine's still-registered address.
-    auto other = DeploymentConfig();
+    auto other = deployment_config_();
     ASSERT_NO_FATAL_FAILURE(BorrowTcpEngine(other));
     service->transfer_engine_ = other.transfer_engine;
     const auto result =
@@ -1257,7 +1258,7 @@ TEST_F(RealClientDeploymentTest, ShmRetriesAfterClassicTcpUnregisterError) {
     EXPECT_TRUE(replay);
     unsigned char resident;
     ASSERT_EQ(mincore(mapping.address, 1, &resident), 0);
-    ExpectRegistration(*engine, mapping.address, SharedFile::kSize);
+    ExpectRegistration(*engine, mapping.address, SharedFile::TEST_SIZE);
     EXPECT_TRUE(RealClientTestHelper::ShmMappingsEmpty(*mapping.context));
     {
         MutexLocker lock(&RealClientTestHelper::QuarantineMutex(real));
@@ -1273,7 +1274,7 @@ TEST_F(RealClientDeploymentTest, ShmRetriesAfterClassicTcpUnregisterError) {
 
 TEST_F(RealClientDeploymentTest, ShmDetachedOnErrorIsRetriedByRealOnly) {
     DummyDeployment deployment;
-    ASSERT_NO_FATAL_FAILURE(deployment.Init(DeploymentConfig()));
+    ASSERT_NO_FATAL_FAILURE(deployment.Init(deployment_config_()));
     auto& dummy = deployment.dummy;
     auto& real = *deployment.real.client;
     auto* helper = ShmHelper::getInstance();
@@ -1314,10 +1315,11 @@ TEST_F(RealClientDeploymentTest, ShmDetachedOnErrorIsRetriedByRealOnly) {
     unsigned char resident;
     EXPECT_EQ(mincore(address, 1, &resident), 0);
     const auto base = reinterpret_cast<uint64_t>(host);
-    EXPECT_FALSE(real.batch_put_from_dummy_helper({"late"}, {base}, {1},
-                                                  LocalWriteConfig(), id)[0]);
+    EXPECT_FALSE(real.batch_put_from_dummy_helper(
+        {"late"}, {base}, {1}, local_write_config_(), id)[0]);
     const std::string value = "other";
-    EXPECT_TRUE(real.put_dummy_helper("other", value, LocalWriteConfig(), id));
+    EXPECT_TRUE(
+        real.put_dummy_helper("other", value, local_write_config_(), id));
 
     // The same Dummy address can be mapped again while the old Real
     // address is still registered with TE.
@@ -1349,7 +1351,7 @@ TEST_F(RealClientDeploymentTest, ShmUnconfirmedUnregisterKeepsDummyFlag) {
     ASSERT_FALSE(early);
     EXPECT_EQ(early.error(), ErrorCode::RPC_FAIL);
 
-    ASSERT_NO_FATAL_FAILURE(deployment.Init(DeploymentConfig()));
+    ASSERT_NO_FATAL_FAILURE(deployment.Init(deployment_config_()));
     auto* host = deployment.host_buffer;
     auto shm = ShmHelper::getInstance()->get_shm(host);
     ASSERT_NE(shm, nullptr);
@@ -1367,7 +1369,7 @@ TEST_F(RealClientDeploymentTest, ShmUnconfirmedUnregisterKeepsDummyFlag) {
 
 TEST_F(RealClientDeploymentTest, DummyCloseReportsFailureAndRealRetriesUnmap) {
     DummyDeployment deployment;
-    ASSERT_NO_FATAL_FAILURE(deployment.Init(DeploymentConfig()));
+    ASSERT_NO_FATAL_FAILURE(deployment.Init(deployment_config_()));
     auto& real = *deployment.real.client;
     auto& dummy = deployment.dummy;
     auto [id, context] = deployment.GetDummyContext(2);
@@ -1401,7 +1403,7 @@ TEST_F(RealClientDeploymentTest, DummyCloseReportsFailureAndRealRetriesUnmap) {
 
 TEST_F(RealClientDeploymentTest, DummyRemountsWhileOldPoolIsQuarantined) {
     DummyDeployment deployment;
-    ASSERT_NO_FATAL_FAILURE(deployment.Init(DeploymentConfig()));
+    ASSERT_NO_FATAL_FAILURE(deployment.Init(deployment_config_()));
     auto& real = *deployment.real.client;
     auto& dummy = deployment.dummy;
     auto [id, old] = deployment.GetDummyContext(2);
@@ -1435,7 +1437,7 @@ TEST_F(RealClientDeploymentTest, DummyRemountsWhileOldPoolIsQuarantined) {
     ASSERT_NE(new_pool, fault.address);
     const std::string value = "remounted";
     auto write = [&] {
-        return dummy.put("remount", value, LocalWriteConfig());
+        return dummy.put("remount", value, local_write_config_());
     };
     std::future<int> result;
     {
@@ -1451,7 +1453,7 @@ TEST_F(RealClientDeploymentTest, DummyRemountsWhileOldPoolIsQuarantined) {
     EXPECT_EQ(QuarantineSize(real), 0u);
     auto service = RealClientTestHelper::NativeClient(real);
     ExpectRegistration(*service->transfer_engine_, new_pool, fault.length);
-    EXPECT_EQ(dummy.put("after_retry", value, LocalWriteConfig()), 0);
+    EXPECT_EQ(dummy.put("after_retry", value, local_write_config_()), 0);
 }
 
 TEST_F(RealClientDeploymentTest, PendingShmDoesNotFailAnotherClientCleanup) {
@@ -1459,7 +1461,7 @@ TEST_F(RealClientDeploymentTest, PendingShmDoesNotFailAnotherClientCleanup) {
     ASSERT_NO_FATAL_FAILURE(file.Init());
     ClientOwner owner;
     auto& real = *owner.client;
-    ASSERT_EQ(real.setup(DeploymentConfig()), 0);
+    ASSERT_EQ(real.setup(deployment_config_()), 0);
     TestMapping first{0x100000}, other{0x200000};
     ASSERT_NO_FATAL_FAILURE(first.Map(real, file));
     ASSERT_NO_FATAL_FAILURE(other.Map(real, file));
@@ -1479,7 +1481,7 @@ TEST_F(RealClientDeploymentTest, ShmCloseRetriesEarlierUnregisterFailure) {
     ASSERT_NO_FATAL_FAILURE(file.Init());
     ClientOwner owner;
     auto& real = *owner.client;
-    auto config = DeploymentConfig();
+    auto config = deployment_config_();
     ASSERT_NO_FATAL_FAILURE(BorrowTcpEngine(config));
     ASSERT_EQ(real.setup(config), 0);
     TestMapping pool{0x100000};
@@ -1501,9 +1503,9 @@ TEST_F(RealClientDeploymentTest, ShmCloseRetriesEarlierUnregisterFailure) {
     ASSERT_NO_FATAL_FAILURE(pool.Map(real, file, true));
     ASSERT_NE(pool.address, address);
     EXPECT_EQ(real.ping(pool.id).value().mapped_shm_count, 1u);
-    ExpectRegistration(*config.transfer_engine, address, SharedFile::kSize);
+    ExpectRegistration(*config.transfer_engine, address, SharedFile::TEST_SIZE);
     ExpectRegistration(*config.transfer_engine, pool.address,
-                       SharedFile::kSize);
+                       SharedFile::TEST_SIZE);
 
     std::weak_ptr<ClientServiceImpl> lifetime = service;
     service.reset();
@@ -1516,7 +1518,7 @@ TEST_F(RealClientDeploymentTest, ShmCloseRetriesEarlierUnregisterFailure) {
 TEST_F(RealClientDeploymentTest, ShmCloseFailureDoesNotKeepServiceAlive) {
     SharedFile file;
     ASSERT_NO_FATAL_FAILURE(file.Init());
-    auto config = DeploymentConfig();
+    auto config = deployment_config_();
     config.local_buffer_size = 0;
     ASSERT_NO_FATAL_FAILURE(BorrowTcpEngine(config));
     auto real = RealClient::create();
@@ -1541,21 +1543,21 @@ TEST_F(RealClientDeploymentTest, ShmCloseFailureDoesNotKeepServiceAlive) {
     EXPECT_EQ(real->wait_dummy_rpc_server(), toInt(ErrorCode::INTERNAL_ERROR));
     real.reset();
 
-    ExpectRegistration(*config.transfer_engine, address, SharedFile::kSize);
+    ExpectRegistration(*config.transfer_engine, address, SharedFile::TEST_SIZE);
     unsigned char resident;
     ASSERT_EQ(mincore(address, 1, &resident), 0);
     ASSERT_EQ(config.transfer_engine->unregisterLocalMemory(address, true), 0);
-    EXPECT_EQ(munmap(address, SharedFile::kSize), 0);
+    EXPECT_EQ(munmap(address, SharedFile::TEST_SIZE), 0);
 }
 
 TEST_F(RealClientDeploymentTest, RealAndDummyRespectLogicalShmBounds) {
     DummyDeployment deployment;
-    ASSERT_NO_FATAL_FAILURE(deployment.Init(DeploymentConfig()));
+    ASSERT_NO_FATAL_FAILURE(deployment.Init(deployment_config_()));
     auto& dummy = deployment.dummy;
     auto& real = *deployment.real.client;
     auto native = RealClientTestHelper::NativeClient(real);
-    auto* buffer =
-        reinterpret_cast<char*>(dummy.alloc_from_mem_pool(SharedFile::kSize));
+    auto* buffer = reinterpret_cast<char*>(
+        dummy.alloc_from_mem_pool(SharedFile::TEST_SIZE));
     ASSERT_NE(buffer, nullptr);
     auto shm = ShmHelper::getInstance()->get_shm(buffer);
     ASSERT_NE(shm, nullptr);
@@ -1595,7 +1597,7 @@ TEST_F(RealClientDeploymentTest, RealAndDummyRespectLogicalShmBounds) {
 }
 
 TEST_F(RealClientDeploymentTest, FailedLocalPoolRegistrationRejectsSetup) {
-    auto config = DeploymentConfig();
+    auto config = deployment_config_();
     ASSERT_NO_FATAL_FAILURE(BorrowTcpEngine(config));
     {
         P2PClientService service(config.metadata_connstring, 0, false, {},
@@ -1610,15 +1612,15 @@ TEST_F(RealClientDeploymentTest, FailedLocalPoolRegistrationRejectsSetup) {
 }
 
 TEST_F(RealClientDeploymentTest, IpcRecoveryAndClose) {
-    CheckIpcRecovery(DeploymentConfig(), LocalWriteConfig());
+    CheckIpcRecovery(deployment_config_(), local_write_config_());
 }
 
 TEST_F(RealClientDeploymentTest, UnmapWaitsForContext) {
     PausedReadMaster master(master_.GetWrapped());
     ASSERT_TRUE(master.Start());
-    auto config = DeploymentConfig();
+    auto config = deployment_config_();
     config.master_server_entry = master.Address();
-    CheckUnmapWaitsForContext(config, LocalWriteConfig(), master);
+    CheckUnmapWaitsForContext(config, local_write_config_(), master);
 }
 
 TEST_F(RealClientDeploymentTest, DeploymentModeIsIndependentOfReadiness) {
@@ -1634,7 +1636,7 @@ TEST_F(RealClientDeploymentTest, DeploymentModeIsIndependentOfReadiness) {
     ASSERT_FALSE(ping);
     EXPECT_EQ(ping.error(), ErrorCode::INTERNAL_ERROR);
 
-    ASSERT_EQ(owner.client->setup(DeploymentConfig()), 0);
+    ASSERT_EQ(owner.client->setup(deployment_config_()), 0);
     EXPECT_EQ(owner.client->deployment_mode(), expected_mode);
     EXPECT_TRUE(owner.client->is_initialized());
     readiness = owner.client->service_ready_internal();
@@ -1706,10 +1708,11 @@ class PausedDummyRead {
           released_(release.get_future()) {}
 
     int64_t Read() {
-        if (!after_native_) Pause();
+        if (!after_native_) pause_();
         auto result = client_.batch_get_into_dummy_helper(
-            {"drain_key"}, {0x100000}, {SharedFile::kSize}, std::nullopt, id_);
-        if (after_native_) Pause();
+            {"drain_key"}, {0x100000}, {SharedFile::TEST_SIZE}, std::nullopt,
+            id_);
+        if (after_native_) pause_();
         EXPECT_EQ(result.size(), 1);
         int64_t value = toInt(ErrorCode::INTERNAL_ERROR);
         if (result.size() == 1) {
@@ -1728,7 +1731,7 @@ class PausedDummyRead {
     std::promise<int64_t> finished;
 
    private:
-    void Pause() {
+    void pause_() {
         reached.set_value();
         released_.wait();
     }
@@ -1827,8 +1830,8 @@ void CheckDummyRpcDrain(ClientConfig config, const WriteConfig& write_config,
             const int rejected_fd = dup(file.fd());
             ASSERT_GE(rejected_fd, 0);
             expect_shutdown(RealClientTestHelper::MapShm(
-                *owner.client, rejected_fd, 0x100000, SharedFile::kSize, false,
-                id));
+                *owner.client, rejected_fd, 0x100000, SharedFile::TEST_SIZE,
+                false, id));
             ExpectFdConsumed(rejected_fd, original);
             EXPECT_EQ(RealClientTestHelper::FindShmContext(*owner.client, id),
                       context);
@@ -1846,8 +1849,8 @@ void CheckDummyRpcDrain(ClientConfig config, const WriteConfig& write_config,
             EXPECT_EQ(late_writes.size(), 1);
             for (const auto& result : late_writes) expect_shutdown(result);
             auto late_reads = owner.client->batch_get_into_dummy_helper(
-                {"drain_key"}, {0x100000}, {SharedFile::kSize}, std::nullopt,
-                id);
+                {"drain_key"}, {0x100000}, {SharedFile::TEST_SIZE},
+                std::nullopt, id);
             EXPECT_EQ(late_reads.size(), 1);
             for (const auto& result : late_reads) expect_shutdown(result);
             expect_shutdown(
@@ -1858,7 +1861,7 @@ void CheckDummyRpcDrain(ClientConfig config, const WriteConfig& write_config,
                     // All temporary write buffers must have been returned.
                     auto whole_pool =
                         context->client_buffer_allocator_->allocate(
-                            SharedFile::kSize);
+                            SharedFile::TEST_SIZE);
                     EXPECT_TRUE(whole_pool.has_value());
                 }
             }
@@ -1879,8 +1882,9 @@ void CheckDummyRpcDrain(ClientConfig config, const WriteConfig& write_config,
                   value);
     } else {
         EXPECT_EQ(finished.get(), toInt(ErrorCode::SHUTTING_DOWN));
-        EXPECT_EQ(std::string(static_cast<char*>(file.data), SharedFile::kSize),
-                  std::string(SharedFile::kSize, 0x5a));
+        EXPECT_EQ(
+            std::string(static_cast<char*>(file.data), SharedFile::TEST_SIZE),
+            std::string(SharedFile::TEST_SIZE, 0x5a));
     }
     EXPECT_TRUE(native_lifetime.expired());
     EXPECT_TRUE(context->mapped_shms_.empty());
@@ -1897,7 +1901,7 @@ void CheckDummyRpcDrain(ClientConfig config, const WriteConfig& write_config,
 
 TEST_F(RealClientDeploymentTest, ByteBatchFailureReleasesAllTemporaryBuffers) {
     ClientOwner owner;
-    auto config = DeploymentConfig();
+    auto config = deployment_config_();
     config.enable_metric_collection = true;
     auto& real = *owner.client;
     ASSERT_EQ(real.setup(config), 0);
@@ -1905,7 +1909,7 @@ TEST_F(RealClientDeploymentTest, ByteBatchFailureReleasesAllTemporaryBuffers) {
     ASSERT_NE(service, nullptr);
     ASSERT_NE(service->GetMetrics(), nullptr);
     auto& metrics = service->GetMetrics()->total_request;
-    const auto local = LocalWriteConfig();
+    const auto local = local_write_config_();
     const std::string full(config.local_buffer_size, 'a');
     const std::string next = "second value";
     const std::vector<std::string> keys{"first", "second"};
@@ -1929,7 +1933,7 @@ TEST_F(RealClientDeploymentTest, ByteBatchFailureReleasesAllTemporaryBuffers) {
 
 TEST_F(RealClientDeploymentTest, BatchPutConcatenatesVariableLengthParts) {
     ClientOwner owner;
-    auto config = DeploymentConfig();
+    auto config = deployment_config_();
     config.start_local_only = true;
     ASSERT_EQ(owner.client->setup(config), 0);
     auto service = RealClientTestHelper::NativeClient(*owner.client);
@@ -1940,7 +1944,7 @@ TEST_F(RealClientDeploymentTest, BatchPutConcatenatesVariableLengthParts) {
     const std::span<const char> second[] = {b};
     const ClientServiceImpl::ValueParts values[] = {first, second};
     auto writes =
-        service->BatchPut({"first", "second"}, values, LocalWriteConfig());
+        service->BatchPut({"first", "second"}, values, local_write_config_());
     ASSERT_EQ(writes.size(), 2u);
     ASSERT_TRUE(writes[0]);
     ASSERT_TRUE(writes[1]);
@@ -1957,7 +1961,7 @@ TEST_F(RealClientDeploymentTest, BatchPutConcatenatesVariableLengthParts) {
 
 TEST_F(RealClientDeploymentTest, MetadataBatchAbortsOnAllocationFailure) {
     ClientOwner owner;
-    auto config = DeploymentConfig();
+    auto config = deployment_config_();
     config.start_local_only = true;
     config.enable_metric_collection = true;
     auto& real = *owner.client;
@@ -1968,7 +1972,7 @@ TEST_F(RealClientDeploymentTest, MetadataBatchAbortsOnAllocationFailure) {
     const std::string value = "data";
     // The second value fits by itself but not while the first is held.
     const std::string too_big(config.local_buffer_size - header.size(), 'x');
-    const auto local = LocalWriteConfig();
+    const auto local = local_write_config_();
     auto results = real.batch_put_with_metadata(
         keys, {header, header, header},
         {value, too_big, std::span<const char>{}}, local);
@@ -2023,7 +2027,7 @@ TEST_F(RealClientDeploymentTest, DummyBytesUseShmWhenTheRealPoolIsFull) {
     const auto id = generate_uuid();
     ClientOwner owner;
     auto& real = *owner.client;
-    auto config = DeploymentConfig();
+    auto config = deployment_config_();
     config.start_local_only = true;
     config.ipc_socket_path = "ipc_external_pool_" + std::to_string(id.first);
     ASSERT_EQ(real.setup(config), 0);
@@ -2038,7 +2042,7 @@ TEST_F(RealClientDeploymentTest, DummyBytesUseShmWhenTheRealPoolIsFull) {
     ASSERT_TRUE(held);
     const std::string value = "SHM data";
     const std::span<const char> bytes(value);
-    const auto local = LocalWriteConfig();
+    const auto local = local_write_config_();
     EXPECT_EQ(real.put("full", bytes, local), toInt(ErrorCode::INVALID_PARAMS));
     ASSERT_TRUE(real.put_dummy_helper("single", bytes, local, id));
     ASSERT_TRUE(real.put_batch_dummy_helper({"batch"}, {bytes}, local, id));
@@ -2055,7 +2059,7 @@ TEST_F(RealClientDeploymentTest, DummyBytesUseShmWhenTheRealPoolIsFull) {
     ASSERT_TRUE(batch[2]);
     ASSERT_TRUE(real.unmap_shm_internal(id));
     // Overwrite the backing file after detachment. Replies own their bytes.
-    std::memset(file.data, 0, SharedFile::kSize);
+    std::memset(file.data, 0, SharedFile::TEST_SIZE);
     EXPECT_EQ(*result, value + value);
     EXPECT_EQ(*batch[0], value);
     EXPECT_EQ(*batch[2], value);
@@ -2064,12 +2068,12 @@ TEST_F(RealClientDeploymentTest, DummyBytesUseShmWhenTheRealPoolIsFull) {
 TEST_F(RealClientDeploymentTest,
        CloseBeforeAdmissionRejectsBytesAndKeepsReadHandle) {
     ClientOwner owner;
-    auto config = DeploymentConfig();
+    auto config = deployment_config_();
     config.enable_metric_collection = true;
     auto& real = *owner.client;
     ASSERT_EQ(real.setup(config), 0);
     const std::string value = "still readable after close";
-    const auto local = LocalWriteConfig();
+    const auto local = local_write_config_();
     ASSERT_EQ(real.put("before", value, local), 0);
     auto handle = real.get_buffer("before");
     ASSERT_NE(handle, nullptr);
@@ -2119,7 +2123,7 @@ TEST_F(RealClientDeploymentTest, OnlyServiceCountsAndDrainsRealRead) {
     PausedReadMaster master(master_.GetWrapped());
     ASSERT_TRUE(master.Start());
     ClientOwner owner;
-    auto config = DeploymentConfig();
+    auto config = deployment_config_();
     config.master_server_entry = master.Address();
     config.enable_metric_collection = true;
     auto& real = *owner.client;
@@ -2128,7 +2132,7 @@ TEST_F(RealClientDeploymentTest, OnlyServiceCountsAndDrainsRealRead) {
     ASSERT_NE(native, nullptr);
     ASSERT_NE(native->GetMetrics(), nullptr);
     auto& inflight = native->GetMetrics()->total_request.inflight;
-    auto invalid = LocalWriteConfig();
+    auto invalid = local_write_config_();
     invalid.local_write_waterline = 0.0;
     EXPECT_EQ(real.put("invalid", std::string("payload"), invalid),
               toInt(ErrorCode::INVALID_PARAMS));
@@ -2178,7 +2182,7 @@ TEST_F(RealClientDeploymentTest, CloseKeepsShmUntilPendingRpcLeaves) {
     const auto id = generate_uuid();
     ClientOwner owner;
     auto& real = *owner.client;
-    auto config = DeploymentConfig();
+    auto config = deployment_config_();
     config.start_local_only = true;
     config.enable_metric_collection = true;
     config.ipc_socket_path = "ipc_lookup_" + std::to_string(id.first);
@@ -2198,7 +2202,7 @@ TEST_F(RealClientDeploymentTest, CloseKeepsShmUntilPendingRpcLeaves) {
     std::unique_lock<SharedMutex> pause(context->mutex_);
     const auto owners = context.use_count();
     auto read = std::async(std::launch::async, [&] {
-        return peer.Read({"late"}, {0x100000}, {SharedFile::kSize}, id);
+        return peer.Read({"late"}, {0x100000}, {SharedFile::TEST_SIZE}, id);
     });
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -2231,35 +2235,35 @@ TEST_F(RealClientDeploymentTest, CloseKeepsShmUntilPendingRpcLeaves) {
         EXPECT_EQ(response->front().error(), ErrorCode::SHUTTING_DOWN);
     }
     EXPECT_TRUE(RealClientTestHelper::ShmMappingsEmpty(*context));
-    EXPECT_EQ(std::string(static_cast<char*>(file.data), SharedFile::kSize),
-              std::string(SharedFile::kSize, 0x5a));
+    EXPECT_EQ(std::string(static_cast<char*>(file.data), SharedFile::TEST_SIZE),
+              std::string(SharedFile::TEST_SIZE, 0x5a));
 }
 
 TEST_F(RealClientDeploymentTest, DummyRpcStopWaitsBeforeNativeEntry) {
-    CheckDummyRpcDrain(DeploymentConfig(), LocalWriteConfig(), false);
+    CheckDummyRpcDrain(deployment_config_(), local_write_config_(), false);
 }
 
 TEST_F(RealClientDeploymentTest, DummyRpcStopWaitsAfterNativeReturn) {
-    CheckDummyRpcDrain(DeploymentConfig(), LocalWriteConfig(), true);
+    CheckDummyRpcDrain(deployment_config_(), local_write_config_(), true);
 }
 
 TEST_F(RealClientDeploymentTest, DummyGetIntoRespectsCapacityAndShmBounds) {
     DummyDeployment deployment;
-    ASSERT_NO_FATAL_FAILURE(deployment.Init(DeploymentConfig()));
+    ASSERT_NO_FATAL_FAILURE(deployment.Init(deployment_config_()));
     auto& dummy = deployment.dummy;
     const std::string key = "dummy_get_into";
     const std::string value(512, 'v');
-    ASSERT_EQ(dummy.put(key, value, LocalWriteConfig()), 0);
+    ASSERT_EQ(dummy.put(key, value, local_write_config_()), 0);
 
-    auto* buffer =
-        reinterpret_cast<char*>(dummy.alloc_from_mem_pool(SharedFile::kSize));
+    auto* buffer = reinterpret_cast<char*>(
+        dummy.alloc_from_mem_pool(SharedFile::TEST_SIZE));
     ASSERT_NE(buffer, nullptr);
     auto shm = ShmHelper::getInstance()->get_shm(buffer);
     ASSERT_NE(shm, nullptr);
     // Model page padding even on hosts without HugeTLB pages.
     constexpr size_t requested = 3073;
     shm->requested_size = requested;
-    const std::string sentinel(SharedFile::kSize, 0x5a);
+    const std::string sentinel(SharedFile::TEST_SIZE, 0x5a);
     std::memcpy(buffer, sentinel.data(), sentinel.size());
     const int invalid = toInt(ErrorCode::INVALID_PARAMS);
     ASSERT_EQ(dummy.get_into(key, buffer, value.size()), invalid);
@@ -2293,7 +2297,7 @@ TEST_F(RealClientDeploymentTest, DummyGetIntoRespectsCapacityAndShmBounds) {
 }
 
 TEST_F(RealClientDeploymentTest, DummyGetIntoForwardsReadConfig) {
-    auto config = DeploymentConfig();
+    auto config = deployment_config_();
     ClientOwner peer;
     ASSERT_EQ(peer.client->setup(config), 0);
     DummyDeployment deployment;
@@ -2309,7 +2313,7 @@ TEST_F(RealClientDeploymentTest, DummyGetIntoForwardsReadConfig) {
     // Seed only the priority-100 peer so a local hit cannot bypass filtering.
     const std::string key = "dummy_remote_get_into";
     const std::string value = "remote";
-    ASSERT_EQ(peer.client->put(key, value, LocalWriteConfig()), 0);
+    ASSERT_EQ(peer.client->put(key, value, local_write_config_()), 0);
     auto& dummy = deployment.dummy;
     auto* target = deployment.host_buffer;
     ASSERT_EQ(dummy.get_into(key, target, 64),
@@ -2347,9 +2351,9 @@ TEST(DummyGetIntoTest, RejectsMalformedBatchReplies) {
 
 TEST_F(RealClientDeploymentTest, DummyPutFromKeepsExistingLocalValue) {
     DummyDeployment deployment;
-    ASSERT_NO_FATAL_FAILURE(deployment.Init(DeploymentConfig()));
+    ASSERT_NO_FATAL_FAILURE(deployment.Init(deployment_config_()));
     auto& dummy = deployment.dummy;
-    const auto local = LocalWriteConfig();
+    const auto local = local_write_config_();
     const std::string key = "dummy_put_from";
     const std::string first = "first_value";
     const std::string second = "second_value_longer";
@@ -2366,16 +2370,16 @@ TEST_F(RealClientDeploymentTest, DummyPutFromKeepsExistingLocalValue) {
 
 TEST_F(RealClientDeploymentTest, DummyPutFromChecksLengthAndShmBounds) {
     DummyDeployment deployment;
-    ASSERT_NO_FATAL_FAILURE(deployment.Init(DeploymentConfig()));
+    ASSERT_NO_FATAL_FAILURE(deployment.Init(deployment_config_()));
     auto& dummy = deployment.dummy;
-    auto* buffer =
-        reinterpret_cast<char*>(dummy.alloc_from_mem_pool(SharedFile::kSize));
+    auto* buffer = reinterpret_cast<char*>(
+        dummy.alloc_from_mem_pool(SharedFile::TEST_SIZE));
     ASSERT_NE(buffer, nullptr);
     auto shm = ShmHelper::getInstance()->get_shm(buffer);
     ASSERT_NE(shm, nullptr);
     constexpr size_t requested = 3073;
     shm->requested_size = requested;
-    const auto local = LocalWriteConfig();
+    const auto local = local_write_config_();
     const int invalid = toInt(ErrorCode::INVALID_PARAMS);
     const std::string key = "dummy_put_from_invalid";
     ASSERT_EQ(dummy.put_from(key, buffer, 1, local), invalid);
@@ -2397,7 +2401,7 @@ TEST_F(RealClientDeploymentTest, DummyPutFromChecksLengthAndShmBounds) {
 }
 
 TEST_F(RealClientDeploymentTest, DummyPutFromForwardsWriteConfig) {
-    auto config = DeploymentConfig();
+    auto config = deployment_config_();
     ClientOwner peer;
     auto peer_config = config;
     peer_config.tiered_backend_config["tiers"][0]["tags"].append("peer");
@@ -2435,7 +2439,7 @@ TEST_F(RealClientDeploymentTest, DummyPutFromForwardsWriteConfig) {
     filtered.tag_filters = {"peer"};
     EXPECT_EQ(dummy.put_from("filtered", source, value.size(), filtered),
               toInt(ErrorCode::NO_AVAILABLE_CANDIDATE));
-    auto invalid = LocalWriteConfig();
+    auto invalid = local_write_config_();
     invalid.local_write_waterline = 0.0;
     EXPECT_EQ(dummy.put_from("invalid", source, value.size(), invalid),
               toInt(ErrorCode::INVALID_PARAMS));
@@ -2463,7 +2467,7 @@ TEST(DummyPutFromTest, ReturnsFirstBatchResultOrMinusOne) {
 }
 
 TEST_F(RealClientDeploymentTest, DummyBatchIoUsesCurrentRealClientConfig) {
-    const auto config = DeploymentConfig();
+    const auto config = deployment_config_();
     ClientOwner peer;
     ASSERT_EQ(peer.client->setup(config), 0);
     DummyDeployment deployment;
@@ -2533,13 +2537,13 @@ TEST_F(RealClientDeploymentTest, DummyBatchIoUsesCurrentRealClientConfig) {
 TEST_F(RealClientDeploymentTest, CloseDrainsNativeReadBeforeStoppingDummyRpc) {
     PausedReadMaster master(master_.GetWrapped());
     ASSERT_TRUE(master.Start());
-    auto config = DeploymentConfig();
+    auto config = deployment_config_();
     config.master_server_entry = master.Address();
     DummyDeployment deployment;
     ASSERT_NO_FATAL_FAILURE(deployment.Init(config));
     auto& real = *deployment.real.client;
     auto& dummy = deployment.dummy;
-    const auto local = LocalWriteConfig();
+    const auto local = local_write_config_();
     const std::string part = "part";
     // Exercise both write RPCs before shutdown and again during drain.
     ASSERT_EQ(dummy.put_parts("parts", {part, part}, local), 0);
@@ -2550,7 +2554,7 @@ TEST_F(RealClientDeploymentTest, CloseDrainsNativeReadBeforeStoppingDummyRpc) {
     auto read = std::async(std::launch::async, [&] {
         return dummy.batch_get_into({"paused_read"},
                                     {deployment.host_buffer + part.size()},
-                                    {SharedFile::kSize - part.size()});
+                                    {SharedFile::TEST_SIZE - part.size()});
     });
     if (!master.WaitForRead()) {
         master.Release();
@@ -2590,15 +2594,15 @@ TEST_F(RealClientDeploymentTest, CloseDrainsNativeReadBeforeStoppingDummyRpc) {
     // The key is absent. RPC shutdown may also discard the response. This
     // checks drain ordering, not SHM lifetime during a successful transfer.
     EXPECT_LT(results.front(), 0);
-    EXPECT_EQ(std::string(deployment.host_buffer, SharedFile::kSize),
-              std::string(SharedFile::kSize, 0x5a));
+    EXPECT_EQ(std::string(deployment.host_buffer, SharedFile::TEST_SIZE),
+              std::string(SharedFile::TEST_SIZE, 0x5a));
 }
 
 TEST_F(RealClientDeploymentTest,
        SameDummyRunsReadsWritesAndQueriesConcurrently) {
     PausedReadMaster master(master_.GetWrapped());
     ASSERT_TRUE(master.Start());
-    auto config = DeploymentConfig();
+    auto config = deployment_config_();
     config.master_server_entry = master.Address();
     DummyDeployment deployment;
     ASSERT_NO_FATAL_FAILURE(deployment.Init(config));
@@ -2610,7 +2614,7 @@ TEST_F(RealClientDeploymentTest,
     const std::string seed(64, 'r'), written(64, 'w');
     std::memcpy(source, seed.data(), seed.size());
     std::memcpy(write_source, written.data(), written.size());
-    const auto write_config = LocalWriteConfig();
+    const auto write_config = local_write_config_();
     ASSERT_EQ(
         dummy.batch_put_from({"seed"}, {source}, {seed.size()}, write_config),
         std::vector<int>{0});
@@ -2685,21 +2689,21 @@ TEST_F(RealClientDeploymentTest,
 }
 
 TEST_F(RealClientDeploymentTest, IpcStopWithoutConnections) {
-    CheckIpcStop(DeploymentConfig(), false, false);
+    CheckIpcStop(deployment_config_(), false, false);
 }
 
 TEST_F(RealClientDeploymentTest, IpcStopWithEmptyRequest) {
-    CheckIpcStop(DeploymentConfig(), true, false);
+    CheckIpcStop(deployment_config_(), true, false);
 }
 
 TEST_F(RealClientDeploymentTest, IpcStopWithPartialRequest) {
-    CheckIpcStop(DeploymentConfig(), true, true);
+    CheckIpcStop(deployment_config_(), true, true);
 }
 
 TEST_F(RealClientDeploymentTest, CloseWaitsForRegisteredShmPublication) {
     SharedFile file;
     ASSERT_NO_FATAL_FAILURE(file.Init());
-    auto config = DeploymentConfig();
+    auto config = deployment_config_();
     ASSERT_NO_FATAL_FAILURE(BorrowTcpEngine(config));
     const auto id = generate_uuid();
     config.ipc_socket_path = "ipc_publish_" + std::to_string(getpid()) + "_" +
@@ -2720,8 +2724,8 @@ TEST_F(RealClientDeploymentTest, CloseWaitsForRegisteredShmPublication) {
     // after mmap and TE registration. No production test hook is required.
     std::shared_lock<SharedMutex> pause_publish(
         RealClientTestHelper::ShmMutex(*owner.client));
-    ShmRegisterRequest request{id.first, id.second, 0x100000, SharedFile::kSize,
-                               false};
+    ShmRegisterRequest request{id.first, id.second, 0x100000,
+                               SharedFile::TEST_SIZE, false};
     ASSERT_NO_FATAL_FAILURE(
         SendRegistrationRequest(peer.fd, file.fd(), request, sizeof(request)));
     uint64_t registered_addr = 0;
@@ -2736,7 +2740,7 @@ TEST_F(RealClientDeploymentTest, CloseWaitsForRegisteredShmPublication) {
         std::vector<SegmentBufferInfo> current;
         ASSERT_EQ(observer->getSegmentBuffers(LOCAL_SEGMENT_ID, current), 0);
         for (const auto& buffer : current) {
-            if (buffer.length == SharedFile::kSize &&
+            if (buffer.length == SharedFile::TEST_SIZE &&
                 std::none_of(
                     before.begin(), before.end(),
                     [&](const auto& old) { return old.addr == buffer.addr; })) {
@@ -2776,7 +2780,7 @@ TEST_F(RealClientDeploymentTest, CloseWaitsForRegisteredShmPublication) {
 TEST_F(RealClientDeploymentTest, RpcWaitReturnsAfterShmCleanup) {
     SharedFile file;
     ASSERT_NO_FATAL_FAILURE(file.Init());
-    auto config = DeploymentConfig();
+    auto config = deployment_config_();
     const auto id = generate_uuid();
     config.ipc_socket_path =
         "ipc_wait_" + std::to_string(getpid()) + "_" + std::to_string(id.first);
@@ -2815,7 +2819,7 @@ TEST_F(RealClientDeploymentTest, RpcBindFailureClosesClient) {
     auto exited = occupied.async_start();
     ASSERT_FALSE(exited.hasResult());
     const auto rpc_port = occupied.port();
-    auto config = DeploymentConfig();
+    auto config = deployment_config_();
     const auto id = generate_uuid();
     config.ipc_socket_path = "ipc_rollback_" + std::to_string(getpid()) + "_" +
                              std::to_string(id.first);

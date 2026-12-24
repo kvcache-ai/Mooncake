@@ -48,10 +48,10 @@ class FixedDecayPolicy {
 
     // min(capacity * 10, UINT32_MAX), with saturating multiply.
     static FixedDecayPolicy FromCapacity(size_t capacity) {
-        constexpr size_t kMaxCap =
+        constexpr size_t MAX_CAP =
             std::numeric_limits<uint32_t>::max() / kDefaultSampleMultiplier;
         const uint32_t sample =
-            (capacity > kMaxCap)
+            (capacity > MAX_CAP)
                 ? std::numeric_limits<uint32_t>::max()
                 : static_cast<uint32_t>(capacity * kDefaultSampleMultiplier);
         return FixedDecayPolicy(sample);
@@ -83,7 +83,7 @@ class FrequencySketch {
     // threshold.
     void Increment(uint64_t key) {
         std::lock_guard<std::mutex> lock(mu_);
-        IncrementLocked(key);
+        increment_locked_(key);
     }
 
     // Fused Increment + Estimate: bump all 4 rows AND return the post-increment
@@ -93,20 +93,20 @@ class FrequencySketch {
         std::lock_guard<std::mutex> lock(mu_);
         bool added = false;
         uint32_t min_count = std::numeric_limits<uint32_t>::max();
-        for (int row = 0; row < kDepth; ++row) {
-            const Slot slot = Locate(key, row);
-            if (IncrementAt(slot.cell, slot.nibble)) {
+        for (int row = 0; row < DEPTH; ++row) {
+            const Slot slot = locate_(key, row);
+            if (increment_at_(slot.cell, slot.nibble)) {
                 added = true;
             }
-            min_count =
-                std::min<uint32_t>(min_count, CountAt(slot.cell, slot.nibble));
+            min_count = std::min<uint32_t>(min_count,
+                                           count_at_(slot.cell, slot.nibble));
         }
         if (added) {
             ++size_;
             if (size_ >= sample_size_) {
-                ResetLocked();
+                reset_locked_();
                 // The halving invalidated the counts read above; recompute.
-                return EstimateLocked(key);
+                return estimate_locked_(key);
             }
         }
         return min_count;
@@ -115,14 +115,14 @@ class FrequencySketch {
     // Count-Min estimate: min across the 4 rows. Range [0, 15].
     uint32_t Estimate(uint64_t key) const {
         std::lock_guard<std::mutex> lock(mu_);
-        return EstimateLocked(key);
+        return estimate_locked_(key);
     }
 
     // Halving decay: every nibble >>= 1; size_ is adjusted for lost odd low
     // bits before halving.
     void Reset() {
         std::lock_guard<std::mutex> lock(mu_);
-        ResetLocked();
+        reset_locked_();
     }
 
     // Observability / testing helpers.
@@ -154,9 +154,9 @@ class FrequencySketch {
     }
 
    private:
-    static constexpr int kDepth = 4;
-    static constexpr uint64_t kOneMask = 0x1111111111111111ULL;
-    static constexpr uint64_t kResetMask = 0x7777777777777777ULL;
+    static constexpr int DEPTH = 4;
+    static constexpr uint64_t ONE_MASK = 0x1111111111111111ULL;
+    static constexpr uint64_t RESET_MASK = 0x7777777777777777ULL;
 
     struct Slot {
         size_t cell;
@@ -168,8 +168,8 @@ class FrequencySketch {
     // within the row's 4-nibble slice; upper 62 bits select the 64-bit word,
     // avoiding bit-aliasing for power-of-2 table sizes and eliminating
     // cross-row self-collision even when table_.size() == 1.
-    Slot Locate(uint64_t key, int row) const {
-        const uint64_t h = Hash(key, row);
+    Slot locate_(uint64_t key, int row) const {
+        const uint64_t h = hash_(key, row);
         const uint8_t nibble =
             static_cast<uint8_t>((row << 2) | static_cast<int>(h & 3u));
         const size_t cell = static_cast<size_t>((h >> 2) % table_.size());
@@ -178,37 +178,37 @@ class FrequencySketch {
 
     // --- Internal, NON-locking primitives (caller must hold mu_). ---
 
-    void IncrementLocked(uint64_t key) {
+    void increment_locked_(uint64_t key) {
         bool added = false;
-        for (int row = 0; row < kDepth; ++row) {
-            const Slot slot = Locate(key, row);
-            if (IncrementAt(slot.cell, slot.nibble)) {
+        for (int row = 0; row < DEPTH; ++row) {
+            const Slot slot = locate_(key, row);
+            if (increment_at_(slot.cell, slot.nibble)) {
                 added = true;
             }
         }
         if (added) {
             ++size_;
             if (size_ >= sample_size_) {
-                ResetLocked();
+                reset_locked_();
             }
         }
     }
 
-    uint32_t EstimateLocked(uint64_t key) const {
+    uint32_t estimate_locked_(uint64_t key) const {
         uint32_t min_count = std::numeric_limits<uint32_t>::max();
-        for (int row = 0; row < kDepth; ++row) {
-            const Slot slot = Locate(key, row);
-            min_count =
-                std::min<uint32_t>(min_count, CountAt(slot.cell, slot.nibble));
+        for (int row = 0; row < DEPTH; ++row) {
+            const Slot slot = locate_(key, row);
+            min_count = std::min<uint32_t>(min_count,
+                                           count_at_(slot.cell, slot.nibble));
         }
         return min_count;
     }
 
-    void ResetLocked() {
+    void reset_locked_() {
         uint64_t count = 0;
         for (auto& word : table_) {
-            count += static_cast<uint64_t>(std::popcount(word & kOneMask));
-            word = (word >> 1) & kResetMask;
+            count += static_cast<uint64_t>(std::popcount(word & ONE_MASK));
+            word = (word >> 1) & RESET_MASK;
         }
         const uint64_t dec = count >> 2;
         const uint32_t adj =
@@ -218,7 +218,7 @@ class FrequencySketch {
     }
 
     // Returns true if the counter was below 15 and got incremented.
-    bool IncrementAt(size_t cell, uint8_t nibble) {
+    bool increment_at_(size_t cell, uint8_t nibble) {
         const unsigned offset = static_cast<unsigned>(nibble) * 4u;
         const uint64_t mask = 0xFULL << offset;
         if ((table_[cell] & mask) != mask) {
@@ -228,7 +228,7 @@ class FrequencySketch {
         return false;
     }
 
-    uint32_t CountAt(size_t cell, uint8_t nibble) const {
+    uint32_t count_at_(size_t cell, uint8_t nibble) const {
         const unsigned offset = static_cast<unsigned>(nibble) * 4u;
         return static_cast<uint32_t>((table_[cell] >> offset) & 0xFULL);
     }
@@ -236,19 +236,19 @@ class FrequencySketch {
     // 4 independent splitmix64 finalizers. Each row uses a distinct additive
     // increment and two distinct odd multipliers, so no two rows share
     // structure.
-    static uint64_t Hash(uint64_t key, int row) {
-        static constexpr uint64_t kInc[kDepth] = {
+    static uint64_t hash_(uint64_t key, int row) {
+        static constexpr uint64_t INCREMENT[DEPTH] = {
             0x9E3779B97F4A7C15ULL, 0xD1B54A32D192ED03ULL, 0xCA5A826395121157ULL,
             0x2545F4914F6CDD1DULL};
-        static constexpr uint64_t kMulA[kDepth] = {
+        static constexpr uint64_t MUL_A[DEPTH] = {
             0xBF58476D1CE4E5B9ULL, 0xC2B2AE3D27D4EB4FULL, 0xFF51AFD7ED558CCDULL,
             0x9FB21C651E98DF25ULL};
-        static constexpr uint64_t kMulB[kDepth] = {
+        static constexpr uint64_t MUL_B[DEPTH] = {
             0x94D049BB133111EBULL, 0x165667B19E3779F9ULL, 0xC4CEB9FE1A85EC53ULL,
             0x9E3779B97F4A7C15ULL};
-        uint64_t x = key + kInc[row];
-        x = (x ^ (x >> 30)) * kMulA[row];
-        x = (x ^ (x >> 27)) * kMulB[row];
+        uint64_t x = key + INCREMENT[row];
+        x = (x ^ (x >> 30)) * MUL_A[row];
+        x = (x ^ (x >> 27)) * MUL_B[row];
         x ^= x >> 31;
         return x;
     }

@@ -7,8 +7,8 @@
 
 namespace mooncake {
 namespace {
-constexpr uint32_t kDefaultLeaseDurationMs = 5000;
-constexpr uint32_t kDefaultLeaseScanIntervalMs = 1000;
+constexpr uint32_t DEFAULT_LEASE_DURATION_MS = 5000;
+constexpr uint32_t DEFAULT_LEASE_SCAN_INTERVAL_MS = 1000;
 }  // namespace
 
 namespace {
@@ -33,10 +33,10 @@ size_t PinnedLeaseIdHash::operator()(const PinnedLeaseId& id) const noexcept {
 LeaseManager::LeaseManager(const KeyLeaseConfig& config,
                            std::shared_ptr<Clock> clock, size_t shard_count)
     : lease_duration_(config.duration_ms > 0 ? config.duration_ms
-                                             : kDefaultLeaseDurationMs),
-      scan_interval_(std::max<uint32_t>(1, config.scan_interval_ms > 0
-                                               ? config.scan_interval_ms
-                                               : kDefaultLeaseScanIntervalMs)),
+                                             : DEFAULT_LEASE_DURATION_MS),
+      scan_interval_(std::max<uint32_t>(
+          1, config.scan_interval_ms > 0 ? config.scan_interval_ms
+                                         : DEFAULT_LEASE_SCAN_INTERVAL_MS)),
       clock_(std::move(clock)) {
     CHECK(clock_ != nullptr) << "LeaseManager requires a Clock";
     const size_t shards = std::max<size_t>(1, shard_count);
@@ -46,12 +46,12 @@ LeaseManager::LeaseManager(const KeyLeaseConfig& config,
         pending_writes_.push_back(std::make_unique<PendingWriteShard>());
         pinned_reads_.push_back(std::make_unique<PinnedLeaseShard>());
     }
-    scanner_ = std::thread(&LeaseManager::ScannerMain, this);
+    scanner_ = std::thread(&LeaseManager::scanner_main_, this);
 }
 
 LeaseManager::~LeaseManager() { StopAndDrain(); }
 
-size_t LeaseManager::ShardFor(std::string_view key) const {
+size_t LeaseManager::shard_for_(std::string_view key) const {
     return StringHash{}(key) % pending_writes_.size();
 }
 
@@ -63,7 +63,7 @@ tl::expected<UUID, ErrorCode> LeaseManager::ReservePendingWrite(
     std::string_view key, Clock::time_point deadline) {
     if (key.empty()) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
 
-    auto& shard = *pending_writes_[ShardFor(key)];
+    auto& shard = *pending_writes_[shard_for_(key)];
     const auto now = clock_->Now();
     const UUID token = generate_uuid();
 
@@ -106,7 +106,7 @@ tl::expected<void, ErrorCode> LeaseManager::AttachPendingWriteTransaction(
     if (key.empty() || IsZeroUUID(token)) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    auto& shard = *pending_writes_[ShardFor(key)];
+    auto& shard = *pending_writes_[shard_for_(key)];
 
     // Held so the rejected transaction is destroyed outside the shard lock.
     std::optional<std::variant<MutableBlock, CompletedBlock>> rejected;
@@ -141,7 +141,7 @@ LeaseManager::DetachPendingWriteTransaction(std::string_view key,
     if (key.empty() || IsZeroUUID(token)) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    auto& shard = *pending_writes_[ShardFor(key)];
+    auto& shard = *pending_writes_[shard_for_(key)];
     const auto now = clock_->Now();
 
     std::optional<DetachedPendingWrite> detached;
@@ -174,7 +174,7 @@ tl::expected<PendingWriteLease, ErrorCode> LeaseManager::TakePendingWrite(
     if (key.empty() || IsZeroUUID(token)) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    auto& shard = *pending_writes_[ShardFor(key)];
+    auto& shard = *pending_writes_[shard_for_(key)];
     const auto now = clock_->Now();
 
     // Same ordering rule: take it out under the lock, let the caller (or this
@@ -210,7 +210,7 @@ tl::expected<PendingWriteLease, ErrorCode> LeaseManager::TakePendingWrite(
 
 bool LeaseManager::HasPendingWrite(std::string_view key) const {
     if (key.empty()) return false;
-    auto& shard = *pending_writes_[ShardFor(key)];
+    auto& shard = *pending_writes_[shard_for_(key)];
     const auto now = clock_->Now();
     std::lock_guard<std::mutex> lock(shard.mu);
     auto it = shard.records.find(key);
@@ -230,7 +230,7 @@ tl::expected<PinLeaseResult, ErrorCode> LeaseManager::Pin(
     id.registration_id = block.Registration();
     id.block_id = block.Id();
 
-    auto& shard = *pinned_reads_[ShardFor(id.key)];
+    auto& shard = *pinned_reads_[shard_for_(id.key)];
     const auto now = clock_->Now();
 
     // Any lease we drop is destroyed after the lock: it owns an ImmutableBlock.
@@ -284,7 +284,7 @@ tl::expected<void, ErrorCode> LeaseManager::Unpin(std::string_view key,
     if (key.empty() || IsZeroUUID(token)) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    auto& shard = *pinned_reads_[ShardFor(key)];
+    auto& shard = *pinned_reads_[shard_for_(key)];
     const auto now = clock_->Now();
 
     PinnedReadLease released;
@@ -337,7 +337,7 @@ tl::expected<void, ErrorCode> LeaseManager::Unpin(std::string_view key,
 // Expiry
 // ---------------------------------------------------------------------------
 
-size_t LeaseManager::ScanPendingWrites(
+size_t LeaseManager::scan_pending_writes_(
     Clock::time_point now, std::vector<PendingWriteLease>& detached) {
     size_t removed = 0;
     for (auto& shard : pending_writes_) {
@@ -361,8 +361,8 @@ size_t LeaseManager::ScanPendingWrites(
     return removed;
 }
 
-size_t LeaseManager::ScanPinnedReads(Clock::time_point now,
-                                     std::vector<PinnedReadLease>& detached) {
+size_t LeaseManager::scan_pinned_reads_(
+    Clock::time_point now, std::vector<PinnedReadLease>& detached) {
     size_t removed = 0;
     for (auto& shard : pinned_reads_) {
         std::lock_guard<std::mutex> lock(shard->mu);
@@ -393,13 +393,13 @@ size_t LeaseManager::ScanExpiredNow() {
     std::vector<PendingWriteLease> writes;
     std::vector<PinnedReadLease> reads;
     const size_t removed =
-        ScanPendingWrites(now, writes) + ScanPinnedReads(now, reads);
+        scan_pending_writes_(now, writes) + scan_pinned_reads_(now, reads);
     writes.clear();
     reads.clear();
     return removed;
 }
 
-void LeaseManager::ScannerMain() {
+void LeaseManager::scanner_main_() {
     for (;;) {
         {
             std::unique_lock<std::mutex> lock(scanner_mu_);

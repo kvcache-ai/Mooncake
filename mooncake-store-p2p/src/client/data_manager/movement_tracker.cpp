@@ -23,9 +23,9 @@ size_t MovementDedupKeyHash::operator()(
 
 const char* ToString(MovementDirection direction) {
     switch (direction) {
-        case MovementDirection::kOffload:
+        case MovementDirection::OFFLOAD:
             return "offload";
-        case MovementDirection::kOnboard:
+        case MovementDirection::ONBOARD:
             return "onboard";
     }
     return "unknown";
@@ -33,15 +33,15 @@ const char* ToString(MovementDirection direction) {
 
 const char* ToString(MovementRejection rejection) {
     switch (rejection) {
-        case MovementRejection::kInflight:
+        case MovementRejection::INFLIGHT:
             return "inflight";
-        case MovementRejection::kCooldown:
+        case MovementRejection::COOLDOWN:
             return "cooldown";
-        case MovementRejection::kMinimumResidency:
+        case MovementRejection::MINIMUM_RESIDENCY:
             return "minimum_residency";
-        case MovementRejection::kStopped:
+        case MovementRejection::STOPPED:
             return "stopped";
-        case MovementRejection::kInvalid:
+        case MovementRejection::INVALID:
             return "invalid";
     }
     return "unknown";
@@ -107,8 +107,8 @@ MovementLease& MovementLease::operator=(MovementLease&& other) noexcept {
     // would drop its dedup slot on the floor, and nothing else in the system
     // ever frees it again.
     if (tracker_ != nullptr) {
-        tracker_->Release(key_, direction_, owner_key_, lease_id_,
-                          /*moved=*/false);
+        tracker_->release_(key_, direction_, owner_key_, lease_id_,
+                           /*moved=*/false);
     }
     tracker_ = other.tracker_;
     key_ = other.key_;
@@ -125,8 +125,8 @@ MovementLease::~MovementLease() {
     // the honest answer, and it deliberately starts no cooldown so the next
     // proposal for this key is free to retry immediately.
     if (tracker_ != nullptr) {
-        tracker_->Release(key_, direction_, owner_key_, lease_id_,
-                          /*moved=*/false);
+        tracker_->release_(key_, direction_, owner_key_, lease_id_,
+                           /*moved=*/false);
         tracker_ = nullptr;
     }
 }
@@ -140,7 +140,7 @@ void MovementLease::Settle(bool moved) {
     // even if it throws.
     MovementTracker* tracker = tracker_;
     tracker_ = nullptr;
-    tracker->Release(key_, direction_, owner_key_, lease_id_, moved);
+    tracker->release_(key_, direction_, owner_key_, lease_id_, moved);
 }
 
 // ---------------------------------------------------------------------------
@@ -182,16 +182,16 @@ MovementTracker::~MovementTracker() {
     }
 }
 
-MovementTracker::Shard& MovementTracker::ShardFor(std::string_view key) {
+MovementTracker::Shard& MovementTracker::shard_for_(std::string_view key) {
     return *shards_[StringHash{}(key) % shards_.size()];
 }
 
-const MovementTracker::Shard& MovementTracker::ShardFor(
+const MovementTracker::Shard& MovementTracker::shard_for_(
     std::string_view key) const {
     return *shards_[StringHash{}(key) % shards_.size()];
 }
 
-uint64_t MovementTracker::NextStamp() {
+uint64_t MovementTracker::next_stamp_() {
     return sequence_.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
@@ -200,14 +200,14 @@ tl::expected<MovementLease, MovementRejection> MovementTracker::TryAcquire(
     MovementDirection direction) {
     // The order of the checks below is the order the reasons matter to an
     // operator reading the counters, and only the first one that applies is
-    // reported: kInvalid means the caller handed over an unusable key,
-    // kStopped means the tracker is closed, kInflight means commands are
+    // reported: INVALID means the caller handed over an unusable key,
+    // STOPPED means the tracker is closed, INFLIGHT means commands are
     // being proposed faster than they execute, and the last two mean the
     // policy is deliberately holding this key back. Reporting a policy reason
     // for a key that is merely already moving would mix those very different
     // stories into one number.
     if (stopped_.load(std::memory_order_acquire)) {
-        return tl::make_unexpected(MovementRejection::kStopped);
+        return tl::make_unexpected(MovementRejection::STOPPED);
     }
 
     // Residency is asked about the tier the block is leaving, and the dedup
@@ -226,7 +226,7 @@ tl::expected<MovementLease, MovementRejection> MovementTracker::TryAcquire(
                 << "MovementTracker rejecting a dedup key with no source "
                    "tier, key="
                 << key << " direction=" << ToString(direction);
-            return tl::make_unexpected(MovementRejection::kInvalid);
+            return tl::make_unexpected(MovementRejection::INVALID);
         }
         LOG_FIRST_N(ERROR, 1)
             << "MovementTracker got a dedup key with an unset source_tiler; "
@@ -236,19 +236,19 @@ tl::expected<MovementLease, MovementRejection> MovementTracker::TryAcquire(
     }
 
     const Clock::time_point now = clock_->Now();
-    auto& shard = ShardFor(key);
+    auto& shard = shard_for_(key);
     std::lock_guard<std::mutex> lock(shard.mu);
 
     // Read again under the lock. Stop() passes through every shard lock, so
     // this second read is what makes "no lease is minted once Stop returns"
     // true for a thread that was preempted between the first read and here.
     if (stopped_.load(std::memory_order_acquire)) {
-        return tl::make_unexpected(MovementRejection::kStopped);
+        return tl::make_unexpected(MovementRejection::STOPPED);
     }
 
     if (shard.inflight.find(dedup) != shard.inflight.end()) {
         rejected_inflight_.fetch_add(1, std::memory_order_relaxed);
-        return tl::make_unexpected(MovementRejection::kInflight);
+        return tl::make_unexpected(MovementRejection::INFLIGHT);
     }
 
     auto it = shard.records.find(key);
@@ -263,9 +263,9 @@ tl::expected<MovementLease, MovementRejection> MovementTracker::TryAcquire(
         if (since != record.since.end() &&
             now - since->second < config_.minimum_residency) {
             rejected_residency_.fetch_add(1, std::memory_order_relaxed);
-            return tl::make_unexpected(MovementRejection::kMinimumResidency);
+            return tl::make_unexpected(MovementRejection::MINIMUM_RESIDENCY);
         }
-        const Clock::time_point last = direction == MovementDirection::kOffload
+        const Clock::time_point last = direction == MovementDirection::OFFLOAD
                                            ? record.last_offload
                                            : record.last_onboard;
         // A default-constructed stamp means "never moved this way"; without
@@ -273,7 +273,7 @@ tl::expected<MovementLease, MovementRejection> MovementTracker::TryAcquire(
         // epoch and serve a cooldown it never earned.
         if (last != Clock::time_point{} && now - last < config_.cooldown) {
             rejected_cooldown_.fetch_add(1, std::memory_order_relaxed);
-            return tl::make_unexpected(MovementRejection::kCooldown);
+            return tl::make_unexpected(MovementRejection::COOLDOWN);
         }
     }
 
@@ -284,10 +284,10 @@ tl::expected<MovementLease, MovementRejection> MovementTracker::TryAcquire(
         record = &shard.records.try_emplace(std::string(key)).first->second;
         // Stamped once, at birth: this is what the settle compares against
         // to know the record in front of it is the one it pinned.
-        record->incarnation = NextStamp();
+        record->incarnation = next_stamp_();
     }
     ++record->inflight;
-    record->sequence = NextStamp();
+    record->sequence = next_stamp_();
     // The slot remembers who took it. Only that lease may give it back, so a
     // settle can never free a movement that someone else is still running.
     const uint64_t lease_id =
@@ -297,14 +297,14 @@ tl::expected<MovementLease, MovementRejection> MovementTracker::TryAcquire(
     acquired_.fetch_add(1, std::memory_order_relaxed);
     // Trimmed on the way out rather than on the way in: the record just
     // created holds a lease, so it is protected from its own trim.
-    TrimLocked(shard);
+    trim_locked_(shard);
     return MovementLease(this, dedup, direction, std::string(key), lease_id);
 }
 
 void MovementTracker::OnCommitted(std::string_view key, const UUID& tiler_id,
                                   RegistrationId registration_id) {
     const Clock::time_point now = clock_->Now();
-    auto& shard = ShardFor(key);
+    auto& shard = shard_for_(key);
     std::lock_guard<std::mutex> lock(shard.mu);
     auto [it, inserted] = shard.records.try_emplace(std::string(key));
     Record& record = it->second;
@@ -315,18 +315,18 @@ void MovementTracker::OnCommitted(std::string_view key, const UUID& tiler_id,
                      !(record.registration_id == registration_id))) {
         record = Record{};
         record.registration_id = registration_id;
-        record.incarnation = NextStamp();
+        record.incarnation = next_stamp_();
     }
     // Overwritten, not kept: a second commit on the same tier is a different
     // block, and its residency starts now.
     record.since[tiler_id] = now;
-    record.sequence = NextStamp();
-    TrimLocked(shard);
+    record.sequence = next_stamp_();
+    trim_locked_(shard);
 }
 
 void MovementTracker::OnDeleted(std::string_view key,
                                 RegistrationId registration_id) {
-    auto& shard = ShardFor(key);
+    auto& shard = shard_for_(key);
     std::lock_guard<std::mutex> lock(shard.mu);
     auto it = shard.records.find(key);
     if (it != shard.records.end() &&
@@ -381,11 +381,12 @@ MovementTrackerStats MovementTracker::Stats() const {
     return stats;
 }
 
-void MovementTracker::Release(const MovementDedupKey& dedup,
-                              MovementDirection direction, std::string_view key,
-                              uint64_t lease_id, bool moved) {
+void MovementTracker::release_(const MovementDedupKey& dedup,
+                               MovementDirection direction,
+                               std::string_view key, uint64_t lease_id,
+                               bool moved) {
     const Clock::time_point now = clock_->Now();
-    auto& shard = ShardFor(key);
+    auto& shard = shard_for_(key);
     std::lock_guard<std::mutex> lock(shard.mu);
 
     // Freeing the dedup slot is the whole contract of a settle -- but only
@@ -419,13 +420,13 @@ void MovementTracker::Release(const MovementDedupKey& dedup,
                 // Only a move that actually happened starts a cooldown.
                 // Charging one for a rejected, failed or cancelled attempt
                 // would suppress exactly the retry meant to follow it.
-                if (direction == MovementDirection::kOffload) {
+                if (direction == MovementDirection::OFFLOAD) {
                     record.last_offload = now;
                 } else {
                     record.last_onboard = now;
                 }
             }
-            record.sequence = NextStamp();
+            record.sequence = next_stamp_();
         }
     }
 
@@ -434,10 +435,10 @@ void MovementTracker::Release(const MovementDedupKey& dedup,
     } else {
         settled_unmoved_.fetch_add(1, std::memory_order_relaxed);
     }
-    TrimLocked(shard);
+    trim_locked_(shard);
 }
 
-void MovementTracker::TrimLocked(Shard& shard) {
+void MovementTracker::trim_locked_(Shard& shard) {
     // The configured cap is global but enforced per shard, as an equal share.
     // A global bound would need a cross-shard lock on the acquire path to
     // police a number that is only ever approximate anyway.

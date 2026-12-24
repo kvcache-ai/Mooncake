@@ -33,7 +33,7 @@
 namespace mooncake {
 namespace {
 
-constexpr size_t kBlockSize = 8192;
+constexpr size_t TEST_BLOCK_SIZE = 8192;
 
 std::vector<uint8_t> Pattern(size_t size, uint8_t seed) {
     std::vector<uint8_t> out(size);
@@ -194,13 +194,13 @@ TEST(TransferEngineCopierTest, AnUnregisteredDestinationIsRefused) {
     auto* fake_coordinator = reinterpret_cast<TransferCoordinator*>(0x1);
     auto copier = CreateTransferEngineCopier(fake_coordinator, "local:1");
 
-    std::vector<uint8_t> buffer(kBlockSize, 0);
+    std::vector<uint8_t> buffer(TEST_BLOCK_SIZE, 0);
     CopyEndpoint source = CopyEndpoint::FromHost(buffer.data(), buffer.size());
 
     CopyEndpoint destination;
     destination.host_buffer = buffer.data();
     destination.capacity = buffer.size();
-    destination.domain = CopyDomain::kHostMemory;
+    destination.domain = CopyDomain::HOST_MEMORY;
     destination.direct_cpu_access = true;
     destination.address = TransferAddress{
         reinterpret_cast<uintptr_t>(buffer.data()), buffer.size()};
@@ -216,21 +216,21 @@ TEST(TransferEngineCopierTest, ADestinationWithNoAddressIsRefused) {
     auto* fake_coordinator = reinterpret_cast<TransferCoordinator*>(0x1);
     auto copier = CreateTransferEngineCopier(fake_coordinator, "local:1");
 
-    std::vector<uint8_t> buffer(kBlockSize, 0);
+    std::vector<uint8_t> buffer(TEST_BLOCK_SIZE, 0);
     CopyEndpoint source = CopyEndpoint::FromHost(buffer.data(), buffer.size());
 
     // A slow tier: registered nothing, exposes nothing. TE cannot reach it,
     // which is why the offload direction always needs a non-TE fallback.
     CopyEndpoint destination;
     destination.capacity = buffer.size();
-    destination.domain = CopyDomain::kFileOrBlock;
+    destination.domain = CopyDomain::FILE_OR_BLOCK;
     destination.te_addressable = true;
     EXPECT_FALSE(copier->CanCopy(source, destination));
 }
 
 TEST(TransferEngineCopierTest, WithoutACoordinatorItNeverAccepts) {
     auto copier = CreateTransferEngineCopier(nullptr, "local:1");
-    std::vector<uint8_t> buffer(kBlockSize, 0);
+    std::vector<uint8_t> buffer(TEST_BLOCK_SIZE, 0);
     CopyEndpoint source = CopyEndpoint::FromHost(buffer.data(), buffer.size());
     CopyEndpoint destination = source;
     destination.te_addressable = true;
@@ -261,8 +261,8 @@ class P2PLocalCopyEngineTest : public ::testing::Test {
         std::filesystem::create_directories(storage_dir_);
 
         registry_ = BlockRegistry(BlockRegistryConfig{/*shard_count=*/8});
-        dram_ = MakeDramTiler(100);
-        ssd_ = MakeSsdTiler(10);
+        dram_ = make_dram_tiler_(100);
+        ssd_ = make_ssd_tiler_(10);
         ASSERT_NE(dram_, nullptr);
         ASSERT_NE(ssd_, nullptr);
     }
@@ -273,7 +273,7 @@ class P2PLocalCopyEngineTest : public ::testing::Test {
         std::filesystem::remove_all(storage_dir_);
     }
 
-    std::unique_ptr<TilerManager> MakeDramTiler(
+    std::unique_ptr<TilerManager> make_dram_tiler_(
         int32_t priority, std::shared_ptr<TransferEngine> engine = nullptr) {
         DramArenaConfig arena;
         arena.capacity_bytes = 8ULL * 1024 * 1024;
@@ -301,7 +301,7 @@ class P2PLocalCopyEngineTest : public ::testing::Test {
                                               registry_, EventPublisher());
     }
 
-    std::unique_ptr<TilerManager> MakeSsdTiler(int32_t priority) {
+    std::unique_ptr<TilerManager> make_ssd_tiler_(int32_t priority) {
         SSDDeviceConfig device;
         device.file_path = (storage_dir_ / "slow.data").string();
         device.capacity_bytes = 8ULL * 1024 * 1024;
@@ -330,9 +330,9 @@ class P2PLocalCopyEngineTest : public ::testing::Test {
     }
 
     /** Commit `pattern` into `tiler` under `key` and return the snapshot. */
-    ImmutableBlock Commit(TilerManager& tiler, const std::string& key,
-                          const std::vector<uint8_t>& pattern,
-                          const P2PLocalCopyEngine& engine) {
+    ImmutableBlock commit_(TilerManager& tiler, const std::string& key,
+                           const std::vector<uint8_t>& pattern,
+                           const P2PLocalCopyEngine& engine) {
         auto block = tiler.Allocate(pattern.size());
         if (!block) {
             ADD_FAILURE() << "Allocate: " << toString(block.error());
@@ -370,13 +370,13 @@ class P2PLocalCopyEngineTest : public ::testing::Test {
 // deriving te_addressable from the address is exactly the bug, and this is the
 // case that catches it.
 TEST_F(P2PLocalCopyEngineTest, AnUnregisteredDramBlockIsNotTeAddressable) {
-    auto block = dram_->Allocate(kBlockSize);
+    auto block = dram_->Allocate(TEST_BLOCK_SIZE);
     ASSERT_TRUE(block.has_value());
     BlockDataHandle* handle = block->DataHandleForCopy();
     ASSERT_NE(handle, nullptr);
 
     const CopyEndpoint endpoint =
-        CopyEndpoint::FromHandle(*handle, 0, kBlockSize, dram_->Id());
+        CopyEndpoint::FromHandle(*handle, 0, TEST_BLOCK_SIZE, dram_->Id());
     // The address exists and the CPU may use it...
     EXPECT_TRUE(endpoint.address.has_value());
     EXPECT_TRUE(endpoint.direct_cpu_access);
@@ -393,18 +393,18 @@ TEST_F(P2PLocalCopyEngineTest, AnUnregisteredDramBlockIsNotTeAddressable) {
 // Read/Write interface, which is what lets a slow tier take part without
 // pretending to be memory.
 TEST_F(P2PLocalCopyEngineTest, AnSsdBlockExposesNoHostAddress) {
-    auto block = ssd_->Allocate(kBlockSize);
+    auto block = ssd_->Allocate(TEST_BLOCK_SIZE);
     ASSERT_TRUE(block.has_value());
     BlockDataHandle* handle = block->DataHandleForCopy();
     ASSERT_NE(handle, nullptr);
 
     const CopyEndpoint endpoint =
-        CopyEndpoint::FromHandle(*handle, 0, kBlockSize, ssd_->Id());
+        CopyEndpoint::FromHandle(*handle, 0, TEST_BLOCK_SIZE, ssd_->Id());
     EXPECT_FALSE(endpoint.address.has_value());
     EXPECT_FALSE(endpoint.direct_cpu_access);
     EXPECT_FALSE(endpoint.te_addressable);
     EXPECT_EQ(endpoint.HostAddress(), nullptr);
-    EXPECT_EQ(endpoint.domain, CopyDomain::kFileOrBlock);
+    EXPECT_EQ(endpoint.domain, CopyDomain::FILE_OR_BLOCK);
 }
 
 TEST_F(P2PLocalCopyEngineTest, MemcpyModeRegistersNoTransferEngineCopier) {
@@ -426,8 +426,8 @@ TEST_F(P2PLocalCopyEngineTest, TeModeWithoutACoordinatorFallsBack) {
     P2PLocalCopyEngine engine(config, /*coordinator=*/nullptr);
     EXPECT_FALSE(HasCopier(engine.Describe(), "transfer_engine"));
 
-    const auto pattern = Pattern(kBlockSize, 0x11);
-    ImmutableBlock source = Commit(*dram_, "te/fallback", pattern, engine);
+    const auto pattern = Pattern(TEST_BLOCK_SIZE, 0x11);
+    ImmutableBlock source = commit_(*dram_, "te/fallback", pattern, engine);
     ASSERT_TRUE(static_cast<bool>(source));
     EXPECT_GT(UsesOf(engine.Stats(), "dram_memcpy"), 0U);
 }
@@ -447,21 +447,21 @@ TEST_F(P2PLocalCopyEngineTest, LocalGetUsesTeAndPropagatesWriteRejection) {
     P2PLocalCopyEngine reader(config, &coordinator);
 
     // Seed the block separately so only GET contributes to the TE counts.
-    auto pool = MakeDramTiler(100, te);
+    auto pool = make_dram_tiler_(100, te);
     ASSERT_NE(pool, nullptr);
     config.mode = LocalTransferMode::MEMCPY;
     P2PLocalCopyEngine cpu(config, &coordinator);
-    const auto pattern = Pattern(kBlockSize, 0x52);
-    auto source = Commit(*pool, "get/te", pattern, cpu);
+    const auto pattern = Pattern(TEST_BLOCK_SIZE, 0x52);
+    auto source = commit_(*pool, "get/te", pattern, cpu);
     ASSERT_TRUE(static_cast<bool>(source));
 
     // The last slice has one extra byte of capacity outside the registration.
-    std::vector<uint8_t> out(kBlockSize + 2, 0);
+    std::vector<uint8_t> out(TEST_BLOCK_SIZE + 2, 0);
     auto* dst = out.data() + 1;
-    constexpr size_t kSplit = 123;
+    constexpr size_t SPLIT = 123;
     const std::vector<Slice> slices{
-        {dst, kSplit}, {nullptr, 0}, {dst + kSplit, kBlockSize - kSplit + 1}};
-    ASSERT_EQ(te->registerLocalMemory(dst, kBlockSize), 0);
+        {dst, SPLIT}, {nullptr, 0}, {dst + SPLIT, TEST_BLOCK_SIZE - SPLIT + 1}};
+    ASSERT_EQ(te->registerLocalMemory(dst, TEST_BLOCK_SIZE), 0);
     auto read = reader.ReadToSlices(source, slices);
     ASSERT_EQ(te->unregisterLocalMemory(dst), 0);
     ASSERT_TRUE(read.has_value()) << read.error();
@@ -492,11 +492,11 @@ TEST_F(P2PLocalCopyEngineTest, LocalGetUsesTeAndPropagatesWriteRejection) {
 
 TEST_F(P2PLocalCopyEngineTest, DramToDramTakesTheMemcpyRoute) {
     P2PLocalCopyEngine engine{LocalTransferConfig{}};
-    const auto pattern = Pattern(kBlockSize, 0x22);
-    ImmutableBlock source = Commit(*dram_, "copy/dram", pattern, engine);
+    const auto pattern = Pattern(TEST_BLOCK_SIZE, 0x22);
+    ImmutableBlock source = commit_(*dram_, "copy/dram", pattern, engine);
     ASSERT_TRUE(static_cast<bool>(source));
 
-    auto destination = dram_->Allocate(kBlockSize);
+    auto destination = dram_->Allocate(TEST_BLOCK_SIZE);
     ASSERT_TRUE(destination.has_value());
     const uint64_t staged_before = UsesOf(engine.Stats(), "staged_read_write");
 
@@ -510,18 +510,18 @@ TEST_F(P2PLocalCopyEngineTest, DramToDramTakesTheMemcpyRoute) {
     auto registered =
         dram_->Register("copy/dram/two", std::move(completed.value()));
     ASSERT_TRUE(registered.has_value());
-    std::vector<uint8_t> readback(kBlockSize, 0);
+    std::vector<uint8_t> readback(TEST_BLOCK_SIZE, 0);
     ASSERT_TRUE(registered->Read(0, AsWritableBytes(readback)).has_value());
     EXPECT_EQ(readback, pattern);
 }
 
 TEST_F(P2PLocalCopyEngineTest, DramToSsdTakesTheStagedRouteAndIsByteIdentical) {
     P2PLocalCopyEngine engine{LocalTransferConfig{}};
-    const auto pattern = Pattern(kBlockSize, 0x33);
-    ImmutableBlock source = Commit(*dram_, "copy/offload", pattern, engine);
+    const auto pattern = Pattern(TEST_BLOCK_SIZE, 0x33);
+    ImmutableBlock source = commit_(*dram_, "copy/offload", pattern, engine);
     ASSERT_TRUE(static_cast<bool>(source));
 
-    auto destination = ssd_->Allocate(kBlockSize);
+    auto destination = ssd_->Allocate(TEST_BLOCK_SIZE);
     ASSERT_TRUE(destination.has_value());
     const uint64_t staged_before = UsesOf(engine.Stats(), "staged_read_write");
     ASSERT_TRUE(engine.Copy(source, destination.value()).has_value());
@@ -532,18 +532,18 @@ TEST_F(P2PLocalCopyEngineTest, DramToSsdTakesTheStagedRouteAndIsByteIdentical) {
     auto registered = ssd_->RegisterWithHandle(
         std::move(completed.value()), *registry_.Match("copy/offload"));
     ASSERT_TRUE(registered.has_value()) << toString(registered.error());
-    std::vector<uint8_t> readback(kBlockSize, 0);
+    std::vector<uint8_t> readback(TEST_BLOCK_SIZE, 0);
     ASSERT_TRUE(registered->Read(0, AsWritableBytes(readback)).has_value());
     EXPECT_EQ(readback, pattern);
 }
 
 TEST_F(P2PLocalCopyEngineTest, SsdToSsdTakesTheStagedRoute) {
     P2PLocalCopyEngine engine{LocalTransferConfig{}};
-    const auto pattern = Pattern(kBlockSize, 0x44);
-    ImmutableBlock source = Commit(*ssd_, "copy/ssd", pattern, engine);
+    const auto pattern = Pattern(TEST_BLOCK_SIZE, 0x44);
+    ImmutableBlock source = commit_(*ssd_, "copy/ssd", pattern, engine);
     ASSERT_TRUE(static_cast<bool>(source));
 
-    auto destination = ssd_->Allocate(kBlockSize);
+    auto destination = ssd_->Allocate(TEST_BLOCK_SIZE);
     ASSERT_TRUE(destination.has_value());
     const uint64_t memcpy_before = UsesOf(engine.Stats(), "dram_memcpy");
     ASSERT_TRUE(engine.Copy(source, destination.value()).has_value());
@@ -560,8 +560,8 @@ TEST_F(P2PLocalCopyEngineTest, ARegisteredCopierOutranksTheBuiltInOnes) {
     CountingCopier* raw = intercept.get();
     ASSERT_TRUE(engine.RegisterCopier(std::move(intercept)).has_value());
 
-    const auto pattern = Pattern(kBlockSize, 0x55);
-    ImmutableBlock source = Commit(*dram_, "copy/intercept", pattern, engine);
+    const auto pattern = Pattern(TEST_BLOCK_SIZE, 0x55);
+    ImmutableBlock source = commit_(*dram_, "copy/intercept", pattern, engine);
     ASSERT_TRUE(static_cast<bool>(source));
     EXPECT_EQ(raw->Calls(), 0U);
     EXPECT_TRUE(HasCopier(engine.Describe(), "intercept"));
@@ -569,22 +569,22 @@ TEST_F(P2PLocalCopyEngineTest, ARegisteredCopierOutranksTheBuiltInOnes) {
 
 TEST_F(P2PLocalCopyEngineTest, AShortSliceSetIsRejectedInBothDirections) {
     P2PLocalCopyEngine engine{LocalTransferConfig{}};
-    const auto pattern = Pattern(kBlockSize, 0x66);
+    const auto pattern = Pattern(TEST_BLOCK_SIZE, 0x66);
 
     // Write: a slice set covering only part of the block used to return OK
     // after writing a prefix, leaving the tail whatever the allocator left.
-    auto block = dram_->Allocate(kBlockSize);
+    auto block = dram_->Allocate(TEST_BLOCK_SIZE);
     ASSERT_TRUE(block.has_value());
     std::vector<Slice> short_write{
-        Slice{const_cast<uint8_t*>(pattern.data()), kBlockSize / 2}};
+        Slice{const_cast<uint8_t*>(pattern.data()), TEST_BLOCK_SIZE / 2}};
     auto written = engine.WriteFromSlices(short_write, block.value());
     ASSERT_FALSE(written.has_value());
     EXPECT_EQ(written.error(), ErrorCode::INVALID_PARAMS);
 
     // Read: already symmetric, kept here so the pair cannot drift apart.
-    ImmutableBlock source = Commit(*dram_, "copy/short", pattern, engine);
+    ImmutableBlock source = commit_(*dram_, "copy/short", pattern, engine);
     ASSERT_TRUE(static_cast<bool>(source));
-    std::vector<uint8_t> half(kBlockSize / 2, 0);
+    std::vector<uint8_t> half(TEST_BLOCK_SIZE / 2, 0);
     std::vector<Slice> short_read{Slice{half.data(), half.size()}};
     auto read = engine.ReadToSlices(source, short_read);
     ASSERT_FALSE(read.has_value());
@@ -593,16 +593,16 @@ TEST_F(P2PLocalCopyEngineTest, AShortSliceSetIsRejectedInBothDirections) {
 
 TEST_F(P2PLocalCopyEngineTest, ExactCoverageStillSucceeds) {
     P2PLocalCopyEngine engine{LocalTransferConfig{}};
-    const auto pattern = Pattern(kBlockSize, 0x77);
-    auto block = dram_->Allocate(kBlockSize);
+    const auto pattern = Pattern(TEST_BLOCK_SIZE, 0x77);
+    auto block = dram_->Allocate(TEST_BLOCK_SIZE);
     ASSERT_TRUE(block.has_value());
 
     // Split across two slices, which is what a caller with a scatter list
     // actually looks like.
     std::vector<Slice> slices{
-        Slice{const_cast<uint8_t*>(pattern.data()), kBlockSize / 2},
-        Slice{const_cast<uint8_t*>(pattern.data()) + kBlockSize / 2,
-              kBlockSize / 2}};
+        Slice{const_cast<uint8_t*>(pattern.data()), TEST_BLOCK_SIZE / 2},
+        Slice{const_cast<uint8_t*>(pattern.data()) + TEST_BLOCK_SIZE / 2,
+              TEST_BLOCK_SIZE / 2}};
     ASSERT_TRUE(engine.WriteFromSlices(slices, block.value()).has_value());
 
     auto completed = std::move(block.value()).Complete("copy/exact");
@@ -610,20 +610,20 @@ TEST_F(P2PLocalCopyEngineTest, ExactCoverageStillSucceeds) {
     auto registered =
         dram_->Register("copy/exact", std::move(completed.value()));
     ASSERT_TRUE(registered.has_value());
-    std::vector<uint8_t> readback(kBlockSize, 0);
+    std::vector<uint8_t> readback(TEST_BLOCK_SIZE, 0);
     ASSERT_TRUE(registered->Read(0, AsWritableBytes(readback)).has_value());
     EXPECT_EQ(readback, pattern);
 }
 
 TEST_F(P2PLocalCopyEngineTest, StatsCountCopiesAndBytes) {
     P2PLocalCopyEngine engine{LocalTransferConfig{}};
-    const auto pattern = Pattern(kBlockSize, 0x88);
-    ImmutableBlock source = Commit(*dram_, "copy/stats", pattern, engine);
+    const auto pattern = Pattern(TEST_BLOCK_SIZE, 0x88);
+    ImmutableBlock source = commit_(*dram_, "copy/stats", pattern, engine);
     ASSERT_TRUE(static_cast<bool>(source));
 
     const LocalCopyStats after_write = engine.Stats();
     EXPECT_EQ(after_write.copies, 1U);
-    EXPECT_EQ(after_write.bytes, kBlockSize);
+    EXPECT_EQ(after_write.bytes, TEST_BLOCK_SIZE);
     EXPECT_EQ(after_write.failures, 0U);
     EXPECT_EQ(after_write.unroutable, 0U);
     EXPECT_EQ(after_write.copier_names.size(), after_write.copier_uses.size());
@@ -633,12 +633,12 @@ TEST_F(P2PLocalCopyEngineTest, ACancelledCopyStopsAndReportsShuttingDown) {
     auto copier = CreateStagedReadWriteCopier(/*default_chunk_bytes=*/1024);
     auto cancelled = std::make_shared<std::atomic<bool>>(true);
 
-    std::vector<uint8_t> from(kBlockSize, 0xab);
-    std::vector<uint8_t> into(kBlockSize, 0);
+    std::vector<uint8_t> from(TEST_BLOCK_SIZE, 0xab);
+    std::vector<uint8_t> into(TEST_BLOCK_SIZE, 0);
     CopyRequest request;
     request.source = CopyEndpoint::FromHost(from.data(), from.size());
     request.destination = CopyEndpoint::FromHost(into.data(), into.size());
-    request.length = kBlockSize;
+    request.length = TEST_BLOCK_SIZE;
     request.cancellation = cancelled;
 
     const CopyResult result = copier->Copy(request);

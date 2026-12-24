@@ -187,11 +187,11 @@ ErrorCode P2PMasterClient::Connect(const std::string& master_addr) {
         }
 
         auto result =
-            invoke_rpc<&P2PMasterRpcService::ServiceReady, std::string>();
+            invoke_rpc_<&P2PMasterRpcService::ServiceReady, std::string>();
         if (!result.has_value() && is_same_addr) {
             timer.LogResponse("error_code=", result.error());
             result =
-                invoke_rpc<&P2PMasterRpcService::ServiceReady, std::string>();
+                invoke_rpc_<&P2PMasterRpcService::ServiceReady, std::string>();
         }
         if (!result.has_value()) {
             LOG(ERROR) << "ServiceReady probe failed, address=" << master_addr
@@ -209,8 +209,8 @@ ErrorCode P2PMasterClient::Connect(const std::string& master_addr) {
             return ErrorCode::INVALID_VERSION;
         }
 
-        auto hb_ready =
-            invoke_rpc<&P2PMasterRpcService::HeartbeatServiceReady, uint32_t>();
+        auto hb_ready = invoke_rpc_<&P2PMasterRpcService::HeartbeatServiceReady,
+                                    uint32_t>();
         if (!hb_ready.has_value()) {
             LOG(ERROR)
                 << "HeartbeatServiceReady probe failed: error_code="
@@ -233,12 +233,11 @@ ErrorCode P2PMasterClient::Connect(const std::string& master_addr) {
         }
 
         if (client_dedicated) {
-            auto hb_result =
-                invoke_rpc_via<&P2PMasterRpcService::ServiceReady, std::string>(
-                    heartbeat_accessor_);
+            auto hb_result = invoke_rpc_via_<&P2PMasterRpcService::ServiceReady,
+                                             std::string>(heartbeat_accessor_);
             if (!hb_result.has_value() && is_same_addr) {
-                hb_result = invoke_rpc_via<&P2PMasterRpcService::ServiceReady,
-                                           std::string>(heartbeat_accessor_);
+                hb_result = invoke_rpc_via_<&P2PMasterRpcService::ServiceReady,
+                                            std::string>(heartbeat_accessor_);
             }
             if (!hb_result.has_value()) {
                 LOG(ERROR) << "Dedicated heartbeat RPC server unreachable at"
@@ -268,7 +267,7 @@ tl::expected<bool, ErrorCode> P2PMasterClient::ExistKey(
     std::string_view object_key) {
     ScopedVLogTimer timer(1, "P2PMasterClient::ExistKey");
     timer.LogRequest("object_key=", object_key);
-    auto result = invoke_rpc<&P2PMasterRpcService::ExistKey, bool>(object_key);
+    auto result = invoke_rpc_<&P2PMasterRpcService::ExistKey, bool>(object_key);
     timer.LogResponseExpected(result);
     return result;
 }
@@ -277,7 +276,7 @@ std::vector<tl::expected<bool, ErrorCode>> P2PMasterClient::BatchExistKey(
     const std::vector<std::string_view>& object_keys) {
     ScopedVLogTimer timer(1, "P2PMasterClient::BatchExistKey");
     timer.LogRequest("keys_count=", object_keys.size());
-    auto result = invoke_batch_rpc<&P2PMasterRpcService::BatchExistKey, bool>(
+    auto result = invoke_batch_rpc_<&P2PMasterRpcService::BatchExistKey, bool>(
         object_keys.size(), object_keys);
     timer.LogResponse("result=", result.size(), " keys");
     return result;
@@ -290,7 +289,7 @@ P2PMasterClient::BatchQueryIp(const std::vector<UUID>& client_ids) {
     ScopedVLogTimer timer(1, "P2PMasterClient::BatchQueryIp");
     timer.LogRequest("client_ids_count=", client_ids.size());
 
-    auto result = invoke_rpc<
+    auto result = invoke_rpc_<
         &P2PMasterRpcService::BatchQueryIp,
         std::unordered_map<UUID, std::vector<std::string>, boost::hash<UUID>>>(
         client_ids);
@@ -303,8 +302,8 @@ tl::expected<std::vector<P2PClientInfo>, ErrorCode>
 P2PMasterClient::GetKeyClients(std::string_view key) {
     ScopedVLogTimer timer(1, "P2PMasterClient::GetKeyClients");
     timer.LogRequest("key=", key);
-    auto result = invoke_rpc<&P2PMasterRpcService::GetKeyClients,
-                             std::vector<P2PClientInfo>>(key);
+    auto result = invoke_rpc_<&P2PMasterRpcService::GetKeyClients,
+                              std::vector<P2PClientInfo>>(key);
     timer.LogResponseExpected(result);
     return result;
 }
@@ -312,8 +311,8 @@ P2PMasterClient::GetKeyClients(std::string_view key) {
 tl::expected<std::vector<P2PClientInfo>, ErrorCode>
 P2PMasterClient::ListClients() {
     ScopedVLogTimer timer(1, "P2PMasterClient::ListClients");
-    auto result = invoke_rpc<&P2PMasterRpcService::ListClients,
-                             std::vector<P2PClientInfo>>();
+    auto result = invoke_rpc_<&P2PMasterRpcService::ListClients,
+                              std::vector<P2PClientInfo>>();
     timer.LogResponseExpected(result);
     return result;
 }
@@ -323,8 +322,8 @@ P2PMasterClient::GetReadRoute(std::string_view key,
                               const P2PReadRouteConfig& config) {
     ScopedVLogTimer timer(1, "P2PMasterClient::GetReadRoute");
     timer.LogRequest("object_key=", key);
-    auto result = invoke_rpc<&P2PMasterRpcService::GetReadRoute,
-                             std::vector<P2PRouteDescriptor>>(
+    auto result = invoke_rpc_<&P2PMasterRpcService::GetReadRoute,
+                              std::vector<P2PRouteDescriptor>>(
         P2PGetReadRouteRequest{.key = key, .config = config});
     timer.LogResponseExpected(result);
     return result;
@@ -334,8 +333,8 @@ async_simple::coro::Lazy<
     tl::expected<std::vector<P2PRouteDescriptor>, ErrorCode>>
 P2PMasterClient::AsyncGetReadRoute(std::string_view key,
                                    const P2PReadRouteConfig& config) {
-    co_return co_await invoke_rpc_async<&P2PMasterRpcService::GetReadRoute,
-                                        std::vector<P2PRouteDescriptor>>(
+    co_return co_await invoke_rpc_async_<&P2PMasterRpcService::GetReadRoute,
+                                         std::vector<P2PRouteDescriptor>>(
         P2PGetReadRouteRequest{.key = key, .config = config});
 }
 
@@ -352,8 +351,8 @@ P2PMasterClient::BatchGetReadRoute(const std::vector<std::string_view>& keys,
     for (std::string_view key : keys) {
         req.keys.emplace_back(key);
     }
-    auto result = invoke_rpc<&P2PMasterRpcService::BatchGetReadRoute,
-                             P2PBatchGetReadRouteResponse>(req);
+    auto result = invoke_rpc_<&P2PMasterRpcService::BatchGetReadRoute,
+                              P2PBatchGetReadRouteResponse>(req);
     if (!result.has_value()) {
         LOG(ERROR) << "BatchGetReadRoute RPC failed: "
                    << toString(result.error());
@@ -387,7 +386,7 @@ tl::expected<std::unordered_map<std::string, std::vector<P2PRouteDescriptor>>,
 P2PMasterClient::GetReadRouteByRegex(std::string_view regex) {
     ScopedVLogTimer timer(1, "P2PMasterClient::GetReadRouteByRegex");
     timer.LogRequest("Regex=", regex);
-    auto result = invoke_rpc<
+    auto result = invoke_rpc_<
         &P2PMasterRpcService::GetReadRouteByRegex,
         std::unordered_map<std::string, std::vector<P2PRouteDescriptor>>>(
         regex);
@@ -399,7 +398,7 @@ tl::expected<void, ErrorCode> P2PMasterClient::UnmountSegment(
     const UUID& segment_id) {
     ScopedVLogTimer timer(1, "P2PMasterClient::UnmountSegment");
     timer.LogRequest("segment_id=", segment_id, ", client_id=", client_id_);
-    auto result = invoke_rpc<&P2PMasterRpcService::UnmountSegment, void>(
+    auto result = invoke_rpc_<&P2PMasterRpcService::UnmountSegment, void>(
         P2PUnmountSegmentRequest{.client_id = client_id_,
                                  .segment_id = segment_id});
     timer.LogResponseExpected(result);
@@ -410,8 +409,8 @@ tl::expected<P2PHeartbeatResponse, ErrorCode> P2PMasterClient::Heartbeat(
     const P2PHeartbeatRequest& req) {
     ScopedVLogTimer timer(1, "P2PMasterClient::Heartbeat");
     timer.LogRequest("client_id=", client_id_);
-    auto result = invoke_rpc_via_config<&P2PMasterRpcService::Heartbeat,
-                                        P2PHeartbeatResponse>(
+    auto result = invoke_rpc_via_config_<&P2PMasterRpcService::Heartbeat,
+                                         P2PHeartbeatResponse>(
         heartbeat_accessor_,
         coro_rpc::request_config_t{
             .request_timeout_duration = heartbeat_rpc_timeout_,
@@ -427,7 +426,7 @@ tl::expected<P2PClientStatus, ErrorCode> P2PMasterClient::QueryClientStatus(
     ScopedVLogTimer timer(1, "P2PMasterClient::QueryClientStatus");
     timer.LogRequest("client_id=", client_id);
     auto result =
-        invoke_rpc<&P2PMasterRpcService::QueryClientStatus, P2PClientStatus>(
+        invoke_rpc_<&P2PMasterRpcService::QueryClientStatus, P2PClientStatus>(
             client_id);
     timer.LogResponseExpected(result);
     return result;
@@ -437,7 +436,7 @@ tl::expected<void, ErrorCode> P2PMasterClient::MountSegment(
     const P2PSegment& segment) {
     ScopedVLogTimer timer(1, "P2PMasterClient::MountSegment");
     timer.LogRequest("segment_name=", segment.name, ", client_id=", client_id_);
-    auto result = invoke_rpc<&P2PMasterRpcService::MountSegment, void>(
+    auto result = invoke_rpc_<&P2PMasterRpcService::MountSegment, void>(
         P2PMountSegmentRequest{.client_id = client_id_, .segment = segment});
     timer.LogResponseExpected(result);
     return result;
@@ -449,7 +448,7 @@ tl::expected<ViewVersionId, ErrorCode> P2PMasterClient::RegisterClient(
     timer.LogRequest("client_id=", client_id_,
                      ", segments_count=", req.segments.size());
     auto result =
-        invoke_rpc<&P2PMasterRpcService::RegisterClient, ViewVersionId>(req);
+        invoke_rpc_<&P2PMasterRpcService::RegisterClient, ViewVersionId>(req);
     timer.LogResponseExpected(result);
     return result;
 }
@@ -459,7 +458,7 @@ tl::expected<ViewVersionId, ErrorCode> P2PMasterClient::UnregisterClient(
     ScopedVLogTimer timer(1, "P2PMasterClient::UnregisterClient");
     timer.LogRequest("client_id=", client_id_);
     auto result =
-        invoke_rpc<&P2PMasterRpcService::UnregisterClient, ViewVersionId>(
+        invoke_rpc_<&P2PMasterRpcService::UnregisterClient, ViewVersionId>(
             client_id);
     timer.LogResponseExpected(result);
     return result;
@@ -470,8 +469,8 @@ P2PMasterClient::GetWriteRoute(const P2PGetWriteRouteRequest& req) {
     ScopedVLogTimer timer(1, "P2PMasterClient::GetWriteRoute");
     timer.LogRequest("key=", req.key);
 
-    auto result = invoke_rpc<&P2PMasterRpcService::GetWriteRoute,
-                             std::vector<P2PWriteCandidate>>(req);
+    auto result = invoke_rpc_<&P2PMasterRpcService::GetWriteRoute,
+                              std::vector<P2PWriteCandidate>>(req);
     timer.LogResponseExpected(result);
     return result;
 }
@@ -481,8 +480,8 @@ P2PMasterClient::BatchGetWriteRoute(const P2PBatchGetWriteRouteRequest& req) {
     ScopedVLogTimer timer(1, "P2PMasterClient::BatchGetWriteRoute");
     timer.LogRequest("key_count=", req.keys.size());
 
-    auto result = invoke_rpc<&P2PMasterRpcService::BatchGetWriteRoute,
-                             P2PBatchGetWriteRouteResponse>(req);
+    auto result = invoke_rpc_<&P2PMasterRpcService::BatchGetWriteRoute,
+                              P2PBatchGetWriteRouteResponse>(req);
     timer.LogResponseExpected(result);
     return result;
 }
@@ -492,7 +491,7 @@ tl::expected<void, ErrorCode> P2PMasterClient::PublishRoute(
     ScopedVLogTimer timer(1, "P2PMasterClient::PublishRoute");
     timer.LogRequest("key=", req.key);
 
-    auto result = invoke_rpc<&P2PMasterRpcService::PublishRoute, void>(req);
+    auto result = invoke_rpc_<&P2PMasterRpcService::PublishRoute, void>(req);
     timer.LogResponseExpected(result);
     return result;
 }
@@ -502,7 +501,7 @@ tl::expected<void, ErrorCode> P2PMasterClient::WithdrawRoute(
     ScopedVLogTimer timer(1, "P2PMasterClient::WithdrawRoute");
     timer.LogRequest("key=", req.key);
 
-    auto result = invoke_rpc<&P2PMasterRpcService::WithdrawRoute, void>(req);
+    auto result = invoke_rpc_<&P2PMasterRpcService::WithdrawRoute, void>(req);
     timer.LogResponseExpected(result);
     return result;
 }
@@ -513,7 +512,7 @@ std::vector<tl::expected<void, ErrorCode>> P2PMasterClient::BatchWithdrawRoute(
     timer.LogRequest("key=", req.key, "segment_count=", req.segment_ids.size());
 
     auto result =
-        invoke_batch_rpc<&P2PMasterRpcService::BatchWithdrawRoute, void>(
+        invoke_batch_rpc_<&P2PMasterRpcService::BatchWithdrawRoute, void>(
             req.segment_ids.size(), req);
     timer.LogResponse("result=", result.size(), " routes");
     return result;
@@ -525,8 +524,8 @@ P2PMasterClient::BatchSyncRoutes(const P2PBatchSyncRoutesRequest& req) {
     timer.LogRequest("adds=", req.publish_operations.size(),
                      ", removes=", req.withdraw_operations.size());
 
-    auto result = invoke_rpc<&P2PMasterRpcService::BatchSyncRoutes,
-                             P2PBatchSyncRoutesResponse>(req);
+    auto result = invoke_rpc_<&P2PMasterRpcService::BatchSyncRoutes,
+                              P2PBatchSyncRoutesResponse>(req);
     timer.LogResponseExpected(result);
     return result;
 }

@@ -68,8 +68,8 @@ bool RegistrationMutationGuard::IsRetired() const {
 
 namespace {
 const std::string& EmptyKey() {
-    static const std::string kEmpty;
-    return kEmpty;
+    static const std::string EMPTY_STRING;
+    return EMPTY_STRING;
 }
 }  // namespace
 
@@ -158,7 +158,7 @@ size_t BlockRegistry::ShardCount() const {
     return state_ ? state_->shards.size() : 0;
 }
 
-size_t BlockRegistry::ShardFor(std::string_view key) const {
+size_t BlockRegistry::shard_for_(std::string_view key) const {
     return StringHash{}(key) % state_->shards.size();
 }
 
@@ -167,7 +167,7 @@ tl::expected<BlockRegistrationHandle, ErrorCode> BlockRegistry::Register(
     if (!state_) return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     if (key.empty()) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
 
-    const size_t shard_id = ShardFor(key);
+    const size_t shard_id = shard_for_(key);
     auto& shard = *state_->shards[shard_id];
 
     // Declared before the lock so that, if this is the last strong reference
@@ -215,7 +215,7 @@ std::optional<BlockRegistrationHandle> BlockRegistry::Match(
     std::string_view key) const {
     if (!state_ || key.empty()) return std::nullopt;
 
-    const size_t shard_id = ShardFor(key);
+    const size_t shard_id = shard_for_(key);
     auto& shard = *state_->shards[shard_id];
 
     // Same ordering rule as Register: upgrade under the lock, but let the

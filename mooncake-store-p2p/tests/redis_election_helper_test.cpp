@@ -34,7 +34,7 @@ class RedisElectionHelperTestPeer {
    public:
     static bool PollLeaderOnce(RedisElectionHelper& helper,
                                redisContext*& context) {
-        return helper.PollLeaderOnce(context);
+        return helper.poll_leader_once_(context);
     }
 
     // Called before starting election; identify only this helper's socket.
@@ -113,9 +113,9 @@ class RedisElectionHelperTest : public ::testing::Test {
     void SetUp() override { CleanupRedisKeys(); }
     void TearDown() override { CleanupRedisKeys(); }
 
-    void ExpectMasterStartupFailure(const P2PMasterConfig& config,
-                                    const std::string& role,
-                                    const std::string& error) {
+    void expect_master_startup_failure_(const P2PMasterConfig& config,
+                                        const std::string& role,
+                                        const std::string& error) {
         struct ResetDiagnostics {
             ~ResetDiagnostics() {
                 HAStatusManager::instance().Reset();
@@ -125,7 +125,7 @@ class RedisElectionHelperTest : public ::testing::Test {
         HAStatusManager::instance().Reset();
         P2PMaster master(config);
         auto result = std::async(std::launch::async,
-                                 [&master] { return master.RunWithHA(); });
+                                 [&master] { return master.run_with_ha_(); });
         const auto completed = result.wait_for(std::chrono::seconds(10));
         if (completed != std::future_status::ready) {
             // Bound a regression that accidentally reaches the serving loop.
@@ -230,7 +230,7 @@ TEST_F(RedisElectionHelperTest, MasterRunWithHAFailsWithWrongRedisPassword) {
 
     HAStatusManager::instance().Reset();
     P2PMaster master(MakeRedisMasterConfig(WrongRedisPassword()));
-    EXPECT_EQ(-1, master.RunWithHA());
+    EXPECT_EQ(-1, master.run_with_ha_());
     const auto status = HAStatusManager::instance().Snapshot();
     EXPECT_EQ(status.role, "starting");
     EXPECT_EQ(status.state, "FAILED");
@@ -246,9 +246,10 @@ TEST_F(RedisElectionHelperTest, MasterRpcStartupFailureSurvivesCleanup) {
                                      {asio::ip::make_address("127.0.0.1"), 0});
     auto config = MakeRedisMasterConfig(FLAGS_redis_password);
     config.rpc.port = occupied.local_endpoint().port();
-    ExpectMasterStartupFailure(config, "primary",
-                               "Failed to start P2P master RPC server, port=" +
-                                   std::to_string(config.rpc.port));
+    expect_master_startup_failure_(
+        config, "primary",
+        "Failed to start P2P master RPC server, port=" +
+            std::to_string(config.rpc.port));
 }
 
 TEST_F(RedisElectionHelperTest, HeartbeatRpcStartupFailureSurvivesCleanup) {
@@ -257,9 +258,10 @@ TEST_F(RedisElectionHelperTest, HeartbeatRpcStartupFailureSurvivesCleanup) {
                                      {asio::ip::make_address("127.0.0.1"), 0});
     auto config = MakeRedisMasterConfig(FLAGS_redis_password);
     config.rpc.heartbeat_port = occupied.local_endpoint().port();
-    ExpectMasterStartupFailure(config, "primary",
-                               "Failed to start heartbeat RPC server, port=" +
-                                   std::to_string(config.rpc.heartbeat_port));
+    expect_master_startup_failure_(
+        config, "primary",
+        "Failed to start heartbeat RPC server, port=" +
+            std::to_string(config.rpc.heartbeat_port));
 }
 
 TEST_F(RedisElectionHelperTest, StandbyStartupFailureRecordsReason) {
@@ -270,8 +272,8 @@ TEST_F(RedisElectionHelperTest, StandbyStartupFailureRecordsReason) {
     config.oplog.enabled = true;
     config.oplog.store_type = "redis";
     config.ha.snapshot_service_port = occupied.local_endpoint().port();
-    ExpectMasterStartupFailure(config, "standby",
-                               "Failed to start P2P standby");
+    expect_master_startup_failure_(config, "standby",
+                                   "Failed to start P2P standby");
 }
 
 TEST_F(RedisElectionHelperTest, PrimarySnapshotPortConflictRecordsReason) {
@@ -284,7 +286,7 @@ TEST_F(RedisElectionHelperTest, PrimarySnapshotPortConflictRecordsReason) {
     config.ha.snapshot_service_port = reserved.local_endpoint().port();
     config.rpc.port = config.ha.snapshot_service_port;
     reserved.close();
-    ExpectMasterStartupFailure(
+    expect_master_startup_failure_(
         config, "primary",
         "P2P primary snapshot fallback port conflicts with active RPC port");
 }
@@ -295,8 +297,8 @@ TEST_F(RedisElectionHelperTest, AutoTrimStartupFailureRecordsReason) {
     config.oplog.store_type = "redis";
     config.oplog.enable_auto_trim = true;
     config.oplog.auto_trim_interval_sec = 0;
-    ExpectMasterStartupFailure(config, "primary",
-                               "Failed to start Redis OpLog auto trim worker");
+    expect_master_startup_failure_(
+        config, "primary", "Failed to start Redis OpLog auto trim worker");
 }
 
 // === Test 2: ElectLeader + GetMasterView ===
@@ -1445,7 +1447,7 @@ class RedisElectionWatchRetryTest : public RedisElectionHelperTest,
                                     public ::testing::WithParamInterface<bool> {
    protected:
     template <typename Predicate>
-    bool WaitUntil(Predicate predicate) {
+    bool wait_until_(Predicate predicate) {
         const auto deadline =
             std::chrono::steady_clock::now() + std::chrono::seconds(5);
         do {
@@ -1455,12 +1457,12 @@ class RedisElectionWatchRetryTest : public RedisElectionHelperTest,
         return false;
     }
 
-    bool WatchFailed() {
+    bool watch_failed_() {
         return HAStatusManager::instance().SerializeDoctorJson().find(
                    "ELECTION_WATCH_FAILED") != std::string::npos;
     }
 
-    std::map<long long, std::string> ClientCommands() {
+    std::map<long long, std::string> client_commands_() {
         RedisReplyPtr reply(
             (redisReply*)redisCommand(admin_.get(), "CLIENT LIST"));
         if (!reply || reply->type != REDIS_REPLY_STRING) return {};
@@ -1483,9 +1485,9 @@ class RedisElectionWatchRetryTest : public RedisElectionHelperTest,
         return clients;
     }
 
-    long long PollingClientId() {
+    long long polling_client_id_() {
         long long polling_id = 0;
-        for (const auto& [id, command] : ClientCommands()) {
+        for (const auto& [id, command] : client_commands_()) {
             if (command == "get" && !clients_before_watch_.contains(id)) {
                 // Never guess a target when more than one client matches.
                 if (polling_id != 0) return 0;
@@ -1495,7 +1497,7 @@ class RedisElectionWatchRetryTest : public RedisElectionHelperTest,
         return polling_id;
     }
 
-    long long SubscriberCount() {
+    long long subscriber_count_() {
         // Mooncake's channel name differs from kvpool's hash-tagged channel.
         const auto channel = "mooncake:" + FLAGS_cluster_id + "leader_event";
         RedisReplyPtr reply((redisReply*)redisCommand(
@@ -1507,7 +1509,7 @@ class RedisElectionWatchRetryTest : public RedisElectionHelperTest,
                    : -1;
     }
 
-    uint64_t PollingFallbacks() {
+    uint64_t polling_fallbacks_() {
         std::istringstream metrics(
             HAMetricManager::instance().serialize_metrics());
         const std::string prefix = "ha_election_polling_fallbacks_total ";
@@ -1520,7 +1522,7 @@ class RedisElectionWatchRetryTest : public RedisElectionHelperTest,
         return 0;
     }
 
-    void KillClient(long long id) {
+    void kill_client_(long long id) {
         ASSERT_GT(id, 0);
         RedisReplyPtr reply(
             (redisReply*)redisCommand(admin_.get(), "CLIENT KILL ID %lld", id));
@@ -1544,29 +1546,29 @@ class RedisElectionWatchRetryTest : public RedisElectionHelperTest,
         key_ = "mooncake:{" + FLAGS_cluster_id + "}:master_view";
         leader_value_ = RedisElectionHelper::SerializeLeaderValue(
             "old-primary:50051", 1, 30);
-        ASSERT_NO_FATAL_FAILURE(RestorePollingGet());
+        ASSERT_NO_FATAL_FAILURE(restore_polling_get_());
         helper_ = std::make_unique<RedisElectionHelper>(
             FLAGS_cluster_id, FLAGS_redis_endpoint, FLAGS_redis_password, 0, 1,
             1, FLAGS_redis_username);
         ASSERT_EQ(helper_->Connect(), ErrorCode::OK);
-        clients_before_watch_ = ClientCommands();
+        clients_before_watch_ = client_commands_();
         ASSERT_FALSE(clients_before_watch_.empty());
-        const auto fallbacks = PollingFallbacks();
+        const auto fallbacks = polling_fallbacks_();
         if (GetParam()) {
             // Break only the unopened subscription to force polling fallback.
-            ASSERT_NO_FATAL_FAILURE(KillClient(
+            ASSERT_NO_FATAL_FAILURE(kill_client_(
                 RedisElectionHelperTestPeer::SubscriptionClientId(*helper_)));
         }
         election_ = std::async(std::launch::async, [&] {
             helper_->ElectLeader("new-primary:50051", version_, lease_);
         });
-        ASSERT_TRUE(WaitUntil([&] {
-            return PollingClientId() > 0 &&
-                   (GetParam() ? PollingFallbacks() > fallbacks &&
-                                     SubscriberCount() == 0
-                               : SubscriberCount() == 1);
+        ASSERT_TRUE(wait_until_([&] {
+            return polling_client_id_() > 0 &&
+                   (GetParam() ? polling_fallbacks_() > fallbacks &&
+                                     subscriber_count_() == 0
+                               : subscriber_count_() == 1);
         }));
-        EXPECT_FALSE(WatchFailed());
+        EXPECT_FALSE(watch_failed_());
     }
 
     void TearDown() override {
@@ -1578,7 +1580,7 @@ class RedisElectionWatchRetryTest : public RedisElectionHelperTest,
         RedisElectionHelperTest::TearDown();
     }
 
-    void BreakPollingGet() {
+    void break_polling_get_() {
         // Change type atomically: no absent-key window may trigger election.
         RedisReplyPtr reply((redisReply*)redisCommand(
             admin_.get(), "EVAL %s 1 %b",
@@ -1588,14 +1590,14 @@ class RedisElectionWatchRetryTest : public RedisElectionHelperTest,
         ASSERT_TRUE(reply && reply->type == REDIS_REPLY_INTEGER);
     }
 
-    void RestorePollingGet() {
+    void restore_polling_get_() {
         RedisReplyPtr reply((redisReply*)redisCommand(
             admin_.get(), "SET %b %b EX 30", key_.data(), key_.size(),
             leader_value_.data(), leader_value_.size()));
         ASSERT_TRUE(reply && reply->type == REDIS_REPLY_STATUS);
     }
 
-    void ExpireLeaderAndExpectElection() {
+    void expire_leader_and_expect_election_() {
         EXPECT_EQ(election_.wait_for(std::chrono::milliseconds(0)),
                   std::future_status::timeout);
         // Expiration sends no leader_event notification.
@@ -1608,7 +1610,7 @@ class RedisElectionWatchRetryTest : public RedisElectionHelperTest,
         election_.get();
         EXPECT_GT(version_, 0);
         EXPECT_GT(lease_, 0);
-        EXPECT_FALSE(WatchFailed());
+        EXPECT_FALSE(watch_failed_());
     }
 
     std::unique_ptr<redisContext, decltype(&redisFree)> admin_{nullptr,
@@ -1623,49 +1625,50 @@ class RedisElectionWatchRetryTest : public RedisElectionHelperTest,
 };
 
 TEST_P(RedisElectionWatchRetryTest, RecoversGetErrorsWithoutNotification) {
-    ASSERT_NO_FATAL_FAILURE(BreakPollingGet());
-    ASSERT_TRUE(WaitUntil([&] { return WatchFailed(); }));
+    ASSERT_NO_FATAL_FAILURE(break_polling_get_());
+    ASSERT_TRUE(wait_until_([&] { return watch_failed_(); }));
     // Reconnecting successfully cannot clear a still-failing GET.
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
-    EXPECT_TRUE(WatchFailed());
+    EXPECT_TRUE(watch_failed_());
     auto& status = HAStatusManager::instance();
     EXPECT_NE(status.SerializeDoctorJson().find("WRONGTYPE"),
               std::string::npos);
     status.SetDoctorIssue("OPLOG_READ_FAILED", "independent read failure");
-    ASSERT_NO_FATAL_FAILURE(RestorePollingGet());
-    ASSERT_TRUE(WaitUntil([&] { return !WatchFailed(); }));
+    ASSERT_NO_FATAL_FAILURE(restore_polling_get_());
+    ASSERT_TRUE(wait_until_([&] { return !watch_failed_(); }));
     EXPECT_NE(status.SerializeDoctorJson().find("OPLOG_READ_FAILED"),
               std::string::npos);
-    EXPECT_EQ(SubscriberCount(), GetParam() ? 0 : 1);
-    ASSERT_NO_FATAL_FAILURE(ExpireLeaderAndExpectElection());
+    EXPECT_EQ(subscriber_count_(), GetParam() ? 0 : 1);
+    ASSERT_NO_FATAL_FAILURE(expire_leader_and_expect_election_());
 }
 
 TEST_P(RedisElectionWatchRetryTest, CancellationClearsWatchFailure) {
-    ASSERT_NO_FATAL_FAILURE(BreakPollingGet());
-    ASSERT_TRUE(WaitUntil([&] { return WatchFailed(); }));
+    ASSERT_NO_FATAL_FAILURE(break_polling_get_());
+    ASSERT_TRUE(wait_until_([&] { return watch_failed_(); }));
     helper_->CancelElection();
     ASSERT_EQ(election_.wait_for(std::chrono::seconds(1)),
               std::future_status::ready);
     election_.get();
     EXPECT_EQ(version_, 0);
     EXPECT_EQ(lease_, 0);
-    EXPECT_FALSE(WatchFailed());
+    EXPECT_FALSE(watch_failed_());
 }
 
 TEST_P(RedisElectionWatchRetryTest, RecoversLostPollingConnection) {
     if (!FLAGS_redis_supports_client_kill) {
         GTEST_SKIP() << "Connection loss requires CLIENT KILL";
     }
-    const auto polling_id = PollingClientId();
+    const auto polling_id = polling_client_id_();
     // Leave the election, Pub/Sub and unrelated clients connected.
-    ASSERT_NO_FATAL_FAILURE(KillClient(polling_id));
-    ASSERT_TRUE(WaitUntil([&] { return WatchFailed(); }));
-    ASSERT_TRUE(WaitUntil([&] {
-        const auto recovered_id = PollingClientId();
-        return recovered_id > 0 && recovered_id != polling_id && !WatchFailed();
+    ASSERT_NO_FATAL_FAILURE(kill_client_(polling_id));
+    ASSERT_TRUE(wait_until_([&] { return watch_failed_(); }));
+    ASSERT_TRUE(wait_until_([&] {
+        const auto recovered_id = polling_client_id_();
+        return recovered_id > 0 && recovered_id != polling_id &&
+               !watch_failed_();
     }));
-    EXPECT_EQ(SubscriberCount(), GetParam() ? 0 : 1);
-    ASSERT_NO_FATAL_FAILURE(ExpireLeaderAndExpectElection());
+    EXPECT_EQ(subscriber_count_(), GetParam() ? 0 : 1);
+    ASSERT_NO_FATAL_FAILURE(expire_leader_and_expect_election_());
 }
 
 INSTANTIATE_TEST_SUITE_P(WatchModes, RedisElectionWatchRetryTest,

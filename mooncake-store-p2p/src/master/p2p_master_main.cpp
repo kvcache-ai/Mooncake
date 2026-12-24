@@ -110,7 +110,7 @@ DEFINE_uint32(standby_snapshot_chunk_size, 256,
 namespace mooncake {
 namespace {
 
-constexpr int kDefaultRedisPort = 6379;
+constexpr int DEFAULT_REDIS_PORT = 6379;
 
 bool IsCommandLineFlagExplicitlySet(const char* name) {
     google::CommandLineFlagInfo info;
@@ -306,12 +306,12 @@ void NormalizeRedisEndpoint(std::string& endpoint) {
     }
     if (endpoint.front() == '[') {
         if (endpoint.back() == ']') {
-            endpoint += ":" + std::to_string(kDefaultRedisPort);
+            endpoint += ":" + std::to_string(DEFAULT_REDIS_PORT);
         }
         return;
     }
     if (endpoint.find(':') == std::string::npos) {
-        endpoint += ":" + std::to_string(kDefaultRedisPort);
+        endpoint += ":" + std::to_string(DEFAULT_REDIS_PORT);
     }
 }
 

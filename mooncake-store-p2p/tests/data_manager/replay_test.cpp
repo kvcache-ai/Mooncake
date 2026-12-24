@@ -27,7 +27,7 @@
 namespace mooncake {
 namespace {
 
-constexpr const char* kTiers = R"({
+constexpr const char* TIERS = R"({
     "tiers": [
         {
             "type": "DRAM",
@@ -93,7 +93,7 @@ class Replay {
         Json::CharReaderBuilder builder;
         std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
         std::string errs;
-        const std::string text(kTiers);
+        const std::string text(TIERS);
         CHECK(reader->parse(text.data(), text.data() + text.size(),
                             &tier_config, &errs))
             << errs;
@@ -175,7 +175,7 @@ class Replay {
         return UUID{0, 0};
     }
 
-    void Drain() { manager_->DrainForTest(); }
+    void Drain() { manager_->drain_for_test_(); }
 
     std::vector<std::string> TakeCallbacks() { return callbacks_.TakeSorted(); }
     uint64_t RectifyCalls() const { return rectify_calls_; }
@@ -271,13 +271,13 @@ struct Step {
 // Stay below the fast tier's capacity. Reclaim has separate contract tests.
 std::vector<Step> BuildTrace() {
     std::vector<Step> steps;
-    const size_t kSmall = 4096;
-    const size_t kLarge = 256 * 1024;
+    const size_t SMALL = 4096;
+    const size_t LARGE = 256 * 1024;
 
     // --- writes and reads ---
     for (int i = 0; i < 6; ++i) {
         const std::string key = "diff/obj/" + std::to_string(i);
-        const size_t size = (i % 2 == 0) ? kSmall : kLarge;
+        const size_t size = (i % 2 == 0) ? SMALL : LARGE;
         steps.emplace_back("put " + key, [key, size](Replay& r) {
             return DoPut(r, key, size);
         });
@@ -300,11 +300,11 @@ std::vector<Step> BuildTrace() {
         auto waited = handle.value()->Wait();
         return waited ? std::string("ok") : Err(waited.error());
     });
-    steps.emplace_back("put duplicate", [kSmall](Replay& r) {
-        return DoPut(r, "diff/obj/0", kSmall);
+    steps.emplace_back("put duplicate", [SMALL](Replay& r) {
+        return DoPut(r, "diff/obj/0", SMALL);
     });
-    steps.emplace_back("get missing", [kSmall](Replay& r) {
-        return DoGet(r, "diff/absent", kSmall);
+    steps.emplace_back("get missing", [SMALL](Replay& r) {
+        return DoGet(r, "diff/absent", SMALL);
     });
     steps.emplace_back("query missing",
                        [](Replay& r) { return DoQuery(r, "diff/absent"); });
@@ -329,23 +329,23 @@ std::vector<Step> BuildTrace() {
     });
 
     // --- the forward write protocol ---
-    steps.emplace_back("prewrite", [kSmall](Replay& r) {
-        auto result = r.manager().PreWrite("diff/forward", kSmall);
+    steps.emplace_back("prewrite", [SMALL](Replay& r) {
+        auto result = r.manager().PreWrite("diff/forward", SMALL);
         if (!result) return Err(result.error());
         r.tokens["forward"] = result->write_operation_id;
         r.buffers["forward"] = result->remote_buffer;
         // The size is stable across runs.
         return "ok size=" + std::to_string(result->remote_buffer.size);
     });
-    steps.emplace_back("prewrite same key again", [kSmall](Replay& r) {
-        auto result = r.manager().PreWrite("diff/forward", kSmall);
+    steps.emplace_back("prewrite same key again", [SMALL](Replay& r) {
+        auto result = r.manager().PreWrite("diff/forward", SMALL);
         return result ? std::string("ok") : Err(result.error());
     });
     steps.emplace_back("commit wrong token", [](Replay& r) {
         auto result = r.manager().WriteCommit("diff/forward", generate_uuid());
         return result ? std::string("ok") : Err(result.error());
     });
-    steps.emplace_back("commit", [kSmall](Replay& r) {
+    steps.emplace_back("commit", [SMALL](Replay& r) {
         auto pre = r.tokens.find("forward");
         auto buffer = r.buffers.find("forward");
         if (pre == r.tokens.end() || buffer == r.buffers.end()) {
@@ -355,7 +355,7 @@ std::vector<Step> BuildTrace() {
         // would over RDMA. Committing an untouched buffer would compare only
         // error codes and never notice a forward-write path that corrupts
         // what it stores.
-        const std::string payload = Payload("diff/forward", kSmall);
+        const std::string payload = Payload("diff/forward", SMALL);
         if (buffer->second.addr == 0 || buffer->second.size != payload.size()) {
             return std::string("err:unusable-buffer");
         }
@@ -366,7 +366,7 @@ std::vector<Step> BuildTrace() {
     });
     steps.emplace_back(
         "read what the forward write stored",
-        [kSmall](Replay& r) { return DoGet(r, "diff/forward", kSmall); });
+        [SMALL](Replay& r) { return DoGet(r, "diff/forward", SMALL); });
     steps.emplace_back("query forward-written key",
                        [](Replay& r) { return DoQuery(r, "diff/forward"); });
     steps.emplace_back("commit again", [](Replay& r) {
@@ -378,8 +378,8 @@ std::vector<Step> BuildTrace() {
         auto result = r.manager().WriteRevoke("diff/never", generate_uuid());
         return result ? std::string("ok") : Err(result.error());
     });
-    steps.emplace_back("prewrite then revoke", [kSmall](Replay& r) {
-        auto pre = r.manager().PreWrite("diff/revoked", kSmall);
+    steps.emplace_back("prewrite then revoke", [SMALL](Replay& r) {
+        auto pre = r.manager().PreWrite("diff/revoked", SMALL);
         if (!pre) return Err(pre.error());
         auto revoked =
             r.manager().WriteRevoke("diff/revoked", pre->write_operation_id);
@@ -447,11 +447,11 @@ std::vector<Step> BuildTrace() {
         auto result = r.manager().Delete("diff/obj/3", r.TierAtRank(0));
         return result ? std::string("ok") : Err(result.error());
     });
-    steps.emplace_back("recreate deleted key", [kSmall](Replay& r) {
-        return DoPut(r, "diff/obj/2", kSmall);
+    steps.emplace_back("recreate deleted key", [SMALL](Replay& r) {
+        return DoPut(r, "diff/obj/2", SMALL);
     });
-    steps.emplace_back("read recreated key", [kSmall](Replay& r) {
-        return DoGet(r, "diff/obj/2", kSmall);
+    steps.emplace_back("read recreated key", [SMALL](Replay& r) {
+        return DoGet(r, "diff/obj/2", SMALL);
     });
 
     // --- traversal and topology ---
@@ -484,9 +484,8 @@ std::vector<Step> BuildTrace() {
         return "delta=" + std::to_string(r.RectifyCalls() - before);
     });
 
-    steps.emplace_back("prewrite onto the slow tier", [kSmall](Replay& r) {
-        auto result =
-            r.manager().PreWrite("diff/slow", kSmall, r.TierAtRank(1));
+    steps.emplace_back("prewrite onto the slow tier", [SMALL](Replay& r) {
+        auto result = r.manager().PreWrite("diff/slow", SMALL, r.TierAtRank(1));
         if (!result) {
             EXPECT_EQ(result.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
             return Err(result.error());

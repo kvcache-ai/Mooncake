@@ -24,15 +24,15 @@ TEST(ShmHelperTest, AllocateFindFree) {
     auto* h = ShmHelper::getInstance();
     ASSERT_NE(h, nullptr);
 
-    const size_t kSize = 1 << 20;  // 1 MiB
-    void* p = h->allocate(kSize);
+    const size_t TEST_SIZE = 1 << 20;  // 1 MiB
+    void* p = h->allocate(TEST_SIZE);
     ASSERT_NE(p, nullptr);
 
     // An address inside the segment resolves to it.
     auto seg = h->get_shm(static_cast<uint8_t*>(p) + 16);
     ASSERT_NE(seg, nullptr);
     EXPECT_EQ(seg->base_addr, p);
-    EXPECT_GE(seg->size, kSize);
+    EXPECT_GE(seg->size, TEST_SIZE);
 
     // The segment list contains the freshly allocated segment.
     bool found = false;
@@ -50,7 +50,7 @@ TEST(ShmHelperTest, AllocateFindFree) {
 }
 
 TEST(ShmHelperTest, ParallelPrefaultLargeSegment) {
-    constexpr char kThreadsEnv[] = "MC_SHM_PREFAULT_THREADS";
+    constexpr char THREADS_ENV[] = "MC_SHM_PREFAULT_THREADS";
     struct EnvGuard {
         const char* key;
         bool had_old = false;
@@ -65,14 +65,14 @@ TEST(ShmHelperTest, ParallelPrefaultLargeSegment) {
             EXPECT_EQ(had_old ? setenv(key, old_val.c_str(), 1) : unsetenv(key),
                       0);
         }
-    } guard(kThreadsEnv);
+    } guard(THREADS_ENV);
 
     auto* h = ShmHelper::getInstance();
     ASSERT_NE(h, nullptr);
     const long raw_page_size = sysconf(_SC_PAGESIZE);
     ASSERT_GT(raw_page_size, 0);
     const size_t page_size = static_cast<size_t>(raw_page_size);
-    constexpr size_t kSize = (64ULL << 20) + 1;
+    constexpr size_t TEST_SIZE = (64ULL << 20) + 1;
     struct TestCase {
         const char* value;
         int expected_threads;
@@ -87,7 +87,7 @@ TEST(ShmHelperTest, ParallelPrefaultLargeSegment) {
     auto release = [h](void* address) { EXPECT_EQ(h->free(address), 0); };
     for (const auto& [value, expected_threads] : cases) {
         SCOPED_TRACE(value ? value : "unset");
-        ASSERT_EQ(value ? setenv(kThreadsEnv, value, 1) : unsetenv(kThreadsEnv),
+        ASSERT_EQ(value ? setenv(THREADS_ENV, value, 1) : unsetenv(THREADS_ENV),
                   0);
         std::unique_ptr<void, decltype(release)> allocation(nullptr, release);
         const auto min_log_level = FLAGS_minloglevel;
@@ -95,7 +95,7 @@ TEST(ShmHelperTest, ParallelPrefaultLargeSegment) {
         testing::internal::CaptureStderr();
         FLAGS_minloglevel = google::GLOG_INFO;
         FLAGS_logtostderr = true;
-        EXPECT_NO_THROW(allocation.reset(h->allocate(kSize)));
+        EXPECT_NO_THROW(allocation.reset(h->allocate(TEST_SIZE)));
         FLAGS_logtostderr = log_to_stderr;
         FLAGS_minloglevel = min_log_level;
         const auto logs = testing::internal::GetCapturedStderr();
@@ -105,8 +105,8 @@ TEST(ShmHelperTest, ParallelPrefaultLargeSegment) {
         auto seg = h->get_shm(p);
         ASSERT_NE(seg, nullptr);
         EXPECT_EQ(seg->base_addr, p);
-        EXPECT_EQ(seg->size, kSize);
-        EXPECT_EQ(seg->requested_size, kSize);
+        EXPECT_EQ(seg->size, TEST_SIZE);
+        EXPECT_EQ(seg->requested_size, TEST_SIZE);
 
         // Both paths populate pages. Only user-space prefaulting logs
         // completion.
@@ -123,18 +123,19 @@ TEST(ShmHelperTest, ParallelPrefaultLargeSegment) {
         }
 
         // Check residency before reading any bytes, including the partial page.
-        std::vector<unsigned char> pages((kSize + page_size - 1) / page_size);
-        ASSERT_EQ(mincore(p, kSize, pages.data()), 0);
+        std::vector<unsigned char> pages((TEST_SIZE + page_size - 1) /
+                                         page_size);
+        ASSERT_EQ(mincore(p, TEST_SIZE, pages.data()), 0);
         EXPECT_TRUE(std::all_of(pages.begin(), pages.end(),
                                 [](unsigned char page) { return page & 1; }));
 
         auto* bytes = static_cast<uint8_t*>(p);
-        EXPECT_TRUE(std::all_of(bytes, bytes + kSize,
+        EXPECT_TRUE(std::all_of(bytes, bytes + TEST_SIZE,
                                 [](uint8_t byte) { return byte == 0; }));
         bytes[0] = 0x5a;
-        bytes[kSize - 1] = 0xa5;
+        bytes[TEST_SIZE - 1] = 0xa5;
         EXPECT_EQ(bytes[0], 0x5a);
-        EXPECT_EQ(bytes[kSize - 1], 0xa5);
+        EXPECT_EQ(bytes[TEST_SIZE - 1], 0xa5);
     }
 }
 

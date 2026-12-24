@@ -12,15 +12,15 @@ namespace mooncake {
 
 const char* ToString(EventType type) {
     switch (type) {
-        case EventType::kAccess:
+        case EventType::ACCESS:
             return "access";
-        case EventType::kCommit:
+        case EventType::COMMIT:
             return "commit";
-        case EventType::kDelete:
+        case EventType::DELETE:
             return "delete";
-        case EventType::kAllocationFailure:
+        case EventType::ALLOCATION_FAILURE:
             return "allocation_failure";
-        case EventType::kWatermark:
+        case EventType::WATERMARK:
             return "watermark";
     }
     return "unknown";
@@ -28,13 +28,13 @@ const char* ToString(EventType type) {
 
 const char* ToString(ConsumeResult result) {
     switch (result) {
-        case ConsumeResult::kApplied:
+        case ConsumeResult::APPLIED:
             return "applied";
-        case ConsumeResult::kCommandEnqueued:
+        case ConsumeResult::COMMAND_ENQUEUED:
             return "command_enqueued";
-        case ConsumeResult::kIgnored:
+        case ConsumeResult::IGNORED:
             return "ignored";
-        case ConsumeResult::kFailed:
+        case ConsumeResult::FAILED:
             return "failed";
     }
     return "unknown";
@@ -48,15 +48,15 @@ uint32_t SubscriptionMask(std::initializer_list<EventType> types) {
 
 const char* ToString(QueuePushResult result) {
     switch (result) {
-        case QueuePushResult::kEnqueued:
+        case QueuePushResult::ENQUEUED:
             return "enqueued";
-        case QueuePushResult::kCoalesced:
+        case QueuePushResult::COALESCED:
             return "coalesced";
-        case QueuePushResult::kDropped:
+        case QueuePushResult::DROPPED:
             return "dropped";
-        case QueuePushResult::kClosed:
+        case QueuePushResult::CLOSED:
             return "closed";
-        case QueuePushResult::kCancelled:
+        case QueuePushResult::CANCELLED:
             return "cancelled";
     }
     return "unknown";
@@ -82,8 +82,8 @@ EventCenter::EventCenter(const EventCenterConfig& config) : config_(config) {
         event_queues_.push_back(std::make_unique<BoundedQueue<BlockEvent>>(
             config.event_queue_capacity,
             [](BlockEvent& existing, const BlockEvent& incoming) {
-                if (existing.type != EventType::kAccess ||
-                    incoming.type != EventType::kAccess) {
+                if (existing.type != EventType::ACCESS ||
+                    incoming.type != EventType::ACCESS) {
                     return false;
                 }
                 return existing.key == incoming.key &&
@@ -93,7 +93,7 @@ EventCenter::EventCenter(const EventCenterConfig& config) : config_(config) {
     }
 }
 
-EventCenter::~EventCenter() { Stop(EventCenterStopMode::kCancel); }
+EventCenter::~EventCenter() { Stop(EventCenterStopMode::CANCEL); }
 
 tl::expected<void, ErrorCode> EventCenter::RegisterConsumer(
     EventConsumer* consumer) {
@@ -154,30 +154,30 @@ void EventCenter::Start() {
                 auto event = event_queues_[i]->Pop();
                 if (!event.has_value()) return;
                 processing_.fetch_add(1, std::memory_order_acq_rel);
-                ProcessEvent(*event, DeliveryMode::kQueued);
+                process_event_(*event, DeliveryMode::QUEUED);
                 processing_.fetch_sub(1, std::memory_order_acq_rel);
             }
         });
     }
 }
 
-size_t EventCenter::ShardFor(std::string_view key) const {
+size_t EventCenter::shard_for_(std::string_view key) const {
     return StringHash{}(key) % event_queues_.size();
 }
 
-void EventCenter::CountResult(size_t consumer_index, ConsumeResult result) {
+void EventCenter::count_result_(size_t consumer_index, ConsumeResult result) {
     ConsumerSlot& slot = *consumers_[consumer_index];
     switch (result) {
-        case ConsumeResult::kApplied:
+        case ConsumeResult::APPLIED:
             slot.applied.fetch_add(1, std::memory_order_relaxed);
             break;
-        case ConsumeResult::kCommandEnqueued:
+        case ConsumeResult::COMMAND_ENQUEUED:
             slot.command_enqueued.fetch_add(1, std::memory_order_relaxed);
             break;
-        case ConsumeResult::kIgnored:
+        case ConsumeResult::IGNORED:
             slot.ignored.fetch_add(1, std::memory_order_relaxed);
             break;
-        case ConsumeResult::kFailed:
+        case ConsumeResult::FAILED:
             // Never swallowed: a consumer that cannot apply a fact is a
             // correctness problem somewhere, and the counter is what an
             // operator alarms on.
@@ -190,11 +190,11 @@ void EventCenter::CountResult(size_t consumer_index, ConsumeResult result) {
 
 QueuePushResult EventCenter::Publish(BlockEvent event) {
     if (stopped_.load(std::memory_order_acquire)) {
-        return QueuePushResult::kClosed;
+        return QueuePushResult::CLOSED;
     }
     const bool reliable =
-        event.type == EventType::kCommit || event.type == EventType::kDelete;
-    const size_t shard = ShardFor(event.key);
+        event.type == EventType::COMMIT || event.type == EventType::DELETE;
+    const size_t shard = shard_for_(event.key);
 
     // Copied before the push so the inline fallback still has the event: Push
     // moves its argument on the enqueued path.
@@ -203,25 +203,25 @@ QueuePushResult EventCenter::Publish(BlockEvent event) {
 
     const QueuePushResult result = event_queues_[shard]->Push(
         std::move(event),
-        reliable ? QueuePushMode::kReliable : QueuePushMode::kBestEffort);
+        reliable ? QueuePushMode::RELIABLE : QueuePushMode::BEST_EFFORT);
 
-    if (result == QueuePushResult::kEnqueued) {
+    if (result == QueuePushResult::ENQUEUED) {
         events_enqueued_.fetch_add(1, std::memory_order_relaxed);
         return result;
     }
-    if (reliable && result == QueuePushResult::kDropped) {
+    if (reliable && result == QueuePushResult::DROPPED) {
         // A lifecycle event may not be lost. Applying it here keeps every
         // consumer's state correct at the cost of not producing commands for
         // it, which is strictly better than blocking the writer that published
         // it. The shard's lifecycle reserve is what makes this rare rather
         // than a consequence of a read burst.
-        ProcessEvent(fallback, DeliveryMode::kInline);
+        process_event_(fallback, DeliveryMode::INLINE);
         inline_applied_.fetch_add(1, std::memory_order_relaxed);
     }
     return result;
 }
 
-void EventCenter::ProcessEvent(const BlockEvent& event, DeliveryMode mode) {
+void EventCenter::process_event_(const BlockEvent& event, DeliveryMode mode) {
     const size_t type = static_cast<size_t>(event.type);
     if (type >= subscribers_.size()) return;
     const std::vector<size_t>& targets = subscribers_[type];
@@ -236,7 +236,7 @@ void EventCenter::ProcessEvent(const BlockEvent& event, DeliveryMode mode) {
         const ConsumeResult result =
             consumers_[index]->consumer->Consume(event, mode);
         consumer_deliveries_.fetch_add(1, std::memory_order_relaxed);
-        CountResult(index, result);
+        count_result_(index, result);
     }
 }
 
@@ -248,7 +248,7 @@ EventPublisher EventCenter::Publisher() {
 void EventCenter::Stop(EventCenterStopMode mode) {
     if (stopped_.exchange(true, std::memory_order_acq_rel)) return;
 
-    if (mode == EventCenterStopMode::kCancel) {
+    if (mode == EventCenterStopMode::CANCEL) {
         for (auto& queue : event_queues_) queue->Clear();
     }
     // Closed first, then joined. Pop keeps handing out queued items after
@@ -262,11 +262,11 @@ void EventCenter::Stop(EventCenterStopMode mode) {
     }
     workers_.clear();
 
-    if (mode == EventCenterStopMode::kDrain) {
+    if (mode == EventCenterStopMode::DRAIN) {
         // No workers were running (a test, or a very early Stop), so the
         // backlog is applied here. Safe now: the joins above guarantee this
         // thread is the only consumer.
-        PumpQueuedEvents();
+        pump_queued_events_();
     }
 }
 
@@ -274,12 +274,12 @@ bool EventCenter::IsStopped() const {
     return stopped_.load(std::memory_order_acquire);
 }
 
-void EventCenter::PumpQueuedEvents() {
+void EventCenter::pump_queued_events_() {
     for (auto& queue : event_queues_) {
         for (;;) {
             auto event = queue->TryPop();
             if (!event.has_value()) break;
-            ProcessEvent(*event, DeliveryMode::kQueued);
+            process_event_(*event, DeliveryMode::QUEUED);
         }
     }
 }
@@ -288,7 +288,7 @@ void EventCenter::DrainForTest() {
     if (workers_.empty()) {
         // Nothing else is consuming, so pumping here is both safe and the
         // only way the backlog gets applied.
-        PumpQueuedEvents();
+        pump_queued_events_();
         return;
     }
     // Workers own the queues. Consuming alongside them would add a second
@@ -338,7 +338,7 @@ QueuePushResult EventPublisher::Publish(BlockEvent event) const {
     // torn down, and losing an event during shutdown is preferable to keeping
     // the sink alive from the producer side.
     auto sink = sink_.lock();
-    if (!sink) return QueuePushResult::kClosed;
+    if (!sink) return QueuePushResult::CLOSED;
     return sink->Publish(std::move(event));
 }
 

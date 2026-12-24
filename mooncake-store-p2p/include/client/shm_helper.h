@@ -73,7 +73,7 @@ class ShmHelper {
     ShmHelper();
     ~ShmHelper();
 
-    std::shared_ptr<ShmSegment> find_segment(void* addr, bool include_padding);
+    std::shared_ptr<ShmSegment> find_segment_(void* addr, bool include_padding);
     std::vector<std::shared_ptr<ShmSegment>> shms_;
     static std::mutex shm_mutex_;
     bool use_hugepage_ = false;

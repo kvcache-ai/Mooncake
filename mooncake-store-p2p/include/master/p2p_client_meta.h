@@ -105,19 +105,19 @@ class P2PClientMeta final {
     }
 
    private:
-    auto InnerStatusCheck() const -> tl::expected<void, ErrorCode>;
-    void InnerUpdateHeartbeat();
-    std::pair<P2PClientStatus, P2PClientStatus> InnerUpdateHealthStatus();
-    void ApplyHealthTransition(P2PClientStatus old_status,
-                               P2PClientStatus new_status);
-    std::string HealthToString(P2PClientStatus status) const;
+    auto inner_status_check_() const -> tl::expected<void, ErrorCode>;
+    void inner_update_heartbeat_();
+    std::pair<P2PClientStatus, P2PClientStatus> inner_update_health_status_();
+    void apply_health_transition_(P2PClientStatus old_status,
+                                  P2PClientStatus new_status);
+    std::string health_to_string_(P2PClientStatus status) const;
     /// Free/total capacity over the segments eligible for write-route scoring.
     struct CapacityStat {
         size_t free = 0;
         size_t total = 0;
     };
     // Aggregates eligible free/total capacity under one segment read lock.
-    CapacityStat GetWriteScoreCapacity(
+    CapacityStat get_write_score_capacity_(
         const std::vector<std::string>& tag_filters, int priority_limit,
         bool top_tier_only) const;
 

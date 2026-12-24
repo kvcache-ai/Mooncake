@@ -43,7 +43,7 @@ class ClientHttpMetricsTest : public ::testing::Test {
         google::ShutdownGoogleLogging();
     }
 
-    bool StartP2PService(const std::map<std::string, std::string>& labels) {
+    bool start_p2p_service_(const std::map<std::string, std::string>& labels) {
         p2p_master_ = std::make_unique<testing::InProcP2PMaster>();
         if (!p2p_master_->Start()) {
             LOG(ERROR) << "Failed to start metrics-test P2P master";
@@ -52,7 +52,7 @@ class ClientHttpMetricsTest : public ::testing::Test {
         auto config =
             P2PClientConfigBuilder::build_p2p_real_client(
                 "127.0.0.1", "P2PHANDSHAKE", "tcp", std::nullopt,
-                p2p_master_->master_address(),
+                p2p_master_->MasterAddress(),
                 R"({"tiers":[{"type":"DRAM","capacity":1048576,"priority":100}]})",
                 1048576, nullptr, "", /*client_rpc_port=*/0)
                 .value();
@@ -159,7 +159,7 @@ TEST_F(ClientHttpMetricsTest, ConfigWithLabels) {
 // Serializer fixtures construct metrics directly; factory policy is covered
 // separately below. Runtime metrics handlers belong to P2PClientService.
 TEST_F(ClientHttpMetricsTest, P2PClientMetricsHttpEndpointsTest) {
-    ASSERT_TRUE(StartP2PService({{"p2p_label", "p2p_value"}}));
+    ASSERT_TRUE(start_p2p_service_({{"p2p_label", "p2p_value"}}));
     const uint16_t test_port = p2p_service_->GetHttpPort();
     auto* p2p_metrics = p2p_service_->GetMetrics();
     ASSERT_NE(p2p_metrics, nullptr);
@@ -363,7 +363,7 @@ TEST_F(ClientHttpMetricsTest, IndependentMetricsHttpEndpointsTest) {
 }
 
 TEST_F(ClientHttpMetricsTest, P2PClientPeerMetricsHttpEndpointsTest) {
-    ASSERT_TRUE(StartP2PService({{"p2p_label", "peer_test"}}));
+    ASSERT_TRUE(start_p2p_service_({{"p2p_label", "peer_test"}}));
     const uint16_t test_port = p2p_service_->GetHttpPort();
     auto* p2p_metrics = p2p_service_->GetMetrics();
     ASSERT_NE(p2p_metrics, nullptr);

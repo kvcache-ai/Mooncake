@@ -49,8 +49,8 @@ class HugepageSizeEnvTest : public ::testing::Test {
         FLAGS_minloglevel = google::WARNING;
     }
 
-    ScopedEnvVar use_hugepage{"MC_STORE_USE_HUGEPAGE"};
-    ScopedEnvVar hugepage_size{"MC_STORE_HUGEPAGE_SIZE"};
+    ScopedEnvVar use_hugepage_{"MC_STORE_USE_HUGEPAGE"};
+    ScopedEnvVar hugepage_size_{"MC_STORE_HUGEPAGE_SIZE"};
 };
 
 TEST_F(HugepageSizeEnvTest, AppliesMmapAndMemfdFlagsForEachSupportedSize) {
@@ -65,10 +65,10 @@ TEST_F(HugepageSizeEnvTest, AppliesMmapAndMemfdFlagsForEachSupportedSize) {
         {"1GB", MAP_HUGE_1GB, MFD_HUGE_1GB},
     };
 
-    use_hugepage.Set("1");
+    use_hugepage_.Set("1");
     for (const auto& entry : cases) {
         SCOPED_TRACE(entry.value);
-        hugepage_size.Set(entry.value);
+        hugepage_size_.Set(entry.value);
 
         unsigned int mmap_flags = MAP_PRIVATE;
         EXPECT_NE(get_hugepage_size_from_env(&mmap_flags), 0);
@@ -82,8 +82,8 @@ TEST_F(HugepageSizeEnvTest, AppliesMmapAndMemfdFlagsForEachSupportedSize) {
 }
 
 TEST_F(HugepageSizeEnvTest, LogsSelectedSizeOnlyWhenFlagsAreRequested) {
-    use_hugepage.Set("1");
-    hugepage_size.Set("512MB");
+    use_hugepage_.Set("1");
+    hugepage_size_.Set("512MB");
 
     ::testing::internal::CaptureStderr();
     EXPECT_EQ(get_hugepage_size_from_env(), 512ULL * 1024 * 1024);

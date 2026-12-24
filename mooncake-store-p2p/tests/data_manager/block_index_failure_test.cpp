@@ -136,9 +136,9 @@ void operator delete[](void* memory, std::align_val_t,
 namespace mooncake {
 namespace {
 
-constexpr UUID kTilerId{0xFA57, 0x0001};
-constexpr size_t kCapacity = 1u << 20;
-constexpr size_t kBlockBytes = 100;
+constexpr UUID TILER_ID{0xFA57, 0x0001};
+constexpr size_t CAPACITY = 1u << 20;
+constexpr size_t BLOCK_BYTES = 100;
 
 // Delegate real DRAM storage to its pool while observing the moment physical
 // release happens. The callback reenters the index: holding either its ordering
@@ -159,7 +159,7 @@ class ReentrantFreeState final : public BlockPoolState {
     BlockDataHandle* Get(PhysicalBlockId) const override {
         return &allocation_.Data();
     }
-    size_t Capacity() const override { return kCapacity; }
+    size_t Capacity() const override { return CAPACITY; }
     size_t Usage() const override {
         return allocation_ ? allocation_.Size() : 0;
     }
@@ -182,14 +182,14 @@ class BlockIndexFailureTest : public ::testing::TestWithParam<const char*> {
 
     void SetUp() override {
         DramArenaConfig arena;
-        arena.capacity_bytes = kCapacity;
+        arena.capacity_bytes = CAPACITY;
         arena.alignment = 1;
         DramBlockPoolConfig config;
         config.arenas.push_back(arena);
         pool_ = std::make_shared<DramBlockPool>(config, nullptr);
         ASSERT_TRUE(pool_->Init());
         registry_ = BlockRegistry(BlockRegistryConfig{});
-        ResetIndex();
+        reset_index_();
     }
 
     void TearDown() override {
@@ -200,7 +200,7 @@ class BlockIndexFailureTest : public ::testing::TestWithParam<const char*> {
         index_.reset();
     }
 
-    void ResetIndex() {
+    void reset_index_() {
         if (index_) {
             auto entries = index_->Drain();
             entries.clear();
@@ -208,19 +208,20 @@ class BlockIndexFailureTest : public ::testing::TestWithParam<const char*> {
         BlockIndexConfig config;
         config.type = GetParam();
         config.shard_count = 4;
-        auto created = CreateBlockIndex(config, kTilerId, kCapacity);
+        auto created = CreateBlockIndex(config, TILER_ID, CAPACITY);
         CHECK(created);
         index_ = std::move(*created);
     }
 
-    BlockRegistrationHandle Register(std::string_view key) {
+    BlockRegistrationHandle register_(std::string_view key) {
         auto registered = registry_.Register(key);
         CHECK(registered);
         return *registered;
     }
 
-    CompletedBlock MakeCompleted(const BlockRegistrationHandle& registration) {
-        auto allocation = pool_->Allocate(kBlockBytes, 1);
+    CompletedBlock make_completed_(
+        const BlockRegistrationHandle& registration) {
+        auto allocation = pool_->Allocate(BLOCK_BYTES, 1);
         CHECK(allocation);
         const auto physical_id = allocation->Id();
         auto* data = &allocation->Data();
@@ -228,13 +229,13 @@ class BlockIndexFailureTest : public ::testing::TestWithParam<const char*> {
             std::move(*allocation), [this, registration] {
                 (void)index_->Lookup(registration);
                 (void)index_->Stats();
-                (void)index_->SelectVictims(kCapacity);
+                (void)index_->SelectVictims(CAPACITY);
                 ++physical_frees_;
             });
         auto mutable_block =
             MutableBlock::MakeForTiler(BlockAllocation::MakeForPool(
-                physical_id, kBlockBytes, data, std::move(observer)));
-        const std::string payload(kBlockBytes, 'x');
+                physical_id, BLOCK_BYTES, data, std::move(observer)));
+        const std::string payload(BLOCK_BYTES, 'x');
         CHECK(mutable_block.Write(
             0, std::as_bytes(std::span<const char>(payload))));
         auto completed =
@@ -255,11 +256,11 @@ TEST_P(BlockIndexFailureTest, AllocationFailureRollsBackVisibilityAndOrdering) {
     // Sweep every possible allocation site rather than assuming a particular
     // hash-map implementation or entry-allocation order.
     for (int64_t nth = 0; nth < 16; ++nth) {
-        ResetIndex();
-        auto stable = Register("stable");
-        ASSERT_TRUE(index_->Insert(MakeCompleted(stable), stable));
-        auto doomed = Register("doomed");
-        auto completed = MakeCompleted(doomed);
+        reset_index_();
+        auto stable = register_("stable");
+        ASSERT_TRUE(index_->Insert(make_completed_(stable), stable));
+        auto doomed = register_("doomed");
+        auto completed = make_completed_(doomed);
         const size_t frees_before = physical_frees_;
         auto inserted = [&] {
             struct DisarmOnReturn {
@@ -274,16 +275,16 @@ TEST_P(BlockIndexFailureTest, AllocationFailureRollsBackVisibilityAndOrdering) {
             EXPECT_EQ(inserted.error(), ErrorCode::INTERNAL_ERROR);
             EXPECT_FALSE(index_->Lookup(doomed));
             EXPECT_EQ(index_->Stats().entry_count, 1u);
-            EXPECT_EQ(pool_->Usage(), kBlockBytes);
+            EXPECT_EQ(pool_->Usage(), BLOCK_BYTES);
             EXPECT_EQ(physical_frees_, frees_before + 1);
         } else {
             ++successes;
             EXPECT_TRUE(index_->Lookup(doomed));
             EXPECT_EQ(index_->Stats().entry_count, 2u);
         }
-        const auto victims = index_->SelectVictims(kCapacity);
+        const auto victims = index_->SelectVictims(CAPACITY);
         EXPECT_EQ(victims.size(), index_->Stats().entry_count) << "nth=" << nth;
-        EXPECT_EQ(index_->Stats().indexed_bytes, victims.size() * kBlockBytes);
+        EXPECT_EQ(index_->Stats().indexed_bytes, victims.size() * BLOCK_BYTES);
         for (const auto& victim : victims) {
             auto registration = victim.registration.Lock();
             ASSERT_TRUE(registration);
@@ -293,9 +294,9 @@ TEST_P(BlockIndexFailureTest, AllocationFailureRollsBackVisibilityAndOrdering) {
         }
         if (!inserted) {
             // A failed insert leaves no node that could reject or hide a retry.
-            auto retry = index_->Insert(MakeCompleted(doomed), doomed);
+            auto retry = index_->Insert(make_completed_(doomed), doomed);
             ASSERT_TRUE(retry) << "nth=" << nth;
-            EXPECT_EQ(index_->SelectVictims(kCapacity).size(), 2u);
+            EXPECT_EQ(index_->SelectVictims(CAPACITY).size(), 2u);
         }
     }
     EXPECT_GT(failures, 0u)
@@ -312,35 +313,35 @@ TEST_P(BlockIndexFailureTest,
             ~DisarmOnReturn() { DisarmAllocationFailure(); }
         } disarm;
         FailAllocationAfter(0);
-        return CreateBlockIndex(config, kTilerId, kCapacity);
+        return CreateBlockIndex(config, TILER_ID, CAPACITY);
     }();
     ASSERT_FALSE(failed);
     EXPECT_EQ(failed.error(), ErrorCode::INTERNAL_ERROR);
 
-    auto recovered = CreateBlockIndex(config, kTilerId, kCapacity);
+    auto recovered = CreateBlockIndex(config, TILER_ID, CAPACITY);
     ASSERT_TRUE(recovered);
-    EXPECT_EQ((*recovered)->TilerId(), kTilerId);
+    EXPECT_EQ((*recovered)->TilerId(), TILER_ID);
     EXPECT_EQ((*recovered)->ShardCount(), config.shard_count);
     EXPECT_EQ((*recovered)->Stats().entry_count, 0u);
-    EXPECT_TRUE((*recovered)->SelectVictims(kCapacity).empty());
+    EXPECT_TRUE((*recovered)->SelectVictims(CAPACITY).empty());
 }
 
 TEST_P(BlockIndexFailureTest,
        RejectedAndDetachedAllocationsReleaseOutsideLocks) {
-    auto registration = Register("physical-release");
+    auto registration = register_("physical-release");
     {
         auto inserted =
-            index_->Insert(MakeCompleted(registration), registration);
+            index_->Insert(make_completed_(registration), registration);
         ASSERT_TRUE(inserted);
     }
     const size_t frees_before = physical_frees_;
-    auto duplicate = MakeCompleted(registration);
+    auto duplicate = make_completed_(registration);
     auto rejected = index_->Insert(std::move(duplicate), registration);
     ASSERT_FALSE(rejected);
     EXPECT_EQ(rejected.error(), ErrorCode::OBJECT_ALREADY_EXISTS);
     EXPECT_FALSE(static_cast<bool>(duplicate));
     EXPECT_EQ(physical_frees_, frees_before + 1);
-    EXPECT_EQ(pool_->Usage(), kBlockBytes);
+    EXPECT_EQ(pool_->Usage(), BLOCK_BYTES);
 
     auto snapshot = index_->Lookup(registration);
     ASSERT_TRUE(snapshot);
@@ -352,7 +353,7 @@ TEST_P(BlockIndexFailureTest,
     EXPECT_EQ(physical_frees_, frees_before + 2);
     EXPECT_EQ(pool_->Usage(), 0u);
 
-    ASSERT_TRUE(index_->Insert(MakeCompleted(registration), registration));
+    ASSERT_TRUE(index_->Insert(make_completed_(registration), registration));
     auto drained = index_->Drain();
     EXPECT_EQ(physical_frees_, frees_before + 2);
     drained.clear();

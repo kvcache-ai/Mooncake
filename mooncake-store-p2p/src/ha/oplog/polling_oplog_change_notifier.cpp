@@ -31,7 +31,7 @@ ErrorCode PollingOpLogChangeNotifier::Start(
     last_scanned_sequence_id_.store(start_sequence_id);
     running_.store(true);
     healthy_.store(true);
-    poll_thread_ = std::thread(&PollingOpLogChangeNotifier::PollLoop, this);
+    poll_thread_ = std::thread(&PollingOpLogChangeNotifier::poll_loop_, this);
 
     return ErrorCode::OK;
 }
@@ -49,7 +49,7 @@ bool PollingOpLogChangeNotifier::IsHealthy() const {
     return running_.load() && healthy_.load();
 }
 
-void PollingOpLogChangeNotifier::PollLoop() {
+void PollingOpLogChangeNotifier::poll_loop_() {
     while (running_.load()) {
         uint64_t last_seq = last_scanned_sequence_id_.load();
         std::vector<OpLogEntry> entries;

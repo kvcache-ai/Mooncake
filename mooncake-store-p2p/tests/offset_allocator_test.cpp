@@ -71,13 +71,13 @@ class AllocationHandleWrapper {
     // Constructor for valid allocation
     AllocationHandleWrapper(std::shared_ptr<AllocatorWrapper> allocator_wrapper,
                             OffsetAllocationHandle handle)
-        : m_allocator_wrapper(std::move(allocator_wrapper)),
-          m_handle(std::move(handle)) {}
+        : allocator_wrapper_(std::move(allocator_wrapper)),
+          handle_(std::move(handle)) {}
 
     // Move constructor
     AllocationHandleWrapper(AllocationHandleWrapper&& other) noexcept
-        : m_allocator_wrapper(std::move(other.m_allocator_wrapper)),
-          m_handle(std::move(other.m_handle)) {}
+        : allocator_wrapper_(std::move(other.allocator_wrapper_)),
+          handle_(std::move(other.handle_)) {}
 
     // Move assignment operator
     AllocationHandleWrapper& operator=(
@@ -91,20 +91,20 @@ class AllocationHandleWrapper {
     ~AllocationHandleWrapper();
 
     // Check if the allocation handle is valid
-    bool isValid() const { return m_handle.isValid(); }
+    bool isValid() const { return handle_.isValid(); }
 
     // Get address
-    uint64_t address() const { return m_handle.address(); }
+    uint64_t address() const { return handle_.address(); }
 
     // Get size
-    uint64_t size() const { return m_handle.size(); }
+    uint64_t size() const { return handle_.size(); }
 
     // Get the underlying handle
-    OffsetAllocationHandle& getHandle() { return m_handle; }
+    OffsetAllocationHandle& GetHandle() { return handle_; }
 
    private:
-    std::shared_ptr<AllocatorWrapper> m_allocator_wrapper;
-    OffsetAllocationHandle m_handle;
+    std::shared_ptr<AllocatorWrapper> allocator_wrapper_;
+    OffsetAllocationHandle handle_;
 };
 
 // The wrapper will track the allocated memory spaces and check if the
@@ -137,11 +137,11 @@ class AllocatorWrapper : public std::enable_shared_from_this<AllocatorWrapper> {
 
     // Allocate memory and return a wrapped handle
     std::optional<AllocationHandleWrapper> allocate(size_t size) {
-        if (!m_allocator) {
+        if (!allocator_) {
             return std::nullopt;
         }
 
-        auto handle = m_allocator->allocate(size);
+        auto handle = allocator_->allocate(size);
         if (!handle.has_value()) {
             return std::nullopt;
         }
@@ -149,41 +149,40 @@ class AllocatorWrapper : public std::enable_shared_from_this<AllocatorWrapper> {
         // Validate the allocation
         EXPECT_EQ(handle->size(), size)
             << "Allocation size mismatch: " << handle->size() << " != " << size;
-        verifyAllocation(handle->address(), handle->address() + handle->size());
+        verify_allocation_(handle->address(),
+                           handle->address() + handle->size());
 
         // Record the allocation
-        m_allocated_regions[handle->address()] = {
+        allocated_regions_[handle->address()] = {
             handle->address(), handle->address() + handle->size()};
 
         return AllocationHandleWrapper(shared_from_this(), std::move(*handle));
     }
 
     // Substitute the allocator with a new one.
-    void substituteAllocator(std::shared_ptr<OffsetAllocator> allocator) {
-        m_allocator = std::move(allocator);
+    void SubstituteAllocator(std::shared_ptr<OffsetAllocator> allocator) {
+        allocator_ = std::move(allocator);
     }
 
-    std::shared_ptr<OffsetAllocator> getAllocator() const {
-        return m_allocator;
-    }
+    std::shared_ptr<OffsetAllocator> GetAllocator() const { return allocator_; }
 
     // Get storage report
     OffsetAllocStorageReport storageReport() const {
-        return m_allocator->storageReport();
+        return allocator_->storageReport();
     }
 
     // Get metrics
-    OffsetAllocatorMetrics getMetrics() const {
-        return m_allocator->get_metrics();
+    OffsetAllocatorMetrics GetMetrics() const {
+        return allocator_->get_metrics();
     }
 
    private:
     // Constructor
-    AllocatorWrapper(uint64_t base, size_t size, uint32 maxAllocs = 128 * 1024)
-        : m_allocator(
-              OffsetAllocator::create(base, size, maxAllocs / 2, maxAllocs)),
-          m_base(base),
-          m_buffer_size(size) {
+    AllocatorWrapper(uint64_t base, size_t size, uint32 max_allocs = 128 * 1024)
+        : allocator_(
+              OffsetAllocator::create(base, size, max_allocs / 2, max_allocs)),
+          base_(base),
+          buffer_size_(size) {
         // The allocator is created with the specified base and size
         // We can now properly track the allocation bounds
     }
@@ -191,39 +190,39 @@ class AllocatorWrapper : public std::enable_shared_from_this<AllocatorWrapper> {
     // Constructor with specified init_capacity and max_capacity.
     AllocatorWrapper(uint64_t base, size_t size, uint32 init_capacity,
                      uint32 max_capacity)
-        : m_allocator(
+        : allocator_(
               OffsetAllocator::create(base, size, init_capacity, max_capacity)),
-          m_base(base),
-          m_buffer_size(size) {
+          base_(base),
+          buffer_size_(size) {
         // The allocator is created with the specified base and size
         // We can now properly track the allocation bounds
     }
 
     // Called by AllocationHandleWrapper when it's destroyed
-    void onHandleDeallocated(uint64_t address, uint64_t size) {
-        ASSERT_TRUE(m_allocated_regions.find(address) !=
-                    m_allocated_regions.end())
+    void on_handle_deallocated_(uint64_t address, uint64_t size) {
+        ASSERT_TRUE(allocated_regions_.find(address) !=
+                    allocated_regions_.end())
             << "Allocation not found in tracking: " << address;
-        ASSERT_EQ(m_allocated_regions[address].end, address + size)
-            << "Allocation size mismatch: " << m_allocated_regions[address].end
+        ASSERT_EQ(allocated_regions_[address].end, address + size)
+            << "Allocation size mismatch: " << allocated_regions_[address].end
             << " != " << address + size;
-        m_allocated_regions.erase(address);
+        allocated_regions_.erase(address);
     }
 
     // Check if an allocation is legal (within bounds and doesn't overlap)
-    void verifyAllocation(uint64_t begin, uint64_t end) const {
+    void verify_allocation_(uint64_t begin, uint64_t end) const {
         // Check bounds
-        ASSERT_TRUE(begin >= m_base && end <= m_base + m_buffer_size)
+        ASSERT_TRUE(begin >= base_ && end <= base_ + buffer_size_)
             << "Allocation is out of bounds: "
-            << "Begin: " << begin << ", End: " << end << ", Base: " << m_base
-            << ", Buffer Size: " << m_buffer_size;
+            << "Begin: " << begin << ", End: " << end << ", Base: " << base_
+            << ", Buffer Size: " << buffer_size_;
 
         // Check for overlap with existing allocations using O(log(N)) algorithm
         // Find the first region that starts >= begin
-        auto it = m_allocated_regions.lower_bound(begin);
+        auto it = allocated_regions_.lower_bound(begin);
 
         // Check if the previous region (if exists) overlaps with our allocation
-        if (it != m_allocated_regions.begin()) {
+        if (it != allocated_regions_.begin()) {
             auto prev_it = std::prev(it);
             if (prev_it->second.end > begin) {
                 ASSERT_TRUE(false)
@@ -236,7 +235,7 @@ class AllocatorWrapper : public std::enable_shared_from_this<AllocatorWrapper> {
         }
 
         // Check if the current region (if exists) overlaps with our allocation
-        if (it != m_allocated_regions.end() && it->second.begin < end) {
+        if (it != allocated_regions_.end() && it->second.begin < end) {
             ASSERT_TRUE(false)
                 << "Allocation overlaps with current region: "
                 << "New allocation [" << begin << ", " << end << ") "
@@ -250,10 +249,10 @@ class AllocatorWrapper : public std::enable_shared_from_this<AllocatorWrapper> {
         uint64_t end;
     };
 
-    std::shared_ptr<OffsetAllocator> m_allocator;
-    uint64_t m_base;
-    uint64_t m_buffer_size;
-    std::map<uint64_t, AllocatedRegion> m_allocated_regions;
+    std::shared_ptr<OffsetAllocator> allocator_;
+    uint64_t base_;
+    uint64_t buffer_size_;
+    std::map<uint64_t, AllocatedRegion> allocated_regions_;
 
     friend class AllocationHandleWrapper;
 };
@@ -261,9 +260,9 @@ class AllocatorWrapper : public std::enable_shared_from_this<AllocatorWrapper> {
 // Implementation of AllocationHandleWrapper methods that need AllocatorWrapper
 // to be fully defined
 AllocationHandleWrapper::~AllocationHandleWrapper() {
-    if (m_allocator_wrapper && m_handle.isValid()) {
-        m_allocator_wrapper->onHandleDeallocated(m_handle.address(),
-                                                 m_handle.size());
+    if (allocator_wrapper_ && handle_.isValid()) {
+        allocator_wrapper_->on_handle_deallocated_(handle_.address(),
+                                                   handle_.size());
     }
 }
 
@@ -271,14 +270,14 @@ AllocationHandleWrapper& AllocationHandleWrapper::operator=(
     AllocationHandleWrapper&& other) noexcept {
     if (this != &other) {
         // Notify allocator wrapper about deallocation
-        if (m_allocator_wrapper && m_handle.isValid()) {
-            m_allocator_wrapper->onHandleDeallocated(m_handle.address(),
-                                                     m_handle.size());
+        if (allocator_wrapper_ && handle_.isValid()) {
+            allocator_wrapper_->on_handle_deallocated_(handle_.address(),
+                                                       handle_.size());
         }
 
         // Move from other
-        m_allocator_wrapper = std::move(other.m_allocator_wrapper);
-        m_handle = std::move(other.m_handle);
+        allocator_wrapper_ = std::move(other.allocator_wrapper_);
+        handle_ = std::move(other.handle_);
     }
     return *this;
 }
@@ -289,201 +288,196 @@ class OffsetAllocatorTest : public ::testing::Test {
 
     void TearDown() override {}
 
-    void lockAllocator(const std::shared_ptr<OffsetAllocator>& allocator) {
-        allocator->m_mutex.lock();
+    void lock_allocator_(const std::shared_ptr<OffsetAllocator>& allocator) {
+        allocator->mutex_.lock();
     }
 
-    void unlockAllocator(const std::shared_ptr<OffsetAllocator>& allocator) {
-        allocator->m_mutex.unlock();
+    void unlock_allocator_(const std::shared_ptr<OffsetAllocator>& allocator) {
+        allocator->mutex_.unlock();
     }
 
-    bool isLargestFreeRegionHintTightened(
+    bool is_largest_free_region_hint_tightened_(
         const std::shared_ptr<OffsetAllocator>& allocator) {
-        MutexLocker lock(&allocator->m_mutex);
-        return allocator->m_largest_free_region_tightened;
+        MutexLocker lock(&allocator->mutex_);
+        return allocator->largest_free_region_tightened_;
     }
 
-    bool canAllocateWithoutFastFail(
+    bool can_allocate_without_fast_fail_(
         const std::shared_ptr<OffsetAllocator>& allocator, size_t size) {
-        MutexLocker lock(&allocator->m_mutex);
-        const uint64_t quantum = uint64_t{1} << allocator->m_multiplier_bits;
+        MutexLocker lock(&allocator->mutex_);
+        const uint64_t quantum = uint64_t{1} << allocator->multiplier_bits_;
         if (size == 0 ||
             size > std::numeric_limits<uint64_t>::max() - (quantum - 1)) {
             return false;
         }
         const uint64_t normalized_size = (size + quantum - 1) / quantum;
-        if (!allocator->m_allocator ||
-            normalized_size > allocator->m_allocator->m_size) {
+        if (!allocator->allocator_ ||
+            normalized_size > allocator->allocator_->size_) {
             return false;
         }
 
-        auto allocation = allocator->m_allocator->allocate(
+        auto allocation = allocator->allocator_->allocate(
             static_cast<uint32>(normalized_size));
         if (allocation.isNoSpace()) {
             return false;
         }
-        allocator->m_allocator->free(allocation);
-        allocator->refreshLargestFreeRegion();
+        allocator->allocator_->free(allocation);
+        allocator->refresh_largest_free_region_();
         return true;
     }
 
-    uint64_t multiplierBits(
+    uint64_t get_multiplier_bits_(
         const std::shared_ptr<OffsetAllocator>& allocator) const {
-        return allocator->m_multiplier_bits;
+        return allocator->multiplier_bits_;
     }
 
-    OffsetAllocationHandle copyHandleWithNewAllocator(
+    OffsetAllocationHandle copy_handle_with_new_allocator_(
         const OffsetAllocationHandle& handle,
         const std::shared_ptr<OffsetAllocator>& new_allocator) {
-        return OffsetAllocationHandle(new_allocator, handle.m_allocation,
-                                      handle.real_base, handle.requested_size);
+        return OffsetAllocationHandle(new_allocator, handle.allocation_,
+                                      handle.real_base_,
+                                      handle.requested_size_);
     }
 
-    void substituteWithNewAllocator(
+    void substitute_with_new_allocator_(
         AllocationHandleWrapper& handle,
         std::shared_ptr<OffsetAllocator> new_allocator) {
-        handle.getHandle().m_allocator = new_allocator;
+        handle.GetHandle().allocator_ = new_allocator;
     }
 
-    void assertAllocatorEQ(const std::shared_ptr<OffsetAllocator>& a,
-                           const std::shared_ptr<OffsetAllocator>& b) {
-        MutexLocker lock_a(&a->m_mutex);
-        MutexLocker lock_b(&b->m_mutex);
+    void assert_allocator_eq_(const std::shared_ptr<OffsetAllocator>& a,
+                              const std::shared_ptr<OffsetAllocator>& b) {
+        MutexLocker lock_a(&a->mutex_);
+        MutexLocker lock_b(&b->mutex_);
         // Compare basic member variables
-        ASSERT_EQ(a->m_base, b->m_base);
-        ASSERT_EQ(a->m_multiplier_bits, b->m_multiplier_bits);
-        ASSERT_EQ(a->m_capacity, b->m_capacity);
-        ASSERT_EQ(a->m_allocated_size, b->m_allocated_size);
-        ASSERT_EQ(a->m_allocated_num, b->m_allocated_num);
+        ASSERT_EQ(a->base_, b->base_);
+        ASSERT_EQ(a->multiplier_bits_, b->multiplier_bits_);
+        ASSERT_EQ(a->capacity_, b->capacity_);
+        ASSERT_EQ(a->allocated_size_, b->allocated_size_);
+        ASSERT_EQ(a->allocated_num_, b->allocated_num_);
         const uint64_t actual_largest_a =
-            a->m_allocator->storageReport().largestFreeRegion
-            << a->m_multiplier_bits;
+            a->allocator_->storageReport().largestFreeRegion
+            << a->multiplier_bits_;
         const uint64_t actual_largest_b =
-            b->m_allocator->storageReport().largestFreeRegion
-            << b->m_multiplier_bits;
+            b->allocator_->storageReport().largestFreeRegion
+            << b->multiplier_bits_;
         ASSERT_EQ(actual_largest_a, actual_largest_b);
         ASSERT_GE(a->getLargestFreeRegion(), actual_largest_a);
         ASSERT_GE(b->getLargestFreeRegion(), actual_largest_b);
 
         // Compare __Allocator member variables
-        ASSERT_EQ(a->m_allocator->m_size, b->m_allocator->m_size);
-        ASSERT_EQ(a->m_allocator->m_current_capacity,
-                  b->m_allocator->m_current_capacity);
-        ASSERT_EQ(a->m_allocator->m_max_capacity,
-                  b->m_allocator->m_max_capacity);
-        ASSERT_EQ(a->m_allocator->m_freeStorage, b->m_allocator->m_freeStorage);
-        ASSERT_EQ(a->m_allocator->m_usedBinsTop, b->m_allocator->m_usedBinsTop);
-        ASSERT_EQ(a->m_allocator->m_freeOffset, b->m_allocator->m_freeOffset);
+        ASSERT_EQ(a->allocator_->size_, b->allocator_->size_);
+        ASSERT_EQ(a->allocator_->current_capacity_,
+                  b->allocator_->current_capacity_);
+        ASSERT_EQ(a->allocator_->max_capacity_, b->allocator_->max_capacity_);
+        ASSERT_EQ(a->allocator_->free_storage_, b->allocator_->free_storage_);
+        ASSERT_EQ(a->allocator_->used_bins_top_, b->allocator_->used_bins_top_);
+        ASSERT_EQ(a->allocator_->free_offset_, b->allocator_->free_offset_);
 
         // Compare arrays
         for (uint32 i = 0; i < NUM_TOP_BINS; ++i) {
-            ASSERT_EQ(a->m_allocator->m_usedBins[i],
-                      b->m_allocator->m_usedBins[i]);
+            ASSERT_EQ(a->allocator_->used_bins_[i],
+                      b->allocator_->used_bins_[i]);
         }
 
         for (uint32 i = 0; i < NUM_LEAF_BINS; ++i) {
-            ASSERT_EQ(a->m_allocator->m_binIndices[i],
-                      b->m_allocator->m_binIndices[i]);
+            ASSERT_EQ(a->allocator_->bin_indices_[i],
+                      b->allocator_->bin_indices_[i]);
         }
 
         // Compare Node arrays
-        for (uint32 i = 0; i < a->m_allocator->m_current_capacity; ++i) {
-            ASSERT_EQ(a->m_allocator->m_nodes[i].dataOffset,
-                      b->m_allocator->m_nodes[i].dataOffset);
-            ASSERT_EQ(a->m_allocator->m_nodes[i].dataSize,
-                      b->m_allocator->m_nodes[i].dataSize);
-            ASSERT_EQ(a->m_allocator->m_nodes[i].binListPrev,
-                      b->m_allocator->m_nodes[i].binListPrev);
-            ASSERT_EQ(a->m_allocator->m_nodes[i].binListNext,
-                      b->m_allocator->m_nodes[i].binListNext);
-            ASSERT_EQ(a->m_allocator->m_nodes[i].neighborPrev,
-                      b->m_allocator->m_nodes[i].neighborPrev);
-            ASSERT_EQ(a->m_allocator->m_nodes[i].neighborNext,
-                      b->m_allocator->m_nodes[i].neighborNext);
-            ASSERT_EQ(a->m_allocator->m_nodes[i].used,
-                      b->m_allocator->m_nodes[i].used);
+        for (uint32 i = 0; i < a->allocator_->current_capacity_; ++i) {
+            ASSERT_EQ(a->allocator_->nodes_[i].data_offset_,
+                      b->allocator_->nodes_[i].data_offset_);
+            ASSERT_EQ(a->allocator_->nodes_[i].data_size_,
+                      b->allocator_->nodes_[i].data_size_);
+            ASSERT_EQ(a->allocator_->nodes_[i].bin_list_prev_,
+                      b->allocator_->nodes_[i].bin_list_prev_);
+            ASSERT_EQ(a->allocator_->nodes_[i].bin_list_next_,
+                      b->allocator_->nodes_[i].bin_list_next_);
+            ASSERT_EQ(a->allocator_->nodes_[i].neighbor_prev_,
+                      b->allocator_->nodes_[i].neighbor_prev_);
+            ASSERT_EQ(a->allocator_->nodes_[i].neighbor_next_,
+                      b->allocator_->nodes_[i].neighbor_next_);
+            ASSERT_EQ(a->allocator_->nodes_[i].used_,
+                      b->allocator_->nodes_[i].used_);
         }
 
         // Compare freeNodes array
-        for (uint32 i = 0; i < a->m_allocator->m_current_capacity; ++i) {
-            ASSERT_EQ(a->m_allocator->m_freeNodes[i],
-                      b->m_allocator->m_freeNodes[i]);
+        for (uint32 i = 0; i < a->allocator_->current_capacity_; ++i) {
+            ASSERT_EQ(a->allocator_->free_nodes_[i],
+                      b->allocator_->free_nodes_[i]);
         }
     }
 
     // Compare two allocators bytes by bytes to detect one bit difference.
-    bool isAllocatorEqual(const std::shared_ptr<OffsetAllocator>& a,
-                          const std::shared_ptr<OffsetAllocator>& b) {
-        MutexLocker lock_a(&a->m_mutex);
-        MutexLocker lock_b(&b->m_mutex);
+    bool is_allocator_equal_(const std::shared_ptr<OffsetAllocator>& a,
+                             const std::shared_ptr<OffsetAllocator>& b) {
+        MutexLocker lock_a(&a->mutex_);
+        MutexLocker lock_b(&b->mutex_);
         // Compare basic member variables
-        if (memcmp(&a->m_base, &b->m_base, sizeof(a->m_base)) != 0)
+        if (memcmp(&a->base_, &b->base_, sizeof(a->base_)) != 0) return false;
+        if (memcmp(&a->multiplier_bits_, &b->multiplier_bits_,
+                   sizeof(a->multiplier_bits_)) != 0)
             return false;
-        if (memcmp(&a->m_multiplier_bits, &b->m_multiplier_bits,
-                   sizeof(a->m_multiplier_bits)) != 0)
+        if (memcmp(&a->capacity_, &b->capacity_, sizeof(a->capacity_)) != 0)
             return false;
-        if (memcmp(&a->m_capacity, &b->m_capacity, sizeof(a->m_capacity)) != 0)
+        if (memcmp(&a->allocated_size_, &b->allocated_size_,
+                   sizeof(a->allocated_size_)) != 0)
             return false;
-        if (memcmp(&a->m_allocated_size, &b->m_allocated_size,
-                   sizeof(a->m_allocated_size)) != 0)
-            return false;
-        if (memcmp(&a->m_allocated_num, &b->m_allocated_num,
-                   sizeof(a->m_allocated_num)) != 0)
+        if (memcmp(&a->allocated_num_, &b->allocated_num_,
+                   sizeof(a->allocated_num_)) != 0)
             return false;
 
         // Compare __Allocator member variables
-        if (memcmp(&a->m_allocator->m_size, &b->m_allocator->m_size,
-                   sizeof(a->m_allocator->m_size)) != 0)
+        if (memcmp(&a->allocator_->size_, &b->allocator_->size_,
+                   sizeof(a->allocator_->size_)) != 0)
             return false;
-        if (memcmp(&a->m_allocator->m_current_capacity,
-                   &b->m_allocator->m_current_capacity,
-                   sizeof(a->m_allocator->m_current_capacity)) != 0)
+        if (memcmp(&a->allocator_->current_capacity_,
+                   &b->allocator_->current_capacity_,
+                   sizeof(a->allocator_->current_capacity_)) != 0)
             return false;
-        if (memcmp(&a->m_allocator->m_max_capacity,
-                   &b->m_allocator->m_max_capacity,
-                   sizeof(a->m_allocator->m_max_capacity)) != 0)
+        if (memcmp(&a->allocator_->max_capacity_, &b->allocator_->max_capacity_,
+                   sizeof(a->allocator_->max_capacity_)) != 0)
             return false;
-        if (memcmp(&a->m_allocator->m_freeStorage,
-                   &b->m_allocator->m_freeStorage,
-                   sizeof(a->m_allocator->m_freeStorage)) != 0)
+        if (memcmp(&a->allocator_->free_storage_, &b->allocator_->free_storage_,
+                   sizeof(a->allocator_->free_storage_)) != 0)
             return false;
-        if (memcmp(&a->m_allocator->m_usedBinsTop,
-                   &b->m_allocator->m_usedBinsTop,
-                   sizeof(a->m_allocator->m_usedBinsTop)) != 0)
+        if (memcmp(&a->allocator_->used_bins_top_,
+                   &b->allocator_->used_bins_top_,
+                   sizeof(a->allocator_->used_bins_top_)) != 0)
             return false;
-        if (memcmp(&a->m_allocator->m_freeOffset, &b->m_allocator->m_freeOffset,
-                   sizeof(a->m_allocator->m_freeOffset)) != 0)
+        if (memcmp(&a->allocator_->free_offset_, &b->allocator_->free_offset_,
+                   sizeof(a->allocator_->free_offset_)) != 0)
             return false;
 
         // Compare arrays
-        if (memcmp(a->m_allocator->m_usedBins, b->m_allocator->m_usedBins,
-                   NUM_TOP_BINS * sizeof(a->m_allocator->m_usedBins[0])) != 0)
+        if (memcmp(a->allocator_->used_bins_, b->allocator_->used_bins_,
+                   NUM_TOP_BINS * sizeof(a->allocator_->used_bins_[0])) != 0)
             return false;
 
-        if (memcmp(a->m_allocator->m_binIndices, b->m_allocator->m_binIndices,
-                   NUM_LEAF_BINS * sizeof(a->m_allocator->m_binIndices[0])) !=
-            0)
+        if (memcmp(a->allocator_->bin_indices_, b->allocator_->bin_indices_,
+                   NUM_LEAF_BINS * sizeof(a->allocator_->bin_indices_[0])) != 0)
             return false;
 
         // Compare Node arrays
-        if (memcmp(a->m_allocator->m_nodes.data(),
-                   b->m_allocator->m_nodes.data(),
-                   a->m_allocator->m_current_capacity *
-                       sizeof(a->m_allocator->m_nodes[0])) != 0)
+        if (memcmp(a->allocator_->nodes_.data(), b->allocator_->nodes_.data(),
+                   a->allocator_->current_capacity_ *
+                       sizeof(a->allocator_->nodes_[0])) != 0)
             return false;
 
         // Compare freeNodes array
-        if (memcmp(a->m_allocator->m_freeNodes.data(),
-                   b->m_allocator->m_freeNodes.data(),
-                   a->m_allocator->m_current_capacity *
-                       sizeof(a->m_allocator->m_freeNodes[0])) != 0)
+        if (memcmp(a->allocator_->free_nodes_.data(),
+                   b->allocator_->free_nodes_.data(),
+                   a->allocator_->current_capacity_ *
+                       sizeof(a->allocator_->free_nodes_[0])) != 0)
             return false;
 
         // All comparisons passed, allocators are equal
         return true;
     }
 
-    void testSerializeAllocator(
+    void test_serialize_allocator_(
         const std::shared_ptr<OffsetAllocator>& alloc_a,
         const std::vector<OffsetAllocationHandle>& handles) {
         std::random_device rd;
@@ -499,7 +493,7 @@ class OffsetAllocatorTest : public ::testing::Test {
         std::shared_ptr<OffsetAllocator> alloc_b =
             deserialize_from<OffsetAllocator>(buffer);
         ASSERT_NE(alloc_b, nullptr);
-        assertAllocatorEQ(alloc_a, alloc_b);
+        assert_allocator_eq_(alloc_a, alloc_b);
 
         //============== Begin test deserialization with corrupted buffer
         //==============
@@ -511,13 +505,15 @@ class OffsetAllocatorTest : public ::testing::Test {
         auto corrupted_buffer = buffer;
         corrupted_buffer.pop_back();
         alloc_b = deserialize_from<OffsetAllocator>(corrupted_buffer);
-        ASSERT_TRUE(alloc_b == nullptr || !isAllocatorEqual(alloc_a, alloc_b));
+        ASSERT_TRUE(alloc_b == nullptr ||
+                    !is_allocator_equal_(alloc_a, alloc_b));
 
         // Add a byte to the buffer and try to deserialize
         corrupted_buffer = buffer;
         corrupted_buffer.push_back(0);
         alloc_b = deserialize_from<OffsetAllocator>(corrupted_buffer);
-        ASSERT_TRUE(alloc_b == nullptr || !isAllocatorEqual(alloc_a, alloc_b));
+        ASSERT_TRUE(alloc_b == nullptr ||
+                    !is_allocator_equal_(alloc_a, alloc_b));
 
         //============== End test deserialization with corrupted buffer
         //==============
@@ -530,7 +526,7 @@ class OffsetAllocatorTest : public ::testing::Test {
         ASSERT_TRUE(alloc_b != nullptr);
         for (const auto& handle : handles) {
             OffsetAllocationHandle handle_copy =
-                copyHandleWithNewAllocator(handle, alloc_b);
+                copy_handle_with_new_allocator_(handle, alloc_b);
         }
     }
 };
@@ -644,18 +640,18 @@ TEST_F(OffsetAllocatorTest, HintMaintenanceActivatesOnlyAfterFailure) {
     auto allocator =
         OffsetAllocator::create(0, ALLOCATOR_SIZE, MAX_ALLOCS, MAX_ALLOCS);
 
-    EXPECT_FALSE(isLargestFreeRegionHintTightened(allocator));
+    EXPECT_FALSE(is_largest_free_region_hint_tightened_(allocator));
     auto handle = allocator->allocate(ALLOCATOR_SIZE / 2);
     ASSERT_TRUE(handle.has_value());
-    EXPECT_FALSE(isLargestFreeRegionHintTightened(allocator));
+    EXPECT_FALSE(is_largest_free_region_hint_tightened_(allocator));
 
     const uint64_t actual_largest =
         allocator->storageReport().largestFreeRegion;
     ASSERT_FALSE(allocator->allocate(actual_largest + 1).has_value());
-    EXPECT_TRUE(isLargestFreeRegionHintTightened(allocator));
+    EXPECT_TRUE(is_largest_free_region_hint_tightened_(allocator));
 
     handle.reset();
-    EXPECT_FALSE(isLargestFreeRegionHintTightened(allocator));
+    EXPECT_FALSE(is_largest_free_region_hint_tightened_(allocator));
     EXPECT_EQ(allocator->getLargestFreeRegion(), ALLOCATOR_SIZE);
 }
 
@@ -675,10 +671,10 @@ TEST_F(OffsetAllocatorTest,
     const uint64_t actual_largest =
         allocator->storageReport().largestFreeRegion;
     ASSERT_FALSE(allocator->allocate(actual_largest + 1).has_value());
-    ASSERT_TRUE(isLargestFreeRegionHintTightened(allocator));
+    ASSERT_TRUE(is_largest_free_region_hint_tightened_(allocator));
 
     handle.reset();
-    EXPECT_FALSE(isLargestFreeRegionHintTightened(allocator));
+    EXPECT_FALSE(is_largest_free_region_hint_tightened_(allocator));
     EXPECT_EQ(allocator->getLargestFreeRegion(), maximum_free_region);
 }
 
@@ -695,7 +691,7 @@ TEST_F(OffsetAllocatorTest, ImpossibleAllocationDoesNotAcquireMutex) {
     ASSERT_FALSE(allocator->allocate(1).has_value());
     ASSERT_EQ(allocator->getLargestFreeRegion(), 0);
 
-    lockAllocator(allocator);
+    lock_allocator_(allocator);
     std::promise<void> started;
     auto started_future = started.get_future();
     auto result = std::async(std::launch::async, [&] {
@@ -704,7 +700,7 @@ TEST_F(OffsetAllocatorTest, ImpossibleAllocationDoesNotAcquireMutex) {
     });
     started_future.wait();
     const auto status = result.wait_for(std::chrono::seconds(1));
-    unlockAllocator(allocator);
+    unlock_allocator_(allocator);
 
     EXPECT_EQ(status, std::future_status::ready);
     EXPECT_FALSE(result.get().has_value());
@@ -720,7 +716,7 @@ TEST_F(OffsetAllocatorTest, FastFailMatchesAllocatorAcrossBinBoundaries) {
 
         ASSERT_EQ(allocator->getLargestFreeRegion(), bin_sizes[i])
             << "bin index=" << i;
-        ASSERT_FALSE(canAllocateWithoutFastFail(allocator, request_size))
+        ASSERT_FALSE(can_allocate_without_fast_fail_(allocator, request_size))
             << "bin index=" << i;
         EXPECT_FALSE(allocator->allocate(request_size).has_value())
             << "bin index=" << i;
@@ -743,9 +739,9 @@ TEST_F(OffsetAllocatorTest, FastFailMatchesAllocatorWithMultipliers) {
             << multiplier_bits;
         const uint64_t request_size = largest_free_region + 1;
 
-        ASSERT_EQ(multiplierBits(allocator), multiplier_bits);
+        ASSERT_EQ(get_multiplier_bits_(allocator), multiplier_bits);
         ASSERT_EQ(allocator->getLargestFreeRegion(), largest_free_region);
-        ASSERT_FALSE(canAllocateWithoutFastFail(allocator, request_size));
+        ASSERT_FALSE(can_allocate_without_fast_fail_(allocator, request_size));
         EXPECT_FALSE(allocator->allocate(request_size).has_value());
     }
 }
@@ -941,8 +937,8 @@ TEST_F(OffsetAllocatorTest, StorageReports) {
     auto handle = allocator->allocate(1000);
     ASSERT_TRUE(handle.has_value());
 
-    OffsetAllocStorageReport newReport = allocator->storageReport();
-    EXPECT_LT(newReport.totalFreeSpace, report.totalFreeSpace);
+    OffsetAllocStorageReport new_report = allocator->storageReport();
+    EXPECT_LT(new_report.totalFreeSpace, report.totalFreeSpace);
 }
 
 // Test continuous allocation and deallocation with random sizes
@@ -1382,7 +1378,7 @@ TEST_F(OffsetAllocatorTest, BinSizeCalculation) {
     auto allocator = AllocatorWrapper::create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
 
     // Test that allocations are placed in appropriate bins
-    // SmallFloat::uintToFloatRoundUp should determine the bin
+    // small_float::UintToFloatRoundUp should determine the bin
     auto handle1 = allocator->allocate(100);
     ASSERT_TRUE(handle1.has_value());
 
@@ -1697,7 +1693,7 @@ TEST_F(OffsetAllocatorTest, MetricsInterface) {
     auto allocator = AllocatorWrapper::create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
 
     // Test initial metrics - should show empty allocator
-    OffsetAllocatorMetrics initial_metrics = allocator->getMetrics();
+    OffsetAllocatorMetrics initial_metrics = allocator->GetMetrics();
     EXPECT_EQ(initial_metrics.allocated_size_, 0);
     EXPECT_EQ(initial_metrics.allocated_num_, 0);
     EXPECT_EQ(initial_metrics.capacity, ALLOCATOR_SIZE);
@@ -1710,7 +1706,7 @@ TEST_F(OffsetAllocatorTest, MetricsInterface) {
     auto handle1 = allocator->allocate(ALLOC_SIZE_1);
     ASSERT_TRUE(handle1.has_value());
 
-    OffsetAllocatorMetrics after_first_alloc = allocator->getMetrics();
+    OffsetAllocatorMetrics after_first_alloc = allocator->GetMetrics();
     EXPECT_EQ(after_first_alloc.allocated_size_, ALLOC_SIZE_1);
     EXPECT_EQ(after_first_alloc.allocated_num_, 1);
     EXPECT_EQ(after_first_alloc.capacity, ALLOCATOR_SIZE);
@@ -1724,7 +1720,7 @@ TEST_F(OffsetAllocatorTest, MetricsInterface) {
     auto handle2 = allocator->allocate(ALLOC_SIZE_2);
     ASSERT_TRUE(handle2.has_value());
 
-    OffsetAllocatorMetrics after_second_alloc = allocator->getMetrics();
+    OffsetAllocatorMetrics after_second_alloc = allocator->GetMetrics();
     EXPECT_EQ(after_second_alloc.allocated_size_, ALLOC_SIZE_1 + ALLOC_SIZE_2);
     EXPECT_EQ(after_second_alloc.allocated_num_, 2);
     EXPECT_EQ(after_second_alloc.capacity, ALLOCATOR_SIZE);
@@ -1736,7 +1732,7 @@ TEST_F(OffsetAllocatorTest, MetricsInterface) {
     // Free first allocation and verify metrics reflect the change
     handle1.reset();
 
-    OffsetAllocatorMetrics after_first_free = allocator->getMetrics();
+    OffsetAllocatorMetrics after_first_free = allocator->GetMetrics();
     EXPECT_EQ(after_first_free.allocated_size_, ALLOC_SIZE_2);
     EXPECT_EQ(after_first_free.allocated_num_, 1);
     EXPECT_EQ(after_first_free.capacity, ALLOCATOR_SIZE);
@@ -1748,7 +1744,7 @@ TEST_F(OffsetAllocatorTest, MetricsInterface) {
     // Free remaining allocation and verify metrics return to initial state
     handle2.reset();
 
-    OffsetAllocatorMetrics after_all_free = allocator->getMetrics();
+    OffsetAllocatorMetrics after_all_free = allocator->GetMetrics();
     EXPECT_EQ(after_all_free.allocated_size_, 0);
     EXPECT_EQ(after_all_free.allocated_num_, 0);
     EXPECT_EQ(after_all_free.capacity, ALLOCATOR_SIZE);
@@ -1767,7 +1763,7 @@ TEST_F(OffsetAllocatorTest, SerializationEmptyAllocator) {
     std::shared_ptr<OffsetAllocator> alloc_a =
         OffsetAllocator::create(base, size, init_capacity, max_capacity);
     // test
-    testSerializeAllocator(alloc_a, {});
+    test_serialize_allocator_(alloc_a, {});
 }
 
 TEST_F(OffsetAllocatorTest, SerializationOneElementAllocator) {
@@ -1784,7 +1780,7 @@ TEST_F(OffsetAllocatorTest, SerializationOneElementAllocator) {
     // test
     std::vector<OffsetAllocationHandle> handles;
     handles.push_back(std::move(*handle));
-    testSerializeAllocator(alloc_a, handles);
+    test_serialize_allocator_(alloc_a, handles);
 }
 
 TEST_F(OffsetAllocatorTest, DeserializedHintRaisesWhenAllocationsAreFreed) {
@@ -1803,7 +1799,7 @@ TEST_F(OffsetAllocatorTest, DeserializedHintRaisesWhenAllocationsAreFreed) {
     ASSERT_NE(restored, nullptr);
 
     std::optional<OffsetAllocationHandle> restored_handle(
-        copyHandleWithNewAllocator(*handle, restored));
+        copy_handle_with_new_allocator_(*handle, restored));
     restored_handle.reset();
 
     EXPECT_EQ(restored->getLargestFreeRegion(), ALLOCATOR_SIZE);
@@ -1851,7 +1847,7 @@ TEST_F(OffsetAllocatorTest, SerializationRandomAllocatedAllocator) {
             alloc_sizes.push_back(test_size);
         }
         // test
-        testSerializeAllocator(alloc_a, handles);
+        test_serialize_allocator_(alloc_a, handles);
     }
 }
 
@@ -1889,7 +1885,7 @@ TEST_F(OffsetAllocatorTest, AllocateAfterDeserialization) {
 
     // Serialize the allocator
     std::vector<SerializedByte> buffer;
-    ASSERT_EQ(serialize_to(allocator->getAllocator(), buffer), ErrorCode::OK);
+    ASSERT_EQ(serialize_to(allocator->GetAllocator(), buffer), ErrorCode::OK);
 
     // Deserialize the allocator
     std::shared_ptr<OffsetAllocator> alloc_b =
@@ -1897,9 +1893,9 @@ TEST_F(OffsetAllocatorTest, AllocateAfterDeserialization) {
     ASSERT_NE(alloc_b, nullptr);
 
     // Substitute the allocator with the deserialized one.
-    allocator->substituteAllocator(alloc_b);
+    allocator->SubstituteAllocator(alloc_b);
     for (auto& handle : handles) {
-        substituteWithNewAllocator(handle, alloc_b);
+        substitute_with_new_allocator_(handle, alloc_b);
     }
 
     // Continue to do a serias of allocations and deallocations.
@@ -1971,7 +1967,7 @@ TEST_F(OffsetAllocatorTest, ChainedAllocationAndDeserialization) {
         }
         // Serialize the allocator
         std::vector<SerializedByte> buffer;
-        ASSERT_EQ(serialize_to(allocator->getAllocator(), buffer),
+        ASSERT_EQ(serialize_to(allocator->GetAllocator(), buffer),
                   ErrorCode::OK);
 
         // Deserialize the allocator
@@ -1980,13 +1976,13 @@ TEST_F(OffsetAllocatorTest, ChainedAllocationAndDeserialization) {
         ASSERT_NE(new_alloc, nullptr);
 
         // Verify the allocator is equal to the original one.
-        assertAllocatorEQ(allocator->getAllocator(), new_alloc);
+        assert_allocator_eq_(allocator->GetAllocator(), new_alloc);
 
         // Substitute the allocator with the deserialized one.
-        allocator->substituteAllocator(new_alloc);
+        allocator->SubstituteAllocator(new_alloc);
         // Substitute the handles with the deserialized allocator.
         for (auto& handle : handles) {
-            substituteWithNewAllocator(handle, new_alloc);
+            substitute_with_new_allocator_(handle, new_alloc);
         }
     }
 }

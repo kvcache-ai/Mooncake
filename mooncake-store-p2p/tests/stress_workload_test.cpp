@@ -85,14 +85,14 @@ struct alignas(64) ThreadStats {
     uint64_t get_failures = 0;
 };
 
-bool initialize_segment() {
+bool InitializeSegment() {
     LOG(INFO) << "Skipping segment initialization for P2P mode";
     return true;
 }
 
-void cleanup_segment() {}
+void CleanupSegment() {}
 
-bool initialize_client() {
+bool InitializeClient() {
     std::optional<std::string> device_names;
     if (!FLAGS_device_name.empty()) {
         device_names = FLAGS_device_name;
@@ -168,8 +168,9 @@ bool initialize_client() {
     }
 
     // Align to page boundary for RDMA registration.
-    const size_t kAlignment = 4096;
-    g_worker_buffer_base = std::aligned_alloc(kAlignment, total_buffer_size);
+    const size_t BUFFER_ALIGNMENT = 4096;
+    g_worker_buffer_base =
+        std::aligned_alloc(BUFFER_ALIGNMENT, total_buffer_size);
     if (!g_worker_buffer_base) {
         LOG(ERROR) << "Failed to allocate worker buffer of size "
                    << total_buffer_size / (1024 * 1024) << "MB";
@@ -192,7 +193,7 @@ bool initialize_client() {
     return true;
 }
 
-void cleanup_client() {
+void CleanupClient() {
     if (g_client) {
         g_client.reset();
     }
@@ -202,13 +203,13 @@ void cleanup_client() {
     }
 }
 
-std::string generate_key(int thread_id, uint64_t operation_id) {
+std::string GenerateKey(int thread_id, uint64_t operation_id) {
     return "key_" + std::to_string(thread_id) + "_" +
            std::to_string(operation_id);
 }
 
-void worker_thread(int thread_id, std::atomic<bool>& stop_flag,
-                   ThreadStats& stats) {
+void WorkerThread(int thread_id, std::atomic<bool>& stop_flag,
+                  ThreadStats& stats) {
     int total_keys = FLAGS_test_operation_nums * FLAGS_batch_size;
     stats.operations.reserve(total_keys * 2);  // 2 for PUT and GET
     stats.batch_put_latency_us.reserve(FLAGS_test_operation_nums);
@@ -244,10 +245,10 @@ void worker_thread(int thread_id, std::atomic<bool>& stop_flag,
     stored_keys.reserve(total_keys);
 
     // Warmup phase: Establish RPC/RDMA connections before measuring latency
-    constexpr int kWarmupBatches = 10;
+    constexpr int WARMUP_BATCHES = 10;
     int warmup_successes = 0;
     auto warmup_start = std::chrono::high_resolution_clock::now();
-    for (int w = 0; w < kWarmupBatches; ++w) {
+    for (int w = 0; w < WARMUP_BATCHES; ++w) {
         int warmup_batch = FLAGS_batch_size;
         std::vector<ObjectKey> wkeys;
         wkeys.reserve(warmup_batch);
@@ -262,7 +263,7 @@ void worker_thread(int thread_id, std::atomic<bool>& stop_flag,
         }
     }
     auto warmup_end = std::chrono::high_resolution_clock::now();
-    LOG(INFO) << "Thread " << thread_id << " warmup: " << kWarmupBatches
+    LOG(INFO) << "Thread " << thread_id << " warmup: " << WARMUP_BATCHES
               << " batches, " << warmup_successes << " successful puts, "
               << std::chrono::duration_cast<std::chrono::microseconds>(
                      warmup_end - warmup_start)
@@ -285,7 +286,7 @@ void worker_thread(int thread_id, std::atomic<bool>& stop_flag,
         std::vector<std::vector<Slice>> batch_slices(FLAGS_batch_size, slices);
         for (int j = 0; j < FLAGS_batch_size; ++j) {
             batch_keys.push_back(
-                generate_key(thread_id, i * FLAGS_batch_size + j));
+                GenerateKey(thread_id, i * FLAGS_batch_size + j));
         }
 
         auto start_time = std::chrono::high_resolution_clock::now();
@@ -374,8 +375,8 @@ void worker_thread(int thread_id, std::atomic<bool>& stop_flag,
     // Buffers are fixed slices of g_worker_buffer_base; no deallocation needed.
 }
 
-void calculate_percentiles(std::vector<double>& latencies, double& p50,
-                           double& p70, double& p90, double& p95, double& p99) {
+void CalculatePercentiles(std::vector<double>& latencies, double& p50,
+                          double& p70, double& p90, double& p95, double& p99) {
     if (latencies.empty()) {
         p50 = p70 = p90 = p95 = p99 = 0.0;
         return;
@@ -394,8 +395,8 @@ void calculate_percentiles(std::vector<double>& latencies, double& p50,
     p99 = latencies[static_cast<size_t>(std::ceil((size * 0.99) - 1))];
 }
 
-void print_results(const std::vector<ThreadStats>& thread_stats,
-                   double put_duration_s, double get_duration_s) {
+void PrintResults(const std::vector<ThreadStats>& thread_stats,
+                  double put_duration_s, double get_duration_s) {
     double total_duration_s = put_duration_s + get_duration_s;
     uint64_t total_ops = 0;
     uint64_t successful_ops = 0;
@@ -441,14 +442,14 @@ void print_results(const std::vector<ThreadStats>& thread_stats,
     double putb_p50, putb_p70, putb_p90, putb_p95, putb_p99;
     double getb_p50, getb_p70, getb_p90, getb_p95, getb_p99;
 
-    calculate_percentiles(put_latencies, put_p50, put_p70, put_p90, put_p95,
-                          put_p99);
-    calculate_percentiles(get_latencies, get_p50, get_p70, get_p90, get_p95,
-                          get_p99);
-    calculate_percentiles(put_batch_latencies, putb_p50, putb_p70, putb_p90,
-                          putb_p95, putb_p99);
-    calculate_percentiles(get_batch_latencies, getb_p50, getb_p70, getb_p90,
-                          getb_p95, getb_p99);
+    CalculatePercentiles(put_latencies, put_p50, put_p70, put_p90, put_p95,
+                         put_p99);
+    CalculatePercentiles(get_latencies, get_p50, get_p70, get_p90, get_p95,
+                         get_p99);
+    CalculatePercentiles(put_batch_latencies, putb_p50, putb_p70, putb_p90,
+                         putb_p95, putb_p99);
+    CalculatePercentiles(get_batch_latencies, getb_p50, getb_p70, getb_p90,
+                         getb_p95, getb_p99);
 
     double put_ops_per_second =
         put_duration_s > 0 ? total_put_ops / put_duration_s : 0.0;
@@ -559,14 +560,14 @@ int main(int argc, char** argv) {
     LOG(INFO) << "RAM buffer size: " << FLAGS_ram_buffer_size_gb << "GB";
 
     // Initialize client and segment
-    if (!initialize_client()) {
+    if (!InitializeClient()) {
         LOG(ERROR) << "Failed to initialize client";
         return 1;
     }
 
-    if (!initialize_segment()) {
+    if (!InitializeSegment()) {
         LOG(ERROR) << "Failed to initialize segment";
-        cleanup_client();
+        CleanupClient();
         return 1;
     }
 
@@ -580,7 +581,7 @@ int main(int argc, char** argv) {
 
     // Start worker threads
     for (int i = 0; i < FLAGS_num_threads; ++i) {
-        workers.emplace_back(worker_thread, i, std::ref(stop_flag),
+        workers.emplace_back(WorkerThread, i, std::ref(stop_flag),
                              std::ref(thread_stats[i]));
     }
 
@@ -633,11 +634,11 @@ int main(int argc, char** argv) {
         1000.0;
 
     // Print results
-    print_results(thread_stats, put_duration_s, get_duration_s);
+    PrintResults(thread_stats, put_duration_s, get_duration_s);
 
     // Cleanup
-    cleanup_segment();
-    cleanup_client();
+    CleanupSegment();
+    CleanupClient();
     google::ShutdownGoogleLogging();
 
     LOG(INFO) << "Benchmark completed successfully";

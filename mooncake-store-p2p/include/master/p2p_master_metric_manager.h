@@ -215,8 +215,8 @@ class P2PMasterMetricManager {
     P2PMasterMetricManager();
 
     // Update all metrics once to ensure zero values are serialized.
-    void update_metrics_for_zero_output();
-    void update_arch_metrics_for_zero_output();
+    void update_metrics_for_zero_output_();
+    void update_arch_metrics_for_zero_output_();
 
     // --- Metric Members ---
 

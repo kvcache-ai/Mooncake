@@ -50,23 +50,23 @@ class FakeClock final : public Clock {
 
 // Round numbers: a watermark times this capacity is an exact byte count, so
 // the reclaim targets below can be equalities instead of tolerances.
-constexpr size_t kCapacity = 1'000'000;
+constexpr size_t CAPACITY = 1'000'000;
 
-constexpr double kBase = 0.6;
-constexpr double kIdle = 0.9;
-constexpr double kLimit = 0.95;
-constexpr auto kInterval = 200ms;
-constexpr auto kHalfLife = 100ms;
+constexpr double BASE_VALUE = 0.6;
+constexpr double IDLE_RATIO = 0.9;
+constexpr double LIMIT = 0.95;
+constexpr auto INTERVAL = 200ms;
+constexpr auto HALF_LIFE = 100ms;
 
 /** A band wide enough that movement inside it is visible. */
 EvictionPolicyConfig BandConfig() {
     EvictionPolicyConfig config;
-    config.base_target_watermark = kBase;
-    config.idle_target_watermark = kIdle;
-    config.limit_watermark = kLimit;
+    config.base_target_watermark = BASE_VALUE;
+    config.idle_target_watermark = IDLE_RATIO;
+    config.limit_watermark = LIMIT;
     config.watermark_hysteresis = 0.02;
-    config.ewma_half_life = kHalfLife;
-    config.controller_interval = kInterval;
+    config.ewma_half_life = HALF_LIFE;
+    config.controller_interval = INTERVAL;
     config.headroom_horizon = 200ms;
     return config;
 }
@@ -107,27 +107,28 @@ class EvictionPolicyTest : public ::testing::Test {
 
     void SetUp() override { clock_ = std::make_shared<FakeClock>(); }
 
-    std::unique_ptr<EvictionPolicy> Policy(const EvictionPolicyConfig& config) {
+    std::unique_ptr<EvictionPolicy> policy_(
+        const EvictionPolicyConfig& config) {
         auto policy = CreateEvictionPolicy(config, clock_);
         CHECK(policy.has_value()) << "test setup: CreateEvictionPolicy failed";
         return std::move(policy.value());
     }
 
     /** What the EvictEngine does on a tier nobody is writing to. */
-    std::vector<double> RunIdle(EvictionPolicy& policy, int steps,
-                                const TierCapacitySnapshot& snapshot) {
+    std::vector<double> run_idle_(EvictionPolicy& policy, int steps,
+                                  const TierCapacitySnapshot& snapshot) {
         std::vector<double> targets;
         for (int i = 0; i < steps; ++i) {
-            clock_->Advance(kInterval);
+            clock_->Advance(INTERVAL);
             targets.push_back(policy.Plan(snapshot).dynamic_target);
         }
         return targets;
     }
 
     /** A steady write stream: commit, then the controller looks. */
-    std::vector<double> RunLoad(EvictionPolicy& policy, int steps, size_t bytes,
-                                std::chrono::milliseconds step,
-                                const TierCapacitySnapshot& snapshot) {
+    std::vector<double> run_load_(EvictionPolicy& policy, int steps,
+                                  size_t bytes, std::chrono::milliseconds step,
+                                  const TierCapacitySnapshot& snapshot) {
         std::vector<double> targets;
         for (int i = 0; i < steps; ++i) {
             clock_->Advance(step);
@@ -145,22 +146,22 @@ class EvictionPolicyTest : public ::testing::Test {
 // to be hammered, and starting at idle_target would let the first burst after
 // a restart reach the hard limit before the controller had a single reading.
 TEST_F(EvictionPolicyTest, StartupSitsOnTheOperatorFloorWithNoWriteRate) {
-    auto policy = Policy(BandConfig());
+    auto policy = policy_(BandConfig());
 
     const EvictionPolicyStats before = policy->Stats();
-    EXPECT_DOUBLE_EQ(before.dynamic_target, kBase);
+    EXPECT_DOUBLE_EQ(before.dynamic_target, BASE_VALUE);
     EXPECT_DOUBLE_EQ(before.write_bytes_per_second, 0.0);
     EXPECT_EQ(before.plans, 0u);
     EXPECT_EQ(before.background_triggers, 0u);
     EXPECT_EQ(before.foreground_triggers, 0u);
 
-    const ReclaimPlan plan = policy->Plan(UsedSnapshot(kCapacity, 0));
-    EXPECT_EQ(plan.urgency, ReclaimUrgency::kNone);
+    const ReclaimPlan plan = policy->Plan(UsedSnapshot(CAPACITY, 0));
+    EXPECT_EQ(plan.urgency, ReclaimUrgency::NONE);
     EXPECT_FALSE(plan.ShouldReclaim());
     EXPECT_EQ(plan.target_bytes, 0u);
-    EXPECT_DOUBLE_EQ(plan.dynamic_target, kBase);
+    EXPECT_DOUBLE_EQ(plan.dynamic_target, BASE_VALUE);
     // Nothing to do means "sleep one controller interval", not "spin".
-    EXPECT_EQ(plan.next_check, kInterval);
+    EXPECT_EQ(plan.next_check, INTERVAL);
 }
 
 // A busy tier that keeps only base_target free is a tier that hits the hard
@@ -169,21 +170,21 @@ TEST_F(EvictionPolicyTest, StartupSitsOnTheOperatorFloorWithNoWriteRate) {
 // falling under load, every burst would end in foreground eviction on the
 // request path.
 TEST_F(EvictionPolicyTest, SustainedWriteLoadDrivesTheTargetToTheFloor) {
-    auto policy = Policy(BandConfig());
-    const TierCapacitySnapshot snapshot = UsedSnapshot(kCapacity, 100'000);
+    auto policy = policy_(BandConfig());
+    const TierCapacitySnapshot snapshot = UsedSnapshot(CAPACITY, 100'000);
 
     // Earn the idle allowance first, otherwise the fall has nowhere to start:
     // startup already sits on the floor.
-    const std::vector<double> idle = RunIdle(*policy, 15, snapshot);
-    ASSERT_NEAR(idle.back(), kIdle, 1e-3);
+    const std::vector<double> idle = run_idle_(*policy, 15, snapshot);
+    ASSERT_NEAR(idle.back(), IDLE_RATIO, 1e-3);
 
     const std::vector<double> loaded =
-        RunLoad(*policy, 10, 200'000, 50ms, snapshot);
+        run_load_(*policy, 10, 200'000, 50ms, snapshot);
     for (size_t i = 1; i < loaded.size(); ++i) {
         // Monotone: a rising write rate may only ever ask for more free space.
         EXPECT_LE(loaded[i], loaded[i - 1]);
     }
-    EXPECT_DOUBLE_EQ(loaded.back(), kBase);
+    EXPECT_DOUBLE_EQ(loaded.back(), BASE_VALUE);
     EXPECT_GT(policy->Stats().write_bytes_per_second, 0.0);
 }
 
@@ -193,22 +194,22 @@ TEST_F(EvictionPolicyTest, SustainedWriteLoadDrivesTheTargetToTheFloor) {
 // target that jumped straight back up would order a fresh reclaim round the
 // moment the load returned.
 TEST_F(EvictionPolicyTest, AnIdleTierDriftsBackUpTowardsTheCeiling) {
-    auto policy = Policy(BandConfig());
-    const TierCapacitySnapshot snapshot = UsedSnapshot(kCapacity, 100'000);
+    auto policy = policy_(BandConfig());
+    const TierCapacitySnapshot snapshot = UsedSnapshot(CAPACITY, 100'000);
 
     const std::vector<double> loaded =
-        RunLoad(*policy, 10, 200'000, 50ms, snapshot);
-    ASSERT_DOUBLE_EQ(loaded.back(), kBase);
+        run_load_(*policy, 10, 200'000, 50ms, snapshot);
+    ASSERT_DOUBLE_EQ(loaded.back(), BASE_VALUE);
 
-    const std::vector<double> recovering = RunIdle(*policy, 15, snapshot);
+    const std::vector<double> recovering = run_idle_(*policy, 15, snapshot);
     for (size_t i = 1; i < recovering.size(); ++i) {
         EXPECT_GE(recovering[i], recovering[i - 1]);
     }
     // Smooth, not a step: the first interval of quiet must not already be at
     // the ceiling.
-    EXPECT_LT(recovering.front(), kIdle);
+    EXPECT_LT(recovering.front(), IDLE_RATIO);
     EXPECT_GT(recovering.back(), recovering.front());
-    EXPECT_NEAR(recovering.back(), kIdle, 1e-3);
+    EXPECT_NEAR(recovering.back(), IDLE_RATIO, 1e-3);
     // And the write-rate estimate got there on the injected clock alone.
     EXPECT_LT(policy->Stats().write_bytes_per_second, 1.0);
 }
@@ -219,24 +220,24 @@ TEST_F(EvictionPolicyTest, AnIdleTierDriftsBackUpTowardsTheCeiling) {
 // either a tier that ignores its configured watermark or a controller whose
 // trigger has climbed past the hard limit and can no longer fire.
 TEST_F(EvictionPolicyTest, TheTargetNeverLeavesTheConfiguredBand) {
-    auto policy = Policy(BandConfig());
+    auto policy = policy_(BandConfig());
 
     // A deterministic walk over bursts, quiet stretches, a full tier and a
     // tier that reports no capacity at all.
     const size_t writes[] = {0, 1u << 20, 4096, 0, 1u << 22, 0, 0, 64};
     const int millis[] = {1, 500, 7, 3000, 40, 250, 5, 900};
     const size_t used[] = {0, 999'999, 500'000, 850'000};
-    const size_t caps[] = {kCapacity, kCapacity, 0, kCapacity};
+    const size_t caps[] = {CAPACITY, CAPACITY, 0, CAPACITY};
 
     for (int i = 0; i < 200; ++i) {
         clock_->Advance(std::chrono::milliseconds{millis[i % 8]});
         policy->RecordWrite(writes[i % 8]);
         const ReclaimPlan plan =
             policy->Plan(UsedSnapshot(caps[i % 4], used[i % 4]));
-        ASSERT_GE(plan.dynamic_target, kBase) << "step " << i;
-        ASSERT_LE(plan.dynamic_target, kIdle) << "step " << i;
+        ASSERT_GE(plan.dynamic_target, BASE_VALUE) << "step " << i;
+        ASSERT_LE(plan.dynamic_target, IDLE_RATIO) << "step " << i;
         ASSERT_GE(plan.trigger_watermark, plan.dynamic_target) << "step " << i;
-        ASSERT_LE(plan.trigger_watermark, kLimit) << "step " << i;
+        ASSERT_LE(plan.trigger_watermark, LIMIT) << "step " << i;
         ASSERT_TRUE(std::isfinite(plan.usage_ratio)) << "step " << i;
         ASSERT_TRUE(std::isfinite(plan.write_bytes_per_second)) << "step " << i;
     }
@@ -248,32 +249,32 @@ TEST_F(EvictionPolicyTest, TheTargetNeverLeavesTheConfiguredBand) {
 // its time setting up and tearing down rounds that free nothing, and the
 // eviction index would be walked over and over for no reclaimed bytes.
 TEST_F(EvictionPolicyTest, AReclaimRoundRunsFromTheTriggerDownToTheTarget) {
-    auto policy = Policy(PinnedConfig());  // target 0.8, trigger 0.85.
+    auto policy = policy_(PinnedConfig());  // target 0.8, trigger 0.85.
 
     auto plan_at = [&](size_t used) {
         clock_->Advance(1ms);
-        return policy->Plan(UsedSnapshot(kCapacity, used));
+        return policy->Plan(UsedSnapshot(CAPACITY, used));
     };
 
     // Above the target but below the trigger: no round starts.
-    EXPECT_EQ(plan_at(840'000).urgency, ReclaimUrgency::kNone);
+    EXPECT_EQ(plan_at(840'000).urgency, ReclaimUrgency::NONE);
     // Crossing the trigger starts one.
     const ReclaimPlan started = plan_at(860'000);
-    EXPECT_EQ(started.urgency, ReclaimUrgency::kBackground);
+    EXPECT_EQ(started.urgency, ReclaimUrgency::BACKGROUND);
     EXPECT_EQ(started.target_bytes, 60'000u);
     EXPECT_NEAR(started.trigger_watermark, 0.85, 1e-12);
     // Back under the trigger, still above the target: the round continues.
-    EXPECT_EQ(plan_at(840'000).urgency, ReclaimUrgency::kBackground);
-    EXPECT_EQ(plan_at(810'000).urgency, ReclaimUrgency::kBackground);
+    EXPECT_EQ(plan_at(840'000).urgency, ReclaimUrgency::BACKGROUND);
+    EXPECT_EQ(plan_at(810'000).urgency, ReclaimUrgency::BACKGROUND);
     // Reaching the target ends it.
-    EXPECT_EQ(plan_at(790'000).urgency, ReclaimUrgency::kNone);
+    EXPECT_EQ(plan_at(790'000).urgency, ReclaimUrgency::NONE);
     EXPECT_EQ(policy->Stats().background_triggers, 1u);
 
     // Hovering between the target and the trigger must not restart anything,
     // however many commits land.
     for (int i = 0; i < 20; ++i) {
         EXPECT_EQ(plan_at(i % 2 == 0 ? 840'000 : 820'000).urgency,
-                  ReclaimUrgency::kNone);
+                  ReclaimUrgency::NONE);
     }
     EXPECT_EQ(policy->Stats().background_triggers, 1u);
     EXPECT_EQ(policy->Stats().foreground_triggers, 0u);
@@ -284,10 +285,10 @@ TEST_F(EvictionPolicyTest, AReclaimRoundRunsFromTheTriggerDownToTheTarget) {
 // leave request-path Puts queued behind whatever the engine happened to be
 // doing.
 TEST_F(EvictionPolicyTest, ReachingTheLimitIsForeground) {
-    auto policy = Policy(PinnedConfig());
+    auto policy = policy_(PinnedConfig());
 
-    const ReclaimPlan plan = policy->Plan(UsedSnapshot(kCapacity, 960'000));
-    EXPECT_EQ(plan.urgency, ReclaimUrgency::kForeground);
+    const ReclaimPlan plan = policy->Plan(UsedSnapshot(CAPACITY, 960'000));
+    EXPECT_EQ(plan.urgency, ReclaimUrgency::FOREGROUND);
     // Down to the target, not merely back under the limit.
     EXPECT_EQ(plan.target_bytes, 160'000u);
     EXPECT_EQ(plan.next_check, 0ms);
@@ -300,23 +301,23 @@ TEST_F(EvictionPolicyTest, ReachingTheLimitIsForeground) {
 // bytes will not give it. The control case proves the projection fired and
 // not the raw usage.
 TEST_F(EvictionPolicyTest, AProjectedLimitCrossingIsForeground) {
-    auto policy = Policy(PinnedConfig());
-    const TierCapacitySnapshot snapshot = UsedSnapshot(kCapacity, 900'000);
+    auto policy = policy_(PinnedConfig());
+    const TierCapacitySnapshot snapshot = UsedSnapshot(CAPACITY, 900'000);
 
     // 200 KB in flight over a 200ms horizon is far more than the 50 KB of
     // headroom left under the limit.
     policy->RecordWrite(200'000);
     const ReclaimPlan projected = policy->Plan(snapshot);
-    EXPECT_EQ(projected.urgency, ReclaimUrgency::kForeground);
+    EXPECT_EQ(projected.urgency, ReclaimUrgency::FOREGROUND);
     // The target covers the incoming bytes, not just today's excess.
     EXPECT_GT(projected.target_bytes, 100'000u);
 
     EvictionPolicyConfig no_horizon = PinnedConfig();
     no_horizon.headroom_horizon = 0ms;
-    auto blind = Policy(no_horizon);
+    auto blind = policy_(no_horizon);
     blind->RecordWrite(200'000);
     const ReclaimPlan unprojected = blind->Plan(snapshot);
-    EXPECT_EQ(unprojected.urgency, ReclaimUrgency::kBackground);
+    EXPECT_EQ(unprojected.urgency, ReclaimUrgency::BACKGROUND);
     EXPECT_EQ(unprojected.target_bytes, 100'000u);
 }
 
@@ -324,20 +325,20 @@ TEST_F(EvictionPolicyTest, AProjectedLimitCrossingIsForeground) {
 // leaves it blocked after a full reclaim round, and a background answer would
 // let it wait behind the periodic loop's sleep.
 TEST_F(EvictionPolicyTest, AllocationFailureIsForegroundAndCoversTheSize) {
-    auto policy = Policy(PinnedConfig());
+    auto policy = policy_(PinnedConfig());
 
     // Well below every watermark: the watermarks do not get a vote.
-    const ReclaimPlan idle_tier = policy->PlanForAllocationFailure(
-        UsedSnapshot(kCapacity, 100'000), 4096);
-    EXPECT_EQ(idle_tier.urgency, ReclaimUrgency::kForeground);
+    const ReclaimPlan idle_tier =
+        policy->PlanForAllocationFailure(UsedSnapshot(CAPACITY, 100'000), 4096);
+    EXPECT_EQ(idle_tier.urgency, ReclaimUrgency::FOREGROUND);
     EXPECT_TRUE(idle_tier.ShouldReclaim());
     EXPECT_GE(idle_tier.target_bytes, 4096u);
     EXPECT_EQ(idle_tier.next_check, 0ms);
 
     // Above the target, the two demands add up rather than replace each other.
-    const ReclaimPlan busy_tier = policy->PlanForAllocationFailure(
-        UsedSnapshot(kCapacity, 900'000), 4096);
-    EXPECT_EQ(busy_tier.urgency, ReclaimUrgency::kForeground);
+    const ReclaimPlan busy_tier =
+        policy->PlanForAllocationFailure(UsedSnapshot(CAPACITY, 900'000), 4096);
+    EXPECT_EQ(busy_tier.urgency, ReclaimUrgency::FOREGROUND);
     EXPECT_GE(busy_tier.target_bytes, 4096u);
     EXPECT_EQ(busy_tier.target_bytes, 100'000u);
 
@@ -350,7 +351,7 @@ TEST_F(EvictionPolicyTest, AllocationFailureIsForegroundAndCoversTheSize) {
 // yields NaN, and NaN compares false against every watermark -- the limit
 // check would silently stop firing on every tier that shared this policy.
 TEST_F(EvictionPolicyTest, AZeroCapacityTierYieldsFiniteRatiosAndNoReclaim) {
-    auto policy = Policy(BandConfig());
+    auto policy = policy_(BandConfig());
     TierCapacitySnapshot snapshot;
     snapshot.capacity = 0;
     snapshot.indexed_bytes = 4096;
@@ -360,9 +361,9 @@ TEST_F(EvictionPolicyTest, AZeroCapacityTierYieldsFiniteRatiosAndNoReclaim) {
     snapshot.retired_pinned_bytes = 512;
 
     const ReclaimPlan plan = policy->Plan(snapshot);
-    EXPECT_EQ(plan.urgency, ReclaimUrgency::kNone);
+    EXPECT_EQ(plan.urgency, ReclaimUrgency::NONE);
     EXPECT_EQ(plan.target_bytes, 0u);
-    EXPECT_EQ(plan.next_check, kInterval);
+    EXPECT_EQ(plan.next_check, INTERVAL);
     EXPECT_TRUE(std::isfinite(plan.usage_ratio));
     EXPECT_TRUE(std::isfinite(plan.dynamic_target));
     EXPECT_TRUE(std::isfinite(plan.trigger_watermark));
@@ -371,7 +372,7 @@ TEST_F(EvictionPolicyTest, AZeroCapacityTierYieldsFiniteRatiosAndNoReclaim) {
     // The blocked-caller path still answers, and still answers finitely.
     const ReclaimPlan failure =
         policy->PlanForAllocationFailure(snapshot, 8192);
-    EXPECT_EQ(failure.urgency, ReclaimUrgency::kForeground);
+    EXPECT_EQ(failure.urgency, ReclaimUrgency::FOREGROUND);
     EXPECT_GE(failure.target_bytes, 8192u);
     EXPECT_TRUE(std::isfinite(failure.usage_ratio));
 }
@@ -381,9 +382,9 @@ TEST_F(EvictionPolicyTest, AZeroCapacityTierYieldsFiniteRatiosAndNoReclaim) {
 // fall, declare the round finished and stop -- while the pool stayed full and
 // the next allocation failed anyway.
 TEST_F(EvictionPolicyTest, RetiredPinnedBytesKeepTheTierLookingFull) {
-    auto policy = Policy(PinnedConfig());
+    auto policy = policy_(PinnedConfig());
     TierCapacitySnapshot snapshot;
-    snapshot.capacity = kCapacity;
+    snapshot.capacity = CAPACITY;
     // 600 KB was detached and is still held by readers.
     snapshot.indexed_bytes = 300'000;
     snapshot.physical_used_bytes = 900'000;
@@ -391,7 +392,7 @@ TEST_F(EvictionPolicyTest, RetiredPinnedBytesKeepTheTierLookingFull) {
 
     const ReclaimPlan plan = policy->Plan(snapshot);
     EXPECT_DOUBLE_EQ(plan.usage_ratio, 0.9);
-    EXPECT_EQ(plan.urgency, ReclaimUrgency::kBackground);
+    EXPECT_EQ(plan.urgency, ReclaimUrgency::BACKGROUND);
     EXPECT_EQ(plan.target_bytes, 100'000u);
 }
 
@@ -399,9 +400,9 @@ TEST_F(EvictionPolicyTest, RetiredPinnedBytesKeepTheTierLookingFull) {
 // out would let the controller admit a burst into space that is owed to an
 // in-flight Put or to a migration whose destination is already scheduled.
 TEST_F(EvictionPolicyTest, ReservedAndPendingMigrationBytesCountAsUsed) {
-    auto policy = Policy(PinnedConfig());
+    auto policy = policy_(PinnedConfig());
     TierCapacitySnapshot snapshot;
-    snapshot.capacity = kCapacity;
+    snapshot.capacity = CAPACITY;
     snapshot.indexed_bytes = 700'000;
     snapshot.physical_used_bytes = 700'000;
     snapshot.reserved_bytes = 100'000;
@@ -409,7 +410,7 @@ TEST_F(EvictionPolicyTest, ReservedAndPendingMigrationBytesCountAsUsed) {
 
     const ReclaimPlan plan = policy->Plan(snapshot);
     EXPECT_DOUBLE_EQ(plan.usage_ratio, 0.86);
-    EXPECT_EQ(plan.urgency, ReclaimUrgency::kBackground);
+    EXPECT_EQ(plan.urgency, ReclaimUrgency::BACKGROUND);
     EXPECT_EQ(plan.target_bytes, 60'000u);
 }
 
@@ -418,7 +419,7 @@ TEST_F(EvictionPolicyTest, ReservedAndPendingMigrationBytesCountAsUsed) {
 // descheduled -- and in production a tier would look busy for as long as the
 // wall clock said so after the writes had stopped.
 TEST_F(EvictionPolicyTest, TheWriteRateHalvesEveryHalfLifeOnTheFakeClock) {
-    auto policy = Policy(BandConfig());
+    auto policy = policy_(BandConfig());
     policy->RecordWrite(1u << 20);
 
     const double initial = policy->Stats().write_bytes_per_second;
@@ -427,11 +428,11 @@ TEST_F(EvictionPolicyTest, TheWriteRateHalvesEveryHalfLifeOnTheFakeClock) {
     // would drift between them.
     EXPECT_DOUBLE_EQ(policy->Stats().write_bytes_per_second, initial);
 
-    clock_->Advance(kHalfLife);
+    clock_->Advance(HALF_LIFE);
     EXPECT_NEAR(policy->Stats().write_bytes_per_second, initial / 2.0,
                 initial * 1e-9);
 
-    clock_->Advance(10 * kHalfLife);
+    clock_->Advance(10 * HALF_LIFE);
     EXPECT_LT(policy->Stats().write_bytes_per_second, initial * 1e-3);
 }
 
@@ -464,9 +465,9 @@ TEST_F(EvictionPolicyTest, ValidateRejectsEveryBrokenLinkInTheChain) {
     rejects([](auto& c) { c.base_target_watermark = 0.95; });
     rejects([](auto& c) { c.idle_target_watermark = 0.5; });
     // idle must stay strictly under the limit.
-    rejects([](auto& c) { c.idle_target_watermark = kLimit; });
+    rejects([](auto& c) { c.idle_target_watermark = LIMIT; });
     rejects([](auto& c) { c.idle_target_watermark = 0.99; });
-    rejects([](auto& c) { c.limit_watermark = kIdle; });
+    rejects([](auto& c) { c.limit_watermark = IDLE_RATIO; });
     rejects([](auto& c) { c.limit_watermark = 0.5; });
     rejects([](auto& c) { c.limit_watermark = 1.01; });
     rejects([](auto& c) { c.limit_watermark = std::nan(""); });
@@ -518,12 +519,12 @@ TEST_F(EvictionPolicyTest, CreateRejectsAnUnknownTypeAndAMissingClock) {
 // disagreed with the plans, or counters that stood still, would send them
 // looking at the engine for a decision the policy made.
 TEST_F(EvictionPolicyTest, StatsAgreeWithThePlansTheyDescribe) {
-    auto policy = Policy(PinnedConfig());
+    auto policy = policy_(PinnedConfig());
 
-    const ReclaimPlan quiet = policy->Plan(UsedSnapshot(kCapacity, 100'000));
-    const ReclaimPlan busy = policy->Plan(UsedSnapshot(kCapacity, 960'000));
-    ASSERT_EQ(quiet.urgency, ReclaimUrgency::kNone);
-    ASSERT_EQ(busy.urgency, ReclaimUrgency::kForeground);
+    const ReclaimPlan quiet = policy->Plan(UsedSnapshot(CAPACITY, 100'000));
+    const ReclaimPlan busy = policy->Plan(UsedSnapshot(CAPACITY, 960'000));
+    ASSERT_EQ(quiet.urgency, ReclaimUrgency::NONE);
+    ASSERT_EQ(busy.urgency, ReclaimUrgency::FOREGROUND);
 
     const EvictionPolicyStats stats = policy->Stats();
     EXPECT_EQ(stats.plans, 2u);
@@ -536,9 +537,9 @@ TEST_F(EvictionPolicyTest, StatsAgreeWithThePlansTheyDescribe) {
 
 TEST_F(EvictionPolicyTest, ToStringNamesEveryUrgency) {
     // The engine logs these; an "unknown" in a reclaim log is a dead end.
-    EXPECT_STREQ(ToString(ReclaimUrgency::kNone), "none");
-    EXPECT_STREQ(ToString(ReclaimUrgency::kBackground), "background");
-    EXPECT_STREQ(ToString(ReclaimUrgency::kForeground), "foreground");
+    EXPECT_STREQ(ToString(ReclaimUrgency::NONE), "none");
+    EXPECT_STREQ(ToString(ReclaimUrgency::BACKGROUND), "background");
+    EXPECT_STREQ(ToString(ReclaimUrgency::FOREGROUND), "foreground");
 }
 
 }  // namespace
@@ -549,18 +550,18 @@ TEST_F(EvictionPolicyTest, ToStringNamesEveryUrgency) {
 
 // A plan that says "reclaim" and then asks for zero bytes, with next_check of
 // zero, is an absorbing state: the round frees nothing, usage does not move,
-// and the controller re-plans immediately -- forever. It has to report kNone
+// and the controller re-plans immediately -- forever. It has to report NONE
 // and wait out the interval instead.
 TEST_F(EvictionPolicyTest, APlanNeverAsksForZeroBytesWhileClaimingToReclaim) {
     EvictionPolicyConfig config = PinnedConfig();
     config.watermark_hysteresis = 0.0;  // trigger == target
     config.headroom_horizon = 0ms;
-    auto policy = Policy(config);
+    auto policy = policy_(config);
 
     // Exactly on the target, so usage >= trigger fires while the excess over
     // the target is zero.
     const ReclaimPlan plan = policy->Plan(
-        UsedSnapshot(kCapacity, static_cast<size_t>(0.8 * kCapacity)));
+        UsedSnapshot(CAPACITY, static_cast<size_t>(0.8 * CAPACITY)));
     if (plan.ShouldReclaim()) {
         EXPECT_GT(plan.target_bytes, 0U)
             << "a reclaim plan that asks for nothing cannot make progress";
@@ -573,10 +574,10 @@ TEST_F(EvictionPolicyTest, APlanNeverAsksForZeroBytesWhileClaimingToReclaim) {
 // towards "how full is this tier" and towards nothing else: eviction cannot
 // free them, so a target sized from them is a target no round can meet.
 TEST_F(EvictionPolicyTest, PinnedBytesAreNotOfferedAsReclaimTarget) {
-    auto policy = Policy(PinnedConfig());
+    auto policy = policy_(PinnedConfig());
 
     TierCapacitySnapshot snapshot;
-    snapshot.capacity = kCapacity;
+    snapshot.capacity = CAPACITY;
     snapshot.indexed_bytes = 0;
     snapshot.physical_used_bytes = 980'000;
     snapshot.retired_pinned_bytes = 980'000;  // every byte held by a reader
@@ -591,10 +592,10 @@ TEST_F(EvictionPolicyTest, PinnedBytesAreNotOfferedAsReclaimTarget) {
 // Same shape, reserved rather than pinned: the space is promised to a writer
 // that has not committed yet, and eviction has nothing to take.
 TEST_F(EvictionPolicyTest, ReservedBytesAreNotOfferedAsReclaimTarget) {
-    auto policy = Policy(PinnedConfig());
+    auto policy = policy_(PinnedConfig());
 
     TierCapacitySnapshot snapshot;
-    snapshot.capacity = kCapacity;
+    snapshot.capacity = CAPACITY;
     snapshot.indexed_bytes = 0;
     snapshot.physical_used_bytes = 0;
     snapshot.reserved_bytes = 990'000;
@@ -610,16 +611,16 @@ TEST_F(EvictionPolicyTest, ReservedBytesAreNotOfferedAsReclaimTarget) {
 TEST_F(EvictionPolicyTest, TheTargetNeverExceedsTheTier) {
     EvictionPolicyConfig config = PinnedConfig();
     config.headroom_horizon = 10s;  // a long projection
-    auto policy = Policy(config);
+    auto policy = policy_(config);
 
     // A heavy write burst, so the projected bytes dwarf the tier.
     for (int i = 0; i < 50; ++i) {
-        policy->RecordWrite(kCapacity);
+        policy->RecordWrite(CAPACITY);
         clock_->Advance(1ms);
     }
     const ReclaimPlan plan = policy->Plan(
-        UsedSnapshot(kCapacity, static_cast<size_t>(0.96 * kCapacity)));
-    EXPECT_LE(plan.target_bytes, kCapacity);
+        UsedSnapshot(CAPACITY, static_cast<size_t>(0.96 * CAPACITY)));
+    EXPECT_LE(plan.target_bytes, CAPACITY);
     // And it is still a real request: this tier genuinely is over the limit.
     EXPECT_TRUE(plan.ShouldReclaim());
     EXPECT_GT(plan.target_bytes, 0U);
@@ -630,15 +631,15 @@ TEST_F(EvictionPolicyTest, TheTargetNeverExceedsTheTier) {
 // and refusing to try would fail a request that could have succeeded. This is
 // bounded by the caller's own round budget, not by this function.
 TEST_F(EvictionPolicyTest, AnAllocationFailureAlwaysGetsAForegroundRound) {
-    auto policy = Policy(PinnedConfig());
+    auto policy = policy_(PinnedConfig());
 
     TierCapacitySnapshot snapshot;
-    snapshot.capacity = kCapacity;
+    snapshot.capacity = CAPACITY;
     snapshot.physical_used_bytes = 980'000;
     snapshot.retired_pinned_bytes = 980'000;
 
     const ReclaimPlan plan = policy->PlanForAllocationFailure(snapshot, 4096);
-    EXPECT_EQ(plan.urgency, ReclaimUrgency::kForeground);
+    EXPECT_EQ(plan.urgency, ReclaimUrgency::FOREGROUND);
     EXPECT_GE(plan.target_bytes, 4096U);
 }
 

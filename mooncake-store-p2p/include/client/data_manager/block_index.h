@@ -26,10 +26,10 @@ namespace mooncake {
  * @brief Frequency-derived heat band for a key.
  */
 enum class HeatBand : uint8_t {
-    kCold = 0,
-    kWarm = 1,
-    kHot = 2,
-    kVeryHot = 3,
+    COLD = 0,
+    WARM = 1,
+    HOT = 2,
+    VERY_HOT = 3,
 };
 
 inline constexpr int kNumHeatBands = 4;
@@ -53,10 +53,10 @@ struct BandThresholds {
 };
 
 inline HeatBand BandOf(uint64_t freq, const BandThresholds& t) {
-    if (freq >= t.very_hot) return HeatBand::kVeryHot;
-    if (freq >= t.hot) return HeatBand::kHot;
-    if (freq >= t.warm) return HeatBand::kWarm;
-    return HeatBand::kCold;
+    if (freq >= t.very_hot) return HeatBand::VERY_HOT;
+    if (freq >= t.hot) return HeatBand::HOT;
+    if (freq >= t.warm) return HeatBand::WARM;
+    return HeatBand::COLD;
 }
 
 struct BlockIndexConfig {
@@ -151,7 +151,7 @@ class BlockIndex {
      * Backends assign local_id before publication and leave business fields
      * immutable afterward. Call before taking index locks: this may allocate.
      */
-    static std::shared_ptr<BlockEntry> MakeEntry(
+    static std::shared_ptr<BlockEntry> make_entry_(
         CompletedBlock&& block, const BlockRegistrationHandle& registration,
         const UUID& tiler_id);
 };

@@ -64,11 +64,11 @@ ClientRpcService::ClientRpcService(DataManager& data_manager,
       client_id_(client_id),
       metrics_(metrics),
       normal_op_tracker_(
-          "new peer operations", [this] { RecordPeerInflight(true); },
-          [this] { RecordPeerInflight(false); }),
+          "new peer operations", [this] { record_peer_inflight_(true); },
+          [this] { record_peer_inflight_(false); }),
       finish_op_tracker_(
-          "peer lease completion RPCs", [this] { RecordPeerInflight(true); },
-          [this] { RecordPeerInflight(false); }) {}
+          "peer lease completion RPCs", [this] { record_peer_inflight_(true); },
+          [this] { record_peer_inflight_(false); }) {}
 
 void ClientRpcService::Stop() {
     normal_op_tracker_.Close();
@@ -81,7 +81,7 @@ void ClientRpcService::Stop() {
     ready_.store(false, std::memory_order_release);
 }
 
-void ClientRpcService::RecordPeerInflight(bool entering) {
+void ClientRpcService::record_peer_inflight_(bool entering) {
     if (!metrics_) return;
     if (entering) {
         metrics_->peer_request_metrics.inflight.inc();

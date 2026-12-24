@@ -52,7 +52,7 @@ namespace mooncake {
  */
 struct ReclaimRequest {
     UUID tiler_id{0, 0};
-    AllocationSource source = AllocationSource::kPut;
+    AllocationSource source = AllocationSource::PUT;
     size_t allocation_size = 0;
     size_t reclaim_target_bytes = 0;
     uint32_t round = 0;
@@ -153,7 +153,7 @@ class EvictEngine {
         bool was_sole_replica = false;
     };
 
-    EvictOutcome EvictVictim(TilerManager& tiler, const BlockToken& victim);
+    EvictOutcome evict_victim_(TilerManager& tiler, const BlockToken& victim);
 
     MultiTiler* tilers_ = nullptr;
     BlockRegistry* registry_ = nullptr;

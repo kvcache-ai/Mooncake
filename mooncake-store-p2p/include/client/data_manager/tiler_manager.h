@@ -198,7 +198,7 @@ class TilerManager {
     bool IsStopped() const;
 
    private:
-    tl::expected<ImmutableBlock, ErrorCode> InsertRegistered(
+    tl::expected<ImmutableBlock, ErrorCode> insert_registered_(
         CompletedBlock&& block, const BlockRegistrationHandle& registration,
         bool defer_notify);
 

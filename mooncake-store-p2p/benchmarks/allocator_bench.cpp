@@ -12,15 +12,16 @@ using namespace mooncake::offset_allocator;
 
 class OffsetAllocatorBenchHelper {
    public:
-    OffsetAllocatorBenchHelper(uint64_t baseAddress, uint32_t poolSize,
-                               uint32_t maxAllocs)
-        : pool_size_(poolSize),
+    OffsetAllocatorBenchHelper(uint64_t base_address, uint32_t pool_size,
+                               uint32_t max_allocs)
+        : pool_size_(pool_size),
           allocated_size_(0),
-          allocator_(OffsetAllocator::create(baseAddress, poolSize, maxAllocs)),
+          allocator_(
+              OffsetAllocator::create(base_address, pool_size, max_allocs)),
           rd_(),
           gen_(rd_()) {}
 
-    void allocate(uint32_t size) {
+    void Allocate(uint32_t size) {
         while (true) {
             auto handle = allocator_->allocate(size);
             if (handle.has_value()) {
@@ -43,7 +44,7 @@ class OffsetAllocatorBenchHelper {
         }
     }
 
-    double get_allocated_ratio() const {
+    double GetAllocatedRatio() const {
         return static_cast<double>(allocated_size_) / pool_size_;
     }
 
@@ -58,7 +59,7 @@ class OffsetAllocatorBenchHelper {
 };
 
 template <typename BenchHelper>
-void uniform_size_allocation_benchmark() {
+void UniformSizeAllocationBenchmark() {
     std::cout << std::endl
               << "=== Uniform Size Allocation Benchmark ===" << std::endl;
     const size_t max_pool_size = 2ull * 1024 * 1024 * 1024;
@@ -88,7 +89,7 @@ void uniform_size_allocation_benchmark() {
         BenchHelper bench_helper(0x1000, pool_size, max_allocs);
         int warmup_num = pool_size / alloc_size;
         for (int i = 0; i < warmup_num; i++) {
-            bench_helper.allocate(alloc_size);
+            bench_helper.Allocate(alloc_size);
         }
 
         // START
@@ -97,8 +98,8 @@ void uniform_size_allocation_benchmark() {
         double total_util_ratio = 0.0;
         int benchmark_num = 1000000;
         for (int i = 0; i < benchmark_num; i++) {
-            bench_helper.allocate(alloc_size);
-            double util_ratio = bench_helper.get_allocated_ratio();
+            bench_helper.Allocate(alloc_size);
+            double util_ratio = bench_helper.GetAllocatedRatio();
             if (util_ratio < min_util_ratio) {
                 min_util_ratio = util_ratio;
             }
@@ -118,7 +119,7 @@ void uniform_size_allocation_benchmark() {
 }
 
 template <typename BenchHelper>
-void random_size_allocation_benchmark() {
+void RandomSizeAllocationBenchmark() {
     std::cout << std::endl
               << "=== Random Size Allocation Benchmark ===" << std::endl;
     const size_t pool_size = 2ull * 1024 * 1024 * 1024;
@@ -135,7 +136,7 @@ void random_size_allocation_benchmark() {
     BenchHelper bench_helper(0x1000, pool_size, max_allocs);
     for (size_t warmup_size = 0; warmup_size < pool_size;) {
         size_t alloc_size = dist(gen);
-        bench_helper.allocate(alloc_size);
+        bench_helper.Allocate(alloc_size);
         warmup_size += alloc_size;
     }
 
@@ -147,8 +148,8 @@ void random_size_allocation_benchmark() {
     auto start_time = std::chrono::high_resolution_clock::now();
     for (int i = 0; i < benchmark_num; i++) {
         size_t alloc_size = dist(gen);
-        bench_helper.allocate(alloc_size);
-        util_ratios.push_back(bench_helper.get_allocated_ratio());
+        bench_helper.Allocate(alloc_size);
+        util_ratios.push_back(bench_helper.GetAllocatedRatio());
     }
     auto end_time = std::chrono::high_resolution_clock::now();
 
@@ -180,6 +181,6 @@ void random_size_allocation_benchmark() {
 
 int main() {
     std::cout << "=== OffsetAllocator Benchmark ===" << std::endl;
-    uniform_size_allocation_benchmark<OffsetAllocatorBenchHelper>();
-    random_size_allocation_benchmark<OffsetAllocatorBenchHelper>();
+    UniformSizeAllocationBenchmark<OffsetAllocatorBenchHelper>();
+    RandomSizeAllocationBenchmark<OffsetAllocatorBenchHelper>();
 }

@@ -99,7 +99,7 @@ class P2PLocalCopyEngine {
 
    private:
     /** Route, run, and count. */
-    tl::expected<void, ErrorCode> Run(const CopyRequest& request) const;
+    tl::expected<void, ErrorCode> run_(const CopyRequest& request) const;
 
     LocalTransferConfig config_;
     CopierConfig copier_config_;

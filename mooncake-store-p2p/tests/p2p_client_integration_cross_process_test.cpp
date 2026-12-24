@@ -19,7 +19,7 @@
 namespace mooncake::testing {
 namespace {
 
-constexpr char kP2PMasterChildMode[] = "--mooncake-child-mode=p2p-master";
+constexpr char P2P_MASTER_CHILD_MODE[] = "--mooncake-child-mode=p2p-master";
 
 int RunP2PMasterTestChild() {
     if (!SetUpTestChild()) return 1;
@@ -27,7 +27,7 @@ int RunP2PMasterTestChild() {
     InProcP2PMaster master;
     if (!master.Start()) return 1;
     return SignalReadyAndWaitForParent(
-               {.port = static_cast<uint64_t>(master.rpc_port())})
+               {.port = static_cast<uint64_t>(master.RpcPort())})
                ? 0
                : 1;
 }
@@ -35,7 +35,7 @@ int RunP2PMasterTestChild() {
 class ScopedP2PMasterProcess {
    public:
     bool Start() {
-        const auto ready = process_.Start(kP2PMasterChildMode);
+        const auto ready = process_.Start(P2P_MASTER_CHILD_MODE);
         if (!ready) return false;
         rpc_port_ = static_cast<uint16_t>(ready->port);
         return true;
@@ -43,7 +43,7 @@ class ScopedP2PMasterProcess {
 
     bool Stop() { return process_.Stop(); }
 
-    std::string master_address() const {
+    std::string MasterAddress() const {
         return "127.0.0.1:" + std::to_string(rpc_port_);
     }
 
@@ -59,12 +59,12 @@ class P2PClientCrossProcessTest : public P2PClientIntegrationTestBase {
     static void SetUpTestSuite() {
         ASSERT_TRUE(master_process_.Start())
             << "Failed to start P2P master child";
-        master_address_ = master_process_.master_address();
+        master_address_ = master_process_.MasterAddress();
         LOG(INFO) << "P2P master child started at " << master_address_;
 
-        client_ = CreateP2PClient("localhost");
+        client_ = create_p2p_client_("localhost");
         ASSERT_NE(client_, nullptr);
-        client2_ = CreateP2PClient("localhost");
+        client2_ = create_p2p_client_("localhost");
         ASSERT_NE(client2_, nullptr);
     }
 
@@ -81,7 +81,7 @@ class P2PClientCrossProcessTest : public P2PClientIntegrationTestBase {
 };
 
 TEST_F(P2PClientCrossProcessTest, ForceLocalWriteBypass) {
-    const auto data = MakeBuffer(client_, "force_local_payload");
+    const auto data = make_buffer_(client_, "force_local_payload");
 
     // remote_weight=0: client_ writes locally instead of asking the master
     // for a remote route.
@@ -97,7 +97,7 @@ TEST_F(P2PClientCrossProcessTest, ForceLocalWriteBypass) {
             << "Force-local Put failed: " << static_cast<int>(put.error());
 
         // Readable on local client.
-        auto buf = MakeBuffer(client_, data.size());
+        auto buf = make_buffer_(client_, data.size());
         auto get = client_->Get(key, {(void*)buf.data()}, {buf.size()});
         ASSERT_TRUE(get.has_value());
         ASSERT_EQ(buf.size(), data.size());
@@ -126,7 +126,7 @@ TEST_F(P2PClientCrossProcessTest, ForceLocalWriteBypass) {
             << "Force-remote Put failed: " << static_cast<int>(put.error());
 
         // Readable on remote client.
-        auto buf = MakeBuffer(client2_, data.size());
+        auto buf = make_buffer_(client2_, data.size());
         auto get = client2_->Get(key, {(void*)buf.data()}, {buf.size()});
         ASSERT_TRUE(get.has_value())
             << "Force-remote data should be on client2_";
@@ -145,7 +145,7 @@ TEST_F(P2PClientCrossProcessTest, ForceLocalWriteBypass) {
 // When local utilization is below the waterline, the client writes locally
 
 TEST_F(P2PClientCrossProcessTest, WaterlineBypassWritesLocal) {
-    const auto data = MakeBuffer(client_, "waterline_payload");
+    const auto data = make_buffer_(client_, "waterline_payload");
 
     // Local client is nearly empty (64MB DRAM, ~0% utilization).
     // With waterline=0.5 and remote_weight=0.5 (balanced), the waterline
@@ -162,7 +162,7 @@ TEST_F(P2PClientCrossProcessTest, WaterlineBypassWritesLocal) {
         << "Waterline-bypass Put failed: " << static_cast<int>(put.error());
 
     // Readable on local client.
-    auto buf = MakeBuffer(client_, data.size());
+    auto buf = make_buffer_(client_, data.size());
     auto get = client_->Get(key, {(void*)buf.data()}, {buf.size()});
     ASSERT_TRUE(get.has_value());
     ASSERT_EQ(buf.size(), data.size());
@@ -179,7 +179,7 @@ TEST_F(P2PClientCrossProcessTest, WaterlineBypassWritesLocal) {
 TEST_F(P2PClientCrossProcessTest, NativeQueriesPreserveRoutesAndBatchOrder) {
     const std::string key = "native_query_route_fields";
     const std::string missing = "native_query_missing_key";
-    const auto data = MakeBuffer(client_, "native_route_payload");
+    const auto data = make_buffer_(client_, "native_route_payload");
     P2PWriteRouteConfig config;
     config.remote_weight = 0.0;
     std::vector<Slice> slices{{const_cast<char*>(data.data()), data.size()}};
@@ -228,10 +228,10 @@ TEST_F(P2PClientCrossProcessTest, NativeQueriesPreserveRoutesAndBatchOrder) {
 }
 
 TEST_F(P2PClientCrossProcessTest, BatchQueryKeepsLocalHitsAfterUnregister) {
-    auto isolated = CreateP2PClient("localhost", 0, "memcpy");
+    auto isolated = create_p2p_client_("localhost", 0, "memcpy");
     ASSERT_NE(isolated, nullptr);
     const std::string key = "local-only-batch-query";
-    auto value = MakeBuffer(isolated, "retained");
+    auto value = make_buffer_(isolated, "retained");
     std::vector<Slice> slices{{value.data(), value.size()}};
     P2PWriteRouteConfig config;
     config.remote_weight = 0.0;
@@ -287,7 +287,7 @@ TEST_F(P2PClientCrossProcessTest, RemoteBatchPutAndBatchGet) {
         const int port = getFreeTcpPort();
         ASSERT_GT(port, 0);
         const std::string host = "localhost:" + std::to_string(port);
-        auto remote_writer = CreateP2PClient(host, /*rpc_port=*/0, mode);
+        auto remote_writer = create_p2p_client_(host, /*rpc_port=*/0, mode);
         ASSERT_NE(remote_writer, nullptr);
 
         const int batch_size = 6;
@@ -301,7 +301,7 @@ TEST_F(P2PClientCrossProcessTest, RemoteBatchPutAndBatchGet) {
         for (int i = 0; i < batch_size; ++i) {
             std::string key_prefix = "p2p_remote_batch_" + mode + "_";
             keys.push_back(key_prefix + "key_" + std::to_string(i));
-            payloads.push_back(MakeBuffer(
+            payloads.push_back(make_buffer_(
                 remote_writer, key_prefix + "payload_" + std::to_string(i)));
         }
         for (int i = 0; i < batch_size; ++i) {
@@ -331,7 +331,7 @@ TEST_F(P2PClientCrossProcessTest, RemoteBatchPutAndBatchGet) {
         std::vector<std::vector<void*>> all_buffers(batch_size);
         std::vector<std::vector<size_t>> all_sizes(batch_size);
         for (int i = 0; i < batch_size; ++i) {
-            read_payloads[i] = MakeBuffer(remote_writer, payloads[i].size());
+            read_payloads[i] = make_buffer_(remote_writer, payloads[i].size());
             all_buffers[i].push_back(read_payloads[i].data());
             all_sizes[i].push_back(read_payloads[i].size());
         }
@@ -375,8 +375,8 @@ TEST_F(P2PClientCrossProcessTest, RemoteBatchPutAndBatchGet) {
 
 TEST_F(P2PClientCrossProcessTest, PutOverwrite) {
     const std::string key = "p2p_overwrite";
-    const auto data1 = MakeBuffer(client_, "version_1");
-    const auto data2 = MakeBuffer(client_, "version_2_longer");
+    const auto data1 = make_buffer_(client_, "version_1");
+    const auto data2 = make_buffer_(client_, "version_2_longer");
 
     P2PReadRouteConfig config;
     config.max_candidates = P2PReadRouteConfig::RETURN_ALL_CANDIDATES;
@@ -416,7 +416,7 @@ TEST_F(P2PClientCrossProcessTest, PutOverwrite) {
     }
 
     // Read back – should see data1 (first version)
-    auto buf = MakeBuffer(client_, data1.size());
+    auto buf = make_buffer_(client_, data1.size());
     std::vector<Slice> get_slices;
     get_slices.emplace_back(Slice{buf.data(), buf.size()});
     auto query = client_->Query(key);
@@ -431,7 +431,7 @@ TEST_F(P2PClientCrossProcessTest, PutOverwrite) {
 TEST_F(P2PClientCrossProcessTest, RemoveRemoteObject) {
     const std::string key = "p2p_remove_remote_object";
     const std::string data = "remote-remove-data";
-    auto source = MakeBuffer(client2_, data);
+    auto source = make_buffer_(client2_, data);
     std::vector<Slice> slices{{source.data(), source.size()}};
     P2PWriteRouteConfig local;
     local.remote_weight = 0.0;
@@ -460,7 +460,7 @@ TEST_F(P2PClientCrossProcessTest, RemoveAllReplicasOfOneKey) {
     local.remote_weight = 0.0;
 
     for (const auto& client : {client_, client2_}) {
-        auto source = MakeBuffer(client, data);
+        auto source = make_buffer_(client, data);
         std::vector<Slice> slices{{source.data(), source.size()}};
         ASSERT_TRUE(client->Put(key, slices, local).has_value());
         auto read = client->Get(key);
@@ -506,7 +506,7 @@ TEST_F(P2PClientCrossProcessTest, RegexDeleteCountsEachOwnerAndSkipsOtherKeys) {
         const auto before = metric.Snapshot();
         const auto peer_before = peer_metric.Snapshot();
         for (const auto& owner : {client_, client2_}) {
-            auto data = MakeBuffer(owner, "regex payload");
+            auto data = make_buffer_(owner, "regex payload");
             std::vector<Slice> slices{{data.data(), data.size()}};
             ASSERT_TRUE(owner->Put(shared, slices, local).has_value());
             if (owner == client2_) {
@@ -566,7 +566,7 @@ TEST_F(P2PClientCrossProcessTest, RegexDeleteReportsStalePeer) {
     P2PWriteRouteConfig local;
     local.remote_weight = 0.0;
     for (const auto& owner : {client_, client2_}) {
-        auto data = MakeBuffer(owner, "partial");
+        auto data = make_buffer_(owner, "partial");
         std::vector<Slice> slices{{data.data(), data.size()}};
         ASSERT_TRUE(owner->Put(key, slices, local).has_value());
     }
@@ -612,7 +612,7 @@ TEST_F(P2PClientCrossProcessTest, RemoveAllCountsKeysOnBothClients) {
 
     for (bool force : {false, true}) {
         for (const auto& client : {client_, client2_}) {
-            auto source = MakeBuffer(client, data);
+            auto source = make_buffer_(client, data);
             std::vector<Slice> slices{{source.data(), source.size()}};
             const auto& own_key = client == client_ ? a_key : b_key;
             for (const auto& key : {shared_key, own_key}) {
@@ -651,7 +651,7 @@ TEST_F(P2PClientCrossProcessTest, RemoveAllCountsKeysOnBothClients) {
 TEST_F(P2PClientCrossProcessTest, RemoveAllCountsPartialFailureOnce) {
     ASSERT_NE(client_->GetMetrics(), nullptr);
     const std::string key = "remove_all_partial";
-    auto data = MakeBuffer(client_, "partial");
+    auto data = make_buffer_(client_, "partial");
     std::vector<Slice> slices{{data.data(), data.size()}};
     P2PWriteRouteConfig local;
     local.remote_weight = 0.0;
@@ -683,13 +683,13 @@ TEST_F(P2PClientCrossProcessTest, ForwardRemotePutAndGet) {
         const int port = getFreeTcpPort();
         ASSERT_GT(port, 0);
         const std::string host = "localhost:" + std::to_string(port);
-        auto remote_writer = CreateP2PClient(host, /*rpc_port=*/0, mode,
-                                             TransferDirectionMode::FORWARD);
+        auto remote_writer = create_p2p_client_(host, /*rpc_port=*/0, mode,
+                                                TransferDirectionMode::FORWARD);
         ASSERT_NE(remote_writer, nullptr);
 
         const std::string key = "p2p_fwd_put_get_" + mode + "_" + host;
         const auto payload =
-            MakeBuffer(remote_writer, "forward_payload_" + mode + "_data");
+            make_buffer_(remote_writer, "forward_payload_" + mode + "_data");
 
         P2PWriteRouteConfig route;
         route.remote_weight = 1.0;  // force remote
@@ -718,7 +718,7 @@ TEST_F(P2PClientCrossProcessTest, ForwardRemotePutAndGet) {
         auto* metrics = remote_writer->GetMetrics();
         ASSERT_NE(metrics, nullptr);
         const auto remote_hits = metrics->remote_request.get_hits.value();
-        auto buf = MakeBuffer(remote_writer, payload.size());
+        auto buf = make_buffer_(remote_writer, payload.size());
         auto get_res =
             remote_writer->Get(key, {(void*)buf.data()}, {buf.size()}, rcfg);
         ASSERT_TRUE(get_res.has_value())
@@ -741,8 +741,8 @@ TEST_F(P2PClientCrossProcessTest, ForwardRemoteBatchPutAndBatchGet) {
         const int port = getFreeTcpPort();
         ASSERT_GT(port, 0);
         const std::string host = "localhost:" + std::to_string(port);
-        auto remote_writer = CreateP2PClient(host, /*rpc_port=*/0, mode,
-                                             TransferDirectionMode::FORWARD);
+        auto remote_writer = create_p2p_client_(host, /*rpc_port=*/0, mode,
+                                                TransferDirectionMode::FORWARD);
         ASSERT_NE(remote_writer, nullptr);
 
         const int batch_size = 6;
@@ -756,7 +756,7 @@ TEST_F(P2PClientCrossProcessTest, ForwardRemoteBatchPutAndBatchGet) {
         for (int i = 0; i < batch_size; ++i) {
             std::string key_prefix = "p2p_fwd_remote_batch_" + mode + "_";
             keys.push_back(key_prefix + "key_" + std::to_string(i));
-            payloads.push_back(MakeBuffer(
+            payloads.push_back(make_buffer_(
                 remote_writer, key_prefix + "payload_" + std::to_string(i)));
         }
         for (int i = 0; i < batch_size; ++i) {
@@ -798,7 +798,7 @@ TEST_F(P2PClientCrossProcessTest, ForwardRemoteBatchPutAndBatchGet) {
         std::vector<std::vector<void*>> all_buffers(batch_size);
         std::vector<std::vector<size_t>> all_sizes(batch_size);
         for (int i = 0; i < batch_size; ++i) {
-            read_payloads[i] = MakeBuffer(remote_writer, payloads[i].size());
+            read_payloads[i] = make_buffer_(remote_writer, payloads[i].size());
             all_buffers[i].push_back(read_payloads[i].data());
             all_sizes[i].push_back(read_payloads[i].size());
         }
@@ -850,8 +850,8 @@ TEST_F(P2PClientCrossProcessTest, TeAsyncPollForwardRemoteBatchPutAndGet) {
         ASSERT_GT(port, 0);
         const std::string host = "localhost:" + std::to_string(port);
         auto remote_writer =
-            CreateP2PClient(host, /*rpc_port=*/0, "te",
-                            TransferDirectionMode::FORWARD, te_async);
+            create_p2p_client_(host, /*rpc_port=*/0, "te",
+                               TransferDirectionMode::FORWARD, te_async);
         ASSERT_NE(remote_writer, nullptr);
 
         std::vector<std::string> keys;
@@ -864,7 +864,7 @@ TEST_F(P2PClientCrossProcessTest, TeAsyncPollForwardRemoteBatchPutAndGet) {
             keys.push_back("p2p_te_async_fwd_batch_" +
                            std::to_string(te_async) + "_key_" +
                            std::to_string(i));
-            payloads.push_back(MakeBuffer(
+            payloads.push_back(make_buffer_(
                 remote_writer, "payload_" + std::to_string(te_async) + "_" +
                                    std::to_string(i)));
         }
@@ -896,7 +896,7 @@ TEST_F(P2PClientCrossProcessTest, TeAsyncPollForwardRemoteBatchPutAndGet) {
         std::vector<std::vector<void*>> all_buffers(batch_size);
         std::vector<std::vector<size_t>> all_sizes(batch_size);
         for (int i = 0; i < batch_size; ++i) {
-            read_payloads[i] = MakeBuffer(remote_writer, payloads[i].size());
+            read_payloads[i] = make_buffer_(remote_writer, payloads[i].size());
             all_buffers[i].push_back(read_payloads[i].data());
             all_sizes[i].push_back(read_payloads[i].size());
         }
@@ -928,8 +928,8 @@ TEST_F(P2PClientCrossProcessTest, TeAsyncPollReverseRemoteBatchPutAndGet) {
         ASSERT_GT(port, 0);
         const std::string host = "localhost:" + std::to_string(port);
         auto remote_writer =
-            CreateP2PClient(host, /*rpc_port=*/0, "te",
-                            TransferDirectionMode::REVERSE, te_async);
+            create_p2p_client_(host, /*rpc_port=*/0, "te",
+                               TransferDirectionMode::REVERSE, te_async);
         ASSERT_NE(remote_writer, nullptr);
 
         std::vector<std::string> keys;
@@ -942,7 +942,7 @@ TEST_F(P2PClientCrossProcessTest, TeAsyncPollReverseRemoteBatchPutAndGet) {
             keys.push_back("p2p_te_async_rev_batch_" +
                            std::to_string(te_async) + "_key_" +
                            std::to_string(i));
-            payloads.push_back(MakeBuffer(
+            payloads.push_back(make_buffer_(
                 remote_writer, "rev_payload_" + std::to_string(te_async) + "_" +
                                    std::to_string(i)));
         }
@@ -974,7 +974,7 @@ TEST_F(P2PClientCrossProcessTest, TeAsyncPollReverseRemoteBatchPutAndGet) {
         std::vector<std::vector<void*>> all_buffers(batch_size);
         std::vector<std::vector<size_t>> all_sizes(batch_size);
         for (int i = 0; i < batch_size; ++i) {
-            read_payloads[i] = MakeBuffer(remote_writer, payloads[i].size());
+            read_payloads[i] = make_buffer_(remote_writer, payloads[i].size());
             all_buffers[i].push_back(read_payloads[i].data());
             all_sizes[i].push_back(read_payloads[i].size());
         }
@@ -1001,7 +1001,7 @@ TEST_F(P2PClientCrossProcessTest, TeAsyncPollReverseRemoteBatchPutAndGet) {
 // ============================================================================
 
 TEST_F(P2PClientCrossProcessTest, UnregisterSwitchesToLocalOnly) {
-    auto c = CreateP2PClient("localhost:18821");
+    auto c = create_p2p_client_("localhost:18821");
     ASSERT_NE(c, nullptr);
     EXPECT_EQ(c->GetHealthStatus(), "ONLINE");
 
@@ -1013,7 +1013,7 @@ TEST_F(P2PClientCrossProcessTest, UnregisterSwitchesToLocalOnly) {
     // Local read/write still works in local-only mode.
     const std::string key = "p2p_local_only_rw";
     const std::string data = "local-only-data";
-    auto source = MakeBuffer(c, data);
+    auto source = make_buffer_(c, data);
     std::vector<Slice> put_slices{{source.data(), source.size()}};
     ASSERT_TRUE(c->Put(key, put_slices, P2PWriteRouteConfig{}).has_value());
 
@@ -1063,7 +1063,7 @@ TEST_F(P2PClientCrossProcessTest, MetricRemotePut) {
     ASSERT_NE(m_owner, nullptr);
 
     const std::string key = "metric_remote_put_key";
-    const auto data = MakeBuffer(client_, "metric_remote_put_payload");
+    const auto data = make_buffer_(client_, "metric_remote_put_payload");
 
     // Snapshot writer metrics
     auto before_total_put = m_writer->total_request.put_requests.value();
@@ -1107,7 +1107,7 @@ TEST_F(P2PClientCrossProcessTest, MetricRemoteGet) {
     ASSERT_NE(m_owner, nullptr);
 
     const std::string key = "metric_remote_get_key";
-    const auto data = MakeBuffer(client_, "metric_remote_get_payload");
+    const auto data = make_buffer_(client_, "metric_remote_get_payload");
 
     // First: client_ puts locally
     std::vector<Slice> put_slices;
@@ -1130,7 +1130,7 @@ TEST_F(P2PClientCrossProcessTest, MetricRemoteGet) {
         m_owner->peer_request_metrics.read_remote_data.hits.value();
 
     // client2_ reads -> local miss -> remote read from client_
-    auto buf = MakeBuffer(client2_, data.size());
+    auto buf = make_buffer_(client2_, data.size());
     auto get_result = client2_->Get(key, {(void*)buf.data()}, {buf.size()});
     ASSERT_TRUE(get_result.has_value())
         << "Remote Get failed: " << static_cast<int>(get_result.error());
@@ -1186,7 +1186,7 @@ int RunParentTests(int argc, char** argv) {
 
 int main(int argc, char** argv) {
     if (argc == 2 &&
-        std::string_view(argv[1]) == mooncake::testing::kP2PMasterChildMode) {
+        std::string_view(argv[1]) == mooncake::testing::P2P_MASTER_CHILD_MODE) {
         return RunMasterChildProcess();
     }
     return RunParentTests(argc, argv);

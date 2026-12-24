@@ -13,7 +13,7 @@
 namespace mooncake {
 namespace {
 
-const char* kTieredConfigJson = R"({
+const char* TIERED_CONFIG_JSON = R"({
   "tiers": [
     {
       "type": "DRAM",
@@ -41,12 +41,12 @@ class RuntimeConfigBuilderTest : public ::testing::Test {
         }
     }
 
-    tl::expected<P2PClientConfig, ErrorCode> Build(
+    tl::expected<P2PClientConfig, ErrorCode> build_(
         const std::string& runtime_config = "") {
         return P2PClientConfigBuilder::build_p2p_real_client(
             {{"local_hostname", "127.0.0.1:12345"},
              {"metadata_server", "P2PHANDSHAKE"},
-             {"tiered_backend_config", kTieredConfigJson},
+             {"tiered_backend_config", TIERED_CONFIG_JSON},
              {"runtime_config", runtime_config}});
     }
 
@@ -61,7 +61,7 @@ TEST_F(RuntimeConfigBuilderTest, RuntimeEnvironmentBelongsToP2P) {
 
     auto p2p = P2PClientConfigBuilder::build_p2p_real_client(
                    "127.0.0.1:12345", "P2PHANDSHAKE", "tcp", std::nullopt,
-                   "127.0.0.1:50051", kTieredConfigJson)
+                   "127.0.0.1:50051", TIERED_CONFIG_JSON)
                    .value();
     EXPECT_DOUBLE_EQ(
         p2p.runtime_config_json["write"]["remote_weight"].asDouble(), 0.8);
@@ -69,24 +69,24 @@ TEST_F(RuntimeConfigBuilderTest, RuntimeEnvironmentBelongsToP2P) {
     ASSERT_EQ(setenv("MC_RUNTIME_CONFIG", "{invalid json", 1), 0);
     auto error_result = P2PClientConfigBuilder::build_p2p_real_client(
         "127.0.0.1:12345", "P2PHANDSHAKE", "tcp", std::nullopt,
-        "127.0.0.1:50051", kTieredConfigJson);
+        "127.0.0.1:50051", TIERED_CONFIG_JSON);
     ASSERT_FALSE(error_result);
     EXPECT_EQ(error_result.error(), ErrorCode::INVALID_PARAMS);
 }
 
 TEST_F(RuntimeConfigBuilderTest, UnsetAndEmptyEnvironmentKeepDefaults) {
-    EXPECT_TRUE(Build().value().runtime_config_json.isNull());
+    EXPECT_TRUE(build_().value().runtime_config_json.isNull());
     ASSERT_EQ(setenv("MC_RUNTIME_CONFIG", "", 1), 0);
-    EXPECT_TRUE(Build().value().runtime_config_json.isNull());
+    EXPECT_TRUE(build_().value().runtime_config_json.isNull());
 }
 
 TEST_F(RuntimeConfigBuilderTest, ExplicitRuntimeOverridesMalformedEnvironment) {
     ASSERT_EQ(setenv("MC_RUNTIME_CONFIG", "{invalid json", 1), 0);
-    auto config = Build(R"({"write":{"remote_weight":0.2}})").value();
+    auto config = build_(R"({"write":{"remote_weight":0.2}})").value();
     EXPECT_DOUBLE_EQ(
         config.runtime_config_json["write"]["remote_weight"].asDouble(), 0.2);
 
-    auto empty_object = Build("{}").value();
+    auto empty_object = build_("{}").value();
     EXPECT_TRUE(empty_object.runtime_config_json.isObject());
     EXPECT_TRUE(empty_object.runtime_config_json.empty());
 }
@@ -95,11 +95,11 @@ TEST_F(RuntimeConfigBuilderTest, ReadsCurrentEnvironmentOnEachBuild) {
     ASSERT_EQ(
         setenv("MC_RUNTIME_CONFIG", R"({"write":{"remote_weight":0.4}})", 1),
         0);
-    auto first = Build().value();
+    auto first = build_().value();
     ASSERT_EQ(
         setenv("MC_RUNTIME_CONFIG", R"({"write":{"remote_weight":0.8}})", 1),
         0);
-    auto second = Build().value();
+    auto second = build_().value();
     EXPECT_DOUBLE_EQ(
         first.runtime_config_json["write"]["remote_weight"].asDouble(), 0.4);
     EXPECT_DOUBLE_EQ(
@@ -108,7 +108,7 @@ TEST_F(RuntimeConfigBuilderTest, ReadsCurrentEnvironmentOnEachBuild) {
 
 TEST_F(RuntimeConfigBuilderTest, InvalidExplicitRuntimeDoesNotFallBackToEnv) {
     ASSERT_EQ(setenv("MC_RUNTIME_CONFIG", "{}", 1), 0);
-    auto error_result = Build("{invalid json");
+    auto error_result = build_("{invalid json");
     ASSERT_FALSE(error_result);
     EXPECT_EQ(error_result.error(), ErrorCode::INVALID_PARAMS);
 }
@@ -117,7 +117,7 @@ TEST_F(RuntimeConfigBuilderTest, DictConnectsHttpLeaseAndDirectionControls) {
     std::unordered_map<std::string, std::string> values = {
         {"local_hostname", "127.0.0.1"},
         {"metadata_server", "P2PHANDSHAKE"},
-        {"tiered_backend_config", kTieredConfigJson}};
+        {"tiered_backend_config", TIERED_CONFIG_JSON}};
     auto defaults =
         P2PClientConfigBuilder::build_p2p_real_client(values).value();
     EXPECT_EQ(defaults.http_port, 9003);
@@ -151,7 +151,7 @@ TEST_F(RuntimeConfigBuilderTest, DictConnectsHttpLeaseAndDirectionControls) {
 
 TEST_F(RuntimeConfigBuilderTest, AcceptsOnlyP2PDataProtocols) {
     std::unordered_map<std::string, std::string> values = {
-        {"tiered_backend_config", kTieredConfigJson}};
+        {"tiered_backend_config", TIERED_CONFIG_JSON}};
     for (const auto* protocol : {"tcp", "rdma", "ascend"}) {
         values["protocol"] = protocol;
         auto config = P2PClientConfigBuilder::build_p2p_real_client(values);
@@ -170,7 +170,7 @@ TEST_F(RuntimeConfigBuilderTest, DictSeparatesByteSizesFromIntegers) {
     auto config = P2PClientConfigBuilder::build_p2p_real_client(
         {{"local_hostname", "127.0.0.1"},
          {"metadata_server", "P2PHANDSHAKE"},
-         {"tiered_backend_config", kTieredConfigJson},
+         {"tiered_backend_config", TIERED_CONFIG_JSON},
          {"local_buffer_size", "16 MB"},
          {"route_cache_max_memory_bytes", "1.5 MB"},
          {"route_cache_ttl_ms", "9007199254740993"},
@@ -190,7 +190,7 @@ TEST_F(RuntimeConfigBuilderTest, DictRejectsInvalidNumericInputs) {
     const std::unordered_map<std::string, std::string> base = {
         {"local_hostname", "127.0.0.1"},
         {"metadata_server", "P2PHANDSHAKE"},
-        {"tiered_backend_config", kTieredConfigJson}};
+        {"tiered_backend_config", TIERED_CONFIG_JSON}};
     for (const auto* key :
          {"local_buffer_size", "route_cache_max_memory_bytes",
           "client_rpc_port", "heartbeat_rpc_port", "http_port",
@@ -241,7 +241,7 @@ TEST_F(RuntimeConfigBuilderTest, DictBooleanControlsKeepDefaultsAndOverrides) {
         std::unordered_map<std::string, std::string> values = {
             {"local_hostname", "127.0.0.1"},
             {"metadata_server", "P2PHANDSHAKE"},
-            {"tiered_backend_config", kTieredConfigJson}};
+            {"tiered_backend_config", TIERED_CONFIG_JSON}};
         auto config = P2PClientConfigBuilder::build_p2p_real_client(values);
         ASSERT_TRUE(config);
         EXPECT_EQ((*config).*control.field, control.default_value);
@@ -260,10 +260,11 @@ TEST_F(RuntimeConfigBuilderTest, DictBooleanControlsKeepDefaultsAndOverrides) {
 }
 
 TEST(ClientConfigBuilderTest, BuildP2PClientConfigUsesDefaults) {
-    auto config = P2PClientConfigBuilder::build_p2p_real_client(
-                      "127.0.0.1:12345", "http://127.0.0.1:8080/metadata",
-                      "tcp", std::nullopt, "127.0.0.1:50051", kTieredConfigJson)
-                      .value();
+    auto config =
+        P2PClientConfigBuilder::build_p2p_real_client(
+            "127.0.0.1:12345", "http://127.0.0.1:8080/metadata", "tcp",
+            std::nullopt, "127.0.0.1:50051", TIERED_CONFIG_JSON)
+            .value();
 
     EXPECT_FALSE(config.start_local_only);
     EXPECT_FALSE(config.tiered_backend_config.isNull());
@@ -287,7 +288,7 @@ TEST(ClientConfigBuilderTest, HeartbeatTimeoutConfigIsValidated) {
     std::unordered_map<std::string, std::string> values = {
         {"local_hostname", "127.0.0.1:12345"},
         {"metadata_server", "P2PHANDSHAKE"},
-        {"tiered_backend_config", kTieredConfigJson},
+        {"tiered_backend_config", TIERED_CONFIG_JSON},
     };
     auto config = P2PClientConfigBuilder::build_p2p_real_client(values);
     ASSERT_TRUE(config);
@@ -332,7 +333,7 @@ TEST(ClientConfigBuilderTest, PreservesAscendAddressForTransferEngine) {
                                 {{"local_hostname", input},
                                  {"metadata_server", "P2PHANDSHAKE"},
                                  {"protocol", "ascend"},
-                                 {"tiered_backend_config", kTieredConfigJson}})
+                                 {"tiered_backend_config", TIERED_CONFIG_JSON}})
                                 .value();
         EXPECT_EQ(config.local_hostname, input);
         int device = -1;
@@ -348,7 +349,7 @@ TEST(ClientConfigBuilderTest, P2PDictPreservesIpcSocketPath) {
     std::unordered_map<std::string, std::string> values = {
         {"local_hostname", "127.0.0.1:0"},
         {"metadata_server", "P2PHANDSHAKE"},
-        {"tiered_backend_config", kTieredConfigJson},
+        {"tiered_backend_config", TIERED_CONFIG_JSON},
     };
     EXPECT_TRUE(P2PClientConfigBuilder::build_p2p_real_client(values)
                     .value()
@@ -369,7 +370,7 @@ TEST(ClientConfigBuilderTest, BuildP2PClientConfigUsesRedisDiscoveryDefaults) {
         {"local_hostname", "127.0.0.1:12345"},
         {"metadata_server", "http://127.0.0.1:8080/metadata"},
         {"master_server_addr", "redis://127.0.0.1:6379"},
-        {"tiered_backend_config", kTieredConfigJson},
+        {"tiered_backend_config", TIERED_CONFIG_JSON},
     };
 
     auto config =
@@ -381,12 +382,13 @@ TEST(ClientConfigBuilderTest, BuildP2PClientConfigUsesRedisDiscoveryDefaults) {
 }
 
 TEST(ClientConfigBuilderTest, BuildP2PClientConfigKeyLeaseOverrides) {
-    auto config = P2PClientConfigBuilder::build_p2p_real_client(
-                      "127.0.0.1:12345", "http://127.0.0.1:8080/metadata",
-                      "tcp", std::nullopt, "127.0.0.1:50051", kTieredConfigJson,
-                      0, nullptr, "", 12345, 8, 512 * 1024 * 1024, 120000, "te",
-                      32, 9003, true, {}, 0, 2000, 0, 3333, 444)
-                      .value();
+    auto config =
+        P2PClientConfigBuilder::build_p2p_real_client(
+            "127.0.0.1:12345", "http://127.0.0.1:8080/metadata", "tcp",
+            std::nullopt, "127.0.0.1:50051", TIERED_CONFIG_JSON, 0, nullptr, "",
+            12345, 8, 512 * 1024 * 1024, 120000, "te", 32, 9003, true, {}, 0,
+            2000, 0, 3333, 444)
+            .value();
 
     EXPECT_EQ(config.rpc_thread_num, 8u);
     EXPECT_EQ(config.route_cache_max_memory_bytes, 512u * 1024 * 1024);
@@ -400,7 +402,7 @@ TEST(ClientConfigBuilderTest, BuildP2PClientConfigReadsRedisDiscoveryConfig) {
         {"local_hostname", "127.0.0.1:12345"},
         {"metadata_server", "http://127.0.0.1:8080/metadata"},
         {"master_server_addr", "redis://127.0.0.1:6379"},
-        {"tiered_backend_config", kTieredConfigJson},
+        {"tiered_backend_config", TIERED_CONFIG_JSON},
         {"redis_cluster_id", "test-cluster"},
         {"redis_password", "test-password"},
         {"redis_db_index", " +3 "},
@@ -423,7 +425,7 @@ TEST(ClientConfigBuilderTest,
     auto config =
         P2PClientConfigBuilder::build_p2p_real_client(
             "127.0.0.1:12345", "http://127.0.0.1:8080/metadata", "tcp",
-            std::nullopt, "127.0.0.1:50051", kTieredConfigJson, 0, nullptr, "",
+            std::nullopt, "127.0.0.1:50051", TIERED_CONFIG_JSON, 0, nullptr, "",
             12345, 8, 512 * 1024 * 1024, 120000, "memcpy", 3)
             .value();
 
@@ -445,7 +447,7 @@ TEST(ClientConfigBuilderTest, BuildP2PTransferModesPreserveWorkerArguments) {
         SCOPED_TRACE(test.name);
         auto config = P2PClientConfigBuilder::build_p2p_real_client(
             "127.0.0.1:12345", "http://127.0.0.1:8080/metadata", "tcp",
-            std::nullopt, "127.0.0.1:50051", kTieredConfigJson, 0, nullptr, "",
+            std::nullopt, "127.0.0.1:50051", TIERED_CONFIG_JSON, 0, nullptr, "",
             12345, 2, 100 * 1024 * 1024, 60 * 1000, test.name, 5, 9003, true,
             {}, 0, 2000, 0, 0, 0, "reverse", "", true, 60, DEFAULT_CLUSTER_ID,
             "", 0, 5, 2, "", 0, test.poll_workers, test.start_local_only);
@@ -462,7 +464,7 @@ TEST(ClientConfigBuilderTest, BuildP2PDictConfigPassesTeAsyncPollWorkerNum) {
         {"local_hostname", "127.0.0.1:12345"},
         {"metadata_server", "http://127.0.0.1:8080/metadata"},
         {"master_server_addr", "127.0.0.1:50051"},
-        {"tiered_backend_config", kTieredConfigJson},
+        {"tiered_backend_config", TIERED_CONFIG_JSON},
         {"local_transfer_mode", "te"},
         {"te_async_poll_worker_num", "7"},
         {"business_coro_worker_num", "3"},
@@ -486,7 +488,7 @@ TEST(ClientConfigBuilderTest, BuildP2PClientConfigParsesTransferDirectionMode) {
     auto forward =
         P2PClientConfigBuilder::build_p2p_real_client(
             "127.0.0.1:12345", "http://127.0.0.1:8080/metadata", "tcp",
-            std::nullopt, "127.0.0.1:50051", kTieredConfigJson, 0, nullptr, "",
+            std::nullopt, "127.0.0.1:50051", TIERED_CONFIG_JSON, 0, nullptr, "",
             12345, 2, 300 * 1024 * 1024, 5 * 60 * 1000, "te", 32, 9003, true,
             {}, 0, 2000, 0, 0, 0, "forward")
             .value();
@@ -497,7 +499,7 @@ TEST(ClientConfigBuilderTest,
      BuildP2PClientConfigRejectsInvalidTransferDirectionMode) {
     auto error_result = P2PClientConfigBuilder::build_p2p_real_client(
         "127.0.0.1:12345", "http://127.0.0.1:8080/metadata", "tcp",
-        std::nullopt, "127.0.0.1:50051", kTieredConfigJson, 0, nullptr, "",
+        std::nullopt, "127.0.0.1:50051", TIERED_CONFIG_JSON, 0, nullptr, "",
         12345, 2, 300 * 1024 * 1024, 5 * 60 * 1000, "te", 32, 9003, true, {}, 0,
         2000, 0, 0, 0, "invalid");
     ASSERT_FALSE(error_result);
@@ -507,7 +509,7 @@ TEST(ClientConfigBuilderTest,
 TEST(ClientConfigBuilderTest, BuildP2PClientConfigRejectsInvalidTransferMode) {
     auto error_result = P2PClientConfigBuilder::build_p2p_real_client(
         "127.0.0.1:12345", "http://127.0.0.1:8080/metadata", "tcp",
-        std::nullopt, "127.0.0.1:50051", kTieredConfigJson, 0, nullptr, "",
+        std::nullopt, "127.0.0.1:50051", TIERED_CONFIG_JSON, 0, nullptr, "",
         12345, 8, 512 * 1024 * 1024, 120000, "invalid_mode");
     ASSERT_FALSE(error_result);
     EXPECT_EQ(error_result.error(), ErrorCode::INVALID_PARAMS);
@@ -519,7 +521,7 @@ TEST(ClientConfigBuilderTest, LoadFromFilePath) {
     const std::string tmp_path = "/tmp/mc_test_tiered_cfg.json";
     {
         std::ofstream f(tmp_path);
-        f << kTieredConfigJson;
+        f << TIERED_CONFIG_JSON;
     }
 
     auto config = P2PClientConfigBuilder::build_p2p_real_client(

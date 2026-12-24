@@ -192,21 +192,21 @@ class HAStatusManager {
 
     HAStatusManager();
 
-    static int64_t NowMs();
-    HAStatusSnapshot BuildSnapshotLocked(int64_t now_ms) const;
-    void TouchLocked();
-    void ObserveLeaderLocked(const std::string& address, uint64_t epoch);
-    std::string ElectionUnstableMessageLocked() const;
-    std::string MasterViewMismatchMessageLocked() const;
-    std::string MasterViewLeaseExpiredMessageLocked() const;
-    std::string StandbySnapshotInsufficientMessageLocked() const;
-    std::string StandbyBehindTrimMessageLocked() const;
-    std::string OpLogTrimRiskMessageLocked() const;
-    std::string OpLogLatestStallMessageLocked() const;
-    std::string OpLogCatchUpStallMessageLocked() const;
-    std::string OpLogLagGrowingMessageLocked() const;
-    std::string OpLogQueuePressureMessageLocked() const;
-    std::string OpLogPollStaleMessageLocked() const;
+    static int64_t now_ms_();
+    HAStatusSnapshot build_snapshot_locked_(int64_t now_ms) const;
+    void touch_locked_();
+    void observe_leader_locked_(const std::string& address, uint64_t epoch);
+    std::string election_unstable_message_locked_() const;
+    std::string master_view_mismatch_message_locked_() const;
+    std::string master_view_lease_expired_message_locked_() const;
+    std::string standby_snapshot_insufficient_message_locked_() const;
+    std::string standby_behind_trim_message_locked_() const;
+    std::string op_log_trim_risk_message_locked_() const;
+    std::string op_log_latest_stall_message_locked_() const;
+    std::string op_log_catch_up_stall_message_locked_() const;
+    std::string op_log_lag_growing_message_locked_() const;
+    std::string op_log_queue_pressure_message_locked_() const;
+    std::string op_log_poll_stale_message_locked_() const;
 
     mutable std::mutex mutex_;
     HAStatusSnapshot status_;

@@ -65,20 +65,20 @@ class MasterProcessHandler {
     MasterProcessHandler& operator=(MasterProcessHandler&&) = delete;
 
     // Start the master process.
-    bool start();
+    bool Start();
 
     // Kill the master process.
-    bool kill();
+    bool Kill();
 
     // Send SIGTERM and require a normal exit within the timeout.
-    bool terminate(std::chrono::seconds timeout);
+    bool Terminate(std::chrono::seconds timeout);
 
     // Pause/resume the process without destroying its memory state.
-    bool suspend();
-    bool resume();
+    bool Suspend();
+    bool Resume();
 
     // Check if the process is started and is not killed yet.
-    bool is_running() const;
+    bool IsRunning() const;
 
    private:
     // The PID of the master process.

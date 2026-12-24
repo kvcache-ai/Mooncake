@@ -217,8 +217,8 @@ P2PMasterMetricManager::P2PMasterMetricManager()
       batch_get_write_route_failed_items_(
           "master_batch_get_write_route_failed_items_total",
           "Total number of failed items in BatchGetWriteRoute requests") {
-    update_metrics_for_zero_output();
-    update_arch_metrics_for_zero_output();
+    update_metrics_for_zero_output_();
+    update_arch_metrics_for_zero_output_();
 }
 
 void P2PMasterMetricManager::reset_all_metrics() {
@@ -226,7 +226,7 @@ void P2PMasterMetricManager::reset_all_metrics() {
     new (this) P2PMasterMetricManager();
 }
 
-void P2PMasterMetricManager::update_metrics_for_zero_output() {
+void P2PMasterMetricManager::update_metrics_for_zero_output_() {
     // Update Gauges (use update(0) to mark as changed)
     mem_allocated_size_.update(0);
     mem_total_capacity_.update(0);
@@ -951,7 +951,7 @@ std::string P2PMasterMetricManager::get_summary_string() {
     return summary;
 }
 
-void P2PMasterMetricManager::update_arch_metrics_for_zero_output() {
+void P2PMasterMetricManager::update_arch_metrics_for_zero_output_() {
     // inc(0) marks metrics changed so zeros serialize.
     get_write_route_requests_.inc(0);
     get_write_route_failures_.inc(0);

@@ -16,9 +16,9 @@ class OpLogSerializerTest : public ::testing::Test {
     }
     void TearDown() override { google::ShutdownGoogleLogging(); }
 
-    static OpLogEntry MakeEntry(uint64_t seq, OpType type,
-                                const std::string& key,
-                                const std::string& payload) {
+    static OpLogEntry make_entry_(uint64_t seq, OpType type,
+                                  const std::string& key,
+                                  const std::string& payload) {
         OpLogEntry e;
         e.sequence_id = seq;
         e.timestamp_ms = 1234567890;
@@ -36,7 +36,7 @@ class OpLogSerializerTest : public ::testing::Test {
 };
 
 TEST_F(OpLogSerializerTest, RoundTrip_PutEnd) {
-    OpLogEntry in = MakeEntry(1, OpType::PUT_END, "key1", "value1");
+    OpLogEntry in = make_entry_(1, OpType::PUT_END, "key1", "value1");
     std::string json = SerializeOpLogEntry(in);
     OpLogEntry out;
     ASSERT_TRUE(DeserializeOpLogEntry(json, out));
@@ -50,7 +50,7 @@ TEST_F(OpLogSerializerTest, RoundTrip_PutEnd) {
 }
 
 TEST_F(OpLogSerializerTest, RoundTrip_Remove) {
-    OpLogEntry in = MakeEntry(42, OpType::REMOVE, "obj/to/remove", "");
+    OpLogEntry in = make_entry_(42, OpType::REMOVE, "obj/to/remove", "");
     std::string json = SerializeOpLogEntry(in);
     OpLogEntry out;
     ASSERT_TRUE(DeserializeOpLogEntry(json, out));
@@ -61,7 +61,7 @@ TEST_F(OpLogSerializerTest, RoundTrip_Remove) {
 }
 
 TEST_F(OpLogSerializerTest, RoundTrip_PutRevoke) {
-    OpLogEntry in = MakeEntry(99, OpType::PUT_REVOKE, "revoked_key", "meta");
+    OpLogEntry in = make_entry_(99, OpType::PUT_REVOKE, "revoked_key", "meta");
     std::string json = SerializeOpLogEntry(in);
     OpLogEntry out;
     ASSERT_TRUE(DeserializeOpLogEntry(json, out));
@@ -75,7 +75,7 @@ TEST_F(OpLogSerializerTest, RoundTrip_BinaryPayload) {
     for (int i = 0; i < 256; ++i) {
         binary_payload.push_back(static_cast<char>(i));
     }
-    OpLogEntry in = MakeEntry(7, OpType::PUT_END, "bin_key", binary_payload);
+    OpLogEntry in = make_entry_(7, OpType::PUT_END, "bin_key", binary_payload);
     std::string json = SerializeOpLogEntry(in);
     OpLogEntry out;
     ASSERT_TRUE(DeserializeOpLogEntry(json, out));
@@ -83,7 +83,7 @@ TEST_F(OpLogSerializerTest, RoundTrip_BinaryPayload) {
 }
 
 TEST_F(OpLogSerializerTest, RoundTrip_EmptyPayload) {
-    OpLogEntry in = MakeEntry(10, OpType::REMOVE, "key", "");
+    OpLogEntry in = make_entry_(10, OpType::REMOVE, "key", "");
     std::string json = SerializeOpLogEntry(in);
     OpLogEntry out;
     ASSERT_TRUE(DeserializeOpLogEntry(json, out));
@@ -91,7 +91,7 @@ TEST_F(OpLogSerializerTest, RoundTrip_EmptyPayload) {
 }
 
 TEST_F(OpLogSerializerTest, RoundTrip_EmptyKey) {
-    OpLogEntry in = MakeEntry(11, OpType::PUT_END, "", "payload");
+    OpLogEntry in = make_entry_(11, OpType::PUT_END, "", "payload");
     std::string json = SerializeOpLogEntry(in);
     OpLogEntry out;
     ASSERT_TRUE(DeserializeOpLogEntry(json, out));
@@ -119,7 +119,7 @@ TEST_F(OpLogSerializerTest, Deserialize_MissingFields) {
 }
 
 TEST_F(OpLogSerializerTest, Deserialize_KeyTooLarge) {
-    OpLogEntry in = MakeEntry(1, OpType::PUT_END, "k", "v");
+    OpLogEntry in = make_entry_(1, OpType::PUT_END, "k", "v");
     in.object_key.assign(OpLogManager::kMaxObjectKeySize + 1, 'k');
     std::string json = SerializeOpLogEntry(in);
     OpLogEntry out;
@@ -127,7 +127,7 @@ TEST_F(OpLogSerializerTest, Deserialize_KeyTooLarge) {
 }
 
 TEST_F(OpLogSerializerTest, Deserialize_PayloadTooLarge) {
-    OpLogEntry in = MakeEntry(1, OpType::PUT_END, "k", "");
+    OpLogEntry in = make_entry_(1, OpType::PUT_END, "k", "");
     in.payload.assign(OpLogManager::kMaxPayloadSize + 1, 'p');
     std::string json = SerializeOpLogEntry(in);
     OpLogEntry out;

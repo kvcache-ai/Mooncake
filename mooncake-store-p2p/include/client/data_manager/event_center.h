@@ -44,14 +44,14 @@ namespace mooncake {
 /**
  * @enum EventType
  * @brief Facts. Access may be sampled or coalesced; lifecycle events
- *        (kCommit, kDelete) must not be silently lost.
+ *        (COMMIT, DELETE) must not be silently lost.
  */
 enum class EventType : uint8_t {
-    kAccess,
-    kCommit,
-    kDelete,
-    kAllocationFailure,
-    kWatermark,
+    ACCESS,
+    COMMIT,
+    DELETE,
+    ALLOCATION_FAILURE,
+    WATERMARK,
 };
 
 const char* ToString(EventType type);
@@ -60,14 +60,14 @@ const char* ToString(EventType type);
  * @struct BlockEvent
  */
 struct BlockEvent {
-    EventType type = EventType::kAccess;
+    EventType type = EventType::ACCESS;
     std::string key;
     UUID tiler_id{0, 0};
     // Absent for an allocation failure: there is no block yet.
     std::optional<BlockId> block_id;
     std::optional<WeakBlockRegistrationHandle> registration;
     size_t size_bytes = 0;
-    // Set for kAllocationFailure: the original allocator error.
+    // Set for ALLOCATION_FAILURE: the original allocator error.
     std::optional<ErrorCode> error;
 };
 
@@ -75,19 +75,19 @@ struct BlockEvent {
  * @enum QueuePushMode
  */
 enum class QueuePushMode : uint8_t {
-    kBestEffort,  // Access: may be dropped or coalesced
-    kReliable,    // lifecycle: must take effect, one way or another
+    BEST_EFFORT,  // Access: may be dropped or coalesced
+    RELIABLE,     // lifecycle: must take effect, one way or another
 };
 
 /**
  * @enum QueuePushResult
  */
 enum class QueuePushResult : uint8_t {
-    kEnqueued,
-    kCoalesced,
-    kDropped,
-    kClosed,
-    kCancelled,
+    ENQUEUED,
+    COALESCED,
+    DROPPED,
+    CLOSED,
+    CANCELLED,
 };
 
 const char* ToString(QueuePushResult result);
@@ -99,13 +99,13 @@ const char* ToString(QueuePushResult result);
  */
 enum class ConsumeResult : uint8_t {
     /** State was updated; nothing further follows. */
-    kApplied,
+    APPLIED,
     /** A command was reliably handed to its queue. */
-    kCommandEnqueued,
+    COMMAND_ENQUEUED,
     /** Checked and deliberately no-op -- not an error and not a drop. */
-    kIgnored,
+    IGNORED,
     /** Consumption failed. Counted and alarmed on, never silently swallowed. */
-    kFailed,
+    FAILED,
 };
 
 const char* ToString(ConsumeResult result);
@@ -114,7 +114,7 @@ const char* ToString(ConsumeResult result);
  * @enum DeliveryMode
  * @brief How an event reached the consumer.
  *
- * kInline means the shard queue was full and the producer is applying the
+ * INLINE means the shard queue was full and the producer is applying the
  * event on its own thread -- a writer's thread. A consumer must then update
  * its state and return, and must not produce commands: doing so would push
  * queueing, and on a full command queue a whole scheduling decision, into the
@@ -122,8 +122,8 @@ const char* ToString(ConsumeResult result);
  * change is not.
  */
 enum class DeliveryMode : uint8_t {
-    kQueued,
-    kInline,
+    QUEUED,
+    INLINE,
 };
 
 /**
@@ -213,7 +213,7 @@ class EventPublisher {
     explicit EventPublisher(std::weak_ptr<EventSink> sink)
         : sink_(std::move(sink)) {}
 
-    /** kClosed when no sink is attached or it has already been destroyed. */
+    /** CLOSED when no sink is attached or it has already been destroyed. */
     QueuePushResult Publish(BlockEvent event) const;
 
     bool IsAttached() const { return !sink_.expired(); }
@@ -229,7 +229,7 @@ class EventPublisher {
  * Distinct from the existing bounded_dedup_queue: that one is try-push only,
  * dedupes by key and drops when full. What the event pipeline needs is a
  * configurable coalescer plus a *deterministic* answer when a reliable push
- * finds the queue full -- kDropped, so the producer can apply the event inline
+ * finds the queue full -- DROPPED, so the producer can apply the event inline
  * instead of blocking. Blocking would push a stalled policy worker straight
  * into every write path.
  */
@@ -240,7 +240,7 @@ class BoundedQueue {
     using Coalescer = std::function<bool(T& existing, const T& incoming)>;
 
     /**
-     * @param reserved Slots only a kReliable push may use.
+     * @param reserved Slots only a RELIABLE push may use.
      *
      * Without it, a read burst fills the queue with best-effort events and the
      * next lifecycle event is pushed onto the inline path -- where it is
@@ -261,28 +261,27 @@ class BoundedQueue {
 
     QueuePushResult Push(T value, QueuePushMode mode) {
         std::lock_guard<std::mutex> lock(mu_);
-        if (closed_) return QueuePushResult::kClosed;
+        if (closed_) return QueuePushResult::CLOSED;
 
-        const size_t limit = mode == QueuePushMode::kReliable
-                                 ? capacity_
-                                 : capacity_ - reserved_;
+        const size_t limit =
+            mode == QueuePushMode::RELIABLE ? capacity_ : capacity_ - reserved_;
         if (queue_.size() >= limit) {
             if (coalescer_) {
                 for (auto& queued : queue_) {
                     if (coalescer_(queued, value)) {
                         ++coalesced_;
-                        return QueuePushResult::kCoalesced;
+                        return QueuePushResult::COALESCED;
                     }
                 }
             }
             // Full. Best-effort events are simply lost; reliable ones are
             // handed back to the producer to apply inline. Neither blocks.
             ++dropped_;
-            return QueuePushResult::kDropped;
+            return QueuePushResult::DROPPED;
         }
         queue_.push_back(std::move(value));
         not_empty_.notify_one();
-        return QueuePushResult::kEnqueued;
+        return QueuePushResult::ENQUEUED;
     }
 
     /** Blocks until an item is available or the queue closes. */
@@ -389,8 +388,8 @@ struct EventCenterMetrics {
 };
 
 enum class EventCenterStopMode : uint8_t {
-    kDrain,
-    kCancel,
+    DRAIN,
+    CANCEL,
 };
 
 /**
@@ -425,7 +424,7 @@ class EventCenter final : public EventSink,
     /**
      * @brief Enqueue a fact.
      *
-     * A full queue returns kDropped for a lifecycle event, and the caller must
+     * A full queue returns DROPPED for a lifecycle event, and the caller must
      * then apply it inline -- which Publish does for its own callers via
      * ApplyInlineIfDropped, so producers never have to remember.
      */
@@ -442,13 +441,13 @@ class EventCenter final : public EventSink,
     void DrainForTest();
 
    private:
-    void WorkerMain();
+    void worker_main_();
     /** Fan the event out to every consumer subscribed to its type. */
-    void ProcessEvent(const BlockEvent& event, DeliveryMode mode);
-    void CountResult(size_t consumer_index, ConsumeResult result);
+    void process_event_(const BlockEvent& event, DeliveryMode mode);
+    void count_result_(size_t consumer_index, ConsumeResult result);
     /** Apply the backlog on the calling thread. Only safe with no workers. */
-    void PumpQueuedEvents();
-    size_t ShardFor(std::string_view key) const;
+    void pump_queued_events_();
+    size_t shard_for_(std::string_view key) const;
 
     struct ConsumerSlot {
         EventConsumer* consumer = nullptr;
@@ -468,7 +467,7 @@ class EventCenter final : public EventSink,
     std::vector<std::unique_ptr<ConsumerSlot>> consumers_;
     /** Per event type, the indices into consumers_ that want it. */
     std::array<std::vector<size_t>,
-               static_cast<size_t>(EventType::kWatermark) + 1>
+               static_cast<size_t>(EventType::WATERMARK) + 1>
         subscribers_;
     std::atomic<bool> started_{false};
 
@@ -479,7 +478,7 @@ class EventCenter final : public EventSink,
     std::atomic<uint64_t> events_broadcast_{0};
     std::atomic<uint64_t> consumer_deliveries_{0};
     std::atomic<uint64_t> inline_applied_{0};
-    /** Events currently inside ProcessEvent; lets DrainForTest wait them out.
+    /** Events currently inside process_event_; lets DrainForTest wait them out.
      */
     std::atomic<uint64_t> processing_{0};
     std::vector<std::thread> workers_;

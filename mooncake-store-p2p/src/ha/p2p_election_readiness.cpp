@@ -9,7 +9,7 @@
 namespace mooncake {
 namespace {
 
-constexpr auto kP2PElectionReadinessCheckInterval =
+constexpr auto P2P_ELECTION_READINESS_CHECK_INTERVAL =
     std::chrono::milliseconds(200);
 
 }  // namespace
@@ -84,7 +84,7 @@ bool WaitForP2PElectionReadiness(const P2PMasterConfig& config,
                 << ", self_endpoint=" << config.rpc.address
                 << ", standby_state="
                 << StandbyStateToString(self_status.state);
-            std::this_thread::sleep_for(kP2PElectionReadinessCheckInterval);
+            std::this_thread::sleep_for(P2P_ELECTION_READINESS_CHECK_INTERVAL);
             continue;
         }
 
@@ -104,7 +104,7 @@ bool WaitForP2PElectionReadiness(const P2PMasterConfig& config,
             << ", lag_entries=" << readiness_decision.lag_entries
             << ", max_lag_entries="
             << config.oplog.election_max_standby_lag_entries;
-        std::this_thread::sleep_for(kP2PElectionReadinessCheckInterval);
+        std::this_thread::sleep_for(P2P_ELECTION_READINESS_CHECK_INTERVAL);
     }
     HAStatusManager::instance().SetElectionReadinessBlocked(false);
     return false;

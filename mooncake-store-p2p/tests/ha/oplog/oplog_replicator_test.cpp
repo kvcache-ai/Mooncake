@@ -171,7 +171,7 @@ class OpLogReplicatorTest : public ::testing::Test {
         google::ShutdownGoogleLogging();
     }
 
-    MockOpLogChangeNotifier& Notifier() { return *notifier_; }
+    MockOpLogChangeNotifier& get_notifier_() { return *notifier_; }
 
     std::unique_ptr<P2PStandbyMetadataStore> metadata_store_;
     std::unique_ptr<P2POpLogApplier> applier_;
@@ -200,7 +200,7 @@ TEST_F(OpLogReplicatorTest, InjectEntry_Applied) {
 
     OpLogEntry entry =
         MakeEntry(1, OpType_PUBLISH_ROUTE, "key1", MakePublishPayload("key1"));
-    Notifier().InjectEntry(entry);
+    get_notifier_().InjectEntry(entry);
 
     EXPECT_EQ(1u, replicator_->GetLastProcessedSequenceId());
     EXPECT_EQ(2u, applier_->GetExpectedSequenceId());
@@ -210,11 +210,11 @@ TEST_F(OpLogReplicatorTest, InjectEntry_Applied) {
 TEST_F(OpLogReplicatorTest, InjectMultipleEntries_SequenceTracking) {
     replicator_->StartFromSequenceId(0);
 
-    Notifier().InjectEntry(
+    get_notifier_().InjectEntry(
         MakeEntry(1, OpType_PUBLISH_ROUTE, "k1", MakePublishPayload("k1")));
-    Notifier().InjectEntry(
+    get_notifier_().InjectEntry(
         MakeEntry(2, OpType_PUBLISH_ROUTE, "k2", MakePublishPayload("k2")));
-    Notifier().InjectEntry(
+    get_notifier_().InjectEntry(
         MakeEntry(3, OpType_WITHDRAW_ROUTE, "k3", MakeWithdrawPayload("k3")));
 
     EXPECT_EQ(3u, replicator_->GetLastProcessedSequenceId());
@@ -232,7 +232,7 @@ TEST_F(OpLogReplicatorTest, InjectError_NotifiesCallback) {
     });
 
     replicator_->StartFromSequenceId(0);
-    Notifier().InjectError(ErrorCode::ETCD_OPERATION_ERROR);
+    get_notifier_().InjectError(ErrorCode::ETCD_OPERATION_ERROR);
 
     EXPECT_TRUE(error_received);
 }
@@ -246,7 +246,7 @@ TEST_F(OpLogReplicatorTest, FatalApplyFailureMarksReplicatorUnhealthy) {
     });
 
     replicator_->StartFromSequenceId(0);
-    Notifier().InjectEntry(
+    get_notifier_().InjectEntry(
         MakeEntry(1, static_cast<OpType>(99), "key1", "payload"));
 
     EXPECT_TRUE(fatal_error_received);
@@ -258,14 +258,14 @@ TEST_F(OpLogReplicatorTest, FatalApplyFailureMarksReplicatorUnhealthy) {
 TEST_F(OpLogReplicatorTest, MaintenanceProcessesFinalGap) {
     replicator_->StartFromSequenceId(0);
 
-    Notifier().InjectEntry(MakeEntry(2, OpType_WITHDRAW_ROUTE, "key2",
-                                     MakeWithdrawPayload("key2")));
+    get_notifier_().InjectEntry(MakeEntry(2, OpType_WITHDRAW_ROUTE, "key2",
+                                          MakeWithdrawPayload("key2")));
     EXPECT_EQ(0u, replicator_->GetLastProcessedSequenceId());
     EXPECT_EQ(1u, applier_->GetExpectedSequenceId());
 
-    Notifier().RunMaintenance();
+    get_notifier_().RunMaintenance();
     std::this_thread::sleep_for(std::chrono::milliseconds(3100));
-    Notifier().RunMaintenance();
+    get_notifier_().RunMaintenance();
 
     EXPECT_EQ(2u, replicator_->GetLastProcessedSequenceId());
     EXPECT_EQ(3u, applier_->GetExpectedSequenceId());
@@ -274,9 +274,9 @@ TEST_F(OpLogReplicatorTest, MaintenanceProcessesFinalGap) {
 TEST_F(OpLogReplicatorTest, ConfirmedGapIsProcessedImmediately) {
     replicator_->StartFromSequenceId(0);
 
-    Notifier().InjectEntry(MakeEntry(2, OpType_WITHDRAW_ROUTE, "key2",
-                                     MakeWithdrawPayload("key2")));
-    Notifier().RunMaintenance({1});
+    get_notifier_().InjectEntry(MakeEntry(2, OpType_WITHDRAW_ROUTE, "key2",
+                                          MakeWithdrawPayload("key2")));
+    get_notifier_().RunMaintenance({1});
 
     EXPECT_EQ(2u, replicator_->GetLastProcessedSequenceId());
     EXPECT_EQ(3u, applier_->GetExpectedSequenceId());

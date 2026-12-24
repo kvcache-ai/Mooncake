@@ -29,15 +29,15 @@ namespace mooncake {
  * @enum AllocationSource
  * @brief Why a block is being allocated. It selects the candidate tiler set:
  *        every request-path source is restricted to TE-addressable tilers;
- *        kMigration is the only source allowed to target a slow tier.
+ *        MIGRATION is the only source allowed to target a slow tier.
  */
 enum class AllocationSource : uint8_t {
-    kPut,
-    kPreWrite,
-    kWriteRemoteData,
-    kMigration,
-    kOnboard,
-    kCount,
+    PUT,
+    PRE_WRITE,
+    WRITE_REMOTE_DATA,
+    MIGRATION,
+    ONBOARD,
+    COUNT,
 };
 
 const char* ToString(AllocationSource source);
@@ -94,14 +94,13 @@ class AllocationFailureMetrics {
                                    AllocationSource source);
 
    private:
-    std::unordered_map<
-        UUID,
-        std::array<AllocationFailureCounters,
-                   static_cast<size_t>(AllocationSource::kCount)>,
-        boost::hash<UUID>>
+    std::unordered_map<UUID,
+                       std::array<AllocationFailureCounters,
+                                  static_cast<size_t>(AllocationSource::COUNT)>,
+                       boost::hash<UUID>>
         counters_;
     std::array<AllocationFailureCounters,
-               static_cast<size_t>(AllocationSource::kCount)>
+               static_cast<size_t>(AllocationSource::COUNT)>
         unknown_;
     std::atomic<bool> warned_unknown_{false};
 };
@@ -129,10 +128,10 @@ class SteadyClock final : public Clock {
  * @brief Running -> Stopping -> Stopped -> Destroyed. Monotonic.
  */
 enum class LifecycleState : uint8_t {
-    kRunning,
-    kStopping,
-    kStopped,
-    kDestroyed,
+    RUNNING,
+    STOPPING,
+    STOPPED,
+    DESTROYED,
 };
 
 const char* ToString(LifecycleState state);
@@ -204,9 +203,9 @@ class LifecycleGate : public std::enable_shared_from_this<LifecycleGate> {
 
    private:
     friend class Guard;
-    void Release();
+    void release_();
 
-    std::atomic<LifecycleState> state_{LifecycleState::kRunning};
+    std::atomic<LifecycleState> state_{LifecycleState::RUNNING};
     std::atomic<bool> cancelled_{false};
     std::atomic<uint64_t> inflight_{0};
     mutable std::mutex wait_mu_;

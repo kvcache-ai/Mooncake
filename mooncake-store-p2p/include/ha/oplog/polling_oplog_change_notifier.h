@@ -24,7 +24,7 @@ class PollingOpLogChangeNotifier : public OpLogChangeNotifier {
     bool IsHealthy() const override;
 
    private:
-    void PollLoop();
+    void poll_loop_();
 
     OpLogStore* store_;  // Not owned
     int poll_interval_ms_;

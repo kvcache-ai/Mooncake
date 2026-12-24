@@ -58,11 +58,11 @@ class P2PRouteTable final {
     size_t Clear();
 
    private:
-    static size_t CountOwnerClients(const P2PRouteEntry& entry);
-    void RemoveReverseIndex(std::string_view key,
-                            const P2PRouteLocation& location);
-    void RemoveAllReverseIndexes(std::string_view key,
-                                 const P2PRouteEntry& entry);
+    static size_t count_owner_clients_(const P2PRouteEntry& entry);
+    void remove_reverse_index_(std::string_view key,
+                               const P2PRouteLocation& location);
+    void remove_all_reverse_indexes_(std::string_view key,
+                                     const P2PRouteEntry& entry);
 
     RouteMap routes_;
     std::unordered_map<P2PRouteLocation, std::unordered_set<std::string_view>,

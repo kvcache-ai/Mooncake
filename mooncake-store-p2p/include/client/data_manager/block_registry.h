@@ -273,7 +273,7 @@ class BlockRegistry {
     explicit operator bool() const { return state_ != nullptr; }
 
    private:
-    size_t ShardFor(std::string_view key) const;
+    size_t shard_for_(std::string_view key) const;
 
     std::shared_ptr<RegistryState> state_;
 };

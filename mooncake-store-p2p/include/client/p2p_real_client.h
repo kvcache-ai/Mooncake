@@ -47,13 +47,13 @@ class ResourceTracker {
     ResourceTracker& operator=(const ResourceTracker&) = delete;
 
     // Cleanup all registered resources
-    void cleanupAllResources();
+    void cleanup_all_resources_();
 
     // Signal handler function
-    static void signalHandler(int signal);
+    static void signal_handler_(int signal);
 
     // Exit handler function
-    static void exitHandler();
+    static void exit_handler_();
 
     Mutex mutex_;
     std::vector<std::weak_ptr<PyClient>> instances_ GUARDED_BY(mutex_);
@@ -62,7 +62,7 @@ class ResourceTracker {
     std::atomic<bool> cleaned_{false};
 
     // Dedicated signal handling thread
-    void startSignalThread();
+    void start_signal_thread_();
     std::once_flag signal_once_{};
     std::jthread signal_thread_{};  // joins on destruction
 };
@@ -410,12 +410,12 @@ class RealClient : public PyClient {
                                                    bool is_local_buffer,
                                                    const UUID& client_id);
 
-    static tl::expected<std::vector<void*>, ErrorCode> translate_dummy_buffers(
+    static tl::expected<std::vector<void*>, ErrorCode> translate_dummy_buffers_(
         const std::vector<MappedShm>& mappings,
         const std::vector<uint64_t>& addresses,
         const std::vector<size_t>& sizes, const UUID& client_id);
 
-    tl::expected<void, ErrorCode> initAll_internal(
+    tl::expected<void, ErrorCode> init_all_internal_(
         const std::string& protocol, const std::string& device_name,
         size_t mount_segment_size = 1024 * 1024 * 16);
 
@@ -476,8 +476,8 @@ class RealClient : public PyClient {
         std::shared_ptr<ClientBufferAllocator> client_buffer_allocator =
             nullptr);
 
-    tl::expected<void, ErrorCode> Destroy();
-    tl::expected<void, ErrorCode> DestroyLocked(
+    tl::expected<void, ErrorCode> destroy_();
+    tl::expected<void, ErrorCode> destroy_locked_(
         std::shared_ptr<ClientServiceImpl> service = nullptr);
 
     std::shared_ptr<BufferHandle> get_buffer_internal(
@@ -490,35 +490,35 @@ class RealClient : public PyClient {
         const std::vector<std::string>& keys,
         const std::optional<ReadConfig>& config = std::nullopt);
 
-    std::shared_ptr<ShmContext> find_shm_context(const UUID& client_id);
+    std::shared_ptr<ShmContext> find_shm_context_(const UUID& client_id);
 
     tl::expected<void, ErrorCode> cleanup_shm(const UUID& client_id,
                                               std::optional<uint64_t> base);
-    ErrorCode release_shm_context(ClientServiceImpl& service,
-                                  ShmContext& context,
-                                  std::optional<uint64_t> base);
-    ErrorCode release_shms(ClientServiceImpl& service,
-                           std::list<MappedShm>& mappings);
-    ErrorCode retry_quarantined_shms(ClientServiceImpl& service);
+    ErrorCode release_shm_context_(ClientServiceImpl& service,
+                                   ShmContext& context,
+                                   std::optional<uint64_t> base);
+    ErrorCode release_shms_(ClientServiceImpl& service,
+                            std::list<MappedShm>& mappings);
+    ErrorCode retry_quarantined_shms_(ClientServiceImpl& service);
 
-    void dummy_client_monitor_func();
-    ErrorCode start_dummy_client_monitor();
-    ErrorCode stop_dummy_client_monitor();
+    void dummy_client_monitor_func_();
+    ErrorCode start_dummy_client_monitor_();
+    ErrorCode stop_dummy_client_monitor_();
 
-    ErrorCode start_ipc_server();
-    ErrorCode stop_ipc_server();
+    ErrorCode start_ipc_server_();
+    ErrorCode stop_ipc_server_();
 
-    ErrorCode start_dummy_rpc_server(size_t thread_count, uint16_t port,
-                                     uint16_t heartbeat_port);
+    ErrorCode start_dummy_rpc_server_(size_t thread_count, uint16_t port,
+                                      uint16_t heartbeat_port);
 
     // Keep the service alive for the call. Service methods own admission.
-    tl::expected<std::shared_ptr<ClientServiceImpl>, ErrorCode> GetService()
+    tl::expected<std::shared_ptr<ClientServiceImpl>, ErrorCode> get_service_()
         const;
 
     static tl::expected<std::shared_ptr<ClientServiceImpl>, ErrorCode>
-    CreateService(const ClientConfig& config);
+    create_service_(const ClientConfig& config);
 
-    void register_dummy_rpc_handlers();
+    void register_dummy_rpc_handlers_();
 
    private:
     std::string protocol_;
@@ -537,12 +537,12 @@ class RealClient : public PyClient {
     // Dummy Client manage related members
     std::thread dummy_client_monitor_thread_;
     std::atomic<bool> dummy_client_monitor_running_{false};
-    static constexpr uint64_t kDummyClientMonitorSleepMs =
+    static constexpr uint64_t DUMMY_CLIENT_MONITOR_SLEEP_MS =
         1000;  // 1000 ms sleep between client monitor checks
-    static constexpr size_t kDummyClientPingQueueSize =
+    static constexpr size_t DUMMY_CLIENT_PING_QUEUE_SIZE =
         128 * 1024;  // Size of the client ping queue
     boost::lockfree::queue<PodUUID> dummy_client_ping_queue_{
-        kDummyClientPingQueueSize};
+        DUMMY_CLIENT_PING_QUEUE_SIZE};
     const int64_t dummy_client_live_ttl_sec_ =
         DEFAULT_DUMMY_CLIENT_LIVE_TTL_SEC;
 

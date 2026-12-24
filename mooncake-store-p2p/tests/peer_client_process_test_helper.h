@@ -24,7 +24,7 @@
 
 namespace mooncake::testing {
 
-inline constexpr char kPeerRpcServerChildMode[] =
+inline constexpr char PEER_RPC_SERVER_CHILD_MODE[] =
     "--mooncake-child-mode=rpc-server";
 
 class PeerClientTestControlRpcService {
@@ -177,7 +177,7 @@ class PeerClientRpcServerStack {
         return true;
     }
 
-    uint16_t port() const { return server_->port(); }
+    uint16_t Port() const { return server_->port(); }
 
     std::optional<UUID> GetFirstTierId() const {
         if (!data_manager_) {
@@ -222,7 +222,7 @@ inline int RunPeerRpcServerTestChild() {
         LOG(ERROR) << "Peer RPC server has no configured tier";
         return 1;
     }
-    return SignalReadyAndWaitForParent({.port = stack.port(),
+    return SignalReadyAndWaitForParent({.port = stack.Port(),
                                         .tier_id_first = tier_id->first,
                                         .tier_id_second = tier_id->second})
                ? 0
@@ -232,11 +232,11 @@ inline int RunPeerRpcServerTestChild() {
 class ScopedPeerClientRpcServerProcess {
    public:
     bool Start() {
-        const auto ready = process_.Start(kPeerRpcServerChildMode);
+        const auto ready = process_.Start(PEER_RPC_SERVER_CHILD_MODE);
         if (!ready) return false;
         port_ = static_cast<uint16_t>(ready->port);
         tier_id_ = {ready->tier_id_first, ready->tier_id_second};
-        auto connect_result = control_client_.Connect(endpoint());
+        auto connect_result = control_client_.Connect(Endpoint());
         if (!connect_result) {
             LOG(ERROR) << "Could not initialize peer RPC test control client: "
                        << connect_result.error();
@@ -251,7 +251,7 @@ class ScopedPeerClientRpcServerProcess {
         return process_.Stop();
     }
 
-    UUID tier_id() const { return tier_id_; }
+    UUID TierId() const { return tier_id_; }
 
     async_simple::coro::Lazy<tl::expected<void, ErrorCode>> PutKey(
         const std::string& key, const std::string& data) {
@@ -263,7 +263,7 @@ class ScopedPeerClientRpcServerProcess {
         co_return co_await control_client_.DeleteKey(key);
     }
 
-    std::string endpoint() const {
+    std::string Endpoint() const {
         return "127.0.0.1:" + std::to_string(port_);
     }
 

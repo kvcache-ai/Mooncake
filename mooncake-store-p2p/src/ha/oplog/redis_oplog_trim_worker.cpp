@@ -19,8 +19,8 @@
 namespace mooncake {
 namespace {
 
-constexpr int kConnectTimeoutMs = 5000;
-constexpr int kCommandTimeoutMs = 3000;
+constexpr int CONNECT_TIMEOUT_MS = 5000;
+constexpr int COMMAND_TIMEOUT_MS = 3000;
 
 bool ParseUint64(const std::string& value, uint64_t& result) {
     try {
@@ -43,7 +43,7 @@ std::unique_ptr<redisContext, decltype(&redisFree)> CreateRedisConnection(
     return {
         RedisUtil::CreateConnection(
             config.redis_endpoint, config.redis_username, config.redis_password,
-            config.redis_db_index, kConnectTimeoutMs, kCommandTimeoutMs),
+            config.redis_db_index, CONNECT_TIMEOUT_MS, COMMAND_TIMEOUT_MS),
         &redisFree};
 }
 
@@ -101,7 +101,7 @@ RedisOpLogTrimWorker::RedisOpLogTrimWorker(RedisOpLogTrimWorkerConfig config)
 
 RedisOpLogTrimWorker::~RedisOpLogTrimWorker() { Stop(); }
 
-ErrorCode RedisOpLogTrimWorker::ValidateConfig() const {
+ErrorCode RedisOpLogTrimWorker::validate_config_() const {
     std::string cluster_id = config_.cluster_id;
     if (!NormalizeAndValidateClusterId(cluster_id)) {
         return ErrorCode::INVALID_PARAMS;
@@ -116,7 +116,7 @@ ErrorCode RedisOpLogTrimWorker::ValidateConfig() const {
 }
 
 ErrorCode RedisOpLogTrimWorker::Start() {
-    auto err = ValidateConfig();
+    auto err = validate_config_();
     if (err != ErrorCode::OK) {
         LOG(ERROR) << "RedisOpLogTrimWorker: invalid configuration"
                    << ", cluster_id=" << config_.cluster_id
@@ -130,7 +130,7 @@ ErrorCode RedisOpLogTrimWorker::Start() {
     }
     stopping_ = false;
     running_.store(true);
-    thread_ = std::thread(&RedisOpLogTrimWorker::Run, this);
+    thread_ = std::thread(&RedisOpLogTrimWorker::run_, this);
     LOG(INFO) << "RedisOpLogTrimWorker started"
               << ", cluster_id=" << config_.cluster_id
               << ", retention_entries=" << config_.retention_entries
@@ -155,13 +155,12 @@ void RedisOpLogTrimWorker::Stop() {
               << ", cluster_id=" << config_.cluster_id;
 }
 
-std::string RedisOpLogTrimWorker::KeyPrefix() const {
+std::string RedisOpLogTrimWorker::key_prefix_() const {
     return "mooncake:" + config_.cluster_id + ":oplog";
 }
 
-ErrorCode RedisOpLogTrimWorker::ReadSequenceKey(redisContext* ctx,
-                                                const std::string& key,
-                                                uint64_t& sequence_id) const {
+ErrorCode RedisOpLogTrimWorker::read_sequence_key_(
+    redisContext* ctx, const std::string& key, uint64_t& sequence_id) const {
     RedisReplyPtr reply(
         (redisReply*)redisCommand(ctx, "GET %b", key.data(), key.size()));
     if (!reply || reply->type == REDIS_REPLY_ERROR) {
@@ -183,12 +182,12 @@ ErrorCode RedisOpLogTrimWorker::ReadSequenceKey(redisContext* ctx,
     return ErrorCode::OK;
 }
 
-ErrorCode RedisOpLogTrimWorker::AdvanceTrimmed(redisContext* ctx,
-                                               uint64_t target,
-                                               uint64_t& sequence_id) const {
-    const std::string trimmed_key = KeyPrefix() + ":trimmed";
+ErrorCode RedisOpLogTrimWorker::advance_trimmed_(redisContext* ctx,
+                                                 uint64_t target,
+                                                 uint64_t& sequence_id) const {
+    const std::string trimmed_key = key_prefix_() + ":trimmed";
     const std::string target_seq = SequenceMember(target);
-    static constexpr const char* kAdvanceTrimmedScript =
+    static constexpr const char* ADVANCE_TRIMMED_SCRIPT =
         "local current = redis.call('GET', KEYS[1]); "
         "if not current then current = '00000000000000000000'; end; "
         "if string.len(current) < 20 then "
@@ -199,7 +198,7 @@ ErrorCode RedisOpLogTrimWorker::AdvanceTrimmed(redisContext* ctx,
         "return current";
 
     RedisReplyPtr reply((redisReply*)redisCommand(
-        ctx, "EVAL %s 1 %b %b", kAdvanceTrimmedScript, trimmed_key.data(),
+        ctx, "EVAL %s 1 %b %b", ADVANCE_TRIMMED_SCRIPT, trimmed_key.data(),
         trimmed_key.size(), target_seq.data(), target_seq.size()));
     if (!reply || reply->type == REDIS_REPLY_ERROR) {
         LOG(ERROR) << "RedisOpLogTrimWorker: advance trimmed EVAL failed"
@@ -216,16 +215,16 @@ ErrorCode RedisOpLogTrimWorker::AdvanceTrimmed(redisContext* ctx,
     return ErrorCode::OK;
 }
 
-ErrorCode RedisOpLogTrimWorker::CollectGarbage(redisContext* ctx,
-                                               uint64_t latest,
-                                               uint64_t trimmed,
-                                               uint64_t& deleted_to) const {
+ErrorCode RedisOpLogTrimWorker::collect_garbage_(redisContext* ctx,
+                                                 uint64_t latest,
+                                                 uint64_t trimmed,
+                                                 uint64_t& deleted_to) const {
     deleted_to = 0;
-    const std::string key_prefix = KeyPrefix();
+    const std::string key_prefix = key_prefix_();
     const std::string gc_cursor_key = key_prefix + ":gc_cursor";
 
     uint64_t gc_cursor = 0;
-    auto err = ReadSequenceKey(ctx, gc_cursor_key, gc_cursor);
+    auto err = read_sequence_key_(ctx, gc_cursor_key, gc_cursor);
     if (err != ErrorCode::OK) {
         LOG(ERROR) << "RedisOpLogTrimWorker: failed to read gc cursor"
                    << ", cluster_id=" << config_.cluster_id
@@ -323,7 +322,7 @@ ErrorCode RedisOpLogTrimWorker::CollectGarbage(redisContext* ctx,
     return ErrorCode::OK;
 }
 
-ErrorCode RedisOpLogTrimWorker::TrimOnce() {
+ErrorCode RedisOpLogTrimWorker::trim_once_() {
     HAStatusManager::instance().SetStandbySnapshotAvailability(0, 0);
 
     auto ctx = CreateRedisConnection(config_);
@@ -331,17 +330,17 @@ ErrorCode RedisOpLogTrimWorker::TrimOnce() {
         return ErrorCode::INTERNAL_ERROR;
     }
 
-    const std::string key_prefix = KeyPrefix();
+    const std::string key_prefix = key_prefix_();
     uint64_t latest_sequence_id = 0;
-    auto err =
-        ReadSequenceKey(ctx.get(), key_prefix + ":latest", latest_sequence_id);
+    auto err = read_sequence_key_(ctx.get(), key_prefix + ":latest",
+                                  latest_sequence_id);
     if (err != ErrorCode::OK) {
         return err;
     }
 
     uint64_t trimmed_sequence_id = 0;
-    err = ReadSequenceKey(ctx.get(), key_prefix + ":trimmed",
-                          trimmed_sequence_id);
+    err = read_sequence_key_(ctx.get(), key_prefix + ":trimmed",
+                             trimmed_sequence_id);
     if (err != ErrorCode::OK) {
         return err;
     }
@@ -376,7 +375,7 @@ ErrorCode RedisOpLogTrimWorker::TrimOnce() {
             config_.min_snapshot_ready_standby_count, entries,
             config_.self_instance_id);
         if (trim_target > trimmed_sequence_id) {
-            err = AdvanceTrimmed(ctx.get(), trim_target, logical_trimmed);
+            err = advance_trimmed_(ctx.get(), trim_target, logical_trimmed);
             if (err != ErrorCode::OK) {
                 return err;
             }
@@ -395,8 +394,8 @@ ErrorCode RedisOpLogTrimWorker::TrimOnce() {
     }
 
     uint64_t deleted_to = 0;
-    err = CollectGarbage(ctx.get(), latest_sequence_id, logical_trimmed,
-                         deleted_to);
+    err = collect_garbage_(ctx.get(), latest_sequence_id, logical_trimmed,
+                           deleted_to);
     if (err != ErrorCode::OK) {
         return err;
     }
@@ -409,9 +408,9 @@ ErrorCode RedisOpLogTrimWorker::TrimOnce() {
     return ErrorCode::OK;
 }
 
-void RedisOpLogTrimWorker::Run() {
+void RedisOpLogTrimWorker::run_() {
     while (running_.load()) {
-        const auto err = TrimOnce();
+        const auto err = trim_once_();
         if (err != ErrorCode::OK) {
             HAMetricManager::instance().inc_oplog_trim_failures();
             LOG_EVERY_N(WARNING, 10)

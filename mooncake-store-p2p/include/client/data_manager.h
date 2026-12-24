@@ -354,7 +354,7 @@ class DataManager final {
 
    private:
     // Wait for background events and the migrations they trigger to settle.
-    void DrainForTest();
+    void drain_for_test_();
 
     struct ReplicaSite {
         TilerManager* tiler = nullptr;
@@ -367,18 +367,18 @@ class DataManager final {
      *        that cannot be served from a TE-addressable tiler fails with
      *        NO_AVAILABLE_HANDLE rather than quietly landing on a slow tier.
      */
-    tl::expected<MutableBlock, ErrorCode> AllocateWithPolicy(
+    tl::expected<MutableBlock, ErrorCode> allocate_with_policy_(
         TilerManager& tiler, size_t size_bytes, size_t alignment,
         AllocationSource source);
 
-    AllocationFailurePolicyConfig AllocationPolicyFor(
+    AllocationFailurePolicyConfig allocation_policy_for_(
         const UUID& tiler_id) const;
 
     /** Candidate tilers for `source`, in placement order. */
-    std::vector<TilerManager*> CandidateTilers(AllocationSource source) const;
+    std::vector<TilerManager*> candidate_tilers_(AllocationSource source) const;
 
     /** Exact lookup across tilers, in priority order. */
-    std::optional<ReplicaSite> FindReplica(
+    std::optional<ReplicaSite> find_replica_(
         const BlockRegistrationHandle& registration,
         std::optional<UUID> tier_id) const;
 
@@ -391,14 +391,14 @@ class DataManager final {
      * Going through the public QueryObjectSize would count that one read
      * twice.
      */
-    tl::expected<size_t, ErrorCode> LookupReplicaSize(
+    tl::expected<size_t, ErrorCode> lookup_replica_size_(
         std::string_view key) const;
 
     /** Commit a completed block under a fresh canonical registration. */
-    tl::expected<void, ErrorCode> CommitBlock(const std::string& key,
-                                              TilerManager& tiler,
-                                              CompletedBlock&& block,
-                                              size_t size_bytes);
+    tl::expected<void, ErrorCode> commit_block_(const std::string& key,
+                                                TilerManager& tiler,
+                                                CompletedBlock&& block,
+                                                size_t size_bytes);
 
     /**
      * @brief Resolve the tiler a forward write should land on.
@@ -408,11 +408,11 @@ class DataManager final {
      * to publish that address to a peer, so quietly substituting a different
      * tiler would return an address for storage the caller did not ask for.
      */
-    tl::expected<TilerManager*, ErrorCode> ResolveForwardWriteTiler(
+    tl::expected<TilerManager*, ErrorCode> resolve_forward_write_tiler_(
         std::optional<UUID> tier_id) const;
 
     /** Build the descriptor a peer will RDMA into or out of. */
-    tl::expected<RemoteBufferDesc, ErrorCode> MakeRemoteBufferDesc(
+    tl::expected<RemoteBufferDesc, ErrorCode> make_remote_buffer_desc_(
         const std::optional<TransferAddress>& address) const;
 
     /**
@@ -431,29 +431,29 @@ class DataManager final {
     };
 
     /** Resolve the source and, if needed, stage it into addressable memory. */
-    tl::expected<RemoteReadPlan, ErrorCode> PrepareRemoteRead(
+    tl::expected<RemoteReadPlan, ErrorCode> prepare_remote_read_(
         std::string_view key);
 
-    void NotifyAddReplica(const std::string& key, const UUID& tier_id,
-                          size_t size);
-    void NotifyRemoveReplica(const std::string& key, const UUID& tier_id);
+    void notify_add_replica_(const std::string& key, const UUID& tier_id,
+                             size_t size);
+    void notify_remove_replica_(const std::string& key, const UUID& tier_id);
 
     /** Consumes the movement queue until the EventCenter closes it. */
-    void MovementWorkerMain();
+    void movement_worker_main_();
 
     /** Schedules periodic offload checks and optional index maintenance. */
-    void MaintenanceWorkerMain();
-    void MaintainTiers();
+    void maintenance_worker_main_();
+    void maintain_tiers_();
 
-    void ObserveReplica(const BlockRegistrationHandle& registration,
-                        const UUID& tiler_id, bool added);
-    std::unique_ptr<TaskHandle<void>> DispatchLocalTask(
+    void observe_replica_(const BlockRegistrationHandle& registration,
+                          const UUID& tiler_id, bool added);
+    std::unique_ptr<TaskHandle<void>> dispatch_local_task_(
         std::unique_ptr<TaskHandle<void>> task);
 
     /** Remember that rectify just asked Master to drop `key`. */
-    void NoteRectifyWitness(std::string_view key) const;
+    void note_rectify_witness_(std::string_view key) const;
     /** Count a commit of a key rectify recently dropped as a false positive. */
-    void NoteCommitForRectifyWitness(std::string_view key) const;
+    void note_commit_for_rectify_witness_(std::string_view key) const;
 
     DataManagerOptions config_;
     std::shared_ptr<Clock> clock_;
@@ -504,8 +504,8 @@ class DataManager final {
      * them means the miss was a false positive. Bounded and sampled rather
      * than exact: observing this risk must not put a lock on the commit path.
      */
-    static constexpr size_t kRectifyWitnessSlots = 256;
-    mutable std::array<std::atomic<uint64_t>, kRectifyWitnessSlots>
+    static constexpr size_t RECTIFY_WITNESS_SLOTS = 256;
+    mutable std::array<std::atomic<uint64_t>, RECTIFY_WITNESS_SLOTS>
         rectify_witness_{};
 
     bool initialized_ = false;

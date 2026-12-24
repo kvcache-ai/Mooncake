@@ -10,7 +10,7 @@ namespace mooncake {
 namespace {
 
 /** Below this a decayed score is indistinguishable from zero. */
-constexpr double kNegligibleHeat = 1e-9;
+constexpr double NEGLIGIBLE_HEAT = 1e-9;
 
 }  // namespace
 
@@ -62,16 +62,17 @@ FrequencyTracker::FrequencyTracker(const FrequencyTrackerConfig& config,
     max_per_shard_ = std::max<size_t>(1, config_.max_tracked_keys / shards);
 }
 
-FrequencyTracker::Shard& FrequencyTracker::ShardFor(std::string_view key) {
+FrequencyTracker::Shard& FrequencyTracker::shard_for_(std::string_view key) {
     return *shards_[StringHash{}(key) % shards_.size()];
 }
 
-const FrequencyTracker::Shard& FrequencyTracker::ShardFor(
+const FrequencyTracker::Shard& FrequencyTracker::shard_for_(
     std::string_view key) const {
     return *shards_[StringHash{}(key) % shards_.size()];
 }
 
-void FrequencyTracker::DecayLocked(Entry& entry, Clock::time_point now) const {
+void FrequencyTracker::decay_locked_(Entry& entry,
+                                     Clock::time_point now) const {
     if (now <= entry.last_touch) return;
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         now - entry.last_touch);
@@ -83,20 +84,20 @@ void FrequencyTracker::DecayLocked(Entry& entry, Clock::time_point now) const {
     const double factor = std::exp2(-half_lives);
     entry.heat *= factor;
     entry.read_heat *= factor;
-    if (entry.heat < kNegligibleHeat) entry.heat = 0.0;
-    if (entry.read_heat < kNegligibleHeat) entry.read_heat = 0.0;
+    if (entry.heat < NEGLIGIBLE_HEAT) entry.heat = 0.0;
+    if (entry.read_heat < NEGLIGIBLE_HEAT) entry.read_heat = 0.0;
     entry.last_touch = now;
 }
 
-FrequencySnapshot FrequencyTracker::Touch(const RegistrationId& registration,
-                                          std::string_view key, bool is_read) {
+FrequencySnapshot FrequencyTracker::touch_(const RegistrationId& registration,
+                                           std::string_view key, bool is_read) {
     const Clock::time_point now = clock_->Now();
-    Shard& shard = ShardFor(key);
+    Shard& shard = shard_for_(key);
     std::lock_guard<std::mutex> lock(shard.mu);
 
     auto it = shard.entries.find(key);
     if (it == shard.entries.end()) {
-        TrimLocked(shard, now);
+        trim_locked_(shard, now);
         Entry fresh;
         fresh.registration = registration;
         fresh.last_touch = now;
@@ -112,7 +113,7 @@ FrequencySnapshot FrequencyTracker::Touch(const RegistrationId& registration,
     }
 
     Entry& entry = it->second;
-    DecayLocked(entry, now);
+    decay_locked_(entry, now);
     entry.heat += 1.0;
     if (is_read) entry.read_heat += 1.0;
     ++entry.raw_touches;
@@ -128,18 +129,18 @@ FrequencySnapshot FrequencyTracker::Touch(const RegistrationId& registration,
 
 FrequencySnapshot FrequencyTracker::RecordAccess(
     const RegistrationId& registration, std::string_view key) {
-    return Touch(registration, key, /*is_read=*/true);
+    return touch_(registration, key, /*is_read=*/true);
 }
 
 void FrequencyTracker::OnCommit(const RegistrationId& registration,
                                 std::string_view key) {
-    (void)Touch(registration, key, /*is_read=*/false);
+    (void)touch_(registration, key, /*is_read=*/false);
 }
 
 FrequencySnapshot FrequencyTracker::Get(const RegistrationId& registration,
                                         std::string_view key) const {
     const Clock::time_point now = clock_->Now();
-    const Shard& shard = ShardFor(key);
+    const Shard& shard = shard_for_(key);
     std::lock_guard<std::mutex> lock(shard.mu);
     auto it = shard.entries.find(key);
     if (it == shard.entries.end()) return {};
@@ -151,7 +152,7 @@ FrequencySnapshot FrequencyTracker::Get(const RegistrationId& registration,
     // Decayed for the answer without writing it back: Get is const and must
     // not be a hidden touch.
     Entry decayed = it->second;
-    DecayLocked(decayed, now);
+    decay_locked_(decayed, now);
     FrequencySnapshot snapshot;
     snapshot.heat = decayed.heat;
     snapshot.read_heat = decayed.read_heat;
@@ -162,7 +163,7 @@ FrequencySnapshot FrequencyTracker::Get(const RegistrationId& registration,
 
 void FrequencyTracker::OnDelete(const RegistrationId& registration,
                                 std::string_view key) {
-    Shard& shard = ShardFor(key);
+    Shard& shard = shard_for_(key);
     std::lock_guard<std::mutex> lock(shard.mu);
     auto it = shard.entries.find(key);
     if (it == shard.entries.end()) return;
@@ -171,7 +172,7 @@ void FrequencyTracker::OnDelete(const RegistrationId& registration,
 }
 
 void FrequencyTracker::Remove(std::string_view key) {
-    Shard& shard = ShardFor(key);
+    Shard& shard = shard_for_(key);
     std::lock_guard<std::mutex> lock(shard.mu);
     shard.entries.erase(std::string(key));
 }
@@ -183,7 +184,7 @@ void FrequencyTracker::Clear() {
     }
 }
 
-void FrequencyTracker::TrimLocked(Shard& shard, Clock::time_point now) {
+void FrequencyTracker::trim_locked_(Shard& shard, Clock::time_point now) {
     if (shard.entries.size() < max_per_shard_) return;
 
     // Expiry first: a record nobody has touched for entry_ttl and whose heat
@@ -191,7 +192,7 @@ void FrequencyTracker::TrimLocked(Shard& shard, Clock::time_point now) {
     size_t removed = 0;
     for (auto it = shard.entries.begin(); it != shard.entries.end();) {
         Entry decayed = it->second;
-        DecayLocked(decayed, now);
+        decay_locked_(decayed, now);
         const bool stale = now - it->second.last_touch >= config_.entry_ttl;
         if (stale && decayed.heat < config_.expiry_threshold) {
             it = shard.entries.erase(it);
@@ -211,7 +212,7 @@ void FrequencyTracker::TrimLocked(Shard& shard, Clock::time_point now) {
     ranked.reserve(shard.entries.size());
     for (const auto& [key, entry] : shard.entries) {
         Entry decayed = entry;
-        DecayLocked(decayed, now);
+        decay_locked_(decayed, now);
         ranked.emplace_back(decayed.heat, &key);
     }
     const size_t drop = std::max<size_t>(1, ranked.size() / 4);
@@ -238,7 +239,7 @@ AccessStats FrequencyTracker::Snapshot(
         total += shard->entries.size();
         for (const auto& [key, entry] : shard->entries) {
             Entry decayed = entry;
-            DecayLocked(decayed, now);
+            decay_locked_(decayed, now);
             if (decayed.heat <= 0.0) continue;
             AccessStatEntry stat;
             stat.key = key;
@@ -270,7 +271,7 @@ AccessStats FrequencyTracker::Snapshot(
     }
 
     AccessStats stats;
-    stats.metric = AccessStatMetric::kFrequency;
+    stats.metric = AccessStatMetric::FREQUENCY;
     stats.hot_keys = std::move(collected);
     return stats;
 }

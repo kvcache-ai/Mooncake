@@ -247,17 +247,17 @@ TEST(InflightTrackerTest, CloseDrainsEnteringAndLeavingHooks) {
 }
 
 TEST(InflightTrackerTest, ConcurrentEnterAndClosePreservesAccounting) {
-    constexpr int kRounds = 64;
-    constexpr int kEntrants = 4;
-    for (int round = 0; round < kRounds; ++round) {
+    constexpr int ROUNDS = 64;
+    constexpr int ENTRANTS = 4;
+    for (int round = 0; round < ROUNDS; ++round) {
         SCOPED_TRACE(round);
         std::atomic<int> entered{0};
         std::atomic<int> left{0};
         std::atomic<int> admitted{0};
         InflightTracker tracker(
             "concurrent close", [&] { ++entered; }, [&] { ++left; });
-        std::barrier start(kEntrants + 1);
-        std::array<std::thread, kEntrants> entrants;
+        std::barrier start(ENTRANTS + 1);
+        std::array<std::thread, ENTRANTS> entrants;
         for (auto& entrant : entrants) {
             entrant = std::thread([&] {
                 start.arrive_and_wait();

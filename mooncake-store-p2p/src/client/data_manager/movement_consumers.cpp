@@ -65,7 +65,7 @@ ConsumeResult Propose(const MovementConsumerDeps& deps,
     if (!lease) {
         // In flight, cooling down or too freshly arrived. All three are the
         // policy working, not a failure, so the fact was still applied.
-        return ConsumeResult::kIgnored;
+        return ConsumeResult::IGNORED;
     }
 
     MovementRequest request;
@@ -80,13 +80,13 @@ ConsumeResult Propose(const MovementConsumerDeps& deps,
     // Neither direction has a caller blocked on it: offload is speculative
     // capacity work and onboard is speculative warming. Reclamation is what
     // runs in the foreground, and it does not travel this pipeline at all.
-    request.priority = MovementPriority::kBackground;
+    request.priority = MovementPriority::BACKGROUND;
     request.deadline = deps.clock->Now() + config.movement_deadline;
 
     if (!deps.sink->Enqueue(std::move(request), std::move(lease.value()))) {
-        return ConsumeResult::kIgnored;
+        return ConsumeResult::IGNORED;
     }
-    return ConsumeResult::kCommandEnqueued;
+    return ConsumeResult::COMMAND_ENQUEUED;
 }
 
 /**
@@ -101,7 +101,7 @@ class OffloadConsumer final : public EventConsumer {
     Subscription SubscriptionInfo() const override {
         Subscription subscription;
         subscription.name = "offload";
-        subscription.event_mask = SubscriptionMask({EventType::kCommit});
+        subscription.event_mask = SubscriptionMask({EventType::COMMIT});
         return subscription;
     }
 
@@ -109,12 +109,12 @@ class OffloadConsumer final : public EventConsumer {
         // Inline means a writer's thread. Offload is speculative; dropping the
         // decision costs a delayed copy, while making it here would put a
         // queue push into the write path.
-        if (mode == DeliveryMode::kInline) return ConsumeResult::kApplied;
+        if (mode == DeliveryMode::INLINE) return ConsumeResult::APPLIED;
 
         TilerManager* source = deps_.tilers->Find(event.tiler_id);
-        if (source == nullptr) return ConsumeResult::kIgnored;
+        if (source == nullptr) return ConsumeResult::IGNORED;
         if (UsageRatioOf(*source) < source->OffloadHighWatermark()) {
-            return ConsumeResult::kIgnored;
+            return ConsumeResult::IGNORED;
         }
 
         // The block that arrived is not the one that should leave: what to
@@ -138,7 +138,7 @@ class OffloadConsumer final : public EventConsumer {
             subject.size_bytes = victim.size_bytes;
 
             PlacementContext context = MakeContext(
-                deps_, victim.key, event.tiler_id, MovementDirection::kOffload,
+                deps_, victim.key, event.tiler_id, MovementDirection::OFFLOAD,
                 victim.size_bytes, heat.read_heat, *registration);
             auto decision = deps_.placement->Select(context);
             if (!decision.has_value()) {
@@ -151,10 +151,10 @@ class OffloadConsumer final : public EventConsumer {
 
             const auto result =
                 Propose(deps_, config_, *decision, subject, *registration,
-                        victim.block_id, MovementDirection::kOffload);
-            if (result == ConsumeResult::kCommandEnqueued) return result;
+                        victim.block_id, MovementDirection::OFFLOAD);
+            if (result == ConsumeResult::COMMAND_ENQUEUED) return result;
         }
-        return ConsumeResult::kIgnored;
+        return ConsumeResult::IGNORED;
     }
 
    private:
@@ -174,42 +174,42 @@ class OnboardConsumer final : public EventConsumer {
     Subscription SubscriptionInfo() const override {
         Subscription subscription;
         subscription.name = "onboard";
-        subscription.event_mask = SubscriptionMask({EventType::kAccess});
+        subscription.event_mask = SubscriptionMask({EventType::ACCESS});
         return subscription;
     }
 
     ConsumeResult Consume(const BlockEvent& event, DeliveryMode mode) override {
-        if (mode == DeliveryMode::kInline) return ConsumeResult::kApplied;
+        if (mode == DeliveryMode::INLINE) return ConsumeResult::APPLIED;
         if (config_.onboard_min_read_heat <= 0.0) {
-            return ConsumeResult::kIgnored;  // onboarding disabled
+            return ConsumeResult::IGNORED;  // onboarding disabled
         }
         if (!event.registration.has_value() || !event.block_id.has_value()) {
-            return ConsumeResult::kIgnored;
+            return ConsumeResult::IGNORED;
         }
 
         auto registration = event.registration->Lock();
         if (!registration.has_value() || registration->IsRetired()) {
-            return ConsumeResult::kIgnored;
+            return ConsumeResult::IGNORED;
         }
         if (!deps_.registry->IsCanonical(*registration)) {
-            return ConsumeResult::kIgnored;
+            return ConsumeResult::IGNORED;
         }
 
         // Only reads contribute to promotion demand.
         const FrequencySnapshot heat =
             deps_.frequency->Get(registration->Id(), event.key);
         if (heat.read_heat < config_.onboard_min_read_heat) {
-            return ConsumeResult::kIgnored;
+            return ConsumeResult::IGNORED;
         }
 
         const PlacementContext context = MakeContext(
-            deps_, event.key, event.tiler_id, MovementDirection::kOnboard,
+            deps_, event.key, event.tiler_id, MovementDirection::ONBOARD,
             event.size_bytes, heat.read_heat, *registration);
         auto decision = deps_.placement->Select(context);
-        if (!decision.has_value()) return ConsumeResult::kIgnored;
+        if (!decision.has_value()) return ConsumeResult::IGNORED;
 
         return Propose(deps_, config_, *decision, event, *registration,
-                       *event.block_id, MovementDirection::kOnboard);
+                       *event.block_id, MovementDirection::ONBOARD);
     }
 
    private:

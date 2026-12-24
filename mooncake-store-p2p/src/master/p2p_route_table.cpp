@@ -8,7 +8,7 @@
 
 namespace mooncake {
 
-size_t P2PRouteTable::CountOwnerClients(const P2PRouteEntry& entry) {
+size_t P2PRouteTable::count_owner_clients_(const P2PRouteEntry& entry) {
     std::unordered_set<UUID, boost::hash<UUID>> clients;
     for (const auto& location : entry.locations) {
         clients.insert(location.client_id);
@@ -53,7 +53,7 @@ auto P2PRouteTable::Publish(std::string_view key, uint64_t object_size,
         // tier migration. The configured limit applies to owner clients, not
         // physical route locations.
         if (new_owner && max_client_per_key > 0 &&
-            CountOwnerClients(entry) >= max_client_per_key) {
+            count_owner_clients_(entry) >= max_client_per_key) {
             LOG(WARNING) << "Publish route rejected: owner client limit "
                             "exceeded"
                          << ", key=" << key
@@ -82,8 +82,8 @@ auto P2PRouteTable::Publish(std::string_view key, uint64_t object_size,
     return MutationResult{.created_key = true};
 }
 
-void P2PRouteTable::RemoveReverseIndex(std::string_view key,
-                                       const P2PRouteLocation& location) {
+void P2PRouteTable::remove_reverse_index_(std::string_view key,
+                                          const P2PRouteLocation& location) {
     auto location_it = keys_by_location_.find(location);
     if (location_it == keys_by_location_.end()) {
         LOG(ERROR) << "Route reverse index is missing a location"
@@ -101,10 +101,10 @@ void P2PRouteTable::RemoveReverseIndex(std::string_view key,
     }
 }
 
-void P2PRouteTable::RemoveAllReverseIndexes(std::string_view key,
-                                            const P2PRouteEntry& entry) {
+void P2PRouteTable::remove_all_reverse_indexes_(std::string_view key,
+                                                const P2PRouteEntry& entry) {
     for (const auto& location : entry.locations) {
-        RemoveReverseIndex(key, location);
+        remove_reverse_index_(key, location);
     }
 }
 
@@ -145,7 +145,7 @@ auto P2PRouteTable::Withdraw(std::string_view key,
         }
     }
 
-    RemoveReverseIndex(route_it->first, location);
+    remove_reverse_index_(route_it->first, location);
     locations.erase(location_it);
     if (locations.empty()) {
         routes_.erase(route_it);
@@ -218,7 +218,7 @@ bool P2PRouteTable::RemoveKey(std::string_view key) {
     if (it == routes_.end()) {
         return false;
     }
-    RemoveAllReverseIndexes(it->first, it->second);
+    remove_all_reverse_indexes_(it->first, it->second);
     routes_.erase(it);
     return true;
 }

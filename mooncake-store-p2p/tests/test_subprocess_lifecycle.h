@@ -114,7 +114,7 @@ class ScopedTestProcess {
         }
 
         channel_ = channels[0];
-        auto ready = WaitForReady();
+        auto ready = wait_for_ready_();
         if (!ready) Stop();
         return ready;
     }
@@ -131,8 +131,8 @@ class ScopedTestProcess {
         int status = 0;
         while (std::chrono::steady_clock::now() < deadline) {
             const pid_t result = waitpid(pid_, &status, WNOHANG);
-            if (result == pid_) return ReportExit(status);
-            if (result == -1 && errno != EINTR) return ReportWaitError();
+            if (result == pid_) return report_exit_(status);
+            if (result == -1 && errno != EINTR) return report_wait_error_();
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
 
@@ -146,15 +146,15 @@ class ScopedTestProcess {
             result = waitpid(pid_, &status, 0);
         } while (result == -1 && errno == EINTR);
         if (result == pid_) {
-            ReportExit(status);
+            report_exit_(status);
         } else {
-            ReportWaitError();
+            report_wait_error_();
         }
         return false;
     }
 
    private:
-    std::optional<TestChildReady> WaitForReady() const {
+    std::optional<TestChildReady> wait_for_ready_() const {
         const auto deadline =
             std::chrono::steady_clock::now() + std::chrono::seconds(10);
         pollfd child{channel_, POLLIN, 0};
@@ -192,7 +192,7 @@ class ScopedTestProcess {
         return std::nullopt;
     }
 
-    bool ReportExit(int status) {
+    bool report_exit_(int status) {
         const auto pid = pid_;
         pid_ = -1;
         if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return true;
@@ -206,7 +206,7 @@ class ScopedTestProcess {
         return false;
     }
 
-    bool ReportWaitError() {
+    bool report_wait_error_() {
         const int error = errno;
         PLOG(ERROR) << "Could not reap test child " << pid_;
         if (error == ECHILD) pid_ = -1;

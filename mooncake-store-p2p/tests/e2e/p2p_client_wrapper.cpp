@@ -27,11 +27,11 @@ ClientTestWrapper::CreateClientWrapper(
     const std::string& p2p_local_transfer_mode, uint16_t p2p_client_rpc_port,
     const std::string& redis_username, const std::string& redis_password) {
     std::shared_ptr<P2PClientService> client;
-    static constexpr const char* kP2PTierConfig =
+    static constexpr const char* P2P_TIER_CONFIG =
         R"({"tiers": [{"type": "DRAM", "capacity": 67108864, "priority": 100}]})";
     auto config = P2PClientConfigBuilder::build_p2p_real_client(
         hostname, metadata_connstring, protocol, device_name,
-        master_server_entry, kP2PTierConfig, local_buffer_size, nullptr, "",
+        master_server_entry, P2P_TIER_CONFIG, local_buffer_size, nullptr, "",
         p2p_client_rpc_port, /*rpc_thread_num=*/2,
         /*route_cache_max_memory_bytes=*/0,
         /*route_cache_ttl_ms=*/60 * 1000, p2p_local_transfer_mode,
