@@ -14,7 +14,6 @@
 
 #include "transport/kunpeng_transport/obmm/obmm_context.h"
 
-#include <fcntl.h>
 #include <glog/logging.h>
 #include <json/json.h>
 #include <signal.h>
@@ -478,11 +477,9 @@ int ObmmContext::construct(GlobalConfig&) {
         device_lock_->header_written = true;
     }
     exported_size_ = own_->size;
-    if (int fd = open(device_name_.c_str(), O_RDONLY | O_CLOEXEC); fd >= 0) {
-        if (uint64_t full = probeDeviceSize(device_name_, fd, 0)) {
-            exported_size_ = full;
-        }
-        close(fd);
+    // Probe the full size through the existing noncacheable device handle.
+    if (uint64_t full = probeDeviceSize(device_name_, device_lock_->fd, 0)) {
+        exported_size_ = full;
     }
     local_host_ = hostOf(engine_.localServerName());
     peer_map_ = ObmmPeerMap::fromEnv(local_host_);
@@ -494,6 +491,8 @@ int ObmmContext::construct(GlobalConfig&) {
     const size_t threads =
         envSize("MC_UB_OBMM_COPY_THREADS", kDefaultCopyThreads);
     if (threads > 1) copy_pool_ = std::make_unique<ObmmCopyPool>(threads);
+    LOG(INFO) << "ObmmContext: noncacheable mappings require write relay "
+                 "to be disabled by the deployment (not checked at runtime)";
     LOG(INFO) << "ObmmContext: " << peer_map_->size()
               << " mirror entries, copy threads "
               << std::max<size_t>(threads, 1) << ", mirrors idle for "
@@ -1128,8 +1127,8 @@ int ObmmContext::copyRun(Transport::Slice* const* slices, size_t count,
         invalidateMapping(*mapping);
         return ERR_CONTEXT;
     }
-    // Writes through a mirror are visible to the exporter only once they
-    // leave this core; publish them before the slice reports success.
+    // Order local accesses on the submitting thread. This fence does not
+    // acknowledge remote writes; those depend on UB non-relay semantics.
     std::atomic_thread_fence(std::memory_order_seq_cst);
     return 0;
 }

@@ -173,6 +173,8 @@ The UB transport also has an OBMM backend. Instead of posting work requests to a
 
 The backend uses memory that the deployment has already exported and imported with OBMM. It does not call libobmm and does not create or release OBMM devices.
 
+**Deployment requirement:** Use non-cacheable (NC) mappings on both nodes and disable write relay when provisioning shared memory. With UBS Memory, combine `UBSM_FLAG_NONCACHE` and `UBSM_FLAG_WR_DELAY_COMP` (see [UBS Memory API, shared memory flags](https://gitcode.com/openeuler/ubs-mem/blob/8efca130286bd58a69fd4423547b8441f4aef55f/docs/zh/ubsm_api_description.md#L362)). Verify this setting with the provisioning service before starting Mooncake. Opening a device with `O_SYNC` selects NC access; it neither configures nor verifies non-relay mode.
+
 ### Build
 
 The OBMM backend is built with the UB transport and needs no library beyond what `USE_UB` already uses:
@@ -227,7 +229,7 @@ With this file, host `192.168.1.162` reads `/dev/obmm_shmdev2` of `192.168.1.161
 - **Locks after fork.** A child process forked from an exporting process inherits the descriptor that holds the device lock, so the device stays locked, and is refused to other processes, until the child exits or closes the descriptor, even after the parent has exited.
 - **Copies and registration.** Copies finish inside `submitTransfer()` without holding the registration lock, which is taken only to check that the local buffers are registered. Unregistering memory while a copy uses it is the caller's error, as with the other transports.
 - **Batch reads.** Copies finish inside submit, so per-key batches add bookkeeping without overlapping any work. Callers that accept one result per target segment can pass `prefer_alloc_in_same_node` to the multi-buffer Store APIs, which group the keys of each target into one batch.
-- **Consistency.** OBMM provides no hardware cache coherence across nodes. Store publishes an object only after its put completes, and every copy ends with a memory barrier.
+- **Write completion.** Store publishes an object only after its put completes. According to UB platform guidance, in NC non-relay mode the remote UB controller writes to DDR before acknowledging the local controller, which returns the completion response to the issuing core. The backend relies on this platform behavior, not on the submitting thread's CPU fence, which orders local accesses. Copy workers issue no additional hardware barrier. The UBS Memory API documents the non-relay prerequisite, not a general guarantee that returning from `memcpy` makes writes visible across nodes. Confirm that the platform supports publication after worker synchronization without further barriers before using remote writes.
 
 ## Unit Tests
 
