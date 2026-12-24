@@ -216,7 +216,7 @@ class RouteCache {
         const char* key;
         uint32_t key_len;
         std::atomic<bool> accessed{false};
-        std::atomic<bool> is_deleted{false};
+        std::atomic<bool> deleted{false};
 
         std::shared_ptr<offset_allocator::OffsetAllocationHandle> handle;
         std::atomic<int64_t> deadline;
@@ -225,7 +225,7 @@ class RouteCache {
         // Hash of the full key for fast bucket location during eviction
         uint32_t key_hash{0};
 
-        node() : key(nullptr), key_len(0), next(nullptr) {}
+        Node() : key(nullptr), key_len(0), next(nullptr) {}
 
         void init(
             const char* key, uint32_t key_len, size_t key_hash,
@@ -238,7 +238,7 @@ class RouteCache {
             deadline.store(deadline_count, std::memory_order_relaxed);
             next.store(nullptr, std::memory_order_relaxed);
             accessed.store(false, std::memory_order_relaxed);
-            is_deleted.store(false, std::memory_order_release);
+            deleted.store(false, std::memory_order_release);
         }
 
         /**
@@ -250,12 +250,10 @@ class RouteCache {
             return handle;
         }
 
-        void mark_deleted() {
-            is_deleted.store(true, std::memory_order_release);
-        }
+        void mark_deleted() { deleted.store(true, std::memory_order_release); }
 
         bool is_deleted() const {
-            return is_deleted.load(std::memory_order_acquire);
+            return deleted.load(std::memory_order_acquire);
         }
 
         bool is_expired(int64_t now_count) const {

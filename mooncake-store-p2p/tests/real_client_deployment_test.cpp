@@ -243,10 +243,10 @@ TEST(P2PUdsTransportTest, ResolvesOnlyPositiveListenBacklogs) {
     const Environ env(source);
     EXPECT_EQ(p2p_uds::ListenBacklog(env), 128);
     for (const auto* value : {"", "0", "-1", "8junk", "2147483648"}) {
-        source.set("MOONCAKE_UDS_LISTEN_BACKLOG", value);
+        source.Set("MOONCAKE_UDS_LISTEN_BACKLOG", value);
         EXPECT_EQ(p2p_uds::ListenBacklog(env), 128) << value;
     }
-    source.set("MOONCAKE_UDS_LISTEN_BACKLOG", "7");
+    source.Set("MOONCAKE_UDS_LISTEN_BACKLOG", "7");
     EXPECT_EQ(p2p_uds::ListenBacklog(env), 7);
 }
 

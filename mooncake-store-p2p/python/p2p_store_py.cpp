@@ -887,8 +887,8 @@ static void BindTypes(py::module_& m) {
          reinterpret_cast<void*>(
              +[](PyObject* self, Py_buffer* view, int flags) {
                  auto* buffer = py::inst_ptr<BufferHandle>(self);
-                 const int status = FillByteBuffer(self, view, buffer->ptr(),
-                                                   buffer->size(), flags);
+                 const int status = fill_byte_buffer(self, view, buffer->ptr(),
+                                                     buffer->size(), flags);
                  if (status == 0 && view->format &&
                      std::numeric_limits<char>::is_signed) {
                      static char signed_byte_format[] = "b";

@@ -92,7 +92,7 @@ ErrorCode ClientTestWrapper::get(const std::string& key, std::string& value) {
     SliceGuard buffer(total_size, allocator_);
     std::vector<void*> pointers;
     std::vector<size_t> sizes;
-    for (const auto& slice : buffer.slices_) {
+    for (const auto& slice : buffer.slices) {
         pointers.push_back(slice.ptr);
         sizes.push_back(slice.size);
     }
@@ -104,7 +104,7 @@ ErrorCode ClientTestWrapper::get(const std::string& key, std::string& value) {
 
     value.clear();
     value.reserve(total_size);
-    for (const auto& slice : buffer.slices_) {
+    for (const auto& slice : buffer.slices) {
         value.append(static_cast<const char*>(slice.ptr), slice.size);
     }
     return ErrorCode::OK;
@@ -115,14 +115,14 @@ ErrorCode ClientTestWrapper::put(const std::string& key,
     // Create slices
     SliceGuard slice_guard(value.size(), allocator_);
     size_t offset = 0;
-    for (const auto& slice : slice_guard.slices_) {
+    for (const auto& slice : slice_guard.slices) {
         memcpy(slice.ptr, value.data() + offset, slice.size);
         offset += slice.size;
     }
 
     // Perform put operation
     auto put_result =
-        client_->put(key, slice_guard.slices_, P2PWriteRouteConfig{});
+        client_->put(key, slice_guard.slices, P2PWriteRouteConfig{});
     return put_result.has_value() ? ErrorCode::OK : put_result.error();
 }
 

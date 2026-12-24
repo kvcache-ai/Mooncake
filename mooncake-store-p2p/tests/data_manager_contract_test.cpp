@@ -1279,7 +1279,7 @@ TEST_F(DataManagerContractTest, SetRectifyCallbackReplacesAndDisables) {
     EXPECT_EQ(recorder_().rectify_count(), 0U);
 
     // An empty function disables rectification without crashing.
-    dm().set_rectify_callback({});
+    dm_().set_rectify_callback({});
     dm_().rectify_read_route("contract_rectify_b");
     EXPECT_EQ(calls.load(), 1);
 }

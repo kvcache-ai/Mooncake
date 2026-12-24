@@ -60,7 +60,7 @@ void ShutdownSocket(int fd, const char* resource) {
 
 int ListenBacklog(const Environ& env) {
     constexpr int DEFAULT_LISTEN_BACKLOG = 128;
-    if (auto value = env.get("MOONCAKE_UDS_LISTEN_BACKLOG")) {
+    if (auto value = env.Get("MOONCAKE_UDS_LISTEN_BACKLOG")) {
         auto parsed = TryParseEnvironmentValue<int>(*value);
         if (parsed && *parsed > 0) return *parsed;
         LOG(WARNING) << "Invalid MOONCAKE_UDS_LISTEN_BACKLOG, using "

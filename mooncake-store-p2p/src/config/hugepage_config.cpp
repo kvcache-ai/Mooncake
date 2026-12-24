@@ -19,7 +19,7 @@ constexpr size_t SIZE_1GB = 1024ULL * 1024 * 1024;
 
 bool HugepageConfig::is_enabled_from_environment() {
     using Variables = HugepageEnvironmentVariables;
-    return Environ::read(Variables::MC_STORE_USE_HUGEPAGE).has_value();
+    return Environ::Read(Variables::MC_STORE_USE_HUGEPAGE).has_value();
 }
 
 HugepageConfig HugepageConfig::from_environment() {
@@ -32,7 +32,7 @@ HugepageConfig HugepageConfig::from_environment() {
     config.page_size = SIZE_2MB;
 
     using Variables = HugepageEnvironmentVariables;
-    const auto raw_size = Environ::read(Variables::MC_STORE_HUGEPAGE_SIZE);
+    const auto raw_size = Environ::Read(Variables::MC_STORE_HUGEPAGE_SIZE);
     if (!raw_size.has_value()) {
         return config;
     }

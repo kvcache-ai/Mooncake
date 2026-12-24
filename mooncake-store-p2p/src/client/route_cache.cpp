@@ -380,7 +380,7 @@ void RouteCache::build_replica_list_(
 
 // Returns {prev, node} for a given key in the bucket.
 // Performance-critical: Keep the chain short and avoid complex comparisons.
-std::pair<RouteCache::node*, RouteCache::node*>
+std::pair<RouteCache::Node*, RouteCache::Node*>
 RouteCache::find_node_in_bucket_(Shard& shard, size_t bucket_idx,
                                  const char* key_ptr, uint32_t key_len)
     REQUIRES(shard.mtx) {

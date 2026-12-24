@@ -73,7 +73,7 @@ extern "C" int pthread_create(pthread_t* thread, const pthread_attr_t* attr,
                    stderr);
         return EAGAIN;
     }
-    return real_create(thread, attr, entry, arg);
+    return REAL_CREATE(thread, attr, entry, arg);
 }
 #endif
 
@@ -1775,7 +1775,7 @@ TEST_F(HAIntegrationTest, RealPutDrainsWhileWaitingForPoolAllocation) {
         };
 
         // Block the real allocation, without adding a production test hook.
-        std::unique_lock<Mutex> pause(pool->allocator_->m_mutex);
+        std::unique_lock<Mutex> pause(pool->allocator_->mutex_);
         const std::string value = "write after admission";
         const std::string prefix = "metadata";
         auto write = std::async(std::launch::async, [&] {

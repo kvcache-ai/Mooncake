@@ -2201,8 +2201,7 @@ TEST_F(P2PMasterServiceTest, HeartbeatPublishesServiceReadiness) {
                          "127.0.0.1", 50051, false);
     auto client = service->get_client_manager().get_client(client_id);
     ASSERT_NE(client, nullptr);
-    EXPECT_EQ(client->get_service_state_(),
-              P2PClientServiceState::INITIALIZING);
+    EXPECT_EQ(client->get_service_state(), P2PClientServiceState::INITIALIZING);
     for (auto state :
          {P2PClientServiceState::ONLINE, P2PClientServiceState::DEGRADED,
           P2PClientServiceState::LOCAL_ONLY, P2PClientServiceState::STOPPING,
@@ -2212,7 +2211,7 @@ TEST_F(P2PMasterServiceTest, HeartbeatPublishesServiceReadiness) {
             {.client_id = client_id, .service_state = state});
         ASSERT_TRUE(heartbeat.has_value());
         EXPECT_EQ(heartbeat->status, P2PClientStatus::HEALTH);
-        EXPECT_EQ(client->get_service_state_(), state);
+        EXPECT_EQ(client->get_service_state(), state);
         EXPECT_EQ(client->is_ready(), state == P2PClientServiceState::ONLINE);
     }
     auto invalid = service->heartbeat(
@@ -2221,7 +2220,7 @@ TEST_F(P2PMasterServiceTest, HeartbeatPublishesServiceReadiness) {
     ASSERT_TRUE(invalid.has_value());
     // Preserve the current raw-state storage policy: an unknown report must
     // never be interpreted as ONLINE or make the client routable.
-    EXPECT_EQ(client->get_service_state_(),
+    EXPECT_EQ(client->get_service_state(),
               static_cast<P2PClientServiceState>(99));
     EXPECT_FALSE(client->is_ready());
 }
@@ -2239,7 +2238,7 @@ TEST_F(P2PMasterServiceTest, ServiceStateIsPreservedWhenLivenessExpires) {
         std::chrono::steady_clock::now() -
         std::chrono::seconds(client->crash_timeout_sec_ + 1);
     ASSERT_EQ(client->check_health().second, P2PClientStatus::CRASHED);
-    EXPECT_EQ(client->get_service_state_(), P2PClientServiceState::ONLINE);
+    EXPECT_EQ(client->get_service_state(), P2PClientServiceState::ONLINE);
 
     // Even a valid ONLINE report must not overwrite Master's CRASHED judgement.
     auto heartbeat =
@@ -2247,7 +2246,7 @@ TEST_F(P2PMasterServiceTest, ServiceStateIsPreservedWhenLivenessExpires) {
                             .service_state = P2PClientServiceState::ONLINE});
     ASSERT_TRUE(heartbeat.has_value());
     EXPECT_EQ(heartbeat->status, P2PClientStatus::CRASHED);
-    EXPECT_EQ(client->get_service_state_(), P2PClientServiceState::ONLINE);
+    EXPECT_EQ(client->get_service_state(), P2PClientServiceState::ONLINE);
     EXPECT_TRUE(client->is_ready());
     EXPECT_FALSE(client->is_health());
     EXPECT_FALSE(service->get_read_route("expired-service").has_value());

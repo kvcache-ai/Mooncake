@@ -603,9 +603,9 @@ TEST_F(P2PClientIntegrationTest, LocalPutGetWithTeTransferMode) {
     EXPECT_EQ(0, std::memcmp(read_buf.data() + part1.size(), part2.data(),
                              part2.size()));
 
-    auto unreg1 = te_client->unregisterLocalMemory(part1.data(), false);
-    auto unreg2 = te_client->unregisterLocalMemory(part2.data(), false);
-    auto unreg3 = te_client->unregisterLocalMemory(read_buf.data());
+    auto unreg1 = te_client->unregister_local_memory(part1.data(), false);
+    auto unreg2 = te_client->unregister_local_memory(part2.data(), false);
+    auto unreg3 = te_client->unregister_local_memory(read_buf.data());
     EXPECT_TRUE(unreg1.has_value());
     EXPECT_TRUE(unreg2.has_value());
     EXPECT_TRUE(unreg3.has_value());
@@ -646,8 +646,8 @@ TEST_F(P2PClientIntegrationTest, LocalGetBufferHandleWithTeTransferMode) {
     EXPECT_EQ(
         0, std::memcmp(buffer_handle->ptr(), payload.data(), payload.size()));
 
-    auto unreg_dst = te_client->unregisterLocalMemory(allocator->get_base());
-    auto unreg_src = te_client->unregisterLocalMemory(payload.data(), false);
+    auto unreg_dst = te_client->unregister_local_memory(allocator->get_base());
+    auto unreg_src = te_client->unregister_local_memory(payload.data(), false);
     EXPECT_TRUE(unreg_dst.has_value());
     EXPECT_TRUE(unreg_src.has_value());
 }

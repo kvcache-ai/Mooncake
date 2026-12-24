@@ -431,7 +431,7 @@ std::vector<std::string> ParseDeviceList(const std::string& value,
 bool ConfigureDiscovery(TransferEngine& engine, const P2PClientConfig& config) {
     using DiscoveryEnv = ClientAutoDiscoveryEnvironmentVariables;
     bool enabled = config.protocol == "rdma" && !config.rdma_devices;
-    const auto raw = Environ::read(DiscoveryEnv::MC_MS_AUTO_DISC);
+    const auto raw = Environ::Read(DiscoveryEnv::MC_MS_AUTO_DISC);
     if (raw) {
         // Match Store's MC_MS_AUTO_DISC syntax, including numeric prefixes.
         try {
@@ -450,7 +450,7 @@ bool ConfigureDiscovery(TransferEngine& engine, const P2PClientConfig& config) {
     }
     engine.setAutoDiscover({.enabled = enabled, .protocol = config.protocol});
 
-    const auto filters = Environ::read(DiscoveryEnv::MC_MS_FILTERS);
+    const auto filters = Environ::Read(DiscoveryEnv::MC_MS_FILTERS);
     if (enabled) {
         LOG(INFO) << "Transfer engine auto discovery is enabled for protocol: "
                   << config.protocol;

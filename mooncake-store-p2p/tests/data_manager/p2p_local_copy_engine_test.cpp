@@ -355,7 +355,7 @@ class P2PLocalCopyEngineTest : public ::testing::Test {
             return {};
         }
         auto registered =
-            tiler.register_copier(key, std::move(completed.value()));
+            tiler.register_block(key, std::move(completed.value()));
         if (!registered) {
             ADD_FAILURE() << "Register: " << ToString(registered.error());
             return {};
@@ -513,7 +513,7 @@ TEST_F(P2PLocalCopyEngineTest, DramToDramTakesTheMemcpyRoute) {
     auto completed = std::move(destination.value()).complete("copy/dram/two");
     ASSERT_TRUE(completed.has_value());
     auto registered =
-        dram_->register_copier("copy/dram/two", std::move(completed.value()));
+        dram_->register_block("copy/dram/two", std::move(completed.value()));
     ASSERT_TRUE(registered.has_value());
     std::vector<uint8_t> readback(TEST_BLOCK_SIZE, 0);
     ASSERT_TRUE(registered->read(0, AsWritableBytes(readback)).has_value());
@@ -613,7 +613,7 @@ TEST_F(P2PLocalCopyEngineTest, ExactCoverageStillSucceeds) {
     auto completed = std::move(block.value()).complete("copy/exact");
     ASSERT_TRUE(completed.has_value());
     auto registered =
-        dram_->register_copier("copy/exact", std::move(completed.value()));
+        dram_->register_block("copy/exact", std::move(completed.value()));
     ASSERT_TRUE(registered.has_value());
     std::vector<uint8_t> readback(TEST_BLOCK_SIZE, 0);
     ASSERT_TRUE(registered->read(0, AsWritableBytes(readback)).has_value());

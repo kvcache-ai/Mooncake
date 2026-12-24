@@ -262,7 +262,7 @@ class OrderedBlockIndex : public BlockIndex {
 
    protected:
     struct Node {
-        explicit node(BlockEntryPtr value) : entry(std::move(value)) {}
+        explicit Node(BlockEntryPtr value) : entry(std::move(value)) {}
         BlockEntryPtr entry;
         uint64_t access_count = 0;
         size_t band = 0;

@@ -37,12 +37,12 @@ constexpr size_t CAPACITY = 1u << 20;
 
 struct ManualClock final : Clock {
     time_point now() const override {
-        const auto current = now;
-        now += tick;
+        const auto current = current_time;
+        current_time += tick;
         return current;
     }
 
-    mutable time_point now{};
+    mutable time_point current_time{};
     std::chrono::microseconds tick{};
 };
 
@@ -136,9 +136,9 @@ class BlockIndexFixture : public ::testing::Test {
 
     // Advance directly to the next scheduled visit without sleeping.
     auto run_batch_(BlockIndex& index) {
-        const auto start = clock_.now;
-        clock_.now = index.maintain_if_due(clock_);
-        return clock_.now - start;
+        const auto start = clock_.current_time;
+        clock_.current_time = index.maintain_if_due(clock_);
+        return clock_.current_time - start;
     }
 
     void finish_sweep_(BlockIndex& index, size_t max_batches,
@@ -301,20 +301,21 @@ TEST_P(BlockIndexOrderingTest, OnlySketchDecayDemotesAnUntouchedBlock) {
     for (int i = 0; i < 8; ++i) blocks.on_access(old);
     const bool decays = config.type == "tinylfu_lru";
     const auto due = blocks.maintain_if_due(clock_);
-    ASSERT_EQ(due, decays ? clock_.now + 20ms : Clock::time_point::max());
+    ASSERT_EQ(due,
+              decays ? clock_.current_time + 20ms : Clock::time_point::max());
 
     // The tenth increment halves every counter to at most five. Selection
     // still uses the old bands until the worker gets to run.
     insert_(blocks, "new");
-    clock_.now += 20ms - 1us;
+    clock_.current_time += 20ms - 1us;
     EXPECT_EQ(blocks.maintain_if_due(clock_), due);
     const std::vector<std::string> old_first{"old", "new"};
     const std::vector<std::string> new_first{"new", "old"};
     EXPECT_EQ(KeysOf(blocks.select_victims(CAPACITY)),
               config.type == "lru" ? old_first : new_first);
-    clock_.now += 1us;
+    clock_.current_time += 1us;
     EXPECT_EQ(blocks.maintain_if_due(clock_),
-              decays ? clock_.now + 20ms : Clock::time_point::max());
+              decays ? clock_.current_time + 20ms : Clock::time_point::max());
     EXPECT_EQ(KeysOf(blocks.select_victims(CAPACITY)),
               config.type == "multi_lru" ? new_first : old_first);
 }
@@ -433,7 +434,7 @@ TEST_F(TinyLfuMaintenanceTest, EachIndexSchedulesFromItsOwnBatchCompletion) {
     ASSERT_GT(keys.size(), 64u);
     auto idle = CreateBlockIndex(BlockIndexConfig{}, SLOW_TILER, CAPACITY);
     ASSERT_TRUE(idle);
-    const auto start = clock_.now;
+    const auto start = clock_.current_time;
     const auto idle_due = (*idle)->maintain_if_due(clock_);
     ASSERT_EQ(idle_due, start + 20ms);
 
@@ -443,11 +444,11 @@ TEST_F(TinyLfuMaintenanceTest, EachIndexSchedulesFromItsOwnBatchCompletion) {
     clock_.tick = 0us;
     ASSERT_EQ(due, start + 100us + 1ms);
     const auto partial = KeysOf(index_->select_victims(CAPACITY));
-    clock_.now = due - 1us;
+    clock_.current_time = due - 1us;
     EXPECT_EQ(index_->maintain_if_due(clock_), due);
     EXPECT_EQ(KeysOf(index_->select_victims(CAPACITY)), partial);
 
-    clock_.now = due;
+    clock_.current_time = due;
     EXPECT_EQ(index_->maintain_if_due(clock_), due + 1ms);
     EXPECT_NE(KeysOf(index_->select_victims(CAPACITY)), partial);
     EXPECT_EQ((*idle)->maintain_if_due(clock_), idle_due);
