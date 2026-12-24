@@ -777,6 +777,13 @@ class Replica {
         return std::holds_alternative<MemoryReplicaData>(data_);
     }
 
+    [[nodiscard]] bool is_memory_replica_on(
+        const BufferAllocatorBase& allocator) const {
+        const auto* data = std::get_if<MemoryReplicaData>(&data_);
+        return data && data->buffer &&
+               data->buffer->getAllocator().get() == &allocator;
+    }
+
     [[nodiscard]] static bool fn_is_memory_replica(const Replica& replica) {
         return replica.is_memory_replica();
     }

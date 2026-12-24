@@ -960,9 +960,9 @@ TEST(MasterFabricPlacementTest, EvictionHintStaysWithinRequestedFabric) {
 TEST_F(MasterServiceTest, FragmentedOffsetReclaimsOneFitBeforeSmallObjects) {
     constexpr size_t mib = 1024 * 1024;
     const auto tenant = TenantId::Default();
-    enum class Layout { Split, NearFit, Pinned, Newer };
-    for (const auto layout :
-         {Layout::Split, Layout::NearFit, Layout::Pinned, Layout::Newer}) {
+    enum class Layout { Split, NearFit, Pinned, Newer, Draining };
+    for (const auto layout : {Layout::Split, Layout::NearFit, Layout::Pinned,
+                              Layout::Newer, Layout::Draining}) {
         SCOPED_TRACE(static_cast<int>(layout));
         auto config = MasterServiceConfig::builder()
                           .set_memory_allocator(BufferAllocatorType::OFFSET)
@@ -991,6 +991,16 @@ TEST_F(MasterServiceTest, FragmentedOffsetReclaimsOneFitBeforeSmallObjects) {
                     ? expired + std::chrono::seconds(1)
                     : expired);
         };
+        if (layout == Layout::Draining) {
+            // This cold object is readable, but freeing it cannot help a put
+            // into the only region still accepting allocations.
+            put("old", 4);
+            ASSERT_TRUE(service.SetSegmentStatus("s", SegmentStatus::DRAINING));
+            owner =
+                PrepareSimpleSegment(service, "active",
+                                     kDefaultSegmentBase + 16 * mib, 16 * mib)
+                    .client_id;
+        }
         // With a 3 MiB hole beside "small", evicting just that object
         // creates a fit. Two isolated 2 MiB holes need a different victim.
         put("small", 1);
@@ -1011,11 +1021,13 @@ TEST_F(MasterServiceTest, FragmentedOffsetReclaimsOneFitBeforeSmallObjects) {
         ASSERT_EQ(failed.error(), ErrorCode::NO_AVAILABLE_HANDLE);
         MasterServiceTestPeer(service).RunBatchEvictForTesting(0.05, 0.025);
         EXPECT_TRUE(service.ExistKey("protected", tenant).value());
-        EXPECT_EQ(service.ExistKey("match", tenant).value(),
-                  layout != Layout::Split);
-        EXPECT_EQ(service.ExistKey("small", tenant).value(),
-                  layout == Layout::Split);
-        if (layout == Layout::Split || layout == Layout::NearFit) {
+        const bool fit = layout == Layout::Split || layout == Layout::Draining;
+        EXPECT_EQ(service.ExistKey("match", tenant).value(), !fit);
+        EXPECT_EQ(service.ExistKey("small", tenant).value(), fit);
+        if (layout == Layout::Draining) {
+            EXPECT_TRUE(service.ExistKey("old", tenant).value());
+        }
+        if (fit || layout == Layout::NearFit) {
             put("new", 4);
         }
     }

@@ -481,9 +481,8 @@ struct MasterService::MemoryEviction {
                             std::chrono::milliseconds(kEvictionThreadSleepMs),
                     }) {}
 
-    // One serving region makes the failed placement unambiguous. Drop the
-    // pool lock before taking any key lock. A detached or draining region
-    // cannot pass the policy's readability check.
+    // Drop the pool lock before taking any key lock. A draining region
+    // can still serve reads, so match each victim to this allocator.
     std::shared_ptr<OffsetBufferAllocator> SingleOffsetRegion() const {
         auto access = service.segment_pool_.AcquireReadAccess();
         const auto entries =
@@ -527,7 +526,7 @@ struct MasterService::MemoryEviction {
             TenantId::Default(), kLookahead, [&](const ObjectMetadata& object) {
                 const auto replicas = object.GetAllReplicas();
                 if (replicas.size() != 1 ||
-                    !replicas.front().is_memory_replica()) {
+                    !replicas.front().is_memory_replica_on(*region)) {
                     return false;
                 }
                 const auto size = replicas.front().get_memory_buffer_size();
