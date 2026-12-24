@@ -31,22 +31,27 @@ uint32_t ReferenceValue(const uint8_t* p, size_t n) {
     return ReferenceExtend(0xFFFFFFFFu, p, n) ^ 0xFFFFFFFFu;
 }
 
-bool CpuHasSse42() {
 #ifdef MOONCAKE_CRC32C_HAVE_SSE42
+bool CpuHasSse42() {
     unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
     return __get_cpuid(1, &eax, &ebx, &ecx, &edx) && (ecx & bit_SSE4_2) != 0;
+}
+#elif defined(MOONCAKE_CRC32C_HAVE_ARM_CRC32)
+bool CpuHasArmCrc32() {
+#ifdef __linux__
+    return (getauxval(AT_HWCAP) & HWCAP_CRC32) != 0;
 #else
-    return false;
+    return true;
 #endif
 }
+#endif
 
 struct Impl {
     const char* name;
     crc32c_detail::ExtendFn extend;
 };
 
-// Every implementation this host can run, so the slice-by-8 path is
-// checked on x86 hosts too.
+// Include the software path even when this host has CRC instructions.
 std::vector<Impl> Implementations() {
     std::vector<Impl> impls = {
         {"software", crc32c_detail::ExtendSoftware},
@@ -56,6 +61,10 @@ std::vector<Impl> Implementations() {
 #ifdef MOONCAKE_CRC32C_HAVE_SSE42
     if (CpuHasSse42()) {
         impls.push_back({"sse42", crc32c_detail::ExtendSse42});
+    }
+#elif defined(MOONCAKE_CRC32C_HAVE_ARM_CRC32)
+    if (CpuHasArmCrc32()) {
+        impls.push_back({"arm_crc32", crc32c_detail::ExtendArmCrc32});
     }
 #endif
     return impls;
@@ -72,15 +81,18 @@ std::vector<uint8_t> RandomBytes(size_t n, uint64_t seed) {
     return bytes;
 }
 
-// Picking the table path on an SSE4.2 CPU changes no value, only the speed,
-// so only this test sees it.
-TEST(Crc32cTest, SelectsSse42ExactlyWhenTheCpuHasIt) {
+// Value comparisons cannot detect a missed hardware fast path.
+TEST(Crc32cTest, SelectsHardwareWhenAvailable) {
+#ifdef MOONCAKE_CRC32C_HAVE_SSE42
     const bool has_sse42 = CpuHasSse42();
     std::cout << "CPU has SSE4.2: " << (has_sse42 ? "yes" : "no") << "\n";
-#ifdef MOONCAKE_CRC32C_HAVE_SSE42
     EXPECT_EQ(
         crc32c_detail::SelectExtend(),
         has_sse42 ? crc32c_detail::ExtendSse42 : crc32c_detail::ExtendSoftware);
+#elif defined(MOONCAKE_CRC32C_HAVE_ARM_CRC32)
+    EXPECT_EQ(crc32c_detail::SelectExtend(),
+              CpuHasArmCrc32() ? crc32c_detail::ExtendArmCrc32
+                               : crc32c_detail::ExtendSoftware);
 #else
     EXPECT_EQ(crc32c_detail::SelectExtend(), crc32c_detail::ExtendSoftware);
 #endif
