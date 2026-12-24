@@ -312,12 +312,12 @@ struct ReadJob {
     std::promise<ReadReply> reply;
     const std::shared_future<ReadReply> future = reply.get_future().share();
     bool joinable = true;
-    bool driver_called = false;  // Written only by the read worker.
     // Protected by the runtime lock.
     size_t subscribers = 1;
     size_t epoch = 0;
     bool trial = false;
     bool timed_out = false;
+    bool driver_started = false;
 };
 
 struct WriteJob {
@@ -458,6 +458,10 @@ class ColdRuntime {
             ReleaseUnusedTrial(job);
             reads_.erase(it);
             --metrics_->read_queue;
+        } else if (active_read_.get() == &job && job.trial &&
+                   job.driver_started) {
+            // Let the next trial proceed without reclaiming SDK buffers.
+            UpdateCircuit(job.epoch, job.trial, true);
         }
     }
 
@@ -524,10 +528,14 @@ class ColdRuntime {
 
     bool CanTrial() const { return !trial_ && ColdClock::now() >= retry_at_; }
 
-    bool CanCall(Deadline deadline, bool trial) {
+    bool CanCall(Deadline deadline, bool trial, ReadJob* read = nullptr) {
         std::lock_guard lock(mutex_);
-        return !closed_ && (!open_ || (trial && trial_)) &&
-               ColdClock::now() < deadline;
+        if (closed_ || (open_ && !(trial && trial_)) ||
+            ColdClock::now() >= deadline) {
+            return false;
+        }
+        if (read) read->driver_started = true;
+        return true;
     }
 
     // Ignore completions from before the most recent circuit transition.
@@ -570,7 +578,7 @@ class ColdRuntime {
                                IoMetrics& stats, Result failure, Call call,
                                Measure measure, ReadJob* read = nullptr) {
         if (count == 0) return {};
-        if (!CanCall(deadline, trial))
+        if (!CanCall(deadline, trial, read))
             return std::vector<Result>(count, failure);
         const auto start = ColdClock::now();
         ++stats.calls;
@@ -581,7 +589,6 @@ class ColdRuntime {
         } catch (...) {
             LOG_EVERY_N(WARNING, 100) << "P2P KVCS driver call threw";
         }
-        if (read) read->driver_called = true;
         stats.latency_us +=
             std::chrono::duration_cast<std::chrono::microseconds>(
                 ColdClock::now() - start)
@@ -849,7 +856,7 @@ class ColdRuntime {
                 std::lock_guard lock(mutex_);
                 const bool timeout = ColdClock::now() >= job->deadline;
                 if (timeout) RecordReadTimeout(*job);
-                if (job->driver_called) {
+                if (job->driver_started) {
                     UpdateCircuit(job->epoch, job->trial, timeout || failed);
                 } else {
                     ReleaseUnusedTrial(*job);

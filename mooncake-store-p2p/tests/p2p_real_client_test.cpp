@@ -884,6 +884,70 @@ TEST_F(P2PRealClientTest, WriteOnlyColdPeerCanRecoverAfterCircuitOpens) {
     EXPECT_EQ(storage->ReadCounts(), (std::pair<size_t, size_t>{0, 0}));
 }
 
+TEST_F(P2PRealClientTest, ColdWriteRecoversWhileReadTrialStillDrains) {
+    const ScopedTestEnv timeout("MOONCAKE_KVCS_COLD_TIMEOUT_MS", "1000");
+    auto storage = std::make_shared<FakeColdStorage>();
+    storage->hold_get = true;
+    const std::string failed(257, 'f');
+    storage->failed_put_size = failed.size();
+    ASSERT_NO_FATAL_FAILURE(StartColdClients(storage, 1));
+    ASSERT_NO_FATAL_FAILURE(EnableFakeColdPeer(0));
+    auto& client = *clients_[0];
+    auto service = RealClientTestHelper::NativeClient(client);
+    auto& peer = *service->kvcs_peer_;
+    P2PWriteRouteConfig local;
+    local.remote_weight = 0.0;
+    const auto metric_is = [&](std::string_view name, size_t count) {
+        return peer.Metrics().find(
+                   std::string("p2p_kvcs_cold_") + std::string(name) + " " +
+                   std::to_string(count) + "\n") != std::string::npos;
+    };
+    const std::string key = "read_trial";
+    const std::string seed(128, 'r');
+    ASSERT_EQ(client.put(key, seed, local), 0);
+    ASSERT_TRUE(storage->WaitForValue(seed));
+    for (size_t i = 1; i <= 3; ++i) {
+        ASSERT_EQ(client.put("failure_" + std::to_string(i), failed, local), 0);
+        ASSERT_TRUE(WaitForColdCondition(
+            [&] { return metric_is("write_errors_total", i); }));
+    }
+    ASSERT_TRUE(metric_is("circuit_opened_total", 1));
+    EXPECT_TRUE(WaitForColdCondition([&] {
+        const auto result = peer.Read({key});
+        if (storage->ReadCounts().second == 0) return false;
+        EXPECT_EQ(result.at(0), tl::make_unexpected(ErrorCode::RPC_FAIL));
+        return true;
+    }));
+    EXPECT_TRUE(metric_is("read_inflight", 1));
+    EXPECT_TRUE(metric_is("read_timeouts_total", 1));
+
+    const std::string recovered = "cold write recovery";
+    size_t attempt = 0;
+    EXPECT_TRUE(WaitForColdCondition([&] {
+        {
+            std::lock_guard lock(storage->mutex);
+            if (std::any_of(storage->objects.begin(), storage->objects.end(),
+                            [&](const auto& entry) {
+                                return entry.second == recovered;
+                            })) {
+                return true;
+            }
+        }
+        EXPECT_EQ(client.put("recovery_" + std::to_string(attempt++), recovered,
+                             local),
+                  0);
+        return false;
+    })) << "Cold PUT must recover before the SDK read returns";
+    EXPECT_TRUE(metric_is("read_inflight", 1));
+    storage->ReleaseGet();
+    EXPECT_TRUE(
+        WaitForColdCondition([&] { return metric_is("read_inflight", 0); }));
+    EXPECT_TRUE(metric_is("circuit_opened_total", 2));
+    const auto result = peer.Read({key});
+    ASSERT_TRUE(result.at(0));
+    EXPECT_EQ((*result.at(0))->size(), seed.size());
+}
+
 TEST_F(P2PRealClientTest, MultipartColdObjectCanBeRepairedByAnotherPeer) {
     const ScopedTestEnv timeout("MOONCAKE_KVCS_COLD_TIMEOUT_MS", "5000");
     constexpr size_t chunk = 4 * 1024 * 1024;

@@ -341,8 +341,10 @@ own their buffers and do not write into a caller destination. Only a complete,
 in-budget result is copied back by the caller. Up to eight callers with the
 same cold operation and ordered list of valid keys can share a queued or active
 job and its remaining deadline. The Peer does not retain completed results for
-later requests. Read timeouts are recorded at expiry; only completed driver
-attempts can affect the circuit. The Peer bounds owned read and write payloads
+later requests. Queue-only read timeouts do not count against the circuit. If a
+recovery read has started driver I/O and exceeds its deadline, a new recovery
+attempt can run after cooldown even if that read is still draining. Its late
+completion cannot change the circuit. The Peer bounds owned read and write payloads
 separately at 128 MiB each, including late operations and read results held by
 callers. The write
 worker groups up to 32 logical objects or
