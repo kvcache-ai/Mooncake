@@ -601,8 +601,9 @@ TEST_F(EvictorTest, AGroupsDeferredMembersGoTogetherInTheFallback) {
     EXPECT_EQ(report.evicted_objects, 5u);
 }
 
-// A read that extends a lease leaves the key filed where it was. The run meets
-// it there, leaves it alone, and refiles it at its real deadline.
+// A read that extends a lease leaves the key filed where it was until the
+// index scans that bucket, which refiles it in-shard at its real deadline
+// without visiting or evicting it.
 TEST_F(EvictorTest, AKeyWhoseLeaseWasExtendedIsRefiledNotEvicted) {
     Publish("a", "k", seconds(10));
     metadata::Namespace& ns = namespaces_.GetOrCreate(TenantId("a"));
@@ -612,12 +613,12 @@ TEST_F(EvictorTest, AKeyWhoseLeaseWasExtendedIsRefiledNotEvicted) {
         SetDeadline(hold->metadata(), Clock::now() + std::chrono::hours(1));
     }
 
-    Run(ObjectGoal{.target_ratio = 1.0, .min_ratio = 1.0});
+    const auto report = Run(ObjectGoal{.target_ratio = 1.0, .min_ratio = 1.0});
 
     EXPECT_TRUE(reclaimer_.applied.empty());
-    ASSERT_EQ(observer_.skipped.size(), 1u);
-    EXPECT_EQ(observer_.skipped.front(),
-              std::make_pair(std::string("k"), SkipReason::kMoved));
+    EXPECT_EQ(report.visited, 0u);
+    EXPECT_EQ(report.moved, 1u);
+    EXPECT_TRUE(observer_.skipped.empty());
     EXPECT_FALSE(ns.eviction_index().Scan(Clock::now())->Next().has_value());
 }
 

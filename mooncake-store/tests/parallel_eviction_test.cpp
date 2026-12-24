@@ -175,9 +175,9 @@ TEST_F(ShardedLeaseIndexTest,
                 return true;
             }
             auto guard = ns_.objects.Write(key);
-            // Rejected at its stale bucket, refiled on lock release, then
-            // admitted at its real due bucket once widened.
-            EXPECT_EQ(cursor->StillAt(*guard, entry), visits != 0);
+            // Refiled in-shard at its stale bucket, then admitted at its real
+            // due bucket once widened.
+            EXPECT_TRUE(cursor->StillAt(*guard, entry));
             ++visits;
             return true;
         };
@@ -190,16 +190,16 @@ TEST_F(ShardedLeaseIndexTest,
                 cursor->VisitRange(0, cursor->Limit(), check);
             } while (cursor->Widen());
         }
-        EXPECT_EQ(visits, 2u);
+        EXPECT_EQ(cursor->Refiled(), 1u);
+        EXPECT_EQ(visits, 1u);
         auto guard = ns_.objects.Write(key);
         guard->TearDown();
     }
 }
 
 // A serial walk reads each bucket as it reaches it, oldest first across the
-// shards, so a key refiled ahead of where the walk stands is met in its turn:
-// a read renewal rejected at its stale rank comes back before the newer
-// bucket, not after the walk.
+// shards, refiling read-renewed entries in-shard so a renewed key is met once
+// at its real due rank before newer buckets in other shards.
 TEST_F(ShardedLeaseIndexTest, ASerialWalkMeetsARefiledKeyInItsTurn) {
     const auto w = metadata::LeaseEvictionIndex::kBucketWidth;
     PublishAt("renewed", now_ - 10 * w);
@@ -223,16 +223,14 @@ TEST_F(ShardedLeaseIndexTest, ASerialWalkMeetsARefiledKeyInItsTurn) {
         const std::string key(entry->keys.front());
         auto guard = ns_.objects.Write(key);
         ASSERT_TRUE(guard);
-        // Rejected at its stale rank, refiled as the lock is let go.
-        EXPECT_EQ(cursor->StillAt(*guard, *entry),
-                  key != "renewed" || walk.size() > 1)
-            << key;
+        EXPECT_TRUE(cursor->StillAt(*guard, *entry)) << key;
         walk.push_back(key);
         ranks.push_back(entry->rank);
     }
-    EXPECT_EQ(walk, (std::vector<std::string>{"renewed", "other0", "older",
-                                              "other1", "renewed", "other2",
-                                              "newer", "other3"}));
+    EXPECT_EQ(cursor->Refiled(), 1u);
+    EXPECT_EQ(walk,
+              (std::vector<std::string>{"other0", "older", "other1", "renewed",
+                                        "other2", "newer", "other3"}));
     EXPECT_TRUE(std::is_sorted(ranks.begin(), ranks.end()));
 }
 
@@ -465,6 +463,164 @@ TEST_F(ShardedLeaseIndexTest,
     }
     done.store(true, std::memory_order_relaxed);
     scanner.join();
+    serial_scanner.join();
+    EXPECT_EQ(ns_.objects.ObjectCount(), 64u);
+}
+
+TEST_F(ShardedLeaseIndexTest, GroupReadRenewalRefilesInShardAndCountsMembers) {
+    const auto w = metadata::LeaseEvictionIndex::kBucketWidth;
+    PublishAt("g1", now_ - 10 * w, "grp");
+    PublishAt("g2", now_ - 10 * w, "grp");
+    {
+        auto guard = ns_.objects.Read("g1");
+        ASSERT_TRUE(guard);
+        guard->metadata().ExtendReadLeaseTo(now_ - 2 * w);
+    }
+
+    auto cursor = ns_.eviction_index().ScanRanges(now_, 0);
+    size_t visits = 0;
+    do {
+        cursor->VisitRange(0, cursor->Limit(), [&](const auto& entry) {
+            EXPECT_EQ(entry.keys.size(), 2u);
+            auto guard = ns_.objects.Write(entry.keys.front());
+            EXPECT_TRUE(guard);
+            if (guard) {
+                EXPECT_TRUE(cursor->StillAt(*guard, entry));
+            }
+            ++visits;
+            return true;
+        });
+    } while (cursor->Widen());
+    EXPECT_EQ(cursor->Refiled(), 2u);
+    EXPECT_EQ(visits, 1u);
+
+    // Extending past `now_` refiles the whole group out of due buckets with
+    // zero entries yielded.
+    {
+        auto guard = ns_.objects.Read("g2");
+        ASSERT_TRUE(guard);
+        guard->metadata().ExtendReadLeaseTo(now_ + std::chrono::seconds(30));
+    }
+    auto live_scan = ns_.eviction_index().Scan(now_);
+    EXPECT_FALSE(live_scan->Next());
+    EXPECT_EQ(live_scan->Refiled(), 2u);
+}
+
+TEST_F(ShardedLeaseIndexTest,
+       ConcurrentInShardRefileTearDownAndLeaseRenewalsAreRaceFree) {
+    const auto w = metadata::LeaseEvictionIndex::kBucketWidth;
+    for (int i = 0; i < 48; ++i) {
+        PublishAt("s" + std::to_string(i), now_ - 20 * w);
+    }
+    for (int g = 0; g < 8; ++g) {
+        PublishAt("g" + std::to_string(g) + "_a", now_ - 20 * w,
+                  "grp" + std::to_string(g));
+        PublishAt("g" + std::to_string(g) + "_b", now_ - 20 * w,
+                  "grp" + std::to_string(g));
+    }
+
+    std::atomic<bool> done{false};
+    std::vector<std::thread> scanners;
+    for (int t = 0; t < 2; ++t) {
+        scanners.emplace_back([&] {
+            while (!done.load(std::memory_order_relaxed)) {
+                auto cursor = ns_.eviction_index().ScanRanges(now_, 0);
+                do {
+                    cursor->VisitRange(
+                        0, cursor->Limit(), [&](const auto& entry) {
+                            auto guard =
+                                ns_.objects.TryWrite(entry.keys.front());
+                            if (guard) {
+                                (void)cursor->StillAt(*guard, entry);
+                            }
+                            return true;
+                        });
+                } while (cursor->Widen());
+            }
+        });
+    }
+    std::thread serial_scanner([&] {
+        while (!done.load(std::memory_order_relaxed)) {
+            auto cursor = ns_.eviction_index().Scan(now_);
+            while (auto entry = cursor->Next()) {
+                auto guard = ns_.objects.TryWrite(entry->keys.front());
+                if (guard) {
+                    (void)cursor->StillAt(*guard, *entry);
+                }
+            }
+        }
+    });
+
+    std::vector<std::thread> readers;
+    for (int t = 0; t < 4; ++t) {
+        readers.emplace_back([&, t] {
+            for (int i = 0; i < 400; ++i) {
+                const auto deadline = now_ - (15 - (i % 15)) * w;
+                const std::string skey =
+                    "s" + std::to_string((t * 12 + i) % 48);
+                if (auto guard = ns_.objects.Read(skey)) {
+                    guard->metadata().ExtendReadLeaseTo(deadline);
+                }
+                const std::string gkey =
+                    "g" + std::to_string((t * 2 + i) % 8) + "_a";
+                if (auto guard = ns_.objects.Read(gkey)) {
+                    guard->metadata().ExtendReadLeaseTo(deadline);
+                }
+            }
+        });
+    }
+
+    std::vector<std::thread> writers;
+    for (int t = 0; t < 4; ++t) {
+        writers.emplace_back([&, t] {
+            for (int i = 0; i < 200; ++i) {
+                const std::string key = "s" + std::to_string(t * 12 + (i % 12));
+                if (i % 3 == 0) {
+                    // Tear down and republish in place under one write guard.
+                    auto guard = ns_.objects.Write(key);
+                    if (guard) {
+                        guard->TearDown();
+                        std::vector<Replica> replicas;
+                        replicas.emplace_back(allocator_->allocate(128),
+                                              ReplicaStatus::COMPLETE);
+                        (void)guard->Publish(UUID{1, 2}, Clock::time_point{},
+                                             128, std::move(replicas),
+                                             std::nullopt, false,
+                                             ObjectDataType::UNKNOWN, "");
+                        guard->metadata().SetLeaseDeadline(now_ - 20 * w);
+                    }
+                } else if (i % 3 == 1) {
+                    // Tear down and republish across separate guards.
+                    {
+                        auto guard = ns_.objects.Write(key);
+                        if (guard) {
+                            guard->TearDown();
+                        }
+                    }
+                    PublishAt(key, now_ - 20 * w);
+                } else {
+                    // Update rank directly under write lock (races with
+                    // in-shard refile updating atomic SlotEvictionState::rank).
+                    auto guard = ns_.objects.Write(key);
+                    if (guard) {
+                        guard->metadata().SetLeaseDeadline(now_ -
+                                                           (18 - (i % 10)) * w);
+                    }
+                }
+            }
+        });
+    }
+
+    for (auto& r : readers) {
+        r.join();
+    }
+    for (auto& w_thread : writers) {
+        w_thread.join();
+    }
+    done.store(true, std::memory_order_relaxed);
+    for (auto& s : scanners) {
+        s.join();
+    }
     serial_scanner.join();
     EXPECT_EQ(ns_.objects.ObjectCount(), 64u);
 }
@@ -1054,6 +1210,7 @@ TEST_F(ParallelEvictorNativeTest,
     }
     eviction::Evictor evictor(namespaces_, policy_, reclaimer_, {}, 4);
     auto report = evictor.Run(eviction::Scope::All(), {.target_ratio = .5});
+    EXPECT_EQ(report.visited, 0u);
     EXPECT_EQ(report.evicted_objects, 0u);
     EXPECT_EQ(report.moved, 50u);
     EXPECT_EQ(report.scan_waves, 1u);

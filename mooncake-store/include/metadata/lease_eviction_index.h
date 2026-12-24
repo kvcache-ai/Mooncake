@@ -100,6 +100,7 @@ class LeaseEvictionIndex final : public EvictionIndex {
     class SerialCursor;
 
     void OnRead(const route::ReadGuard& guard) override;
+    void OnBeforeTearDown(const route::WriteGuard& guard) override;
     void OnWrite(const route::WriteGuard& guard) override;
 
     // Symmetric shard-locking entry points for the three write cases:

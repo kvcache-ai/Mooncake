@@ -193,15 +193,13 @@ TEST_F(LeaseEvictionIndexTest, AReadLeavesTheKeyAndStillAtCatchesIt) {
     Publish("k", t0_);
     Publish("unmoved", t0_);
 
-    // A read extends the lease without a write lock, so the key stays filed
-    // at its old deadline.
+    // A read extends the lease without a write lock; scanning refiles "k"
+    // directly inside its shard without yielding it.
     {
         auto guard = ns_.objects.Read("k");
         ASSERT_TRUE(guard.has_value());
         SetDeadline(guard->metadata(), t0_ + seconds(10));
     }
-    // Under the write lock the cursor sees "k" moved on; releasing that lock
-    // files it at its real deadline.
     auto cursor = ns_.eviction_index().Scan(t0_ + seconds(1));
     size_t entries = 0;
     while (auto entry = cursor->Next()) {
@@ -210,12 +208,34 @@ TEST_F(LeaseEvictionIndexTest, AReadLeavesTheKeyAndStillAtCatchesIt) {
         const std::string key(entry->keys.front());
         auto guard = ns_.objects.Write(key);
         ASSERT_TRUE(guard.has_value());
-        EXPECT_EQ(cursor->StillAt(*guard, *entry), key == "unmoved");
+        EXPECT_EQ(key, "unmoved");
+        EXPECT_TRUE(cursor->StillAt(*guard, *entry));
     }
-    EXPECT_EQ(entries, 2u);
+    EXPECT_EQ(entries, 1u);
+    EXPECT_EQ(cursor->Refiled(), 1u);
     EXPECT_EQ(DueKeys(t0_ + seconds(1)), std::vector<std::string>{"unmoved"});
     EXPECT_EQ(DueKeys(t0_ + seconds(11)),
               (std::vector<std::string>{"unmoved", "k"}));
+
+    // A read renewal that arrives after the bucket is copied is still caught
+    // by StillAt() under the write lock and refiled on release.
+    auto post_copy = ns_.eviction_index().Scan(t0_ + seconds(1));
+    const auto copied = post_copy->Next();
+    ASSERT_TRUE(copied.has_value());
+    EXPECT_EQ(copied->keys.front(), "unmoved");
+    {
+        auto guard = ns_.objects.Read("unmoved");
+        ASSERT_TRUE(guard.has_value());
+        SetDeadline(guard->metadata(), t0_ + seconds(20));
+    }
+    {
+        auto guard = ns_.objects.Write("unmoved");
+        ASSERT_TRUE(guard.has_value());
+        EXPECT_FALSE(post_copy->StillAt(*guard, *copied));
+    }
+    EXPECT_TRUE(DueKeys(t0_ + seconds(1)).empty());
+    EXPECT_EQ(DueKeys(t0_ + seconds(21)),
+              (std::vector<std::string>{"k", "unmoved"}));
 }
 
 class ReadRefiledCrossShardTest : public LeaseEvictionIndexTest,
@@ -241,24 +261,137 @@ TEST_P(ReadRefiledCrossShardTest, VisitsBeforeNewerShardAndBoundsLookahead) {
         const std::string key(entry->keys.front());
         auto guard = ns_.objects.Write(key);
         ASSERT_TRUE(guard.has_value());
-        if (key == "refiled" && ++refiled_visits == 2 &&
-            !with_trailing_bucket) {
-            if (cursor->StillAt(*guard, *entry)) {
-                eligible.push_back(key);
-            }
-            SetDeadline(guard->metadata(), t0_ + seconds(3));
-            continue;
+        if (key == "refiled") {
+            ++refiled_visits;
         }
         if (cursor->StillAt(*guard, *entry)) {
             eligible.push_back(key);
         }
     }
+    EXPECT_EQ(cursor->Refiled(), 1u);
+    EXPECT_EQ(refiled_visits, 1);
+    std::vector<std::string> expected{"refiled", "newer_other"};
+    if (with_trailing_bucket) {
+        expected.push_back("trailing");
+    }
+    EXPECT_EQ(eligible, expected);
+}
+
+TEST_P(ReadRefiledCrossShardTest,
+       PostDeliveryRenewalAfterInShardRefileKeepsCrossShardOrder) {
+    const bool with_trailing_bucket = GetParam();
+    Publish("refiled", t0_);
+    if (with_trailing_bucket) {
+        Publish("trailing", t0_ + seconds(4));
+    }
+    // First read renewal is moved in-shard from t0_ to t0_ + 1s.
+    {
+        auto guard = ns_.objects.Read("refiled");
+        ASSERT_TRUE(guard.has_value());
+        SetDeadline(guard->metadata(), t0_ + seconds(1));
+    }
+    std::thread([&] { Publish("newer_other", t0_ + seconds(3)); }).join();
+
+    auto cursor = ns_.eviction_index().Scan(t0_ + seconds(5));
+    std::vector<std::string> eligible;
+    int refiled_visits = 0;
+    while (auto entry = cursor->Next()) {
+        const std::string key(entry->keys.front());
+        if (key == "refiled" && refiled_visits == 0) {
+            // Second delayed read renewal arrives after bucket t0_ + 1s was
+            // copied for first delivery, moving "refiled" to t0_ + 2s (< 3s).
+            auto read_guard = ns_.objects.Read("refiled");
+            ASSERT_TRUE(read_guard.has_value());
+            SetDeadline(read_guard->metadata(), t0_ + seconds(2));
+        }
+        auto guard = ns_.objects.Write(key);
+        ASSERT_TRUE(guard.has_value());
+        if (key == "refiled") {
+            ++refiled_visits;
+            if (refiled_visits == 2 && !with_trailing_bucket) {
+                if (cursor->StillAt(*guard, *entry)) {
+                    eligible.push_back(key);
+                }
+                // A third move after bounded lookahead must not hold the walk.
+                SetDeadline(guard->metadata(), t0_ + seconds(4));
+                continue;
+            }
+        }
+        if (cursor->StillAt(*guard, *entry)) {
+            eligible.push_back(key);
+        }
+    }
+    EXPECT_EQ(cursor->Refiled(), 1u);
     EXPECT_EQ(refiled_visits, 2);
     std::vector<std::string> expected{"refiled", "newer_other"};
     if (with_trailing_bucket) {
         expected.push_back("trailing");
     }
     EXPECT_EQ(eligible, expected);
+}
+
+TEST_F(LeaseEvictionIndexTest,
+       GroupNoOpWriteAfterInShardRefilePreservesPostDeliveryOrder) {
+    PublishInGroup("g1", "grp", t0_);
+    PublishInGroup("g2", "grp", t0_);
+    // Extend group lease so bucket t0_ refiles it in-shard to t0_ + 2s.
+    {
+        auto guard = ns_.objects.Read("g1");
+        ASSERT_TRUE(guard.has_value());
+        SetDeadline(guard->metadata(), t0_ + seconds(2));
+    }
+    // Place an anchor at t0_ + 1s so the cursor stops after refiling t0_ and
+    // before delivering t0_ + 2s, and a newer key at t0_ + 4s on another shard.
+    std::thread([&] {
+        Publish("anchor", t0_ + seconds(1));
+        Publish("newer_other", t0_ + seconds(4));
+    }).join();
+
+    auto cursor = ns_.eviction_index().Scan(t0_ + seconds(5));
+    // First Next() refiles "grp" in-shard from t0_ -> t0_ + 2s and yields
+    // "anchor" at t0_ + 1s.
+    const auto first = cursor->Next();
+    ASSERT_TRUE(first.has_value());
+    EXPECT_EQ(first->keys.front(), "anchor");
+    EXPECT_EQ(cursor->Refiled(), 2u);
+
+    // Before t0_ + 2s is delivered, a member write guard runs OnWrite ->
+    // UpdateRank -> Group::MoveTo(t0_ + 2s) equal-rank no-op.
+    {
+        auto guard = ns_.objects.Write("g1");
+        ASSERT_TRUE(guard.has_value());
+    }
+
+    // Next() delivers "grp" at t0_ + 2s; simulate delayed read renewal to
+    // t0_ + 3s (< 4s) before StillAt().
+    const auto second = cursor->Next();
+    ASSERT_TRUE(second.has_value());
+    ASSERT_EQ(second->keys.size(), 2u);
+    {
+        auto guard = ns_.objects.Read("g2");
+        ASSERT_TRUE(guard.has_value());
+        SetDeadline(guard->metadata(), t0_ + seconds(3));
+    }
+    {
+        auto guard = ns_.objects.Write("g1");
+        ASSERT_TRUE(guard.has_value());
+        EXPECT_FALSE(cursor->StillAt(*guard, *second));
+    }
+
+    // Because the no-op MoveTo preserved in_shard_refiled_, the cursor must
+    // revisit "grp" at t0_ + 3s before yielding "newer_other" at t0_ + 4s.
+    const auto third = cursor->Next();
+    ASSERT_TRUE(third.has_value());
+    EXPECT_EQ(third->keys.size(), 2u);
+    {
+        auto guard = ns_.objects.Write("g1");
+        ASSERT_TRUE(guard.has_value());
+        EXPECT_TRUE(cursor->StillAt(*guard, *third));
+    }
+    const auto fourth = cursor->Next();
+    ASSERT_TRUE(fourth.has_value());
+    EXPECT_EQ(fourth->keys.front(), "newer_other");
+    EXPECT_FALSE(cursor->Next().has_value());
 }
 
 INSTANTIATE_TEST_SUITE_P(WithAndWithoutTrailingBucket,
@@ -597,9 +730,10 @@ TEST_F(SoftPinDeferringIndexTest, ASoftPinThatRanOutLeavesTheKeyDue) {
         walked.insert(key);
         auto guard = ns_.objects.Write(key);
         ASSERT_TRUE(guard.has_value());
-        EXPECT_EQ(cursor->StillAt(*guard, *entry), key == "cleared") << key;
+        EXPECT_TRUE(cursor->StillAt(*guard, *entry)) << key;
     }
-    EXPECT_EQ(walked, (std::set<std::string>{"cleared", "read"}));
+    EXPECT_EQ(walked, (std::set<std::string>{"cleared"}));
+    EXPECT_EQ(cursor->Refiled(), 1u);
     EXPECT_EQ(DueKeys(later), std::vector<std::string>{"cleared"});
     EXPECT_EQ(DueKeys(t0_ + seconds(16)),
               (std::vector<std::string>{"cleared", "read"}));
