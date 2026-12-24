@@ -135,35 +135,17 @@ class BatchErrorLogSampler {
 
 template <typename Request>
 void BindWeightRequestTenant(Request& request, const TenantId& tenant_id) {
-    if constexpr (requires { request.identity.tenant_id; }) {
+    if constexpr (requires { request.base_identity.tenant_id; }) {
+        request.base_identity.tenant_id = tenant_id.value();
+        request.target_identity.tenant_id = tenant_id.value();
+        if constexpr (requires { request.import.identity.tenant_id; }) {
+            request.import.identity.tenant_id = tenant_id.value();
+        }
+    } else if constexpr (requires { request.identity.tenant_id; }) {
         request.identity.tenant_id = tenant_id.value();
     } else {
         request.tenant_id = tenant_id.value();
     }
-}
-
-void BindWeightRequestTenant(BeginWeightUpsertRequest& request,
-                             const TenantId& tenant_id) {
-    request.base_identity.tenant_id = tenant_id.value();
-    request.target_identity.tenant_id = tenant_id.value();
-    request.import.identity.tenant_id = tenant_id.value();
-}
-
-void BindWeightRequestTenant(CommitWeightUpsertRequest& request,
-                             const TenantId& tenant_id) {
-    request.base_identity.tenant_id = tenant_id.value();
-    request.target_identity.tenant_id = tenant_id.value();
-}
-
-void BindWeightRequestTenant(AbortWeightUpsertRequest& request,
-                             const TenantId& tenant_id) {
-    request.base_identity.tenant_id = tenant_id.value();
-    request.target_identity.tenant_id = tenant_id.value();
-}
-
-void BindWeightRequestTenant(GetWeightLineageRequest& request,
-                             const TenantId& tenant_id) {
-    request.identity.tenant_id = tenant_id.value();
 }
 
 template <typename Request, typename Fn>
