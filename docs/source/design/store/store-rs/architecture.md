@@ -74,19 +74,18 @@ This keeps object route lookups on the authority mesh and off the metadata hot p
 `mooncake-store-route` owns the route-control request semantics. It defines the
 route control request/response envelope, dispatches inbound route-authority
 requests to the local authority service, and turns outbound transport replies
-back into route lookup/CAS/list results. `mooncake-store-client` owns the
-control-plane transport implementation: tonic channels, control streams,
-unary fallback, timeouts, and protobuf encoding. Non-route control services
-such as allocator, eviction, and migration remain in `mooncake-store-client`.
+back into route lookup/CAS/list results. `mooncake-store-peer-rpc` owns the
+Tonic transport, streams, timeouts and protobuf codecs. The client binds its
+allocator, eviction and migration implementations to the peer service traits.
 Client maintenance flows that already know the affected object key, including
 drain, migration, and shrink, update object routes through the same
 `RouteOperations` CRUD/CAS facade as put, get, delete, and exist paths. They do
 not write directly to selected route authorities.
 
-The route crate is split into three route-specific layers:
+Route operations use the following components:
 
 - `shim`: public object route operation and integration shim, including `RouteOperations`, `build_route_directory`, hit reporting, and authority/membership contracts
-- `table`: single-authority local route table storage, CAS, and indexes
+- `mooncake-store-authority`: single-authority storage, CAS, delete markers and reverse indexes
 - `mesh`: distributed route-authority protocol, including Embedded WRH selection, primary CAS, mirror/repair/fallback, local authority binding, and per-authority table registration
 
 Each route authority maintains an exact `replica owner -> ordered object key` index. Owner maintenance
@@ -149,6 +148,10 @@ The membership snapshot is runtime cache, not protocol configuration:
 ## Write Path
 
 A write is split into route resolution, allocation, transfer, and route publication.
+For a public put, route publication uses create-only CAS. If concurrent writers
+try to create the same scoped key, the winner publishes its payload. A loser
+releases its reservation and reports a conflict. After deletion, a later create
+can publish a new version of the same key.
 
 For routed batch writes, remote replica transfers are coalesced by tenant and scratch-window
 capacity before route publication. Large same-tenant batches therefore pay one transfer-completion
@@ -315,7 +318,7 @@ the dummy server so it can align and advise its own mapping of the same fd.
 
 Reclaim is explicit and route-aware.
 
-- overwrites schedule release for the old replicas
+- internal route replacements schedule release for the old replicas
 - deletes schedule reclaim after route removal
 - `reclaim_grace_ms` controls scheduled delayed release behavior
 - remote release uses batched allocator RPC
@@ -530,7 +533,9 @@ This preserves compatibility for integrations that expect a dummy client / exter
 |------|------|
 | `crates/mooncake-store-core` | Shared contracts and store model |
 | `crates/mooncake-store-rs-metadata` | Backend implementations for metadata |
-| `crates/mooncake-store-route` | object route table component split into `shim` for public operation/integration facade and metadata adapter, `table` for single-authority local route tables, `mesh` for distributed route-authority protocol, plus `control`, `metrics`, and `util` |
+| `crates/mooncake-store-lifecycle` | Node lifecycle, lease updates and membership snapshots |
+| `crates/mooncake-store-route` | Object route operations, metadata directory and distributed authority mesh |
+| `crates/mooncake-store-authority` | Single-authority route table and versioned indexes |
 | `crates/mooncake-store-client/src/client/mod.rs` | `StoreClient` assembly and module composition |
 | `crates/mooncake-store-client/src/client/builder.rs` | builder defaults, lease publication, membership prewarm |
 | `crates/mooncake-store-client/src/client/runtime_core.rs` | runtime lookup, placement, lifecycle, allocator helpers |
@@ -540,9 +545,9 @@ This preserves compatibility for integrations that expect a dummy client / exter
 | `crates/mooncake-store-client/src/client/membership_sync.rs` | background live-client snapshot refresh |
 | `crates/mooncake-store-client/src/client/facade.rs` | Mooncake-compatible surface methods |
 | `crates/mooncake-store-client/src/route_directory.rs` | route crate adapters for membership snapshots, local authority binding, and metrics |
-| `crates/mooncake-store-client/src/control_plane/mod.rs` | control-plane module entry and exports |
-| `crates/mooncake-store-client/src/control_plane/client.rs` | protobuf RPC client and stream-session reuse |
-| `crates/mooncake-store-client/src/control_plane/server.rs` | protobuf RPC server and dispatch |
+| `crates/mooncake-store-peer-rpc/src/lib.rs` | control-plane module entry and exports |
+| `crates/mooncake-store-peer-rpc/src/client.rs` | protobuf RPC client and stream-session reuse |
+| `crates/mooncake-store-peer-rpc/src/server.rs` | protobuf RPC server and dispatch |
 | `crates/mooncake-store-client/src/memory.rs` | local memory and segment tracking |
 | `crates/mooncake-store-client/src/transport.rs` | transfer submission helpers |
 | `crates/mooncake-store-rs-runtime/src/config.rs` | compatibility setup configuration shared by the Python runtime and CLI |

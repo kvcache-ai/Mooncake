@@ -15,6 +15,8 @@
 #include "transport/rdma_transport/rdma_transport.h"
 
 #include <glog/logging.h>
+#include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -22,6 +24,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdlib>
@@ -344,8 +347,8 @@ void RdmaTransport::recordClassicCongestionControlMode(
 #endif
 
 RdmaTransport::~RdmaTransport() {
-    notify_running_.store(false, std::memory_order_release);
-    if (notify_worker_.joinable()) notify_worker_.join();
+    stopNotifyWorker();
+    if (notify_wakeup_fd_ >= 0) close(notify_wakeup_fd_);
 #ifdef CONFIG_USE_BATCH_DESC_SET
     for (auto &entry : batch_desc_set_) delete entry.second;
     batch_desc_set_.clear();
@@ -414,19 +417,75 @@ int RdmaTransport::install(std::string &local_server_name,
                     [](const auto &context) {
                         return context->nativeNotifyEnabled();
                     })) {
+        // Without it the worker stops when its wait times out.
+        notify_wakeup_fd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
         notify_running_.store(true, std::memory_order_release);
         notify_worker_ = std::thread(&RdmaTransport::notifyWorkerThread, this);
     }
     return 0;
 }
 
+void RdmaTransport::stopNotifyWorker() {
+    notify_running_.store(false, std::memory_order_release);
+    const uint64_t one = 1;
+    if (notify_wakeup_fd_ >= 0 &&
+        write(notify_wakeup_fd_, &one, sizeof(one)) < 0)
+        PLOG(WARNING) << "Failed to wake the notification worker";
+    if (notify_worker_.joinable()) notify_worker_.join();
+}
+
+bool RdmaTransport::waitForNotifyEvents(pollfd *fds, size_t count) {
+    const int ready = poll(fds, count, kNotifyWaitTimeoutMs);
+    // A signal only ends this wait early.
+    if (ready < 0) return errno == EINTR;
+    for (size_t i = 0; ready && i < count; ++i)
+        if (fds[i].revents & ~POLLIN) return false;
+    return true;
+}
+
 void RdmaTransport::notifyWorkerThread() {
+    std::vector<RdmaContext *> contexts;
+    std::vector<pollfd> fds{{notify_wakeup_fd_, POLLIN, 0}};
+    bool event_wait = true;
+    for (const auto &context : context_list_) {
+        if (!context->nativeNotifyEnabled()) continue;
+        contexts.push_back(context.get());
+        // Without a channel on every context the worker polls, as before.
+        auto *channel = context->notifyChannel();
+        event_wait = event_wait && channel;
+        if (channel) fds.push_back({channel->fd, POLLIN, 0});
+    }
+    bool armed = false;
+    // Starts asleep: the window opens with the first completion.
+    auto last_completion = std::chrono::steady_clock::now() - kNotifyPollWindow;
     while (notify_running_.load(std::memory_order_acquire)) {
         int completed = 0;
-        for (const auto &context : context_list_)
+        for (auto *context : contexts)
             completed += std::max(0, context->pollNotificationCq());
-        if (!completed)
+        const auto now = std::chrono::steady_clock::now();
+        if (completed) {
+            last_completion = now;
+            armed = false;
+        } else if (!event_wait || now - last_completion < kNotifyPollWindow) {
             std::this_thread::sleep_for(std::chrono::microseconds(10));
+        } else {
+            bool ok = true;
+            if (!armed) {
+                // The loop polls once more before it sleeps: a completion
+                // queued before its CQ was armed raises no event.
+                for (auto *context : contexts)
+                    ok &= context->armNotificationCq();
+            } else {
+                ok = waitForNotifyEvents(fds.data(), fds.size());
+            }
+            armed = !armed;
+            if (!ok) {
+                // A CQ that cannot be armed, or a wait that failed.
+                LOG(WARNING) << "RDMA notification worker cannot wait for CQ "
+                                "events and polls";
+                event_wait = false;
+            }
+        }
     }
 }
 
@@ -1770,6 +1829,8 @@ int RdmaTransport::allocateLocalSegmentID() {
         device_desc.name = entry->deviceName();
         device_desc.lid = entry->lid();
         device_desc.gid = entry->gid();
+        device_desc.dct_num = entry->dctNum();
+        device_desc.dc_key = entry->dcKey();
         desc->devices.push_back(device_desc);
     }
     desc->topology = *(local_topology_.get());
@@ -1779,8 +1840,8 @@ int RdmaTransport::allocateLocalSegmentID() {
 }
 
 int RdmaTransport::refreshLocalDeviceDesc(const std::string &device_name,
-                                          uint32_t lid,
-                                          const std::string &gid) {
+                                          uint32_t lid, const std::string &gid,
+                                          uint32_t dct_num, uint64_t dc_key) {
     std::lock_guard<std::mutex> guard(local_desc_lock_);
     auto original_desc = metadata_->getSegmentDescByID(LOCAL_SEGMENT_ID);
     if (!original_desc) {
@@ -1792,6 +1853,8 @@ int RdmaTransport::refreshLocalDeviceDesc(const std::string &device_name,
         if (device.name != device_name) continue;
         device.lid = lid;
         device.gid = gid;
+        device.dct_num = dct_num;
+        device.dc_key = dc_key;
         metadata_->addLocalSegment(LOCAL_SEGMENT_ID, local_server_name_,
                                    std::move(updated_desc));
         int ret = metadata_->updateLocalSegmentDesc();
@@ -1990,6 +2053,8 @@ Status RdmaTransport::submitTransferTask(
         target_segment_descs;
     auto local_segment_desc = metadata_->getSegmentDescByID(LOCAL_SEGMENT_ID);
     assert(local_segment_desc.get());
+    // One per local device, only for a submission that takes several flushes.
+    std::vector<LastPeerDevice> last_peer_devices;
     const auto &local_hca_list = local_segment_desc->topology.getHcaList();
     auto nic_hint_name = [&local_hca_list](int nic_hint) -> std::string_view {
         if (nic_hint < 0 ||
@@ -2008,7 +2073,9 @@ Status RdmaTransport::submitTransferTask(
         for (size_t dev = 0; dev < slices_by_device.size(); ++dev) {
             auto &bucket = slices_by_device[dev];
             if (bucket.empty()) continue;
-            context_list_[dev]->submitPostSend(bucket);
+            context_list_[dev]->submitPostSend(
+                bucket,
+                last_peer_devices.empty() ? nullptr : &last_peer_devices[dev]);
             bucket.clear();
         }
         pending_slice_count = 0;
@@ -2205,6 +2272,9 @@ Status RdmaTransport::submitTransferTask(
             slice->rdma.dest_addr = request.target_offset + offset;
             slice->rdma.retry_cnt = request.advise_retry_cnt;
             slice->rdma.max_retry_cnt = kMaxRetryCount;
+            slice->rdma.endpoint = nullptr;
+            slice->rdma.dc_target = nullptr;
+            slice->rdma.auto_gid_token = {};
             slice->task = &task;
             slice->target_id = request.target_id;
             slice->status = Slice::PENDING;
@@ -2367,13 +2437,31 @@ Status RdmaTransport::submitTransferTask(
 
             // Flush prepared slices so TE worker post can overlap with slice
             // preparation
-            if (++pending_slice_count >= kSubmitWatermark)
+            if (++pending_slice_count >= kSubmitWatermark) {
+                // Picking a peer HCA again at every flush would advance the
+                // peer's round-robin counter several times per submission.
+                if (local_segment_desc->topology.isRoundRobin())
+                    last_peer_devices.resize(context_list_.size());
                 flush_pending_slices();
+            }
         }
     }
 
     flush_pending_slices();
     return Status::OK();
+}
+
+void RdmaTransport::synchronizePosts() const {
+    // The worker holds its lifecycle lock from the final cancellation check
+    // through ibv_post_send. An earlier post has left by the time we acquire
+    // the lock. A later one observes cancellation via the same lock. Cover
+    // every source RNIC because a retry can move between workers.
+    for (const auto &context : context_list_) {
+        if (!context) continue;
+        for (const auto &gate : context->endpoint_lifecycle_locks_) {
+            std::lock_guard<std::mutex> lock(*gate);
+        }
+    }
 }
 
 Status RdmaTransport::getTransferStatus(BatchID batch_id,
@@ -2504,6 +2592,15 @@ int RdmaTransport::onSetupRdmaConnections(const HandShakeDesc &peer_desc,
         local_desc.reply_msg =
             "Local RDMA context not found for handshake NIC: " + local_nic_name;
         return ERR_INVALID_ARGUMENT;
+    }
+
+    if (context->dcEnabled() && !peer_desc.ctrl_channel) {
+        local_desc.reply_msg =
+            "Local RDMA context " + local_nic_name +
+            " is running in RDMA DC mode and rejects RC connection handshake";
+        LOG(WARNING) << "[Handshake] " << local_desc.reply_msg << " from "
+                     << peer_desc.local_nic_path;
+        return ERR_NOT_IMPLEMENTED;
     }
 
     // Use existing endpoint or create new one.

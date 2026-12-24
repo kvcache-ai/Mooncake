@@ -64,6 +64,8 @@ class TransferMetadata {
         uint32_t lid{0};
         std::string gid;
         std::string eid;  // for ub
+        uint32_t dct_num{0};
+        uint64_t dc_key{0};
 
         bool operator==(const DeviceDesc &other) const = default;
     };
@@ -113,6 +115,8 @@ class TransferMetadata {
         uint64_t devicePort{0};
         uint64_t pid{0};
         std::vector<std::string> endpoints;
+        std::vector<int32_t> endpoint_physical_ids;
+        std::string boot_id;
 
         bool operator==(const RankInfoDesc &other) const = default;
     };
@@ -399,7 +403,6 @@ class TransferMetadata {
     std::string getFullMetadataKey(const std::string &segment_name) const;
     void startMetadataRefreshPollingIfNeeded();
     void stopMetadataRefreshPollingThread();
-    void metadataRefreshPollingLoop(uint64_t refresh_interval_seconds);
 
     bool p2p_handshake_mode_{false};
     std::string common_key_prefix_;
@@ -431,10 +434,8 @@ class TransferMetadata {
 
     std::shared_ptr<HandShakePlugin> handshake_plugin_;
     std::shared_ptr<MetadataStoragePlugin> storage_plugin_;
-    std::mutex metadata_refresh_mutex_;
-    std::condition_variable metadata_refresh_cv_;
-    std::atomic<bool> should_stop_metadata_refresh_thread_{false};
-    std::thread metadata_refresh_thread_;
+    struct MetadataRefreshPoller;
+    std::unique_ptr<MetadataRefreshPoller> metadata_refresh_poller_;
 };
 
 }  // namespace mooncake

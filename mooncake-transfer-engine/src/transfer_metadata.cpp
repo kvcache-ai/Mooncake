@@ -14,6 +14,8 @@
 
 #include "transfer_metadata.h"
 
+#include "timer_scheduler.h"
+
 #include <json/value.h>
 
 #include <cassert>
@@ -33,6 +35,11 @@
 #include "transfer_metadata_plugin.h"
 
 namespace mooncake {
+
+struct TransferMetadata::MetadataRefreshPoller {
+    TimerScheduler scheduler{1};
+    TimerScheduler::TimerPtr timer;
+};
 // Process-lifetime intern pool for RDMA NIC paths. Entries are never erased
 // so Slice can hold a non-owning pointer without tracking SegmentDesc.
 // Keys include the NIC-path server name (host:port, often an ephemeral RPC
@@ -383,46 +390,42 @@ void TransferMetadata::startMetadataRefreshPollingIfNeeded() {
 
     const auto refresh_interval_seconds =
         config.te_metadata_refresh_interval_seconds;
-    should_stop_metadata_refresh_thread_ = false;
-    metadata_refresh_thread_ = std::thread([this, refresh_interval_seconds]() {
-        metadataRefreshPollingLoop(refresh_interval_seconds);
-    });
+    const auto interval =
+        TimerScheduler::ClampSeconds(refresh_interval_seconds);
+    if (!metadata_refresh_poller_) {
+        metadata_refresh_poller_ = std::make_unique<MetadataRefreshPoller>();
+    } else {
+        metadata_refresh_poller_->scheduler.Stop();
+    }
+    metadata_refresh_poller_->timer =
+        metadata_refresh_poller_->scheduler.CreateTimer(
+            [this, interval](TimerScheduler::Timer &self) {
+                try {
+                    int ret = syncSegmentCache("");
+                    if (ret) {
+                        LOG(WARNING)
+                            << "TE metadata refresh polling failed, ret="
+                            << ret;
+                    }
+                } catch (const std::exception &e) {
+                    LOG(ERROR) << "Exception in TE metadata refresh polling: "
+                               << e.what();
+                } catch (...) {
+                    LOG(ERROR)
+                        << "Unknown exception in TE metadata refresh polling";
+                }
+                self.Enable(interval);
+            });
+    metadata_refresh_poller_->timer->Enable(interval);
+    metadata_refresh_poller_->scheduler.Start();
     LOG(INFO) << "TE metadata refresh polling enabled, interval_seconds="
               << refresh_interval_seconds;
 }
 
 void TransferMetadata::stopMetadataRefreshPollingThread() {
-    should_stop_metadata_refresh_thread_ = true;
-    metadata_refresh_cv_.notify_all();
-    if (metadata_refresh_thread_.joinable()) {
-        metadata_refresh_thread_.join();
-    }
-}
-
-void TransferMetadata::metadataRefreshPollingLoop(
-    uint64_t refresh_interval_seconds) {
-    std::unique_lock<std::mutex> lock(metadata_refresh_mutex_);
-    while (!should_stop_metadata_refresh_thread_) {
-        if (metadata_refresh_cv_.wait_for(
-                lock, std::chrono::seconds(refresh_interval_seconds), [this]() {
-                    return should_stop_metadata_refresh_thread_.load();
-                })) {
-            break;
-        }
-        lock.unlock();
-        try {
-            int ret = syncSegmentCache("");
-            if (ret) {
-                LOG(WARNING)
-                    << "TE metadata refresh polling failed, ret=" << ret;
-            }
-        } catch (const std::exception &e) {
-            LOG(ERROR) << "Exception in TE metadata refresh polling: "
-                       << e.what();
-        } catch (...) {
-            LOG(ERROR) << "Unknown exception in TE metadata refresh polling";
-        }
-        lock.lock();
+    if (metadata_refresh_poller_) {
+        metadata_refresh_poller_->scheduler.Stop();
+        metadata_refresh_poller_->timer.reset();
     }
 }
 
@@ -509,6 +512,11 @@ static int encodeMultiProtocolSegmentDesc(
                 deviceJSON["name"] = device.name;
                 deviceJSON["lid"] = device.lid;
                 deviceJSON["gid"] = device.gid;
+                if (device.dct_num != 0) {
+                    deviceJSON["dct_num"] = device.dct_num;
+                    deviceJSON["dc_key"] =
+                        static_cast<Json::UInt64>(device.dc_key);
+                }
                 devicesJSON.append(deviceJSON);
             }
             segmentJSON["devices"] = devicesJSON;
@@ -624,6 +632,10 @@ int TransferMetadata::encodeSegmentDesc(const SegmentDesc &desc,
             deviceJSON["name"] = device.name;
             deviceJSON["lid"] = device.lid;
             deviceJSON["gid"] = device.gid;
+            if (device.dct_num != 0) {
+                deviceJSON["dct_num"] = device.dct_num;
+                deviceJSON["dc_key"] = static_cast<Json::UInt64>(device.dc_key);
+            }
             devicesJSON.append(deviceJSON);
         }
         segmentJSON["devices"] = devicesJSON;
@@ -740,6 +752,16 @@ int TransferMetadata::encodeSegmentDesc(const SegmentDesc &desc,
             endpointsJSON.append(endpoint);
         }
         rankInfoJSON["endpoints"] = endpointsJSON;
+        if (!desc.rank_info.endpoint_physical_ids.empty()) {
+            Json::Value endpointPhyIdsJSON(Json::arrayValue);
+            for (int32_t phy_id : desc.rank_info.endpoint_physical_ids) {
+                endpointPhyIdsJSON.append(phy_id);
+            }
+            rankInfoJSON["endpointPhyIds"] = endpointPhyIdsJSON;
+        }
+        if (!desc.rank_info.boot_id.empty()) {
+            rankInfoJSON["bootId"] = desc.rank_info.boot_id;
+        }
 
         segmentJSON["rank_info"] = rankInfoJSON;
     } else if (segmentJSON["protocol"] == "nvlink" ||
@@ -891,6 +913,14 @@ decodeMultiProtocolSegmentDesc(Json::Value &segmentJSON,
                     device.name = deviceJSON["name"].asString();
                     device.lid = deviceJSON["lid"].asUInt();
                     device.gid = deviceJSON["gid"].asString();
+                    if (deviceJSON.isMember("dct_num") &&
+                        deviceJSON["dct_num"].isUInt()) {
+                        device.dct_num = deviceJSON["dct_num"].asUInt();
+                    }
+                    if (deviceJSON.isMember("dc_key") &&
+                        deviceJSON["dc_key"].isUInt64()) {
+                        device.dc_key = deviceJSON["dc_key"].asUInt64();
+                    }
                     if (device.name.empty() || device.gid.empty()) {
                         LOG(WARNING) << "Corrupted segment descriptor, name "
                                      << segment_name << " protocol " << proto;
@@ -1091,6 +1121,14 @@ TransferMetadata::decodeSegmentDesc(Json::Value &segmentJSON,
             device.name = deviceJSON["name"].asString();
             device.lid = deviceJSON["lid"].asUInt();
             device.gid = deviceJSON["gid"].asString();
+            if (deviceJSON.isMember("dct_num") &&
+                deviceJSON["dct_num"].isUInt()) {
+                device.dct_num = deviceJSON["dct_num"].asUInt();
+            }
+            if (deviceJSON.isMember("dc_key") &&
+                deviceJSON["dc_key"].isUInt64()) {
+                device.dc_key = deviceJSON["dc_key"].asUInt64();
+            }
             if (device.name.empty() || device.gid.empty()) {
                 LOG(WARNING) << "Corrupted segment descriptor, name "
                              << segment_name << " protocol " << desc->protocol;
@@ -1313,6 +1351,19 @@ TransferMetadata::decodeSegmentDesc(Json::Value &segmentJSON,
                         endpointJSON.asString());
                 }
             }
+        }
+        if (rankInfoJSON.isMember("endpointPhyIds") &&
+            rankInfoJSON["endpointPhyIds"].isArray()) {
+            for (const auto &phyIdJSON : rankInfoJSON["endpointPhyIds"]) {
+                if (phyIdJSON.isInt()) {
+                    desc->rank_info.endpoint_physical_ids.push_back(
+                        phyIdJSON.asInt());
+                }
+            }
+        }
+        if (rankInfoJSON.isMember("bootId") &&
+            rankInfoJSON["bootId"].isString()) {
+            desc->rank_info.boot_id = rankInfoJSON["bootId"].asString();
         }
     } else if (desc->protocol == "cxl") {
         desc->cxl_name = segmentJSON["cxl_name"].asString();
@@ -1773,6 +1824,8 @@ TransferMetadata::getSegmentDescByID(SegmentID segment_id, bool force_update) {
                                              segment_desc)) {
             return old_desc;
         }
+        if (old_desc)
+            segment_desc->topology.continueRoundRobinFrom(old_desc->topology);
         segment_id_to_desc_map_[segment_id] = segment_desc;
         return segment_id_to_desc_map_[segment_id];
     } else {

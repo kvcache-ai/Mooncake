@@ -72,7 +72,7 @@ size_t MasterServiceTestPeer::HttpMetadataCleanupQueueSizeForTesting() const {
 void MasterServiceTestPeer::RunTenantEvictForTesting() {
     // The policy throttles its pass; a test asks for one now.
     service_.tenant_quota_policy_->next_eviction_check_ = {};
-    service_.tenant_quota_policy_->OnMaintenance();
+    service_.RunTenantEviction();
 }
 
 void MasterServiceTestPeer::SetKvTenantEpochTrackingForTesting(bool enabled) {
@@ -244,11 +244,11 @@ void MasterServiceTestPeer::RescheduleDrainJobDeadlineForTesting(
         }
         job = it->second;
     }
-    service.drain_job_deadline_scheduler_.RemoveIf(
+    service.drain_job_deadlines_.RemoveIf(
         [&](const std::weak_ptr<MasterService::DrainJob>& weak_job) {
             return weak_job.lock() == job;
         });
-    service.drain_job_deadline_scheduler_.Schedule(job, deadline);
+    service.drain_job_deadlines_.Schedule(job, deadline);
 }
 
 bool MasterServiceTestPeer::SetPutStartTimeForTesting(

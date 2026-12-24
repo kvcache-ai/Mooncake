@@ -5,6 +5,8 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
+#include <barrier>
 #include <chrono>
 #include <future>
 #include <memory>
@@ -17,6 +19,7 @@
 #include "master_metric_manager.h"
 #include "object_test_helpers.h"
 #include "types.h"
+#include "weight_management.h"
 
 namespace mooncake::test {
 
@@ -211,8 +214,9 @@ TEST_F(MasterServiceSSDTest, PutStartExpires) {
 
     MasterServiceConfig master_config;
     master_config.root_fs_dir = "/mnt/ssd";
-    master_config.put_start_discard_timeout_sec = 3;
-    master_config.put_start_release_timeout_sec = 5;
+    master_config.put_start_discard_timeout_sec = 1;
+    master_config.put_start_release_timeout_sec = 2;
+    master_config.default_kv_lease_ttl = 500;
     std::unique_ptr<MasterService> service_(new MasterService(master_config));
 
     constexpr size_t kReplicaCnt = 2;  // 1 memory replica + 1 disk replica
@@ -236,6 +240,30 @@ TEST_F(MasterServiceSSDTest, PutStartExpires) {
     uint64_t slice_length = value_length;
     ReplicateConfig config;
 
+    const auto wait_until_after = [&](std::chrono::milliseconds duration,
+                                      bool protect_key) {
+        const auto deadline = std::chrono::steady_clock::now() + duration;
+        while (std::chrono::steady_clock::now() < deadline) {
+            // Keep mounted segments alive.
+            auto result = service_->Ping(client_id);
+            EXPECT_TRUE(result.has_value());
+            if (protect_key) {
+                // Protect the key from eviction.
+                auto get_result =
+                    service_->GetReplicaList(key, TenantId::Default());
+                EXPECT_TRUE(get_result.has_value());
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        auto result = service_->Ping(client_id);
+        EXPECT_TRUE(result.has_value());
+        if (protect_key) {
+            auto get_result =
+                service_->GetReplicaList(key, TenantId::Default());
+            EXPECT_TRUE(get_result.has_value());
+        }
+    };
+
     auto test_discard_replica = [&](ReplicaType discard_type) {
         const auto reserve_type = discard_type == ReplicaType::MEMORY
                                       ? ReplicaType::DISK
@@ -256,18 +284,12 @@ TEST_F(MasterServiceSSDTest, PutStartExpires) {
             service_->PutEnd(client_id, key, TenantId::Default(), reserve_type);
         EXPECT_TRUE(put_end_result.has_value());
 
-        // Wait for a while until the put-start expired.
-        for (size_t i = 0; i <= master_config.put_start_discard_timeout_sec;
-             i++) {
-            // Keep mounted segments alive.
-            auto result = service_->Ping(client_id);
-            EXPECT_TRUE(result.has_value());
-            // Protect the key from eviction.
-            auto get_result =
-                service_->GetReplicaList(key, TenantId::Default());
-            EXPECT_TRUE(get_result.has_value());
-            std::this_thread::sleep_for(std::chrono::seconds(1));
-        }
+        // Wait until the put-start expired, with margin for the cleanup
+        // check to observe the timeout.
+        wait_until_after(
+            std::chrono::seconds(master_config.put_start_discard_timeout_sec) +
+                std::chrono::milliseconds(200),
+            /*protect_key=*/true);
 
         // Put key again, should fail because the object has had an completed
         // replica.
@@ -276,18 +298,11 @@ TEST_F(MasterServiceSSDTest, PutStartExpires) {
         EXPECT_FALSE(put_start_result.has_value());
         EXPECT_EQ(put_start_result.error(), ErrorCode::OBJECT_ALREADY_EXISTS);
 
-        // Wait for a while until the discarded replicas are released.
-        for (size_t i = 0; i <= master_config.put_start_release_timeout_sec;
-             i++) {
-            // Keep mounted segments alive.
-            auto result = service_->Ping(client_id);
-            EXPECT_TRUE(result.has_value());
-            // Protect the key from eviction.
-            auto get_result =
-                service_->GetReplicaList(key, TenantId::Default());
-            EXPECT_TRUE(get_result.has_value());
-            std::this_thread::sleep_for(std::chrono::seconds(1));
-        }
+        // Wait until the discarded replicas are released.
+        wait_until_after(
+            std::chrono::seconds(master_config.put_start_release_timeout_sec) +
+                std::chrono::milliseconds(200),
+            /*protect_key=*/true);
 
         // PutEnd must reject a replica discarded after the write expired.
         put_end_result =
@@ -305,12 +320,11 @@ TEST_F(MasterServiceSSDTest, PutStartExpires) {
             EXPECT_TRUE(get_result.value().replicas[0].is_disk_replica());
         }
 
-        // Wait for the key to expire.
-        for (size_t i = 0; i <= DEFAULT_DEFAULT_KV_LEASE_TTL / 1000; i++) {
-            auto result = service_->Ping(client_id);
-            EXPECT_TRUE(result.has_value());
-            std::this_thread::sleep_for(std::chrono::seconds(1));
-        }
+        // Wait for the key's lease to expire.
+        wait_until_after(
+            std::chrono::milliseconds(master_config.default_kv_lease_ttl) +
+                std::chrono::milliseconds(200),
+            /*protect_key=*/false);
         service_->RemoveAll();
     };
 
@@ -394,6 +408,125 @@ TEST_F(MasterServiceSSDTest, EvictDiskReplicaDecrementsFileCacheNums) {
     // mem_cache_nums_ unchanged (MEMORY replica still present).
     EXPECT_EQ(metrics.get_file_cache_nums(), baseline);
     EXPECT_EQ(metrics.get_mem_cache_nums(), baseline_mem + 1);
+}
+
+TEST_F(MasterServiceSSDTest, LocalDiskLeaseVetoesOnlyItsPhysicalBucket) {
+    MasterServiceConfig config;
+    config.offload_config.enable_offload = true;
+    config.default_kv_lease_ttl = 11000;
+    MasterService service(config);
+    const UUID owner = generate_uuid();
+    const auto tenant = TenantId::Default();
+    MountMemoryAndLocalDisk(service, owner, "bucket-node", 0x1800000000);
+    const auto baseline = MasterMetricManager::instance().get_file_cache_nums();
+    for (const auto* key : {"cold", "hot", "other"}) {
+        // A rescan registers a disk-only object without a read lease.
+        StorageObjectMetadata metadata;
+        metadata.data_size = 128;
+        metadata.transport_endpoint = "bucket-node";
+        OffloadTaskItem task{
+            .tenant_id = tenant.value(), .key = key, .size = 128};
+        ASSERT_TRUE(service.NotifyOffloadSuccess(owner, {task}, {metadata}));
+    }
+    auto hits = service.BatchExistKey({"hot"}, tenant);
+    ASSERT_EQ(hits.size(), 1u);
+    ASSERT_TRUE(hits[0].value_or(false));
+
+    auto results = service.BatchEvictLocalDiskBuckets(
+        owner, {"cold", tenant.MakeScopedKey("hot"), "other", "absent"},
+        {2, 2, 4});
+    ASSERT_EQ(results.size(), 3u);
+    ASSERT_FALSE(results[0]);
+    EXPECT_EQ(results[0].error(), ErrorCode::OBJECT_HAS_LEASE);
+    EXPECT_TRUE(results[1]);
+    EXPECT_TRUE(results[2]);
+    EXPECT_TRUE(MasterServiceTestPeer::ReadObject(service, {tenant, "cold"}));
+    EXPECT_TRUE(MasterServiceTestPeer::ReadObject(service, {tenant, "hot"}));
+    EXPECT_FALSE(MasterServiceTestPeer::ReadObject(service, {tenant, "other"}));
+    EXPECT_EQ(MasterMetricManager::instance().get_file_cache_nums(),
+              baseline + 2);
+
+    // The bucket is reclaimable again after expiry, without sleeping.
+    {
+        auto hot = MasterServiceTestPeer::WriteObject(service, {tenant, "hot"});
+        ASSERT_TRUE(hot);
+        hot->metadata().SetLeaseDeadline(
+            std::chrono::system_clock::time_point{});
+    }
+    results = service.BatchEvictLocalDiskBuckets(owner, {"cold", "hot"}, {2});
+    ASSERT_EQ(results.size(), 1u);
+    ASSERT_TRUE(results[0]);
+    EXPECT_EQ(MasterMetricManager::instance().get_file_cache_nums(), baseline);
+}
+
+TEST_F(MasterServiceSSDTest, LocalDiskBucketChecksBoundsOwnerAndFallback) {
+    auto service = CreateSsdAwareOffloadService();
+    const UUID owner = generate_uuid();
+    const auto tenant = TenantId::Default();
+    MountMemoryAndLocalDisk(*service, owner, "bucket-node", 0x1800000000);
+    PutAndOffload(*service, owner, "both", 128, "bucket-node");
+    const auto baseline = MasterMetricManager::instance().get_file_cache_nums();
+    const auto evict = [&](const UUID& client,
+                           const std::vector<std::string>& keys,
+                           const std::vector<uint32_t>& ends) {
+        return service->BatchEvictLocalDiskBuckets(client, keys, ends);
+    };
+    for (const auto& ends :
+         std::vector<std::vector<uint32_t>>{{1, 0, 1}, {1, 2}, {0}}) {
+        auto results = evict(owner, {"both"}, ends);
+        ASSERT_EQ(results.size(), ends.size());
+        for (const auto& result : results) {
+            ASSERT_FALSE(result);
+            EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
+        }
+    }
+    const auto invalid = TenantId("_reserved").MakeScopedKey("both");
+    auto results = evict(owner, {invalid}, {1});
+    ASSERT_EQ(results.size(), 1u);
+    ASSERT_FALSE(results[0]);
+    EXPECT_EQ(results[0].error(), ErrorCode::INVALID_PARAMS);
+    EXPECT_TRUE(evict(generate_uuid(), {"both"}, {1}).at(0));
+    EXPECT_EQ(MasterMetricManager::instance().get_file_cache_nums(), baseline);
+
+    // A live lease can lose the SSD copy if another replica is readable.
+    {
+        auto object =
+            MasterServiceTestPeer::ReadObject(*service, {tenant, "both"});
+        ASSERT_TRUE(object);
+        object->metadata().GrantReadLease(std::chrono::seconds(60));
+    }
+    const auto alias = TenantId("alias").MakeScopedKey("both");
+    ASSERT_TRUE(evict(owner, {alias, "both", alias}, {3}).at(0));
+    EXPECT_EQ(MasterMetricManager::instance().get_file_cache_nums(),
+              baseline - 1);
+    auto replicas = service->GetReplicaList("both", tenant);
+    ASSERT_TRUE(replicas);
+    ASSERT_EQ(replicas->replicas.size(), 1u);
+    EXPECT_TRUE(replicas->replicas.front().is_memory_replica());
+}
+
+TEST_F(MasterServiceSSDTest, LocalDiskBucketNeverTreatsBusyKeyAsAbsent) {
+    auto service = CreateSsdAwareOffloadService();
+    const UUID owner = generate_uuid();
+    MountMemoryAndLocalDisk(*service, owner, "bucket-node", 0x1800000000);
+    PutAndOffload(*service, owner, "a", 128, "bucket-node");
+    PutAndOffload(*service, owner, "b", 128, "bucket-node");
+    auto hold =
+        MasterServiceTestPeer::ReadObject(*service, {TenantId::Default(), "b"});
+    ASSERT_TRUE(hold);
+    auto pending = std::async(std::launch::async, [&] {
+        return service->BatchEvictLocalDiskBuckets(owner, {"a", "b"}, {2});
+    });
+    const auto status = pending.wait_for(std::chrono::seconds(5));
+    hold.reset();
+    ASSERT_EQ(status, std::future_status::ready);
+    auto results = pending.get();
+    ASSERT_EQ(results.size(), 1u);
+    ASSERT_FALSE(results[0]);
+    EXPECT_EQ(results[0].error(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    auto replicas = service->GetReplicaList("a", TenantId::Default());
+    ASSERT_TRUE(replicas);
+    EXPECT_EQ(replicas->replicas.size(), 2u);
 }
 
 // Real-path performance comparison: MasterService PutStart throughput for
@@ -523,10 +656,7 @@ TEST_F(MasterServiceSSDTest,
 class LocalDiskUnmountInterleavingTest : public MasterServiceSSDTest {
    protected:
     static void DeregisterHalf(MasterService& service, const UUID& client_id) {
-        std::unique_lock<std::shared_mutex> snapshot_lock(
-            MasterServiceTestPeer::MasterStateMutex(service));
-        MasterServiceTestPeer::LocalSsdManager(service).UnregisterClient(
-            client_id);
+        MasterServiceTestPeer(service).UnregisterLocalSsdClient(client_id);
     }
 
     static void SweepHalf(MasterService& service, const UUID& client_id) {
@@ -715,6 +845,270 @@ TEST_F(MasterServiceSSDTest, OrderedOffloadsReachTheStoreInPutOrder) {
         }
         EXPECT_EQ(delivered, put_order);
     }
+}
+
+TEST_F(MasterServiceSSDTest,
+       ConcurrentUnmountAndNotifyOffloadSuccessLeavesNoStaleReplicas) {
+    auto service = CreateSsdAwareOffloadService();
+    const UUID client_a = generate_uuid();
+    const std::string segment_a = "concurrent_unmount_a";
+    Segment mem_seg;
+    mem_seg.id = generate_uuid();
+    mem_seg.name = segment_a;
+    mem_seg.base = 0x1600000000;
+    mem_seg.size = 64 * 1024 * 1024;
+    mem_seg.te_endpoint = segment_a;
+    ASSERT_TRUE(service->MountSegment(mem_seg, client_a).has_value());
+
+    constexpr int kRounds = 12;
+    for (int round = 0; round < kRounds; ++round) {
+        ASSERT_TRUE(service->MountLocalDiskSegment(client_a, true).has_value());
+        ASSERT_TRUE(
+            service->ReportSsdCapacity(client_a, 1024 * 1024).has_value());
+
+        const std::string existing_key =
+            "concurrent_existing_" + std::to_string(round);
+        const std::string retained_key =
+            "concurrent_retained_" + std::to_string(round);
+        ReplicateConfig cfg;
+        cfg.replica_num = 1;
+        ASSERT_TRUE(service
+                        ->PutStart(client_a, existing_key, TenantId::Default(),
+                                   512, cfg)
+                        .has_value());
+        ASSERT_TRUE(service
+                        ->PutEnd(client_a, existing_key, TenantId::Default(),
+                                 ReplicaType::MEMORY)
+                        .has_value());
+
+        StorageObjectMetadata md_existing;
+        md_existing.data_size = 512;
+        md_existing.transport_endpoint = segment_a;
+        OffloadTaskItem task_existing{.tenant_id = TenantId::Default().value(),
+                                      .key = existing_key,
+                                      .size = 512};
+
+        StorageObjectMetadata md_retained;
+        md_retained.data_size = 512;
+        md_retained.transport_endpoint = segment_a;
+        OffloadTaskItem task_retained{.tenant_id = TenantId::Default().value(),
+                                      .key = retained_key,
+                                      .size = 512};
+
+        std::barrier sync(2);
+        auto unmount_fut = std::async(std::launch::async, [&] {
+            sync.arrive_and_wait();
+            return service->UnmountLocalDiskSegment(client_a);
+        });
+        auto notify_fut = std::async(std::launch::async, [&] {
+            sync.arrive_and_wait();
+            return service->NotifyOffloadSuccess(client_a,
+                                                 {task_existing, task_retained},
+                                                 {md_existing, md_retained});
+        });
+
+        ASSERT_TRUE(unmount_fut.get().has_value());
+        auto notify_res = notify_fut.get();
+        if (!notify_res.has_value()) {
+            EXPECT_EQ(notify_res.error(), ErrorCode::SEGMENT_NOT_FOUND);
+        }
+
+        // Neither key may retain a stale LOCAL_DISK replica after unmount.
+        auto existing_replicas =
+            service->GetReplicaList(existing_key, TenantId::Default());
+        ASSERT_TRUE(existing_replicas.has_value());
+        for (const auto& rep : existing_replicas->replicas) {
+            if (rep.is_local_disk_replica()) {
+                EXPECT_NE(rep.get_local_disk_descriptor().client_id, client_a);
+            }
+        }
+        auto retained_replicas =
+            service->GetReplicaList(retained_key, TenantId::Default());
+        if (retained_replicas.has_value()) {
+            for (const auto& rep : retained_replicas->replicas) {
+                if (rep.is_local_disk_replica()) {
+                    EXPECT_NE(rep.get_local_disk_descriptor().client_id,
+                              client_a);
+                }
+            }
+        }
+    }
+}
+
+TEST_F(MasterServiceSSDTest, UnmountGateForOneClientDoesNotBlockOtherClients) {
+    auto service = CreateSsdAwareOffloadService();
+    const UUID client_a = generate_uuid();
+    const UUID client_b = generate_uuid();
+    const UUID client_c = generate_uuid();
+
+    MountMemoryAndLocalDisk(*service, client_a, "gate_iso_a", 0x1700000000);
+    MountMemoryAndLocalDisk(*service, client_b, "gate_iso_b", 0x1800000000);
+
+    // Hold client A's mount lock exclusively (simulating an in-progress
+    // mount/unmount deregistration of client A).
+    auto mount_lock_a =
+        MasterServiceTestPeer::LocalSsdMountLock(*service).LockExclusive(
+            client_a);
+
+    auto notify_b = std::async(std::launch::async, [&] {
+        PutAndOffload(*service, client_b, "gate_iso_b_key", 512, "gate_iso_b");
+    });
+    auto mount_c = std::async(std::launch::async, [&] {
+        return service->MountLocalDiskSegment(client_c, true, "cold-c:9000");
+    });
+
+    ASSERT_EQ(std::future_status::ready,
+              notify_b.wait_for(std::chrono::seconds(5)));
+    ASSERT_EQ(std::future_status::ready,
+              mount_c.wait_for(std::chrono::seconds(5)));
+    notify_b.get();
+    EXPECT_TRUE(mount_c.get().has_value());
+
+    // Client A's NotifyOffloadSuccess waits until client A's mount lock is
+    // released.
+    StorageObjectMetadata md_a;
+    md_a.data_size = 512;
+    md_a.transport_endpoint = "gate_iso_a";
+    OffloadTaskItem task_a{.tenant_id = TenantId::Default().value(),
+                           .key = "gate_iso_a_key",
+                           .size = 512};
+    std::promise<void> a_started;
+    auto notify_a = std::async(std::launch::async, [&] {
+        a_started.set_value();
+        return service->NotifyOffloadSuccess(client_a, {task_a}, {md_a});
+    });
+    a_started.get_future().wait();
+    EXPECT_EQ(std::future_status::timeout,
+              notify_a.wait_for(std::chrono::milliseconds(50)));
+
+    {
+        auto drop = std::move(mount_lock_a);
+    }
+    ASSERT_EQ(std::future_status::ready,
+              notify_a.wait_for(std::chrono::seconds(5)));
+    EXPECT_TRUE(notify_a.get().has_value());
+}
+
+TEST_F(MasterServiceSSDTest, ColdPutRechecksEndpointAfterMountChange) {
+    auto service = CreateSsdAwareOffloadService();
+    const UUID first{1, 1}, blocker{1, 2}, owner{1, 3};
+    for (const auto& client : {first, blocker, owner}) {
+        ASSERT_TRUE(service->MountLocalDiskSegment(client, true, "old"));
+    }
+    ASSERT_TRUE(service->ReportSsdCapacity(owner, 400));
+    const std::vector<WeightAffinityMappingEntry> layout{{"key", 400, "key"}};
+    auto importing = service->BeginWeightImport({
+        .identity = {"default", "test", "model", "rev", 1},
+        .payload_group_id = {},
+        .expected_payload_count = 1,
+        .expected_logical_bytes = 400,
+        .policy = WeightStoragePolicy{.preferred_residency =
+                                          WeightResidencyState::COLD},
+        .affinity_summary = {.affinity_count = 1,
+                             .affinity_digest =
+                                 ComputeWeightAffinityMappingSha256(layout)},
+        .payload_layout = layout,
+    });
+    ASSERT_TRUE(importing.has_value());
+    ReplicateConfig config;
+    config.data_type = ObjectDataType::WEIGHT;
+    config.group_ids =
+        std::vector<std::string>{importing->manifest.payload_group_id};
+    config.residency_affinity_ids = std::vector<std::string>{"key"};
+
+    // PutStart acquires sessions in UUID order. Once it holds the first
+    // session, discovery is complete but it cannot yet reach the only owner
+    // with capacity. Change that owner's mount in this window.
+    auto& sessions = MasterServiceTestPeer::ClientSessions(*service);
+    const auto first_slot =
+        ClientSessionRegistryTestPeer::FindSlot(sessions, first);
+    const auto blocker_slot =
+        ClientSessionRegistryTestPeer::FindSlot(sessions, blocker);
+    ASSERT_TRUE(first_slot);
+    ASSERT_TRUE(blocker_slot);
+    auto put_during = [&](auto change_mount) {
+        auto gate = blocker_slot->AcquireExclusive();
+        auto put = std::async(std::launch::async, [&] {
+            return service->PutStart(owner, "key", TenantId::Default(), 400,
+                                     config);
+        });
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (first_slot->AcquireExclusive(/*try_lock=*/true) &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+        EXPECT_FALSE(first_slot->AcquireExclusive(/*try_lock=*/true));
+        change_mount();
+        gate.reset();
+        return put.get();
+    };
+
+    auto revoked = put_during([&] {
+        ASSERT_TRUE(service->UnmountLocalDiskSegment(owner));
+        ASSERT_TRUE(service->MountLocalDiskSegment(owner, true, ""));
+        ASSERT_TRUE(service->ReportSsdCapacity(owner, 400));
+    });
+    ASSERT_FALSE(revoked.has_value());
+    EXPECT_EQ(revoked.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+    auto usage =
+        MasterServiceTestPeer::LocalSsdManager(*service).GetUsage(owner);
+    ASSERT_TRUE(usage.has_value());
+    EXPECT_EQ(usage->used_bytes, 0);
+
+    ASSERT_TRUE(service->MountLocalDiskSegment(owner, true, "old"));
+    auto updated = put_during([&] {
+        ASSERT_TRUE(service->MountLocalDiskSegment(owner, true, "new"));
+    });
+    ASSERT_TRUE(updated.has_value());
+    ASSERT_EQ(updated->size(), 1u);
+    ASSERT_TRUE(updated->front().is_local_disk_replica());
+    EXPECT_EQ(updated->front().get_local_disk_descriptor().transport_endpoint,
+              "new");
+}
+
+TEST_F(MasterServiceSSDTest,
+       ConcurrentColdWriteEndpointSnapshotAndMountUnmountIsSafe) {
+    auto service = CreateSsdAwareOffloadService();
+    constexpr size_t kClients = 4;
+    std::vector<UUID> clients(kClients);
+    for (size_t i = 0; i < kClients; ++i) {
+        clients[i] = generate_uuid();
+    }
+
+    std::atomic<bool> stop{false};
+    auto mutator = std::async(std::launch::async, [&] {
+        for (int round = 0; round < 50; ++round) {
+            for (size_t i = 0; i < kClients; ++i) {
+                ASSERT_TRUE(
+                    service
+                        ->MountLocalDiskSegment(clients[i], true,
+                                                "cold-ep-" + std::to_string(i))
+                        .has_value());
+                ASSERT_TRUE(
+                    service->UnmountLocalDiskSegment(clients[i]).has_value());
+            }
+        }
+        stop.store(true, std::memory_order_release);
+    });
+
+    auto reader = std::async(std::launch::async, [&] {
+        const auto& manager = MasterServiceTestPeer::LocalSsdManager(*service);
+        while (!stop.load(std::memory_order_acquire)) {
+            for (const auto& owner : manager.GetWriteEndpointClients()) {
+                if (auto endpoint = manager.GetWriteEndpoint(owner)) {
+                    EXPECT_FALSE(endpoint->empty());
+                }
+                (void)manager.HasClient(owner);
+            }
+        }
+    });
+
+    mutator.get();
+    reader.get();
+    EXPECT_TRUE(MasterServiceTestPeer::LocalSsdManager(*service)
+                    .GetWriteEndpointClients()
+                    .empty());
 }
 
 }  // namespace mooncake::test
