@@ -35,7 +35,7 @@ class P2PClientIntegrationTestBase : public ::testing::Test {
             TransferDirectionMode::REVERSE,
         size_t te_async_poll_worker_num = 32) {
         auto config =
-            P2PClientConfigBuilder::build_p2p_real_client(
+            P2PClientConfigBuilder::BuildP2PRealClient(
                 host_name, "P2PHANDSHAKE", "tcp", std::nullopt, master_address_,
                 R"({"tiers": [{"type": "DRAM", "capacity": 67108864, "priority": 100}]})",
                 /*local_buffer_size=*/0, nullptr, "", rpc_port)
@@ -81,12 +81,12 @@ class P2PClientIntegrationTestBase : public ::testing::Test {
             LOG(ERROR) << "Test client has no local buffer pool";
             throw std::bad_alloc();
         }
-        auto buffer = pool->allocate(size);
+        auto buffer = pool->Allocate(size);
         if (!buffer) {
             LOG(ERROR) << "Failed to allocate test buffer, size=" << size;
             throw std::bad_alloc();
         }
-        auto* ptr = static_cast<char*>(buffer->ptr());
+        auto* ptr = static_cast<char*>(buffer->Ptr());
         buffers_.push_back(std::move(*buffer));
         std::memset(ptr, value, size);
         return {ptr, size};

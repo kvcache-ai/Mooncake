@@ -118,11 +118,11 @@ class RedisElectionHelperTest : public ::testing::Test {
                                         const std::string& error) {
         struct ResetDiagnostics {
             ~ResetDiagnostics() {
-                HAStatusManager::instance().Reset();
+                HAStatusManager::Instance().Reset();
                 P2PMaster::shutdown_requested_.store(false);
             }
         } reset;
-        HAStatusManager::instance().Reset();
+        HAStatusManager::Instance().Reset();
         P2PMaster master(config);
         auto result = std::async(std::launch::async,
                                  [&master] { return master.run_with_ha_(); });
@@ -133,13 +133,13 @@ class RedisElectionHelperTest : public ::testing::Test {
         }
         EXPECT_EQ(completed, std::future_status::ready);
         EXPECT_EQ(result.get(), -1);
-        const auto status = HAStatusManager::instance().Snapshot();
+        const auto status = HAStatusManager::Instance().Snapshot();
         EXPECT_EQ(status.role, role);
         EXPECT_EQ(status.state, "FAILED");
         EXPECT_FALSE(status.snapshot_ready);
         EXPECT_NE(status.last_error.find(error), std::string::npos)
             << status.last_error;
-        const auto doctor = HAStatusManager::instance().GetDoctorReport();
+        const auto doctor = HAStatusManager::Instance().GetDoctorReport();
         const auto failed = std::find_if(
             doctor.issues.begin(), doctor.issues.end(),
             [](const auto& issue) { return issue.code == "HA_FAILED"; });
@@ -150,19 +150,19 @@ class RedisElectionHelperTest : public ::testing::Test {
 
 struct ScopedElectionDiagnostics {
     ScopedElectionDiagnostics() {
-        auto& status = HAStatusManager::instance();
+        auto& status = HAStatusManager::Instance();
         status.Reset();
         status.Configure(true, FLAGS_cluster_id, "10.0.0.2:50051");
         status.SetRoleState("standby", "WATCHING");
     }
-    ~ScopedElectionDiagnostics() { HAStatusManager::instance().Reset(); }
+    ~ScopedElectionDiagnostics() { HAStatusManager::Instance().Reset(); }
 };
 
 static bool WaitForDoctorIssue(const std::string& code) {
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(2);
     do {
-        const auto report = HAStatusManager::instance().GetDoctorReport();
+        const auto report = HAStatusManager::Instance().GetDoctorReport();
         if (std::any_of(
                 report.issues.begin(), report.issues.end(),
                 [&code](const auto& issue) { return issue.code == code; })) {
@@ -228,16 +228,16 @@ TEST_F(RedisElectionHelperTest, MasterRunWithHAFailsWithWrongRedisPassword) {
                                   1, FLAGS_redis_username);
     ASSERT_EQ(ErrorCode::OK, reachable.Connect());
 
-    HAStatusManager::instance().Reset();
+    HAStatusManager::Instance().Reset();
     P2PMaster master(MakeRedisMasterConfig(WrongRedisPassword()));
     EXPECT_EQ(-1, master.run_with_ha_());
-    const auto status = HAStatusManager::instance().Snapshot();
+    const auto status = HAStatusManager::Instance().Snapshot();
     EXPECT_EQ(status.role, "starting");
     EXPECT_EQ(status.state, "FAILED");
-    EXPECT_NE(HAStatusManager::instance().SerializeJson().find(
+    EXPECT_NE(HAStatusManager::Instance().SerializeJson().find(
                   "Failed to initialize P2P master view"),
               std::string::npos);
-    HAStatusManager::instance().Reset();
+    HAStatusManager::Instance().Reset();
 }
 
 TEST_F(RedisElectionHelperTest, MasterRpcStartupFailureSurvivesCleanup) {
@@ -378,7 +378,7 @@ TEST_F(RedisElectionHelperTest, ShouldElectBlocksUntilReady) {
                                FLAGS_redis_username);
     helper.SetShouldElect([&ready] {
         const bool can_elect = ready.load();
-        HAStatusManager::instance().SetElectionReadinessBlocked(
+        HAStatusManager::Instance().SetElectionReadinessBlocked(
             !can_elect, 100, std::nullopt, 10);
         return can_elect;
     });
@@ -396,7 +396,7 @@ TEST_F(RedisElectionHelperTest, ShouldElectBlocksUntilReady) {
     EXPECT_EQ(elected_future.wait_for(std::chrono::milliseconds(300)),
               std::future_status::timeout);
     EXPECT_TRUE(WaitForDoctorIssue("ELECTION_READINESS_BLOCKED"));
-    const auto waiting_report = HAStatusManager::instance().GetDoctorReport();
+    const auto waiting_report = HAStatusManager::Instance().GetDoctorReport();
     EXPECT_EQ(waiting_report.issues.size(), 1u);
     for (const auto& issue : waiting_report.issues) {
         EXPECT_EQ(issue.code, "ELECTION_READINESS_BLOCKED");
@@ -420,7 +420,7 @@ TEST_F(RedisElectionHelperTest, ShouldElectBlocksUntilReady) {
     elect_thread.join();
     EXPECT_GT(version, 0u);
     EXPECT_GT(lease_id, 0);
-    EXPECT_TRUE(HAStatusManager::instance().GetDoctorReport().issues.empty());
+    EXPECT_TRUE(HAStatusManager::Instance().GetDoctorReport().issues.empty());
 }
 
 TEST_F(RedisElectionHelperTest, CancellationClearsOnlyReadinessDiagnostics) {
@@ -429,7 +429,7 @@ TEST_F(RedisElectionHelperTest, CancellationClearsOnlyReadinessDiagnostics) {
                                FLAGS_redis_password, 0, FLAGS_redis_ttl_sec, 1,
                                FLAGS_redis_username);
     helper.SetShouldElect([] {
-        HAStatusManager::instance().SetElectionReadinessBlocked(
+        HAStatusManager::Instance().SetElectionReadinessBlocked(
             true, 100, std::nullopt, 10);
         return false;
     });
@@ -440,14 +440,14 @@ TEST_F(RedisElectionHelperTest, CancellationClearsOnlyReadinessDiagnostics) {
         [&] { helper.ElectLeader("10.0.0.2:50051", version, lease_id); });
     // Use nonfatal assertions until the worker is cancelled and joined.
     EXPECT_TRUE(WaitForDoctorIssue("ELECTION_READINESS_BLOCKED"));
-    HAStatusManager::instance().SetDoctorIssue("ELECTION_FAILED",
+    HAStatusManager::Instance().SetDoctorIssue("ELECTION_FAILED",
                                                "Previous Redis failure");
     helper.CancelElection();
     elect_thread.join();
 
     EXPECT_EQ(version, 0u);
     EXPECT_EQ(lease_id, 0);
-    const auto report = HAStatusManager::instance().GetDoctorReport();
+    const auto report = HAStatusManager::Instance().GetDoctorReport();
     ASSERT_EQ(report.issues.size(), 1u);
     EXPECT_EQ(report.issues[0].code, "ELECTION_FAILED");
     EXPECT_EQ(report.issues[0].severity, "error");
@@ -655,8 +655,7 @@ TEST_F(RedisElectionHelperTest, ReleaseLeaderReportsRedisErrorAndCanRetry) {
 }
 
 TEST_F(RedisElectionHelperTest, KeepLeaderRenewsTTL) {
-    HAMetricManager::instance().set_election_last_successful_renew_timestamp_ms(
-        0);
+    HAMetricManager::Instance().SetElectionLastSuccessfulRenewTimestampMs(0);
     RedisElectionHelper helper(FLAGS_cluster_id, FLAGS_redis_endpoint,
                                FLAGS_redis_password, 0, FLAGS_redis_ttl_sec, 1,
                                FLAGS_redis_username);
@@ -677,9 +676,9 @@ TEST_F(RedisElectionHelperTest, KeepLeaderRenewsTTL) {
     ViewVersionId got_version = 0;
     EXPECT_EQ(ErrorCode::OK, helper.GetMasterView(got_address, got_version));
     EXPECT_EQ(got_address, master_address);
-    EXPECT_GT(HAMetricManager::instance()
-                  .get_election_last_successful_renew_timestamp_ms(),
-              0);
+    EXPECT_GT(
+        HAMetricManager::Instance().GetElectionLastSuccessfulRenewTimestampMs(),
+        0);
 
     // Cancel keep-alive and join
     helper.CancelKeepAlive();
@@ -888,11 +887,12 @@ TEST(RedisUtilTest, ParseEndpoint) {
     std::string host;
     int port = 0;
 
-    EXPECT_TRUE(RedisUtil::ParseEndpoint("redis.example.com:6379", host, port));
+    EXPECT_TRUE(
+        redis_util::ParseEndpoint("redis.example.com:6379", host, port));
     EXPECT_EQ("redis.example.com", host);
     EXPECT_EQ(6379, port);
 
-    EXPECT_TRUE(RedisUtil::ParseEndpoint("[::1]:6380", host, port));
+    EXPECT_TRUE(redis_util::ParseEndpoint("[::1]:6380", host, port));
     EXPECT_EQ("::1", host);
     EXPECT_EQ(6380, port);
 }
@@ -901,7 +901,7 @@ TEST(RedisUtilTest, RejectsEndpointWithoutExplicitPort) {
     for (const char* endpoint : {"", "127.0.0.1", "[::1]", "::1"}) {
         std::string host;
         int port = 0;
-        EXPECT_FALSE(RedisUtil::ParseEndpoint(endpoint, host, port))
+        EXPECT_FALSE(redis_util::ParseEndpoint(endpoint, host, port))
             << endpoint;
     }
 }
@@ -1070,8 +1070,8 @@ TEST_F(RedisElectionHelperTest, ParseLeaderValueMissingFields) {
 
 TEST_F(RedisElectionHelperTest, KeepLeaderLosesLeadership) {
     const auto before_renew_failures =
-        HAMetricManager::instance().get_election_renew_failures_total();
-    auto& ha_status = HAStatusManager::instance();
+        HAMetricManager::Instance().GetElectionRenewFailuresTotal();
+    auto& ha_status = HAStatusManager::Instance();
     ha_status.Reset();
     ha_status.Configure(true, FLAGS_cluster_id, "test-primary");
     const int short_ttl = 2;
@@ -1109,7 +1109,7 @@ TEST_F(RedisElectionHelperTest, KeepLeaderLosesLeadership) {
     // Should exit promptly (within heartbeat interval + margin), not hang
     EXPECT_LT(elapsed, (short_ttl + 5) * 1000);
     EXPECT_EQ(before_renew_failures + 1,
-              HAMetricManager::instance().get_election_renew_failures_total());
+              HAMetricManager::Instance().GetElectionRenewFailuresTotal());
     EXPECT_NE(ha_status.SerializeDoctorJson().find("LEADERSHIP_LOST"),
               std::string::npos);
     ha_status.Reset();
@@ -1121,7 +1121,7 @@ TEST_F(RedisElectionHelperTest, KeepLeaderLosesLeadership) {
 // forcing WatchLeader to fall through to the pure polling path.
 
 TEST_F(RedisElectionHelperTest, PollLeaderOnceRecordsAndClearsWatchFailure) {
-    auto& ha_status = HAStatusManager::instance();
+    auto& ha_status = HAStatusManager::Instance();
     ha_status.Reset();
     ha_status.Configure(true, FLAGS_cluster_id, "test-standby");
     ha_status.SetRoleState("standby", "WATCHING");
@@ -1458,7 +1458,7 @@ class RedisElectionWatchRetryTest : public RedisElectionHelperTest,
     }
 
     bool watch_failed_() {
-        return HAStatusManager::instance().SerializeDoctorJson().find(
+        return HAStatusManager::Instance().SerializeDoctorJson().find(
                    "ELECTION_WATCH_FAILED") != std::string::npos;
     }
 
@@ -1511,7 +1511,7 @@ class RedisElectionWatchRetryTest : public RedisElectionHelperTest,
 
     uint64_t polling_fallbacks_() {
         std::istringstream metrics(
-            HAMetricManager::instance().serialize_metrics());
+            HAMetricManager::Instance().SerializeMetrics());
         const std::string prefix = "ha_election_polling_fallbacks_total ";
         std::string line;
         while (std::getline(metrics, line)) {
@@ -1532,7 +1532,7 @@ class RedisElectionWatchRetryTest : public RedisElectionHelperTest,
 
     void SetUp() override {
         RedisElectionHelperTest::SetUp();
-        auto& status = HAStatusManager::instance();
+        auto& status = HAStatusManager::Instance();
         status.Reset();
         status.Configure(true, FLAGS_cluster_id, "test-standby");
         status.SetRoleState("standby", "WATCHING");
@@ -1576,7 +1576,7 @@ class RedisElectionWatchRetryTest : public RedisElectionHelperTest,
         if (helper_) helper_->CancelElection();
         if (election_.valid()) election_.get();
         helper_.reset();
-        HAStatusManager::instance().Reset();
+        HAStatusManager::Instance().Reset();
         RedisElectionHelperTest::TearDown();
     }
 
@@ -1630,7 +1630,7 @@ TEST_P(RedisElectionWatchRetryTest, RecoversGetErrorsWithoutNotification) {
     // Reconnecting successfully cannot clear a still-failing GET.
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
     EXPECT_TRUE(watch_failed_());
-    auto& status = HAStatusManager::instance();
+    auto& status = HAStatusManager::Instance();
     EXPECT_NE(status.SerializeDoctorJson().find("WRONGTYPE"),
               std::string::npos);
     status.SetDoctorIssue("OPLOG_READ_FAILED", "independent read failure");

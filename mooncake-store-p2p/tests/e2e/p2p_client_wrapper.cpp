@@ -29,7 +29,7 @@ ClientTestWrapper::CreateClientWrapper(
     std::shared_ptr<P2PClientService> client;
     static constexpr const char* P2P_TIER_CONFIG =
         R"({"tiers": [{"type": "DRAM", "capacity": 67108864, "priority": 100}]})";
-    auto config = P2PClientConfigBuilder::build_p2p_real_client(
+    auto config = P2PClientConfigBuilder::BuildP2PRealClient(
         hostname, metadata_connstring, protocol, device_name,
         master_server_entry, P2P_TIER_CONFIG, local_buffer_size, nullptr, "",
         p2p_client_rpc_port, /*rpc_thread_num=*/2,
@@ -62,12 +62,12 @@ ClientTestWrapper::CreateClientWrapper(
     }
 
     auto register_result = client->RegisterTransferBuffer(
-        allocator->getBase(), local_buffer_size, "cpu:0");
+        allocator->GetBase(), local_buffer_size, "cpu:0");
     ErrorCode error_code =
         register_result.has_value() ? ErrorCode::OK : register_result.error();
     if (error_code != ErrorCode::OK) {
         LOG(ERROR) << "register_local_memory_failed base="
-                   << allocator->getBase() << " size=" << local_buffer_size
+                   << allocator->GetBase() << " size=" << local_buffer_size
                    << ", error=" << error_code;
         return std::nullopt;
     }

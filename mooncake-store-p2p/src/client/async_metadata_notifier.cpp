@@ -414,7 +414,7 @@ void AsyncMetadataNotifier::send_batch_(std::vector<PendingOp>& batch,
                     ec != ErrorCode::REPLICA_ALREADY_EXISTS) {
                     LOG(WARNING) << "BatchSyncRoutes PUBLISH key="
                                  << req.publish_operations[i].key
-                                 << " failed: " << toString(ec);
+                                 << " failed: " << ToString(ec);
                     if (failure_cb_) {
                         failure_cb_(req.publish_operations[i].key,
                                     req.publish_operations[i].segment_id, ec);
@@ -426,13 +426,13 @@ void AsyncMetadataNotifier::send_batch_(std::vector<PendingOp>& batch,
                     LOG(WARNING)
                         << "BatchSyncRoutes WITHDRAW key="
                         << req.withdraw_operations[i].key
-                        << " failed: " << toString(resp.withdraw_results[i]);
+                        << " failed: " << ToString(resp.withdraw_results[i]);
                 }
             }
             return;
         }
         LOG(WARNING) << "BatchSyncRoutes attempt " << attempt
-                     << " failed: " << toString(result.error());
+                     << " failed: " << ToString(result.error());
         if (attempt < MAX_RETRY_COUNT - 1) {
             // Use CV wait instead of sleep so Stop() can interrupt promptly
             auto backoff = std::chrono::milliseconds(100 * (1 << attempt));

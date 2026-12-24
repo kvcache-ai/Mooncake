@@ -15,13 +15,13 @@ class RuntimeConfigStore {
    public:
     RuntimeConfigStore() = default;
 
-    P2PWriteRouteConfig getDefaultWriteConfig() const;
-    P2PReadRouteConfig getDefaultReadConfig() const;
-    Json::Value exportConfig() const;
+    P2PWriteRouteConfig GetDefaultWriteConfig() const;
+    P2PReadRouteConfig GetDefaultReadConfig() const;
+    Json::Value ExportConfig() const;
 
-    bool loadFromJson(const Json::Value& root);
-    bool updateWriteConfig(const Json::Value& json);
-    void updateReadConfig(const Json::Value& json);
+    bool LoadFromJson(const Json::Value& root);
+    bool UpdateWriteConfig(const Json::Value& json);
+    void UpdateReadConfig(const Json::Value& json);
 
    private:
     static bool apply_patch_(P2PWriteRouteConfig& config,

@@ -107,7 +107,7 @@ bool InitializeClient() {
                         std::to_string(capacity_bytes) +
                         ", \"priority\": 10}]}";
     }
-    auto config = P2PClientConfigBuilder::build_p2p_real_client(
+    auto config = P2PClientConfigBuilder::BuildP2PRealClient(
         FLAGS_local_hostname, FLAGS_metadata_connection_string, FLAGS_protocol,
         device_names, FLAGS_master_address, tiered_config, 0, nullptr, "",
         12345,
@@ -184,7 +184,7 @@ bool InitializeClient() {
         std::free(g_worker_buffer_base);
         g_worker_buffer_base = nullptr;
         LOG(ERROR) << "Failed to register local memory: "
-                   << toString(result.error());
+                   << ToString(result.error());
         return false;
     }
 

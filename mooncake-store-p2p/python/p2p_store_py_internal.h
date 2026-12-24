@@ -26,7 +26,7 @@ struct PyTensorInfo {
     TensorMetadata metadata;
     py::object owner;
 
-    bool valid() const {
+    bool Valid() const {
         // Basic size check
         if (data_ptr == 0 && tensor_size != 0) {
             return false;
@@ -263,7 +263,7 @@ inline std::optional<std::vector<PyTensorInfo>> BuildTpShardInfos(
         info.metadata =
             BuildTpShardMetadata(tensor, *chunk, dtype_enum, rank, tp_size,
                                  split_dim, info.tensor_size);
-        if (!info.valid()) {
+        if (!info.Valid()) {
             return std::nullopt;
         }
         infos.push_back(info);

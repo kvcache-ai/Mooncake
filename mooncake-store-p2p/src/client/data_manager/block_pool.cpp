@@ -306,12 +306,12 @@ class DramBlockPoolState final : public BlockPoolState {
         size_t index, size_t usable_size, size_t padded, size_t alignment,
         const std::shared_ptr<BlockPoolState>& self) {
         auto& arena = *arenas_[index];
-        auto raw = arena.allocator->allocate(padded);
+        auto raw = arena.allocator->Allocate(padded);
         if (!raw.has_value()) {
             return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
         }
 
-        char* base = static_cast<char*>(raw->ptr());
+        char* base = static_cast<char*>(raw->Ptr());
         char* aligned = reinterpret_cast<char*>(
             AlignUp(reinterpret_cast<size_t>(base), alignment));
 
@@ -393,7 +393,7 @@ class DramBlockPoolState final : public BlockPoolState {
         }
 
         try {
-            arena->allocator = offset_allocator::OffsetAllocator::create(
+            arena->allocator = offset_allocator::OffsetAllocator::Create(
                 reinterpret_cast<uint64_t>(arena->memory.get()),
                 config.capacity_bytes, config.allocator_init_capacity,
                 config.allocator_max_capacity);
@@ -695,12 +695,12 @@ class SSDBlockPoolState final : public BlockPoolState {
         size_t index, size_t usable_size, size_t padded, size_t alignment,
         const std::shared_ptr<BlockPoolState>& self) {
         auto& device = *devices_[index];
-        auto raw = device.allocator->allocate(padded);
+        auto raw = device.allocator->Allocate(padded);
         if (!raw.has_value()) {
             return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
         }
         const uint64_t aligned_offset =
-            AlignUp(static_cast<size_t>(raw->address()), alignment);
+            AlignUp(static_cast<size_t>(raw->Address()), alignment);
 
         PhysicalBlockId id;
         id.pool_id = pool_id_;
@@ -795,7 +795,7 @@ class SSDBlockPoolState final : public BlockPoolState {
         }
 
         try {
-            device->allocator = offset_allocator::OffsetAllocator::create(
+            device->allocator = offset_allocator::OffsetAllocator::Create(
                 /*base=*/0, config.capacity_bytes,
                 config.allocator_init_capacity, config.allocator_max_capacity);
         } catch (const std::bad_alloc&) {
@@ -834,7 +834,7 @@ class SSDBlockPoolState final : public BlockPoolState {
 
 DramBlockPool::DramBlockPool(const DramBlockPoolConfig& config,
                              std::shared_ptr<TransferEngine> transfer_engine)
-    : state_(std::make_shared<DramBlockPoolState>(generate_uuid(),
+    : state_(std::make_shared<DramBlockPoolState>(GenerateUuid(),
                                                   std::move(transfer_engine))),
       config_(config) {}
 
@@ -887,7 +887,7 @@ UUID DramBlockPool::Id() const {
 // ---------------------------------------------------------------------------
 
 SSDBlockPool::SSDBlockPool(const SSDBlockPoolConfig& config)
-    : state_(std::make_shared<SSDBlockPoolState>(generate_uuid())),
+    : state_(std::make_shared<SSDBlockPoolState>(GenerateUuid())),
       config_(config) {}
 
 SSDBlockPool::~SSDBlockPool() = default;

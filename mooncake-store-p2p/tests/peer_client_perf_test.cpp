@@ -43,7 +43,7 @@ class PeerClientPerfTest : public ::testing::Test {
         data_manager_ = std::move(*manager);
 
         rpc_service_ =
-            std::make_unique<ClientRpcService>(*data_manager_, generate_uuid());
+            std::make_unique<ClientRpcService>(*data_manager_, GenerateUuid());
         rpc_service_->SetReady();
 
         // Bind to an ephemeral port (0) so the OS assigns a free one
@@ -457,7 +457,7 @@ class PeerClientRdmaPerfTest : public ::testing::Test {
         }
 
         // Allocate and register RDMA buffer
-        rdma_buffer_ = allocate_buffer_allocator_memory(RDMA_BUF_SIZE);
+        rdma_buffer_ = AllocateBufferAllocatorMemory(RDMA_BUF_SIZE);
         if (!rdma_buffer_) {
             LOG(ERROR) << "Failed to allocate RDMA benchmark buffer";
             FAIL() << "Failed to allocate RDMA buffer";
@@ -467,7 +467,7 @@ class PeerClientRdmaPerfTest : public ::testing::Test {
         int reg_rc = transfer_engine_->registerLocalMemory(
             rdma_buffer_, RDMA_BUF_SIZE, "cpu:0");
         if (reg_rc != 0) {
-            free_memory("", rdma_buffer_);
+            FreeMemory("", rdma_buffer_);
             rdma_buffer_ = nullptr;
             LOG(ERROR) << "Failed to register RDMA memory: " << reg_rc;
             FAIL() << "Failed to register RDMA memory: " << reg_rc;
@@ -479,7 +479,7 @@ class PeerClientRdmaPerfTest : public ::testing::Test {
         data_manager_ = std::move(*manager);
 
         rpc_service_ =
-            std::make_unique<ClientRpcService>(*data_manager_, generate_uuid());
+            std::make_unique<ClientRpcService>(*data_manager_, GenerateUuid());
         rpc_service_->SetReady();
 
         server_ = std::make_unique<coro_rpc::coro_rpc_server>(
@@ -510,7 +510,7 @@ class PeerClientRdmaPerfTest : public ::testing::Test {
 
         if (rdma_buffer_ && transfer_engine_) {
             transfer_engine_->unregisterLocalMemory(rdma_buffer_);
-            free_memory("", rdma_buffer_);
+            FreeMemory("", rdma_buffer_);
             rdma_buffer_ = nullptr;
         }
 

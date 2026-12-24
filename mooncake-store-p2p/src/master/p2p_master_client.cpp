@@ -355,7 +355,7 @@ P2PMasterClient::BatchGetReadRoute(const std::vector<std::string_view>& keys,
                               P2PBatchGetReadRouteResponse>(req);
     if (!result.has_value()) {
         LOG(ERROR) << "BatchGetReadRoute RPC failed: "
-                   << toString(result.error());
+                   << ToString(result.error());
         return std::vector<
             tl::expected<std::vector<P2PRouteDescriptor>, ErrorCode>>(
             keys.size(), tl::make_unexpected(result.error()));

@@ -23,7 +23,7 @@ class RuntimeConfigTest : public ::testing::Test {
     static std::shared_ptr<P2PClientService> create_p2p_client_(
         const std::string& host_name, uint32_t rpc_port, uint16_t http_port) {
         auto config =
-            P2PClientConfigBuilder::build_p2p_real_client(
+            P2PClientConfigBuilder::BuildP2PRealClient(
                 host_name, "P2PHANDSHAKE", "tcp", std::nullopt, master_address_,
                 R"({"tiers": [{"type": "DRAM", "capacity": 67108864, "priority": 100}]})",
                 0, nullptr, "", rpc_port, 2, 300 * 1024 * 1024, 5 * 60 * 1000,
@@ -69,7 +69,7 @@ class RuntimeConfigTest : public ::testing::Test {
     }
 
     RuntimeConfigStore& p2p_store_() {
-        return client_->getRuntimeConfigStore();
+        return client_->GetRuntimeConfigStore();
     }
 
     static std::string url_(const std::string& path,
@@ -123,16 +123,16 @@ std::string RuntimeConfigTest::http_base_url_;
 // ============================================================================
 
 TEST_F(RuntimeConfigTest, P2PStoreReturnsNativeDefaults) {
-    auto wc = p2p_store_().getDefaultWriteConfig();
+    auto wc = p2p_store_().GetDefaultWriteConfig();
     auto& cfg = wc;
     EXPECT_EQ(cfg.strategy, P2PClientSelectionStrategy::RANDOM);
     EXPECT_DOUBLE_EQ(cfg.remote_weight, 0.5);
     EXPECT_DOUBLE_EQ(cfg.local_write_waterline, 0.5);
     EXPECT_TRUE(cfg.top_tier_only);
     EXPECT_EQ(cfg.max_candidates, 2u);
-    auto rc = p2p_store_().getDefaultReadConfig();
+    auto rc = p2p_store_().GetDefaultReadConfig();
     EXPECT_EQ(rc.max_candidates, 0u);
-    EXPECT_TRUE(p2p_store_().exportConfig()["read"].isMember("p2p_config"));
+    EXPECT_TRUE(p2p_store_().ExportConfig()["read"].isMember("p2p_config"));
     EXPECT_TRUE(rc.tag_filters.empty());
     EXPECT_EQ(rc.priority_limit, 0);
 
@@ -159,9 +159,9 @@ TEST_F(RuntimeConfigTest, UpdateP2PWriteConfigPatch) {
     patch["top_tier_only"] = true;
     patch["max_candidates"] = 5;
     patch["priority_limit"] = 10;
-    p2p_store_().updateWriteConfig(patch);
+    p2p_store_().UpdateWriteConfig(patch);
 
-    auto wc = p2p_store_().getDefaultWriteConfig();
+    auto wc = p2p_store_().GetDefaultWriteConfig();
     auto& cfg = wc;
     EXPECT_DOUBLE_EQ(cfg.remote_weight, 0.75);
     EXPECT_TRUE(cfg.top_tier_only);
@@ -172,27 +172,27 @@ TEST_F(RuntimeConfigTest, UpdateP2PWriteConfigPatch) {
 TEST_F(RuntimeConfigTest, UpdateP2PWriteConfigRemoteWeightClamped) {
     Json::Value patch;
     patch["remote_weight"] = 5.0;  // out of range -> clamped to 1.0
-    p2p_store_().updateWriteConfig(patch);
-    EXPECT_DOUBLE_EQ(p2p_store_().getDefaultWriteConfig().remote_weight, 1.0);
+    p2p_store_().UpdateWriteConfig(patch);
+    EXPECT_DOUBLE_EQ(p2p_store_().GetDefaultWriteConfig().remote_weight, 1.0);
 
     Json::Value patch2;
     patch2["remote_weight"] = -1.0;  // out of range -> clamped to 0.0
-    p2p_store_().updateWriteConfig(patch2);
-    EXPECT_DOUBLE_EQ(p2p_store_().getDefaultWriteConfig().remote_weight, 0.0);
+    p2p_store_().UpdateWriteConfig(patch2);
+    EXPECT_DOUBLE_EQ(p2p_store_().GetDefaultWriteConfig().remote_weight, 0.0);
 }
 
 TEST_F(RuntimeConfigTest, UpdateP2PWriteConfigLocalWriteWaterline) {
     Json::Value patch;
     patch["local_write_waterline"] = 0.8;
-    p2p_store_().updateWriteConfig(patch);
-    EXPECT_DOUBLE_EQ(p2p_store_().getDefaultWriteConfig().local_write_waterline,
+    p2p_store_().UpdateWriteConfig(patch);
+    EXPECT_DOUBLE_EQ(p2p_store_().GetDefaultWriteConfig().local_write_waterline,
                      0.8);
 
     // Clamp test
     Json::Value patch2;
     patch2["local_write_waterline"] = 2.0;
-    p2p_store_().updateWriteConfig(patch2);
-    EXPECT_DOUBLE_EQ(p2p_store_().getDefaultWriteConfig().local_write_waterline,
+    p2p_store_().UpdateWriteConfig(patch2);
+    EXPECT_DOUBLE_EQ(p2p_store_().GetDefaultWriteConfig().local_write_waterline,
                      1.0);
 }
 
@@ -205,7 +205,7 @@ TEST_F(RuntimeConfigTest, ValidateWriteConfigRejectsContradiction) {
         Json::Value patch;
         patch["remote_weight"] = 0.0;
         patch["local_write_waterline"] = 0.0;
-        EXPECT_FALSE(store.updateWriteConfig(patch));
+        EXPECT_FALSE(store.UpdateWriteConfig(patch));
     }
     // Contradiction 2: waterline=1 (forbid remote write) + remote_weight=1
     // (forbid local routing) -> dead end (defensive).
@@ -213,9 +213,9 @@ TEST_F(RuntimeConfigTest, ValidateWriteConfigRejectsContradiction) {
         Json::Value patch;
         patch["remote_weight"] = 1.0;
         patch["local_write_waterline"] = 1.0;
-        EXPECT_FALSE(store.updateWriteConfig(patch));
+        EXPECT_FALSE(store.UpdateWriteConfig(patch));
     }
-    const auto cfg = store.getDefaultWriteConfig();
+    const auto cfg = store.GetDefaultWriteConfig();
     EXPECT_DOUBLE_EQ(cfg.remote_weight, 0.5);
     EXPECT_DOUBLE_EQ(cfg.local_write_waterline, 0.5);
 }
@@ -225,8 +225,8 @@ TEST_F(RuntimeConfigTest, ValidateWriteConfigAllowsValidCombos) {
     Json::Value patch;
     patch["remote_weight"] = 0.5;
     patch["local_write_waterline"] = 0.0;
-    EXPECT_TRUE(p2p_store_().updateWriteConfig(patch));
-    const auto cfg1 = p2p_store_().getDefaultWriteConfig();
+    EXPECT_TRUE(p2p_store_().UpdateWriteConfig(patch));
+    const auto cfg1 = p2p_store_().GetDefaultWriteConfig();
     EXPECT_DOUBLE_EQ(cfg1.remote_weight, 0.5);
     EXPECT_DOUBLE_EQ(cfg1.local_write_waterline, 0.0);
 
@@ -234,8 +234,8 @@ TEST_F(RuntimeConfigTest, ValidateWriteConfigAllowsValidCombos) {
     Json::Value patch2;
     patch2["remote_weight"] = 0.0;
     patch2["local_write_waterline"] = 0.8;
-    EXPECT_TRUE(p2p_store_().updateWriteConfig(patch2));
-    const auto cfg2 = p2p_store_().getDefaultWriteConfig();
+    EXPECT_TRUE(p2p_store_().UpdateWriteConfig(patch2));
+    const auto cfg2 = p2p_store_().GetDefaultWriteConfig();
     EXPECT_DOUBLE_EQ(cfg2.remote_weight, 0.0);
     EXPECT_DOUBLE_EQ(cfg2.local_write_waterline, 0.8);
 
@@ -244,8 +244,8 @@ TEST_F(RuntimeConfigTest, ValidateWriteConfigAllowsValidCombos) {
     Json::Value patch3;
     patch3["remote_weight"] = 1.0;
     patch3["local_write_waterline"] = 0.0;
-    EXPECT_TRUE(p2p_store_().updateWriteConfig(patch3));
-    const auto cfg3 = p2p_store_().getDefaultWriteConfig();
+    EXPECT_TRUE(p2p_store_().UpdateWriteConfig(patch3));
+    const auto cfg3 = p2p_store_().GetDefaultWriteConfig();
     EXPECT_DOUBLE_EQ(cfg3.remote_weight, 1.0);
     EXPECT_DOUBLE_EQ(cfg3.local_write_waterline, 0.0);
 
@@ -254,8 +254,8 @@ TEST_F(RuntimeConfigTest, ValidateWriteConfigAllowsValidCombos) {
     Json::Value patch4;
     patch4["remote_weight"] = 0.0;
     patch4["local_write_waterline"] = 1.0;
-    EXPECT_TRUE(p2p_store_().updateWriteConfig(patch4));
-    const auto cfg4 = p2p_store_().getDefaultWriteConfig();
+    EXPECT_TRUE(p2p_store_().UpdateWriteConfig(patch4));
+    const auto cfg4 = p2p_store_().GetDefaultWriteConfig();
     EXPECT_DOUBLE_EQ(cfg4.remote_weight, 0.0);
     EXPECT_DOUBLE_EQ(cfg4.local_write_waterline, 1.0);
 }
@@ -265,8 +265,8 @@ TEST_F(RuntimeConfigTest, UpdateP2PWriteConfigStrategy) {
                           P2PClientSelectionStrategy::RANDOM}) {
         Json::Value patch;
         patch["strategy"] = static_cast<int>(strategy);
-        ASSERT_TRUE(p2p_store_().updateWriteConfig(patch));
-        EXPECT_EQ(p2p_store_().getDefaultWriteConfig().strategy, strategy);
+        ASSERT_TRUE(p2p_store_().UpdateWriteConfig(patch));
+        EXPECT_EQ(p2p_store_().GetDefaultWriteConfig().strategy, strategy);
     }
 }
 
@@ -276,9 +276,9 @@ TEST_F(RuntimeConfigTest, UpdateP2PWriteConfigTagFilters) {
     tags.append("gpu");
     tags.append("high_priority");
     patch["tag_filters"] = tags;
-    p2p_store_().updateWriteConfig(patch);
+    p2p_store_().UpdateWriteConfig(patch);
 
-    auto wc3 = p2p_store_().getDefaultWriteConfig();
+    auto wc3 = p2p_store_().GetDefaultWriteConfig();
     auto& cfg3 = wc3;
     ASSERT_EQ(cfg3.tag_filters.size(), 2u);
     EXPECT_EQ(cfg3.tag_filters[0], "gpu");
@@ -291,8 +291,8 @@ TEST_F(RuntimeConfigTest, UpdateP2PWriteConfigTagFilters) {
 TEST_F(RuntimeConfigTest, UpdateReadConfigPatch) {
     Json::Value patch;
     patch["max_candidates"] = 10;
-    p2p_store_().updateReadConfig(patch);
-    EXPECT_EQ(p2p_store_().getDefaultReadConfig().max_candidates, 10u);
+    p2p_store_().UpdateReadConfig(patch);
+    EXPECT_EQ(p2p_store_().GetDefaultReadConfig().max_candidates, 10u);
 }
 
 TEST_F(RuntimeConfigTest, UpdateReadConfigP2PExtra) {
@@ -303,10 +303,10 @@ TEST_F(RuntimeConfigTest, UpdateReadConfigP2PExtra) {
     p2p["tag_filters"] = tags;
     p2p["priority_limit"] = 5;
     patch["p2p_config"] = p2p;
-    p2p_store_().updateReadConfig(patch);
+    p2p_store_().UpdateReadConfig(patch);
 
-    auto rc = p2p_store_().getDefaultReadConfig();
-    ASSERT_TRUE(p2p_store_().exportConfig()["read"].isMember("p2p_config"));
+    auto rc = p2p_store_().GetDefaultReadConfig();
+    ASSERT_TRUE(p2p_store_().ExportConfig()["read"].isMember("p2p_config"));
     EXPECT_EQ(rc.priority_limit, 5);
     ASSERT_EQ(rc.tag_filters.size(), 1u);
     EXPECT_EQ(rc.tag_filters[0], "ssd");
@@ -319,12 +319,12 @@ TEST_F(RuntimeConfigTest, UpdateReadConfigP2PExtra) {
 TEST_F(RuntimeConfigTest, PatchPreservesUnmentionedFields) {
     Json::Value p1;
     p1["remote_weight"] = 0.9;
-    p2p_store_().updateWriteConfig(p1);
+    p2p_store_().UpdateWriteConfig(p1);
     Json::Value p2;
     p2["max_candidates"] = 7;
-    p2p_store_().updateWriteConfig(p2);
+    p2p_store_().UpdateWriteConfig(p2);
 
-    auto wc = p2p_store_().getDefaultWriteConfig();
+    auto wc = p2p_store_().GetDefaultWriteConfig();
     auto& cfg = wc;
     EXPECT_DOUBLE_EQ(cfg.remote_weight, 0.9);
     EXPECT_EQ(cfg.max_candidates, 7u);
@@ -340,20 +340,20 @@ TEST_F(RuntimeConfigTest, LoadFromJsonBothSections) {
     root["write"]["remote_weight"] = 0.9;
     root["write"]["max_candidates"] = 3;
     root["read"]["max_candidates"] = 8;
-    store.loadFromJson(root);
+    store.LoadFromJson(root);
 
-    auto wc = store.getDefaultWriteConfig();
+    auto wc = store.GetDefaultWriteConfig();
     auto& wcfg = wc;
     EXPECT_EQ(wcfg.strategy, P2PClientSelectionStrategy::RANDOM);
     EXPECT_DOUBLE_EQ(wcfg.remote_weight, 0.9);
     EXPECT_EQ(wcfg.max_candidates, 3u);
-    EXPECT_EQ(store.getDefaultReadConfig().max_candidates, 8u);
+    EXPECT_EQ(store.GetDefaultReadConfig().max_candidates, 8u);
 }
 
 TEST_F(RuntimeConfigTest, LoadFromJsonNullIsNoOp) {
     RuntimeConfigStore store;
-    store.loadFromJson(Json::Value());
-    auto wc = store.getDefaultWriteConfig();
+    store.LoadFromJson(Json::Value());
+    auto wc = store.GetDefaultWriteConfig();
     auto& cfg = wc;
     EXPECT_DOUBLE_EQ(cfg.remote_weight, 0.5);
     EXPECT_EQ(cfg.max_candidates, 2u);
@@ -370,24 +370,24 @@ TEST_F(RuntimeConfigTest, ExportRoundTrip) {
     input["write"]["remote_weight"] = 0.9;
     input["write"]["local_write_waterline"] = 0.7;
     input["read"]["max_candidates"] = 6;
-    s1.loadFromJson(input);
+    s1.LoadFromJson(input);
 
     RuntimeConfigStore s2;
-    s2.loadFromJson(s1.exportConfig());
+    s2.LoadFromJson(s1.ExportConfig());
 
-    auto wc1 = s1.getDefaultWriteConfig();
-    auto wc2 = s2.getDefaultWriteConfig();
+    auto wc1 = s1.GetDefaultWriteConfig();
+    auto wc2 = s2.GetDefaultWriteConfig();
     auto& w1 = wc1;
     auto& w2 = wc2;
     EXPECT_EQ(w1.max_candidates, w2.max_candidates);
     EXPECT_DOUBLE_EQ(w1.remote_weight, w2.remote_weight);
-    EXPECT_EQ(s1.getDefaultReadConfig().max_candidates,
-              s2.getDefaultReadConfig().max_candidates);
+    EXPECT_EQ(s1.GetDefaultReadConfig().max_candidates,
+              s2.GetDefaultReadConfig().max_candidates);
 }
 
 TEST_F(RuntimeConfigTest, NativeReadConfigAlwaysExportsCompleteJson) {
     RuntimeConfigStore store;
-    const auto defaults = store.exportConfig();
+    const auto defaults = store.ExportConfig();
     ASSERT_TRUE(defaults["read"]["p2p_config"].isObject());
     EXPECT_EQ(defaults["read"]["max_candidates"].asUInt64(), 0u);
     ASSERT_TRUE(defaults["read"]["p2p_config"]["tag_filters"].isArray());
@@ -395,44 +395,44 @@ TEST_F(RuntimeConfigTest, NativeReadConfigAlwaysExportsCompleteJson) {
     EXPECT_EQ(defaults["read"]["p2p_config"]["priority_limit"].asInt(), 0);
 
     RuntimeConfigStore default_round_trip;
-    ASSERT_TRUE(default_round_trip.loadFromJson(defaults));
-    EXPECT_EQ(default_round_trip.exportConfig(), defaults);
+    ASSERT_TRUE(default_round_trip.LoadFromJson(defaults));
+    EXPECT_EQ(default_round_trip.ExportConfig(), defaults);
 
     Json::Value patch;
     patch["p2p_config"] = Json::Value(Json::objectValue);
-    store.updateReadConfig(patch);
-    EXPECT_EQ(store.exportConfig(), defaults);
+    store.UpdateReadConfig(patch);
+    EXPECT_EQ(store.ExportConfig(), defaults);
 
     patch["p2p_config"]["tag_filters"].append("ssd");
     patch["p2p_config"]["priority_limit"] = 7;
-    store.updateReadConfig(patch);
-    const auto read = store.getDefaultReadConfig();
+    store.UpdateReadConfig(patch);
+    const auto read = store.GetDefaultReadConfig();
     EXPECT_EQ(read.tag_filters, (std::vector<std::string>{"ssd"}));
     EXPECT_EQ(read.priority_limit, 7);
 
-    const auto patched = store.exportConfig();
-    store.updateReadConfig(patch);
-    EXPECT_EQ(store.exportConfig(), patched);
+    const auto patched = store.ExportConfig();
+    store.UpdateReadConfig(patch);
+    EXPECT_EQ(store.ExportConfig(), patched);
     Json::Value empty;
     empty["p2p_config"] = Json::Value(Json::objectValue);
-    store.updateReadConfig(empty);
-    EXPECT_EQ(store.exportConfig(), patched);
-    store.updateReadConfig(Json::Value(Json::objectValue));
-    EXPECT_EQ(store.exportConfig(), patched);
+    store.UpdateReadConfig(empty);
+    EXPECT_EQ(store.ExportConfig(), patched);
+    store.UpdateReadConfig(Json::Value(Json::objectValue));
+    EXPECT_EQ(store.ExportConfig(), patched);
 
     RuntimeConfigStore restored;
-    ASSERT_TRUE(restored.loadFromJson(store.exportConfig()));
-    EXPECT_EQ(restored.exportConfig(), store.exportConfig());
-    EXPECT_EQ(restored.getDefaultReadConfig().tag_filters, read.tag_filters);
-    EXPECT_EQ(restored.getDefaultReadConfig().priority_limit, 7);
+    ASSERT_TRUE(restored.LoadFromJson(store.ExportConfig()));
+    EXPECT_EQ(restored.ExportConfig(), store.ExportConfig());
+    EXPECT_EQ(restored.GetDefaultReadConfig().tag_filters, read.tag_filters);
+    EXPECT_EQ(restored.GetDefaultReadConfig().priority_limit, 7);
 
     Json::Value invalid;
     invalid["p2p_config"] = Json::Value();
-    restored.updateReadConfig(invalid);
-    EXPECT_EQ(restored.exportConfig(), store.exportConfig());
+    restored.UpdateReadConfig(invalid);
+    EXPECT_EQ(restored.ExportConfig(), store.ExportConfig());
     invalid["p2p_config"] = "not an object";
-    restored.updateReadConfig(invalid);
-    EXPECT_EQ(restored.exportConfig(), store.exportConfig());
+    restored.UpdateReadConfig(invalid);
+    EXPECT_EQ(restored.ExportConfig(), store.ExportConfig());
 }
 
 // ============================================================================
@@ -593,9 +593,9 @@ TEST_F(RuntimeConfigTest, ApplyPatchIgnoresWrongTypes) {
     bad["strategy"] = Json::Value(Json::arrayValue);
     bad["tag_filters"] = false;
     bad["priority_limit"] = Json::Value(Json::objectValue);
-    store.updateWriteConfig(bad);
+    store.UpdateWriteConfig(bad);
 
-    auto wc = store.getDefaultWriteConfig();
+    auto wc = store.GetDefaultWriteConfig();
     auto& cfg = wc;
     EXPECT_EQ(cfg.max_candidates, 2u);
     EXPECT_DOUBLE_EQ(cfg.remote_weight, 0.5);
@@ -628,9 +628,9 @@ TEST_F(RuntimeConfigTest, LoadFromJsonAtomicUpdate) {
     Json::Value root;
     root["write"]["max_candidates"] = 11;
     root["read"]["max_candidates"] = 22;
-    store.loadFromJson(root);
+    store.LoadFromJson(root);
 
-    auto exported = store.exportConfig();
+    auto exported = store.ExportConfig();
     EXPECT_EQ(exported["write"]["max_candidates"].asUInt64(), 11u);
     EXPECT_EQ(exported["read"]["max_candidates"].asUInt64(), 22u);
 }
@@ -643,22 +643,22 @@ TEST_F(RuntimeConfigTest, LoadFromJsonArrayIsNoOp) {
     RuntimeConfigStore store;
     Json::Value arr(Json::arrayValue);
     arr.append(1);
-    store.loadFromJson(arr);
-    auto wc = store.getDefaultWriteConfig();
+    store.LoadFromJson(arr);
+    auto wc = store.GetDefaultWriteConfig();
     EXPECT_EQ(wc.max_candidates, 2u);
 }
 
 TEST_F(RuntimeConfigTest, LoadFromJsonStringIsNoOp) {
     RuntimeConfigStore store;
-    store.loadFromJson(Json::Value("hello"));
-    auto wc = store.getDefaultWriteConfig();
+    store.LoadFromJson(Json::Value("hello"));
+    auto wc = store.GetDefaultWriteConfig();
     EXPECT_EQ(wc.max_candidates, 2u);
 }
 
 TEST_F(RuntimeConfigTest, LoadFromJsonNumberIsNoOp) {
     RuntimeConfigStore store;
-    store.loadFromJson(Json::Value(42));
-    auto wc = store.getDefaultWriteConfig();
+    store.LoadFromJson(Json::Value(42));
+    auto wc = store.GetDefaultWriteConfig();
     EXPECT_EQ(wc.max_candidates, 2u);
 }
 
@@ -668,19 +668,19 @@ TEST_F(RuntimeConfigTest, LoadFromJsonNumberIsNoOp) {
 
 TEST_F(RuntimeConfigTest, UpdateWriteConfigNonObjectIsNoOp) {
     RuntimeConfigStore store;
-    store.updateWriteConfig(Json::Value("not an object"));
-    store.updateWriteConfig(Json::Value(Json::arrayValue));
-    store.updateWriteConfig(Json::Value(123));
-    auto wc = store.getDefaultWriteConfig();
+    store.UpdateWriteConfig(Json::Value("not an object"));
+    store.UpdateWriteConfig(Json::Value(Json::arrayValue));
+    store.UpdateWriteConfig(Json::Value(123));
+    auto wc = store.GetDefaultWriteConfig();
     auto& cfg = wc;
     EXPECT_EQ(cfg.max_candidates, 2u);
 }
 
 TEST_F(RuntimeConfigTest, UpdateReadConfigNonObjectIsNoOp) {
     RuntimeConfigStore store;
-    store.updateReadConfig(Json::Value(false));
-    store.updateReadConfig(Json::Value(Json::arrayValue));
-    auto rc = store.getDefaultReadConfig();
+    store.UpdateReadConfig(Json::Value(false));
+    store.UpdateReadConfig(Json::Value(Json::arrayValue));
+    auto rc = store.GetDefaultReadConfig();
     EXPECT_EQ(rc.max_candidates, 0u);
 }
 

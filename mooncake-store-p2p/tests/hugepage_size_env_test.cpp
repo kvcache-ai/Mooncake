@@ -71,11 +71,11 @@ TEST_F(HugepageSizeEnvTest, AppliesMmapAndMemfdFlagsForEachSupportedSize) {
         hugepage_size_.Set(entry.value);
 
         unsigned int mmap_flags = MAP_PRIVATE;
-        EXPECT_NE(get_hugepage_size_from_env(&mmap_flags), 0);
+        EXPECT_NE(GetHugepageSizeFromEnv(&mmap_flags), 0);
         EXPECT_EQ(mmap_flags, MAP_PRIVATE | MAP_HUGETLB | entry.mmap_size_flag);
 
         unsigned int memfd_flags = MFD_CLOEXEC;
-        EXPECT_NE(get_hugepage_size_from_env(&memfd_flags, true), 0);
+        EXPECT_NE(GetHugepageSizeFromEnv(&memfd_flags, true), 0);
         EXPECT_EQ(memfd_flags,
                   MFD_CLOEXEC | MFD_HUGETLB | entry.memfd_size_flag);
     }
@@ -86,14 +86,14 @@ TEST_F(HugepageSizeEnvTest, LogsSelectedSizeOnlyWhenFlagsAreRequested) {
     hugepage_size_.Set("512MB");
 
     ::testing::internal::CaptureStderr();
-    EXPECT_EQ(get_hugepage_size_from_env(), 512ULL * 1024 * 1024);
+    EXPECT_EQ(GetHugepageSizeFromEnv(), 512ULL * 1024 * 1024);
     std::string logs = ::testing::internal::GetCapturedStderr();
     EXPECT_EQ(logs.find("Using hugepage size"), std::string::npos);
 
     FLAGS_minloglevel = google::INFO;
     ::testing::internal::CaptureStderr();
     unsigned int flags = 0;
-    EXPECT_EQ(get_hugepage_size_from_env(&flags), 512ULL * 1024 * 1024);
+    EXPECT_EQ(GetHugepageSizeFromEnv(&flags), 512ULL * 1024 * 1024);
     logs = ::testing::internal::GetCapturedStderr();
     EXPECT_NE(logs.find("Using hugepage size: 512MB"), std::string::npos);
 }

@@ -146,17 +146,17 @@ void ClientMetricsAggregator::apply_remove_metric_delta_(
         return;
     }
 
-    auto& metrics = P2PMasterMetricManager::instance();
-    metrics.inc_remove_requests(new_v.remove.requests - old_v.remove.requests);
-    metrics.inc_remove_failures(new_v.remove.failures - old_v.remove.failures);
-    metrics.inc_remove_all_requests(new_v.remove_all.requests -
-                                    old_v.remove_all.requests);
-    metrics.inc_remove_all_failures(new_v.remove_all.failures -
-                                    old_v.remove_all.failures);
-    metrics.inc_remove_by_regex_requests(new_v.remove_by_regex.requests -
-                                         old_v.remove_by_regex.requests);
-    metrics.inc_remove_by_regex_failures(new_v.remove_by_regex.failures -
-                                         old_v.remove_by_regex.failures);
+    auto& metrics = P2PMasterMetricManager::Instance();
+    metrics.IncRemoveRequests(new_v.remove.requests - old_v.remove.requests);
+    metrics.IncRemoveFailures(new_v.remove.failures - old_v.remove.failures);
+    metrics.IncRemoveAllRequests(new_v.remove_all.requests -
+                                 old_v.remove_all.requests);
+    metrics.IncRemoveAllFailures(new_v.remove_all.failures -
+                                 old_v.remove_all.failures);
+    metrics.IncRemoveByRegexRequests(new_v.remove_by_regex.requests -
+                                     old_v.remove_by_regex.requests);
+    metrics.IncRemoveByRegexFailures(new_v.remove_by_regex.failures -
+                                     old_v.remove_by_regex.failures);
 }
 
 void ClientMetricsAggregator::OnClientRemoved(const UUID& client_id) {
@@ -315,12 +315,12 @@ std::string ClientMetricsAggregator::Summary() {
            << ", hits=" << group.get_hits.value()
            << ", misses=" << group.get_misses.value()
            << ", failures=" << group.get_failures.value()
-           << ", bytes=" << byte_size_to_string(group.get_bytes.value());
+           << ", bytes=" << ByteSizeToString(group.get_bytes.value());
     };
     auto append_put = [&ss](const char* label, CounterGroup& group) {
         ss << label << ": requests=" << group.put_requests.value()
            << ", failures=" << group.put_failures.value()
-           << ", bytes=" << byte_size_to_string(group.put_bytes.value());
+           << ", bytes=" << ByteSizeToString(group.put_bytes.value());
     };
 
     append_get("Get(total)", total_);

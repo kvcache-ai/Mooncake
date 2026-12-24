@@ -30,102 +30,102 @@ class PyClient {
    public:
     virtual ~PyClient() = 0;
 
-    virtual int initAll(const std::string& protocol,
+    virtual int InitAll(const std::string& protocol,
                         const std::string& device_name,
                         size_t mount_segment_size) = 0;
 
-    virtual uint64_t alloc_from_mem_pool(size_t size) = 0;
+    virtual uint64_t AllocFromMemPool(size_t size) = 0;
 
-    virtual DeploymentMode deployment_mode() const = 0;
+    virtual DeploymentMode GetDeploymentMode() const = 0;
 
-    virtual int put(
+    virtual int Put(
         const std::string& key, std::span<const char> value,
         const std::optional<WriteConfig>& config = std::nullopt) = 0;
 
-    virtual int register_buffer(void* buffer, size_t size) = 0;
+    virtual int RegisterBuffer(void* buffer, size_t size) = 0;
 
-    virtual int unregister_buffer(void* buffer) = 0;
+    virtual int UnregisterBuffer(void* buffer) = 0;
 
-    virtual int64_t get_into(
+    virtual int64_t GetInto(
         const std::string& key, void* buffer, size_t size,
         const std::optional<ReadConfig>& config = std::nullopt) = 0;
 
-    virtual std::vector<int64_t> batch_get_into(
+    virtual std::vector<int64_t> BatchGetInto(
         const std::vector<std::string>& keys, const std::vector<void*>& buffers,
         const std::vector<size_t>& sizes,
         const std::optional<ReadConfig>& config = std::nullopt) = 0;
 
-    virtual std::vector<int> batch_get_into_multi_buffers(
+    virtual std::vector<int> BatchGetIntoMultiBuffers(
         const std::vector<std::string>& keys,
         const std::vector<std::vector<void*>>& all_buffers,
         const std::vector<std::vector<size_t>>& all_sizes,
         bool aggregate_same_segment_task,
         const std::optional<ReadConfig>& config = std::nullopt) = 0;
 
-    virtual int put_from(
+    virtual int PutFrom(
         const std::string& key, void* buffer, size_t size,
         const std::optional<WriteConfig>& config = std::nullopt) = 0;
 
-    virtual int put_from_with_metadata(
+    virtual int PutFromWithMetadata(
         const std::string& key, void* buffer, void* metadata_buffer,
         size_t size, size_t metadata_size,
         const std::optional<WriteConfig>& config = std::nullopt) = 0;
 
-    virtual std::vector<int> batch_put_from(
+    virtual std::vector<int> BatchPutFrom(
         const std::vector<std::string>& keys, const std::vector<void*>& buffers,
         const std::vector<size_t>& sizes,
         const std::optional<WriteConfig>& config = std::nullopt) = 0;
 
-    virtual std::vector<int> batch_put_from_multi_buffers(
+    virtual std::vector<int> BatchPutFromMultiBuffers(
         const std::vector<std::string>& keys,
         const std::vector<std::vector<void*>>& all_buffers,
         const std::vector<std::vector<size_t>>& all_sizes,
         const std::optional<WriteConfig>& config = std::nullopt) = 0;
 
-    virtual std::shared_ptr<BufferHandle> get_buffer(
+    virtual std::shared_ptr<BufferHandle> GetBuffer(
         const std::string& key,
         const std::optional<ReadConfig>& config = std::nullopt) = 0;
 
-    virtual std::vector<std::shared_ptr<BufferHandle>> batch_get_buffer(
+    virtual std::vector<std::shared_ptr<BufferHandle>> BatchGetBuffer(
         const std::vector<std::string>& keys,
         const std::optional<ReadConfig>& config = std::nullopt) = 0;
 
-    virtual int put_parts(
+    virtual int PutParts(
         const std::string& key, std::vector<std::span<const char>> values,
         const std::optional<WriteConfig>& config = std::nullopt) = 0;
 
-    virtual int put_batch(
+    virtual int PutBatch(
         const std::vector<std::string>& keys,
         const std::vector<std::span<const char>>& values,
         const std::optional<WriteConfig>& config = std::nullopt) = 0;
 
-    [[nodiscard]] virtual std::string get_hostname() const = 0;
+    [[nodiscard]] virtual std::string GetHostname() const = 0;
 
-    virtual int remove(const std::string& key, bool force = false) = 0;
+    virtual int Remove(const std::string& key, bool force = false) = 0;
 
-    virtual long removeByRegex(const std::string& str, bool force = false) = 0;
+    virtual long RemoveByRegex(const std::string& str, bool force = false) = 0;
 
-    virtual long removeAll(bool force = false) = 0;
+    virtual long RemoveAll(bool force = false) = 0;
 
-    virtual long removeAllLocal() = 0;
+    virtual long RemoveAllLocal() = 0;
 
-    virtual int removeLocal(const std::string& key) = 0;
+    virtual int RemoveLocal(const std::string& key) = 0;
 
-    virtual int isExist(const std::string& key) = 0;
+    virtual int IsExist(const std::string& key) = 0;
 
-    virtual std::vector<int> batchIsExist(
+    virtual std::vector<int> BatchIsExist(
         const std::vector<std::string>& keys) = 0;
 
-    virtual int64_t getSize(const std::string& key) = 0;
+    virtual int64_t GetSize(const std::string& key) = 0;
 
     virtual std::map<std::string, std::vector<ObjectDescriptor>>
     batch_get_replica_desc(const std::vector<std::string>& keys) = 0;
     virtual std::vector<ObjectDescriptor> get_replica_desc(
         const std::string& key) = 0;
 
-    virtual int tearDownAll() = 0;
+    virtual int TearDownAll() = 0;
 
-    virtual bool is_initialized() const = 0;
+    virtual bool IsInitialized() const = 0;
 };
 
 inline PyClient::~PyClient() = default;

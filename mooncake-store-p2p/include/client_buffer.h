@@ -29,13 +29,13 @@ class ClientBufferAllocator
     : public std::enable_shared_from_this<ClientBufferAllocator> {
    public:
     // Create for allocator-owned memory
-    static std::shared_ptr<ClientBufferAllocator> create(
+    static std::shared_ptr<ClientBufferAllocator> Create(
         size_t size, const std::string& protocol = "",
         bool use_hugepage = false);
 
     // Create for caller-owned memory; report allocation failures as errors.
     static tl::expected<std::shared_ptr<ClientBufferAllocator>, ErrorCode>
-    create(void* addr, size_t size, const std::string& protocol = "");
+    Create(void* addr, size_t size, const std::string& protocol = "");
 
     ~ClientBufferAllocator();
 
@@ -47,13 +47,13 @@ class ClientBufferAllocator
     ClientBufferAllocator(ClientBufferAllocator&&) = delete;
     ClientBufferAllocator& operator=(ClientBufferAllocator&&) = delete;
 
-    [[nodiscard]] void* getBase() const {
+    [[nodiscard]] void* GetBase() const {
         return external_buffer_ ? external_buffer_ : owned_buffer_.get();
     }
 
     [[nodiscard]] size_t size() const { return buffer_size_; }
 
-    [[nodiscard]] std::optional<BufferHandle> allocate(size_t size);
+    [[nodiscard]] std::optional<BufferHandle> Allocate(size_t size);
 
    private:
     friend class ClientBufferTest;
@@ -95,7 +95,7 @@ class BufferHandle {
     BufferHandle(const BufferHandle&) = delete;
     BufferHandle& operator=(const BufferHandle&) = delete;
 
-    [[nodiscard]] void* ptr() const;
+    [[nodiscard]] void* Ptr() const;
     [[nodiscard]] size_t size() const;
 
    private:
@@ -111,7 +111,7 @@ class BufferHandle {
  * @param handle The buffer handle to split
  * @return Vector of slices covering the entire buffer
  */
-std::vector<Slice> split_into_slices(BufferHandle& handle);
+std::vector<Slice> SplitIntoSlices(BufferHandle& handle);
 
 /**
  * @brief Split a buffer into slices of maximum kMaxSliceSize
@@ -119,6 +119,6 @@ std::vector<Slice> split_into_slices(BufferHandle& handle);
  * @param length The length of the buffer to split
  * @return Vector of slices covering the entire buffer
  */
-std::vector<Slice> split_into_slices(void* buffer, size_t length);
+std::vector<Slice> SplitIntoSlices(void* buffer, size_t length);
 
 }  // namespace mooncake

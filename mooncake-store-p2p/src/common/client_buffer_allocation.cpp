@@ -11,7 +11,7 @@
 
 namespace mooncake {
 
-size_t get_hugepage_size_from_env(unsigned int* out_flags, bool use_memfd) {
+size_t GetHugepageSizeFromEnv(unsigned int* out_flags, bool use_memfd) {
     const HugepageConfig config = HugepageConfig::FromEnvironment();
     if (!config.enabled) {
         return 0;
@@ -45,10 +45,10 @@ size_t get_hugepage_size_from_env(unsigned int* out_flags, bool use_memfd) {
     return size;
 }
 
-void* allocate_buffer_allocator_memory(size_t total_size,
-                                       const std::string& protocol,
-                                       size_t alignment) {
-    if (alignment == kDefaultBufferAlignment && total_size < alignment) {
+void* AllocateBufferAllocatorMemory(size_t total_size,
+                                    const std::string& protocol,
+                                    size_t alignment) {
+    if (alignment == DEFAULT_BUFFER_ALIGNMENT && total_size < alignment) {
         LOG(ERROR) << "Total size must be at least " << alignment;
         return nullptr;
     }
@@ -61,7 +61,7 @@ void* allocate_buffer_allocator_memory(size_t total_size,
     return aligned_alloc(alignment, total_size);
 }
 
-void free_memory(const std::string& protocol, void* ptr) {
+void FreeMemory(const std::string& protocol, void* ptr) {
 #ifdef USE_ASCEND_DIRECT
     if (protocol == "ascend") {
         return ascend_free_memory(protocol, ptr);

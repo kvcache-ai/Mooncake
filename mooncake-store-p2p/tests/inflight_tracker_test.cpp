@@ -23,12 +23,12 @@ TEST(InflightTrackerTest, AdmitsAndFiresHook) {
     InflightTracker tracker("test", [&] { ++inflight; }, [&] { --inflight; });
     {
         auto g = tracker.Enter();
-        EXPECT_TRUE(g.is_valid());
+        EXPECT_TRUE(g.IsValid());
         EXPECT_EQ(inflight.load(), 1);
-        EXPECT_EQ(tracker.inflight(), 1);
+        EXPECT_EQ(tracker.Inflight(), 1);
     }
     EXPECT_EQ(inflight.load(), 0);
-    EXPECT_EQ(tracker.inflight(), 0);
+    EXPECT_EQ(tracker.Inflight(), 0);
 }
 
 TEST(InflightTrackerTest, CloseRejectsNewGuards) {
@@ -42,28 +42,28 @@ TEST(InflightTrackerTest, CloseRejectsNewGuards) {
 
     {
         auto g = tracker.Enter();
-        EXPECT_FALSE(g.is_valid());  // new operations rejected
+        EXPECT_FALSE(g.IsValid());  // new operations rejected
     }
     // A rejected guard must not fire either hook, including on destruction.
     EXPECT_EQ(entered, 0);
     EXPECT_EQ(left, 0);
-    EXPECT_EQ(tracker.inflight(), 0);
+    EXPECT_EQ(tracker.Inflight(), 0);
 }
 
 TEST(InflightTrackerTest, WaitBlocksUntilInflightReleased) {
     std::atomic<int> inflight{0};
     InflightTracker tracker("test", [&] { ++inflight; }, [&] { --inflight; });
     std::optional<InflightTracker::Guard> guard{tracker.Enter()};
-    ASSERT_TRUE(guard->is_valid());
+    ASSERT_TRUE(guard->IsValid());
     EXPECT_EQ(inflight.load(), 1);
-    EXPECT_EQ(tracker.inflight(), 1);
+    EXPECT_EQ(tracker.Inflight(), 1);
     EXPECT_TRUE(tracker.Close());
     {
         auto rejected = tracker.Enter();
-        EXPECT_FALSE(rejected.is_valid());
+        EXPECT_FALSE(rejected.IsValid());
     }
     EXPECT_EQ(inflight.load(), 1);
-    EXPECT_EQ(tracker.inflight(), 1);
+    EXPECT_EQ(tracker.Inflight(), 1);
 
     std::promise<void> wait_started;
     std::promise<void> wait_finished;
@@ -92,7 +92,7 @@ TEST(InflightTrackerTest, WaitBlocksUntilInflightReleased) {
         << "Wait did not finish after the guard was released";
     // Keep the tracker alive; a stuck Wait requires an external timeout.
     drainer.join();
-    EXPECT_EQ(tracker.inflight(), 0);
+    EXPECT_EQ(tracker.Inflight(), 0);
     EXPECT_EQ(inflight.load(), 0);
 }
 
@@ -103,14 +103,14 @@ TEST(InflightTrackerTest, GuardCanBeDestroyedOnAnotherThread) {
 
     std::optional<InflightTracker::Guard> guard;
     guard.emplace(tracker.Enter());
-    ASSERT_TRUE(guard->is_valid());
-    EXPECT_EQ(tracker.inflight(), 1);
+    ASSERT_TRUE(guard->IsValid());
+    EXPECT_EQ(tracker.Inflight(), 1);
 
     std::thread other([&] {
         guard.reset();  // Retire on a different OS thread than Enter
     });
     other.join();
-    EXPECT_EQ(tracker.inflight(), 0);
+    EXPECT_EQ(tracker.Inflight(), 0);
     EXPECT_EQ(hook_inflight.load(), 0);
 
     tracker.Close();
@@ -120,13 +120,13 @@ TEST(InflightTrackerTest, GuardCanBeDestroyedOnAnotherThread) {
 TEST(InflightTrackerTest, WaitsForLastGuardWithoutHooks) {
     InflightTracker tracker("multiple guards");
     tracker.Wait();
-    EXPECT_TRUE(tracker.is_running());
+    EXPECT_TRUE(tracker.IsRunning());
 
     std::optional<InflightTracker::Guard> first{tracker.Enter()};
     std::optional<InflightTracker::Guard> second{tracker.Enter()};
-    ASSERT_TRUE(first->is_valid());
-    ASSERT_TRUE(second->is_valid());
-    EXPECT_EQ(tracker.inflight(), 2);
+    ASSERT_TRUE(first->IsValid());
+    ASSERT_TRUE(second->IsValid());
+    EXPECT_EQ(tracker.Inflight(), 2);
     EXPECT_TRUE(tracker.Close());
 
     std::array<std::promise<void>, 2> wait_started;
@@ -150,7 +150,7 @@ TEST(InflightTrackerTest, WaitsForLastGuardWithoutHooks) {
     }
 
     first.reset();
-    EXPECT_EQ(tracker.inflight(), 1);
+    EXPECT_EQ(tracker.Inflight(), 1);
     for (size_t i = 0; i < waiters.size(); ++i) {
         EXPECT_EQ(finished[i].wait_for(std::chrono::milliseconds(100)),
                   std::future_status::timeout)
@@ -166,9 +166,9 @@ TEST(InflightTrackerTest, WaitsForLastGuardWithoutHooks) {
     for (auto& waiter : waiters) {
         waiter.join();
     }
-    EXPECT_EQ(tracker.inflight(), 0);
+    EXPECT_EQ(tracker.Inflight(), 0);
     tracker.Wait();  // Waiting again after drain must also complete.
-    EXPECT_FALSE(tracker.is_running());
+    EXPECT_FALSE(tracker.IsRunning());
 }
 
 TEST(InflightTrackerTest, CloseDrainsEnteringAndLeavingHooks) {
@@ -198,12 +198,12 @@ TEST(InflightTrackerTest, CloseDrainsEnteringAndLeavingHooks) {
 
     std::thread worker([&] {
         auto guard = tracker.Enter();
-        admitted.store(guard.is_valid());
+        admitted.store(guard.IsValid());
     });
     EXPECT_EQ(entering_reached.wait_for(std::chrono::seconds(5)),
               std::future_status::ready)
         << "Enter did not reach its hook within the test deadline";
-    EXPECT_EQ(tracker.inflight(), 1);
+    EXPECT_EQ(tracker.Inflight(), 1);
     EXPECT_TRUE(tracker.Close());
 
     std::promise<void> wait_started;
@@ -227,7 +227,7 @@ TEST(InflightTrackerTest, CloseDrainsEnteringAndLeavingHooks) {
               std::future_status::ready)
         << "The admitted guard did not reach its leaving hook";
     EXPECT_TRUE(admitted.load());
-    EXPECT_EQ(tracker.inflight(), 1);
+    EXPECT_EQ(tracker.Inflight(), 1);
     EXPECT_EQ(left.load(), 0);
     EXPECT_EQ(finished.wait_for(std::chrono::milliseconds(100)),
               std::future_status::timeout)
@@ -243,7 +243,7 @@ TEST(InflightTrackerTest, CloseDrainsEnteringAndLeavingHooks) {
     EXPECT_TRUE(admitted.load());
     EXPECT_EQ(entered.load(), 1);
     EXPECT_EQ(left.load(), 1);
-    EXPECT_EQ(tracker.inflight(), 0);
+    EXPECT_EQ(tracker.Inflight(), 0);
 }
 
 TEST(InflightTrackerTest, ConcurrentEnterAndClosePreservesAccounting) {
@@ -262,7 +262,7 @@ TEST(InflightTrackerTest, ConcurrentEnterAndClosePreservesAccounting) {
             entrant = std::thread([&] {
                 start.arrive_and_wait();
                 auto guard = tracker.Enter();
-                if (guard.is_valid()) {
+                if (guard.IsValid()) {
                     ++admitted;
                 }
             });
@@ -277,12 +277,12 @@ TEST(InflightTrackerTest, ConcurrentEnterAndClosePreservesAccounting) {
         }
         {
             auto rejected = tracker.Enter();
-            EXPECT_FALSE(rejected.is_valid());
+            EXPECT_FALSE(rejected.IsValid());
         }
-        EXPECT_FALSE(tracker.is_running());
+        EXPECT_FALSE(tracker.IsRunning());
         EXPECT_EQ(entered.load(), admitted.load());
         EXPECT_EQ(left.load(), admitted.load());
-        EXPECT_EQ(tracker.inflight(), 0);
+        EXPECT_EQ(tracker.Inflight(), 0);
         tracker.Wait();
     }
 }

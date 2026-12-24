@@ -19,9 +19,9 @@ static_assert(sizeof(SerializedByte) == 1,
  *
  * To implement serialization for your class, you need to provide two methods:
  *
- * 1. **serialize_to()** - Template method that works with both
+ * 1. **SerializeTo()** - Template method that works with both
  * SerializeSizeCounter and SerializeWriter
- * 2. **deserialize_from()** - Static template method that reconstructs the
+ * 2. **DeserializeFrom()** - Static template method that reconstructs the
  * object
  *
  * Example implementation:
@@ -30,19 +30,19 @@ static_assert(sizeof(SerializedByte) == 1,
  * public:
  *     // Serialization method (works with both counter and writer)
  *     template <typename T>
- *     void serialize_to(T& serializer) const {
- *         serializer.write(&member1, sizeof(member1));
- *         serializer.write(&member2, sizeof(member2));
+ *     void SerializeTo(T& serializer) const {
+ *         serializer.Write(&member1, sizeof(member1));
+ *         serializer.Write(&member2, sizeof(member2));
  *         // ... serialize other members
  *     }
  *
  *     // Deserialization method
  *     template <typename T>
- *     static std::shared_ptr<MyClass> deserialize_from(T& serializer) {
+ *     static std::shared_ptr<MyClass> DeserializeFrom(T& serializer) {
  *         try {
  *             auto obj = std::make_shared<MyClass>();
- *             serializer.read(&obj->member1, sizeof(obj->member1));
- *             serializer.read(&obj->member2, sizeof(obj->member2));
+ *             serializer.Read(&obj->member1, sizeof(obj->member1));
+ *             serializer.Read(&obj->member2, sizeof(obj->member2));
  *             // ... deserialize other members
  *             return obj;
  *         } catch (const std::exception& e) {
@@ -60,8 +60,8 @@ static_assert(sizeof(SerializedByte) == 1,
  * @code
  * MyClass obj;
  * std::vector<SerializedByte> buffer;
- * serialize_to(obj, buffer);                    // Serialize
- * auto restored = deserialize_from<MyClass>(buffer);  // Deserialize
+ * SerializeTo(obj, buffer);                    // Serialize
+ * auto restored = DeserializeFrom<MyClass>(buffer);  // Deserialize
  * @endcode
  */
 
@@ -91,12 +91,12 @@ class SerializeSizeCounter {
      * @param data Pointer to the data that would be written
      * @param data_size Size of the data in bytes
      */
-    void write(const void* data, const size_t data_size) {
+    void Write(const void* data, const size_t data_size) {
         if (has_error_) {
             return;
         }
         if (data == nullptr) {
-            set_error("data is nullptr");
+            SetError("data is nullptr");
             return;
         }
         size_ += data_size;
@@ -108,14 +108,14 @@ class SerializeSizeCounter {
      *
      * @return Total size in bytes needed for the serialized data
      */
-    size_t get_size() const { return size_; }
+    size_t GetSize() const { return size_; }
 
     /**
      * @brief Sets an error state with a descriptive message
      *
      * @param error Error message describing what went wrong
      */
-    void set_error(const char* error) {
+    void SetError(const char* error) {
         has_error_ = true;
         error_ = error;
     }
@@ -125,14 +125,14 @@ class SerializeSizeCounter {
      *
      * @return true if an error occurred, false otherwise
      */
-    bool has_error() const { return has_error_; }
+    bool HasError() const { return has_error_; }
 
     /**
      * @brief Returns the error message if an error occurred
      *
      * @return Error message string, empty if no error occurred
      */
-    const std::string& get_error() const { return error_; }
+    const std::string& GetError() const { return error_; }
 
    private:
     size_t size_{0};  ///< Accumulated size of all data that would be serialized
@@ -176,16 +176,16 @@ class SerializeWriter {
      * @param data Pointer to the data to be written
      * @param data_size Size of the data in bytes
      */
-    void write(const void* data, const size_t data_size) {
+    void Write(const void* data, const size_t data_size) {
         if (has_error_) {
             return;
         }
         if (data == nullptr) {
-            set_error("null_pointer_data");
+            SetError("null_pointer_data");
             return;
         }
         if (data_size + offset_ > size_) {
-            set_error("buffer_overflow");
+            SetError("buffer_overflow");
             return;
         }
         std::memcpy(static_cast<uint8_t*>(buffer_) + offset_, data, data_size);
@@ -200,7 +200,7 @@ class SerializeWriter {
      *
      * @param error Error message describing what went wrong
      */
-    void set_error(const char* error) {
+    void SetError(const char* error) {
         has_error_ = true;
         error_ = error;
     }
@@ -210,14 +210,14 @@ class SerializeWriter {
      *
      * @return true if an error occurred, false otherwise
      */
-    bool has_error() const { return has_error_; }
+    bool HasError() const { return has_error_; }
 
     /**
      * @brief Returns the error message if an error occurred
      *
      * @return Error message string, empty if no error occurred
      */
-    const std::string& get_error() const { return error_; }
+    const std::string& GetError() const { return error_; }
 
     /**
      * @brief Checks if the buffer has been completely filled
@@ -228,7 +228,7 @@ class SerializeWriter {
      * @return true if the buffer is full (offset equals buffer size), false
      * otherwise
      */
-    bool finish_write() const { return offset_ >= size_; }
+    bool FinishWrite() const { return offset_ >= size_; }
 
    private:
     void* buffer_;    ///< Pointer to the target buffer for writing data
@@ -266,7 +266,7 @@ class SerializerReader {
      * @throws std::runtime_error if the read operation would exceed buffer
      * bounds
      */
-    void read(void* data, const size_t data_size) {
+    void Read(void* data, const size_t data_size) {
         if (offset_ + data_size > size_) {
             throw std::runtime_error("buffer_overflow");
         }
@@ -285,7 +285,7 @@ class SerializerReader {
      * @return true if all data has been read (offset equals buffer size), false
      * otherwise
      */
-    bool finish_read() const { return offset_ == size_; }
+    bool FinishRead() const { return offset_ == size_; }
 
    private:
     const void*
@@ -296,14 +296,14 @@ class SerializerReader {
 
 /**
  * @brief Serializes an object to a byte buffer using two-pass approach.
- * @tparam T Type that implements serialize_to(SerializeSizeCounter&) and
- * serialize_to(SerializeWriter&)
+ * @tparam T Type that implements SerializeTo(SerializeSizeCounter&) and
+ * SerializeTo(SerializeWriter&)
  * @param target Object to serialize (must not be null)
  * @param buffer Output buffer for serialized data
  * @return ErrorCode indicating success or failure
  */
 template <typename T>
-[[nodiscard]] ErrorCode serialize_to_internal(
+[[nodiscard]] ErrorCode SerializeToInternal(
     const T* target, std::vector<SerializedByte>& buffer) {
     if (target == nullptr) {
         return ErrorCode::INVALID_PARAMS;
@@ -311,24 +311,24 @@ template <typename T>
 
     // Get the size of the serialized data
     SerializeSizeCounter counter;
-    target->serialize_to(counter);
-    if (counter.has_error()) {
-        LOG(ERROR) << "Serializing failed, error=" << counter.get_error();
+    target->SerializeTo(counter);
+    if (counter.HasError()) {
+        LOG(ERROR) << "Serializing failed, error=" << counter.GetError();
         return ErrorCode::INTERNAL_ERROR;
     }
 
     // Serialize the data to the buffer
     buffer.clear();
-    buffer.resize(counter.get_size());
+    buffer.resize(counter.GetSize());
     SerializeWriter writer(buffer.data(), buffer.size());
-    target->serialize_to(writer);
+    target->SerializeTo(writer);
 
     // Check if the serialization failed
-    if (writer.has_error()) {
-        LOG(ERROR) << "Serializing failed, error=" << writer.get_error();
+    if (writer.HasError()) {
+        LOG(ERROR) << "Serializing failed, error=" << writer.GetError();
         return ErrorCode::INTERNAL_ERROR;
     }
-    if (!writer.finish_write()) {
+    if (!writer.FinishWrite()) {
         LOG(ERROR) << "Serializing failed, error=wrong_data_size";
         return ErrorCode::INTERNAL_ERROR;
     }
@@ -336,37 +336,37 @@ template <typename T>
 }
 
 template <typename T>
-[[nodiscard]] ErrorCode serialize_to(const T& target,
-                                     std::vector<SerializedByte>& buffer) {
-    return serialize_to_internal(std::addressof(target), buffer);
+[[nodiscard]] ErrorCode SerializeTo(const T& target,
+                                    std::vector<SerializedByte>& buffer) {
+    return SerializeToInternal(std::addressof(target), buffer);
 }
 
 template <typename T>
-[[nodiscard]] ErrorCode serialize_to(const std::shared_ptr<T>& target,
-                                     std::vector<SerializedByte>& buffer) {
-    return serialize_to_internal(target.get(), buffer);
+[[nodiscard]] ErrorCode SerializeTo(const std::shared_ptr<T>& target,
+                                    std::vector<SerializedByte>& buffer) {
+    return SerializeToInternal(target.get(), buffer);
 }
 
 /**
  * @brief Deserializes an object from a byte buffer.
- * @tparam T Type that implements static deserialize_from(SerializerReader&)
+ * @tparam T Type that implements static DeserializeFrom(SerializerReader&)
  * @param buffer Buffer containing serialized data
  * @return Shared pointer to deserialized object, or nullptr on failure
  */
 template <typename T>
-[[nodiscard]] std::shared_ptr<T> deserialize_from(
+[[nodiscard]] std::shared_ptr<T> DeserializeFrom(
     const std::vector<SerializedByte>& buffer) {
     try {
         // Deserialize the object
         SerializerReader reader(buffer.data(), buffer.size());
-        auto ret = T::deserialize_from(reader);
+        auto ret = T::DeserializeFrom(reader);
 
         // Check if the deserialization failed
         if (ret == nullptr) {
             LOG(ERROR) << "Deserializing failed, error=return_nullptr";
             return nullptr;
         }
-        if (!reader.finish_read()) {
+        if (!reader.FinishRead()) {
             LOG(ERROR) << "Deserializing failed, error=wrong_data_size";
             return nullptr;
         }

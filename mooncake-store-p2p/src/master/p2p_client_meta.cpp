@@ -22,13 +22,13 @@ P2PClientMeta::P2PClientMeta(const UUID& client_id,
 
 P2PClientMeta::~P2PClientMeta() {
     if (registered_) {
-        P2PMasterMetricManager::instance().OnClientRemoved(client_id_);
+        P2PMasterMetricManager::Instance().OnClientRemoved(client_id_);
     }
 }
 
 tl::expected<void, ErrorCode> P2PClientMeta::MountSegment(
     const P2PSegment& segment) {
-    SharedMutexLocker lock(&client_mutex_, shared_lock);
+    SharedMutexLocker lock(&client_mutex_, SHARED_LOCK);
     auto check_ret = inner_status_check_();
     if (!check_ret.has_value()) {
         LOG(ERROR) << "fail to inner check client status"
@@ -63,7 +63,7 @@ tl::expected<void, ErrorCode> P2PClientMeta::MountSegment(
 tl::expected<void, ErrorCode> P2PClientMeta::UnmountSegment(
     const UUID& segment_id) {
     {
-        SharedMutexLocker lock(&client_mutex_, shared_lock);
+        SharedMutexLocker lock(&client_mutex_, SHARED_LOCK);
         auto check_ret = inner_status_check_();
         if (!check_ret.has_value()) {
             LOG(ERROR) << "fail to inner check client status"
@@ -98,7 +98,7 @@ tl::expected<void, ErrorCode> P2PClientMeta::UnmountSegment(
 }
 
 tl::expected<std::vector<P2PSegment>, ErrorCode> P2PClientMeta::GetSegments() {
-    SharedMutexLocker lock(&client_mutex_, shared_lock);
+    SharedMutexLocker lock(&client_mutex_, SHARED_LOCK);
     auto check_ret = inner_status_check_();
     if (!check_ret.has_value()) {
         LOG(ERROR) << "fail to inner check client status"
@@ -111,7 +111,7 @@ tl::expected<std::vector<P2PSegment>, ErrorCode> P2PClientMeta::GetSegments() {
 
 tl::expected<std::pair<size_t, size_t>, ErrorCode> P2PClientMeta::QuerySegments(
     const std::string& segment_name) {
-    SharedMutexLocker lock(&client_mutex_, shared_lock);
+    SharedMutexLocker lock(&client_mutex_, SHARED_LOCK);
     auto check_ret = inner_status_check_();
     if (!check_ret.has_value()) {
         LOG(ERROR) << "fail to inner check client status"
@@ -124,7 +124,7 @@ tl::expected<std::pair<size_t, size_t>, ErrorCode> P2PClientMeta::QuerySegments(
 
 tl::expected<P2PSegment, ErrorCode> P2PClientMeta::QuerySegment(
     const UUID& segment_id) {
-    SharedMutexLocker lock(&client_mutex_, shared_lock);
+    SharedMutexLocker lock(&client_mutex_, SHARED_LOCK);
     auto check_ret = inner_status_check_();
     if (!check_ret.has_value()) {
         LOG(ERROR) << "fail to inner check client status"
@@ -137,7 +137,7 @@ tl::expected<P2PSegment, ErrorCode> P2PClientMeta::QuerySegment(
 
 tl::expected<void, ErrorCode> P2PClientMeta::CheckSegmentAvailable(
     const UUID& segment_id) const {
-    SharedMutexLocker lock(&client_mutex_, shared_lock);
+    SharedMutexLocker lock(&client_mutex_, SHARED_LOCK);
     auto check_ret = inner_status_check_();
     if (!check_ret.has_value()) {
         LOG(ERROR) << "fail to inner check client status"
@@ -152,13 +152,13 @@ void P2PClientMeta::SetSegmentRemovalCallback(SegmentRemovalCallback cb) {
     segment_removal_cb_ = std::move(cb);
 }
 
-P2PClientHealthState P2PClientMeta::get_health_state() const {
-    SharedMutexLocker lock(&client_mutex_, shared_lock);
+P2PClientHealthState P2PClientMeta::GetHealthState() const {
+    SharedMutexLocker lock(&client_mutex_, SHARED_LOCK);
     return health_state_;
 }
 
-bool P2PClientMeta::is_health() const {
-    SharedMutexLocker lock(&client_mutex_, shared_lock);
+bool P2PClientMeta::IsHealth() const {
+    SharedMutexLocker lock(&client_mutex_, SHARED_LOCK);
     return !recycled_ && health_state_.status == P2PClientStatus::HEALTH;
 }
 
@@ -237,26 +237,26 @@ void P2PClientMeta::apply_health_transition_(P2PClientStatus old_status,
     if (old_status == new_status || !registered_) {
         return;
     }
-    auto& metrics = P2PMasterMetricManager::instance();
+    auto& metrics = P2PMasterMetricManager::Instance();
     if (old_status == P2PClientStatus::HEALTH &&
         new_status == P2PClientStatus::DISCONNECTION) {
         LOG(INFO) << "the client is disconnected"
                   << ", client_id=" << client_id_;
-        metrics.dec_active_clients();
-        metrics.inc_clients_disconnected_total();
+        metrics.DecActiveClients();
+        metrics.IncClientsDisconnectedTotal();
     } else if (old_status == P2PClientStatus::DISCONNECTION &&
                new_status == P2PClientStatus::HEALTH) {
         LOG(INFO) << "the client is recovered"
                   << ", client_id=" << client_id_;
-        metrics.inc_active_clients();
-        metrics.inc_clients_recovered_total();
+        metrics.IncActiveClients();
+        metrics.IncClientsRecoveredTotal();
     } else if (new_status == P2PClientStatus::CRASHED) {
         LOG(INFO) << "the client is crashed"
                   << ", client_id=" << client_id_;
         if (old_status == P2PClientStatus::HEALTH) {
-            metrics.dec_active_clients();
+            metrics.DecActiveClients();
         }
-        metrics.inc_clients_crashed_total();
+        metrics.IncClientsCrashedTotal();
     } else {
         LOG(WARNING) << "unexpected P2P client health transition"
                      << ", client_id=" << client_id_
@@ -336,7 +336,7 @@ std::string P2PClientMeta::health_to_string_(P2PClientStatus status) const {
 }
 
 tl::expected<std::vector<std::string>, ErrorCode> P2PClientMeta::QueryIp() {
-    SharedMutexLocker lock(&client_mutex_, shared_lock);
+    SharedMutexLocker lock(&client_mutex_, SHARED_LOCK);
     auto check_ret = inner_status_check_();
     if (!check_ret.has_value()) {
         LOG(ERROR) << "fail to inner check client status"
@@ -414,7 +414,7 @@ P2PClientMeta::CapacityStat P2PClientMeta::get_write_score_capacity_(
 
 std::optional<P2PWriteCandidate> P2PClientMeta::GetWriteRouteCandidate(
     const P2PWriteRouteConfig& config) const {
-    SharedMutexLocker lock(&client_mutex_, shared_lock);
+    SharedMutexLocker lock(&client_mutex_, SHARED_LOCK);
     if (recycled_) {
         return std::nullopt;
     }

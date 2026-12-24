@@ -44,10 +44,10 @@ TEST(TinyLFUSketchTest, ManualResetHalvesCounters) {
     }
     const uint32_t before = s.Estimate(5);
     EXPECT_EQ(before, 10u);
-    EXPECT_EQ(s.reset_count(), 0u);
+    EXPECT_EQ(s.ResetCount(), 0u);
     s.Reset();
     EXPECT_EQ(s.Estimate(5), before / 2);  // 10 -> 5
-    EXPECT_EQ(s.reset_count(), 1u);
+    EXPECT_EQ(s.ResetCount(), 1u);
 }
 
 TEST(TinyLFUSketchTest, AutoResetReducesCounters) {
@@ -57,7 +57,7 @@ TEST(TinyLFUSketchTest, AutoResetReducesCounters) {
     }
     EXPECT_LT(s.size(), 4u);       // size counter was reduced by the reset
     EXPECT_LE(s.Estimate(9), 2u);  // counters halved (4 -> 2)
-    EXPECT_EQ(s.reset_count(), 1u);
+    EXPECT_EQ(s.ResetCount(), 1u);
 }
 
 TEST(TinyLFUSketchTest, IndependentRowsKeepUnrelatedKeysLow) {
@@ -101,7 +101,7 @@ TEST(TinyLFUSketchTest, FusedIncrementAndEstimateAcrossAutoReset) {
             << "i=" << i;
     }
     EXPECT_EQ(fused.size(), split.size());
-    EXPECT_EQ(fused.reset_count(), split.reset_count());
+    EXPECT_EQ(fused.ResetCount(), split.ResetCount());
 }
 
 TEST(TinyLFUSketchTest, MemoryMatchesCapacityWords) {
@@ -117,15 +117,16 @@ TEST(TinyLFUSketchTest, FixedDecayFromCapacity) {
 
     // Exact boundary fits without saturating; one above saturates cleanly
     // without 64-bit multiplication wraparound.
-    constexpr size_t MAX_EXACT_CAP = std::numeric_limits<uint32_t>::max() /
-                                     FixedDecayPolicy::kDefaultSampleMultiplier;
-    EXPECT_EQ(FixedDecayPolicy::FromCapacity(MAX_EXACT_CAP).sample_size(),
+    constexpr size_t MAX_EXACT_CAP =
+        std::numeric_limits<uint32_t>::max() /
+        FixedDecayPolicy::DEFAULT_SAMPLE_MULTIPLIER;
+    EXPECT_EQ(FixedDecayPolicy::FromCapacity(MAX_EXACT_CAP).SampleSize(),
               static_cast<uint32_t>(
-                  MAX_EXACT_CAP * FixedDecayPolicy::kDefaultSampleMultiplier));
-    EXPECT_EQ(FixedDecayPolicy::FromCapacity(MAX_EXACT_CAP + 1).sample_size(),
+                  MAX_EXACT_CAP * FixedDecayPolicy::DEFAULT_SAMPLE_MULTIPLIER));
+    EXPECT_EQ(FixedDecayPolicy::FromCapacity(MAX_EXACT_CAP + 1).SampleSize(),
               std::numeric_limits<uint32_t>::max());
     const size_t huge_cap = std::numeric_limits<size_t>::max() / 10 + 1;
-    EXPECT_EQ(FixedDecayPolicy::FromCapacity(huge_cap).sample_size(),
+    EXPECT_EQ(FixedDecayPolicy::FromCapacity(huge_cap).SampleSize(),
               std::numeric_limits<uint32_t>::max());
 }
 
@@ -149,7 +150,7 @@ TEST(TinyLFUSketchTest, TinyCapacityHasNoCrossRowSelfCollision) {
     for (uint64_t k = 0; k < 20; ++k) {
         zero_cap.Increment(k);
     }
-    EXPECT_GE(zero_cap.reset_count(), 1u);
+    EXPECT_GE(zero_cap.ResetCount(), 1u);
 }
 
 TEST(TinyLFUSketchTest, AllSixteenNibblesReachableForPowerOfTwoCapacity) {
@@ -175,12 +176,12 @@ TEST(TinyLFUSketchTest, DefaultAutoResetTriggersAndBoundsFalsePositives) {
     constexpr size_t CAP = 4096;
     constexpr uint64_t SAMPLE_SIZE = CAP * 10;
     FrequencySketch s(CAP);  // default sample_size = 40,960
-    ASSERT_EQ(s.reset_count(), 0u);
+    ASSERT_EQ(s.ResetCount(), 0u);
 
     for (uint64_t k = 1; k <= SAMPLE_SIZE * 2; ++k) {
         s.IncrementAndEstimate(k);
     }
-    EXPECT_GE(s.reset_count(), 2u);
+    EXPECT_GE(s.ResetCount(), 2u);
 
     // Probe brand-new unseen keys: pre-reset load (~2.5 first cycle) must keep
     // false positives into warm (>=3) low and hot (>=8) zero.
@@ -212,14 +213,14 @@ TEST(TinyLFUSketchTest, ResetAdjustsSizeForOddCountersBeforeHalving) {
     EXPECT_EQ(s.Estimate(101), 1u);
     EXPECT_EQ(s.Estimate(202), 0u);
     EXPECT_EQ(s.size(), 1u);
-    EXPECT_EQ(s.reset_count(), 1u);
+    EXPECT_EQ(s.ResetCount(), 1u);
 
     // A second reset clears the remaining odd key (size=1, dec=1) cleanly to 0
     // without unsigned underflow.
     s.Reset();
     EXPECT_EQ(s.Estimate(101), 0u);
     EXPECT_EQ(s.size(), 0u);
-    EXPECT_EQ(s.reset_count(), 2u);
+    EXPECT_EQ(s.ResetCount(), 2u);
 }
 
 }  // namespace

@@ -53,7 +53,7 @@ class InflightTracker {
                 tracker_->retire_();
             }
         }
-        bool is_valid() const { return tracker_ != nullptr; }
+        bool IsValid() const { return tracker_ != nullptr; }
 
        private:
         InflightTracker* tracker_ = nullptr;  // non-null iff admitted
@@ -77,8 +77,8 @@ class InflightTracker {
         LOG(INFO) << name_ << ": drained";
     }
 
-    bool is_running() const { return running_.load(std::memory_order_acquire); }
-    int inflight() const { return inflight_.load(std::memory_order_acquire); }
+    bool IsRunning() const { return running_.load(std::memory_order_acquire); }
+    int Inflight() const { return inflight_.load(std::memory_order_acquire); }
 
    private:
     bool admit_() {

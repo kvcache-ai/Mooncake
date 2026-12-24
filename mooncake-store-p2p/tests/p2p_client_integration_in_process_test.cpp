@@ -442,7 +442,7 @@ TEST_F(P2PClientIntegrationTest, RemoveLocalObject) {
         ASSERT_TRUE(client_->Put(key, slices, local).has_value());
         auto read = client_->Get(key);
         ASSERT_TRUE(read.has_value()) << read.error();
-        EXPECT_EQ(std::string(static_cast<const char*>((*read)->ptr()),
+        EXPECT_EQ(std::string(static_cast<const char*>((*read)->Ptr()),
                               (*read)->size()),
                   data);
 
@@ -564,7 +564,7 @@ TEST_F(P2PClientIntegrationTest, LargePutGet) {
 }
 
 TEST_F(P2PClientIntegrationTest, LocalPutGetWithTeTransferMode) {
-    const int port = getFreeTcpPort();
+    const int port = GetFreeTcpPort();
     ASSERT_GT(port, 0);
     auto te_client = create_p2p_client_("localhost:" + std::to_string(port),
                                         /*rpc_port=*/0, "te");
@@ -612,7 +612,7 @@ TEST_F(P2PClientIntegrationTest, LocalPutGetWithTeTransferMode) {
 }
 
 TEST_F(P2PClientIntegrationTest, LocalGetBufferHandleWithTeTransferMode) {
-    const int port = getFreeTcpPort();
+    const int port = GetFreeTcpPort();
     ASSERT_GT(port, 0);
     auto te_client = create_p2p_client_("localhost:" + std::to_string(port),
                                         /*rpc_port=*/0, "te");
@@ -630,9 +630,9 @@ TEST_F(P2PClientIntegrationTest, LocalGetBufferHandleWithTeTransferMode) {
     ASSERT_TRUE(put_result.has_value())
         << "Put failed: " << static_cast<int>(put_result.error());
 
-    auto allocator = ClientBufferAllocator::create(payload.size());
+    auto allocator = ClientBufferAllocator::Create(payload.size());
     ASSERT_NE(allocator, nullptr);
-    auto reg_dst = te_client->RegisterTransferBuffer(allocator->getBase(),
+    auto reg_dst = te_client->RegisterTransferBuffer(allocator->GetBase(),
                                                      allocator->size(), "*");
     ASSERT_TRUE(reg_dst.has_value());
 
@@ -644,9 +644,9 @@ TEST_F(P2PClientIntegrationTest, LocalGetBufferHandleWithTeTransferMode) {
     ASSERT_NE(buffer_handle, nullptr);
     ASSERT_EQ(buffer_handle->size(), payload.size());
     EXPECT_EQ(
-        0, std::memcmp(buffer_handle->ptr(), payload.data(), payload.size()));
+        0, std::memcmp(buffer_handle->Ptr(), payload.data(), payload.size()));
 
-    auto unreg_dst = te_client->unregisterLocalMemory(allocator->getBase());
+    auto unreg_dst = te_client->unregisterLocalMemory(allocator->GetBase());
     auto unreg_src = te_client->unregisterLocalMemory(payload.data(), false);
     EXPECT_TRUE(unreg_dst.has_value());
     EXPECT_TRUE(unreg_src.has_value());

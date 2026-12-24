@@ -21,10 +21,8 @@ tl::expected<void, ErrorCode> P2PSegmentManager::MountSegment(
 
     const MemoryType type = segment.memory_type;
     if (type == MemoryType::NVME) {
-        P2PMasterMetricManager::instance().inc_total_file_capacity(
-            segment.size);
-        P2PMasterMetricManager::instance().inc_allocated_file_size(
-            segment.usage);
+        P2PMasterMetricManager::Instance().IncTotalFileCapacity(segment.size);
+        P2PMasterMetricManager::Instance().IncAllocatedFileSize(segment.usage);
     } else {
         if (type != MemoryType::DRAM) {
             LOG(WARNING) << "mounting segment with unsupported memory type, "
@@ -33,10 +31,10 @@ tl::expected<void, ErrorCode> P2PSegmentManager::MountSegment(
                          << ", name=" << segment.name
                          << ", memory_type=" << MemoryTypeToString(type);
         }
-        P2PMasterMetricManager::instance().inc_total_mem_capacity(segment.name,
-                                                                  segment.size);
-        P2PMasterMetricManager::instance().inc_allocated_mem_size(
-            segment.name, segment.usage);
+        P2PMasterMetricManager::Instance().IncTotalMemCapacity(segment.name,
+                                                               segment.size);
+        P2PMasterMetricManager::Instance().IncAllocatedMemSize(segment.name,
+                                                               segment.usage);
     }
     return {};
 }
@@ -70,9 +68,8 @@ tl::expected<void, ErrorCode> P2PSegmentManager::UnmountSegment(
     const MemoryType type = segment.memory_type;
     const size_t usage = segment.usage;
     if (type == MemoryType::NVME) {
-        P2PMasterMetricManager::instance().dec_total_file_capacity(
-            segment.size);
-        P2PMasterMetricManager::instance().dec_allocated_file_size(usage);
+        P2PMasterMetricManager::Instance().DecTotalFileCapacity(segment.size);
+        P2PMasterMetricManager::Instance().DecAllocatedFileSize(usage);
     } else {
         if (type != MemoryType::DRAM) {
             LOG(WARNING) << "unmounting segment with unsupported memory type, "
@@ -81,10 +78,10 @@ tl::expected<void, ErrorCode> P2PSegmentManager::UnmountSegment(
                          << ", name=" << segment.name
                          << ", memory_type=" << MemoryTypeToString(type);
         }
-        P2PMasterMetricManager::instance().dec_total_mem_capacity(segment.name,
-                                                                  segment.size);
-        P2PMasterMetricManager::instance().dec_allocated_mem_size(segment.name,
-                                                                  usage);
+        P2PMasterMetricManager::Instance().DecTotalMemCapacity(segment.name,
+                                                               segment.size);
+        P2PMasterMetricManager::Instance().DecAllocatedMemSize(segment.name,
+                                                               usage);
     }
     mounted_segments_.erase(it);
     return {};
@@ -92,7 +89,7 @@ tl::expected<void, ErrorCode> P2PSegmentManager::UnmountSegment(
 
 tl::expected<std::pair<size_t, size_t>, ErrorCode>
 P2PSegmentManager::QuerySegments(const std::string& segment) {
-    SharedMutexLocker lock(&segment_mutex_, shared_lock);
+    SharedMutexLocker lock(&segment_mutex_, SHARED_LOCK);
     for (const auto& entry : mounted_segments_) {
         if (entry.second.name == segment) {
             return std::make_pair(entry.second.usage, entry.second.size);
@@ -103,7 +100,7 @@ P2PSegmentManager::QuerySegments(const std::string& segment) {
 
 tl::expected<P2PSegment, ErrorCode> P2PSegmentManager::QuerySegment(
     const UUID& segment_id) {
-    SharedMutexLocker lock(&segment_mutex_, shared_lock);
+    SharedMutexLocker lock(&segment_mutex_, SHARED_LOCK);
     auto it = mounted_segments_.find(segment_id);
     if (it == mounted_segments_.end()) {
         LOG(WARNING) << "QuerySegment: segment not found"
@@ -115,7 +112,7 @@ tl::expected<P2PSegment, ErrorCode> P2PSegmentManager::QuerySegment(
 
 tl::expected<void, ErrorCode> P2PSegmentManager::CheckSegmentExists(
     const UUID& segment_id) const {
-    SharedMutexLocker lock(&segment_mutex_, shared_lock);
+    SharedMutexLocker lock(&segment_mutex_, SHARED_LOCK);
     if (!mounted_segments_.contains(segment_id)) {
         LOG(WARNING) << "CheckSegmentExists: segment not found"
                      << ", segment_id=" << segment_id;
@@ -126,7 +123,7 @@ tl::expected<void, ErrorCode> P2PSegmentManager::CheckSegmentExists(
 
 tl::expected<std::vector<P2PSegment>, ErrorCode>
 P2PSegmentManager::GetSegments() {
-    SharedMutexLocker lock(&segment_mutex_, shared_lock);
+    SharedMutexLocker lock(&segment_mutex_, SHARED_LOCK);
     std::vector<P2PSegment> segments;
     segments.reserve(mounted_segments_.size());
     for (const auto& entry : mounted_segments_) {
@@ -158,26 +155,26 @@ tl::expected<size_t, ErrorCode> P2PSegmentManager::UpdateSegmentUsage(
     const int64_t delta = usage >= old_usage
                               ? static_cast<int64_t>(usage - old_usage)
                               : -static_cast<int64_t>(old_usage - usage);
-    auto& metrics = P2PMasterMetricManager::instance();
+    auto& metrics = P2PMasterMetricManager::Instance();
     if (it->second.memory_type == MemoryType::NVME) {
         if (delta >= 0) {
-            metrics.inc_allocated_file_size(delta);
+            metrics.IncAllocatedFileSize(delta);
         } else {
-            metrics.dec_allocated_file_size(-delta);
+            metrics.DecAllocatedFileSize(-delta);
         }
     } else {
         // Unsupported types count toward the mem gauge.
         if (delta >= 0) {
-            metrics.inc_allocated_mem_size(it->second.name, delta);
+            metrics.IncAllocatedMemSize(it->second.name, delta);
         } else {
-            metrics.dec_allocated_mem_size(it->second.name, -delta);
+            metrics.DecAllocatedMemSize(it->second.name, -delta);
         }
     }
     return old_usage;
 }
 
 size_t P2PSegmentManager::GetSegmentUsage(const UUID& segment_id) const {
-    SharedMutexLocker lock(&segment_mutex_, shared_lock);
+    SharedMutexLocker lock(&segment_mutex_, SHARED_LOCK);
     auto it = mounted_segments_.find(segment_id);
     if (it == mounted_segments_.end()) {
         LOG(WARNING) << "segment does not exist"
@@ -188,7 +185,7 @@ size_t P2PSegmentManager::GetSegmentUsage(const UUID& segment_id) const {
 }
 
 void P2PSegmentManager::ForEachSegment(const SegmentVisitor& visitor) const {
-    SharedMutexLocker lock(&segment_mutex_, shared_lock);
+    SharedMutexLocker lock(&segment_mutex_, SHARED_LOCK);
     for (const auto& [id, segment] : mounted_segments_) {
         if (visitor(segment)) {
             break;
@@ -197,7 +194,7 @@ void P2PSegmentManager::ForEachSegment(const SegmentVisitor& visitor) const {
 }
 
 std::pair<size_t, size_t> P2PSegmentManager::GetCapacityUsage() const {
-    SharedMutexLocker lock(&segment_mutex_, shared_lock);
+    SharedMutexLocker lock(&segment_mutex_, SHARED_LOCK);
     return {total_capacity_, total_usage_};
 }
 

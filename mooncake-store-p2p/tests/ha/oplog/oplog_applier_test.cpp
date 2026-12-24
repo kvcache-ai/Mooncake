@@ -86,7 +86,7 @@ class OpLogApplierTest : public ::testing::Test {
 
 TEST_F(OpLogApplierTest, TestApplyPublishRoute) {
     OpLogEntry entry =
-        MakeEntry(1, OpType_PUBLISH_ROUTE, "key1", MakeValidPayload("key1"));
+        MakeEntry(1, OP_TYPE_PUBLISH_ROUTE, "key1", MakeValidPayload("key1"));
 
     EXPECT_TRUE(applier_->ApplyOpLogEntry(entry));
     // After applying seq=1, expected_sequence_id becomes 2
@@ -98,12 +98,12 @@ TEST_F(OpLogApplierTest, TestApplyPublishRoute) {
 TEST_F(OpLogApplierTest, TestApplyWithdrawRoute) {
     // First add a key
     OpLogEntry entry1 =
-        MakeEntry(1, OpType_PUBLISH_ROUTE, "key1", MakeValidPayload("key1"));
+        MakeEntry(1, OP_TYPE_PUBLISH_ROUTE, "key1", MakeValidPayload("key1"));
     EXPECT_TRUE(applier_->ApplyOpLogEntry(entry1));
     EXPECT_TRUE(metadata_store_->RouteExists("key1"));
 
     // Then revoke it
-    OpLogEntry entry2 = MakeEntry(2, OpType_WITHDRAW_ROUTE, "key1",
+    OpLogEntry entry2 = MakeEntry(2, OP_TYPE_WITHDRAW_ROUTE, "key1",
                                   MakeWithdrawPayload("key1"));
     EXPECT_TRUE(applier_->ApplyOpLogEntry(entry2));
     EXPECT_EQ(3u, applier_->GetExpectedSequenceId());
@@ -112,41 +112,39 @@ TEST_F(OpLogApplierTest, TestApplyWithdrawRoute) {
 
 TEST_F(OpLogApplierTest, NoopAdvancesSequenceWithoutChangingMetadata) {
     const auto before_noops =
-        HAMetricManager::instance().get_oplog_applied_noop_entries_total();
+        HAMetricManager::Instance().GetOplogAppliedNoopEntriesTotal();
     EXPECT_TRUE(applier_->ApplyOpLogEntry(
-        MakeEntry(1, OpType_PUBLISH_ROUTE, "key1", MakeValidPayload("key1"))));
+        MakeEntry(1, OP_TYPE_PUBLISH_ROUTE, "key1", MakeValidPayload("key1"))));
     ASSERT_EQ(1u, metadata_store_->GetRouteKeyCount());
 
-    const auto noop = MakeEntry(2, OpType_NOOP, "", "");
+    const auto noop = MakeEntry(2, OP_TYPE_NOOP, "", "");
     EXPECT_EQ(0u, applier_->ApplyOpLogEntries({noop}));
     EXPECT_EQ(3u, applier_->GetExpectedSequenceId());
     EXPECT_EQ(1u, metadata_store_->GetRouteKeyCount());
-    EXPECT_EQ(
-        before_noops + 1,
-        HAMetricManager::instance().get_oplog_applied_noop_entries_total());
+    EXPECT_EQ(before_noops + 1,
+              HAMetricManager::Instance().GetOplogAppliedNoopEntriesTotal());
 
     EXPECT_TRUE(applier_->ApplyOpLogEntry(noop));  // Duplicate is harmless.
     EXPECT_EQ(3u, applier_->GetExpectedSequenceId());
     EXPECT_TRUE(applier_->ApplyOpLogEntry(MakeEntry(
-        3, OpType_WITHDRAW_ROUTE, "key1", MakeWithdrawPayload("key1"))));
+        3, OP_TYPE_WITHDRAW_ROUTE, "key1", MakeWithdrawPayload("key1"))));
     EXPECT_FALSE(metadata_store_->RouteExists("key1"));
 }
 
 TEST_F(OpLogApplierTest, PendingNoopDrainsAfterPreviousEntry) {
     const auto before_noops =
-        HAMetricManager::instance().get_oplog_applied_noop_entries_total();
-    const auto noop = MakeEntry(2, OpType_NOOP, "", "");
+        HAMetricManager::Instance().GetOplogAppliedNoopEntriesTotal();
+    const auto noop = MakeEntry(2, OP_TYPE_NOOP, "", "");
     EXPECT_FALSE(applier_->ApplyOpLogEntry(noop));
     EXPECT_TRUE(applier_->ApplyOpLogEntry(MakeEntry(
-        1, OpType_WITHDRAW_ROUTE, "key1", MakeWithdrawPayload("key1"))));
+        1, OP_TYPE_WITHDRAW_ROUTE, "key1", MakeWithdrawPayload("key1"))));
     EXPECT_EQ(3u, applier_->GetExpectedSequenceId());
-    EXPECT_EQ(
-        before_noops + 1,
-        HAMetricManager::instance().get_oplog_applied_noop_entries_total());
+    EXPECT_EQ(before_noops + 1,
+              HAMetricManager::Instance().GetOplogAppliedNoopEntriesTotal());
 }
 
 TEST_F(OpLogApplierTest, ConfiguredPendingCapacity) {
-    auto& status = HAStatusManager::instance();
+    auto& status = HAStatusManager::Instance();
     status.Reset();
     status.Configure(true, cluster_id_, "local");
     status.SetRoleState("standby", "WATCHING");
@@ -154,18 +152,18 @@ TEST_F(OpLogApplierTest, ConfiguredPendingCapacity) {
     P2POpLogApplier applier(metadata_store_.get(), cluster_id_, nullptr,
                             /*max_pending_entries=*/2);
     EXPECT_FALSE(applier.ApplyOpLogEntry(MakeEntry(
-        2, OpType_WITHDRAW_ROUTE, "key2", MakeWithdrawPayload("key2"))));
+        2, OP_TYPE_WITHDRAW_ROUTE, "key2", MakeWithdrawPayload("key2"))));
     EXPECT_FALSE(applier.ApplyOpLogEntry(MakeEntry(
-        3, OpType_WITHDRAW_ROUTE, "key3", MakeWithdrawPayload("key3"))));
+        3, OP_TYPE_WITHDRAW_ROUTE, "key3", MakeWithdrawPayload("key3"))));
     EXPECT_FALSE(applier.ApplyOpLogEntry(MakeEntry(
-        4, OpType_WITHDRAW_ROUTE, "key4", MakeWithdrawPayload("key4"))));
+        4, OP_TYPE_WITHDRAW_ROUTE, "key4", MakeWithdrawPayload("key4"))));
     const auto doctor = status.SerializeDoctorJson();
     EXPECT_NE(doctor.find("OPLOG_PENDING_REJECTED"), std::string::npos);
     EXPECT_NE(doctor.find("first_rejected_sequence_id=4,"), std::string::npos);
     EXPECT_NE(doctor.find("capacity=2,"), std::string::npos);
 
     EXPECT_TRUE(applier.ApplyOpLogEntry(MakeEntry(
-        1, OpType_WITHDRAW_ROUTE, "key1", MakeWithdrawPayload("key1"))));
+        1, OP_TYPE_WITHDRAW_ROUTE, "key1", MakeWithdrawPayload("key1"))));
 
     // Sequence 4 was rejected after the two-entry pending buffer filled.
     EXPECT_EQ(4u, applier.GetExpectedSequenceId());
@@ -185,11 +183,11 @@ TEST_F(OpLogApplierTest, TestApplyOpLogEntry_InvalidOpType) {
 
 TEST_F(OpLogApplierTest, TestApplyInOrder) {
     OpLogEntry entry1 =
-        MakeEntry(1, OpType_PUBLISH_ROUTE, "key1", MakeValidPayload("key1"));
+        MakeEntry(1, OP_TYPE_PUBLISH_ROUTE, "key1", MakeValidPayload("key1"));
     OpLogEntry entry2 =
-        MakeEntry(2, OpType_PUBLISH_ROUTE, "key2", MakeValidPayload("key2"));
+        MakeEntry(2, OP_TYPE_PUBLISH_ROUTE, "key2", MakeValidPayload("key2"));
     OpLogEntry entry3 =
-        MakeEntry(3, OpType_PUBLISH_ROUTE, "key3", MakeValidPayload("key3"));
+        MakeEntry(3, OP_TYPE_PUBLISH_ROUTE, "key3", MakeValidPayload("key3"));
 
     EXPECT_TRUE(applier_->ApplyOpLogEntry(entry1));
     EXPECT_EQ(2u, applier_->GetExpectedSequenceId());
@@ -206,11 +204,11 @@ TEST_F(OpLogApplierTest, TestApplyInOrder) {
 
 TEST_F(OpLogApplierTest, TestApplyOutOfOrder) {
     OpLogEntry entry1 =
-        MakeEntry(1, OpType_PUBLISH_ROUTE, "key1", MakeValidPayload("key1"));
+        MakeEntry(1, OP_TYPE_PUBLISH_ROUTE, "key1", MakeValidPayload("key1"));
     OpLogEntry entry3 =
-        MakeEntry(3, OpType_PUBLISH_ROUTE, "key3", MakeValidPayload("key3"));
+        MakeEntry(3, OP_TYPE_PUBLISH_ROUTE, "key3", MakeValidPayload("key3"));
     OpLogEntry entry2 =
-        MakeEntry(2, OpType_PUBLISH_ROUTE, "key2", MakeValidPayload("key2"));
+        MakeEntry(2, OP_TYPE_PUBLISH_ROUTE, "key2", MakeValidPayload("key2"));
 
     // Apply entry1 (seq=1) - should succeed
     EXPECT_TRUE(applier_->ApplyOpLogEntry(entry1));
@@ -240,9 +238,9 @@ TEST_F(OpLogApplierTest, TestApplyOutOfOrder) {
 
 TEST_F(OpLogApplierTest, TestApplyWithGap) {
     OpLogEntry entry1 =
-        MakeEntry(1, OpType_PUBLISH_ROUTE, "key1", MakeValidPayload("key1"));
+        MakeEntry(1, OP_TYPE_PUBLISH_ROUTE, "key1", MakeValidPayload("key1"));
     OpLogEntry entry4 =
-        MakeEntry(4, OpType_PUBLISH_ROUTE, "key4", MakeValidPayload("key4"));
+        MakeEntry(4, OP_TYPE_PUBLISH_ROUTE, "key4", MakeValidPayload("key4"));
 
     // Apply entry1 (seq=1)
     EXPECT_TRUE(applier_->ApplyOpLogEntry(entry1));
@@ -261,8 +259,8 @@ TEST_F(OpLogApplierTest, TestApplyWithGap) {
 
 TEST_F(OpLogApplierTest, TestApplyDuplicateSequenceId) {
     OpLogEntry entry1 =
-        MakeEntry(1, OpType_PUBLISH_ROUTE, "key1", MakeValidPayload("key1"));
-    OpLogEntry entry1_dup = MakeEntry(1, OpType_PUBLISH_ROUTE, "key1_dup",
+        MakeEntry(1, OP_TYPE_PUBLISH_ROUTE, "key1", MakeValidPayload("key1"));
+    OpLogEntry entry1_dup = MakeEntry(1, OP_TYPE_PUBLISH_ROUTE, "key1_dup",
                                       MakeValidPayload("key1_dup"));
 
     // Apply entry1
@@ -299,15 +297,15 @@ class OpLogApplierGapTest : public ::testing::Test {
 TEST_F(OpLogApplierGapTest, RequestMissingOpLog_Success) {
     // Pre-populate seq=2 in mock store
     OpLogEntry missing =
-        MakeEntry(2, OpType_PUBLISH_ROUTE, "key2", MakeValidPayload("key2"));
+        MakeEntry(2, OP_TYPE_PUBLISH_ROUTE, "key2", MakeValidPayload("key2"));
     mock_oplog_store_->WriteOpLog(missing);
 
     // Apply seq=1
     EXPECT_TRUE(applier_->ApplyOpLogEntry(
-        MakeEntry(1, OpType_PUBLISH_ROUTE, "key1", MakeValidPayload("key1"))));
+        MakeEntry(1, OP_TYPE_PUBLISH_ROUTE, "key1", MakeValidPayload("key1"))));
     // Apply seq=3 (gap at seq=2)
     EXPECT_FALSE(applier_->ApplyOpLogEntry(
-        MakeEntry(3, OpType_PUBLISH_ROUTE, "key3", MakeValidPayload("key3"))));
+        MakeEntry(3, OP_TYPE_PUBLISH_ROUTE, "key3", MakeValidPayload("key3"))));
 
     // First call registers the gap in missing_sequence_ids_
     applier_->ProcessPendingEntries();
@@ -328,9 +326,9 @@ TEST_F(OpLogApplierGapTest, RequestMissingOpLog_StoreError) {
     mock_oplog_store_->SetReadError(ErrorCode::ETCD_OPERATION_ERROR);
 
     EXPECT_TRUE(applier_->ApplyOpLogEntry(
-        MakeEntry(1, OpType_PUBLISH_ROUTE, "key1", MakeValidPayload("key1"))));
+        MakeEntry(1, OP_TYPE_PUBLISH_ROUTE, "key1", MakeValidPayload("key1"))));
     EXPECT_FALSE(applier_->ApplyOpLogEntry(
-        MakeEntry(3, OpType_PUBLISH_ROUTE, "key3", MakeValidPayload("key3"))));
+        MakeEntry(3, OP_TYPE_PUBLISH_ROUTE, "key3", MakeValidPayload("key3"))));
 
     // First call registers the gap
     applier_->ProcessPendingEntries();
@@ -347,9 +345,9 @@ TEST_F(OpLogApplierGapTest, RequestMissingOpLog_NotFound) {
     // Don't preload seq=2 in mock store
 
     EXPECT_TRUE(applier_->ApplyOpLogEntry(
-        MakeEntry(1, OpType_PUBLISH_ROUTE, "key1", MakeValidPayload("key1"))));
+        MakeEntry(1, OP_TYPE_PUBLISH_ROUTE, "key1", MakeValidPayload("key1"))));
     EXPECT_FALSE(applier_->ApplyOpLogEntry(
-        MakeEntry(3, OpType_PUBLISH_ROUTE, "key3", MakeValidPayload("key3"))));
+        MakeEntry(3, OP_TYPE_PUBLISH_ROUTE, "key3", MakeValidPayload("key3"))));
 
     // First call registers the gap
     applier_->ProcessPendingEntries();
@@ -365,7 +363,7 @@ TEST_F(OpLogApplierGapTest, RequestMissingOpLog_NotFound) {
 
 TEST_F(OpLogApplierTest, TestApplyOpLogEntry_ValidChecksum) {
     OpLogEntry entry =
-        MakeEntry(1, OpType_PUBLISH_ROUTE, "key1", MakeValidPayload("key1"));
+        MakeEntry(1, OP_TYPE_PUBLISH_ROUTE, "key1", MakeValidPayload("key1"));
 
     EXPECT_TRUE(applier_->ApplyOpLogEntry(entry));
     EXPECT_EQ(2u, applier_->GetExpectedSequenceId());
@@ -373,7 +371,7 @@ TEST_F(OpLogApplierTest, TestApplyOpLogEntry_ValidChecksum) {
 }
 
 TEST_F(OpLogApplierTest, TestApplyOpLogEntry_InvalidChecksum) {
-    OpLogEntry entry = MakeEntry(1, OpType_WITHDRAW_ROUTE, "key1",
+    OpLogEntry entry = MakeEntry(1, OP_TYPE_WITHDRAW_ROUTE, "key1",
                                  MakeWithdrawPayload("key1"));
 
     // Tamper with the checksum
@@ -385,7 +383,7 @@ TEST_F(OpLogApplierTest, TestApplyOpLogEntry_InvalidChecksum) {
 }
 
 TEST_F(OpLogApplierTest, TestChecksumFailureMetric) {
-    OpLogEntry entry = MakeEntry(1, OpType_WITHDRAW_ROUTE, "key1",
+    OpLogEntry entry = MakeEntry(1, OP_TYPE_WITHDRAW_ROUTE, "key1",
                                  MakeWithdrawPayload("key1"));
 
     // Tamper with the checksum
@@ -399,18 +397,18 @@ TEST_F(OpLogApplierTest, TestChecksumFailureMetric) {
 
 TEST_F(OpLogApplierTest, TestApplyOpLogEntry_ValidSize) {
     OpLogEntry entry =
-        MakeEntry(1, OpType_PUBLISH_ROUTE, "key1", MakeValidPayload("key1"));
+        MakeEntry(1, OP_TYPE_PUBLISH_ROUTE, "key1", MakeValidPayload("key1"));
 
     EXPECT_TRUE(OpLogManager::ValidateEntrySize(entry));
     EXPECT_TRUE(applier_->ApplyOpLogEntry(entry));
 }
 
 TEST_F(OpLogApplierTest, TestApplyOpLogEntry_InvalidSize) {
-    OpLogEntry entry = MakeEntry(1, OpType_WITHDRAW_ROUTE, "key1",
+    OpLogEntry entry = MakeEntry(1, OP_TYPE_WITHDRAW_ROUTE, "key1",
                                  MakeWithdrawPayload("key1"));
 
     // Make key too large
-    entry.object_key.assign(OpLogManager::kMaxObjectKeySize + 1, 'k');
+    entry.object_key.assign(OpLogManager::MAX_OBJECT_KEY_SIZE + 1, 'k');
 
     EXPECT_FALSE(OpLogManager::ValidateEntrySize(entry));
     EXPECT_FALSE(applier_->ApplyOpLogEntry(entry));
@@ -419,11 +417,11 @@ TEST_F(OpLogApplierTest, TestApplyOpLogEntry_InvalidSize) {
 }
 
 TEST_F(OpLogApplierTest, TestApplyOpLogEntry_PayloadTooLarge) {
-    OpLogEntry entry = MakeEntry(1, OpType_WITHDRAW_ROUTE, "key1",
+    OpLogEntry entry = MakeEntry(1, OP_TYPE_WITHDRAW_ROUTE, "key1",
                                  MakeWithdrawPayload("key1"));
 
     // Make payload too large
-    entry.payload.assign(OpLogManager::kMaxPayloadSize + 1, 'p');
+    entry.payload.assign(OpLogManager::MAX_PAYLOAD_SIZE + 1, 'p');
 
     EXPECT_FALSE(OpLogManager::ValidateEntrySize(entry));
     EXPECT_FALSE(applier_->ApplyOpLogEntry(entry));
@@ -439,7 +437,7 @@ TEST_F(OpLogApplierTest, TestRecover) {
 
     // Apply entry with seq=11 should succeed
     OpLogEntry entry =
-        MakeEntry(11, OpType_PUBLISH_ROUTE, "key1", MakeValidPayload("key1"));
+        MakeEntry(11, OP_TYPE_PUBLISH_ROUTE, "key1", MakeValidPayload("key1"));
     EXPECT_TRUE(applier_->ApplyOpLogEntry(entry));
     EXPECT_EQ(12u, applier_->GetExpectedSequenceId());
 }
@@ -451,16 +449,16 @@ TEST_F(OpLogApplierTest, TestRecover_ZeroSequenceId) {
 
     // Apply entry with seq=1 should succeed
     OpLogEntry entry =
-        MakeEntry(1, OpType_PUBLISH_ROUTE, "key1", MakeValidPayload("key1"));
+        MakeEntry(1, OP_TYPE_PUBLISH_ROUTE, "key1", MakeValidPayload("key1"));
     EXPECT_TRUE(applier_->ApplyOpLogEntry(entry));
     EXPECT_EQ(2u, applier_->GetExpectedSequenceId());
 }
 
 TEST_F(OpLogApplierTest, TestRecover_AfterGap) {
     OpLogEntry entry1 =
-        MakeEntry(1, OpType_PUBLISH_ROUTE, "key1", MakeValidPayload("key1"));
+        MakeEntry(1, OP_TYPE_PUBLISH_ROUTE, "key1", MakeValidPayload("key1"));
     OpLogEntry entry3 =
-        MakeEntry(3, OpType_PUBLISH_ROUTE, "key3", MakeValidPayload("key3"));
+        MakeEntry(3, OP_TYPE_PUBLISH_ROUTE, "key3", MakeValidPayload("key3"));
 
     // Apply entry1
     EXPECT_TRUE(applier_->ApplyOpLogEntry(entry1));
@@ -482,17 +480,17 @@ TEST_F(OpLogApplierTest, TestRecover_AfterGap) {
 // ========== Pending entries tests ==========
 
 TEST_F(OpLogApplierTest, PendingOverflowAppearsInDoctor) {
-    auto& status = HAStatusManager::instance();
+    auto& status = HAStatusManager::Instance();
     status.Reset();
     status.Configure(true, cluster_id_, "local");
     status.SetRoleState("standby", "WATCHING");
 
     for (uint64_t seq = 2; seq <= 1001; ++seq) {
         EXPECT_FALSE(applier_->ApplyOpLogEntry(MakeEntry(
-            seq, OpType_PUBLISH_ROUTE, "key", MakeValidPayload("key"))));
+            seq, OP_TYPE_PUBLISH_ROUTE, "key", MakeValidPayload("key"))));
     }
-    EXPECT_FALSE(applier_->ApplyOpLogEntry(
-        MakeEntry(1002, OpType_PUBLISH_ROUTE, "key", MakeValidPayload("key"))));
+    EXPECT_FALSE(applier_->ApplyOpLogEntry(MakeEntry(
+        1002, OP_TYPE_PUBLISH_ROUTE, "key", MakeValidPayload("key"))));
     EXPECT_NE(status.SerializeDoctorJson().find("OPLOG_PENDING_REJECTED"),
               std::string::npos);
     EXPECT_NE(
@@ -503,11 +501,11 @@ TEST_F(OpLogApplierTest, PendingOverflowAppearsInDoctor) {
 
 TEST_F(OpLogApplierTest, TestProcessPendingEntries) {
     OpLogEntry entry1 =
-        MakeEntry(1, OpType_PUBLISH_ROUTE, "key1", MakeValidPayload("key1"));
+        MakeEntry(1, OP_TYPE_PUBLISH_ROUTE, "key1", MakeValidPayload("key1"));
     OpLogEntry entry3 =
-        MakeEntry(3, OpType_PUBLISH_ROUTE, "key3", MakeValidPayload("key3"));
+        MakeEntry(3, OP_TYPE_PUBLISH_ROUTE, "key3", MakeValidPayload("key3"));
     OpLogEntry entry2 =
-        MakeEntry(2, OpType_PUBLISH_ROUTE, "key2", MakeValidPayload("key2"));
+        MakeEntry(2, OP_TYPE_PUBLISH_ROUTE, "key2", MakeValidPayload("key2"));
 
     // Apply entry1
     EXPECT_TRUE(applier_->ApplyOpLogEntry(entry1));
@@ -539,9 +537,9 @@ TEST_F(OpLogApplierTest, TestProcessPendingEntries) {
 
 TEST_F(OpLogApplierTest, TestPendingEntriesTimeout) {
     OpLogEntry entry1 =
-        MakeEntry(1, OpType_PUBLISH_ROUTE, "key1", MakeValidPayload("key1"));
+        MakeEntry(1, OP_TYPE_PUBLISH_ROUTE, "key1", MakeValidPayload("key1"));
     OpLogEntry entry3 =
-        MakeEntry(3, OpType_PUBLISH_ROUTE, "key3", MakeValidPayload("key3"));
+        MakeEntry(3, OP_TYPE_PUBLISH_ROUTE, "key3", MakeValidPayload("key3"));
 
     // Apply entry1
     EXPECT_TRUE(applier_->ApplyOpLogEntry(entry1));
@@ -569,9 +567,9 @@ TEST_F(OpLogApplierTest, TestPendingEntriesTimeout) {
 
 TEST_F(OpLogApplierTest, TestPendingEntriesSkip) {
     OpLogEntry entry1 =
-        MakeEntry(1, OpType_PUBLISH_ROUTE, "key1", MakeValidPayload("key1"));
+        MakeEntry(1, OP_TYPE_PUBLISH_ROUTE, "key1", MakeValidPayload("key1"));
     OpLogEntry entry4 =
-        MakeEntry(4, OpType_PUBLISH_ROUTE, "key4", MakeValidPayload("key4"));
+        MakeEntry(4, OP_TYPE_PUBLISH_ROUTE, "key4", MakeValidPayload("key4"));
 
     // Apply entry1
     EXPECT_TRUE(applier_->ApplyOpLogEntry(entry1));
@@ -601,7 +599,7 @@ TEST_F(OpLogApplierTest, TestPendingEntriesSkip) {
 // ========== Payload deserialization tests ==========
 
 TEST_F(OpLogApplierTest, TestApplyPublishRoute_ValidPayload) {
-    OpLogEntry entry = MakeEntry(1, OpType_PUBLISH_ROUTE, "key1",
+    OpLogEntry entry = MakeEntry(1, OP_TYPE_PUBLISH_ROUTE, "key1",
                                  MakeValidPayload("key1", 1, 2, 2048));
 
     EXPECT_TRUE(applier_->ApplyOpLogEntry(entry));
@@ -621,11 +619,11 @@ TEST_F(OpLogApplierTest, TestApplyPublishRoute_ValidPayload) {
 TEST_F(OpLogApplierTest, TestApplyOpLogEntries_Batch) {
     std::vector<OpLogEntry> entries;
     entries.push_back(
-        MakeEntry(1, OpType_PUBLISH_ROUTE, "key1", MakeValidPayload("key1")));
+        MakeEntry(1, OP_TYPE_PUBLISH_ROUTE, "key1", MakeValidPayload("key1")));
     entries.push_back(
-        MakeEntry(2, OpType_PUBLISH_ROUTE, "key2", MakeValidPayload("key2")));
+        MakeEntry(2, OP_TYPE_PUBLISH_ROUTE, "key2", MakeValidPayload("key2")));
     entries.push_back(
-        MakeEntry(3, OpType_PUBLISH_ROUTE, "key3", MakeValidPayload("key3")));
+        MakeEntry(3, OP_TYPE_PUBLISH_ROUTE, "key3", MakeValidPayload("key3")));
 
     size_t applied = applier_->ApplyOpLogEntries(entries);
     EXPECT_EQ(3u, applied);
@@ -636,11 +634,11 @@ TEST_F(OpLogApplierTest, TestApplyOpLogEntries_Batch) {
 TEST_F(OpLogApplierTest, TestApplyOpLogEntries_WithGaps) {
     std::vector<OpLogEntry> entries;
     entries.push_back(
-        MakeEntry(1, OpType_PUBLISH_ROUTE, "key1", MakeValidPayload("key1")));
-    entries.push_back(MakeEntry(3, OpType_PUBLISH_ROUTE, "key3",
+        MakeEntry(1, OP_TYPE_PUBLISH_ROUTE, "key1", MakeValidPayload("key1")));
+    entries.push_back(MakeEntry(3, OP_TYPE_PUBLISH_ROUTE, "key3",
                                 MakeValidPayload("key3")));  // Gap at seq=2
     entries.push_back(
-        MakeEntry(2, OpType_PUBLISH_ROUTE, "key2", MakeValidPayload("key2")));
+        MakeEntry(2, OP_TYPE_PUBLISH_ROUTE, "key2", MakeValidPayload("key2")));
 
     size_t applied = applier_->ApplyOpLogEntries(entries);
     // entry1 should be applied, entry3 should be pending, entry2 should be
@@ -664,7 +662,7 @@ TEST_F(OpLogApplierTest, TestGetExpectedSequenceId) {
     EXPECT_EQ(1u, applier_->GetExpectedSequenceId());
 
     OpLogEntry entry =
-        MakeEntry(1, OpType_PUBLISH_ROUTE, "key1", MakeValidPayload("key1"));
+        MakeEntry(1, OP_TYPE_PUBLISH_ROUTE, "key1", MakeValidPayload("key1"));
     EXPECT_TRUE(applier_->ApplyOpLogEntry(entry));
     EXPECT_EQ(2u, applier_->GetExpectedSequenceId());
 }

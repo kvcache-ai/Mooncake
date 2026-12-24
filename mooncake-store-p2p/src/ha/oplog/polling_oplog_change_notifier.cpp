@@ -60,17 +60,16 @@ void PollingOpLogChangeNotifier::poll_loop_() {
         if (err == ErrorCode::OK) {
             // Keep the issue active until an actual poll succeeds, even if it
             // returns no entries. Restarting the reader must not clear it.
-            HAStatusManager::instance().SetDoctorIssue("OPLOG_READ_FAILED");
-            HAStatusManager::instance().SetOpLogPollSuccess();
+            HAStatusManager::Instance().SetDoctorIssue("OPLOG_READ_FAILED");
+            HAStatusManager::Instance().SetOpLogPollSuccess();
             missing_sequence_ids = FindMissingSequenceIds(
                 last_seq, entries, progress.last_scanned_sequence_id);
-            HAMetricManager::instance()
-                .set_oplog_last_successful_poll_timestamp_ms(
-                    std::chrono::duration_cast<std::chrono::milliseconds>(
-                        std::chrono::system_clock::now().time_since_epoch())
-                        .count());
+            HAMetricManager::Instance().SetOplogLastSuccessfulPollTimestampMs(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now().time_since_epoch())
+                    .count());
             if (!missing_sequence_ids.empty()) {
-                HAMetricManager::instance().inc_oplog_confirmed_holes(
+                HAMetricManager::Instance().IncOplogConfirmedHoles(
                     static_cast<int64_t>(missing_sequence_ids.size()));
             }
         }
@@ -86,11 +85,11 @@ void PollingOpLogChangeNotifier::poll_loop_() {
         } else if (err != ErrorCode::OK) {
             // Store and replicator logs already describe the failure; persist
             // the doctor issue across notifier restarts.
-            HAStatusManager::instance().SetDoctorIssue(
+            HAStatusManager::Instance().SetDoctorIssue(
                 "OPLOG_READ_FAILED",
                 "Read after seq=" + std::to_string(last_seq) + ": " +
-                    std::string(toString(err)));
-            HAMetricManager::instance().inc_oplog_read_failures();
+                    std::string(ToString(err)));
+            HAMetricManager::Instance().IncOplogReadFailures();
             if (on_error_) {
                 on_error_(err);
             }

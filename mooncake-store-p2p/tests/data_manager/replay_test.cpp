@@ -139,7 +139,7 @@ class Replay {
         auto created = DataManager::Create(*options, transfer_engine_,
                                            std::move(callbacks), {});
         CHECK(created.has_value())
-            << "DataManager::Create failed: " << toString(created.error());
+            << "DataManager::Create failed: " << ToString(created.error());
         manager_ = std::move(created.value());
 
         // Priority order is stable across initializations. UUIDs are not.
@@ -193,7 +193,7 @@ class Replay {
     std::atomic<uint64_t> rectify_calls_{0};
 };
 
-std::string Err(ErrorCode code) { return std::string("err:") + toString(code); }
+std::string Err(ErrorCode code) { return std::string("err:") + ToString(code); }
 
 // --- step helpers ----------------------------------------------------------
 
@@ -342,7 +342,7 @@ std::vector<Step> BuildTrace() {
         return result ? std::string("ok") : Err(result.error());
     });
     steps.emplace_back("commit wrong token", [](Replay& r) {
-        auto result = r.manager().WriteCommit("diff/forward", generate_uuid());
+        auto result = r.manager().WriteCommit("diff/forward", GenerateUuid());
         return result ? std::string("ok") : Err(result.error());
     });
     steps.emplace_back("commit", [SMALL](Replay& r) {
@@ -375,7 +375,7 @@ std::vector<Step> BuildTrace() {
         return result ? std::string("ok") : Err(result.error());
     });
     steps.emplace_back("revoke unknown", [](Replay& r) {
-        auto result = r.manager().WriteRevoke("diff/never", generate_uuid());
+        auto result = r.manager().WriteRevoke("diff/never", GenerateUuid());
         return result ? std::string("ok") : Err(result.error());
     });
     steps.emplace_back("prewrite then revoke", [SMALL](Replay& r) {
@@ -403,11 +403,11 @@ std::vector<Step> BuildTrace() {
                                : "ok new-token");
     });
     steps.emplace_back("unpin wrong token", [](Replay& r) {
-        auto result = r.manager().UnPinKey("diff/obj/1", generate_uuid());
+        auto result = r.manager().UnPinKey("diff/obj/1", GenerateUuid());
         return result ? std::string("ok") : Err(result.error());
     });
     steps.emplace_back("unpin missing key", [](Replay& r) {
-        auto result = r.manager().UnPinKey("diff/absent", generate_uuid());
+        auto result = r.manager().UnPinKey("diff/absent", GenerateUuid());
         return result ? std::string("ok") : Err(result.error());
     });
     steps.emplace_back("unpin twice", [](Replay& r) {
@@ -570,7 +570,7 @@ class DataManagerReplayTest : public ::testing::Test {
 
     const std::filesystem::path storage_file_ =
         std::filesystem::temp_directory_path() /
-        ("mooncake_dm_replay_" + std::to_string(generate_uuid().first) +
+        ("mooncake_dm_replay_" + std::to_string(GenerateUuid().first) +
          ".data");
 };
 

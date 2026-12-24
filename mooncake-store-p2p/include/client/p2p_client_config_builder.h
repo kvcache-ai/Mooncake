@@ -25,10 +25,11 @@ namespace mooncake {
 
 class P2PClientConfigBuilder {
    public:
-    static DummyClientConfig build_dummy(
-        size_t mem_pool_size, size_t local_buffer_size,
-        const std::string& real_client_addr, const std::string& ipc_socket_path,
-        uint16_t dummy_heartbeat_rpc_port = 0) {
+    static DummyClientConfig BuildDummy(size_t mem_pool_size,
+                                        size_t local_buffer_size,
+                                        const std::string& real_client_addr,
+                                        const std::string& ipc_socket_path,
+                                        uint16_t dummy_heartbeat_rpc_port = 0) {
         DummyClientConfig config;
         config.mem_pool_size = mem_pool_size;
         config.local_buffer_size = local_buffer_size;
@@ -38,17 +39,17 @@ class P2PClientConfigBuilder {
         return config;
     }
 
-    static constexpr const char* kDefaultTieredBackendConfigPath =
+    static constexpr const char* DEFAULT_TIERED_BACKEND_CONFIG_PATH =
         "conf/data_manager.json";
 
-    static tl::expected<P2PClientConfig, ErrorCode> build_p2p_real_client(
+    static tl::expected<P2PClientConfig, ErrorCode> BuildP2PRealClient(
         const std::string& local_hostname,
         const std::string& metadata_connstring,
         const std::string& protocol = "tcp",
         const std::optional<std::string>& rdma_devices = std::nullopt,
         const std::string& master_server_entry = "127.0.0.1:50051",
         const std::string& tiered_backend_config_json =
-            kDefaultTieredBackendConfigPath,
+            DEFAULT_TIERED_BACKEND_CONFIG_PATH,
         uint64_t local_buffer_size = 0,
         const std::shared_ptr<TransferEngine>& transfer_engine = nullptr,
         const std::string& ipc_socket_path = "",
@@ -160,7 +161,7 @@ class P2PClientConfigBuilder {
         return config;
     }
 
-    static tl::expected<P2PClientConfig, ErrorCode> build_p2p_real_client(
+    static tl::expected<P2PClientConfig, ErrorCode> BuildP2PRealClient(
         const std::unordered_map<std::string, std::string>& config) {
         std::string local_hostname =
             get_config_str_(config, DictP2P::LOCAL_HOSTNAME);
@@ -179,7 +180,7 @@ class P2PClientConfigBuilder {
                             DictP2P::DEFAULT_MASTER_SERVER_ADDR);
         std::string tiered_backend_config =
             get_config_str_(config, DictP2P::TIERED_BACKEND_CONFIG,
-                            kDefaultTieredBackendConfigPath);
+                            DEFAULT_TIERED_BACKEND_CONFIG_PATH);
         auto local_buffer_size =
             get_config_size_(config, DictP2P::LOCAL_BUFFER_SIZE,
                              DictP2P::DEFAULT_LOCAL_BUFFER_SIZE);
@@ -253,7 +254,7 @@ class P2PClientConfigBuilder {
             return tl::unexpected(ErrorCode::INVALID_PARAMS);
         }
 
-        auto result = build_p2p_real_client(
+        auto result = BuildP2PRealClient(
             local_hostname, metadata_server, protocol, rdma_devices,
             master_server_addr, tiered_backend_config, *local_buffer_size,
             nullptr, ipc_socket_path, *client_rpc_port, *rpc_thread_num,
@@ -375,7 +376,7 @@ class P2PClientConfigBuilder {
         if (it == config.end()) {
             return default_value;
         }
-        auto parsed = try_string_to_byte_size(it->second);
+        auto parsed = TryStringToByteSize(it->second);
         if (!parsed) {
             LOG(ERROR) << "Invalid size value for config key '" << key
                        << "': " << it->second;

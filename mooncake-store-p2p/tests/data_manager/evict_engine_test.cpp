@@ -254,11 +254,11 @@ class EvictEngineTest : public ::testing::Test {
                                     std::shared_ptr<TransferEngine>{});
         if (!pool) {
             ADD_FAILURE() << "CreateBlockPool(DRAM) failed: "
-                          << toString(pool.error());
+                          << ToString(pool.error());
             return nullptr;
         }
         LogicalTilerConfig logical;
-        logical.tiler_id = generate_uuid();
+        logical.tiler_id = GenerateUuid();
         logical.memory_type = MemoryType::DRAM;
         logical.priority = priority;
         logical.tags = {"fast"};
@@ -266,7 +266,7 @@ class EvictEngineTest : public ::testing::Test {
                                       (*pool)->Capacity());
         if (!index) {
             ADD_FAILURE() << "CreateBlockIndex failed: "
-                          << toString(index.error());
+                          << ToString(index.error());
             return nullptr;
         }
         return std::make_unique<TilerManager>(
@@ -287,11 +287,11 @@ class EvictEngineTest : public ::testing::Test {
                                     std::shared_ptr<TransferEngine>{});
         if (!pool) {
             ADD_FAILURE() << "CreateBlockPool(SSD) failed: "
-                          << toString(pool.error());
+                          << ToString(pool.error());
             return nullptr;
         }
         LogicalTilerConfig logical;
-        logical.tiler_id = generate_uuid();
+        logical.tiler_id = GenerateUuid();
         logical.memory_type = MemoryType::NVME;
         logical.priority = priority;
         logical.tags = {"slow"};
@@ -299,7 +299,7 @@ class EvictEngineTest : public ::testing::Test {
                                       (*pool)->Capacity());
         if (!index) {
             ADD_FAILURE() << "CreateBlockIndex failed: "
-                          << toString(index.error());
+                          << ToString(index.error());
             return nullptr;
         }
         return std::make_unique<TilerManager>(
@@ -435,7 +435,7 @@ TEST_F(EvictEngineTest, ColdestVictimsGoFirstAndTheRoundStopsAtTheTarget) {
     ASSERT_EQ(fast_->IndexStats().entry_count, 6U);
 
     auto result = evict_->ReclaimOneRound(request_for_(2 * TEST_BLOCK_SIZE));
-    ASSERT_TRUE(result.has_value()) << toString(result.error());
+    ASSERT_TRUE(result.has_value()) << ToString(result.error());
 
     EXPECT_EQ(result->candidates_examined, 2U);
     EXPECT_EQ(result->logically_detached_bytes, 2 * TEST_BLOCK_SIZE);
@@ -468,7 +468,7 @@ TEST_F(EvictEngineTest, AReadKeyIsNotTheFirstVictimDespiteBeingOldest) {
     for (int i = 0; i < 3; ++i) record_access_(*fast_, "evict/warm/0");
 
     auto result = evict_->ReclaimOneRound(request_for_(2 * TEST_BLOCK_SIZE));
-    ASSERT_TRUE(result.has_value()) << toString(result.error());
+    ASSERT_TRUE(result.has_value()) << ToString(result.error());
     EXPECT_EQ(result->logically_detached_bytes, 2 * TEST_BLOCK_SIZE);
 
     EXPECT_TRUE(present_(*fast_, "evict/warm/0"));
@@ -488,7 +488,7 @@ TEST_F(EvictEngineTest, ADetachedButHeldVictimIsNotReportedAsReclaimed) {
     const size_t usage_before = fast_->Usage();
 
     auto result = evict_->ReclaimOneRound(request_for_(TEST_BLOCK_SIZE));
-    ASSERT_TRUE(result.has_value()) << toString(result.error());
+    ASSERT_TRUE(result.has_value()) << ToString(result.error());
 
     EXPECT_EQ(result->candidates_examined, 1U);
     EXPECT_EQ(result->logically_detached_bytes, TEST_BLOCK_SIZE);
@@ -518,13 +518,13 @@ TEST_F(EvictEngineTest, FreeBytesAreReadFromThePoolAroundTheRound) {
     // Allocated but never completed or registered: invisible to the index and
     // to the policy, yet very much charged to the pool.
     auto reserved = fast_->Allocate(TEST_BLOCK_SIZE);
-    ASSERT_TRUE(reserved.has_value()) << toString(reserved.error());
+    ASSERT_TRUE(reserved.has_value()) << ToString(reserved.error());
 
     const size_t free_before = fast_->FreeBytes();
     ASSERT_EQ(free_before, FAST_CAPACITY - 5 * TEST_BLOCK_SIZE);
 
     auto result = evict_->ReclaimOneRound(request_for_(2 * TEST_BLOCK_SIZE));
-    ASSERT_TRUE(result.has_value()) << toString(result.error());
+    ASSERT_TRUE(result.has_value()) << ToString(result.error());
 
     EXPECT_EQ(result->free_bytes_before, free_before);
     EXPECT_EQ(result->free_bytes_after, fast_->FreeBytes());
@@ -553,13 +553,13 @@ TEST_F(EvictEngineTest, AReplacedBlockIsSkippedAndTheLiveOneSurvives) {
     ASSERT_TRUE(completed.has_value());
     auto second =
         fast_->RegisterWithHandle(std::move(completed.value()), registration);
-    ASSERT_TRUE(second.has_value()) << toString(second.error());
+    ASSERT_TRUE(second.has_value()) << ToString(second.error());
 
     // Offer the candidate that was captured before the replacement.
     inject_stale_token_(*fast_, registration, first_id, TEST_BLOCK_SIZE);
 
     auto result = evict_->ReclaimOneRound(request_for_(TEST_BLOCK_SIZE));
-    ASSERT_TRUE(result.has_value()) << toString(result.error());
+    ASSERT_TRUE(result.has_value()) << ToString(result.error());
 
     EXPECT_EQ(result->candidates_examined, 1U);
     EXPECT_EQ(result->logically_detached_bytes, 0U);
@@ -602,7 +602,7 @@ TEST_F(EvictEngineTest, ARetiredRegistrationIsSkippedAndTheNewKeySurvives) {
     ASSERT_NE(recreated.Registration(), retired.Id());
 
     auto result = evict_->ReclaimOneRound(request_for_(TEST_BLOCK_SIZE));
-    ASSERT_TRUE(result.has_value()) << toString(result.error());
+    ASSERT_TRUE(result.has_value()) << ToString(result.error());
 
     EXPECT_EQ(result->candidates_examined, 1U);
     EXPECT_EQ(result->logically_detached_bytes, 0U);
@@ -631,7 +631,7 @@ TEST_F(EvictEngineTest, AnExpiredDeadlineExaminesNothingAndRemovesNothing) {
     clock_->Advance(20ms);
 
     auto result = evict_->ReclaimOneRound(request);
-    ASSERT_TRUE(result.has_value()) << toString(result.error());
+    ASSERT_TRUE(result.has_value()) << ToString(result.error());
 
     EXPECT_TRUE(result->deadline_reached);
     EXPECT_EQ(result->candidates_examined, 0U);
@@ -672,7 +672,7 @@ TEST_F(EvictEngineTest, AZeroTargetReclaimsNothing) {
     const size_t usage_before = fast_->Usage();
 
     auto result = evict_->ReclaimOneRound(request_for_(0));
-    ASSERT_TRUE(result.has_value()) << toString(result.error());
+    ASSERT_TRUE(result.has_value()) << ToString(result.error());
 
     EXPECT_EQ(result->candidates_examined, 0U);
     EXPECT_EQ(result->logically_detached_bytes, 0U);
@@ -703,13 +703,13 @@ TEST_F(EvictEngineTest, ExecuteRemovesTheNamedReplicaAndLeavesTheOtherTier) {
     ASSERT_TRUE(slow_completed.has_value());
     auto slow_replica = slow_->RegisterWithHandle(
         std::move(slow_completed.value()), registration);
-    ASSERT_TRUE(slow_replica.has_value()) << toString(slow_replica.error());
+    ASSERT_TRUE(slow_replica.has_value()) << ToString(slow_replica.error());
 
     const BlockId evicted_id = fast_block.Id();
     fast_block = ImmutableBlock();
     auto executed =
         evict_->EvictOne(evict_token_(registration, fast_->Id(), evicted_id));
-    ASSERT_TRUE(executed.has_value()) << toString(executed.error());
+    ASSERT_TRUE(executed.has_value()) << ToString(executed.error());
 
     EXPECT_FALSE(fast_->Match(registration).has_value());
     EXPECT_EQ(fast_->Usage(), 0U);
@@ -753,7 +753,7 @@ TEST_F(EvictEngineTest, AnUnreadSoleReplicaIsDestroyedAndCounted) {
         << "the fixture must start with a single replica";
 
     auto result = evict_->ReclaimOneRound(request_for_(TEST_BLOCK_SIZE));
-    ASSERT_TRUE(result.has_value()) << toString(result.error());
+    ASSERT_TRUE(result.has_value()) << ToString(result.error());
     EXPECT_EQ(result->logically_detached_bytes, TEST_BLOCK_SIZE);
     EXPECT_EQ(result->physically_reclaimed_bytes, TEST_BLOCK_SIZE)
         << "the point of dropping it was to get the bytes back";
@@ -893,7 +893,7 @@ TEST_F(EvictEngineTest, StatsCountRoundsVictimsAndDeadlinesConsistently) {
     }
 
     auto first = evict_->ReclaimOneRound(request_for_(2 * TEST_BLOCK_SIZE));
-    ASSERT_TRUE(first.has_value()) << toString(first.error());
+    ASSERT_TRUE(first.has_value()) << ToString(first.error());
     EXPECT_EQ(first->candidates_examined, 2U);
     // The shortfall is left to the caller: the round does not go back for
     // another victim to make up for the stale one.
@@ -902,11 +902,11 @@ TEST_F(EvictEngineTest, StatsCountRoundsVictimsAndDeadlinesConsistently) {
     ReclaimRequest expired = request_for_(2 * TEST_BLOCK_SIZE);
     expired.deadline = clock_->Now();
     auto second = evict_->ReclaimOneRound(expired);
-    ASSERT_TRUE(second.has_value()) << toString(second.error());
+    ASSERT_TRUE(second.has_value()) << ToString(second.error());
     EXPECT_TRUE(second->deadline_reached);
 
     auto third = evict_->ReclaimOneRound(request_for_(0));
-    ASSERT_TRUE(third.has_value()) << toString(third.error());
+    ASSERT_TRUE(third.has_value()) << ToString(third.error());
 
     const EvictStats stats = evict_->Stats();
     EXPECT_EQ(stats.rounds, 3U);

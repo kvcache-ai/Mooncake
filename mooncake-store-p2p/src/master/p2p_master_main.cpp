@@ -344,7 +344,8 @@ tl::expected<void, std::string> ValidateAndNormalize(
     if (config.oplog.enabled &&
         ParseOpLogStoreType(config.oplog.store_type) == OpLogStoreType::REDIS &&
         (config.oplog.async_write_batch_size == 0 ||
-         config.oplog.async_write_batch_size > kMaxRedisOpLogWriteBatchSize)) {
+         config.oplog.async_write_batch_size >
+             MAX_REDIS_OP_LOG_WRITE_BATCH_SIZE)) {
         return tl::make_unexpected("invalid oplog_async_write_batch_size");
     }
 
@@ -386,7 +387,7 @@ tl::expected<void, std::string> ValidateAndNormalize(
         (config.ha.snapshot_service_port >
              std::numeric_limits<uint16_t>::max() ||
          config.ha.snapshot_chunk_size == 0 ||
-         config.ha.snapshot_chunk_size > kMaxStandbySnapshotChunkSize)) {
+         config.ha.snapshot_chunk_size > MAX_STANDBY_SNAPSHOT_CHUNK_SIZE)) {
         return tl::make_unexpected("invalid standby snapshot configuration");
     }
 

@@ -48,7 +48,7 @@ class AsyncMetadataNotifierTest : public ::testing::Test {
     }
 
     void SetUp() override {
-        client_id_ = generate_uuid();
+        client_id_ = GenerateUuid();
         segment_ = make_segment_();
 
         // Register client + segment with master
@@ -76,7 +76,7 @@ class AsyncMetadataNotifierTest : public ::testing::Test {
 
     static P2PSegment make_segment_(size_t size = 16 * 1024 * 1024) {
         P2PSegment seg;
-        seg.id = generate_uuid();
+        seg.id = GenerateUuid();
         seg.name = "test_segment";
         seg.size = size;
         seg.priority = 0;
@@ -233,7 +233,7 @@ TEST_F(AsyncMetadataNotifierTest, StopDrainsQueue) {
 
 TEST_F(AsyncMetadataNotifierTest, FailureCallbackInvoked) {
     // Use a separate client_id that is NOT registered — AddReplica will fail
-    UUID bad_client_id = generate_uuid();
+    UUID bad_client_id = GenerateUuid();
 
     auto bad_master_client = std::make_unique<P2PMasterClient>(bad_client_id);
     auto ec = bad_master_client->Connect(master_addr_);
@@ -264,7 +264,7 @@ TEST_F(AsyncMetadataNotifierTest, FailureCallbackInvoked) {
 }
 
 TEST_F(AsyncMetadataNotifierTest, RpcFailureDoesNotInvokeFailureCallback) {
-    const int port = getFreeTcpPort();
+    const int port = GetFreeTcpPort();
     ASSERT_GT(port, 0);
     auto unreachable_client = std::make_unique<P2PMasterClient>(client_id_);
     auto unreachable_addr = "127.0.0.1:" + std::to_string(port);

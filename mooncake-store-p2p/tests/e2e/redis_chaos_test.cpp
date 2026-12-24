@@ -523,7 +523,7 @@ class RedisChaosTest : public ::testing::Test {
                     if (entry.sequence_id > read_from_seq) {
                         read_from_seq = entry.sequence_id;
                     }
-                    if (entry.op_type == OpType_PUBLISH_ROUTE &&
+                    if (entry.op_type == OP_TYPE_PUBLISH_ROUTE &&
                         entry.object_key == key) {
                         return true;
                     }
@@ -817,14 +817,14 @@ TEST_F(RedisGracefulShutdownTest,
     ViewVersionId version = 0;
     ASSERT_TRUE(wait_for_leader_(leader, version, std::chrono::seconds(10)));
     wait_for_leader_service_ready_();
-    const auto client_id = generate_uuid();
+    const auto client_id = GenerateUuid();
     P2PMasterClient client(client_id);
     client.SetHeartbeatRpcPort(HEARTBEAT_PORT_BASE + leader);
     ASSERT_EQ(client.Connect("127.0.0.1:" +
                              std::to_string(MASTER_PORT_BASE + leader)),
               ErrorCode::OK);
     P2PSegment segment;
-    segment.id = generate_uuid();
+    segment.id = GenerateUuid();
     segment.name = "sigterm-drain";
     segment.size = 4096;
     segment.memory_type = MemoryType::DRAM;

@@ -4,27 +4,27 @@
 
 namespace mooncake {
 
-P2PWriteRouteConfig RuntimeConfigStore::getDefaultWriteConfig() const {
+P2PWriteRouteConfig RuntimeConfigStore::GetDefaultWriteConfig() const {
     std::shared_lock lock(mu_);
     return write_;
 }
 
-P2PReadRouteConfig RuntimeConfigStore::getDefaultReadConfig() const {
+P2PReadRouteConfig RuntimeConfigStore::GetDefaultReadConfig() const {
     std::shared_lock lock(mu_);
     return read_;
 }
 
-bool RuntimeConfigStore::updateWriteConfig(const Json::Value& json) {
+bool RuntimeConfigStore::UpdateWriteConfig(const Json::Value& json) {
     std::unique_lock lock(mu_);
     return apply_patch_(write_, json);
 }
 
-void RuntimeConfigStore::updateReadConfig(const Json::Value& json) {
+void RuntimeConfigStore::UpdateReadConfig(const Json::Value& json) {
     std::unique_lock lock(mu_);
     apply_patch_(read_, json);
 }
 
-Json::Value RuntimeConfigStore::exportConfig() const {
+Json::Value RuntimeConfigStore::ExportConfig() const {
     std::shared_lock lock(mu_);
     Json::Value root;
     root["write"] = to_json_(write_);
@@ -32,7 +32,7 @@ Json::Value RuntimeConfigStore::exportConfig() const {
     return root;
 }
 
-bool RuntimeConfigStore::loadFromJson(const Json::Value& root) {
+bool RuntimeConfigStore::LoadFromJson(const Json::Value& root) {
     if (root.isNull() || !root.isObject()) return true;
 
     std::unique_lock lock(mu_);

@@ -54,7 +54,7 @@ class P2PRegisterConcurrencyTest : public ::testing::Test {
         const std::string host_name = "localhost:0";
 
         auto config =
-            P2PClientConfigBuilder::build_p2p_real_client(
+            P2PClientConfigBuilder::BuildP2PRealClient(
                 host_name, "P2PHANDSHAKE", "tcp", std::nullopt, master_address_,
                 R"({"tiers": [{"type": "DRAM", "capacity": 67108864, "priority": 100}]})",
                 /*local_buffer_size=*/0, nullptr, "", /*client_rpc_port=*/0,

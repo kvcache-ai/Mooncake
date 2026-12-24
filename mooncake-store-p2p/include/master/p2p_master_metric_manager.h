@@ -15,19 +15,19 @@ namespace mooncake {
 class P2PMasterMetricManager {
    public:
     // Returns the P2P singleton.
-    static P2PMasterMetricManager& instance();
+    static P2PMasterMetricManager& Instance();
 
     // Resets all P2P metrics to the initial state.
     // (for tests).
-    void reset_all_metrics();
+    void ResetAllMetrics();
 
     ~P2PMasterMetricManager();
 
     // Publishes the immutable build identity as an info gauge. This is called
     // once by the master RPC service before /metrics can be scraped.
-    void set_component_info(const std::string& component_name,
-                            const std::string& component_version,
-                            const std::string& architecture);
+    void SetComponentInfo(const std::string& component_name,
+                          const std::string& component_version,
+                          const std::string& architecture);
 
     P2PMasterMetricManager(const P2PMasterMetricManager&) = delete;
     P2PMasterMetricManager& operator=(const P2PMasterMetricManager&) = delete;
@@ -35,164 +35,164 @@ class P2PMasterMetricManager {
     P2PMasterMetricManager& operator=(P2PMasterMetricManager&&) = delete;
 
     // Memory capacity/usage Metrics (global & segment)
-    void inc_allocated_mem_size(const std::string& segment, int64_t val = 1);
-    void dec_allocated_mem_size(const std::string& segment, int64_t val = 1);
-    void reset_allocated_mem_size();
-    void inc_total_mem_capacity(const std::string& segment, int64_t val = 1);
-    void dec_total_mem_capacity(const std::string& segment, int64_t val = 1);
-    void reset_total_mem_capacity();
-    double get_global_mem_used_ratio(void);
+    void IncAllocatedMemSize(const std::string& segment, int64_t val = 1);
+    void DecAllocatedMemSize(const std::string& segment, int64_t val = 1);
+    void ResetAllocatedMemSize();
+    void IncTotalMemCapacity(const std::string& segment, int64_t val = 1);
+    void DecTotalMemCapacity(const std::string& segment, int64_t val = 1);
+    void ResetTotalMemCapacity();
+    double GetGlobalMemUsedRatio(void);
 
     // Memory Storage Metrics
-    void inc_allocated_mem_size(int64_t val = 1);
-    void dec_allocated_mem_size(int64_t val = 1);
-    int64_t get_allocated_mem_size();
-    int64_t get_total_mem_capacity();
-    double get_segment_mem_used_ratio(const std::string& segment);
-    int64_t get_segment_allocated_mem_size(const std::string& segment);
-    int64_t get_segment_total_mem_capacity(const std::string& segment);
+    void IncAllocatedMemSize(int64_t val = 1);
+    void DecAllocatedMemSize(int64_t val = 1);
+    int64_t GetAllocatedMemSize();
+    int64_t GetTotalMemCapacity();
+    double GetSegmentMemUsedRatio(const std::string& segment);
+    int64_t GetSegmentAllocatedMemSize(const std::string& segment);
+    int64_t GetSegmentTotalMemCapacity(const std::string& segment);
 
     // File Storage Metrics
-    void inc_allocated_file_size(int64_t val = 1);
-    void dec_allocated_file_size(int64_t val = 1);
-    void inc_total_file_capacity(int64_t val = 1);
-    void dec_total_file_capacity(int64_t val = 1);
-    int64_t get_allocated_file_size();
-    int64_t get_total_file_capacity();
-    double get_global_file_used_ratio(void);
+    void IncAllocatedFileSize(int64_t val = 1);
+    void DecAllocatedFileSize(int64_t val = 1);
+    void IncTotalFileCapacity(int64_t val = 1);
+    void DecTotalFileCapacity(int64_t val = 1);
+    int64_t GetAllocatedFileSize();
+    int64_t GetTotalFileCapacity();
+    double GetGlobalFileUsedRatio(void);
 
     // Key/Value Metrics
-    void inc_key_count(int64_t val = 1);
-    void dec_key_count(int64_t val = 1);
-    void observe_value_size(int64_t size);
-    int64_t get_key_count();
+    void IncKeyCount(int64_t val = 1);
+    void DecKeyCount(int64_t val = 1);
+    void ObserveValueSize(int64_t size);
+    int64_t GetKeyCount();
 
     // Cluster Metrics
-    void inc_active_clients(int64_t val = 1);
-    void dec_active_clients(int64_t val = 1);
-    int64_t get_active_clients();
+    void IncActiveClients(int64_t val = 1);
+    void DecActiveClients(int64_t val = 1);
+    int64_t GetActiveClients();
 
     // Client RPC Metrics (requests / failures, like other RPCs)
-    void inc_register_client_requests(int64_t val = 1);
-    void inc_register_client_failures(int64_t val = 1);
-    void inc_unregister_client_requests(int64_t val = 1);
-    void inc_unregister_client_failures(int64_t val = 1);
-    int64_t get_register_client_requests();
-    int64_t get_register_client_failures();
-    int64_t get_unregister_client_requests();
-    int64_t get_unregister_client_failures();
+    void IncRegisterClientRequests(int64_t val = 1);
+    void IncRegisterClientFailures(int64_t val = 1);
+    void IncUnregisterClientRequests(int64_t val = 1);
+    void IncUnregisterClientFailures(int64_t val = 1);
+    int64_t GetRegisterClientRequests();
+    int64_t GetRegisterClientFailures();
+    int64_t GetUnregisterClientRequests();
+    int64_t GetUnregisterClientFailures();
 
     // Client Lifecycle Metrics (Counters)
-    void inc_clients_disconnected_total(int64_t val = 1);
-    void inc_clients_recovered_total(int64_t val = 1);
-    void inc_clients_crashed_total(int64_t val = 1);
-    int64_t get_clients_disconnected_total();
-    int64_t get_clients_recovered_total();
-    int64_t get_clients_crashed_total();
+    void IncClientsDisconnectedTotal(int64_t val = 1);
+    void IncClientsRecoveredTotal(int64_t val = 1);
+    void IncClientsCrashedTotal(int64_t val = 1);
+    int64_t GetClientsDisconnectedTotal();
+    int64_t GetClientsRecoveredTotal();
+    int64_t GetClientsCrashedTotal();
 
     // Operation Statistics (Counters)
-    void inc_get_read_route_by_regex_requests(int64_t val = 1);
-    void inc_get_read_route_by_regex_failures(int64_t val = 1);
-    void inc_get_read_route_requests(int64_t val = 1);
-    void inc_get_read_route_failures(int64_t val = 1);
-    void inc_exist_key_requests(int64_t val = 1);
-    void inc_exist_key_failures(int64_t val = 1);
-    void inc_remove_requests(int64_t val = 1);
-    void inc_remove_failures(int64_t val = 1);
-    void inc_remove_by_regex_requests(int64_t val = 1);
-    void inc_remove_by_regex_failures(int64_t val = 1);
-    void inc_remove_all_requests(int64_t val = 1);
-    void inc_remove_all_failures(int64_t val = 1);
-    void inc_mount_segment_requests(int64_t val = 1);
-    void inc_mount_segment_failures(int64_t val = 1);
-    void inc_unmount_segment_requests(int64_t val = 1);
-    void inc_unmount_segment_failures(int64_t val = 1);
-    void inc_heartbeat_requests(int64_t val = 1);
-    void inc_heartbeat_failures(int64_t val = 1);
+    void IncGetReadRouteByRegexRequests(int64_t val = 1);
+    void IncGetReadRouteByRegexFailures(int64_t val = 1);
+    void IncGetReadRouteRequests(int64_t val = 1);
+    void IncGetReadRouteFailures(int64_t val = 1);
+    void IncExistKeyRequests(int64_t val = 1);
+    void IncExistKeyFailures(int64_t val = 1);
+    void IncRemoveRequests(int64_t val = 1);
+    void IncRemoveFailures(int64_t val = 1);
+    void IncRemoveByRegexRequests(int64_t val = 1);
+    void IncRemoveByRegexFailures(int64_t val = 1);
+    void IncRemoveAllRequests(int64_t val = 1);
+    void IncRemoveAllFailures(int64_t val = 1);
+    void IncMountSegmentRequests(int64_t val = 1);
+    void IncMountSegmentFailures(int64_t val = 1);
+    void IncUnmountSegmentRequests(int64_t val = 1);
+    void IncUnmountSegmentFailures(int64_t val = 1);
+    void IncHeartbeatRequests(int64_t val = 1);
+    void IncHeartbeatFailures(int64_t val = 1);
 
     // Batch Operation Statistics (Counters)
-    void inc_batch_exist_key_requests(int64_t items);
-    void inc_batch_exist_key_failures(int64_t failed_items);
-    void inc_batch_exist_key_partial_success(int64_t failed_items);
-    void inc_batch_query_ip_requests(int64_t items);
-    void inc_batch_query_ip_failures(int64_t failed_items);
-    void inc_batch_query_ip_partial_success(int64_t failed_items);
-    void inc_batch_get_read_route_requests(int64_t items);
-    void inc_batch_get_read_route_failures(int64_t failed_items);
-    void inc_batch_get_read_route_partial_success(int64_t failed_items);
+    void IncBatchExistKeyRequests(int64_t items);
+    void IncBatchExistKeyFailures(int64_t failed_items);
+    void IncBatchExistKeyPartialSuccess(int64_t failed_items);
+    void IncBatchQueryIpRequests(int64_t items);
+    void IncBatchQueryIpFailures(int64_t failed_items);
+    void IncBatchQueryIpPartialSuccess(int64_t failed_items);
+    void IncBatchGetReadRouteRequests(int64_t items);
+    void IncBatchGetReadRouteFailures(int64_t failed_items);
+    void IncBatchGetReadRoutePartialSuccess(int64_t failed_items);
 
     // Operation Statistics Getters
-    int64_t get_get_read_route_requests();
-    int64_t get_get_read_route_failures();
-    int64_t get_get_read_route_by_regex_requests();
-    int64_t get_get_read_route_by_regex_failures();
-    int64_t get_exist_key_requests();
-    int64_t get_exist_key_failures();
-    int64_t get_remove_requests();
-    int64_t get_remove_failures();
-    int64_t get_remove_by_regex_requests();
-    int64_t get_remove_by_regex_failures();
-    int64_t get_remove_all_requests();
-    int64_t get_remove_all_failures();
-    int64_t get_mount_segment_requests();
-    int64_t get_mount_segment_failures();
-    int64_t get_unmount_segment_requests();
-    int64_t get_unmount_segment_failures();
-    int64_t get_heartbeat_requests();
-    int64_t get_heartbeat_failures();
+    int64_t GetGetReadRouteRequests();
+    int64_t GetGetReadRouteFailures();
+    int64_t GetGetReadRouteByRegexRequests();
+    int64_t GetGetReadRouteByRegexFailures();
+    int64_t GetExistKeyRequests();
+    int64_t GetExistKeyFailures();
+    int64_t GetRemoveRequests();
+    int64_t GetRemoveFailures();
+    int64_t GetRemoveByRegexRequests();
+    int64_t GetRemoveByRegexFailures();
+    int64_t GetRemoveAllRequests();
+    int64_t GetRemoveAllFailures();
+    int64_t GetMountSegmentRequests();
+    int64_t GetMountSegmentFailures();
+    int64_t GetUnmountSegmentRequests();
+    int64_t GetUnmountSegmentFailures();
+    int64_t GetHeartbeatRequests();
+    int64_t GetHeartbeatFailures();
 
     // Batch Operation Statistics Getters
-    int64_t get_batch_exist_key_requests();
-    int64_t get_batch_exist_key_failures();
-    int64_t get_batch_exist_key_partial_successes();
-    int64_t get_batch_exist_key_items();
-    int64_t get_batch_exist_key_failed_items();
-    int64_t get_batch_query_ip_requests();
-    int64_t get_batch_query_ip_failures();
-    int64_t get_batch_query_ip_partial_successes();
-    int64_t get_batch_query_ip_items();
-    int64_t get_batch_query_ip_failed_items();
-    int64_t get_batch_get_read_route_requests();
-    int64_t get_batch_get_read_route_failures();
-    int64_t get_batch_get_read_route_partial_successes();
-    int64_t get_batch_get_read_route_items();
-    int64_t get_batch_get_read_route_failed_items();
+    int64_t GetBatchExistKeyRequests();
+    int64_t GetBatchExistKeyFailures();
+    int64_t GetBatchExistKeyPartialSuccesses();
+    int64_t GetBatchExistKeyItems();
+    int64_t GetBatchExistKeyFailedItems();
+    int64_t GetBatchQueryIpRequests();
+    int64_t GetBatchQueryIpFailures();
+    int64_t GetBatchQueryIpPartialSuccesses();
+    int64_t GetBatchQueryIpItems();
+    int64_t GetBatchQueryIpFailedItems();
+    int64_t GetBatchGetReadRouteRequests();
+    int64_t GetBatchGetReadRouteFailures();
+    int64_t GetBatchGetReadRoutePartialSuccesses();
+    int64_t GetBatchGetReadRouteItems();
+    int64_t GetBatchGetReadRouteFailedItems();
 
     // Operation Statistics (Counters)
-    void inc_get_write_route_requests(int64_t val = 1);
-    void inc_get_write_route_failures(int64_t val = 1);
-    void inc_publish_route_requests(int64_t val = 1);
-    void inc_publish_route_failures(int64_t val = 1);
-    void inc_withdraw_route_requests(int64_t val = 1);
-    void inc_withdraw_route_failures(int64_t val = 1);
+    void IncGetWriteRouteRequests(int64_t val = 1);
+    void IncGetWriteRouteFailures(int64_t val = 1);
+    void IncPublishRouteRequests(int64_t val = 1);
+    void IncPublishRouteFailures(int64_t val = 1);
+    void IncWithdrawRouteRequests(int64_t val = 1);
+    void IncWithdrawRouteFailures(int64_t val = 1);
 
     // Batch Operation Statistics (Counters)
-    void inc_batch_withdraw_route_requests(int64_t items);
-    void inc_batch_withdraw_route_failures(int64_t failed_items);
-    void inc_batch_withdraw_route_partial_success(int64_t failed_items);
-    void inc_batch_get_write_route_requests(int64_t items);
-    void inc_batch_get_write_route_failures(int64_t failed_items);
-    void inc_batch_get_write_route_partial_success(int64_t failed_items);
+    void IncBatchWithdrawRouteRequests(int64_t items);
+    void IncBatchWithdrawRouteFailures(int64_t failed_items);
+    void IncBatchWithdrawRoutePartialSuccess(int64_t failed_items);
+    void IncBatchGetWriteRouteRequests(int64_t items);
+    void IncBatchGetWriteRouteFailures(int64_t failed_items);
+    void IncBatchGetWriteRoutePartialSuccess(int64_t failed_items);
 
     // Operation Statistics Getters
-    int64_t get_get_write_route_requests();
-    int64_t get_get_write_route_failures();
-    int64_t get_publish_route_requests();
-    int64_t get_publish_route_failures();
-    int64_t get_withdraw_route_requests();
-    int64_t get_withdraw_route_failures();
+    int64_t GetGetWriteRouteRequests();
+    int64_t GetGetWriteRouteFailures();
+    int64_t GetPublishRouteRequests();
+    int64_t GetPublishRouteFailures();
+    int64_t GetWithdrawRouteRequests();
+    int64_t GetWithdrawRouteFailures();
 
     // Batch Operation Statistics Getters
-    int64_t get_batch_withdraw_route_requests();
-    int64_t get_batch_withdraw_route_failures();
-    int64_t get_batch_withdraw_route_partial_successes();
-    int64_t get_batch_withdraw_route_items();
-    int64_t get_batch_withdraw_route_failed_items();
-    int64_t get_batch_get_write_route_requests();
-    int64_t get_batch_get_write_route_failures();
-    int64_t get_batch_get_write_route_partial_successes();
-    int64_t get_batch_get_write_route_items();
-    int64_t get_batch_get_write_route_failed_items();
+    int64_t GetBatchWithdrawRouteRequests();
+    int64_t GetBatchWithdrawRouteFailures();
+    int64_t GetBatchWithdrawRoutePartialSuccesses();
+    int64_t GetBatchWithdrawRouteItems();
+    int64_t GetBatchWithdrawRouteFailedItems();
+    int64_t GetBatchGetWriteRouteRequests();
+    int64_t GetBatchGetWriteRouteFailures();
+    int64_t GetBatchGetWriteRoutePartialSuccesses();
+    int64_t GetBatchGetWriteRouteItems();
+    int64_t GetBatchGetWriteRouteFailedItems();
 
     void UpdateClientMetrics(const UUID& client_id,
                              const ClientMetricSnapshot& snapshot);
@@ -203,13 +203,13 @@ class P2PMasterMetricManager {
      * @brief Serializes all managed metrics into Prometheus text format.
      * @return A string containing the metrics in Prometheus format.
      */
-    std::string serialize_metrics();
+    std::string SerializeMetrics();
 
     /**
      * @brief Generates a concise, human-readable summary of key metrics.
      * @return A string containing the formatted summary.
      */
-    std::string get_summary_string();
+    std::string GetSummaryString();
 
    private:
     P2PMasterMetricManager();

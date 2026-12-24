@@ -19,20 +19,20 @@ void RegisterStatusHttpHandlers(coro_http::coro_http_server& server) {
         "/ha/status", [](coro_http_request& req, coro_http_response& resp) {
             resp.add_header("Content-Type", "application/json; charset=utf-8");
             resp.set_status_and_content(
-                status_type::ok, HAStatusManager::instance().SerializeJson());
+                status_type::ok, HAStatusManager::Instance().SerializeJson());
         });
 
     server.set_http_handler<GET>("/ha/doctor", [](coro_http_request& req,
                                                   coro_http_response& resp) {
         resp.add_header("Content-Type", "application/json; charset=utf-8");
         resp.set_status_and_content(
-            status_type::ok, HAStatusManager::instance().SerializeDoctorJson());
+            status_type::ok, HAStatusManager::Instance().SerializeDoctorJson());
     });
 
     server.set_http_handler<GET>("/metrics", [](coro_http_request& req,
                                                 coro_http_response& resp) {
-        auto metrics = P2PMasterMetricManager::instance().serialize_metrics();
-        metrics += HAMetricManager::instance().serialize_metrics();
+        auto metrics = P2PMasterMetricManager::Instance().SerializeMetrics();
+        metrics += HAMetricManager::Instance().SerializeMetrics();
         resp.add_header("Content-Type", "text/plain; version=0.0.4");
         resp.set_status_and_content(status_type::ok, std::move(metrics));
     });
@@ -49,9 +49,9 @@ void RegisterStatusHttpHandlers(coro_http::coro_http_server& server) {
         "/metrics/summary",
         [](coro_http_request& req, coro_http_response& resp) {
             std::string summary =
-                P2PMasterMetricManager::instance().get_summary_string();
+                P2PMasterMetricManager::Instance().GetSummaryString();
             summary += " | ";
-            summary += HAMetricManager::instance().get_summary_string();
+            summary += HAMetricManager::Instance().GetSummaryString();
             resp.add_header("Content-Type", "text/plain");
             resp.set_status_and_content(status_type::ok, std::move(summary));
         });
@@ -75,7 +75,7 @@ void P2PStatusHttpServer::Start() {
     RegisterStatusHttpHandlers(*server_);
     // Component info is process scoped. Initialize it before the supervisor
     // HTTP server becomes reachable so standby /metrics scrapes are complete.
-    P2PMasterMetricManager::instance().set_component_info(
+    P2PMasterMetricManager::Instance().SetComponentInfo(
         "p2p_master", GetMooncakeStoreVersion(), "p2p");
 
     auto result = server_->async_start();
@@ -83,7 +83,7 @@ void P2PStatusHttpServer::Start() {
         LOG(WARNING) << "Failed to start P2P status HTTP server"
                      << ", port=" << port_
                      << ", error=" << result.result().value();
-        HAStatusManager::instance().SetLastError(
+        HAStatusManager::Instance().SetLastError(
             "Failed to start P2P status HTTP server");
         server_.reset();
         return;
@@ -101,7 +101,7 @@ void P2PStatusHttpServer::Stop() {
     server_.reset();
 }
 
-uint16_t P2PStatusHttpServer::port() const {
+uint16_t P2PStatusHttpServer::Port() const {
     return server_ ? server_->port() : port_;
 }
 

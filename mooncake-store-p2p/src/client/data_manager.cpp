@@ -35,7 +35,7 @@ constexpr auto LEASE_DRAIN_POLL_INTERVAL = std::chrono::milliseconds(100);
 
 size_t ParseByteSize(const Json::Value& value) {
     if (value.isString()) {
-        return static_cast<size_t>(string_to_byte_size(value.asString()));
+        return static_cast<size_t>(StringToByteSize(value.asString()));
     }
     return static_cast<size_t>(value.asUInt64());
 }
@@ -460,7 +460,7 @@ tl::expected<DataManagerOptions, ErrorCode> ParseDataManagerOptions(
         TilerConfig tiler;
         // Each tiers[] entry is one independent logical tiler with its own
         // UUID and Master segment; entries are never merged by type.
-        tiler.logical.tiler_id = generate_uuid();
+        tiler.logical.tiler_id = GenerateUuid();
         tiler.logical.priority =
             entry.isMember("priority") ? entry["priority"].asInt() : 0;
         if (entry.isMember("tags") && entry["tags"].isArray()) {
@@ -892,7 +892,7 @@ tl::expected<void, ErrorCode> DataManager::Init() {
         if (!pool) {
             LOG(ERROR) << "Failed to create the block pool for tiler "
                        << tiler_config.logical.tiler_id
-                       << ", error=" << toString(pool.error());
+                       << ", error=" << ToString(pool.error());
             return tl::make_unexpected(pool.error());
         }
         const BlockIndexConfig& index_config =
@@ -905,7 +905,7 @@ tl::expected<void, ErrorCode> DataManager::Init() {
         if (!index) {
             LOG(ERROR) << "Failed to create the block index for tiler "
                        << tiler_config.logical.tiler_id
-                       << ", error=" << toString(index.error());
+                       << ", error=" << ToString(index.error());
             return tl::make_unexpected(index.error());
         }
         tilers_.by_priority.push_back(std::make_unique<TilerManager>(
@@ -1308,7 +1308,7 @@ void DataManager::notify_add_replica_(const std::string& key,
     auto result = metadata_callbacks_.add_replica(key, tier_id, size);
     if (!result) {
         LOG(WARNING) << "add-replica callback failed, key=" << key
-                     << ", error=" << toString(result.error());
+                     << ", error=" << ToString(result.error());
     }
 }
 
@@ -1318,7 +1318,7 @@ void DataManager::notify_remove_replica_(const std::string& key,
     auto result = metadata_callbacks_.remove_replica(key, tier_id);
     if (!result) {
         LOG(WARNING) << "remove-replica callback failed, key=" << key
-                     << ", error=" << toString(result.error());
+                     << ", error=" << ToString(result.error());
     }
 }
 
@@ -1614,13 +1614,13 @@ tl::expected<ReadTaskHandle, ErrorCode> DataManager::Get(
     auto size = lookup_replica_size_(key);
     if (!size) return tl::make_unexpected(size.error());
 
-    auto buffer = allocator->allocate(*size);
+    auto buffer = allocator->Allocate(*size);
     if (!buffer) {
         LOG(ERROR) << "Failed to allocate a read buffer for key=" << key;
         return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
     }
     auto read_buf = std::make_shared<BufferHandle>(std::move(*buffer));
-    const std::vector<Slice> slices = {{read_buf->ptr(), *size}};
+    const std::vector<Slice> slices = {{read_buf->Ptr(), *size}};
 
     auto result = Get(key, slices);
     if (result) {

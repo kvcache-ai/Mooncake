@@ -245,7 +245,7 @@ ErrorCode OpLogManager::SetInitialSequenceId(uint64_t sequence_id) {
         if (err != ErrorCode::OK) {
             LOG(ERROR) << "Cannot initialize OpLog local checkpoint"
                        << ", sequence_id=" << initial_sequence_id
-                       << ", error=" << toString(err);
+                       << ", error=" << ToString(err);
             return err;
         }
     }
@@ -301,14 +301,14 @@ bool OpLogManager::VerifyChecksum(const OpLogEntry& entry) {
 
 bool OpLogManager::ValidateEntrySize(const OpLogEntry& entry,
                                      std::string* reason) {
-    if (entry.object_key.size() > kMaxObjectKeySize) {
+    if (entry.object_key.size() > MAX_OBJECT_KEY_SIZE) {
         if (reason) {
             *reason = "object_key too large: size=" +
                       std::to_string(entry.object_key.size());
         }
         return false;
     }
-    if (entry.payload.size() > kMaxPayloadSize) {
+    if (entry.payload.size() > MAX_PAYLOAD_SIZE) {
         if (reason) {
             *reason = "payload too large: size=" +
                       std::to_string(entry.payload.size());

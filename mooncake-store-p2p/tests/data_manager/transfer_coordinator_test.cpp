@@ -33,7 +33,7 @@ class TransferCoordinatorTest : public ::testing::Test {
         if (std::getenv("MC_USE_TENT") || std::getenv("MC_USE_TEV1")) {
             GTEST_SKIP() << "These tests control Classic TE batch descriptors";
         }
-        const int port = getFreeTcpPort();
+        const int port = GetFreeTcpPort();
         ASSERT_GT(port, 0);
         engine_ = std::make_shared<TransferEngine>(false);
         ASSERT_EQ(

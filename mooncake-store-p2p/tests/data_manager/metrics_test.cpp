@@ -79,7 +79,7 @@ class DataManagerMetricsTest : public ::testing::Test {
                 std::chrono::milliseconds stop_timeout =
                     std::chrono::milliseconds(200)) {
         auto config = ParseDataManagerOptions(ParseJson(tiers_json));
-        ASSERT_TRUE(config.has_value()) << toString(config.error());
+        ASSERT_TRUE(config.has_value()) << ToString(config.error());
         config->register_tiers_with_transfer_engine = false;
         config->local_transfer.local_io_worker_num = 0;
         config->local_transfer.te_async_poll_worker_num = 0;
@@ -112,7 +112,7 @@ TEST_F(DataManagerMetricsTest, EveryConfiguredTierExportsItsMetricSeries) {
     ASSERT_EQ(views.size(), 2U);
 
     std::string serialized;
-    tier_metric_->serialize(serialized);
+    tier_metric_->Serialize(serialized);
     for (const auto& view : views) {
         EXPECT_TRUE(tier_metric_->HasTier(view.id))
             << "tier " << view.GetName() << " has no metric series";
@@ -137,14 +137,14 @@ TEST_F(DataManagerMetricsTest, UsageGaugeFollowsRealUsage) {
     const std::array<std::string, 1> label = {MakeTierSegmentName(fast)};
 
     std::string before;
-    tier_metric_->serialize(before);
+    tier_metric_->Serialize(before);
     const int64_t used_before = tier_metric_->used_bytes.value(label);
     const int64_t key_count_before = tier_metric_->key_count.value(label);
 
     ASSERT_TRUE(put_("metrics/key", Payload(256 * 1024, 'm')).has_value());
 
     std::string after;
-    tier_metric_->serialize(after);
+    tier_metric_->Serialize(after);
     EXPECT_GT(tier_metric_->used_bytes.value(label), used_before)
         << "the usage gauge did not follow a write";
     EXPECT_EQ(tier_metric_->key_count.value(label), key_count_before + 1)
@@ -271,7 +271,7 @@ TEST_F(DataManagerMetricsTest, EventAndPolicyConfigurationIsReachableFromJson) {
         "lease_shard_count": 8,
         "frequency_tracker": {"max_snapshot_keys": 16}
     })"));
-    ASSERT_TRUE(config.has_value()) << toString(config.error());
+    ASSERT_TRUE(config.has_value()) << ToString(config.error());
 
     EXPECT_EQ(config->events.shard_count, 2U);
     EXPECT_EQ(config->events.event_queue_capacity, 32U);

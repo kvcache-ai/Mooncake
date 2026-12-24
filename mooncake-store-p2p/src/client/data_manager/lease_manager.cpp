@@ -65,7 +65,7 @@ tl::expected<UUID, ErrorCode> LeaseManager::ReservePendingWrite(
 
     auto& shard = *pending_writes_[shard_for_(key)];
     const auto now = clock_->Now();
-    const UUID token = generate_uuid();
+    const UUID token = GenerateUuid();
 
     // The record is destroyed after the lock is released: it may own a
     // MutableBlock, whose destructor frees a physical block.
@@ -262,7 +262,7 @@ tl::expected<PinLeaseResult, ErrorCode> LeaseManager::Pin(
         PinnedReadLease lease;
         lease.id = id;
         lease.block = std::move(block);
-        lease.read_token = generate_uuid();
+        lease.read_token = GenerateUuid();
         lease.ref_count = 1;
         lease.deadline = deadline;
 

@@ -186,11 +186,11 @@ class MigrationEngineTest : public ::testing::Test {
                                     std::shared_ptr<TransferEngine>{});
         if (!pool) {
             ADD_FAILURE() << "CreateBlockPool(DRAM) failed: "
-                          << toString(pool.error());
+                          << ToString(pool.error());
             return nullptr;
         }
         LogicalTilerConfig logical;
-        logical.tiler_id = generate_uuid();
+        logical.tiler_id = GenerateUuid();
         logical.memory_type = MemoryType::DRAM;
         logical.priority = priority;
         logical.tags = {"fast"};
@@ -200,7 +200,7 @@ class MigrationEngineTest : public ::testing::Test {
                                       (*pool)->Capacity());
         if (!index) {
             ADD_FAILURE() << "CreateBlockIndex failed: "
-                          << toString(index.error());
+                          << ToString(index.error());
             return nullptr;
         }
         return std::make_unique<TilerManager>(logical, std::move(index.value()),
@@ -220,11 +220,11 @@ class MigrationEngineTest : public ::testing::Test {
                                     std::shared_ptr<TransferEngine>{});
         if (!pool) {
             ADD_FAILURE() << "CreateBlockPool(SSD) failed: "
-                          << toString(pool.error());
+                          << ToString(pool.error());
             return nullptr;
         }
         LogicalTilerConfig logical;
-        logical.tiler_id = generate_uuid();
+        logical.tiler_id = GenerateUuid();
         logical.memory_type = MemoryType::NVME;
         logical.priority = priority;
         logical.tags = {"slow"};
@@ -232,7 +232,7 @@ class MigrationEngineTest : public ::testing::Test {
                                       (*pool)->Capacity());
         if (!index) {
             ADD_FAILURE() << "CreateBlockIndex failed: "
-                          << toString(index.error());
+                          << ToString(index.error());
             return nullptr;
         }
         return std::make_unique<TilerManager>(logical, std::move(index.value()),
@@ -316,12 +316,12 @@ TEST_F(MigrationEngineTest, ReplicateCopiesTheBytesAndKeepsBothReplicas) {
 
     auto result = engine_->Execute(make_request_(
         MovementKind::REPLICATE, key, *registration, source_id, fast_, slow_));
-    ASSERT_TRUE(result.has_value()) << toString(result.error());
+    ASSERT_TRUE(result.has_value()) << ToString(result.error());
 
     auto on_fast = fast_->Match(*registration);
     ASSERT_TRUE(on_fast.has_value()) << "a replicate must keep its source";
     auto on_slow = slow_->Match(*registration);
-    ASSERT_TRUE(on_slow.has_value()) << toString(on_slow.error());
+    ASSERT_TRUE(on_slow.has_value()) << ToString(on_slow.error());
     EXPECT_EQ(on_fast->Id(), source_id);
 
     // One identity, two tiers: a later command naming this registration is
@@ -409,12 +409,12 @@ TEST_F(MigrationEngineTest, MigrateRemovesTheSourceOnceTheDestinationIsUp) {
 
     auto result = engine_->Execute(make_request_(
         MovementKind::MIGRATE, key, *registration, source_id, fast_, slow_));
-    ASSERT_TRUE(result.has_value()) << toString(result.error());
+    ASSERT_TRUE(result.has_value()) << ToString(result.error());
     EXPECT_TRUE(destination_live_when_published);
     EXPECT_TRUE(source_gone_when_published);
 
     auto on_slow = slow_->Match(*registration);
-    ASSERT_TRUE(on_slow.has_value()) << toString(on_slow.error());
+    ASSERT_TRUE(on_slow.has_value()) << ToString(on_slow.error());
     EXPECT_EQ(read_all_(*on_slow), payload);
 
     auto on_fast = fast_->Match(*registration);
@@ -439,7 +439,7 @@ TEST_F(MigrationEngineTest, ReplicateAnnouncesTheNewReplicaAndRemovesNone) {
 
     auto result = engine_->Execute(make_request_(
         MovementKind::REPLICATE, key, *registration, source_id, fast_, slow_));
-    ASSERT_TRUE(result.has_value()) << toString(result.error());
+    ASSERT_TRUE(result.has_value()) << ToString(result.error());
 
     ASSERT_EQ(added_.size(), 1U);
     EXPECT_EQ(added_[0].key, key);
@@ -462,7 +462,7 @@ TEST_F(MigrationEngineTest, MigrateAnnouncesTheDestinationAndTheLostSource) {
 
     auto result = engine_->Execute(make_request_(
         MovementKind::MIGRATE, key, *registration, source_id, fast_, slow_));
-    ASSERT_TRUE(result.has_value()) << toString(result.error());
+    ASSERT_TRUE(result.has_value()) << ToString(result.error());
 
     ASSERT_EQ(added_.size(), 1U);
     EXPECT_EQ(added_[0].key, key);
@@ -596,7 +596,7 @@ TEST_F(MigrationEngineTest, ASourceBlockIdThatNoLongerMatchesIsRejected) {
     ASSERT_TRUE(completed.has_value());
     auto fresh =
         fast_->RegisterWithHandle(std::move(completed.value()), *registration);
-    ASSERT_TRUE(fresh.has_value()) << toString(fresh.error());
+    ASSERT_TRUE(fresh.has_value()) << ToString(fresh.error());
     EXPECT_NE(fresh->Id(), stale_id);
 
     // Nothing about the identity changed, so checks 1 and 2 both pass.
@@ -732,7 +732,7 @@ TEST_F(MigrationEngineTest, StatsCountEveryOutcomeExactlyOnce) {
     auto moved_result = engine_->Execute(
         make_request_(MovementKind::REPLICATE, moved_key, *moved_registration,
                       moved_id, fast_, slow_));
-    ASSERT_TRUE(moved_result.has_value()) << toString(moved_result.error());
+    ASSERT_TRUE(moved_result.has_value()) << ToString(moved_result.error());
 
     MovementRequest stale;
     {

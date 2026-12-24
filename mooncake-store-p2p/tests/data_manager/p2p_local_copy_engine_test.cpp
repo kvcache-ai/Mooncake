@@ -282,18 +282,18 @@ class P2PLocalCopyEngineTest : public ::testing::Test {
         auto pool = CreateBlockPool(BlockPoolConfig(pool_config), engine);
         if (!pool) {
             ADD_FAILURE() << "CreateBlockPool(DRAM): "
-                          << toString(pool.error());
+                          << ToString(pool.error());
             return nullptr;
         }
         LogicalTilerConfig logical;
-        logical.tiler_id = generate_uuid();
+        logical.tiler_id = GenerateUuid();
         logical.memory_type = MemoryType::DRAM;
         logical.priority = priority;
         auto index = CreateBlockIndex(BlockIndexConfig{}, logical.tiler_id,
                                       (*pool)->Capacity());
         if (!index) {
             ADD_FAILURE() << "CreateBlockIndex failed: "
-                          << toString(index.error());
+                          << ToString(index.error());
             return nullptr;
         }
         return std::make_unique<TilerManager>(logical, std::move(index.value()),
@@ -310,18 +310,18 @@ class P2PLocalCopyEngineTest : public ::testing::Test {
         auto pool = CreateBlockPool(BlockPoolConfig(pool_config),
                                     std::shared_ptr<TransferEngine>{});
         if (!pool) {
-            ADD_FAILURE() << "CreateBlockPool(SSD): " << toString(pool.error());
+            ADD_FAILURE() << "CreateBlockPool(SSD): " << ToString(pool.error());
             return nullptr;
         }
         LogicalTilerConfig logical;
-        logical.tiler_id = generate_uuid();
+        logical.tiler_id = GenerateUuid();
         logical.memory_type = MemoryType::NVME;
         logical.priority = priority;
         auto index = CreateBlockIndex(BlockIndexConfig{}, logical.tiler_id,
                                       (*pool)->Capacity());
         if (!index) {
             ADD_FAILURE() << "CreateBlockIndex failed: "
-                          << toString(index.error());
+                          << ToString(index.error());
             return nullptr;
         }
         return std::make_unique<TilerManager>(logical, std::move(index.value()),
@@ -335,24 +335,24 @@ class P2PLocalCopyEngineTest : public ::testing::Test {
                            const P2PLocalCopyEngine& engine) {
         auto block = tiler.Allocate(pattern.size());
         if (!block) {
-            ADD_FAILURE() << "Allocate: " << toString(block.error());
+            ADD_FAILURE() << "Allocate: " << ToString(block.error());
             return {};
         }
         std::vector<Slice> slices{
             Slice{const_cast<uint8_t*>(pattern.data()), pattern.size()}};
         auto written = engine.WriteFromSlices(slices, block.value());
         if (!written) {
-            ADD_FAILURE() << "WriteFromSlices: " << toString(written.error());
+            ADD_FAILURE() << "WriteFromSlices: " << ToString(written.error());
             return {};
         }
         auto completed = std::move(block.value()).Complete(key);
         if (!completed) {
-            ADD_FAILURE() << "Complete: " << toString(completed.error());
+            ADD_FAILURE() << "Complete: " << ToString(completed.error());
             return {};
         }
         auto registered = tiler.Register(key, std::move(completed.value()));
         if (!registered) {
-            ADD_FAILURE() << "Register: " << toString(registered.error());
+            ADD_FAILURE() << "Register: " << ToString(registered.error());
             return {};
         }
         return std::move(registered.value());
@@ -531,7 +531,7 @@ TEST_F(P2PLocalCopyEngineTest, DramToSsdTakesTheStagedRouteAndIsByteIdentical) {
     ASSERT_TRUE(completed.has_value());
     auto registered = ssd_->RegisterWithHandle(
         std::move(completed.value()), *registry_.Match("copy/offload"));
-    ASSERT_TRUE(registered.has_value()) << toString(registered.error());
+    ASSERT_TRUE(registered.has_value()) << ToString(registered.error());
     std::vector<uint8_t> readback(TEST_BLOCK_SIZE, 0);
     ASSERT_TRUE(registered->Read(0, AsWritableBytes(readback)).has_value());
     EXPECT_EQ(readback, pattern);

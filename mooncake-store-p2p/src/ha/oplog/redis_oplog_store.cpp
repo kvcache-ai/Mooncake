@@ -85,7 +85,7 @@ RedisOpLogStore::RedisOpLogStore(
       best_effort_max_retries_(best_effort_max_retries),
       async_write_batch_size_(async_write_batch_size) {
     CHECK_GT(async_write_batch_size_, 0);
-    CHECK_LE(async_write_batch_size_, kMaxRedisOpLogWriteBatchSize);
+    CHECK_LE(async_write_batch_size_, MAX_REDIS_OP_LOG_WRITE_BATCH_SIZE);
     if (!NormalizeAndValidateClusterId(cluster_id_)) {
         LOG(FATAL) << "Invalid cluster_id for RedisOpLogStore: '" << cluster_id
                    << "'. Allowed chars: [A-Za-z0-9_.-/], max_len=128.";
@@ -102,7 +102,7 @@ RedisOpLogStore::RedisOpLogStore(
 RedisOpLogStore::~RedisOpLogStore() {
     StopWriting();
     if (enable_write_) {
-        HAStatusManager::instance().SetDoctorIssue("OPLOG_COMMIT_FAILED");
+        HAStatusManager::Instance().SetDoctorIssue("OPLOG_COMMIT_FAILED");
     }
     std::lock_guard<std::mutex> lock(mutex_);
     if (ctx_) {
@@ -112,9 +112,9 @@ RedisOpLogStore::~RedisOpLogStore() {
 }
 
 redisContext* RedisOpLogStore::create_connection_() const {
-    return RedisUtil::CreateConnection(redis_endpoint_, username_, password_,
-                                       db_index_, CONNECT_TIMEOUT_MS,
-                                       COMMAND_TIMEOUT_MS);
+    return redis_util::CreateConnection(redis_endpoint_, username_, password_,
+                                        db_index_, CONNECT_TIMEOUT_MS,
+                                        COMMAND_TIMEOUT_MS);
 }
 
 ErrorCode RedisOpLogStore::ensure_connected_unlocked_() {
@@ -141,7 +141,7 @@ ErrorCode RedisOpLogStore::Init() {
     if (err != ErrorCode::OK) {
         LOG(ERROR) << "RedisOpLogStore::Init: failed to ensure Redis "
                       "connection"
-                   << ", error=" << toString(err);
+                   << ", error=" << ToString(err);
         return err;
     }
     uint64_t latest = 0;
@@ -153,7 +153,7 @@ ErrorCode RedisOpLogStore::Init() {
         if (!reply || reply->type == REDIS_REPLY_ERROR) {
             LOG(ERROR) << "RedisOpLogStore::Init: SETNX latest failed"
                        << ", error="
-                       << RedisUtil::FormatCommandError(ctx_, reply.get());
+                       << redis_util::FormatCommandError(ctx_, reply.get());
             return ErrorCode::INTERNAL_ERROR;
         }
         RedisReplyPtr trim_reply((redisReply*)redisCommand(
@@ -162,7 +162,8 @@ ErrorCode RedisOpLogStore::Init() {
         if (!trim_reply || trim_reply->type == REDIS_REPLY_ERROR) {
             LOG(ERROR) << "RedisOpLogStore::Init: SETNX trimmed failed"
                        << ", error="
-                       << RedisUtil::FormatCommandError(ctx_, trim_reply.get());
+                       << redis_util::FormatCommandError(ctx_,
+                                                         trim_reply.get());
             return ErrorCode::INTERNAL_ERROR;
         }
     }
@@ -171,7 +172,7 @@ ErrorCode RedisOpLogStore::Init() {
     if (!latest_reply || latest_reply->type == REDIS_REPLY_ERROR) {
         LOG(ERROR) << "RedisOpLogStore::Init: GET latest failed"
                    << ", error="
-                   << RedisUtil::FormatCommandError(ctx_, latest_reply.get());
+                   << redis_util::FormatCommandError(ctx_, latest_reply.get());
         return ErrorCode::INTERNAL_ERROR;
     }
     if (latest_reply->type == REDIS_REPLY_STRING &&
@@ -180,7 +181,7 @@ ErrorCode RedisOpLogStore::Init() {
         LOG(ERROR) << "RedisOpLogStore::Init: invalid latest value";
         return ErrorCode::INTERNAL_ERROR;
     }
-    HAMetricManager::instance().set_oplog_last_sequence_id(
+    HAMetricManager::Instance().SetOplogLastSequenceId(
         static_cast<int64_t>(latest));
     {
         std::lock_guard<std::mutex> async_lock(async_mutex_);
@@ -248,9 +249,9 @@ ErrorCode RedisOpLogStore::enqueue_write_(const OpLogEntry& entry, bool sync) {
                 }
                 if (async_queue_overflow_mode_ ==
                     OpLogAsyncQueueOverflowMode::BYPASS) {
-                    HAMetricManager::instance().inc_oplog_queue_bypassed();
+                    HAMetricManager::Instance().IncOplogQueueBypassed();
                 } else {
-                    HAMetricManager::instance().inc_oplog_queue_rejected();
+                    HAMetricManager::Instance().IncOplogQueueRejected();
                 }
                 return async_queue_overflow_mode_ ==
                                OpLogAsyncQueueOverflowMode::BYPASS
@@ -282,7 +283,7 @@ ErrorCode RedisOpLogStore::enqueue_write_(const OpLogEntry& entry, bool sync) {
                     << ", sequence_id=" << entry.sequence_id;
             return ErrorCode::INTERNAL_ERROR;
         }
-        HAMetricManager::instance().inc_oplog_sync_wait_timeouts();
+        HAMetricManager::Instance().IncOplogSyncWaitTimeouts();
         // TODO(P2P HA): Return an explicit commit-unknown status; this entry
         // remains pending and may still be committed.
         LOG(ERROR) << "RedisOpLogStore::WriteOpLog: sync wait timed out"
@@ -298,19 +299,19 @@ void RedisOpLogStore::start_async_workers_() {
         return;
     }
     async_stop_source_ = std::stop_source{};
-    HAStatusManager::instance().SetOpLogWriterRunning(true);
+    HAStatusManager::Instance().SetOpLogWriterRunning(true);
     async_workers_.reserve(ASYNC_WORKER_COUNT);
     for (size_t i = 0; i < ASYNC_WORKER_COUNT; ++i) {
         async_workers_.emplace_back(&RedisOpLogStore::async_write_loop_, this,
                                     i);
     }
-    HAMetricManager::instance().set_oplog_async_workers_running(true);
+    HAMetricManager::Instance().SetOplogAsyncWorkersRunning(true);
 }
 
 void RedisOpLogStore::RequestStopWriting() {
     if (!enable_write_) return;
     async_running_.store(false);
-    HAStatusManager::instance().SetOpLogWriterRunning(false);
+    HAStatusManager::Instance().SetOpLogWriterRunning(false);
     // Cancellation-aware waits cannot lose a stop between checking their
     // predicate and sleeping. Their notifications do not acquire async_mutex_,
     // which a worker may hold in the future while waiting for Redis I/O.
@@ -375,15 +376,15 @@ void RedisOpLogStore::StopWriting() {
         persisted_sequences_.clear();
         dropped_sequences_.clear();
         failed_write_count_ = 0;
-        HAStatusManager::instance().SetDoctorIssue("OPLOG_WRITE_FAILED");
-        HAMetricManager::instance().set_oplog_async_queue_size(0);
+        HAStatusManager::Instance().SetDoctorIssue("OPLOG_WRITE_FAILED");
+        HAMetricManager::Instance().SetOplogAsyncQueueSize(0);
         sync_cv_.notify_all();
     }
     for (auto& worker : async_workers_) {
         if (worker.joinable()) worker.join();
     }
     async_workers_.clear();
-    HAMetricManager::instance().set_oplog_async_workers_running(false);
+    HAMetricManager::Instance().SetOplogAsyncWorkersRunning(false);
 }
 
 bool RedisOpLogStore::wait_for_pending_writes_(
@@ -438,15 +439,15 @@ void RedisOpLogStore::async_write_loop_(size_t worker_id) {
 
         const auto results = persist_entries_no_latest_(ctx, batch);
         if (async_running_.load()) {
-            HAMetricManager::instance().observe_oplog_redis_pipeline_batch_size(
+            HAMetricManager::Instance().ObserveOplogRedisPipelineBatchSize(
                 static_cast<int64_t>(batch.size()));
             const bool any_failed = std::any_of(
                 results.begin(), results.end(), [](const WriteResult& result) {
                     return result.error != ErrorCode::OK;
                 });
             if (any_failed) {
-                HAMetricManager::instance()
-                    .inc_oplog_redis_pipeline_batch_failures();
+                HAMetricManager::Instance()
+                    .IncOplogRedisPipelineBatchFailures();
             }
         }
         std::vector<std::shared_ptr<PendingWrite>> retry_batch;
@@ -470,8 +471,7 @@ void RedisOpLogStore::async_write_loop_(size_t worker_id) {
         }
 
         if (!retry_batch.empty()) {
-            HAMetricManager::instance()
-                .inc_oplog_redis_pipeline_batch_retries();
+            HAMetricManager::Instance().IncOplogRedisPipelineBatchRetries();
         }
         if (!retry_batch.empty() || latest_failed) {
             std::this_thread::sleep_for(
@@ -497,13 +497,12 @@ bool RedisOpLogStore::finish_or_retry_write_(
         return false;
     }
 
-    HAMetricManager::instance().observe_oplog_write_latency_us(
-        write_latency_us);
+    HAMetricManager::Instance().ObserveOplogWriteLatencyUs(write_latency_us);
     if (err != ErrorCode::OK) {
-        HAMetricManager::instance().inc_oplog_write_failures();
+        HAMetricManager::Instance().IncOplogWriteFailures();
         const int64_t consecutive_failures =
             consecutive_write_failures_.fetch_add(1) + 1;
-        HAMetricManager::instance().set_oplog_consecutive_write_failures(
+        HAMetricManager::Instance().SetOplogConsecutiveWriteFailures(
             consecutive_failures);
         if (err == ErrorCode::INVALID_PARAMS) {
             complete_write_(pending, err);
@@ -529,7 +528,7 @@ bool RedisOpLogStore::finish_or_retry_write_(
                 inflight_writes_.erase(pending->entry.sequence_id);
                 pending->done = true;
                 pending->result = ErrorCode::INTERNAL_ERROR;
-                HAMetricManager::instance().inc_oplog_best_effort_dropped();
+                HAMetricManager::Instance().IncOplogBestEffortDropped();
                 update_write_progress_unlocked_();
                 sync_cv_.notify_all();
                 LOG(ERROR) << "RedisOpLogStore: dropping best-effort oplog"
@@ -548,14 +547,14 @@ bool RedisOpLogStore::finish_or_retry_write_(
             << ", op_type=" << static_cast<int>(pending->entry.op_type)
             << ", attempts=" << attempts
             << ", consecutive_failures=" << consecutive_failures
-            << ", error=" << toString(err) << ", sample_every_n=100";
-        HAMetricManager::instance().inc_oplog_write_retries();
+            << ", error=" << ToString(err) << ", sample_every_n=100";
+        HAMetricManager::Instance().IncOplogWriteRetries();
         return true;
     }
 
     consecutive_write_failures_.store(0);
-    HAMetricManager::instance().set_oplog_consecutive_write_failures(0);
-    HAMetricManager::instance().set_oplog_last_successful_write_timestamp_ms(
+    HAMetricManager::Instance().SetOplogConsecutiveWriteFailures(0);
+    HAMetricManager::Instance().SetOplogLastSuccessfulWriteTimestampMs(
         CurrentTimestampMs());
     complete_write_(pending, ErrorCode::OK);
     return false;
@@ -611,7 +610,7 @@ RedisOpLogStore::persist_entries_no_latest_(
                 << "RedisOpLogStore: pipeline SET append failed"
                 << ", first_sequence_id=" << batch.front()->entry.sequence_id
                 << ", batch_size=" << batch.size()
-                << ", error=" << RedisUtil::FormatCommandError(ctx, nullptr)
+                << ", error=" << redis_util::FormatCommandError(ctx, nullptr)
                 << ", sample_every_n=100";
             return fail_batch();
         }
@@ -633,7 +632,7 @@ RedisOpLogStore::persist_entries_no_latest_(
                 << "RedisOpLogStore: pipeline SET reply failed"
                 << ", sequence_id=" << batch[i]->entry.sequence_id
                 << ", batch_size=" << batch.size()
-                << ", error=" << RedisUtil::FormatCommandError(ctx, nullptr)
+                << ", error=" << redis_util::FormatCommandError(ctx, nullptr)
                 << ", sample_every_n=100";
             freeReplyObject(raw_reply);
             return fail_batch();
@@ -650,8 +649,8 @@ RedisOpLogStore::persist_entries_no_latest_(
         } else {
             LOG_EVERY_N(WARNING, 100)
                 << "RedisOpLogStore: pipeline SET command failed"
-                << ", sequence_id=" << batch[i]->entry.sequence_id
-                << ", error=" << RedisUtil::FormatCommandError(ctx, reply.get())
+                << ", sequence_id=" << batch[i]->entry.sequence_id << ", error="
+                << redis_util::FormatCommandError(ctx, reply.get())
                 << ", sample_every_n=100";
         }
     }
@@ -682,7 +681,7 @@ void RedisOpLogStore::set_write_failed_unlocked_(PendingWrite& pending,
     }
     // Update the issue under the same queue lock as the per-entry state.
     // Write/retry logs keep concrete sequence IDs and Redis errors.
-    HAStatusManager::instance().SetDoctorIssue(
+    HAStatusManager::Instance().SetDoctorIssue(
         "OPLOG_WRITE_FAILED",
         failed_write_count_ == 0
             ? ""
@@ -696,10 +695,10 @@ void RedisOpLogStore::update_write_progress_unlocked_() {
     const bool needs_commit =
         !inflight_writes_.empty() &&
         inflight_writes_.rbegin()->first > committed_sequence_id_;
-    HAStatusManager::instance().SetOpLogWriteProgress(
+    HAStatusManager::Instance().SetOpLogWriteProgress(
         committed_sequence_id_, needs_commit ? inflight_writes_.size() : 0,
         async_queue_max_entries_);
-    HAMetricManager::instance().set_oplog_async_queue_size(
+    HAMetricManager::Instance().SetOplogAsyncQueueSize(
         static_cast<int64_t>(inflight_writes_.size()));
 }
 
@@ -760,15 +759,15 @@ ErrorCode RedisOpLogStore::advance_committed_latest_unlocked_(
         (redisReply*)redisCommand(ctx, "SET %b %b", latest_key_.data(),
                                   latest_key_.size(), seq.data(), seq.size()));
     if (!IsRedisOkStatus(reply.get())) {
-        const auto error = RedisUtil::FormatCommandError(ctx, reply.get());
-        HAStatusManager::instance().SetDoctorIssue(
+        const auto error = redis_util::FormatCommandError(ctx, reply.get());
+        HAStatusManager::Instance().SetDoctorIssue(
             "OPLOG_COMMIT_FAILED",
             "target=" + std::to_string(target) + ": " + error);
         LOG(ERROR) << "RedisOpLogStore::AdvanceCommittedLatest: SET failed"
                    << ", target=" << target << ", error=" << error;
         return ErrorCode::INTERNAL_ERROR;
     }
-    HAStatusManager::instance().SetDoctorIssue("OPLOG_COMMIT_FAILED");
+    HAStatusManager::Instance().SetDoctorIssue("OPLOG_COMMIT_FAILED");
 
     for (uint64_t seq_id = committed_sequence_id_ + 1; seq_id <= target;
          ++seq_id) {
@@ -783,7 +782,7 @@ ErrorCode RedisOpLogStore::advance_committed_latest_unlocked_(
         }
     }
     committed_sequence_id_ = target;
-    HAMetricManager::instance().set_oplog_last_sequence_id(
+    HAMetricManager::Instance().SetOplogLastSequenceId(
         static_cast<int64_t>(target));
     update_write_progress_unlocked_();
     sync_cv_.notify_all();
@@ -832,7 +831,7 @@ ErrorCode RedisOpLogStore::read_op_log_unlocked_(uint64_t sequence_id,
         LOG(ERROR) << "RedisOpLogStore::ReadOpLog: failed to ensure Redis "
                       "connection"
                    << ", sequence_id=" << sequence_id
-                   << ", error=" << toString(err);
+                   << ", error=" << ToString(err);
         return err;
     }
 
@@ -842,7 +841,7 @@ ErrorCode RedisOpLogStore::read_op_log_unlocked_(uint64_t sequence_id,
     if (!reply || reply->type == REDIS_REPLY_ERROR) {
         LOG(ERROR) << "RedisOpLogStore::ReadOpLog: GET failed"
                    << ", sequence_id=" << sequence_id << ", error="
-                   << RedisUtil::FormatCommandError(ctx_, reply.get());
+                   << redis_util::FormatCommandError(ctx_, reply.get());
         return ErrorCode::INTERNAL_ERROR;
     }
     if (reply->type == REDIS_REPLY_NIL) {
@@ -886,7 +885,7 @@ ErrorCode RedisOpLogStore::ReadOpLogSinceWithProgress(
         LOG(ERROR) << "RedisOpLogStore::ReadOpLogSince: failed to ensure "
                       "Redis connection"
                    << ", start_sequence_id=" << start_sequence_id
-                   << ", limit=" << limit << ", error=" << toString(err);
+                   << ", limit=" << limit << ", error=" << ToString(err);
         return err;
     }
 
@@ -896,7 +895,7 @@ ErrorCode RedisOpLogStore::ReadOpLogSinceWithProgress(
     if (!latest_reply || latest_reply->type == REDIS_REPLY_ERROR) {
         LOG(ERROR) << "RedisOpLogStore::ReadOpLogSince: GET latest failed"
                    << ", start_sequence_id=" << start_sequence_id << ", error="
-                   << RedisUtil::FormatCommandError(ctx_, latest_reply.get());
+                   << redis_util::FormatCommandError(ctx_, latest_reply.get());
         return ErrorCode::INTERNAL_ERROR;
     }
     if (latest_reply->type == REDIS_REPLY_STRING &&
@@ -905,7 +904,7 @@ ErrorCode RedisOpLogStore::ReadOpLogSinceWithProgress(
         LOG(ERROR) << "RedisOpLogStore::ReadOpLogSince: invalid latest value";
         return ErrorCode::INTERNAL_ERROR;
     }
-    HAMetricManager::instance().set_oplog_last_sequence_id(
+    HAMetricManager::Instance().SetOplogLastSequenceId(
         static_cast<int64_t>(latest_sequence_id));
 
     uint64_t trimmed_sequence_id = 0;
@@ -914,7 +913,7 @@ ErrorCode RedisOpLogStore::ReadOpLogSinceWithProgress(
     if (!trimmed_reply || trimmed_reply->type == REDIS_REPLY_ERROR) {
         LOG(ERROR) << "RedisOpLogStore::ReadOpLogSince: GET trimmed failed"
                    << ", start_sequence_id=" << start_sequence_id << ", error="
-                   << RedisUtil::FormatCommandError(ctx_, trimmed_reply.get());
+                   << redis_util::FormatCommandError(ctx_, trimmed_reply.get());
         return ErrorCode::INTERNAL_ERROR;
     }
     if (trimmed_reply->type == REDIS_REPLY_STRING &&
@@ -955,7 +954,7 @@ ErrorCode RedisOpLogStore::ReadOpLogSinceWithProgress(
                 LOG(ERROR)
                     << "RedisOpLogStore::ReadOpLogSince: append GET failed"
                     << ", sequence_id=" << sequence_id << ", error="
-                    << RedisUtil::FormatCommandError(ctx_, nullptr);
+                    << redis_util::FormatCommandError(ctx_, nullptr);
                 redisFree(ctx_);
                 ctx_ = nullptr;
                 entries.clear();
@@ -972,7 +971,7 @@ ErrorCode RedisOpLogStore::ReadOpLogSinceWithProgress(
                 LOG(ERROR)
                     << "RedisOpLogStore::ReadOpLogSince: pipeline GET failed"
                     << ", sequence_id=" << sequence_id << ", error="
-                    << RedisUtil::FormatCommandError(ctx_, raw_reply);
+                    << redis_util::FormatCommandError(ctx_, raw_reply);
                 redisFree(ctx_);
                 ctx_ = nullptr;
                 entries.clear();
@@ -984,7 +983,7 @@ ErrorCode RedisOpLogStore::ReadOpLogSinceWithProgress(
                 // a transient NOOP so the applier can advance in order.
                 OpLogEntry noop;
                 noop.sequence_id = sequence_id;
-                noop.op_type = OpType_NOOP;
+                noop.op_type = OP_TYPE_NOOP;
                 noop.checksum = static_cast<uint32_t>(XXH32("", 0, 0));
                 entries.push_back(std::move(noop));
                 ++missing_count;
@@ -1021,7 +1020,7 @@ ErrorCode RedisOpLogStore::ReadOpLogSinceWithProgress(
         progress.last_scanned_sequence_id = next_sequence_id - 1;
     }
     if (missing_count > 0) {
-        HAMetricManager::instance().inc_oplog_confirmed_holes(
+        HAMetricManager::Instance().IncOplogConfirmedHoles(
             static_cast<int64_t>(missing_count));
     }
     return ErrorCode::OK;
@@ -1033,7 +1032,7 @@ ErrorCode RedisOpLogStore::GetLatestSequenceId(uint64_t& sequence_id) {
     if (err != ErrorCode::OK) {
         LOG(ERROR) << "RedisOpLogStore::GetLatestSequenceId: failed to ensure "
                       "Redis connection"
-                   << ", error=" << toString(err);
+                   << ", error=" << ToString(err);
         return err;
     }
     RedisReplyPtr reply((redisReply*)redisCommand(
@@ -1041,12 +1040,12 @@ ErrorCode RedisOpLogStore::GetLatestSequenceId(uint64_t& sequence_id) {
     if (!reply || reply->type == REDIS_REPLY_ERROR) {
         LOG(ERROR) << "RedisOpLogStore::GetLatestSequenceId: GET failed"
                    << ", error="
-                   << RedisUtil::FormatCommandError(ctx_, reply.get());
+                   << redis_util::FormatCommandError(ctx_, reply.get());
         return ErrorCode::INTERNAL_ERROR;
     }
     if (reply->type == REDIS_REPLY_NIL) {
         sequence_id = 0;
-        HAMetricManager::instance().set_oplog_last_sequence_id(0);
+        HAMetricManager::Instance().SetOplogLastSequenceId(0);
         return ErrorCode::OK;
     }
     if (reply->type != REDIS_REPLY_STRING ||
@@ -1054,7 +1053,7 @@ ErrorCode RedisOpLogStore::GetLatestSequenceId(uint64_t& sequence_id) {
         LOG(ERROR) << "RedisOpLogStore::GetLatestSequenceId: invalid value";
         return ErrorCode::INTERNAL_ERROR;
     }
-    HAMetricManager::instance().set_oplog_last_sequence_id(
+    HAMetricManager::Instance().SetOplogLastSequenceId(
         static_cast<int64_t>(sequence_id));
     return ErrorCode::OK;
 }
@@ -1070,7 +1069,7 @@ ErrorCode RedisOpLogStore::GetMaxSequenceId(uint64_t& sequence_id) {
     if (err != ErrorCode::OK) {
         LOG(ERROR) << "RedisOpLogStore::GetMaxSequenceId: failed to get latest "
                       "sequence ID"
-                   << ", error=" << toString(err);
+                   << ", error=" << ToString(err);
         return err;
     }
     if (sequence_id == 0) {
@@ -1085,7 +1084,7 @@ ErrorCode RedisOpLogStore::GetTrimmedSequenceId(uint64_t& sequence_id) {
     if (err != ErrorCode::OK) {
         LOG(ERROR) << "RedisOpLogStore::GetTrimmedSequenceId: failed to "
                       "ensure Redis connection"
-                   << ", error=" << toString(err);
+                   << ", error=" << ToString(err);
         return err;
     }
     RedisReplyPtr reply((redisReply*)redisCommand(
@@ -1093,7 +1092,7 @@ ErrorCode RedisOpLogStore::GetTrimmedSequenceId(uint64_t& sequence_id) {
     if (!reply || reply->type == REDIS_REPLY_ERROR) {
         LOG(ERROR) << "RedisOpLogStore::GetTrimmedSequenceId: GET failed"
                    << ", error="
-                   << RedisUtil::FormatCommandError(ctx_, reply.get());
+                   << redis_util::FormatCommandError(ctx_, reply.get());
         return ErrorCode::INTERNAL_ERROR;
     }
     if (reply->type == REDIS_REPLY_NIL) {
@@ -1142,7 +1141,7 @@ ErrorCode RedisOpLogStore::UpdateLatestSequenceId(uint64_t sequence_id) {
         LOG(ERROR) << "RedisOpLogStore::UpdateLatestSequenceId: failed to "
                       "ensure Redis connection"
                    << ", sequence_id=" << sequence_id
-                   << ", error=" << toString(err);
+                   << ", error=" << ToString(err);
         return err;
     }
     const std::string seq = SequenceMember(sequence_id);
@@ -1152,7 +1151,7 @@ ErrorCode RedisOpLogStore::UpdateLatestSequenceId(uint64_t sequence_id) {
     if (!reply || reply->type == REDIS_REPLY_ERROR) {
         LOG(ERROR) << "RedisOpLogStore::UpdateLatestSequenceId: SET failed"
                    << ", sequence_id=" << sequence_id << ", error="
-                   << RedisUtil::FormatCommandError(ctx_, reply.get());
+                   << redis_util::FormatCommandError(ctx_, reply.get());
         return ErrorCode::INTERNAL_ERROR;
     }
     {
@@ -1191,7 +1190,7 @@ ErrorCode RedisOpLogStore::RecordSnapshotSequenceId(
                       "ensure Redis connection"
                    << ", snapshot_id=" << snapshot_id
                    << ", sequence_id=" << sequence_id
-                   << ", error=" << toString(err);
+                   << ", error=" << ToString(err);
         return err;
     }
     const std::string key = snapshot_key_(snapshot_id);
@@ -1202,7 +1201,7 @@ ErrorCode RedisOpLogStore::RecordSnapshotSequenceId(
         LOG(ERROR) << "RedisOpLogStore::RecordSnapshotSequenceId: SET failed"
                    << ", snapshot_id=" << snapshot_id
                    << ", sequence_id=" << sequence_id << ", error="
-                   << RedisUtil::FormatCommandError(ctx_, reply.get());
+                   << redis_util::FormatCommandError(ctx_, reply.get());
         return ErrorCode::INTERNAL_ERROR;
     }
     return ErrorCode::OK;
@@ -1222,7 +1221,7 @@ ErrorCode RedisOpLogStore::GetSnapshotSequenceId(const std::string& snapshot_id,
         LOG(ERROR) << "RedisOpLogStore::GetSnapshotSequenceId: failed to "
                       "ensure Redis connection"
                    << ", snapshot_id=" << snapshot_id
-                   << ", error=" << toString(err);
+                   << ", error=" << ToString(err);
         return err;
     }
     const std::string key = snapshot_key_(snapshot_id);
@@ -1231,7 +1230,7 @@ ErrorCode RedisOpLogStore::GetSnapshotSequenceId(const std::string& snapshot_id,
     if (!reply || reply->type == REDIS_REPLY_ERROR) {
         LOG(ERROR) << "RedisOpLogStore::GetSnapshotSequenceId: GET failed"
                    << ", snapshot_id=" << snapshot_id << ", error="
-                   << RedisUtil::FormatCommandError(ctx_, reply.get());
+                   << redis_util::FormatCommandError(ctx_, reply.get());
         return ErrorCode::INTERNAL_ERROR;
     }
     if (reply->type == REDIS_REPLY_NIL) {
@@ -1258,7 +1257,7 @@ ErrorCode RedisOpLogStore::CleanupOpLogBefore(uint64_t before_sequence_id) {
             LOG(ERROR) << "RedisOpLogStore::CleanupOpLogBefore: failed to "
                           "ensure Redis connection"
                        << ", before_sequence_id=" << before_sequence_id
-                       << ", error=" << toString(err);
+                       << ", error=" << ToString(err);
             return err;
         }
 
@@ -1269,7 +1268,7 @@ ErrorCode RedisOpLogStore::CleanupOpLogBefore(uint64_t before_sequence_id) {
             LOG(ERROR)
                 << "RedisOpLogStore::CleanupOpLogBefore: GET latest failed"
                 << ", before_sequence_id=" << before_sequence_id << ", error="
-                << RedisUtil::FormatCommandError(ctx_, latest_reply.get());
+                << redis_util::FormatCommandError(ctx_, latest_reply.get());
             return ErrorCode::INTERNAL_ERROR;
         }
         if (latest_reply->type == REDIS_REPLY_STRING &&
@@ -1287,7 +1286,7 @@ ErrorCode RedisOpLogStore::CleanupOpLogBefore(uint64_t before_sequence_id) {
             LOG(ERROR)
                 << "RedisOpLogStore::CleanupOpLogBefore: GET trimmed failed"
                 << ", before_sequence_id=" << before_sequence_id << ", error="
-                << RedisUtil::FormatCommandError(ctx_, trimmed_reply.get());
+                << redis_util::FormatCommandError(ctx_, trimmed_reply.get());
             return ErrorCode::INTERNAL_ERROR;
         }
         if (trimmed_reply->type == REDIS_REPLY_STRING &&
@@ -1318,7 +1317,7 @@ ErrorCode RedisOpLogStore::CleanupOpLogBefore(uint64_t before_sequence_id) {
                 LOG(ERROR)
                     << "RedisOpLogStore::CleanupOpLogBefore: append DEL failed"
                     << ", sequence_id=" << sequence_id << ", error="
-                    << RedisUtil::FormatCommandError(ctx_, nullptr);
+                    << redis_util::FormatCommandError(ctx_, nullptr);
                 redisFree(ctx_);
                 ctx_ = nullptr;
                 return ErrorCode::INTERNAL_ERROR;
@@ -1333,7 +1332,7 @@ ErrorCode RedisOpLogStore::CleanupOpLogBefore(uint64_t before_sequence_id) {
                 !raw_reply) {
                 LOG(ERROR) << "RedisOpLogStore::CleanupOpLogBefore: DEL failed"
                            << ", sequence_id=" << sequence_id << ", error="
-                           << RedisUtil::FormatCommandError(ctx_, raw_reply);
+                           << redis_util::FormatCommandError(ctx_, raw_reply);
                 redisFree(ctx_);
                 ctx_ = nullptr;
                 return ErrorCode::INTERNAL_ERROR;
@@ -1342,8 +1341,8 @@ ErrorCode RedisOpLogStore::CleanupOpLogBefore(uint64_t before_sequence_id) {
             if (del_reply->type == REDIS_REPLY_ERROR) {
                 LOG(ERROR) << "RedisOpLogStore::CleanupOpLogBefore: DEL error"
                            << ", sequence_id=" << sequence_id << ", error="
-                           << RedisUtil::FormatCommandError(ctx_,
-                                                            del_reply.get());
+                           << redis_util::FormatCommandError(ctx_,
+                                                             del_reply.get());
                 redisFree(ctx_);
                 ctx_ = nullptr;
                 return ErrorCode::INTERNAL_ERROR;
@@ -1358,7 +1357,7 @@ ErrorCode RedisOpLogStore::CleanupOpLogBefore(uint64_t before_sequence_id) {
             LOG(ERROR)
                 << "RedisOpLogStore::CleanupOpLogBefore: SET trimmed failed"
                 << ", trimmed_sequence_id=" << batch_end << ", error="
-                << RedisUtil::FormatCommandError(ctx_, update_reply.get());
+                << redis_util::FormatCommandError(ctx_, update_reply.get());
             return ErrorCode::INTERNAL_ERROR;
         }
     }

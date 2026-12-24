@@ -61,7 +61,7 @@ class P2PMasterHttpEndpointsTest : public ::testing::Test {
         wms_cfg.metrics.http_port = 0;
 
         wrapped_ = std::make_unique<P2PMasterRpcService>(wms_cfg);
-        ASSERT_TRUE(wrapped_->init().has_value());
+        ASSERT_TRUE(wrapped_->Init().has_value());
         const uint16_t http_port = wrapped_->GetHttpPort();
         ASSERT_NE(http_port, 0);
 
@@ -289,7 +289,7 @@ class P2PMasterHttpEndpointsTest : public ::testing::Test {
 
 namespace {
 struct HAStatusResetGuard {
-    ~HAStatusResetGuard() { HAStatusManager::instance().Reset(); }
+    ~HAStatusResetGuard() { HAStatusManager::Instance().Reset(); }
 };
 }  // namespace
 
@@ -344,7 +344,7 @@ TEST_F(P2PMasterHttpEndpointsTest,
     P2PMaster master(config);
     EXPECT_EQ(master.Run(), -1);
 
-    auto& status = HAStatusManager::instance();
+    auto& status = HAStatusManager::Instance();
     const auto instance_id = status.Snapshot().instance_id;
     EXPECT_FALSE(instance_id.empty());
 
@@ -374,7 +374,7 @@ TEST_F(P2PMasterHttpEndpointsTest, StepdownEndpointInvokesCallback) {
     config.metrics.enable_reporting = false;
     config.metrics.http_port = 0;
     P2PMasterRpcService service(config);
-    HAStatusManager::instance().SetRoleState("primary", "RUNNING");
+    HAStatusManager::Instance().SetRoleState("primary", "RUNNING");
     std::promise<P2PMasterRpcService::StepdownRequest> accepted_request;
     auto accepted = accepted_request.get_future();
     service.SetStepdownCallback(
@@ -383,7 +383,7 @@ TEST_F(P2PMasterHttpEndpointsTest, StepdownEndpointInvokesCallback) {
             drain_timeout_ms.store(request.drain_timeout_ms);
             accepted_request.set_value(request);
         });
-    ASSERT_TRUE(service.init().has_value());
+    ASSERT_TRUE(service.Init().has_value());
 
     const auto url =
         "http://127.0.0.1:" + std::to_string(service.GetHttpPort()) +
@@ -429,13 +429,13 @@ TEST_F(P2PMasterHttpEndpointsTest, StepdownEndpointValidatesCooldown) {
     config.metrics.enable_reporting = false;
     config.metrics.http_port = 0;
     P2PMasterRpcService service(config);
-    HAStatusManager::instance().SetRoleState("primary", "RUNNING");
+    HAStatusManager::Instance().SetRoleState("primary", "RUNNING");
     service.SetStepdownCallback(
         [&](const P2PMasterRpcService::StepdownRequest& request) {
             cooldown_sec.store(request.cooldown_sec);
             callback_count.fetch_add(1);
         });
-    ASSERT_TRUE(service.init().has_value());
+    ASSERT_TRUE(service.Init().has_value());
     const std::string url =
         "http://127.0.0.1:" + std::to_string(service.GetHttpPort()) +
         "/ha/stepdown?cooldown_sec=";
@@ -487,14 +487,14 @@ TEST_F(P2PMasterHttpEndpointsTest, StepdownEndpointValidatesDrainTimeout) {
     config.metrics.enable_reporting = false;
     config.metrics.http_port = 0;
     P2PMasterRpcService service(config);
-    HAStatusManager::instance().SetRoleState("primary", "RUNNING");
+    HAStatusManager::Instance().SetRoleState("primary", "RUNNING");
     service.SetStepdownCallback(
         [&](const P2PMasterRpcService::StepdownRequest& request) {
             cooldown_sec.store(request.cooldown_sec);
             drain_timeout_ms.store(request.drain_timeout_ms);
             callback_count.fetch_add(1);
         });
-    ASSERT_TRUE(service.init().has_value());
+    ASSERT_TRUE(service.Init().has_value());
     const std::string url =
         "http://127.0.0.1:" + std::to_string(service.GetHttpPort()) +
         "/ha/stepdown?cooldown_sec=7&drain_timeout_ms=";
@@ -548,7 +548,7 @@ TEST_F(P2PMasterHttpEndpointsTest,
     config.metrics.enable_reporting = false;
     config.metrics.http_port = 0;
     P2PMasterRpcService service(config);
-    HAStatusManager::instance().SetRoleState("primary", "RUNNING");
+    HAStatusManager::Instance().SetRoleState("primary", "RUNNING");
     service.SetStepdownCallback(
         [&](const P2PMasterRpcService::StepdownRequest& request) {
             if (callback_count.fetch_add(1) == 0) {
@@ -559,7 +559,7 @@ TEST_F(P2PMasterHttpEndpointsTest,
             }
             released.wait();
         });
-    ASSERT_TRUE(service.init().has_value());
+    ASSERT_TRUE(service.Init().has_value());
     const std::string base_url =
         "http://127.0.0.1:" + std::to_string(service.GetHttpPort());
     const std::string url = base_url + "/ha/stepdown";
@@ -638,7 +638,7 @@ TEST_F(P2PMasterHttpEndpointsTest,
     EXPECT_EQ(callback_count.load(), 1u);
     // A cached request does not bypass parameter or role validation.
     EXPECT_EQ(http_post_(url + "?drain_timeout_ms=30001").status, 400);
-    HAStatusManager::instance().SetRoleState("standby", "STEPPED_DOWN");
+    HAStatusManager::Instance().SetRoleState("standby", "STEPPED_DOWN");
     EXPECT_EQ(http_post_(url).status, 503);
     EXPECT_EQ(callback_count.load(), 1u);
 }
@@ -654,13 +654,13 @@ TEST_F(P2PMasterHttpEndpointsTest, StepdownEndpointAcceptsParameterBounds) {
         config.metrics.enable_reporting = false;
         config.metrics.http_port = 0;
         P2PMasterRpcService service(config);
-        HAStatusManager::instance().SetRoleState("primary", "RUNNING");
+        HAStatusManager::Instance().SetRoleState("primary", "RUNNING");
         service.SetStepdownCallback(
             [&](const P2PMasterRpcService::StepdownRequest& request) {
                 cooldown_sec.store(request.cooldown_sec);
                 drain_timeout_ms.store(request.drain_timeout_ms);
             });
-        ASSERT_TRUE(service.init().has_value());
+        ASSERT_TRUE(service.Init().has_value());
         const auto before_ms = unix_time_ms_();
         const auto response = http_post_(
             "http://127.0.0.1:" + std::to_string(service.GetHttpPort()) +
@@ -698,11 +698,11 @@ TEST_F(P2PMasterHttpEndpointsTest, StepdownEndpointRequiresRunningPrimary) {
         [&](const P2PMasterRpcService::StepdownRequest&) {
             callback_count.fetch_add(1);
         });
-    ASSERT_TRUE(service.init().has_value());
+    ASSERT_TRUE(service.Init().has_value());
     const std::string url =
         "http://127.0.0.1:" + std::to_string(service.GetHttpPort()) +
         "/ha/stepdown";
-    auto& status = HAStatusManager::instance();
+    auto& status = HAStatusManager::Instance();
     struct RejectedState {
         bool ha_enabled;
         const char* role;
@@ -745,7 +745,7 @@ TEST_F(P2PMasterHttpEndpointsTest, StepdownEndpointRequiresRunningPrimary) {
 
 TEST_F(P2PMasterHttpEndpointsTest, HAStatusEndpointReturnsCurrentState) {
     HAStatusResetGuard reset_guard;
-    auto& status = HAStatusManager::instance();
+    auto& status = HAStatusManager::Instance();
     status.Configure(/*ha_enabled=*/true, "test_cluster", "127.0.0.1:50051");
     status.SetInstanceId("test-instance");
     status.SetRoleState("primary", "RUNNING");
@@ -840,7 +840,7 @@ TEST_F(P2PMasterHttpEndpointsTest, HAStatusEndpointReturnsCurrentState) {
 TEST_F(P2PMasterHttpEndpointsTest,
        HADoctorReportsCurrentIssuesAndIndependentRecovery) {
     HAStatusResetGuard reset_guard;
-    auto& status = HAStatusManager::instance();
+    auto& status = HAStatusManager::Instance();
     status.Reset();
     status.Configure(true, "test_cluster", "127.0.0.1:50051");
     status.SetRoleState("standby", "WATCHING");
@@ -884,7 +884,7 @@ TEST_F(P2PMasterHttpEndpointsTest,
 
 TEST_F(P2PMasterHttpEndpointsTest, HADoctorExplainsElectionReadinessOnce) {
     HAStatusResetGuard reset_guard;
-    auto& status = HAStatusManager::instance();
+    auto& status = HAStatusManager::Instance();
     status.Reset();
     status.Configure(true, "test_cluster", "127.0.0.1:50051");
     status.SetRoleState("standby", "WATCHING");
@@ -924,7 +924,7 @@ TEST_F(P2PMasterHttpEndpointsTest, HADoctorExplainsElectionReadinessOnce) {
 TEST_F(P2PMasterHttpEndpointsTest,
        HADoctorDoesNotTreatGapsOrHistoryAsFailures) {
     HAStatusResetGuard reset_guard;
-    auto& status = HAStatusManager::instance();
+    auto& status = HAStatusManager::Instance();
     status.Reset();
     status.Configure(true, "test_cluster", "127.0.0.1:50051");
     status.SetLastError("An earlier snapshot attempt failed");
@@ -942,7 +942,7 @@ TEST_F(P2PMasterHttpEndpointsTest,
 
 TEST_F(P2PMasterHttpEndpointsTest, HADoctorReturnsElectionInstability) {
     HAStatusResetGuard reset_guard;
-    auto& status = HAStatusManager::instance();
+    auto& status = HAStatusManager::Instance();
     status.Reset();
     status.Configure(true, "test_cluster", "local");
     status.SetRoleState("standby", "WATCHING");
@@ -959,7 +959,7 @@ TEST_F(P2PMasterHttpEndpointsTest, HADoctorReturnsElectionInstability) {
 
 TEST_F(P2PMasterHttpEndpointsTest, HADoctorHandlesLifecycleAndFatalFailure) {
     HAStatusResetGuard reset_guard;
-    auto& status = HAStatusManager::instance();
+    auto& status = HAStatusManager::Instance();
     const auto doctor = [&] {
         auto response = http_get_(http_base_url_ + "/ha/doctor");
         EXPECT_EQ(response.status, 200) << "body=" << response.resp_body;
@@ -994,7 +994,7 @@ TEST_F(P2PMasterHttpEndpointsTest, HADoctorHandlesLifecycleAndFatalFailure) {
 TEST_F(P2PMasterHttpEndpointsTest,
        HADoctorKeepsIncompleteCatchupUntilRoleEnds) {
     HAStatusResetGuard reset_guard;
-    auto& status = HAStatusManager::instance();
+    auto& status = HAStatusManager::Instance();
     status.Reset();
     status.Configure(true, "test_cluster", "test-primary");
     status.SetRoleState("primary", "STARTING");
@@ -1031,7 +1031,7 @@ TEST_F(P2PMasterHttpEndpointsTest,
 
 TEST_F(P2PMasterHttpEndpointsTest, HADoctorTimesOnlyBusyLatestStalls) {
     HAStatusResetGuard reset_guard;
-    auto& status = HAStatusManager::instance();
+    auto& status = HAStatusManager::Instance();
     status.Reset();
     status.Configure(true, "test_cluster", "test-primary", 1);
     status.SetLeader("test-primary", 1);
@@ -1100,7 +1100,7 @@ TEST_F(P2PMasterHttpEndpointsTest, HADoctorTimesOnlyBusyLatestStalls) {
 
 TEST_F(P2PMasterHttpEndpointsTest, HADoctorDetectsCatchupStallAndRecovery) {
     HAStatusResetGuard reset_guard;
-    auto& status = HAStatusManager::instance();
+    auto& status = HAStatusManager::Instance();
     status.Reset();
     status.Configure(true, "test_cluster", "test-standby", 10, 1);
     status.SetRoleState("standby", "WATCHING");
@@ -1164,7 +1164,7 @@ TEST_F(P2PMasterHttpEndpointsTest, HADoctorDetectsCatchupStallAndRecovery) {
 TEST_F(P2PMasterHttpEndpointsTest,
        HADoctorCatchupStallFollowsStandbyLifecycle) {
     HAStatusResetGuard reset_guard;
-    auto& status = HAStatusManager::instance();
+    auto& status = HAStatusManager::Instance();
     status.Reset();
     status.Configure(true, "test_cluster", "test-standby", 10, 1);
     const auto doctor = [&] {
@@ -1371,19 +1371,19 @@ TEST_F(P2PMasterHttpEndpointsTest, BatchQueryRoutesRejectsEmptyKeyList) {
 }
 
 TEST_F(P2PMasterHttpEndpointsTest, MetricsEndpointsExposeRedisHAHealthMetrics) {
-    auto& ha_metrics = HAMetricManager::instance();
-    ha_metrics.set_election_last_successful_renew_timestamp_ms(70);
-    ha_metrics.set_oplog_last_successful_write_timestamp_ms(60);
-    ha_metrics.set_oplog_consecutive_write_failures(1);
-    ha_metrics.set_oplog_snapshot_ready_standby_count(2);
-    ha_metrics.inc_election_renew_failures();
+    auto& ha_metrics = HAMetricManager::Instance();
+    ha_metrics.SetElectionLastSuccessfulRenewTimestampMs(70);
+    ha_metrics.SetOplogLastSuccessfulWriteTimestampMs(60);
+    ha_metrics.SetOplogConsecutiveWriteFailures(1);
+    ha_metrics.SetOplogSnapshotReadyStandbyCount(2);
+    ha_metrics.IncElectionRenewFailures();
     const auto pipeline_failures_before =
-        ha_metrics.get_oplog_redis_pipeline_batch_failures_total();
+        ha_metrics.GetOplogRedisPipelineBatchFailuresTotal();
     const auto pipeline_retries_before =
-        ha_metrics.get_oplog_redis_pipeline_batch_retries_total();
-    ha_metrics.observe_oplog_redis_pipeline_batch_size(64);
-    ha_metrics.inc_oplog_redis_pipeline_batch_failures();
-    ha_metrics.inc_oplog_redis_pipeline_batch_retries();
+        ha_metrics.GetOplogRedisPipelineBatchRetriesTotal();
+    ha_metrics.ObserveOplogRedisPipelineBatchSize(64);
+    ha_metrics.IncOplogRedisPipelineBatchFailures();
+    ha_metrics.IncOplogRedisPipelineBatchRetries();
 
     auto metrics_response = http_get_(http_base_url_ + "/metrics");
     ASSERT_EQ(metrics_response.status, 200)
@@ -1422,10 +1422,10 @@ TEST_F(P2PMasterHttpEndpointsTest, MetricsEndpointsExposeRedisHAHealthMetrics) {
     EXPECT_NE(summary_response.resp_body.find("snapshot_ready_standby=2"),
               std::string::npos);
 
-    ha_metrics.set_election_last_successful_renew_timestamp_ms(0);
-    ha_metrics.set_oplog_last_successful_write_timestamp_ms(0);
-    ha_metrics.set_oplog_consecutive_write_failures(0);
-    ha_metrics.set_oplog_snapshot_ready_standby_count(0);
+    ha_metrics.SetElectionLastSuccessfulRenewTimestampMs(0);
+    ha_metrics.SetOplogLastSuccessfulWriteTimestampMs(0);
+    ha_metrics.SetOplogConsecutiveWriteFailures(0);
+    ha_metrics.SetOplogSnapshotReadyStandbyCount(0);
 }
 
 TEST_F(P2PMasterHttpEndpointsTest,
@@ -1474,13 +1474,13 @@ TEST_F(P2PMasterHttpEndpointsTest,
 TEST_F(P2PMasterHttpEndpointsTest, StatusServerServesStandbyDiagnostics) {
     P2PStatusHttpServer status_server(/*port=*/0, "127.0.0.1");
     status_server.Start();
-    const uint16_t status_port = status_server.port();
+    const uint16_t status_port = status_server.Port();
     ASSERT_NE(status_port, 0);
     const std::string status_base_url =
         "http://127.0.0.1:" + std::to_string(status_port);
 
     HAStatusResetGuard reset_guard;
-    auto& status = HAStatusManager::instance();
+    auto& status = HAStatusManager::Instance();
     status.Configure(/*ha_enabled=*/true, "test_cluster", "");
     status.SetRoleState("standby", "WATCHING");
 
@@ -1532,7 +1532,7 @@ TEST_F(P2PMasterHttpEndpointsTest, StatusServerServesStandbyDiagnostics) {
     active_config.metrics.http_port = status_port;
     active_config.metrics.host = "127.0.0.1";
     P2PMasterRpcService active(active_config);
-    ASSERT_TRUE(active.init().has_value());
+    ASSERT_TRUE(active.Init().has_value());
     ASSERT_EQ(http_get_(status_base_url + "/health").status, 200);
     ASSERT_NO_FATAL_FAILURE(expect_scoped_binding());
 }

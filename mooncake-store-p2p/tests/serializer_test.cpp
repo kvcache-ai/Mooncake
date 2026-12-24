@@ -15,34 +15,34 @@ class ExampleClass {
 
     // Serialization method (works with both counter and writer)
     template <typename T>
-    void serialize_to(T& serializer) const {
-        serializer.write(&id_, sizeof(id_));
-        serializer.write(&value_, sizeof(value_));
+    void SerializeTo(T& serializer) const {
+        serializer.Write(&id_, sizeof(id_));
+        serializer.Write(&value_, sizeof(value_));
 
         // Serialize string length first, then string data
         size_t name_length = name_.length();
-        serializer.write(&name_length, sizeof(name_length));
+        serializer.Write(&name_length, sizeof(name_length));
         if (!name_.empty()) {
-            serializer.write(name_.data(), name_.length());
+            serializer.Write(name_.data(), name_.length());
         }
     }
 
     // Deserialization method
     template <typename T>
-    static std::shared_ptr<ExampleClass> deserialize_from(T& serializer) {
+    static std::shared_ptr<ExampleClass> DeserializeFrom(T& serializer) {
         try {
             auto obj = std::make_shared<ExampleClass>();
 
             // Deserialize basic members
-            serializer.read(&obj->id_, sizeof(obj->id_));
-            serializer.read(&obj->value_, sizeof(obj->value_));
+            serializer.Read(&obj->id_, sizeof(obj->id_));
+            serializer.Read(&obj->value_, sizeof(obj->value_));
 
             // Deserialize string
             size_t name_length;
-            serializer.read(&name_length, sizeof(name_length));
+            serializer.Read(&name_length, sizeof(name_length));
             if (name_length > 0) {
                 obj->name_.resize(name_length);
-                serializer.read(&obj->name_[0], name_length);
+                serializer.Read(&obj->name_[0], name_length);
             }
 
             return obj;
@@ -74,12 +74,12 @@ class ExampleClassWithException {
     ExampleClassWithException(int value) : value_(value) {}
 
     template <typename T>
-    void serialize_to(T& serializer) const {
-        serializer.write(&value_, sizeof(value_));
+    void SerializeTo(T& serializer) const {
+        serializer.Write(&value_, sizeof(value_));
     }
 
     template <typename T>
-    static std::shared_ptr<ExampleClassWithException> deserialize_from(
+    static std::shared_ptr<ExampleClassWithException> DeserializeFrom(
         T& serializer) {
         throw std::runtime_error("throw_exception");
     }
@@ -104,11 +104,11 @@ TEST_F(SerializerTest, ExampleClassSerialization) {
 
     // Test serialization
     std::vector<SerializedByte> buffer;
-    ASSERT_EQ(serialize_to(original, buffer), ErrorCode::OK);
+    ASSERT_EQ(SerializeTo(original, buffer), ErrorCode::OK);
     ASSERT_FALSE(buffer.empty());
 
     // Test deserialization
-    auto restored = deserialize_from<ExampleClass>(buffer);
+    auto restored = DeserializeFrom<ExampleClass>(buffer);
     ASSERT_NE(restored, nullptr);
 
     // Verify the deserialized object matches the original
@@ -124,9 +124,9 @@ TEST_F(SerializerTest, ExampleClassSerializationWithSharedPtr) {
         std::make_shared<ExampleClass>(777, 2.718, "Shared Pointer Test");
 
     std::vector<SerializedByte> buffer;
-    ASSERT_EQ(serialize_to(original, buffer), ErrorCode::OK);
+    ASSERT_EQ(SerializeTo(original, buffer), ErrorCode::OK);
 
-    auto restored = deserialize_from<ExampleClass>(buffer);
+    auto restored = DeserializeFrom<ExampleClass>(buffer);
     ASSERT_NE(restored, nullptr);
     EXPECT_TRUE(*restored == *original);
 }
@@ -136,20 +136,20 @@ TEST_F(SerializerTest, ExampleClassSerializationNullPointer) {
     std::shared_ptr<ExampleClass> null_ptr = nullptr;
 
     std::vector<SerializedByte> buffer;
-    ASSERT_EQ(serialize_to(null_ptr, buffer), ErrorCode::INVALID_PARAMS);
+    ASSERT_EQ(SerializeTo(null_ptr, buffer), ErrorCode::INVALID_PARAMS);
 }
 
 TEST_F(SerializerTest, ExampleClassDeserializationCorruptedBuffer) {
     // Create a valid object and serialize it
     ExampleClass original(1, 1.0, "Test");
     std::vector<SerializedByte> buffer;
-    ASSERT_EQ(serialize_to(original, buffer), ErrorCode::OK);
+    ASSERT_EQ(SerializeTo(original, buffer), ErrorCode::OK);
 
     // Corrupt the buffer by removing the last byte
     buffer.pop_back();
 
     // Try to deserialize corrupted buffer
-    auto restored = deserialize_from<ExampleClass>(buffer);
+    auto restored = DeserializeFrom<ExampleClass>(buffer);
     EXPECT_EQ(restored, nullptr);
 }
 
@@ -157,11 +157,11 @@ TEST_F(SerializerTest, ExampleClassDeserializationWithException) {
     // Create a valid object and serialize it
     ExampleClassWithException original(1);
     std::vector<SerializedByte> buffer;
-    ASSERT_EQ(serialize_to(original, buffer), ErrorCode::OK);
+    ASSERT_EQ(SerializeTo(original, buffer), ErrorCode::OK);
 
     // Try to deserialize the buffer, the deserialization method will throw an
     // exception.
-    auto restored = deserialize_from<ExampleClassWithException>(buffer);
+    auto restored = DeserializeFrom<ExampleClassWithException>(buffer);
     EXPECT_EQ(restored, nullptr);
 }
 

@@ -159,7 +159,7 @@ class PeerClientRpcServerStack {
         }
         data_manager_ = std::move(*manager);
         rpc_service_ =
-            std::make_unique<ClientRpcService>(*data_manager_, generate_uuid());
+            std::make_unique<ClientRpcService>(*data_manager_, GenerateUuid());
         rpc_service_->SetReady();
         control_service_ =
             std::make_unique<PeerClientTestControlRpcService>(*data_manager_);

@@ -1,22 +1,26 @@
 # P2P Store development guidelines
 
-1. Catch dependency exceptions at the direct call site. Release resources,
-   restore a recoverable state, and return an existing P2P Store error code.
-   Outer layers handle and report failures through error codes.
-2. Log every error return at error level, including propagated errors. Include
-   the operation, relevant object identifiers, and error code. When catching an
-   exception, include its cause. Rate-limit frequent errors as needed. Document
-   the reason for any other exception to this rule.
-3. Identify the lock protecting each piece of shared state and the owner of
-   each asynchronous resource. After a timeout, reuse or free a buffer only
-   once in-flight operations can no longer access it.
-4. Use `snake_case` for filenames, parameters, locals, and public struct fields.
-   Use `PascalCase` for classes, structs, enum types, free functions, and public
-   methods. Use `snake_case_` for class data members and private or protected
-   methods, such as `build_heartbeat_request_()`. Use `UPPER_SNAKE_CASE` for
-   constants, enumerators, and macros, and lowercase for namespaces. Preserve
-   existing public C++ and Python APIs, required overrides (including `SetUp`
-   and `TearDown`), RPC names, configuration keys, serialized names, external
-   metric names, standard library conventions such as `data`, `size`, and
-   `empty`, and third-party code. Use clang-format 20 with the root
-   `.clang-format` (4 spaces, 80 columns, no automatic include sorting).
+1. If a dependency can throw, the direct caller must catch its exceptions,
+   convert each exception to a P2P Store error code, log the operation, error
+   code, and exception cause, then return that code. Outer layers handle and
+   report failures using error codes only.
+2. Log every error return, including propagated errors. State the operation,
+   error code, and cause of failure. Include relevant object identifiers when
+   available. Rate-limit frequent errors as needed. Document the reason for
+   any other exception to this rule.
+3. For each lock you define, mark the state it protects with
+   `GUARDED_BY(lock_name_)` or an equivalent annotation.
+4. Reuse or free a buffer only when no in-flight operation can access it again.
+   Apply this rule on every exit path, including timeouts and cancellation.
+5. Apply these conventions to all P2P Store code, including public C++ APIs.
+   Use `snake_case` for filenames, parameters, local variables, and public
+   struct fields. Use `PascalCase` for classes, structs, enum types, free
+   functions, and public methods. Use `snake_case_` for class data members,
+   private and protected struct fields, and private and protected methods,
+   such as `build_heartbeat_request_()`. Use `UPPER_SNAKE_CASE` for constants,
+   enumerators, and macros, and lowercase for namespaces. An override must
+   match the base method's name exactly. For example, GoogleTest calls
+   `SetUp` and `TearDown`. Follow the names required by standard library
+   interfaces such as `data`, `size`, and `empty`. Keep Python binding names
+   unchanged. Use clang-format 20 with the root `.clang-format` (4 spaces,
+   80 columns, no automatic include sorting).

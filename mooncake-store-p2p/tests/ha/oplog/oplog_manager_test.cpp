@@ -255,7 +255,7 @@ TEST_F(OpLogManagerTest, TestValidateEntrySize_Valid) {
 
 TEST_F(OpLogManagerTest, TestValidateEntrySize_KeyTooLarge) {
     OpLogEntry entry;
-    entry.object_key.assign(OpLogManager::kMaxObjectKeySize + 1, 'k');
+    entry.object_key.assign(OpLogManager::MAX_OBJECT_KEY_SIZE + 1, 'k');
     entry.payload = "payload";
 
     std::string reason;
@@ -266,7 +266,7 @@ TEST_F(OpLogManagerTest, TestValidateEntrySize_KeyTooLarge) {
 TEST_F(OpLogManagerTest, TestValidateEntrySize_PayloadTooLarge) {
     OpLogEntry entry;
     entry.object_key = "key";
-    entry.payload.assign(OpLogManager::kMaxPayloadSize + 1, 'p');
+    entry.payload.assign(OpLogManager::MAX_PAYLOAD_SIZE + 1, 'p');
 
     std::string reason;
     EXPECT_FALSE(OpLogManager::ValidateEntrySize(entry, &reason));
@@ -372,7 +372,7 @@ TEST_F(OpLogManagerTest, TestLargePayload) {
     // Construct a payload close to the upper limit and verify it passes
     // validation and appends successfully
     std::string key = "large-payload-key";
-    std::string payload(OpLogManager::kMaxPayloadSize - 1, 'x');
+    std::string payload(OpLogManager::MAX_PAYLOAD_SIZE - 1, 'x');
 
     OpLogEntry entry;
     entry.object_key = key;

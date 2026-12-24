@@ -35,23 +35,23 @@ class RouteCacheTest : public ::testing::Test {
 
 TEST_F(RouteCacheTest, BasicOperations) {
     // 1. Get Miss
-    EXPECT_TRUE(cache_.Get("nonexistent").items().empty());
+    EXPECT_TRUE(cache_.Get("nonexistent").Items().empty());
 
     // 2. Replace & Get
     auto proxy1 = MakeP2PProxy(1, 100);
     cache_.Replace("key1", {proxy1});
     auto result = cache_.Get("key1");
-    ASSERT_FALSE(result.items().empty());
-    ASSERT_EQ(result.items().size(), 1u);
-    EXPECT_EQ(result.items()[0].segment_id, (UUID{100, 0}));
+    ASSERT_FALSE(result.Items().empty());
+    ASSERT_EQ(result.Items().size(), 1u);
+    EXPECT_EQ(result.Items()[0].segment_id, (UUID{100, 0}));
 
     // 3. Replace Overwrites Existing
     auto proxy2 = MakeP2PProxy(2, 200);
     cache_.Replace("key1", {proxy2});
 
     result = cache_.Get("key1");
-    ASSERT_EQ(result.items().size(), 1u);
-    EXPECT_EQ(result.items()[0].segment_id, (UUID{200, 0}));
+    ASSERT_EQ(result.Items().size(), 1u);
+    EXPECT_EQ(result.Items()[0].segment_id, (UUID{200, 0}));
 }
 
 // ============================================================================
@@ -71,21 +71,21 @@ TEST_F(RouteCacheTest, TTLExpirationAndRenewal) {
     // Keep renewing 'key_renew'
     for (int i = 0; i < 3; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(60));
-        ASSERT_FALSE(cache.Get("key_renew").items().empty());
+        ASSERT_FALSE(cache.Get("key_renew").Items().empty());
     }
     // Total elapsed: ~180ms. 'key_expire' and 'key_merge' should be expired.
 
-    EXPECT_TRUE(cache.Get("key_expire").items().empty());
+    EXPECT_TRUE(cache.Get("key_expire").Items().empty());
 
     // Merge with expired should ignore the old expired entry
     cache.Upsert("key_merge", {proxy2});
     auto result = cache.Get("key_merge");
-    ASSERT_EQ(result.items().size(), 1u);
-    EXPECT_EQ(result.items()[0].segment_id, (UUID{200, 0}));
+    ASSERT_EQ(result.Items().size(), 1u);
+    EXPECT_EQ(result.Items()[0].segment_id, (UUID{200, 0}));
 
     // Wait for the renewed key to finally expire
     std::this_thread::sleep_for(std::chrono::milliseconds(150));
-    EXPECT_TRUE(cache.Get("key_renew").items().empty());
+    EXPECT_TRUE(cache.Get("key_renew").Items().empty());
 }
 
 // ============================================================================
@@ -100,13 +100,13 @@ TEST_F(RouteCacheTest, RemoveReplicaScenarios) {
 
     cache_.RemoveReplica("key_rm1", {proxy1});
     auto result = cache_.Get("key_rm1");
-    ASSERT_EQ(result.items().size(), 1u);
-    EXPECT_EQ(result.items()[0].segment_id, (UUID{200, 0}));
+    ASSERT_EQ(result.Items().size(), 1u);
+    EXPECT_EQ(result.Items()[0].segment_id, (UUID{200, 0}));
 
     // 2. Remove last replica removes entire entry
     cache_.Replace("key_rm2", {proxy1});
     cache_.RemoveReplica("key_rm2", {proxy1});
-    EXPECT_TRUE(cache_.Get("key_rm2").items().empty());
+    EXPECT_TRUE(cache_.Get("key_rm2").Items().empty());
 }
 
 // ============================================================================
@@ -122,14 +122,14 @@ TEST_F(RouteCacheTest, MergeScenarios) {
     cache_.Upsert("key_merge", {proxy2});
 
     auto result = cache_.Get("key_merge");
-    ASSERT_EQ(result.items().size(), 2u);
+    ASSERT_EQ(result.Items().size(), 2u);
 
     // 2. Upsert Deduplicate
     cache_.Replace("key_dedup", {proxy1, proxy2});
     cache_.Upsert("key_dedup", {proxy1});  // Should be deduplicated
 
     result = cache_.Get("key_dedup");
-    ASSERT_EQ(result.items().size(), 2u);
+    ASSERT_EQ(result.Items().size(), 2u);
 }
 
 // ============================================================================
@@ -156,9 +156,9 @@ TEST_F(RouteCacheTest, SharedKeyConcurrencyStress) {
                     cache_.RemoveReplica(key, {proxy});
                 } else {
                     auto result = cache_.Get(key);
-                    if (!result.items().empty()) {
+                    if (!result.Items().empty()) {
                         // Do something with the handle to ensure handle usage
-                        ASSERT_GE(result.items().size(), 0u);
+                        ASSERT_GE(result.Items().size(), 0u);
                     }
                 }
 
@@ -213,10 +213,10 @@ TEST_F(RouteCacheTest, ABACorruptionAfterRecycle) {
     int lost = 0;
     for (int i = 0; i < 2000; ++i) {
         auto view = cache.Get(keys[i]);
-        if (view.items().empty()) {
+        if (view.Items().empty()) {
             lost++;
         } else {
-            EXPECT_EQ(view.items()[0].segment_id,
+            EXPECT_EQ(view.Items()[0].segment_id,
                       (UUID{uint64_t(i + 10000), 0}));
         }
     }
@@ -236,7 +236,7 @@ TEST_F(RouteCacheTest, UpdatePreservesBucketChain) {
     }
 
     for (int i = 0; i < NUM_INITIAL_KEYS; ++i) {
-        ASSERT_FALSE(cache.Get("key_" + std::to_string(i)).items().empty());
+        ASSERT_FALSE(cache.Get("key_" + std::to_string(i)).Items().empty());
     }
 
     // 2. Perform updates on some keys.
@@ -254,7 +254,7 @@ TEST_F(RouteCacheTest, UpdatePreservesBucketChain) {
     int lost_count = 0;
     for (int i = 0; i < NUM_INITIAL_KEYS; ++i) {
         std::string key = "key_" + std::to_string(i);
-        if (cache.Get(key).items().empty()) {
+        if (cache.Get(key).Items().empty()) {
             lost_count++;
         }
     }
@@ -290,9 +290,9 @@ TEST_F(RouteCacheTest, HighConcurrencyRCUStress) {
                     small_cache.RemoveReplica(key, {proxy});
                 } else {
                     auto view = small_cache.Get(key);
-                    if (!view.items().empty()) {
+                    if (!view.Items().empty()) {
                         // Data Integrity Check
-                        for (const auto& item : view.items()) {
+                        for (const auto& item : view.Items()) {
                             if (item.rpc_port > OPS_PER_THREAD) {
                                 errors.fetch_add(1);
                             }
@@ -346,7 +346,7 @@ TEST_F(RouteCacheTest, PerformanceComparison) {
     auto start_with_cache = std::chrono::steady_clock::now();
     for (int i = 0; i < NUM_QUERIES; ++i) {
         auto view = cache_.Get(key);
-        if (view.items().empty()) {
+        if (view.Items().empty()) {
             simulate_master_query();
             cache_.Replace(key, {proxy});
         }
@@ -398,7 +398,7 @@ TEST_F(RouteCacheTest, DifferentCacheSizes) {
 
         // Query
         for (int i = 0; i < KEYS; ++i) {
-            if (!c.Get("key_" + std::to_string(i)).items().empty()) hits++;
+            if (!c.Get("key_" + std::to_string(i)).Items().empty()) hits++;
         }
         return (double)hits / KEYS * 100.0;
     };
@@ -421,7 +421,7 @@ TEST_F(RouteCacheTest, EBRPreventsReclaimWhileReaderActive) {
 
     // 2. Get a handle (enters and exits EpochGuard internally)
     auto handle = cache.Get("ebr_key");
-    ASSERT_FALSE(handle.items().empty());
+    ASSERT_FALSE(handle.Items().empty());
 
     // 3. Overwrite the key many times to retire old nodes, then trigger GC
     //    by filling the cache to force eviction and SyncGC.
@@ -434,8 +434,8 @@ TEST_F(RouteCacheTest, EBRPreventsReclaimWhileReaderActive) {
 
     // 5. The handle obtained in step 2 must still be valid.
     //    shared_ptr protects the data memory even after the node is recycled.
-    ASSERT_EQ(handle.items().size(), 1u);
-    EXPECT_EQ(handle.items()[0].segment_id, (UUID{100, 0}));
+    ASSERT_EQ(handle.Items().size(), 1u);
+    EXPECT_EQ(handle.Items()[0].segment_id, (UUID{100, 0}));
 }
 
 // ============================================================================
@@ -491,7 +491,7 @@ TEST_F(RouteCacheTest, HighPressureStress) {
                 stress_cache.Replace(key, {proxy});
 
                 auto res = stress_cache.Get(key);
-                if (res.items().empty()) fail_count++;
+                if (res.Items().empty()) fail_count++;
 
                 if (i % 100 == 0) std::this_thread::yield();
             }

@@ -39,42 +39,42 @@ OpLogEntry MakeEntry(uint64_t seq, OpType type, const std::string& key,
 OpLogEntry MakePublishRouteEntry(uint64_t seq, const std::string& object_key,
                                  const PublishRoutePayload& payload) {
     std::string data = SerializeP2PPayload(payload);
-    return MakeEntry(seq, OpType_PUBLISH_ROUTE, object_key, data);
+    return MakeEntry(seq, OP_TYPE_PUBLISH_ROUTE, object_key, data);
 }
 
 // Helper to create a valid WITHDRAW_ROUTE entry.
 OpLogEntry MakeWithdrawRouteEntry(uint64_t seq, const std::string& object_key,
                                   const WithdrawRoutePayload& payload) {
     std::string data = SerializeP2PPayload(payload);
-    return MakeEntry(seq, OpType_WITHDRAW_ROUTE, object_key, data);
+    return MakeEntry(seq, OP_TYPE_WITHDRAW_ROUTE, object_key, data);
 }
 
 // Helper to create a valid MOUNT_SEGMENT entry.
 OpLogEntry MakeMountSegmentEntry(uint64_t seq,
                                  const MountSegmentPayload& payload) {
     std::string data = SerializeP2PPayload(payload);
-    return MakeEntry(seq, OpType_MOUNT_SEGMENT, "", data);
+    return MakeEntry(seq, OP_TYPE_MOUNT_SEGMENT, "", data);
 }
 
 // Helper to create a valid UNMOUNT_SEGMENT entry.
 OpLogEntry MakeUnmountSegmentEntry(uint64_t seq,
                                    const UnmountSegmentPayload& payload) {
     std::string data = SerializeP2PPayload(payload);
-    return MakeEntry(seq, OpType_UNMOUNT_SEGMENT, "", data);
+    return MakeEntry(seq, OP_TYPE_UNMOUNT_SEGMENT, "", data);
 }
 
 // Helper to create a valid REGISTER_CLIENT entry.
 OpLogEntry MakeRegisterClientEntry(uint64_t seq,
                                    const RegisterClientPayload& payload) {
     std::string data = SerializeP2PPayload(payload);
-    return MakeEntry(seq, OpType_REGISTER_CLIENT, "", data);
+    return MakeEntry(seq, OP_TYPE_REGISTER_CLIENT, "", data);
 }
 
 // Helper to create a valid UNREGISTER_CLIENT entry.
 OpLogEntry MakeUnregisterClientEntry(uint64_t seq,
                                      const UnregisterClientPayload& payload) {
     std::string data = SerializeP2PPayload(payload);
-    return MakeEntry(seq, OpType_UNREGISTER_CLIENT, "", data);
+    return MakeEntry(seq, OP_TYPE_UNREGISTER_CLIENT, "", data);
 }
 
 // Create a common REMOVE OpLog entry.
@@ -722,7 +722,7 @@ TEST(P2POpLogApplierTest, InvalidPublishRouteIsSkippedAsBestEffort) {
     P2PStandbyMetadataStore store;
     P2POpLogApplier applier(&store, "test-cluster");
 
-    auto entry = MakeEntry(1, OpType_PUBLISH_ROUTE, "key1", "invalid");
+    auto entry = MakeEntry(1, OP_TYPE_PUBLISH_ROUTE, "key1", "invalid");
     EXPECT_TRUE(applier.ApplyOpLogEntry(entry));
     EXPECT_TRUE(applier.IsHealthy());
     EXPECT_EQ(2u, applier.GetExpectedSequenceId());
@@ -733,12 +733,12 @@ TEST(P2POpLogApplierTest, FutureInvalidPublishRoutePreservesOrdering) {
     P2PStandbyMetadataStore store;
     P2POpLogApplier applier(&store, "test-cluster");
 
-    auto invalid = MakeEntry(2, OpType_PUBLISH_ROUTE, "key2", "invalid");
+    auto invalid = MakeEntry(2, OP_TYPE_PUBLISH_ROUTE, "key2", "invalid");
     EXPECT_FALSE(applier.ApplyOpLogEntry(invalid));
     EXPECT_EQ(1u, applier.GetExpectedSequenceId());
 
     EXPECT_TRUE(applier.ApplyOpLogEntry(
-        MakeEntry(1, OpType_UNREGISTER_CLIENT, "",
+        MakeEntry(1, OP_TYPE_UNREGISTER_CLIENT, "",
                   SerializeP2PPayload(UnregisterClientPayload{}))));
     EXPECT_EQ(3u, applier.GetExpectedSequenceId());
     EXPECT_TRUE(applier.IsHealthy());

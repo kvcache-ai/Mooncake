@@ -23,30 +23,30 @@ class ShmHelper {
         bool is_hugetlb = false;  // Actual memfd backing for this allocation.
     };
 
-    static ShmHelper* getInstance();
+    static ShmHelper* GetInstance();
 
-    void* allocate(size_t size);
-    int free(void* addr);
+    void* Allocate(size_t size);
+    int Free(void* addr);
 
-    bool cleanup();
+    bool Cleanup();
 
     // Normal lookup only exposes the caller's requested range.
-    std::shared_ptr<ShmSegment> get_shm(void* addr);
+    std::shared_ptr<ShmSegment> GetShm(void* addr);
 
     // Registration must distinguish padding from unrelated external memory.
-    std::shared_ptr<ShmSegment> get_mapping_for_registration(void* addr);
+    std::shared_ptr<ShmSegment> GetMappingForRegistration(void* addr);
 
-    const std::vector<std::shared_ptr<ShmSegment>>& get_shms() const {
+    const std::vector<std::shared_ptr<ShmSegment>>& GetShms() const {
         return shms_;
     }
 
     // Host buffers may be registered after setup starts the heartbeat.
-    void set_registered(const std::shared_ptr<ShmSegment>& shm, bool value) {
+    void SetRegistered(const std::shared_ptr<ShmSegment>& shm, bool value) {
         std::lock_guard<std::mutex> lock(shm_mutex_);
         if (shm) shm->registered = value;
     }
 
-    size_t count_registered() const {
+    size_t CountRegistered() const {
         std::lock_guard<std::mutex> lock(shm_mutex_);
         size_t count = 0;
         for (const auto& shm : shms_) {
@@ -55,7 +55,7 @@ class ShmHelper {
         return count;
     }
 
-    std::vector<std::shared_ptr<ShmSegment>> get_registered_snapshot() const {
+    std::vector<std::shared_ptr<ShmSegment>> GetRegisteredSnapshot() const {
         std::lock_guard<std::mutex> lock(shm_mutex_);
         std::vector<std::shared_ptr<ShmSegment>> registered;
         for (const auto& shm : shms_) {
@@ -64,7 +64,7 @@ class ShmHelper {
         return registered;
     }
 
-    bool is_hugepage() const { return use_hugepage_; }
+    bool IsHugepage() const { return use_hugepage_; }
 
     ShmHelper(const ShmHelper&) = delete;
     ShmHelper& operator=(const ShmHelper&) = delete;

@@ -13,10 +13,10 @@
 
 namespace mooncake {
 
-std::string AllocatedBuffer::getSegmentName() const noexcept {
+std::string AllocatedBuffer::GetSegmentName() const noexcept {
     auto alloc = allocator_.lock();
     if (alloc) {
-        return alloc->getSegmentName();
+        return alloc->GetSegmentName();
     }
     return std::string();
 }
@@ -27,17 +27,17 @@ AllocatedBuffer::~AllocatedBuffer() {
     // (capacity/allocated) no longer need to be maintained.
     auto alloc = allocator_.lock();
     if (alloc) {
-        alloc->deallocate(this);
+        alloc->Deallocate(this);
         VLOG(1) << "buf_handle_deallocated size=" << size_;
     }
 }
 
 // Implementation of get_descriptor
-AllocatedBuffer::Descriptor AllocatedBuffer::get_descriptor() const {
+AllocatedBuffer::Descriptor AllocatedBuffer::GetDescriptor() const {
     auto alloc = allocator_.lock();
     std::string endpoint;
     if (alloc) {
-        endpoint = alloc->getTransportEndpoint();
+        endpoint = alloc->GetTransportEndpoint();
     } else {
         LOG(ERROR) << "allocator=expired_or_null in get_descriptor";
     }
@@ -51,7 +51,7 @@ std::ostream& operator<<(std::ostream& os, const AllocatedBuffer& buffer) {
     return os << "AllocatedBuffer: { "
               << "segment_name: "
               << (buffer.allocator_.lock()
-                      ? buffer.allocator_.lock()->getSegmentName()
+                      ? buffer.allocator_.lock()->GetSegmentName()
                       : std::string("<expired>"))
               << ", "
               << "size: " << buffer.size() << ", "
@@ -84,7 +84,7 @@ OffsetBufferAllocator::OffsetBufferAllocator(std::string segment_name,
         max_capacity =
             std::min(max_capacity, static_cast<uint64_t>(64 * 1024 * 1024));
         // Create the offset allocator
-        offset_allocator_ = offset_allocator::OffsetAllocator::create(
+        offset_allocator_ = offset_allocator::OffsetAllocator::Create(
             base, size, static_cast<uint32_t>(init_capacity),
             static_cast<uint32_t>(max_capacity));
         if (!offset_allocator_) {
@@ -104,7 +104,7 @@ OffsetBufferAllocator::~OffsetBufferAllocator() {
     if (on_deallocated_) on_deallocated_(cur_size_);
 };
 
-std::unique_ptr<AllocatedBuffer> OffsetBufferAllocator::allocate(size_t size) {
+std::unique_ptr<AllocatedBuffer> OffsetBufferAllocator::Allocate(size_t size) {
     if (!offset_allocator_) {
         LOG(ERROR) << "allocator_status=not_initialized";
         return nullptr;
@@ -113,7 +113,7 @@ std::unique_ptr<AllocatedBuffer> OffsetBufferAllocator::allocate(size_t size) {
     std::unique_ptr<AllocatedBuffer> allocated_buffer = nullptr;
     try {
         // Allocate memory using OffsetAllocator
-        auto allocation_handle = offset_allocator_->allocate(size);
+        auto allocation_handle = offset_allocator_->Allocate(size);
         if (!allocation_handle) {
             VLOG(1) << "allocation_failed size=" << size
                     << " segment=" << segment_name_
@@ -122,7 +122,7 @@ std::unique_ptr<AllocatedBuffer> OffsetBufferAllocator::allocate(size_t size) {
         }
 
         // Create AllocatedBuffer with the allocated memory
-        void* buffer_ptr = allocation_handle->ptr();
+        void* buffer_ptr = allocation_handle->Ptr();
 
         // Create a custom AllocatedBuffer that manages the
         // OffsetAllocationHandle
@@ -143,7 +143,7 @@ std::unique_ptr<AllocatedBuffer> OffsetBufferAllocator::allocate(size_t size) {
     return allocated_buffer;
 }
 
-void OffsetBufferAllocator::deallocate(AllocatedBuffer* handle) {
+void OffsetBufferAllocator::Deallocate(AllocatedBuffer* handle) {
     try {
         // The OffsetAllocator handles deallocation automatically through RAII
         // when the OffsetAllocationHandle goes out of scope
@@ -160,14 +160,14 @@ void OffsetBufferAllocator::deallocate(AllocatedBuffer* handle) {
     }
 }
 
-size_t OffsetBufferAllocator::getLargestFreeRegion() const {
+size_t OffsetBufferAllocator::GetLargestFreeRegion() const {
     if (!offset_allocator_) {
         return 0;
     }
 
     try {
-        auto report = offset_allocator_->storageReport();
-        return report.largestFreeRegion;
+        auto report = offset_allocator_->StorageReport();
+        return report.largest_free_region;
     } catch (const std::exception& e) {
         LOG(ERROR) << "Failed to get storage report: " << e.what()
                    << " segment=" << segment_name_;
@@ -181,14 +181,14 @@ size_t OffsetBufferAllocator::getLargestFreeRegion() const {
 
 SimpleAllocator::SimpleAllocator(size_t size) {
     try {
-        if (size == 0 || size % kDefaultBufferAlignment != 0) {
+        if (size == 0 || size % DEFAULT_BUFFER_ALIGNMENT != 0) {
             throw std::invalid_argument("Invalid SimpleAllocator pool size");
         }
-        base_.reset(std::aligned_alloc(kDefaultBufferAlignment, size));
+        base_.reset(std::aligned_alloc(DEFAULT_BUFFER_ALIGNMENT, size));
         if (!base_) {
             throw std::bad_alloc();
         }
-        allocator_ = offset_allocator::OffsetAllocator::create(
+        allocator_ = offset_allocator::OffsetAllocator::Create(
             reinterpret_cast<uintptr_t>(base_.get()), size);
     } catch (const std::exception& e) {
         LOG(ERROR) << "simple_allocator_init_exception size=" << size
@@ -199,7 +199,7 @@ SimpleAllocator::SimpleAllocator(size_t size) {
 
 SimpleAllocator::~SimpleAllocator() = default;
 
-void* SimpleAllocator::allocate(size_t size) {
+void* SimpleAllocator::Allocate(size_t size) {
     // Keep the original per-allocation limit, even for larger pools.
     constexpr size_t MAX_ALLOCATION_SIZE = 16 * 1024 * 1024;
     if (size > MAX_ALLOCATION_SIZE) {
@@ -209,13 +209,13 @@ void* SimpleAllocator::allocate(size_t size) {
 
     try {
         const size_t padded =
-            align_up(std::max(size, kMinSliceSize), sizeof(void*));
-        auto handle = allocator_->allocate(padded);
+            AlignUp(std::max(size, MIN_SLICE_SIZE), sizeof(void*));
+        auto handle = allocator_->Allocate(padded);
         if (!handle) {
             LOG(WARNING) << "allocation_failed size=" << size;
             return nullptr;
         }
-        void* ptr = handle->ptr();
+        void* ptr = handle->Ptr();
         std::lock_guard<std::mutex> lock(mutex_);
         if (!allocations_.try_emplace(ptr, std::move(*handle)).second) {
             LOG(ERROR) << "duplicate_allocation address=" << ptr;
@@ -231,7 +231,7 @@ void* SimpleAllocator::allocate(size_t size) {
     }
 }
 
-void SimpleAllocator::deallocate(void* ptr, size_t size) {
+void SimpleAllocator::Deallocate(void* ptr, size_t size) {
     try {
         std::lock_guard<std::mutex> lock(mutex_);
         if (allocations_.erase(ptr) == 0) {

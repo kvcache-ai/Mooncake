@@ -98,12 +98,13 @@ TEST_F(DataManagerConfigTest, ZeroBusinessWorkersUseHardwareConcurrency) {
 }
 
 TEST_F(DataManagerConfigTest, ShippedDefaultBuildsOneDramTier) {
-    const auto path = std::filesystem::path(__FILE__)
-                          .parent_path()
-                          .parent_path()
-                          .parent_path() /
-                      P2PClientConfigBuilder::kDefaultTieredBackendConfigPath;
-    auto client = P2PClientConfigBuilder::build_p2p_real_client(
+    const auto path =
+        std::filesystem::path(__FILE__)
+            .parent_path()
+            .parent_path()
+            .parent_path() /
+        P2PClientConfigBuilder::DEFAULT_TIERED_BACKEND_CONFIG_PATH;
+    auto client = P2PClientConfigBuilder::BuildP2PRealClient(
         "127.0.0.1", "P2PHANDSHAKE", "tcp", std::nullopt, "127.0.0.1:50051",
         path.string());
     ASSERT_TRUE(client) << path;
@@ -169,7 +170,7 @@ TEST_F(DataManagerConfigTest, EachTierEntryBecomesOneIndependentTiler) {
              "file_path": "/tmp/mooncake_p2p_config_test.data"}
         ]
     })");
-    ASSERT_TRUE(config.has_value()) << toString(config.error());
+    ASSERT_TRUE(config.has_value()) << ToString(config.error());
     ASSERT_EQ(config->tilers.size(), 3U);
 
     // Same medium, same shape: still two separate layers with distinct ids.
@@ -479,7 +480,7 @@ TEST_F(DataManagerConfigTest,
         std::filesystem::path path;
         ~TemporaryDirectory() { std::filesystem::remove_all(path); }
     };
-    const auto id = generate_uuid();
+    const auto id = GenerateUuid();
     TemporaryDirectory directory{std::filesystem::temp_directory_path() /
                                  ("dm_json_devices_" +
                                   std::to_string(id.first) + "_" +
@@ -600,7 +601,7 @@ TEST_F(DataManagerConfigTest, StorageTierWithoutAPathIsRejected) {
     setenv("MOONCAKE_OFFLOAD_FILE_STORAGE_PATH", "/tmp/mooncake_p2p_cfg", 1);
     auto derived =
         Parse(R"({"tiers": [{"type": "SSD", "capacity": 1048576}]})");
-    ASSERT_TRUE(derived.has_value()) << toString(derived.error());
+    ASSERT_TRUE(derived.has_value()) << ToString(derived.error());
     const auto& ssd = std::get<SSDBlockPoolConfig>(derived->tilers[0].pool);
     // Keep derived file names isolated from existing bucket files.
     EXPECT_NE(ssd.devices[0].file_path.find("mooncake_p2p_tier_"),
@@ -639,7 +640,7 @@ TEST_F(DataManagerConfigTest, GlobalBlockIndexAndRegistryOverrides) {
             "evict_timeout_ms": 25, "reclaim_margin_bytes": 4096
         }
     })");
-    ASSERT_TRUE(tuned.has_value()) << toString(tuned.error());
+    ASSERT_TRUE(tuned.has_value()) << ToString(tuned.error());
     EXPECT_EQ(tuned->block_index.shard_count, 128U);
     EXPECT_FLOAT_EQ(tuned->block_index.max_load_factor, 0.5F);
     EXPECT_EQ(tuned->registry.shard_count, 32U);
@@ -661,7 +662,7 @@ TEST_F(DataManagerConfigTest,
         "allocation_failure": {"try_evict": true,
                                       "max_evict_rounds": 2}
     })");
-    ASSERT_TRUE(config.has_value()) << toString(config.error());
+    ASSERT_TRUE(config.has_value()) << ToString(config.error());
     EXPECT_FALSE(config->tilers[0].allocation_failure_override.has_value());
     ASSERT_TRUE(config->tilers[1].allocation_failure_override.has_value());
     EXPECT_FALSE(config->tilers[1].allocation_failure_override->try_evict);
@@ -768,7 +769,7 @@ TEST_F(DataManagerConfigTest, TheTierFileSetsTheStopDrainTimeout) {
     options->local_transfer.te_async_poll_worker_num = 0;
     auto manager =
         DataManager::Create(*options, std::make_shared<TransferEngine>(), {});
-    ASSERT_TRUE(manager.has_value()) << toString(manager.error());
+    ASSERT_TRUE(manager.has_value()) << ToString(manager.error());
 
     // An unwaited handle keeps one guard in flight, which is exactly the case
     // the timeout exists for: Stop() cannot wait for a caller that may never
@@ -777,7 +778,7 @@ TEST_F(DataManagerConfigTest, TheTierFileSetsTheStopDrainTimeout) {
     std::vector<Slice> slices{
         Slice{const_cast<char*>(payload.data()), payload.size()}};
     auto handle = manager.value()->Put("manager/stop", slices);
-    ASSERT_TRUE(handle.has_value()) << toString(handle.error());
+    ASSERT_TRUE(handle.has_value()) << ToString(handle.error());
 
     const auto started = std::chrono::steady_clock::now();
     manager.value()->Stop();
@@ -805,7 +806,7 @@ TEST(DataManagerOptionsTest, TheCopierBlockIsParsed) {
   "copier": {"staging_buffer_bytes": "8MB", "copy_timeout_ms": 750},
   "tiers": [{"type": "DRAM", "capacity": 1048576, "priority": 10}]
 })");
-    ASSERT_TRUE(config.has_value()) << toString(config.error());
+    ASSERT_TRUE(config.has_value()) << ToString(config.error());
     EXPECT_EQ(config->copier.staging_buffer_bytes, 8ULL * 1024 * 1024);
     EXPECT_EQ(config->copier.copy_timeout, std::chrono::milliseconds(750));
 }
@@ -838,7 +839,7 @@ TEST(DataManagerOptionsTest, GlobalBlockIndexDefaultsIncludeTheOrdering) {
     {"type": "DRAM", "capacity": 1048576, "priority": 5}
   ]
 })");
-    ASSERT_TRUE(config) << toString(config.error());
+    ASSERT_TRUE(config) << ToString(config.error());
     EXPECT_EQ(config->block_index.type, "lru");
     EXPECT_EQ(config->block_index.max_victim_candidates, 32u);
     ASSERT_EQ(config->tilers.size(), 2u);
@@ -863,7 +864,7 @@ TEST(DataManagerOptionsTest, TierBlockIndexFieldsOverrideMergedGlobalDefaults) {
      "block_index": {"shard_count": 8, "sketch_capacity": 4096}}
   ]
 })");
-    ASSERT_TRUE(config) << toString(config.error());
+    ASSERT_TRUE(config) << ToString(config.error());
     ASSERT_EQ(config->tilers.size(), 3u);
     EXPECT_FALSE(config->tilers[0].block_index_override);
     ASSERT_TRUE(config->tilers[1].block_index_override);
@@ -995,7 +996,7 @@ TEST(DataManagerOptionsTest, InitRefusesAConfigTheParserWouldHaveRejected) {
     auto parsed = Parse(R"({
   "tiers": [{"type": "DRAM", "capacity": 4194304, "priority": 10}]
 })");
-    ASSERT_TRUE(parsed.has_value()) << toString(parsed.error());
+    ASSERT_TRUE(parsed.has_value()) << ToString(parsed.error());
 
     DataManagerOptions broken = parsed.value();
     broken.register_tiers_with_transfer_engine = false;

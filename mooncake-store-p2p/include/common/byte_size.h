@@ -12,7 +12,7 @@
 
 namespace mooncake {
 
-[[nodiscard]] inline std::string byte_size_to_string(uint64_t bytes) {
+[[nodiscard]] inline std::string ByteSizeToString(uint64_t bytes) {
     constexpr double KIB = 1024.0;
     constexpr double MIB = KIB * 1024.0;
     constexpr double GIB = MIB * 1024.0;
@@ -37,7 +37,7 @@ namespace mooncake {
     return oss.str();
 }
 
-[[nodiscard]] inline std::optional<uint64_t> try_string_to_byte_size(
+[[nodiscard]] inline std::optional<uint64_t> TryStringToByteSize(
     const std::string& str) {
     if (str.empty()) {
         return std::nullopt;
@@ -94,8 +94,8 @@ namespace mooncake {
     return std::nullopt;
 }
 
-[[nodiscard]] inline uint64_t string_to_byte_size(const std::string& str) {
-    return try_string_to_byte_size(str).value_or(0);
+[[nodiscard]] inline uint64_t StringToByteSize(const std::string& str) {
+    return TryStringToByteSize(str).value_or(0);
 }
 
 }  // namespace mooncake

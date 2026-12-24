@@ -42,7 +42,7 @@ class P2PClientHttpEndpointsTest : public ::testing::Test {
     static std::shared_ptr<P2PClientService> create_p2p_client_(
         const std::string& host_name, uint32_t rpc_port, uint16_t http_port) {
         auto config =
-            P2PClientConfigBuilder::build_p2p_real_client(
+            P2PClientConfigBuilder::BuildP2PRealClient(
                 host_name, "P2PHANDSHAKE", "tcp", std::nullopt, master_address_,
                 R"({"tiers": [{"type": "DRAM", "capacity": 67108864, "priority": 100}]})",
                 /*local_buffer_size=*/0, nullptr, "", rpc_port,
@@ -169,8 +169,8 @@ TEST_F(P2PClientHttpEndpointsTest, HttpPutThenGet) {
 
 TEST_F(P2PClientHttpEndpointsTest, HttpBodyLimitAppliesWithLargerBufferPool) {
     // Leave room in both pools for a write larger than the HTTP limit.
-    auto config = P2PClientConfigBuilder::build_p2p_real_client(
-        "localhost:" + std::to_string(getFreeTcpPort()), "P2PHANDSHAKE", "tcp",
+    auto config = P2PClientConfigBuilder::BuildP2PRealClient(
+        "localhost:" + std::to_string(GetFreeTcpPort()), "P2PHANDSHAKE", "tcp",
         std::nullopt, master_address_,
         R"({"tiers": [{"type": "DRAM", "capacity": 134217728, "priority": 100}]})",
         /*local_buffer_size=*/2 * kMaxHttpBodyBytes);
@@ -213,7 +213,7 @@ TEST_F(P2PClientHttpEndpointsTest, HttpPutUsesCurrentWriteConfig) {
     const auto blocked = http_post_(put, "blocked");
     ASSERT_EQ(http_post_(update, original.resp_body).status, 200);
     EXPECT_EQ(blocked.status, 500);
-    EXPECT_EQ(blocked.resp_body, toString(ErrorCode::NO_AVAILABLE_CANDIDATE));
+    EXPECT_EQ(blocked.resp_body, ToString(ErrorCode::NO_AVAILABLE_CANDIDATE));
 
     ASSERT_EQ(http_post_(put, "allowed").status, 200);
     EXPECT_EQ(http_get_(url_("/get", "key=http_runtime_write")).resp_body,
@@ -225,7 +225,7 @@ TEST_F(P2PClientHttpEndpointsTest, HttpPutRecoversAfterPoolExhaustion) {
     {
         const auto& pool = client_->local_buffer_allocator_;
         ASSERT_NE(pool, nullptr);
-        auto held = pool->allocate(pool->size());
+        auto held = pool->Allocate(pool->size());
         ASSERT_TRUE(held);
         EXPECT_EQ(http_post_(url, "value").status, 400);
         EXPECT_EQ(http_post_(url, "").status, 400);
@@ -430,10 +430,10 @@ TEST_F(P2PClientHttpEndpointsTest, DisabledMetricsPreserveErrors) {
 
 TEST_F(P2PClientHttpEndpointsTest, LocalStartupCanJoinThroughHttp) {
     for (size_t senders : {0u, 1u}) {
-        const int port = getFreeTcpPort();
+        const int port = GetFreeTcpPort();
         ASSERT_GT(port, 0);
         auto config =
-            P2PClientConfigBuilder::build_p2p_real_client(
+            P2PClientConfigBuilder::BuildP2PRealClient(
                 "localhost:" + std::to_string(port), "P2PHANDSHAKE", "tcp",
                 std::nullopt, master_address_,
                 R"({"tiers": [{"type": "DRAM", "capacity": 67108864, "priority": 100}]})")

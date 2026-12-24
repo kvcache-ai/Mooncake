@@ -9,13 +9,13 @@
 
 namespace mooncake {
 
-void* allocate_buffer_mmap_memory(size_t total_size, size_t alignment) {
+void* AllocateBufferMmapMemory(size_t total_size, size_t alignment) {
     size_t mapped_size;
-    return allocate_buffer_mmap_memory(total_size, alignment, mapped_size);
+    return AllocateBufferMmapMemory(total_size, alignment, mapped_size);
 }
 
-void* allocate_buffer_mmap_memory(size_t total_size, size_t alignment,
-                                  size_t& mapped_size) {
+void* AllocateBufferMmapMemory(size_t total_size, size_t alignment,
+                               size_t& mapped_size) {
     mapped_size = 0;
     if (total_size == 0) {
         LOG(ERROR) << "Total size must be greater than 0 for mmap";
@@ -23,10 +23,10 @@ void* allocate_buffer_mmap_memory(size_t total_size, size_t alignment,
     }
 
     unsigned int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE;
-    const size_t hugepage_size = get_hugepage_size_from_env(&flags);
+    const size_t hugepage_size = GetHugepageSizeFromEnv(&flags);
     const size_t page_size =
         hugepage_size > 0 ? hugepage_size : static_cast<size_t>(getpagesize());
-    const auto map_size = try_align_to_page(total_size, page_size);
+    const auto map_size = TryAlignToPage(total_size, page_size);
     if (!map_size) {
         LOG(ERROR) << "mmap size alignment overflow, size=" << total_size
                    << ", page=" << page_size;
@@ -51,7 +51,7 @@ void* allocate_buffer_mmap_memory(size_t total_size, size_t alignment,
     return ptr;
 }
 
-void free_buffer_mmap_memory(void* ptr, size_t mapped_size) {
+void FreeBufferMmapMemory(void* ptr, size_t mapped_size) {
     if (!ptr || mapped_size == 0) {
         return;
     }

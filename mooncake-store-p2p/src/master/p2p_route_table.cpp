@@ -140,7 +140,7 @@ auto P2PRouteTable::Withdraw(std::string_view key,
                        << ", key=" << key
                        << ", client_id=" << location.client_id
                        << ", segment_id=" << location.segment_id
-                       << ", error=" << toString(error);
+                       << ", error=" << ToString(error);
             return tl::make_unexpected(error);
         }
     }

@@ -41,7 +41,7 @@ namespace mooncake {
  */
 class FixedDecayPolicy {
    public:
-    static constexpr uint32_t kDefaultSampleMultiplier = 10;
+    static constexpr uint32_t DEFAULT_SAMPLE_MULTIPLIER = 10;
 
     explicit FixedDecayPolicy(uint32_t sample_size)
         : sample_size_(sample_size) {}
@@ -49,11 +49,11 @@ class FixedDecayPolicy {
     // min(capacity * 10, UINT32_MAX), with saturating multiply.
     static FixedDecayPolicy FromCapacity(size_t capacity) {
         constexpr size_t MAX_CAP =
-            std::numeric_limits<uint32_t>::max() / kDefaultSampleMultiplier;
+            std::numeric_limits<uint32_t>::max() / DEFAULT_SAMPLE_MULTIPLIER;
         const uint32_t sample =
             (capacity > MAX_CAP)
                 ? std::numeric_limits<uint32_t>::max()
-                : static_cast<uint32_t>(capacity * kDefaultSampleMultiplier);
+                : static_cast<uint32_t>(capacity * DEFAULT_SAMPLE_MULTIPLIER);
         return FixedDecayPolicy(sample);
     }
 
@@ -61,7 +61,7 @@ class FixedDecayPolicy {
         return increments_since_last_reset >= sample_size_;
     }
 
-    uint32_t sample_size() const { return sample_size_; }
+    uint32_t SampleSize() const { return sample_size_; }
 
    private:
     uint32_t sample_size_;
@@ -76,7 +76,7 @@ class FrequencySketch {
         : table_(std::max<size_t>(1, capacity), 0),
           sample_size_(
               sample_size == 0
-                  ? FixedDecayPolicy::FromCapacity(table_.size()).sample_size()
+                  ? FixedDecayPolicy::FromCapacity(table_.size()).SampleSize()
                   : sample_size) {}
 
     // Bump all 4 rows (saturating at 15). Triggers a halving reset on
@@ -131,7 +131,7 @@ class FrequencySketch {
         return size_;
     }
 
-    uint64_t reset_count() const {
+    uint64_t ResetCount() const {
         std::lock_guard<std::mutex> lock(mu_);
         return reset_count_;
     }

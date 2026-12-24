@@ -83,7 +83,7 @@ class CallableTaskHandle : public TaskHandle<V> {
               std::make_unique<Wrapper<std::decay_t<F>>>(std::forward<F>(fn))) {
     }
 
-    tl::expected<V, ErrorCode> Wait() override { return impl_->invoke(); }
+    tl::expected<V, ErrorCode> Wait() override { return impl_->Invoke(); }
 
     template <typename F>
     static std::unique_ptr<CallableTaskHandle<V>> Create(F&& fn) {
@@ -93,13 +93,13 @@ class CallableTaskHandle : public TaskHandle<V> {
    private:
     struct Impl {
         virtual ~Impl() = default;
-        virtual tl::expected<V, ErrorCode> invoke() = 0;
+        virtual tl::expected<V, ErrorCode> Invoke() = 0;
     };
 
     template <typename F>
     struct Wrapper final : Impl {
         explicit Wrapper(F&& f) : fn(std::move(f)) {}
-        tl::expected<V, ErrorCode> invoke() override { return fn(); }
+        tl::expected<V, ErrorCode> Invoke() override { return fn(); }
 
         F fn;
     };

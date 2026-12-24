@@ -41,7 +41,7 @@ class DataManagerRdmaTest : public ::testing::Test {
 
         ASSERT_EQ(engine_->init("P2PHANDSHAKE", "127.0.0.1:0"), 0);
         ASSERT_NE(engine_->installTransport("rdma", nullptr), nullptr);
-        buffer_ = allocate_buffer_allocator_memory(TEST_SIZE);
+        buffer_ = AllocateBufferAllocatorMemory(TEST_SIZE);
         ASSERT_NE(buffer_, nullptr);
         const int rc =
             engine_->registerLocalMemory(buffer_, TEST_SIZE, "cpu:0");
@@ -69,7 +69,7 @@ class DataManagerRdmaTest : public ::testing::Test {
             EXPECT_EQ(rc, 0);
         }
         engine_.reset();
-        if (buffer_) free_memory("", buffer_);
+        if (buffer_) FreeMemory("", buffer_);
     }
 
     std::vector<RemoteBufferDesc> buffers_(size_t count, bool fail_last) {

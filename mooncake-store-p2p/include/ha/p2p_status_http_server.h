@@ -27,7 +27,7 @@ class P2PStatusHttpServer {
     void Stop();
 
     // Returns the actually bound port; useful when constructed with port 0.
-    uint16_t port() const;
+    uint16_t Port() const;
 
    private:
     uint16_t port_;

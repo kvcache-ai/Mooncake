@@ -69,7 +69,7 @@ class P2PMasterRpcTest : public ::testing::Test {
         config.client_lifecycle.crashed_ttl_seconds = 180;
         service_ = std::make_unique<P2PMasterRpcService>(config, VIEW_VERSION);
 
-        const int port = getFreeTcpPort();
+        const int port = GetFreeTcpPort();
         ASSERT_GT(port, 0);
         server_ = std::make_unique<coro_rpc::coro_rpc_server>(
             2, port, "127.0.0.1", std::chrono::seconds(0), true);
@@ -77,7 +77,7 @@ class P2PMasterRpcTest : public ::testing::Test {
         auto started = server_->async_start();
         ASSERT_FALSE(started.hasResult()) << "P2P RPC server failed to start";
 
-        client_id_ = generate_uuid();
+        client_id_ = GenerateUuid();
         client_ = std::make_unique<P2PMasterClient>(client_id_);
         ASSERT_EQ(client_->Connect("127.0.0.1:" + std::to_string(port)),
                   ErrorCode::OK);
@@ -108,7 +108,7 @@ class P2PMasterRpcTest : public ::testing::Test {
 
     static P2PSegment make_segment_(std::string name) {
         P2PSegment segment;
-        segment.id = generate_uuid();
+        segment.id = GenerateUuid();
         segment.name = std::move(name);
         segment.size = SEGMENT_SIZE;
         segment.memory_type = MemoryType::DRAM;
@@ -163,13 +163,13 @@ TEST_F(P2PMasterRpcTest, ClientQueriesRoundTripWithoutReadFiltering) {
 }
 
 TEST_F(P2PMasterRpcTest, BatchQueryIpPreservesPartialResultsAndItemMetrics) {
-    auto& metrics = P2PMasterMetricManager::instance();
-    const auto requests = metrics.get_batch_query_ip_requests();
-    const auto failures = metrics.get_batch_query_ip_failures();
-    const auto partial = metrics.get_batch_query_ip_partial_successes();
-    const auto items = metrics.get_batch_query_ip_items();
-    const auto failed_items = metrics.get_batch_query_ip_failed_items();
-    const UUID missing = generate_uuid();
+    auto& metrics = P2PMasterMetricManager::Instance();
+    const auto requests = metrics.GetBatchQueryIpRequests();
+    const auto failures = metrics.GetBatchQueryIpFailures();
+    const auto partial = metrics.GetBatchQueryIpPartialSuccesses();
+    const auto items = metrics.GetBatchQueryIpItems();
+    const auto failed_items = metrics.GetBatchQueryIpFailedItems();
+    const UUID missing = GenerateUuid();
 
     auto result = client_->BatchQueryIp({client_id_, missing, client_id_});
     ASSERT_TRUE(result.has_value()) << result.error();
@@ -177,36 +177,36 @@ TEST_F(P2PMasterRpcTest, BatchQueryIpPreservesPartialResultsAndItemMetrics) {
     ASSERT_EQ(result->count(client_id_), 1u);
     EXPECT_EQ(result->at(client_id_), (std::vector<std::string>{"127.0.0.1"}));
     EXPECT_EQ(result->count(missing), 0u);
-    EXPECT_EQ(metrics.get_batch_query_ip_requests(), requests + 1);
-    EXPECT_EQ(metrics.get_batch_query_ip_items(), items + 3);
-    EXPECT_EQ(metrics.get_batch_query_ip_partial_successes(), partial + 1);
-    EXPECT_EQ(metrics.get_batch_query_ip_failed_items(), failed_items + 1);
-    EXPECT_EQ(metrics.get_batch_query_ip_failures(), failures);
+    EXPECT_EQ(metrics.GetBatchQueryIpRequests(), requests + 1);
+    EXPECT_EQ(metrics.GetBatchQueryIpItems(), items + 3);
+    EXPECT_EQ(metrics.GetBatchQueryIpPartialSuccesses(), partial + 1);
+    EXPECT_EQ(metrics.GetBatchQueryIpFailedItems(), failed_items + 1);
+    EXPECT_EQ(metrics.GetBatchQueryIpFailures(), failures);
 
     auto empty = client_->BatchQueryIp({});
     ASSERT_TRUE(empty.has_value()) << empty.error();
     EXPECT_TRUE(empty->empty());
-    EXPECT_EQ(metrics.get_batch_query_ip_requests(), requests + 2);
-    EXPECT_EQ(metrics.get_batch_query_ip_items(), items + 3);
-    EXPECT_EQ(metrics.get_batch_query_ip_failures(), failures);
+    EXPECT_EQ(metrics.GetBatchQueryIpRequests(), requests + 2);
+    EXPECT_EQ(metrics.GetBatchQueryIpItems(), items + 3);
+    EXPECT_EQ(metrics.GetBatchQueryIpFailures(), failures);
 
     auto absent = client_->BatchQueryIp({missing, missing});
     ASSERT_TRUE(absent.has_value()) << absent.error();
     EXPECT_TRUE(absent->empty());
-    EXPECT_EQ(metrics.get_batch_query_ip_requests(), requests + 3);
-    EXPECT_EQ(metrics.get_batch_query_ip_items(), items + 5);
-    EXPECT_EQ(metrics.get_batch_query_ip_failures(), failures + 1);
-    EXPECT_EQ(metrics.get_batch_query_ip_partial_successes(), partial + 1);
-    EXPECT_EQ(metrics.get_batch_query_ip_failed_items(), failed_items + 3);
+    EXPECT_EQ(metrics.GetBatchQueryIpRequests(), requests + 3);
+    EXPECT_EQ(metrics.GetBatchQueryIpItems(), items + 5);
+    EXPECT_EQ(metrics.GetBatchQueryIpFailures(), failures + 1);
+    EXPECT_EQ(metrics.GetBatchQueryIpPartialSuccesses(), partial + 1);
+    EXPECT_EQ(metrics.GetBatchQueryIpFailedItems(), failed_items + 3);
 }
 
 TEST_F(P2PMasterRpcTest, MixedSyncPreservesItemErrorsAndReadOrder) {
     ASSERT_TRUE(publish_("existing", first_.id).has_value());
-    auto& metrics = P2PMasterMetricManager::instance();
-    const auto published = metrics.get_publish_route_requests();
-    const auto publish_failures = metrics.get_publish_route_failures();
-    const auto withdrawn = metrics.get_withdraw_route_requests();
-    const auto withdraw_failures = metrics.get_withdraw_route_failures();
+    auto& metrics = P2PMasterMetricManager::Instance();
+    const auto published = metrics.GetPublishRouteRequests();
+    const auto publish_failures = metrics.GetPublishRouteFailures();
+    const auto withdrawn = metrics.GetWithdrawRouteRequests();
+    const auto withdraw_failures = metrics.GetWithdrawRouteFailures();
     {
         // Request string_views must not become stored route-key references.
         const std::string new_key = "new-key";
@@ -216,7 +216,7 @@ TEST_F(P2PMasterRpcTest, MixedSyncPreservesItemErrorsAndReadOrder) {
             {.key = new_key, .object_size = 2048, .segment_id = first_.id},
             {.key = "bad-segment",
              .object_size = 1024,
-             .segment_id = generate_uuid()},
+             .segment_id = GenerateUuid()},
             {.key = "cycle", .object_size = 1024, .segment_id = second_.id}};
         request.withdraw_operations = {
             {.key = "existing", .segment_id = first_.id},
@@ -233,10 +233,10 @@ TEST_F(P2PMasterRpcTest, MixedSyncPreservesItemErrorsAndReadOrder) {
                                           ErrorCode::OK}));
     }
 
-    EXPECT_EQ(metrics.get_publish_route_requests(), published + 3);
-    EXPECT_EQ(metrics.get_publish_route_failures(), publish_failures + 1);
-    EXPECT_EQ(metrics.get_withdraw_route_requests(), withdrawn + 3);
-    EXPECT_EQ(metrics.get_withdraw_route_failures(), withdraw_failures);
+    EXPECT_EQ(metrics.GetPublishRouteRequests(), published + 3);
+    EXPECT_EQ(metrics.GetPublishRouteFailures(), publish_failures + 1);
+    EXPECT_EQ(metrics.GetWithdrawRouteRequests(), withdrawn + 3);
+    EXPECT_EQ(metrics.GetWithdrawRouteFailures(), withdraw_failures);
 
     const auto routes = client_->BatchGetReadRoute(
         {"new-key", "existing", "bad-segment", "cycle", "new-key"}, {});
@@ -276,16 +276,16 @@ TEST_F(P2PMasterRpcTest, MixedSyncPreservesItemErrorsAndReadOrder) {
 TEST_F(P2PMasterRpcTest, BatchWithdrawMissingAndRepeatedLocationsIsIdempotent) {
     ASSERT_TRUE(publish_("shared", first_.id).has_value());
     ASSERT_TRUE(publish_("shared", second_.id).has_value());
-    auto& metrics = P2PMasterMetricManager::instance();
-    const auto requests = metrics.get_batch_withdraw_route_requests();
-    const auto items = metrics.get_batch_withdraw_route_items();
-    const auto failures = metrics.get_batch_withdraw_route_failures();
-    const auto failed_items = metrics.get_batch_withdraw_route_failed_items();
-    const auto partial = metrics.get_batch_withdraw_route_partial_successes();
+    auto& metrics = P2PMasterMetricManager::Instance();
+    const auto requests = metrics.GetBatchWithdrawRouteRequests();
+    const auto items = metrics.GetBatchWithdrawRouteItems();
+    const auto failures = metrics.GetBatchWithdrawRouteFailures();
+    const auto failed_items = metrics.GetBatchWithdrawRouteFailedItems();
+    const auto partial = metrics.GetBatchWithdrawRoutePartialSuccesses();
     P2PBatchWithdrawRouteRequest request{
         .key = "shared",
         .client_id = client_id_,
-        .segment_ids = {first_.id, generate_uuid(), first_.id, second_.id}};
+        .segment_ids = {first_.id, GenerateUuid(), first_.id, second_.id}};
     for (std::string_view key : {"shared", "shared", "missing-key"}) {
         request.key = key;
         auto withdrawn = client_->BatchWithdrawRoute(request);
@@ -297,15 +297,15 @@ TEST_F(P2PMasterRpcTest, BatchWithdrawMissingAndRepeatedLocationsIsIdempotent) {
     auto exists = client_->ExistKey("shared");
     ASSERT_TRUE(exists.has_value());
     EXPECT_FALSE(*exists);
-    EXPECT_EQ(metrics.get_batch_withdraw_route_requests(), requests + 3);
-    EXPECT_EQ(metrics.get_batch_withdraw_route_items(), items + 12);
-    EXPECT_EQ(metrics.get_batch_withdraw_route_failures(), failures);
-    EXPECT_EQ(metrics.get_batch_withdraw_route_failed_items(), failed_items);
-    EXPECT_EQ(metrics.get_batch_withdraw_route_partial_successes(), partial);
+    EXPECT_EQ(metrics.GetBatchWithdrawRouteRequests(), requests + 3);
+    EXPECT_EQ(metrics.GetBatchWithdrawRouteItems(), items + 12);
+    EXPECT_EQ(metrics.GetBatchWithdrawRouteFailures(), failures);
+    EXPECT_EQ(metrics.GetBatchWithdrawRouteFailedItems(), failed_items);
+    EXPECT_EQ(metrics.GetBatchWithdrawRoutePartialSuccesses(), partial);
 }
 
 TEST_F(P2PMasterRpcTest, BatchReadRoutesWaitForReadyAndPreserveOrder) {
-    const auto cold = generate_uuid();
+    const auto cold = GenerateUuid();
     const auto segment = make_segment_("not-ready");
     P2PRegisterClientRequest registration;
     registration.client_id = cold;
@@ -381,12 +381,12 @@ TEST_F(P2PMasterRpcTest, LifecycleRemovesRoutesAndUpdatesClientStatus) {
 }
 
 TEST_F(P2PMasterRpcTest, BatchWriteReturnsAlignedCandidateAndValidationErrors) {
-    auto& metrics = P2PMasterMetricManager::instance();
-    const auto requests = metrics.get_batch_get_write_route_requests();
-    const auto items = metrics.get_batch_get_write_route_items();
-    const auto failures = metrics.get_batch_get_write_route_failures();
-    const auto partial = metrics.get_batch_get_write_route_partial_successes();
-    const auto failed_items = metrics.get_batch_get_write_route_failed_items();
+    auto& metrics = P2PMasterMetricManager::Instance();
+    const auto requests = metrics.GetBatchGetWriteRouteRequests();
+    const auto items = metrics.GetBatchGetWriteRouteItems();
+    const auto failures = metrics.GetBatchGetWriteRouteFailures();
+    const auto partial = metrics.GetBatchGetWriteRoutePartialSuccesses();
+    const auto failed_items = metrics.GetBatchGetWriteRouteFailedItems();
     P2PBatchGetWriteRouteRequest request;
     request.client_id = client_id_;
     request.keys = {"fits", "too-large"};
@@ -412,13 +412,11 @@ TEST_F(P2PMasterRpcTest, BatchWriteReturnsAlignedCandidateAndValidationErrors) {
     for (const auto& response : invalid->responses) {
         EXPECT_TRUE(response.empty());
     }
-    EXPECT_EQ(metrics.get_batch_get_write_route_requests(), requests + 2);
-    EXPECT_EQ(metrics.get_batch_get_write_route_items(), items + 4);
-    EXPECT_EQ(metrics.get_batch_get_write_route_failures(), failures + 1);
-    EXPECT_EQ(metrics.get_batch_get_write_route_partial_successes(),
-              partial + 1);
-    EXPECT_EQ(metrics.get_batch_get_write_route_failed_items(),
-              failed_items + 3);
+    EXPECT_EQ(metrics.GetBatchGetWriteRouteRequests(), requests + 2);
+    EXPECT_EQ(metrics.GetBatchGetWriteRouteItems(), items + 4);
+    EXPECT_EQ(metrics.GetBatchGetWriteRouteFailures(), failures + 1);
+    EXPECT_EQ(metrics.GetBatchGetWriteRoutePartialSuccesses(), partial + 1);
+    EXPECT_EQ(metrics.GetBatchGetWriteRouteFailedItems(), failed_items + 3);
 }
 
 class GatedOpLogStore final : public mooncake::test::MockOpLogStore {
@@ -433,18 +431,18 @@ class GatedOpLogStore final : public mooncake::test::MockOpLogStore {
         {
             std::lock_guard<std::mutex> lock(event_mutex_);
             ++write_events_;
-            if (entry.op_type == OpType_PUBLISH_ROUTE) {
+            if (entry.op_type == OP_TYPE_PUBLISH_ROUTE) {
                 ++publish_write_events_;
             }
             if (draining_) {
                 ++writes_after_drain_;
             }
-            if (entry.op_type == OpType_PUBLISH_ROUTE &&
+            if (entry.op_type == OP_TYPE_PUBLISH_ROUTE &&
                 !first_write_entered_) {
                 first_write_entered_ = true;
                 block = true;
                 write_entered_promise_.set_value();
-            } else if (entry.op_type == OpType_PUBLISH_ROUTE &&
+            } else if (entry.op_type == OP_TYPE_PUBLISH_ROUTE &&
                        publish_write_events_ == 2) {
                 second_write_promise_.set_value();
             }
@@ -557,7 +555,7 @@ TEST_F(P2PMasterRpcTest, StartupCancellationDoesNotPublishRunningOrFailure) {
         config.metrics.enable_reporting = false;
         config.metrics.http_port = 0;
         if (dedicated_heartbeat) {
-            const int port = getFreeTcpPort();
+            const int port = GetFreeTcpPort();
             ASSERT_GT(port, 0);
             config.rpc.heartbeat_port = port;
         }
@@ -635,7 +633,7 @@ class P2PMasterRpcShutdownTest : public ::testing::TestWithParam<bool> {
         config.metrics.enable_reporting = false;
         config.metrics.http_port = 0;
         if (GetParam()) {
-            const int port = getFreeTcpPort();
+            const int port = GetFreeTcpPort();
             ASSERT_GT(port, 0);
             config.rpc.heartbeat_port = port;
         }
@@ -809,7 +807,7 @@ INSTANTIATE_TEST_SUITE_P(HeartbeatModes, P2PMasterRpcShutdownTest,
 TEST_F(P2PMasterRpcTest, StepdownDrainsOpLogAfterActiveWritesStop) {
     constexpr auto TEST_TIMEOUT = std::chrono::seconds(5);
     struct StatusResetGuard {
-        ~StatusResetGuard() { HAStatusManager::instance().Reset(); }
+        ~StatusResetGuard() { HAStatusManager::Instance().Reset(); }
     } reset_guard;
 
     P2PMasterConfig config;
@@ -834,9 +832,9 @@ TEST_F(P2PMasterRpcTest, StepdownDrainsOpLogAfterActiveWritesStop) {
     auto* oplog_manager = service->GetMasterService().GetOpLogManager();
     ASSERT_NE(oplog_manager, nullptr);
     oplog_manager->SetOpLogStore(oplog_store);
-    ASSERT_TRUE(service->init().has_value());
+    ASSERT_TRUE(service->Init().has_value());
 
-    const int port = getFreeTcpPort();
+    const int port = GetFreeTcpPort();
     ASSERT_GT(port, 0);
     auto server = std::make_unique<coro_rpc::coro_rpc_server>(
         2, port, "127.0.0.1", std::chrono::seconds(0), false);
@@ -855,7 +853,7 @@ TEST_F(P2PMasterRpcTest, StepdownDrainsOpLogAfterActiveWritesStop) {
         return master.run_active_rpc_servers_(
             *server, *service,
             [] {
-                HAStatusManager::instance().SetRoleState("primary", "RUNNING");
+                HAStatusManager::Instance().SetRoleState("primary", "RUNNING");
             },
             [oplog_manager, &drain_timeout_ms] {
                 P2PMaster::drain_op_log_before_stop_(*oplog_manager,
@@ -875,7 +873,7 @@ TEST_F(P2PMasterRpcTest, StepdownDrainsOpLogAfterActiveWritesStop) {
     std::array<std::unique_ptr<P2PMasterClient>, 2> clients;
     std::array<P2PSegment, 2> segments;
     for (size_t i = 0; i < clients.size(); ++i) {
-        client_ids[i] = generate_uuid();
+        client_ids[i] = GenerateUuid();
         clients[i] = std::make_unique<P2PMasterClient>(client_ids[i]);
         ASSERT_EQ(clients[i]->Connect("127.0.0.1:" + std::to_string(port)),
                   ErrorCode::OK);
@@ -966,9 +964,9 @@ TEST_F(P2PMasterRpcTest, StepdownDrainsOpLogAfterActiveWritesStop) {
 
 TEST_F(P2PMasterRpcTest, StepdownDrainDiagnosticsSurviveDemotionAndRecover) {
     struct StatusResetGuard {
-        ~StatusResetGuard() { HAStatusManager::instance().Reset(); }
+        ~StatusResetGuard() { HAStatusManager::Instance().Reset(); }
     } reset_guard;
-    auto& status = HAStatusManager::instance();
+    auto& status = HAStatusManager::Instance();
     status.Reset();
     status.Configure(true, "stepdown_diagnostics", "local");
     status.SetMasterView("local", 1);
@@ -987,11 +985,11 @@ TEST_F(P2PMasterRpcTest, StepdownDrainDiagnosticsSurviveDemotionAndRecover) {
     manager.SetOpLogStore(store);
     P2PStatusHttpServer diagnostics(/*port=*/0);
     diagnostics.Start();
-    ASSERT_NE(diagnostics.port(), 0);
+    ASSERT_NE(diagnostics.Port(), 0);
     auto read_json = [&](const char* path) {
         coro_http::coro_http_client client;
         auto response = client.get(
-            "http://127.0.0.1:" + std::to_string(diagnostics.port()) + path);
+            "http://127.0.0.1:" + std::to_string(diagnostics.Port()) + path);
         EXPECT_EQ(response.status, 200) << response.resp_body;
         return std::string(response.resp_body);
     };
@@ -1039,7 +1037,7 @@ TEST_F(P2PMasterRpcTest, StepdownDrainDiagnosticsSurviveDemotionAndRecover) {
     status.Configure(true, "stepdown_diagnostics", "local");
     status.SetRoleState("standby", "WATCHING");
     diagnostics.Start();
-    ASSERT_NE(diagnostics.port(), 0);
+    ASSERT_NE(diagnostics.Port(), 0);
     report = read_doctor();
     issue = find_drain(report);
     ASSERT_NE(issue, report.issues.end());

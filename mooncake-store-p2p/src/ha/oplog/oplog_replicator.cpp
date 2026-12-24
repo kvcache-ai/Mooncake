@@ -59,9 +59,9 @@ bool OpLogReplicator::StartFromSequenceId(uint64_t start_seq_id) {
             if (expected > 0) {
                 advance_last_processed_sequence_id_(expected - 1);
                 const int64_t latest =
-                    HAMetricManager::instance().get_oplog_last_sequence_id();
+                    HAMetricManager::Instance().GetOplogLastSequenceId();
                 const int64_t applied = static_cast<int64_t>(expected - 1);
-                HAMetricManager::instance().set_oplog_standby_lag(
+                HAMetricManager::Instance().SetOplogStandbyLag(
                     std::max<int64_t>(0, latest - applied));
             }
         };

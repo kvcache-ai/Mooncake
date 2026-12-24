@@ -71,7 +71,7 @@ class P2PRouteHandle {
         std::shared_ptr<offset_allocator::OffsetAllocationHandle> handle)
         : record_(record), handle_(std::move(handle)) {}
 
-    [[nodiscard]] std::span<const P2PRouteData::Item> items() const {
+    [[nodiscard]] std::span<const P2PRouteData::Item> Items() const {
         if (!record_ || record_->count == 0) return {};
         return {record_->data(), record_->count};
     }
@@ -213,108 +213,108 @@ class RouteCache {
     // ========================================================================
 
     struct alignas(64) Node {
-        const char* key_;
-        uint32_t key_len_;
-        std::atomic<bool> accessed_{false};
-        std::atomic<bool> is_deleted_{false};
+        const char* key;
+        uint32_t key_len;
+        std::atomic<bool> accessed{false};
+        std::atomic<bool> is_deleted{false};
 
-        std::shared_ptr<offset_allocator::OffsetAllocationHandle> handle_;
-        std::atomic<int64_t> deadline_;
-        std::atomic<Node*> next_;
+        std::shared_ptr<offset_allocator::OffsetAllocationHandle> handle;
+        std::atomic<int64_t> deadline;
+        std::atomic<Node*> next;
 
         // Hash of the full key for fast bucket location during eviction
-        uint32_t key_hash_{0};
+        uint32_t key_hash{0};
 
-        Node() : key_(nullptr), key_len_(0), next_(nullptr) {}
+        Node() : key(nullptr), key_len(0), next(nullptr) {}
 
         void Init(
             const char* key, uint32_t key_len, size_t key_hash,
             std::shared_ptr<offset_allocator::OffsetAllocationHandle> handle,
             int64_t deadline_count) {
-            key_ = key;
-            key_len_ = key_len;
-            key_hash_ = (uint32_t)key_hash;
-            handle_ = std::move(handle);
-            deadline_.store(deadline_count, std::memory_order_relaxed);
-            next_.store(nullptr, std::memory_order_relaxed);
-            accessed_.store(false, std::memory_order_relaxed);
-            is_deleted_.store(false, std::memory_order_release);
+            this->key = key;
+            this->key_len = key_len;
+            this->key_hash = (uint32_t)key_hash;
+            this->handle = std::move(handle);
+            deadline.store(deadline_count, std::memory_order_relaxed);
+            next.store(nullptr, std::memory_order_relaxed);
+            accessed.store(false, std::memory_order_relaxed);
+            is_deleted.store(false, std::memory_order_release);
         }
 
         /**
-         * @brief Read handle_.
+         * @brief Read handle.
          * Caller MUST be within an EpochGuard or holding the shard mutex.
          */
         std::shared_ptr<offset_allocator::OffsetAllocationHandle> GetHandle()
             const {
-            return handle_;
+            return handle;
         }
 
         void MarkDeleted() {
-            is_deleted_.store(true, std::memory_order_release);
+            is_deleted.store(true, std::memory_order_release);
         }
 
         bool IsDeleted() const {
-            return is_deleted_.load(std::memory_order_acquire);
+            return is_deleted.load(std::memory_order_acquire);
         }
 
         bool IsExpired(int64_t now_count) const {
-            return now_count >= deadline_.load(std::memory_order_relaxed);
+            return now_count >= deadline.load(std::memory_order_relaxed);
         }
 
         bool IsActive(int64_t now) { return !IsDeleted() && !IsExpired(now); }
     };
 
     struct alignas(64) Shard {
-        mutable Mutex mtx_;
-        std::unique_ptr<std::atomic<Node*>[]> buckets_ GUARDED_BY(mtx_);
+        mutable Mutex mtx;
+        std::unique_ptr<std::atomic<Node*>[]> buckets GUARDED_BY(mtx);
 
         // Clock Eviction scanning cursor
-        std::atomic<size_t> evict_cursor_{0};
+        std::atomic<size_t> evict_cursor{0};
 
         // Shard-local Node pool manager
         struct NodeResourcePool {
-            std::unique_ptr<Node[]> storage_;
-            Node* free_head_{nullptr};
-            size_t free_count_{0};
+            std::unique_ptr<Node[]> storage;
+            Node* free_head{nullptr};
+            size_t free_count{0};
 
             void Init(size_t count) {
-                storage_ = std::make_unique<Node[]>(count);
+                storage = std::make_unique<Node[]>(count);
                 Node* prev = nullptr;
                 for (size_t i = 0; i < count; ++i) {
-                    storage_[i].next_.store(prev, std::memory_order_relaxed);
-                    prev = &storage_[i];
+                    storage[i].next.store(prev, std::memory_order_relaxed);
+                    prev = &storage[i];
                 }
-                free_head_ = prev;
-                free_count_ = count;
+                free_head = prev;
+                free_count = count;
             }
 
             Node* Pop() {
-                if (!free_head_) return nullptr;
-                Node* node = free_head_;
-                free_head_ = node->next_.load(std::memory_order_relaxed);
-                free_count_--;
+                if (!free_head) return nullptr;
+                Node* node = free_head;
+                free_head = node->next.load(std::memory_order_relaxed);
+                free_count--;
                 return node;
             }
 
             void Push(Node* node) {
                 if (!node) return;
-                node->next_.store(free_head_, std::memory_order_relaxed);
-                free_head_ = node;
-                free_count_++;
+                node->next.store(free_head, std::memory_order_relaxed);
+                free_head = node;
+                free_count++;
             }
-        } nodes_ GUARDED_BY(mtx_);
+        } nodes GUARDED_BY(mtx);
 
         // EBR Garbage Collection Queue
         struct PendingDelete {
-            Node* node_;
-            uint64_t retire_epoch_;
+            Node* node;
+            uint64_t retire_epoch;
         };
-        std::vector<PendingDelete> pending_deletes_ GUARDED_BY(mtx_);
+        std::vector<PendingDelete> pending_deletes GUARDED_BY(mtx);
 
-        std::shared_ptr<offset_allocator::OffsetAllocator> allocator_;
-        void* base_addr_ = nullptr;
-        size_t gc_skip_count_ = 0;
+        std::shared_ptr<offset_allocator::OffsetAllocator> allocator;
+        void* base_addr = nullptr;
+        size_t gc_skip_count = 0;
 
         Shard() = default;
         // Non-copyable & Non-movable (due to mutex and arrays)
@@ -336,9 +336,9 @@ class RouteCache {
         const std::vector<P2PRouteDescriptor>& remove_replicas,
         std::vector<P2PRouteDescriptor>& out);
 
-    size_t evict_(Shard& shard, size_t goal_free_count) REQUIRES(shard.mtx_);
+    size_t evict_(Shard& shard, size_t goal_free_count) REQUIRES(shard.mtx);
     void gc_loop_();
-    void sync_gc_(Shard& shard) REQUIRES(shard.mtx_);
+    void sync_gc_(Shard& shard) REQUIRES(shard.mtx);
 
     // Internal Helpers
 
@@ -349,12 +349,12 @@ class RouteCache {
                                                  uint32_t key_len);
 
     void retire_node_(Shard& shard, Node* prev, Node* node, size_t bucket_idx)
-        REQUIRES(shard.mtx_);
+        REQUIRES(shard.mtx);
 
     bool acquire_resource_(
         Shard& shard, size_t total_size, Node** out_node,
         std::optional<offset_allocator::OffsetAllocationHandle>& out_handle)
-        REQUIRES(shard.mtx_);
+        REQUIRES(shard.mtx);
 
    private:
     // Estimation of memory cost for dynamic resource allocation

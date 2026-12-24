@@ -49,7 +49,7 @@ void P2PClientManager::StopClientMonitor() {
 
 auto P2PClientManager::GetClient(const UUID& client_id)
     -> std::shared_ptr<P2PClientMeta> {
-    SharedMutexLocker lock(&clients_mutex_, shared_lock);
+    SharedMutexLocker lock(&clients_mutex_, SHARED_LOCK);
     auto it = client_metas_.find(client_id);
     if (it == client_metas_.end()) {
         return nullptr;
@@ -58,7 +58,7 @@ auto P2PClientManager::GetClient(const UUID& client_id)
 }
 
 std::vector<std::shared_ptr<P2PClientMeta>> P2PClientManager::GetAllClients() {
-    SharedMutexLocker lock(&clients_mutex_, shared_lock);
+    SharedMutexLocker lock(&clients_mutex_, SHARED_LOCK);
     std::vector<std::shared_ptr<P2PClientMeta>> clients;
     clients.reserve(client_metas_.size());
     for (const auto& [id, meta] : client_metas_) {
@@ -115,7 +115,7 @@ auto P2PClientManager::build_client_list_(P2PClientSelectionStrategy strategy)
 auto P2PClientManager::GetClientSnapshot(
     P2PClientSelectionStrategy strategy) const
     -> tl::expected<std::vector<std::shared_ptr<P2PClientMeta>>, ErrorCode> {
-    SharedMutexLocker lock(&clients_mutex_, shared_lock);
+    SharedMutexLocker lock(&clients_mutex_, SHARED_LOCK);
     auto clients = build_client_list_(strategy);
     if (!clients) {
         LOG(WARNING) << "fail to get client snapshot"
@@ -128,7 +128,7 @@ auto P2PClientManager::GetClientSnapshot(
 auto P2PClientManager::ForEachClient(P2PClientSelectionStrategy strategy,
                                      const ClientVisitor& visitor)
     -> tl::expected<void, ErrorCode> {
-    SharedMutexLocker lock(&clients_mutex_, shared_lock);
+    SharedMutexLocker lock(&clients_mutex_, SHARED_LOCK);
     auto clients = build_client_list_(strategy);
     if (!clients) {
         LOG(WARNING) << "fail to get client iterator"
@@ -140,7 +140,7 @@ auto P2PClientManager::ForEachClient(P2PClientSelectionStrategy strategy,
         if (!ret) {
             LOG(WARNING) << "client visitor returned error"
                          << ", strategy=" << strategy
-                         << ", client_id=" << client->get_client_id()
+                         << ", client_id=" << client->GetClientId()
                          << ", ret=" << ret.error();
             return tl::make_unexpected(ret.error());
         }
@@ -153,7 +153,7 @@ auto P2PClientManager::ForEachClient(P2PClientSelectionStrategy strategy,
 
 tl::expected<std::vector<std::string>, ErrorCode>
 P2PClientManager::GetAllSegments() {
-    SharedMutexLocker lock(&clients_mutex_, shared_lock);
+    SharedMutexLocker lock(&clients_mutex_, SHARED_LOCK);
     std::vector<std::string> all_segments;
     for (const auto& [id, meta] : client_metas_) {
         auto segments_res = meta->GetSegments();
@@ -172,7 +172,7 @@ P2PClientManager::GetAllSegments() {
 
 tl::expected<std::vector<std::string>, ErrorCode>
 P2PClientManager::GetClientSegments(const UUID& client_id) {
-    SharedMutexLocker lock(&clients_mutex_, shared_lock);
+    SharedMutexLocker lock(&clients_mutex_, SHARED_LOCK);
     auto it = client_metas_.find(client_id);
     if (it == client_metas_.end()) {
         LOG(WARNING) << "GetClientSegments: client not found"
@@ -196,7 +196,7 @@ P2PClientManager::GetClientSegments(const UUID& client_id) {
 
 tl::expected<std::pair<size_t, size_t>, ErrorCode>
 P2PClientManager::QuerySegments(const std::string& segment) {
-    SharedMutexLocker lock(&clients_mutex_, shared_lock);
+    SharedMutexLocker lock(&clients_mutex_, SHARED_LOCK);
     for (const auto& [id, meta] : client_metas_) {
         auto ret = meta->QuerySegments(segment);
         if (ret.has_value()) {
@@ -221,7 +221,7 @@ P2PClientManager::QuerySegments(const std::string& segment) {
 // or replace segment name with segment id
 tl::expected<UUID, ErrorCode> P2PClientManager::GetClientIdBySegmentName(
     const std::string& segment_name) {
-    SharedMutexLocker lock(&clients_mutex_, shared_lock);
+    SharedMutexLocker lock(&clients_mutex_, SHARED_LOCK);
     for (const auto& [client_id, meta] : client_metas_) {
         auto segments = meta->GetSegments();
         if (!segments.has_value()) {
@@ -240,7 +240,7 @@ tl::expected<UUID, ErrorCode> P2PClientManager::GetClientIdBySegmentName(
 
 tl::expected<std::vector<std::string>, ErrorCode> P2PClientManager::QueryIp(
     const UUID& client_id) {
-    SharedMutexLocker lock(&clients_mutex_, shared_lock);
+    SharedMutexLocker lock(&clients_mutex_, SHARED_LOCK);
     auto it = client_metas_.find(client_id);
     if (it == client_metas_.end()) {
         LOG(WARNING) << "QueryIp: client not found"
@@ -252,7 +252,7 @@ tl::expected<std::vector<std::string>, ErrorCode> P2PClientManager::QueryIp(
 
 tl::expected<P2PSegment, ErrorCode> P2PClientManager::QuerySegment(
     const UUID& client_id, const UUID& segment_id) {
-    SharedMutexLocker lock(&clients_mutex_, shared_lock);
+    SharedMutexLocker lock(&clients_mutex_, SHARED_LOCK);
     auto it = client_metas_.find(client_id);
     if (it == client_metas_.end()) {
         LOG(WARNING) << "QuerySegment: client not found"
@@ -274,7 +274,7 @@ auto P2PClientManager::RegisterClient(const P2PRegisterClientRequest& req)
     -> tl::expected<ViewVersionId, ErrorCode> {
     const auto& client_id = req.client_id;
     {
-        SharedMutexLocker lock(&clients_mutex_, shared_lock);
+        SharedMutexLocker lock(&clients_mutex_, SHARED_LOCK);
         auto it = client_metas_.find(client_id);
         if (it != client_metas_.end()) {
             LOG(WARNING) << "RegisterClient: client already exists"
@@ -332,7 +332,7 @@ auto P2PClientManager::RegisterClient(const P2PRegisterClientRequest& req)
                     });
             }
             meta->MarkRegistered();
-            P2PMasterMetricManager::instance().inc_active_clients();
+            P2PMasterMetricManager::Instance().IncActiveClients();
         }
     }
     if (!inserted) {
@@ -363,7 +363,7 @@ auto P2PClientManager::UnregisterClient(const UUID& client_id)
             return view_version_;
         }
         meta = std::move(it->second);
-        was_health = meta->get_health_state().status == P2PClientStatus::HEALTH;
+        was_health = meta->GetHealthState().status == P2PClientStatus::HEALTH;
         client_metas_.erase(it);
     }
 
@@ -375,7 +375,7 @@ auto P2PClientManager::UnregisterClient(const UUID& client_id)
     // Decrement the active gauge only if the client was still HEALTH: the
     // unhealthy path already decremented it during the status transition.
     if (was_health) {
-        P2PMasterMetricManager::instance().dec_active_clients();
+        P2PMasterMetricManager::Instance().DecActiveClients();
     }
     LOG(INFO) << "UnregisterClient: client_id=" << client_id
               << ", was_health=" << was_health;
@@ -388,7 +388,7 @@ auto P2PClientManager::Heartbeat(const P2PHeartbeatRequest& req)
     P2PHeartbeatResponse response;
     response.view_version = view_version_;
 
-    SharedMutexLocker lock(&clients_mutex_, shared_lock);
+    SharedMutexLocker lock(&clients_mutex_, SHARED_LOCK);
     auto it = client_metas_.find(client_id);
     if (it == client_metas_.end()) {
         // Client not in client_metas_: master restarted or client heartbeat
@@ -414,24 +414,24 @@ auto P2PClientManager::Heartbeat(const P2PHeartbeatRequest& req)
 
 auto P2PClientManager::QueryClientStatus(const UUID& client_id)
     -> tl::expected<P2PClientStatus, ErrorCode> {
-    SharedMutexLocker lock(&clients_mutex_, shared_lock);
+    SharedMutexLocker lock(&clients_mutex_, SHARED_LOCK);
     auto it = client_metas_.find(client_id);
     return it == client_metas_.end() ? P2PClientStatus::UNDEFINED
-                                     : it->second->get_health_state().status;
+                                     : it->second->GetHealthState().status;
 }
 
 HeartbeatTaskResult P2PClientManager::process_task_(
     const std::shared_ptr<P2PClientMeta>& client_meta,
     const HeartbeatTask& task) {
     HeartbeatTaskResult result;
-    result.type = task.type_;
-    switch (task.type_) {
+    result.type = task.type;
+    switch (task.type) {
         case HeartbeatTaskType::SYNC_SEGMENT_META: {
-            const auto* param = std::get_if<SyncSegmentMetaParam>(&task.param_);
+            const auto* param = std::get_if<SyncSegmentMetaParam>(&task.param);
             if (!param) {
                 result.error = ErrorCode::INVALID_PARAMS;
                 LOG(ERROR) << "SYNC_SEGMENT_META: invalid param"
-                           << ", client_id=" << client_meta->get_client_id();
+                           << ", client_id=" << client_meta->GetClientId();
                 break;
             }
             auto sync_res =
@@ -442,7 +442,7 @@ HeartbeatTaskResult P2PClientManager::process_task_(
                     // result.error means the task is failed.
                     // here just sub task error, don't affect task result.
                     LOG(ERROR) << "fail to update segment usages"
-                               << ", client_id=" << client_meta->get_client_id()
+                               << ", client_id=" << client_meta->GetClientId()
                                << ", segment_id=" << sub.segment_id
                                << ", error=" << sub.error;
                 }
@@ -450,23 +450,22 @@ HeartbeatTaskResult P2PClientManager::process_task_(
             break;
         }
         case HeartbeatTaskType::SYNC_CLIENT_METRIC: {
-            const auto* param =
-                std::get_if<SyncClientMetricParam>(&task.param_);
+            const auto* param = std::get_if<SyncClientMetricParam>(&task.param);
             if (!param) {
                 result.error = ErrorCode::INVALID_PARAMS;
                 LOG(ERROR) << "SYNC_CLIENT_METRIC: invalid param"
-                           << ", client_id=" << client_meta->get_client_id();
+                           << ", client_id=" << client_meta->GetClientId();
                 break;
             }
-            P2PMasterMetricManager::instance().UpdateClientMetrics(
-                client_meta->get_client_id(), param->snapshot);
+            P2PMasterMetricManager::Instance().UpdateClientMetrics(
+                client_meta->GetClientId(), param->snapshot);
             break;
         }
         default:
             result.error = ErrorCode::NOT_IMPLEMENTED;
             LOG(WARNING) << "unsupported heartbeat task"
-                         << ", client_id=" << client_meta->get_client_id()
-                         << ", task_type=" << static_cast<int>(task.type_);
+                         << ", client_id=" << client_meta->GetClientId()
+                         << ", task_type=" << static_cast<int>(task.type);
             break;
     }
     return result;
@@ -485,7 +484,7 @@ void P2PClientManager::client_monitor_func_() {
 
     // Phase 1: Check health status.
     {
-        SharedMutexLocker lock(&clients_mutex_, shared_lock);
+        SharedMutexLocker lock(&clients_mutex_, SHARED_LOCK);
         for (const auto& [client_id, meta] : client_metas_) {
             auto [old_status, new_status] = meta->CheckHealth();
             if (old_status != new_status &&
@@ -510,7 +509,7 @@ void P2PClientManager::client_monitor_func_() {
     if (!newly_crashed.empty()) {
         SharedMutexLocker lock(&clients_mutex_);
         for (const auto& meta : newly_crashed) {
-            auto it = client_metas_.find(meta->get_client_id());
+            auto it = client_metas_.find(meta->GetClientId());
             if (it != client_metas_.end() && it->second == meta) {
                 client_metas_.erase(it);
             }

@@ -49,11 +49,11 @@ class ClientBufferTest : public ::testing::Test {
     // Helper function to verify buffer handle properties
     void verify_buffer_handle_(const BufferHandle& handle,
                                size_t expected_size) {
-        EXPECT_NE(handle.ptr(), nullptr);
+        EXPECT_NE(handle.Ptr(), nullptr);
         EXPECT_EQ(handle.size(), expected_size);
 
         // Verify memory is usable by writing and reading
-        void* ptr = handle.ptr();
+        void* ptr = handle.Ptr();
         std::memset(ptr, 0xAB, expected_size);
 
         // Verify the written data
@@ -73,10 +73,10 @@ class ClientBufferTest : public ::testing::Test {
 
 // Test allocator zero size
 TEST_F(ClientBufferTest, ZeroSizeAllocator) {
-    auto allocator = ClientBufferAllocator::create(0);
+    auto allocator = ClientBufferAllocator::Create(0);
     EXPECT_NE(allocator, nullptr);
 
-    auto handle_opt = allocator->allocate(1024);
+    auto handle_opt = allocator->Allocate(1024);
     EXPECT_FALSE(handle_opt.has_value());
 }
 
@@ -84,29 +84,29 @@ TEST_F(ClientBufferTest, ExternalPoolRejectsInvalidExtents) {
     char buffer[64];
     auto* high =
         reinterpret_cast<void*>(std::numeric_limits<uintptr_t>::max() - 15);
-    for (const auto& result : {ClientBufferAllocator::create(nullptr, 1),
-                               ClientBufferAllocator::create(buffer, 0),
-                               ClientBufferAllocator::create(high, 32)}) {
+    for (const auto& result : {ClientBufferAllocator::Create(nullptr, 1),
+                               ClientBufferAllocator::Create(buffer, 0),
+                               ClientBufferAllocator::Create(high, 32)}) {
         ASSERT_FALSE(result);
         EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
     }
-    auto pool = ClientBufferAllocator::create(buffer, sizeof(buffer));
+    auto pool = ClientBufferAllocator::Create(buffer, sizeof(buffer));
     ASSERT_TRUE(pool);
-    EXPECT_FALSE((*pool)->allocate(std::numeric_limits<size_t>::max()));
-    auto all = (*pool)->allocate(sizeof(buffer));
+    EXPECT_FALSE((*pool)->Allocate(std::numeric_limits<size_t>::max()));
+    auto all = (*pool)->Allocate(sizeof(buffer));
     ASSERT_TRUE(all);
-    EXPECT_EQ(all->ptr(), buffer);
+    EXPECT_EQ(all->Ptr(), buffer);
 }
 
 // A caller-owned RDMA buffer is neither advised nor unmapped.
 TEST_F(ClientBufferTest, RdmaExternalBufferRetainsCallerOwnership) {
     std::vector<unsigned char> storage(3 * SZ_2MB + 64, 0x5a);
     {
-        auto allocator = ClientBufferAllocator::create(storage.data(),
+        auto allocator = ClientBufferAllocator::Create(storage.data(),
                                                        storage.size(), "rdma")
                              .value();
         ASSERT_NE(allocator, nullptr);
-        EXPECT_EQ(allocator->getBase(), storage.data());
+        EXPECT_EQ(allocator->GetBase(), storage.data());
     }
     std::memset(storage.data(), 0xa5, storage.size());
     EXPECT_EQ(storage.front(), 0xa5);
@@ -114,18 +114,18 @@ TEST_F(ClientBufferTest, RdmaExternalBufferRetainsCallerOwnership) {
 }
 
 TEST_F(ClientBufferTest, MappedPoolKeepsPaddingPrivateUntilLastHandle) {
-    if (get_hugepage_size_from_env() != 0) {
+    if (GetHugepageSizeFromEnv() != 0) {
         GTEST_SKIP() << "This test uses a regular-page mapping";
     }
     const size_t page = getpagesize();
     const size_t requested = page + 64;
-    auto pool = ClientBufferAllocator::create(requested, "tcp", true);
+    auto pool = ClientBufferAllocator::Create(requested, "tcp", true);
     ASSERT_EQ(pool->size(), requested);
     EXPECT_EQ(mapped_size_(*pool), 2 * page);
-    EXPECT_FALSE(pool->allocate(requested + 1));
-    auto handle = pool->allocate(64);
+    EXPECT_FALSE(pool->Allocate(requested + 1));
+    auto handle = pool->Allocate(64);
     ASSERT_TRUE(handle);
-    void* base = pool->getBase();
+    void* base = pool->GetBase();
     pool.reset();
 
     unsigned char state;
@@ -140,7 +140,7 @@ TEST_F(ClientBufferTest, MultipleAllocations) {
     const size_t alloc_size = 64 * 1024;     // 64KB per allocation
     const int num_allocations = 8;           // Total: 512KB
 
-    auto allocator = ClientBufferAllocator::create(buffer_size);
+    auto allocator = ClientBufferAllocator::Create(buffer_size);
     ASSERT_NE(allocator, nullptr);
 
     std::vector<BufferHandle> handles;
@@ -148,7 +148,7 @@ TEST_F(ClientBufferTest, MultipleAllocations) {
 
     // Allocate multiple blocks
     for (int i = 0; i < num_allocations; ++i) {
-        auto handle_opt = allocator->allocate(alloc_size);
+        auto handle_opt = allocator->Allocate(alloc_size);
         ASSERT_TRUE(handle_opt.has_value()) << "Failed to allocate block " << i;
 
         BufferHandle handle = std::move(handle_opt.value());
@@ -158,7 +158,7 @@ TEST_F(ClientBufferTest, MultipleAllocations) {
 
     // Verify all handles are still valid
     for (const auto& handle : handles) {
-        EXPECT_NE(handle.ptr(), nullptr);
+        EXPECT_NE(handle.Ptr(), nullptr);
         EXPECT_EQ(handle.size(), alloc_size);
     }
 
@@ -169,11 +169,11 @@ TEST_F(ClientBufferTest, MultipleAllocations) {
 TEST_F(ClientBufferTest, AllocationTooLarge) {
     const size_t buffer_size = 1024 * 1024;  // 1MB
 
-    auto allocator = ClientBufferAllocator::create(buffer_size);
+    auto allocator = ClientBufferAllocator::Create(buffer_size);
     ASSERT_NE(allocator, nullptr);
 
     // Try to allocate more than the total buffer size
-    auto handle_opt = allocator->allocate(buffer_size + 1);
+    auto handle_opt = allocator->Allocate(buffer_size + 1);
     EXPECT_FALSE(handle_opt.has_value());
 }
 
@@ -181,11 +181,11 @@ TEST_F(ClientBufferTest, AllocationTooLarge) {
 TEST_F(ClientBufferTest, ZeroSizeAllocation) {
     const size_t buffer_size = 1024 * 1024;  // 1MB
 
-    auto allocator = ClientBufferAllocator::create(buffer_size);
+    auto allocator = ClientBufferAllocator::Create(buffer_size);
     ASSERT_NE(allocator, nullptr);
 
     // Try to allocate zero bytes
-    auto handle_opt = allocator->allocate(0);
+    auto handle_opt = allocator->Allocate(0);
     EXPECT_FALSE(handle_opt.has_value());
 }
 
@@ -193,19 +193,19 @@ TEST_F(ClientBufferTest, ZeroSizeAllocation) {
 TEST_F(ClientBufferTest, SmallAllocation) {
     const size_t buffer_size = 1024 * 1024;  // 1MB
 
-    auto allocator = ClientBufferAllocator::create(buffer_size);
+    auto allocator = ClientBufferAllocator::Create(buffer_size);
     ASSERT_NE(allocator, nullptr);
 
     // Allocate just 1 byte
-    auto handle_opt = allocator->allocate(1);
+    auto handle_opt = allocator->Allocate(1);
     ASSERT_TRUE(handle_opt.has_value());
 
     BufferHandle handle = std::move(handle_opt.value());
-    EXPECT_NE(handle.ptr(), nullptr);
+    EXPECT_NE(handle.Ptr(), nullptr);
     EXPECT_EQ(handle.size(), 1);
 
     // Verify we can write and read the single byte
-    uint8_t* ptr = static_cast<uint8_t*>(handle.ptr());
+    uint8_t* ptr = static_cast<uint8_t*>(handle.Ptr());
     *ptr = 0xFF;
     EXPECT_EQ(*ptr, 0xFF);
 }
@@ -215,25 +215,25 @@ TEST_F(ClientBufferTest, BufferHandleMoveConstructor) {
     const size_t buffer_size = 1024 * 1024;  // 1MB
     const size_t alloc_size = 1024;
 
-    auto allocator = ClientBufferAllocator::create(buffer_size);
+    auto allocator = ClientBufferAllocator::Create(buffer_size);
     ASSERT_NE(allocator, nullptr);
 
-    auto handle_opt = allocator->allocate(alloc_size);
+    auto handle_opt = allocator->Allocate(alloc_size);
     ASSERT_TRUE(handle_opt.has_value());
 
     BufferHandle handle1 = std::move(handle_opt.value());
-    void* original_ptr = handle1.ptr();
+    void* original_ptr = handle1.Ptr();
     size_t original_size = handle1.size();
 
     // Move construct handle2 from handle1
     BufferHandle handle2 = std::move(handle1);
 
     // handle2 should have the original properties
-    EXPECT_EQ(handle2.ptr(), original_ptr);
+    EXPECT_EQ(handle2.Ptr(), original_ptr);
     EXPECT_EQ(handle2.size(), original_size);
 
     // handle1 should be invalid after move
-    EXPECT_EQ(handle1.ptr(), nullptr);
+    EXPECT_EQ(handle1.Ptr(), nullptr);
     EXPECT_EQ(handle1.size(), 0);
 
     // Verify memory is still usable through handle2
@@ -245,23 +245,23 @@ TEST_F(ClientBufferTest, SplitIntoSlices) {
     const size_t buffer_size = 1024 * 1024;  // 1MB
     const size_t alloc_size = 100 * 1024;    // 100KB
 
-    auto allocator = ClientBufferAllocator::create(buffer_size);
+    auto allocator = ClientBufferAllocator::Create(buffer_size);
     ASSERT_NE(allocator, nullptr);
 
-    auto handle_opt = allocator->allocate(alloc_size);
+    auto handle_opt = allocator->Allocate(alloc_size);
     ASSERT_TRUE(handle_opt.has_value());
 
     BufferHandle handle = std::move(handle_opt.value());
 
     // Test split_into_slices
-    auto slices = split_into_slices(handle);
+    auto slices = SplitIntoSlices(handle);
 
     // Verify slices cover the entire buffer
     size_t total_slice_size = 0;
     for (const auto& slice : slices) {
         EXPECT_NE(slice.ptr, nullptr);
         EXPECT_GT(slice.size, 0);
-        EXPECT_LE(slice.size, kMaxSliceSize);
+        EXPECT_LE(slice.size, MAX_SLICE_SIZE);
         total_slice_size += slice.size;
     }
 
@@ -284,19 +284,19 @@ TEST_F(ClientBufferTest, SplitIntoSlicesSmallBuffer) {
     const size_t buffer_size = 1024 * 1024;  // 1MB
     const size_t alloc_size = 64;  // 64 bytes - smaller than kMaxSliceSize
 
-    auto allocator = ClientBufferAllocator::create(buffer_size);
+    auto allocator = ClientBufferAllocator::Create(buffer_size);
     ASSERT_NE(allocator, nullptr);
 
-    auto handle_opt = allocator->allocate(alloc_size);
+    auto handle_opt = allocator->Allocate(alloc_size);
     ASSERT_TRUE(handle_opt.has_value());
 
     BufferHandle handle = std::move(handle_opt.value());
 
-    auto slices = split_into_slices(handle);
+    auto slices = SplitIntoSlices(handle);
 
     // Should have exactly one slice for small buffer
     EXPECT_EQ(slices.size(), 1);
-    EXPECT_EQ(slices[0].ptr, handle.ptr());
+    EXPECT_EQ(slices[0].ptr, handle.Ptr());
     EXPECT_EQ(slices[0].size, alloc_size);
 }
 
@@ -304,21 +304,21 @@ TEST_F(ClientBufferTest, SplitIntoSlicesSmallBuffer) {
 TEST_F(ClientBufferTest, SplitIntoSlicesPtrLength) {
     const size_t buffer_size = 1024 * 1024;  // 1MB
     const size_t alloc_size = 300 * 1024;    // 300KB
-    auto allocator = ClientBufferAllocator::create(buffer_size);
+    auto allocator = ClientBufferAllocator::Create(buffer_size);
     ASSERT_NE(allocator, nullptr);
 
-    auto handle_opt = allocator->allocate(alloc_size);
+    auto handle_opt = allocator->Allocate(alloc_size);
     ASSERT_TRUE(handle_opt.has_value());
     BufferHandle handle = std::move(handle_opt.value());
-    void* buffer_ptr = handle.ptr();
+    void* buffer_ptr = handle.Ptr();
     size_t length = handle.size();
-    auto slices = split_into_slices(buffer_ptr, length);
+    auto slices = SplitIntoSlices(buffer_ptr, length);
     // Verify slices cover the entire buffer
     size_t total_slice_size = 0;
     for (const auto& slice : slices) {
         EXPECT_NE(slice.ptr, nullptr);
         EXPECT_GT(slice.size, 0);
-        EXPECT_LE(slice.size, kMaxSliceSize);
+        EXPECT_LE(slice.size, MAX_SLICE_SIZE);
         total_slice_size += slice.size;
     }
     EXPECT_EQ(total_slice_size, alloc_size);
@@ -330,7 +330,7 @@ TEST_F(ClientBufferTest, MemoryExhaustion) {
         64 * 1024;  // 64KB - small buffer for quick exhaustion
     const size_t alloc_size = 8 * 1024;  // 8KB per allocation
 
-    auto allocator = ClientBufferAllocator::create(buffer_size);
+    auto allocator = ClientBufferAllocator::Create(buffer_size);
     ASSERT_NE(allocator, nullptr);
 
     std::vector<BufferHandle> handles;
@@ -338,7 +338,7 @@ TEST_F(ClientBufferTest, MemoryExhaustion) {
     // Allocate until we run out of space
     int successful_allocations = 0;
     for (int i = 0; i < 10; ++i) {  // Try more than should fit
-        auto handle_opt = allocator->allocate(alloc_size);
+        auto handle_opt = allocator->Allocate(alloc_size);
         if (handle_opt.has_value()) {
             handles.push_back(std::move(handle_opt.value()));
             successful_allocations++;
@@ -351,14 +351,14 @@ TEST_F(ClientBufferTest, MemoryExhaustion) {
     EXPECT_EQ(successful_allocations, 8);
 
     // Try one more allocation - should fail
-    auto final_handle_opt = allocator->allocate(alloc_size);
+    auto final_handle_opt = allocator->Allocate(alloc_size);
     EXPECT_FALSE(final_handle_opt.has_value());
 
     // Free one allocation
     handles.pop_back();
 
     // Now allocation should succeed again
-    auto new_handle_opt = allocator->allocate(alloc_size);
+    auto new_handle_opt = allocator->Allocate(alloc_size);
     EXPECT_TRUE(new_handle_opt.has_value());
 }
 

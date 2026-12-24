@@ -29,13 +29,13 @@ namespace mooncake {
 
 struct P2PHotStandbyConfig {
     std::string cluster_id;
-    OpLogStoreType oplog_store_type{kDefaultOpLogStoreType};
-    std::string oplog_store_root_dir{kDefaultOpLogRootDir};
+    OpLogStoreType oplog_store_type{DEFAULT_OP_LOG_STORE_TYPE};
+    std::string oplog_store_root_dir{DEFAULT_OP_LOG_ROOT_DIR};
     std::string redis_endpoint;
     std::string redis_username;
     std::string redis_password;
     int redis_db_index{0};
-    int oplog_poll_interval_ms{kDefaultOpLogPollIntervalMs};
+    int oplog_poll_interval_ms{DEFAULT_OP_LOG_POLL_INTERVAL_MS};
     size_t oplog_pending_max_entries{1000};
     size_t oplog_poll_batch_size{1000};
     int reconnect_initial_backoff_ms{100};

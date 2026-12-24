@@ -29,9 +29,9 @@ struct P2PMasterClientMetric {
     ylt::metric::hybrid_counter_1t rpc_count;
     ylt::metric::hybrid_histogram_1t rpc_latency;
 
-    void serialize(std::string& str);
+    void Serialize(std::string& str);
 
-    std::string summary_metrics();
+    std::string SummaryMetrics();
 };
 
 // Read/write data metrics (per single-op dimension)
@@ -55,8 +55,8 @@ struct DataMetric {
     explicit DataMetric(const std::string& prefix,
                         const std::map<std::string, std::string>& labels = {});
 
-    void serialize(std::string& str);
-    std::string summary_metrics();
+    void Serialize(std::string& str);
+    std::string SummaryMetrics();
 
     void RecordGet(int64_t elapsed_us, ErrorCode err, uint64_t bytes);
 
@@ -74,8 +74,8 @@ struct RequestMetric : public DataMetric {
         const std::string& prefix,
         const std::map<std::string, std::string>& labels = {});
 
-    void serialize(std::string& str);
-    std::string summary_metrics();
+    void Serialize(std::string& str);
+    std::string SummaryMetrics();
 };
 
 // Remote data metrics = DataMetric + retry counters (retries only happen on
@@ -88,8 +88,8 @@ struct RemoteRequestMetric : public DataMetric {
         const std::string& prefix,
         const std::map<std::string, std::string>& labels = {});
 
-    void serialize(std::string& str);
-    std::string summary_metrics();
+    void Serialize(std::string& str);
+    std::string SummaryMetrics();
 };
 
 // Rollback metrics (WriteRevoke / UnPinKey).
@@ -108,8 +108,8 @@ struct RollbackMetric {
         const std::string& prefix,
         const std::map<std::string, std::string>& labels = {});
 
-    void serialize(std::string& str);
-    std::string summary_metrics();
+    void Serialize(std::string& str);
+    std::string SummaryMetrics();
 };
 
 // Per-RPC metrics for peer incoming handlers.
@@ -123,8 +123,8 @@ struct RpcHandlerMetric {
                      const std::string& rpc_name,
                      const std::map<std::string, std::string>& labels = {});
 
-    void serialize(std::string& str);
-    std::string summary_line(const std::string& display_name);
+    void Serialize(std::string& str);
+    std::string SummaryLine(const std::string& display_name);
 };
 
 // Read-semantics peer RPC metrics (ReadRemoteData, PinKey).
@@ -136,8 +136,8 @@ struct ReadRpcHandlerMetric : RpcHandlerMetric {
                          const std::string& rpc_name,
                          const std::map<std::string, std::string>& labels = {});
 
-    void serialize(std::string& str);
-    std::string summary_line(const std::string& display_name);
+    void Serialize(std::string& str);
+    std::string SummaryLine(const std::string& display_name);
 };
 
 struct PeerRequestMetrics {
@@ -155,8 +155,8 @@ struct PeerRequestMetrics {
         const std::string& prefix = "mooncake_p2p_peer",
         const std::map<std::string, std::string>& labels = {});
 
-    void serialize(std::string& str);
-    std::string summary_metrics();
+    void Serialize(std::string& str);
+    std::string SummaryMetrics();
 };
 
 // Per-tier storage metrics (key count / capacity / current usage).
@@ -222,8 +222,8 @@ struct TierMetric {
     // counted on the source tier.
     void OnMoved(const UUID& source_tier, const UUID& dest_tier);
 
-    void serialize(std::string& str);
-    std::string summary_metrics();
+    void Serialize(std::string& str);
+    std::string SummaryMetrics();
 
    private:
     struct TierEntry {
@@ -256,8 +256,8 @@ struct KeyRetentionMetric {
     void OnKeyRemoved(std::chrono::steady_clock::time_point birth);
 
     KeyRetentionSnapshot Snapshot();
-    void serialize(std::string& str);
-    std::string summary_metrics();
+    void Serialize(std::string& str);
+    std::string SummaryMetrics();
 
    private:
     void collect_buckets_(std::vector<int64_t>& live_age_buckets,
@@ -350,8 +350,8 @@ struct P2PClientMetric {
 
     ClientMetricSnapshot BuildSyncSnapshot();
 
-    void serialize(std::string& str);
-    std::string summary_metrics();
+    void Serialize(std::string& str);
+    std::string SummaryMetrics();
 
    private:
     std::jthread metrics_reporting_thread_;

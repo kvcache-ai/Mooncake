@@ -118,7 +118,7 @@ class InProcP2PMaster {
             }
 
             wrapped_ = std::make_unique<P2PMasterRpcService>(wms_cfg);
-            if (!wrapped_->init()) {
+            if (!wrapped_->Init()) {
                 Stop();
                 return false;
             }

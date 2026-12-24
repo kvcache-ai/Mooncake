@@ -92,10 +92,10 @@ class LeaseManagerTest : public ::testing::Test {
         ASSERT_TRUE(pool_->Init().has_value());
 
         registry_ = BlockRegistry(BlockRegistryConfig{});
-        index_ = CreateBlockIndex(BlockIndexConfig{}, generate_uuid(),
+        index_ = CreateBlockIndex(BlockIndexConfig{}, GenerateUuid(),
                                   pool_->Capacity())
                      .value();
-        replica_index_ = CreateBlockIndex(BlockIndexConfig{}, generate_uuid(),
+        replica_index_ = CreateBlockIndex(BlockIndexConfig{}, GenerateUuid(),
                                           pool_->Capacity())
                              .value();
         leases_ = std::make_unique<LeaseManager>(config_(), clock_,
@@ -238,7 +238,7 @@ TEST_F(LeaseManagerTest,
             // Allocation happens only on this side of a successful claim.
             allocate_calls.fetch_add(1, std::memory_order_relaxed);
             auto attached = leases_->AttachPendingWriteTransaction(
-                TEST_KEY, token.value(), generate_uuid(), make_transaction_());
+                TEST_KEY, token.value(), GenerateUuid(), make_transaction_());
             EXPECT_TRUE(attached.has_value());
         });
     }
@@ -274,7 +274,7 @@ TEST_F(LeaseManagerTest, ExpiredClaimIsReplacedAndItsBlockReleased) {
     ASSERT_TRUE(first.has_value());
     ASSERT_TRUE(leases_
                     ->AttachPendingWriteTransaction(TEST_KEY, first.value(),
-                                                    generate_uuid(),
+                                                    GenerateUuid(),
                                                     make_transaction_())
                     .has_value());
     ASSERT_GT(pool_->Usage(), 0u);
@@ -309,7 +309,7 @@ TEST_F(LeaseManagerTest, HasPendingWriteFollowsTheClockNotTableMembership) {
 TEST_F(LeaseManagerTest, AttachBindsTheTransactionToTheMatchingClaim) {
     auto token = leases_->ReservePendingWrite(TEST_KEY, deadline_(LEASE));
     ASSERT_TRUE(token.has_value());
-    const UUID tiler_id = generate_uuid();
+    const UUID tiler_id = GenerateUuid();
 
     ASSERT_TRUE(leases_
                     ->AttachPendingWriteTransaction(
@@ -333,7 +333,7 @@ TEST_F(LeaseManagerTest, AttachOnAnUnknownKeyRejectsAndReleasesTheTransaction) {
     const size_t usage_before = pool_->Usage();
 
     auto attached = leases_->AttachPendingWriteTransaction(
-        OTHER_KEY, generate_uuid(), generate_uuid(), make_transaction_());
+        OTHER_KEY, GenerateUuid(), GenerateUuid(), make_transaction_());
     ASSERT_FALSE(attached.has_value());
     EXPECT_EQ(attached.error(), ErrorCode::INVALID_WRITE);
     EXPECT_EQ(pool_->Usage(), usage_before);
@@ -345,7 +345,7 @@ TEST_F(LeaseManagerTest, AttachWithAForeignTokenReleasesTheTransaction) {
     const size_t usage_before = pool_->Usage();
 
     auto attached = leases_->AttachPendingWriteTransaction(
-        TEST_KEY, generate_uuid(), generate_uuid(), make_transaction_());
+        TEST_KEY, GenerateUuid(), GenerateUuid(), make_transaction_());
     ASSERT_FALSE(attached.has_value());
     EXPECT_EQ(attached.error(), ErrorCode::INVALID_WRITE);
     EXPECT_EQ(pool_->Usage(), usage_before);
@@ -353,7 +353,7 @@ TEST_F(LeaseManagerTest, AttachWithAForeignTokenReleasesTheTransaction) {
     // The claim itself is untouched by the intruder.
     EXPECT_TRUE(leases_
                     ->AttachPendingWriteTransaction(TEST_KEY, token.value(),
-                                                    generate_uuid(),
+                                                    GenerateUuid(),
                                                     make_transaction_())
                     .has_value());
 }
@@ -364,7 +364,7 @@ TEST_F(LeaseManagerTest, AttachRejectsAnExpiredClaimBeforeTheScannerRuns) {
     clock_->Advance(LEASE + 1ms);
 
     auto attached = leases_->AttachPendingWriteTransaction(
-        TEST_KEY, *token, generate_uuid(), make_transaction_());
+        TEST_KEY, *token, GenerateUuid(), make_transaction_());
     ASSERT_FALSE(attached.has_value());
     EXPECT_EQ(attached.error(), ErrorCode::LEASE_EXPIRED);
     EXPECT_EQ(pool_->Usage(), 0u);
@@ -373,7 +373,7 @@ TEST_F(LeaseManagerTest, AttachRejectsAnExpiredClaimBeforeTheScannerRuns) {
 TEST_F(LeaseManagerTest, DetachedTransactionSurvivesExpiryAndCannotReattach) {
     auto token = leases_->ReservePendingWrite(TEST_KEY, deadline_(LEASE));
     ASSERT_TRUE(token.has_value());
-    const UUID tiler_id = generate_uuid();
+    const UUID tiler_id = GenerateUuid();
     ASSERT_TRUE(leases_
                     ->AttachPendingWriteTransaction(TEST_KEY, *token, tiler_id,
                                                     make_transaction_())
@@ -411,7 +411,7 @@ TEST_F(LeaseManagerTest,
 }
 
 TEST_F(LeaseManagerTest, TakeReportsObjectNotFoundWhenTheKeyWasNeverClaimed) {
-    auto taken = leases_->TakePendingWrite(TEST_KEY, generate_uuid());
+    auto taken = leases_->TakePendingWrite(TEST_KEY, GenerateUuid());
     ASSERT_FALSE(taken.has_value());
     EXPECT_EQ(taken.error(), ErrorCode::OBJECT_NOT_FOUND);
 }
@@ -421,7 +421,7 @@ TEST_F(LeaseManagerTest, TakeReportsLeaseExpiredPastTheDeadlineAndDropsIt) {
     ASSERT_TRUE(token.has_value());
     ASSERT_TRUE(leases_
                     ->AttachPendingWriteTransaction(TEST_KEY, token.value(),
-                                                    generate_uuid(),
+                                                    GenerateUuid(),
                                                     make_transaction_())
                     .has_value());
     const size_t usage_with_block = pool_->Usage();
@@ -441,7 +441,7 @@ TEST_F(LeaseManagerTest, TakeReportsInvalidWriteOnMismatchAndKeepsTheClaim) {
     auto token = leases_->ReservePendingWrite(TEST_KEY, deadline_(LEASE));
     ASSERT_TRUE(token.has_value());
 
-    auto taken = leases_->TakePendingWrite(TEST_KEY, generate_uuid());
+    auto taken = leases_->TakePendingWrite(TEST_KEY, GenerateUuid());
     ASSERT_FALSE(taken.has_value());
     EXPECT_EQ(taken.error(), ErrorCode::INVALID_WRITE);
     // A wrong token must not revoke the rightful writer's claim.
@@ -557,7 +557,7 @@ TEST_F(LeaseManagerTest, UnpinRejectsATokenThatBelongsToAnotherKey) {
 
 // UnPin retries succeed after the last reference has gone.
 TEST_F(LeaseManagerTest, UnpinOfAnUnknownTokenIsIdempotentSuccess) {
-    EXPECT_TRUE(leases_->Unpin(TEST_KEY, generate_uuid()).has_value());
+    EXPECT_TRUE(leases_->Unpin(TEST_KEY, GenerateUuid()).has_value());
 
     auto block = make_visible_block_(TEST_KEY);
     ASSERT_TRUE(static_cast<bool>(block));
@@ -625,7 +625,7 @@ TEST_F(LeaseManagerTest, StopAndDrainClearsRecordsAndTokenIndexTogether) {
     ASSERT_TRUE(token.has_value());
     ASSERT_TRUE(leases_
                     ->AttachPendingWriteTransaction(OTHER_KEY, token.value(),
-                                                    generate_uuid(),
+                                                    GenerateUuid(),
                                                     make_transaction_())
                     .has_value());
     ASSERT_GT(pool_->Usage(), usage_without_transaction);

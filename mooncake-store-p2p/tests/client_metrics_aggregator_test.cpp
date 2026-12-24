@@ -75,22 +75,22 @@ class ClientMetricsAggregatorTest : public ::testing::Test {
     void SetUp() override {
         google::InitGoogleLogging("ClientMetricsAggregatorTest");
         FLAGS_logtostderr = 1;
-        P2PMasterMetricManager::instance().reset_all_metrics();
+        P2PMasterMetricManager::Instance().ResetAllMetrics();
     }
 
     void TearDown() override { google::ShutdownGoogleLogging(); }
 
     static std::string serialize_() {
-        return P2PMasterMetricManager::instance().serialize_metrics();
+        return P2PMasterMetricManager::Instance().SerializeMetrics();
     }
 
     static void update_(const UUID& client_id,
                         const ClientMetricSnapshot& snap) {
-        P2PMasterMetricManager::instance().UpdateClientMetrics(client_id, snap);
+        P2PMasterMetricManager::Instance().UpdateClientMetrics(client_id, snap);
     }
 
     static void remove_(const UUID& client_id) {
-        P2PMasterMetricManager::instance().OnClientRemoved(client_id);
+        P2PMasterMetricManager::Instance().OnClientRemoved(client_id);
     }
 };
 
@@ -197,25 +197,25 @@ TEST_F(ClientMetricsAggregatorTest, DuplicateAndLateRemovalReports) {
 
 TEST_F(ClientMetricsAggregatorTest, RemovalBaselineIsPerRegistration) {
     const UUID client{1, 1};
-    auto& metrics = P2PMasterMetricManager::instance();
+    auto& metrics = P2PMasterMetricManager::Instance();
     auto snap = MakeSnapshot();
     snap.removals.remove = {100, 2};
     update_(client, snap);
     remove_(client);
-    EXPECT_EQ(metrics.get_remove_requests(), 100);
-    EXPECT_EQ(metrics.get_remove_failures(), 2);
+    EXPECT_EQ(metrics.GetRemoveRequests(), 100);
+    EXPECT_EQ(metrics.GetRemoveFailures(), 2);
 
     // Unregistering drops the baseline but retains the master's counters.
     snap.removals.remove = {105, 3};
     update_(client, snap);
-    EXPECT_EQ(metrics.get_remove_requests(), 205);
-    EXPECT_EQ(metrics.get_remove_failures(), 5);
+    EXPECT_EQ(metrics.GetRemoveRequests(), 205);
+    EXPECT_EQ(metrics.GetRemoveFailures(), 5);
 
     // A fresh master also counts the first report in full.
-    metrics.reset_all_metrics();
+    metrics.ResetAllMetrics();
     update_(client, snap);
-    EXPECT_EQ(metrics.get_remove_requests(), 105);
-    EXPECT_EQ(metrics.get_remove_failures(), 3);
+    EXPECT_EQ(metrics.GetRemoveRequests(), 105);
+    EXPECT_EQ(metrics.GetRemoveFailures(), 3);
 }
 
 TEST_F(ClientMetricsAggregatorTest, InvalidRemovalsDoNotBlockOtherMetrics) {
@@ -326,7 +326,7 @@ TEST_F(ClientMetricsAggregatorTest, SummaryContent) {
     update_(client, second);
 
     const std::string summary =
-        P2PMasterMetricManager::instance().get_summary_string();
+        P2PMasterMetricManager::Instance().GetSummaryString();
     EXPECT_NE(summary.find("Cluster Data Plane: "), std::string::npos);
     // hit_rate = 160 / (160 + 30) = 84.2%.
     EXPECT_NE(summary.find("Get(total): requests=200, hits=160, misses=30, "
@@ -359,7 +359,7 @@ TEST_F(ClientMetricsAggregatorTest, SummaryContent) {
 
 TEST_F(ClientMetricsAggregatorTest, SummaryNoData) {
     const std::string summary =
-        P2PMasterMetricManager::instance().get_summary_string();
+        P2PMasterMetricManager::Instance().GetSummaryString();
     // hit_rate is omitted when there is no data.
     EXPECT_NE(summary.find("Cluster Data Plane: Get(total): requests=0"),
               std::string::npos);
@@ -398,7 +398,7 @@ TEST_F(ClientMetricsAggregatorTest, ConcurrentUpdateSerializeAndRemove) {
     std::thread reader([&]() {
         while (!stop.load(std::memory_order_relaxed)) {
             (void)serialize_();
-            (void)P2PMasterMetricManager::instance().get_summary_string();
+            (void)P2PMasterMetricManager::Instance().GetSummaryString();
             std::this_thread::yield();
         }
     });
@@ -519,7 +519,7 @@ TEST_F(ClientMetricsAggregatorTest, RetentionLiveAgeHistogramFromBuckets) {
               std::string::npos);
     // Summary quantiles are interpolated from the merged buckets on the fly.
     const std::string summary =
-        P2PMasterMetricManager::instance().get_summary_string();
+        P2PMasterMetricManager::Instance().GetSummaryString();
     EXPECT_NE(summary.find("Retention: live=4, removed=6"), std::string::npos);
 }
 
@@ -669,7 +669,7 @@ TEST_F(ClientMetricsAggregatorTest, RetentionSerializeAndSummary) {
               std::string::npos);
 
     const std::string summary =
-        P2PMasterMetricManager::instance().get_summary_string();
+        P2PMasterMetricManager::Instance().GetSummaryString();
     EXPECT_NE(summary.find("Retention: live=2, removed=2"), std::string::npos);
 }
 

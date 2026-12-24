@@ -18,7 +18,7 @@ class P2PMasterMetricsTest : public ::testing::Test {
     void SetUp() override {
         google::InitGoogleLogging("P2PMasterMetricsTest");
         FLAGS_logtostderr = true;
-        P2PMasterMetricManager::instance().reset_all_metrics();
+        P2PMasterMetricManager::Instance().ResetAllMetrics();
     }
 
     void TearDown() override { google::ShutdownGoogleLogging(); }
@@ -29,7 +29,7 @@ TEST_F(P2PMasterMetricsTest,
     P2PStatusHttpServer server(/*port=*/0);
     server.Start();
 
-    const auto text = P2PMasterMetricManager::instance().serialize_metrics();
+    const auto text = P2PMasterMetricManager::Instance().SerializeMetrics();
     EXPECT_NE(
         text.find("mooncake_component_info{component_name=\"p2p_master\""),
         std::string::npos);
@@ -42,48 +42,48 @@ TEST_F(P2PMasterMetricsTest,
 }
 
 TEST_F(P2PMasterMetricsTest, CountersAndResetTest) {
-    auto& metrics = P2PMasterMetricManager::instance();
-    EXPECT_EQ(&metrics, &P2PMasterMetricManager::instance());
+    auto& metrics = P2PMasterMetricManager::Instance();
+    EXPECT_EQ(&metrics, &P2PMasterMetricManager::Instance());
 
-    metrics.inc_get_read_route_requests();
-    metrics.inc_get_read_route_by_regex_requests();
-    metrics.inc_batch_get_read_route_requests(3);
-    metrics.inc_get_write_route_requests();
-    metrics.inc_publish_route_requests(2);
-    metrics.inc_batch_withdraw_route_requests(5);
-    metrics.inc_batch_get_write_route_requests(7);
-    metrics.inc_batch_get_write_route_partial_success(2);
-    EXPECT_EQ(metrics.get_get_read_route_requests(), 1);
-    EXPECT_EQ(metrics.get_get_read_route_by_regex_requests(), 1);
-    EXPECT_EQ(metrics.get_batch_get_read_route_requests(), 1);
-    EXPECT_EQ(metrics.get_batch_get_read_route_items(), 3);
-    EXPECT_EQ(metrics.get_get_write_route_requests(), 1);
-    EXPECT_EQ(metrics.get_publish_route_requests(), 2);
-    EXPECT_EQ(metrics.get_batch_withdraw_route_requests(), 1);
-    EXPECT_EQ(metrics.get_batch_withdraw_route_items(), 5);
-    EXPECT_EQ(metrics.get_batch_get_write_route_requests(), 1);
-    EXPECT_EQ(metrics.get_batch_get_write_route_items(), 7);
-    EXPECT_EQ(metrics.get_batch_get_write_route_partial_successes(), 1);
-    EXPECT_EQ(metrics.get_batch_get_write_route_failed_items(), 2);
+    metrics.IncGetReadRouteRequests();
+    metrics.IncGetReadRouteByRegexRequests();
+    metrics.IncBatchGetReadRouteRequests(3);
+    metrics.IncGetWriteRouteRequests();
+    metrics.IncPublishRouteRequests(2);
+    metrics.IncBatchWithdrawRouteRequests(5);
+    metrics.IncBatchGetWriteRouteRequests(7);
+    metrics.IncBatchGetWriteRoutePartialSuccess(2);
+    EXPECT_EQ(metrics.GetGetReadRouteRequests(), 1);
+    EXPECT_EQ(metrics.GetGetReadRouteByRegexRequests(), 1);
+    EXPECT_EQ(metrics.GetBatchGetReadRouteRequests(), 1);
+    EXPECT_EQ(metrics.GetBatchGetReadRouteItems(), 3);
+    EXPECT_EQ(metrics.GetGetWriteRouteRequests(), 1);
+    EXPECT_EQ(metrics.GetPublishRouteRequests(), 2);
+    EXPECT_EQ(metrics.GetBatchWithdrawRouteRequests(), 1);
+    EXPECT_EQ(metrics.GetBatchWithdrawRouteItems(), 5);
+    EXPECT_EQ(metrics.GetBatchGetWriteRouteRequests(), 1);
+    EXPECT_EQ(metrics.GetBatchGetWriteRouteItems(), 7);
+    EXPECT_EQ(metrics.GetBatchGetWriteRoutePartialSuccesses(), 1);
+    EXPECT_EQ(metrics.GetBatchGetWriteRouteFailedItems(), 2);
 
-    metrics.reset_all_metrics();
-    EXPECT_EQ(metrics.get_get_read_route_requests(), 0);
-    EXPECT_EQ(metrics.get_get_read_route_by_regex_requests(), 0);
-    EXPECT_EQ(metrics.get_batch_get_read_route_items(), 0);
-    EXPECT_EQ(metrics.get_get_write_route_requests(), 0);
-    EXPECT_EQ(metrics.get_publish_route_requests(), 0);
-    EXPECT_EQ(metrics.get_batch_withdraw_route_requests(), 0);
-    EXPECT_EQ(metrics.get_batch_withdraw_route_items(), 0);
-    EXPECT_EQ(metrics.get_batch_get_write_route_items(), 0);
-    EXPECT_EQ(metrics.get_batch_get_write_route_failed_items(), 0);
+    metrics.ResetAllMetrics();
+    EXPECT_EQ(metrics.GetGetReadRouteRequests(), 0);
+    EXPECT_EQ(metrics.GetGetReadRouteByRegexRequests(), 0);
+    EXPECT_EQ(metrics.GetBatchGetReadRouteItems(), 0);
+    EXPECT_EQ(metrics.GetGetWriteRouteRequests(), 0);
+    EXPECT_EQ(metrics.GetPublishRouteRequests(), 0);
+    EXPECT_EQ(metrics.GetBatchWithdrawRouteRequests(), 0);
+    EXPECT_EQ(metrics.GetBatchWithdrawRouteItems(), 0);
+    EXPECT_EQ(metrics.GetBatchGetWriteRouteItems(), 0);
+    EXPECT_EQ(metrics.GetBatchGetWriteRouteFailedItems(), 0);
     // Shared metrics must still be reachable through the same instance.
-    EXPECT_EQ(metrics.get_key_count(), 0);
+    EXPECT_EQ(metrics.GetKeyCount(), 0);
 }
 
 TEST_F(P2PMasterMetricsTest, ComponentInfoMetricTest) {
-    auto& metrics = P2PMasterMetricManager::instance();
-    metrics.set_component_info("p2p_master", GetMooncakeStoreVersion(), "p2p");
-    const auto text = metrics.serialize_metrics();
+    auto& metrics = P2PMasterMetricManager::Instance();
+    metrics.SetComponentInfo("p2p_master", GetMooncakeStoreVersion(), "p2p");
+    const auto text = metrics.SerializeMetrics();
 
     EXPECT_NE(
         text.find("mooncake_component_info{component_name=\"p2p_master\""),
@@ -97,7 +97,7 @@ TEST_F(P2PMasterMetricsTest, ComponentInfoMetricTest) {
 TEST_F(P2PMasterMetricsTest, SerializeMetricsContentTest) {
     // After reset, zeros are force-marked changed so all owned metrics
     // appear.
-    std::string text = P2PMasterMetricManager::instance().serialize_metrics();
+    std::string text = P2PMasterMetricManager::Instance().SerializeMetrics();
 
     EXPECT_NE(text.find("master_total_capacity_bytes"), std::string::npos);
     EXPECT_NE(text.find("master_key_count"), std::string::npos);
@@ -158,8 +158,7 @@ TEST_F(P2PMasterMetricsTest, SerializeMetricsContentTest) {
 }
 
 TEST_F(P2PMasterMetricsTest, SummaryArchTagTest) {
-    std::string summary =
-        P2PMasterMetricManager::instance().get_summary_string();
+    std::string summary = P2PMasterMetricManager::Instance().GetSummaryString();
     EXPECT_EQ(summary.find("[Arch: P2P] "), 0u);
     EXPECT_NE(summary.find("GetReadRoute="), std::string::npos);
     EXPECT_NE(summary.find("GetReadRoute:(Req="), std::string::npos);
@@ -171,7 +170,7 @@ TEST_F(P2PMasterMetricsTest, SummaryArchTagTest) {
 }
 
 TEST_F(P2PMasterMetricsTest, ResetClearsClusterMetrics) {
-    auto& metrics = P2PMasterMetricManager::instance();
+    auto& metrics = P2PMasterMetricManager::Instance();
 
     ClientMetricSnapshot first;
     first.total_request.get_requests = 4;
@@ -179,20 +178,20 @@ TEST_F(P2PMasterMetricsTest, ResetClearsClusterMetrics) {
     ClientMetricSnapshot second;
     second.total_request.get_requests = 9;
     metrics.UpdateClientMetrics({1, 1}, second);  // total 9
-    EXPECT_NE(P2PMasterMetricManager::instance().serialize_metrics().find(
+    EXPECT_NE(P2PMasterMetricManager::Instance().SerializeMetrics().find(
                   "master_cluster_total_get_requests 9\n"),
               std::string::npos);
 
-    metrics.reset_all_metrics();
+    metrics.ResetAllMetrics();
     const std::string text =
-        P2PMasterMetricManager::instance().serialize_metrics();
+        P2PMasterMetricManager::Instance().SerializeMetrics();
     EXPECT_NE(text.find("master_cluster_total_get_requests 0\n"),
               std::string::npos);
 
     // Reset must also drop the per-client baselines: the same snapshot is
     // added in full again (fresh join), not applied as a zero delta.
     metrics.UpdateClientMetrics({1, 1}, second);
-    EXPECT_NE(P2PMasterMetricManager::instance().serialize_metrics().find(
+    EXPECT_NE(P2PMasterMetricManager::Instance().SerializeMetrics().find(
                   "master_cluster_total_get_requests 9\n"),
               std::string::npos);
 }

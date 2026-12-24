@@ -151,7 +151,7 @@ class CAPABILITY("mutex") SpinLock {
     void unlock() RELEASE() { flag_.clear(std::memory_order_release); }
 
     // Check whether the spinlock is locked.
-    bool is_locked() const { return flag_.test(std::memory_order_relaxed); }
+    bool IsLocked() const { return flag_.test(std::memory_order_relaxed); }
 };
 
 // MutexLocker is an RAII class that acquires a mutex in its constructor, and
@@ -197,8 +197,8 @@ class SCOPED_CAPABILITY MutexLocker {
 };
 
 // Tag types for selecting a constructor.
-struct shared_lock_t {
-} inline constexpr shared_lock = {};
+struct SharedLockTag {
+} inline constexpr SHARED_LOCK = {};
 
 // SharedMutexLocker is an RAII class that acquires a shared mutex in its
 // constructor, and releases it in its destructor.
@@ -218,7 +218,7 @@ class SCOPED_CAPABILITY SharedMutexLocker {
     }
 
     // Constructor: Acquire the mutex in shared mode
-    SharedMutexLocker(SharedMutex* mu, const shared_lock_t&) ACQUIRE_SHARED(mu)
+    SharedMutexLocker(SharedMutex* mu, const SharedLockTag&) ACQUIRE_SHARED(mu)
         : mut_(mu), is_exclusive_(false), locked_(true) {
         if (mut_) {
             mut_->lock_shared();

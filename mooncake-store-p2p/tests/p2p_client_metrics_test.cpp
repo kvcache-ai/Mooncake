@@ -29,7 +29,7 @@ TEST_F(P2PClientMetricsTest, P2PClientMetricBasicTest) {
     P2PClientMetric metrics;
 
     // Test empty metrics
-    std::string summary = metrics.summary_metrics();
+    std::string summary = metrics.SummaryMetrics();
     EXPECT_TRUE(summary.find("Get: 0 requests") != std::string::npos);
     EXPECT_TRUE(summary.find("Put: 0 requests") != std::string::npos);
     EXPECT_TRUE(summary.find("WriteRevoke rollback: 0 requests") !=
@@ -68,7 +68,7 @@ TEST_F(P2PClientMetricsTest, P2PClientMetricBasicTest) {
     metrics.total_request.get_latency_success.observe(150);
     metrics.total_request.get_latency_failure.observe(400);
 
-    summary = metrics.summary_metrics();
+    summary = metrics.SummaryMetrics();
     EXPECT_TRUE(summary.find("Put: 2 requests") != std::string::npos);
     EXPECT_TRUE(summary.find("1.00 MB written") != std::string::npos);
     EXPECT_TRUE(summary.find("Get: 3 requests") != std::string::npos);
@@ -104,7 +104,7 @@ TEST_F(P2PClientMetricsTest, P2PClientMetricSerializeTest) {
     metrics.rollback.unpin_key_requests.inc(6);
 
     std::string serialized;
-    metrics.serialize(serialized);
+    metrics.Serialize(serialized);
 
     // Verify Prometheus format output
     EXPECT_TRUE(serialized.find("mooncake_p2p_total_put_requests_total 100") !=
@@ -151,7 +151,7 @@ TEST_F(P2PClientMetricsTest, P2PClientMetricWithLabelsTest) {
     metrics->total_request.get_requests.inc();
 
     std::string serialized;
-    metrics->serialize(serialized);
+    metrics->Serialize(serialized);
 
     // Verify labels are present in output
     EXPECT_TRUE(serialized.find("instance_id=\"test-instance\"") !=
@@ -165,30 +165,30 @@ TEST_F(P2PClientMetricsTest, HeartbeatSendFailuresIncludeZeroAndClientLabels) {
     const std::string sample =
         "mooncake_p2p_heartbeat_send_failures_total{instance_id=\"test\"} ";
     std::string serialized;
-    metrics.serialize(serialized);
+    metrics.Serialize(serialized);
     EXPECT_NE(serialized.find(sample + "0\n"), std::string::npos);
 
     metrics.heartbeat_send_failures.inc(2);
     serialized.clear();
-    metrics.serialize(serialized);
+    metrics.Serialize(serialized);
     EXPECT_NE(serialized.find(sample + "2\n"), std::string::npos);
-    EXPECT_NE(metrics.summary_metrics().find("Heartbeat send failures=2"),
+    EXPECT_NE(metrics.SummaryMetrics().find("Heartbeat send failures=2"),
               std::string::npos);
 }
 
 TEST_F(P2PClientMetricsTest, P2PMasterRpcSummaryPreservesAttemptCounts) {
     P2PMasterClientMetric metrics;
-    EXPECT_EQ(metrics.summary_metrics(),
+    EXPECT_EQ(metrics.SummaryMetrics(),
               "=== RPC Metrics Summary ===\nNo RPC calls recorded\n");
 
     const std::array<std::string, 1> label = {"GetReadRoute"};
-    metrics.rpc_count.inc(label, 3);
-    EXPECT_EQ(metrics.summary_metrics(),
+    metrics.rpc_count.Inc(label, 3);
+    EXPECT_EQ(metrics.SummaryMetrics(),
               "=== RPC Metrics Summary ===\n"
               "GetReadRoute: total=3, success=0\n");
 
-    metrics.rpc_latency.observe(label, 5000);
-    EXPECT_EQ(metrics.summary_metrics(),
+    metrics.rpc_latency.Observe(label, 5000);
+    EXPECT_EQ(metrics.SummaryMetrics(),
               "=== RPC Metrics Summary ===\n"
               "GetReadRoute: total=3, success=1, p95<5000μs, max<5000μs\n");
 }
@@ -227,14 +227,14 @@ TEST_F(P2PClientMetricsTest, P2PClientMetricStandaloneContractTest) {
     p2p_metrics->total_request.put_requests.inc(50);
 
     std::string serialized;
-    p2p_metrics->serialize(serialized);
+    p2p_metrics->Serialize(serialized);
     EXPECT_NE(serialized.find("mooncake_p2p_total_get_requests_total 100"),
               std::string::npos);
     EXPECT_NE(serialized.find("mooncake_p2p_total_put_requests_total 50"),
               std::string::npos);
 
     // Test summary_metrics includes RPC and P2P request metrics.
-    std::string summary = p2p_metrics->summary_metrics();
+    std::string summary = p2p_metrics->SummaryMetrics();
     EXPECT_TRUE(summary.find("RPC Metrics Summary") !=
                 std::string::npos);  // RPC summary
     EXPECT_TRUE(summary.find("P2P Total (per-key)") !=
@@ -260,7 +260,7 @@ TEST_F(P2PClientMetricsTest, P2PClientMetricPeerRequestTest) {
     metrics.peer_request_metrics.prewrite.requests.inc(20);
 
     std::string serialized;
-    metrics.serialize(serialized);
+    metrics.Serialize(serialized);
 
     EXPECT_TRUE(serialized.find(
                     "mooncake_p2p_peer_read_remote_data_requests_total 100") !=
@@ -284,7 +284,7 @@ TEST_F(P2PClientMetricsTest, P2PClientMetricPeerRequestTest) {
         serialized.find("mooncake_p2p_peer_prewrite_requests_total 20") !=
         std::string::npos);
 
-    std::string summary = metrics.summary_metrics();
+    std::string summary = metrics.SummaryMetrics();
     EXPECT_TRUE(summary.find("P2P Peer Request Metrics") != std::string::npos);
     EXPECT_TRUE(summary.find("ReadRemoteData: 100 requests") !=
                 std::string::npos);
@@ -310,7 +310,7 @@ TEST_F(P2PClientMetricsTest, P2PClientMetricBothLocalAndPeerTest) {
     metrics.peer_request_metrics.pin_key.hits.inc(400);
 
     std::string serialized;
-    metrics.serialize(serialized);
+    metrics.Serialize(serialized);
 
     EXPECT_TRUE(serialized.find("mooncake_p2p_total_get_requests_total 1000") !=
                 std::string::npos);
@@ -322,7 +322,7 @@ TEST_F(P2PClientMetricsTest, P2PClientMetricBothLocalAndPeerTest) {
     EXPECT_TRUE(serialized.find("mooncake_p2p_peer_pin_key_hits_total 400") !=
                 std::string::npos);
 
-    std::string summary = metrics.summary_metrics();
+    std::string summary = metrics.SummaryMetrics();
     EXPECT_TRUE(summary.find("P2P Total (per-key)") != std::string::npos);
     EXPECT_TRUE(summary.find("P2P Peer Request Metrics") != std::string::npos);
 
@@ -356,7 +356,7 @@ TEST_F(P2PClientMetricsTest, DataMetricRecordGetSemanticsTest) {
     EXPECT_EQ(dm.get_requests.value(), 3);
     EXPECT_EQ(dm.get_failures.value(), 1);
 
-    std::string summary = dm.summary_metrics();
+    std::string summary = dm.SummaryMetrics();
     EXPECT_TRUE(summary.find("Get: 3 requests, 1 hits, 1 misses, 1 failures") !=
                 std::string::npos);
     // Only the OK sample landed in the success histogram.
@@ -435,7 +435,7 @@ TEST_F(P2PClientMetricsTest, DataMetricRecordPutSemanticsTest) {
     EXPECT_EQ(dm.put_failures.value(), 1);
     EXPECT_EQ(dm.put_bytes.value(), 128);
 
-    std::string summary = dm.summary_metrics();
+    std::string summary = dm.SummaryMetrics();
     EXPECT_TRUE(summary.find("Put: 2 requests, 1 failures") !=
                 std::string::npos);
     EXPECT_TRUE(summary.find("written") != std::string::npos);
@@ -447,25 +447,25 @@ TEST_F(P2PClientMetricsTest, P2PClientMetricRetryCountersTest) {
     metrics.remote_request.read_retries.inc(2);
 
     std::string serialized;
-    metrics.serialize(serialized);
+    metrics.Serialize(serialized);
     EXPECT_TRUE(serialized.find("mooncake_p2p_remote_write_retries_total 3") !=
                 std::string::npos);
     EXPECT_TRUE(serialized.find("mooncake_p2p_remote_read_retries_total 2") !=
                 std::string::npos);
 
-    std::string summary = metrics.summary_metrics();
+    std::string summary = metrics.SummaryMetrics();
     EXPECT_TRUE(summary.find("Retries: write=3, read=2") != std::string::npos);
 }
 
 TEST_F(P2PClientMetricsTest, TierMetricEmptyTest) {
     TierMetric metric;
 
-    std::string summary = metric.summary_metrics();
+    std::string summary = metric.SummaryMetrics();
     EXPECT_TRUE(summary.find("No tiers registered") != std::string::npos);
 
     // No tier registered -> no tier series serialized.
     std::string serialized;
-    metric.serialize(serialized);
+    metric.Serialize(serialized);
     EXPECT_TRUE(serialized.find("mooncake_p2p_tier") == std::string::npos);
 }
 
@@ -494,13 +494,13 @@ TEST_F(P2PClientMetricsTest, TierMetricRegisterAndCountTest) {
     usage = 512;
     EXPECT_EQ(metric.used_bytes.value(label_array), 256);  // stale before read
     std::string serialized;
-    metric.serialize(serialized);
+    metric.Serialize(serialized);
     EXPECT_EQ(metric.used_bytes.value(label_array), 512);
     EXPECT_TRUE(serialized.find("mooncake_p2p_tier_key_count") !=
                 std::string::npos);
 
     // Summary contains label, memory type, priority and counters.
-    std::string summary = metric.summary_metrics();
+    std::string summary = metric.SummaryMetrics();
     EXPECT_TRUE(summary.find(label) != std::string::npos);
     EXPECT_TRUE(summary.find("DRAM") != std::string::npos);
     EXPECT_TRUE(summary.find("priority=10") != std::string::npos);
@@ -515,7 +515,7 @@ TEST_F(P2PClientMetricsTest, TierMetricUnregisteredTierTest) {
     metric.OnReplicaRemoved(UUID{9, 9});
 
     std::string serialized;
-    metric.serialize(serialized);
+    metric.Serialize(serialized);
     EXPECT_TRUE(serialized.find("mooncake_p2p_tier") == std::string::npos);
 }
 
@@ -529,10 +529,10 @@ TEST_F(P2PClientMetricsTest, TierMetricUsageSourceOutlivesCallerTest) {
 
     *usage = 999;
     std::string serialized;
-    metric.serialize(serialized);  // refresh while the tier is alive
+    metric.Serialize(serialized);  // refresh while the tier is alive
 
     usage.reset();                 // the callback retains the usage source
-    metric.serialize(serialized);  // must remain safe after the caller lets go
+    metric.Serialize(serialized);  // must remain safe after the caller lets go
 
     std::array<std::string, 1> label_array = {label};
     EXPECT_EQ(metric.used_bytes.value(label_array), 999);
@@ -547,7 +547,7 @@ TEST_F(P2PClientMetricsTest, TierMetricDuplicateRegistrationTest) {
                         [] { return 0; });
 
     // The duplicate registration is rejected; only the first label exists.
-    std::string summary = metric.summary_metrics();
+    std::string summary = metric.SummaryMetrics();
     EXPECT_TRUE(summary.find("tier_5_6") != std::string::npos);
     EXPECT_TRUE(summary.find("tier_5_6_dup") == std::string::npos);
 }
@@ -555,12 +555,12 @@ TEST_F(P2PClientMetricsTest, TierMetricDuplicateRegistrationTest) {
 TEST_F(P2PClientMetricsTest, P2PClientMetricTierSectionTest) {
     P2PClientMetric metrics;
 
-    std::string summary = metrics.summary_metrics();
+    std::string summary = metrics.SummaryMetrics();
     EXPECT_TRUE(summary.find("=== P2P Tier Metrics ===") != std::string::npos);
     EXPECT_TRUE(summary.find("No tiers registered") != std::string::npos);
 
     std::string serialized;
-    metrics.serialize(serialized);  // must not crash with empty tier metric
+    metrics.Serialize(serialized);  // must not crash with empty tier metric
 }
 
 TEST_F(P2PClientMetricsTest, TierMetricMovementCountersTest) {
@@ -608,14 +608,14 @@ TEST_F(P2PClientMetricsTest, TierMetricMovementCountersTest) {
     EXPECT_EQ(metric.offloaded_keys.value(peer_label), 0);
 
     // Summary exposes the new counters.
-    std::string summary = metric.summary_metrics();
+    std::string summary = metric.SummaryMetrics();
     EXPECT_TRUE(summary.find("evicted_keys=2") != std::string::npos);
     EXPECT_TRUE(summary.find("offloaded_keys=1") != std::string::npos);
     EXPECT_TRUE(summary.find("onboarded_keys=2") != std::string::npos);
 
     // Serialized output contains the counter series.
     std::string serialized;
-    metric.serialize(serialized);
+    metric.Serialize(serialized);
     EXPECT_TRUE(serialized.find("mooncake_p2p_tier_evicted_keys_total") !=
                 std::string::npos);
 }
@@ -797,7 +797,7 @@ TEST_F(P2PClientMetricsTest, KeyRetentionSerializeAndSummary) {
     metric.OnKeyRemoved(Clock::now() - std::chrono::seconds(500));
 
     std::string serialized;
-    metric.serialize(serialized);
+    metric.Serialize(serialized);
     EXPECT_TRUE(serialized.find("test_retention_live_count 1") !=
                 std::string::npos);
     EXPECT_TRUE(serialized.find("test_retention_removed_total 1") !=
@@ -824,7 +824,7 @@ TEST_F(P2PClientMetricsTest, KeyRetentionSerializeAndSummary) {
     EXPECT_TRUE(serialized.find("_p80_seconds") == std::string::npos);
     EXPECT_TRUE(serialized.find("_p95_seconds") == std::string::npos);
 
-    const std::string summary = metric.summary_metrics();
+    const std::string summary = metric.SummaryMetrics();
     EXPECT_TRUE(summary.find("live=1, removed=1") != std::string::npos);
     EXPECT_TRUE(summary.find("live_age: p30=") != std::string::npos);
     EXPECT_TRUE(summary.find("removed_age: p30=") != std::string::npos);
@@ -890,7 +890,7 @@ TEST_F(P2PClientMetricsTest, BuildSyncSnapshotIncludesKeyRetention) {
     EXPECT_EQ(snap.key_retention.live_age_buckets.size(),
               NumRetentionBuckets());
 
-    const std::string summary = metrics.summary_metrics();
+    const std::string summary = metrics.SummaryMetrics();
     EXPECT_TRUE(summary.find("=== P2P Key Retention ===") != std::string::npos);
 }
 

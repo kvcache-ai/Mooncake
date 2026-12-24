@@ -27,7 +27,7 @@
 
 namespace mooncake {
 
-inline constexpr uint64_t kP2PMetricReportIntervalSeconds = 10;
+inline constexpr uint64_t P2P_METRIC_REPORT_INTERVAL_SECONDS = 10;
 
 /**
  * @brief Standalone P2P master RPC service.
@@ -55,7 +55,7 @@ class P2PMasterRpcService final {
     P2PMasterRpcService(const P2PMasterRpcService&) = delete;
     P2PMasterRpcService& operator=(const P2PMasterRpcService&) = delete;
 
-    [[nodiscard]] tl::expected<void, std::string> init();
+    [[nodiscard]] tl::expected<void, std::string> Init();
     uint16_t GetHttpPort() const { return http_server_.port(); }
     // The embedding supervisor supplies this callback so that accepting a
     // stepdown request can stop the active RPC server, drain the OpLog, and

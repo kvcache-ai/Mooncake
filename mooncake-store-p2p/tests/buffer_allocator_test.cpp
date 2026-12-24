@@ -46,10 +46,10 @@ class BufferAllocatorTest : public ::testing::Test {
                                   size_t alloc_size,
                                   const std::string& segment_name,
                                   const std::string& transport_endpoint) {
-        auto descriptor = buf_handle.get_descriptor();
-        EXPECT_EQ(buf_handle.getSegmentName(), segment_name);
-        EXPECT_EQ(descriptor.transport_endpoint_, transport_endpoint);
-        EXPECT_EQ(descriptor.size_, alloc_size);
+        auto descriptor = buf_handle.GetDescriptor();
+        EXPECT_EQ(buf_handle.GetSegmentName(), segment_name);
+        EXPECT_EQ(descriptor.transport_endpoint, transport_endpoint);
+        EXPECT_EQ(descriptor.size, alloc_size);
         EXPECT_NE(buf_handle.data(), nullptr);
     }
 
@@ -64,19 +64,19 @@ TEST_F(BufferAllocatorTest, UsageObserversTrackSuccessfulAllocationsOnly) {
         int64_t deallocated = 0;
         auto allocator =
             create_test_allocator_("accounting", 0, 32 * 1024 * 1024, type);
-        allocator->set_usage_observers(
+        allocator->SetUsageObservers(
             [&](int64_t bytes) { allocated += bytes; },
             [&](int64_t bytes) { deallocated += bytes; });
 
-        auto first = allocator->allocate(477);
-        auto second = allocator->allocate(2048);
+        auto first = allocator->Allocate(477);
+        auto second = allocator->Allocate(2048);
         ASSERT_NE(first, nullptr);
         ASSERT_NE(second, nullptr);
         EXPECT_EQ(allocated, 477 + 2048);
         EXPECT_EQ(deallocated, 0);
         EXPECT_EQ(allocator->size(), allocated);
 
-        EXPECT_EQ(allocator->allocate(allocator->capacity() + 1), nullptr);
+        EXPECT_EQ(allocator->Allocate(allocator->capacity() + 1), nullptr);
         EXPECT_EQ(allocated, 477 + 2048);
         EXPECT_EQ(deallocated, 0);
         first.reset();
@@ -97,17 +97,17 @@ TEST_F(BufferAllocatorTest, UsageObserversRetireOutstandingHandlesOnce) {
         int64_t deallocated = 0;
         auto allocator =
             create_test_allocator_("retired", 0, 32 * 1024 * 1024, type);
-        allocator->set_usage_observers(
+        allocator->SetUsageObservers(
             [&](int64_t bytes) { allocated += bytes; },
             [&](int64_t bytes) { deallocated += bytes; });
-        auto first = allocator->allocate(1024);
-        auto live = allocator->allocate(2048);
+        auto first = allocator->Allocate(1024);
+        auto live = allocator->Allocate(2048);
         ASSERT_NE(first, nullptr);
         ASSERT_NE(live, nullptr);
         first.reset();
         EXPECT_EQ(deallocated, 1024);
         allocator.reset();
-        EXPECT_FALSE(live->isAllocatorValid());
+        EXPECT_FALSE(live->IsAllocatorValid());
         EXPECT_EQ(deallocated, allocated);
         live.reset();
         EXPECT_EQ(deallocated, allocated);
@@ -124,8 +124,8 @@ TEST_F(BufferAllocatorTest, AllocateAndDeallocate) {
 
         // Allocate memory block
         size_t alloc_size = 1024;
-        auto buf_handle = allocator->allocate(alloc_size);
-        auto descriptor = buf_handle->get_descriptor();
+        auto buf_handle = allocator->Allocate(alloc_size);
+        auto descriptor = buf_handle->GetDescriptor();
         // Verify allocation success and properties
         ASSERT_NE(buf_handle, nullptr);
         verify_allocated_buffer_(*buf_handle, alloc_size, segment_name,
@@ -151,7 +151,7 @@ TEST_F(BufferAllocatorTest, AllocateMultiple) {
         // Attempt to allocate 8 blocks (should succeed as total size is less
         // than buffer size)
         for (int i = 0; i < 8; ++i) {
-            auto buf_handle = allocator->allocate(alloc_size);
+            auto buf_handle = allocator->Allocate(alloc_size);
             ASSERT_NE(buf_handle, nullptr);
             verify_allocated_buffer_(*buf_handle, alloc_size, segment_name,
                                      segment_name);
@@ -175,7 +175,7 @@ TEST_F(BufferAllocatorTest, AllocateTooLarge) {
 
         // Attempt to allocate more than total buffer size
         size_t alloc_size = size + 1;
-        auto buf_handle = allocator->allocate(alloc_size);
+        auto buf_handle = allocator->Allocate(alloc_size);
         EXPECT_EQ(buf_handle, nullptr);
     }
 }
@@ -192,7 +192,7 @@ TEST_F(BufferAllocatorTest, RepeatAllocateAndDeallocate) {
         // Allocate and deallocate multiple times
         size_t alloc_size = 1024;
         for (size_t i = 0; i < size / alloc_size * 2; ++i) {
-            auto buf_handle = allocator->allocate(alloc_size);
+            auto buf_handle = allocator->Allocate(alloc_size);
             ASSERT_NE(buf_handle, nullptr);
             verify_allocated_buffer_(*buf_handle, alloc_size, segment_name,
                                      segment_name);
@@ -223,7 +223,7 @@ TEST_F(BufferAllocatorTest, ParallelAllocation) {
                            test_duration) {
                         // Allocate memory of varying sizes
                         size_t alloc_size = 477;
-                        auto buf_handle = allocator->allocate(alloc_size);
+                        auto buf_handle = allocator->Allocate(alloc_size);
 
                         ASSERT_NE(buf_handle, nullptr);
                         verify_allocated_buffer_(*buf_handle, alloc_size,
@@ -260,7 +260,7 @@ TEST_F(SimpleAllocatorTest, BasicAllocationAndDeallocation) {
 
     // Test basic allocation
     size_t alloc_size = 1024;  // 1KB
-    void* ptr = allocator.allocate(alloc_size);
+    void* ptr = allocator.Allocate(alloc_size);
     ASSERT_NE(ptr, nullptr);
 
     // Verify memory alignment
@@ -271,7 +271,7 @@ TEST_F(SimpleAllocatorTest, BasicAllocationAndDeallocation) {
     std::memset(ptr, 0xFF, alloc_size);
 
     // Clean up
-    allocator.deallocate(ptr, alloc_size);
+    allocator.Deallocate(ptr, alloc_size);
 }
 
 // Test multiple allocations and deallocations
@@ -284,7 +284,7 @@ TEST_F(SimpleAllocatorTest, MultipleAllocations) {
 
     // Allocate multiple blocks
     for (int i = 0; i < 8; ++i) {
-        void* ptr = allocator.allocate(alloc_size);
+        void* ptr = allocator.Allocate(alloc_size);
         ASSERT_NE(ptr, nullptr) << "Failed to allocate block " << i;
         allocations.emplace_back(ptr, alloc_size);
     }
@@ -293,7 +293,7 @@ TEST_F(SimpleAllocatorTest, MultipleAllocations) {
     for (const auto& [ptr, size] : allocations) {
         EXPECT_EQ(reinterpret_cast<uintptr_t>(ptr) % 8, 0)
             << "Memory not 8-byte aligned";
-        allocator.deallocate(ptr, size);
+        allocator.Deallocate(ptr, size);
     }
 }
 
@@ -302,7 +302,7 @@ TEST_F(SimpleAllocatorTest, AllocationTooLarge) {
     const size_t total_size = 1024 * 1024 * 16;  // 16MB
     SimpleAllocator allocator(total_size);
 
-    void* ptr = allocator.allocate(total_size + 1);
+    void* ptr = allocator.Allocate(total_size + 1);
     EXPECT_EQ(ptr, nullptr);
 }
 
@@ -317,7 +317,7 @@ TEST_F(SimpleAllocatorTest, StressTest) {
     // Perform multiple allocations of varying sizes
     for (size_t i = 0; i < num_allocations; ++i) {
         size_t size = 1024 * (1 + (i % 10));  // Vary between 1KB and 10KB
-        void* ptr = allocator.allocate(size);
+        void* ptr = allocator.Allocate(size);
         if (ptr) {
             EXPECT_EQ(reinterpret_cast<uintptr_t>(ptr) % 8, 0)
                 << "Memory not 8-byte aligned";
@@ -328,7 +328,7 @@ TEST_F(SimpleAllocatorTest, StressTest) {
     // Clean up all allocations in reverse order
     while (!allocations.empty()) {
         auto [ptr, size] = allocations.back();
-        allocator.deallocate(ptr, size);
+        allocator.Deallocate(ptr, size);
         allocations.pop_back();
     }
 }

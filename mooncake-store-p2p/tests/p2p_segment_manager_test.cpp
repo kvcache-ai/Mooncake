@@ -139,7 +139,7 @@ TEST(P2PSegmentManagerTest, ConcurrentUsageAndUnmountRemainConsistent) {
 
 class P2PSegmentMetricsTest : public ::testing::TestWithParam<MemoryType> {
    protected:
-    void SetUp() override { metrics_().reset_all_metrics(); }
+    void SetUp() override { metrics_().ResetAllMetrics(); }
 
     void TearDown() override {
         auto segments = manager_.GetSegments();
@@ -147,24 +147,23 @@ class P2PSegmentMetricsTest : public ::testing::TestWithParam<MemoryType> {
         for (const auto& segment : *segments) {
             EXPECT_TRUE(manager_.UnmountSegment(segment.id).has_value());
         }
-        metrics_().reset_all_metrics();
+        metrics_().ResetAllMetrics();
     }
 
     static P2PMasterMetricManager& metrics_() {
-        return P2PMasterMetricManager::instance();
+        return P2PMasterMetricManager::Instance();
     }
 
     void expect_gauges_(int64_t capacity, int64_t usage) {
         const bool dram = GetParam() == MemoryType::DRAM;
-        EXPECT_EQ(metrics_().get_total_mem_capacity(), dram ? capacity : 0);
-        EXPECT_EQ(metrics_().get_allocated_mem_size(), dram ? usage : 0);
-        EXPECT_EQ(metrics_().get_total_file_capacity(), dram ? 0 : capacity);
-        EXPECT_EQ(metrics_().get_allocated_file_size(), dram ? 0 : usage);
+        EXPECT_EQ(metrics_().GetTotalMemCapacity(), dram ? capacity : 0);
+        EXPECT_EQ(metrics_().GetAllocatedMemSize(), dram ? usage : 0);
+        EXPECT_EQ(metrics_().GetTotalFileCapacity(), dram ? 0 : capacity);
+        EXPECT_EQ(metrics_().GetAllocatedFileSize(), dram ? 0 : usage);
         if (dram) {
-            EXPECT_EQ(metrics_().get_segment_total_mem_capacity("metrics"),
+            EXPECT_EQ(metrics_().GetSegmentTotalMemCapacity("metrics"),
                       capacity);
-            EXPECT_EQ(metrics_().get_segment_allocated_mem_size("metrics"),
-                      usage);
+            EXPECT_EQ(metrics_().GetSegmentAllocatedMemSize("metrics"), usage);
         }
     }
 

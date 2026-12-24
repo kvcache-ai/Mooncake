@@ -31,7 +31,7 @@ namespace mooncake {
 template <auto Method>
 struct RpcNameTraits;
 
-inline const std::string kDefaultP2PMasterAddress = "localhost:50051";
+inline const std::string DEFAULT_P2P_MASTER_ADDRESS = "localhost:50051";
 
 /**
  * @brief Standalone client for the P2P master RPC service.
@@ -47,7 +47,7 @@ class P2PMasterClient final {
     P2PMasterClient& operator=(const P2PMasterClient&) = delete;
 
     [[nodiscard]] ErrorCode Connect(
-        const std::string& master_addr = kDefaultP2PMasterAddress);
+        const std::string& master_addr = DEFAULT_P2P_MASTER_ADDRESS);
 
     void SetHeartbeatRpcPort(uint16_t port) { heartbeat_rpc_port_ = port; }
 
@@ -164,7 +164,7 @@ class P2PMasterClient final {
         std::shared_ptr<coro_io::client_pool<coro_rpc::coro_rpc_client>> pool,
         coro_rpc::request_config_t config, Args&&... args) {
         if (metrics_) {
-            metrics_->rpc_count.inc({RpcNameTraits<ServiceMethod>::value});
+            metrics_->rpc_count.Inc({RpcNameTraits<ServiceMethod>::value});
         }
 
         if (!pool) {
@@ -193,7 +193,7 @@ class P2PMasterClient final {
             auto latency =
                 std::chrono::duration_cast<std::chrono::microseconds>(
                     end_time - start_time);
-            metrics_->rpc_latency.observe({RpcNameTraits<ServiceMethod>::value},
+            metrics_->rpc_latency.Observe({RpcNameTraits<ServiceMethod>::value},
                                           latency.count());
         }
         co_return result->result();
@@ -212,7 +212,7 @@ class P2PMasterClient final {
         auto pool = client_accessor_.GetClientPool();
 
         if (metrics_) {
-            metrics_->rpc_count.inc({RpcNameTraits<ServiceMethod>::value});
+            metrics_->rpc_count.Inc({RpcNameTraits<ServiceMethod>::value});
         }
 
         if (!pool) {
@@ -255,7 +255,7 @@ class P2PMasterClient final {
                     auto latency =
                         std::chrono::duration_cast<std::chrono::microseconds>(
                             end_time - start_time);
-                    metrics_->rpc_latency.observe(
+                    metrics_->rpc_latency.Observe(
                         {RpcNameTraits<ServiceMethod>::value}, latency.count());
                 }
                 co_return result->result();

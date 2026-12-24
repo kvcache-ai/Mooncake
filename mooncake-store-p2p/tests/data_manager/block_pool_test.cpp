@@ -121,7 +121,7 @@ class BlockPoolTest : public ::testing::Test {
         auto initialized = pool->Init();
         if (!initialized) {
             ADD_FAILURE() << "SSDBlockPool::Init failed: "
-                          << toString(initialized.error());
+                          << ToString(initialized.error());
             return nullptr;
         }
         return pool;
@@ -139,7 +139,7 @@ TEST_F(BlockPoolTest, AllocatedBlockRoundTripsTheBytesItWasGiven) {
     ASSERT_NE(pool, nullptr);
 
     auto allocated = pool->Allocate(TEST_BLOCK_SIZE, 0);
-    ASSERT_TRUE(allocated.has_value()) << toString(allocated.error());
+    ASSERT_TRUE(allocated.has_value()) << ToString(allocated.error());
     EXPECT_TRUE(static_cast<bool>(*allocated));
     EXPECT_EQ(allocated->Size(), TEST_BLOCK_SIZE);
     EXPECT_EQ(allocated->Id().pool_id, pool->Id());
@@ -256,7 +256,7 @@ TEST_F(BlockPoolTest, StricterAlignmentThanTheArenaIsHonoured) {
     ASSERT_NE(pool, nullptr);
 
     auto allocated = pool->Allocate(TEST_BLOCK_SIZE, BUFFER_ALIGNMENT);
-    ASSERT_TRUE(allocated.has_value()) << toString(allocated.error());
+    ASSERT_TRUE(allocated.has_value()) << ToString(allocated.error());
 
     auto address = allocated->Data().GetTransferAddress();
     ASSERT_TRUE(address.has_value());
@@ -761,7 +761,7 @@ TEST_F(BlockPoolTest, CompleteConsumesTheMutableBlockAndKeepsTheData) {
         const size_t used_before = pool->Usage();
 
         auto completed = std::move(block).Complete("tiler/key");
-        ASSERT_TRUE(completed.has_value()) << toString(completed.error());
+        ASSERT_TRUE(completed.has_value()) << ToString(completed.error());
         EXPECT_TRUE(static_cast<bool>(*completed));
         EXPECT_EQ(completed->Key(), "tiler/key");
         EXPECT_EQ(completed->Size(), TEST_BLOCK_SIZE);
@@ -851,7 +851,7 @@ TEST_F(BlockPoolTest, CreateBlockPoolBuildsAnInitializedDramPool) {
     const BlockPoolConfig config = dram;
 
     auto pool = CreateBlockPool(config, std::shared_ptr<TransferEngine>{});
-    ASSERT_TRUE(pool.has_value()) << toString(pool.error());
+    ASSERT_TRUE(pool.has_value()) << ToString(pool.error());
     ASSERT_NE(pool.value(), nullptr);
     // The factory returns an already-initialized pool: callers above it never
     // see an Init() step, only the BlockPool interface.
@@ -894,7 +894,7 @@ TEST_F(BlockPoolTest, CreateBlockPoolBuildsAnInitializedSsdPool) {
     const BlockPoolConfig config = ssd;
 
     auto pool = CreateBlockPool(config, std::shared_ptr<TransferEngine>{});
-    ASSERT_TRUE(pool.has_value()) << toString(pool.error());
+    ASSERT_TRUE(pool.has_value()) << ToString(pool.error());
     ASSERT_NE(pool.value(), nullptr);
     EXPECT_EQ(pool.value()->Capacity(), 1024u * 1024u);
 
@@ -914,7 +914,7 @@ TEST_F(BlockPoolTest, SsdBlockRoundTripsThroughTheFile) {
     ASSERT_NE(pool, nullptr);
 
     auto allocated = pool->Allocate(TEST_BLOCK_SIZE, 0);
-    ASSERT_TRUE(allocated.has_value()) << toString(allocated.error());
+    ASSERT_TRUE(allocated.has_value()) << ToString(allocated.error());
 
     const std::vector<uint8_t> payload = Pattern(TEST_BLOCK_SIZE, 0x5a);
     ASSERT_TRUE(allocated->Data().Write(0, AsBytes(payload)).has_value());

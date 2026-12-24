@@ -100,9 +100,9 @@ class SparseReadOpLogStore : public MockOpLogStore {
         entries.clear();
         progress.last_scanned_sequence_id = start_sequence_id;
         if (start_sequence_id == 0) {
-            entries.push_back(MakeEntry(1, OpType_WITHDRAW_ROUTE, "key1",
+            entries.push_back(MakeEntry(1, OP_TYPE_WITHDRAW_ROUTE, "key1",
                                         MakeWithdrawPayload("key1")));
-            entries.push_back(MakeEntry(3, OpType_WITHDRAW_ROUTE, "key3",
+            entries.push_back(MakeEntry(3, OP_TYPE_WITHDRAW_ROUTE, "key3",
                                         MakeWithdrawPayload("key3")));
             progress.last_scanned_sequence_id = 4;
         }
@@ -199,7 +199,7 @@ TEST_F(OpLogReplicatorTest, InjectEntry_Applied) {
     replicator_->StartFromSequenceId(0);
 
     OpLogEntry entry =
-        MakeEntry(1, OpType_PUBLISH_ROUTE, "key1", MakePublishPayload("key1"));
+        MakeEntry(1, OP_TYPE_PUBLISH_ROUTE, "key1", MakePublishPayload("key1"));
     get_notifier_().InjectEntry(entry);
 
     EXPECT_EQ(1u, replicator_->GetLastProcessedSequenceId());
@@ -211,11 +211,11 @@ TEST_F(OpLogReplicatorTest, InjectMultipleEntries_SequenceTracking) {
     replicator_->StartFromSequenceId(0);
 
     get_notifier_().InjectEntry(
-        MakeEntry(1, OpType_PUBLISH_ROUTE, "k1", MakePublishPayload("k1")));
+        MakeEntry(1, OP_TYPE_PUBLISH_ROUTE, "k1", MakePublishPayload("k1")));
     get_notifier_().InjectEntry(
-        MakeEntry(2, OpType_PUBLISH_ROUTE, "k2", MakePublishPayload("k2")));
+        MakeEntry(2, OP_TYPE_PUBLISH_ROUTE, "k2", MakePublishPayload("k2")));
     get_notifier_().InjectEntry(
-        MakeEntry(3, OpType_WITHDRAW_ROUTE, "k3", MakeWithdrawPayload("k3")));
+        MakeEntry(3, OP_TYPE_WITHDRAW_ROUTE, "k3", MakeWithdrawPayload("k3")));
 
     EXPECT_EQ(3u, replicator_->GetLastProcessedSequenceId());
     EXPECT_EQ(4u, applier_->GetExpectedSequenceId());
@@ -258,7 +258,7 @@ TEST_F(OpLogReplicatorTest, FatalApplyFailureMarksReplicatorUnhealthy) {
 TEST_F(OpLogReplicatorTest, MaintenanceProcessesFinalGap) {
     replicator_->StartFromSequenceId(0);
 
-    get_notifier_().InjectEntry(MakeEntry(2, OpType_WITHDRAW_ROUTE, "key2",
+    get_notifier_().InjectEntry(MakeEntry(2, OP_TYPE_WITHDRAW_ROUTE, "key2",
                                           MakeWithdrawPayload("key2")));
     EXPECT_EQ(0u, replicator_->GetLastProcessedSequenceId());
     EXPECT_EQ(1u, applier_->GetExpectedSequenceId());
@@ -274,7 +274,7 @@ TEST_F(OpLogReplicatorTest, MaintenanceProcessesFinalGap) {
 TEST_F(OpLogReplicatorTest, ConfirmedGapIsProcessedImmediately) {
     replicator_->StartFromSequenceId(0);
 
-    get_notifier_().InjectEntry(MakeEntry(2, OpType_WITHDRAW_ROUTE, "key2",
+    get_notifier_().InjectEntry(MakeEntry(2, OP_TYPE_WITHDRAW_ROUTE, "key2",
                                           MakeWithdrawPayload("key2")));
     get_notifier_().RunMaintenance({1});
 

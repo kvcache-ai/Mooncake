@@ -97,8 +97,7 @@ ClientRpcService::ReadRemoteData(const RemoteReadRequest& request) {
                      "buffer_count=", request.dest_buffers.size());
 
     auto inflight_handle = normal_op_tracker_.Enter();
-    if (!inflight_handle.is_valid() ||
-        !ready_.load(std::memory_order_acquire)) {
+    if (!inflight_handle.IsValid() || !ready_.load(std::memory_order_acquire)) {
         LOG(WARNING) << "Rejecting peer RPC for key=" << request.key
                      << ": client is not ready or is shutting down";
         co_return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
@@ -114,7 +113,7 @@ ClientRpcService::ReadRemoteData(const RemoteReadRequest& request) {
         if (metrics_) {
             metrics_->peer_request_metrics.read_remote_data.failures.inc();
             metrics_->peer_request_metrics.read_remote_data.latency_failure
-                .observe(sw.elapsed_us());
+                .observe(sw.ElapsedUs());
         }
         co_return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
@@ -125,7 +124,7 @@ ClientRpcService::ReadRemoteData(const RemoteReadRequest& request) {
 
         if (!result.has_value()) {
             LOG(ERROR) << "ReadRemoteData failed for key: " << request.key
-                       << ", error: " << toString(result.error());
+                       << ", error: " << ToString(result.error());
             timer.LogResponse("error_code=", result.error());
             if (result.error() == ErrorCode::OBJECT_NOT_FOUND) {
                 data_manager_.RectifyReadRoute(request.key);
@@ -139,7 +138,7 @@ ClientRpcService::ReadRemoteData(const RemoteReadRequest& request) {
                         .inc();
                 }
                 metrics_->peer_request_metrics.read_remote_data.latency_failure
-                    .observe(sw.elapsed_us());
+                    .observe(sw.ElapsedUs());
             }
             co_return result;
         }
@@ -147,7 +146,7 @@ ClientRpcService::ReadRemoteData(const RemoteReadRequest& request) {
         if (metrics_) {
             metrics_->peer_request_metrics.read_remote_data.hits.inc();
             metrics_->peer_request_metrics.read_remote_data.latency_success
-                .observe(sw.elapsed_us());
+                .observe(sw.ElapsedUs());
         }
 
         timer.LogResponse("error_code=", ErrorCode::OK);
@@ -159,7 +158,7 @@ ClientRpcService::ReadRemoteData(const RemoteReadRequest& request) {
         if (metrics_) {
             metrics_->peer_request_metrics.read_remote_data.failures.inc();
             metrics_->peer_request_metrics.read_remote_data.latency_failure
-                .observe(sw.elapsed_us());
+                .observe(sw.ElapsedUs());
         }
         co_return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     } catch (...) {
@@ -169,7 +168,7 @@ ClientRpcService::ReadRemoteData(const RemoteReadRequest& request) {
         if (metrics_) {
             metrics_->peer_request_metrics.read_remote_data.failures.inc();
             metrics_->peer_request_metrics.read_remote_data.latency_failure
-                .observe(sw.elapsed_us());
+                .observe(sw.ElapsedUs());
         }
         co_return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
@@ -182,8 +181,7 @@ ClientRpcService::WriteRemoteData(const RemoteWriteRequest& request) {
                      "buffer_count=", request.src_buffers.size());
 
     auto inflight_handle = normal_op_tracker_.Enter();
-    if (!inflight_handle.is_valid() ||
-        !ready_.load(std::memory_order_acquire)) {
+    if (!inflight_handle.IsValid() || !ready_.load(std::memory_order_acquire)) {
         LOG(WARNING) << "Rejecting peer RPC for key=" << request.key
                      << ": client is not ready or is shutting down";
         co_return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
@@ -199,7 +197,7 @@ ClientRpcService::WriteRemoteData(const RemoteWriteRequest& request) {
         if (metrics_) {
             metrics_->peer_request_metrics.write_remote_data.failures.inc();
             metrics_->peer_request_metrics.write_remote_data.latency_failure
-                .observe(sw.elapsed_us());
+                .observe(sw.ElapsedUs());
         }
         co_return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
@@ -210,19 +208,19 @@ ClientRpcService::WriteRemoteData(const RemoteWriteRequest& request) {
 
         if (!result.has_value()) {
             LOG(ERROR) << "WriteRemoteData failed for key: " << request.key
-                       << ", error: " << toString(result.error());
+                       << ", error: " << ToString(result.error());
             timer.LogResponse("error_code=", result.error());
             if (metrics_) {
                 metrics_->peer_request_metrics.write_remote_data.failures.inc();
                 metrics_->peer_request_metrics.write_remote_data.latency_failure
-                    .observe(sw.elapsed_us());
+                    .observe(sw.ElapsedUs());
             }
             co_return result;
         }
 
         if (metrics_) {
             metrics_->peer_request_metrics.write_remote_data.latency_success
-                .observe(sw.elapsed_us());
+                .observe(sw.ElapsedUs());
         }
 
         timer.LogResponse("error_code=", ErrorCode::OK);
@@ -234,7 +232,7 @@ ClientRpcService::WriteRemoteData(const RemoteWriteRequest& request) {
         if (metrics_) {
             metrics_->peer_request_metrics.write_remote_data.failures.inc();
             metrics_->peer_request_metrics.write_remote_data.latency_failure
-                .observe(sw.elapsed_us());
+                .observe(sw.ElapsedUs());
         }
         co_return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     } catch (...) {
@@ -244,7 +242,7 @@ ClientRpcService::WriteRemoteData(const RemoteWriteRequest& request) {
         if (metrics_) {
             metrics_->peer_request_metrics.write_remote_data.failures.inc();
             metrics_->peer_request_metrics.write_remote_data.latency_failure
-                .observe(sw.elapsed_us());
+                .observe(sw.ElapsedUs());
         }
         co_return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
@@ -256,8 +254,7 @@ tl::expected<PreWriteResponse, ErrorCode> ClientRpcService::PreWrite(
     timer.LogRequest("key=", request.key, "size_bytes=", request.size_bytes);
 
     auto inflight_handle = normal_op_tracker_.Enter();
-    if (!inflight_handle.is_valid() ||
-        !ready_.load(std::memory_order_acquire)) {
+    if (!inflight_handle.IsValid() || !ready_.load(std::memory_order_acquire)) {
         LOG(WARNING) << "Rejecting peer RPC for key=" << request.key
                      << ": client is not ready or is shutting down";
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
@@ -274,7 +271,7 @@ tl::expected<PreWriteResponse, ErrorCode> ClientRpcService::PreWrite(
         if (metrics_) {
             metrics_->peer_request_metrics.prewrite.failures.inc();
             metrics_->peer_request_metrics.prewrite.latency_failure.observe(
-                sw.elapsed_us());
+                sw.ElapsedUs());
         }
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
@@ -283,19 +280,19 @@ tl::expected<PreWriteResponse, ErrorCode> ClientRpcService::PreWrite(
                                          request.target_tier_id);
     if (!result) {
         LOG(ERROR) << "PreWrite failed for key: " << request.key
-                   << ", error: " << toString(result.error());
+                   << ", error: " << ToString(result.error());
         timer.LogResponse("error_code=", result.error());
         if (metrics_) {
             metrics_->peer_request_metrics.prewrite.failures.inc();
             metrics_->peer_request_metrics.prewrite.latency_failure.observe(
-                sw.elapsed_us());
+                sw.ElapsedUs());
         }
         return tl::make_unexpected(result.error());
     }
 
     if (metrics_) {
         metrics_->peer_request_metrics.prewrite.latency_success.observe(
-            sw.elapsed_us());
+            sw.ElapsedUs());
     }
 
     timer.LogResponse("error_code=", ErrorCode::OK);
@@ -308,8 +305,7 @@ tl::expected<void, ErrorCode> ClientRpcService::WriteCommit(
     timer.LogRequest("key=", request.key);
 
     auto inflight_handle = finish_op_tracker_.Enter();
-    if (!inflight_handle.is_valid() ||
-        !ready_.load(std::memory_order_acquire)) {
+    if (!inflight_handle.IsValid() || !ready_.load(std::memory_order_acquire)) {
         LOG(WARNING) << "Rejecting peer RPC for key=" << request.key
                      << ": client is not ready or is shutting down";
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
@@ -326,7 +322,7 @@ tl::expected<void, ErrorCode> ClientRpcService::WriteCommit(
         if (metrics_) {
             metrics_->peer_request_metrics.write_commit.failures.inc();
             metrics_->peer_request_metrics.write_commit.latency_failure.observe(
-                sw.elapsed_us());
+                sw.ElapsedUs());
         }
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
@@ -335,19 +331,19 @@ tl::expected<void, ErrorCode> ClientRpcService::WriteCommit(
         data_manager_.WriteCommit(request.key, request.write_operation_id);
     if (!result) {
         LOG(ERROR) << "WriteCommit failed for key: " << request.key
-                   << ", error: " << toString(result.error());
+                   << ", error: " << ToString(result.error());
         timer.LogResponse("error_code=", result.error());
         if (metrics_) {
             metrics_->peer_request_metrics.write_commit.failures.inc();
             metrics_->peer_request_metrics.write_commit.latency_failure.observe(
-                sw.elapsed_us());
+                sw.ElapsedUs());
         }
         return result;
     }
 
     if (metrics_) {
         metrics_->peer_request_metrics.write_commit.latency_success.observe(
-            sw.elapsed_us());
+            sw.ElapsedUs());
     }
 
     timer.LogResponse("error_code=", ErrorCode::OK);
@@ -360,8 +356,7 @@ tl::expected<void, ErrorCode> ClientRpcService::WriteRevoke(
     timer.LogRequest("key=", request.key);
 
     auto inflight_handle = finish_op_tracker_.Enter();
-    if (!inflight_handle.is_valid() ||
-        !ready_.load(std::memory_order_acquire)) {
+    if (!inflight_handle.IsValid() || !ready_.load(std::memory_order_acquire)) {
         LOG(WARNING) << "Rejecting peer RPC for key=" << request.key
                      << ": client is not ready or is shutting down";
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
@@ -378,7 +373,7 @@ tl::expected<void, ErrorCode> ClientRpcService::WriteRevoke(
         if (metrics_) {
             metrics_->peer_request_metrics.write_revoke.failures.inc();
             metrics_->peer_request_metrics.write_revoke.latency_failure.observe(
-                sw.elapsed_us());
+                sw.ElapsedUs());
         }
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
@@ -387,19 +382,19 @@ tl::expected<void, ErrorCode> ClientRpcService::WriteRevoke(
         data_manager_.WriteRevoke(request.key, request.write_operation_id);
     if (!result) {
         LOG(ERROR) << "WriteRevoke failed for key: " << request.key
-                   << ", error: " << toString(result.error());
+                   << ", error: " << ToString(result.error());
         timer.LogResponse("error_code=", result.error());
         if (metrics_) {
             metrics_->peer_request_metrics.write_revoke.failures.inc();
             metrics_->peer_request_metrics.write_revoke.latency_failure.observe(
-                sw.elapsed_us());
+                sw.ElapsedUs());
         }
         return result;
     }
 
     if (metrics_) {
         metrics_->peer_request_metrics.write_revoke.latency_success.observe(
-            sw.elapsed_us());
+            sw.ElapsedUs());
     }
 
     timer.LogResponse("error_code=", ErrorCode::OK);
@@ -412,8 +407,7 @@ tl::expected<PinKeyResponse, ErrorCode> ClientRpcService::PinKey(
     timer.LogRequest("key=", request.key);
 
     auto inflight_handle = normal_op_tracker_.Enter();
-    if (!inflight_handle.is_valid() ||
-        !ready_.load(std::memory_order_acquire)) {
+    if (!inflight_handle.IsValid() || !ready_.load(std::memory_order_acquire)) {
         LOG(WARNING) << "Rejecting peer RPC for key=" << request.key
                      << ": client is not ready or is shutting down";
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
@@ -430,7 +424,7 @@ tl::expected<PinKeyResponse, ErrorCode> ClientRpcService::PinKey(
         if (metrics_) {
             metrics_->peer_request_metrics.pin_key.failures.inc();
             metrics_->peer_request_metrics.pin_key.latency_failure.observe(
-                sw.elapsed_us());
+                sw.ElapsedUs());
         }
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
@@ -438,7 +432,7 @@ tl::expected<PinKeyResponse, ErrorCode> ClientRpcService::PinKey(
     auto result = data_manager_.PinKey(request.key, request.target_tier_id);
     if (!result) {
         LOG(ERROR) << "PinKey failed for key: " << request.key
-                   << ", error: " << toString(result.error());
+                   << ", error: " << ToString(result.error());
         timer.LogResponse("error_code=", result.error());
         if (metrics_) {
             if (result.error() == ErrorCode::OBJECT_NOT_FOUND) {
@@ -447,7 +441,7 @@ tl::expected<PinKeyResponse, ErrorCode> ClientRpcService::PinKey(
                 metrics_->peer_request_metrics.pin_key.failures.inc();
             }
             metrics_->peer_request_metrics.pin_key.latency_failure.observe(
-                sw.elapsed_us());
+                sw.ElapsedUs());
         }
         return tl::make_unexpected(result.error());
     }
@@ -455,7 +449,7 @@ tl::expected<PinKeyResponse, ErrorCode> ClientRpcService::PinKey(
     if (metrics_) {
         metrics_->peer_request_metrics.pin_key.hits.inc();
         metrics_->peer_request_metrics.pin_key.latency_success.observe(
-            sw.elapsed_us());
+            sw.ElapsedUs());
     }
 
     timer.LogResponse("error_code=", ErrorCode::OK);
@@ -468,8 +462,7 @@ tl::expected<void, ErrorCode> ClientRpcService::UnPinKey(
     timer.LogRequest("key=", request.key);
 
     auto inflight_handle = finish_op_tracker_.Enter();
-    if (!inflight_handle.is_valid() ||
-        !ready_.load(std::memory_order_acquire)) {
+    if (!inflight_handle.IsValid() || !ready_.load(std::memory_order_acquire)) {
         LOG(WARNING) << "Rejecting peer RPC for key=" << request.key
                      << ": client is not ready or is shutting down";
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
@@ -486,7 +479,7 @@ tl::expected<void, ErrorCode> ClientRpcService::UnPinKey(
         if (metrics_) {
             metrics_->peer_request_metrics.unpin_key.failures.inc();
             metrics_->peer_request_metrics.unpin_key.latency_failure.observe(
-                sw.elapsed_us());
+                sw.ElapsedUs());
         }
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
@@ -495,19 +488,19 @@ tl::expected<void, ErrorCode> ClientRpcService::UnPinKey(
         data_manager_.UnPinKey(request.key, request.read_operation_id);
     if (!result) {
         LOG(ERROR) << "UnPinKey failed for key: " << request.key
-                   << ", error: " << toString(result.error());
+                   << ", error: " << ToString(result.error());
         timer.LogResponse("error_code=", result.error());
         if (metrics_) {
             metrics_->peer_request_metrics.unpin_key.failures.inc();
             metrics_->peer_request_metrics.unpin_key.latency_failure.observe(
-                sw.elapsed_us());
+                sw.ElapsedUs());
         }
         return result;
     }
 
     if (metrics_) {
         metrics_->peer_request_metrics.unpin_key.latency_success.observe(
-            sw.elapsed_us());
+            sw.ElapsedUs());
     }
 
     timer.LogResponse("error_code=", ErrorCode::OK);
@@ -517,8 +510,7 @@ tl::expected<void, ErrorCode> ClientRpcService::UnPinKey(
 async_simple::coro::Lazy<tl::expected<void, ErrorCode>>
 ClientRpcService::RemoveRemoteData(const RemoteRemoveRequest& request) {
     auto inflight_handle = normal_op_tracker_.Enter();
-    if (!inflight_handle.is_valid() ||
-        !ready_.load(std::memory_order_acquire)) {
+    if (!inflight_handle.IsValid() || !ready_.load(std::memory_order_acquire)) {
         LOG(ERROR) << "RemoveRemoteData: client is not ready or is stopping";
         co_return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
@@ -558,8 +550,7 @@ ClientRpcService::RemoveRemoteData(const RemoteRemoveRequest& request) {
 async_simple::coro::Lazy<tl::expected<long, ErrorCode>>
 ClientRpcService::RemoveAllRemoteData(const RemoteRemoveAllRequest& request) {
     auto inflight_handle = normal_op_tracker_.Enter();
-    if (!inflight_handle.is_valid() ||
-        !ready_.load(std::memory_order_acquire)) {
+    if (!inflight_handle.IsValid() || !ready_.load(std::memory_order_acquire)) {
         LOG(ERROR) << "RemoveAllRemoteData: client is not ready or is stopping";
         co_return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
@@ -589,8 +580,7 @@ async_simple::coro::Lazy<tl::expected<long, ErrorCode>>
 ClientRpcService::RemoveByRegexRemoteData(
     const RemoteRemoveByRegexRequest& request) {
     auto inflight_handle = normal_op_tracker_.Enter();
-    if (!inflight_handle.is_valid() ||
-        !ready_.load(std::memory_order_acquire)) {
+    if (!inflight_handle.IsValid() || !ready_.load(std::memory_order_acquire)) {
         LOG(ERROR) << "RemoveByRegexRemoteData: client not ready or stopping";
         co_return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }

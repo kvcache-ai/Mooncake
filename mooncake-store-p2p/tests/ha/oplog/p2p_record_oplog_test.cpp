@@ -130,7 +130,7 @@ class P2PRecordOpLogTest : public ::testing::Test {
         req.rpc_port = 50051;
         req.segments = {segment};
         auto result = service.RegisterClient(req);
-        ASSERT_TRUE(result.has_value()) << toString(result.error());
+        ASSERT_TRUE(result.has_value()) << ToString(result.error());
         if (!send_heartbeat) return;
         P2PHeartbeatRequest heartbeat;
         heartbeat.client_id = client_id;
@@ -141,19 +141,19 @@ class P2PRecordOpLogTest : public ::testing::Test {
     void unregister_client_(P2PMasterService& service,
                             const UUID& client_id) const {
         auto result = service.UnregisterClient(client_id);
-        ASSERT_TRUE(result.has_value()) << toString(result.error());
+        ASSERT_TRUE(result.has_value()) << ToString(result.error());
     }
 
     void mount_segment_(P2PMasterService& service, const P2PSegment& segment,
                         const UUID& client_id) const {
         auto result = service.MountSegment(segment, client_id);
-        ASSERT_TRUE(result.has_value()) << toString(result.error());
+        ASSERT_TRUE(result.has_value()) << ToString(result.error());
     }
 
     void unmount_segment_(P2PMasterService& service, const UUID& segment_id,
                           const UUID& client_id) const {
         auto result = service.UnmountSegment(segment_id, client_id);
-        ASSERT_TRUE(result.has_value()) << toString(result.error());
+        ASSERT_TRUE(result.has_value()) << ToString(result.error());
     }
 
     void publish_route_(P2PMasterService& service, const std::string& key,
@@ -165,7 +165,7 @@ class P2PRecordOpLogTest : public ::testing::Test {
         req.segment_id = segment_id;
         req.object_size = size;
         auto result = service.PublishRoute(req);
-        ASSERT_TRUE(result.has_value()) << toString(result.error());
+        ASSERT_TRUE(result.has_value()) << ToString(result.error());
     }
 
     void withdraw_route_(P2PMasterService& service, const std::string& key,
@@ -175,7 +175,7 @@ class P2PRecordOpLogTest : public ::testing::Test {
         req.client_id = client_id;
         req.segment_id = segment_id;
         auto result = service.WithdrawRoute(req);
-        ASSERT_TRUE(result.has_value()) << toString(result.error());
+        ASSERT_TRUE(result.has_value()) << ToString(result.error());
     }
 
     OpLogEntry read_entry_(uint64_t sequence_id) const {
@@ -240,8 +240,7 @@ TEST_F(P2PRecordOpLogTest, CrashRecordsUnregisterAndCleansStandbyReplicas) {
     P2PRecordOpLogTestPeer::RunMonitor(service.GetClientManager());
     auto client = service.GetClientManager().GetClient(client_id);
     ASSERT_NE(client, nullptr);
-    EXPECT_EQ(client->get_health_state().status,
-              P2PClientStatus::DISCONNECTION);
+    EXPECT_EQ(client->GetHealthState().status, P2PClientStatus::DISCONNECTION);
     EXPECT_EQ(manager->GetLastSequenceId(), 4u);
     EXPECT_EQ(service.GetKeyCount(), 2u);
 
@@ -264,7 +263,7 @@ TEST_F(P2PRecordOpLogTest, CrashRecordsUnregisterAndCleansStandbyReplicas) {
     ASSERT_EQ(5u, committed_sequence_id.value());
 
     auto entry = read_entry_(5);
-    EXPECT_EQ(entry.op_type, OpType_UNREGISTER_CLIENT);
+    EXPECT_EQ(entry.op_type, OP_TYPE_UNREGISTER_CLIENT);
     UnregisterClientPayload payload;
     ASSERT_TRUE(DeserializeP2PPayload(entry.payload, payload));
     EXPECT_EQ(payload.client_id, client_id);
@@ -316,7 +315,7 @@ TEST_F(P2PRecordOpLogTest, RegisterClientRecordsOpLog) {
     EXPECT_EQ(manager->GetLastSequenceId(), 1);
 
     OpLogEntry entry = read_entry_(1);
-    EXPECT_EQ(entry.op_type, OpType_REGISTER_CLIENT);
+    EXPECT_EQ(entry.op_type, OP_TYPE_REGISTER_CLIENT);
     EXPECT_EQ(entry.object_key, "");
 
     RegisterClientPayload payload;
@@ -343,13 +342,13 @@ TEST_F(P2PRecordOpLogTest, DuplicateRegisterClientRecordsSegmentOpLog) {
 
     auto duplicate_result = service.RegisterClient(req);
     ASSERT_TRUE(duplicate_result.has_value())
-        << toString(duplicate_result.error());
+        << ToString(duplicate_result.error());
 
     auto* manager = service.GetOpLogManager();
     ASSERT_NE(manager, nullptr);
     EXPECT_EQ(manager->GetLastSequenceId(), 2);
     OpLogEntry entry = read_entry_(2);
-    EXPECT_EQ(entry.op_type, OpType_MOUNT_SEGMENT);
+    EXPECT_EQ(entry.op_type, OP_TYPE_MOUNT_SEGMENT);
     MountSegmentPayload payload;
     ASSERT_TRUE(DeserializeP2PPayload(entry.payload, payload));
     EXPECT_EQ(payload.client_id, client_id);
@@ -383,7 +382,7 @@ TEST_F(P2PRecordOpLogTest, DuplicateRegisterClientRetriesFailedSegmentOpLog) {
     OpLogEntry entry;
     ASSERT_EQ(store->ReadOpLog(manager->GetLastSequenceId(), entry),
               ErrorCode::OK);
-    EXPECT_EQ(entry.op_type, OpType_MOUNT_SEGMENT);
+    EXPECT_EQ(entry.op_type, OP_TYPE_MOUNT_SEGMENT);
     MountSegmentPayload payload;
     ASSERT_TRUE(DeserializeP2PPayload(entry.payload, payload));
     EXPECT_EQ(payload.client_id, client_id);
@@ -431,7 +430,7 @@ TEST_F(P2PRecordOpLogTest, MountAndUnmountSegmentRecordOpLog) {
     EXPECT_EQ(manager->GetLastSequenceId(), 3);
 
     OpLogEntry mount_entry = read_entry_(2);
-    EXPECT_EQ(mount_entry.op_type, OpType_MOUNT_SEGMENT);
+    EXPECT_EQ(mount_entry.op_type, OP_TYPE_MOUNT_SEGMENT);
     EXPECT_EQ(mount_entry.object_key, "");
 
     MountSegmentPayload mount_payload;
@@ -441,7 +440,7 @@ TEST_F(P2PRecordOpLogTest, MountAndUnmountSegmentRecordOpLog) {
     EXPECT_EQ(mount_payload.segment.name, extra_segment.name);
 
     OpLogEntry unmount_entry = read_entry_(3);
-    EXPECT_EQ(unmount_entry.op_type, OpType_UNMOUNT_SEGMENT);
+    EXPECT_EQ(unmount_entry.op_type, OP_TYPE_UNMOUNT_SEGMENT);
     EXPECT_EQ(unmount_entry.object_key, "");
 
     UnmountSegmentPayload unmount_payload;
@@ -463,7 +462,7 @@ TEST_F(P2PRecordOpLogTest, UnregisterClientRecordsOpLog) {
     EXPECT_EQ(manager->GetLastSequenceId(), 2);
 
     OpLogEntry entry = read_entry_(2);
-    EXPECT_EQ(entry.op_type, OpType_UNREGISTER_CLIENT);
+    EXPECT_EQ(entry.op_type, OP_TYPE_UNREGISTER_CLIENT);
     EXPECT_EQ(entry.object_key, "");
 
     UnregisterClientPayload payload;
@@ -484,7 +483,7 @@ TEST_F(P2PRecordOpLogTest, AddReplicaRecordsOpLog) {
     EXPECT_EQ(manager->GetLastSequenceId(), 2);
 
     OpLogEntry entry = read_entry_(2);
-    EXPECT_EQ(entry.op_type, OpType_PUBLISH_ROUTE);
+    EXPECT_EQ(entry.op_type, OP_TYPE_PUBLISH_ROUTE);
     EXPECT_EQ(entry.object_key, "key-a");
 
     PublishRoutePayload payload;
@@ -509,7 +508,7 @@ TEST_F(P2PRecordOpLogTest, RemoveReplicaRecordsOpLog) {
     EXPECT_EQ(manager->GetLastSequenceId(), 3);
 
     OpLogEntry entry = read_entry_(3);
-    EXPECT_EQ(entry.op_type, OpType_WITHDRAW_ROUTE);
+    EXPECT_EQ(entry.op_type, OP_TYPE_WITHDRAW_ROUTE);
     EXPECT_EQ(entry.object_key, "key-r");
 
     WithdrawRoutePayload payload;
@@ -556,8 +555,8 @@ TEST_F(P2PRecordOpLogTest, BatchSyncRoutesRecordsSuccessfulOps) {
             });
     };
 
-    EXPECT_TRUE(has_entry(OpType_WITHDRAW_ROUTE, "old-key"));
-    EXPECT_TRUE(has_entry(OpType_PUBLISH_ROUTE, "new-key"));
+    EXPECT_TRUE(has_entry(OP_TYPE_WITHDRAW_ROUTE, "old-key"));
+    EXPECT_TRUE(has_entry(OP_TYPE_PUBLISH_ROUTE, "new-key"));
 }
 
 TEST_F(P2PRecordOpLogTest,
@@ -656,7 +655,7 @@ TEST_F(P2PRecordOpLogTest, RemoveReplicaDoesNotApplyWhenOpLogPersistenceFails) {
     EXPECT_EQ(result.error(), ErrorCode::INTERNAL_ERROR);
 
     auto replicas = service.GetReadRoute(req.key);
-    ASSERT_TRUE(replicas.has_value()) << toString(replicas.error());
+    ASSERT_TRUE(replicas.has_value()) << ToString(replicas.error());
     ASSERT_EQ(replicas.value().size(), 1);
     EXPECT_EQ(replicas.value()[0].client_id, client_id);
 }

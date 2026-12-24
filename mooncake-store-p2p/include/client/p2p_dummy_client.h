@@ -20,118 +20,120 @@ class DummyClient : public PyClient {
     DummyClient();
     ~DummyClient();
 
-    int64_t unregister_shm();
+    int64_t UnregisterShm();
 
-    int setup(DummyClientConfig& config);
+    int Setup(DummyClientConfig& config);
 
-    bool is_initialized() const override { return ping_running_.load(); }
+    bool IsInitialized() const override { return ping_running_.load(); }
 
-    int initAll(const std::string& protocol, const std::string& device_name,
+    int InitAll(const std::string& protocol, const std::string& device_name,
                 size_t mount_segment_size) override {
         // Dummy client does not support real setup
         return -1;
     }
 
-    uint64_t alloc_from_mem_pool(size_t size) override;
+    uint64_t AllocFromMemPool(size_t size) override;
 
     // if a dummy client has connected to a real client,
     // return the mode of real client
-    DeploymentMode deployment_mode() const override { return deployment_mode_; }
+    DeploymentMode GetDeploymentMode() const override {
+        return deployment_mode_;
+    }
 
-    int put(const std::string& key, std::span<const char> value,
+    int Put(const std::string& key, std::span<const char> value,
             const std::optional<WriteConfig>& config = std::nullopt) override;
 
-    int register_buffer(void* buffer, size_t size) override;
+    int RegisterBuffer(void* buffer, size_t size) override;
 
-    int unregister_buffer(void* buffer) override;
+    int UnregisterBuffer(void* buffer) override;
 
-    int64_t get_into(
+    int64_t GetInto(
         const std::string& key, void* buffer, size_t size,
         const std::optional<ReadConfig>& config = std::nullopt) override;
 
-    std::vector<int64_t> batch_get_into(
+    std::vector<int64_t> BatchGetInto(
         const std::vector<std::string>& keys, const std::vector<void*>& buffers,
         const std::vector<size_t>& sizes,
         const std::optional<ReadConfig>& config = std::nullopt) override;
 
-    std::vector<int> batch_get_into_multi_buffers(
+    std::vector<int> BatchGetIntoMultiBuffers(
         const std::vector<std::string>& keys,
         const std::vector<std::vector<void*>>& all_buffers,
         const std::vector<std::vector<size_t>>& all_sizes,
         bool aggregate_same_segment_task,
         const std::optional<ReadConfig>& config = std::nullopt) override;
 
-    int put_from(
+    int PutFrom(
         const std::string& key, void* buffer, size_t size,
         const std::optional<WriteConfig>& config = std::nullopt) override;
 
-    int put_from_with_metadata(
+    int PutFromWithMetadata(
         const std::string& key, void* buffer, void* metadata_buffer,
         size_t size, size_t metadata_size,
         const std::optional<WriteConfig>& config = std::nullopt) override;
 
-    std::vector<int> batch_put_from(
+    std::vector<int> BatchPutFrom(
         const std::vector<std::string>& keys, const std::vector<void*>& buffers,
         const std::vector<size_t>& sizes,
         const std::optional<WriteConfig>& config = std::nullopt) override;
 
-    std::vector<int> batch_put_from_multi_buffers(
+    std::vector<int> BatchPutFromMultiBuffers(
         const std::vector<std::string>& keys,
         const std::vector<std::vector<void*>>& all_buffers,
         const std::vector<std::vector<size_t>>& all_sizes,
         const std::optional<WriteConfig>& config = std::nullopt) override;
 
-    std::shared_ptr<BufferHandle> get_buffer(
+    std::shared_ptr<BufferHandle> GetBuffer(
         const std::string& key,
         const std::optional<ReadConfig>& config = std::nullopt) override;
 
     // Byte RPCs copy the payload. Prefer get_into or batch_get_into for
     // performance-sensitive reads into registered SHM.
-    tl::expected<std::string, ErrorCode> get(
+    tl::expected<std::string, ErrorCode> Get(
         const std::string& key,
         const std::optional<ReadConfig>& config = std::nullopt);
 
-    std::vector<tl::expected<std::string, ErrorCode>> get_batch(
+    std::vector<tl::expected<std::string, ErrorCode>> GetBatch(
         const std::vector<std::string>& keys,
         const std::optional<ReadConfig>& config = std::nullopt);
 
-    std::vector<std::shared_ptr<BufferHandle>> batch_get_buffer(
+    std::vector<std::shared_ptr<BufferHandle>> BatchGetBuffer(
         const std::vector<std::string>& keys,
         const std::optional<ReadConfig>& config = std::nullopt) override;
 
-    int put_parts(
+    int PutParts(
         const std::string& key, std::vector<std::span<const char>> values,
         const std::optional<WriteConfig>& config = std::nullopt) override;
 
-    int put_batch(
+    int PutBatch(
         const std::vector<std::string>& keys,
         const std::vector<std::span<const char>>& values,
         const std::optional<WriteConfig>& config = std::nullopt) override;
 
-    [[nodiscard]] std::string get_hostname() const override;
+    [[nodiscard]] std::string GetHostname() const override;
 
-    int remove(const std::string& key, bool force = false) override;
+    int Remove(const std::string& key, bool force = false) override;
 
-    long removeByRegex(const std::string& str, bool force = false) override;
+    long RemoveByRegex(const std::string& str, bool force = false) override;
 
-    long removeAll(bool force = false) override;
+    long RemoveAll(bool force = false) override;
 
-    long removeAllLocal() override;
+    long RemoveAllLocal() override;
 
-    int removeLocal(const std::string& key) override;
+    int RemoveLocal(const std::string& key) override;
 
-    int isExist(const std::string& key) override;
+    int IsExist(const std::string& key) override;
 
-    std::vector<int> batchIsExist(
+    std::vector<int> BatchIsExist(
         const std::vector<std::string>& keys) override;
 
-    int64_t getSize(const std::string& key) override;
+    int64_t GetSize(const std::string& key) override;
 
     std::map<std::string, std::vector<ObjectDescriptor>> batch_get_replica_desc(
         const std::vector<std::string>& keys);
     std::vector<ObjectDescriptor> get_replica_desc(const std::string& key);
 
-    int tearDownAll() override;
+    int TearDownAll() override;
 
    private:
     ErrorCode connect_(const std::string& server_address);

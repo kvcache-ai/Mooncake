@@ -336,8 +336,8 @@ class OrderedBlockIndex : public BlockIndex {
     const UUID tiler_id_;
     const BandThresholds thresholds_;
     std::mutex ordering_mu_;
-    std::array<Node*, kNumHeatBands> heads_{};
-    std::array<Node*, kNumHeatBands> tails_{};
+    std::array<Node*, NUM_HEAT_BANDS> heads_{};
+    std::array<Node*, NUM_HEAT_BANDS> tails_{};
     std::vector<std::unique_ptr<Shard>> shards_;
 };
 
@@ -402,7 +402,7 @@ class TinyLfuLruBlockIndex final : public OrderedBlockIndex {
 
         // Protected by the ordering lock. The cursor borrows a linked node.
         // While idle, epoch identifies the last completed sweep.
-        size_t band = kNumHeatBands;
+        size_t band = NUM_HEAT_BANDS;
         Node* cursor = nullptr;
         uint64_t epoch = 0;
         std::chrono::microseconds batch_interval = SCAN_INTERVAL;
@@ -422,8 +422,8 @@ class TinyLfuLruBlockIndex final : public OrderedBlockIndex {
         auto order_lock = lock_ordering_();
         const auto deadline =
             std::chrono::steady_clock::now() + SCAN_LOCK_BUDGET;
-        const uint64_t latest_epoch = sketch_.reset_count();
-        if (scan_.band == kNumHeatBands) {
+        const uint64_t latest_epoch = sketch_.ResetCount();
+        if (scan_.band == NUM_HEAT_BANDS) {
             if (latest_epoch == scan_.epoch) return IDLE_POLL_INTERVAL;
             scan_.epoch = latest_epoch;
             scan_.band = static_cast<size_t>(HeatBand::WARM);
@@ -439,7 +439,7 @@ class TinyLfuLruBlockIndex final : public OrderedBlockIndex {
             // Lower bands are already finished when we append to their LRU
             // ends. New insertions and accesses land behind us at the MRU.
             while (!scan_.cursor) {
-                if (++scan_.band == kNumHeatBands) {
+                if (++scan_.band == NUM_HEAT_BANDS) {
                     if (latest_epoch != scan_.epoch) return CATCH_UP_INTERVAL;
                     scan_.batch_interval = SCAN_INTERVAL;
                     return IDLE_POLL_INTERVAL;

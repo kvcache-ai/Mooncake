@@ -47,7 +47,7 @@ struct HAStatusTestPeer {
 
 class HAStatusTest : public ::testing::Test {
    protected:
-    HAStatusManager& status_ = HAStatusManager::instance();
+    HAStatusManager& status_ = HAStatusManager::Instance();
 
     void SetUp() override {
         status_.Reset();
@@ -231,7 +231,7 @@ TEST_F(HAStatusTest, DoctorReportsOpLogQueuePressure) {
 
 TEST_F(HAStatusTest, DoctorMetricsTrackActiveIssuesAndRecovery) {
     const auto metrics = [&] {
-        return HAMetricManager::instance().serialize_metrics();
+        return HAMetricManager::Instance().SerializeMetrics();
     };
     EXPECT_NE(metrics().find("ha_doctor_health{status=\"ok\"} 1\n"),
               std::string::npos);
@@ -267,7 +267,7 @@ TEST_F(HAStatusTest, DoctorMetricsRecomputeDerivedIssuesAtScrapeTime) {
     status_.SetOpLogWriterRunning(true);
     status_.SetOpLogWriteProgress(10, 80, 100);
 
-    auto output = HAMetricManager::instance().serialize_metrics();
+    auto output = HAMetricManager::Instance().SerializeMetrics();
     EXPECT_NE(
         output.find("ha_doctor_issue_active{code=\"OPLOG_QUEUE_PRESSURE\","
                     "category=\"oplog\",component=\"oplog_writer\","
@@ -276,25 +276,25 @@ TEST_F(HAStatusTest, DoctorMetricsRecomputeDerivedIssuesAtScrapeTime) {
     EXPECT_NE(output.find("ha_doctor_issues 1\n"), std::string::npos);
 
     status_.SetOpLogWriteProgress(10, 0, 100);
-    output = HAMetricManager::instance().serialize_metrics();
+    output = HAMetricManager::Instance().SerializeMetrics();
     EXPECT_EQ(output.find("ha_doctor_issue_active{"), std::string::npos);
     EXPECT_NE(output.find("ha_doctor_issues 0\n"), std::string::npos);
 
     status_.SetMasterView("local", 1, /*timestamp_ms=*/1, /*ttl_sec=*/2);
     HAStatusTestPeer::AgeMasterViewRefresh(status_,
                                            std::chrono::milliseconds(4000));
-    output = HAMetricManager::instance().serialize_metrics();
+    output = HAMetricManager::Instance().SerializeMetrics();
     EXPECT_NE(output.find("code=\"MASTER_VIEW_LEASE_EXPIRED\""),
               std::string::npos);
     status_.MarkMasterViewRefreshed();
-    output = HAMetricManager::instance().serialize_metrics();
+    output = HAMetricManager::Instance().SerializeMetrics();
     EXPECT_EQ(output.find("code=\"MASTER_VIEW_LEASE_EXPIRED\""),
               std::string::npos);
 }
 
 TEST_F(HAStatusTest, DoctorMetricsEscapeIssueCodeLabels) {
     status_.SetDoctorIssue("CUSTOM_\"\\\n", "unexpected code");
-    const auto output = HAMetricManager::instance().serialize_metrics();
+    const auto output = HAMetricManager::Instance().SerializeMetrics();
     EXPECT_NE(output.find("code=\"CUSTOM_\\\"\\\\\\n\""), std::string::npos);
 }
 
@@ -486,7 +486,7 @@ TEST_F(HAStatusTest, StatusExposesClearOpLogAndMasterViewAliases) {
     EXPECT_GT(snapshot.master_view_expires_in_ms, 0);
     EXPECT_EQ(snapshot.applied_sequence_id, 12u);
     EXPECT_EQ(snapshot.oplog_applied_sequence_id, 12u);
-    EXPECT_EQ(HAMetricManager::instance().get_oplog_applied_sequence_id(), 12);
+    EXPECT_EQ(HAMetricManager::Instance().GetOplogAppliedSequenceId(), 12);
     EXPECT_EQ(snapshot.latest_sequence_id, 15u);
     EXPECT_EQ(snapshot.oplog_latest_sequence_id, 15u);
     EXPECT_TRUE(snapshot.oplog_latest_read_ok);
@@ -500,7 +500,7 @@ TEST_F(HAStatusTest, StatusExposesClearOpLogAndMasterViewAliases) {
     status_.SetOpLogProgress(13, std::nullopt, 4, 5);
     snapshot = status_.Snapshot();
     EXPECT_EQ(snapshot.applied_sequence_id, 13u);
-    EXPECT_EQ(HAMetricManager::instance().get_oplog_applied_sequence_id(), 13);
+    EXPECT_EQ(HAMetricManager::Instance().GetOplogAppliedSequenceId(), 13);
     EXPECT_EQ(snapshot.latest_sequence_id, 15u);
     EXPECT_EQ(snapshot.oplog_latest_sequence_id, 15u);
     EXPECT_FALSE(snapshot.oplog_latest_read_ok);

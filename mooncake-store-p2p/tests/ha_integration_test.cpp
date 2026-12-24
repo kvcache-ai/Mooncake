@@ -66,9 +66,9 @@ extern "C" int pthread_create(pthread_t* thread, const pthread_attr_t* attr,
             return EAGAIN;
         }
     }
-    static const auto real_create = reinterpret_cast<decltype(&pthread_create)>(
+    static const auto REAL_CREATE = reinterpret_cast<decltype(&pthread_create)>(
         dlsym(RTLD_NEXT, "pthread_create"));
-    if (!real_create) {
+    if (!REAL_CREATE) {
         std::fputs("Failed to resolve pthread_create for fault injection\n",
                    stderr);
         return EAGAIN;
@@ -145,14 +145,14 @@ TEST(P2PClientEngineTest, FailedClassicSetupRollsBackBeforeRetry) {
     ScopedEngineEnv discovery("MC_MS_AUTO_DISC", "invalid");
     ScopedEngineEnv retries("MC_STORE_CLIENT_SETUP_RETRIES", "2");
     auto probe = std::make_unique<AutoPortBinder>();
-    const int port = probe->getPort();
+    const int port = probe->GetPort();
     ASSERT_GT(port, 0);
     const auto number = std::to_string(port);
     ScopedEngineEnv min_port("MC_STORE_CLIENT_MIN_PORT", number.c_str());
     ScopedEngineEnv max_port("MC_STORE_CLIENT_MAX_PORT", number.c_str());
     probe.reset();
 
-    auto parsed = P2PClientConfigBuilder::build_p2p_real_client(
+    auto parsed = P2PClientConfigBuilder::BuildP2PRealClient(
         "127.0.0.1:0", "P2PHANDSHAKE", "tcp", std::nullopt, "",
         R"({"tiers":[{"type":"DRAM","capacity":67108864,"priority":100}]})",
         4 * 1024 * 1024, nullptr, "", /*client_rpc_port=*/0);
@@ -167,14 +167,14 @@ TEST(P2PClientEngineTest, FailedClassicSetupRollsBackBeforeRetry) {
     config.rdma_devices = "";
     {
         P2PClientService client("P2PHANDSHAKE", 0, false, {}, false);
-        const auto before = client.local_endpoint();
+        const auto before = client.LocalEndpoint();
         EXPECT_EQ(client.Init(config), ErrorCode::INVALID_PARAMS);
         EXPECT_EQ(client.transfer_engine_, nullptr);
         EXPECT_EQ(client.port_binder_, nullptr);
-        EXPECT_EQ(client.local_endpoint(), before);
+        EXPECT_EQ(client.LocalEndpoint(), before);
         EXPECT_TRUE(client.te_endpoint_.empty());
         EXPECT_EQ(client.local_buffer_allocator_, nullptr);
-        EXPECT_TRUE(isPortAvailable(port));
+        EXPECT_TRUE(IsPortAvailable(port));
 
         config.protocol = "tcp";
         config.rdma_devices.reset();
@@ -185,18 +185,18 @@ TEST(P2PClientEngineTest, FailedClassicSetupRollsBackBeforeRetry) {
         EXPECT_FALSE(client.transfer_engine_->isUsingTent());
         EXPECT_NE(client.transfer_engine_->getMetadata(), nullptr);
         EXPECT_NE(client.transfer_engine_->getTransport("tcp"), nullptr);
-        EXPECT_EQ(client.local_endpoint(), "127.0.0.1:" + number);
+        EXPECT_EQ(client.LocalEndpoint(), "127.0.0.1:" + number);
         EXPECT_EQ(client.te_endpoint_,
                   client.transfer_engine_->getLocalIpAndPort());
-        EXPECT_FALSE(isPortAvailable(port));
+        EXPECT_FALSE(IsPortAvailable(port));
     }
-    EXPECT_TRUE(isPortAvailable(port));
+    EXPECT_TRUE(IsPortAvailable(port));
 }
 
 TEST(P2PClientEngineTest, RetriesOccupiedPortWithinOneCall) {
     auto occupied = std::make_unique<AutoPortBinder>();
-    ASSERT_GT(occupied->getPort(), 0);
-    const auto number = std::to_string(occupied->getPort());
+    ASSERT_GT(occupied->GetPort(), 0);
+    const auto number = std::to_string(occupied->GetPort());
     ScopedEngineEnv min_port("MC_STORE_CLIENT_MIN_PORT", number.c_str());
     ScopedEngineEnv max_port("MC_STORE_CLIENT_MAX_PORT", number.c_str());
     ScopedEngineEnv retries("MC_STORE_CLIENT_SETUP_RETRIES", "2");
@@ -206,7 +206,7 @@ TEST(P2PClientEngineTest, RetriesOccupiedPortWithinOneCall) {
     ReleasePortOnFailure release(std::move(occupied));
     ASSERT_EQ(client.init_transfer_engine_(config), ErrorCode::OK);
     ASSERT_NE(client.port_binder_, nullptr);
-    EXPECT_EQ(client.local_endpoint(), "127.0.0.1:" + number);
+    EXPECT_EQ(client.LocalEndpoint(), "127.0.0.1:" + number);
 }
 
 }  // namespace
@@ -379,7 +379,7 @@ class HAIntegrationTest : public ::testing::Test {
     static P2PClientConfig lifecycle_config_(uint16_t rpc_port = 0) {
         // Let the client choose the TE port independently of the peer RPC port.
         auto config =
-            P2PClientConfigBuilder::build_p2p_real_client(
+            P2PClientConfigBuilder::BuildP2PRealClient(
                 "localhost", "P2PHANDSHAKE", "tcp", std::nullopt,
                 master_address_,
                 R"({"tiers": [{"type": "DRAM", "capacity": 67108864, "priority": 100}]})",
@@ -398,7 +398,7 @@ class HAIntegrationTest : public ::testing::Test {
         const std::string& host_name, const std::string& master_addr,
         uint32_t rpc_port = 0, size_t async_sender_thread_count = 1) {
         auto config =
-            P2PClientConfigBuilder::build_p2p_real_client(
+            P2PClientConfigBuilder::BuildP2PRealClient(
                 host_name, "P2PHANDSHAKE", "tcp", std::nullopt, master_addr,
                 R"({"tiers": [{"type": "DRAM", "capacity": 67108864, "priority": 100}]})",
                 /*local_buffer_size=*/0, nullptr, "", rpc_port,
@@ -448,7 +448,7 @@ class HAIntegrationTest : public ::testing::Test {
             if (addr_ == nullptr) {
                 return;
             }
-            auto result = client_.unregisterLocalMemory(addr_);
+            auto result = client_.UnregisterLocalMemory(addr_);
             if (!result) {
                 LOG(ERROR) << "HA test buffer unregistration failed, addr="
                            << addr_ << ", error=" << result.error();
@@ -729,8 +729,8 @@ TEST_F(HAIntegrationTest, InitialRegistrationStartsReadyWithoutRecovery) {
             client->GetClientID());
     ASSERT_NE(meta, nullptr);
     EXPECT_TRUE(meta->IsReady());
-    EXPECT_NE(meta->get_rpc_port(), 0);
-    EXPECT_EQ(meta->get_rpc_port(), client->GetRpcPort());
+    EXPECT_NE(meta->GetRpcPort(), 0);
+    EXPECT_EQ(meta->GetRpcPort(), client->GetRpcPort());
     auto segments = meta->GetSegments();
     ASSERT_TRUE(segments.has_value());
     EXPECT_EQ(segments->size(), client->collect_tier_segments_().size());
@@ -768,7 +768,7 @@ TEST_F(HAIntegrationTest, MetadataCallbacksStayLocalBeforeServicePublication) {
         client->build_segment_sync_callback_()(segments[0], false).has_value());
     client->data_manager_->RectifyReadRoute("before_ha", segments[0].id);
     client->data_manager_->RectifyReadRoute("before_ha");
-    EXPECT_EQ(client->metrics_->master_client_metric.summary_metrics(),
+    EXPECT_EQ(client->metrics_->master_client_metric.SummaryMetrics(),
               "=== RPC Metrics Summary ===\nNo RPC calls recorded\n");
     P2PHeartbeatResponse response;
     response.status = P2PClientStatus::HEALTH;
@@ -818,7 +818,7 @@ TEST_F(HAIntegrationTest, LocalOnlyStartupNeverContactsMaster) {
     ASSERT_TRUE(removed.has_value());
     EXPECT_EQ(*removed, 1);
     EXPECT_FALSE(client->data_manager_->Exist("local-start"));
-    EXPECT_EQ(client->metrics_->master_client_metric.summary_metrics(),
+    EXPECT_EQ(client->metrics_->master_client_metric.SummaryMetrics(),
               "=== RPC Metrics Summary ===\nNo RPC calls recorded\n");
     // Explicit connection failure must not opt into automatic retries.
     EXPECT_FALSE(client->register_client_().has_value());
@@ -890,7 +890,7 @@ TEST_F(HAIntegrationTest, LocalJoinRespectsDiscoveryRecoveryPolicy) {
             auto meta =
                 master.GetClientManager().GetClient(client->GetClientID());
             ASSERT_NE(meta, nullptr);
-            EXPECT_EQ(meta->get_rpc_port(), client->GetRpcPort());
+            EXPECT_EQ(meta->GetRpcPort(), client->GetRpcPort());
             auto segments = meta->GetSegments();
             ASSERT_TRUE(segments.has_value());
             EXPECT_EQ(segments->size(),
@@ -1129,18 +1129,18 @@ TEST_F(HAIntegrationTest, RemovalResultsReachMasterOnMetricHeartbeat) {
     ASSERT_FALSE(client->RemoveByRegex("[").has_value());
     ASSERT_TRUE(client->RemoveAll().has_value());
 
-    auto& master = P2PMasterMetricManager::instance();
-    const auto requests = master.get_remove_requests();
-    const auto failures = master.get_remove_failures();
-    const auto all_requests = master.get_remove_all_requests();
-    const auto all_failures = master.get_remove_all_failures();
-    const auto regex_requests = master.get_remove_by_regex_requests();
-    const auto regex_failures = master.get_remove_by_regex_failures();
+    auto& master = P2PMasterMetricManager::Instance();
+    const auto requests = master.GetRemoveRequests();
+    const auto failures = master.GetRemoveFailures();
+    const auto all_requests = master.GetRemoveAllRequests();
+    const auto all_failures = master.GetRemoveAllFailures();
+    const auto regex_requests = master.GetRemoveByRegexRequests();
+    const auto regex_failures = master.GetRemoveByRegexFailures();
     client->metric_sync_heartbeat_count_ = 0;
     for (int i = 1; i < P2PClientService::METRIC_SYNC_FREQ; ++i) {
         const auto req = client->build_heartbeat_request_();
         for (const auto& task : req.tasks) {
-            EXPECT_NE(task.type_, HeartbeatTaskType::SYNC_CLIENT_METRIC);
+            EXPECT_NE(task.type, HeartbeatTaskType::SYNC_CLIENT_METRIC);
         }
     }
     const auto report = client->build_heartbeat_request_();
@@ -1149,8 +1149,7 @@ TEST_F(HAIntegrationTest, RemovalResultsReachMasterOnMetricHeartbeat) {
     // An invalid removal sample leaves the heartbeat and other metrics intact.
     auto invalid = report;
     ASSERT_FALSE(invalid.tasks.empty());
-    auto* bad =
-        std::get_if<SyncClientMetricParam>(&invalid.tasks.back().param_);
+    auto* bad = std::get_if<SyncClientMetricParam>(&invalid.tasks.back().param);
     ASSERT_NE(bad, nullptr);
     bad->snapshot.removals.remove_all.failures = 2;
     auto response = rpc.Heartbeat(invalid);
@@ -1158,17 +1157,17 @@ TEST_F(HAIntegrationTest, RemovalResultsReachMasterOnMetricHeartbeat) {
     ASSERT_EQ(response->status, P2PClientStatus::HEALTH);
     ASSERT_FALSE(response->task_results.empty());
     EXPECT_EQ(response->task_results.back().error, ErrorCode::OK);
-    EXPECT_EQ(master.get_remove_requests(), requests);
-    EXPECT_EQ(master.get_remove_by_regex_requests(), regex_requests);
+    EXPECT_EQ(master.GetRemoveRequests(), requests);
+    EXPECT_EQ(master.GetRemoveByRegexRequests(), regex_requests);
 
     ASSERT_TRUE(rpc.Heartbeat(report).has_value());
     ASSERT_TRUE(rpc.Heartbeat(report).has_value());  // Duplicate report.
-    EXPECT_EQ(master.get_remove_requests(), requests + 2);
-    EXPECT_EQ(master.get_remove_failures(), failures + 1);
-    EXPECT_EQ(master.get_remove_all_requests(), all_requests + 1);
-    EXPECT_EQ(master.get_remove_all_failures(), all_failures);
-    EXPECT_EQ(master.get_remove_by_regex_requests(), regex_requests + 2);
-    EXPECT_EQ(master.get_remove_by_regex_failures(), regex_failures + 1);
+    EXPECT_EQ(master.GetRemoveRequests(), requests + 2);
+    EXPECT_EQ(master.GetRemoveFailures(), failures + 1);
+    EXPECT_EQ(master.GetRemoveAllRequests(), all_requests + 1);
+    EXPECT_EQ(master.GetRemoveAllFailures(), all_failures);
+    EXPECT_EQ(master.GetRemoveByRegexRequests(), regex_requests + 2);
+    EXPECT_EQ(master.GetRemoveByRegexFailures(), regex_failures + 1);
 
     // Only the new single-key failure and empty regex retry contribute.
     ASSERT_FALSE(client->Remove("").has_value());
@@ -1178,10 +1177,10 @@ TEST_F(HAIntegrationTest, RemovalResultsReachMasterOnMetricHeartbeat) {
     client->metric_sync_heartbeat_count_ =
         P2PClientService::METRIC_SYNC_FREQ - 1;
     ASSERT_TRUE(rpc.Heartbeat(client->build_heartbeat_request_()).has_value());
-    EXPECT_EQ(master.get_remove_requests(), requests + 3);
-    EXPECT_EQ(master.get_remove_failures(), failures + 2);
-    EXPECT_EQ(master.get_remove_by_regex_requests(), regex_requests + 3);
-    EXPECT_EQ(master.get_remove_by_regex_failures(), regex_failures + 1);
+    EXPECT_EQ(master.GetRemoveRequests(), requests + 3);
+    EXPECT_EQ(master.GetRemoveFailures(), failures + 2);
+    EXPECT_EQ(master.GetRemoveByRegexRequests(), regex_requests + 3);
+    EXPECT_EQ(master.GetRemoveByRegexFailures(), regex_failures + 1);
     force_recover_(client);
 }
 
@@ -1206,7 +1205,7 @@ TEST_F(HAIntegrationTest, RegistrationKeepsItsOriginStateUntilConfirmed) {
     for (auto origin :
          {P2PClientServiceState::INITIALIZING,
           P2PClientServiceState::LOCAL_ONLY, P2PClientServiceState::DEGRADED}) {
-        SCOPED_TRACE(toString(origin));
+        SCOPED_TRACE(ToString(origin));
         StartupMaster endpoint(master_.GetWrapped());
         ASSERT_TRUE(endpoint.Start());
         auto config = lifecycle_config_();
@@ -1490,7 +1489,7 @@ TEST_F(HAIntegrationTest, HeartbeatRespectsRegistrationRequirements) {
     HeartbeatTaskResult task;
     task.type = HeartbeatTaskType::SYNC_SEGMENT_META;
     task.detail =
-        SyncSegmentMetaResult{{{generate_uuid(), ErrorCode::INVALID_PARAMS}}};
+        SyncSegmentMetaResult{{{GenerateUuid(), ErrorCode::INVALID_PARAMS}}};
     response.task_results = {task};
     response.status = P2PClientStatus::HEALTH;
     EXPECT_EQ(client->handle_heartbeat_response_(response),
@@ -1748,8 +1747,8 @@ TEST_F(HAIntegrationTest, RealPutDrainsWhileWaitingForPoolAllocation) {
         SCOPED_TRACE(with_metadata);
         auto config = lifecycle_config_();
         config.enable_metric_collection = true;
-        auto real = RealClient::create();
-        ASSERT_EQ(real->setup(config), 0);
+        auto real = RealClient::Create();
+        ASSERT_EQ(real->Setup(config), 0);
         auto client = RealClientTestHelper::NativeClient(*real);
         ASSERT_NE(client, nullptr);
         ASSERT_NE(client->GetMetrics(), nullptr);
@@ -1775,9 +1774,9 @@ TEST_F(HAIntegrationTest, RealPutDrainsWhileWaitingForPoolAllocation) {
         const std::string prefix = "metadata";
         auto write = std::async(std::launch::async, [&] {
             if (!with_metadata) {
-                return real->put("blocked_alloc", value, local_write_config_());
+                return real->Put("blocked_alloc", value, local_write_config_());
             }
-            auto written = real->batch_put_with_metadata(
+            auto written = real->BatchPutWithMetadata(
                 {"blocked_metadata"}, {prefix}, {value}, local_write_config_());
             EXPECT_EQ(written.size(), 1u);
             return written.empty() ? -1 : written.front();
@@ -1790,28 +1789,28 @@ TEST_F(HAIntegrationTest, RealPutDrainsWhileWaitingForPoolAllocation) {
         }
         EXPECT_EQ(metrics.inflight.value(), 1);
         auto close =
-            std::async(std::launch::async, [&] { return real->tearDownAll(); });
+            std::async(std::launch::async, [&] { return real->TearDownAll(); });
         const auto stop_deadline =
             std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        while (tracker.is_running() &&
+        while (tracker.IsRunning() &&
                std::chrono::steady_clock::now() < stop_deadline) {
             std::this_thread::yield();
         }
-        EXPECT_FALSE(tracker.is_running());
+        EXPECT_FALSE(tracker.IsRunning());
         EXPECT_EQ(client->get_service_state_(),
                   P2PClientServiceState::STOPPING);
         EXPECT_EQ(close.wait_for(std::chrono::milliseconds(0)),
                   std::future_status::timeout);
-        EXPECT_EQ(tracker.inflight(), 1);
+        EXPECT_EQ(tracker.Inflight(), 1);
         // Release the allocator even if a regression blocks late requests.
         auto late = std::async(std::launch::async, [&] {
-            EXPECT_EQ(real->get_service_state(), "");
-            return real->put("late", value, local_write_config_());
+            EXPECT_EQ(real->GetServiceState(), "");
+            return real->Put("late", value, local_write_config_());
         });
         EXPECT_EQ(late.wait_for(std::chrono::seconds(5)),
                   std::future_status::ready);
         pause.unlock();
-        EXPECT_EQ(late.get(), toInt(ErrorCode::SHUTTING_DOWN));
+        EXPECT_EQ(late.get(), ToInt(ErrorCode::SHUTTING_DOWN));
         EXPECT_EQ(write.get(), 0);
         EXPECT_EQ(close.get(), 0);
         tracker.on_entering_ = record;
@@ -1820,7 +1819,7 @@ TEST_F(HAIntegrationTest, RealPutDrainsWhileWaitingForPoolAllocation) {
         EXPECT_EQ(metrics.put_requests.value(), 1);
         EXPECT_EQ(metrics.put_bytes.value(),
                   value.size() + (with_metadata ? prefix.size() : 0));
-        EXPECT_EQ(tracker.inflight(), 0);
+        EXPECT_EQ(tracker.Inflight(), 0);
     }
 }
 
@@ -1839,11 +1838,11 @@ TEST_F(HAIntegrationTest, StopReleasesLifecycleLockBeforeJoiningHttp) {
     auto stopped = std::async(std::launch::async, [&] { client->Stop(); });
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (client->local_inflight_tracker_.is_running() &&
+    while (client->local_inflight_tracker_.IsRunning() &&
            std::chrono::steady_clock::now() < deadline) {
         std::this_thread::yield();
     }
-    EXPECT_FALSE(client->local_inflight_tracker_.is_running());
+    EXPECT_FALSE(client->local_inflight_tracker_.IsRunning());
     EXPECT_EQ(client->get_service_state_(), P2PClientServiceState::STOPPING);
     auto late = std::async(std::launch::async, [&] {
         coro_http::coro_http_client http;
@@ -1857,7 +1856,7 @@ TEST_F(HAIntegrationTest, StopReleasesLifecycleLockBeforeJoiningHttp) {
     });
     EXPECT_EQ(late.wait_for(std::chrono::seconds(2)),
               std::future_status::ready);
-    EXPECT_EQ(client->local_inflight_tracker_.inflight(), 1);
+    EXPECT_EQ(client->local_inflight_tracker_.Inflight(), 1);
     // Unblock Stop before joining a late request even on timeout.
     request.reset();
     late.get();
@@ -1866,7 +1865,7 @@ TEST_F(HAIntegrationTest, StopReleasesLifecycleLockBeforeJoiningHttp) {
 }
 
 TEST_F(HAIntegrationTest, MissingMasterPoolReturnsRpcErrors) {
-    P2PMasterClient client(generate_uuid());
+    P2PMasterClient client(GenerateUuid());
     P2PHeartbeatRequest heartbeat;
     auto result = client.Heartbeat(heartbeat);
     ASSERT_FALSE(result.has_value());
@@ -1924,13 +1923,13 @@ TEST_F(HAIntegrationTest, DiscoveryFailureStartsDegradedWithoutRpcPool) {
     config.master_server_entry = "redis://127.0.0.1:0";
     // Fail discovery before any network connection, with or without Redis.
     config.redis_db_index = -1;
-    auto real = RealClient::create();
-    ASSERT_EQ(real->setup(config), 0);
+    auto real = RealClient::Create();
+    ASSERT_EQ(real->Setup(config), 0);
     auto client = RealClientTestHelper::NativeClient(*real);
     ASSERT_NE(client, nullptr);
     stop_heartbeat_for_manual_events_(client);
     EXPECT_EQ(client->get_service_state_(), P2PClientServiceState::DEGRADED);
-    EXPECT_EQ(real->get_service_state(), "DEGRADED");
+    EXPECT_EQ(real->GetServiceState(), "DEGRADED");
     EXPECT_NE(client->get_service_state_(), P2PClientServiceState::ONLINE);
     EXPECT_TRUE(client->client_rpc_service_->IsReady());
     EXPECT_EQ(client->master_client_.client_accessor_.GetClientPool(), nullptr);
@@ -2117,7 +2116,7 @@ TEST_F(HAIntegrationTest, PeerAdmissionDoesNotDependOnServiceMode) {
         client->service_state_.store(state);
         auto prewrite = client->client_rpc_service_->PreWrite(
             {"peer_admission_ha", 64, std::nullopt});
-        EXPECT_TRUE(prewrite.has_value()) << toString(state);
+        EXPECT_TRUE(prewrite.has_value()) << ToString(state);
         if (prewrite) {
             EXPECT_TRUE(client->client_rpc_service_
                             ->WriteRevoke({"peer_admission_ha",
@@ -2144,7 +2143,7 @@ TEST_F(HAIntegrationTest, StopEventReportsFailureAfterCompletingCleanup) {
     EXPECT_EQ(client->get_service_state_(), P2PClientServiceState::STOPPED);
     EXPECT_FALSE(client->heartbeat_thread_.joinable());
     EXPECT_FALSE(client->client_rpc_service_->IsReady());
-    EXPECT_FALSE(client->local_inflight_tracker_.is_running());
+    EXPECT_FALSE(client->local_inflight_tracker_.IsRunning());
     EXPECT_EQ(handle_event_(client, ClientEvent::STOP_REQUESTED),
               ErrorCode::OK);
     EXPECT_EQ(endpoint.unregistration_calls.load(), 1);
@@ -2243,16 +2242,16 @@ TEST_F(HAIntegrationTest, StopWaitsForCallsBeforeSequentialDestroy) {
         client->acquire_inflight_guard_()};
     std::optional<InflightTracker::Guard> completion_call{
         rpc.finish_op_tracker_.Enter()};
-    ASSERT_TRUE(local_call->is_valid());
-    ASSERT_TRUE(completion_call->is_valid());
+    ASSERT_TRUE(local_call->IsValid());
+    ASSERT_TRUE(completion_call->IsValid());
     auto stopped = std::async(std::launch::async, [client] { client->Stop(); });
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (client->local_inflight_tracker_.is_running() &&
+    while (client->local_inflight_tracker_.IsRunning() &&
            std::chrono::steady_clock::now() < deadline) {
         std::this_thread::yield();
     }
-    EXPECT_FALSE(client->local_inflight_tracker_.is_running());
+    EXPECT_FALSE(client->local_inflight_tracker_.IsRunning());
     EXPECT_EQ(client->get_service_state_(), P2PClientServiceState::STOPPING);
     EXPECT_TRUE(rpc.IsReady());
     EXPECT_EQ(stopped.wait_for(std::chrono::milliseconds(100)),
@@ -2384,7 +2383,7 @@ TEST_F(HAIntegrationTest, RejectsOccupiedPeerPortBeforeRegistration) {
     EXPECT_FALSE(client->client_rpc_service_->IsReady());
     client->Stop();
     client->Destroy();
-    EXPECT_FALSE(client->local_inflight_tracker_.is_running());
+    EXPECT_FALSE(client->local_inflight_tracker_.IsRunning());
     occupied.stop();
 }
 
@@ -2439,8 +2438,8 @@ TEST_F(HAIntegrationTest, MastersBindDistinctEphemeralPorts) {
     EXPECT_GT(first.RpcPort(), 0);
     EXPECT_GT(second.RpcPort(), 0);
     EXPECT_NE(first.RpcPort(), second.RpcPort());
-    P2PMasterClient first_client(generate_uuid());
-    P2PMasterClient second_client(generate_uuid());
+    P2PMasterClient first_client(GenerateUuid());
+    P2PMasterClient second_client(GenerateUuid());
     EXPECT_EQ(first_client.Connect(first.MasterAddress()), ErrorCode::OK);
     EXPECT_EQ(second_client.Connect(second.MasterAddress()), ErrorCode::OK);
 }

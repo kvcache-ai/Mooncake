@@ -11,7 +11,7 @@ struct RealClientTestHelper {
 
     static auto MapShm(RealClient& client, int fd, uint64_t base, size_t size,
                        bool local, const UUID& id) {
-        return client.map_shm_internal(fd, base, size, local, id);
+        return client.map_shm_internal_(fd, base, size, local, id);
     }
 
     static auto FindShmContext(RealClient& client, const UUID& id) {
@@ -19,8 +19,8 @@ struct RealClientTestHelper {
     }
 
     static bool ShmMappingsEmpty(const ShmContext& context) {
-        SharedMutexLocker lock(&context.mutex_, shared_lock);
-        return context.mapped_shms_.empty();
+        SharedMutexLocker lock(&context.mutex, SHARED_LOCK);
+        return context.mapped_shms.empty();
     }
 
     static auto& ShmMutex(RealClient& client) {

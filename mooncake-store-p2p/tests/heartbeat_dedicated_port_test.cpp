@@ -75,7 +75,7 @@ class HeartbeatTestMaster {
         if (needed > 0) {
             // A pinned port may still be free, so request both candidates
             // in dedicated mode even when only one port is missing.
-            auto ports = getFreeTcpPorts(dedicated ? 2 : 1);
+            auto ports = GetFreeTcpPorts(dedicated ? 2 : 1);
             if (rpc_port) std::erase(ports, *rpc_port);
             if (dedicated && hb_port) std::erase(ports, *hb_port);
             if (ports.size() < needed) {
@@ -195,8 +195,8 @@ TEST_P(HeartbeatTimeoutTest, TimeoutIsPerClientAndDoesNotAffectBusinessRpc) {
     }
     ASSERT_FALSE(main_server.async_start().hasResult());
 
-    P2PMasterClient short_timeout(generate_uuid());
-    P2PMasterClient long_timeout(generate_uuid());
+    P2PMasterClient short_timeout(GenerateUuid());
+    P2PMasterClient long_timeout(GenerateUuid());
     ASSERT_EQ(short_timeout.SetHeartbeatRpcTimeoutMs(0),
               ErrorCode::INVALID_PARAMS);
     ASSERT_EQ(short_timeout.SetHeartbeatRpcTimeoutMs(-1),
@@ -213,10 +213,10 @@ TEST_P(HeartbeatTimeoutTest, TimeoutIsPerClientAndDoesNotAffectBusinessRpc) {
               ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     EXPECT_EQ(short_timeout.SetHeartbeatRpcTimeoutMs(100), ErrorCode::OK);
     auto short_result =
-        short_timeout.Heartbeat(MakeHeartbeatRequest(generate_uuid()));
+        short_timeout.Heartbeat(MakeHeartbeatRequest(GenerateUuid()));
     ASSERT_FALSE(short_result.has_value());
     EXPECT_EQ(short_result.error(), ErrorCode::RPC_FAIL);
-    EXPECT_TRUE(long_timeout.Heartbeat(MakeHeartbeatRequest(generate_uuid()))
+    EXPECT_TRUE(long_timeout.Heartbeat(MakeHeartbeatRequest(GenerateUuid()))
                     .has_value());
     // The 500ms business RPC must not inherit this client's 100ms heartbeat
     // timeout.
@@ -250,7 +250,7 @@ class HeartbeatDedicatedPortTest : public ::testing::Test {
 // ServiceReady is registered on the dedicated server (Connect's reachability
 // probe would otherwise return HEARTBEAT_RPC_UNREACHABLE).
 TEST_F(HeartbeatDedicatedPortTest, HeartbeatRoutedToDedicatedPort) {
-    UUID client_id = generate_uuid();
+    UUID client_id = GenerateUuid();
     auto client = MakeClient(client_id);
     client->SetHeartbeatRpcPort(PortOf(master_->HeartbeatRpcPort()));
     ASSERT_EQ(client->Connect(master_->MasterAddress()), ErrorCode::OK);
@@ -267,7 +267,7 @@ TEST_F(HeartbeatDedicatedPortTest, HeartbeatRoutedToDedicatedPort) {
 // server was enabled, and silently starve.
 TEST_F(HeartbeatDedicatedPortTest,
        LegacyClientAgainstDedicatedMasterFailsConnect) {
-    UUID client_id = generate_uuid();
+    UUID client_id = GenerateUuid();
     auto client = MakeClient(client_id);  // heartbeat_rpc_port_ == 0
     EXPECT_EQ(client->Connect(master_->MasterAddress()),
               ErrorCode::HEARTBEAT_ROUTING_MISMATCH)
@@ -281,10 +281,10 @@ TEST_F(HeartbeatDedicatedPortTest,
 // routing-mode mismatch (both report dedicated), so it falls through to the
 // dedicated-server reachability probe and fails with HEARTBEAT_RPC_UNREACHABLE.
 TEST_F(HeartbeatDedicatedPortTest, DedicatedPortValueMismatchFailsConnect) {
-    int wrong_port = getFreeTcpPort();
+    int wrong_port = GetFreeTcpPort();
     ASSERT_GT(wrong_port, 0);
     ASSERT_NE(wrong_port, master_->HeartbeatRpcPort());
-    UUID client_id = generate_uuid();
+    UUID client_id = GenerateUuid();
     auto client = MakeClient(client_id);
     client->SetHeartbeatRpcPort(PortOf(wrong_port));
 
@@ -298,7 +298,7 @@ TEST_F(HeartbeatDedicatedPortTest, DedicatedPortValueMismatchFailsConnect) {
 // main server still serves the rest of the API (Connect already exercises
 // ServiceReady internally; ExistKey covers a data-path RPC).
 TEST_F(HeartbeatDedicatedPortTest, NonHeartbeatRpcStillServedOnMainPort) {
-    UUID client_id = generate_uuid();
+    UUID client_id = GenerateUuid();
     auto client = MakeClient(client_id);
     client->SetHeartbeatRpcPort(PortOf(master_->HeartbeatRpcPort()));
     ASSERT_EQ(client->Connect(master_->MasterAddress()), ErrorCode::OK);
@@ -336,7 +336,7 @@ class HeartbeatLegacyMasterTest : public ::testing::Test {
 // master falls back to serving Heartbeat on the main RPC server, so a client
 // without a heartbeat port succeeds.
 TEST_F(HeartbeatLegacyMasterTest, HeartbeatServedOnMainPortWhenDisabled) {
-    UUID client_id = generate_uuid();
+    UUID client_id = GenerateUuid();
     auto client = MakeClient(client_id);  // heartbeat_rpc_port_ == 0
     ASSERT_EQ(client->Connect(master_->MasterAddress()), ErrorCode::OK);
 
@@ -353,9 +353,9 @@ TEST_F(HeartbeatLegacyMasterTest, HeartbeatServedOnMainPortWhenDisabled) {
 TEST_F(HeartbeatLegacyMasterTest, HeartbeatPortMismatchFailsConnect) {
     // Client believes it is dedicated; the master reports legacy (port=0) via
     // HeartbeatServiceReady, so the routing-mode comparison catches it.
-    int phantom_port = getFreeTcpPort();
+    int phantom_port = GetFreeTcpPort();
     ASSERT_GT(phantom_port, 0);
-    UUID client_id = generate_uuid();
+    UUID client_id = GenerateUuid();
     auto client = MakeClient(client_id);
     client->SetHeartbeatRpcPort(PortOf(phantom_port));
 
@@ -388,7 +388,7 @@ TEST_F(HeartbeatDedicatedPortReconnectTest,
     int hb_port = master_->HeartbeatRpcPort();
     std::string addr = master_->MasterAddress();
 
-    UUID client_id = generate_uuid();
+    UUID client_id = GenerateUuid();
     auto client = MakeClient(client_id);
     client->SetHeartbeatRpcPort(PortOf(hb_port));
     ASSERT_EQ(client->Connect(addr), ErrorCode::OK);
@@ -415,14 +415,14 @@ TEST_F(HeartbeatDedicatedPortReconnectTest,
 // ---------------------------------------------------------------------------
 // 7. The heartbeat fail-fast error codes round-trip through toString/fromInt.
 TEST(HeartbeatErrorCodeTest, HeartbeatErrorCodesRoundTrip) {
-    EXPECT_EQ(toString(ErrorCode::HEARTBEAT_RPC_UNREACHABLE),
+    EXPECT_EQ(ToString(ErrorCode::HEARTBEAT_RPC_UNREACHABLE),
               "HEARTBEAT_RPC_UNREACHABLE");
-    EXPECT_EQ(fromInt(toInt(ErrorCode::HEARTBEAT_RPC_UNREACHABLE)),
+    EXPECT_EQ(FromInt(ToInt(ErrorCode::HEARTBEAT_RPC_UNREACHABLE)),
               ErrorCode::HEARTBEAT_RPC_UNREACHABLE);
 
-    EXPECT_EQ(toString(ErrorCode::HEARTBEAT_ROUTING_MISMATCH),
+    EXPECT_EQ(ToString(ErrorCode::HEARTBEAT_ROUTING_MISMATCH),
               "HEARTBEAT_ROUTING_MISMATCH");
-    EXPECT_EQ(fromInt(toInt(ErrorCode::HEARTBEAT_ROUTING_MISMATCH)),
+    EXPECT_EQ(FromInt(ToInt(ErrorCode::HEARTBEAT_ROUTING_MISMATCH)),
               ErrorCode::HEARTBEAT_ROUTING_MISMATCH);
 }
 

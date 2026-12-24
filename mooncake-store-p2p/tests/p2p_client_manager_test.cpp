@@ -219,8 +219,8 @@ TEST_F(P2PClientManagerTest, UnregisterThenReRegister) {
 // ============================================================
 
 TEST_F(P2PClientManagerTest, RegisterUnregisterActiveGauge) {
-    P2PMasterMetricManager::instance().reset_all_metrics();
-    auto& m = P2PMasterMetricManager::instance();
+    P2PMasterMetricManager::Instance().ResetAllMetrics();
+    auto& m = P2PMasterMetricManager::Instance();
 
     auto mgr = create_manager_();
     mgr->Start();
@@ -229,17 +229,17 @@ TEST_F(P2PClientManagerTest, RegisterUnregisterActiveGauge) {
         mgr->RegisterClient(make_p2p_register_request_({1, 0})).has_value());
     ASSERT_TRUE(
         mgr->RegisterClient(make_p2p_register_request_({2, 0})).has_value());
-    EXPECT_EQ(m.get_active_clients(), 2);
+    EXPECT_EQ(m.GetActiveClients(), 2);
 
     // Proactively unregister a HEALTH client: active-- and NOT counted a crash.
     ASSERT_TRUE(mgr->UnregisterClient({1, 0}).has_value());
-    EXPECT_EQ(m.get_active_clients(), 1);
-    EXPECT_EQ(m.get_clients_crashed_total(), 0);
+    EXPECT_EQ(m.GetActiveClients(), 1);
+    EXPECT_EQ(m.GetClientsCrashedTotal(), 0);
 }
 
 TEST_F(P2PClientManagerTest, HealthTransitionMetrics) {
-    P2PMasterMetricManager::instance().reset_all_metrics();
-    auto& m = P2PMasterMetricManager::instance();
+    P2PMasterMetricManager::Instance().ResetAllMetrics();
+    auto& m = P2PMasterMetricManager::Instance();
 
     const int disconnect_sec = 1;
     const int crash_sec = 2;
@@ -250,27 +250,27 @@ TEST_F(P2PClientManagerTest, HealthTransitionMetrics) {
 
     ASSERT_TRUE(
         mgr->RegisterClient(make_p2p_register_request_({1, 0})).has_value());
-    EXPECT_EQ(m.get_active_clients(), 1);
+    EXPECT_EQ(m.GetActiveClients(), 1);
 
     // > disconnect_sec, < crash_sec -> DISCONNECTION.
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
     mgr->client_monitor_func_();
-    EXPECT_EQ(m.get_clients_disconnected_total(), 1);
-    EXPECT_EQ(m.get_active_clients(), 0);  // disconnect decrements active gauge
+    EXPECT_EQ(m.GetClientsDisconnectedTotal(), 1);
+    EXPECT_EQ(m.GetActiveClients(), 0);  // disconnect decrements active gauge
 
     // Heartbeat recovers the client -> recovered++, active++.
     ASSERT_TRUE(mgr->Heartbeat(P2PHeartbeatRequest{.client_id = UUID{1, 0},
                                                    .tasks = {}})
                     .has_value());
-    EXPECT_EQ(m.get_clients_recovered_total(), 1);
-    EXPECT_EQ(m.get_active_clients(), 1);
+    EXPECT_EQ(m.GetClientsRecoveredTotal(), 1);
+    EXPECT_EQ(m.GetActiveClients(), 1);
 
     // Cross disconnect threshold again, then crash threshold.
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
     mgr->client_monitor_func_();  // -> DISCONNECTION (disconnected_total = 2)
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
     mgr->client_monitor_func_();  // -> CRASHED + removed
-    EXPECT_EQ(m.get_clients_crashed_total(), 1);
+    EXPECT_EQ(m.GetClientsCrashedTotal(), 1);
     EXPECT_EQ(mgr->GetAllClients().size(), 0);
 }
 
@@ -311,7 +311,7 @@ TEST_F(P2PClientManagerTest, HeartbeatSyncClientMetric) {
     ASSERT_TRUE(res1.has_value());
     ASSERT_EQ(res1.value().task_results.size(), 1);
     EXPECT_EQ(res1.value().task_results[0].error, ErrorCode::OK);
-    EXPECT_NE(P2PMasterMetricManager::instance().serialize_metrics().find(
+    EXPECT_NE(P2PMasterMetricManager::Instance().SerializeMetrics().find(
                   "master_cluster_total_get_requests 5\n"),
               std::string::npos);
 
@@ -326,7 +326,7 @@ TEST_F(P2PClientManagerTest, HeartbeatSyncClientMetric) {
     auto res2 = mgr->Heartbeat(hb_req2);
     ASSERT_TRUE(res2.has_value());
     EXPECT_EQ(res2.value().task_results[0].error, ErrorCode::OK);
-    EXPECT_NE(P2PMasterMetricManager::instance().serialize_metrics().find(
+    EXPECT_NE(P2PMasterMetricManager::Instance().SerializeMetrics().find(
                   "master_cluster_total_get_requests 8\n"),
               std::string::npos);
 }
@@ -372,21 +372,20 @@ TEST_F(P2PClientManagerTest, HeartbeatRecoverFromDisconnection) {
 
     auto client = mgr->GetClient(client_id);
     ASSERT_NE(client, nullptr);
-    EXPECT_EQ(client->get_health_state().status, P2PClientStatus::HEALTH);
+    EXPECT_EQ(client->GetHealthState().status, P2PClientStatus::HEALTH);
 
     // Wait for internal timeout
     std::this_thread::sleep_for(std::chrono::seconds(disconnect_sec + 1));
 
     // Background client_monitor_thread_ will transition status
-    EXPECT_EQ(client->get_health_state().status,
-              P2PClientStatus::DISCONNECTION);
+    EXPECT_EQ(client->GetHealthState().status, P2PClientStatus::DISCONNECTION);
 
     P2PHeartbeatRequest hb_req;
     hb_req.client_id = client_id;
     auto res = mgr->Heartbeat(hb_req);
     ASSERT_TRUE(res.has_value());
     EXPECT_EQ(res.value().status, P2PClientStatus::HEALTH);
-    EXPECT_EQ(client->get_health_state().status, P2PClientStatus::HEALTH);
+    EXPECT_EQ(client->GetHealthState().status, P2PClientStatus::HEALTH);
 }
 
 TEST_F(P2PClientManagerTest, HeartbeatKeepCrashedStatus) {
@@ -431,8 +430,7 @@ TEST_F(P2PClientManagerTest, ClientMonitorStatusTransition) {
     std::this_thread::sleep_for(std::chrono::seconds(disconnect_sec + 2));
     auto client = mgr->GetClient(client_id);
     ASSERT_NE(client, nullptr);
-    EXPECT_EQ(client->get_health_state().status,
-              P2PClientStatus::DISCONNECTION);
+    EXPECT_EQ(client->GetHealthState().status, P2PClientStatus::DISCONNECTION);
     EXPECT_EQ(removal_count.load(), 0);
 
     // DISCONNECTION -> CRASHED -> REMOVED
@@ -595,12 +593,12 @@ TEST_F(P2PClientManagerTest, ForEachClientOrdered) {
     std::vector<UUID> ids1, ids2;
     auto visitor1 = [&ids1](const std::shared_ptr<P2PClientMeta>& client)
         -> tl::expected<bool, ErrorCode> {
-        ids1.push_back(client->get_client_id());
+        ids1.push_back(client->GetClientId());
         return false;
     };
     auto visitor2 = [&ids2](const std::shared_ptr<P2PClientMeta>& client)
         -> tl::expected<bool, ErrorCode> {
-        ids2.push_back(client->get_client_id());
+        ids2.push_back(client->GetClientId());
         return false;
     };
 
@@ -631,7 +629,7 @@ TEST_F(P2PClientManagerTest, ForEachClientCapacityPriority) {
     std::vector<UUID> ids;
     auto visitor = [&ids](const std::shared_ptr<P2PClientMeta>& client)
         -> tl::expected<bool, ErrorCode> {
-        ids.push_back(client->get_client_id());
+        ids.push_back(client->GetClientId());
         return false;
     };
 
@@ -709,7 +707,7 @@ TEST_F(P2PClientManagerTest, ForEachClientHealthEffect) {
         [&count, &found_ids](const std::shared_ptr<P2PClientMeta>& client)
             -> tl::expected<bool, ErrorCode> {
             count++;
-            found_ids.insert(client->get_client_id());
+            found_ids.insert(client->GetClientId());
             return false;
         });
 
@@ -761,7 +759,7 @@ TEST_F(P2PClientManagerTest, ConcurrentRegister) {
         P2PClientSelectionStrategy::ORDERED,
         [&registered_ids](const std::shared_ptr<P2PClientMeta>& client)
             -> tl::expected<bool, ErrorCode> {
-            registered_ids.insert(client->get_client_id());
+            registered_ids.insert(client->GetClientId());
             return false;
         });
     EXPECT_TRUE(res.has_value());
@@ -809,7 +807,7 @@ TEST_F(P2PClientManagerTest, ConcurrentHeartbeat) {
 }
 
 TEST_F(P2PClientManagerTest, ConcurrentRegisterSameClient) {
-    P2PMasterMetricManager::instance().reset_all_metrics();
+    P2PMasterMetricManager::Instance().ResetAllMetrics();
     auto mgr = create_manager_();
     mgr->Start();
 
@@ -836,8 +834,8 @@ TEST_F(P2PClientManagerTest, ConcurrentRegisterSameClient) {
     }
 
     EXPECT_EQ(success_count.load(), 1);
-    EXPECT_EQ(P2PMasterMetricManager::instance().get_active_clients(), 1);
-    EXPECT_EQ(P2PMasterMetricManager::instance().get_total_mem_capacity(),
+    EXPECT_EQ(P2PMasterMetricManager::Instance().GetActiveClients(), 1);
+    EXPECT_EQ(P2PMasterMetricManager::Instance().GetTotalMemCapacity(),
               seg.size);
 
     int count = 0;
@@ -1014,7 +1012,7 @@ TEST_F(P2PClientManagerTest, HeartbeatSyncSegmentMetaErrorPaths) {
     // 3. Not supported task type (Force casting)
     {
         HeartbeatTask task;
-        task.type_ = static_cast<HeartbeatTaskType>(999);
+        task.type = static_cast<HeartbeatTaskType>(999);
         auto res = mgr->process_task_(mgr->GetClient(client_id), task);
         EXPECT_EQ(res.error, ErrorCode::NOT_IMPLEMENTED);
     }

@@ -50,7 +50,7 @@ class MetadataRecoveryWorkerTest : public ::testing::Test {
     }
 
     void SetUp() override {
-        client_id_ = generate_uuid();
+        client_id_ = GenerateUuid();
         segment_ = make_segment_();
 
         // Register client + segment with master
@@ -87,7 +87,7 @@ class MetadataRecoveryWorkerTest : public ::testing::Test {
 
     static P2PSegment make_segment_(size_t size = 16 * 1024 * 1024) {
         P2PSegment seg;
-        seg.id = generate_uuid();
+        seg.id = GenerateUuid();
         seg.name = "test_segment";
         seg.size = size;
         seg.priority = 0;

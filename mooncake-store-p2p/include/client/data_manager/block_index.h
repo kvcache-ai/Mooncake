@@ -32,7 +32,7 @@ enum class HeatBand : uint8_t {
     VERY_HOT = 3,
 };
 
-inline constexpr int kNumHeatBands = 4;
+inline constexpr int NUM_HEAT_BANDS = 4;
 
 /**
  * @struct BandThresholds

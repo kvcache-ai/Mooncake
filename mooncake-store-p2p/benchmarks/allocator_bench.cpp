@@ -17,13 +17,13 @@ class OffsetAllocatorBenchHelper {
         : pool_size_(pool_size),
           allocated_size_(0),
           allocator_(
-              OffsetAllocator::create(base_address, pool_size, max_allocs)),
+              OffsetAllocator::Create(base_address, pool_size, max_allocs)),
           rd_(),
           gen_(rd_()) {}
 
     void Allocate(uint32_t size) {
         while (true) {
-            auto handle = allocator_->allocate(size);
+            auto handle = allocator_->Allocate(size);
             if (handle.has_value()) {
                 allocated_.push_back(std::move(*handle));
                 allocated_sizes_.push_back(size);

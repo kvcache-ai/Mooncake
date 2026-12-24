@@ -41,7 +41,7 @@ std::string SequenceMember(uint64_t value) {
 std::unique_ptr<redisContext, decltype(&redisFree)> CreateRedisConnection(
     const RedisOpLogTrimWorkerConfig& config) {
     return {
-        RedisUtil::CreateConnection(
+        redis_util::CreateConnection(
             config.redis_endpoint, config.redis_username, config.redis_password,
             config.redis_db_index, CONNECT_TIMEOUT_MS, COMMAND_TIMEOUT_MS),
         &redisFree};
@@ -166,7 +166,7 @@ ErrorCode RedisOpLogTrimWorker::read_sequence_key_(
     if (!reply || reply->type == REDIS_REPLY_ERROR) {
         LOG(ERROR) << "RedisOpLogTrimWorker: GET sequence key failed"
                    << ", key=" << key << ", error="
-                   << RedisUtil::FormatCommandError(ctx, reply.get());
+                   << redis_util::FormatCommandError(ctx, reply.get());
         return ErrorCode::INTERNAL_ERROR;
     }
     if (reply->type == REDIS_REPLY_NIL) {
@@ -203,7 +203,7 @@ ErrorCode RedisOpLogTrimWorker::advance_trimmed_(redisContext* ctx,
     if (!reply || reply->type == REDIS_REPLY_ERROR) {
         LOG(ERROR) << "RedisOpLogTrimWorker: advance trimmed EVAL failed"
                    << ", target=" << target << ", error="
-                   << RedisUtil::FormatCommandError(ctx, reply.get());
+                   << redis_util::FormatCommandError(ctx, reply.get());
         return ErrorCode::INTERNAL_ERROR;
     }
     if (reply->type != REDIS_REPLY_STRING ||
@@ -230,10 +230,10 @@ ErrorCode RedisOpLogTrimWorker::collect_garbage_(redisContext* ctx,
                    << ", cluster_id=" << config_.cluster_id
                    << ", latest_sequence_id=" << latest
                    << ", trimmed_sequence_id=" << trimmed
-                   << ", error=" << toString(err);
+                   << ", error=" << ToString(err);
         return err;
     }
-    HAMetricManager::instance().set_oplog_gc_cursor_sequence_id(
+    HAMetricManager::Instance().SetOplogGcCursorSequenceId(
         static_cast<int64_t>(gc_cursor));
     if (gc_cursor >= trimmed) {
         return ErrorCode::OK;
@@ -259,7 +259,7 @@ ErrorCode RedisOpLogTrimWorker::collect_garbage_(redisContext* ctx,
                        << ", batch_start=" << batch_start
                        << ", batch_end=" << batch_end
                        << ", batch_count=" << batch_count << ", error="
-                       << RedisUtil::FormatCommandError(ctx, nullptr);
+                       << redis_util::FormatCommandError(ctx, nullptr);
             return ErrorCode::INTERNAL_ERROR;
         }
     }
@@ -278,7 +278,7 @@ ErrorCode RedisOpLogTrimWorker::collect_garbage_(redisContext* ctx,
                        << ", batch_start=" << batch_start
                        << ", batch_end=" << batch_end
                        << ", batch_count=" << batch_count << ", error="
-                       << RedisUtil::FormatCommandError(ctx, raw_reply);
+                       << redis_util::FormatCommandError(ctx, raw_reply);
             return ErrorCode::INTERNAL_ERROR;
         }
         RedisReplyPtr del_reply(raw_reply);
@@ -292,7 +292,7 @@ ErrorCode RedisOpLogTrimWorker::collect_garbage_(redisContext* ctx,
                        << ", batch_start=" << batch_start
                        << ", batch_end=" << batch_end
                        << ", batch_count=" << batch_count << ", error="
-                       << RedisUtil::FormatCommandError(ctx, del_reply.get());
+                       << redis_util::FormatCommandError(ctx, del_reply.get());
             return ErrorCode::INTERNAL_ERROR;
         }
     }
@@ -311,19 +311,19 @@ ErrorCode RedisOpLogTrimWorker::collect_garbage_(redisContext* ctx,
                    << ", batch_start=" << batch_start
                    << ", batch_end=" << batch_end
                    << ", batch_count=" << batch_count << ", error="
-                   << RedisUtil::FormatCommandError(ctx, update_reply.get());
+                   << redis_util::FormatCommandError(ctx, update_reply.get());
         return ErrorCode::INTERNAL_ERROR;
     }
     deleted_to = batch_end;
-    HAMetricManager::instance().set_oplog_gc_cursor_sequence_id(
+    HAMetricManager::Instance().SetOplogGcCursorSequenceId(
         static_cast<int64_t>(deleted_to));
-    HAMetricManager::instance().inc_oplog_gc_deleted_entries(
+    HAMetricManager::Instance().IncOplogGcDeletedEntries(
         static_cast<int64_t>(batch_count));
     return ErrorCode::OK;
 }
 
 ErrorCode RedisOpLogTrimWorker::trim_once_() {
-    HAStatusManager::instance().SetStandbySnapshotAvailability(0, 0);
+    HAStatusManager::Instance().SetStandbySnapshotAvailability(0, 0);
 
     auto ctx = CreateRedisConnection(config_);
     if (!ctx) {
@@ -344,7 +344,7 @@ ErrorCode RedisOpLogTrimWorker::trim_once_() {
     if (err != ErrorCode::OK) {
         return err;
     }
-    HAMetricManager::instance().set_oplog_trimmed_sequence_id(
+    HAMetricManager::Instance().SetOplogTrimmedSequenceId(
         static_cast<int64_t>(trimmed_sequence_id));
 
     uint64_t logical_trimmed = trimmed_sequence_id;
@@ -364,9 +364,9 @@ ErrorCode RedisOpLogTrimWorker::trim_once_() {
                 return IsSnapshotTrimEligibleStandby(entry,
                                                      config_.self_instance_id);
             });
-        HAMetricManager::instance().set_oplog_snapshot_ready_standby_count(
+        HAMetricManager::Instance().SetOplogSnapshotReadyStandbyCount(
             static_cast<int64_t>(snapshot_ready_count));
-        HAStatusManager::instance().SetStandbySnapshotAvailability(
+        HAStatusManager::Instance().SetStandbySnapshotAvailability(
             static_cast<uint32_t>(snapshot_ready_count),
             config_.min_snapshot_ready_standby_count);
 
@@ -380,9 +380,9 @@ ErrorCode RedisOpLogTrimWorker::trim_once_() {
                 return err;
             }
             if (logical_trimmed > trimmed_sequence_id) {
-                HAMetricManager::instance().inc_oplog_trim_advance_success();
+                HAMetricManager::Instance().IncOplogTrimAdvanceSuccess();
             }
-            HAMetricManager::instance().set_oplog_trimmed_sequence_id(
+            HAMetricManager::Instance().SetOplogTrimmedSequenceId(
                 static_cast<int64_t>(logical_trimmed));
             LOG(INFO) << "RedisOpLogTrimWorker: advanced trim horizon"
                       << ", cluster_id=" << config_.cluster_id
@@ -412,11 +412,11 @@ void RedisOpLogTrimWorker::run_() {
     while (running_.load()) {
         const auto err = trim_once_();
         if (err != ErrorCode::OK) {
-            HAMetricManager::instance().inc_oplog_trim_failures();
+            HAMetricManager::Instance().IncOplogTrimFailures();
             LOG_EVERY_N(WARNING, 10)
                 << "RedisOpLogTrimWorker: trim cycle failed"
                 << ", cluster_id=" << config_.cluster_id
-                << ", error=" << toString(err)
+                << ", error=" << ToString(err)
                 << ", interval_sec=" << config_.interval.count();
         }
         std::unique_lock<std::mutex> lock(mutex_);

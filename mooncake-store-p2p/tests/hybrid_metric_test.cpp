@@ -23,8 +23,8 @@ size_t CountOccurrences(const std::string& text, const std::string& needle) {
 TEST(HybridMetricTest, HybridHistogramSerializesEachLabelOnce) {
     ylt::metric::hybrid_histogram_1t histogram(
         "request_latency", "Request latency", {10.0, 20.0}, {}, {"route"});
-    histogram.observe({"alpha"}, 5);
-    histogram.observe({"beta"}, 15);
+    histogram.Observe({"alpha"}, 5);
+    histogram.Observe({"beta"}, 15);
 
     std::string serialized;
     histogram.serialize(serialized);
@@ -40,7 +40,7 @@ TEST(HybridMetricTest, HybridHistogramSerializesEachLabelOnce) {
 TEST(HybridMetricTest, ZeroSumHybridHistogramPreservesExistingMetrics) {
     ylt::metric::hybrid_histogram_1t histogram(
         "request_latency", "Request latency", {10.0}, {}, {"route"});
-    histogram.observe({"idle"}, 0);
+    histogram.Observe({"idle"}, 0);
     std::string serialized = "existing_metric 1\n";
 
     histogram.serialize(serialized);

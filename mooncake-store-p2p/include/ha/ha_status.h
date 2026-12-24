@@ -123,7 +123,7 @@ struct HAStatusSnapshot {
 
 class HAStatusManager {
    public:
-    static HAStatusManager& instance();
+    static HAStatusManager& Instance();
 
     HAStatusManager(const HAStatusManager&) = delete;
     HAStatusManager& operator=(const HAStatusManager&) = delete;

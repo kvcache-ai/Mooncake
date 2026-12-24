@@ -133,7 +133,7 @@ class DataManagerTransferTest : public ::testing::TestWithParam<LeaseState> {
         if (std::getenv("MC_USE_TENT") || std::getenv("MC_USE_TEV1")) {
             GTEST_SKIP() << "This test uses the Classic TE TCP transport";
         }
-        const int port = getFreeTcpPort();
+        const int port = GetFreeTcpPort();
         ASSERT_GT(port, 0);
         engine_ = std::make_shared<TransferEngine>(false);
         ASSERT_EQ(
@@ -232,7 +232,7 @@ TEST_P(DataManagerTransferTest, ReverseWriteOwnsTargetUntilTransferDrains) {
     EXPECT_EQ(completed.wait_for(3s), std::future_status::ready);
     auto result = completed.get();
     if (GetParam() == LeaseState::LIVE) {
-        ASSERT_TRUE(result.has_value()) << toString(result.error());
+        ASSERT_TRUE(result.has_value()) << ToString(result.error());
         EXPECT_EQ(*result, manager_->GetTierViews().front().id);
         std::string out(payload.size(), '\0');
         const std::vector<mooncake::Slice> slices = {{out.data(), out.size()}};

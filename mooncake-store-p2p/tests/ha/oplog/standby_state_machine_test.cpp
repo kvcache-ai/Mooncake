@@ -447,14 +447,14 @@ TEST_F(StandbyStateMachineTest, TestMaxErrorsReachedAutoTransition) {
 
     // IncrementErrors() automatically triggers MAX_ERRORS_REACHED when
     // threshold is reached
-    for (int i = 0; i < StandbyStateMachine::kMaxConsecutiveErrors; ++i) {
+    for (int i = 0; i < StandbyStateMachine::MAX_CONSECUTIVE_ERRORS; ++i) {
         machine_->IncrementErrors();
     }
 
     // Should have transitioned to RECOVERING (from WATCHING on
     // MAX_ERRORS_REACHED)
     EXPECT_EQ(StandbyState::RECOVERING, machine_->GetState());
-    EXPECT_EQ(StandbyStateMachine::kMaxConsecutiveErrors,
+    EXPECT_EQ(StandbyStateMachine::MAX_CONSECUTIVE_ERRORS,
               machine_->GetConsecutiveErrors());
 }
 

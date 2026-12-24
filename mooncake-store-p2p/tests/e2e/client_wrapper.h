@@ -77,31 +77,31 @@ class ClientTestWrapper {
 
    private:
     struct SliceGuard {
-        std::vector<Slice> slices_;
-        std::shared_ptr<SimpleAllocator> allocator_;
+        std::vector<Slice> slices;
+        std::shared_ptr<SimpleAllocator> allocator;
 
         // Allocate memory with a given size.
-        SliceGuard(size_t size, std::shared_ptr<SimpleAllocator> allocator)
-            : allocator_(allocator) {
+        SliceGuard(size_t size, std::shared_ptr<SimpleAllocator> owner)
+            : allocator(owner) {
             try {
                 if (size != 0) {
-                    slices_.reserve(1 + (size - 1) / kMaxSliceSize);
+                    slices.reserve(1 + (size - 1) / MAX_SLICE_SIZE);
                 }
                 while (size != 0) {
-                    auto chunk_size = std::min(size, kMaxSliceSize);
-                    auto ptr = allocator_->allocate(chunk_size);
+                    auto chunk_size = std::min(size, MAX_SLICE_SIZE);
+                    auto ptr = allocator->Allocate(chunk_size);
                     if (!ptr) {
                         throw std::runtime_error(
                             "Failed to allocate memory for slice");
                     }
-                    slices_.emplace_back(Slice{ptr, chunk_size});
+                    slices.emplace_back(Slice{ptr, chunk_size});
                     size -= chunk_size;
                 }
             } catch (...) {
                 LOG(ERROR)
                     << "Slice allocation failed; releasing partial buffers";
-                for (const auto& slice : slices_) {
-                    allocator_->deallocate(slice.ptr, slice.size);
+                for (const auto& slice : slices) {
+                    allocator->Deallocate(slice.ptr, slice.size);
                 }
                 throw;
             }
@@ -112,8 +112,8 @@ class ClientTestWrapper {
         SliceGuard& operator=(const SliceGuard&) = delete;
 
         ~SliceGuard() {
-            for (auto& slice : slices_) {
-                allocator_->deallocate(slice.ptr, slice.size);
+            for (auto& slice : slices) {
+                allocator->Deallocate(slice.ptr, slice.size);
             }
         }
     };

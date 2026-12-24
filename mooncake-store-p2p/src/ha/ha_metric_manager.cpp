@@ -31,7 +31,7 @@ std::string EscapeLabelValue(const std::string& value) {
 }  // namespace
 
 // --- Singleton Instance ---
-HAMetricManager& HAMetricManager::instance() {
+HAMetricManager& HAMetricManager::Instance() {
     static HAMetricManager static_instance;
     return static_instance;
 }
@@ -286,430 +286,426 @@ HAMetricManager::HAMetricManager()
 
 // ========== OpLog Sequence Metrics (Gauge) ==========
 
-void HAMetricManager::set_oplog_last_sequence_id(int64_t seq_id) {
+void HAMetricManager::SetOplogLastSequenceId(int64_t seq_id) {
     oplog_last_sequence_id_.update(seq_id);
 }
 
-int64_t HAMetricManager::get_oplog_last_sequence_id() {
+int64_t HAMetricManager::GetOplogLastSequenceId() {
     return static_cast<int64_t>(oplog_last_sequence_id_.value());
 }
 
-void HAMetricManager::set_oplog_applied_sequence_id(int64_t seq_id) {
+void HAMetricManager::SetOplogAppliedSequenceId(int64_t seq_id) {
     oplog_applied_sequence_id_.update(seq_id);
 }
 
-int64_t HAMetricManager::get_oplog_applied_sequence_id() {
+int64_t HAMetricManager::GetOplogAppliedSequenceId() {
     return static_cast<int64_t>(oplog_applied_sequence_id_.value());
 }
 
-void HAMetricManager::set_oplog_standby_lag(int64_t lag) {
+void HAMetricManager::SetOplogStandbyLag(int64_t lag) {
     oplog_standby_lag_.update(lag);
 }
 
-int64_t HAMetricManager::get_oplog_standby_lag() {
+int64_t HAMetricManager::GetOplogStandbyLag() {
     return static_cast<int64_t>(oplog_standby_lag_.value());
 }
 
-void HAMetricManager::set_oplog_pending_entries(int64_t count) {
+void HAMetricManager::SetOplogPendingEntries(int64_t count) {
     oplog_pending_entries_.update(count);
 }
 
-int64_t HAMetricManager::get_oplog_pending_entries() {
+int64_t HAMetricManager::GetOplogPendingEntries() {
     return static_cast<int64_t>(oplog_pending_entries_.value());
 }
 
-void HAMetricManager::set_oplog_async_queue_size(int64_t size) {
+void HAMetricManager::SetOplogAsyncQueueSize(int64_t size) {
     oplog_async_queue_size_.update(size);
 }
 
-int64_t HAMetricManager::get_oplog_async_queue_size() {
+int64_t HAMetricManager::GetOplogAsyncQueueSize() {
     return static_cast<int64_t>(oplog_async_queue_size_.value());
 }
 
-void HAMetricManager::set_election_is_leader(bool value) {
+void HAMetricManager::SetElectionIsLeader(bool value) {
     election_is_leader_.update(value ? 1 : 0);
 }
 
-void HAMetricManager::set_election_last_successful_renew_timestamp_ms(
+void HAMetricManager::SetElectionLastSuccessfulRenewTimestampMs(
     int64_t timestamp_ms) {
     election_last_successful_renew_timestamp_ms_.update(timestamp_ms);
 }
 
-int64_t HAMetricManager::get_election_last_successful_renew_timestamp_ms() {
+int64_t HAMetricManager::GetElectionLastSuccessfulRenewTimestampMs() {
     return static_cast<int64_t>(
         election_last_successful_renew_timestamp_ms_.value());
 }
 
-void HAMetricManager::set_oplog_async_workers_running(bool value) {
+void HAMetricManager::SetOplogAsyncWorkersRunning(bool value) {
     oplog_async_workers_running_.update(value ? 1 : 0);
 }
 
-void HAMetricManager::set_standby_degraded(bool value) {
+void HAMetricManager::SetStandbyDegraded(bool value) {
     standby_degraded_.update(value ? 1 : 0);
 }
 
-void HAMetricManager::set_primary_degraded(bool value) {
+void HAMetricManager::SetPrimaryDegraded(bool value) {
     primary_degraded_.update(value ? 1 : 0);
 }
 
-void HAMetricManager::set_oplog_last_successful_poll_timestamp_ms(
+void HAMetricManager::SetOplogLastSuccessfulPollTimestampMs(
     int64_t timestamp_ms) {
     oplog_last_successful_poll_timestamp_ms_.update(timestamp_ms);
 }
 
-void HAMetricManager::set_oplog_last_successful_write_timestamp_ms(
+void HAMetricManager::SetOplogLastSuccessfulWriteTimestampMs(
     int64_t timestamp_ms) {
     oplog_last_successful_write_timestamp_ms_.update(timestamp_ms);
 }
 
-int64_t HAMetricManager::get_oplog_last_successful_write_timestamp_ms() {
+int64_t HAMetricManager::GetOplogLastSuccessfulWriteTimestampMs() {
     return static_cast<int64_t>(
         oplog_last_successful_write_timestamp_ms_.value());
 }
 
-void HAMetricManager::set_p2p_snapshot_bootstrap_baseline_sequence_id(
+void HAMetricManager::SetP2PSnapshotBootstrapBaselineSequenceId(
     int64_t seq_id) {
     p2p_snapshot_bootstrap_baseline_sequence_id_.update(seq_id);
 }
 
-void HAMetricManager::set_p2p_bootstrap_catchup_target_sequence_id(
-    int64_t seq_id) {
+void HAMetricManager::SetP2PBootstrapCatchupTargetSequenceId(int64_t seq_id) {
     p2p_bootstrap_catchup_target_sequence_id_.update(seq_id);
 }
 
-void HAMetricManager::set_oplog_trimmed_sequence_id(int64_t seq_id) {
+void HAMetricManager::SetOplogTrimmedSequenceId(int64_t seq_id) {
     oplog_trimmed_sequence_id_.update(seq_id);
 }
 
-int64_t HAMetricManager::get_oplog_trimmed_sequence_id() {
+int64_t HAMetricManager::GetOplogTrimmedSequenceId() {
     return static_cast<int64_t>(oplog_trimmed_sequence_id_.value());
 }
 
-void HAMetricManager::set_oplog_gc_cursor_sequence_id(int64_t seq_id) {
+void HAMetricManager::SetOplogGcCursorSequenceId(int64_t seq_id) {
     oplog_gc_cursor_sequence_id_.update(seq_id);
 }
 
-int64_t HAMetricManager::get_oplog_gc_cursor_sequence_id() {
+int64_t HAMetricManager::GetOplogGcCursorSequenceId() {
     return static_cast<int64_t>(oplog_gc_cursor_sequence_id_.value());
 }
 
-void HAMetricManager::set_master_role(int64_t role) {
-    master_role_.update(role);
-}
+void HAMetricManager::SetMasterRole(int64_t role) { master_role_.update(role); }
 
-int64_t HAMetricManager::get_master_role() {
+int64_t HAMetricManager::GetMasterRole() {
     return static_cast<int64_t>(master_role_.value());
 }
 
-void HAMetricManager::set_snapshot_ready(bool value) {
+void HAMetricManager::SetSnapshotReady(bool value) {
     snapshot_ready_.update(value ? 1 : 0);
 }
 
-int64_t HAMetricManager::get_snapshot_ready() {
+int64_t HAMetricManager::GetSnapshotReady() {
     return static_cast<int64_t>(snapshot_ready_.value());
 }
 
-void HAMetricManager::set_registry_heartbeat_ok(bool value) {
+void HAMetricManager::SetRegistryHeartbeatOk(bool value) {
     registry_heartbeat_ok_.update(value ? 1 : 0);
 }
 
-int64_t HAMetricManager::get_registry_heartbeat_ok() {
+int64_t HAMetricManager::GetRegistryHeartbeatOk() {
     return static_cast<int64_t>(registry_heartbeat_ok_.value());
 }
 
-void HAMetricManager::set_status_updated_timestamp_ms(int64_t timestamp_ms) {
+void HAMetricManager::SetStatusUpdatedTimestampMs(int64_t timestamp_ms) {
     status_updated_timestamp_ms_.update(timestamp_ms);
 }
 
-int64_t HAMetricManager::get_status_updated_timestamp_ms() {
+int64_t HAMetricManager::GetStatusUpdatedTimestampMs() {
     return static_cast<int64_t>(status_updated_timestamp_ms_.value());
 }
 
-void HAMetricManager::set_oplog_consecutive_write_failures(int64_t count) {
+void HAMetricManager::SetOplogConsecutiveWriteFailures(int64_t count) {
     oplog_consecutive_write_failures_.update(count);
 }
 
-int64_t HAMetricManager::get_oplog_consecutive_write_failures() {
+int64_t HAMetricManager::GetOplogConsecutiveWriteFailures() {
     return static_cast<int64_t>(oplog_consecutive_write_failures_.value());
 }
 
-void HAMetricManager::set_oplog_snapshot_ready_standby_count(int64_t count) {
+void HAMetricManager::SetOplogSnapshotReadyStandbyCount(int64_t count) {
     oplog_snapshot_ready_standby_count_.update(count);
 }
 
-int64_t HAMetricManager::get_oplog_snapshot_ready_standby_count() {
+int64_t HAMetricManager::GetOplogSnapshotReadyStandbyCount() {
     return static_cast<int64_t>(oplog_snapshot_ready_standby_count_.value());
 }
 
 // ========== Error Counters ==========
 
-void HAMetricManager::inc_oplog_skipped_entries(int64_t val) {
+void HAMetricManager::IncOplogSkippedEntries(int64_t val) {
     oplog_skipped_entries_total_.inc(val);
 }
 
-int64_t HAMetricManager::get_oplog_skipped_entries_total() {
+int64_t HAMetricManager::GetOplogSkippedEntriesTotal() {
     return static_cast<int64_t>(oplog_skipped_entries_total_.value());
 }
 
-void HAMetricManager::inc_oplog_checksum_failures(int64_t val) {
+void HAMetricManager::IncOplogChecksumFailures(int64_t val) {
     oplog_checksum_failures_total_.inc(val);
 }
 
-int64_t HAMetricManager::get_oplog_checksum_failures_total() {
+int64_t HAMetricManager::GetOplogChecksumFailuresTotal() {
     return static_cast<int64_t>(oplog_checksum_failures_total_.value());
 }
 
-void HAMetricManager::inc_oplog_gap_resolve_attempts(int64_t val) {
+void HAMetricManager::IncOplogGapResolveAttempts(int64_t val) {
     oplog_gap_resolve_attempts_total_.inc(val);
 }
 
-int64_t HAMetricManager::get_oplog_gap_resolve_attempts_total() {
+int64_t HAMetricManager::GetOplogGapResolveAttemptsTotal() {
     return static_cast<int64_t>(oplog_gap_resolve_attempts_total_.value());
 }
 
-void HAMetricManager::inc_oplog_gap_resolve_success(int64_t val) {
+void HAMetricManager::IncOplogGapResolveSuccess(int64_t val) {
     oplog_gap_resolve_success_total_.inc(val);
 }
 
-int64_t HAMetricManager::get_oplog_gap_resolve_success_total() {
+int64_t HAMetricManager::GetOplogGapResolveSuccessTotal() {
     return static_cast<int64_t>(oplog_gap_resolve_success_total_.value());
 }
 
-void HAMetricManager::inc_oplog_write_failures(int64_t val) {
+void HAMetricManager::IncOplogWriteFailures(int64_t val) {
     oplog_write_failures_total_.inc(val);
 }
 
-int64_t HAMetricManager::get_oplog_write_failures_total() {
+int64_t HAMetricManager::GetOplogWriteFailuresTotal() {
     return static_cast<int64_t>(oplog_write_failures_total_.value());
 }
 
-void HAMetricManager::inc_oplog_write_retries(int64_t val) {
+void HAMetricManager::IncOplogWriteRetries(int64_t val) {
     oplog_write_retries_total_.inc(val);
 }
 
-int64_t HAMetricManager::get_oplog_write_retries_total() {
+int64_t HAMetricManager::GetOplogWriteRetriesTotal() {
     return static_cast<int64_t>(oplog_write_retries_total_.value());
 }
 
-void HAMetricManager::inc_oplog_redis_pipeline_batch_failures(int64_t val) {
+void HAMetricManager::IncOplogRedisPipelineBatchFailures(int64_t val) {
     oplog_redis_pipeline_batch_failures_total_.inc(val);
 }
 
-int64_t HAMetricManager::get_oplog_redis_pipeline_batch_failures_total() {
+int64_t HAMetricManager::GetOplogRedisPipelineBatchFailuresTotal() {
     return static_cast<int64_t>(
         oplog_redis_pipeline_batch_failures_total_.value());
 }
 
-void HAMetricManager::inc_oplog_redis_pipeline_batch_retries(int64_t val) {
+void HAMetricManager::IncOplogRedisPipelineBatchRetries(int64_t val) {
     oplog_redis_pipeline_batch_retries_total_.inc(val);
 }
 
-int64_t HAMetricManager::get_oplog_redis_pipeline_batch_retries_total() {
+int64_t HAMetricManager::GetOplogRedisPipelineBatchRetriesTotal() {
     return static_cast<int64_t>(
         oplog_redis_pipeline_batch_retries_total_.value());
 }
 
-void HAMetricManager::inc_election_attempts(int64_t val) {
+void HAMetricManager::IncElectionAttempts(int64_t val) {
     election_attempts_total_.inc(val);
 }
-void HAMetricManager::inc_election_failures(int64_t val) {
+void HAMetricManager::IncElectionFailures(int64_t val) {
     election_failures_total_.inc(val);
 }
-void HAMetricManager::inc_election_leadership_lost(int64_t val) {
+void HAMetricManager::IncElectionLeadershipLost(int64_t val) {
     election_leadership_lost_total_.inc(val);
 }
-void HAMetricManager::inc_election_renew_failures(int64_t val) {
+void HAMetricManager::IncElectionRenewFailures(int64_t val) {
     election_renew_failures_total_.inc(val);
 }
-int64_t HAMetricManager::get_election_renew_failures_total() {
+int64_t HAMetricManager::GetElectionRenewFailuresTotal() {
     return static_cast<int64_t>(election_renew_failures_total_.value());
 }
-void HAMetricManager::inc_election_reconnects(int64_t val) {
+void HAMetricManager::IncElectionReconnects(int64_t val) {
     election_reconnects_total_.inc(val);
 }
-void HAMetricManager::inc_election_watch_failures(int64_t val) {
+void HAMetricManager::IncElectionWatchFailures(int64_t val) {
     election_watch_failures_total_.inc(val);
 }
-void HAMetricManager::inc_election_polling_fallbacks(int64_t val) {
+void HAMetricManager::IncElectionPollingFallbacks(int64_t val) {
     election_polling_fallbacks_total_.inc(val);
 }
-void HAMetricManager::inc_oplog_best_effort_dropped(int64_t val) {
+void HAMetricManager::IncOplogBestEffortDropped(int64_t val) {
     oplog_best_effort_dropped_total_.inc(val);
 }
-void HAMetricManager::inc_oplog_queue_rejected(int64_t val) {
+void HAMetricManager::IncOplogQueueRejected(int64_t val) {
     oplog_queue_rejected_total_.inc(val);
 }
-void HAMetricManager::inc_oplog_queue_bypassed(int64_t val) {
+void HAMetricManager::IncOplogQueueBypassed(int64_t val) {
     oplog_queue_bypassed_total_.inc(val);
 }
-void HAMetricManager::inc_oplog_sync_wait_timeouts(int64_t val) {
+void HAMetricManager::IncOplogSyncWaitTimeouts(int64_t val) {
     oplog_sync_wait_timeouts_total_.inc(val);
 }
-void HAMetricManager::inc_oplog_read_failures(int64_t val) {
+void HAMetricManager::IncOplogReadFailures(int64_t val) {
     oplog_read_failures_total_.inc(val);
 }
-void HAMetricManager::inc_oplog_reader_reconnect_attempts(int64_t val) {
+void HAMetricManager::IncOplogReaderReconnectAttempts(int64_t val) {
     oplog_reader_reconnect_attempts_total_.inc(val);
 }
-void HAMetricManager::inc_oplog_reader_reconnect_failures(int64_t val) {
+void HAMetricManager::IncOplogReaderReconnectFailures(int64_t val) {
     oplog_reader_reconnect_failures_total_.inc(val);
 }
-void HAMetricManager::inc_oplog_reader_reconnects(int64_t val) {
+void HAMetricManager::IncOplogReaderReconnects(int64_t val) {
     oplog_reader_reconnects_total_.inc(val);
 }
-void HAMetricManager::inc_oplog_apply_failures(int64_t val) {
+void HAMetricManager::IncOplogApplyFailures(int64_t val) {
     oplog_apply_failures_total_.inc(val);
 }
-void HAMetricManager::inc_oplog_best_effort_apply_skipped(int64_t val) {
+void HAMetricManager::IncOplogBestEffortApplySkipped(int64_t val) {
     oplog_best_effort_apply_skipped_total_.inc(val);
 }
-void HAMetricManager::inc_oplog_confirmed_holes(int64_t val) {
+void HAMetricManager::IncOplogConfirmedHoles(int64_t val) {
     oplog_confirmed_holes_total_.inc(val);
 }
-void HAMetricManager::inc_force_promotions(int64_t val) {
+void HAMetricManager::IncForcePromotions(int64_t val) {
     force_promotions_total_.inc(val);
 }
-void HAMetricManager::inc_promotion_catchup_incomplete(int64_t val) {
+void HAMetricManager::IncPromotionCatchupIncomplete(int64_t val) {
     promotion_catchup_incomplete_total_.inc(val);
 }
-void HAMetricManager::inc_promotion_restore_failures(int64_t val) {
+void HAMetricManager::IncPromotionRestoreFailures(int64_t val) {
     promotion_restore_failures_total_.inc(val);
 }
-void HAMetricManager::inc_promotion_skipped_replicas(int64_t val) {
+void HAMetricManager::IncPromotionSkippedReplicas(int64_t val) {
     promotion_skipped_replicas_total_.inc(val);
 }
-void HAMetricManager::inc_promotion_skipped_objects(int64_t val) {
+void HAMetricManager::IncPromotionSkippedObjects(int64_t val) {
     promotion_skipped_objects_total_.inc(val);
 }
 
-void HAMetricManager::inc_p2p_snapshot_bootstrap_success(int64_t val) {
+void HAMetricManager::IncP2PSnapshotBootstrapSuccess(int64_t val) {
     p2p_snapshot_bootstrap_success_total_.inc(val);
 }
 
-void HAMetricManager::inc_p2p_snapshot_bootstrap_failures(int64_t val) {
+void HAMetricManager::IncP2PSnapshotBootstrapFailures(int64_t val) {
     p2p_snapshot_bootstrap_failures_total_.inc(val);
 }
 
-void HAMetricManager::inc_p2p_snapshot_resync_success(int64_t val) {
+void HAMetricManager::IncP2PSnapshotResyncSuccess(int64_t val) {
     p2p_snapshot_resync_success_total_.inc(val);
 }
 
-void HAMetricManager::inc_p2p_snapshot_resync_failures(int64_t val) {
+void HAMetricManager::IncP2PSnapshotResyncFailures(int64_t val) {
     p2p_snapshot_resync_failures_total_.inc(val);
 }
 
-void HAMetricManager::inc_oplog_trim_advance_success(int64_t val) {
+void HAMetricManager::IncOplogTrimAdvanceSuccess(int64_t val) {
     oplog_trim_advance_success_total_.inc(val);
 }
 
-int64_t HAMetricManager::get_oplog_trim_advance_success_total() {
+int64_t HAMetricManager::GetOplogTrimAdvanceSuccessTotal() {
     return static_cast<int64_t>(oplog_trim_advance_success_total_.value());
 }
 
-void HAMetricManager::inc_oplog_gc_deleted_entries(int64_t val) {
+void HAMetricManager::IncOplogGcDeletedEntries(int64_t val) {
     oplog_gc_deleted_entries_total_.inc(val);
 }
 
-int64_t HAMetricManager::get_oplog_gc_deleted_entries_total() {
+int64_t HAMetricManager::GetOplogGcDeletedEntriesTotal() {
     return static_cast<int64_t>(oplog_gc_deleted_entries_total_.value());
 }
 
-void HAMetricManager::inc_oplog_trim_failures(int64_t val) {
+void HAMetricManager::IncOplogTrimFailures(int64_t val) {
     oplog_trim_failures_total_.inc(val);
 }
 
-int64_t HAMetricManager::get_oplog_trim_failures_total() {
+int64_t HAMetricManager::GetOplogTrimFailuresTotal() {
     return static_cast<int64_t>(oplog_trim_failures_total_.value());
 }
 
-void HAMetricManager::inc_oplog_watch_disconnections(int64_t val) {
+void HAMetricManager::IncOplogWatchDisconnections(int64_t val) {
     oplog_watch_disconnections_total_.inc(val);
 }
 
-int64_t HAMetricManager::get_oplog_watch_disconnections_total() {
+int64_t HAMetricManager::GetOplogWatchDisconnectionsTotal() {
     return static_cast<int64_t>(oplog_watch_disconnections_total_.value());
 }
 
-void HAMetricManager::inc_oplog_applied_entries(int64_t val) {
+void HAMetricManager::IncOplogAppliedEntries(int64_t val) {
     oplog_applied_entries_total_.inc(val);
 }
 
-int64_t HAMetricManager::get_oplog_applied_entries_total() {
+int64_t HAMetricManager::GetOplogAppliedEntriesTotal() {
     return static_cast<int64_t>(oplog_applied_entries_total_.value());
 }
 
-void HAMetricManager::inc_oplog_applied_noop_entries(int64_t val) {
+void HAMetricManager::IncOplogAppliedNoopEntries(int64_t val) {
     oplog_applied_noop_entries_total_.inc(val);
 }
 
-int64_t HAMetricManager::get_oplog_applied_noop_entries_total() {
+int64_t HAMetricManager::GetOplogAppliedNoopEntriesTotal() {
     return static_cast<int64_t>(oplog_applied_noop_entries_total_.value());
 }
 
-void HAMetricManager::inc_oplog_dropped_put_end(int64_t val) {
+void HAMetricManager::IncOplogDroppedPutEnd(int64_t val) {
     oplog_dropped_put_end_total_.inc(val);
 }
 
-int64_t HAMetricManager::get_oplog_dropped_put_end_total() {
+int64_t HAMetricManager::GetOplogDroppedPutEndTotal() {
     return static_cast<int64_t>(oplog_dropped_put_end_total_.value());
 }
 
-void HAMetricManager::inc_oplog_batch_commits(int64_t val) {
+void HAMetricManager::IncOplogBatchCommits(int64_t val) {
     oplog_batch_commits_total_.inc(val);
 }
 
-void HAMetricManager::inc_oplog_sync_batch_commits(int64_t val) {
+void HAMetricManager::IncOplogSyncBatchCommits(int64_t val) {
     oplog_sync_batch_commits_total_.inc(val);
 }
 
-int64_t HAMetricManager::get_oplog_batch_commits_total() {
+int64_t HAMetricManager::GetOplogBatchCommitsTotal() {
     return static_cast<int64_t>(oplog_batch_commits_total_.value());
 }
 
-int64_t HAMetricManager::get_oplog_sync_batch_commits_total() {
+int64_t HAMetricManager::GetOplogSyncBatchCommitsTotal() {
     return static_cast<int64_t>(oplog_sync_batch_commits_total_.value());
 }
 
 // ========== Latency Histograms ==========
 
-void HAMetricManager::observe_oplog_write_latency_us(int64_t latency_us) {
+void HAMetricManager::ObserveOplogWriteLatencyUs(int64_t latency_us) {
     oplog_write_latency_us_.observe(latency_us);
 }
 
-void HAMetricManager::observe_oplog_redis_pipeline_batch_size(
-    int64_t batch_size) {
+void HAMetricManager::ObserveOplogRedisPipelineBatchSize(int64_t batch_size) {
     oplog_redis_pipeline_batch_size_.observe(batch_size);
 }
 
-void HAMetricManager::observe_election_duration_ms(int64_t duration_ms) {
+void HAMetricManager::ObserveElectionDurationMs(int64_t duration_ms) {
     election_duration_ms_.observe(duration_ms);
 }
 
-void HAMetricManager::observe_oplog_apply_latency_us(int64_t latency_us) {
+void HAMetricManager::ObserveOplogApplyLatencyUs(int64_t latency_us) {
     oplog_apply_latency_us_.observe(latency_us);
 }
 
 // ========== State Machine Metrics ==========
 
-void HAMetricManager::set_standby_state(int64_t state_value) {
+void HAMetricManager::SetStandbyState(int64_t state_value) {
     standby_state_.update(state_value);
 }
 
-int64_t HAMetricManager::get_standby_state() {
+int64_t HAMetricManager::GetStandbyState() {
     return static_cast<int64_t>(standby_state_.value());
 }
 
-void HAMetricManager::inc_state_transitions(int64_t val) {
+void HAMetricManager::IncStateTransitions(int64_t val) {
     state_transitions_total_.inc(val);
 }
 
-int64_t HAMetricManager::get_state_transitions_total() {
+int64_t HAMetricManager::GetStateTransitionsTotal() {
     return static_cast<int64_t>(state_transitions_total_.value());
 }
 
 // ========== Serialization ==========
 
-std::string HAMetricManager::serialize_metrics() {
+std::string HAMetricManager::SerializeMetrics() {
     std::stringstream ss;
 
     // Helper lambda to serialize a metric
@@ -798,7 +794,7 @@ std::string HAMetricManager::serialize_metrics() {
     serialize_metric(oplog_apply_latency_us_);
 
     // Doctor includes time-derived diagnoses, so recompute on every scrape.
-    const auto report = HAStatusManager::instance().GetDoctorReport();
+    const auto report = HAStatusManager::Instance().GetDoctorReport();
     ss << "# HELP ha_doctor_health Current local HA doctor health (one-hot).\n"
           "# TYPE ha_doctor_health gauge\n";
     for (const char* health : {"ok", "degraded", "unknown"}) {
@@ -821,33 +817,32 @@ std::string HAMetricManager::serialize_metrics() {
     return ss.str();
 }
 
-std::string HAMetricManager::get_summary_string() {
+std::string HAMetricManager::GetSummaryString() {
     std::stringstream ss;
     ss << "HA Metrics Summary: ";
-    ss << "last_seq=" << get_oplog_last_sequence_id();
-    ss << ", applied_seq=" << get_oplog_applied_sequence_id();
-    ss << ", lag=" << get_oplog_standby_lag();
-    ss << ", pending=" << get_oplog_pending_entries();
-    ss << ", async_queue=" << get_oplog_async_queue_size();
-    ss << ", trimmed_seq=" << get_oplog_trimmed_sequence_id();
-    ss << ", gc_cursor=" << get_oplog_gc_cursor_sequence_id();
-    ss << ", consecutive_write_fail=" << get_oplog_consecutive_write_failures();
-    ss << ", snapshot_ready_standby="
-       << get_oplog_snapshot_ready_standby_count();
-    ss << ", batch_commits=" << get_oplog_batch_commits_total();
-    ss << ", sync_commits=" << get_oplog_sync_batch_commits_total();
-    ss << ", trim_advance_success=" << get_oplog_trim_advance_success_total();
-    ss << ", gc_deleted_entries=" << get_oplog_gc_deleted_entries_total();
-    ss << ", trim_fail=" << get_oplog_trim_failures_total();
-    ss << ", skipped=" << get_oplog_skipped_entries_total();
-    ss << ", checksum_fail=" << get_oplog_checksum_failures_total();
-    ss << ", write_fail=" << get_oplog_write_failures_total();
-    ss << ", renew_fail=" << get_election_renew_failures_total();
-    ss << ", watch_disconn=" << get_oplog_watch_disconnections_total();
-    ss << ", state=" << get_standby_state();
-    ss << ", role=" << get_master_role();
-    ss << ", snapshot_ready=" << get_snapshot_ready();
-    ss << ", registry_heartbeat_ok=" << get_registry_heartbeat_ok();
+    ss << "last_seq=" << GetOplogLastSequenceId();
+    ss << ", applied_seq=" << GetOplogAppliedSequenceId();
+    ss << ", lag=" << GetOplogStandbyLag();
+    ss << ", pending=" << GetOplogPendingEntries();
+    ss << ", async_queue=" << GetOplogAsyncQueueSize();
+    ss << ", trimmed_seq=" << GetOplogTrimmedSequenceId();
+    ss << ", gc_cursor=" << GetOplogGcCursorSequenceId();
+    ss << ", consecutive_write_fail=" << GetOplogConsecutiveWriteFailures();
+    ss << ", snapshot_ready_standby=" << GetOplogSnapshotReadyStandbyCount();
+    ss << ", batch_commits=" << GetOplogBatchCommitsTotal();
+    ss << ", sync_commits=" << GetOplogSyncBatchCommitsTotal();
+    ss << ", trim_advance_success=" << GetOplogTrimAdvanceSuccessTotal();
+    ss << ", gc_deleted_entries=" << GetOplogGcDeletedEntriesTotal();
+    ss << ", trim_fail=" << GetOplogTrimFailuresTotal();
+    ss << ", skipped=" << GetOplogSkippedEntriesTotal();
+    ss << ", checksum_fail=" << GetOplogChecksumFailuresTotal();
+    ss << ", write_fail=" << GetOplogWriteFailuresTotal();
+    ss << ", renew_fail=" << GetElectionRenewFailuresTotal();
+    ss << ", watch_disconn=" << GetOplogWatchDisconnectionsTotal();
+    ss << ", state=" << GetStandbyState();
+    ss << ", role=" << GetMasterRole();
+    ss << ", snapshot_ready=" << GetSnapshotReady();
+    ss << ", registry_heartbeat_ok=" << GetRegistryHeartbeatOk();
     return ss.str();
 }
 

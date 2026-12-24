@@ -55,7 +55,7 @@ struct LogicalTilerConfig {
  *        logical half reaches TilerManager.
  */
 struct TilerConfig {
-    inline static constexpr double kDefaultOffloadHighWatermark = 0.9;
+    inline static constexpr double DEFAULT_OFFLOAD_HIGH_WATERMARK = 0.9;
 
     LogicalTilerConfig logical;
     BlockPoolConfig pool;
@@ -66,7 +66,7 @@ struct TilerConfig {
         std::optional<double> offload_high_watermark;
 
         double EffectiveOffloadHighWatermark(
-            double fallback = kDefaultOffloadHighWatermark) const {
+            double fallback = DEFAULT_OFFLOAD_HIGH_WATERMARK) const {
             return offload_high_watermark.value_or(fallback);
         }
     } placement_policy;
@@ -84,7 +84,7 @@ class TilerManager {
                  std::shared_ptr<BlockPool> block_pool,
                  BlockRegistry block_registry, EventPublisher event_publisher,
                  double offload_high_watermark =
-                     TilerConfig::kDefaultOffloadHighWatermark);
+                     TilerConfig::DEFAULT_OFFLOAD_HIGH_WATERMARK);
 
     /** @param alignment 0 means the pool's minimum alignment. */
     tl::expected<MutableBlock, ErrorCode> Allocate(size_t size,

@@ -33,10 +33,10 @@ class RealClient;
 class ResourceTracker {
    public:
     // Get the singleton instance
-    static ResourceTracker& getInstance();
+    static ResourceTracker& GetInstance();
 
     // Register a DistributedObjectStore instance for cleanup
-    void registerInstance(const std::shared_ptr<PyClient>& instance);
+    void RegisterInstance(const std::shared_ptr<PyClient>& instance);
 
    private:
     ResourceTracker();
@@ -73,30 +73,30 @@ class RealClient : public PyClient {
     ~RealClient();
 
     // Factory to create shared instances and auto-register to ResourceTracker
-    static std::shared_ptr<RealClient> create();
+    static std::shared_ptr<RealClient> Create();
 
-    int setup(const ClientConfig& config);
+    int Setup(const ClientConfig& config);
 
-    int wait_dummy_rpc_server();
+    int WaitDummyRpcServer();
 
-    int initAll(const std::string& protocol, const std::string& device_name,
+    int InitAll(const std::string& protocol, const std::string& device_name,
                 size_t mount_segment_size = 1024 * 1024 * 16) override;
 
-    uint64_t alloc_from_mem_pool(size_t size) override { return 0; };
+    uint64_t AllocFromMemPool(size_t size) override { return 0; };
 
     // Local readiness check used by the Python wrapper.
-    bool is_initialized() const override {
+    bool IsInitialized() const override {
         return state_.load(std::memory_order_acquire) == State::READY;
     }
     // Compile-time architecture, independent of setup or shutdown.
-    DeploymentMode deployment_mode() const override;
+    DeploymentMode GetDeploymentMode() const override;
 
-    int put(const std::string& key, std::span<const char> value,
+    int Put(const std::string& key, std::span<const char> value,
             const std::optional<WriteConfig>& config = std::nullopt) override;
 
-    int register_buffer(void* buffer, size_t size) override;
+    int RegisterBuffer(void* buffer, size_t size) override;
 
-    int unregister_buffer(void* buffer) override;
+    int UnregisterBuffer(void* buffer) override;
 
     /**
      * @brief Get object data directly into a pre-allocated buffer
@@ -108,7 +108,7 @@ class RealClient : public PyClient {
      * @note The buffer address must be previously registered with
      * register_buffer() for zero-copy operations
      */
-    int64_t get_into(
+    int64_t GetInto(
         const std::string& key, void* buffer, size_t size,
         const std::optional<ReadConfig>& config = std::nullopt) override;
 
@@ -123,7 +123,7 @@ class RealClient : public PyClient {
      * @note The buffer addresses must be previously registered with
      * register_buffer() for zero-copy operations
      */
-    std::vector<int64_t> batch_get_into(
+    std::vector<int64_t> BatchGetInto(
         const std::vector<std::string>& keys, const std::vector<void*>& buffers,
         const std::vector<size_t>& sizes,
         const std::optional<ReadConfig>& config = std::nullopt) override;
@@ -140,7 +140,7 @@ class RealClient : public PyClient {
      * @note The buffer addresses must be previously registered with
      * register_buffer() for zero-copy operations
      */
-    std::vector<int> batch_get_into_multi_buffers(
+    std::vector<int> BatchGetIntoMultiBuffers(
         const std::vector<std::string>& keys,
         const std::vector<std::vector<void*>>& all_buffers,
         const std::vector<std::vector<size_t>>& all_sizes,
@@ -157,7 +157,7 @@ class RealClient : public PyClient {
      * @note The buffer address must be previously registered with
      * register_buffer() for zero-copy operations
      */
-    int put_from(
+    int PutFrom(
         const std::string& key, void* buffer, size_t size,
         const std::optional<WriteConfig>& config = std::nullopt) override;
 
@@ -176,7 +176,7 @@ class RealClient : public PyClient {
      * @note The buffer addresses must be previously registered with
      * register_buffer() for zero-copy operations
      */
-    int put_from_with_metadata(
+    int PutFromWithMetadata(
         const std::string& key, void* buffer, void* metadata_buffer,
         size_t size, size_t metadata_size,
         const std::optional<WriteConfig>& config = std::nullopt) override;
@@ -194,7 +194,7 @@ class RealClient : public PyClient {
      * register_buffer() for zero-copy operations
      */
 
-    std::vector<int> batch_put_from(
+    std::vector<int> BatchPutFrom(
         const std::vector<std::string>& keys, const std::vector<void*>& buffers,
         const std::vector<size_t>& sizes,
         const std::optional<WriteConfig>& config = std::nullopt) override;
@@ -212,32 +212,32 @@ class RealClient : public PyClient {
      * @note The buffer addresses must be previously registered with
      * register_buffer() for zero-copy operations
      */
-    std::vector<int> batch_put_from_multi_buffers(
+    std::vector<int> BatchPutFromMultiBuffers(
         const std::vector<std::string>& keys,
         const std::vector<std::vector<void*>>& all_buffers,
         const std::vector<std::vector<size_t>>& all_sizes,
         const std::optional<WriteConfig>& config = std::nullopt) override;
 
-    int put_parts(
+    int PutParts(
         const std::string& key, std::vector<std::span<const char>> values,
         const std::optional<WriteConfig>& config = std::nullopt) override;
 
     // Copy each metadata prefix and payload into one registered buffer.
-    std::vector<int> batch_put_with_metadata(
+    std::vector<int> BatchPutWithMetadata(
         const std::vector<std::string>& keys,
         const std::vector<std::span<const char>>& metadata,
         const std::vector<std::span<const char>>& values,
         const std::optional<WriteConfig>& config);
 
-    int put_batch(
+    int PutBatch(
         const std::vector<std::string>& keys,
         const std::vector<std::span<const char>>& values,
         const std::optional<WriteConfig>& config = std::nullopt) override;
 
     // Snapshot of the local service state, or an empty string if unavailable.
-    [[nodiscard]] std::string get_service_state() const;
+    [[nodiscard]] std::string GetServiceState() const;
 
-    [[nodiscard]] std::string get_hostname() const override;
+    [[nodiscard]] std::string GetHostname() const override;
 
     /**
      * @brief Get a buffer containing the data for a key
@@ -245,7 +245,7 @@ class RealClient : public PyClient {
      * @return std::shared_ptr<BufferHandle> Buffer containing the data, or
      * nullptr if error
      */
-    std::shared_ptr<BufferHandle> get_buffer(
+    std::shared_ptr<BufferHandle> GetBuffer(
         const std::string& key,
         const std::optional<ReadConfig>& config = std::nullopt) override;
 
@@ -255,28 +255,28 @@ class RealClient : public PyClient {
      * @return Vector of std::shared_ptr<BufferHandle> buffers containing the
      * data, or nullptr for each key if error
      */
-    std::vector<std::shared_ptr<BufferHandle>> batch_get_buffer(
+    std::vector<std::shared_ptr<BufferHandle>> BatchGetBuffer(
         const std::vector<std::string>& keys,
         const std::optional<ReadConfig>& config = std::nullopt) override;
 
-    int remove(const std::string& key, bool force = false) override;
+    int Remove(const std::string& key, bool force = false) override;
 
-    long removeByRegex(const std::string& str, bool force = false) override;
+    long RemoveByRegex(const std::string& str, bool force = false) override;
 
-    long removeAll(bool force = false) override;
+    long RemoveAll(bool force = false) override;
 
-    long removeAllLocal() override;
+    long RemoveAllLocal() override;
 
-    int removeLocal(const std::string& key) override;
+    int RemoveLocal(const std::string& key) override;
 
-    int tearDownAll() override;
+    int TearDownAll() override;
 
     /**
      * @brief Check if an object exists
      * @param key Key to check
      * @return 1 if exists, 0 if not exists, -1 if error
      */
-    int isExist(const std::string& key) override;
+    int IsExist(const std::string& key) override;
 
     /**
      * @brief Check if multiple objects exist
@@ -284,7 +284,7 @@ class RealClient : public PyClient {
      * @return Vector of existence results: 1 if exists, 0 if not exists, -1 if
      * error
      */
-    std::vector<int> batchIsExist(const std::vector<std::string>& keys);
+    std::vector<int> BatchIsExist(const std::vector<std::string>& keys);
 
     /**
      * @brief Get the size of an object
@@ -292,7 +292,7 @@ class RealClient : public PyClient {
      * @return Size of the object in bytes, or -1 if error or object doesn't
      * exist
      */
-    int64_t getSize(const std::string& key) override;
+    int64_t GetSize(const std::string& key) override;
 
     // Dummy client helper functions that return tl::expected
     tl::expected<std::string, ErrorCode> get_dummy_helper(
@@ -336,7 +336,7 @@ class RealClient : public PyClient {
     tl::expected<DeploymentMode, ErrorCode> service_ready_internal();
 
     // Standalone deployment enables both Dummy RPC and heartbeat monitoring.
-    tl::expected<void, ErrorCode> setup_internal(
+    tl::expected<void, ErrorCode> SetupInternal(
         const ClientConfig& config, bool enable_dummy_service = false,
         size_t rpc_thread_count = 1, uint16_t rpc_port = 50052,
         uint16_t dummy_heartbeat_rpc_port = 0);
@@ -370,45 +370,45 @@ class RealClient : public PyClient {
     friend struct RealClientTestHelper;
 
     struct MappedShm {
-        std::string shm_name_;
+        std::string shm_name;
         // Offset = real_base - dummy_base
-        uintptr_t shm_addr_offset_ = 0;
-        void* shm_buffer_ = nullptr;
-        size_t shm_size_ = 0;        // Actual mapping length for munmap.
-        size_t requested_size_ = 0;  // Accessible bytes from dummy_base_addr_.
-        uintptr_t dummy_base_addr_ = 0;
-        bool te_registered_ = true;  // Cleared before the first munmap attempt.
+        uintptr_t shm_addr_offset = 0;
+        void* shm_buffer = nullptr;
+        size_t shm_size = 0;        // Actual mapping length for munmap.
+        size_t requested_size = 0;  // Accessible bytes from dummy_base_addr_.
+        uintptr_t dummy_base_addr = 0;
+        bool te_registered = true;  // Cleared before the first munmap attempt.
 
-        void* translate(uint64_t address, size_t size) const;
-        ErrorCode release(ClientServiceImpl& service);
+        void* Translate(uint64_t address, size_t size) const;
+        ErrorCode Release(ClientServiceImpl& service);
     };
 
     enum class ShmState { ACTIVE, UNREGISTERING, UNMAPPING };
 
     struct ShmContext {
         // Guarded by dummy_client_mutex_. Only group unmap hides the context.
-        ShmState state_ = ShmState::ACTIVE;
+        ShmState state = ShmState::ACTIVE;
 
-        mutable SharedMutex mutex_;
-        std::vector<MappedShm> mapped_shms_ GUARDED_BY(mutex_);
-        std::shared_ptr<ClientBufferAllocator> client_buffer_allocator_
-            GUARDED_BY(mutex_) = nullptr;
+        mutable SharedMutex mutex;
+        std::vector<MappedShm> mapped_shms GUARDED_BY(mutex);
+        std::shared_ptr<ClientBufferAllocator> client_buffer_allocator
+            GUARDED_BY(mutex) = nullptr;
     };
 
     // boost lockfree queue requires trivial assignment operator
     struct PodUUID {
-        uint64_t first_;
-        uint64_t second_;
+        uint64_t first;
+        uint64_t second;
     };
 
     // Internal implementations returning native results.
     // Share mem management for dummy client
     // Modified: map_shm_internal now takes fd instead of just name
-    tl::expected<void, ErrorCode> map_shm_internal(int fd,
-                                                   uint64_t shm_base_addr,
-                                                   size_t requested_size,
-                                                   bool is_local_buffer,
-                                                   const UUID& client_id);
+    tl::expected<void, ErrorCode> map_shm_internal_(int fd,
+                                                    uint64_t shm_base_addr,
+                                                    size_t requested_size,
+                                                    bool is_local_buffer,
+                                                    const UUID& client_id);
 
     static tl::expected<std::vector<void*>, ErrorCode> translate_dummy_buffers_(
         const std::vector<MappedShm>& mappings,
@@ -419,57 +419,57 @@ class RealClient : public PyClient {
         const std::string& protocol, const std::string& device_name,
         size_t mount_segment_size = 1024 * 1024 * 16);
 
-    tl::expected<void, ErrorCode> unregister_buffer_internal(void* buffer);
+    tl::expected<void, ErrorCode> unregister_buffer_internal_(void* buffer);
 
-    tl::expected<void, ErrorCode> put_internal(
+    tl::expected<void, ErrorCode> put_internal_(
         const std::string& key, std::span<const char> value,
         const std::optional<WriteConfig>& config,
         std::shared_ptr<ClientBufferAllocator> client_buffer_allocator =
             nullptr);
 
-    tl::expected<void, ErrorCode> register_buffer_internal(void* buffer,
-                                                           size_t size);
+    tl::expected<void, ErrorCode> register_buffer_internal_(void* buffer,
+                                                            size_t size);
 
-    tl::expected<int64_t, ErrorCode> get_into_internal(
+    tl::expected<int64_t, ErrorCode> get_into_internal_(
         const std::string& key, void* buffer, size_t size,
         const std::optional<ReadConfig>& config = std::nullopt);
 
-    std::vector<tl::expected<int64_t, ErrorCode>> batch_get_into_internal(
+    std::vector<tl::expected<int64_t, ErrorCode>> batch_get_into_internal_(
         const std::vector<std::string>& keys, const std::vector<void*>& buffers,
         const std::vector<size_t>& sizes,
         const std::optional<ReadConfig>& config = std::nullopt);
 
     std::vector<tl::expected<int64_t, ErrorCode>>
-    batch_get_into_multi_buffers_internal(
+    batch_get_into_multi_buffers_internal_(
         const std::vector<std::string>& keys,
         const std::vector<std::vector<void*>>& all_buffers,
         const std::vector<std::vector<size_t>>& all_sizes,
         bool aggregate_same_segment_task,
         const std::optional<ReadConfig>& config = std::nullopt);
 
-    tl::expected<void, ErrorCode> put_from_internal(
+    tl::expected<void, ErrorCode> put_from_internal_(
         const std::string& key, void* buffer, size_t size,
         const std::optional<WriteConfig>& config = std::nullopt);
 
-    std::vector<tl::expected<void, ErrorCode>> batch_put_from_internal(
+    std::vector<tl::expected<void, ErrorCode>> batch_put_from_internal_(
         const std::vector<std::string>& keys, const std::vector<void*>& buffers,
         const std::vector<size_t>& sizes,
         const std::optional<WriteConfig>& config = std::nullopt);
 
     std::vector<tl::expected<void, ErrorCode>>
-    batch_put_from_multi_buffers_internal(
+    batch_put_from_multi_buffers_internal_(
         const std::vector<std::string>& keys,
         const std::vector<std::vector<void*>>& all_buffers,
         const std::vector<std::vector<size_t>>& all_sizes,
         const std::optional<WriteConfig>& config = std::nullopt);
 
-    tl::expected<void, ErrorCode> put_parts_internal(
+    tl::expected<void, ErrorCode> put_parts_internal_(
         const std::string& key, std::vector<std::span<const char>> values,
         const std::optional<WriteConfig>& config,
         std::shared_ptr<ClientBufferAllocator> client_buffer_allocator =
             nullptr);
 
-    tl::expected<void, ErrorCode> put_batch_internal(
+    tl::expected<void, ErrorCode> put_batch_internal_(
         const std::vector<std::string>& keys,
         const std::vector<std::span<const char>>& values,
         const std::optional<WriteConfig>& config,
@@ -480,20 +480,20 @@ class RealClient : public PyClient {
     tl::expected<void, ErrorCode> destroy_locked_(
         std::shared_ptr<ClientServiceImpl> service = nullptr);
 
-    std::shared_ptr<BufferHandle> get_buffer_internal(
+    std::shared_ptr<BufferHandle> get_buffer_internal_(
         const std::string& key,
         std::shared_ptr<ClientBufferAllocator> client_buffer_allocator =
             nullptr,
         const std::optional<ReadConfig>& config = std::nullopt);
 
-    std::vector<std::shared_ptr<BufferHandle>> batch_get_buffer_internal(
+    std::vector<std::shared_ptr<BufferHandle>> batch_get_buffer_internal_(
         const std::vector<std::string>& keys,
         const std::optional<ReadConfig>& config = std::nullopt);
 
     std::shared_ptr<ShmContext> find_shm_context_(const UUID& client_id);
 
-    tl::expected<void, ErrorCode> cleanup_shm(const UUID& client_id,
-                                              std::optional<uint64_t> base);
+    tl::expected<void, ErrorCode> cleanup_shm_(const UUID& client_id,
+                                               std::optional<uint64_t> base);
     ErrorCode release_shm_context_(ClientServiceImpl& service,
                                    ShmContext& context,
                                    std::optional<uint64_t> base);

@@ -86,7 +86,7 @@ class ScopedVLogTimer {
                     end_time - start_time_);
 
             std::ostringstream oss;
-            oss << expected_to_str(expected);
+            oss << ExpectedToStr(expected);
             VLOG(level_) << function_name_ << " response: " << oss.str()
                          << ", latency=" << latency.count() << "us";
             logged_response_ = true;

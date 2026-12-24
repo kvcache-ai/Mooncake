@@ -241,7 +241,7 @@ std::unique_ptr<ManagerEnv> MakeManager(
                                        std::move(callbacks), {});
     if (!created) {
         ADD_FAILURE() << "DataManager::Create failed: "
-                      << toString(created.error());
+                      << ToString(created.error());
         return nullptr;
     }
     env->manager = std::move(created.value());
@@ -313,7 +313,7 @@ class DataManagerContractTest : public ::testing::Test {
 
     const std::filesystem::path storage_file_ =
         std::filesystem::temp_directory_path() /
-        ("mooncake_dm_contract_" + std::to_string(generate_uuid().first) +
+        ("mooncake_dm_contract_" + std::to_string(GenerateUuid().first) +
          ".data");
     std::unique_ptr<ManagerEnv> env_;
 };
@@ -330,7 +330,7 @@ TEST_F(DataManagerContractTest, PutThenGetSingleSlice) {
     EXPECT_TRUE(dm_().Exist(key));
 
     auto got = get_(key, payload.size());
-    ASSERT_TRUE(got.has_value()) << toString(got.error());
+    ASSERT_TRUE(got.has_value()) << ToString(got.error());
     EXPECT_EQ(*got, payload);
 }
 
@@ -346,7 +346,7 @@ TEST_F(DataManagerContractTest, GetScattersIntoMultipleSlices) {
                                  {part_b.data(), part_b.size()},
                                  {part_c.data(), part_c.size()}};
     auto handle = dm_().Get(key, slices);
-    ASSERT_TRUE(handle.has_value()) << toString(handle.error());
+    ASSERT_TRUE(handle.has_value()) << ToString(handle.error());
     ASSERT_TRUE(handle.value().task_handle->Wait().has_value());
     EXPECT_EQ(part_a + part_b + part_c, payload);
     EXPECT_EQ(handle.value().data_size, static_cast<int64_t>(payload.size()));
@@ -357,15 +357,15 @@ TEST_F(DataManagerContractTest, GetWithAllocatorReturnsExactSizedBuffer) {
     const std::string payload = make_payload_(2048);
     ASSERT_TRUE(put_(key, payload).has_value());
 
-    auto allocator = ClientBufferAllocator::create(64ULL * 1024 * 1024);
+    auto allocator = ClientBufferAllocator::Create(64ULL * 1024 * 1024);
     ASSERT_NE(allocator, nullptr);
     auto handle = dm_().Get(key, allocator);
-    ASSERT_TRUE(handle.has_value()) << toString(handle.error());
+    ASSERT_TRUE(handle.has_value()) << ToString(handle.error());
     ASSERT_TRUE(handle.value().task_handle->Wait().has_value());
     ASSERT_NE(handle.value().read_buf, nullptr);
     ASSERT_EQ(handle.value().read_buf->size(), payload.size());
     EXPECT_EQ(
-        std::string(static_cast<const char*>(handle.value().read_buf->ptr()),
+        std::string(static_cast<const char*>(handle.value().read_buf->Ptr()),
                     payload.size()),
         payload);
 }
@@ -553,7 +553,7 @@ TEST_F(DataManagerContractTest, NoSecondWriterSlipsInWhileAPutIsCopying) {
     writing.store(false, std::memory_order_release);
     intruder.join();
 
-    ASSERT_TRUE(waited.has_value()) << toString(waited.error());
+    ASSERT_TRUE(waited.has_value()) << ToString(waited.error());
     EXPECT_GT(attempts.load(), 0);
     EXPECT_EQ(intruders.load(), 0)
         << "a second writer allocated while the first was still copying";
@@ -636,7 +636,7 @@ TEST_F(DataManagerContractTest, QueryReturnsTierAndSize) {
     ASSERT_FALSE(tier_views.empty());
 
     auto query = dm_().Query(key);
-    ASSERT_TRUE(query.has_value()) << toString(query.error());
+    ASSERT_TRUE(query.has_value()) << ToString(query.error());
     EXPECT_EQ(query->second, payload.size());
     bool known_tier = false;
     for (const auto& view : tier_views) {
@@ -776,8 +776,8 @@ TEST_F(DataManagerContractTest, RegexDeleteMatchesSubstringsAndKeepsOtherData) {
 }
 
 TEST_F(DataManagerContractTest, ConcurrentRegexDeletesCountEachKeyOnce) {
-    constexpr long count = 32;
-    for (long i = 0; i < count; ++i) {
+    constexpr long OPERATION_COUNT = 32;
+    for (long i = 0; i < OPERATION_COUNT; ++i) {
         ASSERT_TRUE(
             put_("race_" + std::to_string(i), make_payload_(64)).has_value());
     }
@@ -788,8 +788,8 @@ TEST_F(DataManagerContractTest, ConcurrentRegexDeletesCountEachKeyOnce) {
     auto second = other.get();
     ASSERT_TRUE(first.has_value()) << first.error();
     ASSERT_TRUE(second.has_value()) << second.error();
-    EXPECT_EQ(*first + *second, count);
-    EXPECT_EQ(recorder_().RemoveCount(), static_cast<size_t>(count));
+    EXPECT_EQ(*first + *second, OPERATION_COUNT);
+    EXPECT_EQ(recorder_().RemoveCount(), static_cast<size_t>(OPERATION_COUNT));
 }
 
 TEST_F(DataManagerContractTest, RemoveAllReturnsDistinctKeyCount) {
@@ -801,7 +801,7 @@ TEST_F(DataManagerContractTest, RemoveAllReturnsDistinctKeyCount) {
     }
 
     auto removed = dm_().RemoveAll();
-    ASSERT_TRUE(removed.has_value()) << toString(removed.error());
+    ASSERT_TRUE(removed.has_value()) << ToString(removed.error());
     EXPECT_EQ(*removed, KEYS);
     for (int i = 0; i < KEYS; ++i) {
         EXPECT_FALSE(dm_().Exist("contract_removeall_" + std::to_string(i)));
@@ -990,7 +990,7 @@ TEST_F(DataManagerContractTest, PreWriteCommitMakesObjectVisible) {
     const std::string payload = make_payload_(256);
 
     auto pre = dm_().PreWrite(key, payload.size());
-    ASSERT_TRUE(pre.has_value()) << toString(pre.error());
+    ASSERT_TRUE(pre.has_value()) << ToString(pre.error());
     EXPECT_NE(pre->remote_buffer.addr, 0U);
     EXPECT_EQ(pre->remote_buffer.size, payload.size());
     EXPECT_FALSE(IsZeroUUID(pre->write_operation_id));
@@ -1047,7 +1047,7 @@ TEST_F(DataManagerContractTest, WriteCommitRejectsWrongToken) {
     auto pre = dm_().PreWrite(key, 128);
     ASSERT_TRUE(pre.has_value());
 
-    auto wrong = dm_().WriteCommit(key, generate_uuid());
+    auto wrong = dm_().WriteCommit(key, GenerateUuid());
     ASSERT_FALSE(wrong.has_value());
     EXPECT_EQ(wrong.error(), ErrorCode::INVALID_WRITE);
     EXPECT_FALSE(dm_().Exist(key));
@@ -1058,7 +1058,7 @@ TEST_F(DataManagerContractTest, WriteCommitRejectsWrongToken) {
 }
 
 TEST_F(DataManagerContractTest, WriteCommitRejectsInvalidArguments) {
-    auto empty_key = dm_().WriteCommit("", generate_uuid());
+    auto empty_key = dm_().WriteCommit("", GenerateUuid());
     ASSERT_FALSE(empty_key.has_value());
     EXPECT_EQ(empty_key.error(), ErrorCode::INVALID_PARAMS);
 
@@ -1068,7 +1068,7 @@ TEST_F(DataManagerContractTest, WriteCommitRejectsInvalidArguments) {
 }
 
 TEST_F(DataManagerContractTest, WriteCommitWithoutPreWriteFails) {
-    auto result = dm_().WriteCommit("contract_commit_orphan", generate_uuid());
+    auto result = dm_().WriteCommit("contract_commit_orphan", GenerateUuid());
     ASSERT_FALSE(result.has_value());
     EXPECT_FALSE(dm_().Exist("contract_commit_orphan"));
 }
@@ -1088,7 +1088,7 @@ TEST_F(DataManagerContractTest, WriteRevokeReleasesTheLease) {
 }
 
 TEST_F(DataManagerContractTest, WriteRevokeIsIdempotentForUnknownKey) {
-    auto result = dm_().WriteRevoke("contract_revoke_absent", generate_uuid());
+    auto result = dm_().WriteRevoke("contract_revoke_absent", GenerateUuid());
     EXPECT_TRUE(result.has_value())
         << "revoking a lease that does not exist must be a no-op success";
 }
@@ -1098,7 +1098,7 @@ TEST_F(DataManagerContractTest, WriteRevokeRejectsForeignToken) {
     auto pre = dm_().PreWrite(key, 128);
     ASSERT_TRUE(pre.has_value());
 
-    auto wrong = dm_().WriteRevoke(key, generate_uuid());
+    auto wrong = dm_().WriteRevoke(key, GenerateUuid());
     ASSERT_FALSE(wrong.has_value());
     EXPECT_EQ(wrong.error(), ErrorCode::INVALID_WRITE);
 
@@ -1116,7 +1116,7 @@ TEST_F(DataManagerContractTest, PinKeyReturnsUsableAddressAndRefCounts) {
     ASSERT_TRUE(put_(key, payload).has_value());
 
     auto first = dm_().PinKey(key);
-    ASSERT_TRUE(first.has_value()) << toString(first.error());
+    ASSERT_TRUE(first.has_value()) << ToString(first.error());
     EXPECT_NE(first->remote_buffer.addr, 0U);
     EXPECT_EQ(first->remote_buffer.size, payload.size());
     EXPECT_EQ(
@@ -1152,7 +1152,7 @@ TEST_F(DataManagerContractTest, UnPinKeyRejectsForeignToken) {
     auto pin = dm_().PinKey(key);
     ASSERT_TRUE(pin.has_value());
 
-    auto wrong = dm_().UnPinKey(key, generate_uuid());
+    auto wrong = dm_().UnPinKey(key, GenerateUuid());
     ASSERT_FALSE(wrong.has_value());
     EXPECT_EQ(wrong.error(), ErrorCode::INVALID_READ);
 
@@ -1163,11 +1163,11 @@ TEST_F(DataManagerContractTest, UnPinKeyIsIdempotentWithoutLease) {
     const std::string key = "contract_unpin_absent";
     ASSERT_TRUE(put_(key, make_payload_(64)).has_value());
     // Never pinned: unpinning is a no-op success.
-    EXPECT_TRUE(dm_().UnPinKey(key, generate_uuid()).has_value());
+    EXPECT_TRUE(dm_().UnPinKey(key, GenerateUuid()).has_value());
 }
 
 TEST_F(DataManagerContractTest, UnPinKeyRejectsInvalidArguments) {
-    auto empty_key = dm_().UnPinKey("", generate_uuid());
+    auto empty_key = dm_().UnPinKey("", GenerateUuid());
     ASSERT_FALSE(empty_key.has_value());
     EXPECT_EQ(empty_key.error(), ErrorCode::INVALID_PARAMS);
 
@@ -1468,7 +1468,7 @@ TEST_F(DataManagerTieredContractTest, LocalWritesLandOnTheFastTierOnly) {
     std::vector<Slice> slices = {
         {const_cast<char*>(payload.data()), payload.size()}};
     auto handle = env_->manager->Put(key, slices);
-    ASSERT_TRUE(handle.has_value()) << toString(handle.error());
+    ASSERT_TRUE(handle.has_value()) << ToString(handle.error());
     ASSERT_TRUE(handle.value()->Wait().has_value());
 
     const UUID dram = dram_tier_id_();
@@ -1630,7 +1630,7 @@ TEST_F(DataManagerEvictionContractTest, FullFastTierReclaimsSpace) {
     const std::string payload(BLOCK, 'z');
     auto extra = put_("evict_new_key", payload);
 
-    ASSERT_TRUE(extra.has_value()) << toString(extra.error());
+    ASSERT_TRUE(extra.has_value()) << ToString(extra.error());
     EXPECT_TRUE(dm_().Exist("evict_new_key"));
     auto got = get_("evict_new_key", payload.size());
     ASSERT_TRUE(got.has_value());
@@ -1688,7 +1688,7 @@ TEST_F(DataManagerEvictionContractTest, ReadKeysOutliveUnreadOnesUnderReclaim) {
 
     for (int i = 0; i < 12; ++i) {
         auto got = get_("evict_warm", BLOCK);
-        ASSERT_TRUE(got.has_value()) << toString(got.error());
+        ASSERT_TRUE(got.has_value()) << ToString(got.error());
     }
     dm_().drain_for_test_();
 
@@ -1714,7 +1714,7 @@ TEST_F(DataManagerEvictionContractTest, ReadKeysOutliveUnreadOnesUnderReclaim) {
     const bool cold_survives = !dm_().GetReplicaTierIds("evict_cold").empty();
     auto cold = get_("evict_cold", BLOCK);
     if (cold_survives) {
-        ASSERT_TRUE(cold.has_value()) << toString(cold.error());
+        ASSERT_TRUE(cold.has_value()) << ToString(cold.error());
         EXPECT_EQ(*cold, cold_payload);
     } else {
         ASSERT_FALSE(cold.has_value())

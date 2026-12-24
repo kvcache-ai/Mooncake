@@ -302,7 +302,7 @@ TEST_F(ReviewRegressionTest, UsageUnregistrationWaitsForCurrentSampling) {
     block = true;
     auto sampler = std::async(std::launch::async, [&] {
         std::string out;
-        metric->serialize(out);
+        metric->Serialize(out);
     });
     entered.get_future().wait();
     auto unregister = std::async(std::launch::async,
@@ -312,7 +312,7 @@ TEST_F(ReviewRegressionTest, UsageUnregistrationWaitsForCurrentSampling) {
     sampler.get();
     unregister.get();
     std::string out;
-    metric->serialize(out);
+    metric->Serialize(out);
     EXPECT_EQ(metric->used_bytes.value({"blocking"}), 0);
 }
 
@@ -383,7 +383,7 @@ TEST_F(ReviewRegressionTest,
     std::thread sampler([&] {
         while (!done.load()) {
             std::string out;
-            metric->serialize(out);
+            metric->Serialize(out);
         }
     });
     (*dm)->Stop();
@@ -392,7 +392,7 @@ TEST_F(ReviewRegressionTest,
     done = true;
     sampler.join();
     std::string out;
-    metric->serialize(out);
+    metric->Serialize(out);
     EXPECT_EQ(metric->used_bytes.value({name}), 0);
 }
 

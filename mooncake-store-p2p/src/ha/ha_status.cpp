@@ -47,11 +47,11 @@ int64_t RoleMetricValue(const HAStatusSnapshot& status) {
 }
 
 void UpdateMetrics(const HAStatusSnapshot& status) {
-    auto& metrics = HAMetricManager::instance();
-    metrics.set_master_role(RoleMetricValue(status));
-    metrics.set_snapshot_ready(status.snapshot_ready);
-    metrics.set_registry_heartbeat_ok(status.registry_heartbeat_ok);
-    metrics.set_status_updated_timestamp_ms(status.updated_at_ms);
+    auto& metrics = HAMetricManager::Instance();
+    metrics.SetMasterRole(RoleMetricValue(status));
+    metrics.SetSnapshotReady(status.snapshot_ready);
+    metrics.SetRegistryHeartbeatOk(status.registry_heartbeat_ok);
+    metrics.SetStatusUpdatedTimestampMs(status.updated_at_ms);
 }
 
 bool StartsWith(const std::string& value, const std::string& prefix) {
@@ -184,7 +184,7 @@ HADoctorStatus MakeDoctorStatus(const HAStatusSnapshot& status,
 
 }  // namespace
 
-HAStatusManager& HAStatusManager::instance() {
+HAStatusManager& HAStatusManager::Instance() {
     static HAStatusManager manager;
     return manager;
 }
@@ -555,7 +555,7 @@ void HAStatusManager::SetOpLogProgress(
                             : 0;
     // Use the same local watermark as /ha/status. On a primary this is the
     // latest assigned sequence, which can differ from Redis's persisted latest.
-    HAMetricManager::instance().set_oplog_applied_sequence_id(
+    HAMetricManager::Instance().SetOplogAppliedSequenceId(
         static_cast<int64_t>(applied_sequence_id));
     touch_locked_();
 }

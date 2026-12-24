@@ -74,7 +74,7 @@ class BlockIndexTest : public ::testing::TestWithParam<const char*> {
         config.type = GetParam();
         config.max_victim_candidates = 1024;
         auto index = CreateBlockIndex(config, TILER_ID, ARENA_BYTES);
-        ASSERT_TRUE(index.has_value()) << toString(index.error());
+        ASSERT_TRUE(index.has_value()) << ToString(index.error());
         index_ = std::move(index.value());
     }
 
@@ -108,7 +108,7 @@ class BlockIndexTest : public ::testing::TestWithParam<const char*> {
                             std::string_view payload) {
         auto inserted = insert_payload_(registration, payload);
         CHECK(inserted.has_value()) << "test setup: Insert failed, error="
-                                    << toString(inserted.error());
+                                    << ToString(inserted.error());
     }
 
     std::string read_all_(const ImmutableBlock& block) {

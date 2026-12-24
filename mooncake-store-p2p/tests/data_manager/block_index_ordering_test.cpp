@@ -107,7 +107,7 @@ class BlockIndexFixture : public ::testing::Test {
         CHECK(registration);
         handles_.insert_or_assign(std::string(key), *registration);
         auto inserted = index.Insert(make_completed_(key), *registration);
-        CHECK(inserted) << toString(inserted.error());
+        CHECK(inserted) << ToString(inserted.error());
         BlockToken token;
         token.key = inserted->Key();
         token.registration_id = inserted->Registration();
@@ -174,7 +174,7 @@ class BlockIndexOrderingTest
         config.shard_count = 4;
         config.max_victim_candidates = max_candidates;
         auto index = CreateBlockIndex(config, tiler_id, CAPACITY);
-        CHECK(index) << toString(index.error());
+        CHECK(index) << ToString(index.error());
         return std::move(*index);
     }
 
@@ -365,11 +365,11 @@ TEST_F(BlockIndexFixture, DefaultBandsKeepAnOldHotKeyWarmUntilTheThirdReset) {
         SCOPED_TRACE(frequency);
         // The warm key triggers each reset at counts 6, 8 and 12, so it
         // returns to Warm each time. Only the active key is reheated to 15.
-        const auto epoch = reference.reset_count();
-        for (int i = 0; i < 15 && reference.reset_count() == epoch; ++i) {
+        const auto epoch = reference.ResetCount();
+        for (int i = 0; i < 15 && reference.ResetCount() == epoch; ++i) {
             touch(warm, 1);
         }
-        ASSERT_EQ(reference.reset_count(), epoch + 1);
+        ASSERT_EQ(reference.ResetCount(), epoch + 1);
         touch(active, 15);
         ASSERT_EQ(reference.Estimate(StringHash{}(old)), frequency);
         ASSERT_EQ(
@@ -402,7 +402,7 @@ class TinyLfuMaintenanceTest : public BlockIndexFixture {
     // Mirror the increments to stop exactly at a real reset without assuming
     // any particular string hash. Keep only fully saturated residents.
     std::vector<std::string> fill_until_reset_(const std::string& prefix) {
-        const auto epoch = reference_.reset_count();
+        const auto epoch = reference_.ResetCount();
         std::vector<std::string> keys;
         for (size_t i = 0; i < SKETCH_CAPACITY; ++i) {
             const auto key = prefix + std::to_string(i);
@@ -410,7 +410,7 @@ class TinyLfuMaintenanceTest : public BlockIndexFixture {
             for (int touch = 0; touch < 15; ++touch) {
                 if (touch > 0) index_->OnAccess(token);
                 reference_.Increment(StringHash{}(key));
-                if (reference_.reset_count() != epoch) {
+                if (reference_.ResetCount() != epoch) {
                     index_->EraseById(token.registration_id, token.block_id);
                     return keys;
                 }
@@ -556,7 +556,7 @@ TEST_F(TinyLfuMaintenanceTest, ConcurrentMaintenanceSurvivesBlockReplacement) {
         ASSERT_NE(index_->Erase(registration, token.block_id), nullptr);
         auto inserted =
             index_->Insert(make_completed_(token.key), registration);
-        ASSERT_TRUE(inserted) << token.key << " " << toString(inserted.error());
+        ASSERT_TRUE(inserted) << token.key << " " << ToString(inserted.error());
         EXPECT_NE(inserted->Id(), token.block_id);
         index_->OnAccess(token);
         EXPECT_EQ(index_->Erase(registration, token.block_id), nullptr);

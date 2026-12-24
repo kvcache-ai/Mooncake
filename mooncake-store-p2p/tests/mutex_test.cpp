@@ -123,7 +123,7 @@ TEST(SharedMutexTest, LocksOnConstructionExclusive) {
 TEST(SharedMutexTest, LocksOnConstructionShared) {
     SharedMutex mtx;
     {
-        SharedMutexLocker locker(&mtx, shared_lock);
+        SharedMutexLocker locker(&mtx, SHARED_LOCK);
         EXPECT_TRUE(
             mtx.try_lock_shared());  // Multiple shared locks should be allowed
         // Note: This test does not attempt recursive locking (UB), just checks
@@ -155,7 +155,7 @@ TEST(SharedMutexTest, TryLockSuccess) {
 
 TEST(SharedMutexTest, TryLockSharedSuccess) {
     SharedMutex mtx;
-    SharedMutexLocker locker(&mtx, shared_lock);
+    SharedMutexLocker locker(&mtx, SHARED_LOCK);
     locker.unlock();
 
     bool result = locker.try_lock_shared();
@@ -186,21 +186,21 @@ TEST(SpinLockTest, LockUnlockTest) {
     SpinLock lock;
 
     // The lock is initialized as unlocked.
-    EXPECT_FALSE(lock.is_locked());
+    EXPECT_FALSE(lock.IsLocked());
 
     // Lock it, should success.
     lock.lock();
-    EXPECT_TRUE(lock.is_locked());
+    EXPECT_TRUE(lock.IsLocked());
     // The lock is locked so try_lock should fail.
     EXPECT_FALSE(lock.try_lock());
 
     // Unlock the lock.
     lock.unlock();
-    EXPECT_FALSE(lock.is_locked());
+    EXPECT_FALSE(lock.IsLocked());
 
     // try_lock should success.
     EXPECT_TRUE(lock.try_lock());
-    EXPECT_TRUE(lock.is_locked());
+    EXPECT_TRUE(lock.IsLocked());
 
     // Start a background thread that is blocked.
     std::atomic<bool> thread_started(false);
@@ -229,22 +229,22 @@ TEST(SpinLockTest, LockUnlockTest) {
 
     // The thread is completed.
     EXPECT_TRUE(thread_completed);
-    EXPECT_FALSE(lock.is_locked());
+    EXPECT_FALSE(lock.IsLocked());
 }
 
 TEST(SpinLockTest, SpinLockerTest) {
     SpinLock lock;
     // The lock is initialized as unlocked.
-    EXPECT_FALSE(lock.is_locked());
+    EXPECT_FALSE(lock.IsLocked());
 
     {
         // The lock should be locked in this scope.
         SpinLocker locker(&lock);
-        EXPECT_TRUE(lock.is_locked());
+        EXPECT_TRUE(lock.IsLocked());
     }
 
     // The lock should be unlocked now.
-    EXPECT_FALSE(lock.is_locked());
+    EXPECT_FALSE(lock.IsLocked());
 }
 
 }  // namespace mooncake::test

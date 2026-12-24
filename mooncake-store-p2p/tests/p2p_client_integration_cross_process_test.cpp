@@ -266,7 +266,7 @@ TEST_F(P2PClientCrossProcessTest, BatchQueryKeepsLocalHitsAfterUnregister) {
 TEST_F(P2PClientCrossProcessTest, BatchQueryIpUsesNativeMaster) {
     const auto first = client_->GetClientID();
     const auto second = client2_->GetClientID();
-    const auto missing = generate_uuid();
+    const auto missing = GenerateUuid();
     auto result = client_->BatchQueryIp({first, second, missing, first});
     ASSERT_TRUE(result.has_value()) << result.error();
     ASSERT_EQ(result->size(), 2u);
@@ -284,7 +284,7 @@ TEST_F(P2PClientCrossProcessTest, RemoteBatchPutAndBatchGet) {
     for (const auto& mode : transfer_modes) {
         SCOPED_TRACE("local_transfer_mode=" + mode);
 
-        const int port = getFreeTcpPort();
+        const int port = GetFreeTcpPort();
         ASSERT_GT(port, 0);
         const std::string host = "localhost:" + std::to_string(port);
         auto remote_writer = create_p2p_client_(host, /*rpc_port=*/0, mode);
@@ -363,7 +363,7 @@ TEST_F(P2PClientCrossProcessTest, RemoteBatchPutAndBatchGet) {
             auto buffer_handle = batch_get_handles[i].value();
             ASSERT_NE(buffer_handle, nullptr);
             ASSERT_EQ(buffer_handle->size(), payloads[i].size());
-            EXPECT_EQ(0, std::memcmp(buffer_handle->ptr(), payloads[i].data(),
+            EXPECT_EQ(0, std::memcmp(buffer_handle->Ptr(), payloads[i].data(),
                                      payloads[i].size()));
         }
     }
@@ -441,7 +441,7 @@ TEST_F(P2PClientCrossProcessTest, RemoveRemoteObject) {
         ASSERT_TRUE(client2_->Put(key, slices, local).has_value());
         auto read = client2_->Get(key);
         ASSERT_TRUE(read.has_value()) << read.error();
-        EXPECT_EQ(std::string(static_cast<const char*>((*read)->ptr()),
+        EXPECT_EQ(std::string(static_cast<const char*>((*read)->Ptr()),
                               (*read)->size()),
                   data);
 
@@ -465,7 +465,7 @@ TEST_F(P2PClientCrossProcessTest, RemoveAllReplicasOfOneKey) {
         ASSERT_TRUE(client->Put(key, slices, local).has_value());
         auto read = client->Get(key);
         ASSERT_TRUE(read.has_value()) << read.error();
-        EXPECT_EQ(std::string(static_cast<const char*>((*read)->ptr()),
+        EXPECT_EQ(std::string(static_cast<const char*>((*read)->Ptr()),
                               (*read)->size()),
                   data);
     }
@@ -573,7 +573,7 @@ TEST_F(P2PClientCrossProcessTest, RegexDeleteReportsStalePeer) {
     // The endpoint now belongs to a different client.
     auto& master = client_->GetMasterClient();
     P2PRegisterClientRequest stale;
-    stale.client_id = generate_uuid();
+    stale.client_id = GenerateUuid();
     stale.ip_address = client2_->local_ip_;
     stale.rpc_port = client2_->GetRpcPort();
     ASSERT_TRUE(master.RegisterClient(stale).has_value());
@@ -619,7 +619,7 @@ TEST_F(P2PClientCrossProcessTest, RemoveAllCountsKeysOnBothClients) {
                 ASSERT_TRUE(client->Put(key, slices, local).has_value());
                 auto read = client->Get(key);
                 ASSERT_TRUE(read.has_value()) << read.error();
-                EXPECT_EQ(std::string(static_cast<const char*>((*read)->ptr()),
+                EXPECT_EQ(std::string(static_cast<const char*>((*read)->Ptr()),
                                       (*read)->size()),
                           data);
             }
@@ -659,7 +659,7 @@ TEST_F(P2PClientCrossProcessTest, RemoveAllCountsPartialFailureOnce) {
 
     auto& master = client_->GetMasterClient();
     P2PRegisterClientRequest stale;
-    stale.client_id = generate_uuid();
+    stale.client_id = GenerateUuid();
     stale.ip_address = client2_->local_ip_;
     stale.rpc_port = client2_->GetRpcPort();
     ASSERT_TRUE(master.RegisterClient(stale).has_value());
@@ -680,7 +680,7 @@ TEST_F(P2PClientCrossProcessTest, ForwardRemotePutAndGet) {
     for (const auto& mode : transfer_modes) {
         SCOPED_TRACE("local_transfer_mode=" + mode);
 
-        const int port = getFreeTcpPort();
+        const int port = GetFreeTcpPort();
         ASSERT_GT(port, 0);
         const std::string host = "localhost:" + std::to_string(port);
         auto remote_writer = create_p2p_client_(host, /*rpc_port=*/0, mode,
@@ -738,7 +738,7 @@ TEST_F(P2PClientCrossProcessTest, ForwardRemoteBatchPutAndBatchGet) {
     for (const auto& mode : transfer_modes) {
         SCOPED_TRACE("local_transfer_mode=" + mode);
 
-        const int port = getFreeTcpPort();
+        const int port = GetFreeTcpPort();
         ASSERT_GT(port, 0);
         const std::string host = "localhost:" + std::to_string(port);
         auto remote_writer = create_p2p_client_(host, /*rpc_port=*/0, mode,
@@ -828,7 +828,7 @@ TEST_F(P2PClientCrossProcessTest, ForwardRemoteBatchPutAndBatchGet) {
             auto buffer_handle = batch_get_handles[i].value();
             ASSERT_NE(buffer_handle, nullptr);
             ASSERT_EQ(buffer_handle->size(), payloads[i].size());
-            EXPECT_EQ(0, std::memcmp(buffer_handle->ptr(), payloads[i].data(),
+            EXPECT_EQ(0, std::memcmp(buffer_handle->Ptr(), payloads[i].data(),
                                      payloads[i].size()));
         }
     }
@@ -842,11 +842,11 @@ TEST_F(P2PClientCrossProcessTest, ForwardRemoteBatchPutAndBatchGet) {
 
 TEST_F(P2PClientCrossProcessTest, TeAsyncPollForwardRemoteBatchPutAndGet) {
     const std::vector<size_t> te_async_poll_workers = {0, 4};
-    constexpr int batch_size = 6;
+    constexpr int BATCH_SIZE = 6;
     for (size_t te_async : te_async_poll_workers) {
         SCOPED_TRACE("te_async_poll_worker_num=" + std::to_string(te_async));
 
-        const int port = getFreeTcpPort();
+        const int port = GetFreeTcpPort();
         ASSERT_GT(port, 0);
         const std::string host = "localhost:" + std::to_string(port);
         auto remote_writer =
@@ -857,10 +857,10 @@ TEST_F(P2PClientCrossProcessTest, TeAsyncPollForwardRemoteBatchPutAndGet) {
         std::vector<std::string> keys;
         std::vector<std::span<char>> payloads;
         std::vector<std::vector<Slice>> batched_slices;
-        keys.reserve(batch_size);
-        payloads.reserve(batch_size);
-        batched_slices.reserve(batch_size);
-        for (int i = 0; i < batch_size; ++i) {
+        keys.reserve(BATCH_SIZE);
+        payloads.reserve(BATCH_SIZE);
+        batched_slices.reserve(BATCH_SIZE);
+        for (int i = 0; i < BATCH_SIZE; ++i) {
             keys.push_back("p2p_te_async_fwd_batch_" +
                            std::to_string(te_async) + "_key_" +
                            std::to_string(i));
@@ -868,7 +868,7 @@ TEST_F(P2PClientCrossProcessTest, TeAsyncPollForwardRemoteBatchPutAndGet) {
                 remote_writer, "payload_" + std::to_string(te_async) + "_" +
                                    std::to_string(i)));
         }
-        for (int i = 0; i < batch_size; ++i) {
+        for (int i = 0; i < BATCH_SIZE; ++i) {
             std::vector<Slice> slices;
             slices.emplace_back(Slice{const_cast<char*>(payloads[i].data()),
                                       payloads[i].size()});
@@ -882,7 +882,7 @@ TEST_F(P2PClientCrossProcessTest, TeAsyncPollForwardRemoteBatchPutAndGet) {
             P2PWriteRouteConfig::RETURN_ALL_CANDIDATES;
         auto put_results =
             remote_writer->BatchPut(keys, batched_slices, remote_put_config);
-        ASSERT_EQ(put_results.size(), static_cast<size_t>(batch_size));
+        ASSERT_EQ(put_results.size(), static_cast<size_t>(BATCH_SIZE));
         for (size_t i = 0; i < put_results.size(); ++i) {
             ASSERT_TRUE(put_results[i].has_value())
                 << "Forward BatchPut failed te_async=" << te_async
@@ -892,10 +892,10 @@ TEST_F(P2PClientCrossProcessTest, TeAsyncPollForwardRemoteBatchPutAndGet) {
 
         P2PReadRouteConfig read_config;
         read_config.max_candidates = P2PReadRouteConfig::RETURN_ALL_CANDIDATES;
-        std::vector<std::span<char>> read_payloads(batch_size);
-        std::vector<std::vector<void*>> all_buffers(batch_size);
-        std::vector<std::vector<size_t>> all_sizes(batch_size);
-        for (int i = 0; i < batch_size; ++i) {
+        std::vector<std::span<char>> read_payloads(BATCH_SIZE);
+        std::vector<std::vector<void*>> all_buffers(BATCH_SIZE);
+        std::vector<std::vector<size_t>> all_sizes(BATCH_SIZE);
+        for (int i = 0; i < BATCH_SIZE; ++i) {
             read_payloads[i] = make_buffer_(remote_writer, payloads[i].size());
             all_buffers[i].push_back(read_payloads[i].data());
             all_sizes[i].push_back(read_payloads[i].size());
@@ -903,8 +903,8 @@ TEST_F(P2PClientCrossProcessTest, TeAsyncPollForwardRemoteBatchPutAndGet) {
 
         auto batch_get_results =
             remote_writer->BatchGet(keys, all_buffers, all_sizes, read_config);
-        ASSERT_EQ(batch_get_results.size(), static_cast<size_t>(batch_size));
-        for (int i = 0; i < batch_size; ++i) {
+        ASSERT_EQ(batch_get_results.size(), static_cast<size_t>(BATCH_SIZE));
+        for (int i = 0; i < BATCH_SIZE; ++i) {
             ASSERT_TRUE(batch_get_results[i].has_value())
                 << "Forward BatchGet failed te_async=" << te_async
                 << " key=" << keys[i]
@@ -920,11 +920,11 @@ TEST_F(P2PClientCrossProcessTest, TeAsyncPollForwardRemoteBatchPutAndGet) {
 
 TEST_F(P2PClientCrossProcessTest, TeAsyncPollReverseRemoteBatchPutAndGet) {
     const std::vector<size_t> te_async_poll_workers = {0, 4};
-    constexpr int batch_size = 6;
+    constexpr int BATCH_SIZE = 6;
     for (size_t te_async : te_async_poll_workers) {
         SCOPED_TRACE("te_async_poll_worker_num=" + std::to_string(te_async));
 
-        const int port = getFreeTcpPort();
+        const int port = GetFreeTcpPort();
         ASSERT_GT(port, 0);
         const std::string host = "localhost:" + std::to_string(port);
         auto remote_writer =
@@ -935,10 +935,10 @@ TEST_F(P2PClientCrossProcessTest, TeAsyncPollReverseRemoteBatchPutAndGet) {
         std::vector<std::string> keys;
         std::vector<std::span<char>> payloads;
         std::vector<std::vector<Slice>> batched_slices;
-        keys.reserve(batch_size);
-        payloads.reserve(batch_size);
-        batched_slices.reserve(batch_size);
-        for (int i = 0; i < batch_size; ++i) {
+        keys.reserve(BATCH_SIZE);
+        payloads.reserve(BATCH_SIZE);
+        batched_slices.reserve(BATCH_SIZE);
+        for (int i = 0; i < BATCH_SIZE; ++i) {
             keys.push_back("p2p_te_async_rev_batch_" +
                            std::to_string(te_async) + "_key_" +
                            std::to_string(i));
@@ -946,7 +946,7 @@ TEST_F(P2PClientCrossProcessTest, TeAsyncPollReverseRemoteBatchPutAndGet) {
                 remote_writer, "rev_payload_" + std::to_string(te_async) + "_" +
                                    std::to_string(i)));
         }
-        for (int i = 0; i < batch_size; ++i) {
+        for (int i = 0; i < BATCH_SIZE; ++i) {
             std::vector<Slice> slices;
             slices.emplace_back(Slice{const_cast<char*>(payloads[i].data()),
                                       payloads[i].size()});
@@ -960,7 +960,7 @@ TEST_F(P2PClientCrossProcessTest, TeAsyncPollReverseRemoteBatchPutAndGet) {
             P2PWriteRouteConfig::RETURN_ALL_CANDIDATES;
         auto put_results =
             remote_writer->BatchPut(keys, batched_slices, remote_put_config);
-        ASSERT_EQ(put_results.size(), static_cast<size_t>(batch_size));
+        ASSERT_EQ(put_results.size(), static_cast<size_t>(BATCH_SIZE));
         for (size_t i = 0; i < put_results.size(); ++i) {
             ASSERT_TRUE(put_results[i].has_value())
                 << "Reverse BatchPut failed te_async=" << te_async
@@ -970,10 +970,10 @@ TEST_F(P2PClientCrossProcessTest, TeAsyncPollReverseRemoteBatchPutAndGet) {
 
         P2PReadRouteConfig read_config;
         read_config.max_candidates = P2PReadRouteConfig::RETURN_ALL_CANDIDATES;
-        std::vector<std::span<char>> read_payloads(batch_size);
-        std::vector<std::vector<void*>> all_buffers(batch_size);
-        std::vector<std::vector<size_t>> all_sizes(batch_size);
-        for (int i = 0; i < batch_size; ++i) {
+        std::vector<std::span<char>> read_payloads(BATCH_SIZE);
+        std::vector<std::vector<void*>> all_buffers(BATCH_SIZE);
+        std::vector<std::vector<size_t>> all_sizes(BATCH_SIZE);
+        for (int i = 0; i < BATCH_SIZE; ++i) {
             read_payloads[i] = make_buffer_(remote_writer, payloads[i].size());
             all_buffers[i].push_back(read_payloads[i].data());
             all_sizes[i].push_back(read_payloads[i].size());
@@ -981,8 +981,8 @@ TEST_F(P2PClientCrossProcessTest, TeAsyncPollReverseRemoteBatchPutAndGet) {
 
         auto batch_get_results =
             remote_writer->BatchGet(keys, all_buffers, all_sizes, read_config);
-        ASSERT_EQ(batch_get_results.size(), static_cast<size_t>(batch_size));
-        for (int i = 0; i < batch_size; ++i) {
+        ASSERT_EQ(batch_get_results.size(), static_cast<size_t>(BATCH_SIZE));
+        for (int i = 0; i < BATCH_SIZE; ++i) {
             ASSERT_TRUE(batch_get_results[i].has_value())
                 << "Reverse BatchGet failed te_async=" << te_async
                 << " key=" << keys[i]
@@ -1019,7 +1019,7 @@ TEST_F(P2PClientCrossProcessTest, UnregisterSwitchesToLocalOnly) {
 
     auto get_res = c->Get(key);
     ASSERT_TRUE(get_res.has_value()) << get_res.error();
-    EXPECT_EQ(std::string(static_cast<const char*>((*get_res)->ptr()),
+    EXPECT_EQ(std::string(static_cast<const char*>((*get_res)->Ptr()),
                           (*get_res)->size()),
               data);
 

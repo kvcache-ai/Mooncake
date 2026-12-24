@@ -40,8 +40,8 @@ P2PMasterService::P2PMasterService(const P2PMasterConfig& config,
                                                 : config.oplog.data_dir;
         auto store = OpLogStoreFactory::Create(
             store_type, config.cluster_id, OpLogStoreRole::WRITER,
-            store_location, kDefaultOpLogPollIntervalMs, config.redis.password,
-            config.redis.username, config.redis.db_index,
+            store_location, DEFAULT_OP_LOG_POLL_INTERVAL_MS,
+            config.redis.password, config.redis.username, config.redis.db_index,
             config.oplog.async_queue_max_entries,
             config.oplog.async_queue_overflow_mode,
             config.oplog.best_effort_max_retries,
@@ -63,7 +63,7 @@ P2PMasterService::P2PMasterService(const P2PMasterConfig& config,
             std::shared_ptr<OpLogStore>(std::move(store)));
     }
 
-    P2PMasterMetricManager::instance();
+    P2PMasterMetricManager::Instance();
     client_manager_ = std::make_shared<P2PClientManager>(
         config.client_lifecycle.live_ttl_seconds,
         config.client_lifecycle.crashed_ttl_seconds, view_version);
@@ -88,7 +88,7 @@ void P2PMasterService::initialize_client_manager_() {
         // Only enqueue here: failed admission must not prevent local
         // cleanup. Admitted entries use the existing required-entry retry
         // policy.
-        auto result = manager->AppendAndPersist(OpType_UNREGISTER_CLIENT, "",
+        auto result = manager->AppendAndPersist(OP_TYPE_UNREGISTER_CLIENT, "",
                                                 SerializeP2PPayload(payload),
                                                 /*sync=*/false);
         if (!result) {
@@ -96,7 +96,7 @@ void P2PMasterService::initialize_client_manager_() {
                 << "P2P client crash: failed to enqueue unregister oplog; "
                    "continuing local cleanup without retry"
                 << ", client_id=" << client_id
-                << ", error=" << toString(result.error());
+                << ", error=" << ToString(result.error());
         }
     });
 }
@@ -104,14 +104,14 @@ void P2PMasterService::initialize_client_manager_() {
 std::optional<P2PRouteEntry> P2PMasterService::get_route_snapshot_(
     std::string_view key) const {
     const auto& shard = route_shards_[get_route_shard_index_(key)];
-    SharedMutexLocker lock(&shard.mutex, shared_lock);
+    SharedMutexLocker lock(&shard.mutex, SHARED_LOCK);
     return shard.table.GetRoute(key);
 }
 
 std::vector<std::string> P2PMasterService::list_route_keys_() const {
     std::vector<std::string> keys;
     for (const auto& shard : route_shards_) {
-        SharedMutexLocker lock(&shard.mutex, shared_lock);
+        SharedMutexLocker lock(&shard.mutex, SHARED_LOCK);
         auto shard_keys = shard.table.ListRouteKeys();
         std::move(shard_keys.begin(), shard_keys.end(),
                   std::back_inserter(keys));
@@ -132,7 +132,7 @@ auto P2PMasterService::QueryClientStatus(const UUID& client_id)
 auto P2PMasterService::ExistKey(std::string_view key)
     -> tl::expected<bool, ErrorCode> {
     const auto& shard = route_shards_[get_route_shard_index_(key)];
-    SharedMutexLocker lock(&shard.mutex, shared_lock);
+    SharedMutexLocker lock(&shard.mutex, SHARED_LOCK);
     return shard.table.RouteExists(key);
 }
 
@@ -242,7 +242,7 @@ auto P2PMasterService::GetKeyClients(std::string_view key)
             return tl::make_unexpected(ErrorCode::CLIENT_NOT_FOUND);
         }
         result.push_back(
-            {client_id, client->get_ip_address(), client->get_rpc_port()});
+            {client_id, client->GetIpAddress(), client->GetRpcPort()});
     }
     return result;
 }
@@ -253,8 +253,8 @@ auto P2PMasterService::ListClients()
     std::vector<P2PClientInfo> result;
     result.reserve(clients.size());
     for (const auto& client : clients) {
-        result.push_back({client->get_client_id(), client->get_ip_address(),
-                          client->get_rpc_port()});
+        result.push_back({client->GetClientId(), client->GetIpAddress(),
+                          client->GetRpcPort()});
     }
     return result;
 }
@@ -278,7 +278,7 @@ auto P2PMasterService::GetReadRouteByRegex(std::string_view regex_pattern)
     for (const auto& shard : route_shards_) {
         std::vector<std::string> keys;
         {
-            SharedMutexLocker lock(&shard.mutex, shared_lock);
+            SharedMutexLocker lock(&shard.mutex, SHARED_LOCK);
             keys = shard.table.ListRouteKeys();
         }
         // Keep owning keys only for this shard; regex evaluation stays
@@ -343,7 +343,7 @@ auto P2PMasterService::Remove(std::string_view key)
         return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
     }
 
-    P2PMasterMetricManager::instance().dec_key_count(1);
+    P2PMasterMetricManager::Instance().DecKeyCount(1);
     return {};
 }
 
@@ -364,7 +364,7 @@ auto P2PMasterService::RemoveByRegex(std::string_view regex_pattern)
     for (auto& shard : route_shards_) {
         std::vector<std::string> keys;
         {
-            SharedMutexLocker lock(&shard.mutex, shared_lock);
+            SharedMutexLocker lock(&shard.mutex, SHARED_LOCK);
             keys = shard.table.ListRouteKeys();
         }
         for (const auto& key : keys) {
@@ -383,7 +383,7 @@ auto P2PMasterService::RemoveByRegex(std::string_view regex_pattern)
     }
 
     if (removed_count > 0) {
-        P2PMasterMetricManager::instance().dec_key_count(removed_count);
+        P2PMasterMetricManager::Instance().DecKeyCount(removed_count);
     }
     VLOG(1) << "action=remove_by_regex, pattern=" << regex_pattern
             << ", removed_count=" << removed_count;
@@ -397,7 +397,7 @@ long P2PMasterService::RemoveAll() {
         removed += shard.table.Clear();
     }
     if (removed > 0) {
-        P2PMasterMetricManager::instance().dec_key_count(removed);
+        P2PMasterMetricManager::Instance().DecKeyCount(removed);
     }
     VLOG(1) << "action=remove_all_objects"
             << ", removed_count=" << removed;
@@ -407,7 +407,7 @@ long P2PMasterService::RemoveAll() {
 size_t P2PMasterService::GetKeyCount() const {
     size_t count = 0;
     for (const auto& shard : route_shards_) {
-        SharedMutexLocker lock(&shard.mutex, shared_lock);
+        SharedMutexLocker lock(&shard.mutex, SHARED_LOCK);
         count += shard.table.GetRouteKeyCount();
     }
     return count;
@@ -421,7 +421,7 @@ void P2PMasterService::on_segment_removed_(const P2PRouteLocation& location) {
         removed_key_count += cleanup.removed_key_count;
     }
     if (removed_key_count > 0) {
-        P2PMasterMetricManager::instance().dec_key_count(removed_key_count);
+        P2PMasterMetricManager::Instance().DecKeyCount(removed_key_count);
     }
 }
 
@@ -437,7 +437,7 @@ ErrorCode P2PMasterService::RecordOplog(OpType type, const std::string& key,
     if (!result.has_value()) {
         LOG(ERROR) << "P2PMasterService: failed to persist oplog"
                    << ", op_type=" << static_cast<int>(type) << ", key=" << key
-                   << ", error=" << toString(result.error());
+                   << ", error=" << ToString(result.error());
         return result.error();
     }
     return ErrorCode::OK;
@@ -475,7 +475,7 @@ std::vector<UUID> P2PMasterService::ListSnapshotClientIds() const {
     std::vector<UUID> ids;
     ids.reserve(clients.size());
     for (const auto& client : clients) {
-        ids.push_back(client->get_client_id());
+        ids.push_back(client->GetClientId());
     }
     return ids;
 }
@@ -505,14 +505,14 @@ std::optional<P2PStandbyClientInfo> P2PMasterService::GetSnapshotClientInfo(
         LOG(WARNING) << "P2PMasterService: failed to list client segments "
                         "for snapshot"
                      << ", client_id=" << client_id
-                     << ", error=" << toString(segments.error());
+                     << ", error=" << ToString(segments.error());
         return std::nullopt;
     }
 
     P2PStandbyClientInfo info;
     info.client_id = client_id;
-    info.ip_address = client->get_ip_address();
-    info.rpc_port = client->get_rpc_port();
+    info.ip_address = client->GetIpAddress();
+    info.rpc_port = client->GetRpcPort();
     info.segments = std::move(segments.value());
     return info;
 }
@@ -573,7 +573,7 @@ P2PMasterService::ExportLocalCommittedMetadataForStandby(
     size_t rolled_back_entries = 0;
     for (auto it = entries->rbegin(); it != entries->rend(); ++it) {
         const auto& entry = *it;
-        if (entry.op_type == OpType_PUBLISH_ROUTE) {
+        if (entry.op_type == OP_TYPE_PUBLISH_ROUTE) {
             PublishRoutePayload payload;
             if (!DeserializeP2PPayload(entry.payload, payload)) {
                 LOG(ERROR) << "P2PMasterService: failed to rollback "
@@ -584,7 +584,7 @@ P2PMasterService::ExportLocalCommittedMetadataForStandby(
             rollback_store.WithdrawRoute(
                 payload.object_key, {payload.client_id, payload.segment_id});
             ++rolled_back_entries;
-        } else if (entry.op_type == OpType_REGISTER_CLIENT) {
+        } else if (entry.op_type == OP_TYPE_REGISTER_CLIENT) {
             RegisterClientPayload payload;
             if (!DeserializeP2PPayload(entry.payload, payload)) {
                 LOG(ERROR) << "P2PMasterService: failed to rollback "
@@ -594,7 +594,7 @@ P2PMasterService::ExportLocalCommittedMetadataForStandby(
             }
             rollback_store.UnregisterClient(payload.client_id);
             ++rolled_back_entries;
-        } else if (entry.op_type == OpType_MOUNT_SEGMENT) {
+        } else if (entry.op_type == OP_TYPE_MOUNT_SEGMENT) {
             MountSegmentPayload payload;
             if (!DeserializeP2PPayload(entry.payload, payload)) {
                 LOG(ERROR) << "P2PMasterService: failed to rollback "
@@ -685,11 +685,11 @@ auto P2PMasterService::RegisterClient(const P2PRegisterClientRequest& req)
     payload.rpc_port = req.rpc_port;
     payload.segments = req.segments;
     auto err =
-        RecordOplog(OpType_REGISTER_CLIENT, "", SerializeP2PPayload(payload));
+        RecordOplog(OP_TYPE_REGISTER_CLIENT, "", SerializeP2PPayload(payload));
     if (err != ErrorCode::OK) {
         LOG(ERROR) << "RegisterClient(P2P): failed to record oplog"
                    << ", client_id=" << req.client_id
-                   << ", error=" << toString(err);
+                   << ", error=" << ToString(err);
         return tl::make_unexpected(err);
     }
     return result;
@@ -707,12 +707,12 @@ auto P2PMasterService::UnregisterClient(const UUID& client_id)
 
     UnregisterClientPayload payload;
     payload.client_id = client_id;
-    auto err =
-        RecordOplog(OpType_UNREGISTER_CLIENT, "", SerializeP2PPayload(payload));
+    auto err = RecordOplog(OP_TYPE_UNREGISTER_CLIENT, "",
+                           SerializeP2PPayload(payload));
     if (err != ErrorCode::OK) {
         LOG(ERROR) << "UnregisterClient(P2P): failed to record oplog"
                    << ", client_id=" << client_id
-                   << ", error=" << toString(err);
+                   << ", error=" << ToString(err);
         return tl::make_unexpected(err);
     }
     return result;
@@ -741,13 +741,13 @@ auto P2PMasterService::MountSegment(const P2PSegment& segment,
     payload.client_id = client_id;
     payload.segment = segment;
     auto err =
-        RecordOplog(OpType_MOUNT_SEGMENT, "", SerializeP2PPayload(payload));
+        RecordOplog(OP_TYPE_MOUNT_SEGMENT, "", SerializeP2PPayload(payload));
     if (err != ErrorCode::OK) {
         LOG(ERROR) << "MountSegment(P2P): failed to record oplog"
                    << ", client_id=" << client_id
                    << ", segment_id=" << segment.id
                    << ", segment_name=" << segment.name
-                   << ", error=" << toString(err);
+                   << ", error=" << ToString(err);
         return tl::make_unexpected(err);
     }
     return {};
@@ -775,12 +775,12 @@ auto P2PMasterService::UnmountSegment(const UUID& segment_id,
     payload.segment_id = segment_id;
     payload.client_id = client_id;
     auto err =
-        RecordOplog(OpType_UNMOUNT_SEGMENT, "", SerializeP2PPayload(payload));
+        RecordOplog(OP_TYPE_UNMOUNT_SEGMENT, "", SerializeP2PPayload(payload));
     if (err != ErrorCode::OK) {
         LOG(ERROR) << "UnmountSegment(P2P): failed to record oplog"
                    << ", client_id=" << client_id
                    << ", segment_id=" << segment_id
-                   << ", error=" << toString(err);
+                   << ", error=" << ToString(err);
         return tl::make_unexpected(err);
     }
     return {};
@@ -815,15 +815,15 @@ auto P2PMasterService::build_route_descriptor_(const P2PRouteLocation& location,
         LOG(WARNING) << "Route references an unavailable segment"
                      << ", client_id=" << location.client_id
                      << ", segment_id=" << location.segment_id
-                     << ", error=" << toString(segment.error());
+                     << ", error=" << ToString(segment.error());
         return tl::make_unexpected(segment.error());
     }
 
     return P2PRouteDescriptor{
         .client_id = location.client_id,
         .segment_id = location.segment_id,
-        .ip_address = client->get_ip_address(),
-        .rpc_port = client->get_rpc_port(),
+        .ip_address = client->GetIpAddress(),
+        .rpc_port = client->GetRpcPort(),
         .object_size = object_size,
     };
 }
@@ -837,7 +837,7 @@ std::vector<P2PRouteDescriptor> P2PMasterService::filter_routes_(
     // 1. Filter qualified routes.
     for (const auto& location : route.locations) {
         auto client = client_manager_->GetClient(location.client_id);
-        if (!client || !client->is_health() || !client->IsReady()) {
+        if (!client || !client->IsHealth() || !client->IsReady()) {
             // Keep stored metadata, but do not expose unavailable endpoints.
             continue;
         }
@@ -846,7 +846,7 @@ std::vector<P2PRouteDescriptor> P2PMasterService::filter_routes_(
             LOG(WARNING) << "Skipping route with unavailable segment"
                          << ", client_id=" << location.client_id
                          << ", segment_id=" << location.segment_id
-                         << ", error=" << toString(segment_result.error());
+                         << ", error=" << ToString(segment_result.error());
             continue;
         }
         const auto& segment = segment_result.value();
@@ -872,8 +872,8 @@ std::vector<P2PRouteDescriptor> P2PMasterService::filter_routes_(
         P2PRouteDescriptor descriptor{
             .client_id = location.client_id,
             .segment_id = location.segment_id,
-            .ip_address = client->get_ip_address(),
-            .rpc_port = client->get_rpc_port(),
+            .ip_address = client->GetIpAddress(),
+            .rpc_port = client->GetRpcPort(),
             .object_size = route.object_size,
         };
         auto it = best_by_client.find(location.client_id);
@@ -981,7 +981,7 @@ P2PBatchGetWriteRouteResponse P2PMasterService::select_write_routes_(
     if (!clients) {
         LOG(ERROR) << "fail to enumerate write route clients"
                    << ", client_id=" << requester_id
-                   << ", ret=" << toString(clients.error());
+                   << ", ret=" << ToString(clients.error());
         std::fill(response.error_codes.begin(), response.error_codes.end(),
                   clients.error());
         return response;
@@ -995,7 +995,7 @@ P2PBatchGetWriteRouteResponse P2PMasterService::select_write_routes_(
         if (pending_keys.empty()) {
             break;
         }
-        const UUID client_id = client->get_client_id();
+        const UUID client_id = client->GetClientId();
         if (!client->IsReady()) {
             continue;
         }
@@ -1015,7 +1015,7 @@ P2PBatchGetWriteRouteResponse P2PMasterService::select_write_routes_(
         std::erase_if(pending_keys, [&](size_t index) {
             if (owners[index].contains(client_id) ||
                 candidate->available_capacity < object_sizes[index] ||
-                !client->is_health()) {
+                !client->IsHealth()) {
                 return false;
             }
             auto& candidates = response.responses[index];
@@ -1028,7 +1028,7 @@ P2PBatchGetWriteRouteResponse P2PMasterService::select_write_routes_(
         if (response.error_codes[index] != ErrorCode::OK) {
             LOG(ERROR) << "fail to get write route candidate"
                        << ", key=" << keys[index]
-                       << ", ret=" << toString(response.error_codes[index]);
+                       << ", ret=" << ToString(response.error_codes[index]);
             continue;
         }
         auto& candidates = response.responses[index];
@@ -1102,8 +1102,8 @@ auto P2PMasterService::apply_publish_locked_(
         return tl::make_unexpected(mutation.error());
     }
     if (mutation->created_key) {
-        P2PMasterMetricManager::instance().inc_key_count(1);
-        P2PMasterMetricManager::instance().observe_value_size(size);
+        P2PMasterMetricManager::Instance().IncKeyCount(1);
+        P2PMasterMetricManager::Instance().ObserveValueSize(size);
     }
 
     if (GetOpLogManager() != nullptr) {
@@ -1112,13 +1112,14 @@ auto P2PMasterService::apply_publish_locked_(
         payload.client_id = client_id;
         payload.segment_id = segment_id;
         payload.size = size;
-        const auto error = RecordOplog(OpType_PUBLISH_ROUTE, payload.object_key,
-                                       SerializeP2PPayload(payload));
+        const auto error =
+            RecordOplog(OP_TYPE_PUBLISH_ROUTE, payload.object_key,
+                        SerializeP2PPayload(payload));
         if (error != ErrorCode::OK) {
             LOG(ERROR) << "PublishRoute(P2P): failed to record oplog"
                        << ", client_id=" << client_id
                        << ", segment_id=" << segment_id
-                       << ", error=" << toString(error)
+                       << ", error=" << ToString(error)
                        << "; keeping the in-memory route";
         }
     }
@@ -1155,13 +1156,13 @@ auto P2PMasterService::apply_withdraw_locked_(P2PRouteTable& table,
         payload.client_id = client_id;
         payload.segment_id = segment_id;
         const auto error =
-            RecordOplog(OpType_WITHDRAW_ROUTE, payload.object_key,
+            RecordOplog(OP_TYPE_WITHDRAW_ROUTE, payload.object_key,
                         SerializeP2PPayload(payload));
         if (error != ErrorCode::OK) {
             LOG(ERROR) << "WithdrawRoute(P2P): failed to record oplog"
                        << ", client_id=" << client_id
                        << ", segment_id=" << segment_id
-                       << ", error=" << toString(error);
+                       << ", error=" << ToString(error);
         }
         return error;
     };
@@ -1170,11 +1171,11 @@ auto P2PMasterService::apply_withdraw_locked_(P2PRouteTable& table,
         LOG(ERROR) << "Route changed while withdrawing after OpLog persistence"
                    << ", key=" << key << ", client_id=" << client_id
                    << ", segment_id=" << segment_id
-                   << ", error=" << toString(mutation.error());
+                   << ", error=" << ToString(mutation.error());
         return tl::make_unexpected(mutation.error());
     }
     if (mutation->removed_key) {
-        P2PMasterMetricManager::instance().dec_key_count(1);
+        P2PMasterMetricManager::Instance().DecKeyCount(1);
     }
     return {};
 }
@@ -1209,7 +1210,7 @@ auto P2PMasterService::BatchWithdrawRoute(
                            << ", key: " << req.key
                            << ", client_id: " << req.client_id
                            << ", segment_id: " << segment_id
-                           << ", error: " << toString(result.error());
+                           << ", error: " << ToString(result.error());
                 results.push_back(tl::make_unexpected(result.error()));
             }
         } else {
@@ -1289,7 +1290,7 @@ ErrorCode P2PMasterService::RestoreFromStandbyMetadata(
     const P2PStandbyMetadataStore::ExportedMetadata& metadata,
     uint64_t last_applied_sequence_id) {
     if (GetKeyCount() != 0 || !client_manager_->GetAllClients().empty()) {
-        HAMetricManager::instance().inc_promotion_restore_failures();
+        HAMetricManager::Instance().IncPromotionRestoreFailures();
         LOG(ERROR) << "RestoreFromStandbyMetadata: target service is not empty"
                    << ", existing_keys=" << GetKeyCount()
                    << ", existing_clients="
@@ -1303,12 +1304,12 @@ ErrorCode P2PMasterService::RestoreFromStandbyMetadata(
     if (auto* manager = GetOpLogManager()) {
         auto err = manager->SetInitialSequenceId(last_applied_sequence_id);
         if (err != ErrorCode::OK) {
-            HAMetricManager::instance().inc_promotion_restore_failures();
+            HAMetricManager::Instance().IncPromotionRestoreFailures();
             LOG(ERROR) << "RestoreFromStandbyMetadata: OpLog sequence "
                           "initialization failed"
                        << ", last_applied_sequence_id="
                        << last_applied_sequence_id
-                       << ", error=" << toString(err);
+                       << ", error=" << ToString(err);
             return err;
         }
         promotion_latest_sequence_id = manager->GetLastSequenceId();
@@ -1334,10 +1335,10 @@ ErrorCode P2PMasterService::RestoreFromStandbyMetadata(
 
         auto result = client_manager_->RegisterClient(req);
         if (!result.has_value()) {
-            HAMetricManager::instance().inc_promotion_restore_failures();
+            HAMetricManager::Instance().IncPromotionRestoreFailures();
             LOG(ERROR) << "RestoreFromStandbyMetadata: failed to restore client"
                        << ", client_id=" << client_id
-                       << ", error=" << toString(result.error());
+                       << ", error=" << ToString(result.error());
             return result.error();
         }
         ++restored_clients;
@@ -1363,16 +1364,16 @@ ErrorCode P2PMasterService::RestoreFromStandbyMetadata(
             auto mutation = shard.table.Publish(key, standby_route.object_size,
                                                 location, max_client_per_key_);
             if (!mutation.has_value()) {
-                HAMetricManager::instance().inc_promotion_restore_failures();
+                HAMetricManager::Instance().IncPromotionRestoreFailures();
                 LOG(ERROR) << "RestoreFromStandbyMetadata: failed to restore "
                               "route"
                            << ", key=" << key
-                           << ", error=" << toString(mutation.error());
+                           << ", error=" << ToString(mutation.error());
                 return mutation.error();
             }
             if (mutation->created_key) {
-                P2PMasterMetricManager::instance().inc_key_count(1);
-                P2PMasterMetricManager::instance().observe_value_size(
+                P2PMasterMetricManager::Instance().IncKeyCount(1);
+                P2PMasterMetricManager::Instance().ObserveValueSize(
                     standby_route.object_size);
                 restored_object = true;
             }
@@ -1386,10 +1387,10 @@ ErrorCode P2PMasterService::RestoreFromStandbyMetadata(
     }
 
     if (skipped_routes > 0 || skipped_objects > 0) {
-        HAMetricManager::instance().set_primary_degraded(true);
-        HAMetricManager::instance().inc_promotion_skipped_replicas(
+        HAMetricManager::Instance().SetPrimaryDegraded(true);
+        HAMetricManager::Instance().IncPromotionSkippedReplicas(
             static_cast<int64_t>(skipped_routes));
-        HAMetricManager::instance().inc_promotion_skipped_objects(
+        HAMetricManager::Instance().IncPromotionSkippedObjects(
             static_cast<int64_t>(skipped_objects));
     }
     if (promotion_latest_sequence_id > last_applied_sequence_id) {
@@ -1399,7 +1400,7 @@ ErrorCode P2PMasterService::RestoreFromStandbyMetadata(
                             std::to_string(last_applied_sequence_id) +
                             ", oplog_latest_sequence_id=" +
                             std::to_string(promotion_latest_sequence_id);
-        HAStatusManager::instance().SetDoctorIssue(
+        HAStatusManager::Instance().SetDoctorIssue(
             "PROMOTION_CATCHUP_INCOMPLETE", detail);
         LOG(WARNING) << "RestoreFromStandbyMetadata: promoted with incomplete "
                         "OpLog catch-up, "

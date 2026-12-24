@@ -258,9 +258,9 @@ StateTransitionResult StandbyStateMachine::ProcessEvent(StandbyEvent event) {
         // Update state
         current_state_.store(result.new_state, std::memory_order_release);
         state_enter_time_ = record.timestamp;
-        HAMetricManager::instance().set_standby_state(
+        HAMetricManager::Instance().SetStandbyState(
             static_cast<int64_t>(result.new_state));
-        HAMetricManager::instance().inc_state_transitions();
+        HAMetricManager::Instance().IncStateTransitions();
 
         LOG(INFO) << "Standby state transition: "
                   << StandbyStateToString(old_state) << " -> "
@@ -311,7 +311,7 @@ std::chrono::milliseconds StandbyStateMachine::GetTimeInCurrentState() const {
 
 int StandbyStateMachine::IncrementErrors() {
     int new_count = consecutive_errors_.fetch_add(1) + 1;
-    if (new_count >= kMaxConsecutiveErrors) {
+    if (new_count >= MAX_CONSECUTIVE_ERRORS) {
         // Trigger MAX_ERRORS_REACHED event
         ProcessEvent(StandbyEvent::MAX_ERRORS_REACHED);
     }

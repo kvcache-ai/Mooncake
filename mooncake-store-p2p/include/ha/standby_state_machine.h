@@ -318,8 +318,8 @@ class StandbyStateMachine {
     void ResetReconnectCount() { reconnect_count_.store(0); }
 
     // Constants
-    static constexpr int kMaxConsecutiveErrors = 10;
-    static constexpr int kMaxReconnectAttempts = 100;
+    static constexpr int MAX_CONSECUTIVE_ERRORS = 10;
+    static constexpr int MAX_RECONNECT_ATTEMPTS = 100;
 
    private:
     /**

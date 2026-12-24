@@ -56,7 +56,7 @@ constexpr uint32_t SHUTDOWN_DRAIN_TIMEOUT_MS = 3000;
 // Callers retain their contextual startup log; lower layers log the detailed
 // failure. Updating the diagnostic cache must not emit another error log.
 void RecordHAStartupFailure(const std::string& role, std::string error) {
-    auto& status = HAStatusManager::instance();
+    auto& status = HAStatusManager::Instance();
     status.SetSnapshotReady(false);
     status.SetRoleState(role, "FAILED");
     status.SetLastError(std::move(error));
@@ -64,7 +64,7 @@ void RecordHAStartupFailure(const std::string& role, std::string error) {
 
 void RecordHAStartupFailure(const std::string& role, const std::string& message,
                             ErrorCode error) {
-    RecordHAStartupFailure(role, message + ": " + toString(error));
+    RecordHAStartupFailure(role, message + ": " + ToString(error));
 }
 
 std::unique_ptr<coro_rpc::coro_rpc_server> CreateRpcServer(
@@ -87,11 +87,11 @@ uint64_t NonNegativeSequenceMetric(int64_t value) {
 
 void UpdateHAOpLogProgress(uint64_t applied_sequence_id,
                            std::optional<uint64_t> latest_sequence_id) {
-    auto& metrics = HAMetricManager::instance();
-    HAStatusManager::instance().SetOpLogProgress(
+    auto& metrics = HAMetricManager::Instance();
+    HAStatusManager::Instance().SetOpLogProgress(
         applied_sequence_id, latest_sequence_id,
-        NonNegativeSequenceMetric(metrics.get_oplog_trimmed_sequence_id()),
-        NonNegativeSequenceMetric(metrics.get_oplog_gc_cursor_sequence_id()));
+        NonNegativeSequenceMetric(metrics.GetOplogTrimmedSequenceId()),
+        NonNegativeSequenceMetric(metrics.GetOplogGcCursorSequenceId()));
 }
 
 uint64_t UpdatePrimaryHAOpLogProgress(P2PMasterService& primary_service) {
@@ -145,7 +145,7 @@ std::string BuildSnapshotEndpoint(const std::string& master_endpoint,
 
 void UpdateHAStatusFromStandby(P2PHotStandbyService& standby) {
     const auto status = standby.GetSyncStatus();
-    auto& ha_status = HAStatusManager::instance();
+    auto& ha_status = HAStatusManager::Instance();
     ha_status.SetRoleState("standby", StandbyStateToString(status.state));
     UpdateHAOpLogProgress(status.applied_seq_id,
                           status.primary_seq_id_known
@@ -174,7 +174,7 @@ class ScopedStandbyRegistryProviders final {
             },
             [&standby] {
                 const bool ready = standby.CanServeSnapshot();
-                HAStatusManager::instance().SetSnapshotReady(ready);
+                HAStatusManager::Instance().SetSnapshotReady(ready);
                 return ready;
             });
     }
@@ -201,7 +201,7 @@ class ScopedStandbyRegistryProviders final {
 
 struct SnapshotReadinessResetOnExit {
     ~SnapshotReadinessResetOnExit() {
-        HAStatusManager::instance().SetSnapshotReady(false);
+        HAStatusManager::Instance().SetSnapshotReady(false);
     }
 };
 
@@ -352,7 +352,7 @@ bool P2PMaster::drain_op_log_before_stop_(OpLogManager& manager,
     LOG(INFO) << prefix << " OpLog drain started"
               << ", drain_timeout_ms=" << timeout_ms;
     const auto drain = manager.DrainWriting(timeout_ms);
-    auto& status = HAStatusManager::instance();
+    auto& status = HAStatusManager::Instance();
     const std::string error_prefix = prefix + " OpLog drain incomplete";
     if (drain.drained) {
         status.SetDoctorIssue("OPLOG_DRAIN_INCOMPLETE");
@@ -381,15 +381,15 @@ bool P2PMaster::drain_op_log_before_stop_(OpLogManager& manager,
 }
 
 int P2PMaster::run_standalone_() {
-    HAStatusManager::instance().Configure(
+    HAStatusManager::Instance().Configure(
         /*ha_enabled=*/false, config_.cluster_id,
         buildHostNameWithPort(config_.rpc.address, config_.rpc.port),
         config_.oplog.latest_stall_timeout_sec,
         config_.oplog.catchup_stall_timeout_sec);
-    HAStatusManager::instance().SetRoleState("disabled", "STANDALONE");
+    HAStatusManager::Instance().SetRoleState("disabled", "STANDALONE");
     auto server = CreateRpcServer(config_);
     auto active_service = std::make_unique<P2PMasterRpcService>(config_);
-    if (!active_service->init()) {
+    if (!active_service->Init()) {
         return -1;
     }
     return run_active_rpc_servers_(
@@ -400,7 +400,7 @@ int P2PMaster::run_standalone_() {
 int P2PMaster::run_with_ha_() {
     const SnapshotReadinessResetOnExit snapshot_readiness_reset;
     auto stopping = [] { return P2PMaster::IsShutdownRequested(); };
-    HAStatusManager::instance().Configure(
+    HAStatusManager::Instance().Configure(
         /*ha_enabled=*/true, config_.cluster_id, "",
         config_.oplog.latest_stall_timeout_sec,
         config_.oplog.catchup_stall_timeout_sec);
@@ -409,7 +409,7 @@ int P2PMaster::run_with_ha_() {
     if (config_.oplog.enabled &&
         config_.ha.election_backend == ElectionBackend::REDIS) {
         master_instance_id = GenerateMasterInstanceId();
-        HAStatusManager::instance().SetInstanceId(master_instance_id);
+        HAStatusManager::Instance().SetInstanceId(master_instance_id);
     }
 #endif  // STORE_USE_REDIS
     const std::string local_endpoint =
@@ -420,10 +420,10 @@ int P2PMaster::run_with_ha_() {
     // next round reads it after the active service has been destroyed.
     std::chrono::steady_clock::time_point election_paused_until{};
     while (!stopping()) {
-        HAStatusManager::instance().SetSnapshotReady(false);
+        HAStatusManager::Instance().SetSnapshotReady(false);
         // The previous primary's drain result must remain visible after
         // demotion; clear it on a successful drain instead of hiding it here.
-        HAStatusManager::instance().ClearDoctorIssues(
+        HAStatusManager::Instance().ClearDoctorIssues(
             /*preserve_stepdown_drain=*/true);
         // Read-only diagnostics must be reachable in every role. A standby
         // blocks inside ElectLeader below, so start the diagnostic server
@@ -466,14 +466,14 @@ int P2PMaster::run_with_ha_() {
         if (connect_result != ErrorCode::OK) {
             const std::string error =
                 std::string("Failed to initialize P2P master view: ") +
-                toString(connect_result);
+                ToString(connect_result);
             RecordHAStartupFailure("starting", error);
             LOG(ERROR) << error;
             return -1;
         }
 
 #ifdef STORE_USE_REDIS
-        HAStatusManager::instance().SetRoleState(
+        HAStatusManager::Instance().SetRoleState(
             config_.oplog.enabled ? "standby" : "starting", "INITIALIZING");
         std::unique_ptr<RedisMasterRegistryHeartbeat> master_registry_heartbeat;
         std::string p2p_snapshot_endpoint;
@@ -530,7 +530,7 @@ int P2PMaster::run_with_ha_() {
                 config_.ha.standby_oplog_poll_batch_size;
             standby_config.snapshot_chunk_size = config_.ha.snapshot_chunk_size;
             if (!config_.ha.snapshot_sources.empty()) {
-                standby_config.snapshot_source_endpoints = splitString(
+                standby_config.snapshot_source_endpoints = SplitString(
                     config_.ha.snapshot_sources, ',', /*trim=*/true);
             }
             standby = std::make_unique<P2PHotStandbyService>(standby_config);
@@ -553,7 +553,7 @@ int P2PMaster::run_with_ha_() {
                                std::move(standby_initial_metadata));
             if (start_result != ErrorCode::OK) {
                 LOG(ERROR) << "Failed to start P2P standby: "
-                           << toString(start_result);
+                           << ToString(start_result);
                 RecordHAStartupFailure("standby", "Failed to start P2P standby",
                                        start_result);
                 return -1;
@@ -590,12 +590,12 @@ int P2PMaster::run_with_ha_() {
                             self_status.applied_seq_id,
                             config_.oplog.election_max_standby_lag_entries);
                     if (!readiness_decision.should_wait) {
-                        HAStatusManager::instance().SetElectionReadinessBlocked(
+                        HAStatusManager::Instance().SetElectionReadinessBlocked(
                             false);
                         return true;
                     }
                     if (self_status.state == StandbyState::WATCHING) {
-                        HAStatusManager::instance().SetElectionReadinessBlocked(
+                        HAStatusManager::Instance().SetElectionReadinessBlocked(
                             true, self_status.applied_seq_id,
                             self_status.primary_seq_id_known
                                 ? std::optional<uint64_t>(
@@ -603,7 +603,7 @@ int P2PMaster::run_with_ha_() {
                                 : std::nullopt,
                             config_.oplog.election_max_standby_lag_entries);
                     } else {
-                        HAStatusManager::instance().SetElectionReadinessBlocked(
+                        HAStatusManager::Instance().SetElectionReadinessBlocked(
                             false);
                     }
                     LOG_EVERY_N(WARNING, 30)
@@ -658,7 +658,7 @@ int P2PMaster::run_with_ha_() {
             // Election may have won before cancellation; release only our view.
             const auto release_result = master_view->ReleaseLeader();
             LOG(INFO) << "HA shutdown requested during election"
-                      << ", release_result=" << toString(release_result);
+                      << ", release_result=" << ToString(release_result);
             return 0;
         }
 
@@ -712,7 +712,7 @@ int P2PMaster::run_with_ha_() {
             keep_leader_thread.join();
             const auto release_result = master_view->ReleaseLeader();
             LOG(INFO) << "HA shutdown requested before promotion"
-                      << ", release_result=" << toString(release_result);
+                      << ", release_result=" << ToString(release_result);
             return 0;
         }
 
@@ -721,9 +721,9 @@ int P2PMaster::run_with_ha_() {
         // readiness; otherwise an in-flight heartbeat can overwrite them.
         standby_registry_providers.reset();
 #endif
-        HAStatusManager::instance().SetSnapshotReady(false);
+        HAStatusManager::Instance().SetSnapshotReady(false);
 #ifdef STORE_USE_REDIS
-        HAStatusManager::instance().SetRoleState("promoting", "PROMOTING");
+        HAStatusManager::Instance().SetRoleState("promoting", "PROMOTING");
         if (master_registry_heartbeat) {
             master_registry_heartbeat->UpdateRole("promoting", false);
         }
@@ -736,7 +736,7 @@ int P2PMaster::run_with_ha_() {
             auto promote_result = standby->Promote();
             if (promote_result != ErrorCode::OK) {
                 LOG(ERROR) << "Failed to promote P2P standby: "
-                           << toString(promote_result);
+                           << ToString(promote_result);
                 RecordHAStartupFailure("promoting",
                                        "Failed to promote P2P standby",
                                        promote_result);
@@ -755,12 +755,12 @@ int P2PMaster::run_with_ha_() {
             keep_leader_thread.join();
             const auto release_result = master_view->ReleaseLeader();
             LOG(INFO) << "HA shutdown requested during promotion"
-                      << ", release_result=" << toString(release_result);
+                      << ", release_result=" << ToString(release_result);
             return 0;
         }
 
-        HAStatusManager::instance().SetRoleState("primary", "STARTING");
-        HAStatusManager::instance().SetSnapshotReady(false);
+        HAStatusManager::Instance().SetRoleState("primary", "STARTING");
+        HAStatusManager::Instance().SetSnapshotReady(false);
         // A late SIGTERM during another exit path must not report a graceful
         // shutdown unless the admitted writes were actually drained.
         bool graceful_drain_complete = !config_.oplog.enabled;
@@ -798,7 +798,7 @@ int P2PMaster::run_with_ha_() {
         auto active_service =
             std::make_unique<P2PMasterRpcService>(config_, view_version);
         active_service->SetStepdownCallback(stop_for_active_stepdown);
-        if (auto result = active_service->init(); !result) {
+        if (auto result = active_service->Init(); !result) {
             RecordHAStartupFailure("primary", result.error());
             master_view->CancelKeepAlive(lease_id);
             keep_leader_thread.join();
@@ -822,7 +822,7 @@ int P2PMaster::run_with_ha_() {
                     promoted_metadata.value(), promoted_sequence_id);
             if (restore_result != ErrorCode::OK) {
                 LOG(ERROR) << "Failed to restore promoted metadata: "
-                           << toString(restore_result);
+                           << ToString(restore_result);
                 RecordHAStartupFailure("primary",
                                        "Failed to restore promoted metadata",
                                        restore_result);
@@ -910,7 +910,7 @@ int P2PMaster::run_with_ha_() {
             auto trim_start = redis_oplog_trim_worker->Start();
             if (trim_start != ErrorCode::OK) {
                 LOG(ERROR) << "Failed to start Redis OpLog auto trim worker: "
-                           << toString(trim_start);
+                           << ToString(trim_start);
                 RecordHAStartupFailure(
                     "primary", "Failed to start Redis OpLog auto trim worker",
                     trim_start);
@@ -926,8 +926,8 @@ int P2PMaster::run_with_ha_() {
             [primary_service = &active_service->GetMasterService(),
              snapshot_ready = primary_snapshot_server != nullptr] {
                 UpdatePrimaryHAOpLogProgress(*primary_service);
-                HAStatusManager::instance().SetRoleState("primary", "RUNNING");
-                HAStatusManager::instance().SetSnapshotReady(snapshot_ready);
+                HAStatusManager::Instance().SetRoleState("primary", "RUNNING");
+                HAStatusManager::Instance().SetSnapshotReady(snapshot_ready);
             };
 #ifdef STORE_USE_REDIS
         auto mark_redis_registry = [&master_registry_heartbeat,
@@ -965,7 +965,7 @@ int P2PMaster::run_with_ha_() {
         if (run_result != 0) {
             RecordHAStartupFailure("primary", rpc_startup_error);
         }
-        HAStatusManager::instance().SetSnapshotReady(false);
+        HAStatusManager::Instance().SetSnapshotReady(false);
 #ifdef STORE_USE_REDIS
         redis_oplog_trim_worker.reset();
 #endif
@@ -974,7 +974,7 @@ int P2PMaster::run_with_ha_() {
             leadership_lost.load(std::memory_order_acquire);
         // Preserve startup failure diagnostics through the common cleanup.
         if (run_result == 0) {
-            HAStatusManager::instance().SetRoleState(
+            HAStatusManager::Instance().SetRoleState(
                 demoted_primary ? "standby" : "primary",
                 leadership_lost.load(std::memory_order_acquire)
                     ? "LEADERSHIP_LOST"
@@ -1013,7 +1013,7 @@ int P2PMaster::run_with_ha_() {
                        "committed OpLog sequence is unavailable"
                     << ", local_assigned_sequence_id="
                     << local_assigned_sequence_id << ", error="
-                    << toString(local_committed_sequence_id.error());
+                    << ToString(local_committed_sequence_id.error());
             } else {
                 auto metadata =
                     active_p2p_service->ExportLocalCommittedMetadataForStandby(
@@ -1025,7 +1025,7 @@ int P2PMaster::run_with_ha_() {
                                  << local_committed_sequence_id.value()
                                  << ", local_assigned_sequence_id="
                                  << local_assigned_sequence_id
-                                 << ", error=" << toString(metadata.error());
+                                 << ", error=" << ToString(metadata.error());
                 } else {
                     demoted_primary_handoff.emplace();
                     demoted_primary_handoff->sequence_id =
@@ -1059,7 +1059,7 @@ int P2PMaster::run_with_ha_() {
         if (stopping()) {
             const auto release_result = master_view->ReleaseLeader();
             if (run_result == 0) {
-                HAStatusManager::instance().SetRoleState("primary", "STOPPED");
+                HAStatusManager::Instance().SetRoleState("primary", "STOPPED");
             }
             if (!graceful_drain_complete) {
                 // The drain path already reports queue/sequence details. This
@@ -1067,11 +1067,11 @@ int P2PMaster::run_with_ha_() {
                 // shutdown.
                 LOG(ERROR)
                     << "HA shutdown completed with incomplete OpLog drain"
-                    << ", release_result=" << toString(release_result);
+                    << ", release_result=" << ToString(release_result);
                 return -1;
             }
             LOG(INFO) << "HA shutdown completed"
-                      << ", release_result=" << toString(release_result);
+                      << ", release_result=" << ToString(release_result);
             return run_result;
         }
         if (active_stepdown_requested.load(std::memory_order_acquire)) {
@@ -1079,7 +1079,7 @@ int P2PMaster::run_with_ha_() {
             // stopped.
             const auto release_result = master_view->ReleaseLeader();
             LOG(INFO) << "HA primary stepdown completed"
-                      << ", release_result=" << toString(release_result);
+                      << ", release_result=" << ToString(release_result);
         }
         active_service.reset();
         if (run_result != 0) {

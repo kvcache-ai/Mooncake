@@ -37,7 +37,7 @@ class RedisOpLogStore : public OpLogStore {
         OpLogAsyncQueueOverflowMode async_queue_overflow_mode =
             OpLogAsyncQueueOverflowMode::REJECT,
         size_t best_effort_max_retries = 3,
-        size_t async_write_batch_size = kDefaultRedisOpLogWriteBatchSize);
+        size_t async_write_batch_size = DEFAULT_REDIS_OP_LOG_WRITE_BATCH_SIZE);
     ~RedisOpLogStore() override;
 
     RedisOpLogStore(const RedisOpLogStore&) = delete;

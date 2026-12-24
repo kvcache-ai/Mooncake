@@ -91,7 +91,7 @@ class P2PClientService final {
         void* addr, size_t length, const std::string& location,
         bool update_metadata = true);
 
-    tl::expected<void, ErrorCode> unregisterLocalMemory(
+    tl::expected<void, ErrorCode> UnregisterLocalMemory(
         void* addr, bool update_metadata = true);
 
     /**
@@ -267,10 +267,10 @@ class P2PClientService final {
     uint16_t GetRpcPort() const { return client_rpc_port_; }
     bool IsHttpServerEnabled() const { return http_server_ != nullptr; }
 
-    RuntimeConfigStore& getRuntimeConfigStore() {
+    RuntimeConfigStore& GetRuntimeConfigStore() {
         return *runtime_config_store_;
     }
-    std::string local_endpoint() const;
+    std::string LocalEndpoint() const;
     UUID GetClientID() const { return client_id_; }
 
    private:
@@ -430,7 +430,7 @@ class P2PClientService final {
 
     struct WriteOp {
         virtual ~WriteOp() = default;
-        virtual std::string_view route() const = 0;
+        virtual std::string_view Route() const = 0;
         // starts an async write task, then generate a wait task handle
         virtual std::unique_ptr<TaskHandle<void>> Dispatch() = 0;
         // Set by Dispatch() before the actual I/O begins.
@@ -445,7 +445,7 @@ class P2PClientService final {
         LocalWriteOp(DataManager* dm, std::string_view k, std::vector<Slice>* s)
             : data_manager(dm), key(k), slices(s) {}
 
-        std::string_view route() const override { return "local"; }
+        std::string_view Route() const override { return "local"; }
         std::unique_ptr<TaskHandle<void>> Dispatch() override;
     };
 
@@ -478,7 +478,7 @@ class P2PClientService final {
               te_transfer(std::move(transfer)),
               coro_executor(executor) {}
 
-        std::string_view route() const override { return endpoint; }
+        std::string_view Route() const override { return endpoint; }
         std::unique_ptr<TaskHandle<void>> Dispatch() override;
 
        private:
@@ -506,7 +506,7 @@ class P2PClientService final {
               route_cache(rc),
               endpoint(std::move(ep)) {}
 
-        std::string_view route() const override { return endpoint; }
+        std::string_view Route() const override { return endpoint; }
         std::unique_ptr<TaskHandle<void>> Dispatch() override;
     };
 
@@ -542,7 +542,7 @@ class P2PClientService final {
                       uint64_t object_size, RouteCache* route_cache,
                       MasterFetch master_fetch);
 
-        uint64_t object_size() const { return object_size_; }
+        uint64_t ObjectSize() const { return object_size_; }
         bool empty() const { return routes_.empty() && master_queried_; }
 
         void Prime();

@@ -146,7 +146,7 @@ class MovementConsumersTest : public ::testing::Test {
             nodes.push_back(node);
         }
         auto graph = TierGraph::FromPriorityChain(std::move(nodes));
-        ASSERT_TRUE(graph.has_value()) << toString(graph.error());
+        ASSERT_TRUE(graph.has_value()) << ToString(graph.error());
         graph_ = std::make_shared<const TierGraph>(std::move(graph.value()));
 
         auto placement =
@@ -188,17 +188,17 @@ class MovementConsumersTest : public ::testing::Test {
         deps.clock = clock_;
 
         auto offload = CreateOffloadConsumer(config, deps);
-        CHECK(offload.has_value()) << toString(offload.error());
+        CHECK(offload.has_value()) << ToString(offload.error());
         offload_ = std::move(offload.value());
         auto onboard = CreateOnboardConsumer(config, deps);
-        CHECK(onboard.has_value()) << toString(onboard.error());
+        CHECK(onboard.has_value()) << ToString(onboard.error());
         onboard_ = std::move(onboard.value());
     }
 
     std::unique_ptr<TilerManager> make_dram_tiler_(
         int32_t priority, size_t capacity,
         double offload_high_watermark =
-            TilerConfig::kDefaultOffloadHighWatermark) {
+            TilerConfig::DEFAULT_OFFLOAD_HIGH_WATERMARK) {
         DramArenaConfig arena;
         arena.capacity_bytes = capacity;
         DramBlockPoolConfig pool_config;
@@ -207,7 +207,7 @@ class MovementConsumersTest : public ::testing::Test {
                                     std::shared_ptr<TransferEngine>{});
         if (!pool) return nullptr;
         LogicalTilerConfig logical;
-        logical.tiler_id = generate_uuid();
+        logical.tiler_id = GenerateUuid();
         logical.memory_type = MemoryType::DRAM;
         logical.priority = priority;
         auto index = CreateBlockIndex(BlockIndexConfig{}, logical.tiler_id,
@@ -229,14 +229,14 @@ class MovementConsumersTest : public ::testing::Test {
                                     std::shared_ptr<TransferEngine>{});
         if (!pool) return nullptr;
         LogicalTilerConfig logical;
-        logical.tiler_id = generate_uuid();
+        logical.tiler_id = GenerateUuid();
         logical.memory_type = MemoryType::NVME;
         logical.priority = priority;
         auto index = CreateBlockIndex(BlockIndexConfig{}, logical.tiler_id,
                                       (*pool)->Capacity());
         if (!index) {
             ADD_FAILURE() << "CreateBlockIndex failed: "
-                          << toString(index.error());
+                          << ToString(index.error());
             return nullptr;
         }
         return std::make_unique<TilerManager>(logical, std::move(index.value()),
@@ -253,7 +253,7 @@ class MovementConsumersTest : public ::testing::Test {
         auto completed = std::move(allocated.value()).Complete(key);
         CHECK(completed.has_value());
         auto registered = tiler.Register(key, std::move(completed.value()));
-        CHECK(registered.has_value()) << toString(registered.error());
+        CHECK(registered.has_value()) << ToString(registered.error());
         // The commit is also a fact the tracker must see, exactly as the data
         // plane records it before publishing.
         auto handle = registry_.Match(key);

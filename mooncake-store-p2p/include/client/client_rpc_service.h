@@ -49,7 +49,7 @@ class ClientRpcService {
 
     bool IsReady() const {
         return ready_.load(std::memory_order_acquire) &&
-               normal_op_tracker_.is_running();
+               normal_op_tracker_.IsRunning();
     }
 
     /**

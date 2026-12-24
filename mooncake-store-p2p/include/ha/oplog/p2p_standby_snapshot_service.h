@@ -24,8 +24,8 @@ namespace mooncake {
 class P2PMasterService;
 class P2PHotStandbyService;
 
-inline constexpr uint32_t kMaxStandbySnapshotChunkSize = 4096;
-inline constexpr size_t kMaxStandbySnapshotSessions = 16;
+inline constexpr uint32_t MAX_STANDBY_SNAPSHOT_CHUNK_SIZE = 4096;
+inline constexpr size_t MAX_STANDBY_SNAPSHOT_SESSIONS = 16;
 
 struct BeginStandbySnapshotRequest {
     std::string cluster_id;
@@ -33,7 +33,7 @@ struct BeginStandbySnapshotRequest {
 };
 
 struct BeginStandbySnapshotResponse {
-    int32_t error_code{toInt(ErrorCode::OK)};
+    int32_t error_code{ToInt(ErrorCode::OK)};
     std::string session_id;
     uint64_t baseline_sequence_id{0};
     uint64_t object_count{0};
@@ -64,7 +64,7 @@ struct StandbySnapshotClientRecord {
 };
 
 struct StandbySnapshotChunkResponse {
-    int32_t error_code{toInt(ErrorCode::OK)};
+    int32_t error_code{ToInt(ErrorCode::OK)};
     uint64_t next_object_offset{0};
     uint64_t next_client_offset{0};
     bool done{false};

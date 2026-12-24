@@ -151,8 +151,8 @@ class OpLogManager {
     // Basic DoS protection for externally sourced OpLog entries (etcd watch /
     // reads). Enforce conservative bounds on key/payload sizes before
     // parsing/applying.
-    static constexpr size_t kMaxObjectKeySize = 4096;            // 4 KiB
-    static constexpr size_t kMaxPayloadSize = 10 * 1024 * 1024;  // 10 MiB
+    static constexpr size_t MAX_OBJECT_KEY_SIZE = 4096;           // 4 KiB
+    static constexpr size_t MAX_PAYLOAD_SIZE = 10 * 1024 * 1024;  // 10 MiB
 
     // Validate OpLogEntry key/payload sizes. If invalid, returns false and
     // optionally sets a human-readable reason.

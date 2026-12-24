@@ -44,7 +44,7 @@ class P2PMasterServiceTest : public ::testing::Test {
                                  int priority = 0,
                                  MemoryType memory_type = MemoryType::DRAM) {
         P2PSegment segment;
-        segment.id = generate_uuid();
+        segment.id = GenerateUuid();
         segment.name = std::move(name);
         segment.size = size;
         segment.priority = priority;
@@ -165,7 +165,7 @@ TEST_F(P2PMasterServiceTest, ClientQueriesReportMissingMetadata) {
     ASSERT_FALSE(empty.has_value());
     EXPECT_EQ(empty.error(), ErrorCode::INVALID_PARAMS);
 
-    const auto id = generate_uuid();
+    const auto id = GenerateUuid();
     const auto segment = make_p2p_segment_();
     register_p2p_client_(*service, id, {segment});
     add_replica_helper_(*service, "orphan", 64, id, segment.id);
@@ -184,7 +184,7 @@ TEST_F(P2PMasterServiceTest, ClientQueriesReportMissingMetadata) {
 TEST_F(P2PMasterServiceTest, RegisterClientBasic) {
     auto service = create_service_();
     auto seg = make_p2p_segment_("seg1", DEFAULT_SEGMENT_SIZE, {"memory"}, 5);
-    auto client_id = generate_uuid();
+    auto client_id = GenerateUuid();
     register_p2p_client_(*service, client_id, {seg}, "127.0.0.1", 50051);
 
     // Verify client exists by querying segments
@@ -195,7 +195,7 @@ TEST_F(P2PMasterServiceTest, RegisterClientBasic) {
 TEST_F(P2PMasterServiceTest, RegisterClientDuplicate) {
     auto service = create_service_();
     auto seg = make_p2p_segment_();
-    auto client_id = generate_uuid();
+    auto client_id = GenerateUuid();
     register_p2p_client_(*service, client_id, {seg}, "127.0.0.1", 50051);
 
     add_replica_helper_(*service, "existing_key", 1024, client_id, seg.id);
@@ -233,12 +233,12 @@ TEST_F(P2PMasterServiceTest, RegisterClientDuplicate) {
 TEST_F(P2PMasterServiceTest, GetWriteRouteBasic) {
     auto service = create_service_();
     auto seg = make_p2p_segment_("seg1", DEFAULT_SEGMENT_SIZE, {}, 1);
-    auto client_id = generate_uuid();
+    auto client_id = GenerateUuid();
     register_p2p_client_(*service, client_id, {seg}, "127.0.0.1", 50051);
 
     P2PGetWriteRouteRequest req;
     req.key = "test_key";
-    req.client_id = generate_uuid();  // different client requesting
+    req.client_id = GenerateUuid();  // different client requesting
     req.object_size = 1024;
     req.config.max_candidates = 1;
     req.config.strategy = P2PClientSelectionStrategy::CAPACITY_PRIORITY;
@@ -252,12 +252,12 @@ TEST_F(P2PMasterServiceTest, GetWriteRouteBasic) {
 TEST_F(P2PMasterServiceTest, GetWriteRouteNoCapacity) {
     auto service = create_service_();
     auto seg = make_p2p_segment_("seg1", 1024);  // only 1024 bytes
-    auto client_id = generate_uuid();
+    auto client_id = GenerateUuid();
     register_p2p_client_(*service, client_id, {seg}, "127.0.0.1", 50051);
 
     P2PGetWriteRouteRequest req;
     req.key = "test_key";
-    req.client_id = generate_uuid();
+    req.client_id = GenerateUuid();
     req.object_size = 2048;  // larger than segment capacity
     req.config.max_candidates = 1;
 
@@ -273,15 +273,15 @@ TEST_F(P2PMasterServiceTest, GetWriteRouteTagFilter) {
     auto seg_disk =
         make_p2p_segment_("seg_disk", DEFAULT_SEGMENT_SIZE, {"disk"}, 1);
 
-    auto client1 = generate_uuid();
-    auto client2 = generate_uuid();
+    auto client1 = GenerateUuid();
+    auto client2 = GenerateUuid();
     register_p2p_client_(*service, client1, {seg_memory}, "10.0.0.1", 50051);
     register_p2p_client_(*service, client2, {seg_disk}, "10.0.0.2", 50052);
 
     // Request with tag filter "disk" — only seg_memory remains
     P2PGetWriteRouteRequest req;
     req.key = "test_key";
-    req.client_id = generate_uuid();
+    req.client_id = GenerateUuid();
     req.object_size = 1024;
     req.config.max_candidates = 10;
     req.config.tag_filters = {"disk"};
@@ -297,15 +297,15 @@ TEST_F(P2PMasterServiceTest, GetWriteRoutePriorityFilter) {
     auto seg_low = make_p2p_segment_("seg_low", DEFAULT_SEGMENT_SIZE, {}, 1);
     auto seg_high = make_p2p_segment_("seg_high", DEFAULT_SEGMENT_SIZE, {}, 10);
 
-    auto client1 = generate_uuid();
-    auto client2 = generate_uuid();
+    auto client1 = GenerateUuid();
+    auto client2 = GenerateUuid();
     register_p2p_client_(*service, client1, {seg_low}, "10.0.0.1", 50051);
     register_p2p_client_(*service, client2, {seg_high}, "10.0.0.2", 50052);
 
     // Request with priority_limit = 5 — only seg_high qualifies
     P2PGetWriteRouteRequest req;
     req.key = "test_key";
-    req.client_id = generate_uuid();
+    req.client_id = GenerateUuid();
     req.object_size = 1024;
     req.config.max_candidates = 10;
     req.config.priority_limit = 5;
@@ -319,7 +319,7 @@ TEST_F(P2PMasterServiceTest, GetWriteRoutePriorityFilter) {
 TEST_F(P2PMasterServiceTest, GetWriteRouteForceRemoteExcludesLocal) {
     auto service = create_service_();
     auto seg = make_p2p_segment_("seg1", DEFAULT_SEGMENT_SIZE, {}, 1);
-    auto client_id = generate_uuid();
+    auto client_id = GenerateUuid();
     register_p2p_client_(*service, client_id, {seg}, "127.0.0.1", 50051);
 
     // Same client requesting, remote_weight = 1 (force remote) — should skip
@@ -349,14 +349,14 @@ TEST_F(P2PMasterServiceTest, GetWriteRouteEarlyReturn) {
     for (int i = 0; i < 3; ++i) {
         auto seg = make_p2p_segment_("seg_" + std::to_string(i),
                                      DEFAULT_SEGMENT_SIZE, {}, 1);
-        auto client_id = generate_uuid();
+        auto client_id = GenerateUuid();
         register_p2p_client_(*service, client_id, {seg},
                              "10.0.0." + std::to_string(i + 1), 50051 + i);
     }
 
     P2PGetWriteRouteRequest req;
     req.key = "test_key";
-    req.client_id = generate_uuid();
+    req.client_id = GenerateUuid();
     req.object_size = 1024;
     req.config.max_candidates = 2;
     req.config.early_return = true;
@@ -373,9 +373,9 @@ TEST_F(P2PMasterServiceTest, GetWriteRouteMultipleSegments) {
     auto seg2 = make_p2p_segment_("seg2", DEFAULT_SEGMENT_SIZE, {"disk"}, 3);
     auto seg3 = make_p2p_segment_("seg3", DEFAULT_SEGMENT_SIZE, {"memory"}, 5);
     auto seg4 = make_p2p_segment_("seg4", DEFAULT_SEGMENT_SIZE, {"disk"}, 3);
-    auto client_id = generate_uuid();
-    auto client_id2 = generate_uuid();
-    auto client_id3 = generate_uuid();
+    auto client_id = GenerateUuid();
+    auto client_id2 = GenerateUuid();
+    auto client_id3 = GenerateUuid();
     register_p2p_client_(*service, client_id, {seg1}, "127.0.0.1", 50051);
     register_p2p_client_(*service, client_id2, {seg2}, "127.0.0.2", 50051);
     register_p2p_client_(*service, client_id3, {seg3, seg4}, "127.0.0.3",
@@ -403,9 +403,9 @@ TEST_F(P2PMasterServiceTest, GetWriteRouteRejectsWhenOwnerClientLimitReached) {
         make_p2p_segment_("owner_seg2", DEFAULT_SEGMENT_SIZE, {}, 2);
     auto new_owner_seg =
         make_p2p_segment_("new_owner_seg", DEFAULT_SEGMENT_SIZE);
-    auto owner1 = generate_uuid();
-    auto owner2 = generate_uuid();
-    auto new_owner = generate_uuid();
+    auto owner1 = GenerateUuid();
+    auto owner2 = GenerateUuid();
+    auto new_owner = GenerateUuid();
     register_p2p_client_(*service, owner1, {owner_seg1}, "10.0.0.1", 50051);
     register_p2p_client_(*service, owner2, {owner_seg2}, "10.0.0.2", 50052);
     register_p2p_client_(*service, new_owner, {new_owner_seg}, "10.0.0.3",
@@ -416,7 +416,7 @@ TEST_F(P2PMasterServiceTest, GetWriteRouteRejectsWhenOwnerClientLimitReached) {
 
     P2PGetWriteRouteRequest req;
     req.key = "key1";
-    req.client_id = generate_uuid();
+    req.client_id = GenerateUuid();
     req.object_size = 1024;
     req.config.max_candidates = 1;
     req.config.early_return = false;
@@ -433,14 +433,14 @@ TEST_F(P2PMasterServiceTest, GetWriteRouteLocalFirstBeatsCapacityOrdering) {
     auto service = create_service_();
     auto local_seg = make_p2p_segment_("local", 1000, {}, 1);
     local_seg.usage = 900;  // free 100 -> free_ratio 0.1
-    auto local_id = generate_uuid();
+    auto local_id = GenerateUuid();
     register_p2p_client_(*service, local_id, {local_seg}, "10.0.0.1", 50051);
 
     // Several near-empty, high-capacity remotes (visited first).
     for (int i = 0; i < 3; ++i) {
         auto seg =
             make_p2p_segment_("remote_" + std::to_string(i), 100000, {}, 1);
-        register_p2p_client_(*service, generate_uuid(), {seg},
+        register_p2p_client_(*service, GenerateUuid(), {seg},
                              "10.0.0." + std::to_string(i + 2), 50052 + i);
     }
 
@@ -465,12 +465,12 @@ TEST_F(P2PMasterServiceTest, GetWriteRouteWeightedRemoteCanWin) {
     auto service = create_service_();
     auto local_seg = make_p2p_segment_("local", 1000, {}, 1);
     local_seg.usage = 900;  // free_ratio 0.1
-    auto local_id = generate_uuid();
+    auto local_id = GenerateUuid();
     register_p2p_client_(*service, local_id, {local_seg}, "10.0.0.1", 50051);
 
     auto remote_seg =
         make_p2p_segment_("remote", 100000, {}, 1);  // free_ratio 1.0
-    auto remote_id = generate_uuid();
+    auto remote_id = GenerateUuid();
     register_p2p_client_(*service, remote_id, {remote_seg}, "10.0.0.2", 50052);
 
     P2PGetWriteRouteRequest req;
@@ -495,12 +495,12 @@ TEST_F(P2PMasterServiceTest, GetWriteRouteEarlyReturnStopsAtFirstCandidate) {
     auto service = create_service_();
     auto local_seg = make_p2p_segment_("local", 1000, {}, 1);
     local_seg.usage = 900;  // free_ratio 0.1
-    auto local_id = generate_uuid();
+    auto local_id = GenerateUuid();
     register_p2p_client_(*service, local_id, {local_seg}, "10.0.0.1", 50051);
 
     auto remote_seg =
         make_p2p_segment_("remote", 100000, {}, 1);  // free_ratio 1.0
-    auto remote_id = generate_uuid();
+    auto remote_id = GenerateUuid();
     register_p2p_client_(*service, remote_id, {remote_seg}, "10.0.0.2", 50052);
 
     P2PGetWriteRouteRequest req;
@@ -538,7 +538,7 @@ TEST_F(P2PMasterServiceTest, GetWriteRouteTopTierCapacityAffectsScore) {
     a_dram.usage = 100;  // free 900 -> top-tier ratio 0.9
     auto a_nvme = make_p2p_segment_("a_nvme", 100000, {}, 0);
     a_nvme.usage = 99000;  // free 1000
-    auto a_id = generate_uuid();
+    auto a_id = GenerateUuid();
     register_p2p_client_(*service, a_id, {a_dram, a_nvme}, "10.0.0.1", 50051);
 
     // Client B: high-prio DRAM half free; large low-prio NVMe fully free.
@@ -546,12 +546,12 @@ TEST_F(P2PMasterServiceTest, GetWriteRouteTopTierCapacityAffectsScore) {
     b_dram.usage = 500;  // free 500 -> top-tier ratio 0.5
     auto b_nvme = make_p2p_segment_("b_nvme", 100000, {}, 0);
     b_nvme.usage = 0;  // free 100000
-    auto b_id = generate_uuid();
+    auto b_id = GenerateUuid();
     register_p2p_client_(*service, b_id, {b_dram, b_nvme}, "10.0.0.2", 50052);
 
     P2PGetWriteRouteRequest req;
     req.key = "k";
-    req.client_id = generate_uuid();  // non-local requester
+    req.client_id = GenerateUuid();  // non-local requester
     req.object_size = 50;
     req.config.strategy = P2PClientSelectionStrategy::CAPACITY_PRIORITY;
     req.config.max_candidates = P2PWriteRouteConfig::RETURN_ALL_CANDIDATES;
@@ -579,8 +579,8 @@ TEST_F(P2PMasterServiceTest, GetWriteRouteExcludesExistingOwner) {
         make_p2p_segment_("owner_seg", DEFAULT_SEGMENT_SIZE, {}, 1);
     auto other_seg =
         make_p2p_segment_("other_seg", DEFAULT_SEGMENT_SIZE, {}, 1);
-    auto owner = generate_uuid();
-    auto other = generate_uuid();
+    auto owner = GenerateUuid();
+    auto other = GenerateUuid();
     register_p2p_client_(*service, owner, {owner_seg}, "10.0.0.1", 50051);
     register_p2p_client_(*service, other, {other_seg}, "10.0.0.2", 50052);
 
@@ -589,7 +589,7 @@ TEST_F(P2PMasterServiceTest, GetWriteRouteExcludesExistingOwner) {
 
     P2PGetWriteRouteRequest req;
     req.key = "k";
-    req.client_id = generate_uuid();  // non-local, non-owner requester
+    req.client_id = GenerateUuid();  // non-local, non-owner requester
     req.object_size = 1024;
     req.config.max_candidates = P2PWriteRouteConfig::RETURN_ALL_CANDIDATES;
     req.config.early_return = false;
@@ -609,7 +609,7 @@ TEST_F(P2PMasterServiceTest, GetWriteRouteExcludesExistingOwner) {
 TEST_F(P2PMasterServiceTest, GetWriteRouteExcludesSelfOwner) {
     auto service = create_service_();
     auto seg = make_p2p_segment_("self_seg", DEFAULT_SEGMENT_SIZE, {}, 1);
-    auto self = generate_uuid();
+    auto self = GenerateUuid();
     register_p2p_client_(*service, self, {seg}, "10.0.0.1", 50051);
 
     // self already holds "k".
@@ -633,8 +633,8 @@ TEST_F(P2PMasterServiceTest, GetWriteRouteRejectsAllWhenOwnerLimitReached) {
     auto service = create_service_(/* max_client_per_key= */ 1);
     auto seg_a = make_p2p_segment_("seg_a", DEFAULT_SEGMENT_SIZE, {}, 1);
     auto seg_b = make_p2p_segment_("seg_b", DEFAULT_SEGMENT_SIZE, {}, 1);
-    auto owner = generate_uuid();
-    auto other = generate_uuid();
+    auto owner = GenerateUuid();
+    auto other = GenerateUuid();
     register_p2p_client_(*service, owner, {seg_a}, "10.0.0.1", 50051);
     register_p2p_client_(*service, other, {seg_b}, "10.0.0.2", 50052);
 
@@ -663,7 +663,7 @@ TEST_F(P2PMasterServiceTest, GetWriteRouteRejectsAllWhenOwnerLimitReached) {
 TEST_F(P2PMasterServiceTest, GetWriteRouteLocalOnlyFallback) {
     auto service = create_service_();
     auto seg = make_p2p_segment_("seg1", DEFAULT_SEGMENT_SIZE, {}, 1);
-    auto client_id = generate_uuid();
+    auto client_id = GenerateUuid();
     register_p2p_client_(*service, client_id, {seg}, "10.0.0.1", 50051);
 
     P2PGetWriteRouteRequest req;
@@ -685,7 +685,7 @@ TEST_F(P2PMasterServiceTest, GetWriteRouteLocalOnlyFallbackNoClient) {
 
     P2PGetWriteRouteRequest req;
     req.key = "k";
-    req.client_id = generate_uuid();  // not registered
+    req.client_id = GenerateUuid();  // not registered
     req.object_size = 1024;
     req.config.max_candidates = 1;
     req.config.remote_weight = 0.0;
@@ -700,7 +700,7 @@ TEST_F(P2PMasterServiceTest, GetWriteRouteLocalOnlyFallbackNoClient) {
 TEST_F(P2PMasterServiceTest, GetWriteRouteInvalidConfig) {
     auto service = create_service_();
     auto seg = make_p2p_segment_("seg1", DEFAULT_SEGMENT_SIZE, {}, 1);
-    auto client_id = generate_uuid();
+    auto client_id = GenerateUuid();
     register_p2p_client_(*service, client_id, {seg}, "10.0.0.1", 50051);
 
     P2PGetWriteRouteRequest req;
@@ -720,7 +720,7 @@ TEST_F(P2PMasterServiceTest, GetWriteRouteInvalidConfig) {
 TEST_F(P2PMasterServiceTest, GetWriteRouteInvalidConfigSecondContradiction) {
     auto service = create_service_();
     auto seg = make_p2p_segment_("seg1", DEFAULT_SEGMENT_SIZE, {}, 1);
-    auto client_id = generate_uuid();
+    auto client_id = GenerateUuid();
     register_p2p_client_(*service, client_id, {seg}, "10.0.0.1", 50051);
 
     P2PGetWriteRouteRequest req;
@@ -1216,7 +1216,7 @@ TEST_F(P2PMasterServiceTest, BatchWriteRouteAppliesWeightsOncePerClient) {
 TEST_F(P2PMasterServiceTest, AddReplicaBasic) {
     auto service = create_service_();
     auto seg = make_p2p_segment_("seg1", DEFAULT_SEGMENT_SIZE, {}, 1);
-    auto client_id = generate_uuid();
+    auto client_id = GenerateUuid();
     register_p2p_client_(*service, client_id, {seg}, "127.0.0.1", 50051);
 
     // Add a replica
@@ -1241,7 +1241,7 @@ TEST_F(P2PMasterServiceTest, AddReplicaBasic) {
 TEST_F(P2PMasterServiceTest, AddReplicaDuplicate) {
     auto service = create_service_();
     auto seg = make_p2p_segment_();
-    auto client_id = generate_uuid();
+    auto client_id = GenerateUuid();
     register_p2p_client_(*service, client_id, {seg}, "127.0.0.1", 50051);
 
     P2PPublishRouteRequest req;
@@ -1264,8 +1264,8 @@ TEST_F(P2PMasterServiceTest, AddReplicaRejectsObjectSizeMismatch) {
     auto service = create_service_();
     auto seg1 = make_p2p_segment_("seg1");
     auto seg2 = make_p2p_segment_("seg2");
-    auto client1 = generate_uuid();
-    auto client2 = generate_uuid();
+    auto client1 = GenerateUuid();
+    auto client2 = GenerateUuid();
     register_p2p_client_(*service, client1, {seg1}, "10.0.0.1", 50051);
     register_p2p_client_(*service, client2, {seg2}, "10.0.0.2", 50052);
 
@@ -1291,9 +1291,9 @@ TEST_F(P2PMasterServiceTest, AddReplicaMaxLimit) {
     auto seg1_b = make_p2p_segment_("seg1_b");
     auto seg2 = make_p2p_segment_("seg2");
     auto seg3 = make_p2p_segment_("seg3");
-    auto client1 = generate_uuid();
-    auto client2 = generate_uuid();
-    auto client3 = generate_uuid();
+    auto client1 = GenerateUuid();
+    auto client2 = GenerateUuid();
+    auto client3 = GenerateUuid();
     register_p2p_client_(*service, client1, {seg1, seg1_b}, "10.0.0.1", 50051);
     register_p2p_client_(*service, client2, {seg2}, "10.0.0.2", 50052);
     register_p2p_client_(*service, client3, {seg3}, "10.0.0.3", 50053);
@@ -1331,7 +1331,7 @@ TEST_F(P2PMasterServiceTest, AddReplicaClientNotFound) {
     P2PPublishRouteRequest req;
     req.key = "key1";
     req.object_size = 1024;
-    req.client_id = generate_uuid();  // non-existent
+    req.client_id = GenerateUuid();  // non-existent
     req.segment_id = seg.id;
     auto res = service->PublishRoute(req);
     EXPECT_FALSE(res.has_value());
@@ -1341,14 +1341,14 @@ TEST_F(P2PMasterServiceTest, AddReplicaClientNotFound) {
 TEST_F(P2PMasterServiceTest, AddReplicaSegmentNotFound) {
     auto service = create_service_();
     auto seg = make_p2p_segment_();
-    auto client_id = generate_uuid();
+    auto client_id = GenerateUuid();
     register_p2p_client_(*service, client_id, {seg}, "127.0.0.1", 50051);
 
     P2PPublishRouteRequest req;
     req.key = "key1";
     req.object_size = 1024;
     req.client_id = client_id;
-    req.segment_id = generate_uuid();  // non-existent segment
+    req.segment_id = GenerateUuid();  // non-existent segment
     auto res = service->PublishRoute(req);
     EXPECT_FALSE(res.has_value());
     EXPECT_EQ(ErrorCode::SEGMENT_NOT_FOUND, res.error());
@@ -1361,7 +1361,7 @@ TEST_F(P2PMasterServiceTest, AddReplicaSegmentNotFound) {
 TEST_F(P2PMasterServiceTest, RemoveReplicaBasic) {
     auto service = create_service_();
     auto seg = make_p2p_segment_();
-    auto client_id = generate_uuid();
+    auto client_id = GenerateUuid();
     register_p2p_client_(*service, client_id, {seg}, "127.0.0.1", 50051);
 
     add_replica_helper_(*service, "key1", 1024, client_id, seg.id);
@@ -1384,8 +1384,8 @@ TEST_F(P2PMasterServiceTest, RemoveReplicaPartial) {
     auto service = create_service_();
     auto seg1 = make_p2p_segment_("seg1");
     auto seg2 = make_p2p_segment_("seg2");
-    auto client1 = generate_uuid();
-    auto client2 = generate_uuid();
+    auto client1 = GenerateUuid();
+    auto client2 = GenerateUuid();
     register_p2p_client_(*service, client1, {seg1}, "10.0.0.1", 50051);
     register_p2p_client_(*service, client2, {seg2}, "10.0.0.2", 50052);
 
@@ -1409,7 +1409,7 @@ TEST_F(P2PMasterServiceTest, RemoveReplicaPartial) {
 TEST_F(P2PMasterServiceTest, RemoveReplicaNotFound) {
     auto service = create_service_();
     auto seg = make_p2p_segment_();
-    auto client_id = generate_uuid();
+    auto client_id = GenerateUuid();
     register_p2p_client_(*service, client_id, {seg}, "127.0.0.1", 50051);
 
     add_replica_helper_(*service, "key1", 1024, client_id, seg.id);
@@ -1418,7 +1418,7 @@ TEST_F(P2PMasterServiceTest, RemoveReplicaNotFound) {
     P2PWithdrawRouteRequest req;
     req.key = "key1";
     req.client_id = client_id;
-    req.segment_id = generate_uuid();  // wrong segment
+    req.segment_id = GenerateUuid();  // wrong segment
     auto res = service->WithdrawRoute(req);
     EXPECT_FALSE(res.has_value());
     EXPECT_EQ(ErrorCode::REPLICA_NOT_FOUND, res.error());
@@ -1429,8 +1429,8 @@ TEST_F(P2PMasterServiceTest, RemoveReplicaObjectNotFound) {
 
     P2PWithdrawRouteRequest req;
     req.key = "non_existent_key";
-    req.client_id = generate_uuid();
-    req.segment_id = generate_uuid();
+    req.client_id = GenerateUuid();
+    req.segment_id = GenerateUuid();
     auto res = service->WithdrawRoute(req);
     EXPECT_FALSE(res.has_value());
     EXPECT_EQ(ErrorCode::OBJECT_NOT_FOUND, res.error());
@@ -1439,7 +1439,7 @@ TEST_F(P2PMasterServiceTest, RemoveReplicaObjectNotFound) {
 TEST_F(P2PMasterServiceTest, BatchSyncRoutesAppliesMixedOperations) {
     auto service = create_service_();
     auto segment = make_p2p_segment_();
-    auto client_id = generate_uuid();
+    auto client_id = GenerateUuid();
     register_p2p_client_(*service, client_id, {segment});
     add_replica_helper_(*service, "existing", 1024, client_id, segment.id);
 
@@ -1449,7 +1449,7 @@ TEST_F(P2PMasterServiceTest, BatchSyncRoutesAppliesMixedOperations) {
         {.key = "new", .object_size = 1024, .segment_id = segment.id},
         {.key = "invalid-segment",
          .object_size = 1024,
-         .segment_id = generate_uuid()},
+         .segment_id = GenerateUuid()},
         {.key = "cycle", .object_size = 1024, .segment_id = segment.id},
     };
     request.withdraw_operations = {
@@ -1473,7 +1473,7 @@ TEST_F(P2PMasterServiceTest, BatchSyncRoutesAppliesMixedOperations) {
 TEST_F(P2PMasterServiceTest,
        BatchSyncRoutesPreservesDuplicateErrorsAcrossShards) {
     auto service = create_service_();
-    const auto client = generate_uuid();
+    const auto client = GenerateUuid();
     const auto segment = make_p2p_segment_();
     register_p2p_client_(*service, client, {segment});
     P2PBatchSyncRoutesRequest request;
@@ -1537,8 +1537,8 @@ TEST_F(P2PMasterServiceTest,
        RegexAndRoutesRemainConsistentDuringClientRemoval) {
     auto service = create_service_();
     service->GetClientManager().Stop();
-    auto& metrics = P2PMasterMetricManager::instance();
-    const auto initial_keys = metrics.get_key_count();
+    auto& metrics = P2PMasterMetricManager::Instance();
+    const auto initial_keys = metrics.GetKeyCount();
     const UUID retiring{1, 1}, writer{2, 2};
     auto old_segment = make_p2p_segment_("retiring");
     auto live_segment = make_p2p_segment_("writer");
@@ -1597,17 +1597,17 @@ TEST_F(P2PMasterServiceTest,
     reads.join();
     lifecycle.join();
     EXPECT_EQ(service->GetKeyCount(), 1u);
-    EXPECT_EQ(metrics.get_key_count(), initial_keys + 1);
+    EXPECT_EQ(metrics.GetKeyCount(), initial_keys + 1);
     add_replica_helper_(*service, "live", 64, writer, live_segment.id);
     ASSERT_TRUE(service->UnregisterClient(writer).has_value());
     EXPECT_EQ(service->GetKeyCount(), 0u);
-    EXPECT_EQ(metrics.get_key_count(), initial_keys);
+    EXPECT_EQ(metrics.GetKeyCount(), initial_keys);
 }
 
 TEST_F(P2PMasterServiceTest, RouteShardLockSerializesConcurrentMutations) {
     constexpr size_t REPLICA_COUNT = 16;
     auto service = create_service_();
-    auto client_id = generate_uuid();
+    auto client_id = GenerateUuid();
     std::vector<P2PSegment> segments;
     segments.reserve(REPLICA_COUNT);
     for (size_t index = 0; index < REPLICA_COUNT; ++index) {
@@ -1667,7 +1667,7 @@ TEST_F(P2PMasterServiceTest, RouteShardLockSerializesConcurrentMutations) {
 TEST_F(P2PMasterServiceTest, UnregisterClientRemovesReplicasAndSegments) {
     auto service = create_service_();
     auto seg = make_p2p_segment_("seg1");
-    auto client_id = generate_uuid();
+    auto client_id = GenerateUuid();
     register_p2p_client_(*service, client_id, {seg}, "127.0.0.1", 50051);
     add_replica_helper_(*service, "key1", 1024, client_id, seg.id);
 
@@ -1691,8 +1691,8 @@ TEST_F(P2PMasterServiceTest, UnregisterClientPartialKeepsOtherOwner) {
     auto service = create_service_();
     auto seg1 = make_p2p_segment_("seg1");
     auto seg2 = make_p2p_segment_("seg2");
-    auto client1 = generate_uuid();
-    auto client2 = generate_uuid();
+    auto client1 = GenerateUuid();
+    auto client2 = GenerateUuid();
     register_p2p_client_(*service, client1, {seg1}, "10.0.0.1", 50051);
     register_p2p_client_(*service, client2, {seg2}, "10.0.0.2", 50052);
     add_replica_helper_(*service, "key1", 1024, client1, seg1.id);
@@ -1713,13 +1713,13 @@ TEST_F(P2PMasterServiceTest, UnregisterClientPartialKeepsOtherOwner) {
 TEST_F(P2PMasterServiceTest,
        UnregisterClientDoesNotCleanSameSegmentIdOnOtherClient) {
     auto service = create_service_();
-    const UUID shared_segment_id = generate_uuid();
+    const UUID shared_segment_id = GenerateUuid();
     auto seg1 = make_p2p_segment_("seg1");
     auto seg2 = make_p2p_segment_("seg2");
     seg1.id = shared_segment_id;
     seg2.id = shared_segment_id;
-    auto client1 = generate_uuid();
-    auto client2 = generate_uuid();
+    auto client1 = GenerateUuid();
+    auto client2 = GenerateUuid();
     register_p2p_client_(*service, client1, {seg1}, "10.0.0.1", 50051);
     register_p2p_client_(*service, client2, {seg2}, "10.0.0.2", 50052);
     add_replica_helper_(*service, "key1", 1024, client1, shared_segment_id);
@@ -1736,7 +1736,7 @@ TEST_F(P2PMasterServiceTest,
 TEST_F(P2PMasterServiceTest, UnregisterClientIdempotent) {
     auto service = create_service_();
     auto seg = make_p2p_segment_();
-    auto client_id = generate_uuid();
+    auto client_id = GenerateUuid();
     register_p2p_client_(*service, client_id, {seg}, "127.0.0.1", 50051);
 
     ASSERT_TRUE(service->UnregisterClient(client_id).has_value());
@@ -1778,7 +1778,7 @@ TEST_F(P2PMasterServiceTest, GetReplicaListBasic) {
     auto service = create_service_();
     auto seg = make_p2p_segment_("seg", DEFAULT_SEGMENT_SIZE, {"fast"}, 5,
                                  MemoryType::DRAM);
-    auto client_id = generate_uuid();
+    auto client_id = GenerateUuid();
     register_p2p_client_(*service, client_id, {seg}, "127.0.0.1", 50051);
     add_replica_helper_(*service, "key1", 1024, client_id, seg.id);
 
@@ -1797,7 +1797,7 @@ TEST_F(P2PMasterServiceTest, GetReplicaListNotFound) {
 TEST_F(P2PMasterServiceTest, GetReadRouteByRegexReturnsMatchingRoutes) {
     auto service = create_service_();
     auto segment = make_p2p_segment_();
-    auto client_id = generate_uuid();
+    auto client_id = GenerateUuid();
     register_p2p_client_(*service, client_id, {segment});
     add_replica_helper_(*service, "prefix-a", 1024, client_id, segment.id);
     add_replica_helper_(*service, "prefix-b", 1024, client_id, segment.id);
@@ -1820,7 +1820,7 @@ TEST_F(P2PMasterServiceTest, RegexHandlesEmptyInvalidAndUnmatchedPatterns) {
     ASSERT_TRUE(removed.has_value());
     EXPECT_EQ(*removed, 0);
 
-    const auto client = generate_uuid();
+    const auto client = GenerateUuid();
     const auto segment = make_p2p_segment_();
     register_p2p_client_(*service, client, {segment});
     add_replica_helper_(*service, "retained", 64, client, segment.id);
@@ -1843,9 +1843,9 @@ TEST_F(P2PMasterServiceTest, RegexHandlesEmptyInvalidAndUnmatchedPatterns) {
 TEST_F(P2PMasterServiceTest,
        RegexPreservesLongKeysAndAllLocationsAcrossShards) {
     auto service = create_service_();
-    auto& metrics = P2PMasterMetricManager::instance();
-    const auto initial_key_count = metrics.get_key_count();
-    const auto client = generate_uuid();
+    auto& metrics = P2PMasterMetricManager::Instance();
+    const auto initial_key_count = metrics.GetKeyCount();
+    const auto client = GenerateUuid();
     const auto first = make_p2p_segment_("first");
     const auto second = make_p2p_segment_("second");
     register_p2p_client_(*service, client, {first, second});
@@ -1882,7 +1882,7 @@ TEST_F(P2PMasterServiceTest,
     ASSERT_TRUE(removed.has_value());
     EXPECT_EQ(*removed, static_cast<long>(keys.size()));
     EXPECT_EQ(service->GetKeyCount(), 1u);
-    EXPECT_EQ(metrics.get_key_count(), initial_key_count + 1);
+    EXPECT_EQ(metrics.GetKeyCount(), initial_key_count + 1);
     removed = service->RemoveByRegex("^match-");
     ASSERT_TRUE(removed.has_value());
     EXPECT_EQ(*removed, 0);
@@ -1890,7 +1890,7 @@ TEST_F(P2PMasterServiceTest,
     ASSERT_TRUE(removed.has_value());
     EXPECT_EQ(*removed, 1);
     EXPECT_EQ(service->GetKeyCount(), 0u);
-    EXPECT_EQ(metrics.get_key_count(), initial_key_count);
+    EXPECT_EQ(metrics.GetKeyCount(), initial_key_count);
     auto all = service->GetReadRouteByRegex("");
     ASSERT_TRUE(all.has_value());
     EXPECT_TRUE(all->empty());
@@ -1901,8 +1901,8 @@ TEST_F(P2PMasterServiceTest, FilterReplicasWithTagAndPriority) {
     auto seg_a = make_p2p_segment_("seg_a", DEFAULT_SEGMENT_SIZE,
                                    {"memory", "fast"}, 10);
     auto seg_b = make_p2p_segment_("seg_b", DEFAULT_SEGMENT_SIZE, {"disk"}, 2);
-    auto client1 = generate_uuid();
-    auto client2 = generate_uuid();
+    auto client1 = GenerateUuid();
+    auto client2 = GenerateUuid();
     register_p2p_client_(*service, client1, {seg_a}, "10.0.0.1", 50051);
     register_p2p_client_(*service, client2, {seg_b}, "10.0.0.2", 50052);
 
@@ -1938,7 +1938,7 @@ TEST_F(P2PMasterServiceTest, FilterReplicasWithTagAndPriority) {
 TEST_F(P2PMasterServiceTest, ReadRouteChoosesEligibleTierAndRechecksHealth) {
     auto service = create_service_();
     service->GetClientManager().Stop();
-    const auto client_id = generate_uuid();
+    const auto client_id = GenerateUuid();
     auto high = make_p2p_segment_("high", 4096, {"skip"}, 10);
     auto low = make_p2p_segment_("low", 4096, {}, 5);
     register_p2p_client_(*service, client_id, {high, low});
@@ -1977,7 +1977,7 @@ TEST_F(P2PMasterServiceTest, FilterReplicasWithMaxCandidates) {
     for (int i = 0; i < 5; ++i) {
         auto seg = make_p2p_segment_("seg_" + std::to_string(i),
                                      DEFAULT_SEGMENT_SIZE, {}, i + 1);
-        auto cid = generate_uuid();
+        auto cid = GenerateUuid();
         register_p2p_client_(*service, cid, {seg},
                              "10.0.0." + std::to_string(i + 1), 50051 + i);
         add_replica_helper_(*service, "key1", 1024, cid, seg.id);
@@ -2003,7 +2003,7 @@ TEST_F(P2PMasterServiceTest, GetReplicaListAggregatesPerClient) {
     auto service = create_service_();
     auto seg_hi = make_p2p_segment_("seg_hi", DEFAULT_SEGMENT_SIZE, {}, 10);
     auto seg_lo = make_p2p_segment_("seg_lo", DEFAULT_SEGMENT_SIZE, {}, 1);
-    auto client_id = generate_uuid();
+    auto client_id = GenerateUuid();
     register_p2p_client_(*service, client_id, {seg_hi, seg_lo}, "10.0.0.1",
                          50051);
     add_replica_helper_(*service, "key1", 1024, client_id, seg_hi.id);
@@ -2025,7 +2025,7 @@ TEST_F(P2PMasterServiceTest, GetReplicaListAggregatesPerClient) {
 TEST_F(P2PMasterServiceTest, ExistKeyAndRemove) {
     auto service = create_service_();
     auto seg = make_p2p_segment_();
-    auto client_id = generate_uuid();
+    auto client_id = GenerateUuid();
     register_p2p_client_(*service, client_id, {seg}, "127.0.0.1", 50051);
     add_replica_helper_(*service, "key1", 1024, client_id, seg.id);
 
@@ -2049,7 +2049,7 @@ TEST_F(P2PMasterServiceTest, ExistKeyAndRemove) {
 TEST_F(P2PMasterServiceTest, RemoveAll) {
     auto service = create_service_();
     auto seg = make_p2p_segment_();
-    auto client_id = generate_uuid();
+    auto client_id = GenerateUuid();
     register_p2p_client_(*service, client_id, {seg}, "127.0.0.1", 50051);
 
     for (int i = 0; i < 10; ++i) {
@@ -2067,7 +2067,7 @@ TEST_F(P2PMasterServiceTest, RemoveAll) {
 TEST_F(P2PMasterServiceTest, RemoveByRegexRemovesOnlyMatchingRoutes) {
     auto service = create_service_();
     auto segment = make_p2p_segment_();
-    auto client_id = generate_uuid();
+    auto client_id = GenerateUuid();
     register_p2p_client_(*service, client_id, {segment});
     add_replica_helper_(*service, "prefix-a", 1024, client_id, segment.id);
     add_replica_helper_(*service, "prefix-b", 1024, client_id, segment.id);
@@ -2090,7 +2090,7 @@ TEST_F(P2PMasterServiceTest, GetKeyCountsDistinctKeys) {
     auto service = create_service_();
     auto seg1 = make_p2p_segment_("seg1");
     auto seg2 = make_p2p_segment_("seg2");
-    auto client_id = generate_uuid();
+    auto client_id = GenerateUuid();
     register_p2p_client_(*service, client_id, {seg1, seg2}, "127.0.0.1", 50051);
 
     // Two replicas of the same key on different segments count only once.
@@ -2112,7 +2112,7 @@ TEST_F(P2PMasterServiceTest, GetKeyCountsDistinctKeys) {
 TEST_F(P2PMasterServiceTest, MountUnmountSegment) {
     auto service = create_service_();
     auto seg = make_p2p_segment_();
-    auto client_id = generate_uuid();
+    auto client_id = GenerateUuid();
     register_p2p_client_(*service, client_id, {}, "127.0.0.1", 50051);
 
     // Mount
@@ -2140,8 +2140,8 @@ TEST_F(P2PMasterServiceTest, FullWriteReadCycle) {
     auto service = create_service_();
     auto seg = make_p2p_segment_("seg1", DEFAULT_SEGMENT_SIZE, {"memory"}, 5,
                                  MemoryType::DRAM);
-    auto writer_id = generate_uuid();
-    auto reader_id = generate_uuid();
+    auto writer_id = GenerateUuid();
+    auto reader_id = GenerateUuid();
     register_p2p_client_(*service, writer_id, {seg}, "10.0.0.1", 50051);
     register_p2p_client_(*service, reader_id, {}, "10.0.0.2", 50052);
 
@@ -2195,7 +2195,7 @@ TEST_F(P2PMasterServiceTest, FullWriteReadCycle) {
 
 TEST_F(P2PMasterServiceTest, HeartbeatPublishesServiceReadiness) {
     auto service = create_service_();
-    auto client_id = generate_uuid();
+    auto client_id = GenerateUuid();
     register_p2p_client_(*service, client_id, {make_p2p_segment_()},
                          "127.0.0.1", 50051, false);
     auto client = service->GetClientManager().GetClient(client_id);
@@ -2228,7 +2228,7 @@ TEST_F(P2PMasterServiceTest, HeartbeatPublishesServiceReadiness) {
 TEST_F(P2PMasterServiceTest, ServiceStateIsPreservedWhenLivenessExpires) {
     auto service = create_service_();
     service->GetClientManager().Stop();
-    const auto client_id = generate_uuid();
+    const auto client_id = GenerateUuid();
     const auto segment = make_p2p_segment_();
     register_p2p_client_(*service, client_id, {segment});
     add_replica_helper_(*service, "expired-service", 64, client_id, segment.id);
@@ -2248,14 +2248,14 @@ TEST_F(P2PMasterServiceTest, ServiceStateIsPreservedWhenLivenessExpires) {
     EXPECT_EQ(heartbeat->status, P2PClientStatus::CRASHED);
     EXPECT_EQ(client->get_service_state_(), P2PClientServiceState::ONLINE);
     EXPECT_TRUE(client->IsReady());
-    EXPECT_FALSE(client->is_health());
+    EXPECT_FALSE(client->IsHealth());
     EXPECT_FALSE(service->GetReadRoute("expired-service").has_value());
     auto regex = service->GetReadRouteByRegex("^expired-service$");
     ASSERT_TRUE(regex.has_value());
     EXPECT_TRUE(regex->empty());
     EXPECT_FALSE(service->QueryIp(client_id).has_value());
     P2PGetWriteRouteRequest request;
-    request.client_id = generate_uuid();
+    request.client_id = GenerateUuid();
     request.key = "new-key";
     request.object_size = 64;
     EXPECT_FALSE(service->GetWriteRoute(request).has_value());
@@ -2264,7 +2264,7 @@ TEST_F(P2PMasterServiceTest, ServiceStateIsPreservedWhenLivenessExpires) {
 TEST_F(P2PMasterServiceTest, UnreadyClientIsHiddenFromAllRouteQueries) {
     auto service = create_service_();
     auto segment = make_p2p_segment_();
-    const auto cold = generate_uuid();
+    const auto cold = GenerateUuid();
     register_p2p_client_(*service, cold, {segment}, "127.0.0.1", 50051, false);
     // Metadata may be restored or arrive before the readiness confirmation.
     add_replica_helper_(*service, "ready-gate", 64, cold, segment.id);
@@ -2287,7 +2287,7 @@ TEST_F(P2PMasterServiceTest, UnreadyClientIsHiddenFromAllRouteQueries) {
     EXPECT_TRUE(ips->empty());
 
     P2PGetWriteRouteRequest request;
-    request.client_id = generate_uuid();
+    request.client_id = GenerateUuid();
     request.key = "new-ready-gate";
     request.object_size = 64;
     auto write = service->GetWriteRoute(request);
@@ -2304,7 +2304,7 @@ TEST_F(P2PMasterServiceTest, UnreadyClientIsHiddenFromAllRouteQueries) {
     EXPECT_EQ(writes.error_codes[0], ErrorCode::NO_AVAILABLE_CANDIDATE);
     EXPECT_EQ(writes.error_codes[1], ErrorCode::NO_AVAILABLE_CANDIDATE);
 
-    const auto warm = generate_uuid();
+    const auto warm = GenerateUuid();
     auto warm_segment = make_p2p_segment_();
     register_p2p_client_(*service, warm, {warm_segment});
     add_replica_helper_(*service, "ready-gate", 64, warm, warm_segment.id);
@@ -2356,7 +2356,7 @@ TEST_F(P2PMasterServiceTest, UnreadyClientIsHiddenFromAllRouteQueries) {
 TEST_F(P2PMasterServiceTest, HeartbeatDoesNotRegisterUnknownClient) {
     auto service = create_service_();
     auto result =
-        service->Heartbeat({.client_id = generate_uuid(),
+        service->Heartbeat({.client_id = GenerateUuid(),
                             .service_state = P2PClientServiceState::ONLINE});
     ASSERT_TRUE(result.has_value());
     EXPECT_EQ(result->status, P2PClientStatus::UNDEFINED);
@@ -2366,7 +2366,7 @@ TEST_F(P2PMasterServiceTest, HeartbeatDoesNotRegisterUnknownClient) {
 TEST_F(P2PMasterServiceTest, ReadyHeartbeatsAreIdempotent) {
     auto service = create_service_();
     auto seg = make_p2p_segment_();
-    auto client_id = generate_uuid();
+    auto client_id = GenerateUuid();
     register_p2p_client_(*service, client_id, {seg}, "127.0.0.1", 50051, false);
 
     // Call twice — should succeed both times

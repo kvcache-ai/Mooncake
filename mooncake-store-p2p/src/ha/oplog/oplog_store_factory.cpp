@@ -42,7 +42,7 @@ std::unique_ptr<OpLogStore> OpLogStoreFactory::Create(
 #ifdef STORE_USE_REDIS
             if (async_queue_max_entries == 0 || best_effort_max_retries == 0 ||
                 async_write_batch_size == 0 ||
-                async_write_batch_size > kMaxRedisOpLogWriteBatchSize ||
+                async_write_batch_size > MAX_REDIS_OP_LOG_WRITE_BATCH_SIZE ||
                 (async_queue_overflow_mode != "reject" &&
                  async_queue_overflow_mode != "bypass")) {
                 LOG(ERROR) << "OpLogStoreFactory: invalid Redis async OpLog "

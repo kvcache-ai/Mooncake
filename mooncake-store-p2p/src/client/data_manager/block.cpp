@@ -84,7 +84,7 @@ void BlockAllocation::Reset() {
         LOG(ERROR) << "BlockPool::Free failed for physical block, pool="
                    << id_.pool_id << ", target=" << id_.target_index
                    << ", local_id=" << id_.local_id
-                   << ", error=" << toString(freed.error());
+                   << ", error=" << ToString(freed.error());
     }
     data_ = nullptr;
     state_.reset();

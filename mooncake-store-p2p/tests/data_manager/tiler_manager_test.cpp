@@ -122,11 +122,11 @@ class TilerManagerTest : public ::testing::Test {
                                     std::shared_ptr<TransferEngine>{});
         if (!pool) {
             ADD_FAILURE() << "CreateBlockPool(DRAM) failed: "
-                          << toString(pool.error());
+                          << ToString(pool.error());
             return nullptr;
         }
         LogicalTilerConfig logical;
-        logical.tiler_id = generate_uuid();
+        logical.tiler_id = GenerateUuid();
         logical.memory_type = MemoryType::DRAM;
         logical.priority = priority;
         logical.tags = {"fast"};
@@ -134,7 +134,7 @@ class TilerManagerTest : public ::testing::Test {
                                       (*pool)->Capacity());
         if (!index) {
             ADD_FAILURE() << "CreateBlockIndex failed: "
-                          << toString(index.error());
+                          << ToString(index.error());
             return nullptr;
         }
         return std::make_unique<TilerManager>(logical, std::move(index.value()),
@@ -154,11 +154,11 @@ class TilerManagerTest : public ::testing::Test {
                                     std::shared_ptr<TransferEngine>{});
         if (!pool) {
             ADD_FAILURE() << "CreateBlockPool(SSD) failed: "
-                          << toString(pool.error());
+                          << ToString(pool.error());
             return nullptr;
         }
         LogicalTilerConfig logical;
-        logical.tiler_id = generate_uuid();
+        logical.tiler_id = GenerateUuid();
         logical.memory_type = MemoryType::NVME;
         logical.priority = priority;
         logical.tags = {"slow"};
@@ -166,7 +166,7 @@ class TilerManagerTest : public ::testing::Test {
                                       (*pool)->Capacity());
         if (!index) {
             ADD_FAILURE() << "CreateBlockIndex failed: "
-                          << toString(index.error());
+                          << ToString(index.error());
             return nullptr;
         }
         return std::make_unique<TilerManager>(logical, std::move(index.value()),
@@ -252,14 +252,14 @@ TEST_F(TilerManagerTest, ReplicasAcrossTiersShareOneRegistration) {
     // interface: the destination never has to be addressable.
     auto slow_allocation = slow_->Allocate(payload.size());
     ASSERT_TRUE(slow_allocation.has_value())
-        << toString(slow_allocation.error());
+        << ToString(slow_allocation.error());
     ASSERT_TRUE(copier_.Copy(fast_block, slow_allocation.value()).has_value());
     auto slow_completed = std::move(slow_allocation.value()).Complete(key);
     ASSERT_TRUE(slow_completed.has_value());
 
     auto slow_block = slow_->RegisterWithHandle(
         std::move(slow_completed.value()), *registration);
-    ASSERT_TRUE(slow_block.has_value()) << toString(slow_block.error());
+    ASSERT_TRUE(slow_block.has_value()) << ToString(slow_block.error());
 
     // One identity, two blocks, two tiers.
     EXPECT_EQ(slow_block->Registration(), fast_block.Registration());

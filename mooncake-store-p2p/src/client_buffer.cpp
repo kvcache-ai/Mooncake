@@ -18,7 +18,7 @@
 
 namespace mooncake {
 
-std::shared_ptr<ClientBufferAllocator> ClientBufferAllocator::create(
+std::shared_ptr<ClientBufferAllocator> ClientBufferAllocator::Create(
     size_t size, const std::string& protocol, bool use_hugepage) {
     return std::shared_ptr<ClientBufferAllocator>(
         new ClientBufferAllocator(size, protocol, use_hugepage));
@@ -26,7 +26,7 @@ std::shared_ptr<ClientBufferAllocator> ClientBufferAllocator::create(
 
 // The caller retains ownership of the external buffer.
 tl::expected<std::shared_ptr<ClientBufferAllocator>, ErrorCode>
-ClientBufferAllocator::create(void* addr, size_t size,
+ClientBufferAllocator::Create(void* addr, size_t size,
                               const std::string& /*protocol*/) {
     const auto base = reinterpret_cast<uintptr_t>(addr);
     if (!addr || size == 0 ||
@@ -55,10 +55,10 @@ ClientBufferAllocator::ClientBufferAllocator(size_t size,
     if (use_hugepage) {
         auto& mapped_size = owned_buffer_.get_deleter().mapped_size;
         owned_buffer_.reset(
-            allocate_buffer_mmap_memory(size, ALIGNMENT, mapped_size));
+            AllocateBufferMmapMemory(size, ALIGNMENT, mapped_size));
     } else {
         owned_buffer_.reset(
-            allocate_buffer_allocator_memory(size, protocol, ALIGNMENT));
+            AllocateBufferAllocatorMemory(size, protocol, ALIGNMENT));
     }
     if (!owned_buffer_) {
         LOG(ERROR) << "Failed to allocate client buffer, size=" << size
@@ -68,7 +68,7 @@ ClientBufferAllocator::ClientBufferAllocator(size_t size,
 
     // The owner also releases the buffer if offset allocator creation throws.
     try {
-        allocator_ = offset_allocator::OffsetAllocator::create(
+        allocator_ = offset_allocator::OffsetAllocator::Create(
             reinterpret_cast<uint64_t>(owned_buffer_.get()), size);
     } catch (const std::exception& e) {
         LOG(ERROR) << "Failed to create buffer offset allocator, size=" << size
@@ -81,26 +81,26 @@ ClientBufferAllocator::ClientBufferAllocator(void* addr, size_t size)
     : owned_buffer_(nullptr, BufferDeleter{}),
       external_buffer_(addr),
       buffer_size_(size),
-      allocator_(offset_allocator::OffsetAllocator::create(
+      allocator_(offset_allocator::OffsetAllocator::Create(
           reinterpret_cast<uint64_t>(addr), size)) {}
 
 void ClientBufferAllocator::BufferDeleter::operator()(
     void* ptr) const noexcept {
     if (mapped_size != 0) {
-        free_buffer_mmap_memory(ptr, mapped_size);
+        FreeBufferMmapMemory(ptr, mapped_size);
     } else {
-        free_memory(protocol, ptr);
+        FreeMemory(protocol, ptr);
     }
 }
 
 ClientBufferAllocator::~ClientBufferAllocator() = default;
 
-std::optional<BufferHandle> ClientBufferAllocator::allocate(size_t size) {
+std::optional<BufferHandle> ClientBufferAllocator::Allocate(size_t size) {
     // Reject oversized requests before the offset allocator rounds them up.
     if (allocator_ == nullptr || size > buffer_size_) {
         return std::nullopt;
     }
-    auto handle = allocator_->allocate(size);
+    auto handle = allocator_->Allocate(size);
     if (!handle) {
         return std::nullopt;
     }
@@ -119,7 +119,7 @@ BufferHandle::~BufferHandle() {
     // No need to manually call deallocate
 }
 
-void* BufferHandle::ptr() const { return handle_.ptr(); }
+void* BufferHandle::Ptr() const { return handle_.Ptr(); }
 
 size_t BufferHandle::size() const { return handle_.size(); }
 
@@ -132,19 +132,19 @@ size_t CalculateSliceSize(std::span<const Slice> slices) {
     return slice_size;
 }
 
-std::vector<Slice> split_into_slices(BufferHandle& handle) {
-    auto base = static_cast<uint8_t*>(handle.ptr());
+std::vector<Slice> SplitIntoSlices(BufferHandle& handle) {
+    auto base = static_cast<uint8_t*>(handle.Ptr());
     auto length = handle.size();
-    return split_into_slices(base, length);
+    return SplitIntoSlices(base, length);
 }
 
-std::vector<Slice> split_into_slices(void* buffer, size_t length) {
+std::vector<Slice> SplitIntoSlices(void* buffer, size_t length) {
     std::vector<Slice> slices;
     auto base = static_cast<uint8_t*>(buffer);
     size_t offset = 0;
 
     while (offset < length) {
-        size_t chunk_size = std::min(length - offset, kMaxSliceSize);
+        size_t chunk_size = std::min(length - offset, MAX_SLICE_SIZE);
         slices.push_back({base + offset, chunk_size});
         offset += chunk_size;
     }

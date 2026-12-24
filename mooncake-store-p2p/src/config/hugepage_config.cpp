@@ -37,7 +37,7 @@ HugepageConfig HugepageConfig::FromEnvironment() {
         return config;
     }
 
-    const size_t parsed_size = string_to_byte_size(*raw_size);
+    const size_t parsed_size = StringToByteSize(*raw_size);
     if (parsed_size == SIZE_2MB || parsed_size == SIZE_512MB ||
         parsed_size == SIZE_1GB) {
         config.page_size = parsed_size;

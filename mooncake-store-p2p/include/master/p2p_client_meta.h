@@ -67,16 +67,16 @@ class P2PClientMeta final {
     std::pair<P2PClientStatus, P2PClientStatus> CheckHealth();
     void RecycleMeta();
 
-    UUID get_client_id() const { return client_id_; }
-    P2PClientHealthState get_health_state() const;
-    bool is_health() const;
+    UUID GetClientId() const { return client_id_; }
+    P2PClientHealthState GetHealthState() const;
+    bool IsHealth() const;
 
     auto UpdateSegmentUsages(const std::vector<TierUsageInfo>& usages)
         -> SyncSegmentMetaResult;
     size_t GetAvailableCapacity() const;
 
-    const std::string& get_ip_address() const { return ip_address_; }
-    uint16_t get_rpc_port() const { return rpc_port_; }
+    const std::string& GetIpAddress() const { return ip_address_; }
+    uint16_t GetRpcPort() const { return rpc_port_; }
 
     void MarkRegistered() { registered_ = true; }
 

@@ -120,7 +120,7 @@ TEST_F(OpLogSerializerTest, Deserialize_MissingFields) {
 
 TEST_F(OpLogSerializerTest, Deserialize_KeyTooLarge) {
     OpLogEntry in = make_entry_(1, OpType::PUT_END, "k", "v");
-    in.object_key.assign(OpLogManager::kMaxObjectKeySize + 1, 'k');
+    in.object_key.assign(OpLogManager::MAX_OBJECT_KEY_SIZE + 1, 'k');
     std::string json = SerializeOpLogEntry(in);
     OpLogEntry out;
     EXPECT_FALSE(DeserializeOpLogEntry(json, out));
@@ -128,7 +128,7 @@ TEST_F(OpLogSerializerTest, Deserialize_KeyTooLarge) {
 
 TEST_F(OpLogSerializerTest, Deserialize_PayloadTooLarge) {
     OpLogEntry in = make_entry_(1, OpType::PUT_END, "k", "");
-    in.payload.assign(OpLogManager::kMaxPayloadSize + 1, 'p');
+    in.payload.assign(OpLogManager::MAX_PAYLOAD_SIZE + 1, 'p');
     std::string json = SerializeOpLogEntry(in);
     OpLogEntry out;
     EXPECT_FALSE(DeserializeOpLogEntry(json, out));

@@ -50,7 +50,7 @@ class ClientHttpMetricsTest : public ::testing::Test {
             return false;
         }
         auto config =
-            P2PClientConfigBuilder::build_p2p_real_client(
+            P2PClientConfigBuilder::BuildP2PRealClient(
                 "127.0.0.1", "P2PHANDSHAKE", "tcp", std::nullopt,
                 p2p_master_->MasterAddress(),
                 R"({"tiers":[{"type":"DRAM","capacity":1048576,"priority":100}]})",
@@ -88,7 +88,7 @@ class ClientHttpMetricsTest : public ::testing::Test {
 TEST_F(ClientHttpMetricsTest, ConfigBuilderMetricsSettings) {
     // Test P2P config with default metrics settings
     auto p2p_config =
-        P2PClientConfigBuilder::build_p2p_real_client(
+        P2PClientConfigBuilder::BuildP2PRealClient(
             "127.0.0.1", "http://127.0.0.1:8080/metadata", "tcp", std::nullopt,
             "127.0.0.1:50051",
             R"({"tiers": [{"type": "memory", "capacity": 1073741824}]})")
@@ -99,7 +99,7 @@ TEST_F(ClientHttpMetricsTest, ConfigBuilderMetricsSettings) {
 
     // Test P2P config with custom metrics settings
     auto p2p_config_custom =
-        P2PClientConfigBuilder::build_p2p_real_client(
+        P2PClientConfigBuilder::BuildP2PRealClient(
             "127.0.0.1", "http://127.0.0.1:8080/metadata", "tcp", std::nullopt,
             "127.0.0.1:50051",
             R"({"tiers": [{"type": "memory", "capacity": 1073741824}]})", 0,
@@ -117,7 +117,7 @@ TEST_F(ClientHttpMetricsTest, ConfigBuilderMetricsSettings) {
 // Test metrics disabled scenario
 TEST_F(ClientHttpMetricsTest, MetricsDisabled) {
     auto config =
-        P2PClientConfigBuilder::build_p2p_real_client(
+        P2PClientConfigBuilder::BuildP2PRealClient(
             "127.0.0.1", "http://127.0.0.1:8080/metadata", "tcp", std::nullopt,
             "127.0.0.1:50051",
             R"({"tiers": [{"type": "memory", "capacity": 1073741824}]})", 0,
@@ -137,7 +137,7 @@ TEST_F(ClientHttpMetricsTest, ConfigWithLabels) {
         {"instance_id", "test_instance"}, {"cluster_id", "test_cluster"}};
 
     auto config =
-        P2PClientConfigBuilder::build_p2p_real_client(
+        P2PClientConfigBuilder::BuildP2PRealClient(
             "127.0.0.1", "http://127.0.0.1:8080/metadata", "tcp", std::nullopt,
             "127.0.0.1:50051",
             R"({"tiers": [{"type": "memory", "capacity": 1073741824}]})", 0,
@@ -325,7 +325,7 @@ TEST_F(ClientHttpMetricsTest, IndependentMetricsHttpEndpointsTest) {
             prefix + "/metrics",
             [metrics](coro_http_request&, coro_http_response& resp) {
                 std::string output;
-                metrics->serialize(output);
+                metrics->Serialize(output);
                 resp.add_header("Content-Type", "text/plain; version=0.0.4");
                 resp.set_status_and_content(status_type::ok, std::move(output));
             });
@@ -334,7 +334,7 @@ TEST_F(ClientHttpMetricsTest, IndependentMetricsHttpEndpointsTest) {
             [metrics](coro_http_request&, coro_http_response& resp) {
                 resp.add_header("Content-Type", "text/plain");
                 resp.set_status_and_content(status_type::ok,
-                                            metrics->summary_metrics());
+                                            metrics->SummaryMetrics());
             });
     };
     register_metrics("/p2p", p2p_metrics.get());

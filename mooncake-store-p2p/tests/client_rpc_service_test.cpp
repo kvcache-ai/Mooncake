@@ -73,7 +73,7 @@ class ClientRpcServiceTest : public ::testing::Test {
         return desc;
     }
 
-    const UUID client_id_ = generate_uuid();
+    const UUID client_id_ = GenerateUuid();
     std::unique_ptr<DataManager> data_manager_;
     std::shared_ptr<TransferEngine> transfer_engine_;
     std::unique_ptr<ClientRpcService> rpc_service_;
@@ -133,7 +133,7 @@ TEST_F(ClientRpcServiceTest, RegexDeleteChecksIdentityAndPatternBeforeDelete) {
     ASSERT_TRUE((*put)->Wait().has_value());
 
     auto wrong = async_simple::coro::syncAwait(
-        rpc_service_->RemoveByRegexRemoteData({".*", generate_uuid()}));
+        rpc_service_->RemoveByRegexRemoteData({".*", GenerateUuid()}));
     ASSERT_FALSE(wrong.has_value());
     EXPECT_EQ(wrong.error(), ErrorCode::CLIENT_NOT_FOUND);
     auto invalid = async_simple::coro::syncAwait(
@@ -648,12 +648,11 @@ TEST_F(ClientRpcServiceTest, DrainKeepsCompletionRpcsUntilAllTokensReturn) {
 
     EXPECT_EQ(stopped.wait_for(std::chrono::milliseconds(100)),
               std::future_status::timeout);
-    auto wrong_revoke =
-        rpc_service_->WriteRevoke({revoke_key, generate_uuid()});
+    auto wrong_revoke = rpc_service_->WriteRevoke({revoke_key, GenerateUuid()});
     EXPECT_FALSE(wrong_revoke.has_value());
     if (!wrong_revoke)
         EXPECT_EQ(wrong_revoke.error(), ErrorCode::INVALID_WRITE);
-    auto wrong_unpin = rpc_service_->UnPinKey({pin_key, generate_uuid()});
+    auto wrong_unpin = rpc_service_->UnPinKey({pin_key, GenerateUuid()});
     EXPECT_FALSE(wrong_unpin.has_value());
     if (!wrong_unpin) EXPECT_EQ(wrong_unpin.error(), ErrorCode::INVALID_READ);
     EXPECT_TRUE(

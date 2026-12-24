@@ -102,7 +102,7 @@ BeginStandbySnapshotResponse P2PStandbySnapshotService::BeginSnapshot(
             << ", request_cluster_id=" << request.cluster_id
             << ", local_cluster_id=" << local_cluster_id
             << ", has_source=" << has_source;
-        response.error_code = toInt(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        response.error_code = ToInt(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
         return response;
     }
 
@@ -126,13 +126,13 @@ BeginStandbySnapshotResponse P2PStandbySnapshotService::BeginSnapshot(
 
     std::lock_guard<std::mutex> lock(mutex_);
     cleanup_expired_sessions_locked_();
-    if (sessions_.size() >= kMaxStandbySnapshotSessions) {
+    if (sessions_.size() >= MAX_STANDBY_SNAPSHOT_SESSIONS) {
         LOG_EVERY_N(WARNING, 50)
             << "Standby snapshot: BeginSnapshot rejected, too many "
                "active sessions"
             << ", active_sessions=" << sessions_.size()
-            << ", max_sessions=" << kMaxStandbySnapshotSessions;
-        response.error_code = toInt(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+            << ", max_sessions=" << MAX_STANDBY_SNAPSHOT_SESSIONS;
+        response.error_code = ToInt(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
         return response;
     }
     response.session_id = std::to_string(next_session_id_++);
@@ -153,14 +153,14 @@ StandbySnapshotChunkResponse P2PStandbySnapshotService::GetSnapshotChunk(
     StandbySnapshotChunkResponse response;
     const bool has_source = HasValidSnapshotSource(source_);
     if (!has_source || request.limit == 0 ||
-        request.limit > kMaxStandbySnapshotChunkSize) {
+        request.limit > MAX_STANDBY_SNAPSHOT_CHUNK_SIZE) {
         LOG_EVERY_N(WARNING, 50)
             << "Standby snapshot: GetSnapshotChunk rejected, invalid "
                "request"
             << ", session_id=" << request.session_id
             << ", has_source=" << has_source << ", limit=" << request.limit
-            << ", max_limit=" << kMaxStandbySnapshotChunkSize;
-        response.error_code = toInt(ErrorCode::INVALID_PARAMS);
+            << ", max_limit=" << MAX_STANDBY_SNAPSHOT_CHUNK_SIZE;
+        response.error_code = ToInt(ErrorCode::INVALID_PARAMS);
         return response;
     }
 
@@ -173,7 +173,7 @@ StandbySnapshotChunkResponse P2PStandbySnapshotService::GetSnapshotChunk(
                "session"
             << ", session_id=" << request.session_id
             << ", active_sessions=" << sessions_.size();
-        response.error_code = toInt(ErrorCode::INVALID_PARAMS);
+        response.error_code = ToInt(ErrorCode::INVALID_PARAMS);
         return response;
     }
 
@@ -188,7 +188,7 @@ StandbySnapshotChunkResponse P2PStandbySnapshotService::GetSnapshotChunk(
             << ", object_count=" << session.object_keys.size()
             << ", client_offset=" << request.client_offset
             << ", client_count=" << session.client_ids.size();
-        response.error_code = toInt(ErrorCode::INVALID_PARAMS);
+        response.error_code = ToInt(ErrorCode::INVALID_PARAMS);
         return response;
     }
     session.last_access = std::chrono::steady_clock::now();
@@ -229,8 +229,8 @@ int32_t P2PStandbySnapshotService::EndSnapshot(
     std::lock_guard<std::mutex> lock(mutex_);
     cleanup_expired_sessions_locked_();
     return sessions_.erase(request.session_id) == 1
-               ? toInt(ErrorCode::OK)
-               : toInt(ErrorCode::INVALID_PARAMS);
+               ? ToInt(ErrorCode::OK)
+               : ToInt(ErrorCode::INVALID_PARAMS);
 }
 
 void P2PStandbySnapshotService::cleanup_expired_sessions_locked_() {
@@ -315,13 +315,13 @@ ErrorCode P2PStandbySnapshotClient::Bootstrap(const std::string& endpoint,
                                               uint32_t chunk_size) {
     // The caller aggregates failed sources; avoid logging each retry twice.
     if (!target || chunk_size == 0 ||
-        chunk_size > kMaxStandbySnapshotChunkSize) {
+        chunk_size > MAX_STANDBY_SNAPSHOT_CHUNK_SIZE) {
         VLOG(1) << "Standby snapshot: bootstrap rejected, invalid "
                    "request"
                 << ", endpoint=" << endpoint
                 << ", has_target=" << (target != nullptr)
                 << ", chunk_size=" << chunk_size
-                << ", max_chunk_size=" << kMaxStandbySnapshotChunkSize;
+                << ", max_chunk_size=" << MAX_STANDBY_SNAPSHOT_CHUNK_SIZE;
         return ErrorCode::INVALID_PARAMS;
     }
 
@@ -347,12 +347,12 @@ ErrorCode P2PStandbySnapshotClient::Bootstrap(const std::string& endpoint,
     auto begin = async_simple::coro::syncAwait(
         client.call_for<&P2PStandbySnapshotService::BeginSnapshot>(
             std::chrono::seconds(10), BeginStandbySnapshotRequest{cluster_id}));
-    if (!begin || fromInt(begin->error_code) != ErrorCode::OK) {
+    if (!begin || FromInt(begin->error_code) != ErrorCode::OK) {
         VLOG(1) << "Standby snapshot: BeginSnapshot RPC failed"
                 << ", endpoint=" << endpoint << ", error="
-                << (begin ? toString(fromInt(begin->error_code))
-                          : toString(ErrorCode::RPC_FAIL));
-        return begin ? fromInt(begin->error_code) : ErrorCode::RPC_FAIL;
+                << (begin ? ToString(FromInt(begin->error_code))
+                          : ToString(ErrorCode::RPC_FAIL));
+        return begin ? FromInt(begin->error_code) : ErrorCode::RPC_FAIL;
     }
 
     const std::string session_id = begin->session_id;
@@ -393,11 +393,11 @@ ErrorCode P2PStandbySnapshotClient::Bootstrap(const std::string& endpoint,
             auto chunk = async_simple::coro::syncAwait(
                 client.call_for<&P2PStandbySnapshotService::GetSnapshotChunk>(
                     std::chrono::seconds(30), request));
-            if (chunk && fromInt(chunk->error_code) == ErrorCode::OK) {
+            if (chunk && FromInt(chunk->error_code) == ErrorCode::OK) {
                 return std::optional(std::move(*chunk));
             }
             const ErrorCode chunk_error =
-                chunk ? fromInt(chunk->error_code) : ErrorCode::RPC_FAIL;
+                chunk ? FromInt(chunk->error_code) : ErrorCode::RPC_FAIL;
             const bool transient = chunk_error == ErrorCode::RPC_FAIL ||
                                    chunk_error == ErrorCode::INTERNAL_ERROR;
             if (!transient || attempt == SNAPSHOT_CHUNK_MAX_RETRIES) {
@@ -407,7 +407,7 @@ ErrorCode P2PStandbySnapshotClient::Bootstrap(const std::string& endpoint,
                         << ", session_id=" << session_id
                         << ", object_offset=" << object_offset
                         << ", client_offset=" << client_offset
-                        << ", error=" << toString(result)
+                        << ", error=" << ToString(result)
                         << ", attempts=" << attempt + 1;
                 return std::nullopt;
             }
@@ -420,7 +420,7 @@ ErrorCode P2PStandbySnapshotClient::Bootstrap(const std::string& endpoint,
                     << ", session_id=" << session_id
                     << ", object_offset=" << object_offset
                     << ", client_offset=" << client_offset
-                    << ", error=" << toString(chunk_error)
+                    << ", error=" << ToString(chunk_error)
                     << ", retry=" << attempt + 1 << "/"
                     << SNAPSHOT_CHUNK_MAX_RETRIES
                     << ", backoff_ms=" << backoff.count();
@@ -471,7 +471,7 @@ ErrorCode P2PStandbySnapshotClient::Bootstrap(const std::string& endpoint,
                 << ", object_offset=" << object_offset
                 << ", client_offset=" << client_offset
                 << ", chunk_retries=" << chunk_retries
-                << ", error=" << toString(result);
+                << ", error=" << ToString(result);
         target->RemoveAllMetadata();
     } else {
         const auto elapsed =
@@ -490,12 +490,12 @@ ErrorCode P2PStandbySnapshotClient::Bootstrap(const std::string& endpoint,
     auto end = async_simple::coro::syncAwait(
         client.call_for<&P2PStandbySnapshotService::EndSnapshot>(
             std::chrono::seconds(5), EndStandbySnapshotRequest{session_id}));
-    const ErrorCode end_result = end ? fromInt(*end) : ErrorCode::RPC_FAIL;
+    const ErrorCode end_result = end ? FromInt(*end) : ErrorCode::RPC_FAIL;
     if (end_result != ErrorCode::OK) {
         LOG_EVERY_N(WARNING, 50)
             << "Standby snapshot: EndSnapshot RPC failed"
             << ", endpoint=" << endpoint << ", session_id=" << session_id
-            << ", error=" << toString(end_result);
+            << ", error=" << ToString(end_result);
     }
     return result;
 }
@@ -579,8 +579,8 @@ ErrorCode RedisMasterRegistry::Refresh(const RedisMasterRegistryEntry& entry) {
         return ErrorCode::INVALID_PARAMS;
     }
     std::unique_ptr<redisContext, decltype(&redisFree)> ctx(
-        RedisUtil::CreateConnection(redis_endpoint_, username_, password_,
-                                    db_index_),
+        redis_util::CreateConnection(redis_endpoint_, username_, password_,
+                                     db_index_),
         &redisFree);
     if (!ctx) {
         LOG(ERROR) << "Redis Master registry refresh failed to connect"
@@ -607,7 +607,7 @@ ErrorCode RedisMasterRegistry::Refresh(const RedisMasterRegistryEntry& entry) {
             << "Redis Master registry refresh failed"
             << ", instance_id=" << entry.instance_id << ", role=" << entry.role
             << ", error="
-            << RedisUtil::FormatCommandError(ctx.get(), reply.get());
+            << redis_util::FormatCommandError(ctx.get(), reply.get());
         return ErrorCode::INTERNAL_ERROR;
     }
     return ErrorCode::OK;
@@ -619,8 +619,8 @@ ErrorCode RedisMasterRegistry::Remove(const std::string& instance_id) {
         return ErrorCode::INVALID_PARAMS;
     }
     std::unique_ptr<redisContext, decltype(&redisFree)> ctx(
-        RedisUtil::CreateConnection(redis_endpoint_, username_, password_,
-                                    db_index_),
+        redis_util::CreateConnection(redis_endpoint_, username_, password_,
+                                     db_index_),
         &redisFree);
     if (!ctx) {
         LOG(ERROR) << "Redis Master registry remove failed to connect"
@@ -638,7 +638,7 @@ ErrorCode RedisMasterRegistry::Remove(const std::string& instance_id) {
     if (!reply || reply->type == REDIS_REPLY_ERROR) {
         LOG(ERROR) << "Redis Master registry remove failed"
                    << ", instance_id=" << instance_id << ", error="
-                   << RedisUtil::FormatCommandError(ctx.get(), reply.get());
+                   << redis_util::FormatCommandError(ctx.get(), reply.get());
         return ErrorCode::INTERNAL_ERROR;
     }
     return ErrorCode::OK;
@@ -648,8 +648,8 @@ ErrorCode RedisMasterRegistry::DiscoverAlive(
     std::chrono::seconds ttl, std::vector<RedisMasterRegistryEntry>& entries) {
     entries.clear();
     std::unique_ptr<redisContext, decltype(&redisFree)> ctx(
-        RedisUtil::CreateConnection(redis_endpoint_, username_, password_,
-                                    db_index_),
+        redis_util::CreateConnection(redis_endpoint_, username_, password_,
+                                     db_index_),
         &redisFree);
     if (!ctx) {
         LOG_EVERY_N(WARNING, 50)
@@ -681,7 +681,7 @@ ErrorCode RedisMasterRegistry::DiscoverAlive(
         LOG_EVERY_N(WARNING, 50)
             << "Redis Master registry discover failed"
             << ", ttl_sec=" << ttl.count() << ", error="
-            << RedisUtil::FormatCommandError(ctx.get(), reply.get());
+            << redis_util::FormatCommandError(ctx.get(), reply.get());
         return ErrorCode::INTERNAL_ERROR;
     }
     if (reply->type != REDIS_REPLY_ARRAY || reply->elements % 2 != 0) {
@@ -724,11 +724,11 @@ ErrorCode RedisMasterRegistryHeartbeat::Start() {
     }
     stopping_ = false;
     auto err = registry_->Refresh(entry_);
-    HAStatusManager::instance().RecordRegistryHeartbeat(
+    HAStatusManager::Instance().RecordRegistryHeartbeat(
         err,
         err == ErrorCode::OK
             ? ""
-            : "Redis registry initial registration failed: " + toString(err));
+            : "Redis registry initial registration failed: " + ToString(err));
     thread_ = std::thread(&RedisMasterRegistryHeartbeat::run_, this);
     if (err == ErrorCode::OK) {
         LOG(INFO) << "Redis Master registered"
@@ -741,7 +741,7 @@ ErrorCode RedisMasterRegistryHeartbeat::Start() {
                    << ", instance_id=" << entry_.instance_id
                    << ", master_endpoint=" << entry_.master_endpoint
                    << ", snapshot_endpoint=" << entry_.snapshot_endpoint
-                   << ", role=" << entry_.role << ", error=" << toString(err);
+                   << ", role=" << entry_.role << ", error=" << ToString(err);
     }
     return err;
 }
@@ -851,11 +851,11 @@ void RedisMasterRegistryHeartbeat::run_() {
 
         lock.unlock();
         const auto refresh_result = registry_->Refresh(entry);
-        HAStatusManager::instance().RecordRegistryHeartbeat(
+        HAStatusManager::Instance().RecordRegistryHeartbeat(
             refresh_result, refresh_result == ErrorCode::OK
                                 ? ""
                                 : "Redis registry heartbeat refresh failed: " +
-                                      toString(refresh_result));
+                                      ToString(refresh_result));
         lock.lock();
     }
 }

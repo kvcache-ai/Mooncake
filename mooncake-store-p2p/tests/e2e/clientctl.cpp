@@ -111,7 +111,7 @@ class ClientCtl {
         ErrorCode error_code = it->second->Put(key, value);
 
         if (error_code != ErrorCode::OK) {
-            std::cout << "Failed to put value: " << toString(error_code)
+            std::cout << "Failed to put value: " << ToString(error_code)
                       << std::endl;
             return;
         }
@@ -137,7 +137,7 @@ class ClientCtl {
         std::string value;
         ErrorCode error_code = it->second->Get(key, value);
         if (error_code != ErrorCode::OK) {
-            std::cout << "Failed to get value: " << toString(error_code)
+            std::cout << "Failed to get value: " << ToString(error_code)
                       << std::endl;
             return;
         }
@@ -164,7 +164,7 @@ class ClientCtl {
         std::string value;
         ErrorCode error_code = it->second->Get(key, value);
         if (error_code != ErrorCode::OK) {
-            std::cout << "Failed to expect value: " << toString(error_code)
+            std::cout << "Failed to expect value: " << ToString(error_code)
                       << std::endl;
             return;
         }

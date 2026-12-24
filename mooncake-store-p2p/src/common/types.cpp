@@ -8,7 +8,7 @@
 
 namespace mooncake {
 
-const std::string& toString(ErrorCode error_code) noexcept {
+const std::string& ToString(ErrorCode error_code) noexcept {
     static const std::unordered_map<ErrorCode, std::string> ERROR_CODE_MAP = {
         {ErrorCode::OK, "OK"},
         {ErrorCode::INTERNAL_ERROR, "INTERNAL_ERROR"},
@@ -81,15 +81,15 @@ const std::string& toString(ErrorCode error_code) noexcept {
     return (it != ERROR_CODE_MAP.end()) ? it->second : UNKNOWN_ERROR;
 }
 
-int32_t toInt(ErrorCode error_code) noexcept {
+int32_t ToInt(ErrorCode error_code) noexcept {
     return static_cast<int32_t>(error_code);
 }
 
-ErrorCode fromInt(int32_t error_code) noexcept {
+ErrorCode FromInt(int32_t error_code) noexcept {
     return static_cast<ErrorCode>(error_code);
 }
 
-UUID generate_uuid() {
+UUID GenerateUuid() {
     UUID pair_uuid;
     boost::uuids::random_generator gen;
     boost::uuids::uuid uuid = gen();

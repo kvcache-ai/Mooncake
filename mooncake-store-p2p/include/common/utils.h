@@ -31,7 +31,7 @@ namespace mooncake {
 
 // Merge process-start cluster labels with caller-provided metric labels.
 // A configured cluster_id takes precedence over a caller-provided value.
-std::map<std::string, std::string> merge_labels(
+std::map<std::string, std::string> MergeLabels(
     const std::map<std::string, std::string>& labels);
 
 // String utility functions
@@ -44,7 +44,7 @@ std::map<std::string, std::string> merge_labels(
  * @param keep_empty Whether to keep empty tokens in the result
  * @return Vector of split strings
  */
-std::vector<std::string> splitString(const std::string& str,
+std::vector<std::string> SplitString(const std::string& str,
                                      char delimiter = ',',
                                      bool trim_spaces = true,
                                      bool keep_empty = false);
