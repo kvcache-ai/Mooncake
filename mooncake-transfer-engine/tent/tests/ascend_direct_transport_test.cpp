@@ -68,13 +68,14 @@ int g_stream_creates = 0;
 int g_stream_destroys = 0;
 std::atomic<int> g_memcpy_async_calls{0};
 bool g_memcpy_async_fail = false;
+bool g_record_fail = false;
 bool g_skip_memcpy_copy = false;
 uintptr_t g_next_stream = 0x3000;
 // In deferred mode an event captures only the copies preceding its record.
 using CopyQueue = std::vector<std::function<void()>>;
 struct MockEvent {
     aclrtStream producer = nullptr;
-    CopyQueue copies;
+    std::function<void()> complete;
 };
 bool g_defer_copies = false;
 std::mutex g_copy_mutex;
@@ -116,6 +117,7 @@ void ResetAcl() {
     g_stream_destroys = 0;
     g_memcpy_async_calls = 0;
     g_memcpy_async_fail = false;
+    g_record_fail = false;
     g_skip_memcpy_copy = false;
     g_next_stream = 0x3000;
     g_defer_copies = false;
@@ -140,11 +142,20 @@ aclError aclrtCreateEventWithFlag(aclrtEvent* event, uint32_t) {
 }
 
 aclError aclrtRecordEvent(aclrtEvent event, aclrtStream stream) {
+    if (g_record_fail) return 1;
     auto* e = static_cast<MockEvent*>(event);
     e->producer = stream;
     if (g_defer_copies) {
         std::lock_guard<std::mutex> lock(g_copy_mutex);
-        e->copies.swap(g_copies[stream]);
+        // Either the producer drain or a consumer wait can run the prefix.
+        // Queued work keeps it alive independently of the event handle.
+        auto copies = std::make_shared<CopyQueue>();
+        copies->swap(g_copies[stream]);
+        e->complete = [copies] {
+            for (auto& op : *copies) op();
+            copies->clear();
+        };
+        g_copies[stream].push_back(e->complete);
     }
     return ACL_ERROR_NONE;
 }
@@ -153,8 +164,7 @@ aclError aclrtStreamWaitEvent(aclrtStream stream, aclrtEvent event) {
     auto* e = static_cast<MockEvent*>(event);
     if (!e || !e->producer) return 1;
     if (g_defer_copies) {
-        auto& queue = g_copies[stream];
-        queue.insert(queue.end(), e->copies.begin(), e->copies.end());
+        g_copies[stream].push_back(e->complete);
     }
     ++g_event_waits;
     return ACL_ERROR_NONE;
@@ -294,8 +304,18 @@ aclError aclrtDestroyStream(aclrtStream stream) {
     return ACL_ERROR_NONE;
 }
 
+aclError aclrtSynchronizeStreamWithTimeout(aclrtStream stream,
+                                           int32_t timeout) {
+    if (timeout <= 0) return 1;
+    if (g_defer_copies) {
+        for (auto& op : g_copies[stream]) op();
+        g_copies[stream].clear();
+    }
+    return ACL_ERROR_NONE;
+}
+
 aclError aclrtStreamAbort(aclrtStream stream) {
-    (void)stream;
+    if (g_defer_copies) g_copies[stream].clear();
     g_last_stream_abort_seq = ++g_acl_event_seq;
     return ACL_ERROR_NONE;
 }
@@ -1097,6 +1117,45 @@ TEST_F(AscendDirectTransportTest,
     EXPECT_EQ(g_event_waits.load(), 3);
     WaitUntilTerminal(*transport_, batch_, 0);
     WaitUntilTerminal(*transport_, batch_, 1);
+}
+
+TEST_F(AscendDirectTransportTest, FailedRecordPreservesEarlierStreamWait) {
+    LocalCopyEngine engine;
+    ASSERT_TRUE(engine.initialize(ContextForDevice(0), 0, 1).ok());
+    uint8_t src[] = {1, 2}, dst[2]{}, other = 0;
+    std::vector<HixlOpDesc> ops;
+    for (size_t i = 0; i < 2; ++i) {
+        ops.push_back({reinterpret_cast<uintptr_t>(src + i),
+                       reinterpret_cast<uintptr_t>(dst + i), 1});
+    }
+    g_defer_copies = true;
+    void* first = nullptr;
+    void* second = nullptr;
+    std::vector<void*> failed;
+    std::vector<aclrtEvent> events, other_events;
+    ASSERT_TRUE(engine.submit(true, ops, first, failed, events).ok());
+    auto consumer = reinterpret_cast<aclrtStream>(0x5000);
+    ASSERT_TRUE(
+        enqueueStreamWaitOnEvents(consumer, events.data(), events.size()).ok());
+    ASSERT_EQ(engine.poll(first), TransferStatusEnum::PENDING);
+
+    // Fail after the second submission has already queued a copy.
+    g_record_fail = true;
+    ops.resize(1);
+    ops.front().remote_addr = reinterpret_cast<uintptr_t>(&other);
+    EXPECT_FALSE(engine.submit(true, ops, second, failed, other_events).ok());
+    g_record_fail = false;
+    EXPECT_EQ(second, nullptr);
+    EXPECT_TRUE(failed.empty());
+    EXPECT_EQ(engine.poll(first), TransferStatusEnum::COMPLETED);
+    // The original records must have executed before the producer was aborted.
+    EXPECT_EQ(dst[0], 1);
+    EXPECT_EQ(dst[1], 2);
+    for (auto& op : g_copies[consumer]) op();
+    engine.release(first);
+    for (auto event : events) aclrtDestroyEvent(event);
+    for (auto event : other_events)
+        if (event) aclrtDestroyEvent(event);
 }
 
 TEST_F(AscendDirectTransportTest, A5StreamWaitUsesAclCopiesInBothDirections) {

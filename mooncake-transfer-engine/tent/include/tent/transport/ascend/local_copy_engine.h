@@ -35,8 +35,8 @@ namespace tent {
 // Same-engine copies: one aclrtMemcpyAsync per slice spread over several
 // streams, each closed by a D2H of a host completion flag. A group is done
 // when every stream it used has set its flag, so nothing here waits on a
-// stream. Any submit/timeout failure destroys the streams, recreates them,
-// and fails every in-flight group on them.
+// stream. Recovery drains outstanding records before resetting the streams
+// so another batch's consumer can finish its already queued waits.
 class LocalCopyEngine {
    public:
     // Runs one stream's issue work. The transport supplies a pool so a group
@@ -70,7 +70,7 @@ class LocalCopyEngine {
 
     TransferStatusEnum poll(void* req);
     void release(void* req);
-    std::vector<void*> failAndRecreate();
+    std::vector<void*> failAndRecreate(void* failed_req);
 
    private:
     struct Group {
@@ -101,10 +101,12 @@ class LocalCopyEngine {
     void destroyStreamsLocked();
     bool issueGroupLocked(size_t stream_count,
                           const std::function<bool(size_t)>& issue_stream);
+    static bool flagsReady(const Group& group);
     Status allocHostFlags(Group& group);
     void freeHostFlags(Group& group);
     static volatile uint32_t* flagAt(const Group& group, size_t index);
-    std::vector<void*> failAndRecreateLocked();
+    bool drainStreamsLocked();
+    std::vector<void*> failAndRecreateLocked(void* failed_req = nullptr);
     static aclrtMemcpyKind memcpyKind(void* src, void* dst);
 
     mutable std::mutex mutex_;

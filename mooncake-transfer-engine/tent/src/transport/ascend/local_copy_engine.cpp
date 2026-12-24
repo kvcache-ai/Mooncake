@@ -17,6 +17,7 @@
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <chrono>
 #include <condition_variable>
 
 #include "tent/common/utils/os.h"
@@ -201,6 +202,7 @@ void LocalCopyEngine::finalize() {
     ContextGuard guard(context_);
     task_runner_ = nullptr;
     task_runner_concurrency_ = 0;
+    if (initialized_ && guard.ok()) (void)drainStreamsLocked();
     // Abort and destroy the streams before releasing the flags: a stream that
     // is still running may still be writing its group's host flag, and freeing
     // the flag first would leave that write pointing at released memory.
@@ -284,10 +286,42 @@ aclrtMemcpyKind LocalCopyEngine::memcpyKind(void* src, void* dst) {
     return ACL_MEMCPY_DEVICE_TO_HOST;
 }
 
-std::vector<void*> LocalCopyEngine::failAndRecreateLocked() {
+// A consumer may already be waiting for a record queued behind a copy.
+// StreamAbort discards that record. Drain only during recovery or teardown,
+// with a single budget independent of an already expired request deadline.
+bool LocalCopyEngine::drainStreamsLocked() {
+    if (groups_.empty() || streams_.empty()) return true;
+    using namespace std::chrono;
+    const auto deadline = steady_clock::now() + seconds(10);
+    for (auto stream : streams_) {
+        const auto left = ceil<milliseconds>(deadline - steady_clock::now());
+        if (left.count() <= 0) {
+            LOG(ERROR) << "ACL copy drain timed out on device " << device_id_;
+            return false;
+        }
+        const auto ret = aclrtSynchronizeStreamWithTimeout(
+            stream, static_cast<int32_t>(left.count()));
+        if (ret != ACL_ERROR_NONE) {
+            LOG(ERROR) << "ACL copy drain failed on device " << device_id_
+                       << ", ret=" << ret
+                       << ". Consumer waits may be incomplete";
+            return false;
+        }
+    }
+    return true;
+}
+
+std::vector<void*> LocalCopyEngine::failAndRecreateLocked(void* failed_req) {
+    const bool drained = drainStreamsLocked();
     std::vector<void*> handles;
     handles.reserve(groups_.size());
     for (auto& [handle, group] : groups_) {
+        // The host flag follows the record on each participating stream.
+        // Preserve completed siblings, but keep the original request error.
+        if (drained && handle != failed_req && group && !group->failed &&
+            !group->use_ubdma && flagsReady(*group)) {
+            continue;
+        }
         if (group) {
             group->failed = true;
         }
@@ -307,10 +341,10 @@ std::vector<void*> LocalCopyEngine::failAndRecreateLocked() {
     return handles;
 }
 
-std::vector<void*> LocalCopyEngine::failAndRecreate() {
+std::vector<void*> LocalCopyEngine::failAndRecreate(void* failed_req) {
     std::lock_guard<std::mutex> lock(mutex_);
     ContextGuard guard(context_);
-    return failAndRecreateLocked();
+    return failAndRecreateLocked(failed_req);
 }
 
 Status LocalCopyEngine::submit(bool write, const std::vector<HixlOpDesc>& ops,
@@ -423,10 +457,7 @@ Status LocalCopyEngine::submit(bool write, const std::vector<HixlOpDesc>& ops,
         return flag_status;
     }
 
-    // Abort and destroy the streams first, then release this group's flags.
-    // failAndRecreateLocked() also fails every other group on the streams, so
-    // it has to run on every failure path exactly once; freeing the flags here
-    // cannot double-free because this group is not in groups_ yet.
+    // This unpublished group owns its flags until any queued writes stop.
     auto fail_stream = [&]() {
         failed_handles = failAndRecreateLocked();
         freeHostFlags(*group);
@@ -567,15 +598,16 @@ TransferStatusEnum LocalCopyEngine::poll(void* req) {
         }
         return TransferStatusEnum::PENDING;
     }
-    if (group.host_flags == nullptr) {
-        return TransferStatusEnum::PENDING;
-    }
+    return flagsReady(group) ? TransferStatusEnum::COMPLETED
+                             : TransferStatusEnum::PENDING;
+}
+
+bool LocalCopyEngine::flagsReady(const Group& group) {
+    if (!group.host_flags) return false;
     for (size_t i = 0; i < group.stream_count; ++i) {
-        if (*flagAt(group, i) != kDoneFlag) {
-            return TransferStatusEnum::PENDING;
-        }
+        if (*flagAt(group, i) != kDoneFlag) return false;
     }
-    return TransferStatusEnum::COMPLETED;
+    return true;
 }
 
 void LocalCopyEngine::release(void* req) {

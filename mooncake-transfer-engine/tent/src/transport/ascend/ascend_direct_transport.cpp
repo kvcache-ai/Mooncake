@@ -1614,12 +1614,12 @@ void AscendDirectTransport::markGroupHandles(size_t engine_idx,
     releaseInflight(inflight_dec);
 }
 
-void AscendDirectTransport::failLocalCopyStream(size_t engine_idx,
+void AscendDirectTransport::failLocalCopyStream(size_t engine_idx, void* handle,
                                                 TransferStatusEnum status) {
     if (engine_idx >= local_copies_.size() || !local_copies_[engine_idx]) {
         return;
     }
-    auto handles = local_copies_[engine_idx]->failAndRecreate();
+    auto handles = local_copies_[engine_idx]->failAndRecreate(handle);
     markGroupHandles(engine_idx, handles, status);
 }
 
@@ -1882,15 +1882,13 @@ void AscendDirectTransport::startLocalCopy(HixlSubBatch* batch,
         // The group is not tracked, so nothing else will release the copy
         // request or its host flags. Abort the copy streams before releasing
         // the flags: a memcpy can still be queued that writes this request's
-        // D2H flag, and aclrtFreeHost() does not wait for it. failAndRecreate()
-        // also fails the sibling groups on those streams, so their handles go
-        // through markGroupHandles() exactly like failLocalCopyStream() instead
-        // of being silently lost.
+        // D2H flag, and aclrtFreeHost() does not wait for it. Propagate
+        // failures only for siblings that could not be drained.
         //
         // No req_mutex_ is held here: the timeout path takes the
         // LocalCopyEngine mutex before req_mutex_, so the opposite order could
         // deadlock.
-        auto handles = local_copies_[local_engine_idx]->failAndRecreate();
+        auto handles = local_copies_[local_engine_idx]->failAndRecreate(req);
         markGroupHandles(local_engine_idx, handles, TransferStatusEnum::FAILED);
         local_copies_[local_engine_idx]->release(req);
         // On the normal failure path no GroupState holds this submission's
@@ -2123,7 +2121,7 @@ Status AscendDirectTransport::getTransferStatus(SubBatchRef batch, int task_id,
         t_poll_cache.invalidate(transport_id_, task.local_engine_idx, handle,
                                 task.local_copy);
         if (task.local_copy) {
-            failLocalCopyStream(task.local_engine_idx,
+            failLocalCopyStream(task.local_engine_idx, handle,
                                 TransferStatusEnum::TIMEOUT);
             if (LoadTaskStatus(task) == TransferStatusEnum::PENDING) {
                 StoreTaskStatus(task, TransferStatusEnum::TIMEOUT);
@@ -2169,7 +2167,7 @@ Status AscendDirectTransport::getTransferStatus(SubBatchRef batch, int task_id,
             !local_copies_[task.local_engine_idx]) {
             t_poll_cache.invalidate(transport_id_, task.local_engine_idx,
                                     handle, /*local_copy=*/true);
-            failLocalCopyStream(task.local_engine_idx,
+            failLocalCopyStream(task.local_engine_idx, handle,
                                 TransferStatusEnum::FAILED);
             if (LoadTaskStatus(task) == TransferStatusEnum::PENDING) {
                 StoreTaskStatus(task, TransferStatusEnum::FAILED);
