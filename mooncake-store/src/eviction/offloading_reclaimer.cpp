@@ -33,21 +33,18 @@ tl::expected<Effect, ErrorCode> OffloadingReclaimer::Apply(
         return inner_.Apply(ns, hold, plan, so_far);
     }
 
-    const bool enforce_sync_cap =
-        !options_.async && (options_.force_evict || options_.cap > 0);
-    if (enforce_sync_cap) {
+    if (!options_.async && options_.force_evict) {
         const long already_queued =
             std::max(run_queued_.load(std::memory_order_relaxed),
                      static_cast<long>(so_far.Count(Outcome::kOffloadQueued)));
         if (already_queued >= options_.cap) {
-            if (options_.force_evict) {
-                return WithoutOffload(ns, hold, plan, so_far,
-                                      DropReason::kOffloadCap);
-            }
-            Effect kept;
-            kept.exhausted = true;
-            return kept;
+            return WithoutOffload(ns, hold, plan, so_far,
+                                  DropReason::kOffloadCap);
         }
+    }
+    if (!options_.async && !options_.force_evict &&
+        stop_queueing_.load(std::memory_order_relaxed)) {
+        return Effect{};
     }
 
     const bool pressure =
@@ -82,8 +79,9 @@ tl::expected<Effect, ErrorCode> OffloadingReclaimer::Apply(
                  : rejected) = true;
             continue;
         }
-        const long queued_now =
-            run_queued_.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (!options_.async && options_.force_evict) {
+            run_queued_.fetch_add(1, std::memory_order_relaxed);
+        }
 
         Plan rest;
         for (const ReplicaID other : plan.release) {
@@ -97,10 +95,6 @@ tl::expected<Effect, ErrorCode> OffloadingReclaimer::Apply(
         if (effect) {
             effect->outcome = Outcome::kOffloadQueued;
             effect->offload_bytes = metadata.TotalLength();
-            if (!options_.async && !options_.force_evict && options_.cap > 0 &&
-                queued_now >= options_.cap) {
-                effect->exhausted = true;
-            }
         }
         return effect;
     }
@@ -120,11 +114,12 @@ tl::expected<Effect, ErrorCode> OffloadingReclaimer::Apply(
         // Every destination full and no pressure to free anything else:
         // nothing later in this run can be queued.
         kept.exhausted = owner_full && !pressure && queue_.AllFull();
-    } else {
-        // Sync non-forced: stop early only when every offload destination is
-        // actually full or disabled, so keys on a host without SSD never
-        // starve reclaimable or already-on-disk keys behind them.
-        kept.exhausted = (owner_full || rejected) && queue_.AllFull();
+    } else if ((owner_full || rejected) && queue_.AllFull()) {
+        // Sync non-forced: stop queueing new offloads for the rest of this
+        // run, but do NOT set exhausted=true so the Evictor keeps walking and
+        // freeing memory of keys that already have completed LOCAL_DISK
+        // replicas (sync NotifyOffloadSuccess does not free memory on landing).
+        stop_queueing_.store(true, std::memory_order_relaxed);
     }
     return kept;
 }

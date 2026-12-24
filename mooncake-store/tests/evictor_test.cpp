@@ -1222,7 +1222,7 @@ TEST_F(QueuedOffloadTest, ParallelOffloadingEnforcesBoundedCapAcrossWorkers) {
     policy_.parallel = true;
     inner_.parallel = true;
     eviction::OffloadingReclaimer reclaimer(
-        inner_, queue_, {.cap = kCap, .force_evict = false, .async = false});
+        inner_, queue_, {.cap = kCap, .force_evict = true, .async = false});
     ASSERT_TRUE(reclaimer.SupportsParallel());
     eviction::Evictor evictor(namespaces_, policy_, reclaimer, {}, kWorkers);
 
@@ -1230,13 +1230,13 @@ TEST_F(QueuedOffloadTest, ParallelOffloadingEnforcesBoundedCapAcrossWorkers) {
         evictor.Run(Scope::All(), ObjectGoal{.target_ratio = 1.0});
     // Post-push confirmed cap counter: at least kCap queued, at most
     // kWorkers - 1 concurrent in-flight overshoot (matching
-    // Evictor::RunRanges).
-    EXPECT_GE(report.Count(Outcome::kOffloadQueued), static_cast<size_t>(kCap));
-    EXPECT_LE(report.Count(Outcome::kOffloadQueued),
-              static_cast<size_t>(kCap + kWorkers - 1));
-    EXPECT_EQ(queue_.pushed.size(), report.Count(Outcome::kOffloadQueued));
-    EXPECT_TRUE(report.exhausted);
-    EXPECT_EQ(report.Count(Outcome::kDropped), 0u);
+    // Evictor::RunRanges); remaining objects drop past cap.
+    const size_t queued = report.Count(Outcome::kOffloadQueued);
+    EXPECT_GE(queued, static_cast<size_t>(kCap));
+    EXPECT_LE(queued, static_cast<size_t>(kCap + kWorkers - 1));
+    EXPECT_EQ(queue_.pushed.size(), queued);
+    EXPECT_EQ(report.evicted_objects, static_cast<size_t>(kKeys) - queued);
+    EXPECT_FALSE(report.exhausted);
 }
 
 // A worker whose Push fails must not cause a concurrent worker to falsely drop
@@ -1305,9 +1305,7 @@ TEST_F(QueuedOffloadTest,
         ASSERT_TRUE(good_effect.has_value());
         EXPECT_EQ(good_effect->outcome, Outcome::kOffloadQueued);
         EXPECT_EQ(queue_.pushed, (std::vector<std::string>{good_key}));
-        if (!force_evict) {
-            EXPECT_TRUE(good_effect->exhausted);
-        }
+        EXPECT_FALSE(good_effect->exhausted);
         ASSERT_TRUE(bad_effect.has_value());
         if (force_evict) {
             EXPECT_EQ(bad_effect->reason,
@@ -1318,38 +1316,16 @@ TEST_F(QueuedOffloadTest,
     }
 }
 
-TEST_F(QueuedOffloadTest, SyncNonForcedRunStopsEarlyWhenAllDestinationsFull) {
-    constexpr int kKeys = 320;
-    for (int i = 0; i < kKeys; ++i) {
-        Publish("a", "k" + std::to_string(i), seconds(kKeys + 10 - i));
-    }
-    queue_.capacity = 0;
-    queue_.report_all_full = true;
-    queue_.refused_as = eviction::OffloadQueue::Pushed::Result::kOwnerFull;
-
-    const auto report =
-        RunOffloading(ObjectGoal{.target_ratio = 1.0},
-                      {.cap = 1000, .force_evict = false, .async = false});
-    EXPECT_TRUE(report.exhausted);
-    EXPECT_EQ(queue_.attempts, 1u);
-    EXPECT_EQ(report.Count(Outcome::kOffloadQueued), 0u);
-}
-
-// Under sync non-forced mode, rejected keys belonging to a host without SSD
-// must NOT abort the run while other destinations still have room or keys
-// behind them already have LOCAL_DISK replicas.
-TEST_F(QueuedOffloadTest, SyncNonForcedDoesNotStarveBehindHostWithoutSsd) {
-    constexpr int kRejected = 300;
-    constexpr int kOffloadable = 10;
+// Under sync non-forced mode, when AllFull() is true, OffloadingReclaimer stops
+// issuing new Push() calls for the rest of the run, but must NOT set
+// exhausted=true: already-on-disk keys behind memory-only keys must still be
+// reclaimed since sync NotifyOffloadSuccess does not free memory on landing.
+TEST_F(QueuedOffloadTest,
+       SyncNonForcedStopsQueueingWhenAllFullButFreesOnDiskKeys) {
+    constexpr int kMemOnly = 300;
     constexpr int kOnDisk = 10;
-
-    for (int i = 0; i < kRejected; ++i) {
-        const std::string key = "no_ssd_" + std::to_string(i);
-        Publish("a", key, seconds(1000 - i));
-        queue_.rejected_keys.insert(key);
-    }
-    for (int i = 0; i < kOffloadable; ++i) {
-        Publish("a", "ok_" + std::to_string(i), seconds(500 - i));
+    for (int i = 0; i < kMemOnly; ++i) {
+        Publish("a", "mem_" + std::to_string(i), seconds(1000 - i));
     }
     for (int i = 0; i < kOnDisk; ++i) {
         const std::string key = "disk_" + std::to_string(i);
@@ -1361,16 +1337,76 @@ TEST_F(QueuedOffloadTest, SyncNonForcedDoesNotStarveBehindHostWithoutSsd) {
                           ReplicaStatus::COMPLETE);
         hold->metadata().AddReplicas(std::move(disk));
     }
+    queue_.capacity = 0;
+    queue_.report_all_full = true;
+    queue_.refused_as = eviction::OffloadQueue::Pushed::Result::kOwnerFull;
 
-    // Other offload destinations still have room => AllFull() is false.
-    queue_.report_all_full = false;
     const auto report =
         RunOffloading(ObjectGoal{.target_ratio = 1.0},
                       {.cap = 1000, .force_evict = false, .async = false});
     EXPECT_FALSE(report.exhausted);
-    EXPECT_EQ(report.Count(Outcome::kOffloadQueued),
-              static_cast<size_t>(kOffloadable));
+    EXPECT_EQ(queue_.attempts, 1u);
+    EXPECT_EQ(report.Count(Outcome::kOffloadQueued), 0u);
     EXPECT_EQ(report.evicted_objects, static_cast<size_t>(kOnDisk));
+}
+
+// Under sync non-forced mode (both when some destinations still have room and
+// when all destinations are full/disabled), memory-only keys ahead of
+// already-on-disk keys must never starve DRAM reclamation, including in
+// parallel runs.
+TEST_F(QueuedOffloadTest, SyncNonForcedDoesNotStarveBehindHostWithoutSsd) {
+    for (const bool all_full : {false, true}) {
+        SCOPED_TRACE(all_full ? "all_full=true" : "all_full=false");
+        constexpr int kRejected = 300;
+        constexpr int kOffloadable = 10;
+        constexpr int kOnDisk = 10;
+        const std::string pfx = all_full ? "af_" : "na_";
+
+        queue_.pushed.clear();
+        queue_.active.clear();
+        queue_.rejected_keys.clear();
+        queue_.attempts = 0;
+        queue_.capacity = all_full ? 0 : SIZE_MAX;
+        queue_.report_all_full = all_full;
+
+        for (int i = 0; i < kRejected; ++i) {
+            const std::string key = pfx + "no_ssd_" + std::to_string(i);
+            Publish("a", key, seconds(1000 - i));
+            queue_.rejected_keys.insert(key);
+        }
+        for (int i = 0; i < kOffloadable; ++i) {
+            Publish("a", pfx + "ok_" + std::to_string(i), seconds(500 - i));
+        }
+        for (int i = 0; i < kOnDisk; ++i) {
+            const std::string key = pfx + "disk_" + std::to_string(i);
+            Publish("a", key, seconds(200 - i));
+            auto hold =
+                namespaces_.GetOrCreate(TenantId("a")).objects.Write(key);
+            ASSERT_TRUE(hold);
+            std::vector<Replica> disk;
+            disk.emplace_back(UUID{9, 9}, 64, "ssd://host",
+                              ReplicaStatus::COMPLETE);
+            hold->metadata().AddReplicas(std::move(disk));
+        }
+
+        policy_.parallel = true;
+        inner_.parallel = true;
+        eviction::OffloadingReclaimer reclaimer(
+            inner_, queue_, {.cap = 5, .force_evict = false, .async = false});
+        eviction::Evictor evictor(namespaces_, policy_, reclaimer, {}, 4);
+        const auto report =
+            evictor.Run(Scope::All(), ObjectGoal{.target_ratio = 1.0});
+        EXPECT_FALSE(report.exhausted);
+        EXPECT_EQ(report.evicted_objects, static_cast<size_t>(kOnDisk));
+        if (!all_full) {
+            // Sync non-forced does not apply `cap` (matching main): all
+            // offloadable keys queue even though cap=5.
+            EXPECT_EQ(report.Count(Outcome::kOffloadQueued),
+                      static_cast<size_t>(kOffloadable));
+        } else {
+            EXPECT_EQ(report.Count(Outcome::kOffloadQueued), 0u);
+        }
+    }
 }
 
 // --- Report observers --------------------------------------------------------

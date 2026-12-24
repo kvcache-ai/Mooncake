@@ -11,8 +11,9 @@
 // - Otherwise one memory replica the plan names is pinned and queued for
 //   offload through OffloadQueue (which owns the task and its ReplicaPin),
 //   and the rest are released now.
-// - Supports parallel execution whenever `inner_` does, using lock-free atomic
-//   cap reservation and bounded non-forced scan early-stop (Effect::exhausted).
+// - Supports parallel execution whenever `inner_` does, using lock-free
+//   post-push cap tracking (for forced sync runs) and per-run stop-queueing
+//   when all destinations are full so already-on-disk keys are never starved.
 
 #include <atomic>
 #include <chrono>
@@ -86,8 +87,8 @@ class OffloadingReclaimer final : public Reclaimer {
     static constexpr Clock::duration kRetryBackoff = std::chrono::seconds(1);
 
     struct Options {
-        // How many offloads one sync run may queue (0 = unlimited unless
-        // force_evict).
+        // How many offloads one forced sync run may queue before dropping the
+        // rest.
         long cap = 0;
         // Let an object go without its offload rather than keep it.
         bool force_evict = false;
@@ -103,6 +104,7 @@ class OffloadingReclaimer final : public Reclaimer {
     bool SupportsParallel() const override { return inner_.SupportsParallel(); }
     void OnRunBegin() override {
         run_queued_.store(0, std::memory_order_relaxed);
+        stop_queueing_.store(false, std::memory_order_relaxed);
     }
 
     tl::expected<Effect, ErrorCode> Apply(metadata::Namespace& ns,
@@ -157,10 +159,13 @@ class OffloadingReclaimer final : public Reclaimer {
     const Options options_;
     std::atomic<bool> pressure_{false};
     std::atomic<bool> queueing_{true};
-    // Confirmed offloads queued in the current run (incremented only after
-    // queue_.Push succeeds, avoiding speculative false drops / premature
-    // stops).
+    // Confirmed offloads queued in the current forced sync run (incremented
+    // only after queue_.Push succeeds, avoiding speculative false drops).
     std::atomic<long> run_queued_{0};
+    // Sync non-forced: set once AllFull() is observed in the current run so
+    // remaining memory-only keys skip Push without aborting the walk over
+    // already-on-disk keys.
+    std::atomic<bool> stop_queueing_{false};
 };
 
 }  // namespace eviction
