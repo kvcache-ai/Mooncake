@@ -331,6 +331,7 @@ struct OrderedOpLogWriter::Impl {
     mutable std::mutex mutex;
     std::condition_variable cv;
     std::condition_variable slot_cv;
+    size_t slot_waiters{0};
     bool accepting{true};
     bool running{false};
     bool stop_requested{false};
@@ -597,13 +598,33 @@ void OrderedOpLogWriter::Abort(Reservation&& reservation) {
 }
 
 bool OrderedOpLogWriter::WaitForAvailableSlot(
-    std::chrono::milliseconds timeout) {
+    std::chrono::milliseconds timeout,
+    const std::function<bool()>& should_stop) {
     std::unique_lock<std::mutex> lock(impl_->mutex);
-    return impl_->slot_cv.wait_for(lock, timeout, [this] {
+    auto ready = [this, &should_stop] {
         return impl_->terminal_state.has_value() || impl_->stop_requested ||
-               !impl_->accepting ||
+               !impl_->accepting || (should_stop && should_stop()) ||
                impl_->open_waiting_slots < impl_->config.max_entries_per_batch;
-    });
+    };
+    if (ready()) {
+        return true;
+    }
+    ++impl_->slot_waiters;
+    const bool woke = impl_->slot_cv.wait_for(lock, timeout, ready);
+    --impl_->slot_waiters;
+    return woke;
+}
+
+void OrderedOpLogWriter::NotifySlotWaiters() {
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+    }
+    impl_->slot_cv.notify_all();
+}
+
+size_t OrderedOpLogWriter::SlotWaiterCount() const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->slot_waiters;
 }
 
 async_simple::Future<ErrorCode> OrderedOpLogWriter::AwaitDurable(

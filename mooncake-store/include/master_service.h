@@ -2355,6 +2355,31 @@ class MasterService {
 #endif
 
     mutable std::shared_mutex master_state_mutex_;
+    std::atomic<uint32_t> pending_exclusive_state_ops_{0};
+
+    // Signals OpLog-saturated eviction waits to yield before acquiring
+    // master_state_mutex_ exclusively, keeping exclusive operations bounded.
+    class ExclusiveMasterStateLock {
+       public:
+        explicit ExclusiveMasterStateLock(MasterService& service)
+            : service_(service) {
+            service_.pending_exclusive_state_ops_.fetch_add(
+                1, std::memory_order_acq_rel);
+            service_.ha_journal_.NotifySlotWaiters();
+            lock_ = std::unique_lock<std::shared_mutex>(
+                service_.master_state_mutex_);
+            service_.pending_exclusive_state_ops_.fetch_sub(
+                1, std::memory_order_acq_rel);
+        }
+
+        ExclusiveMasterStateLock(const ExclusiveMasterStateLock&) = delete;
+        ExclusiveMasterStateLock& operator=(const ExclusiveMasterStateLock&) =
+            delete;
+
+       private:
+        MasterService& service_;
+        std::unique_lock<std::shared_mutex> lock_;
+    };
 
     // Restore lifecycle state (RFC #4700, slice 1). Declared next to
     // master_state_mutex_ because the follow-up slices replace that lock's

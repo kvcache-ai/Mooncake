@@ -375,8 +375,15 @@ TEST(HaJournalTest, WaitForAvailableSlotForwardsTimeoutWakeAndStop) {
     waiter = std::async(std::launch::async, [&journal] {
         return journal.WaitForAvailableSlot(std::chrono::seconds(5));
     });
+    const auto waiter_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (journal.SlotWaiterCount() == 0 &&
+           std::chrono::steady_clock::now() < waiter_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_GT(journal.SlotWaiterCount(), 0u);
     journal.Stop();
-    ASSERT_EQ(waiter.wait_for(std::chrono::seconds(5)),
+    ASSERT_EQ(waiter.wait_for(std::chrono::milliseconds(500)),
               std::future_status::ready);
     EXPECT_TRUE(waiter.get());
     journal.Stop();

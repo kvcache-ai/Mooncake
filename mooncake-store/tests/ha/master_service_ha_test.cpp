@@ -185,6 +185,19 @@ class GatedOrderedOpLogWriter : public OrderedOpLogWriter {
 
     ~GatedOrderedOpLogWriter() override { Stop(); }
 
+    // Make a missed notification outlast the test deadline. Keep the real
+    // writer's predicate, mutex and condition variable.
+    void ExtendSlotWaitForTesting() { extend_slot_wait_.store(true); }
+
+    bool WaitForAvailableSlot(
+        std::chrono::milliseconds timeout,
+        const std::function<bool()>& should_stop) override {
+        if (extend_slot_wait_.load()) {
+            timeout = std::chrono::seconds(5);
+        }
+        return OrderedOpLogWriter::WaitForAvailableSlot(timeout, should_stop);
+    }
+
     tl::expected<PendingHandle, ErrorCode> Commit(
         Reservation&& reservation, OpLogEntry entry,
         DurableCallback callback) override {
@@ -297,6 +310,7 @@ class GatedOrderedOpLogWriter : public OrderedOpLogWriter {
     }
 
    private:
+    std::atomic<bool> extend_slot_wait_{false};
     std::mutex mutex_;
     std::condition_variable cv_;
     uint64_t released_through_{UINT64_MAX};
@@ -347,6 +361,17 @@ class ReservationFailureSink final : public google::LogSink {
     std::condition_variable cv_;
     bool observed_{false};
 };
+
+bool WaitForSlotWaiter(
+    const OrderedOpLogWriter& writer,
+    std::chrono::milliseconds timeout = std::chrono::seconds(2)) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (writer.SlotWaiterCount() == 0 &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return writer.SlotWaiterCount() > 0;
+}
 
 class RejectingOrderedOpLogWriter : public OrderedOpLogWriter {
    public:
@@ -8211,7 +8236,6 @@ TEST_F(MasterServiceHATest,
 }
 
 TEST_F(MasterServiceHATest, BatchEvictStopInterruptsOpLogCapacityWait) {
-    VLogGuard verbosity(1);
     const std::string cluster_id = "test_batch_evict_stop_during_wait";
     auto backend = std::make_shared<FakeBatchHaKvBackend>();
     auto service_config = MasterServiceConfig::builder()
@@ -8238,21 +8262,84 @@ TEST_F(MasterServiceHATest, BatchEvictStopInterruptsOpLogCapacityWait) {
 
     auto held_reservation = ReserveBatchSlotForTesting(service);
     ASSERT_TRUE(held_reservation.has_value());
-    ReservationFailureSink sink;
+    writer->ExtendSlotWaitForTesting();
     auto round = std::async(std::launch::async, [&] {
         return MasterServiceTestPeer(service).RunBatchEvictForTesting(
             /*evict_ratio_target=*/1.0,
             /*evict_ratio_lowerbound=*/1.0);
     });
-    ASSERT_TRUE(sink.WaitForFailure(std::chrono::seconds(2)));
+    ASSERT_TRUE(WaitForSlotWaiter(*writer));
+    const auto started = std::chrono::steady_clock::now();
     writer->Stop();
-    ASSERT_EQ(round.wait_for(std::chrono::seconds(2)),
+    ASSERT_EQ(round.wait_until(started + std::chrono::milliseconds(500)),
               std::future_status::ready);
     round.get();
+    EXPECT_LT(std::chrono::steady_clock::now() - started,
+              std::chrono::milliseconds(500));
     auto replicas = service.GetReplicaList(key, kDefaultTenant);
     ASSERT_TRUE(replicas.has_value());
     ASSERT_EQ(replicas->replicas.size(), 1u);
     EXPECT_EQ(replicas->replicas.front().status, ReplicaStatus::COMPLETE);
+}
+
+TEST_F(MasterServiceHATest,
+       BatchEvictYieldsMasterStateLockToGracefulUnmountUnderSaturation) {
+    const std::string cluster_id = "test_batch_evict_yields_to_unmount";
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    auto service_config = MasterServiceConfig::builder()
+                              .set_default_kv_lease_ttl(50)
+                              .set_enable_ha(true)
+                              .set_enable_oplog(true)
+                              .set_cluster_id(cluster_id)
+                              .set_oplog_batch_max_entries(1)
+                              .set_eviction_ratio(0.0)
+                              .build();
+    MasterService service(service_config);
+    auto* writer = InstallGatedWriter(service, backend);
+    auto mounted =
+        PrepareSimpleSegment(service, "batch_evict_unmount_yield_segment");
+    OpLogBatchStorage storage(cluster_id, *backend);
+    OpLogBatchRecord batch;
+    ReadBatchEventually(storage, 1, batch);
+
+    const std::string first_key = "batch_evict_unmount_first";
+    const std::string second_key = "batch_evict_unmount_second";
+    PutObjectOnSegment(service, mounted.client_id, first_key,
+                       "batch_evict_unmount_yield_segment");
+    ReadBatchEventually(storage, 2, batch);
+    PutObjectOnSegment(service, mounted.client_id, second_key,
+                       "batch_evict_unmount_yield_segment");
+    ReadBatchEventually(storage, 3, batch);
+    ASSERT_TRUE(writer->PauseCallbacksAfter(batch.last_seq));
+    for (const auto& key : {first_key, second_key}) {
+        SetLeaseDeadlineForTesting(service, kDefaultTenant, key,
+                                   std::chrono::system_clock::time_point{});
+    }
+
+    auto held_reservation = ReserveBatchSlotForTesting(service);
+    ASSERT_TRUE(held_reservation.has_value());
+    writer->ExtendSlotWaitForTesting();
+    auto round = std::async(std::launch::async, [&] {
+        return MasterServiceTestPeer(service).RunBatchEvictForTesting(
+            /*evict_ratio_target=*/1.0,
+            /*evict_ratio_lowerbound=*/1.0);
+    });
+    ASSERT_TRUE(WaitForSlotWaiter(*writer));
+
+    const auto started = std::chrono::steady_clock::now();
+    auto unmount = service.GracefulUnmountSegment(
+        mounted.segment_id, mounted.client_id, /*grace_period_ms=*/30000);
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - started);
+    ASSERT_TRUE(unmount.has_value()) << toString(unmount.error());
+    EXPECT_LT(elapsed, std::chrono::milliseconds(200));
+
+    ASSERT_EQ(round.wait_for(std::chrono::seconds(2)),
+              std::future_status::ready);
+    round.get();
+    writer->Abort(std::move(held_reservation.value()));
+    EXPECT_EQ(1u, ReplicaCountForTesting(service, kDefaultTenant, first_key));
+    EXPECT_EQ(1u, ReplicaCountForTesting(service, kDefaultTenant, second_key));
 }
 
 TEST_F(MasterServiceHATest,

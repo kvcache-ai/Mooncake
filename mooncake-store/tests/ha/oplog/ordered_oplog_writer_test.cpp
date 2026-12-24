@@ -266,6 +266,17 @@ std::future<bool> WaitForSlot(OrderedOpLogWriter& writer) {
     });
 }
 
+bool WaitForSlotWaiter(
+    const OrderedOpLogWriter& writer,
+    std::chrono::milliseconds timeout = std::chrono::seconds(2)) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (writer.SlotWaiterCount() == 0 &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return writer.SlotWaiterCount() > 0;
+}
+
 void CommitTwoBlockedBatches(OrderedOpLogWriter& writer,
                              FakeBatchWriter& storage) {
     for (int i = 0; i < 2; ++i) {
@@ -813,6 +824,7 @@ TEST(OrderedOpLogWriterSlotWaitTest, CapacityReleaseEventsWakeWaiters) {
         ASSERT_TRUE(held.has_value());
         EXPECT_FALSE(
             writer->WaitForAvailableSlot(std::chrono::milliseconds(1)));
+        std::atomic<bool> stop_wait{false};
         auto waiter = WaitForSlot(*writer);
         writer->Abort(std::move(*held));
         EXPECT_TRUE(waiter.get());
@@ -825,8 +837,23 @@ TEST(OrderedOpLogWriterSlotWaitTest, CapacityReleaseEventsWakeWaiters) {
 
         held = writer->Reserve();
         ASSERT_TRUE(held.has_value());
+        waiter = std::async(std::launch::async, [&writer, &stop_wait] {
+            return writer->WaitForAvailableSlot(
+                std::chrono::seconds(5),
+                [&stop_wait] { return stop_wait.load(); });
+        });
+        ASSERT_TRUE(WaitForSlotWaiter(*writer));
+        stop_wait.store(true);
+        writer->NotifySlotWaiters();
+        ASSERT_EQ(waiter.wait_for(std::chrono::milliseconds(500)),
+                  std::future_status::ready);
+        EXPECT_TRUE(waiter.get());
+
         waiter = WaitForSlot(*writer);
+        ASSERT_TRUE(WaitForSlotWaiter(*writer));
         writer->Stop();
+        ASSERT_EQ(waiter.wait_for(std::chrono::milliseconds(500)),
+                  std::future_status::ready);
         EXPECT_TRUE(waiter.get());
     }
     {

@@ -307,7 +307,7 @@ class Evictor::Pass {
             report_.stopped = true;
             if (retryable) {
                 LOG_EVERY_N(WARNING, 100)
-                    << "Eviction: OpLog capacity wait exhausted for key="
+                    << "Eviction: OpLog capacity wait ended for key="
                     << saved_ref.key << ", retries=" << retries
                     << ", run_waited_us="
                     << (kOpLogRunWaitBudget - remaining_oplog_wait_).count();

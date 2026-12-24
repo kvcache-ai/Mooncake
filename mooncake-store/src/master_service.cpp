@@ -314,7 +314,16 @@ struct MasterService::MemoryEviction {
             if (error != ErrorCode::TASK_PENDING_LIMIT_EXCEEDED) {
                 return false;
             }
-            return service_.ha_journal_.WaitForAvailableSlot(timeout);
+            const auto has_exclusive_waiter = [this] {
+                return service_.pending_exclusive_state_ops_.load(
+                           std::memory_order_acquire) > 0;
+            };
+            if (has_exclusive_waiter()) {
+                return false;
+            }
+            const bool woke = service_.ha_journal_.WaitForAvailableSlot(
+                timeout, has_exclusive_waiter);
+            return woke && !has_exclusive_waiter();
         }
 
         tl::expected<eviction::Effect, ErrorCode> Apply(
@@ -1607,7 +1616,7 @@ tl::expected<bool, ErrorCode> MasterService::CommitRemountPlans(
     const std::vector<Segment>& segments,
     ClientSessionRegistry::Registration& remount,
     std::vector<RemountSegmentPlan>& plans) {
-    std::unique_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
+    ExclusiveMasterStateLock snapshot_lock(*this);
     // BeginRemount holds a shared lifecycle lock (excluding Restore/Reset) and
     // an exclusive client operation lock, so orphans can only be removed via
     // concurrent Adopt between Phase 1 and Phase 3, never inserted or replaced.
@@ -3236,7 +3245,7 @@ auto MasterService::GracefulUnmountSegment(const UUID& segment_id,
                                            uint64_t grace_period_ms)
     -> tl::expected<void, ErrorCode> {
     {
-        std::unique_lock<std::shared_mutex> lock(master_state_mutex_);
+        ExclusiveMasterStateLock lock(*this);
         auto segment_access = segment_pool_.AcquireWriteAccess();
 
         auto generation = segment_access.BeginGracefulUnmount(
@@ -4210,7 +4219,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
     // Exclude registration/removal before taking the snapshot lock. Restore
     // holds the lifecycle barrier, not the registry lock, so Ping can continue.
     auto restore = client_sessions_.BeginRestore();
-    std::unique_lock snapshot_lock(master_state_mutex_);
+    ExclusiveMasterStateLock snapshot_lock(*this);
     // The ordered writer initializes its sequence from durable_prefix.
     const auto& resolve_standby_object = ResolveStandbyObject;
 
