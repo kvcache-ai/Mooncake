@@ -3,8 +3,8 @@ if(USE_ASCEND OR USE_ASCEND_DIRECT)
   add_library(tent_xport_ascend_direct STATIC
               ${TEV1_XPORT_ASCEND_DIRECT_SOURCES})
   target_link_libraries(tent_xport_ascend_direct PUBLIC tent_common)
-  target_link_libraries(tent_xport_ascend_direct PRIVATE ascendcl cann_hixl
-                                                         metadef)
+  target_link_libraries(tent_xport_ascend_direct
+                        PRIVATE platform_ascend ascendcl cann_hixl metadef)
   if(USE_ASCEND_DIRECT OR USE_UBSHMEM)
     # The store allocator's fabric path uses adxl (weak in adxl_compat.h), the
     # same dependency the classic transport keeps for its own allocator.
@@ -29,8 +29,8 @@ if(USE_ASCEND OR USE_ASCEND_DIRECT)
         ${TENT_REPOSITORY_ROOT}/mooncake-transfer-engine/src/transport/ascend_transport/ascend_direct_transport/host_memory_pin.cpp
     )
     target_include_directories(
-      tent_xport_ascend_direct PRIVATE
-      ${TENT_REPOSITORY_ROOT}/mooncake-transfer-engine/include)
+      tent_xport_ascend_direct
+      PRIVATE ${TENT_REPOSITORY_ROOT}/mooncake-transfer-engine/include)
     target_link_libraries(tent_xport_ascend_direct PRIVATE ${CMAKE_DL_LIBS})
   endif()
   #

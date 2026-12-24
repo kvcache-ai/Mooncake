@@ -15,6 +15,10 @@
 #ifndef CANN_H
 #define CANN_H
 
+#if defined(USE_ASCEND) || defined(USE_ASCEND_DIRECT)
+#include <acl/acl.h>
+#endif
+
 #include "tent/runtime/platform.h"
 #include "tent/common/config.h"
 
@@ -46,6 +50,15 @@ class AscendPlatform : public Platform {
    private:
     std::shared_ptr<Config> conf;
 };
+
+#if defined(USE_ASCEND) || defined(USE_ASCEND_DIRECT)
+// Validate an ACL stream without enqueueing device work.
+Status validateAclStreamForWait(aclrtStream stream);
+
+// Enqueue device-side waits on the caller's non-capturing stream.
+Status enqueueStreamWaitOnEvents(aclrtStream stream, const aclrtEvent *events,
+                                 size_t count);
+#endif
 
 }  // namespace tent
 }  // namespace mooncake

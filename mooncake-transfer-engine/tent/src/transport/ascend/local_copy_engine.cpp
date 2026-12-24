@@ -313,8 +313,8 @@ std::vector<void*> LocalCopyEngine::failAndRecreate() {
 
 Status LocalCopyEngine::submit(bool write, const std::vector<HixlOpDesc>& ops,
                                void*& req, std::vector<void*>& failed_handles,
-                               bool uniform_kind,
-                               std::vector<aclrtEvent>* completion_events) {
+                               std::vector<aclrtEvent>& completion_events,
+                               bool uniform_kind) {
     req = nullptr;
     failed_handles.clear();
     std::lock_guard<std::mutex> lock(mutex_);
@@ -433,8 +433,8 @@ Status LocalCopyEngine::submit(bool write, const std::vector<HixlOpDesc>& ops,
 
     const size_t stream_count = group->stream_count;
     // Allocate slots before dispatch. Each worker writes only its own slot.
-    const size_t first = completion_events ? completion_events->size() : 0;
-    if (completion_events) completion_events->resize(first + stream_count);
+    const size_t first = completion_events.size();
+    completion_events.resize(first + stream_count);
     auto issue_stream = [&](size_t stream_index) {
         aclrtStream stream = streams_[stream_index];
         for (size_t i = stream_index; i < ops.size(); i += stream_count) {
@@ -452,14 +452,12 @@ Status LocalCopyEngine::submit(bool write, const std::vector<HixlOpDesc>& ops,
                 return false;
             }
         }
-        if (completion_events) {
-            auto& event = (*completion_events)[first + stream_index];
-            if (aclrtCreateEventWithFlag(&event, ACL_EVENT_SYNC) !=
-                    ACL_ERROR_NONE ||
-                aclrtRecordEvent(event, stream) != ACL_ERROR_NONE) {
-                LOG(ERROR) << "Failed to record ACL copy completion";
-                return false;
-            }
+        auto& event = completion_events[first + stream_index];
+        if (aclrtCreateEventWithFlag(&event, ACL_EVENT_SYNC) !=
+                ACL_ERROR_NONE ||
+            aclrtRecordEvent(event, stream) != ACL_ERROR_NONE) {
+            LOG(ERROR) << "Failed to record ACL copy completion";
+            return false;
         }
         auto* host_flag = const_cast<uint32_t*>(flagAt(*group, stream_index));
         auto ret =

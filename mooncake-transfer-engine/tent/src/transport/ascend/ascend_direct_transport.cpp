@@ -40,6 +40,7 @@
 
 #include "tent/common/status.h"
 #include "tent/common/utils/os.h"
+#include "tent/platform/ascend.h"
 #include "tent/runtime/slab.h"
 #include "tent/thirdparty/nlohmann/json.h"
 #include "ascend_affinity.h"
@@ -1238,33 +1239,6 @@ Status validateAscendSubBatchForWait(
     return Status::OK();
 }
 
-Status validateAclStreamForWait(aclrtStream stream) {
-    aclmdlRICaptureStatus capture{};
-    aclmdlRI model = nullptr;
-    if (!stream ||
-        aclmdlRICaptureGetInfo(stream, &capture, &model) != ACL_ERROR_NONE) {
-        return Status::InvalidArgument("Invalid ACL stream" LOC_MARK);
-    }
-    if (capture != ACL_MODEL_RI_CAPTURE_STATUS_NONE) {
-        return Status::NotImplemented(
-            "waitBatchOnStream is not supported during ACL stream "
-            "capture" LOC_MARK);
-    }
-    return Status::OK();
-}
-
-Status enqueueStreamWaitOnEvents(aclrtStream stream, const aclrtEvent* events,
-                                 size_t count) {
-    CHECK_STATUS(validateAclStreamForWait(stream));
-    for (size_t i = 0; i < count; ++i) {
-        if (aclrtStreamWaitEvent(stream, events[i]) != ACL_ERROR_NONE) {
-            return Status::InternalError(
-                "aclrtStreamWaitEvent failed" LOC_MARK);
-        }
-    }
-    return Status::OK();
-}
-
 }  // namespace
 
 Status AscendDirectTransport::validateSubBatchStreamWait(SubBatchRef batch,
@@ -1784,8 +1758,8 @@ void AscendDirectTransport::startLocalCopy(HixlSubBatch* batch,
     std::vector<void*> failed_handles;
     const auto first_event = batch->completion_events.size();
     auto status = local_copies_[local_engine_idx]->submit(
-        write, op_descs, req, failed_handles, uniform_kind,
-        &batch->completion_events);
+        write, op_descs, req, failed_handles, batch->completion_events,
+        uniform_kind);
     if (!failed_handles.empty()) {
         markGroupHandles(local_engine_idx, failed_handles,
                          TransferStatusEnum::FAILED);

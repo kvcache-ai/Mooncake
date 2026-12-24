@@ -3,7 +3,13 @@ if(USE_ASCEND
    OR USE_MEMFABRIC)
   file(GLOB TENT_PLATFORM_ASCEND_SOURCES "*.cpp")
   add_library(platform_ascend STATIC ${TENT_PLATFORM_ASCEND_SOURCES})
-  if(BUILD_UNIT_TESTS AND USE_MEMFABRIC)
+  # Standalone TENT builds do not inherit the top-level feature definitions.
+  if(USE_ASCEND OR USE_ASCEND_DIRECT)
+    target_compile_definitions(platform_ascend PUBLIC USE_ASCEND_DIRECT)
+  endif()
+  if(BUILD_UNIT_TESTS
+     AND USE_MEMFABRIC
+     AND NOT (USE_ASCEND OR USE_ASCEND_DIRECT))
     target_include_directories(
       platform_ascend
       PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/mock_acl)

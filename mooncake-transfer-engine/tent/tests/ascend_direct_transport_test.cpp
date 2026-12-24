@@ -42,6 +42,7 @@
 #include "ascend_allocator.h"
 #endif
 #include "tent/common/config.h"
+#include "tent/platform/ascend.h"
 #include "tent/runtime/control_plane.h"
 #include "tent/transport/ascend/ascend_direct_transport.h"
 #include "tent/transport/ascend/hixl_engine.h"
@@ -966,6 +967,22 @@ TEST_F(AscendDirectTransportTest, MixedBatchRejectsWaitBeforeEnqueue) {
     WaitUntilTerminal(*transport_, batch_, 0);
 }
 
+TEST_F(AscendDirectTransportTest, AclStreamWaitValidatesEventsBeforeEnqueue) {
+    auto stream = reinterpret_cast<aclrtStream>(0x5000);
+    aclrtEvent events[2]{};
+    ASSERT_EQ(aclrtCreateEventWithFlag(&events[0], ACL_EVENT_SYNC),
+              ACL_ERROR_NONE);
+    EXPECT_EQ(aclrtRecordEvent(events[0], stream), ACL_ERROR_NONE);
+    EXPECT_TRUE(enqueueStreamWaitOnEvents(stream, nullptr, 0).ok());
+    EXPECT_TRUE(
+        enqueueStreamWaitOnEvents(stream, nullptr, 1).IsInvalidArgument());
+    EXPECT_TRUE(enqueueStreamWaitOnEvents(stream, events, 2).IsInternalError());
+    EXPECT_EQ(g_event_waits.load(), 0);
+    EXPECT_TRUE(enqueueStreamWaitOnEvents(stream, events, 1).ok());
+    EXPECT_EQ(g_event_waits.load(), 1);
+    EXPECT_EQ(aclrtDestroyEvent(events[0]), ACL_ERROR_NONE);
+}
+
 TEST_F(AscendDirectTransportTest, InvalidStreamWaitDoesNotEnqueue) {
     ASSERT_TRUE(Install().ok());
     ASSERT_TRUE(transport_->allocateSubBatch(batch_, 1).ok());
@@ -1104,12 +1121,21 @@ TEST_F(AscendDirectTransportTest, LocalCopyEngineCustomTimeoutPropagation) {
         op.len = sizeof(src);
         void* req = nullptr;
         std::vector<void*> failed_handles;
-        ASSERT_TRUE(engine.submit(true, {op}, req, failed_handles, true).ok());
-        ASSERT_NE(req, nullptr);
+        std::vector<aclrtEvent> events;
+        EXPECT_TRUE(
+            engine.submit(true, {op}, req, failed_handles, events, true).ok());
+        EXPECT_NE(req, nullptr);
         EXPECT_TRUE(failed_handles.empty());
         EXPECT_EQ(engine.poll(req), TransferStatusEnum::COMPLETED);
         EXPECT_EQ(std::memcmp(dst, src, sizeof(src)), 0);
         engine.release(req);
+        EXPECT_EQ(events.size(), 1u);
+        for (auto event : events) {
+            EXPECT_NE(event, nullptr);
+            if (event) {
+                EXPECT_EQ(aclrtDestroyEvent(event), ACL_ERROR_NONE);
+            }
+        }
         engine.finalize();
     }
 }

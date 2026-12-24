@@ -60,9 +60,12 @@ class LocalCopyEngine {
     void finalize();
     void setTaskRunner(TaskRunner runner, size_t worker_concurrency = 0);
 
+    // ACL copies append one event per participating stream. The caller owns
+    // all non-null events, including those created before a submit failure.
     Status submit(bool write, const std::vector<HixlOpDesc>& ops, void*& req,
-                  std::vector<void*>& failed_handles, bool uniform_kind = false,
-                  std::vector<aclrtEvent>* completion_events = nullptr);
+                  std::vector<void*>& failed_handles,
+                  std::vector<aclrtEvent>& completion_events,
+                  bool uniform_kind = false);
 
     TransferStatusEnum poll(void* req);
     void release(void* req);
