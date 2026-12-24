@@ -1961,9 +1961,9 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
     std::vector<iovec> iovs;
     std::vector<StorageObjectMetadata> metadatas;
     bool values_copied = false;
-    auto build_bucket_result = BuildBucket(bucket_id, batch_object, iovs,
-                                           metadatas, writer != nullptr,
-                                           &values_copied);
+    auto build_bucket_result =
+        BuildBucket(bucket_id, batch_object, iovs, metadatas, writer != nullptr,
+                    &values_copied);
     if (!build_bucket_result) {
         LOG(ERROR) << "Failed to build bucket with id: " << bucket_id;
         return tl::make_unexpected(build_bucket_result.error());
@@ -2014,9 +2014,9 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
     const int disk_index = pending.disk_index;
     bucket->disk_index = disk_index;
 
-    auto write_bucket_result = WriteBucket(bucket_id, bucket, iovs, disk_index,
-                                           serialized_meta, writer,
-                                           values_copied);
+    auto write_bucket_result =
+        WriteBucket(bucket_id, bucket, iovs, disk_index, serialized_meta,
+                    writer, values_copied);
     if (!write_bucket_result) {
         LOG(ERROR) << "Failed to write bucket with id: " << bucket_id;
         // Not every failed write removes what it left on disk: the packed
