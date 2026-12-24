@@ -1276,9 +1276,9 @@ tl::expected<size_t, ErrorCode> UringFile::vector_write(const iovec* iov,
         }
         if (tail != 0 && aligned_len > ALIGNMENT_) {
             const size_t tail_pos = aligned_len - ALIGNMENT_;
-            edge_reads[edge_cnt++] = UringFile::ReadDesc{
-                bounce + tail_pos, ALIGNMENT_,
-                aligned_off + static_cast<off_t>(tail_pos)};
+            edge_reads[edge_cnt++] =
+                UringFile::ReadDesc{bounce + tail_pos, ALIGNMENT_,
+                                    aligned_off + static_cast<off_t>(tail_pos)};
         }
 
         if (edge_cnt > 0) {

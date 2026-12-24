@@ -1567,9 +1567,8 @@ TEST_F(PosixFileTest, UringVectorWriteEdgeRmwPreservesNeighbors) {
         expected[i] = static_cast<char>(0xA0 + (i % 29));
     }
 
-    int fd =
-        open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC | O_DIRECT | O_CLOEXEC,
-             0644);
+    int fd = open(path.c_str(),
+                  O_CREAT | O_RDWR | O_TRUNC | O_DIRECT | O_CLOEXEC, 0644);
     if (fd < 0 && errno == EINVAL) {
         GTEST_SKIP() << "filesystem does not support O_DIRECT";
     }
@@ -1741,7 +1740,8 @@ TEST_F(PosixFileTest, UringBounceBufferReuseZeroFillsPastEofAndOversizedIo) {
         std::string raw = read_all(write_path, 4096);
         ASSERT_EQ(raw.size(), 4096u);
         EXPECT_EQ(raw.substr(0, small.size()), small);
-        EXPECT_EQ(raw.substr(small.size()), std::string(4096 - small.size(), 0));
+        EXPECT_EQ(raw.substr(small.size()),
+                  std::string(4096 - small.size(), 0));
     }
 
     // 5. Oversized (> 8 MiB retained cap) unaligned vector_write + vector_read
