@@ -1102,12 +1102,13 @@ int TransferEngineImpl::unregisterLocalMemory(void* addr,
     if (memory_registration_reuse_) return unregisterReusableMemory({addr});
     // Best-effort: try every transport so one failure can't leave the region
     // registered on the others; mirrors unregisterLocalMemoryBatch (#2869).
-    // A transport reporting ERR_ADDRESS_NOT_REGISTERED has already reached
-    // the desired terminal state (it may have unregistered on an earlier
-    // retry). Counting it as a failure would keep the top-level region
-    // forever and make #4240's partial-unregister case never converge. This
-    // is the same convergence rule releaseReusableRegions() uses on the
-    // reuse path; any other error still blocks address reuse.
+    // For a single address, a transport reporting ERR_ADDRESS_NOT_REGISTERED
+    // has already reached the desired terminal state (it may have
+    // unregistered on an earlier retry). Counting it as a failure would keep
+    // the top-level region forever and make #4240's partial-unregister case
+    // never converge. This is the same convergence rule
+    // releaseReusableRegions() uses on the reuse path; any other error still
+    // blocks address reuse.
     //
     // Fail-closed guard: only treat ERR_ADDRESS_NOT_REGISTERED as terminal
     // when the address was actually registered at the top level. An address
@@ -1121,11 +1122,24 @@ int TransferEngineImpl::unregisterLocalMemory(void* addr,
         }
     }
     int first_error = 0;
+    bool metadata_refresh_needed = false;
     for (auto& transport : multi_transports_->listTransports()) {
         int ret = transport->unregisterLocalMemory(addr, update_metadata);
+        if (ret == ERR_ADDRESS_NOT_REGISTERED && update_metadata) {
+            // A transport can drop its local metadata entry before publishing
+            // it (see removeLocalMemoryBuffer). On a retry it returns
+            // ERR_ADDRESS_NOT_REGISTERED without publishing anything, so the
+            // metadata server may still advertise this buffer to peers.
+            // Re-publish before releasing the top-level region, and keep the
+            // region if publishing fails.
+            metadata_refresh_needed = true;
+            continue;
+        }
         if (ret && ret != ERR_ADDRESS_NOT_REGISTERED && !first_error)
             first_error = ret;
     }
+    if (update_metadata && metadata_refresh_needed && !first_error)
+        first_error = metadata_->updateLocalSegmentDesc();
     if (first_error) return first_error;
 
     std::unique_lock<std::shared_mutex> lock(mutex_);
@@ -1360,32 +1374,17 @@ int TransferEngineImpl::unregisterLocalMemoryBatch(
 
 int TransferEngineImpl::unregisterLocalMemoryBatchImpl(
     const std::vector<void*>& addr_list) {
+    // Intentionally keep the main contract here: a batch transport returns
+    // one aggregate code for the entire list (e.g. TcpTransport and
+    // CxiTransport keep only the first per-address error).
+    // ERR_ADDRESS_NOT_REGISTERED therefore does not prove that every address
+    // reached the terminal state, and filtering it out could erase top-level
+    // regions while a live MR still exists. Batch convergence needs per-address
+    // outcomes from the transport layer and is out of scope for #4240.
     int first_error = 0;
-    // Same convergence rule as the scalar path and releaseReusableRegions():
-    // ERR_ADDRESS_NOT_REGISTERED means the transport already reached the
-    // terminal state on an earlier retry, so a retry must converge when all
-    // transports report either success or already-unregistered. Any other
-    // error continues to block address reuse. See #4240.
-    //
-    // Fail-closed guard: if none of the addresses is registered at the top
-    // level, keep returning ERR_ADDRESS_NOT_REGISTERED rather than treating
-    // an all-missing batch as a successful unregister.
-    {
-        std::shared_lock<std::shared_mutex> lock(mutex_);
-        bool any_registered = false;
-        for (auto* addr : addr_list) {
-            if (local_memory_regions_.count(
-                    reinterpret_cast<uintptr_t>(addr)) != 0) {
-                any_registered = true;
-                break;
-            }
-        }
-        if (!any_registered) return ERR_ADDRESS_NOT_REGISTERED;
-    }
     for (auto transport : multi_transports_->listTransports()) {
         int ret = transport->unregisterLocalMemoryBatch(addr_list);
-        if (ret && ret != ERR_ADDRESS_NOT_REGISTERED && !first_error)
-            first_error = ret;
+        if (ret && !first_error) first_error = ret;
     }
     if (first_error) return first_error;
 

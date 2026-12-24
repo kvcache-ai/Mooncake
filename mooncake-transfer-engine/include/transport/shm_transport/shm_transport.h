@@ -151,7 +151,6 @@ class ShmTransport : public Transport {
     const char* getName() const override { return "shm"; }
 
     friend class ShmTransportTestPeer;
-    friend class TransferEngineImpl;
 
     struct AllocatedShmEntry {
         std::string name;

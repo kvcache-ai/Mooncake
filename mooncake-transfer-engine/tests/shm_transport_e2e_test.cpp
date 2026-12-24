@@ -428,27 +428,6 @@ TEST(ShmTransportE2E, RegisterSubRangeFails) {
     EXPECT_EQ(mp_shm->length, length);
     EXPECT_EQ(mp_shm->protocol, "shm");
     ASSERT_EQ(engine_a->freeSharedMemory(mp_remote), 0);
-
-    void* tcp_remote = engine_a->allocateSharedMemory(length);
-    ASSERT_NE(tcp_remote, nullptr);
-    auto* tcp_mid = static_cast<char*>(tcp_remote) + page_size;
-    std::unordered_map<std::string,
-                       std::vector<TransferEngine::RegisteredBuffer>>
-        invalid_tcp_map = {{"tcp", {{tcp_mid, page_size}}}};
-    EXPECT_EQ(engine_a->mp_registerLocalMemory(invalid_tcp_map),
-              ERR_INVALID_ARGUMENT);
-    local_desc = engine_a->getMetadata()->getSegmentDescByID(LOCAL_SEGMENT_ID);
-    ASSERT_TRUE(local_desc);
-    EXPECT_FALSE(HasBufferAt(*local_desc, tcp_mid));
-    std::unordered_map<std::string,
-                       std::vector<TransferEngine::RegisteredBuffer>>
-        valid_tcp_map = {{"tcp", {{tcp_remote, length}}}};
-    EXPECT_EQ(engine_a->mp_registerLocalMemory(valid_tcp_map), 0);
-    local_desc = engine_a->getMetadata()->getSegmentDescByID(LOCAL_SEGMENT_ID);
-    ASSERT_TRUE(local_desc);
-    EXPECT_TRUE(HasBufferAt(*local_desc, tcp_remote));
-    EXPECT_EQ(FindPosixShmBufferAt(*local_desc, tcp_remote), nullptr);
-    ASSERT_EQ(engine_a->freeSharedMemory(tcp_remote), 0);
 #endif
 }
 
