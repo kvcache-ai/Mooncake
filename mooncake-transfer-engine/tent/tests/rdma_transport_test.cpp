@@ -5113,6 +5113,96 @@ TEST_F(RdmaWorkersSharedQpTest,
     }
 }
 
+// A posting round charges the selector once per device: the round's
+// placements and the post's backlog land in the shared counters before the
+// work requests are posted, and a completion pass gives both back, so the
+// counters read what is on the wire and return to zero.
+TEST_F(RdmaWorkersSharedQpTest, RoundChargesComeBackWhenTheSlicesComplete) {
+    constexpr int kSlices = 6;
+    params_->endpoint.max_qp_wr = 64;
+    RdmaTransportTestPeer::params(transport_)->endpoint.max_qp_wr = 64;
+    RdmaTransportTestPeer::setSliceTimeout(*workers_, UINT64_MAX);
+    ASSERT_TRUE(selector_->getSmartSelection());
+    auto metadata = std::make_shared<ControlService>("p2p", "", nullptr);
+    RdmaTransportTestPeer::bindMetadata(transport_, metadata);
+    std::vector<char> buffer(kSlices * 4096);
+    ASSERT_TRUE(metadata->segmentManager()
+                    .updateLocal([&](SegmentDesc& segment) {
+                        segment.type = SegmentType::Memory;
+                        segment.name = "round-local";
+                        segment.machine_id = "round-host";
+                        auto& memory =
+                            std::get<MemorySegmentDesc>(segment.detail);
+                        auto status = memory.topology.parse(
+                            R"({"nics":[{"name":"mc-tcp-0","type":1},
+                            {"name":"mc-absent-rnic-1","type":0}],
+                            "mems":[{"name":"cpu:0","type":0,
+                            "device_list":{"rank0":[1]}}]})");
+                        if (!status.ok()) return status;
+                        BufferDesc desc;
+                        desc.addr = reinterpret_cast<uint64_t>(buffer.data());
+                        desc.length = buffer.size();
+                        desc.location = "cpu:0";
+                        desc.lkey = {0, 101};
+                        desc.rkey = {0, 201};
+                        memory.buffers = {desc};
+                        return Status::OK();
+                    })
+                    .ok());
+    auto endpoint = context_->endpointStore()->getOrInsert(
+        MakeNicPath("round-local", "mc-absent-rnic-1"));
+    ASSERT_NE(endpoint, nullptr);
+    RdmaEndPointTestPeer::markReady(endpoint);
+    auto& worker = RdmaTransportTestPeer::workerContext(*workers_, 0);
+    for (int i = 0; i < kSlices; ++i) {
+        auto* slice = makeSlice();
+        // Fragments: none continues another on both sides.
+        slice->source_addr = buffer.data() + i * 4096;
+        slice->target_addr = reinterpret_cast<uint64_t>(buffer.data()) +
+                             (kSlices - 1 - i) * 4096;
+        slice->length = 4096;
+        slice->task->request.target_id = LOCAL_SEGMENT_ID;
+        slice->owner_worker = 0;
+        slice->counted_lane = 0;
+        slice->enqueue_ts = getCurrentTimeInNano();
+        worker.inflight_slices.fetch_add(1);
+        RdmaSliceList list{slice, 1};
+        worker.queues[PRIO_HIGH].push(list);
+    }
+
+    RdmaTransportTestPeer::postSend(*workers_, 0);
+    ASSERT_EQ(post_order.size(), kSlices);
+    EXPECT_FALSE(worker.sel_round.active());
+    EXPECT_EQ(selector_->getInflightBytes(kDev), kSlices * 4096u);
+    EXPECT_EQ(selector_->getPostedBytes(kDev), kSlices * 4096u);
+    for (auto* slice : post_order) {
+        EXPECT_EQ(slice->source_dev_id, kDev);
+        EXPECT_EQ(slice->charged_dev.load(), kDev);
+        EXPECT_EQ(slice->posted_dev.load(), kDev);
+    }
+
+    // The first two complete in one poll, the rest in another.
+    for (int i = 0; i < kSlices; ++i) {
+        ibv_wc wc{};
+        wc.wr_id = reinterpret_cast<uint64_t>(post_order[i]);
+        wc.status = IBV_WC_SUCCESS;
+        cq_completions.push_back(wc);
+        if (i == 1) {
+            RdmaTransportTestPeer::pollCompletions(*workers_, 0);
+            EXPECT_EQ(selector_->getInflightBytes(kDev), (kSlices - 2) * 4096u);
+            EXPECT_EQ(selector_->getPostedBytes(kDev), (kSlices - 2) * 4096u);
+        }
+    }
+    RdmaTransportTestPeer::pollCompletions(*workers_, 0);
+    EXPECT_EQ(selector_->getInflightBytes(kDev), 0u);
+    EXPECT_EQ(selector_->getPostedBytes(kDev), 0u);
+    EXPECT_EQ(worker.inflight_slices.load(), 0);
+    for (auto* task : tasks_) {
+        EXPECT_EQ(task->status_word, COMPLETED);
+        EXPECT_EQ(task->ref_count.load(), 1);
+    }
+}
+
 TEST_F(RdmaWorkersSharedQpTest,
        SelectiveSignalingMarksPeriodicWrAndPostedChainTail) {
     params_->endpoint.signal_interval = 3;
