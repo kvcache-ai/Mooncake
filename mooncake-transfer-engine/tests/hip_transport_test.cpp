@@ -347,6 +347,44 @@ TEST_F(HipTransportAsyncTest, ManySmallCopiesAcrossDevices) {
     }
 }
 
+// More device-to-device copies than one hipMemcpyBatchAsync call takes, mixed
+// with copies from host memory, which go through hipMemcpyAsync, in one
+// submission.
+TEST_F(HipTransportAsyncTest, LargeSubmissionMixingHostAndDeviceSources) {
+    constexpr size_t kChunk = 4096, kChunks = 10000, kHostChunks = 16;
+    void* src = allocRegistered(kChunk * kChunks, 0, 0x21);
+    void* dst = allocRegistered(kChunk * kChunks, device_count_ - 1, 0);
+    void* host_dst = allocRegistered(kChunk * kHostChunks, 0, 0);
+    void* host_src = nullptr;
+    ASSERT_EQ(hipHostMalloc(&host_src, kChunk * kHostChunks), hipSuccess);
+    memset(host_src, 0x42, kChunk * kHostChunks);
+
+    std::vector<TransferRequest> entries;
+    size_t host_off = 0;
+    for (size_t i = 0; i < kChunks; ++i) {
+        if (i % (kChunks / kHostChunks) == 0) {
+            entries.push_back(request(TransferRequest::WRITE,
+                                      (char*)host_src + host_off,
+                                      (char*)host_dst + host_off, kChunk));
+            host_off += kChunk;
+        }
+        entries.push_back(request(TransferRequest::WRITE,
+                                  (char*)src + i * kChunk,
+                                  (char*)dst + i * kChunk, kChunk));
+    }
+    ASSERT_EQ(entries.size(), kChunks + kHostChunks);
+
+    auto batch_id = engine_->allocateBatchID(entries.size());
+    ASSERT_TRUE(engine_->submitTransfer(batch_id, entries).ok());
+    for (size_t i = 0; i < entries.size(); ++i) {
+        ASSERT_EQ(wait(batch_id, i), TransferStatusEnum::COMPLETED) << i;
+    }
+    EXPECT_TRUE(engine_->freeBatchID(batch_id).ok());
+    EXPECT_TRUE(allEqual(dst, kChunk * kChunks, 0x21));
+    EXPECT_TRUE(allEqual(host_dst, kChunk * kHostChunks, 0x42));
+    (void)hipHostFree(host_src);
+}
+
 // An unresolvable target fails the whole submission before anything is
 // enqueued, and every task still reaches FAILED so the batch can be freed.
 // A second engine opens this one as a remote segment so the address is
