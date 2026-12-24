@@ -452,18 +452,36 @@ TEST_F(OpLogApplierTest, ReplaysWeightAccessWithOperationProgress) {
     auto upsert = MakeMigratingWeightUpsert();
     ASSERT_TRUE(ApplyWeightUpsert(2, upsert));
 
+    const WeightRevisionLease lease{
+        .lease_id = 1,
+        .identity = upsert.metadata.identity,
+        .holder = "reader",
+        .expires_at_ms = 1000,
+        .fenced_metadata_generation = upsert.metadata.metadata_generation,
+    };
+    ASSERT_TRUE(applier_->ApplyOpLogEntry(MakeEntry(
+        3, OpType::WEIGHT_LEASE_UPSERT,
+        MakeWeightLeaseMetadataKey(lease.lease_id), SerializePayload(lease))));
+    ASSERT_EQ(4u, applier_->GetExpectedSequenceId());
+    ExpectWeightState(upsert);
+
+    // The old reader accepted the lease but required G+1 for any metadata
+    // difference, leaving sequence 4 unapplied when only access time advanced.
     auto& operation = *upsert.operation;
     upsert.metadata.last_accessed_at_ms = 150;
     operation.processed_units = 1;
     operation.processed_bytes = 1024;
     operation.cursor = "affinity-a";
     operation.updated_at_ms = 200;
-    ASSERT_TRUE(ApplyWeightUpsert(3, upsert));
+    ASSERT_TRUE(ApplyWeightUpsert(4, upsert));
+    EXPECT_EQ(5u, applier_->GetExpectedSequenceId());
+    EXPECT_EQ(lease, mock_metadata_store_->GetWeightLease(lease.lease_id));
     ExpectWeightState(upsert);
 
     // Further progress can arrive before the next lease touch.
     operation.processed_bytes = 1536;
-    ASSERT_TRUE(ApplyWeightUpsert(4, upsert));
+    ASSERT_TRUE(ApplyWeightUpsert(5, upsert));
+    EXPECT_EQ(6u, applier_->GetExpectedSequenceId());
     ExpectWeightState(upsert);
 }
 

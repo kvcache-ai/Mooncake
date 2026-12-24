@@ -391,6 +391,8 @@ class MasterServiceHATest : public ::testing::Test {
         return MasterServiceTestPeer::WeightMetadata(service).ExportSnapshot();
     }
 
+    void CheckWeightLeasePromotion(bool reconcile_before_promotion);
+
     void CheckConcurrentWeightReplay(bool abandoned_import) {
         const std::string cluster_id = abandoned_import
                                            ? "weight_abandon_replay"
@@ -8620,8 +8622,8 @@ TEST_F(MasterServiceHATest, WeightLeaseShorterTtlRenewalReplaysThroughReader) {
     EXPECT_EQ(*renewed, *restored);
 }
 
-TEST_F(MasterServiceHATest,
-       WeightLeaseAccessAndMigrationProgressSurvivePromotion) {
+void MasterServiceHATest::CheckWeightLeasePromotion(
+    bool reconcile_before_promotion) {
     const std::string cluster_id = "weight_lease_progress_replay";
     auto backend = std::make_shared<FakeBatchHaKvBackend>();
     auto config = MasterServiceConfig::builder()
@@ -8733,7 +8735,18 @@ TEST_F(MasterServiceHATest,
     StandbyMetadataStore standby;
     OpLogApplier applier(&standby, cluster_id);
     OpLogBatchStandbyReader reader(cluster_id, *backend, applier);
-    ASSERT_EQ(ErrorCode::OK, reader.PollOnce().error);
+    const auto replay = [&](size_t entries, uint64_t last_seq) {
+        const auto poll = reader.PollOnce();
+        ASSERT_EQ(ErrorCode::OK, poll.error);
+        ASSERT_TRUE(poll.durable_prefix_present);
+        ASSERT_EQ(entries, poll.applied_entries);
+        ASSERT_EQ(last_seq, poll.durable_prefix.last_seq);
+        ASSERT_EQ(poll.durable_prefix, reader.GetLastAppliedDurablePrefix());
+        ASSERT_EQ(last_seq + 1, applier.GetExpectedSequenceId());
+    };
+    // After the three puts, commit (6) and migration start (7) precede
+    // acquisition (8) and renewal (9). Neither lease carries the access time.
+    ASSERT_NO_FATAL_FAILURE(replay(9, 9));
     ASSERT_EQ(*renewed, standby.GetWeightLease(renewed->lease_id));
     const auto before = standby.GetWeightMetadata(identity);
     ASSERT_TRUE(before);
@@ -8743,39 +8756,67 @@ TEST_F(MasterServiceHATest,
               accessed->metadata.last_accessed_at_ms);
     ASSERT_EQ(*active, standby.GetWeightOperation(active->operation_id));
 
-    const auto progress =
-        service.ReconcileWeightRevision({.identity = identity});
-    ASSERT_TRUE(progress);
-    ASSERT_EQ(accessed->metadata, *progress);
-    ASSERT_EQ(before->metadata_generation, progress->metadata_generation);
-    const auto operation =
-        service.QueryWeightOperation({.operation_id = active->operation_id});
-    ASSERT_TRUE(operation);
-    ASSERT_EQ(1u, operation->processed_units);
-    ASSERT_EQ(1024u, operation->processed_bytes);
-    ASSERT_FALSE(operation->cursor.empty());
+    const auto reconcile = [&](MasterService& primary,
+                               const WeightRevisionMetadata& expected) {
+        const auto progress =
+            primary.ReconcileWeightRevision({.identity = identity});
+        ASSERT_TRUE(progress);
+        ASSERT_EQ(expected, *progress);
+        ASSERT_EQ(before->metadata_generation, progress->metadata_generation);
+        const auto operation = primary.QueryWeightOperation(
+            {.operation_id = active->operation_id});
+        ASSERT_TRUE(operation);
+        ASSERT_EQ(1u, operation->processed_units);
+        ASSERT_EQ(1024u, operation->processed_bytes);
+        ASSERT_FALSE(operation->cursor.empty());
+    };
+    if (reconcile_before_promotion) {
+        ASSERT_NO_FATAL_FAILURE(reconcile(service, accessed->metadata));
+        // Older readers stop at 9 because the access time changed without
+        // advancing the generation in the primary's progress upsert.
+        ASSERT_NO_FATAL_FAILURE(replay(1, 10));
+        EXPECT_EQ(ExportWeightMetadata(service),
+                  standby.SnapshotWeightMetadata());
+    }
     service.StopBatchOpLogWriter();
 
-    const auto replayed = reader.PollOnce();
-    ASSERT_EQ(ErrorCode::OK, replayed.error);
-    ASSERT_EQ(1u, replayed.applied_entries);
-    ASSERT_EQ(replayed.durable_prefix.last_seq + 1,
-              applier.GetExpectedSequenceId());
-    EXPECT_EQ(ExportWeightMetadata(service), standby.SnapshotWeightMetadata());
-
+    const auto applied = reader.GetLastAppliedDurablePrefix();
+    ASSERT_TRUE(applied);
     ReplicaID max_replica_id = 0;
     ASSERT_TRUE(standby.ValidateReplicaIds(max_replica_id));
     MasterService promoted;
     ASSERT_TRUE(promoted.RestoreFromBatchOpLogPromotion(
-        standby, replayed.durable_prefix,
-        applier.GetSegmentRegistry().GetAllSegments(), max_replica_id));
+        standby, *applied, applier.GetSegmentRegistry().GetAllSegments(),
+        max_replica_id));
+    EXPECT_EQ(standby.SnapshotWeightMetadata(), ExportWeightMetadata(promoted));
     const auto restored = promoted.GetWeightRevision({.identity = identity});
     ASSERT_TRUE(restored);
-    EXPECT_EQ(*progress, restored->metadata);
+    ASSERT_EQ(1u, restored->active_lease_count);
+    EXPECT_EQ(renewed->expires_at_ms, restored->nearest_lease_expiry_ms);
     const auto resumed =
         promoted.QueryWeightOperation({.operation_id = active->operation_id});
     ASSERT_TRUE(resumed);
-    EXPECT_EQ(*operation, *resumed);
+    if (reconcile_before_promotion) {
+        EXPECT_EQ(accessed->metadata, restored->metadata);
+        EXPECT_EQ(standby.GetWeightOperation(active->operation_id), *resumed);
+        return;
+    }
+
+    // Access time is best-effort until the next metadata upsert.
+    ASSERT_EQ(*before, restored->metadata);
+    ASSERT_EQ(*active, *resumed);
+    // Restored memory replicas become readable when the owner remounts.
+    ASSERT_TRUE(promoted.ReMountSegment({MakeSegment()}, segment.client_id));
+    ASSERT_NO_FATAL_FAILURE(reconcile(promoted, *before));
+}
+
+TEST_F(MasterServiceHATest, WeightLeaseSurvivesPromotionBeforeProgress) {
+    CheckWeightLeasePromotion(/*reconcile_before_promotion=*/false);
+}
+
+TEST_F(MasterServiceHATest,
+       WeightLeaseAccessAndMigrationProgressSurvivePromotion) {
+    CheckWeightLeasePromotion(/*reconcile_before_promotion=*/true);
 }
 
 TEST_F(MasterServiceHATest, WeightLeaseRenewalRechecksExpiryAfterGroupWait) {

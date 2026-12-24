@@ -352,8 +352,10 @@ bool OpLogApplier::ApplyWeightMetadataUpsert(const OpLogEntry& entry) {
         return false;
     }
     if (current->metadata_generation == next.metadata_generation) {
-        // Lease upserts omit the access time and do not advance the generation.
-        // Normalize only that field on our local copy for the full comparison.
+        // Lease upserts omit last_accessed_at_ms, so access time is best-effort
+        // across failover until a metadata upsert carries it. Upgrade readers
+        // first since disabling new writes cannot make older readers accept
+        // this same-generation update. Normalize only access time locally.
         const bool access_advanced =
             next.last_accessed_at_ms > current->last_accessed_at_ms;
         current->last_accessed_at_ms = next.last_accessed_at_ms;
