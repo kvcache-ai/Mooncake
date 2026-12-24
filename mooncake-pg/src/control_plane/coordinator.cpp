@@ -615,10 +615,26 @@ CoordinatorApplyResult<void>
 CentralizedCoordinatorStateMachine::handleViewUpdateAck(GroupId group_id,
                                                         GlobalRank rank,
                                                         uint64_t epoch,
-                                                        bool applied) {
+                                                        bool applied,
+                                                        std::string error_msg) {
     CoordinatorApplyResult<void> result;
 
-    if (!applied) return result;
+    if (!applied) {
+        if (error_msg.empty()) return result;
+        auto group_it = pending_barriers_.find(group_id);
+        if (group_it == pending_barriers_.end()) return result;
+        auto epoch_it = group_it->second.find(epoch);
+        if (epoch_it == group_it->second.end()) return result;
+        auto& barrier = epoch_it->second;
+        barrier.waiting_acks.erase(rank);
+        barrier.dropped_ranks.insert(rank);
+        if (barrier.error_msg.empty()) barrier.error_msg = std::move(error_msg);
+        auto completed = std::move(barrier);
+        group_it->second.erase(epoch_it);
+        if (group_it->second.empty()) pending_barriers_.erase(group_it);
+        commitBarrier(std::move(completed), result.effects);
+        return result;
+    }
 
     auto group_it = pending_barriers_.find(group_id);
     if (group_it == pending_barriers_.end()) return result;
@@ -1814,6 +1830,12 @@ void CentralizedCoordinatorStateMachine::commitBarrier(
             [&](const PendingViewUpdateBarrier::ProposalCommit& commit) {
                 ProposeViewUpdateResponse response{
                     ProposalStatus::Applied, barrier.epoch, {}, ""};
+                if (!barrier.error_msg.empty()) {
+                    response.status = ProposalStatus::Rejected;
+                    response.reject_reason = barrier.error_msg;
+                    effects.push_back(ReplyProposal{commit.propose_id, response});
+                    return;
+                }
                 if (!barrier.dropped_ranks.empty()) {
                     response.status = ProposalStatus::AppliedWithDroppedRanks;
                     const auto group_it = group_views_.find(barrier.group_id);
@@ -1851,6 +1873,7 @@ void CentralizedCoordinatorStateMachine::commitBarrier(
                 effects.push_back(ReplyProposal{commit.propose_id, response});
             },
             [&](const PendingViewUpdateBarrier::BootstrapCommit&) {
+                if (!barrier.error_msg.empty()) return;
                 auto it = group_views_.find(barrier.group_id);
                 if (it == group_views_.end()) return;
                 GroupView& view = it->second;

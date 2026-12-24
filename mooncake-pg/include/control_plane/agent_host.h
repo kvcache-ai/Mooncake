@@ -217,6 +217,7 @@ class AgentHost : public AgentInterface {
     bool agent_registration_done_ = false;
     std::vector<std::shared_ptr<std::promise<void>>>
         agent_registration_promises_;
+    std::exception_ptr last_effect_error_;
 
     // Throttling state for registerAgent error logs
     std::chrono::steady_clock::time_point last_agent_register_error_log_time_;

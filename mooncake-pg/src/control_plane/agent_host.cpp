@@ -203,6 +203,7 @@ PGResult<void> AgentHost::waitUntilRegistered(
         return makePGError(PGErrorCode::Timeout,
                            "timed out waiting for agent registration");
     }
+    future.get();
     return {};
 }
 
@@ -483,17 +484,23 @@ void AgentHost::postViewUpdate(coro_rpc::context<ViewUpdateAck> ctx,
 
     executor_.post([this, ctx = std::move(ctx), push = std::move(push),
                     group_id, epoch]() mutable {
-        auto apply_result = agent_.handleViewUpdate(push);
         ViewUpdateAck ack{.rank = rank_,
                           .group_id = group_id,
                           .epoch = epoch,
                           .applied = false,
                           .error_msg = ""};
-        if (apply_result.has_value()) {
-            runEffects(std::move(apply_result).value());
-            ack.applied = true;
-        } else {
-            ack.error_msg = std::move(apply_result).error().message;
+        try {
+            auto apply_result = agent_.handleViewUpdate(push);
+            if (apply_result.has_value()) {
+                runEffects(std::move(apply_result).value());
+                ack.applied = true;
+            } else {
+                ack.error_msg = std::move(apply_result).error().message;
+            }
+        } catch (const std::exception& e) {
+            ack.error_msg = e.what();
+        } catch (...) {
+            ack.error_msg = "unknown exception while applying ViewUpdate";
         }
         ctx.response_msg(std::move(ack));
     });
@@ -628,6 +635,16 @@ void AgentHost::startAgentRegistration(bool start_new_session) {
 
                 auto effects = agent_.applyRegisterAgentResponse(resp);
                 runEffects(effects);
+                if (last_effect_error_) {
+                    auto error = last_effect_error_;
+                    agent_.setCoordinatorConnection(
+                        AgentStateMachine::CoordinatorConnection::Disconnected);
+                    for (auto& p : agent_registration_promises_) {
+                        p->set_exception(error);
+                    }
+                    agent_registration_promises_.clear();
+                    return;
+                }
                 if (agent_.getCoordinatorConnection() !=
                     AgentStateMachine::CoordinatorConnection::Connected)
                     return;
@@ -718,6 +735,7 @@ void AgentHost::tick() {
 }
 
 void AgentHost::runEffects(const AgentApplyResult& effects) {
+    last_effect_error_ = nullptr;
     for (const auto& effect : effects) {
         std::visit(
             overloaded{
@@ -800,11 +818,30 @@ void AgentHost::runEffects(const AgentApplyResult& effects) {
                     }
                 },
                 [this](const ApplyGroupStateToCommunicator& e) {
-                    withCommunicator(e.view.group_id, [&](auto communicator) {
-                        communicator->applyGroupState(e.view, e.rank_states,
-                                                      e.rank_epochs,
-                                                      e.activatable);
-                    });
+                    auto fail_group_ready = [&](const char* message) {
+                        last_effect_error_ = std::current_exception();
+                        LOG(ERROR) << "[AGENT] applyGroupState failed for group "
+                                   << e.view.group_id << ": " << message;
+                        auto it = group_ready_promises_.find(e.view.group_id);
+                        if (it != group_ready_promises_.end()) {
+                            for (auto& p : it->second) {
+                                p->set_exception(last_effect_error_);
+                            }
+                            group_ready_promises_.erase(it);
+                        }
+                    };
+                    try {
+                        withCommunicator(e.view.group_id,
+                                         [&](auto communicator) {
+                                             communicator->applyGroupState(
+                                                 e.view, e.rank_states,
+                                                 e.rank_epochs, e.activatable);
+                                         });
+                    } catch (const std::exception& ex) {
+                        fail_group_ready(ex.what());
+                    } catch (...) {
+                        fail_group_ready("unknown exception");
+                    }
                 },
                 [this](const ApplyRankStateToCommunicator& e) {
                     withCommunicator(e.group_id, [&](auto communicator) {
