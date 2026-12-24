@@ -108,7 +108,7 @@ bool StreamCompletionUnknown(ErrorCode code) {
 tl::expected<size_t, ErrorCode> WriteStreamFile(
     StorageFile& file, const std::vector<iovec>& iovs, uint64_t offset,
     const StorageBackendInterface::StreamWriter& writer,
-    const StorageBackendInterface::DiskErrorObserver& observer = {}) {
+    const std::function<void(int err, const char* op)>& observer = {}) {
     auto fail = [&](ErrorCode code, int err, const char* op) {
         if (observer) observer(err, op);
         return tl::make_unexpected(code);
@@ -1792,6 +1792,7 @@ BucketStorageBackend::BucketStorageBackend(
     }
     const auto& per_disk = bucket_backend_config_.max_total_size_per_disk;
     disks_.resize(disk_paths_.size());
+    disk_fenced_ = std::vector<std::atomic<bool>>(disk_paths_.size());
     // Init() rejects a per-disk list of the wrong length; guard the indexing
     // here so construction itself stays safe.
     const bool use_per_disk = per_disk.size() == disks_.size();
@@ -2054,6 +2055,11 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
 
     auto write_bucket_result = WriteBucket(bucket_id, bucket, iovs, disk_index,
                                            serialized_meta, writer);
+    if (write_bucket_result && IsDiskFenced(disk_index)) {
+        // Another I/O fenced the disk meanwhile. Registering this copy would
+        // let the master drop the source for one that cannot be read.
+        write_bucket_result = tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+    }
     if (!write_bucket_result) {
         LOG(ERROR) << "Failed to write bucket with id: " << bucket_id;
         // Not every failed write removes what it left on disk: the packed
@@ -2293,6 +2299,12 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
                 return tl::make_unexpected(ErrorCode::BUCKET_NOT_FOUND);
             }
             const std::shared_ptr<BucketMetadata>& bucket = *bucket_ptr;
+            if (IsDiskFenced(bucket->disk_index)) {
+                LOG_EVERY_N(WARNING, 100)
+                    << "Read refused, key " << key << " is on fenced disk "
+                    << disk_paths_[bucket->disk_index];
+                return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+            }
 
             if (span.offset > static_cast<uint64_t>(
                                   std::numeric_limits<int64_t>::max()) ||
@@ -2372,7 +2384,8 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
                 return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
             }
 
-            auto file_res = OpenFile(filepath_res.value(), FileMode::Read);
+            auto file_res =
+                OpenFile(filepath_res.value(), FileMode::Read, disk_index);
             if (!file_res) {
                 LOG(ERROR) << "Failed to open bucket file: "
                            << filepath_res.value();
@@ -2419,7 +2432,8 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
                 auto batch_read_result = uring_file->batch_read(
                     read_descs.data(), static_cast<int>(read_descs.size()));
                 if (!batch_read_result) {
-                    NotifyDiskError(uring_file->sys_errno(), "read");
+                    NotifyDiskError(uring_file->sys_errno(), "read",
+                                    disk_index);
                     for (size_t i = 0; i < read_descs.size(); ++i) {
                         if (read_descs[i].error == ErrorCode::OK) continue;
                         LOG(ERROR)
@@ -2467,7 +2481,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
                 iovec iov{plan.dest_slice.ptr, plan.dest_slice.size};
                 auto read_result = file->vector_read(&iov, 1, actual_offset);
                 if (!read_result) {
-                    NotifyDiskError(file->sys_errno(), "preadv");
+                    NotifyDiskError(file->sys_errno(), "preadv", disk_index);
                     LOG(ERROR) << "vector_read failed for key: " << plan.key
                                << ", bucket_id=" << plan.bucket_id
                                << ", error: " << read_result.error()
@@ -3007,6 +3021,11 @@ tl::expected<bool, ErrorCode> BucketStorageBackend::IsExist(
     } else {
         return false;
     }
+    // Whether the file survives is unknown, and probing a dead device could
+    // block while mutex_ is held.
+    if (IsDiskFenced(disk_index)) {
+        return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+    }
     auto path = GetBucketDataPath(bucket_id, disk_index);
     if (!path) {
         return tl::make_unexpected(path.error());
@@ -3031,6 +3050,106 @@ std::optional<int64_t> BucketStorageBackend::GetObjectDataSize(
     }
     if (object->data_size <= 0) return std::nullopt;
     return object->data_size;
+}
+
+bool BucketStorageBackend::FenceDisk(int disk_index) {
+    if (disk_index < 0 || disk_index >= static_cast<int>(disk_fenced_.size())) {
+        LOG(ERROR) << "Cannot fence invalid disk index " << disk_index;
+        return false;
+    }
+    return !disk_fenced_[disk_index].exchange(true);
+}
+
+bool BucketStorageBackend::IsDiskFenced(int disk_index) const {
+    return disk_index >= 0 &&
+           disk_index < static_cast<int>(disk_fenced_.size()) &&
+           disk_fenced_[disk_index].load();
+}
+
+bool BucketStorageBackend::WithdrawFencedDisks(
+    const EvictionHandler& handler,
+    std::chrono::steady_clock::time_point deadline) {
+    std::vector<int64_t> bucket_ids;
+    {
+        SharedMutexLocker lock(&mutex_, shared_lock);
+        for (size_t i = 0; i < disks_.size(); ++i) {
+            if (!IsDiskFenced(static_cast<int>(i))) continue;
+            for (const auto& [_, id] : disks_[i].fifo_index) {
+                bucket_ids.push_back(id);
+            }
+        }
+    }
+    size_t withdrawn = 0;
+    size_t refused = 0;
+    bool timed_out = false;
+    for (const int64_t bucket_id : bucket_ids) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            timed_out = true;
+            break;
+        }
+        PendingEviction pending;
+        {
+            SharedMutexLocker lock(&mutex_);
+            auto it = buckets_.find(bucket_id);
+            // Withdrawing a replica that is still being registered would let
+            // the late registration bring it back (see BucketScanPin).
+            if (it == buckets_.end() ||
+                it->second->offload_notification_pending_ ||
+                it->second->scan_pins_.load(std::memory_order_relaxed) > 0) {
+                continue;
+            }
+            pending.disk_index = it->second->disk_index;
+            DetachBucketLocked(it, pending);
+            disks_[pending.disk_index].pending_eviction_size +=
+                pending.evicted_size;
+        }
+        if (handler && !pending.keys.empty() && !handler(pending.keys)) {
+            // Queue behind the other buckets, so that refusals cannot use up
+            // every call's deadline.
+            pending.rotated_buckets.insert(bucket_id);
+            RestorePreparedEviction(std::move(pending));
+            ++refused;
+            continue;
+        }
+        CommitPreparedEviction(pending);
+        ++withdrawn;
+    }
+    if (withdrawn != 0 || refused != 0) {
+        LOG(INFO) << "action=withdraw_fenced_disks, withdrawn_buckets="
+                  << withdrawn << ", refused_buckets=" << refused
+                  << ", timed_out=" << timed_out;
+    }
+    return timed_out && withdrawn != 0;
+}
+
+int64_t BucketStorageBackend::GetHealthyCapacity() const {
+    const int64_t limit = file_storage_config_.total_size_limit;
+    if (std::none_of(disk_fenced_.begin(), disk_fenced_.end(),
+                     [](const auto& fenced) { return fenced.load(); })) {
+        return limit;
+    }
+    std::vector<int64_t> quotas;
+    {
+        SharedMutexLocker lock(&mutex_, shared_lock);
+        for (const auto& disk : disks_) quotas.push_back(disk.max_total_size);
+    }
+    int64_t healthy = 0;
+    for (size_t i = 0; i < quotas.size(); ++i) {
+        if (IsDiskFenced(static_cast<int>(i))) continue;
+        if (quotas[i] <= 0) {
+            // No quota (eviction is off): the device is the only bound.
+            std::error_code ec;
+            const auto space = std::filesystem::space(disk_paths_[i], ec);
+            if (ec) {
+                LOG(WARNING) << "Failed to get disk space info for "
+                             << disk_paths_[i] << ": " << ec.message();
+                continue;
+            }
+            quotas[i] = static_cast<int64_t>(space.capacity);
+        }
+        healthy += quotas[i];
+    }
+    return std::min(limit, healthy);
 }
 
 tl::expected<bool, ErrorCode> BucketStorageBackend::IsEnableOffloading() {
@@ -3062,7 +3181,9 @@ bool BucketStorageBackend::IsOffloadRetryBlocked(size_t min_payload_size) {
     }
     {
         SharedMutexLocker lock(&mutex_, shared_lock);
-        for (const auto& disk : disks_) {
+        for (size_t i = 0; i < disks_.size(); ++i) {
+            const auto& disk = disks_[i];
+            if (IsDiskFenced(static_cast<int>(i))) continue;
             if (disk.max_total_size <= 0) return false;
             // Reservations can drain independently of this retry.
             const auto remaining = disk.max_total_size - disk.total_size;
@@ -3118,6 +3239,7 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BucketScan(
     // calls. The first bucket is always visited so that the scan advances.
     int64_t listed_total = 0;
     for (auto bucket_it = first_it; bucket_it != buckets_.end(); ++bucket_it) {
+        if (IsDiskFenced(bucket_it->second->disk_index)) continue;
         const auto listed =
             static_cast<int64_t>(bucket_it->second->keys.size());
         if (bucket_it != first_it && listed_total + listed > limit) {
@@ -3574,7 +3696,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
     const bool direct_write =
         bucket_backend_config_.aligned_direct_write && !writer;
     auto open_file_result =
-        OpenFile(bucket_data_path, FileMode::Write, direct_write);
+        OpenFile(bucket_data_path, FileMode::Write, disk_index, direct_write);
     if (!open_file_result) {
         LOG(ERROR) << "Failed to open file for bucket writing: "
                    << bucket_data_path;
@@ -3583,9 +3705,11 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
     auto file = std::move(open_file_result.value());
 
     if (writer) {
-        auto result = WriteStreamFile(
-            *file, iovs, 0, *writer,
-            [this](int err, const char* op) { NotifyDiskError(err, op); });
+        auto result =
+            WriteStreamFile(*file, iovs, 0, *writer,
+                            [this, disk_index](int err, const char* op) {
+                                NotifyDiskError(err, op, disk_index);
+                            });
         if (!result) {
             CleanupOrphanedBucket(bucket_id, disk_index);
             return tl::make_unexpected(result.error());
@@ -3700,7 +3824,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
         auto write_result =
             uring_file->write_aligned(write_buffer, aligned_size, 0);
         if (!write_result) {
-            NotifyDiskError(uring_file->sys_errno(), "write");
+            NotifyDiskError(uring_file->sys_errno(), "write", disk_index);
             LOG(ERROR) << "write_aligned failed for: " << bucket_id
                        << ", error: " << write_result.error()
                        << ErrnoSuffix(uring_file->sys_errno());
@@ -3718,7 +3842,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
         // Fallback to vector_write for non-UringFile
         auto write_result = file->vector_write(iovs.data(), iovs.size(), 0);
         if (!write_result) {
-            NotifyDiskError(file->sys_errno(), "pwritev");
+            NotifyDiskError(file->sys_errno(), "pwritev", disk_index);
             LOG(ERROR) << "vector_write failed for: " << bucket_id
                        << ", error: " << write_result.error()
                        << ErrnoSuffix(file->sys_errno());
@@ -3746,7 +3870,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
         sync_result = tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
     }
     if (!sync_result) {
-        NotifyDiskError(file->sys_errno(), "fdatasync");
+        NotifyDiskError(file->sys_errno(), "fdatasync", disk_index);
         LOG(ERROR) << "datasync failed for bucket: " << bucket_id;
         CleanupOrphanedBucket(bucket_id, disk_index);
         return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
@@ -4046,6 +4170,7 @@ BucketStorageBackend::PrepareEviction(
 
     for (int step = 0; step < disk_count; ++step) {
         const int index = (rr_cursor_ + step) % disk_count;
+        if (IsDiskFenced(index)) continue;
         const auto& disk = disks_[index];
         // A disk whose whole quota cannot hold the bucket never qualifies, no
         // matter how much eviction would free.
@@ -4316,47 +4441,10 @@ BucketStorageBackend::PrepareEvictionOnDiskLocked(
             break;
         }
 
-        int64_t evict_id = evict_it->first;
-        std::shared_ptr<BucketMetadata> evict_meta =
-            std::move(evict_it->second);
-        buckets_.erase(evict_it);
-        disk.fifo_index.erase({evict_meta->fifo_seq_, evict_id});
-        disk.lru_index.erase(
-            {evict_meta->last_access_ns_.load(std::memory_order_relaxed),
-             evict_id});
-
-        int64_t evicted_size = evict_meta->meta_size;
-        // Remove all keys belonging to this bucket from the object map, and
-        // report ONLY those to the master: a key skipped as a duplicate at
-        // commit time keeps pointing at its authoritative bucket, so
-        // reporting it here would make the master drop a live replica.
-        for (const auto& key : evict_meta->keys) {
-            StorageObjectMetadata evicted_object;
-            if (object_bucket_map_.erase_if(key, [&](const auto& metadata) {
-                    if (metadata.bucket_id != evict_id) return false;
-                    const int64_t object_size =
-                        metadata.data_size + metadata.key_size;
-                    disk.total_size -= object_size;
-                    evicted_size += object_size;
-                    evicted_object = metadata;
-                    return true;
-                })) {
-                // Still readable until the master has answered.
-                evicting_objects_.insert_or_assign(
-                    key, EvictingObject{std::move(evicted_object), evict_meta});
-                pending_eviction_keys_.insert(key);
-                result.keys.push_back(key);
-            }
-        }
-        disk.total_size -= evict_meta->meta_size;
-        result.evicted_size += evicted_size;
-
         accumulated_freed_space +=
-            static_cast<uint64_t>(evict_meta->data_size) +
-            static_cast<uint64_t>(evict_meta->meta_size);
-        result.bucket_ends.push_back(static_cast<uint32_t>(result.keys.size()));
-        result.bucket_bytes.push_back(evicted_size);
-        result.buckets.emplace_back(evict_id, std::move(evict_meta));
+            static_cast<uint64_t>(evict_it->second->data_size) +
+            static_cast<uint64_t>(evict_it->second->meta_size);
+        DetachBucketLocked(evict_it, result);
         evict_count++;
     }
 
@@ -4507,6 +4595,48 @@ BucketStorageBackend::ReserveAndEvict(
     // actual reservation on the chosen disk.
     if (write_keys.empty()) return PendingEviction{};
     return tl::make_unexpected(ErrorCode::NO_AVAILABLE_DISK);
+}
+
+void BucketStorageBackend::DetachBucketLocked(
+    std::map<int64_t, std::shared_ptr<BucketMetadata>>::iterator bucket_it,
+    PendingEviction& pending) {
+    const int64_t evict_id = bucket_it->first;
+    std::shared_ptr<BucketMetadata> evict_meta = std::move(bucket_it->second);
+    auto& disk = disks_[evict_meta->disk_index];
+    buckets_.erase(bucket_it);
+    disk.fifo_index.erase({evict_meta->fifo_seq_, evict_id});
+    disk.lru_index.erase(
+        {evict_meta->last_access_ns_.load(std::memory_order_relaxed),
+         evict_id});
+
+    int64_t evicted_size = evict_meta->meta_size;
+    // Remove all keys belonging to this bucket from the object map, and
+    // report ONLY those to the master: a key skipped as a duplicate at
+    // commit time keeps pointing at its authoritative bucket, so
+    // reporting it here would make the master drop a live replica.
+    for (const auto& key : evict_meta->keys) {
+        StorageObjectMetadata evicted_object;
+        if (object_bucket_map_.erase_if(key, [&](const auto& metadata) {
+                if (metadata.bucket_id != evict_id) return false;
+                const int64_t object_size =
+                    metadata.data_size + metadata.key_size;
+                disk.total_size -= object_size;
+                evicted_size += object_size;
+                evicted_object = metadata;
+                return true;
+            })) {
+            // Still readable until the master has answered.
+            evicting_objects_.insert_or_assign(
+                key, EvictingObject{std::move(evicted_object), evict_meta});
+            pending_eviction_keys_.insert(key);
+            pending.keys.push_back(key);
+        }
+    }
+    disk.total_size -= evict_meta->meta_size;
+    pending.evicted_size += evicted_size;
+    pending.bucket_ends.push_back(static_cast<uint32_t>(pending.keys.size()));
+    pending.bucket_bytes.push_back(evicted_size);
+    pending.buckets.emplace_back(evict_id, std::move(evict_meta));
 }
 
 void BucketStorageBackend::RestorePreparedEviction(PendingEviction&& pending) {
@@ -4772,6 +4902,7 @@ BucketStorageBackend::EvictAboveDiskWatermark(
     }
 
     for (size_t index = 0; index < disk_count; ++index) {
+        if (IsDiskFenced(static_cast<int>(index))) continue;
         int64_t total_size = 0;
         int64_t max_total_size = 0;
         {
@@ -5029,7 +5160,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::StoreBucketMetadata(
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
     auto meta_path = meta_path_res.value();
-    auto open_file_result = OpenFile(meta_path, FileMode::Write);
+    auto open_file_result = OpenFile(meta_path, FileMode::Write, disk_index);
     if (!open_file_result) {
         LOG(ERROR) << "Failed to open file for bucket writing: " << meta_path;
         return tl::make_unexpected(ErrorCode::FILE_OPEN_FAIL);
@@ -5037,7 +5168,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::StoreBucketMetadata(
     auto file = std::move(open_file_result.value());
     auto write_result = file->write(serialized_meta, serialized_meta.size());
     if (!write_result) {
-        NotifyDiskError(file->sys_errno(), "write");
+        NotifyDiskError(file->sys_errno(), "write", disk_index);
         LOG(ERROR) << "Write failed for: " << meta_path
                    << ", error: " << write_result.error();
         return tl::make_unexpected(write_result.error());
@@ -5059,7 +5190,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::LoadBucketMetadata(
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
     auto meta_path = meta_path_res.value();
-    auto open_file_result = OpenFile(meta_path, FileMode::Read);
+    auto open_file_result = OpenFile(meta_path, FileMode::Read, disk_index);
     if (!open_file_result) {
         LOG(ERROR) << "Failed to open file for reading: " << meta_path;
         return tl::make_unexpected(open_file_result.error());
@@ -5069,7 +5200,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::LoadBucketMetadata(
     int64_t size = std::filesystem::file_size(meta_path);
     auto read_result = file->read(str, size);
     if (!read_result) {
-        NotifyDiskError(file->sys_errno(), "read");
+        NotifyDiskError(file->sys_errno(), "read", disk_index);
         LOG(ERROR) << "read failed for: " << meta_path
                    << ", error: " << read_result.error();
         return tl::make_unexpected(read_result.error());
@@ -5120,7 +5251,7 @@ BucketStorageBackend::GetBucketMetadataPath(int64_t bucket_id,
 
 tl::expected<std::unique_ptr<StorageFile>, ErrorCode>
 BucketStorageBackend::OpenFile(const std::string& path, FileMode mode,
-                               bool direct_write) const {
+                               int disk_index, bool direct_write) const {
     int flags = O_CLOEXEC;
     int access_mode = 0;
     switch (mode) {
@@ -5164,7 +5295,7 @@ BucketStorageBackend::OpenFile(const std::string& path, FileMode mode,
         const int err = errno;
         LOG(ERROR) << "Failed to open file: " << path << ", errno=" << err
                    << " (" << strerror(err) << ")";
-        NotifyDiskError(err, "open");
+        NotifyDiskError(err, "open", disk_index);
         return tl::make_unexpected(ErrorCode::FILE_OPEN_FAIL);
     }
     if (mode == FileMode::Write && direct_write) {
@@ -5199,8 +5330,8 @@ BucketStorageBackend::OpenFile(const std::string& path, FileMode mode,
 }
 
 tl::expected<std::shared_ptr<StorageFile>, ErrorCode>
-BucketStorageBackend::GetOrOpenFile(const std::string& path,
-                                    FileMode mode) const {
+BucketStorageBackend::GetOrOpenFile(const std::string& path, FileMode mode,
+                                    int disk_index) const {
     // Only cache read-mode files (write mode needs O_TRUNC which invalidates
     // cache)
     if (mode == FileMode::Read) {
@@ -5212,7 +5343,7 @@ BucketStorageBackend::GetOrOpenFile(const std::string& path,
     }
 
     // Open new file
-    auto result = OpenFile(path, mode);
+    auto result = OpenFile(path, mode, disk_index);
     if (!result) {
         return tl::make_unexpected(result.error());
     }
@@ -5280,7 +5411,7 @@ BucketStorageBackend::GetFileInstance() const {
     std::error_code temp_ec;
     fs::remove(temp_path, temp_ec);
 
-    auto open_result = OpenFile(temp_path, FileMode::Write);
+    auto open_result = OpenFile(temp_path, FileMode::Write, /*disk_index=*/0);
     if (!open_result) {
         LOG(ERROR) << "Failed to open temporary file for GetFileInstance: "
                    << temp_path;

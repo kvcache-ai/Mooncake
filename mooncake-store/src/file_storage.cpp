@@ -333,14 +333,20 @@ FileStorage::FileStorage(const FileStorageConfig& config,
         }
     }
 
+    // Keep every entry: the backend reports errors by position in this list.
     for (auto& path : ResolveOffloadDiskPaths(config_.storage_filepath)) {
-        if (path.empty()) continue;
         const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         PLOG_IF(WARNING, fd < 0) << "open " << path;
         disk_roots_.push_back(DiskRoot{std::move(path), fd});
     }
+    {
+        MutexLocker locker(&filesystem_check_mutex_);
+        filesystem_checks_.resize(disk_roots_.size());
+    }
     storage_backend_->SetDiskErrorObserver(
-        [this](int err, const char* op) { OnDiskError(err, op); });
+        [this](int err, const char* op, int disk_index) {
+            OnDiskError(err, op, disk_index);
+        });
     // Export 0 from the start: an unset gauge has no series at all.
     if (ssd_metric_) ssd_metric_->ssd_disk_fenced.update(0);
 
@@ -478,13 +484,7 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
     // file_total_capacity_ (the denominator in "SSD Storage: X / Y").
     // Called once at init; old Masters that lack this RPC will log an error
     // but FileStorage continues normally.
-    if (config_.total_size_limit > 0) {
-        auto cap_result = client_->ReportSsdCapacity(config_.total_size_limit);
-        if (!cap_result) {
-            LOG(WARNING) << "ReportSsdCapacity failed (old Master?): "
-                         << cap_result.error();
-        }
-    }
+    ReportHealthyCapacity();
 
     cold_write_journal_ =
         std::make_unique<ColdWriteJournal>(config_.storage_filepath);
@@ -573,7 +573,8 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
                 auto next_poll = heartbeat_schedule_.NextPoll(
                     finished, heartbeat_result.has_value() && productive,
                     regular_interval, busy_interval);
-                if (disk_fenced_.load() && !draining_.load()) {
+                if ((disk_fenced_.load() || disk_withdrawal_pending_.load()) &&
+                    !draining_.load()) {
                     next_poll = finished;
                 }
                 std::lock_guard<std::mutex> wake_lock(heartbeat_wake_mutex_);
@@ -1653,6 +1654,10 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat(bool run_maintenance,
         UnmountLocalDiskIfPending();
         return {};
     }
+    if (fenced_roots_.load() != 0 &&
+        (disk_withdrawal_pending_.exchange(false) || run_maintenance)) {
+        ApplyPartialDiskFence();
+    }
 
     // Join previous rescan if completed
     if (rescan_future_.valid() && rescan_future_.wait_for(std::chrono::seconds(
@@ -1706,15 +1711,7 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat(bool run_maintenance,
                     // restore file_total_capacity_ (the denominator in
                     // "SSD Storage: X / Y").  This was lost on restart;
                     // re-reporting it here avoids the 0 B display.
-                    if (config_.total_size_limit > 0) {
-                        auto cap_result = client_->ReportSsdCapacity(
-                            config_.total_size_limit);
-                        if (!cap_result) {
-                            LOG(WARNING)
-                                << "ReportSsdCapacity failed during "
-                                << "heartbeat recovery: " << cap_result.error();
-                        }
-                    }
+                    ReportHealthyCapacity();
                     heartbeat_result = fetch_offload_tasks();
                     if (!heartbeat_result) {
                         LOG(ERROR) << "Heartbeat failed after re-registration: "
@@ -1863,7 +1860,9 @@ FileStorage::CreateColdWriteBuffer(uint64_t size) {
     auto buffer = std::make_shared<ColdWriteBuffer>();
     buffer->size = size;
     buffer->reserved_bytes = cold_staging_bytes_;
-    for (const auto& root : ResolveOffloadDiskPaths(config_.storage_filepath)) {
+    for (size_t i = 0; i < disk_roots_.size(); ++i) {
+        if (storage_backend_->IsDiskFenced(static_cast<int>(i))) continue;
+        const auto& root = disk_roots_[i].path;
         std::error_code ec;
         const auto space = std::filesystem::space(root, ec);
         // Reserve the spool now and leave room for its native-format commit.
@@ -2042,90 +2041,131 @@ void FileStorage::WakeHeartbeat() {
     }
 }
 
-int FileStorage::CheckFilesystem(bool sync_first) const {
+int FileStorage::CheckFilesystem(int disk_index, bool sync_first) const {
     if (test_filesystem_check_) return test_filesystem_check_(sync_first);
     // On XFS, fstat fails with EIO exactly when the filesystem is shut down,
     // without device I/O (statfs keeps succeeding). XFS shuts down only when
     // a log write fails, which usually comes after the first EIO a store
     // sees, so sync_first forces the log with syncfs; its own result is
     // ignored (it also reports a single bad file's writeback error once).
-    // stat on the path gives the same signal if the dir fd failed to open.
+    // stat on the path gives the same signal if the dir fd failed to open. An
+    // errno that does not mean a dead filesystem (ENOENT on a missing root) is
+    // not reported.
     // syncfs runs on the failing I/O thread. A device that fails the
     // triggering call quickly but wedges writeback can park it here; that
     // thread is already stuck on that device, and hang detection is out of
     // scope.
-    // The failure does not say which disk it came from, so every root is
-    // checked; the master has one LOCAL_DISK segment per client, so any dead
-    // root fences the whole disk tier. An errno that does not mean a dead
-    // filesystem (ENOENT on a missing root) does not hide one that does.
-    for (const auto& root : disk_roots_) {
-        if (sync_first && root.fd >= 0) (void)::syncfs(root.fd);
-        struct stat st;
-        const int rc = root.fd >= 0 ? ::fstat(root.fd, &st)
-                                    : ::stat(root.path.c_str(), &st);
-        const int err = rc == 0 ? 0 : errno;
-        if (ClassifyDiskErrno(err) != DiskErrorAction::kIgnore) return err;
-    }
-    return 0;
+    const auto& root = disk_roots_[disk_index];
+    if (sync_first && root.fd >= 0) (void)::syncfs(root.fd);
+    struct stat st;
+    const int rc =
+        root.fd >= 0 ? ::fstat(root.fd, &st) : ::stat(root.path.c_str(), &st);
+    const int err = rc == 0 ? 0 : errno;
+    return ClassifyDiskErrno(err) != DiskErrorAction::kIgnore ? err : 0;
 }
 
 std::optional<FileStorage::DiskFailure> FileStorage::RunFilesystemChecks(
-    DiskFailure failure, int& check_err) {
+    DiskFailure failure, int disk_index, int& check_err) {
     {
         MutexLocker locker(&filesystem_check_mutex_);
-        if (filesystem_check_running_) {
+        auto& check = filesystem_checks_[disk_index];
+        if (check.running) {
             // The running check may have looked before this failure, so the
             // failure gets a check of its own after it. Queued failures share
             // that check, which runs syncfs if any of them needs it.
-            if (!queued_disk_failure_ || CheckNeedsSyncfs(failure.op)) {
-                queued_disk_failure_ = failure;
+            if (!check.queued || CheckNeedsSyncfs(failure.op)) {
+                check.queued = failure;
             }
             return std::nullopt;
         }
-        filesystem_check_running_ = true;
+        check.running = true;
     }
     while (true) {
         const bool sync_first = CheckNeedsSyncfs(failure.op);
-        check_err = CheckFilesystem(sync_first);
+        check_err = CheckFilesystem(disk_index, sync_first);
         const bool filesystem_down =
             ClassifyDiskErrno(check_err) != DiskErrorAction::kIgnore;
         if (!filesystem_down) {
             LOG(WARNING) << "action=disk_error_not_fenced, op=" << failure.op
                          << ", errno=" << failure.err << " ("
                          << strerror(failure.err) << "), check="
-                         << (sync_first ? "syncfs+fstat" : "fstat");
+                         << (sync_first ? "syncfs+fstat" : "fstat")
+                         << ", path=" << disk_roots_[disk_index].path;
         }
         MutexLocker locker(&filesystem_check_mutex_);
-        if (filesystem_down || !queued_disk_failure_ || disk_fenced_.load()) {
+        auto& check = filesystem_checks_[disk_index];
+        if (filesystem_down || !check.queued ||
+            storage_backend_->IsDiskFenced(disk_index)) {
             // Released under the same lock that queues, so no failure is
             // queued after the last look.
-            filesystem_check_running_ = false;
-            queued_disk_failure_.reset();
+            check.running = false;
+            check.queued.reset();
             if (filesystem_down) return failure;
             return std::nullopt;
         }
-        failure = *queued_disk_failure_;
-        queued_disk_failure_.reset();
+        failure = *check.queued;
+        check.queued.reset();
     }
 }
 
-void FileStorage::OnDiskError(int err, const char* op) {
+void FileStorage::OnDiskError(int err, const char* op, int disk_index) {
     const DiskErrorAction action = ClassifyDiskErrno(err);
-    if (disk_fenced_.load() || action == DiskErrorAction::kIgnore) return;
+    if (action == DiskErrorAction::kIgnore) return;
+    if (disk_index < 0 || disk_index >= static_cast<int>(disk_roots_.size())) {
+        LOG(ERROR) << "Disk error with invalid disk index " << disk_index
+                   << ", op=" << op << ", errno=" << err;
+        return;
+    }
+    if (storage_backend_->IsDiskFenced(disk_index)) return;
     DiskFailure failure{err, op};
     int check_err = 0;
     if (action == DiskErrorAction::kCheckFilesystem) {
-        auto fencing = RunFilesystemChecks(failure, check_err);
+        auto fencing = RunFilesystemChecks(failure, disk_index, check_err);
         if (!fencing) return;
         failure = *fencing;
     }
-    if (disk_fenced_.exchange(true)) return;
+    if (!storage_backend_->FenceDisk(disk_index)) return;
+    const size_t fenced = fenced_roots_.fetch_add(1) + 1;
+    if (fenced == disk_roots_.size()) disk_fenced_.store(true);
+    disk_withdrawal_pending_.store(true);
     LOG(ERROR) << "action=disk_fence, op=" << failure.op
                << ", errno=" << failure.err << " (" << strerror(failure.err)
                << "), fs_check_errno=" << check_err
-               << ", path=" << config_.storage_filepath;
-    if (ssd_metric_) ssd_metric_->ssd_disk_fenced.update(1);
+               << ", path=" << disk_roots_[disk_index].path
+               << ", fenced_disks=" << fenced << "/" << disk_roots_.size();
+    if (ssd_metric_) ssd_metric_->ssd_disk_fenced.inc();
     WakeHeartbeat();
+}
+
+void FileStorage::ReportHealthyCapacity() {
+    if (config_.total_size_limit <= 0) return;
+    const size_t fenced = fenced_roots_.load();
+    auto result =
+        client_->ReportSsdCapacity(storage_backend_->GetHealthyCapacity());
+    if (!result) {
+        LOG(WARNING) << "ReportSsdCapacity failed (old Master?): "
+                     << result.error();
+        return;
+    }
+    reported_fenced_roots_ = fenced;
+}
+
+void FileStorage::ApplyPartialDiskFence() {
+    // Bounds the time healthy roots wait for this tick's offload pass.
+    constexpr auto kWithdrawalBudget = std::chrono::seconds(2);
+    bool out_of_time = false;
+    {
+        ColdReadInvalidation invalidate(*this);
+        out_of_time = storage_backend_->WithdrawFencedDisks(
+            [this](const std::vector<std::string>& keys) {
+                return NotifyEvictedDiskReplicas(keys);
+            },
+            std::chrono::steady_clock::now() + kWithdrawalBudget);
+    }
+    if (out_of_time) disk_withdrawal_pending_.store(true);
+    if (reported_fenced_roots_ != fenced_roots_.load()) {
+        ReportHealthyCapacity();
+    }
 }
 
 void FileStorage::ApplyDiskFence() {

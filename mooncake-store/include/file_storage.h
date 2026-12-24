@@ -456,21 +456,29 @@ class FileStorage {
 
     // Backend disk-error observer. Runs inline on the failing I/O thread, so
     // it makes no RPC and takes no lock that I/O or the heartbeat holds.
-    void OnDiskError(int err, const char* op);
+    // disk_index is the failed root's position in disk_roots_.
+    void OnDiskError(int err, const char* op, int disk_index);
     struct DiskFailure {
         int err;
         const char* op;  // string literal naming the failed syscall
     };
-    // Checks the filesystem for this failure, then for the failures other
-    // threads queued while a check ran. Returns the failure whose check found
-    // the filesystem down, with that check's errno in check_err.
+    // Checks the root's filesystem for this failure, then for the failures
+    // other threads queued on that root while a check ran. Returns the failure
+    // whose check found the filesystem down, with that check's errno in
+    // check_err.
     std::optional<DiskFailure> RunFilesystemChecks(DiskFailure failure,
+                                                   int disk_index,
                                                    int& check_err);
-    // errno of the first offload root whose filesystem is down, 0 if all are
-    // up; sync_first runs syncfs on each root before fstat.
-    int CheckFilesystem(bool sync_first) const;
-    // Heartbeat: latch the drain and hand pending offload work back.
+    // errno if the root's filesystem is down, 0 if it is up; sync_first runs
+    // syncfs before fstat.
+    int CheckFilesystem(int disk_index, bool sync_first) const;
+    // Heartbeat: once every root is fenced, latch the drain and hand pending
+    // offload work back.
     void ApplyDiskFence();
+    // Heartbeat, while some roots are still healthy: withdraw the fenced
+    // roots' replicas from the master and report the remaining capacity.
+    void ApplyPartialDiskFence();
+    void ReportHealthyCapacity();
     // Heartbeat, while draining_: unmount until the master acknowledges it
     // (the master treats an already-unmounted segment as success).
     void UnmountLocalDiskIfPending();
@@ -626,9 +634,17 @@ class FileStorage {
     std::atomic<bool> draining_{false};
     bool GUARDED_BY(offloading_mutex_) local_disk_unmounted_{false};
 
-    // Set on the first disk failure retry cannot fix; cleared only by a
-    // store restart. Reads and offload stop as soon as it is set.
+    // Set once a disk failure retry cannot fix has fenced every offload root;
+    // cleared only by a store restart. Reads and offload stop as soon as it is
+    // set. The storage backend keeps the per-root fences.
     std::atomic<bool> disk_fenced_{false};
+    std::atomic<size_t> fenced_roots_{0};
+    // A root was fenced, or the last withdrawal ran out of time: the next
+    // heartbeat runs at once and withdraws.
+    std::atomic<bool> disk_withdrawal_pending_{false};
+    // Value of fenced_roots_ in the last capacity the master accepted. Only
+    // touched by the heartbeat.
+    size_t reported_fenced_roots_ = 0;
     // The offload roots (storage_filepath may list several disks), each held
     // open for CheckFilesystem; fd is -1 where the open failed.
     struct DiskRoot {
@@ -636,12 +652,16 @@ class FileStorage {
         int fd;
     };
     std::vector<DiskRoot> disk_roots_;
-    // One filesystem check runs at a time; a failure that arrives during it
-    // is queued for the running thread to check next.
+    // One filesystem check runs at a time on each root; a failure that arrives
+    // during it is queued for the running thread to check next. Indexed in
+    // lockstep with disk_roots_.
+    struct FilesystemCheckState {
+        bool running = false;
+        std::optional<DiskFailure> queued;
+    };
     Mutex filesystem_check_mutex_;
-    bool GUARDED_BY(filesystem_check_mutex_) filesystem_check_running_{false};
-    std::optional<DiskFailure> GUARDED_BY(filesystem_check_mutex_)
-        queued_disk_failure_;
+    std::vector<FilesystemCheckState> GUARDED_BY(filesystem_check_mutex_)
+        filesystem_checks_;
     // Test-only replacement for CheckFilesystem; returns errno.
     std::function<int(bool sync_first)> test_filesystem_check_;
 

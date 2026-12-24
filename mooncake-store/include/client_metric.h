@@ -531,7 +531,8 @@ struct SsdMetric {
                                     "SSD total latency quantiles (us)",
                                     {0.5, 0.9, 0.99}, labels),
           ssd_disk_fenced("mooncake_ssd_disk_fenced",
-                          "1 after a disk failure fenced the SSD tier", labels),
+                          "SSD offload directories fenced by a disk failure",
+                          labels),
           start_time_(std::chrono::steady_clock::now()) {}
 
     ylt::metric::counter_t ssd_read_bytes;

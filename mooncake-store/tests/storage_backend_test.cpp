@@ -7435,9 +7435,10 @@ TEST_F(StorageBackendTest, BucketBackendReportsUringReadErrno) {
     BucketStorageBackend storage_backend(config, bucket_config);
     ASSERT_TRUE(storage_backend.Init().has_value());
     std::vector<std::pair<int, std::string>> reported;
-    storage_backend.SetDiskErrorObserver([&reported](int err, const char* op) {
-        reported.emplace_back(err, op);
-    });
+    storage_backend.SetDiskErrorObserver(
+        [&reported](int err, const char* op, int) {
+            reported.emplace_back(err, op);
+        });
 
     const std::string key = "uring_errno_key";
     std::string value(kValueSize, 'u');
@@ -8390,9 +8391,10 @@ TEST_F(StorageBackendTest, BucketBackendReportsFailedSyscallErrno) {
     BucketBackendConfig bucket_config;
     BucketStorageBackend storage_backend(config, bucket_config);
     std::vector<std::pair<int, std::string>> reported;
-    storage_backend.SetDiskErrorObserver([&reported](int err, const char* op) {
-        reported.emplace_back(err, op);
-    });
+    storage_backend.SetDiskErrorObserver(
+        [&reported](int err, const char* op, int) {
+            reported.emplace_back(err, op);
+        });
 
     std::unordered_map<std::string, std::string> data;
     std::vector<std::string> keys;
@@ -8599,6 +8601,119 @@ TEST_F(StorageBackendTest, MultiDiskInitRecoversKeysFromEveryDisk) {
             EXPECT_TRUE(exists.value()) << "key lost after restart: " << key;
         }
     }
+}
+
+// Fencing one directory stops its reads, writes and scans only. Withdrawing it
+// keeps a bucket the handler refuses, and frees the others for a new offload.
+TEST_F(StorageBackendTest, MultiDiskFenceStopsOnlyTheFencedDisk) {
+    const std::string disk0 = data_path + "/disk0";
+    const std::string disk1 = data_path + "/disk1";
+    fs::create_directories(disk0);
+    fs::create_directories(disk1);
+    FileStorageConfig config;
+    config.storage_filepath = disk0 + "," + disk1;
+    BucketBackendConfig bucket_config;
+    bucket_config.max_total_size_per_disk = {32 * 1024 * 1024,
+                                             64 * 1024 * 1024};
+    bucket_config.bucket_size_limit = 16 * 1024 * 1024;
+    bucket_config.eviction_policy = BucketEvictionPolicy::FIFO;
+    bucket_config.bucket_keys_limit = 1;
+    BucketStorageBackend backend(config, bucket_config);
+    std::vector<int> failed_disks;
+    backend.SetDiskErrorObserver([&](int, const char*, int disk_index) {
+        failed_disks.push_back(disk_index);
+    });
+    ASSERT_TRUE(backend.Init());
+
+    std::set<std::string> on_disk0, on_disk1;
+    for (int i = 0; i < 6; ++i) {
+        const std::string key = "k" + std::to_string(i);
+        auto bucket_id = OffloadOneKey(backend, key, 4096);
+        ASSERT_TRUE(bucket_id);
+        const auto file = std::to_string(*bucket_id) + ".bucket";
+        (fs::exists(fs::path(disk0) / file) ? on_disk0 : on_disk1).insert(key);
+    }
+    ASSERT_EQ(on_disk0.size(), 3u);
+    ASSERT_EQ(on_disk1.size(), 3u);
+    auto load = [&](const std::string& key) {
+        std::string buffer(4096, '\0');
+        std::unordered_map<std::string, Slice> batch{
+            {key, Slice{buffer.data(), buffer.size()}}};
+        return backend.BatchLoad(batch);
+    };
+    auto scan = [&] {
+        std::set<std::string> scanned;
+        backend.ResetScanIterator();
+        EXPECT_TRUE(backend.ScanMeta([&](const std::vector<std::string>& keys,
+                                         std::vector<StorageObjectMetadata>&) {
+            scanned.insert(keys.begin(), keys.end());
+            return ErrorCode::OK;
+        }));
+        return scanned;
+    };
+
+    // An error names the directory it came from.
+    for (const auto& entry : fs::directory_iterator(disk1)) {
+        if (entry.path().extension() != ".bucket") continue;
+        const auto moved = entry.path().string() + ".moved";
+        const auto original = entry.path();
+        fs::rename(original, moved);
+        for (const auto& key : on_disk1) (void)load(key);
+        fs::rename(moved, original);
+        break;
+    }
+    EXPECT_EQ(failed_disks, std::vector<int>{1});
+
+    EXPECT_EQ(backend.GetHealthyCapacity(), config.total_size_limit);
+    EXPECT_FALSE(backend.FenceDisk(2));
+    EXPECT_TRUE(backend.FenceDisk(0));
+    EXPECT_FALSE(backend.FenceDisk(0));
+    EXPECT_EQ(backend.GetHealthyCapacity(), 64 * 1024 * 1024);
+    for (const auto& key : on_disk0) {
+        auto loaded = load(key);
+        ASSERT_FALSE(loaded);
+        EXPECT_EQ(loaded.error(), ErrorCode::FILE_READ_FAIL);
+    }
+    for (const auto& key : on_disk1) EXPECT_TRUE(load(key)) << key;
+    EXPECT_EQ(scan(), on_disk1);
+    const int files_on_disk0 = CountMetaFiles(disk0);
+    for (int i = 0; i < 2; ++i) {
+        const std::string key = "after_fence" + std::to_string(i);
+        ASSERT_TRUE(OffloadOneKey(backend, key, 4096));
+        on_disk1.insert(key);
+    }
+    EXPECT_EQ(CountMetaFiles(disk0), files_on_disk0);
+
+    const std::string refused = *on_disk0.begin();
+    std::set<std::string> withdrawn;
+    const auto no_deadline = std::chrono::steady_clock::time_point::max();
+    EXPECT_FALSE(backend.WithdrawFencedDisks(
+        [&](const std::vector<std::string>& keys)
+            -> tl::expected<void, ErrorCode> {
+            if (keys.front() == refused) {
+                return tl::make_unexpected(ErrorCode::RPC_FAIL);
+            }
+            withdrawn.insert(keys.begin(), keys.end());
+            return {};
+        },
+        no_deadline));
+    EXPECT_EQ(withdrawn.size(), 2u);
+    EXPECT_TRUE(backend.GetObjectDataSize(refused).has_value());
+    EXPECT_FALSE(backend.WithdrawFencedDisks(
+        [&](const std::vector<std::string>& keys)
+            -> tl::expected<void, ErrorCode> {
+            withdrawn.insert(keys.begin(), keys.end());
+            return {};
+        },
+        no_deadline));
+    EXPECT_EQ(withdrawn, on_disk0);
+    EXPECT_FALSE(backend.GetObjectDataSize(refused).has_value());
+    EXPECT_EQ(CountMetaFiles(disk0), files_on_disk0);  // files are left alone
+
+    // A withdrawn key can be offloaded again, to the healthy disk.
+    ASSERT_TRUE(OffloadOneKey(backend, refused, 4096));
+    EXPECT_TRUE(load(refused));
+    EXPECT_EQ(CountMetaFiles(disk0), files_on_disk0);
 }
 
 TEST_F(StorageBackendTest, MultiDiskRoundRobinSpreadsWritesEvenly) {
@@ -9907,7 +10022,7 @@ TEST_F(StorageBackendTest, StreamReportsWriteErrnoToDiskObserver) {
             BucketStorageBackend backend(config, BucketBackendConfig{});
             if (!backend.Init()) _exit(1);
             std::vector<std::pair<int, std::string>> reported;
-            backend.SetDiskErrorObserver([&](int err, const char* op) {
+            backend.SetDiskErrorObserver([&](int err, const char* op, int) {
                 reported.emplace_back(err, op);
             });
             struct rlimit limit;
@@ -9938,7 +10053,7 @@ TEST_F(StorageBackendTest, StreamReportsSyncErrnoButNotWriterCancellation) {
     ASSERT_TRUE(backend.Init());
     std::vector<std::pair<int, std::string>> reported;
     backend.SetDiskErrorObserver(
-        [&](int err, const char* op) { reported.emplace_back(err, op); });
+        [&](int err, const char* op, int) { reported.emplace_back(err, op); });
     auto result = backend.OffloadStream(
         "sync-failure", 4096,
         [](int fd, uint64_t, uint64_t) -> tl::expected<void, ErrorCode> {
