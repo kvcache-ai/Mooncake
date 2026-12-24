@@ -597,7 +597,7 @@ TEST_F(P2PRealClientTest, ColdMetadataRequiresPeerOptIn) {
     EXPECT_EQ(clients_[0]->batchIsExist(keys), (std::vector<int>{1, 1, 0, 1}));
     EXPECT_EQ(clients_[0]->isExist("cold"), 1);
     const auto before_size = storage->ReadCounts().second;
-    EXPECT_EQ(clients_[0]->getSize("cold"), toInt(ErrorCode::OBJECT_NOT_FOUND));
+    EXPECT_EQ(clients_[0]->getSize("cold"), toInt(ErrorCode::NOT_IMPLEMENTED));
     EXPECT_EQ(storage->ReadCounts().second, before_size);
     EXPECT_TRUE(clients_[0]->get_replica_desc("cold").empty());
 
@@ -759,14 +759,15 @@ TEST_F(P2PRealClientTest, ColdBatchPreservesOrdinaryErrorsAndReadDestinations) {
             WaitForOrdinaryRemoval(service->GetMasterClient(), cold_keys[i]));
     }
     const auto miss = toInt(ErrorCode::OBJECT_NOT_FOUND);
+    const auto failed_query = toInt(ErrorCode::RPC_FAIL);
     EXPECT_EQ(client.batchIsExist({"query_fail", "good", "get_fail", "missing",
                                    "ready_0", "good"}),
-              (std::vector<int>{0, 1, 1, 0, 1, 1}));
+              (std::vector<int>{failed_query, 1, 1, 0, 1, 1}));
     const auto reads_before_size = storage->ReadCounts().second;
-    EXPECT_EQ(client.getSize("query_fail"), miss);
-    EXPECT_EQ(client.getSize("get_fail"), miss);
+    EXPECT_EQ(client.getSize("query_fail"), failed_query);
+    EXPECT_EQ(client.getSize("get_fail"), toInt(ErrorCode::NOT_IMPLEMENTED));
     EXPECT_EQ(storage->ReadCounts().second, reads_before_size);
-    const auto owned = client.batch_get_buffer(
+    auto owned = client.batch_get_buffer(
         {"query_fail", "good", "get_fail", "missing", "ready_0", "good"});
     ASSERT_EQ(owned.size(), 6u);
     EXPECT_EQ(owned[0], nullptr);
@@ -787,14 +788,16 @@ TEST_F(P2PRealClientTest, ColdBatchPreservesOrdinaryErrorsAndReadDestinations) {
         std::memset(buffer->ptr(), 0x5a, buffer->size());
     }
     const auto into = client.batch_get_into_multi_buffers(
-        {"get_fail", "good", "ready_0", "good"},
+        {"get_fail", "good", "ready_0", "good", "missing"},
         {{failed->ptr()},
          {first->ptr(), second->ptr()},
          {ordinary->ptr()},
-         {short_buffer->ptr()}},
-        {{160}, {64, 160}, {1}, {64}}, false);
-    EXPECT_EQ(into, (std::vector<int>{miss, 128,
-                                      toInt(ErrorCode::INVALID_PARAMS), miss}));
+         {short_buffer->ptr()},
+         {failed->ptr()}},
+        {{160}, {64, 160}, {1}, {64}, {160}}, false);
+    const auto invalid = toInt(ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(into, (std::vector<int>{toInt(ErrorCode::RPC_FAIL), 128, invalid,
+                                      invalid, miss}));
     ExpectSentinel(*failed);
     ExpectSentinel(*short_buffer);
     ExpectSentinel(*ordinary);
@@ -809,9 +812,23 @@ TEST_F(P2PRealClientTest, ColdBatchPreservesOrdinaryErrorsAndReadDestinations) {
     EXPECT_EQ(
         client.batch_get_into_multi_buffers(
             {"good"}, {{first->ptr(), unknown.data()}}, {{64, 64}}, false),
-        (std::vector<int>{miss}));
+        (std::vector<int>{invalid}));
     ExpectSentinel(*first);
     EXPECT_EQ(unknown, std::string(64, 'z'));
+
+    const auto& pool = service->local_buffer_allocator_;
+    owned.clear();
+    ordinary.reset();
+    short_buffer.reset();
+    failed.reset();
+    second.reset();
+    first.reset();
+    auto held = pool->allocate(pool->size());
+    ASSERT_TRUE(held);
+    const auto without_handle = service->BatchGet({"good"});
+    ASSERT_EQ(without_handle.size(), 1u);
+    EXPECT_EQ(without_handle[0],
+              tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE));
 
     const auto metrics = service->kvcs_peer_->Metrics();
     EXPECT_NE(metrics.find("p2p_kvcs_cold_read_copy_lock_wait_ns_count 3\n"),
@@ -932,7 +949,8 @@ TEST_F(P2PRealClientTest, ColdWriteRecoversWhileReadTrialStillDrains) {
     EXPECT_TRUE(WaitForColdCondition([&] {
         const auto result = peer.Read({key});
         if (storage->ReadCounts().second == 0) return false;
-        EXPECT_EQ(result.at(0), tl::make_unexpected(ErrorCode::RPC_FAIL));
+        EXPECT_EQ(result.at(0),
+                  tl::make_unexpected(ErrorCode::OPERATION_TIMEOUT));
         return true;
     }));
     EXPECT_TRUE(metric_is("read_inflight", 1));
@@ -1010,6 +1028,7 @@ TEST_F(P2PRealClientTest, MultipartColdObjectCanBeRepairedByAnotherPeer) {
         EXPECT_EQ(dropped, 1u);
     }
     EXPECT_EQ(clients_[0]->isExist(key), 0);
+    EXPECT_EQ(clients_[0]->getSize(key), toInt(ErrorCode::OBJECT_NOT_FOUND));
     EXPECT_EQ(clients_[0]->get_buffer(key), nullptr);
     ASSERT_EQ(clients_[0]->put(key, value, local), 0);
     ASSERT_TRUE(storage->WaitForValue(tail));
@@ -1053,7 +1072,7 @@ TEST_F(P2PRealClientTest, ColdTimeoutDoesNotWriteToReusedHostBuffer) {
     }
     storage->ReleaseGet();
     EXPECT_EQ(result.get(),
-              (std::vector<int64_t>{5, toInt(ErrorCode::OBJECT_NOT_FOUND)}));
+              (std::vector<int64_t>{5, toInt(ErrorCode::OPERATION_TIMEOUT)}));
     EXPECT_EQ(std::memcmp(ordinary->ptr(), "ready", 5), 0);
     ASSERT_TRUE(storage->WaitForGetCompletion());
     EXPECT_EQ(
@@ -1109,9 +1128,10 @@ TEST_F(P2PRealClientTest, QueuedColdReadTimeoutsDoNotTripCircuit) {
     EXPECT_EQ(PeerPhaseCount(pending, "get", "read_timeout_drain"), 0);
     EXPECT_EQ(PeerPhaseCount(pending, "exists", "read_queue_wait"), 0);
     storage->ReleaseGet();
-    const auto failure = tl::make_unexpected(ErrorCode::RPC_FAIL);
-    EXPECT_EQ(active.get().at(0), failure);
-    EXPECT_EQ(queued1.get().at(0), failure);
+    const auto timeout_error =
+        tl::make_unexpected(ErrorCode::OPERATION_TIMEOUT);
+    EXPECT_EQ(active.get().at(0), timeout_error);
+    EXPECT_EQ(queued1.get().at(0), timeout_error);
     ASSERT_TRUE(WaitForColdCondition([&] {
         return PeerPhaseCount(peer.Metrics(), "get", "read_timeout_drain") == 1;
     }));
@@ -1127,7 +1147,8 @@ TEST_F(P2PRealClientTest, QueuedColdReadTimeoutsDoNotTripCircuit) {
         storage->failed_get_size = value.size();
     }
     for (int i = 0; i < 3; ++i) {
-        EXPECT_EQ(peer.Read({key}).at(0), failure);
+        EXPECT_EQ(peer.Read({key}).at(0),
+                  tl::make_unexpected(ErrorCode::RPC_FAIL));
     }
     EXPECT_TRUE(metric_is("circuit_opened_total", 1));
 }

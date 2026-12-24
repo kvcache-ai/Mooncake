@@ -2719,22 +2719,36 @@ std::vector<tl::expected<ResultT, ErrorCode>> P2PClientService::BatchGetImpl(
                     }
                 }
                 if (!miss_keys.empty()) {
-                    // The peer owns all worker destinations. Only copy after
-                    // a complete read; cold failures leave the ordinary miss.
                     auto cold = kvcs_peer_->Read(miss_keys);
+                    ErrorCode first_error = ErrorCode::OK;
+                    const auto fail = [&](size_t i, ErrorCode error) {
+                        results[i] = tl::make_unexpected(error);
+                        if (first_error == ErrorCode::OK &&
+                            error != ErrorCode::OBJECT_NOT_FOUND) {
+                            first_error = error;
+                        }
+                    };
                     for (size_t j = 0; j < miss_indices.size(); ++j) {
-                        if (IsLocalService()) break;
-                        if (j >= cold.size() || !cold[j] || !*cold[j]) continue;
-                        const auto& bytes = **cold[j];
-                        if (bytes.empty() || bytes.size() > INT64_MAX) continue;
                         const auto i = miss_indices[j];
+                        if (!cold[j]) {
+                            fail(i, cold[j].error());
+                            continue;
+                        }
+                        if (IsLocalService()) {
+                            fail(i, ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+                            continue;
+                        }
+                        if (!*cold[j] || (**cold[j]).empty() ||
+                            (**cold[j]).size() > INT64_MAX) {
+                            fail(i, ErrorCode::INVALID_READ);
+                            continue;
+                        }
+                        const auto& bytes = **cold[j];
                         ReadTaskHandle handle;
                         handle.data_size = static_cast<int64_t>(bytes.size());
                         auto slices = prepare_cold(i, bytes.size(), handle);
                         if (!slices) {
-                            VLOG(1)
-                                << "Cannot prepare cold read destination, key="
-                                << keys[i] << ", error=" << slices.error();
+                            fail(i, slices.error());
                             continue;
                         }
                         using Clock = std::chrono::steady_clock;
@@ -2743,7 +2757,10 @@ std::vector<tl::expected<ResultT, ErrorCode>> P2PClientService::BatchGetImpl(
                         {
                             std::lock_guard lock(host_buffers_mutex_);
                             lock_wait = Clock::now() - wait_start;
-                            if (!IsHostMemoryLocked(*slices)) continue;
+                            if (!IsHostMemoryLocked(*slices)) {
+                                fail(i, ErrorCode::INVALID_PARAMS);
+                                continue;
+                            }
                             const auto* src = bytes.data();
                             const auto copy_start = Clock::now();
                             for (const auto& slice : *slices) {
@@ -2755,6 +2772,12 @@ std::vector<tl::expected<ResultT, ErrorCode>> P2PClientService::BatchGetImpl(
                         kvcs_peer_->RecordReadCopy(lock_wait, copy_time);
                         handles[i] = std::move(handle);
                         results[i] = extract(*handles[i]);
+                    }
+                    if (first_error != ErrorCode::OK) {
+                        LOG_EVERY_N(WARNING, 100)
+                            << "P2P KVCS BatchGet failed, first_error="
+                            << first_error
+                            << ", cold_keys=" << miss_keys.size();
                     }
                 }
             }
@@ -3499,12 +3522,26 @@ std::vector<tl::expected<bool, ErrorCode>> P2PClientService::BatchIsExist(
         }
         if (!cold_keys.empty()) {
             const auto cold = kvcs_peer_->CheckExists(cold_keys);
-            if (!IsLocalService()) {
-                for (size_t j = 0; j < cold_indices.size(); ++j) {
-                    if (j < cold.size() && cold[j] && *cold[j]) {
-                        results[cold_indices[j]] = true;
-                    }
+            ErrorCode first_error = ErrorCode::OK;
+            for (size_t j = 0; j < cold_indices.size(); ++j) {
+                auto& result = results[cold_indices[j]];
+                if (!cold[j]) {
+                    const auto error = cold[j].error();
+                    if (error != ErrorCode::OBJECT_NOT_FOUND)
+                        result = tl::make_unexpected(error);
+                } else if (IsLocalService()) {
+                    result = tl::make_unexpected(
+                        ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+                } else {
+                    result = *cold[j];
                 }
+                if (!result && first_error == ErrorCode::OK)
+                    first_error = result.error();
+            }
+            if (first_error != ErrorCode::OK) {
+                LOG_EVERY_N(WARNING, 100)
+                    << "P2P KVCS BatchIsExist failed, first_error="
+                    << first_error << ", cold_keys=" << cold_keys.size();
             }
         }
     }
@@ -3530,10 +3567,18 @@ tl::expected<uint64_t, ErrorCode> P2PClientService::GetObjectSize(
         if (routes.error() == ErrorCode::OBJECT_NOT_FOUND &&
             !IsLocalService() && kvcs_peer_->IsEnabled()) {
             const auto cold = kvcs_peer_->LookupSizes({key});
-            if (!IsLocalService() && !cold.empty() && cold.front() &&
-                *cold.front() != 0) {
-                return *cold.front();
+            const auto error = cold.empty()    ? ErrorCode::INTERNAL_ERROR
+                               : !cold.front() ? cold.front().error()
+                               : IsLocalService()
+                                   ? ErrorCode::UNAVAILABLE_IN_CURRENT_MODE
+                                   : ErrorCode::OK;
+            if (error == ErrorCode::OK) return *cold.front();
+            if (error != ErrorCode::OBJECT_NOT_FOUND &&
+                error != ErrorCode::NOT_IMPLEMENTED) {
+                LOG_EVERY_N(WARNING, 100)
+                    << "P2P KVCS GetObjectSize failed, error=" << error;
             }
+            return tl::make_unexpected(error);
         }
         return tl::make_unexpected(routes.error());
     }

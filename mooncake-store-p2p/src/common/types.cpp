@@ -74,6 +74,7 @@ const std::string& toString(ErrorCode errorCode) noexcept {
         {ErrorCode::DATA_COPY_FAILED, "DATA_COPY_FAILED"},
         {ErrorCode::SHUTTING_DOWN, "SHUTTING_DOWN"},
         {ErrorCode::ASYNC_ENQUEUE_FAILED, "ASYNC_ENQUEUE_FAILED"},
+        {ErrorCode::OPERATION_TIMEOUT, "OPERATION_TIMEOUT"},
     };
 
     auto it = errorCodeMap.find(errorCode);

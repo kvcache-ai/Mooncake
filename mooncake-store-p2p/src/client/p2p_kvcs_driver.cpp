@@ -525,7 +525,8 @@ class NativeDriver final : public P2PKvcsDriver {
                   result == ErrorCode::OBJECT_ALREADY_EXISTS) &&
                  part.result != ErrorCode::OK) ||
                 (result == ErrorCode::RPC_FAIL &&
-                 part.result == ErrorCode::TRANSFER_FAIL)) {
+                 (part.result == ErrorCode::OPERATION_TIMEOUT ||
+                  part.result == ErrorCode::TRANSFER_FAIL))) {
                 result = part.result;
             }
         }
@@ -643,6 +644,22 @@ class NativeDriver final : public P2PKvcsDriver {
             << ", batch_keys=" << count;
     }
 
+    static ErrorCode ReadItemError(int status) {
+        switch (status) {
+            case -ENOENT:
+                return ErrorCode::OBJECT_NOT_FOUND;
+            case -ETIMEDOUT:
+                return ErrorCode::OPERATION_TIMEOUT;
+            case -EIO:
+                return ErrorCode::TRANSFER_FAIL;
+            case -ENODEV:
+            case -EAGAIN:
+                return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+            default:
+                return ErrorCode::RPC_FAIL;
+        }
+    }
+
     void ReadBatch(Batch& batch, const char* const* keys, Deadline deadline) {
         std::array<kvcs_ll_get_item_t, kMaxBatchKeys> items;
         std::array<void*, kMaxBatchKeys> buffers;
@@ -672,27 +689,27 @@ class NativeDriver final : public P2PKvcsDriver {
         if (rc != 0) {
             LogSdkFailure("GET", rc, batch.count);
             if (rc == -ETIMEDOUT)
-                SetBatchResult(batch, ErrorCode::TRANSFER_FAIL);
+                SetBatchResult(batch, ErrorCode::OPERATION_TIMEOUT);
             return;
         }
         for (int i = 0; i < batch.count; ++i) {
             auto& part = batch.parts[i];
-            if (statuses[i] < 0 && statuses[i] != -ENOENT) {
-                LogSdkFailure("GET item", statuses[i], batch.count);
+            const auto status = statuses[i];
+            if (status < 0 && status != -ENOENT) {
+                LogSdkFailure("GET item", status, batch.count);
             }
-            if (statuses[i] == -ETIMEDOUT) {
-                // A completed SDK timeout is distinct from missing admission.
-                part.result = ErrorCode::TRANSFER_FAIL;
+            if (status == -ETIMEDOUT) {
+                part.result = ErrorCode::OPERATION_TIMEOUT;
             } else if (Clock::now() >= deadline) {
                 continue;
-            } else if (statuses[i] == static_cast<int>(part.size) &&
+            } else if (status == static_cast<int>(part.size) &&
                        lengths[i] == part.size) {
                 if (scratch[i]) CopyPart(part, scratch[i].get(), true);
                 if (Clock::now() < deadline) part.result = ErrorCode::OK;
-            } else if (statuses[i] == -ENOENT) {
-                part.result = ErrorCode::OBJECT_NOT_FOUND;
-            } else if (statuses[i] == -ENOSPC || statuses[i] > 0) {
+            } else if (status == -ENOSPC || status > 0) {
                 part.result = ErrorCode::INVALID_READ;
+            } else if (status < 0) {
+                part.result = ReadItemError(status);
             }
         }
     }
@@ -766,15 +783,14 @@ class NativeDriver final : public P2PKvcsDriver {
                 const int status = statuses[i];
                 if (status == 0 || ctx.received[i]) continue;
                 auto& part = ctx.batch.parts[i];
+                if (status < 0 && status != -ENOENT)
+                    LogSdkFailure("GET item", status, count);
                 if (status == -ETIMEDOUT) {
-                    part.result = ErrorCode::TRANSFER_FAIL;
+                    part.result = ErrorCode::OPERATION_TIMEOUT;
                 } else if (Clock::now() >= ctx.deadline) {
                     continue;
-                } else if (status == -ENOENT) {
-                    part.result = ErrorCode::OBJECT_NOT_FOUND;
                 } else if (status < 0) {
-                    LogSdkFailure("GET item", status, count);
-                    part.result = ErrorCode::RPC_FAIL;
+                    part.result = ReadItemError(status);
                 } else {
                     ctx.received[i] = true;
                     if (!data[i] || lengths[i] > kMaxValueSize ||
@@ -802,14 +818,11 @@ class NativeDriver final : public P2PKvcsDriver {
         sdk_call.Stop();
         if (rc != 0) LogSdkFailure("GET", rc, batch.count);
         if (rc == -ETIMEDOUT) {
-            SetBatchResult(batch, ErrorCode::TRANSFER_FAIL);
+            SetBatchResult(batch, ErrorCode::OPERATION_TIMEOUT);
         } else if (rc != 0 || context.bad_count) {
             SetBatchResult(batch, ErrorCode::RPC_FAIL);
         } else if (Clock::now() >= deadline) {
-            for (auto& part : batch.Items()) {
-                if (part.result != ErrorCode::TRANSFER_FAIL)
-                    part.result = ErrorCode::RPC_FAIL;
-            }
+            SetBatchResult(batch, ErrorCode::OPERATION_TIMEOUT);
         }
     }
 
@@ -829,19 +842,33 @@ class NativeDriver final : public P2PKvcsDriver {
         sdk_call.Stop();
         if (rc != batch.count) LogSdkFailure("Query", rc, batch.count);
         if (rc == -ETIMEDOUT) {
-            SetBatchResult(batch, ErrorCode::TRANSFER_FAIL);
+            SetBatchResult(batch, ErrorCode::OPERATION_TIMEOUT);
             return;
         }
         // A partial response cannot establish correspondence with input keys.
         if (rc != batch.count || Clock::now() >= deadline) return;
+        std::string_view first_failure;
+        bool failed = false;
         for (int i = 0; i < batch.count; ++i) {
             const auto& row = results.items[i];
-            if (std::strncmp(row.status, "ok", sizeof("ok")) == 0) {
+            const std::string_view status(
+                row.status, strnlen(row.status, sizeof(row.status)));
+            if (status == "ok") {
                 batch.parts[i].result = ErrorCode::OK;
-            } else if (std::strncmp(row.status, "not_found",
-                                    sizeof("not_found")) == 0) {
+            } else if (status == "not_found") {
                 batch.parts[i].result = ErrorCode::OBJECT_NOT_FOUND;
+            } else {
+                if (status == "invalid_argument") {
+                    batch.parts[i].result = ErrorCode::INVALID_KEY;
+                }
+                if (!failed) first_failure = status;
+                failed = true;
             }
+        }
+        if (failed) {
+            LOG_EVERY_N(WARNING, 100)
+                << "P2P KVCS SDK Query item failed: status=" << first_failure
+                << ", batch_keys=" << batch.count;
         }
     }
 

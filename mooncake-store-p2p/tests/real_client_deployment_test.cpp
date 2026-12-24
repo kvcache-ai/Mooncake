@@ -2322,6 +2322,12 @@ TEST_F(RealClientDeploymentTest, DummyGetIntoForwardsReadConfig) {
               value + std::string(64 - value.size(), 0x5a));
 }
 
+TEST(DummyBatchExistsTest, ReturnsRpcErrorsPerKey) {
+    DummyClient dummy;
+    EXPECT_EQ(dummy.batchIsExist({"one", "two"}),
+              std::vector<int>(2, toInt(ErrorCode::RPC_FAIL)));
+}
+
 TEST(DummyGetIntoTest, RejectsMalformedBatchReplies) {
     struct StubDummy : DummyClient {
         std::vector<int64_t> reply;

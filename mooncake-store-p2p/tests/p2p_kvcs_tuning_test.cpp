@@ -76,7 +76,8 @@ constexpr int64_t kDataValueSize = 4 * 1024 * 1024;
 using QueryResult = ErrorCode;
 const std::vector<ErrorCode> kSuccess{ErrorCode::OK};
 const std::vector<ErrorCode> kExpired{ErrorCode::RPC_FAIL};
-const std::vector<ErrorCode> kSdkTimeout{ErrorCode::TRANSFER_FAIL};
+const std::vector<ErrorCode> kSdkReadTimeout{ErrorCode::OPERATION_TIMEOUT};
+const std::vector<ErrorCode> kSdkPutTimeout{ErrorCode::TRANSFER_FAIL};
 constexpr auto kUnknown = ErrorCode::RPC_FAIL;
 constexpr auto kNotFound = ErrorCode::OBJECT_NOT_FOUND;
 
@@ -266,18 +267,19 @@ TEST_F(P2PKvcsTuningTest, QueryReportsPresenceWithNoSizes) {
     ASSERT_NO_FATAL_FAILURE(ObserveFake(RTLD_NOLOAD));
     const std::string max_key(256, 'k');
     sdk_->query_responses = {{"absent", "not_found"},
-                             {"incomplete", "incomplete"},
-                             {"error", "error"},
+                             {"incomplete", "invalid_argument"},
+                             {"error", "unavailable"},
                              {"unknown", "not_found_suffix"}};
     const auto result = (*driver)->Query(
         {"object.part_1", "", "root", "absent", "incomplete", "error", "other",
          std::string(257, 'k'), std::string("a\0b", 3), "unknown", max_key,
          "object.part_1"},
         std::chrono::steady_clock::now() + 5s);
-    EXPECT_EQ(result, (std::vector<QueryResult>{
-                          ErrorCode::OK, kUnknown, ErrorCode::OK, kNotFound,
-                          kUnknown, kUnknown, ErrorCode::OK, kUnknown, kUnknown,
-                          kUnknown, ErrorCode::OK, ErrorCode::OK}));
+    EXPECT_EQ(result,
+              (std::vector<QueryResult>{
+                  ErrorCode::OK, kUnknown, ErrorCode::OK, kNotFound,
+                  ErrorCode::INVALID_KEY, kUnknown, ErrorCode::OK, kUnknown,
+                  kUnknown, kUnknown, ErrorCode::OK, ErrorCode::OK}));
     EXPECT_EQ(sdk_->query_keys,
               (std::vector<std::vector<std::string>>{
                   {"object.part_1", "root", "absent", "incomplete"},
@@ -300,7 +302,7 @@ TEST_F(P2PKvcsTuningTest, QueryRejectsPartialAndFailedBatches) {
     sdk_->batch_return[BatchOp::kQuery] = -ETIMEDOUT;
     EXPECT_EQ((*driver)->Query({"absent", "hit"},
                                std::chrono::steady_clock::now() + 5s),
-              std::vector<QueryResult>(2, ErrorCode::TRANSFER_FAIL));
+              std::vector<QueryResult>(2, ErrorCode::OPERATION_TIMEOUT));
     (*driver)->StopAdmission();
     EXPECT_EQ(
         (*driver)->Query({"absent"}, std::chrono::steady_clock::now() + 5s),
@@ -410,15 +412,15 @@ TEST_F(P2PKvcsTuningTest, DataOperationsPreserveStatusAndExactReadLength) {
                            {"object.part_1", {-ETIMEDOUT, 0}}};
     EXPECT_EQ((*driver)->Get(io, deadline),
               std::vector<ErrorCode>{ErrorCode::INVALID_READ});
-    EXPECT_EQ((*driver)->Get(SplitObject(buffer), deadline), kSdkTimeout);
+    EXPECT_EQ((*driver)->Get(SplitObject(buffer), deadline), kSdkReadTimeout);
     sdk_->put_statuses = {{"object", -EEXIST},
                           {"object.part_0", -EEXIST},
                           {"object.part_1", -ETIMEDOUT}};
     EXPECT_EQ((*driver)->Put(io, deadline),
               std::vector<ErrorCode>{ErrorCode::OBJECT_ALREADY_EXISTS});
-    EXPECT_EQ((*driver)->Put(SplitObject(buffer), deadline), kSdkTimeout);
+    EXPECT_EQ((*driver)->Put(SplitObject(buffer), deadline), kSdkPutTimeout);
     sdk_->batch_return[BatchOp::kPut] = -ETIMEDOUT;
-    EXPECT_EQ((*driver)->Put(io, deadline), kSdkTimeout);
+    EXPECT_EQ((*driver)->Put(io, deadline), kSdkPutTimeout);
     EXPECT_EQ((*driver)->Put(io, P2PKvcsDriver::Deadline::min()), kExpired);
     EXPECT_EQ((*driver)->Get(io, P2PKvcsDriver::Deadline::min()), kExpired);
     ExpectBatches(BatchOp::kPut, {1, 1, 2});
@@ -427,7 +429,7 @@ TEST_F(P2PKvcsTuningTest, DataOperationsPreserveStatusAndExactReadLength) {
 
 TEST_F(P2PKvcsTuningTest, CallbackGetUsesActualLengthAndOrderedOutcomes) {
     ASSERT_NO_FATAL_FAILURE(UseSingleWorkerWindows());
-    ASSERT_EQ(setenv("MOONCAKE_KVCS_READ_KEYS_PER_BATCH", "6", 1), 0);
+    ASSERT_EQ(setenv("MOONCAKE_KVCS_READ_KEYS_PER_BATCH", "8", 1), 0);
     auto driver = Create();
     ASSERT_TRUE(driver.has_value());
     ASSERT_NO_FATAL_FAILURE(ObserveFake(RTLD_NOLOAD));
@@ -435,23 +437,28 @@ TEST_F(P2PKvcsTuningTest, CallbackGetUsesActualLengthAndOrderedOutcomes) {
                            {"bad_length", {2, 1}},
                            {"timeout", {-ETIMEDOUT, 0}},
                            {"later", {7, 7}},
-                           {"inactive", {0, 0}}};
-    std::vector<std::string> values(6);
+                           {"inactive", {0, 0}},
+                           {"io_error", {-EIO, 0}},
+                           {"no_device", {-ENODEV, 0}}};
+    std::vector<std::string> values(8);
     EXPECT_EQ(
         (*driver)->ReadValues(
-            {"root", "missing", "bad_length", "timeout", "later", "inactive"},
+            {"root", "missing", "bad_length", "timeout", "later", "inactive",
+             "io_error", "no_device"},
             std::chrono::steady_clock::now() + 5s,
             [&](size_t i, std::span<const std::byte> data) {
                 values[i].assign(reinterpret_cast<const char*>(data.data()),
                                  data.size());
                 return ErrorCode::OK;
             }),
-        (std::vector<ErrorCode>{
-            ErrorCode::OK, kNotFound, ErrorCode::INVALID_READ,
-            ErrorCode::TRANSFER_FAIL, ErrorCode::OK, kUnknown}));
-    EXPECT_EQ(values,
-              (std::vector<std::string>{"xxx", "", "", "", "xxxxxxx", ""}));
-    ExpectBatches(BatchOp::kGet, {6});
+        (std::vector<ErrorCode>{ErrorCode::OK, kNotFound,
+                                ErrorCode::INVALID_READ,
+                                kSdkReadTimeout.front(), ErrorCode::OK,
+                                kUnknown, ErrorCode::TRANSFER_FAIL,
+                                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS}));
+    EXPECT_EQ(values, (std::vector<std::string>{"xxx", "", "", "", "xxxxxxx",
+                                                "", "", ""}));
+    ExpectBatches(BatchOp::kGet, {8});
 }
 
 TEST_F(P2PKvcsTuningTest, SubmittedDataOperationsDrainAfterDeadline) {
@@ -475,7 +482,7 @@ TEST_F(P2PKvcsTuningTest, SubmittedDataOperationsDrainAfterDeadline) {
     EXPECT_EQ(get.wait_until(deadline + 100ms), std::future_status::timeout);
     EXPECT_EQ(put.wait_until(deadline + 100ms), std::future_status::timeout);
     HoldBatches(false);
-    EXPECT_EQ(get.get(), kSdkTimeout);
+    EXPECT_EQ(get.get(), kSdkReadTimeout);
     EXPECT_EQ(put.get(), kExpired);
 }
 

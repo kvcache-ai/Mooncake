@@ -324,19 +324,30 @@ only after all parts are written or verified. The SDK's Query reports presence,
 not length. Exists checks the root for a single value and checks all parts for
 an object with a valid manifest. GetSize returns the manifest length for a
 multipart cold object only while all its parts are present. For a cold-only
-single value, GetSize reports a miss instead of reading the payload to measure
-it. Ordinary GetSize is unchanged. GET takes the actual length from the SDK
-for a single value and validates each part against the manifest for a multipart
-object. An incomplete object is a cache miss and a later committed business
+single value, GetSize returns `NOT_IMPLEMENTED` (-2) without reading the payload;
+Exists still returns true. Ordinary GetSize is unchanged. GET takes the actual
+length from the SDK for a single value and validates each part against the
+manifest for a multipart object. An incomplete object is a cache miss and a later committed business
 write can fill it in again. Objects from the draft random-name layout are not
 migrated.
 
 #### Read budgets and failure isolation
 
-Only a definitive ordinary miss is a cold candidate. If a cold operation fails
-or times out, the affected key remains a miss; ordinary results and errors do
-not change. The cold budget covers queue wait, Query, and GET, rather than
-recurring per batch or part. SDK completion can occur later, but SDK workers
+Only a definitive ordinary miss is a cold candidate. If KVCS is disabled or
+not attempted, ordinary results do not change. After a cold attempt, GET and
+GetSize return `OBJECT_NOT_FOUND` (-704) for a reported miss; Exists returns
+false (0). Other errors are returned per key by the integer-returning APIs,
+including Dummy batch Exists. The buffer-returning convenience APIs still use
+an empty result for failure. A cold deadline or explicit SDK timeout returns
+`OPERATION_TIMEOUT` (-1602); a circuit or stalled-read rejection returns
+`UNAVAILABLE_IN_CURRENT_MODE` (-1011). Staging budget exhaustion returns
+`BUFFER_OVERFLOW` (-10), a too-small or invalid Host destination returns
+`INVALID_PARAMS` (-600), and failure to allocate the final read handle returns
+`NO_AVAILABLE_HANDLE` (-200). SDK 1.0.2 Query `unavailable` returns `RPC_FAIL`
+(-900) because Query does not expose the underlying error code. Callers that
+previously treated every cold failure as a miss must handle negative errors;
+no RPC message format changes. The cold budget covers queue wait, Query, and
+GET, rather than recurring per batch or part. SDK completion can occur later, but SDK workers
 own their buffers and do not write into a caller destination. Only a complete,
 in-budget result is copied back by the caller. Up to eight callers with the
 same cold operation and ordered list of valid keys can share a queued or active

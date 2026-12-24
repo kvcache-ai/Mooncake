@@ -1560,8 +1560,9 @@ std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
         (*service)->Get(key, config, std::move(client_buffer_allocator));
     if (!result) {
         if (result.error() != ErrorCode::OBJECT_NOT_FOUND) {
-            LOG(ERROR) << "Get failed for key: " << key
-                       << " with error: " << toString(result.error());
+            LOG_EVERY_N(ERROR, 100)
+                << "Get failed for key: " << key
+                << " with error: " << toString(result.error());
         }
         return nullptr;
     }
@@ -1593,13 +1594,19 @@ RealClient::batch_get_buffer_internal(const std::vector<std::string>& keys,
 
     auto results = (*service)->BatchGet(keys, config);
 
+    ErrorCode first_error = ErrorCode::OK;
     for (size_t i = 0; i < keys.size(); ++i) {
         if (results[i]) {
             final_results[i] = results[i].value();
-        } else if (results[i].error() != ErrorCode::OBJECT_NOT_FOUND) {
-            LOG(ERROR) << "BatchGet failed for key '" << keys[i]
-                       << "': " << toString(results[i].error());
+        } else if (first_error == ErrorCode::OK &&
+                   results[i].error() != ErrorCode::OBJECT_NOT_FOUND) {
+            first_error = results[i].error();
         }
+    }
+    if (first_error != ErrorCode::OK) {
+        LOG_EVERY_N(ERROR, 100)
+            << "batch_get_buffer failed, first_error=" << first_error
+            << ", batch_keys=" << keys.size();
     }
 
     return final_results;
@@ -1627,7 +1634,8 @@ tl::expected<int64_t, ErrorCode> RealClient::get_into_internal(
 
     auto result = (*service)->Get(key, {buffer}, {size}, config);
     if (!result && result.error() != ErrorCode::OBJECT_NOT_FOUND) {
-        LOG(ERROR) << "Get failed, key=" << key << ", error=" << result.error();
+        LOG_EVERY_N(ERROR, 100)
+            << "Get failed, key=" << key << ", error=" << result.error();
     }
     return result;
 }
@@ -1717,8 +1725,10 @@ RealClient::batch_get_into_internal(const std::vector<std::string>& keys,
     auto results = (*service)->BatchGet(keys, all_buffers, all_sizes, config);
     for (size_t i = 0; i < results.size(); ++i) {
         if (!results[i] && results[i].error() != ErrorCode::OBJECT_NOT_FOUND) {
-            LOG(ERROR) << "BatchGet failed, key=" << keys[i]
-                       << ", error=" << results[i].error();
+            LOG_EVERY_N(ERROR, 100)
+                << __func__ << " failed, first_error=" << results[i].error()
+                << ", batch_keys=" << keys.size();
+            break;
         }
     }
     return results;
@@ -1775,8 +1785,10 @@ RealClient::batch_get_into_multi_buffers_internal(
                                         prefer_alloc_in_same_node);
     for (size_t i = 0; i < results.size(); ++i) {
         if (!results[i] && results[i].error() != ErrorCode::OBJECT_NOT_FOUND) {
-            LOG(ERROR) << "BatchGet failed, key=" << keys[i]
-                       << ", error=" << results[i].error();
+            LOG_EVERY_N(ERROR, 100)
+                << __func__ << " failed, first_error=" << results[i].error()
+                << ", batch_keys=" << keys.size();
+            break;
         }
     }
     return results;
@@ -1805,8 +1817,8 @@ tl::expected<bool, ErrorCode> RealClient::isExist_internal(
     }
     auto result = (*service)->IsExist(key);
     if (!result) {
-        LOG(ERROR) << "isExist_internal failed" << ", key=" << key
-                   << ", error=" << result.error();
+        LOG_EVERY_N(ERROR, 100)
+            << "IsExist failed, key=" << key << ", error=" << result.error();
     }
     return result;
 }
@@ -1846,8 +1858,10 @@ std::vector<tl::expected<bool, ErrorCode>> RealClient::batchIsExist_internal(
     auto results = (*service)->BatchIsExist(keys);
     for (size_t i = 0; i < results.size(); ++i) {
         if (!results[i]) {
-            LOG(ERROR) << "BatchIsExist failed, key=" << keys[i]
-                       << ", error=" << results[i].error();
+            LOG_EVERY_N(ERROR, 100)
+                << "BatchIsExist failed, first_error=" << results[i].error()
+                << ", batch_keys=" << keys.size();
+            break;
         }
     }
     return results;
@@ -1866,9 +1880,10 @@ tl::expected<int64_t, ErrorCode> RealClient::getSize_internal(
     }
     auto result = (*service)->GetObjectSize(key);
     if (!result) {
-        if (result.error() != ErrorCode::OBJECT_NOT_FOUND) {
-            LOG(ERROR) << "GetObjectSize failed, key=" << key
-                       << ", error=" << result.error();
+        if (result.error() != ErrorCode::OBJECT_NOT_FOUND &&
+            result.error() != ErrorCode::NOT_IMPLEMENTED) {
+            LOG_EVERY_N(ERROR, 100) << "GetObjectSize failed, key=" << key
+                                    << ", error=" << result.error();
         }
         return tl::unexpected(result.error());
     }

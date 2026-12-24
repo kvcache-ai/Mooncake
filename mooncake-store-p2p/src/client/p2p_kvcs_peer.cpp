@@ -10,6 +10,7 @@
 #include <deque>
 #include <future>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <span>
 #include <sstream>
@@ -375,6 +376,7 @@ struct ReadLatencySample {
 bool BackendError(ErrorCode status) {
     return status != ErrorCode::OK && status != kMiss &&
            status != kUnavailable && status != ErrorCode::INVALID_KEY &&
+           status != ErrorCode::BUFFER_OVERFLOW &&
            status != ErrorCode::SHUTTING_DOWN;
 }
 
@@ -637,14 +639,13 @@ class ColdRuntime {
 
     bool CanTrial() const { return !trial_ && ColdClock::now() >= retry_at_; }
 
-    bool CanCall(Deadline deadline, bool trial, ReadJob* read = nullptr) {
+    ErrorCode AdmitIo(Deadline deadline, bool trial, ReadJob* read = nullptr) {
         std::lock_guard lock(mutex_);
-        if (closed_ || (open_ && !(trial && trial_)) ||
-            ColdClock::now() >= deadline) {
-            return false;
-        }
+        if (closed_) return ErrorCode::SHUTTING_DOWN;
+        if (ColdClock::now() >= deadline) return ErrorCode::OPERATION_TIMEOUT;
+        if (open_ && !(trial && trial_)) return kUnavailable;
         if (read) read->driver_started = true;
-        return true;
+        return ErrorCode::OK;
     }
 
     // Ignore completions from before the most recent circuit transition.
@@ -687,8 +688,10 @@ class ColdRuntime {
                                IoMetrics& stats, Result failure, Call call,
                                Measure measure, ReadJob* read = nullptr) {
         if (count == 0) return {};
-        if (!CanCall(deadline, trial, read))
-            return std::vector<Result>(count, failure);
+        const bool put = &stats == &metrics_->put;
+        const auto admission = AdmitIo(deadline, trial, read);
+        if (admission != ErrorCode::OK)
+            return std::vector<Result>(count, put ? failure : admission);
         const auto start = ColdClock::now();
         ++stats.calls;
         stats.items += count;
@@ -710,7 +713,10 @@ class ColdRuntime {
             const auto [status, bytes] = measure(results[i], i);
             stats.bytes += bytes;
             if (BackendError(status)) ++stats.errors;
-            if (status == ErrorCode::TRANSFER_FAIL) ++stats.timeouts;
+            if (status == ErrorCode::OPERATION_TIMEOUT ||
+                (put && status == ErrorCode::TRANSFER_FAIL)) {
+                ++stats.timeouts;
+            }
         }
         return results;
     }
@@ -849,8 +855,12 @@ class ColdRuntime {
             ++metrics_->read_buffer_rejected;
             return {};
         }
-        auto storage = std::make_shared<ReadStorage>(metrics_, size);
-        return std::shared_ptr<Bytes>(storage, &storage->bytes);
+        try {
+            auto storage = std::make_shared<ReadStorage>(metrics_, size);
+            return std::shared_ptr<Bytes>(storage, &storage->bytes);
+        } catch (const std::bad_alloc&) {
+            return {};
+        }
     }
 
     void GetObjects(const ReadJob& job, std::vector<ColdItem>& items) {
@@ -861,8 +871,9 @@ class ColdRuntime {
         for (size_t i = 0; i < items.size(); ++i) {
             auto& size = items[i].size;
             if (!size) continue;
-            if (!CanCall(job.deadline, job.trial)) {
-                size = tl::make_unexpected(ErrorCode::RPC_FAIL);
+            const auto admission = AdmitIo(job.deadline, job.trial);
+            if (admission != ErrorCode::OK) {
+                size = tl::make_unexpected(admission);
                 continue;
             }
             if (!*size) {
@@ -873,7 +884,7 @@ class ColdRuntime {
             auto& bytes = buffers[i];
             bytes = AllocateRead(**size);
             if (!bytes) {
-                size = tl::make_unexpected(kUnavailable);
+                size = tl::make_unexpected(ErrorCode::BUFFER_OVERFLOW);
                 continue;
             }
             ForParts(job.roots[i], **size,
@@ -903,8 +914,9 @@ class ColdRuntime {
                 }
                 metrics_->ObserveRead(job.purpose, ReadPhase::kAllocLock,
                                       acquired_at - waiting_since);
-                if (acquired_at >= job.deadline) return ErrorCode::RPC_FAIL;
-                if (!bytes) return kUnavailable;
+                if (acquired_at >= job.deadline)
+                    return ErrorCode::OPERATION_TIMEOUT;
+                if (!bytes) return ErrorCode::BUFFER_OVERFLOW;
                 std::copy(value.begin(), value.end(), bytes->begin());
                 return ErrorCode::OK;
             });
@@ -988,7 +1000,7 @@ class ColdRuntime {
                 // Close can claim the reply without reclaiming the SDK buffers.
                 if (active_read_) {
                     active_read_.reset();
-                    if (timeout) reply.error = ErrorCode::RPC_FAIL;
+                    if (timeout) reply.error = ErrorCode::OPERATION_TIMEOUT;
                     if (reply.error == ErrorCode::OK) {
                         job->reply.set_value(std::move(reply));
                     } else {
@@ -1405,7 +1417,16 @@ struct P2PKvcsPeer::Impl final : EventConsumer {
         const ReadLatencySample latency{*metrics_, purpose, start};
         auto& stats = purpose == ReadPurpose::kGet ? metrics_->data_read
                                                    : metrics_->lookup;
+        const char* op = purpose == ReadPurpose::kGet    ? "GET"
+                         : purpose == ReadPurpose::kSize ? "GetSize"
+                                                         : "Exists";
+        const auto log_failure = [&](ErrorCode status) {
+            LOG_EVERY_N(WARNING, 100)
+                << "P2P KVCS Peer " << op << " failed, error=" << status
+                << ", cold_keys=" << keys.size();
+        };
         const auto all = [&](ErrorCode status) {
+            log_failure(status);
             if (BackendError(status)) stats.errors += keys.size();
             return std::vector<Result>(keys.size(),
                                        tl::make_unexpected(status));
@@ -1429,7 +1450,7 @@ struct P2PKvcsPeer::Impl final : EventConsumer {
             for (const auto& key : keys) {
                 if (ColdClock::now() >= job->deadline) {
                     ++metrics_->read_timeouts;
-                    return all(ErrorCode::RPC_FAIL);
+                    return all(ErrorCode::OPERATION_TIMEOUT);
                 }
                 if (!ValidKey(key)) {
                     job->joinable = false;
@@ -1447,26 +1468,29 @@ struct P2PKvcsPeer::Impl final : EventConsumer {
             if (job->future.wait_until(job->deadline) !=
                 std::future_status::ready) {
                 runtime->ReadTimedOut(*job);
-                return all(ErrorCode::RPC_FAIL);
+                return all(ErrorCode::OPERATION_TIMEOUT);
             }
             const auto& reply = job->future.get();
             if (reply.error != ErrorCode::OK) return all(reply.error);
             std::vector<Result> results;
             results.reserve(keys.size());
+            ErrorCode first_error = ErrorCode::OK;
             for (const auto& item : reply.items) {
                 if (item.size) {
                     ++stats.hits;
                     results.emplace_back(select(item));
                 } else {
-                    if (item.size.error() == kMiss) {
+                    const auto error = item.size.error();
+                    if (error == kMiss) {
                         ++stats.misses;
-                    } else if (BackendError(item.size.error())) {
-                        ++stats.errors;
+                    } else {
+                        if (BackendError(error)) ++stats.errors;
+                        if (first_error == ErrorCode::OK) first_error = error;
                     }
-                    results.emplace_back(
-                        tl::make_unexpected(item.size.error()));
+                    results.emplace_back(tl::make_unexpected(error));
                 }
             }
+            if (first_error != ErrorCode::OK) log_failure(first_error);
             return results;
         } catch (...) {
             return all(ErrorCode::INTERNAL_ERROR);
@@ -1525,7 +1549,8 @@ std::vector<tl::expected<uint64_t, ErrorCode>> P2PKvcsPeer::LookupSizes(
     return impl_->Read<uint64_t>(
         keys, ReadPurpose::kSize,
         [](const ColdItem& item) -> tl::expected<uint64_t, ErrorCode> {
-            if (!*item.size) return tl::make_unexpected(kUnavailable);
+            if (!*item.size)
+                return tl::make_unexpected(ErrorCode::NOT_IMPLEMENTED);
             return **item.size;
         });
 }
