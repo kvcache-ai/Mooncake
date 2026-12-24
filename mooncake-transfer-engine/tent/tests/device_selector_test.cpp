@@ -21,6 +21,7 @@
 
 #include <gtest/gtest.h>
 
+#include <map>
 #include <memory>
 #include <sstream>
 #include <utility>
@@ -1107,12 +1108,49 @@ TEST(DeviceSelectorRoundTest, LeavesWhatItDoesNotServeToAllocate) {
     sel->endRound(round);
     EXPECT_EQ(sel->getInflightBytes(kDev0), 0u);
     EXPECT_EQ(sel->getInflightBytes(kDev1), 0u);
-    // Baseline mode keeps no inflight count, so there is nothing to batch.
+}
+
+// Baseline mode: what allocate() does slice by slice, without the per-slice
+// lookups and with the device totals written once.
+TEST(DeviceSelectorRoundTest, BaselineModeTakesDevicesInTurn) {
+    auto sel = makeTwoNicSelector();
     sel->setSmartSelection(false);
+    DeviceSelector::SliceRound round;
+    int previous = -1;
+    std::map<int, int> placed;
+    for (int rounds = 0; rounds < 2; ++rounds) {
+        sel->beginRound(round);
+        ASSERT_TRUE(round.active());
+        for (int i = 0; i < 5; ++i) {
+            int dev = -1;
+            ASSERT_TRUE(sel->allocateInRound(round, cpu0(*sel), 4096, PRIO_HIGH,
+                                             ~0ULL, dev));
+            EXPECT_NE(dev, previous);  // also from one round to the next
+            previous = dev;
+            ++placed[dev];
+        }
+        sel->endRound(round);
+    }
+    EXPECT_EQ(placed[kDev0], 5);
+    EXPECT_EQ(placed[kDev1], 5);
+    EXPECT_EQ(sel->getInflightBytes(kDev0), 0u);
+
+    // A device that goes down gets nothing more, and with none left
+    // allocate() reports the error.
     sel->beginRound(round);
-    EXPECT_FALSE(round.active());
+    int dev = -1;
+    ASSERT_TRUE(
+        sel->allocateInRound(round, cpu0(*sel), 4096, PRIO_HIGH, ~0ULL, dev));
+    ASSERT_TRUE(sel->setDeviceAvailable(kDev0, false).ok());
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(sel->allocateInRound(round, cpu0(*sel), 4096, PRIO_HIGH,
+                                         ~0ULL, dev));
+        EXPECT_EQ(dev, kDev1);
+    }
+    ASSERT_TRUE(sel->setDeviceAvailable(kDev1, false).ok());
     EXPECT_FALSE(
         sel->allocateInRound(round, cpu0(*sel), 4096, PRIO_HIGH, ~0ULL, dev));
+    sel->endRound(round);
 }
 
 TEST(DeviceSelectorRoundTest, OverlappingMasksCountOnlyPlacedBytes) {

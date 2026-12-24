@@ -593,8 +593,8 @@ Status DeviceSelector::releaseBatch(int dev_id, uint64_t length,
 void DeviceSelector::beginRound(SliceRound& round) const {
     round.num_sets_ = 0;
     round.num_devices_ = 0;
-    // Baseline mode keeps no inflight count to batch.
-    round.active_ = smart_selection_enabled_;
+    round.smart_ = smart_selection_enabled_;
+    round.active_ = true;
 }
 
 bool DeviceSelector::allocateInRound(SliceRound& round,
@@ -654,16 +654,22 @@ bool DeviceSelector::allocateInRound(SliceRound& round,
                                info->getEwmaBandwidth();
             return true;
         };
-        const size_t rank_end = candidateRankEnd(own, device_mask);
+        const size_t rank_end = round.smart_
+                                    ? candidateRankEnd(own, device_mask)
+                                    : Topology::DevicePriorityRanks;
+        const bool filter =
+            round.smart_ && sched_params_.enable_priority_filtering;
         bool fits = true;
         for (int pass = 0; pass < 2 && fits && set->count == 0; ++pass) {
             // The second pass drops QoS filtering, as buildCandidates() does.
             for (size_t rank = 0; fits && rank < rank_end; ++rank) {
+                // Round robin stays in the first tier that has a device.
+                if (!round.smart_ && set->count > 0) break;
                 for (int dev_id : own->device_list[rank]) {
                     if (!usable(dev_id)) continue;
                     if ((device_mask & (1ULL << dev_id)) == 0) continue;
                     if (!isNumaEligible(own, dev_id)) continue;
-                    if (pass == 0 && sched_params_.enable_priority_filtering &&
+                    if (pass == 0 && filter &&
                         getDevicePriority(dev_id) < priority)
                         continue;
                     if (!(fits = add(dev_id, rank))) break;
@@ -673,6 +679,19 @@ bool DeviceSelector::allocateInRound(SliceRound& round,
         // Leave anything unusual (no candidate, too many) to allocate().
         if (!fits || set->count == 0) return false;
         ++round.num_sets_;
+    }
+
+    if (!round.smart_) {
+        for (uint32_t tries = 0; tries < set->count; ++tries) {
+            const auto next = round.round_robin_++ % set->count;
+            auto& device = round.devices_[set->candidates[next].device];
+            if (!device.info->available.load(std::memory_order_relaxed))
+                continue;
+            device.placed += length;
+            chosen_dev_id = device.info->dev_id;
+            return true;
+        }
+        return false;
     }
 
     // buildCandidates()'s score without its jitter, which only ever broke
