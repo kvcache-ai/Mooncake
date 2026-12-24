@@ -12,6 +12,7 @@
 #include <map>
 #include <mutex>
 #include <shared_mutex>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
@@ -35,6 +36,7 @@ struct GatherReadRuntimeConfig {
     bool write = false;
     bool strict = false;
     bool gather_read = true;
+    size_t direct_group_size = 1;
     std::string protocol = "rdma";
     std::chrono::milliseconds fence_budget{15000};
     std::chrono::milliseconds exec_timeout{30000};
@@ -72,6 +74,8 @@ GatherReadRuntimeConfig LoadGatherReadRuntimeConfig() {
         environ.GetTypedOr(Variables::MC_STORE_READ_VIA_WRITE_STRICT, false);
     config.gather_read =
         environ.GetTypedOr(Variables::MC_STORE_GATHER_READ, true);
+    const int n = environ.GetTypedOr(Variables::MC_STORE_DIRECT_GROUP_SIZE, 1);
+    config.direct_group_size = n >= 1 && n <= 128 ? n : 1;
     config.protocol = environ.GetTypedOr(
         Variables::MC_STORE_OWNER_PUSH_PROTOCOL, std::string("rdma"));
     if (config.protocol.empty()) config.protocol = "rdma";
@@ -252,7 +256,7 @@ void QuarantineDestination(std::shared_ptr<void> lifetime) {
     if (!lifetime) return;
     // Intentionally immortal. A quarantined lifetime usually owns a
     // TransferEngine or an MR-unregistering deleter, and a detached fence
-    // thread may still be running while the process tears statics down.
+    // thread may still be running while static objects are being destroyed.
     // Letting static destruction free them would race that ordering.
     static auto* mutex = new std::mutex();
     static auto* destinations = new std::vector<std::shared_ptr<void>>();
@@ -359,10 +363,11 @@ class GatherReadService::Impl {
     Status drain(Slot& slot) {
         if (slot.batch == INVALID_BATCH_ID) return Status::OK();
         Status result = Status::OK();
+        size_t idx = 0;
         size_t polls = 0;
         while (true) {
             TransferStatus progress;
-            auto status = engine_->getTransferStatus(slot.batch, 0, progress);
+            auto status = engine_->getTransferStatus(slot.batch, idx, progress);
             if (!status.ok()) {
                 result = status;
                 // Submission can fail before publishing task 0. Only an
@@ -375,6 +380,11 @@ class GatherReadService::Impl {
                                 progress.s == TransferStatusEnum::FAILED)) {
                 if (progress.s == TransferStatusEnum::FAILED)
                     result = Status::Socket("gather RDMA write failed");
+                // A failed write does not fence other writes in the group.
+                if (idx + 1 < slot.request.size()) {
+                    ++idx;
+                    continue;
+                }
                 auto released = engine_->freeBatchID(slot.batch);
                 // Physical completion was confirmed above. Deferred cleanup
                 // may still own TE bookkeeping, but never poll that invalid
@@ -471,10 +481,12 @@ class GatherReadService::Impl {
         }
     };
 
+    using Targets = std::span<const GatherReadTarget>;
     GatherReadResult executeTarget(const std::string& destination_segment,
-                                   const GatherReadTarget& target,
+                                   Targets group,
                                    uint64_t byte_budget = UINT64_MAX,
                                    DestinationContext* destination = nullptr) {
+        const auto& target = group.front();
         // Cheap, source-independent rejection before waiting for a worker, so a
         // malformed batch never blocks behind a busy pipeline.
         if (target.ranges.size() > options_.max_ranges ||
@@ -500,7 +512,8 @@ class GatherReadService::Impl {
         if (auto error =
                 validateTarget(destination_segment, target, bytes, byte_budget))
             return std::move(*error);
-        if (!bytes) return {GatherReadCompletion::Completed, {}, 0};
+        if (!bytes && group.size() == 1)
+            return {GatherReadCompletion::Completed, {}, 0};
         VLOG(2) << "owner-push read: ranges=" << target.ranges.size()
                 << " bytes=" << bytes
                 << " strategy=" << (target.strategy == 1 ? "direct" : "packed");
@@ -527,8 +540,38 @@ class GatherReadService::Impl {
             Worker* worker;
             ~Drain() {
                 for (auto& slot : worker->slots) self->drain(slot);
+                worker->slots.front().request.resize(1);
             }
         } drain_on_exit{this, worker};
+        if (group.size() > 1) {
+            auto& slot = worker->slots.front();
+            slot.request.resize(group.size());
+            for (size_t i = 0; i < group.size(); ++i) {
+                const auto& t = group[i];
+                if (t.strategy != 1 || t.ranges.size() != 1 ||
+                    validateTarget(destination_segment, t, bytes,
+                                   byte_budget) ||
+                    !bytes || bytes > options_.chunk_bytes ||
+                    !destination->Ensure(t.destination, bytes))
+                    return rejected("target requires individual submission");
+                slot.request[i] = {
+                    .opcode = TransferRequest::WRITE,
+                    .source = reinterpret_cast<void*>(t.ranges[0].offset),
+                    .target_id = segment,
+                    .target_offset = t.destination,
+                    .length = static_cast<size_t>(bytes),
+                    .nic_hint = -1};
+            }
+            slot.batch = engine_->allocateBatchID(group.size());
+            if (slot.batch == INVALID_BATCH_ID)
+                return rejected("cannot allocate gather write batch");
+            auto status = engine_->submitTransfer(slot.batch, slot.request);
+            auto drained = drain(slot);
+            if (!status.ok() || !drained.ok())
+                return {GatherReadCompletion::FailedDrained,
+                        (status.ok() ? drained : status).ToString(), 0};
+            return {GatherReadCompletion::Completed, {}, 0};
+        }
         // Allocate completion bookkeeping before publishing any writes. A
         // failed chunk can drain after a later chunk succeeds in another slot.
         std::vector<bool> completed(bytes / options_.chunk_bytes +
@@ -649,7 +692,7 @@ class GatherReadService::Impl {
         target.capacity = request.capacity;
         target.ranges = request.ranges;
         target.strategy = request.strategy.value_or(0);
-        return executeTarget(request.destination_segment, target);
+        return executeTarget(request.destination_segment, {&target, 1});
     }
 
     GatherReadBatchResult executeBatch(const GatherBatchRequest& request) {
@@ -685,17 +728,26 @@ class GatherReadService::Impl {
         DestinationContext destination;
         destination.self = this;
         destination.name = request.destination_segment;
+        const size_t width = CurrentConfig()->direct_group_size;
         std::atomic<size_t> next{0};
         const auto run = [&] {
             for (;;) {
-                const size_t index = next.fetch_add(1);
+                const size_t index = next.fetch_add(width);
                 if (index >= targets.size()) return;
-                uint64_t bytes = 0;
-                for (const auto& range : targets[index].ranges)
-                    bytes += range.length;
-                results[index] =
-                    executeTarget(request.destination_segment, targets[index],
-                                  bytes, &destination);
+                auto group = Targets(targets).subspan(
+                    index, std::min(width, targets.size() - index));
+                auto result = executeTarget(destination.name, group,
+                                            options_.max_bytes, &destination);
+                for (size_t i = 0; i < group.size(); ++i) {
+                    auto& out = results[index + i];
+                    out = result;
+                    if (group.size() > 1 && result.ok())
+                        out.bytes = group[i].ranges.front().length;
+                    if (group.size() > 1 && result.rejected())
+                        out =
+                            executeTarget(destination.name, group.subspan(i, 1),
+                                          options_.max_bytes, &destination);
+                }
             }
         };
         const size_t threads =

@@ -389,6 +389,7 @@ struct GatherReadEnvironmentVariables {
     MC_DEFINE_ENV_VAR(bool, MC_STORE_READ_VIA_WRITE);
     MC_DEFINE_ENV_VAR(bool, MC_STORE_READ_VIA_WRITE_STRICT);
     MC_DEFINE_ENV_VAR(bool, MC_STORE_GATHER_READ);
+    MC_DEFINE_ENV_VAR(int, MC_STORE_DIRECT_GROUP_SIZE);
     MC_DEFINE_ENV_VAR(std::string, MC_STORE_OWNER_PUSH_PROTOCOL);
     // Keep the timeout values as strings so invalid or overflowing values can
     // be warned about before they reach steady_clock arithmetic.
