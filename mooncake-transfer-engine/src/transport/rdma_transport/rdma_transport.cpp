@@ -1338,6 +1338,7 @@ bool RdmaTransport::acquireSliceRegistrationLease(
     if (!lease->tryAcquire()) return false;
     slice->rdma.registration_lease = lease;
     slice->cleanup_callback = &RdmaTransport::releaseSliceRegistrationLease;
+    slice->cleanup_on_terminal = true;
     return true;
 }
 

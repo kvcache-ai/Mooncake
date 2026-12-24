@@ -221,10 +221,11 @@ class Transport {
 #endif
         std::vector<mr_key_t> dest_rkeys;
         bool from_cache;
+        bool cleanup_on_terminal = false;
 
-        // Optional resource cleanup invoked once on terminal completion
-        // (markSuccess/markSuccessBatch/markFailed) or cache deallocation.
-        // Must not delete the slice.
+        // Optional resource cleanup invoked once on cache deallocation, or on
+        // terminal completion when cleanup_on_terminal is set. Must not delete
+        // the slice.
         using CleanupCallback = void (*)(Slice *);
         CleanupCallback cleanup_callback = nullptr;
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
@@ -322,7 +323,7 @@ class Transport {
             // so its store may stay outside the pin.
             CompletionCallbackPin pin(task);
             status = Slice::SUCCESS;
-            invokeCleanupOnce();
+            if (cleanup_on_terminal) invokeCleanupOnce();
             TransferTask *t = task.load(std::memory_order_acquire);
             __atomic_fetch_add(&t->transferred_bytes, length, __ATOMIC_RELAXED);
             __atomic_fetch_add(&t->success_slice_count, 1, __ATOMIC_ACQ_REL);
@@ -441,7 +442,7 @@ class Transport {
                         !__atomic_load_n(&t->completion_published,
                                          __ATOMIC_RELAXED)) {
                         s->status = Slice::SUCCESS;
-                        s->invokeCleanupOnce();
+                        if (s->cleanup_on_terminal) s->invokeCleanupOnce();
                         __atomic_store_n(&t->transferred_bytes,
                                          block_lengths[k], __ATOMIC_RELAXED);
                         __atomic_store_n(&t->completion_state,
@@ -506,7 +507,7 @@ class Transport {
         void markFailed() {
             CompletionCallbackPin pin(task);
             status = Slice::FAILED;
-            invokeCleanupOnce();
+            if (cleanup_on_terminal) invokeCleanupOnce();
             TransferTask *t = task.load(std::memory_order_acquire);
             __atomic_fetch_add(&t->failed_slice_count, 1, __ATOMIC_ACQ_REL);
             // Another slice may publish the final event or wake an EDC
@@ -523,6 +524,7 @@ class Transport {
         void invokeCleanupOnce() {
             auto cleanup = cleanup_callback;
             cleanup_callback = nullptr;
+            cleanup_on_terminal = false;
             if (cleanup) cleanup(this);
         }
 

@@ -211,6 +211,7 @@ TEST(RdmaSliceCleanupOrderTest, CleanupRunsBeforeSuccessAndFailedPublish) {
     slice.length = 8;
 
     cleanup_saw_published_completion = false;
+    slice.cleanup_on_terminal = true;
     slice.cleanup_callback = [](Transport::Slice *released) {
         auto *t = released->task.load(std::memory_order_acquire);
         const uint64_t succ =
@@ -232,6 +233,7 @@ TEST(RdmaSliceCleanupOrderTest, CleanupRunsBeforeSuccessAndFailedPublish) {
     fail_slice.length = 8;
 
     cleanup_saw_published_completion = false;
+    fail_slice.cleanup_on_terminal = true;
     fail_slice.cleanup_callback = [](Transport::Slice *released) {
         auto *t = released->task.load(std::memory_order_acquire);
         const uint64_t failed =
@@ -246,6 +248,22 @@ TEST(RdmaSliceCleanupOrderTest, CleanupRunsBeforeSuccessAndFailedPublish) {
     EXPECT_EQ(fail_slice.cleanup_callback, nullptr);
     EXPECT_EQ(__atomic_load_n(&fail_task.failed_slice_count, __ATOMIC_ACQUIRE),
               1u);
+
+    // Without cleanup_on_terminal, markFailed leaves cleanup until deallocate.
+    Transport::TransferTask deferred_task;
+    __atomic_store_n(&deferred_task.slice_count, 1, __ATOMIC_RELAXED);
+    Transport::Slice deferred_slice{};
+    deferred_slice.task = &deferred_task;
+    bool deferred_ran = false;
+    deferred_slice.source_addr = &deferred_ran;
+    deferred_slice.cleanup_callback = [](Transport::Slice *released) {
+        *static_cast<bool *>(released->source_addr) = true;
+    };
+    deferred_slice.markFailed();
+    EXPECT_FALSE(deferred_ran);
+    EXPECT_NE(deferred_slice.cleanup_callback, nullptr);
+    deferred_slice.invokeCleanupOnce();
+    EXPECT_TRUE(deferred_ran);
 }
 
 TEST(RdmaSliceCleanupOrderTest, CleanupRunsBeforeMarkSuccessBatchPublish) {
