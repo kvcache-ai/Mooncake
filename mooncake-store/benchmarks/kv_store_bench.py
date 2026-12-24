@@ -203,7 +203,20 @@ def check_compressed_into(store, prefix, backend):
         pointers = [ctypes.addressof(target) + 1 for target in targets]
         assert store.get_compressed_into(key, pointers[0], size, backend) == size
         assert targets[0].raw == b"\0" + value + b"\0"
-        assert store.get_compressed_into(key, 0, size, backend) < 0
+        missing = prefix + "absent"
+        invalid = store.get_compressed_into(key, 0, size, backend)
+        absent = store.get_compressed_into(missing, pointers[1], size, backend)
+        assert invalid < 0 and absent < 0 and invalid != absent
+        assert store.get_compressed_into(missing, 0, size, backend) == invalid
+        assert store.batch_get_compressed_into(
+            [missing, key, missing, key],
+            [0, pointers[0], pointers[1], 0],
+            [size] * 4,
+            backend,
+        ) == [invalid, size, absent, invalid]
+        assert store.batch_get_compressed_into([missing], [0], [size], backend) == [
+            invalid
+        ]
         assert store.batch_get_compressed_into([], [], [], backend) == []
         results = store.batch_get_compressed_into(
             [key, prefix + "absent", key, bad, key],
@@ -215,12 +228,19 @@ def check_compressed_into(store, prefix, backend):
         assert all(code < 0 for code in results[1:4]), results
         assert targets[1].raw == targets[2].raw == bytes(size + 2)
         assert targets[4].raw == b"\0" + value + b"\0"
-        try:
-            store.batch_get_compressed_into([key], [], [size], backend)
-        except ValueError:
-            pass
-        else:
-            raise AssertionError("accepted mismatched output arrays")
+        for method, args in (
+            (store.get_compressed_into, ("", pointers[0], size, backend)),
+            (store.get_compressed_into, (key, pointers[0], size, "unknown")),
+            (store.batch_get_compressed_into, ([key], [], [size], backend)),
+            (store.batch_get_compressed_into, ([""], [0], [size], backend)),
+            (store.batch_get_compressed_into, ([], [], [], "unknown")),
+        ):
+            try:
+                method(*args)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"{method.__name__} accepted invalid arguments")
     finally:
         for name in (key, bad):
             assert store.remove(store.compressed_storage_key(name), True) == 0

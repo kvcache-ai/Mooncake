@@ -87,8 +87,11 @@ int main(int argc, char** argv) {
                            value.size() + 1) == value.size() &&
                     target == "#" + value + "#",
                 "direct decode mismatch");
-        Require(!DecodeInto(frame, backend, nullptr, value.size()),
-                "null output");
+        for (size_t capacity : {size_t{0}, value.size() - 1, value.size()}) {
+            auto invalid = DecodeInto(frame, backend, nullptr, capacity);
+            Require(!invalid && invalid.error() == ErrorCode::INVALID_PARAMS,
+                    "null output must take precedence over capacity");
+        }
         Require(
             DecodeInto(Encode("", backend).value(), backend, nullptr, 0) == 0,
             "empty output");

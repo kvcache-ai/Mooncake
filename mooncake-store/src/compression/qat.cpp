@@ -199,8 +199,8 @@ size_t QatDepth() {
     return depth;
 }
 
-void QatTransform(std::span<CodecBlock> blocks, std::string* encoded) {
-    const bool compress = encoded != nullptr;
+void QatTransform(std::span<CodecBlock> blocks, bool compress,
+                  std::string* out) {
     static Pool pool;
     auto lease = pool.Acquire();
     auto& engine = lease.session;
@@ -255,7 +255,7 @@ void QatTransform(std::span<CodecBlock> blocks, std::string* encoded) {
     for (size_t index = 0; index < blocks.size(); ++index) {
         auto& block = blocks[index];
         if (block.raw) {
-            block.input.copy(block.destination, block.capacity);
+            block.Write(block.input, out);
             continue;
         }
         auto& slot = engine->slots[index];
@@ -269,13 +269,11 @@ void QatTransform(std::span<CodecBlock> blocks, std::string* encoded) {
             throw std::runtime_error("QAT invalid DEFLATE result");
         block.checksum = result.checksum;
         block.produced = result.produced;
-        if (!compress)
-            std::memcpy(block.destination, slot.dest.ptr, block.produced);
-        else if (block.produced >= block.input.size())
-            encoded->append(block.input);
+        if (compress && block.produced >= block.input.size())
+            out->append(block.input);
         else
-            encoded->append(static_cast<const char*>(slot.dest.ptr),
-                            block.produced);
+            block.Write(
+                {static_cast<const char*>(slot.dest.ptr), block.produced}, out);
     }
 }
 }  // namespace mooncake::compression

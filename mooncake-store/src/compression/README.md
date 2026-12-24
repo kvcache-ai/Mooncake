@@ -96,7 +96,7 @@ mismatch or output limit violation, the batch raises instead of returning a
 partial list. The exception identifies the zero-based position in `keys`, e.g.
 `get_compressed_batch: item[2]: compressed object checksum mismatch`.
 
-For preallocated host memory, `PyClient` and the Python bindings also expose:
+For preallocated host memory, the Python bindings also expose:
 
 ```python
 import ctypes
@@ -112,7 +112,9 @@ assert store.batch_get_compressed_into(
 Pass writable, non-overlapping contiguous host addresses and byte capacities.
 Keep them valid and exclusively owned until return. Both methods default to
 `cpu`. Each result is the logical byte count (including zero for an empty
-object) or a negative Store error. A missing handle maps to `OBJECT_NOT_FOUND`.
+object) or a negative Store error. A null address with nonzero capacity or a
+detected device address returns `INVALID_PARAMS` without fetching that item.
+A missing handle for a valid destination maps to `OBJECT_NOT_FOUND`.
 Batch results follow input order; one failed decode does not stop later items.
 Invalid backend names, empty keys and unequal array lengths raise `ValueError`
 in Python. Insufficient capacity fails before writing. A later failure such as
