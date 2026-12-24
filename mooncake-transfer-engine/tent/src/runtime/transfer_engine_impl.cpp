@@ -82,6 +82,7 @@ struct Batch {
     size_t max_size;
     size_t runtime_refs{0};
     bool free_requested{false};
+    bool sealed_for_stream_wait{false};
     uint64_t queue_token{0};
     // Consecutive lazyFreeBatch passes that failed to reclaim this batch
     // (poll error or queue retire error). Reset when a pass observes the
@@ -116,6 +117,7 @@ struct PreservedTentConfigOverrides {
     std::optional<std::string> fabric_provider;
     std::optional<std::vector<std::string>> fabric_devices;
     std::optional<std::vector<std::string>> rdma_whitelist;
+    std::optional<bool> rdma_enable_notifications;
     // Classic TE shim writes these nested leaves before construct(). Keep
     // them on the existing identity whitelist instead of growing Config.
     std::optional<bool> ascend_agent_mode;
@@ -254,6 +256,8 @@ PreservedTentConfigOverrides captureExplicitTransferEngineConfig(
         captureExplicitConfigValue(config, "rpc_server_port", json());
     preserved.rdma_whitelist = captureExplicitConfigValue(
         config, "topology/rdma_whitelist", std::vector<std::string>());
+    preserved.rdma_enable_notifications = captureExplicitConfigValue(
+        config, "transports/rdma/endpoint/enable_notifications", true);
     preserved.ascend_agent_mode = captureExplicitConfigValue(
         config, "transports/ascend_direct/agent_mode", false);
     preserved.ascend_store_te_init = captureExplicitConfigValue(
@@ -302,6 +306,9 @@ void restoreExplicitTransferEngineConfig(
     }
     restoreExplicitConfigValue(config, "topology/rdma_whitelist",
                                preserved.rdma_whitelist);
+    restoreExplicitConfigValue(config,
+                               "transports/rdma/endpoint/enable_notifications",
+                               preserved.rdma_enable_notifications);
     restoreExplicitConfigValue(config, "transports/ascend_direct/agent_mode",
                                preserved.ascend_agent_mode);
     restoreExplicitConfigValue(config, "transports/ascend_direct/store_te_init",
@@ -315,21 +322,36 @@ void restoreExplicitTransferEngineConfig(
                                preserved.memfabric_store_te_init);
 }
 
-TransferEngineImpl::TransferEngineImpl()
-    : conf_(std::make_shared<Config>()),
-      available_(false),
-      port_(0),
-      ipv6_(false),
-      merge_requests_(true) {
-    auto status = ConfigHelper().loadFromEnv(*conf_);
-    if (status.ok()) status = construct();
-    if (!status.ok()) {
-        LOG(ERROR) << "Failed to construct Transfer Engine instance: "
-                   << status.ToString();
-    } else {
-        available_ = true;
+static size_t readBatchSubmitSetting(const BootstrapConfig& config,
+                                     const char* key, size_t fallback,
+                                     size_t low, size_t high) {
+    // get<size_t>() would silently truncate floats or wrap negative values.
+    const auto value = config.get<json>(key, nullptr);
+    if (value.is_null()) return fallback;
+    if (value.is_number_unsigned() ||
+        (value.is_number_integer() && value.get<int64_t>() >= 0)) {
+        const auto number = value.get<uint64_t>();
+        if (number >= low && number <= high) return static_cast<size_t>(number);
     }
+    LOG(WARNING) << "Invalid " << key << ", using default " << fallback;
+    return fallback;
 }
+
+static BatchSubmitExecutor::Config resolveBatchSubmitConfig(
+    const BootstrapConfig& config) {
+    BatchSubmitExecutor::Config settings;
+    settings.threads =
+        readBatchSubmitSetting(config, "batch_submit/threads", settings.threads,
+                               0, BatchSubmitExecutor::Config::kMaxThreads);
+    settings.min_descriptors =
+        readBatchSubmitSetting(config, "batch_submit/min_descriptors",
+                               settings.min_descriptors, 1, SIZE_MAX);
+    settings.applyEnvironmentOverrides();
+    return settings;
+}
+
+TransferEngineImpl::TransferEngineImpl()
+    : TransferEngineImpl(std::make_shared<Config>()) {}
 
 TransferEngineImpl::TransferEngineImpl(std::shared_ptr<Config> conf,
                                        bool config_loaded)
@@ -417,9 +439,10 @@ Status TransferEngineImpl::setupLocalSegment() {
 }
 
 Status TransferEngineImpl::construct() {
+    const auto bundle = buildTentConfigBundle(*conf_);
+    batch_submit_config_ = resolveBatchSubmitConfig(*bundle.bootstrap);
     // Publish the snapshot before any setup step can return an error.
-    std::atomic_store_explicit(&runtime_config_snapshot_,
-                               buildTentConfigBundle(*conf_).runtime,
+    std::atomic_store_explicit(&runtime_config_snapshot_, bundle.runtime,
                                std::memory_order_relaxed);
     CHECK_STATUS(parseMnnvlConfig(*conf_, mnnvl_config_));
 #ifndef USE_CUDA
@@ -1861,6 +1884,17 @@ static bool checkAvailability(const std::shared_ptr<Transport>& xport,
     return false;
 }
 
+// Presence-only check matching NVLinkTransport::resolveNvlinkBufferAttr();
+// malformed non-empty handles are still rejected at relocation time.
+static bool hasRemoteNvlinkExport(const BufferDesc& entry) {
+    auto it = entry.transport_attrs.find(NVLINK);
+    if (it != entry.transport_attrs.end() && !it->second.empty()) {
+        return true;
+    }
+    return !entry.shm_path.empty() &&
+           LocationParser(entry.location).type() == "cuda";
+}
+
 static MemoryType getTypeEnum(const std::string& type) {
     if (type == "cpu" || type == "*") return MTYPE_CPU;
     if (type == "cuda") return MTYPE_CUDA;
@@ -2157,6 +2191,10 @@ SelectionResult TransferEngineImpl::planTransport(const Request& request,
                     if (type == XPU && request.target_id != LOCAL_SEGMENT_ID &&
                         !xpu_ipc)
                         continue;
+                    if (type == NVLINK &&
+                        request.target_id != LOCAL_SEGMENT_ID &&
+                        !hasRemoteNvlinkExport(*entry))
+                        continue;
                     if (!TransportSelector::isPeerReachable(type, same_machine))
                         continue;
                     const bool staged = host_staging &&
@@ -2225,6 +2263,8 @@ SelectionResult TransferEngineImpl::planTransport(const Request& request,
         ctx.same_machine = same_machine;
         ctx.local_memory_type = local_mtype;
         ctx.remote_memory_type = remote_mtype;
+        ctx.nvlink_peer_ready =
+            ctx.local_segment || hasRemoteNvlinkExport(*entry);
         ctx.buffer_transports = ipc_mixed ? &mixed_transports
                                 : (host_staging || local_mlu_staging)
                                     ? &staging_transports
@@ -4096,6 +4136,10 @@ Status TransferEngineImpl::submitTransfer(
         // respect to polling, cancellation and other submits on this batch.
         // Queue mode uses the global progress lock; direct mode uses its shard.
         std::lock_guard<std::recursive_mutex> lk(progressLockFor(batch_id));
+        if (batch_ref.get()->sealed_for_stream_wait) {
+            return Status::InvalidArgument(
+                "Cannot submit to a batch after waitBatchOnStream" LOC_MARK);
+        }
         const size_t start_task_id = batch_ref.get()->task_list.size();
         if (shouldSubmitInSegments(request_list, owner_kind,
                                    require_post_submit_cancellation)) {
@@ -4335,6 +4379,11 @@ bool TransferEngineImpl::batchSuppressesFailover(BatchID batch_id) {
 Status TransferEngineImpl::resubmitTransferTask(Batch* batch, size_t task_id) {
     auto& task = batch->task_list[task_id];
     auto prev_type = task.type;
+    if (batch->sealed_for_stream_wait) {
+        task.suppress_failover = true;
+        return Status::InvalidEntry(
+            "Cannot fail over a batch sealed for stream wait" LOC_MARK);
+    }
     if (mnnvl_config_.require_fabric && prev_type == MNNVL) {
         task.suppress_failover.store(true, std::memory_order_release);
         TentMetrics::instance().recordMnnvlEvent(
@@ -5052,6 +5101,90 @@ Status TransferEngineImpl::submitAndWaitTransfer(
     CHECK_STATUS(submitTransfer(batch_id, request_list));
     CHECK_STATUS(waitTransfer(batch_id));
     return batch_guard.reset();
+}
+
+Status TransferEngineImpl::waitBatchOnStream(BatchID batch_id, void* stream) {
+    if (!stream) {
+        return Status::InvalidArgument(
+            "waitBatchOnStream requires a non-default stream" LOC_MARK);
+    }
+    Batch* batch = nullptr;
+    CHECK_STATUS(retainBatch(batch_id, batch));
+    BatchRef batch_ref(*this, batch);
+    {
+        std::lock_guard<std::recursive_mutex> lk(progressLockFor(batch_id));
+        auto* b = batch_ref.get();
+        if (b->free_requested) {
+            return Status::InvalidArgument("Batch is being freed" LOC_MARK);
+        }
+        if (b->sealed_for_stream_wait) {
+            return Status::InvalidArgument(
+                "Batch is already sealed for stream wait" LOC_MARK);
+        }
+        if (b->task_list.empty()) {
+            return Status::InvalidArgument(
+                "Cannot wait on an empty batch" LOC_MARK);
+        }
+        if (runtime_queue_config_.enabled || b->queue_token != 0) {
+            return Status::InvalidArgument(
+                "waitBatchOnStream is not supported with runtime queue "
+                "enabled" LOC_MARK);
+        }
+        for (const auto& task : b->task_list) {
+            if (task.staging) {
+                return Status::NotImplemented(
+                    "waitBatchOnStream does not support staging "
+                    "transfers" LOC_MARK);
+            }
+            if (task.failover_count > 0) {
+                return Status::NotImplemented(
+                    "waitBatchOnStream does not support failed-over "
+                    "batches" LOC_MARK);
+            }
+            if (task.cancel_requested ||
+                task.status == TransferStatusEnum::CANCELED) {
+                return Status::InvalidArgument(
+                    "Cannot wait on a canceled batch" LOC_MARK);
+            }
+            if (task.status == TransferStatusEnum::FAILED ||
+                task.status == TransferStatusEnum::TIMEOUT) {
+                return Status::InternalError(
+                    "Cannot wait on a failed or timed-out batch" LOC_MARK);
+            }
+        }
+
+        std::array<std::pair<Transport*, Transport::SubBatchRef>,
+                   kSupportedTransportTypes>
+            active{};
+        size_t active_count = 0;
+        for (int i = 0; i < kSupportedTransportTypes; ++i) {
+            if (!b->sub_batch[i] || b->sub_batch[i]->size() == 0) continue;
+            auto* transport = transport_list_[i].get();
+            if (!transport) {
+                return Status::NotImplemented(
+                    "Transport does not support waitBatchOnStream" LOC_MARK);
+            }
+            CHECK_STATUS(
+                transport->validateSubBatchStreamWait(b->sub_batch[i], stream));
+            active[active_count++] = {transport, b->sub_batch[i]};
+        }
+        if (active_count == 0) {
+            return Status::InvalidArgument(
+                "Batch has no active transport sub-batches" LOC_MARK);
+        }
+
+        // Preflight passed for every active sub-batch. Seal before enqueueing
+        // because even the first transport can enqueue waits before failing.
+        b->sealed_for_stream_wait = true;
+        for (auto& task : b->task_list) {
+            task.suppress_failover = true;
+        }
+        for (size_t i = 0; i < active_count; ++i) {
+            CHECK_STATUS(active[i].first->waitSubBatchOnStream(active[i].second,
+                                                               stream));
+        }
+    }
+    return batch_ref.release();
 }
 
 Status TransferEngineImpl::waitTransfer(

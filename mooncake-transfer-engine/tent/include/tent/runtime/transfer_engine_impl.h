@@ -28,6 +28,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "batch_submit.h"
 #include "tent/common/config.h"
 #include "tent/common/config_lifecycle.h"
 #include "tent/common/status.h"
@@ -401,6 +402,8 @@ class TransferEngineImpl {
     Status waitTransfer(BatchID batch_id,
                         std::vector<TransferStatus>* status_list = nullptr,
                         uint64_t timeout_ms = 0);
+
+    Status waitBatchOnStream(BatchID batch_id, void* stream);
 
     Status submitAndWaitTransfer(const std::vector<Request>& request_list);
 
@@ -782,6 +785,7 @@ class TransferEngineImpl {
 
    private:
     std::shared_ptr<Config> conf_;
+    BatchSubmitExecutor::Config batch_submit_config_;
     HpTcpTransportConfig hp_tcp_transport_config_;
     MnnvlConfig mnnvl_config_;
     std::shared_ptr<ControlService> metadata_;

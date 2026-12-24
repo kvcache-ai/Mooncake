@@ -1046,6 +1046,59 @@ Status MnnvlTransport::getLocalAllocationRange(uint64_t address, size_t length,
     return Status::OK();
 }
 
+namespace {
+
+Status collectMnnvlWaitEvents(Transport::SubBatchRef batch,
+                              std::vector<cudaEvent_t> *out_events) {
+    auto *mnnvl_batch = dynamic_cast<MnnvlSubBatch *>(batch);
+    if (!mnnvl_batch) {
+        return Status::InvalidArgument("Invalid MNNVL sub-batch" LOC_MARK);
+    }
+    std::lock_guard<std::mutex> lock(mnnvl_batch->mutex);
+    if (mnnvl_batch->task_list.empty()) {
+        return Status::InvalidArgument(
+            "Cannot wait on empty MNNVL sub-batch" LOC_MARK);
+    }
+    if (mnnvl_batch->completion_groups.empty()) {
+        return Status::InternalError(
+            "MNNVL sub-batch has no completion groups" LOC_MARK);
+    }
+    if (out_events) {
+        out_events->reserve(mnnvl_batch->completion_groups.size());
+    }
+    for (const auto &completion : mnnvl_batch->completion_groups) {
+        if (!completion || !completion->recorded || !completion->event) {
+            return Status::InternalError(
+                "MNNVL completion event is not recorded" LOC_MARK);
+        }
+        if (completion->result != cudaSuccess &&
+            completion->result != cudaErrorNotReady) {
+            return Status::InternalError(
+                std::string("MNNVL transfer failed: ") +
+                cudaGetErrorString(completion->result) + LOC_MARK);
+        }
+        if (out_events) {
+            out_events->push_back(completion->event);
+        }
+    }
+    return Status::OK();
+}
+
+}  // namespace
+
+Status MnnvlTransport::validateSubBatchStreamWait(SubBatchRef batch,
+                                                  void *stream) const {
+    CHECK_STATUS(collectMnnvlWaitEvents(batch, nullptr));
+    return validateCudaStreamForWait(static_cast<cudaStream_t>(stream));
+}
+
+Status MnnvlTransport::waitSubBatchOnStream(SubBatchRef batch, void *stream) {
+    std::vector<cudaEvent_t> events;
+    CHECK_STATUS(collectMnnvlWaitEvents(batch, &events));
+    return enqueueStreamWaitOnEvents(static_cast<cudaStream_t>(stream),
+                                     events.data(), events.size());
+}
+
 Status MnnvlTransport::addMemoryBuffer(BufferDesc &desc,
                                        const MemoryOptions &options) {
     if (desc.addr == 0 || desc.length == 0 ||

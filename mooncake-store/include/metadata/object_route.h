@@ -268,6 +268,9 @@ class SlotHandle {
     void reset() noexcept;
 
    private:
+    template <LockMode>
+    friend class Guard;
+
     Stripe* stripe_ = nullptr;
     KeySlot* slot_ = nullptr;
 };
@@ -524,7 +527,11 @@ class ObjectRoute {
     }
 
     [[nodiscard]] size_t ObjectCount() const {
-        return object_count_.load(std::memory_order_relaxed);
+        size_t total = 0;
+        for (const auto& cs : counter_stripes_) {
+            total += cs.object_count.load(std::memory_order_relaxed);
+        }
+        return total;
     }
 
     // True when the route holds no object and no group membership.
@@ -631,8 +638,9 @@ class ObjectRoute {
     [[nodiscard]] SlotHandle FindOrCreateSlot(std::string_view key);
 
     template <typename... Args>
-    Generation PublishLocked(KeySlot& slot, Args&&... metadata_args);
-    void TearDownLocked(KeySlot& slot);
+    Generation PublishLocked(const Stripe& stripe, KeySlot& slot,
+                             Args&&... metadata_args);
+    void TearDownLocked(const Stripe& stripe, KeySlot& slot);
 
     // How many stripe locks this thread holds for a cursor. A route access
     // made while one is held is the cursor's loop body reaching a route, which
@@ -643,14 +651,32 @@ class ObjectRoute {
                "route access from inside an object cursor");
     }
 
+    // Read-only routing fields kept on their own cache line, isolated from the
+    // sharded publication/count stripes mutated on every Publish / TearDown.
     RouteObserver* const observer_;
     const bool report_reads_;
-    std::atomic<Generation> next_generation_{1};
-    std::atomic<size_t> object_count_{0};
+
+    // 64 cacheline-isolated counter stripes indexed by (stripe_index & 63).
+    // Each stripe's generation encodes ((seq << kCounterStripeBits) | idx),
+    // giving non-zero, globally unique, per-stripe monotonic values while
+    // keeping bit 63 clear for standalone eviction entry identities.
+    static constexpr size_t kCounterStripeBits = 6;
+    static constexpr size_t kCounterStripes = size_t{1} << kCounterStripeBits;
+    static_assert(kCounterStripes <= kStripeCount,
+                  "kCounterStripes must not exceed kStripeCount");
+    struct alignas(64) CounterStripe {
+        std::atomic<size_t> object_count{0};
+        std::atomic<uint64_t> next_gen{0};
+    };
+    size_t CounterStripeIndex(const Stripe& stripe) const noexcept {
+        return static_cast<size_t>(&stripe - stripes_.data()) &
+               (kCounterStripes - 1);
+    }
+    alignas(64) std::array<CounterStripe, kCounterStripes> counter_stripes_{};
     // How many cursors are open on the route, counted in debug builds only
     // so that the destructor can catch one. It exists in every build, so the
     // route's layout does not depend on NDEBUG.
-    mutable std::atomic<uint32_t> live_cursors_{0};
+    alignas(64) mutable std::atomic<uint32_t> live_cursors_{0};
     mutable std::array<Stripe, kStripeCount> stripes_;
     // Group membership and the one shared Lease per group.
     GroupIndex groups_;
@@ -685,7 +711,8 @@ Generation Guard<kMode>::Publish(Args&&... metadata_args) const
         LOG(FATAL) << "Publish on key " << key()
                    << ", which already holds an object";
     }
-    return route_->PublishLocked(*slot_, std::forward<Args>(metadata_args)...);
+    return route_->PublishLocked(*slot_.stripe_, *slot_,
+                                 std::forward<Args>(metadata_args)...);
 }
 
 template <LockMode kMode>
@@ -698,7 +725,7 @@ void Guard<kMode>::TearDown() const
     if (handed_out_ && route_->observer_ != nullptr) {
         route_->observer_->OnBeforeTearDown(*this);
     }
-    route_->TearDownLocked(*slot_);
+    route_->TearDownLocked(*slot_.stripe_, *slot_);
 }
 
 // --- ObjectRoute::Cursor ----------------------------------------------------
@@ -1099,23 +1126,27 @@ void ObjectRoute::BatchRead(std::span<const std::string> keys,
         }
         return;
     }
-    if (object_count_.load(std::memory_order_relaxed) == 0) {
-        return;
-    }
-
     constexpr size_t kStripeGroupThreshold = 256;
     if (keys.size() < kStripeGroupThreshold ||
         keys.size() > std::numeric_limits<uint32_t>::max()) {
         BatchReadDirect(keys, on_hit);
     } else {
+        if (ObjectCount() == 0) {
+            return;
+        }
         BatchReadGrouped(keys, on_hit);
     }
 }
 
 template <typename... Args>
-Generation ObjectRoute::PublishLocked(KeySlot& slot, Args&&... metadata_args) {
+Generation ObjectRoute::PublishLocked(const Stripe& stripe, KeySlot& slot,
+                                      Args&&... metadata_args) {
+    const size_t cs_idx = CounterStripeIndex(stripe);
+    CounterStripe& cs = counter_stripes_[cs_idx];
     const Generation generation =
-        next_generation_.fetch_add(1, std::memory_order_relaxed);
+        ((cs.next_gen.fetch_add(1, std::memory_order_relaxed) + 1)
+         << kCounterStripeBits) |
+        cs_idx;
     ObjectMetadata& metadata =
         slot.record_
             .emplace(generation, slot.key(),
@@ -1128,18 +1159,19 @@ Generation ObjectRoute::PublishLocked(KeySlot& slot, Args&&... metadata_args) {
         assert(lease != nullptr);
         metadata.SetGroupLease(std::move(lease));
     }
-    object_count_.fetch_add(1, std::memory_order_relaxed);
+    cs.object_count.fetch_add(1, std::memory_order_relaxed);
     return generation;
 }
 
-inline void ObjectRoute::TearDownLocked(KeySlot& slot) {
+inline void ObjectRoute::TearDownLocked(const Stripe& stripe, KeySlot& slot) {
     const std::string& group_id = slot.record_->metadata.group_id;
     if (!group_id.empty()) {
         (void)groups_.RemoveMember(group_id, slot.key());
     }
     slot.record_.reset();
     slot.state_.fetch_and(~KeySlot::kOccupied, std::memory_order_relaxed);
-    object_count_.fetch_sub(1, std::memory_order_relaxed);
+    counter_stripes_[CounterStripeIndex(stripe)].object_count.fetch_sub(
+        1, std::memory_order_relaxed);
 }
 
 inline ObjectRoute::Cursor<LockMode::kRead> ObjectRoute::ReadCursor() const {
