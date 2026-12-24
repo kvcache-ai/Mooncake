@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <thread>
 
 #include "tent/common/utils/os.h"
 
@@ -293,20 +294,38 @@ bool LocalCopyEngine::drainStreamsLocked() {
     if (groups_.empty() || streams_.empty()) return true;
     using namespace std::chrono;
     const auto deadline = steady_clock::now() + seconds(10);
-    for (auto stream : streams_) {
-        const auto left = ceil<milliseconds>(deadline - steady_clock::now());
-        if (left.count() <= 0) {
-            LOG(ERROR) << "ACL copy drain timed out on device " << device_id_;
-            return false;
+    // Share the remaining budget so one slow producer cannot starve the rest.
+    bool drained = true;
+    for (size_t i = 0; i < streams_.size(); ++i) {
+        const auto share =
+            ceil<milliseconds>((deadline - steady_clock::now()) /
+                               static_cast<int>(streams_.size() - i));
+        if (share.count() <= 0) {
+            drained = false;
+            break;
         }
         const auto ret = aclrtSynchronizeStreamWithTimeout(
-            stream, static_cast<int32_t>(left.count()));
+            streams_[i], static_cast<int32_t>(share.count()));
         if (ret != ACL_ERROR_NONE) {
+            drained = false;
             LOG(ERROR) << "ACL copy drain failed on device " << device_id_
-                       << ", ret=" << ret
+                       << ", stream " << i << ", ret=" << ret;
+        }
+    }
+    if (drained) return true;
+    // A sync error need not stop device progress. Each published ACL group
+    // writes its host flags after its records, including the failing request.
+    while (std::any_of(groups_.begin(), groups_.end(), [](const auto& entry) {
+        const auto& group = entry.second;
+        return group && !group->failed && !group->use_ubdma &&
+               !flagsReady(*group);
+    })) {
+        if (steady_clock::now() >= deadline) {
+            LOG(ERROR) << "Unconfirmed ACL records on device " << device_id_
                        << ". Consumer waits may be incomplete";
             return false;
         }
+        std::this_thread::sleep_for(milliseconds(1));
     }
     return true;
 }
@@ -318,7 +337,7 @@ std::vector<void*> LocalCopyEngine::failAndRecreateLocked(void* failed_req) {
     for (auto& [handle, group] : groups_) {
         // The host flag follows the record on each participating stream.
         // Preserve completed siblings, but keep the original request error.
-        if (drained && handle != failed_req && group && !group->failed &&
+        if (handle != failed_req && group && !group->failed &&
             !group->use_ubdma && flagsReady(*group)) {
             continue;
         }
@@ -331,7 +350,11 @@ std::vector<void*> LocalCopyEngine::failAndRecreateLocked(void* failed_req) {
     if (ubdma_engine_) {
         ubdma_engine_->ResetOnError();
     }
-    if (had_streams) {
+    if (!drained) {
+        // Never reuse an engine with unresolved consumer dependencies.
+        destroyStreamsLocked();
+        initialized_ = false;
+    } else if (had_streams) {
         auto status = createStreamsLocked();
         if (!status.ok()) {
             LOG(ERROR) << "Recreate local copy streams failed: "

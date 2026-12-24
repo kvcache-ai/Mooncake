@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -69,6 +70,8 @@ int g_stream_destroys = 0;
 std::atomic<int> g_memcpy_async_calls{0};
 bool g_memcpy_async_fail = false;
 bool g_record_fail = false;
+int g_sync_failures = 0;
+std::atomic<int> g_sync_calls{0};
 bool g_skip_memcpy_copy = false;
 uintptr_t g_next_stream = 0x3000;
 // In deferred mode an event captures only the copies preceding its record.
@@ -118,6 +121,8 @@ void ResetAcl() {
     g_memcpy_async_calls = 0;
     g_memcpy_async_fail = false;
     g_record_fail = false;
+    g_sync_failures = 0;
+    g_sync_calls = 0;
     g_skip_memcpy_copy = false;
     g_next_stream = 0x3000;
     g_defer_copies = false;
@@ -307,11 +312,12 @@ aclError aclrtDestroyStream(aclrtStream stream) {
 aclError aclrtSynchronizeStreamWithTimeout(aclrtStream stream,
                                            int32_t timeout) {
     if (timeout <= 0) return 1;
+    // Device work can complete even when the host sync reports an error.
     if (g_defer_copies) {
         for (auto& op : g_copies[stream]) op();
         g_copies[stream].clear();
     }
-    return ACL_ERROR_NONE;
+    return ++g_sync_calls <= g_sync_failures ? 1 : ACL_ERROR_NONE;
 }
 
 aclError aclrtStreamAbort(aclrtStream stream) {
@@ -1119,16 +1125,18 @@ TEST_F(AscendDirectTransportTest,
     WaitUntilTerminal(*transport_, batch_, 1);
 }
 
-TEST_F(AscendDirectTransportTest, FailedRecordPreservesEarlierStreamWait) {
+static void CheckEarlierStreamWait(int sync_failures, bool defer = true) {
     LocalCopyEngine engine;
+    const int before = g_stream_creates;
     ASSERT_TRUE(engine.initialize(ContextForDevice(0), 0, 1).ok());
+    const int stream_count = g_stream_creates - before;
     uint8_t src[] = {1, 2}, dst[2]{}, other = 0;
     std::vector<HixlOpDesc> ops;
     for (size_t i = 0; i < 2; ++i) {
         ops.push_back({reinterpret_cast<uintptr_t>(src + i),
                        reinterpret_cast<uintptr_t>(dst + i), 1});
     }
-    g_defer_copies = true;
+    g_defer_copies = defer;
     void* first = nullptr;
     void* second = nullptr;
     std::vector<void*> failed;
@@ -1137,14 +1145,17 @@ TEST_F(AscendDirectTransportTest, FailedRecordPreservesEarlierStreamWait) {
     auto consumer = reinterpret_cast<aclrtStream>(0x5000);
     ASSERT_TRUE(
         enqueueStreamWaitOnEvents(consumer, events.data(), events.size()).ok());
-    ASSERT_EQ(engine.poll(first), TransferStatusEnum::PENDING);
+    ASSERT_EQ(engine.poll(first), defer ? TransferStatusEnum::PENDING
+                                        : TransferStatusEnum::COMPLETED);
 
     // Fail after the second submission has already queued a copy.
     g_record_fail = true;
+    g_sync_failures = sync_failures;
     ops.resize(1);
     ops.front().remote_addr = reinterpret_cast<uintptr_t>(&other);
     EXPECT_FALSE(engine.submit(true, ops, second, failed, other_events).ok());
     g_record_fail = false;
+    EXPECT_EQ(g_sync_calls.load(), stream_count);
     EXPECT_EQ(second, nullptr);
     EXPECT_TRUE(failed.empty());
     EXPECT_EQ(engine.poll(first), TransferStatusEnum::COMPLETED);
@@ -1156,6 +1167,19 @@ TEST_F(AscendDirectTransportTest, FailedRecordPreservesEarlierStreamWait) {
     for (auto event : events) aclrtDestroyEvent(event);
     for (auto event : other_events)
         if (event) aclrtDestroyEvent(event);
+}
+
+TEST_F(AscendDirectTransportTest, FailedRecordPreservesEarlierStreamWait) {
+    CheckEarlierStreamWait(0);
+}
+
+TEST_F(AscendDirectTransportTest, DrainContinuesAfterFirstStreamError) {
+    CheckEarlierStreamWait(1);
+}
+
+TEST_F(AscendDirectTransportTest, DrainKeepsCompletedCopyDespiteSyncErrors) {
+    // All syncs fail, but the earlier records and their flags have landed.
+    CheckEarlierStreamWait(INT_MAX, /*defer=*/false);
 }
 
 TEST_F(AscendDirectTransportTest, A5StreamWaitUsesAclCopiesInBothDirections) {
