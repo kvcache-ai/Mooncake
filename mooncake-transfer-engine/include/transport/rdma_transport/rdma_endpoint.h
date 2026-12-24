@@ -30,6 +30,9 @@
 namespace mooncake {
 
 class RdmaEndPointTestPeer;
+#ifdef WITH_METRICS
+struct RailCounters;
+#endif
 
 // RdmaEndPoint represents all QP connections between the local NIC1 (identified
 // by its RdmaContext) and the remote NIC2 (identified by peer_nic_path).
@@ -78,10 +81,16 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
     int deconstruct();
     int deconstructLocked();
     void beginDestroyLocked();
+    Transport::Slice::RdmaCompletionToken autoGidCompletionTokenLocked() const;
 
    public:
     void setPeerNicPath(const std::string &peer_nic_path);
     std::string peerNicPath() const;
+#ifdef WITH_METRICS
+    RailCounters *railCounters() const {
+        return rail_counters_.load(std::memory_order_relaxed);
+    }
+#endif
     Transport::Slice::RdmaCompletionToken autoGidCompletionToken() const;
 
     int setupConnectionsByActive();
@@ -187,6 +196,11 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
     // Failed tasks (which must be submitted) are inserted in failed_slice_list
     int submitPostSend(std::vector<Transport::Slice *> &slice_list,
                        std::vector<Transport::Slice *> &failed_slice_list);
+#ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
+    int submitPostSendLimited(
+        std::vector<Transport::Slice *> &slice_list,
+        std::vector<Transport::Slice *> &failed_slice_list, size_t max_count);
+#endif
 
     // Map a CQE onto the posting-order FIFO for that QP. Retires every WR
     // up to `completed` inclusive (RC order). The tail stays queued because
@@ -285,6 +299,9 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
     uint32_t peer_notify_qp_num_ = 0;
 
     std::string peer_nic_path_;
+#ifdef WITH_METRICS
+    std::atomic<RailCounters *> rail_counters_{nullptr};
+#endif
     std::vector<uint32_t> peer_qp_num_list_;
     std::optional<PeerAutoGidSelection> connected_auto_gid_;
     bool has_connected_;

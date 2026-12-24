@@ -1,7 +1,11 @@
 #pragma once
 
+#include "cold_write.h"
+
 #include <atomic>
 #include <csignal>
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <type_traits>
@@ -18,9 +22,11 @@
 #include "config/rpc_protocol_config.h"
 #include "config/rpc_timeout_config.h"
 #include "replica.h"
-#include "segment.h"
+#include "segment/status.h"
+#include "segment/usage.h"
 #include "types.h"
 #include "rpc_types.h"
+#include "engram_coordinator.h"
 #include "master_metric_manager.h"
 #include "store_rpc_client_io_context.h"
 #include "task_manager.h"
@@ -43,12 +49,19 @@ inline constexpr bool variant_contains_v =
     variant_contains<std::decay_t<Variant>, T>::value;
 
 template <typename SocketConfigVariant>
-inline void MaybeEnableRdmaSocketConfig(SocketConfigVariant& socket_config) {
+inline bool MaybeEnableRdmaSocketConfig(SocketConfigVariant& socket_config) {
 #ifdef YLT_ENABLE_IBV
     if constexpr (variant_contains_v<SocketConfigVariant,
                                      coro_io::ib_socket_t::config_t>) {
         socket_config = coro_io::ib_socket_t::config_t{};
+        return true;
+    } else {
+        (void)socket_config;
+        return false;
     }
+#else
+    (void)socket_config;
+    return false;
 #endif
 }
 
@@ -67,6 +80,10 @@ inline void ApplyRpcTimeoutOverrides(ClientConfig& client_config,
     }
 }
 
+inline constexpr uint32_t kDefaultTcpMasterRpcMaxConnections = 512;
+inline constexpr int32_t kDefaultTcpMasterRpcReuseLimit =
+    std::numeric_limits<int32_t>::max();
+
 inline RpcClientPool::PoolConfig MakeMasterRpcClientPoolConfig(
     bool ha_enabled = false) {
     RpcClientPool::PoolConfig config;
@@ -79,8 +96,19 @@ inline RpcClientPool::PoolConfig MakeMasterRpcClientPoolConfig(
         config.client_config.connect_timeout_duration = std::chrono::seconds{1};
     }
 
-    if (RpcProtocolConfig::FromEnvironment().use_rdma) {
+    const bool rdma_enabled =
+        RpcProtocolConfig::FromEnvironment().use_rdma &&
         MaybeEnableRdmaSocketConfig(config.client_config.socket_config);
+    if (!rdma_enabled) {
+        // YLT's TCP client_pool defaults to max_connection=100 and auto
+        // tcp_reuse_limit=160. Above 160 concurrent RPCs, pipelining interacts
+        // with client_queue's 30s idle-timeout reselect() flip to collapse
+        // traffic onto a small subset of sockets (and triggers an unsigned
+        // underflow in clear_old() when stranded sockets expire). Keep TCP
+        // connections 1:1 per in-flight RPC while leaving RDMA on YLT's
+        // QP-friendly defaults.
+        config.max_connection = kDefaultTcpMasterRpcMaxConnections;
+        config.reuse_limit = kDefaultTcpMasterRpcReuseLimit;
     }
 
     ApplyRpcTimeoutOverrides(config.client_config,
@@ -112,11 +140,19 @@ class MasterClient {
     ~MasterClient();
 
     void EnableHaConnectionPolicy();
+    tl::expected<void, ErrorCode> PublishGatherEndpoint(
+        const std::string& owner, const std::string& endpoint,
+        bool remove = false);
+    tl::expected<std::string, ErrorCode> ResolveGatherEndpoint(
+        const std::string& owner);
 
     const std::string& tenant_id() const { return tenant_id_.value(); }
 
     MasterClient(const MasterClient&) = delete;
     MasterClient& operator=(const MasterClient&) = delete;
+
+    tl::expected<EngramControlResponse, ErrorCode> EngramControl(
+        const EngramControlRequest& request);
 
     /**
      * @brief Connects to the master service
@@ -254,6 +290,13 @@ class MasterClient {
     BatchGetReplicaListReadOnly(const std::vector<std::string>& object_keys,
                                 const std::string& tenant_id);
 
+    [[nodiscard]] std::vector<tl::expected<PiecePutStartResponse, ErrorCode>>
+    BatchPiecePutStart(const std::vector<PiecePutStartItem>& items,
+                       const ReplicateConfig& config);
+
+    [[nodiscard]] std::vector<tl::expected<void, ErrorCode>>
+    BatchPiecePutFinish(const std::vector<PiecePutFinishRequest>& items);
+
     /**
      * @brief Starts a put operation
      * @param key Object key
@@ -281,6 +324,13 @@ class MasterClient {
                   const std::vector<std::vector<uint64_t>>& slice_lengths,
                   const ReplicateConfig& config);
 
+    tl::expected<std::string, ErrorCode> ValidateColdWrite(
+        const ColdWriteRequest& request);
+    tl::expected<void, ErrorCode> FinishColdWrite(
+        const ColdWriteRequest& request);
+    tl::expected<void, ErrorCode> ReattachColdWrite(
+        const UUID& owner, const ColdWriteRequest& request);
+
     /**
      * @brief Ends a put operation
      * @param object_meta Object key and optional checksum
@@ -306,7 +356,8 @@ class MasterClient {
      * @return tl::expected<void, ErrorCode> indicating success/failure
      */
     [[nodiscard]] tl::expected<void, ErrorCode> PutRevoke(
-        const std::string& key, ReplicaType replica_type);
+        const std::string& key, ReplicaType replica_type,
+        uint64_t shared_allocation_id = 0);
 
     /**
      * @brief Revokes a put operation for a batch of objects
@@ -315,7 +366,8 @@ class MasterClient {
      */
     [[nodiscard]] std::vector<tl::expected<void, ErrorCode>> BatchPutRevoke(
         const std::vector<std::string>& keys,
-        ReplicaType replica_type = ReplicaType::ALL);
+        ReplicaType replica_type = ReplicaType::ALL,
+        const std::vector<uint64_t>& shared_allocation_ids = {});
 
     /**
      * @brief Starts an upsert operation (insert or update)
@@ -356,6 +408,10 @@ class MasterClient {
     [[nodiscard]] tl::expected<void, ErrorCode> Remove(const std::string& key,
                                                        bool force = false);
 
+    // Literal prefix union; empty prefixes are invalid.
+    [[nodiscard]] tl::expected<long, ErrorCode> RemoveByPrefixes(
+        const std::vector<std::string>& prefixes, bool force = false);
+
     /**
      * @brief Removes objects from the master whose keys match a regex pattern.
      * @param str The regular expression string to match against object keys.
@@ -372,6 +428,17 @@ class MasterClient {
      * @return tl::expected<long, ErrorCode> number of removed objects or error
      */
     [[nodiscard]] tl::expected<long, ErrorCode> RemoveAll(bool force = false);
+
+    /**
+     * @brief Set the soft-pin TTL of existing objects without transferring
+     * data.
+     * @param keys Object keys in this client's tenant.
+     * @param ttl_ms TTL from now; zero clears the soft pin. Must not exceed the
+     * master's max_kv_soft_pin_ttl. Soft pins remain runtime-only hints.
+     * @return One status per key in input order; the batch is not atomic.
+     */
+    [[nodiscard]] std::vector<tl::expected<void, ErrorCode>> BatchUpdateSoftPin(
+        const std::vector<std::string>& keys, uint64_t ttl_ms);
 
     /**
      * @brief Batch remove objects and all their replicas
@@ -484,7 +551,8 @@ class MasterClient {
      * @param enable_offloading If true, enables offloading (write-to-file).
      */
     [[nodiscard]] tl::expected<void, ErrorCode> MountLocalDiskSegment(
-        const UUID& client_id, bool enable_offloading);
+        const UUID& client_id, bool enable_offloading,
+        const std::string& write_endpoint = "");
 
     /**
      * @brief Deregisters this client's local disk segment from the master,
@@ -518,6 +586,8 @@ class MasterClient {
         const GetWeightRevisionRequest& request);
     WeightRpcResult<ListWeightRevisionsResponse> ListWeightRevisions(
         const ListWeightRevisionsRequest& request);
+    WeightRpcResult<WeightRevisionMetadata> UpdateWeightPolicy(
+        const UpdateWeightPolicyRequest& request);
     WeightRpcResult<WeightRevisionLease> AcquireWeightRevisionLease(
         const AcquireWeightRevisionLeaseRequest& request);
     WeightRpcResult<WeightRevisionLease> RenewWeightRevisionLease(
@@ -730,6 +800,30 @@ class MasterClient {
     [[nodiscard]] tl::expected<QueryTaskResponse, ErrorCode> QueryTask(
         const UUID& task_id);
 
+    [[nodiscard]] tl::expected<void, ErrorCode> CancelTask(const UUID& task_id);
+    [[nodiscard]] tl::expected<bool, ErrorCode> IsTaskCancellationRequested(
+        const UUID& task_id);
+
+    /**
+     * List task summaries in this client's tenant (request.tenant_id is
+     * replaced). Keep filters fixed while following next_page_token.
+     * Pages reflect current state, not a snapshot across calls; completed
+     * tasks may disappear when task-history retention prunes them.
+     */
+    [[nodiscard]] tl::expected<ListTasksResponse, ErrorCode> ListTasks(
+        TaskListRequest request = {});
+
+    [[nodiscard]] tl::expected<UUID, ErrorCode> CreateDrainJob(
+        const CreateDrainJobRequest& request);
+    [[nodiscard]] tl::expected<UUID, ErrorCode> CreateTimedDrainJob(
+        const CreateDrainJobRequest& request, uint64_t timeout_ms);
+    [[nodiscard]] tl::expected<QueryJobResponse, ErrorCode> QueryDrainJob(
+        const UUID& job_id);
+    [[nodiscard]] tl::expected<ListDrainJobsResponse, ErrorCode> ListDrainJobs(
+        const DrainJobListRequest& request);
+    [[nodiscard]] tl::expected<void, ErrorCode> CancelDrainJob(
+        const UUID& job_id);
+
     /**
      * @brief Fetch tasks assigned to a client
      * @param batch_size Number of tasks to fetch
@@ -746,6 +840,17 @@ class MasterClient {
      */
     [[nodiscard]] tl::expected<void, ErrorCode> MarkTaskToComplete(
         const TaskCompleteRequest& task_complete);
+
+    /**
+     * @brief Report a definite shared NVMe KV miss to Master.
+     * @param key Logical object key.
+     * @param expected_allocation_id Allocation ID from the queried replica.
+     * @return Success for invalidated, absent, or superseded shared replicas;
+     *         otherwise an RPC or service error.
+     * @note Only matching metadata is removed; physical data and peers remain.
+     */
+    tl::expected<void, ErrorCode> InvalidateSharedKv(
+        const std::string& key, uint64_t expected_allocation_id);
 
     /**
      * @brief Notify master that a disk replica was evicted locally
@@ -766,7 +871,8 @@ class MasterClient {
      * was never enforced.
      * @param key The object key whose disk replica was evicted
      * @param tenant_id The tenant scope of the object
-     * @param replica_type DISK or LOCAL_DISK
+     * @param replica_type DISK, LOCAL_DISK, or DFS. DFS is accepted only for
+     * a KVCS object-storage replica through this conditional API.
      * @param expected_replica_id The replica id the caller failed on
      * @return true if evicted, false if the current record is a different
      * replica (left untouched)
@@ -790,10 +896,17 @@ class MasterClient {
                           const std::string& tenant_id,
                           ReplicaType replica_type);
 
+    // Each exclusive end delimits one physical bucket, even across tenants.
+    // One result per bucket. Never fall back to per-key deletion on RPC error.
+    [[nodiscard]] std::vector<tl::expected<void, ErrorCode>>
+    BatchEvictLocalDiskBuckets(const std::vector<std::string>& scoped_keys,
+                               const std::vector<uint32_t>& bucket_ends);
+
    private:
     /**
      * @brief Generic RPC invocation helper for single-result operations
-     * @tparam ServiceMethod Pointer to WrappedMasterService member function
+     * @tparam ServiceMethod Pointer to MasterRpcContract or sibling service
+     * member function
      * @tparam ReturnType The expected return type of the RPC call
      * @tparam Args Parameter types for the RPC call
      * @param args Arguments to pass to the RPC call
@@ -815,7 +928,8 @@ class MasterClient {
 
     /**
      * @brief Generic RPC invocation helper for batch operations
-     * @tparam ServiceMethod Pointer to WrappedMasterService member function
+     * @tparam ServiceMethod Pointer to MasterRpcContract or sibling service
+     * member function
      * @tparam ResultType The expected return type of the RPC call
      * @tparam Args Parameter types for the RPC call
      * @param input_size Size of input batch for error handling

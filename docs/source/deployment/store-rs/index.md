@@ -21,14 +21,14 @@ root CMake build and the unified Python wheel.
 :::{toctree}
 :maxdepth: 1
 
-deployment
-configuration
-python
-multi-tenant
-route-migration
-quota-validation
-rolling-upgrade
-nof
-cold-tier
-testing
+Deployment <deployment>
+Configuration <configuration>
+Python Operations <python>
+Multi-Tenant Isolation <multi-tenant>
+Route Migration <route-migration>
+Quota Validation <quota-validation>
+Rolling Upgrades <rolling-upgrade>
+NoF Operations <nof>
+Cold-Tier Validation <cold-tier>
+Testing and Validation <testing>
 :::

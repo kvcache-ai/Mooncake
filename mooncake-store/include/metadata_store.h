@@ -11,6 +11,7 @@
 #include "replica.h"
 #include "types.h"
 #include "weight_metadata_store.h"
+#include "storage/distributed/object_replica_state.h"
 
 namespace mooncake {
 
@@ -41,11 +42,14 @@ struct StandbyObjectMetadata {
 
     struct_pack::compatible<std::string, 2> session_id;
     struct_pack::compatible<uint64_t, 3> object_checksum;
+    struct_pack::compatible<std::string, 4> residency_affinity_id;
+    struct_pack::compatible<KVCacheKind, 5> kv_cache_kind;
 
     StandbyObjectMetadata() = default;
 
     YLT_REFL(StandbyObjectMetadata, client_id, size, replicas, group_id,
-             data_type, hard_pinned, session_id, object_checksum);
+             data_type, hard_pinned, session_id, object_checksum,
+             residency_affinity_id, kv_cache_kind);
 
     // Check if this metadata has valid replicas
     bool HasReplicas() const { return !replicas.empty(); }
@@ -90,9 +94,10 @@ struct StandbySnapshot {
     std::vector<StandbySegmentInfo> segments;
     std::vector<StandbyObjectEntry> objects;
     struct_pack::compatible<WeightMetadataSnapshot, 1> weight_metadata;
+    struct_pack::compatible<ObjectReplicaSnapshot, 2> object_storage;
 
     YLT_REFL(StandbySnapshot, oplog_sequence_id, segments, objects,
-             weight_metadata);
+             weight_metadata, object_storage);
 };
 
 /**
@@ -111,9 +116,12 @@ struct MetadataPayload {
 
     struct_pack::compatible<std::string, 2> session_id;
     struct_pack::compatible<uint64_t, 3> object_checksum;
+    struct_pack::compatible<std::string, 4> residency_affinity_id;
+    struct_pack::compatible<KVCacheKind, 5> kv_cache_kind;
 
     YLT_REFL(MetadataPayload, client_id, size, replicas, group_id, data_type,
-             hard_pinned, session_id, object_checksum);
+             hard_pinned, session_id, object_checksum, residency_affinity_id,
+             kv_cache_kind);
 
     // Convert to StandbyObjectMetadata
     StandbyObjectMetadata ToStandbyMetadata() const {
@@ -126,6 +134,8 @@ struct MetadataPayload {
         meta.object_checksum = object_checksum;
         meta.data_type = data_type.value_or(ObjectDataType::UNKNOWN);
         meta.hard_pinned = hard_pinned.value_or(false);
+        meta.residency_affinity_id = residency_affinity_id.value_or("");
+        meta.kv_cache_kind = kv_cache_kind.value_or(KVCacheKind::UNSPECIFIED);
         return meta;
     }
 };
@@ -166,6 +176,12 @@ class StandbySegmentRegistry {
 class MetadataStore {
    public:
     virtual ~MetadataStore() = default;
+
+    virtual bool ApplyObjectReplicaMutation(
+        const std::string& tenant_id, const std::string& key,
+        const ObjectReplicaMutation& mutation) {
+        return false;
+    }
 
     // NEW: tenant-aware methods (primary API)
     virtual bool PutMetadata(const std::string& tenant_id,

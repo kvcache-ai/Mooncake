@@ -28,13 +28,29 @@ class MasterServiceWeightManagementTest : public MasterServiceTest {
         return "weights/production/llama-70b/step-100/7/manifest";
     }
 
-    WeightRevisionMetadata Begin(MasterService& service, uint64_t payload_count,
+    WeightRevisionMetadata Begin(MasterService& service,
+                                 const std::vector<std::string>& payload_keys,
                                  uint64_t logical_bytes) {
+        std::vector<WeightAffinityMappingEntry> mapping;
+        for (const auto& key : payload_keys) {
+            mapping.push_back({key, 1024, key});
+        }
         auto result = service.BeginWeightImport(BeginWeightImportRequest{
             .identity = Identity(),
             .payload_group_id = {},
-            .expected_payload_count = payload_count,
+            .expected_payload_count = payload_keys.size(),
             .expected_logical_bytes = logical_bytes,
+            .policy =
+                WeightStoragePolicy{
+                    .preferred_residency = WeightResidencyState::HOT,
+                    .migration_mode = WeightMigrationMode::MANUAL,
+                },
+            .affinity_summary =
+                WeightAffinitySummary{
+                    .affinity_count = payload_keys.size(),
+                    .affinity_digest =
+                        ComputeWeightAffinityMappingSha256(mapping),
+                },
         });
         EXPECT_TRUE(result.has_value());
         return *result;
@@ -48,7 +64,66 @@ class MasterServiceWeightManagementTest : public MasterServiceTest {
         config.with_hard_pin = true;
         config.data_type = data_type;
         config.group_ids = std::vector<std::string>{group_id};
+        if (data_type == ObjectDataType::WEIGHT) {
+            config.residency_affinity_ids = std::vector<std::string>{key};
+        }
         PutCompletedObject(service, client_id, key, config, size);
+    }
+
+    void ExpectExpiredColdReservationReturnsCapacity() {
+        MasterServiceConfig service_config;
+        service_config.offload_config.enable_offload = true;
+        service_config.default_kv_lease_ttl = 0;
+        MasterService service(service_config);
+        PauseReplicaCleanup(service);
+        const auto owner = generate_uuid();
+        ASSERT_TRUE(service.MountLocalDiskSegment(owner, true, "cold-owner")
+                        .has_value());
+        ASSERT_TRUE(service.ReportSsdCapacity(owner, 400).has_value());
+        const std::vector<WeightAffinityMappingEntry> layout{
+            {"expired", 400, "expired"}, {"replacement", 400, "replacement"}};
+        auto importing = service.BeginWeightImport({
+            .identity = Identity(),
+            .expected_payload_count = layout.size(),
+            .expected_logical_bytes = 800,
+            .policy = WeightStoragePolicy{.preferred_residency =
+                                              WeightResidencyState::COLD},
+            .affinity_summary = {.affinity_count = layout.size(),
+                                 .affinity_digest =
+                                     ComputeWeightAffinityMappingSha256(
+                                         layout)},
+            .payload_layout = layout,
+        });
+        ASSERT_TRUE(importing.has_value());
+        ReplicateConfig config;
+        config.data_type = ObjectDataType::WEIGHT;
+        config.group_ids =
+            std::vector<std::string>{importing->manifest.payload_group_id};
+        config.residency_affinity_ids = std::vector<std::string>{"expired"};
+        auto reservation = service.PutStart(owner, "expired",
+                                            TenantId::Default(), 400, config);
+        ASSERT_TRUE(reservation.has_value());
+        ASSERT_TRUE(reservation->front().is_local_disk_replica());
+        auto usage = [&] {
+            return MasterServiceTestPeer::LocalSsdManager(service)
+                .GetUsage(owner)
+                ->used_bytes;
+        };
+        ASSERT_EQ(usage(), 400);
+        auto expire = [&] {
+            MasterServiceTestPeer(service).DiscardExpiredProcessingReplicas(
+                TenantId::Default(),
+                std::chrono::system_clock::time_point::max());
+        };
+        expire();
+        EXPECT_EQ(usage(), 0);
+        expire();
+        EXPECT_EQ(usage(), 0);
+        config.residency_affinity_ids = std::vector<std::string>{"replacement"};
+        auto replacement = service.PutStart(owner, "replacement",
+                                            TenantId::Default(), 400, config);
+        EXPECT_TRUE(replacement.has_value());
+        EXPECT_EQ(usage(), 400);
     }
 
     static CommitWeightImportRequest CommitRequest(
@@ -72,11 +147,28 @@ class MasterServiceWeightManagementTest : public MasterServiceTest {
 };
 
 TEST_F(MasterServiceWeightManagementTest,
+       RejectsUnsatisfiableSingleAffinityMixedImport) {
+    MasterService service;
+    BeginWeightImportRequest request{
+        .identity = Identity(),
+        .expected_payload_count = 1,
+        .expected_logical_bytes = 1024,
+        .affinity_summary = {.affinity_count = 1,
+                             .affinity_digest = std::string(64, 'c')},
+    };
+
+    auto importing = service.BeginWeightImport(request);
+
+    ASSERT_FALSE(importing.has_value());
+    EXPECT_EQ(WeightManagementError::POLICY_UNSATISFIABLE, importing.error());
+}
+
+TEST_F(MasterServiceWeightManagementTest,
        PublishesReadyAndRetriesAfterResponseLoss) {
     MasterService service;
     [[maybe_unused]] const auto context = PrepareSimpleSegment(service);
     const UUID client_id = generate_uuid();
-    auto importing = Begin(service, 2, 2048);
+    auto importing = Begin(service, {"payload-a", "payload-b"}, 2048);
     const std::vector<std::string> payload_keys{"payload-b", "payload-a"};
     for (const auto& key : payload_keys) {
         PutObject(service, client_id, key, importing.manifest.payload_group_id,
@@ -107,7 +199,7 @@ TEST_F(MasterServiceWeightManagementTest, RejectsMissingManifest) {
     MasterService service;
     [[maybe_unused]] const auto context = PrepareSimpleSegment(service);
     const UUID client_id = generate_uuid();
-    auto importing = Begin(service, 1, 1024);
+    auto importing = Begin(service, {"payload-a"}, 1024);
     PutObject(service, client_id, "payload-a",
               importing.manifest.payload_group_id, ObjectDataType::WEIGHT,
               1024);
@@ -130,6 +222,17 @@ TEST_F(MasterServiceWeightManagementTest, CommitsPercentEncodedIdentity) {
         .payload_group_id = {},
         .expected_payload_count = 1,
         .expected_logical_bytes = 1024,
+        .policy =
+            WeightStoragePolicy{
+                .preferred_residency = WeightResidencyState::HOT,
+                .migration_mode = WeightMigrationMode::MANUAL,
+            },
+        .affinity_summary =
+            WeightAffinitySummary{
+                .affinity_count = 1,
+                .affinity_digest = ComputeWeightAffinityMappingSha256(
+                    {{"encoded-payload", 1024, "encoded-payload"}}),
+            },
     });
     ASSERT_TRUE(importing.has_value());
     const auto manifest_key = MakeWeightManifestKey(identity);
@@ -160,6 +263,16 @@ TEST_F(MasterServiceWeightManagementTest,
         .payload_group_id = {},
         .expected_payload_count = 1,
         .expected_logical_bytes = 1024,
+        .policy =
+            WeightStoragePolicy{
+                .preferred_residency = WeightResidencyState::HOT,
+                .migration_mode = WeightMigrationMode::MANUAL,
+            },
+        .affinity_summary =
+            WeightAffinitySummary{
+                .affinity_count = 1,
+                .affinity_digest = std::string(64, 'c'),
+            },
     });
     ASSERT_FALSE(importing.has_value());
     EXPECT_EQ(WeightManagementError::INVALID_ARGUMENT, importing.error());
@@ -179,6 +292,16 @@ TEST_F(MasterServiceWeightManagementTest,
         .payload_group_id = {},
         .expected_payload_count = 1,
         .expected_logical_bytes = 1024,
+        .policy =
+            WeightStoragePolicy{
+                .preferred_residency = WeightResidencyState::HOT,
+                .migration_mode = WeightMigrationMode::MANUAL,
+            },
+        .affinity_summary =
+            WeightAffinitySummary{
+                .affinity_count = 1,
+                .affinity_digest = std::string(64, 'c'),
+            },
     });
     ASSERT_TRUE(importing.has_value());
     EXPECT_EQ(identity, importing->identity);
@@ -196,24 +319,28 @@ TEST_F(MasterServiceWeightManagementTest, RejectsWrongManifestType) {
     MasterService service;
     [[maybe_unused]] const auto context = PrepareSimpleSegment(service);
     const UUID client_id = generate_uuid();
-    auto importing = Begin(service, 1, 1024);
+    auto importing = Begin(service, {"payload-a"}, 1024);
     PutObject(service, client_id, "payload-a",
               importing.manifest.payload_group_id, ObjectDataType::WEIGHT,
               1024);
-    PutObject(service, client_id, ManifestKey(),
-              importing.manifest.payload_group_id, ObjectDataType::WEIGHT, 128);
-
-    auto result = service.CommitWeightImport(
-        CommitRequest(importing, {"payload-a"}, 1024));
+    ReplicateConfig config;
+    config.replica_num = 1;
+    config.with_hard_pin = true;
+    config.data_type = ObjectDataType::WEIGHT;
+    config.group_ids =
+        std::vector<std::string>{importing.manifest.payload_group_id};
+    config.residency_affinity_ids = std::vector<std::string>{ManifestKey()};
+    auto result = service.PutStart(client_id, ManifestKey(),
+                                   TenantId::Default(), 128, config);
     ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(WeightManagementError::CONFLICT, result.error());
+    EXPECT_EQ(ErrorCode::INVALID_PARAMS, result.error());
 }
 
 TEST_F(MasterServiceWeightManagementTest, RejectsManifestInWrongGroup) {
     MasterService service;
     [[maybe_unused]] const auto context = PrepareSimpleSegment(service);
     const UUID client_id = generate_uuid();
-    auto importing = Begin(service, 1, 1024);
+    auto importing = Begin(service, {"payload-a"}, 1024);
     PutObject(service, client_id, "payload-a",
               importing.manifest.payload_group_id, ObjectDataType::WEIGHT,
               1024);
@@ -229,7 +356,7 @@ TEST_F(MasterServiceWeightManagementTest, RejectsIncompletePayloadGroup) {
     MasterService service;
     [[maybe_unused]] const auto context = PrepareSimpleSegment(service);
     const UUID client_id = generate_uuid();
-    auto importing = Begin(service, 2, 2048);
+    auto importing = Begin(service, {"payload-a", "payload-b"}, 2048);
     PutObject(service, client_id, "payload-a",
               importing.manifest.payload_group_id, ObjectDataType::WEIGHT,
               1024);
@@ -246,7 +373,7 @@ TEST_F(MasterServiceWeightManagementTest, RejectsExtraOrphanPayload) {
     MasterService service;
     [[maybe_unused]] const auto context = PrepareSimpleSegment(service);
     const UUID client_id = generate_uuid();
-    auto importing = Begin(service, 2, 2048);
+    auto importing = Begin(service, {"payload-a", "payload-b"}, 2048);
     for (const auto& key : {"payload-a", "payload-b", "payload-orphan"}) {
         PutObject(service, client_id, key, importing.manifest.payload_group_id,
                   ObjectDataType::WEIGHT, 1024);
@@ -264,7 +391,7 @@ TEST_F(MasterServiceWeightManagementTest, RejectsMismatchedSummaryAndDigest) {
     MasterService service;
     [[maybe_unused]] const auto context = PrepareSimpleSegment(service);
     const UUID client_id = generate_uuid();
-    auto importing = Begin(service, 1, 1024);
+    auto importing = Begin(service, {"payload-a"}, 1024);
     PutObject(service, client_id, "payload-a",
               importing.manifest.payload_group_id, ObjectDataType::WEIGHT,
               1024);
@@ -288,7 +415,7 @@ TEST_F(MasterServiceWeightManagementTest, RejectsStaleGeneration) {
     MasterService service;
     [[maybe_unused]] const auto context = PrepareSimpleSegment(service);
     const UUID client_id = generate_uuid();
-    auto importing = Begin(service, 1, 1024);
+    auto importing = Begin(service, {"payload-a"}, 1024);
     PutObject(service, client_id, "payload-a",
               importing.manifest.payload_group_id, ObjectDataType::WEIGHT,
               1024);
@@ -308,7 +435,7 @@ TEST_F(MasterServiceWeightManagementTest,
     MasterService service;
     [[maybe_unused]] const auto context = PrepareSimpleSegment(service);
     const UUID client_id = generate_uuid();
-    auto importing = Begin(service, 1, 1024);
+    auto importing = Begin(service, {"payload-a"}, 1024);
     PutObject(service, client_id, "payload-a",
               importing.manifest.payload_group_id, ObjectDataType::WEIGHT,
               1024);
@@ -358,7 +485,7 @@ TEST_F(MasterServiceWeightManagementTest,
     MasterService service;
     [[maybe_unused]] const auto context = PrepareSimpleSegment(service);
     const UUID client_id = generate_uuid();
-    auto importing = Begin(service, 1, 1024);
+    auto importing = Begin(service, {"payload-a"}, 1024);
     PutObject(service, client_id, "payload-a",
               importing.manifest.payload_group_id, ObjectDataType::WEIGHT,
               1024);
@@ -411,7 +538,7 @@ TEST_F(MasterServiceWeightManagementTest,
     MasterService service;
     [[maybe_unused]] const auto context = PrepareSimpleSegment(service);
     const UUID client_id = generate_uuid();
-    auto importing = Begin(service, 1, 1024);
+    auto importing = Begin(service, {"payload-a"}, 1024);
     PutObject(service, client_id, "payload-a",
               importing.manifest.payload_group_id, ObjectDataType::WEIGHT,
               1024);
@@ -444,7 +571,83 @@ TEST_F(MasterServiceWeightManagementTest,
 
     auto result = operation.get();
     ASSERT_TRUE(result.has_value());
-    EXPECT_EQ(WeightOperationState::REHYDRATING, result->operation);
+    EXPECT_EQ(WeightOperationKind::MIGRATING, result->kind);
+}
+
+TEST_F(MasterServiceWeightManagementTest,
+       ExpiredColdReservationReturnsSsdCapacity) {
+    ExpectExpiredColdReservationReturnsCapacity();
+}
+
+TEST_F(MasterServiceWeightManagementTest,
+       ColdReservationNotificationsDoNotDoubleChargeSsdCapacity) {
+    MasterServiceConfig service_config;
+    service_config.offload_config.enable_offload = true;
+    service_config.default_kv_lease_ttl = 0;
+    MasterService service(service_config);
+    const auto owner = generate_uuid();
+    ASSERT_TRUE(
+        service.MountLocalDiskSegment(owner, true, "cold-owner").has_value());
+    ASSERT_TRUE(service.ReportSsdCapacity(owner, 1000).has_value());
+    const std::vector<WeightAffinityMappingEntry> layout{
+        {"first", 400, "first"},
+        {"second", 600, "second"},
+        {"overflow", 1, "overflow"}};
+    auto importing = service.BeginWeightImport({
+        .identity = Identity(),
+        .expected_payload_count = layout.size(),
+        .expected_logical_bytes = 1001,
+        .policy = WeightStoragePolicy{.preferred_residency =
+                                          WeightResidencyState::COLD},
+        .affinity_summary = {.affinity_count = layout.size(),
+                             .affinity_digest =
+                                 ComputeWeightAffinityMappingSha256(layout)},
+        .payload_layout = layout,
+    });
+    ASSERT_TRUE(importing.has_value());
+    ReplicateConfig config;
+    config.data_type = ObjectDataType::WEIGHT;
+    config.group_ids =
+        std::vector<std::string>{importing->manifest.payload_group_id};
+    config.residency_affinity_ids = std::vector<std::string>{"first"};
+    auto first =
+        service.PutStart(owner, "first", TenantId::Default(), 400, config);
+    ASSERT_TRUE(first.has_value());
+    ASSERT_EQ(first->size(), 1u);
+    ASSERT_TRUE(first->front().is_local_disk_replica());
+    const OffloadTaskItem task{.tenant_id = "default",
+                               .key = "first",
+                               .size = 400,
+                               .managed_weight = true};
+    StorageObjectMetadata metadata;
+    metadata.data_size = 400;
+    metadata.transport_endpoint = "cold-owner";
+    // Rescan and duplicate completion notifications must reuse the reservation.
+    for (int repeat = 0; repeat < 2; ++repeat) {
+        ASSERT_TRUE(service.NotifyOffloadSuccess(owner, {task}, {metadata})
+                        .has_value());
+    }
+    const auto deadline =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count() +
+        300000;
+    ColdWriteRequest request{owner,   owner, first->front().id, "default",
+                             "first", 400,   deadline};
+    ASSERT_TRUE(service.FinishColdWrite(request).has_value());
+    for (int repeat = 0; repeat < 2; ++repeat) {
+        ASSERT_TRUE(service.NotifyOffloadSuccess(owner, {task}, {metadata})
+                        .has_value());
+    }
+    config.residency_affinity_ids = std::vector<std::string>{"second"};
+    auto second =
+        service.PutStart(owner, "second", TenantId::Default(), 600, config);
+    ASSERT_TRUE(second.has_value());
+    config.residency_affinity_ids = std::vector<std::string>{"overflow"};
+    auto overflow =
+        service.PutStart(owner, "overflow", TenantId::Default(), 1, config);
+    ASSERT_FALSE(overflow.has_value());
+    EXPECT_EQ(overflow.error(), ErrorCode::NO_AVAILABLE_HANDLE);
 }
 
 }  // namespace

@@ -96,9 +96,33 @@ struct RdmaTask;
 using RdmaSliceStorage = Slab<RdmaSlice>;
 using RdmaTaskStorage = Slab<RdmaTask>;
 
+// The part of a Request the RDMA path reads once the task is submitted. A
+// whole Request is more than twice the size, and a task is written for every
+// request of a submit.
+struct RdmaTaskRequest {
+    Request::OpCode opcode{Request::READ};
+    int priority{PRIO_HIGH};
+    void* source{nullptr};
+    SegmentID target_id{0};
+    uint64_t target_offset{0};
+    size_t length{0};
+    uint64_t deadline_ns{0};
+
+    RdmaTaskRequest& operator=(const Request& request) {
+        opcode = request.opcode;
+        priority = request.priority;
+        source = request.source;
+        target_id = request.target_id;
+        target_offset = request.target_offset;
+        length = request.length;
+        deadline_ns = request.deadline_ns;
+        return *this;
+    }
+};
+
 struct RdmaTask {
     int num_slices;
-    Request request;
+    RdmaTaskRequest request;
     // Resolved by TransportSelector and copied from RdmaSubBatch. The
     // per-slice path runs later on worker threads, so it must carry the same
     // device policy as the aggregate allocation path.
@@ -216,11 +240,24 @@ struct RdmaSlice {
     int priority = PRIO_HIGH;
 };
 
-static inline void updateSliceStatus(RdmaSlice* slice,
+static inline bool updateSliceStatus(RdmaSlice* slice,
                                      TransferStatusEnum status) {
-    if (status == PENDING) return;
+    if (status == PENDING) return false;
     RdmaTask* task = slice->task;
-    if (!__sync_bool_compare_and_swap(&slice->word, PENDING, status)) return;
+    if (!__sync_bool_compare_and_swap(&slice->word, PENDING, status)) {
+        return false;
+    }
+    // Common single-slice completion: winning the slice->word CAS guarantees
+    // exclusive completion of this task, avoiding 3 extra atomic RMWs.
+    if (status == COMPLETED && task->num_slices == 1) {
+        __atomic_store_n(&task->transferred_bytes, slice->length,
+                         __ATOMIC_RELAXED);
+        task->success_slices.store(1, std::memory_order_relaxed);
+        task->resolved_slices.store(1, std::memory_order_relaxed);
+        __sync_bool_compare_and_swap(&task->status_word, PENDING, COMPLETED);
+        task->deref();
+        return true;
+    }
     if (status == COMPLETED) {
         __sync_fetch_and_add(&task->transferred_bytes, slice->length);
         task->success_slices.fetch_add(1, std::memory_order_acq_rel);
@@ -239,6 +276,7 @@ static inline void updateSliceStatus(RdmaSlice* slice,
         __sync_bool_compare_and_swap(&task->status_word, PENDING, final_st);
     }
     task->deref();
+    return true;
 }
 
 }  // namespace tent

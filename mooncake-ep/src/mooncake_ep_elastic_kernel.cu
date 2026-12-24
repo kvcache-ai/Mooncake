@@ -95,8 +95,10 @@ inline int combine_epilogue_smem_bytes(int hidden, int num_warps) {
     return num_warps * static_cast<int>(token_layout.get_num_bytes<false>());
 }
 
-inline device::CommCtx make_comm_ctx(const ElasticLaunchContext& ctx) {
-    device::CommCtx comm_ctx{};
+inline elastic::transport::IbgdaOps::Context make_comm_ctx(
+    const ElasticLaunchContext& ctx) {
+    elastic::transport::IbgdaOps::Context result{};
+    auto& comm_ctx = result.comm;
     comm_ctx.rank = ctx.rank;
     comm_ctx.p2p.available = ctx.nvlink_available;
     comm_ctx.p2p.peer_ptrs = ctx.ipc_peer_ptrs;
@@ -107,7 +109,9 @@ inline device::CommCtx make_comm_ctx(const ElasticLaunchContext& ctx) {
     comm_ctx.ibgda.rkeys = reinterpret_cast<const uint32_t*>(ctx.rkeys);
     comm_ctx.ibgda.local_atomic_base = ctx.rdma_send_signal_buffer;
     comm_ctx.ibgda.remote_atomic_base = ctx.rdma_recv_signal_buffer;
-    return comm_ctx;
+    result.logical_to_transport_slots = ctx.logical_to_transport_slots;
+    result.qps_per_rank = ctx.qps_per_rank;
+    return result;
 }
 
 #ifdef MOONCAKE_EP_USE_MUSA
@@ -138,7 +142,8 @@ __global__ void musa_elastic_prepare_init_kernel(void* workspace,
 }
 
 __global__ void musa_elastic_prepare_clear_barrier_kernel(
-    device::CommCtx comm_ctx, void* workspace, int rank_idx,
+    elastic::transport::IbgdaOps::Context comm_ctx, void* workspace,
+    int rank_idx,
     int num_scaleup_ranks, int num_experts, int64_t timeout_cycles) {
     const auto layout = elastic::layout::WorkspaceLayout(
         workspace, 1, num_scaleup_ranks, num_experts);
@@ -224,7 +229,8 @@ __global__ void musa_elastic_assign_slots_kernel(
 }
 
 __global__ void musa_elastic_publish_counts_kernel(
-    device::CommCtx comm_ctx, void* workspace, int rank_idx,
+    elastic::transport::IbgdaOps::Context comm_ctx, void* workspace,
+    int rank_idx,
     int num_scaleup_ranks, int num_experts) {
     const auto layout = elastic::layout::WorkspaceLayout(
         workspace, 1, num_scaleup_ranks, num_experts);
@@ -333,7 +339,8 @@ void launch_musa_elastic_prepare_dispatch(
     const int64_t* topk_idx, int* psum_num_recv_tokens_per_scaleup_rank,
     int* psum_num_recv_tokens_per_expert, int* dst_buffer_slot_idx,
     int num_tokens, int num_max_tokens_per_rank, int num_experts, int num_topk,
-    int expert_alignment, const device::CommCtx& comm_ctx,
+    int expert_alignment,
+    const elastic::transport::IbgdaOps::Context& comm_ctx,
     const ElasticLaunchContext& ctx, cudaStream_t stream) {
     constexpr int kThreads = 256;
     const int blocks = std::max(1, std::min(128, ceil_div(num_tokens, kThreads)));
@@ -1022,8 +1029,8 @@ void* launch_mooncake_elastic_combine(
     (void)token_metadata_at_forward;
     (void)channel_linked_list;
 
-    // Neither the JIT nor the prebuilt path instantiates these modes.
-    if (use_expanded_layout || !allow_multiple_reduction)
+    // CUDA JIT supports both layouts with multiple reduction.
+    if (!allow_multiple_reduction)
         unsupported_elastic_config("combine", hidden, num_experts, num_topk,
                                    num_max_tokens_per_rank, num_sms,
                                    ctx.num_scaleup_ranks);
@@ -1081,7 +1088,7 @@ void* launch_mooncake_elastic_combine(
                 ctx.backend, hybrid_scaleup_warps, hybrid_forward_warps,
                 num_sms, ctx.num_scaleout_ranks, ctx.num_scaleup_ranks, hidden,
                 num_max_tokens_per_rank, num_experts, num_topk,
-                hybrid_smem_bytes, &args, stream);
+                use_expanded_layout, hybrid_smem_bytes, &args, stream);
             return reduce_buffer;
         }
 #endif
@@ -1105,8 +1112,8 @@ void* launch_mooncake_elastic_combine(
         jit::launch_elastic_hybrid_combine_jit(
             ctx.backend, hybrid_scaleup_warps, hybrid_forward_warps, num_sms,
             ctx.num_scaleout_ranks, ctx.num_scaleup_ranks, hidden,
-            num_max_tokens_per_rank, num_experts, num_topk, hybrid_smem_bytes,
-            &args, stream);
+            num_max_tokens_per_rank, num_experts, num_topk,
+            use_expanded_layout, hybrid_smem_bytes, &args, stream);
         return reduce_buffer;
 #else // !defined(MOONCAKE_EP_USE_MUSA) && !defined(MOONCAKE_EP_USE_MACA)
         // MACA builds have no NCCL backend.
@@ -1167,8 +1174,8 @@ void* launch_mooncake_elastic_combine(
         };
         jit::launch_elastic_combine_jit(
             ctx.backend, num_combine_warps, num_sms, ctx.num_scaleup_ranks,
-            hidden, num_max_tokens_per_rank, num_experts, num_topk, smem_bytes,
-            &args, stream);
+            hidden, num_max_tokens_per_rank, num_experts, num_topk,
+            use_expanded_layout, smem_bytes, &args, stream);
         return ctx.buffer;
     }
 #endif
@@ -1188,8 +1195,8 @@ void* launch_mooncake_elastic_combine(
 #if !defined(MOONCAKE_EP_USE_MUSA) && !defined(MOONCAKE_EP_USE_MACA)
     jit::launch_elastic_combine_jit(
         ctx.backend, num_combine_warps, num_sms, ctx.num_scaleup_ranks, hidden,
-        num_max_tokens_per_rank, num_experts, num_topk, smem_bytes, &args,
-        stream);
+        num_max_tokens_per_rank, num_experts, num_topk, use_expanded_layout,
+        smem_bytes, &args, stream);
     return ctx.buffer;
 #else // !defined(MOONCAKE_EP_USE_MUSA) && !defined(MOONCAKE_EP_USE_MACA)
     // MUSA / MACA builds have no NCCL backend.
@@ -1251,8 +1258,8 @@ void launch_mooncake_elastic_combine_reduce_epilogue(
         num_smem_bytes,
         combine_epilogue_smem_bytes(hidden, num_epilogue_warps));
 
-    // Neither the JIT nor the prebuilt path instantiates these modes.
-    if (use_expanded_layout || !allow_multiple_reduction)
+    // CUDA JIT supports both layouts with multiple reduction.
+    if (!allow_multiple_reduction)
         unsupported_elastic_config("combine_reduce_epilogue", hidden,
                                    num_experts, num_topk,
                                    num_max_tokens_per_rank, num_sms,
@@ -1272,7 +1279,7 @@ void launch_mooncake_elastic_combine_reduce_epilogue(
     jit::launch_elastic_combine_reduce_epilogue_jit(
         num_epilogue_warps, num_epilogue_sms, ctx.num_scaleout_ranks,
         ctx.num_scaleup_ranks, hidden, num_max_tokens_per_rank, num_experts,
-        num_topk, smem_bytes, args, stream);
+        num_topk, use_expanded_layout, smem_bytes, args, stream);
 #else // !defined(MOONCAKE_EP_USE_MUSA) && !defined(MOONCAKE_EP_USE_MACA)
     // MUSA / MACA builds have no NCCL backend.
     constexpr int kNumEpilogueWarps = IbgdaOps::kNumCombineEpilogueWarps;

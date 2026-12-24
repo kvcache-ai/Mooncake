@@ -1,0 +1,269 @@
+name: 'E2E CI (Reusable)'
+
+# Shared hardware E2E execution workflow called by e2e-ci.yml (scheduled main
+# runs and manual workflow_dispatch) and e2e-comment.yml (/e2e PR comments).
+on:
+  workflow_call:
+    inputs:
+      checkout_sha:
+        description: Immutable 40-character commit SHA to build and test
+        type: string
+        required: true
+      pr_number:
+        description: Optional PR number forwarded to T-One integration tests
+        type: string
+        required: false
+        default: ''
+      cuda_classic:
+        description: Run CUDA 13 wheel build and T-One classic integration tests
+        type: boolean
+        required: false
+        default: false
+      cuda_tent:
+        description: Run CUDA 13 wheel build and T-One TENT integration tests
+        type: boolean
+        required: false
+        default: false
+      store_rs:
+        description: Include Store-RS in the CUDA 13 wheel and T-One integration tests
+        type: boolean
+        required: false
+        default: false
+      rocm:
+        description: Run ROCm wheel build and MI350X external PD integration tests
+        type: boolean
+        required: false
+        default: false
+      ascend:
+        description: Run Ascend Hixl build and integration tests
+        type: boolean
+        required: false
+        default: false
+      xpu:
+        description: Run Intel XPU wheel build and hardware core integration tests
+        type: boolean
+        required: false
+        default: false
+      xpu_model:
+        description: Run Intel XPU wheel build, hardware core, and vLLM model smoke tests
+        type: boolean
+        required: false
+        default: false
+      hygon:
+        description: Run Hygon HCU wheel build and cross-node integration tests
+        type: boolean
+        required: false
+        default: false
+    secrets:
+      TONE_USER_NAME:
+        required: false
+      TONE_USER_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-wheel-xpu:
+    if: >-
+      github.repository == 'kvcache-ai/Mooncake' &&
+      github.ref == 'refs/heads/main' &&
+      (inputs.xpu || inputs.xpu_model)
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci_xpu.yml
+    with:
+      checkout_ref: ${{ inputs.checkout_sha }}
+
+  xpu-integration-test:
+    needs: build-wheel-xpu
+    if: >-
+      github.repository == 'kvcache-ai/Mooncake' &&
+      github.ref == 'refs/heads/main' &&
+      (inputs.xpu || inputs.xpu_model)
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/integration-test-xpu.yml
+    with:
+      checkout_sha: ${{ inputs.checkout_sha }}
+      source_sha: ${{ needs.build-wheel-xpu.outputs.source_sha }}
+      artifact_id: ${{ needs.build-wheel-xpu.outputs.artifact_id }}
+      artifact_digest: ${{ needs.build-wheel-xpu.outputs.artifact_digest }}
+      artifact_attempt: ${{ needs.build-wheel-xpu.outputs.artifact_attempt }}
+      run_model_tests: ${{ inputs.xpu_model }}
+
+  ascend-test:
+    if: >-
+      github.repository == 'kvcache-ai/Mooncake' &&
+      github.ref == 'refs/heads/main' &&
+      inputs.ascend
+    uses: ./.github/workflows/ci_ascend.yml
+    with:
+      checkout_ref: ${{ inputs.checkout_sha }}
+
+  hygon-test:
+    if: >-
+      github.repository == 'kvcache-ai/Mooncake' &&
+      github.ref == 'refs/heads/main' &&
+      inputs.hygon
+    uses: ./.github/workflows/ci_hygon.yml
+    with:
+      checkout_ref: ${{ inputs.checkout_sha }}
+
+  build-wheel-rocm:
+    if: >-
+      github.repository == 'kvcache-ai/Mooncake' &&
+      github.ref == 'refs/heads/main' &&
+      inputs.rocm
+    uses: ./.github/workflows/ci_rocm.yml
+    with:
+      checkout_ref: ${{ inputs.checkout_sha }}
+
+  build-wheel-cu13:
+    if: >-
+      github.repository == 'kvcache-ai/Mooncake' &&
+      github.ref == 'refs/heads/main' &&
+      (inputs.cuda_classic || inputs.cuda_tent || inputs.store_rs)
+    uses: ./.github/workflows/_build-wheel.yaml
+    with:
+      checkout_ref: ${{ inputs.checkout_sha }}
+      variant: cuda13
+      python-versions: '["3.12"]'
+      artifact-prefix: mooncake-wheel-cu130
+      version-override: 0.0.0.dev0
+      use-tent: true
+      # The T-One wheel also carries the metrics instrumentation.
+      tent-metrics: true
+      use-store-rs: ${{ inputs.store_rs }}
+
+  integration-test:
+    needs:
+      - build-wheel-cu13
+    if: >-
+      github.repository == 'kvcache-ai/Mooncake' &&
+      github.ref == 'refs/heads/main' &&
+      (inputs.cuda_classic || (inputs.store_rs && !inputs.cuda_tent))
+    uses: ./.github/workflows/integration-test.yml
+    with:
+      pr_sha: ${{ inputs.checkout_sha }}
+      pr_number: ${{ inputs.pr_number }}
+      source_run_id: ${{ github.run_id }}
+      artifact_name: mooncake-wheel-cu130-py312
+      run-store-rs: ${{ inputs.store_rs }}
+    secrets: inherit
+
+  rocm-integration-test:
+    needs:
+      - build-wheel-rocm
+    if: >-
+      github.repository == 'kvcache-ai/Mooncake' &&
+      github.ref == 'refs/heads/main' &&
+      inputs.rocm
+    uses: ./.github/workflows/integration-test-rocm.yml
+    with:
+      checkout_ref: ${{ inputs.checkout_sha }}
+
+  # Same wheel and test cases as integration-test, but the T-One containers
+  # activate the TENT runtime (MC_USE_TENT=1) instead of the classic engine.
+  # Runs in parallel so classic regression coverage is preserved while TENT
+  # is validated on its way to becoming the default runtime.
+  integration-test-tent:
+    needs:
+      - build-wheel-cu13
+    if: >-
+      github.repository == 'kvcache-ai/Mooncake' &&
+      github.ref == 'refs/heads/main' &&
+      (inputs.cuda_tent || (inputs.store_rs && !inputs.cuda_classic))
+    uses: ./.github/workflows/integration-test.yml
+    with:
+      pr_sha: ${{ inputs.checkout_sha }}
+      pr_number: ${{ inputs.pr_number }}
+      source_run_id: ${{ github.run_id }}
+      artifact_name: mooncake-wheel-cu130-py312
+      use-tent: true
+      run-store-rs: ${{ inputs.store_rs }}
+    secrets: inherit
+
+  e2e-gate:
+    name: E2E Gate
+    if: >-
+      always() &&
+      github.repository == 'kvcache-ai/Mooncake' &&
+      github.ref == 'refs/heads/main'
+    needs:
+      - ascend-test
+      - hygon-test
+      - build-wheel-cu13
+      - build-wheel-rocm
+      - integration-test
+      - rocm-integration-test
+      - integration-test-tent
+      - build-wheel-xpu
+      - xpu-integration-test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check E2E results
+        env:
+          CHECKOUT_SHA: ${{ inputs.checkout_sha }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          RUN_CUDA_CLASSIC: ${{ inputs.cuda_classic }}
+          RUN_CUDA_TENT: ${{ inputs.cuda_tent }}
+          RUN_STORE_RS: ${{ inputs.store_rs }}
+          RUN_ROCM: ${{ inputs.rocm }}
+          RUN_ASCEND: ${{ inputs.ascend }}
+          RUN_XPU: ${{ inputs.xpu }}
+          RUN_XPU_MODEL: ${{ inputs.xpu_model }}
+          RUN_HYGON: ${{ inputs.hygon }}
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          echo "SHA: ${CHECKOUT_SHA}"
+          if [ -n "${PR_NUMBER}" ]; then
+            echo "PR: #${PR_NUMBER}"
+          fi
+          echo "Selected targets: cuda_classic=${RUN_CUDA_CLASSIC} cuda_tent=${RUN_CUDA_TENT} store_rs=${RUN_STORE_RS} rocm=${RUN_ROCM} ascend=${RUN_ASCEND} xpu=${RUN_XPU} xpu_model=${RUN_XPU_MODEL} hygon=${RUN_HYGON}"
+          if [ "${RUN_CUDA_CLASSIC}" != "true" ] && [ "${RUN_CUDA_TENT}" != "true" ] && \
+             [ "${RUN_STORE_RS}" != "true" ] && [ "${RUN_ROCM}" != "true" ] && \
+             [ "${RUN_ASCEND}" != "true" ] && [ "${RUN_XPU}" != "true" ] && \
+             [ "${RUN_XPU_MODEL}" != "true" ] && [ "${RUN_HYGON}" != "true" ]; then
+            echo "::error::No E2E targets were selected."
+            exit 1
+          fi
+          failing=$(echo "$NEEDS_JSON" | jq -r \
+            --arg cuda_classic "${RUN_CUDA_CLASSIC}" \
+            --arg cuda_tent "${RUN_CUDA_TENT}" \
+            --arg store_rs "${RUN_STORE_RS}" \
+            --arg rocm "${RUN_ROCM}" \
+            --arg ascend "${RUN_ASCEND}" \
+            --arg xpu "${RUN_XPU}" \
+            --arg xpu_model "${RUN_XPU_MODEL}" \
+            --arg hygon "${RUN_HYGON}" '
+            def expected($job):
+              if ($job == "build-wheel-cu13") then
+                (if ($cuda_classic == "true" or $cuda_tent == "true" or $store_rs == "true") then "success" else "skipped" end)
+              elif ($job == "integration-test") then
+                (if ($cuda_classic == "true" or ($store_rs == "true" and $cuda_tent != "true")) then "success" else "skipped" end)
+              elif ($job == "integration-test-tent") then
+                (if ($cuda_tent == "true" or ($store_rs == "true" and $cuda_classic != "true")) then "success" else "skipped" end)
+              elif ($job == "build-wheel-rocm" or $job == "rocm-integration-test") then
+                (if $rocm == "true" then "success" else "skipped" end)
+              elif ($job == "ascend-test") then
+                (if $ascend == "true" then "success" else "skipped" end)
+              elif ($job == "build-wheel-xpu" or $job == "xpu-integration-test") then
+                (if ($xpu == "true" or $xpu_model == "true") then "success" else "skipped" end)
+              elif ($job == "hygon-test") then
+                (if $hygon == "true" then "success" else "skipped" end)
+              else
+                "success"
+              end;
+            to_entries[] |
+            expected(.key) as $want |
+            select(.value.result != $want) |
+            "\(.key): \(.value.result) (expected \($want))"')
+          if [ -n "$failing" ]; then
+            echo "::error::The following E2E jobs failed:"
+            echo "$failing"
+            exit 1
+          fi
+          echo "All selected E2E checks passed."

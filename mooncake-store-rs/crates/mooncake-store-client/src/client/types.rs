@@ -81,6 +81,42 @@ pub struct BandwidthShaping {
     pub max_inflight_bytes_per_batch: Option<u64>,
 }
 
+/// Bounds owner-local publications that still need exact route confirmation.
+///
+/// The limit is enforced by the allocation owner before a remote reserve takes
+/// physical memory. It only applies while asynchronous publication tracking is
+/// unhealthy; normal finalized writes do not accumulate in this ledger.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AllocationLifecycleConfig {
+    pub max_pending_publications: usize,
+    pub max_pending_publication_bytes: u64,
+}
+
+impl Default for AllocationLifecycleConfig {
+    fn default() -> Self {
+        Self {
+            max_pending_publications: 8192,
+            max_pending_publication_bytes: 1024 * 1024 * 1024,
+        }
+    }
+}
+
+impl AllocationLifecycleConfig {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn max_pending_publications(mut self, max_pending_publications: usize) -> Self {
+        self.max_pending_publications = max_pending_publications.max(1);
+        self
+    }
+
+    pub fn max_pending_publication_bytes(mut self, max_pending_publication_bytes: u64) -> Self {
+        self.max_pending_publication_bytes = max_pending_publication_bytes.max(1);
+        self
+    }
+}
+
 impl BandwidthShaping {
     pub fn new() -> Self {
         Self {
@@ -143,6 +179,7 @@ impl NamespaceQuota {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReplicationPolicy {
+    pub storage_policy: mooncake_store_core::ObjectStoragePolicy,
     pub replica_count: Option<usize>,
     pub with_soft_pin: bool,
     pub preferred_segments: Vec<SegmentName>,
@@ -154,6 +191,7 @@ pub struct ReplicationPolicy {
 impl Default for ReplicationPolicy {
     fn default() -> Self {
         Self {
+            storage_policy: mooncake_store_core::ObjectStoragePolicy::default(),
             replica_count: None,
             with_soft_pin: false,
             preferred_segments: Vec::new(),
@@ -167,6 +205,11 @@ impl Default for ReplicationPolicy {
 impl ReplicationPolicy {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn storage_policy(mut self, policy: mooncake_store_core::ObjectStoragePolicy) -> Self {
+        self.storage_policy = policy;
+        self
     }
 
     pub fn replica_count(mut self, replica_count: usize) -> Self {
