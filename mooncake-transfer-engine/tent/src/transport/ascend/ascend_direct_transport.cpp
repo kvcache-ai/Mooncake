@@ -2100,15 +2100,8 @@ Status AscendDirectTransport::getTransferStatus(SubBatchRef batch, int task_id,
 
     const GroupKey group_key{handle, task.local_engine_idx, task.local_copy};
 
-    // A stream consumer may first poll at retirement, after the deadline.
-    // Check physical completion once before timing out a local copy.
-    const bool expired = task.start_time_ns > 0 &&
-                         now - task.start_time_ns > transfer_timeout_ns_;
-    auto late_status = TransferStatusEnum::PENDING;
-    if (expired && task.completion_group != HixlTask::kNoCompletionGroup) {
-        late_status = local_copies_[task.local_engine_idx]->poll(handle);
-    }
-    if (expired && late_status == TransferStatusEnum::PENDING) {
+    if (task.start_time_ns > 0 &&
+        (now - task.start_time_ns) > transfer_timeout_ns_) {
         t_poll_cache.invalidate(transport_id_, task.local_engine_idx, handle,
                                 task.local_copy);
         if (task.local_copy) {
@@ -2147,7 +2140,7 @@ Status AscendDirectTransport::getTransferStatus(SubBatchRef batch, int task_id,
         if (auto* cached =
                 t_poll_cache.find(transport_id_, task.local_engine_idx, handle,
                                   /*local_copy=*/true);
-            !expired && cached != nullptr && cached->last_poll_ns != 0 &&
+            cached != nullptr && cached->last_poll_ns != 0 &&
             now - cached->last_poll_ns < local_cache_ns) {
             status = TransferStatus{LoadTaskStatus(task), LoadTaskBytes(task)};
             return Status::OK();
@@ -2165,8 +2158,7 @@ Status AscendDirectTransport::getTransferStatus(SubBatchRef batch, int task_id,
             }
         } else {
             const auto mapped =
-                expired ? late_status
-                        : local_copies_[task.local_engine_idx]->poll(handle);
+                local_copies_[task.local_engine_idx]->poll(handle);
             if (mapped == TransferStatusEnum::COMPLETED ||
                 mapped == TransferStatusEnum::FAILED) {
                 t_poll_cache.invalidate(transport_id_, task.local_engine_idx,

@@ -1043,7 +1043,7 @@ TEST_F(AscendDirectTransportTest, CompletionGroupsPreserveTaskOrder) {
     WaitUntilTerminal(*transport_, batch_, 1);
 }
 
-TEST_F(AscendDirectTransportTest, CompletedCopySurvivesLateStreamRetirement) {
+TEST_F(AscendDirectTransportTest, StreamWaitPreservesLocalCopyTimeout) {
     auto conf = std::make_shared<Config>();
     conf->set("transports/ascend_direct/transfer_timeout_ms", 1);
     ASSERT_TRUE(Install(conf).ok());
@@ -1054,11 +1054,14 @@ TEST_F(AscendDirectTransportTest, CompletedCopySurvivesLateStreamRetirement) {
             .ok());
     auto consumer = reinterpret_cast<aclrtStream>(0x5000);
     ASSERT_TRUE(transport_->waitSubBatchOnStream(batch_, consumer).ok());
-    // Simulate a late first poll without relying on scheduler timing.
+    // A device wait does not extend the host deadline, even when the
+    // mock copy has already written its completion flag.
+    const int destroys_before = g_stream_destroys;
     static_cast<HixlSubBatch*>(batch_)->task_list.at(0).start_time_ns = 1;
     TransferStatus status{};
     ASSERT_TRUE(transport_->getTransferStatus(batch_, 0, status).ok());
-    EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
+    EXPECT_EQ(status.s, TransferStatusEnum::TIMEOUT);
+    EXPECT_GT(g_stream_destroys, destroys_before);
     EXPECT_EQ(g_live_events.load(), 1);
     ASSERT_TRUE(transport_->freeSubBatch(batch_).ok());
     EXPECT_EQ(g_live_events.load(), 0);
