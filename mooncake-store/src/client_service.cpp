@@ -620,11 +620,11 @@ Client::~Client() {
 
 ReplicateConfig Client::AttachHostId(const ReplicateConfig& config) const {
     ReplicateConfig client_cfg = config;
-    if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs()) {
-        // KVCS is represented by one Mooncake DFS descriptor. The adapter
-        // independently handles target placement and provider replicas, so a
-        // Mooncake replica count greater than one must not create a policy the
-        // single target descriptor cannot satisfy.
+    if (dfs_storage_backend_ &&
+        dfs_storage_backend_->UsesKeyNativeObjectStorage()) {
+        // One Mooncake DFS descriptor names the object. The provider places
+        // replicas itself, so a Mooncake replica count above one cannot be
+        // satisfied by that descriptor.
         client_cfg.dfs_replica_num = 1;
     }
     if (!host_id_.empty()) {
@@ -4286,7 +4286,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPutRevoke(
 }
 
 tl::expected<void, ErrorCode> Client::Remove(const ObjectKey& key, bool force) {
-    if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs()) {
+    if (dfs_storage_backend_ &&
+        dfs_storage_backend_->UsesKeyNativeObjectStorage()) {
         auto results = BatchRemove({key}, force);
         if (results.size() != 1)
             return tl::unexpected(ErrorCode::INTERNAL_ERROR);
@@ -4312,7 +4313,8 @@ tl::expected<void, ErrorCode> Client::Remove(const ObjectKey& key, bool force) {
 tl::expected<long, ErrorCode> Client::RemoveByPrefixes(
     const std::vector<std::string>& prefixes, bool force) {
     if (prefixes.empty()) return 0L;
-    if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs())
+    if (dfs_storage_backend_ &&
+        dfs_storage_backend_->UsesKeyNativeObjectStorage())
         return tl::unexpected(ErrorCode::NOT_SUPPORTED);
     if (!hot_cache_) return master_client_.RemoveByPrefixes(prefixes, force);
     const auto matcher = PrefixMatcher::Create(prefixes);
@@ -4328,9 +4330,10 @@ tl::expected<long, ErrorCode> Client::RemoveByPrefixes(
 
 tl::expected<long, ErrorCode> Client::RemoveByRegex(const ObjectKey& str,
                                                     bool force) {
-    // KVCS has no provider-side key listing or conditional bulk delete yet.
-    // Removing only Master metadata would skip provider cleanup.
-    if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs())
+    // Key-native providers have no key listing. Master bulk delete returns
+    // only a count, so removing metadata here would leave provider objects.
+    if (dfs_storage_backend_ &&
+        dfs_storage_backend_->UsesKeyNativeObjectStorage())
         return tl::unexpected(ErrorCode::NOT_SUPPORTED);
     if (hot_cache_) {
         hot_cache_->BumpCacheEpoch();
@@ -4351,7 +4354,8 @@ tl::expected<long, ErrorCode> Client::RemoveByRegex(const ObjectKey& str,
 }
 
 tl::expected<long, ErrorCode> Client::RemoveAll(bool force) {
-    if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs())
+    if (dfs_storage_backend_ &&
+        dfs_storage_backend_->UsesKeyNativeObjectStorage())
         return tl::unexpected(ErrorCode::NOT_SUPPORTED);
     if (hot_cache_) {
         hot_cache_->BumpCacheEpoch();
@@ -4386,7 +4390,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchRemove(
         }
     }
 
-    if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs() &&
+    if (dfs_storage_backend_ &&
+        dfs_storage_backend_->UsesKeyNativeObjectStorage() &&
         !removed_keys.empty()) {
         const auto deleted =
             dfs_storage_backend_->BatchDeleteObjects(removed_keys);
@@ -6049,6 +6054,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
         .uses_kvcs = dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs(),
         .object_checksum_enabled = object_checksum_enabled_,
         .legacy_tcp_proto_forced = IsLegacyTcpProtoForced(),
+        .uses_hf3fs_kvcache =
+            dfs_storage_backend_ && dfs_storage_backend_->UsesHf3fsKvCache(),
     };
     if (const auto reason = detail::CheckClientPiecePutSupport(client_caps)) {
         LOG(WARNING) << "BatchPut(PiecePut) not supported: " << *reason;
@@ -6252,12 +6259,13 @@ ErrorCode Client::ReadDfsReplica(const std::string& key,
 void Client::ReconcileMissingKvcsReplica(
     const std::string& key, const QueryResult& query_result,
     const Replica::Descriptor& replica_descriptor) {
-    if (!dfs_storage_backend_ || !dfs_storage_backend_->UsesKvcs() ||
+    if (!dfs_storage_backend_ ||
+        !dfs_storage_backend_->UsesKeyNativeObjectStorage() ||
         !replica_descriptor.is_dfs_replica()) {
         return;
     }
     if (!query_result.resolved_tenant_id.has_value()) {
-        LOG(WARNING) << "Cannot reconcile missing KVCS replica without "
+        LOG(WARNING) << "Cannot reconcile missing DFS object replica without "
                         "resolved tenant, key="
                      << key;
         return;
@@ -6267,12 +6275,14 @@ void Client::ReconcileMissingKvcsReplica(
         key, *query_result.resolved_tenant_id, ReplicaType::DFS,
         replica_descriptor.id);
     if (!evicted) {
-        LOG(WARNING) << "Failed to reconcile missing KVCS replica, key=" << key
-                     << ", replica_id=" << replica_descriptor.id
+        LOG(WARNING) << "Failed to reconcile missing DFS object replica, key="
+                     << key << ", replica_id=" << replica_descriptor.id
                      << ", error=" << toString(evicted.error());
     } else if (!*evicted) {
-        VLOG(1) << "KVCS replica was replaced before miss reconciliation, key="
-                << key << ", replica_id=" << replica_descriptor.id;
+        VLOG(1)
+            << "DFS object replica was replaced before miss reconciliation, "
+               "key="
+            << key << ", replica_id=" << replica_descriptor.id;
     }
 }
 

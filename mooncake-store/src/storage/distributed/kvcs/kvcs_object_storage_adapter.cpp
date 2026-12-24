@@ -1,4 +1,5 @@
 #include "storage/distributed/kvcs/kvcs_object_storage_adapter.h"
+#include "storage/distributed/indexed_results.h"
 
 #include <algorithm>
 #include <array>
@@ -34,19 +35,12 @@ void RunKvcsBatch(const std::vector<size_t>& request_indices,
                   Convert&& convert) {
     if (request_indices.empty()) return;
     try {
-        auto driver_results = call();
-        if (driver_results.size() != request_indices.size()) {
-            for (size_t index : request_indices)
-                results[index] = tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
-            return;
-        }
-        for (size_t i = 0; i < driver_results.size(); ++i) {
-            results[request_indices[i]] =
-                convert(std::move(driver_results[i]), request_indices[i]);
-        }
+        ScatterIndexedResults(
+            request_indices, call(), results, [&](auto result, size_t i) {
+                return convert(std::move(result), request_indices[i]);
+            });
     } catch (...) {
-        for (size_t index : request_indices)
-            results[index] = tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+        SetIndexedErrors(request_indices, results, ErrorCode::INTERNAL_ERROR);
     }
 }
 

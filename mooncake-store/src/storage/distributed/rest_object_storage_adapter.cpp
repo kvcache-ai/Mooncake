@@ -1,4 +1,5 @@
 #include "storage/distributed/rest_object_storage_adapter.h"
+#include "storage/distributed/iovec_util.h"
 
 #include <curl/curl.h>
 
@@ -101,20 +102,6 @@ size_t HeaderCallback(char* data, size_t size, size_t count, void* user_data) {
         (*headers)[std::move(name)] = std::move(value);
     }
     return length;
-}
-
-tl::expected<size_t, ErrorCode> GetIovecSize(const iovec* iov, int iovcnt) {
-    if (iovcnt < 0 || (!iov && iovcnt > 0))
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    size_t total = 0;
-    for (int i = 0; i < iovcnt; ++i) {
-        if ((!iov[i].iov_base && iov[i].iov_len > 0) ||
-            iov[i].iov_len > std::numeric_limits<size_t>::max() - total) {
-            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-        }
-        total += iov[i].iov_len;
-    }
-    return total;
 }
 
 struct IovecUploadContext {
@@ -853,27 +840,17 @@ tl::expected<size_t, ErrorCode> RestObjectStorageAdapter::GetRange(
 tl::expected<size_t, ErrorCode> RestObjectStorageAdapter::GetV(
     const std::string& logical_key, const iovec* iov, int iovcnt,
     off_t offset) {
-    if (offset < 0 || iovcnt < 0 || (!iov && iovcnt > 0))
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    size_t total = 0;
-    for (int i = 0; i < iovcnt; ++i) {
-        if ((!iov[i].iov_base && iov[i].iov_len > 0) ||
-            iov[i].iov_len > std::numeric_limits<size_t>::max() - total)
-            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-        total += iov[i].iov_len;
-    }
-    if (total == 0) return 0;
-    std::string data(total, '\0');
+    if (offset < 0) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    auto total = GetIovecSize(iov, iovcnt);
+    if (!total) return tl::make_unexpected(total.error());
+    if (*total == 0) return 0;
+    std::string data(*total, '\0');
     auto result = GetRange(logical_key, data.data(), data.size(), offset);
     if (!result) return tl::make_unexpected(result.error());
-    size_t copied = 0;
-    for (int i = 0; i < iovcnt; ++i) {
-        if (iov[i].iov_len > 0) {
-            std::memcpy(iov[i].iov_base, data.data() + copied, iov[i].iov_len);
-        }
-        copied += iov[i].iov_len;
+    if (!CopyToIovec(iov, iovcnt, data.data(), *total)) {
+        return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
     }
-    return total;
+    return *total;
 }
 
 tl::expected<void, ErrorCode> RestObjectStorageAdapter::Delete(

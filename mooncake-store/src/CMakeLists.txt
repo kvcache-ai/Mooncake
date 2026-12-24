@@ -123,6 +123,8 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     shared_nvme_kv_backend.cpp
     client_metric.cpp
     storage/distributed/kvcs/kvcs_object_storage_adapter.cpp
+    storage/distributed/hf3fs_kvcache/hf3fs_kvcache_client.cpp
+    storage/distributed/hf3fs_kvcache/hf3fs_kvcache_object_storage_adapter.cpp
     nvme_kv/backend.cpp
     nvme_kv/connector.cpp
     nvme_kv/config/connector_config.cpp
@@ -231,6 +233,22 @@ else()
 endif()
 set(MOONCAKE_KVCS_SDK_FOUND
     ${MOONCAKE_KVCS_SDK_FOUND}
+    PARENT_SCOPE)
+
+# The 3FS vnext KVCache SDK is optional. Without it the adapter returns
+# NOT_SUPPORTED and a normal Store build still succeeds.
+set(MOONCAKE_HF3FS_KVCACHE_FOUND OFF)
+find_path(MOONCAKE_HF3FS_KVCACHE_INCLUDE_DIR NAMES KvCacheLib.h)
+find_library(MOONCAKE_HF3FS_KVCACHE_LIBRARY NAMES hf3fs_kvcache)
+if(MOONCAKE_HF3FS_KVCACHE_INCLUDE_DIR AND MOONCAKE_HF3FS_KVCACHE_LIBRARY)
+  set(MOONCAKE_HF3FS_KVCACHE_FOUND ON)
+  message(STATUS "3FS KVCache SDK found: ${MOONCAKE_HF3FS_KVCACHE_LIBRARY}")
+else()
+  message(STATUS
+          "3FS KVCache SDK not found: adapter builds with unsupported stub")
+endif()
+set(MOONCAKE_HF3FS_KVCACHE_FOUND
+    ${MOONCAKE_HF3FS_KVCACHE_FOUND}
     PARENT_SCOPE)
 
 # RISC-V toolchains may implement 16-byte atomic operations in libatomic rather
@@ -714,6 +732,14 @@ if(BUILD_UNIT_TESTS)
   target_compile_definitions(mooncake_store_client_objects
                              PRIVATE MOONCAKE_ENABLE_NVME_KV_TEST_STUB=1)
 endif()
+if(MOONCAKE_HF3FS_KVCACHE_FOUND)
+  target_compile_definitions(mooncake_store_client_objects
+                             PRIVATE MOONCAKE_HAVE_HF3FS_KVCACHE=1)
+  target_include_directories(mooncake_store_client_objects
+                             PRIVATE ${MOONCAKE_HF3FS_KVCACHE_INCLUDE_DIR})
+  target_link_libraries(mooncake_store_client_objects
+                        PRIVATE ${MOONCAKE_HF3FS_KVCACHE_LIBRARY})
+endif()
 if(TARGET Mooncake::liburing)
   target_compile_definitions(mooncake_store_client_objects PRIVATE USE_URING)
   target_link_libraries(mooncake_store_client_objects
@@ -854,6 +880,9 @@ if(USE_NOF)
 endif()
 if(MOONCAKE_KVCS_SDK_FOUND)
   target_link_libraries(mooncake_store PRIVATE PkgConfig::KVCS)
+endif()
+if(MOONCAKE_HF3FS_KVCACHE_FOUND)
+  target_link_libraries(mooncake_store PRIVATE ${MOONCAKE_HF3FS_KVCACHE_LIBRARY})
 endif()
 if(KV_EVENTS_ZMQ_FOUND)
   target_link_libraries(mooncake_store PRIVATE Mooncake::libzmq)

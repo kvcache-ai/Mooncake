@@ -10,6 +10,7 @@
 #include "environ.h"
 #include "environment_variables.h"
 #include "storage/distributed/dfs_allocator_interface.h"
+#include "storage/distributed/hf3fs_kvcache/hf3fs_kvcache_driver.h"
 
 namespace mooncake {
 namespace {
@@ -74,6 +75,41 @@ bool DistributedStorageConfig::Validate() const {
             return false;
         }
         return ValidateEvictionSettings(*this);
+    }
+    if (UsesHf3fsKvCache()) {
+        if (!single_tenant) {
+            LOG(ERROR) << "DistributedStorageConfig: 3FS KVCache currently "
+                          "requires single_tenant=true";
+            return false;
+        }
+        if (hf3fs_kvcache_launcher.empty() ||
+            !std::filesystem::path(hf3fs_kvcache_launcher).is_absolute()) {
+            LOG(ERROR) << "DistributedStorageConfig: 3FS KVCache launcher "
+                          "must be an absolute path";
+            return false;
+        }
+        if (!IsValidHf3fsKvCacheTable(hf3fs_kvcache_table)) {
+            LOG(ERROR) << "DistributedStorageConfig: 3FS KVCache table name "
+                          "must be 1 to 16 bytes and must not contain ':'";
+            return false;
+        }
+        if (hf3fs_kvcache_buffer_bytes == 0 ||
+            hf3fs_kvcache_buffer_bytes % 4096 != 0 ||
+            hf3fs_kvcache_buffers <= 0) {
+            LOG(ERROR) << "DistributedStorageConfig: 3FS KVCache buffers must "
+                          "be non-zero and 4096-byte aligned";
+            return false;
+        }
+        if (hf3fs_kvcache_ec_data == 0 ||
+            hf3fs_kvcache_ec_data > std::numeric_limits<uint32_t>::max() ||
+            hf3fs_kvcache_ec_parity > std::numeric_limits<uint32_t>::max()) {
+            LOG(ERROR) << "DistributedStorageConfig: invalid 3FS KVCache EC "
+                          "parameters, data="
+                       << hf3fs_kvcache_ec_data
+                       << ", parity=" << hf3fs_kvcache_ec_parity;
+            return false;
+        }
+        return true;
     }
     if (fsdir.empty()) {
         LOG(ERROR) << "DistributedStorageConfig: fsdir is empty";
@@ -201,6 +237,26 @@ DistributedStorageConfig DistributedStorageConfig::FromEnvironment() {
     config.eviction_check_interval = std::chrono::seconds(Environ::ReadOr(
         Variables::MOONCAKE_DFS_EVICTION_CHECK_INTERVAL,
         static_cast<int>(config.eviction_check_interval.count())));
+    config.hf3fs_kvcache_launcher =
+        Environ::ReadOr(Variables::MOONCAKE_HF3FS_KVCACHE_LAUNCHER,
+                        config.hf3fs_kvcache_launcher);
+    config.hf3fs_kvcache_table = Environ::ReadOr(
+        Variables::MOONCAKE_HF3FS_KVCACHE_TABLE, config.hf3fs_kvcache_table);
+    config.hf3fs_kvcache_timeout_us =
+        Environ::ReadOr(Variables::MOONCAKE_HF3FS_KVCACHE_TIMEOUT_US,
+                        config.hf3fs_kvcache_timeout_us);
+    config.hf3fs_kvcache_buffer_bytes =
+        Environ::ReadOr(Variables::MOONCAKE_HF3FS_KVCACHE_BUFFER_BYTES,
+                        config.hf3fs_kvcache_buffer_bytes);
+    config.hf3fs_kvcache_buffers =
+        Environ::ReadOr(Variables::MOONCAKE_HF3FS_KVCACHE_BUFFERS,
+                        config.hf3fs_kvcache_buffers);
+    config.hf3fs_kvcache_ec_data =
+        Environ::ReadOr(Variables::MOONCAKE_HF3FS_KVCACHE_EC_DATA,
+                        config.hf3fs_kvcache_ec_data);
+    config.hf3fs_kvcache_ec_parity =
+        Environ::ReadOr(Variables::MOONCAKE_HF3FS_KVCACHE_EC_PARITY,
+                        config.hf3fs_kvcache_ec_parity);
     return config;
 }
 
@@ -220,7 +276,14 @@ std::string DistributedStorageConfig::FormatStr() const {
         << ", deferred_free_seconds=" << deferred_free_duration.count()
         << ", eviction_check_interval_seconds="
         << eviction_check_interval.count()
-        << ", object_storage_config_path=" << object_storage_config_path;
+        << ", object_storage_config_path=" << object_storage_config_path
+        << ", hf3fs_kvcache_launcher=" << hf3fs_kvcache_launcher
+        << ", hf3fs_kvcache_table=" << hf3fs_kvcache_table
+        << ", hf3fs_kvcache_timeout_us=" << hf3fs_kvcache_timeout_us
+        << ", hf3fs_kvcache_buffer_bytes=" << hf3fs_kvcache_buffer_bytes
+        << ", hf3fs_kvcache_buffers=" << hf3fs_kvcache_buffers
+        << ", hf3fs_kvcache_ec_data=" << hf3fs_kvcache_ec_data
+        << ", hf3fs_kvcache_ec_parity=" << hf3fs_kvcache_ec_parity;
     return oss.str();
 }
 

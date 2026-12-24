@@ -182,6 +182,51 @@ TEST_F(MasterServiceTest,
 }
 
 TEST_F(MasterServiceTest,
+       Hf3fsKvCacheMintsKeyNativeDescriptorWithoutAllocator) {
+    ScopedEnvVar clear_enable_dfs("MOONCAKE_ENABLE_DFS");
+    ScopedEnvVar clear_dfs_enabled("MOONCAKE_DFS_ENABLED");
+    ScopedEnvVar adapter("MOONCAKE_DFS_FS_ADAPTER", "hf3fs-kvcache");
+    ScopedEnvVar root("MOONCAKE_DFS_ROOT_DIR", "/tmp/hf3fs-kvcache-root");
+    ScopedEnvVar launcher("MOONCAKE_HF3FS_KVCACHE_LAUNCHER",
+                          "/tmp/hf3fs-kvcache-launcher.toml");
+    ScopedEnvVar table("MOONCAKE_HF3FS_KVCACHE_TABLE", "kv");
+    ScopedEnvVar timeout("MOONCAKE_HF3FS_KVCACHE_TIMEOUT_US", "30000000");
+    ScopedEnvVar buffer_bytes("MOONCAKE_HF3FS_KVCACHE_BUFFER_BYTES",
+                              "67108864");
+    ScopedEnvVar buffers("MOONCAKE_HF3FS_KVCACHE_BUFFERS", "4");
+    ScopedEnvVar ec_data("MOONCAKE_HF3FS_KVCACHE_EC_DATA", "2");
+    ScopedEnvVar ec_parity("MOONCAKE_HF3FS_KVCACHE_EC_PARITY", "1");
+    ScopedEnvVar single_tenant("MOONCAKE_DFS_SINGLE_TENANT", "true");
+
+    MasterService service(MasterServiceConfig{});
+    EXPECT_TRUE(MasterServiceTestPeer::EnableDfs(service));
+    EXPECT_FALSE(MasterServiceTestPeer::FilesystemDfsEnabled(service));
+    EXPECT_FALSE(MasterServiceTestPeer::UsesKvcs(service));
+    EXPECT_TRUE(MasterServiceTestPeer::UsesHf3fsKvCache(service));
+
+    ReplicateConfig config;
+    config.replica_num = 0;
+    config.dfs_replica_num = 1;
+    constexpr uint64_t kSize = 128;
+    auto first = service.PutStart(generate_uuid(), "hf3fs-a",
+                                  TenantId::Default(), kSize, config);
+    ASSERT_TRUE(first) << toString(first.error());
+    ASSERT_EQ(first->size(), 1u);
+    ASSERT_TRUE(first->front().is_dfs_replica());
+    const auto& desc = first->front().get_dfs_descriptor();
+    EXPECT_TRUE(desc.file_path.empty());
+    EXPECT_EQ(desc.offset, 0u);
+    EXPECT_EQ(desc.shard_idx, -1);
+    EXPECT_EQ(desc.object_size, kSize);
+    EXPECT_EQ(desc.aligned_size, kSize);
+
+    auto second = service.PutStart(generate_uuid(), "hf3fs-b",
+                                   TenantId::Default(), kSize, config);
+    ASSERT_TRUE(second) << toString(second.error());
+    ASSERT_EQ(second->size(), 1u);
+}
+
+TEST_F(MasterServiceTest,
        KvcsCapacityWatermarkEvictsDfsReplicaAndProviderData) {
     ScopedEnvVar clear_enable_dfs("MOONCAKE_ENABLE_DFS");
     ScopedEnvVar clear_dfs_enabled("MOONCAKE_DFS_ENABLED");

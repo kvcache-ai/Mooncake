@@ -2689,6 +2689,10 @@ class MasterService {
     // Join before destroying the registry or the resources offboarding uses.
     ClientOffboardingWorker client_offboarding_worker_;
 
+    // 3FS KVCache has no capacity thread. The flag only lets PutStart mint a
+    // key-native DFS descriptor and lets a definite miss drop that replica.
+    bool hf3fs_kvcache_enabled_ = false;
+
     // Declared last so exception unwinding in MasterService's ctor destroys
     // and joins these background-thread managers before any host member
     // (namespaces_, memory_eviction_, master_state_mutex_, lifecycle_state_,

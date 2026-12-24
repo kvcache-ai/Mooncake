@@ -1201,8 +1201,8 @@ void MasterService::InitDfsAllocatorFromEnvironment(
     const auto dfs_config = DistributedStorageConfig::FromEnvironment();
     // KVCS is an object-storage backend and does not use the filesystem DFS
     // allocator, but it still enables the distributed-storage path.
-    const bool enable_dfs =
-        DfsEnablementConfig::FromEnvironment().enabled || dfs_config.UsesKvcs();
+    const bool enable_dfs = DfsEnablementConfig::FromEnvironment().enabled ||
+                            dfs_config.UsesKeyNativeObjectStorage();
     if (!enable_dfs) return;
 
     const bool recovery_enabled = enable_oplog_;
@@ -1229,6 +1229,10 @@ void MasterService::InitDfsAllocatorFromEnvironment(
         (void)kvcs_manager_.Init(dfs_config, MakeStorageEvictionHost(),
                                  memory_eviction_->immediate,
                                  /*allow_eviction=*/!enable_oplog_);
+        return;
+    }
+    if (dfs_config.UsesHf3fsKvCache()) {
+        hf3fs_kvcache_enabled_ = true;
         return;
     }
 
@@ -3846,7 +3850,7 @@ tl::expected<void, ErrorCode> MasterService::ConstructLegacyStandbyReplicas(
                     ctx.owners.FindOrCreate(local_disk_desc.client_id)));
             } else if (desc.is_dfs_replica()) {
                 const auto& dfs_desc = desc.get_dfs_descriptor();
-                if (!kvcs_manager_.IsEnabled() ||
+                if ((!kvcs_manager_.IsEnabled() && !hf3fs_kvcache_enabled_) ||
                     dfs_desc.object_size != standby_meta.size) {
                     NoteLegacyStandbyRejection(ctx, entry,
                                                "invalid_dfs_descriptor");
@@ -4443,7 +4447,8 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
                         restore.FindOrCreate(local_disk_desc.client_id)));
                 } else if (desc.is_dfs_replica()) {
                     const auto& dfs_desc = desc.get_dfs_descriptor();
-                    if (!kvcs_manager_.IsEnabled() ||
+                    if ((!kvcs_manager_.IsEnabled() &&
+                         !hf3fs_kvcache_enabled_) ||
                         dfs_desc.object_size != standby_meta.size) {
                         LOG(ERROR)
                             << "RestoreFromStandbySnapshot: invalid DFS "
@@ -5466,6 +5471,9 @@ auto MasterService::AllocateReplicas(const std::string& key,
         if (kvcs_manager_.IsEnabled()) {
             replicas.emplace_back(kvcs_manager_.MakeDescriptor(value_length),
                                   ReplicaStatus::PROCESSING);
+        } else if (hf3fs_kvcache_enabled_) {
+            replicas.emplace_back(MakeKeyNativeDfsDescriptor(value_length),
+                                  ReplicaStatus::PROCESSING);
         } else {
             auto alloc = dfs_manager_.Allocate(key, value_length);
             if (!alloc) {
@@ -5640,7 +5648,7 @@ auto MasterService::PrepareWriteStart(
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     if (config.dfs_replica_num > 0 && !kvcs_manager_.IsEnabled() &&
-        !dfs_manager_.IsEnabled()) {
+        !hf3fs_kvcache_enabled_ && !dfs_manager_.IsEnabled()) {
         LOG(ERROR) << "key=" << key
                    << ", dfs_replica_num=" << config.dfs_replica_num
                    << ", error=dfs_service_unavailable";
@@ -7586,9 +7594,11 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
 
+    const bool key_native_dfs =
+        kvcs_manager_.IsEnabled() || hf3fs_kvcache_enabled_;
     const bool supports_dfs_condition = replica_type == ReplicaType::DFS &&
                                         expected_replica_id != nullptr &&
-                                        kvcs_manager_.IsEnabled();
+                                        key_native_dfs;
     if (replica_type != ReplicaType::DISK &&
         replica_type != ReplicaType::LOCAL_DISK && !supports_dfs_condition) {
         LOG(ERROR) << "key=" << key
@@ -7596,8 +7606,8 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
-    auto target_pred = [this, replica_type, &client_id,
-                        expected_replica_id](const Replica& r) {
+    auto target_pred = [this, replica_type, &client_id, expected_replica_id,
+                        key_native_dfs](const Replica& r) {
         if (replica_type == ReplicaType::DISK) {
             return r.is_disk_replica();
         } else if (replica_type == ReplicaType::LOCAL_DISK) {
@@ -7605,9 +7615,8 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
                    r.get_descriptor().get_local_disk_descriptor().client_id ==
                        client_id;
         } else if (replica_type == ReplicaType::DFS) {
-            return kvcs_manager_.IsEnabled() &&
-                   expected_replica_id != nullptr && r.is_dfs_replica() &&
-                   r.id() == *expected_replica_id;
+            return key_native_dfs && expected_replica_id != nullptr &&
+                   r.is_dfs_replica() && r.id() == *expected_replica_id;
         }
         return false;
     };

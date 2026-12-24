@@ -1,4 +1,5 @@
 #include "storage/distributed/posix_fs_adapter.h"
+#include "storage/distributed/iovec_util.h"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -15,14 +16,8 @@ namespace mooncake {
 namespace {
 
 tl::expected<void, ErrorCode> ValidateIov(const iovec* iov, int iovcnt) {
-    if (iovcnt < 0 || (iovcnt > 0 && iov == nullptr)) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    for (int i = 0; i < iovcnt; ++i) {
-        if (!iov[i].iov_base && iov[i].iov_len > 0) {
-            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-        }
-    }
+    auto size = GetIovecSize(iov, iovcnt);
+    if (!size) return tl::make_unexpected(size.error());
     return {};
 }
 

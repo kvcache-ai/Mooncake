@@ -317,7 +317,8 @@ class MasterServiceTestPeer {
 
     static bool EnableDfs(const MasterService& service) {
         return service.dfs_manager_.IsEnabled() ||
-               service.kvcs_manager_.IsEnabled();
+               service.kvcs_manager_.IsEnabled() ||
+               service.hf3fs_kvcache_enabled_;
     }
     static bool FilesystemDfsEnabled(const MasterService& service) {
         return service.dfs_manager_.IsEnabled();
@@ -325,6 +326,10 @@ class MasterServiceTestPeer {
 
     static bool UsesKvcs(const MasterService& service) {
         return service.kvcs_manager_.IsEnabled();
+    }
+
+    static bool UsesHf3fsKvCache(const MasterService& service) {
+        return service.hf3fs_kvcache_enabled_;
     }
 
     static auto& EnableOplog(MasterService& service) {
