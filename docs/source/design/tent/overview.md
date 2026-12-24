@@ -101,6 +101,128 @@ Transport Selection <transport-selector>
 High-Performance TCP <hp-tcp>
 :::
 
+## TENT BareX
+
+Install the BareX SDK headers and `libaccl_barex`. Use the same C++ ABI
+for the SDK and Mooncake. Build with `-DUSE_TENT=ON -DUSE_BAREX=ON`.
+BareX is disabled by default. Replace the example address and device name
+with local values on each host.
+Choose distinct ports for BareX and TENT RPC.
+
+```json
+{
+  "metadata_type": "p2p",
+  "metadata_servers": "P2PHANDSHAKE",
+  "rpc_server_hostname": "192.0.2.10",
+  "rpc_server_port": 5001,
+  "transports": {
+    "barex": {
+      "enable": true,
+      "ip": "192.0.2.10",
+      "nic": "example0",
+      "port": 5000
+    }
+  }
+}
+```
+
+For multiple endpoints, replace `nic` and `port` with an `endpoints` array.
+Each entry requires a unique `nic`, a unique `port` and a nonempty `gpus`
+list of visible CUDA device ordinals. Assign each ordinal to at most one
+endpoint. Registration fails for unlisted devices. Host memory uses the
+first endpoint. Each host can choose its own mapping. Configure the SDK
+to expose all listed devices before initializing the engine.
+
+Register both buffers with `MemoryOptions::type = BAREX` and
+`kGlobalReadWrite`. Set `Request::transport_hint = BAREX` to select BareX
+for a request.
+
+If the caller enables BareX or turns it off when `MC_TENT_CONF` enables it,
+TENT honors the caller's explicit transport switches and reads endpoint
+settings from the file. Otherwise the file retains its usual precedence.
+Forced transports such as `MC_FORCE_TCP` still override the caller.
+
+For a remote device that needs host staging, the peer advertises BareX
+support on its memory segment. Only the registered host stage supplies the
+remote key for the network transfer.
+
+**Enabling BareX changes automatic memory allocation.** This affects callers
+of `allocateLocalMemory` that leave the transport unspecified. The two
+overloads differ for host memory.
+
+- With a device location, TENT considers BareX before RDMA, UB, Fabric,
+  TCP and HP-TCP. With a CPU or wildcard location, the location overload
+  still prefers SHM over BareX when SHM is available.
+- With `MemoryOptions::type = UNSPEC`, TENT considers BareX before those
+  network transports and before SHM, including for host memory.
+
+Existing MNNVL and global-address selection rules still apply. To keep
+using a particular allocator, pass `MemoryOptions` with `type = RDMA`
+or `type = SHM` where supported. Disable BareX to retain the previous
+automatic order. For a generic platform allocation, an unspecified type
+remains `UNSPEC` for subsequent registration. Use `Request::transport_hint`
+to select a transport for a transfer.
+
+Use the same BareX implementation on both hosts. Buffers up to 64 MiB use
+one memory region. Larger buffers advertise a versioned list of keys for
+64 MiB regions and a possible shorter final region. A nonempty READ or
+WRITE must fit within both registrations. TENT splits a request at both
+sets of region boundaries and posts the pieces in one SDK batch. For GPU
+memory, use regular device allocations such as `cudaMalloc`. BareX rejects
+CUDA virtual memory management (VMM) allocations.
+
+For a single request within one local and one remote region, TENT uses
+`WriteSingle` or `ReadSingle` with a view of the registered memory.
+BareX can submit consecutive requests in one SDK call, even with
+`merge_requests` disabled. They must use the same operation, local and
+remote registrations, priority and deadline. Destination ranges must be
+ordered and disjoint. Each request retains its own byte count.
+
+When exactly two GPUs share a configured endpoint, a compatible GPU batch
+of at least 512 KiB can use both channels in parallel. The batch must fit
+in one group of up to 64 requests, with an even number of equal-sized
+requests and one SDK entry per request. When benchmarking contiguous
+requests, set `merge_requests` to `false` to keep them separate.
+TENT resolves both channels before posting and places half the requests
+on each. The two halves complete
+independently. A failed completion makes every accepted WRITE in that SDK
+call uncertain, so TENT suppresses automatic replay for those requests.
+
+For latency-sensitive deployments with dedicated CPU capacity, SDKs that
+support `ACCL_EVENT_POLL_MODE=busy` can poll the work and completion queues
+continuously. Set this environment variable before SDK initialization.
+This consumes CPU even when idle. TENT leaves the SDK setting unchanged.
+Application polling is independent of the SDK mode. `waitTransfer` backs
+off when a batch remains pending. A dedicated application thread can poll
+`getTransferStatus` with a deadline when that backoff is undesirable.
+
+Drain outstanding work on both hosts before unregistering memory. If
+registration rollback or deregistration fails, keep the allocation alive
+and retry unregistration with the original base and size. TENT withholds
+failed keys and blocks reuse until cleanup succeeds. This also applies
+when another transport released its keys while BareX was still busy.
+A failed WRITE may have reached the peer, including earlier chunks of a
+staged transfer. Check the remote state before retrying at the application
+level.
+
+For a two-host smoke test, enable `-DBUILD_UNIT_TESTS=ON` and build the
+`tent_barex_smoke` target explicitly. It selects only BareX, writes 4096
+bytes in eight requests of different sizes, clears the local buffer and
+reads the data back. Both peers verify
+the contents. The default test uses CPU memory. To test device memory,
+build with `-DUSE_CUDA=ON` and pass `cuda:0` on both hosts. The platform
+must support device memory registration.
+
+Start the server with a fresh completion file path, then pass its `READY`
+address to the client. After the client exits successfully, create the
+completion file on the server within 90 seconds of `READY` to trigger
+verification.
+
+```text
+tent_barex_smoke server LOCAL_IP NIC BAREX_PORT RPC_PORT DONE_PATH [cuda:0]
+tent_barex_smoke client LOCAL_IP NIC BAREX_PORT RPC_PORT SERVER_IP:RPC_PORT [cuda:0]
+```
+
 ## TENT Quality of Service
 
 :::{toctree}

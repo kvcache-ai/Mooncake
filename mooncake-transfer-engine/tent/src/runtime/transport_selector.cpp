@@ -486,12 +486,13 @@ bool TransportSelector::isTransportAvailable(
     // link failure, resubmitTransferTask may retry the original request over
     // RDMA if policy permits and RDMA is eligible. It does not resume at the
     // last transferred byte.
-    if (type == MNNVL && context.segment_type == SegmentType::Memory &&
-        !context.local_segment &&
+    // BareX likewise requires the peer buffer's remote key.
+    if ((type == MNNVL || type == BAREX) &&
+        context.segment_type == SegmentType::Memory && !context.local_segment &&
         (!context.buffer_transports ||
          std::find(context.buffer_transports->begin(),
                    context.buffer_transports->end(),
-                   MNNVL) == context.buffer_transports->end())) {
+                   type) == context.buffer_transports->end())) {
         return false;
     }
 
@@ -533,8 +534,8 @@ bool TransportSelector::isTransportAvailable(
                       type) == context.buffer_transports->end()) {
             return false;
         }
-        return (type == RDMA || type == FABRIC || type == TCP ||
-                type == HP_TCP) &&
+        return (type == RDMA || type == BAREX || type == FABRIC ||
+                type == TCP || type == HP_TCP) &&
                caps.dram_to_dram;
     }
 

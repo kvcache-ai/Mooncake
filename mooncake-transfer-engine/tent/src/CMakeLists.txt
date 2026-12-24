@@ -125,6 +125,10 @@ else()
   message(STATUS "RDMA: Disabled")
 endif()
 
+if(USE_BAREX)
+  target_compile_definitions(tent_interface INTERFACE USE_BAREX)
+endif()
+
 # libfabric (EFA, and tcp;ofi_rxm for tests). USE_EFA/USE_CXI already resolve
 # libfabric in mooncake-common/common.cmake.
 if(USE_FABRIC
@@ -243,6 +247,7 @@ foreach(
   tent_xport_mnnvl
   tent_xport_nvlink
   tent_xport_rdma
+  tent_xport_barex
   tent_xport_shm
   tent_xport_tcp
   tent_xport_hp_tcp

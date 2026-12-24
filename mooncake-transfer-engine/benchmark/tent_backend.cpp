@@ -68,6 +68,7 @@ std::shared_ptr<Config> loadConfig() {
         // Map of transport names to their config keys (handle name mismatches)
         std::unordered_map<std::string, std::string> transport_map = {
             {"rdma", "rdma"},
+            {"barex", "barex"},
             {"tcp", "tcp"},
             {"hp_tcp", "hp_tcp"},
             {"shm", "shm"},
@@ -109,6 +110,7 @@ std::shared_ptr<Config> loadConfig() {
 
 static TransportType getTransportType(const std::string& xport_type) {
     if (xport_type == "rdma") return RDMA;
+    if (xport_type == "barex") return BAREX;
     if (xport_type == "shm") return SHM;
     if (xport_type == "gds") return GDS;
     if (xport_type == "mnnvl") return MNNVL;

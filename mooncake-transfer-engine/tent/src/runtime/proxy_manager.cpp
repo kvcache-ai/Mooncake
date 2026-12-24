@@ -772,7 +772,12 @@ Status ProxyManager::transferEventLoop(
         }
         return xfer_status.s != PENDING;
     };
+    // Only the CROSS into user memory or the delegated POST can expose a
+    // WRITE to the caller's destination. Once either has been submitted, even
+    // a different chunk failing can leave a partial or uncertain result.
+    bool target_write_submitted = false;
     auto cleanup_inflight = [&]() {
+        if (target_write_submitted) suppress_failover = true;
         bool all_drained = true;
         for (auto& chunk : chunks) {
             if (!chunk.batch) continue;
@@ -896,6 +901,8 @@ Status ProxyManager::transferEventLoop(
                     event_queue.push(id);
                     break;
                 }
+                if (request.opcode == Request::WRITE && !remote_staging)
+                    target_write_submitted = true;
                 chunk.prev_state = chunk.state;
                 chunk.state = StageState::INFLIGHT;
                 event_queue.push(id);
@@ -907,6 +914,7 @@ Status ProxyManager::transferEventLoop(
                     submitRemoteStage(server_addr, request, chunk.remote_buf,
                                       chunk.length, chunk.offset,
                                       remote_operations[id]);
+                    target_write_submitted = true;
                     chunk.prev_state = chunk.state;
                     chunk.state = StageState::INFLIGHT_REMOTE;
                     event_queue.push(id);

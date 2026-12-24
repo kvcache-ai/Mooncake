@@ -127,6 +127,7 @@ void ApplyCleanupProgress(const BufferDesc& original_front,
     target.lkey = updated.lkey;
     target.shm_path = updated.shm_path;
     target.mnnvl_handle = updated.mnnvl_handle;
+    target.cleanup_pending = updated.cleanup_pending;
 }
 }  // namespace
 
@@ -142,6 +143,9 @@ Status SegmentTracker::add(uint64_t base, size_t length,
             auto& detail = std::get<MemorySegmentDesc>(desc.detail);
             auto matches = MatchRange(detail.buffers, base, length);
             if (!matches.empty()) {
+                if (detail.buffers[matches.front()].cleanup_pending)
+                    return Status::RdmaError(
+                        "Registration cleanup is pending" LOC_MARK);
                 BumpRange(detail.buffers, matches);
                 found = true;
             }
@@ -176,7 +180,8 @@ Status SegmentTracker::add(uint64_t base, size_t length,
 Status SegmentTracker::addInBatch(
     std::vector<BufferDesc>& desc_list,
     std::function<Status(std::vector<BufferDesc>&)> callback,
-    std::function<Status(BufferDesc&)> on_removed) {
+    std::function<Status(BufferDesc&)> on_removed,
+    std::function<Status(const BufferDesc&, const BufferDesc*)> validate) {
     std::lock_guard<std::recursive_mutex> guard(mutex_);
     std::vector<BufferDesc> new_desc_list;
     new_desc_list.reserve(desc_list.size());
@@ -197,11 +202,15 @@ Status SegmentTracker::addInBatch(
     bool any_dup = false;
     {
         auto snapshot = manager_.getLocal();
-        for (auto& entry : desc_list) {
-            if (containsBuffer(*snapshot, entry.addr, entry.length)) {
-                any_dup = true;
-                break;
-            }
+        for (const auto& entry : desc_list) {
+            const auto matches = findRange(snapshot->getMemory().buffers,
+                                           entry.addr, entry.length);
+            const auto* existing = matches.empty() ? nullptr : &matches.front();
+            if (existing && existing->cleanup_pending)
+                return Status::RdmaError(
+                    "Registration cleanup is pending" LOC_MARK);
+            if (validate) CHECK_STATUS(validate(entry, existing));
+            any_dup |= existing != nullptr;
         }
     }
     // Record added references so a failed callback can roll them back.

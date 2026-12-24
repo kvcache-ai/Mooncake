@@ -20,6 +20,7 @@
 #include <cctype>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <sstream>
 
 namespace mooncake {
@@ -44,6 +45,56 @@ void collectConfigPaths(const json& node, const std::string& prefix,
         std::string path = prefix.empty() ? it.key() : prefix + "/" + it.key();
         collectConfigPaths(it.value(), path, paths);
     }
+}
+
+// Only an explicit selection involving BareX needs to combine the caller's
+// switches with endpoint settings from MC_TENT_CONF.
+Status restoreBarexSelection(const Config& caller, Config& config) {
+    const auto barex =
+        caller.get("transports/barex/enable", std::optional<bool>{});
+    if (!barex || (!*barex && !config.get("transports/barex/enable", false)))
+        return Status::OK();
+
+    auto transports = config.get("transports", json::object());
+    if (!transports.is_object())
+        return Status::InvalidArgument("transports must be an object" LOC_MARK);
+
+    bool changed = false;
+    for (int i = 1; i < kSupportedTransportTypes; ++i) {
+        auto type = static_cast<TransportType>(i);
+        const std::string name =
+            type == AscendDirect ? "ascend_direct" : transportTypeName(type);
+        const std::string path = "transports/" + name;
+        json enabled;
+        if (type == HP_TCP) {
+            // The HP TCP parser reads a whole (possibly flat) subtree. Keep
+            // malformed values intact so the parser can diagnose them.
+            auto hp = caller.get(path, json());
+            if (!hp.contains("enable")) continue;
+            enabled = hp["enable"];
+            if (!transports.contains(name) || transports[name].is_null())
+                transports[name] = config.get(path, json::object());
+        } else {
+            auto value = caller.get(path + "/enable", std::optional<bool>{});
+            if (!value.has_value()) continue;
+            enabled = *value;
+        }
+        auto& section = transports[name];
+        if (!section.is_null() && !section.is_object())
+            return Status::InvalidArgument(path +
+                                           " must be an object" LOC_MARK);
+        section["enable"] = enabled;
+        changed = true;
+    }
+    if (changed) config.set("transports", transports);
+    return Status::OK();
+}
+
+void disableBarex(Config& config) {
+    // A forced transport must also work with a non-object BareX section.
+    if (!config.get("transports/barex", json::object()).is_object())
+        config.set("transports/barex", json::object());
+    config.set("transports/barex/enable", false);
 }
 
 }  // namespace
@@ -221,6 +272,7 @@ void ConfigHelper::forceTcp(Config& config) {
     config.set("transports/force_fabric", false);
     config.set("transports/tcp/enable", true);
     config.set("transports/rdma/enable", false);
+    disableBarex(config);
     config.set("transports/hp_tcp/enable", false);
     config.set("transports/fabric/enable", false);
 }
@@ -231,6 +283,7 @@ void ConfigHelper::forceFabric(Config& config, const std::string& provider) {
     config.set("transports/force_fabric", true);
     config.set("transports/tcp/enable", false);
     config.set("transports/rdma/enable", false);
+    disableBarex(config);
     config.set("transports/hp_tcp/enable", false);
     config.set("transports/shm/enable", false);
     config.set("transports/fabric/enable", true);
@@ -241,6 +294,7 @@ Status ConfigHelper::loadFromEnv(Config& config) {
     const char* conf_str = std::getenv("MC_TENT_CONF");
     Status status = Status::OK();
     if (conf_str && *conf_str != '\0') {
+        const auto caller = config.freeze();
         std::string conf(conf_str);
         bool is_file = false;
         try {
@@ -265,6 +319,7 @@ Status ConfigHelper::loadFromEnv(Config& config) {
                     << "Failed to parse MC_TENT_CONF: " << status.ToString();
             }
         }
+        if (status.ok()) CHECK_STATUS(restoreBarexSelection(*caller, config));
     }
 
     // Legacy keys for backward compatibility (MC_* env vars)

@@ -226,6 +226,16 @@ class Transport {
     // dependencies. Ordinary failure/timeout and cleanup semantics still apply.
     virtual bool supportsParallelBatchSubmit() const { return false; }
 
+    // A failed registration rollback can leave an MR without a published
+    // descriptor. Reject overlapping registrations until cleanup succeeds.
+    virtual bool hasQuarantinedBuffer(const BufferDesc&) const { return false; }
+
+    // Retry only quarantined registrations with the same base and size
+    // (zero size means any size). Never remove a healthy registration.
+    virtual Status removeQuarantinedBuffer(const BufferDesc&) {
+        return Status::OK();
+    }
+
    protected:
     Capabilities caps;
 };
