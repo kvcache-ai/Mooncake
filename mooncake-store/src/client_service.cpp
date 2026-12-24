@@ -33,6 +33,7 @@
 #include <sched.h>
 #include <thread>
 #include <set>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #include <ylt/struct_json/json_reader.h>
@@ -2716,6 +2717,7 @@ tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
 // TODO: `client.cpp` is too long, consider split it into multiple files
 enum class PutOperationState {
     PENDING,
+    EXISTING,
     MASTER_FAILED,
     TRANSFER_FAILED,
     FINALIZE_FAILED,
@@ -2747,6 +2749,7 @@ class PutOperation {
     // Enhanced state tracking
     PutOperationState state = PutOperationState::PENDING;
     tl::expected<void, ErrorCode> result;
+    std::optional<size_t> duplicate_of;
     std::vector<Replica::Descriptor> replicas;
     std::vector<PendingTransferRecord> pending_transfers;
 
@@ -2761,6 +2764,13 @@ class PutOperation {
     std::optional<std::string> failure_context;
 
     // Helper methods for robust state management
+    void SetExisting(std::optional<size_t> writer = std::nullopt) {
+        // StartBatchPutForSizes must still report that no write was started.
+        state = PutOperationState::EXISTING;
+        result = tl::unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
+        duplicate_of = writer;
+    }
+
     void SetSuccess() {
         state = PutOperationState::SUCCESS;
         result = {};
@@ -3092,9 +3102,7 @@ void Client::StartBatchPut(std::vector<PutOperation>& ops,
         if (!start_responses[i]) {
             if (start_responses[i].error() ==
                 ErrorCode::OBJECT_ALREADY_EXISTS) {
-                // Decided after the heal pass below: retried when the
-                // replica proves dangling, or the idempotent skip that
-                // CollectResults already grants.
+                // Healing may still allocate a replacement for this key.
                 already_exists.emplace_back(i);
                 continue;
             }
@@ -3122,30 +3130,41 @@ void Client::StartBatchPut(std::vector<PutOperation>& ops,
         }
     }
 
+    if (already_exists.empty()) return;
     healDanglingLocalDiskBatchStarts(ops, active_indices, already_exists, keys,
                                      slice_lengths, config);
+
+    // A healed key may have obtained its replicas only on the retry. Its
+    // duplicates must follow that write, even if transfer or PutEnd fails.
+    std::unordered_map<std::string_view, size_t> allocations;
+    for (size_t index : active_indices) {
+        if (!ops[index].replicas.empty()) {
+            allocations.emplace(ops[index].key, index);
+        }
+    }
+
+    std::vector<std::string> probe_keys;
+    std::vector<size_t> probe_indices;
     for (size_t i : already_exists) {
         auto& op = ops[active_indices[i]];
         if (op.IsResolved() || !op.replicas.empty()) {
             continue;
         }
-        bool duplicate_in_batch = false;
-        for (size_t j = 0; j < i; ++j) {
-            if (keys[j] == op.key && start_responses[j].has_value()) {
-                duplicate_in_batch = true;
-                break;
-            }
-        }
-        if (duplicate_in_batch) {
-            op.SetTerminalError(ErrorCode::OBJECT_ALREADY_EXISTS,
-                                PutOperationState::MASTER_FAILED,
-                                "Master failed to start put operation");
+        if (auto it = allocations.find(op.key); it != allocations.end()) {
+            op.SetExisting(it->second);
             continue;
         }
-        // PutStart reports OBJECT_ALREADY_EXISTS for an unreadable
-        // PROCESSING replica as well (for example after a failed PutEnd).
-        // Do not acknowledge such a duplicate as a successful write.
-        auto readable = master_client_.ProbeKey(op.key);
+        probe_keys.push_back(std::move(keys[i]));
+        probe_indices.push_back(active_indices[i]);
+    }
+
+    // Another writer's PROCESSING replica also reports OBJECT_ALREADY_EXISTS.
+    // Check readability in one batch without granting read leases.
+    if (probe_keys.empty()) return;
+    const auto responses = BatchProbeKey(probe_keys);
+    for (size_t i = 0; i < probe_indices.size(); ++i) {
+        auto& op = ops[probe_indices[i]];
+        const auto& readable = responses[i];
         if (!readable) {
             op.SetTerminalError(readable.error(),
                                 PutOperationState::MASTER_FAILED,
@@ -3155,9 +3174,7 @@ void Client::StartBatchPut(std::vector<PutOperation>& ops,
                                 PutOperationState::MASTER_FAILED,
                                 "Existing object has no readable replica");
         } else {
-            op.SetTerminalError(ErrorCode::OBJECT_ALREADY_EXISTS,
-                                PutOperationState::MASTER_FAILED,
-                                "Master failed to start put operation");
+            op.SetExisting();
         }
     }
 }
@@ -4017,18 +4034,19 @@ std::vector<tl::expected<void, ErrorCode>> Client::CollectResults(
 
     int no_available_handle_count = 0;
     for (const auto& op : ops) {
-        // With the new structure, result is always set (never nullopt)
+        if (op.state == PutOperationState::EXISTING) {
+            // Only a positive probe is an unconditional idempotent success.
+            if (op.duplicate_of) {
+                results.emplace_back(ops[*op.duplicate_of].result);
+            } else {
+                results.emplace_back();
+            }
+            continue;
+        }
         results.emplace_back(op.result);
 
         // Additional validation and logging for debugging
         if (!op.result.has_value()) {
-            // If error == object already exist, consider as ok (Put semantics).
-            // UpsertStart never returns this error, so this branch is
-            // unreachable for BatchUpsert — kept for BatchPut compatibility.
-            if (op.result.error() == ErrorCode::OBJECT_ALREADY_EXISTS) {
-                results.back() = {};
-                continue;
-            }
             if (op.result.error() == ErrorCode::NO_AVAILABLE_HANDLE) {
                 no_available_handle_count++;
             } else {

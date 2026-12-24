@@ -2564,7 +2564,8 @@ class FileStorageTest : public ::testing::Test {
         std::free(seg_ptr);
     }
     void RunBatchPutHealWipeScenario(const std::string& data_path,
-                                     const ReplicateConfig& cfg = {}) {
+                                     const ReplicateConfig& cfg = {},
+                                     bool repeat_wiped_key = false) {
         std::filesystem::path master_root =
             std::filesystem::path(data_path) / "heal_master_batch";
         std::filesystem::create_directories(master_root);
@@ -2649,6 +2650,9 @@ class FileStorageTest : public ::testing::Test {
         const std::string fresh_key = "heal_batch_fresh";
         const std::string updated(512, 'y');
         std::vector<ObjectKey> keys = {fresh_key, wiped_keys[0], wiped_keys[1]};
+        if (repeat_wiped_key) {
+            keys.push_back(wiped_keys[0]);
+        }
         std::vector<std::vector<Slice>> batched_slices;
         std::vector<void*> buffers;
         for (size_t i = 0; i < keys.size(); ++i) {
@@ -4100,6 +4104,10 @@ TEST_F(FileStorageTest,
     // backing file is gone. Two wiped keys and one fresh key go through one
     // batch; every key must really store.
     RunBatchPutHealWipeScenario(data_path);
+}
+
+TEST_F(FileStorageTest, BatchPutDuplicateFollowsHealedAllocation) {
+    RunBatchPutHealWipeScenario(data_path, {}, /*repeat_wiped_key=*/true);
 }
 
 TEST_F(FileStorageTest,
