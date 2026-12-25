@@ -957,6 +957,82 @@ TEST(MasterFabricPlacementTest, EvictionHintStaysWithinRequestedFabric) {
     EXPECT_TRUE(MasterServiceTestPeer::NeedMemEviction(service));
 }
 
+TEST_F(MasterServiceTest, FragmentedOffsetReclaimsOneFitBeforeSmallObjects) {
+    constexpr size_t mib = 1024 * 1024;
+    const auto tenant = TenantId::Default();
+    enum class Layout { Split, NearFit, Pinned, Newer, Draining };
+    for (const auto layout : {Layout::Split, Layout::NearFit, Layout::Pinned,
+                              Layout::Newer, Layout::Draining}) {
+        SCOPED_TRACE(static_cast<int>(layout));
+        auto config = MasterServiceConfig::builder()
+                          .set_memory_allocator(BufferAllocatorType::OFFSET)
+                          .set_default_kv_lease_ttl(0)
+                          .set_eviction_high_watermark_ratio(1.0)
+                          .set_allow_evict_soft_pinned_objects(true)
+                          .build();
+        MasterService service(config);
+        MasterServiceTestPeer::StopEvictionForTesting(service);
+        auto owner =
+            PrepareSimpleSegment(service, "s", kDefaultSegmentBase, 16 * mib)
+                .client_id;
+        const auto expired =
+            std::chrono::system_clock::now() - std::chrono::seconds(10);
+        auto put = [&](const std::string& key, size_t size, bool hard = false) {
+            ReplicateConfig cfg;
+            cfg.with_hard_pin = hard;
+            ASSERT_TRUE(service.PutStart(owner, key, tenant, size * mib, cfg));
+            ASSERT_TRUE(
+                service.PutEnd(owner, key, tenant, ReplicaType::MEMORY));
+            auto hold =
+                MasterServiceTestPeer::WriteObject(service, {tenant, key});
+            ASSERT_TRUE(hold);
+            hold->metadata().SetLeaseDeadline(
+                layout == Layout::Newer && key == "match"
+                    ? expired + std::chrono::seconds(1)
+                    : expired);
+        };
+        if (layout == Layout::Draining) {
+            // This cold object is readable, but freeing it cannot help a put
+            // into the only region still accepting allocations.
+            put("old", 4);
+            ASSERT_TRUE(service.SetSegmentStatus("s", SegmentStatus::DRAINING));
+            owner =
+                PrepareSimpleSegment(service, "active",
+                                     kDefaultSegmentBase + 16 * mib, 16 * mib)
+                    .client_id;
+        }
+        // With a 3 MiB hole beside "small", evicting just that object
+        // creates a fit. Two isolated 2 MiB holes need a different victim.
+        put("small", 1);
+        put("hole-a", layout == Layout::NearFit ? 3 : 2);
+        put("protected", 4, true);
+        put("match", 4);
+        put("barrier", 1, true);
+        put("hole-b", layout == Layout::NearFit ? 1 : 2);
+        put("tail", 2, true);
+        ASSERT_TRUE(service.Remove("hole-a", tenant));
+        ASSERT_TRUE(service.Remove("hole-b", tenant));
+        if (layout == Layout::Pinned) {
+            ASSERT_TRUE(
+                service.BatchUpdateSoftPin({"match"}, tenant, 60000)[0]);
+        }
+        const auto failed = service.PutStart(owner, "new", tenant, 4 * mib, {});
+        ASSERT_FALSE(failed);
+        ASSERT_EQ(failed.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+        MasterServiceTestPeer(service).RunBatchEvictForTesting(0.05, 0.025);
+        EXPECT_TRUE(service.ExistKey("protected", tenant).value());
+        const bool fit = layout == Layout::Split || layout == Layout::Draining;
+        EXPECT_EQ(service.ExistKey("match", tenant).value(), !fit);
+        EXPECT_EQ(service.ExistKey("small", tenant).value(), fit);
+        if (layout == Layout::Draining) {
+            EXPECT_TRUE(service.ExistKey("old", tenant).value());
+        }
+        if (fit || layout == Layout::NearFit) {
+            put("new", 4);
+        }
+    }
+}
+
 TEST_F(MasterServiceTest, MountUnmountSegmentWithCachelibAllocator) {
     // Create a MasterService instance for testing.
     auto service_config =

@@ -1859,8 +1859,11 @@ class MasterService {
     const KVCacheKindPolicy kv_cache_kind_policy_;
 
     // Eviction related members
-    std::atomic<bool> need_mem_eviction_{
-        false};  // Set to trigger memory eviction when allocation fails
+    // Coalesce failures as before, keeping a size hint in the same atomic
+    // so consuming one signal cannot steal a concurrent failure's size.
+    // Zero means idle. A one-byte request cannot suffer fragmentation.
+    static constexpr uint64_t kAnyMemorySize = 1;
+    std::atomic<uint64_t> memory_pressure_bytes_{0};
     std::atomic<bool> need_nof_eviction_{
         false};  // Set to trigger NoF eviction when allocation fails
     const double eviction_ratio_;                     // in range [0.0, 1.0]

@@ -130,6 +130,35 @@ class Evictor::Pass {
         RunFallback();
     }
 
+    void TryReclaimOne(
+        size_t max_entries,
+        const std::function<bool(const ObjectMetadata&)>& matches) {
+        // Judge can defer an otherwise matching object. Keep no fallback:
+        // protecting the allocation must not override a soft pin.
+        deferred_.emplace_back();
+        std::optional<metadata::EvictionIndex::Rank> oldest;
+        for (size_t i = 0;
+             i < max_entries && !Ended() && !report_.MadeProgress(); ++i) {
+            auto entry = cursor_.Next();
+            if (!entry || (oldest && entry->rank != *oldest)) {
+                return;
+            }
+            oldest = entry->rank;
+            ++report_.scanned_slots;
+            if (entry->keys.size() != 1) {
+                continue;
+            }
+            auto hold = ns_.objects.TryWrite(entry->keys.front());
+            if (!hold) {
+                ++report_.busy;
+                continue;
+            }
+            if (!hold->metadata().IsGrouped() && matches(hold->metadata())) {
+                Evict(std::move(hold), &*entry);
+            }
+        }
+    }
+
     // Claims disjoint slot ranges across `workers` until `goal` is met, then
     // runs the soft-pin fallback serially once all worker frees have finished.
     void RunParallel(metadata::EvictionIndex::RangeCursor& ranges,
@@ -381,6 +410,24 @@ Report Evictor::Run(const Scope& scope, const ObjectGoal& goal) {
         aim.min_ratio = aim.target_ratio;
     }
     return RunFor(scope, aim);
+}
+
+Report Evictor::TryReclaimOne(
+    const TenantId& tenant_id, size_t max_entries,
+    const std::function<bool(const ObjectMetadata&)>& matches) {
+    Report report;
+    if (auto* ns = namespaces_.Lookup(tenant_id)) {
+        const auto now = Clock::now();
+        auto cursor = ns->eviction_index().Scan(now);
+        report.filed = cursor->Total();
+        Pass(*this, *ns, *cursor, Aim{}, report, now)
+            .TryReclaimOne(max_entries, matches);
+        for (EvictionObserver* observer : observers_) {
+            // This is pool allocation pressure, not a tenant quota round.
+            observer->OnRunEnd(Scope::All(), report);
+        }
+    }
+    return report;
 }
 
 Report Evictor::Run(const TenantId& tenant_id, const ByteGoal& goal) {

@@ -481,6 +481,63 @@ struct MasterService::MemoryEviction {
                             std::chrono::milliseconds(kEvictionThreadSleepMs),
                     }) {}
 
+    // Drop the pool lock before taking any key lock. A draining region
+    // can still serve reads, so match each victim to this allocator.
+    std::shared_ptr<OffsetBufferAllocator> SingleOffsetRegion() const {
+        auto access = service.segment_pool_.AcquireReadAccess();
+        const auto entries =
+            access.Placement().active_entries(AllocationCandidateKind::NATIVE);
+        if (entries.size() != 1 || entries.front()->candidates.size() != 1) {
+            return nullptr;
+        }
+        const auto* candidate = *entries.front()->candidates.begin();
+        return candidate->IsServing()
+                   ? std::dynamic_pointer_cast<OffsetBufferAllocator>(
+                         candidate->allocator_handle())
+                   : nullptr;
+    }
+
+    eviction::Report TryReclaimFit(uint64_t bytes) {
+        if (bytes <= kAnyMemorySize || service.enable_multi_tenants_ ||
+            service.enable_oplog_ ||
+            service.offload_config_.ShouldOffloadOnEvict() ||
+            service.memory_allocator_type_ != BufferAllocatorType::OFFSET ||
+            service.segment_pool_.GetMemoryUsage().used_ratio() >
+                service.eviction_high_watermark_ratio_) {
+            return {};
+        }
+        const auto region = SingleOffsetRegion();
+        if (!region) {
+            return {};
+        }
+        const auto allocator = region->getOffsetAllocator();
+        const uint64_t needed = allocator->normalizedAllocationSize(bytes);
+        const auto free = allocator->storageReport();
+        // Leave near fits to the ordinary walk. Releasing a small neighbor
+        // of a large hole can be cheaper than replacing a whole object.
+        if (needed == 0 || free.totalFreeSpace < needed ||
+            free.largestFreeRegion > needed / 2) {
+            return {};
+        }
+        // The free bytes are stranded in smaller holes. Try one cold
+        // object in the same allocation bin before a count-based round.
+        constexpr size_t kLookahead = 64;
+        return evictor.TryReclaimOne(
+            TenantId::Default(), kLookahead, [&](const ObjectMetadata& object) {
+                const auto replicas = object.GetAllReplicas();
+                if (replicas.size() != 1 ||
+                    !replicas.front().is_memory_replica_on(*region)) {
+                    return false;
+                }
+                const auto size = replicas.front().get_memory_buffer_size();
+#ifdef OFFSET_ALLOCATOR_NOT_ROUND_UP
+                return size == needed;
+#else
+                return allocator->normalizedAllocationSize(size) == needed;
+#endif
+            });
+    }
+
     static bool InPlan(const eviction::Plan& plan, const Replica& replica) {
         return std::find(plan.release.begin(), plan.release.end(),
                          replica.id()) != plan.release.end();
@@ -573,7 +630,7 @@ struct MasterService::MemoryEviction {
             capacity;
         const double high_watermark = service.eviction_high_watermark_ratio_;
         const bool allocation_failed =
-            service.need_mem_eviction_.load(std::memory_order_relaxed) &&
+            service.memory_pressure_bytes_.load(std::memory_order_relaxed) &&
             service.eviction_ratio_ > 0.0;
         // With force_evict, usage halfway from the watermark to full is
         // pressure too: the landings are not keeping up and the next puts
@@ -613,7 +670,7 @@ struct MasterService::MemoryEviction {
         LOG(INFO) << "[EVICT-DONE] BatchEvict execution completed.";
         if (wait) {
             // The next failed allocation raises the flag again.
-            service.need_mem_eviction_.store(false, std::memory_order_relaxed);
+            service.memory_pressure_bytes_.store(0, std::memory_order_relaxed);
             metrics.inc_offload_evict_round_skipped("wait_for_landings");
             metrics.inc_offload_evict_waited_for_frees();
             return {.tick = AsyncEvictionTick::kWaitForLandings,
@@ -5371,7 +5428,8 @@ auto MasterService::AllocateReplicas(const std::string& key,
             if (write_mode != ReplicaWriteMode::FLEXIBLE_DUAL_REPLICA) {
                 MasterMetricManager::instance().inc_put_start_alloc_failures();
                 if (should_request_memory_eviction) {
-                    need_mem_eviction_ = true;
+                    memory_pressure_bytes_ =
+                        config.replica_num == 1 ? value_length : kAnyMemorySize;
                     if (eviction_ratio_ > 0.0) {
                         memory_eviction_->coordinator
                             .NotifyMemoryAllocFailure();
@@ -5432,7 +5490,7 @@ auto MasterService::AllocateReplicas(const std::string& key,
             if (config.replica_num > 0 &&
                 allocated_memory_replicas != config.replica_num &&
                 should_request_memory_eviction) {
-                need_mem_eviction_ = true;
+                memory_pressure_bytes_ = kAnyMemorySize;
                 if (eviction_ratio_ > 0.0) {
                     memory_eviction_->coordinator.NotifyMemoryAllocFailure();
                 }
@@ -10340,7 +10398,7 @@ auto MasterService::PromotionAllocStart(
     auto request_memory_eviction_if_helpful = [&]() {
         if (diagnostics.has_sufficient_active_entry_count &&
             diagnostics.has_serving_capacity_for_size) {
-            need_mem_eviction_ = true;
+            memory_pressure_bytes_ = kAnyMemorySize;
             if (eviction_ratio_ > 0.0) {
                 memory_eviction_->coordinator.NotifyMemoryAllocFailure();
             }
@@ -10609,7 +10667,7 @@ void MasterService::EvictionThreadFunc() {
     auto& coordinator = memory_eviction_->coordinator;
     auto needs_mem_eviction = [this, &coordinator](double ratio) {
         return ratio > eviction_high_watermark_ratio_ ||
-               (need_mem_eviction_.load(std::memory_order_relaxed) &&
+               (memory_pressure_bytes_.load(std::memory_order_relaxed) &&
                 eviction_ratio_ > 0.0 &&
                 !coordinator.IsInMemoryAllocCooldown());
     };
@@ -10644,7 +10702,9 @@ void MasterService::EvictionThreadFunc() {
                 used_ratio > eviction_high_watermark_ratio_;
             LOG(INFO) << "[EVICT-TRIGGER] memory_ratio=" << used_ratio
                       << " high_watermark=" << eviction_high_watermark_ratio_
-                      << " need_mem_eviction=" << need_mem_eviction_
+                      << " need_mem_eviction="
+                      << (memory_pressure_bytes_.load(
+                              std::memory_order_relaxed) != 0)
                       << " eviction_ratio=" << eviction_ratio_;
             double evict_ratio_target = std::max(
                 eviction_ratio_,
@@ -11167,8 +11227,9 @@ MasterService::BatchEvictResult MasterService::BatchEvict(
     bool watermark_pressure, bool queue_offloads) {
     // Consume the allocation-pressure signal before this round. A new failure
     // during the round remains visible to the next iteration.
-    const bool allocation_pressure =
-        need_mem_eviction_.exchange(false, std::memory_order_relaxed);
+    const uint64_t failed_bytes =
+        memory_pressure_bytes_.exchange(0, std::memory_order_relaxed);
+    const bool allocation_pressure = failed_bytes != 0;
 
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     // Writes that expired before they finished, and replicas whose release
@@ -11193,8 +11254,13 @@ MasterService::BatchEvictResult MasterService::BatchEvict(
         offload_scope.emplace(memory_eviction_->offloading, pressure,
                               queue_offloads);
     }
-    const eviction::Report report =
-        memory_eviction_->evictor.Run(eviction::Scope::All(), goal);
+    eviction::Report report;
+    if (evict_ratio_target > 0 && !offload_async_) {
+        report = memory_eviction_->TryReclaimFit(failed_bytes);
+    }
+    if (!report.MadeProgress() && !report.stopped && !report.exhausted) {
+        report = memory_eviction_->evictor.Run(eviction::Scope::All(), goal);
+    }
     if (offload_async_) {
         offload_scope.reset();
         PublishOffloadEvictGauges();
@@ -11210,7 +11276,9 @@ MasterService::BatchEvictResult MasterService::BatchEvict(
          freed_expired_bytes > 0);
     if (allocation_pressure && !report.stopped && !made_progress &&
         report.filed > 0) {
-        need_mem_eviction_.store(true, std::memory_order_relaxed);
+        uint64_t idle = 0;
+        memory_pressure_bytes_.compare_exchange_strong(
+            idle, kAnyMemorySize, std::memory_order_relaxed);
     }
 
     // Counted here, not by the evictor's observers: releasing discarded
