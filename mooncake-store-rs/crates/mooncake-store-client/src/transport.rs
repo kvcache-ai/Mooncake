@@ -3,6 +3,7 @@ use std::ffi::c_void;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::slice;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -304,6 +305,7 @@ const HTTP_TRANSPORT_READ_TIMEOUT: Duration = Duration::from_secs(3);
 pub struct HttpStoreTransportFactory {
     metadata: Arc<dyn MetadataBackend>,
     local_runtime_rpc_address: String,
+    server_state: Option<Arc<HttpTransportServerState>>,
 }
 
 impl HttpStoreTransportFactory {
@@ -314,7 +316,13 @@ impl HttpStoreTransportFactory {
         Self {
             metadata,
             local_runtime_rpc_address: local_runtime_rpc_address.into(),
+            server_state: None,
         }
+    }
+
+    pub fn with_server(mut self, server: &HttpTransportServerHandle) -> Self {
+        self.server_state = Some(Arc::clone(&server.state));
+        self
     }
 }
 
@@ -351,10 +359,11 @@ impl StoreTransportFactory for TentTransportFactory {
 
 impl StoreTransportFactory for HttpStoreTransportFactory {
     fn create(&self, segment_name: &str) -> Result<Arc<dyn StoreTransport>> {
-        Ok(Arc::new(HttpStoreTransport::new(
+        Ok(Arc::new(HttpStoreTransport::new_with_server_state(
             self.metadata.clone(),
             segment_name,
             &self.local_runtime_rpc_address,
+            self.server_state.clone(),
         )?))
     }
 }
@@ -492,6 +501,7 @@ pub struct HttpStoreTransport {
     metadata: Arc<dyn MetadataBackend>,
     segment_name: String,
     local_runtime_rpc_address: String,
+    server_state: Option<Arc<HttpTransportServerState>>,
     allocations: Mutex<BTreeMap<usize, HttpAllocationRecord>>,
     next_handle: Mutex<u64>,
     next_batch: Mutex<u64>,
@@ -500,15 +510,26 @@ pub struct HttpStoreTransport {
 }
 
 impl HttpStoreTransport {
+    #[cfg(test)]
     fn new(
         metadata: Arc<dyn MetadataBackend>,
         segment_name: &str,
         local_runtime_rpc_address: &str,
     ) -> Result<Self> {
+        Self::new_with_server_state(metadata, segment_name, local_runtime_rpc_address, None)
+    }
+
+    fn new_with_server_state(
+        metadata: Arc<dyn MetadataBackend>,
+        segment_name: &str,
+        local_runtime_rpc_address: &str,
+        server_state: Option<Arc<HttpTransportServerState>>,
+    ) -> Result<Self> {
         Ok(Self {
             metadata,
             segment_name: segment_name.to_string(),
             local_runtime_rpc_address: local_runtime_rpc_address.to_string(),
+            server_state,
             allocations: Mutex::new(BTreeMap::new()),
             next_handle: Mutex::new(1),
             next_batch: Mutex::new(1),
@@ -810,6 +831,9 @@ impl StoreTransport for HttpStoreTransport {
     }
 
     fn free_memory(&self, addr: *mut c_void) -> Result<()> {
+        if let Some(server_state) = self.server_state.as_ref() {
+            server_state.unpublish_segment_base(addr as usize);
+        }
         let record = self
             .allocations
             .lock()
@@ -827,7 +851,10 @@ impl StoreTransport for HttpStoreTransport {
         Ok(())
     }
 
-    fn unregister_memory(&self, _addr: *mut c_void, _size: usize) -> Result<()> {
+    fn unregister_memory(&self, addr: *mut c_void, size: usize) -> Result<()> {
+        if let Some(server_state) = self.server_state.as_ref() {
+            server_state.unpublish_segment_range(addr as usize, size);
+        }
         Ok(())
     }
 
@@ -1346,6 +1373,38 @@ struct HttpTransportServerState {
     segments: Mutex<BTreeMap<String, HttpServerSegment>>,
     batches: Mutex<BTreeMap<u64, TransferProgress>>,
     inflight_by_group: Mutex<BTreeMap<String, u64>>,
+    shutdown_completed: Arc<AtomicBool>,
+    #[cfg(test)]
+    on_before_accept: Mutex<Option<Arc<dyn Fn() + Send + Sync + 'static>>>,
+    #[cfg(test)]
+    on_batch_apply: Mutex<Option<Arc<dyn Fn() + Send + Sync + 'static>>>,
+    #[cfg(test)]
+    on_shutdown_enter: Mutex<Option<Arc<dyn Fn() + Send + Sync + 'static>>>,
+}
+
+impl HttpTransportServerState {
+    fn unpublish_segment_range(&self, addr: usize, size: usize) {
+        let mut segments = self.segments.lock();
+        segments
+            .retain(|_, segment| !ranges_overlap(segment.base_addr, segment.length, addr, size));
+    }
+
+    fn unpublish_segment_base(&self, addr: usize) {
+        let mut segments = self.segments.lock();
+        segments.retain(|_, segment| segment.base_addr != addr);
+    }
+}
+
+fn ranges_overlap(a_start: usize, a_len: usize, b_start: usize, b_len: usize) -> bool {
+    if a_start == b_start {
+        return true;
+    }
+    if a_len == 0 || b_len == 0 {
+        return false;
+    }
+    let a_end = a_start.saturating_add(a_len);
+    let b_end = b_start.saturating_add(b_len);
+    a_start < b_end && b_start < a_end
 }
 
 struct HttpServerSegment {
@@ -1411,6 +1470,13 @@ impl HttpTransportServerHandle {
             segments: Mutex::new(BTreeMap::new()),
             batches: Mutex::new(BTreeMap::new()),
             inflight_by_group: Mutex::new(BTreeMap::new()),
+            shutdown_completed: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            on_before_accept: Mutex::new(None),
+            #[cfg(test)]
+            on_batch_apply: Mutex::new(None),
+            #[cfg(test)]
+            on_shutdown_enter: Mutex::new(None),
         });
         let (shutdown, shutdown_rx) = mpsc::channel();
         let thread_state = state.clone();
@@ -1444,14 +1510,31 @@ impl HttpTransportServerHandle {
         );
     }
 
+    #[doc(hidden)]
+    pub fn shutdown_observer(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        let shutdown_completed = Arc::clone(&self.state.shutdown_completed);
+        move || shutdown_completed.load(Ordering::Acquire)
+    }
+
     pub fn shutdown(&mut self) -> Result<()> {
         let _ = self.shutdown.send(());
-        if let Some(thread) = self.thread.take() {
-            thread.join().map_err(|_| {
-                StoreError::InvalidState("http transport server panicked".to_string())
-            })?;
+        #[cfg(test)]
+        {
+            let hook = self.state.on_shutdown_enter.lock().clone();
+            if let Some(hook) = hook {
+                hook();
+            }
         }
-        Ok(())
+        let join_result = if let Some(thread) = self.thread.take() {
+            thread
+                .join()
+                .map_err(|_| StoreError::InvalidState("http transport server panicked".to_string()))
+        } else {
+            Ok(())
+        };
+        self.state.segments.lock().clear();
+        self.state.shutdown_completed.store(true, Ordering::Release);
+        join_result
     }
 }
 
@@ -1461,17 +1544,40 @@ impl Drop for HttpTransportServerHandle {
     }
 }
 
+fn should_shutdown_http_transport_server(shutdown_rx: &Receiver<()>) -> bool {
+    matches!(
+        shutdown_rx.try_recv(),
+        Ok(()) | Err(mpsc::TryRecvError::Disconnected)
+    )
+}
+
 fn run_http_transport_server(
     listener: TcpListener,
     shutdown_rx: Receiver<()>,
     state: Arc<HttpTransportServerState>,
 ) {
     loop {
+        if should_shutdown_http_transport_server(&shutdown_rx) {
+            return;
+        }
+        #[cfg(test)]
+        {
+            let hook = state.on_before_accept.lock().clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         match listener.accept() {
-            Ok((stream, _)) => handle_http_transport_connection(stream, &state),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                if shutdown_rx.recv_timeout(Duration::from_millis(50)).is_ok() {
+            Ok((stream, _)) => {
+                if should_shutdown_http_transport_server(&shutdown_rx) {
                     return;
+                }
+                handle_http_transport_connection(stream, &state);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                match shutdown_rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
             }
             Err(_) => return,
@@ -1649,6 +1755,13 @@ fn apply_http_batch(
     payload: &HttpSubmitBatchRequest,
     raw_body: &[u8],
 ) -> Result<(TransferProgress, Vec<u8>)> {
+    #[cfg(test)]
+    {
+        let hook = state.on_batch_apply.lock().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
     let segments = state.segments.lock();
     let mut transferred = 0u64;
     let mut read_body = Vec::new();
@@ -3167,5 +3280,441 @@ pub(crate) mod tests {
             .expect("live runtime lookup should resolve remote runtime");
 
         assert_eq!(resolved, "127.0.0.1:19090");
+    }
+
+    struct ShutdownTestCleanup<R> {
+        release: Option<std::sync::mpsc::Sender<()>>,
+        reader: Option<std::thread::JoinHandle<R>>,
+        dropper: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl<R> ShutdownTestCleanup<R> {
+        fn new(release: std::sync::mpsc::Sender<()>) -> Self {
+            Self {
+                release: Some(release),
+                reader: None,
+                dropper: None,
+            }
+        }
+
+        fn release_now(&mut self) {
+            if let Some(tx) = self.release.take() {
+                tx.send(())
+                    .expect("release signal should unblock server hook");
+            }
+        }
+
+        fn join_reader(&mut self) -> R {
+            self.reader
+                .take()
+                .expect("reader thread should have been registered")
+                .join()
+                .expect("reader thread should finish without panic")
+        }
+
+        fn join_dropper(&mut self) {
+            self.dropper
+                .take()
+                .expect("dropper thread should have been registered")
+                .join()
+                .expect("dropper thread should finish without panic");
+        }
+    }
+
+    impl<R> Drop for ShutdownTestCleanup<R> {
+        fn drop(&mut self) {
+            if let Some(tx) = self.release.take() {
+                let _ = tx.send(());
+            }
+            if let Some(handle) = self.reader.take() {
+                let _ = handle.join();
+            }
+            if let Some(handle) = self.dropper.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn assert_stream_rejected_without_200(stream: &mut std::net::TcpStream, context: &str) {
+        use std::io::{ErrorKind, Read};
+
+        let mut response = Vec::new();
+        let read_result = stream.read_to_end(&mut response);
+        let decoded = String::from_utf8_lossy(&response);
+        assert!(
+            !decoded.starts_with("HTTP/1.1 200"),
+            "{context}: unexpectedly served 200 response ({decoded:?})"
+        );
+        if let Err(error) = read_result {
+            assert!(
+                matches!(
+                    error.kind(),
+                    ErrorKind::ConnectionReset
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::ConnectionRefused
+                        | ErrorKind::BrokenPipe
+                        | ErrorKind::UnexpectedEof
+                ),
+                "{context}: expected clean close or connection reset, got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn http_transport_server_drop_drains_inflight_batch_and_rejects_queued_backlog() {
+        use std::io::Write;
+        use std::net::TcpStream;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc;
+        use std::thread;
+
+        let mut remote_segment = vec![0u8; 64];
+        let payload = b"inflight-drain-payload";
+        remote_segment[8..8 + payload.len()].copy_from_slice(payload);
+
+        let server = HttpTransportServerHandle::start("127.0.0.1:0")
+            .expect("http transport server should start");
+        let addr = server.address().to_string();
+        server.publish_segment(
+            "remote-segment",
+            remote_segment.as_mut_ptr().cast::<c_void>(),
+            remote_segment.len(),
+        );
+
+        let storage_released = Arc::new(AtomicBool::new(false));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (shutdown_entered_tx, shutdown_entered_rx) = mpsc::channel();
+        let mut cleanup = ShutdownTestCleanup::<Vec<u8>>::new(release_tx);
+
+        {
+            let entered_tx = Mutex::new(Some(entered_tx));
+            let release_rx = Mutex::new(Some(release_rx));
+            let storage_released = Arc::clone(&storage_released);
+            *server.state.on_batch_apply.lock() = Some(Arc::new(move || {
+                let tx = entered_tx.lock().take();
+                if let Some(tx) = tx {
+                    let _ = tx.send(());
+                }
+                let rx = release_rx.lock().take();
+                if let Some(rx) = rx {
+                    rx.recv_timeout(Duration::from_secs(5))
+                        .expect("release signal should arrive within timeout");
+                }
+                assert!(
+                    !storage_released.load(Ordering::SeqCst),
+                    "backing storage must remain valid while an in-flight batch is executing"
+                );
+            }));
+        }
+        {
+            let shutdown_entered_tx = Mutex::new(Some(shutdown_entered_tx));
+            *server.state.on_shutdown_enter.lock() = Some(Arc::new(move || {
+                let tx = shutdown_entered_tx.lock().take();
+                if let Some(tx) = tx {
+                    let _ = tx.send(());
+                }
+            }));
+        }
+
+        let runtime = mooncake_store_core::ClientRuntimeId::new(
+            "remote-runtime",
+            mooncake_store_core::ClientEpoch(1),
+        );
+        let mut endpoints = mooncake_store_core::ClientEndpointSet::default();
+        endpoints
+            .labels
+            .insert(super::http_transport_label().to_string(), addr.clone());
+        let metadata = Arc::new(TestMetadataBackend {
+            leases: vec![ClientLease {
+                runtime: runtime.clone(),
+                state: mooncake_store_core::ClientLifecycleState::Active,
+                compatibility: mooncake_store_core::CompatibilityDescriptor::default(),
+                endpoints,
+                expires_at_ms: u64::MAX,
+            }],
+            segments: vec![mooncake_store_core::SegmentAnnouncement {
+                owner: runtime,
+                segment_name: mooncake_store_core::SegmentName::new("remote-segment"),
+                transport_endpoint: None,
+                transport_segment_descriptor: None,
+                capacity_bytes: remote_segment.len() as u64,
+                used_bytes: 0,
+                target_chunks: Vec::new(),
+                state: mooncake_store_core::SegmentLifecycleState::Active,
+                alignment_bytes: 1,
+                tags: Vec::new(),
+            }],
+            live_client_visibility_after: 0,
+            list_live_clients_calls: Arc::new(AtomicUsize::new(0)),
+            deny_live_client_list: false,
+            deny_segment_list: true,
+        });
+        let transport = HttpStoreTransport::new(metadata, "local-segment", "127.0.0.1:17000")
+            .expect("http transport should build");
+        let handle = transport
+            .open_segment("remote-segment")
+            .expect("open_segment should resolve remote runtime");
+
+        let expected_len = payload.len();
+        cleanup.reader = Some(thread::spawn(move || {
+            let read_batch = transport
+                .allocate_batch(1)
+                .expect("read batch should allocate");
+            let mut read_buffer = vec![0u8; expected_len];
+            let read_request = TransferRequest {
+                opcode: Opcode::Read,
+                source: read_buffer.as_mut_ptr().cast::<c_void>(),
+                target_id: handle,
+                target_offset: 8,
+                length: expected_len as u64,
+            };
+            transport
+                .submit(read_batch, &[read_request])
+                .expect("in-flight http read should drain cleanly before server drop finishes");
+            read_buffer
+        }));
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server worker should enter apply_http_batch");
+
+        // Queue a second connection in the TCP listen backlog before signaling shutdown.
+        let mut backlog_stream = TcpStream::connect(&addr)
+            .expect("backlog connection should queue while server is busy");
+        backlog_stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("backlog read timeout should set");
+        backlog_stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("backlog write timeout should set");
+        backlog_stream
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .expect("backlog request write should succeed");
+        backlog_stream
+            .flush()
+            .expect("backlog flush should succeed");
+
+        let storage_released_for_drop = Arc::clone(&storage_released);
+        cleanup.dropper = Some(thread::spawn(move || {
+            drop(server);
+            storage_released_for_drop.store(true, Ordering::SeqCst);
+            drop(remote_segment);
+        }));
+
+        shutdown_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server drop should enter shutdown and block joining worker thread");
+        assert!(
+            !storage_released.load(Ordering::SeqCst),
+            "server drop must not return before the in-flight batch drains"
+        );
+
+        cleanup.release_now();
+
+        let read_buffer = cleanup.join_reader();
+        assert_eq!(read_buffer, payload);
+
+        cleanup.join_dropper();
+        assert!(
+            storage_released.load(Ordering::SeqCst),
+            "backing storage should be released after server drop finishes"
+        );
+
+        assert_stream_rejected_without_200(
+            &mut backlog_stream,
+            "queued backlog connection must not be served after shutdown was signaled",
+        );
+        assert!(
+            TcpStream::connect(&addr).is_err(),
+            "listener must be closed once HttpTransportServerHandle::drop returns"
+        );
+    }
+
+    #[test]
+    fn http_transport_server_drop_rejects_connection_accepted_after_shutdown_race() {
+        use std::io::Write;
+        use std::net::TcpStream;
+        use std::sync::mpsc;
+        use std::thread;
+
+        let server = HttpTransportServerHandle::start("127.0.0.1:0")
+            .expect("http transport server should start");
+        let addr = server.address().to_string();
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (shutdown_entered_tx, shutdown_entered_rx) = mpsc::channel();
+        let mut cleanup = ShutdownTestCleanup::<()>::new(release_tx);
+
+        {
+            let entered_tx = Mutex::new(Some(entered_tx));
+            let release_rx = Mutex::new(Some(release_rx));
+            *server.state.on_before_accept.lock() = Some(Arc::new(move || {
+                let tx = entered_tx.lock().take();
+                if let Some(tx) = tx {
+                    let _ = tx.send(());
+                }
+                let rx = release_rx.lock().take();
+                if let Some(rx) = rx {
+                    rx.recv_timeout(Duration::from_secs(5))
+                        .expect("release signal should arrive within timeout");
+                }
+            }));
+        }
+        {
+            let shutdown_entered_tx = Mutex::new(Some(shutdown_entered_tx));
+            *server.state.on_shutdown_enter.lock() = Some(Arc::new(move || {
+                let tx = shutdown_entered_tx.lock().take();
+                if let Some(tx) = tx {
+                    let _ = tx.send(());
+                }
+            }));
+        }
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server worker should pause right before listener.accept()");
+
+        // Queue a connection while the worker is paused between the top-of-loop
+        // shutdown check and listener.accept(), then signal shutdown before accept runs.
+        let mut raced_stream =
+            TcpStream::connect(&addr).expect("raced connection should queue before accept");
+        raced_stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("raced read timeout should set");
+        raced_stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("raced write timeout should set");
+        raced_stream
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .expect("raced request write should succeed");
+        raced_stream.flush().expect("raced flush should succeed");
+
+        cleanup.dropper = Some(thread::spawn(move || {
+            drop(server);
+        }));
+
+        shutdown_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server drop should signal shutdown before accept resumes");
+
+        cleanup.release_now();
+        cleanup.join_dropper();
+
+        assert_stream_rejected_without_200(
+            &mut raced_stream,
+            "connection accepted after shutdown signal must not be served 200 OK",
+        );
+        assert!(
+            TcpStream::connect(&addr).is_err(),
+            "listener must be closed once HttpTransportServerHandle::drop returns"
+        );
+    }
+
+    #[test]
+    fn http_transport_unregister_memory_unpublishes_segment_before_free_memory() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+
+        use mooncake_store_core::MetadataBackend;
+
+        use super::{HttpStoreTransportFactory, StoreTransportFactory};
+
+        struct FreeOnDrop {
+            transport: Arc<dyn StoreTransport>,
+            addr: Option<*mut c_void>,
+        }
+
+        impl Drop for FreeOnDrop {
+            fn drop(&mut self) {
+                if let Some(addr) = self.addr.take() {
+                    let _ = self.transport.free_memory(addr);
+                }
+            }
+        }
+
+        let send_open = |addr: &str, segment_name: &str| -> String {
+            let mut stream =
+                TcpStream::connect(addr).expect("http transport server should accept connection");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("read timeout should set");
+            stream
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .expect("write timeout should set");
+            let req = format!(
+                "GET /v1/transport/open-segment/{segment_name} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            );
+            stream
+                .write_all(req.as_bytes())
+                .expect("open-segment write should succeed");
+            stream.flush().expect("open-segment flush should succeed");
+            let mut raw = Vec::new();
+            stream
+                .read_to_end(&mut raw)
+                .expect("open-segment response should read");
+            let header_end = raw
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .expect("open-segment response should contain headers");
+            String::from_utf8(raw[..header_end].to_vec())
+                .expect("open-segment headers should be valid UTF-8")
+        };
+
+        let server = HttpTransportServerHandle::start("127.0.0.1:0")
+            .expect("http transport server should start");
+        let addr = server.address().to_string();
+        let metadata: Arc<dyn MetadataBackend> = Arc::new(TestMetadataBackend {
+            leases: Vec::new(),
+            segments: Vec::new(),
+            live_client_visibility_after: 0,
+            list_live_clients_calls: Arc::new(AtomicUsize::new(0)),
+            deny_live_client_list: false,
+            deny_segment_list: false,
+        });
+        let factory = HttpStoreTransportFactory::new(metadata, addr.clone()).with_server(&server);
+        let transport = factory
+            .create("unreg-segment")
+            .expect("http store transport should build");
+
+        let size = 64usize;
+        let ptr = transport
+            .allocate_memory(size, "cpu:0")
+            .expect("allocate_memory should succeed");
+        let mut alloc_guard = FreeOnDrop {
+            transport: Arc::clone(&transport),
+            addr: Some(ptr),
+        };
+        unsafe {
+            std::ptr::write_bytes(ptr.cast::<u8>(), 0, size);
+        }
+        transport
+            .register_memory(ptr, size)
+            .expect("register_memory should succeed");
+        server.publish_segment("unreg-segment", ptr, size);
+
+        let live_headers = send_open(&addr, "unreg-segment");
+        assert!(
+            live_headers.starts_with("HTTP/1.1 200 OK"),
+            "expected published segment before unregister_memory, got {live_headers:?}"
+        );
+
+        // Call ONLY unregister_memory (before free_memory/munmap) and verify
+        // the segment is immediately unpublished from the HTTP server.
+        transport
+            .unregister_memory(ptr, size)
+            .expect("unregister_memory should succeed");
+
+        let after_unreg_headers = send_open(&addr, "unreg-segment");
+        assert!(
+            after_unreg_headers.starts_with("HTTP/1.1 404 Not Found"),
+            "unregister_memory must unpublish segment before free_memory runs, got {after_unreg_headers:?}"
+        );
+
+        let addr_to_free = alloc_guard.addr.take().expect("allocation still owned");
+        transport
+            .free_memory(addr_to_free)
+            .expect("free_memory should succeed");
     }
 }
