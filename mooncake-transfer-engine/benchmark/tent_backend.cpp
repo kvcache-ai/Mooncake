@@ -20,6 +20,7 @@
 #include "numa_first_touch.h"
 
 #include <atomic>
+#include <thread>
 #include "tent/common/types.h"
 #include "tent/runtime/platform.h"
 #include "tent/runtime/topology.h"
@@ -527,6 +528,9 @@ Status TENTBenchRunner::waitForBatch(BatchID batch_id, TransferStatus& status,
             status.s != TransferStatusEnum::INITIAL) {
             return Status::OK();
         }
+        // The engine's own synchronous calls yield between polls too: the
+        // worker this waits for may share the core.
+        std::this_thread::yield();
         if (running()) continue;
         const uint64_t now_ns = getCurrentTimeInNano();
         if (stop_seen_ns == 0) {
