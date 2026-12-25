@@ -216,7 +216,6 @@ ResolvePartReplicaIdBatches(
         std::move(resolved)};
 }
 
-
 template <typename Fn>
 auto WithWriteTenantBatch(std::string_view raw, bool enable_multi_tenants,
                           size_t result_count, Fn&& fn) {

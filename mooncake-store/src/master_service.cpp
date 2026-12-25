@@ -70,7 +70,6 @@ std::span<const Replica> PieceWriteReplicas(const ObjectMetadata& metadata) {
 }
 }  // namespace
 
-
 namespace {
 
 tl::expected<OpLogEntry, ErrorCode> BuildSegmentMountOpLogEntry(
@@ -6149,8 +6148,8 @@ auto MasterService::PutStartLocked(
             if (!grown) {
                 return tl::make_unexpected(grown.error());
             }
-            auto allocation_result =
-                AllocateReplicas(key, slice_length, config, plan.writer_host_id);
+            auto allocation_result = AllocateReplicas(key, slice_length, config,
+                                                      plan.writer_host_id);
             if (!allocation_result) {
                 return tl::make_unexpected(allocation_result.error());
             }
@@ -6281,11 +6280,10 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
                         ErrorCode::OBJECT_ALREADY_EXISTS);
                 }
                 if (piece_write != nullptr) {
-                    AbortPieceWriteLocked(
-                        accessor,
-                        piece_write->ReleaseAnchor() +
-                            put_start_release_timeout_sec_,
-                        ErrorCode::LEASE_EXPIRED);
+                    AbortPieceWriteLocked(accessor,
+                                          piece_write->ReleaseAnchor() +
+                                              put_start_release_timeout_sec_,
+                                          ErrorCode::LEASE_EXPIRED);
                 } else if (part_write != nullptr) {
                     auto discard_result = DiscardStalePartWrite(
                         accessor, 0,
@@ -6491,9 +6489,10 @@ void MasterService::DiscardExpiredProcessingObjectLocked(
     MetadataAccessorRW& accessor) {
     const auto* piece_write = accessor.GetPieceWrite();
     const auto release_deadline =
-        (piece_write != nullptr ? piece_write->ReleaseAnchor()
-                                : accessor.Get().GetLastPutStartTime().value_or(
-                                      std::chrono::system_clock::time_point::min())) +
+        (piece_write != nullptr
+             ? piece_write->ReleaseAnchor()
+             : accessor.Get().GetLastPutStartTime().value_or(
+                   std::chrono::system_clock::time_point::min())) +
         put_start_release_timeout_sec_;
     if (piece_write != nullptr) {
         AbortPieceWriteLocked(accessor, release_deadline,
@@ -6514,7 +6513,8 @@ auto MasterService::BeginPieceWriteLocked(
     if (accessor.IsPublished()) {
         auto& metadata = accessor.Get();
         const auto last_put = metadata.GetLastPutStartTime();
-        if (!last_put.has_value() || !IsProcessingWriteExpired(*last_put, now)) {
+        if (!last_put.has_value() ||
+            !IsProcessingWriteExpired(*last_put, now)) {
             return tl::make_unexpected(
                 ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
         }
@@ -6544,8 +6544,8 @@ auto MasterService::BeginPieceWriteLocked(
     }
 
     return &accessor.GetState().EmplacePieceWrite(PieceWriteState::Open(
-        target.write_id, spec, PieceWriteReplicas(accessor.Get()), target.offset,
-        item.size, client_id, now));
+        target.write_id, spec, PieceWriteReplicas(accessor.Get()),
+        target.offset, item.size, client_id, now));
 }
 
 auto MasterService::StartPiecePut(const UUID& client_id,
@@ -7002,9 +7002,9 @@ tl::expected<void, ErrorCode> MasterService::ReattachColdWrite(
     std::vector<Replica> replicas;
     replicas.emplace_back(std::move(recovered));
     if (metadata.GetPart(0) == nullptr) {
-        auto begun = metadata.BeginWrite(
-            0, token.size, std::move(replicas), token.writer, std::string{},
-            std::chrono::system_clock::now());
+        auto begun = metadata.BeginWrite(0, token.size, std::move(replicas),
+                                         token.writer, std::string{},
+                                         std::chrono::system_clock::now());
         if (!begun) return tl::make_unexpected(begun.error());
         metadata.MutablePart(0).SetChecksum(token.checksum);
     } else {
@@ -7047,10 +7047,9 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
     // below can tell whether this End made it readable.
     const bool readable_before = accessor.Get().IsReadable();
     std::optional<WeightStoreManager::ImportWriteGuard> import_write;
-    auto ended = PutEndPartLocked(accessor, client_id, object_meta,
-                                  replica_type, part_index,
-                                  std::move(replica_ids), &import_write,
-                                  cold_reservation);
+    auto ended = PutEndPartLocked(
+        accessor, client_id, object_meta, replica_type, part_index,
+        std::move(replica_ids), &import_write, cold_reservation);
     if (!ended) {
         return ended;
     }
@@ -11678,18 +11677,18 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
                                 object, durable_entry, ttl);
                         });
                     if (!persist_result) {
-                        LOG(WARNING)
-                            << "DiscardExpiredProcessingReplicas: "
-                               "OpLog persist failed for key="
-                            << key
-                            << ", err=" << static_cast<int>(persist_result.error())
-                            << ", deferring discard";
+                        LOG(WARNING) << "DiscardExpiredProcessingReplicas: "
+                                        "OpLog persist failed for key="
+                                     << key << ", err="
+                                     << static_cast<int>(persist_result.error())
+                                     << ", deferring discard";
                     }
                     continue;
                 }
                 RecordAbortedPieceWriteLocked(accessor,
                                               ErrorCode::LEASE_EXPIRED, now);
-                auto replicas = metadata.PopReplicas(&Replica::fn_is_processing);
+                auto replicas =
+                    metadata.PopReplicas(&Replica::fn_is_processing);
                 metadata.ClearPendingSoftPinIfNoViableReplica();
                 if (!replicas.empty()) {
                     ReleaseLocalDiskUsage(replicas);

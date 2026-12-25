@@ -499,12 +499,12 @@ class MasterService {
      * @return ErrorCode::OK on success, ErrorCode::OBJECT_NOT_FOUND if not
      * found, ErrorCode::INVALID_WRITE if replica status is invalid
      */
-    auto PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
-                const TenantId& tenant_id, ReplicaType replica_type,
-                uint32_t part_index = 0,
-                std::optional<std::vector<ReplicaID>> replica_ids =
-                    std::nullopt,
-                std::optional<ReplicaID> cold_reservation = std::nullopt)
+    auto PutEnd(
+        const UUID& client_id, const ObjectMeta& object_meta,
+        const TenantId& tenant_id, ReplicaType replica_type,
+        uint32_t part_index = 0,
+        std::optional<std::vector<ReplicaID>> replica_ids = std::nullopt,
+        std::optional<ReplicaID> cold_reservation = std::nullopt)
         -> tl::expected<void, ErrorCode>;
 
     auto PutEnd(const UUID& client_id, const std::string& key,
