@@ -194,8 +194,15 @@ if(WITH_STORE)
     store/store_py.cpp
     store/buffer_pool.cpp
     integration_utils.h)
+  if(TARGET mooncake_compression)
+    target_link_libraries(store PRIVATE mooncake_compression)
+    target_compile_definitions(store PRIVATE MOONCAKE_STORE_COMPRESSION)
+  endif()
   set_target_properties(store PROPERTIES OUTPUT_NAME "_store" INSTALL_RPATH
                                                               "$ORIGIN")
+  if(COMMAND mooncake_set_heavy_compile_target)
+    mooncake_set_heavy_compile_target(store)
+  endif()
   # transfer_engine provides TENT through tent_link_group. Linking tent
   # directly would move its dependencies outside that archive rescan group.
   if(USE_ASCEND_DIRECT)
@@ -226,7 +233,7 @@ if(WITH_STORE)
     # Py_Initialize so nanobind internals are set up (otherwise SEGFAULT).
     nanobind_build_library(store_key_py_nanobind-static)
     target_link_libraries(store_key_py_test PRIVATE store_key_py_nanobind-static
-                                                     Python3::Python)
+                                                    Python3::Python)
     add_test(NAME store_key_py_test COMMAND store_key_py_test)
   endif()
 endif()

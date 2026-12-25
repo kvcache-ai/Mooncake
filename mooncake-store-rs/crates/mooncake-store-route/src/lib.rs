@@ -2,7 +2,6 @@ mod control;
 mod mesh;
 mod metrics;
 mod shim;
-mod table;
 mod util;
 
 pub use control::{
@@ -13,9 +12,9 @@ pub use mesh::{
     update_readable_filter, LocalRouteAuthority,
 };
 pub use metrics::{set_route_metrics_sink, RouteMetricsSink};
+pub use mooncake_store_authority::RouteGaugeSnapshot;
 pub use shim::{
     build_route_directory, RouteAuthorityPresence, RouteAuthorityRecord, RouteAuthorityService,
     RouteHitReporter, RouteMembershipProvider, RouteOperations, RouteOwnerPage,
     RouteOwnerPageQuery, DEFAULT_ROUTE_OWNER_PAGE_SIZE,
 };
-pub use table::RouteGaugeSnapshot;

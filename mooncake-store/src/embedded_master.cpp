@@ -4,7 +4,6 @@
 #include <cstdlib>
 #include <exception>
 #include <string_view>
-#include <thread>
 
 #include <glog/logging.h>
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
@@ -124,6 +123,10 @@ bool EmbeddedMaster::Start(InProcMasterConfig config) {
             wms_cfg.tenant_quota_connector_uri =
                 config.tenant_quota_connector_uri.value();
         }
+        if (config.weight_reconciliation_interval_ms.has_value()) {
+            wms_cfg.weight_reconciliation_interval_ms =
+                config.weight_reconciliation_interval_ms.value();
+        }
 
         wms_cfg.enable_cxl =
             config.enable_cxl.has_value() ? config.enable_cxl.value() : false;
@@ -171,7 +174,6 @@ bool EmbeddedMaster::Start(InProcMasterConfig config) {
             return false;
         }
         rpc_port_ = server_->port();
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
         LOG(INFO) << "Embedded master started on " << master_address()
                   << ", metrics_port=" << http_metrics_port_
                   << ", metadata_port=" << http_metadata_port_;

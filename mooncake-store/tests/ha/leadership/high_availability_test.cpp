@@ -19,6 +19,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <csignal>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -34,6 +35,7 @@
 
 #ifdef STORE_USE_ETCD
 #include "etcd_helper.h"
+#include "ha/leadership/backends/etcd/etcd_leader_coordinator.h"
 #endif
 #include "common/network.h"
 #include "ha/kv/ha_kv_backend_factory.h"
@@ -70,6 +72,9 @@ DEFINE_int64(ha_supervisor_client_live_ttl_sec, DEFAULT_CLIENT_LIVE_TTL_SEC,
              "Child client active TTL");
 DEFINE_int64(ha_supervisor_client_suspicion_ttl_sec,
              DEFAULT_CLIENT_SUSPICION_TTL_SEC, "Child client suspicion TTL");
+DEFINE_int64(ha_supervisor_leader_lease_ttl_sec,
+             DEFAULT_MASTER_VIEW_LEASE_TTL_SEC,
+             "Child leader lease TTL in seconds");
 
 void HighAvailabilityTest::SetUpTestSuite() {
     // Initialize glog
@@ -125,18 +130,24 @@ std::optional<std::string> GetEtcdSkipReason() {
 #endif
 }
 
-ha::HABackendSpec MakeEtcdBackendSpec(const std::string& endpoints) {
+constexpr int64_t kFastLeaderLeaseTtlSec = 2;
+
+ha::HABackendSpec MakeEtcdBackendSpec(
+    const std::string& endpoints,
+    int64_t leader_lease_ttl_sec = DEFAULT_MASTER_VIEW_LEASE_TTL_SEC) {
     return ha::HABackendSpec{
         .type = ha::HABackendType::ETCD,
         .connstring = endpoints,
         .cluster_namespace = "",
+        .leader_lease_ttl_sec = leader_lease_ttl_sec,
     };
 }
 
 std::unique_ptr<ha::LeaderCoordinator> CreateEtcdCoordinatorOrNull(
-    const std::string& endpoints) {
-    auto coordinator =
-        ha::CreateLeaderCoordinator(MakeEtcdBackendSpec(endpoints));
+    const std::string& endpoints,
+    int64_t leader_lease_ttl_sec = DEFAULT_MASTER_VIEW_LEASE_TTL_SEC) {
+    auto coordinator = ha::CreateLeaderCoordinator(
+        MakeEtcdBackendSpec(endpoints, leader_lease_ttl_sec));
     if (!coordinator) {
         return nullptr;
     }
@@ -218,7 +229,8 @@ class SupervisorChildProcess {
         bool enable_oplog = false, std::string log_path = "",
         std::string shutdown_file = "",
         int64_t client_live_ttl_sec = DEFAULT_CLIENT_LIVE_TTL_SEC,
-        int64_t client_suspicion_ttl_sec = DEFAULT_CLIENT_SUSPICION_TTL_SEC)
+        int64_t client_suspicion_ttl_sec = DEFAULT_CLIENT_SUSPICION_TTL_SEC,
+        int64_t leader_lease_ttl_sec = kFastLeaderLeaseTtlSec)
         : rpc_port_(rpc_port),
           admin_port_(admin_port),
           cluster_id_(std::move(cluster_id)),
@@ -226,7 +238,8 @@ class SupervisorChildProcess {
           log_path_(std::move(log_path)),
           shutdown_file_(std::move(shutdown_file)),
           client_live_ttl_sec_(client_live_ttl_sec),
-          client_suspicion_ttl_sec_(client_suspicion_ttl_sec) {}
+          client_suspicion_ttl_sec_(client_suspicion_ttl_sec),
+          leader_lease_ttl_sec_(leader_lease_ttl_sec) {}
 
     ~SupervisorChildProcess() {
         Stop();
@@ -240,6 +253,8 @@ class SupervisorChildProcess {
     void SetEtcdEndpoints(std::string endpoints) {
         etcd_endpoints_ = std::move(endpoints);
     }
+
+    void SetLeaderLeaseTtlSec(int64_t ttl) { leader_lease_ttl_sec_ = ttl; }
 
     bool EnableOpLogSnapshot() {
         std::string pattern =
@@ -266,6 +281,8 @@ class SupervisorChildProcess {
                 std::to_string(client_live_ttl_sec_),
             "--ha_supervisor_client_suspicion_ttl_sec=" +
                 std::to_string(client_suspicion_ttl_sec_),
+            "--ha_supervisor_leader_lease_ttl_sec=" +
+                std::to_string(leader_lease_ttl_sec_),
         };
         if (!shutdown_file_.empty()) {
             args.push_back("--ha_supervisor_shutdown_file=" + shutdown_file_);
@@ -351,6 +368,7 @@ class SupervisorChildProcess {
     std::string shutdown_file_;
     int64_t client_live_ttl_sec_;
     int64_t client_suspicion_ttl_sec_;
+    int64_t leader_lease_ttl_sec_;
     std::string etcd_endpoints_ = FLAGS_etcd_endpoints;
 };
 
@@ -382,6 +400,41 @@ bool WaitForServing(SupervisorChildProcess& child, int admin_port,
 
 }  // namespace
 
+#ifdef STORE_USE_ETCD
+TEST_F(HighAvailabilityTest,
+       EtcdDiscoveryDiagnosticsReportResolvedMasterViewKey) {
+    const char* current_value = std::getenv("MC_STORE_CLUSTER_ID");
+    const std::optional<std::string> saved_value =
+        current_value == nullptr ? std::nullopt
+                                 : std::optional<std::string>(current_value);
+    struct EnvironmentRestore {
+        std::optional<std::string> value;
+        ~EnvironmentRestore() {
+            if (value.has_value()) {
+                setenv("MC_STORE_CLUSTER_ID", value->c_str(), 1);
+            } else {
+                unsetenv("MC_STORE_CLUSTER_ID");
+            }
+        }
+    } restore{saved_value};
+
+    unsetenv("MC_STORE_CLUSTER_ID");
+    auto default_spec = MakeEtcdBackendSpec("127.0.0.1:2379");
+    ha::backends::etcd::EtcdLeaderCoordinator default_coordinator(default_spec);
+    EXPECT_NE(std::string::npos,
+              default_coordinator.GetDiscoveryDiagnostics().find(
+                  std::string("view_key='mooncake-store/") +
+                  DEFAULT_CLUSTER_ID + "/master_view'"));
+
+    setenv("MC_STORE_CLUSTER_ID", "custom-cluster", 1);
+    auto custom_spec = MakeEtcdBackendSpec("127.0.0.1:2379");
+    ha::backends::etcd::EtcdLeaderCoordinator custom_coordinator(custom_spec);
+    EXPECT_NE(std::string::npos,
+              custom_coordinator.GetDiscoveryDiagnostics().find(
+                  "view_key='mooncake-store/custom-cluster/master_view'"));
+}
+#endif
+
 int RunSupervisorChild() {
     MasterServiceSupervisorConfig config;
     config.metrics = MetricsBootstrapConfig{
@@ -401,6 +454,7 @@ int RunSupervisorChild() {
     config.client_active_ttl_sec = FLAGS_ha_supervisor_client_live_ttl_sec;
     config.client_suspicion_ttl_sec =
         FLAGS_ha_supervisor_client_suspicion_ttl_sec;
+    config.ha_leader_lease_ttl_sec = FLAGS_ha_supervisor_leader_lease_ttl_sec;
     config.nof_heartbeat_interval_sec = DEFAULT_NOF_HEARTBEAT_INTERVAL_SEC;
     config.nof_heartbeat_probe_timeout_ms =
         DEFAULT_NOF_HEARTBEAT_PROBE_TIMEOUT_MS;
@@ -1541,6 +1595,7 @@ TEST_F(HighAvailabilityTest, WarmupSigtermReleasesLease) {
     const std::string log_path = TempPath("sigterm-warmup", ".log");
     SupervisorChildProcess child(ports[0].rpc, ports[0].admin, cluster_id,
                                  /*enable_oplog=*/false, log_path);
+    child.SetLeaderLeaseTtlSec(DEFAULT_MASTER_VIEW_LEASE_TTL_SEC);
     ASSERT_TRUE(child.Start());
     // The initial warmup lasts the lease TTL, so the signal lands inside it.
     ASSERT_TRUE(WaitForLogLine(log_path, "Entering warmup phase...", 20s));
@@ -1578,6 +1633,7 @@ TEST_F(HighAvailabilityTest, OplogLeaderCommitsQueuedRecordsBeforeExit) {
         SupervisorChildProcess child(ports[0].rpc, ports[0].admin, cluster_id,
                                      /*enable_oplog=*/true, log_path, "",
                                      kLiveTtlSec, kSuspicionTtlSec);
+        child.SetLeaderLeaseTtlSec(DEFAULT_MASTER_VIEW_LEASE_TTL_SEC);
         ASSERT_TRUE(child.Start());
         ASSERT_TRUE(WaitForServing(child, ports[0].admin, 30s));
         if (kFailPointsEnabled) {
@@ -1627,6 +1683,7 @@ TEST_F(HighAvailabilityTest, OplogLeaderCommitsQueuedRecordsBeforeExit) {
     SupervisorChildProcess successor(ports[1].rpc, ports[1].admin, cluster_id,
                                      /*enable_oplog=*/true, successor_log, "",
                                      kLiveTtlSec, kSuspicionTtlSec);
+    successor.SetLeaderLeaseTtlSec(DEFAULT_MASTER_VIEW_LEASE_TTL_SEC);
     ASSERT_TRUE(successor.Start());
     ASSERT_TRUE(WaitForServing(successor, ports[1].admin, 40s));
     const std::string successor_text = ReadTextFile(successor_log);
@@ -1646,6 +1703,7 @@ void RunSigtermRacingLeaseLoss(bool revoke_first) {
     const std::string log_path = TempPath(name, ".log");
     SupervisorChildProcess child(ports[0].rpc, ports[0].admin, cluster_id,
                                  /*enable_oplog=*/false, log_path);
+    child.SetLeaderLeaseTtlSec(DEFAULT_MASTER_VIEW_LEASE_TTL_SEC);
     ASSERT_TRUE(child.Start());
     const std::string key = MasterViewKey(cluster_id);
     const auto lease_id = WaitForWarmingLeaseId(child, key, 20s);
@@ -1702,6 +1760,7 @@ TEST_F(HighAvailabilityTest, SigtermBeforeServeStartStopsWriter) {
     const std::string log_path = TempPath("sigterm-before-serve", ".log");
     SupervisorChildProcess child(ports[0].rpc, ports[0].admin, cluster_id,
                                  /*enable_oplog=*/true, log_path);
+    child.SetLeaderLeaseTtlSec(DEFAULT_MASTER_VIEW_LEASE_TTL_SEC);
     ASSERT_TRUE(child.Start());
     ASSERT_TRUE(failpoints.WaitForHit("supervisor_before_serve_start", 30s));
 
@@ -1740,6 +1799,7 @@ TEST_F(HighAvailabilityTest, SigtermBeforeServeActivationNeverServes) {
     const std::string log_path = TempPath("sigterm-before-activation", ".log");
     SupervisorChildProcess child(ports[0].rpc, ports[0].admin, cluster_id,
                                  /*enable_oplog=*/false, log_path);
+    child.SetLeaderLeaseTtlSec(DEFAULT_MASTER_VIEW_LEASE_TTL_SEC);
     ASSERT_TRUE(child.Start());
     ASSERT_TRUE(
         failpoints.WaitForHit("supervisor_before_serve_activation", 30s));
@@ -1808,6 +1868,7 @@ TEST_F(HighAvailabilityTest, SecondSigtermDuringDrainExits143) {
     const std::string log_path = TempPath("second-sigterm", ".log");
     SupervisorChildProcess child(ports[0].rpc, ports[0].admin, cluster_id,
                                  /*enable_oplog=*/true, log_path);
+    child.SetLeaderLeaseTtlSec(DEFAULT_MASTER_VIEW_LEASE_TTL_SEC);
     ASSERT_TRUE(child.Start());
     ASSERT_TRUE(failpoints.WaitForHit("supervisor_before_serve_start", 30s));
     ASSERT_TRUE(child.Signal(SIGTERM));
@@ -1837,6 +1898,7 @@ TEST_F(HighAvailabilityTest, SigtermWaitsForAdmittedHandler) {
         "ha-shutdown-k-" + std::to_string(getpid());
     SupervisorChildProcess child(ports[0].rpc, ports[0].admin, cluster_id,
                                  /*enable_oplog=*/true, log_path);
+    child.SetLeaderLeaseTtlSec(DEFAULT_MASTER_VIEW_LEASE_TTL_SEC);
     ASSERT_TRUE(child.Start());
     ASSERT_TRUE(WaitForServing(child, ports[0].admin, 30s));
 
@@ -1884,6 +1946,7 @@ TEST_F(HighAvailabilityTest,
     const std::string log_path = TempPath("sigterm-pruner-drain", ".log");
     SupervisorChildProcess child(ports[0].rpc, ports[0].admin, cluster_id,
                                  /*enable_oplog=*/true, log_path);
+    child.SetLeaderLeaseTtlSec(DEFAULT_MASTER_VIEW_LEASE_TTL_SEC);
     ASSERT_TRUE(child.EnableOpLogSnapshot());
     ASSERT_TRUE(child.Start());
     ASSERT_TRUE(WaitForServing(child, ports[0].admin, 30s));
@@ -1948,6 +2011,7 @@ TEST_F(HighAvailabilityTest, InjectedRequestBlockedInDrainEndsByWatchdog) {
     SupervisorChildProcess child(ports[0].rpc, ports[0].admin, cluster_id,
                                  /*enable_oplog=*/false, log_path,
                                  shutdown_file);
+    child.SetLeaderLeaseTtlSec(DEFAULT_MASTER_VIEW_LEASE_TTL_SEC);
     ASSERT_TRUE(child.Start());
     ASSERT_TRUE(WaitForServing(child, ports[0].admin, 20s));
 
@@ -1997,6 +2061,7 @@ TEST_F(HighAvailabilityTest, LateRequestAfterOrdinaryReleaseKeepsResult) {
     SupervisorChildProcess child(ports[0].rpc, ports[0].admin, cluster_id,
                                  /*enable_oplog=*/false, log_path,
                                  shutdown_file);
+    child.SetLeaderLeaseTtlSec(DEFAULT_MASTER_VIEW_LEASE_TTL_SEC);
     ASSERT_TRUE(child.Start());
     const std::string key = MasterViewKey(cluster_id);
     const auto lease_id = WaitForWarmingLeaseId(child, key, 20s);
@@ -2046,6 +2111,7 @@ TEST_F(HighAvailabilityTest, SigtermReleasesAfterAdminDrain) {
     const std::string log_path = TempPath("release-after-drain", ".log");
     SupervisorChildProcess child(ports[0].rpc, ports[0].admin, cluster_id,
                                  /*enable_oplog=*/false, log_path);
+    child.SetLeaderLeaseTtlSec(DEFAULT_MASTER_VIEW_LEASE_TTL_SEC);
     ASSERT_TRUE(child.Start());
     ASSERT_TRUE(WaitForServing(child, ports[0].admin, 20s));
     const std::string key = MasterViewKey(cluster_id);
@@ -2102,6 +2168,7 @@ TEST_F(HighAvailabilityTest, FailedShutdownReleaseExitsNonzero) {
     ASSERT_TRUE(relay.Start(*etcd));
     SupervisorChildProcess child(ports[0].rpc, ports[0].admin, cluster_id,
                                  /*enable_oplog=*/false, log_path);
+    child.SetLeaderLeaseTtlSec(DEFAULT_MASTER_VIEW_LEASE_TTL_SEC);
     child.SetEtcdEndpoints(relay.Endpoint());
     ASSERT_TRUE(child.Start());
     const std::string key = MasterViewKey(cluster_id);
@@ -2191,6 +2258,7 @@ TEST_F(HighAvailabilityTest, FailedOrdinaryReleaseThenRequestExitsNonzero) {
     SupervisorChildProcess child(ports[0].rpc, ports[0].admin, cluster_id,
                                  /*enable_oplog=*/false, log_path,
                                  shutdown_file);
+    child.SetLeaderLeaseTtlSec(DEFAULT_MASTER_VIEW_LEASE_TTL_SEC);
     child.SetEtcdEndpoints(relay.Endpoint());
     ASSERT_TRUE(child.Start());
     ASSERT_TRUE(WaitForServing(child, ports[0].admin, 20s));
@@ -2249,14 +2317,18 @@ void MeasureFailover(bool graceful, FailoverMeasurement* out) {
     const std::string standby_address =
         "127.0.0.1:" + std::to_string(ports[1].rpc);
 
-    SupervisorChildProcess leader(ports[0].rpc, ports[0].admin, cluster_id,
-                                  /*enable_oplog=*/false, leader_log);
+    SupervisorChildProcess leader(
+        ports[0].rpc, ports[0].admin, cluster_id, /*enable_oplog=*/false,
+        leader_log, /*shutdown_file=*/"", DEFAULT_CLIENT_LIVE_TTL_SEC,
+        DEFAULT_CLIENT_SUSPICION_TTL_SEC, DEFAULT_MASTER_VIEW_LEASE_TTL_SEC);
     ASSERT_TRUE(leader.Start());
     const auto old_lease = WaitForWarmingLeaseId(leader, key, 20s);
     ASSERT_TRUE(old_lease.has_value());
     ASSERT_TRUE(WaitForServing(leader, ports[0].admin, 20s));
-    SupervisorChildProcess standby(ports[1].rpc, ports[1].admin, cluster_id,
-                                   /*enable_oplog=*/false, standby_log);
+    SupervisorChildProcess standby(
+        ports[1].rpc, ports[1].admin, cluster_id, /*enable_oplog=*/false,
+        standby_log, /*shutdown_file=*/"", DEFAULT_CLIENT_LIVE_TTL_SEC,
+        DEFAULT_CLIENT_SUSPICION_TTL_SEC, DEFAULT_MASTER_VIEW_LEASE_TTL_SEC);
     ASSERT_TRUE(standby.Start());
     ASSERT_TRUE(WaitForHealthSubstring(
         standby, ports[1].admin,
@@ -2283,7 +2355,8 @@ void MeasureFailover(bool graceful, FailoverMeasurement* out) {
         t_sig = std::chrono::steady_clock::now();
         remaining_s = *remaining;
         margin_ms = 1000 * remaining_s - MillisBetween(t_query, t_sig);
-        if (margin_ms >= 2500) {
+        constexpr int64_t kRequiredMarginMs = 2500;
+        if (margin_ms >= kRequiredMarginMs) {
             ASSERT_TRUE(leader.Signal(graceful ? SIGTERM : SIGKILL));
             signalled = true;
         } else {
@@ -2421,7 +2494,7 @@ TEST_F(HighAvailabilityTest, EtcdBasicOperations) {
     }
 
     // == Test keep alive and cancel keep alive ==
-    lease_ttl = 2;
+    lease_ttl = 1;
     EtcdLeaseId lease_id;
     ASSERT_EQ(ErrorCode::OK, EtcdHelper::GrantLease(lease_ttl, lease_id));
 
@@ -2469,7 +2542,7 @@ TEST_F(HighAvailabilityTest, EtcdBasicOperations) {
                               revoke_value, version));
 
     // == Test watch key and cancel watch ==
-    lease_ttl = 2;
+    lease_ttl = 1;
     ASSERT_EQ(ErrorCode::OK, EtcdHelper::GrantLease(lease_ttl, lease_id));
     std::string watch_key =
         FLAGS_etcd_test_key_prefix + std::string("watch_key");
@@ -2535,7 +2608,8 @@ TEST_F(HighAvailabilityTest, BasicMasterViewOperations) {
         GTEST_SKIP() << *skip_reason;
     }
 
-    auto coordinator = CreateEtcdCoordinatorOrNull(FLAGS_etcd_endpoints);
+    auto coordinator = CreateEtcdCoordinatorOrNull(FLAGS_etcd_endpoints,
+                                                   kFastLeaderLeaseTtlSec);
     ASSERT_NE(coordinator, nullptr);
 
     std::string master_address = "0.0.0.0:8888";
@@ -2557,7 +2631,8 @@ TEST_F(HighAvailabilityTest, BasicMasterViewOperations) {
 
     // The ownership reservation must block both upgraded and legacy
     // candidates while the service endpoint is still hidden.
-    auto contender = CreateEtcdCoordinatorOrNull(FLAGS_etcd_endpoints);
+    auto contender = CreateEtcdCoordinatorOrNull(FLAGS_etcd_endpoints,
+                                                 kFastLeaderLeaseTtlSec);
     ASSERT_NE(contender, nullptr);
     auto contended = contender->TryAcquireLeadership("other-master:8888");
     ASSERT_TRUE(contended.has_value());
@@ -2609,7 +2684,7 @@ TEST_F(HighAvailabilityTest, BasicMasterViewOperations) {
 
     // Check the master view does not change
     std::this_thread::sleep_for(
-        std::chrono::seconds(DEFAULT_MASTER_VIEW_LEASE_TTL_SEC + 2));
+        std::chrono::seconds(kFastLeaderLeaseTtlSec + 2));
     current_view = coordinator->ReadCurrentView();
     ASSERT_TRUE(current_view.has_value());
     ASSERT_TRUE(current_view.value().has_value());

@@ -90,8 +90,8 @@ class OrderedOpLogWriter {
     // Commit all entries as one indivisible group: they are sealed into a
     // single batch record, so the durable prefix either covers every entry
     // or none of them. Splitting a repair-like set across records would let
-    // a durable prefix capture a proper subset. The callback fires once per
-    // entry, same as committing each entry on its own. The reservation must
+    // a durable prefix capture a proper subset. Durable callbacks run serially,
+    // once per entry in the supplied order. The reservation must
     // come from ReserveBatch with a matching entry_count.
     virtual tl::expected<std::vector<PendingHandle>, ErrorCode> CommitBatch(
         Reservation&& reservation, std::vector<OpLogEntry> entries,

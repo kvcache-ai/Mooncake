@@ -1,5 +1,6 @@
 #include "segment/pool.h"
 
+#include <limits>
 #include <unordered_set>
 #include <utility>
 
@@ -94,6 +95,22 @@ StorageUsageSnapshot SegmentPool::GetMemoryUsageSnapshot() const {
         }
     }
     return snapshot;
+}
+
+uint64_t SegmentPool::AllocatableMemoryBytes() const {
+    std::shared_lock lock(pool_mutex_);
+    uint64_t capacity = 0;
+    for (const auto& mounted : catalog_.Regions()) {
+        if (!IsMemoryRegionKind(mounted.kind)) {
+            continue;
+        }
+        if (capacity >
+            std::numeric_limits<uint64_t>::max() - mounted.segment.size) {
+            return std::numeric_limits<uint64_t>::max();
+        }
+        capacity += mounted.segment.size;
+    }
+    return capacity;
 }
 
 StorageUsageSnapshot SegmentPool::GetNoFUsageSnapshot() const {
