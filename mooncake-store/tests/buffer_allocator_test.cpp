@@ -418,7 +418,7 @@ TEST_F(BufferAllocatorTest, CachelibImportRejectsNonMemoryReplicaType) {
 
     EXPECT_FALSE(ImportCachelibBufferAllocator(
                      "cachelib-memory-only", kBase, kCapacity, endpoint, "tcp",
-                     allocations, ReplicaType::NOF_SSD)
+                     allocations, StorageLevel::RAM, ReplicaType::NOF_SSD)
                      .has_value());
 }
 
@@ -992,6 +992,25 @@ TEST_F(BufferAllocatorTest,
     }
     EXPECT_EQ(tracker->GetUsage().capacity_bytes, 0u);
     EXPECT_EQ(tracker->GetUsage().used_bytes, 0u);
+}
+
+TEST_F(BufferAllocatorTest, ImportedAllocatorsPreserveRamAndCxlLevels) {
+    constexpr size_t kCapacity = 16 * 1024 * 1024;
+    const std::vector<LiveAllocation> live{{0, 4096}, {8192, 8192}};
+    for (const auto& protocol : {std::string("tcp"), std::string("cxl")}) {
+        const auto level =
+            protocol == "cxl" ? StorageLevel::CXL : StorageLevel::RAM;
+        auto restored = ImportBufferAllocator(
+            BufferAllocatorType::OFFSET, "import-tier", DEFAULT_CXL_BASE,
+            kCapacity, "import-endpoint", protocol, live);
+        ASSERT_TRUE(restored);
+        EXPECT_EQ(restored->allocator->getStorageLevel(), level);
+        EXPECT_EQ(restored->allocator->size(), 12288U);
+        ASSERT_EQ(restored->buffers.size(), 2U);
+        for (const auto& buffer : restored->buffers) {
+            EXPECT_EQ(buffer->getStorageLevel(), level);
+        }
+    }
 }
 
 }  // namespace mooncake

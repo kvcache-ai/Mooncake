@@ -176,6 +176,8 @@ ErrorCode SegmentPool::WriteAccess::EraseUnmountedRegion(
         } else if (record.kind == RegionKind::HOST_MEMORY) {
             metrics.dec_total_mem_capacity(record.segment.name,
                                            record.segment.size);
+            metrics.dec_total_dram_capacity(record.segment.name,
+                                            record.segment.size);
             if (catalog_.FindPreferredByName(record.segment.name,
                                              RegionMedia::MEMORY) == nullptr) {
                 metrics.remove_segment_metrics(record.segment.name);

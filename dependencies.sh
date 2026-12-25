@@ -192,6 +192,7 @@ if [ "$OS" = "ubuntu" ] || [ "$OS" = "debian" ]; then
                      libcurl4-openssl-dev \
                      libhiredis-dev \
                      liburing-dev \
+                     libaio-dev \
                      libjemalloc-dev \
                      libmsgpack-dev \
                      libzmq3-dev \

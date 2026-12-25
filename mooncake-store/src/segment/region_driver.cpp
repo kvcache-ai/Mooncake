@@ -40,9 +40,10 @@ class NativeAllocationCandidate final : public AllocationCandidate {
 class CxlAllocationCandidate final : public AllocationCandidate {
    public:
     CxlAllocationCandidate(std::shared_ptr<BufferAllocatorBase> allocator,
-                           std::string binding_name, SegmentLifetime lifetime)
+                           std::string transport_endpoint,
+                           SegmentLifetime lifetime)
         : AllocationCandidate(std::move(allocator), std::move(lifetime)),
-          cxl_binding_name_(std::move(binding_name)) {}
+          transport_endpoint_(std::move(transport_endpoint)) {}
 
     AllocationCandidateKind Kind() const noexcept override {
         return AllocationCandidateKind::CXL;
@@ -52,13 +53,13 @@ class CxlAllocationCandidate final : public AllocationCandidate {
     std::unique_ptr<AllocatedBuffer> DoAllocate(size_t size) const override {
         auto buffer = allocator().allocate(size);
         if (buffer) {
-            buffer->change_to_cxl(cxl_binding_name_);
+            buffer->change_to_cxl(transport_endpoint_);
         }
         return buffer;
     }
 
    private:
-    std::string cxl_binding_name_;
+    std::string transport_endpoint_;
 };
 
 class NoFAllocationCandidate final : public AllocationCandidate {
@@ -89,7 +90,8 @@ std::unique_ptr<RegionResource> MakeCxlResource(
     const RegionResourceSpec& spec,
     std::shared_ptr<BufferAllocatorBase> allocator) {
     auto candidate = std::make_unique<CxlAllocationCandidate>(
-        std::move(allocator), spec.name, SegmentLifetime(spec.owner_session));
+        std::move(allocator), spec.transport_endpoint,
+        SegmentLifetime(spec.owner_session));
     return std::make_unique<RegionResource>(std::move(candidate));
 }
 
@@ -220,12 +222,15 @@ CxlRegionDriver::CxlRegionDriver(
     : global_allocator_(std::move(global_allocator)) {
     MasterMetricManager::instance().inc_total_mem_capacity(
         global_allocator_->getSegmentName(), global_allocator_->capacity());
+    MasterMetricManager::instance().inc_total_cxl_capacity(
+        global_allocator_->getSegmentName(), global_allocator_->capacity());
 }
 
 CxlRegionDriver::~CxlRegionDriver() {
     const std::string name = global_allocator_->getSegmentName();
     auto& metrics = MasterMetricManager::instance();
     metrics.dec_total_mem_capacity(name, global_allocator_->capacity());
+    metrics.dec_total_cxl_capacity(name, global_allocator_->capacity());
     if (metrics.get_segment_total_mem_capacity(name) == 0) {
         metrics.remove_segment_metrics(name);
     }
@@ -285,7 +290,8 @@ tl::expected<RegionDriverRegistry, ErrorCode> CreateRegionDrivers(
     if (config.cxl) {
         auto allocator = CreateBufferAllocator(
             BufferAllocatorType::CACHELIB, config.cxl->path, DEFAULT_CXL_BASE,
-            config.cxl->size, config.cxl->path, "cxl");
+            config.cxl->size, config.cxl->path, "cxl", StorageLevel::CXL,
+            ReplicaType::MEMORY);
         if (!allocator) {
             return tl::make_unexpected(allocator.error());
         }

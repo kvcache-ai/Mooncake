@@ -188,7 +188,8 @@ ErrorCode SegmentPool::WriteAccess::PublishNewRegion(
     if (mounted.kind != RegionKind::CXL) {
         resource.allocator()->AttachUsageTracker(
             IsMemoryRegionKind(mounted.kind)
-                ? segment_pool_.memory_usage_tracker_
+                ? segment_pool_.MemoryUsageTracker(
+                      resource.allocator()->getStorageLevel())
                 : segment_pool_.nof_usage_tracker_);
     }
 
@@ -202,6 +203,8 @@ ErrorCode SegmentPool::WriteAccess::PublishNewRegion(
                 mounted.segment.name, mounted.segment.size);
         } else {
             MasterMetricManager::instance().inc_total_mem_capacity(
+                mounted.segment.name, mounted.segment.size);
+            MasterMetricManager::instance().inc_total_dram_capacity(
                 mounted.segment.name, mounted.segment.size);
         }
     }

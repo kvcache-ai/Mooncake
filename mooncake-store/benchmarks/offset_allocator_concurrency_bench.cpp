@@ -57,6 +57,7 @@ using mooncake::ReplicaAllocationRequest;
 using mooncake::ReplicaType;
 using mooncake::Segment;
 using mooncake::SegmentPool;
+using mooncake::StorageLevel;
 using mooncake::offset_allocator::OffsetAllocationHandle;
 using mooncake::offset_allocator::OffsetAllocator;
 using mooncake::offset_allocator::OffsetAllocStorageReport;
@@ -310,7 +311,8 @@ class PutAllocationFixture {
           }()),
           allocator_(std::make_shared<OffsetBufferAllocator>(
               kSegmentName, kBenchmarkBaseAddress, capacity,
-              "benchmark-endpoint", "tcp", ReplicaType::MEMORY)) {
+              "benchmark-endpoint", "tcp", StorageLevel::RAM,
+              ReplicaType::MEMORY)) {
         Segment segment;
         segment.id = mooncake::generate_uuid();
         segment.name = kSegmentName;

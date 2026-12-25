@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -34,6 +35,7 @@ struct OrphanedSegment {
     std::shared_ptr<BufferAllocatorBase> keepalive;
     SegmentLifetime lifetime;
     uint64_t charged_bytes = 0;
+    std::optional<StorageLevel> storage_level;
     // Live memory replicas restored onto the segment, grouped by tenant so
     // TenantId is not repeated per replica and remount looks up each namespace
     // once.
@@ -60,6 +62,12 @@ class OrphanedSegments {
     }
 
     bool empty() const { return by_name_.empty(); }
+
+    StorageLevel StorageLevelAtName(const std::string& name) const {
+        const auto* orphan = FindByName(name);
+        return orphan ? orphan->storage_level.value_or(StorageLevel::RAM)
+                      : StorageLevel::RAM;
+    }
 
     // Visits each orphaned segment that still accounts for non-zero memory.
     template <typename Func>

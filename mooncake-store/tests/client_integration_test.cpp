@@ -130,6 +130,61 @@ TEST(HcaAffinityTest, RequestHintIsWireCompatibleAndSurvivesBatchSplitting) {
     EXPECT_EQ(old_reader->preferred_segments, legacy.preferred_segments);
 }
 
+// The upstream request layout through extension 6, before the tier field.
+struct PreTierReplicateConfig {
+    size_t replica_num{1};
+    size_t nof_replica_num{0};
+    size_t dfs_replica_num{0};
+    size_t shared_nvme_kv_replica_num{0};
+    SoftPinAction soft_pin_action{SoftPinAction::PRESERVE};
+    std::optional<uint64_t> soft_pin_ttl_ms;
+    bool with_hard_pin{false};
+    std::vector<std::string> preferred_segments;
+    std::string preferred_segment;
+    std::vector<std::string> preferred_nof_segments;
+    bool prefer_alloc_in_same_node{false};
+    ObjectDataType data_type{ObjectDataType::UNKNOWN};
+    std::string host_id;
+    std::optional<std::vector<std::string>> group_ids;
+    struct_pack::compatible<std::vector<std::string>, 1> session_ids;
+    struct_pack::compatible<std::vector<std::string>, 2> preferred_hca_names;
+    struct_pack::compatible<std::vector<std::vector<std::string>>, 3>
+        per_key_preferred_hca_names;
+    struct_pack::compatible<std::vector<std::string>, 4> residency_affinity_ids;
+    struct_pack::compatible<std::string, 5> requester_self_id;
+    struct_pack::compatible<std::string, 5> fabric_domain;
+    struct_pack::compatible<PhysicalPlacement, 5> requester_placement;
+    struct_pack::compatible<std::vector<KVCacheKind>, 6> kv_cache_kinds;
+};
+
+TEST(HcaAffinityTest, TierAndCacheKindExtensionsRemainWireCompatible) {
+    PreTierReplicateConfig upstream;
+    upstream.kv_cache_kinds =
+        std::vector<KVCacheKind>{KVCacheKind::FULL, KVCacheKind::MAMBA};
+    auto current = struct_pack::deserialize<ReplicateConfig>(
+        struct_pack::serialize(upstream));
+    ASSERT_TRUE(current);
+    EXPECT_EQ(current->PreferredStorageLevel(), StorageLevel::RAM);
+    EXPECT_EQ(current->kv_cache_kinds, upstream.kv_cache_kinds);
+    current->preferred_storage_level = StorageLevel::CXL;
+    auto old_reader = struct_pack::deserialize<PreTierReplicateConfig>(
+        struct_pack::serialize(*current));
+    ASSERT_TRUE(old_reader);
+    EXPECT_EQ(old_reader->kv_cache_kinds, upstream.kv_cache_kinds);
+    auto new_reader = struct_pack::deserialize<ReplicateConfig>(
+        struct_pack::serialize(*current));
+    ASSERT_TRUE(new_reader);
+    EXPECT_EQ(new_reader->PreferredStorageLevel(), StorageLevel::CXL);
+    EXPECT_EQ(new_reader->kv_cache_kinds, upstream.kv_cache_kinds);
+    EXPECT_EQ(new_reader->ForSingleKey(1).PreferredStorageLevel(),
+              StorageLevel::CXL);
+    EXPECT_EQ(new_reader->ForKeySubset({1}).PreferredStorageLevel(),
+              StorageLevel::CXL);
+    ASSERT_TRUE(new_reader->ForKeySubset({1}).kv_cache_kinds);
+    EXPECT_EQ(*new_reader->ForKeySubset({1}).kv_cache_kinds,
+              (std::vector<KVCacheKind>{KVCacheKind::MAMBA}));
+}
+
 TEST(HcaAffinityTest, SessionAndAffinityExtensionsRemainWireCompatible) {
     SessionReplicateConfig session_config;
     session_config.group_ids = std::vector<std::string>{"g0", "g1"};
@@ -183,6 +238,7 @@ YLT_REFL(LegacyReplicaDescriptor, id, descriptor_variant, status);
 TEST(HcaAffinityTest, ReadLocalityIsCompatibleInsideReplicaVariant) {
     Replica::Descriptor replica;
     replica.status = ReplicaStatus::COMPLETE;
+    replica.storage_level = StorageLevel::CXL;
     MemoryDescriptor memory;
     memory.buffer_descriptor = {1024, 0x300000000, "rdma", "receiver"};
     memory.locality = SegmentLocality{7, {"mlx5_0"}};
@@ -197,10 +253,12 @@ TEST(HcaAffinityTest, ReadLocalityIsCompatibleInsideReplicaVariant) {
         struct_pack::serialize(replica));
     ASSERT_TRUE(current);
     EXPECT_EQ(current->get_memory_descriptor().locality, memory.locality);
+    EXPECT_EQ(current->get_storage_level(), StorageLevel::CXL);
     auto new_reader = struct_pack::deserialize<Replica::Descriptor>(
         struct_pack::serialize(*old_reader));
     ASSERT_TRUE(new_reader);
     EXPECT_FALSE(new_reader->get_memory_descriptor().locality);
+    EXPECT_EQ(new_reader->get_storage_level(), StorageLevel::RAM);
 }
 
 struct LegacySegment {

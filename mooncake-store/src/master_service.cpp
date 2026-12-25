@@ -63,6 +63,15 @@ namespace mooncake {
 
 namespace {
 
+StorageLevel MemoryStorageLevelForDescriptor(
+    const Replica::Descriptor& descriptor) {
+    return descriptor.get_storage_level() == StorageLevel::CXL ||
+                   descriptor.get_memory_descriptor()
+                           .buffer_descriptor.protocol_ == "cxl"
+               ? StorageLevel::CXL
+               : StorageLevel::RAM;
+}
+
 tl::expected<OpLogEntry, ErrorCode> BuildSegmentMountOpLogEntry(
     const Segment& segment, const std::string& key) {
     SegmentMountOp op;
@@ -203,10 +212,12 @@ struct MasterService::MemoryEviction {
     class Policy final : public eviction::EvictionPolicy {
        public:
         Policy(const MasterService& service, bool allow_soft_pinned,
-               ReplicaKind kind = ReplicaKind::kMemory)
+               ReplicaKind kind = ReplicaKind::kMemory,
+               std::optional<StorageLevel> target_level = std::nullopt)
             : service_(service),
               allow_soft_pinned_(allow_soft_pinned),
-              kind_(kind) {}
+              kind_(kind),
+              target_level_(target_level) {}
 
         bool SupportsParallel() const override { return true; }
 
@@ -241,7 +252,10 @@ struct MasterService::MemoryEviction {
             for (const Replica& replica : metadata.GetAllReplicas()) {
                 const bool evictable =
                     kind_ == ReplicaKind::kMemory
-                        ? service_.IsEvictableMemoryReplica(replica)
+                        ? service_.IsEvictableMemoryReplica(replica) &&
+                              (!target_level_ ||
+                               replica.get_descriptor().get_storage_level() ==
+                                   *target_level_)
                         : replica.is_dfs_replica() && replica.is_completed();
                 if (evictable) {
                     plan.release.push_back(replica.id());
@@ -258,6 +272,7 @@ struct MasterService::MemoryEviction {
         const MasterService& service_;
         const bool allow_soft_pinned_;
         const ReplicaKind kind_;
+        const std::optional<StorageLevel> target_level_;
     };
 
     // Takes the replicas off the object on the spot, with the cache and
@@ -441,6 +456,7 @@ struct MasterService::MemoryEviction {
         bool through_oplog = false;
         bool allow_evict_soft_pinned = false;
         bool offload_on_evict = false;
+        std::optional<StorageLevel> target_level;
         eviction::OffloadingReclaimer::Options offload;
         AsyncOffload async;
     };
@@ -448,7 +464,8 @@ struct MasterService::MemoryEviction {
     MemoryEviction(MasterService& service, const Settings& settings)
         : service(service),
           async(settings.async),
-          policy(service, settings.allow_evict_soft_pinned),
+          policy(service, settings.allow_evict_soft_pinned,
+                 ReplicaKind::kMemory, settings.target_level),
           dfs_policy(service, settings.allow_evict_soft_pinned,
                      ReplicaKind::kKvcsDfs),
           immediate(service),
@@ -557,7 +574,8 @@ struct MasterService::MemoryEviction {
     // allocation, the round only frees what is already on disk
     // (kWaitForLandings). Pacing and backoff are the coordinator's.
     AsyncRound RunAsyncRound() {
-        const StorageUsage usage = service.segment_pool_.GetMemoryUsage();
+        const StorageUsage usage =
+            service.segment_pool_.GetMemoryUsage(StorageLevel::RAM);
         if (usage.capacity_bytes == 0) {
             return {};
         }
@@ -780,9 +798,7 @@ MasterService::MasterService(const MasterServiceConfig& config)
       local_ssd_task_dispatcher_(config.offload_config.enable_offload &&
                                  config.offload_config.offload_ordered_buckets),
       memory_allocator_type_(config.memory_allocator),
-      allocation_strategy_type_(config.enable_cxl
-                                    ? AllocationStrategyType::CXL
-                                    : config.allocation_strategy_type),
+      allocation_strategy_type_(config.allocation_strategy_type),
       put_start_discard_timeout_sec_(config.put_start_discard_timeout_sec),
       put_start_release_timeout_sec_(config.put_start_release_timeout_sec),
       task_manager_(config.task_manager_config),
@@ -990,10 +1006,30 @@ MasterService::MasterService(const MasterServiceConfig& config)
             .through_oplog = enable_oplog_,
             .allow_evict_soft_pinned = allow_evict_soft_pinned_objects_,
             .offload_on_evict = offload_on_evict,
+            .target_level = StorageLevel::RAM,
             .offload = {.cap = offload_config_.OffloadCap(),
                         .force_evict = offload_config_.offload_force_evict,
                         .async = offload_async_},
             .async = async_offload});
+    // Quotas retain their aggregate-memory policy, independently of physical
+    // RAM/CXL pressure. CXL pressure never queues a RAM-to-disk offload.
+    tenant_memory_eviction_ = std::make_unique<MemoryEviction>(
+        *this,
+        MemoryEviction::Settings{
+            .worker_threads = config.eviction_worker_threads,
+            .through_oplog = enable_oplog_,
+            .allow_evict_soft_pinned = allow_evict_soft_pinned_objects_,
+            .offload_on_evict = offload_on_evict,
+            .offload = {.cap = offload_config_.OffloadCap(),
+                        .force_evict = offload_config_.offload_force_evict,
+                        .async = offload_async_},
+            .async = async_offload});
+    cxl_memory_eviction_ = std::make_unique<MemoryEviction>(
+        *this, MemoryEviction::Settings{
+                   .worker_threads = config.eviction_worker_threads,
+                   .through_oplog = enable_oplog_,
+                   .allow_evict_soft_pinned = allow_evict_soft_pinned_objects_,
+                   .target_level = StorageLevel::CXL});
     // Promotion-on-hit: when Get observes a LOCAL_DISK-only key, queue an
     // async copy back to MEMORY. Only meaningful when offload is enabled
     // (otherwise no LOCAL_DISK replicas exist in the first place).
@@ -1140,7 +1176,8 @@ MasterService::MasterService(const MasterServiceConfig& config)
         piece_put_unsupported_reason_ =
             "disk replica mode (root_fs_dir) is not supported by "
             "BatchPiecePutStart";
-    } else if (allocation_strategy_type_ == AllocationStrategyType::CXL) {
+    } else if (config.enable_cxl ||
+               allocation_strategy_type_ == AllocationStrategyType::CXL) {
         piece_put_unsupported_reason_ =
             "CXL allocation mode is not supported by BatchPiecePutStart";
     }
@@ -1332,6 +1369,8 @@ TieredStorageUsageSnapshot MasterService::GetStorageUsageSnapshot() const {
         // accounting between the mount snapshot and the merge below.
         std::shared_lock<std::shared_mutex> state_lock(master_state_mutex_);
         snapshot.memory = segment_pool_.GetMemoryUsageSnapshot();
+        snapshot.ram = segment_pool_.GetMemoryUsageSnapshot(StorageLevel::RAM);
+        snapshot.cxl = segment_pool_.GetMemoryUsageSnapshot(StorageLevel::CXL);
         // Standby-restored memory is not mounted yet, so it has no allocator
         // in the segment pool. Account for it from the restore bookkeeping
         // until ReMountSegment folds it into the mounted allocators.
@@ -1340,6 +1379,12 @@ TieredStorageUsageSnapshot MasterService::GetStorageUsageSnapshot() const {
                 const auto used = static_cast<size_t>(bytes);
                 snapshot.memory.used_bytes += used;
                 snapshot.memory.segments[segment].used_bytes += used;
+                auto& tier = orphaned_segments_.StorageLevelAtName(segment) ==
+                                     StorageLevel::CXL
+                                 ? snapshot.cxl
+                                 : snapshot.ram;
+                tier.used_bytes += used;
+                tier.segments[segment].used_bytes += used;
             });
     }
     snapshot.nof = segment_pool_.GetNoFUsageSnapshot();
@@ -3780,6 +3825,7 @@ tl::expected<void, ErrorCode> MasterService::ConstructLegacyStandbyReplicas(
         // object validates, so a mid-construction rejection never leaves
         // phantom accounting behind for later capacity checks or metrics.
         std::unordered_map<std::string, uint64_t> object_bytes;
+        std::unordered_map<std::string, StorageLevel> object_levels;
 
         for (size_t desc_idx = 0; desc_idx < standby_meta.replicas.size();
              ++desc_idx) {
@@ -3794,8 +3840,19 @@ tl::expected<void, ErrorCode> MasterService::ConstructLegacyStandbyReplicas(
                 OrphanedSegment* orphan =
                     ctx.orphan_by_alias.at(buffer.transport_endpoint_);
                 const StandbySegmentInfo& segment = orphan->info;
+                const auto level = MemoryStorageLevelForDescriptor(desc);
                 if (desc.status != ReplicaStatus::REMOVED &&
                     desc.status != ReplicaStatus::FAILED) {
+                    auto [tier, inserted] =
+                        object_levels.emplace(segment.segment_name, level);
+                    if ((orphan->storage_level &&
+                         *orphan->storage_level != level) ||
+                        (!inserted && tier->second != level)) {
+                        NoteLegacyStandbyRejection(ctx, entry,
+                                                   "mixed_memory_tiers");
+                        construction_ok = false;
+                        break;
+                    }
                     const uint64_t used =
                         ctx.accounted_bytes[segment.segment_name] +
                         object_bytes[segment.segment_name];
@@ -3812,8 +3869,8 @@ tl::expected<void, ErrorCode> MasterService::ConstructLegacyStandbyReplicas(
                 auto restored_buffer = std::make_unique<AllocatedBuffer>(
                     orphan->keepalive, buffer);
                 restored_buffer->bindSegmentLifetime(orphan->lifetime);
-                replicas.push_back(
-                    Replica(desc.id, std::move(restored_buffer), desc.status));
+                replicas.push_back(Replica(desc.id, std::move(restored_buffer),
+                                           desc.status, level));
             } else if (desc.is_nof_replica()) {
                 const auto& buffer =
                     desc.get_nof_descriptor().buffer_descriptor;
@@ -3877,6 +3934,8 @@ tl::expected<void, ErrorCode> MasterService::ConstructLegacyStandbyReplicas(
         }
         for (const auto& [segment_name, bytes] : object_bytes) {
             ctx.accounted_bytes[segment_name] += bytes;
+            ctx.orphan_by_alias.at(segment_name)->storage_level =
+                object_levels.at(segment_name);
         }
         ctx.prepared.push_back(
             {accepted_entry.entry, std::move(accepted_entry.tenant_id),
@@ -4261,6 +4320,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
             orphan.keepalive = previous->keepalive;
             orphan.lifetime = previous->lifetime;
             orphan.charged_bytes = previous->charged_bytes;
+            orphan.storage_level = previous->storage_level;
             orphan.replicas_by_tenant = previous->replicas_by_tenant;
         } else {
             orphan.keepalive = std::make_shared<DummyBufferAllocator>(
@@ -4366,6 +4426,17 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
                     const auto* segment = &orphan->info;
                     if (desc.status != ReplicaStatus::REMOVED &&
                         desc.status != ReplicaStatus::FAILED) {
+                        const auto level =
+                            MemoryStorageLevelForDescriptor(desc);
+                        if (orphan->storage_level &&
+                            *orphan->storage_level != level) {
+                            LOG(ERROR) << "RestoreFromStandbySnapshot: mixed "
+                                          "memory tiers, segment="
+                                       << segment->segment_name;
+                            return tl::make_unexpected(
+                                ErrorCode::INVALID_PARAMS);
+                        }
+                        orphan->storage_level = level;
                         auto& bytes =
                             restored_accounted_memory_bytes[segment
                                                                 ->segment_name];
@@ -4401,7 +4472,8 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
                         orphan->keepalive, buffer);
                     restored_buffer->bindSegmentLifetime(orphan->lifetime);
                     replicas.push_back(Replica(
-                        desc.id, std::move(restored_buffer), desc.status));
+                        desc.id, std::move(restored_buffer), desc.status,
+                        MemoryStorageLevelForDescriptor(desc)));
                 } else if (desc.is_nof_replica()) {
                     const auto& buffer =
                         desc.get_nof_descriptor().buffer_descriptor;
@@ -5264,15 +5336,26 @@ MasterService::BatchGetReplicaListForAdmin(const std::vector<std::string>& keys,
 tl::expected<std::vector<Replica>, ErrorCode>
 MasterService::AllocateMemoryReplicas(const ReplicaAllocationRequest& request,
                                       PlacementDiagnostics* diagnostics) const {
+    if (request.replicas.candidate_kind == AllocationCandidateKind::CXL) {
+        auto cxl_request = request;
+        // All CXL mounts address the same shared pool. RAM topology and host
+        // affinity must not restrict this request or create duplicate copies.
+        cxl_request.replicas.count = 1;
+        cxl_request.placement.fabric_domain = {};
+        cxl_request.placement.requester.reset();
+        cxl_request.host_affinity = {};
+        return segment_pool_.AllocateReplicas(
+            cxl_request,
+            PreferredOnlyPlacementPolicy(AllocationCandidateKind::CXL),
+            diagnostics);
+    }
     switch (allocation_strategy_type_) {
         case AllocationStrategyType::FREE_RATIO_FIRST:
             return segment_pool_.AllocateReplicas(
                 request, FreeRatioFirstPlacementPolicy{}, diagnostics);
         case AllocationStrategyType::CXL:
             return segment_pool_.AllocateReplicas(
-                request,
-                PreferredOnlyPlacementPolicy(AllocationCandidateKind::CXL),
-                diagnostics);
+                request, RandomPlacementPolicy{}, diagnostics);
         case AllocationStrategyType::SSD_FREE_RATIO_FIRST:
             return segment_pool_.AllocateReplicas(
                 request,
@@ -5328,9 +5411,22 @@ auto MasterService::AllocateReplicas(const std::string& key,
     size_t allocated_memory_replicas = 0;
     size_t allocated_nof_replicas = 0;
     bool should_request_memory_eviction = false;
+    const bool target_cxl = config.PreferredStorageLevel() == StorageLevel::CXL;
+    auto request_memory_eviction = [this, target_cxl] {
+        if (target_cxl) {
+            need_cxl_eviction_.store(true, std::memory_order_relaxed);
+        } else {
+            need_mem_eviction_.store(true, std::memory_order_relaxed);
+            if (eviction_ratio_ > 0.0) {
+                memory_eviction_->coordinator.NotifyMemoryAllocFailure();
+            }
+        }
+    };
 
     if (config.replica_num > 0) {
-        auto resolved = ResolvePlacementRequest(config);
+        auto resolved = target_cxl ? tl::expected<ResolvedPlacement, ErrorCode>(
+                                         ResolvedPlacement{})
+                                   : ResolvePlacementRequest(config);
         if (!resolved) {
             return tl::make_unexpected(resolved.error());
         }
@@ -5338,7 +5434,9 @@ auto MasterService::AllocateReplicas(const std::string& key,
         request.replicas.size = value_length;
         request.replicas.count = config.replica_num;
         request.replicas.type = ReplicaType::MEMORY;
-        request.replicas.candidate_kind = AllocationCandidateKind::NATIVE;
+        request.replicas.candidate_kind = target_cxl
+                                              ? AllocationCandidateKind::CXL
+                                              : AllocationCandidateKind::NATIVE;
         if (!config.preferred_segment.empty()) {
             request.placement.preferred_segment_name = config.preferred_segment;
         } else {
@@ -5371,11 +5469,7 @@ auto MasterService::AllocateReplicas(const std::string& key,
             if (write_mode != ReplicaWriteMode::FLEXIBLE_DUAL_REPLICA) {
                 MasterMetricManager::instance().inc_put_start_alloc_failures();
                 if (should_request_memory_eviction) {
-                    need_mem_eviction_ = true;
-                    if (eviction_ratio_ > 0.0) {
-                        memory_eviction_->coordinator
-                            .NotifyMemoryAllocFailure();
-                    }
+                    request_memory_eviction();
                 }
                 return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
             }
@@ -5432,10 +5526,7 @@ auto MasterService::AllocateReplicas(const std::string& key,
             if (config.replica_num > 0 &&
                 allocated_memory_replicas != config.replica_num &&
                 should_request_memory_eviction) {
-                need_mem_eviction_ = true;
-                if (eviction_ratio_ > 0.0) {
-                    memory_eviction_->coordinator.NotifyMemoryAllocFailure();
-                }
+                request_memory_eviction();
             }
             if (config.nof_replica_num > 0 &&
                 allocated_nof_replicas != config.nof_replica_num) {
@@ -5500,7 +5591,7 @@ auto MasterService::AllocateReplicas(const std::string& key,
     }
 
     if (allocated_memory_replicas > 0 &&
-        segment_pool_.GetMemoryUsage().used_ratio() >
+        segment_pool_.GetMemoryUsage(StorageLevel::RAM).used_ratio() >
             eviction_high_watermark_ratio_) {
         memory_eviction_->coordinator.NotifyMemoryHighWatermark();
     }
@@ -10013,7 +10104,8 @@ PromotionQueueResult MasterService::TryPushPromotionQueue(
     // Watermark gate: don't promote if DRAM is already under eviction
     // pressure. The check is best-effort (state can change between this
     // sample and the actual allocation in PromotionAllocStart).
-    const double used_ratio = segment_pool_.GetMemoryUsage().used_ratio();
+    const double used_ratio =
+        segment_pool_.GetMemoryUsage(StorageLevel::RAM).used_ratio();
     if (used_ratio >= eviction_high_watermark_ratio_) {
         MasterMetricManager::instance().inc_promotion_rejected_watermark();
         if (record_candidate && !force) {
@@ -10386,7 +10478,7 @@ auto MasterService::PromotionAllocStart(
     // during which the reaper's erase-by-allocation branch is a no-op.
     promotion_task->alloc_id = new_id;
     promotion_task->start_time = std::chrono::system_clock::now();
-    if (segment_pool_.GetMemoryUsage().used_ratio() >
+    if (segment_pool_.GetMemoryUsage(StorageLevel::RAM).used_ratio() >
         eviction_high_watermark_ratio_) {
         memory_eviction_->coordinator.NotifyMemoryHighWatermark();
     }
@@ -10630,7 +10722,30 @@ void MasterService::EvictionThreadFunc() {
         }
 
         const auto now = std::chrono::system_clock::now();
-        double used_ratio = segment_pool_.GetMemoryUsage().used_ratio();
+        bool cxl_freed = false;
+        const double cxl_ratio =
+            segment_pool_.GetMemoryUsage(StorageLevel::CXL).used_ratio();
+        auto& cxl_coordinator = cxl_memory_eviction_->coordinator;
+        if (!cxl_coordinator.IsInMemoryNoProgressBackoff() &&
+            (cxl_ratio > eviction_high_watermark_ratio_ ||
+             (need_cxl_eviction_.load(std::memory_order_relaxed) &&
+              eviction_ratio_ > 0.0 &&
+              !cxl_coordinator.IsInMemoryAllocCooldown()))) {
+            const double target = std::max(
+                eviction_ratio_,
+                cxl_ratio - eviction_high_watermark_ratio_ + eviction_ratio_);
+            const double lower = std::max(
+                target * 0.5, cxl_ratio - eviction_high_watermark_ratio_);
+            cxl_freed =
+                BatchEvict(target, lower, StorageLevel::CXL).freed_memory;
+            cxl_coordinator.RecordMemoryRound(
+                cxl_freed,
+                cxl_ratio <= eviction_high_watermark_ratio_ &&
+                    segment_pool_.GetMemoryUsage(StorageLevel::CXL)
+                            .used_ratio() <= eviction_high_watermark_ratio_);
+        }
+        double used_ratio =
+            segment_pool_.GetMemoryUsage(StorageLevel::RAM).used_ratio();
         bool mem_freed = false;
         if (offload_async_) {
             // Async offload-on-evict: judged on usage less what is in flight
@@ -10655,7 +10770,7 @@ void MasterService::EvictionThreadFunc() {
             mem_freed = BatchEvict(evict_ratio_target, evict_ratio_lowerbound)
                             .freed_memory;
             const bool above_hwm_after =
-                segment_pool_.GetMemoryUsage().used_ratio() >
+                segment_pool_.GetMemoryUsage(StorageLevel::RAM).used_ratio() >
                 eviction_high_watermark_ratio_;
             coordinator.RecordMemoryRound(
                 mem_freed,
@@ -10700,8 +10815,12 @@ void MasterService::EvictionThreadFunc() {
         }
 
         const bool keep_draining =
-            mem_freed && segment_pool_.GetMemoryUsage().used_ratio() >
-                             eviction_high_watermark_ratio_;
+            (mem_freed &&
+             segment_pool_.GetMemoryUsage(StorageLevel::RAM).used_ratio() >
+                 eviction_high_watermark_ratio_) ||
+            (cxl_freed &&
+             segment_pool_.GetMemoryUsage(StorageLevel::CXL).used_ratio() >
+                 eviction_high_watermark_ratio_);
         coordinator.WaitForNextCycle(keep_draining);
     }
 
@@ -11000,13 +11119,13 @@ MasterService::NamespaceEvictionResult MasterService::EvictNamespaceMemory(
     }
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const eviction::Report report =
-        memory_eviction_->evictor.Run(tenant_id, goal);
+        tenant_memory_eviction_->evictor.Run(tenant_id, goal);
     return {.freed_bytes = report.released_bytes,
             .evicted_objects = report.evicted_objects};
 }
 
 eviction::Evictor& MasterService::memory_evictor() {
-    return memory_eviction_->evictor;
+    return tenant_memory_eviction_->evictor;
 }
 
 eviction::EvictionCoordinator& MasterService::memory_coordinator() {
@@ -11164,11 +11283,14 @@ size_t MasterService::EndExpiredOffloads(
 
 MasterService::BatchEvictResult MasterService::BatchEvict(
     double evict_ratio_target, double evict_ratio_lowerbound,
-    bool watermark_pressure, bool queue_offloads) {
+    bool watermark_pressure, bool queue_offloads, StorageLevel target_level) {
+    const bool ram = target_level == StorageLevel::RAM;
+    auto& signal = ram ? need_mem_eviction_ : need_cxl_eviction_;
+    auto& tier_eviction = ram ? *memory_eviction_ : *cxl_memory_eviction_;
     // Consume the allocation-pressure signal before this round. A new failure
     // during the round remains visible to the next iteration.
     const bool allocation_pressure =
-        need_mem_eviction_.exchange(false, std::memory_order_relaxed);
+        signal.exchange(false, std::memory_order_relaxed);
 
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     // Writes that expired before they finished, and replicas whose release
@@ -11185,7 +11307,7 @@ MasterService::BatchEvictResult MasterService::BatchEvict(
     eviction::ObjectGoal goal{.target_ratio = evict_ratio_target,
                               .min_ratio = evict_ratio_lowerbound};
     std::optional<eviction::OffloadingReclaimer::RunScope> offload_scope;
-    if (offload_async_) {
+    if (ram && offload_async_) {
         // Queued offloads count toward the goal, except when force_evict
         // may drop: under pressure the round must release memory now.
         const bool pressure = allocation_pressure || watermark_pressure;
@@ -11194,8 +11316,8 @@ MasterService::BatchEvictResult MasterService::BatchEvict(
                               queue_offloads);
     }
     const eviction::Report report =
-        memory_eviction_->evictor.Run(eviction::Scope::All(), goal);
-    if (offload_async_) {
+        tier_eviction.evictor.Run(eviction::Scope::All(), goal);
+    if (ram && offload_async_) {
         offload_scope.reset();
         PublishOffloadEvictGauges();
     }
@@ -11203,14 +11325,15 @@ MasterService::BatchEvictResult MasterService::BatchEvict(
         report.MadeProgress() || released_discarded > 0 || expired_offloads > 0;
     const bool has_pending_async_reclaim =
         (enable_oplog_ && report.released_bytes > 0) ||
-        (offload_config_.ShouldOffloadOnEvict() && report.offload_bytes > 0);
+        (ram && offload_config_.ShouldOffloadOnEvict() &&
+         report.offload_bytes > 0);
     const bool freed_memory =
         !has_pending_async_reclaim &&
         (report.released_bytes > 0 || released_discarded > 0 ||
          freed_expired_bytes > 0);
     if (allocation_pressure && !report.stopped && !made_progress &&
         report.filed > 0) {
-        need_mem_eviction_.store(true, std::memory_order_relaxed);
+        signal.store(true, std::memory_order_relaxed);
     }
 
     // Counted here, not by the evictor's observers: releasing discarded

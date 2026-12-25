@@ -4148,22 +4148,31 @@ TEST_F(RealClientTest, EgmConfigCannotFallbackWithoutMnnvl) {
     ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder().build()));
     master_address_ = master_.master_address();
 
-    ConfigDict config = MakeConfigDict(
-        "localhost:" + std::to_string(getFreeTcpPort()), "16MB", "0");
-    config[CONFIG_KEY_PROTOCOL] = "nvlink";
-    config[CONFIG_KEY_RDMA_DEVICES] = "";
-    config[CONFIG_KEY_ENABLE_EGM_STORE_POOL] = "true";
-    config[CONFIG_KEY_EGM_NUMA_NODES] = "auto";
+    // Both explicit endpoints and automatic port selection must reject the
+    // unsupported EGM configuration before trying to initialize NVLink.
+    for (const auto& hostname :
+         {"localhost:" + std::to_string(getFreeTcpPort()),
+          std::string("localhost")}) {
+        SCOPED_TRACE(hostname);
+        auto client = RealClient::create();
+        ConfigDict config = MakeConfigDict(hostname, "16MB", "0");
+        config[CONFIG_KEY_PROTOCOL] = "nvlink";
+        config[CONFIG_KEY_RDMA_DEVICES] = "";
+        config[CONFIG_KEY_ENABLE_EGM_STORE_POOL] = "true";
+        config[CONFIG_KEY_EGM_NUMA_NODES] = "auto";
 
-    auto result = py_client_->setup_internal(config);
-    ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
-    EXPECT_EQ(py_client_->client_buffer_allocator_, nullptr);
-    EXPECT_TRUE(py_client_->segment_ptrs_.empty());
-    EXPECT_TRUE(py_client_->hugepage_segment_ptrs_.empty());
-    auto details = master_.service()->GetSegmentsDetailForAdmin();
-    ASSERT_TRUE(details.has_value());
-    EXPECT_TRUE(details->empty());
+        auto result = client->setup_internal(config);
+        ASSERT_FALSE(result.has_value());
+        EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
+        EXPECT_EQ(client->client_, nullptr);
+        EXPECT_EQ(client->client_buffer_allocator_, nullptr);
+        EXPECT_TRUE(client->segment_ptrs_.empty());
+        EXPECT_TRUE(client->hugepage_segment_ptrs_.empty());
+        auto details = master_.service()->GetSegmentsDetailForAdmin();
+        ASSERT_TRUE(details.has_value());
+        EXPECT_TRUE(details->empty());
+        EXPECT_EQ(client->tearDownAll(), 0);
+    }
 }
 #endif
 

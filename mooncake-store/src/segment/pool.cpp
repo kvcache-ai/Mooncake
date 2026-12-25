@@ -40,9 +40,10 @@ SegmentPool::SegmentPool(RegionDriverRegistry region_drivers)
             continue;
         }
         if (auto shared = driver->GetSharedAllocator()) {
-            shared->AttachUsageTracker(IsMemoryRegionKind(kind)
-                                           ? memory_usage_tracker_
-                                           : nof_usage_tracker_);
+            shared->AttachUsageTracker(
+                IsMemoryRegionKind(kind)
+                    ? MemoryUsageTracker(shared->getStorageLevel())
+                    : nof_usage_tracker_);
         }
     }
 }
@@ -113,6 +114,33 @@ uint64_t SegmentPool::AllocatableMemoryBytes() const {
     return capacity;
 }
 
+StorageUsageSnapshot SegmentPool::GetMemoryUsageSnapshot(
+    StorageLevel level) const {
+    std::shared_lock lock(pool_mutex_);
+    StorageUsageSnapshot snapshot;
+    std::unordered_set<const BufferAllocatorBase*> counted;
+    auto add = [&](const std::shared_ptr<BufferAllocatorBase>& allocator) {
+        if (allocator && allocator->getStorageLevel() == level) {
+            AddAllocatorUsage(snapshot, allocator, counted);
+        }
+    };
+    for (const auto& [kind, driver] : region_drivers_) {
+        if (IsMemoryRegionKind(kind) && driver) {
+            add(driver->GetSharedAllocator());
+        }
+    }
+    for (const auto& mounted : catalog_.Regions()) {
+        if (!IsMemoryRegionKind(mounted.kind) ||
+            mounted.status == SegmentStatus::UNMOUNTING) {
+            continue;
+        }
+        if (const auto* resource = GetResource(mounted)) {
+            add(resource->allocator());
+        }
+    }
+    return snapshot;
+}
+
 StorageUsageSnapshot SegmentPool::GetNoFUsageSnapshot() const {
     std::shared_lock lock(pool_mutex_);
     StorageUsageSnapshot snapshot;
@@ -171,6 +199,8 @@ void SegmentPool::ReleaseCapacityMetricsLocked() noexcept {
         } else if (mounted->kind == RegionKind::HOST_MEMORY) {
             metrics.dec_total_mem_capacity(mounted->segment.name,
                                            mounted->segment.size);
+            metrics.dec_total_dram_capacity(mounted->segment.name,
+                                            mounted->segment.size);
             mem_segment_names.insert(mounted->segment.name);
         }
     }

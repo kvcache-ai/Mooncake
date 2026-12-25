@@ -50,9 +50,19 @@ class SegmentPool final {
         std::span<const std::string> preferred_hca_names = {}) const;
 
     [[nodiscard]] StorageUsageSnapshot GetMemoryUsageSnapshot() const;
+    [[nodiscard]] StorageUsageSnapshot GetMemoryUsageSnapshot(
+        StorageLevel level) const;
     [[nodiscard]] uint64_t AllocatableMemoryBytes() const;
     [[nodiscard]] StorageUsage GetMemoryUsage() const noexcept {
-        return memory_usage_tracker_->GetUsage();
+        const auto ram = GetMemoryUsage(StorageLevel::RAM);
+        const auto cxl = GetMemoryUsage(StorageLevel::CXL);
+        return {ram.used_bytes + cxl.used_bytes,
+                ram.capacity_bytes + cxl.capacity_bytes};
+    }
+
+    [[nodiscard]] StorageUsage GetMemoryUsage(
+        StorageLevel level) const noexcept {
+        return MemoryUsageTracker(level)->GetUsage();
     }
 
     [[nodiscard]] StorageUsageSnapshot GetNoFUsageSnapshot() const;
@@ -72,6 +82,11 @@ class SegmentPool final {
     bool ExistsMemorySegmentNameLocked(std::string_view name) const;
     bool IsMemorySegmentAllocatableLocked(std::string_view name) const;
     bool HasAllocatedMemoryLocked(std::string_view name) const;
+    const std::shared_ptr<StorageUsageTracker>& MemoryUsageTracker(
+        StorageLevel level) const noexcept {
+        return level == StorageLevel::CXL ? cxl_usage_tracker_
+                                          : ram_usage_tracker_;
+    }
     RegionDriver* GetDriver(RegionKind kind);
     const RegionDriver* GetDriver(RegionKind kind) const;
     RegionResource* GetResource(const MountedRegion& mounted);
@@ -88,7 +103,9 @@ class SegmentPool final {
                        TransparentStringHash, std::equal_to<>>
         retained_unmounted_names_;
     std::atomic<size_t> nof_region_count_{0};
-    std::shared_ptr<StorageUsageTracker> memory_usage_tracker_ =
+    std::shared_ptr<StorageUsageTracker> ram_usage_tracker_ =
+        std::make_shared<StorageUsageTracker>();
+    std::shared_ptr<StorageUsageTracker> cxl_usage_tracker_ =
         std::make_shared<StorageUsageTracker>();
     std::shared_ptr<StorageUsageTracker> nof_usage_tracker_ =
         std::make_shared<StorageUsageTracker>();

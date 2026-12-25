@@ -583,6 +583,49 @@ TEST(SegmentPoolTest, CxlBindingsShareUsageAndDriverCapacityLifetime) {
     EXPECT_EQ(metrics.get_total_mem_capacity(), before);
 }
 
+TEST(SegmentPoolTest, MemoryUsageSeparatesRamAndSharedCxlTiers) {
+    SegmentPool pool(Drivers(true));
+    const UUID client = generate_uuid();
+    auto ram = MakeSegment(0, "tier-ram", "tcp");
+    auto cxl_a = MakeSegment(1, "tier-cxl-a", "cxl");
+    auto cxl_b = MakeSegment(2, "tier-cxl-b", "cxl");
+    {
+        auto access = pool.AcquireWriteAccess();
+        for (const auto& segment : {ram, cxl_a, cxl_b}) {
+            ASSERT_EQ(access.MountSegment(segment, SessionFor(client)),
+                      ErrorCode::OK);
+        }
+    }
+    auto ram_replica =
+        pool.AllocateInSegment(ram.name, AllocationCandidateKind::NATIVE, 4096);
+    auto cxl_replica =
+        pool.AllocateInSegment(cxl_a.name, AllocationCandidateKind::CXL, 8192);
+    ASSERT_TRUE(ram_replica);
+    ASSERT_TRUE(cxl_replica);
+    EXPECT_EQ(ram_replica->get_descriptor().get_storage_level(),
+              StorageLevel::RAM);
+    EXPECT_EQ(cxl_replica->get_descriptor().get_storage_level(),
+              StorageLevel::CXL);
+    EXPECT_EQ(ReplicaEndpoint(*cxl_replica), cxl_a.te_endpoint);
+    const auto ram_usage = pool.GetMemoryUsage(StorageLevel::RAM);
+    const auto cxl_usage = pool.GetMemoryUsage(StorageLevel::CXL);
+    EXPECT_EQ(ram_usage.used_bytes, 4096U);
+    EXPECT_EQ(cxl_usage.used_bytes, 8192U);
+    EXPECT_EQ(ram_usage.capacity_bytes, kRegionSize);
+    EXPECT_EQ(cxl_usage.capacity_bytes, kRegionSize);
+    EXPECT_EQ(pool.GetMemoryUsage().used_bytes, 12288U);
+    EXPECT_EQ(pool.GetMemoryUsage().capacity_bytes, 2 * kRegionSize);
+    const auto cxl_snapshot = pool.GetMemoryUsageSnapshot(StorageLevel::CXL);
+    EXPECT_EQ(cxl_snapshot.used_bytes, 8192U);
+    EXPECT_EQ(cxl_snapshot.capacity_bytes, kRegionSize);
+    EXPECT_EQ(cxl_snapshot.segments.size(), 1U);
+    CommitUnmount(pool, cxl_b, client);
+    EXPECT_EQ(pool.GetMemoryUsage(StorageLevel::CXL).used_bytes, 8192U);
+    EXPECT_EQ(pool.GetMemoryUsage(StorageLevel::CXL).capacity_bytes,
+              kRegionSize);
+    EXPECT_EQ(pool.GetMemoryUsage(StorageLevel::RAM).used_bytes, 4096U);
+}
+
 TEST(RegionCatalogTest, RegistrationAndRemovalKeepRelatedIndexesConsistent) {
     RegionCatalog catalog;
     const UUID client = generate_uuid();

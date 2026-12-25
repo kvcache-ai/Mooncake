@@ -71,7 +71,8 @@ class MasterServiceTestPeer {
 
     // Drive one eviction cycle synchronously, without the periodic worker.
     void RunBatchEvictForTesting(double evict_ratio_target,
-                                 double evict_ratio_lowerbound);
+                                 double evict_ratio_lowerbound,
+                                 StorageLevel target_level = StorageLevel::RAM);
 
     void RunNoFBatchEvictForTesting(double evict_ratio_target,
                                     double evict_ratio_lowerbound);
@@ -429,6 +430,12 @@ class MasterServiceTestPeer {
     }
     static const auto& NeedMemEviction(const MasterService& service) {
         return service.need_mem_eviction_;
+    }
+    static auto& NeedCxlEviction(MasterService& service) {
+        return service.need_cxl_eviction_;
+    }
+    static const auto& NeedCxlEviction(const MasterService& service) {
+        return service.need_cxl_eviction_;
     }
 
     static auto* OrderedOplogWriter(MasterService& service) {

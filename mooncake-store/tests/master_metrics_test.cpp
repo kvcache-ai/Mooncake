@@ -540,6 +540,8 @@ TEST_F(MasterMetricsTest, ProjectStorageUsageRemovesAbsentSegmentLabels) {
     auto& metrics = MasterMetricManager::instance();
     const std::string mem_segment = "projected_removed_mem_segment";
     const std::string nof_segment = "projected_removed_nof_segment";
+    const std::string ram_segment = "projected_removed_ram_segment";
+    const std::string cxl_segment = "projected_removed_cxl_segment";
 
     TieredStorageUsageSnapshot snapshot;
     snapshot.memory.used_bytes = 4096;
@@ -548,6 +550,12 @@ TEST_F(MasterMetricsTest, ProjectStorageUsageRemovesAbsentSegmentLabels) {
     snapshot.nof.used_bytes = 1024;
     snapshot.nof.capacity_bytes = 4096;
     snapshot.nof.segments[nof_segment] = {1024, 4096};
+    snapshot.ram.used_bytes = 3072;
+    snapshot.ram.capacity_bytes = 6144;
+    snapshot.ram.segments[ram_segment] = {3072, 6144};
+    snapshot.cxl.used_bytes = 2048;
+    snapshot.cxl.capacity_bytes = 8192;
+    snapshot.cxl.segments[cxl_segment] = {2048, 8192};
     metrics.project_storage_usage(snapshot);
 
     const std::string with_labels = metrics.serialize_metrics();
@@ -555,15 +563,68 @@ TEST_F(MasterMetricsTest, ProjectStorageUsageRemovesAbsentSegmentLabels) {
               std::string::npos);
     EXPECT_NE(with_labels.find("segment=\"" + nof_segment + "\""),
               std::string::npos);
+    EXPECT_NE(with_labels.find("segment=\"" + ram_segment + "\""),
+              std::string::npos);
+    EXPECT_NE(with_labels.find("segment=\"" + cxl_segment + "\""),
+              std::string::npos);
 
     metrics.project_storage_usage({});
     const std::string after = metrics.serialize_metrics();
     EXPECT_EQ(after.find("segment=\"" + mem_segment + "\""), std::string::npos);
     EXPECT_EQ(after.find("segment=\"" + nof_segment + "\""), std::string::npos);
+    EXPECT_EQ(after.find("segment=\"" + ram_segment + "\""), std::string::npos);
+    EXPECT_EQ(after.find("segment=\"" + cxl_segment + "\""), std::string::npos);
     EXPECT_EQ(metrics.get_allocated_mem_size(), 0);
     EXPECT_EQ(metrics.get_total_mem_capacity(), 0);
     EXPECT_EQ(metrics.get_allocated_nof_size(), 0);
     EXPECT_EQ(metrics.get_total_nof_capacity(), 0);
+    EXPECT_EQ(metrics.get_allocated_dram_size(), 0);
+    EXPECT_EQ(metrics.get_total_dram_capacity(), 0);
+    EXPECT_EQ(metrics.get_allocated_cxl_size(), 0);
+    EXPECT_EQ(metrics.get_total_cxl_capacity(), 0);
+}
+
+TEST_F(MasterMetricsTest, ProjectionRemovesUnprojectedMemoryTierLabels) {
+    auto& metrics = MasterMetricManager::instance();
+    for (const auto level : {StorageLevel::RAM, StorageLevel::CXL}) {
+        SCOPED_TRACE(static_cast<int>(level));
+        metrics.project_storage_usage({});
+        const std::string segment = level == StorageLevel::RAM
+                                        ? "unprojected_ram_labels"
+                                        : "unprojected_cxl_labels";
+        const std::string label = "segment=\"" + segment + "\"";
+        constexpr int64_t kCapacity = 8192;
+        metrics.inc_total_mem_capacity(segment, kCapacity);
+        if (level == StorageLevel::RAM) {
+            metrics.inc_total_dram_capacity(segment, kCapacity);
+        } else {
+            metrics.inc_total_cxl_capacity(segment, kCapacity);
+        }
+
+        // Legacy callers can project aggregate usage without a tier breakdown.
+        TieredStorageUsageSnapshot snapshot;
+        snapshot.memory.used_bytes = 4096;
+        snapshot.memory.capacity_bytes = kCapacity;
+        snapshot.memory.segments[segment] = {4096, kCapacity};
+        metrics.project_storage_usage(snapshot);
+
+        metrics.dec_total_mem_capacity(segment, kCapacity);
+        if (level == StorageLevel::RAM) {
+            metrics.dec_total_dram_capacity(segment, kCapacity);
+        } else {
+            metrics.dec_total_cxl_capacity(segment, kCapacity);
+        }
+        metrics.remove_segment_metrics(segment);
+        EXPECT_EQ(metrics.get_segment_allocated_mem_size(segment), 4096);
+        EXPECT_NE(metrics.serialize_metrics().find(label), std::string::npos);
+
+        metrics.project_storage_usage({});
+        EXPECT_EQ(metrics.get_segment_allocated_mem_size(segment), 0);
+        EXPECT_EQ(metrics.get_segment_total_mem_capacity(segment), 0);
+        EXPECT_EQ(metrics.get_segment_total_dram_capacity(segment), 0);
+        EXPECT_EQ(metrics.get_segment_total_cxl_capacity(segment), 0);
+        EXPECT_EQ(metrics.serialize_metrics().find(label), std::string::npos);
+    }
 }
 
 TEST_F(MasterMetricsTest, ProjectStorageUsageExposesDfsAllocatorGauges) {
@@ -638,6 +699,8 @@ TEST_F(MasterMetricsTest, AdminServerRoutesServiceEndpointsWhenAvailable) {
               std::string::npos);
     EXPECT_EQ(metrics.get_allocated_mem_size(), kAllocationSize);
     EXPECT_EQ(metrics.get_total_mem_capacity(), segment.size);
+    EXPECT_EQ(metrics.get_allocated_dram_size(), kAllocationSize);
+    EXPECT_EQ(metrics.get_total_dram_capacity(), segment.size);
     EXPECT_EQ(metrics.get_segment_allocated_mem_size(segment.name),
               kAllocationSize);
     EXPECT_EQ(metrics.get_segment_total_mem_capacity(segment.name),
@@ -649,6 +712,8 @@ TEST_F(MasterMetricsTest, AdminServerRoutesServiceEndpointsWhenAvailable) {
     admin_server.SetServiceAvailable(false);
     EXPECT_EQ(metrics.get_allocated_mem_size(), 0);
     EXPECT_EQ(metrics.get_total_mem_capacity(), 0);
+    EXPECT_EQ(metrics.get_allocated_dram_size(), 0);
+    EXPECT_EQ(metrics.get_total_dram_capacity(), 0);
     {
         const std::string serialized = metrics.serialize_metrics();
         EXPECT_EQ(serialized.find("segment=\"" + segment.name + "\""),
@@ -670,6 +735,8 @@ TEST_F(MasterMetricsTest, AdminServerRoutesServiceEndpointsWhenAvailable) {
     EXPECT_EQ(metrics_resp.http_status, 200);
     EXPECT_EQ(metrics.get_allocated_mem_size(), kAllocationSize);
     EXPECT_EQ(metrics.get_total_mem_capacity(), segment.size);
+    EXPECT_EQ(metrics.get_allocated_dram_size(), kAllocationSize);
+    EXPECT_EQ(metrics.get_total_dram_capacity(), segment.size);
 
     auto segments_resp = FetchUrl(http_port, "/get_all_segments");
     EXPECT_EQ(segments_resp.http_status, 200);

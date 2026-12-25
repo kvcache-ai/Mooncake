@@ -1244,7 +1244,12 @@ class MasterService {
     BatchEvictResult BatchEvict(double evict_ratio_target,
                                 double evict_ratio_lowerbound,
                                 bool watermark_pressure = false,
-                                bool queue_offloads = true);
+                                bool queue_offloads = true,
+                                StorageLevel target_level = StorageLevel::RAM);
+    BatchEvictResult BatchEvict(double target, double lowerbound,
+                                StorageLevel level) {
+        return BatchEvict(target, lowerbound, false, true, level);
+    }
     void NoFBatchEvict(double evict_ratio_target,
                        double evict_ratio_lowerbound);
     void RunTenantEviction();
@@ -1863,6 +1868,7 @@ class MasterService {
         false};  // Set to trigger memory eviction when allocation fails
     std::atomic<bool> need_nof_eviction_{
         false};  // Set to trigger NoF eviction when allocation fails
+    std::atomic<bool> need_cxl_eviction_{false};
     const double eviction_ratio_;                     // in range [0.0, 1.0]
     const double eviction_high_watermark_ratio_;      // in range [0.0, 1.0]
     const double nof_eviction_ratio_;                 // in range [0.0, 1.0]
@@ -1874,6 +1880,8 @@ class MasterService {
     // starts.
     struct MemoryEviction;
     std::unique_ptr<MemoryEviction> memory_eviction_;
+    std::unique_ptr<MemoryEviction> tenant_memory_eviction_;
+    std::unique_ptr<MemoryEviction> cxl_memory_eviction_;
 
     // Eviction thread related members
     std::thread eviction_thread_;
