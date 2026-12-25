@@ -291,7 +291,55 @@ fn pending_publish_deadline_ms(
     now_ms().saturating_add(grace_ms)
 }
 
+impl StoreState {
+    fn needs_first_transfer<'a>(
+        &self,
+        mut peers: impl Iterator<Item = &'a ClientRuntimeId>,
+    ) -> bool {
+        peers.any(|peer| self.confirmed_transfers.get(&peer.stable_id) != Some(&peer.epoch))
+    }
+
+    fn confirm_transfers<'a>(&mut self, peers: impl Iterator<Item = &'a ClientRuntimeId>) {
+        for peer in peers {
+            self.confirmed_transfers
+                .entry(peer.stable_id.clone())
+                .and_modify(|epoch| *epoch = (*epoch).max(peer.epoch))
+                .or_insert(peer.epoch);
+        }
+    }
+}
+
 impl StoreClient {
+    fn peer_stall_timeout<'a>(
+        &self,
+        transport: &dyn StoreTransport,
+        peers: impl Iterator<Item = &'a ClientRuntimeId>,
+    ) -> Duration {
+        if self.transfer_stall_timeout == DEFAULT_TRANSFER_STALL_TIMEOUT
+            && transport.uses_auto_gid()
+            && self.state.lock().needs_first_transfer(peers)
+        {
+            Duration::from_secs(30)
+        } else {
+            self.transfer_stall_timeout
+        }
+    }
+
+    fn wait_for_peer_batch<'a>(
+        &self,
+        transport: &dyn StoreTransport,
+        batch_id: u64,
+        peers: impl Iterator<Item = &'a ClientRuntimeId> + Clone,
+        deadline: RequestDeadline,
+    ) -> std::result::Result<(), crate::transport::BatchWaitError> {
+        let stall = self.peer_stall_timeout(transport, peers.clone());
+        wait_for_batch_completion_detailed(transport, batch_id, stall, deadline.instant())?;
+        if stall != self.transfer_stall_timeout {
+            self.state.lock().confirm_transfers(peers);
+        }
+        Ok(())
+    }
+
     fn request_deadline_for_transfer(&self, bytes: u64, attempts: usize) -> RequestDeadline {
         let timeout = self.request_timeout_override.unwrap_or_else(|| {
             estimate_request_timeout(bytes, attempts, self.transfer_stall_timeout)

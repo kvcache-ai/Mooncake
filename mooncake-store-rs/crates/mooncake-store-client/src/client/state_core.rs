@@ -606,6 +606,7 @@ struct StoreState {
     registered_buffers: BTreeMap<usize, RegisteredBuffer>,
     local_transports: BTreeMap<String, Arc<dyn StoreTransport>>,
     remote_segments: BTreeMap<String, u64>,
+    confirmed_transfers: BTreeMap<ClientStableId, ClientEpoch>,
     remote_segment_infos: BTreeMap<String, SegmentInfo>,
     segment_target_metadata: BTreeMap<(ClientRuntimeId, SegmentName), SegmentTransportMetadata>,
     segment_open_metadata: BTreeMap<String, SegmentTransportMetadata>,
