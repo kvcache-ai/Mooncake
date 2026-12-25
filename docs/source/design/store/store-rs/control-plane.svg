@@ -1,0 +1,141 @@
+<svg xmlns="http://www.w3.org/2000/svg" id="store-rs-control-plane-en" viewBox="0 0 1360 1600" width="1360" height="1600" role="img" aria-labelledby="store-rs-control-plane-en-title store-rs-control-plane-en-desc" font-family="Arial, 'PingFang SC', 'Microsoft YaHei', 'WenQuanYi Zen Hei', sans-serif">
+<title id="store-rs-control-plane-en-title">Store-RS control plane</title>
+<desc id="store-rs-control-plane-en-desc">The client coordinates requests. Lifecycle owns membership, route schedules operations and authority enforces the distributed protocol. Peer RPC connects Store nodes. The metadata providers implement two storage interfaces from core.</desc><defs>
+<marker id="normal" viewBox="0 0 12 12" refX="11" refY="6" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1 L11 6 L1 11 Z" fill="#587691"/></marker>
+<marker id="temp" viewBox="0 0 12 12" refX="11" refY="6" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1 L11 6 L1 11 Z" fill="#b34745"/></marker>
+<marker id="main" viewBox="0 0 12 12" refX="11" refY="6" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1 L11 6 L1 11 Z" fill="#185daf"/></marker>
+<marker id="peer" viewBox="0 0 12 12" refX="11" refY="6" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1 L11 6 L1 11 Z" fill="#60499a"/></marker>
+</defs>
+<rect x="0" y="0" width="1360" height="1600" rx="0" fill="#fff" stroke="none" stroke-width="1.8" />
+<text x="60" y="69" text-anchor="start" font-size="43" font-weight="700" fill="#142f4b" >Store-RS control plane</text>
+<path d="M638 55 L689 55" fill="none" stroke="#ffffff" stroke-width="9" stroke-linejoin="round"/><path d="M638 55 L689 55" fill="none" stroke="#587691" stroke-width="2.6" stroke-linejoin="round" marker-end="url(#normal)" />
+<text x="702" y="63" text-anchor="start" font-size="21" font-weight="500" fill="#47627c" >Main call</text>
+<path d="M822 55 L873 55" fill="none" stroke="#ffffff" stroke-width="9" stroke-linejoin="round"/><path d="M822 55 L873 55" fill="none" stroke="#60499a" stroke-width="2.6" stroke-linejoin="round" marker-end="url(#peer)" />
+<text x="886" y="63" text-anchor="start" font-size="21" font-weight="500" fill="#60499a" >Peer call</text>
+<path d="M1030 55 L1090 55" fill="none" stroke="#ffffff" stroke-width="9" stroke-linejoin="round"/><path d="M1030 55 L1090 55" fill="none" stroke="#b34745" stroke-width="2.6" stroke-linejoin="round" marker-end="url(#temp)" stroke-dasharray="7 6"/>
+<text x="1103" y="63" text-anchor="start" font-size="21" font-weight="500" fill="#b34745" >Recovery path</text>
+<rect x="50" y="232" width="1260" height="941" rx="29" fill="#f8fafd" stroke="#b6c9dc" stroke-width="2" />
+<text x="86" y="279" text-anchor="start" font-size="26" font-weight="700" fill="#142f4b" >Store node</text>
+<rect x="86" y="306" width="1188" height="333" rx="23" fill="#f0f6fd" stroke="#c1d7ef" stroke-width="1.8" />
+<text x="116" y="348" text-anchor="start" font-size="26" font-weight="700" fill="#142f4b" >client</text>
+<rect x="433" y="707" width="486" height="219" rx="22" fill="#ecf8f4" stroke="#85c9b9" stroke-width="1.8" />
+<rect x="50" y="1255" width="861" height="285" rx="24" fill="#f6f4fd" stroke="#c4b8e0" stroke-width="2" />
+<text x="84" y="1301" text-anchor="start" font-size="26" font-weight="700" fill="#142f4b" >rs-metadata</text>
+<text x="877" y="1300" text-anchor="end" font-size="21" font-weight="500" fill="#60499a" >Implements core traits</text>
+<path d="M392 189 L392 373" fill="none" stroke="#ffffff" stroke-width="9" stroke-linejoin="round"/><path d="M392 189 L392 373" fill="none" stroke="#185daf" stroke-width="2.6" stroke-linejoin="round" marker-end="url(#main)" />
+<path d="M1042 189 L1042 373" fill="none" stroke="#ffffff" stroke-width="9" stroke-linejoin="round"/><path d="M1042 189 L1042 373" fill="none" stroke="#185daf" stroke-width="2.6" stroke-linejoin="round" marker-end="url(#main)" />
+<path d="M592 422 L858 422" fill="none" stroke="#ffffff" stroke-width="9" stroke-linejoin="round"/><path d="M592 422 L858 422" fill="none" stroke="#587691" stroke-width="2.6" stroke-linejoin="round" marker-end="url(#normal)" />
+<path d="M277 471 L277 482 Q277 493 266 493 L235 493 Q223 493 223 505 L223 522" fill="none" stroke="#ffffff" stroke-width="9" stroke-linejoin="round"/><path d="M277 471 L277 482 Q277 493 266 493 L235 493 Q223 493 223 505 L223 522" fill="none" stroke="#587691" stroke-width="2.6" stroke-linejoin="round" marker-end="url(#normal)" />
+<path d="M493 471 L493 522" fill="none" stroke="#ffffff" stroke-width="9" stroke-linejoin="round"/><path d="M493 471 L493 522" fill="none" stroke="#587691" stroke-width="2.6" stroke-linejoin="round" marker-end="url(#normal)" />
+<path d="M363 471 L363 719" fill="none" stroke="#ffffff" stroke-width="9" stroke-linejoin="round"/><path d="M363 471 L363 719" fill="none" stroke="#587691" stroke-width="2.6" stroke-linejoin="round" marker-end="url(#normal)" />
+<path d="M562 471 L562 483 Q562 495 574 495 L644 495 Q656 495 656 507 L656 707" fill="none" stroke="#ffffff" stroke-width="9" stroke-linejoin="round"/><path d="M562 471 L562 483 Q562 495 574 495 L644 495 Q656 495 656 507 L656 707" fill="none" stroke="#587691" stroke-width="2.6" stroke-linejoin="round" marker-end="url(#normal)" />
+<path d="M592 445 L694 445 Q706 445 706 457 L706 540 Q706 552 718 552 L836 552" fill="none" stroke="#ffffff" stroke-width="9" stroke-linejoin="round"/><path d="M592 445 L694 445 Q706 445 706 457 L706 540 Q706 552 718 552 L836 552" fill="none" stroke="#60499a" stroke-width="2.6" stroke-linejoin="round" marker-end="url(#peer)" />
+<path d="M978 471 L978 522" fill="none" stroke="#ffffff" stroke-width="9" stroke-linejoin="round"/><path d="M978 471 L978 522" fill="none" stroke="#60499a" stroke-width="2.6" stroke-linejoin="round" marker-end="url(#peer)" />
+<path d="M902 471 L902 481.5 Q902 492 891.5 492 L789 492 Q777 492 777 504 L777 707" fill="none" stroke="#ffffff" stroke-width="9" stroke-linejoin="round"/><path d="M902 471 L902 481.5 Q902 492 891.5 492 L789 492 Q777 492 777 504 L777 707" fill="none" stroke="#587691" stroke-width="2.6" stroke-linejoin="round" marker-end="url(#normal)" />
+<path d="M293 620 L293 657 Q293 669 305 669 L853 669 Q865 669 865 657 L865 620" fill="none" stroke="#ffffff" stroke-width="9" stroke-linejoin="round"/><path d="M293 620 L293 657 Q293 669 305 669 L853 669 Q865 669 865 657 L865 620" fill="none" stroke="#60499a" stroke-width="2.6" stroke-linejoin="round" marker-end="url(#peer)" />
+<path d="M919 753 L977 753 Q989 753 989 741 L989 620" fill="none" stroke="#ffffff" stroke-width="9" stroke-linejoin="round"/><path d="M919 753 L977 753 Q989 753 989 741 L989 620" fill="none" stroke="#60499a" stroke-width="2.6" stroke-linejoin="round" marker-end="url(#peer)" />
+<path d="M1175 620 L1175 982" fill="none" stroke="#ffffff" stroke-width="9" stroke-linejoin="round"/><path d="M1175 620 L1175 982" fill="none" stroke="#60499a" stroke-width="2.6" stroke-linejoin="round" marker-end="url(#peer)" />
+<path d="M224 620 L224 719" fill="none" stroke="#ffffff" stroke-width="9" stroke-linejoin="round"/><path d="M224 620 L224 719" fill="none" stroke="#587691" stroke-width="2.6" stroke-linejoin="round" marker-end="url(#normal)" />
+<path d="M119 572 L83 572 Q71 572 71 584 L71 1214 Q71 1226 83 1226 L244 1226 Q256 1226 256 1238 L256 1333" fill="none" stroke="#ffffff" stroke-width="9" stroke-linejoin="round"/><path d="M119 572 L83 572 Q71 572 71 584 L71 1214 Q71 1226 83 1226 L244 1226 Q256 1226 256 1238 L256 1333" fill="none" stroke="#587691" stroke-width="2.6" stroke-linejoin="round" marker-end="url(#normal)" />
+<path d="M433 816 L378 816" fill="none" stroke="#ffffff" stroke-width="9" stroke-linejoin="round"/><path d="M433 816 L378 816" fill="none" stroke="#587691" stroke-width="2.6" stroke-linejoin="round" marker-end="url(#normal)" />
+<path d="M264 907 L264 942 Q264 954 276 954 L993 954 Q1005 954 1005 966 L1005 982" fill="none" stroke="#ffffff" stroke-width="9" stroke-linejoin="round"/><path d="M264 907 L264 942 Q264 954 276 954 L993 954 Q1005 954 1005 966 L1005 982" fill="none" stroke="#60499a" stroke-width="2.6" stroke-linejoin="round" marker-end="url(#peer)" />
+<path d="M919 802 L1073 802 Q1085 802 1085 814 L1085 982" fill="none" stroke="#ffffff" stroke-width="9" stroke-linejoin="round"/><path d="M919 802 L1073 802 Q1085 802 1085 814 L1085 982" fill="none" stroke="#60499a" stroke-width="2.6" stroke-linejoin="round" marker-end="url(#peer)" />
+<path d="M805 926 L805 982" fill="none" stroke="#ffffff" stroke-width="9" stroke-linejoin="round"/><path d="M805 926 L805 982" fill="none" stroke="#587691" stroke-width="2.6" stroke-linejoin="round" marker-end="url(#normal)" />
+<path d="M211 907 L211 1177 Q211 1189 223 1189 L326 1189 Q338 1189 338 1201 L338 1333" fill="none" stroke="#ffffff" stroke-width="9" stroke-linejoin="round"/><path d="M211 907 L211 1177 Q211 1189 223 1189 L326 1189 Q338 1189 338 1201 L338 1333" fill="none" stroke="#587691" stroke-width="2.6" stroke-linejoin="round" marker-end="url(#normal)" />
+<path d="M447 926 L447 1180 Q447 1192 435 1192 L432 1192 Q420 1192 420 1204 L420 1333" fill="none" stroke="#ffffff" stroke-width="9" stroke-linejoin="round"/><path d="M447 926 L447 1180 Q447 1192 435 1192 L432 1192 Q420 1192 420 1204 L420 1333" fill="none" stroke="#587691" stroke-width="2.6" stroke-linejoin="round" marker-end="url(#normal)" />
+<path d="M642 926 L642 1333" fill="none" stroke="#ffffff" stroke-width="9" stroke-linejoin="round"/><path d="M642 926 L642 1333" fill="none" stroke="#587691" stroke-width="2.6" stroke-linejoin="round" marker-end="url(#normal)" />
+<path d="M553 904 L553 1333" fill="none" stroke="#ffffff" stroke-width="9" stroke-linejoin="round"/><path d="M553 904 L553 1333" fill="none" stroke="#b34745" stroke-width="2.6" stroke-linejoin="round" marker-end="url(#temp)" stroke-dasharray="7 6"/>
+<path d="M1111 1133 L1111 1340" fill="none" stroke="#ffffff" stroke-width="9" stroke-linejoin="round"/><path d="M1111 1133 L1111 1340" fill="none" stroke="#60499a" stroke-width="2.6" stroke-linejoin="round" marker-end="url(#peer)" />
+<path d="M279 1433 L279 1471" fill="none" stroke="#ffffff" stroke-width="9" stroke-linejoin="round"/><path d="M279 1433 L279 1471" fill="none" stroke="#587691" stroke-width="2.6" stroke-linejoin="round" marker-end="url(#normal)" />
+<path d="M683 1433 L683 1471" fill="none" stroke="#ffffff" stroke-width="9" stroke-linejoin="round"/><path d="M683 1433 L683 1471" fill="none" stroke="#587691" stroke-width="2.6" stroke-linejoin="round" marker-end="url(#normal)" />
+<rect x="196" y="107" width="392" height="82" rx="17" fill="#edf5ff" stroke="#99bce7" stroke-width="1.8" />
+<path d="M9 6 3 12l6 6 M15 6l6 6-6 6 M13.5 3l-3 18" transform="translate(216 118) scale(1.0833333333333333)" stroke="#185daf" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="253" y="141" text-anchor="start" font-size="25" font-weight="700" fill="#185daf" >Rust API / Python API</text>
+<text x="216" y="175" text-anchor="start" font-size="21" font-weight="500" fill="#47627c" >Application entry</text>
+<rect x="852" y="107" width="379" height="82" rx="17" fill="#edf5ff" stroke="#99bce7" stroke-width="1.8" />
+<path d="M3 6h6m4 0h8M3 12h10m4 0h4M3 18h3m4 0h11 M9 4h4v4H9z M13 10h4v4h-4z M6 16h4v4H6z" transform="translate(872 118) scale(1.0833333333333333)" stroke="#185daf" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="909" y="141" text-anchor="start" font-size="25" font-weight="700" fill="#185daf" >rs-admin</text>
+<text x="872" y="175" text-anchor="start" font-size="21" font-weight="500" fill="#47627c" >Cluster administration</text>
+<rect x="205" y="373" width="387" height="98" rx="17" fill="#ffffff" stroke="#c6d6e7" stroke-width="1.8" />
+<path d="M3 3h18v13H3z M8 21h8 M12 16v5 M6.5 7l3 2.5-3 2.5 M12 12h5" transform="translate(225 392) scale(1.0833333333333333)" stroke="#142f4b" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="262" y="415" text-anchor="start" font-size="26" font-weight="700" fill="#142f4b" >StoreClient</text>
+<text x="225" y="449" text-anchor="start" font-size="21" font-weight="500" fill="#47627c" >Request orchestration</text>
+<rect x="858" y="373" width="380" height="98" rx="17" fill="#ffffff" stroke="#c6d6e7" stroke-width="1.8" />
+<path d="M3 7h17m-5-5 5 5-5 5 M21 17H4m5-5-5 5 5 5" transform="translate(878 392) scale(1.0833333333333333)" stroke="#142f4b" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="915" y="415" text-anchor="start" font-size="26" font-weight="700" fill="#142f4b" >migration</text>
+<text x="878" y="449" text-anchor="start" font-size="21" font-weight="500" fill="#47627c" >Task queue, retries and execution</text>
+<rect x="390" y="522" width="233" height="98" rx="17" fill="#ffffff" stroke="#c6d6e7" stroke-width="1.8" />
+<path d="M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 17.5h7m-3.5-3.5v7" transform="translate(410 541) scale(1.0833333333333333)" stroke="#142f4b" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="447" y="564" text-anchor="start" font-size="25" font-weight="700" fill="#142f4b" >allocator</text>
+<text x="410" y="598" text-anchor="start" font-size="21" font-weight="500" fill="#47627c" >Space and read pins</text>
+<rect x="119" y="522" width="220" height="98" rx="17" fill="#ffffff" stroke="#c6d6e7" stroke-width="1.8" />
+<path d="M12 2v20 M3.34 7l17.32 10 M3.34 17l17.32-10 M8.8 4l3.2 3 3.2-3 M8.8 20l3.2-3 3.2 3 M3.5 11 7.6 9.4 7 5.2 M17 18.8l-.6-4.2 4.1-1.6 M3.5 13l4.1 1.6-.6 4.2 M17 5.2l-.6 4.2 4.1 1.6" transform="translate(139 541) scale(1.0833333333333333)" stroke="#142f4b" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="176" y="564" text-anchor="start" font-size="25" font-weight="700" fill="#142f4b" >cold_tier</text>
+<text x="139" y="598" text-anchor="start" font-size="21" font-weight="500" fill="#47627c" >Devices and reads</text>
+<rect x="836" y="522" width="402" height="98" rx="17" fill="#ffffff" stroke="#c6d6e7" stroke-width="1.8" />
+<path d="M3 4h11v5H3z M3 15h11v5H3z M6 6.5h.2 M6 17.5h.2 M18 6h3v12h-3 M14 12h7" transform="translate(856 541) scale(1.0833333333333333)" stroke="#142f4b" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="893" y="564" text-anchor="start" font-size="26" font-weight="700" fill="#142f4b" >remote</text>
+<text x="856" y="598" text-anchor="start" font-size="21" font-weight="500" fill="#47627c" >Allocation, reclaim and reporting</text>
+<rect x="119" y="719" width="259" height="188" rx="18" fill="#e8f7f2" stroke="#8fcabd" stroke-width="1.8" />
+<path d="M2 12h5l3-8 4 16 3-8h5" transform="translate(142 743) scale(1.125)" stroke="#08675a" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="180" y="767" text-anchor="start" font-size="27" font-weight="700" fill="#08675a" >lifecycle</text>
+<text x="141" y="811" text-anchor="start" font-size="22" font-weight="500" fill="#47627c" >Leases and probes</text>
+<text x="141" y="850" text-anchor="start" font-size="22" font-weight="500" fill="#47627c" >Segment ownership</text>
+<text x="141" y="884" text-anchor="start" font-size="22" font-weight="500" fill="#47627c" >Node handoff</text>
+<path d="M3 4h6v5H3zM15 3h6v5h-6zM15 16h6v5h-6z M6 9v9.5h9 M6 13h6V5.5h3" transform="translate(462 731) scale(1.1666666666666667)" stroke="#08675a" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="502" y="755" text-anchor="start" font-size="28" font-weight="700" fill="#08675a" >route</text>
+<text x="462" y="791" text-anchor="start" font-size="23" font-weight="500" fill="#47627c" >Routing, placement, policy and quota</text>
+<text x="462" y="824" text-anchor="start" font-size="22" font-weight="500" fill="#47627c" >Replica tracking and hit reports</text>
+<rect x="462" y="849" width="420" height="55" rx="13" fill="#fff5f2" stroke="#dd8e83" stroke-width="1.7" stroke-dasharray="7 5"/>
+<text x="672" y="884" text-anchor="middle" font-size="22" font-weight="650" fill="#b34745" >RouteRecoveryIndex  ·  Temporary</text>
+<rect x="702" y="982" width="244" height="151" rx="18" fill="#fff4df" stroke="#e4b36a" stroke-width="1.8" />
+<text x="824" y="1021" text-anchor="middle" font-size="27" font-weight="700" fill="#945014" >authority</text>
+<text x="824" y="1055" text-anchor="middle" font-size="21" font-weight="500" fill="#945014" >Distributed CAS</text>
+<rect x="716" y="1072" width="216" height="46" rx="10" fill="#fff" stroke="#e6c68c" stroke-width="1.6" />
+<text x="824" y="1102" text-anchor="middle" font-size="21" font-weight="500" fill="#945014" >Private route table</text>
+<rect x="984" y="982" width="260" height="151" rx="17" fill="#f2effe" stroke="#b6a5e0" stroke-width="1.8" />
+<path d="M9 15l6-6 M7 10l-3 3a5 5 0 0 0 7 7l3-3 M10 7l3-3a5 5 0 0 1 7 7l-3 3" transform="translate(1004 1027.5) scale(1.0833333333333333)" stroke="#60499a" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="1041" y="1050.5" text-anchor="start" font-size="26" font-weight="700" fill="#60499a" >peer-rpc</text>
+<text x="1004" y="1084.5" text-anchor="start" font-size="21" font-weight="500" fill="#47627c" >Connections and RPC</text>
+<rect x="84" y="1333" width="379" height="100" rx="17" fill="#ffffff" stroke="#c6d6e7" stroke-width="1.8" />
+<path d="M3 5c0-4 18-4 18 0s-18 4-18 0v14c0 4 18 4 18 0V5 M3 12c0 4 18 4 18 0" transform="translate(104 1353) scale(1.0833333333333333)" stroke="#142f4b" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="141" y="1376" text-anchor="start" font-size="26" font-weight="700" fill="#142f4b" >MetadataBackend</text>
+<text x="104" y="1410" text-anchor="start" font-size="21" font-weight="500" fill="#47627c" >Cluster state and accounting</text>
+<rect x="496" y="1333" width="381" height="100" rx="17" fill="#ffffff" stroke="#c6d6e7" stroke-width="1.8" />
+<path d="M3 5c0-4 18-4 18 0s-18 4-18 0v14c0 4 18 4 18 0V5 M3 12c0 4 18 4 18 0" transform="translate(516 1353) scale(1.0833333333333333)" stroke="#142f4b" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="553" y="1376" text-anchor="start" font-size="26" font-weight="700" fill="#142f4b" >RouteStore</text>
+<text x="516" y="1410" text-anchor="start" font-size="21" font-weight="500" fill="#47627c" >Routes and atomic updates</text>
+<rect x="84" y="1471" width="793" height="47" rx="12" fill="#e7e2f6" stroke="none" stroke-width="1.8" />
+<text x="480" y="1503" text-anchor="middle" font-size="23" font-weight="650" fill="#60499a" >Redis    /    etcd    /    Memory</text>
+<rect x="962" y="1340" width="315" height="101" rx="17" fill="#edf5ff" stroke="#99bce7" stroke-width="1.8" />
+<path d="M3 4h18v6H3z M3 14h18v6H3z M6 7h.4 M6 17h.4 M15 7h3 M15 17h3" transform="translate(982 1360.5) scale(1.0833333333333333)" stroke="#185daf" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="1019" y="1383.5" text-anchor="start" font-size="24" font-weight="700" fill="#185daf" >Other Store nodes</text>
+<text x="982" y="1417.5" text-anchor="start" font-size="21" font-weight="500" fill="#47627c" >Peer control plane</text>
+<rect x="938" y="247" width="208" height="36" rx="10" fill="#ffffff" stroke="#dbe4ed" stroke-width="1.4" />
+<text x="1042" y="272" text-anchor="middle" font-size="20" font-weight="550" fill="#47627c" >Submit and query</text>
+<rect x="651" y="404" width="146" height="36" rx="10" fill="#ffffff" stroke="#dbe4ed" stroke-width="1.4" />
+<text x="724" y="429" text-anchor="middle" font-size="20" font-weight="550" fill="#47627c" >Submit task</text>
+<rect x="438.5" y="651" width="155" height="36" rx="10" fill="#ffffff" stroke="#dbe4ed" stroke-width="1.4" />
+<text x="516" y="676" text-anchor="middle" font-size="20" font-weight="550" fill="#60499a" >Read and ACK</text>
+<rect x="935" y="652" width="108" height="36" rx="10" fill="#ffffff" stroke="#dbe4ed" stroke-width="1.4" />
+<text x="989" y="677" text-anchor="middle" font-size="20" font-weight="550" fill="#60499a" >Reports</text>
+<rect x="1080.5" y="697" width="189" height="36" rx="10" fill="#ffffff" stroke="#dbe4ed" stroke-width="1.4" />
+<text x="1175" y="722" text-anchor="middle" font-size="20" font-weight="550" fill="#60499a" >Remote resources</text>
+<rect x="713" y="578" width="104" height="36" rx="10" fill="#ffffff" stroke="#dbe4ed" stroke-width="1.4" />
+<text x="765" y="603" text-anchor="middle" font-size="20" font-weight="550" fill="#47627c" >Verify</text>
+<rect x="1018" y="864" width="134" height="36" rx="10" fill="#ffffff" stroke="#dbe4ed" stroke-width="1.4" />
+<text x="1085" y="889" text-anchor="middle" font-size="20" font-weight="550" fill="#60499a" >Route RPC</text>
+<rect x="273.5" y="936" width="137" height="36" rx="10" fill="#ffffff" stroke="#dbe4ed" stroke-width="1.4" />
+<text x="342" y="961" text-anchor="middle" font-size="20" font-weight="550" fill="#60499a" >Peer probe</text>
+<rect x="275" y="1172" width="124" height="36" rx="10" fill="#ffffff" stroke="#dbe4ed" stroke-width="1.4" />
+<text x="337" y="1197" text-anchor="middle" font-size="20" font-weight="550" fill="#47627c" >Node state</text>
+<rect x="28" y="1048" width="98" height="36" rx="10" fill="#ffffff" stroke="#dbe4ed" stroke-width="1.4" />
+<text x="77" y="1073" text-anchor="middle" font-size="20" font-weight="550" fill="#47627c" >Devices</text>
+<rect x="352.5" y="1090" width="189" height="36" rx="10" fill="#ffffff" stroke="#dbe4ed" stroke-width="1.4" />
+<text x="447" y="1115" text-anchor="middle" font-size="20" font-weight="550" fill="#47627c" >Policy and quota</text>
+<rect x="564" y="1190" width="156" height="36" rx="10" fill="#ffffff" stroke="#dbe4ed" stroke-width="1.4" />
+<text x="642" y="1215" text-anchor="middle" font-size="20" font-weight="550" fill="#47627c" >Route access</text>
+<rect x="1066" y="1237" width="90" height="36" rx="10" fill="#ffffff" stroke="#dbe4ed" stroke-width="1.4" />
+<text x="1111" y="1262" text-anchor="middle" font-size="20" font-weight="550" fill="#60499a" >gRPC</text>
+<text x="60" y="1581" text-anchor="start" font-size="20" font-weight="500" fill="#47627c" >The temporary index supports cold-tier and managed NoF recovery. Payload transfers and direct Admin queries are omitted.</text>
+</svg>
