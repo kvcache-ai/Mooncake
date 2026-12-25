@@ -1561,6 +1561,84 @@ ReplicateConfig DfsOnlyConfig() {
     return config;
 }
 
+class BucketReplacementTest : public ::testing::Test {
+   protected:
+    ScopedTempDir root{"reclaim_bucket"};
+    ScopedEnvVar enable{"MOONCAKE_ENABLE_DFS", "1"};
+    ScopedEnvVar adapter{"MOONCAKE_DFS_FS_ADAPTER", "posix"};
+    ScopedEnvVar dir{"MOONCAKE_DFS_ROOT_DIR", root.string().c_str()};
+    ScopedEnvVar allocator{"MOONCAKE_DFS_ALLOCATOR", "bucket"};
+    ScopedEnvVar capacity{"MOONCAKE_DFS_BUCKET_CAPACITY", "1048576"};
+    ScopedEnvVar count{"MOONCAKE_DFS_MAX_BUCKET_COUNT", "4"};
+    ScopedEnvVar alignment{"MOONCAKE_DFS_ALIGNMENT", "4096"};
+    ScopedEnvVar eviction{"MOONCAKE_DFS_EVICTION_ENABLED", "0"};
+    ScopedEnvVar single{"MOONCAKE_DFS_SINGLE_TENANT", "true"};
+    const TenantId tenant = TenantId::Default();
+    const UUID writer{1, 1};
+    const UUID other{2, 2};
+};
+
+TEST_F(BucketReplacementTest, UpsertReplacesAndPreemptsUnderOneKey) {
+    MasterServiceConfig cfg;
+    cfg.default_kv_lease_ttl = 0;
+    MasterService service(cfg);
+    const auto config = DfsOnlyConfig();
+    auto initial = service.PutStart(writer, "key", tenant, 4096, config);
+    ASSERT_TRUE(initial);
+    ASSERT_TRUE(service.PutEnd(writer, "key", tenant, ReplicaType::ALL));
+    for (const auto size : {4096u, 8192u}) {
+        auto next = service.UpsertStart(other, "key", tenant, size, config);
+        ASSERT_TRUE(next) << toString(next.error());
+        ASSERT_EQ(next->size(), 1u);
+        EXPECT_TRUE(next->front().is_dfs_replica());
+        ASSERT_TRUE(service.UpsertEnd(other, "key", tenant, ReplicaType::ALL));
+    }
+    ASSERT_TRUE(service.PutStart(writer, "busy", tenant, 4096, config));
+    ASSERT_TRUE(service.UpsertStart(other, "busy", tenant, 4096, config));
+    auto stale = service.PutEnd(writer, "busy", tenant, ReplicaType::ALL);
+    ASSERT_FALSE(stale);
+    EXPECT_EQ(stale.error(), ErrorCode::ILLEGAL_CLIENT);
+    EXPECT_TRUE(service.UpsertEnd(other, "busy", tenant, ReplicaType::ALL));
+}
+
+TEST_F(BucketReplacementTest,
+       PutPreemptsExpiredReservationAndReusesRevokedKey) {
+    MasterServiceConfig cfg;
+    cfg.put_start_discard_timeout_sec = 0;
+    MasterService service(cfg);
+    const auto config = DfsOnlyConfig();
+    ASSERT_TRUE(service.PutStart(writer, "key", tenant, 4096, config));
+    ASSERT_TRUE(service.PutStart(other, "key", tenant, 4096, config));
+    ASSERT_TRUE(service.PutRevoke(other, "key", tenant, ReplicaType::ALL));
+    EXPECT_TRUE(service.PutStart(writer, "key", tenant, 4096, config));
+}
+
+TEST_F(BucketReplacementTest, RemoveRacesWithSameKeyPut) {
+    MasterServiceConfig cfg;
+    cfg.default_kv_lease_ttl = 0;
+    MasterService service(cfg);
+    const auto config = DfsOnlyConfig();
+    for (size_t i = 0; i < 32; ++i) {
+        ASSERT_TRUE(service.PutStart(writer, "key", tenant, 4096, config));
+        ASSERT_TRUE(service.PutEnd(writer, "key", tenant, ReplicaType::ALL));
+        std::barrier start(2);
+        auto remove = std::async(std::launch::async, [&] {
+            start.arrive_and_wait();
+            return service.Remove("key", tenant, true);
+        });
+        start.arrive_and_wait();
+        auto put = service.PutStart(other, "key", tenant, 4096, config);
+        ASSERT_TRUE(remove.get());
+        if (!put) {
+            // Put won the key before Remove. It must succeed after Remove.
+            ASSERT_EQ(put.error(), ErrorCode::OBJECT_ALREADY_EXISTS);
+            ASSERT_TRUE(service.PutStart(other, "key", tenant, 4096, config));
+        }
+        ASSERT_TRUE(service.PutEnd(other, "key", tenant, ReplicaType::ALL));
+        ASSERT_TRUE(service.Remove("key", tenant, true));
+    }
+}
+
 TEST_F(MasterServiceTest, DfsOnlyLifecyclePathsReleaseTheExtent) {
     ScopedTempDir dfs_dir("master_dfs_only");
     OneSlotDfsShardEnv env(dfs_dir.string());

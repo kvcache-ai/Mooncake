@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <memory>
 #include <span>
 #include <string>
@@ -606,6 +607,41 @@ class Replica {
    public:
     struct Descriptor;
 
+    // Recovery validates IDs before materializing descriptors. Restoring a
+    // replica preserves its ID without consuming one from the live sequence.
+    static Replica FromRestoredBuffer(ReplicaID id,
+                                      std::unique_ptr<AllocatedBuffer> buffer,
+                                      ReplicaStatus status,
+                                      ReplicaType type = ReplicaType::MEMORY) {
+        return Replica(id, std::move(buffer), status, type);
+    }
+    static Replica FromRestoredDisk(ReplicaID id, std::string path,
+                                    uint64_t size, ReplicaStatus status) {
+        return Replica(id, std::move(path), size, status);
+    }
+    static Replica FromRestoredLocalDisk(ReplicaID id, UUID client,
+                                         uint64_t size, std::string endpoint,
+                                         ReplicaStatus status,
+                                         ClientSessionSharedPtr session) {
+        return Replica(id, client, size, std::move(endpoint), status,
+                       std::move(session));
+    }
+    static Replica FromRestoredDfs(ReplicaID id,
+                                   DistributedFSDescriptor descriptor,
+                                   ReplicaStatus status) {
+        return Replica(id, std::move(descriptor), status);
+    }
+
+    [[nodiscard]] static bool AdvanceIdPastRestoredMax(ReplicaID maximum) {
+        if (maximum == std::numeric_limits<ReplicaID>::max()) return false;
+        auto current = next_id_.load(std::memory_order_relaxed);
+        while (current <= maximum &&
+               !next_id_.compare_exchange_weak(current, maximum + 1,
+                                               std::memory_order_relaxed)) {
+        }
+        return true;
+    }
+
     // memory replica constructor
     Replica(std::unique_ptr<AllocatedBuffer> buffer, ReplicaStatus status)
         : Replica(next_id_.fetch_add(1), std::move(buffer), status) {}
@@ -846,6 +882,11 @@ class Replica {
     }
 
     bool replace_memory_buffer(std::unique_ptr<AllocatedBuffer> buffer) {
+        return swap_memory_buffer(buffer);
+    }
+
+    // A remount keeps the old allocation in the caller until after unlock.
+    bool swap_memory_buffer(std::unique_ptr<AllocatedBuffer>& buffer) {
         if (!buffer || !is_memory_replica()) {
             return false;
         }
@@ -855,7 +896,7 @@ class Replica {
         }
         // The imported buffer carries the protocol its segment was remounted
         // with, which is the one readers must use from now on.
-        memory.buffer = std::move(buffer);
+        memory.buffer.swap(buffer);
         return true;
     }
 
@@ -958,14 +999,6 @@ class Replica {
             LOG(WARNING) << "Replica already marked as removed";
         } else {
             LOG(ERROR) << "Cannot mark_removed from status: " << status_;
-        }
-    }
-
-    void cancel_remove() {
-        if (status_ == ReplicaStatus::REMOVED) {
-            status_ = ReplicaStatus::COMPLETE;
-        } else {
-            LOG(ERROR) << "Cannot cancel_remove from status: " << status_;
         }
     }
 
@@ -1257,7 +1290,6 @@ class Replica {
     Data data_;
     ReplicaStatus status_{ReplicaStatus::UNDEFINED};
 
-    friend class MasterService;  // Standby restore advances next_id_
     mutable std::atomic<detail::ReplicaPinState*> pin_state_{nullptr};
 };
 

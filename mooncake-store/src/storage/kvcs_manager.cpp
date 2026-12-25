@@ -41,9 +41,9 @@ class ProviderDeleteReclaimer final : public eviction::Reclaimer {
         return tl::make_unexpected(deleted.error());
     }
 
-    void TearDown(metadata::Namespace& ns,
-                  const route::WriteGuard& hold) override {
-        metadata_.TearDown(ns, hold);
+    void TearDown(metadata::Namespace& ns, const route::WriteGuard& hold,
+                  DeferredRelease& release) override {
+        metadata_.TearDown(ns, hold, release);
     }
 
     size_t TakeFailures() noexcept { return std::exchange(failures_, 0); }

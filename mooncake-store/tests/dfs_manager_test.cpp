@@ -85,7 +85,8 @@ struct LocalEvictionHarness {
                     return DfsEvictionDecision::kAccept;
                 },
             .tear_down =
-                [this](metadata::Namespace& ns, const route::WriteGuard& hold) {
+                [this](metadata::Namespace& ns, const route::WriteGuard& hold,
+                       DeferredRelease&) {
                     (void)ns;
                     {
                         std::lock_guard<std::mutex> lock(teardown_mutex);
