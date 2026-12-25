@@ -180,7 +180,8 @@ DEFINE_uint64(write_threads, 2,
               "supports at most one, default one)");
 DEFINE_double(duration_sec, 0.0,
               "Shared measurement window in seconds for mixed_rw "
-              "(0 = fixed num_operations per thread)");
+              "(0 = fixed num_operations per thread; --num_operations still "
+              "sizes the pre-populated read set)");
 DEFINE_double(write_rate_mbps, 0.0,
               "Aggregate write rate limit in MiB/s across writer threads "
               "(0 = unlimited; applies to mixed_rw, offload, and "
@@ -1389,8 +1390,10 @@ class KeyIndexGenerator {
             case AccessPattern::SEQUENTIAL:
                 return op_index % num_keys_;
             case AccessPattern::SCATTERED: {
-                const size_t group = op_index % num_groups_;
                 const size_t offset = (op_index / num_groups_) % stride_;
+                const size_t group = (op_index % num_groups_ +
+                                      (offset * num_groups_) / stride_) %
+                                     num_groups_;
                 const size_t idx = group * stride_ + offset;
                 return idx < num_keys_ ? idx : idx % num_keys_;
             }
@@ -1418,11 +1421,16 @@ class KeyIndexGenerator {
     size_t NextScattered() {
         // Step across populate batches (groups of stride_ keys) so each read
         // batch spreads across distinct buckets/disks before advancing to the
-        // next offset within each group.
+        // next offset within each group. Rotate the starting group by offset so
+        // multi-threaded callers starting at distinct offsets (for example when
+        // batch_size is a multiple of thread count) do not hit the same groups
+        // in lockstep.
         while (true) {
             const size_t step = sequential_idx_++;
-            const size_t group = step % num_groups_;
             const size_t offset = (step / num_groups_) % stride_;
+            const size_t group =
+                (step % num_groups_ + (offset * num_groups_) / stride_) %
+                num_groups_;
             const size_t idx = group * stride_ + offset;
             if (idx < num_keys_) {
                 return idx;
@@ -1681,6 +1689,97 @@ bool RunVerifySelfTest() {
                     stats.GetMaxLatency() == 50.0,
                 "reservoir stats")) {
         return false;
+    }
+
+    // Verify NextScattered bijection (including partial tail group) and
+    // multi-thread bucket spread when batch_size is a multiple of thread count.
+    {
+        constexpr size_t kPartialKeys = 100;
+        constexpr size_t kStride = 16;
+        KeyIndexGenerator partial_gen(kPartialKeys, AccessPattern::SCATTERED,
+                                      1.0, 42, kStride);
+        std::vector<bool> seen(kPartialKeys, false);
+        for (size_t i = 0; i < kPartialKeys; ++i) {
+            const size_t idx = partial_gen.Next();
+            if (!expect(idx < kPartialKeys && !seen[idx],
+                        "scattered partial bijection")) {
+                return false;
+            }
+            seen[idx] = true;
+        }
+    }
+    {
+        // BenchConcurrentLoad shape: T=4, B=16, ops=16 -> 64 groups.
+        constexpr size_t kThreads = 4;
+        constexpr size_t kBatch = 16;
+        constexpr size_t kOps = 16;
+        constexpr size_t kTotalKeys = kThreads * kOps * kBatch;
+        std::vector<bool> seen_keys(kTotalKeys, false);
+        std::unordered_set<size_t> op0_groups;
+        for (size_t t = 0; t < kThreads; ++t) {
+            const size_t start_step = t * kOps * kBatch;
+            KeyIndexGenerator gen_t(kTotalKeys, AccessPattern::SCATTERED, 1.0,
+                                    42 + t, kBatch, start_step);
+            for (size_t op = 0; op < kOps; ++op) {
+                for (size_t i = 0; i < kBatch; ++i) {
+                    const size_t idx = gen_t.Next();
+                    if (!expect(idx < kTotalKeys && !seen_keys[idx],
+                                "scattered concurrent disjoint")) {
+                        return false;
+                    }
+                    seen_keys[idx] = true;
+                    if (op == 0) {
+                        op0_groups.insert(idx / kBatch);
+                    }
+                }
+            }
+        }
+        if (!expect(op0_groups.size() == kThreads * kBatch,
+                    "scattered T=4 B=16 spread")) {
+            return false;
+        }
+    }
+    {
+        // BenchConcurrentLoad shape: T=16, B=32, ops=20 -> 320 groups.
+        constexpr size_t kThreads = 16;
+        constexpr size_t kBatch = 32;
+        constexpr size_t kOps = 20;
+        constexpr size_t kTotalKeys = kThreads * kOps * kBatch;
+        std::unordered_set<size_t> op0_groups;
+        for (size_t t = 0; t < kThreads; ++t) {
+            const size_t start_step = t * kOps * kBatch;
+            KeyIndexGenerator gen_t(kTotalKeys, AccessPattern::SCATTERED, 1.0,
+                                    42 + t, kBatch, start_step);
+            for (size_t i = 0; i < kBatch; ++i) {
+                op0_groups.insert(gen_t.Next() / kBatch);
+            }
+        }
+        if (!expect(op0_groups.size() == kThreads * kOps,
+                    "scattered T=16 B=32 spread")) {
+            return false;
+        }
+    }
+    {
+        // BenchMixedRW default thread/batch shape: R=8, W=2, B=32, ops=100.
+        constexpr size_t kReaders = 8;
+        constexpr size_t kWriters = 2;
+        constexpr size_t kBatch = 32;
+        constexpr size_t kOps = 100;
+        constexpr size_t kInitialKeys =
+            kOps * kBatch * (kReaders + kWriters) / 2;
+        std::unordered_set<size_t> op0_groups;
+        for (size_t t = 0; t < kReaders; ++t) {
+            const size_t start_step = (t * kInitialKeys) / kReaders;
+            KeyIndexGenerator gen_t(kInitialKeys, AccessPattern::SCATTERED, 1.0,
+                                    42 + t, kBatch, start_step);
+            for (size_t i = 0; i < kBatch; ++i) {
+                op0_groups.insert(gen_t.Next() / kBatch);
+            }
+        }
+        if (!expect(op0_groups.size() == kReaders * kBatch,
+                    "scattered mixed_rw R=8 B=32 spread")) {
+            return false;
+        }
     }
 
     std::cout << "Verify self-test passed\n";
@@ -2117,7 +2216,7 @@ size_t VerifyReadbackPattern(mooncake::StorageBackendInterface& backend,
                              size_t num_ops, size_t batch_size,
                              size_t value_size, const std::string& context,
                              size_t stamped_slot_count = 0,
-                             bool verify_all = false) {
+                             bool verify_all = false, size_t key_offset = 0) {
     if (!FLAGS_verify) return 0;
 
     std::unordered_map<std::string, mooncake::Slice> load_batch;
@@ -2139,7 +2238,7 @@ size_t VerifyReadbackPattern(mooncake::StorageBackendInterface& backend,
         load_batch.clear();
         unique_keys.clear();
         for (size_t i = 0; i < batch_size; ++i) {
-            const size_t key_idx = key_gen.Next();
+            const size_t key_idx = key_offset + key_gen.Next();
             const size_t slot = unique_keys.size();
             auto [it, inserted] = load_batch.emplace(
                 keys.Get(key_idx),
@@ -2613,8 +2712,9 @@ void BenchBatchLoad(BackendType type, const std::string& roots, size_t capacity,
     auto backend = OpenBackend(type, storage_path, capacity);
     if (!backend) return;
 
-    size_t total_ops = warmup_operations + num_operations;
-    size_t total_keys = total_ops * batch_size;
+    const size_t warmup_keys = warmup_operations * batch_size;
+    const size_t measured_keys = num_operations * batch_size;
+    const size_t total_keys = warmup_keys + measured_keys;
     size_t aligned_size = AlignUp(value_size, kAlignment);
 
     // === PRE-ALLOCATE EVERYTHING ===
@@ -2675,63 +2775,35 @@ void BenchBatchLoad(BackendType type, const std::string& roots, size_t capacity,
     auto& thread_stats = stats.GetStats();
     thread_stats.Reserve(num_operations);
 
-    KeyIndexGenerator key_gen(total_keys, pattern, FLAGS_zipf_skew,
-                              /*seed=*/42, /*stride=*/batch_size);
-    KeyIndexGenerator::State measured_start_state = key_gen.SaveState();
-    bool timer_started = false;
-
-    for (size_t op = 0; op < total_ops; ++op) {
-        bool is_warmup = (op < warmup_operations);
-        if (op == warmup_operations) {
-            measured_start_state = key_gen.SaveState();
-        }
-
-        // === SETUP OUTSIDE TIMED REGION ===
-        // Build load request using reusable container, deduplicating repeated
-        // keys sampled by uniform/zipf so throughput counts submitted bytes.
+    // Warmup reads [0, warmup_keys) sequentially so non-sequential measured
+    // patterns (especially scattered under fadvise_dontneed) do not pre-warm
+    // the measured [warmup_keys, total_keys) buckets before timing starts.
+    for (size_t op = 0; op < warmup_operations; ++op) {
         batch.ClearLoad();
-        size_t unique_count = 0;
         for (size_t i = 0; i < batch_size; ++i) {
-            const size_t key_idx = key_gen.Next();
-            auto [it, inserted] = batch.load_batch.emplace(
+            const size_t key_idx = op * batch_size + i;
+            batch.load_batch.emplace(
                 keys.Get(key_idx),
-                mooncake::Slice{read_buffers.Get(unique_count), value_size});
-            if (inserted) {
-                batch.key_indices[unique_count++] = key_idx;
-            }
+                mooncake::Slice{read_buffers.Get(i), value_size});
+            batch.key_indices[i] = key_idx;
         }
 
-        if (is_warmup && FLAGS_verify_warmup_all && FLAGS_verify) {
-            for (size_t i = 0; i < unique_count; ++i) {
+        if (FLAGS_verify_warmup_all && FLAGS_verify) {
+            for (size_t i = 0; i < batch_size; ++i) {
                 std::memset(read_buffers.Get(i), 0xA5,
                             read_buffers.BufferSize());
             }
         }
 
-        // Start timer right before first measured op
-        if (!is_warmup && !timer_started) {
-            stats.StartTimer();
-            timer_started = true;
-        }
-
-        // === TIMED REGION - ONLY THE ACTUAL OPERATION ===
-        auto start = std::chrono::steady_clock::now();
         auto result = backend->BatchLoad(batch.load_batch);
-        auto end = std::chrono::steady_clock::now();
-        // === END TIMED REGION ===
-
-        if (!is_warmup) {
-            double latency_ms =
-                std::chrono::duration<double, std::milli>(end - start).count();
-            thread_stats.RecordIO(result.has_value(), latency_ms,
-                                  batch.load_batch.size() * value_size);
-        } else if (!result) {
+        if (!result) {
             LOG(ERROR) << "Warmup read failed: " << result.error();
             g_io_failed = true;
             return;
-        } else if (FLAGS_verify_warmup_all && FLAGS_verify) {
+        }
+        if (FLAGS_verify_warmup_all && FLAGS_verify) {
             // Verify all warmup ops inline: they run before the timer starts.
-            for (size_t i = 0; i < unique_count; ++i) {
+            for (size_t i = 0; i < batch_size; ++i) {
                 const size_t key_idx = batch.key_indices[i];
                 const auto& slice = batch.load_batch.at(keys.Get(key_idx));
                 if (slice.size != value_size ||
@@ -2749,13 +2821,51 @@ void BenchBatchLoad(BackendType type, const std::string& roots, size_t capacity,
         }
     }
 
+    KeyIndexGenerator key_gen(measured_keys, pattern, FLAGS_zipf_skew,
+                              /*seed=*/42, /*stride=*/batch_size);
+    const KeyIndexGenerator::State measured_start_state = key_gen.SaveState();
+
+    for (size_t op = 0; op < num_operations; ++op) {
+        // === SETUP OUTSIDE TIMED REGION ===
+        // Build load request using reusable container, deduplicating repeated
+        // keys sampled by uniform/zipf so throughput counts submitted bytes.
+        batch.ClearLoad();
+        size_t unique_count = 0;
+        for (size_t i = 0; i < batch_size; ++i) {
+            const size_t key_idx = warmup_keys + key_gen.Next();
+            auto [it, inserted] = batch.load_batch.emplace(
+                keys.Get(key_idx),
+                mooncake::Slice{read_buffers.Get(unique_count), value_size});
+            if (inserted) {
+                batch.key_indices[unique_count++] = key_idx;
+            }
+        }
+
+        // Start timer right before first measured op
+        if (op == 0) {
+            stats.StartTimer();
+        }
+
+        // === TIMED REGION - ONLY THE ACTUAL OPERATION ===
+        auto start = std::chrono::steady_clock::now();
+        auto result = backend->BatchLoad(batch.load_batch);
+        auto end = std::chrono::steady_clock::now();
+        // === END TIMED REGION ===
+
+        double latency_ms =
+            std::chrono::duration<double, std::milli>(end - start).count();
+        thread_stats.RecordIO(result.has_value(), latency_ms,
+                              batch.load_batch.size() * value_size);
+    }
+
     stats.StopTimer();
 
     // === VERIFICATION AFTER THE MEASURED PHASE ===
     key_gen.RestoreState(measured_start_state);
     thread_stats.checksum_failures += VerifyReadbackPattern(
         *backend, keys, gen, read_buffers, key_gen, num_operations, batch_size,
-        value_size, "BatchLoad", /*stamped_slot_count=*/batch_size);
+        value_size, "BatchLoad", /*stamped_slot_count=*/batch_size,
+        /*verify_all=*/false, /*key_offset=*/warmup_keys);
     stats.Finalize();
 
     // Final verification check

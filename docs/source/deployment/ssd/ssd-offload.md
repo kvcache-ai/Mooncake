@@ -734,13 +734,19 @@ backends default to two writers. Readers and writers use separate keys.
 Pass `--duration_sec=T` (`> 0`, default `0`) to run all `mixed_rw` readers and
 writers over a shared time-bounded window instead of a fixed `--num_operations`
 per thread, avoiding a solo tail when readers and writers run at different
-speeds; in duration mode writers generate monotonically increasing keys above
-the pre-populated read set, total **logical payload** bytes (`value_size`,
-including pre-populated keys, excluding keys, metadata, and backend alignment
-padding such as aligned Bucket writes) are bounded by `--capacity_gb`, so leave
-disk headroom for backend overhead. The run fails if the logical payload budget is exhausted, if a
-backend I/O error stops the run early, or if an enabled reader or writer group
-executes zero operations. Pass `--write_rate_mbps=R` (`> 0`,
+speeds. Even in duration mode, `--num_operations` still sizes the pre-populated
+read set (`num_operations * batch_size * (read_threads + write_threads) / 2`
+keys; with default `num_operations=1000`, `batch_size=32`, `value_size=128 KiB`,
+`read_threads=8`, and `write_threads=2`, pre-population uses ~19.53 GiB of the
+default 20 GiB `--capacity_gb`), so reduce `--num_operations` or increase
+`--capacity_gb` to leave room for writers and backend overhead. In duration
+mode writers generate monotonically increasing keys above the pre-populated read
+set, and total **logical payload** bytes (`value_size`, including pre-populated
+keys, excluding keys, metadata, and backend alignment padding such as aligned
+Bucket writes) are bounded by `--capacity_gb`. The run fails if the logical
+payload budget is exhausted, if a backend I/O error stops the run early, or if
+an enabled reader or writer group executes zero operations. Pass
+`--write_rate_mbps=R` (`> 0`,
 default `0` = unlimited) to pace aggregate write throughput evenly across
 writer threads in `mixed_rw`, `offload`, or `concurrent_offload`
 (`--duration_sec` is only supported with `mixed_rw`, `--write_rate_mbps` is not

@@ -681,6 +681,38 @@ class StorageBackendBenchTest(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stdout)
                     self.assertIn(f"Pattern: {pattern}", result.stdout)
 
+        # Warmup in load reads [0, warmup_keys) sequentially and measures
+        # scattered over the disjoint [warmup_keys, total_keys) range.
+        scattered_warm = self.bench(
+            "bucket",
+            "load",
+            extra=(
+                "--pattern=scattered",
+                "--cache_mode=fadvise_dontneed",
+                "--warmup_operations=2",
+                "--num_operations=3",
+                "--batch_size=4",
+                "--verify_rate=2",
+            ),
+        )
+        self.assertEqual(scattered_warm.returncode, 0, scattered_warm.stdout)
+        self.assertIn("Pattern: scattered", scattered_warm.stdout)
+
+        # Multi-threaded scattered where batch_size is a multiple of thread count
+        # verifies cleanly across rotated bucket groups.
+        scattered_mt = self.bench(
+            "bucket",
+            "concurrent_load",
+            extra=(
+                "--pattern=scattered",
+                "--num_threads=4",
+                "--batch_size=4",
+                "--num_operations=4",
+            ),
+        )
+        self.assertEqual(scattered_mt.returncode, 0, scattered_mt.stdout)
+        self.assertIn("Pattern: scattered", scattered_mt.stdout)
+
         # High-skew zipf must not go out of bounds and must count distinct keys only.
         zipf_load = self.bench(
             "bucket",
