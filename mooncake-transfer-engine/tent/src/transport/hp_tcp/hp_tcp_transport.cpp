@@ -65,9 +65,9 @@ Status NeedsRefresh(const std::string& message) {
 // thread. The text is the whole input of `decode`, so an entry never goes
 // stale.
 template <typename Attr>
-Status DecodeOnce(const std::string& encoded,
-                  Status (*decode)(const std::string&, Attr*),
-                  std::shared_ptr<const Attr>* attr) {
+Status GetOrDecodeAttr(const std::string& encoded,
+                       Status (*decode)(const std::string&, Attr*),
+                       std::shared_ptr<const Attr>* attr) {
     constexpr size_t kMaxDecoded = 1024;
     thread_local std::unordered_map<std::string, std::shared_ptr<const Attr>>
         decoded;
@@ -572,9 +572,9 @@ Status HighPerformanceTcpTransport::planTask(
             if (endpoint_it == segment->getMemory().transport_attrs.end()) {
                 return NeedsRefresh("HP TCP endpoint metadata is missing");
             }
-            Status decoded = DecodeOnce(endpoint_it->second,
-                                        DecodeHighPerformanceTcpEndpointAttr,
-                                        &endpoint_attr);
+            Status decoded = GetOrDecodeAttr(
+                endpoint_it->second, DecodeHighPerformanceTcpEndpointAttr,
+                &endpoint_attr);
             if (!decoded.ok()) {
                 return NeedsRefresh("HP TCP endpoint metadata is incompatible");
             }
@@ -587,9 +587,9 @@ Status HighPerformanceTcpTransport::planTask(
             if (registration_it == buffer->transport_attrs.end()) {
                 return NeedsRefresh("HP TCP buffer registration is missing");
             }
-            decoded =
-                DecodeOnce(registration_it->second,
-                           DecodeHighPerformanceTcpBufferAttr, &buffer_attr);
+            decoded = GetOrDecodeAttr(registration_it->second,
+                                      DecodeHighPerformanceTcpBufferAttr,
+                                      &buffer_attr);
             if (!decoded.ok()) {
                 return NeedsRefresh("HP TCP buffer metadata is incompatible");
             }
