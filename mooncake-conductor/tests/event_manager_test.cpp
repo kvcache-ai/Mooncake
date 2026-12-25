@@ -2940,6 +2940,45 @@ TEST(RegistrationLifecycle, MooncakeUnregisterCleansEndpointBindings) {
 }
 
 TEST(RegistrationLifecycle,
+     DrainedSharedPublisherDoesNotBlockNewContextProfile) {
+    EventManager manager({}, 0);
+    const auto engine_a = VllmService("engine-a", "default", 0, 4);
+    auto engine_b = VllmService("engine-b", "tenant-b", 0, 4);
+    engine_b.model_name = engine_a.model_name;
+    const auto pool = MooncakeService(engine_a);
+    ASSERT_TRUE(EventManagerTestPeer::Register(manager, engine_a).first);
+    ASSERT_TRUE(EventManagerTestPeer::Register(manager, engine_b).first);
+    ASSERT_TRUE(EventManagerTestPeer::Register(manager, pool).first);
+    auto pool_handler = EventManagerTestPeer::HandlerFor(
+        manager,
+        MakeServiceKey(pool.instance_id, pool.tenant_id, pool.dp_rank));
+    ASSERT_NE(pool_handler, nullptr);
+    const auto tokens = Sequence(1, 4);
+    const auto prefix_b =
+        ProjectedFor(ContextFor(engine_b), TestProfile(), tokens).front();
+    ASSERT_TRUE(
+        DispatchMooncake(*pool_handler, pool,
+                         {MooncakeStored(engine_b, prefix_b.value, "pool-b")})
+            .empty());
+
+    const auto removed_engine = EventManagerTestPeer::Unsubscribe(
+        manager, engine_b.instance_id, engine_b.tenant_id, engine_b.dp_rank);
+    ASSERT_TRUE(removed_engine.first) << removed_engine.second;
+    ASSERT_TRUE(removed_engine.second.empty());
+    const auto removed_pool = EventManagerTestPeer::Unsubscribe(
+        manager, pool.instance_id, pool.tenant_id, pool.dp_rank);
+    ASSERT_TRUE(removed_pool.first) << removed_pool.second;
+    ASSERT_TRUE(removed_pool.second.empty());
+
+    auto retry = engine_b;
+    retry.hash_profile = TestProfile("1");
+    const auto registered = EventManagerTestPeer::Register(manager, retry);
+    ASSERT_TRUE(registered.first) << registered.second;
+    EXPECT_TRUE(registered.second.empty());
+    EXPECT_EQ(manager.GetIndexer()->GetGlobalView().context_count, 2);
+}
+
+TEST(RegistrationLifecycle,
      CleanupFailureQuarantinesBindingsAndEndpointUntilRetry) {
     EventManager manager({}, 0);
     const auto engine = VllmService("engine", "default", 0, 4);
