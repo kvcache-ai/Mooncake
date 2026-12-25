@@ -83,7 +83,8 @@ uint64_t OpLogManager::append(OpType type, const std::string& key,
         ErrorCode err = oplog_store_->write_op_log(entry, sync);
         if (err != ErrorCode::OK) {
             LOG(WARNING) << "Failed to write OpLog to store, sequence_id="
-                         << seq << ", but entry is in memory buffer";
+                         << seq
+                         << ", but entry is in memory buffer, error=" << err;
         }
     }
 
@@ -117,6 +118,9 @@ ErrorCode OpLogManager::persist_entry(const OpLogEntry& entry,
     auto store = oplog_store_;
     lock.unlock();
     if (!store) {
+        LOG_EVERY_N(ERROR, 100)
+            << "OpLogManager::persist_entry missing store, sequence_id="
+            << entry.sequence_id << ", error=" << ErrorCode::INTERNAL_ERROR;
         return ErrorCode::INTERNAL_ERROR;
     }
     return store->write_op_log(entry, sync);
@@ -129,6 +133,10 @@ tl::expected<uint64_t, ErrorCode> OpLogManager::append_and_persist(
     OpLogEntry entry = allocate_entry(type, key, payload);
     ErrorCode err = persist_entry(entry, sync);
     if (err != ErrorCode::OK) {
+        LOG_EVERY_N(ERROR, 100)
+            << "OpLogManager::append_and_persist failed, sequence_id="
+            << entry.sequence_id << ", op_type=" << static_cast<int>(type)
+            << ", sync=" << sync << ", error=" << err;
         return tl::make_unexpected(err);
     }
     return entry.sequence_id;
@@ -145,12 +153,17 @@ tl::expected<uint64_t, ErrorCode> OpLogManager::read_latest_op_log_sequence_id()
     auto store = oplog_store_;
     lock.unlock();
     if (!store) {
+        LOG_EVERY_N(ERROR, 100)
+            << __func__
+            << ": missing OpLog store, error=" << ErrorCode::INTERNAL_ERROR;
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
 
     uint64_t sequence_id = 0;
     ErrorCode err = store->get_latest_sequence_id(sequence_id);
     if (err != ErrorCode::OK) {
+        LOG_EVERY_N(ERROR, 100)
+            << __func__ << ": failed to read OpLog sequence, error=" << err;
         return tl::make_unexpected(err);
     }
     return sequence_id;
@@ -162,12 +175,17 @@ OpLogManager::get_local_committed_sequence_id() const {
     auto store = oplog_store_;
     lock.unlock();
     if (!store) {
+        LOG_EVERY_N(ERROR, 100)
+            << __func__
+            << ": missing OpLog store, error=" << ErrorCode::INTERNAL_ERROR;
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
 
     uint64_t sequence_id = 0;
     ErrorCode err = store->get_local_committed_sequence_id(sequence_id);
     if (err != ErrorCode::OK) {
+        LOG_EVERY_N(ERROR, 100)
+            << __func__ << ": failed to read OpLog sequence, error=" << err;
         return tl::make_unexpected(err);
     }
     return sequence_id;
@@ -211,10 +229,16 @@ ErrorCode OpLogManager::set_initial_sequence_id(uint64_t sequence_id) {
         uint64_t local_committed = 0;
         auto err = store->get_local_committed_sequence_id(local_committed);
         if (err != ErrorCode::OK) {
+            LOG(ERROR) << "Cannot initialize OpLog sequence, failed to read "
+                          "local committed sequence, requested="
+                       << sequence_id << ", error=" << err;
             return err;
         }
         err = store->get_latest_sequence_id(persisted_latest);
         if (err != ErrorCode::OK) {
+            LOG(ERROR) << "Cannot initialize OpLog sequence, failed to read "
+                          "latest sequence, requested="
+                       << sequence_id << ", error=" << err;
             return err;
         }
         if (local_committed != persisted_latest) {

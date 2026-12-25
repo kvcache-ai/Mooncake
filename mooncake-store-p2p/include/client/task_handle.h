@@ -1,5 +1,6 @@
 #pragma once
 
+#include <exception>
 #include <memory>
 
 #include <glog/logging.h>
@@ -36,10 +37,14 @@ inline async_simple::coro::Lazy<tl::expected<V, ErrorCode>> AwaitExpectedFuture(
     try {
         co_return co_await std::move(fut).via(ex);
     } catch (const std::exception& e) {
-        LOG(ERROR) << "AwaitExpectedFuture exception: " << e.what();
+        LOG_EVERY_N(ERROR, 100)
+            << "AwaitExpectedFuture failed, error=" << ErrorCode::INTERNAL_ERROR
+            << ": " << e.what();
         co_return tl::unexpected(ErrorCode::INTERNAL_ERROR);
     } catch (...) {
-        LOG(ERROR) << "AwaitExpectedFuture unknown exception";
+        LOG_EVERY_N(ERROR, 100)
+            << "AwaitExpectedFuture unknown exception, error="
+            << ErrorCode::INTERNAL_ERROR;
         co_return tl::unexpected(ErrorCode::INTERNAL_ERROR);
     }
 }
@@ -83,7 +88,20 @@ class CallableTaskHandle : public TaskHandle<V> {
               std::make_unique<Wrapper<std::decay_t<F>>>(std::forward<F>(fn))) {
     }
 
-    tl::expected<V, ErrorCode> wait() override { return impl_->invoke(); }
+    tl::expected<V, ErrorCode> wait() override {
+        try {
+            return impl_->invoke();
+        } catch (const std::exception& e) {
+            LOG_EVERY_N(ERROR, 100)
+                << "CallableTaskHandle::wait failed, error="
+                << ErrorCode::INTERNAL_ERROR << ": " << e.what();
+        } catch (...) {
+            LOG_EVERY_N(ERROR, 100)
+                << "CallableTaskHandle::wait unknown exception, error="
+                << ErrorCode::INTERNAL_ERROR;
+        }
+        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+    }
 
     template <typename F>
     static std::unique_ptr<CallableTaskHandle<V>> create(F&& fn) {
@@ -121,10 +139,14 @@ class FutureHandle : public TaskHandle<V> {
         try {
             return std::move(future_).get();
         } catch (const std::exception& e) {
-            LOG(ERROR) << "FutureHandle::Wait exception: " << e.what();
+            LOG_EVERY_N(ERROR, 100)
+                << "FutureHandle::wait failed, error="
+                << ErrorCode::INTERNAL_ERROR << ": " << e.what();
             return tl::unexpected(ErrorCode::INTERNAL_ERROR);
         } catch (...) {
-            LOG(ERROR) << "FutureHandle::Wait unknown exception";
+            LOG_EVERY_N(ERROR, 100)
+                << "FutureHandle::wait unknown exception, error="
+                << ErrorCode::INTERNAL_ERROR;
             return tl::unexpected(ErrorCode::INTERNAL_ERROR);
         }
     }

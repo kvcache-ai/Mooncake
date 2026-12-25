@@ -53,14 +53,22 @@ tl::expected<void, ErrorCode> MigrationEngine::execute(
     if (expired()) return note_expired();
 
     if (request.destination_tiler == UUID{0, 0}) {
-        LOG(ERROR) << "A migration command needs a destination tier";
+        LOG_EVERY_N(ERROR, 100)
+            << "Missing migration destination, key=" << request.key
+            << ", source=" << request.source_tiler
+            << ", error=" << ErrorCode::INVALID_PARAMS;
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     TilerManager* source = tilers_->find(request.source_tiler);
     TilerManager* destination = tilers_->find(request.destination_tiler);
     if (source == nullptr || destination == nullptr) return note_stale();
-    if (source == destination)
+    if (source == destination) {
+        LOG_EVERY_N(ERROR, 100)
+            << "Migration source equals destination, key=" << request.key
+            << ", tier=" << request.source_tiler
+            << ", error=" << ErrorCode::INVALID_PARAMS;
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
 
     // Staleness check 1: the identity may already be gone.
     auto registration = request.registration.lock();
@@ -102,8 +110,15 @@ tl::expected<void, ErrorCode> MigrationEngine::execute(
             source->notify_deleted(*registration, request.source_block_id,
                                    size_bytes);
             if (callbacks_ && callbacks_->remove_replica) {
-                (void)callbacks_->remove_replica(registration->key(),
-                                                 source->id());
+                auto removed = callbacks_->remove_replica(registration->key(),
+                                                          source->id());
+                if (!removed) {
+                    LOG_EVERY_N(WARNING, 100)
+                        << "Replica removal notification failed after "
+                           "migration, key="
+                        << registration->key() << ", tier=" << source->id()
+                        << ", error=" << removed.error();
+                }
             }
             if (movement_observer_)
                 movement_observer_(source->id(), destination->id());
@@ -214,8 +229,11 @@ tl::expected<void, ErrorCode> MigrationEngine::execute(
             auto added = callbacks_->add_replica(registration->key(),
                                                  destination->id(), size_bytes);
             if (!added) {
-                LOG(WARNING) << "add-replica callback failed after migrating "
-                             << registration->key();
+                LOG_EVERY_N(WARNING, 100)
+                    << "Replica addition notification failed after migration, "
+                       "key="
+                    << registration->key() << ", tier=" << destination->id()
+                    << ", error=" << added.error();
             }
         }
         if (request.kind == MovementKind::MIGRATE &&
@@ -223,9 +241,11 @@ tl::expected<void, ErrorCode> MigrationEngine::execute(
             auto removed =
                 callbacks_->remove_replica(registration->key(), source->id());
             if (!removed) {
-                LOG(WARNING) << "remove-replica callback failed after "
-                                "migrating "
-                             << registration->key();
+                LOG_EVERY_N(WARNING, 100)
+                    << "Replica removal notification failed after migration, "
+                       "key="
+                    << registration->key() << ", tier=" << source->id()
+                    << ", error=" << removed.error();
             }
         }
     }
@@ -287,6 +307,15 @@ std::vector<tl::expected<void, ErrorCode>> MigrationEngine::execute_batch(
                 ++stats_.retries;
             }
             results[i] = execute(request);
+        }
+        // A stale proposal is expected when another operation moved the block.
+        if (!results[i] && results[i].error() != ErrorCode::OBJECT_NOT_FOUND) {
+            LOG_EVERY_N(ERROR, 100)
+                << "Migration failed, key=" << request.key
+                << ", source=" << request.source_tiler
+                << ", destination=" << request.destination_tiler
+                << ", bytes=" << request.length
+                << ", error=" << results[i].error();
         }
     }
     return results;

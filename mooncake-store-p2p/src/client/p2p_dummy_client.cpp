@@ -162,7 +162,12 @@ int DummyClient::register_shm_via_ipc_(const ShmHelper::ShmSegment* shm,
     }
 
     auto connection = p2p_uds::Connect(ipc_socket_path_);
-    if (connection.fd() < 0) return -1;
+    if (connection.fd() < 0) {
+        LOG_EVERY_N(ERROR, 100)
+            << "Dummy SHM registration could not connect, client_id="
+            << client_id_ << ", bytes=" << shm->requested_size << ", rc=-1";
+        return -1;
+    }
 
     ShmRegisterRequest req;
     req.client_id_first = client_id_.first;
@@ -174,6 +179,9 @@ int DummyClient::register_shm_via_ipc_(const ShmHelper::ShmSegment* shm,
     int status = -1;
     if (!connection.send_registration(shm->fd, req) ||
         !connection.receive_status(status)) {
+        LOG_EVERY_N(ERROR, 100)
+            << "Dummy SHM registration exchange failed, client_id="
+            << client_id_ << ", bytes=" << shm->requested_size << ", rc=-1";
         return -1;
     }
 
@@ -209,7 +217,9 @@ int DummyClient::setup(DummyClientConfig& config) {
         try {
             base_addr = shm_helper_->allocate(config.local_buffer_size);
         } catch (const std::exception& e) {
-            LOG(ERROR) << "Failed to allocate shared memory: " << e.what();
+            LOG(ERROR) << "Failed to allocate Dummy shared memory, client_id="
+                       << client_id_ << ", bytes=" << config.local_buffer_size
+                       << ", rc=-1: " << e.what();
             connected_ = false;
             deployment_mode_ = DeploymentMode::UNKNOWN;
             return -1;
@@ -254,7 +264,8 @@ int DummyClient::setup(DummyClientConfig& config) {
         }
         ping_thread_ = std::thread([this] { ping_thread_main_(); });
     } catch (const std::exception& e) {
-        LOG(ERROR) << "Failed to start Dummy heartbeat: " << e.what();
+        LOG(ERROR) << "Failed to start Dummy heartbeat, client_id="
+                   << client_id_ << ", rc=-1: " << e.what();
         if (tear_down_all() != 0) {
             LOG(ERROR) << "Failed to roll back Dummy heartbeat startup";
         }
@@ -373,7 +384,9 @@ uint64_t DummyClient::alloc_from_mem_pool(size_t size) {
         void* addr = shm_helper_->allocate(size);
         return reinterpret_cast<uint64_t>(addr);
     } catch (const std::exception& e) {
-        LOG(ERROR) << "Failed to allocate from mem pool: " << e.what();
+        LOG_EVERY_N(ERROR, 100)
+            << "Failed to allocate from Dummy memory pool, bytes=" << size
+            << ": " << e.what();
         return 0;
     }
 }
@@ -574,6 +587,8 @@ std::vector<int64_t> DummyClient::batch_get_into(
 int DummyClient::put_from_with_metadata(
     const std::string& key, void* buffer, void* metadata_buffer, size_t size,
     size_t metadata_size, const std::optional<WriteConfig>& config) {
+    LOG_EVERY_N(ERROR, 100)
+        << __func__ << ": unsupported on DummyClient, key=" << key << ", rc=-1";
     return -1;
 }
 
@@ -582,6 +597,11 @@ std::vector<int> DummyClient::batch_put_from_multi_buffers(
     const std::vector<std::vector<void*>>& all_buffer_ptrs,
     const std::vector<std::vector<size_t>>& all_sizes,
     const std::optional<WriteConfig>& config) {
+    if (!keys.empty()) {
+        LOG_EVERY_N(ERROR, 100)
+            << __func__ << ": unsupported on DummyClient, keys=" << keys.size()
+            << ", rc=-1";
+    }
     std::vector<int> vec(keys.size(), -1);
     return vec;
 }
@@ -591,6 +611,11 @@ std::vector<int> DummyClient::batch_get_into_multi_buffers(
     const std::vector<std::vector<void*>>& all_buffer_ptrs,
     const std::vector<std::vector<size_t>>& all_sizes,
     bool aggregate_same_segment_task, const std::optional<ReadConfig>& config) {
+    if (!keys.empty()) {
+        LOG_EVERY_N(ERROR, 100)
+            << __func__ << ": unsupported on DummyClient, keys=" << keys.size()
+            << ", rc=-1";
+    }
     std::vector<int> vec(keys.size(), -1);
     return vec;
 }

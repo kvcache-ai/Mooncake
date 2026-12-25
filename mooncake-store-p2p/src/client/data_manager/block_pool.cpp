@@ -217,6 +217,14 @@ class DramBlockPoolState final : public BlockPoolState {
         // then fall through the rest: this is the pool's own placement and
         // failover, invisible above.
         const size_t arena_count = arenas_.size();
+        if (arena_count == 0) {
+            LOG_EVERY_N(ERROR, 100)
+                << "DramBlockPool::allocate has no arenas, pool_id=" << pool_id_
+                << ", size=" << size
+                << ", error=" << ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+            return tl::make_unexpected(
+                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        }
         const size_t start =
             next_arena_.fetch_add(1, std::memory_order_relaxed) % arena_count;
         for (size_t i = 0; i < arena_count; ++i) {
@@ -383,9 +391,11 @@ class DramBlockPoolState final : public BlockPoolState {
             char* memory = nullptr;
             try {
                 memory = new char[config.capacity_bytes];
-            } catch (const std::bad_alloc&) {
+            } catch (const std::bad_alloc& e) {
                 LOG(ERROR) << "Failed to allocate " << config.capacity_bytes
-                           << " bytes for a DRAM arena";
+                           << " bytes for a DRAM arena, error="
+                           << ErrorCode::NO_AVAILABLE_HANDLE << ": "
+                           << e.what();
                 return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
             }
             arena->memory = std::unique_ptr<char[], std::function<void(char*)>>(
@@ -397,10 +407,12 @@ class DramBlockPoolState final : public BlockPoolState {
                 reinterpret_cast<uint64_t>(arena->memory.get()),
                 config.capacity_bytes, config.allocator_init_capacity,
                 config.allocator_max_capacity);
-        } catch (const std::bad_alloc&) {
+        } catch (const std::bad_alloc& e) {
             LOG(ERROR)
                 << "Failed to reserve DRAM allocator metadata, max_nodes="
-                << config.allocator_max_capacity;
+                << config.allocator_max_capacity
+                << ", error=" << ErrorCode::NO_AVAILABLE_HANDLE << ": "
+                << e.what();
             return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
         }
         if (!arena->allocator) {
@@ -561,7 +573,10 @@ struct SSDDevice {
     size_t used_bytes = 0;
 
     ~SSDDevice() {
-        if (fd >= 0) ::close(fd);
+        if (fd >= 0 && ::close(fd) != 0) {
+            PLOG(ERROR) << "Failed to close SSD device " << file_path
+                        << ", error=" << ErrorCode::INTERNAL_ERROR;
+        }
     }
 };
 
@@ -610,6 +625,14 @@ class SSDBlockPoolState final : public BlockPoolState {
         const size_t padded = size + alignment - 1;
 
         const size_t device_count = devices_.size();
+        if (device_count == 0) {
+            LOG_EVERY_N(ERROR, 100)
+                << "SSDBlockPool::allocate has no devices, pool_id=" << pool_id_
+                << ", size=" << size
+                << ", error=" << ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+            return tl::make_unexpected(
+                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        }
         const size_t start =
             next_device_.fetch_add(1, std::memory_order_relaxed) % device_count;
         for (size_t i = 0; i < device_count; ++i) {
@@ -768,11 +791,16 @@ class SSDBlockPoolState final : public BlockPoolState {
         // manage overlapping extents, including for direct C++ pool callers.
         struct stat identity;
         if (::fstat(device->fd, &identity) != 0) {
+            PLOG(ERROR) << "Failed to stat SSD device " << device->file_path
+                        << ", error=" << ErrorCode::FILE_OPEN_FAIL;
             return tl::make_unexpected(ErrorCode::FILE_OPEN_FAIL);
         }
         for (const auto& existing : devices_) {
             struct stat other;
             if (::fstat(existing->fd, &other) != 0) {
+                PLOG(ERROR)
+                    << "Failed to stat SSD device " << existing->file_path
+                    << ", error=" << ErrorCode::FILE_OPEN_FAIL;
                 return tl::make_unexpected(ErrorCode::FILE_OPEN_FAIL);
             }
             if (identity.st_dev == other.st_dev &&
@@ -798,10 +826,12 @@ class SSDBlockPoolState final : public BlockPoolState {
             device->allocator = offset_allocator::OffsetAllocator::create(
                 /*base=*/0, config.capacity_bytes,
                 config.allocator_init_capacity, config.allocator_max_capacity);
-        } catch (const std::bad_alloc&) {
+        } catch (const std::bad_alloc& e) {
             LOG(ERROR) << "Failed to reserve SSD allocator metadata for "
                        << config.file_path
-                       << ", max_nodes=" << config.allocator_max_capacity;
+                       << ", max_nodes=" << config.allocator_max_capacity
+                       << ", error=" << ErrorCode::NO_AVAILABLE_HANDLE << ": "
+                       << e.what();
             return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
         }
         if (!device->allocator) {

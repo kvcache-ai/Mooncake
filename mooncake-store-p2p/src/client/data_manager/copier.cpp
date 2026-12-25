@@ -357,10 +357,14 @@ std::vector<CopyResult> Copier::batch_copy(
 tl::expected<void, ErrorCode> CopierRegistry::register_copier(
     std::unique_ptr<Copier> copier) {
     if (frozen_) {
-        LOG(ERROR) << "CopierRegistry is frozen; register during Init only";
+        LOG(ERROR) << "CopierRegistry::register_copier after freeze, error="
+                   << ErrorCode::INVALID_PARAMS;
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     if (copier == nullptr) {
+        LOG(ERROR)
+            << "CopierRegistry::register_copier received a null copier, error="
+            << ErrorCode::INVALID_PARAMS;
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     copiers_.push_back(std::move(copier));

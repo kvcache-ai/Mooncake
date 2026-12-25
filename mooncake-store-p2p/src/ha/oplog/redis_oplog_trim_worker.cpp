@@ -120,7 +120,8 @@ ErrorCode RedisOpLogTrimWorker::start() {
     if (err != ErrorCode::OK) {
         LOG(ERROR) << "RedisOpLogTrimWorker: invalid configuration"
                    << ", cluster_id=" << config_.cluster_id
-                   << ", redis_endpoint=" << config_.redis_endpoint;
+                   << ", redis_endpoint=" << config_.redis_endpoint
+                   << ", error=" << err;
         return err;
     }
 
@@ -327,6 +328,9 @@ ErrorCode RedisOpLogTrimWorker::trim_once_() {
 
     auto ctx = CreateRedisConnection(config_);
     if (!ctx) {
+        LOG_EVERY_N(ERROR, 100)
+            << "Redis OpLog trim connection failed, cluster="
+            << config_.cluster_id << ", error=" << ErrorCode::INTERNAL_ERROR;
         return ErrorCode::INTERNAL_ERROR;
     }
 

@@ -269,8 +269,9 @@ auto P2PMasterService::get_read_route_by_regex(std::string_view regex_pattern)
         pattern =
             std::regex(std::string(regex_pattern), std::regex::ECMAScript);
     } catch (const std::regex_error& e) {
-        LOG(ERROR) << "Invalid regex pattern: " << regex_pattern
-                   << ", error: " << e.what();
+        LOG_EVERY_N(ERROR, 100)
+            << __func__ << ": invalid regex, pattern=" << regex_pattern
+            << ", error=" << ErrorCode::INVALID_PARAMS << ": " << e.what();
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
@@ -355,8 +356,9 @@ auto P2PMasterService::remove_by_regex(std::string_view regex_pattern)
         pattern = std::regex(regex_pattern.begin(), regex_pattern.end(),
                              std::regex::ECMAScript);
     } catch (const std::regex_error& error) {
-        LOG(ERROR) << "Invalid regex pattern: " << regex_pattern
-                   << ", error: " << error.what();
+        LOG_EVERY_N(ERROR, 100)
+            << __func__ << ": invalid regex, pattern=" << regex_pattern
+            << ", error=" << ErrorCode::INVALID_PARAMS << ": " << error.what();
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
@@ -452,6 +454,7 @@ tl::expected<uint64_t, ErrorCode>
 P2PMasterService::read_latest_op_log_sequence_id() const {
     auto* manager = get_op_log_manager();
     if (manager == nullptr) {
+        // Primary heartbeat also samples progress when OpLog is disabled.
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
     return manager->read_latest_op_log_sequence_id();
@@ -461,6 +464,10 @@ tl::expected<uint64_t, ErrorCode>
 P2PMasterService::get_local_committed_op_log_sequence_id() const {
     auto* manager = get_op_log_manager();
     if (manager == nullptr) {
+        LOG_EVERY_N(ERROR, 100)
+            << __func__
+            << ": OpLog manager unavailable, view_version=" << view_version_
+            << ", error=" << ErrorCode::INTERNAL_ERROR;
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
     return manager->get_local_committed_sequence_id();
@@ -559,12 +566,20 @@ P2PMasterService::export_local_committed_metadata_for_standby(
     uint64_t local_committed_sequence_id) const {
     auto* manager = get_op_log_manager();
     if (manager == nullptr) {
+        LOG_EVERY_N(ERROR, 100)
+            << __func__
+            << ": OpLog manager unavailable, view_version=" << view_version_
+            << ", error=" << ErrorCode::INTERNAL_ERROR;
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
 
     auto entries =
         manager->get_buffered_entries_after(local_committed_sequence_id);
     if (!entries.has_value()) {
+        LOG_EVERY_N(ERROR, 100)
+            << "Standby export failed to read buffered OpLog entries after "
+               "sequence_id="
+            << local_committed_sequence_id << ", error=" << entries.error();
         return tl::make_unexpected(entries.error());
     }
 
@@ -650,6 +665,11 @@ auto P2PMasterService::register_client(const P2PRegisterClientRequest& req)
         for (const auto& segment : req.segments) {
             auto mounted = mount_segment(segment, req.client_id);
             if (!mounted.has_value()) {
+                LOG_EVERY_N(ERROR, 100)
+                    << "Failed to reconcile segment on client re-registration, "
+                       "client_id="
+                    << req.client_id << ", segment_id=" << segment.id
+                    << ", error=" << mounted.error();
                 return tl::make_unexpected(mounted.error());
             }
         }

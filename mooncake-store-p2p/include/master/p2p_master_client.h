@@ -170,7 +170,8 @@ class P2PMasterClient final {
 
         if (!pool) {
             LOG(ERROR) << "P2P master RPC pool is not initialized: "
-                       << RpcNameTraits<ServiceMethod>::value;
+                       << RpcNameTraits<ServiceMethod>::value
+                       << ", error=" << ErrorCode::RPC_FAIL;
             co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
         }
 
@@ -181,12 +182,17 @@ class P2PMasterClient final {
                     config, std::forward<Args>(args)...);
             });
         if (!ret.has_value()) {
-            LOG(ERROR) << "Client not available";
+            LOG_EVERY_N(ERROR, 100) << "Master RPC client unavailable, method="
+                                    << RpcNameTraits<ServiceMethod>::value
+                                    << ", error=" << ErrorCode::RPC_FAIL;
             co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
         }
         auto result = co_await std::move(ret.value());
         if (!result) {
-            LOG(ERROR) << "RPC call failed: " << result.error().msg;
+            LOG_EVERY_N(ERROR, 100) << "Master RPC failed, method="
+                                    << RpcNameTraits<ServiceMethod>::value
+                                    << ", error=" << ErrorCode::RPC_FAIL << ": "
+                                    << result.error().msg;
             co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
         }
         if (metrics_) {
@@ -218,7 +224,8 @@ class P2PMasterClient final {
 
         if (!pool) {
             LOG(ERROR) << "P2P master RPC pool is not initialized: "
-                       << RpcNameTraits<ServiceMethod>::value;
+                       << RpcNameTraits<ServiceMethod>::value
+                       << ", error=" << ErrorCode::RPC_FAIL;
             return std::vector<tl::expected<ResultType, ErrorCode>>(
                 input_size, tl::make_unexpected(ErrorCode::RPC_FAIL));
         }
@@ -234,14 +241,20 @@ class P2PMasterClient final {
                             std::forward<Args>(args)...);
                     });
                 if (!ret.has_value()) {
-                    LOG(ERROR) << "Client not available";
+                    LOG_EVERY_N(ERROR, 100)
+                        << "Master RPC client unavailable, method="
+                        << RpcNameTraits<ServiceMethod>::value
+                        << ", error=" << ErrorCode::RPC_FAIL;
                     co_return std::vector<tl::expected<ResultType, ErrorCode>>(
                         input_size, tl::make_unexpected(ErrorCode::RPC_FAIL));
                 }
                 auto result = co_await std::move(ret.value());
                 if (!result) {
-                    LOG(ERROR)
-                        << "Batch RPC call failed: " << result.error().msg;
+                    LOG_EVERY_N(ERROR, 100)
+                        << "Master batch RPC failed, method="
+                        << RpcNameTraits<ServiceMethod>::value
+                        << ", error=" << ErrorCode::RPC_FAIL << ": "
+                        << result.error().msg;
                     std::vector<tl::expected<ResultType, ErrorCode>>
                         error_results;
                     error_results.reserve(input_size);
@@ -304,10 +317,12 @@ class P2PMasterClient final {
         } catch (const std::exception& e) {
             LOG(ERROR) << "P2P master RPC threw: "
                        << RpcNameTraits<ServiceMethod>::value
-                       << ", what=" << e.what();
+                       << ", what=" << e.what()
+                       << ", error=" << ErrorCode::INTERNAL_ERROR;
         } catch (...) {
             LOG(ERROR) << "P2P master RPC threw unknown: "
-                       << RpcNameTraits<ServiceMethod>::value;
+                       << RpcNameTraits<ServiceMethod>::value
+                       << ", error=" << ErrorCode::INTERNAL_ERROR;
         }
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }

@@ -23,7 +23,7 @@
 #include <async_simple/coro/SyncAwait.h>
 
 #include "client_buffer.h"
-#include "data_manager/data_manager_test_helper.h"
+#include "data_manager/drain_test_helper.h"
 #include "client/data_manager_types.h"
 #include "transfer_engine.h"
 #include "common/types.h"
@@ -1702,7 +1702,7 @@ class DataManagerEvictionContractTest : public DataManagerContractTest {
             if (!put_(prefix + std::to_string(i), payload).has_value()) break;
             ++written;
         }
-        dm_().drain_for_test_();
+        DrainDataManagerForTest(dm_());
         return written;
     }
 };
@@ -1739,7 +1739,7 @@ TEST_F(DataManagerEvictionContractTest, SurvivorsRemainReadableAfterReclaim) {
         }
         ++rounds_written;
     }
-    dm_().drain_for_test_();
+    DrainDataManagerForTest(dm_());
     ASSERT_GT(rounds_written, 0U);
 
     for (size_t i = 0; i < written; ++i) {
@@ -1775,14 +1775,14 @@ TEST_F(DataManagerEvictionContractTest, ReadKeysOutliveUnreadOnesUnderReclaim) {
         auto got = get_("evict_warm", BLOCK);
         ASSERT_TRUE(got.has_value()) << ToString(got.error());
     }
-    dm_().drain_for_test_();
+    DrainDataManagerForTest(dm_());
 
     // Just enough pressure to force a handful of demotions. Filling harder
     // would push both keys off the fast tier and the comparison would say
     // nothing.
     const size_t written = fill_fast_tier_(BLOCK, 14, "evict_pressure_");
     ASSERT_GT(written, 0U);
-    dm_().drain_for_test_();
+    DrainDataManagerForTest(dm_());
 
     const UUID fast = dram_tier_id_();
     EXPECT_TRUE(dm_().exist("evict_warm", fast))

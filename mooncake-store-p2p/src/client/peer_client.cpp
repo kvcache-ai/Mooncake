@@ -29,6 +29,9 @@ tl::expected<void, ErrorCode> PeerClient::connect(const std::string& endpoint) {
 async_simple::coro::Lazy<tl::expected<void, ErrorCode>>
 PeerClient::async_read_remote_data(const RemoteReadRequest& request) {
     if (!client_pool_) {
+        LOG_EVERY_N(ERROR, 100)
+            << __func__ << ": peer pool unavailable, endpoint=" << endpoint_
+            << ", key=" << request.key << ", error=" << ErrorCode::RPC_FAIL;
         co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
     }
 
@@ -55,6 +58,9 @@ PeerClient::async_read_remote_data(const RemoteReadRequest& request) {
 async_simple::coro::Lazy<tl::expected<UUID, ErrorCode>>
 PeerClient::async_write_remote_data(const RemoteWriteRequest& request) {
     if (!client_pool_) {
+        LOG_EVERY_N(ERROR, 100)
+            << __func__ << ": peer pool unavailable, endpoint=" << endpoint_
+            << ", key=" << request.key << ", error=" << ErrorCode::RPC_FAIL;
         co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
     }
 
@@ -81,6 +87,9 @@ PeerClient::async_write_remote_data(const RemoteWriteRequest& request) {
 async_simple::coro::Lazy<tl::expected<PreWriteResponse, ErrorCode>>
 PeerClient::async_pre_write(const PreWriteRequest& request) {
     if (!client_pool_) {
+        LOG_EVERY_N(ERROR, 100)
+            << __func__ << ": peer pool unavailable, endpoint=" << endpoint_
+            << ", key=" << request.key << ", error=" << ErrorCode::RPC_FAIL;
         co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
     }
 
@@ -105,6 +114,9 @@ PeerClient::async_pre_write(const PreWriteRequest& request) {
 async_simple::coro::Lazy<tl::expected<void, ErrorCode>>
 PeerClient::async_write_commit(const WriteCommitRequest& request) {
     if (!client_pool_) {
+        LOG_EVERY_N(ERROR, 100)
+            << __func__ << ": peer pool unavailable, endpoint=" << endpoint_
+            << ", key=" << request.key << ", error=" << ErrorCode::RPC_FAIL;
         co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
     }
 
@@ -131,6 +143,9 @@ PeerClient::async_write_commit(const WriteCommitRequest& request) {
 async_simple::coro::Lazy<tl::expected<void, ErrorCode>>
 PeerClient::async_write_revoke(const WriteRevokeRequest& request) {
     if (!client_pool_) {
+        LOG_EVERY_N(ERROR, 100)
+            << __func__ << ": peer pool unavailable, endpoint=" << endpoint_
+            << ", key=" << request.key << ", error=" << ErrorCode::RPC_FAIL;
         co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
     }
 
@@ -157,6 +172,9 @@ PeerClient::async_write_revoke(const WriteRevokeRequest& request) {
 async_simple::coro::Lazy<tl::expected<PinKeyResponse, ErrorCode>>
 PeerClient::async_pin_key(const PinKeyRequest& request) {
     if (!client_pool_) {
+        LOG_EVERY_N(ERROR, 100)
+            << __func__ << ": peer pool unavailable, endpoint=" << endpoint_
+            << ", key=" << request.key << ", error=" << ErrorCode::RPC_FAIL;
         co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
     }
 
@@ -181,6 +199,9 @@ PeerClient::async_pin_key(const PinKeyRequest& request) {
 async_simple::coro::Lazy<tl::expected<void, ErrorCode>>
 PeerClient::async_un_pin_key(const UnPinKeyRequest& request) {
     if (!client_pool_) {
+        LOG_EVERY_N(ERROR, 100)
+            << __func__ << ": peer pool unavailable, endpoint=" << endpoint_
+            << ", key=" << request.key << ", error=" << ErrorCode::RPC_FAIL;
         co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
     }
 

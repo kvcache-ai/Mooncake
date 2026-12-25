@@ -3,11 +3,10 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <exception>
 #include <limits>
 #include <mutex>
-#include <new>
 #include <shared_mutex>
-#include <stdexcept>
 #include <string_view>
 #include <unordered_map>
 #include <utility>
@@ -115,9 +114,17 @@ class OrderedBlockIndex : public BlockIndex {
                 shard.indexed_bytes += entry->block.size_bytes;
             }
             return ImmutableBlock(std::move(entry));
-        } catch (const std::bad_alloc&) {
+        } catch (const std::exception& e) {
+            LOG_EVERY_N(ERROR, 100)
+                << "BlockIndex::insert failed, tiler=" << tiler_id_
+                << ", key=" << registration.key()
+                << ", error=" << ErrorCode::INTERNAL_ERROR << ": " << e.what();
             return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
-        } catch (const std::length_error&) {
+        } catch (...) {
+            LOG_EVERY_N(ERROR, 100)
+                << "BlockIndex::insert unknown exception, tiler=" << tiler_id_
+                << ", key=" << registration.key()
+                << ", error=" << ErrorCode::INTERNAL_ERROR;
             return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
         }
     }
@@ -536,13 +543,16 @@ tl::expected<std::unique_ptr<BlockIndex>, ErrorCode> CreateBlockIndex(
                 break;
         }
         return index;
-    } catch (const std::bad_alloc& e) {
-        LOG(ERROR) << "Failed to allocate " << config.type
-                   << " block index for " << tiler_id << ": " << e.what();
+    } catch (const std::exception& e) {
+        LOG(ERROR) << "CreateBlockIndex failed, type=" << config.type
+                   << ", tiler=" << tiler_id
+                   << ", error=" << ErrorCode::INTERNAL_ERROR << ": "
+                   << e.what();
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
-    } catch (const std::length_error& e) {
-        LOG(ERROR) << "Invalid " << config.type << " block index size for "
-                   << tiler_id << ": " << e.what();
+    } catch (...) {
+        LOG(ERROR) << "CreateBlockIndex unknown exception, type=" << config.type
+                   << ", tiler=" << tiler_id
+                   << ", error=" << ErrorCode::INTERNAL_ERROR;
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
 }

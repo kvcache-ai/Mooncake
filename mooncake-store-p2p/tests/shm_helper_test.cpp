@@ -3,6 +3,7 @@
 
 #include <gtest/gtest.h>
 
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -47,6 +48,53 @@ TEST(ShmHelperTest, AllocateFindFree) {
     EXPECT_EQ(h->free(p), 0);
     EXPECT_EQ(h->get_shm(p), nullptr);
     EXPECT_EQ(h->free(p), -1);  // freeing an unknown address fails
+}
+
+TEST(ShmHelperTest, FreeRetriesOnlyUnmapAfterFailure) {
+    auto* h = ShmHelper::get_instance();
+    void* p = h->allocate(4096);
+    auto segment = h->get_shm(p);
+    ASSERT_NE(segment, nullptr);
+    ASSERT_GE(segment->fd, 0);
+
+    // Linux rejects zero-length munmap without changing the mapping.
+    const auto size = segment->size;
+    segment->size = 0;
+    EXPECT_EQ(h->free(p), -1);
+    segment->size = size;
+    EXPECT_EQ(segment->fd, -1);
+    EXPECT_EQ(h->get_shm(p), segment);
+
+    // A new allocation may already own the old descriptor number.
+    void* next = h->allocate(4096);
+    auto other = h->get_shm(next);
+    ASSERT_NE(other, nullptr);
+    EXPECT_EQ(h->free(p), 0);
+    EXPECT_EQ(h->get_shm(p), nullptr);
+    EXPECT_NE(fcntl(other->fd, F_GETFD), -1);
+    EXPECT_EQ(h->free(next), 0);
+}
+
+TEST(ShmHelperTest, CleanupRetainsOnlyFailedMappingsForRetry) {
+    auto* h = ShmHelper::get_instance();
+    void* p = h->allocate(4096);
+    void* other = h->allocate(4096);
+    auto segment = h->get_shm(p);
+    ASSERT_NE(segment, nullptr);
+
+    const auto size = segment->size;
+    segment->size = 0;
+    EXPECT_FALSE(h->cleanup());
+    segment->size = size;
+    EXPECT_EQ(h->get_shms().size(), 1u);
+    EXPECT_EQ(segment->fd, -1);
+    EXPECT_EQ(h->get_shm(p), segment);
+    EXPECT_EQ(h->get_shm(other), nullptr);
+
+    EXPECT_TRUE(h->cleanup());
+    EXPECT_TRUE(h->get_shms().empty());
+    EXPECT_EQ(segment->base_addr, nullptr);
+    EXPECT_TRUE(h->cleanup());
 }
 
 TEST(ShmHelperTest, ParallelPrefaultLargeSegment) {

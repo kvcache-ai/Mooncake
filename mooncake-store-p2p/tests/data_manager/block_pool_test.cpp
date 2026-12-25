@@ -342,6 +342,16 @@ TEST_F(BlockPoolTest, DramReportsAnAddressEvenWithoutATransferEngine) {
 // Configuration
 // ---------------------------------------------------------------------------
 
+TEST_F(BlockPoolTest, DramPoolRejectsAllocationBeforeInit) {
+    DramBlockPool pool(DramBlockPoolConfig{{Arena(ARENA_CAPACITY)}}, nullptr);
+    auto rejected = pool.allocate(TEST_BLOCK_SIZE, 0);
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+
+    ASSERT_TRUE(pool.init().has_value());
+    EXPECT_TRUE(pool.allocate(TEST_BLOCK_SIZE, 0).has_value());
+}
+
 TEST_F(BlockPoolTest, InvalidArenaConfigurationIsRejectedAtInit) {
     EXPECT_EQ(InitErrorOf({}), ErrorCode::INVALID_PARAMS);
     EXPECT_EQ(InitErrorOf({Arena(0)}), ErrorCode::INVALID_PARAMS);
@@ -1121,6 +1131,17 @@ TEST_F(BlockPoolTest, SsdUsageAccountingIsExactWhenAlignmentsDiffer) {
         ASSERT_TRUE(block.has_value()) << "iteration " << i;
     }
     EXPECT_EQ(pool->usage(), 0u) << "usage drifted across allocate/free cycles";
+}
+
+TEST_F(BlockPoolTest, SsdPoolRejectsAllocationBeforeInit) {
+    SSDBlockPool pool(
+        SSDBlockPoolConfig{{ssd_device_("init.data", ARENA_CAPACITY)}});
+    auto rejected = pool.allocate(TEST_BLOCK_SIZE, 0);
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+
+    ASSERT_TRUE(pool.init().has_value());
+    EXPECT_TRUE(pool.allocate(TEST_BLOCK_SIZE, 0).has_value());
 }
 
 TEST_F(BlockPoolTest, InvalidSsdConfigurationIsRejected) {

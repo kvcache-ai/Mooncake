@@ -256,10 +256,11 @@ ErrorCode P2PMasterClient::connect(const std::string& master_addr) {
         return ErrorCode::OK;
     } catch (const std::exception& e) {
         LOG(ERROR) << "P2P master connection setup threw, address="
-                   << master_addr << ", what=" << e.what();
+                   << master_addr << ", what=" << e.what()
+                   << ", error=" << ErrorCode::INTERNAL_ERROR;
     } catch (...) {
         LOG(ERROR) << "P2P master connection setup threw unknown, address="
-                   << master_addr;
+                   << master_addr << ", error=" << ErrorCode::INTERNAL_ERROR;
     }
     client_addr_param_.clear();
     return ErrorCode::INTERNAL_ERROR;
@@ -363,15 +364,20 @@ P2PMasterClient::batch_get_read_route(const std::vector<std::string_view>& keys,
     auto result = invoke_rpc_<&P2PMasterRpcService::batch_get_read_route,
                               P2PBatchGetReadRouteResponse>(req);
     if (!result.has_value()) {
-        LOG(ERROR) << "BatchGetReadRoute RPC failed: "
-                   << ToString(result.error());
+        LOG_EVERY_N(ERROR, 100)
+            << "BatchGetReadRoute RPC failed, keys=" << keys.size()
+            << ", error=" << result.error();
         return std::vector<
             tl::expected<std::vector<P2PRouteDescriptor>, ErrorCode>>(
             keys.size(), tl::make_unexpected(result.error()));
     }
     if (result->responses.size() != keys.size() ||
         result->error_codes.size() != keys.size()) {
-        LOG(ERROR) << "BatchGetReadRoute RPC returned inconsistent result";
+        LOG_EVERY_N(ERROR, 100)
+            << "BatchGetReadRoute RPC returned inconsistent result, keys="
+            << keys.size() << ", responses=" << result->responses.size()
+            << ", error_codes=" << result->error_codes.size()
+            << ", error=" << ErrorCode::RPC_FAIL;
         return std::vector<
             tl::expected<std::vector<P2PRouteDescriptor>, ErrorCode>>(
             keys.size(), tl::make_unexpected(ErrorCode::RPC_FAIL));

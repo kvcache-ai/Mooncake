@@ -16,7 +16,7 @@
 #include <async_simple/coro/SyncAwait.h>
 
 #include "common/network.h"
-#include "data_manager_test_helper.h"
+#include "drain_test_helper.h"
 #include "common/utils.h"
 
 namespace mooncake {
@@ -208,7 +208,7 @@ TEST_P(DataManagerTransferTest, ReverseWriteOwnsTargetUntilTransferDrains) {
         clock_->advance(1001ms);
         if (GetParam() == LeaseState::SCANNED ||
             GetParam() == LeaseState::REPLACED) {
-            manager_->drain_for_test_();
+            DrainDataManagerForTest(*manager_);
         }
         // The expiry scanner may drop the claim, but must not own the block
         // being written by TE. Its usage cannot disappear before completion.

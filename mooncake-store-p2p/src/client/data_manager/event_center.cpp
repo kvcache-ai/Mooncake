@@ -65,8 +65,11 @@ const char* ToString(QueuePushResult result) {
 tl::expected<void, ErrorCode> ValidateEventCenterConfig(
     const EventCenterConfig& config) {
     if (config.shard_count == 0 || config.event_queue_capacity == 0) {
-        LOG(ERROR) << "events.shard_count and events.event_queue_capacity "
-                      "must both be greater than zero";
+        LOG(ERROR)
+            << "EventCenter requires positive shard count and queue capacity"
+            << ", shard_count=" << config.shard_count
+            << ", event_queue_capacity=" << config.event_queue_capacity
+            << ", error=" << ErrorCode::INVALID_PARAMS;
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     return {};
@@ -98,24 +101,30 @@ EventCenter::~EventCenter() { stop(EventCenterStopMode::CANCEL); }
 tl::expected<void, ErrorCode> EventCenter::register_consumer(
     EventConsumer* consumer) {
     if (started_.load(std::memory_order_acquire)) {
-        LOG(ERROR) << "EventCenter consumers are frozen once it has started";
+        LOG(ERROR) << "EventCenter::register_consumer after start, error="
+                   << ErrorCode::INVALID_PARAMS;
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     if (consumer == nullptr) {
+        LOG(ERROR)
+            << "EventCenter::register_consumer received a null consumer, error="
+            << ErrorCode::INVALID_PARAMS;
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     Subscription subscription = consumer->subscription_info();
     if (subscription.event_mask == 0) {
-        LOG(ERROR) << "EventConsumer '" << subscription.name
-                   << "' subscribes to nothing";
+        LOG(ERROR) << "EventCenter::register_consumer empty event mask, name="
+                   << subscription.name
+                   << ", error=" << ErrorCode::INVALID_PARAMS;
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     for (const auto& slot : consumers_) {
         if (slot->subscription.name == subscription.name) {
             // Names are metric labels; two consumers sharing one would merge
             // their counters and make both unreadable.
-            LOG(ERROR) << "Duplicate EventConsumer name '" << subscription.name
-                       << "'";
+            LOG(ERROR) << "EventCenter::register_consumer duplicate name="
+                       << subscription.name
+                       << ", error=" << ErrorCode::INVALID_PARAMS;
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
     }

@@ -116,7 +116,9 @@ ErrorCode P2PHotStandbyService::start(
     auto probe_store = create_reader_store_();
     if (!probe_store || probe_store->get_trimmed_sequence_id(
                             trimmed_sequence_id) != ErrorCode::OK) {
-        LOG(ERROR) << "P2PHotStandbyService: failed to read trim horizon";
+        LOG(ERROR)
+            << "P2PHotStandbyService: failed to read trim horizon, cluster="
+            << config_.cluster_id << ", error=" << ErrorCode::INTERNAL_ERROR;
         state_machine_.process_event(StandbyEvent::FATAL_ERROR);
         return ErrorCode::INTERNAL_ERROR;
     }
@@ -193,7 +195,9 @@ ErrorCode P2PHotStandbyService::start(
     }
     auto latest_err = probe_store->get_latest_sequence_id(initial_sync_target);
     if (latest_err != ErrorCode::OK) {
-        LOG(ERROR) << "P2PHotStandbyService: failed to get initial sync target";
+        LOG(ERROR) << "P2PHotStandbyService: failed to get initial sync "
+                      "target, cluster="
+                   << config_.cluster_id << ", error=" << latest_err;
         state_machine_.process_event(StandbyEvent::FATAL_ERROR);
         return latest_err;
     }
@@ -252,7 +256,8 @@ ErrorCode P2PHotStandbyService::start(
             LOG(ERROR) << "P2PHotStandbyService: initial sync timed out"
                        << ", target_sequence_id=" << initial_sync_target
                        << ", applied_sequence_id="
-                       << get_local_last_applied_sequence_id_locked_();
+                       << get_local_last_applied_sequence_id_locked_()
+                       << ", error=" << ErrorCode::INTERNAL_ERROR;
             state_machine_.process_event(StandbyEvent::FATAL_ERROR);
             reset_oplog_following_locked_();
             return ErrorCode::INTERNAL_ERROR;
@@ -292,7 +297,8 @@ ErrorCode P2PHotStandbyService::start_oplog_following_locked_(
     if (!watcher_oplog_store_) {
         LOG_EVERY_N(WARNING, 50)
             << "P2PHotStandbyService: failed to create reader store"
-            << ", cluster_id=" << config_.cluster_id;
+            << ", cluster_id=" << config_.cluster_id
+            << ", error=" << ErrorCode::INTERNAL_ERROR;
         return ErrorCode::INTERNAL_ERROR;
     }
 
@@ -302,7 +308,8 @@ ErrorCode P2PHotStandbyService::start_oplog_following_locked_(
     if (!oplog_change_notifier_) {
         LOG_EVERY_N(WARNING, 50)
             << "P2PHotStandbyService: failed to create OpLogChangeNotifier"
-            << ", cluster_id=" << config_.cluster_id;
+            << ", cluster_id=" << config_.cluster_id
+            << ", error=" << ErrorCode::INTERNAL_ERROR;
         return ErrorCode::INTERNAL_ERROR;
     }
 
@@ -323,7 +330,8 @@ ErrorCode P2PHotStandbyService::start_oplog_following_locked_(
     }
 
     LOG_EVERY_N(WARNING, 50)
-        << "P2PHotStandbyService: failed to start OpLogReplicator";
+        << "P2PHotStandbyService: failed to start OpLogReplicator, error="
+        << ErrorCode::INTERNAL_ERROR;
     return ErrorCode::INTERNAL_ERROR;
 }
 
@@ -473,7 +481,9 @@ ErrorCode P2PHotStandbyService::final_catch_up_for_promotion_locked_(
     uint64_t current_applied_seq_id) {
     auto catch_up_store = create_reader_store_();
     if (!catch_up_store) {
-        LOG(ERROR) << "P2PHotStandbyService: failed to create catch-up store";
+        LOG(ERROR)
+            << "P2PHotStandbyService: failed to create catch-up store, error="
+            << ErrorCode::INTERNAL_ERROR;
         return ErrorCode::INTERNAL_ERROR;
     }
 
@@ -516,7 +526,8 @@ ErrorCode P2PHotStandbyService::final_catch_up_for_promotion_locked_(
                        << ", failed_sequence_id="
                        << oplog_applier_->get_failed_sequence_id()
                        << ", failed_op_type="
-                       << oplog_applier_->get_failed_op_type();
+                       << oplog_applier_->get_failed_op_type()
+                       << ", error=" << ErrorCode::INTERNAL_ERROR;
             return ErrorCode::INTERNAL_ERROR;
         }
         oplog_applier_->confirm_missing_sequence_ids(FindMissingSequenceIds(
@@ -785,7 +796,8 @@ ErrorCode P2PHotStandbyService::resync_from_snapshot_locked_() {
             << ", cluster_id=" << config_.cluster_id
             << ", catch_up_target=" << catch_up_target
             << ", applied_sequence_id="
-            << get_local_last_applied_sequence_id_locked_();
+            << get_local_last_applied_sequence_id_locked_()
+            << ", error=" << ErrorCode::INTERNAL_ERROR;
         reset_oplog_following_locked_();
         HAMetricManager::instance().inc_p2p_snapshot_resync_failures();
         return ErrorCode::INTERNAL_ERROR;

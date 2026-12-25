@@ -120,7 +120,8 @@ auto P2PClientManager::get_client_snapshot(
     auto clients = build_client_list_(strategy);
     if (!clients) {
         LOG(WARNING) << "fail to get client snapshot"
-                     << ", strategy=" << strategy;
+                     << ", strategy=" << strategy
+                     << ", error=" << ErrorCode::INTERNAL_ERROR;
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
     return std::move(*clients);
@@ -133,7 +134,8 @@ auto P2PClientManager::for_each_client(P2PClientSelectionStrategy strategy,
     auto clients = build_client_list_(strategy);
     if (!clients) {
         LOG(WARNING) << "fail to get client iterator"
-                     << ", strategy=" << strategy;
+                     << ", strategy=" << strategy
+                     << ", error=" << ErrorCode::INTERNAL_ERROR;
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
     for (const auto& client : *clients) {
@@ -290,16 +292,14 @@ auto P2PClientManager::register_client(const P2PRegisterClientRequest& req)
               << ", segments=" << req.segments.size();
     if (req.ip_address.empty()) {
         LOG(ERROR) << "RegisterClient(P2P): rejected, empty ip_address"
-                   << ", client_id=" << req.client_id;
-        LOG(WARNING) << "RegisterClient: register request failed"
-                     << ", client_id=" << client_id;
+                   << ", client_id=" << req.client_id
+                   << ", error=" << ErrorCode::INVALID_PARAMS;
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     if (req.rpc_port == 0) {
         LOG(ERROR) << "RegisterClient(P2P): rejected, invalid rpc_port=0"
-                   << ", client_id=" << req.client_id;
-        LOG(WARNING) << "RegisterClient: register request failed"
-                     << ", client_id=" << client_id;
+                   << ", client_id=" << req.client_id
+                   << ", error=" << ErrorCode::INVALID_PARAMS;
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 

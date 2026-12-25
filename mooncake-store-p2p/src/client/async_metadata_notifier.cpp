@@ -74,11 +74,12 @@ ErrorCode AsyncMetadataNotifier::start_sender_thread_(size_t shard_idx) {
         return ErrorCode::OK;
     } catch (const std::exception& e) {
         LOG(ERROR) << "Failed to start metadata sender, shard=" << shard_idx
-                   << ", what=" << e.what();
+                   << ", what=" << e.what()
+                   << ", error=" << ErrorCode::INTERNAL_ERROR;
     } catch (...) {
         LOG(ERROR)
             << "Failed to start metadata sender: unknown exception, shard="
-            << shard_idx;
+            << shard_idx << ", error=" << ErrorCode::INTERNAL_ERROR;
     }
     return ErrorCode::INTERNAL_ERROR;
 }
@@ -188,7 +189,7 @@ tl::expected<void, ErrorCode> AsyncMetadataNotifier::do_enqueue_(
     if (!running_.load(std::memory_order_acquire)) {
         LOG(WARNING)
             << "AsyncMetadataNotifier has stopped, fail to enqueue key="
-            << op.key;
+            << op.key << ", error=" << ErrorCode::ASYNC_ENQUEUE_FAILED;
         return tl::unexpected(ErrorCode::ASYNC_ENQUEUE_FAILED);
     }
 
@@ -211,7 +212,8 @@ tl::expected<void, ErrorCode> AsyncMetadataNotifier::do_enqueue_(
         });
         if (!ok || !running_.load(std::memory_order_relaxed)) {
             LOG(WARNING) << "AsyncMetadataNotifier: enqueue timeout/shutdown"
-                         << ", key=" << op.key;
+                         << ", key=" << op.key
+                         << ", error=" << ErrorCode::ASYNC_ENQUEUE_FAILED;
             return tl::unexpected(ErrorCode::ASYNC_ENQUEUE_FAILED);
         }
     }

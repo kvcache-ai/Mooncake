@@ -584,6 +584,10 @@ class MooncakeStorePyWrapper {
                 tensor, tp_size, split_dim,
                 [this, &key](int rank) { return get_tp_key_name(key, rank); });
             if (!infos.has_value()) {
+                LOG_EVERY_N(ERROR, 100)
+                    << "Failed to prepare TP shards, key=" << key
+                    << ", tp_size=" << tp_size << ", split_dim=" << split_dim
+                    << ", error=" << ErrorCode::INVALID_PARAMS;
                 return ToPyRet(ErrorCode::INVALID_PARAMS);
             }
             auto results = batch_put_tensor_infos_impl(client, tp_keys, *infos,
@@ -594,7 +598,10 @@ class MooncakeStorePyWrapper {
             return 0;
 
         } catch (const std::exception& e) {
-            LOG(ERROR) << "Failed to put tensor with tp: " << e.what();
+            LOG_EVERY_N(ERROR, 100)
+                << "TP tensor put failed, key=" << key
+                << ", tp_size=" << tp_size << ", split_dim=" << split_dim
+                << ", error=" << ErrorCode::INVALID_PARAMS << ": " << e.what();
             return ToPyRet(ErrorCode::INVALID_PARAMS);
         }
     }
@@ -719,6 +726,11 @@ class MooncakeStorePyWrapper {
                 py::object tensor = tensors_list[i];
                 if (tensor.is_none() ||
                     !py::cast<py::tuple>(tensor.attr("shape"))) {
+                    LOG_EVERY_N(ERROR, 100)
+                        << "Invalid tensor in TP batch, index=" << i
+                        << ", key=" << base_keys[i] << ", tp_size=" << tp_size
+                        << ", split_dim=" << split_dim
+                        << ", error=" << ErrorCode::INVALID_PARAMS;
                     final_results[i] = ToPyRet(ErrorCode::INVALID_PARAMS);
                     continue;
                 }
@@ -729,6 +741,11 @@ class MooncakeStorePyWrapper {
                                                        base_keys[i], rank);
                                                });
                 if (!infos.has_value()) {
+                    LOG_EVERY_N(ERROR, 100)
+                        << "Failed to prepare TP shards in batch, index=" << i
+                        << ", key=" << base_keys[i] << ", tp_size=" << tp_size
+                        << ", split_dim=" << split_dim
+                        << ", error=" << ErrorCode::INVALID_PARAMS;
                     final_results[i] = ToPyRet(ErrorCode::INVALID_PARAMS);
                     continue;
                 }
@@ -772,7 +789,10 @@ class MooncakeStorePyWrapper {
             }
 
         } catch (const std::exception& e) {
-            LOG(ERROR) << "Batch put with TP failed: " << e.what();
+            LOG_EVERY_N(ERROR, 100)
+                << "Batch TP tensor put failed, keys=" << base_keys.size()
+                << ", tp_size=" << tp_size << ", split_dim=" << split_dim
+                << ": " << e.what();
         }
 
         return final_results;
@@ -801,7 +821,8 @@ class MooncakeStorePyWrapper {
             safetensors_torch.attr("save_file")(payload, resolved_file_name);
             return 0;
         } catch (const py::python_error& e) {
-            LOG(ERROR) << "Failed to save tensor to safetensor file: "
+            LOG(ERROR) << "Failed to save safetensor, key=" << key
+                       << ", error=" << ErrorCode::INVALID_PARAMS << ": "
                        << e.what();
             return ToPyRet(ErrorCode::INVALID_PARAMS);
         }
@@ -861,8 +882,8 @@ class MooncakeStorePyWrapper {
 
             return tensor;
         } catch (const py::python_error& e) {
-            LOG(ERROR) << "Failed to load tensor from safetensor file: "
-                       << e.what();
+            LOG(ERROR) << "Failed to load safetensor, file=" << file_name
+                       << ": " << e.what();
             return py::none();
         }
     }

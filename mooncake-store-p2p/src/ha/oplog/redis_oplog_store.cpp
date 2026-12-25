@@ -178,7 +178,8 @@ ErrorCode RedisOpLogStore::init() {
     if (latest_reply->type == REDIS_REPLY_STRING &&
         !ParseUint64(std::string(latest_reply->str, latest_reply->len),
                      latest)) {
-        LOG(ERROR) << "RedisOpLogStore::Init: invalid latest value";
+        LOG(ERROR) << "RedisOpLogStore::Init: invalid latest value, key="
+                   << latest_key_ << ", error=" << ErrorCode::INTERNAL_ERROR;
         return ErrorCode::INTERNAL_ERROR;
     }
     HAMetricManager::instance().set_oplog_last_sequence_id(
@@ -904,7 +905,9 @@ ErrorCode RedisOpLogStore::read_op_log_since_with_progress(
     if (latest_reply->type == REDIS_REPLY_STRING &&
         !ParseUint64(std::string(latest_reply->str, latest_reply->len),
                      latest_sequence_id)) {
-        LOG(ERROR) << "RedisOpLogStore::ReadOpLogSince: invalid latest value";
+        LOG(ERROR)
+            << "RedisOpLogStore::ReadOpLogSince: invalid latest value, key="
+            << latest_key_ << ", error=" << ErrorCode::INTERNAL_ERROR;
         return ErrorCode::INTERNAL_ERROR;
     }
     HAMetricManager::instance().set_oplog_last_sequence_id(
@@ -922,7 +925,9 @@ ErrorCode RedisOpLogStore::read_op_log_since_with_progress(
     if (trimmed_reply->type == REDIS_REPLY_STRING &&
         !ParseUint64(std::string(trimmed_reply->str, trimmed_reply->len),
                      trimmed_sequence_id)) {
-        LOG(ERROR) << "RedisOpLogStore::ReadOpLogSince: invalid trimmed value";
+        LOG(ERROR)
+            << "RedisOpLogStore::ReadOpLogSince: invalid trimmed value, key="
+            << trimmed_key_ << ", error=" << ErrorCode::INTERNAL_ERROR;
         return ErrorCode::INTERNAL_ERROR;
     }
 
@@ -1053,7 +1058,9 @@ ErrorCode RedisOpLogStore::get_latest_sequence_id(uint64_t& sequence_id) {
     }
     if (reply->type != REDIS_REPLY_STRING ||
         !ParseUint64(std::string(reply->str, reply->len), sequence_id)) {
-        LOG(ERROR) << "RedisOpLogStore::GetLatestSequenceId: invalid value";
+        LOG(ERROR)
+            << "RedisOpLogStore::GetLatestSequenceId: invalid value, key="
+            << latest_key_ << ", error=" << ErrorCode::INTERNAL_ERROR;
         return ErrorCode::INTERNAL_ERROR;
     }
     HAMetricManager::instance().set_oplog_last_sequence_id(
@@ -1105,7 +1112,9 @@ ErrorCode RedisOpLogStore::get_trimmed_sequence_id(uint64_t& sequence_id) {
     }
     if (reply->type != REDIS_REPLY_STRING ||
         !ParseUint64(std::string(reply->str, reply->len), sequence_id)) {
-        LOG(ERROR) << "RedisOpLogStore::GetTrimmedSequenceId: invalid value";
+        LOG(ERROR)
+            << "RedisOpLogStore::GetTrimmedSequenceId: invalid value, key="
+            << trimmed_key_ << ", error=" << ErrorCode::INTERNAL_ERROR;
         return ErrorCode::INTERNAL_ERROR;
     }
     return ErrorCode::OK;
@@ -1243,7 +1252,9 @@ ErrorCode RedisOpLogStore::get_snapshot_sequence_id(
     }
     if (reply->type != REDIS_REPLY_STRING ||
         !ParseUint64(std::string(reply->str, reply->len), sequence_id)) {
-        LOG(ERROR) << "RedisOpLogStore::GetSnapshotSequenceId: invalid value";
+        LOG(ERROR)
+            << "RedisOpLogStore::GetSnapshotSequenceId: invalid value, key="
+            << key << ", error=" << ErrorCode::INTERNAL_ERROR;
         return ErrorCode::INTERNAL_ERROR;
     }
     return ErrorCode::OK;
@@ -1279,8 +1290,10 @@ ErrorCode RedisOpLogStore::cleanup_op_log_before(uint64_t before_sequence_id) {
         if (latest_reply->type == REDIS_REPLY_STRING &&
             !ParseUint64(std::string(latest_reply->str, latest_reply->len),
                          latest_sequence_id)) {
-            LOG(ERROR)
-                << "RedisOpLogStore::CleanupOpLogBefore: invalid latest value";
+            LOG(ERROR) << "RedisOpLogStore::CleanupOpLogBefore: invalid latest "
+                          "value, key="
+                       << latest_key_
+                       << ", error=" << ErrorCode::INTERNAL_ERROR;
             return ErrorCode::INTERNAL_ERROR;
         }
 
@@ -1297,8 +1310,10 @@ ErrorCode RedisOpLogStore::cleanup_op_log_before(uint64_t before_sequence_id) {
         if (trimmed_reply->type == REDIS_REPLY_STRING &&
             !ParseUint64(std::string(trimmed_reply->str, trimmed_reply->len),
                          trimmed_sequence_id)) {
-            LOG(ERROR)
-                << "RedisOpLogStore::CleanupOpLogBefore: invalid trimmed value";
+            LOG(ERROR) << "RedisOpLogStore::CleanupOpLogBefore: invalid "
+                          "trimmed value, key="
+                       << trimmed_key_
+                       << ", error=" << ErrorCode::INTERNAL_ERROR;
             return ErrorCode::INTERNAL_ERROR;
         }
 

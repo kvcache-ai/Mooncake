@@ -2,6 +2,7 @@
 
 #include "client/p2p_client_config.h"
 #include <csignal>
+#include <glog/logging.h>
 #include <ylt/coro_io/client_pool.hpp>
 #include <ylt/coro_rpc/coro_rpc_client.hpp>
 
@@ -29,6 +30,8 @@ class DummyClient : public PyClient {
     int init_all(const std::string& protocol, const std::string& device_name,
                  size_t mount_segment_size) override {
         // Dummy client does not support real setup
+        LOG_EVERY_N(ERROR, 100)
+            << "DummyClient::init_all is unsupported, rc=-1";
         return -1;
     }
 
