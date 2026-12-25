@@ -159,6 +159,7 @@ enum class ErrorCode : int32_t {
     SHUTTING_DOWN = -1600,  ///< Store is shutting down, rejecting new requests.
     ASYNC_ENQUEUE_FAILED = -1601,  ///< Async metadata notifier enqueue failed
                                    ///< (queue full/stopped).
+    OPERATION_TIMEOUT = -1602,     ///< The operation exceeded its deadline.
 };
 
 int32_t ToInt(ErrorCode error_code) noexcept;

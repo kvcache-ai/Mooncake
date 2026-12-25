@@ -114,7 +114,8 @@ class TilerManager {
 
     /** The deferred half of register_with_handle(defer_notify = true). */
     void notify_registered(const BlockRegistrationHandle& registration,
-                           const BlockId& block_id, size_t size_bytes) const;
+                           const BlockId& block_id, size_t size_bytes,
+                           CommitSource source = CommitSource::UNKNOWN) const;
 
     /** Exact lookup. A registry presence hint is never a substitute. */
     tl::expected<ImmutableBlock, ErrorCode> match(

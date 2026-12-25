@@ -1,3 +1,5 @@
+option(WITH_STORE_P2P_KVCS "Enable the native P2P Peer KVCS SDK backend" OFF)
+
 # Foundations used by both native entry points.
 set(MOONCAKE_STORE_P2P_SHARED_SOURCES
     common/types.cpp
@@ -50,6 +52,8 @@ set(MOONCAKE_STORE_P2P_CLIENT_SOURCES
     client_buffer.cpp
     client/shm_helper.cpp
     client/p2p_client_config_builder.cpp
+    client/p2p_kvcs_driver.cpp
+    client/p2p_kvcs_peer.cpp
     client/p2p_uds_transport.cpp
     client/p2p_client_metric.cpp
     client/peer_client.cpp
@@ -176,6 +180,17 @@ foreach(target mooncake_store_p2p_client_objects
   endif()
 endforeach()
 
+if(WITH_STORE_P2P_KVCS)
+  find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+  target_link_libraries(mooncake_store_p2p_client_objects PRIVATE OpenSSL::Crypto)
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(P2P_KVCS REQUIRED kvcs=1.0.2)
+  target_compile_definitions(mooncake_store_p2p_client_objects
+                             PRIVATE MOONCAKE_P2P_WITH_KVCS)
+  target_include_directories(mooncake_store_p2p_client_objects
+                             PRIVATE ${P2P_KVCS_INCLUDE_DIRS})
+endif()
+
 if(COMMAND mooncake_set_heavy_compile_target)
   mooncake_set_heavy_compile_target(mooncake_store_p2p_master_heavy_objects
                                     mooncake_store_p2p_client_heavy_objects)
@@ -211,6 +226,9 @@ target_link_libraries(
          transfer_engine yalantinglibs::yalantinglibs
   PRIVATE ${ETCD_WRAPPER_LIB} Mooncake::xxhash gflags::gflags
           $<$<PLATFORM_ID:Linux>:numa>)
+if(WITH_STORE_P2P_KVCS)
+  target_link_libraries(mooncake_store_p2p PRIVATE OpenSSL::Crypto ${CMAKE_DL_LIBS})
+endif()
 
 if(STORE_USE_REDIS)
   # Discovery headers consumed by the Store and its callers expose hiredis.

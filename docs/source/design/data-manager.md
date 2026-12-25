@@ -256,3 +256,167 @@ requires DRAM registration with Transfer Engine, which is enabled by default.
 - [DataManager implementation](https://github.com/kvcache-ai/Mooncake/blob/P2P-Mooncake-Store/mooncake-store-p2p/src/client/data_manager.cpp)
 - [Storage components](https://github.com/kvcache-ai/Mooncake/tree/P2P-Mooncake-Store/mooncake-store-p2p/src/client/data_manager)
 - [Component tests](https://github.com/kvcache-ai/Mooncake/tree/P2P-Mooncake-Store/mooncake-store-p2p/tests/data_manager)
+
+### Optional KVCS cold tier
+
+Build with `-DWITH_STORE_P2P=ON -DWITH_STORE_P2P_KVCS=ON` and make
+`kvcs=1.0.2` visible to `pkg-config`. The optional KVCS build also requires
+OpenSSL Crypto. Only opted-in Real Peers need
+`libkvcs.so.1` from SDK 1.0.2 revision `69941ac9` on their loader path.
+The Master and Dummy-only processes do not load the SDK.
+
+Set `kvcs_enabled` in the Real Peer's startup configuration to opt in; it
+is off by default. For example, set `MC_RUNTIME_CONFIG` to
+`{"kvcs_enabled":true}` or add that member to the existing Peer configuration.
+Change the configuration and restart the Real Peer to enable or disable KVCS.
+`GET /kvcs/config` reports the effective state as `{"enabled": ...}`.
+`GET /config` returns only the live read and write configuration, which can be
+posted back to `/config/update`. Including `kvcs_enabled` in that update is
+rejected, even if its value is unchanged. The Master requires no KVCS
+configuration or additional RPCs. Dummy clients keep their existing interface.
+
+All participating Peers use the same backend and `MOONCAKE_KVCS_NAMESPACE`
+(default `default`, up to 64 bytes). `MOONCAKE_KVCS_EFC_SOCKET` defaults to
+`/var/run/kvcs/efc-grpc.sock`. `MOONCAKE_KVCS_MOUNTPOINT_INDEX` defaults to `1`
+and accepts a `uint32` index. Verify that the mount can read and write before
+enabling the tier.
+
+| Variable | Default | Range | Effect |
+| --- | ---: | --- | --- |
+| `MOONCAKE_KVCS_COLD_TIMEOUT_MS` | 100 | 1–30000 | Foreground cold-phase waiting budget across the entire logical request |
+| `MOONCAKE_KVCS_MAX_KEYS_PER_BATCH` | 64 | 1–64 | SDK key slots per GET/PUT ring; also bounds the operation batch sizes |
+| `MOONCAKE_KVCS_READ_KEYS_PER_BATCH` | 1 | 1–MAX | Physical keys per GET batch |
+| `MOONCAKE_KVCS_WRITE_KEYS_PER_BATCH` | 16 | 1–MAX | Physical keys per PUT batch |
+| `MOONCAKE_KVCS_QUERY_KEYS_PER_BATCH` | 50 | 1–MAX | Physical keys per Query batch and slots per Query ring |
+| `MOONCAKE_KVCS_IO_WORKERS` | 128 | 1–128 | Application GET batch window |
+| `MOONCAKE_KVCS_WRITE_WORKERS` | 4 | 1–128 | Application PUT batch window |
+| `MOONCAKE_KVCS_QUERY_WORKERS` | 128 | 1–128 | Application Query batch window |
+| `MOONCAKE_KVCS_GET_WORKERS` | 64 | 1–128 | SDK GET workers in the data client |
+| `MOONCAKE_KVCS_SET_WORKERS` | 4 | 1–128 | SDK SET workers in the data client |
+| `MOONCAKE_KVCS_SIMPLE_WORKERS` | 32 | 1–128 | SDK SIMPLE workers in the Query client |
+
+The application windows and SDK workers are separate settings. The GET/PUT
+client allocates `MAX_KEYS_PER_BATCH` slots even when it submits smaller batches.
+Lower `MAX` together with any operation batch sizes that exceed it to reduce SHM
+capacity needs. Size SHM for the target workload and SDK configuration. Invalid
+tuning or SDK startup failure leaves ordinary P2P available.
+
+#### Ownership and object lifetime
+
+The Master owns ordinary route metadata. KVCS owns its physical objects and
+eviction. A namespace must be used only with immutable cache keys: the same
+logical key must always mean the same bytes. Use a new namespace or key if the
+model, serialization, or key semantics change. Ordinary Remove, replica expiry,
+and Master restart do not delete cold data. There is no full-space scan,
+separate cold index, or reserved cold placement.
+
+For each committed business write, the Real Peer may enqueue a weak identity
+for the committed block. Inline event delivery, saturation, expiration, or an
+unavailable source may drop cold work. The background stage checks the original
+identity and `BlockId`, reads the committed Host snapshot into owned memory,
+releases the snapshot, and submits SDK I/O. Migration and replication commits
+are not cold write sources. Cold copy-back supports only CPU-accessible
+memory. Dummy reads reuse the client's validated shared-memory mapping. With
+KVCS enabled, direct RealClient registration requires a live `ShmHelper`
+allocation. The caller must keep the actual write ranges registered and
+writable throughout the synchronous read, without unregistering, freeing or
+reusing those buffers before it returns. Cold copy-back checks the destination
+capacity and the requested SHM range, not Transfer Engine registration identity.
+
+The physical root is `mc1:<hex namespace>.p2p-v2-<hex SHA-256(logical key)>`,
+using lowercase hex and hashing the logical key bytes. Cold keys are nonempty
+and at most 4096 bytes. Objects up to 4 MiB occupy the root value. Objects larger than 4 MiB and up to 64 MiB use
+zero-based `.part_N` suffixes with 4 MiB per full part. The `.meta` suffix
+stores the total length as an eight-byte little-endian integer and is published
+only after all parts are written or verified. The SDK's Query reports presence,
+not length. Exists checks the root for a single value and checks all parts for
+an object with a valid manifest. GetSize returns the manifest length for a
+multipart cold object only while all its parts are present. For a cold-only
+single value, GetSize returns `NOT_IMPLEMENTED` (-2) without reading the payload;
+Exists still returns true. Ordinary GetSize is unchanged. GET takes the actual
+length from the SDK for a single value and validates each part against the
+manifest for a multipart object. An incomplete object is a cache miss and a later committed business
+write can fill it in again. Objects from the draft random-name layout are not
+migrated.
+
+#### Read budgets and failure isolation
+
+Only a definitive ordinary miss is a cold candidate. If KVCS is disabled or
+not attempted, ordinary results do not change. After a cold attempt, GET and
+GetSize return `OBJECT_NOT_FOUND` (-704) for a reported miss; Exists returns
+false (0). Other errors are returned per key by the integer-returning APIs,
+including Dummy batch Exists. The buffer-returning convenience APIs still use
+an empty result for failure. A cold deadline or explicit SDK timeout returns
+`OPERATION_TIMEOUT` (-1602); a circuit or stalled-read rejection returns
+`UNAVAILABLE_IN_CURRENT_MODE` (-1011). Staging budget exhaustion returns
+`BUFFER_OVERFLOW` (-10), a too-small or invalid Host destination returns
+`INVALID_PARAMS` (-600), and failure to allocate the final read handle returns
+`NO_AVAILABLE_HANDLE` (-200). SDK 1.0.2 Query `unavailable` returns `RPC_FAIL`
+(-900) because Query does not expose the underlying error code. Callers that
+previously treated every cold failure as a miss must handle negative errors;
+no RPC message format changes. The cold budget covers queue wait, Query, and
+GET, rather than recurring per batch or part. SDK completion can occur later, but SDK workers
+own their buffers and do not write into a caller destination. Only a complete,
+in-budget result is copied back by the caller. Up to eight callers with the
+same cold operation and ordered list of valid keys can share a queued or active
+job and its remaining deadline. The Peer does not retain completed results for
+later requests. New cold reads are rejected while the active read is past its
+deadline but has not finished. Queue-only read timeouts and these rejections
+do not count against any circuit. Query, manifest GET, payload GET and PUT
+track failure and recovery separately. Exists and GetSize can still read a
+manifest while the payload circuit is open; neither can reset that circuit.
+Only a complete, in-budget foreground payload read can prove recovery. An
+expired in-flight operation cannot change circuit state when it completes later.
+The Peer bounds owned read and write payloads separately at 128 MiB each,
+including late operations and read results held by callers. The write worker
+groups up to 32 logical objects or
+64 MiB per batch. A write batch is reported as timed out after 30 seconds even
+if the SDK has not returned. New cold writes are dropped until that batch drains;
+its buffers remain owned by the worker, and ordinary writes still proceed.
+After sustained failures, the affected operation allows one recovery attempt
+after its cooldown, subject to the same worker and buffer limits.
+
+Stopping the Real Peer wakes waiting cold reads and stops local staging
+without waiting for a stuck SDK call. The in-flight SDK domain owns the client,
+library, and buffers until completion; a permanently hung SDK call is not
+cancellable and can require a process restart to reclaim its resources. SDK
+1.0.2 can report some backend failures as missing, so per-key miss counters
+reflect the SDK's reported result. When supplied, SDK error codes are logged
+with the operation to help distinguish timeout, connection, and backend errors.
+The Peer never deletes cold objects on Query failure or a miss.
+
+KVCS metrics follow `enable_client_metric_collection` (on by default). Turning
+it off skips cold peer and SDK measurements without changing budgets, deadlines
+or circuit behavior. Use the Real Peer's `/metrics` endpoint to track cold write coverage and drop
+reasons, queue depth, and outstanding bytes. Read outcome counters distinguish
+data GET from metadata lookup. `p2p_kvcs_cold_read_joined_total` counts callers
+that share a queued or active cold job; timeouts are counted once per job.
+`p2p_kvcs_cold_read_rejected_by_reason_total` distinguishes full queues,
+oversized key lists, and an expired active read (`active_read_timeout`), all
+counted once per rejected job, from a full staging buffer, counted once per
+rejected allocation. `p2p_kvcs_cold_read_copy_memcpy_ns` measures the time
+spent copying all slices of a successful cold read, excluding SDK I/O and Host
+range validation.
+I/O counters report physical items, completed payload bytes, errors, and
+elapsed time at the driver boundary, not individual native SDK batch latencies.
+
+Two additional histograms distinguish the sources of cold read delay:
+
+- `p2p_kvcs_cold_peer_phase_duration_seconds{op,phase}` uses `op=get`,
+  `exists`, or `size`. `read_total` is one sample per nonempty Peer call and
+  excludes final Host copy-back. `read_queue_wait` and `read_queue_timeout`
+  record one sample when a job is dequeued or removed on timeout, split by
+  whether it left the queue before its deadline. Callers joining a job do not
+  add queue samples; jobs discarded on shutdown do not add samples either.
+  `read_timeout_drain` measures time from the deadline until an executing
+  read releases the worker. `inline_alloc_lock_wait` measures the wait to
+  take the staging allocation lock in each eligible single-part GET callback.
+- `p2p_kvcs_cold_driver_phase_duration_seconds{op,phase}` uses `op=query`,
+  `get`, or `put`. `slot_reuse_wait` times collection of an occupied caller
+  slot before issuing another batch, not the final join. `slot_wait` measures
+  executor admission, including failed waits; `fifo_wait` measures enqueue
+  to worker dequeue. `sdk_call` measures each native C call, including any
+  callback, and does not isolate SDK-internal queues or backend service time.
+
+The histograms have different sample units (call, job, callback, or batch).
+Nested phases can overlap; do not add their percentiles.

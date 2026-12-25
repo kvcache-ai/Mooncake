@@ -439,13 +439,16 @@ std::vector<int> DummyClient::batch_is_exist(
     std::vector<int> results;
     results.reserve(internal_results.size());
 
+    ErrorCode first_error = ErrorCode::OK;
     for (const auto& result : internal_results) {
-        if (result.has_value()) {
-            results.push_back(result.value() ? 1 : 0);
-        } else {
-            LOG(ERROR) << "Batch isExist failed: " << ToString(result.error());
-            results.push_back(-1);
-        }
+        results.push_back(static_cast<int>(ToPyRet(result)));
+        if (!result && first_error == ErrorCode::OK)
+            first_error = result.error();
+    }
+    if (first_error != ErrorCode::OK) {
+        LOG_EVERY_N(WARNING, 100)
+            << "Dummy batchIsExist failed, first_error=" << first_error
+            << ", batch_keys=" << keys.size();
     }
 
     return results;

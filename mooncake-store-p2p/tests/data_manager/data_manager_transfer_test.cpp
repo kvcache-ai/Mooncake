@@ -155,8 +155,9 @@ class DataManagerTransferTest : public ::testing::TestWithParam<LeaseState> {
         config->key_lease.duration_ms = 1000;
         config->key_lease.scan_interval_ms = 3600000;
         clock_ = std::make_shared<ManualClock>();
-        manager_ = std::make_unique<DataManager>(
-            *config, engine_, MetadataCallbacks{}, nullptr, nullptr, clock_);
+        manager_ =
+            std::make_unique<DataManager>(*config, engine_, MetadataCallbacks{},
+                                          nullptr, nullptr, clock_, &commits_);
         ASSERT_TRUE(manager_->init().has_value());
     }
 
@@ -164,6 +165,7 @@ class DataManagerTransferTest : public ::testing::TestWithParam<LeaseState> {
 
     std::shared_ptr<TransferEngine> engine_;
     std::shared_ptr<ManualClock> clock_;
+    CommitEventRecorder commits_;
     std::unique_ptr<DataManager> manager_;
 };
 
@@ -265,6 +267,18 @@ TEST_P(DataManagerTransferTest, ReverseWriteOwnsTargetUntilTransferDrains) {
         stopping->get();
     }
     EXPECT_EQ(usage_(), 0u);
+
+    manager_->stop();  // Drain commit delivery before checking for absence.
+    const auto events = commits_.snapshot();
+    if (GetParam() == LeaseState::LIVE) {
+        ASSERT_EQ(events.size(), 1U);
+        EXPECT_EQ(events.front().key, key);
+        EXPECT_EQ(events.front().commit_source, CommitSource::USER_WRITE);
+        EXPECT_EQ(events.front().tiler_id, *result);
+        EXPECT_EQ(events.front().size_bytes, payload.size());
+    } else {
+        EXPECT_TRUE(events.empty());
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(

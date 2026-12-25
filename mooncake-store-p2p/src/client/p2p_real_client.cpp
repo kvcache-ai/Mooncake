@@ -1010,37 +1010,38 @@ tl::expected<void, ErrorCode> RealClient::register_buffer_internal_(
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return tl::unexpected(service.error());
     }
-    size_t registration_size = size;
+    const auto address = reinterpret_cast<uintptr_t>(buffer);
+    if (!buffer || size == 0 || size > UINTPTR_MAX - address) {
+        LOG(ERROR) << "Invalid direct registration, buffer=" << buffer
+                   << ", size=" << size;
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+
     auto shm = ShmHelper::get_instance()->get_mapping_for_registration(buffer);
+    const bool kvcs_enabled = (*service)->is_kvcs_enabled_();
+    size_t registration_size = size;
     if (shm) {
-        const bool at_base = buffer == shm->base_addr;
-        size_t available = shm->requested_size;
-        if (!at_base) {
-            // A caller may register a view starting inside the allocation.
-            const auto offset = reinterpret_cast<uintptr_t>(buffer) -
-                                reinterpret_cast<uintptr_t>(shm->base_addr);
-            if (offset >= shm->requested_size) {
-                LOG(ERROR) << "Registration starts in SHM padding, offset="
-                           << offset
-                           << ", requested_size=" << shm->requested_size;
-                return tl::unexpected(ErrorCode::INVALID_PARAMS);
-            }
-            available -= offset;
-        }
-        if (size > available) {
-            LOG(ERROR) << "Registration exceeds SHM bounds, buffer=" << buffer
-                       << ", size=" << size << ", available=" << available;
+        if (!ClientServiceImpl::contains_slice_(
+                {shm->base_addr, shm->requested_size}, {buffer, size})) {
+            LOG(ERROR) << "Direct registration outside active SHM, buffer="
+                       << buffer << ", size=" << size;
             return tl::unexpected(ErrorCode::INVALID_PARAMS);
         }
-        // Widen only the TE registration for a nonempty HugeTLB base request.
-        if (at_base && shm->is_hugetlb && size > 0) {
+        // TE can register the full HugeTLB mapping; the cold copy cannot.
+        if (buffer == shm->base_addr && shm->is_hugetlb) {
             registration_size = shm->size;
         }
+    } else if (kvcs_enabled) {
+        LOG_EVERY_N(ERROR, 100)
+            << "KVCS direct registration requires ShmHelper memory, buffer="
+            << buffer << ", size=" << size;
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
+
     auto result = (*service)->register_transfer_buffer(
         buffer, registration_size, kWildcardLocation);
     if (!result) {
-        LOG(ERROR) << "register_buffer_internal failed"
+        LOG(ERROR) << "register_buffer_internal failed, buffer=" << buffer
                    << ", error=" << result.error();
     }
     return result;
@@ -1559,8 +1560,9 @@ RealClient::get_batch_dummy_helper(const std::vector<std::string>& keys,
                    << client_id;
         return Results(keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
-    auto handles =
-        (*service)->batch_get(keys, config, context->client_buffer_allocator);
+    auto handles = (*service)->batch_get_allocated_(
+        keys, config, context->client_buffer_allocator,
+        /*dummy_allocator=*/true);
     if (handles.size() != keys.size()) {
         LOG(ERROR) << "Dummy get expected " << keys.size() << " results, got "
                    << handles.size();
@@ -1606,8 +1608,9 @@ std::shared_ptr<BufferHandle> RealClient::get_buffer_internal_(
         (*service)->get(key, config, std::move(client_buffer_allocator));
     if (!result) {
         if (result.error() != ErrorCode::OBJECT_NOT_FOUND) {
-            LOG(ERROR) << "Get failed for key: " << key
-                       << " with error: " << ToString(result.error());
+            LOG_EVERY_N(ERROR, 100)
+                << "Get failed for key: " << key
+                << " with error: " << ToString(result.error());
         }
         return nullptr;
     }
@@ -1640,13 +1643,19 @@ RealClient::batch_get_buffer_internal_(
 
     auto results = (*service)->batch_get(keys, config);
 
+    ErrorCode first_error = ErrorCode::OK;
     for (size_t i = 0; i < keys.size(); ++i) {
         if (results[i]) {
             final_results[i] = results[i].value();
-        } else if (results[i].error() != ErrorCode::OBJECT_NOT_FOUND) {
-            LOG(ERROR) << "BatchGet failed for key '" << keys[i]
-                       << "': " << ToString(results[i].error());
+        } else if (first_error == ErrorCode::OK &&
+                   results[i].error() != ErrorCode::OBJECT_NOT_FOUND) {
+            first_error = results[i].error();
         }
+    }
+    if (first_error != ErrorCode::OK) {
+        LOG_EVERY_N(ERROR, 100)
+            << "batch_get_buffer failed, first_error=" << first_error
+            << ", batch_keys=" << keys.size();
     }
 
     return final_results;
@@ -1655,6 +1664,40 @@ RealClient::batch_get_buffer_internal_(
 // ============================================================================
 // Reads into registered buffers
 // ============================================================================
+
+ClientServiceImpl::ColdDestination RealClient::resolve_direct_cold_destination_(
+    ClientServiceImpl& service, std::span<const Slice> capacities) {
+    const auto host_range = [&service](const Slice& slice) {
+        if (service.is_local_buffer_(slice)) return true;
+        const auto shm = ShmHelper::get_instance()->get_shm(slice.ptr);
+        return shm && ClientServiceImpl::contains_slice_(
+                          {shm->base_addr, shm->requested_size}, slice);
+    };
+    const auto first = std::find_if(capacities.begin(), capacities.end(),
+                                    [](const Slice& s) { return s.size != 0; });
+    if (first == capacities.end() || !host_range({first->ptr, 1})) return {};
+
+    return [host_range](std::span<const Slice> slices,
+                        const ClientServiceImpl::ColdCopy& copy) {
+        // Registration subranges and their lifetime are the caller's contract.
+        if (!std::all_of(slices.begin(), slices.end(), host_range))
+            return false;
+        copy();
+        return true;
+    };
+}
+
+std::vector<tl::expected<int64_t, ErrorCode>> RealClient::batch_get_direct_(
+    ClientServiceImpl& service, const std::vector<std::string>& keys,
+    const std::vector<std::vector<void*>>& all_buffers,
+    const std::vector<std::vector<size_t>>& all_sizes,
+    const std::optional<ReadConfig>& config) {
+    return service.batch_get_into_(keys, all_buffers, all_sizes, config,
+                                   [&](std::span<const Slice> capacities) {
+                                       return resolve_direct_cold_destination_(
+                                           service, capacities);
+                                   });
+}
 
 int64_t RealClient::get_into(const std::string& key, void* buffer, size_t size,
                              const std::optional<ReadConfig>& config) {
@@ -1672,9 +1715,11 @@ tl::expected<int64_t, ErrorCode> RealClient::get_into_internal_(
         return tl::unexpected(service.error());
     }
 
-    auto result = (*service)->get(key, {buffer}, {size}, config);
+    auto result = std::move(
+        batch_get_direct_(**service, {key}, {{buffer}}, {{size}}, config)[0]);
     if (!result && result.error() != ErrorCode::OBJECT_NOT_FOUND) {
-        LOG(ERROR) << "Get failed, key=" << key << ", error=" << result.error();
+        LOG_EVERY_N(ERROR, 100)
+            << "Get failed, key=" << key << ", error=" << result.error();
     }
     return result;
 }
@@ -1727,14 +1772,16 @@ RealClient::batch_get_into_dummy_helper(
         return std::vector<tl::expected<int64_t, ErrorCode>>(
             keys.size(), tl::unexpected(buffers.error()));
     }
-    return batch_get_into_internal_(keys, *buffers, sizes, config);
+    return batch_get_into_internal_(keys, *buffers, sizes, config,
+                                    /*translated_shm=*/true);
 }
 
 std::vector<tl::expected<int64_t, ErrorCode>>
 RealClient::batch_get_into_internal_(const std::vector<std::string>& keys,
                                      const std::vector<void*>& buffers,
                                      const std::vector<size_t>& sizes,
-                                     const std::optional<ReadConfig>& config) {
+                                     const std::optional<ReadConfig>& config,
+                                     bool translated_shm) {
     // Validate preconditions
     auto service = get_service_();
     if (!service) {
@@ -1761,11 +1808,18 @@ RealClient::batch_get_into_internal_(const std::vector<std::string>& keys,
         all_buffers[i] = {buffers[i]};
         all_sizes[i] = {sizes[i]};
     }
-    auto results = (*service)->batch_get(keys, all_buffers, all_sizes, config);
+    auto results = translated_shm
+                       ? (*service)->batch_get_into_(
+                             keys, all_buffers, all_sizes, config,
+                             ClientServiceImpl::translated_cold_destination_)
+                       : batch_get_direct_(**service, keys, all_buffers,
+                                           all_sizes, config);
     for (size_t i = 0; i < results.size(); ++i) {
         if (!results[i] && results[i].error() != ErrorCode::OBJECT_NOT_FOUND) {
-            LOG(ERROR) << "BatchGet failed, key=" << keys[i]
-                       << ", error=" << results[i].error();
+            LOG_EVERY_N(ERROR, 100)
+                << __func__ << " failed, first_error=" << results[i].error()
+                << ", batch_keys=" << keys.size();
+            break;
         }
     }
     return results;
@@ -1797,7 +1851,8 @@ RealClient::batch_get_into_multi_buffers_internal_(
     const std::vector<std::string>& keys,
     const std::vector<std::vector<void*>>& all_buffers,
     const std::vector<std::vector<size_t>>& all_sizes,
-    bool prefer_alloc_in_same_node, const std::optional<ReadConfig>& config) {
+    bool /*prefer_alloc_in_same_node*/,
+    const std::optional<ReadConfig>& config) {
     // Validate preconditions
     auto service = get_service_();
     if (!service) {
@@ -1818,12 +1873,14 @@ RealClient::batch_get_into_multi_buffers_internal_(
         return {};
     }
 
-    auto results = (*service)->batch_get(keys, all_buffers, all_sizes, config,
-                                         prefer_alloc_in_same_node);
+    auto results =
+        batch_get_direct_(**service, keys, all_buffers, all_sizes, config);
     for (size_t i = 0; i < results.size(); ++i) {
         if (!results[i] && results[i].error() != ErrorCode::OBJECT_NOT_FOUND) {
-            LOG(ERROR) << "BatchGet failed, key=" << keys[i]
-                       << ", error=" << results[i].error();
+            LOG_EVERY_N(ERROR, 100)
+                << __func__ << " failed, first_error=" << results[i].error()
+                << ", batch_keys=" << keys.size();
+            break;
         }
     }
     return results;
@@ -1852,8 +1909,8 @@ tl::expected<bool, ErrorCode> RealClient::is_exist_internal(
     }
     auto result = (*service)->is_exist(key);
     if (!result) {
-        LOG(ERROR) << "isExist_internal failed" << ", key=" << key
-                   << ", error=" << result.error();
+        LOG_EVERY_N(ERROR, 100)
+            << "IsExist failed, key=" << key << ", error=" << result.error();
     }
     return result;
 }
@@ -1893,8 +1950,10 @@ std::vector<tl::expected<bool, ErrorCode>> RealClient::batch_is_exist_internal(
     auto results = (*service)->batch_is_exist(keys);
     for (size_t i = 0; i < results.size(); ++i) {
         if (!results[i]) {
-            LOG(ERROR) << "BatchIsExist failed, key=" << keys[i]
-                       << ", error=" << results[i].error();
+            LOG_EVERY_N(ERROR, 100)
+                << "BatchIsExist failed, first_error=" << results[i].error()
+                << ", batch_keys=" << keys.size();
+            break;
         }
     }
     return results;
@@ -1911,20 +1970,16 @@ tl::expected<int64_t, ErrorCode> RealClient::get_size_internal(
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return tl::unexpected(service.error());
     }
-    auto result = (*service)->query(key);
+    auto result = (*service)->get_object_size(key);
     if (!result) {
-        if (result.error() != ErrorCode::OBJECT_NOT_FOUND) {
-            LOG(ERROR) << "Query failed, key=" << key
-                       << ", error=" << result.error();
+        if (result.error() != ErrorCode::OBJECT_NOT_FOUND &&
+            result.error() != ErrorCode::NOT_IMPLEMENTED) {
+            LOG_EVERY_N(ERROR, 100) << "GetObjectSize failed, key=" << key
+                                    << ", error=" << result.error();
         }
         return tl::unexpected(result.error());
     }
-    const auto& entries = *result;
-    if (entries.empty()) {
-        LOG(ERROR) << "Empty query result, key=" << key;
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    return static_cast<int64_t>(entries.front().object_size);
+    return static_cast<int64_t>(*result);
 }
 
 std::vector<ObjectDescriptor> RealClient::get_replica_desc(

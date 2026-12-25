@@ -12,7 +12,9 @@
 #include <memory>
 #include <mutex>
 #include <regex>
+#include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -189,7 +191,8 @@ struct ManagerEnv {
 };
 
 std::unique_ptr<ManagerEnv> MakeManager(
-    const char* tiers_json, const std::filesystem::path& storage_file) {
+    const char* tiers_json, const std::filesystem::path& storage_file,
+    EventConsumer* commit_consumer = nullptr) {
     auto env = std::make_unique<ManagerEnv>();
     env->transfer_engine = std::make_shared<TransferEngine>(false);
     env->recorder = std::make_shared<CallbackRecorder>();
@@ -237,8 +240,9 @@ std::unique_ptr<ManagerEnv> MakeManager(
         recorder->rectifies.emplace_back(std::string(key), tier_id);
     };
 
-    auto created = DataManager::create(*options, env->transfer_engine,
-                                       std::move(callbacks), {});
+    auto created =
+        DataManager::create(*options, env->transfer_engine,
+                            std::move(callbacks), {}, commit_consumer);
     if (!created) {
         ADD_FAILURE() << "DataManager::Create failed: "
                       << ToString(created.error());
@@ -1007,6 +1011,85 @@ TEST_F(DataManagerContractTest, PreWriteCommitMakesObjectVisible) {
     ASSERT_TRUE(got.has_value());
     EXPECT_EQ(*got, payload);
     EXPECT_TRUE(recorder_().saw_add(key));
+}
+
+TEST_F(DataManagerContractTest, PublishesMatchableUserCommitsOnlyOnSuccess) {
+    CommitEventRecorder commits;
+    auto env = MakeManager(DRAM_ONLY_TIERS, storage_file_, &commits);
+    ASSERT_NE(env, nullptr);
+    DataManager& manager = **env;
+    const std::string local_key = "committed_local";
+    const std::string remote_key = "committed_remote";
+    const std::string local_payload = make_payload_(256, 'l');
+    const std::string remote_payload = make_payload_(512, 'r');
+
+    ASSERT_TRUE(put_(manager, local_key, local_payload));
+    const auto duplicate = put_(manager, local_key, make_payload_(256, 'x'));
+    ASSERT_FALSE(duplicate);
+    EXPECT_EQ(duplicate.error(), ErrorCode::OBJECT_ALREADY_EXISTS);
+    ASSERT_TRUE(commits.wait_for_count(1, std::chrono::seconds(3)));
+
+    auto pre = manager.pre_write(remote_key, remote_payload.size());
+    ASSERT_TRUE(pre.has_value()) << ToString(pre.error());
+    std::memcpy(reinterpret_cast<void*>(pre->remote_buffer.addr),
+                remote_payload.data(), remote_payload.size());
+    ASSERT_EQ(commits.snapshot().size(), 1U);
+    ASSERT_TRUE(manager.write_commit(remote_key, pre->write_operation_id));
+    const auto duplicate_pre =
+        manager.pre_write(remote_key, remote_payload.size());
+    ASSERT_FALSE(duplicate_pre);
+    EXPECT_EQ(duplicate_pre.error(), ErrorCode::OBJECT_ALREADY_EXISTS);
+    EXPECT_FALSE(manager.write_commit(remote_key, pre->write_operation_id));
+
+    ASSERT_TRUE(commits.wait_for_count(2, std::chrono::seconds(3)));
+    const auto events = commits.snapshot();
+    ASSERT_EQ(events.size(), 2U);
+    auto expect_missing = [&](const BlockToken& token) {
+        auto matched = manager.match_commit(token);
+        ASSERT_FALSE(matched);
+        EXPECT_EQ(matched.error(), ErrorCode::OBJECT_NOT_FOUND);
+    };
+    auto check_commit = [&](const BlockEvent& event, const std::string& key,
+                            const std::string& payload) {
+        EXPECT_EQ(event.key, key);
+        EXPECT_EQ(event.commit_source, CommitSource::USER_WRITE);
+        ASSERT_TRUE(event.block_id);
+        ASSERT_TRUE(event.registration);
+        EXPECT_EQ(event.tiler_id, event.block_id->tiler_id);
+        EXPECT_EQ(event.size_bytes, payload.size());
+
+        const BlockToken token{event.key,           event.registration->id(),
+                               *event.registration, event.tiler_id,
+                               *event.block_id,     event.size_bytes};
+        auto snapshot = manager.match_commit(token);
+        ASSERT_TRUE(snapshot);
+        EXPECT_EQ(snapshot->id(), token.block_id);
+        EXPECT_EQ(snapshot->registration(), token.registration_id);
+        std::string out(payload.size(), '\0');
+        ASSERT_TRUE(snapshot->read(0, std::as_writable_bytes(std::span(out))));
+        EXPECT_EQ(out, payload);
+
+        auto wrong_block = token;
+        ++wrong_block.block_id.generation;
+        expect_missing(wrong_block);
+        auto wrong_size = token;
+        ++wrong_size.size_bytes;
+        expect_missing(wrong_size);
+
+        ASSERT_TRUE(manager.delete_key(key));
+        ASSERT_TRUE(put_(manager, key, make_payload_(payload.size(), 'z')));
+        // Keeping the old block alive must not let its token match a new write.
+        expect_missing(token);
+        out.assign(payload.size(), '\0');
+        ASSERT_TRUE(snapshot->read(0, std::as_writable_bytes(std::span(out))));
+        EXPECT_EQ(out, payload);
+    };
+    check_commit(events[0], local_key, local_payload);
+    check_commit(events[1], remote_key, remote_payload);
+
+    manager.stop();
+    // Exactly two initial writes and two recreations, with no extra commits.
+    EXPECT_EQ(commits.snapshot().size(), 4U);
 }
 
 TEST_F(DataManagerContractTest, PreWriteRejectsInvalidArguments) {

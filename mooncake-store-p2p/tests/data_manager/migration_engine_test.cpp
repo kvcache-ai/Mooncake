@@ -58,6 +58,16 @@ class ManualClock final : public Clock {
                     std::chrono::hours(1)};
 };
 
+class RecordingSink final : public EventSink {
+   public:
+    QueuePushResult publish(BlockEvent event) override {
+        events_.push_back(std::move(event));
+        return QueuePushResult::ENQUEUED;
+    }
+
+    std::vector<BlockEvent> events_;
+};
+
 constexpr size_t TEST_BLOCK_SIZE = 8192;
 constexpr size_t TIER_CAPACITY = 8ULL * 1024 * 1024;
 
@@ -194,8 +204,6 @@ class MigrationEngineTest : public ::testing::Test {
         logical.memory_type = MemoryType::DRAM;
         logical.priority = priority;
         logical.tags = {"fast"};
-        // No event sink: nothing in this file asserts on facts, and the engine
-        // publishes none of its own.
         auto index = CreateBlockIndex(BlockIndexConfig{}, logical.tiler_id,
                                       (*pool)->capacity());
         if (!index) {
@@ -315,9 +323,15 @@ TEST_F(MigrationEngineTest, ReplicateCopiesTheBytesAndKeepsBothReplicas) {
     const BlockId source_id = source_block.id();
     source_block = ImmutableBlock();
 
+    auto sink = std::make_shared<RecordingSink>();
+    slow_->set_event_publisher(EventPublisher(sink));
     auto result = engine_->execute(make_request_(
         MovementKind::REPLICATE, key, *registration, source_id, fast_, slow_));
     ASSERT_TRUE(result.has_value()) << ToString(result.error());
+    ASSERT_EQ(sink->events_.size(), 1U);
+    EXPECT_EQ(sink->events_[0].type, EventType::COMMIT);
+    EXPECT_EQ(sink->events_[0].commit_source, CommitSource::REPLICATION);
+    EXPECT_EQ(sink->events_[0].tiler_id, slow_->id());
 
     auto on_fast = fast_->match(*registration);
     ASSERT_TRUE(on_fast.has_value()) << "a replicate must keep its source";
@@ -408,9 +422,18 @@ TEST_F(MigrationEngineTest, MigrateRemovesTheSourceOnceTheDestinationIsUp) {
         source_gone_when_published = !fast_->match(*registration).has_value();
     };
 
+    auto sink = std::make_shared<RecordingSink>();
+    fast_->set_event_publisher(EventPublisher(sink));
+    slow_->set_event_publisher(EventPublisher(sink));
     auto result = engine_->execute(make_request_(
         MovementKind::MIGRATE, key, *registration, source_id, fast_, slow_));
     ASSERT_TRUE(result.has_value()) << ToString(result.error());
+    ASSERT_EQ(sink->events_.size(), 2U);
+    EXPECT_EQ(sink->events_[0].type, EventType::COMMIT);
+    EXPECT_EQ(sink->events_[0].commit_source, CommitSource::MIGRATION);
+    EXPECT_EQ(sink->events_[0].tiler_id, slow_->id());
+    EXPECT_EQ(sink->events_[1].type, EventType::DELETE);
+    EXPECT_EQ(sink->events_[1].tiler_id, fast_->id());
     EXPECT_TRUE(destination_live_when_published);
     EXPECT_TRUE(source_gone_when_published);
 

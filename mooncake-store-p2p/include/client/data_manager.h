@@ -171,18 +171,22 @@ class DataManager final {
     // ================================================================
 
     // Return a fully initialized manager or the initialization error.
+    // The caller owns commit_consumer and keeps it alive through stop().
     static tl::expected<std::unique_ptr<DataManager>, ErrorCode> create(
         const DataManagerOptions& config,
         std::shared_ptr<TransferEngine> transfer_engine,
-        MetadataCallbacks callbacks, DataManagerMetrics metrics = {});
+        MetadataCallbacks callbacks, DataManagerMetrics metrics = {},
+        EventConsumer* commit_consumer = nullptr);
 
     // Direct construction from typed options requires a subsequent init().
+    // The same commit_consumer lifetime rule applies.
     DataManager(const DataManagerOptions& config,
                 std::shared_ptr<TransferEngine> transfer_engine,
                 MetadataCallbacks callbacks,
                 std::shared_ptr<TierMetric> tier_metric = nullptr,
                 std::shared_ptr<KeyRetentionMetric> key_retention = nullptr,
-                std::shared_ptr<Clock> clock = std::make_shared<SteadyClock>());
+                std::shared_ptr<Clock> clock = std::make_shared<SteadyClock>(),
+                EventConsumer* commit_consumer = nullptr);
 
     /** Stops background work and releases the tiers. */
     ~DataManager();
@@ -235,6 +239,11 @@ class DataManager final {
     /** Exact existence check; never satisfied from a cached presence hint. */
     bool exist(std::string_view key,
                std::optional<UUID> tier_id = std::nullopt) const;
+
+    // Pin exactly the replica named by the token without reading its bytes or
+    // recording an access. Returns OBJECT_NOT_FOUND for stale tokens.
+    tl::expected<ImmutableBlock, ErrorCode> match_commit(
+        const BlockToken& token) const;
 
     tl::expected<void, ErrorCode> delete_key(
         std::string_view key, std::optional<UUID> tier_id = std::nullopt,
@@ -522,6 +531,7 @@ class DataManager final {
     // register with, so they outlive neither.
     std::unique_ptr<EventConsumer> offload_consumer_;
     std::unique_ptr<EventConsumer> onboard_consumer_;
+    EventConsumer* const commit_consumer_;  // Borrowed through stop().
     std::shared_ptr<EventCenter> event_center_;
     std::unique_ptr<MigrationEngine> migration_engine_;
     std::unique_ptr<EvictEngine> evict_engine_;

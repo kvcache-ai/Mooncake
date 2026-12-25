@@ -7,7 +7,9 @@
 #include <boost/functional/hash.hpp>
 #include <future>
 #include <list>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -106,7 +108,12 @@ class RealClient : public PyClient {
      * @param size Size of the buffer
      * @return Number of bytes read on success, negative value on error
      * @note The buffer address must be previously registered with
-     * register_buffer() for zero-copy operations
+     * register_buffer() for zero-copy operations.
+     * @note For KVCS copy-back, the actual Host write range must stay within
+     * registered, writable, CPU-accessible memory. Do not unregister, free,
+     * or reuse that memory until the entire call returns.
+     * @note KVCS will not access the destination after the call returns, even
+     * on timeout or failure.
      */
     int64_t get_into(
         const std::string& key, void* buffer, size_t size,
@@ -121,7 +128,7 @@ class RealClient : public PyClient {
      * @return Vector of 64-bit integers, where each element is the number of
      * bytes read on success, or a negative value on error
      * @note The buffer addresses must be previously registered with
-     * register_buffer() for zero-copy operations
+     * register_buffer() for zero-copy operations. See get_into() for KVCS.
      */
     std::vector<int64_t> batch_get_into(
         const std::vector<std::string>& keys, const std::vector<void*>& buffers,
@@ -138,7 +145,7 @@ class RealClient : public PyClient {
      * @return Vector of integers, where each element is the number of bytes
      * read on success, or a negative value on error
      * @note The buffer addresses must be previously registered with
-     * register_buffer() for zero-copy operations
+     * register_buffer() for zero-copy operations. See get_into() for KVCS.
      */
     std::vector<int> batch_get_into_multi_buffers(
         const std::vector<std::string>& keys,
@@ -368,6 +375,7 @@ class RealClient : public PyClient {
 
    private:
     friend struct RealClientTestHelper;
+    friend struct RealClientColdPeerTestAccess;
 
     struct MappedShm {
         std::string shm_name;
@@ -394,6 +402,14 @@ class RealClient : public PyClient {
         std::shared_ptr<ClientBufferAllocator> client_buffer_allocator
             GUARDED_BY(mutex) = nullptr;
     };
+
+    ClientServiceImpl::ColdDestination resolve_direct_cold_destination_(
+        ClientServiceImpl& service, std::span<const Slice> capacities);
+    std::vector<tl::expected<int64_t, ErrorCode>> batch_get_direct_(
+        ClientServiceImpl& service, const std::vector<std::string>& keys,
+        const std::vector<std::vector<void*>>& all_buffers,
+        const std::vector<std::vector<size_t>>& all_sizes,
+        const std::optional<ReadConfig>& config);
 
     // boost lockfree queue requires trivial assignment operator
     struct PodUUID {
@@ -437,7 +453,8 @@ class RealClient : public PyClient {
     std::vector<tl::expected<int64_t, ErrorCode>> batch_get_into_internal_(
         const std::vector<std::string>& keys, const std::vector<void*>& buffers,
         const std::vector<size_t>& sizes,
-        const std::optional<ReadConfig>& config = std::nullopt);
+        const std::optional<ReadConfig>& config = std::nullopt,
+        bool translated_shm = false);
 
     std::vector<tl::expected<int64_t, ErrorCode>>
     batch_get_into_multi_buffers_internal_(

@@ -66,9 +66,36 @@ target_link_libraries(stress_workload_test_p2p PRIVATE
     mooncake_store_p2p gflags::gflags pthread)
 
 # client side
+if(WITH_STORE_P2P_KVCS)
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(P2P_TEST_KVCS REQUIRED kvcs=1.0.2)
+  add_library(p2p_fake_kvcs_sdk SHARED fake_p2p_kvcs_sdk.cpp)
+  target_include_directories(p2p_fake_kvcs_sdk
+                             PRIVATE ${P2P_TEST_KVCS_INCLUDE_DIRS})
+  target_link_libraries(p2p_fake_kvcs_sdk PRIVATE pthread)
+  set_target_properties(
+    p2p_fake_kvcs_sdk
+    PROPERTIES OUTPUT_NAME kvcs
+               SOVERSION 1
+               LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fake_kvcs")
+
+  add_p2p_store_test(p2p_kvcs_tuning_test p2p_kvcs_tuning_test.cpp)
+  add_dependencies(p2p_kvcs_tuning_test p2p_fake_kvcs_sdk)
+  target_link_libraries(p2p_kvcs_tuning_test PRIVATE ${CMAKE_DL_LIBS})
+  set(kvcs_test_library_path "$<TARGET_FILE_DIR:p2p_fake_kvcs_sdk>")
+  if(NOT "$ENV{LD_LIBRARY_PATH}" STREQUAL "")
+    string(APPEND kvcs_test_library_path ":$ENV{LD_LIBRARY_PATH}")
+  endif()
+  set_tests_properties(
+    p2p_kvcs_tuning_test PROPERTIES TIMEOUT 60 ENVIRONMENT
+                                    "LD_LIBRARY_PATH=${kvcs_test_library_path}")
+endif()
 add_p2p_store_test(inflight_tracker_test_p2p inflight_tracker_test.cpp)
 set_tests_properties(inflight_tracker_test_p2p PROPERTIES TIMEOUT 60)
 add_p2p_store_executable(p2p_real_client_test p2p_real_client_test.cpp)
+if(WITH_STORE_P2P_KVCS)
+  target_compile_definitions(p2p_real_client_test PRIVATE MOONCAKE_P2P_WITH_KVCS)
+endif()
 add_test(NAME p2p_real_client_test COMMAND p2p_real_client_test
     --gtest_filter=-P2PRealClientTest.IPv6LoopbackPutGet)
 add_test(NAME p2p_real_client_ipv6_test COMMAND p2p_real_client_test

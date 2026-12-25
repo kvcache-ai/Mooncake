@@ -118,6 +118,54 @@ std::string RuntimeConfigTest::master_address_;
 std::shared_ptr<P2PClientService> RuntimeConfigTest::client_ = nullptr;
 std::string RuntimeConfigTest::http_base_url_;
 
+TEST_F(RuntimeConfigTest, KvcsEnablementIsStartupOnly) {
+    const auto before = http_get_(url_("/kvcs/config"));
+    ASSERT_EQ(before.status, 200);
+    const auto status = parse_json_(before.body);
+    ASSERT_TRUE(status["enabled"].isBool());
+    EXPECT_FALSE(status["enabled"].asBool());
+    EXPECT_EQ(http_post_(url_("/kvcs/config", "enabled=true")).status, 404);
+
+    const auto full = http_get_(url_("/config"));
+    ASSERT_EQ(full.status, 200);
+    const auto config = parse_json_(full.body);
+    EXPECT_FALSE(config.isMember("kvcs_enabled"));
+    EXPECT_EQ(config,
+              parse_json_(p2p_store_().export_config().toStyledString()));
+
+    const auto round_trip = http_post_(url_("/config/update"), full.body);
+    EXPECT_EQ(round_trip.status, 200);
+    EXPECT_EQ(parse_json_(round_trip.body), config);
+
+    auto rejected = config;
+    rejected["write"]["max_candidates"] =
+        config["write"]["max_candidates"].asUInt64() + 1;
+    rejected["read"]["max_candidates"] =
+        config["read"]["max_candidates"].asUInt64() + 1;
+    const bool enabled = status["enabled"].asBool();
+    for (const bool requested : {enabled, !enabled}) {
+        SCOPED_TRACE(requested);
+        rejected["kvcs_enabled"] = requested;
+        const auto response =
+            http_post_(url_("/config/update"), rejected.toStyledString());
+        EXPECT_EQ(response.status, 400);
+        const auto current = http_get_(url_("/config"));
+        ASSERT_EQ(current.status, 200);
+        EXPECT_EQ(parse_json_(current.body), config);
+        const auto after = http_get_(url_("/kvcs/config"));
+        ASSERT_EQ(after.status, 200);
+        EXPECT_EQ(parse_json_(after.body), status);
+    }
+}
+
+TEST_F(RuntimeConfigTest, KvcsStartupConfigRejectsNonBoolean) {
+    P2PClientConfig config;
+    config.runtime_config_json["kvcs_enabled"] = "true";
+    P2PClientService client("P2PHANDSHAKE", 0, /*enable_http_server=*/false, {},
+                            /*enable_metric_collection=*/false);
+    EXPECT_EQ(client.init(config), ErrorCode::INVALID_PARAMS);
+}
+
 // ============================================================================
 // Store: construction defaults
 // ============================================================================

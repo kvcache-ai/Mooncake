@@ -47,6 +47,7 @@ namespace mooncake {
 
 class AutoPortBinder;
 class DataManager;
+class P2PKvcsPeer;
 struct ClientAutoPortConfig;
 
 class P2PClientService final {
@@ -164,6 +165,7 @@ class P2PClientService final {
 
     std::vector<tl::expected<bool, ErrorCode>> batch_is_exist(
         const std::vector<std::string>& keys);
+    tl::expected<uint64_t, ErrorCode> get_object_size(const std::string& key);
 
     tl::expected<std::shared_ptr<BufferHandle>, ErrorCode> get(
         const std::string& key,
@@ -382,6 +384,7 @@ class P2PClientService final {
         return service_state_.load(std::memory_order_acquire);
     }
     bool is_local_service_() const;
+    bool is_kvcs_enabled_() const;
     void publish_service_state_(P2PClientServiceState state, const char* reason)
         REQUIRES(lifecycle_mutex_);
 
@@ -536,15 +539,17 @@ class P2PClientService final {
     // master fallback. Call prime() to pre-load before accessing object_size().
     class RouteIterator {
        public:
-        using MasterFetch = std::function<
-            async_simple::coro::Lazy<std::vector<ResolvedRoute>>()>;
+        using RouteResult = tl::expected<std::vector<ResolvedRoute>, ErrorCode>;
+        using MasterFetch =
+            std::function<async_simple::coro::Lazy<RouteResult>()>;
 
         RouteIterator(std::string_view key, std::vector<ResolvedRoute> initial,
                       uint64_t object_size, RouteCache* route_cache,
                       MasterFetch master_fetch);
 
         uint64_t object_size() const { return object_size_; }
-        bool empty() const { return routes_.empty() && master_queried_; }
+        bool empty() const { return routes_.empty(); }
+        ErrorCode master_error() const { return master_error_; }
 
         void prime();
         async_simple::coro::Lazy<std::optional<ResolvedRoute>> async_next();
@@ -557,6 +562,7 @@ class P2PClientService final {
         std::vector<ResolvedRoute> routes_;
         size_t idx_ = 0;
         bool master_queried_ = false;
+        ErrorCode master_error_ = ErrorCode::OBJECT_NOT_FOUND;
         uint64_t object_size_ = 0;
         RouteCache* route_cache_ = nullptr;
         MasterFetch master_fetch_;
@@ -572,10 +578,42 @@ class P2PClientService final {
         std::vector<ResolvedRoute> pre_fetched);
 
    private:
-    template <typename ResultT, typename CreateHandlesFn, typename ExtractFn>
+    friend class RealClient;
+
+    using ColdCopy = std::function<void()>;
+    // Validate every actual slice and keep it live through the synchronous
+    // copy.
+    using ColdDestination =
+        std::function<bool(std::span<const Slice>, const ColdCopy&)>;
+    // Resolve a destination before the KVCS read, retaining any identities
+    // needed to revalidate it after the read.
+    using ResolveColdDestination =
+        std::function<ColdDestination(std::span<const Slice>)>;
+
+    static bool contains_slice_(const Slice& range, const Slice& slice);
+    bool is_local_buffer_(const Slice& slice) const;
+
+    // Only the translated Dummy helpers may supply a trusted SHM destination
+    // or allocator. They hold the ShmContext read lock for the entire call.
+    static ColdDestination translated_cold_destination_(std::span<const Slice>);
+    std::vector<tl::expected<std::shared_ptr<BufferHandle>, ErrorCode>>
+    batch_get_allocated_(const std::vector<std::string>& keys,
+                         const std::optional<P2PReadRouteConfig>& config,
+                         std::shared_ptr<ClientBufferAllocator> allocator,
+                         bool dummy_allocator);
+    std::vector<tl::expected<int64_t, ErrorCode>> batch_get_into_(
+        const std::vector<std::string>& keys,
+        const std::vector<std::vector<void*>>& all_buffers,
+        const std::vector<std::vector<size_t>>& all_sizes,
+        const std::optional<P2PReadRouteConfig>& config,
+        const ResolveColdDestination& resolve_destination = {});
+
+    template <typename ResultT, typename CreateHandlesFn, typename ExtractFn,
+              typename DestinationFn, typename PrepareColdFn>
     std::vector<tl::expected<ResultT, ErrorCode>> batch_get_impl_(
         const std::vector<std::string>& keys, CreateHandlesFn&& create_handles,
-        ExtractFn&& extract);
+        ExtractFn&& extract, DestinationFn&& resolve_destination,
+        PrepareColdFn&& prepare_cold);
 
     std::vector<tl::expected<ReadTaskHandle, ErrorCode>>
     batch_create_get_handles_(const std::vector<std::string>& keys,
@@ -626,7 +664,7 @@ class P2PClientService final {
     async_simple::coro::Lazy<ErrorCode> run_forward_read_on_route_(
         const ResolvedRoute& route, std::shared_ptr<RemoteReadRequest> req);
 
-    async_simple::coro::Lazy<std::vector<ResolvedRoute>>
+    async_simple::coro::Lazy<RouteIterator::RouteResult>
     async_resolve_routes_from_master_(std::string_view key,
                                       const P2PReadRouteConfig& config);
 
@@ -730,6 +768,7 @@ class P2PClientService final {
     // Heartbeats since the last SYNC_CLIENT_METRIC task.
     int metric_sync_heartbeat_count_ = 0;
     P2PMasterClient master_client_;
+    std::unique_ptr<P2PKvcsPeer> kvcs_peer_;
     uint16_t client_rpc_port_ = 0;
 
     std::unique_ptr<coro_rpc::coro_rpc_server> client_rpc_server_;

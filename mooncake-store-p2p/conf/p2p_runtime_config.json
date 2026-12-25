@@ -1,4 +1,5 @@
 {
+    "kvcs_enabled": false,
     "write": {
         "max_candidates": 2,
         "strategy": 1,

@@ -56,6 +56,14 @@ enum class EventType : uint8_t {
 
 const char* ToString(EventType type);
 
+enum class CommitSource : uint8_t {
+    UNKNOWN,
+    USER_WRITE,
+    MIGRATION,
+    REPLICATION,
+    PREFETCH,
+};
+
 /**
  * @struct BlockEvent
  */
@@ -69,6 +77,8 @@ struct BlockEvent {
     size_t size_bytes = 0;
     // Set for ALLOCATION_FAILURE: the original allocator error.
     std::optional<ErrorCode> error;
+    // Meaningful only for kCommit.
+    CommitSource commit_source = CommitSource::UNKNOWN;
 };
 
 /**

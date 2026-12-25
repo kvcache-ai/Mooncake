@@ -10,7 +10,6 @@
 #include <limits>
 #include <regex>
 #include <set>
-#include <span>
 #include <stdexcept>
 #include <thread>
 #include <type_traits>
@@ -794,7 +793,8 @@ thread_local bool DataManager::reclaiming_ = false;
 tl::expected<std::unique_ptr<DataManager>, ErrorCode> DataManager::create(
     const DataManagerOptions& config,
     std::shared_ptr<TransferEngine> transfer_engine,
-    MetadataCallbacks callbacks, DataManagerMetrics metrics) {
+    MetadataCallbacks callbacks, DataManagerMetrics metrics,
+    EventConsumer* commit_consumer) {
     if (!transfer_engine) {
         LOG(ERROR) << "DataManager::Create: transfer_engine must not be null";
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
@@ -802,7 +802,8 @@ tl::expected<std::unique_ptr<DataManager>, ErrorCode> DataManager::create(
 
     auto manager = std::make_unique<DataManager>(
         config, std::move(transfer_engine), std::move(callbacks),
-        metrics.tier_metric, metrics.key_retention);
+        metrics.tier_metric, metrics.key_retention,
+        std::make_shared<SteadyClock>(), commit_consumer);
     auto initialized = manager->init();
     if (!initialized) {
         LOG(ERROR) << "Failed to initialize DataManager: "
@@ -817,14 +818,16 @@ DataManager::DataManager(const DataManagerOptions& config,
                          MetadataCallbacks callbacks,
                          std::shared_ptr<TierMetric> tier_metric,
                          std::shared_ptr<KeyRetentionMetric> key_retention,
-                         std::shared_ptr<Clock> clock)
+                         std::shared_ptr<Clock> clock,
+                         EventConsumer* commit_consumer)
     : config_(config),
       clock_(std::move(clock)),
       block_registry_(config.registry),
       transfer_engine_(std::move(transfer_engine)),
       metadata_callbacks_(std::move(callbacks)),
       tier_metric_(std::move(tier_metric)),
-      key_retention_metric_(std::move(key_retention)) {
+      key_retention_metric_(std::move(key_retention)),
+      commit_consumer_(commit_consumer) {
     CHECK(clock_ != nullptr) << "DataManager requires a Clock";
     rectify_callback_ = metadata_callbacks_.rectify_route;
     leases_ = std::make_unique<LeaseManager>(config_.key_lease, clock_,
@@ -996,6 +999,10 @@ tl::expected<void, ErrorCode> DataManager::init() {
     for (EventConsumer* consumer :
          {offload_consumer_.get(), onboard_consumer_.get()}) {
         auto registered = event_center_->register_consumer(consumer);
+        if (!registered) return tl::make_unexpected(registered.error());
+    }
+    if (commit_consumer_ != nullptr) {
+        auto registered = event_center_->register_consumer(commit_consumer_);
         if (!registered) return tl::make_unexpected(registered.error());
     }
     event_center_->start();
@@ -1337,7 +1344,7 @@ tl::expected<void, ErrorCode> DataManager::commit_block_(const std::string& key,
             return tl::make_unexpected(registration.error());
         }
         const BlockRegistrationHandle handle = registration.value();
-        BlockId block_id;
+        BlockId committed_id;
 
         {
             auto guard = handle.lock_mutation();
@@ -1356,7 +1363,7 @@ tl::expected<void, ErrorCode> DataManager::commit_block_(const std::string& key,
             if (!registered) {
                 return tl::make_unexpected(registered.error());
             }
-            block_id = registered->id();
+            committed_id = registered->id();
         }
         // Everything below runs with the mutation guard released. Publishing
         // under it would push into an event queue -- and, on a full queue, run
@@ -1372,7 +1379,8 @@ tl::expected<void, ErrorCode> DataManager::commit_block_(const std::string& key,
         // hot-key reporting without inflating the read heat that triggers
         // promotion from a slower tier.
         frequency_tracker_->on_commit(handle.id(), key);
-        tiler.notify_registered(handle, block_id, size_bytes);
+        tiler.notify_registered(handle, committed_id, size_bytes,
+                                CommitSource::USER_WRITE);
         // A commit of a key rectify recently asked Master to drop means that
         // miss was a false positive.
         note_commit_for_rectify_witness_(key);
@@ -1681,6 +1689,30 @@ bool DataManager::exist(std::string_view key,
     // Exact, never satisfied from a presence hint, and it must not disturb the
     // access statistics.
     return find_replica_(*registration, tier_id).has_value();
+}
+
+tl::expected<ImmutableBlock, ErrorCode> DataManager::match_commit(
+    const BlockToken& token) const {
+    const TilerManager* tiler = tilers_.find(token.tiler_id);
+    if (tiler == nullptr) {
+        return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
+    }
+
+    auto registration = token.registration.lock();
+    if (!registration || registration->id() != token.registration_id ||
+        registration->key() != token.key || registration->is_retired() ||
+        !block_registry_.is_canonical(*registration)) {
+        return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
+    }
+
+    // Match pins the entry under the index shard lock. Its identity and size
+    // cannot change even if the entry is detached immediately afterward.
+    auto block = tiler->match(*registration);
+    if (!block || block->id() != token.block_id ||
+        block->size() != token.size_bytes) {
+        return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
+    }
+    return block;
 }
 
 std::vector<UUID> DataManager::get_replica_tier_ids(
@@ -2029,8 +2061,8 @@ tl::expected<void, ErrorCode> DataManager::write_commit(
     if (std::holds_alternative<CompletedBlock>(detached->transaction)) {
         completed = std::move(std::get<CompletedBlock>(detached->transaction));
     } else {
-        auto finished = std::move(std::get<MutableBlock>(detached->transaction))
-                            .complete(owned_key);
+        auto& block = std::get<MutableBlock>(detached->transaction);
+        auto finished = std::move(block).complete(owned_key);
         if (!finished) return tl::make_unexpected(finished.error());
         completed = std::move(finished.value());
     }

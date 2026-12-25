@@ -283,6 +283,11 @@ std::vector<tl::expected<bool, ErrorCode>> P2PMasterClient::batch_exist_key(
         invoke_batch_rpc_<&P2PMasterRpcService::batch_exist_key, bool>(
             object_keys.size(), object_keys);
     timer.log_response("result=", result.size(), " keys");
+    if (result.size() != object_keys.size()) {
+        LOG(ERROR) << "BatchExistKey RPC returned inconsistent result";
+        result.assign(object_keys.size(),
+                      tl::make_unexpected(ErrorCode::RPC_FAIL));
+    }
     return result;
 }
 
