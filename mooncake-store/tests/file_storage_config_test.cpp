@@ -424,6 +424,85 @@ TEST_F(FileStorageConfigTest, ValidateFailsOnInvalidLimits) {
     EXPECT_FALSE(config.Validate());
 }
 
+TEST_F(FileStorageConfigTest,
+       ValidateRejectsMultiPathAndPaddedPathForOffsetAllocator) {
+    const auto d0 = data_path / "disk0";
+    const auto d1 = data_path / "disk1";
+    const auto interior_space_dir = data_path / "disk with space";
+    std::filesystem::create_directories(d0);
+    std::filesystem::create_directories(d1);
+    std::filesystem::create_directories(interior_space_dir);
+    ASSERT_TRUE(std::filesystem::is_directory(d0));
+    ASSERT_TRUE(std::filesystem::is_directory(d1));
+    ASSERT_TRUE(std::filesystem::is_directory(interior_space_dir));
+
+    FileStorageConfig config;
+    config.storage_backend_type = StorageBackendType::kBucket;
+    config.storage_filepath = d0.string() + "," + d1.string();
+    EXPECT_TRUE(config.Validate());
+
+    config.storage_backend_type = StorageBackendType::kOffsetAllocator;
+    config.storage_filepath = d0.string() + "," + d1.string();
+    // Stale single-entry storage_paths cache must not bypass rejection.
+    config.storage_paths = {d0.string()};
+    EXPECT_FALSE(config.Validate());
+
+    config.storage_filepath = d0.string() + " , " + d1.string();
+    EXPECT_FALSE(config.Validate());
+
+    config.storage_filepath = d0.string() + "," + d0.string();
+    EXPECT_FALSE(config.Validate());
+
+    config.storage_filepath = d0.string() + ",";
+    EXPECT_FALSE(config.Validate());
+
+    config.storage_filepath = "," + d0.string();
+    EXPECT_FALSE(config.Validate());
+
+    // Leading/trailing ASCII whitespace on a single path would be trimmed by
+    // ResolveOffloadDiskPaths() while OffsetAllocator uses the raw string.
+    const std::string whitespace = " \t\n\r\v\f";
+    for (char ch : whitespace) {
+        const std::string pad(1, ch);
+        for (const std::string& padded :
+             {pad, pad + d0.string(), d0.string() + pad,
+              pad + d0.string() + pad}) {
+            SCOPED_TRACE(::testing::PrintToString(padded));
+            config.storage_filepath = padded;
+            config.storage_paths = {d0.string()};
+            EXPECT_FALSE(config.Validate());
+        }
+    }
+    config.storage_filepath = " \t" + d0.string() + "\r\n";
+    config.storage_paths = {d0.string()};
+    EXPECT_FALSE(config.Validate());
+
+    // Environment-populated padded path must also be rejected even though
+    // storage_paths holds the trimmed directory.
+    SetEnv("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+           "offset_allocator_storage_backend");
+    SetEnv("MOONCAKE_OFFLOAD_FILE_STORAGE_PATH", " " + d0.string());
+    auto env_config = FileStorageConfig::FromEnvironment();
+    EXPECT_EQ(env_config.storage_filepath, " " + d0.string());
+    EXPECT_EQ(env_config.storage_paths,
+              (std::vector<std::string>{d0.string()}));
+    EXPECT_FALSE(env_config.Validate());
+    env_config.storage_filepath = d0.string();
+    EXPECT_TRUE(env_config.Validate());
+
+    // Valid single paths (including trailing slash and interior spaces)
+    // succeed even if storage_paths cache is stale.
+    config.storage_paths = {d0.string(), d1.string()};
+    config.storage_filepath = d0.string();
+    EXPECT_TRUE(config.Validate());
+
+    config.storage_filepath = d0.string() + "/";
+    EXPECT_TRUE(config.Validate());
+
+    config.storage_filepath = interior_space_dir.string();
+    EXPECT_TRUE(config.Validate());
+}
+
 }  // namespace
 
 TEST_F(FileStorageConfigTest, OffloadWriteWorkersValidateConfiguration) {
