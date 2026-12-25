@@ -7,8 +7,8 @@
 
 namespace mooncake {
 namespace {
-constexpr uint32_t kDefaultLeaseDurationMs = 5000;
-constexpr uint32_t kDefaultLeaseScanIntervalMs = 1000;
+constexpr uint32_t DEFAULT_LEASE_DURATION_MS = 5000;
+constexpr uint32_t DEFAULT_LEASE_SCAN_INTERVAL_MS = 1000;
 }  // namespace
 
 namespace {
@@ -33,10 +33,10 @@ size_t PinnedLeaseIdHash::operator()(const PinnedLeaseId& id) const noexcept {
 LeaseManager::LeaseManager(const KeyLeaseConfig& config,
                            std::shared_ptr<Clock> clock, size_t shard_count)
     : lease_duration_(config.duration_ms > 0 ? config.duration_ms
-                                             : kDefaultLeaseDurationMs),
-      scan_interval_(std::max<uint32_t>(1, config.scan_interval_ms > 0
-                                               ? config.scan_interval_ms
-                                               : kDefaultLeaseScanIntervalMs)),
+                                             : DEFAULT_LEASE_DURATION_MS),
+      scan_interval_(std::max<uint32_t>(
+          1, config.scan_interval_ms > 0 ? config.scan_interval_ms
+                                         : DEFAULT_LEASE_SCAN_INTERVAL_MS)),
       clock_(std::move(clock)) {
     CHECK(clock_ != nullptr) << "LeaseManager requires a Clock";
     const size_t shards = std::max<size_t>(1, shard_count);
@@ -46,12 +46,12 @@ LeaseManager::LeaseManager(const KeyLeaseConfig& config,
         pending_writes_.push_back(std::make_unique<PendingWriteShard>());
         pinned_reads_.push_back(std::make_unique<PinnedLeaseShard>());
     }
-    scanner_ = std::thread(&LeaseManager::ScannerMain, this);
+    scanner_ = std::thread(&LeaseManager::scanner_main_, this);
 }
 
-LeaseManager::~LeaseManager() { StopAndDrain(); }
+LeaseManager::~LeaseManager() { stop_and_drain(); }
 
-size_t LeaseManager::ShardFor(std::string_view key) const {
+size_t LeaseManager::shard_for_(std::string_view key) const {
     return StringHash{}(key) % pending_writes_.size();
 }
 
@@ -59,13 +59,13 @@ size_t LeaseManager::ShardFor(std::string_view key) const {
 // Pending writes
 // ---------------------------------------------------------------------------
 
-tl::expected<UUID, ErrorCode> LeaseManager::ReservePendingWrite(
+tl::expected<UUID, ErrorCode> LeaseManager::reserve_pending_write(
     std::string_view key, Clock::time_point deadline) {
     if (key.empty()) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
 
-    auto& shard = *pending_writes_[ShardFor(key)];
-    const auto now = clock_->Now();
-    const UUID token = generate_uuid();
+    auto& shard = *pending_writes_[shard_for_(key)];
+    const auto now = clock_->now();
+    const UUID token = GenerateUuid();
 
     // The record is destroyed after the lock is released: it may own a
     // MutableBlock, whose destructor frees a physical block.
@@ -100,13 +100,13 @@ tl::expected<UUID, ErrorCode> LeaseManager::ReservePendingWrite(
     return token;
 }
 
-tl::expected<void, ErrorCode> LeaseManager::AttachPendingWriteTransaction(
+tl::expected<void, ErrorCode> LeaseManager::attach_pending_write_transaction(
     std::string_view key, const UUID& token, const UUID& tiler_id,
     std::variant<MutableBlock, CompletedBlock> transaction) {
     if (key.empty() || IsZeroUUID(token)) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    auto& shard = *pending_writes_[ShardFor(key)];
+    auto& shard = *pending_writes_[shard_for_(key)];
 
     // Held so the rejected transaction is destroyed outside the shard lock.
     std::optional<std::variant<MutableBlock, CompletedBlock>> rejected;
@@ -118,7 +118,7 @@ tl::expected<void, ErrorCode> LeaseManager::AttachPendingWriteTransaction(
             rejected = std::move(transaction);
         } else if (it->second.write_token != token) {
             rejected = std::move(transaction);
-        } else if (it->second.deadline <= clock_->Now()) {
+        } else if (it->second.deadline <= clock_->now()) {
             rejected = std::move(transaction);
             error = ErrorCode::LEASE_EXPIRED;
         } else {
@@ -136,13 +136,13 @@ tl::expected<void, ErrorCode> LeaseManager::AttachPendingWriteTransaction(
 }
 
 tl::expected<LeaseManager::DetachedPendingWrite, ErrorCode>
-LeaseManager::DetachPendingWriteTransaction(std::string_view key,
-                                            const UUID& token) {
+LeaseManager::detach_pending_write_transaction(std::string_view key,
+                                               const UUID& token) {
     if (key.empty() || IsZeroUUID(token)) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    auto& shard = *pending_writes_[ShardFor(key)];
-    const auto now = clock_->Now();
+    auto& shard = *pending_writes_[shard_for_(key)];
+    const auto now = clock_->now();
 
     std::optional<DetachedPendingWrite> detached;
     ErrorCode error = ErrorCode::OK;
@@ -169,13 +169,13 @@ LeaseManager::DetachPendingWriteTransaction(std::string_view key,
     return std::move(*detached);
 }
 
-tl::expected<PendingWriteLease, ErrorCode> LeaseManager::TakePendingWrite(
+tl::expected<PendingWriteLease, ErrorCode> LeaseManager::take_pending_write(
     std::string_view key, const UUID& token) {
     if (key.empty() || IsZeroUUID(token)) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    auto& shard = *pending_writes_[ShardFor(key)];
-    const auto now = clock_->Now();
+    auto& shard = *pending_writes_[shard_for_(key)];
+    const auto now = clock_->now();
 
     // Same ordering rule: take it out under the lock, let the caller (or this
     // function's error path) destroy it outside.
@@ -208,10 +208,10 @@ tl::expected<PendingWriteLease, ErrorCode> LeaseManager::TakePendingWrite(
     return taken;
 }
 
-bool LeaseManager::HasPendingWrite(std::string_view key) const {
+bool LeaseManager::has_pending_write(std::string_view key) const {
     if (key.empty()) return false;
-    auto& shard = *pending_writes_[ShardFor(key)];
-    const auto now = clock_->Now();
+    auto& shard = *pending_writes_[shard_for_(key)];
+    const auto now = clock_->now();
     std::lock_guard<std::mutex> lock(shard.mu);
     auto it = shard.records.find(key);
     return it != shard.records.end() && it->second.deadline > now;
@@ -221,17 +221,17 @@ bool LeaseManager::HasPendingWrite(std::string_view key) const {
 // Pinned reads
 // ---------------------------------------------------------------------------
 
-tl::expected<PinLeaseResult, ErrorCode> LeaseManager::Pin(
+tl::expected<PinLeaseResult, ErrorCode> LeaseManager::pin(
     ImmutableBlock block, Clock::time_point deadline) {
     if (!block) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
 
     PinnedLeaseId id;
-    id.key = block.Key();
-    id.registration_id = block.Registration();
-    id.block_id = block.Id();
+    id.key = block.key();
+    id.registration_id = block.registration();
+    id.block_id = block.id();
 
-    auto& shard = *pinned_reads_[ShardFor(id.key)];
-    const auto now = clock_->Now();
+    auto& shard = *pinned_reads_[shard_for_(id.key)];
+    const auto now = clock_->now();
 
     // Any lease we drop is destroyed after the lock: it owns an ImmutableBlock.
     PinnedReadLease dropped;
@@ -262,7 +262,7 @@ tl::expected<PinLeaseResult, ErrorCode> LeaseManager::Pin(
         PinnedReadLease lease;
         lease.id = id;
         lease.block = std::move(block);
-        lease.read_token = generate_uuid();
+        lease.read_token = GenerateUuid();
         lease.ref_count = 1;
         lease.deadline = deadline;
 
@@ -279,13 +279,13 @@ tl::expected<PinLeaseResult, ErrorCode> LeaseManager::Pin(
     return result;
 }
 
-tl::expected<void, ErrorCode> LeaseManager::Unpin(std::string_view key,
+tl::expected<void, ErrorCode> LeaseManager::unpin(std::string_view key,
                                                   const UUID& token) {
     if (key.empty() || IsZeroUUID(token)) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    auto& shard = *pinned_reads_[ShardFor(key)];
-    const auto now = clock_->Now();
+    auto& shard = *pinned_reads_[shard_for_(key)];
+    const auto now = clock_->now();
 
     PinnedReadLease released;
     ErrorCode error = ErrorCode::OK;
@@ -337,7 +337,7 @@ tl::expected<void, ErrorCode> LeaseManager::Unpin(std::string_view key,
 // Expiry
 // ---------------------------------------------------------------------------
 
-size_t LeaseManager::ScanPendingWrites(
+size_t LeaseManager::scan_pending_writes_(
     Clock::time_point now, std::vector<PendingWriteLease>& detached) {
     size_t removed = 0;
     for (auto& shard : pending_writes_) {
@@ -361,8 +361,8 @@ size_t LeaseManager::ScanPendingWrites(
     return removed;
 }
 
-size_t LeaseManager::ScanPinnedReads(Clock::time_point now,
-                                     std::vector<PinnedReadLease>& detached) {
+size_t LeaseManager::scan_pinned_reads_(
+    Clock::time_point now, std::vector<PinnedReadLease>& detached) {
     size_t removed = 0;
     for (auto& shard : pinned_reads_) {
         std::lock_guard<std::mutex> lock(shard->mu);
@@ -385,21 +385,21 @@ size_t LeaseManager::ScanPinnedReads(Clock::time_point now,
     return removed;
 }
 
-size_t LeaseManager::ScanExpiredNow() {
-    const auto now = clock_->Now();
+size_t LeaseManager::scan_expired_now() {
+    const auto now = clock_->now();
     // Detached under the shard locks, destroyed here: a MutableBlock or an
     // ImmutableBlock destructor must never run inside a lease shard lock,
     // because it can call BlockPool::Free.
     std::vector<PendingWriteLease> writes;
     std::vector<PinnedReadLease> reads;
     const size_t removed =
-        ScanPendingWrites(now, writes) + ScanPinnedReads(now, reads);
+        scan_pending_writes_(now, writes) + scan_pinned_reads_(now, reads);
     writes.clear();
     reads.clear();
     return removed;
 }
 
-void LeaseManager::ScannerMain() {
+void LeaseManager::scanner_main_() {
     for (;;) {
         {
             std::unique_lock<std::mutex> lock(scanner_mu_);
@@ -407,14 +407,14 @@ void LeaseManager::ScannerMain() {
                                  [this] { return scanner_stop_; });
             if (scanner_stop_) return;
         }
-        const size_t removed = ScanExpiredNow();
+        const size_t removed = scan_expired_now();
         if (removed > 0) {
             VLOG(1) << "LeaseManager expired " << removed << " leases";
         }
     }
 }
 
-void LeaseManager::StopAndDrain() {
+void LeaseManager::stop_and_drain() {
     {
         std::lock_guard<std::mutex> lock(scanner_mu_);
         if (!scanner_stop_) {
@@ -449,7 +449,7 @@ void LeaseManager::StopAndDrain() {
     reads.clear();
 }
 
-size_t LeaseManager::PendingWriteCount() const {
+size_t LeaseManager::pending_write_count() const {
     size_t total = 0;
     for (const auto& shard : pending_writes_) {
         std::lock_guard<std::mutex> lock(shard->mu);
@@ -458,7 +458,7 @@ size_t LeaseManager::PendingWriteCount() const {
     return total;
 }
 
-size_t LeaseManager::PinnedLeaseCount() const {
+size_t LeaseManager::pinned_lease_count() const {
     size_t total = 0;
     for (const auto& shard : pinned_reads_) {
         std::lock_guard<std::mutex> lock(shard->mu);
@@ -467,7 +467,7 @@ size_t LeaseManager::PinnedLeaseCount() const {
     return total;
 }
 
-size_t LeaseManager::PinnedTokenIndexSize() const {
+size_t LeaseManager::pinned_token_index_size() const {
     size_t total = 0;
     for (const auto& shard : pinned_reads_) {
         std::lock_guard<std::mutex> lock(shard->mu);

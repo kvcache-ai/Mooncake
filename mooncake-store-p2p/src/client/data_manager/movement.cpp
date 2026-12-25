@@ -6,9 +6,9 @@ namespace mooncake {
 
 const char* ToString(MovementKind kind) {
     switch (kind) {
-        case MovementKind::kReplicate:
+        case MovementKind::REPLICATE:
             return "replicate";
-        case MovementKind::kMigrate:
+        case MovementKind::MIGRATE:
             return "migrate";
     }
     return "unknown";
@@ -16,9 +16,9 @@ const char* ToString(MovementKind kind) {
 
 const char* ToString(MovementPriority priority) {
     switch (priority) {
-        case MovementPriority::kForeground:
+        case MovementPriority::FOREGROUND:
             return "foreground";
-        case MovementPriority::kBackground:
+        case MovementPriority::BACKGROUND:
             return "background";
     }
     return "unknown";

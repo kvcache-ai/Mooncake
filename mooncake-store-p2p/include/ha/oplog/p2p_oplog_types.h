@@ -17,18 +17,18 @@ namespace mooncake {
 // P2P starts from 10 to avoid conflicts with future main extensions (5-9).
 
 // P2P-specific OpType values (use constexpr for switch-case)
-constexpr OpType OpType_PUBLISH_ROUTE = static_cast<OpType>(10);
-constexpr OpType OpType_WITHDRAW_ROUTE = static_cast<OpType>(11);
-constexpr OpType OpType_MOUNT_SEGMENT = static_cast<OpType>(12);
-constexpr OpType OpType_UNMOUNT_SEGMENT = static_cast<OpType>(13);
-constexpr OpType OpType_REGISTER_CLIENT = static_cast<OpType>(15);
-constexpr OpType OpType_UNREGISTER_CLIENT = static_cast<OpType>(16);
+constexpr OpType OP_TYPE_PUBLISH_ROUTE = static_cast<OpType>(10);
+constexpr OpType OP_TYPE_WITHDRAW_ROUTE = static_cast<OpType>(11);
+constexpr OpType OP_TYPE_MOUNT_SEGMENT = static_cast<OpType>(12);
+constexpr OpType OP_TYPE_UNMOUNT_SEGMENT = static_cast<OpType>(13);
+constexpr OpType OP_TYPE_REGISTER_CLIENT = static_cast<OpType>(15);
+constexpr OpType OP_TYPE_UNREGISTER_CLIENT = static_cast<OpType>(16);
 // Transient marker for a confirmed gap read from a committed OpLog range.
 // It is delivered to the in-process applier and never persisted to the store.
-constexpr OpType OpType_NOOP = static_cast<OpType>(17);
+constexpr OpType OP_TYPE_NOOP = static_cast<OpType>(17);
 
 inline bool IsBestEffortP2POpLog(OpType type) {
-    return type == OpType_PUBLISH_ROUTE;
+    return type == OP_TYPE_PUBLISH_ROUTE;
 }
 
 // ============================================================================

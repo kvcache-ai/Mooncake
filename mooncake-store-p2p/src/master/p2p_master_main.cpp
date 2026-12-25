@@ -110,7 +110,7 @@ DEFINE_uint32(standby_snapshot_chunk_size, 256,
 namespace mooncake {
 namespace {
 
-constexpr int kDefaultRedisPort = 6379;
+constexpr int DEFAULT_REDIS_PORT = 6379;
 
 bool IsCommandLineFlagExplicitlySet(const char* name) {
     google::CommandLineFlagInfo info;
@@ -306,12 +306,12 @@ void NormalizeRedisEndpoint(std::string& endpoint) {
     }
     if (endpoint.front() == '[') {
         if (endpoint.back() == ']') {
-            endpoint += ":" + std::to_string(kDefaultRedisPort);
+            endpoint += ":" + std::to_string(DEFAULT_REDIS_PORT);
         }
         return;
     }
     if (endpoint.find(':') == std::string::npos) {
-        endpoint += ":" + std::to_string(kDefaultRedisPort);
+        endpoint += ":" + std::to_string(DEFAULT_REDIS_PORT);
     }
 }
 
@@ -344,7 +344,8 @@ tl::expected<void, std::string> ValidateAndNormalize(
     if (config.oplog.enabled &&
         ParseOpLogStoreType(config.oplog.store_type) == OpLogStoreType::REDIS &&
         (config.oplog.async_write_batch_size == 0 ||
-         config.oplog.async_write_batch_size > kMaxRedisOpLogWriteBatchSize)) {
+         config.oplog.async_write_batch_size >
+             MAX_REDIS_OP_LOG_WRITE_BATCH_SIZE)) {
         return tl::make_unexpected("invalid oplog_async_write_batch_size");
     }
 
@@ -386,7 +387,7 @@ tl::expected<void, std::string> ValidateAndNormalize(
         (config.ha.snapshot_service_port >
              std::numeric_limits<uint16_t>::max() ||
          config.ha.snapshot_chunk_size == 0 ||
-         config.ha.snapshot_chunk_size > kMaxStandbySnapshotChunkSize)) {
+         config.ha.snapshot_chunk_size > MAX_STANDBY_SNAPSHOT_CHUNK_SIZE)) {
         return tl::make_unexpected("invalid standby snapshot configuration");
     }
 
@@ -477,5 +478,5 @@ int main(int argc, char* argv[]) {
         LOG(ERROR) << config.error();
         return 1;
     }
-    return mooncake::P2PMaster(config.value()).Run();
+    return mooncake::P2PMaster(config.value()).run();
 }

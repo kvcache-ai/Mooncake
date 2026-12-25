@@ -51,14 +51,14 @@ ClientBufferAllocator::ClientBufferAllocator(size_t size,
     : owned_buffer_(nullptr, BufferDeleter{protocol}), buffer_size_(size) {
     if (size == 0) return;
 
-    constexpr size_t alignment = 64;
+    constexpr size_t ALIGNMENT = 64;
     if (use_hugepage) {
         auto& mapped_size = owned_buffer_.get_deleter().mapped_size;
         owned_buffer_.reset(
-            allocate_buffer_mmap_memory(size, alignment, mapped_size));
+            AllocateBufferMmapMemory(size, ALIGNMENT, mapped_size));
     } else {
         owned_buffer_.reset(
-            allocate_buffer_allocator_memory(size, protocol, alignment));
+            AllocateBufferAllocatorMemory(size, protocol, ALIGNMENT));
     }
     if (!owned_buffer_) {
         LOG(ERROR) << "Failed to allocate client buffer, size=" << size
@@ -87,9 +87,9 @@ ClientBufferAllocator::ClientBufferAllocator(void* addr, size_t size)
 void ClientBufferAllocator::BufferDeleter::operator()(
     void* ptr) const noexcept {
     if (mapped_size != 0) {
-        free_buffer_mmap_memory(ptr, mapped_size);
+        FreeBufferMmapMemory(ptr, mapped_size);
     } else {
-        free_memory(protocol, ptr);
+        FreeMemory(protocol, ptr);
     }
 }
 
@@ -132,19 +132,19 @@ size_t CalculateSliceSize(std::span<const Slice> slices) {
     return slice_size;
 }
 
-std::vector<Slice> split_into_slices(BufferHandle& handle) {
+std::vector<Slice> SplitIntoSlices(BufferHandle& handle) {
     auto base = static_cast<uint8_t*>(handle.ptr());
     auto length = handle.size();
-    return split_into_slices(base, length);
+    return SplitIntoSlices(base, length);
 }
 
-std::vector<Slice> split_into_slices(void* buffer, size_t length) {
+std::vector<Slice> SplitIntoSlices(void* buffer, size_t length) {
     std::vector<Slice> slices;
     auto base = static_cast<uint8_t*>(buffer);
     size_t offset = 0;
 
     while (offset < length) {
-        size_t chunk_size = std::min(length - offset, kMaxSliceSize);
+        size_t chunk_size = std::min(length - offset, MAX_SLICE_SIZE);
         slices.push_back({base + offset, chunk_size});
         offset += chunk_size;
     }

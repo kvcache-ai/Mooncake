@@ -7,7 +7,7 @@ struct ClientAutoPortConfig {
     int min_port = 12300;
     int max_port = 14300;
 
-    static ClientAutoPortConfig FromEnvironment();
+    static ClientAutoPortConfig from_environment();
 };
 
 }  // namespace mooncake

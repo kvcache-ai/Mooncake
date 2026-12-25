@@ -217,8 +217,8 @@ P2PMasterMetricManager::P2PMasterMetricManager()
       batch_get_write_route_failed_items_(
           "master_batch_get_write_route_failed_items_total",
           "Total number of failed items in BatchGetWriteRoute requests") {
-    update_metrics_for_zero_output();
-    update_arch_metrics_for_zero_output();
+    update_metrics_for_zero_output_();
+    update_arch_metrics_for_zero_output_();
 }
 
 void P2PMasterMetricManager::reset_all_metrics() {
@@ -226,7 +226,7 @@ void P2PMasterMetricManager::reset_all_metrics() {
     new (this) P2PMasterMetricManager();
 }
 
-void P2PMasterMetricManager::update_metrics_for_zero_output() {
+void P2PMasterMetricManager::update_metrics_for_zero_output_() {
     // Update Gauges (use update(0) to mark as changed)
     mem_allocated_size_.update(0);
     mem_total_capacity_.update(0);
@@ -795,7 +795,7 @@ std::string P2PMasterMetricManager::serialize_metrics() {
     serialize_metric(component_info_);
 
     std::string cluster_part;
-    client_metrics_aggregator_.Serialize(cluster_part);
+    client_metrics_aggregator_.serialize(cluster_part);
     ss << cluster_part;
 
     return ss.str();
@@ -850,14 +850,14 @@ std::string P2PMasterMetricManager::get_summary_string() {
     int64_t heartbeat_fails = heartbeat_failures_.value();
 
     // --- Format the summary string ---
-    ss << "Mem Storage: " << byte_size_to_string(mem_allocated) << " / "
-       << byte_size_to_string(mem_capacity);
+    ss << "Mem Storage: " << ByteSizeToString(mem_allocated) << " / "
+       << ByteSizeToString(mem_capacity);
     if (mem_capacity > 0) {
         ss << " (" << std::fixed << std::setprecision(1)
            << ((double)mem_allocated / (double)mem_capacity * 100.0) << "%)";
     }
-    ss << " | SSD Storage: " << byte_size_to_string(file_allocated) << " / "
-       << byte_size_to_string(file_capacity);
+    ss << " | SSD Storage: " << ByteSizeToString(file_allocated) << " / "
+       << ByteSizeToString(file_capacity);
     ss << " | Keys: " << keys;
     ss << " | Clients: " << active_clients;
 
@@ -947,11 +947,11 @@ std::string P2PMasterMetricManager::get_summary_string() {
 
     summary += " | ";
     summary += arch_ss.str();
-    summary += client_metrics_aggregator_.Summary();
+    summary += client_metrics_aggregator_.summary();
     return summary;
 }
 
-void P2PMasterMetricManager::update_arch_metrics_for_zero_output() {
+void P2PMasterMetricManager::update_arch_metrics_for_zero_output_() {
     // inc(0) marks metrics changed so zeros serialize.
     get_write_route_requests_.inc(0);
     get_write_route_failures_.inc(0);
@@ -1022,13 +1022,13 @@ void P2PMasterMetricManager::inc_batch_get_write_route_partial_success(
     batch_get_write_route_failed_items_.inc(failed_items);
 }
 
-void P2PMasterMetricManager::UpdateClientMetrics(
+void P2PMasterMetricManager::update_client_metrics(
     const UUID& client_id, const ClientMetricSnapshot& snapshot) {
-    client_metrics_aggregator_.Update(client_id, snapshot);
+    client_metrics_aggregator_.update(client_id, snapshot);
 }
 
-void P2PMasterMetricManager::OnClientRemoved(const UUID& client_id) {
-    client_metrics_aggregator_.OnClientRemoved(client_id);
+void P2PMasterMetricManager::on_client_removed(const UUID& client_id) {
+    client_metrics_aggregator_.on_client_removed(client_id);
 }
 
 // Operation Statistics Getters

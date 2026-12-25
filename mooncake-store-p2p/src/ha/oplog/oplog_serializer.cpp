@@ -60,7 +60,7 @@ bool DeserializeOpLogEntry(const std::string& json_str, OpLogEntry& entry) {
     }
 
     std::string size_reason;
-    if (!OpLogManager::ValidateEntrySize(entry, &size_reason)) {
+    if (!OpLogManager::validate_entry_size(entry, &size_reason)) {
         LOG(ERROR) << "OpLogSerializer: entry size rejected, sequence_id="
                    << entry.sequence_id << ", key=" << entry.object_key
                    << ", reason=" << size_reason;

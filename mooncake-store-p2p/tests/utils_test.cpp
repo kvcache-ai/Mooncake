@@ -17,7 +17,7 @@ TEST(UtilsTest, IsZeroUUID) {
 TEST(UtilsTest, MergeLabelsPreservesClusterPrecedence) {
     const std::map<std::string, std::string> labels = {
         {"cluster_id", "caller-cluster"}, {"instance", "test-instance"}};
-    const auto merged = merge_labels(labels);
+    const auto merged = MergeLabels(labels);
     // The helper caches the cluster ID at process startup; do not change it
     // here.
     const char* cluster = std::getenv("MC_STORE_CLUSTER_ID");
@@ -29,7 +29,7 @@ TEST(UtilsTest, MergeLabelsPreservesClusterPrecedence) {
 
 TEST(UtilsTest, SplitStringBasic) {
     std::string input = "a, b ,c, d";
-    auto tokens = splitString(input, ',', true, false);
+    auto tokens = SplitString(input, ',', true, false);
 
     ASSERT_EQ(tokens.size(), 4);
     EXPECT_EQ(tokens[0], "a");

@@ -26,20 +26,20 @@ constexpr size_t SZ_512MB = 512 * 1024 * 1024;
 #endif
 #endif  // __linux__
 constexpr size_t SZ_1GB = 1024 * 1024 * 1024;
-inline constexpr size_t kDefaultBufferAlignment = 16 * 1024 * 1024;
+inline constexpr size_t DEFAULT_BUFFER_ALIGNMENT = 16 * 1024 * 1024;
 
 /**
  * @brief Allocates memory for the `BufferAllocator` class.
  * @param total_size The total size of the memory to allocate.
  * @return A pointer to the allocated memory.
  */
-void* allocate_buffer_allocator_memory(
+void* AllocateBufferAllocatorMemory(
     size_t total_size, const std::string& protocol = "",
-    size_t alignment = kDefaultBufferAlignment);
+    size_t alignment = DEFAULT_BUFFER_ALIGNMENT);
 
-void free_memory(const std::string& protocol, void* ptr);
+void FreeMemory(const std::string& protocol, void* ptr);
 
-inline size_t align_up(size_t size, size_t alignment) {
+inline size_t AlignUp(size_t size, size_t alignment) {
     if (alignment == 0) {
         return size;
     }
@@ -47,8 +47,8 @@ inline size_t align_up(size_t size, size_t alignment) {
 }
 
 // A zero page size means that no page alignment was requested.
-[[nodiscard]] inline std::optional<size_t> try_align_to_page(size_t size,
-                                                             size_t page_size) {
+[[nodiscard]] inline std::optional<size_t> TryAlignToPage(size_t size,
+                                                          size_t page_size) {
     if (page_size == 0) return size;
     const size_t padding = page_size - 1;
     if (size > std::numeric_limits<size_t>::max() - padding) {
@@ -57,18 +57,18 @@ inline size_t align_up(size_t size, size_t alignment) {
     return ((size + padding) / page_size) * page_size;
 }
 
-[[nodiscard]] size_t get_hugepage_size_from_env(
-    unsigned int* out_flags = nullptr, bool use_memfd = false);
+[[nodiscard]] size_t GetHugepageSizeFromEnv(unsigned int* out_flags = nullptr,
+                                            bool use_memfd = false);
 
 // Use the length-reporting overload when the requested size needs padding.
-void* allocate_buffer_mmap_memory(size_t total_size, size_t alignment);
+void* AllocateBufferMmapMemory(size_t total_size, size_t alignment);
 
 // On success, mapped_size is the page-rounded length to pass to munmap.
 // On failure it is zero. The requested alignment does not change this length.
-void* allocate_buffer_mmap_memory(size_t total_size, size_t alignment,
-                                  size_t& mapped_size);
+void* AllocateBufferMmapMemory(size_t total_size, size_t alignment,
+                               size_t& mapped_size);
 
 // Release exactly the supplied extent, independent of the current environment.
-void free_buffer_mmap_memory(void* ptr, size_t mapped_size);
+void FreeBufferMmapMemory(void* ptr, size_t mapped_size);
 
 }  // namespace mooncake

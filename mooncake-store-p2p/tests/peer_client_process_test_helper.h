@@ -24,7 +24,7 @@
 
 namespace mooncake::testing {
 
-inline constexpr char kPeerRpcServerChildMode[] =
+inline constexpr char PEER_RPC_SERVER_CHILD_MODE[] =
     "--mooncake-child-mode=rpc-server";
 
 class PeerClientTestControlRpcService {
@@ -32,20 +32,21 @@ class PeerClientTestControlRpcService {
     explicit PeerClientTestControlRpcService(DataManager& data_manager)
         : data_manager_(data_manager) {}
 
-    tl::expected<void, ErrorCode> PutKey(const std::string& key,
-                                         const std::string& data) {
+    tl::expected<void, ErrorCode> put_key(const std::string& key,
+                                          const std::string& data) {
         std::vector<Slice> slices{
             {const_cast<char*>(data.data()), data.size()}};
-        auto put_result = data_manager_.Put(key, slices);
+        auto put_result = data_manager_.put(key, slices);
         if (!put_result.has_value()) {
             return tl::make_unexpected(put_result.error());
         }
-        return put_result.value()->Wait();
+        return put_result.value()->wait();
     }
 
-    tl::expected<void, ErrorCode> DeleteKey(const std::string& key) {
-        auto delete_result = data_manager_.Delete(key, /*tier_id=*/std::nullopt,
-                                                  /*notify_master=*/false);
+    tl::expected<void, ErrorCode> delete_key(const std::string& key) {
+        auto delete_result =
+            data_manager_.delete_key(key, /*tier_id=*/std::nullopt,
+                                     /*notify_master=*/false);
         if (!delete_result.has_value() &&
             delete_result.error() != ErrorCode::OBJECT_NOT_FOUND) {
             return tl::make_unexpected(delete_result.error());
@@ -60,14 +61,15 @@ class PeerClientTestControlRpcService {
 inline void RegisterPeerClientTestControlRpcService(
     coro_rpc::coro_rpc_server& server,
     PeerClientTestControlRpcService& service) {
-    server.register_handler<&PeerClientTestControlRpcService::PutKey>(&service);
-    server.register_handler<&PeerClientTestControlRpcService::DeleteKey>(
+    server.register_handler<&PeerClientTestControlRpcService::put_key>(
+        &service);
+    server.register_handler<&PeerClientTestControlRpcService::delete_key>(
         &service);
 }
 
 class PeerClientTestControlClient {
    public:
-    tl::expected<void, ErrorCode> Connect(const std::string& endpoint) {
+    tl::expected<void, ErrorCode> connect(const std::string& endpoint) {
         endpoint_ = endpoint;
         coro_io::client_pool<coro_rpc::coro_rpc_client>::pool_config
             pool_conf{};
@@ -84,13 +86,13 @@ class PeerClientTestControlClient {
         return {};
     }
 
-    void Reset() {
+    void reset() {
         client_pool_.reset();
         client_pools_.reset();
         endpoint_.clear();
     }
 
-    async_simple::coro::Lazy<tl::expected<void, ErrorCode>> PutKey(
+    async_simple::coro::Lazy<tl::expected<void, ErrorCode>> put_key(
         const std::string& key, const std::string& data) {
         if (!client_pool_) {
             co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
@@ -99,7 +101,7 @@ class PeerClientTestControlClient {
         auto ret = co_await client_pool_->send_request(
             [&](coro_io::client_reuse_hint, coro_rpc::coro_rpc_client& client) {
                 return client
-                    .send_request<&PeerClientTestControlRpcService::PutKey>(
+                    .send_request<&PeerClientTestControlRpcService::put_key>(
                         key, data);
             });
         if (!ret.has_value()) {
@@ -113,7 +115,7 @@ class PeerClientTestControlClient {
         co_return rpc_result->result();
     }
 
-    async_simple::coro::Lazy<tl::expected<void, ErrorCode>> DeleteKey(
+    async_simple::coro::Lazy<tl::expected<void, ErrorCode>> delete_key(
         const std::string& key) {
         if (!client_pool_) {
             co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
@@ -122,7 +124,7 @@ class PeerClientTestControlClient {
         auto ret = co_await client_pool_->send_request(
             [&](coro_io::client_reuse_hint, coro_rpc::coro_rpc_client& client) {
                 return client
-                    .send_request<&PeerClientTestControlRpcService::DeleteKey>(
+                    .send_request<&PeerClientTestControlRpcService::delete_key>(
                         key);
             });
         if (!ret.has_value()) {
@@ -146,9 +148,9 @@ class PeerClientTestControlClient {
 
 class PeerClientRpcServerStack {
    public:
-    ~PeerClientRpcServerStack() { Stop(); }
+    ~PeerClientRpcServerStack() { stop(); }
 
-    bool Start() {
+    bool start() {
         transfer_engine_ = std::make_shared<TransferEngine>(false);
 
         auto manager = CreateDramDataManager(transfer_engine_, 1ULL << 30);
@@ -159,8 +161,8 @@ class PeerClientRpcServerStack {
         }
         data_manager_ = std::move(*manager);
         rpc_service_ =
-            std::make_unique<ClientRpcService>(*data_manager_, generate_uuid());
-        rpc_service_->SetReady();
+            std::make_unique<ClientRpcService>(*data_manager_, GenerateUuid());
+        rpc_service_->set_ready();
         control_service_ =
             std::make_unique<PeerClientTestControlRpcService>(*data_manager_);
 
@@ -179,20 +181,20 @@ class PeerClientRpcServerStack {
 
     uint16_t port() const { return server_->port(); }
 
-    std::optional<UUID> GetFirstTierId() const {
+    std::optional<UUID> get_first_tier_id() const {
         if (!data_manager_) {
             return std::nullopt;
         }
-        auto tier_views = data_manager_->GetTierViews();
+        auto tier_views = data_manager_->get_tier_views();
         if (tier_views.empty()) {
             return std::nullopt;
         }
         return tier_views[0].id;
     }
 
-    void Stop() {
+    void stop() {
         if (rpc_service_) {
-            rpc_service_->Stop();
+            rpc_service_->stop();
         }
         if (server_) {
             server_->stop();
@@ -216,8 +218,8 @@ inline int RunPeerRpcServerTestChild() {
     if (!SetUpTestChild()) return 1;
 
     PeerClientRpcServerStack stack;
-    if (!stack.Start()) return 1;
-    const auto tier_id = stack.GetFirstTierId();
+    if (!stack.start()) return 1;
+    const auto tier_id = stack.get_first_tier_id();
     if (!tier_id) {
         LOG(ERROR) << "Peer RPC server has no configured tier";
         return 1;
@@ -231,36 +233,36 @@ inline int RunPeerRpcServerTestChild() {
 
 class ScopedPeerClientRpcServerProcess {
    public:
-    bool Start() {
-        const auto ready = process_.Start(kPeerRpcServerChildMode);
+    bool start() {
+        const auto ready = process_.start(PEER_RPC_SERVER_CHILD_MODE);
         if (!ready) return false;
         port_ = static_cast<uint16_t>(ready->port);
         tier_id_ = {ready->tier_id_first, ready->tier_id_second};
-        auto connect_result = control_client_.Connect(endpoint());
+        auto connect_result = control_client_.connect(endpoint());
         if (!connect_result) {
             LOG(ERROR) << "Could not initialize peer RPC test control client: "
                        << connect_result.error();
-            Stop();
+            stop();
             return false;
         }
         return true;
     }
 
-    bool Stop() {
-        control_client_.Reset();
-        return process_.Stop();
+    bool stop() {
+        control_client_.reset();
+        return process_.stop();
     }
 
     UUID tier_id() const { return tier_id_; }
 
-    async_simple::coro::Lazy<tl::expected<void, ErrorCode>> PutKey(
+    async_simple::coro::Lazy<tl::expected<void, ErrorCode>> put_key(
         const std::string& key, const std::string& data) {
-        co_return co_await control_client_.PutKey(key, data);
+        co_return co_await control_client_.put_key(key, data);
     }
 
-    async_simple::coro::Lazy<tl::expected<void, ErrorCode>> DeleteKey(
+    async_simple::coro::Lazy<tl::expected<void, ErrorCode>> delete_key(
         const std::string& key) {
-        co_return co_await control_client_.DeleteKey(key);
+        co_return co_await control_client_.delete_key(key);
     }
 
     std::string endpoint() const {

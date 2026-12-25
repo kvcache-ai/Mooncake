@@ -4,7 +4,7 @@
 
 namespace mooncake {
 
-std::string P2PClientConfigBuilder::ResolveRuntimeConfigSource(
+std::string P2PClientConfigBuilder::resolve_runtime_config_source_(
     const std::string& runtime_config) {
     if (!runtime_config.empty()) {
         return runtime_config;

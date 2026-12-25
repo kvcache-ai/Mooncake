@@ -6,17 +6,17 @@ namespace mooncake {
 
 const char* ToString(AllocationSource source) {
     switch (source) {
-        case AllocationSource::kPut:
+        case AllocationSource::PUT:
             return "put";
-        case AllocationSource::kPreWrite:
+        case AllocationSource::PRE_WRITE:
             return "prewrite";
-        case AllocationSource::kWriteRemoteData:
+        case AllocationSource::WRITE_REMOTE_DATA:
             return "write_remote_data";
-        case AllocationSource::kMigration:
+        case AllocationSource::MIGRATION:
             return "migration";
-        case AllocationSource::kOnboard:
+        case AllocationSource::ONBOARD:
             return "onboard";
-        case AllocationSource::kCount:
+        case AllocationSource::COUNT:
             break;
     }
     return "unknown";
@@ -24,13 +24,13 @@ const char* ToString(AllocationSource source) {
 
 const char* ToString(LifecycleState state) {
     switch (state) {
-        case LifecycleState::kRunning:
+        case LifecycleState::RUNNING:
             return "running";
-        case LifecycleState::kStopping:
+        case LifecycleState::STOPPING:
             return "stopping";
-        case LifecycleState::kStopped:
+        case LifecycleState::STOPPED:
             return "stopped";
-        case LifecycleState::kDestroyed:
+        case LifecycleState::DESTROYED:
             return "destroyed";
     }
     return "unknown";
@@ -39,9 +39,9 @@ const char* ToString(LifecycleState state) {
 namespace {
 // Upper bound on synchronous reclaim rounds. More than this on the request
 // path turns an allocation failure into a latency cliff.
-constexpr uint32_t kMaxEvictRounds = 8;
+constexpr uint32_t MAX_EVICT_ROUNDS = 8;
 // Upper bound on the synchronous reclaim deadline, for the same reason.
-constexpr std::chrono::milliseconds kMaxEvictTimeout{1000};
+constexpr std::chrono::milliseconds MAX_EVICT_TIMEOUT{1000};
 }  // namespace
 
 tl::expected<void, ErrorCode> ValidateAllocationFailurePolicy(
@@ -53,15 +53,15 @@ tl::expected<void, ErrorCode> ValidateAllocationFailurePolicy(
         return {};
     }
     if (config.max_evict_rounds == 0 ||
-        config.max_evict_rounds > kMaxEvictRounds) {
+        config.max_evict_rounds > MAX_EVICT_ROUNDS) {
         LOG(ERROR) << "allocation_failure.max_evict_rounds must be in [1, "
-                   << kMaxEvictRounds << "], got " << config.max_evict_rounds;
+                   << MAX_EVICT_ROUNDS << "], got " << config.max_evict_rounds;
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     if (config.evict_timeout <= std::chrono::milliseconds::zero() ||
-        config.evict_timeout > kMaxEvictTimeout) {
+        config.evict_timeout > MAX_EVICT_TIMEOUT) {
         LOG(ERROR) << "allocation_failure.evict_timeout_ms must be in (0, "
-                   << kMaxEvictTimeout.count() << "], got "
+                   << MAX_EVICT_TIMEOUT.count() << "], got "
                    << config.evict_timeout.count();
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
@@ -82,7 +82,7 @@ AllocationFailureMetrics::AllocationFailureMetrics(
     }
 }
 
-AllocationFailureCounters& AllocationFailureMetrics::For(
+AllocationFailureCounters& AllocationFailureMetrics::counters_for(
     const UUID& tiler_id, AllocationSource source) {
     const size_t index = static_cast<size_t>(source);
     auto it = counters_.find(tiler_id);
@@ -108,7 +108,7 @@ LifecycleGate::Guard::Guard(Guard&& other) noexcept
 LifecycleGate::Guard& LifecycleGate::Guard::operator=(Guard&& other) noexcept {
     if (this != &other) {
         if (owner_ != nullptr) {
-            owner_->Release();
+            owner_->release_();
         }
         owner_ = std::move(other.owner_);
         other.owner_.reset();
@@ -118,32 +118,32 @@ LifecycleGate::Guard& LifecycleGate::Guard::operator=(Guard&& other) noexcept {
 
 LifecycleGate::Guard::~Guard() {
     if (owner_ != nullptr) {
-        owner_->Release();
+        owner_->release_();
         owner_.reset();
     }
 }
 
-bool LifecycleGate::Guard::IsUsable() const {
-    return owner_ != nullptr && !owner_->IsCancelled();
+bool LifecycleGate::Guard::is_usable() const {
+    return owner_ != nullptr && !owner_->is_cancelled();
 }
 
 // ---------------------------------------------------------------------------
 // LifecycleGate
 // ---------------------------------------------------------------------------
 
-tl::expected<LifecycleGate::Guard, ErrorCode> LifecycleGate::Acquire() {
+tl::expected<LifecycleGate::Guard, ErrorCode> LifecycleGate::acquire() {
     // Count first, then re-check: a Stop() that slips in between is caught by
     // the second read, and the guard we hand back is already accounted for so
     // Stop cannot conclude "no in-flight work" while we are still here.
     inflight_.fetch_add(1, std::memory_order_acq_rel);
-    if (state_.load(std::memory_order_acquire) != LifecycleState::kRunning) {
-        Release();
+    if (state_.load(std::memory_order_acquire) != LifecycleState::RUNNING) {
+        release_();
         return tl::make_unexpected(ErrorCode::SHUTTING_DOWN);
     }
     return Guard(shared_from_this());
 }
 
-void LifecycleGate::Release() {
+void LifecycleGate::release_() {
     const uint64_t previous = inflight_.fetch_sub(1, std::memory_order_acq_rel);
     DCHECK_GT(previous, 0U) << "LifecycleGate in-flight counter underflow";
     if (previous == 1) {
@@ -154,53 +154,53 @@ void LifecycleGate::Release() {
     }
 }
 
-bool LifecycleGate::BeginStop() {
-    LifecycleState expected = LifecycleState::kRunning;
-    return state_.compare_exchange_strong(expected, LifecycleState::kStopping,
+bool LifecycleGate::begin_stop() {
+    LifecycleState expected = LifecycleState::RUNNING;
+    return state_.compare_exchange_strong(expected, LifecycleState::STOPPING,
                                           std::memory_order_acq_rel);
 }
 
-bool LifecycleGate::WaitForNoInflight(std::chrono::milliseconds timeout) {
+bool LifecycleGate::wait_for_no_inflight(std::chrono::milliseconds timeout) {
     std::unique_lock<std::mutex> lock(wait_mu_);
     return wait_cv_.wait_for(lock, timeout, [this] {
         return inflight_.load(std::memory_order_acquire) == 0;
     });
 }
 
-void LifecycleGate::WaitForNoInflight() {
+void LifecycleGate::wait_for_no_inflight() {
     std::unique_lock<std::mutex> lock(wait_mu_);
     wait_cv_.wait(lock, [this] {
         return inflight_.load(std::memory_order_acquire) == 0;
     });
 }
 
-void LifecycleGate::BeginCancel() {
+void LifecycleGate::begin_cancel() {
     cancelled_.store(true, std::memory_order_release);
     std::lock_guard<std::mutex> lock(wait_mu_);
     wait_cv_.notify_all();
 }
 
-bool LifecycleGate::IsCancelled() const {
+bool LifecycleGate::is_cancelled() const {
     return cancelled_.load(std::memory_order_acquire);
 }
 
-void LifecycleGate::MarkStopped() {
-    LifecycleState expected = LifecycleState::kStopping;
-    state_.compare_exchange_strong(expected, LifecycleState::kStopped,
+void LifecycleGate::mark_stopped() {
+    LifecycleState expected = LifecycleState::STOPPING;
+    state_.compare_exchange_strong(expected, LifecycleState::STOPPED,
                                    std::memory_order_acq_rel);
 }
 
-bool LifecycleGate::MarkDestroyed() {
+bool LifecycleGate::mark_destroyed() {
     LifecycleState previous =
-        state_.exchange(LifecycleState::kDestroyed, std::memory_order_acq_rel);
-    return previous != LifecycleState::kDestroyed;
+        state_.exchange(LifecycleState::DESTROYED, std::memory_order_acq_rel);
+    return previous != LifecycleState::DESTROYED;
 }
 
-LifecycleState LifecycleGate::State() const {
+LifecycleState LifecycleGate::state() const {
     return state_.load(std::memory_order_acquire);
 }
 
-uint64_t LifecycleGate::InflightForTest() const {
+uint64_t LifecycleGate::inflight_for_test() const {
     return inflight_.load(std::memory_order_acquire);
 }
 

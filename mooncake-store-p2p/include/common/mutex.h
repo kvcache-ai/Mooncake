@@ -129,109 +129,109 @@ class CAPABILITY("shared_mutex") SharedMutex {
 // only.
 class CAPABILITY("mutex") SpinLock {
    private:
-    std::atomic_flag flag = ATOMIC_FLAG_INIT;
+    std::atomic_flag flag_ = ATOMIC_FLAG_INIT;
 
    public:
     // Acquire/lock the spinlock.
     void lock() ACQUIRE() {
         do {
-            while (flag.test(std::memory_order_relaxed)) {
+            while (flag_.test(std::memory_order_relaxed)) {
                 PAUSE();
             }
-        } while (flag.test_and_set(std::memory_order_acquire));
+        } while (flag_.test_and_set(std::memory_order_acquire));
     }
 
     // Try to acquire the spinlock. Returns true on success, and false on
     // failure.
     bool try_lock() TRY_ACQUIRE(true) {
-        return !flag.test_and_set(std::memory_order_acquire);
+        return !flag_.test_and_set(std::memory_order_acquire);
     }
 
     // Release the spinlock.
-    void unlock() RELEASE() { flag.clear(std::memory_order_release); }
+    void unlock() RELEASE() { flag_.clear(std::memory_order_release); }
 
     // Check whether the spinlock is locked.
-    bool is_locked() const { return flag.test(std::memory_order_relaxed); }
+    bool is_locked() const { return flag_.test(std::memory_order_relaxed); }
 };
 
 // MutexLocker is an RAII class that acquires a mutex in its constructor, and
 // releases it in its destructor.
 class SCOPED_CAPABILITY MutexLocker {
    private:
-    Mutex* mut;
-    bool locked;
+    Mutex* mut_;
+    bool locked_;
 
    public:
     // Acquire mu, implicitly acquire *this and associate it with mu.
-    MutexLocker(Mutex* mu) ACQUIRE(mu) : mut(mu), locked(true) { mu->lock(); }
+    MutexLocker(Mutex* mu) ACQUIRE(mu) : mut_(mu), locked_(true) { mu->lock(); }
 
     // Constructor without immediate locking.
-    MutexLocker(Mutex* mu, bool lock_now) : mut(mu), locked(false) {
+    MutexLocker(Mutex* mu, bool lock_now) : mut_(mu), locked_(false) {
         if (lock_now) {
-            mut->lock();
-            locked = true;
+            mut_->lock();
+            locked_ = true;
         }
     }
 
     // Release *this and all associated mutexes, if they are still held.
     ~MutexLocker() RELEASE() {
-        if (locked) {
-            mut->unlock();
+        if (locked_) {
+            mut_->unlock();
         }
     }
 
     // Acquire the mutex exclusively.
     void lock() ACQUIRE() {
-        mut->lock();
-        locked = true;
+        mut_->lock();
+        locked_ = true;
     }
 
     // Try to acquire the mutex exclusively.
-    bool TryLock() TRY_ACQUIRE(true) { return locked = mut->try_lock(); }
+    bool try_lock() TRY_ACQUIRE(true) { return locked_ = mut_->try_lock(); }
 
     // Release the mutex.
     void unlock() RELEASE() {
-        mut->unlock();
-        locked = false;
+        mut_->unlock();
+        locked_ = false;
     }
 };
 
 // Tag types for selecting a constructor.
-struct shared_lock_t {
-} inline constexpr shared_lock = {};
+struct SharedLockTag {
+} inline constexpr SHARED_LOCK = {};
 
 // SharedMutexLocker is an RAII class that acquires a shared mutex in its
 // constructor, and releases it in its destructor.
 class SCOPED_CAPABILITY SharedMutexLocker {
    private:
-    SharedMutex* mut;
-    bool is_exclusive;  // true if holding the lock in exclusive mode
-    bool locked;
+    SharedMutex* mut_;
+    bool is_exclusive_;  // true if holding the lock in exclusive mode
+    bool locked_;
 
    public:
     // Constructor: Acquire the mutex in exclusive mode
     explicit SharedMutexLocker(SharedMutex* mu) ACQUIRE(mu)
-        : mut(mu), is_exclusive(true), locked(true) {
-        if (mut) {
-            mut->lock();
+        : mut_(mu), is_exclusive_(true), locked_(true) {
+        if (mut_) {
+            mut_->lock();
         }
     }
 
     // Constructor: Acquire the mutex in shared mode
-    SharedMutexLocker(SharedMutex* mu, const shared_lock_t&) ACQUIRE_SHARED(mu)
-        : mut(mu), is_exclusive(false), locked(true) {
-        if (mut) {
-            mut->lock_shared();
+    SharedMutexLocker(SharedMutex* mu, const SharedLockTag&) ACQUIRE_SHARED(mu)
+        : mut_(mu), is_exclusive_(false), locked_(true) {
+        if (mut_) {
+            mut_->lock_shared();
         }
     }
 
     // Destructor: Automatically release the mutex
     ~SharedMutexLocker() RELEASE() {
-        if (locked && mut) {
-            if (is_exclusive) {
-                mut->unlock();
+        if (locked_ && mut_) {
+            if (is_exclusive_) {
+                mut_->unlock();
             } else {
-                mut->unlock_shared();
+                mut_->unlock_shared();
             }
         }
     }
@@ -242,45 +242,45 @@ class SCOPED_CAPABILITY SharedMutexLocker {
 
     // Acquire the mutex in exclusive mode
     void lock() ACQUIRE() {
-        if (!mut || locked) return;
-        mut->lock();
-        is_exclusive = true;
-        locked = true;
+        if (!mut_ || locked_) return;
+        mut_->lock();
+        is_exclusive_ = true;
+        locked_ = true;
     }
 
     // Acquire the mutex in shared mode
     void lock_shared() ACQUIRE_SHARED() {
-        if (!mut || locked) return;
-        mut->lock_shared();
-        is_exclusive = false;
-        locked = true;
+        if (!mut_ || locked_) return;
+        mut_->lock_shared();
+        is_exclusive_ = false;
+        locked_ = true;
     }
 
     // Try to acquire the mutex in exclusive mode; returns true on success
     bool try_lock() TRY_ACQUIRE(true) {
-        if (!mut || locked) return false;
-        locked = mut->try_lock();
-        if (locked) is_exclusive = true;
-        return locked;
+        if (!mut_ || locked_) return false;
+        locked_ = mut_->try_lock();
+        if (locked_) is_exclusive_ = true;
+        return locked_;
     }
 
     // Try to acquire the mutex in shared mode; returns true on success
     bool try_lock_shared() TRY_ACQUIRE_SHARED(true) {
-        if (!mut || locked) return false;
-        locked = mut->try_lock_shared();
-        if (locked) is_exclusive = false;
-        return locked;
+        if (!mut_ || locked_) return false;
+        locked_ = mut_->try_lock_shared();
+        if (locked_) is_exclusive_ = false;
+        return locked_;
     }
 
     // Release the mutex according to the current mode (exclusive or shared)
     void unlock() RELEASE() {
-        if (!locked || !mut) return;
-        if (is_exclusive) {
-            mut->unlock();
+        if (!locked_ || !mut_) return;
+        if (is_exclusive_) {
+            mut_->unlock();
         } else {
-            mut->unlock_shared();
+            mut_->unlock_shared();
         }
-        locked = false;
+        locked_ = false;
     }
 };
 

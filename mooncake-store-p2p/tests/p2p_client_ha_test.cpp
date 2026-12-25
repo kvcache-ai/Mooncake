@@ -20,17 +20,17 @@ P2PClientService MakeClient() {
 
 class FailingP2PMasterView : public P2PMasterView {
    public:
-    void ElectLeader(const std::string& master_address, ViewVersionId& version,
-                     EtcdLeaseId& lease_id) override {
+    void elect_leader(const std::string& master_address, ViewVersionId& version,
+                      EtcdLeaseId& lease_id) override {
         (void)master_address;
         (void)version;
         (void)lease_id;
     }
-    void KeepLeader(EtcdLeaseId lease_id) override { (void)lease_id; }
-    void CancelKeepAlive(EtcdLeaseId lease_id) override { (void)lease_id; }
-    int GetLeaderLeaseTTLSeconds() const override { return 1; }
-    ErrorCode GetMasterView(std::string& master_address,
-                            ViewVersionId& version) override {
+    void keep_leader(EtcdLeaseId lease_id) override { (void)lease_id; }
+    void cancel_keep_alive(EtcdLeaseId lease_id) override { (void)lease_id; }
+    int get_leader_lease_ttl_seconds() const override { return 1; }
+    ErrorCode get_master_view(std::string& master_address,
+                              ViewVersionId& version) override {
         (void)master_address;
         (void)version;
         return ErrorCode::INTERNAL_ERROR;
@@ -52,8 +52,8 @@ void WriteRedisMasterViewOrSkip(const std::string& cluster_id,
     }
 
     std::string key = RedisMasterViewKey(cluster_id);
-    std::string value =
-        RedisElectionHelper::SerializeLeaderValue(master_address, version, 30);
+    std::string value = RedisElectionHelper::serialize_leader_value(
+        master_address, version, 30);
     RedisReplyPtr reply(static_cast<redisReply*>(
         redisCommand(ctx, "SET %b %b EX 30", key.data(), key.size(),
                      value.data(), value.size())));
@@ -81,9 +81,9 @@ void DeleteRedisMasterView(const std::string& cluster_id) {
 TEST(P2PClientHATest, RecognizesRedisMasterEntryAsHAMode) {
     auto client = MakeClient();
 
-    EXPECT_FALSE(client.IsHAMode("127.0.0.1:50051"));
-    EXPECT_TRUE(client.IsHAMode("etcd://127.0.0.1:2379"));
-    EXPECT_TRUE(client.IsHAMode("redis://127.0.0.1:6379"));
+    EXPECT_FALSE(client.is_ha_mode_("127.0.0.1:50051"));
+    EXPECT_TRUE(client.is_ha_mode_("etcd://127.0.0.1:2379"));
+    EXPECT_TRUE(client.is_ha_mode_("redis://127.0.0.1:6379"));
 }
 
 TEST(P2PClientHATest, UsesDefaultClusterIdForRedisDiscovery) {
@@ -91,7 +91,7 @@ TEST(P2PClientHATest, UsesDefaultClusterIdForRedisDiscovery) {
     EXPECT_EQ(config.redis_cluster_id, DEFAULT_CLUSTER_ID);
 
     auto client = MakeClient();
-    client.SetMasterDiscoveryConfig(config);
+    client.set_master_discovery_config_(config);
 
     EXPECT_EQ(client.master_discovery_config_.cluster_id, DEFAULT_CLUSTER_ID);
 }
@@ -101,7 +101,7 @@ TEST(P2PClientHATest, EmptyClusterIdFallsBackToDefaultClusterId) {
     P2PClientConfig config;
     config.redis_cluster_id.clear();
 
-    client.SetMasterDiscoveryConfig(config);
+    client.set_master_discovery_config_(config);
 
     EXPECT_EQ(client.master_discovery_config_.cluster_id, DEFAULT_CLUSTER_ID);
 }
@@ -115,7 +115,7 @@ TEST(P2PClientHATest, StoresRedisDiscoveryConfig) {
     config.redis_master_view_ttl_sec = 9;
     config.redis_heartbeat_interval_sec = 4;
 
-    client.SetMasterDiscoveryConfig(config);
+    client.set_master_discovery_config_(config);
 
     EXPECT_EQ(client.master_discovery_config_.cluster_id,
               config.redis_cluster_id);
@@ -133,14 +133,14 @@ TEST(P2PClientHATest, RedisHAHeartbeatFailureThresholdFollowsViewTTL) {
     auto client = MakeClient();
     client.master_server_entry_ = "redis://127.0.0.1:6379";
     P2PClientConfig config;
-    client.SetMasterDiscoveryConfig(config);
+    client.set_master_discovery_config_(config);
 
-    EXPECT_EQ(client.GetHeartbeatFailureThreshold(), 4);
+    EXPECT_EQ(client.get_heartbeat_failure_threshold_(), 4);
 
     config.redis_master_view_ttl_sec = 5;
     config.redis_heartbeat_interval_sec = 2;
-    client.SetMasterDiscoveryConfig(config);
-    EXPECT_EQ(client.GetHeartbeatFailureThreshold(), 5);
+    client.set_master_discovery_config_(config);
+    EXPECT_EQ(client.get_heartbeat_failure_threshold_(), 5);
 }
 
 TEST(P2PClientHATest, RedisHAHeartbeatFailureThresholdHasMinimum) {
@@ -149,9 +149,9 @@ TEST(P2PClientHATest, RedisHAHeartbeatFailureThresholdHasMinimum) {
     P2PClientConfig config;
     config.redis_master_view_ttl_sec = 1;
     config.redis_heartbeat_interval_sec = 1;
-    client.SetMasterDiscoveryConfig(config);
+    client.set_master_discovery_config_(config);
 
-    EXPECT_EQ(client.GetHeartbeatFailureThreshold(), 2);
+    EXPECT_EQ(client.get_heartbeat_failure_threshold_(), 2);
 }
 
 TEST(P2PClientHATest, RedisKeepLeaderIntervalDoesNotAffectClientThreshold) {
@@ -160,14 +160,14 @@ TEST(P2PClientHATest, RedisKeepLeaderIntervalDoesNotAffectClientThreshold) {
     P2PClientConfig config;
     config.redis_master_view_ttl_sec = 6;
     config.redis_heartbeat_interval_sec = 1;
-    client.SetMasterDiscoveryConfig(config);
+    client.set_master_discovery_config_(config);
 
-    EXPECT_EQ(client.GetHeartbeatFailureThreshold(), 6);
+    EXPECT_EQ(client.get_heartbeat_failure_threshold_(), 6);
 
     config.redis_heartbeat_interval_sec = 5;
-    client.SetMasterDiscoveryConfig(config);
+    client.set_master_discovery_config_(config);
 
-    EXPECT_EQ(client.GetHeartbeatFailureThreshold(), 6);
+    EXPECT_EQ(client.get_heartbeat_failure_threshold_(), 6);
 }
 
 TEST(P2PClientHATest, NonRedisHeartbeatFailureThresholdKeepsDefault) {
@@ -175,12 +175,12 @@ TEST(P2PClientHATest, NonRedisHeartbeatFailureThresholdKeepsDefault) {
     P2PClientConfig config;
     config.redis_master_view_ttl_sec = 4;
     config.redis_heartbeat_interval_sec = 1;
-    client.SetMasterDiscoveryConfig(config);
+    client.set_master_discovery_config_(config);
 
     client.master_server_entry_ = "127.0.0.1:50051";
-    EXPECT_EQ(client.GetHeartbeatFailureThreshold(), 10);
+    EXPECT_EQ(client.get_heartbeat_failure_threshold_(), 10);
     client.master_server_entry_ = "etcd://127.0.0.1:2379";
-    EXPECT_EQ(client.GetHeartbeatFailureThreshold(), 10);
+    EXPECT_EQ(client.get_heartbeat_failure_threshold_(), 10);
 }
 
 TEST(P2PClientHATest, EtcdMasterViewKeyUsesConfiguredClusterId) {
@@ -201,32 +201,32 @@ TEST(P2PClientHATest, InvalidRedisDiscoveryConfigReturnsError) {
     std::string master_address;
 
     config.redis_db_index = -1;
-    client.SetMasterDiscoveryConfig(config);
-    EXPECT_EQ(
-        client.ResolveMasterAddress("redis://127.0.0.1:6379", master_address),
-        ErrorCode::INVALID_PARAMS);
+    client.set_master_discovery_config_(config);
+    EXPECT_EQ(client.resolve_master_address_("redis://127.0.0.1:6379",
+                                             master_address),
+              ErrorCode::INVALID_PARAMS);
 
     config.redis_db_index = 0;
     config.redis_master_view_ttl_sec = 0;
-    client.SetMasterDiscoveryConfig(config);
-    EXPECT_EQ(
-        client.ResolveMasterAddress("redis://127.0.0.1:6379", master_address),
-        ErrorCode::INVALID_PARAMS);
+    client.set_master_discovery_config_(config);
+    EXPECT_EQ(client.resolve_master_address_("redis://127.0.0.1:6379",
+                                             master_address),
+              ErrorCode::INVALID_PARAMS);
 
     config.redis_master_view_ttl_sec = 5;
     config.redis_heartbeat_interval_sec = 5;
-    client.SetMasterDiscoveryConfig(config);
-    EXPECT_EQ(
-        client.ResolveMasterAddress("redis://127.0.0.1:6379", master_address),
-        ErrorCode::INVALID_PARAMS);
+    client.set_master_discovery_config_(config);
+    EXPECT_EQ(client.resolve_master_address_("redis://127.0.0.1:6379",
+                                             master_address),
+              ErrorCode::INVALID_PARAMS);
 }
 
 TEST(P2PClientHATest, RedisDiscoveryInvalidEndpointReturnsError) {
     auto client = MakeClient();
     std::string master_address;
 
-    auto err = client.ResolveMasterAddress("redis://127.0.0.1:not-a-port",
-                                           master_address);
+    auto err = client.resolve_master_address_("redis://127.0.0.1:not-a-port",
+                                              master_address);
 
 #ifdef STORE_USE_REDIS
     EXPECT_EQ(err, ErrorCode::INTERNAL_ERROR);
@@ -241,7 +241,7 @@ TEST(P2PClientHATest, RecreatesMasterViewAfterResolveFailure) {
     auto client = MakeClient();
     P2PClientConfig config;
     config.redis_cluster_id = "p2p-client-ha-reconnect-test";
-    client.SetMasterDiscoveryConfig(config);
+    client.set_master_discovery_config_(config);
 
     const std::string master_server_entry = "redis://127.0.0.1:6379";
     const std::string expected_master_address = "127.0.0.1:51051";
@@ -251,7 +251,8 @@ TEST(P2PClientHATest, RecreatesMasterViewAfterResolveFailure) {
     client.master_view_entry_ = master_server_entry;
 
     std::string master_address;
-    auto err = client.ResolveMasterAddress(master_server_entry, master_address);
+    auto err =
+        client.resolve_master_address_(master_server_entry, master_address);
 
     EXPECT_EQ(err, ErrorCode::INTERNAL_ERROR);
     EXPECT_TRUE(master_address.empty());
@@ -260,7 +261,7 @@ TEST(P2PClientHATest, RecreatesMasterViewAfterResolveFailure) {
 
     WriteRedisMasterViewOrSkip(config.redis_cluster_id, expected_master_address,
                                7);
-    err = client.ResolveMasterAddress(master_server_entry, master_address);
+    err = client.resolve_master_address_(master_server_entry, master_address);
 
     EXPECT_EQ(err, ErrorCode::OK);
     EXPECT_EQ(master_address, expected_master_address);

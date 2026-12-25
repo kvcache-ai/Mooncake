@@ -40,40 +40,40 @@ class OpLogReplicator {
     /**
      * @brief Start replication from the beginning.
      */
-    void Start();
+    void start();
 
     /**
      * @brief Start from a known last-applied sequence_id.
      */
-    bool StartFromSequenceId(uint64_t start_seq_id);
+    bool start_from_sequence_id(uint64_t start_seq_id);
 
     /**
      * @brief Stop replication.
      */
-    void Stop();
+    void stop();
 
     /**
      * @brief Get the last processed sequence ID.
      */
-    uint64_t GetLastProcessedSequenceId() const;
+    uint64_t get_last_processed_sequence_id() const;
 
     /**
      * @brief Set callback for state events.
      */
-    void SetStateCallback(ReplicatorStateCallback callback) {
+    void set_state_callback(ReplicatorStateCallback callback) {
         state_callback_ = std::move(callback);
     }
 
     /**
      * @brief Check if replication is healthy.
      */
-    bool IsHealthy() const;
+    bool is_healthy() const;
 
    private:
-    void AdvanceLastProcessedSequenceId(uint64_t sequence_id);
-    void ReportApplyFailureIfNeeded();
+    void advance_last_processed_sequence_id_(uint64_t sequence_id);
+    void report_apply_failure_if_needed_();
 
-    void NotifyStateEvent(StandbyEvent event) {
+    void notify_state_event_(StandbyEvent event) {
         if (state_callback_) {
             state_callback_(event);
         }

@@ -28,7 +28,7 @@ class EtcdHelper {
      *        Multiple endpoints are separated by semicolons.
      * @return: Error code.
      */
-    static ErrorCode ConnectToEtcdStoreClient(
+    static ErrorCode connect_to_etcd_store_client(
         const std::string& etcd_endpoints);
 
     /*
@@ -39,7 +39,7 @@ class EtcdHelper {
      * @param revision_id: Output param, the create revision id of the key.
      * @return: Error code.
      */
-    static ErrorCode Get(const char* key, const size_t key_size,
+    static ErrorCode get(const char* key, const size_t key_size,
                          std::string& value, EtcdRevisionId& revision_id);
 
     /*
@@ -52,10 +52,11 @@ class EtcdHelper {
      * @param revision_id: Output param, the create revision id of the key.
      * @return: Error code.
      */
-    static ErrorCode CreateWithLease(const char* key, const size_t key_size,
-                                     const char* value, const size_t value_size,
-                                     EtcdLeaseId lease_id,
-                                     EtcdRevisionId& revision_id);
+    static ErrorCode create_with_lease(const char* key, const size_t key_size,
+                                       const char* value,
+                                       const size_t value_size,
+                                       EtcdLeaseId lease_id,
+                                       EtcdRevisionId& revision_id);
 
     /*
      * @brief Grant a lease from the etcd.
@@ -63,7 +64,7 @@ class EtcdHelper {
      * @param lease_id: Output param, the lease id.
      * @return: Error code.
      */
-    static ErrorCode GrantLease(int64_t lease_ttl, EtcdLeaseId& lease_id);
+    static ErrorCode grant_lease(int64_t lease_ttl, EtcdLeaseId& lease_id);
 
     /*
      * @brief Watch a key until it is deleted. This is a blocking function.
@@ -71,7 +72,8 @@ class EtcdHelper {
      * @param key_size: The size of the key in bytes.
      * @return: Error code.
      */
-    static ErrorCode WatchUntilDeleted(const char* key, const size_t key_size);
+    static ErrorCode watch_until_deleted(const char* key,
+                                         const size_t key_size);
 
     /*
      * @brief Cancel watching a key
@@ -79,14 +81,14 @@ class EtcdHelper {
      * @param key_size: The size of the key in bytes.
      * @return: Error code.
      */
-    static ErrorCode CancelWatch(const char* key, const size_t key_size);
+    static ErrorCode cancel_watch(const char* key, const size_t key_size);
 
     /*
      * @brief Keep a lease alive. This is a blocking function.
      * @param lease_id: The lease id to keep alive.
      * @return: Error code.
      */
-    static ErrorCode KeepAlive(EtcdLeaseId lease_id);
+    static ErrorCode keep_alive(EtcdLeaseId lease_id);
 
     /*
      * @brief Cancel a lease keep alive. Returning error means
@@ -95,7 +97,7 @@ class EtcdHelper {
      * @param lease_id: The lease id to cancel keep alive.
      * @return: Error code.
      */
-    static ErrorCode CancelKeepAlive(EtcdLeaseId lease_id);
+    static ErrorCode cancel_keep_alive(EtcdLeaseId lease_id);
 
    private:
     // Variables that are used to ensure the etcd client

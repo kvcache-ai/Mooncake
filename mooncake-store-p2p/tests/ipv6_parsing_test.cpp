@@ -76,7 +76,7 @@ TEST_F(IPv6ParsingTest, ResourceAddressInitialization) {
     for (const auto& entry : cases) {
         SCOPED_TRACE(entry.input);
         const auto [host, port, device_suffix] =
-            P2PClientService::ParseTransferEngineAddress(entry.input);
+            P2PClientService::parse_transfer_engine_address_(entry.input);
         EXPECT_EQ(host, entry.host);
         EXPECT_EQ(port, entry.port);
         EXPECT_EQ(device_suffix, entry.device_suffix);

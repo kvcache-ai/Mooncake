@@ -52,9 +52,9 @@ class ExampleClass {
     }
 
     // Getters for testing
-    int getId() const { return id_; }
-    double getValue() const { return value_; }
-    const std::string& getName() const { return name_; }
+    int get_id() const { return id_; }
+    double get_value() const { return value_; }
+    const std::string& get_name() const { return name_; }
 
     // Equality operator for testing
     bool operator==(const ExampleClass& other) const {
@@ -104,17 +104,17 @@ TEST_F(SerializerTest, ExampleClassSerialization) {
 
     // Test serialization
     std::vector<SerializedByte> buffer;
-    ASSERT_EQ(serialize_to(original, buffer), ErrorCode::OK);
+    ASSERT_EQ(SerializeTo(original, buffer), ErrorCode::OK);
     ASSERT_FALSE(buffer.empty());
 
     // Test deserialization
-    auto restored = deserialize_from<ExampleClass>(buffer);
+    auto restored = DeserializeFrom<ExampleClass>(buffer);
     ASSERT_NE(restored, nullptr);
 
     // Verify the deserialized object matches the original
-    EXPECT_EQ(restored->getId(), original.getId());
-    EXPECT_DOUBLE_EQ(restored->getValue(), original.getValue());
-    EXPECT_EQ(restored->getName(), original.getName());
+    EXPECT_EQ(restored->get_id(), original.get_id());
+    EXPECT_DOUBLE_EQ(restored->get_value(), original.get_value());
+    EXPECT_EQ(restored->get_name(), original.get_name());
     EXPECT_TRUE(*restored == original);
 }
 
@@ -124,9 +124,9 @@ TEST_F(SerializerTest, ExampleClassSerializationWithSharedPtr) {
         std::make_shared<ExampleClass>(777, 2.718, "Shared Pointer Test");
 
     std::vector<SerializedByte> buffer;
-    ASSERT_EQ(serialize_to(original, buffer), ErrorCode::OK);
+    ASSERT_EQ(SerializeTo(original, buffer), ErrorCode::OK);
 
-    auto restored = deserialize_from<ExampleClass>(buffer);
+    auto restored = DeserializeFrom<ExampleClass>(buffer);
     ASSERT_NE(restored, nullptr);
     EXPECT_TRUE(*restored == *original);
 }
@@ -136,20 +136,20 @@ TEST_F(SerializerTest, ExampleClassSerializationNullPointer) {
     std::shared_ptr<ExampleClass> null_ptr = nullptr;
 
     std::vector<SerializedByte> buffer;
-    ASSERT_EQ(serialize_to(null_ptr, buffer), ErrorCode::INVALID_PARAMS);
+    ASSERT_EQ(SerializeTo(null_ptr, buffer), ErrorCode::INVALID_PARAMS);
 }
 
 TEST_F(SerializerTest, ExampleClassDeserializationCorruptedBuffer) {
     // Create a valid object and serialize it
     ExampleClass original(1, 1.0, "Test");
     std::vector<SerializedByte> buffer;
-    ASSERT_EQ(serialize_to(original, buffer), ErrorCode::OK);
+    ASSERT_EQ(SerializeTo(original, buffer), ErrorCode::OK);
 
     // Corrupt the buffer by removing the last byte
     buffer.pop_back();
 
     // Try to deserialize corrupted buffer
-    auto restored = deserialize_from<ExampleClass>(buffer);
+    auto restored = DeserializeFrom<ExampleClass>(buffer);
     EXPECT_EQ(restored, nullptr);
 }
 
@@ -157,11 +157,11 @@ TEST_F(SerializerTest, ExampleClassDeserializationWithException) {
     // Create a valid object and serialize it
     ExampleClassWithException original(1);
     std::vector<SerializedByte> buffer;
-    ASSERT_EQ(serialize_to(original, buffer), ErrorCode::OK);
+    ASSERT_EQ(SerializeTo(original, buffer), ErrorCode::OK);
 
     // Try to deserialize the buffer, the deserialization method will throw an
     // exception.
-    auto restored = deserialize_from<ExampleClassWithException>(buffer);
+    auto restored = DeserializeFrom<ExampleClassWithException>(buffer);
     EXPECT_EQ(restored, nullptr);
 }
 

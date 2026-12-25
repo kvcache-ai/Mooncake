@@ -9,12 +9,13 @@
 #include <memory>
 #include <string_view>
 
-struct kvcs_client {
+namespace {
+
+// The SDK handle is opaque. Only this fake interprets its payload.
+struct FakeClient {
     int max_keys_per_batch;
     bool query_only;
 };
-
-namespace {
 
 using namespace std::chrono_literals;
 using mooncake::test::BatchOp;
@@ -24,8 +25,9 @@ FakeKvcsSdk state;
 
 int RecordBatch(kvcs_ll_client_t* client, BatchOp op, int count,
                 int64_t deadline, const char* const* keys = nullptr) {
-    if (client->query_only != (op == BatchOp::kQuery) || count <= 0 ||
-        count > client->max_keys_per_batch || deadline != 0) {
+    const auto* fake = reinterpret_cast<const FakeClient*>(client);
+    if (fake->query_only != (op == BatchOp::QUERY) || count <= 0 ||
+        count > fake->max_keys_per_batch || deadline != 0) {
         return -EINVAL;
     }
     std::unique_lock lock(state.mutex);
@@ -39,38 +41,38 @@ int RecordBatch(kvcs_ll_client_t* client, BatchOp op, int count,
 
 }  // namespace
 
-extern "C" {
+extern "C" KVCS_API FakeKvcsSdk* p2p_kvcs_test_state() { return &state; }
 
-KVCS_API FakeKvcsSdk* p2p_kvcs_test_state() { return &state; }
-
-const char* kvcs_version() {
+extern "C" const char* kvcs_version() {
     std::lock_guard lock(state.mutex);
     ++state.version_calls;
     return "1.0.2";
 }
 
-const char* kvcs_revision() { return "69941ac9"; }
+extern "C" const char* kvcs_revision() { return "69941ac9"; }
 
-kvcs_ll_client_t* kvcs_ll_create(const kvcs_ll_config_t* config) {
+extern "C" kvcs_ll_client_t* kvcs_ll_create(const kvcs_ll_config_t* config) {
     std::lock_guard lock(state.mutex);
     state.configs.push_back({config->max_keys_per_batch, config->max_value_size,
                              config->get_workers, config->set_workers,
                              config->simple_workers});
-    return std::make_unique<kvcs_ll_client_t>(config->max_keys_per_batch,
-                                              config->max_value_size == 32)
-        .release();
+    auto client = std::make_unique<FakeClient>(config->max_keys_per_batch,
+                                               config->max_value_size == 32);
+    return reinterpret_cast<kvcs_ll_client_t*>(client.release());
 }
 
-void kvcs_ll_client_destroy(kvcs_ll_client_t* client) {
-    const std::unique_ptr<kvcs_ll_client_t> owned(client);
+extern "C" void kvcs_ll_client_destroy(kvcs_ll_client_t* client) {
+    const std::unique_ptr<FakeClient> owned(
+        reinterpret_cast<FakeClient*>(client));
 }
 
-int kvcs_ll_batch_get_into(kvcs_ll_client_t* client,
-                           const kvcs_ll_get_item_t* items, int count,
-                           void* const* buffers, const size_t* caps,
-                           int* statuses, size_t* lengths, int64_t deadline,
-                           const kvcs_ll_batch_opts_t*) {
-    if (const int rc = RecordBatch(client, BatchOp::kGet, count, deadline);
+extern "C" int kvcs_ll_batch_get_into(kvcs_ll_client_t* client,
+                                      const kvcs_ll_get_item_t* items,
+                                      int count, void* const* buffers,
+                                      const size_t* caps, int* statuses,
+                                      size_t* lengths, int64_t deadline,
+                                      const kvcs_ll_batch_opts_t*) {
+    if (const int rc = RecordBatch(client, BatchOp::GET, count, deadline);
         rc != 0) {
         return rc;
     }
@@ -88,13 +90,15 @@ int kvcs_ll_batch_get_into(kvcs_ll_client_t* client,
             std::memset(buffers[i], 'x', std::min(caps[i], lengths[i]));
         }
     }
-    return state.batch_return[BatchOp::kGet].value_or(0);
+    return state.batch_return[BatchOp::GET].value_or(0);
 }
 
-int kvcs_ll_batch_get(kvcs_ll_client_t* client, const kvcs_ll_get_item_t* items,
-                      int count, kvcs_mem_construct_fn_t callback, void* ctx,
-                      int64_t deadline, const kvcs_ll_batch_opts_t*) {
-    if (const int rc = RecordBatch(client, BatchOp::kGet, count, deadline);
+extern "C" int kvcs_ll_batch_get(kvcs_ll_client_t* client,
+                                 const kvcs_ll_get_item_t* items, int count,
+                                 kvcs_mem_construct_fn_t callback, void* ctx,
+                                 int64_t deadline,
+                                 const kvcs_ll_batch_opts_t*) {
+    if (const int rc = RecordBatch(client, BatchOp::GET, count, deadline);
         rc != 0) {
         return rc;
     }
@@ -117,14 +121,16 @@ int kvcs_ll_batch_get(kvcs_ll_client_t* client, const kvcs_ll_get_item_t* items,
         data[i] = nullptr;
         lengths[i] = 0;
     }
-    return state.batch_return[BatchOp::kGet].value_or(0);
+    return state.batch_return[BatchOp::GET].value_or(0);
 }
 
-int kvcs_ll_batch_put(kvcs_ll_client_t* client, const kvcs_ll_put_item_t* items,
-                      int count, kvcs_put_result_t* results, int cap,
-                      int64_t deadline, const kvcs_ll_batch_opts_t*) {
+extern "C" int kvcs_ll_batch_put(kvcs_ll_client_t* client,
+                                 const kvcs_ll_put_item_t* items, int count,
+                                 kvcs_put_result_t* results, int cap,
+                                 int64_t deadline,
+                                 const kvcs_ll_batch_opts_t*) {
     if (cap < count) return -EINVAL;
-    if (const int rc = RecordBatch(client, BatchOp::kPut, count, deadline);
+    if (const int rc = RecordBatch(client, BatchOp::PUT, count, deadline);
         rc != 0) {
         return rc;
     }
@@ -134,15 +140,17 @@ int kvcs_ll_batch_put(kvcs_ll_client_t* client, const kvcs_ll_put_item_t* items,
         results[i].status =
             status == state.put_statuses.end() ? 0 : status->second;
     }
-    return state.batch_return[BatchOp::kPut].value_or(0);
+    return state.batch_return[BatchOp::PUT].value_or(0);
 }
 
-int kvcs_ll_batch_query(kvcs_ll_client_t* client, const char* const* keys,
-                        int count, kvcs_query_result_t* results, int cap,
-                        int64_t deadline, const kvcs_ll_batch_opts_t*) {
+extern "C" int kvcs_ll_batch_query(kvcs_ll_client_t* client,
+                                   const char* const* keys, int count,
+                                   kvcs_query_result_t* results, int cap,
+                                   int64_t deadline,
+                                   const kvcs_ll_batch_opts_t*) {
     if (cap < count) return -EINVAL;
     if (const int rc =
-            RecordBatch(client, BatchOp::kQuery, count, deadline, keys);
+            RecordBatch(client, BatchOp::QUERY, count, deadline, keys);
         rc != 0) {
         return rc;
     }
@@ -158,9 +166,7 @@ int kvcs_ll_batch_query(kvcs_ll_client_t* client, const char* const* keys,
                     std::min(sizeof(results[i].status), status.size()));
         results[i].total_size = 0;
     }
-    return state.batch_return[BatchOp::kQuery].value_or(count);
+    return state.batch_return[BatchOp::QUERY].value_or(count);
 }
 
-void kvcs_query_result_free(kvcs_query_result_t*, int) {}
-
-}  // extern "C"
+extern "C" void kvcs_query_result_free(kvcs_query_result_t*, int) {}

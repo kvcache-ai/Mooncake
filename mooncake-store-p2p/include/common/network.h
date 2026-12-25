@@ -7,7 +7,7 @@
 
 namespace mooncake {
 
-bool isPortAvailable(int port);
+bool IsPortAvailable(int port);
 
 class AutoPortBinder {
    public:
@@ -19,13 +19,13 @@ class AutoPortBinder {
     AutoPortBinder(AutoPortBinder&&) = delete;
     AutoPortBinder& operator=(AutoPortBinder&&) = delete;
 
-    int getPort() const { return port_; }
+    int get_port() const { return port_; }
 
     // Release the current port and retry in the original range.
     int rebind();
 
    private:
-    int tryBindPort();
+    int try_bind_port_();
 
     int socket_fd_;
     int port_;
@@ -33,15 +33,15 @@ class AutoPortBinder {
     int max_port_;
 };
 
-tl::expected<std::string, int> httpGet(const std::string& url);
+tl::expected<std::string, int> HttpGet(const std::string& url);
 
 tl::expected<std::string, std::string> GetInterfaceIPv4Address(
     const std::string& interface_name);
 
-int getFreeTcpPort();
+int GetFreeTcpPort();
 
 // Returns up to count distinct loopback ports. All sockets are released
 // before returning, so callers must check the size and handle bind failures.
-std::vector<int> getFreeTcpPorts(int count);
+std::vector<int> GetFreeTcpPorts(int count);
 
 }  // namespace mooncake

@@ -88,26 +88,26 @@ class BlockDataHandle {
    public:
     virtual ~BlockDataHandle() = default;
 
-    virtual size_t Size() const = 0;
+    virtual size_t size() const = 0;
 
     // Implementations must range- and overflow-check offset + span size.
-    virtual tl::expected<void, ErrorCode> Read(
+    virtual tl::expected<void, ErrorCode> read(
         size_t offset, std::span<std::byte> dst) const = 0;
-    virtual tl::expected<void, ErrorCode> Write(
+    virtual tl::expected<void, ErrorCode> write(
         size_t offset, std::span<const std::byte> src) = 0;
 
     /** Durability barrier. No-op for DRAM. */
-    virtual tl::expected<void, ErrorCode> Commit() = 0;
+    virtual tl::expected<void, ErrorCode> commit() = 0;
 
     /**
      * @brief The TE-visible address, when there is one.
      *
      * Only addressable memory can supply a peer transfer descriptor.
      */
-    virtual std::optional<TransferAddress> GetTransferAddress() const = 0;
+    virtual std::optional<TransferAddress> get_transfer_address() const = 0;
 
     /**
-     * @brief May the calling CPU dereference GetTransferAddress()?
+     * @brief May the calling CPU dereference get_transfer_address()?
      *
      * The copy layer routes on this, not on a medium enum. The default answers
      * it from the address itself, which is exact for host memory (an address
@@ -115,8 +115,8 @@ class BlockDataHandle {
      * whose memory is addressable by a device but not by the CPU must override
      * it, or a memcpy copier would happily dereference device memory.
      */
-    virtual bool DirectCpuAccess() const {
-        return GetTransferAddress().has_value();
+    virtual bool direct_cpu_access() const {
+        return get_transfer_address().has_value();
     }
 
     /**
@@ -127,7 +127,7 @@ class BlockDataHandle {
      * that took the address as proof would hand unregistered memory to RDMA --
      * which fails far away from here, on the peer.
      */
-    virtual bool TeRegistered() const { return false; }
+    virtual bool te_registered() const { return false; }
 };
 
 /**
@@ -148,17 +148,17 @@ class BlockAllocation {
     BlockAllocation& operator=(BlockAllocation&& other) noexcept;
     ~BlockAllocation();
 
-    PhysicalBlockId Id() const { return id_; }
+    PhysicalBlockId id() const { return id_; }
     /** Valid while this allocation is armed. */
-    BlockDataHandle& Data() const;
-    size_t Size() const { return size_bytes_; }
+    BlockDataHandle& data() const;
+    size_t size() const { return size_bytes_; }
     explicit operator bool() const { return armed_; }
 
     /** Idempotent; returns the physical allocation exactly once. */
-    void Reset();
+    void reset();
 
     /** Pools construct these; nothing else may. */
-    static BlockAllocation MakeForPool(
+    static BlockAllocation make_for_pool(
         PhysicalBlockId id, size_t size_bytes, BlockDataHandle* data,
         std::shared_ptr<BlockPoolState> pool_state);
 
@@ -255,12 +255,12 @@ class CompletedBlock {
     CompletedBlock& operator=(CompletedBlock&& other) noexcept;
     ~CompletedBlock();
 
-    size_t Size() const { return allocation_.Size(); }
-    const std::string& Key() const { return key_; }
-    PhysicalBlockId PhysicalId() const { return allocation_.Id(); }
+    size_t size() const { return allocation_.size(); }
+    const std::string& key() const { return key_; }
+    PhysicalBlockId physical_id() const { return allocation_.id(); }
     explicit operator bool() const { return armed_; }
 
-    void Abort();
+    void abort();
 
    private:
     friend class MutableBlock;
@@ -280,7 +280,7 @@ class CompletedBlock {
 
 /**
  * @class MutableBlock
- * @brief Allocated and writable, invisible to any reader. Complete() consumes
+ * @brief Allocated and writable, invisible to any reader. complete() consumes
  *        it; dropping it frees the allocation.
  */
 class MutableBlock {
@@ -292,30 +292,30 @@ class MutableBlock {
     MutableBlock& operator=(MutableBlock&& other) noexcept;
     ~MutableBlock();
 
-    size_t Size() const;
-    PhysicalBlockId PhysicalId() const { return allocation_.Id(); }
+    size_t size() const;
+    PhysicalBlockId physical_id() const { return allocation_.id(); }
     explicit operator bool() const { return armed_; }
 
-    tl::expected<void, ErrorCode> Write(size_t offset,
+    tl::expected<void, ErrorCode> write(size_t offset,
                                         std::span<const std::byte> src);
-    std::optional<TransferAddress> GetTransferAddress() const;
+    std::optional<TransferAddress> get_transfer_address() const;
 
     /**
      * @brief The physical handle, for the local copy engine only.
      *
      * Named for its single caller on purpose: everything else goes through
-     * Write(), and the copy engine needs the handle itself so it can route on
+     * write(), and the copy engine needs the handle itself so it can route on
      * the medium's capabilities instead of bouncing every byte.
      */
-    BlockDataHandle* DataHandleForCopy();
+    BlockDataHandle* data_handle_for_copy();
 
     /** Flush, then hand over ownership as a CompletedBlock. */
-    tl::expected<CompletedBlock, ErrorCode> Complete(std::string key) &&;
+    tl::expected<CompletedBlock, ErrorCode> complete(std::string key) &&;
 
-    void Abort();
+    void abort();
 
     /** Tilers construct these; nothing else may. */
-    static MutableBlock MakeForTiler(BlockAllocation allocation);
+    static MutableBlock make_for_tiler(BlockAllocation allocation);
 
    private:
     explicit MutableBlock(BlockAllocation allocation)
@@ -338,22 +338,22 @@ class ImmutableBlock {
     ImmutableBlock() = default;
     explicit ImmutableBlock(BlockEntryPtr entry) : entry_(std::move(entry)) {}
 
-    const std::string& Key() const;
-    RegistrationId Registration() const;
-    BlockId Id() const;
-    size_t Size() const;
+    const std::string& key() const;
+    RegistrationId registration() const;
+    BlockId id() const;
+    size_t size() const;
 
-    tl::expected<void, ErrorCode> Read(size_t offset,
+    tl::expected<void, ErrorCode> read(size_t offset,
                                        std::span<std::byte> dst) const;
-    std::optional<TransferAddress> GetTransferAddress() const;
+    std::optional<TransferAddress> get_transfer_address() const;
 
-    /** See MutableBlock::DataHandleForCopy. Read side. */
-    BlockDataHandle* DataHandleForCopy() const;
+    /** See MutableBlock::data_handle_for_copy. Read side. */
+    BlockDataHandle* data_handle_for_copy() const;
 
     /** Approximate policy statistic; not authority. */
-    void RecordAccess(uint64_t tick) const;
+    void record_access(uint64_t tick) const;
 
-    const BlockEntryPtr& Entry() const { return entry_; }
+    const BlockEntryPtr& entry() const { return entry_; }
     explicit operator bool() const { return entry_ != nullptr; }
 
    private:

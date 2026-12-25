@@ -24,7 +24,7 @@ bool ValidatePort(const char* name, T value) {
 }
 
 bool ValidateByteSize(const char* name, const std::string& value) {
-    const auto parsed = try_string_to_byte_size(value);
+    const auto parsed = TryStringToByteSize(value);
     if (!parsed || *parsed == std::numeric_limits<uint64_t>::max()) {
         LOG(ERROR) << "Invalid byte size for --" << name << ": " << value;
         return false;
@@ -43,6 +43,10 @@ DEFINE_string(master_server_address, "127.0.0.1:50051",
 DEFINE_string(protocol, "tcp", "Protocol");
 DEFINE_uint32(port, 50052, "Real Client service port");
 DEFINE_validator(port, ValidatePort<uint32_t>);
+DEFINE_uint32(dummy_heartbeat_rpc_port, 0,
+              "Dedicated loopback port for Dummy heartbeats. Must match "
+              "setup_dummy. Zero shares the Dummy business listener.");
+DEFINE_validator(dummy_heartbeat_rpc_port, ValidatePort<uint32_t>);
 DEFINE_string(redis_cluster_id, mooncake::DEFAULT_CLUSTER_ID,
               "Cluster ID for redis:// and etcd:// master discovery. "
               "Must match the master's --cluster_id.");
@@ -78,7 +82,7 @@ DEFINE_string(local_buffer_size, "0", "Size of local buffer (e.g., 16MB, 1GB)");
 DEFINE_validator(local_buffer_size, ValidateByteSize);
 DEFINE_int32(threads, 1, "Number of rpc threads for dummy client");
 DEFINE_string(tiered_backend_config,
-              P2PClientConfigBuilder::kDefaultTieredBackendConfigPath,
+              P2PClientConfigBuilder::DEFAULT_TIERED_BACKEND_CONFIG_PATH,
               "DataManager configuration as inline JSON or a JSON file path.");
 DEFINE_uint32(client_rpc_port, 12345, "Client RPC service port (P2P mode)");
 DEFINE_validator(client_rpc_port, ValidatePort<uint32_t>);
@@ -144,7 +148,7 @@ int main(int argc, char* argv[]) {
     // Initialize ResourceTracker before any business threads are started.
     // Otherwise, the main thread will not apply signal mask before other
     // spawning threads, leading to missing signal processing.
-    mooncake::ResourceTracker::getInstance();
+    mooncake::ResourceTracker::get_instance();
 
     LOG(INFO) << "Using P2P client type"
               << ", client_rpc_port=" << FLAGS_client_rpc_port;
@@ -156,11 +160,11 @@ int main(int argc, char* argv[]) {
             ? std::nullopt
             : std::optional<std::string>(FLAGS_device_names),
         FLAGS_master_server_address, FLAGS_tiered_backend_config,
-        try_string_to_byte_size(FLAGS_local_buffer_size).value(), nullptr,
+        TryStringToByteSize(FLAGS_local_buffer_size).value(), nullptr,
         "@mooncake_client_" + std::to_string(dummy_rpc_port) + ".sock",
         static_cast<uint16_t>(FLAGS_client_rpc_port),
         static_cast<uint32_t>(FLAGS_rpc_thread_num),
-        try_string_to_byte_size(FLAGS_route_cache_max_memory).value(),
+        TryStringToByteSize(FLAGS_route_cache_max_memory).value(),
         FLAGS_route_cache_ttl_ms, FLAGS_p2p_local_transfer_mode,
         static_cast<size_t>(FLAGS_local_io_worker_num),
         static_cast<uint16_t>(FLAGS_http_port), FLAGS_enable_http_server,
@@ -184,9 +188,10 @@ int main(int argc, char* argv[]) {
 
     auto client_inst = RealClient::create();
     auto res = client_inst->setup_internal(
-        *config, /*enable_dummy_service=*/true, FLAGS_threads, dummy_rpc_port);
+        *config, /*enable_dummy_service=*/true, FLAGS_threads, dummy_rpc_port,
+        static_cast<uint16_t>(FLAGS_dummy_heartbeat_rpc_port));
     if (!res) {
-        LOG(FATAL) << "Failed to setup client: " << toString(res.error());
+        LOG(FATAL) << "Failed to setup client: " << ToString(res.error());
         return -1;
     }
 

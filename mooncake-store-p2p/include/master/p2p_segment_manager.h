@@ -19,39 +19,39 @@ namespace mooncake {
  */
 class P2PSegmentManager {
    public:
-    auto MountSegment(const P2PSegment& segment)
+    auto mount_segment(const P2PSegment& segment)
         -> tl::expected<void, ErrorCode>;
-    auto UnmountSegment(const UUID& segment_id)
+    auto unmount_segment(const UUID& segment_id)
         -> tl::expected<void, ErrorCode>;
     // Segment names are not guaranteed to be unique within the cluster.
     // Returns the first matching segment.
-    auto QuerySegments(const std::string& segment)
+    auto query_segments(const std::string& segment)
         -> tl::expected<std::pair<size_t, size_t>, ErrorCode>;
-    auto QuerySegment(const UUID& segment_id)
+    auto query_segment(const UUID& segment_id)
         -> tl::expected<P2PSegment, ErrorCode>;
-    auto CheckSegmentExists(const UUID& segment_id) const
+    auto check_segment_exists(const UUID& segment_id) const
         -> tl::expected<void, ErrorCode>;
-    auto GetSegments() -> tl::expected<std::vector<P2PSegment>, ErrorCode>;
+    auto get_segments() -> tl::expected<std::vector<P2PSegment>, ErrorCode>;
 
     /**
      * @brief update segment usage and return old usage
      */
-    auto UpdateSegmentUsage(const UUID& segment_id, size_t usage)
+    auto update_segment_usage(const UUID& segment_id, size_t usage)
         -> tl::expected<size_t, ErrorCode>;
 
     /**
      * @brief get segment usage
      */
-    size_t GetSegmentUsage(const UUID& segment_id) const;
+    size_t get_segment_usage(const UUID& segment_id) const;
 
     /**
      * @brief Iterate over all mounted P2P segments under a single read lock.
      *        Visitor returns true to stop early.
      */
     using SegmentVisitor = std::function<bool(const P2PSegment& segment)>;
-    void ForEachSegment(const SegmentVisitor& visitor) const;
+    void for_each_segment(const SegmentVisitor& visitor) const;
 
-    std::pair<size_t, size_t> GetCapacityUsage() const;
+    std::pair<size_t, size_t> get_capacity_usage() const;
 
    private:
     mutable SharedMutex segment_mutex_;

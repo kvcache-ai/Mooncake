@@ -16,11 +16,11 @@ namespace mooncake {
 
 const char* ToString(ReclaimUrgency urgency) {
     switch (urgency) {
-        case ReclaimUrgency::kNone:
+        case ReclaimUrgency::NONE:
             return "none";
-        case ReclaimUrgency::kBackground:
+        case ReclaimUrgency::BACKGROUND:
             return "background";
-        case ReclaimUrgency::kForeground:
+        case ReclaimUrgency::FOREGROUND:
             return "foreground";
     }
     return "unknown";
@@ -28,8 +28,8 @@ const char* ToString(ReclaimUrgency urgency) {
 
 namespace {
 
-constexpr double kLn2 = 0.6931471805599453;
-constexpr char kDynamicWatermark[] = "dynamic_watermark";
+constexpr double LN2 = 0.6931471805599453;
+constexpr char DYNAMIC_WATERMARK[] = "dynamic_watermark";
 
 template <typename Duration>
 double Seconds(Duration duration) {
@@ -78,10 +78,10 @@ size_t SaturatingAdd(size_t lhs, size_t rhs) {
  * behaviour rather than merely a wrong number. NaN falls out as zero.
  */
 size_t ToBytes(double value) {
-    constexpr double kMaxBytes =
+    constexpr double MAX_BYTES =
         static_cast<double>(std::numeric_limits<size_t>::max());
     if (!(value > 0.0)) return 0;
-    if (value >= kMaxBytes) return std::numeric_limits<size_t>::max();
+    if (value >= MAX_BYTES) return std::numeric_limits<size_t>::max();
     return static_cast<size_t>(value);
 }
 
@@ -127,7 +127,7 @@ class DynamicWatermarkEvictionPolicy final : public EvictionPolicy {
           clock_(std::move(clock)),
           // A half-life is what an operator can reason about; the integrator
           // needs the matching time constant.
-          tau_seconds_(Seconds(config.ewma_half_life) / kLn2),
+          tau_seconds_(Seconds(config.ewma_half_life) / LN2),
           // How long the tier is on its own: worst case the controller does
           // not look again for one interval, plus however far ahead it was
           // asked to see. Whatever arrives in that window has to fit in the
@@ -139,39 +139,39 @@ class DynamicWatermarkEvictionPolicy final : public EvictionPolicy {
           // cannot tell an idle node from one that is about to be hammered,
           // and only the floor is safe in both readings.
           dynamic_target_(config.base_target_watermark),
-          last_decay_(clock_->Now()),
+          last_decay_(clock_->now()),
           last_slew_(last_decay_) {}
 
-    void RecordWrite(size_t bytes) override {
+    void record_write(size_t bytes) override {
         if (bytes == 0) return;
         std::lock_guard<std::mutex> lock(mu_);
-        DecayLocked(clock_->Now());
+        decay_locked_(clock_->now());
         accumulated_bytes_ += static_cast<double>(bytes);
     }
 
-    ReclaimPlan Plan(const TierCapacitySnapshot& snapshot) override {
+    ReclaimPlan plan(const TierCapacitySnapshot& snapshot) override {
         std::lock_guard<std::mutex> lock(mu_);
-        const auto now = clock_->Now();
-        DecayLocked(now);
-        SlewTargetLocked(snapshot.capacity, now);
-        ReclaimPlan plan = BuildPlanLocked(snapshot, now);
+        const auto now = clock_->now();
+        decay_locked_(now);
+        slew_target_locked_(snapshot.capacity, now);
+        ReclaimPlan plan = build_plan_locked_(snapshot, now);
         ++plans_;
-        CountTriggerLocked(plan.urgency);
+        count_trigger_locked_(plan.urgency);
         return plan;
     }
 
-    ReclaimPlan PlanForAllocationFailure(const TierCapacitySnapshot& snapshot,
-                                         size_t allocation_size) override {
+    ReclaimPlan plan_for_allocation_failure(
+        const TierCapacitySnapshot& snapshot, size_t allocation_size) override {
         std::lock_guard<std::mutex> lock(mu_);
-        const auto now = clock_->Now();
-        DecayLocked(now);
-        SlewTargetLocked(snapshot.capacity, now);
-        ReclaimPlan plan = BuildPlanLocked(snapshot, now);
+        const auto now = clock_->now();
+        decay_locked_(now);
+        slew_target_locked_(snapshot.capacity, now);
+        ReclaimPlan plan = build_plan_locked_(snapshot, now);
         // The watermarks do not get a vote here. A caller is blocked, so the
         // round has to free at least the size that just failed on top of
         // whatever the target already asked for -- reclaiming less than the
         // failed size cannot unblock it.
-        plan.urgency = ReclaimUrgency::kForeground;
+        plan.urgency = ReclaimUrgency::FOREGROUND;
         plan.target_bytes = std::max(plan.target_bytes, allocation_size);
         plan.next_check = std::chrono::milliseconds{0};
         // Open the hysteresis latch as well: the background plans that follow
@@ -183,19 +183,19 @@ class DynamicWatermarkEvictionPolicy final : public EvictionPolicy {
         // failed allocation is its own event, and collapsing a run of them
         // would hide exactly the situation this counter exists to expose.
         ++foreground_triggers_;
-        last_urgency_ = ReclaimUrgency::kForeground;
+        last_urgency_ = ReclaimUrgency::FOREGROUND;
         return plan;
     }
 
-    EvictionPolicyStats Stats() const override {
+    EvictionPolicyStats stats() const override {
         std::lock_guard<std::mutex> lock(mu_);
         EvictionPolicyStats stats;
         stats.dynamic_target = dynamic_target_;
-        stats.trigger_watermark = TriggerLocked();
+        stats.trigger_watermark = trigger_locked_();
         // Decayed to *now* without mutating: a rate that only moved when
-        // someone happened to call Plan() would keep reporting a busy tier
+        // someone happened to call plan() would keep reporting a busy tier
         // long after the writes stopped.
-        stats.write_bytes_per_second = RateLocked(clock_->Now());
+        stats.write_bytes_per_second = rate_locked_(clock_->now());
         stats.plans = plans_;
         stats.background_triggers = background_triggers_;
         stats.foreground_triggers = foreground_triggers_;
@@ -217,7 +217,7 @@ class DynamicWatermarkEvictionPolicy final : public EvictionPolicy {
      * while this decays on every read so an idle tier's estimate falls to zero
      * even if nobody ever writes again.
      */
-    double DecayedBytesLocked(Clock::time_point now) const {
+    double decayed_bytes_locked_(Clock::time_point now) const {
         const double dt = Seconds(now - last_decay_);
         // dt <= 0 covers both "two events in the same tick" and a clock that
         // was not monotonic; neither may amplify the estimate.
@@ -225,24 +225,24 @@ class DynamicWatermarkEvictionPolicy final : public EvictionPolicy {
         return accumulated_bytes_ * std::exp(-dt / tau_seconds_);
     }
 
-    double RateLocked(Clock::time_point now) const {
+    double rate_locked_(Clock::time_point now) const {
         // A sustained r bytes/s settles the accumulator at r * tau, so this
         // division is what makes the estimate independent of the half-life.
-        return DecayedBytesLocked(now) / tau_seconds_;
+        return decayed_bytes_locked_(now) / tau_seconds_;
     }
 
-    void DecayLocked(Clock::time_point now) {
-        accumulated_bytes_ = DecayedBytesLocked(now);
+    void decay_locked_(Clock::time_point now) {
+        accumulated_bytes_ = decayed_bytes_locked_(now);
         last_decay_ = now;
     }
 
-    double TriggerLocked() const {
+    double trigger_locked_() const {
         return std::min(dynamic_target_ + config_.watermark_hysteresis,
                         config_.limit_watermark);
     }
 
     /** The target the current write rate justifies, before smoothing. */
-    double LoadTargetLocked(size_t capacity, Clock::time_point now) const {
+    double load_target_locked_(size_t capacity, Clock::time_point now) const {
         if (capacity == 0) {
             // Nothing to divide by, and the floor is the only answer that
             // cannot overstate how much the tier may keep.
@@ -252,16 +252,16 @@ class DynamicWatermarkEvictionPolicy final : public EvictionPolicy {
         // window: if the write stream will claim 5% of the tier before the
         // controller can act again, keep 5% more free than an idle tier would.
         const double incoming =
-            RateLocked(now) * window_seconds_ / static_cast<double>(capacity);
+            rate_locked_(now) * window_seconds_ / static_cast<double>(capacity);
         return std::clamp(config_.idle_target_watermark - incoming,
                           config_.base_target_watermark,
                           config_.idle_target_watermark);
     }
 
-    void SlewTargetLocked(size_t capacity, Clock::time_point now) {
+    void slew_target_locked_(size_t capacity, Clock::time_point now) {
         const double dt = Seconds(now - last_slew_);
         last_slew_ = now;
-        const double load_target = LoadTargetLocked(capacity, now);
+        const double load_target = load_target_locked_(capacity, now);
         if (load_target <= dynamic_target_) {
             // Down is immediate. The rate driving it is already smoothed, and
             // damping the descent on top of that is how a burst reaches the
@@ -284,12 +284,12 @@ class DynamicWatermarkEvictionPolicy final : public EvictionPolicy {
                        config_.idle_target_watermark);
     }
 
-    ReclaimPlan BuildPlanLocked(const TierCapacitySnapshot& snapshot,
-                                Clock::time_point now) {
+    ReclaimPlan build_plan_locked_(const TierCapacitySnapshot& snapshot,
+                                   Clock::time_point now) {
         ReclaimPlan plan;
         plan.dynamic_target = dynamic_target_;
-        plan.trigger_watermark = TriggerLocked();
-        plan.write_bytes_per_second = RateLocked(now);
+        plan.trigger_watermark = trigger_locked_();
+        plan.write_bytes_per_second = rate_locked_(now);
 
         if (snapshot.capacity == 0) {
             // A tier that reports no capacity holds nothing this controller
@@ -323,7 +323,7 @@ class DynamicWatermarkEvictionPolicy final : public EvictionPolicy {
         const double reclaimable =
             static_cast<double>(ReclaimableBytes(snapshot));
         if (at_limit || crossing) {
-            plan.urgency = ReclaimUrgency::kForeground;
+            plan.urgency = ReclaimUrgency::FOREGROUND;
             if (crossing) {
                 // Reclaim ahead of the write stream. Freeing only what is
                 // over the target today leaves the projected bytes free to
@@ -338,13 +338,13 @@ class DynamicWatermarkEvictionPolicy final : public EvictionPolicy {
             // at the trigger keeps running until usage is back at the target.
             // Without it the gap between the two would do nothing and a tier
             // sitting on the target would start and stop a round per commit.
-            plan.urgency = ReclaimUrgency::kBackground;
+            plan.urgency = ReclaimUrgency::BACKGROUND;
             in_reclaim_ = true;
         } else {
             in_reclaim_ = false;
         }
 
-        if (plan.urgency == ReclaimUrgency::kNone) {
+        if (plan.urgency == ReclaimUrgency::NONE) {
             plan.next_check = config_.controller_interval;
             return plan;
         }
@@ -363,10 +363,10 @@ class DynamicWatermarkEvictionPolicy final : public EvictionPolicy {
             // every byte is reserved, pinned or in flight. Saying "reclaim 0
             // bytes, ask me again immediately" is a live-lock -- the round
             // frees nothing, usage does not move, and the controller spins.
-            // Report kNone and wait out the interval instead; the situation
+            // Report NONE and wait out the interval instead; the situation
             // resolves when a reader or a writer finishes, not when this
             // function is called again.
-            plan.urgency = ReclaimUrgency::kNone;
+            plan.urgency = ReclaimUrgency::NONE;
             in_reclaim_ = false;
             plan.next_check = config_.controller_interval;
             return plan;
@@ -377,14 +377,14 @@ class DynamicWatermarkEvictionPolicy final : public EvictionPolicy {
         return plan;
     }
 
-    void CountTriggerLocked(ReclaimUrgency urgency) {
+    void count_trigger_locked_(ReclaimUrgency urgency) {
         // Edges, not plans: while a round runs next_check is zero, so a
         // per-plan counter would report the controller's loop rate instead of
         // how often reclamation actually had to be started.
         if (urgency != last_urgency_) {
-            if (urgency == ReclaimUrgency::kBackground) {
+            if (urgency == ReclaimUrgency::BACKGROUND) {
                 ++background_triggers_;
-            } else if (urgency == ReclaimUrgency::kForeground) {
+            } else if (urgency == ReclaimUrgency::FOREGROUND) {
                 ++foreground_triggers_;
             }
         }
@@ -403,7 +403,7 @@ class DynamicWatermarkEvictionPolicy final : public EvictionPolicy {
     Clock::time_point last_slew_;
     /** True between crossing the trigger and falling back to the target. */
     bool in_reclaim_ = false;
-    ReclaimUrgency last_urgency_ = ReclaimUrgency::kNone;
+    ReclaimUrgency last_urgency_ = ReclaimUrgency::NONE;
     uint64_t plans_ = 0;
     uint64_t background_triggers_ = 0;
     uint64_t foreground_triggers_ = 0;
@@ -489,7 +489,7 @@ tl::expected<std::unique_ptr<EvictionPolicy>, ErrorCode> CreateEvictionPolicy(
         LOG(ERROR) << "CreateEvictionPolicy needs a clock";
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    if (config.type != kDynamicWatermark) {
+    if (config.type != DYNAMIC_WATERMARK) {
         LOG(ERROR) << "Unknown eviction policy type '" << config.type << "'";
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }

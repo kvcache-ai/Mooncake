@@ -37,7 +37,7 @@ class AsyncMemcpyExecutor {
     struct BatchHandle {
         std::shared_ptr<BatchState<ResultType>> state;
 
-        std::vector<ResultType> Wait() const {
+        std::vector<ResultType> wait() const {
             if (!state) {
                 return {};
             }
@@ -55,14 +55,14 @@ class AsyncMemcpyExecutor {
     ~AsyncMemcpyExecutor();
 
     template <typename ResultType, typename TaskFn, typename ErrorFn>
-    BatchHandle<ResultType> SubmitBatchTasks(const std::vector<size_t>& indices,
-                                             TaskFn&& task_fn,
-                                             ErrorFn&& on_error);
+    BatchHandle<ResultType> submit_batch_tasks(
+        const std::vector<size_t>& indices, TaskFn&& task_fn,
+        ErrorFn&& on_error);
 
     template <typename ResultType, typename Fn>
-    async_simple::Future<ResultType> SubmitSingleTask(Fn&& fn);
+    async_simple::Future<ResultType> submit_single_task(Fn&& fn);
 
-    void Shutdown();
+    void shutdown();
 
    private:
     struct QueueTask {
@@ -70,10 +70,10 @@ class AsyncMemcpyExecutor {
         std::function<void()> cancel;
     };
 
-    void WorkerMain();
+    void worker_main_();
 
     template <typename ResultType>
-    static void FinishBatchTask(
+    static void finish_batch_task_(
         const std::shared_ptr<BatchState<ResultType>>& state,
         size_t batch_index, ResultType result) {
         if (!state || batch_index >= state->results.size()) {
@@ -100,8 +100,8 @@ class AsyncMemcpyExecutor {
 
 template <typename ResultType, typename TaskFn, typename ErrorFn>
 AsyncMemcpyExecutor::BatchHandle<ResultType>
-AsyncMemcpyExecutor::SubmitBatchTasks(const std::vector<size_t>& indices,
-                                      TaskFn&& task_fn, ErrorFn&& on_error) {
+AsyncMemcpyExecutor::submit_batch_tasks(const std::vector<size_t>& indices,
+                                        TaskFn&& task_fn, ErrorFn&& on_error) {
     auto batch_state = std::make_shared<BatchState<ResultType>>();
     batch_state->results.reserve(indices.size());
 
@@ -127,8 +127,8 @@ AsyncMemcpyExecutor::SubmitBatchTasks(const std::vector<size_t>& indices,
             if (shutting_down_) {
                 // Cancel remaining slots synchronously.
                 for (size_t slot = enqueued; slot < indices.size(); ++slot) {
-                    FinishBatchTask(batch_state, slot,
-                                    (*on_error_ptr)(indices[slot]));
+                    finish_batch_task_(batch_state, slot,
+                                       (*on_error_ptr)(indices[slot]));
                 }
                 return BatchHandle<ResultType>{batch_state};
             }
@@ -151,10 +151,10 @@ AsyncMemcpyExecutor::SubmitBatchTasks(const std::vector<size_t>& indices,
                                << index;
                     result = (*on_error_ptr)(index);
                 }
-                FinishBatchTask(batch_state, slot, std::move(result));
+                finish_batch_task_(batch_state, slot, std::move(result));
             };
             queue_task.cancel = [batch_state, on_error_ptr, slot, index]() {
-                FinishBatchTask(batch_state, slot, (*on_error_ptr)(index));
+                finish_batch_task_(batch_state, slot, (*on_error_ptr)(index));
             };
             tasks_.push(std::move(queue_task));
         }
@@ -164,7 +164,7 @@ AsyncMemcpyExecutor::SubmitBatchTasks(const std::vector<size_t>& indices,
 }
 
 template <typename ResultType, typename Fn>
-async_simple::Future<ResultType> AsyncMemcpyExecutor::SubmitSingleTask(
+async_simple::Future<ResultType> AsyncMemcpyExecutor::submit_single_task(
     Fn&& fn) {
     auto promise = std::make_shared<async_simple::Promise<ResultType>>();
     auto future = promise->getFuture();

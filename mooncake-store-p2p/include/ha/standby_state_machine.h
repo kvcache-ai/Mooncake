@@ -212,21 +212,21 @@ class StandbyStateMachine {
     /**
      * @brief Get current state (thread-safe)
      */
-    StandbyState GetState() const {
+    StandbyState get_state() const {
         return current_state_.load(std::memory_order_acquire);
     }
 
     /**
      * @brief Check if in a specific state
      */
-    bool IsInState(StandbyState state) const { return GetState() == state; }
+    bool is_in_state(StandbyState state) const { return get_state() == state; }
 
     /**
      * @brief Check if service is running (SYNCING, WATCHING, RECOVERING,
      * RECONNECTING, PROMOTING)
      */
-    bool IsRunning() const {
-        StandbyState s = GetState();
+    bool is_running() const {
+        StandbyState s = get_state();
         return s == StandbyState::SYNCING || s == StandbyState::WATCHING ||
                s == StandbyState::RECOVERING ||
                s == StandbyState::RECONNECTING || s == StandbyState::PROMOTING;
@@ -235,8 +235,8 @@ class StandbyStateMachine {
     /**
      * @brief Check if connected to etcd
      */
-    bool IsConnected() const {
-        StandbyState s = GetState();
+    bool is_connected() const {
+        StandbyState s = get_state();
         return s == StandbyState::SYNCING || s == StandbyState::WATCHING ||
                s == StandbyState::RECOVERING || s == StandbyState::PROMOTING;
     }
@@ -244,13 +244,15 @@ class StandbyStateMachine {
     /**
      * @brief Check if watch is healthy
      */
-    bool IsWatchHealthy() const { return GetState() == StandbyState::WATCHING; }
+    bool is_watch_healthy() const {
+        return get_state() == StandbyState::WATCHING;
+    }
 
     /**
      * @brief Check if ready for promotion
      */
-    bool IsReadyForPromotion() const {
-        return GetState() == StandbyState::WATCHING;
+    bool is_ready_for_promotion() const {
+        return get_state() == StandbyState::WATCHING;
     }
 
     /**
@@ -258,12 +260,12 @@ class StandbyStateMachine {
      * @param event The event to process
      * @return Result indicating if transition was allowed and new state
      */
-    StateTransitionResult ProcessEvent(StandbyEvent event);
+    StateTransitionResult process_event(StandbyEvent event);
 
     /**
      * @brief Register a callback for state change notifications
      */
-    void RegisterCallback(StateChangeCallback callback);
+    void register_callback(StateChangeCallback callback);
 
     /**
      * @brief State transition record for debugging
@@ -278,61 +280,61 @@ class StandbyStateMachine {
     /**
      * @brief Get state transition history (for debugging)
      */
-    std::vector<TransitionRecord> GetTransitionHistory(
+    std::vector<TransitionRecord> get_transition_history(
         size_t max_records = 100) const;
 
     /**
      * @brief Get time spent in current state
      */
-    std::chrono::milliseconds GetTimeInCurrentState() const;
+    std::chrono::milliseconds get_time_in_current_state() const;
 
     /**
      * @brief Get consecutive error count
      */
-    int GetConsecutiveErrors() const { return consecutive_errors_.load(); }
+    int get_consecutive_errors() const { return consecutive_errors_.load(); }
 
     /**
      * @brief Increment consecutive error count
      * @return New error count
      */
-    int IncrementErrors();
+    int increment_errors();
 
     /**
      * @brief Reset consecutive error count
      */
-    void ResetErrors() { consecutive_errors_.store(0); }
+    void reset_errors() { consecutive_errors_.store(0); }
 
     /**
      * @brief Get reconnect attempt count
      */
-    int GetReconnectCount() const { return reconnect_count_.load(); }
+    int get_reconnect_count() const { return reconnect_count_.load(); }
 
     /**
      * @brief Increment reconnect count
      */
-    void IncrementReconnectCount() { reconnect_count_.fetch_add(1); }
+    void increment_reconnect_count() { reconnect_count_.fetch_add(1); }
 
     /**
      * @brief Reset reconnect count
      */
-    void ResetReconnectCount() { reconnect_count_.store(0); }
+    void reset_reconnect_count() { reconnect_count_.store(0); }
 
     // Constants
-    static constexpr int kMaxConsecutiveErrors = 10;
-    static constexpr int kMaxReconnectAttempts = 100;
+    static constexpr int MAX_CONSECUTIVE_ERRORS = 10;
+    static constexpr int MAX_RECONNECT_ATTEMPTS = 100;
 
    private:
     /**
      * @brief Check if a transition is valid and get new state
      */
-    StateTransitionResult ValidateTransition(StandbyState from,
-                                             StandbyEvent event) const;
+    StateTransitionResult validate_transition_(StandbyState from,
+                                               StandbyEvent event) const;
 
     /**
      * @brief Notify all registered callbacks
      */
-    void NotifyCallbacks(StandbyState old_state, StandbyState new_state,
-                         StandbyEvent event);
+    void notify_callbacks_(StandbyState old_state, StandbyState new_state,
+                           StandbyEvent event);
 
     std::atomic<StandbyState> current_state_{StandbyState::STOPPED};
     std::atomic<int> consecutive_errors_{0};
@@ -343,7 +345,7 @@ class StandbyStateMachine {
     std::vector<StateChangeCallback> callbacks_;
     std::vector<TransitionRecord> transition_history_;
 
-    static constexpr size_t kMaxHistorySize = 1000;
+    static constexpr size_t MAX_HISTORY_SIZE = 1000;
 };
 
 }  // namespace mooncake

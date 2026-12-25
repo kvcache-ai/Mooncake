@@ -12,54 +12,54 @@ namespace mooncake {
 
 OpLogManager::OpLogManager() = default;
 
-void OpLogManager::SetOpLogStore(std::shared_ptr<OpLogStore> oplog_store) {
+void OpLogManager::set_op_log_store(std::shared_ptr<OpLogStore> oplog_store) {
     std::unique_lock<std::shared_mutex> lock(mutex_);
     oplog_store_ = oplog_store;
 }
 
-void OpLogManager::RequestStopWriting() {
+void OpLogManager::request_stop_writing() {
     std::shared_lock<std::shared_mutex> lock(mutex_);
     auto store = oplog_store_;
     lock.unlock();
     if (store) {
-        store->RequestStopWriting();
+        store->request_stop_writing();
     }
 }
 
-void OpLogManager::StopWriting() {
+void OpLogManager::stop_writing() {
     std::shared_lock<std::shared_mutex> lock(mutex_);
     auto store = oplog_store_;
     lock.unlock();
     if (store) {
-        store->StopWriting();
+        store->stop_writing();
     }
 }
 
-OpLogDrainResult OpLogManager::DrainWriting(uint32_t timeout_ms) {
+OpLogDrainResult OpLogManager::drain_writing(uint32_t timeout_ms) {
     std::shared_lock<std::shared_mutex> lock(mutex_);
     auto store = oplog_store_;
     lock.unlock();
     if (!store) {
         return {};
     }
-    return store->DrainWriting(timeout_ms);
+    return store->drain_writing(timeout_ms);
 }
 
-uint64_t OpLogManager::Append(OpType type, const std::string& key,
+uint64_t OpLogManager::append(OpType type, const std::string& key,
                               const std::string& payload) {
     OpLogEntry entry;
     entry.op_type = type;
     entry.object_key = key;
     entry.payload = payload;
-    entry.timestamp_ms = NowMs();
-    entry.checksum = ComputeChecksum(entry.payload);
-    entry.prefix_hash = ComputePrefixHash(entry.object_key);
+    entry.timestamp_ms = now_ms_();
+    entry.checksum = compute_checksum_(entry.payload);
+    entry.prefix_hash = compute_prefix_hash_(entry.object_key);
 
     std::unique_lock<std::shared_mutex> lock(mutex_);
     entry.sequence_id = ++last_seq_id_;
     const uint64_t seq = entry.sequence_id;  // save before potential unlock
 
-    if (buffer_.size() >= kMaxBufferEntries_) {
+    if (buffer_.size() >= MAX_BUFFER_ENTRIES) {
         buffer_.pop_front();
         ++first_seq_id_;
     }
@@ -80,7 +80,7 @@ uint64_t OpLogManager::Append(OpType type, const std::string& key,
             // mutex_ for the entire etcd round-trip.
             lock.unlock();
         }
-        ErrorCode err = oplog_store_->WriteOpLog(entry, sync);
+        ErrorCode err = oplog_store_->write_op_log(entry, sync);
         if (err != ErrorCode::OK) {
             LOG(WARNING) << "Failed to write OpLog to store, sequence_id="
                          << seq << ", but entry is in memory buffer";
@@ -90,20 +90,20 @@ uint64_t OpLogManager::Append(OpType type, const std::string& key,
     return seq;
 }
 
-OpLogEntry OpLogManager::AllocateEntry(OpType type, const std::string& key,
-                                       const std::string& payload) {
+OpLogEntry OpLogManager::allocate_entry(OpType type, const std::string& key,
+                                        const std::string& payload) {
     OpLogEntry entry;
     entry.op_type = type;
     entry.object_key = key;
     entry.payload = payload;
-    entry.timestamp_ms = NowMs();
-    entry.checksum = ComputeChecksum(entry.payload);
-    entry.prefix_hash = ComputePrefixHash(entry.object_key);
+    entry.timestamp_ms = now_ms_();
+    entry.checksum = compute_checksum_(entry.payload);
+    entry.prefix_hash = compute_prefix_hash_(entry.object_key);
 
     std::unique_lock<std::shared_mutex> lock(mutex_);
     entry.sequence_id = ++last_seq_id_;
 
-    if (buffer_.size() >= kMaxBufferEntries_) {
+    if (buffer_.size() >= MAX_BUFFER_ENTRIES) {
         buffer_.pop_front();
         ++first_seq_id_;
     }
@@ -111,34 +111,35 @@ OpLogEntry OpLogManager::AllocateEntry(OpType type, const std::string& key,
     return entry;
 }
 
-ErrorCode OpLogManager::PersistEntry(const OpLogEntry& entry, bool sync) const {
+ErrorCode OpLogManager::persist_entry(const OpLogEntry& entry,
+                                      bool sync) const {
     std::shared_lock<std::shared_mutex> lock(mutex_);
     auto store = oplog_store_;
     lock.unlock();
     if (!store) {
         return ErrorCode::INTERNAL_ERROR;
     }
-    return store->WriteOpLog(entry, sync);
+    return store->write_op_log(entry, sync);
 }
 
-tl::expected<uint64_t, ErrorCode> OpLogManager::AppendAndPersist(
+tl::expected<uint64_t, ErrorCode> OpLogManager::append_and_persist(
     OpType type, const std::string& key, const std::string& payload,
     bool sync) {
     // Seq pre-allocation semantics: allocate first, then persist.
-    OpLogEntry entry = AllocateEntry(type, key, payload);
-    ErrorCode err = PersistEntry(entry, sync);
+    OpLogEntry entry = allocate_entry(type, key, payload);
+    ErrorCode err = persist_entry(entry, sync);
     if (err != ErrorCode::OK) {
         return tl::make_unexpected(err);
     }
     return entry.sequence_id;
 }
 
-uint64_t OpLogManager::GetLastSequenceId() const {
+uint64_t OpLogManager::get_last_sequence_id() const {
     std::shared_lock<std::shared_mutex> lock(mutex_);
     return last_seq_id_;
 }
 
-tl::expected<uint64_t, ErrorCode> OpLogManager::ReadLatestOpLogSequenceId()
+tl::expected<uint64_t, ErrorCode> OpLogManager::read_latest_op_log_sequence_id()
     const {
     std::shared_lock<std::shared_mutex> lock(mutex_);
     auto store = oplog_store_;
@@ -148,15 +149,15 @@ tl::expected<uint64_t, ErrorCode> OpLogManager::ReadLatestOpLogSequenceId()
     }
 
     uint64_t sequence_id = 0;
-    ErrorCode err = store->GetLatestSequenceId(sequence_id);
+    ErrorCode err = store->get_latest_sequence_id(sequence_id);
     if (err != ErrorCode::OK) {
         return tl::make_unexpected(err);
     }
     return sequence_id;
 }
 
-tl::expected<uint64_t, ErrorCode> OpLogManager::GetLocalCommittedSequenceId()
-    const {
+tl::expected<uint64_t, ErrorCode>
+OpLogManager::get_local_committed_sequence_id() const {
     std::shared_lock<std::shared_mutex> lock(mutex_);
     auto store = oplog_store_;
     lock.unlock();
@@ -165,7 +166,7 @@ tl::expected<uint64_t, ErrorCode> OpLogManager::GetLocalCommittedSequenceId()
     }
 
     uint64_t sequence_id = 0;
-    ErrorCode err = store->GetLocalCommittedSequenceId(sequence_id);
+    ErrorCode err = store->get_local_committed_sequence_id(sequence_id);
     if (err != ErrorCode::OK) {
         return tl::make_unexpected(err);
     }
@@ -173,7 +174,7 @@ tl::expected<uint64_t, ErrorCode> OpLogManager::GetLocalCommittedSequenceId()
 }
 
 tl::expected<std::vector<OpLogEntry>, ErrorCode>
-OpLogManager::GetBufferedEntriesAfter(uint64_t sequence_id) const {
+OpLogManager::get_buffered_entries_after(uint64_t sequence_id) const {
     std::shared_lock<std::shared_mutex> lock(mutex_);
     if (sequence_id >= last_seq_id_) {
         return std::vector<OpLogEntry>();
@@ -197,7 +198,7 @@ OpLogManager::GetBufferedEntriesAfter(uint64_t sequence_id) const {
     return entries;
 }
 
-ErrorCode OpLogManager::SetInitialSequenceId(uint64_t sequence_id) {
+ErrorCode OpLogManager::set_initial_sequence_id(uint64_t sequence_id) {
     std::shared_ptr<OpLogStore> store;
     {
         std::shared_lock<std::shared_mutex> lock(mutex_);
@@ -208,11 +209,11 @@ ErrorCode OpLogManager::SetInitialSequenceId(uint64_t sequence_id) {
         // Do not hold the manager lock over I/O: RequestStopWriting must
         // remain responsive if leadership is lost during initialization.
         uint64_t local_committed = 0;
-        auto err = store->GetLocalCommittedSequenceId(local_committed);
+        auto err = store->get_local_committed_sequence_id(local_committed);
         if (err != ErrorCode::OK) {
             return err;
         }
-        err = store->GetLatestSequenceId(persisted_latest);
+        err = store->get_latest_sequence_id(persisted_latest);
         if (err != ErrorCode::OK) {
             return err;
         }
@@ -241,11 +242,11 @@ ErrorCode OpLogManager::SetInitialSequenceId(uint64_t sequence_id) {
         return ErrorCode::INVALID_PARAMS;
     }
     if (store) {
-        auto err = store->SetLocalCommittedSequenceId(initial_sequence_id);
+        auto err = store->set_local_committed_sequence_id(initial_sequence_id);
         if (err != ErrorCode::OK) {
             LOG(ERROR) << "Cannot initialize OpLog local checkpoint"
                        << ", sequence_id=" << initial_sequence_id
-                       << ", error=" << toString(err);
+                       << ", error=" << ToString(err);
             return err;
         }
     }
@@ -257,58 +258,58 @@ ErrorCode OpLogManager::SetInitialSequenceId(uint64_t sequence_id) {
     return ErrorCode::OK;
 }
 
-size_t OpLogManager::GetEntryCount() const {
+size_t OpLogManager::get_entry_count() const {
     std::shared_lock<std::shared_mutex> lock(mutex_);
     return buffer_.size();
 }
 
-ErrorCode OpLogManager::CleanupOpLogBefore(uint64_t before_sequence_id) {
+ErrorCode OpLogManager::cleanup_op_log_before(uint64_t before_sequence_id) {
     std::shared_lock<std::shared_mutex> lock(mutex_);
     if (!oplog_store_) {
         return ErrorCode::OK;
     }
-    return oplog_store_->CleanupOpLogBefore(before_sequence_id);
+    return oplog_store_->cleanup_op_log_before(before_sequence_id);
 }
 
-uint64_t OpLogManager::NowMs() {
+uint64_t OpLogManager::now_ms_() {
     using namespace std::chrono;
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch())
         .count();
 }
 
-uint32_t OpLogManager::ComputeChecksum(const std::string& data) {
+uint32_t OpLogManager::compute_checksum_(const std::string& data) {
     // Use xxHash XXH32 for a fast, deterministic 32-bit checksum.
     // Requires linking against xxHash (e.g., libxxhash) and including
     // <xxhash.h>.
     return static_cast<uint32_t>(XXH32(data.data(), data.size(), 0));
 }
 
-uint32_t OpLogManager::ComputePrefixHash(const std::string& key) {
+uint32_t OpLogManager::compute_prefix_hash_(const std::string& key) {
     if (key.empty()) {
         return 0;
     }
-    // Use XXH32 for consistency with ComputeChecksum and better performance.
+    // Use XXH32 for consistency with compute_checksum_ and better performance.
     // XXH32 provides faster hashing and lower collision rate than std::hash.
     // Computing hash for the entire key ensures better distribution and fewer
     // collisions.
     return static_cast<uint32_t>(XXH32(key.data(), key.size(), 0));
 }
 
-bool OpLogManager::VerifyChecksum(const OpLogEntry& entry) {
-    uint32_t computed = ComputeChecksum(entry.payload);
+bool OpLogManager::verify_checksum(const OpLogEntry& entry) {
+    uint32_t computed = compute_checksum_(entry.payload);
     return computed == entry.checksum;
 }
 
-bool OpLogManager::ValidateEntrySize(const OpLogEntry& entry,
-                                     std::string* reason) {
-    if (entry.object_key.size() > kMaxObjectKeySize) {
+bool OpLogManager::validate_entry_size(const OpLogEntry& entry,
+                                       std::string* reason) {
+    if (entry.object_key.size() > MAX_OBJECT_KEY_SIZE) {
         if (reason) {
             *reason = "object_key too large: size=" +
                       std::to_string(entry.object_key.size());
         }
         return false;
     }
-    if (entry.payload.size() > kMaxPayloadSize) {
+    if (entry.payload.size() > MAX_PAYLOAD_SIZE) {
         if (reason) {
             *reason = "payload too large: size=" +
                       std::to_string(entry.payload.size());

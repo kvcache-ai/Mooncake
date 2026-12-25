@@ -15,21 +15,22 @@ class RuntimeConfigStore {
    public:
     RuntimeConfigStore() = default;
 
-    P2PWriteRouteConfig getDefaultWriteConfig() const;
-    P2PReadRouteConfig getDefaultReadConfig() const;
-    Json::Value exportConfig() const;
+    P2PWriteRouteConfig get_default_write_config() const;
+    P2PReadRouteConfig get_default_read_config() const;
+    Json::Value export_config() const;
 
-    bool loadFromJson(const Json::Value& root);
-    bool updateWriteConfig(const Json::Value& json);
-    void updateReadConfig(const Json::Value& json);
+    bool load_from_json(const Json::Value& root);
+    bool update_write_config(const Json::Value& json);
+    void update_read_config(const Json::Value& json);
 
    private:
-    static bool applyPatch(P2PWriteRouteConfig& config,
-                           const Json::Value& json);
-    static void applyPatch(P2PReadRouteConfig& config, const Json::Value& json);
+    static bool apply_patch_(P2PWriteRouteConfig& config,
+                             const Json::Value& json);
+    static void apply_patch_(P2PReadRouteConfig& config,
+                             const Json::Value& json);
 
-    static Json::Value toJson(const P2PWriteRouteConfig& config);
-    static Json::Value toJson(const P2PReadRouteConfig& config);
+    static Json::Value to_json_(const P2PWriteRouteConfig& config);
+    static Json::Value to_json_(const P2PReadRouteConfig& config);
 
     mutable std::shared_mutex mu_;
     P2PWriteRouteConfig write_;

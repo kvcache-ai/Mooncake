@@ -37,39 +37,38 @@ class RedisOpLogStore : public OpLogStore {
         OpLogAsyncQueueOverflowMode async_queue_overflow_mode =
             OpLogAsyncQueueOverflowMode::REJECT,
         size_t best_effort_max_retries = 3,
-        size_t async_write_batch_size = kDefaultRedisOpLogWriteBatchSize);
+        size_t async_write_batch_size = DEFAULT_REDIS_OP_LOG_WRITE_BATCH_SIZE);
     ~RedisOpLogStore() override;
 
     RedisOpLogStore(const RedisOpLogStore&) = delete;
     RedisOpLogStore& operator=(const RedisOpLogStore&) = delete;
 
-    ErrorCode Init() override;
-    ErrorCode WriteOpLog(const OpLogEntry& entry, bool sync = true) override;
+    ErrorCode init() override;
+    ErrorCode write_op_log(const OpLogEntry& entry, bool sync = true) override;
     // Signal cancellation without waiting for the queue lock or Redis I/O.
     // Commands already in progress may finish.
-    void RequestStopWriting() override;
+    void request_stop_writing() override;
     // Once this returns, all workers have exited and no async writes remain.
-    void StopWriting() override;
-    OpLogDrainResult DrainWriting(uint32_t timeout_ms) override;
-    ErrorCode ReadOpLog(uint64_t sequence_id, OpLogEntry& entry) override;
-    ErrorCode ReadOpLogSince(uint64_t start_sequence_id, size_t limit,
-                             std::vector<OpLogEntry>& entries) override;
-    ErrorCode ReadOpLogSinceWithProgress(uint64_t start_sequence_id,
-                                         size_t limit,
-                                         std::vector<OpLogEntry>& entries,
-                                         OpLogReadProgress& progress) override;
-    ErrorCode GetLatestSequenceId(uint64_t& sequence_id) override;
-    ErrorCode GetLocalCommittedSequenceId(uint64_t& sequence_id) override;
-    ErrorCode GetMaxSequenceId(uint64_t& sequence_id) override;
-    ErrorCode GetTrimmedSequenceId(uint64_t& sequence_id) override;
-    ErrorCode UpdateLatestSequenceId(uint64_t sequence_id) override;
-    ErrorCode SetLocalCommittedSequenceId(uint64_t sequence_id) override;
-    ErrorCode RecordSnapshotSequenceId(const std::string& snapshot_id,
-                                       uint64_t sequence_id) override;
-    ErrorCode GetSnapshotSequenceId(const std::string& snapshot_id,
-                                    uint64_t& sequence_id) override;
-    ErrorCode CleanupOpLogBefore(uint64_t before_sequence_id) override;
-    std::unique_ptr<OpLogChangeNotifier> CreateChangeNotifier(
+    void stop_writing() override;
+    OpLogDrainResult drain_writing(uint32_t timeout_ms) override;
+    ErrorCode read_op_log(uint64_t sequence_id, OpLogEntry& entry) override;
+    ErrorCode read_op_log_since(uint64_t start_sequence_id, size_t limit,
+                                std::vector<OpLogEntry>& entries) override;
+    ErrorCode read_op_log_since_with_progress(
+        uint64_t start_sequence_id, size_t limit,
+        std::vector<OpLogEntry>& entries, OpLogReadProgress& progress) override;
+    ErrorCode get_latest_sequence_id(uint64_t& sequence_id) override;
+    ErrorCode get_local_committed_sequence_id(uint64_t& sequence_id) override;
+    ErrorCode get_max_sequence_id(uint64_t& sequence_id) override;
+    ErrorCode get_trimmed_sequence_id(uint64_t& sequence_id) override;
+    ErrorCode update_latest_sequence_id(uint64_t sequence_id) override;
+    ErrorCode set_local_committed_sequence_id(uint64_t sequence_id) override;
+    ErrorCode record_snapshot_sequence_id(const std::string& snapshot_id,
+                                          uint64_t sequence_id) override;
+    ErrorCode get_snapshot_sequence_id(const std::string& snapshot_id,
+                                       uint64_t& sequence_id) override;
+    ErrorCode cleanup_op_log_before(uint64_t before_sequence_id) override;
+    std::unique_ptr<OpLogChangeNotifier> create_change_notifier(
         const std::string& cluster_id, size_t poll_batch_size = 1000) override;
 
    private:
@@ -90,32 +89,32 @@ class RedisOpLogStore : public OpLogStore {
         int64_t latency_us{0};
     };
 
-    redisContext* CreateConnection() const;
-    ErrorCode EnsureConnectedUnlocked();
-    ErrorCode ReadOpLogUnlocked(uint64_t sequence_id, OpLogEntry& entry);
-    bool IsValidSnapshotId(const std::string& snapshot_id) const;
-    ErrorCode EnqueueWrite(const OpLogEntry& entry, bool sync);
-    void StartAsyncWorkers();
-    bool WaitForPendingWrites(
+    redisContext* create_connection_() const;
+    ErrorCode ensure_connected_unlocked_();
+    ErrorCode read_op_log_unlocked_(uint64_t sequence_id, OpLogEntry& entry);
+    bool is_valid_snapshot_id_(const std::string& snapshot_id) const;
+    ErrorCode enqueue_write_(const OpLogEntry& entry, bool sync);
+    void start_async_workers_();
+    bool wait_for_pending_writes_(
         std::vector<std::shared_ptr<PendingWrite>>& batch);
-    void AsyncWriteLoop(size_t worker_id);
-    bool FinishOrRetryWrite(redisContext*& ctx,
-                            const std::shared_ptr<PendingWrite>& pending,
-                            ErrorCode err, size_t worker_id,
-                            int64_t write_latency_us);
-    std::vector<WriteResult> PersistEntriesNoLatest(
+    void async_write_loop_(size_t worker_id);
+    bool finish_or_retry_write_(redisContext*& ctx,
+                                const std::shared_ptr<PendingWrite>& pending,
+                                ErrorCode err, size_t worker_id,
+                                int64_t write_latency_us);
+    std::vector<WriteResult> persist_entries_no_latest_(
         redisContext* ctx,
         const std::vector<std::shared_ptr<PendingWrite>>& batch);
-    void SetWriteFailedUnlocked(PendingWrite& pending, bool failed);
-    uint64_t MaxKnownSequenceUnlocked() const;
-    bool HasCommittableLatestUnlocked() const;
-    ErrorCode AdvanceCommittedLatestUnlocked(redisContext* ctx);
-    void CompleteWrite(const std::shared_ptr<PendingWrite>& pending,
-                       ErrorCode result);
-    void UpdateWriteProgressUnlocked();
+    void set_write_failed_unlocked_(PendingWrite& pending, bool failed);
+    uint64_t max_known_sequence_unlocked_() const;
+    bool has_committable_latest_unlocked_() const;
+    ErrorCode advance_committed_latest_unlocked_(redisContext* ctx);
+    void complete_write_(const std::shared_ptr<PendingWrite>& pending,
+                         ErrorCode result);
+    void update_write_progress_unlocked_();
 
-    std::string EntryKey(uint64_t sequence_id) const;
-    std::string SnapshotKey(const std::string& snapshot_id) const;
+    std::string entry_key_(uint64_t sequence_id) const;
+    std::string snapshot_key_(const std::string& snapshot_id) const;
 
     std::string cluster_id_;
     std::string redis_endpoint_;
@@ -169,10 +168,10 @@ class RedisOpLogStore : public OpLogStore {
     size_t best_effort_max_retries_;
     size_t async_write_batch_size_;
 
-    static constexpr size_t kAsyncWorkerCount = 4;
-    static constexpr size_t kCleanupBatchSize = 1000;
-    static constexpr int kAsyncRetryDelayMs = 100;
-    static constexpr int kSyncWaitTimeoutMs = 30000;
+    static constexpr size_t ASYNC_WORKER_COUNT = 4;
+    static constexpr size_t CLEANUP_BATCH_SIZE = 1000;
+    static constexpr int ASYNC_RETRY_DELAY_MS = 100;
+    static constexpr int SYNC_WAIT_TIMEOUT_MS = 30000;
 };
 
 }  // namespace mooncake

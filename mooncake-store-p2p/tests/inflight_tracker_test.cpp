@@ -1,7 +1,7 @@
 /**
  * @file inflight_tracker_test.cpp
  * @brief Unit tests for InflightTracker: admission, enter/leave hooks,
- *        Close() rejecting new operations, Wait() until drain, and
+ *        close() rejecting new operations, wait() until drain, and
  *        cross-thread Guard destruction (safe after counter-based drain).
  */
 #include <gtest/gtest.h>
@@ -22,7 +22,7 @@ TEST(InflightTrackerTest, AdmitsAndFiresHook) {
     std::atomic<int> inflight{0};
     InflightTracker tracker("test", [&] { ++inflight; }, [&] { --inflight; });
     {
-        auto g = tracker.Enter();
+        auto g = tracker.enter();
         EXPECT_TRUE(g.is_valid());
         EXPECT_EQ(inflight.load(), 1);
         EXPECT_EQ(tracker.inflight(), 1);
@@ -36,12 +36,12 @@ TEST(InflightTrackerTest, CloseRejectsNewGuards) {
     int left = 0;
     InflightTracker tracker("test", [&] { ++entered; }, [&] { ++left; });
 
-    EXPECT_TRUE(tracker.Close());   // initiates the stop, returns at once
-    EXPECT_FALSE(tracker.Close());  // already closed (idempotent)
-    tracker.Wait();                 // idle: returns immediately
+    EXPECT_TRUE(tracker.close());   // initiates the stop, returns at once
+    EXPECT_FALSE(tracker.close());  // already closed (idempotent)
+    tracker.wait();                 // idle: returns immediately
 
     {
-        auto g = tracker.Enter();
+        auto g = tracker.enter();
         EXPECT_FALSE(g.is_valid());  // new operations rejected
     }
     // A rejected guard must not fire either hook, including on destruction.
@@ -53,13 +53,13 @@ TEST(InflightTrackerTest, CloseRejectsNewGuards) {
 TEST(InflightTrackerTest, WaitBlocksUntilInflightReleased) {
     std::atomic<int> inflight{0};
     InflightTracker tracker("test", [&] { ++inflight; }, [&] { --inflight; });
-    std::optional<InflightTracker::Guard> guard{tracker.Enter()};
+    std::optional<InflightTracker::Guard> guard{tracker.enter()};
     ASSERT_TRUE(guard->is_valid());
     EXPECT_EQ(inflight.load(), 1);
     EXPECT_EQ(tracker.inflight(), 1);
-    EXPECT_TRUE(tracker.Close());
+    EXPECT_TRUE(tracker.close());
     {
-        auto rejected = tracker.Enter();
+        auto rejected = tracker.enter();
         EXPECT_FALSE(rejected.is_valid());
     }
     EXPECT_EQ(inflight.load(), 1);
@@ -72,7 +72,7 @@ TEST(InflightTrackerTest, WaitBlocksUntilInflightReleased) {
 
     std::thread drainer([&] {
         wait_started.set_value();
-        tracker.Wait();
+        tracker.wait();
         wait_finished.set_value();
     });
 
@@ -102,7 +102,7 @@ TEST(InflightTrackerTest, GuardCanBeDestroyedOnAnotherThread) {
         "cross-thread", [&] { ++hook_inflight; }, [&] { --hook_inflight; });
 
     std::optional<InflightTracker::Guard> guard;
-    guard.emplace(tracker.Enter());
+    guard.emplace(tracker.enter());
     ASSERT_TRUE(guard->is_valid());
     EXPECT_EQ(tracker.inflight(), 1);
 
@@ -113,21 +113,21 @@ TEST(InflightTrackerTest, GuardCanBeDestroyedOnAnotherThread) {
     EXPECT_EQ(tracker.inflight(), 0);
     EXPECT_EQ(hook_inflight.load(), 0);
 
-    tracker.Close();
-    tracker.Wait();
+    tracker.close();
+    tracker.wait();
 }
 
 TEST(InflightTrackerTest, WaitsForLastGuardWithoutHooks) {
     InflightTracker tracker("multiple guards");
-    tracker.Wait();
+    tracker.wait();
     EXPECT_TRUE(tracker.is_running());
 
-    std::optional<InflightTracker::Guard> first{tracker.Enter()};
-    std::optional<InflightTracker::Guard> second{tracker.Enter()};
+    std::optional<InflightTracker::Guard> first{tracker.enter()};
+    std::optional<InflightTracker::Guard> second{tracker.enter()};
     ASSERT_TRUE(first->is_valid());
     ASSERT_TRUE(second->is_valid());
     EXPECT_EQ(tracker.inflight(), 2);
-    EXPECT_TRUE(tracker.Close());
+    EXPECT_TRUE(tracker.close());
 
     std::array<std::promise<void>, 2> wait_started;
     std::array<std::promise<void>, 2> wait_finished;
@@ -139,7 +139,7 @@ TEST(InflightTrackerTest, WaitsForLastGuardWithoutHooks) {
         finished[i] = wait_finished[i].get_future();
         waiters[i] = std::thread([&, i] {
             wait_started[i].set_value();
-            tracker.Wait();
+            tracker.wait();
             wait_finished[i].set_value();
         });
     }
@@ -167,7 +167,7 @@ TEST(InflightTrackerTest, WaitsForLastGuardWithoutHooks) {
         waiter.join();
     }
     EXPECT_EQ(tracker.inflight(), 0);
-    tracker.Wait();  // Waiting again after drain must also complete.
+    tracker.wait();  // Waiting again after drain must also complete.
     EXPECT_FALSE(tracker.is_running());
 }
 
@@ -197,14 +197,14 @@ TEST(InflightTrackerTest, CloseDrainsEnteringAndLeavingHooks) {
         });
 
     std::thread worker([&] {
-        auto guard = tracker.Enter();
+        auto guard = tracker.enter();
         admitted.store(guard.is_valid());
     });
     EXPECT_EQ(entering_reached.wait_for(std::chrono::seconds(5)),
               std::future_status::ready)
         << "Enter did not reach its hook within the test deadline";
     EXPECT_EQ(tracker.inflight(), 1);
-    EXPECT_TRUE(tracker.Close());
+    EXPECT_TRUE(tracker.close());
 
     std::promise<void> wait_started;
     std::promise<void> wait_finished;
@@ -212,7 +212,7 @@ TEST(InflightTrackerTest, CloseDrainsEnteringAndLeavingHooks) {
     auto finished = wait_finished.get_future();
     std::thread drainer([&] {
         wait_started.set_value();
-        tracker.Wait();
+        tracker.wait();
         wait_finished.set_value();
     });
     EXPECT_EQ(started.wait_for(std::chrono::seconds(5)),
@@ -247,21 +247,21 @@ TEST(InflightTrackerTest, CloseDrainsEnteringAndLeavingHooks) {
 }
 
 TEST(InflightTrackerTest, ConcurrentEnterAndClosePreservesAccounting) {
-    constexpr int kRounds = 64;
-    constexpr int kEntrants = 4;
-    for (int round = 0; round < kRounds; ++round) {
+    constexpr int ROUNDS = 64;
+    constexpr int ENTRANTS = 4;
+    for (int round = 0; round < ROUNDS; ++round) {
         SCOPED_TRACE(round);
         std::atomic<int> entered{0};
         std::atomic<int> left{0};
         std::atomic<int> admitted{0};
         InflightTracker tracker(
             "concurrent close", [&] { ++entered; }, [&] { ++left; });
-        std::barrier start(kEntrants + 1);
-        std::array<std::thread, kEntrants> entrants;
+        std::barrier start(ENTRANTS + 1);
+        std::array<std::thread, ENTRANTS> entrants;
         for (auto& entrant : entrants) {
             entrant = std::thread([&] {
                 start.arrive_and_wait();
-                auto guard = tracker.Enter();
+                auto guard = tracker.enter();
                 if (guard.is_valid()) {
                     ++admitted;
                 }
@@ -271,19 +271,19 @@ TEST(InflightTrackerTest, ConcurrentEnterAndClosePreservesAccounting) {
         // Race public operations; this does not force the internal rollback
         // path.
         start.arrive_and_wait();
-        EXPECT_TRUE(tracker.Close());
+        EXPECT_TRUE(tracker.close());
         for (auto& entrant : entrants) {
             entrant.join();
         }
         {
-            auto rejected = tracker.Enter();
+            auto rejected = tracker.enter();
             EXPECT_FALSE(rejected.is_valid());
         }
         EXPECT_FALSE(tracker.is_running());
         EXPECT_EQ(entered.load(), admitted.load());
         EXPECT_EQ(left.load(), admitted.load());
         EXPECT_EQ(tracker.inflight(), 0);
-        tracker.Wait();
+        tracker.wait();
     }
 }
 

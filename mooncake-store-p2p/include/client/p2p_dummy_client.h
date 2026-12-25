@@ -26,8 +26,8 @@ class DummyClient : public PyClient {
 
     bool is_initialized() const override { return ping_running_.load(); }
 
-    int initAll(const std::string& protocol, const std::string& device_name,
-                size_t mount_segment_size) override {
+    int init_all(const std::string& protocol, const std::string& device_name,
+                 size_t mount_segment_size) override {
         // Dummy client does not support real setup
         return -1;
     }
@@ -36,7 +36,9 @@ class DummyClient : public PyClient {
 
     // if a dummy client has connected to a real client,
     // return the mode of real client
-    DeploymentMode deployment_mode() const override { return deployment_mode_; }
+    DeploymentMode get_deployment_mode() const override {
+        return deployment_mode_;
+    }
 
     int put(const std::string& key, std::span<const char> value,
             const std::optional<WriteConfig>& config = std::nullopt) override;
@@ -85,9 +87,15 @@ class DummyClient : public PyClient {
         const std::string& key,
         const std::optional<ReadConfig>& config = std::nullopt) override;
 
-    std::tuple<uint64_t, size_t> get_buffer_info(
+    // Byte RPCs copy the payload. Prefer get_into or batch_get_into for
+    // performance-sensitive reads into registered SHM.
+    tl::expected<std::string, ErrorCode> get(
         const std::string& key,
-        const std::optional<ReadConfig>& config = std::nullopt) override;
+        const std::optional<ReadConfig>& config = std::nullopt);
+
+    std::vector<tl::expected<std::string, ErrorCode>> get_batch(
+        const std::vector<std::string>& keys,
+        const std::optional<ReadConfig>& config = std::nullopt);
 
     std::vector<std::shared_ptr<BufferHandle>> batch_get_buffer(
         const std::vector<std::string>& keys,
@@ -106,34 +114,34 @@ class DummyClient : public PyClient {
 
     int remove(const std::string& key, bool force = false) override;
 
-    long removeByRegex(const std::string& str, bool force = false) override;
+    long remove_by_regex(const std::string& str, bool force = false) override;
 
-    long removeAll(bool force = false) override;
+    long remove_all(bool force = false) override;
 
-    long removeAllLocal() override;
+    long remove_all_local() override;
 
-    int removeLocal(const std::string& key) override;
+    int remove_local(const std::string& key) override;
 
-    int isExist(const std::string& key) override;
+    int is_exist(const std::string& key) override;
 
-    std::vector<int> batchIsExist(
+    std::vector<int> batch_is_exist(
         const std::vector<std::string>& keys) override;
 
-    int64_t getSize(const std::string& key) override;
+    int64_t get_size(const std::string& key) override;
 
     std::map<std::string, std::vector<ObjectDescriptor>> batch_get_replica_desc(
         const std::vector<std::string>& keys);
     std::vector<ObjectDescriptor> get_replica_desc(const std::string& key);
 
-    int tearDownAll() override;
+    int tear_down_all() override;
 
    private:
-    ErrorCode connect(const std::string& server_address);
+    ErrorCode connect_(const std::string& server_address);
 
-    int register_shm_via_ipc(const ShmHelper::ShmSegment* shm,
-                             bool is_local = false);
+    int register_shm_via_ipc_(const ShmHelper::ShmSegment* shm,
+                              bool is_local = false);
 
-    bool reregister_all_shms();
+    bool reregister_all_shms_();
 
     /**
      * @brief Generic RPC invocation helper for single-result operations
@@ -144,7 +152,7 @@ class DummyClient : public PyClient {
      * @return The result of the RPC call
      */
     template <auto ServiceMethod, typename ReturnType, typename... Args>
-    [[nodiscard]] tl::expected<ReturnType, ErrorCode> invoke_rpc(
+    [[nodiscard]] tl::expected<ReturnType, ErrorCode> invoke_rpc_(
         Args&&... args);
 
     /**
@@ -158,7 +166,7 @@ class DummyClient : public PyClient {
      */
     template <auto ServiceMethod, typename ResultType, typename... Args>
     [[nodiscard]] std::vector<tl::expected<ResultType, ErrorCode>>
-    invoke_batch_rpc(size_t input_size, Args&&... args);
+    invoke_batch_rpc_(size_t input_size, Args&&... args);
 
     /**
      * @brief Accessor for the coro_rpc_client pool. Since coro_rpc_client
@@ -167,7 +175,7 @@ class DummyClient : public PyClient {
      */
     class RpcClientAccessor {
        public:
-        void SetClientPool(
+        void set_client_pool(
             std::shared_ptr<coro_io::client_pool<coro_rpc::coro_rpc_client>>
                 client_pool) {
             std::lock_guard<std::shared_mutex> lock(client_mutex_);
@@ -175,7 +183,7 @@ class DummyClient : public PyClient {
         }
 
         std::shared_ptr<coro_io::client_pool<coro_rpc::coro_rpc_client>>
-        GetClientPool() {
+        get_client_pool() {
             std::shared_lock<std::shared_mutex> lock(client_mutex_);
             return client_pool_;
         }
@@ -206,10 +214,12 @@ class DummyClient : public PyClient {
     ShmHelper* shm_helper_ = nullptr;
     std::string ipc_socket_path_;
 
-    // For high availability
+    // Shares the business pool unless a dedicated heartbeat port is set.
+    std::shared_ptr<coro_io::client_pool<coro_rpc::coro_rpc_client>>
+        heartbeat_pool_;
     std::thread ping_thread_;
     std::atomic<bool> ping_running_{false};
-    void ping_thread_main();
+    void ping_thread_main_();
     std::atomic<bool> connected_{false};
 };
 

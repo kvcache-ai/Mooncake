@@ -41,7 +41,7 @@ tl::expected<void, ErrorCode> ValidateAllocatorCapacity(uint32_t init_capacity,
 
 namespace {
 
-constexpr const char* kWildcardLocation = "*";
+constexpr const char* WILDCARD_LOCATION = "*";
 
 bool IsPowerOfTwo(size_t value) {
     return value != 0 && (value & (value - 1)) == 0;
@@ -67,21 +67,21 @@ class DramBlockDataHandle final : public BlockDataHandle {
           charged_size_(charged_size),
           te_registered_(te_registered) {}
 
-    bool TeRegistered() const override { return te_registered_; }
+    bool te_registered() const override { return te_registered_; }
 
-    size_t Size() const override { return size_; }
+    size_t size() const override { return size_; }
 
     /**
      * @brief Bytes this block took from the arena, including the alignment
      *        padding. Free must credit back exactly this, not a figure
-     *        recomputed from Size() and some other alignment, or the usage
+     *        recomputed from size() and some other alignment, or the usage
      *        counter drifts once per allocate/free cycle.
      */
-    size_t ChargedSize() const { return charged_size_; }
+    size_t charged_size() const { return charged_size_; }
 
-    tl::expected<void, ErrorCode> Read(
+    tl::expected<void, ErrorCode> read(
         size_t offset, std::span<std::byte> dst) const override {
-        auto checked = CheckRange(offset, dst.size());
+        auto checked = check_range_(offset, dst.size());
         if (!checked) return checked;
         if (!dst.empty()) {
             std::memcpy(dst.data(), base_ + offset, dst.size());
@@ -89,9 +89,9 @@ class DramBlockDataHandle final : public BlockDataHandle {
         return {};
     }
 
-    tl::expected<void, ErrorCode> Write(
+    tl::expected<void, ErrorCode> write(
         size_t offset, std::span<const std::byte> src) override {
-        auto checked = CheckRange(offset, src.size());
+        auto checked = check_range_(offset, src.size());
         if (!checked) return checked;
         if (!src.empty()) {
             std::memcpy(base_ + offset, src.data(), src.size());
@@ -100,9 +100,9 @@ class DramBlockDataHandle final : public BlockDataHandle {
     }
 
     /** DRAM is already durable for our purposes. */
-    tl::expected<void, ErrorCode> Commit() override { return {}; }
+    tl::expected<void, ErrorCode> commit() override { return {}; }
 
-    std::optional<TransferAddress> GetTransferAddress() const override {
+    std::optional<TransferAddress> get_transfer_address() const override {
         // DRAM always has one. Whether the arena was registered with a
         // TransferEngine is a deployment fact reported by the pool's
         // capabilities and warned about at Init, not a per-block property:
@@ -115,8 +115,8 @@ class DramBlockDataHandle final : public BlockDataHandle {
     }
 
    private:
-    tl::expected<void, ErrorCode> CheckRange(size_t offset,
-                                             size_t length) const {
+    tl::expected<void, ErrorCode> check_range_(size_t offset,
+                                               size_t length) const {
         // Overflow first: offset + length can wrap before the bound check.
         if (offset > size_ || length > size_ - offset) {
             LOG(ERROR) << "DRAM block access out of range, offset=" << offset
@@ -173,13 +173,13 @@ class DramBlockPoolState final : public BlockPoolState {
         }
     }
 
-    tl::expected<void, ErrorCode> Init(const DramBlockPoolConfig& config) {
+    tl::expected<void, ErrorCode> init(const DramBlockPoolConfig& config) {
         if (config.arenas.empty()) {
             LOG(ERROR) << "DramBlockPool requires at least one arena";
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
         for (const auto& arena_config : config.arenas) {
-            auto arena = CreateArena(arena_config);
+            auto arena = create_arena_(arena_config);
             if (!arena) return tl::make_unexpected(arena.error());
             arenas_.push_back(std::move(arena.value()));
         }
@@ -193,7 +193,7 @@ class DramBlockPoolState final : public BlockPoolState {
         return {};
     }
 
-    tl::expected<BlockAllocation, ErrorCode> Allocate(
+    tl::expected<BlockAllocation, ErrorCode> allocate(
         size_t size, size_t alignment,
         const std::shared_ptr<BlockPoolState>& self) {
         if (size == 0) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
@@ -221,7 +221,8 @@ class DramBlockPoolState final : public BlockPoolState {
             next_arena_.fetch_add(1, std::memory_order_relaxed) % arena_count;
         for (size_t i = 0; i < arena_count; ++i) {
             const size_t index = (start + i) % arena_count;
-            auto allocated = AllocateFrom(index, size, padded, alignment, self);
+            auto allocated =
+                allocate_from_(index, size, padded, alignment, self);
             if (allocated) return allocated;
             if (allocated.error() != ErrorCode::NO_AVAILABLE_HANDLE) {
                 return allocated;
@@ -232,7 +233,7 @@ class DramBlockPoolState final : public BlockPoolState {
         return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
     }
 
-    tl::expected<void, ErrorCode> Free(PhysicalBlockId id) override {
+    tl::expected<void, ErrorCode> free(PhysicalBlockId id) override {
         if (id.pool_id != pool_id_ || id.target_index >= arenas_.size()) {
             LOG(ERROR) << "DramBlockPool::Free with a foreign physical id";
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
@@ -255,12 +256,12 @@ class DramBlockPoolState final : public BlockPoolState {
             handle = std::move(it->second);
             arena.handles.erase(it);
             arena.used_bytes -=
-                std::min(arena.used_bytes, handle->ChargedSize());
+                std::min(arena.used_bytes, handle->charged_size());
         }
         return {};
     }
 
-    BlockDataHandle* Get(PhysicalBlockId id) const override {
+    BlockDataHandle* get(PhysicalBlockId id) const override {
         if (id.pool_id != pool_id_ || id.target_index >= arenas_.size()) {
             return nullptr;
         }
@@ -270,13 +271,13 @@ class DramBlockPoolState final : public BlockPoolState {
         return it == arena.handles.end() ? nullptr : it->second.get();
     }
 
-    size_t Capacity() const override {
+    size_t capacity() const override {
         size_t total = 0;
         for (const auto& arena : arenas_) total += arena->capacity;
         return total;
     }
 
-    size_t Usage() const override {
+    size_t usage() const override {
         size_t total = 0;
         for (const auto& arena : arenas_) {
             std::lock_guard<std::mutex> lock(arena->mu);
@@ -285,7 +286,7 @@ class DramBlockPoolState final : public BlockPoolState {
         return total;
     }
 
-    BlockPoolCapabilities Capabilities() const override {
+    BlockPoolCapabilities capabilities() const override {
         BlockPoolCapabilities caps;
         caps.direct_cpu_access = true;
         // A medium property: DRAM blocks expose an address a TransferEngine
@@ -298,10 +299,10 @@ class DramBlockPoolState final : public BlockPoolState {
         return caps;
     }
 
-    UUID PoolId() const { return pool_id_; }
+    UUID pool_id() const { return pool_id_; }
 
    private:
-    tl::expected<BlockAllocation, ErrorCode> AllocateFrom(
+    tl::expected<BlockAllocation, ErrorCode> allocate_from_(
         size_t index, size_t usable_size, size_t padded, size_t alignment,
         const std::shared_ptr<BlockPoolState>& self) {
         auto& arena = *arenas_[index];
@@ -333,10 +334,10 @@ class DramBlockPoolState final : public BlockPoolState {
             arena.handles.emplace(id.local_id, std::move(handle));
             arena.used_bytes += padded;
         }
-        return BlockAllocation::MakeForPool(id, usable_size, borrowed, self);
+        return BlockAllocation::make_for_pool(id, usable_size, borrowed, self);
     }
 
-    tl::expected<std::unique_ptr<DramArena>, ErrorCode> CreateArena(
+    tl::expected<std::unique_ptr<DramArena>, ErrorCode> create_arena_(
         const DramArenaConfig& config) {
         auto valid = ValidateAllocatorCapacity(config.allocator_init_capacity,
                                                config.allocator_max_capacity);
@@ -356,7 +357,7 @@ class DramBlockPoolState final : public BlockPoolState {
         arena->capacity = config.capacity_bytes;
         arena->alignment = config.alignment;
 
-        std::string location(kWildcardLocation);
+        std::string location(WILDCARD_LOCATION);
         if (config.numa_node.has_value()) {
             if (numa_available() < 0) {
                 LOG(ERROR) << "NUMA requested but not available";
@@ -431,7 +432,7 @@ class DramBlockPoolState final : public BlockPoolState {
     bool te_registered_ = false;
 
    public:
-    bool TeRegistered() const { return te_registered_; }
+    bool te_registered() const { return te_registered_; }
 };
 
 /**
@@ -452,12 +453,12 @@ class SSDBlockDataHandle final : public BlockDataHandle {
           charged_size_(charged_size),
           fsync_on_commit_(fsync_on_commit) {}
 
-    size_t Size() const override { return size_; }
-    size_t ChargedSize() const { return charged_size_; }
+    size_t size() const override { return size_; }
+    size_t charged_size() const { return charged_size_; }
 
-    tl::expected<void, ErrorCode> Read(
+    tl::expected<void, ErrorCode> read(
         size_t offset, std::span<std::byte> dst) const override {
-        auto checked = CheckRange(offset, dst.size());
+        auto checked = check_range_(offset, dst.size());
         if (!checked) return checked;
 
         size_t done = 0;
@@ -485,9 +486,9 @@ class SSDBlockDataHandle final : public BlockDataHandle {
         return {};
     }
 
-    tl::expected<void, ErrorCode> Write(
+    tl::expected<void, ErrorCode> write(
         size_t offset, std::span<const std::byte> src) override {
-        auto checked = CheckRange(offset, src.size());
+        auto checked = check_range_(offset, src.size());
         if (!checked) return checked;
 
         size_t done = 0;
@@ -507,7 +508,7 @@ class SSDBlockDataHandle final : public BlockDataHandle {
         return {};
     }
 
-    tl::expected<void, ErrorCode> Commit() override {
+    tl::expected<void, ErrorCode> commit() override {
         if (!fsync_on_commit_) return {};
         // fdatasync, not fsync: the file's length and identity never change
         // after Init, so only the data needs to reach the device.
@@ -519,13 +520,13 @@ class SSDBlockDataHandle final : public BlockDataHandle {
         return {};
     }
 
-    std::optional<TransferAddress> GetTransferAddress() const override {
+    std::optional<TransferAddress> get_transfer_address() const override {
         return std::nullopt;
     }
 
    private:
-    tl::expected<void, ErrorCode> CheckRange(size_t offset,
-                                             size_t length) const {
+    tl::expected<void, ErrorCode> check_range_(size_t offset,
+                                               size_t length) const {
         if (offset > size_ || length > size_ - offset) {
             LOG(ERROR) << "SSD block access out of range, offset=" << offset
                        << ", length=" << length << ", size=" << size_;
@@ -575,13 +576,13 @@ class SSDBlockPoolState final : public BlockPoolState {
    public:
     explicit SSDBlockPoolState(UUID pool_id) : pool_id_(pool_id) {}
 
-    tl::expected<void, ErrorCode> Init(const SSDBlockPoolConfig& config) {
+    tl::expected<void, ErrorCode> init(const SSDBlockPoolConfig& config) {
         if (config.devices.empty()) {
             LOG(ERROR) << "SSDBlockPool requires at least one device";
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
         for (const auto& device_config : config.devices) {
-            auto device = CreateDevice(device_config);
+            auto device = create_device_(device_config);
             if (!device) return tl::make_unexpected(device.error());
             devices_.push_back(std::move(device.value()));
         }
@@ -593,7 +594,7 @@ class SSDBlockPoolState final : public BlockPoolState {
         return {};
     }
 
-    tl::expected<BlockAllocation, ErrorCode> Allocate(
+    tl::expected<BlockAllocation, ErrorCode> allocate(
         size_t size, size_t alignment,
         const std::shared_ptr<BlockPoolState>& self) {
         if (size == 0) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
@@ -613,7 +614,8 @@ class SSDBlockPoolState final : public BlockPoolState {
             next_device_.fetch_add(1, std::memory_order_relaxed) % device_count;
         for (size_t i = 0; i < device_count; ++i) {
             const size_t index = (start + i) % device_count;
-            auto allocated = AllocateFrom(index, size, padded, alignment, self);
+            auto allocated =
+                allocate_from_(index, size, padded, alignment, self);
             if (allocated) return allocated;
             if (allocated.error() != ErrorCode::NO_AVAILABLE_HANDLE) {
                 return allocated;
@@ -622,7 +624,7 @@ class SSDBlockPoolState final : public BlockPoolState {
         return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
     }
 
-    tl::expected<void, ErrorCode> Free(PhysicalBlockId id) override {
+    tl::expected<void, ErrorCode> free(PhysicalBlockId id) override {
         if (id.pool_id != pool_id_ || id.target_index >= devices_.size()) {
             LOG(ERROR) << "SSDBlockPool::Free with a foreign physical id";
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
@@ -642,14 +644,14 @@ class SSDBlockPoolState final : public BlockPoolState {
             handle = std::move(it->second);
             device.handles.erase(it);
             device.used_bytes -=
-                std::min(device.used_bytes, handle->ChargedSize());
+                std::min(device.used_bytes, handle->charged_size());
         }
         // Only the extent goes back. The pool has no idea what key lived here
         // and does not tell anyone it is gone.
         return {};
     }
 
-    BlockDataHandle* Get(PhysicalBlockId id) const override {
+    BlockDataHandle* get(PhysicalBlockId id) const override {
         if (id.pool_id != pool_id_ || id.target_index >= devices_.size()) {
             return nullptr;
         }
@@ -659,13 +661,13 @@ class SSDBlockPoolState final : public BlockPoolState {
         return it == device.handles.end() ? nullptr : it->second.get();
     }
 
-    size_t Capacity() const override {
+    size_t capacity() const override {
         size_t total = 0;
         for (const auto& device : devices_) total += device->capacity;
         return total;
     }
 
-    size_t Usage() const override {
+    size_t usage() const override {
         size_t total = 0;
         for (const auto& device : devices_) {
             std::lock_guard<std::mutex> lock(device->mu);
@@ -674,7 +676,7 @@ class SSDBlockPoolState final : public BlockPoolState {
         return total;
     }
 
-    BlockPoolCapabilities Capabilities() const override {
+    BlockPoolCapabilities capabilities() const override {
         BlockPoolCapabilities caps;
         // No address, ever: that is what keeps a slow tier out of the request
         // path and out of any descriptor published to a peer.
@@ -686,10 +688,10 @@ class SSDBlockPoolState final : public BlockPoolState {
         return caps;
     }
 
-    UUID PoolId() const { return pool_id_; }
+    UUID pool_id() const { return pool_id_; }
 
    private:
-    tl::expected<BlockAllocation, ErrorCode> AllocateFrom(
+    tl::expected<BlockAllocation, ErrorCode> allocate_from_(
         size_t index, size_t usable_size, size_t padded, size_t alignment,
         const std::shared_ptr<BlockPoolState>& self) {
         auto& device = *devices_[index];
@@ -716,10 +718,10 @@ class SSDBlockPoolState final : public BlockPoolState {
             device.handles.emplace(id.local_id, std::move(handle));
             device.used_bytes += padded;
         }
-        return BlockAllocation::MakeForPool(id, usable_size, borrowed, self);
+        return BlockAllocation::make_for_pool(id, usable_size, borrowed, self);
     }
 
-    tl::expected<std::unique_ptr<SSDDevice>, ErrorCode> CreateDevice(
+    tl::expected<std::unique_ptr<SSDDevice>, ErrorCode> create_device_(
         const SSDDeviceConfig& config) {
         auto valid = ValidateAllocatorCapacity(config.allocator_init_capacity,
                                                config.allocator_max_capacity);
@@ -832,52 +834,52 @@ class SSDBlockPoolState final : public BlockPoolState {
 
 DramBlockPool::DramBlockPool(const DramBlockPoolConfig& config,
                              std::shared_ptr<TransferEngine> transfer_engine)
-    : state_(std::make_shared<DramBlockPoolState>(generate_uuid(),
+    : state_(std::make_shared<DramBlockPoolState>(GenerateUuid(),
                                                   std::move(transfer_engine))),
       config_(config) {}
 
 DramBlockPool::~DramBlockPool() = default;
 
-tl::expected<void, ErrorCode> DramBlockPool::Init() {
+tl::expected<void, ErrorCode> DramBlockPool::init() {
     auto* state = static_cast<DramBlockPoolState*>(state_.get());
-    auto initialized = state->Init(config_);
+    auto initialized = state->init(config_);
     if (!initialized) return initialized;
-    if (!state->TeRegistered()) {
+    if (!state->te_registered()) {
         // Loud, because it is almost always a misconfiguration: local Put/Get
         // still work, but no peer can read or write this memory. Silently
         // routing around it would move data somewhere the operator did not
         // ask for.
-        LOG(WARNING) << "DRAM pool " << state->PoolId()
+        LOG(WARNING) << "DRAM pool " << state->pool_id()
                      << " was built without a TransferEngine: its memory is "
                         "not registered, so remote transfers to it will fail";
     }
     return {};
 }
 
-tl::expected<BlockAllocation, ErrorCode> DramBlockPool::Allocate(
+tl::expected<BlockAllocation, ErrorCode> DramBlockPool::allocate(
     size_t size, size_t alignment) {
     return static_cast<DramBlockPoolState*>(state_.get())
-        ->Allocate(size, alignment, state_);
+        ->allocate(size, alignment, state_);
 }
 
-tl::expected<void, ErrorCode> DramBlockPool::Free(PhysicalBlockId id) {
-    return state_->Free(id);
+tl::expected<void, ErrorCode> DramBlockPool::free(PhysicalBlockId id) {
+    return state_->free(id);
 }
 
-BlockDataHandle* DramBlockPool::Get(PhysicalBlockId id) {
-    return state_->Get(id);
+BlockDataHandle* DramBlockPool::get(PhysicalBlockId id) {
+    return state_->get(id);
 }
 
-size_t DramBlockPool::Capacity() const { return state_->Capacity(); }
+size_t DramBlockPool::capacity() const { return state_->capacity(); }
 
-size_t DramBlockPool::Usage() const { return state_->Usage(); }
+size_t DramBlockPool::usage() const { return state_->usage(); }
 
-BlockPoolCapabilities DramBlockPool::Capabilities() const {
-    return state_->Capabilities();
+BlockPoolCapabilities DramBlockPool::capabilities() const {
+    return state_->capabilities();
 }
 
-UUID DramBlockPool::Id() const {
-    return static_cast<DramBlockPoolState*>(state_.get())->PoolId();
+UUID DramBlockPool::id() const {
+    return static_cast<DramBlockPoolState*>(state_.get())->pool_id();
 }
 
 // ---------------------------------------------------------------------------
@@ -885,39 +887,39 @@ UUID DramBlockPool::Id() const {
 // ---------------------------------------------------------------------------
 
 SSDBlockPool::SSDBlockPool(const SSDBlockPoolConfig& config)
-    : state_(std::make_shared<SSDBlockPoolState>(generate_uuid())),
+    : state_(std::make_shared<SSDBlockPoolState>(GenerateUuid())),
       config_(config) {}
 
 SSDBlockPool::~SSDBlockPool() = default;
 
-tl::expected<void, ErrorCode> SSDBlockPool::Init() {
-    return static_cast<SSDBlockPoolState*>(state_.get())->Init(config_);
+tl::expected<void, ErrorCode> SSDBlockPool::init() {
+    return static_cast<SSDBlockPoolState*>(state_.get())->init(config_);
 }
 
-tl::expected<BlockAllocation, ErrorCode> SSDBlockPool::Allocate(
+tl::expected<BlockAllocation, ErrorCode> SSDBlockPool::allocate(
     size_t size, size_t alignment) {
     return static_cast<SSDBlockPoolState*>(state_.get())
-        ->Allocate(size, alignment, state_);
+        ->allocate(size, alignment, state_);
 }
 
-tl::expected<void, ErrorCode> SSDBlockPool::Free(PhysicalBlockId id) {
-    return state_->Free(id);
+tl::expected<void, ErrorCode> SSDBlockPool::free(PhysicalBlockId id) {
+    return state_->free(id);
 }
 
-BlockDataHandle* SSDBlockPool::Get(PhysicalBlockId id) {
-    return state_->Get(id);
+BlockDataHandle* SSDBlockPool::get(PhysicalBlockId id) {
+    return state_->get(id);
 }
 
-size_t SSDBlockPool::Capacity() const { return state_->Capacity(); }
+size_t SSDBlockPool::capacity() const { return state_->capacity(); }
 
-size_t SSDBlockPool::Usage() const { return state_->Usage(); }
+size_t SSDBlockPool::usage() const { return state_->usage(); }
 
-BlockPoolCapabilities SSDBlockPool::Capabilities() const {
-    return state_->Capabilities();
+BlockPoolCapabilities SSDBlockPool::capabilities() const {
+    return state_->capabilities();
 }
 
-UUID SSDBlockPool::Id() const {
-    return static_cast<SSDBlockPoolState*>(state_.get())->PoolId();
+UUID SSDBlockPool::id() const {
+    return static_cast<SSDBlockPoolState*>(state_.get())->pool_id();
 }
 
 // ---------------------------------------------------------------------------
@@ -930,14 +932,14 @@ tl::expected<std::shared_ptr<BlockPool>, ErrorCode> CreateBlockPool(
     if (std::holds_alternative<DramBlockPoolConfig>(config)) {
         auto pool = std::make_shared<DramBlockPool>(
             std::get<DramBlockPoolConfig>(config), std::move(transfer_engine));
-        auto initialized = pool->Init();
+        auto initialized = pool->init();
         if (!initialized) return tl::make_unexpected(initialized.error());
         return pool;
     }
     if (std::holds_alternative<SSDBlockPoolConfig>(config)) {
         auto pool = std::make_shared<SSDBlockPool>(
             std::get<SSDBlockPoolConfig>(config));
-        auto initialized = pool->Init();
+        auto initialized = pool->init();
         if (!initialized) return tl::make_unexpected(initialized.error());
         return pool;
     }

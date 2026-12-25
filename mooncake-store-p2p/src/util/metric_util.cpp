@@ -30,18 +30,18 @@ std::string FormatBucketBoundary(double boundary) {
 }  // namespace
 
 const std::vector<double>& LatencyBuckets() {
-    static const std::vector<double> kBoundaries = {
+    static const std::vector<double> BOUNDARIES = {
         125,   150,   200,   250,    300,    400,    500,
         750,   1000,  1500,  2000,   3000,   5000,   7000,
         15000, 20000, 50000, 100000, 200000, 500000, 1000000};
-    return kBoundaries;
+    return BOUNDARIES;
 }
 
 // Shared histogram calculations and rendering do not own client metric state.
 const std::vector<double>& LifetimeBuckets() {
-    static const std::vector<double> kBoundaries = {
+    static const std::vector<double> BOUNDARIES = {
         1, 2, 5, 10, 30, 60, 300, 600, 1800, 3600, 21600, 86400, 604800};
-    return kBoundaries;
+    return BOUNDARIES;
 }
 
 std::vector<int64_t> InterpolateQuantiles(

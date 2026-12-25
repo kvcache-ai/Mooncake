@@ -16,6 +16,7 @@
 
 #include "client/data_manager/block.h"
 #include "client/data_manager/block_registry.h"
+#include "client/data_manager/common.h"
 #include "common/types.h"
 
 namespace mooncake {
@@ -25,13 +26,13 @@ namespace mooncake {
  * @brief Frequency-derived heat band for a key.
  */
 enum class HeatBand : uint8_t {
-    kCold = 0,
-    kWarm = 1,
-    kHot = 2,
-    kVeryHot = 3,
+    COLD = 0,
+    WARM = 1,
+    HOT = 2,
+    VERY_HOT = 3,
 };
 
-inline constexpr int kNumHeatBands = 4;
+inline constexpr int NUM_HEAT_BANDS = 4;
 
 /**
  * @struct BandThresholds
@@ -52,10 +53,10 @@ struct BandThresholds {
 };
 
 inline HeatBand BandOf(uint64_t freq, const BandThresholds& t) {
-    if (freq >= t.very_hot) return HeatBand::kVeryHot;
-    if (freq >= t.hot) return HeatBand::kHot;
-    if (freq >= t.warm) return HeatBand::kWarm;
-    return HeatBand::kCold;
+    if (freq >= t.very_hot) return HeatBand::VERY_HOT;
+    if (freq >= t.hot) return HeatBand::HOT;
+    if (freq >= t.warm) return HeatBand::WARM;
+    return HeatBand::COLD;
 }
 
 struct BlockIndexConfig {
@@ -96,12 +97,12 @@ class BlockIndex {
      * OBJECT_ALREADY_EXISTS; allocation or identity exhaustion returns
      * INTERNAL_ERROR.
      */
-    virtual tl::expected<ImmutableBlock, ErrorCode> Insert(
+    virtual tl::expected<ImmutableBlock, ErrorCode> insert(
         CompletedBlock&& block,
         const BlockRegistrationHandle& registration) = 0;
 
     /** Copies the immutable entry pointer under its shard's shared lock. */
-    virtual std::optional<ImmutableBlock> Lookup(
+    virtual std::optional<ImmutableBlock> lookup(
         const BlockRegistrationHandle& registration) const = 0;
 
     /**
@@ -109,31 +110,41 @@ class BlockIndex {
      * The returned entry releases its physical resource outside index locks,
      * after its last outstanding snapshot has also been released.
      */
-    virtual BlockEntryPtr Erase(
+    virtual BlockEntryPtr erase(
         const BlockRegistrationHandle& registration,
         std::optional<BlockId> expected_id = std::nullopt) = 0;
-    virtual BlockEntryPtr EraseById(
+    virtual BlockEntryPtr erase_by_id(
         RegistrationId registration_id,
         std::optional<BlockId> expected_id = std::nullopt) = 0;
 
     /** Reorder only when both registration and block identity still match. */
-    virtual void OnAccess(const BlockToken& token) = 0;
+    virtual void on_access(const BlockToken& token) = 0;
 
     /**
      * Coldest-first non-owning candidates, stopping at the byte target or the
      * configured candidate limit. A zero target returns no candidates. Removal
      * must revalidate each candidate's BlockId because it may become stale.
      */
-    virtual std::vector<BlockToken> SelectVictims(size_t target_bytes) = 0;
+    virtual std::vector<BlockToken> select_victims(size_t target_bytes) = 0;
 
     /** Snapshot or detach entries one shard at a time. */
-    virtual std::vector<BlockEntryPtr> SnapshotShard(size_t shard_id) const = 0;
-    virtual std::vector<BlockEntryPtr> Drain() = 0;
+    virtual std::vector<BlockEntryPtr> snapshot_shard(
+        size_t shard_id) const = 0;
+    virtual std::vector<BlockEntryPtr> drain() = 0;
 
-    virtual size_t ShardCount() const = 0;
-    virtual BlockIndexStats Stats() const = 0;
-    virtual UUID TilerId() const = 0;
-    virtual size_t ShardFor(RegistrationId id) const = 0;
+    virtual size_t shard_count() const = 0;
+    virtual BlockIndexStats stats() const = 0;
+    virtual UUID tiler_id() const = 0;
+    virtual size_t shard_for(RegistrationId id) const = 0;
+
+    /**
+     * The shared maintenance worker calls this serially. Run bounded work
+     * if due and return the next absolute deadline on the supplied clock,
+     * or time_point::max() if the index needs no wakeup.
+     */
+    virtual Clock::time_point maintain_if_due(const Clock&) {
+        return Clock::time_point::max();
+    }
 
    protected:
     /**
@@ -141,7 +152,7 @@ class BlockIndex {
      * Backends assign local_id before publication and leave business fields
      * immutable afterward. Call before taking index locks: this may allocate.
      */
-    static std::shared_ptr<BlockEntry> MakeEntry(
+    static std::shared_ptr<BlockEntry> make_entry_(
         CompletedBlock&& block, const BlockRegistrationHandle& registration,
         const UUID& tiler_id);
 };

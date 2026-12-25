@@ -25,7 +25,7 @@ MigrationEngine::MigrationEngine(MultiTiler* tilers, BlockRegistry* registry,
         << "MigrationEngine requires tilers, a registry and a copy engine";
 }
 
-tl::expected<void, ErrorCode> MigrationEngine::Execute(
+tl::expected<void, ErrorCode> MigrationEngine::execute(
     const MovementRequest& request) {
     {
         std::lock_guard<std::mutex> lock(stats_mu_);
@@ -48,7 +48,7 @@ tl::expected<void, ErrorCode> MigrationEngine::Execute(
     // nowhere at all before this.
     const auto expired = [this, &request] {
         return request.deadline.has_value() &&
-               clock_->Now() >= *request.deadline;
+               clock_->now() >= *request.deadline;
     };
     if (expired()) return note_expired();
 
@@ -56,66 +56,65 @@ tl::expected<void, ErrorCode> MigrationEngine::Execute(
         LOG(ERROR) << "A migration command needs a destination tier";
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    TilerManager* source = tilers_->Find(request.source_tiler);
-    TilerManager* destination = tilers_->Find(request.destination_tiler);
+    TilerManager* source = tilers_->find(request.source_tiler);
+    TilerManager* destination = tilers_->find(request.destination_tiler);
     if (source == nullptr || destination == nullptr) return note_stale();
     if (source == destination)
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
 
     // Staleness check 1: the identity may already be gone.
-    auto registration = request.registration.Lock();
-    if (!registration.has_value() || registration->IsRetired()) {
+    auto registration = request.registration.lock();
+    if (!registration.has_value() || registration->is_retired()) {
         return note_stale();
     }
     // Staleness check 2: the key may have been deleted and recreated, which
     // mints a new identity; this one would then name a detached block.
-    if (!registry_->IsCanonical(*registration)) return note_stale();
+    if (!registry_->is_canonical(*registration)) return note_stale();
 
     // Staleness check 3: the block itself may have been replaced.
-    auto matched = source->Match(*registration);
-    if (!matched || !(matched->Id() == request.source_block_id)) {
+    auto matched = source->match(*registration);
+    if (!matched || !(matched->id() == request.source_block_id)) {
         return note_stale();
     }
     // The snapshot keeps the source alive for the whole copy, even if a
     // concurrent Delete detaches it meanwhile.
     ImmutableBlock source_block = std::move(matched.value());
-    const size_t size_bytes = source_block.Size();
+    const size_t size_bytes = source_block.size();
 
-    if (request.kind == MovementKind::kMigrate) {
+    if (request.kind == MovementKind::MIGRATE) {
         bool backed = false;
         {
-            auto guard = registration->LockMutation();
-            if (guard.IsRetired() || !registry_->IsCanonical(*registration))
+            auto guard = registration->lock_mutation();
+            if (guard.is_retired() || !registry_->is_canonical(*registration))
                 return note_stale();
-            auto current = source->Match(*registration);
-            if (!current || !(current->Id() == request.source_block_id))
+            auto current = source->match(*registration);
+            if (!current || !(current->id() == request.source_block_id))
                 return note_stale();
-            if (destination->Match(*registration)) {
+            if (destination->match(*registration)) {
                 if (expired()) return note_expired();
                 auto removed =
-                    source->Delete(*registration, request.source_block_id,
-                                   /*defer_notify=*/true);
+                    source->delete_key(*registration, request.source_block_id,
+                                       /*defer_notify=*/true);
                 backed = removed.has_value();
             }
         }
         if (backed) {
-            source->NotifyDeleted(*registration, request.source_block_id,
-                                  size_bytes);
+            source->notify_deleted(*registration, request.source_block_id,
+                                   size_bytes);
             if (callbacks_ && callbacks_->remove_replica) {
-                (void)callbacks_->remove_replica(registration->Key(),
-                                                 source->Id());
+                (void)callbacks_->remove_replica(registration->key(),
+                                                 source->id());
             }
             if (movement_observer_)
-                movement_observer_(source->Id(), destination->Id());
+                movement_observer_(source->id(), destination->id());
             std::lock_guard<std::mutex> lock(stats_mu_);
             ++stats_.succeeded;
             return {};
         }
     }
 
-    auto target =
-        allocate_block_(destination->Id(), size_bytes,
-                        /*alignment=*/0, AllocationSource::kMigration);
+    auto target = allocate_block_(destination->id(), size_bytes,
+                                  /*alignment=*/0, AllocationSource::MIGRATION);
     if (!target) {
         std::lock_guard<std::mutex> lock(stats_mu_);
         ++stats_.allocate_failed;
@@ -123,7 +122,7 @@ tl::expected<void, ErrorCode> MigrationEngine::Execute(
     }
 
     if (expired()) return note_expired();
-    auto copied = copy_engine_->Copy(source_block, target.value());
+    auto copied = copy_engine_->copy(source_block, target.value());
     if (!copied) {
         std::lock_guard<std::mutex> lock(stats_mu_);
         ++stats_.copy_failed;
@@ -133,7 +132,7 @@ tl::expected<void, ErrorCode> MigrationEngine::Execute(
     }
 
     auto completed =
-        std::move(target.value()).Complete(std::string(registration->Key()));
+        std::move(target.value()).complete(std::string(registration->key()));
     if (!completed) {
         std::lock_guard<std::mutex> lock(stats_mu_);
         ++stats_.copy_failed;
@@ -156,33 +155,33 @@ tl::expected<void, ErrorCode> MigrationEngine::Execute(
         // Re-checked under the mutation guard: a large copy takes long enough
         // for the key to be deleted, recreated or rewritten meanwhile, and
         // publishing the copy then would resurrect data the caller deleted.
-        auto guard = registration->LockMutation();
-        if (guard.IsRetired() || !registry_->IsCanonical(*registration)) {
+        auto guard = registration->lock_mutation();
+        if (guard.is_retired() || !registry_->is_canonical(*registration)) {
             return note_stale();
         }
-        auto current = source->Match(*registration);
-        if (!current || !(current->Id() == request.source_block_id)) {
+        auto current = source->match(*registration);
+        if (!current || !(current->id() == request.source_block_id)) {
             return note_stale();
         }
 
-        auto registered = destination->RegisterWithHandle(
+        auto registered = destination->register_with_handle(
             std::move(completed.value()), *registration, /*defer_notify=*/true);
         if (!registered) {
             std::lock_guard<std::mutex> lock(stats_mu_);
             ++stats_.register_failed;
             return tl::make_unexpected(registered.error());
         }
-        registered_id = registered->Id();
-        registered_size = registered->Size();
+        registered_id = registered->id();
+        registered_size = registered->size();
 
-        if (request.kind == MovementKind::kMigrate) {
+        if (request.kind == MovementKind::MIGRATE) {
             // Only now: the destination is registered and matchable, so the
             // object never stops existing somewhere.
             auto removed =
-                source->Delete(*registration, request.source_block_id,
-                               /*defer_notify=*/true);
+                source->delete_key(*registration, request.source_block_id,
+                                   /*defer_notify=*/true);
             if (!removed) {
-                LOG(WARNING) << "Migrated key=" << registration->Key()
+                LOG(WARNING) << "Migrated key=" << registration->key()
                              << " but its source replica was already gone";
             } else {
                 source_removed = true;
@@ -193,51 +192,51 @@ tl::expected<void, ErrorCode> MigrationEngine::Execute(
     // The deferred halves, with no lock held. Destination first: the object
     // must never appear to stop existing, so the fact that says "it is here"
     // is published before the one that says "it left there".
-    CommitSource commit_source = CommitSource::kUnknown;
+    CommitSource commit_source = CommitSource::UNKNOWN;
     switch (request.kind) {
-        case MovementKind::kMigrate:
-            commit_source = CommitSource::kMigration;
+        case MovementKind::MIGRATE:
+            commit_source = CommitSource::MIGRATION;
             break;
-        case MovementKind::kReplicate:
-            commit_source = CommitSource::kReplication;
+        case MovementKind::REPLICATE:
+            commit_source = CommitSource::REPLICATION;
             break;
     }
-    destination->NotifyRegistered(*registration, registered_id, registered_size,
-                                  commit_source);
+    destination->notify_registered(*registration, registered_id,
+                                   registered_size, commit_source);
     if (source_removed) {
-        source->NotifyDeleted(*registration, request.source_block_id,
-                              size_bytes);
+        source->notify_deleted(*registration, request.source_block_id,
+                               size_bytes);
     }
 
     // Metadata callbacks run with no internal lock held.
     if (callbacks_ != nullptr) {
         if (callbacks_->add_replica) {
-            auto added = callbacks_->add_replica(registration->Key(),
-                                                 destination->Id(), size_bytes);
+            auto added = callbacks_->add_replica(registration->key(),
+                                                 destination->id(), size_bytes);
             if (!added) {
                 LOG(WARNING) << "add-replica callback failed after migrating "
-                             << registration->Key();
+                             << registration->key();
             }
         }
-        if (request.kind == MovementKind::kMigrate &&
+        if (request.kind == MovementKind::MIGRATE &&
             callbacks_->remove_replica) {
             auto removed =
-                callbacks_->remove_replica(registration->Key(), source->Id());
+                callbacks_->remove_replica(registration->key(), source->id());
             if (!removed) {
                 LOG(WARNING) << "remove-replica callback failed after "
                                 "migrating "
-                             << registration->Key();
+                             << registration->key();
             }
         }
     }
 
-    if (movement_observer_) movement_observer_(source->Id(), destination->Id());
+    if (movement_observer_) movement_observer_(source->id(), destination->id());
     std::lock_guard<std::mutex> lock(stats_mu_);
     ++stats_.succeeded;
     return {};
 }
 
-std::vector<tl::expected<void, ErrorCode>> MigrationEngine::ExecuteBatch(
+std::vector<tl::expected<void, ErrorCode>> MigrationEngine::execute_batch(
     const std::vector<MovementRequest>& requests) {
     std::vector<tl::expected<void, ErrorCode>> results;
     results.reserve(requests.size());
@@ -245,7 +244,7 @@ std::vector<tl::expected<void, ErrorCode>> MigrationEngine::ExecuteBatch(
         // Independently. A batch is a scheduling unit, not a transaction:
         // these are separate objects on separate blocks, and rolling one back
         // because another failed would undo work that is already correct.
-        results.push_back(Execute(request));
+        results.push_back(execute(request));
     }
     for (size_t i = 0; i < requests.size(); ++i) {
         const auto& request = requests[i];
@@ -262,7 +261,7 @@ std::vector<tl::expected<void, ErrorCode>> MigrationEngine::ExecuteBatch(
             }
             auto backoff = scheduler_.retry_backoff;
             if (request.deadline.has_value()) {
-                const auto now = clock_->Now();
+                const auto now = clock_->now();
                 if (now >= *request.deadline) break;
                 backoff = std::min(
                     backoff,
@@ -280,21 +279,21 @@ std::vector<tl::expected<void, ErrorCode>> MigrationEngine::ExecuteBatch(
                 }
             }
             if (request.deadline.has_value() &&
-                clock_->Now() >= *request.deadline) {
+                clock_->now() >= *request.deadline) {
                 break;
             }
             {
                 std::lock_guard<std::mutex> lock(stats_mu_);
                 ++stats_.retries;
             }
-            results[i] = Execute(request);
+            results[i] = execute(request);
         }
     }
     return results;
 }
 
-bool MigrationEngine::Enqueue(MovementRequest request, MovementLease lease) {
-    const Clock::time_point now = clock_->Now();
+bool MigrationEngine::enqueue(MovementRequest request, MovementLease lease) {
+    const Clock::time_point now = clock_->now();
     {
         std::lock_guard<std::mutex> lock(queue_mu_);
         if (stopped_) return false;  // ~MovementLease settles it
@@ -319,9 +318,9 @@ bool MigrationEngine::Enqueue(MovementRequest request, MovementLease lease) {
     return true;
 }
 
-bool MigrationEngine::ReadyLocked(const RouteQueue& queue,
-                                  Clock::time_point now,
-                                  const char** reason) const {
+bool MigrationEngine::ready_locked_(const RouteQueue& queue,
+                                    Clock::time_point now,
+                                    const char** reason) const {
     if (queue.items.empty()) return false;
     if (queue.items.size() >= scheduler_.max_batch_items) {
         *reason = "items";
@@ -340,7 +339,7 @@ bool MigrationEngine::ReadyLocked(const RouteQueue& queue,
     return false;
 }
 
-bool MigrationEngine::AdmissibleLocked(const RouteQueue& queue) const {
+bool MigrationEngine::admissible_locked_(const RouteQueue& queue) const {
     if (queue.inflight >= scheduler_.max_inflight_per_route) return false;
     auto device = device_inflight_.find(queue.route.destination_tiler);
     const size_t on_device =
@@ -348,7 +347,7 @@ bool MigrationEngine::AdmissibleLocked(const RouteQueue& queue) const {
     return on_device < scheduler_.max_inflight_per_device;
 }
 
-MigrationEngine::RouteQueue* MigrationEngine::SelectRouteLocked(
+MigrationEngine::RouteQueue* MigrationEngine::select_route_locked_(
     Clock::time_point now, const char** reason) {
     // Two passes: foreground first, then background. A warm-up batch must
     // never delay reclamation a writer is blocked on, and a single ordering
@@ -356,8 +355,8 @@ MigrationEngine::RouteQueue* MigrationEngine::SelectRouteLocked(
     // happened to be next in the rotation.
     for (int pass = 0; pass < 2; ++pass) {
         const MovementPriority wanted = pass == 0
-                                            ? MovementPriority::kForeground
-                                            : MovementPriority::kBackground;
+                                            ? MovementPriority::FOREGROUND
+                                            : MovementPriority::BACKGROUND;
         // Round-robin from where the last selection stopped, so a busy route
         // cannot hold every worker while its neighbours wait.
         for (size_t step = 0; step < route_order_.size(); ++step) {
@@ -367,8 +366,8 @@ MigrationEngine::RouteQueue* MigrationEngine::SelectRouteLocked(
             RouteQueue& queue = found->second;
             if (queue.items.empty()) continue;
             if (queue.items.front().request.priority != wanted) continue;
-            if (!ReadyLocked(queue, now, reason)) continue;
-            if (!AdmissibleLocked(queue)) continue;
+            if (!ready_locked_(queue, now, reason)) continue;
+            if (!admissible_locked_(queue)) continue;
             next_route_ = (index + 1) % route_order_.size();
             return &queue;
         }
@@ -376,7 +375,7 @@ MigrationEngine::RouteQueue* MigrationEngine::SelectRouteLocked(
     return nullptr;
 }
 
-size_t MigrationEngine::RunOnce() {
+size_t MigrationEngine::run_once() {
     std::vector<MovementRequest> batch;
     std::vector<MovementLease> leases;
     UUID device{0, 0};
@@ -388,7 +387,7 @@ size_t MigrationEngine::RunOnce() {
         RouteQueue* queue = nullptr;
         for (;;) {
             if (stopped_) return 0;
-            queue = SelectRouteLocked(clock_->Now(), &reason);
+            queue = select_route_locked_(clock_->now(), &reason);
             if (queue != nullptr) break;
             // A route may be waiting only on its delay, so this cannot block
             // forever on the condition variable alone.
@@ -426,7 +425,7 @@ size_t MigrationEngine::RunOnce() {
     }
 
     const std::vector<tl::expected<void, ErrorCode>> results =
-        ExecuteBatch(batch);
+        execute_batch(batch);
 
     {
         std::lock_guard<std::mutex> lock(queue_mu_);
@@ -445,7 +444,7 @@ size_t MigrationEngine::RunOnce() {
     // the block actually moved. Every path through this function reaches this
     // loop; a lease that escaped it would wedge its key's dedup slot forever.
     for (size_t i = 0; i < leases.size(); ++i) {
-        leases[i].Settle(i < results.size() && results[i].has_value());
+        leases[i].settle(i < results.size() && results[i].has_value());
     }
     {
         std::lock_guard<std::mutex> lock(queue_mu_);
@@ -455,7 +454,7 @@ size_t MigrationEngine::RunOnce() {
     return batch.size();
 }
 
-void MigrationEngine::Stop() {
+void MigrationEngine::stop() {
     std::vector<MovementLease> abandoned;
     {
         std::lock_guard<std::mutex> lock(queue_mu_);
@@ -474,16 +473,16 @@ void MigrationEngine::Stop() {
     // Discarding a queue is an exit path like any other: these movements never
     // happened, and saying so is what lets those keys be proposed again after
     // a restart rather than looking permanently in flight.
-    for (MovementLease& lease : abandoned) lease.Settle(false);
+    for (MovementLease& lease : abandoned) lease.settle(false);
 }
 
-bool MigrationEngine::IsStopped() const {
+bool MigrationEngine::is_stopped() const {
     std::lock_guard<std::mutex> lock(queue_mu_);
     return stopped_;
 }
 
-std::vector<RouteStats> MigrationEngine::Routes() const {
-    const Clock::time_point now = clock_->Now();
+std::vector<RouteStats> MigrationEngine::routes() const {
+    const Clock::time_point now = clock_->now();
     std::vector<RouteStats> stats;
     std::lock_guard<std::mutex> lock(queue_mu_);
     stats.reserve(routes_.size());
@@ -504,12 +503,12 @@ std::vector<RouteStats> MigrationEngine::Routes() const {
     return stats;
 }
 
-size_t MigrationEngine::OutstandingCount() const {
+size_t MigrationEngine::outstanding_count() const {
     std::lock_guard<std::mutex> lock(queue_mu_);
     return queued_total_ + running_total_;
 }
 
-size_t MigrationEngine::QueuedCount() const {
+size_t MigrationEngine::queued_count() const {
     std::lock_guard<std::mutex> lock(queue_mu_);
     return queued_total_;
 }
@@ -537,7 +536,7 @@ tl::expected<void, ErrorCode> ValidateMigrationSchedulerConfig(
     return {};
 }
 
-MigrationStats MigrationEngine::Stats() const {
+MigrationStats MigrationEngine::stats() const {
     std::lock_guard<std::mutex> lock(stats_mu_);
     return stats_;
 }

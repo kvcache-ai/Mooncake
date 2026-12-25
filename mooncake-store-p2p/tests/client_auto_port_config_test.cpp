@@ -26,7 +26,7 @@ class ScopedEnvVar {
         }
     }
 
-    void Set(const char* value) { setenv(name_.c_str(), value, 1); }
+    void set(const char* value) { setenv(name_.c_str(), value, 1); }
 
    private:
     std::string name_;
@@ -41,11 +41,11 @@ struct ClientAutoPortEnvironment {
 
 class ClientAutoPortConfigTest : public ::testing::Test {
    protected:
-    ClientAutoPortEnvironment env;
+    ClientAutoPortEnvironment env_;
 };
 
 TEST_F(ClientAutoPortConfigTest, UsesExistingDefaultsWhenEnvironmentIsUnset) {
-    const auto config = ClientAutoPortConfig::FromEnvironment();
+    const auto config = ClientAutoPortConfig::from_environment();
 
     EXPECT_EQ(config.max_retries, 20);
     EXPECT_EQ(config.min_port, 12300);
@@ -53,11 +53,11 @@ TEST_F(ClientAutoPortConfigTest, UsesExistingDefaultsWhenEnvironmentIsUnset) {
 }
 
 TEST_F(ClientAutoPortConfigTest, ReadsValidValues) {
-    env.setup_retries.Set("7");
-    env.min_port.Set("12000");
-    env.max_port.Set("14000");
+    env_.setup_retries.set("7");
+    env_.min_port.set("12000");
+    env_.max_port.set("14000");
 
-    const auto config = ClientAutoPortConfig::FromEnvironment();
+    const auto config = ClientAutoPortConfig::from_environment();
 
     EXPECT_EQ(config.max_retries, 7);
     EXPECT_EQ(config.min_port, 12000);
@@ -66,20 +66,20 @@ TEST_F(ClientAutoPortConfigTest, ReadsValidValues) {
 
 TEST_F(ClientAutoPortConfigTest, InvalidIntegersUseIndividualFieldDefaults) {
     for (const char* value : {"", "invalid", "2147483648"}) {
-        env.setup_retries.Set(value);
-        env.min_port.Set(value);
-        env.max_port.Set("15000");
+        env_.setup_retries.set(value);
+        env_.min_port.set(value);
+        env_.max_port.set("15000");
 
-        auto config = ClientAutoPortConfig::FromEnvironment();
+        auto config = ClientAutoPortConfig::from_environment();
 
         EXPECT_EQ(config.max_retries, 20) << value;
         EXPECT_EQ(config.min_port, 12300) << value;
         EXPECT_EQ(config.max_port, 15000) << value;
 
-        env.min_port.Set("13000");
-        env.max_port.Set(value);
+        env_.min_port.set("13000");
+        env_.max_port.set(value);
 
-        config = ClientAutoPortConfig::FromEnvironment();
+        config = ClientAutoPortConfig::from_environment();
 
         EXPECT_EQ(config.min_port, 13000) << value;
         EXPECT_EQ(config.max_port, 14300) << value;
@@ -87,16 +87,16 @@ TEST_F(ClientAutoPortConfigTest, InvalidIntegersUseIndividualFieldDefaults) {
 }
 
 TEST_F(ClientAutoPortConfigTest, SupportsIndependentEndpointOverrides) {
-    env.min_port.Set("13000");
+    env_.min_port.set("13000");
 
-    auto config = ClientAutoPortConfig::FromEnvironment();
+    auto config = ClientAutoPortConfig::from_environment();
     EXPECT_EQ(config.min_port, 13000);
     EXPECT_EQ(config.max_port, 14300);
 
-    env.min_port.Set("12300");
-    env.max_port.Set("15000");
+    env_.min_port.set("12300");
+    env_.max_port.set("15000");
 
-    config = ClientAutoPortConfig::FromEnvironment();
+    config = ClientAutoPortConfig::from_environment();
     EXPECT_EQ(config.min_port, 12300);
     EXPECT_EQ(config.max_port, 15000);
 }
@@ -109,10 +109,10 @@ TEST_F(ClientAutoPortConfigTest, InvalidPortPairsRestoreBothDefaults) {
     for (const auto& value :
          {PortPair{"14301", "14300"}, PortPair{"80", "443"},
           PortPair{"32768", "40000"}, PortPair{"61000", "65536"}}) {
-        env.min_port.Set(value.min_port);
-        env.max_port.Set(value.max_port);
+        env_.min_port.set(value.min_port);
+        env_.max_port.set(value.max_port);
 
-        const auto config = ClientAutoPortConfig::FromEnvironment();
+        const auto config = ClientAutoPortConfig::from_environment();
 
         EXPECT_EQ(config.min_port, 12300);
         EXPECT_EQ(config.max_port, 14300);
@@ -120,19 +120,19 @@ TEST_F(ClientAutoPortConfigTest, InvalidPortPairsRestoreBothDefaults) {
 }
 
 TEST_F(ClientAutoPortConfigTest, PreservesNonPositiveRetryCounts) {
-    env.setup_retries.Set("0");
-    EXPECT_EQ(ClientAutoPortConfig::FromEnvironment().max_retries, 0);
+    env_.setup_retries.set("0");
+    EXPECT_EQ(ClientAutoPortConfig::from_environment().max_retries, 0);
 
-    env.setup_retries.Set("-1");
-    EXPECT_EQ(ClientAutoPortConfig::FromEnvironment().max_retries, -1);
+    env_.setup_retries.set("-1");
+    EXPECT_EQ(ClientAutoPortConfig::from_environment().max_retries, -1);
 }
 
 TEST_F(ClientAutoPortConfigTest, PreservesAcceptedIntegerSyntax) {
-    env.setup_retries.Set(" +7 ");
-    env.min_port.Set(" +12000 ");
-    env.max_port.Set(" +14000 ");
+    env_.setup_retries.set(" +7 ");
+    env_.min_port.set(" +12000 ");
+    env_.max_port.set(" +14000 ");
 
-    const auto config = ClientAutoPortConfig::FromEnvironment();
+    const auto config = ClientAutoPortConfig::from_environment();
 
     EXPECT_EQ(config.max_retries, 7);
     EXPECT_EQ(config.min_port, 12000);

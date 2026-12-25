@@ -140,7 +140,7 @@ void DataMetric::serialize(std::string& str) {
     put_latency_failure.serialize(str);
 }
 
-void DataMetric::RecordGet(int64_t elapsed_us, ErrorCode err, uint64_t bytes) {
+void DataMetric::record_get(int64_t elapsed_us, ErrorCode err, uint64_t bytes) {
     get_requests.inc();
     if (err == ErrorCode::OK) {
         get_hits.inc();
@@ -154,7 +154,7 @@ void DataMetric::RecordGet(int64_t elapsed_us, ErrorCode err, uint64_t bytes) {
     }
 }
 
-void DataMetric::RecordPut(int64_t elapsed_us, ErrorCode err, uint64_t bytes) {
+void DataMetric::record_put(int64_t elapsed_us, ErrorCode err, uint64_t bytes) {
     if (IsAlreadyExistsError(err)) {
         // ignore the exist writing
         return;
@@ -169,22 +169,22 @@ void DataMetric::RecordPut(int64_t elapsed_us, ErrorCode err, uint64_t bytes) {
     }
 }
 
-void DataMetric::append_get_put_summary(std::ostream& ss) {
+void DataMetric::append_get_put_summary_(std::ostream& ss) {
     ss << "Get: " << get_requests.value() << " requests, " << get_hits.value()
        << " hits, " << get_misses.value() << " misses, " << get_failures.value()
-       << " failures, " << byte_size_to_string(get_bytes.value()) << " read"
+       << " failures, " << ByteSizeToString(get_bytes.value()) << " read"
        << " | success: " << FormatLatencySummary(get_latency_success)
        << " | failure: " << FormatLatencySummary(get_latency_failure) << "\n";
     ss << "Put: " << put_requests.value() << " requests, "
        << put_failures.value() << " failures, "
-       << byte_size_to_string(put_bytes.value()) << " written"
+       << ByteSizeToString(put_bytes.value()) << " written"
        << " | success: " << FormatLatencySummary(put_latency_success)
        << " | failure: " << FormatLatencySummary(put_latency_failure) << "\n";
 }
 
 std::string DataMetric::summary_metrics() {
     std::stringstream ss;
-    append_get_put_summary(ss);
+    append_get_put_summary_(ss);
     return ss.str();
 }
 
@@ -205,7 +205,7 @@ void RequestMetric::serialize(std::string& str) {
 
 std::string RequestMetric::summary_metrics() {
     std::stringstream ss;
-    append_get_put_summary(ss);
+    append_get_put_summary_(ss);
     ss << "In-flight: " << inflight.value() << " requests\n";
     return ss.str();
 }
@@ -230,7 +230,7 @@ void RemoteRequestMetric::serialize(std::string& str) {
 
 std::string RemoteRequestMetric::summary_metrics() {
     std::stringstream ss;
-    append_get_put_summary(ss);
+    append_get_put_summary_(ss);
     ss << "Retries: write=" << write_retries.value()
        << ", read=" << read_retries.value() << "\n";
     return ss.str();
@@ -395,9 +395,9 @@ std::string TierIdToString(const UUID& tier_id) {
 }
 }  // namespace
 
-void TierMetric::RegisterTier(const UUID& tier_id, const std::string& label,
-                              MemoryType memory_type, int priority,
-                              size_t capacity, TierUsageFn usage) {
+void TierMetric::register_tier(const UUID& tier_id, const std::string& label,
+                               MemoryType memory_type, int priority,
+                               size_t capacity, TierUsageFn usage) {
     if (!usage) {
         LOG(ERROR) << "TierMetric::RegisterTier: no usage source, tier_id="
                    << TierIdToString(tier_id);
@@ -429,11 +429,11 @@ void TierMetric::RegisterTier(const UUID& tier_id, const std::string& label,
     onboarded_keys.inc(label_array, 0);
 }
 
-bool TierMetric::HasTier(const UUID& tier_id) const {
+bool TierMetric::has_tier(const UUID& tier_id) const {
     return tiers_.find(tier_id) != tiers_.end();
 }
 
-void TierMetric::OnReplicaAdded(const UUID& tier_id) {
+void TierMetric::on_replica_added(const UUID& tier_id) {
     auto it = tiers_.find(tier_id);
     if (it == tiers_.end()) {
         LOG(ERROR) << "TierMetric::OnReplicaAdded: unregistered tier, tier_id="
@@ -443,7 +443,7 @@ void TierMetric::OnReplicaAdded(const UUID& tier_id) {
     key_count.inc(it->second.label_array, 1);
 }
 
-void TierMetric::OnReplicaRemoved(const UUID& tier_id) {
+void TierMetric::on_replica_removed(const UUID& tier_id) {
     auto it = tiers_.find(tier_id);
     if (it == tiers_.end()) {
         LOG(ERROR)
@@ -454,7 +454,7 @@ void TierMetric::OnReplicaRemoved(const UUID& tier_id) {
     key_count.dec(it->second.label_array, 1);
 }
 
-void TierMetric::OnEvicted(const UUID& tier_id) {
+void TierMetric::on_evicted(const UUID& tier_id) {
     auto it = tiers_.find(tier_id);
     if (it == tiers_.end()) {
         LOG(ERROR) << "TierMetric::OnEvicted: unregistered tier, tier_id="
@@ -464,7 +464,7 @@ void TierMetric::OnEvicted(const UUID& tier_id) {
     evicted_keys.inc(it->second.label_array, 1);
 }
 
-void TierMetric::OnMoved(const UUID& source_tier, const UUID& dest_tier) {
+void TierMetric::on_moved(const UUID& source_tier, const UUID& dest_tier) {
     auto src = tiers_.find(source_tier);
     auto dst = tiers_.find(dest_tier);
     if (src == tiers_.end() || dst == tiers_.end()) {
@@ -481,7 +481,7 @@ void TierMetric::OnMoved(const UUID& source_tier, const UUID& dest_tier) {
     // Same-priority movement is neither offload nor onboard; not counted.
 }
 
-void TierMetric::UnregisterTierUsage(const UUID& tier_id) {
+void TierMetric::unregister_tier_usage(const UUID& tier_id) {
     auto it = tiers_.find(tier_id);
     if (it == tiers_.end()) return;
     std::lock_guard<std::mutex> lock(*it->second.usage_mu);
@@ -489,7 +489,7 @@ void TierMetric::UnregisterTierUsage(const UUID& tier_id) {
     used_bytes.update(it->second.label_array, 0);
 }
 
-void TierMetric::RefreshUsage() {
+void TierMetric::refresh_usage_() {
     for (const auto& [tier_id, entry] : tiers_) {
         std::lock_guard<std::mutex> lock(*entry.usage_mu);
         if (!entry.usage) {
@@ -502,7 +502,7 @@ void TierMetric::RefreshUsage() {
 }
 
 void TierMetric::serialize(std::string& str) {
-    RefreshUsage();
+    refresh_usage_();
     key_count.serialize(str);
     capacity_bytes.serialize(str);
     used_bytes.serialize(str);
@@ -512,7 +512,7 @@ void TierMetric::serialize(std::string& str) {
 }
 
 std::string TierMetric::summary_metrics() {
-    RefreshUsage();
+    refresh_usage_();
 
     std::stringstream ss;
     if (tiers_.empty()) {
@@ -542,8 +542,8 @@ std::string TierMetric::summary_metrics() {
         ss << "Tier " << entry->label_array[0] << " ("
            << MemoryTypeToString(entry->memory_type)
            << ", priority=" << entry->priority << "): keys=" << keys
-           << ", used=" << byte_size_to_string(used) << "/"
-           << byte_size_to_string(capacity);
+           << ", used=" << ByteSizeToString(used) << "/"
+           << ByteSizeToString(capacity);
         if (capacity > 0) {
             ss << " (" << (used * 100 / capacity) << "%)";
         }
@@ -565,27 +565,27 @@ KeyRetentionMetric::KeyRetentionMetric(
     : anchor_(anchor),
       prefix_(prefix),
       labels_(labels),
-      live_keys(prefix + "_live_count",
-                "Number of keys currently retained on this client", labels),
-      removed_keys(prefix + "_removed_total",
-                   "Cumulative number of keys removed from this client "
-                   "(deleted or evicted)",
-                   labels),
-      removed_age(prefix + "_removed_age_seconds",
-                  "Lifetime distribution of removed keys on this "
-                  "client (seconds; deleted, evicted or cleared)",
-                  metric_util::LifetimeBuckets(), labels),
-      cohort_bounds_(BuildCohortBounds()),
+      live_keys_(prefix + "_live_count",
+                 "Number of keys currently retained on this client", labels),
+      removed_keys_(prefix + "_removed_total",
+                    "Cumulative number of keys removed from this client "
+                    "(deleted or evicted)",
+                    labels),
+      removed_age_(prefix + "_removed_age_seconds",
+                   "Lifetime distribution of removed keys on this "
+                   "client (seconds; deleted, evicted or cleared)",
+                   metric_util::LifetimeBuckets(), labels),
+      cohort_bounds_(build_cohort_bounds_()),
       cohorts_(cohort_bounds_.size()) {
     for (auto& cohort : cohorts_) {
         cohort.store(0, std::memory_order_relaxed);
     }
 }
 
-std::vector<int64_t> KeyRetentionMetric::BuildCohortBounds() {
+std::vector<int64_t> KeyRetentionMetric::build_cohort_bounds_() {
     std::vector<int64_t> bounds;
     int64_t bound = 1;
-    while (bound < kCohortCoverageSeconds) {
+    while (bound < COHORT_COVERAGE_SECONDS) {
         bounds.push_back(bound);
         const int64_t next = static_cast<int64_t>(bound * 1.3) + 1;
         bound = next > bound ? next : bound + 1;
@@ -594,32 +594,33 @@ std::vector<int64_t> KeyRetentionMetric::BuildCohortBounds() {
     return bounds;
 }
 
-void KeyRetentionMetric::OnKeyCreated(
+void KeyRetentionMetric::on_key_created(
     std::chrono::steady_clock::time_point birth) {
-    live_keys.inc();
-    cohorts_[CohortIndex(ToOffsetSeconds(birth))].fetch_add(
+    live_keys_.inc();
+    cohorts_[cohort_index_(to_offset_seconds_(birth))].fetch_add(
         1, std::memory_order_relaxed);
 }
 
-void KeyRetentionMetric::OnKeyRemoved(
+void KeyRetentionMetric::on_key_removed(
     std::chrono::steady_clock::time_point birth) {
-    const int64_t birth_offset = ToOffsetSeconds(birth);
+    const int64_t birth_offset = to_offset_seconds_(birth);
     const int64_t lifetime = std::max<int64_t>(
-        0, ToOffsetSeconds(std::chrono::steady_clock::now()) - birth_offset);
+        0, to_offset_seconds_(std::chrono::steady_clock::now()) - birth_offset);
 
-    live_keys.dec();
-    cohorts_[CohortIndex(birth_offset)].fetch_sub(1, std::memory_order_relaxed);
-    removed_keys.inc();
-    removed_age.observe(lifetime);
+    live_keys_.dec();
+    cohorts_[cohort_index_(birth_offset)].fetch_sub(1,
+                                                    std::memory_order_relaxed);
+    removed_keys_.inc();
+    removed_age_.observe(lifetime);
 }
 
-int64_t KeyRetentionMetric::ToOffsetSeconds(
+int64_t KeyRetentionMetric::to_offset_seconds_(
     std::chrono::steady_clock::time_point tp) const {
     return std::chrono::duration_cast<std::chrono::seconds>(tp - anchor_)
         .count();
 }
 
-size_t KeyRetentionMetric::CohortIndex(int64_t birth_offset_seconds) const {
+size_t KeyRetentionMetric::cohort_index_(int64_t birth_offset_seconds) const {
     const size_t not_greater = static_cast<size_t>(std::distance(
         cohort_bounds_.begin(),
         std::upper_bound(cohort_bounds_.begin(), cohort_bounds_.end(),
@@ -630,21 +631,21 @@ size_t KeyRetentionMetric::CohortIndex(int64_t birth_offset_seconds) const {
     return std::min(not_greater - 1, cohorts_.size() - 1);
 }
 
-KeyRetentionSnapshot KeyRetentionMetric::Snapshot() {
+KeyRetentionSnapshot KeyRetentionMetric::snapshot() {
     KeyRetentionSnapshot snap;
-    snap.live_count = live_keys.value();
-    snap.removed_total = removed_keys.value();
-    CollectBuckets(snap.live_age_buckets, snap.removed_buckets);
+    snap.live_count = live_keys_.value();
+    snap.removed_total = removed_keys_.value();
+    collect_buckets_(snap.live_age_buckets, snap.removed_buckets);
     return snap;
 }
 
 void KeyRetentionMetric::serialize(std::string& str) {
     std::vector<int64_t> live_age_buckets;
     std::vector<int64_t> removed_buckets;
-    CollectBuckets(live_age_buckets, removed_buckets);
-    live_keys.serialize(str);
-    removed_keys.serialize(str);
-    removed_age.serialize(str);
+    collect_buckets_(live_age_buckets, removed_buckets);
+    live_keys_.serialize(str);
+    removed_keys_.serialize(str);
+    removed_age_.serialize(str);
     metric_util::SerializeBucketHistogram(
         str, prefix_ + "_live_age_seconds",
         "Current age distribution of live keys on this client (seconds); "
@@ -666,7 +667,7 @@ void KeyRetentionMetric::serialize(std::string& str) {
 std::string KeyRetentionMetric::summary_metrics() {
     std::vector<int64_t> live_age_buckets;
     std::vector<int64_t> removed_buckets;
-    CollectBuckets(live_age_buckets, removed_buckets);
+    collect_buckets_(live_age_buckets, removed_buckets);
     std::vector<int64_t> all_buckets(live_age_buckets.size(), 0);
     for (size_t i = 0; i < all_buckets.size() && i < removed_buckets.size();
          ++i) {
@@ -674,16 +675,16 @@ std::string KeyRetentionMetric::summary_metrics() {
     }
 
     const std::vector<double>& boundaries = metric_util::LifetimeBuckets();
-    static const std::vector<double> kQuantiles = {0.30, 0.50, 0.80, 0.95};
+    static const std::vector<double> QUANTILES = {0.30, 0.50, 0.80, 0.95};
     const std::vector<int64_t> live_q = metric_util::InterpolateQuantiles(
-        boundaries, live_age_buckets, kQuantiles);
+        boundaries, live_age_buckets, QUANTILES);
     const std::vector<int64_t> removed_q = metric_util::InterpolateQuantiles(
-        boundaries, removed_buckets, kQuantiles);
+        boundaries, removed_buckets, QUANTILES);
     const std::vector<int64_t> all_q =
-        metric_util::InterpolateQuantiles(boundaries, all_buckets, kQuantiles);
+        metric_util::InterpolateQuantiles(boundaries, all_buckets, QUANTILES);
 
     std::stringstream ss;
-    ss << "live=" << live_keys.value() << ", removed=" << removed_keys.value()
+    ss << "live=" << live_keys_.value() << ", removed=" << removed_keys_.value()
        << "\n";
     ss << "live_age: p30=" << live_q[0] << "s, p50=" << live_q[1]
        << "s, p80=" << live_q[2] << "s, p95=" << live_q[3] << "s\n";
@@ -696,17 +697,19 @@ std::string KeyRetentionMetric::summary_metrics() {
 
 // Builds the two scrape-time distributions: current age of live keys
 // (from birth cohorts) and lifetime of removed keys.
-void KeyRetentionMetric::CollectBuckets(std::vector<int64_t>& live_age_buckets,
-                                        std::vector<int64_t>& removed_buckets) {
-    live_age_buckets =
-        BuildLiveAgeBuckets(ToOffsetSeconds(std::chrono::steady_clock::now()));
+void KeyRetentionMetric::collect_buckets_(
+    std::vector<int64_t>& live_age_buckets,
+    std::vector<int64_t>& removed_buckets) {
+    live_age_buckets = build_live_age_buckets_(
+        to_offset_seconds_(std::chrono::steady_clock::now()));
     removed_buckets.clear();
-    for (const auto& counter : removed_age.get_bucket_counts()) {
+    for (const auto& counter : removed_age_.get_bucket_counts()) {
         removed_buckets.push_back(counter->value());
     }
 }
 
-std::vector<int64_t> KeyRetentionMetric::BuildLiveAgeBuckets(int64_t t) const {
+std::vector<int64_t> KeyRetentionMetric::build_live_age_buckets_(
+    int64_t t) const {
     const std::vector<double>& boundaries = metric_util::LifetimeBuckets();
     std::vector<int64_t> buckets(boundaries.size() + 1, 0);
     for (size_t i = 0; i < cohorts_.size(); ++i) {
@@ -741,9 +744,9 @@ std::vector<int64_t> KeyRetentionMetric::BuildLiveAgeBuckets(int64_t t) const {
 // P2PClientMetric
 // ============================================================================
 
-std::unique_ptr<P2PClientMetric> P2PClientMetric::Create(
+std::unique_ptr<P2PClientMetric> P2PClientMetric::create(
     const std::map<std::string, std::string>& labels) {
-    return std::make_unique<P2PClientMetric>(0, merge_labels(labels));
+    return std::make_unique<P2PClientMetric>(0, MergeLabels(labels));
 }
 
 P2PClientMetric::P2PClientMetric(
@@ -766,21 +769,21 @@ P2PClientMetric::P2PClientMetric(
     heartbeat_send_failures.inc(0);
     // Start only after every metric used by the reporting thread exists.
     if (metrics_interval_seconds_ > 0) {
-        StartMetricsReportingThread();
+        start_metrics_reporting_thread_();
     }
 }
 
-P2PClientMetric::~P2PClientMetric() { StopMetricReporting(); }
+P2PClientMetric::~P2PClientMetric() { stop_metric_reporting(); }
 
-void P2PClientMetric::StartMetricReporting(uint64_t interval_seconds) {
-    StopMetricReporting();
+void P2PClientMetric::start_metric_reporting(uint64_t interval_seconds) {
+    stop_metric_reporting();
     metrics_interval_seconds_ = interval_seconds;
     if (metrics_interval_seconds_ > 0) {
-        StartMetricsReportingThread();
+        start_metrics_reporting_thread_();
     }
 }
 
-void P2PClientMetric::StartMetricsReportingThread() {
+void P2PClientMetric::start_metrics_reporting_thread_() {
     should_stop_metrics_thread_ = false;
     metrics_reporting_thread_ = std::jthread([this](
                                                  std::stop_token stop_token) {
@@ -807,7 +810,7 @@ void P2PClientMetric::StartMetricsReportingThread() {
     });
 }
 
-void P2PClientMetric::StopMetricReporting() {
+void P2PClientMetric::stop_metric_reporting() {
     should_stop_metrics_thread_ = true;
     if (metrics_reporting_thread_.joinable()) {
         LOG(INFO) << "Waiting for client metrics reporting thread to join...";
@@ -818,7 +821,7 @@ void P2PClientMetric::StopMetricReporting() {
     metrics_interval_seconds_ = 0;
 }
 
-ClientMetricSnapshot P2PClientMetric::BuildSyncSnapshot() {
+ClientMetricSnapshot P2PClientMetric::build_sync_snapshot() {
     ClientMetricSnapshot snap;
 
     snap.total_request = SnapshotDataMetric(total_request);
@@ -826,10 +829,10 @@ ClientMetricSnapshot P2PClientMetric::BuildSyncSnapshot() {
     snap.remote_request.data = SnapshotDataMetric(remote_request);
     snap.remote_request.read_retries = remote_request.read_retries.value();
     snap.remote_request.write_retries = remote_request.write_retries.value();
-    snap.key_retention = key_retention->Snapshot();
-    snap.removals.remove = remove.Snapshot();
-    snap.removals.remove_all = remove_all.Snapshot();
-    snap.removals.remove_by_regex = remove_by_regex.Snapshot();
+    snap.key_retention = key_retention->snapshot();
+    snap.removals.remove = remove.snapshot();
+    snap.removals.remove_all = remove_all.snapshot();
+    snap.removals.remove_by_regex = remove_by_regex.snapshot();
     return snap;
 }
 

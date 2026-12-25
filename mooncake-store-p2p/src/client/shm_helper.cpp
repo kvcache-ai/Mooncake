@@ -24,7 +24,7 @@ namespace mooncake {
 
 std::mutex ShmHelper::shm_mutex_;
 
-static int memfd_create_wrapper(const char* name, unsigned int flags) {
+static int MemfdCreateWrapper(const char* name, unsigned int flags) {
 #ifdef __NR_memfd_create
     return syscall(__NR_memfd_create, name, flags);
 #else
@@ -32,39 +32,39 @@ static int memfd_create_wrapper(const char* name, unsigned int flags) {
 #endif
 }
 
-ShmHelper* ShmHelper::getInstance() {
+ShmHelper* ShmHelper::get_instance() {
     static ShmHelper instance;
     return &instance;
 }
 
 ShmHelper::ShmHelper() {
-    use_hugepage_ = HugepageConfig::IsEnabledFromEnvironment();
+    use_hugepage_ = HugepageConfig::is_enabled_from_environment();
 }
 
 ShmHelper::~ShmHelper() { cleanup(); }
 
-static unsigned int get_shm_prefault_threads() {
-    constexpr EnvironmentVariable<unsigned int> kPrefaultThreads{
+static unsigned int GetShmPrefaultThreads() {
+    constexpr EnvironmentVariable<unsigned int> PREFAULT_THREADS{
         "MC_SHM_PREFAULT_THREADS"};
-    constexpr unsigned int kMaxThreads = 32;
-    const auto threads = Environ::ReadOr(kPrefaultThreads, 0U);
-    if (threads > kMaxThreads) {
-        LOG(WARNING) << kPrefaultThreads.name << '=' << threads
-                     << " exceeds the thread limit, using " << kMaxThreads;
+    constexpr unsigned int MAX_THREADS = 32;
+    const auto threads = Environ::ReadOr(PREFAULT_THREADS, 0U);
+    if (threads > MAX_THREADS) {
+        LOG(WARNING) << PREFAULT_THREADS.name << '=' << threads
+                     << " exceeds the thread limit, using " << MAX_THREADS;
     }
-    return std::min(threads, kMaxThreads);
+    return std::min(threads, MAX_THREADS);
 }
 
-static void parallel_prefault_range(void* base, size_t len,
-                                    unsigned int n_threads) {
+static void ParallelPrefaultRange(void* base, size_t len,
+                                  unsigned int n_threads) {
     if (n_threads <= 1) {
         std::memset(base, 0, len);
         return;
     }
-    constexpr size_t kPage = 4096;
+    constexpr size_t PAGE_BYTES = 4096;
     const size_t raw = (len + static_cast<size_t>(n_threads) - 1) /
                        static_cast<size_t>(n_threads);
-    const size_t chunk = ((raw + kPage - 1) / kPage) * kPage;
+    const size_t chunk = ((raw + PAGE_BYTES - 1) / PAGE_BYTES) * PAGE_BYTES;
 
     auto* p = static_cast<uint8_t*>(base);
     std::vector<std::thread> workers;
@@ -120,8 +120,8 @@ void* ShmHelper::allocate(size_t size) {
     const size_t requested_size = size;
     unsigned int flags = MFD_CLOEXEC;
     if (use_hugepage_) {
-        const auto page = get_hugepage_size_from_env(&flags, true);
-        const auto aligned = try_align_to_page(size, page);
+        const auto page = GetHugepageSizeFromEnv(&flags, true);
+        const auto aligned = TryAlignToPage(size, page);
         if (!aligned) {
             LOG(ERROR) << "SHM alignment overflow, size=" << size
                        << ", page=" << page;
@@ -138,13 +138,12 @@ void* ShmHelper::allocate(size_t size) {
     // Opt in to parallel first touch for large, regular-page memfd mappings.
     // Workers inherit the caller's NUMA policy, including MPOL_INTERLEAVE
     // when configured.
-    constexpr size_t kParallelMinBytes = 64ULL << 20;  // 64 MiB
-    const bool can_prefault = !use_hugepage_ && size >= kParallelMinBytes;
-    const auto prefault_threads =
-        can_prefault ? get_shm_prefault_threads() : 0U;
+    constexpr size_t PARALLEL_MIN_BYTES = 64ULL << 20;  // 64 MiB
+    const bool can_prefault = !use_hugepage_ && size >= PARALLEL_MIN_BYTES;
+    const auto prefault_threads = can_prefault ? GetShmPrefaultThreads() : 0U;
 
     // Create memfd
-    int fd = memfd_create_wrapper(MOONCAKE_SHM_NAME, flags);
+    int fd = MemfdCreateWrapper(MOONCAKE_SHM_NAME, flags);
     if (fd == -1) {
         std::string extra_msg =
             use_hugepage_ ? " (Check /proc/sys/vm/nr_hugepages?)" : "";
@@ -189,7 +188,7 @@ void* ShmHelper::allocate(size_t size) {
 
     if (use_parallel) {
         auto t0 = std::chrono::steady_clock::now();
-        parallel_prefault_range(base_addr, size, prefault_threads);
+        ParallelPrefaultRange(base_addr, size, prefault_threads);
         double elapsed_s =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
                 .count();
@@ -212,15 +211,15 @@ void* ShmHelper::allocate(size_t size) {
 }
 
 std::shared_ptr<ShmHelper::ShmSegment> ShmHelper::get_shm(void* addr) {
-    return find_segment(addr, /*include_padding=*/false);
+    return find_segment_(addr, /*include_padding=*/false);
 }
 
 std::shared_ptr<ShmHelper::ShmSegment> ShmHelper::get_mapping_for_registration(
     void* addr) {
-    return find_segment(addr, /*include_padding=*/true);
+    return find_segment_(addr, /*include_padding=*/true);
 }
 
-std::shared_ptr<ShmHelper::ShmSegment> ShmHelper::find_segment(
+std::shared_ptr<ShmHelper::ShmSegment> ShmHelper::find_segment_(
     void* addr, bool include_padding) {
     std::lock_guard<std::mutex> lock(shm_mutex_);
     const auto address = reinterpret_cast<uintptr_t>(addr);

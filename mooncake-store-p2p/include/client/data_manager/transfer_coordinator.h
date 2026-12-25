@@ -53,14 +53,14 @@ class TransferCoordinator {
     TransferCoordinator& operator=(const TransferCoordinator&) = delete;
 
     /** Endpoint, address and size must all be present and non-zero. */
-    static tl::expected<void, ErrorCode> ValidateRemoteBuffers(
+    static tl::expected<void, ErrorCode> validate_remote_buffers(
         const std::vector<RemoteBufferDesc>& buffers);
 
     /**
      * @brief Submit and wait on the calling thread.
      * @param opcode WRITE: local -> peers; READ: peers -> local.
      */
-    tl::expected<void, ErrorCode> Transfer(
+    tl::expected<void, ErrorCode> transfer(
         void* local_base, size_t total_size,
         const std::vector<RemoteBufferDesc>& peers,
         Transport::TransferRequest::OpCode opcode);
@@ -68,16 +68,16 @@ class TransferCoordinator {
     /**
      * @brief Submit here, wait on the wait pool when one is configured.
      *
-     * The returned Future always completes, including after Stop(): a caller
+     * The returned Future always completes, including after stop(): a caller
      * blocked on it must never be left hanging by a shutdown.
      */
-    async_simple::Future<tl::expected<void, ErrorCode>> TransferAsync(
+    async_simple::Future<tl::expected<void, ErrorCode>> transfer_async(
         void* local_base, size_t total_size,
         const std::vector<RemoteBufferDesc>& peers,
         Transport::TransferRequest::OpCode opcode);
 
     /** Reject new transfers and wait for the in-flight ones to finish. */
-    void Stop();
+    void stop();
 
    private:
     friend class TransferCoordinatorTest;
@@ -85,40 +85,40 @@ class TransferCoordinator {
     // (batch id, task count, segment endpoint)
     using Batch = std::tuple<Transport::BatchID, size_t, std::string>;
 
-    tl::expected<std::vector<Batch>, ErrorCode> Submit(
+    tl::expected<std::vector<Batch>, ErrorCode> submit_(
         void* local_base, size_t total_size,
         const std::vector<RemoteBufferDesc>& peers,
         Transport::TransferRequest::OpCode opcode);
 
-    tl::expected<Transport::BatchID, ErrorCode> SubmitRequests(
+    tl::expected<Transport::BatchID, ErrorCode> submit_requests_(
         const std::string& endpoint,
         const std::vector<Transport::TransferRequest>& requests);
 
-    enum class PollResult { kPending, kCompleted, kFailed };
+    enum class PollResult { PENDING, COMPLETED, FAILED };
 
-    PollResult PollOnce(Transport::BatchID batch_id, size_t num_tasks,
-                        const std::string& endpoint,
-                        std::chrono::steady_clock::time_point start);
+    PollResult poll_once_(Transport::BatchID batch_id, size_t num_tasks,
+                          const std::string& endpoint,
+                          std::chrono::steady_clock::time_point start);
 
-    tl::expected<void, ErrorCode> WaitBatch(Transport::BatchID batch_id,
-                                            size_t num_tasks,
-                                            const std::string& endpoint);
-    tl::expected<void, ErrorCode> WaitAll(const std::vector<Batch>& batches);
+    tl::expected<void, ErrorCode> wait_batch_(Transport::BatchID batch_id,
+                                              size_t num_tasks,
+                                              const std::string& endpoint);
+    tl::expected<void, ErrorCode> wait_all_(const std::vector<Batch>& batches);
 
-    async_simple::coro::Lazy<tl::expected<void, ErrorCode>> WaitBatchCoro(
+    async_simple::coro::Lazy<tl::expected<void, ErrorCode>> wait_batch_coro_(
         Transport::BatchID batch_id, size_t num_tasks, std::string endpoint);
-    async_simple::coro::Lazy<tl::expected<void, ErrorCode>> WaitAllCoro(
+    async_simple::coro::Lazy<tl::expected<void, ErrorCode>> wait_all_coro_(
         std::vector<Batch> batches);
 
-    bool IsDrained(Transport::BatchID batch_id, size_t num_tasks,
-                   bool uses_tent);
-    void CancelBatch(Transport::BatchID batch_id, size_t num_tasks);
-    async_simple::coro::Lazy<void> CancelBatchCoro(Transport::BatchID batch_id,
-                                                   size_t num_tasks);
-    async_simple::coro::Lazy<void> CancelRemainingCoro(
+    bool is_drained_(Transport::BatchID batch_id, size_t num_tasks,
+                     bool uses_tent);
+    void cancel_batch_(Transport::BatchID batch_id, size_t num_tasks);
+    async_simple::coro::Lazy<void> cancel_batch_coro_(
+        Transport::BatchID batch_id, size_t num_tasks);
+    async_simple::coro::Lazy<void> cancel_remaining_coro_(
         const std::vector<Batch>& batches, size_t from_index);
 
-    void ReleaseWaitInflight();
+    void release_wait_inflight_();
 
     std::shared_ptr<TransferEngine> transfer_engine_;
     std::shared_ptr<coro_io::io_context_pool> wait_pool_;

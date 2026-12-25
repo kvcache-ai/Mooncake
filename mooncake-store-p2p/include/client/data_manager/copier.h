@@ -33,19 +33,19 @@ namespace mooncake {
  * @enum CopyDomain
  * @brief Where the bytes physically live, at the granularity routing cares
  *        about. Deliberately coarser than MemoryType on one axis (several
- *        media share kFileOrBlock) and finer on another (host memory that a
- *        device cannot reach is still kHostMemory, but the endpoint's
+ *        media share FILE_OR_BLOCK) and finer on another (host memory that a
+ *        device cannot reach is still HOST_MEMORY, but the endpoint's
  *        capability flags say what may touch it).
  */
 enum class CopyDomain : uint8_t {
     /** Directly addressable by the calling CPU. */
-    kHostMemory,
+    HOST_MEMORY,
     /** Reached through offsets and IO calls: SSD, file, block device. */
-    kFileOrBlock,
+    FILE_OR_BLOCK,
     /** Behind a device runtime (Ascend, GPU) that owns its own copy calls. */
-    kDevice,
+    DEVICE,
     /** Anything else; only the generic Read/Write path can serve it. */
-    kOpaque,
+    OPAQUE,
 };
 
 const char* ToString(CopyDomain domain);
@@ -70,7 +70,7 @@ struct CopyEndpoint {
     /** Bytes available from `offset`. */
     size_t capacity = 0;
 
-    CopyDomain domain = CopyDomain::kOpaque;
+    CopyDomain domain = CopyDomain::OPAQUE;
     /** The calling CPU may dereference this endpoint directly. */
     bool direct_cpu_access = false;
     /** TE registration guaranteed by the block pool or the GET caller. */
@@ -88,10 +88,10 @@ struct CopyEndpoint {
     UUID tiler_id{0, 0};
 
     /** A block endpoint covering `size` bytes of `handle` from `offset`. */
-    static CopyEndpoint FromBlock(BlockDataHandle& handle, size_t offset,
-                                  size_t size,
-                                  const BlockPoolCapabilities& capabilities,
-                                  const UUID& tiler_id);
+    static CopyEndpoint from_block(BlockDataHandle& handle, size_t offset,
+                                   size_t size,
+                                   const BlockPoolCapabilities& capabilities,
+                                   const UUID& tiler_id);
 
     /**
      * @brief The same, deriving the routing facts from the handle itself.
@@ -99,16 +99,16 @@ struct CopyEndpoint {
      * Used where the caller has a block but not its pool: the handle knows
      * whether the CPU can reach it, which is the fact routing needs.
      */
-    static CopyEndpoint FromHandle(BlockDataHandle& handle, size_t offset,
-                                   size_t size, const UUID& tiler_id);
+    static CopyEndpoint from_handle(BlockDataHandle& handle, size_t offset,
+                                    size_t size, const UUID& tiler_id);
 
     /** A caller-memory endpoint. */
-    static CopyEndpoint FromHost(void* buffer, size_t size);
+    static CopyEndpoint from_host(void* buffer, size_t size);
 
     /** The host address of this endpoint, if it has one. */
-    void* HostAddress() const;
+    void* host_address() const;
 
-    bool IsBlock() const { return handle != nullptr; }
+    bool is_block() const { return handle != nullptr; }
 };
 
 /**
@@ -150,12 +150,12 @@ struct CopyResult {
      */
     bool retryable = false;
 
-    bool Ok() const { return status == ErrorCode::OK; }
+    bool ok() const { return status == ErrorCode::OK; }
 
-    static CopyResult Success(size_t bytes) {
+    static CopyResult success(size_t bytes) {
         return CopyResult{ErrorCode::OK, bytes, false};
     }
-    static CopyResult Failure(ErrorCode status, bool retryable = false) {
+    static CopyResult failure(ErrorCode status, bool retryable = false) {
         return CopyResult{status, 0, retryable};
     }
 };
@@ -164,7 +164,7 @@ struct CopyResult {
  * @struct CopierCapabilities
  * @brief What a copier is, for metrics and for the "batch scheduling" versus
  *        "batch data path" distinction the design insists on: a copier that
- *        loops over Copy() must not be reported as doing batched IO.
+ *        loops over copy() must not be reported as doing batched IO.
  */
 struct CopierCapabilities {
     /** Stable identifier; used as a metric label, so never a key. */
@@ -191,10 +191,10 @@ class Copier {
      * both sides at once, and on facts (an address is present, the CPU can
      * touch it) rather than on a medium enum.
      */
-    virtual bool CanCopy(const CopyEndpoint& source,
-                         const CopyEndpoint& destination) const = 0;
+    virtual bool can_copy(const CopyEndpoint& source,
+                          const CopyEndpoint& destination) const = 0;
 
-    virtual CopyResult Copy(const CopyRequest& request) = 0;
+    virtual CopyResult copy(const CopyRequest& request) = 0;
 
     /**
      * @brief Optional batched form.
@@ -204,10 +204,10 @@ class Copier {
      * and set native_batch so the metrics do not claim batching that is not
      * happening.
      */
-    virtual std::vector<CopyResult> BatchCopy(
+    virtual std::vector<CopyResult> batch_copy(
         std::span<const CopyRequest> requests);
 
-    virtual CopierCapabilities Capabilities() const = 0;
+    virtual CopierCapabilities capabilities() const = 0;
 };
 
 /**
@@ -221,12 +221,13 @@ class Copier {
  */
 class CopierRegistry {
    public:
-    /** @return INVALID_PARAMS after Freeze(), or for a null copier. */
-    tl::expected<void, ErrorCode> Register(std::unique_ptr<Copier> copier);
+    /** @return INVALID_PARAMS after freeze(), or for a null copier. */
+    tl::expected<void, ErrorCode> register_copier(
+        std::unique_ptr<Copier> copier);
 
     /** No further registration. Idempotent. */
-    void Freeze();
-    bool IsFrozen() const { return frozen_; }
+    void freeze();
+    bool is_frozen() const { return frozen_; }
 
     /**
      * @brief First copier accepting the pair, or nullptr.
@@ -234,13 +235,13 @@ class CopierRegistry {
      * Counts the choice on the way out, so the metrics say which path the
      * bytes actually took rather than which one was configured.
      */
-    Copier* Route(const CopyEndpoint& source,
+    Copier* route(const CopyEndpoint& source,
                   const CopyEndpoint& destination) const;
 
-    size_t Size() const { return copiers_.size(); }
-    std::vector<CopierCapabilities> Describe() const;
+    size_t size() const { return copiers_.size(); }
+    std::vector<CopierCapabilities> describe() const;
     /** Route hits per copier, in registration order. */
-    std::vector<uint64_t> Uses() const;
+    std::vector<uint64_t> uses() const;
 
    private:
     std::vector<std::unique_ptr<Copier>> copiers_;

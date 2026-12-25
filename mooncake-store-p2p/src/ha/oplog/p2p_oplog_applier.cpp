@@ -33,20 +33,20 @@ P2POpLogApplier::P2POpLogApplier(P2PStandbyMetadataStore* p2p_store,
     }
 }
 
-bool P2POpLogApplier::ApplyOpLogEntryInternal(const OpLogEntry& entry) {
-    if (entry.op_type == OpType_PUBLISH_ROUTE) {
-        return ApplyPublishRoute(entry);
-    } else if (entry.op_type == OpType_WITHDRAW_ROUTE) {
-        return ApplyWithdrawRoute(entry);
-    } else if (entry.op_type == OpType_MOUNT_SEGMENT) {
-        return ApplyMountSegment(entry);
-    } else if (entry.op_type == OpType_UNMOUNT_SEGMENT) {
-        return ApplyUnmountSegment(entry);
-    } else if (entry.op_type == OpType_REGISTER_CLIENT) {
-        return ApplyRegisterClient(entry);
-    } else if (entry.op_type == OpType_UNREGISTER_CLIENT) {
-        return ApplyUnregisterClient(entry);
-    } else if (entry.op_type == OpType_NOOP) {
+bool P2POpLogApplier::apply_op_log_entry_internal_(const OpLogEntry& entry) {
+    if (entry.op_type == OP_TYPE_PUBLISH_ROUTE) {
+        return apply_publish_route_(entry);
+    } else if (entry.op_type == OP_TYPE_WITHDRAW_ROUTE) {
+        return apply_withdraw_route_(entry);
+    } else if (entry.op_type == OP_TYPE_MOUNT_SEGMENT) {
+        return apply_mount_segment_(entry);
+    } else if (entry.op_type == OP_TYPE_UNMOUNT_SEGMENT) {
+        return apply_unmount_segment_(entry);
+    } else if (entry.op_type == OP_TYPE_REGISTER_CLIENT) {
+        return apply_register_client_(entry);
+    } else if (entry.op_type == OP_TYPE_UNREGISTER_CLIENT) {
+        return apply_unregister_client_(entry);
+    } else if (entry.op_type == OP_TYPE_NOOP) {
         return true;
     }
     LOG(ERROR) << "P2POpLogApplier: unsupported operation"
@@ -55,20 +55,21 @@ bool P2POpLogApplier::ApplyOpLogEntryInternal(const OpLogEntry& entry) {
     return false;
 }
 
-bool P2POpLogApplier::IsBestEffortOpLogEntry(const OpLogEntry& entry) const {
+bool P2POpLogApplier::is_best_effort_op_log_entry_(
+    const OpLogEntry& entry) const {
     return IsBestEffortP2POpLog(entry.op_type);
 }
 
-bool P2POpLogApplier::IsLateSkippedDeleteLikeOpLogEntry(
+bool P2POpLogApplier::is_late_skipped_delete_like_op_log_entry_(
     const OpLogEntry& entry) const {
     // TODO(P2P HA): Add per-replica/segment/client sequence guards so a stale
     // late delete cannot remove newer same-target state after a re-add.
-    return entry.op_type == OpType_WITHDRAW_ROUTE ||
-           entry.op_type == OpType_UNMOUNT_SEGMENT ||
-           entry.op_type == OpType_UNREGISTER_CLIENT;
+    return entry.op_type == OP_TYPE_WITHDRAW_ROUTE ||
+           entry.op_type == OP_TYPE_UNMOUNT_SEGMENT ||
+           entry.op_type == OP_TYPE_UNREGISTER_CLIENT;
 }
 
-bool P2POpLogApplier::ApplyPublishRoute(const OpLogEntry& entry) {
+bool P2POpLogApplier::apply_publish_route_(const OpLogEntry& entry) {
     PublishRoutePayload payload;
     if (!DeserializeP2PPayload(entry.payload, payload)) {
         LOG(ERROR)
@@ -78,14 +79,14 @@ bool P2POpLogApplier::ApplyPublishRoute(const OpLogEntry& entry) {
         return false;
     }
 
-    return p2p_store_->PublishRoute(
+    return p2p_store_->publish_route(
         payload.object_key,
         P2PRouteLocation{.client_id = payload.client_id,
                          .segment_id = payload.segment_id},
         payload.size, entry.sequence_id);
 }
 
-bool P2POpLogApplier::ApplyWithdrawRoute(const OpLogEntry& entry) {
+bool P2POpLogApplier::apply_withdraw_route_(const OpLogEntry& entry) {
     WithdrawRoutePayload payload;
     if (!DeserializeP2PPayload(entry.payload, payload)) {
         LOG(ERROR)
@@ -95,13 +96,13 @@ bool P2POpLogApplier::ApplyWithdrawRoute(const OpLogEntry& entry) {
         return false;
     }
 
-    p2p_store_->WithdrawRoute(
+    p2p_store_->withdraw_route(
         payload.object_key, P2PRouteLocation{.client_id = payload.client_id,
                                              .segment_id = payload.segment_id});
     return true;
 }
 
-bool P2POpLogApplier::ApplyMountSegment(const OpLogEntry& entry) {
+bool P2POpLogApplier::apply_mount_segment_(const OpLogEntry& entry) {
     MountSegmentPayload payload;
     if (!DeserializeP2PPayload(entry.payload, payload)) {
         LOG(ERROR)
@@ -111,11 +112,11 @@ bool P2POpLogApplier::ApplyMountSegment(const OpLogEntry& entry) {
         return false;
     }
 
-    p2p_store_->MountSegment(payload.client_id, payload.segment);
+    p2p_store_->mount_segment(payload.client_id, payload.segment);
     return true;
 }
 
-bool P2POpLogApplier::ApplyUnmountSegment(const OpLogEntry& entry) {
+bool P2POpLogApplier::apply_unmount_segment_(const OpLogEntry& entry) {
     UnmountSegmentPayload payload;
     if (!DeserializeP2PPayload(entry.payload, payload)) {
         LOG(ERROR)
@@ -125,12 +126,12 @@ bool P2POpLogApplier::ApplyUnmountSegment(const OpLogEntry& entry) {
         return false;
     }
 
-    p2p_store_->UnmountSegment(P2PRouteLocation{
+    p2p_store_->unmount_segment(P2PRouteLocation{
         .client_id = payload.client_id, .segment_id = payload.segment_id});
     return true;
 }
 
-bool P2POpLogApplier::ApplyRegisterClient(const OpLogEntry& entry) {
+bool P2POpLogApplier::apply_register_client_(const OpLogEntry& entry) {
     RegisterClientPayload payload;
     if (!DeserializeP2PPayload(entry.payload, payload)) {
         LOG(ERROR)
@@ -140,12 +141,12 @@ bool P2POpLogApplier::ApplyRegisterClient(const OpLogEntry& entry) {
         return false;
     }
 
-    p2p_store_->RegisterClient(payload.client_id, payload.ip_address,
-                               payload.rpc_port, payload.segments);
+    p2p_store_->register_client(payload.client_id, payload.ip_address,
+                                payload.rpc_port, payload.segments);
     return true;
 }
 
-bool P2POpLogApplier::ApplyUnregisterClient(const OpLogEntry& entry) {
+bool P2POpLogApplier::apply_unregister_client_(const OpLogEntry& entry) {
     UnregisterClientPayload payload;
     if (!DeserializeP2PPayload(entry.payload, payload)) {
         LOG(ERROR)
@@ -155,32 +156,32 @@ bool P2POpLogApplier::ApplyUnregisterClient(const OpLogEntry& entry) {
         return false;
     }
 
-    p2p_store_->UnregisterClient(payload.client_id);
+    p2p_store_->unregister_client(payload.client_id);
     return true;
 }
 
-bool P2POpLogApplier::ApplyOpLogEntry(const OpLogEntry& entry) {
+bool P2POpLogApplier::apply_op_log_entry(const OpLogEntry& entry) {
     if (!healthy_.load()) {
         return false;
     }
 
     // Basic DoS protection: validate key/payload sizes before parsing/applying.
     std::string size_reason;
-    if (!OpLogManager::ValidateEntrySize(entry, &size_reason)) {
+    if (!OpLogManager::validate_entry_size(entry, &size_reason)) {
         LOG(ERROR) << "OpLogApplier: entry size rejected, sequence_id="
                    << entry.sequence_id << ", key=" << entry.object_key
                    << ", reason=" << size_reason;
-        return HandleApplyFailure(entry, "entry size rejected");
+        return handle_apply_failure_(entry, "entry size rejected");
     }
 
     // Verify checksum to detect data corruption or tampering.
-    if (!OpLogManager::VerifyChecksum(entry)) {
+    if (!OpLogManager::verify_checksum(entry)) {
         LOG(ERROR)
             << "OpLogApplier: checksum mismatch, sequence_id="
             << entry.sequence_id << ", key=" << entry.object_key
             << ". Possible data corruption or tampering. Discarding entry.";
         HAMetricManager::instance().inc_oplog_checksum_failures();
-        return HandleApplyFailure(entry, "checksum mismatch");
+        return handle_apply_failure_(entry, "checksum mismatch");
     }
 
     // Global ordering only.
@@ -205,15 +206,15 @@ bool P2POpLogApplier::ApplyOpLogEntry(const OpLogEntry& entry) {
             }
         }
         if (was_skipped) {
-            if (IsLateSkippedDeleteLikeOpLogEntry(entry)) {
-                if (!ApplyOpLogEntryInternal(entry)) {
+            if (is_late_skipped_delete_like_op_log_entry_(entry)) {
+                if (!apply_op_log_entry_internal_(entry)) {
                     LOG(ERROR)
                         << "OpLogApplier: failed to apply late skipped "
                            "delete-like entry"
                         << ", op_type=" << static_cast<int>(entry.op_type)
                         << ", sequence_id=" << entry.sequence_id
                         << ", key=" << entry.object_key;
-                    return HandleApplyFailure(
+                    return handle_apply_failure_(
                         entry, "late skipped delete-like apply failed");
                 }
                 return true;
@@ -236,7 +237,7 @@ bool P2POpLogApplier::ApplyOpLogEntry(const OpLogEntry& entry) {
         std::lock_guard<std::mutex> lock(pending_mutex_);
 
         if (pending_entries_.size() >= max_pending_entries_) {
-            HAStatusManager::instance().RecordOpLogPendingRejection(
+            HAStatusManager::instance().record_op_log_pending_rejection(
                 entry.sequence_id, expected, pending_entries_.size(),
                 max_pending_entries_);
             LOG_EVERY_N(WARNING, 100)
@@ -258,19 +259,19 @@ bool P2POpLogApplier::ApplyOpLogEntry(const OpLogEntry& entry) {
         return false;
     }
 
-    if (!ApplyOpLogEntryInternal(entry)) {
+    if (!apply_op_log_entry_internal_(entry)) {
         LOG(ERROR) << "OpLogApplier: unsupported or failed op_type="
                    << static_cast<int>(entry.op_type)
                    << ", sequence_id=" << entry.sequence_id
                    << ", key=" << entry.object_key;
-        return HandleApplyFailure(entry, "operation apply failed");
+        return handle_apply_failure_(entry, "operation apply failed");
     }
 
     // Update expected sequence ID
     expected_sequence_id_.store(entry.sequence_id + 1);
 
     // Update metrics
-    if (entry.op_type == OpType_NOOP) {
+    if (entry.op_type == OP_TYPE_NOOP) {
         HAMetricManager::instance().inc_oplog_applied_noop_entries();
     } else {
         HAMetricManager::instance().inc_oplog_applied_entries();
@@ -279,19 +280,19 @@ bool P2POpLogApplier::ApplyOpLogEntry(const OpLogEntry& entry) {
         static_cast<int64_t>(entry.sequence_id));
 
     // Try to process pending entries
-    ProcessPendingEntries();
+    process_pending_entries();
 
     return true;
 }
 
-std::string P2POpLogApplier::GetFailureReason() const {
+std::string P2POpLogApplier::get_failure_reason() const {
     std::lock_guard<std::mutex> lock(failure_mutex_);
     return failure_reason_;
 }
 
-bool P2POpLogApplier::HandleApplyFailure(const OpLogEntry& entry,
-                                         const char* reason) {
-    if (IsBestEffortOpLogEntry(entry)) {
+bool P2POpLogApplier::handle_apply_failure_(const OpLogEntry& entry,
+                                            const char* reason) {
+    if (is_best_effort_op_log_entry_(entry)) {
         HAMetricManager::instance().inc_oplog_best_effort_apply_skipped();
         LOG(ERROR) << "OpLogApplier: skipping best-effort entry after apply "
                       "failure"
@@ -308,7 +309,7 @@ bool P2POpLogApplier::HandleApplyFailure(const OpLogEntry& entry,
             return true;
         }
         expected_sequence_id_.store(entry.sequence_id + 1);
-        ProcessPendingEntries();
+        process_pending_entries();
         return true;
     }
 
@@ -328,29 +329,29 @@ bool P2POpLogApplier::HandleApplyFailure(const OpLogEntry& entry,
     return false;
 }
 
-size_t P2POpLogApplier::ApplyOpLogEntries(
+size_t P2POpLogApplier::apply_op_log_entries(
     const std::vector<OpLogEntry>& entries) {
     size_t applied_count = 0;
     for (const auto& entry : entries) {
-        if (ApplyOpLogEntry(entry) && entry.op_type != OpType_NOOP) {
+        if (apply_op_log_entry(entry) && entry.op_type != OP_TYPE_NOOP) {
             applied_count++;
         }
     }
     return applied_count;
 }
 
-uint64_t P2POpLogApplier::GetExpectedSequenceId() const {
+uint64_t P2POpLogApplier::get_expected_sequence_id() const {
     return expected_sequence_id_.load();
 }
 
-void P2POpLogApplier::Recover(uint64_t last_applied_sequence_id) {
+void P2POpLogApplier::recover(uint64_t last_applied_sequence_id) {
     expected_sequence_id_.store(last_applied_sequence_id + 1);
     LOG(INFO) << "OpLogApplier: recovered from sequence_id="
               << last_applied_sequence_id << ", expected_sequence_id set to="
               << expected_sequence_id_.load();
 }
 
-void P2POpLogApplier::ConfirmMissingSequenceIds(
+void P2POpLogApplier::confirm_missing_sequence_ids(
     const std::vector<uint64_t>& missing_sequence_ids) {
     std::lock_guard<std::mutex> lock(pending_mutex_);
     const uint64_t expected = expected_sequence_id_.load();
@@ -361,7 +362,7 @@ void P2POpLogApplier::ConfirmMissingSequenceIds(
     }
 }
 
-size_t P2POpLogApplier::ProcessPendingEntries() {
+size_t P2POpLogApplier::process_pending_entries() {
     if (!healthy_.load()) {
         return 0;
     }
@@ -404,7 +405,7 @@ size_t P2POpLogApplier::ProcessPendingEntries() {
                 VLOG(2) << "OpLogApplier: scheduling wait for missing "
                            "sequence_id="
                         << missing_seq << ", will request after "
-                        << kMissingEntryRequestSeconds << " seconds";
+                        << MISSING_ENTRY_REQUEST_SECONDS << " seconds";
                 break;
             }
 
@@ -414,7 +415,7 @@ size_t P2POpLogApplier::ProcessPendingEntries() {
 
             // Skip after timeout to avoid global stall (user requested
             // behavior).
-            if (waited.count() >= kMissingEntrySkipSeconds) {
+            if (waited.count() >= MISSING_ENTRY_SKIP_SECONDS) {
                 skipped_sequence_ids_[missing_seq] = now;
                 missing_sequence_ids_.erase(missing_seq);
                 expected_sequence_id_.store(missing_seq + 1);
@@ -427,7 +428,7 @@ size_t P2POpLogApplier::ProcessPendingEntries() {
             }
 
             // Best-effort request from etcd (before skip triggers).
-            if (waited.count() >= kMissingEntryRequestSeconds) {
+            if (waited.count() >= MISSING_ENTRY_REQUEST_SECONDS) {
                 missing_seq_to_request = missing_seq;
                 break;
             }
@@ -438,7 +439,7 @@ size_t P2POpLogApplier::ProcessPendingEntries() {
     // Request missing OpLog if needed (outside the lock to avoid deadlock)
     bool retrieved_missing = false;
     if (missing_seq_to_request > 0) {
-        retrieved_missing = RequestMissingOpLog(missing_seq_to_request);
+        retrieved_missing = request_missing_op_log_(missing_seq_to_request);
         if (retrieved_missing) {
             std::lock_guard<std::mutex> lock(pending_mutex_);
             missing_sequence_ids_.erase(missing_seq_to_request);
@@ -472,8 +473,8 @@ size_t P2POpLogApplier::ProcessPendingEntries() {
         }
 
         // Apply outside lock.
-        if (!ApplyOpLogEntryInternal(entry_copy)) {
-            if (IsBestEffortOpLogEntry(entry_copy)) {
+        if (!apply_op_log_entry_internal_(entry_copy)) {
+            if (is_best_effort_op_log_entry_(entry_copy)) {
                 HAMetricManager::instance()
                     .inc_oplog_best_effort_apply_skipped();
                 LOG(ERROR)
@@ -487,7 +488,7 @@ size_t P2POpLogApplier::ProcessPendingEntries() {
             LOG(ERROR) << "OpLogApplier: failed to apply pending entry"
                        << ", sequence_id=" << entry_copy.sequence_id
                        << ", op_type=" << static_cast<int>(entry_copy.op_type);
-            HandleApplyFailure(entry_copy, "pending operation apply failed");
+            handle_apply_failure_(entry_copy, "pending operation apply failed");
             std::lock_guard<std::mutex> lock(pending_mutex_);
             pending_entries_.emplace(entry_copy.sequence_id,
                                      std::move(entry_copy));
@@ -495,7 +496,7 @@ size_t P2POpLogApplier::ProcessPendingEntries() {
         }
 
         expected_sequence_id_.store(entry_copy.sequence_id + 1);
-        if (entry_copy.op_type == OpType_NOOP) {
+        if (entry_copy.op_type == OP_TYPE_NOOP) {
             HAMetricManager::instance().inc_oplog_applied_noop_entries();
         } else {
             HAMetricManager::instance().inc_oplog_applied_entries();
@@ -565,7 +566,7 @@ size_t P2POpLogApplier::ProcessPendingEntries() {
 }
 
 P2POpLogApplier::GapResolveResult
-P2POpLogApplier::TryResolveGapsOnceForPromotion(size_t max_ids) {
+P2POpLogApplier::try_resolve_gaps_once_for_promotion(size_t max_ids) {
     GapResolveResult r;
     if (oplog_store_ == nullptr) {
         return r;
@@ -596,7 +597,7 @@ P2POpLogApplier::TryResolveGapsOnceForPromotion(size_t max_ids) {
     std::vector<uint64_t> successfully_processed;
     for (uint64_t seq : gap_ids) {
         OpLogEntry e;
-        ErrorCode err = oplog_store_->ReadOpLog(seq, e);
+        ErrorCode err = oplog_store_->read_op_log(seq, e);
         if (err != ErrorCode::OK) {
             // Log failed gap for monitoring, but don't clear it so it can be
             // retried later.
@@ -607,13 +608,13 @@ P2POpLogApplier::TryResolveGapsOnceForPromotion(size_t max_ids) {
         r.fetched++;
 
         // Apply policy: only delete-like entries; drop publish ops.
-        if (IsLateSkippedDeleteLikeOpLogEntry(e)) {
-            if (!ApplyOpLogEntryInternal(e)) {
+        if (is_late_skipped_delete_like_op_log_entry_(e)) {
+            if (!apply_op_log_entry_internal_(e)) {
                 LOG(ERROR) << "Promotion gap resolve: failed to apply "
                               "delete-like seq="
                            << seq
                            << ", op_type=" << static_cast<int>(e.op_type);
-                (void)HandleApplyFailure(
+                (void)handle_apply_failure_(
                     e, "promotion gap delete-like apply failed");
                 continue;
             }
@@ -639,7 +640,7 @@ P2POpLogApplier::TryResolveGapsOnceForPromotion(size_t max_ids) {
     return r;
 }
 
-bool P2POpLogApplier::RequestMissingOpLog(uint64_t missing_seq_id) {
+bool P2POpLogApplier::request_missing_op_log_(uint64_t missing_seq_id) {
     HAMetricManager::instance().inc_oplog_gap_resolve_attempts();
 
     if (oplog_store_ == nullptr) {
@@ -649,7 +650,7 @@ bool P2POpLogApplier::RequestMissingOpLog(uint64_t missing_seq_id) {
     }
 
     OpLogEntry entry;
-    ErrorCode err = oplog_store_->ReadOpLog(missing_seq_id, entry);
+    ErrorCode err = oplog_store_->read_op_log(missing_seq_id, entry);
     if (err == ErrorCode::OPLOG_ENTRY_NOT_FOUND) {
         VLOG(2) << "OpLogApplier: missing OpLog entry not found in store, "
                    "sequence_id="
@@ -664,7 +665,7 @@ bool P2POpLogApplier::RequestMissingOpLog(uint64_t missing_seq_id) {
     }
 
     std::string size_reason;
-    if (!OpLogManager::ValidateEntrySize(entry, &size_reason)) {
+    if (!OpLogManager::validate_entry_size(entry, &size_reason)) {
         LOG(ERROR) << "OpLogApplier: missing entry size rejected, sequence_id="
                    << missing_seq_id << ", key=" << entry.object_key
                    << ", reason=" << size_reason;
@@ -672,7 +673,7 @@ bool P2POpLogApplier::RequestMissingOpLog(uint64_t missing_seq_id) {
     }
 
     // Verify checksum before adding to pending entries.
-    if (!OpLogManager::VerifyChecksum(entry)) {
+    if (!OpLogManager::verify_checksum(entry)) {
         LOG(ERROR) << "OpLogApplier: checksum mismatch for retrieved missing "
                       "entry, sequence_id="
                    << missing_seq_id << ", key=" << entry.object_key

@@ -42,12 +42,12 @@ class ClientRpcService {
     // After local callers have drained, wait for peer handlers and leases,
     // then close and drain the completion handlers. The listener stays alive
     // throughout this call so peers can return their operation tokens.
-    void Stop();
+    void stop();
 
     // Enable peer requests after local resources and runtime config are ready.
-    void SetReady() { ready_.store(true, std::memory_order_release); }
+    void set_ready() { ready_.store(true, std::memory_order_release); }
 
-    bool IsReady() const {
+    bool is_ready() const {
         return ready_.load(std::memory_order_acquire) &&
                normal_op_tracker_.is_running();
     }
@@ -63,7 +63,7 @@ class ClientRpcService {
      * 2. Look up the local replica and retain its block
      * 3. TransferEngine.submitTransfer(WRITE) to transfer data from B to A
      */
-    async_simple::coro::Lazy<tl::expected<void, ErrorCode>> ReadRemoteData(
+    async_simple::coro::Lazy<tl::expected<void, ErrorCode>> read_remote_data(
         const RemoteReadRequest& request);
 
     /**
@@ -73,33 +73,33 @@ class ClientRpcService {
      * @return UUID containing the route descriptor of the
      *         written replica, or ErrorCode
      */
-    async_simple::coro::Lazy<tl::expected<UUID, ErrorCode>> WriteRemoteData(
+    async_simple::coro::Lazy<tl::expected<UUID, ErrorCode>> write_remote_data(
         const RemoteWriteRequest& request);
 
     // Completion acknowledges local deletion, not asynchronous route delivery.
-    async_simple::coro::Lazy<tl::expected<void, ErrorCode>> RemoveRemoteData(
+    async_simple::coro::Lazy<tl::expected<void, ErrorCode>> remove_remote_data(
         const RemoteRemoveRequest& request);
-    async_simple::coro::Lazy<tl::expected<long, ErrorCode>> RemoveAllRemoteData(
-        const RemoteRemoveAllRequest& request);
     async_simple::coro::Lazy<tl::expected<long, ErrorCode>>
-    RemoveByRegexRemoteData(const RemoteRemoveByRegexRequest& request);
+    remove_all_remote_data(const RemoteRemoveAllRequest& request);
+    async_simple::coro::Lazy<tl::expected<long, ErrorCode>>
+    remove_by_regex_remote_data(const RemoteRemoveByRegexRequest& request);
 
-    tl::expected<PreWriteResponse, ErrorCode> PreWrite(
+    tl::expected<PreWriteResponse, ErrorCode> pre_write(
         const PreWriteRequest& request);
 
-    tl::expected<void, ErrorCode> WriteCommit(
+    tl::expected<void, ErrorCode> write_commit(
         const WriteCommitRequest& request);
 
-    tl::expected<void, ErrorCode> WriteRevoke(
+    tl::expected<void, ErrorCode> write_revoke(
         const WriteRevokeRequest& request);
 
-    tl::expected<PinKeyResponse, ErrorCode> PinKey(
+    tl::expected<PinKeyResponse, ErrorCode> pin_key(
         const PinKeyRequest& request);
 
-    tl::expected<void, ErrorCode> UnPinKey(const UnPinKeyRequest& request);
+    tl::expected<void, ErrorCode> un_pin_key(const UnPinKeyRequest& request);
 
    private:
-    void RecordPeerInflight(bool entering);
+    void record_peer_inflight_(bool entering);
 
    private:
     DataManager& data_manager_;  // Reference: owned by Client, same lifetime

@@ -88,12 +88,12 @@ class BlockPoolState {
     virtual ~BlockPoolState() = default;
 
     /** Called exactly once per allocation, by ~BlockAllocation. */
-    virtual tl::expected<void, ErrorCode> Free(PhysicalBlockId id) = 0;
+    virtual tl::expected<void, ErrorCode> free(PhysicalBlockId id) = 0;
     /** Borrowed; valid while an allocation for `id` is alive. */
-    virtual BlockDataHandle* Get(PhysicalBlockId id) const = 0;
-    virtual size_t Capacity() const = 0;
-    virtual size_t Usage() const = 0;
-    virtual BlockPoolCapabilities Capabilities() const = 0;
+    virtual BlockDataHandle* get(PhysicalBlockId id) const = 0;
+    virtual size_t capacity() const = 0;
+    virtual size_t usage() const = 0;
+    virtual BlockPoolCapabilities capabilities() const = 0;
 };
 
 /**
@@ -108,7 +108,7 @@ class BlockPool {
      * @return NO_AVAILABLE_HANDLE when out of space. The pool must have tried
      *         all of its own targets first; it must not evict to make room.
      */
-    virtual tl::expected<BlockAllocation, ErrorCode> Allocate(
+    virtual tl::expected<BlockAllocation, ErrorCode> allocate(
         size_t size, size_t alignment) = 0;
 
     /**
@@ -117,15 +117,15 @@ class BlockPool {
      * The normal path frees through ~BlockAllocation. Implementations must
      * detect an unknown id and a double free rather than corrupting state.
      */
-    virtual tl::expected<void, ErrorCode> Free(PhysicalBlockId id) = 0;
+    virtual tl::expected<void, ErrorCode> free(PhysicalBlockId id) = 0;
 
-    virtual BlockDataHandle* Get(PhysicalBlockId id) = 0;  // borrowed
-    virtual size_t Capacity() const = 0;
-    virtual size_t Usage() const = 0;
-    virtual BlockPoolCapabilities Capabilities() const = 0;
+    virtual BlockDataHandle* get(PhysicalBlockId id) = 0;  // borrowed
+    virtual size_t capacity() const = 0;
+    virtual size_t usage() const = 0;
+    virtual BlockPoolCapabilities capabilities() const = 0;
 
     /** Identity used in PhysicalBlockId::pool_id. */
-    virtual UUID Id() const = 0;
+    virtual UUID id() const = 0;
 };
 
 /**
@@ -142,16 +142,16 @@ class DramBlockPool final : public BlockPool {
                   std::shared_ptr<TransferEngine> transfer_engine);
     ~DramBlockPool() override;
 
-    tl::expected<void, ErrorCode> Init();
+    tl::expected<void, ErrorCode> init();
 
-    tl::expected<BlockAllocation, ErrorCode> Allocate(
+    tl::expected<BlockAllocation, ErrorCode> allocate(
         size_t size, size_t alignment) override;
-    tl::expected<void, ErrorCode> Free(PhysicalBlockId id) override;
-    BlockDataHandle* Get(PhysicalBlockId id) override;
-    size_t Capacity() const override;
-    size_t Usage() const override;
-    BlockPoolCapabilities Capabilities() const override;
-    UUID Id() const override;
+    tl::expected<void, ErrorCode> free(PhysicalBlockId id) override;
+    BlockDataHandle* get(PhysicalBlockId id) override;
+    size_t capacity() const override;
+    size_t usage() const override;
+    BlockPoolCapabilities capabilities() const override;
+    UUID id() const override;
 
    private:
     std::shared_ptr<BlockPoolState> state_;
@@ -172,16 +172,16 @@ class SSDBlockPool final : public BlockPool {
     explicit SSDBlockPool(const SSDBlockPoolConfig& config);
     ~SSDBlockPool() override;
 
-    tl::expected<void, ErrorCode> Init();
+    tl::expected<void, ErrorCode> init();
 
-    tl::expected<BlockAllocation, ErrorCode> Allocate(
+    tl::expected<BlockAllocation, ErrorCode> allocate(
         size_t size, size_t alignment) override;
-    tl::expected<void, ErrorCode> Free(PhysicalBlockId id) override;
-    BlockDataHandle* Get(PhysicalBlockId id) override;
-    size_t Capacity() const override;
-    size_t Usage() const override;
-    BlockPoolCapabilities Capabilities() const override;
-    UUID Id() const override;
+    tl::expected<void, ErrorCode> free(PhysicalBlockId id) override;
+    BlockDataHandle* get(PhysicalBlockId id) override;
+    size_t capacity() const override;
+    size_t usage() const override;
+    BlockPoolCapabilities capabilities() const override;
+    UUID id() const override;
 
    private:
     std::shared_ptr<BlockPoolState> state_;

@@ -5,7 +5,6 @@
 #include <optional>
 #include <vector>
 #include <span>
-#include <tuple>
 #include <ylt/util/tl/expected.hpp>
 
 #include "common/types.h"
@@ -31,13 +30,13 @@ class PyClient {
    public:
     virtual ~PyClient() = 0;
 
-    virtual int initAll(const std::string& protocol,
-                        const std::string& device_name,
-                        size_t mount_segment_size) = 0;
+    virtual int init_all(const std::string& protocol,
+                         const std::string& device_name,
+                         size_t mount_segment_size) = 0;
 
     virtual uint64_t alloc_from_mem_pool(size_t size) = 0;
 
-    virtual DeploymentMode deployment_mode() const = 0;
+    virtual DeploymentMode get_deployment_mode() const = 0;
 
     virtual int put(
         const std::string& key, std::span<const char> value,
@@ -87,10 +86,6 @@ class PyClient {
         const std::string& key,
         const std::optional<ReadConfig>& config = std::nullopt) = 0;
 
-    virtual std::tuple<uint64_t, size_t> get_buffer_info(
-        const std::string& key,
-        const std::optional<ReadConfig>& config = std::nullopt) = 0;
-
     virtual std::vector<std::shared_ptr<BufferHandle>> batch_get_buffer(
         const std::vector<std::string>& keys,
         const std::optional<ReadConfig>& config = std::nullopt) = 0;
@@ -108,27 +103,28 @@ class PyClient {
 
     virtual int remove(const std::string& key, bool force = false) = 0;
 
-    virtual long removeByRegex(const std::string& str, bool force = false) = 0;
+    virtual long remove_by_regex(const std::string& str,
+                                 bool force = false) = 0;
 
-    virtual long removeAll(bool force = false) = 0;
+    virtual long remove_all(bool force = false) = 0;
 
-    virtual long removeAllLocal() = 0;
+    virtual long remove_all_local() = 0;
 
-    virtual int removeLocal(const std::string& key) = 0;
+    virtual int remove_local(const std::string& key) = 0;
 
-    virtual int isExist(const std::string& key) = 0;
+    virtual int is_exist(const std::string& key) = 0;
 
-    virtual std::vector<int> batchIsExist(
+    virtual std::vector<int> batch_is_exist(
         const std::vector<std::string>& keys) = 0;
 
-    virtual int64_t getSize(const std::string& key) = 0;
+    virtual int64_t get_size(const std::string& key) = 0;
 
     virtual std::map<std::string, std::vector<ObjectDescriptor>>
     batch_get_replica_desc(const std::vector<std::string>& keys) = 0;
     virtual std::vector<ObjectDescriptor> get_replica_desc(
         const std::string& key) = 0;
 
-    virtual int tearDownAll() = 0;
+    virtual int tear_down_all() = 0;
 
     virtual bool is_initialized() const = 0;
 };

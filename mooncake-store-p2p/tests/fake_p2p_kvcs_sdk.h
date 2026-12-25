@@ -12,7 +12,7 @@
 
 namespace mooncake::test {
 
-enum BatchOp { kGet, kPut, kQuery };
+enum BatchOp { GET, PUT, QUERY };
 
 struct KvcsConstructorConfig {
     int max_keys_per_batch;

@@ -37,23 +37,23 @@ YLT_REFL(P2PStandbyRouteEntry, object_size, locations, last_sequence_id);
 /** @brief P2P-only standby state for clients, segments and routes. */
 class P2PStandbyMetadataStore final {
    public:
-    bool PublishRoute(const std::string& key, const P2PRouteLocation& location,
-                      uint64_t object_size, uint64_t sequence_id);
-    void WithdrawRoute(const std::string& key,
-                       const P2PRouteLocation& location);
+    bool publish_route(const std::string& key, const P2PRouteLocation& location,
+                       uint64_t object_size, uint64_t sequence_id);
+    void withdraw_route(const std::string& key,
+                        const P2PRouteLocation& location);
 
     /// Register or update a client.
-    void RegisterClient(const UUID& client_id, const std::string& ip_address,
-                        uint16_t rpc_port,
-                        const std::vector<P2PSegment>& segments);
+    void register_client(const UUID& client_id, const std::string& ip_address,
+                         uint16_t rpc_port,
+                         const std::vector<P2PSegment>& segments);
 
     /// Unregister a client.
     /// Also removes all replicas owned by this client from their objects
     /// (cascade delete).
-    void UnregisterClient(const UUID& client_id);
-    void MountSegment(const UUID& client_id, const P2PSegment& segment);
-    void UnmountSegment(const P2PRouteLocation& location);
-    void RemoveAllMetadata();
+    void unregister_client(const UUID& client_id);
+    void mount_segment(const UUID& client_id, const P2PSegment& segment);
+    void unmount_segment(const P2PRouteLocation& location);
+    void remove_all_metadata();
 
     // ========================================================================
     // Export for Promotion
@@ -68,31 +68,31 @@ class P2PStandbyMetadataStore final {
             clients;
     };
 
-    ExportedMetadata ExportMetadata() const;
-    void RestoreMetadata(ExportedMetadata metadata);
+    ExportedMetadata export_metadata() const;
+    void restore_metadata(ExportedMetadata metadata);
 
-    std::vector<std::string> ListRouteKeys() const;
-    std::vector<UUID> ListClientIds() const;
-    std::optional<P2PStandbyClientInfo> GetClientInfo(
+    std::vector<std::string> list_route_keys() const;
+    std::vector<UUID> list_client_ids() const;
+    std::optional<P2PStandbyClientInfo> get_client_info(
         const UUID& client_id) const;
-    std::optional<P2PStandbyRouteEntry> GetRoute(const std::string& key) const;
-    bool RouteExists(const std::string& key) const;
-    size_t GetRouteKeyCount() const;
-    void RestoreRoute(const std::string& key,
-                      const P2PStandbyRouteEntry& route);
+    std::optional<P2PStandbyRouteEntry> get_route(const std::string& key) const;
+    bool route_exists(const std::string& key) const;
+    size_t get_route_key_count() const;
+    void restore_route(const std::string& key,
+                       const P2PStandbyRouteEntry& route);
 
     // ========================================================================
     // Query helpers
     // ========================================================================
 
     /// Get all routes. For testing/diagnostics only.
-    std::unordered_map<std::string, P2PStandbyRouteEntry> GetRoutes() const;
+    std::unordered_map<std::string, P2PStandbyRouteEntry> get_routes() const;
     /// Get all clients. For testing/diagnostics only.
     std::unordered_map<UUID, P2PStandbyClientInfo, boost::hash<UUID>>
-    GetClients() const;
+    get_clients() const;
 
    private:
-    void RemoveLocationLocked(const P2PRouteLocation& location);
+    void remove_location_locked_(const P2PRouteLocation& location);
 
     std::unordered_map<std::string, P2PStandbyRouteEntry> routes_;
     std::unordered_map<UUID, P2PStandbyClientInfo, boost::hash<UUID>> clients_;

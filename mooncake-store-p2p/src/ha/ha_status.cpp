@@ -13,12 +13,12 @@ namespace mooncake {
 
 namespace {
 
-constexpr auto kElectionWindow = std::chrono::seconds(300);
-constexpr int kElectionChangeThreshold = 3;
-constexpr size_t kOpLogQueuePressurePercent = 80;
-constexpr uint64_t kOpLogLagGrowthMinEntries = 1000;
-constexpr auto kOpLogLagGrowthDuration = std::chrono::seconds(30);
-constexpr uint64_t kOpLogTrimRiskThresholdPercent = 10;
+constexpr auto ELECTION_WINDOW = std::chrono::seconds(300);
+constexpr int ELECTION_CHANGE_THRESHOLD = 3;
+constexpr size_t OP_LOG_QUEUE_PRESSURE_PERCENT = 80;
+constexpr uint64_t OP_LOG_LAG_GROWTH_MIN_ENTRIES = 1000;
+constexpr auto OP_LOG_LAG_GROWTH_DURATION = std::chrono::seconds(30);
+constexpr uint64_t OP_LOG_TRIM_RISK_THRESHOLD_PERCENT = 10;
 
 uint64_t CeilPercent(uint64_t value, uint64_t percent) {
     return value / 100 * percent + ((value % 100) * percent + 99) / 100;
@@ -189,9 +189,9 @@ HAStatusManager& HAStatusManager::instance() {
     return manager;
 }
 
-HAStatusManager::HAStatusManager() { TouchLocked(); }
+HAStatusManager::HAStatusManager() { touch_locked_(); }
 
-void HAStatusManager::Reset() {
+void HAStatusManager::reset() {
     std::lock_guard<std::mutex> lock(mutex_);
     status_ = HAStatusSnapshot{};
     master_view_refreshed_at_ms_ = 0;
@@ -206,10 +206,10 @@ void HAStatusManager::Reset() {
     status_.oplog_pending_writes = 0;
     oplog_latest_stall_timeout_sec_ = 10;
     oplog_catchup_stall_timeout_sec_ = 10;
-    TouchLocked();
+    touch_locked_();
 }
 
-void HAStatusManager::SetElectionReadinessBlocked(
+void HAStatusManager::set_election_readiness_blocked(
     bool blocked, uint64_t applied_sequence_id,
     std::optional<uint64_t> latest_sequence_id, uint64_t max_lag_entries) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -219,7 +219,7 @@ void HAStatusManager::SetElectionReadinessBlocked(
                 : ElectionReadiness{};
 }
 
-void HAStatusManager::Configure(bool ha_enabled, std::string cluster_id,
+void HAStatusManager::configure(bool ha_enabled, std::string cluster_id,
                                 std::string local_endpoint,
                                 uint32_t oplog_latest_stall_timeout_sec,
                                 uint32_t oplog_catchup_stall_timeout_sec) {
@@ -248,10 +248,10 @@ void HAStatusManager::Configure(bool ha_enabled, std::string cluster_id,
         status_.role = "disabled";
         status_.state = "disabled";
     }
-    TouchLocked();
+    touch_locked_();
 }
 
-void HAStatusManager::SetRoleState(std::string role, std::string state) {
+void HAStatusManager::set_role_state(std::string role, std::string state) {
     bool changed = false;
     std::string old_role;
     std::string old_state;
@@ -284,7 +284,7 @@ void HAStatusManager::SetRoleState(std::string role, std::string state) {
     }
     status_.role = std::move(role);
     status_.state = std::move(state);
-    TouchLocked();
+    touch_locked_();
     if (changed && status_.ha_enabled) {
         LOG(INFO) << "HA status transition: role=" << old_role
                   << ", state=" << old_state << " -> role=" << new_role
@@ -292,27 +292,27 @@ void HAStatusManager::SetRoleState(std::string role, std::string state) {
     }
 }
 
-void HAStatusManager::SetInstanceId(std::string instance_id) {
+void HAStatusManager::set_instance_id(std::string instance_id) {
     std::lock_guard<std::mutex> lock(mutex_);
     status_.instance_id = std::move(instance_id);
-    TouchLocked();
+    touch_locked_();
 }
 
-void HAStatusManager::SetLeader(std::string leader_endpoint, uint64_t epoch) {
+void HAStatusManager::set_leader(std::string leader_endpoint, uint64_t epoch) {
     std::lock_guard<std::mutex> lock(mutex_);
-    ObserveLeaderLocked(leader_endpoint, epoch);
+    observe_leader_locked_(leader_endpoint, epoch);
     status_.leader_endpoint = leader_endpoint;
     status_.epoch = epoch;
     status_.master_view_address = std::move(leader_endpoint);
     status_.master_view_epoch = epoch;
-    TouchLocked();
+    touch_locked_();
 }
 
-void HAStatusManager::SetMasterView(std::string address, uint64_t epoch,
-                                    int64_t timestamp_ms, int64_t ttl_sec,
-                                    std::string instance_id) {
+void HAStatusManager::set_master_view(std::string address, uint64_t epoch,
+                                      int64_t timestamp_ms, int64_t ttl_sec,
+                                      std::string instance_id) {
     std::lock_guard<std::mutex> lock(mutex_);
-    ObserveLeaderLocked(address, epoch);
+    observe_leader_locked_(address, epoch);
     status_.leader_endpoint = address;
     status_.epoch = epoch;
     status_.master_view_address = std::move(address);
@@ -320,56 +320,56 @@ void HAStatusManager::SetMasterView(std::string address, uint64_t epoch,
     status_.master_view_timestamp_ms = timestamp_ms;
     status_.master_view_ttl_sec = ttl_sec;
     status_.master_view_instance_id = std::move(instance_id);
-    master_view_refreshed_at_ms_ = NowMs();
-    TouchLocked();
+    master_view_refreshed_at_ms_ = now_ms_();
+    touch_locked_();
 }
 
-void HAStatusManager::MarkMasterViewRefreshed() {
+void HAStatusManager::mark_master_view_refreshed() {
     std::lock_guard<std::mutex> lock(mutex_);
     // Only refresh an active view; avoids carrying a stale refresh base for a
     // non-existent leader.
     if (status_.master_view_ttl_sec > 0) {
-        master_view_refreshed_at_ms_ = NowMs();
-        TouchLocked();
+        master_view_refreshed_at_ms_ = now_ms_();
+        touch_locked_();
     }
 }
 
-void HAStatusManager::ObserveLeaderLocked(const std::string& address,
-                                          uint64_t epoch) {
+void HAStatusManager::observe_leader_locked_(const std::string& address,
+                                             uint64_t epoch) {
     if (!status_.ha_enabled || address.empty() || epoch <= election_.epoch) {
         return;
     }
     const auto now = std::chrono::steady_clock::now();
     while (!election_.changes.empty() &&
-           now - election_.changes.front() >= kElectionWindow) {
+           now - election_.changes.front() >= ELECTION_WINDOW) {
         election_.changes.pop_front();
     }
     if (election_.epoch != 0) {
         election_.changes.push_back(now);
-        election_.last_change_ms = NowMs();
+        election_.last_change_ms = now_ms_();
     }
     election_.epoch = epoch;
     election_.leader = address;
-    if (auto issue = ElectionUnstableMessageLocked(); !issue.empty()) {
+    if (auto issue = election_unstable_message_locked_(); !issue.empty()) {
         // Election paths already log causes; only add a sampled aggregate.
         LOG_EVERY_N(WARNING, 30) << "HA election unstable: " << issue;
     }
 }
 
-std::string HAStatusManager::ElectionUnstableMessageLocked() const {
-    const auto cutoff = std::chrono::steady_clock::now() - kElectionWindow;
+std::string HAStatusManager::election_unstable_message_locked_() const {
+    const auto cutoff = std::chrono::steady_clock::now() - ELECTION_WINDOW;
     const auto changes = std::count_if(
         election_.changes.begin(), election_.changes.end(),
         [cutoff](const auto& changed_at) { return changed_at > cutoff; });
-    if (changes < kElectionChangeThreshold) return {};
-    return "window_sec=" + std::to_string(kElectionWindow.count()) +
+    if (changes < ELECTION_CHANGE_THRESHOLD) return {};
+    return "window_sec=" + std::to_string(ELECTION_WINDOW.count()) +
            ", changes=" + std::to_string(changes) +
            ", last_change_ms=" + std::to_string(election_.last_change_ms) +
            ", leader=" + election_.leader +
            ", epoch=" + std::to_string(election_.epoch);
 }
 
-std::string HAStatusManager::MasterViewMismatchMessageLocked() const {
+std::string HAStatusManager::master_view_mismatch_message_locked_() const {
     if (!status_.ha_enabled || status_.role != "primary" ||
         status_.state != "RUNNING" || status_.local_endpoint.empty()) {
         return {};
@@ -402,7 +402,7 @@ std::string HAStatusManager::MasterViewMismatchMessageLocked() const {
            ", view_epoch=" + std::to_string(status_.master_view_epoch);
 }
 
-std::string HAStatusManager::MasterViewLeaseExpiredMessageLocked() const {
+std::string HAStatusManager::master_view_lease_expired_message_locked_() const {
     if (!status_.ha_enabled || status_.role != "primary" ||
         status_.state != "RUNNING") {
         return {};
@@ -416,13 +416,13 @@ std::string HAStatusManager::MasterViewLeaseExpiredMessageLocked() const {
     if (status_.master_view_ttl_sec <= 0 || master_view_refreshed_at_ms_ <= 0) {
         return {};
     }
-    const auto now_ms = NowMs();
+    const auto now_ms = now_ms_();
     const int64_t expires_in_ms = master_view_refreshed_at_ms_ +
                                   status_.master_view_ttl_sec * 1000 - now_ms;
     // Grace below zero absorbs short clock jitter; normal renewals keep the
     // value comfortably positive because heartbeat < ttl.
-    constexpr int64_t kGraceMs = 1000;
-    if (expires_in_ms > -kGraceMs) {
+    constexpr int64_t GRACE_MS = 1000;
+    if (expires_in_ms > -GRACE_MS) {
         return {};
     }
     return "primary master_view lease expired: expires_in_ms=" +
@@ -435,7 +435,7 @@ std::string HAStatusManager::MasterViewLeaseExpiredMessageLocked() const {
            ", view_epoch=" + std::to_string(status_.master_view_epoch);
 }
 
-std::string HAStatusManager::StandbyBehindTrimMessageLocked() const {
+std::string HAStatusManager::standby_behind_trim_message_locked_() const {
     if (!status_.ha_enabled || status_.role != "standby" ||
         status_.state != "WATCHING" || status_.trimmed_sequence_id == 0 ||
         status_.applied_sequence_id >= status_.trimmed_sequence_id) {
@@ -451,7 +451,7 @@ std::string HAStatusManager::StandbyBehindTrimMessageLocked() const {
            ", action=snapshot_resync_required";
 }
 
-std::string HAStatusManager::OpLogTrimRiskMessageLocked() const {
+std::string HAStatusManager::op_log_trim_risk_message_locked_() const {
     if (!status_.ha_enabled || status_.role != "standby" ||
         status_.state != "WATCHING" || status_.trimmed_sequence_id == 0 ||
         status_.applied_sequence_id < status_.trimmed_sequence_id ||
@@ -463,7 +463,7 @@ std::string HAStatusManager::OpLogTrimRiskMessageLocked() const {
     const uint64_t retained_window =
         status_.latest_sequence_id - status_.trimmed_sequence_id;
     const uint64_t threshold =
-        CeilPercent(retained_window, kOpLogTrimRiskThresholdPercent);
+        CeilPercent(retained_window, OP_LOG_TRIM_RISK_THRESHOLD_PERCENT);
     if (trim_headroom > threshold) {
         return {};
     }
@@ -477,10 +477,11 @@ std::string HAStatusManager::OpLogTrimRiskMessageLocked() const {
            ", oplog_trim_headroom=" + std::to_string(trim_headroom) +
            ", oplog_retained_window=" + std::to_string(retained_window) +
            ", threshold_percent=" +
-           std::to_string(kOpLogTrimRiskThresholdPercent);
+           std::to_string(OP_LOG_TRIM_RISK_THRESHOLD_PERCENT);
 }
 
-std::string HAStatusManager::StandbySnapshotInsufficientMessageLocked() const {
+std::string HAStatusManager::standby_snapshot_insufficient_message_locked_()
+    const {
     if (!status_.ha_enabled || status_.role != "primary" ||
         status_.state != "RUNNING" || standby_snapshot_.required == 0 ||
         standby_snapshot_.available >= standby_snapshot_.required) {
@@ -495,21 +496,21 @@ std::string HAStatusManager::StandbySnapshotInsufficientMessageLocked() const {
            ", action=ensure_standby_snapshot_source";
 }
 
-void HAStatusManager::SetSnapshotReady(bool snapshot_ready) {
+void HAStatusManager::set_snapshot_ready(bool snapshot_ready) {
     std::lock_guard<std::mutex> lock(mutex_);
     status_.snapshot_ready = snapshot_ready;
-    TouchLocked();
+    touch_locked_();
 }
 
-void HAStatusManager::SetStandbySnapshotAvailability(uint32_t available,
-                                                     uint32_t required) {
+void HAStatusManager::set_standby_snapshot_availability(uint32_t available,
+                                                        uint32_t required) {
     std::lock_guard<std::mutex> lock(mutex_);
     standby_snapshot_.available = available;
     standby_snapshot_.required = required;
-    TouchLocked();
+    touch_locked_();
 }
 
-void HAStatusManager::SetOpLogProgress(
+void HAStatusManager::set_op_log_progress(
     uint64_t applied_sequence_id, std::optional<uint64_t> latest_sequence_id,
     uint64_t trimmed_sequence_id, uint64_t gc_cursor_sequence_id) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -556,32 +557,32 @@ void HAStatusManager::SetOpLogProgress(
     // latest assigned sequence, which can differ from Redis's persisted latest.
     HAMetricManager::instance().set_oplog_applied_sequence_id(
         static_cast<int64_t>(applied_sequence_id));
-    TouchLocked();
+    touch_locked_();
 }
 
-void HAStatusManager::SetLastError(std::string error) {
+void HAStatusManager::set_last_error(std::string error) {
     std::lock_guard<std::mutex> lock(mutex_);
     status_.last_error = std::move(error);
-    TouchLocked();
+    touch_locked_();
 }
 
-void HAStatusManager::ClearLastError() {
+void HAStatusManager::clear_last_error() {
     std::lock_guard<std::mutex> lock(mutex_);
     status_.last_error.clear();
-    TouchLocked();
+    touch_locked_();
 }
 
-void HAStatusManager::ClearLastErrorIfPrefix(std::string prefix) {
+void HAStatusManager::clear_last_error_if_prefix(std::string prefix) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (status_.last_error.rfind(prefix, 0) != 0) {
         return;
     }
     status_.last_error.clear();
-    TouchLocked();
+    touch_locked_();
 }
 
-void HAStatusManager::RecordRegistryHeartbeat(ErrorCode result,
-                                              std::string error) {
+void HAStatusManager::record_registry_heartbeat(ErrorCode result,
+                                                std::string error) {
     bool recovered = false;
     std::lock_guard<std::mutex> lock(mutex_);
     if (result == ErrorCode::OK) {
@@ -589,7 +590,7 @@ void HAStatusManager::RecordRegistryHeartbeat(ErrorCode result,
         recovered = !status_.registry_heartbeat_ok &&
                     status_.registry_heartbeat_last_failure_ms > 0;
         status_.registry_heartbeat_ok = true;
-        status_.registry_heartbeat_last_success_ms = NowMs();
+        status_.registry_heartbeat_last_success_ms = now_ms_();
         if (status_.last_error == status_.registry_heartbeat_last_error) {
             status_.last_error.clear();
         }
@@ -597,22 +598,22 @@ void HAStatusManager::RecordRegistryHeartbeat(ErrorCode result,
     } else {
         doctor_issues_["REGISTRY_HEARTBEAT_FAILED"] = error;
         status_.registry_heartbeat_ok = false;
-        status_.registry_heartbeat_last_failure_ms = NowMs();
+        status_.registry_heartbeat_last_failure_ms = now_ms_();
         status_.registry_heartbeat_last_error = std::move(error);
         status_.last_error = status_.registry_heartbeat_last_error;
     }
-    TouchLocked();
+    touch_locked_();
     // The heartbeat drives aggregate stall logging; HTTP diagnosis evaluates
     // the cached timer independently and does not need this background loop.
-    if (auto stall = OpLogLatestStallMessageLocked(); !stall.empty()) {
+    if (auto stall = op_log_latest_stall_message_locked_(); !stall.empty()) {
         LOG_EVERY_N(WARNING, 30)
             << "OpLog latest stalled: " << stall << ", sample_every_n=30";
     }
-    if (auto stall = OpLogCatchUpStallMessageLocked(); !stall.empty()) {
+    if (auto stall = op_log_catch_up_stall_message_locked_(); !stall.empty()) {
         LOG_EVERY_N(WARNING, 30)
             << "OpLog catch-up stalled: " << stall << ", sample_every_n=30";
     }
-    if (auto issue = OpLogLagGrowingMessageLocked(); !issue.empty()) {
+    if (auto issue = op_log_lag_growing_message_locked_(); !issue.empty()) {
         LOG_EVERY_N(WARNING, 30)
             << "OpLog lag growing: " << issue << ", sample_every_n=30";
     }
@@ -623,18 +624,18 @@ void HAStatusManager::RecordRegistryHeartbeat(ErrorCode result,
     }
 }
 
-HAStatusSnapshot HAStatusManager::Snapshot() const {
+HAStatusSnapshot HAStatusManager::snapshot() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return BuildSnapshotLocked(NowMs());
+    return build_snapshot_locked_(now_ms_());
 }
 
-std::string HAStatusManager::SerializeJson() const {
+std::string HAStatusManager::serialize_json() const {
     std::string json;
-    struct_json::to_json(Snapshot(), json);
+    struct_json::to_json(snapshot(), json);
     return json;
 }
 
-void HAStatusManager::SetDoctorIssue(std::string code, std::string message) {
+void HAStatusManager::set_doctor_issue(std::string code, std::string message) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (message.empty()) {
         doctor_issues_.erase(code);
@@ -643,7 +644,7 @@ void HAStatusManager::SetDoctorIssue(std::string code, std::string message) {
     }
 }
 
-void HAStatusManager::ClearDoctorIssues(bool preserve_stepdown_drain) {
+void HAStatusManager::clear_doctor_issues(bool preserve_stepdown_drain) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto stepdown_drain = doctor_issues_.extract("OPLOG_DRAIN_INCOMPLETE");
     doctor_issues_.clear();
@@ -658,10 +659,9 @@ void HAStatusManager::ClearDoctorIssues(bool preserve_stepdown_drain) {
     status_.oplog_pending_writes = 0;
 }
 
-void HAStatusManager::RecordOpLogPendingRejection(uint64_t sequence_id,
-                                                  uint64_t expected_sequence_id,
-                                                  size_t pending,
-                                                  size_t capacity) {
+void HAStatusManager::record_op_log_pending_rejection(
+    uint64_t sequence_id, uint64_t expected_sequence_id, size_t pending,
+    size_t capacity) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!status_.ha_enabled) {
         return;
@@ -675,20 +675,21 @@ void HAStatusManager::RecordOpLogPendingRejection(uint64_t sequence_id,
             ", action=verify_replay_before_promotion");
 }
 
-void HAStatusManager::ResetOpLogLagGrowth() {
+void HAStatusManager::reset_op_log_lag_growth() {
     std::lock_guard<std::mutex> lock(mutex_);
     oplog_lag_growth_ = {};
 }
 
-void HAStatusManager::SetOpLogWriterRunning(bool running) {
+void HAStatusManager::set_op_log_writer_running(bool running) {
     std::lock_guard<std::mutex> lock(mutex_);
     oplog_writer_ = {};
     oplog_writer_.running = running;
     status_.oplog_pending_writes = 0;
 }
 
-void HAStatusManager::SetOpLogWriteProgress(uint64_t committed_sequence_id,
-                                            size_t pending, size_t capacity) {
+void HAStatusManager::set_op_log_write_progress(uint64_t committed_sequence_id,
+                                                size_t pending,
+                                                size_t capacity) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!oplog_writer_.running) return;
     status_.oplog_pending_writes = static_cast<uint64_t>(pending);
@@ -703,16 +704,16 @@ void HAStatusManager::SetOpLogWriteProgress(uint64_t committed_sequence_id,
     oplog_writer_.capacity = capacity;
 }
 
-void HAStatusManager::SetOpLogPollSuccess() {
+void HAStatusManager::set_op_log_poll_success() {
     std::lock_guard<std::mutex> lock(mutex_);
     oplog_poll_.last_success_at = std::chrono::steady_clock::now();
-    oplog_poll_.last_success_ms = NowMs();
+    oplog_poll_.last_success_ms = now_ms_();
     status_.oplog_last_successful_poll_timestamp_ms =
         oplog_poll_.last_success_ms;
-    TouchLocked();
+    touch_locked_();
 }
 
-std::string HAStatusManager::OpLogLatestStallMessageLocked() const {
+std::string HAStatusManager::op_log_latest_stall_message_locked_() const {
     if (!status_.ha_enabled || !oplog_writer_.stalled_since ||
         oplog_latest_stall_timeout_sec_ == 0) {
         return {};
@@ -730,7 +731,7 @@ std::string HAStatusManager::OpLogLatestStallMessageLocked() const {
                    .count());
 }
 
-std::string HAStatusManager::OpLogCatchUpStallMessageLocked() const {
+std::string HAStatusManager::op_log_catch_up_stall_message_locked_() const {
     if (!status_.ha_enabled || !oplog_catchup_.stalled_since ||
         oplog_catchup_stall_timeout_sec_ == 0) {
         return {};
@@ -751,18 +752,18 @@ std::string HAStatusManager::OpLogCatchUpStallMessageLocked() const {
                    .count());
 }
 
-std::string HAStatusManager::OpLogLagGrowingMessageLocked() const {
+std::string HAStatusManager::op_log_lag_growing_message_locked_() const {
     if (!status_.ha_enabled || status_.role != "standby" ||
         status_.state != "WATCHING" || !status_.oplog_latest_read_ok ||
         !oplog_lag_growth_.since ||
         status_.oplog_lag < oplog_lag_growth_.baseline_lag ||
         status_.oplog_lag - oplog_lag_growth_.baseline_lag <
-            kOpLogLagGrowthMinEntries) {
+            OP_LOG_LAG_GROWTH_MIN_ENTRIES) {
         return {};
     }
     const auto elapsed =
         oplog_lag_growth_.last_observed_at - *oplog_lag_growth_.since;
-    if (elapsed < kOpLogLagGrowthDuration) {
+    if (elapsed < OP_LOG_LAG_GROWTH_DURATION) {
         return {};
     }
     return "baseline_lag=" + std::to_string(oplog_lag_growth_.baseline_lag) +
@@ -774,7 +775,7 @@ std::string HAStatusManager::OpLogLagGrowingMessageLocked() const {
                    .count());
 }
 
-std::string HAStatusManager::OpLogQueuePressureMessageLocked() const {
+std::string HAStatusManager::op_log_queue_pressure_message_locked_() const {
     if (!status_.ha_enabled || status_.role != "primary" ||
         status_.state != "RUNNING" || !oplog_writer_.running ||
         oplog_writer_.capacity == 0 || oplog_writer_.pending == 0) {
@@ -782,16 +783,17 @@ std::string HAStatusManager::OpLogQueuePressureMessageLocked() const {
     }
     const size_t usage_percent =
         oplog_writer_.pending * 100 / oplog_writer_.capacity;
-    if (usage_percent < kOpLogQueuePressurePercent) {
+    if (usage_percent < OP_LOG_QUEUE_PRESSURE_PERCENT) {
         return {};
     }
     return "pending=" + std::to_string(oplog_writer_.pending) +
            ", capacity=" + std::to_string(oplog_writer_.capacity) +
            ", usage_percent=" + std::to_string(usage_percent) +
-           ", threshold_percent=" + std::to_string(kOpLogQueuePressurePercent);
+           ", threshold_percent=" +
+           std::to_string(OP_LOG_QUEUE_PRESSURE_PERCENT);
 }
 
-std::string HAStatusManager::OpLogPollStaleMessageLocked() const {
+std::string HAStatusManager::op_log_poll_stale_message_locked_() const {
     if (!status_.ha_enabled || status_.role != "standby" ||
         status_.state != "WATCHING" || oplog_catchup_stall_timeout_sec_ == 0 ||
         !oplog_poll_.last_success_at ||
@@ -811,14 +813,16 @@ std::string HAStatusManager::OpLogPollStaleMessageLocked() const {
            ", timeout_sec=" + std::to_string(oplog_catchup_stall_timeout_sec_);
 }
 
-HADoctorReport HAStatusManager::GetDoctorReport() const {
+HADoctorReport HAStatusManager::get_doctor_report() const {
     HADoctorReport report;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        const auto now_ms = NowMs();
-        report.status = MakeDoctorStatus(BuildSnapshotLocked(now_ms), now_ms);
+        const auto now_ms = now_ms_();
+        report.status =
+            MakeDoctorStatus(build_snapshot_locked_(now_ms), now_ms);
         if (status_.ha_enabled) {
-            if (auto issue = ElectionUnstableMessageLocked(); !issue.empty()) {
+            if (auto issue = election_unstable_message_locked_();
+                !issue.empty()) {
                 report.issues.push_back(
                     MakeDoctorIssue("ELECTION_UNSTABLE", std::move(issue)));
             }
@@ -852,25 +856,26 @@ HADoctorReport HAStatusManager::GetDoctorReport() const {
                 report.issues.push_back(MakeDoctorIssue(
                     "ELECTION_READINESS_BLOCKED", std::move(message)));
             }
-            if (auto issue = MasterViewMismatchMessageLocked();
+            if (auto issue = master_view_mismatch_message_locked_();
                 !issue.empty()) {
                 report.issues.push_back(
                     MakeDoctorIssue("MASTER_VIEW_MISMATCH", std::move(issue)));
             }
-            if (auto issue = MasterViewLeaseExpiredMessageLocked();
+            if (auto issue = master_view_lease_expired_message_locked_();
                 !issue.empty()) {
                 report.issues.push_back(MakeDoctorIssue(
                     "MASTER_VIEW_LEASE_EXPIRED", std::move(issue)));
             }
-            if (auto issue = StandbySnapshotInsufficientMessageLocked();
+            if (auto issue = standby_snapshot_insufficient_message_locked_();
                 !issue.empty()) {
                 report.issues.push_back(MakeDoctorIssue(
                     "STANDBY_SNAPSHOT_INSUFFICIENT", std::move(issue)));
             }
-            if (auto issue = StandbyBehindTrimMessageLocked(); !issue.empty()) {
+            if (auto issue = standby_behind_trim_message_locked_();
+                !issue.empty()) {
                 report.issues.push_back(
                     MakeDoctorIssue("STANDBY_BEHIND_TRIM", std::move(issue)));
-            } else if (auto issue = OpLogTrimRiskMessageLocked();
+            } else if (auto issue = op_log_trim_risk_message_locked_();
                        !issue.empty()) {
                 report.issues.push_back(
                     MakeDoctorIssue("OPLOG_TRIM_RISK", std::move(issue)));
@@ -884,24 +889,28 @@ HADoctorReport HAStatusManager::GetDoctorReport() const {
                 }
                 report.issues.push_back(MakeDoctorIssue(code, message));
             }
-            if (auto issue = OpLogQueuePressureMessageLocked();
+            if (auto issue = op_log_queue_pressure_message_locked_();
                 !issue.empty()) {
                 report.issues.push_back(
                     MakeDoctorIssue("OPLOG_QUEUE_PRESSURE", std::move(issue)));
             }
-            if (auto stall = OpLogLatestStallMessageLocked(); !stall.empty()) {
+            if (auto stall = op_log_latest_stall_message_locked_();
+                !stall.empty()) {
                 report.issues.push_back(
                     MakeDoctorIssue("OPLOG_LATEST_STALLED", std::move(stall)));
             }
-            if (auto stall = OpLogCatchUpStallMessageLocked(); !stall.empty()) {
+            if (auto stall = op_log_catch_up_stall_message_locked_();
+                !stall.empty()) {
                 report.issues.push_back(
                     MakeDoctorIssue("OPLOG_CATCHUP_STALLED", std::move(stall)));
             }
-            if (auto issue = OpLogLagGrowingMessageLocked(); !issue.empty()) {
+            if (auto issue = op_log_lag_growing_message_locked_();
+                !issue.empty()) {
                 report.issues.push_back(
                     MakeDoctorIssue("OPLOG_LAG_GROWING", std::move(issue)));
             }
-            if (auto issue = OpLogPollStaleMessageLocked(); !issue.empty()) {
+            if (auto issue = op_log_poll_stale_message_locked_();
+                !issue.empty()) {
                 report.issues.push_back(
                     MakeDoctorIssue("OPLOG_POLL_STALE", std::move(issue)));
             }
@@ -926,19 +935,19 @@ HADoctorReport HAStatusManager::GetDoctorReport() const {
     return report;
 }
 
-std::string HAStatusManager::SerializeDoctorJson() const {
+std::string HAStatusManager::serialize_doctor_json() const {
     std::string json;
-    struct_json::to_json(GetDoctorReport(), json);
+    struct_json::to_json(get_doctor_report(), json);
     return json;
 }
 
-int64_t HAStatusManager::NowMs() {
+int64_t HAStatusManager::now_ms_() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::system_clock::now().time_since_epoch())
         .count();
 }
 
-HAStatusSnapshot HAStatusManager::BuildSnapshotLocked(int64_t now_ms) const {
+HAStatusSnapshot HAStatusManager::build_snapshot_locked_(int64_t now_ms) const {
     auto snapshot = status_;
     snapshot.master_view_endpoint = snapshot.master_view_address;
     snapshot.master_view_updated_at_ms = snapshot.master_view_timestamp_ms;
@@ -991,8 +1000,8 @@ HAStatusSnapshot HAStatusManager::BuildSnapshotLocked(int64_t now_ms) const {
     return snapshot;
 }
 
-void HAStatusManager::TouchLocked() {
-    status_.updated_at_ms = NowMs();
+void HAStatusManager::touch_locked_() {
+    status_.updated_at_ms = now_ms_();
     UpdateMetrics(status_);
 }
 

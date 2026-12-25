@@ -8,18 +8,18 @@
 
 namespace ylt::metric {
 template <typename value_type, uint8_t N>
-class basic_hybrid_counter
+class BasicHybridCounter
     : public dynamic_metric_impl<std::atomic<value_type>, N> {
     using Base = dynamic_metric_impl<std::atomic<value_type>, N>;
 
    public:
     // hybrid labels value
-    basic_hybrid_counter(std::string name, std::string help,
-                         std::map<std::string, std::string> static_labels,
-                         std::array<std::string, N> labels_name)
-        : basic_hybrid_counter(MetricType::Counter, std::move(name),
-                               std::move(help), std::move(static_labels),
-                               std::move(labels_name)) {}
+    BasicHybridCounter(std::string name, std::string help,
+                       std::map<std::string, std::string> static_labels,
+                       std::array<std::string, N> labels_name)
+        : BasicHybridCounter(MetricType::Counter, std::move(name),
+                             std::move(help), std::move(static_labels),
+                             std::move(labels_name)) {}
     using label_key_type = const std::array<std::string, N>&;
     void inc(label_key_type labels_value, value_type value = 1) {
         detail::inc_impl(Base::try_emplace(labels_value).first->value, value);
@@ -124,7 +124,7 @@ class basic_hybrid_counter
         }
 
         std::string value_str;
-        serialize_map(map, value_str);
+        serialize_map_(map, value_str);
         if (!value_str.empty()) {
             Base::serialize_head(str);
             str.append(value_str);
@@ -165,9 +165,9 @@ class basic_hybrid_counter
    protected:
     // Lets a derived metric reuse this implementation while announcing its own
     // MetricType, which is what the "# TYPE" line is rendered from.
-    basic_hybrid_counter(MetricType type, std::string name, std::string help,
-                         std::map<std::string, std::string> static_labels,
-                         std::array<std::string, N> labels_name)
+    BasicHybridCounter(MetricType type, std::string name, std::string help,
+                       std::map<std::string, std::string> static_labels,
+                       std::array<std::string, N> labels_name)
         : Base(type, std::move(name), std::move(help), std::move(labels_name)),
           static_labels_(static_labels) {
         for (auto& [k, v] : static_labels) {
@@ -176,7 +176,7 @@ class basic_hybrid_counter
     }
 
     template <typename T>
-    void serialize_map(T& value_map, std::string& str) {
+    void serialize_map_(T& value_map, std::string& str) {
         for (auto& e : value_map) {
             auto& labels_value = e->label;
             auto val = e->value.load(std::memory_order::relaxed);
@@ -185,7 +185,8 @@ class basic_hybrid_counter
                 str.append(" ");
             } else {
                 str.append("{");
-                build_string_with_static(str, Base::labels_name_, labels_value);
+                build_string_with_static_(str, Base::labels_name_,
+                                          labels_value);
                 str.append("} ");
             }
 
@@ -196,15 +197,15 @@ class basic_hybrid_counter
     }
 
     template <class T, std::size_t Size>
-    bool equal(const std::vector<T>& v, const std::array<T, Size>& a) {
+    bool equal_(const std::vector<T>& v, const std::array<T, Size>& a) {
         if (v.size() != N) return false;
 
         return std::equal(v.begin(), v.end(), a.begin());
     }
 
-    void build_string_with_static(std::string& str,
-                                  const std::vector<std::string>& v1,
-                                  const auto& v2) {
+    void build_string_with_static_(std::string& str,
+                                   const std::vector<std::string>& v1,
+                                   const auto& v2) {
         str.append(static_labels_str_);
         for (size_t i = 0; i < v1.size(); i++) {
             str.append(v1[i]).append("=\"").append(v2[i]).append("\"").append(
@@ -222,44 +223,44 @@ class basic_hybrid_counter
 // declared MetricType differs, so that Prometheus is not told a value that can
 // fall is monotonic.
 template <typename value_type, uint8_t N>
-class basic_hybrid_gauge : public basic_hybrid_counter<value_type, N> {
-    using Base = basic_hybrid_counter<value_type, N>;
+class BasicHybridGauge : public BasicHybridCounter<value_type, N> {
+    using Base = BasicHybridCounter<value_type, N>;
 
    public:
-    basic_hybrid_gauge(std::string name, std::string help,
-                       std::map<std::string, std::string> static_labels,
-                       std::array<std::string, N> labels_name)
+    BasicHybridGauge(std::string name, std::string help,
+                     std::map<std::string, std::string> static_labels,
+                     std::array<std::string, N> labels_name)
         : Base(MetricType::Gauge, std::move(name), std::move(help),
                std::move(static_labels), std::move(labels_name)) {}
 };
 
-using hybrid_gauge_1t = basic_hybrid_gauge<int64_t, 1>;
+using hybrid_gauge_1t = BasicHybridGauge<int64_t, 1>;
 
-using hybrid_counter_1t = basic_hybrid_counter<int64_t, 1>;
-using hybrid_counter_1d = basic_hybrid_counter<double, 1>;
+using hybrid_counter_1t = BasicHybridCounter<int64_t, 1>;
+using hybrid_counter_1d = BasicHybridCounter<double, 1>;
 
-using hybrid_counter_2t = basic_hybrid_counter<int64_t, 2>;
-using hybrid_counter_2d = basic_hybrid_counter<double, 2>;
+using hybrid_counter_2t = BasicHybridCounter<int64_t, 2>;
+using hybrid_counter_2d = BasicHybridCounter<double, 2>;
 using hybrid_counter_t = hybrid_counter_2t;
 using hybrid_counter_d = hybrid_counter_2d;
 
-using hybrid_counter_3t = basic_hybrid_counter<int64_t, 3>;
-using hybrid_counter_3d = basic_hybrid_counter<double, 3>;
+using hybrid_counter_3t = BasicHybridCounter<int64_t, 3>;
+using hybrid_counter_3d = BasicHybridCounter<double, 3>;
 
-using hybrid_counter_4t = basic_hybrid_counter<int64_t, 4>;
-using hybrid_counter_4d = basic_hybrid_counter<double, 4>;
+using hybrid_counter_4t = BasicHybridCounter<int64_t, 4>;
+using hybrid_counter_4d = BasicHybridCounter<double, 4>;
 
-using hybrid_counter_5t = basic_hybrid_counter<int64_t, 5>;
-using hybrid_counter_5d = basic_hybrid_counter<double, 5>;
+using hybrid_counter_5t = BasicHybridCounter<int64_t, 5>;
+using hybrid_counter_5d = BasicHybridCounter<double, 5>;
 
 // ================ hybrid_histogram ================
 template <typename value_type, uint8_t N>
-class basic_hybrid_histogram : public dynamic_metric {
+class BasicHybridHistogram : public dynamic_metric {
    public:
-    basic_hybrid_histogram(std::string name, std::string help,
-                           std::vector<double> buckets,
-                           std::map<std::string, std::string> static_labels,
-                           std::array<std::string, N> labels_name)
+    BasicHybridHistogram(std::string name, std::string help,
+                         std::vector<double> buckets,
+                         std::map<std::string, std::string> static_labels,
+                         std::array<std::string, N> labels_name)
         : dynamic_metric(MetricType::Histogram, name, help, labels_name),
           static_labels_(static_labels),
           bucket_boundaries_(buckets),
@@ -442,7 +443,7 @@ class basic_hybrid_histogram : public dynamic_metric {
 
    private:
     template <class ForwardIterator>
-    bool is_strict_sorted(ForwardIterator first, ForwardIterator last) {
+    bool is_strict_sorted_(ForwardIterator first, ForwardIterator last) {
         return std::adjacent_find(
                    first, last,
                    std::greater_equal<typename std::iterator_traits<
@@ -457,20 +458,20 @@ class basic_hybrid_histogram : public dynamic_metric {
     std::shared_ptr<basic_dynamic_gauge<value_type, N>> sum_;
 };
 
-using hybrid_histogram_1t = basic_hybrid_histogram<int64_t, 1>;
-using hybrid_histogram_1d = basic_hybrid_histogram<double, 1>;
+using hybrid_histogram_1t = BasicHybridHistogram<int64_t, 1>;
+using hybrid_histogram_1d = BasicHybridHistogram<double, 1>;
 
-using hybrid_histogram_2t = basic_hybrid_histogram<int64_t, 2>;
-using hybrid_histogram_2d = basic_hybrid_histogram<double, 2>;
+using hybrid_histogram_2t = BasicHybridHistogram<int64_t, 2>;
+using hybrid_histogram_2d = BasicHybridHistogram<double, 2>;
 using hybrid_histogram_t = hybrid_histogram_2t;
 using hybrid_histogram_d = hybrid_histogram_2d;
 
-using hybrid_histogram_3t = basic_hybrid_histogram<int64_t, 3>;
-using hybrid_histogram_3d = basic_hybrid_histogram<double, 3>;
+using hybrid_histogram_3t = BasicHybridHistogram<int64_t, 3>;
+using hybrid_histogram_3d = BasicHybridHistogram<double, 3>;
 
-using hybrid_histogram_4t = basic_hybrid_histogram<int64_t, 4>;
-using hybrid_histogram_4d = basic_hybrid_histogram<double, 4>;
+using hybrid_histogram_4t = BasicHybridHistogram<int64_t, 4>;
+using hybrid_histogram_4d = BasicHybridHistogram<double, 4>;
 
-using hybrid_histogram_5t = basic_hybrid_histogram<int64_t, 5>;
-using hybrid_histogram_5d = basic_hybrid_histogram<double, 5>;
+using hybrid_histogram_5t = BasicHybridHistogram<int64_t, 5>;
+using hybrid_histogram_5d = BasicHybridHistogram<double, 5>;
 }  // namespace ylt::metric

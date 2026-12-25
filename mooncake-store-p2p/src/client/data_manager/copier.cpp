@@ -13,7 +13,7 @@ namespace {
 
 // Bounds one Read/Write call against a slow medium so a large object cannot
 // monopolise a device queue in a single request.
-constexpr size_t kDefaultChunkBytes = 4ULL * 1024 * 1024;
+constexpr size_t DEFAULT_CHUNK_BYTES = 4ULL * 1024 * 1024;
 
 std::span<const std::byte> AsBytes(const void* ptr, size_t size) {
     return {static_cast<const std::byte*>(ptr), size};
@@ -52,29 +52,29 @@ bool DeadlinePassed(const std::optional<Clock::time_point>& deadline) {
  */
 class DramMemcpyCopier final : public Copier {
    public:
-    bool CanCopy(const CopyEndpoint& source,
-                 const CopyEndpoint& destination) const override {
-        return source.HostAddress() != nullptr &&
-               destination.HostAddress() != nullptr;
+    bool can_copy(const CopyEndpoint& source,
+                  const CopyEndpoint& destination) const override {
+        return source.host_address() != nullptr &&
+               destination.host_address() != nullptr;
     }
 
-    CopyResult Copy(const CopyRequest& request) override {
+    CopyResult copy(const CopyRequest& request) override {
         const ErrorCode invalid = ValidateRequest(request);
-        if (invalid != ErrorCode::OK) return CopyResult::Failure(invalid);
-        if (request.length == 0) return CopyResult::Success(0);
+        if (invalid != ErrorCode::OK) return CopyResult::failure(invalid);
+        if (request.length == 0) return CopyResult::success(0);
         if (IsCancelled(request.cancellation)) {
-            return CopyResult::Failure(ErrorCode::SHUTTING_DOWN);
+            return CopyResult::failure(ErrorCode::SHUTTING_DOWN);
         }
-        void* src = request.source.HostAddress();
-        void* dst = request.destination.HostAddress();
+        void* src = request.source.host_address();
+        void* dst = request.destination.host_address();
         if (src == nullptr || dst == nullptr) {
-            return CopyResult::Failure(ErrorCode::INVALID_PARAMS);
+            return CopyResult::failure(ErrorCode::INVALID_PARAMS);
         }
         std::memcpy(dst, src, request.length);
-        return CopyResult::Success(request.length);
+        return CopyResult::success(request.length);
     }
 
-    CopierCapabilities Capabilities() const override {
+    CopierCapabilities capabilities() const override {
         CopierCapabilities capabilities;
         capabilities.name = "dram_memcpy";
         return capabilities;
@@ -87,22 +87,22 @@ class DramMemcpyCopier final : public Copier {
 class StagedReadWriteCopier final : public Copier {
    public:
     explicit StagedReadWriteCopier(size_t default_chunk_bytes)
-        : default_chunk_bytes_(default_chunk_bytes == 0 ? kDefaultChunkBytes
+        : default_chunk_bytes_(default_chunk_bytes == 0 ? DEFAULT_CHUNK_BYTES
                                                         : default_chunk_bytes) {
     }
 
     /** The fallback: it only needs the generic handle interface. */
-    bool CanCopy(const CopyEndpoint&, const CopyEndpoint&) const override {
+    bool can_copy(const CopyEndpoint&, const CopyEndpoint&) const override {
         return true;
     }
 
-    CopyResult Copy(const CopyRequest& request) override {
+    CopyResult copy(const CopyRequest& request) override {
         const ErrorCode invalid = ValidateRequest(request);
-        if (invalid != ErrorCode::OK) return CopyResult::Failure(invalid);
-        if (request.length == 0) return CopyResult::Success(0);
+        if (invalid != ErrorCode::OK) return CopyResult::failure(invalid);
+        if (request.length == 0) return CopyResult::success(0);
 
-        const size_t chunk_bytes = ChunkBytesFor(request);
-        std::vector<std::byte>& scratch = Scratch();
+        const size_t chunk_bytes = chunk_bytes_for_(request);
+        std::vector<std::byte>& scratch = scratch_();
         if (scratch.size() < chunk_bytes) scratch.resize(chunk_bytes);
 
         size_t done = 0;
@@ -116,17 +116,18 @@ class StagedReadWriteCopier final : public Copier {
                 return CopyResult{ErrorCode::TRANSFER_FAIL, done, true};
             }
             const size_t chunk = std::min(chunk_bytes, request.length - done);
-            auto read = ReadChunk(request.source, done, scratch.data(), chunk);
+            auto read =
+                read_chunk_(request.source, done, scratch.data(), chunk);
             if (!read) return CopyResult{read.error(), done, false};
             auto written =
-                WriteChunk(request.destination, done, scratch.data(), chunk);
+                write_chunk_(request.destination, done, scratch.data(), chunk);
             if (!written) return CopyResult{written.error(), done, false};
             done += chunk;
         }
-        return CopyResult::Success(done);
+        return CopyResult::success(done);
     }
 
-    CopierCapabilities Capabilities() const override {
+    CopierCapabilities capabilities() const override {
         CopierCapabilities capabilities;
         capabilities.name = "staged_read_write";
         capabilities.requires_staging = true;
@@ -142,12 +143,12 @@ class StagedReadWriteCopier final : public Copier {
      * multi-megabyte buffer for each one is pure overhead, and a shared pool
      * would need a lock on the copy path.
      */
-    static std::vector<std::byte>& Scratch() {
+    static std::vector<std::byte>& scratch_() {
         static thread_local std::vector<std::byte> scratch;
         return scratch;
     }
 
-    size_t ChunkBytesFor(const CopyRequest& request) const {
+    size_t chunk_bytes_for_(const CopyRequest& request) const {
         // The slower side sets the pace: a 1 MiB SSD preferred IO beats a
         // 4 KiB DRAM page hint, because the SSD is what the copy waits on.
         const size_t hint = std::max(request.source.preferred_io_size,
@@ -156,11 +157,10 @@ class StagedReadWriteCopier final : public Copier {
         return std::min(std::max(chunk, size_t{1}), request.length);
     }
 
-    static tl::expected<void, ErrorCode> ReadChunk(const CopyEndpoint& endpoint,
-                                                   size_t offset, void* into,
-                                                   size_t size) {
+    static tl::expected<void, ErrorCode> read_chunk_(
+        const CopyEndpoint& endpoint, size_t offset, void* into, size_t size) {
         if (endpoint.handle != nullptr) {
-            return endpoint.handle->Read(endpoint.offset + offset,
+            return endpoint.handle->read(endpoint.offset + offset,
                                          AsWritableBytes(into, size));
         }
         std::memcpy(into,
@@ -170,11 +170,11 @@ class StagedReadWriteCopier final : public Copier {
         return {};
     }
 
-    static tl::expected<void, ErrorCode> WriteChunk(
+    static tl::expected<void, ErrorCode> write_chunk_(
         const CopyEndpoint& endpoint, size_t offset, const void* from,
         size_t size) {
         if (endpoint.handle != nullptr) {
-            return endpoint.handle->Write(endpoint.offset + offset,
+            return endpoint.handle->write(endpoint.offset + offset,
                                           AsBytes(from, size));
         }
         std::memcpy(static_cast<std::byte*>(endpoint.host_buffer) +
@@ -196,26 +196,26 @@ class TransferEngineCopier final : public Copier {
         : coordinator_(coordinator),
           local_endpoint_(std::move(local_endpoint)) {}
 
-    bool CanCopy(const CopyEndpoint& source,
-                 const CopyEndpoint& destination) const override {
+    bool can_copy(const CopyEndpoint& source,
+                  const CopyEndpoint& destination) const override {
         // The engine writes from a local host address into a registered
         // destination. A source it cannot dereference, or a destination it
         // does not know about, is not its job.
         return coordinator_ != nullptr && !local_endpoint_.empty() &&
-               source.HostAddress() != nullptr && destination.te_addressable &&
+               source.host_address() != nullptr && destination.te_addressable &&
                destination.address.has_value();
     }
 
-    CopyResult Copy(const CopyRequest& request) override {
+    CopyResult copy(const CopyRequest& request) override {
         const ErrorCode invalid = ValidateRequest(request);
-        if (invalid != ErrorCode::OK) return CopyResult::Failure(invalid);
-        if (request.length == 0) return CopyResult::Success(0);
+        if (invalid != ErrorCode::OK) return CopyResult::failure(invalid);
+        if (request.length == 0) return CopyResult::success(0);
         if (IsCancelled(request.cancellation)) {
-            return CopyResult::Failure(ErrorCode::SHUTTING_DOWN);
+            return CopyResult::failure(ErrorCode::SHUTTING_DOWN);
         }
-        void* source = request.source.HostAddress();
+        void* source = request.source.host_address();
         if (source == nullptr || !request.destination.address.has_value()) {
-            return CopyResult::Failure(ErrorCode::INVALID_PARAMS);
+            return CopyResult::failure(ErrorCode::INVALID_PARAMS);
         }
 
         // A local copy is a transfer whose peer is this node.
@@ -226,17 +226,17 @@ class TransferEngineCopier final : public Copier {
         peer.size = request.length;
 
         auto transferred =
-            coordinator_->Transfer(source, request.length, {peer},
+            coordinator_->transfer(source, request.length, {peer},
                                    Transport::TransferRequest::OpCode::WRITE);
         if (!transferred) {
             // Transport failures are transient far more often than not; the
             // executor's bounded retry decides whether it is worth another go.
-            return CopyResult::Failure(transferred.error(), /*retryable=*/true);
+            return CopyResult::failure(transferred.error(), /*retryable=*/true);
         }
-        return CopyResult::Success(request.length);
+        return CopyResult::success(request.length);
     }
 
-    CopierCapabilities Capabilities() const override {
+    CopierCapabilities capabilities() const override {
         CopierCapabilities capabilities;
         capabilities.name = "transfer_engine";
         return capabilities;
@@ -251,13 +251,13 @@ class TransferEngineCopier final : public Copier {
 
 const char* ToString(CopyDomain domain) {
     switch (domain) {
-        case CopyDomain::kHostMemory:
+        case CopyDomain::HOST_MEMORY:
             return "host";
-        case CopyDomain::kFileOrBlock:
+        case CopyDomain::FILE_OR_BLOCK:
             return "file";
-        case CopyDomain::kDevice:
+        case CopyDomain::DEVICE:
             return "device";
-        case CopyDomain::kOpaque:
+        case CopyDomain::OPAQUE:
             return "opaque";
     }
     return "unknown";
@@ -279,10 +279,10 @@ bool IsCancelled(const CancellationToken& token) {
     return token != nullptr && token->load(std::memory_order_acquire);
 }
 
-CopyEndpoint CopyEndpoint::FromBlock(BlockDataHandle& handle, size_t offset,
-                                     size_t size,
-                                     const BlockPoolCapabilities& capabilities,
-                                     const UUID& tiler_id) {
+CopyEndpoint CopyEndpoint::from_block(BlockDataHandle& handle, size_t offset,
+                                      size_t size,
+                                      const BlockPoolCapabilities& capabilities,
+                                      const UUID& tiler_id) {
     CopyEndpoint endpoint;
     endpoint.handle = &handle;
     endpoint.offset = offset;
@@ -290,48 +290,49 @@ CopyEndpoint CopyEndpoint::FromBlock(BlockDataHandle& handle, size_t offset,
     // Derived from what the pool can do, never from a MemoryType: two pools
     // with the same medium can differ here, and one of them being reachable by
     // the CPU is exactly the fact routing needs.
-    endpoint.domain = capabilities.direct_cpu_access ? CopyDomain::kHostMemory
-                                                     : CopyDomain::kFileOrBlock;
+    endpoint.domain = capabilities.direct_cpu_access
+                          ? CopyDomain::HOST_MEMORY
+                          : CopyDomain::FILE_OR_BLOCK;
     endpoint.direct_cpu_access = capabilities.direct_cpu_access;
     endpoint.te_addressable = capabilities.te_addressable;
     endpoint.preferred_io_size = capabilities.preferred_io_size;
     endpoint.minimum_alignment = capabilities.minimum_alignment;
     endpoint.tiler_id = tiler_id;
     if (capabilities.direct_cpu_access || capabilities.te_addressable) {
-        endpoint.address = handle.GetTransferAddress();
+        endpoint.address = handle.get_transfer_address();
     }
     return endpoint;
 }
 
-CopyEndpoint CopyEndpoint::FromHandle(BlockDataHandle& handle, size_t offset,
-                                      size_t size, const UUID& tiler_id) {
+CopyEndpoint CopyEndpoint::from_handle(BlockDataHandle& handle, size_t offset,
+                                       size_t size, const UUID& tiler_id) {
     CopyEndpoint endpoint;
     endpoint.handle = &handle;
     endpoint.offset = offset;
     endpoint.capacity = size;
-    endpoint.address = handle.GetTransferAddress();
-    endpoint.direct_cpu_access = handle.DirectCpuAccess();
+    endpoint.address = handle.get_transfer_address();
+    endpoint.direct_cpu_access = handle.direct_cpu_access();
     // Registration, not addressability. A DRAM block hands out a usable
     // pointer whether or not the arena was registered with an engine, so
     // taking the address as proof would submit unregistered memory to RDMA.
     endpoint.te_addressable =
-        handle.TeRegistered() && endpoint.address.has_value();
-    endpoint.domain = endpoint.direct_cpu_access ? CopyDomain::kHostMemory
-                                                 : CopyDomain::kFileOrBlock;
+        handle.te_registered() && endpoint.address.has_value();
+    endpoint.domain = endpoint.direct_cpu_access ? CopyDomain::HOST_MEMORY
+                                                 : CopyDomain::FILE_OR_BLOCK;
     endpoint.tiler_id = tiler_id;
     return endpoint;
 }
 
-CopyEndpoint CopyEndpoint::FromHost(void* buffer, size_t size) {
+CopyEndpoint CopyEndpoint::from_host(void* buffer, size_t size) {
     CopyEndpoint endpoint;
     endpoint.host_buffer = buffer;
     endpoint.capacity = size;
-    endpoint.domain = CopyDomain::kHostMemory;
+    endpoint.domain = CopyDomain::HOST_MEMORY;
     endpoint.direct_cpu_access = true;
     return endpoint;
 }
 
-void* CopyEndpoint::HostAddress() const {
+void* CopyEndpoint::host_address() const {
     if (host_buffer != nullptr) {
         return static_cast<std::byte*>(host_buffer) + offset;
     }
@@ -341,19 +342,19 @@ void* CopyEndpoint::HostAddress() const {
     return nullptr;
 }
 
-std::vector<CopyResult> Copier::BatchCopy(
+std::vector<CopyResult> Copier::batch_copy(
     std::span<const CopyRequest> requests) {
     std::vector<CopyResult> results;
     results.reserve(requests.size());
     for (const CopyRequest& request : requests) {
         // Each item independently: one failure must not re-run or roll back
         // the ones that already succeeded.
-        results.push_back(Copy(request));
+        results.push_back(copy(request));
     }
     return results;
 }
 
-tl::expected<void, ErrorCode> CopierRegistry::Register(
+tl::expected<void, ErrorCode> CopierRegistry::register_copier(
     std::unique_ptr<Copier> copier) {
     if (frozen_) {
         LOG(ERROR) << "CopierRegistry is frozen; register during Init only";
@@ -367,14 +368,14 @@ tl::expected<void, ErrorCode> CopierRegistry::Register(
     return {};
 }
 
-void CopierRegistry::Freeze() { frozen_ = true; }
+void CopierRegistry::freeze() { frozen_ = true; }
 
-Copier* CopierRegistry::Route(const CopyEndpoint& source,
+Copier* CopierRegistry::route(const CopyEndpoint& source,
                               const CopyEndpoint& destination) const {
     // Registration order is priority order, so the generic fallback goes last
     // and a specialised copier registered before it always wins.
     for (size_t i = 0; i < copiers_.size(); ++i) {
-        if (copiers_[i]->CanCopy(source, destination)) {
+        if (copiers_[i]->can_copy(source, destination)) {
             uses_[i]->fetch_add(1, std::memory_order_relaxed);
             return copiers_[i].get();
         }
@@ -382,7 +383,7 @@ Copier* CopierRegistry::Route(const CopyEndpoint& source,
     return nullptr;
 }
 
-std::vector<uint64_t> CopierRegistry::Uses() const {
+std::vector<uint64_t> CopierRegistry::uses() const {
     std::vector<uint64_t> counts;
     counts.reserve(uses_.size());
     for (const auto& used : uses_) {
@@ -391,11 +392,11 @@ std::vector<uint64_t> CopierRegistry::Uses() const {
     return counts;
 }
 
-std::vector<CopierCapabilities> CopierRegistry::Describe() const {
+std::vector<CopierCapabilities> CopierRegistry::describe() const {
     std::vector<CopierCapabilities> described;
     described.reserve(copiers_.size());
     for (const auto& copier : copiers_) {
-        described.push_back(copier->Capabilities());
+        described.push_back(copier->capabilities());
     }
     return described;
 }

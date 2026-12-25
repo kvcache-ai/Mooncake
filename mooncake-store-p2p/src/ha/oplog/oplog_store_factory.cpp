@@ -9,7 +9,7 @@
 
 namespace mooncake {
 
-std::unique_ptr<OpLogStore> OpLogStoreFactory::Create(
+std::unique_ptr<OpLogStore> OpLogStoreFactory::create(
     OpLogStoreType type, const std::string& cluster_id, OpLogStoreRole role,
     const std::string& oplog_root_dir, int poll_interval_ms,
     const std::string& password, const std::string& username, int db_index,
@@ -29,7 +29,7 @@ std::unique_ptr<OpLogStore> OpLogStoreFactory::Create(
             auto store = std::make_unique<LocalFsOpLogStore>(
                 cluster_id, oplog_root_dir, enable_batch_write,
                 poll_interval_ms);
-            if (store->Init() != ErrorCode::OK) {
+            if (store->init() != ErrorCode::OK) {
                 LOG(ERROR)
                     << "OpLogStoreFactory: failed to init LocalFsOpLogStore"
                     << ", cluster_id=" << cluster_id
@@ -42,7 +42,7 @@ std::unique_ptr<OpLogStore> OpLogStoreFactory::Create(
 #ifdef STORE_USE_REDIS
             if (async_queue_max_entries == 0 || best_effort_max_retries == 0 ||
                 async_write_batch_size == 0 ||
-                async_write_batch_size > kMaxRedisOpLogWriteBatchSize ||
+                async_write_batch_size > MAX_REDIS_OP_LOG_WRITE_BATCH_SIZE ||
                 (async_queue_overflow_mode != "reject" &&
                  async_queue_overflow_mode != "bypass")) {
                 LOG(ERROR) << "OpLogStoreFactory: invalid Redis async OpLog "
@@ -64,7 +64,7 @@ std::unique_ptr<OpLogStore> OpLogStoreFactory::Create(
                 cluster_id, oplog_root_dir, enable_write, poll_interval_ms,
                 password, username, db_index, async_queue_max_entries,
                 overflow_mode, best_effort_max_retries, async_write_batch_size);
-            if (store->Init() != ErrorCode::OK) {
+            if (store->init() != ErrorCode::OK) {
                 LOG(ERROR)
                     << "OpLogStoreFactory: failed to init RedisOpLogStore"
                     << ", cluster_id=" << cluster_id

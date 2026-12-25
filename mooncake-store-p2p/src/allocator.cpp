@@ -13,10 +13,10 @@
 
 namespace mooncake {
 
-std::string AllocatedBuffer::getSegmentName() const noexcept {
+std::string AllocatedBuffer::get_segment_name() const noexcept {
     auto alloc = allocator_.lock();
     if (alloc) {
-        return alloc->getSegmentName();
+        return alloc->get_segment_name();
     }
     return std::string();
 }
@@ -37,7 +37,7 @@ AllocatedBuffer::Descriptor AllocatedBuffer::get_descriptor() const {
     auto alloc = allocator_.lock();
     std::string endpoint;
     if (alloc) {
-        endpoint = alloc->getTransportEndpoint();
+        endpoint = alloc->get_transport_endpoint();
     } else {
         LOG(ERROR) << "allocator=expired_or_null in get_descriptor";
     }
@@ -51,7 +51,7 @@ std::ostream& operator<<(std::ostream& os, const AllocatedBuffer& buffer) {
     return os << "AllocatedBuffer: { "
               << "segment_name: "
               << (buffer.allocator_.lock()
-                      ? buffer.allocator_.lock()->getSegmentName()
+                      ? buffer.allocator_.lock()->get_segment_name()
                       : std::string("<expired>"))
               << ", "
               << "size: " << buffer.size() << ", "
@@ -160,14 +160,14 @@ void OffsetBufferAllocator::deallocate(AllocatedBuffer* handle) {
     }
 }
 
-size_t OffsetBufferAllocator::getLargestFreeRegion() const {
+size_t OffsetBufferAllocator::get_largest_free_region() const {
     if (!offset_allocator_) {
         return 0;
     }
 
     try {
-        auto report = offset_allocator_->storageReport();
-        return report.largestFreeRegion;
+        auto report = offset_allocator_->storage_report();
+        return report.largest_free_region;
     } catch (const std::exception& e) {
         LOG(ERROR) << "Failed to get storage report: " << e.what()
                    << " segment=" << segment_name_;
@@ -181,10 +181,10 @@ size_t OffsetBufferAllocator::getLargestFreeRegion() const {
 
 SimpleAllocator::SimpleAllocator(size_t size) {
     try {
-        if (size == 0 || size % kDefaultBufferAlignment != 0) {
+        if (size == 0 || size % DEFAULT_BUFFER_ALIGNMENT != 0) {
             throw std::invalid_argument("Invalid SimpleAllocator pool size");
         }
-        base_.reset(std::aligned_alloc(kDefaultBufferAlignment, size));
+        base_.reset(std::aligned_alloc(DEFAULT_BUFFER_ALIGNMENT, size));
         if (!base_) {
             throw std::bad_alloc();
         }
@@ -201,15 +201,15 @@ SimpleAllocator::~SimpleAllocator() = default;
 
 void* SimpleAllocator::allocate(size_t size) {
     // Keep the original per-allocation limit, even for larger pools.
-    constexpr size_t kMaxAllocationSize = 16 * 1024 * 1024;
-    if (size > kMaxAllocationSize) {
+    constexpr size_t MAX_ALLOCATION_SIZE = 16 * 1024 * 1024;
+    if (size > MAX_ALLOCATION_SIZE) {
         LOG(ERROR) << "allocation_too_large size=" << size;
         return nullptr;
     }
 
     try {
         const size_t padded =
-            align_up(std::max(size, kMinSliceSize), sizeof(void*));
+            AlignUp(std::max(size, MIN_SLICE_SIZE), sizeof(void*));
         auto handle = allocator_->allocate(padded);
         if (!handle) {
             LOG(WARNING) << "allocation_failed size=" << size;

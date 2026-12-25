@@ -25,19 +25,20 @@ namespace mooncake {
 
 class P2PClientConfigBuilder {
    public:
-    static DummyClientConfig build_dummy(size_t mem_pool_size,
-                                         size_t local_buffer_size,
-                                         const std::string& real_client_addr,
-                                         const std::string& ipc_socket_path) {
+    static DummyClientConfig build_dummy(
+        size_t mem_pool_size, size_t local_buffer_size,
+        const std::string& real_client_addr, const std::string& ipc_socket_path,
+        uint16_t dummy_heartbeat_rpc_port = 0) {
         DummyClientConfig config;
         config.mem_pool_size = mem_pool_size;
         config.local_buffer_size = local_buffer_size;
         config.real_client_addr = real_client_addr;
         config.ipc_socket_path = ipc_socket_path;
+        config.dummy_heartbeat_rpc_port = dummy_heartbeat_rpc_port;
         return config;
     }
 
-    static constexpr const char* kDefaultTieredBackendConfigPath =
+    static constexpr const char* DEFAULT_TIERED_BACKEND_CONFIG_PATH =
         "conf/data_manager.json";
 
     static tl::expected<P2PClientConfig, ErrorCode> build_p2p_real_client(
@@ -47,7 +48,7 @@ class P2PClientConfigBuilder {
         const std::optional<std::string>& rdma_devices = std::nullopt,
         const std::string& master_server_entry = "127.0.0.1:50051",
         const std::string& tiered_backend_config_json =
-            kDefaultTieredBackendConfigPath,
+            DEFAULT_TIERED_BACKEND_CONFIG_PATH,
         uint64_t local_buffer_size = 0,
         const std::shared_ptr<TransferEngine>& transfer_engine = nullptr,
         const std::string& ipc_socket_path = "",
@@ -96,25 +97,25 @@ class P2PClientConfigBuilder {
         config.enable_metric_collection = enable_metric_collection;
         config.metric_report_interval_seconds = metric_report_interval_seconds;
         const std::string rc_source =
-            ResolveRuntimeConfigSource(runtime_config);
+            resolve_runtime_config_source_(runtime_config);
         if (!rc_source.empty()) {
-            config.runtime_config_json = LoadJsonConfig(rc_source);
+            config.runtime_config_json = load_json_config_(rc_source);
             if (config.runtime_config_json.isNull() ||
                 !config.runtime_config_json.isObject()) {
                 LOG(ERROR) << "P2P runtime configuration must be a JSON object";
                 return tl::unexpected(ErrorCode::INVALID_PARAMS);
             }
         }
-        fill_redis_discovery_config(config, redis_cluster_id, redis_password,
-                                    redis_db_index, redis_master_view_ttl_sec,
-                                    redis_heartbeat_interval_sec,
-                                    redis_username);
+        fill_redis_discovery_config_(config, redis_cluster_id, redis_password,
+                                     redis_db_index, redis_master_view_ttl_sec,
+                                     redis_heartbeat_interval_sec,
+                                     redis_username);
         config.client_rpc_port = client_rpc_port;
         config.rpc_thread_num = rpc_thread_num;
         config.route_cache_max_memory_bytes = route_cache_max_memory_bytes;
         config.route_cache_ttl_ms = route_cache_ttl_ms;
         auto parsed_local_mode =
-            parse_p2p_local_transfer_mode(local_transfer_mode);
+            parse_p2p_local_transfer_mode_(local_transfer_mode);
         if (!parsed_local_mode) {
             LOG(ERROR) << "Failed to parse P2P local_transfer_mode";
             return tl::unexpected(ErrorCode::INVALID_PARAMS);
@@ -128,7 +129,8 @@ class P2PClientConfigBuilder {
         config.async_max_batch_size = async_max_batch_size;
         config.async_route_queue_size = async_route_queue_size;
 
-        Json::Value tiered_config = LoadJsonConfig(tiered_backend_config_json);
+        Json::Value tiered_config =
+            load_json_config_(tiered_backend_config_json);
 
         if (!tiered_config.isObject() || !tiered_config["tiers"].isArray() ||
             tiered_config["tiers"].empty()) {
@@ -146,7 +148,7 @@ class P2PClientConfigBuilder {
                 p2p_key_lease_scan_interval_ms;
         }
         auto parsed_direction =
-            parse_p2p_transfer_direction_mode(p2p_transfer_direction_mode);
+            parse_p2p_transfer_direction_mode_(p2p_transfer_direction_mode);
         if (!parsed_direction) {
             LOG(ERROR) << "Failed to parse p2p_transfer_direction_mode";
             return tl::unexpected(ErrorCode::INVALID_PARAMS);
@@ -161,83 +163,83 @@ class P2PClientConfigBuilder {
     static tl::expected<P2PClientConfig, ErrorCode> build_p2p_real_client(
         const std::unordered_map<std::string, std::string>& config) {
         std::string local_hostname =
-            get_config_str(config, DictP2P::kLocalHostname);
+            get_config_str_(config, DictP2P::LOCAL_HOSTNAME);
         std::string metadata_server =
-            get_config_str(config, DictP2P::kMetadataServer);
-        std::string protocol = get_config_str(config, DictP2P::kProtocol,
-                                              DictP2P::kDefaultProtocol);
+            get_config_str_(config, DictP2P::METADATA_SERVER);
+        std::string protocol = get_config_str_(config, DictP2P::PROTOCOL,
+                                               DictP2P::DEFAULT_PROTOCOL);
         std::string rdma_devices_str =
-            get_config_str(config, DictP2P::kRdmaDevices);
+            get_config_str_(config, DictP2P::RDMA_DEVICES);
         std::optional<std::string> rdma_devices =
             rdma_devices_str.empty()
                 ? std::nullopt
                 : std::optional<std::string>(rdma_devices_str);
         std::string master_server_addr =
-            get_config_str(config, DictP2P::kMasterServerAddr,
-                           DictP2P::kDefaultMasterServerAddr);
+            get_config_str_(config, DictP2P::MASTER_SERVER_ADDR,
+                            DictP2P::DEFAULT_MASTER_SERVER_ADDR);
         std::string tiered_backend_config =
-            get_config_str(config, DictP2P::kTieredBackendConfig,
-                           kDefaultTieredBackendConfigPath);
+            get_config_str_(config, DictP2P::TIERED_BACKEND_CONFIG,
+                            DEFAULT_TIERED_BACKEND_CONFIG_PATH);
         auto local_buffer_size =
-            get_config_size(config, DictP2P::kLocalBufferSize,
-                            DictP2P::kDefaultLocalBufferSize);
+            get_config_size_(config, DictP2P::LOCAL_BUFFER_SIZE,
+                             DictP2P::DEFAULT_LOCAL_BUFFER_SIZE);
         std::string ipc_socket_path =
-            get_config_str(config, DictP2P::kIpcSocketPath);
-        auto client_rpc_port = get_config_integer<uint16_t>(
-            config, DictP2P::kClientRpcPort, DictP2P::kDefaultClientRpcPort);
-        auto rpc_thread_num = get_config_integer<uint32_t>(
-            config, DictP2P::kRpcThreadNum, DictP2P::kDefaultRpcThreadNum);
+            get_config_str_(config, DictP2P::IPC_SOCKET_PATH);
+        auto client_rpc_port = get_config_integer_<uint16_t>(
+            config, DictP2P::CLIENT_RPC_PORT, DictP2P::DEFAULT_CLIENT_RPC_PORT);
+        auto rpc_thread_num = get_config_integer_<uint32_t>(
+            config, DictP2P::RPC_THREAD_NUM, DictP2P::DEFAULT_RPC_THREAD_NUM);
         auto route_cache_max_memory =
-            get_config_size(config, DictP2P::kRouteCacheMaxMemoryBytes,
-                            DictP2P::kDefaultRouteCacheMaxMemoryBytes);
+            get_config_size_(config, DictP2P::ROUTE_CACHE_MAX_MEMORY_BYTES,
+                             DictP2P::DEFAULT_ROUTE_CACHE_MAX_MEMORY_BYTES);
         auto route_cache_ttl_ms =
-            get_config_integer<uint64_t>(config, DictP2P::kRouteCacheTtlMs,
-                                         DictP2P::kDefaultRouteCacheTtlMs);
+            get_config_integer_<uint64_t>(config, DictP2P::ROUTE_CACHE_TTL_MS,
+                                          DictP2P::DEFAULT_ROUTE_CACHE_TTL_MS);
         std::string local_transfer_mode =
-            get_config_str(config, DictP2P::kLocalTransferMode,
-                           DictP2P::kDefaultLocalTransferMode);
+            get_config_str_(config, DictP2P::LOCAL_TRANSFER_MODE,
+                            DictP2P::DEFAULT_LOCAL_TRANSFER_MODE);
         auto local_io_worker_num =
-            get_config_integer<size_t>(config, DictP2P::kLocalIoWorkerNum,
-                                       DictP2P::kDefaultLocalIoWorkerNum);
-        auto te_async_poll_worker_num =
-            get_config_integer<size_t>(config, DictP2P::kTeAsyncPollWorkerNum,
-                                       DictP2P::kDefaultTeAsyncPollWorkerNum);
-        auto business_coro_worker_num =
-            get_config_integer<size_t>(config, DictP2P::kBusinessCoroWorkerNum,
-                                       DictP2P::kDefaultBusinessCoroWorkerNum);
-        auto async_sender_thread_count =
-            get_config_integer<size_t>(config, DictP2P::kAsyncSenderThreadCount,
-                                       DictP2P::kDefaultAsyncSenderThreadCount);
+            get_config_integer_<size_t>(config, DictP2P::LOCAL_IO_WORKER_NUM,
+                                        DictP2P::DEFAULT_LOCAL_IO_WORKER_NUM);
+        auto te_async_poll_worker_num = get_config_integer_<size_t>(
+            config, DictP2P::TE_ASYNC_POLL_WORKER_NUM,
+            DictP2P::DEFAULT_TE_ASYNC_POLL_WORKER_NUM);
+        auto business_coro_worker_num = get_config_integer_<size_t>(
+            config, DictP2P::BUSINESS_CORO_WORKER_NUM,
+            DictP2P::DEFAULT_BUSINESS_CORO_WORKER_NUM);
+        auto async_sender_thread_count = get_config_integer_<size_t>(
+            config, DictP2P::ASYNC_SENDER_THREAD_COUNT,
+            DictP2P::DEFAULT_ASYNC_SENDER_THREAD_COUNT);
         auto async_max_batch_size =
-            get_config_integer<size_t>(config, DictP2P::kAsyncMaxBatchSize,
-                                       DictP2P::kDefaultAsyncMaxBatchSize);
-        auto async_route_queue_size =
-            get_config_integer<size_t>(config, DictP2P::kAsyncRouteQueueSize,
-                                       DictP2P::kDefaultAsyncRouteQueueSize);
+            get_config_integer_<size_t>(config, DictP2P::ASYNC_MAX_BATCH_SIZE,
+                                        DictP2P::DEFAULT_ASYNC_MAX_BATCH_SIZE);
+        auto async_route_queue_size = get_config_integer_<size_t>(
+            config, DictP2P::ASYNC_ROUTE_QUEUE_SIZE,
+            DictP2P::DEFAULT_ASYNC_ROUTE_QUEUE_SIZE);
         std::string runtime_config =
-            get_config_str(config, DictP2P::kRuntimeConfig);
+            get_config_str_(config, DictP2P::RUNTIME_CONFIG);
         bool enable_metric_collection =
-            get_config_bool(config, DictP2P::kEnableMetricCollection,
-                            DictP2P::kDefaultEnableMetricCollection);
-        auto metric_report_interval_seconds = get_config_integer<uint64_t>(
-            config, DictP2P::kMetricReportIntervalSeconds,
-            DictP2P::kDefaultMetricReportIntervalSeconds);
-        auto redis_config = get_redis_discovery_config(config);
+            get_config_bool_(config, DictP2P::ENABLE_METRIC_COLLECTION,
+                             DictP2P::DEFAULT_ENABLE_METRIC_COLLECTION);
+        auto metric_report_interval_seconds = get_config_integer_<uint64_t>(
+            config, DictP2P::METRIC_REPORT_INTERVAL_SECONDS,
+            DictP2P::DEFAULT_METRIC_REPORT_INTERVAL_SECONDS);
+        auto redis_config = get_redis_discovery_config_(config);
         auto heartbeat_rpc_port =
-            get_config_integer<uint16_t>(config, DictP2P::kHeartbeatRpcPort,
-                                         DictP2P::kDefaultHeartbeatRpcPort);
-        auto heartbeat_rpc_timeout_ms = get_config_integer<int32_t>(
-            config, DictP2P::kHeartbeatRpcTimeoutMs, 1000);
+            get_config_integer_<uint16_t>(config, DictP2P::HEARTBEAT_RPC_PORT,
+                                          DictP2P::DEFAULT_HEARTBEAT_RPC_PORT);
+        auto heartbeat_rpc_timeout_ms = get_config_integer_<int32_t>(
+            config, DictP2P::HEARTBEAT_RPC_TIMEOUT_MS, 1000);
         auto http_port =
-            get_config_integer<uint16_t>(config, "http_port", 9003);
+            get_config_integer_<uint16_t>(config, "http_port", 9003);
         bool enable_http_server =
-            get_config_bool(config, "enable_http_server", true);
-        auto key_lease_duration_ms = get_config_integer<uint32_t>(
+            get_config_bool_(config, "enable_http_server", true);
+        auto key_lease_duration_ms = get_config_integer_<uint32_t>(
             config, "p2p_key_lease_duration_ms", 0);
-        auto key_lease_scan_interval_ms = get_config_integer<uint32_t>(
+        auto key_lease_scan_interval_ms = get_config_integer_<uint32_t>(
             config, "p2p_key_lease_scan_interval_ms", 0);
         auto transfer_direction_mode =
-            get_config_str(config, "p2p_transfer_direction_mode", "reverse");
+            get_config_str_(config, "p2p_transfer_direction_mode", "reverse");
 
         if (!local_buffer_size || !client_rpc_port || !rpc_thread_num ||
             !route_cache_max_memory || !route_cache_ttl_ms ||
@@ -266,7 +268,7 @@ class P2PClientConfigBuilder {
             redis_config->master_view_ttl_sec,
             redis_config->heartbeat_interval_sec, redis_config->username,
             *heartbeat_rpc_port, *te_async_poll_worker_num,
-            get_config_bool(config, DictP2P::kStartLocalOnly, false),
+            get_config_bool_(config, DictP2P::START_LOCAL_ONLY, false),
             *business_coro_worker_num, *heartbeat_rpc_timeout_ms);
         if (!result) {
             LOG(ERROR) << "P2P dict configuration is invalid: "
@@ -276,7 +278,7 @@ class P2PClientConfigBuilder {
     }
 
    private:
-    static std::string ResolveRuntimeConfigSource(
+    static std::string resolve_runtime_config_source_(
         const std::string& runtime_config);
 
     struct RedisDiscoveryConfig {
@@ -290,87 +292,90 @@ class P2PClientConfigBuilder {
 
     struct DictP2P {
         // Keys
-        static constexpr const char* kLocalHostname = "local_hostname";
-        static constexpr const char* kMetadataServer = "metadata_server";
-        static constexpr const char* kLocalBufferSize = "local_buffer_size";
-        static constexpr const char* kProtocol = "protocol";
-        static constexpr const char* kRdmaDevices = "rdma_devices";
-        static constexpr const char* kMasterServerAddr = "master_server_addr";
-        static constexpr const char* kIpcSocketPath = "ipc_socket_path";
-        static constexpr const char* kStartLocalOnly = "start_local_only";
-        static constexpr const char* kTieredBackendConfig =
+        static constexpr const char* LOCAL_HOSTNAME = "local_hostname";
+        static constexpr const char* METADATA_SERVER = "metadata_server";
+        static constexpr const char* LOCAL_BUFFER_SIZE = "local_buffer_size";
+        static constexpr const char* PROTOCOL = "protocol";
+        static constexpr const char* RDMA_DEVICES = "rdma_devices";
+        static constexpr const char* MASTER_SERVER_ADDR = "master_server_addr";
+        static constexpr const char* IPC_SOCKET_PATH = "ipc_socket_path";
+        static constexpr const char* START_LOCAL_ONLY = "start_local_only";
+        static constexpr const char* TIERED_BACKEND_CONFIG =
             "tiered_backend_config";
-        static constexpr const char* kClientRpcPort = "client_rpc_port";
-        static constexpr const char* kRpcThreadNum = "rpc_thread_num";
-        static constexpr const char* kRouteCacheMaxMemoryBytes =
+        static constexpr const char* CLIENT_RPC_PORT = "client_rpc_port";
+        static constexpr const char* RPC_THREAD_NUM = "rpc_thread_num";
+        static constexpr const char* ROUTE_CACHE_MAX_MEMORY_BYTES =
             "route_cache_max_memory_bytes";
-        static constexpr const char* kRouteCacheTtlMs = "route_cache_ttl_ms";
-        static constexpr const char* kLocalTransferMode = "local_transfer_mode";
-        static constexpr const char* kLocalIoWorkerNum = "local_io_worker_num";
-        static constexpr const char* kTeAsyncPollWorkerNum =
+        static constexpr const char* ROUTE_CACHE_TTL_MS = "route_cache_ttl_ms";
+        static constexpr const char* LOCAL_TRANSFER_MODE =
+            "local_transfer_mode";
+        static constexpr const char* LOCAL_IO_WORKER_NUM =
+            "local_io_worker_num";
+        static constexpr const char* TE_ASYNC_POLL_WORKER_NUM =
             "te_async_poll_worker_num";
-        static constexpr const char* kBusinessCoroWorkerNum =
+        static constexpr const char* BUSINESS_CORO_WORKER_NUM =
             "business_coro_worker_num";
-        static constexpr const char* kAsyncSenderThreadCount =
+        static constexpr const char* ASYNC_SENDER_THREAD_COUNT =
             "async_sender_thread_count";
-        static constexpr const char* kAsyncMaxBatchSize =
+        static constexpr const char* ASYNC_MAX_BATCH_SIZE =
             "async_max_batch_size";
-        static constexpr const char* kAsyncRouteQueueSize =
+        static constexpr const char* ASYNC_ROUTE_QUEUE_SIZE =
             "async_route_queue_size";
         // Defaults
-        static constexpr size_t kDefaultLocalBufferSize = 1024 * 1024 * 16;
-        static constexpr const char* kDefaultProtocol = "tcp";
-        static constexpr const char* kDefaultMasterServerAddr =
+        static constexpr size_t DEFAULT_LOCAL_BUFFER_SIZE = 1024 * 1024 * 16;
+        static constexpr const char* DEFAULT_PROTOCOL = "tcp";
+        static constexpr const char* DEFAULT_MASTER_SERVER_ADDR =
             "127.0.0.1:50051";
-        static constexpr uint16_t kDefaultClientRpcPort = 12345;
-        static constexpr uint32_t kDefaultRpcThreadNum = 2;
-        static constexpr size_t kDefaultRouteCacheMaxMemoryBytes = 0;
-        static constexpr uint64_t kDefaultRouteCacheTtlMs = 1ULL * 60 * 1000;
-        static constexpr const char* kDefaultLocalTransferMode = "te";
-        static constexpr size_t kDefaultLocalIoWorkerNum = 32;
-        static constexpr size_t kDefaultTeAsyncPollWorkerNum = 32;
-        static constexpr size_t kDefaultBusinessCoroWorkerNum = 32;
-        static constexpr size_t kDefaultAsyncSenderThreadCount = 4;
-        static constexpr size_t kDefaultAsyncMaxBatchSize = 2000;
-        static constexpr size_t kDefaultAsyncRouteQueueSize = 0;
+        static constexpr uint16_t DEFAULT_CLIENT_RPC_PORT = 12345;
+        static constexpr uint32_t DEFAULT_RPC_THREAD_NUM = 2;
+        static constexpr size_t DEFAULT_ROUTE_CACHE_MAX_MEMORY_BYTES = 0;
+        static constexpr uint64_t DEFAULT_ROUTE_CACHE_TTL_MS = 1ULL * 60 * 1000;
+        static constexpr const char* DEFAULT_LOCAL_TRANSFER_MODE = "te";
+        static constexpr size_t DEFAULT_LOCAL_IO_WORKER_NUM = 32;
+        static constexpr size_t DEFAULT_TE_ASYNC_POLL_WORKER_NUM = 32;
+        static constexpr size_t DEFAULT_BUSINESS_CORO_WORKER_NUM = 32;
+        static constexpr size_t DEFAULT_ASYNC_SENDER_THREAD_COUNT = 4;
+        static constexpr size_t DEFAULT_ASYNC_MAX_BATCH_SIZE = 2000;
+        static constexpr size_t DEFAULT_ASYNC_ROUTE_QUEUE_SIZE = 0;
 
-        static constexpr const char* kRuntimeConfig = "runtime_config";
-        static constexpr const char* kRedisClusterId = "redis_cluster_id";
-        static constexpr const char* kRedisUsername = "redis_username";
-        static constexpr const char* kRedisPassword = "redis_password";
-        static constexpr const char* kRedisDbIndex = "redis_db_index";
-        static constexpr const char* kRedisMasterViewTtlSec =
+        static constexpr const char* RUNTIME_CONFIG = "runtime_config";
+        static constexpr const char* REDIS_CLUSTER_ID = "redis_cluster_id";
+        static constexpr const char* REDIS_USERNAME = "redis_username";
+        static constexpr const char* REDIS_PASSWORD = "redis_password";
+        static constexpr const char* REDIS_DB_INDEX = "redis_db_index";
+        static constexpr const char* REDIS_MASTER_VIEW_TTL_SEC =
             "redis_master_view_ttl_sec";
-        static constexpr const char* kRedisHeartbeatIntervalSec =
+        static constexpr const char* REDIS_HEARTBEAT_INTERVAL_SEC =
             "redis_heartbeat_interval_sec";
-        static constexpr const char* kMetricReportIntervalSeconds =
+        static constexpr const char* METRIC_REPORT_INTERVAL_SECONDS =
             "metric_report_interval_seconds";
-        static constexpr const char* kEnableMetricCollection =
+        static constexpr const char* ENABLE_METRIC_COLLECTION =
             "enable_metric_collection";
-        static constexpr const char* kHeartbeatRpcPort = "heartbeat_rpc_port";
-        static constexpr const char* kHeartbeatRpcTimeoutMs =
+        static constexpr const char* HEARTBEAT_RPC_PORT = "heartbeat_rpc_port";
+        static constexpr const char* HEARTBEAT_RPC_TIMEOUT_MS =
             "heartbeat_rpc_timeout_ms";
-        static constexpr uint64_t kDefaultMetricReportIntervalSeconds = 60;
-        static constexpr bool kDefaultEnableMetricCollection = true;
-        static constexpr uint16_t kDefaultHeartbeatRpcPort = 0;
+        static constexpr uint64_t DEFAULT_METRIC_REPORT_INTERVAL_SECONDS = 60;
+        static constexpr bool DEFAULT_ENABLE_METRIC_COLLECTION = true;
+        static constexpr uint16_t DEFAULT_HEARTBEAT_RPC_PORT = 0;
     };
 
-    static std::string get_config_str(
+    static std::string get_config_str_(
         const std::unordered_map<std::string, std::string>& config,
         const std::string& key, const std::string& default_value = "") {
         auto it = config.find(key);
         return (it != config.end()) ? it->second : default_value;
     }
 
-    // Byte capacities only; counts, ports and durations use get_config_integer.
-    static std::optional<size_t> get_config_size(
+    // Byte capacities only; counts, ports and durations use
+    // get_config_integer_.
+    static std::optional<size_t> get_config_size_(
         const std::unordered_map<std::string, std::string>& config,
         const std::string& key, size_t default_value) {
         auto it = config.find(key);
         if (it == config.end()) {
             return default_value;
         }
-        auto parsed = try_string_to_byte_size(it->second);
+        auto parsed = TryStringToByteSize(it->second);
         if (!parsed) {
             LOG(ERROR) << "Invalid size value for config key '" << key
                        << "': " << it->second;
@@ -380,7 +385,7 @@ class P2PClientConfigBuilder {
     }
 
     template <typename Integer>
-    static std::optional<Integer> get_config_integer(
+    static std::optional<Integer> get_config_integer_(
         const std::unordered_map<std::string, std::string>& config,
         const std::string& key, Integer default_value) {
         auto it = config.find(key);
@@ -397,7 +402,7 @@ class P2PClientConfigBuilder {
         return parsed;
     }
 
-    static bool get_config_bool(
+    static bool get_config_bool_(
         const std::unordered_map<std::string, std::string>& config,
         const std::string& key, bool default_value) {
         auto it = config.find(key);
@@ -415,21 +420,23 @@ class P2PClientConfigBuilder {
     }
 
     static tl::expected<RedisDiscoveryConfig, ErrorCode>
-    get_redis_discovery_config(
+    get_redis_discovery_config_(
         const std::unordered_map<std::string, std::string>& config) {
         RedisDiscoveryConfig redis_config;
-        redis_config.cluster_id = get_config_str(
-            config, DictP2P::kRedisClusterId, DEFAULT_CLUSTER_ID);
-        redis_config.username = get_config_str(config, DictP2P::kRedisUsername);
-        redis_config.password = get_config_str(config, DictP2P::kRedisPassword);
-        auto db_index = get_config_integer<int>(config, DictP2P::kRedisDbIndex,
-                                                redis_config.db_index);
+        redis_config.cluster_id = get_config_str_(
+            config, DictP2P::REDIS_CLUSTER_ID, DEFAULT_CLUSTER_ID);
+        redis_config.username =
+            get_config_str_(config, DictP2P::REDIS_USERNAME);
+        redis_config.password =
+            get_config_str_(config, DictP2P::REDIS_PASSWORD);
+        auto db_index = get_config_integer_<int>(
+            config, DictP2P::REDIS_DB_INDEX, redis_config.db_index);
         auto view_ttl =
-            get_config_integer<int>(config, DictP2P::kRedisMasterViewTtlSec,
-                                    redis_config.master_view_ttl_sec);
-        auto heartbeat_interval =
-            get_config_integer<int>(config, DictP2P::kRedisHeartbeatIntervalSec,
-                                    redis_config.heartbeat_interval_sec);
+            get_config_integer_<int>(config, DictP2P::REDIS_MASTER_VIEW_TTL_SEC,
+                                     redis_config.master_view_ttl_sec);
+        auto heartbeat_interval = get_config_integer_<int>(
+            config, DictP2P::REDIS_HEARTBEAT_INTERVAL_SEC,
+            redis_config.heartbeat_interval_sec);
         if (!db_index || !view_ttl || !heartbeat_interval) {
             LOG(ERROR)
                 << "Failed to parse Redis discovery integer configuration";
@@ -441,13 +448,11 @@ class P2PClientConfigBuilder {
         return redis_config;
     }
 
-    static void fill_redis_discovery_config(P2PClientConfig& config,
-                                            const std::string& redis_cluster_id,
-                                            const std::string& redis_password,
-                                            int redis_db_index,
-                                            int redis_master_view_ttl_sec,
-                                            int redis_heartbeat_interval_sec,
-                                            const std::string& redis_username) {
+    static void fill_redis_discovery_config_(
+        P2PClientConfig& config, const std::string& redis_cluster_id,
+        const std::string& redis_password, int redis_db_index,
+        int redis_master_view_ttl_sec, int redis_heartbeat_interval_sec,
+        const std::string& redis_username) {
         config.redis_cluster_id = redis_cluster_id;
         config.redis_username = redis_username;
         config.redis_password = redis_password;
@@ -456,7 +461,7 @@ class P2PClientConfigBuilder {
         config.redis_heartbeat_interval_sec = redis_heartbeat_interval_sec;
     }
 
-    static Json::Value LoadJsonConfig(const std::string& json_or_path) {
+    static Json::Value load_json_config_(const std::string& json_or_path) {
         Json::Value config;
         std::string json_content;
 
@@ -497,7 +502,7 @@ class P2PClientConfigBuilder {
         return config;
     }
 
-    static std::optional<LocalTransferMode> parse_p2p_local_transfer_mode(
+    static std::optional<LocalTransferMode> parse_p2p_local_transfer_mode_(
         std::string mode) {
         std::transform(
             mode.begin(), mode.end(), mode.begin(),
@@ -514,7 +519,7 @@ class P2PClientConfigBuilder {
     }
 
     static std::optional<TransferDirectionMode>
-    parse_p2p_transfer_direction_mode(std::string mode) {
+    parse_p2p_transfer_direction_mode_(std::string mode) {
         std::transform(
             mode.begin(), mode.end(), mode.begin(),
             [](unsigned char c) { return static_cast<char>(std::tolower(c)); });

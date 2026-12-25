@@ -58,12 +58,12 @@ struct DataMetric {
     void serialize(std::string& str);
     std::string summary_metrics();
 
-    void RecordGet(int64_t elapsed_us, ErrorCode err, uint64_t bytes);
+    void record_get(int64_t elapsed_us, ErrorCode err, uint64_t bytes);
 
-    void RecordPut(int64_t elapsed_us, ErrorCode err, uint64_t bytes);
+    void record_put(int64_t elapsed_us, ErrorCode err, uint64_t bytes);
 
    protected:
-    void append_get_put_summary(std::ostream& ss);
+    void append_get_put_summary_(std::ostream& ss);
 };
 
 // Request metrics = DataMetric + inflight (end-to-end dimension).
@@ -203,24 +203,24 @@ struct TierMetric {
      *        owner and return zero after expiry: externally retained metrics
      *        and the reporting thread may outlive the storage owner.
      */
-    void RegisterTier(const UUID& tier_id, const std::string& label,
-                      MemoryType memory_type, int priority, size_t capacity,
-                      TierUsageFn usage);
+    void register_tier(const UUID& tier_id, const std::string& label,
+                       MemoryType memory_type, int priority, size_t capacity,
+                       TierUsageFn usage);
 
     // Stop sampling and wait for any current usage callback before freeing
     // storage. Keeps metric series available to externally retained sinks.
-    void UnregisterTierUsage(const UUID& tier_id);
+    void unregister_tier_usage(const UUID& tier_id);
 
     /** True once a tier id has a series. Lets a caller avoid double work. */
-    bool HasTier(const UUID& tier_id) const;
+    bool has_tier(const UUID& tier_id) const;
 
-    void OnReplicaAdded(const UUID& tier_id);
-    void OnReplicaRemoved(const UUID& tier_id);
+    void on_replica_added(const UUID& tier_id);
+    void on_replica_removed(const UUID& tier_id);
 
-    void OnEvicted(const UUID& tier_id);
+    void on_evicted(const UUID& tier_id);
     // OnMoved classifies by priority: down = offload, up = onboard, both
     // counted on the source tier.
-    void OnMoved(const UUID& source_tier, const UUID& dest_tier);
+    void on_moved(const UUID& source_tier, const UUID& dest_tier);
 
     void serialize(std::string& str);
     std::string summary_metrics();
@@ -237,7 +237,7 @@ struct TierMetric {
 
     // Polls each tier's usage into used_bytes. Only called from
     // serialize()/summary_metrics(), never from the data path.
-    void RefreshUsage();
+    void refresh_usage_();
 
     std::unordered_map<UUID, TierEntry> tiers_;
 };
@@ -252,21 +252,21 @@ struct KeyRetentionMetric {
             std::chrono::steady_clock::now());
 
     // Data path hooks: lock-free, O(1).
-    void OnKeyCreated(std::chrono::steady_clock::time_point birth);
-    void OnKeyRemoved(std::chrono::steady_clock::time_point birth);
+    void on_key_created(std::chrono::steady_clock::time_point birth);
+    void on_key_removed(std::chrono::steady_clock::time_point birth);
 
-    KeyRetentionSnapshot Snapshot();
+    KeyRetentionSnapshot snapshot();
     void serialize(std::string& str);
     std::string summary_metrics();
 
    private:
-    void CollectBuckets(std::vector<int64_t>& live_age_buckets,
-                        std::vector<int64_t>& removed_buckets);
-    std::vector<int64_t> BuildLiveAgeBuckets(int64_t t) const;
-    int64_t ToOffsetSeconds(std::chrono::steady_clock::time_point tp) const;
-    size_t CohortIndex(int64_t birth_offset_seconds) const;
+    void collect_buckets_(std::vector<int64_t>& live_age_buckets,
+                          std::vector<int64_t>& removed_buckets);
+    std::vector<int64_t> build_live_age_buckets_(int64_t t) const;
+    int64_t to_offset_seconds_(std::chrono::steady_clock::time_point tp) const;
+    size_t cohort_index_(int64_t birth_offset_seconds) const;
     // Geometric (~1.3x) birth-offset boundaries for the cohort counters.
-    static std::vector<int64_t> BuildCohortBounds();
+    static std::vector<int64_t> build_cohort_bounds_();
 
    private:
     const std::chrono::steady_clock::time_point anchor_;
@@ -274,19 +274,19 @@ struct KeyRetentionMetric {
     const std::string prefix_;
     const std::map<std::string, std::string> labels_;
 
-    ylt::metric::gauge_t live_keys;
-    ylt::metric::counter_t removed_keys;
-    ylt::metric::histogram_t removed_age;
+    ylt::metric::gauge_t live_keys_;
+    ylt::metric::counter_t removed_keys_;
+    ylt::metric::histogram_t removed_age_;
 
     // Birth cohorts for the live-age distribution. cohorts_[i] counts
     // live keys whose birth offset (seconds since anchor_) falls in
     // [cohort_bounds_[i], cohort_bounds_[i+1]); the last slot extends to
-    // +inf (births beyond kCohortCoverageSeconds clamp into it).
+    // +inf (births beyond COHORT_COVERAGE_SECONDS clamp into it).
     // At scrape time a slot's keys are all estimated at "now - midpoint(slot)",
     // so the error is at most one slot width.
     // Example: a key born 100s after anchor lands in slot [81, 106);
     // at t=1000s its age is estimated as 1000 - 93 = 907s (true: 900s).
-    static constexpr int64_t kCohortCoverageSeconds = 365 * 24 * 3600;
+    static constexpr int64_t COHORT_COVERAGE_SECONDS = 365 * 24 * 3600;
     std::vector<int64_t> cohort_bounds_;
     std::vector<std::atomic<int64_t>> cohorts_;
 };
@@ -295,12 +295,12 @@ struct KeyRetentionMetric {
 // Keep these totals internal to avoid exporting a second set of delete metrics.
 class RemoveRequestMetric {
    public:
-    void Record(bool success) {
+    void record(bool success) {
         auto& counter = success ? successes_ : failures_;
         counter.fetch_add(1, std::memory_order_relaxed);
     }
 
-    RemoveCounts Snapshot() const {
+    RemoveCounts snapshot() const {
         // Count each outcome once, even if a deletion finishes during the read.
         const auto failures = failures_.load(std::memory_order_relaxed);
         const auto successes = successes_.load(std::memory_order_relaxed);
@@ -335,7 +335,7 @@ struct P2PClientMetric {
     RemoveRequestMetric remove_by_regex;
 
    public:
-    static std::unique_ptr<P2PClientMetric> Create(
+    static std::unique_ptr<P2PClientMetric> create(
         const std::map<std::string, std::string>& labels = {});
 
     explicit P2PClientMetric(
@@ -343,12 +343,14 @@ struct P2PClientMetric {
         const std::map<std::string, std::string>& labels = {});
     ~P2PClientMetric();
 
-    uint64_t GetReportingInterval() const { return metrics_interval_seconds_; }
-    void StartMetricReporting(uint64_t interval_seconds);
+    uint64_t get_reporting_interval() const {
+        return metrics_interval_seconds_;
+    }
+    void start_metric_reporting(uint64_t interval_seconds);
     // Stop and join the reporter, then clear the reporting interval.
-    void StopMetricReporting();
+    void stop_metric_reporting();
 
-    ClientMetricSnapshot BuildSyncSnapshot();
+    ClientMetricSnapshot build_sync_snapshot();
 
     void serialize(std::string& str);
     std::string summary_metrics();
@@ -358,7 +360,7 @@ struct P2PClientMetric {
     std::atomic<bool> should_stop_metrics_thread_{false};
     uint64_t metrics_interval_seconds_{0};
 
-    void StartMetricsReportingThread();
+    void start_metrics_reporting_thread_();
 };
 
 }  // namespace mooncake

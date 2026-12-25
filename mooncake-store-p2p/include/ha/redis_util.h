@@ -20,7 +20,7 @@ struct RedisReplyDeleter {
 /// destruction. Usage: RedisReplyPtr reply((redisReply*)redisCommand(...));
 using RedisReplyPtr = std::unique_ptr<redisReply, RedisReplyDeleter>;
 
-namespace RedisUtil {
+namespace redis_util {
 
 bool ParseEndpoint(const std::string& redis_endpoint, std::string& host,
                    int& port);
@@ -34,7 +34,7 @@ redisContext* CreateConnection(const std::string& redis_endpoint,
                                int connect_timeout_ms = 5000,
                                int command_timeout_ms = 3000);
 
-}  // namespace RedisUtil
+}  // namespace redis_util
 
 }  // namespace mooncake
 

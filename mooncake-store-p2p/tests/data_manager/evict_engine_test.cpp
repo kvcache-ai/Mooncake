@@ -51,10 +51,10 @@ namespace {
 
 using namespace std::chrono_literals;
 
-constexpr size_t kBlockSize = 4096;
-constexpr size_t kFastCapacity = 4u << 20;
-constexpr size_t kSlowCapacity = 4u << 20;
-constexpr UUID kUnknownTiler{0xdead, 0xbeef};
+constexpr size_t TEST_BLOCK_SIZE = 4096;
+constexpr size_t FAST_CAPACITY = 4u << 20;
+constexpr size_t SLOW_CAPACITY = 4u << 20;
+constexpr UUID UNKNOWN_TILER{0xdead, 0xbeef};
 
 /**
  * @class ManualClock
@@ -64,11 +64,11 @@ constexpr UUID kUnknownTiler{0xdead, 0xbeef};
  */
 class ManualClock final : public Clock {
    public:
-    time_point Now() const override {
+    time_point now() const override {
         return now_.load(std::memory_order_acquire);
     }
 
-    void Advance(std::chrono::milliseconds delta) {
+    void advance(std::chrono::milliseconds delta) {
         now_.store(now_.load(std::memory_order_acquire) + delta,
                    std::memory_order_release);
     }
@@ -86,8 +86,8 @@ class ManualClock final : public Clock {
  */
 class AcceptingSink final : public EventSink {
    public:
-    QueuePushResult Publish(BlockEvent) override {
-        return QueuePushResult::kEnqueued;
+    QueuePushResult publish(BlockEvent) override {
+        return QueuePushResult::ENQUEUED;
     }
 };
 
@@ -99,52 +99,53 @@ class CandidateInjectingIndex final : public BlockIndex {
     explicit CandidateInjectingIndex(std::unique_ptr<BlockIndex> delegate)
         : delegate_(std::move(delegate)) {}
 
-    void Inject(BlockToken token) { injected_.push_back(std::move(token)); }
+    void inject(BlockToken token) { injected_.push_back(std::move(token)); }
 
-    tl::expected<ImmutableBlock, ErrorCode> Insert(
+    tl::expected<ImmutableBlock, ErrorCode> insert(
         CompletedBlock&& block,
         const BlockRegistrationHandle& registration) override {
-        return delegate_->Insert(std::move(block), registration);
+        return delegate_->insert(std::move(block), registration);
     }
-    std::optional<ImmutableBlock> Lookup(
+    std::optional<ImmutableBlock> lookup(
         const BlockRegistrationHandle& registration) const override {
-        return delegate_->Lookup(registration);
+        return delegate_->lookup(registration);
     }
-    BlockEntryPtr Erase(const BlockRegistrationHandle& registration,
+    BlockEntryPtr erase(const BlockRegistrationHandle& registration,
                         std::optional<BlockId> expected_id) override {
-        return delegate_->Erase(registration, expected_id);
+        return delegate_->erase(registration, expected_id);
     }
-    BlockEntryPtr EraseById(RegistrationId id,
-                            std::optional<BlockId> expected_id) override {
-        return delegate_->EraseById(id, expected_id);
+    BlockEntryPtr erase_by_id(RegistrationId id,
+                              std::optional<BlockId> expected_id) override {
+        return delegate_->erase_by_id(id, expected_id);
     }
-    void OnAccess(const BlockToken& token) override {
-        delegate_->OnAccess(token);
+    void on_access(const BlockToken& token) override {
+        delegate_->on_access(token);
     }
-    std::vector<BlockToken> SelectVictims(size_t target_bytes) override {
+    std::vector<BlockToken> select_victims(size_t target_bytes) override {
         if (target_bytes == 0) return {};
         std::vector<BlockToken> victims;
         victims.swap(injected_);
         size_t selected_bytes = 0;
         for (const auto& token : victims) selected_bytes += token.size_bytes;
         if (selected_bytes < target_bytes) {
-            auto live = delegate_->SelectVictims(target_bytes - selected_bytes);
+            auto live =
+                delegate_->select_victims(target_bytes - selected_bytes);
             for (auto& token : live) victims.push_back(std::move(token));
         }
         return victims;
     }
-    std::vector<BlockEntryPtr> SnapshotShard(size_t shard_id) const override {
-        return delegate_->SnapshotShard(shard_id);
+    std::vector<BlockEntryPtr> snapshot_shard(size_t shard_id) const override {
+        return delegate_->snapshot_shard(shard_id);
     }
-    std::vector<BlockEntryPtr> Drain() override {
+    std::vector<BlockEntryPtr> drain() override {
         injected_.clear();
-        return delegate_->Drain();
+        return delegate_->drain();
     }
-    size_t ShardCount() const override { return delegate_->ShardCount(); }
-    BlockIndexStats Stats() const override { return delegate_->Stats(); }
-    UUID TilerId() const override { return delegate_->TilerId(); }
-    size_t ShardFor(RegistrationId id) const override {
-        return delegate_->ShardFor(id);
+    size_t shard_count() const override { return delegate_->shard_count(); }
+    BlockIndexStats stats() const override { return delegate_->stats(); }
+    UUID tiler_id() const override { return delegate_->tiler_id(); }
+    size_t shard_for(RegistrationId id) const override {
+        return delegate_->shard_for(id);
     }
 
    private:
@@ -191,20 +192,20 @@ class EvictEngineTest : public ::testing::Test {
         registry_ = BlockRegistry(BlockRegistryConfig{/*shard_count=*/8});
         sink_ = std::make_shared<AcceptingSink>();
 
-        auto fast = MakeDramTiler(/*priority=*/100, kFastCapacity);
-        auto slow = MakeSsdTiler(/*priority=*/10, kSlowCapacity);
+        auto fast = make_dram_tiler_(/*priority=*/100, FAST_CAPACITY);
+        auto slow = make_ssd_tiler_(/*priority=*/10, SLOW_CAPACITY);
         ASSERT_NE(fast, nullptr);
         ASSERT_NE(slow, nullptr);
         fast_ = fast.get();
         slow_ = slow.get();
         tilers_.by_priority.push_back(std::move(fast));
         tilers_.by_priority.push_back(std::move(slow));
-        tilers_.Rebuild();
+        tilers_.rebuild();
 
         tracker_ = std::make_shared<FrequencyTracker>();
 
-        for (auto* tiler : tilers_.All()) {
-            tiler->SetEventPublisher(EventPublisher(sink_));
+        for (auto* tiler : tilers_.all()) {
+            tiler->set_event_publisher(EventPublisher(sink_));
         }
 
         callbacks_.remove_replica =
@@ -219,11 +220,11 @@ class EvictEngineTest : public ::testing::Test {
             &tilers_, &registry_, &copier_, &callbacks_,
             [this](const UUID& tiler_id, size_t size, size_t alignment,
                    AllocationSource) -> tl::expected<MutableBlock, ErrorCode> {
-                TilerManager* tiler = tilers_.Find(tiler_id);
+                TilerManager* tiler = tilers_.find(tiler_id);
                 if (tiler == nullptr) {
                     return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
                 }
-                return tiler->Allocate(size, alignment);
+                return tiler->allocate(size, alignment);
             });
         evict_ = std::make_unique<EvictEngine>(
             &tilers_, &registry_, &callbacks_, clock_,
@@ -240,11 +241,11 @@ class EvictEngineTest : public ::testing::Test {
         std::filesystem::remove_all(storage_dir_);
     }
 
-    std::unique_ptr<TilerManager> MakeDramTiler(int32_t priority,
-                                                size_t capacity) {
+    std::unique_ptr<TilerManager> make_dram_tiler_(int32_t priority,
+                                                   size_t capacity) {
         DramArenaConfig arena;
         arena.capacity_bytes = capacity;
-        // Alignment 1 makes Usage() exactly the sum of the block sizes, so the
+        // Alignment 1 makes usage() exactly the sum of the block sizes, so the
         // free_bytes bracket can be asserted as equalities rather than bounds.
         arena.alignment = 1;
         DramBlockPoolConfig pool_config;
@@ -254,19 +255,19 @@ class EvictEngineTest : public ::testing::Test {
                                     std::shared_ptr<TransferEngine>{});
         if (!pool) {
             ADD_FAILURE() << "CreateBlockPool(DRAM) failed: "
-                          << toString(pool.error());
+                          << ToString(pool.error());
             return nullptr;
         }
         LogicalTilerConfig logical;
-        logical.tiler_id = generate_uuid();
+        logical.tiler_id = GenerateUuid();
         logical.memory_type = MemoryType::DRAM;
         logical.priority = priority;
         logical.tags = {"fast"};
         auto index = CreateBlockIndex(BlockIndexConfig{}, logical.tiler_id,
-                                      (*pool)->Capacity());
+                                      (*pool)->capacity());
         if (!index) {
             ADD_FAILURE() << "CreateBlockIndex failed: "
-                          << toString(index.error());
+                          << ToString(index.error());
             return nullptr;
         }
         return std::make_unique<TilerManager>(
@@ -275,8 +276,8 @@ class EvictEngineTest : public ::testing::Test {
             std::move(pool.value()), registry_, EventPublisher());
     }
 
-    std::unique_ptr<TilerManager> MakeSsdTiler(int32_t priority,
-                                               size_t capacity) {
+    std::unique_ptr<TilerManager> make_ssd_tiler_(int32_t priority,
+                                                  size_t capacity) {
         SSDDeviceConfig device;
         device.file_path = (storage_dir_ / "slow.data").string();
         device.capacity_bytes = capacity;
@@ -287,19 +288,19 @@ class EvictEngineTest : public ::testing::Test {
                                     std::shared_ptr<TransferEngine>{});
         if (!pool) {
             ADD_FAILURE() << "CreateBlockPool(SSD) failed: "
-                          << toString(pool.error());
+                          << ToString(pool.error());
             return nullptr;
         }
         LogicalTilerConfig logical;
-        logical.tiler_id = generate_uuid();
+        logical.tiler_id = GenerateUuid();
         logical.memory_type = MemoryType::NVME;
         logical.priority = priority;
         logical.tags = {"slow"};
         auto index = CreateBlockIndex(BlockIndexConfig{}, logical.tiler_id,
-                                      (*pool)->Capacity());
+                                      (*pool)->capacity());
         if (!index) {
             ADD_FAILURE() << "CreateBlockIndex failed: "
-                          << toString(index.error());
+                          << ToString(index.error());
             return nullptr;
         }
         return std::make_unique<TilerManager>(
@@ -309,101 +310,102 @@ class EvictEngineTest : public ::testing::Test {
     }
 
     /** Allocate, fill and register `key`, returning the caller's snapshot. */
-    ImmutableBlock Commit(TilerManager& tiler, std::string_view key,
-                          uint8_t seed) {
-        const std::vector<uint8_t> payload = Pattern(kBlockSize, seed);
-        auto allocated = tiler.Allocate(payload.size());
+    ImmutableBlock commit_(TilerManager& tiler, std::string_view key,
+                           uint8_t seed) {
+        const std::vector<uint8_t> payload = Pattern(TEST_BLOCK_SIZE, seed);
+        auto allocated = tiler.allocate(payload.size());
         CHECK(allocated.has_value()) << "test setup: Allocate failed";
-        CHECK(allocated->Write(0, AsBytes(payload)).has_value());
+        CHECK(allocated->write(0, AsBytes(payload)).has_value());
         auto completed =
-            std::move(allocated.value()).Complete(std::string(key));
+            std::move(allocated.value()).complete(std::string(key));
         CHECK(completed.has_value()) << "test setup: Complete failed";
-        auto registered = tiler.Register(key, std::move(completed.value()));
+        auto registered =
+            tiler.register_block(key, std::move(completed.value()));
         CHECK(registered.has_value()) << "test setup: Register failed";
         return std::move(registered.value());
     }
 
     /** Drops the snapshot, so the index is the only holder of the bytes. */
-    void CommitAndForget(TilerManager& tiler, std::string_view key,
-                         uint8_t seed) {
-        Commit(tiler, key, seed);
+    void commit_and_forget_(TilerManager& tiler, std::string_view key,
+                            uint8_t seed) {
+        commit_(tiler, key, seed);
     }
 
-    BlockRegistrationHandle HandleFor(std::string_view key) {
-        auto handle = registry_.Match(key);
+    BlockRegistrationHandle handle_for_(std::string_view key) {
+        auto handle = registry_.match(key);
         CHECK(handle.has_value()) << "test setup: no live registration";
         return handle.value();
     }
 
-    bool Present(TilerManager& tiler, std::string_view key) {
-        auto handle = registry_.Match(key);
+    bool present_(TilerManager& tiler, std::string_view key) {
+        auto handle = registry_.match(key);
         if (!handle.has_value()) return false;
-        return tiler.Match(handle.value()).has_value();
+        return tiler.match(handle.value()).has_value();
     }
 
     /**
      * @brief A read of the key, the way the data plane reports one.
      *
-     * Through TilerManager::NotifyAccess, which is what DataManager::Get
+     * Through TilerManager::notify_access, which is what DataManager::Get
      * calls: it updates the tier's eviction ordering and publishes the fact.
      * Feeding the policy directly would leave the ordering that actually
      * chooses victims untouched, so the test would assert nothing.
      */
-    void RecordAccess(TilerManager& tiler, std::string_view key) {
-        auto handle = registry_.Match(key);
+    void record_access_(TilerManager& tiler, std::string_view key) {
+        auto handle = registry_.match(key);
         CHECK(handle.has_value()) << "test setup: no live registration";
-        auto block = tiler.Match(handle.value());
+        auto block = tiler.match(handle.value());
         CHECK(block.has_value()) << "test setup: no replica to read";
-        tiler.NotifyAccess(handle.value(), block.value());
+        tiler.notify_access(handle.value(), block.value());
     }
 
     /** Offer a candidate captured before a mutation through the test backend.
      */
-    void InjectStaleToken(TilerManager& tiler,
-                          const BlockRegistrationHandle& handle,
-                          const BlockId& block_id, size_t size_bytes) {
+    void inject_stale_token_(TilerManager& tiler,
+                             const BlockRegistrationHandle& handle,
+                             const BlockId& block_id, size_t size_bytes) {
         BlockToken token;
-        token.key = handle.Key();
-        token.registration_id = handle.Id();
-        token.registration = handle.Downgrade();
-        token.tiler_id = tiler.Id();
+        token.key = handle.key();
+        token.registration_id = handle.id();
+        token.registration = handle.downgrade();
+        token.tiler_id = tiler.id();
         token.block_id = block_id;
         token.size_bytes = size_bytes;
-        auto* index = dynamic_cast<CandidateInjectingIndex*>(tiler.Index());
+        auto* index = dynamic_cast<CandidateInjectingIndex*>(tiler.index());
         CHECK(index != nullptr);
-        index->Inject(std::move(token));
+        index->inject(std::move(token));
     }
 
-    ReclaimRequest RequestFor(size_t target_bytes) const {
+    ReclaimRequest request_for_(size_t target_bytes) const {
         ReclaimRequest request;
-        request.tiler_id = fast_->Id();
-        request.source = AllocationSource::kPut;
-        request.allocation_size = kBlockSize;
+        request.tiler_id = fast_->id();
+        request.source = AllocationSource::PUT;
+        request.allocation_size = TEST_BLOCK_SIZE;
         request.reclaim_target_bytes = target_bytes;
         request.round = 0;
-        request.deadline = clock_->Now() + 10s;
+        request.deadline = clock_->now() + 10s;
         return request;
     }
 
-    BlockToken EvictToken(const BlockRegistrationHandle& registration,
-                          const UUID& source_tiler,
-                          const BlockId& block_id) const {
+    BlockToken evict_token_(const BlockRegistrationHandle& registration,
+                            const UUID& source_tiler,
+                            const BlockId& block_id) const {
         BlockToken token;
-        token.key = registration.Key();
-        token.registration_id = registration.Id();
-        token.registration = registration.Downgrade();
+        token.key = registration.key();
+        token.registration_id = registration.id();
+        token.registration = registration.downgrade();
         token.tiler_id = source_tiler;
         token.block_id = block_id;
         return token;
     }
 
     /** Keys whose last replica went with an eviction. */
-    std::vector<std::string> Orphaned() const {
+    std::vector<std::string> get_orphaned_() const {
         std::lock_guard<std::mutex> lock(removed_mu_);
         return orphaned_;
     }
 
-    std::vector<std::pair<std::string, UUID>> RemovedReplicas() const {
+    std::vector<std::pair<std::string, UUID>> removed_replicas_() const {
         std::lock_guard<std::mutex> lock(removed_mu_);
         return removed_;
     }
@@ -429,32 +431,32 @@ class EvictEngineTest : public ::testing::Test {
 // than was asked for would throw away hot data the caller never needed freed.
 TEST_F(EvictEngineTest, ColdestVictimsGoFirstAndTheRoundStopsAtTheTarget) {
     for (int i = 0; i < 6; ++i) {
-        CommitAndForget(*fast_, "evict/cold/" + std::to_string(i),
-                        static_cast<uint8_t>(i));
+        commit_and_forget_(*fast_, "evict/cold/" + std::to_string(i),
+                           static_cast<uint8_t>(i));
     }
-    ASSERT_EQ(fast_->IndexStats().entry_count, 6U);
+    ASSERT_EQ(fast_->index_stats().entry_count, 6U);
 
-    auto result = evict_->ReclaimOneRound(RequestFor(2 * kBlockSize));
-    ASSERT_TRUE(result.has_value()) << toString(result.error());
+    auto result = evict_->reclaim_one_round(request_for_(2 * TEST_BLOCK_SIZE));
+    ASSERT_TRUE(result.has_value()) << ToString(result.error());
 
     EXPECT_EQ(result->candidates_examined, 2U);
-    EXPECT_EQ(result->logically_detached_bytes, 2 * kBlockSize);
-    EXPECT_EQ(result->physically_reclaimed_bytes, 2 * kBlockSize);
+    EXPECT_EQ(result->logically_detached_bytes, 2 * TEST_BLOCK_SIZE);
+    EXPECT_EQ(result->physically_reclaimed_bytes, 2 * TEST_BLOCK_SIZE);
     EXPECT_FALSE(result->deadline_reached);
 
     // The two oldest committed keys went; the other four stayed.
-    EXPECT_FALSE(Present(*fast_, "evict/cold/0"));
-    EXPECT_FALSE(Present(*fast_, "evict/cold/1"));
+    EXPECT_FALSE(present_(*fast_, "evict/cold/0"));
+    EXPECT_FALSE(present_(*fast_, "evict/cold/1"));
     for (int i = 2; i < 6; ++i) {
-        EXPECT_TRUE(Present(*fast_, "evict/cold/" + std::to_string(i)))
+        EXPECT_TRUE(present_(*fast_, "evict/cold/" + std::to_string(i)))
             << "round drained past its target at index " << i;
     }
-    EXPECT_EQ(fast_->IndexStats().entry_count, 4U);
+    EXPECT_EQ(fast_->index_stats().entry_count, 4U);
 
-    const auto removed = RemovedReplicas();
+    const auto removed = removed_replicas_();
     ASSERT_EQ(removed.size(), 2U);
     EXPECT_EQ(removed[0].first, "evict/cold/0");
-    EXPECT_EQ(removed[0].second, fast_->Id());
+    EXPECT_EQ(removed[0].second, fast_->id());
     EXPECT_EQ(removed[1].first, "evict/cold/1");
 }
 
@@ -462,19 +464,19 @@ TEST_F(EvictEngineTest, ColdestVictimsGoFirstAndTheRoundStopsAtTheTarget) {
 // has been read is banded warmer and must outlive the untouched ones.
 TEST_F(EvictEngineTest, AReadKeyIsNotTheFirstVictimDespiteBeingOldest) {
     for (int i = 0; i < 4; ++i) {
-        CommitAndForget(*fast_, "evict/warm/" + std::to_string(i),
-                        static_cast<uint8_t>(i));
+        commit_and_forget_(*fast_, "evict/warm/" + std::to_string(i),
+                           static_cast<uint8_t>(i));
     }
-    for (int i = 0; i < 3; ++i) RecordAccess(*fast_, "evict/warm/0");
+    for (int i = 0; i < 3; ++i) record_access_(*fast_, "evict/warm/0");
 
-    auto result = evict_->ReclaimOneRound(RequestFor(2 * kBlockSize));
-    ASSERT_TRUE(result.has_value()) << toString(result.error());
-    EXPECT_EQ(result->logically_detached_bytes, 2 * kBlockSize);
+    auto result = evict_->reclaim_one_round(request_for_(2 * TEST_BLOCK_SIZE));
+    ASSERT_TRUE(result.has_value()) << ToString(result.error());
+    EXPECT_EQ(result->logically_detached_bytes, 2 * TEST_BLOCK_SIZE);
 
-    EXPECT_TRUE(Present(*fast_, "evict/warm/0"));
-    EXPECT_FALSE(Present(*fast_, "evict/warm/1"));
-    EXPECT_FALSE(Present(*fast_, "evict/warm/2"));
-    EXPECT_TRUE(Present(*fast_, "evict/warm/3"));
+    EXPECT_TRUE(present_(*fast_, "evict/warm/0"));
+    EXPECT_FALSE(present_(*fast_, "evict/warm/1"));
+    EXPECT_FALSE(present_(*fast_, "evict/warm/2"));
+    EXPECT_TRUE(present_(*fast_, "evict/warm/3"));
 }
 
 // The central distinction. A reader's snapshot keeps the bytes alive, so the
@@ -482,29 +484,29 @@ TEST_F(EvictEngineTest, AReadKeyIsNotTheFirstVictimDespiteBeingOldest) {
 // reclaimed would tell AllocateWithPolicy to retry an allocation that has no
 // more room than before.
 TEST_F(EvictEngineTest, ADetachedButHeldVictimIsNotReportedAsReclaimed) {
-    ImmutableBlock held = Commit(*fast_, "evict/held", 0x11);
+    ImmutableBlock held = commit_(*fast_, "evict/held", 0x11);
     ASSERT_TRUE(static_cast<bool>(held));
-    CommitAndForget(*fast_, "evict/held/other", 0x12);
-    const size_t usage_before = fast_->Usage();
+    commit_and_forget_(*fast_, "evict/held/other", 0x12);
+    const size_t usage_before = fast_->usage();
 
-    auto result = evict_->ReclaimOneRound(RequestFor(kBlockSize));
-    ASSERT_TRUE(result.has_value()) << toString(result.error());
+    auto result = evict_->reclaim_one_round(request_for_(TEST_BLOCK_SIZE));
+    ASSERT_TRUE(result.has_value()) << ToString(result.error());
 
     EXPECT_EQ(result->candidates_examined, 1U);
-    EXPECT_EQ(result->logically_detached_bytes, kBlockSize);
+    EXPECT_EQ(result->logically_detached_bytes, TEST_BLOCK_SIZE);
     EXPECT_EQ(result->physically_reclaimed_bytes, 0U);
     EXPECT_EQ(result->free_bytes_after, result->free_bytes_before);
-    EXPECT_EQ(fast_->Usage(), usage_before);
+    EXPECT_EQ(fast_->usage(), usage_before);
 
     // Logically gone for every new lookup, physically still there.
-    EXPECT_FALSE(Present(*fast_, "evict/held"));
-    std::vector<uint8_t> readback(kBlockSize, 0);
-    ASSERT_TRUE(held.Read(0, AsWritableBytes(readback)).has_value());
-    EXPECT_EQ(readback, Pattern(kBlockSize, 0x11));
+    EXPECT_FALSE(present_(*fast_, "evict/held"));
+    std::vector<uint8_t> readback(TEST_BLOCK_SIZE, 0);
+    ASSERT_TRUE(held.read(0, AsWritableBytes(readback)).has_value());
+    EXPECT_EQ(readback, Pattern(TEST_BLOCK_SIZE, 0x11));
 
     // Only the last reader going away gives the space back.
     held = ImmutableBlock();
-    EXPECT_EQ(fast_->Usage(), usage_before - kBlockSize);
+    EXPECT_EQ(fast_->usage(), usage_before - TEST_BLOCK_SIZE);
 }
 
 // The bracket is what the pool reported before and after, not an accumulator
@@ -512,23 +514,23 @@ TEST_F(EvictEngineTest, ADetachedButHeldVictimIsNotReportedAsReclaimed) {
 // caller that trusted a victim-derived number would over-count its room.
 TEST_F(EvictEngineTest, FreeBytesAreReadFromThePoolAroundTheRound) {
     for (int i = 0; i < 4; ++i) {
-        CommitAndForget(*fast_, "evict/bracket/" + std::to_string(i),
-                        static_cast<uint8_t>(i));
+        commit_and_forget_(*fast_, "evict/bracket/" + std::to_string(i),
+                           static_cast<uint8_t>(i));
     }
     // Allocated but never completed or registered: invisible to the index and
     // to the policy, yet very much charged to the pool.
-    auto reserved = fast_->Allocate(kBlockSize);
-    ASSERT_TRUE(reserved.has_value()) << toString(reserved.error());
+    auto reserved = fast_->allocate(TEST_BLOCK_SIZE);
+    ASSERT_TRUE(reserved.has_value()) << ToString(reserved.error());
 
-    const size_t free_before = fast_->FreeBytes();
-    ASSERT_EQ(free_before, kFastCapacity - 5 * kBlockSize);
+    const size_t free_before = fast_->free_bytes();
+    ASSERT_EQ(free_before, FAST_CAPACITY - 5 * TEST_BLOCK_SIZE);
 
-    auto result = evict_->ReclaimOneRound(RequestFor(2 * kBlockSize));
-    ASSERT_TRUE(result.has_value()) << toString(result.error());
+    auto result = evict_->reclaim_one_round(request_for_(2 * TEST_BLOCK_SIZE));
+    ASSERT_TRUE(result.has_value()) << ToString(result.error());
 
     EXPECT_EQ(result->free_bytes_before, free_before);
-    EXPECT_EQ(result->free_bytes_after, fast_->FreeBytes());
-    EXPECT_EQ(result->free_bytes_after, kFastCapacity - 3 * kBlockSize);
+    EXPECT_EQ(result->free_bytes_after, fast_->free_bytes());
+    EXPECT_EQ(result->free_bytes_after, FAST_CAPACITY - 3 * TEST_BLOCK_SIZE);
     EXPECT_EQ(result->physically_reclaimed_bytes,
               result->free_bytes_after - result->free_bytes_before);
 }
@@ -538,47 +540,47 @@ TEST_F(EvictEngineTest, FreeBytesAreReadFromThePoolAroundTheRound) {
 // drop the live replacement.
 TEST_F(EvictEngineTest, AReplacedBlockIsSkippedAndTheLiveOneSurvives) {
     const std::string key = "evict/replaced";
-    ImmutableBlock first = Commit(*fast_, key, 0x21);
+    ImmutableBlock first = commit_(*fast_, key, 0x21);
     ASSERT_TRUE(static_cast<bool>(first));
-    const BlockRegistrationHandle registration = HandleFor(key);
+    const BlockRegistrationHandle registration = handle_for_(key);
 
-    const BlockId first_id = first.Id();
-    ASSERT_TRUE(fast_->Delete(registration, first.Id()).has_value());
+    const BlockId first_id = first.id();
+    ASSERT_TRUE(fast_->delete_key(registration, first.id()).has_value());
     first = ImmutableBlock();
-    const std::vector<uint8_t> payload = Pattern(kBlockSize, 0x22);
-    auto allocated = fast_->Allocate(payload.size());
+    const std::vector<uint8_t> payload = Pattern(TEST_BLOCK_SIZE, 0x22);
+    auto allocated = fast_->allocate(payload.size());
     ASSERT_TRUE(allocated.has_value());
-    ASSERT_TRUE(allocated->Write(0, AsBytes(payload)).has_value());
-    auto completed = std::move(allocated.value()).Complete(key);
+    ASSERT_TRUE(allocated->write(0, AsBytes(payload)).has_value());
+    auto completed = std::move(allocated.value()).complete(key);
     ASSERT_TRUE(completed.has_value());
     auto second =
-        fast_->RegisterWithHandle(std::move(completed.value()), registration);
-    ASSERT_TRUE(second.has_value()) << toString(second.error());
+        fast_->register_with_handle(std::move(completed.value()), registration);
+    ASSERT_TRUE(second.has_value()) << ToString(second.error());
 
     // Offer the candidate that was captured before the replacement.
-    InjectStaleToken(*fast_, registration, first_id, kBlockSize);
+    inject_stale_token_(*fast_, registration, first_id, TEST_BLOCK_SIZE);
 
-    auto result = evict_->ReclaimOneRound(RequestFor(kBlockSize));
-    ASSERT_TRUE(result.has_value()) << toString(result.error());
+    auto result = evict_->reclaim_one_round(request_for_(TEST_BLOCK_SIZE));
+    ASSERT_TRUE(result.has_value()) << ToString(result.error());
 
     EXPECT_EQ(result->candidates_examined, 1U);
     EXPECT_EQ(result->logically_detached_bytes, 0U);
     EXPECT_EQ(result->physically_reclaimed_bytes, 0U);
-    EXPECT_EQ(evict_->Stats().victims_stale, 1U);
-    EXPECT_EQ(evict_->Stats().victims_detached, 0U);
+    EXPECT_EQ(evict_->stats().victims_stale, 1U);
+    EXPECT_EQ(evict_->stats().victims_detached, 0U);
 
-    auto live = fast_->Match(registration);
+    auto live = fast_->match(registration);
     ASSERT_TRUE(live.has_value());
-    EXPECT_EQ(live->Id(), second->Id());
-    std::vector<uint8_t> readback(kBlockSize, 0);
-    ASSERT_TRUE(live->Read(0, AsWritableBytes(readback)).has_value());
+    EXPECT_EQ(live->id(), second->id());
+    std::vector<uint8_t> readback(TEST_BLOCK_SIZE, 0);
+    ASSERT_TRUE(live->read(0, AsWritableBytes(readback)).has_value());
     EXPECT_EQ(readback, payload);
-    EXPECT_TRUE(RemovedReplicas().empty());
+    EXPECT_TRUE(removed_replicas_().empty());
 
     // Skipping the stale candidate must leave the live block selectable.
-    const auto candidates = fast_->Index()->SelectVictims(kBlockSize);
+    const auto candidates = fast_->index()->select_victims(TEST_BLOCK_SIZE);
     ASSERT_EQ(candidates.size(), 1U);
-    EXPECT_EQ(candidates[0].block_id, second->Id());
+    EXPECT_EQ(candidates[0].block_id, second->id());
 }
 
 // Delete-then-recreate gives the key a new identity. The old token upgrades
@@ -586,34 +588,34 @@ TEST_F(EvictEngineTest, AReplacedBlockIsSkippedAndTheLiveOneSurvives) {
 // the data a caller has just written under the same name.
 TEST_F(EvictEngineTest, ARetiredRegistrationIsSkippedAndTheNewKeySurvives) {
     const std::string key = "evict/recreated";
-    ImmutableBlock first = Commit(*fast_, key, 0x31);
+    ImmutableBlock first = commit_(*fast_, key, 0x31);
     ASSERT_TRUE(static_cast<bool>(first));
     // Held on purpose: the weak handle in the victim must still upgrade, so
     // the skip is decided by retirement and canonicality, not by a dead
     // pointer.
-    const BlockRegistrationHandle retired = HandleFor(key);
+    const BlockRegistrationHandle retired = handle_for_(key);
 
     {
-        auto guard = retired.LockMutation();
-        retired.Retire(guard);
+        auto guard = retired.lock_mutation();
+        retired.retire(guard);
     }
-    ImmutableBlock recreated = Commit(*fast_, key, 0x32);
+    ImmutableBlock recreated = commit_(*fast_, key, 0x32);
     ASSERT_TRUE(static_cast<bool>(recreated));
-    ASSERT_NE(recreated.Registration(), retired.Id());
+    ASSERT_NE(recreated.registration(), retired.id());
 
-    auto result = evict_->ReclaimOneRound(RequestFor(kBlockSize));
-    ASSERT_TRUE(result.has_value()) << toString(result.error());
+    auto result = evict_->reclaim_one_round(request_for_(TEST_BLOCK_SIZE));
+    ASSERT_TRUE(result.has_value()) << ToString(result.error());
 
     EXPECT_EQ(result->candidates_examined, 1U);
     EXPECT_EQ(result->logically_detached_bytes, 0U);
-    EXPECT_EQ(evict_->Stats().victims_stale, 1U);
+    EXPECT_EQ(evict_->stats().victims_stale, 1U);
 
     // The key a caller can see today is untouched.
-    EXPECT_TRUE(Present(*fast_, key));
-    auto live = fast_->Match(HandleFor(key));
+    EXPECT_TRUE(present_(*fast_, key));
+    auto live = fast_->match(handle_for_(key));
     ASSERT_TRUE(live.has_value());
-    EXPECT_EQ(live->Id(), recreated.Id());
-    EXPECT_TRUE(RemovedReplicas().empty());
+    EXPECT_EQ(live->id(), recreated.id());
+    EXPECT_TRUE(removed_replicas_().empty());
 }
 
 // A request thread waits on this round. Overrunning the deadline would turn a
@@ -621,27 +623,27 @@ TEST_F(EvictEngineTest, ARetiredRegistrationIsSkippedAndTheNewKeySurvives) {
 // even examined -- and the round still returns instead of retrying.
 TEST_F(EvictEngineTest, AnExpiredDeadlineExaminesNothingAndRemovesNothing) {
     for (int i = 0; i < 6; ++i) {
-        CommitAndForget(*fast_, "evict/deadline/" + std::to_string(i),
-                        static_cast<uint8_t>(i));
+        commit_and_forget_(*fast_, "evict/deadline/" + std::to_string(i),
+                           static_cast<uint8_t>(i));
     }
-    const size_t usage_before = fast_->Usage();
+    const size_t usage_before = fast_->usage();
 
-    ReclaimRequest request = RequestFor(3 * kBlockSize);
-    request.deadline = clock_->Now() + 10ms;
-    clock_->Advance(20ms);
+    ReclaimRequest request = request_for_(3 * TEST_BLOCK_SIZE);
+    request.deadline = clock_->now() + 10ms;
+    clock_->advance(20ms);
 
-    auto result = evict_->ReclaimOneRound(request);
-    ASSERT_TRUE(result.has_value()) << toString(result.error());
+    auto result = evict_->reclaim_one_round(request);
+    ASSERT_TRUE(result.has_value()) << ToString(result.error());
 
     EXPECT_TRUE(result->deadline_reached);
     EXPECT_EQ(result->candidates_examined, 0U);
     EXPECT_EQ(result->logically_detached_bytes, 0U);
     EXPECT_EQ(result->physically_reclaimed_bytes, 0U);
-    EXPECT_EQ(fast_->IndexStats().entry_count, 6U);
-    EXPECT_EQ(fast_->Usage(), usage_before);
-    EXPECT_TRUE(RemovedReplicas().empty());
+    EXPECT_EQ(fast_->index_stats().entry_count, 6U);
+    EXPECT_EQ(fast_->usage(), usage_before);
+    EXPECT_TRUE(removed_replicas_().empty());
 
-    const EvictStats stats = evict_->Stats();
+    const EvictStats stats = evict_->stats();
     EXPECT_EQ(stats.rounds, 1U);
     EXPECT_EQ(stats.deadline_reached, 1U);
     EXPECT_EQ(stats.victims_detached, 0U);
@@ -650,40 +652,40 @@ TEST_F(EvictEngineTest, AnExpiredDeadlineExaminesNothingAndRemovesNothing) {
 // An unknown tier is a caller bug, not an empty tier: it must not be reported
 // as a round that found nothing to reclaim.
 TEST_F(EvictEngineTest, AnUnknownTilerIsRejectedAndCountsNoRound) {
-    CommitAndForget(*fast_, "evict/unknown", 0x41);
+    commit_and_forget_(*fast_, "evict/unknown", 0x41);
 
-    ReclaimRequest request = RequestFor(kBlockSize);
-    request.tiler_id = kUnknownTiler;
-    auto result = evict_->ReclaimOneRound(request);
+    ReclaimRequest request = request_for_(TEST_BLOCK_SIZE);
+    request.tiler_id = UNKNOWN_TILER;
+    auto result = evict_->reclaim_one_round(request);
 
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
-    EXPECT_EQ(evict_->Stats().rounds, 0U);
-    EXPECT_TRUE(Present(*fast_, "evict/unknown"));
+    EXPECT_EQ(evict_->stats().rounds, 0U);
+    EXPECT_TRUE(present_(*fast_, "evict/unknown"));
 }
 
 // A watermark loop that has nothing to reclaim still calls in; asking for zero
 // bytes must not cost the tier a block.
 TEST_F(EvictEngineTest, AZeroTargetReclaimsNothing) {
     for (int i = 0; i < 3; ++i) {
-        CommitAndForget(*fast_, "evict/zero/" + std::to_string(i),
-                        static_cast<uint8_t>(i));
+        commit_and_forget_(*fast_, "evict/zero/" + std::to_string(i),
+                           static_cast<uint8_t>(i));
     }
-    const size_t usage_before = fast_->Usage();
+    const size_t usage_before = fast_->usage();
 
-    auto result = evict_->ReclaimOneRound(RequestFor(0));
-    ASSERT_TRUE(result.has_value()) << toString(result.error());
+    auto result = evict_->reclaim_one_round(request_for_(0));
+    ASSERT_TRUE(result.has_value()) << ToString(result.error());
 
     EXPECT_EQ(result->candidates_examined, 0U);
     EXPECT_EQ(result->logically_detached_bytes, 0U);
     EXPECT_EQ(result->physically_reclaimed_bytes, 0U);
     EXPECT_FALSE(result->deadline_reached);
     EXPECT_EQ(result->free_bytes_before, result->free_bytes_after);
-    EXPECT_EQ(fast_->IndexStats().entry_count, 3U);
-    EXPECT_EQ(fast_->Usage(), usage_before);
-    EXPECT_TRUE(RemovedReplicas().empty());
-    EXPECT_EQ(evict_->Stats().rounds, 1U);
-    EXPECT_EQ(evict_->Stats().victims_detached, 0U);
+    EXPECT_EQ(fast_->index_stats().entry_count, 3U);
+    EXPECT_EQ(fast_->usage(), usage_before);
+    EXPECT_TRUE(removed_replicas_().empty());
+    EXPECT_EQ(evict_->stats().rounds, 1U);
+    EXPECT_EQ(evict_->stats().victims_detached, 0U);
 }
 
 // An evict command names one replica of one identity. The other tier's copy is
@@ -691,43 +693,43 @@ TEST_F(EvictEngineTest, AZeroTargetReclaimsNothing) {
 // exactly the replica that went.
 TEST_F(EvictEngineTest, ExecuteRemovesTheNamedReplicaAndLeavesTheOtherTier) {
     const std::string key = "evict/execute";
-    const std::vector<uint8_t> payload = Pattern(kBlockSize, 0x51);
-    ImmutableBlock fast_block = Commit(*fast_, key, 0x51);
+    const std::vector<uint8_t> payload = Pattern(TEST_BLOCK_SIZE, 0x51);
+    ImmutableBlock fast_block = commit_(*fast_, key, 0x51);
     ASSERT_TRUE(static_cast<bool>(fast_block));
-    const BlockRegistrationHandle registration = HandleFor(key);
+    const BlockRegistrationHandle registration = handle_for_(key);
 
-    auto slow_allocation = slow_->Allocate(payload.size());
+    auto slow_allocation = slow_->allocate(payload.size());
     ASSERT_TRUE(slow_allocation.has_value());
-    ASSERT_TRUE(copier_.Copy(fast_block, slow_allocation.value()).has_value());
-    auto slow_completed = std::move(slow_allocation.value()).Complete(key);
+    ASSERT_TRUE(copier_.copy(fast_block, slow_allocation.value()).has_value());
+    auto slow_completed = std::move(slow_allocation.value()).complete(key);
     ASSERT_TRUE(slow_completed.has_value());
-    auto slow_replica = slow_->RegisterWithHandle(
+    auto slow_replica = slow_->register_with_handle(
         std::move(slow_completed.value()), registration);
-    ASSERT_TRUE(slow_replica.has_value()) << toString(slow_replica.error());
+    ASSERT_TRUE(slow_replica.has_value()) << ToString(slow_replica.error());
 
-    const BlockId evicted_id = fast_block.Id();
+    const BlockId evicted_id = fast_block.id();
     fast_block = ImmutableBlock();
     auto executed =
-        evict_->EvictOne(EvictToken(registration, fast_->Id(), evicted_id));
-    ASSERT_TRUE(executed.has_value()) << toString(executed.error());
+        evict_->evict_one(evict_token_(registration, fast_->id(), evicted_id));
+    ASSERT_TRUE(executed.has_value()) << ToString(executed.error());
 
-    EXPECT_FALSE(fast_->Match(registration).has_value());
-    EXPECT_EQ(fast_->Usage(), 0U);
+    EXPECT_FALSE(fast_->match(registration).has_value());
+    EXPECT_EQ(fast_->usage(), 0U);
 
     // The registration outlives the evicted replica because another one
     // exists, and that copy is still readable.
-    ASSERT_TRUE(registry_.Match(key).has_value());
-    auto surviving = slow_->Match(registration);
+    ASSERT_TRUE(registry_.match(key).has_value());
+    auto surviving = slow_->match(registration);
     ASSERT_TRUE(surviving.has_value());
-    std::vector<uint8_t> readback(kBlockSize, 0);
-    ASSERT_TRUE(surviving->Read(0, AsWritableBytes(readback)).has_value());
+    std::vector<uint8_t> readback(TEST_BLOCK_SIZE, 0);
+    ASSERT_TRUE(surviving->read(0, AsWritableBytes(readback)).has_value());
     EXPECT_EQ(readback, payload);
 
-    const auto removed = RemovedReplicas();
+    const auto removed = removed_replicas_();
     ASSERT_EQ(removed.size(), 1U);
     EXPECT_EQ(removed[0].first, key);
-    EXPECT_EQ(removed[0].second, fast_->Id());
-    EXPECT_EQ(evict_->Stats().victims_detached, 1U);
+    EXPECT_EQ(removed[0].second, fast_->id());
+    EXPECT_EQ(evict_->stats().victims_detached, 1U);
 }
 
 // ---------------------------------------------------------------------------
@@ -743,27 +745,27 @@ TEST_F(EvictEngineTest, ExecuteRemovesTheNamedReplicaAndLeavesTheOtherTier) {
 // The previous behaviour (demote instead of drop) is deliberately gone.
 TEST_F(EvictEngineTest, AnUnreadSoleReplicaIsDestroyedAndCounted) {
     const std::string key = "evict/sole";
-    ImmutableBlock original = Commit(*fast_, key, 0x71);
+    ImmutableBlock original = commit_(*fast_, key, 0x71);
     ASSERT_TRUE(static_cast<bool>(original));
     original = ImmutableBlock();  // release the snapshot so the space can go
 
-    auto registration = registry_.Match(key);
+    auto registration = registry_.match(key);
     ASSERT_TRUE(registration.has_value());
-    ASSERT_FALSE(slow_->Match(*registration).has_value())
+    ASSERT_FALSE(slow_->match(*registration).has_value())
         << "the fixture must start with a single replica";
 
-    auto result = evict_->ReclaimOneRound(RequestFor(kBlockSize));
-    ASSERT_TRUE(result.has_value()) << toString(result.error());
-    EXPECT_EQ(result->logically_detached_bytes, kBlockSize);
-    EXPECT_EQ(result->physically_reclaimed_bytes, kBlockSize)
+    auto result = evict_->reclaim_one_round(request_for_(TEST_BLOCK_SIZE));
+    ASSERT_TRUE(result.has_value()) << ToString(result.error());
+    EXPECT_EQ(result->logically_detached_bytes, TEST_BLOCK_SIZE);
+    EXPECT_EQ(result->physically_reclaimed_bytes, TEST_BLOCK_SIZE)
         << "the point of dropping it was to get the bytes back";
 
-    EXPECT_FALSE(Present(*fast_, key)) << "the fast tier was not reclaimed";
-    EXPECT_FALSE(slow_->Match(*registration).has_value())
+    EXPECT_FALSE(present_(*fast_, key)) << "the fast tier was not reclaimed";
+    EXPECT_FALSE(slow_->match(*registration).has_value())
         << "nothing may be copied to another tier on the reclaim path";
 
-    EXPECT_EQ(evict_->Stats().victims_detached, 1U);
-    EXPECT_EQ(evict_->Stats().victims_sole_replica, 1U)
+    EXPECT_EQ(evict_->stats().victims_detached, 1U);
+    EXPECT_EQ(evict_->stats().victims_sole_replica, 1U)
         << "the accepted data loss has to be countable, or it is "
            "indistinguishable from a bug";
 }
@@ -774,28 +776,30 @@ TEST_F(EvictEngineTest, AnUnreadSoleReplicaIsDestroyedAndCounted) {
 // read failure somewhere else.
 TEST_F(EvictEngineTest, DestroyingTheLastReplicaIsStillReportedToMaster) {
     const std::string key = "evict/sole/reported";
-    ImmutableBlock original = Commit(*fast_, key, 0x72);
+    ImmutableBlock original = commit_(*fast_, key, 0x72);
     ASSERT_TRUE(static_cast<bool>(original));
     original = ImmutableBlock();
 
-    ASSERT_TRUE(evict_->ReclaimOneRound(RequestFor(kBlockSize)).has_value());
+    ASSERT_TRUE(
+        evict_->reclaim_one_round(request_for_(TEST_BLOCK_SIZE)).has_value());
 
-    const auto removed = RemovedReplicas();
+    const auto removed = removed_replicas_();
     ASSERT_EQ(removed.size(), 1U);
     EXPECT_EQ(removed[0].first, key);
-    EXPECT_EQ(removed[0].second, fast_->Id());
+    EXPECT_EQ(removed[0].second, fast_->id());
 }
 
 // And the access tracker has to stop tracking it: the key exists nowhere, so
 // leaving it in the tracker reports a hot key that cannot be read.
 TEST_F(EvictEngineTest, LosingTheLastReplicaForgetsTheKey) {
     const std::string key = "evict/sole/forgotten";
-    ImmutableBlock original = Commit(*fast_, key, 0x73);
+    ImmutableBlock original = commit_(*fast_, key, 0x73);
     ASSERT_TRUE(static_cast<bool>(original));
     original = ImmutableBlock();
 
-    ASSERT_TRUE(evict_->ReclaimOneRound(RequestFor(kBlockSize)).has_value());
-    EXPECT_EQ(Orphaned(), std::vector<std::string>{key});
+    ASSERT_TRUE(
+        evict_->reclaim_one_round(request_for_(TEST_BLOCK_SIZE)).has_value());
+    EXPECT_EQ(get_orphaned_(), std::vector<std::string>{key});
 }
 
 // The other half of the same rule: a replica that DOES exist elsewhere is
@@ -803,68 +807,71 @@ TEST_F(EvictEngineTest, LosingTheLastReplicaForgetsTheKey) {
 // changed is that the engine never had to ask which case it was in.
 TEST_F(EvictEngineTest, ARedundantReplicaIsDroppedAndTheOtherOneIsIntact) {
     const std::string key = "evict/redundant";
-    const std::vector<uint8_t> payload = Pattern(kBlockSize, 0x74);
-    ImmutableBlock fast_block = Commit(*fast_, key, 0x74);
+    const std::vector<uint8_t> payload = Pattern(TEST_BLOCK_SIZE, 0x74);
+    ImmutableBlock fast_block = commit_(*fast_, key, 0x74);
     ASSERT_TRUE(static_cast<bool>(fast_block));
-    const BlockRegistrationHandle registration = HandleFor(key);
+    const BlockRegistrationHandle registration = handle_for_(key);
 
     // A second replica on the slow tier, sharing the one registration.
-    auto allocated = slow_->Allocate(payload.size());
+    auto allocated = slow_->allocate(payload.size());
     ASSERT_TRUE(allocated.has_value());
-    ASSERT_TRUE(allocated->Write(0, AsBytes(payload)).has_value());
-    auto completed = std::move(allocated.value()).Complete(key);
+    ASSERT_TRUE(allocated->write(0, AsBytes(payload)).has_value());
+    auto completed = std::move(allocated.value()).complete(key);
     ASSERT_TRUE(completed.has_value());
     ASSERT_TRUE(
-        slow_->RegisterWithHandle(std::move(completed.value()), registration)
+        slow_->register_with_handle(std::move(completed.value()), registration)
             .has_value());
     fast_block = ImmutableBlock();
 
-    ASSERT_TRUE(evict_->ReclaimOneRound(RequestFor(kBlockSize)).has_value());
+    ASSERT_TRUE(
+        evict_->reclaim_one_round(request_for_(TEST_BLOCK_SIZE)).has_value());
 
-    EXPECT_FALSE(fast_->Match(registration).has_value());
-    EXPECT_EQ(evict_->Stats().victims_sole_replica, 0U)
+    EXPECT_FALSE(fast_->match(registration).has_value());
+    EXPECT_EQ(evict_->stats().victims_sole_replica, 0U)
         << "a redundant drop is not data loss and must not be counted as it";
-    EXPECT_TRUE(Orphaned().empty())
+    EXPECT_TRUE(get_orphaned_().empty())
         << "the key still exists, so the tracker must keep it";
 
-    auto survivor = slow_->Match(registration);
+    auto survivor = slow_->match(registration);
     ASSERT_TRUE(survivor.has_value());
-    std::vector<uint8_t> readback(kBlockSize, 0);
-    ASSERT_TRUE(survivor->Read(0, AsWritableBytes(readback)).has_value());
+    std::vector<uint8_t> readback(TEST_BLOCK_SIZE, 0);
+    ASSERT_TRUE(survivor->read(0, AsWritableBytes(readback)).has_value());
     EXPECT_EQ(readback, payload);
 }
 
 TEST_F(EvictEngineTest, ExecuteOnAStaleCommandReportsNotFoundAndKeepsTheBlock) {
     const std::string key = "evict/execute/stale";
-    ImmutableBlock block = Commit(*fast_, key, 0x61);
+    ImmutableBlock block = commit_(*fast_, key, 0x61);
     ASSERT_TRUE(static_cast<bool>(block));
-    const BlockRegistrationHandle registration = HandleFor(key);
+    const BlockRegistrationHandle registration = handle_for_(key);
 
     // An unknown source tier is not a stale victim: nothing was examined.
-    auto unknown_tier =
-        evict_->EvictOne(EvictToken(registration, kUnknownTiler, block.Id()));
+    auto unknown_tier = evict_->evict_one(
+        evict_token_(registration, UNKNOWN_TILER, block.id()));
     ASSERT_FALSE(unknown_tier.has_value());
     EXPECT_EQ(unknown_tier.error(), ErrorCode::OBJECT_NOT_FOUND);
-    EXPECT_EQ(evict_->Stats().victims_stale, 0U);
+    EXPECT_EQ(evict_->stats().victims_stale, 0U);
 
-    BlockId wrong = block.Id();
+    BlockId wrong = block.id();
     wrong.local_id += 1;
-    auto stale = evict_->EvictOne(EvictToken(registration, fast_->Id(), wrong));
+    auto stale =
+        evict_->evict_one(evict_token_(registration, fast_->id(), wrong));
     ASSERT_FALSE(stale.has_value());
     EXPECT_EQ(stale.error(), ErrorCode::OBJECT_NOT_FOUND);
-    EXPECT_EQ(evict_->Stats().victims_stale, 1U);
-    EXPECT_EQ(evict_->Stats().victims_detached, 0U);
-    EXPECT_TRUE(fast_->Match(registration).has_value());
-    EXPECT_TRUE(RemovedReplicas().empty());
+    EXPECT_EQ(evict_->stats().victims_stale, 1U);
+    EXPECT_EQ(evict_->stats().victims_detached, 0U);
+    EXPECT_TRUE(fast_->match(registration).has_value());
+    EXPECT_TRUE(removed_replicas_().empty());
 
     // The same command with the right block id is accepted, which proves the
     // refusal above was about the block and not about the key.
-    const BlockId correct = block.Id();
+    const BlockId correct = block.id();
     block = ImmutableBlock();
-    ASSERT_TRUE(evict_->EvictOne(EvictToken(registration, fast_->Id(), correct))
-                    .has_value());
-    EXPECT_FALSE(fast_->Match(registration).has_value());
-    EXPECT_EQ(RemovedReplicas().size(), 1U);
+    ASSERT_TRUE(
+        evict_->evict_one(evict_token_(registration, fast_->id(), correct))
+            .has_value());
+    EXPECT_FALSE(fast_->match(registration).has_value());
+    EXPECT_EQ(removed_replicas_().size(), 1U);
 }
 
 // The counters have to add up across rounds, because the caller uses them to
@@ -873,37 +880,37 @@ TEST_F(EvictEngineTest, ExecuteOnAStaleCommandReportsNotFoundAndKeepsTheBlock) {
 TEST_F(EvictEngineTest, StatsCountRoundsVictimsAndDeadlinesConsistently) {
     // The injected backend offers a previously captured candidate first,
     // followed by live candidates up to the requested byte target.
-    CommitAndForget(*fast_, "evict/stats/0", 0);
-    const BlockRegistrationHandle stale_handle = HandleFor("evict/stats/0");
-    auto stale_block = fast_->Match(stale_handle);
+    commit_and_forget_(*fast_, "evict/stats/0", 0);
+    const BlockRegistrationHandle stale_handle = handle_for_("evict/stats/0");
+    auto stale_block = fast_->match(stale_handle);
     ASSERT_TRUE(stale_block.has_value());
-    const BlockId stale_id = stale_block->Id();
+    const BlockId stale_id = stale_block->id();
     stale_block.value() = ImmutableBlock();
-    ASSERT_TRUE(fast_->Delete(stale_handle).has_value());
-    InjectStaleToken(*fast_, stale_handle, stale_id, kBlockSize);
+    ASSERT_TRUE(fast_->delete_key(stale_handle).has_value());
+    inject_stale_token_(*fast_, stale_handle, stale_id, TEST_BLOCK_SIZE);
 
     for (int i = 1; i < 4; ++i) {
-        CommitAndForget(*fast_, "evict/stats/" + std::to_string(i),
-                        static_cast<uint8_t>(i));
+        commit_and_forget_(*fast_, "evict/stats/" + std::to_string(i),
+                           static_cast<uint8_t>(i));
     }
 
-    auto first = evict_->ReclaimOneRound(RequestFor(2 * kBlockSize));
-    ASSERT_TRUE(first.has_value()) << toString(first.error());
+    auto first = evict_->reclaim_one_round(request_for_(2 * TEST_BLOCK_SIZE));
+    ASSERT_TRUE(first.has_value()) << ToString(first.error());
     EXPECT_EQ(first->candidates_examined, 2U);
     // The shortfall is left to the caller: the round does not go back for
     // another victim to make up for the stale one.
-    EXPECT_EQ(first->logically_detached_bytes, kBlockSize);
+    EXPECT_EQ(first->logically_detached_bytes, TEST_BLOCK_SIZE);
 
-    ReclaimRequest expired = RequestFor(2 * kBlockSize);
-    expired.deadline = clock_->Now();
-    auto second = evict_->ReclaimOneRound(expired);
-    ASSERT_TRUE(second.has_value()) << toString(second.error());
+    ReclaimRequest expired = request_for_(2 * TEST_BLOCK_SIZE);
+    expired.deadline = clock_->now();
+    auto second = evict_->reclaim_one_round(expired);
+    ASSERT_TRUE(second.has_value()) << ToString(second.error());
     EXPECT_TRUE(second->deadline_reached);
 
-    auto third = evict_->ReclaimOneRound(RequestFor(0));
-    ASSERT_TRUE(third.has_value()) << toString(third.error());
+    auto third = evict_->reclaim_one_round(request_for_(0));
+    ASSERT_TRUE(third.has_value()) << ToString(third.error());
 
-    const EvictStats stats = evict_->Stats();
+    const EvictStats stats = evict_->stats();
     EXPECT_EQ(stats.rounds, 3U);
     EXPECT_EQ(stats.victims_detached, 1U);
     EXPECT_EQ(stats.victims_stale, 1U);

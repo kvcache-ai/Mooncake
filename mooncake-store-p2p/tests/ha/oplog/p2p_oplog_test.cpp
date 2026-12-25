@@ -14,22 +14,22 @@ namespace mooncake::test {
 
 TEST(P2POpLogTypesTest, OpTypeValuesDoNotConflictWithMain) {
     // P2P OpTypes start at 10, after the reserved common operation range.
-    EXPECT_EQ(static_cast<int>(OpType_PUBLISH_ROUTE), 10);
-    EXPECT_EQ(static_cast<int>(OpType_WITHDRAW_ROUTE), 11);
-    EXPECT_EQ(static_cast<int>(OpType_MOUNT_SEGMENT), 12);
-    EXPECT_EQ(static_cast<int>(OpType_UNMOUNT_SEGMENT), 13);
-    EXPECT_EQ(static_cast<int>(OpType_REGISTER_CLIENT), 15);
-    EXPECT_EQ(static_cast<int>(OpType_UNREGISTER_CLIENT), 16);
+    EXPECT_EQ(static_cast<int>(OP_TYPE_PUBLISH_ROUTE), 10);
+    EXPECT_EQ(static_cast<int>(OP_TYPE_WITHDRAW_ROUTE), 11);
+    EXPECT_EQ(static_cast<int>(OP_TYPE_MOUNT_SEGMENT), 12);
+    EXPECT_EQ(static_cast<int>(OP_TYPE_UNMOUNT_SEGMENT), 13);
+    EXPECT_EQ(static_cast<int>(OP_TYPE_REGISTER_CLIENT), 15);
+    EXPECT_EQ(static_cast<int>(OP_TYPE_UNREGISTER_CLIENT), 16);
 }
 
 TEST(P2POpLogTypesTest, OpTypeValuesAreDistinct) {
     std::vector<int> values = {
-        static_cast<int>(OpType_PUBLISH_ROUTE),
-        static_cast<int>(OpType_WITHDRAW_ROUTE),
-        static_cast<int>(OpType_MOUNT_SEGMENT),
-        static_cast<int>(OpType_UNMOUNT_SEGMENT),
-        static_cast<int>(OpType_REGISTER_CLIENT),
-        static_cast<int>(OpType_UNREGISTER_CLIENT),
+        static_cast<int>(OP_TYPE_PUBLISH_ROUTE),
+        static_cast<int>(OP_TYPE_WITHDRAW_ROUTE),
+        static_cast<int>(OP_TYPE_MOUNT_SEGMENT),
+        static_cast<int>(OP_TYPE_UNMOUNT_SEGMENT),
+        static_cast<int>(OP_TYPE_REGISTER_CLIENT),
+        static_cast<int>(OP_TYPE_UNREGISTER_CLIENT),
     };
     std::sort(values.begin(), values.end());
     for (size_t i = 1; i < values.size(); ++i) {

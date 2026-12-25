@@ -24,10 +24,10 @@ using namespace std::chrono_literals;
 
 class ManualClock final : public Clock {
    public:
-    time_point Now() const override {
+    time_point now() const override {
         return time_point(std::chrono::milliseconds(ms_.load()));
     }
-    void Advance(std::chrono::milliseconds delta) { ms_ += delta.count(); }
+    void advance(std::chrono::milliseconds delta) { ms_ += delta.count(); }
 
    private:
     std::atomic<int64_t> ms_{3600000};
@@ -50,7 +50,7 @@ class ReviewRegressionTest : public ::testing::Test {
         manager_.reset();
         std::filesystem::remove_all(directory_);
     }
-    Json::Value Tiers() const {
+    Json::Value tiers_() const {
         Json::Value tiers;
         auto& fast = tiers["tiers"][0];
         fast["type"] = "DRAM";
@@ -63,9 +63,9 @@ class ReviewRegressionTest : public ::testing::Test {
         slow["file_path"] = (directory_ / "slow.data").string();
         return tiers;
     }
-    void Build(size_t workers = 0, MetadataCallbacks callbacks = {},
-               LocalTransferMode mode = LocalTransferMode::MEMCPY) {
-        auto config = ParseDataManagerOptions(Tiers());
+    void build_(size_t workers = 0, MetadataCallbacks callbacks = {},
+                LocalTransferMode mode = LocalTransferMode::MEMCPY) {
+        auto config = ParseDataManagerOptions(tiers_());
         ASSERT_TRUE(config);
         config->local_transfer.mode = mode;
         config->local_transfer.local_io_worker_num = workers;
@@ -81,26 +81,26 @@ class ReviewRegressionTest : public ::testing::Test {
         manager_ = std::make_unique<DataManager>(
             *config, std::make_shared<TransferEngine>(false),
             std::move(callbacks), metric_, retention_, clock_);
-        ASSERT_TRUE(manager_->Init());
+        ASSERT_TRUE(manager_->init());
     }
-    tl::expected<void, ErrorCode> Put(const std::string& key,
-                                      const std::string& value) {
+    tl::expected<void, ErrorCode> put_(const std::string& key,
+                                       const std::string& value) {
         std::vector<Slice> slices{
             {const_cast<char*>(value.data()), value.size()}};
-        auto task = manager_->Put(key, slices);
+        auto task = manager_->put(key, slices);
         if (!task) return tl::make_unexpected(task.error());
-        return (*task)->Wait();
+        return (*task)->wait();
     }
-    void CheckCounts() {
-        for (const auto& tier : manager_->GetTierViews()) {
+    void check_counts_() {
+        for (const auto& tier : manager_->get_tier_views()) {
             size_t actual = 0;
-            manager_->ForEachKeyBatch(
+            manager_->for_each_key_batch(
                 [&](std::vector<ReplicaLocation>&& batch) {
                     for (const auto& replica : batch)
                         if (replica.tier_id == tier.id) ++actual;
                     return true;
                 });
-            EXPECT_EQ(metric_->key_count.value({tier.GetName()}), actual);
+            EXPECT_EQ(metric_->key_count.value({tier.get_name()}), actual);
         }
     }
     std::filesystem::path directory_;
@@ -111,47 +111,47 @@ class ReviewRegressionTest : public ::testing::Test {
 };
 
 TEST_F(ReviewRegressionTest, ResidencyAndBurstOffloadUseProductionHooks) {
-    Build();
+    build_();
     for (int i = 0; i < 7; ++i)
-        ASSERT_TRUE(Put(std::to_string(i), std::string(1u << 20, 'x')));
-    manager_->DrainForTest();
-    auto tiers = manager_->GetTierViews();
-    EXPECT_EQ(metric_->key_count.value({tiers.front().GetName()}), 7);
-    CheckCounts();
-    clock_->Advance(1001ms);
+        ASSERT_TRUE(put_(std::to_string(i), std::string(1u << 20, 'x')));
+    manager_->drain_for_test_();
+    auto tiers = manager_->get_tier_views();
+    EXPECT_EQ(metric_->key_count.value({tiers.front().get_name()}), 7);
+    check_counts_();
+    clock_->advance(1001ms);
     // No new write: the background retry must carry the burst below watermark.
     for (int i = 0;
-         i < 200 && manager_->GetTierViews().front().usage >= 4u << 20; ++i) {
+         i < 200 && manager_->get_tier_views().front().usage >= 4u << 20; ++i) {
         std::this_thread::sleep_for(10ms);
     }
-    manager_->DrainForTest();
-    EXPECT_LT(manager_->GetTierViews().front().usage, 4u << 20);
-    CheckCounts();
-    EXPECT_GT(metric_->offloaded_keys.value({tiers.front().GetName()}), 0);
-    clock_->Advance(1001ms);
+    manager_->drain_for_test_();
+    EXPECT_LT(manager_->get_tier_views().front().usage, 4u << 20);
+    check_counts_();
+    EXPECT_GT(metric_->offloaded_keys.value({tiers.front().get_name()}), 0);
+    clock_->advance(1001ms);
     std::string out(1u << 20, '\0');
     for (int i = 0; i < 12; ++i) {
         auto read =
-            manager_->Get("0", std::vector<Slice>{{out.data(), out.size()}});
+            manager_->get("0", std::vector<Slice>{{out.data(), out.size()}});
         ASSERT_TRUE(read);
-        ASSERT_TRUE(read->task_handle->Wait());
+        ASSERT_TRUE(read->task_handle->wait());
     }
-    manager_->DrainForTest();
-    CheckCounts();
-    EXPECT_GT(metric_->onboarded_keys.value({tiers.back().GetName()}), 0);
-    EXPECT_TRUE(manager_->Delete("0"));
-    CheckCounts();
-    EXPECT_TRUE(manager_->RemoveAll());
-    CheckCounts();
-    EXPECT_EQ(retention_->Snapshot().live_count, 0);
+    manager_->drain_for_test_();
+    check_counts_();
+    EXPECT_GT(metric_->onboarded_keys.value({tiers.back().get_name()}), 0);
+    EXPECT_TRUE(manager_->delete_key("0"));
+    check_counts_();
+    EXPECT_TRUE(manager_->remove_all());
+    check_counts_();
+    EXPECT_EQ(retention_->snapshot().live_count, 0);
     for (int i = 0; i < 7; ++i)
-        ASSERT_TRUE(Put(std::to_string(i), std::string(1u << 20, 'y')));
-    clock_->Advance(1001ms);
-    manager_->DrainForTest();
-    EXPECT_LT(manager_->GetTierViews().front().usage, 4u << 20);
-    CheckCounts();
-    EXPECT_TRUE(manager_->RemoveAll());
-    EXPECT_EQ(retention_->Snapshot().live_count, 0);
+        ASSERT_TRUE(put_(std::to_string(i), std::string(1u << 20, 'y')));
+    clock_->advance(1001ms);
+    manager_->drain_for_test_();
+    EXPECT_LT(manager_->get_tier_views().front().usage, 4u << 20);
+    check_counts_();
+    EXPECT_TRUE(manager_->remove_all());
+    EXPECT_EQ(retention_->snapshot().live_count, 0);
 }
 
 TEST_F(ReviewRegressionTest, RegexDeleteCountsOneKeyAndWithdrawsBothTiers) {
@@ -164,78 +164,78 @@ TEST_F(ReviewRegressionTest, RegexDeleteCountsOneKeyAndWithdrawsBothTiers) {
         withdrawn->insert(tier);
         return {};
     };
-    ASSERT_NO_FATAL_FAILURE(Build(0, std::move(callbacks)));
+    ASSERT_NO_FATAL_FAILURE(build_(0, std::move(callbacks)));
 
     // Reach the DRAM watermark, then promote the SSD copy by reading it.
-    const auto tiers = manager_->GetTierViews();
+    const auto tiers = manager_->get_tier_views();
     ASSERT_EQ(tiers.size(), 2u);
     std::string data(tiers.front().capacity / 2, 'x');
-    ASSERT_TRUE(Put("two_tiers", data));
-    clock_->Advance(1001ms);
-    manager_->DrainForTest();
-    ASSERT_TRUE(manager_->Exist("two_tiers", tiers.back().id));
-    ASSERT_FALSE(manager_->Exist("two_tiers", tiers.front().id));
+    ASSERT_TRUE(put_("two_tiers", data));
+    clock_->advance(1001ms);
+    manager_->drain_for_test_();
+    ASSERT_TRUE(manager_->exist("two_tiers", tiers.back().id));
+    ASSERT_FALSE(manager_->exist("two_tiers", tiers.front().id));
 
-    clock_->Advance(1001ms);
+    clock_->advance(1001ms);
     const std::vector<Slice> slices{{data.data(), data.size()}};
     for (int i = 0; i < 12; ++i) {
-        auto read = manager_->Get("two_tiers", slices);
+        auto read = manager_->get("two_tiers", slices);
         ASSERT_TRUE(read);
-        ASSERT_TRUE(read->task_handle->Wait());
+        ASSERT_TRUE(read->task_handle->wait());
     }
-    manager_->DrainForTest();
-    ASSERT_EQ(manager_->GetReplicaTierIds("two_tiers").size(), 2u);
+    manager_->drain_for_test_();
+    ASSERT_EQ(manager_->get_replica_tier_ids("two_tiers").size(), 2u);
     withdrawn->clear();  // Exclude the earlier offload.
 
-    auto removed = manager_->RemoveByRegex(std::regex("^two_"));
+    auto removed = manager_->remove_by_regex(std::regex("^two_"));
     ASSERT_TRUE(removed);
     EXPECT_EQ(*removed, 1);
-    EXPECT_FALSE(manager_->Exist("two_tiers"));
+    EXPECT_FALSE(manager_->exist("two_tiers"));
     for (const auto& tier : tiers) {
         EXPECT_EQ(withdrawn->count(tier.id), 1u);
-        EXPECT_EQ(metric_->key_count.value({tier.GetName()}), 0);
+        EXPECT_EQ(metric_->key_count.value({tier.get_name()}), 0);
     }
-    CheckCounts();
+    check_counts_();
 }
 
 TEST_F(ReviewRegressionTest, RegexDeleteSkipsUncommittedPut) {
-    ASSERT_NO_FATAL_FAILURE(Build(0));  // Put commits on Wait().
+    ASSERT_NO_FATAL_FAILURE(build_(0));  // Put commits on wait().
     std::string data(4096, 'x');
     std::vector<Slice> slices{{data.data(), data.size()}};
-    auto pending = manager_->Put("pending", slices);
+    auto pending = manager_->put("pending", slices);
     ASSERT_TRUE(pending);
 
-    auto removed = manager_->RemoveByRegex(std::regex("^pending$"));
+    auto removed = manager_->remove_by_regex(std::regex("^pending$"));
     ASSERT_TRUE(removed);
     EXPECT_EQ(*removed, 0);
-    ASSERT_TRUE((*pending)->Wait());
-    EXPECT_TRUE(manager_->Exist("pending"));
+    ASSERT_TRUE((*pending)->wait());
+    EXPECT_TRUE(manager_->exist("pending"));
 }
 
 TEST_F(ReviewRegressionTest,
        ConcurrentCommitAndClearKeepReplicaCountsBalanced) {
-    Build();
+    build_();
     std::latch start{2};
     auto writer = std::async(std::launch::async, [&] {
         start.arrive_and_wait();
         for (int i = 0; i < 128; ++i) {
             EXPECT_TRUE(
-                Put("churn-" + std::to_string(i), std::string(4096, 'c')));
+                put_("churn-" + std::to_string(i), std::string(4096, 'c')));
             std::this_thread::yield();
         }
     });
     auto clearer = std::async(std::launch::async, [&] {
         start.arrive_and_wait();
         for (int i = 0; i < 128; ++i) {
-            EXPECT_TRUE(manager_->RemoveAll());
+            EXPECT_TRUE(manager_->remove_all());
             std::this_thread::yield();
         }
     });
     writer.get();
     clearer.get();
-    EXPECT_TRUE(manager_->RemoveAll());
-    CheckCounts();
-    EXPECT_EQ(retention_->Snapshot().live_count, 0);
+    EXPECT_TRUE(manager_->remove_all());
+    check_counts_();
+    EXPECT_EQ(retention_->snapshot().live_count, 0);
 }
 
 TEST_F(ReviewRegressionTest, AsyncCopyRunsAwayFromTheCaller) {
@@ -246,15 +246,15 @@ TEST_F(ReviewRegressionTest, AsyncCopyRunsAwayFromTheCaller) {
         committed.set_value(std::this_thread::get_id());
         return {};
     };
-    Build(1, std::move(callbacks));
+    build_(1, std::move(callbacks));
     auto caller = std::this_thread::get_id();
-    ASSERT_TRUE(Put("async", std::string(4096, 'a')));
+    ASSERT_TRUE(put_("async", std::string(4096, 'a')));
     EXPECT_NE(committed.get_future().get(), caller);
     std::string out(4096, '\0');
     auto get =
-        manager_->Get("async", std::vector<Slice>{{out.data(), out.size()}});
+        manager_->get("async", std::vector<Slice>{{out.data(), out.size()}});
     ASSERT_TRUE(get);
-    ASSERT_TRUE(async_simple::coro::syncAwait(get->task_handle->WaitAsync()));
+    ASSERT_TRUE(async_simple::coro::syncAwait(get->task_handle->wait_async()));
     EXPECT_EQ(out, std::string(4096, 'a'));
 }
 
@@ -268,20 +268,20 @@ TEST_F(ReviewRegressionTest, LocalIoWorkersDispatchInTeMode) {
     };
     // This local-only fixture has no TE endpoint, so the copier falls back to
     // CPU memory; dispatch must honour the configured local I/O worker count.
-    Build(1, std::move(callbacks), LocalTransferMode::TE);
+    build_(1, std::move(callbacks), LocalTransferMode::TE);
     const auto caller = std::this_thread::get_id();
-    ASSERT_TRUE(Put("te-workers", std::string(4096, 't')));
+    ASSERT_TRUE(put_("te-workers", std::string(4096, 't')));
     EXPECT_NE(committed.get_future().get(), caller);
 }
 
 TEST_F(ReviewRegressionTest, DeferredHandleRejectsExecutionAfterDestruction) {
-    Build();
+    build_();
     std::string value(4096, 'd');
     std::vector<Slice> slices{{value.data(), value.size()}};
-    auto pending = manager_->Put("deferred", slices);
+    auto pending = manager_->put("deferred", slices);
     ASSERT_TRUE(pending);
     manager_.reset();
-    auto result = (*pending)->Wait();
+    auto result = (*pending)->wait();
     ASSERT_FALSE(result);
     EXPECT_EQ(result.error(), ErrorCode::SHUTTING_DOWN);
 }
@@ -292,7 +292,7 @@ TEST_F(ReviewRegressionTest, UsageUnregistrationWaitsForCurrentSampling) {
     auto released = release.get_future().share();
     std::atomic<bool> block{false};
     const UUID tier{1, 1};
-    metric->RegisterTier(tier, "blocking", MemoryType::DRAM, 1, 4096, [&] {
+    metric->register_tier(tier, "blocking", MemoryType::DRAM, 1, 4096, [&] {
         if (block.exchange(false)) {
             entered.set_value();
             released.wait();
@@ -306,7 +306,7 @@ TEST_F(ReviewRegressionTest, UsageUnregistrationWaitsForCurrentSampling) {
     });
     entered.get_future().wait();
     auto unregister = std::async(std::launch::async,
-                                 [&] { metric->UnregisterTierUsage(tier); });
+                                 [&] { metric->unregister_tier_usage(tier); });
     EXPECT_EQ(unregister.wait_for(50ms), std::future_status::timeout);
     release.set_value();
     sampler.get();
@@ -317,26 +317,26 @@ TEST_F(ReviewRegressionTest, UsageUnregistrationWaitsForCurrentSampling) {
 }
 
 TEST_F(ReviewRegressionTest, LeaseDrainWaitsForLostPeerTokensToExpire) {
-    Build();
-    auto write = manager_->PreWrite("pending", 64);
+    build_();
+    auto write = manager_->pre_write("pending", 64);
     ASSERT_TRUE(write);
-    ASSERT_TRUE(Put("pinned", "data"));
-    auto pin = manager_->PinKey("pinned");
+    ASSERT_TRUE(put_("pinned", "data"));
+    auto pin = manager_->pin_key("pinned");
     ASSERT_TRUE(pin);
 
     auto drain = std::async(std::launch::async,
-                            [this] { manager_->WaitForLeaseDrain(); });
+                            [this] { manager_->wait_for_lease_drain(); });
     EXPECT_EQ(drain.wait_for(100ms), std::future_status::timeout);
     // Only the scanner can release these leases after the peer disappears.
-    clock_->Advance(6s);
+    clock_->advance(6s);
     if (drain.wait_for(3s) != std::future_status::ready) {
         ADD_FAILURE() << "Lease scanner did not unblock shutdown";
-        manager_->WriteRevoke("pending", write->write_operation_id);
-        manager_->UnPinKey("pinned", pin->read_operation_id);
+        manager_->write_revoke("pending", write->write_operation_id);
+        manager_->un_pin_key("pinned", pin->read_operation_id);
     }
     drain.get();
-    EXPECT_FALSE(manager_->Exist("pending"));
-    EXPECT_TRUE(manager_->Exist("pinned"));
+    EXPECT_FALSE(manager_->exist("pending"));
+    EXPECT_TRUE(manager_->exist("pinned"));
 }
 
 TEST_F(ReviewRegressionTest, StopWaitsForWorkThatPassedAdmission) {
@@ -349,12 +349,12 @@ TEST_F(ReviewRegressionTest, StopWaitsForWorkThatPassedAdmission) {
         released.wait();
         return {};
     };
-    Build(0, std::move(callbacks));
+    build_(0, std::move(callbacks));
     const std::string value(4096, 's');
     auto work =
-        std::async(std::launch::async, [&] { return Put("stopping", value); });
+        std::async(std::launch::async, [&] { return put_("stopping", value); });
     entered.get_future().wait();
-    auto stop = std::async(std::launch::async, [&] { manager_->Stop(); });
+    auto stop = std::async(std::launch::async, [&] { manager_->stop(); });
     EXPECT_EQ(stop.wait_for(100ms), std::future_status::timeout);
     release.set_value();
     EXPECT_TRUE(work.get());
@@ -364,7 +364,7 @@ TEST_F(ReviewRegressionTest, StopWaitsForWorkThatPassedAdmission) {
 
 TEST_F(ReviewRegressionTest,
        RetainedMetricsCanSampleDuringAndAfterDestruction) {
-    auto tiers = Tiers();
+    auto tiers = tiers_();
     tiers["tiers"].resize(1);
     auto options = ParseDataManagerOptions(tiers);
     ASSERT_TRUE(options) << options.error();
@@ -375,10 +375,10 @@ TEST_F(ReviewRegressionTest,
     auto metric = std::make_shared<TierMetric>();
     DataManagerMetrics metrics;
     metrics.tier_metric = metric;
-    auto dm = DataManager::Create(
+    auto dm = DataManager::create(
         *options, std::make_shared<TransferEngine>(false), {}, metrics);
     ASSERT_TRUE(dm);
-    const auto name = (*dm)->GetTierViews().front().GetName();
+    const auto name = (*dm)->get_tier_views().front().get_name();
     std::atomic<bool> done{false};
     std::thread sampler([&] {
         while (!done.load()) {
@@ -386,8 +386,8 @@ TEST_F(ReviewRegressionTest,
             metric->serialize(out);
         }
     });
-    (*dm)->Stop();
-    (*dm)->Destroy();
+    (*dm)->stop();
+    (*dm)->destroy();
     dm->reset();
     done = true;
     sampler.join();

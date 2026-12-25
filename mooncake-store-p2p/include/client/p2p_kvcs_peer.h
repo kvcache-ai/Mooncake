@@ -35,18 +35,18 @@ class P2PKvcsPeer {
         bool collect_metrics = true);
     ~P2PKvcsPeer();
 
-    EventConsumer* CommitConsumer();
-    void SetDataManager(DataManager* manager);
-    [[nodiscard]] ErrorCode SetEnabled(bool enabled);
-    [[nodiscard]] bool IsEnabled() const;
-    [[nodiscard]] std::vector<tl::expected<bool, ErrorCode>> CheckExists(
+    EventConsumer* commit_consumer();
+    void set_data_manager(DataManager* manager);
+    [[nodiscard]] ErrorCode set_enabled(bool enabled);
+    [[nodiscard]] bool is_enabled() const;
+    [[nodiscard]] std::vector<tl::expected<bool, ErrorCode>> check_exists(
         const std::vector<std::string>& keys);
-    [[nodiscard]] std::vector<tl::expected<uint64_t, ErrorCode>> LookupSizes(
+    [[nodiscard]] std::vector<tl::expected<uint64_t, ErrorCode>> lookup_sizes(
         const std::vector<std::string>& keys);
-    [[nodiscard]] std::vector<tl::expected<ReadBuffer, ErrorCode>> Read(
+    [[nodiscard]] std::vector<tl::expected<ReadBuffer, ErrorCode>> read(
         const std::vector<std::string>& keys);
-    void RecordReadCopy(std::chrono::steady_clock::duration copy_time);
-    [[nodiscard]] std::string Metrics() const;
+    void record_read_copy(std::chrono::steady_clock::duration copy_time);
+    [[nodiscard]] std::string metrics() const;
 
    private:
     std::unique_ptr<Impl> impl_;

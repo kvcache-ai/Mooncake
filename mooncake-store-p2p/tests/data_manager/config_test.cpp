@@ -52,7 +52,8 @@ tl::expected<DataManagerOptions, ErrorCode> Parse(const std::string& text) {
 
 class DataManagerConfigTest : public ::testing::Test {
    protected:
-    static void CheckWorkerPools(size_t business_workers, size_t poll_workers) {
+    static void check_worker_pools_(size_t business_workers,
+                                    size_t poll_workers) {
         DataManagerOptions options;
         options.local_transfer.business_coro_worker_num = business_workers;
         options.local_transfer.te_async_poll_worker_num = poll_workers;
@@ -88,20 +89,21 @@ class DataManagerConfigTest : public ::testing::Test {
 TEST_F(DataManagerConfigTest, BusinessWorkersAreIndependentOfTePolling) {
     for (size_t poll_workers : {0u, 2u, 4u}) {
         SCOPED_TRACE(poll_workers);
-        CheckWorkerPools(3, poll_workers);
+        check_worker_pools_(3, poll_workers);
     }
 }
 
 TEST_F(DataManagerConfigTest, ZeroBusinessWorkersUseHardwareConcurrency) {
-    CheckWorkerPools(0, 0);
+    check_worker_pools_(0, 0);
 }
 
 TEST_F(DataManagerConfigTest, ShippedDefaultBuildsOneDramTier) {
-    const auto path = std::filesystem::path(__FILE__)
-                          .parent_path()
-                          .parent_path()
-                          .parent_path() /
-                      P2PClientConfigBuilder::kDefaultTieredBackendConfigPath;
+    const auto path =
+        std::filesystem::path(__FILE__)
+            .parent_path()
+            .parent_path()
+            .parent_path() /
+        P2PClientConfigBuilder::DEFAULT_TIERED_BACKEND_CONFIG_PATH;
     auto client = P2PClientConfigBuilder::build_p2p_real_client(
         "127.0.0.1", "P2PHANDSHAKE", "tcp", std::nullopt, "127.0.0.1:50051",
         path.string());
@@ -120,11 +122,11 @@ TEST_F(DataManagerConfigTest, ShippedDefaultBuildsOneDramTier) {
     options->local_transfer.local_io_worker_num = 0;
     options->local_transfer.te_async_poll_worker_num = 0;
     options->local_transfer.business_coro_worker_num = 1;
-    auto dm = DataManager::Create(*options,
+    auto dm = DataManager::create(*options,
                                   std::make_shared<TransferEngine>(false), {});
     ASSERT_TRUE(dm);
-    ASSERT_EQ((*dm)->GetTierViews().size(), 1u);
-    (*dm)->Stop();
+    ASSERT_EQ((*dm)->get_tier_views().size(), 1u);
+    (*dm)->stop();
 }
 
 TEST_F(DataManagerConfigTest, CreatePropagatesStartupErrors) {
@@ -135,20 +137,20 @@ TEST_F(DataManagerConfigTest, CreatePropagatesStartupErrors) {
     options->local_transfer.te_async_poll_worker_num = 0;
     options->local_transfer.business_coro_worker_num = 1;
 
-    auto missing_engine = DataManager::Create(*options, nullptr, {});
+    auto missing_engine = DataManager::create(*options, nullptr, {});
     ASSERT_FALSE(missing_engine);
     EXPECT_EQ(missing_engine.error(), ErrorCode::INVALID_PARAMS);
 
     auto engine = std::make_shared<TransferEngine>(false);
     const auto timeout = options->stop_drain_timeout;
     options->stop_drain_timeout = std::chrono::milliseconds::zero();
-    auto invalid_override = DataManager::Create(*options, engine, {});
+    auto invalid_override = DataManager::create(*options, engine, {});
     ASSERT_FALSE(invalid_override);
     EXPECT_EQ(invalid_override.error(), ErrorCode::INVALID_PARAMS);
 
     options->stop_drain_timeout = timeout;
     options->tilers.clear();
-    auto no_tiers = DataManager::Create(*options, engine, {});
+    auto no_tiers = DataManager::create(*options, engine, {});
     ASSERT_FALSE(no_tiers);
     EXPECT_EQ(no_tiers.error(), ErrorCode::INVALID_PARAMS);
 }
@@ -168,7 +170,7 @@ TEST_F(DataManagerConfigTest, EachTierEntryBecomesOneIndependentTiler) {
              "file_path": "/tmp/mooncake_p2p_config_test.data"}
         ]
     })");
-    ASSERT_TRUE(config.has_value()) << toString(config.error());
+    ASSERT_TRUE(config.has_value()) << ToString(config.error());
     ASSERT_EQ(config->tilers.size(), 3U);
 
     // Same medium, same shape: still two separate layers with distinct ids.
@@ -223,14 +225,14 @@ TEST_F(DataManagerConfigTest, AllocatorNodeBudgetsAreIndependentPerTier) {
     ASSERT_TRUE(pool.has_value());
     std::vector<BlockAllocation> blocks;
     for (int i = 0; i < 7; ++i) {
-        auto block = (*pool)->Allocate(64, 1);
+        auto block = (*pool)->allocate(64, 1);
         ASSERT_TRUE(block.has_value()) << "block " << i;
         blocks.push_back(std::move(*block));
     }
-    auto full = (*pool)->Allocate(64, 1);
+    auto full = (*pool)->allocate(64, 1);
     ASSERT_FALSE(full.has_value());
     EXPECT_EQ(full.error(), ErrorCode::NO_AVAILABLE_HANDLE);
-    EXPECT_LT((*pool)->Usage(), (*pool)->Capacity() / 100);
+    EXPECT_LT((*pool)->usage(), (*pool)->capacity() / 100);
 }
 
 TEST_F(DataManagerConfigTest, InvalidAllocatorNodeBudgetsAreRejected) {
@@ -368,10 +370,10 @@ TEST_F(DataManagerConfigTest, CreateHonorsEitherRegistrationOptOut) {
         options->local_transfer.local_io_worker_num = 0;
         options->local_transfer.te_async_poll_worker_num = 0;
         options->local_transfer.business_coro_worker_num = 1;
-        auto manager = DataManager::Create(
+        auto manager = DataManager::create(
             *options, std::make_shared<TransferEngine>(), {});
         ASSERT_TRUE(manager.has_value());
-        (*manager)->Stop();
+        (*manager)->stop();
     }
 }
 
@@ -478,7 +480,7 @@ TEST_F(DataManagerConfigTest,
         std::filesystem::path path;
         ~TemporaryDirectory() { std::filesystem::remove_all(path); }
     };
-    const auto id = generate_uuid();
+    const auto id = GenerateUuid();
     TemporaryDirectory directory{std::filesystem::temp_directory_path() /
                                  ("dm_json_devices_" +
                                   std::to_string(id.first) + "_" +
@@ -496,24 +498,24 @@ TEST_F(DataManagerConfigTest,
     ASSERT_TRUE(pool.has_value());
     std::vector<BlockAllocation> blocks;
     for (uint32_t i = 0; i < 4; ++i) {
-        auto block = (*pool)->Allocate(64, 1);
+        auto block = (*pool)->allocate(64, 1);
         ASSERT_TRUE(block.has_value());
-        EXPECT_EQ(block->Id().target_index, i == 0 ? 0u : 1u);
+        EXPECT_EQ(block->id().target_index, i == 0 ? 0u : 1u);
         const std::vector<std::byte> payload(64, static_cast<std::byte>(i + 1));
-        ASSERT_TRUE(block->Data().Write(0, payload).has_value());
+        ASSERT_TRUE(block->data().write(0, payload).has_value());
         blocks.push_back(std::move(*block));
     }
-    EXPECT_EQ((*pool)->Allocate(64, 1).error(), ErrorCode::NO_AVAILABLE_HANDLE);
-    EXPECT_LT((*pool)->Usage(), (*pool)->Capacity() / 100);
+    EXPECT_EQ((*pool)->allocate(64, 1).error(), ErrorCode::NO_AVAILABLE_HANDLE);
+    EXPECT_LT((*pool)->usage(), (*pool)->capacity() / 100);
     for (uint32_t i = 0; i < blocks.size(); ++i) {
         std::vector<std::byte> readback(64);
-        ASSERT_TRUE(blocks[i].Data().Read(0, readback).has_value());
+        ASSERT_TRUE(blocks[i].data().read(0, readback).has_value());
         EXPECT_EQ(readback,
                   std::vector<std::byte>(64, static_cast<std::byte>(i + 1)));
     }
     blocks.clear();
-    EXPECT_EQ((*pool)->Usage(), 0u);
-    EXPECT_TRUE((*pool)->Allocate(64, 1).has_value());
+    EXPECT_EQ((*pool)->usage(), 0u);
+    EXPECT_TRUE((*pool)->allocate(64, 1).has_value());
 }
 
 TEST_F(DataManagerConfigTest, InvalidPhysicalArraysAndSharedFilesAreRejected) {
@@ -599,7 +601,7 @@ TEST_F(DataManagerConfigTest, StorageTierWithoutAPathIsRejected) {
     setenv("MOONCAKE_OFFLOAD_FILE_STORAGE_PATH", "/tmp/mooncake_p2p_cfg", 1);
     auto derived =
         Parse(R"({"tiers": [{"type": "SSD", "capacity": 1048576}]})");
-    ASSERT_TRUE(derived.has_value()) << toString(derived.error());
+    ASSERT_TRUE(derived.has_value()) << ToString(derived.error());
     const auto& ssd = std::get<SSDBlockPoolConfig>(derived->tilers[0].pool);
     // Keep derived file names isolated from existing bucket files.
     EXPECT_NE(ssd.devices[0].file_path.find("mooncake_p2p_tier_"),
@@ -638,7 +640,7 @@ TEST_F(DataManagerConfigTest, GlobalBlockIndexAndRegistryOverrides) {
             "evict_timeout_ms": 25, "reclaim_margin_bytes": 4096
         }
     })");
-    ASSERT_TRUE(tuned.has_value()) << toString(tuned.error());
+    ASSERT_TRUE(tuned.has_value()) << ToString(tuned.error());
     EXPECT_EQ(tuned->block_index.shard_count, 128U);
     EXPECT_FLOAT_EQ(tuned->block_index.max_load_factor, 0.5F);
     EXPECT_EQ(tuned->registry.shard_count, 32U);
@@ -660,7 +662,7 @@ TEST_F(DataManagerConfigTest,
         "allocation_failure": {"try_evict": true,
                                       "max_evict_rounds": 2}
     })");
-    ASSERT_TRUE(config.has_value()) << toString(config.error());
+    ASSERT_TRUE(config.has_value()) << ToString(config.error());
     EXPECT_FALSE(config->tilers[0].allocation_failure_override.has_value());
     ASSERT_TRUE(config->tilers[1].allocation_failure_override.has_value());
     EXPECT_FALSE(config->tilers[1].allocation_failure_override->try_evict);
@@ -752,47 +754,47 @@ TEST_F(DataManagerConfigTest,
 
 // An unwaited handle makes the configured drain timeout observable.
 TEST_F(DataManagerConfigTest, TheTierFileSetsTheStopDrainTimeout) {
-    static constexpr const char* kJson = R"({
+    static constexpr const char* JSON = R"({
   "stop_drain_timeout_ms": 100,
   "tiers": [{"type": "DRAM", "capacity": 4194304, "priority": 10}]
 })";
 
-    auto options = Parse(kJson);
+    auto options = Parse(JSON);
     ASSERT_TRUE(options);
     ASSERT_EQ(options->stop_drain_timeout, std::chrono::milliseconds(100));
     options->register_tiers_with_transfer_engine = false;
-    // Keep Put deferred until Wait(), so its guard is still held at Stop().
+    // Keep Put deferred until wait(), so its guard is still held at stop().
     options->local_transfer.mode = LocalTransferMode::MEMCPY;
     options->local_transfer.local_io_worker_num = 0;
     options->local_transfer.te_async_poll_worker_num = 0;
     auto manager =
-        DataManager::Create(*options, std::make_shared<TransferEngine>(), {});
-    ASSERT_TRUE(manager.has_value()) << toString(manager.error());
+        DataManager::create(*options, std::make_shared<TransferEngine>(), {});
+    ASSERT_TRUE(manager.has_value()) << ToString(manager.error());
 
     // An unwaited handle keeps one guard in flight, which is exactly the case
-    // the timeout exists for: Stop() cannot wait for a caller that may never
-    // call Wait().
+    // the timeout exists for: stop() cannot wait for a caller that may never
+    // call wait().
     const std::string payload(1024, 'x');
     std::vector<Slice> slices{
         Slice{const_cast<char*>(payload.data()), payload.size()}};
-    auto handle = manager.value()->Put("manager/stop", slices);
-    ASSERT_TRUE(handle.has_value()) << toString(handle.error());
+    auto handle = manager.value()->put("manager/stop", slices);
+    ASSERT_TRUE(handle.has_value()) << ToString(handle.error());
 
     const auto started = std::chrono::steady_clock::now();
-    manager.value()->Stop();
+    manager.value()->stop();
     const auto elapsed = std::chrono::steady_clock::now() - started;
 
     EXPECT_LT(elapsed, std::chrono::seconds(2))
         << "Stop waited the built-in default, so the tier file's "
            "stop_drain_timeout_ms was ignored";
 
-    auto cancelled = handle.value()->Wait();
+    auto cancelled = handle.value()->wait();
     ASSERT_FALSE(cancelled.has_value());
     EXPECT_EQ(cancelled.error(), ErrorCode::SHUTTING_DOWN);
 
     // Ordered so the handle is released before the manager it points into.
     handle.value().reset();
-    manager.value()->Destroy();
+    manager.value()->destroy();
 }
 
 // ---------------------------------------------------------------------------
@@ -804,7 +806,7 @@ TEST(DataManagerOptionsTest, TheCopierBlockIsParsed) {
   "copier": {"staging_buffer_bytes": "8MB", "copy_timeout_ms": 750},
   "tiers": [{"type": "DRAM", "capacity": 1048576, "priority": 10}]
 })");
-    ASSERT_TRUE(config.has_value()) << toString(config.error());
+    ASSERT_TRUE(config.has_value()) << ToString(config.error());
     EXPECT_EQ(config->copier.staging_buffer_bytes, 8ULL * 1024 * 1024);
     EXPECT_EQ(config->copier.copy_timeout, std::chrono::milliseconds(750));
 }
@@ -837,7 +839,7 @@ TEST(DataManagerOptionsTest, GlobalBlockIndexDefaultsIncludeTheOrdering) {
     {"type": "DRAM", "capacity": 1048576, "priority": 5}
   ]
 })");
-    ASSERT_TRUE(config) << toString(config.error());
+    ASSERT_TRUE(config) << ToString(config.error());
     EXPECT_EQ(config->block_index.type, "lru");
     EXPECT_EQ(config->block_index.max_victim_candidates, 32u);
     ASSERT_EQ(config->tilers.size(), 2u);
@@ -862,7 +864,7 @@ TEST(DataManagerOptionsTest, TierBlockIndexFieldsOverrideMergedGlobalDefaults) {
      "block_index": {"shard_count": 8, "sketch_capacity": 4096}}
   ]
 })");
-    ASSERT_TRUE(config) << toString(config.error());
+    ASSERT_TRUE(config) << ToString(config.error());
     ASSERT_EQ(config->tilers.size(), 3u);
     EXPECT_FALSE(config->tilers[0].block_index_override);
     ASSERT_TRUE(config->tilers[1].block_index_override);
@@ -977,7 +979,7 @@ TEST(DataManagerOptionsTest, HandBuiltTierBlockIndexOverridesAreValidated) {
     parsed->register_tiers_with_transfer_engine = false;
     DataManager manager(*parsed, std::make_shared<TransferEngine>(),
                         MetadataCallbacks{});
-    auto initialized = manager.Init();
+    auto initialized = manager.init();
     ASSERT_FALSE(initialized);
     EXPECT_EQ(initialized.error(), ErrorCode::INVALID_PARAMS);
 }
@@ -994,7 +996,7 @@ TEST(DataManagerOptionsTest, InitRefusesAConfigTheParserWouldHaveRejected) {
     auto parsed = Parse(R"({
   "tiers": [{"type": "DRAM", "capacity": 4194304, "priority": 10}]
 })");
-    ASSERT_TRUE(parsed.has_value()) << toString(parsed.error());
+    ASSERT_TRUE(parsed.has_value()) << ToString(parsed.error());
 
     DataManagerOptions broken = parsed.value();
     broken.register_tiers_with_transfer_engine = false;
@@ -1003,7 +1005,7 @@ TEST(DataManagerOptionsTest, InitRefusesAConfigTheParserWouldHaveRejected) {
 
     DataManager manager(broken, std::make_shared<TransferEngine>(),
                         MetadataCallbacks{});
-    auto initialized = manager.Init();
+    auto initialized = manager.init();
     ASSERT_FALSE(initialized.has_value());
     EXPECT_EQ(initialized.error(), ErrorCode::INVALID_PARAMS);
 }
@@ -1020,9 +1022,9 @@ TEST(DataManagerOptionsTest, AValidHandBuiltConfigStillStarts) {
 
     DataManager manager(config, std::make_shared<TransferEngine>(),
                         MetadataCallbacks{});
-    EXPECT_TRUE(manager.Init().has_value());
-    manager.Stop();
-    manager.Destroy();
+    EXPECT_TRUE(manager.init().has_value());
+    manager.stop();
+    manager.destroy();
 }
 
 }  // namespace mooncake

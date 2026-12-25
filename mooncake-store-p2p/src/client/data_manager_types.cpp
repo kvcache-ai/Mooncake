@@ -7,6 +7,6 @@ std::string MakeTierSegmentName(const UUID& id) {
     return "tier_" + std::to_string(id.first) + "_" + std::to_string(id.second);
 }
 
-std::string TierView::GetName() const { return MakeTierSegmentName(id); }
+std::string TierView::get_name() const { return MakeTierSegmentName(id); }
 
 }  // namespace mooncake

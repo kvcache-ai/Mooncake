@@ -128,85 +128,86 @@ class HAStatusManager {
     HAStatusManager(const HAStatusManager&) = delete;
     HAStatusManager& operator=(const HAStatusManager&) = delete;
 
-    void Reset();
-    void Configure(bool ha_enabled, std::string cluster_id,
+    void reset();
+    void configure(bool ha_enabled, std::string cluster_id,
                    std::string local_endpoint,
                    uint32_t oplog_latest_stall_timeout_sec = 10,
                    uint32_t oplog_catchup_stall_timeout_sec = 10);
-    void SetRoleState(std::string role, std::string state);
-    void SetInstanceId(std::string instance_id);
-    void SetLeader(std::string leader_endpoint, uint64_t epoch);
-    void SetMasterView(std::string address, uint64_t epoch,
-                       int64_t timestamp_ms = 0, int64_t ttl_sec = 0,
-                       std::string instance_id = "");
+    void set_role_state(std::string role, std::string state);
+    void set_instance_id(std::string instance_id);
+    void set_leader(std::string leader_endpoint, uint64_t epoch);
+    void set_master_view(std::string address, uint64_t epoch,
+                         int64_t timestamp_ms = 0, int64_t ttl_sec = 0,
+                         std::string instance_id = "");
     // Marks the master_view lease as freshly renewed/re-observed without
     // changing the stored view. Called by the leader renewal loop so the
     // reported remaining lease reflects the most recent TTL refresh rather
     // than the original election timestamp.
-    void MarkMasterViewRefreshed();
-    void SetSnapshotReady(bool snapshot_ready);
-    void SetStandbySnapshotAvailability(uint32_t available, uint32_t required);
-    void SetOpLogProgress(uint64_t applied_sequence_id,
-                          std::optional<uint64_t> latest_sequence_id,
-                          uint64_t trimmed_sequence_id = 0,
-                          uint64_t gc_cursor_sequence_id = 0);
-    void SetLastError(std::string error);
-    void ClearLastError();
-    void ClearLastErrorIfPrefix(std::string prefix);
-    void RecordRegistryHeartbeat(ErrorCode result, std::string error);
+    void mark_master_view_refreshed();
+    void set_snapshot_ready(bool snapshot_ready);
+    void set_standby_snapshot_availability(uint32_t available,
+                                           uint32_t required);
+    void set_op_log_progress(uint64_t applied_sequence_id,
+                             std::optional<uint64_t> latest_sequence_id,
+                             uint64_t trimmed_sequence_id = 0,
+                             uint64_t gc_cursor_sequence_id = 0);
+    void set_last_error(std::string error);
+    void clear_last_error();
+    void clear_last_error_if_prefix(std::string prefix);
+    void record_registry_heartbeat(ErrorCode result, std::string error);
     // Event-driven flag set from the P2P election readiness wait loop and
     // Redis election callback when latest is unknown or lag exceeds the gate.
     // Capture the same sample used for the decision, independently of status
     // updates from background replication. Clear when ready or election ends.
-    void SetElectionReadinessBlocked(
+    void set_election_readiness_blocked(
         bool blocked, uint64_t applied_sequence_id = 0,
         std::optional<uint64_t> latest_sequence_id = std::nullopt,
         uint64_t max_lag_entries = 0);
 
-    HAStatusSnapshot Snapshot() const;
-    std::string SerializeJson() const;
+    HAStatusSnapshot snapshot() const;
+    std::string serialize_json() const;
     // An empty message clears the current issue. Callers own recovery and
     // lifecycle cleanup; existing failure-path logs remain the diagnostics.
-    void SetDoctorIssue(std::string code, std::string message = {});
+    void set_doctor_issue(std::string code, std::string message = {});
     // A new supervisor round may preserve the last failed stepdown drain until
     // a successful drain or explicit reset acknowledges it.
-    void ClearDoctorIssues(bool preserve_stepdown_drain = false);
-    HADoctorReport GetDoctorReport() const;
-    std::string SerializeDoctorJson() const;
+    void clear_doctor_issues(bool preserve_stepdown_drain = false);
+    HADoctorReport get_doctor_report() const;
+    std::string serialize_doctor_json() const;
     // Writer events publish under its queue lock; diagnostics never take it.
     // Stopping disables late progress callbacks until the next writer starts.
-    void SetOpLogWriterRunning(bool running);
-    void SetOpLogWriteProgress(uint64_t committed_sequence_id, size_t pending,
-                               size_t capacity = 0);
-    void SetOpLogPollSuccess();
+    void set_op_log_writer_running(bool running);
+    void set_op_log_write_progress(uint64_t committed_sequence_id,
+                                   size_t pending, size_t capacity = 0);
+    void set_op_log_poll_success();
     // A rejected standby entry may have been passed by the scan cursor.
     // Keep the first rejection visible until the standby is reinitialized.
-    void RecordOpLogPendingRejection(uint64_t sequence_id,
-                                     uint64_t expected_sequence_id,
-                                     size_t pending, size_t capacity);
+    void record_op_log_pending_rejection(uint64_t sequence_id,
+                                         uint64_t expected_sequence_id,
+                                         size_t pending, size_t capacity);
     // A trusted snapshot starts a new standby lag observation window.
-    void ResetOpLogLagGrowth();
+    void reset_op_log_lag_growth();
 
    private:
     friend struct HAStatusTestPeer;
 
     HAStatusManager();
 
-    static int64_t NowMs();
-    HAStatusSnapshot BuildSnapshotLocked(int64_t now_ms) const;
-    void TouchLocked();
-    void ObserveLeaderLocked(const std::string& address, uint64_t epoch);
-    std::string ElectionUnstableMessageLocked() const;
-    std::string MasterViewMismatchMessageLocked() const;
-    std::string MasterViewLeaseExpiredMessageLocked() const;
-    std::string StandbySnapshotInsufficientMessageLocked() const;
-    std::string StandbyBehindTrimMessageLocked() const;
-    std::string OpLogTrimRiskMessageLocked() const;
-    std::string OpLogLatestStallMessageLocked() const;
-    std::string OpLogCatchUpStallMessageLocked() const;
-    std::string OpLogLagGrowingMessageLocked() const;
-    std::string OpLogQueuePressureMessageLocked() const;
-    std::string OpLogPollStaleMessageLocked() const;
+    static int64_t now_ms_();
+    HAStatusSnapshot build_snapshot_locked_(int64_t now_ms) const;
+    void touch_locked_();
+    void observe_leader_locked_(const std::string& address, uint64_t epoch);
+    std::string election_unstable_message_locked_() const;
+    std::string master_view_mismatch_message_locked_() const;
+    std::string master_view_lease_expired_message_locked_() const;
+    std::string standby_snapshot_insufficient_message_locked_() const;
+    std::string standby_behind_trim_message_locked_() const;
+    std::string op_log_trim_risk_message_locked_() const;
+    std::string op_log_latest_stall_message_locked_() const;
+    std::string op_log_catch_up_stall_message_locked_() const;
+    std::string op_log_lag_growing_message_locked_() const;
+    std::string op_log_queue_pressure_message_locked_() const;
+    std::string op_log_poll_stale_message_locked_() const;
 
     mutable std::mutex mutex_;
     HAStatusSnapshot status_;

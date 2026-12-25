@@ -84,6 +84,7 @@ jobs:
       run: |
         python -m pip install --disable-pip-version-check \
           ruff==0.6.9 pyright==1.1.411 packaging pytest==8.3.5 pyyaml \
+          tree-sitter==0.23.2 tree-sitter-cpp==0.23.4 \
           clang-format==20.1.8 numpy msgpack requests hypothesis==6.141.0
         python3.10 -m pip install --disable-pip-version-check \
           numpy pytest msgpack requests hypothesis==6.141.0
@@ -105,6 +106,26 @@ jobs:
         fi
 
         ./scripts/code_format.sh --check --changed-lines --base "${BASE_REF}"
+      shell: bash
+
+    - name: Detect changed P2P Store C++ files
+      id: p2p_sources
+      shell: bash
+      run: |
+        status=0
+        git diff --quiet --no-renames --diff-filter=AMT "${BASE_REF}...HEAD" -- \
+          'mooncake-store-p2p/*.'{c,cc,cpp,cxx,h,hh,hpp,cu,cuh} || status=$?
+        case "$status" in
+          0) echo "changed=false" >> "$GITHUB_OUTPUT" ;;
+          1) echo "changed=true" >> "$GITHUB_OUTPUT" ;;
+          *) echo "::error::Could not determine changes to P2P sources"; exit "$status" ;;
+        esac
+
+    - name: Check P2P Store C++ naming
+      if: steps.p2p_sources.outputs.changed == 'true'
+      id: p2p_naming
+      continue-on-error: true
+      run: python scripts/ci/check_p2p_naming.py --base "${BASE_REF}"
       shell: bash
 
     - name: Check changed Python files
@@ -205,6 +226,8 @@ jobs:
       env:
         TYPOS_OUTCOME: ${{ steps.typos.outcome }}
         CODE_FORMAT_OUTCOME: ${{ steps.code_format.outcome }}
+        P2P_SOURCES_CHANGED: ${{ steps.p2p_sources.outputs.changed }}
+        P2P_NAMING_OUTCOME: ${{ steps.p2p_naming.outcome }}
         PYTHON_CHECKS_OUTCOME: ${{ steps.python_checks.outcome }}
         RESHARD_TYPES_OUTCOME: ${{ steps.reshard_types.outcome }}
         RELEASE_GATE_TESTS_OUTCOME: ${{ steps.release_gate_tests.outcome }}
@@ -226,6 +249,9 @@ jobs:
 
         check_outcome "Spell Check Repo" "${TYPOS_OUTCOME}"
         check_outcome "Check code format" "${CODE_FORMAT_OUTCOME}"
+        if [ "${P2P_SOURCES_CHANGED}" != "false" ]; then
+          check_outcome "Check P2P Store C++ naming" "${P2P_NAMING_OUTCOME}"
+        fi
         check_outcome "Check changed Python files" "${PYTHON_CHECKS_OUTCOME}"
         check_outcome "Check canonical reshard contract types" "${RESHARD_TYPES_OUTCOME}"
         check_outcome "Run focused release gate tests" "${RELEASE_GATE_TESTS_OUTCOME}"

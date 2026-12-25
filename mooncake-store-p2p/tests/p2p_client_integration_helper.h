@@ -28,7 +28,7 @@ namespace mooncake::testing {
 
 class P2PClientIntegrationTestBase : public ::testing::Test {
    protected:
-    static std::shared_ptr<P2PClientService> CreateP2PClient(
+    static std::shared_ptr<P2PClientService> create_p2p_client_(
         const std::string& host_name, uint32_t rpc_port = 0,
         const std::string& local_transfer_mode = "te",
         TransferDirectionMode transfer_direction_mode =
@@ -56,15 +56,15 @@ class P2PClientIntegrationTestBase : public ::testing::Test {
             config.metadata_connstring, config.http_port,
             config.enable_http_server, config.labels);
 
-        auto err = client->Init(config);
+        auto err = client->init(config);
         if (err != ErrorCode::OK) {
             LOG(ERROR) << "P2P fixture initialization failed: " << err;
             ADD_FAILURE() << "Init failed: " << static_cast<int>(err);
             return nullptr;
         }
 
-        if (!WaitForRoutableClient(client->GetMasterClient(),
-                                   client->GetClientID())) {
+        if (!WaitForRoutableClient(client->get_master_client(),
+                                   client->get_client_id())) {
             ADD_FAILURE() << "Client did not become routable";
             return nullptr;
         }
@@ -73,8 +73,9 @@ class P2PClientIntegrationTestBase : public ::testing::Test {
 
     // Allocate from the client's already registered pool. Keep handles until
     // the per-test fixture is destroyed, including on assertion failures.
-    std::span<char> MakeBuffer(const std::shared_ptr<P2PClientService>& client,
-                               size_t size, char value = 0) {
+    std::span<char> make_buffer_(
+        const std::shared_ptr<P2PClientService>& client, size_t size,
+        char value = 0) {
         const auto& pool = client->local_buffer_allocator_;
         if (!pool) {
             LOG(ERROR) << "Test client has no local buffer pool";
@@ -91,9 +92,10 @@ class P2PClientIntegrationTestBase : public ::testing::Test {
         return {ptr, size};
     }
 
-    std::span<char> MakeBuffer(const std::shared_ptr<P2PClientService>& client,
-                               std::string_view data) {
-        auto buffer = MakeBuffer(client, data.size());
+    std::span<char> make_buffer_(
+        const std::shared_ptr<P2PClientService>& client,
+        std::string_view data) {
+        auto buffer = make_buffer_(client, data.size());
         std::memcpy(buffer.data(), data.data(), data.size());
         return buffer;
     }
@@ -106,7 +108,7 @@ class P2PClientIntegrationTestBase : public ::testing::Test {
 };
 
 inline P2PClientMetric* GetP2PMetrics(P2PClientService* c) {
-    return c->GetMetrics();
+    return c->get_metrics();
 }
 
 }  // namespace mooncake::testing

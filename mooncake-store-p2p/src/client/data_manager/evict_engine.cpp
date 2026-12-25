@@ -21,28 +21,28 @@ EvictEngine::EvictEngine(MultiTiler* tilers, BlockRegistry* registry,
         << "EvictEngine requires tilers, a registry and a clock";
 }
 
-EvictEngine::EvictOutcome EvictEngine::EvictVictim(TilerManager& tiler,
-                                                   const BlockToken& victim) {
-    auto registration = victim.registration.Lock();
-    if (!registration.has_value() || registration->IsRetired()) return {};
-    if (!registry_->IsCanonical(*registration)) return {};
+EvictEngine::EvictOutcome EvictEngine::evict_victim_(TilerManager& tiler,
+                                                     const BlockToken& victim) {
+    auto registration = victim.registration.lock();
+    if (!registration.has_value() || registration->is_retired()) return {};
+    if (!registry_->is_canonical(*registration)) return {};
 
     size_t size_bytes = 0;
     {
         // Under the key's mutation guard, so a concurrent Delete or migration
         // of the same key cannot interleave with this decision.
-        auto guard = registration->LockMutation();
-        if (guard.IsRetired() || !registry_->IsCanonical(*registration)) {
+        auto guard = registration->lock_mutation();
+        if (guard.is_retired() || !registry_->is_canonical(*registration)) {
             return {};
         }
 
-        auto current = tiler.Match(*registration);
-        if (!current || !(current->Id() == victim.block_id)) {
+        auto current = tiler.match(*registration);
+        if (!current || !(current->id() == victim.block_id)) {
             // The token named a block that has since been replaced; removing
             // the current one on its behalf would drop live data.
             return {};
         }
-        size_bytes = current->Size();
+        size_bytes = current->size();
         // Released before the erase, so the physical bytes can actually come
         // back rather than being held by this very function.
         current.value() = ImmutableBlock();
@@ -53,8 +53,8 @@ EvictEngine::EvictOutcome EvictEngine::EvictVictim(TilerManager& tiler,
         // question here would read every other tier under this key's mutation
         // guard, and acting on the answer would copy a whole block on a path a
         // request thread is waiting on.
-        auto removed = tiler.Delete(*registration, victim.block_id,
-                                    /*defer_notify=*/true);
+        auto removed = tiler.delete_key(*registration, victim.block_id,
+                                        /*defer_notify=*/true);
         if (!removed) return {};
     }
 
@@ -62,7 +62,7 @@ EvictEngine::EvictOutcome EvictEngine::EvictVictim(TilerManager& tiler,
     // whole inline fan-out while the key is locked. This is also what marks
     // the tier absent on the registration, so the presence read below sees
     // the world after this removal.
-    tiler.NotifyDeleted(*registration, victim.block_id, size_bytes);
+    tiler.notify_deleted(*registration, victim.block_id, size_bytes);
 
     // Observed, not consulted. The set of tiers holding this key lives on the
     // registration and is maintained by whoever inserts or deletes, so reading
@@ -72,15 +72,15 @@ EvictEngine::EvictOutcome EvictEngine::EvictVictim(TilerManager& tiler,
     // tracker should stop tracking a key that no longer exists anywhere, and
     // the trade-off this design accepts has to be countable.
     bool sole_replica = true;
-    for (const UUID& holder : registration->PresenceHint()) {
-        if (!(holder == tiler.Id())) {
+    for (const UUID& holder : registration->presence_hint()) {
+        if (!(holder == tiler.id())) {
             sole_replica = false;
             break;
         }
     }
     if (sole_replica) {
         LOG(WARNING) << "Evicted the last replica of key="
-                     << registration->Key() << " from tier " << tiler.Id()
+                     << registration->key() << " from tier " << tiler.id()
                      << "; the object is gone. Offload had not copied it to a "
                         "slower tier before this tier filled up.";
     }
@@ -90,13 +90,13 @@ EvictEngine::EvictOutcome EvictEngine::EvictVictim(TilerManager& tiler,
         ++stats_.victims_detached;
         if (sole_replica) ++stats_.victims_sole_replica;
     }
-    if (eviction_observer_) eviction_observer_(tiler.Id());
+    if (eviction_observer_) eviction_observer_(tiler.id());
     return EvictOutcome{size_bytes, sole_replica};
 }
 
-tl::expected<ReclaimResult, ErrorCode> EvictEngine::ReclaimOneRound(
+tl::expected<ReclaimResult, ErrorCode> EvictEngine::reclaim_one_round(
     const ReclaimRequest& request) {
-    TilerManager* tiler = tilers_->Find(request.tiler_id);
+    TilerManager* tiler = tilers_->find(request.tiler_id);
     if (tiler == nullptr) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
@@ -106,18 +106,18 @@ tl::expected<ReclaimResult, ErrorCode> EvictEngine::ReclaimOneRound(
     }
 
     ReclaimResult result;
-    result.free_bytes_before = tiler->FreeBytes();
+    result.free_bytes_before = tiler->free_bytes();
 
     // The unified backend supplies candidates from the live entries.
     const auto victims =
-        tiler->Index()->SelectVictims(request.reclaim_target_bytes);
+        tiler->index()->select_victims(request.reclaim_target_bytes);
     // Every eviction is now a plain removal, so every one of them has to be
     // reported to Master. orphaned_keys is the subset whose last replica went
     // with it, which is what the access tracker needs to hear about.
     std::vector<std::string> removed_keys;
     std::vector<std::string> orphaned_keys;
     for (const auto& victim : victims) {
-        if (clock_->Now() >= request.deadline) {
+        if (clock_->now() >= request.deadline) {
             // A request thread is waiting on this; overrunning the deadline
             // would turn a full tier into a latency cliff.
             result.deadline_reached = true;
@@ -126,7 +126,7 @@ tl::expected<ReclaimResult, ErrorCode> EvictEngine::ReclaimOneRound(
             break;
         }
         ++result.candidates_examined;
-        const EvictOutcome outcome = EvictVictim(*tiler, victim);
+        const EvictOutcome outcome = evict_victim_(*tiler, victim);
         if (outcome.bytes == 0) {
             std::lock_guard<std::mutex> lock(stats_mu_);
             ++stats_.victims_stale;
@@ -160,7 +160,7 @@ tl::expected<ReclaimResult, ErrorCode> EvictEngine::ReclaimOneRound(
         for (const auto& key : orphaned_keys) on_evicted_(key);
     }
 
-    result.free_bytes_after = tiler->FreeBytes();
+    result.free_bytes_after = tiler->free_bytes();
     // Only what the pool actually gave back counts. A victim still held by a
     // reader or a pinned lease is detached but not yet free, and reporting it
     // as reclaimed would tell the caller to expect an allocation to succeed
@@ -172,13 +172,13 @@ tl::expected<ReclaimResult, ErrorCode> EvictEngine::ReclaimOneRound(
     return result;
 }
 
-tl::expected<void, ErrorCode> EvictEngine::EvictOne(const BlockToken& token) {
-    TilerManager* tiler = tilers_->Find(token.tiler_id);
+tl::expected<void, ErrorCode> EvictEngine::evict_one(const BlockToken& token) {
+    TilerManager* tiler = tilers_->find(token.tiler_id);
     if (tiler == nullptr) {
         return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
     }
 
-    const EvictOutcome outcome = EvictVictim(*tiler, token);
+    const EvictOutcome outcome = evict_victim_(*tiler, token);
     if (outcome.bytes == 0) {
         std::lock_guard<std::mutex> lock(stats_mu_);
         ++stats_.victims_stale;
@@ -196,7 +196,7 @@ tl::expected<void, ErrorCode> EvictEngine::EvictOne(const BlockToken& token) {
     return {};
 }
 
-EvictStats EvictEngine::Stats() const {
+EvictStats EvictEngine::stats() const {
     std::lock_guard<std::mutex> lock(stats_mu_);
     return stats_;
 }

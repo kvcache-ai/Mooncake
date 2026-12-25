@@ -798,7 +798,7 @@ std::string HAMetricManager::serialize_metrics() {
     serialize_metric(oplog_apply_latency_us_);
 
     // Doctor includes time-derived diagnoses, so recompute on every scrape.
-    const auto report = HAStatusManager::instance().GetDoctorReport();
+    const auto report = HAStatusManager::instance().get_doctor_report();
     ss << "# HELP ha_doctor_health Current local HA doctor health (one-hot).\n"
           "# TYPE ha_doctor_health gauge\n";
     for (const char* health : {"ok", "degraded", "unknown"}) {

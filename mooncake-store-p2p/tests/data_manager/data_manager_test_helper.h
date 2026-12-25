@@ -20,26 +20,26 @@ namespace mooncake {
 
 class CommitEventRecorder final : public EventConsumer {
    public:
-    Subscription SubscriptionInfo() const override {
-        return {"test_commits", Subscription::MaskOf(EventType::kCommit)};
+    Subscription subscription_info() const override {
+        return {"test_commits", Subscription::mask_of(EventType::COMMIT)};
     }
 
-    ConsumeResult Consume(const BlockEvent& event, DeliveryMode) override {
+    ConsumeResult consume(const BlockEvent& event, DeliveryMode) override {
         {
             std::lock_guard<std::mutex> lock(mu_);
             events_.push_back(event);
         }
         cv_.notify_all();
-        return ConsumeResult::kApplied;
+        return ConsumeResult::APPLIED;
     }
 
-    bool WaitForCount(size_t count, std::chrono::milliseconds timeout) {
+    bool wait_for_count(size_t count, std::chrono::milliseconds timeout) {
         std::unique_lock<std::mutex> lock(mu_);
         return cv_.wait_for(lock, timeout,
                             [&] { return events_.size() >= count; });
     }
 
-    std::vector<BlockEvent> Snapshot() const {
+    std::vector<BlockEvent> snapshot() const {
         std::lock_guard<std::mutex> lock(mu_);
         return events_;
     }
@@ -56,7 +56,7 @@ CreateDramDataManager(const std::shared_ptr<TransferEngine>& engine,
                       size_t capacity, bool register_memory = false) {
     DataManagerOptions options;
     auto& tier = options.tilers.emplace_back();
-    tier.logical.tiler_id = generate_uuid();
+    tier.logical.tiler_id = GenerateUuid();
     tier.logical.priority = 10;
     tier.logical.tags = {"fast", "local"};
     DramArenaConfig arena;
@@ -64,7 +64,7 @@ CreateDramDataManager(const std::shared_ptr<TransferEngine>& engine,
     tier.pool = DramBlockPoolConfig{{arena}};
     options.local_transfer.mode = LocalTransferMode::MEMCPY;
     options.register_tiers_with_transfer_engine = register_memory;
-    return DataManager::Create(options, engine, {});
+    return DataManager::create(options, engine, {});
 }
 
 }  // namespace mooncake

@@ -12,11 +12,12 @@ using namespace mooncake::offset_allocator;
 
 class OffsetAllocatorBenchHelper {
    public:
-    OffsetAllocatorBenchHelper(uint64_t baseAddress, uint32_t poolSize,
-                               uint32_t maxAllocs)
-        : pool_size_(poolSize),
+    OffsetAllocatorBenchHelper(uint64_t base_address, uint32_t pool_size,
+                               uint32_t max_allocs)
+        : pool_size_(pool_size),
           allocated_size_(0),
-          allocator_(OffsetAllocator::create(baseAddress, poolSize, maxAllocs)),
+          allocator_(
+              OffsetAllocator::create(base_address, pool_size, max_allocs)),
           rd_(),
           gen_(rd_()) {}
 
@@ -58,7 +59,7 @@ class OffsetAllocatorBenchHelper {
 };
 
 template <typename BenchHelper>
-void uniform_size_allocation_benchmark() {
+void UniformSizeAllocationBenchmark() {
     std::cout << std::endl
               << "=== Uniform Size Allocation Benchmark ===" << std::endl;
     const size_t max_pool_size = 2ull * 1024 * 1024 * 1024;
@@ -118,7 +119,7 @@ void uniform_size_allocation_benchmark() {
 }
 
 template <typename BenchHelper>
-void random_size_allocation_benchmark() {
+void RandomSizeAllocationBenchmark() {
     std::cout << std::endl
               << "=== Random Size Allocation Benchmark ===" << std::endl;
     const size_t pool_size = 2ull * 1024 * 1024 * 1024;
@@ -180,6 +181,6 @@ void random_size_allocation_benchmark() {
 
 int main() {
     std::cout << "=== OffsetAllocator Benchmark ===" << std::endl;
-    uniform_size_allocation_benchmark<OffsetAllocatorBenchHelper>();
-    random_size_allocation_benchmark<OffsetAllocatorBenchHelper>();
+    UniformSizeAllocationBenchmark<OffsetAllocatorBenchHelper>();
+    RandomSizeAllocationBenchmark<OffsetAllocatorBenchHelper>();
 }

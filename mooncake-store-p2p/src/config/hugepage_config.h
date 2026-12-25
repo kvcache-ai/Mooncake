@@ -8,8 +8,8 @@ struct HugepageConfig {
     bool enabled = false;
     size_t page_size = 0;
 
-    static bool IsEnabledFromEnvironment();
-    static HugepageConfig FromEnvironment();
+    static bool is_enabled_from_environment();
+    static HugepageConfig from_environment();
 };
 
 }  // namespace mooncake

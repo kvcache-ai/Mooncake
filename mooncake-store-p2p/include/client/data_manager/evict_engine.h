@@ -52,7 +52,7 @@ namespace mooncake {
  */
 struct ReclaimRequest {
     UUID tiler_id{0, 0};
-    AllocationSource source = AllocationSource::kPut;
+    AllocationSource source = AllocationSource::PUT;
     size_t allocation_size = 0;
     size_t reclaim_target_bytes = 0;
     uint32_t round = 0;
@@ -112,7 +112,7 @@ class EvictEngine {
      * Never loops: the caller decides whether to run another round, so a
      * request thread cannot get stuck here.
      */
-    tl::expected<ReclaimResult, ErrorCode> ReclaimOneRound(
+    tl::expected<ReclaimResult, ErrorCode> reclaim_one_round(
         const ReclaimRequest& request);
 
     /**
@@ -122,10 +122,10 @@ class EvictEngine {
      * tiler-local operation, not a cross-tier movement, so it does not
      * belong in the movement pipeline and never needs a destination.
      */
-    tl::expected<void, ErrorCode> EvictOne(const BlockToken& token);
+    tl::expected<void, ErrorCode> evict_one(const BlockToken& token);
 
-    EvictStats Stats() const;
-    void SetEvictionObserver(std::function<void(UUID)> observer) {
+    EvictStats stats() const;
+    void set_eviction_observer(std::function<void(UUID)> observer) {
         eviction_observer_ = std::move(observer);
     }
 
@@ -153,7 +153,7 @@ class EvictEngine {
         bool was_sole_replica = false;
     };
 
-    EvictOutcome EvictVictim(TilerManager& tiler, const BlockToken& victim);
+    EvictOutcome evict_victim_(TilerManager& tiler, const BlockToken& victim);
 
     MultiTiler* tilers_ = nullptr;
     BlockRegistry* registry_ = nullptr;

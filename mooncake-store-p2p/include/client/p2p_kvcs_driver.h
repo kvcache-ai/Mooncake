@@ -33,25 +33,25 @@ struct P2PKvcsIo {
 class P2PKvcsDriver {
    public:
     using Deadline = std::chrono::steady_clock::time_point;
-    enum class DriverOp { kQuery, kGet, kPut };
-    enum class DriverPhase { kSlotWait, kFifoWait, kSdkCall, kSlotReuseWait };
+    enum class DriverOp { QUERY, GET, PUT };
+    enum class DriverPhase { SLOT_WAIT, FIFO_WAIT, SDK_CALL, SLOT_REUSE_WAIT };
 
     // May be called concurrently by submitting threads and executor workers.
     class LatencyObserver {
        public:
         virtual ~LatencyObserver() = default;
-        virtual void ObserveDriverLatency(
+        virtual void observe_driver_latency(
             DriverOp op, DriverPhase phase,
             std::chrono::steady_clock::duration elapsed) noexcept = 0;
     };
 
     virtual ~P2PKvcsDriver() = default;
 
-    static tl::expected<std::unique_ptr<P2PKvcsDriver>, ErrorCode> Create(
+    static tl::expected<std::unique_ptr<P2PKvcsDriver>, ErrorCode> create(
         const P2PKvcsDriverConfig& config,
         std::shared_ptr<LatencyObserver> latency = {});
 
-    void StopAdmission() noexcept { accepting_.store(false); }
+    void stop_admission() noexcept { accepting_.store(false); }
 
     // Results are in input order. Only OBJECT_NOT_FOUND is a definitive miss.
     // Calls may run concurrently. The caller keeps inputs and CPU-accessible
@@ -59,22 +59,22 @@ class P2PKvcsDriver {
     // submitted I/O drains. Get destinations must not alias concurrent writes
     // or one another; their contents are unspecified on failure. A completed
     // SDK timeout is TRANSFER_FAIL; expiry before SDK admission is RPC_FAIL.
-    virtual std::vector<ErrorCode> Get(const std::vector<P2PKvcsIo>& requests,
+    virtual std::vector<ErrorCode> get(const std::vector<P2PKvcsIo>& requests,
                                        Deadline deadline) = 0;
-    virtual std::vector<ErrorCode> Put(const std::vector<P2PKvcsIo>& requests,
+    virtual std::vector<ErrorCode> put(const std::vector<P2PKvcsIo>& requests,
                                        Deadline deadline) = 0;
     // The sink runs on read workers; data is valid only within the callback.
     using ValueSink =
         std::function<ErrorCode(size_t, std::span<const std::byte>)>;
-    virtual std::vector<ErrorCode> ReadValues(
+    virtual std::vector<ErrorCode> read_values(
         const std::vector<std::string>& keys, Deadline deadline,
         const ValueSink& sink) = 0;
     // Query reports presence of physical keys, not their sizes.
-    virtual std::vector<ErrorCode> Query(const std::vector<std::string>& keys,
+    virtual std::vector<ErrorCode> query(const std::vector<std::string>& keys,
                                          Deadline deadline) = 0;
 
    protected:
-    bool IsAccepting() const noexcept { return accepting_.load(); }
+    bool is_accepting_() const noexcept { return accepting_.load(); }
 
    private:
     std::atomic<bool> accepting_{true};

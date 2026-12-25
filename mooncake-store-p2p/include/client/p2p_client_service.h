@@ -53,7 +53,7 @@ struct ClientAutoPortConfig;
 class P2PClientService final {
    public:
     // Native lifecycle, data and memory-registration API.
-    static std::optional<std::shared_ptr<P2PClientService>> Create(
+    static std::optional<std::shared_ptr<P2PClientService>> create(
         const P2PClientConfig& config);
 
     /**
@@ -70,36 +70,37 @@ class P2PClientService final {
 
     ~P2PClientService();
 
-    ErrorCode Init(const P2PClientConfig& config);
+    ErrorCode init(const P2PClientConfig& config);
 
     /**
      * @brief
      * 1. Stops heartbeat, RPC server, and all background threads of submodules.
      * 2. Rejects all incoming requests.
      */
-    void Stop();
+    void stop();
 
     /**
      * @brief Release internal resources.
      */
-    void Destroy();
+    void destroy();
 
-    tl::expected<void, ErrorCode> RegisterLocalMemory(
+    tl::expected<void, ErrorCode> register_local_memory(
         void* addr, size_t length, const std::string& location,
         bool remote_accessible = true, bool update_metadata = true);
 
-    tl::expected<void, ErrorCode> RegisterTransferBuffer(
+    tl::expected<void, ErrorCode> register_transfer_buffer(
         void* addr, size_t length, const std::string& location,
         bool update_metadata = true);
 
-    tl::expected<void, ErrorCode> unregisterLocalMemory(
+    tl::expected<void, ErrorCode> unregister_local_memory(
         void* addr, bool update_metadata = true);
 
     /**
      * @brief Proactively unregister from the master, pause heartbeats, and
      * switch to a stable LOCAL_ONLY service.
      */
-    tl::expected<void, ErrorCode> UnregisterClient() EXCLUDES(lifecycle_mutex_);
+    tl::expected<void, ErrorCode> unregister_client()
+        EXCLUDES(lifecycle_mutex_);
 
     /**
      * @brief Single put data for a key.
@@ -108,7 +109,7 @@ class P2PClientService final {
      * @param config Replicate configuration.
      * @return An ErrorCode indicating the status.
      */
-    tl::expected<void, ErrorCode> Put(
+    tl::expected<void, ErrorCode> put(
         const ObjectKey& key, std::vector<Slice>& slices,
         const std::optional<P2PWriteRouteConfig>& config = std::nullopt);
 
@@ -119,17 +120,17 @@ class P2PClientService final {
      * @param config Explicit routing config, or a runtime snapshot if omitted.
      * @return A vector of ErrorCode results for each key.
      */
-    std::vector<tl::expected<void, ErrorCode>> BatchPut(
+    std::vector<tl::expected<void, ErrorCode>> batch_put(
         const std::vector<ObjectKey>& keys,
         std::vector<std::vector<Slice>>& batched_slices,
         const std::optional<P2PWriteRouteConfig>& config = std::nullopt);
 
-    tl::expected<void, ErrorCode> Put(
+    tl::expected<void, ErrorCode> put(
         const ObjectKey& key, std::span<const std::span<const char>> parts,
         const std::optional<P2PWriteRouteConfig>& config = std::nullopt,
         std::shared_ptr<ClientBufferAllocator> allocator = nullptr);
 
-    std::vector<tl::expected<void, ErrorCode>> BatchPut(
+    std::vector<tl::expected<void, ErrorCode>> batch_put(
         const std::vector<ObjectKey>& keys,
         const std::vector<std::span<const char>>& values,
         const std::optional<P2PWriteRouteConfig>& config = std::nullopt,
@@ -138,7 +139,7 @@ class P2PClientService final {
     // Keep each key's ordered ranges and their data valid until BatchPut
     // returns. If preparation fails for any key, no writes are submitted.
     using ValueParts = std::span<const std::span<const char>>;
-    std::vector<tl::expected<void, ErrorCode>> BatchPut(
+    std::vector<tl::expected<void, ErrorCode>> batch_put(
         const std::vector<ObjectKey>& keys, std::span<const ValueParts> values,
         const std::optional<P2PWriteRouteConfig>& config = std::nullopt);
 
@@ -148,7 +149,7 @@ class P2PClientService final {
      * @return Native P2P routes, or ErrorCode
      * indicating failure
      */
-    tl::expected<std::vector<P2PRouteDescriptor>, ErrorCode> Query(
+    tl::expected<std::vector<P2PRouteDescriptor>, ErrorCode> query(
         const std::string& object_key, const P2PReadRouteConfig& config = {});
 
     /**
@@ -157,31 +158,31 @@ class P2PClientService final {
      * @return Per-key native P2P routes in request order
      */
     std::vector<tl::expected<std::vector<P2PRouteDescriptor>, ErrorCode>>
-    BatchQuery(const std::vector<std::string>& object_keys,
-               const P2PReadRouteConfig& config = {});
+    batch_query(const std::vector<std::string>& object_keys,
+                const P2PReadRouteConfig& config = {});
 
-    tl::expected<bool, ErrorCode> IsExist(const std::string& key);
+    tl::expected<bool, ErrorCode> is_exist(const std::string& key);
 
-    std::vector<tl::expected<bool, ErrorCode>> BatchIsExist(
+    std::vector<tl::expected<bool, ErrorCode>> batch_is_exist(
         const std::vector<std::string>& keys);
-    tl::expected<uint64_t, ErrorCode> GetObjectSize(const std::string& key);
+    tl::expected<uint64_t, ErrorCode> get_object_size(const std::string& key);
 
-    tl::expected<std::shared_ptr<BufferHandle>, ErrorCode> Get(
+    tl::expected<std::shared_ptr<BufferHandle>, ErrorCode> get(
         const std::string& key,
         const std::optional<P2PReadRouteConfig>& config = std::nullopt,
         std::shared_ptr<ClientBufferAllocator> allocator = nullptr);
 
     std::vector<tl::expected<std::shared_ptr<BufferHandle>, ErrorCode>>
-    BatchGet(const std::vector<std::string>& keys,
-             const std::optional<P2PReadRouteConfig>& config = std::nullopt,
-             std::shared_ptr<ClientBufferAllocator> allocator = nullptr);
+    batch_get(const std::vector<std::string>& keys,
+              const std::optional<P2PReadRouteConfig>& config = std::nullopt,
+              std::shared_ptr<ClientBufferAllocator> allocator = nullptr);
 
-    tl::expected<int64_t, ErrorCode> Get(
+    tl::expected<int64_t, ErrorCode> get(
         const std::string& key, const std::vector<void*>& buffers,
         const std::vector<size_t>& sizes,
         const std::optional<P2PReadRouteConfig>& config = std::nullopt);
 
-    std::vector<tl::expected<int64_t, ErrorCode>> BatchGet(
+    std::vector<tl::expected<int64_t, ErrorCode>> batch_get(
         const std::vector<std::string>& keys,
         const std::vector<std::vector<void*>>& all_buffers,
         const std::vector<std::vector<size_t>>& all_sizes,
@@ -198,7 +199,7 @@ class P2PClientService final {
      * behavior.
      * @return ErrorCode indicating success/failure
      */
-    tl::expected<void, ErrorCode> Remove(const ObjectKey& key,
+    tl::expected<void, ErrorCode> remove(const ObjectKey& key,
                                          bool force = false);
 
     /**
@@ -208,8 +209,8 @@ class P2PClientService final {
      * @return An expected object containing the number of removed objects on
      * success, or an ErrorCode on failure.
      */
-    tl::expected<long, ErrorCode> RemoveByRegex(const ObjectKey& str,
-                                                bool force = false);
+    tl::expected<long, ErrorCode> remove_by_regex(const ObjectKey& str,
+                                                  bool force = false);
 
     /**
      * @brief Removes all local keys on a snapshot of registered clients and
@@ -224,97 +225,98 @@ class P2PClientService final {
      * A key on two clients counts twice; multiple tiers on one client count
      * once.
      */
-    tl::expected<long, ErrorCode> RemoveAll(bool force = false);
+    tl::expected<long, ErrorCode> remove_all(bool force = false);
 
     /**
      * @brief Removes all objects from THIS client's local tiered storage
      * @return Number of removed objects, or ErrorCode on failure.
      */
-    tl::expected<long, ErrorCode> RemoveAllLocal();
+    tl::expected<long, ErrorCode> remove_all_local();
 
     /**
      * @brief Removes a single object from THIS client's local tiered storage.
      * @param key Key to remove
      * @return ErrorCode indicating success/failure.
      */
-    tl::expected<void, ErrorCode> RemoveLocal(const ObjectKey& key);
+    tl::expected<void, ErrorCode> remove_local(const ObjectKey& key);
 
-    P2PMasterClient& GetMasterClient() { return master_client_; }
+    P2PMasterClient& get_master_client() { return master_client_; }
 
     // Missing or unavailable clients are omitted by the P2P master.
     tl::expected<
         std::unordered_map<UUID, std::vector<std::string>, boost::hash<UUID>>,
         ErrorCode>
-    BatchQueryIp(const std::vector<UUID>& client_ids);
+    batch_query_ip(const std::vector<UUID>& client_ids);
 
     tl::expected<
         std::unordered_map<std::string, std::vector<P2PRouteDescriptor>>,
         ErrorCode>
-    QueryByRegex(const std::string& regex);
+    query_by_regex(const std::string& regex);
 
    public:
     // Diagnostics and runtime configuration access.
-    P2PClientMetric* GetMetrics() { return metrics_.get(); }
+    P2PClientMetric* get_metrics() { return metrics_.get(); }
 
-    tl::expected<std::string, ErrorCode> GetSummaryMetrics();
+    tl::expected<std::string, ErrorCode> get_summary_metrics();
 
-    tl::expected<std::string, ErrorCode> SerializeMetrics();
+    tl::expected<std::string, ErrorCode> serialize_metrics();
 
-    std::string GetHealthStatus() const;
+    std::string get_health_status() const;
 
-    DummyClientStatus GetServiceStatus() const;
+    DummyClientStatus get_service_status() const;
 
     // Access service-owned client state.
-    uint16_t GetHttpPort() const { return http_port_; }
-    uint16_t GetRpcPort() const { return client_rpc_port_; }
-    bool IsHttpServerEnabled() const { return http_server_ != nullptr; }
+    uint16_t get_http_port() const { return http_port_; }
+    uint16_t get_rpc_port() const { return client_rpc_port_; }
+    bool is_http_server_enabled() const { return http_server_ != nullptr; }
 
-    RuntimeConfigStore& getRuntimeConfigStore() {
+    RuntimeConfigStore& get_runtime_config_store() {
         return *runtime_config_store_;
     }
     std::string local_endpoint() const;
-    UUID GetClientID() const { return client_id_; }
+    UUID get_client_id() const { return client_id_; }
 
    private:
-    tl::expected<P2PRouteDescriptor, ErrorCode> QueryLocalRoute(
+    tl::expected<P2PRouteDescriptor, ErrorCode> query_local_route_(
         const std::string& key);
-    tl::expected<void, ErrorCode> InnerRemove(const ObjectKey& key);
-    tl::expected<long, ErrorCode> InnerRemoveByRegex(const ObjectKey& pattern);
-    tl::expected<long, ErrorCode> InnerRemoveAll();
+    tl::expected<void, ErrorCode> inner_remove_(const ObjectKey& key);
+    tl::expected<long, ErrorCode> inner_remove_by_regex_(
+        const ObjectKey& pattern);
+    tl::expected<long, ErrorCode> inner_remove_all_();
 
     // Initialize the DataManager with metadata callbacks and metric sinks.
-    ErrorCode InitStorage(const P2PClientConfig& config);
+    ErrorCode init_storage_(const P2PClientConfig& config);
 
     /**
      * @brief build add replica callback.
      *        when tier add replica, call master to update metadata
      */
-    AddReplicaCallback BuildAddReplicaCallback();
+    AddReplicaCallback build_add_replica_callback_();
 
     /**
      * @brief build remove replica callback.
      *        when tier remove replica, call master to update metadata
      */
-    RemoveReplicaCallback BuildRemoveReplicaCallback();
+    RemoveReplicaCallback build_remove_replica_callback_();
 
     /**
      * @brief build segment sync callback.
      *        when tier add/remove segment, call master to mount/unmount segment
      */
-    SegmentSyncCallback BuildSegmentSyncCallback();
+    SegmentSyncCallback build_segment_sync_callback_();
 
     /**
      * @brief handle COMMIT type callback: notify master to add new replica
      */
-    tl::expected<void, ErrorCode> SyncAddReplica(std::string_view key,
-                                                 const UUID& tier_id,
-                                                 size_t size);
+    tl::expected<void, ErrorCode> sync_add_replica_(std::string_view key,
+                                                    const UUID& tier_id,
+                                                    size_t size);
 
     /**
      * @brief handle DELETE type callback: notify master to remove replica
      */
-    tl::expected<void, ErrorCode> SyncRemoveReplica(std::string_view key,
-                                                    const UUID& tier_id);
+    tl::expected<void, ErrorCode> sync_remove_replica_(std::string_view key,
+                                                       const UUID& tier_id);
 
     /**
      * @brief handle batch DELETE: notify master to remove replicas from
@@ -323,35 +325,36 @@ class P2PClientService final {
      * @param segment_ids Vector of segment IDs to remove (it will be moved)
      * @return Vector of ErrorCode results for each segment
      */
-    std::vector<tl::expected<void, ErrorCode>> SyncBatchRemoveReplica(
+    std::vector<tl::expected<void, ErrorCode>> sync_batch_remove_replica_(
         std::string_view key, std::vector<UUID> segment_ids);
 
     /**
      * @brief Collect tier info from DataManager and build P2P Segments.
      */
-    std::vector<P2PSegment> CollectTierSegments() const;
+    std::vector<P2PSegment> collect_tier_segments_() const;
 
-    tl::expected<ViewVersionId, ErrorCode> InnerRegisterClient()
+    tl::expected<ViewVersionId, ErrorCode> inner_register_client_()
         REQUIRES(lifecycle_mutex_);
-    ErrorCode EnterOnline(P2PClientServiceState rollback_state)
+    ErrorCode enter_online_(P2PClientServiceState rollback_state)
         REQUIRES(lifecycle_mutex_);
-    ErrorCode EnterLocalOnly() REQUIRES(lifecycle_mutex_);
-    ErrorCode EnterDegraded(const char* reason) REQUIRES(lifecycle_mutex_);
-    ErrorCode StopClusterResources(bool unregister) REQUIRES(lifecycle_mutex_);
-
-   private:
-    bool IsHAMode(const std::string& master_server_entry) const;
-    void SetMasterDiscoveryConfig(const P2PClientConfig& config);
-    int GetHeartbeatFailureThreshold() const;
-    ErrorCode ResolveMasterAddress(const std::string& master_server_entry,
-                                   std::string& master_address);
+    ErrorCode enter_local_only_() REQUIRES(lifecycle_mutex_);
+    ErrorCode enter_degraded_(const char* reason) REQUIRES(lifecycle_mutex_);
+    ErrorCode stop_cluster_resources_(bool unregister)
+        REQUIRES(lifecycle_mutex_);
 
    private:
-    ErrorCode ConnectToMaster(const std::string& master_server_entry)
+    bool is_ha_mode_(const std::string& master_server_entry) const;
+    void set_master_discovery_config_(const P2PClientConfig& config);
+    int get_heartbeat_failure_threshold_() const;
+    ErrorCode resolve_master_address_(const std::string& master_server_entry,
+                                      std::string& master_address);
+
+   private:
+    ErrorCode connect_to_master_(const std::string& master_server_entry)
         REQUIRES(lifecycle_mutex_);
-    ErrorCode StartHeartbeat() REQUIRES(lifecycle_mutex_);
-    void HeartbeatThreadMain();
-    ErrorCode ReconnectToMaster() REQUIRES(lifecycle_mutex_);
+    ErrorCode start_heartbeat_() REQUIRES(lifecycle_mutex_);
+    void heartbeat_thread_main_();
+    ErrorCode reconnect_to_master_() REQUIRES(lifecycle_mutex_);
     enum class ClientEvent {
         INITIALIZE_ONLINE,
         INITIALIZE_LOCAL,
@@ -362,76 +365,79 @@ class P2PClientService final {
         MASTER_UNREACHABLE,
         STOP_REQUESTED,
     };
-    std::optional<ClientEvent> HandleHeartbeatResponse(
+    std::optional<ClientEvent> handle_heartbeat_response_(
         const P2PHeartbeatResponse& response);
     // Returns true when missing segment metadata requires re-registration.
-    bool HandleHeartbeatTaskResult(const HeartbeatTaskResult& task_result);
-    P2PHeartbeatRequest build_heartbeat_request();
-    ErrorCode HandleEvent(ClientEvent event) EXCLUDES(lifecycle_mutex_);
-    ErrorCode HandleEventLocked(ClientEvent event) REQUIRES(lifecycle_mutex_);
-    ErrorCode HandleInitializeEventLocked(ClientEvent event)
+    bool handle_heartbeat_task_result_(const HeartbeatTaskResult& task_result);
+    P2PHeartbeatRequest build_heartbeat_request_();
+    ErrorCode handle_event_(ClientEvent event) EXCLUDES(lifecycle_mutex_);
+    ErrorCode handle_event_locked_(ClientEvent event)
         REQUIRES(lifecycle_mutex_);
-    ErrorCode HandleRegisterEventLocked() REQUIRES(lifecycle_mutex_);
-    ErrorCode HandleUnregisterEventLocked() REQUIRES(lifecycle_mutex_);
-    ErrorCode HandleHeartbeatEventLocked(ClientEvent event)
+    ErrorCode handle_initialize_event_locked_(ClientEvent event)
         REQUIRES(lifecycle_mutex_);
-    ErrorCode HandleStopEvent() EXCLUDES(lifecycle_mutex_);
-    P2PClientServiceState GetServiceState() const {
+    ErrorCode handle_register_event_locked_() REQUIRES(lifecycle_mutex_);
+    ErrorCode handle_unregister_event_locked_() REQUIRES(lifecycle_mutex_);
+    ErrorCode handle_heartbeat_event_locked_(ClientEvent event)
+        REQUIRES(lifecycle_mutex_);
+    ErrorCode handle_stop_event_() EXCLUDES(lifecycle_mutex_);
+    P2PClientServiceState get_service_state_() const {
         return service_state_.load(std::memory_order_acquire);
     }
-    bool IsLocalService() const;
-    bool IsKvcsEnabled() const;
-    void PublishServiceState(P2PClientServiceState state, const char* reason)
+    bool is_local_service_() const;
+    bool is_kvcs_enabled_() const;
+    void publish_service_state_(P2PClientServiceState state, const char* reason)
         REQUIRES(lifecycle_mutex_);
 
    private:
-    bool IsLocalWrite(const P2PWriteRouteConfig& cfg) const;
-    bool IsBelowLocalWaterline(const P2PWriteRouteConfig& cfg) const;
+    bool is_local_write_(const P2PWriteRouteConfig& cfg) const;
+    bool is_below_local_waterline_(const P2PWriteRouteConfig& cfg) const;
 
     template <typename Prepare>
-    std::vector<tl::expected<void, ErrorCode>> BatchPutImpl(
+    std::vector<tl::expected<void, ErrorCode>> batch_put_impl_(
         const std::vector<ObjectKey>& keys,
         std::vector<std::vector<Slice>>& batched_slices,
         const std::optional<P2PWriteRouteConfig>& config, Prepare&& prepare);
 
-    std::vector<tl::expected<void, ErrorCode>> InnerBatchPutLocalOnly(
+    std::vector<tl::expected<void, ErrorCode>> inner_batch_put_local_only_(
         const std::vector<ObjectKey>& keys,
         std::vector<std::vector<Slice>>& batched_slices,
         const std::vector<size_t>& sizes);
 
-    std::vector<tl::expected<void, ErrorCode>> InnerBatchPutNormal(
+    std::vector<tl::expected<void, ErrorCode>> inner_batch_put_normal_(
         const std::vector<ObjectKey>& keys,
         std::vector<std::vector<Slice>>& batched_slices,
         const std::vector<size_t>& sizes,
         const P2PWriteRouteConfig& route_config);
 
     std::vector<tl::expected<std::unique_ptr<TaskHandle<void>>, ErrorCode>>
-    CreatePutHandlesFromRoute(const std::vector<ObjectKey>& keys,
-                              std::vector<std::vector<Slice>>& batched_slices,
-                              const std::vector<size_t>& sizes,
-                              const P2PWriteRouteConfig& route_config,
-                              P2PBatchGetWriteRouteResponse& batch_resp);
+    create_put_handles_from_route_(
+        const std::vector<ObjectKey>& keys,
+        std::vector<std::vector<Slice>>& batched_slices,
+        const std::vector<size_t>& sizes,
+        const P2PWriteRouteConfig& route_config,
+        P2PBatchGetWriteRouteResponse& batch_resp);
 
     tl::expected<std::unique_ptr<TaskHandle<void>>, ErrorCode>
-    CreatePutHandleFromLocal(std::string_view key, std::vector<Slice>& slices);
+    create_put_handle_from_local_(std::string_view key,
+                                  std::vector<Slice>& slices);
 
-    std::vector<tl::expected<void, ErrorCode>> CollectResults(
+    std::vector<tl::expected<void, ErrorCode>> collect_results_(
         std::vector<tl::expected<std::unique_ptr<TaskHandle<void>>, ErrorCode>>&
             handles,
         const std::vector<ObjectKey>& keys, P2PClientMetric* metrics = nullptr,
         const std::vector<size_t>* sizes = nullptr);
 
     tl::expected<P2PBatchGetWriteRouteResponse, ErrorCode>
-    BatchFetchWriteRoutes(const std::vector<ObjectKey>& keys,
-                          const std::vector<size_t>& sizes,
-                          const P2PWriteRouteConfig& config);
+    batch_fetch_write_routes_(const std::vector<ObjectKey>& keys,
+                              const std::vector<size_t>& sizes,
+                              const P2PWriteRouteConfig& config);
 
     struct WriteOp {
         virtual ~WriteOp() = default;
         virtual std::string_view route() const = 0;
         // starts an async write task, then generate a wait task handle
-        virtual std::unique_ptr<TaskHandle<void>> Dispatch() = 0;
-        // Set by Dispatch() before the actual I/O begins.
+        virtual std::unique_ptr<TaskHandle<void>> dispatch() = 0;
+        // Set by dispatch() before the actual I/O begins.
         std::chrono::steady_clock::time_point dispatch_start{};
     };
 
@@ -444,7 +450,7 @@ class P2PClientService final {
             : data_manager(dm), key(k), slices(s) {}
 
         std::string_view route() const override { return "local"; }
-        std::unique_ptr<TaskHandle<void>> Dispatch() override;
+        std::unique_ptr<TaskHandle<void>> dispatch() override;
     };
 
     struct RemoteForwardWriteOp : WriteOp {
@@ -477,10 +483,10 @@ class P2PClientService final {
               coro_executor(executor) {}
 
         std::string_view route() const override { return endpoint; }
-        std::unique_ptr<TaskHandle<void>> Dispatch() override;
+        std::unique_ptr<TaskHandle<void>> dispatch() override;
 
        private:
-        static async_simple::coro::Lazy<void> RunForwardRemotePut(
+        static async_simple::coro::Lazy<void> run_forward_remote_put_(
             std::shared_ptr<WritePromise> promise, PeerClient* peer,
             std::shared_ptr<P2PClientMetric> metrics, TeTransferFn te_transfer,
             std::shared_ptr<RemoteWriteRequest> write_req,
@@ -505,15 +511,15 @@ class P2PClientService final {
               endpoint(std::move(ep)) {}
 
         std::string_view route() const override { return endpoint; }
-        std::unique_ptr<TaskHandle<void>> Dispatch() override;
+        std::unique_ptr<TaskHandle<void>> dispatch() override;
     };
 
     tl::expected<std::vector<std::unique_ptr<WriteOp>>, ErrorCode>
-    BuildWriteOps(std::string_view key, std::vector<Slice>& slices,
-                  size_t object_size, const P2PWriteRouteConfig& config,
-                  std::vector<P2PWriteCandidate> candidates);
+    build_write_ops_(std::string_view key, std::vector<Slice>& slices,
+                     size_t object_size, const P2PWriteRouteConfig& config,
+                     std::vector<P2PWriteCandidate> candidates);
 
-    async_simple::coro::Lazy<void> RunWriteWithRetry(
+    async_simple::coro::Lazy<void> run_write_with_retry_(
         std::shared_ptr<async_simple::Promise<tl::expected<void, ErrorCode>>>
             promise,
         std::unique_ptr<TaskHandle<void>> current_task,
@@ -530,7 +536,7 @@ class P2PClientService final {
     };
 
     // Yields ResolvedRoute candidates from cache first, then a one-shot lazy
-    // master fallback. Call Prime() to pre-load before accessing object_size().
+    // master fallback. Call prime() to pre-load before accessing object_size().
     class RouteIterator {
        public:
         using RouteResult = tl::expected<std::vector<ResolvedRoute>, ErrorCode>;
@@ -545,12 +551,12 @@ class P2PClientService final {
         bool empty() const { return routes_.empty(); }
         ErrorCode master_error() const { return master_error_; }
 
-        void Prime();
-        async_simple::coro::Lazy<std::optional<ResolvedRoute>> AsyncNext();
-        void Evict(const ResolvedRoute& route);
+        void prime();
+        async_simple::coro::Lazy<std::optional<ResolvedRoute>> async_next();
+        void evict(const ResolvedRoute& route);
 
        private:
-        void UpsertToCache(const std::vector<ResolvedRoute>& routes);
+        void upsert_to_cache_(const std::vector<ResolvedRoute>& routes);
 
         std::string key_;
         std::vector<ResolvedRoute> routes_;
@@ -562,12 +568,12 @@ class P2PClientService final {
         MasterFetch master_fetch_;
     };
 
-    std::vector<ResolvedRoute> LoadCachedRoutes(std::string_view key);
+    std::vector<ResolvedRoute> load_cached_routes_(std::string_view key);
 
-    std::vector<ResolvedRoute> RouteDescriptorsToRoutes(
+    std::vector<ResolvedRoute> route_descriptors_to_routes_(
         const std::vector<P2PRouteDescriptor>& descriptors);
 
-    tl::expected<RouteIterator, ErrorCode> BuildRouteIter(
+    tl::expected<RouteIterator, ErrorCode> build_route_iter_(
         std::string_view key, const P2PReadRouteConfig& config,
         std::vector<ResolvedRoute> pre_fetched);
 
@@ -584,18 +590,18 @@ class P2PClientService final {
     using ResolveColdDestination =
         std::function<ColdDestination(std::span<const Slice>)>;
 
-    static bool ContainsSlice(const Slice& range, const Slice& slice);
-    bool IsLocalBuffer(const Slice& slice) const;
+    static bool contains_slice_(const Slice& range, const Slice& slice);
+    bool is_local_buffer_(const Slice& slice) const;
 
     // Only the translated Dummy helpers may supply a trusted SHM destination
     // or allocator. They hold the ShmContext read lock for the entire call.
-    static ColdDestination TranslatedColdDestination(std::span<const Slice>);
+    static ColdDestination translated_cold_destination_(std::span<const Slice>);
     std::vector<tl::expected<std::shared_ptr<BufferHandle>, ErrorCode>>
-    BatchGetAllocated(const std::vector<std::string>& keys,
-                      const std::optional<P2PReadRouteConfig>& config,
-                      std::shared_ptr<ClientBufferAllocator> allocator,
-                      bool dummy_allocator);
-    std::vector<tl::expected<int64_t, ErrorCode>> BatchGetInto(
+    batch_get_allocated_(const std::vector<std::string>& keys,
+                         const std::optional<P2PReadRouteConfig>& config,
+                         std::shared_ptr<ClientBufferAllocator> allocator,
+                         bool dummy_allocator);
+    std::vector<tl::expected<int64_t, ErrorCode>> batch_get_into_(
         const std::vector<std::string>& keys,
         const std::vector<std::vector<void*>>& all_buffers,
         const std::vector<std::vector<size_t>>& all_sizes,
@@ -604,37 +610,38 @@ class P2PClientService final {
 
     template <typename ResultT, typename CreateHandlesFn, typename ExtractFn,
               typename DestinationFn, typename PrepareColdFn>
-    std::vector<tl::expected<ResultT, ErrorCode>> BatchGetImpl(
+    std::vector<tl::expected<ResultT, ErrorCode>> batch_get_impl_(
         const std::vector<std::string>& keys, CreateHandlesFn&& create_handles,
         ExtractFn&& extract, DestinationFn&& resolve_destination,
         PrepareColdFn&& prepare_cold);
 
-    std::vector<tl::expected<ReadTaskHandle, ErrorCode>> BatchCreateGetHandles(
-        const std::vector<std::string>& keys,
-        std::shared_ptr<ClientBufferAllocator> allocator,
-        const P2PReadRouteConfig& config);
+    std::vector<tl::expected<ReadTaskHandle, ErrorCode>>
+    batch_create_get_handles_(const std::vector<std::string>& keys,
+                              std::shared_ptr<ClientBufferAllocator> allocator,
+                              const P2PReadRouteConfig& config);
 
-    std::vector<tl::expected<ReadTaskHandle, ErrorCode>> BatchCreateGetHandles(
-        const std::vector<std::string>& keys,
-        std::vector<std::vector<Slice>>& all_slices,
-        const P2PReadRouteConfig& config);
+    std::vector<tl::expected<ReadTaskHandle, ErrorCode>>
+    batch_create_get_handles_(const std::vector<std::string>& keys,
+                              std::vector<std::vector<Slice>>& all_slices,
+                              const P2PReadRouteConfig& config);
 
     template <typename LocalGetFn, typename RemoteGetFn>
     std::vector<tl::expected<ReadTaskHandle, ErrorCode>>
-    BatchCreateGetHandlesImpl(const std::vector<std::string>& keys,
-                              const P2PReadRouteConfig& config,
-                              LocalGetFn&& local_get, RemoteGetFn&& remote_get);
+    batch_create_get_handles_impl_(const std::vector<std::string>& keys,
+                                   const P2PReadRouteConfig& config,
+                                   LocalGetFn&& local_get,
+                                   RemoteGetFn&& remote_get);
 
     std::vector<tl::expected<std::vector<ResolvedRoute>, ErrorCode>>
-    BatchFetchReadRoutes(const std::vector<std::string_view>& keys,
-                         const P2PReadRouteConfig& config);
+    batch_fetch_read_routes_(const std::vector<std::string_view>& keys,
+                             const P2PReadRouteConfig& config);
 
-    tl::expected<ReadTaskHandle, ErrorCode> CreateRemoteGetHandle(
+    tl::expected<ReadTaskHandle, ErrorCode> create_remote_get_handle_(
         std::string_view key, std::shared_ptr<ClientBufferAllocator> allocator,
         const P2PReadRouteConfig& config,
         std::vector<ResolvedRoute> pre_fetched);
 
-    tl::expected<ReadTaskHandle, ErrorCode> CreateRemoteGetHandle(
+    tl::expected<ReadTaskHandle, ErrorCode> create_remote_get_handle_(
         std::string_view key, std::vector<Slice>& slices,
         const P2PReadRouteConfig& config,
         std::vector<ResolvedRoute> pre_fetched);
@@ -645,33 +652,33 @@ class P2PClientService final {
      * Creates a ReadRetryContinuation that fires the first RPC immediately
      * and chains subsequent candidates on failure (no stack recursion).
      */
-    tl::expected<ReadTaskHandle, ErrorCode> InnerGetViaRoute(
+    tl::expected<ReadTaskHandle, ErrorCode> inner_get_via_route_(
         std::string_view key, std::vector<Slice>& slices, RouteIterator iter);
 
-    async_simple::coro::Lazy<void> RunReadWithRetry(
+    async_simple::coro::Lazy<void> run_read_with_retry_(
         RouteIterator iter, std::shared_ptr<RemoteReadRequest> req,
         std::shared_ptr<async_simple::Promise<tl::expected<void, ErrorCode>>>
             promise);
 
-    // INVALID_PARAMS and NOT_IMPLEMENTED are terminal in RunReadWithRetry.
-    async_simple::coro::Lazy<ErrorCode> RunForwardReadOnRoute(
+    // INVALID_PARAMS and NOT_IMPLEMENTED are terminal in run_read_with_retry_.
+    async_simple::coro::Lazy<ErrorCode> run_forward_read_on_route_(
         const ResolvedRoute& route, std::shared_ptr<RemoteReadRequest> req);
 
     async_simple::coro::Lazy<RouteIterator::RouteResult>
-    AsyncResolveRoutesFromMaster(std::string_view key,
-                                 const P2PReadRouteConfig& config);
+    async_resolve_routes_from_master_(std::string_view key,
+                                      const P2PReadRouteConfig& config);
 
     /**
      * @brief Get or create a PeerClient for the given endpoint.
      * Thread-safe via peer_clients_mutex_.
      */
-    PeerClient& GetOrCreatePeerClient(const std::string& endpoint);
+    PeerClient& get_or_create_peer_client_(const std::string& endpoint);
 
-    async_simple::Executor* GetCoroExecutor() const;
+    async_simple::Executor* get_coro_executor_() const;
 
    private:
-    ErrorCode InitTransferEngine(const P2PClientConfig& config);
-    std::shared_ptr<TransferEngine> CreateTransferEngine(
+    ErrorCode init_transfer_engine_(const P2PClientConfig& config);
+    std::shared_ptr<TransferEngine> create_transfer_engine_(
         const P2PClientConfig& config, const std::string& host,
         const std::string& device_suffix,
         const ClientAutoPortConfig* auto_ports,
@@ -680,33 +687,33 @@ class P2PClientService final {
     // Return the host, configured port (zero for automatic selection) and
     // the optional device suffix, including its leading colon.
     static std::tuple<std::string, uint16_t, std::string>
-    ParseTransferEngineAddress(const std::string& hostname);
-    ErrorCode InitLocalBufferAllocator(size_t pool_size,
-                                       const std::string& protocol,
-                                       bool use_hugepage = false);
-    ErrorCode ReleaseLocalBuffer();
+    parse_transfer_engine_address_(const std::string& hostname);
+    ErrorCode init_local_buffer_allocator_(size_t pool_size,
+                                           const std::string& protocol,
+                                           bool use_hugepage = false);
+    ErrorCode release_local_buffer_();
 
-    bool TransferBufferNeedsRemoteAccess() const;
+    bool transfer_buffer_needs_remote_access_() const;
 
-    tl::expected<ViewVersionId, ErrorCode> RegisterClient()
+    tl::expected<ViewVersionId, ErrorCode> register_client_()
         EXCLUDES(lifecycle_mutex_);
 
-    void RegisterStatusHttpMethods();
-    void RegisterRuntimeConfigHttpMethods();
-    void RegisterBusinessHttpMethods();
-    void StartHttpServer();
-    void StopHttpServer();
+    void register_status_http_methods_();
+    void register_runtime_config_http_methods_();
+    void register_business_http_methods_();
+    void start_http_server_();
+    void stop_http_server_();
 
-    InflightTracker::Guard AcquireInflightGuard() {
-        return local_inflight_tracker_.Enter();
+    InflightTracker::Guard acquire_inflight_guard_() {
+        return local_inflight_tracker_.enter();
     }
 
-    void RegisterHttpMethods();
-    void RecordLocalInflight(bool entering);
+    void register_http_methods_();
+    void record_local_inflight_(bool entering);
 
    private:
-    tl::expected<size_t, ErrorCode> GetLocalKeyCount();
-    tl::expected<std::vector<std::string>, ErrorCode> GetLocalKeys(
+    tl::expected<size_t, ErrorCode> get_local_key_count_();
+    tl::expected<std::vector<std::string>, ErrorCode> get_local_keys_(
         size_t limit = 0);
 
    private:
@@ -749,8 +756,8 @@ class P2PClientService final {
     std::atomic<P2PClientServiceState> service_state_{
         P2PClientServiceState::INITIALIZING};
     InflightTracker local_inflight_tracker_{
-        "local requests", [this] { RecordLocalInflight(true); },
-        [this] { RecordLocalInflight(false); }};
+        "local requests", [this] { record_local_inflight_(true); },
+        [this] { record_local_inflight_(false); }};
 
     // The port must be initialized before constructing the HTTP server.
     uint16_t http_port_ = 0;
@@ -765,7 +772,7 @@ class P2PClientService final {
     uint16_t client_rpc_port_ = 0;
 
     std::unique_ptr<coro_rpc::coro_rpc_server> client_rpc_server_;
-    // Own the data-plane implementation; Destroy() releases it.
+    // Own the data-plane implementation; destroy() releases it.
     std::unique_ptr<DataManager> data_manager_;
     std::optional<ClientRpcService> client_rpc_service_;
 
@@ -783,7 +790,7 @@ class P2PClientService final {
     // never owns Service state.
     std::unique_ptr<MetadataRecoveryWorker> recovery_worker_;
 
-    // Cross-node transfer direction from P2PClientConfig at Init().
+    // Cross-node transfer direction from P2PClientConfig at init().
     TransferDirectionMode transfer_direction_mode_ =
         TransferDirectionMode::REVERSE;
     LocalTransferMode local_transfer_mode_ = LocalTransferMode::TE;

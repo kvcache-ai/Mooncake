@@ -42,7 +42,7 @@ inline std::ostream& operator<<(std::ostream& os, const UUID& uuid) noexcept {
     return os;
 }
 
-UUID generate_uuid();
+UUID GenerateUuid();
 
 /**
  * @brief Error codes for various operations in the system
@@ -162,14 +162,14 @@ enum class ErrorCode : int32_t {
     OPERATION_TIMEOUT = -1602,     ///< The operation exceeded its deadline.
 };
 
-int32_t toInt(ErrorCode errorCode) noexcept;
-ErrorCode fromInt(int32_t errorCode) noexcept;
+int32_t ToInt(ErrorCode error_code) noexcept;
+ErrorCode FromInt(int32_t error_code) noexcept;
 
-const std::string& toString(ErrorCode errorCode) noexcept;
+const std::string& ToString(ErrorCode error_code) noexcept;
 
 inline std::ostream& operator<<(std::ostream& os,
-                                const ErrorCode& errorCode) noexcept {
-    return os << toString(errorCode);
+                                const ErrorCode& error_code) noexcept {
+    return os << ToString(error_code);
 }
 
 /**
@@ -180,8 +180,8 @@ struct Slice {
     size_t size{0};
 };
 
-inline constexpr size_t kMinSliceSize = 64;
-inline constexpr size_t kMaxSliceSize = 16 * 1024 * 1024 - 16;
+inline constexpr size_t MIN_SLICE_SIZE = 64;
+inline constexpr size_t MAX_SLICE_SIZE = 16 * 1024 * 1024 - 16;
 
 enum class BufferAllocatorType {
     OFFSET = 1,  // OffsetBufferAllocator
@@ -236,10 +236,10 @@ enum class DummyClientStatus {
 inline std::ostream& operator<<(std::ostream& os,
                                 const DummyClientStatus& status) noexcept {
     static const std::unordered_map<DummyClientStatus, std::string_view>
-        status_strings{{DummyClientStatus::HEALTH, "HEALTH"},
+        STATUS_STRINGS{{DummyClientStatus::HEALTH, "HEALTH"},
                        {DummyClientStatus::DISCONNECTION, "DISCONNECTION"}};
 
-    os << (status_strings.count(status) ? status_strings.at(status)
+    os << (STATUS_STRINGS.count(status) ? STATUS_STRINGS.at(status)
                                         : "UNKNOWN");
     return os;
 }
@@ -306,7 +306,7 @@ enum class P2PClientServiceState {
     STOPPED = 5,
 };
 
-inline const char* toString(P2PClientServiceState state) {
+inline const char* ToString(P2PClientServiceState state) {
     switch (state) {
         case P2PClientServiceState::INITIALIZING:
             return "INITIALIZING";
@@ -398,7 +398,7 @@ struct P2PWriteRouteConfig {
     // filter the segments whose priority is lower than priority_limit
     int priority_limit = 0;
 
-    bool IsValid() const {
+    bool is_valid() const {
         // waterline extremes:
         //   <= 0  -> local-write bypass disabled (forbid local write)
         //   >= 1  -> always bypass to local when free (forbid remote write)

@@ -29,7 +29,7 @@ class BufferAllocatorTest : public ::testing::Test {
     }
 
     // Helper function to create a BufferAllocator for testing
-    std::shared_ptr<BufferAllocatorBase> CreateTestAllocator(
+    std::shared_ptr<BufferAllocatorBase> create_test_allocator_(
         const std::string& segment_name, size_t base_offset, size_t size,
         BufferAllocatorType allocator_type) {
         const size_t base = 0x100000000ULL + base_offset;  // 4GB + offset
@@ -42,15 +42,15 @@ class BufferAllocatorTest : public ::testing::Test {
         }
     }
 
-    void VerifyAllocatedBuffer(const AllocatedBuffer& bufHandle,
-                               size_t alloc_size,
-                               const std::string& segment_name,
-                               const std::string& transport_endpoint) {
-        auto descriptor = bufHandle.get_descriptor();
-        EXPECT_EQ(bufHandle.getSegmentName(), segment_name);
-        EXPECT_EQ(descriptor.transport_endpoint_, transport_endpoint);
-        EXPECT_EQ(descriptor.size_, alloc_size);
-        EXPECT_NE(bufHandle.data(), nullptr);
+    void verify_allocated_buffer_(const AllocatedBuffer& buf_handle,
+                                  size_t alloc_size,
+                                  const std::string& segment_name,
+                                  const std::string& transport_endpoint) {
+        auto descriptor = buf_handle.get_descriptor();
+        EXPECT_EQ(buf_handle.get_segment_name(), segment_name);
+        EXPECT_EQ(descriptor.transport_endpoint, transport_endpoint);
+        EXPECT_EQ(descriptor.size, alloc_size);
+        EXPECT_NE(buf_handle.data(), nullptr);
     }
 
     std::vector<BufferAllocatorType> allocator_types_ = {
@@ -63,7 +63,7 @@ TEST_F(BufferAllocatorTest, UsageObserversTrackSuccessfulAllocationsOnly) {
         int64_t allocated = 0;
         int64_t deallocated = 0;
         auto allocator =
-            CreateTestAllocator("accounting", 0, 32 * 1024 * 1024, type);
+            create_test_allocator_("accounting", 0, 32 * 1024 * 1024, type);
         allocator->set_usage_observers(
             [&](int64_t bytes) { allocated += bytes; },
             [&](int64_t bytes) { deallocated += bytes; });
@@ -96,7 +96,7 @@ TEST_F(BufferAllocatorTest, UsageObserversRetireOutstandingHandlesOnce) {
         int64_t allocated = 0;
         int64_t deallocated = 0;
         auto allocator =
-            CreateTestAllocator("retired", 0, 32 * 1024 * 1024, type);
+            create_test_allocator_("retired", 0, 32 * 1024 * 1024, type);
         allocator->set_usage_observers(
             [&](int64_t bytes) { allocated += bytes; },
             [&](int64_t bytes) { deallocated += bytes; });
@@ -107,7 +107,7 @@ TEST_F(BufferAllocatorTest, UsageObserversRetireOutstandingHandlesOnce) {
         first.reset();
         EXPECT_EQ(deallocated, 1024);
         allocator.reset();
-        EXPECT_FALSE(live->isAllocatorValid());
+        EXPECT_FALSE(live->is_allocator_valid());
         EXPECT_EQ(deallocated, allocated);
         live.reset();
         EXPECT_EQ(deallocated, allocated);
@@ -120,19 +120,19 @@ TEST_F(BufferAllocatorTest, AllocateAndDeallocate) {
         std::string segment_name = "1";
         size_t size = 1024 * 1024 * 16;  // 16MB (multiple of 4MB)
         auto allocator =
-            CreateTestAllocator(segment_name, 0, size, allocator_type);
+            create_test_allocator_(segment_name, 0, size, allocator_type);
 
         // Allocate memory block
         size_t alloc_size = 1024;
-        auto bufHandle = allocator->allocate(alloc_size);
-        auto descriptor = bufHandle->get_descriptor();
+        auto buf_handle = allocator->allocate(alloc_size);
+        auto descriptor = buf_handle->get_descriptor();
         // Verify allocation success and properties
-        ASSERT_NE(bufHandle, nullptr);
-        VerifyAllocatedBuffer(*bufHandle, alloc_size, segment_name,
-                              segment_name);
+        ASSERT_NE(buf_handle, nullptr);
+        verify_allocated_buffer_(*buf_handle, alloc_size, segment_name,
+                                 segment_name);
 
         // Release memory
-        bufHandle.reset();
+        buf_handle.reset();
     }
 }
 
@@ -142,7 +142,7 @@ TEST_F(BufferAllocatorTest, AllocateMultiple) {
         std::string segment_name = "1";
         size_t size = 1024 * 1024 * 16;  // 16MB (must be multiple of 4MB)
         auto allocator =
-            CreateTestAllocator(segment_name, 0, size, allocator_type);
+            create_test_allocator_(segment_name, 0, size, allocator_type);
 
         // Allocate multiple memory blocks
         size_t alloc_size = 1024 * 1024;  // 1MB per block
@@ -151,11 +151,11 @@ TEST_F(BufferAllocatorTest, AllocateMultiple) {
         // Attempt to allocate 8 blocks (should succeed as total size is less
         // than buffer size)
         for (int i = 0; i < 8; ++i) {
-            auto bufHandle = allocator->allocate(alloc_size);
-            ASSERT_NE(bufHandle, nullptr);
-            VerifyAllocatedBuffer(*bufHandle, alloc_size, segment_name,
-                                  segment_name);
-            handles.push_back(std::move(bufHandle));
+            auto buf_handle = allocator->allocate(alloc_size);
+            ASSERT_NE(buf_handle, nullptr);
+            verify_allocated_buffer_(*buf_handle, alloc_size, segment_name,
+                                     segment_name);
+            handles.push_back(std::move(buf_handle));
         }
 
         // Clean up allocated memory
@@ -170,13 +170,13 @@ TEST_F(BufferAllocatorTest, AllocateTooLarge) {
         std::string segment_name = "3";
         size_t size = 1024 * 1024 * 16;  // 16MB (must be multiple of 4MB)
 
-        auto allocator = CreateTestAllocator(segment_name, 0x20000000ULL, size,
-                                             allocator_type);
+        auto allocator = create_test_allocator_(segment_name, 0x20000000ULL,
+                                                size, allocator_type);
 
         // Attempt to allocate more than total buffer size
         size_t alloc_size = size + 1;
-        auto bufHandle = allocator->allocate(alloc_size);
-        EXPECT_EQ(bufHandle, nullptr);
+        auto buf_handle = allocator->allocate(alloc_size);
+        EXPECT_EQ(buf_handle, nullptr);
     }
 }
 
@@ -186,16 +186,16 @@ TEST_F(BufferAllocatorTest, RepeatAllocateAndDeallocate) {
     for (const auto& allocator_type : allocator_types_) {
         std::string segment_name = "test";
         size_t size = 1024 * 1024 * 16;  // 16MB (must be multiple of 4MB)
-        auto allocator = CreateTestAllocator(segment_name, 0x20000000ULL, size,
-                                             allocator_type);
+        auto allocator = create_test_allocator_(segment_name, 0x20000000ULL,
+                                                size, allocator_type);
 
         // Allocate and deallocate multiple times
         size_t alloc_size = 1024;
         for (size_t i = 0; i < size / alloc_size * 2; ++i) {
-            auto bufHandle = allocator->allocate(alloc_size);
-            ASSERT_NE(bufHandle, nullptr);
-            VerifyAllocatedBuffer(*bufHandle, alloc_size, segment_name,
-                                  segment_name);
+            auto buf_handle = allocator->allocate(alloc_size);
+            ASSERT_NE(buf_handle, nullptr);
+            verify_allocated_buffer_(*buf_handle, alloc_size, segment_name,
+                                     segment_name);
         }
     }
 }
@@ -205,8 +205,8 @@ TEST_F(BufferAllocatorTest, ParallelAllocation) {
     for (const auto& allocator_type : allocator_types_) {
         std::string segment_name = "test";
         size_t size = 1024 * 1024 * 16;  // 16MB (must be multiple of 4MB)
-        auto allocator = CreateTestAllocator(segment_name, 0x20000000ULL, size,
-                                             allocator_type);
+        auto allocator = create_test_allocator_(segment_name, 0x20000000ULL,
+                                                size, allocator_type);
 
         const int num_threads = 4;
         const auto test_duration = std::chrono::seconds(1);
@@ -223,11 +223,11 @@ TEST_F(BufferAllocatorTest, ParallelAllocation) {
                            test_duration) {
                         // Allocate memory of varying sizes
                         size_t alloc_size = 477;
-                        auto bufHandle = allocator->allocate(alloc_size);
+                        auto buf_handle = allocator->allocate(alloc_size);
 
-                        ASSERT_NE(bufHandle, nullptr);
-                        VerifyAllocatedBuffer(*bufHandle, alloc_size,
-                                              segment_name, segment_name);
+                        ASSERT_NE(buf_handle, nullptr);
+                        verify_allocated_buffer_(*buf_handle, alloc_size,
+                                                 segment_name, segment_name);
                     }
                 });
         }
