@@ -10,7 +10,11 @@ import time
 
 from aiohttp import web
 from mooncake.store import MooncakeDistributedStore
-from mooncake.mooncake_config import MooncakeConfig
+from mooncake.mooncake_config import (
+    MooncakeConfig,
+    _parse_bool,
+    _parse_segment_size,
+)
 
 # Caps a caller's /api/unmount_local_disk grace period so a malformed value
 # (e.g. milliseconds passed where seconds are expected) blocks a preStop hook
@@ -37,6 +41,20 @@ def _shm_name_to_path(name):
     if not normalized or "/" in normalized or normalized in {".", ".."}:
         return None
     return f"/dev/shm/{normalized}"
+
+
+def _coerce_cli_override(key: str, value):
+    if key in ("global_segment_size", "local_buffer_size"):
+        return _parse_segment_size(value)
+    if key in ("enable_ssd_offload", "enable_client_http_server"):
+        return _parse_bool(value)
+    if key == "client_http_port":
+        if isinstance(value, bool):
+            raise ValueError(f"Invalid client_http_port: {value!r}")
+        return int(value)
+    if key in ("ssd_offload_path", "tenant_id") and value is not None:
+        return str(value)
+    return value
 
 
 def _unblock_shutdown_signals():
@@ -113,7 +131,8 @@ class MooncakeStoreService:
             if cli_config:
                 for key, value in cli_config.items():
                     if hasattr(self.config, key):
-                        setattr(self.config, key, value)
+                        setattr(self.config, key, _coerce_cli_override(key, value))
+                self.config.__post_init__()
 
             logging.info("Mooncake configuration loaded")
         except Exception as e:
@@ -413,18 +432,27 @@ class MooncakeStoreService:
                 )
 
             elif mode == "prefill":
+                failed_unmount_ids = []
+                first_error = 0
                 async with self._state_lock:
-                    if self.mounted_segment_ids:
-                        ret = self.store.unmount_segment(self.mounted_segment_ids)
+                    for sid in list(self.mounted_segment_ids):
+                        ret = self.store.unmount_segment([sid])
                         if ret != 0:
-                            return web.Response(
-                                status=500,
-                                text=json.dumps(
-                                    {"error": f"Unmount failed, ret={ret}"}
-                                ),
-                                content_type="application/json",
-                            )
-                        self.mounted_segment_ids.clear()
+                            failed_unmount_ids.append(sid)
+                            if first_error == 0:
+                                first_error = ret
+                    self.mounted_segment_ids = failed_unmount_ids
+                    if failed_unmount_ids:
+                        return web.Response(
+                            status=500,
+                            text=json.dumps(
+                                {
+                                    "error": f"Unmount failed, ret={first_error}",
+                                    "failed_segment_ids": failed_unmount_ids,
+                                }
+                            ),
+                            content_type="application/json",
+                        )
 
                     self.current_mode = "prefill"
                     self.last_mount_info.clear()

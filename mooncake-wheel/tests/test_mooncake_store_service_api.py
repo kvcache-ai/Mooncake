@@ -33,9 +33,11 @@ except ModuleNotFoundError:
     sys.modules["aiohttp"] = aiohttp_module
     sys.modules["aiohttp.web"] = web_module
 
+_saved_store_module = sys.modules.get("mooncake.store")
+_stubbed_store_module = False
 try:
     from mooncake.store import MooncakeDistributedStore as _unused_store  # noqa: F401
-except ModuleNotFoundError:
+except ImportError:
     store_module = types.ModuleType("mooncake.store")
 
     class MooncakeDistributedStore:
@@ -43,13 +45,20 @@ except ModuleNotFoundError:
 
     store_module.MooncakeDistributedStore = MooncakeDistributedStore
     sys.modules["mooncake.store"] = store_module
+    _stubbed_store_module = True
 
-from mooncake.mooncake_store_service import (
+from mooncake.mooncake_store_service import (  # noqa: E402
     MooncakeStoreService,
     _install_shutdown_signal_handlers,
     _shm_name_to_path,
     main as store_service_main,
 )
+
+if _stubbed_store_module:
+    if _saved_store_module is None:
+        sys.modules.pop("mooncake.store", None)
+    else:
+        sys.modules["mooncake.store"] = _saved_store_module
 
 
 class FakeStore:
@@ -194,6 +203,42 @@ class StoreServiceApiTest(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertEqual(service.config.tenant_id, "tenant-from-cli")
+
+    async def test_cli_config_coerces_types_and_validates_invariants(self):
+        config = {
+            "local_hostname": "localhost",
+            "metadata_server": "P2PHANDSHAKE",
+            "master_server_address": "127.0.0.1:50051",
+            "enable_ssd_offload": True,
+        }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config_path = Path(tmpdir) / "config.json"
+            config_path.write_text(json.dumps(config))
+            service = MooncakeStoreService(
+                str(config_path),
+                {
+                    "enable_ssd_offload": "false",
+                    "enable_client_http_server": "true",
+                    "client_http_port": "9305",
+                    "global_segment_size": "2gb",
+                    "local_buffer_size": "512mb",
+                    "protocol": "RDMA",
+                },
+            )
+            self.assertIs(service.config.enable_ssd_offload, False)
+            self.assertIs(service.config.enable_client_http_server, True)
+            self.assertEqual(service.config.client_http_port, 9305)
+            self.assertEqual(service.config.global_segment_size, 2 * 1024**3)
+            self.assertEqual(service.config.local_buffer_size, 512 * 1024**2)
+            self.assertEqual(service.config.protocol, "rdma")
+
+            with self.assertRaises(ValueError):
+                MooncakeStoreService(str(config_path), {"global_segment_size": "-1"})
+            with self.assertRaises(ValueError):
+                MooncakeStoreService(
+                    str(config_path), {"enable_ssd_offload": "not-a-bool"}
+                )
 
     async def test_mount_shm_then_unmount_shm_api(self):
         mount_resp = await self.service.handle_mount_shm(
@@ -596,7 +641,9 @@ class StoreServiceApiTest(unittest.IsolatedAsyncioTestCase):
     async def test_handle_put_missing_value(self):
         self.fake_store.put = lambda key, value: 0
         resp = await self.service.handle_put(FakeRequest({"key": "k"}))
-        self.assertEqual(resp.status, 500)
+        self.assertEqual(resp.status, 400)
+        body = json.loads(resp.text)
+        self.assertIn("Missing key or value", body["error"])
 
     async def test_handle_put_store_failure(self):
         self.fake_store.put = lambda key, value: -1
@@ -847,7 +894,7 @@ class StoreServiceApiTest(unittest.IsolatedAsyncioTestCase):
         self.service.mounted_segment_ids = [sid]
         resp = await self.service.handle_reconfigure(FakeRequest({"mode": "prefill"}))
         self.assertEqual(resp.status, 200)
-        self.assertEqual(self.fake_store.unmount_calls, [[sid]])
+        self.assertEqual(self.fake_store.unmount_calls, [([sid], 0)])
         self.assertEqual(self.service.mounted_segment_ids, [])
         self.assertEqual(self.service.current_mode, "prefill")
 
@@ -860,6 +907,61 @@ class StoreServiceApiTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp.status, 500)
         body = json.loads(resp.text)
         self.assertIn("Unmount failed", body["error"])
+        self.assertEqual(body["failed_segment_ids"], [sid])
+        self.assertEqual(self.service.mounted_segment_ids, [sid])
+        self.assertEqual(self.service.current_mode, "decode")
+
+    async def test_reconfigure_prefill_partial_unmount_failure_keeps_only_failed_ids(
+        self,
+    ):
+        seg_ok = "00000000-0000-0000-0000-0000000000c1"
+        seg_fail = "00000000-0000-0000-0000-0000000000c2"
+        self.fake_store.mounted = {seg_ok: {}, seg_fail: {}}
+        self.fake_store.unmount_failures = {seg_fail}
+
+        def strict_unmount(segment_ids, grace_period_seconds=0):
+            self.fake_store.unmount_calls.append(
+                (list(segment_ids), grace_period_seconds)
+            )
+            first_error = 0
+            for sid in segment_ids:
+                if sid not in self.fake_store.mounted:
+                    if first_error == 0:
+                        first_error = -1
+                    continue
+                if sid in self.fake_store.unmount_failures:
+                    if first_error == 0:
+                        first_error = -2
+                    continue
+                self.fake_store.mounted.pop(sid, None)
+            return first_error
+
+        self.fake_store.unmount_segment = strict_unmount
+        self.service.current_mode = "decode"
+        self.service.mounted_segment_ids = [seg_ok, seg_fail]
+        self.service.last_mount_info = {"path": "/dev/shm/decode"}
+
+        first_resp = await self.service.handle_reconfigure(
+            FakeRequest({"mode": "prefill"})
+        )
+        self.assertEqual(first_resp.status, 500)
+        first_body = json.loads(first_resp.text)
+        self.assertEqual(first_body["failed_segment_ids"], [seg_fail])
+        self.assertEqual(self.service.mounted_segment_ids, [seg_fail])
+        self.assertEqual(self.service.current_mode, "decode")
+
+        self.fake_store.unmount_failures.clear()
+        retry_resp = await self.service.handle_reconfigure(
+            FakeRequest({"mode": "prefill"})
+        )
+        self.assertEqual(retry_resp.status, 200)
+        self.assertEqual(self.service.mounted_segment_ids, [])
+        self.assertEqual(self.service.current_mode, "prefill")
+        self.assertEqual(self.service.last_mount_info, {})
+        self.assertEqual(
+            self.fake_store.unmount_calls,
+            [([seg_ok], 0), ([seg_fail], 0), ([seg_fail], 0)],
+        )
 
     async def test_reconfigure_invalid_mode(self):
         resp = await self.service.handle_reconfigure(FakeRequest({"mode": "invalid"}))
@@ -888,7 +990,7 @@ class StoreServiceApiTest(unittest.IsolatedAsyncioTestCase):
             )
         )
         self.assertEqual(resp.status, 200)
-        self.assertEqual(self.fake_store.unmount_calls, [[old_id]])
+        self.assertEqual(self.fake_store.unmount_calls, [([old_id], 0)])
         self.assertEqual(self.service.current_mode, "decode")
 
     # ==================== /api/mount edge cases ====================
@@ -985,7 +1087,7 @@ class StoreServiceApiTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp.status, 200)
         self.assertEqual(
             self.fake_store.unmount_calls,
-            [["00000000-0000-0000-0000-000000000001"]],
+            [(["00000000-0000-0000-0000-000000000001"], 0)],
         )
 
     async def test_unmount_shm_empty_list(self):
@@ -1008,6 +1110,8 @@ class StoreServiceShutdownTest(unittest.IsolatedAsyncioTestCase):
             enable_ssd_offload=False,
             ssd_offload_path="",
             tenant_id="",
+            enable_client_http_server=False,
+            client_http_port=9300,
         )
 
     async def test_shutdown_event_stops_startup_retry_sleep(self):
