@@ -606,6 +606,9 @@ int RunSupervisorLoop(const HABackendSpec& spec,
             if (ShutdownObserved(shutdown_requested)) {
                 shutdown_exit(phase, term_lease);  // Does not return.
             }
+            if (term_lease.renewal != nullptr) {
+                term_lease.renewal->Stop();
+            }
             const ErrorCode err =
                 leader_coordinator.ReleaseLeadership(*leadership_session);
             term_lease = ShutdownLease{.prior_release = err};
