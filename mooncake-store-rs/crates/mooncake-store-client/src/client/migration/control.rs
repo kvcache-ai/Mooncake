@@ -123,7 +123,7 @@ impl RouteMigrationTaskSubmitRequest {
 }
 
 impl RouteMigrationTaskStatusResponse {
-    pub(crate) fn execution_request(&self) -> pb::SubmitMigrationTaskRequest {
+    pub(super) fn execution_request(&self) -> pb::SubmitMigrationTaskRequest {
         let request = RouteMigrationTaskSubmitRequest {
             authority: self.authority.clone(),
             tenant: self.tenant.clone(),

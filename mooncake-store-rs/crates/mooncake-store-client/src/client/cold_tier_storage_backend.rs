@@ -465,7 +465,7 @@ pub(super) struct ColdObjectPinnedRead<'a> {
 
 /// Reference-counted handle to a cold tier payload that avoids copying when the backend can
 /// return a pinned buffer (e.g. memory-mapped extent store segments).
-pub struct ColdPayloadRef {
+pub(super) struct ColdPayloadRef {
     data: Arc<dyn ColdPayloadRefData>,
 }
 
@@ -474,7 +474,7 @@ impl ColdPayloadRef {
         Self { data }
     }
 
-    pub fn as_slice(&self) -> &[u8] {
+    pub(super) fn as_slice(&self) -> &[u8] {
         self.data.as_slice()
     }
 }
@@ -498,20 +498,20 @@ pub(super) trait ColdPayloadRefData: Send + Sync {
 }
 
 /// Cold tier read result — either a zero-copy pinned reference or an owned buffer.
-pub enum ColdObjectPayload {
+pub(super) enum ColdObjectPayload {
     Borrowed(ColdPayloadRef),
     Owned(Vec<u8>),
 }
 
 impl ColdObjectPayload {
-    pub fn as_slice(&self) -> &[u8] {
+    pub(super) fn as_slice(&self) -> &[u8] {
         match self {
             Self::Borrowed(payload) => payload.as_slice(),
             Self::Owned(payload) => payload.as_slice(),
         }
     }
 
-    pub fn into_owned(self) -> Vec<u8> {
+    pub(super) fn into_owned(self) -> Vec<u8> {
         match self {
             Self::Borrowed(payload) => payload.as_slice().to_vec(),
             Self::Owned(payload) => payload,
@@ -536,24 +536,24 @@ pub(super) struct PersistentStorageBackendHealth {
 
 /// Result of a compaction pass on a cold tier backend.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct BackendCompactionResult {
-    pub(crate) supported: bool,
-    pub(crate) candidate_bytes: u64,
-    pub(crate) reclaimed_bytes: u64,
+pub(super) struct BackendCompactionResult {
+    pub(super) supported: bool,
+    pub(super) candidate_bytes: u64,
+    pub(super) reclaimed_bytes: u64,
 }
 
 /// Aggregate storage statistics collected during a maintenance sweep.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct BackendMaintenanceStats {
-    pub(crate) object_count: u64,
-    pub(crate) object_bytes: u64,
-    pub(crate) pending_source_count: u64,
-    pub(crate) pending_source_bytes: u64,
-    pub(crate) orphan_quarantine_count: u64,
-    pub(crate) orphan_quarantine_bytes: u64,
-    pub(crate) extent_live_bytes: u64,
-    pub(crate) extent_dead_bytes: u64,
-    pub(crate) extent_segment_count: u64,
+pub(super) struct BackendMaintenanceStats {
+    pub(super) object_count: u64,
+    pub(super) object_bytes: u64,
+    pub(super) pending_source_count: u64,
+    pub(super) pending_source_bytes: u64,
+    pub(super) orphan_quarantine_count: u64,
+    pub(super) orphan_quarantine_bytes: u64,
+    pub(super) extent_live_bytes: u64,
+    pub(super) extent_dead_bytes: u64,
+    pub(super) extent_segment_count: u64,
 }
 
 /// Trait for cold tier persistent storage I/O.
@@ -840,29 +840,29 @@ pub(super) fn cold_tier_backend_from_device_record(
 
 /// A cold tier target after validation and mount resolution (UUID → directory).
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ResolvedColdTierTarget {
-    pub(crate) cold_tier_id: String,
-    pub(crate) kind: ColdTierKind,
-    pub(crate) target: mooncake_store_core::ColdTierTargetSpec,
-    pub(crate) root_dir: std::path::PathBuf,
-    pub(crate) ssd_engine: ColdTierSsdEngine,
-    pub(crate) capacity_override_bytes: Option<u64>,
-    pub(crate) tags: Vec<String>,
+pub(super) struct ResolvedColdTierTarget {
+    pub(super) cold_tier_id: String,
+    pub(super) kind: ColdTierKind,
+    pub(super) target: mooncake_store_core::ColdTierTargetSpec,
+    pub(super) root_dir: std::path::PathBuf,
+    pub(super) ssd_engine: ColdTierSsdEngine,
+    pub(super) capacity_override_bytes: Option<u64>,
+    pub(super) tags: Vec<String>,
 }
 
 /// One parsed entry from `/proc/self/mountinfo`.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct MountInfoEntry {
-    pub(crate) mount_point: std::path::PathBuf,
-    pub(crate) mount_source: String,
-    pub(crate) fs_type: String,
+struct MountInfoEntry {
+    mount_point: std::path::PathBuf,
+    mount_source: String,
+    fs_type: String,
 }
 
 #[path = "local_dir_cold_backend.rs"]
 mod local_dir_cold_backend;
-pub(crate) use local_dir_cold_backend::LocalDirPersistentStorageBackend;
+pub(super) use local_dir_cold_backend::LocalDirPersistentStorageBackend;
 #[cfg(test)]
-pub(crate) use local_dir_cold_backend::{decode_backend_payload, encode_backend_payload};
+pub(super) use local_dir_cold_backend::{decode_backend_payload, encode_backend_payload};
 use local_dir_cold_backend::{reconcile_cold_tier_startup, RecoveredObjectOutcome};
 #[cfg(test)]
 pub(in crate::client) use local_dir_cold_backend::{
@@ -1016,13 +1016,7 @@ pub(in crate::client) fn reconcile_nof_managed_startup(
 ) -> Result<()> {
     let route_directory = route_ops.directory();
     let observer = route_ops.observer();
-    let recovery = backend.backing.managed_recovery().ok_or_else(|| {
-        StoreError::InvalidState(format!(
-            "managed NoF target {} is missing recovery capability",
-            target_id
-        ))
-    })?;
-    let mut recovered_objects = recovery.scan_recovered_objects(target_id)?;
+    let mut recovered_objects = backend.scan_recovered_objects(target_id)?;
     recovered_objects.sort_by(|a, b| {
         a.manifest
             .key
@@ -1117,12 +1111,7 @@ pub(in crate::client) fn reconcile_nof_managed_startup(
         index.mirror_nof(&next)?;
     }
     let live_records = live_records.into_values().collect::<Vec<_>>();
-    backend
-        .backing
-        .managed_allocator()
-        .expect("managed allocator capability was checked during construction")
-        .recover(&live_records)?;
-    Ok(())
+    backend.recover_allocations(&live_records)
 }
 
 pub(super) enum DeferredColdTierReconcile {
@@ -1399,7 +1388,7 @@ fn validate_backend_kind_mount(
     )))
 }
 
-pub(crate) fn parse_mountinfo(contents: &str) -> Result<Vec<MountInfoEntry>> {
+fn parse_mountinfo(contents: &str) -> Result<Vec<MountInfoEntry>> {
     let mut entries = Vec::new();
     for line in contents.lines() {
         if line.trim().is_empty() {
@@ -1462,7 +1451,7 @@ fn decode_mountinfo_field(value: &str) -> String {
     decoded
 }
 
-pub(crate) fn find_mount_point_for_device(
+fn find_mount_point_for_device(
     device: &std::path::Path,
     mounts: &[MountInfoEntry],
 ) -> Option<std::path::PathBuf> {
@@ -1473,7 +1462,7 @@ pub(crate) fn find_mount_point_for_device(
         .map(|entry| entry.mount_point.clone())
 }
 
-pub(crate) fn find_mount_for_path<'a>(
+fn find_mount_for_path<'a>(
     path: &std::path::Path,
     mounts: &'a [MountInfoEntry],
 ) -> Option<&'a MountInfoEntry> {

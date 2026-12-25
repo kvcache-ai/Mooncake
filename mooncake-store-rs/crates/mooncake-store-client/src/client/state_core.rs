@@ -40,15 +40,15 @@ pub(crate) struct LiveClientCache {
 }
 
 impl LiveClientCache {
-    pub(crate) fn snapshot(&self) -> Option<Vec<ClientLease>> {
+    pub(super) fn snapshot(&self) -> Option<Vec<ClientLease>> {
         self.membership.snapshot()
     }
 
-    pub(crate) fn store(&mut self, leases: Vec<ClientLease>) {
+    pub(super) fn store(&mut self, leases: Vec<ClientLease>) {
         self.membership.store(leases);
     }
 
-    pub(crate) fn retained_snapshot(&self) -> Option<Vec<ClientLease>> {
+    fn retained_snapshot(&self) -> Option<Vec<ClientLease>> {
         self.membership.retained_snapshot()
     }
 }
@@ -75,7 +75,7 @@ pub(crate) fn cached_retained_live_client_snapshot(
     })
 }
 
-pub(crate) fn shared_live_client_cache(namespace: &str) -> SharedLiveClientCache {
+pub(super) fn shared_live_client_cache(namespace: &str) -> SharedLiveClientCache {
     static LIVE_CLIENT_CACHES: OnceLock<Mutex<BTreeMap<String, SharedLiveClientCache>>> =
         OnceLock::new();
     let caches = LIVE_CLIENT_CACHES.get_or_init(|| Mutex::new(BTreeMap::new()));
@@ -2012,19 +2012,19 @@ pub(super) struct FreeSpan {
 
 /// Ordered free-space set shared by memory segments and managed block backends.
 #[derive(Default)]
-pub(in crate::client) struct FreeSpanSet {
+pub(super) struct FreeSpanSet {
     spans: Vec<FreeSpan>,
 }
 
 impl FreeSpanSet {
     #[cfg(feature = "nof-spdk")]
-    pub(in crate::client) fn from_range(offset_bytes: u64, length_bytes: u64) -> Self {
+    pub(super) fn from_range(offset_bytes: u64, length_bytes: u64) -> Self {
         let mut set = Self::default();
         set.insert(offset_bytes, length_bytes);
         set
     }
 
-    pub(in crate::client) fn take_first_fit(&mut self, length_bytes: u64) -> Option<u64> {
+    pub(super) fn take_first_fit(&mut self, length_bytes: u64) -> Option<u64> {
         let index = self
             .spans
             .iter()
@@ -2038,7 +2038,7 @@ impl FreeSpanSet {
         Some(offset_bytes)
     }
 
-    pub(in crate::client) fn insert(&mut self, offset_bytes: u64, length_bytes: u64) {
+    pub(super) fn insert(&mut self, offset_bytes: u64, length_bytes: u64) {
         if length_bytes == 0 {
             return;
         }
@@ -2088,7 +2088,7 @@ impl FreeSpanSet {
     }
 
     #[cfg(feature = "nof-spdk")]
-    pub(in crate::client) fn contains(&self, offset_bytes: u64, length_bytes: u64) -> bool {
+    pub(super) fn contains(&self, offset_bytes: u64, length_bytes: u64) -> bool {
         let Some(end) = offset_bytes.checked_add(length_bytes) else {
             return false;
         };
@@ -2099,7 +2099,7 @@ impl FreeSpanSet {
     }
 
     #[cfg(feature = "nof-spdk")]
-    pub(in crate::client) fn overlaps(&self, offset_bytes: u64, length_bytes: u64) -> bool {
+    pub(super) fn overlaps(&self, offset_bytes: u64, length_bytes: u64) -> bool {
         let Some(end) = offset_bytes.checked_add(length_bytes) else {
             return true;
         };
@@ -2110,7 +2110,7 @@ impl FreeSpanSet {
     }
 
     #[cfg(feature = "nof-spdk")]
-    pub(in crate::client) fn total_bytes(&self) -> u64 {
+    pub(super) fn total_bytes(&self) -> u64 {
         self.spans.iter().map(|span| span.length_bytes).sum()
     }
 

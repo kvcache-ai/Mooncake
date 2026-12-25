@@ -309,9 +309,7 @@ fn pinned_checksum_for_cold_backing(
     }
 }
 
-pub(in super::super) fn rebuild_pending_offload_queue(
-    storage_owner: &StorageOwnerState,
-) -> Result<usize> {
+pub(super) fn rebuild_pending_offload_queue(storage_owner: &StorageOwnerState) -> Result<usize> {
     if super::cold_tier_disabled() {
         return Ok(0);
     }
@@ -573,7 +571,7 @@ fn prepare_pending_offload_entries_partitioned(
     })
 }
 
-pub(in super::super) fn prepare_pending_offload_entry(
+pub(super) fn prepare_pending_offload_entry(
     storage_owner: &StorageOwnerState,
     entry: PendingOffloadEntry,
     route: Option<ObjectRoute>,
@@ -1472,7 +1470,7 @@ fn apply_pending_offload_cas_result(
     Ok(reserved_release_bytes)
 }
 
-pub(in super::super) fn remove_unpublished_persistent_backing(
+fn remove_unpublished_persistent_backing(
     storage_owner: &StorageOwnerState,
     backing: &mooncake_store_core::ColdBackingRoute,
 ) {
@@ -1507,7 +1505,7 @@ fn reserve_pending_offload_batch(
     )
 }
 
-pub(crate) fn is_stale_pending_cold_backing_error(error: &StoreError) -> bool {
+fn is_stale_pending_cold_backing_error(error: &StoreError) -> bool {
     let message = error.to_string();
     message.contains("payload checksum mismatch before encode")
         || message.contains("payload length mismatch before encode")
@@ -1574,7 +1572,7 @@ fn settle_pending_offload_batch(
     )
 }
 
-pub(crate) fn checked_add_cold_tier_bytes(total: i64, delta: i64, message: &str) -> Result<i64> {
+fn checked_add_cold_tier_bytes(total: i64, delta: i64, message: &str) -> Result<i64> {
     total
         .checked_add(delta)
         .ok_or_else(|| StoreError::InvalidState(message.to_string()))

@@ -106,14 +106,14 @@ impl ExtentStoreLocator {
 /// record, one per referenced entry for a packed block. The orphan sweep only
 /// reclaims a block entry when no route pins it.
 #[derive(Debug, Default)]
-pub(crate) struct ExtentStoreLiveIndex {
+pub(super) struct ExtentStoreLiveIndex {
     blocks: BTreeMap<u64, BTreeMap<(u64, u64), BTreeSet<u64>>>,
 }
 
 impl ExtentStoreLiveIndex {
     /// Records one route locator. Returns `false` for locators that do not
     /// belong to an extent store, which callers use to ignore other backends.
-    pub(crate) fn insert_locator(&mut self, locator: &str) -> bool {
+    pub(super) fn insert_locator(&mut self, locator: &str) -> bool {
         let Ok(locator) = ExtentStoreLocator::decode(locator) else {
             return false;
         };

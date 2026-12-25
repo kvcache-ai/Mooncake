@@ -493,9 +493,7 @@ impl StorageOwnerState {
 
             let accepted_delete_pending = {
                 let mut pending = self.pending_deletes.lock();
-                if !pending.entries.contains_key(&identity)
-                    && pending.entries.len() >= PENDING_DELETE_MAX_ENTRIES
-                {
+                if !pending.contains(&identity) && pending.len() >= PENDING_DELETE_MAX_ENTRIES {
                     debug!(
                         runtime = %self.runtime,
                         limit = PENDING_DELETE_MAX_ENTRIES,
@@ -537,10 +535,7 @@ impl StorageOwnerState {
     }
 
     fn refresh_pending_delete_next_due_at_ms(&self, pending: &PendingDeleteQueue) {
-        let next_due_at_ms = pending
-            .ready
-            .first()
-            .map_or(u64::MAX, |entry| entry.next_attempt_at_ms);
+        let next_due_at_ms = pending.next_due_at_ms().unwrap_or(u64::MAX);
         self.pending_delete_next_due_at_ms
             .store(next_due_at_ms, Ordering::Release);
     }
@@ -554,7 +549,7 @@ impl StorageOwnerState {
     }
 
     fn delete_pending_contains(&self, identity: &AllocationIdentity) -> bool {
-        self.pending_deletes.lock().entries.contains_key(identity)
+        self.pending_deletes.lock().contains(identity)
     }
 
     fn claim_due_pending_deletes(&self, now_ms: u64, limit: usize) -> Vec<PendingDelete> {
@@ -624,9 +619,7 @@ impl StorageOwnerState {
         }
         let identity = cold.clone();
         let mut pending = self.pending_cold_deletes.lock();
-        if !pending.entries.contains_key(&identity)
-            && pending.entries.len() >= PENDING_DELETE_MAX_ENTRIES
-        {
+        if !pending.contains(&identity) && pending.len() >= PENDING_DELETE_MAX_ENTRIES {
             // Unlike DRAM (which has the allocator PendingPublish fence as a
             // backstop), a dropped cold token under EmbeddedWrh has no fallback
             // index scan, so surface the drop.

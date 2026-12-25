@@ -28,7 +28,7 @@ pub struct NofStorageHealth {
 }
 
 impl NofStorageHealth {
-    pub(crate) fn validate(self) -> Result<Self> {
+    pub(super) fn validate(self) -> Result<Self> {
         if self.capacity_bytes.is_some() != self.available_bytes.is_some() {
             return Err(StoreError::InvalidState(
                 "NoF storage health must report capacity and available bytes together".to_string(),

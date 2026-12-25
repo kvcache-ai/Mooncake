@@ -324,7 +324,7 @@ impl StoreClient {
         &self.default_tenant
     }
 
-    pub(crate) fn ensure_control_plane_tenant(&self, tenant: &str) -> Result<()> {
+    pub(super) fn ensure_control_plane_tenant(&self, tenant: &str) -> Result<()> {
         if let Some(bound_tenant) = self.bound_tenant.as_deref() {
             if bound_tenant != tenant {
                 return Err(StoreError::InvalidState(format!(

@@ -80,7 +80,7 @@ pub trait NofBacking: Send + Sync {
     }
 }
 
-pub(crate) fn validate_payload(route: &ColdBackingRoute, payload: &[u8]) -> Result<()> {
+pub(super) fn validate_payload(route: &ColdBackingRoute, payload: &[u8]) -> Result<()> {
     let actual_len = u64::try_from(payload.len())
         .map_err(|_| StoreError::InvalidState("NoF payload length does not fit u64".to_string()))?;
     if actual_len != route.length {

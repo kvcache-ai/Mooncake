@@ -14,7 +14,7 @@ const COLD_OBJECT_MANIFEST_HEADER_LEN: usize = 44;
 const COLD_OBJECT_CHECKSUM_NONE: u16 = 0;
 const COLD_OBJECT_CHECKSUM_XXH3: u16 = 1;
 
-pub(crate) fn encode_backend_payload(
+pub(in crate::client) fn encode_backend_payload(
     payload: &[u8],
     expected_length: u64,
     checksum: Option<u64>,
@@ -226,7 +226,7 @@ fn cold_object_payload_metadata_and_manifest(
     ))
 }
 
-pub(crate) fn decode_backend_payload(
+pub(in crate::client) fn decode_backend_payload(
     path: &std::path::Path,
     label: &str,
     mut encoded: Vec<u8>,
@@ -293,7 +293,7 @@ pub(crate) fn decode_backend_payload(
 /// ```
 ///
 /// All writes use atomic temp-file + rename via `write_backend_payload_atomically`.
-pub(crate) struct LocalDirPersistentStorageBackend {
+pub(in crate::client) struct LocalDirPersistentStorageBackend {
     root: std::path::PathBuf,
 }
 
@@ -303,11 +303,11 @@ impl LocalDirPersistentStorageBackend {
         Self::new_with_root(default_cold_tier_root())
     }
 
-    pub(crate) fn new_with_root(root: impl Into<std::path::PathBuf>) -> Self {
+    pub(in crate::client) fn new_with_root(root: impl Into<std::path::PathBuf>) -> Self {
         Self { root: root.into() }
     }
 
-    pub(crate) fn object_path(
+    pub(in crate::client) fn object_path(
         &self,
         cold_backing: &mooncake_store_core::ColdBackingRoute,
     ) -> std::path::PathBuf {
@@ -958,7 +958,7 @@ fn collect_local_dir_file_stats(
     Ok(())
 }
 
-pub(crate) fn read_file_optional(path: &std::path::Path, label: &str) -> Result<Option<Vec<u8>>> {
+fn read_file_optional(path: &std::path::Path, label: &str) -> Result<Option<Vec<u8>>> {
     match std::fs::read(path) {
         Ok(data) => Ok(Some(data)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -969,7 +969,7 @@ pub(crate) fn read_file_optional(path: &std::path::Path, label: &str) -> Result<
     }
 }
 
-pub(crate) fn remove_file_optional(path: &std::path::Path, label: &str) -> Result<bool> {
+fn remove_file_optional(path: &std::path::Path, label: &str) -> Result<bool> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),

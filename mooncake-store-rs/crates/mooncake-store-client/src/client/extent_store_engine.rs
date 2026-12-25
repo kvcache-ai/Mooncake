@@ -474,24 +474,24 @@ use extent_store_io_worker::{
 use extent_store_io_worker::{direct_scratch_read_len, ExtentStoreScratchArenaState};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct ExtentStoreMaintenanceStats {
-    pub(crate) live_bytes: u64,
-    pub(crate) dead_bytes: u64,
-    pub(crate) segment_count: u64,
+struct ExtentStoreMaintenanceStats {
+    live_bytes: u64,
+    dead_bytes: u64,
+    segment_count: u64,
 }
 
 /// Counters for one orphan sweep pass over extent store segments.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct ExtentStoreOrphanSweepStats {
-    pub(crate) scanned_segments: u64,
-    pub(crate) scanned_records: u64,
-    pub(crate) reclaimed_records: u64,
-    pub(crate) reclaimed_bytes: u64,
-    pub(crate) unlinked_segments: u64,
-    pub(crate) skipped_segments: u64,
+pub(super) struct ExtentStoreOrphanSweepStats {
+    pub(super) scanned_segments: u64,
+    scanned_records: u64,
+    pub(super) reclaimed_records: u64,
+    pub(super) reclaimed_bytes: u64,
+    pub(super) unlinked_segments: u64,
+    pub(super) skipped_segments: u64,
     /// Entries left in place because a referenced packed block and its on-disk
     /// index disagree. The next pass retries once metadata settles.
-    pub(crate) deferred_records: u64,
+    pub(super) deferred_records: u64,
 }
 
 /// Generates `ExtentStoreIoCounters` (atomic) and `ExtentStoreIoStats` (snapshot) from a single
@@ -1391,7 +1391,7 @@ impl ExtentStoreEngine {
         self.io_counters.snapshot()
     }
 
-    pub(crate) fn maintenance_stats(&self) -> ExtentStoreMaintenanceStats {
+    fn maintenance_stats(&self) -> ExtentStoreMaintenanceStats {
         let inner = self.inner.lock();
         inner.segments.values().fold(
             ExtentStoreMaintenanceStats::default(),
@@ -2220,7 +2220,7 @@ impl ExtentStoreEngine {
     /// cannot change under the scan. A segment whose file was modified after it
     /// was selected is abandoned before anything is deleted. Segments are only
     /// unlinked once their live reference count reaches zero.
-    pub(crate) fn orphan_sweep(
+    fn orphan_sweep(
         &self,
         live: &ExtentStoreLiveIndex,
         max_segments: usize,
@@ -3830,7 +3830,7 @@ impl AlignedExtentStoreBuffer {
         Ok(buffer)
     }
 
-    pub(super) fn uninitialized(len: usize) -> Result<Self> {
+    fn uninitialized(len: usize) -> Result<Self> {
         if len == 0 {
             return Ok(Self {
                 ptr: std::ptr::NonNull::<u8>::dangling().as_ptr(),

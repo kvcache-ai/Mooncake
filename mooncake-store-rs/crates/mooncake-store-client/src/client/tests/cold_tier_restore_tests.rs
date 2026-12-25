@@ -632,7 +632,7 @@ fn debug_evict_all_completes_while_delete_reclaim_is_pending() {
         "delete must become externally visible before local reclaim finishes"
     );
     assert_eq!(
-        client.storage_owner.pending_deletes.lock().entries.len(),
+        client.storage_owner.pending_deletes.lock().len(),
         1,
         "the allocator owner must retain the exact generation until its grace expires"
     );
@@ -660,7 +660,7 @@ fn debug_evict_all_completes_while_delete_reclaim_is_pending() {
         route.replicas[0].length,
         "evict-all must not release a DeletePending allocation before its grace expires"
     );
-    assert_eq!(client.storage_owner.pending_deletes.lock().entries.len(), 1);
+    assert_eq!(client.storage_owner.pending_deletes.lock().len(), 1);
 
     let _ = std::fs::remove_dir_all(root);
 }
@@ -2802,12 +2802,7 @@ fn cold_delete_reclaims_used_bytes_via_owner_pending_queue() {
             .expect("cold device should exist");
         if device.used_bytes == 0
             && device.reserved_bytes == 0
-            && client
-                .storage_owner
-                .pending_cold_deletes
-                .lock()
-                .entries
-                .is_empty()
+            && client.storage_owner.pending_cold_deletes.lock().is_empty()
         {
             break;
         }
@@ -2930,12 +2925,7 @@ fn cold_delete_during_offload_settlement_releases_used_bytes() {
         let usage = device();
         if usage.used_bytes == 0
             && usage.reserved_bytes == 0
-            && client
-                .storage_owner
-                .pending_cold_deletes
-                .lock()
-                .entries
-                .is_empty()
+            && client.storage_owner.pending_cold_deletes.lock().is_empty()
         {
             break;
         }

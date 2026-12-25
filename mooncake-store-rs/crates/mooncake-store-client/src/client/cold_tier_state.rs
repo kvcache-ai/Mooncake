@@ -18,10 +18,10 @@ pub enum ColdTierShutdownMode {
     Decommission,
 }
 
-pub(crate) type SharedColdTierDeviceCache = Arc<Mutex<ColdTierDeviceCache>>;
+pub(super) type SharedColdTierDeviceCache = Arc<Mutex<ColdTierDeviceCache>>;
 
 #[derive(Default)]
-pub(crate) struct ColdTierDeviceCache {
+pub(super) struct ColdTierDeviceCache {
     refreshed_at: Option<Instant>,
     pub(super) devices: Vec<ColdTierDeviceRecord>,
 }
@@ -37,7 +37,7 @@ pub(super) struct ColdTierDeviceSnapshot {
     pub(super) by_state: BTreeMap<mooncake_store_core::ColdTierDeviceState, usize>,
 }
 
-pub(crate) fn cold_tier_device_visible_in_cache(device: &ColdTierDeviceRecord) -> bool {
+pub(super) fn cold_tier_device_visible_in_cache(device: &ColdTierDeviceRecord) -> bool {
     device.state != mooncake_store_core::ColdTierDeviceState::Unregistered
         && device.epoch.is_some()
         && device.root_dir.is_some()
@@ -75,12 +75,12 @@ impl ColdTierDeviceCache {
         snapshot
     }
 
-    pub(crate) fn snapshot(&self) -> Option<Vec<ColdTierDeviceRecord>> {
+    pub(super) fn snapshot(&self) -> Option<Vec<ColdTierDeviceRecord>> {
         self.refreshed_at?;
         Some(self.devices.clone())
     }
 
-    pub(crate) fn store(&mut self, devices: Vec<ColdTierDeviceRecord>) {
+    pub(super) fn store(&mut self, devices: Vec<ColdTierDeviceRecord>) {
         self.refreshed_at = Some(Instant::now());
         // Merge: if a locally-upserted record is newer (by updated_at_ms) than the
         // incoming refresh snapshot, keep the local version to avoid a stale
@@ -103,7 +103,7 @@ impl ColdTierDeviceCache {
         self.devices = merged;
     }
 
-    pub(crate) fn upsert(&mut self, device: ColdTierDeviceRecord) {
+    pub(super) fn upsert(&mut self, device: ColdTierDeviceRecord) {
         self.refreshed_at = Some(Instant::now());
         match self
             .devices
@@ -116,7 +116,7 @@ impl ColdTierDeviceCache {
     }
 }
 
-pub(crate) fn shared_cold_tier_device_cache(namespace: &str) -> SharedColdTierDeviceCache {
+pub(super) fn shared_cold_tier_device_cache(namespace: &str) -> SharedColdTierDeviceCache {
     static COLD_TIER_DEVICE_CACHES: OnceLock<Mutex<BTreeMap<String, SharedColdTierDeviceCache>>> =
         OnceLock::new();
     let caches = COLD_TIER_DEVICE_CACHES.get_or_init(|| Mutex::new(BTreeMap::new()));
@@ -267,7 +267,7 @@ impl OffloadPressureTracker {
     /// NOTE: No longer used in the admission path — restore admission is now
     /// unconditional (track-only).  Kept for diagnostics / metrics export.
     #[allow(dead_code)]
-    pub(super) fn effective_restore_limit(&self) -> usize {
+    fn effective_restore_limit(&self) -> usize {
         let depth = self.pending_depth.load(Ordering::Relaxed);
         // If offload is stalled AND there's any pending work, SSD reads are
         // starving writes. Drop to floor immediately — don't wait for depth
@@ -304,7 +304,7 @@ impl OffloadPressureTracker {
     }
 
     /// True if pending_depth > soft_threshold OR offload appears stalled.
-    pub(super) fn is_under_pressure(&self) -> bool {
+    fn is_under_pressure(&self) -> bool {
         self.pending_depth.load(Ordering::Relaxed) > self.soft_threshold
             || self.is_offload_stalled()
     }
@@ -398,14 +398,14 @@ pub(super) struct ColdTierCleanupResult {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct ColdTierCompactionResult {
-    pub(crate) scanned_devices: usize,
-    pub(crate) candidate_devices: usize,
-    pub(crate) skipped_devices: usize,
-    pub(crate) unsupported_devices: usize,
-    pub(crate) backend_dead_bytes: u64,
-    pub(crate) compacted_candidate_bytes: u64,
-    pub(crate) reclaimed_bytes: u64,
+pub(super) struct ColdTierCompactionResult {
+    pub(super) scanned_devices: usize,
+    pub(super) candidate_devices: usize,
+    pub(super) skipped_devices: usize,
+    pub(super) unsupported_devices: usize,
+    pub(super) backend_dead_bytes: u64,
+    pub(super) compacted_candidate_bytes: u64,
+    pub(super) reclaimed_bytes: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -424,7 +424,7 @@ pub(super) struct PendingDeleteGcResult {
 /// Redis cold-backing index GC and the owner-local cold reclaim queue so both
 /// delete the payload and release used_bytes identically.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ColdReclaimDisposition {
+pub(super) enum ColdReclaimDisposition {
     /// Payload deleted, used_bytes released, route CAS advanced or removed.
     Reclaimed,
     /// Route not deletable yet (still Active, backing changed, or claim lost).
@@ -436,8 +436,8 @@ pub(crate) enum ColdReclaimDisposition {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct ColdTierMaintenanceStats {
-    pub(crate) devices: BTreeMap<String, BackendMaintenanceStats>,
+pub(super) struct ColdTierMaintenanceStats {
+    pub(super) devices: BTreeMap<String, BackendMaintenanceStats>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

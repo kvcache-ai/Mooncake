@@ -22873,7 +22873,7 @@ fn delete_pending_releases_absent_exact_identity() {
             .expect("delete pending should be accepted"),
         1
     );
-    assert_eq!(client.storage_owner.pending_deletes.lock().entries.len(), 1);
+    assert_eq!(client.storage_owner.pending_deletes.lock().len(), 1);
     assert_eq!(
         client
             .storage_owner
@@ -22882,12 +22882,7 @@ fn delete_pending_releases_absent_exact_identity() {
         1
     );
     assert_eq!(client.allocator.lock().usage_bytes().0, 0);
-    assert!(client
-        .storage_owner
-        .pending_deletes
-        .lock()
-        .entries
-        .is_empty());
+    assert!(client.storage_owner.pending_deletes.lock().is_empty());
 }
 
 #[test]
@@ -22949,22 +22944,19 @@ fn delete_pending_queue_backpressure_preserves_pending_publication_recovery() {
                 length_bytes: 1,
                 allocation_id: index as u64 + 1,
             };
-            pending.entries.insert(
-                queued_identity.clone(),
-                PendingDelete {
-                    route_key: ObjectKey::new(format!("default::queue-fill-{index}")),
-                    identity: queued_identity,
-                    grace_ms: 0,
-                    expected_route_version: None,
-                    prepared_at_ms: 0,
-                    confirmed_absent_at_ms: None,
-                    confirmation_attempts: 0,
-                    next_attempt_at_ms: u64::MAX,
-                    confirmation_in_progress: false,
-                    deferred: false,
-                    prepare_only: false,
-                },
-            );
+            pending.insert(PendingDelete {
+                route_key: ObjectKey::new(format!("default::queue-fill-{index}")),
+                identity: queued_identity,
+                grace_ms: 0,
+                expected_route_version: None,
+                prepared_at_ms: 0,
+                confirmed_absent_at_ms: None,
+                confirmation_attempts: 0,
+                next_attempt_at_ms: u64::MAX,
+                confirmation_in_progress: false,
+                deferred: false,
+                prepare_only: false,
+            });
         }
     }
 
@@ -23197,12 +23189,7 @@ fn delete_pending_retains_republished_exact_identity() {
         0
     );
     assert_eq!(client.allocator.lock().usage_bytes().0, 16);
-    assert!(client
-        .storage_owner
-        .pending_deletes
-        .lock()
-        .entries
-        .is_empty());
+    assert!(client.storage_owner.pending_deletes.lock().is_empty());
     wait_for_storage_clock_route(&client, &republished, false);
 }
 
@@ -23459,8 +23446,7 @@ fn overwrite_uses_delete_pending_before_releasing_replaced_allocation() {
             .storage_owner
             .pending_deletes
             .lock()
-            .entries
-            .contains_key(&original_identity),
+            .contains(&original_identity),
         "authoritative overwrite must hand the replaced allocation to DeletePending"
     );
     assert_eq!(
@@ -24619,12 +24605,7 @@ fn duplicate_put_preserves_original_allocation_without_pending_delete() {
         .put("duplicate-put", b"fedcba9876543210")
         .expect_err("duplicate put must fail");
     assert!(matches!(error, StoreError::Conflict(_)));
-    assert!(client
-        .storage_owner
-        .pending_deletes
-        .lock()
-        .entries
-        .is_empty());
+    assert!(client.storage_owner.pending_deletes.lock().is_empty());
     assert_eq!(
         client
             .allocator

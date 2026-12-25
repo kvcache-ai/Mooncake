@@ -17,7 +17,7 @@ use std::time::Instant;
 use tracing::{info, warn};
 
 impl StorageOwnerState {
-    pub(crate) fn accept_nof_owner_snapshot(
+    pub(in crate::client) fn accept_nof_owner_snapshot(
         &self,
         target_id: String,
         from: ClientRuntimeId,
@@ -38,7 +38,7 @@ impl StorageOwnerState {
             .cas_removed_routes)
     }
 
-    pub(crate) fn garbage_collect_pending_delete_backings_for_device_bounded(
+    pub(in crate::client) fn garbage_collect_pending_delete_backings_for_device_bounded(
         &self,
         device_id: &str,
         max_backings: usize,
@@ -59,7 +59,7 @@ impl StorageOwnerState {
         self.garbage_collect_pending_delete_backings_bounded_for_device(None, max_backings)
     }
 
-    pub(crate) fn maintain_cold_tier_backends(&self) -> ColdTierMaintenanceStats {
+    pub(in crate::client) fn maintain_cold_tier_backends(&self) -> ColdTierMaintenanceStats {
         let mut stats = ColdTierMaintenanceStats::default();
         let Some(devices) = self.cold_tier_devices.devices.lock().snapshot() else {
             return stats;
@@ -89,7 +89,7 @@ impl StorageOwnerState {
     /// the route index for each device before a pass; a failed listing skips
     /// that device because a partial view would make live payload look
     /// orphaned.
-    pub(crate) fn sweep_extent_store_orphans(&self) -> Result<()> {
+    pub(in crate::client) fn sweep_extent_store_orphans(&self) -> Result<()> {
         let now = current_time_ms();
         let last = self
             .extent_orphan_sweep_at_ms
@@ -615,7 +615,7 @@ impl StorageOwnerState {
             .freed_backings)
     }
 
-    pub(crate) fn compact_cold_tier_backends(&self) -> ColdTierCompactionResult {
+    pub(in crate::client) fn compact_cold_tier_backends(&self) -> ColdTierCompactionResult {
         let maintenance = self.maintain_cold_tier_backends();
         let mut result = ColdTierCompactionResult {
             scanned_devices: maintenance.devices.len(),
@@ -878,7 +878,7 @@ impl StorageOwnerState {
         })
     }
 
-    pub(crate) fn manual_free_cold_tier_device_bounded(
+    pub(in crate::client) fn manual_free_cold_tier_device_bounded(
         &self,
         device_id: &str,
         max_victims: usize,
@@ -1127,7 +1127,10 @@ impl StorageOwnerState {
                 .is_some_and(|current| persistent_backing_contains_target(current, backing)))
     }
 
-    pub(crate) fn probe_cold_tier_device(&self, device_id: &str) -> Result<ColdTierDeviceRecord> {
+    pub(in crate::client) fn probe_cold_tier_device(
+        &self,
+        device_id: &str,
+    ) -> Result<ColdTierDeviceRecord> {
         let Some(device) = self.ensure_cold_tier_device_loaded(device_id)? else {
             return Err(StoreError::NotFound(format!(
                 "cold tier device {device_id} not found"
@@ -1597,7 +1600,10 @@ impl StorageOwnerState {
         });
     }
 
-    pub(crate) fn materialize_pending_offloads_bounded(&self, max_tasks: usize) -> Result<usize> {
+    pub(in crate::client) fn materialize_pending_offloads_bounded(
+        &self,
+        max_tasks: usize,
+    ) -> Result<usize> {
         crate::client::cold_tier::materialize_pending_offloads_bounded(self, max_tasks)
     }
 
@@ -1642,7 +1648,7 @@ impl StorageOwnerState {
         }
     }
 
-    pub(crate) fn unregister_cold_tier_devices_on_shutdown(&self) {
+    pub(in crate::client) fn unregister_cold_tier_devices_on_shutdown(&self) {
         let devices = match self.cold_tier_devices.list_devices(
             &mooncake_store_core::ColdTierDeviceFilter {
                 stable_id: Some(self.runtime.stable_id.0.clone()),
@@ -1687,7 +1693,7 @@ impl StorageOwnerState {
         }
     }
 
-    pub(crate) fn release_nof_ownership_on_shutdown(
+    pub(in crate::client) fn release_nof_ownership_on_shutdown(
         &self,
         remote: &crate::client::remote::RemoteAccess,
     ) {

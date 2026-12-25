@@ -14,7 +14,7 @@ pub(super) enum RouteDeleteAction {
 }
 
 impl RouteDeleteAction {
-    pub fn prepare(
+    pub(super) fn prepare(
         current: Option<ObjectRoute>,
         force: bool,
         has_nof: bool,
@@ -47,15 +47,15 @@ impl RouteDeleteAction {
         Ok(Some((route, action)))
     }
 
-    pub fn prepare_reclaim(self) -> bool {
+    pub(super) fn prepare_reclaim(self) -> bool {
         matches!(self, Self::Remove | Self::MarkCold | Self::MarkNof)
     }
 
-    pub fn requires_provider_delete(self) -> bool {
+    pub(super) fn requires_provider_delete(self) -> bool {
         matches!(self, Self::MarkNof | Self::ResumeNof)
     }
 
-    pub fn deleting_route(self, current: &ObjectRoute) -> ObjectRoute {
+    pub(super) fn deleting_route(self, current: &ObjectRoute) -> ObjectRoute {
         debug_assert!(matches!(self, Self::MarkCold | Self::MarkNof));
         let mut deleting = current.clone();
         deleting.version = current.version.next();
@@ -136,7 +136,7 @@ impl RouteDeleteAction {
         restored == *previous
     }
 
-    pub fn after_conflict(
+    pub(super) fn after_conflict(
         previous: &ObjectRoute,
         current: Option<ObjectRoute>,
         force: bool,

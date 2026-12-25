@@ -187,11 +187,11 @@ use state_store::{nof_backing_clock_segment, PENDING_DELETE_CONFIRMATION_BATCH};
 #[cfg(test)]
 use state_store::{PENDING_DELETE_MAX_ENTRIES, PENDING_EVICTION_RETRY_MAX_MS};
 pub use types::{
-    AllocationLifecycleConfig, BandwidthShaping, ExecutionFairness, ExplicitMigrationMode,
-    ExplicitMigrationPlan, GetRequest, MultiBufferGetRequest, MultiBufferPutRequest,
-    NamespaceQuota, ObjectRef, PutFromRequest, PutRequest, ReadQueryResultCache,
-    ReplicaReadSelector, ReplicationPolicy,
+    AllocationLifecycleConfig, BandwidthShaping, ExecutionFairness, GetRequest,
+    MultiBufferGetRequest, MultiBufferPutRequest, NamespaceQuota, ObjectRef, PutFromRequest,
+    PutRequest, ReadQueryResultCache, ReplicationPolicy,
 };
+use types::{ExplicitMigrationMode, ExplicitMigrationPlan, ReplicaReadSelector};
 
 /// Cold tier persistent storage backend abstraction.
 /// Contains PersistentStorageBackend trait, LocalDir backend, and ColdTierBackendResolver.
@@ -302,7 +302,7 @@ impl RequestDeadline {
     }
 }
 
-pub(crate) fn duration_from_env_ms(keys: &[&str]) -> Option<Duration> {
+fn duration_from_env_ms(keys: &[&str]) -> Option<Duration> {
     keys.iter()
         .find_map(|key| std::env::var(key).ok())
         .and_then(|value| value.parse::<u64>().ok())
