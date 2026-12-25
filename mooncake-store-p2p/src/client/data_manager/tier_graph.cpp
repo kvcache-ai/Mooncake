@@ -16,13 +16,13 @@ namespace {
  * independent measurements, and the cheapest-first ordering would then look
  * like it came from the hardware.
  */
-constexpr double kChainEdgeCost = 1.0;
+constexpr double CHAIN_EDGE_COST = 1.0;
 
 TierEdge ChainEdge(const UUID& source, const UUID& destination) {
     TierEdge edge;
     edge.source = source;
     edge.destination = destination;
-    edge.cost = kChainEdgeCost;
+    edge.cost = CHAIN_EDGE_COST;
     return edge;
 }
 
@@ -36,16 +36,16 @@ TierEdge ChainEdge(const UUID& source, const UUID& destination) {
  * once, at the only moment anyone is looking at the topology.
  */
 void WarnAboutSilentlyInertTopology(const TierGraph& graph) {
-    if (graph.Empty()) {
+    if (graph.empty()) {
         LOG(WARNING) << "tier_graph: built with no tiers; every placement "
                         "decision will be 'nowhere to go'";
         return;
     }
-    for (const TierNode& node : graph.Nodes()) {
+    for (const TierNode& node : graph.nodes()) {
         if (node.addressable) continue;
         bool has_faster = false;
         bool has_addressable_faster = false;
-        for (const TierNode* faster : graph.FasterNeighbours(node.tiler_id)) {
+        for (const TierNode* faster : graph.faster_neighbours(node.tiler_id)) {
             has_faster = true;
             if (faster->addressable) {
                 has_addressable_faster = true;
@@ -69,7 +69,7 @@ size_t TierGraph::EdgeKeyHash::operator()(const EdgeKey& key) const noexcept {
     return seed;
 }
 
-tl::expected<TierGraph, ErrorCode> TierGraph::Build(
+tl::expected<TierGraph, ErrorCode> TierGraph::build(
     std::vector<TierNode> nodes, std::vector<TierEdge> edges) {
     TierGraph graph;
 
@@ -115,7 +115,7 @@ tl::expected<TierGraph, ErrorCode> TierGraph::Build(
             // "strictly faster", so no direction a policy can ask for would
             // ever return this edge. Keeping it would put a configured
             // rebalance path in the topology, in EdgeCount() and in
-            // OutgoingFrom(), and move nothing along it -- the same "starts,
+            // outgoing_from(), and move nothing along it -- the same "starts,
             // looks healthy, quietly never moves anything" failure the
             // unknown-endpoint check above exists to prevent. A rebalance
             // needs a direction that can express it, not an edge nothing
@@ -128,7 +128,7 @@ tl::expected<TierGraph, ErrorCode> TierGraph::Build(
         }
         const EdgeKey key{edge.source, edge.destination};
         if (!graph.edge_index_.emplace(key, i).second) {
-            // Edge() can only answer with one of them, so the other's cost
+            // edge() can only answer with one of them, so the other's cost
             // and staging flag would be honoured when choosing the target and
             // ignored when the route is built.
             LOG(ERROR) << "tier_graph: duplicate edge " << edge.source << " -> "
@@ -158,7 +158,7 @@ tl::expected<TierGraph, ErrorCode> TierGraph::Build(
     return graph;
 }
 
-tl::expected<TierGraph, ErrorCode> TierGraph::FromPriorityChain(
+tl::expected<TierGraph, ErrorCode> TierGraph::from_priority_chain(
     std::vector<TierNode> nodes) {
     // Descending, and stable: within one priority the configured order is the
     // only tie-break there is, and the classic "first strictly slower tier"
@@ -201,29 +201,30 @@ tl::expected<TierGraph, ErrorCode> TierGraph::FromPriorityChain(
 
     // Through Build so a chain is validated like any other topology: the
     // duplicate-node check in particular has nothing to do with edges.
-    return Build(std::move(nodes), std::move(edges));
+    return build(std::move(nodes), std::move(edges));
 }
 
-const TierNode* TierGraph::Node(const UUID& tiler_id) const {
+const TierNode* TierGraph::node(const UUID& tiler_id) const {
     auto it = node_index_.find(tiler_id);
     if (it == node_index_.end()) return nullptr;
     return &nodes_[it->second];
 }
 
-bool TierGraph::IsLowestPriorityTier(const UUID& tiler_id) const {
-    const TierNode* node = Node(tiler_id);
-    return node != nullptr && lowest_priority_.has_value() &&
-           node->priority == *lowest_priority_;
+bool TierGraph::is_lowest_priority_tier(const UUID& tiler_id) const {
+    const TierNode* tier = node(tiler_id);
+    return tier != nullptr && lowest_priority_.has_value() &&
+           tier->priority == *lowest_priority_;
 }
 
-const TierEdge* TierGraph::Edge(const UUID& source,
+const TierEdge* TierGraph::edge(const UUID& source,
                                 const UUID& destination) const {
     auto it = edge_index_.find(EdgeKey{source, destination});
     if (it == edge_index_.end()) return nullptr;
     return &edges_[it->second];
 }
 
-std::vector<const TierEdge*> TierGraph::OutgoingFrom(const UUID& source) const {
+std::vector<const TierEdge*> TierGraph::outgoing_from(
+    const UUID& source) const {
     // Scanned rather than served from an adjacency list: the graph holds one
     // edge per configured link, a deployment has a handful, and a second
     // container would be a second thing to keep consistent with edges_.
@@ -241,14 +242,14 @@ std::vector<const TierEdge*> TierGraph::OutgoingFrom(const UUID& source) const {
     return outgoing;
 }
 
-std::vector<const TierNode*> TierGraph::SlowerNeighbours(
+std::vector<const TierNode*> TierGraph::slower_neighbours(
     const UUID& from) const {
-    const TierNode* source = Node(from);
+    const TierNode* source = node(from);
     if (source == nullptr) return {};
 
     std::vector<const TierNode*> neighbours;
-    for (const TierEdge* edge : OutgoingFrom(from)) {
-        const TierNode* destination = Node(edge->destination);
+    for (const TierEdge* edge : outgoing_from(from)) {
+        const TierNode* destination = node(edge->destination);
         // Strictly slower. Build rejects an edge between equal priorities, so
         // equality cannot reach here on a graph that exists; the comparison
         // stays strict as the statement of what "slower" means rather than as
@@ -261,17 +262,17 @@ std::vector<const TierNode*> TierGraph::SlowerNeighbours(
     return neighbours;
 }
 
-std::vector<const TierNode*> TierGraph::FasterNeighbours(
+std::vector<const TierNode*> TierGraph::faster_neighbours(
     const UUID& from) const {
-    const TierNode* source = Node(from);
+    const TierNode* source = node(from);
     if (source == nullptr) return {};
 
     std::vector<const TierNode*> neighbours;
     // Outgoing, not incoming: onboarding copies out of `from`, so the edge
     // that has to exist is from->faster. A write-once archive that everyone
     // may write to has no way back up, and this is where that shows.
-    for (const TierEdge* edge : OutgoingFrom(from)) {
-        const TierNode* destination = Node(edge->destination);
+    for (const TierEdge* edge : outgoing_from(from)) {
+        const TierNode* destination = node(edge->destination);
         // Strict for the same reason as SlowerNeighbours: Build has already
         // refused the only edge equality could describe.
         if (destination != nullptr &&
@@ -293,7 +294,7 @@ namespace {
  * alternative -- picking the slowest tier that has room -- throws away the
  * intermediate levels a deployment paid for.
  *
- * Holds the shared graph and the config and nothing else. Select() is const,
+ * Holds the shared graph and the config and nothing else. select() is const,
  * touches no per-key state and takes no lock, which is what makes it safe to
  * call from every consumer thread at once and safe for the context callbacks
  * to reach into BlockIndex and the tier usage while they run.
@@ -304,33 +305,33 @@ class NearestNeighbourPolicy final : public TierPlacementPolicy {
                            std::shared_ptr<const TierGraph> graph)
         : config_(config), graph_(std::move(graph)) {}
 
-    std::optional<PlacementDecision> Select(
+    std::optional<PlacementDecision> select(
         const PlacementContext& context) const override {
-        const TierNode* source = graph_->Node(context.source_tiler);
+        const TierNode* source = graph_->node(context.source_tiler);
         if (source == nullptr) return std::nullopt;
 
-        const bool offload = context.direction == MovementDirection::kOffload;
+        const bool offload = context.direction == MovementDirection::OFFLOAD;
         const std::vector<const TierNode*> candidates =
-            offload ? graph_->SlowerNeighbours(context.source_tiler)
-                    : graph_->FasterNeighbours(context.source_tiler);
+            offload ? graph_->slower_neighbours(context.source_tiler)
+                    : graph_->faster_neighbours(context.source_tiler);
 
         for (const TierNode* candidate : candidates) {
             // Checked before the callbacks, which reach into the destination
             // BlockIndex and the tier accounting: there is no point asking
             // about a candidate the direction has already ruled out.
             if (!offload && !candidate->addressable) continue;
-            if (!Admits(context, candidate->tiler_id)) continue;
+            if (!admits_(context, candidate->tiler_id)) continue;
             // The neighbour lists are derived from the edges, so this can
             // only miss if the two ever disagree. Asking anyway keeps the
             // target, the route it travels on and the copy requirements
             // below on one and the same declared edge.
             const TierEdge* edge =
-                graph_->Edge(source->tiler_id, candidate->tiler_id);
+                graph_->edge(source->tiler_id, candidate->tiler_id);
             if (edge == nullptr) continue;
 
             PlacementDecision decision;
             decision.destination_tiler = candidate->tiler_id;
-            decision.kind = KindFor(offload);
+            decision.kind = kind_for_(offload);
             decision.route.kind = decision.kind;
             decision.route.source_tiler = source->tiler_id;
             decision.route.destination_tiler = candidate->tiler_id;
@@ -354,24 +355,24 @@ class NearestNeighbourPolicy final : public TierPlacementPolicy {
     }
 
    private:
-    MovementKind KindFor(bool offload) const {
+    MovementKind kind_for_(bool offload) const {
         // An offload always migrates -- its whole purpose is to free the
         // source. An onboard keeps the slow copy unless the deployment says
         // otherwise, because that copy is usually the durable one.
-        if (offload) return MovementKind::kMigrate;
-        return config_.onboard_keeps_source ? MovementKind::kReplicate
-                                            : MovementKind::kMigrate;
+        if (offload) return MovementKind::MIGRATE;
+        return config_.onboard_keeps_source ? MovementKind::REPLICATE
+                                            : MovementKind::MIGRATE;
     }
 
-    bool Admits(const PlacementContext& context, const UUID& candidate) const {
+    bool admits_(const PlacementContext& context, const UUID& candidate) const {
         // A tier already at the limit is itself about to reclaim; feeding it
         // turns one tier's pressure into two tiers' pressure. The explicit
         // replacement mode is the exception for the slowest tier: admitting
         // here lets its allocation-failure path evict a cold block only when
         // the allocator actually needs room.
         const bool replace_coldest =
-            context.direction == MovementDirection::kOffload &&
-            graph_->IsLowestPriorityTier(candidate) &&
+            context.direction == MovementDirection::OFFLOAD &&
+            graph_->is_lowest_priority_tier(candidate) &&
             config_.lowest_priority_tier_full_policy == "evict_coldest";
         if (!replace_coldest && context.usage_ratio &&
             context.usage_ratio(candidate) >= config_.max_destination_usage) {
@@ -445,7 +446,7 @@ CreateTierPlacementPolicy(const TierPlacementPolicyConfig& config,
     if (!valid) return tl::make_unexpected(valid.error());
     if (graph == nullptr) {
         // Shared and const: the policy is one of several readers of a graph
-        // that is frozen at Build(), and it has no fallback topology to
+        // that is frozen at build(), and it has no fallback topology to
         // derive from priority if the graph is missing.
         LOG(ERROR) << "CreateTierPlacementPolicy needs a tier graph";
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);

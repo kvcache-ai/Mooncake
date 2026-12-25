@@ -127,12 +127,12 @@ struct HeartbeatTask {
     HeartbeatTask() = default;
 
     HeartbeatTask(HeartbeatTaskType type, ParamVariant param)
-        : type_(type), param_(std::move(param)) {}
+        : type(type), param(std::move(param)) {}
 
-    HeartbeatTaskType type_;
-    ParamVariant param_;
+    HeartbeatTaskType type;
+    ParamVariant param;
 };
-YLT_REFL(HeartbeatTask, type_, param_);
+YLT_REFL(HeartbeatTask, type, param);
 
 /**
  * @brief Detailed result for SYNC_SEGMENT_META task.

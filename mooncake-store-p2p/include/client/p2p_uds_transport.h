@@ -24,15 +24,15 @@ class Connection {
     Connection& operator=(const Connection&) = delete;
     Connection(Connection&& other) noexcept;
 
-    int Fd() const { return fd_; }
-    void Close();
+    int fd() const { return fd_; }
+    void close();
 
-    bool SendRegistration(int fd, ShmRegisterRequest& request);
-    bool ReceiveStatus(int& status);
+    bool send_registration(int fd, ShmRegisterRequest& request);
+    bool receive_status(int& status);
 
     // Returns one owned descriptor, or -1 with no descriptors retained.
-    int ReceiveRegistration(ShmRegisterRequest& request) const;
-    void SendStatus(int status) const;
+    int receive_registration(ShmRegisterRequest& request) const;
+    void send_status(int status) const;
 
    private:
     int fd_;
@@ -46,14 +46,14 @@ class Acceptor {
    public:
     using Handler = std::function<void(const Connection&)>;
     ~Acceptor();
-    bool Start(const std::string& name, int backlog, Handler handler);
-    bool Stop();
-    bool Running() const;
-    bool Joinable() const { return thread_.joinable(); }
+    bool start(const std::string& name, int backlog, Handler handler);
+    bool stop();
+    bool running() const;
+    bool joinable() const { return thread_.joinable(); }
 
    private:
-    Connection Accept();
-    void Run(Handler handler);
+    Connection accept_();
+    void run_(Handler handler);
 
     int listener_ = -1;
     mutable std::mutex mutex_;

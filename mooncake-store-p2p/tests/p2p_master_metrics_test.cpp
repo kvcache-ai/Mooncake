@@ -27,7 +27,7 @@ class P2PMasterMetricsTest : public ::testing::Test {
 TEST_F(P2PMasterMetricsTest,
        StatusHttpServerInitializesComponentInfoWithoutMasterService) {
     P2PStatusHttpServer server(/*port=*/0);
-    server.Start();
+    server.start();
 
     const auto text = P2PMasterMetricManager::instance().serialize_metrics();
     EXPECT_NE(
@@ -38,7 +38,7 @@ TEST_F(P2PMasterMetricsTest,
         std::string::npos);
     EXPECT_NE(text.find("architecture=\"p2p\""), std::string::npos);
 
-    server.Stop();
+    server.stop();
 }
 
 TEST_F(P2PMasterMetricsTest, CountersAndResetTest) {
@@ -175,10 +175,10 @@ TEST_F(P2PMasterMetricsTest, ResetClearsClusterMetrics) {
 
     ClientMetricSnapshot first;
     first.total_request.get_requests = 4;
-    metrics.UpdateClientMetrics({1, 1}, first);  // adds 4
+    metrics.update_client_metrics({1, 1}, first);  // adds 4
     ClientMetricSnapshot second;
     second.total_request.get_requests = 9;
-    metrics.UpdateClientMetrics({1, 1}, second);  // total 9
+    metrics.update_client_metrics({1, 1}, second);  // total 9
     EXPECT_NE(P2PMasterMetricManager::instance().serialize_metrics().find(
                   "master_cluster_total_get_requests 9\n"),
               std::string::npos);
@@ -191,7 +191,7 @@ TEST_F(P2PMasterMetricsTest, ResetClearsClusterMetrics) {
 
     // Reset must also drop the per-client baselines: the same snapshot is
     // added in full again (fresh join), not applied as a zero delta.
-    metrics.UpdateClientMetrics({1, 1}, second);
+    metrics.update_client_metrics({1, 1}, second);
     EXPECT_NE(P2PMasterMetricManager::instance().serialize_metrics().find(
                   "master_cluster_total_get_requests 9\n"),
               std::string::npos);

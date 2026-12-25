@@ -140,6 +140,7 @@
 - **Module-specific rules.** Follow the files of the module being changed:
   `mooncake-store/AGENTS.md` (random numbers only through `include/random.h`;
   host ID rules), `docs/AGENTS.md`, and TENT's metrics and testing docs.
+  Before modifying `mooncake-store-p2p/`, read `mooncake-store-p2p/AGENTS.md`.
 - **Documentation and RFCs.** Changes to user-visible behavior (configuration,
   interfaces, command line, metrics) come with matching updates to `docs/`. When
   the implementation differs from what an RFC promised, change the RFC or the

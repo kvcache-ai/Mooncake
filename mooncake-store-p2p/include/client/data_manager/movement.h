@@ -31,14 +31,14 @@ namespace mooncake {
 
 /**
  * @enum MovementKind
- * @brief kReplicate keeps the source, kMigrate removes it once the destination
+ * @brief REPLICATE keeps the source, MIGRATE removes it once the destination
  *        is visible. There is deliberately no kEvict: reclaiming space is a
  *        tiler-local operation owned by that tiler's EvictEngine, not a
  *        cross-tier command that travels through this pipeline.
  */
 enum class MovementKind : uint8_t {
-    kReplicate,
-    kMigrate,
+    REPLICATE,
+    MIGRATE,
 };
 
 const char* ToString(MovementKind kind);
@@ -50,8 +50,8 @@ const char* ToString(MovementKind kind);
  *        batch delay the reclamation a writer is blocked on.
  */
 enum class MovementPriority : uint8_t {
-    kForeground,
-    kBackground,
+    FOREGROUND,
+    BACKGROUND,
 };
 
 const char* ToString(MovementPriority priority);
@@ -65,11 +65,11 @@ const char* ToString(MovementPriority priority);
  * one), and they queue, batch and throttle independently.
  */
 struct MovementRoute {
-    MovementKind kind = MovementKind::kReplicate;
+    MovementKind kind = MovementKind::REPLICATE;
     UUID source_tiler{0, 0};
     UUID destination_tiler{0, 0};
-    CopyDomain source_domain = CopyDomain::kOpaque;
-    CopyDomain destination_domain = CopyDomain::kOpaque;
+    CopyDomain source_domain = CopyDomain::OPAQUE;
+    CopyDomain destination_domain = CopyDomain::OPAQUE;
     bool operator==(const MovementRoute&) const = default;
 };
 
@@ -88,7 +88,7 @@ std::string ToLabel(const MovementRoute& route);
  * the queue, not inside it, so a test can build and compare requests freely.
  */
 struct MovementRequest {
-    MovementKind kind = MovementKind::kReplicate;
+    MovementKind kind = MovementKind::REPLICATE;
     std::string key;
 
     /**
@@ -111,7 +111,7 @@ struct MovementRequest {
 
     MovementRoute route;
     size_t length = 0;
-    MovementPriority priority = MovementPriority::kBackground;
+    MovementPriority priority = MovementPriority::BACKGROUND;
     std::optional<Clock::time_point> deadline;
 
     /** How many times this request has already been retried. */

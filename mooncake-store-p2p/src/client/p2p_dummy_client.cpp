@@ -28,7 +28,7 @@ using RpcPool = coro_io::client_pool<coro_rpc::coro_rpc_client>;
 
 // Setup, heartbeat and teardown must work even when disconnected.
 template <auto ServiceMethod, typename ReturnType, typename... Args>
-tl::expected<ReturnType, ErrorCode> invoke_rpc_via(
+tl::expected<ReturnType, ErrorCode> InvokeRpcVia(
     const std::shared_ptr<RpcPool>& pool, Args&&... args) {
     if (!pool) {
         LOG(ERROR) << "Dummy Client has no RPC connection pool";
@@ -59,19 +59,19 @@ tl::expected<ReturnType, ErrorCode> invoke_rpc_via(
 }  // namespace
 
 template <auto ServiceMethod, typename ReturnType, typename... Args>
-tl::expected<ReturnType, ErrorCode> DummyClient::invoke_rpc(Args&&... args) {
+tl::expected<ReturnType, ErrorCode> DummyClient::invoke_rpc_(Args&&... args) {
     if (!connected_) {
         LOG(ERROR) << "Dummy Client not connected";
         return tl::make_unexpected(ErrorCode::RPC_FAIL);
     }
-    return invoke_rpc_via<ServiceMethod, ReturnType>(
-        client_accessor_.GetClientPool(), std::forward<Args>(args)...);
+    return InvokeRpcVia<ServiceMethod, ReturnType>(
+        client_accessor_.get_client_pool(), std::forward<Args>(args)...);
 }
 
 template <auto ServiceMethod, typename ResultType, typename... Args>
-std::vector<tl::expected<ResultType, ErrorCode>> DummyClient::invoke_batch_rpc(
+std::vector<tl::expected<ResultType, ErrorCode>> DummyClient::invoke_batch_rpc_(
     size_t input_size, Args&&... args) {
-    auto pool = client_accessor_.GetClientPool();
+    auto pool = client_accessor_.get_client_pool();
     if (!pool || !connected_) {
         LOG(ERROR) << "Dummy Client not connected";
         std::vector<tl::expected<ResultType, ErrorCode>> error_results;
@@ -112,7 +112,7 @@ std::vector<tl::expected<ResultType, ErrorCode>> DummyClient::invoke_batch_rpc(
         }());
 }
 
-DummyClient::DummyClient() : client_id_(generate_uuid()) {
+DummyClient::DummyClient() : client_id_(GenerateUuid()) {
     // Initialize logging severity (leave as before)
     mooncake::init_ylt_log_level();
     // Initialize client pools
@@ -122,26 +122,25 @@ DummyClient::DummyClient() : client_id_(generate_uuid()) {
             pool_conf);
 }
 
-DummyClient::~DummyClient() { tearDownAll(); }
+DummyClient::~DummyClient() { tear_down_all(); }
 
-ErrorCode DummyClient::connect(const std::string& server_address) {
+ErrorCode DummyClient::connect_(const std::string& server_address) {
     ScopedVLogTimer timer(1, "DummyClient::Connect");
-    timer.LogRequest("real_client_addr=", server_address);
+    timer.log_request("real_client_addr=", server_address);
 
     MutexLocker lock(&connect_mutex_);
     if (client_addr_param_ != server_address) {
         // WARNING: The existing client pool cannot be erased. So if there are a
         // lot of different addresses, there will be resource leak problems.
         auto client_pool = client_pools_->at(server_address);
-        client_accessor_.SetClientPool(client_pool);
+        client_accessor_.set_client_pool(client_pool);
         client_addr_param_ = server_address;
     }
-    auto pool = client_accessor_.GetClientPool();
+    auto pool = client_accessor_.get_client_pool();
     auto result =
-        invoke_rpc_via<&RealClient::service_ready_internal, DeploymentMode>(
-            pool);
+        InvokeRpcVia<&RealClient::service_ready_internal, DeploymentMode>(pool);
     if (!result.has_value()) {
-        timer.LogResponse("error_code=", result.error());
+        timer.log_response("error_code=", result.error());
         return result.error();
     }
     if (result.value() != DeploymentMode::P2P) {
@@ -150,20 +149,20 @@ ErrorCode DummyClient::connect(const std::string& server_address) {
         return ErrorCode::INVALID_PARAMS;
     }
     deployment_mode_ = result.value();
-    timer.LogResponse("error_code=", ErrorCode::OK);
+    timer.log_response("error_code=", ErrorCode::OK);
     connected_ = true;
     return ErrorCode::OK;
 }
 
-int DummyClient::register_shm_via_ipc(const ShmHelper::ShmSegment* shm,
-                                      bool is_local) {
+int DummyClient::register_shm_via_ipc_(const ShmHelper::ShmSegment* shm,
+                                       bool is_local) {
     if (shm->fd < 0) {
         LOG(ERROR) << "Invalid shm_fd during IPC registration";
         return -1;
     }
 
     auto connection = p2p_uds::Connect(ipc_socket_path_);
-    if (connection.Fd() < 0) return -1;
+    if (connection.fd() < 0) return -1;
 
     ShmRegisterRequest req;
     req.client_id_first = client_id_.first;
@@ -173,8 +172,8 @@ int DummyClient::register_shm_via_ipc(const ShmHelper::ShmSegment* shm,
     req.is_local_buffer = is_local;
 
     int status = -1;
-    if (!connection.SendRegistration(shm->fd, req) ||
-        !connection.ReceiveStatus(status)) {
+    if (!connection.send_registration(shm->fd, req) ||
+        !connection.receive_status(status)) {
         return -1;
     }
 
@@ -194,7 +193,7 @@ int DummyClient::setup(DummyClientConfig& config) {
         LOG(ERROR) << "DummyClient is already initialized";
         return -1;
     }
-    ErrorCode err = connect(config.real_client_addr);
+    ErrorCode err = connect_(config.real_client_addr);
     if (err != ErrorCode::OK) {
         LOG(ERROR) << "Failed to connect to real client";
         connected_ = false;
@@ -203,7 +202,7 @@ int DummyClient::setup(DummyClientConfig& config) {
     }
 
     ipc_socket_path_ = config.ipc_socket_path;
-    shm_helper_ = ShmHelper::getInstance();
+    shm_helper_ = ShmHelper::get_instance();
     std::shared_ptr<ShmHelper::ShmSegment> local_buffer_shm;
     if (config.local_buffer_size > 0) {
         void* base_addr = nullptr;
@@ -226,7 +225,7 @@ int DummyClient::setup(DummyClientConfig& config) {
             return -1;
         }
 
-        if (register_shm_via_ipc(local_buffer_shm.get(), true) != 0) {
+        if (register_shm_via_ipc_(local_buffer_shm.get(), true) != 0) {
             LOG(ERROR) << "Failed to register SHM via IPC";
             // A lost IPC reply can leave a mapping on Real despite a failed
             // call.
@@ -246,17 +245,17 @@ int DummyClient::setup(DummyClientConfig& config) {
     ping_running_ = true;
     try {
         if (config.dummy_heartbeat_rpc_port == 0) {
-            heartbeat_pool_ = client_accessor_.GetClientPool();
+            heartbeat_pool_ = client_accessor_.get_client_pool();
         } else {
             const auto address = buildHostNameWithPort(
                 getHostNameWithoutPort(config.real_client_addr),
                 config.dummy_heartbeat_rpc_port);
             heartbeat_pool_ = RpcPool::create(address);
         }
-        ping_thread_ = std::thread([this] { ping_thread_main(); });
+        ping_thread_ = std::thread([this] { ping_thread_main_(); });
     } catch (const std::exception& e) {
         LOG(ERROR) << "Failed to start Dummy heartbeat: " << e.what();
-        if (tearDownAll() != 0) {
+        if (tear_down_all() != 0) {
             LOG(ERROR) << "Failed to roll back Dummy heartbeat startup";
         }
         if (local_buffer_shm) {
@@ -268,7 +267,7 @@ int DummyClient::setup(DummyClientConfig& config) {
     return 0;
 }
 
-int DummyClient::tearDownAll() {
+int DummyClient::tear_down_all() {
     // Stop and join the heartbeat before unmapping so it cannot re-register
     // SHM.
     if (!ping_running_.exchange(false)) {
@@ -286,12 +285,12 @@ int DummyClient::tearDownAll() {
 
 int64_t DummyClient::unregister_shm() {
     std::lock_guard lock(shm_mutex_);
-    auto result = invoke_rpc_via<&RealClient::unmap_shm_internal, void>(
-        client_accessor_.GetClientPool(), client_id_);
+    auto result = InvokeRpcVia<&RealClient::unmap_shm_internal, void>(
+        client_accessor_.get_client_pool(), client_id_);
     if (!result) {
         LOG(ERROR) << "Failed to unmap DummyClient SHM: " << result.error();
     }
-    return to_py_ret(result);
+    return ToPyRet(result);
 }
 
 // Dummy only register buffer within the shared memory region
@@ -320,7 +319,7 @@ int DummyClient::register_buffer(void* buffer, size_t size) {
 
     // If this shm is not registered with RealClient yet, do it now
     if (!shm->registered) {
-        if (register_shm_via_ipc(shm.get(), shm->is_local) != 0) {
+        if (register_shm_via_ipc_(shm.get(), shm->is_local) != 0) {
             LOG(ERROR) << "Failed to implicitly register new SHM via IPC";
             return -1;
         }
@@ -350,7 +349,7 @@ int DummyClient::unregister_buffer(void* buffer) {
         LOG(ERROR) << "Invalid buffer address for unregistration";
         return -1;
     }
-    auto ret = invoke_rpc<&RealClient::unregister_shm_buffer_internal, void>(
+    auto ret = invoke_rpc_<&RealClient::unregister_shm_buffer_internal, void>(
         reinterpret_cast<uint64_t>(buffer), client_id_);
     // Real owns cleanup after detachment (INTERNAL_ERROR) or has no such
     // mapping (INVALID_PARAMS). An unconfirmed RPC must remain retryable.
@@ -362,7 +361,7 @@ int DummyClient::unregister_buffer(void* buffer) {
         LOG(ERROR) << "Failed to unregister SHM, addr=" << buffer
                    << ", error=" << ret.error();
     }
-    return to_py_ret(ret);
+    return ToPyRet(ret);
 }
 
 uint64_t DummyClient::alloc_from_mem_pool(size_t size) {
@@ -381,63 +380,62 @@ uint64_t DummyClient::alloc_from_mem_pool(size_t size) {
 
 int DummyClient::put(const std::string& key, std::span<const char> value,
                      const std::optional<WriteConfig>& config) {
-    return to_py_ret(invoke_rpc<&RealClient::put_dummy_helper, void>(
+    return ToPyRet(invoke_rpc_<&RealClient::put_dummy_helper, void>(
         key, value, config, client_id_));
 }
 
 int DummyClient::put_batch(const std::vector<std::string>& keys,
                            const std::vector<std::span<const char>>& values,
                            const std::optional<WriteConfig>& config) {
-    return to_py_ret(invoke_rpc<&RealClient::put_batch_dummy_helper, void>(
+    return ToPyRet(invoke_rpc_<&RealClient::put_batch_dummy_helper, void>(
         keys, values, config, client_id_));
 }
 
 int DummyClient::put_parts(const std::string& key,
                            std::vector<std::span<const char>> values,
                            const std::optional<WriteConfig>& config) {
-    return to_py_ret(invoke_rpc<&RealClient::put_parts_dummy_helper, void>(
+    return ToPyRet(invoke_rpc_<&RealClient::put_parts_dummy_helper, void>(
         key, values, config, client_id_));
 }
 
 int DummyClient::remove(const std::string& key, bool force) {
-    return to_py_ret(
-        invoke_rpc<&RealClient::remove_internal, void>(key, force));
+    return ToPyRet(invoke_rpc_<&RealClient::remove_internal, void>(key, force));
 }
 
-long DummyClient::removeByRegex(const std::string& str, bool force) {
-    return to_py_ret(
-        invoke_rpc<&RealClient::removeByRegex_internal, long>(str, force));
+long DummyClient::remove_by_regex(const std::string& str, bool force) {
+    return ToPyRet(
+        invoke_rpc_<&RealClient::remove_by_regex_internal, long>(str, force));
 }
 
-long DummyClient::removeAll(bool force) {
-    return to_py_ret(
-        invoke_rpc<&RealClient::removeAll_internal, int64_t>(force));
+long DummyClient::remove_all(bool force) {
+    return ToPyRet(
+        invoke_rpc_<&RealClient::remove_all_internal, int64_t>(force));
 }
 
-long DummyClient::removeAllLocal() {
-    return to_py_ret(
-        invoke_rpc<&RealClient::removeAllLocal_internal, int64_t>());
+long DummyClient::remove_all_local() {
+    return ToPyRet(
+        invoke_rpc_<&RealClient::remove_all_local_internal, int64_t>());
 }
 
-int DummyClient::removeLocal(const std::string& key) {
-    return to_py_ret(invoke_rpc<&RealClient::removeLocal_internal, void>(key));
+int DummyClient::remove_local(const std::string& key) {
+    return ToPyRet(invoke_rpc_<&RealClient::remove_local_internal, void>(key));
 }
 
-int DummyClient::isExist(const std::string& key) {
-    auto result = invoke_rpc<&RealClient::isExist_internal, bool>(key);
+int DummyClient::is_exist(const std::string& key) {
+    auto result = invoke_rpc_<&RealClient::is_exist_internal, bool>(key);
 
     if (result.has_value()) {
         return *result ? 1 : 0;  // 1 if exists, 0 if not
     } else {
-        return toInt(result.error());
+        return ToInt(result.error());
     }
 }
 
-std::vector<int> DummyClient::batchIsExist(
+std::vector<int> DummyClient::batch_is_exist(
     const std::vector<std::string>& keys) {
     auto internal_results =
-        invoke_batch_rpc<&RealClient::batchIsExist_internal, bool>(keys.size(),
-                                                                   keys);
+        invoke_batch_rpc_<&RealClient::batch_is_exist_internal, bool>(
+            keys.size(), keys);
     std::vector<int> results;
     results.reserve(internal_results.size());
 
@@ -445,7 +443,7 @@ std::vector<int> DummyClient::batchIsExist(
         if (result.has_value()) {
             results.push_back(result.value() ? 1 : 0);
         } else {
-            LOG(ERROR) << "Batch isExist failed: " << toString(result.error());
+            LOG(ERROR) << "Batch isExist failed: " << ToString(result.error());
             results.push_back(-1);
         }
     }
@@ -453,8 +451,8 @@ std::vector<int> DummyClient::batchIsExist(
     return results;
 }
 
-int64_t DummyClient::getSize(const std::string& key) {
-    return to_py_ret(invoke_rpc<&RealClient::getSize_internal, int64_t>(key));
+int64_t DummyClient::get_size(const std::string& key) {
+    return ToPyRet(invoke_rpc_<&RealClient::get_size_internal, int64_t>(key));
 }
 
 std::shared_ptr<BufferHandle> DummyClient::get_buffer(
@@ -465,15 +463,15 @@ std::shared_ptr<BufferHandle> DummyClient::get_buffer(
 
 tl::expected<std::string, ErrorCode> DummyClient::get(
     const std::string& key, const std::optional<ReadConfig>& config) {
-    return invoke_rpc<&RealClient::get_dummy_helper, std::string>(key, config,
-                                                                  client_id_);
+    return invoke_rpc_<&RealClient::get_dummy_helper, std::string>(key, config,
+                                                                   client_id_);
 }
 
 std::vector<tl::expected<std::string, ErrorCode>> DummyClient::get_batch(
     const std::vector<std::string>& keys,
     const std::optional<ReadConfig>& config) {
     if (keys.empty()) return {};
-    return invoke_batch_rpc<&RealClient::get_batch_dummy_helper, std::string>(
+    return invoke_batch_rpc_<&RealClient::get_batch_dummy_helper, std::string>(
         keys.size(), keys, config, client_id_);
 }
 
@@ -489,14 +487,14 @@ int64_t DummyClient::get_into(const std::string& key, void* buffer, size_t size,
     if (results.size() != 1) {
         LOG(ERROR) << "Unexpected get_into result count, key=" << key
                    << ", count=" << results.size();
-        return toInt(ErrorCode::RPC_FAIL);
+        return ToInt(ErrorCode::RPC_FAIL);
     }
 
     const int64_t bytes_read = results.front();
     if (std::cmp_greater(bytes_read, size)) {
         LOG(ERROR) << "get_into result exceeds capacity, key=" << key
                    << ", bytes_read=" << bytes_read << ", capacity=" << size;
-        return toInt(ErrorCode::RPC_FAIL);
+        return ToInt(ErrorCode::RPC_FAIL);
     }
     return bytes_read;
 }
@@ -519,13 +517,13 @@ std::vector<int> DummyClient::batch_put_from(
         buffers.push_back(reinterpret_cast<uint64_t>(ptr));
     }
     auto internal_results =
-        invoke_batch_rpc<&RealClient::batch_put_from_dummy_helper, void>(
+        invoke_batch_rpc_<&RealClient::batch_put_from_dummy_helper, void>(
             keys.size(), keys, buffers, sizes, config, client_id_);
     std::vector<int> results;
     results.reserve(internal_results.size());
 
     for (const auto& result : internal_results) {
-        results.push_back(to_py_ret(result));
+        results.push_back(ToPyRet(result));
     }
 
     return results;
@@ -535,7 +533,7 @@ int DummyClient::put_from(const std::string& key, void* buffer, size_t size,
                           const std::optional<WriteConfig>& config) {
     if (size == 0) {
         LOG(ERROR) << "Empty put_from buffer, key=" << key;
-        return toInt(ErrorCode::INVALID_PARAMS);
+        return ToInt(ErrorCode::INVALID_PARAMS);
     }
 
     auto results = batch_put_from({key}, {buffer}, {size}, config);
@@ -558,13 +556,13 @@ std::vector<int64_t> DummyClient::batch_get_into(
         buffers.push_back(reinterpret_cast<uint64_t>(ptr));
     }
     auto internal_results =
-        invoke_batch_rpc<&RealClient::batch_get_into_dummy_helper, int64_t>(
+        invoke_batch_rpc_<&RealClient::batch_get_into_dummy_helper, int64_t>(
             keys.size(), keys, buffers, sizes, config, client_id_);
     std::vector<int64_t> results;
     results.reserve(internal_results.size());
 
     for (const auto& result : internal_results) {
-        results.push_back(to_py_ret(result));
+        results.push_back(ToPyRet(result));
     }
 
     return results;
@@ -598,11 +596,11 @@ std::map<std::string, std::vector<ObjectDescriptor>>
 DummyClient::batch_get_replica_desc(const std::vector<std::string>& keys) {
     std::map<std::string, std::vector<ObjectDescriptor>> replica_list_map = {};
     auto batch_result =
-        invoke_rpc<&RealClient::batch_get_replica_desc,
-                   std::map<std::string, std::vector<ObjectDescriptor>>>(keys);
+        invoke_rpc_<&RealClient::batch_get_replica_desc,
+                    std::map<std::string, std::vector<ObjectDescriptor>>>(keys);
     if (!batch_result.has_value()) {
         LOG(ERROR) << "Batch get replica failed."
-                   << "Error is: " << toString(batch_result.error());
+                   << "Error is: " << ToString(batch_result.error());
         return replica_list_map;
     }
     replica_list_map = std::move(batch_result.value());
@@ -612,22 +610,22 @@ DummyClient::batch_get_replica_desc(const std::vector<std::string>& keys) {
 std::vector<ObjectDescriptor> DummyClient::get_replica_desc(
     const std::string& key) {
     std::vector<ObjectDescriptor> replica_list = {};
-    auto result = invoke_rpc<&RealClient::get_replica_desc,
-                             std::vector<ObjectDescriptor>>(key);
+    auto result = invoke_rpc_<&RealClient::get_replica_desc,
+                              std::vector<ObjectDescriptor>>(key);
     if (!result.has_value()) {
         LOG(ERROR) << "Get replica failed for key: " << key
-                   << " with error: " << toString(result.error());
+                   << " with error: " << ToString(result.error());
         return replica_list;
     }
     replica_list = std::move(result.value());
     return replica_list;
 }
 
-bool DummyClient::reregister_all_shms() {
+bool DummyClient::reregister_all_shms_() {
     std::lock_guard lock(shm_mutex_);
     bool all_registered = true;
     for (const auto& shm_ptr : shm_helper_->get_registered_snapshot()) {
-        if (register_shm_via_ipc(shm_ptr.get(), shm_ptr->is_local) != 0) {
+        if (register_shm_via_ipc_(shm_ptr.get(), shm_ptr->is_local) != 0) {
             LOG(WARNING) << "Failed to re-register shared memory: "
                          << shm_ptr->name;
             all_registered = false;
@@ -637,7 +635,7 @@ bool DummyClient::reregister_all_shms() {
     return all_registered;
 }
 
-void DummyClient::ping_thread_main() {
+void DummyClient::ping_thread_main_() {
     const int max_ping_fail_count = 3;
     const int success_ping_interval_ms = 1000;
     const int fail_ping_interval_ms = 1000;
@@ -647,7 +645,7 @@ void DummyClient::ping_thread_main() {
 
     while (ping_running_) {
         auto ping_result =
-            invoke_rpc_via<&RealClient::ping, DummyHeartbeatResponse>(
+            InvokeRpcVia<&RealClient::ping, DummyHeartbeatResponse>(
                 heartbeat_pool_, client_id_);
         if (!ping_result) {
             LOG(ERROR) << "RealClient heartbeat failed: "
@@ -673,7 +671,7 @@ void DummyClient::ping_thread_main() {
                          << resp.mapped_shm_count << ", expected=" << registered
                          << ", client_status=" << resp.status
                          << "), re-registering all shms";
-            if (reregister_all_shms()) {
+            if (reregister_all_shms_()) {
                 ping_fail_count = 0;
                 std::this_thread::sleep_for(
                     std::chrono::milliseconds(success_ping_interval_ms));
@@ -695,7 +693,7 @@ void DummyClient::ping_thread_main() {
             // Reconnection Loop
             while (ping_running_) {
                 auto check_rpc =
-                    invoke_rpc_via<&RealClient::ping, DummyHeartbeatResponse>(
+                    InvokeRpcVia<&RealClient::ping, DummyHeartbeatResponse>(
                         heartbeat_pool_, client_id_);
                 if (!check_rpc) {
                     LOG(ERROR) << "RealClient reconnect ping failed: "
@@ -709,7 +707,7 @@ void DummyClient::ping_thread_main() {
                     ping_fail_count = 0;
                     connected_ = true;
                     break;
-                } else if (!reregister_all_shms()) {
+                } else if (!reregister_all_shms_()) {
                     LOG(ERROR) << "Failed to restore RealClient SHM mappings";
                 }
 

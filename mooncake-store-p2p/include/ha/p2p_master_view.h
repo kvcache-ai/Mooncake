@@ -18,32 +18,33 @@ class P2PMasterView {
    public:
     virtual ~P2PMasterView() = default;
 
-    virtual void ElectLeader(const std::string& master_address,
-                             ViewVersionId& version, EtcdLeaseId& lease_id) = 0;
-    virtual void KeepLeader(EtcdLeaseId lease_id) = 0;
-    virtual void CancelKeepAlive(EtcdLeaseId lease_id) = 0;
-    virtual void SetShouldElect(std::function<bool()> should_elect) {}
+    virtual void elect_leader(const std::string& master_address,
+                              ViewVersionId& version,
+                              EtcdLeaseId& lease_id) = 0;
+    virtual void keep_leader(EtcdLeaseId lease_id) = 0;
+    virtual void cancel_keep_alive(EtcdLeaseId lease_id) = 0;
+    virtual void set_should_elect(std::function<bool()> should_elect) {}
     // The etcd view currently inherits this no-op; it does not cancel a
     // blocking etcd election or watch.
-    virtual void CancelElection() {}
-    virtual ErrorCode ReleaseLeader() { return ErrorCode::OK; }
-    virtual int GetLeaderLeaseTTLSeconds() const = 0;
-    virtual ErrorCode GetMasterView(std::string& master_address,
-                                    ViewVersionId& version) = 0;
+    virtual void cancel_election() {}
+    virtual ErrorCode release_leader() { return ErrorCode::OK; }
+    virtual int get_leader_lease_ttl_seconds() const = 0;
+    virtual ErrorCode get_master_view(std::string& master_address,
+                                      ViewVersionId& version) = 0;
 };
 
 class P2PEtcdMasterView final : public P2PMasterView {
    public:
     explicit P2PEtcdMasterView(std::string_view cluster_id);
 
-    ErrorCode Connect(const std::string& etcd_endpoints);
-    void ElectLeader(const std::string& master_address, ViewVersionId& version,
-                     EtcdLeaseId& lease_id) override;
-    void KeepLeader(EtcdLeaseId lease_id) override;
-    void CancelKeepAlive(EtcdLeaseId lease_id) override;
-    int GetLeaderLeaseTTLSeconds() const override;
-    ErrorCode GetMasterView(std::string& master_address,
-                            ViewVersionId& version) override;
+    ErrorCode connect(const std::string& etcd_endpoints);
+    void elect_leader(const std::string& master_address, ViewVersionId& version,
+                      EtcdLeaseId& lease_id) override;
+    void keep_leader(EtcdLeaseId lease_id) override;
+    void cancel_keep_alive(EtcdLeaseId lease_id) override;
+    int get_leader_lease_ttl_seconds() const override;
+    ErrorCode get_master_view(std::string& master_address,
+                              ViewVersionId& version) override;
 
    private:
     std::string master_view_key_;
@@ -59,17 +60,17 @@ class P2PRedisMasterView final : public P2PMasterView {
                        const std::string& username = "",
                        const std::string& instance_id = "");
 
-    ErrorCode Connect();
-    void ElectLeader(const std::string& master_address, ViewVersionId& version,
-                     EtcdLeaseId& lease_id) override;
-    void KeepLeader(EtcdLeaseId lease_id) override;
-    void CancelKeepAlive(EtcdLeaseId lease_id) override;
-    void SetShouldElect(std::function<bool()> should_elect) override;
-    void CancelElection() override;
-    ErrorCode ReleaseLeader() override;
-    int GetLeaderLeaseTTLSeconds() const override;
-    ErrorCode GetMasterView(std::string& master_address,
-                            ViewVersionId& version) override;
+    ErrorCode connect();
+    void elect_leader(const std::string& master_address, ViewVersionId& version,
+                      EtcdLeaseId& lease_id) override;
+    void keep_leader(EtcdLeaseId lease_id) override;
+    void cancel_keep_alive(EtcdLeaseId lease_id) override;
+    void set_should_elect(std::function<bool()> should_elect) override;
+    void cancel_election() override;
+    ErrorCode release_leader() override;
+    int get_leader_lease_ttl_seconds() const override;
+    ErrorCode get_master_view(std::string& master_address,
+                              ViewVersionId& version) override;
 
    private:
     RedisElectionHelper redis_election_helper_;

@@ -22,9 +22,10 @@ enum class OpLogStoreType {
 };
 
 #ifdef STORE_USE_ETCD
-static constexpr OpLogStoreType kDefaultOpLogStoreType = OpLogStoreType::ETCD;
+static constexpr OpLogStoreType DEFAULT_OP_LOG_STORE_TYPE =
+    OpLogStoreType::ETCD;
 #else
-static constexpr OpLogStoreType kDefaultOpLogStoreType =
+static constexpr OpLogStoreType DEFAULT_OP_LOG_STORE_TYPE =
     OpLogStoreType::LOCAL_FS;
 #endif
 
@@ -43,7 +44,7 @@ inline OpLogStoreType ParseOpLogStoreType(const std::string& type_str) {
     if (lower == "redis") {
         return OpLogStoreType::REDIS;
     }
-    return kDefaultOpLogStoreType;
+    return DEFAULT_OP_LOG_STORE_TYPE;
 }
 
 inline std::string OpLogStoreTypeToString(OpLogStoreType type) {
@@ -59,8 +60,8 @@ inline std::string OpLogStoreTypeToString(OpLogStoreType type) {
 }
 
 // Default configuration values for LocalFS OpLog store
-static constexpr const char* kDefaultOpLogRootDir = "/tmp/mooncake_oplog";
-static constexpr int kDefaultOpLogPollIntervalMs = 1000;
+static constexpr const char* DEFAULT_OP_LOG_ROOT_DIR = "/tmp/mooncake_oplog";
+static constexpr int DEFAULT_OP_LOG_POLL_INTERVAL_MS = 1000;
 
 class OpLogStoreFactory {
    public:
@@ -72,15 +73,15 @@ class OpLogStoreFactory {
      * Returns nullptr if the requested backend is unavailable or
      * initialization fails.
      */
-    static std::unique_ptr<OpLogStore> Create(
+    static std::unique_ptr<OpLogStore> create(
         OpLogStoreType type, const std::string& cluster_id, OpLogStoreRole role,
-        const std::string& oplog_root_dir = kDefaultOpLogRootDir,
-        int poll_interval_ms = kDefaultOpLogPollIntervalMs,
+        const std::string& oplog_root_dir = DEFAULT_OP_LOG_ROOT_DIR,
+        int poll_interval_ms = DEFAULT_OP_LOG_POLL_INTERVAL_MS,
         const std::string& password = "", const std::string& username = "",
         int db_index = 0, size_t async_queue_max_entries = 100000,
         const std::string& async_queue_overflow_mode = "reject",
         size_t best_effort_max_retries = 3,
-        size_t async_write_batch_size = kDefaultRedisOpLogWriteBatchSize);
+        size_t async_write_batch_size = DEFAULT_REDIS_OP_LOG_WRITE_BATCH_SIZE);
 };
 
 }  // namespace mooncake

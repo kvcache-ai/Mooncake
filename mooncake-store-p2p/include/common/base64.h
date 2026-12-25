@@ -9,7 +9,7 @@ namespace base64 {
 // Base64 encoding for binary payload.
 // JsonCpp treats strings as UTF-8, so we must encode binary data.
 inline std::string Encode(const std::string& data) {
-    static const char base64_chars[] =
+    static const char BASE64_CHARS[] =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
     std::string result;
@@ -26,10 +26,10 @@ inline std::string Encode(const std::string& data) {
 
         uint32_t triple = (octet_a << 16) | (octet_b << 8) | octet_c;
 
-        result.push_back(base64_chars[(triple >> 18) & 0x3F]);
-        result.push_back(base64_chars[(triple >> 12) & 0x3F]);
-        result.push_back(base64_chars[(triple >> 6) & 0x3F]);
-        result.push_back(base64_chars[triple & 0x3F]);
+        result.push_back(BASE64_CHARS[(triple >> 18) & 0x3F]);
+        result.push_back(BASE64_CHARS[(triple >> 12) & 0x3F]);
+        result.push_back(BASE64_CHARS[(triple >> 6) & 0x3F]);
+        result.push_back(BASE64_CHARS[triple & 0x3F]);
     }
 
     // Handle remaining bytes
@@ -42,9 +42,9 @@ inline std::string Encode(const std::string& data) {
 
         uint32_t triple = (octet_a << 16) | (octet_b << 8) | octet_c;
 
-        result.push_back(base64_chars[(triple >> 18) & 0x3F]);
-        result.push_back(base64_chars[(triple >> 12) & 0x3F]);
-        result.push_back((remaining > 1) ? base64_chars[(triple >> 6) & 0x3F]
+        result.push_back(BASE64_CHARS[(triple >> 18) & 0x3F]);
+        result.push_back(BASE64_CHARS[(triple >> 12) & 0x3F]);
+        result.push_back((remaining > 1) ? BASE64_CHARS[(triple >> 6) & 0x3F]
                                          : '=');
         result.push_back('=');
     }
@@ -54,7 +54,7 @@ inline std::string Encode(const std::string& data) {
 
 // Base64 decoding for binary payload.
 inline std::string Decode(const std::string& encoded) {
-    static const unsigned char decode_table[256] = {
+    static const unsigned char DECODE_TABLE[256] = {
         64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
         64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
         64, 64, 64, 64, 64, 64, 64, 62, 64, 64, 64, 63, 52, 53, 54, 55, 56, 57,
@@ -85,20 +85,20 @@ inline std::string Decode(const std::string& encoded) {
         if (i >= encoded.size()) break;
 
         uint32_t sextet_a =
-            decode_table[static_cast<unsigned char>(encoded[i++])];
+            DECODE_TABLE[static_cast<unsigned char>(encoded[i++])];
         if (i >= encoded.size() || sextet_a == 64) break;
 
         uint32_t sextet_b =
-            decode_table[static_cast<unsigned char>(encoded[i++])];
+            DECODE_TABLE[static_cast<unsigned char>(encoded[i++])];
         if (sextet_b == 64) break;
 
         uint32_t sextet_c =
             (i < encoded.size())
-                ? decode_table[static_cast<unsigned char>(encoded[i++])]
+                ? DECODE_TABLE[static_cast<unsigned char>(encoded[i++])]
                 : 64;
         uint32_t sextet_d =
             (i < encoded.size())
-                ? decode_table[static_cast<unsigned char>(encoded[i++])]
+                ? DECODE_TABLE[static_cast<unsigned char>(encoded[i++])]
                 : 64;
 
         uint32_t triple = (sextet_a << 18) | (sextet_b << 12) |

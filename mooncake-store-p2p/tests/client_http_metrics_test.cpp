@@ -43,9 +43,9 @@ class ClientHttpMetricsTest : public ::testing::Test {
         google::ShutdownGoogleLogging();
     }
 
-    bool StartP2PService(const std::map<std::string, std::string>& labels) {
+    bool start_p2p_service_(const std::map<std::string, std::string>& labels) {
         p2p_master_ = std::make_unique<testing::InProcP2PMaster>();
-        if (!p2p_master_->Start()) {
+        if (!p2p_master_->start()) {
             LOG(ERROR) << "Failed to start metrics-test P2P master";
             return false;
         }
@@ -64,11 +64,11 @@ class ClientHttpMetricsTest : public ::testing::Test {
         config.local_transfer_mode = LocalTransferMode::MEMCPY;
         config.local_io_worker_num = 1;
         config.te_async_poll_worker_num = 1;
-        auto created = P2PClientService::Create(config);
+        auto created = P2PClientService::create(config);
         if (!created) return false;
         p2p_service_ = *created;
-        if (!p2p_service_->IsHttpServerEnabled() ||
-            p2p_service_->GetHttpPort() == 0) {
+        if (!p2p_service_->is_http_server_enabled() ||
+            p2p_service_->get_http_port() == 0) {
             LOG(ERROR) << "Metrics-test P2P HTTP listener did not start";
             return false;
         }
@@ -159,9 +159,9 @@ TEST_F(ClientHttpMetricsTest, ConfigWithLabels) {
 // Serializer fixtures construct metrics directly; factory policy is covered
 // separately below. Runtime metrics handlers belong to P2PClientService.
 TEST_F(ClientHttpMetricsTest, P2PClientMetricsHttpEndpointsTest) {
-    ASSERT_TRUE(StartP2PService({{"p2p_label", "p2p_value"}}));
-    const uint16_t test_port = p2p_service_->GetHttpPort();
-    auto* p2p_metrics = p2p_service_->GetMetrics();
+    ASSERT_TRUE(start_p2p_service_({{"p2p_label", "p2p_value"}}));
+    const uint16_t test_port = p2p_service_->get_http_port();
+    auto* p2p_metrics = p2p_service_->get_metrics();
     ASSERT_NE(p2p_metrics, nullptr);
 
     // Add test data to P2P metrics
@@ -296,23 +296,23 @@ TEST_F(ClientHttpMetricsTest, P2PClientMetricsHttpEndpointsTest) {
             << "Summary should show 20.00 MB read";
     }
 
-    p2p_service_->Stop();
+    p2p_service_->stop();
 }
 
 TEST_F(ClientHttpMetricsTest, MetricFactoryPoliciesRemainIndependent) {
     ASSERT_EQ(setenv("MC_STORE_CLIENT_METRIC", "false", 1), 0);
     ASSERT_EQ(setenv("MC_STORE_CLIENT_METRIC_INTERVAL", "7", 1), 0);
-    auto p2p_metrics = P2PClientMetric::Create();
+    auto p2p_metrics = P2PClientMetric::create();
     ASSERT_NE(p2p_metrics, nullptr);
-    EXPECT_EQ(p2p_metrics->GetReportingInterval(), 0u);
+    EXPECT_EQ(p2p_metrics->get_reporting_interval(), 0u);
 
     ASSERT_EQ(setenv("MC_STORE_CLIENT_METRIC", "true", 1), 0);
-    EXPECT_EQ(p2p_metrics->GetReportingInterval(), 0u);
+    EXPECT_EQ(p2p_metrics->get_reporting_interval(), 0u);
 }
 
 // Each architecture exposes its own output without concatenating metric sets.
 TEST_F(ClientHttpMetricsTest, IndependentMetricsHttpEndpointsTest) {
-    auto p2p_metrics = P2PClientMetric::Create();
+    auto p2p_metrics = P2PClientMetric::create();
     ASSERT_NE(p2p_metrics, nullptr);
     p2p_metrics->total_request.get_bytes.inc(4096);
     p2p_metrics->total_request.get_requests.inc(50);
@@ -363,9 +363,9 @@ TEST_F(ClientHttpMetricsTest, IndependentMetricsHttpEndpointsTest) {
 }
 
 TEST_F(ClientHttpMetricsTest, P2PClientPeerMetricsHttpEndpointsTest) {
-    ASSERT_TRUE(StartP2PService({{"p2p_label", "peer_test"}}));
-    const uint16_t test_port = p2p_service_->GetHttpPort();
-    auto* p2p_metrics = p2p_service_->GetMetrics();
+    ASSERT_TRUE(start_p2p_service_({{"p2p_label", "peer_test"}}));
+    const uint16_t test_port = p2p_service_->get_http_port();
+    auto* p2p_metrics = p2p_service_->get_metrics();
     ASSERT_NE(p2p_metrics, nullptr);
 
     // Add test data to both total_request and peer_request
@@ -537,7 +537,7 @@ TEST_F(ClientHttpMetricsTest, P2PClientPeerMetricsHttpEndpointsTest) {
             << "Summary should show local UnPinKey rollback requests";
     }
 
-    p2p_service_->Stop();
+    p2p_service_->stop();
 }
 
 }  // namespace mooncake::test

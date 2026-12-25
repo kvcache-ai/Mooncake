@@ -19,143 +19,148 @@ class HAMetricManagerTest : public ::testing::Test {
 
     void TearDown() override { google::ShutdownGoogleLogging(); }
 
-    HAMetricManager& M() { return HAMetricManager::instance(); }
+    HAMetricManager& metrics_() { return HAMetricManager::instance(); }
 };
 
 // ========== Metric update tests ==========
 
 TEST_F(HAMetricManagerTest, TestSetOpLogLastSequenceId) {
-    M().set_oplog_last_sequence_id(123);
-    EXPECT_EQ(123, M().get_oplog_last_sequence_id());
+    metrics_().set_oplog_last_sequence_id(123);
+    EXPECT_EQ(123, metrics_().get_oplog_last_sequence_id());
 }
 
 TEST_F(HAMetricManagerTest, TestSetOpLogAppliedSequenceId) {
-    M().set_oplog_applied_sequence_id(456);
-    EXPECT_EQ(456, M().get_oplog_applied_sequence_id());
+    metrics_().set_oplog_applied_sequence_id(456);
+    EXPECT_EQ(456, metrics_().get_oplog_applied_sequence_id());
 }
 
 TEST_F(HAMetricManagerTest, TestSetOpLogStandbyLag) {
-    M().set_oplog_standby_lag(10);
-    EXPECT_EQ(10, M().get_oplog_standby_lag());
+    metrics_().set_oplog_standby_lag(10);
+    EXPECT_EQ(10, metrics_().get_oplog_standby_lag());
 }
 
 TEST_F(HAMetricManagerTest, TestSetOpLogPendingEntries) {
-    M().set_oplog_pending_entries(7);
-    EXPECT_EQ(7, M().get_oplog_pending_entries());
+    metrics_().set_oplog_pending_entries(7);
+    EXPECT_EQ(7, metrics_().get_oplog_pending_entries());
 }
 
 TEST_F(HAMetricManagerTest, TestSetOpLogAsyncQueueSize) {
-    M().set_oplog_async_queue_size(5);
-    EXPECT_EQ(5, M().get_oplog_async_queue_size());
+    metrics_().set_oplog_async_queue_size(5);
+    EXPECT_EQ(5, metrics_().get_oplog_async_queue_size());
 }
 
 TEST_F(HAMetricManagerTest, TestSetOpLogTrimProgress) {
-    M().set_oplog_trimmed_sequence_id(123);
-    M().set_oplog_gc_cursor_sequence_id(100);
-    EXPECT_EQ(123, M().get_oplog_trimmed_sequence_id());
-    EXPECT_EQ(100, M().get_oplog_gc_cursor_sequence_id());
+    metrics_().set_oplog_trimmed_sequence_id(123);
+    metrics_().set_oplog_gc_cursor_sequence_id(100);
+    EXPECT_EQ(123, metrics_().get_oplog_trimmed_sequence_id());
+    EXPECT_EQ(100, metrics_().get_oplog_gc_cursor_sequence_id());
 }
 
 TEST_F(HAMetricManagerTest, TestSetElectionAndOpLogHealthMetrics) {
-    M().set_election_last_successful_renew_timestamp_ms(12345);
-    M().set_oplog_last_successful_write_timestamp_ms(23456);
-    M().set_oplog_consecutive_write_failures(3);
-    M().set_oplog_snapshot_ready_standby_count(2);
+    metrics_().set_election_last_successful_renew_timestamp_ms(12345);
+    metrics_().set_oplog_last_successful_write_timestamp_ms(23456);
+    metrics_().set_oplog_consecutive_write_failures(3);
+    metrics_().set_oplog_snapshot_ready_standby_count(2);
 
-    EXPECT_EQ(12345, M().get_election_last_successful_renew_timestamp_ms());
-    EXPECT_EQ(23456, M().get_oplog_last_successful_write_timestamp_ms());
-    EXPECT_EQ(3, M().get_oplog_consecutive_write_failures());
-    EXPECT_EQ(2, M().get_oplog_snapshot_ready_standby_count());
+    EXPECT_EQ(12345,
+              metrics_().get_election_last_successful_renew_timestamp_ms());
+    EXPECT_EQ(23456, metrics_().get_oplog_last_successful_write_timestamp_ms());
+    EXPECT_EQ(3, metrics_().get_oplog_consecutive_write_failures());
+    EXPECT_EQ(2, metrics_().get_oplog_snapshot_ready_standby_count());
 }
 
 TEST_F(HAMetricManagerTest, TestIncOpLogSkippedEntries) {
-    auto before = M().get_oplog_skipped_entries_total();
-    M().inc_oplog_skipped_entries();
-    EXPECT_EQ(before + 1, M().get_oplog_skipped_entries_total());
+    auto before = metrics_().get_oplog_skipped_entries_total();
+    metrics_().inc_oplog_skipped_entries();
+    EXPECT_EQ(before + 1, metrics_().get_oplog_skipped_entries_total());
 }
 
 TEST_F(HAMetricManagerTest, TestIncOpLogChecksumFailures) {
-    auto before = M().get_oplog_checksum_failures_total();
-    M().inc_oplog_checksum_failures(2);
-    EXPECT_EQ(before + 2, M().get_oplog_checksum_failures_total());
+    auto before = metrics_().get_oplog_checksum_failures_total();
+    metrics_().inc_oplog_checksum_failures(2);
+    EXPECT_EQ(before + 2, metrics_().get_oplog_checksum_failures_total());
 }
 
 TEST_F(HAMetricManagerTest, TestIncGapResolveCounters) {
-    auto before_attempts = M().get_oplog_gap_resolve_attempts_total();
-    auto before_success = M().get_oplog_gap_resolve_success_total();
+    auto before_attempts = metrics_().get_oplog_gap_resolve_attempts_total();
+    auto before_success = metrics_().get_oplog_gap_resolve_success_total();
 
-    M().inc_oplog_gap_resolve_attempts(3);
-    M().inc_oplog_gap_resolve_success(1);
+    metrics_().inc_oplog_gap_resolve_attempts(3);
+    metrics_().inc_oplog_gap_resolve_success(1);
 
-    EXPECT_EQ(before_attempts + 3, M().get_oplog_gap_resolve_attempts_total());
-    EXPECT_EQ(before_success + 1, M().get_oplog_gap_resolve_success_total());
+    EXPECT_EQ(before_attempts + 3,
+              metrics_().get_oplog_gap_resolve_attempts_total());
+    EXPECT_EQ(before_success + 1,
+              metrics_().get_oplog_gap_resolve_success_total());
 }
 
 TEST_F(HAMetricManagerTest, TestIncOpLogWriteFailuresAndRetries) {
-    auto before_failures = M().get_oplog_write_failures_total();
-    auto before_retries = M().get_oplog_write_retries_total();
-    auto before_renew_failures = M().get_election_renew_failures_total();
+    auto before_failures = metrics_().get_oplog_write_failures_total();
+    auto before_retries = metrics_().get_oplog_write_retries_total();
+    auto before_renew_failures = metrics_().get_election_renew_failures_total();
 
-    M().inc_oplog_write_failures(4);
-    M().inc_oplog_write_retries(5);
-    M().inc_election_renew_failures(2);
+    metrics_().inc_oplog_write_failures(4);
+    metrics_().inc_oplog_write_retries(5);
+    metrics_().inc_election_renew_failures(2);
 
-    EXPECT_EQ(before_failures + 4, M().get_oplog_write_failures_total());
-    EXPECT_EQ(before_retries + 5, M().get_oplog_write_retries_total());
+    EXPECT_EQ(before_failures + 4, metrics_().get_oplog_write_failures_total());
+    EXPECT_EQ(before_retries + 5, metrics_().get_oplog_write_retries_total());
     EXPECT_EQ(before_renew_failures + 2,
-              M().get_election_renew_failures_total());
+              metrics_().get_election_renew_failures_total());
 }
 
 TEST_F(HAMetricManagerTest, TestIncWatchDisconnectionsAndAppliedEntries) {
-    auto before_disc = M().get_oplog_watch_disconnections_total();
-    auto before_applied = M().get_oplog_applied_entries_total();
+    auto before_disc = metrics_().get_oplog_watch_disconnections_total();
+    auto before_applied = metrics_().get_oplog_applied_entries_total();
 
-    M().inc_oplog_watch_disconnections(2);
-    M().inc_oplog_applied_entries(10);
+    metrics_().inc_oplog_watch_disconnections(2);
+    metrics_().inc_oplog_applied_entries(10);
 
-    EXPECT_EQ(before_disc + 2, M().get_oplog_watch_disconnections_total());
-    EXPECT_EQ(before_applied + 10, M().get_oplog_applied_entries_total());
+    EXPECT_EQ(before_disc + 2,
+              metrics_().get_oplog_watch_disconnections_total());
+    EXPECT_EQ(before_applied + 10,
+              metrics_().get_oplog_applied_entries_total());
 }
 
 TEST_F(HAMetricManagerTest, TestRecordOpLogWriteLatency) {
     // Call histogram observe functions, mainly to ensure they do not crash
-    M().observe_oplog_write_latency_us(100);
-    M().observe_oplog_write_latency_us(5000);
+    metrics_().observe_oplog_write_latency_us(100);
+    metrics_().observe_oplog_write_latency_us(5000);
     SUCCEED();
 }
 
 TEST_F(HAMetricManagerTest, TestRecordOpLogApplyLatency) {
-    M().observe_oplog_apply_latency_us(50);
-    M().observe_oplog_apply_latency_us(1000);
+    metrics_().observe_oplog_apply_latency_us(50);
+    metrics_().observe_oplog_apply_latency_us(1000);
     SUCCEED();
 }
 
 // ========== Metric serialization tests ==========
 
 TEST_F(HAMetricManagerTest, TestSerializeMetrics) {
-    M().set_oplog_last_sequence_id(1);
-    M().set_oplog_applied_sequence_id(1);
-    M().set_oplog_standby_lag(0);
-    M().inc_election_attempts();
-    M().inc_oplog_best_effort_dropped();
-    M().inc_promotion_skipped_replicas();
-    M().inc_oplog_sync_batch_commits();
-    M().observe_oplog_redis_pipeline_batch_size(64);
-    M().inc_oplog_redis_pipeline_batch_failures();
-    M().inc_oplog_redis_pipeline_batch_retries();
-    M().set_election_last_successful_renew_timestamp_ms(12345);
-    M().set_oplog_last_successful_write_timestamp_ms(23456);
-    M().set_oplog_consecutive_write_failures(3);
-    M().set_oplog_snapshot_ready_standby_count(2);
-    M().set_oplog_trimmed_sequence_id(80);
-    M().set_oplog_gc_cursor_sequence_id(70);
-    M().set_election_last_successful_renew_timestamp_ms(12345);
-    M().inc_election_renew_failures();
-    M().inc_oplog_trim_advance_success();
-    M().inc_oplog_gc_deleted_entries();
-    M().inc_oplog_trim_failures();
+    metrics_().set_oplog_last_sequence_id(1);
+    metrics_().set_oplog_applied_sequence_id(1);
+    metrics_().set_oplog_standby_lag(0);
+    metrics_().inc_election_attempts();
+    metrics_().inc_oplog_best_effort_dropped();
+    metrics_().inc_promotion_skipped_replicas();
+    metrics_().inc_oplog_sync_batch_commits();
+    metrics_().observe_oplog_redis_pipeline_batch_size(64);
+    metrics_().inc_oplog_redis_pipeline_batch_failures();
+    metrics_().inc_oplog_redis_pipeline_batch_retries();
+    metrics_().set_election_last_successful_renew_timestamp_ms(12345);
+    metrics_().set_oplog_last_successful_write_timestamp_ms(23456);
+    metrics_().set_oplog_consecutive_write_failures(3);
+    metrics_().set_oplog_snapshot_ready_standby_count(2);
+    metrics_().set_oplog_trimmed_sequence_id(80);
+    metrics_().set_oplog_gc_cursor_sequence_id(70);
+    metrics_().set_election_last_successful_renew_timestamp_ms(12345);
+    metrics_().inc_election_renew_failures();
+    metrics_().inc_oplog_trim_advance_success();
+    metrics_().inc_oplog_gc_deleted_entries();
+    metrics_().inc_oplog_trim_failures();
 
-    std::string text = M().serialize_metrics();
+    std::string text = metrics_().serialize_metrics();
     EXPECT_FALSE(text.empty());
 
     // Basic fields should appear in the Prometheus text output
@@ -195,50 +200,50 @@ TEST_F(HAMetricManagerTest, TestSerializeMetrics) {
 }
 
 TEST_F(HAMetricManagerTest, TestHaFailureMetricsAreExported) {
-    M().set_election_is_leader(true);
-    M().set_oplog_async_workers_running(true);
-    M().set_standby_degraded(true);
-    M().set_primary_degraded(true);
-    M().set_oplog_last_successful_poll_timestamp_ms(12345);
-    M().set_oplog_trimmed_sequence_id(90);
-    M().set_oplog_gc_cursor_sequence_id(80);
-    M().set_election_last_successful_renew_timestamp_ms(23456);
-    M().set_oplog_last_successful_write_timestamp_ms(34567);
-    M().set_oplog_consecutive_write_failures(3);
-    M().set_oplog_snapshot_ready_standby_count(2);
-    M().set_p2p_snapshot_bootstrap_baseline_sequence_id(101);
-    M().set_p2p_bootstrap_catchup_target_sequence_id(120);
-    M().observe_election_duration_ms(10);
-    M().inc_election_attempts();
-    M().inc_election_failures();
-    M().inc_election_leadership_lost();
-    M().inc_election_renew_failures();
-    M().inc_election_reconnects();
-    M().inc_election_watch_failures();
-    M().inc_election_polling_fallbacks();
-    M().inc_oplog_write_failures();
-    M().inc_oplog_write_retries();
-    M().inc_oplog_queue_rejected();
-    M().inc_oplog_queue_bypassed();
-    M().inc_oplog_sync_wait_timeouts();
-    M().inc_oplog_read_failures();
-    M().inc_oplog_reader_reconnect_attempts();
-    M().inc_oplog_reader_reconnect_failures();
-    M().inc_oplog_reader_reconnects();
-    M().inc_oplog_apply_failures();
-    M().inc_oplog_best_effort_apply_skipped();
-    M().inc_oplog_confirmed_holes();
-    M().inc_force_promotions();
-    M().inc_promotion_catchup_incomplete();
-    M().inc_promotion_restore_failures();
-    M().inc_promotion_skipped_replicas();
-    M().inc_promotion_skipped_objects();
-    M().inc_p2p_snapshot_bootstrap_success();
-    M().inc_p2p_snapshot_bootstrap_failures();
-    M().inc_p2p_snapshot_resync_success();
-    M().inc_p2p_snapshot_resync_failures();
+    metrics_().set_election_is_leader(true);
+    metrics_().set_oplog_async_workers_running(true);
+    metrics_().set_standby_degraded(true);
+    metrics_().set_primary_degraded(true);
+    metrics_().set_oplog_last_successful_poll_timestamp_ms(12345);
+    metrics_().set_oplog_trimmed_sequence_id(90);
+    metrics_().set_oplog_gc_cursor_sequence_id(80);
+    metrics_().set_election_last_successful_renew_timestamp_ms(23456);
+    metrics_().set_oplog_last_successful_write_timestamp_ms(34567);
+    metrics_().set_oplog_consecutive_write_failures(3);
+    metrics_().set_oplog_snapshot_ready_standby_count(2);
+    metrics_().set_p2p_snapshot_bootstrap_baseline_sequence_id(101);
+    metrics_().set_p2p_bootstrap_catchup_target_sequence_id(120);
+    metrics_().observe_election_duration_ms(10);
+    metrics_().inc_election_attempts();
+    metrics_().inc_election_failures();
+    metrics_().inc_election_leadership_lost();
+    metrics_().inc_election_renew_failures();
+    metrics_().inc_election_reconnects();
+    metrics_().inc_election_watch_failures();
+    metrics_().inc_election_polling_fallbacks();
+    metrics_().inc_oplog_write_failures();
+    metrics_().inc_oplog_write_retries();
+    metrics_().inc_oplog_queue_rejected();
+    metrics_().inc_oplog_queue_bypassed();
+    metrics_().inc_oplog_sync_wait_timeouts();
+    metrics_().inc_oplog_read_failures();
+    metrics_().inc_oplog_reader_reconnect_attempts();
+    metrics_().inc_oplog_reader_reconnect_failures();
+    metrics_().inc_oplog_reader_reconnects();
+    metrics_().inc_oplog_apply_failures();
+    metrics_().inc_oplog_best_effort_apply_skipped();
+    metrics_().inc_oplog_confirmed_holes();
+    metrics_().inc_force_promotions();
+    metrics_().inc_promotion_catchup_incomplete();
+    metrics_().inc_promotion_restore_failures();
+    metrics_().inc_promotion_skipped_replicas();
+    metrics_().inc_promotion_skipped_objects();
+    metrics_().inc_p2p_snapshot_bootstrap_success();
+    metrics_().inc_p2p_snapshot_bootstrap_failures();
+    metrics_().inc_p2p_snapshot_resync_success();
+    metrics_().inc_p2p_snapshot_resync_failures();
 
-    const std::string text = M().serialize_metrics();
+    const std::string text = metrics_().serialize_metrics();
     for (const char* name : {
              "ha_election_is_leader",
              "ha_oplog_async_workers_running",
@@ -287,15 +292,15 @@ TEST_F(HAMetricManagerTest, TestHaFailureMetricsAreExported) {
 }
 
 TEST_F(HAMetricManagerTest, TestGetSummaryString) {
-    M().set_oplog_last_sequence_id(100);
-    M().set_oplog_applied_sequence_id(95);
-    M().set_oplog_standby_lag(5);
-    M().set_oplog_consecutive_write_failures(3);
-    M().set_oplog_snapshot_ready_standby_count(2);
-    M().set_oplog_trimmed_sequence_id(90);
-    M().set_oplog_gc_cursor_sequence_id(80);
+    metrics_().set_oplog_last_sequence_id(100);
+    metrics_().set_oplog_applied_sequence_id(95);
+    metrics_().set_oplog_standby_lag(5);
+    metrics_().set_oplog_consecutive_write_failures(3);
+    metrics_().set_oplog_snapshot_ready_standby_count(2);
+    metrics_().set_oplog_trimmed_sequence_id(90);
+    metrics_().set_oplog_gc_cursor_sequence_id(80);
 
-    std::string summary = M().get_summary_string();
+    std::string summary = metrics_().get_summary_string();
     EXPECT_FALSE(summary.empty());
     // Summary string should contain key fields
     EXPECT_NE(std::string::npos, summary.find("last_seq"));
@@ -320,18 +325,18 @@ TEST_F(HAMetricManagerTest, TestSingletonInstance) {
 }
 
 TEST_F(HAMetricManagerTest, TestConcurrentAccess) {
-    constexpr int kThreads = 8;
-    constexpr int kIncrementsPerThread = 1000;
+    constexpr int THREADS = 8;
+    constexpr int INCREMENTS_PER_THREAD = 1000;
 
     auto& mgr = HAMetricManager::instance();
     auto before = mgr.get_oplog_applied_entries_total();
 
     std::vector<std::thread> threads;
-    threads.reserve(kThreads);
+    threads.reserve(THREADS);
 
-    for (int i = 0; i < kThreads; ++i) {
+    for (int i = 0; i < THREADS; ++i) {
         threads.emplace_back([&mgr]() {
-            for (int j = 0; j < kIncrementsPerThread; ++j) {
+            for (int j = 0; j < INCREMENTS_PER_THREAD; ++j) {
                 mgr.inc_oplog_applied_entries();
             }
         });
@@ -342,7 +347,7 @@ TEST_F(HAMetricManagerTest, TestConcurrentAccess) {
     }
 
     auto after = mgr.get_oplog_applied_entries_total();
-    EXPECT_EQ(before + kThreads * kIncrementsPerThread, after);
+    EXPECT_EQ(before + THREADS * INCREMENTS_PER_THREAD, after);
 }
 
 }  // namespace mooncake::test

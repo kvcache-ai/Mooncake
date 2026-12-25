@@ -109,7 +109,7 @@ struct TierView {
 
     // Segment name reported to Master ("tier_<uuid>"), also used as the
     // per-tier metric label.
-    std::string GetName() const;
+    std::string get_name() const;
 };
 
 // ---------------------------------------------------------------------------
@@ -166,9 +166,9 @@ struct MetadataCallbacks {
  * @brief Semantic meaning carried by a stats snapshot.
  */
 enum class AccessStatMetric {
-    kRecentHeat,
-    kRecencyRank,
-    kFrequency,
+    RECENT_HEAT,
+    RECENCY_RANK,
+    FREQUENCY,
 };
 
 /**
@@ -186,7 +186,7 @@ struct AccessStatEntry {
  * @brief Snapshot of access statistics.
  */
 struct AccessStats {
-    AccessStatMetric metric = AccessStatMetric::kRecentHeat;
+    AccessStatMetric metric = AccessStatMetric::RECENT_HEAT;
     std::vector<AccessStatEntry> hot_keys;
 };
 

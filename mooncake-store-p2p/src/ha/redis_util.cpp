@@ -23,7 +23,7 @@ bool ParseUint64(const std::string& value, uint64_t& result) {
 
 }  // namespace
 
-namespace RedisUtil {
+namespace redis_util {
 
 bool ParseEndpoint(const std::string& redis_endpoint, std::string& host,
                    int& port) {
@@ -165,7 +165,7 @@ redisContext* CreateConnection(const std::string& redis_endpoint,
     return ctx;
 }
 
-}  // namespace RedisUtil
+}  // namespace redis_util
 }  // namespace mooncake
 
 #endif  // STORE_USE_REDIS

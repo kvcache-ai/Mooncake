@@ -19,14 +19,15 @@ void RegisterStatusHttpHandlers(coro_http::coro_http_server& server) {
         "/ha/status", [](coro_http_request& req, coro_http_response& resp) {
             resp.add_header("Content-Type", "application/json; charset=utf-8");
             resp.set_status_and_content(
-                status_type::ok, HAStatusManager::instance().SerializeJson());
+                status_type::ok, HAStatusManager::instance().serialize_json());
         });
 
     server.set_http_handler<GET>("/ha/doctor", [](coro_http_request& req,
                                                   coro_http_response& resp) {
         resp.add_header("Content-Type", "application/json; charset=utf-8");
         resp.set_status_and_content(
-            status_type::ok, HAStatusManager::instance().SerializeDoctorJson());
+            status_type::ok,
+            HAStatusManager::instance().serialize_doctor_json());
     });
 
     server.set_http_handler<GET>("/metrics", [](coro_http_request& req,
@@ -63,7 +64,7 @@ void RegisterStatusHttpHandlers(coro_http::coro_http_server& server) {
         });
 }
 
-void P2PStatusHttpServer::Start() {
+void P2PStatusHttpServer::start() {
     if (server_) {
         return;
     }
@@ -83,7 +84,7 @@ void P2PStatusHttpServer::Start() {
         LOG(WARNING) << "Failed to start P2P status HTTP server"
                      << ", port=" << port_
                      << ", error=" << result.result().value();
-        HAStatusManager::instance().SetLastError(
+        HAStatusManager::instance().set_last_error(
             "Failed to start P2P status HTTP server");
         server_.reset();
         return;
@@ -91,7 +92,7 @@ void P2PStatusHttpServer::Start() {
     LOG(INFO) << "P2P status HTTP server started on port " << server_->port();
 }
 
-void P2PStatusHttpServer::Stop() {
+void P2PStatusHttpServer::stop() {
     if (!server_) {
         return;
     }

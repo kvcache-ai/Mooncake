@@ -113,15 +113,15 @@ class FrequencyTracker {
      * that queries the tracker cannot see a frequency that excludes the very
      * access it is reacting to.
      */
-    FrequencySnapshot RecordAccess(const RegistrationId& registration,
-                                   std::string_view key);
+    FrequencySnapshot record_access(const RegistrationId& registration,
+                                    std::string_view key);
 
     /** Point query. Does not count as a touch. */
-    FrequencySnapshot Get(const RegistrationId& registration,
+    FrequencySnapshot get(const RegistrationId& registration,
                           std::string_view key) const;
 
     /** A block became visible. Counts towards heat, not towards read_heat. */
-    void OnCommit(const RegistrationId& registration, std::string_view key);
+    void on_commit(const RegistrationId& registration, std::string_view key);
 
     /**
      * @brief The key's last replica is gone.
@@ -130,7 +130,7 @@ class FrequencyTracker {
      * registration of the same key name, that record survives. Otherwise a
      * delete arriving after a recreate would erase the live key's heat.
      */
-    void OnDelete(const RegistrationId& registration, std::string_view key);
+    void on_delete(const RegistrationId& registration, std::string_view key);
 
     /**
      * @brief Forget a key whatever its registration.
@@ -138,23 +138,23 @@ class FrequencyTracker {
      * For callers that only know the name -- the eviction path learns that a
      * key's last replica is gone without holding its identity.
      */
-    void Remove(std::string_view key);
+    void remove(std::string_view key);
 
-    void Clear();
+    void clear();
 
     /**
      * @param hot_key_num nullopt = configured default, 0 = every tracked key
      *        (still bounded by max_snapshot_keys).
      */
-    AccessStats Snapshot(std::optional<size_t> hot_key_num) const;
+    AccessStats snapshot(std::optional<size_t> hot_key_num) const;
 
-    size_t TrackedKeyCount() const;
+    size_t tracked_key_count() const;
 
     /** Snapshots that hit max_snapshot_keys and returned a partial answer. */
-    uint64_t TruncatedSnapshotCount() const;
+    uint64_t truncated_snapshot_count() const;
 
     /** Records dropped by the cap or by expiry. */
-    uint64_t EvictedRecordCount() const;
+    uint64_t evicted_record_count() const;
 
    private:
     struct Entry {
@@ -172,18 +172,18 @@ class FrequencyTracker {
             entries;
     };
 
-    Shard& ShardFor(std::string_view key);
-    const Shard& ShardFor(std::string_view key) const;
+    Shard& shard_for_(std::string_view key);
+    const Shard& shard_for_(std::string_view key) const;
 
     /** Decay `entry` forward to `now`. Caller holds the shard lock. */
-    void DecayLocked(Entry& entry, Clock::time_point now) const;
+    void decay_locked_(Entry& entry, Clock::time_point now) const;
 
     /** Common body of RecordAccess and OnCommit. */
-    FrequencySnapshot Touch(const RegistrationId& registration,
-                            std::string_view key, bool is_read);
+    FrequencySnapshot touch_(const RegistrationId& registration,
+                             std::string_view key, bool is_read);
 
     /** Drop expired and, if over the cap, coldest records in one shard. */
-    void TrimLocked(Shard& shard, Clock::time_point now);
+    void trim_locked_(Shard& shard, Clock::time_point now);
 
     FrequencyTrackerConfig config_;
     std::shared_ptr<Clock> clock_;

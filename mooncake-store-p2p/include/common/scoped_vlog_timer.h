@@ -22,9 +22,9 @@ namespace mooncake {
  *
  * Usage example:
  * ScopedVLogTimer timer(1, "GetReplicaList");
- * timer.LogRequest("key=", key);
+ * timer.log_request("key=", key);
  * // ... do work ...
- * timer.LogResponse("replica_list=", replica_list);
+ * timer.log_response("replica_list=", replica_list);
  */
 class ScopedVLogTimer {
    public:
@@ -39,7 +39,7 @@ class ScopedVLogTimer {
 
     // Call this *after* constructing the ScopedVLogTimer
     template <typename... Args>
-    void LogRequest(Args&&... args) {
+    void log_request(Args&&... args) {
         if (active_) {
             std::ostringstream oss;
             static_cast<void>((oss << ... << std::forward<Args>(args)));
@@ -50,7 +50,7 @@ class ScopedVLogTimer {
     // Call this *before* the ScopedVLogTimer goes out of scope
     // For non-serializable types
     template <typename... Args>
-    void LogResponse(Args&&... args) {
+    void log_response(Args&&... args) {
         if (active_) {
             auto end_time = std::chrono::steady_clock::now();
             auto latency =
@@ -69,16 +69,16 @@ class ScopedVLogTimer {
     // Lazy evaluation version to avoid computing expensive arguments when
     // logging is disabled
     template <typename Func, typename... Args>
-    void LogResponseLazy(Func&& func, Args&&... args) {
+    void log_response_lazy(Func&& func, Args&&... args) {
         if (active_) {
             auto result = func();
-            LogResponse(std::forward<Args>(args)..., result);
+            log_response(std::forward<Args>(args)..., result);
         }
     }
 
     // Specialized method for logging tl::expected types efficiently
     template <typename T, typename... Args>
-    void LogResponseExpected(const tl::expected<T, ErrorCode>& expected) {
+    void log_response_expected(const tl::expected<T, ErrorCode>& expected) {
         if (active_) {
             auto end_time = std::chrono::steady_clock::now();
             auto latency =
@@ -86,7 +86,7 @@ class ScopedVLogTimer {
                     end_time - start_time_);
 
             std::ostringstream oss;
-            oss << expected_to_str(expected);
+            oss << ExpectedToStr(expected);
             VLOG(level_) << function_name_ << " response: " << oss.str()
                          << ", latency=" << latency.count() << "us";
             logged_response_ = true;
@@ -95,7 +95,7 @@ class ScopedVLogTimer {
 
     // For serializable types
     template <typename T>
-    void LogResponseJson(const T& obj) {
+    void log_response_json(const T& obj) {
         if (active_) {
             auto end_time = std::chrono::steady_clock::now();
             auto latency =

@@ -31,67 +31,68 @@ class P2PClientManager final {
                      ViewVersionId view_version);
     ~P2PClientManager();
 
-    void Start();
-    void Stop();
+    void start();
+    void stop();
 
-    void StartClientMonitor();
-    void StopClientMonitor();
+    void start_client_monitor();
+    void stop_client_monitor();
 
-    auto RegisterClient(const P2PRegisterClientRequest& req)
+    auto register_client(const P2PRegisterClientRequest& req)
         -> tl::expected<ViewVersionId, ErrorCode>;
-    auto UnregisterClient(const UUID& client_id)
+    auto unregister_client(const UUID& client_id)
         -> tl::expected<ViewVersionId, ErrorCode>;
-    auto Heartbeat(const P2PHeartbeatRequest& req)
+    auto heartbeat(const P2PHeartbeatRequest& req)
         -> tl::expected<P2PHeartbeatResponse, ErrorCode>;
-    auto QueryClientStatus(const UUID& client_id)
+    auto query_client_status(const UUID& client_id)
         -> tl::expected<P2PClientStatus, ErrorCode>;
 
-    auto GetAllSegments() -> tl::expected<std::vector<std::string>, ErrorCode>;
-    auto GetClientSegments(const UUID& client_id)
+    auto get_all_segments()
         -> tl::expected<std::vector<std::string>, ErrorCode>;
-    auto QuerySegments(const std::string& segment)
+    auto get_client_segments(const UUID& client_id)
+        -> tl::expected<std::vector<std::string>, ErrorCode>;
+    auto query_segments(const std::string& segment)
         -> tl::expected<std::pair<size_t, size_t>, ErrorCode>;
-    auto QuerySegment(const UUID& client_id, const UUID& segment_id)
+    auto query_segment(const UUID& client_id, const UUID& segment_id)
         -> tl::expected<P2PSegment, ErrorCode>;
-    auto QueryIp(const UUID& client_id)
+    auto query_ip(const UUID& client_id)
         -> tl::expected<std::vector<std::string>, ErrorCode>;
 
-    auto GetClient(const UUID& client_id) -> std::shared_ptr<P2PClientMeta>;
-    auto GetAllClients() -> std::vector<std::shared_ptr<P2PClientMeta>>;
+    auto get_client(const UUID& client_id) -> std::shared_ptr<P2PClientMeta>;
+    auto get_all_clients() -> std::vector<std::shared_ptr<P2PClientMeta>>;
     // Return owning client handles in strategy order, with the map unlocked.
-    auto GetClientSnapshot(P2PClientSelectionStrategy strategy) const
+    auto get_client_snapshot(P2PClientSelectionStrategy strategy) const
         -> tl::expected<std::vector<std::shared_ptr<P2PClientMeta>>, ErrorCode>;
 
-    auto GetClientIdBySegmentName(const std::string& segment_name)
+    auto get_client_id_by_segment_name(const std::string& segment_name)
         -> tl::expected<UUID, ErrorCode>;
 
     using ClientVisitor = std::function<tl::expected<bool, ErrorCode>(
         const std::shared_ptr<P2PClientMeta>& client)>;
-    auto ForEachClient(P2PClientSelectionStrategy strategy,
-                       const ClientVisitor& visitor)
+    auto for_each_client(P2PClientSelectionStrategy strategy,
+                         const ClientVisitor& visitor)
         -> tl::expected<void, ErrorCode>;
 
     using SegmentRemovalCallback =
         std::function<void(const P2PRouteLocation& location)>;
-    void SetSegmentRemovalCallback(SegmentRemovalCallback cb);
+    void set_segment_removal_callback(SegmentRemovalCallback cb);
 
-    // Set before Start(). Called once on a transition to CRASHED, before the
+    // Set before start(). Called once on a transition to CRASHED, before the
     // monitor recycles metadata, while clients_mutex_ is held shared. The
     // callback must not reenter P2PClientManager or wait for remote
     // persistence; this ordering ensures cleanup happens before ID reuse.
     using ClientCrashedCallback = std::function<void(const UUID& client_id)>;
-    void SetClientCrashedCallback(ClientCrashedCallback cb);
+    void set_client_crashed_callback(ClientCrashedCallback cb);
 
    private:
     friend class P2PRecordOpLogTestPeer;
 
-    static constexpr uint64_t kClientMonitorSleepMs = 1000;
+    static constexpr uint64_t CLIENT_MONITOR_SLEEP_MS = 1000;
 
-    void ClientMonitorFunc();
-    HeartbeatTaskResult ProcessTask(
+    void client_monitor_func_();
+    HeartbeatTaskResult process_task_(
         const std::shared_ptr<P2PClientMeta>& client,
         const HeartbeatTask& task);
-    auto BuildClientList(P2PClientSelectionStrategy strategy) const
+    auto build_client_list_(P2PClientSelectionStrategy strategy) const
         -> std::optional<std::vector<std::shared_ptr<P2PClientMeta>>>;
 
     mutable SharedMutex clients_mutex_;

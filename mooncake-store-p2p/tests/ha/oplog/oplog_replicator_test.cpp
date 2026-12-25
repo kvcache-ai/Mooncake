@@ -25,7 +25,7 @@ namespace mooncake::test {
 // In-memory MockOpLogChangeNotifier for tests
 class MockOpLogChangeNotifier : public OpLogChangeNotifier {
    public:
-    ErrorCode Start(uint64_t /*start_seq*/, EntryCallback on_entry,
+    ErrorCode start(uint64_t /*start_seq*/, EntryCallback on_entry,
                     ErrorCallback on_error,
                     MaintenanceCallback on_maintenance = {}) override {
         on_entry_ = std::move(on_entry);
@@ -34,17 +34,17 @@ class MockOpLogChangeNotifier : public OpLogChangeNotifier {
         healthy_ = true;
         return ErrorCode::OK;
     }
-    void Stop() override { healthy_ = false; }
-    bool IsHealthy() const override { return healthy_; }
+    void stop() override { healthy_ = false; }
+    bool is_healthy() const override { return healthy_; }
 
     // Test helpers
-    void InjectEntry(const OpLogEntry& entry) {
+    void inject_entry(const OpLogEntry& entry) {
         if (on_entry_) on_entry_(entry);
     }
-    void InjectError(ErrorCode err) {
+    void inject_error(ErrorCode err) {
         if (on_error_) on_error_(err);
     }
-    void RunMaintenance(const std::vector<uint64_t>& missing_sequences = {}) {
+    void run_maintenance(const std::vector<uint64_t>& missing_sequences = {}) {
         if (on_maintenance_) on_maintenance_(missing_sequences);
     }
 
@@ -93,16 +93,16 @@ std::string MakeWithdrawPayload(const std::string& key) {
 
 class SparseReadOpLogStore : public MockOpLogStore {
    public:
-    ErrorCode ReadOpLogSinceWithProgress(uint64_t start_sequence_id,
-                                         size_t /*limit*/,
-                                         std::vector<OpLogEntry>& entries,
-                                         OpLogReadProgress& progress) override {
+    ErrorCode read_op_log_since_with_progress(
+        uint64_t start_sequence_id, size_t /*limit*/,
+        std::vector<OpLogEntry>& entries,
+        OpLogReadProgress& progress) override {
         entries.clear();
         progress.last_scanned_sequence_id = start_sequence_id;
         if (start_sequence_id == 0) {
-            entries.push_back(MakeEntry(1, OpType_WITHDRAW_ROUTE, "key1",
+            entries.push_back(MakeEntry(1, OP_TYPE_WITHDRAW_ROUTE, "key1",
                                         MakeWithdrawPayload("key1")));
-            entries.push_back(MakeEntry(3, OpType_WITHDRAW_ROUTE, "key3",
+            entries.push_back(MakeEntry(3, OP_TYPE_WITHDRAW_ROUTE, "key3",
                                         MakeWithdrawPayload("key3")));
             progress.last_scanned_sequence_id = 4;
         }
@@ -112,10 +112,10 @@ class SparseReadOpLogStore : public MockOpLogStore {
 
 class MissingOnlyProgressOpLogStore : public MockOpLogStore {
    public:
-    ErrorCode ReadOpLogSinceWithProgress(uint64_t start_sequence_id,
-                                         size_t limit,
-                                         std::vector<OpLogEntry>& entries,
-                                         OpLogReadProgress& progress) override {
+    ErrorCode read_op_log_since_with_progress(
+        uint64_t start_sequence_id, size_t limit,
+        std::vector<OpLogEntry>& entries,
+        OpLogReadProgress& progress) override {
         ++read_count_;
         entries.clear();
         progress.last_scanned_sequence_id = start_sequence_id < 3000
@@ -124,7 +124,7 @@ class MissingOnlyProgressOpLogStore : public MockOpLogStore {
         return ErrorCode::OK;
     }
 
-    int ReadCount() const { return read_count_.load(); }
+    int read_count() const { return read_count_.load(); }
 
    private:
     std::atomic<int> read_count_{0};
@@ -132,10 +132,10 @@ class MissingOnlyProgressOpLogStore : public MockOpLogStore {
 
 class BatchRecordingOpLogStore : public MockOpLogStore {
    public:
-    ErrorCode ReadOpLogSinceWithProgress(uint64_t start_sequence_id,
-                                         size_t limit,
-                                         std::vector<OpLogEntry>& entries,
-                                         OpLogReadProgress& progress) override {
+    ErrorCode read_op_log_since_with_progress(
+        uint64_t start_sequence_id, size_t limit,
+        std::vector<OpLogEntry>& entries,
+        OpLogReadProgress& progress) override {
         entries.clear();
         ++read_count_;
         last_limit_.store(limit);
@@ -143,8 +143,8 @@ class BatchRecordingOpLogStore : public MockOpLogStore {
         return ErrorCode::OK;
     }
 
-    int ReadCount() const { return read_count_.load(); }
-    size_t LastLimit() const { return last_limit_.load(); }
+    int read_count() const { return read_count_.load(); }
+    size_t last_limit() const { return last_limit_.load(); }
 
    private:
     std::atomic<int> read_count_{0};
@@ -166,12 +166,12 @@ class OpLogReplicatorTest : public ::testing::Test {
 
     void TearDown() override {
         if (replicator_) {
-            replicator_->Stop();
+            replicator_->stop();
         }
         google::ShutdownGoogleLogging();
     }
 
-    MockOpLogChangeNotifier& Notifier() { return *notifier_; }
+    MockOpLogChangeNotifier& get_notifier_() { return *notifier_; }
 
     std::unique_ptr<P2PStandbyMetadataStore> metadata_store_;
     std::unique_ptr<P2POpLogApplier> applier_;
@@ -182,104 +182,104 @@ class OpLogReplicatorTest : public ::testing::Test {
 // ========== Start/Stop tests ==========
 
 TEST_F(OpLogReplicatorTest, TestStartStop) {
-    EXPECT_TRUE(replicator_->StartFromSequenceId(0));
-    EXPECT_TRUE(replicator_->IsHealthy());
-    replicator_->Stop();
-    EXPECT_FALSE(replicator_->IsHealthy());
+    EXPECT_TRUE(replicator_->start_from_sequence_id(0));
+    EXPECT_TRUE(replicator_->is_healthy());
+    replicator_->stop();
+    EXPECT_FALSE(replicator_->is_healthy());
 }
 
 TEST_F(OpLogReplicatorTest, TestStartFromSequenceId) {
-    EXPECT_TRUE(replicator_->StartFromSequenceId(100));
-    EXPECT_TRUE(replicator_->IsHealthy());
+    EXPECT_TRUE(replicator_->start_from_sequence_id(100));
+    EXPECT_TRUE(replicator_->is_healthy());
 }
 
 // ========== Entry delivery tests ==========
 
 TEST_F(OpLogReplicatorTest, InjectEntry_Applied) {
-    replicator_->StartFromSequenceId(0);
+    replicator_->start_from_sequence_id(0);
 
     OpLogEntry entry =
-        MakeEntry(1, OpType_PUBLISH_ROUTE, "key1", MakePublishPayload("key1"));
-    Notifier().InjectEntry(entry);
+        MakeEntry(1, OP_TYPE_PUBLISH_ROUTE, "key1", MakePublishPayload("key1"));
+    get_notifier_().inject_entry(entry);
 
-    EXPECT_EQ(1u, replicator_->GetLastProcessedSequenceId());
-    EXPECT_EQ(2u, applier_->GetExpectedSequenceId());
-    EXPECT_TRUE(metadata_store_->RouteExists("key1"));
+    EXPECT_EQ(1u, replicator_->get_last_processed_sequence_id());
+    EXPECT_EQ(2u, applier_->get_expected_sequence_id());
+    EXPECT_TRUE(metadata_store_->route_exists("key1"));
 }
 
 TEST_F(OpLogReplicatorTest, InjectMultipleEntries_SequenceTracking) {
-    replicator_->StartFromSequenceId(0);
+    replicator_->start_from_sequence_id(0);
 
-    Notifier().InjectEntry(
-        MakeEntry(1, OpType_PUBLISH_ROUTE, "k1", MakePublishPayload("k1")));
-    Notifier().InjectEntry(
-        MakeEntry(2, OpType_PUBLISH_ROUTE, "k2", MakePublishPayload("k2")));
-    Notifier().InjectEntry(
-        MakeEntry(3, OpType_WITHDRAW_ROUTE, "k3", MakeWithdrawPayload("k3")));
+    get_notifier_().inject_entry(
+        MakeEntry(1, OP_TYPE_PUBLISH_ROUTE, "k1", MakePublishPayload("k1")));
+    get_notifier_().inject_entry(
+        MakeEntry(2, OP_TYPE_PUBLISH_ROUTE, "k2", MakePublishPayload("k2")));
+    get_notifier_().inject_entry(
+        MakeEntry(3, OP_TYPE_WITHDRAW_ROUTE, "k3", MakeWithdrawPayload("k3")));
 
-    EXPECT_EQ(3u, replicator_->GetLastProcessedSequenceId());
-    EXPECT_EQ(4u, applier_->GetExpectedSequenceId());
-    EXPECT_TRUE(metadata_store_->RouteExists("k1"));
-    EXPECT_TRUE(metadata_store_->RouteExists("k2"));
+    EXPECT_EQ(3u, replicator_->get_last_processed_sequence_id());
+    EXPECT_EQ(4u, applier_->get_expected_sequence_id());
+    EXPECT_TRUE(metadata_store_->route_exists("k1"));
+    EXPECT_TRUE(metadata_store_->route_exists("k2"));
 }
 
 TEST_F(OpLogReplicatorTest, InjectError_NotifiesCallback) {
     bool error_received = false;
-    replicator_->SetStateCallback([&](StandbyEvent event) {
+    replicator_->set_state_callback([&](StandbyEvent event) {
         if (event == StandbyEvent::WATCH_BROKEN) {
             error_received = true;
         }
     });
 
-    replicator_->StartFromSequenceId(0);
-    Notifier().InjectError(ErrorCode::ETCD_OPERATION_ERROR);
+    replicator_->start_from_sequence_id(0);
+    get_notifier_().inject_error(ErrorCode::ETCD_OPERATION_ERROR);
 
     EXPECT_TRUE(error_received);
 }
 
 TEST_F(OpLogReplicatorTest, FatalApplyFailureMarksReplicatorUnhealthy) {
     bool fatal_error_received = false;
-    replicator_->SetStateCallback([&](StandbyEvent event) {
+    replicator_->set_state_callback([&](StandbyEvent event) {
         if (event == StandbyEvent::FATAL_ERROR) {
             fatal_error_received = true;
         }
     });
 
-    replicator_->StartFromSequenceId(0);
-    Notifier().InjectEntry(
+    replicator_->start_from_sequence_id(0);
+    get_notifier_().inject_entry(
         MakeEntry(1, static_cast<OpType>(99), "key1", "payload"));
 
     EXPECT_TRUE(fatal_error_received);
-    EXPECT_FALSE(replicator_->IsHealthy());
-    EXPECT_EQ(0u, replicator_->GetLastProcessedSequenceId());
-    EXPECT_EQ(1u, applier_->GetFailedSequenceId());
+    EXPECT_FALSE(replicator_->is_healthy());
+    EXPECT_EQ(0u, replicator_->get_last_processed_sequence_id());
+    EXPECT_EQ(1u, applier_->get_failed_sequence_id());
 }
 
 TEST_F(OpLogReplicatorTest, MaintenanceProcessesFinalGap) {
-    replicator_->StartFromSequenceId(0);
+    replicator_->start_from_sequence_id(0);
 
-    Notifier().InjectEntry(MakeEntry(2, OpType_WITHDRAW_ROUTE, "key2",
-                                     MakeWithdrawPayload("key2")));
-    EXPECT_EQ(0u, replicator_->GetLastProcessedSequenceId());
-    EXPECT_EQ(1u, applier_->GetExpectedSequenceId());
+    get_notifier_().inject_entry(MakeEntry(2, OP_TYPE_WITHDRAW_ROUTE, "key2",
+                                           MakeWithdrawPayload("key2")));
+    EXPECT_EQ(0u, replicator_->get_last_processed_sequence_id());
+    EXPECT_EQ(1u, applier_->get_expected_sequence_id());
 
-    Notifier().RunMaintenance();
+    get_notifier_().run_maintenance();
     std::this_thread::sleep_for(std::chrono::milliseconds(3100));
-    Notifier().RunMaintenance();
+    get_notifier_().run_maintenance();
 
-    EXPECT_EQ(2u, replicator_->GetLastProcessedSequenceId());
-    EXPECT_EQ(3u, applier_->GetExpectedSequenceId());
+    EXPECT_EQ(2u, replicator_->get_last_processed_sequence_id());
+    EXPECT_EQ(3u, applier_->get_expected_sequence_id());
 }
 
 TEST_F(OpLogReplicatorTest, ConfirmedGapIsProcessedImmediately) {
-    replicator_->StartFromSequenceId(0);
+    replicator_->start_from_sequence_id(0);
 
-    Notifier().InjectEntry(MakeEntry(2, OpType_WITHDRAW_ROUTE, "key2",
-                                     MakeWithdrawPayload("key2")));
-    Notifier().RunMaintenance({1});
+    get_notifier_().inject_entry(MakeEntry(2, OP_TYPE_WITHDRAW_ROUTE, "key2",
+                                           MakeWithdrawPayload("key2")));
+    get_notifier_().run_maintenance({1});
 
-    EXPECT_EQ(2u, replicator_->GetLastProcessedSequenceId());
-    EXPECT_EQ(3u, applier_->GetExpectedSequenceId());
+    EXPECT_EQ(2u, replicator_->get_last_processed_sequence_id());
+    EXPECT_EQ(3u, applier_->get_expected_sequence_id());
 }
 
 TEST(PollingOpLogChangeNotifierTest, ReportsMiddleAndTrailingGaps) {
@@ -290,7 +290,7 @@ TEST(PollingOpLogChangeNotifierTest, ReportsMiddleAndTrailingGaps) {
 
     ASSERT_EQ(
         ErrorCode::OK,
-        notifier.Start(/*start_sequence_id=*/0, [](const OpLogEntry&) {},
+        notifier.start(/*start_sequence_id=*/0, [](const OpLogEntry&) {},
                        [](ErrorCode) {},
                        [&](const std::vector<uint64_t>& missing) {
                            maintenance_count.fetch_add(1);
@@ -304,7 +304,7 @@ TEST(PollingOpLogChangeNotifierTest, ReportsMiddleAndTrailingGaps) {
     for (int i = 0; i < 50 && maintenance_count.load() == 0; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    notifier.Stop();
+    notifier.stop();
 
     EXPECT_GT(maintenance_count.load(), 0);
     EXPECT_EQ(2u, max_missing_count.load());
@@ -316,15 +316,15 @@ TEST(PollingOpLogChangeNotifierTest, DoesNotSleepWhenOnlyMissingRangeAdvances) {
 
     ASSERT_EQ(
         ErrorCode::OK,
-        notifier.Start(/*start_sequence_id=*/0, [](const OpLogEntry&) {},
+        notifier.start(/*start_sequence_id=*/0, [](const OpLogEntry&) {},
                        [](ErrorCode) {}, [](const std::vector<uint64_t>&) {}));
 
-    for (int i = 0; i < 50 && store.ReadCount() < 2; ++i) {
+    for (int i = 0; i < 50 && store.read_count() < 2; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    notifier.Stop();
+    notifier.stop();
 
-    EXPECT_GE(store.ReadCount(), 2);
+    EXPECT_GE(store.read_count(), 2);
 }
 
 TEST(PollingOpLogChangeNotifierTest, UsesConfiguredBatchSize) {
@@ -332,25 +332,25 @@ TEST(PollingOpLogChangeNotifierTest, UsesConfiguredBatchSize) {
     PollingOpLogChangeNotifier notifier(&store, /*poll_interval_ms=*/10,
                                         /*poll_batch_size=*/7);
     ASSERT_EQ(ErrorCode::OK,
-              notifier.Start(/*start_sequence_id=*/0, [](const OpLogEntry&) {},
+              notifier.start(/*start_sequence_id=*/0, [](const OpLogEntry&) {},
                              [](ErrorCode) {}));
-    for (int i = 0; i < 50 && store.ReadCount() == 0; ++i) {
+    for (int i = 0; i < 50 && store.read_count() == 0; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    notifier.Stop();
+    notifier.stop();
 
-    EXPECT_GT(store.ReadCount(), 0);
-    EXPECT_EQ(7u, store.LastLimit());
+    EXPECT_GT(store.read_count(), 0);
+    EXPECT_EQ(7u, store.last_limit());
 }
 
 // ========== Utility tests ==========
 
 TEST_F(OpLogReplicatorTest, GetLastProcessedSequenceId_InitiallyZero) {
-    EXPECT_EQ(0u, replicator_->GetLastProcessedSequenceId());
+    EXPECT_EQ(0u, replicator_->get_last_processed_sequence_id());
 }
 
 TEST_F(OpLogReplicatorTest, IsHealthy_FalseBeforeStart) {
-    EXPECT_FALSE(replicator_->IsHealthy());
+    EXPECT_FALSE(replicator_->is_healthy());
 }
 
 }  // namespace mooncake::test

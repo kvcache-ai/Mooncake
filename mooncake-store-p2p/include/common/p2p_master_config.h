@@ -50,7 +50,7 @@ struct P2PMasterConfig {
         std::string store_type = "localfs";
         std::string data_dir = "/tmp/mooncake_oplog";
         uint64_t async_queue_max_entries = 100000;
-        uint32_t async_write_batch_size = kDefaultRedisOpLogWriteBatchSize;
+        uint32_t async_write_batch_size = DEFAULT_REDIS_OP_LOG_WRITE_BATCH_SIZE;
         std::string async_queue_overflow_mode = "reject";
         uint64_t best_effort_max_retries = 3;
         uint32_t latest_stall_timeout_sec = 10;

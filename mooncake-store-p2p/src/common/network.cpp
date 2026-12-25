@@ -17,7 +17,7 @@
 
 namespace mooncake {
 
-bool isPortAvailable(int port) {
+bool IsPortAvailable(int port) {
     int sock = socket(AF_INET, SOCK_STREAM, 0);
     if (sock < 0) return false;
 
@@ -38,10 +38,10 @@ bool isPortAvailable(int port) {
 // AutoPortBinder implementation
 AutoPortBinder::AutoPortBinder(int min_port, int max_port)
     : socket_fd_(-1), port_(-1), min_port_(min_port), max_port_(max_port) {
-    tryBindPort();
+    try_bind_port_();
 }
 
-int AutoPortBinder::tryBindPort() {
+int AutoPortBinder::try_bind_port_() {
     static std::random_device rand_gen;
     std::mt19937 gen(rand_gen());
     std::uniform_int_distribution<> rand_dist(min_port_, max_port_);
@@ -74,7 +74,7 @@ int AutoPortBinder::rebind() {
         socket_fd_ = -1;
     }
     port_ = -1;
-    return tryBindPort();
+    return try_bind_port_();
 }
 
 AutoPortBinder::~AutoPortBinder() {
@@ -83,7 +83,7 @@ AutoPortBinder::~AutoPortBinder() {
     }
 }
 
-tl::expected<std::string, int> httpGet(const std::string &url) {
+tl::expected<std::string, int> HttpGet(const std::string &url) {
     coro_http::coro_http_client client;
     auto res = client.get(url);
     if (res.status == 200) {
@@ -147,7 +147,7 @@ tl::expected<std::string, std::string> GetInterfaceIPv4Address(
                           "' has no IPv4 address");
 }
 
-int getFreeTcpPort() {
+int GetFreeTcpPort() {
     int sock = ::socket(AF_INET, SOCK_STREAM, 0);
     if (sock < 0) return -1;
     sockaddr_in addr{};
@@ -168,7 +168,7 @@ int getFreeTcpPort() {
     return port;
 }
 
-std::vector<int> getFreeTcpPorts(int count) {
+std::vector<int> GetFreeTcpPorts(int count) {
     std::vector<int> ports;
     std::vector<int> sockets;
     ports.reserve(count);

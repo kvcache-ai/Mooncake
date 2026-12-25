@@ -24,27 +24,27 @@ class LocalFsOpLogStore : public OpLogStore {
                                int poll_interval_ms = 1000);
     ~LocalFsOpLogStore();
 
-    ErrorCode Init() override;
-    ErrorCode WriteOpLog(const OpLogEntry& entry, bool sync = true) override;
-    ErrorCode ReadOpLog(uint64_t sequence_id, OpLogEntry& entry) override;
-    ErrorCode ReadOpLogSince(uint64_t start_sequence_id, size_t limit,
-                             std::vector<OpLogEntry>& entries) override;
-    ErrorCode GetLatestSequenceId(uint64_t& sequence_id) override;
-    ErrorCode GetMaxSequenceId(uint64_t& sequence_id) override;
-    ErrorCode UpdateLatestSequenceId(uint64_t sequence_id) override;
-    ErrorCode RecordSnapshotSequenceId(const std::string& snapshot_id,
-                                       uint64_t sequence_id) override;
-    ErrorCode GetSnapshotSequenceId(const std::string& snapshot_id,
-                                    uint64_t& sequence_id) override;
-    ErrorCode CleanupOpLogBefore(uint64_t before_sequence_id) override;
-    std::unique_ptr<OpLogChangeNotifier> CreateChangeNotifier(
+    ErrorCode init() override;
+    ErrorCode write_op_log(const OpLogEntry& entry, bool sync = true) override;
+    ErrorCode read_op_log(uint64_t sequence_id, OpLogEntry& entry) override;
+    ErrorCode read_op_log_since(uint64_t start_sequence_id, size_t limit,
+                                std::vector<OpLogEntry>& entries) override;
+    ErrorCode get_latest_sequence_id(uint64_t& sequence_id) override;
+    ErrorCode get_max_sequence_id(uint64_t& sequence_id) override;
+    ErrorCode update_latest_sequence_id(uint64_t sequence_id) override;
+    ErrorCode record_snapshot_sequence_id(const std::string& snapshot_id,
+                                          uint64_t sequence_id) override;
+    ErrorCode get_snapshot_sequence_id(const std::string& snapshot_id,
+                                       uint64_t& sequence_id) override;
+    ErrorCode cleanup_op_log_before(uint64_t before_sequence_id) override;
+    std::unique_ptr<OpLogChangeNotifier> create_change_notifier(
         const std::string& cluster_id, size_t poll_batch_size = 1000) override;
 
    private:
     // Segment file format: 32-byte header + length-prefixed entries
-    static constexpr char kSegmentMagic[4] = {'M', 'C', 'S', 'G'};
-    static constexpr uint32_t kSegmentVersion = 1;
-    static constexpr size_t kSegmentHeaderSize = 32;
+    static constexpr char SEGMENT_MAGIC[4] = {'M', 'C', 'S', 'G'};
+    static constexpr uint32_t SEGMENT_VERSION = 1;
+    static constexpr size_t SEGMENT_HEADER_SIZE = 32;
 
     // Segment header layout (all little-endian):
     //   [0..3]   magic    "MCSG"
@@ -61,7 +61,7 @@ class LocalFsOpLogStore : public OpLogStore {
         uint32_t entry_count;
         uint32_t reserved;
     };
-    static_assert(sizeof(SegmentHeader) == kSegmentHeaderSize,
+    static_assert(sizeof(SegmentHeader) == SEGMENT_HEADER_SIZE,
                   "SegmentHeader must be 32 bytes");
 
     // Segment file name info parsed from filename
@@ -79,45 +79,46 @@ class LocalFsOpLogStore : public OpLogStore {
     };
 
     // Directory and path helpers
-    std::string SegmentsDir() const;
-    std::string SnapshotsDir() const;
-    std::string LatestFilePath() const;
-    std::string BuildSegmentFilename(uint64_t min_seq, uint64_t max_seq) const;
-    std::string BuildSnapshotPath(const std::string& snapshot_id) const;
+    std::string segments_dir_() const;
+    std::string snapshots_dir_() const;
+    std::string latest_file_path_() const;
+    std::string build_segment_filename_(uint64_t min_seq,
+                                        uint64_t max_seq) const;
+    std::string build_snapshot_path_(const std::string& snapshot_id) const;
 
     // Segment I/O
-    ErrorCode WriteSegmentFile(const std::vector<BatchEntry>& entries);
-    ErrorCode ReadSegmentEntries(const std::string& filepath,
-                                 std::vector<OpLogEntry>& entries);
-    ErrorCode ReadSegmentHeader(const std::string& filepath,
-                                SegmentHeader& header);
-    std::vector<SegmentInfo> ListSegments() const;
-    static bool ParseSegmentFilename(const std::string& filename,
-                                     uint64_t& min_seq, uint64_t& max_seq);
-    ErrorCode NormalizeBatchEntries(std::vector<BatchEntry>& entries) const;
-    ErrorCode VerifyPersistedEntryMatches(uint64_t sequence_id,
-                                          const std::string& serialized_value);
-    ErrorCode RecoverPersistedState();
+    ErrorCode write_segment_file_(const std::vector<BatchEntry>& entries);
+    ErrorCode read_segment_entries_(const std::string& filepath,
+                                    std::vector<OpLogEntry>& entries);
+    ErrorCode read_segment_header_(const std::string& filepath,
+                                   SegmentHeader& header);
+    std::vector<SegmentInfo> list_segments_() const;
+    static bool parse_segment_filename_(const std::string& filename,
+                                        uint64_t& min_seq, uint64_t& max_seq);
+    ErrorCode normalize_batch_entries_(std::vector<BatchEntry>& entries) const;
+    ErrorCode verify_persisted_entry_matches_(
+        uint64_t sequence_id, const std::string& serialized_value);
+    ErrorCode recover_persisted_state_();
 
     // Atomic file write: write to .tmp, fsync, rename
-    ErrorCode AtomicWriteFile(const std::string& target_path,
-                              const std::string& content);
-    ErrorCode AtomicWriteFile(const std::string& target_path, const void* data,
-                              size_t size);
+    ErrorCode atomic_write_file_(const std::string& target_path,
+                                 const std::string& content);
+    ErrorCode atomic_write_file_(const std::string& target_path,
+                                 const void* data, size_t size);
 
     // Cleanup temp files from previous crash
-    void CleanupTempFiles();
+    void cleanup_temp_files_();
 
     // Snapshot ID validation
-    static bool ValidateSnapshotId(const std::string& snapshot_id);
+    static bool validate_snapshot_id_(const std::string& snapshot_id);
 
     // Read a uint64 value from a single-value text file
-    ErrorCode ReadUint64FromFile(const std::string& filepath,
-                                 uint64_t& value) const;
+    ErrorCode read_uint64_from_file_(const std::string& filepath,
+                                     uint64_t& value) const;
 
     // Batch write thread
-    void BatchWriteThread();
-    void FlushBatch();
+    void batch_write_loop_();
+    void flush_batch_();
 
     // Members
     std::string cluster_id_;
@@ -136,11 +137,11 @@ class LocalFsOpLogStore : public OpLogStore {
     std::atomic<uint64_t> last_persisted_seq_id_{0};
 
     // Batch write configs
-    static constexpr size_t kBatchCountLimit = 100;
-    static constexpr int kBatchTimeoutMs = 100;
-    static constexpr int kSyncWaitTimeoutMs = 3000;
-    static constexpr int kFlushRetryCount = 3;
-    static constexpr int kFlushRetryIntervalMs = 50;
+    static constexpr size_t BATCH_COUNT_LIMIT = 100;
+    static constexpr int BATCH_TIMEOUT_MS = 100;
+    static constexpr int SYNC_WAIT_TIMEOUT_MS = 3000;
+    static constexpr int FLUSH_RETRY_COUNT = 3;
+    static constexpr int FLUSH_RETRY_INTERVAL_MS = 50;
 };
 
 }  // namespace mooncake

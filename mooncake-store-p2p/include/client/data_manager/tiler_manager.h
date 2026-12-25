@@ -55,7 +55,7 @@ struct LogicalTilerConfig {
  *        logical half reaches TilerManager.
  */
 struct TilerConfig {
-    inline static constexpr double kDefaultOffloadHighWatermark = 0.9;
+    inline static constexpr double DEFAULT_OFFLOAD_HIGH_WATERMARK = 0.9;
 
     LogicalTilerConfig logical;
     BlockPoolConfig pool;
@@ -65,8 +65,8 @@ struct TilerConfig {
         // nullopt inherits the global movement.offload_high_watermark.
         std::optional<double> offload_high_watermark;
 
-        double EffectiveOffloadHighWatermark(
-            double fallback = kDefaultOffloadHighWatermark) const {
+        double effective_offload_high_watermark(
+            double fallback = DEFAULT_OFFLOAD_HIGH_WATERMARK) const {
             return offload_high_watermark.value_or(fallback);
         }
     } placement_policy;
@@ -84,15 +84,15 @@ class TilerManager {
                  std::shared_ptr<BlockPool> block_pool,
                  BlockRegistry block_registry, EventPublisher event_publisher,
                  double offload_high_watermark =
-                     TilerConfig::kDefaultOffloadHighWatermark);
+                     TilerConfig::DEFAULT_OFFLOAD_HIGH_WATERMARK);
 
     /** @param alignment 0 means the pool's minimum alignment. */
-    tl::expected<MutableBlock, ErrorCode> Allocate(size_t size,
+    tl::expected<MutableBlock, ErrorCode> allocate(size_t size,
                                                    size_t alignment = 0);
 
     /** Register under this tiler's own view of the key's registration. */
-    tl::expected<ImmutableBlock, ErrorCode> Register(std::string_view key,
-                                                     CompletedBlock&& block);
+    tl::expected<ImmutableBlock, ErrorCode> register_block(
+        std::string_view key, CompletedBlock&& block);
 
     /**
      * @brief Register under a registration the caller already holds.
@@ -108,16 +108,16 @@ class TilerManager {
      *        on a full queue, a whole inline policy update -- while the key is
      *        locked, blocking other mutations of the same key.
      */
-    tl::expected<ImmutableBlock, ErrorCode> RegisterWithHandle(
+    tl::expected<ImmutableBlock, ErrorCode> register_with_handle(
         CompletedBlock&& block, const BlockRegistrationHandle& registration,
         bool defer_notify = false);
 
-    /** The deferred half of RegisterWithHandle(defer_notify = true). */
-    void NotifyRegistered(const BlockRegistrationHandle& registration,
-                          const BlockId& block_id, size_t size_bytes) const;
+    /** The deferred half of register_with_handle(defer_notify = true). */
+    void notify_registered(const BlockRegistrationHandle& registration,
+                           const BlockId& block_id, size_t size_bytes) const;
 
     /** Exact lookup. A registry presence hint is never a substitute. */
-    tl::expected<ImmutableBlock, ErrorCode> Match(
+    tl::expected<ImmutableBlock, ErrorCode> match(
         const BlockRegistrationHandle& registration) const;
 
     /**
@@ -131,8 +131,8 @@ class TilerManager {
      *
      * Call it outside every index shard lock.
      */
-    void NotifyAccess(const BlockRegistrationHandle& registration,
-                      const ImmutableBlock& block) const;
+    void notify_access(const BlockRegistrationHandle& registration,
+                       const ImmutableBlock& block) const;
 
     /**
      * @param expected_id when set, only remove a matching BlockId.
@@ -142,43 +142,43 @@ class TilerManager {
      * @param defer_notify see RegisterWithHandle. When true the caller must
      *        call NotifyDeleted after releasing the mutation guard.
      */
-    tl::expected<void, ErrorCode> Delete(
+    tl::expected<void, ErrorCode> delete_key(
         const BlockRegistrationHandle& registration,
         std::optional<BlockId> expected_id = std::nullopt,
         bool defer_notify = false);
 
-    /** The deferred half of Delete(defer_notify = true). */
-    void NotifyDeleted(const BlockRegistrationHandle& registration,
-                       const BlockId& block_id, size_t size_bytes) const;
+    /** The deferred half of delete_key(defer_notify = true). */
+    void notify_deleted(const BlockRegistrationHandle& registration,
+                        const BlockId& block_id, size_t size_bytes) const;
 
     /** The injected visibility and victim-ordering backend. */
-    BlockIndex* Index() const { return block_index_.get(); }
+    BlockIndex* index() const { return block_index_.get(); }
 
     /** Detach every entry. Returns the detached entries for outside release. */
-    std::vector<BlockEntryPtr> DrainAll();
+    std::vector<BlockEntryPtr> drain_all();
 
     /** Snapshot one index shard without locking any other. */
-    std::vector<BlockEntryPtr> SnapshotShard(size_t shard_id) const;
-    size_t ShardCount() const;
+    std::vector<BlockEntryPtr> snapshot_shard(size_t shard_id) const;
+    size_t shard_count() const;
 
-    TierView GetView() const;
-    UUID Id() const { return tiler_id_; }
-    MemoryType Medium() const { return memory_type_; }
-    int32_t Priority() const { return priority_; }
-    double OffloadHighWatermark() const { return offload_high_watermark_; }
-    BlockPoolCapabilities Capabilities() const;
-    bool IsTeAddressable() const;
+    TierView get_view() const;
+    UUID id() const { return tiler_id_; }
+    MemoryType medium() const { return memory_type_; }
+    int32_t priority() const { return priority_; }
+    double offload_high_watermark() const { return offload_high_watermark_; }
+    BlockPoolCapabilities capabilities() const;
+    bool is_te_addressable() const;
 
-    size_t Capacity() const;
-    size_t Usage() const;
-    std::function<size_t()> UsageReader() const;
+    size_t capacity() const;
+    size_t usage() const;
+    std::function<size_t()> usage_reader() const;
     using ReplicaObserver =
         std::function<void(const BlockRegistrationHandle&, bool)>;
-    void SetReplicaObserver(ReplicaObserver observer) {
+    void set_replica_observer(ReplicaObserver observer) {
         replica_observer_ = std::move(observer);
     }
-    size_t FreeBytes() const;
-    BlockIndexStats IndexStats() const;
+    size_t free_bytes() const;
+    BlockIndexStats index_stats() const;
 
     /**
      * @brief Attach the event sink.
@@ -187,18 +187,18 @@ class TilerManager {
      * policy, which in turn needs the full tiler topology. Must be called
      * during initialization, before any request is served.
      */
-    void SetEventPublisher(EventPublisher publisher);
+    void set_event_publisher(EventPublisher publisher);
 
     /**
      * @brief Reject new work. Allocate and Register report SHUTTING_DOWN
      *        afterwards; Match keeps serving the committed index, which stays
-     *        intact until DrainAll().
+     *        intact until drain_all().
      */
-    void Stop();
-    bool IsStopped() const;
+    void stop();
+    bool is_stopped() const;
 
    private:
-    tl::expected<ImmutableBlock, ErrorCode> InsertRegistered(
+    tl::expected<ImmutableBlock, ErrorCode> insert_registered_(
         CompletedBlock&& block, const BlockRegistrationHandle& registration,
         bool defer_notify);
 
@@ -232,7 +232,7 @@ struct MultiTiler {
     // Non-owning index, built alongside by_priority.
     std::unordered_map<UUID, TilerManager*, boost::hash<UUID>> by_id;
 
-    TilerManager* Find(const UUID& tiler_id) const;
+    TilerManager* find(const UUID& tiler_id) const;
 
     /**
      * @brief Tilers whose blocks expose a TransferEngine-usable address, in
@@ -245,16 +245,16 @@ struct MultiTiler {
      * separate deployment fact, warned about at pool init rather than used to
      * reroute writes.
      */
-    std::vector<TilerManager*> TeAddressable() const;
+    std::vector<TilerManager*> te_addressable() const;
 
     /** All tilers, in descending priority order. */
-    std::vector<TilerManager*> All() const;
+    std::vector<TilerManager*> all() const;
 
-    bool Empty() const { return by_priority.empty(); }
-    size_t Size() const { return by_priority.size(); }
+    bool empty() const { return by_priority.empty(); }
+    size_t size() const { return by_priority.size(); }
 
     /** Rebuilds by_id from by_priority and sorts by descending priority. */
-    void Rebuild();
+    void rebuild();
 };
 
 }  // namespace mooncake

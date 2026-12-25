@@ -22,14 +22,14 @@ P2PClientMeta::P2PClientMeta(const UUID& client_id,
 
 P2PClientMeta::~P2PClientMeta() {
     if (registered_) {
-        P2PMasterMetricManager::instance().OnClientRemoved(client_id_);
+        P2PMasterMetricManager::instance().on_client_removed(client_id_);
     }
 }
 
-tl::expected<void, ErrorCode> P2PClientMeta::MountSegment(
+tl::expected<void, ErrorCode> P2PClientMeta::mount_segment(
     const P2PSegment& segment) {
-    SharedMutexLocker lock(&client_mutex_, shared_lock);
-    auto check_ret = InnerStatusCheck();
+    SharedMutexLocker lock(&client_mutex_, SHARED_LOCK);
+    auto check_ret = inner_status_check_();
     if (!check_ret.has_value()) {
         LOG(ERROR) << "fail to inner check client status"
                    << ", client_id=" << client_id_
@@ -37,7 +37,7 @@ tl::expected<void, ErrorCode> P2PClientMeta::MountSegment(
         return check_ret;
     }
 
-    auto ret = segment_manager_.MountSegment(segment);
+    auto ret = segment_manager_.mount_segment(segment);
     if (!ret.has_value()) {
         if (ret.error() == ErrorCode::SEGMENT_ALREADY_EXISTS) {
             LOG(WARNING) << "attempt to mount segment but it already exists"
@@ -60,11 +60,11 @@ tl::expected<void, ErrorCode> P2PClientMeta::MountSegment(
     return {};
 }
 
-tl::expected<void, ErrorCode> P2PClientMeta::UnmountSegment(
+tl::expected<void, ErrorCode> P2PClientMeta::unmount_segment(
     const UUID& segment_id) {
     {
-        SharedMutexLocker lock(&client_mutex_, shared_lock);
-        auto check_ret = InnerStatusCheck();
+        SharedMutexLocker lock(&client_mutex_, SHARED_LOCK);
+        auto check_ret = inner_status_check_();
         if (!check_ret.has_value()) {
             LOG(ERROR) << "fail to inner check client status"
                        << ", client_id=" << client_id_
@@ -72,7 +72,7 @@ tl::expected<void, ErrorCode> P2PClientMeta::UnmountSegment(
             return check_ret;
         }
 
-        auto ret = segment_manager_.UnmountSegment(segment_id);
+        auto ret = segment_manager_.unmount_segment(segment_id);
         if (!ret.has_value()) {
             if (ret.error() == ErrorCode::SEGMENT_NOT_FOUND) {
                 LOG(WARNING)
@@ -97,87 +97,87 @@ tl::expected<void, ErrorCode> P2PClientMeta::UnmountSegment(
     return {};
 }
 
-tl::expected<std::vector<P2PSegment>, ErrorCode> P2PClientMeta::GetSegments() {
-    SharedMutexLocker lock(&client_mutex_, shared_lock);
-    auto check_ret = InnerStatusCheck();
+tl::expected<std::vector<P2PSegment>, ErrorCode> P2PClientMeta::get_segments() {
+    SharedMutexLocker lock(&client_mutex_, SHARED_LOCK);
+    auto check_ret = inner_status_check_();
     if (!check_ret.has_value()) {
         LOG(ERROR) << "fail to inner check client status"
                    << ", client_id=" << client_id_
                    << ", ret=" << check_ret.error();
         return tl::make_unexpected(check_ret.error());
     }
-    return segment_manager_.GetSegments();
+    return segment_manager_.get_segments();
 }
 
-tl::expected<std::pair<size_t, size_t>, ErrorCode> P2PClientMeta::QuerySegments(
-    const std::string& segment_name) {
-    SharedMutexLocker lock(&client_mutex_, shared_lock);
-    auto check_ret = InnerStatusCheck();
+tl::expected<std::pair<size_t, size_t>, ErrorCode>
+P2PClientMeta::query_segments(const std::string& segment_name) {
+    SharedMutexLocker lock(&client_mutex_, SHARED_LOCK);
+    auto check_ret = inner_status_check_();
     if (!check_ret.has_value()) {
         LOG(ERROR) << "fail to inner check client status"
                    << ", client_id=" << client_id_
                    << ", ret=" << check_ret.error();
         return tl::make_unexpected(check_ret.error());
     }
-    return segment_manager_.QuerySegments(segment_name);
+    return segment_manager_.query_segments(segment_name);
 }
 
-tl::expected<P2PSegment, ErrorCode> P2PClientMeta::QuerySegment(
+tl::expected<P2PSegment, ErrorCode> P2PClientMeta::query_segment(
     const UUID& segment_id) {
-    SharedMutexLocker lock(&client_mutex_, shared_lock);
-    auto check_ret = InnerStatusCheck();
+    SharedMutexLocker lock(&client_mutex_, SHARED_LOCK);
+    auto check_ret = inner_status_check_();
     if (!check_ret.has_value()) {
         LOG(ERROR) << "fail to inner check client status"
                    << ", client_id=" << client_id_
                    << ", ret=" << check_ret.error();
         return tl::make_unexpected(check_ret.error());
     }
-    return segment_manager_.QuerySegment(segment_id);
+    return segment_manager_.query_segment(segment_id);
 }
 
-tl::expected<void, ErrorCode> P2PClientMeta::CheckSegmentAvailable(
+tl::expected<void, ErrorCode> P2PClientMeta::check_segment_available(
     const UUID& segment_id) const {
-    SharedMutexLocker lock(&client_mutex_, shared_lock);
-    auto check_ret = InnerStatusCheck();
+    SharedMutexLocker lock(&client_mutex_, SHARED_LOCK);
+    auto check_ret = inner_status_check_();
     if (!check_ret.has_value()) {
         LOG(ERROR) << "fail to inner check client status"
                    << ", client_id=" << client_id_
                    << ", ret=" << check_ret.error();
         return check_ret;
     }
-    return segment_manager_.CheckSegmentExists(segment_id);
+    return segment_manager_.check_segment_exists(segment_id);
 }
 
-void P2PClientMeta::SetSegmentRemovalCallback(SegmentRemovalCallback cb) {
+void P2PClientMeta::set_segment_removal_callback(SegmentRemovalCallback cb) {
     segment_removal_cb_ = std::move(cb);
 }
 
 P2PClientHealthState P2PClientMeta::get_health_state() const {
-    SharedMutexLocker lock(&client_mutex_, shared_lock);
+    SharedMutexLocker lock(&client_mutex_, SHARED_LOCK);
     return health_state_;
 }
 
 bool P2PClientMeta::is_health() const {
-    SharedMutexLocker lock(&client_mutex_, shared_lock);
+    SharedMutexLocker lock(&client_mutex_, SHARED_LOCK);
     return !recycled_ && health_state_.status == P2PClientStatus::HEALTH;
 }
 
-std::pair<P2PClientStatus, P2PClientStatus> P2PClientMeta::Heartbeat() {
+std::pair<P2PClientStatus, P2PClientStatus> P2PClientMeta::heartbeat() {
     SharedMutexLocker lock(&client_mutex_);
-    InnerUpdateHeartbeat();
-    auto transition = InnerUpdateHealthStatus();
-    ApplyHealthTransition(transition.first, transition.second);
+    inner_update_heartbeat_();
+    auto transition = inner_update_health_status_();
+    apply_health_transition_(transition.first, transition.second);
     return transition;
 }
 
-std::pair<P2PClientStatus, P2PClientStatus> P2PClientMeta::CheckHealth() {
+std::pair<P2PClientStatus, P2PClientStatus> P2PClientMeta::check_health() {
     SharedMutexLocker lock(&client_mutex_);
-    auto transition = InnerUpdateHealthStatus();
-    ApplyHealthTransition(transition.first, transition.second);
+    auto transition = inner_update_health_status_();
+    apply_health_transition_(transition.first, transition.second);
     return transition;
 }
 
-void P2PClientMeta::InnerUpdateHeartbeat() {
+void P2PClientMeta::inner_update_heartbeat_() {
     if (health_state_.status == P2PClientStatus::CRASHED) {
         LOG(WARNING) << "heartbeat received while in CRASHED state, "
                         "timestamp will not update"
@@ -192,7 +192,7 @@ void P2PClientMeta::InnerUpdateHeartbeat() {
 }
 
 std::pair<P2PClientStatus, P2PClientStatus>
-P2PClientMeta::InnerUpdateHealthStatus() {
+P2PClientMeta::inner_update_health_status_() {
     const auto now = std::chrono::steady_clock::now();
     const P2PClientStatus old_status = health_state_.status;
     const auto elapsed_ms =
@@ -226,14 +226,14 @@ P2PClientMeta::InnerUpdateHealthStatus() {
     if (health_state_.status != old_status) {
         LOG(INFO) << "Client status changed"
                   << ", client_id=" << client_id_
-                  << ", old_status=" << HealthToString(old_status)
-                  << ", new_status=" << HealthToString(health_state_.status);
+                  << ", old_status=" << health_to_string_(old_status)
+                  << ", new_status=" << health_to_string_(health_state_.status);
     }
     return {old_status, health_state_.status};
 }
 
-void P2PClientMeta::ApplyHealthTransition(P2PClientStatus old_status,
-                                          P2PClientStatus new_status) {
+void P2PClientMeta::apply_health_transition_(P2PClientStatus old_status,
+                                             P2PClientStatus new_status) {
     if (old_status == new_status || !registered_) {
         return;
     }
@@ -265,7 +265,7 @@ void P2PClientMeta::ApplyHealthTransition(P2PClientStatus old_status,
     }
 }
 
-tl::expected<void, ErrorCode> P2PClientMeta::InnerStatusCheck() const {
+tl::expected<void, ErrorCode> P2PClientMeta::inner_status_check_() const {
     if (recycled_) {
         LOG(WARNING) << "Client metadata has been recycled"
                      << ", client_id=" << client_id_;
@@ -274,13 +274,13 @@ tl::expected<void, ErrorCode> P2PClientMeta::InnerStatusCheck() const {
     if (health_state_.status != P2PClientStatus::HEALTH) {
         LOG(WARNING) << "Client is not HEALTH"
                      << ", client_id=" << client_id_
-                     << ", status=" << HealthToString(health_state_.status);
+                     << ", status=" << health_to_string_(health_state_.status);
         return tl::make_unexpected(ErrorCode::CLIENT_UNHEALTHY);
     }
     return {};
 }
 
-void P2PClientMeta::RecycleMeta() {
+void P2PClientMeta::recycle_meta() {
     std::vector<UUID> removed_segments;
     {
         SharedMutexLocker lock(&client_mutex_);
@@ -292,11 +292,11 @@ void P2PClientMeta::RecycleMeta() {
         recycled_ = true;
         LOG(INFO) << "start to recycle client meta"
                   << ", client_id=" << client_id_;
-        auto segments_res = segment_manager_.GetSegments();
+        auto segments_res = segment_manager_.get_segments();
         if (segments_res) {
             removed_segments.reserve(segments_res->size());
             for (const auto& segment : *segments_res) {
-                auto ret = segment_manager_.UnmountSegment(segment.id);
+                auto ret = segment_manager_.unmount_segment(segment.id);
                 if (!ret.has_value()) {
                     LOG(ERROR) << "Failed to unmount segment"
                                << ", client_id=" << client_id_
@@ -321,7 +321,7 @@ void P2PClientMeta::RecycleMeta() {
               << ", client_id=" << client_id_;
 }
 
-std::string P2PClientMeta::HealthToString(P2PClientStatus status) const {
+std::string P2PClientMeta::health_to_string_(P2PClientStatus status) const {
     switch (status) {
         case P2PClientStatus::HEALTH:
             return "HEALTH";
@@ -335,9 +335,9 @@ std::string P2PClientMeta::HealthToString(P2PClientStatus status) const {
     return "UNKNOWN";
 }
 
-tl::expected<std::vector<std::string>, ErrorCode> P2PClientMeta::QueryIp() {
-    SharedMutexLocker lock(&client_mutex_, shared_lock);
-    auto check_ret = InnerStatusCheck();
+tl::expected<std::vector<std::string>, ErrorCode> P2PClientMeta::query_ip() {
+    SharedMutexLocker lock(&client_mutex_, SHARED_LOCK);
+    auto check_ret = inner_status_check_();
     if (!check_ret.has_value()) {
         LOG(ERROR) << "fail to inner check client status"
                    << ", client_id=" << client_id_
@@ -347,15 +347,15 @@ tl::expected<std::vector<std::string>, ErrorCode> P2PClientMeta::QueryIp() {
     return std::vector<std::string>{ip_address_};
 }
 
-SyncSegmentMetaResult P2PClientMeta::UpdateSegmentUsages(
+SyncSegmentMetaResult P2PClientMeta::update_segment_usages(
     const std::vector<TierUsageInfo>& usages) {
     SyncSegmentMetaResult result;
     for (const auto& usage : usages) {
         SyncSegmentMetaResult::SubResult sub_res;
         sub_res.segment_id = usage.segment_id;
 
-        auto old_usage =
-            segment_manager_.UpdateSegmentUsage(usage.segment_id, usage.usage);
+        auto old_usage = segment_manager_.update_segment_usage(usage.segment_id,
+                                                               usage.usage);
         if (!old_usage.has_value()) {
             LOG(WARNING) << "fail to update segment usage"
                          << ", client_id: " << client_id_
@@ -372,12 +372,12 @@ SyncSegmentMetaResult P2PClientMeta::UpdateSegmentUsages(
     return result;
 }
 
-size_t P2PClientMeta::GetAvailableCapacity() const {
-    const auto [capacity, usage] = segment_manager_.GetCapacityUsage();
+size_t P2PClientMeta::get_available_capacity() const {
+    const auto [capacity, usage] = segment_manager_.get_capacity_usage();
     return capacity > usage ? capacity - usage : 0;
 }
 
-P2PClientMeta::CapacityStat P2PClientMeta::GetWriteScoreCapacity(
+P2PClientMeta::CapacityStat P2PClientMeta::get_write_score_capacity_(
     const std::vector<std::string>& tag_filters, int priority_limit,
     bool top_tier_only) const {
     // A segment is eligible for scoring if it carries no filtered tag and its
@@ -395,7 +395,7 @@ P2PClientMeta::CapacityStat P2PClientMeta::GetWriteScoreCapacity(
 
     CapacityStat all, top;
     int max_priority = std::numeric_limits<int>::min();
-    segment_manager_.ForEachSegment([&](const P2PSegment& seg) -> bool {
+    segment_manager_.for_each_segment([&](const P2PSegment& seg) -> bool {
         if (!eligible(seg)) return false;
         const size_t free = seg.size > seg.usage ? seg.size - seg.usage : 0;
         all.total += seg.size;
@@ -412,13 +412,13 @@ P2PClientMeta::CapacityStat P2PClientMeta::GetWriteScoreCapacity(
     return top_tier_only ? top : all;
 }
 
-std::optional<P2PWriteCandidate> P2PClientMeta::GetWriteRouteCandidate(
+std::optional<P2PWriteCandidate> P2PClientMeta::get_write_route_candidate(
     const P2PWriteRouteConfig& config) const {
-    SharedMutexLocker lock(&client_mutex_, shared_lock);
+    SharedMutexLocker lock(&client_mutex_, SHARED_LOCK);
     if (recycled_) {
         return std::nullopt;
     }
-    const CapacityStat capacity = GetWriteScoreCapacity(
+    const CapacityStat capacity = get_write_score_capacity_(
         config.tag_filters, config.priority_limit, config.top_tier_only);
     if (capacity.total == 0) {
         return std::nullopt;

@@ -58,7 +58,7 @@ RegistrationMutationGuard::RegistrationMutationGuard(
     }
 }
 
-bool RegistrationMutationGuard::IsRetired() const {
+bool RegistrationMutationGuard::is_retired() const {
     return inner_ == nullptr || inner_->retired.load(std::memory_order_acquire);
 }
 
@@ -68,17 +68,17 @@ bool RegistrationMutationGuard::IsRetired() const {
 
 namespace {
 const std::string& EmptyKey() {
-    static const std::string kEmpty;
-    return kEmpty;
+    static const std::string EMPTY_STRING;
+    return EMPTY_STRING;
 }
 }  // namespace
 
-const std::string& BlockRegistrationHandle::Key() const {
+const std::string& BlockRegistrationHandle::key() const {
     return inner_ ? inner_->key : EmptyKey();
 }
 
 BlockRegistrationHandle::ReplicaChange
-BlockRegistrationHandle::RecordReplicaChange(bool added) const {
+BlockRegistrationHandle::record_replica_change(bool added) const {
     std::unique_lock<std::mutex> lock(inner_->attachments_mu);
     bool boundary;
     if (added) {
@@ -91,42 +91,42 @@ BlockRegistrationHandle::RecordReplicaChange(bool added) const {
     return {std::move(lock), boundary, inner_->created_at};
 }
 
-RegistrationId BlockRegistrationHandle::Id() const {
+RegistrationId BlockRegistrationHandle::id() const {
     return inner_ ? inner_->registration_id : RegistrationId{};
 }
 
-bool BlockRegistrationHandle::IsRetired() const {
+bool BlockRegistrationHandle::is_retired() const {
     return inner_ == nullptr || inner_->retired.load(std::memory_order_acquire);
 }
 
-RegistrationMutationGuard BlockRegistrationHandle::LockMutation() const {
+RegistrationMutationGuard BlockRegistrationHandle::lock_mutation() const {
     return RegistrationMutationGuard(inner_);
 }
 
-void BlockRegistrationHandle::Retire(
+void BlockRegistrationHandle::retire(
     const RegistrationMutationGuard& guard) const {
     // The guard argument is what documents (and, in a debug build, checks)
     // that retirement happens under this key's serialization point.
-    DCHECK(guard.OwnsLock()) << "Retire requires a held mutation guard";
+    DCHECK(guard.owns_lock()) << "Retire requires a held mutation guard";
     (void)guard;
     if (inner_) {
         inner_->retired.store(true, std::memory_order_release);
     }
 }
 
-void BlockRegistrationHandle::MarkPresent(const UUID& tiler_id) const {
+void BlockRegistrationHandle::mark_present(const UUID& tiler_id) const {
     if (!inner_) return;
     std::lock_guard<std::mutex> lock(inner_->attachments_mu);
     inner_->presence_tilers.insert(tiler_id);
 }
 
-void BlockRegistrationHandle::MarkAbsent(const UUID& tiler_id) const {
+void BlockRegistrationHandle::mark_absent(const UUID& tiler_id) const {
     if (!inner_) return;
     std::lock_guard<std::mutex> lock(inner_->attachments_mu);
     inner_->presence_tilers.erase(tiler_id);
 }
 
-std::vector<UUID> BlockRegistrationHandle::PresenceHint() const {
+std::vector<UUID> BlockRegistrationHandle::presence_hint() const {
     std::vector<UUID> out;
     if (!inner_) return out;
     std::lock_guard<std::mutex> lock(inner_->attachments_mu);
@@ -134,12 +134,12 @@ std::vector<UUID> BlockRegistrationHandle::PresenceHint() const {
     return out;
 }
 
-WeakBlockRegistrationHandle BlockRegistrationHandle::Downgrade() const {
+WeakBlockRegistrationHandle BlockRegistrationHandle::downgrade() const {
     if (!inner_) return WeakBlockRegistrationHandle();
     return WeakBlockRegistrationHandle(inner_->registration_id, inner_);
 }
 
-std::optional<BlockRegistrationHandle> WeakBlockRegistrationHandle::Lock()
+std::optional<BlockRegistrationHandle> WeakBlockRegistrationHandle::lock()
     const {
     auto strong = inner_.lock();
     if (!strong) return std::nullopt;
@@ -154,20 +154,20 @@ BlockRegistry::BlockRegistry(const BlockRegistryConfig& config)
     : state_(std::make_shared<RegistryState>(
           std::max<size_t>(1, config.shard_count))) {}
 
-size_t BlockRegistry::ShardCount() const {
+size_t BlockRegistry::shard_count() const {
     return state_ ? state_->shards.size() : 0;
 }
 
-size_t BlockRegistry::ShardFor(std::string_view key) const {
+size_t BlockRegistry::shard_for_(std::string_view key) const {
     return StringHash{}(key) % state_->shards.size();
 }
 
-tl::expected<BlockRegistrationHandle, ErrorCode> BlockRegistry::Register(
+tl::expected<BlockRegistrationHandle, ErrorCode> BlockRegistry::register_block(
     std::string_view key) const {
     if (!state_) return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     if (key.empty()) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
 
-    const size_t shard_id = ShardFor(key);
+    const size_t shard_id = shard_for_(key);
     auto& shard = *state_->shards[shard_id];
 
     // Declared before the lock so that, if this is the last strong reference
@@ -211,11 +211,11 @@ tl::expected<BlockRegistrationHandle, ErrorCode> BlockRegistry::Register(
     return BlockRegistrationHandle(std::move(created));
 }
 
-std::optional<BlockRegistrationHandle> BlockRegistry::Match(
+std::optional<BlockRegistrationHandle> BlockRegistry::match(
     std::string_view key) const {
     if (!state_ || key.empty()) return std::nullopt;
 
-    const size_t shard_id = ShardFor(key);
+    const size_t shard_id = shard_for_(key);
     auto& shard = *state_->shards[shard_id];
 
     // Same ordering rule as Register: upgrade under the lock, but let the
@@ -233,21 +233,21 @@ std::optional<BlockRegistrationHandle> BlockRegistry::Match(
     return BlockRegistrationHandle(std::move(strong));
 }
 
-bool BlockRegistry::IsCanonical(const BlockRegistrationHandle& handle) const {
+bool BlockRegistry::is_canonical(const BlockRegistrationHandle& handle) const {
     if (!state_ || !handle) return false;
 
-    const size_t shard_id = handle.Id().registry_shard;
+    const size_t shard_id = handle.id().registry_shard;
     if (shard_id >= state_->shards.size()) return false;
     auto& shard = *state_->shards[shard_id];
 
     std::shared_lock<std::shared_mutex> lock(shard.mu);
-    auto it = shard.entries.find(handle.Key());
+    auto it = shard.entries.find(handle.key());
     if (it == shard.entries.end()) return false;
-    return it->second.registration_id == handle.Id() &&
-           it->second.identity_ptr == handle.IdentityPtr();
+    return it->second.registration_id == handle.id() &&
+           it->second.identity_ptr == handle.identity_ptr();
 }
 
-std::vector<RegistryKeySnapshot> BlockRegistry::SnapshotShard(
+std::vector<RegistryKeySnapshot> BlockRegistry::snapshot_shard(
     size_t shard_id) const {
     std::vector<RegistryKeySnapshot> out;
     if (!state_ || shard_id >= state_->shards.size()) return out;
@@ -265,7 +265,7 @@ std::vector<RegistryKeySnapshot> BlockRegistry::SnapshotShard(
     return out;
 }
 
-size_t BlockRegistry::SizeForTest() const {
+size_t BlockRegistry::size_for_test() const {
     if (!state_) return 0;
     size_t total = 0;
     for (const auto& shard : state_->shards) {

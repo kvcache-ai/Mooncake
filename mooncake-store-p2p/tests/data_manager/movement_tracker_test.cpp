@@ -43,11 +43,11 @@ using namespace std::chrono_literals;
  */
 class FakeClock final : public Clock {
    public:
-    time_point Now() const override {
+    time_point now() const override {
         return now_.load(std::memory_order_acquire);
     }
 
-    void Advance(std::chrono::milliseconds delta) {
+    void advance(std::chrono::milliseconds delta) {
         now_.store(now_.load(std::memory_order_acquire) + delta,
                    std::memory_order_release);
     }
@@ -58,19 +58,19 @@ class FakeClock final : public Clock {
 
 /**
  * @class StopOnReadClock
- * @brief Calls Stop() the first time the tracker asks it for the time.
+ * @brief Calls stop() the first time the tracker asks it for the time.
  *
  * TryAcquire reads the clock after it has tested the stop flag and before it
  * takes the shard lock, so this reproduces -- with no threads and no sleeping,
- * hence no flakiness -- the preemption where a Stop() lands in the middle of
+ * hence no flakiness -- the preemption where a stop() lands in the middle of
  * an acquire that is already past the flag.
  */
 class StopOnReadClock final : public Clock {
    public:
-    void Attach(MovementTracker* tracker) { tracker_ = tracker; }
+    void attach(MovementTracker* tracker) { tracker_ = tracker; }
 
-    time_point Now() const override {
-        if (tracker_ != nullptr && !fired_.exchange(true)) tracker_->Stop();
+    time_point now() const override {
+        if (tracker_ != nullptr && !fired_.exchange(true)) tracker_->stop();
         return Clock::time_point{} + 24h;
     }
 
@@ -79,11 +79,11 @@ class StopOnReadClock final : public Clock {
     mutable std::atomic<bool> fired_{false};
 };
 
-constexpr UUID kFastTiler{0xFA57, 0x0001};
-constexpr UUID kSlowTiler{0x5104, 0x0002};
+constexpr UUID FAST_TILER{0xFA57, 0x0001};
+constexpr UUID SLOW_TILER{0x5104, 0x0002};
 
-constexpr std::chrono::milliseconds kCooldown{2000};
-constexpr std::chrono::milliseconds kResidency{1000};
+constexpr std::chrono::milliseconds COOLDOWN{2000};
+constexpr std::chrono::milliseconds RESIDENCY{1000};
 
 }  // namespace
 
@@ -101,12 +101,12 @@ class MovementTrackerTest : public ::testing::Test {
         clock_ = std::make_shared<FakeClock>();
         MovementTrackerConfig config;
         config.shard_count = 4;
-        config.cooldown = kCooldown;
-        config.minimum_residency = kResidency;
-        tracker_ = MakeTracker(config);
+        config.cooldown = COOLDOWN;
+        config.minimum_residency = RESIDENCY;
+        tracker_ = make_tracker_(config);
     }
 
-    std::unique_ptr<MovementTracker> MakeTracker(
+    std::unique_ptr<MovementTracker> make_tracker_(
         const MovementTrackerConfig& config) {
         EXPECT_TRUE(ValidateMovementTrackerConfig(config).has_value());
         return std::make_unique<MovementTracker>(config, clock_);
@@ -115,8 +115,8 @@ class MovementTrackerTest : public ::testing::Test {
     // Derived from the key so that two calls for the same key and the same
     // pair of tiers produce the same identity -- which is precisely what the
     // dedup check is supposed to notice.
-    static MovementDedupKey DedupFor(std::string_view key, const UUID& source,
-                                     const UUID& destination) {
+    static MovementDedupKey dedup_for_(std::string_view key, const UUID& source,
+                                       const UUID& destination) {
         const uint64_t seq =
             static_cast<uint64_t>(std::hash<std::string_view>{}(key));
         MovementDedupKey dedup;
@@ -130,21 +130,21 @@ class MovementTrackerTest : public ::testing::Test {
     // What the same name looks like after a delete and a fresh Put: a new
     // registration and a new block, so it is a different movement even though
     // the tiers and the key string are unchanged.
-    static MovementDedupKey RecreatedDedupFor(std::string_view key,
-                                              const UUID& source,
-                                              const UUID& destination) {
-        MovementDedupKey dedup = DedupFor(key, source, destination);
+    static MovementDedupKey recreated_dedup_for_(std::string_view key,
+                                                 const UUID& source,
+                                                 const UUID& destination) {
+        MovementDedupKey dedup = dedup_for_(key, source, destination);
         dedup.registration_id.shard_sequence += 1;
         dedup.source_block_id.generation += 1;
         return dedup;
     }
 
-    tl::expected<MovementLease, MovementRejection> Acquire(
+    tl::expected<MovementLease, MovementRejection> acquire_(
         std::string_view key,
-        MovementDirection direction = MovementDirection::kOffload,
-        const UUID& source = kFastTiler, const UUID& destination = kSlowTiler) {
-        return tracker_->TryAcquire(key, DedupFor(key, source, destination),
-                                    direction);
+        MovementDirection direction = MovementDirection::OFFLOAD,
+        const UUID& source = FAST_TILER, const UUID& destination = SLOW_TILER) {
+        return tracker_->try_acquire(key, dedup_for_(key, source, destination),
+                                     direction);
     }
 
     std::shared_ptr<FakeClock> clock_;
@@ -183,28 +183,28 @@ TEST_F(MovementTrackerTest, ValidateConfigRejectsUnusableValues) {
 // These strings end up in operator-facing logs and counters; renaming one
 // silently would break whatever dashboard greps for it.
 TEST_F(MovementTrackerTest, EnumNamesAreStable) {
-    EXPECT_STREQ(ToString(MovementDirection::kOffload), "offload");
-    EXPECT_STREQ(ToString(MovementDirection::kOnboard), "onboard");
-    EXPECT_STREQ(ToString(MovementRejection::kInflight), "inflight");
-    EXPECT_STREQ(ToString(MovementRejection::kCooldown), "cooldown");
-    EXPECT_STREQ(ToString(MovementRejection::kMinimumResidency),
+    EXPECT_STREQ(ToString(MovementDirection::OFFLOAD), "offload");
+    EXPECT_STREQ(ToString(MovementDirection::ONBOARD), "onboard");
+    EXPECT_STREQ(ToString(MovementRejection::INFLIGHT), "inflight");
+    EXPECT_STREQ(ToString(MovementRejection::COOLDOWN), "cooldown");
+    EXPECT_STREQ(ToString(MovementRejection::MINIMUM_RESIDENCY),
                  "minimum_residency");
-    EXPECT_STREQ(ToString(MovementRejection::kStopped), "stopped");
-    EXPECT_STREQ(ToString(MovementRejection::kInvalid), "invalid");
+    EXPECT_STREQ(ToString(MovementRejection::STOPPED), "stopped");
+    EXPECT_STREQ(ToString(MovementRejection::INVALID), "invalid");
 }
 
 // The reason the component exists: without it two consumers (or one consumer
 // run twice) would emit two commands for one block, and the second copy would
 // race the first for the same destination.
 TEST_F(MovementTrackerTest, SecondAcquireIsRejectedAsInflight) {
-    auto first = Acquire("alpha");
+    auto first = acquire_("alpha");
     ASSERT_TRUE(first.has_value());
 
-    auto second = Acquire("alpha");
+    auto second = acquire_("alpha");
     ASSERT_FALSE(second.has_value());
-    EXPECT_EQ(second.error(), MovementRejection::kInflight);
+    EXPECT_EQ(second.error(), MovementRejection::INFLIGHT);
 
-    auto stats = tracker_->Stats();
+    auto stats = tracker_->stats();
     EXPECT_EQ(stats.inflight, 1u);
     EXPECT_EQ(stats.acquired, 1u);
     EXPECT_EQ(stats.rejected_inflight, 1u);
@@ -215,15 +215,15 @@ TEST_F(MovementTrackerTest, SecondAcquireIsRejectedAsInflight) {
 // The dedup slot must be reusable after a settle. If it were not, one failed
 // movement would make the key permanently unmovable.
 TEST_F(MovementTrackerTest, AcquirableAgainAfterSettle) {
-    auto first = Acquire("alpha");
+    auto first = acquire_("alpha");
     ASSERT_TRUE(first.has_value());
-    first->Settle(/*moved=*/false);
-    EXPECT_EQ(tracker_->Stats().inflight, 0u);
+    first->settle(/*moved=*/false);
+    EXPECT_EQ(tracker_->stats().inflight, 0u);
 
-    auto second = Acquire("alpha");
+    auto second = acquire_("alpha");
     EXPECT_TRUE(second.has_value());
 
-    auto stats = tracker_->Stats();
+    auto stats = tracker_->stats();
     EXPECT_EQ(stats.acquired, 2u);
     EXPECT_EQ(stats.settled_unmoved, 1u);
     EXPECT_EQ(stats.settled_moved, 0u);
@@ -233,37 +233,37 @@ TEST_F(MovementTrackerTest, AcquirableAgainAfterSettle) {
 // cooldown, a block sitting at the offload threshold would be shuttled
 // between tiers on every policy pass.
 TEST_F(MovementTrackerTest, SuccessfulMoveStartsCooldownThatExpires) {
-    auto lease = Acquire("beta");
+    auto lease = acquire_("beta");
     ASSERT_TRUE(lease.has_value());
-    lease->Settle(/*moved=*/true);
+    lease->settle(/*moved=*/true);
 
-    auto blocked = Acquire("beta");
+    auto blocked = acquire_("beta");
     ASSERT_FALSE(blocked.has_value());
-    EXPECT_EQ(blocked.error(), MovementRejection::kCooldown);
+    EXPECT_EQ(blocked.error(), MovementRejection::COOLDOWN);
 
     // One millisecond short is still inside the window; an implementation
     // using <= or the wrong endpoint would let this through.
-    clock_->Advance(kCooldown - 1ms);
-    auto still_blocked = Acquire("beta");
+    clock_->advance(COOLDOWN - 1ms);
+    auto still_blocked = acquire_("beta");
     ASSERT_FALSE(still_blocked.has_value());
-    EXPECT_EQ(still_blocked.error(), MovementRejection::kCooldown);
+    EXPECT_EQ(still_blocked.error(), MovementRejection::COOLDOWN);
 
-    clock_->Advance(1ms);
-    EXPECT_TRUE(Acquire("beta").has_value());
-    EXPECT_EQ(tracker_->Stats().rejected_cooldown, 2u);
+    clock_->advance(1ms);
+    EXPECT_TRUE(acquire_("beta").has_value());
+    EXPECT_EQ(tracker_->stats().rejected_cooldown, 2u);
 }
 
 // A movement that did not happen must not suppress the retry that is supposed
 // to follow it: charging a cooldown for a failure would turn one transient
 // error into `cooldown` milliseconds of doing nothing about a hot key.
 TEST_F(MovementTrackerTest, UnmovedSettleStartsNoCooldown) {
-    auto lease = Acquire("gamma");
+    auto lease = acquire_("gamma");
     ASSERT_TRUE(lease.has_value());
-    lease->Settle(/*moved=*/false);
+    lease->settle(/*moved=*/false);
 
-    auto retry = Acquire("gamma");
+    auto retry = acquire_("gamma");
     EXPECT_TRUE(retry.has_value());
-    EXPECT_EQ(tracker_->Stats().rejected_cooldown, 0u);
+    EXPECT_EQ(tracker_->stats().rejected_cooldown, 0u);
 }
 
 // Onboard and offload have different natural timescales; sharing one cooldown
@@ -271,71 +271,71 @@ TEST_F(MovementTrackerTest, UnmovedSettleStartsNoCooldown) {
 // even under memory pressure.
 TEST_F(MovementTrackerTest, CooldownIsPerDirection) {
     auto offload =
-        Acquire("delta", MovementDirection::kOffload, kFastTiler, kSlowTiler);
+        acquire_("delta", MovementDirection::OFFLOAD, FAST_TILER, SLOW_TILER);
     ASSERT_TRUE(offload.has_value());
-    offload->Settle(/*moved=*/true);
+    offload->settle(/*moved=*/true);
 
     auto onboard =
-        Acquire("delta", MovementDirection::kOnboard, kSlowTiler, kFastTiler);
+        acquire_("delta", MovementDirection::ONBOARD, SLOW_TILER, FAST_TILER);
     EXPECT_TRUE(onboard.has_value());
 
     // The direction that did move is still held back.
     auto again =
-        Acquire("delta", MovementDirection::kOffload, kFastTiler, kSlowTiler);
+        acquire_("delta", MovementDirection::OFFLOAD, FAST_TILER, SLOW_TILER);
     ASSERT_FALSE(again.has_value());
-    EXPECT_EQ(again.error(), MovementRejection::kCooldown);
+    EXPECT_EQ(again.error(), MovementRejection::COOLDOWN);
 }
 
 // Moving a block that just landed wastes the copy that put it there, so the
 // residency clock starts at the commit and is measured for the source tier.
 TEST_F(MovementTrackerTest, MinimumResidencyBlocksAFreshCommit) {
-    tracker_->OnCommitted("epsilon", kFastTiler);
+    tracker_->on_committed("epsilon", FAST_TILER);
 
-    auto blocked = Acquire("epsilon");
+    auto blocked = acquire_("epsilon");
     ASSERT_FALSE(blocked.has_value());
-    EXPECT_EQ(blocked.error(), MovementRejection::kMinimumResidency);
+    EXPECT_EQ(blocked.error(), MovementRejection::MINIMUM_RESIDENCY);
 
-    clock_->Advance(kResidency - 1ms);
-    auto still_blocked = Acquire("epsilon");
+    clock_->advance(RESIDENCY - 1ms);
+    auto still_blocked = acquire_("epsilon");
     ASSERT_FALSE(still_blocked.has_value());
-    EXPECT_EQ(still_blocked.error(), MovementRejection::kMinimumResidency);
+    EXPECT_EQ(still_blocked.error(), MovementRejection::MINIMUM_RESIDENCY);
 
-    clock_->Advance(1ms);
-    EXPECT_TRUE(Acquire("epsilon").has_value());
-    EXPECT_EQ(tracker_->Stats().rejected_residency, 2u);
+    clock_->advance(1ms);
+    EXPECT_TRUE(acquire_("epsilon").has_value());
+    EXPECT_EQ(tracker_->stats().rejected_residency, 2u);
 }
 
 // A block committed before this tracker existed, or one whose record the cap
 // dropped, has no commit timestamp. Blocking on that would make it immovable
 // for the life of the process, because nothing re-announces an old commit.
 TEST_F(MovementTrackerTest, MissingResidencyRecordDoesNotBlock) {
-    EXPECT_TRUE(Acquire("zeta").has_value());
+    EXPECT_TRUE(acquire_("zeta").has_value());
 
     // A commit on some other tier is equally irrelevant: residency is asked
     // about the tier the block is being moved off.
-    tracker_->OnCommitted("eta", kSlowTiler);
+    tracker_->on_committed("eta", SLOW_TILER);
     EXPECT_TRUE(
-        Acquire("eta", MovementDirection::kOffload, kFastTiler, kSlowTiler)
+        acquire_("eta", MovementDirection::OFFLOAD, FAST_TILER, SLOW_TILER)
             .has_value());
-    EXPECT_EQ(tracker_->Stats().rejected_residency, 0u);
+    EXPECT_EQ(tracker_->stats().rejected_residency, 0u);
 }
 
 // After the last replica is gone the key's policy state is meaningless. Left
 // behind, it would both leak memory and hold a cooldown against a key that a
 // later Put recreates.
 TEST_F(MovementTrackerTest, OnDeletedForgetsTheKey) {
-    tracker_->OnCommitted("theta", kFastTiler);
-    clock_->Advance(kResidency);
-    auto lease = Acquire("theta");
+    tracker_->on_committed("theta", FAST_TILER);
+    clock_->advance(RESIDENCY);
+    auto lease = acquire_("theta");
     ASSERT_TRUE(lease.has_value());
-    lease->Settle(/*moved=*/true);
-    auto blocked = Acquire("theta");
+    lease->settle(/*moved=*/true);
+    auto blocked = acquire_("theta");
     ASSERT_FALSE(blocked.has_value());
-    EXPECT_EQ(blocked.error(), MovementRejection::kCooldown);
+    EXPECT_EQ(blocked.error(), MovementRejection::COOLDOWN);
 
-    tracker_->OnDeleted("theta");
-    EXPECT_EQ(tracker_->Stats().tracked_keys, 0u);
-    EXPECT_TRUE(Acquire("theta").has_value());
+    tracker_->on_deleted("theta");
+    EXPECT_EQ(tracker_->stats().tracked_keys, 0u);
+    EXPECT_TRUE(acquire_("theta").has_value());
 
     // A delete that races an in-flight movement forgets the record but keeps
     // the dedup slot -- the movement is still running, and only its own
@@ -343,71 +343,71 @@ TEST_F(MovementTrackerTest, OnDeletedForgetsTheKey) {
     // recorded the bug: the slot was dropped and could be handed out twice.)
     // The outstanding lease must still settle against a tracker that no
     // longer knows the key.
-    tracker_->OnDeleted("theta");
+    tracker_->on_deleted("theta");
     {
-        auto racing = Acquire("iota");
+        auto racing = acquire_("iota");
         ASSERT_TRUE(racing.has_value());
-        tracker_->OnDeleted("iota");
-        EXPECT_EQ(tracker_->Stats().tracked_keys, 0u);
-        EXPECT_EQ(tracker_->Stats().inflight, 1u);
-        racing->Settle(/*moved=*/true);
-        EXPECT_EQ(tracker_->Stats().inflight, 0u);
+        tracker_->on_deleted("iota");
+        EXPECT_EQ(tracker_->stats().tracked_keys, 0u);
+        EXPECT_EQ(tracker_->stats().inflight, 1u);
+        racing->settle(/*moved=*/true);
+        EXPECT_EQ(tracker_->stats().inflight, 0u);
     }
     // The settle recorded no cooldown: the block it moved is gone, and the
     // record that would have carried the cooldown went with it.
-    EXPECT_TRUE(Acquire("iota").has_value());
+    EXPECT_TRUE(acquire_("iota").has_value());
 }
 
 // The whole reason the lease is RAII: the executor has many early returns, and
 // one that forgets to settle would wedge that key's dedup slot forever.
 TEST_F(MovementTrackerTest, DroppedLeaseIsSettledByItsDestructor) {
     {
-        auto lease = Acquire("kappa");
+        auto lease = acquire_("kappa");
         ASSERT_TRUE(lease.has_value());
-        EXPECT_EQ(tracker_->Stats().inflight, 1u);
+        EXPECT_EQ(tracker_->stats().inflight, 1u);
     }
 
-    auto stats = tracker_->Stats();
+    auto stats = tracker_->stats();
     EXPECT_EQ(stats.inflight, 0u);
     EXPECT_EQ(stats.settled_unmoved, 1u);
     EXPECT_EQ(stats.settled_moved, 0u);
 
     // Dropped means "no outcome", so no cooldown was earned and the retry is
     // allowed straight away.
-    EXPECT_TRUE(Acquire("kappa").has_value());
+    EXPECT_TRUE(acquire_("kappa").has_value());
 }
 
 // Overwriting a live lease must release it first. If it did not, the
 // overwritten key's dedup slot would be lost with no owner left to free it.
 TEST_F(MovementTrackerTest, MoveAssignmentSettlesTheOverwrittenLease) {
-    auto first = Acquire("lambda");
+    auto first = acquire_("lambda");
     ASSERT_TRUE(first.has_value());
-    auto second = Acquire("mu");
+    auto second = acquire_("mu");
     ASSERT_TRUE(second.has_value());
     MovementLease lambda_lease = std::move(first.value());
     MovementLease mu_lease = std::move(second.value());
-    EXPECT_EQ(tracker_->Stats().inflight, 2u);
+    EXPECT_EQ(tracker_->stats().inflight, 2u);
 
     lambda_lease = std::move(mu_lease);
-    auto after_assign = tracker_->Stats();
+    auto after_assign = tracker_->stats();
     EXPECT_EQ(after_assign.inflight, 1u);
     EXPECT_EQ(after_assign.settled_unmoved, 1u);
-    EXPECT_TRUE(lambda_lease.Key() == DedupFor("mu", kFastTiler, kSlowTiler));
+    EXPECT_TRUE(lambda_lease.key() == dedup_for_("mu", FAST_TILER, SLOW_TILER));
 
     // The surviving lease still names "mu", so settling it must charge mu's
     // cooldown and leave lambda free.
-    lambda_lease.Settle(/*moved=*/true);
-    auto blocked = Acquire("mu");
+    lambda_lease.settle(/*moved=*/true);
+    auto blocked = acquire_("mu");
     ASSERT_FALSE(blocked.has_value());
-    EXPECT_EQ(blocked.error(), MovementRejection::kCooldown);
-    EXPECT_TRUE(Acquire("lambda").has_value());
-    EXPECT_EQ(tracker_->Stats().settled_moved, 1u);
+    EXPECT_EQ(blocked.error(), MovementRejection::COOLDOWN);
+    EXPECT_TRUE(acquire_("lambda").has_value());
+    EXPECT_EQ(tracker_->stats().settled_moved, 1u);
 }
 
 // A moved-from lease that still released would settle a movement someone else
 // owns, freeing a dedup slot while its command is still running.
 TEST_F(MovementTrackerTest, MoveConstructionSettlesOnlyOnce) {
-    auto acquired = Acquire("nu");
+    auto acquired = acquire_("nu");
     ASSERT_TRUE(acquired.has_value());
     {
         MovementLease first = std::move(acquired.value());
@@ -415,13 +415,13 @@ TEST_F(MovementTrackerTest, MoveConstructionSettlesOnlyOnce) {
         MovementLease second = std::move(first);
         EXPECT_FALSE(static_cast<bool>(first));
         EXPECT_TRUE(static_cast<bool>(second));
-        EXPECT_EQ(tracker_->Stats().inflight, 1u);
-        second.Settle(/*moved=*/true);
+        EXPECT_EQ(tracker_->stats().inflight, 1u);
+        second.settle(/*moved=*/true);
         // A second settle on the same object is legal and must do nothing.
-        second.Settle(/*moved=*/false);
+        second.settle(/*moved=*/false);
     }
 
-    auto stats = tracker_->Stats();
+    auto stats = tracker_->stats();
     EXPECT_EQ(stats.inflight, 0u);
     EXPECT_EQ(stats.settled_moved, 1u);
     EXPECT_EQ(stats.settled_unmoved, 0u);
@@ -429,24 +429,24 @@ TEST_F(MovementTrackerTest, MoveConstructionSettlesOnlyOnce) {
 
 // Shutdown closes admission only. Refusing the settle as well would leave the
 // last few in-flight movements holding dedup slots that nothing frees, and
-// outstanding leases must remain able to settle after Stop().
+// outstanding leases must remain able to settle after stop().
 TEST_F(MovementTrackerTest, StopRejectsAcquiresButOutstandingLeaseSettles) {
-    auto lease = Acquire("xi");
+    auto lease = acquire_("xi");
     ASSERT_TRUE(lease.has_value());
 
-    tracker_->Stop();
+    tracker_->stop();
 
-    auto rejected = Acquire("omicron");
+    auto rejected = acquire_("omicron");
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(rejected.error(), MovementRejection::kStopped);
+    EXPECT_EQ(rejected.error(), MovementRejection::STOPPED);
     // Even the key that is already moving is refused, and for the shutdown
     // reason rather than the dedup reason.
-    auto same_key = Acquire("xi");
+    auto same_key = acquire_("xi");
     ASSERT_FALSE(same_key.has_value());
-    EXPECT_EQ(same_key.error(), MovementRejection::kStopped);
+    EXPECT_EQ(same_key.error(), MovementRejection::STOPPED);
 
-    lease->Settle(/*moved=*/true);
-    auto stats = tracker_->Stats();
+    lease->settle(/*moved=*/true);
+    auto stats = tracker_->stats();
     EXPECT_EQ(stats.inflight, 0u);
     EXPECT_EQ(stats.settled_moved, 1u);
 }
@@ -460,38 +460,38 @@ TEST_F(MovementTrackerTest, CapEvictsSettledRecordsNeverInflightOnes) {
     // One shard so the per-shard share is exactly max_tracked_keys.
     config.shard_count = 1;
     config.max_tracked_keys = 4;
-    config.cooldown = kCooldown;
-    config.minimum_residency = kResidency;
-    tracker_ = MakeTracker(config);
+    config.cooldown = COOLDOWN;
+    config.minimum_residency = RESIDENCY;
+    tracker_ = make_tracker_(config);
 
-    auto pinned = tracker_->TryAcquire(
-        "pinned", DedupFor("pinned", kFastTiler, kSlowTiler),
-        MovementDirection::kOffload);
+    auto pinned = tracker_->try_acquire(
+        "pinned", dedup_for_("pinned", FAST_TILER, SLOW_TILER),
+        MovementDirection::OFFLOAD);
     ASSERT_TRUE(pinned.has_value());
 
     for (int i = 0; i < 10; ++i) {
-        tracker_->OnCommitted("filler-" + std::to_string(i), kFastTiler);
-        clock_->Advance(1ms);
+        tracker_->on_committed("filler-" + std::to_string(i), FAST_TILER);
+        clock_->advance(1ms);
     }
 
-    auto stats = tracker_->Stats();
+    auto stats = tracker_->stats();
     EXPECT_EQ(stats.tracked_keys, 4u);
     EXPECT_GE(stats.evicted_records, 1u);
     EXPECT_EQ(stats.inflight, 1u);
 
     // The most recently touched filler is the last one a trim would pick, so
     // its residency window must still be remembered.
-    auto fresh = Acquire("filler-9");
+    auto fresh = acquire_("filler-9");
     ASSERT_FALSE(fresh.has_value());
-    EXPECT_EQ(fresh.error(), MovementRejection::kMinimumResidency);
+    EXPECT_EQ(fresh.error(), MovementRejection::MINIMUM_RESIDENCY);
 
     // The pinned record survived every trim: if it had not, this settle would
     // have found no record, stored no cooldown, and the re-acquire below
     // would succeed.
-    pinned->Settle(/*moved=*/true);
-    auto blocked = Acquire("pinned");
+    pinned->settle(/*moved=*/true);
+    auto blocked = acquire_("pinned");
     ASSERT_FALSE(blocked.has_value());
-    EXPECT_EQ(blocked.error(), MovementRejection::kCooldown);
+    EXPECT_EQ(blocked.error(), MovementRejection::COOLDOWN);
 }
 
 // A delete does not stop a copy that is already running. Freeing its dedup
@@ -500,46 +500,46 @@ TEST_F(MovementTrackerTest, CapEvictsSettledRecordsNeverInflightOnes) {
 // block, three concurrent movements, which is the exact race this component
 // exists to prevent.
 TEST_F(MovementTrackerTest, DeleteDoesNotFreeALiveLeasesDedupSlot) {
-    auto lease = Acquire("rho");
+    auto lease = acquire_("rho");
     ASSERT_TRUE(lease.has_value());
 
-    tracker_->OnDeleted("rho");
-    auto after_delete = tracker_->Stats();
+    tracker_->on_deleted("rho");
+    auto after_delete = tracker_->stats();
     // The policy state is meaningless now; the movement is not.
     EXPECT_EQ(after_delete.tracked_keys, 0u);
     EXPECT_EQ(after_delete.inflight, 1u);
 
     // Same registration, same source block: this *is* the movement that is
     // already running, so proposing it again must still be refused.
-    auto duplicate = Acquire("rho");
+    auto duplicate = acquire_("rho");
     ASSERT_FALSE(duplicate.has_value());
-    EXPECT_EQ(duplicate.error(), MovementRejection::kInflight);
+    EXPECT_EQ(duplicate.error(), MovementRejection::INFLIGHT);
 
     // And the settle frees exactly one slot: its own.
-    lease->Settle(/*moved=*/false);
-    EXPECT_EQ(tracker_->Stats().inflight, 0u);
-    EXPECT_TRUE(Acquire("rho").has_value());
+    lease->settle(/*moved=*/false);
+    EXPECT_EQ(tracker_->stats().inflight, 0u);
+    EXPECT_TRUE(acquire_("rho").has_value());
 }
 
 // A settle names its key by string, but the key may have been deleted and put
 // again while the movement ran. Charging that cooldown to whatever answers to
 // the name now would hold back a block this movement never touched.
 TEST_F(MovementTrackerTest, SettleAfterDeleteDoesNotChargeTheRecreatedKey) {
-    tracker_->OnCommitted("sigma", kFastTiler);
-    clock_->Advance(kResidency);
-    auto lease = Acquire("sigma");
+    tracker_->on_committed("sigma", FAST_TILER);
+    clock_->advance(RESIDENCY);
+    auto lease = acquire_("sigma");
     ASSERT_TRUE(lease.has_value());
 
     // The block being moved is deleted and the name is immediately put again:
     // a different block, with its own residency clock.
-    tracker_->OnDeleted("sigma");
-    tracker_->OnCommitted("sigma", kFastTiler);
-    clock_->Advance(kResidency);
+    tracker_->on_deleted("sigma");
+    tracker_->on_committed("sigma", FAST_TILER);
+    clock_->advance(RESIDENCY);
 
-    lease->Settle(/*moved=*/true);
-    EXPECT_EQ(tracker_->Stats().settled_moved, 1u);
+    lease->settle(/*moved=*/true);
+    EXPECT_EQ(tracker_->stats().settled_moved, 1u);
 
-    auto fresh = Acquire("sigma");
+    auto fresh = acquire_("sigma");
     EXPECT_TRUE(fresh.has_value())
         << "the new incarnation was rejected as " << ToString(fresh.error())
         << " for a move of the old block";
@@ -554,40 +554,41 @@ TEST_F(MovementTrackerTest, StaleSettleCannotUnpinALiveRecord) {
     // One shard so the per-shard share is exactly max_tracked_keys.
     config.shard_count = 1;
     config.max_tracked_keys = 2;
-    config.cooldown = kCooldown;
-    config.minimum_residency = kResidency;
-    tracker_ = MakeTracker(config);
+    config.cooldown = COOLDOWN;
+    config.minimum_residency = RESIDENCY;
+    tracker_ = make_tracker_(config);
 
-    const MovementDedupKey old_block = DedupFor("tau", kFastTiler, kSlowTiler);
+    const MovementDedupKey old_block =
+        dedup_for_("tau", FAST_TILER, SLOW_TILER);
     const MovementDedupKey new_block =
-        RecreatedDedupFor("tau", kFastTiler, kSlowTiler);
+        recreated_dedup_for_("tau", FAST_TILER, SLOW_TILER);
 
     auto stale =
-        tracker_->TryAcquire("tau", old_block, MovementDirection::kOffload);
+        tracker_->try_acquire("tau", old_block, MovementDirection::OFFLOAD);
     ASSERT_TRUE(stale.has_value());
-    tracker_->OnDeleted("tau");
+    tracker_->on_deleted("tau");
 
     // The name comes back and a genuinely live movement starts on the new
     // block.
     auto live =
-        tracker_->TryAcquire("tau", new_block, MovementDirection::kOffload);
+        tracker_->try_acquire("tau", new_block, MovementDirection::OFFLOAD);
     ASSERT_TRUE(live.has_value());
 
     // The stale settle lands while the live lease is out.
-    stale->Settle(/*moved=*/false);
+    stale->settle(/*moved=*/false);
 
     // Cap pressure. The live record must not be a candidate.
     for (int i = 0; i < 8; ++i) {
-        tracker_->OnCommitted("filler-" + std::to_string(i), kFastTiler);
-        clock_->Advance(1ms);
+        tracker_->on_committed("filler-" + std::to_string(i), FAST_TILER);
+        clock_->advance(1ms);
     }
-    EXPECT_EQ(tracker_->Stats().tracked_keys, 2u);
+    EXPECT_EQ(tracker_->stats().tracked_keys, 2u);
 
-    live->Settle(/*moved=*/true);
+    live->settle(/*moved=*/true);
     auto blocked =
-        tracker_->TryAcquire("tau", new_block, MovementDirection::kOffload);
+        tracker_->try_acquire("tau", new_block, MovementDirection::OFFLOAD);
     ASSERT_FALSE(blocked.has_value());
-    EXPECT_EQ(blocked.error(), MovementRejection::kCooldown);
+    EXPECT_EQ(blocked.error(), MovementRejection::COOLDOWN);
 }
 
 // The dedup key names the source tier twice, and a caller that fills the
@@ -595,23 +596,23 @@ TEST_F(MovementTrackerTest, StaleSettleCannotUnpinALiveRecord) {
 // the residency gate off: an all-zero tier matches no commit record, and "no
 // record" is deliberately read as "residency satisfied".
 TEST_F(MovementTrackerTest, ResidencyGateSurvivesAnOmittedSourceTiler) {
-    tracker_->OnCommitted("upsilon", kFastTiler);
+    tracker_->on_committed("upsilon", FAST_TILER);
 
     MovementDedupKey dedup;
     dedup.registration_id = RegistrationId{0, 11};
-    dedup.source_block_id = BlockId{kFastTiler, 11, 1};
-    dedup.destination_tiler = kSlowTiler;
+    dedup.source_block_id = BlockId{FAST_TILER, 11, 1};
+    dedup.destination_tiler = SLOW_TILER;
     ASSERT_TRUE(IsZeroUUID(dedup.source_tiler));
 
     auto blocked =
-        tracker_->TryAcquire("upsilon", dedup, MovementDirection::kOffload);
+        tracker_->try_acquire("upsilon", dedup, MovementDirection::OFFLOAD);
     ASSERT_FALSE(blocked.has_value());
-    EXPECT_EQ(blocked.error(), MovementRejection::kMinimumResidency);
-    EXPECT_EQ(tracker_->Stats().rejected_residency, 1u);
+    EXPECT_EQ(blocked.error(), MovementRejection::MINIMUM_RESIDENCY);
+    EXPECT_EQ(tracker_->stats().rejected_residency, 1u);
 
-    clock_->Advance(kResidency);
+    clock_->advance(RESIDENCY);
     EXPECT_TRUE(
-        tracker_->TryAcquire("upsilon", dedup, MovementDirection::kOffload)
+        tracker_->try_acquire("upsilon", dedup, MovementDirection::OFFLOAD)
             .has_value());
 }
 
@@ -622,14 +623,14 @@ TEST_F(MovementTrackerTest, DedupKeyWithNoSourceTierIsRejected) {
     MovementDedupKey dedup;
     dedup.registration_id = RegistrationId{0, 12};
     dedup.source_block_id = BlockId{UUID{0, 0}, 12, 1};
-    dedup.destination_tiler = kSlowTiler;
+    dedup.destination_tiler = SLOW_TILER;
 
     auto rejected =
-        tracker_->TryAcquire("phi", dedup, MovementDirection::kOffload);
+        tracker_->try_acquire("phi", dedup, MovementDirection::OFFLOAD);
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(rejected.error(), MovementRejection::kInvalid);
+    EXPECT_EQ(rejected.error(), MovementRejection::INVALID);
 
-    auto stats = tracker_->Stats();
+    auto stats = tracker_->stats();
     EXPECT_EQ(stats.rejected_invalid, 1u);
     // Nothing is remembered about a key the tracker refused to answer for.
     EXPECT_EQ(stats.acquired, 0u);
@@ -637,25 +638,25 @@ TEST_F(MovementTrackerTest, DedupKeyWithNoSourceTierIsRejected) {
     EXPECT_EQ(stats.tracked_keys, 0u);
 }
 
-// Stop() has to mean it: an acquire that read the flag a moment before the
+// stop() has to mean it: an acquire that read the flag a moment before the
 // shutdown must not mint a lease afterwards, or the owner's drain step counts
 // down to zero while a new movement is starting behind it.
 TEST_F(MovementTrackerTest, StopDuringAnAcquireIsSeenBeforeTheLeaseIsMinted) {
     auto clock = std::make_shared<StopOnReadClock>();
     MovementTrackerConfig config;
     config.shard_count = 4;
-    config.cooldown = kCooldown;
-    config.minimum_residency = kResidency;
+    config.cooldown = COOLDOWN;
+    config.minimum_residency = RESIDENCY;
     MovementTracker tracker(config, clock);
-    clock->Attach(&tracker);
+    clock->attach(&tracker);
 
     auto rejected =
-        tracker.TryAcquire("chi", DedupFor("chi", kFastTiler, kSlowTiler),
-                           MovementDirection::kOffload);
+        tracker.try_acquire("chi", dedup_for_("chi", FAST_TILER, SLOW_TILER),
+                            MovementDirection::OFFLOAD);
     ASSERT_FALSE(rejected.has_value());
-    EXPECT_EQ(rejected.error(), MovementRejection::kStopped);
-    EXPECT_EQ(tracker.Stats().inflight, 0u);
-    EXPECT_EQ(tracker.Stats().acquired, 0u);
+    EXPECT_EQ(rejected.error(), MovementRejection::STOPPED);
+    EXPECT_EQ(tracker.stats().inflight, 0u);
+    EXPECT_EQ(tracker.stats().acquired, 0u);
 }
 
 }  // namespace mooncake

@@ -27,14 +27,14 @@ class P2PClientManagerTest : public ::testing::Test {
 
     void TearDown() override { google::ShutdownGoogleLogging(); }
 
-    std::unique_ptr<P2PClientManager> CreateManager(
+    std::unique_ptr<P2PClientManager> create_manager_(
         int64_t disconnect_sec = 2, int64_t crash_sec = 5,
         ViewVersionId view_version = 1) {
         return std::make_unique<P2PClientManager>(disconnect_sec, crash_sec,
                                                   view_version);
     }
 
-    P2PRegisterClientRequest MakeP2PRegisterRequest(
+    P2PRegisterClientRequest make_p2p_register_request_(
         UUID client_id = {100, 200}, const std::string& ip = "10.0.0.1",
         uint16_t rpc_port = 50051, std::vector<P2PSegment> segments = {}) {
         P2PRegisterClientRequest req;
@@ -45,8 +45,8 @@ class P2PClientManagerTest : public ::testing::Test {
         return req;
     }
 
-    P2PSegment MakeP2PSegment(UUID id, const std::string& name = "seg",
-                              size_t size = 1024 * 1024, int priority = 1) {
+    P2PSegment make_p2p_segment_(UUID id, const std::string& name = "seg",
+                                 size_t size = 1024 * 1024, int priority = 1) {
         return P2PSegment{
             .id = id,
             .name = name,
@@ -64,88 +64,92 @@ class P2PClientManagerTest : public ::testing::Test {
 // ============================================================
 
 TEST_F(P2PClientManagerTest, RegisterClientSuccess) {
-    auto mgr = CreateManager();
-    mgr->Start();
+    auto mgr = create_manager_();
+    mgr->start();
 
-    auto seg = MakeP2PSegment({1, 1}, "seg1");
-    auto req = MakeP2PRegisterRequest({100, 200}, "10.0.0.1", 50051, {seg});
+    auto seg = make_p2p_segment_({1, 1}, "seg1");
+    auto req = make_p2p_register_request_({100, 200}, "10.0.0.1", 50051, {seg});
 
-    auto res = mgr->RegisterClient(req);
+    auto res = mgr->register_client(req);
     ASSERT_TRUE(res.has_value());
     EXPECT_EQ(res.value(), 1);
 }
 
 TEST_F(P2PClientManagerTest, TimeoutPolicyIsIsolatedBetweenManagers) {
-    auto long_lived = CreateManager(100, 200);
+    auto long_lived = create_manager_(100, 200);
     const UUID first_id{101, 201};
     const UUID short_id{102, 202};
     const UUID later_id{103, 203};
-    ASSERT_TRUE(long_lived->RegisterClient(MakeP2PRegisterRequest(first_id))
-                    .has_value());
-    auto short_lived = CreateManager(1, 2);
-    ASSERT_TRUE(short_lived->RegisterClient(MakeP2PRegisterRequest(short_id))
-                    .has_value());
-    ASSERT_TRUE(long_lived->RegisterClient(MakeP2PRegisterRequest(later_id))
-                    .has_value());
+    ASSERT_TRUE(
+        long_lived->register_client(make_p2p_register_request_(first_id))
+            .has_value());
+    auto short_lived = create_manager_(1, 2);
+    ASSERT_TRUE(
+        short_lived->register_client(make_p2p_register_request_(short_id))
+            .has_value());
+    ASSERT_TRUE(
+        long_lived->register_client(make_p2p_register_request_(later_id))
+            .has_value());
     const auto previous =
         std::chrono::steady_clock::now() - std::chrono::seconds(3);
     for (auto id : {first_id, later_id}) {
-        auto client = long_lived->GetClient(id);
+        auto client = long_lived->get_client(id);
         ASSERT_NE(client, nullptr);
         client->health_state_.last_heartbeat = previous;
-        EXPECT_EQ(client->CheckHealth().second, P2PClientStatus::HEALTH);
+        EXPECT_EQ(client->check_health().second, P2PClientStatus::HEALTH);
     }
-    auto client = short_lived->GetClient(short_id);
+    auto client = short_lived->get_client(short_id);
     ASSERT_NE(client, nullptr);
     client->health_state_.last_heartbeat = previous;
-    EXPECT_EQ(client->CheckHealth().second, P2PClientStatus::CRASHED);
+    EXPECT_EQ(client->check_health().second, P2PClientStatus::CRASHED);
 }
 
 TEST_F(P2PClientManagerTest, RegisterClientDuplicate) {
-    auto mgr = CreateManager();
-    mgr->Start();
+    auto mgr = create_manager_();
+    mgr->start();
 
-    auto req = MakeP2PRegisterRequest();
-    ASSERT_TRUE(mgr->RegisterClient(req).has_value());
+    auto req = make_p2p_register_request_();
+    ASSERT_TRUE(mgr->register_client(req).has_value());
 
     // Second registration with same client_id should fail
-    auto res = mgr->RegisterClient(req);
+    auto res = mgr->register_client(req);
     EXPECT_FALSE(res.has_value());
     EXPECT_EQ(res.error(), ErrorCode::CLIENT_ALREADY_EXISTS);
 }
 
 TEST_F(P2PClientManagerTest, RegisterComplexScenario) {
-    auto mgr = CreateManager();
-    mgr->Start();
+    auto mgr = create_manager_();
+    mgr->start();
 
     // 1. Register multiple clients, where some share common segment names
     auto common_seg_name = "shared_name";
     for (int i = 0; i < 5; i++) {
         std::string seg_name = (i < 3) ? ("seg_" + std::to_string(i))
                                        : std::string(common_seg_name);
-        auto seg = MakeP2PSegment({static_cast<uint64_t>(i), 0}, seg_name);
-        auto req =
-            MakeP2PRegisterRequest({static_cast<uint64_t>(i), 0},
-                                   "10.0.0." + std::to_string(i), 50051, {seg});
-        ASSERT_TRUE(mgr->RegisterClient(req).has_value());
+        auto seg = make_p2p_segment_({static_cast<uint64_t>(i), 0}, seg_name);
+        auto req = make_p2p_register_request_({static_cast<uint64_t>(i), 0},
+                                              "10.0.0." + std::to_string(i),
+                                              50051, {seg});
+        ASSERT_TRUE(mgr->register_client(req).has_value());
     }
-    EXPECT_EQ(mgr->GetAllClients().size(), 5);
+    EXPECT_EQ(mgr->get_all_clients().size(), 5);
 
     // 2. Register a client with multiple segments
     UUID client_id3 = {999, 999};
     std::vector<P2PSegment> segs;
     for (int i = 0; i < 5; i++) {
-        segs.push_back(MakeP2PSegment({999, static_cast<uint64_t>(i)},
-                                      "c3_seg_" + std::to_string(i)));
+        segs.push_back(make_p2p_segment_({999, static_cast<uint64_t>(i)},
+                                         "c3_seg_" + std::to_string(i)));
     }
-    auto req3 = MakeP2PRegisterRequest(client_id3, "10.0.0.254", 50051, segs);
-    ASSERT_TRUE(mgr->RegisterClient(req3).has_value());
+    auto req3 =
+        make_p2p_register_request_(client_id3, "10.0.0.254", 50051, segs);
+    ASSERT_TRUE(mgr->register_client(req3).has_value());
 
     // Final verification
-    EXPECT_EQ(mgr->GetAllClients().size(), 6);
-    auto client3 = mgr->GetClient(client_id3);
+    EXPECT_EQ(mgr->get_all_clients().size(), 6);
+    auto client3 = mgr->get_client(client_id3);
     ASSERT_NE(client3, nullptr);
-    auto segments_res = client3->GetSegments();
+    auto segments_res = client3->get_segments();
     ASSERT_TRUE(segments_res.has_value());
     EXPECT_EQ(segments_res->size(), 5);
 }
@@ -156,57 +160,58 @@ TEST_F(P2PClientManagerTest, RegisterComplexScenario) {
 
 TEST_F(P2PClientManagerTest, UnregisterClientSuccess) {
     std::atomic<int> removal_count{0};
-    auto mgr = CreateManager();
-    mgr->SetSegmentRemovalCallback([&removal_count](const P2PRouteLocation&) {
-        removal_count.fetch_add(1);
-    });
-    mgr->Start();
+    auto mgr = create_manager_();
+    mgr->set_segment_removal_callback(
+        [&removal_count](const P2PRouteLocation&) {
+            removal_count.fetch_add(1);
+        });
+    mgr->start();
 
     UUID client_id = {100, 200};
-    auto seg1 = MakeP2PSegment({1, 1}, "seg1");
-    auto seg2 = MakeP2PSegment({1, 2}, "seg2");
+    auto seg1 = make_p2p_segment_({1, 1}, "seg1");
+    auto seg2 = make_p2p_segment_({1, 2}, "seg2");
     auto req =
-        MakeP2PRegisterRequest(client_id, "10.0.0.1", 50051, {seg1, seg2});
-    ASSERT_TRUE(mgr->RegisterClient(req).has_value());
-    EXPECT_EQ(mgr->GetAllClients().size(), 1);
+        make_p2p_register_request_(client_id, "10.0.0.1", 50051, {seg1, seg2});
+    ASSERT_TRUE(mgr->register_client(req).has_value());
+    EXPECT_EQ(mgr->get_all_clients().size(), 1);
 
-    auto res = mgr->UnregisterClient(client_id);
+    auto res = mgr->unregister_client(client_id);
     ASSERT_TRUE(res.has_value());
 
     // Client and all its segments are gone.
-    EXPECT_EQ(mgr->GetClient(client_id), nullptr);
-    EXPECT_EQ(mgr->GetAllClients().size(), 0);
+    EXPECT_EQ(mgr->get_client(client_id), nullptr);
+    EXPECT_EQ(mgr->get_all_clients().size(), 0);
     // Both segments unmounted -> removal callback fired twice.
     EXPECT_EQ(removal_count.load(), 2);
 }
 
 TEST_F(P2PClientManagerTest, UnregisterClientNotFoundIsIdempotent) {
-    auto mgr = CreateManager();
-    mgr->Start();
+    auto mgr = create_manager_();
+    mgr->start();
 
     // Unregistering an absent client is a no-op success.
-    auto res = mgr->UnregisterClient({999, 999});
+    auto res = mgr->unregister_client({999, 999});
     EXPECT_TRUE(res.has_value());
 }
 
 TEST_F(P2PClientManagerTest, UnregisterThenReRegister) {
-    auto mgr = CreateManager();
-    mgr->Start();
+    auto mgr = create_manager_();
+    mgr->start();
 
     UUID client_id = {100, 200};
-    auto seg = MakeP2PSegment({1, 1}, "seg1");
-    ASSERT_TRUE(mgr->RegisterClient(MakeP2PRegisterRequest(
-                                        client_id, "10.0.0.1", 50051, {seg}))
+    auto seg = make_p2p_segment_({1, 1}, "seg1");
+    ASSERT_TRUE(mgr->register_client(make_p2p_register_request_(
+                                         client_id, "10.0.0.1", 50051, {seg}))
                     .has_value());
 
-    ASSERT_TRUE(mgr->UnregisterClient(client_id).has_value());
-    EXPECT_EQ(mgr->GetClient(client_id), nullptr);
+    ASSERT_TRUE(mgr->unregister_client(client_id).has_value());
+    EXPECT_EQ(mgr->get_client(client_id), nullptr);
 
     // Re-registering the same client_id succeeds (no CLIENT_ALREADY_EXISTS).
-    ASSERT_TRUE(mgr->RegisterClient(MakeP2PRegisterRequest(
-                                        client_id, "10.0.0.1", 50051, {seg}))
+    ASSERT_TRUE(mgr->register_client(make_p2p_register_request_(
+                                         client_id, "10.0.0.1", 50051, {seg}))
                     .has_value());
-    EXPECT_NE(mgr->GetClient(client_id), nullptr);
+    EXPECT_NE(mgr->get_client(client_id), nullptr);
 }
 
 // ============================================================
@@ -220,17 +225,17 @@ TEST_F(P2PClientManagerTest, RegisterUnregisterActiveGauge) {
     P2PMasterMetricManager::instance().reset_all_metrics();
     auto& m = P2PMasterMetricManager::instance();
 
-    auto mgr = CreateManager();
-    mgr->Start();
+    auto mgr = create_manager_();
+    mgr->start();
 
     ASSERT_TRUE(
-        mgr->RegisterClient(MakeP2PRegisterRequest({1, 0})).has_value());
+        mgr->register_client(make_p2p_register_request_({1, 0})).has_value());
     ASSERT_TRUE(
-        mgr->RegisterClient(MakeP2PRegisterRequest({2, 0})).has_value());
+        mgr->register_client(make_p2p_register_request_({2, 0})).has_value());
     EXPECT_EQ(m.get_active_clients(), 2);
 
     // Proactively unregister a HEALTH client: active-- and NOT counted a crash.
-    ASSERT_TRUE(mgr->UnregisterClient({1, 0}).has_value());
+    ASSERT_TRUE(mgr->unregister_client({1, 0}).has_value());
     EXPECT_EQ(m.get_active_clients(), 1);
     EXPECT_EQ(m.get_clients_crashed_total(), 0);
 }
@@ -241,23 +246,23 @@ TEST_F(P2PClientManagerTest, HealthTransitionMetrics) {
 
     const int disconnect_sec = 1;
     const int crash_sec = 2;
-    auto mgr = CreateManager(disconnect_sec, crash_sec);
+    auto mgr = create_manager_(disconnect_sec, crash_sec);
     // Manual control over status transitions (mirror
     // ForEachClientHealthEffect).
-    mgr->Stop();
+    mgr->stop();
 
     ASSERT_TRUE(
-        mgr->RegisterClient(MakeP2PRegisterRequest({1, 0})).has_value());
+        mgr->register_client(make_p2p_register_request_({1, 0})).has_value());
     EXPECT_EQ(m.get_active_clients(), 1);
 
     // > disconnect_sec, < crash_sec -> DISCONNECTION.
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
-    mgr->ClientMonitorFunc();
+    mgr->client_monitor_func_();
     EXPECT_EQ(m.get_clients_disconnected_total(), 1);
     EXPECT_EQ(m.get_active_clients(), 0);  // disconnect decrements active gauge
 
     // Heartbeat recovers the client -> recovered++, active++.
-    ASSERT_TRUE(mgr->Heartbeat(P2PHeartbeatRequest{.client_id = UUID{1, 0},
+    ASSERT_TRUE(mgr->heartbeat(P2PHeartbeatRequest{.client_id = UUID{1, 0},
                                                    .tasks = {}})
                     .has_value());
     EXPECT_EQ(m.get_clients_recovered_total(), 1);
@@ -265,11 +270,11 @@ TEST_F(P2PClientManagerTest, HealthTransitionMetrics) {
 
     // Cross disconnect threshold again, then crash threshold.
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
-    mgr->ClientMonitorFunc();  // -> DISCONNECTION (disconnected_total = 2)
+    mgr->client_monitor_func_();  // -> DISCONNECTION (disconnected_total = 2)
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
-    mgr->ClientMonitorFunc();  // -> CRASHED + removed
+    mgr->client_monitor_func_();  // -> CRASHED + removed
     EXPECT_EQ(m.get_clients_crashed_total(), 1);
-    EXPECT_EQ(mgr->GetAllClients().size(), 0);
+    EXPECT_EQ(mgr->get_all_clients().size(), 0);
 }
 
 // ============================================================
@@ -277,25 +282,25 @@ TEST_F(P2PClientManagerTest, HealthTransitionMetrics) {
 // ============================================================
 
 TEST_F(P2PClientManagerTest, HeartbeatSuccess) {
-    auto mgr = CreateManager();
-    mgr->Start();
+    auto mgr = create_manager_();
+    mgr->start();
 
-    auto req = MakeP2PRegisterRequest();
-    ASSERT_TRUE(mgr->RegisterClient(req).has_value());
+    auto req = make_p2p_register_request_();
+    ASSERT_TRUE(mgr->register_client(req).has_value());
 
     P2PHeartbeatRequest hb_req;
     hb_req.client_id = {100, 200};
 
-    auto res = mgr->Heartbeat(hb_req);
+    auto res = mgr->heartbeat(hb_req);
     ASSERT_TRUE(res.has_value());
     EXPECT_EQ(res.value().status, P2PClientStatus::HEALTH);
 }
 
 TEST_F(P2PClientManagerTest, HeartbeatSyncClientMetric) {
-    auto mgr = CreateManager();
-    mgr->Start();
+    auto mgr = create_manager_();
+    mgr->start();
 
-    ASSERT_TRUE(mgr->RegisterClient(MakeP2PRegisterRequest()).has_value());
+    ASSERT_TRUE(mgr->register_client(make_p2p_register_request_()).has_value());
 
     // First snapshot is added in full: cluster counter becomes 5.
     ClientMetricSnapshot first;
@@ -305,7 +310,7 @@ TEST_F(P2PClientManagerTest, HeartbeatSyncClientMetric) {
     P2PHeartbeatRequest hb_req1;
     hb_req1.client_id = {100, 200};
     hb_req1.tasks.push_back(task1);
-    auto res1 = mgr->Heartbeat(hb_req1);
+    auto res1 = mgr->heartbeat(hb_req1);
     ASSERT_TRUE(res1.has_value());
     ASSERT_EQ(res1.value().task_results.size(), 1);
     EXPECT_EQ(res1.value().task_results[0].error, ErrorCode::OK);
@@ -321,7 +326,7 @@ TEST_F(P2PClientManagerTest, HeartbeatSyncClientMetric) {
     P2PHeartbeatRequest hb_req2;
     hb_req2.client_id = {100, 200};
     hb_req2.tasks.push_back(task2);
-    auto res2 = mgr->Heartbeat(hb_req2);
+    auto res2 = mgr->heartbeat(hb_req2);
     ASSERT_TRUE(res2.has_value());
     EXPECT_EQ(res2.value().task_results[0].error, ErrorCode::OK);
     EXPECT_NE(P2PMasterMetricManager::instance().serialize_metrics().find(
@@ -330,10 +335,10 @@ TEST_F(P2PClientManagerTest, HeartbeatSyncClientMetric) {
 }
 
 TEST_F(P2PClientManagerTest, HeartbeatSyncClientMetricInvalidParam) {
-    auto mgr = CreateManager();
-    mgr->Start();
+    auto mgr = create_manager_();
+    mgr->start();
 
-    ASSERT_TRUE(mgr->RegisterClient(MakeP2PRegisterRequest()).has_value());
+    ASSERT_TRUE(mgr->register_client(make_p2p_register_request_()).has_value());
 
     // Wrong variant alternative for the SYNC_CLIENT_METRIC type.
     HeartbeatTask task(HeartbeatTaskType::SYNC_CLIENT_METRIC,
@@ -341,34 +346,34 @@ TEST_F(P2PClientManagerTest, HeartbeatSyncClientMetricInvalidParam) {
     P2PHeartbeatRequest hb_req;
     hb_req.client_id = {100, 200};
     hb_req.tasks.push_back(task);
-    auto res = mgr->Heartbeat(hb_req);
+    auto res = mgr->heartbeat(hb_req);
     ASSERT_TRUE(res.has_value());
     ASSERT_EQ(res.value().task_results.size(), 1);
     EXPECT_EQ(res.value().task_results[0].error, ErrorCode::INVALID_PARAMS);
 }
 
 TEST_F(P2PClientManagerTest, HeartbeatUnregisteredClient) {
-    auto mgr = CreateManager();
-    mgr->Start();
+    auto mgr = create_manager_();
+    mgr->start();
 
     P2PHeartbeatRequest hb_req;
     hb_req.client_id = {999, 999};
 
-    auto res = mgr->Heartbeat(hb_req);
+    auto res = mgr->heartbeat(hb_req);
     ASSERT_TRUE(res.has_value());
     EXPECT_EQ(res.value().status, P2PClientStatus::UNDEFINED);
 }
 
 TEST_F(P2PClientManagerTest, HeartbeatRecoverFromDisconnection) {
     const int disconnect_sec = 1;
-    auto mgr = CreateManager(disconnect_sec);
-    mgr->Start();
+    auto mgr = create_manager_(disconnect_sec);
+    mgr->start();
 
     UUID client_id = {100, 200};
-    auto req = MakeP2PRegisterRequest(client_id);
-    ASSERT_TRUE(mgr->RegisterClient(req).has_value());
+    auto req = make_p2p_register_request_(client_id);
+    ASSERT_TRUE(mgr->register_client(req).has_value());
 
-    auto client = mgr->GetClient(client_id);
+    auto client = mgr->get_client(client_id);
     ASSERT_NE(client, nullptr);
     EXPECT_EQ(client->get_health_state().status, P2PClientStatus::HEALTH);
 
@@ -381,7 +386,7 @@ TEST_F(P2PClientManagerTest, HeartbeatRecoverFromDisconnection) {
 
     P2PHeartbeatRequest hb_req;
     hb_req.client_id = client_id;
-    auto res = mgr->Heartbeat(hb_req);
+    auto res = mgr->heartbeat(hb_req);
     ASSERT_TRUE(res.has_value());
     EXPECT_EQ(res.value().status, P2PClientStatus::HEALTH);
     EXPECT_EQ(client->get_health_state().status, P2PClientStatus::HEALTH);
@@ -390,21 +395,21 @@ TEST_F(P2PClientManagerTest, HeartbeatRecoverFromDisconnection) {
 TEST_F(P2PClientManagerTest, HeartbeatKeepCrashedStatus) {
     const int disconnect_sec = 1;
     const int crash_sec = 2;
-    auto mgr = CreateManager(disconnect_sec, crash_sec);
-    mgr->Start();
+    auto mgr = create_manager_(disconnect_sec, crash_sec);
+    mgr->start();
 
     UUID client_id = {100, 200};
-    auto req = MakeP2PRegisterRequest(client_id);
-    ASSERT_TRUE(mgr->RegisterClient(req).has_value());
+    auto req = make_p2p_register_request_(client_id);
+    ASSERT_TRUE(mgr->register_client(req).has_value());
 
     // Wait for crash (crash_sec + safety margin)
     std::this_thread::sleep_for(std::chrono::seconds(crash_sec + 2));
 
     P2PHeartbeatRequest hb_req;
     hb_req.client_id = client_id;
-    auto res = mgr->Heartbeat(hb_req);
+    auto res = mgr->heartbeat(hb_req);
     ASSERT_TRUE(res.has_value());
-    // Once crashed, ClientMonitorFunc removes it from client_metas_
+    // Once crashed, client_monitor_func_ removes it from client_metas_
     EXPECT_EQ(res.value().status, P2PClientStatus::UNDEFINED);
 }
 
@@ -412,22 +417,23 @@ TEST_F(P2PClientManagerTest, ClientMonitorStatusTransition) {
     std::atomic<int> removal_count{0};
     const int disconnect_sec = 1;
     const int crash_sec = 4;
-    auto mgr = CreateManager(disconnect_sec, crash_sec);
-    mgr->SetSegmentRemovalCallback([&removal_count](const P2PRouteLocation&) {
-        removal_count.fetch_add(1);
-    });
-    mgr->Start();
+    auto mgr = create_manager_(disconnect_sec, crash_sec);
+    mgr->set_segment_removal_callback(
+        [&removal_count](const P2PRouteLocation&) {
+            removal_count.fetch_add(1);
+        });
+    mgr->start();
 
     UUID client_id = {100, 200};
-    auto seg = MakeP2PSegment({1, 1}, "seg1");
-    auto req = MakeP2PRegisterRequest(client_id, "10.0.0.1", 50051, {seg});
-    ASSERT_TRUE(mgr->RegisterClient(req).has_value());
+    auto seg = make_p2p_segment_({1, 1}, "seg1");
+    auto req = make_p2p_register_request_(client_id, "10.0.0.1", 50051, {seg});
+    ASSERT_TRUE(mgr->register_client(req).has_value());
 
-    EXPECT_EQ(mgr->GetAllClients().size(), 1);
+    EXPECT_EQ(mgr->get_all_clients().size(), 1);
 
     // HEALTH -> DISCONNECTION
     std::this_thread::sleep_for(std::chrono::seconds(disconnect_sec + 2));
-    auto client = mgr->GetClient(client_id);
+    auto client = mgr->get_client(client_id);
     ASSERT_NE(client, nullptr);
     EXPECT_EQ(client->get_health_state().status,
               P2PClientStatus::DISCONNECTION);
@@ -435,7 +441,7 @@ TEST_F(P2PClientManagerTest, ClientMonitorStatusTransition) {
 
     // DISCONNECTION -> CRASHED -> REMOVED
     std::this_thread::sleep_for(std::chrono::seconds(crash_sec));
-    EXPECT_EQ(mgr->GetAllClients().size(), 0);
+    EXPECT_EQ(mgr->get_all_clients().size(), 0);
     EXPECT_EQ(removal_count.load(), 1);
 }
 
@@ -444,32 +450,32 @@ TEST_F(P2PClientManagerTest, ClientMonitorStatusTransition) {
 // ============================================================
 
 TEST_F(P2PClientManagerTest, GetClientReturnsNull) {
-    auto mgr = CreateManager();
-    mgr->Start();
+    auto mgr = create_manager_();
+    mgr->start();
 
-    auto client = mgr->GetClient({999, 999});
+    auto client = mgr->get_client({999, 999});
     EXPECT_EQ(client, nullptr);
 }
 
 TEST_F(P2PClientManagerTest, GetAllClientsEmpty) {
-    auto mgr = CreateManager();
-    mgr->Start();
+    auto mgr = create_manager_();
+    mgr->start();
 
-    auto clients = mgr->GetAllClients();
+    auto clients = mgr->get_all_clients();
     EXPECT_TRUE(clients.empty());
 }
 
 TEST_F(P2PClientManagerTest, GetAllClientsMultiple) {
-    auto mgr = CreateManager();
-    mgr->Start();
+    auto mgr = create_manager_();
+    mgr->start();
 
     for (int i = 0; i < 3; i++) {
-        auto req = MakeP2PRegisterRequest({static_cast<uint64_t>(i), 0},
-                                          "10.0.0." + std::to_string(i));
-        ASSERT_TRUE(mgr->RegisterClient(req).has_value());
+        auto req = make_p2p_register_request_({static_cast<uint64_t>(i), 0},
+                                              "10.0.0." + std::to_string(i));
+        ASSERT_TRUE(mgr->register_client(req).has_value());
     }
 
-    auto clients = mgr->GetAllClients();
+    auto clients = mgr->get_all_clients();
     EXPECT_EQ(clients.size(), 3);
 }
 
@@ -478,54 +484,55 @@ TEST_F(P2PClientManagerTest, GetAllClientsMultiple) {
 // ============================================================
 
 TEST_F(P2PClientManagerTest, QueryIpAfterRegister) {
-    auto mgr = CreateManager();
-    mgr->Start();
+    auto mgr = create_manager_();
+    mgr->start();
 
     UUID client_id = {100, 200};
-    auto seg = MakeP2PSegment({1, 1}, "seg1");
-    auto req = MakeP2PRegisterRequest(client_id, "10.0.0.42", 50051, {seg});
-    ASSERT_TRUE(mgr->RegisterClient(req).has_value());
+    auto seg = make_p2p_segment_({1, 1}, "seg1");
+    auto req = make_p2p_register_request_(client_id, "10.0.0.42", 50051, {seg});
+    ASSERT_TRUE(mgr->register_client(req).has_value());
 
-    auto res = mgr->QueryIp(client_id);
+    auto res = mgr->query_ip(client_id);
     ASSERT_TRUE(res.has_value());
     ASSERT_FALSE(res.value().empty());
     EXPECT_EQ(res.value()[0], "10.0.0.42");
 }
 
 TEST_F(P2PClientManagerTest, QuerySegmentsAfterRegister) {
-    auto mgr = CreateManager();
-    mgr->Start();
+    auto mgr = create_manager_();
+    mgr->start();
 
-    auto seg = MakeP2PSegment({1, 1}, "my_segment", 4096);
-    auto req = MakeP2PRegisterRequest({100, 200}, "10.0.0.1", 50051, {seg});
-    ASSERT_TRUE(mgr->RegisterClient(req).has_value());
+    auto seg = make_p2p_segment_({1, 1}, "my_segment", 4096);
+    auto req = make_p2p_register_request_({100, 200}, "10.0.0.1", 50051, {seg});
+    ASSERT_TRUE(mgr->register_client(req).has_value());
 
-    auto res = mgr->QuerySegments("my_segment");
+    auto res = mgr->query_segments("my_segment");
     ASSERT_TRUE(res.has_value());
     auto [used, capacity] = res.value();
     EXPECT_EQ(capacity, 4096);
 }
 
 TEST_F(P2PClientManagerTest, QuerySegmentAndGetClientSegments) {
-    auto mgr = CreateManager();
-    mgr->Start();
+    auto mgr = create_manager_();
+    mgr->start();
 
     // Client 1 with 2 segments
     UUID client_id1 = {100, 200};
-    auto seg1_1 = MakeP2PSegment({1, 1}, "c1_seg1", 1024, 10);
-    auto seg1_2 = MakeP2PSegment({1, 2}, "c1_seg2", 2048, 20);
-    auto req1 =
-        MakeP2PRegisterRequest(client_id1, "10.0.0.1", 50051, {seg1_1, seg1_2});
-    ASSERT_TRUE(mgr->RegisterClient(req1).has_value());
+    auto seg1_1 = make_p2p_segment_({1, 1}, "c1_seg1", 1024, 10);
+    auto seg1_2 = make_p2p_segment_({1, 2}, "c1_seg2", 2048, 20);
+    auto req1 = make_p2p_register_request_(client_id1, "10.0.0.1", 50051,
+                                           {seg1_1, seg1_2});
+    ASSERT_TRUE(mgr->register_client(req1).has_value());
 
     // Client 2 with 1 segment
     UUID client_id2 = {300, 400};
-    auto seg2_1 = MakeP2PSegment({2, 1}, "c2_seg1", 4096, 30);
-    auto req2 = MakeP2PRegisterRequest(client_id2, "10.0.0.2", 50052, {seg2_1});
-    ASSERT_TRUE(mgr->RegisterClient(req2).has_value());
+    auto seg2_1 = make_p2p_segment_({2, 1}, "c2_seg1", 4096, 30);
+    auto req2 =
+        make_p2p_register_request_(client_id2, "10.0.0.2", 50052, {seg2_1});
+    ASSERT_TRUE(mgr->register_client(req2).has_value());
 
     // Verify GetClientSegments for Client 1
-    auto names_res1 = mgr->GetClientSegments(client_id1);
+    auto names_res1 = mgr->get_client_segments(client_id1);
     ASSERT_TRUE(names_res1.has_value());
     EXPECT_EQ(names_res1.value().size(), 2);
     std::set<std::string> expected_names1 = {"c1_seg1", "c1_seg2"};
@@ -534,7 +541,7 @@ TEST_F(P2PClientManagerTest, QuerySegmentAndGetClientSegments) {
     EXPECT_EQ(actual_names1, expected_names1);
 
     // Detailed verification of QuerySegment for Client 1, Segment 2
-    auto seg_res = mgr->QuerySegment(client_id1, {1, 2});
+    auto seg_res = mgr->query_segment(client_id1, {1, 2});
     ASSERT_TRUE(seg_res.has_value());
     auto found_seg = seg_res.value();
     EXPECT_EQ(found_seg.id, (UUID{1, 2}));
@@ -543,33 +550,33 @@ TEST_F(P2PClientManagerTest, QuerySegmentAndGetClientSegments) {
     EXPECT_EQ(found_seg.priority, 20);
 
     // Verify QuerySegment for non-existent segment or cross-client query
-    EXPECT_FALSE(mgr->QuerySegment(client_id1, {2, 1}).has_value());
+    EXPECT_FALSE(mgr->query_segment(client_id1, {2, 1}).has_value());
 }
 
 TEST_F(P2PClientManagerTest, QueryInterfacesNonHealth) {
     const int disconnect_sec = 1;
     const int crash_sec = 4;
-    auto mgr = CreateManager(disconnect_sec, crash_sec);
-    mgr->Start();
+    auto mgr = create_manager_(disconnect_sec, crash_sec);
+    mgr->start();
 
-    auto seg = MakeP2PSegment({1, 1}, "seg1");
-    auto req = MakeP2PRegisterRequest({100, 200}, "10.0.0.1", 50051, {seg});
-    ASSERT_TRUE(mgr->RegisterClient(req).has_value());
+    auto seg = make_p2p_segment_({1, 1}, "seg1");
+    auto req = make_p2p_register_request_({100, 200}, "10.0.0.1", 50051, {seg});
+    ASSERT_TRUE(mgr->register_client(req).has_value());
 
     // Wait for DISCONNECTION
     std::this_thread::sleep_for(std::chrono::seconds(disconnect_sec + 1));
 
-    EXPECT_FALSE(mgr->QuerySegments("seg1").has_value());
-    EXPECT_FALSE(mgr->QueryIp({100, 200}).has_value());
+    EXPECT_FALSE(mgr->query_segments("seg1").has_value());
+    EXPECT_FALSE(mgr->query_ip({100, 200}).has_value());
 
     // Recover via Heartbeat
     P2PHeartbeatRequest hb_req;
     hb_req.client_id = {100, 200};
-    ASSERT_TRUE(mgr->Heartbeat(hb_req).has_value());
+    ASSERT_TRUE(mgr->heartbeat(hb_req).has_value());
 
     // Query should succeed after recovery
-    EXPECT_TRUE(mgr->QuerySegments("seg1").has_value());
-    EXPECT_TRUE(mgr->QueryIp({100, 200}).has_value());
+    EXPECT_TRUE(mgr->query_segments("seg1").has_value());
+    EXPECT_TRUE(mgr->query_ip({100, 200}).has_value());
 }
 
 // ============================================================
@@ -577,15 +584,16 @@ TEST_F(P2PClientManagerTest, QueryInterfacesNonHealth) {
 // ============================================================
 
 TEST_F(P2PClientManagerTest, ForEachClientOrdered) {
-    auto mgr = CreateManager();
-    mgr->Start();
+    auto mgr = create_manager_();
+    mgr->start();
 
     std::vector<UUID> expected_ids;
     for (int i = 0; i < 3; i++) {
         UUID id = {static_cast<uint64_t>(i), 0};
         expected_ids.push_back(id);
-        auto req = MakeP2PRegisterRequest(id, "10.0.0." + std::to_string(i));
-        ASSERT_TRUE(mgr->RegisterClient(req).has_value());
+        auto req =
+            make_p2p_register_request_(id, "10.0.0." + std::to_string(i));
+        ASSERT_TRUE(mgr->register_client(req).has_value());
     }
 
     std::vector<UUID> ids1, ids2;
@@ -601,26 +609,27 @@ TEST_F(P2PClientManagerTest, ForEachClientOrdered) {
     };
 
     ASSERT_TRUE(
-        mgr->ForEachClient(P2PClientSelectionStrategy::ORDERED, visitor1)
+        mgr->for_each_client(P2PClientSelectionStrategy::ORDERED, visitor1)
             .has_value());
     ASSERT_TRUE(
-        mgr->ForEachClient(P2PClientSelectionStrategy::ORDERED, visitor2)
+        mgr->for_each_client(P2PClientSelectionStrategy::ORDERED, visitor2)
             .has_value());
     EXPECT_EQ(ids1, ids2);
     EXPECT_EQ(ids1.size(), 3);
 }
 
 TEST_F(P2PClientManagerTest, ForEachClientCapacityPriority) {
-    auto mgr = CreateManager();
-    mgr->Start();
+    auto mgr = create_manager_();
+    mgr->start();
 
     for (int i = 0; i < 3; i++) {
-        auto seg = MakeP2PSegment({static_cast<uint64_t>(i), 0},
-                                  "seg_" + std::to_string(i), 1024 * (i + 1));
-        auto req =
-            MakeP2PRegisterRequest({static_cast<uint64_t>(i), 0},
-                                   "10.0.0." + std::to_string(i), 50051, {seg});
-        ASSERT_TRUE(mgr->RegisterClient(req).has_value());
+        auto seg =
+            make_p2p_segment_({static_cast<uint64_t>(i), 0},
+                              "seg_" + std::to_string(i), 1024 * (i + 1));
+        auto req = make_p2p_register_request_({static_cast<uint64_t>(i), 0},
+                                              "10.0.0." + std::to_string(i),
+                                              50051, {seg});
+        ASSERT_TRUE(mgr->register_client(req).has_value());
     }
 
     std::vector<UUID> ids;
@@ -630,7 +639,7 @@ TEST_F(P2PClientManagerTest, ForEachClientCapacityPriority) {
         return false;
     };
 
-    ASSERT_TRUE(mgr->ForEachClient(
+    ASSERT_TRUE(mgr->for_each_client(
                        P2PClientSelectionStrategy::CAPACITY_PRIORITY, visitor)
                     .has_value());
     ASSERT_EQ(ids.size(), 3);
@@ -645,10 +654,10 @@ TEST_F(P2PClientManagerTest, ForEachClientCapacityPriority) {
     hb_req.tasks.push_back(
         {HeartbeatTaskType::SYNC_SEGMENT_META,
          SyncSegmentMetaParam{.tier_usages = {{UUID{2, 0}, 2500}}}});
-    ASSERT_TRUE(mgr->Heartbeat(hb_req).has_value());
+    ASSERT_TRUE(mgr->heartbeat(hb_req).has_value());
     // New capacity for {2,0} is 3072 - 2500 = 572.
     // Order should be: {1,0} (2048), {0,0} (1024), {2,0} (572)
-    ASSERT_TRUE(mgr->ForEachClient(
+    ASSERT_TRUE(mgr->for_each_client(
                        P2PClientSelectionStrategy::CAPACITY_PRIORITY, visitor)
                     .has_value());
     ASSERT_EQ(ids.size(), 3);
@@ -660,14 +669,14 @@ TEST_F(P2PClientManagerTest, ForEachClientCapacityPriority) {
 TEST_F(P2PClientManagerTest, ForEachClientHealthEffect) {
     const int disconnect_sec = 1;
     const int crash_sec = 2;
-    auto mgr = CreateManager(disconnect_sec, crash_sec);
+    auto mgr = create_manager_(disconnect_sec, crash_sec);
     // STOP the background monitor thread to manually control status transitions
-    mgr->Stop();
+    mgr->stop();
 
     // Register 4 clients
     for (int i = 1; i <= 4; ++i) {
-        mgr->RegisterClient(
-            MakeP2PRegisterRequest({static_cast<uint64_t>(i), 0}));
+        mgr->register_client(
+            make_p2p_register_request_({static_cast<uint64_t>(i), 0}));
     }
 
     // Phase 1: All HEALTH initially
@@ -675,31 +684,31 @@ TEST_F(P2PClientManagerTest, ForEachClientHealthEffect) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
 
     // Heartbeat Client 1, 3, 4. (Reset their timers)
-    mgr->Heartbeat(P2PHeartbeatRequest{.client_id = UUID{1, 0}, .tasks = {}});
-    mgr->Heartbeat(P2PHeartbeatRequest{.client_id = UUID{3, 0}, .tasks = {}});
-    mgr->Heartbeat(P2PHeartbeatRequest{.client_id = UUID{4, 0}, .tasks = {}});
+    mgr->heartbeat(P2PHeartbeatRequest{.client_id = UUID{1, 0}, .tasks = {}});
+    mgr->heartbeat(P2PHeartbeatRequest{.client_id = UUID{3, 0}, .tasks = {}});
+    mgr->heartbeat(P2PHeartbeatRequest{.client_id = UUID{4, 0}, .tasks = {}});
 
     // Manually trigger monitor.
     // Client 1, 3, 4: HEALTH
     // Client 2: transition to DISCONNECTION
-    mgr->ClientMonitorFunc();
+    mgr->client_monitor_func_();
 
     // Phase 3: Wait another 1.1s
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
 
     // Refresh 1 & 4 again
-    mgr->Heartbeat(P2PHeartbeatRequest{.client_id = UUID{1, 0}, .tasks = {}});
-    mgr->Heartbeat(P2PHeartbeatRequest{.client_id = UUID{4, 0}, .tasks = {}});
+    mgr->heartbeat(P2PHeartbeatRequest{.client_id = UUID{1, 0}, .tasks = {}});
+    mgr->heartbeat(P2PHeartbeatRequest{.client_id = UUID{4, 0}, .tasks = {}});
 
     // Manually trigger monitor again.
     // Client 1, 4: HEALTH (HB recently)
     // Client 2: transition to CRASHED (and removed)
     // Client 3: transition to DISCONNECTION (no HB in last 1.1s)
-    mgr->ClientMonitorFunc();
+    mgr->client_monitor_func_();
 
     int count = 0;
     std::set<UUID> found_ids;
-    mgr->ForEachClient(
+    mgr->for_each_client(
         P2PClientSelectionStrategy::ORDERED,
         [&count, &found_ids](const std::shared_ptr<P2PClientMeta>& client)
             -> tl::expected<bool, ErrorCode> {
@@ -722,22 +731,22 @@ TEST_F(P2PClientManagerTest, ForEachClientHealthEffect) {
 // ============================================================
 
 TEST_F(P2PClientManagerTest, ConcurrentRegister) {
-    auto mgr = CreateManager();
-    mgr->Start();
+    auto mgr = create_manager_();
+    mgr->start();
 
-    constexpr int kNumThreads = 16;
+    constexpr int NUM_THREADS = 16;
     std::vector<std::thread> threads;
     std::atomic<int> success_count{0};
 
-    for (int i = 0; i < kNumThreads; i++) {
+    for (int i = 0; i < NUM_THREADS; i++) {
         threads.emplace_back([this, &mgr, &success_count, i]() {
             UUID client_id = {static_cast<uint64_t>(i + 1), 0};
-            auto seg = MakeP2PSegment({static_cast<uint64_t>(i + 100), 0},
-                                      "seg_" + std::to_string(i));
-            auto req = MakeP2PRegisterRequest(
+            auto seg = make_p2p_segment_({static_cast<uint64_t>(i + 100), 0},
+                                         "seg_" + std::to_string(i));
+            auto req = make_p2p_register_request_(
                 client_id, "10.0.0." + std::to_string(i + 1),
                 static_cast<uint16_t>(50051 + i), {seg});
-            auto res = mgr->RegisterClient(req);
+            auto res = mgr->register_client(req);
             if (res.has_value()) {
                 success_count.fetch_add(1);
             }
@@ -748,11 +757,11 @@ TEST_F(P2PClientManagerTest, ConcurrentRegister) {
         t.join();
     }
 
-    EXPECT_EQ(success_count.load(), kNumThreads);
+    EXPECT_EQ(success_count.load(), NUM_THREADS);
 
     // Verify all clients registered via ForEachClient
     std::set<UUID> registered_ids;
-    auto res = mgr->ForEachClient(
+    auto res = mgr->for_each_client(
         P2PClientSelectionStrategy::ORDERED,
         [&registered_ids](const std::shared_ptr<P2PClientMeta>& client)
             -> tl::expected<bool, ErrorCode> {
@@ -760,36 +769,36 @@ TEST_F(P2PClientManagerTest, ConcurrentRegister) {
             return false;
         });
     EXPECT_TRUE(res.has_value());
-    EXPECT_EQ(registered_ids.size(), kNumThreads);
-    for (int i = 1; i <= kNumThreads; i++) {
+    EXPECT_EQ(registered_ids.size(), NUM_THREADS);
+    for (int i = 1; i <= NUM_THREADS; i++) {
         EXPECT_TRUE(registered_ids.count({static_cast<uint64_t>(i), 0}));
     }
 }
 
 TEST_F(P2PClientManagerTest, ConcurrentHeartbeat) {
-    auto mgr = CreateManager();
-    mgr->Start();
+    auto mgr = create_manager_();
+    mgr->start();
 
-    constexpr int kNumClients = 8;
-    for (int i = 0; i < kNumClients; i++) {
+    constexpr int NUM_CLIENTS = 8;
+    for (int i = 0; i < NUM_CLIENTS; i++) {
         UUID client_id = {static_cast<uint64_t>(i + 1), 0};
-        auto seg = MakeP2PSegment({static_cast<uint64_t>(i + 100), 0},
-                                  "seg_" + std::to_string(i));
-        auto req =
-            MakeP2PRegisterRequest(client_id, "10.0.0." + std::to_string(i + 1),
-                                   static_cast<uint16_t>(50051 + i), {seg});
-        ASSERT_TRUE(mgr->RegisterClient(req).has_value());
+        auto seg = make_p2p_segment_({static_cast<uint64_t>(i + 100), 0},
+                                     "seg_" + std::to_string(i));
+        auto req = make_p2p_register_request_(
+            client_id, "10.0.0." + std::to_string(i + 1),
+            static_cast<uint16_t>(50051 + i), {seg});
+        ASSERT_TRUE(mgr->register_client(req).has_value());
     }
 
     std::vector<std::thread> threads;
     std::atomic<int> success_count{0};
 
-    for (int i = 0; i < kNumClients; i++) {
+    for (int i = 0; i < NUM_CLIENTS; i++) {
         threads.emplace_back([&mgr, &success_count, i]() {
             UUID client_id = {static_cast<uint64_t>(i + 1), 0};
             P2PHeartbeatRequest req;
             req.client_id = client_id;
-            auto res = mgr->Heartbeat(req);
+            auto res = mgr->heartbeat(req);
             if (res.has_value()) {
                 success_count.fetch_add(1);
             }
@@ -800,26 +809,26 @@ TEST_F(P2PClientManagerTest, ConcurrentHeartbeat) {
         t.join();
     }
 
-    EXPECT_EQ(success_count.load(), kNumClients);
+    EXPECT_EQ(success_count.load(), NUM_CLIENTS);
 }
 
 TEST_F(P2PClientManagerTest, ConcurrentRegisterSameClient) {
     P2PMasterMetricManager::instance().reset_all_metrics();
-    auto mgr = CreateManager();
-    mgr->Start();
+    auto mgr = create_manager_();
+    mgr->start();
 
-    constexpr int kNumThreads = 8;
+    constexpr int NUM_THREADS = 8;
     UUID client_id = {42, 0};
-    auto seg = MakeP2PSegment({1, 0}, "seg");
+    auto seg = make_p2p_segment_({1, 0}, "seg");
 
     std::vector<std::thread> threads;
     std::atomic<int> success_count{0};
 
-    for (int i = 0; i < kNumThreads; i++) {
+    for (int i = 0; i < NUM_THREADS; i++) {
         threads.emplace_back([this, &mgr, &client_id, &seg, &success_count]() {
             auto req =
-                MakeP2PRegisterRequest(client_id, "10.0.0.1", 50051, {seg});
-            auto res = mgr->RegisterClient(req);
+                make_p2p_register_request_(client_id, "10.0.0.1", 50051, {seg});
+            auto res = mgr->register_client(req);
             if (res.has_value()) {
                 success_count.fetch_add(1);
             }
@@ -836,7 +845,7 @@ TEST_F(P2PClientManagerTest, ConcurrentRegisterSameClient) {
               seg.size);
 
     int count = 0;
-    auto res = mgr->ForEachClient(
+    auto res = mgr->for_each_client(
         P2PClientSelectionStrategy::ORDERED,
         [&count](const std::shared_ptr<P2PClientMeta>& client)
             -> tl::expected<bool, ErrorCode> {
@@ -848,15 +857,15 @@ TEST_F(P2PClientManagerTest, ConcurrentRegisterSameClient) {
 }
 
 TEST_F(P2PClientManagerTest, MonitorDoesNotEraseReRegisteredClient) {
-    auto mgr = CreateManager(/*disconnect_sec=*/1, /*crash_sec=*/2);
-    mgr->Stop();
+    auto mgr = create_manager_(/*disconnect_sec=*/1, /*crash_sec=*/2);
+    mgr->stop();
 
     std::mutex mutex;
     std::condition_variable callback_started;
     std::condition_variable release_callback;
     bool entered = false;
     bool release = false;
-    mgr->SetSegmentRemovalCallback([&](const P2PRouteLocation&) {
+    mgr->set_segment_removal_callback([&](const P2PRouteLocation&) {
         std::unique_lock lock(mutex);
         entered = true;
         callback_started.notify_one();
@@ -864,12 +873,12 @@ TEST_F(P2PClientManagerTest, MonitorDoesNotEraseReRegisteredClient) {
     });
 
     const UUID client_id{42, 42};
-    auto old_segment = MakeP2PSegment({1, 1}, "old");
+    auto old_segment = make_p2p_segment_({1, 1}, "old");
     ASSERT_TRUE(
-        mgr->RegisterClient(MakeP2PRegisterRequest(client_id, "10.0.0.1", 50051,
-                                                   {old_segment}))
+        mgr->register_client(make_p2p_register_request_(client_id, "10.0.0.1",
+                                                        50051, {old_segment}))
             .has_value());
-    auto old_client = mgr->GetClient(client_id);
+    auto old_client = mgr->get_client(client_id);
     ASSERT_NE(old_client, nullptr);
     old_client->health_state_.last_heartbeat =
         std::chrono::steady_clock::now() - std::chrono::seconds(3);
@@ -884,7 +893,7 @@ TEST_F(P2PClientManagerTest, MonitorDoesNotEraseReRegisteredClient) {
             }
             release_callback.notify_one();
         });
-        mgr->ClientMonitorFunc();
+        mgr->client_monitor_func_();
     });
     {
         std::unique_lock lock(mutex);
@@ -892,13 +901,13 @@ TEST_F(P2PClientManagerTest, MonitorDoesNotEraseReRegisteredClient) {
                                               [&] { return entered; }));
     }
 
-    ASSERT_TRUE(mgr->UnregisterClient(client_id).has_value());
-    auto new_segment = MakeP2PSegment({2, 2}, "new");
+    ASSERT_TRUE(mgr->unregister_client(client_id).has_value());
+    auto new_segment = make_p2p_segment_({2, 2}, "new");
     ASSERT_TRUE(
-        mgr->RegisterClient(MakeP2PRegisterRequest(client_id, "10.0.0.2", 50052,
-                                                   {new_segment}))
+        mgr->register_client(make_p2p_register_request_(client_id, "10.0.0.2",
+                                                        50052, {new_segment}))
             .has_value());
-    auto new_client = mgr->GetClient(client_id);
+    auto new_client = mgr->get_client(client_id);
     ASSERT_NE(new_client, nullptr);
     ASSERT_NE(new_client, old_client);
 
@@ -909,29 +918,29 @@ TEST_F(P2PClientManagerTest, MonitorDoesNotEraseReRegisteredClient) {
     release_callback.notify_one();
     monitor.join();
 
-    EXPECT_EQ(mgr->GetClient(client_id), new_client);
-    auto segment = new_client->QuerySegment(new_segment.id);
+    EXPECT_EQ(mgr->get_client(client_id), new_client);
+    auto segment = new_client->query_segment(new_segment.id);
     ASSERT_TRUE(segment.has_value());
     EXPECT_EQ(segment->name, "new");
 }
 
 TEST_F(P2PClientManagerTest, StopInterruptsMonitorWait) {
-    auto mgr = CreateManager();
-    mgr->Start();
+    auto mgr = create_manager_();
+    mgr->start();
     const auto start = std::chrono::steady_clock::now();
-    mgr->Stop();
+    mgr->stop();
     const auto elapsed = std::chrono::steady_clock::now() - start;
     EXPECT_LT(elapsed, std::chrono::milliseconds(200));
 }
 
 TEST_F(P2PClientManagerTest, HeartbeatSyncSegmentMeta) {
-    auto mgr = CreateManager();
-    mgr->Start();
+    auto mgr = create_manager_();
+    mgr->start();
 
     UUID client_id = {100, 200};
-    auto seg = MakeP2PSegment({1, 1}, "seg1", 3 * 1024 * 1024);
-    auto req = MakeP2PRegisterRequest(client_id, "10.0.0.1", 50051, {seg});
-    ASSERT_TRUE(mgr->RegisterClient(req).has_value());
+    auto seg = make_p2p_segment_({1, 1}, "seg1", 3 * 1024 * 1024);
+    auto req = make_p2p_register_request_(client_id, "10.0.0.1", 50051, {seg});
+    ASSERT_TRUE(mgr->register_client(req).has_value());
 
     P2PHeartbeatRequest hb_req;
     hb_req.client_id = client_id;
@@ -939,27 +948,27 @@ TEST_F(P2PClientManagerTest, HeartbeatSyncSegmentMeta) {
     sync_param.tier_usages.push_back({UUID{1, 1}, 1 * 1024 * 1024});
     hb_req.tasks.push_back({HeartbeatTaskType::SYNC_SEGMENT_META, sync_param});
 
-    auto res = mgr->Heartbeat(hb_req);
+    auto res = mgr->heartbeat(hb_req);
     ASSERT_TRUE(res.has_value());
     EXPECT_EQ(res.value().task_results.size(), 1);
     EXPECT_EQ(res.value().task_results[0].error, ErrorCode::OK);
 
     // Verify usage update in P2PClientMeta
-    auto p2p_meta = mgr->GetClient(client_id);
+    auto p2p_meta = mgr->get_client(client_id);
     ASSERT_NE(p2p_meta, nullptr);
-    auto seg_res = p2p_meta->QuerySegment({1, 1});
+    auto seg_res = p2p_meta->query_segment({1, 1});
     ASSERT_TRUE(seg_res.has_value());
     EXPECT_EQ(seg_res.value().usage, 1 * 1024 * 1024);
 }
 
 TEST_F(P2PClientManagerTest, HeartbeatSyncSegmentMetaErrorPaths) {
-    auto mgr = CreateManager();
-    mgr->Start();
+    auto mgr = create_manager_();
+    mgr->start();
 
     UUID client_id = {100, 200};
-    auto seg = MakeP2PSegment({1, 1}, "seg1", 1024);
-    ASSERT_TRUE(mgr->RegisterClient(MakeP2PRegisterRequest(
-                                        client_id, "10.0.0.1", 50051, {seg}))
+    auto seg = make_p2p_segment_({1, 1}, "seg1", 1024);
+    ASSERT_TRUE(mgr->register_client(make_p2p_register_request_(
+                                         client_id, "10.0.0.1", 50051, {seg}))
                     .has_value());
 
     // 1. Unregistered Client (Heartbeat interface level)
@@ -968,7 +977,7 @@ TEST_F(P2PClientManagerTest, HeartbeatSyncSegmentMetaErrorPaths) {
         req.client_id = {999, 999};
         req.tasks.push_back(
             {HeartbeatTaskType::SYNC_SEGMENT_META, SyncSegmentMetaParam{}});
-        auto res = mgr->Heartbeat(req);
+        auto res = mgr->heartbeat(req);
         // Heartbeat should return success but status UNDEFINED
         ASSERT_TRUE(res.has_value());
         EXPECT_EQ(res.value().status, P2PClientStatus::UNDEFINED);
@@ -983,7 +992,7 @@ TEST_F(P2PClientManagerTest, HeartbeatSyncSegmentMetaErrorPaths) {
         param.tier_usages.push_back({UUID{88, 88}, 500});  // Invalid
         req.tasks.push_back({HeartbeatTaskType::SYNC_SEGMENT_META, param});
 
-        auto res = mgr->Heartbeat(req);
+        auto res = mgr->heartbeat(req);
         ASSERT_TRUE(res.has_value());
 
         auto& task_res = res.value().task_results[0];
@@ -1002,15 +1011,15 @@ TEST_F(P2PClientManagerTest, HeartbeatSyncSegmentMetaErrorPaths) {
         EXPECT_EQ(sync_detail.sub_results[1].error,
                   ErrorCode::SEGMENT_NOT_FOUND);
 
-        auto p2p_meta = mgr->GetClient(client_id);
-        EXPECT_EQ(p2p_meta->QuerySegment({1, 1}).value().usage, 100);
+        auto p2p_meta = mgr->get_client(client_id);
+        EXPECT_EQ(p2p_meta->query_segment({1, 1}).value().usage, 100);
     }
 
     // 3. Not supported task type (Force casting)
     {
         HeartbeatTask task;
-        task.type_ = static_cast<HeartbeatTaskType>(999);
-        auto res = mgr->ProcessTask(mgr->GetClient(client_id), task);
+        task.type = static_cast<HeartbeatTaskType>(999);
+        auto res = mgr->process_task_(mgr->get_client(client_id), task);
         EXPECT_EQ(res.error, ErrorCode::NOT_IMPLEMENTED);
     }
 }

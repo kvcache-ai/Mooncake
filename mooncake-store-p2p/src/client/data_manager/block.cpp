@@ -37,7 +37,7 @@ BlockAllocation::BlockAllocation(PhysicalBlockId id, size_t size_bytes,
       state_(std::move(pool_state)),
       armed_(data != nullptr && state_ != nullptr) {}
 
-BlockAllocation BlockAllocation::MakeForPool(
+BlockAllocation BlockAllocation::make_for_pool(
     PhysicalBlockId id, size_t size_bytes, BlockDataHandle* data,
     std::shared_ptr<BlockPoolState> pool_state) {
     return BlockAllocation(id, size_bytes, data, std::move(pool_state));
@@ -56,7 +56,7 @@ BlockAllocation::BlockAllocation(BlockAllocation&& other) noexcept
 
 BlockAllocation& BlockAllocation::operator=(BlockAllocation&& other) noexcept {
     if (this != &other) {
-        Reset();
+        reset();
         id_ = other.id_;
         size_bytes_ = other.size_bytes_;
         data_ = other.data_;
@@ -69,9 +69,9 @@ BlockAllocation& BlockAllocation::operator=(BlockAllocation&& other) noexcept {
     return *this;
 }
 
-BlockAllocation::~BlockAllocation() { Reset(); }
+BlockAllocation::~BlockAllocation() { reset(); }
 
-void BlockAllocation::Reset() {
+void BlockAllocation::reset() {
     if (!armed_) {
         state_.reset();
         data_ = nullptr;
@@ -79,18 +79,18 @@ void BlockAllocation::Reset() {
     }
     armed_ = false;
     // This is the one and only place a physical block goes back to its pool.
-    auto freed = state_->Free(id_);
+    auto freed = state_->free(id_);
     if (!freed) {
         LOG(ERROR) << "BlockPool::Free failed for physical block, pool="
                    << id_.pool_id << ", target=" << id_.target_index
                    << ", local_id=" << id_.local_id
-                   << ", error=" << toString(freed.error());
+                   << ", error=" << ToString(freed.error());
     }
     data_ = nullptr;
     state_.reset();
 }
 
-BlockDataHandle& BlockAllocation::Data() const {
+BlockDataHandle& BlockAllocation::data() const {
     CHECK(armed_ && data_ != nullptr)
         << "BlockAllocation::Data() on a released allocation";
     return *data_;
@@ -100,7 +100,7 @@ BlockDataHandle& BlockAllocation::Data() const {
 // MutableBlock
 // ---------------------------------------------------------------------------
 
-MutableBlock MutableBlock::MakeForTiler(BlockAllocation allocation) {
+MutableBlock MutableBlock::make_for_tiler(BlockAllocation allocation) {
     return MutableBlock(std::move(allocation));
 }
 
@@ -111,7 +111,7 @@ MutableBlock::MutableBlock(MutableBlock&& other) noexcept
 
 MutableBlock& MutableBlock::operator=(MutableBlock&& other) noexcept {
     if (this != &other) {
-        Abort();
+        abort();
         allocation_ = std::move(other.allocation_);
         armed_ = other.armed_;
         other.armed_ = false;
@@ -119,38 +119,38 @@ MutableBlock& MutableBlock::operator=(MutableBlock&& other) noexcept {
     return *this;
 }
 
-MutableBlock::~MutableBlock() { Abort(); }
+MutableBlock::~MutableBlock() { abort(); }
 
-void MutableBlock::Abort() {
+void MutableBlock::abort() {
     // Unconsumed wrappers return their allocation; there is no other cleanup
     // path, so every failure before ownership transfer rolls back the block.
     armed_ = false;
-    allocation_.Reset();
+    allocation_.reset();
 }
 
-size_t MutableBlock::Size() const { return allocation_.Size(); }
+size_t MutableBlock::size() const { return allocation_.size(); }
 
-tl::expected<void, ErrorCode> MutableBlock::Write(
+tl::expected<void, ErrorCode> MutableBlock::write(
     size_t offset, std::span<const std::byte> src) {
     if (!armed_) return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
-    return allocation_.Data().Write(offset, src);
+    return allocation_.data().write(offset, src);
 }
 
-std::optional<TransferAddress> MutableBlock::GetTransferAddress() const {
+std::optional<TransferAddress> MutableBlock::get_transfer_address() const {
     if (!armed_) return std::nullopt;
-    return allocation_.Data().GetTransferAddress();
+    return allocation_.data().get_transfer_address();
 }
 
-BlockDataHandle* MutableBlock::DataHandleForCopy() {
+BlockDataHandle* MutableBlock::data_handle_for_copy() {
     if (!armed_) return nullptr;
-    return &allocation_.Data();
+    return &allocation_.data();
 }
 
-tl::expected<CompletedBlock, ErrorCode> MutableBlock::Complete(
+tl::expected<CompletedBlock, ErrorCode> MutableBlock::complete(
     std::string key) && {
     if (!armed_) return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
 
-    auto committed = allocation_.Data().Commit();
+    auto committed = allocation_.data().commit();
     if (!committed) {
         // Stay a MutableBlock: the caller still owns the rollback.
         return tl::make_unexpected(committed.error());
@@ -172,7 +172,7 @@ CompletedBlock::CompletedBlock(CompletedBlock&& other) noexcept
 
 CompletedBlock& CompletedBlock::operator=(CompletedBlock&& other) noexcept {
     if (this != &other) {
-        Abort();
+        abort();
         allocation_ = std::move(other.allocation_);
         key_ = std::move(other.key_);
         armed_ = other.armed_;
@@ -181,11 +181,11 @@ CompletedBlock& CompletedBlock::operator=(CompletedBlock&& other) noexcept {
     return *this;
 }
 
-CompletedBlock::~CompletedBlock() { Abort(); }
+CompletedBlock::~CompletedBlock() { abort(); }
 
-void CompletedBlock::Abort() {
+void CompletedBlock::abort() {
     armed_ = false;
-    allocation_.Reset();
+    allocation_.reset();
 }
 
 // ---------------------------------------------------------------------------
@@ -194,44 +194,44 @@ void CompletedBlock::Abort() {
 
 namespace {
 const std::string& EmptyKey() {
-    static const std::string kEmpty;
-    return kEmpty;
+    static const std::string EMPTY_STRING;
+    return EMPTY_STRING;
 }
 }  // namespace
 
-const std::string& ImmutableBlock::Key() const {
+const std::string& ImmutableBlock::key() const {
     return entry_ ? entry_->block.key : EmptyKey();
 }
 
-RegistrationId ImmutableBlock::Registration() const {
-    return entry_ ? entry_->block.registration.Id() : RegistrationId{};
+RegistrationId ImmutableBlock::registration() const {
+    return entry_ ? entry_->block.registration.id() : RegistrationId{};
 }
 
-BlockId ImmutableBlock::Id() const {
+BlockId ImmutableBlock::id() const {
     return entry_ ? entry_->block.id : BlockId{};
 }
 
-size_t ImmutableBlock::Size() const {
+size_t ImmutableBlock::size() const {
     return entry_ ? entry_->block.size_bytes : 0;
 }
 
-tl::expected<void, ErrorCode> ImmutableBlock::Read(
+tl::expected<void, ErrorCode> ImmutableBlock::read(
     size_t offset, std::span<std::byte> dst) const {
     if (!entry_) return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
-    return entry_->block.allocation.Data().Read(offset, dst);
+    return entry_->block.allocation.data().read(offset, dst);
 }
 
-std::optional<TransferAddress> ImmutableBlock::GetTransferAddress() const {
+std::optional<TransferAddress> ImmutableBlock::get_transfer_address() const {
     if (!entry_) return std::nullopt;
-    return entry_->block.allocation.Data().GetTransferAddress();
+    return entry_->block.allocation.data().get_transfer_address();
 }
 
-BlockDataHandle* ImmutableBlock::DataHandleForCopy() const {
+BlockDataHandle* ImmutableBlock::data_handle_for_copy() const {
     if (!entry_) return nullptr;
-    return &entry_->block.allocation.Data();
+    return &entry_->block.allocation.data();
 }
 
-void ImmutableBlock::RecordAccess(uint64_t tick) const {
+void ImmutableBlock::record_access(uint64_t tick) const {
     if (!entry_) return;
     entry_->last_access_tick.store(tick, std::memory_order_relaxed);
 }

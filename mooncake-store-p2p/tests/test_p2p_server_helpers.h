@@ -27,7 +27,7 @@ inline bool WaitForRoutableClient(P2PMasterClient& master,
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(5);
     do {
-        auto ips = master.BatchQueryIp({client_id});
+        auto ips = master.batch_query_ip({client_id});
         if (ips && ips->contains(client_id)) return true;
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     } while (std::chrono::steady_clock::now() < deadline);
@@ -85,9 +85,9 @@ class InProcP2PMasterConfigBuilder {
 class InProcP2PMaster {
    public:
     InProcP2PMaster() = default;
-    ~InProcP2PMaster() { Stop(); }
+    ~InProcP2PMaster() { stop(); }
 
-    bool Start(InProcP2PMasterConfig config = {}) {
+    bool start(InProcP2PMasterConfig config = {}) {
         try {
             rpc_port_ = config.rpc_port.value_or(0);
 
@@ -119,7 +119,7 @@ class InProcP2PMaster {
 
             wrapped_ = std::make_unique<P2PMasterRpcService>(wms_cfg);
             if (!wrapped_->init()) {
-                Stop();
+                stop();
                 return false;
             }
             const bool dedicated_heartbeat =
@@ -174,7 +174,7 @@ class InProcP2PMaster {
         }
     }
 
-    void Stop() {
+    void stop() {
         if (heartbeat_server_) {
             heartbeat_server_->stop();
             heartbeat_server_.reset();
@@ -191,7 +191,7 @@ class InProcP2PMaster {
     std::string master_address() const {
         return std::string("127.0.0.1:") + std::to_string(rpc_port_);
     }
-    P2PMasterRpcService& GetWrapped() { return *wrapped_; }
+    P2PMasterRpcService& get_wrapped() { return *wrapped_; }
 
    private:
     std::unique_ptr<coro_rpc::coro_rpc_server> server_;

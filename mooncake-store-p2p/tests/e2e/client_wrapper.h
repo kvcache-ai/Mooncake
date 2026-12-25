@@ -58,50 +58,50 @@ class ClientTestWrapper {
      * @return The client wrapper.
      */
     static std::optional<std::shared_ptr<ClientTestWrapper>>
-    CreateClientWrapper(const std::string& hostname,
-                        const std::string& metadata_connstring,
-                        const std::string& protocol,
-                        const std::string& device_name,
-                        const std::string& master_server_entry,
-                        size_t local_buffer_size = 1024 * 1024 * 128,
-                        const std::string& redis_cluster_id = "",
-                        bool enable_http_server = true,
-                        const std::string& p2p_local_transfer_mode = "memcpy",
-                        uint16_t p2p_client_rpc_port = 0,
-                        const std::string& redis_username = "",
-                        const std::string& redis_password = "");
+    create_client_wrapper(const std::string& hostname,
+                          const std::string& metadata_connstring,
+                          const std::string& protocol,
+                          const std::string& device_name,
+                          const std::string& master_server_entry,
+                          size_t local_buffer_size = 1024 * 1024 * 128,
+                          const std::string& redis_cluster_id = "",
+                          bool enable_http_server = true,
+                          const std::string& p2p_local_transfer_mode = "memcpy",
+                          uint16_t p2p_client_rpc_port = 0,
+                          const std::string& redis_username = "",
+                          const std::string& redis_password = "");
 
-    ErrorCode Get(const std::string& key, std::string& value);
-    ErrorCode Put(const std::string& key, const std::string& value);
-    ErrorCode Delete(const std::string& key);
+    ErrorCode get(const std::string& key, std::string& value);
+    ErrorCode put(const std::string& key, const std::string& value);
+    ErrorCode delete_key(const std::string& key);
 
    private:
     struct SliceGuard {
-        std::vector<Slice> slices_;
-        std::shared_ptr<SimpleAllocator> allocator_;
+        std::vector<Slice> slices;
+        std::shared_ptr<SimpleAllocator> allocator;
 
         // Allocate memory with a given size.
-        SliceGuard(size_t size, std::shared_ptr<SimpleAllocator> allocator)
-            : allocator_(allocator) {
+        SliceGuard(size_t size, std::shared_ptr<SimpleAllocator> owner)
+            : allocator(owner) {
             try {
                 if (size != 0) {
-                    slices_.reserve(1 + (size - 1) / kMaxSliceSize);
+                    slices.reserve(1 + (size - 1) / MAX_SLICE_SIZE);
                 }
                 while (size != 0) {
-                    auto chunk_size = std::min(size, kMaxSliceSize);
-                    auto ptr = allocator_->allocate(chunk_size);
+                    auto chunk_size = std::min(size, MAX_SLICE_SIZE);
+                    auto ptr = allocator->allocate(chunk_size);
                     if (!ptr) {
                         throw std::runtime_error(
                             "Failed to allocate memory for slice");
                     }
-                    slices_.emplace_back(Slice{ptr, chunk_size});
+                    slices.emplace_back(Slice{ptr, chunk_size});
                     size -= chunk_size;
                 }
             } catch (...) {
                 LOG(ERROR)
                     << "Slice allocation failed; releasing partial buffers";
-                for (const auto& slice : slices_) {
-                    allocator_->deallocate(slice.ptr, slice.size);
+                for (const auto& slice : slices) {
+                    allocator->deallocate(slice.ptr, slice.size);
                 }
                 throw;
             }
@@ -112,8 +112,8 @@ class ClientTestWrapper {
         SliceGuard& operator=(const SliceGuard&) = delete;
 
         ~SliceGuard() {
-            for (auto& slice : slices_) {
-                allocator_->deallocate(slice.ptr, slice.size);
+            for (auto& slice : slices) {
+                allocator->deallocate(slice.ptr, slice.size);
             }
         }
     };

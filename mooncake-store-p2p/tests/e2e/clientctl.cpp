@@ -31,7 +31,7 @@ namespace testing {
 
 class ClientCtl {
    public:
-    void Run() {
+    void run() {
         std::string line;
         while (std::getline(std::cin, line)) {
             std::istringstream iss(line);
@@ -39,17 +39,17 @@ class ClientCtl {
             iss >> cmd;
 
             if (cmd == "create") {
-                HandleCreate(iss);
+                handle_create_(iss);
             } else if (cmd == "put") {
-                HandlePut(iss);
+                handle_put_(iss);
             } else if (cmd == "get") {
-                HandleGet(iss);
+                handle_get_(iss);
             } else if (cmd == "expect_get") {
-                HandleExpectGet(iss);
+                handle_expect_get_(iss);
             } else if (cmd == "remove") {
-                HandleRemove(iss);
+                handle_remove_(iss);
             } else if (cmd == "sleep") {
-                HandleSleep(iss);
+                handle_sleep_(iss);
             } else if (cmd[0] == '#') {
                 // Ignore comment lines
                 continue;
@@ -62,7 +62,7 @@ class ClientCtl {
     }
 
    private:
-    void HandleCreate(std::istringstream& iss) {
+    void handle_create_(std::istringstream& iss) {
         std::string name;
         std::string port;
         iss >> name >> port;
@@ -76,7 +76,7 @@ class ClientCtl {
 
         std::string hostname = "localhost:" + port;
 
-        auto client_opt = ClientTestWrapper::CreateClientWrapper(
+        auto client_opt = ClientTestWrapper::create_client_wrapper(
             hostname, FLAGS_engine_meta_url, FLAGS_protocol, FLAGS_device_name,
             FLAGS_master_server_entry,
             /*local_buffer_size=*/1024 * 1024 * 128, FLAGS_redis_cluster_id,
@@ -93,7 +93,7 @@ class ClientCtl {
         std::cout << "Successfully created client: " << name << std::endl;
     }
 
-    void HandlePut(std::istringstream& iss) {
+    void handle_put_(std::istringstream& iss) {
         std::string name, key, value;
         iss >> name >> key >> value;
 
@@ -108,10 +108,10 @@ class ClientCtl {
             return;
         }
 
-        ErrorCode error_code = it->second->Put(key, value);
+        ErrorCode error_code = it->second->put(key, value);
 
         if (error_code != ErrorCode::OK) {
-            std::cout << "Failed to put value: " << toString(error_code)
+            std::cout << "Failed to put value: " << ToString(error_code)
                       << std::endl;
             return;
         }
@@ -119,7 +119,7 @@ class ClientCtl {
         std::cout << "Successfully put value for key: " << key << std::endl;
     }
 
-    void HandleGet(std::istringstream& iss) {
+    void handle_get_(std::istringstream& iss) {
         std::string name, key;
         iss >> name >> key;
 
@@ -135,16 +135,16 @@ class ClientCtl {
         }
 
         std::string value;
-        ErrorCode error_code = it->second->Get(key, value);
+        ErrorCode error_code = it->second->get(key, value);
         if (error_code != ErrorCode::OK) {
-            std::cout << "Failed to get value: " << toString(error_code)
+            std::cout << "Failed to get value: " << ToString(error_code)
                       << std::endl;
             return;
         }
         std::cout << "Get value: " << value << std::endl;
     }
 
-    void HandleExpectGet(std::istringstream& iss) {
+    void handle_expect_get_(std::istringstream& iss) {
         std::string name, key, expected;
         iss >> name >> key >> expected;
 
@@ -162,9 +162,9 @@ class ClientCtl {
         }
 
         std::string value;
-        ErrorCode error_code = it->second->Get(key, value);
+        ErrorCode error_code = it->second->get(key, value);
         if (error_code != ErrorCode::OK) {
-            std::cout << "Failed to expect value: " << toString(error_code)
+            std::cout << "Failed to expect value: " << ToString(error_code)
                       << std::endl;
             return;
         }
@@ -178,7 +178,7 @@ class ClientCtl {
                   << std::endl;
     }
 
-    void HandleRemove(std::istringstream& iss) {
+    void handle_remove_(std::istringstream& iss) {
         std::string name;
         iss >> name;
 
@@ -192,7 +192,7 @@ class ClientCtl {
         std::cout << "Successfully removed client: " << name << std::endl;
     }
 
-    void HandleSleep(std::istringstream& iss) {
+    void handle_sleep_(std::istringstream& iss) {
         int seconds;
         iss >> seconds;
 
@@ -223,7 +223,7 @@ int main(int argc, char** argv) {
     FLAGS_logtostderr = 1;
 
     mooncake::testing::ClientCtl ctl;
-    ctl.Run();
+    ctl.run();
 
     return 0;
 }

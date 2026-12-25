@@ -49,7 +49,7 @@ LocalFsOpLogStore::~LocalFsOpLogStore() {
     }
     // Final flush of any remaining entries
     if (!pending_batch_.empty()) {
-        FlushBatch();
+        flush_batch_();
     }
     // Notify any sync waiters so they don't block forever
     cv_sync_completed_.notify_all();
@@ -59,22 +59,22 @@ LocalFsOpLogStore::~LocalFsOpLogStore() {
 // Init
 // ============================================================
 
-ErrorCode LocalFsOpLogStore::Init() {
+ErrorCode LocalFsOpLogStore::init() {
     try {
-        fs::create_directories(SegmentsDir());
+        fs::create_directories(segments_dir_());
     } catch (const fs::filesystem_error& e) {
         LOG(ERROR) << "LocalFsOpLogStore::Init: failed to create directories: "
                    << e.what();
         return ErrorCode::INTERNAL_ERROR;
     }
 
-    CleanupTempFiles();
+    cleanup_temp_files_();
 
     if (enable_batch_write_) {
         // Writer: initialize latest file if not exists
-        std::string latest_path = LatestFilePath();
+        std::string latest_path = latest_file_path_();
         if (!fs::exists(latest_path)) {
-            auto err = AtomicWriteFile(latest_path, "0");
+            auto err = atomic_write_file_(latest_path, "0");
             if (err != ErrorCode::OK) {
                 LOG(ERROR) << "LocalFsOpLogStore::Init: failed to create "
                               "latest file";
@@ -82,7 +82,7 @@ ErrorCode LocalFsOpLogStore::Init() {
             }
         }
 
-        auto recover_err = RecoverPersistedState();
+        auto recover_err = recover_persisted_state_();
         if (recover_err != ErrorCode::OK) {
             LOG(ERROR) << "LocalFsOpLogStore::Init: failed to recover "
                           "persisted state";
@@ -92,7 +92,7 @@ ErrorCode LocalFsOpLogStore::Init() {
         // Start batch write thread
         batch_write_running_.store(true);
         batch_write_thread_ =
-            std::thread(&LocalFsOpLogStore::BatchWriteThread, this);
+            std::thread(&LocalFsOpLogStore::batch_write_loop_, this);
     }
 
     return ErrorCode::OK;
@@ -102,41 +102,41 @@ ErrorCode LocalFsOpLogStore::Init() {
 // Path helpers
 // ============================================================
 
-std::string LocalFsOpLogStore::SegmentsDir() const {
+std::string LocalFsOpLogStore::segments_dir_() const {
     return cluster_dir_ + "/segments";
 }
 
-std::string LocalFsOpLogStore::SnapshotsDir() const {
+std::string LocalFsOpLogStore::snapshots_dir_() const {
     return cluster_dir_ + "/snapshots";
 }
 
-std::string LocalFsOpLogStore::LatestFilePath() const {
+std::string LocalFsOpLogStore::latest_file_path_() const {
     return cluster_dir_ + "/latest";
 }
 
-std::string LocalFsOpLogStore::BuildSegmentFilename(uint64_t min_seq,
-                                                    uint64_t max_seq) const {
+std::string LocalFsOpLogStore::build_segment_filename_(uint64_t min_seq,
+                                                       uint64_t max_seq) const {
     char buf[128];
     snprintf(buf, sizeof(buf), "seg_%020lu_%020lu", min_seq, max_seq);
-    return SegmentsDir() + "/" + buf;
+    return segments_dir_() + "/" + buf;
 }
 
-std::string LocalFsOpLogStore::BuildSnapshotPath(
+std::string LocalFsOpLogStore::build_snapshot_path_(
     const std::string& snapshot_id) const {
-    return SnapshotsDir() + "/" + snapshot_id;
+    return snapshots_dir_() + "/" + snapshot_id;
 }
 
 // ============================================================
 // Atomic file write
 // ============================================================
 
-ErrorCode LocalFsOpLogStore::AtomicWriteFile(const std::string& target_path,
-                                             const std::string& content) {
-    return AtomicWriteFile(target_path, content.data(), content.size());
+ErrorCode LocalFsOpLogStore::atomic_write_file_(const std::string& target_path,
+                                                const std::string& content) {
+    return atomic_write_file_(target_path, content.data(), content.size());
 }
 
-ErrorCode LocalFsOpLogStore::AtomicWriteFile(const std::string& target_path,
-                                             const void* data, size_t size) {
+ErrorCode LocalFsOpLogStore::atomic_write_file_(const std::string& target_path,
+                                                const void* data, size_t size) {
     std::string tmp_path = target_path + ".tmp";
     int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) {
@@ -194,9 +194,9 @@ ErrorCode LocalFsOpLogStore::AtomicWriteFile(const std::string& target_path,
 // Cleanup temp files
 // ============================================================
 
-void LocalFsOpLogStore::CleanupTempFiles() {
+void LocalFsOpLogStore::cleanup_temp_files_() {
     try {
-        for (auto& dir : {SegmentsDir(), cluster_dir_}) {
+        for (auto& dir : {segments_dir_(), cluster_dir_}) {
             if (!fs::exists(dir)) continue;
             for (auto& entry : fs::directory_iterator(dir)) {
                 if (entry.path().extension() == ".tmp") {
@@ -214,8 +214,8 @@ void LocalFsOpLogStore::CleanupTempFiles() {
 // File read helper
 // ============================================================
 
-ErrorCode LocalFsOpLogStore::ReadUint64FromFile(const std::string& filepath,
-                                                uint64_t& value) const {
+ErrorCode LocalFsOpLogStore::read_uint64_from_file_(const std::string& filepath,
+                                                    uint64_t& value) const {
     std::ifstream f(filepath);
     if (!f) {
         return ErrorCode::INTERNAL_ERROR;
@@ -236,7 +236,7 @@ ErrorCode LocalFsOpLogStore::ReadUint64FromFile(const std::string& filepath,
 // Snapshot ID validation
 // ============================================================
 
-bool LocalFsOpLogStore::ValidateSnapshotId(const std::string& snapshot_id) {
+bool LocalFsOpLogStore::validate_snapshot_id_(const std::string& snapshot_id) {
     if (snapshot_id.empty()) return false;
     if (snapshot_id.find('/') != std::string::npos) return false;
     if (snapshot_id.find("..") != std::string::npos) return false;
@@ -248,9 +248,9 @@ bool LocalFsOpLogStore::ValidateSnapshotId(const std::string& snapshot_id) {
 // Segment filename parsing
 // ============================================================
 
-bool LocalFsOpLogStore::ParseSegmentFilename(const std::string& filename,
-                                             uint64_t& min_seq,
-                                             uint64_t& max_seq) {
+bool LocalFsOpLogStore::parse_segment_filename_(const std::string& filename,
+                                                uint64_t& min_seq,
+                                                uint64_t& max_seq) {
     // Expected format: seg_XXXXXXXXXXXXXXXXXXXX_XXXXXXXXXXXXXXXXXXXX
     if (filename.size() < 45) return false;
     if (filename.substr(0, 4) != "seg_") return false;
@@ -263,10 +263,10 @@ bool LocalFsOpLogStore::ParseSegmentFilename(const std::string& filename,
     }
 }
 
-std::vector<LocalFsOpLogStore::SegmentInfo> LocalFsOpLogStore::ListSegments()
+std::vector<LocalFsOpLogStore::SegmentInfo> LocalFsOpLogStore::list_segments_()
     const {
     std::vector<SegmentInfo> segments;
-    std::string seg_dir = SegmentsDir();
+    std::string seg_dir = segments_dir_();
     if (!fs::exists(seg_dir)) return segments;
 
     try {
@@ -274,7 +274,7 @@ std::vector<LocalFsOpLogStore::SegmentInfo> LocalFsOpLogStore::ListSegments()
             if (entry.path().extension() == ".tmp") continue;
             std::string filename = entry.path().filename().string();
             uint64_t min_seq = 0, max_seq = 0;
-            if (ParseSegmentFilename(filename, min_seq, max_seq)) {
+            if (parse_segment_filename_(filename, min_seq, max_seq)) {
                 segments.push_back({filename, min_seq, max_seq});
             }
         }
@@ -290,7 +290,7 @@ std::vector<LocalFsOpLogStore::SegmentInfo> LocalFsOpLogStore::ListSegments()
     return segments;
 }
 
-ErrorCode LocalFsOpLogStore::NormalizeBatchEntries(
+ErrorCode LocalFsOpLogStore::normalize_batch_entries_(
     std::vector<BatchEntry>& entries) const {
     if (entries.empty()) {
         return ErrorCode::OK;
@@ -323,10 +323,10 @@ ErrorCode LocalFsOpLogStore::NormalizeBatchEntries(
     return ErrorCode::OK;
 }
 
-ErrorCode LocalFsOpLogStore::VerifyPersistedEntryMatches(
+ErrorCode LocalFsOpLogStore::verify_persisted_entry_matches_(
     uint64_t sequence_id, const std::string& serialized_value) {
     OpLogEntry existing_entry;
-    ErrorCode err = ReadOpLog(sequence_id, existing_entry);
+    ErrorCode err = read_op_log(sequence_id, existing_entry);
     if (err != ErrorCode::OK) {
         if (err != ErrorCode::OPLOG_ENTRY_NOT_FOUND) {
             LOG(ERROR) << "VerifyPersistedEntryMatches: seq=" << sequence_id
@@ -345,12 +345,12 @@ ErrorCode LocalFsOpLogStore::VerifyPersistedEntryMatches(
     return ErrorCode::OK;
 }
 
-ErrorCode LocalFsOpLogStore::RecoverPersistedState() {
+ErrorCode LocalFsOpLogStore::recover_persisted_state_() {
     uint64_t max_seq = 0;
-    ErrorCode err = GetMaxSequenceId(max_seq);
+    ErrorCode err = get_max_sequence_id(max_seq);
     if (err == ErrorCode::OPLOG_ENTRY_NOT_FOUND) {
         last_persisted_seq_id_.store(0);
-        return UpdateLatestSequenceId(0);
+        return update_latest_sequence_id(0);
     }
     if (err != ErrorCode::OK) {
         LOG(ERROR) << "RecoverPersistedState: failed to inspect segments, err="
@@ -361,9 +361,9 @@ ErrorCode LocalFsOpLogStore::RecoverPersistedState() {
     last_persisted_seq_id_.store(max_seq);
 
     uint64_t latest_seq = 0;
-    ErrorCode latest_err = GetLatestSequenceId(latest_seq);
+    ErrorCode latest_err = get_latest_sequence_id(latest_seq);
     if (latest_err != ErrorCode::OK || latest_seq != max_seq) {
-        ErrorCode update_err = UpdateLatestSequenceId(max_seq);
+        ErrorCode update_err = update_latest_sequence_id(max_seq);
         if (update_err != ErrorCode::OK) {
             LOG(ERROR) << "RecoverPersistedState: failed to refresh latest "
                           "file to seq="
@@ -379,7 +379,7 @@ ErrorCode LocalFsOpLogStore::RecoverPersistedState() {
 // Segment file I/O
 // ============================================================
 
-ErrorCode LocalFsOpLogStore::WriteSegmentFile(
+ErrorCode LocalFsOpLogStore::write_segment_file_(
     const std::vector<BatchEntry>& entries) {
     if (entries.empty()) return ErrorCode::OK;
 
@@ -390,7 +390,7 @@ ErrorCode LocalFsOpLogStore::WriteSegmentFile(
     std::string content;
 
     // Reserve approximate size
-    size_t estimated_size = kSegmentHeaderSize;
+    size_t estimated_size = SEGMENT_HEADER_SIZE;
     for (const auto& e : entries) {
         estimated_size += sizeof(uint32_t) + e.serialized_value.size();
     }
@@ -398,8 +398,8 @@ ErrorCode LocalFsOpLogStore::WriteSegmentFile(
 
     // Header
     SegmentHeader header;
-    std::memcpy(header.magic, kSegmentMagic, 4);
-    header.version = kSegmentVersion;
+    std::memcpy(header.magic, SEGMENT_MAGIC, 4);
+    header.version = SEGMENT_VERSION;
     header.min_seq = min_seq;
     header.max_seq = max_seq;
     header.entry_count = static_cast<uint32_t>(entries.size());
@@ -414,12 +414,12 @@ ErrorCode LocalFsOpLogStore::WriteSegmentFile(
         content.append(e.serialized_value);
     }
 
-    std::string filepath = BuildSegmentFilename(min_seq, max_seq);
-    return AtomicWriteFile(filepath, content.data(), content.size());
+    std::string filepath = build_segment_filename_(min_seq, max_seq);
+    return atomic_write_file_(filepath, content.data(), content.size());
 }
 
-ErrorCode LocalFsOpLogStore::ReadSegmentHeader(const std::string& filepath,
-                                               SegmentHeader& header) {
+ErrorCode LocalFsOpLogStore::read_segment_header_(const std::string& filepath,
+                                                  SegmentHeader& header) {
     std::ifstream f(filepath, std::ios::binary);
     if (!f) {
         LOG(ERROR) << "ReadSegmentHeader: cannot open " << filepath;
@@ -432,12 +432,12 @@ ErrorCode LocalFsOpLogStore::ReadSegmentHeader(const std::string& filepath,
         return ErrorCode::INTERNAL_ERROR;
     }
 
-    if (std::memcmp(header.magic, kSegmentMagic, 4) != 0) {
+    if (std::memcmp(header.magic, SEGMENT_MAGIC, 4) != 0) {
         LOG(ERROR) << "ReadSegmentHeader: bad magic in " << filepath;
         return ErrorCode::INTERNAL_ERROR;
     }
 
-    if (header.version != kSegmentVersion) {
+    if (header.version != SEGMENT_VERSION) {
         LOG(ERROR) << "ReadSegmentHeader: unsupported version "
                    << header.version << " in " << filepath;
         return ErrorCode::INTERNAL_ERROR;
@@ -446,10 +446,10 @@ ErrorCode LocalFsOpLogStore::ReadSegmentHeader(const std::string& filepath,
     return ErrorCode::OK;
 }
 
-ErrorCode LocalFsOpLogStore::ReadSegmentEntries(
+ErrorCode LocalFsOpLogStore::read_segment_entries_(
     const std::string& filepath, std::vector<OpLogEntry>& entries) {
     SegmentHeader header;
-    auto err = ReadSegmentHeader(filepath, header);
+    auto err = read_segment_header_(filepath, header);
     if (err != ErrorCode::OK) return err;
 
     // Re-open and skip past header to read entries
@@ -493,7 +493,7 @@ ErrorCode LocalFsOpLogStore::ReadSegmentEntries(
 // Write path (Group Commit)
 // ============================================================
 
-ErrorCode LocalFsOpLogStore::WriteOpLog(const OpLogEntry& entry, bool sync) {
+ErrorCode LocalFsOpLogStore::write_op_log(const OpLogEntry& entry, bool sync) {
     if (!enable_batch_write_) {
         LOG(ERROR) << "WriteOpLog called on READER instance";
         return ErrorCode::INVALID_PARAMS;
@@ -513,7 +513,7 @@ ErrorCode LocalFsOpLogStore::WriteOpLog(const OpLogEntry& entry, bool sync) {
     // So a cache hit here must still verify the concrete persisted record.
     if (last_persisted_seq_id_.load() >= entry.sequence_id) {
         ErrorCode verify_err =
-            VerifyPersistedEntryMatches(entry.sequence_id, serialized);
+            verify_persisted_entry_matches_(entry.sequence_id, serialized);
         if (verify_err == ErrorCode::OK) {
             return ErrorCode::OK;
         }
@@ -534,12 +534,12 @@ ErrorCode LocalFsOpLogStore::WriteOpLog(const OpLogEntry& entry, bool sync) {
         // Wait for the specific sequence to become durably readable.
         std::unique_lock<std::mutex> lock(batch_mutex_);
         bool flushed = cv_sync_completed_.wait_for(
-            lock, std::chrono::milliseconds(kSyncWaitTimeoutMs), [&] {
+            lock, std::chrono::milliseconds(SYNC_WAIT_TIMEOUT_MS), [&] {
                 if (last_persisted_seq_id_.load() < entry.sequence_id) {
                     return false;
                 }
-                return VerifyPersistedEntryMatches(entry.sequence_id,
-                                                   serialized) == ErrorCode::OK;
+                return verify_persisted_entry_matches_(
+                           entry.sequence_id, serialized) == ErrorCode::OK;
             });
         if (!flushed) {
             LOG(ERROR) << "WriteOpLog sync wait timed out for seq="
@@ -551,23 +551,23 @@ ErrorCode LocalFsOpLogStore::WriteOpLog(const OpLogEntry& entry, bool sync) {
     return ErrorCode::OK;
 }
 
-void LocalFsOpLogStore::BatchWriteThread() {
+void LocalFsOpLogStore::batch_write_loop_() {
     while (batch_write_running_.load()) {
         {
             std::unique_lock<std::mutex> lock(batch_mutex_);
             if (pending_batch_.empty()) {
                 cv_batch_updated_.wait_for(
-                    lock, std::chrono::milliseconds(kBatchTimeoutMs));
+                    lock, std::chrono::milliseconds(BATCH_TIMEOUT_MS));
             }
             if (!batch_write_running_.load() && pending_batch_.empty()) {
                 break;
             }
         }
-        FlushBatch();
+        flush_batch_();
     }
 }
 
-void LocalFsOpLogStore::FlushBatch() {
+void LocalFsOpLogStore::flush_batch_() {
     std::deque<BatchEntry> batch_to_write;
     {
         std::lock_guard<std::mutex> lock(batch_mutex_);
@@ -578,7 +578,7 @@ void LocalFsOpLogStore::FlushBatch() {
     std::vector<BatchEntry> entries(
         std::make_move_iterator(batch_to_write.begin()),
         std::make_move_iterator(batch_to_write.end()));
-    ErrorCode normalize_err = NormalizeBatchEntries(entries);
+    ErrorCode normalize_err = normalize_batch_entries_(entries);
     if (normalize_err != ErrorCode::OK) {
         LOG(ERROR) << "FlushBatch: invalid duplicate sequence detected in "
                       "pending batch";
@@ -588,14 +588,14 @@ void LocalFsOpLogStore::FlushBatch() {
 
     // Retry on failure
     ErrorCode err = ErrorCode::INTERNAL_ERROR;
-    for (int retry = 0; retry < kFlushRetryCount; ++retry) {
-        err = WriteSegmentFile(entries);
+    for (int retry = 0; retry < FLUSH_RETRY_COUNT; ++retry) {
+        err = write_segment_file_(entries);
         if (err == ErrorCode::OK) break;
         LOG(WARNING) << "FlushBatch: WriteSegmentFile failed, retry "
-                     << (retry + 1) << "/" << kFlushRetryCount;
-        if (retry + 1 < kFlushRetryCount) {
+                     << (retry + 1) << "/" << FLUSH_RETRY_COUNT;
+        if (retry + 1 < FLUSH_RETRY_COUNT) {
             std::this_thread::sleep_for(
-                std::chrono::milliseconds(kFlushRetryIntervalMs));
+                std::chrono::milliseconds(FLUSH_RETRY_INTERVAL_MS));
         }
     }
 
@@ -613,7 +613,7 @@ void LocalFsOpLogStore::FlushBatch() {
     last_persisted_seq_id_.store(max_seq);
 
     // Update latest file
-    AtomicWriteFile(LatestFilePath(), std::to_string(max_seq));
+    atomic_write_file_(latest_file_path_(), std::to_string(max_seq));
 
     // Notify sync waiters
     cv_sync_completed_.notify_all();
@@ -623,9 +623,9 @@ void LocalFsOpLogStore::FlushBatch() {
 // Read path
 // ============================================================
 
-ErrorCode LocalFsOpLogStore::ReadOpLog(uint64_t sequence_id,
-                                       OpLogEntry& entry) {
-    auto segments = ListSegments();
+ErrorCode LocalFsOpLogStore::read_op_log(uint64_t sequence_id,
+                                         OpLogEntry& entry) {
+    auto segments = list_segments_();
 
     // Binary search for the segment containing sequence_id
     auto it = std::lower_bound(
@@ -641,9 +641,9 @@ ErrorCode LocalFsOpLogStore::ReadOpLog(uint64_t sequence_id,
         return ErrorCode::OPLOG_ENTRY_NOT_FOUND;
     }
 
-    std::string filepath = SegmentsDir() + "/" + it->filename;
+    std::string filepath = segments_dir_() + "/" + it->filename;
     std::vector<OpLogEntry> entries;
-    auto err = ReadSegmentEntries(filepath, entries);
+    auto err = read_segment_entries_(filepath, entries);
     if (err != ErrorCode::OK) return err;
 
     for (auto& e : entries) {
@@ -656,11 +656,11 @@ ErrorCode LocalFsOpLogStore::ReadOpLog(uint64_t sequence_id,
     return ErrorCode::OPLOG_ENTRY_NOT_FOUND;
 }
 
-ErrorCode LocalFsOpLogStore::ReadOpLogSince(uint64_t start_sequence_id,
-                                            size_t limit,
-                                            std::vector<OpLogEntry>& entries) {
+ErrorCode LocalFsOpLogStore::read_op_log_since(
+    uint64_t start_sequence_id, size_t limit,
+    std::vector<OpLogEntry>& entries) {
     entries.clear();
-    auto segments = ListSegments();
+    auto segments = list_segments_();
 
     // Find first segment that could contain entries after start_sequence_id
     auto it =
@@ -670,9 +670,9 @@ ErrorCode LocalFsOpLogStore::ReadOpLogSince(uint64_t start_sequence_id,
                          });
 
     for (; it != segments.end() && entries.size() < limit; ++it) {
-        std::string filepath = SegmentsDir() + "/" + it->filename;
+        std::string filepath = segments_dir_() + "/" + it->filename;
         std::vector<OpLogEntry> seg_entries;
-        auto err = ReadSegmentEntries(filepath, seg_entries);
+        auto err = read_segment_entries_(filepath, seg_entries);
         if (err != ErrorCode::OK) {
             LOG(ERROR) << "ReadOpLogSince: corrupted segment " << it->filename
                        << ", aborting read to prevent oplog gaps";
@@ -694,9 +694,9 @@ ErrorCode LocalFsOpLogStore::ReadOpLogSince(uint64_t start_sequence_id,
 // Sequence ID management
 // ============================================================
 
-ErrorCode LocalFsOpLogStore::GetLatestSequenceId(uint64_t& sequence_id) {
-    std::string latest_path = LatestFilePath();
-    auto err = ReadUint64FromFile(latest_path, sequence_id);
+ErrorCode LocalFsOpLogStore::get_latest_sequence_id(uint64_t& sequence_id) {
+    std::string latest_path = latest_file_path_();
+    auto err = read_uint64_from_file_(latest_path, sequence_id);
     if (err != ErrorCode::OK) {
         // File doesn't exist yet — default to 0
         sequence_id = 0;
@@ -705,8 +705,8 @@ ErrorCode LocalFsOpLogStore::GetLatestSequenceId(uint64_t& sequence_id) {
     return ErrorCode::OK;
 }
 
-ErrorCode LocalFsOpLogStore::GetMaxSequenceId(uint64_t& sequence_id) {
-    auto segments = ListSegments();
+ErrorCode LocalFsOpLogStore::get_max_sequence_id(uint64_t& sequence_id) {
+    auto segments = list_segments_();
     if (segments.empty()) {
         return ErrorCode::OPLOG_ENTRY_NOT_FOUND;
     }
@@ -715,39 +715,39 @@ ErrorCode LocalFsOpLogStore::GetMaxSequenceId(uint64_t& sequence_id) {
     return ErrorCode::OK;
 }
 
-ErrorCode LocalFsOpLogStore::UpdateLatestSequenceId(uint64_t sequence_id) {
-    return AtomicWriteFile(LatestFilePath(), std::to_string(sequence_id));
+ErrorCode LocalFsOpLogStore::update_latest_sequence_id(uint64_t sequence_id) {
+    return atomic_write_file_(latest_file_path_(), std::to_string(sequence_id));
 }
 
 // ============================================================
 // Snapshot operations
 // ============================================================
 
-ErrorCode LocalFsOpLogStore::RecordSnapshotSequenceId(
+ErrorCode LocalFsOpLogStore::record_snapshot_sequence_id(
     const std::string& snapshot_id, uint64_t sequence_id) {
-    if (!ValidateSnapshotId(snapshot_id)) {
+    if (!validate_snapshot_id_(snapshot_id)) {
         return ErrorCode::INVALID_PARAMS;
     }
     // Create snapshots directory lazily on first write
     try {
-        fs::create_directories(SnapshotsDir());
+        fs::create_directories(snapshots_dir_());
     } catch (const fs::filesystem_error& e) {
         LOG(ERROR) << "RecordSnapshotSequenceId: failed to create dir: "
                    << e.what();
         return ErrorCode::INTERNAL_ERROR;
     }
-    return AtomicWriteFile(BuildSnapshotPath(snapshot_id),
-                           std::to_string(sequence_id));
+    return atomic_write_file_(build_snapshot_path_(snapshot_id),
+                              std::to_string(sequence_id));
 }
 
-ErrorCode LocalFsOpLogStore::GetSnapshotSequenceId(
+ErrorCode LocalFsOpLogStore::get_snapshot_sequence_id(
     const std::string& snapshot_id, uint64_t& sequence_id) {
-    if (!ValidateSnapshotId(snapshot_id)) {
+    if (!validate_snapshot_id_(snapshot_id)) {
         return ErrorCode::INVALID_PARAMS;
     }
 
-    std::string path = BuildSnapshotPath(snapshot_id);
-    auto err = ReadUint64FromFile(path, sequence_id);
+    std::string path = build_snapshot_path_(snapshot_id);
+    auto err = read_uint64_from_file_(path, sequence_id);
     if (err != ErrorCode::OK) {
         return ErrorCode::OPLOG_ENTRY_NOT_FOUND;
     }
@@ -759,11 +759,12 @@ ErrorCode LocalFsOpLogStore::GetSnapshotSequenceId(
 // Cleanup
 // ============================================================
 
-ErrorCode LocalFsOpLogStore::CleanupOpLogBefore(uint64_t before_sequence_id) {
-    auto segments = ListSegments();
+ErrorCode LocalFsOpLogStore::cleanup_op_log_before(
+    uint64_t before_sequence_id) {
+    auto segments = list_segments_();
     for (const auto& seg : segments) {
         if (seg.max_seq < before_sequence_id) {
-            std::string filepath = SegmentsDir() + "/" + seg.filename;
+            std::string filepath = segments_dir_() + "/" + seg.filename;
             try {
                 fs::remove(filepath);
             } catch (const fs::filesystem_error& e) {
@@ -779,7 +780,7 @@ ErrorCode LocalFsOpLogStore::CleanupOpLogBefore(uint64_t before_sequence_id) {
 // Change notifier
 // ============================================================
 
-std::unique_ptr<OpLogChangeNotifier> LocalFsOpLogStore::CreateChangeNotifier(
+std::unique_ptr<OpLogChangeNotifier> LocalFsOpLogStore::create_change_notifier(
     const std::string& /*cluster_id*/, size_t poll_batch_size) {
     return std::make_unique<PollingOpLogChangeNotifier>(this, poll_interval_ms_,
                                                         poll_batch_size);

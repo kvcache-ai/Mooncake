@@ -43,7 +43,7 @@ struct P2PRouteData {
                                        sizeof(size_t));
     }
 
-    static size_t CalculateSize(size_t replica_count) {
+    static size_t calculate_size(size_t replica_count) {
         // Ensure 8-byte alignment for the entire record
         return (sizeof(size_t) + replica_count * sizeof(Item) + 7) & ~7;
     }
@@ -52,7 +52,7 @@ struct P2PRouteData {
      * @brief Serialize replica data and key into a continuous memory block.
      * @return Total bytes written.
      */
-    static size_t Serialize(void* dest, std::string_view key,
+    static size_t serialize(void* dest, std::string_view key,
                             const std::vector<P2PRouteDescriptor>& replicas);
 };
 
@@ -95,17 +95,17 @@ class P2PRouteHandle {
  * Known bugs reproduced on 2026-11-10:
  * - EpochGuard hashes threads into shared reader slots. Overlapping readers
  *   can overwrite or clear another reader's epoch, allowing early reclamation.
- * - InnerPut retains the old node and predecessor across acquireResource(),
- *   whose eviction/GC can unlink or reuse them. retireNode() enqueues even if
+ * - inner_put_ retains the old node and predecessor across acquire_resource_(),
+ *   whose eviction/GC can unlink or reuse them. retire_node_() enqueues even if
  *   unlinking fails, causing duplicate retirement and free-list corruption.
- * - ComputeSafeEpoch() returns 0 for an active epoch-0 reader, while SyncGC()
- *   reclaims retire_epoch <= safe_epoch, prematurely reclaiming epoch-0 nodes.
- * These bugs can recycle nodes still in use and cause invalid memory access,
- * including a null-pointer memcmp. They have not been fixed by disabling the
- * default configuration.
- * Representative batch/local-first workloads have not established a net
- * benefit from this cache. Validate master load and end-to-end latency savings
- * against client memory/CPU and invalidation costs before enabling by default.
+ * - compute_safe_epoch_() returns 0 for an active epoch-0 reader, while
+ *   sync_gc_() reclaims retire_epoch <= safe_epoch, prematurely reclaiming
+ * epoch-0 nodes. These bugs can recycle nodes still in use and cause invalid
+ * memory access, including a null-pointer memcmp. They have not been fixed by
+ * disabling the default configuration. Representative batch/local-first
+ * workloads have not established a net benefit from this cache. Validate master
+ * load and end-to-end latency savings against client memory/CPU and
+ * invalidation costs before enabling by default.
  *
  * INTENDED PROTECTION MODEL (currently violated by the bugs above):
  * 1. [Node Metadata]: Readers enter an epoch guard before traversing bucket
@@ -123,22 +123,22 @@ class RouteCache {
     /**
      * @brief Lock-free lookup protected by EBR epoch guard.
      */
-    P2PRouteHandle Get(std::string_view key);
+    P2PRouteHandle get(std::string_view key);
 
     /**
      * @brief overwrite
      */
-    void Replace(std::string_view key,
+    void replace(std::string_view key,
                  const std::vector<P2PRouteDescriptor>& replicas);
 
     /**
      * @brief update if key exists, otherwise insert
      */
-    void Upsert(std::string_view key,
+    void upsert(std::string_view key,
                 const std::vector<P2PRouteDescriptor>& replicas);
 
-    void RemoveReplica(std::string_view key,
-                       const std::vector<P2PRouteDescriptor>& remove_replicas);
+    void remove_replica(std::string_view key,
+                        const std::vector<P2PRouteDescriptor>& remove_replicas);
 
     struct Metrics {
         size_t free_node_count;
@@ -147,7 +147,7 @@ class RouteCache {
         size_t total_memory_bytes;
     };
 
-    Metrics GetMetrics() const;
+    Metrics get_metrics() const;
 
    private:
     // ========================================================================
@@ -164,14 +164,14 @@ class RouteCache {
     /**
      * @brief RAII guard that pins the current epoch for the calling thread.
      *
-     * While the guard is alive, SyncGC will not recycle any Node that was
+     * While the guard is alive, sync_gc_ will not recycle any Node that was
      * retired in or after the pinned epoch. This ensures safe lock-free
-     * traversal of bucket chains in Get() and RemoveReplica().
+     * traversal of bucket chains in get() and remove_replica().
      */
     class EpochGuard {
        public:
         explicit EpochGuard(RouteCache* cache) : cache_(cache) {
-            slot_ = GetReaderSlot();
+            slot_ = get_reader_slot_();
             cache_->reader_slots_[slot_].epoch.store(
                 cache_->global_epoch_.load(std::memory_order_acquire),
                 std::memory_order_release);
@@ -186,7 +186,7 @@ class RouteCache {
         EpochGuard& operator=(const EpochGuard&) = delete;
 
        private:
-        static size_t GetReaderSlot() {
+        static size_t get_reader_slot_() {
             static thread_local size_t slot =
                 std::hash<std::thread::id>{}(std::this_thread::get_id()) %
                 MAX_READER_SLOTS;
@@ -203,7 +203,7 @@ class RouteCache {
      * Returns the maximum epoch E such that no active reader is in epoch <= E.
      * Nodes retired at epoch <= E can be safely recycled.
      */
-    uint64_t ComputeSafeEpoch() const;
+    uint64_t compute_safe_epoch_() const;
 
     std::atomic<uint64_t> global_epoch_{0};
     std::unique_ptr<ReaderSlot[]> reader_slots_;
@@ -213,108 +213,108 @@ class RouteCache {
     // ========================================================================
 
     struct alignas(64) Node {
-        const char* key_;
-        uint32_t key_len_;
-        std::atomic<bool> accessed_{false};
-        std::atomic<bool> is_deleted_{false};
+        const char* key;
+        uint32_t key_len;
+        std::atomic<bool> accessed{false};
+        std::atomic<bool> deleted{false};
 
-        std::shared_ptr<offset_allocator::OffsetAllocationHandle> handle_;
-        std::atomic<int64_t> deadline_;
-        std::atomic<Node*> next_;
+        std::shared_ptr<offset_allocator::OffsetAllocationHandle> handle;
+        std::atomic<int64_t> deadline;
+        std::atomic<Node*> next;
 
         // Hash of the full key for fast bucket location during eviction
-        uint32_t key_hash_{0};
+        uint32_t key_hash{0};
 
-        Node() : key_(nullptr), key_len_(0), next_(nullptr) {}
+        Node() : key(nullptr), key_len(0), next(nullptr) {}
 
-        void Init(
+        void init(
             const char* key, uint32_t key_len, size_t key_hash,
             std::shared_ptr<offset_allocator::OffsetAllocationHandle> handle,
             int64_t deadline_count) {
-            key_ = key;
-            key_len_ = key_len;
-            key_hash_ = (uint32_t)key_hash;
-            handle_ = std::move(handle);
-            deadline_.store(deadline_count, std::memory_order_relaxed);
-            next_.store(nullptr, std::memory_order_relaxed);
-            accessed_.store(false, std::memory_order_relaxed);
-            is_deleted_.store(false, std::memory_order_release);
+            this->key = key;
+            this->key_len = key_len;
+            this->key_hash = (uint32_t)key_hash;
+            this->handle = std::move(handle);
+            deadline.store(deadline_count, std::memory_order_relaxed);
+            next.store(nullptr, std::memory_order_relaxed);
+            accessed.store(false, std::memory_order_relaxed);
+            deleted.store(false, std::memory_order_release);
         }
 
         /**
-         * @brief Read handle_.
+         * @brief Read handle.
          * Caller MUST be within an EpochGuard or holding the shard mutex.
          */
-        std::shared_ptr<offset_allocator::OffsetAllocationHandle> GetHandle()
+        std::shared_ptr<offset_allocator::OffsetAllocationHandle> get_handle()
             const {
-            return handle_;
+            return handle;
         }
 
-        void MarkDeleted() {
-            is_deleted_.store(true, std::memory_order_release);
+        void mark_deleted() { deleted.store(true, std::memory_order_release); }
+
+        bool is_deleted() const {
+            return deleted.load(std::memory_order_acquire);
         }
 
-        bool IsDeleted() const {
-            return is_deleted_.load(std::memory_order_acquire);
+        bool is_expired(int64_t now_count) const {
+            return now_count >= deadline.load(std::memory_order_relaxed);
         }
 
-        bool IsExpired(int64_t now_count) const {
-            return now_count >= deadline_.load(std::memory_order_relaxed);
+        bool is_active(int64_t now) {
+            return !is_deleted() && !is_expired(now);
         }
-
-        bool IsActive(int64_t now) { return !IsDeleted() && !IsExpired(now); }
     };
 
     struct alignas(64) Shard {
-        mutable Mutex mtx_;
-        std::unique_ptr<std::atomic<Node*>[]> buckets_ GUARDED_BY(mtx_);
+        mutable Mutex mtx;
+        std::unique_ptr<std::atomic<Node*>[]> buckets GUARDED_BY(mtx);
 
         // Clock Eviction scanning cursor
-        std::atomic<size_t> evict_cursor_{0};
+        std::atomic<size_t> evict_cursor{0};
 
         // Shard-local Node pool manager
         struct NodeResourcePool {
-            std::unique_ptr<Node[]> storage_;
-            Node* free_head_{nullptr};
-            size_t free_count_{0};
+            std::unique_ptr<Node[]> storage;
+            Node* free_head{nullptr};
+            size_t free_count{0};
 
-            void Init(size_t count) {
-                storage_ = std::make_unique<Node[]>(count);
+            void init(size_t count) {
+                storage = std::make_unique<Node[]>(count);
                 Node* prev = nullptr;
                 for (size_t i = 0; i < count; ++i) {
-                    storage_[i].next_.store(prev, std::memory_order_relaxed);
-                    prev = &storage_[i];
+                    storage[i].next.store(prev, std::memory_order_relaxed);
+                    prev = &storage[i];
                 }
-                free_head_ = prev;
-                free_count_ = count;
+                free_head = prev;
+                free_count = count;
             }
 
-            Node* Pop() {
-                if (!free_head_) return nullptr;
-                Node* node = free_head_;
-                free_head_ = node->next_.load(std::memory_order_relaxed);
-                free_count_--;
+            Node* pop() {
+                if (!free_head) return nullptr;
+                Node* node = free_head;
+                free_head = node->next.load(std::memory_order_relaxed);
+                free_count--;
                 return node;
             }
 
-            void Push(Node* node) {
+            void push(Node* node) {
                 if (!node) return;
-                node->next_.store(free_head_, std::memory_order_relaxed);
-                free_head_ = node;
-                free_count_++;
+                node->next.store(free_head, std::memory_order_relaxed);
+                free_head = node;
+                free_count++;
             }
-        } nodes_ GUARDED_BY(mtx_);
+        } nodes GUARDED_BY(mtx);
 
         // EBR Garbage Collection Queue
         struct PendingDelete {
-            Node* node_;
-            uint64_t retire_epoch_;
+            Node* node;
+            uint64_t retire_epoch;
         };
-        std::vector<PendingDelete> pending_deletes_ GUARDED_BY(mtx_);
+        std::vector<PendingDelete> pending_deletes GUARDED_BY(mtx);
 
-        std::shared_ptr<offset_allocator::OffsetAllocator> allocator_;
-        void* base_addr_ = nullptr;
-        size_t gc_skip_count_ = 0;
+        std::shared_ptr<offset_allocator::OffsetAllocator> allocator;
+        void* base_addr = nullptr;
+        size_t gc_skip_count = 0;
 
         Shard() = default;
         // Non-copyable & Non-movable (due to mutex and arrays)
@@ -325,34 +325,36 @@ class RouteCache {
     };
 
    private:
-    void InnerPut(Shard& shard, size_t bucket_idx, size_t hash_val,
-                  std::string_view key,
-                  const std::vector<P2PRouteDescriptor>& replicas, bool merge);
+    void inner_put_(Shard& shard, size_t bucket_idx, size_t hash_val,
+                    std::string_view key,
+                    const std::vector<P2PRouteDescriptor>& replicas,
+                    bool merge);
 
-    void BuildReplicaList(
+    void build_replica_list_(
         Node* old_node,
         const std::vector<P2PRouteDescriptor>& increment_replicas,
         const std::vector<P2PRouteDescriptor>& remove_replicas,
         std::vector<P2PRouteDescriptor>& out);
 
-    size_t Evict(Shard& shard, size_t goal_free_count) REQUIRES(shard.mtx_);
-    void GCLoop();
-    void SyncGC(Shard& shard) REQUIRES(shard.mtx_);
+    size_t evict_(Shard& shard, size_t goal_free_count) REQUIRES(shard.mtx);
+    void gc_loop_();
+    void sync_gc_(Shard& shard) REQUIRES(shard.mtx);
 
     // Internal Helpers
 
     // Returns {prev, node} for a given key in the bucket.
-    std::pair<Node*, Node*> findNodeInBucket(Shard& shard, size_t bucket_idx,
-                                             const char* key_ptr,
-                                             uint32_t key_len);
+    std::pair<Node*, Node*> find_node_in_bucket_(Shard& shard,
+                                                 size_t bucket_idx,
+                                                 const char* key_ptr,
+                                                 uint32_t key_len);
 
-    void retireNode(Shard& shard, Node* prev, Node* node, size_t bucket_idx)
-        REQUIRES(shard.mtx_);
+    void retire_node_(Shard& shard, Node* prev, Node* node, size_t bucket_idx)
+        REQUIRES(shard.mtx);
 
-    bool acquireResource(
+    bool acquire_resource_(
         Shard& shard, size_t total_size, Node** out_node,
         std::optional<offset_allocator::OffsetAllocationHandle>& out_handle)
-        REQUIRES(shard.mtx_);
+        REQUIRES(shard.mtx);
 
    private:
     // Estimation of memory cost for dynamic resource allocation

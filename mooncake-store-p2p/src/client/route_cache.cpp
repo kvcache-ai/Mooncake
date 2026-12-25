@@ -5,10 +5,10 @@
 
 namespace mooncake {
 
-size_t P2PRouteData::Serialize(
+size_t P2PRouteData::serialize(
     void* dest, std::string_view key,
     const std::vector<P2PRouteDescriptor>& replicas) {
-    size_t record_size = P2PRouteData::CalculateSize(replicas.size());
+    size_t record_size = P2PRouteData::calculate_size(replicas.size());
     char* base_ptr = reinterpret_cast<char*>(dest);
     auto* record = reinterpret_cast<P2PRouteData*>(base_ptr);
     char* key_ptr = base_ptr + record_size;
@@ -70,23 +70,23 @@ RouteCache::RouteCache(size_t max_memory_bytes, uint64_t ttl_ms)
     size_t per_shard_bytes = max_memory_bytes_ / shard_count_;
     for (size_t i = 0; i < shard_count_; ++i) {
         auto& shard = *shards_[i];
-        shard.base_addr_ = static_cast<char*>(base_all_) + i * per_shard_bytes;
-        shard.allocator_ = offset_allocator::OffsetAllocator::create(
-            reinterpret_cast<uintptr_t>(shard.base_addr_), per_shard_bytes,
+        shard.base_addr = static_cast<char*>(base_all_) + i * per_shard_bytes;
+        shard.allocator = offset_allocator::OffsetAllocator::create(
+            reinterpret_cast<uintptr_t>(shard.base_addr), per_shard_bytes,
             static_cast<uint32_t>(nodes_per_shard_),
             static_cast<uint32_t>(2 * nodes_per_shard_));
 
-        shard.buckets_ =
+        shard.buckets =
             std::make_unique<std::atomic<Node*>[]>(buckets_per_shard_);
 
         // Initialize Node memory pool
-        shard.nodes_.Init(nodes_per_shard_);
+        shard.nodes.init(nodes_per_shard_);
     }
 
     // Initialize EBR reader slots
     reader_slots_ = std::make_unique<ReaderSlot[]>(MAX_READER_SLOTS);
 
-    gc_thread_ = std::thread(&RouteCache::GCLoop, this);
+    gc_thread_ = std::thread(&RouteCache::gc_loop_, this);
 }
 
 RouteCache::~RouteCache() {
@@ -98,11 +98,11 @@ RouteCache::~RouteCache() {
     // Mandatory cleanup of remaining pending deletes
     for (auto& shard_ptr : shards_) {
         auto& shard = *shard_ptr;
-        for (auto& pd : shard.pending_deletes_) {
-            if (pd.node_) pd.node_->handle_.reset();
+        for (auto& pd : shard.pending_deletes) {
+            if (pd.node) pd.node->handle.reset();
         }
-        shard.pending_deletes_.clear();
-        shard.buckets_.reset();
+        shard.pending_deletes.clear();
+        shard.buckets.reset();
     }
 
     if (base_all_) {
@@ -110,7 +110,7 @@ RouteCache::~RouteCache() {
     }
 }
 
-uint64_t RouteCache::ComputeSafeEpoch() const {
+uint64_t RouteCache::compute_safe_epoch_() const {
     uint64_t min_active = global_epoch_.load(std::memory_order_acquire);
     for (size_t i = 0; i < MAX_READER_SLOTS; ++i) {
         uint64_t e = reader_slots_[i].epoch.load(std::memory_order_acquire);
@@ -122,13 +122,13 @@ uint64_t RouteCache::ComputeSafeEpoch() const {
 }
 
 // Lock-Free Read, EBR PROTECTION MODEL:
-// 1. [Function Execution]: Within Get(), the Reader is protected by the
+// 1. [Function Execution]: Within get(), the Reader is protected by the
 //    EpochGuard. Nodes will not be recycled until all readers that observed
 //    them have exited their epoch.
-// 2. [Return Handle]: After Get() returns, the Caller is protected by
+// 2. [Return Handle]: After get() returns, the Caller is protected by
 //    the shared_ptr within P2PRouteHandle. Even if the Node is recycled, the
 //    underlying P2PRouteData memory remains valid and unchanged.
-P2PRouteHandle RouteCache::Get(std::string_view key) NO_THREAD_SAFETY_ANALYSIS {
+P2PRouteHandle RouteCache::get(std::string_view key) NO_THREAD_SAFETY_ANALYSIS {
     EpochGuard guard(this);
 
     size_t hash_val = std::hash<std::string_view>{}(key);
@@ -138,17 +138,17 @@ P2PRouteHandle RouteCache::Get(std::string_view key) NO_THREAD_SAFETY_ANALYSIS {
     auto now_count =
         std::chrono::steady_clock::now().time_since_epoch().count();
 
-    auto result =
-        findNodeInBucket(shard, bucket_idx, key.data(), (uint32_t)key.length());
+    auto result = find_node_in_bucket_(shard, bucket_idx, key.data(),
+                                       (uint32_t)key.length());
     Node* curr = result.second;
-    if (curr && curr->IsActive(now_count)) {
-        auto handle = curr->GetHandle();
+    if (curr && curr->is_active(now_count)) {
+        auto handle = curr->get_handle();
 
         if (handle) {
             // Apply read-before-write strategy to avoid excessive cache-line
             // bouncing (false sharing) under heavy concurrent reads.
-            if (!curr->accessed_.load(std::memory_order_relaxed)) {
-                curr->accessed_.store(true, std::memory_order_relaxed);
+            if (!curr->accessed.load(std::memory_order_relaxed)) {
+                curr->accessed.store(true, std::memory_order_relaxed);
             }
 
             if (ttl_ms_ > 0) {
@@ -165,10 +165,10 @@ P2PRouteHandle RouteCache::Get(std::string_view key) NO_THREAD_SAFETY_ANALYSIS {
                         std::chrono::milliseconds(ttl_ms_ / 100))
                         .count();
                 auto old_deadline =
-                    curr->deadline_.load(std::memory_order_relaxed);
+                    curr->deadline.load(std::memory_order_relaxed);
                 if (next_deadline_count - old_deadline > drift_threshold) {
-                    curr->deadline_.store(next_deadline_count,
-                                          std::memory_order_relaxed);
+                    curr->deadline.store(next_deadline_count,
+                                         std::memory_order_relaxed);
                 }
             }
 
@@ -184,80 +184,80 @@ P2PRouteHandle RouteCache::Get(std::string_view key) NO_THREAD_SAFETY_ANALYSIS {
     return P2PRouteHandle();
 }
 
-void RouteCache::Replace(std::string_view key,
+void RouteCache::replace(std::string_view key,
                          const std::vector<P2PRouteDescriptor>& replicas)
     NO_THREAD_SAFETY_ANALYSIS {
     size_t hash_val = std::hash<std::string_view>{}(key);
     auto& shard = *shards_[hash_val % shard_count_];
     size_t bucket_idx = hash_val % buckets_per_shard_;
 
-    MutexLocker lock(&shard.mtx_, false);
+    MutexLocker lock(&shard.mtx, false);
     int retries = 0;
-    while (!lock.TryLock()) {
+    while (!lock.try_lock()) {
         if (++retries >= MAX_TRY_LOCK_RETRIES) {
             return;
         }
         MOONCAKE_CPU_RELAX();
     }
 
-    InnerPut(shard, bucket_idx, hash_val, key, replicas, false);
+    inner_put_(shard, bucket_idx, hash_val, key, replicas, false);
 }
 
-void RouteCache::Upsert(std::string_view key,
+void RouteCache::upsert(std::string_view key,
                         const std::vector<P2PRouteDescriptor>& replicas)
     NO_THREAD_SAFETY_ANALYSIS {
     size_t hash_val = std::hash<std::string_view>{}(key);
     auto& shard = *shards_[hash_val % shard_count_];
     size_t bucket_idx = hash_val % buckets_per_shard_;
 
-    MutexLocker lock(&shard.mtx_, false);
+    MutexLocker lock(&shard.mtx, false);
     int retries = 0;
-    while (!lock.TryLock()) {
+    while (!lock.try_lock()) {
         if (++retries >= MAX_TRY_LOCK_RETRIES) {
             return;
         }
         MOONCAKE_CPU_RELAX();
     }
 
-    InnerPut(shard, bucket_idx, hash_val, key, replicas, true);
+    inner_put_(shard, bucket_idx, hash_val, key, replicas, true);
 }
 
-void RouteCache::InnerPut(Shard& shard, size_t bucket_idx, size_t hash_val,
-                          std::string_view key,
-                          const std::vector<P2PRouteDescriptor>& replicas,
-                          bool merge) REQUIRES(shard.mtx_) {
+void RouteCache::inner_put_(Shard& shard, size_t bucket_idx, size_t hash_val,
+                            std::string_view key,
+                            const std::vector<P2PRouteDescriptor>& replicas,
+                            bool merge) REQUIRES(shard.mtx) {
     // 1. Identify target node
-    auto result =
-        findNodeInBucket(shard, bucket_idx, key.data(), (uint32_t)key.length());
+    auto result = find_node_in_bucket_(shard, bucket_idx, key.data(),
+                                       (uint32_t)key.length());
     Node* prev = result.first;
     Node* target_old_node = result.second;
 
     auto now = std::chrono::steady_clock::now().time_since_epoch().count();
-    if (target_old_node && !target_old_node->IsActive(now)) {
-        retireNode(shard, prev, target_old_node, bucket_idx);
+    if (target_old_node && !target_old_node->is_active(now)) {
+        retire_node_(shard, prev, target_old_node, bucket_idx);
         target_old_node = nullptr;
     }
 
     // 2. Prepare final replica list
     std::vector<P2PRouteDescriptor> final_replicas;
     if (merge && target_old_node) {
-        BuildReplicaList(target_old_node, replicas, {}, final_replicas);
+        build_replica_list_(target_old_node, replicas, {}, final_replicas);
     } else {
         final_replicas = replicas;
     }
 
-    size_t record_size = P2PRouteData::CalculateSize(final_replicas.size());
+    size_t record_size = P2PRouteData::calculate_size(final_replicas.size());
     size_t total_alloc_size = record_size + key.length() + 1;
 
     // 3. Acquire Resources
     Node* new_node = nullptr;
     std::optional<offset_allocator::OffsetAllocationHandle> handle_opt;
-    if (!acquireResource(shard, total_alloc_size, &new_node, handle_opt)) {
+    if (!acquire_resource_(shard, total_alloc_size, &new_node, handle_opt)) {
         return;
     }
 
     // 4. Serialize Data
-    P2PRouteData::Serialize(handle_opt->ptr(), key, final_replicas);
+    P2PRouteData::serialize(handle_opt->ptr(), key, final_replicas);
     char* key_ptr = reinterpret_cast<char*>(handle_opt->ptr()) + record_size;
 
     auto handle = std::make_shared<offset_allocator::OffsetAllocationHandle>(
@@ -267,79 +267,79 @@ void RouteCache::InnerPut(Shard& shard, size_t bucket_idx, size_t hash_val,
                   std::chrono::milliseconds(ttl_ms_))
                   .count();
 
-    new_node->Init(key_ptr, (uint32_t)key.length(), hash_val, handle,
+    new_node->init(key_ptr, (uint32_t)key.length(), hash_val, handle,
                    deadline_count);
 
     // 5. Commit Update and Retire Old Node
     if (target_old_node) {
-        retireNode(shard, prev, target_old_node, bucket_idx);
+        retire_node_(shard, prev, target_old_node, bucket_idx);
     }
 
     Node* current_head =
-        shard.buckets_[bucket_idx].load(std::memory_order_relaxed);
-    new_node->next_.store(current_head, std::memory_order_relaxed);
-    shard.buckets_[bucket_idx].store(new_node, std::memory_order_release);
+        shard.buckets[bucket_idx].load(std::memory_order_relaxed);
+    new_node->next.store(current_head, std::memory_order_relaxed);
+    shard.buckets[bucket_idx].store(new_node, std::memory_order_release);
 }
 
-void RouteCache::RemoveReplica(std::string_view key,
-                               const std::vector<P2PRouteDescriptor>&
-                                   remove_replicas) NO_THREAD_SAFETY_ANALYSIS {
+void RouteCache::remove_replica(std::string_view key,
+                                const std::vector<P2PRouteDescriptor>&
+                                    remove_replicas) NO_THREAD_SAFETY_ANALYSIS {
     size_t hash_val = std::hash<std::string_view>{}(key);
     auto& shard = *shards_[hash_val % shard_count_];
     size_t bucket_idx = hash_val % buckets_per_shard_;
     auto now = std::chrono::steady_clock::now().time_since_epoch().count();
 
-    MutexLocker lock(&shard.mtx_, false);
+    MutexLocker lock(&shard.mtx, false);
 
-    if (!lock.TryLock()) {
-        // the EpochGuard ensures that the node's key_ and key_len_ won't be
-        // cleared by SyncGC while we traverse the bucket chain.
+    if (!lock.try_lock()) {
+        // the EpochGuard ensures that the node's key and key_len won't be
+        // cleared by sync_gc_ while we traverse the bucket chain.
         EpochGuard guard(this);
 
-        auto result = findNodeInBucket(shard, bucket_idx, key.data(),
-                                       (uint32_t)key.length());
+        auto result = find_node_in_bucket_(shard, bucket_idx, key.data(),
+                                           (uint32_t)key.length());
         Node* curr = result.second;
-        if (curr && curr->IsActive(now)) {
-            curr->MarkDeleted();
+        if (curr && curr->is_active(now)) {
+            curr->mark_deleted();
         }
         return;
     }
 
-    auto result =
-        findNodeInBucket(shard, bucket_idx, key.data(), (uint32_t)key.length());
+    auto result = find_node_in_bucket_(shard, bucket_idx, key.data(),
+                                       (uint32_t)key.length());
     Node* prev = result.first;
     Node* curr = result.second;
 
-    if (!curr || !curr->IsActive(now)) {
-        if (curr) retireNode(shard, prev, curr, bucket_idx);
+    if (!curr || !curr->is_active(now)) {
+        if (curr) retire_node_(shard, prev, curr, bucket_idx);
         return;
     }
 
     std::vector<P2PRouteDescriptor> remaining;
-    BuildReplicaList(curr, {}, remove_replicas, remaining);
+    build_replica_list_(curr, {}, remove_replicas, remaining);
 
-    if (auto handle = curr->GetHandle()) {
+    if (auto handle = curr->get_handle()) {
         const auto* old_rec =
             reinterpret_cast<const P2PRouteData*>(handle->ptr());
         if (remaining.size() == old_rec->count) return;
     }
 
     if (remaining.empty()) {
-        retireNode(shard, prev, curr, bucket_idx);
+        retire_node_(shard, prev, curr, bucket_idx);
     } else {
         // Replace with new record containing remaining replicas
-        InnerPut(shard, bucket_idx, hash_val, key, remaining, false);
+        inner_put_(shard, bucket_idx, hash_val, key, remaining, false);
     }
 }
 
-void RouteCache::BuildReplicaList(
+void RouteCache::build_replica_list_(
     Node* old_node, const std::vector<P2PRouteDescriptor>& increment_replicas,
     const std::vector<P2PRouteDescriptor>& remove_replicas,
     std::vector<P2PRouteDescriptor>& out) {
     // Note: old_node might be marked as deleted soon after this method.
     // Ensure the data copy from old record is performed efficiently.
     out = increment_replicas;
-    auto handle = old_node->handle_;
+    auto handle = old_node->handle;
     if (!old_node || !handle) return;
 
     const auto* old_rec = reinterpret_cast<const P2PRouteData*>(handle->ptr());
@@ -380,60 +380,61 @@ void RouteCache::BuildReplicaList(
 
 // Returns {prev, node} for a given key in the bucket.
 // Performance-critical: Keep the chain short and avoid complex comparisons.
-std::pair<RouteCache::Node*, RouteCache::Node*> RouteCache::findNodeInBucket(
-    Shard& shard, size_t bucket_idx, const char* key_ptr, uint32_t key_len)
-    REQUIRES(shard.mtx_) {
+std::pair<RouteCache::Node*, RouteCache::Node*>
+RouteCache::find_node_in_bucket_(Shard& shard, size_t bucket_idx,
+                                 const char* key_ptr, uint32_t key_len)
+    REQUIRES(shard.mtx) {
     Node* prev = nullptr;
-    Node* curr = shard.buckets_[bucket_idx].load(std::memory_order_acquire);
+    Node* curr = shard.buckets[bucket_idx].load(std::memory_order_acquire);
     while (curr) {
-        if (curr->key_len_ == key_len &&
-            std::memcmp(curr->key_, key_ptr, key_len) == 0) {
+        if (curr->key_len == key_len &&
+            std::memcmp(curr->key, key_ptr, key_len) == 0) {
             return {prev, curr};
         }
         prev = curr;
-        curr = curr->next_.load(std::memory_order_acquire);
+        curr = curr->next.load(std::memory_order_acquire);
     }
     return {nullptr, nullptr};
 }
 
-void RouteCache::retireNode(Shard& shard, Node* prev, Node* node,
-                            size_t bucket_idx) REQUIRES(shard.mtx_) {
+void RouteCache::retire_node_(Shard& shard, Node* prev, Node* node,
+                              size_t bucket_idx) REQUIRES(shard.mtx) {
     if (!node) return;
 
     // 1. Unlink from bucket chain
     if (bucket_idx != (size_t)-1) {
         if (prev) {
-            if (prev->next_.load(std::memory_order_acquire) == node) {
-                prev->next_.store(node->next_.load(std::memory_order_relaxed),
-                                  std::memory_order_release);
+            if (prev->next.load(std::memory_order_acquire) == node) {
+                prev->next.store(node->next.load(std::memory_order_relaxed),
+                                 std::memory_order_release);
             }
         } else {
-            if (shard.buckets_[bucket_idx].load(std::memory_order_acquire) ==
+            if (shard.buckets[bucket_idx].load(std::memory_order_acquire) ==
                 node) {
-                shard.buckets_[bucket_idx].store(
-                    node->next_.load(std::memory_order_relaxed),
+                shard.buckets[bucket_idx].store(
+                    node->next.load(std::memory_order_relaxed),
                     std::memory_order_release);
             }
         }
     }
 
     // 2. Mark deleted and enqueue for EBR reclamation
-    node->MarkDeleted();
+    node->mark_deleted();
     uint64_t current_epoch = global_epoch_.load(std::memory_order_acquire);
-    shard.pending_deletes_.push_back({node, current_epoch});
+    shard.pending_deletes.push_back({node, current_epoch});
 }
 
-bool RouteCache::acquireResource(
+bool RouteCache::acquire_resource_(
     Shard& shard, size_t total_size, Node** out_node,
     std::optional<offset_allocator::OffsetAllocationHandle>& out_handle)
-    REQUIRES(shard.mtx_) {
+    REQUIRES(shard.mtx) {
     auto try_once = [&]() -> bool {
-        Node* node = shard.nodes_.Pop();
+        Node* node = shard.nodes.pop();
         if (!node) return false;
 
-        auto handle_opt = shard.allocator_->allocate(total_size);
+        auto handle_opt = shard.allocator->allocate(total_size);
         if (!handle_opt) {
-            shard.nodes_.Push(node);
+            shard.nodes.push(node);
             return false;
         }
         *out_node = node;
@@ -442,13 +443,13 @@ bool RouteCache::acquireResource(
     };
 
     if (try_once()) return true;
-    Evict(shard, SYNC_EVICT_BATCH_SIZE);
-    SyncGC(shard);
+    evict_(shard, SYNC_EVICT_BATCH_SIZE);
+    sync_gc_(shard);
     return try_once();
 }
 
-size_t RouteCache::Evict(RouteCache::Shard& shard, size_t goal_free_count)
-    REQUIRES(shard.mtx_) {
+size_t RouteCache::evict_(RouteCache::Shard& shard, size_t goal_free_count)
+    REQUIRES(shard.mtx) {
     size_t evicted_total = 0;
     const int max_passes = 2;
     const int checks_per_pass = (int)nodes_per_shard_;
@@ -457,41 +458,42 @@ size_t RouteCache::Evict(RouteCache::Shard& shard, size_t goal_free_count)
 
     // Loop until we reach the goal or we exhaust search passes
     for (int pass = 0;
-         pass < max_passes && shard.nodes_.free_count_ < goal_free_count;
+         pass < max_passes && shard.nodes.free_count < goal_free_count;
          ++pass) {
         for (int i = 0;
-             i < checks_per_pass && shard.nodes_.free_count_ < goal_free_count;
+             i < checks_per_pass && shard.nodes.free_count < goal_free_count;
              ++i) {
             size_t pos =
-                shard.evict_cursor_.fetch_add(1, std::memory_order_relaxed) %
+                shard.evict_cursor.fetch_add(1, std::memory_order_relaxed) %
                 nodes_per_shard_;
-            Node* node = &shard.nodes_.storage_[pos];
+            Node* node = &shard.nodes.storage[pos];
 
             // If it's not yet allocated (no key), skip
-            if (!node->key_) continue;
+            if (!node->key) continue;
 
-            bool is_deleted = node->IsDeleted();
+            bool is_deleted = node->is_deleted();
 
             if (!is_deleted) {
-                if (pass == 0 && node->IsActive(now) &&
-                    node->accessed_.load(std::memory_order_relaxed)) {
-                    node->accessed_.store(false, std::memory_order_relaxed);
+                if (pass == 0 && node->is_active(now) &&
+                    node->accessed.load(std::memory_order_relaxed)) {
+                    node->accessed.store(false, std::memory_order_relaxed);
                     continue;  // Give second chance
                 }
             }
 
             // At this point either we should evict it (LRU) or it was already
             // marked deleted (e.g. via lock-free fallback) but not unlinked.
-            size_t b_idx = node->key_hash_ % buckets_per_shard_;
-            auto result = findNodeInBucket(shard, b_idx, node->key_,
-                                           (uint32_t)node->key_len_);
+            size_t b_idx = node->key_hash % buckets_per_shard_;
+            auto result = find_node_in_bucket_(shard, b_idx, node->key,
+                                               (uint32_t)node->key_len);
 
             // Only retire it if we successfully found it still in the bucket
             // chain. If it's missing, another thread already unlinked and
             // retired it.
             if (result.second == node) {
-                // retireNode handles bucket unlinking and pending_deletes list.
-                retireNode(shard, result.first, node, b_idx);
+                // retire_node_ handles bucket unlinking and pending_deletes
+                // list.
+                retire_node_(shard, result.first, node, b_idx);
                 if (!is_deleted) {
                     evicted_total++;
                 }
@@ -511,13 +513,14 @@ size_t RouteCache::Evict(RouteCache::Shard& shard, size_t goal_free_count)
 //   visible at epoch E.
 //
 // [Writer] (Replace / Upsert / RemoveReplica under shard mutex)
-//   Unlinks the old node from the bucket chain, then calls retireNode() which
-//   records {node, global_epoch_} into pending_deletes_. The retire_epoch
+//   Unlinks the old node from the bucket chain, then calls retire_node_() which
+//   records {node, global_epoch_} into pending_deletes. The retire_epoch
 //   means: "this node left the bucket chain at epoch N."
 //
-// [GC thread] (this function → SyncGC → ComputeSafeEpoch)
+// [GC thread] (this function → sync_gc_ → compute_safe_epoch_)
 //   Each iteration advances global_epoch_ by 1, then for each shard:
-//   1. SyncGC: calls ComputeSafeEpoch() which scans all reader slots to find
+//   1. sync_gc_: calls compute_safe_epoch_() which scans all reader slots to
+//   find
 //      min_active (the oldest epoch held by any active reader). Nodes with
 //      retire_epoch < min_active are safe to reclaim — all active readers
 //      entered at or after min_active, by which time these nodes were already
@@ -528,7 +531,7 @@ size_t RouteCache::Evict(RouteCache::Shard& shard, size_t goal_free_count)
 //   retired at epoch=N → GC advances to N+1 → next round confirms all
 //   readers have left epoch N → reclaim.
 // ============================================================================
-void RouteCache::GCLoop() NO_THREAD_SAFETY_ANALYSIS {
+void RouteCache::gc_loop_() NO_THREAD_SAFETY_ANALYSIS {
     auto sleep_duration = GC_HIGH_PRESSURE_SLEEP;
     while (!stop_gc_.load(std::memory_order_relaxed)) {
         std::this_thread::sleep_for(sleep_duration);
@@ -538,26 +541,26 @@ void RouteCache::GCLoop() NO_THREAD_SAFETY_ANALYSIS {
         double max_usage = 0.0;
         for (auto& shard_ptr : shards_) {
             auto& shard = *shard_ptr;
-            MutexLocker lock(&shard.mtx_, false);
-            if (shard.gc_skip_count_ >= MAX_GC_SKIP_COUNT) {
+            MutexLocker lock(&shard.mtx, false);
+            if (shard.gc_skip_count >= MAX_GC_SKIP_COUNT) {
                 lock.lock();
             } else {
-                if (!lock.TryLock()) {
-                    shard.gc_skip_count_++;
+                if (!lock.try_lock()) {
+                    shard.gc_skip_count++;
                     continue;
                 }
             }
-            shard.gc_skip_count_ = 0;
+            shard.gc_skip_count = 0;
 
             // 1. EBR-based cleanup of pending deletes
-            SyncGC(shard);
+            sync_gc_(shard);
 
             // 2. Double-watermark Check
-            auto metrics = shard.allocator_->get_metrics();
+            auto metrics = shard.allocator->get_metrics();
             double node_usage =
-                1.0 - (double)shard.nodes_.free_count_ / nodes_per_shard_;
+                1.0 - (double)shard.nodes.free_count / nodes_per_shard_;
             double mem_usage =
-                1.0 - (double)metrics.total_free_space_ / metrics.capacity;
+                1.0 - (double)metrics.total_free_space / metrics.capacity;
             double usage = std::max(node_usage, mem_usage);
 
             max_usage = std::max(max_usage, usage);
@@ -565,13 +568,13 @@ void RouteCache::GCLoop() NO_THREAD_SAFETY_ANALYSIS {
             if (usage >= HIGH_WATERMARK) {
                 // Critical: Evict until back to healthy LOW_WATERMARK level
                 size_t goal_free = nodes_per_shard_ * (1.0 - LOW_WATERMARK);
-                Evict(shard, goal_free);
+                evict_(shard, goal_free);
             } else if (usage >= LOW_WATERMARK) {
                 // Preventive: Evict 5% to keep some buffer
                 size_t goal_free =
-                    shard.nodes_.free_count_ +
+                    shard.nodes.free_count +
                     (size_t)(nodes_per_shard_ * ASYNC_EVICT_PROPORTION);
-                Evict(shard, goal_free);
+                evict_(shard, goal_free);
             }
         }
 
@@ -585,39 +588,39 @@ void RouteCache::GCLoop() NO_THREAD_SAFETY_ANALYSIS {
     }
 }
 
-void RouteCache::SyncGC(Shard& shard) REQUIRES(shard.mtx_) {
-    uint64_t safe_epoch = ComputeSafeEpoch();
+void RouteCache::sync_gc_(Shard& shard) REQUIRES(shard.mtx) {
+    uint64_t safe_epoch = compute_safe_epoch_();
     std::vector<Node*> to_retire;
 
-    auto it = std::remove_if(shard.pending_deletes_.begin(),
-                             shard.pending_deletes_.end(),
+    auto it = std::remove_if(shard.pending_deletes.begin(),
+                             shard.pending_deletes.end(),
                              [&](const Shard::PendingDelete& pd) {
-                                 if (pd.retire_epoch_ <= safe_epoch) {
-                                     to_retire.push_back(pd.node_);
+                                 if (pd.retire_epoch <= safe_epoch) {
+                                     to_retire.push_back(pd.node);
                                      return true;
                                  }
                                  return false;
                              });
-    shard.pending_deletes_.erase(it, shard.pending_deletes_.end());
+    shard.pending_deletes.erase(it, shard.pending_deletes.end());
 
     for (auto* n : to_retire) {
-        n->handle_.reset();
-        n->key_ = nullptr;
-        shard.nodes_.Push(n);
+        n->handle.reset();
+        n->key = nullptr;
+        shard.nodes.push(n);
     }
 }
 
-RouteCache::Metrics RouteCache::GetMetrics() const NO_THREAD_SAFETY_ANALYSIS {
+RouteCache::Metrics RouteCache::get_metrics() const NO_THREAD_SAFETY_ANALYSIS {
     Metrics m{0, 0, 0, 0};
     m.total_node_count = nodes_per_shard_ * shard_count_;
     m.total_memory_bytes = max_memory_bytes_;
 
     for (const auto& shard_ptr : shards_) {
         auto& shard = *shard_ptr;
-        MutexLocker lock(&shard.mtx_);
-        m.free_node_count += shard.nodes_.free_count_;
-        auto alloc_metrics = shard.allocator_->get_metrics();
-        m.free_memory_bytes += alloc_metrics.total_free_space_;
+        MutexLocker lock(&shard.mtx);
+        m.free_node_count += shard.nodes.free_count;
+        auto alloc_metrics = shard.allocator->get_metrics();
+        m.free_memory_bytes += alloc_metrics.total_free_space;
     }
     return m;
 }

@@ -105,20 +105,20 @@ void ExpectFdConsumed(int fd, const struct stat& original) {
 
 class SharedFile {
    public:
-    void Init() {
+    void init() {
         file_.reset(std::tmpfile());
         ASSERT_NE(file_, nullptr);
-        ASSERT_EQ(ftruncate(fileno(file_.get()), kSize), 0);
-        data = mmap(nullptr, kSize, PROT_READ | PROT_WRITE, MAP_SHARED,
+        ASSERT_EQ(ftruncate(fileno(file_.get()), TEST_SIZE), 0);
+        data = mmap(nullptr, TEST_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED,
                     fileno(file_.get()), 0);
         ASSERT_NE(data, MAP_FAILED);
-        std::memset(data, 0x5a, kSize);
+        std::memset(data, 0x5a, TEST_SIZE);
     }
     ~SharedFile() {
-        if (data != MAP_FAILED) EXPECT_EQ(munmap(data, kSize), 0);
+        if (data != MAP_FAILED) EXPECT_EQ(munmap(data, TEST_SIZE), 0);
     }
     int fd() const { return fileno(file_.get()); }
-    static constexpr size_t kSize = 4096;
+    static constexpr size_t TEST_SIZE = 4096;
     void* data = MAP_FAILED;
 
    private:
@@ -144,8 +144,8 @@ TEST(P2PUdsTransportTest, TransfersOneDescriptorAndPreservesIntegerStatus) {
     ASSERT_EQ(pipe2(pipe_fds, O_CLOEXEC | O_NONBLOCK), 0);
     Socket reader(pipe_fds[0]), writer(pipe_fds[1]);
     ShmRegisterRequest sent{1, 2, 0x100000, 4096, true}, received{};
-    ASSERT_TRUE(dummy.SendRegistration(writer.fd, sent));
-    Socket transferred(real.ReceiveRegistration(received));
+    ASSERT_TRUE(dummy.send_registration(writer.fd, sent));
+    Socket transferred(real.receive_registration(received));
     ASSERT_GE(transferred.fd, 0);
     EXPECT_NE(transferred.fd, writer.fd);
     EXPECT_EQ(received.client_id_first, sent.client_id_first);
@@ -159,16 +159,16 @@ TEST(P2PUdsTransportTest, TransfersOneDescriptorAndPreservesIntegerStatus) {
     ASSERT_EQ(read(reader.fd, bytes, sizeof(bytes)), 2);
     EXPECT_EQ(std::string(bytes, 2), "ab");
 
-    real.SendStatus(-37);
+    real.send_status(-37);
     int status = 0;
-    ASSERT_TRUE(dummy.ReceiveStatus(status));
+    ASSERT_TRUE(dummy.receive_status(status));
     EXPECT_EQ(status, -37);
     auto moved = std::move(real);
-    EXPECT_EQ(real.Fd(), -1);
-    moved.Close();
-    EXPECT_EQ(moved.Fd(), -1);
-    moved.Close();
-    EXPECT_FALSE(dummy.SendRegistration(writer.fd, sent));
+    EXPECT_EQ(real.fd(), -1);
+    moved.close();
+    EXPECT_EQ(moved.fd(), -1);
+    moved.close();
+    EXPECT_FALSE(dummy.send_registration(writer.fd, sent));
 }
 
 void CheckRejectedRegistration(size_t length, size_t rights, int socket_type) {
@@ -203,7 +203,7 @@ void CheckRejectedRegistration(size_t length, size_t rights, int socket_type) {
     ASSERT_EQ(close(std::exchange(writer.fd, -1)), 0);
     // Keep the sender connected. A short request must not wait for EOF.
     ShmRegisterRequest request{};
-    Socket unexpected(receiver.ReceiveRegistration(request));
+    Socket unexpected(receiver.receive_registration(request));
     EXPECT_EQ(unexpected.fd, -1);
     // Any leaked copy of the write end would give EAGAIN instead of EOF.
     char byte;
@@ -211,12 +211,13 @@ void CheckRejectedRegistration(size_t length, size_t rights, int socket_type) {
 }
 
 TEST(P2PUdsTransportTest, RejectsInvalidFramesAndClosesAllDeliveredRights) {
-    constexpr size_t size = sizeof(ShmRegisterRequest);
-    CheckRejectedRegistration(size, 0, SOCK_STREAM);
-    CheckRejectedRegistration(size - 1, 1, SOCK_STREAM);
-    CheckRejectedRegistration(size, 2, SOCK_STREAM);
-    CheckRejectedRegistration(size, 3, SOCK_STREAM);         // MSG_CTRUNC
-    CheckRejectedRegistration(size + 1, 1, SOCK_SEQPACKET);  // MSG_TRUNC
+    constexpr size_t REQUEST_SIZE = sizeof(ShmRegisterRequest);
+    CheckRejectedRegistration(REQUEST_SIZE, 0, SOCK_STREAM);
+    CheckRejectedRegistration(REQUEST_SIZE - 1, 1, SOCK_STREAM);
+    CheckRejectedRegistration(REQUEST_SIZE, 2, SOCK_STREAM);
+    CheckRejectedRegistration(REQUEST_SIZE, 3, SOCK_STREAM);  // MSG_CTRUNC
+    CheckRejectedRegistration(REQUEST_SIZE + 1, 1,
+                              SOCK_SEQPACKET);  // MSG_TRUNC
 }
 
 TEST(P2PUdsTransportTest, AccumulatesStatusButRejectsEarlyEof) {
@@ -226,15 +227,15 @@ TEST(P2PUdsTransportTest, AccumulatesStatusButRejectsEarlyEof) {
     p2p_uds::Connection dummy(sockets[0]), real(sockets[1]);
     const int status = -1234;
     const auto* bytes = reinterpret_cast<const char*>(&status);
-    ASSERT_EQ(send(real.Fd(), bytes, 1, MSG_NOSIGNAL), 1);
-    ASSERT_EQ(send(real.Fd(), bytes + 1, sizeof(status) - 1, MSG_NOSIGNAL),
+    ASSERT_EQ(send(real.fd(), bytes, 1, MSG_NOSIGNAL), 1);
+    ASSERT_EQ(send(real.fd(), bytes + 1, sizeof(status) - 1, MSG_NOSIGNAL),
               sizeof(status) - 1);
-    ASSERT_EQ(send(real.Fd(), bytes, 1, MSG_NOSIGNAL), 1);
-    real.Close();
+    ASSERT_EQ(send(real.fd(), bytes, 1, MSG_NOSIGNAL), 1);
+    real.close();
     int received = 0;
-    ASSERT_TRUE(dummy.ReceiveStatus(received));
+    ASSERT_TRUE(dummy.receive_status(received));
     EXPECT_EQ(received, status);
-    EXPECT_FALSE(dummy.ReceiveStatus(received));
+    EXPECT_FALSE(dummy.receive_status(received));
 }
 
 TEST(P2PUdsTransportTest, ResolvesOnlyPositiveListenBacklogs) {
@@ -257,7 +258,7 @@ TEST(P2PUdsTransportTest, RetriesInterruptedRegistrationAndStatusReads) {
     Socket file(open("/dev/null", O_RDONLY | O_CLOEXEC));
     ASSERT_GE(file.fd, 0);
     const timeval timeout{2, 0};
-    ASSERT_EQ(setsockopt(receiver.Fd(), SOL_SOCKET, SO_RCVTIMEO, &timeout,
+    ASSERT_EQ(setsockopt(receiver.fd(), SOL_SOCKET, SO_RCVTIMEO, &timeout,
                          sizeof(timeout)),
               0);
 
@@ -292,20 +293,20 @@ TEST(P2PUdsTransportTest, RetriesInterruptedRegistrationAndStatusReads) {
     interrupt_read(
         [&] {
             ShmRegisterRequest request{};
-            Socket received(receiver.ReceiveRegistration(request));
+            Socket received(receiver.receive_registration(request));
             EXPECT_GE(received.fd, 0);
         },
         [&] {
             ShmRegisterRequest request{};
-            EXPECT_TRUE(sender.SendRegistration(file.fd, request));
+            EXPECT_TRUE(sender.send_registration(file.fd, request));
         });
     interrupt_read(
         [&] {
             int status = 0;
-            EXPECT_TRUE(receiver.ReceiveStatus(status));
+            EXPECT_TRUE(receiver.receive_status(status));
             EXPECT_EQ(status, -9);
         },
-        [&] { sender.SendStatus(-9); });
+        [&] { sender.send_status(-9); });
     EXPECT_EQ(pthread_sigmask(SIG_SETMASK, &original, nullptr), 0);
     EXPECT_EQ(sigaction(SIGURG, &previous, nullptr), 0);
 }
@@ -314,29 +315,29 @@ TEST(P2PUdsTransportTest, ReceiveTimeoutLetsNextRegistrationProceed) {
     using namespace std::chrono_literals;
     const auto name = "ipc_recv_timeout_" + std::to_string(getpid());
     p2p_uds::Acceptor server;
-    ASSERT_TRUE(server.Start(name, 2, [](const p2p_uds::Connection& peer) {
+    ASSERT_TRUE(server.start(name, 2, [](const p2p_uds::Connection& peer) {
         ShmRegisterRequest request{};
-        Socket received(peer.ReceiveRegistration(request));
-        peer.SendStatus(received.fd < 0 ? -1 : 0);
+        Socket received(peer.receive_registration(request));
+        peer.send_status(received.fd < 0 ? -1 : 0);
     }));
     const auto start = std::chrono::steady_clock::now();
     auto idle = p2p_uds::Connect(name);
-    ASSERT_GE(idle.Fd(), 0);
+    ASSERT_GE(idle.fd(), 0);
     auto next = p2p_uds::Connect(name);
-    ASSERT_GE(next.Fd(), 0);
+    ASSERT_GE(next.fd(), 0);
     Socket file(open("/dev/null", O_RDONLY | O_CLOEXEC));
     ASSERT_GE(file.fd, 0);
     ShmRegisterRequest request{};
-    ASSERT_TRUE(next.SendRegistration(file.fd, request));
-    pollfd watch{next.Fd(), POLLIN, 0};
+    ASSERT_TRUE(next.send_registration(file.fd, request));
+    pollfd watch{next.fd(), POLLIN, 0};
     ASSERT_EQ(poll(&watch, 1, 10000), 1);
     EXPECT_GE(std::chrono::steady_clock::now() - start, 4s);
     int status = 0;
-    ASSERT_TRUE(idle.ReceiveStatus(status));
+    ASSERT_TRUE(idle.receive_status(status));
     EXPECT_EQ(status, -1);
-    ASSERT_TRUE(next.ReceiveStatus(status));
+    ASSERT_TRUE(next.receive_status(status));
     EXPECT_EQ(status, 0);
-    EXPECT_TRUE(server.Stop());
+    EXPECT_TRUE(server.stop());
 }
 
 TEST(P2PUdsTransportTest, StopWakesPublishedConnectionAndReleasesListener) {
@@ -347,37 +348,37 @@ TEST(P2PUdsTransportTest, StopWakesPublishedConnectionAndReleasesListener) {
     auto handler = [&](const p2p_uds::Connection& connection) {
         timeval timeout{};
         socklen_t len = sizeof(timeout);
-        EXPECT_EQ(getsockopt(connection.Fd(), SOL_SOCKET, SO_RCVTIMEO, &timeout,
+        EXPECT_EQ(getsockopt(connection.fd(), SOL_SOCKET, SO_RCVTIMEO, &timeout,
                              &len),
                   0);
         EXPECT_EQ(timeout.tv_sec, 5);
         EXPECT_EQ(timeout.tv_usec, 0);
         entered.set_value();
         ShmRegisterRequest request{};
-        Socket received(connection.ReceiveRegistration(request));
+        Socket received(connection.receive_registration(request));
         EXPECT_EQ(received.fd, -1);
     };
-    ASSERT_TRUE(server.Start(name, 1, handler));
+    ASSERT_TRUE(server.start(name, 1, handler));
     auto peer = p2p_uds::Connect(name);
-    ASSERT_GE(peer.Fd(), 0);
+    ASSERT_GE(peer.fd(), 0);
     ASSERT_EQ(entered.get_future().wait_for(2s), std::future_status::ready);
     for (int option : {SO_SNDTIMEO, SO_RCVTIMEO}) {
         timeval timeout{};
         socklen_t len = sizeof(timeout);
-        ASSERT_EQ(getsockopt(peer.Fd(), SOL_SOCKET, option, &timeout, &len), 0);
+        ASSERT_EQ(getsockopt(peer.fd(), SOL_SOCKET, option, &timeout, &len), 0);
         EXPECT_EQ(timeout.tv_sec, 0);
         EXPECT_EQ(timeout.tv_usec, 0);
     }
-    auto stop = std::async(std::launch::async, [&] { return server.Stop(); });
+    auto stop = std::async(std::launch::async, [&] { return server.stop(); });
     const auto result = stop.wait_for(2s);
     EXPECT_EQ(result, std::future_status::ready);
-    if (result != std::future_status::ready) peer.Close();
+    if (result != std::future_status::ready) peer.close();
     EXPECT_TRUE(stop.get());
-    EXPECT_FALSE(server.Joinable());
-    EXPECT_FALSE(server.Running());
-    EXPECT_TRUE(server.Stop());
-    ASSERT_TRUE(server.Start(name, 1, handler));
-    EXPECT_TRUE(server.Stop());
+    EXPECT_FALSE(server.joinable());
+    EXPECT_FALSE(server.running());
+    EXPECT_TRUE(server.stop());
+    ASSERT_TRUE(server.start(name, 1, handler));
+    EXPECT_TRUE(server.stop());
 }
 
 TEST(P2PUdsTransportTest, FullQueueBoundsConnectAndStopDrainsHandler) {
@@ -386,12 +387,12 @@ TEST(P2PUdsTransportTest, FullQueueBoundsConnectAndStopDrainsHandler) {
     std::promise<void> entered, release;
     auto resume = release.get_future();
     p2p_uds::Acceptor server;
-    ASSERT_TRUE(server.Start(name, 1, [&](const p2p_uds::Connection&) {
+    ASSERT_TRUE(server.start(name, 1, [&](const p2p_uds::Connection&) {
         entered.set_value();
         EXPECT_EQ(resume.wait_for(15s), std::future_status::ready);
     }));
     auto active = p2p_uds::Connect(name);
-    ASSERT_GE(active.Fd(), 0);
+    ASSERT_GE(active.fd(), 0);
     ASSERT_EQ(entered.get_future().wait_for(2s), std::future_status::ready);
 
     // Linux may allow backlog + 1 queued connections. Keep them open until
@@ -400,7 +401,7 @@ TEST(P2PUdsTransportTest, FullQueueBoundsConnectAndStopDrainsHandler) {
     for (int i = 0; i < 4; ++i) {
         const auto start = std::chrono::steady_clock::now();
         auto peer = p2p_uds::Connect(name);
-        if (peer.Fd() < 0) {
+        if (peer.fd() < 0) {
             const auto elapsed = std::chrono::steady_clock::now() - start;
             EXPECT_GE(elapsed, 4s);
             EXPECT_LT(elapsed, 10s);
@@ -410,35 +411,35 @@ TEST(P2PUdsTransportTest, FullQueueBoundsConnectAndStopDrainsHandler) {
     }
     EXPECT_GE(queued.size(), 1u);
     EXPECT_LE(queued.size(), 2u);
-    auto stop = std::async(std::launch::async, [&] { return server.Stop(); });
-    pollfd watch{active.Fd(), POLLIN, 0};
+    auto stop = std::async(std::launch::async, [&] { return server.stop(); });
+    pollfd watch{active.fd(), POLLIN, 0};
     EXPECT_EQ(poll(&watch, 1, 2000), 1);
     EXPECT_NE(watch.revents & (POLLIN | POLLHUP), 0);
     EXPECT_EQ(stop.wait_for(0s), std::future_status::timeout);
     release.set_value();
     EXPECT_TRUE(stop.get());
-    EXPECT_FALSE(server.Joinable());
+    EXPECT_FALSE(server.joinable());
 }
 
 struct ClientOwner {
     std::shared_ptr<RealClient> client = RealClient::create();
     ~ClientOwner() {
-        EXPECT_EQ(client->tearDownAll(), 0);
+        EXPECT_EQ(client->tear_down_all(), 0);
         client.reset();
     }
 };
 
 // Synthetic entries exercise heartbeat counts without registering memory.
 void AddShmContext(RealClient& rc, const UUID& id, size_t mapped_count = 0) {
-    SharedMutexLocker lock(&RealClientTestHelper::ShmMutex(rc));
+    SharedMutexLocker lock(&RealClientTestHelper::shm_mutex(rc));
     auto context = std::make_shared<RealClientTestHelper::ShmContext>();
-    context->mapped_shms_.resize(mapped_count);
-    RealClientTestHelper::ShmContexts(rc)[id] = std::move(context);
+    context->mapped_shms.resize(mapped_count);
+    RealClientTestHelper::shm_contexts(rc)[id] = std::move(context);
 }
 
 void EraseShmContext(RealClient& rc, const UUID& id) {
-    SharedMutexLocker lock(&RealClientTestHelper::ShmMutex(rc));
-    RealClientTestHelper::ShmContexts(rc).erase(id);
+    SharedMutexLocker lock(&RealClientTestHelper::shm_mutex(rc));
+    RealClientTestHelper::shm_contexts(rc).erase(id);
 }
 
 // Pause a real native batch read at its Master RPC, after native admission.
@@ -454,42 +455,42 @@ class PausedReadMaster {
           reached_(entered_.get_future()),
           released_(release_.get_future().share()) {
         server_.register_handler<
-            &Service::ServiceReady, &Service::HeartbeatServiceReady,
-            &Service::RegisterClient, &Service::UnregisterClient,
-            &Service::Heartbeat, &Service::BatchSyncRoutes,
-            &Service::PublishRoute, &Service::WithdrawRoute,
-            &Service::BatchWithdrawRoute, &Service::BatchQueryIp,
-            &Service::MountSegment, &Service::UnmountSegment,
-            &Service::ExistKey, &Service::BatchExistKey>(&service_);
-        server_.register_handler<&PausedReadMaster::Read>(
-            this, coro_rpc::func_id<&Service::BatchGetReadRoute>());
+            &Service::service_ready, &Service::heartbeat_service_ready,
+            &Service::register_client, &Service::unregister_client,
+            &Service::heartbeat, &Service::batch_sync_routes,
+            &Service::publish_route, &Service::withdraw_route,
+            &Service::batch_withdraw_route, &Service::batch_query_ip,
+            &Service::mount_segment, &Service::unmount_segment,
+            &Service::exist_key, &Service::batch_exist_key>(&service_);
+        server_.register_handler<&PausedReadMaster::read>(
+            this, coro_rpc::func_id<&Service::batch_get_read_route>());
     }
 
     ~PausedReadMaster() {
-        Release();
+        release();
         server_.stop();
     }
 
-    bool Start() { return !server_.async_start().hasResult(); }
-    std::string Address() const {
+    bool start() { return !server_.async_start().hasResult(); }
+    std::string address() const {
         return "127.0.0.1:" + std::to_string(server_.port());
     }
-    bool WaitForRead() {
+    bool wait_for_read() {
         return reached_.wait_for(std::chrono::seconds(5)) ==
                std::future_status::ready;
     }
-    void Release() {
+    void release() {
         std::call_once(release_once_, [this] { release_.set_value(); });
     }
 
-    ReadResponse Read(ReadRequest request) {
+    ReadResponse read(ReadRequest request) {
         const auto& keys = request.keys;
         if (std::find(keys.begin(), keys.end(), "paused_read") != keys.end()) {
             // A timeout/retry may produce another call for the same key.
             std::call_once(enter_once_, [this] { entered_.set_value(); });
             released_.wait();
         }
-        return service_.BatchGetReadRoute(request);
+        return service_.batch_get_read_route(request);
     }
 
    private:
@@ -506,15 +507,15 @@ struct DummyDeployment {
     DummyClient dummy;
     char* host_buffer = nullptr;
 
-    void Init(ClientConfig config) {
-        const auto id = generate_uuid();
+    void init(ClientConfig config) {
+        const auto id = GenerateUuid();
         config.ipc_socket_path = "dummy_deployment_" +
                                  std::to_string(getpid()) + "_" +
                                  std::to_string(id.first);
         config.local_buffer_size = 0;
         ASSERT_TRUE(real.client->setup_internal(
             config, /*enable_dummy_service=*/true, 4, 0));
-        const auto port = RealClientTestHelper::DummyRpcPort(*real.client);
+        const auto port = RealClientTestHelper::dummy_rpc_port(*real.client);
         ASSERT_NE(port, 0);
         auto dummy_config = P2PClientConfigBuilder::build_dummy(
             4 * 1024 * 1024, 4 * 1024 * 1024,
@@ -523,33 +524,33 @@ struct DummyDeployment {
         // This segment models application-owned host pages, separate from the
         // Dummy local_buffer allocator used by ordinary put/get.
         host_buffer = reinterpret_cast<char*>(
-            dummy.alloc_from_mem_pool(SharedFile::kSize));
+            dummy.alloc_from_mem_pool(SharedFile::TEST_SIZE));
         ASSERT_NE(host_buffer, nullptr);
-        ASSERT_EQ(dummy.register_buffer(host_buffer, SharedFile::kSize), 0);
-        std::memset(host_buffer, 0x5a, SharedFile::kSize);
+        ASSERT_EQ(dummy.register_buffer(host_buffer, SharedFile::TEST_SIZE), 0);
+        std::memset(host_buffer, 0x5a, SharedFile::TEST_SIZE);
     }
 
     std::pair<UUID, std::shared_ptr<RealClientTestHelper::ShmContext>>
-    GetDummyContext(size_t expected_count) const {
-        SharedMutexLocker lock(&RealClientTestHelper::ShmMutex(*real.client),
-                               shared_lock);
-        const auto& contexts = RealClientTestHelper::ShmContexts(*real.client);
+    get_dummy_context(size_t expected_count) const {
+        SharedMutexLocker lock(&RealClientTestHelper::shm_mutex(*real.client),
+                               SHARED_LOCK);
+        const auto& contexts = RealClientTestHelper::shm_contexts(*real.client);
         EXPECT_EQ(contexts.size(), 1u);
         if (contexts.size() != 1) return {};
         const auto id = contexts.begin()->first;
         lock.unlock();
-        auto context = RealClientTestHelper::FindShmContext(*real.client, id);
+        auto context = RealClientTestHelper::find_shm_context(*real.client, id);
         if (!context) return {};
-        SharedMutexLocker reader(&context->mutex_, shared_lock);
-        EXPECT_EQ(context->mapped_shms_.size(), expected_count);
+        SharedMutexLocker reader(&context->mutex, SHARED_LOCK);
+        EXPECT_EQ(context->mapped_shms.size(), expected_count);
         return {id, context};
     }
 
     ~DummyDeployment() {
         // Real may already be closed; failure of the final unmap RPC is legal.
-        dummy.tearDownAll();
-        EXPECT_EQ(real.client->tearDownAll(), 0);
-        EXPECT_TRUE(ShmHelper::getInstance()->cleanup());
+        dummy.tear_down_all();
+        EXPECT_EQ(real.client->tear_down_all(), 0);
+        EXPECT_TRUE(ShmHelper::get_instance()->cleanup());
     }
 };
 
@@ -621,7 +622,7 @@ void RegisterShm(const std::string& path, int fd, const UUID& id, uint64_t base,
                  bool local = false) {
     Socket peer(ConnectIpc(path));
     ASSERT_GE(peer.fd, 0);
-    ShmRegisterRequest request{id.first, id.second, base, SharedFile::kSize,
+    ShmRegisterRequest request{id.first, id.second, base, SharedFile::TEST_SIZE,
                                local};
     int response = -1;
     ASSERT_NO_FATAL_FAILURE(
@@ -633,7 +634,7 @@ void RegisterShm(const std::string& path, int fd, const UUID& id, uint64_t base,
 // loop. Concurrent calls use separate peers, all for the same known UUID.
 class ShmRpcPeer {
    public:
-    bool Connect(uint16_t port) {
+    bool connect(uint16_t port) {
         auto error = async_simple::coro::syncAwait(peer_.connect(
             "127.0.0.1", std::to_string(port), std::chrono::seconds(5)));
         if (error) {
@@ -642,13 +643,13 @@ class ShmRpcPeer {
         return !error;
     }
 
-    auto Ping(const UUID& id,
+    auto ping(const UUID& id,
               std::chrono::milliseconds timeout = std::chrono::seconds(5)) {
         return async_simple::coro::syncAwait(
             peer_.call_for<&RealClient::ping>(timeout, id));
     }
 
-    auto Read(const std::vector<std::string>& keys,
+    auto read(const std::vector<std::string>& keys,
               const std::vector<uint64_t>& buffers,
               const std::vector<size_t>& sizes, const UUID& id) {
         return async_simple::coro::syncAwait(
@@ -656,14 +657,14 @@ class ShmRpcPeer {
                 keys, buffers, sizes, std::optional<ReadConfig>{}, id));
     }
 
-    auto Unmap(const UUID& id) {
+    auto unmap(const UUID& id) {
         return async_simple::coro::syncAwait(
             peer_.call<&RealClient::unmap_shm_internal>(id));
     }
 
-    void ExpectStatus(const UUID& id, DummyClientStatus status,
-                      uint64_t count) {
-        auto response = Ping(id);
+    void expect_status(const UUID& id, DummyClientStatus status,
+                       uint64_t count) {
+        auto response = ping(id);
         ASSERT_TRUE(response) << response.error().msg;
         ASSERT_TRUE(*response);
         EXPECT_EQ((*response)->status, status);
@@ -677,17 +678,18 @@ class ShmRpcPeer {
 template <typename Config>
 void CheckIpcRecovery(Config config, const WriteConfig& write_config) {
     SharedFile file;
-    ASSERT_NO_FATAL_FAILURE(file.Init());
-    const auto id = generate_uuid();
+    ASSERT_NO_FATAL_FAILURE(file.init());
+    const auto id = GenerateUuid();
     config.ipc_socket_path = "real_deployment_" + std::to_string(getpid()) +
                              "_" + std::to_string(id.first);
     ClientOwner owner;
     ASSERT_TRUE(owner.client->setup_internal(
         config, /*enable_dummy_service=*/true, 4, 0));
     ShmRpcPeer rpc;
-    ASSERT_TRUE(rpc.Connect(RealClientTestHelper::DummyRpcPort(*owner.client)));
-    ShmRegisterRequest request{id.first, id.second, 0x100000, SharedFile::kSize,
-                               false};
+    ASSERT_TRUE(
+        rpc.connect(RealClientTestHelper::dummy_rpc_port(*owner.client)));
+    ShmRegisterRequest request{id.first, id.second, 0x100000,
+                               SharedFile::TEST_SIZE, false};
     {
         Socket peer(ConnectIpc(config.ipc_socket_path));
         ASSERT_GE(peer.fd, 0);
@@ -696,7 +698,7 @@ void CheckIpcRecovery(Config config, const WriteConfig& write_config) {
             peer.fd, file.fd(), request, sizeof(request) / 2, response));
         EXPECT_NE(response, 0);
         ASSERT_NO_FATAL_FAILURE(
-            rpc.ExpectStatus(id, DummyClientStatus::HEALTH, 0));
+            rpc.expect_status(id, DummyClientStatus::HEALTH, 0));
     }
     {
         Socket peer(ConnectIpc(config.ipc_socket_path));
@@ -708,7 +710,7 @@ void CheckIpcRecovery(Config config, const WriteConfig& write_config) {
                                                  sizeof(invalid), response));
         EXPECT_NE(response, 0);
         ASSERT_NO_FATAL_FAILURE(
-            rpc.ExpectStatus(id, DummyClientStatus::HEALTH, 0));
+            rpc.expect_status(id, DummyClientStatus::HEALTH, 0));
     }
     Socket peer(ConnectIpc(config.ipc_socket_path));
     ASSERT_GE(peer.fd, 0);
@@ -716,14 +718,15 @@ void CheckIpcRecovery(Config config, const WriteConfig& write_config) {
     ASSERT_NO_FATAL_FAILURE(SendRegistration(peer.fd, file.fd(), request,
                                              sizeof(request), response));
     ASSERT_EQ(response, 0);
-    ASSERT_NO_FATAL_FAILURE(rpc.ExpectStatus(id, DummyClientStatus::HEALTH, 1));
+    ASSERT_NO_FATAL_FAILURE(
+        rpc.expect_status(id, DummyClientStatus::HEALTH, 1));
     const std::string first("ipc\0first", 9);
     const std::string second("ipc\0second", 10);
     ASSERT_EQ(owner.client->put_batch({"ipc_a", "ipc_b"}, {first, second},
                                       write_config),
               0);
     auto response_read =
-        rpc.Read({"ipc_a", "ipc_b"},
+        rpc.read({"ipc_a", "ipc_b"},
                  {request.dummy_base_addr, request.dummy_base_addr + 128},
                  {128, 128}, id);
     ASSERT_TRUE(response_read) << response_read.error().msg;
@@ -736,17 +739,18 @@ void CheckIpcRecovery(Config config, const WriteConfig& write_config) {
     EXPECT_EQ(std::string(static_cast<char*>(file.data), first.size()), first);
     EXPECT_EQ(std::string(static_cast<char*>(file.data) + 128, second.size()),
               second);
-    auto unmapped = rpc.Unmap(id);
+    auto unmapped = rpc.unmap(id);
     ASSERT_TRUE(unmapped) << unmapped.error().msg;
     ASSERT_TRUE(*unmapped);
-    ASSERT_NO_FATAL_FAILURE(rpc.ExpectStatus(id, DummyClientStatus::HEALTH, 0));
+    ASSERT_NO_FATAL_FAILURE(
+        rpc.expect_status(id, DummyClientStatus::HEALTH, 0));
 }
 
 template <typename Config>
 void CheckUnmapWaitsForContext(Config config, const WriteConfig& write_config,
                                PausedReadMaster& master) {
     SharedFile file;
-    ASSERT_NO_FATAL_FAILURE(file.Init());
+    ASSERT_NO_FATAL_FAILURE(file.init());
     // A separate owner prevents P2P's local-hit path from bypassing the Master
     // pause point. The reader has neither a local copy nor a cached route.
     ClientOwner source;
@@ -754,37 +758,37 @@ void CheckUnmapWaitsForContext(Config config, const WriteConfig& write_config,
     const std::string value = "read while SHM is being unmapped";
     ASSERT_EQ(source.client->put("paused_read", value, write_config), 0);
     ClientOwner owner;
-    const auto id = generate_uuid();
+    const auto id = GenerateUuid();
     config.ipc_socket_path = "ipc_unmap_" + std::to_string(getpid()) + "_" +
                              std::to_string(id.first);
     ASSERT_TRUE(owner.client->setup_internal(
         config, /*enable_dummy_service=*/true, 4, 0));
     ASSERT_NO_FATAL_FAILURE(
         RegisterShm(config.ipc_socket_path, file.fd(), id, 0x100000));
-    const auto port = RealClientTestHelper::DummyRpcPort(*owner.client);
+    const auto port = RealClientTestHelper::dummy_rpc_port(*owner.client);
     ShmRpcPeer reader, unmapper, observer;
-    ASSERT_TRUE(reader.Connect(port));
-    ASSERT_TRUE(unmapper.Connect(port));
-    ASSERT_TRUE(observer.Connect(port));
+    ASSERT_TRUE(reader.connect(port));
+    ASSERT_TRUE(unmapper.connect(port));
+    ASSERT_TRUE(observer.connect(port));
     ASSERT_NO_FATAL_FAILURE(
-        observer.ExpectStatus(id, DummyClientStatus::HEALTH, 1));
+        observer.expect_status(id, DummyClientStatus::HEALTH, 1));
     // Observe the old context after detachment without holding its lock.
     const auto context =
-        RealClientTestHelper::FindShmContext(*owner.client, id);
+        RealClientTestHelper::find_shm_context(*owner.client, id);
     ASSERT_NE(context, nullptr);
     auto read = std::async(std::launch::async, [&] {
-        return reader.Read({"paused_read"}, {0x100000}, {SharedFile::kSize},
+        return reader.read({"paused_read"}, {0x100000}, {SharedFile::TEST_SIZE},
                            id);
     });
-    if (!master.WaitForRead()) {
-        master.Release();
+    if (!master.wait_for_read()) {
+        master.release();
         read.get();
         FAIL() << "SHM read did not enter the native Master RPC";
     }
     // The real read holds the context lock across its native call. Unmap must
     // wait for that reader, not just for a lock held by the test thread.
     auto unmap =
-        std::async(std::launch::async, [&] { return unmapper.Unmap(id); });
+        std::async(std::launch::async, [&] { return unmapper.unmap(id); });
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(5);
     bool detached = false;
@@ -792,11 +796,11 @@ void CheckUnmapWaitsForContext(Config config, const WriteConfig& write_config,
         // A ping that found the context just before detachment can wait behind
         // unmap's writer lock. A fresh probe can observe the now-absent UUID.
         ShmRpcPeer probe;
-        if (!probe.Connect(port)) {
+        if (!probe.connect(port)) {
             ADD_FAILURE() << "Cannot connect SHM detachment probe";
             break;
         }
-        auto ping = probe.Ping(id, std::chrono::milliseconds(100));
+        auto ping = probe.ping(id, std::chrono::milliseconds(100));
         if (!ping) {
             if (ping.error().code == coro_rpc::errc::timed_out) {
                 LOG(ERROR) << "SHM detachment ping timed out: "
@@ -829,7 +833,7 @@ void CheckUnmapWaitsForContext(Config config, const WriteConfig& write_config,
     EXPECT_EQ(replay.wait_for(std::chrono::seconds(2)),
               std::future_status::ready);
     // Release the read before collecting the futures, including on failure.
-    master.Release();
+    master.release();
     auto repeated = replay.get();
     EXPECT_FALSE(repeated);
     if (!repeated) {
@@ -845,20 +849,20 @@ void CheckUnmapWaitsForContext(Config config, const WriteConfig& write_config,
     ASSERT_TRUE(results[0]);
     EXPECT_EQ(*results[0], value.size());
     EXPECT_EQ(std::string(static_cast<char*>(file.data), value.size()), value);
-    EXPECT_TRUE(RealClientTestHelper::ShmMappingsEmpty(*context));
+    EXPECT_TRUE(RealClientTestHelper::shm_mappings_empty(*context));
     ASSERT_NO_FATAL_FAILURE(
-        observer.ExpectStatus(id, DummyClientStatus::HEALTH, 0));
+        observer.expect_status(id, DummyClientStatus::HEALTH, 0));
     // Once detached, a new read must fail without modifying shared memory.
-    std::memset(file.data, 0x5a, SharedFile::kSize);
+    std::memset(file.data, 0x5a, SharedFile::TEST_SIZE);
     auto response_late =
-        reader.Read({"paused_read"}, {0x100000}, {SharedFile::kSize}, id);
+        reader.read({"paused_read"}, {0x100000}, {SharedFile::TEST_SIZE}, id);
     ASSERT_TRUE(response_late) << response_late.error().msg;
     const auto& late = *response_late;
     ASSERT_EQ(late.size(), 1);
     ASSERT_FALSE(late.front());
     EXPECT_EQ(late.front().error(), ErrorCode::INVALID_PARAMS);
-    EXPECT_EQ(std::string(static_cast<char*>(file.data), SharedFile::kSize),
-              std::string(SharedFile::kSize, 0x5a));
+    EXPECT_EQ(std::string(static_cast<char*>(file.data), SharedFile::TEST_SIZE),
+              std::string(SharedFile::TEST_SIZE, 0x5a));
 }
 
 }  // namespace
@@ -868,16 +872,16 @@ class RealClientDeploymentTest : public ::testing::Test {
     static void SetUpTestSuite() {
         google::InitGoogleLogging("RealClientDeploymentTest");
         FLAGS_logtostderr = 1;
-        ResourceTracker::getInstance();
+        ResourceTracker::get_instance();
     }
 
     static void TearDownTestSuite() { google::ShutdownGoogleLogging(); }
 
-    void SetUp() override { ASSERT_TRUE(master_.Start()); }
+    void SetUp() override { ASSERT_TRUE(master_.start()); }
 
-    void TearDown() override { master_.Stop(); }
+    void TearDown() override { master_.stop(); }
 
-    auto DeploymentConfig() {
+    auto deployment_config_() {
         auto config =
             P2PClientConfigBuilder::build_p2p_real_client(
                 "127.0.0.1", "P2PHANDSHAKE", "tcp", std::nullopt,
@@ -892,7 +896,7 @@ class RealClientDeploymentTest : public ::testing::Test {
         return config;
     }
 
-    WriteConfig LocalWriteConfig() {
+    WriteConfig local_write_config_() {
         WriteConfig config;
         config.remote_weight = 0.0;
         return config;
@@ -904,7 +908,7 @@ class RealClientDeploymentTest : public ::testing::Test {
 // Availability stays healthy while only this Dummy's mapping count changes.
 TEST_F(RealClientDeploymentTest, PingTracksShmMappingChanges) {
     ClientOwner owner;
-    ASSERT_EQ(owner.client->setup(DeploymentConfig()), 0);
+    ASSERT_EQ(owner.client->setup(deployment_config_()), 0);
     auto& rc = *owner.client;
     const UUID id{5, 6};
     const auto expect_count = [&](uint64_t count) {
@@ -928,7 +932,7 @@ TEST_F(RealClientDeploymentTest, PingTracksShmMappingChanges) {
 // Mapped and unmapped clients are reported independently.
 TEST_F(RealClientDeploymentTest, PingCountsArePerClient) {
     ClientOwner owner;
-    ASSERT_EQ(owner.client->setup(DeploymentConfig()), 0);
+    ASSERT_EQ(owner.client->setup(deployment_config_()), 0);
     auto& rc = *owner.client;
     UUID mapped{1, 2};
     UUID absent{3, 4};
@@ -943,7 +947,7 @@ TEST_F(RealClientDeploymentTest, PingCountsArePerClient) {
 // including when the wait times out.
 TEST_F(RealClientDeploymentTest, PingNotBlockedByConcurrentReader) {
     ClientOwner owner;
-    ASSERT_EQ(owner.client->setup(DeploymentConfig()), 0);
+    ASSERT_EQ(owner.client->setup(deployment_config_()), 0);
     auto& rc = *owner.client;
     UUID id{7, 8};
 
@@ -951,8 +955,8 @@ TEST_F(RealClientDeploymentTest, PingNotBlockedByConcurrentReader) {
     std::future<tl::expected<DummyHeartbeatResponse, ErrorCode>> pending;
     std::future_status status;
     {
-        SharedMutexLocker reader(&RealClientTestHelper::ShmMutex(rc),
-                                 shared_lock);
+        SharedMutexLocker reader(&RealClientTestHelper::shm_mutex(rc),
+                                 SHARED_LOCK);
         pending = std::async(std::launch::async, [&] { return rc.ping(id); });
         status = pending.wait_for(std::chrono::seconds(5));
     }
@@ -966,16 +970,16 @@ TEST_F(RealClientDeploymentTest, PingNotBlockedByConcurrentReader) {
 // Each thread owns its UUID, so its expected mapping count is deterministic.
 TEST_F(RealClientDeploymentTest, PingConcurrentWithMapMutation) {
     ClientOwner owner;
-    ASSERT_EQ(owner.client->setup(DeploymentConfig()), 0);
+    ASSERT_EQ(owner.client->setup(deployment_config_()), 0);
     auto& rc = *owner.client;
-    constexpr int kThreads = 8;
-    constexpr int kIters = 2000;
+    constexpr int THREADS = 8;
+    constexpr int ITERS = 2000;
 
     std::vector<std::thread> threads;
-    for (int t = 0; t < kThreads; ++t) {
+    for (int t = 0; t < THREADS; ++t) {
         threads.emplace_back([&rc, t] {
             UUID id{static_cast<uint64_t>(t), 0};
-            for (int i = 0; i < kIters; ++i) {
+            for (int i = 0; i < ITERS; ++i) {
                 if (i & 1) {
                     AddShmContext(rc, id, 1);
                 } else {
@@ -995,7 +999,7 @@ TEST_F(RealClientDeploymentTest, PingConcurrentWithMapMutation) {
 TEST_F(RealClientDeploymentTest,
        RejectedShmRegistrationClosesFdAndLeavesNoContext) {
     auto client = RealClient::create();
-    auto config = DeploymentConfig();
+    auto config = deployment_config_();
     ASSERT_EQ(client->setup(config), 0);
     std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::tmpfile(),
                                                             std::fclose);
@@ -1006,32 +1010,33 @@ TEST_F(RealClientDeploymentTest,
     struct stat original{};
     ASSERT_EQ(fstat(fd, &original), 0);
     // Reject registration after mmap, before the new mapping is published.
-    ASSERT_TRUE(RealClientTestHelper::NativeClient(*client)
-                    ->local_inflight_tracker_.Close());
+    ASSERT_TRUE(RealClientTestHelper::native_client(*client)
+                    ->local_inflight_tracker_.close());
     const int passed_fd = dup(fd);
     ASSERT_GE(passed_fd, 0);
-    auto result = RealClientTestHelper::MapShm(*client, passed_fd, 0x100000,
-                                               4096, false, {1, 2});
+    auto result = RealClientTestHelper::map_shm(*client, passed_fd, 0x100000,
+                                                4096, false, {1, 2});
     ExpectFdConsumed(passed_fd, original);
     ASSERT_FALSE(result);
     EXPECT_EQ(result.error(), ErrorCode::SHUTTING_DOWN);
-    EXPECT_EQ(RealClientTestHelper::FindShmContext(*client, {1, 2}), nullptr);
+    EXPECT_EQ(RealClientTestHelper::find_shm_context(*client, {1, 2}), nullptr);
     auto ping = client->ping({1, 2});
     ASSERT_TRUE(ping);
     EXPECT_EQ(ping->status, DummyClientStatus::HEALTH);
     EXPECT_EQ(ping->mapped_shm_count, 0);
-    EXPECT_EQ(client->tearDownAll(), 0);
+    EXPECT_EQ(client->tear_down_all(), 0);
 }
 
 TEST_F(RealClientDeploymentTest, CompetingShmPoolsPublishExactlyOne) {
     SharedFile file;
-    ASSERT_NO_FATAL_FAILURE(file.Init());
+    ASSERT_NO_FATAL_FAILURE(file.init());
     ClientOwner owner;
-    ASSERT_EQ(owner.client->setup(DeploymentConfig()), 0);
-    const auto id = generate_uuid();
+    ASSERT_EQ(owner.client->setup(deployment_config_()), 0);
+    const auto id = GenerateUuid();
     auto attempt = [&](uint64_t base) {
-        return RealClientTestHelper::MapShm(*owner.client, dup(file.fd()), base,
-                                            SharedFile::kSize, true, id);
+        return RealClientTestHelper::map_shm(*owner.client, dup(file.fd()),
+                                             base, SharedFile::TEST_SIZE, true,
+                                             id);
     };
     auto first = std::async(std::launch::async, attempt, 0x100000);
     auto second = attempt(0x200000);
@@ -1041,58 +1046,61 @@ TEST_F(RealClientDeploymentTest, CompetingShmPoolsPublishExactlyOne) {
               ErrorCode::OBJECT_ALREADY_EXISTS);
     const uint64_t winner = result ? 0x100000 : 0x200000;
     // A duplicate is idempotent. A different pool must fail before TE checks.
-    ASSERT_TRUE(RealClientTestHelper::NativeClient(*owner.client)
-                    ->local_inflight_tracker_.Close());
+    ASSERT_TRUE(RealClientTestHelper::native_client(*owner.client)
+                    ->local_inflight_tracker_.close());
     EXPECT_TRUE(attempt(winner));
     const auto conflict = attempt(0x300000);
     ASSERT_FALSE(conflict);
     EXPECT_EQ(conflict.error(), ErrorCode::OBJECT_ALREADY_EXISTS);
-    auto context = RealClientTestHelper::FindShmContext(*owner.client, id);
+    auto context = RealClientTestHelper::find_shm_context(*owner.client, id);
     ASSERT_NE(context, nullptr);
-    SharedMutexLocker lock(&context->mutex_, shared_lock);
-    ASSERT_EQ(context->mapped_shms_.size(), 1u);
-    EXPECT_EQ(context->mapped_shms_.front().dummy_base_addr_, winner);
+    SharedMutexLocker lock(&context->mutex, SHARED_LOCK);
+    ASSERT_EQ(context->mapped_shms.size(), 1u);
+    EXPECT_EQ(context->mapped_shms.front().dummy_base_addr, winner);
 }
 
 TEST_F(RealClientDeploymentTest, ShmBatchBoundsOnFirstLookupAndCacheHit) {
     SharedFile file;
-    ASSERT_NO_FATAL_FAILURE(file.Init());
+    ASSERT_NO_FATAL_FAILURE(file.init());
     ClientOwner owner;
-    ASSERT_EQ(owner.client->setup(DeploymentConfig()), 0);
-    const auto id = generate_uuid();
-    constexpr uint64_t base = 0x100000;
-    constexpr size_t requested = 3073;
+    ASSERT_EQ(owner.client->setup(deployment_config_()), 0);
+    const auto id = GenerateUuid();
+    constexpr uint64_t DUMMY_BASE = 0x100000;
+    constexpr size_t REQUESTED_BYTES = 3073;
     // Probe extreme ranges before exercising them through the batch calls.
     // A regression must not submit huge transfers or touch invalid memory.
     RealClientTestHelper::MappedShm range;
-    range.shm_buffer_ = file.data;
-    range.shm_size_ = SharedFile::kSize;
-    range.requested_size_ = requested;
-    range.dummy_base_addr_ = base;
+    range.shm_buffer = file.data;
+    range.shm_size = SharedFile::TEST_SIZE;
+    range.requested_size = REQUESTED_BYTES;
+    range.dummy_base_addr = DUMMY_BASE;
     ASSERT_EQ(range.translate(std::numeric_limits<uint64_t>::max() - 1, 4),
               nullptr);
-    ASSERT_EQ(range.translate(base + 1, std::numeric_limits<size_t>::max()),
-              nullptr);
-    ASSERT_TRUE(RealClientTestHelper::MapShm(*owner.client, dup(file.fd()),
-                                             base, requested, false, id));
+    ASSERT_EQ(
+        range.translate(DUMMY_BASE + 1, std::numeric_limits<size_t>::max()),
+        nullptr);
+    ASSERT_TRUE(RealClientTestHelper::map_shm(
+        *owner.client, dup(file.fd()), DUMMY_BASE, REQUESTED_BYTES, false, id));
     const std::vector<std::string> keys{"shm_first", "shm_cached"};
-    const std::vector<uint64_t> addresses{base, base + requested - 16};
+    const std::vector<uint64_t> addresses{DUMMY_BASE,
+                                          DUMMY_BASE + REQUESTED_BYTES - 16};
     const std::vector<size_t> sizes{16, 16};
     auto* data = static_cast<char*>(file.data);
-    std::memset(data + requested - 16, 'z', 16);
+    std::memset(data + REQUESTED_BYTES - 16, 'z', 16);
     auto writes = owner.client->batch_put_from_dummy_helper(
-        keys, addresses, sizes, LocalWriteConfig(), id);
+        keys, addresses, sizes, local_write_config_(), id);
     ASSERT_EQ(writes.size(), keys.size());
     ASSERT_TRUE(writes[0]);
     ASSERT_TRUE(writes[1]);
-    std::memset(data, 0, requested);
+    std::memset(data, 0, REQUESTED_BYTES);
     auto reads = owner.client->batch_get_into_dummy_helper(
         keys, addresses, sizes, std::nullopt, id);
     ASSERT_EQ(reads.size(), keys.size());
     ASSERT_TRUE(reads[0]);
     ASSERT_TRUE(reads[1]);
     EXPECT_EQ(std::string(data, 16), std::string(16, 0x5a));
-    EXPECT_EQ(std::string(data + requested - 16, 16), std::string(16, 'z'));
+    EXPECT_EQ(std::string(data + REQUESTED_BYTES - 16, 16),
+              std::string(16, 'z'));
 
     auto expect_rejected = [&](const auto& results) {
         ASSERT_EQ(results.size(), keys.size());
@@ -1108,61 +1116,66 @@ TEST_F(RealClientDeploymentTest, ShmBatchBoundsOnFirstLookupAndCacheHit) {
             bad_addresses[index] = address;
             bad_sizes[index] = length;
             expect_rejected(owner.client->batch_put_from_dummy_helper(
-                keys, bad_addresses, bad_sizes, LocalWriteConfig(), id));
+                keys, bad_addresses, bad_sizes, local_write_config_(), id));
             expect_rejected(owner.client->batch_get_into_dummy_helper(
                 keys, bad_addresses, bad_sizes, std::nullopt, id));
         };
-        reject(base - 1, 1);
-        reject(base + requested - 16, 17);
-        reject(base + requested, 1);
+        reject(DUMMY_BASE - 1, 1);
+        reject(DUMMY_BASE + REQUESTED_BYTES - 16, 17);
+        reject(DUMMY_BASE + REQUESTED_BYTES, 1);
         reject(std::numeric_limits<uint64_t>::max() - 1, 4);
-        reject(base + 1, std::numeric_limits<size_t>::max());
+        reject(DUMMY_BASE + 1, std::numeric_limits<size_t>::max());
     }
-    EXPECT_EQ(std::string(data + requested, SharedFile::kSize - requested),
-              std::string(SharedFile::kSize - requested, 0x5a));
+    EXPECT_EQ(std::string(data + REQUESTED_BYTES,
+                          SharedFile::TEST_SIZE - REQUESTED_BYTES),
+              std::string(SharedFile::TEST_SIZE - REQUESTED_BYTES, 0x5a));
 
     // The cached segment can miss while another segment satisfies the range.
     SharedFile other;
-    ASSERT_NO_FATAL_FAILURE(other.Init());
-    constexpr uint64_t other_base = 0x200000;
-    ASSERT_TRUE(RealClientTestHelper::MapShm(*owner.client, dup(other.fd()),
-                                             other_base, requested, false, id));
+    ASSERT_NO_FATAL_FAILURE(other.init());
+    constexpr uint64_t OTHER_DUMMY_BASE = 0x200000;
+    ASSERT_TRUE(RealClientTestHelper::map_shm(*owner.client, dup(other.fd()),
+                                              OTHER_DUMMY_BASE, REQUESTED_BYTES,
+                                              false, id));
     auto cross = owner.client->batch_get_into_dummy_helper(
-        keys, {base, other_base + requested - 16}, sizes, std::nullopt, id);
+        keys, {DUMMY_BASE, OTHER_DUMMY_BASE + REQUESTED_BYTES - 16}, sizes,
+        std::nullopt, id);
     ASSERT_EQ(cross.size(), keys.size());
     ASSERT_TRUE(cross[0]);
     ASSERT_TRUE(cross[1]);
-    EXPECT_EQ(std::string(static_cast<char*>(other.data) + requested - 16, 16),
-              std::string(16, 'z'));
+    EXPECT_EQ(
+        std::string(static_cast<char*>(other.data) + REQUESTED_BYTES - 16, 16),
+        std::string(16, 'z'));
 }
 
 TEST_F(RealClientDeploymentTest, TcpIgnoresMrLimitForPoolAndUserBuffer) {
     SharedFile file;
-    ASSERT_NO_FATAL_FAILURE(file.Init());
+    ASSERT_NO_FATAL_FAILURE(file.init());
     ScopedMaxMrSize limit(1);
     ClientOwner owner;
-    auto config = DeploymentConfig();
+    auto config = deployment_config_();
     ASSERT_EQ(owner.client->setup(config), 0);
-    auto native = RealClientTestHelper::NativeClient(*owner.client);
+    auto native = RealClientTestHelper::native_client(*owner.client);
     auto& engine = *native->transfer_engine_;
     ASSERT_NE(native->local_buffer_allocator_, nullptr);
-    void* pool_base = native->local_buffer_allocator_->getBase();
+    void* pool_base = native->local_buffer_allocator_->get_base();
     ExpectRegistration(engine, pool_base, config.local_buffer_size);
 
-    const int invalid = toInt(ErrorCode::INVALID_PARAMS);
+    const int invalid = ToInt(ErrorCode::INVALID_PARAMS);
     EXPECT_EQ(owner.client->register_buffer(nullptr, 1), invalid);
     EXPECT_EQ(owner.client->register_buffer(file.data, 0), invalid);
     EXPECT_EQ(owner.client->register_buffer(file.data,
                                             std::numeric_limits<size_t>::max()),
               invalid);
     EXPECT_EQ(owner.client->unregister_buffer(nullptr), invalid);
-    ASSERT_EQ(owner.client->register_buffer(file.data, SharedFile::kSize), 0);
-    ExpectRegistration(engine, file.data, SharedFile::kSize);
+    ASSERT_EQ(owner.client->register_buffer(file.data, SharedFile::TEST_SIZE),
+              0);
+    ExpectRegistration(engine, file.data, SharedFile::TEST_SIZE);
     ASSERT_EQ(owner.client->unregister_buffer(file.data), 0);
     ExpectRegistration(engine, file.data, 0);
     auto observer = native->transfer_engine_;
     native.reset();
-    ASSERT_EQ(owner.client->tearDownAll(), 0);
+    ASSERT_EQ(owner.client->tear_down_all(), 0);
     ExpectRegistration(*observer, pool_base, 0);
 }
 
@@ -1170,32 +1183,33 @@ namespace {
 
 struct TestMapping {
     uint64_t base;
-    UUID id = generate_uuid();
+    UUID id = GenerateUuid();
     std::shared_ptr<RealClientTestHelper::ShmContext> context = nullptr;
     void* address = nullptr;
 
-    void Map(RealClient& real, const SharedFile& file, bool pool = false) {
-        constexpr size_t requested = 3073;
-        ASSERT_TRUE(RealClientTestHelper::MapShm(real, dup(file.fd()), base,
-                                                 requested, pool, id));
-        context = RealClientTestHelper::FindShmContext(real, id);
+    void map(RealClient& real, const SharedFile& file, bool pool = false) {
+        constexpr size_t REQUESTED_BYTES = 3073;
+        ASSERT_TRUE(RealClientTestHelper::map_shm(real, dup(file.fd()), base,
+                                                  REQUESTED_BYTES, pool, id));
+        context = RealClientTestHelper::find_shm_context(real, id);
         ASSERT_NE(context, nullptr);
-        SharedMutexLocker lock(&context->mutex_, shared_lock);
-        ASSERT_EQ(context->mapped_shms_.size(), 1u);
-        address = context->mapped_shms_.front().shm_buffer_;
+        SharedMutexLocker lock(&context->mutex, SHARED_LOCK);
+        ASSERT_EQ(context->mapped_shms.size(), 1u);
+        address = context->mapped_shms.front().shm_buffer;
         if (pool) {
-            ASSERT_NE(context->client_buffer_allocator_, nullptr);
-            EXPECT_EQ(context->client_buffer_allocator_->size(), requested);
-            EXPECT_EQ(context->client_buffer_allocator_->getBase(), address);
+            ASSERT_NE(context->client_buffer_allocator, nullptr);
+            EXPECT_EQ(context->client_buffer_allocator->size(),
+                      REQUESTED_BYTES);
+            EXPECT_EQ(context->client_buffer_allocator->get_base(), address);
         }
     }
 };
 
 void* ShmAddress(const RealClientTestHelper::ShmContext& context,
                  size_t index) {
-    SharedMutexLocker lock(&context.mutex_, shared_lock);
-    if (index >= context.mapped_shms_.size()) return nullptr;
-    return context.mapped_shms_[index].shm_buffer_;
+    SharedMutexLocker lock(&context.mutex, SHARED_LOCK);
+    if (index >= context.mapped_shms.size()) return nullptr;
+    return context.mapped_shms[index].shm_buffer;
 }
 
 struct MunmapFailure {
@@ -1203,27 +1217,27 @@ struct MunmapFailure {
     size_t length = 0;
 
     // Linux rejects a zero-length munmap after TE has released the address.
-    void Inject(RealClientTestHelper::ShmContext& context, size_t index) {
-        SharedMutexLocker lock(&context.mutex_);
-        ASSERT_LT(index, context.mapped_shms_.size());
-        auto& segment = context.mapped_shms_[index];
-        address = segment.shm_buffer_;
-        length = std::exchange(segment.shm_size_, 0);
+    void inject(RealClientTestHelper::ShmContext& context, size_t index) {
+        SharedMutexLocker lock(&context.mutex);
+        ASSERT_LT(index, context.mapped_shms.size());
+        auto& segment = context.mapped_shms[index];
+        address = segment.shm_buffer;
+        length = std::exchange(segment.shm_size, 0);
     }
 
-    void Restore(RealClient& real) const {
-        MutexLocker lock(&RealClientTestHelper::QuarantineMutex(real));
-        auto& pending = RealClientTestHelper::QuarantinedShms(real);
+    void restore(RealClient& real) const {
+        MutexLocker lock(&RealClientTestHelper::quarantine_mutex(real));
+        auto& pending = RealClientTestHelper::quarantined_shms(real);
         ASSERT_EQ(pending.size(), 1u);
-        ASSERT_EQ(pending.front().shm_buffer_, address);
-        EXPECT_FALSE(pending.front().te_registered_);
-        pending.front().shm_size_ = length;
+        ASSERT_EQ(pending.front().shm_buffer, address);
+        EXPECT_FALSE(pending.front().te_registered);
+        pending.front().shm_size = length;
     }
 };
 
 size_t QuarantineSize(RealClient& real) {
-    MutexLocker lock(&RealClientTestHelper::QuarantineMutex(real));
-    return RealClientTestHelper::QuarantinedShms(real).size();
+    MutexLocker lock(&RealClientTestHelper::quarantine_mutex(real));
+    return RealClientTestHelper::quarantined_shms(real).size();
 }
 
 }  // namespace
@@ -1231,19 +1245,19 @@ size_t QuarantineSize(RealClient& real) {
 TEST_F(RealClientDeploymentTest, ShmRetriesAfterClassicTcpUnregisterError) {
     ClientOwner owner;
     auto& real = *owner.client;
-    ASSERT_EQ(real.setup(DeploymentConfig()), 0);
-    auto service = RealClientTestHelper::NativeClient(real);
+    ASSERT_EQ(real.setup(deployment_config_()), 0);
+    auto service = RealClientTestHelper::native_client(real);
     auto engine = service->transfer_engine_;
     if (engine->isUsingTent()) {
         GTEST_SKIP() << "TENT treats an absent registration as success";
     }
     SharedFile file;
-    ASSERT_NO_FATAL_FAILURE(file.Init());
+    ASSERT_NO_FATAL_FAILURE(file.init());
     TestMapping mapping{0x100000};
-    ASSERT_NO_FATAL_FAILURE(mapping.Map(real, file));
+    ASSERT_NO_FATAL_FAILURE(mapping.map(real, file));
     // An isolated TCP engine has no such registration. Its nonzero return
     // must not invalidate the original engine's still-registered address.
-    auto other = DeploymentConfig();
+    auto other = deployment_config_();
     ASSERT_NO_FATAL_FAILURE(BorrowTcpEngine(other));
     service->transfer_engine_ = other.transfer_engine;
     const auto result =
@@ -1257,33 +1271,33 @@ TEST_F(RealClientDeploymentTest, ShmRetriesAfterClassicTcpUnregisterError) {
     EXPECT_TRUE(replay);
     unsigned char resident;
     ASSERT_EQ(mincore(mapping.address, 1, &resident), 0);
-    ExpectRegistration(*engine, mapping.address, SharedFile::kSize);
-    EXPECT_TRUE(RealClientTestHelper::ShmMappingsEmpty(*mapping.context));
+    ExpectRegistration(*engine, mapping.address, SharedFile::TEST_SIZE);
+    EXPECT_TRUE(RealClientTestHelper::shm_mappings_empty(*mapping.context));
     {
-        MutexLocker lock(&RealClientTestHelper::QuarantineMutex(real));
-        const auto& pending = RealClientTestHelper::QuarantinedShms(real);
+        MutexLocker lock(&RealClientTestHelper::quarantine_mutex(real));
+        const auto& pending = RealClientTestHelper::quarantined_shms(real);
         ASSERT_EQ(pending.size(), 1u);
-        EXPECT_TRUE(pending.front().te_registered_);
-        EXPECT_EQ(pending.front().shm_buffer_, mapping.address);
+        EXPECT_TRUE(pending.front().te_registered);
+        EXPECT_EQ(pending.front().shm_buffer, mapping.address);
     }
     ASSERT_TRUE(real.unregister_shm_buffer_internal(mapping.base, mapping.id));
     ExpectRegistration(*engine, mapping.address, 0);
-    EXPECT_TRUE(RealClientTestHelper::ShmMappingsEmpty(*mapping.context));
+    EXPECT_TRUE(RealClientTestHelper::shm_mappings_empty(*mapping.context));
 }
 
 TEST_F(RealClientDeploymentTest, ShmDetachedOnErrorIsRetriedByRealOnly) {
     DummyDeployment deployment;
-    ASSERT_NO_FATAL_FAILURE(deployment.Init(DeploymentConfig()));
+    ASSERT_NO_FATAL_FAILURE(deployment.init(deployment_config_()));
     auto& dummy = deployment.dummy;
     auto& real = *deployment.real.client;
-    auto* helper = ShmHelper::getInstance();
+    auto* helper = ShmHelper::get_instance();
     auto* other = reinterpret_cast<void*>(dummy.alloc_from_mem_pool(3073));
     ASSERT_NE(other, nullptr);
     ASSERT_EQ(dummy.register_buffer(other, 3073), 0);
     auto* host = deployment.host_buffer;
     auto shm = helper->get_shm(host);
     ASSERT_NE(shm, nullptr);
-    auto [id, context] = deployment.GetDummyContext(3);
+    auto [id, context] = deployment.get_dummy_context(3);
     ASSERT_NE(context, nullptr);
     auto* address = ShmAddress(*context, 1);
     ASSERT_NE(address, nullptr);
@@ -1293,18 +1307,18 @@ TEST_F(RealClientDeploymentTest, ShmDetachedOnErrorIsRetriedByRealOnly) {
     ASSERT_TRUE(shm->registered);
 
     // Real detaches the mapping before the service detects the missing TE.
-    auto service = RealClientTestHelper::NativeClient(real);
+    auto service = RealClientTestHelper::native_client(real);
     auto engine = service->transfer_engine_;
     {
-        SharedMutexLocker lock(&context->mutex_);
+        SharedMutexLocker lock(&context->mutex);
         service->transfer_engine_.reset();
     }
     const int failure = dummy.unregister_buffer(host);
     {
-        SharedMutexLocker lock(&RealClientTestHelper::ShmMutex(real));
+        SharedMutexLocker lock(&RealClientTestHelper::shm_mutex(real));
         service->transfer_engine_ = engine;
     }
-    ASSERT_EQ(failure, toInt(ErrorCode::INTERNAL_ERROR));
+    ASSERT_EQ(failure, ToInt(ErrorCode::INTERNAL_ERROR));
     EXPECT_FALSE(shm->registered);
     EXPECT_EQ(helper->get_shm(host), shm);
     EXPECT_EQ(helper->count_registered(), 2u);
@@ -1314,10 +1328,11 @@ TEST_F(RealClientDeploymentTest, ShmDetachedOnErrorIsRetriedByRealOnly) {
     unsigned char resident;
     EXPECT_EQ(mincore(address, 1, &resident), 0);
     const auto base = reinterpret_cast<uint64_t>(host);
-    EXPECT_FALSE(real.batch_put_from_dummy_helper({"late"}, {base}, {1},
-                                                  LocalWriteConfig(), id)[0]);
+    EXPECT_FALSE(real.batch_put_from_dummy_helper(
+        {"late"}, {base}, {1}, local_write_config_(), id)[0]);
     const std::string value = "other";
-    EXPECT_TRUE(real.put_dummy_helper("other", value, LocalWriteConfig(), id));
+    EXPECT_TRUE(
+        real.put_dummy_helper("other", value, local_write_config_(), id));
 
     // The same Dummy address can be mapped again while the old Real
     // address is still registered with TE.
@@ -1345,50 +1360,50 @@ TEST_F(RealClientDeploymentTest, ShmUnconfirmedUnregisterKeepsDummyFlag) {
     DummyDeployment deployment;
     auto& real = *deployment.real.client;
     // No service is available to confirm detachment before setup.
-    auto early = real.unregister_shm_buffer_internal(0x100000, generate_uuid());
+    auto early = real.unregister_shm_buffer_internal(0x100000, GenerateUuid());
     ASSERT_FALSE(early);
     EXPECT_EQ(early.error(), ErrorCode::RPC_FAIL);
 
-    ASSERT_NO_FATAL_FAILURE(deployment.Init(DeploymentConfig()));
+    ASSERT_NO_FATAL_FAILURE(deployment.init(deployment_config_()));
     auto* host = deployment.host_buffer;
-    auto shm = ShmHelper::getInstance()->get_shm(host);
+    auto shm = ShmHelper::get_instance()->get_shm(host);
     ASSERT_NE(shm, nullptr);
     ASSERT_TRUE(shm->registered);
-    ASSERT_EQ(real.tearDownAll(), 0);
+    ASSERT_EQ(real.tear_down_all(), 0);
     EXPECT_EQ(deployment.dummy.unregister_buffer(host),
-              toInt(ErrorCode::RPC_FAIL));
+              ToInt(ErrorCode::RPC_FAIL));
     EXPECT_TRUE(shm->registered);
 
     // A missing RPC reply is not confirmation that the group is absent.
-    EXPECT_EQ(deployment.dummy.tearDownAll(), toInt(ErrorCode::RPC_FAIL));
+    EXPECT_EQ(deployment.dummy.tear_down_all(), ToInt(ErrorCode::RPC_FAIL));
     EXPECT_FALSE(deployment.dummy.is_initialized());
-    EXPECT_EQ(deployment.dummy.tearDownAll(), 0);
+    EXPECT_EQ(deployment.dummy.tear_down_all(), 0);
 }
 
 TEST_F(RealClientDeploymentTest, DummyCloseReportsFailureAndRealRetriesUnmap) {
     DummyDeployment deployment;
-    ASSERT_NO_FATAL_FAILURE(deployment.Init(DeploymentConfig()));
+    ASSERT_NO_FATAL_FAILURE(deployment.init(deployment_config_()));
     auto& real = *deployment.real.client;
     auto& dummy = deployment.dummy;
-    auto [id, context] = deployment.GetDummyContext(2);
+    auto [id, context] = deployment.get_dummy_context(2);
     ASSERT_NE(context, nullptr);
-    auto service = RealClientTestHelper::NativeClient(real);
+    auto service = RealClientTestHelper::native_client(real);
     auto engine = service->transfer_engine_;
     auto* pool = ShmAddress(*context, 0);
     ASSERT_NE(pool, nullptr);
     MunmapFailure fault;
-    ASSERT_NO_FATAL_FAILURE(fault.Inject(*context, 1));
+    ASSERT_NO_FATAL_FAILURE(fault.inject(*context, 1));
 
-    ASSERT_EQ(dummy.tearDownAll(), toInt(ErrorCode::INTERNAL_ERROR));
+    ASSERT_EQ(dummy.tear_down_all(), ToInt(ErrorCode::INTERNAL_ERROR));
     EXPECT_FALSE(dummy.is_initialized());
     EXPECT_EQ(real.ping(id).value().mapped_shm_count, 0u);
     ExpectRegistration(*engine, pool, 0);
     ExpectRegistration(*engine, fault.address, 0);
-    EXPECT_TRUE(RealClientTestHelper::ShmMappingsEmpty(*context));
-    EXPECT_EQ(RealClientTestHelper::FindShmContext(real, id), nullptr);
-    ASSERT_NO_FATAL_FAILURE(fault.Restore(real));
+    EXPECT_TRUE(RealClientTestHelper::shm_mappings_empty(*context));
+    EXPECT_EQ(RealClientTestHelper::find_shm_context(real, id), nullptr);
+    ASSERT_NO_FATAL_FAILURE(fault.restore(real));
     // Dummy close is terminal. A second call must not retry the RPC.
-    EXPECT_EQ(dummy.tearDownAll(), 0);
+    EXPECT_EQ(dummy.tear_down_all(), 0);
     ASSERT_EQ(QuarantineSize(real), 1u);
     // Real only needs munmap. Calling TE again would fail here.
     service->transfer_engine_.reset();
@@ -1401,31 +1416,31 @@ TEST_F(RealClientDeploymentTest, DummyCloseReportsFailureAndRealRetriesUnmap) {
 
 TEST_F(RealClientDeploymentTest, DummyRemountsWhileOldPoolIsQuarantined) {
     DummyDeployment deployment;
-    ASSERT_NO_FATAL_FAILURE(deployment.Init(DeploymentConfig()));
+    ASSERT_NO_FATAL_FAILURE(deployment.init(deployment_config_()));
     auto& real = *deployment.real.client;
     auto& dummy = deployment.dummy;
-    auto [id, old] = deployment.GetDummyContext(2);
+    auto [id, old] = deployment.get_dummy_context(2);
     ASSERT_NE(old, nullptr);
     MunmapFailure fault;
-    ASSERT_NO_FATAL_FAILURE(fault.Inject(*old, 0));
+    ASSERT_NO_FATAL_FAILURE(fault.inject(*old, 0));
     // Invoke the same group removal as the expiry monitor, without stopping
     // Dummy. Keep the old mapping alive across the actual heartbeat replay.
     auto removed = real.unmap_shm_internal(id);
     ASSERT_FALSE(removed);
     EXPECT_EQ(removed.error(), ErrorCode::INTERNAL_ERROR);
-    EXPECT_TRUE(RealClientTestHelper::ShmMappingsEmpty(*old));
-    ASSERT_NO_FATAL_FAILURE(fault.Restore(real));
+    EXPECT_TRUE(RealClientTestHelper::shm_mappings_empty(*old));
+    ASSERT_NO_FATAL_FAILURE(fault.restore(real));
 
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(8);
     void* new_pool = nullptr;
     while (std::chrono::steady_clock::now() < deadline) {
-        auto current = RealClientTestHelper::FindShmContext(real, id);
+        auto current = RealClientTestHelper::find_shm_context(real, id);
         if (current && current != old) {
-            SharedMutexLocker lock(&current->mutex_, shared_lock);
-            if (current->mapped_shms_.size() == 2 &&
-                current->client_buffer_allocator_) {
-                new_pool = current->client_buffer_allocator_->getBase();
+            SharedMutexLocker lock(&current->mutex, SHARED_LOCK);
+            if (current->mapped_shms.size() == 2 &&
+                current->client_buffer_allocator) {
+                new_pool = current->client_buffer_allocator->get_base();
                 break;
             }
         }
@@ -1435,13 +1450,13 @@ TEST_F(RealClientDeploymentTest, DummyRemountsWhileOldPoolIsQuarantined) {
     ASSERT_NE(new_pool, fault.address);
     const std::string value = "remounted";
     auto write = [&] {
-        return dummy.put("remount", value, LocalWriteConfig());
+        return dummy.put("remount", value, local_write_config_());
     };
     std::future<int> result;
     {
         // Neither lookup nor a normal write may need the quarantine lock.
-        MutexLocker lock(&RealClientTestHelper::QuarantineMutex(real));
-        EXPECT_EQ(RealClientTestHelper::QuarantinedShms(real).size(), 1u);
+        MutexLocker lock(&RealClientTestHelper::quarantine_mutex(real));
+        EXPECT_EQ(RealClientTestHelper::quarantined_shms(real).size(), 1u);
         result = std::async(std::launch::async, write);
         EXPECT_EQ(result.wait_for(std::chrono::seconds(5)),
                   std::future_status::ready);
@@ -1449,65 +1464,65 @@ TEST_F(RealClientDeploymentTest, DummyRemountsWhileOldPoolIsQuarantined) {
     ASSERT_EQ(result.get(), 0);
     ASSERT_EQ(dummy.unregister_buffer(deployment.host_buffer), 0);
     EXPECT_EQ(QuarantineSize(real), 0u);
-    auto service = RealClientTestHelper::NativeClient(real);
+    auto service = RealClientTestHelper::native_client(real);
     ExpectRegistration(*service->transfer_engine_, new_pool, fault.length);
-    EXPECT_EQ(dummy.put("after_retry", value, LocalWriteConfig()), 0);
+    EXPECT_EQ(dummy.put("after_retry", value, local_write_config_()), 0);
 }
 
 TEST_F(RealClientDeploymentTest, PendingShmDoesNotFailAnotherClientCleanup) {
     SharedFile file;
-    ASSERT_NO_FATAL_FAILURE(file.Init());
+    ASSERT_NO_FATAL_FAILURE(file.init());
     ClientOwner owner;
     auto& real = *owner.client;
-    ASSERT_EQ(real.setup(DeploymentConfig()), 0);
+    ASSERT_EQ(real.setup(deployment_config_()), 0);
     TestMapping first{0x100000}, other{0x200000};
-    ASSERT_NO_FATAL_FAILURE(first.Map(real, file));
-    ASSERT_NO_FATAL_FAILURE(other.Map(real, file));
+    ASSERT_NO_FATAL_FAILURE(first.map(real, file));
+    ASSERT_NO_FATAL_FAILURE(other.map(real, file));
     MunmapFailure fault;
-    ASSERT_NO_FATAL_FAILURE(fault.Inject(*first.context, 0));
+    ASSERT_NO_FATAL_FAILURE(fault.inject(*first.context, 0));
     ASSERT_FALSE(real.unmap_shm_internal(first.id));
 
     // An unrelated request retries the old segment, which still fails.
     ASSERT_TRUE(real.unregister_shm_buffer_internal(other.base, other.id));
-    ASSERT_NO_FATAL_FAILURE(fault.Restore(real));
+    ASSERT_NO_FATAL_FAILURE(fault.restore(real));
     ASSERT_TRUE(real.unmap_shm_internal(other.id));
     EXPECT_EQ(QuarantineSize(real), 0u);
 }
 
 TEST_F(RealClientDeploymentTest, ShmCloseRetriesEarlierUnregisterFailure) {
     SharedFile file;
-    ASSERT_NO_FATAL_FAILURE(file.Init());
+    ASSERT_NO_FATAL_FAILURE(file.init());
     ClientOwner owner;
     auto& real = *owner.client;
-    auto config = DeploymentConfig();
+    auto config = deployment_config_();
     ASSERT_NO_FATAL_FAILURE(BorrowTcpEngine(config));
     ASSERT_EQ(real.setup(config), 0);
     TestMapping pool{0x100000};
-    ASSERT_NO_FATAL_FAILURE(pool.Map(real, file, true));
+    ASSERT_NO_FATAL_FAILURE(pool.map(real, file, true));
     auto* address = pool.address;
-    auto service = RealClientTestHelper::NativeClient(real);
+    auto service = RealClientTestHelper::native_client(real);
     service->transfer_engine_.reset();
     auto result = real.unmap_shm_internal(pool.id);
     service->transfer_engine_ = config.transfer_engine;
     ASSERT_FALSE(result);
     EXPECT_EQ(result.error(), ErrorCode::INTERNAL_ERROR);
-    EXPECT_EQ(RealClientTestHelper::FindShmContext(real, pool.id), nullptr);
+    EXPECT_EQ(RealClientTestHelper::find_shm_context(real, pool.id), nullptr);
     EXPECT_EQ(real.ping(pool.id).value().mapped_shm_count, 0u);
     std::weak_ptr<RealClientTestHelper::ShmContext> old = pool.context;
     pool.context.reset();
     EXPECT_TRUE(old.expired());
 
     // Recreate the same pool while its old registration is quarantined.
-    ASSERT_NO_FATAL_FAILURE(pool.Map(real, file, true));
+    ASSERT_NO_FATAL_FAILURE(pool.map(real, file, true));
     ASSERT_NE(pool.address, address);
     EXPECT_EQ(real.ping(pool.id).value().mapped_shm_count, 1u);
-    ExpectRegistration(*config.transfer_engine, address, SharedFile::kSize);
+    ExpectRegistration(*config.transfer_engine, address, SharedFile::TEST_SIZE);
     ExpectRegistration(*config.transfer_engine, pool.address,
-                       SharedFile::kSize);
+                       SharedFile::TEST_SIZE);
 
     std::weak_ptr<ClientServiceImpl> lifetime = service;
     service.reset();
-    ASSERT_EQ(real.tearDownAll(), 0);
+    ASSERT_EQ(real.tear_down_all(), 0);
     EXPECT_TRUE(lifetime.expired());
     ExpectRegistration(*config.transfer_engine, address, 0);
     ExpectRegistration(*config.transfer_engine, pool.address, 0);
@@ -1515,93 +1530,95 @@ TEST_F(RealClientDeploymentTest, ShmCloseRetriesEarlierUnregisterFailure) {
 
 TEST_F(RealClientDeploymentTest, ShmCloseFailureDoesNotKeepServiceAlive) {
     SharedFile file;
-    ASSERT_NO_FATAL_FAILURE(file.Init());
-    auto config = DeploymentConfig();
+    ASSERT_NO_FATAL_FAILURE(file.init());
+    auto config = deployment_config_();
     config.local_buffer_size = 0;
     ASSERT_NO_FATAL_FAILURE(BorrowTcpEngine(config));
     auto real = RealClient::create();
     ASSERT_TRUE(real->setup_internal(config, true, 2, 0));
     TestMapping mapping{0x100000};
-    ASSERT_NO_FATAL_FAILURE(mapping.Map(*real, file));
+    ASSERT_NO_FATAL_FAILURE(mapping.map(*real, file));
     auto* address = mapping.address;
     mapping.context.reset();
 
     // Simulate a failed unregister on the final pass. The test owns the
     // borrowed engine and must release the retained mapping after teardown.
-    auto service = RealClientTestHelper::NativeClient(*real);
+    auto service = RealClientTestHelper::native_client(*real);
     std::weak_ptr<ClientServiceImpl> lifetime = service;
     service->transfer_engine_.reset();
-    const int result = real->tearDownAll();
+    const int result = real->tear_down_all();
     service->transfer_engine_ = config.transfer_engine;
     service.reset();
-    EXPECT_EQ(result, toInt(ErrorCode::INTERNAL_ERROR));
+    EXPECT_EQ(result, ToInt(ErrorCode::INTERNAL_ERROR));
     EXPECT_TRUE(lifetime.expired());
     EXPECT_FALSE(real->is_initialized());
     EXPECT_FALSE(real->unmap_shm_internal(mapping.id));
-    EXPECT_EQ(real->wait_dummy_rpc_server(), toInt(ErrorCode::INTERNAL_ERROR));
+    EXPECT_EQ(real->wait_dummy_rpc_server(), ToInt(ErrorCode::INTERNAL_ERROR));
     real.reset();
 
-    ExpectRegistration(*config.transfer_engine, address, SharedFile::kSize);
+    ExpectRegistration(*config.transfer_engine, address, SharedFile::TEST_SIZE);
     unsigned char resident;
     ASSERT_EQ(mincore(address, 1, &resident), 0);
     ASSERT_EQ(config.transfer_engine->unregisterLocalMemory(address, true), 0);
-    EXPECT_EQ(munmap(address, SharedFile::kSize), 0);
+    EXPECT_EQ(munmap(address, SharedFile::TEST_SIZE), 0);
 }
 
 TEST_F(RealClientDeploymentTest, RealAndDummyRespectLogicalShmBounds) {
     DummyDeployment deployment;
-    ASSERT_NO_FATAL_FAILURE(deployment.Init(DeploymentConfig()));
+    ASSERT_NO_FATAL_FAILURE(deployment.init(deployment_config_()));
     auto& dummy = deployment.dummy;
     auto& real = *deployment.real.client;
-    auto native = RealClientTestHelper::NativeClient(real);
-    auto* buffer =
-        reinterpret_cast<char*>(dummy.alloc_from_mem_pool(SharedFile::kSize));
+    auto native = RealClientTestHelper::native_client(real);
+    auto* buffer = reinterpret_cast<char*>(
+        dummy.alloc_from_mem_pool(SharedFile::TEST_SIZE));
     ASSERT_NE(buffer, nullptr);
-    auto shm = ShmHelper::getInstance()->get_shm(buffer);
+    auto shm = ShmHelper::get_instance()->get_shm(buffer);
     ASSERT_NE(shm, nullptr);
     // Also exercise the padding checks on hosts with regular pages only.
-    constexpr size_t requested = 3073;
-    shm->requested_size = requested;
-    EXPECT_EQ(ShmHelper::getInstance()->get_shm(buffer + requested), nullptr);
-    EXPECT_NE(dummy.register_buffer(buffer, requested - 1), 0);
-    EXPECT_NE(dummy.register_buffer(buffer, requested + 1), 0);
-    EXPECT_NE(dummy.register_buffer(buffer + 1, requested), 0);
+    constexpr size_t REQUESTED_BYTES = 3073;
+    shm->requested_size = REQUESTED_BYTES;
+    EXPECT_EQ(ShmHelper::get_instance()->get_shm(buffer + REQUESTED_BYTES),
+              nullptr);
+    EXPECT_NE(dummy.register_buffer(buffer, REQUESTED_BYTES - 1), 0);
+    EXPECT_NE(dummy.register_buffer(buffer, REQUESTED_BYTES + 1), 0);
+    EXPECT_NE(dummy.register_buffer(buffer + 1, REQUESTED_BYTES), 0);
     EXPECT_NE(dummy.register_buffer(buffer, SIZE_MAX), 0);
-    for (const auto size : {requested, shm->size}) {
+    for (const auto size : {REQUESTED_BYTES, shm->size}) {
         ASSERT_EQ(dummy.register_buffer(buffer, size), 0);
         EXPECT_NE(dummy.unregister_buffer(buffer + 1), 0);
         ASSERT_EQ(dummy.unregister_buffer(buffer), 0);
     }
 
-    const int invalid = toInt(ErrorCode::INVALID_PARAMS);
+    const int invalid = ToInt(ErrorCode::INVALID_PARAMS);
     EXPECT_EQ(real.register_buffer(buffer, 0), invalid);
-    EXPECT_EQ(real.register_buffer(buffer, requested + 1), invalid);
-    EXPECT_EQ(real.register_buffer(buffer + requested, 1), invalid);
-    EXPECT_EQ(real.register_buffer(buffer + 1, requested), invalid);
+    EXPECT_EQ(real.register_buffer(buffer, REQUESTED_BYTES + 1), invalid);
+    EXPECT_EQ(real.register_buffer(buffer + REQUESTED_BYTES, 1), invalid);
+    EXPECT_EQ(real.register_buffer(buffer + 1, REQUESTED_BYTES), invalid);
     // A shorter registration at the base still starts at the same address.
-    for (const auto length : {requested, requested / 2}) {
+    for (const auto length : {REQUESTED_BYTES, REQUESTED_BYTES / 2}) {
         ASSERT_EQ(real.register_buffer(buffer, length), 0);
         const auto expected =
-            ShmHelper::getInstance()->is_hugepage() ? shm->size : length;
+            ShmHelper::get_instance()->is_hugepage() ? shm->size : length;
         ExpectRegistration(*native->transfer_engine_, buffer, expected);
         ASSERT_EQ(real.unregister_buffer(buffer), 0);
         ExpectRegistration(*native->transfer_engine_, buffer, 0);
     }
     // An interior registration keeps both its own address and its length.
-    ASSERT_EQ(real.register_buffer(buffer + 1, requested - 1), 0);
-    ExpectRegistration(*native->transfer_engine_, buffer + 1, requested - 1);
+    ASSERT_EQ(real.register_buffer(buffer + 1, REQUESTED_BYTES - 1), 0);
+    ExpectRegistration(*native->transfer_engine_, buffer + 1,
+                       REQUESTED_BYTES - 1);
     EXPECT_EQ(real.unregister_buffer(buffer + 1), 0);
     ExpectRegistration(*native->transfer_engine_, buffer + 1, 0);
 }
 
 TEST_F(RealClientDeploymentTest, FailedLocalPoolRegistrationRejectsSetup) {
-    auto config = DeploymentConfig();
+    auto config = deployment_config_();
     ASSERT_NO_FATAL_FAILURE(BorrowTcpEngine(config));
     {
         P2PClientService service(config.metadata_connstring, 0, false, {},
                                  false);
-        ASSERT_TRUE(service.local_inflight_tracker_.Close());
-        EXPECT_EQ(service.Init(config), ErrorCode::SHUTTING_DOWN);
+        ASSERT_TRUE(service.local_inflight_tracker_.close());
+        EXPECT_EQ(service.init(config), ErrorCode::SHUTTING_DOWN);
         EXPECT_EQ(service.local_buffer_allocator_, nullptr);
     }
     // The borrowed engine remains usable after the failed setup.
@@ -1610,43 +1627,43 @@ TEST_F(RealClientDeploymentTest, FailedLocalPoolRegistrationRejectsSetup) {
 }
 
 TEST_F(RealClientDeploymentTest, IpcRecoveryAndClose) {
-    CheckIpcRecovery(DeploymentConfig(), LocalWriteConfig());
+    CheckIpcRecovery(deployment_config_(), local_write_config_());
 }
 
 TEST_F(RealClientDeploymentTest, UnmapWaitsForContext) {
-    PausedReadMaster master(master_.GetWrapped());
-    ASSERT_TRUE(master.Start());
-    auto config = DeploymentConfig();
-    config.master_server_entry = master.Address();
-    CheckUnmapWaitsForContext(config, LocalWriteConfig(), master);
+    PausedReadMaster master(master_.get_wrapped());
+    ASSERT_TRUE(master.start());
+    auto config = deployment_config_();
+    config.master_server_entry = master.address();
+    CheckUnmapWaitsForContext(config, local_write_config_(), master);
 }
 
 TEST_F(RealClientDeploymentTest, DeploymentModeIsIndependentOfReadiness) {
-    constexpr auto expected_mode = DeploymentMode::P2P;
+    constexpr auto EXPECTED_MODE = DeploymentMode::P2P;
     ClientOwner owner;
-    EXPECT_EQ(owner.client->deployment_mode(), expected_mode);
+    EXPECT_EQ(owner.client->get_deployment_mode(), EXPECTED_MODE);
     EXPECT_FALSE(owner.client->is_initialized());
     auto readiness = owner.client->service_ready_internal();
     ASSERT_FALSE(readiness);
     EXPECT_EQ(readiness.error(), ErrorCode::INTERNAL_ERROR);
-    const auto dummy_id = generate_uuid();
+    const auto dummy_id = GenerateUuid();
     auto ping = owner.client->ping(dummy_id);
     ASSERT_FALSE(ping);
     EXPECT_EQ(ping.error(), ErrorCode::INTERNAL_ERROR);
 
-    ASSERT_EQ(owner.client->setup(DeploymentConfig()), 0);
-    EXPECT_EQ(owner.client->deployment_mode(), expected_mode);
+    ASSERT_EQ(owner.client->setup(deployment_config_()), 0);
+    EXPECT_EQ(owner.client->get_deployment_mode(), EXPECTED_MODE);
     EXPECT_TRUE(owner.client->is_initialized());
     readiness = owner.client->service_ready_internal();
     ASSERT_TRUE(readiness);
-    EXPECT_EQ(readiness.value(), expected_mode);
+    EXPECT_EQ(readiness.value(), EXPECTED_MODE);
     ping = owner.client->ping(dummy_id);
     ASSERT_TRUE(ping);
     EXPECT_EQ(ping->status, DummyClientStatus::HEALTH);
     EXPECT_EQ(ping->mapped_shm_count, 0u);
 
-    EXPECT_EQ(owner.client->tearDownAll(), 0);
-    EXPECT_EQ(owner.client->deployment_mode(), expected_mode);
+    EXPECT_EQ(owner.client->tear_down_all(), 0);
+    EXPECT_EQ(owner.client->get_deployment_mode(), EXPECTED_MODE);
     EXPECT_FALSE(owner.client->is_initialized());
     readiness = owner.client->service_ready_internal();
     ASSERT_FALSE(readiness);
@@ -1655,19 +1672,19 @@ TEST_F(RealClientDeploymentTest, DeploymentModeIsIndependentOfReadiness) {
     ASSERT_FALSE(ping);
     EXPECT_EQ(ping.error(), ErrorCode::SHUTTING_DOWN);
     // Repeated close after completion is covered here.
-    EXPECT_EQ(owner.client->tearDownAll(), 0);
+    EXPECT_EQ(owner.client->tear_down_all(), 0);
 }
 
 namespace {
 
 void CheckIpcStop(ClientConfig config, bool connect_peer,
                   bool partial_request) {
-    const auto id = generate_uuid();
+    const auto id = GenerateUuid();
     config.ipc_socket_path =
         "ipc_stop_" + std::to_string(getpid()) + "_" + std::to_string(id.first);
     ClientOwner owner;
     ASSERT_EQ(owner.client->setup(config), 0);
-    ASSERT_TRUE(RealClientTestHelper::IpcThreadJoinable(*owner.client));
+    ASSERT_TRUE(RealClientTestHelper::ipc_thread_joinable(*owner.client));
     Socket peer(connect_peer ? ConnectIpc(config.ipc_socket_path) : -1);
     if (connect_peer) ASSERT_GE(peer.fd, 0);
     if (partial_request) {
@@ -1678,7 +1695,7 @@ void CheckIpcStop(ClientConfig config, bool connect_peer,
     // This covers the shutdown outcome with an idle/partial peer. Socket
     // connect/send completion does not prove the worker has entered recvmsg.
     auto closed = std::async(std::launch::async,
-                             [&] { return owner.client->tearDownAll(); });
+                             [&] { return owner.client->tear_down_all(); });
     // Allow time for native/monitor shutdown and thread scheduling. The
     // transport suite separately checks the active connection wakeup.
     const auto status = closed.wait_for(std::chrono::seconds(15));
@@ -1688,7 +1705,7 @@ void CheckIpcStop(ClientConfig config, bool connect_peer,
         EXPECT_EQ(shutdown(peer.fd, SHUT_RDWR), 0);
     }
     EXPECT_EQ(closed.get(), 0);
-    EXPECT_FALSE(RealClientTestHelper::IpcThreadJoinable(*owner.client));
+    EXPECT_FALSE(RealClientTestHelper::ipc_thread_joinable(*owner.client));
     EXPECT_FALSE(owner.client->is_initialized());
     // The closed object stays alive while a fresh one reuses the IPC name.
     ClientOwner recovered;
@@ -1705,16 +1722,17 @@ class PausedDummyRead {
           after_native_(after_native),
           released_(release.get_future()) {}
 
-    int64_t Read() {
-        if (!after_native_) Pause();
+    int64_t read() {
+        if (!after_native_) pause_();
         auto result = client_.batch_get_into_dummy_helper(
-            {"drain_key"}, {0x100000}, {SharedFile::kSize}, std::nullopt, id_);
-        if (after_native_) Pause();
+            {"drain_key"}, {0x100000}, {SharedFile::TEST_SIZE}, std::nullopt,
+            id_);
+        if (after_native_) pause_();
         EXPECT_EQ(result.size(), 1);
-        int64_t value = toInt(ErrorCode::INTERNAL_ERROR);
+        int64_t value = ToInt(ErrorCode::INTERNAL_ERROR);
         if (result.size() == 1) {
             value = result.front() ? *result.front()
-                                   : toInt(result.front().error());
+                                   : ToInt(result.front().error());
         } else {
             LOG(ERROR) << "Dummy drain read returned " << result.size()
                        << " results for one key";
@@ -1728,7 +1746,7 @@ class PausedDummyRead {
     std::promise<int64_t> finished;
 
    private:
-    void Pause() {
+    void pause_() {
         reached.set_value();
         released_.wait();
     }
@@ -1741,10 +1759,10 @@ class PausedDummyRead {
 void CheckDummyRpcDrain(ClientConfig config, const WriteConfig& write_config,
                         bool after_native) {
     SharedFile file;
-    ASSERT_NO_FATAL_FAILURE(file.Init());
+    ASSERT_NO_FATAL_FAILURE(file.init());
     SharedFile local_buffer;
-    ASSERT_NO_FATAL_FAILURE(local_buffer.Init());
-    const auto id = generate_uuid();
+    ASSERT_NO_FATAL_FAILURE(local_buffer.init());
+    const auto id = GenerateUuid();
     config.ipc_socket_path = "ipc_drain_" + std::to_string(getpid()) + "_" +
                              std::to_string(id.first);
     ClientOwner owner;
@@ -1755,36 +1773,36 @@ void CheckDummyRpcDrain(ClientConfig config, const WriteConfig& write_config,
                                         local_buffer.fd(), id, 0x200000, true));
     const std::string value = "drain the complete Dummy handler";
     ASSERT_EQ(owner.client->put("drain_key", value, write_config), 0);
-    auto context = RealClientTestHelper::FindShmContext(*owner.client, id);
-    // Retain the native object: close must call Stop(), not rely on
+    auto context = RealClientTestHelper::find_shm_context(*owner.client, id);
+    // Retain the native object: close must call stop(), not rely on
     // destruction.
     ASSERT_NE(context, nullptr);
-    auto native = RealClientTestHelper::NativeClient(*owner.client);
+    auto native = RealClientTestHelper::native_client(*owner.client);
     std::weak_ptr<ClientServiceImpl> native_lifetime = native;
     PausedDummyRead handler(*owner.client, id, after_native);
     auto reached = handler.reached.get_future();
     auto finished = handler.finished.get_future();
-    auto exited = RealClientTestHelper::StartPausedDummyReadServer(
+    auto exited = RealClientTestHelper::start_paused_dummy_read_server(
         *owner.client, handler);
     ASSERT_FALSE(exited.hasResult());
-    const auto port = RealClientTestHelper::DummyRpcPort(*owner.client);
+    const auto port = RealClientTestHelper::dummy_rpc_port(*owner.client);
     auto response = std::async(std::launch::async, [&] {
         coro_rpc::coro_rpc_client peer;
         auto connected = async_simple::coro::syncAwait(
             peer.connect("127.0.0.1", std::to_string(port)));
         EXPECT_FALSE(connected);
         return async_simple::coro::syncAwait(
-            peer.call<&PausedDummyRead::Read>());
+            peer.call<&PausedDummyRead::read>());
     });
     const auto entered = reached.wait_for(std::chrono::seconds(5));
     if (entered != std::future_status::ready) {
         handler.release.set_value();
-        EXPECT_EQ(owner.client->tearDownAll(), 0);
+        EXPECT_EQ(owner.client->tear_down_all(), 0);
         response.get();
         FAIL() << "Dummy handler did not reach its pause point";
     }
     auto closed = std::async(std::launch::async,
-                             [&] { return owner.client->tearDownAll(); });
+                             [&] { return owner.client->tear_down_all(); });
     EXPECT_EQ(closed.wait_for(std::chrono::milliseconds(100)),
               std::future_status::timeout);
     // Acceptor shutdown happens after native Stop has completed.
@@ -1795,16 +1813,17 @@ void CheckDummyRpcDrain(ClientConfig config, const WriteConfig& write_config,
         std::this_thread::yield();
     }
     EXPECT_TRUE(exited.hasResult());
-    auto late = native->IsExist("late");
+    auto late = native->is_exist("late");
     EXPECT_FALSE(late);
     if (!late) EXPECT_EQ(late.error(), ErrorCode::SHUTTING_DOWN);
     // Dummy SHM must survive native Stop until the complete handler exits.
-    EXPECT_EQ(RealClientTestHelper::FindShmContext(*owner.client, id), context);
+    EXPECT_EQ(RealClientTestHelper::find_shm_context(*owner.client, id),
+              context);
     {
-        SharedMutexLocker lock(&context->mutex_, shared_lock);
-        EXPECT_EQ(context->mapped_shms_.size(), 2);
-        EXPECT_NE(context->client_buffer_allocator_, nullptr);
-        EXPECT_NE(context->client_buffer_allocator_,
+        SharedMutexLocker lock(&context->mutex, SHARED_LOCK);
+        EXPECT_EQ(context->mapped_shms.size(), 2);
+        EXPECT_NE(context->client_buffer_allocator, nullptr);
+        EXPECT_NE(context->client_buffer_allocator,
                   native->local_buffer_allocator_);
     }
     // Exercise the common rejection matrix once; both cases keep their own
@@ -1818,7 +1837,8 @@ void CheckDummyRpcDrain(ClientConfig config, const WriteConfig& write_config,
                     EXPECT_EQ(result.error(), ErrorCode::SHUTTING_DOWN);
                 }
             };
-            EXPECT_NE(owner.client->deployment_mode(), DeploymentMode::UNKNOWN);
+            EXPECT_NE(owner.client->get_deployment_mode(),
+                      DeploymentMode::UNKNOWN);
             EXPECT_FALSE(owner.client->is_initialized());
             expect_shutdown(owner.client->service_ready_internal());
             expect_shutdown(owner.client->unmap_shm_internal(id));
@@ -1826,11 +1846,11 @@ void CheckDummyRpcDrain(ClientConfig config, const WriteConfig& write_config,
             ASSERT_EQ(fstat(file.fd(), &original), 0);
             const int rejected_fd = dup(file.fd());
             ASSERT_GE(rejected_fd, 0);
-            expect_shutdown(RealClientTestHelper::MapShm(
-                *owner.client, rejected_fd, 0x100000, SharedFile::kSize, false,
-                id));
+            expect_shutdown(RealClientTestHelper::map_shm(
+                *owner.client, rejected_fd, 0x100000, SharedFile::TEST_SIZE,
+                false, id));
             ExpectFdConsumed(rejected_fd, original);
-            EXPECT_EQ(RealClientTestHelper::FindShmContext(*owner.client, id),
+            EXPECT_EQ(RealClientTestHelper::find_shm_context(*owner.client, id),
                       context);
 
             const std::span<const char> payload(value.data(), value.size());
@@ -1846,19 +1866,19 @@ void CheckDummyRpcDrain(ClientConfig config, const WriteConfig& write_config,
             EXPECT_EQ(late_writes.size(), 1);
             for (const auto& result : late_writes) expect_shutdown(result);
             auto late_reads = owner.client->batch_get_into_dummy_helper(
-                {"drain_key"}, {0x100000}, {SharedFile::kSize}, std::nullopt,
-                id);
+                {"drain_key"}, {0x100000}, {SharedFile::TEST_SIZE},
+                std::nullopt, id);
             EXPECT_EQ(late_reads.size(), 1);
             for (const auto& result : late_reads) expect_shutdown(result);
             expect_shutdown(
                 owner.client->get_dummy_helper("drain_key", std::nullopt, id));
             {
-                SharedMutexLocker lock(&context->mutex_, shared_lock);
-                if (context->client_buffer_allocator_) {
+                SharedMutexLocker lock(&context->mutex, SHARED_LOCK);
+                if (context->client_buffer_allocator) {
                     // All temporary write buffers must have been returned.
                     auto whole_pool =
-                        context->client_buffer_allocator_->allocate(
-                            SharedFile::kSize);
+                        context->client_buffer_allocator->allocate(
+                            SharedFile::TEST_SIZE);
                     EXPECT_TRUE(whole_pool.has_value());
                 }
             }
@@ -1878,14 +1898,16 @@ void CheckDummyRpcDrain(ClientConfig config, const WriteConfig& write_config,
         EXPECT_EQ(std::string(static_cast<char*>(file.data), value.size()),
                   value);
     } else {
-        EXPECT_EQ(finished.get(), toInt(ErrorCode::SHUTTING_DOWN));
-        EXPECT_EQ(std::string(static_cast<char*>(file.data), SharedFile::kSize),
-                  std::string(SharedFile::kSize, 0x5a));
+        EXPECT_EQ(finished.get(), ToInt(ErrorCode::SHUTTING_DOWN));
+        EXPECT_EQ(
+            std::string(static_cast<char*>(file.data), SharedFile::TEST_SIZE),
+            std::string(SharedFile::TEST_SIZE, 0x5a));
     }
     EXPECT_TRUE(native_lifetime.expired());
-    EXPECT_TRUE(context->mapped_shms_.empty());
-    EXPECT_EQ(context->client_buffer_allocator_, nullptr);
-    EXPECT_EQ(RealClientTestHelper::FindShmContext(*owner.client, id), nullptr);
+    EXPECT_TRUE(context->mapped_shms.empty());
+    EXPECT_EQ(context->client_buffer_allocator, nullptr);
+    EXPECT_EQ(RealClientTestHelper::find_shm_context(*owner.client, id),
+              nullptr);
     if (!after_native) {
         auto ping = owner.client->ping(id);
         EXPECT_FALSE(ping);
@@ -1897,29 +1919,29 @@ void CheckDummyRpcDrain(ClientConfig config, const WriteConfig& write_config,
 
 TEST_F(RealClientDeploymentTest, ByteBatchFailureReleasesAllTemporaryBuffers) {
     ClientOwner owner;
-    auto config = DeploymentConfig();
+    auto config = deployment_config_();
     config.enable_metric_collection = true;
     auto& real = *owner.client;
     ASSERT_EQ(real.setup(config), 0);
-    auto service = RealClientTestHelper::NativeClient(real);
+    auto service = RealClientTestHelper::native_client(real);
     ASSERT_NE(service, nullptr);
-    ASSERT_NE(service->GetMetrics(), nullptr);
-    auto& metrics = service->GetMetrics()->total_request;
-    const auto local = LocalWriteConfig();
+    ASSERT_NE(service->get_metrics(), nullptr);
+    auto& metrics = service->get_metrics()->total_request;
+    const auto local = local_write_config_();
     const std::string full(config.local_buffer_size, 'a');
     const std::string next = "second value";
     const std::vector<std::string> keys{"first", "second"};
     const auto before = metrics.put_requests.value();
     EXPECT_EQ(real.put_batch(keys, {full, next}, local),
-              toInt(ErrorCode::INVALID_PARAMS));
+              ToInt(ErrorCode::INVALID_PARAMS));
     EXPECT_EQ(metrics.inflight.value(), 0);
     EXPECT_EQ(metrics.put_requests.value(), before + 2);
-    EXPECT_EQ(real.batchIsExist(keys), std::vector<int>(2, 0));
+    EXPECT_EQ(real.batch_is_exist(keys), std::vector<int>(2, 0));
     const auto& pool = service->local_buffer_allocator_;
     ASSERT_NE(pool, nullptr);
     EXPECT_TRUE(pool->allocate(pool->size()).has_value());
     ASSERT_EQ(real.put_parts("merged", {next, next}, local), 0);
-    auto result = service->Get("merged");
+    auto result = service->get("merged");
     ASSERT_TRUE(result);
     EXPECT_EQ(
         std::string(static_cast<char*>((*result)->ptr()), (*result)->size()),
@@ -1929,10 +1951,10 @@ TEST_F(RealClientDeploymentTest, ByteBatchFailureReleasesAllTemporaryBuffers) {
 
 TEST_F(RealClientDeploymentTest, BatchPutConcatenatesVariableLengthParts) {
     ClientOwner owner;
-    auto config = DeploymentConfig();
+    auto config = deployment_config_();
     config.start_local_only = true;
     ASSERT_EQ(owner.client->setup(config), 0);
-    auto service = RealClientTestHelper::NativeClient(*owner.client);
+    auto service = RealClientTestHelper::native_client(*owner.client);
     ASSERT_NE(service, nullptr);
 
     const std::string a = "one", b("t\0wo", 4), c = "three";
@@ -1940,7 +1962,7 @@ TEST_F(RealClientDeploymentTest, BatchPutConcatenatesVariableLengthParts) {
     const std::span<const char> second[] = {b};
     const ClientServiceImpl::ValueParts values[] = {first, second};
     auto writes =
-        service->BatchPut({"first", "second"}, values, LocalWriteConfig());
+        service->batch_put({"first", "second"}, values, local_write_config_());
     ASSERT_EQ(writes.size(), 2u);
     ASSERT_TRUE(writes[0]);
     ASSERT_TRUE(writes[1]);
@@ -1957,7 +1979,7 @@ TEST_F(RealClientDeploymentTest, BatchPutConcatenatesVariableLengthParts) {
 
 TEST_F(RealClientDeploymentTest, MetadataBatchAbortsOnAllocationFailure) {
     ClientOwner owner;
-    auto config = DeploymentConfig();
+    auto config = deployment_config_();
     config.start_local_only = true;
     config.enable_metric_collection = true;
     auto& real = *owner.client;
@@ -1968,18 +1990,18 @@ TEST_F(RealClientDeploymentTest, MetadataBatchAbortsOnAllocationFailure) {
     const std::string value = "data";
     // The second value fits by itself but not while the first is held.
     const std::string too_big(config.local_buffer_size - header.size(), 'x');
-    const auto local = LocalWriteConfig();
+    const auto local = local_write_config_();
     auto results = real.batch_put_with_metadata(
         keys, {header, header, header},
         {value, too_big, std::span<const char>{}}, local);
     EXPECT_EQ(results,
-              std::vector<int>(keys.size(), toInt(ErrorCode::INVALID_PARAMS)));
-    EXPECT_EQ(real.batchIsExist(keys), std::vector<int>(keys.size(), 0));
+              std::vector<int>(keys.size(), ToInt(ErrorCode::INVALID_PARAMS)));
+    EXPECT_EQ(real.batch_is_exist(keys), std::vector<int>(keys.size(), 0));
     {
-        auto service = RealClientTestHelper::NativeClient(real);
+        auto service = RealClientTestHelper::native_client(real);
         ASSERT_NE(service, nullptr);
-        ASSERT_NE(service->GetMetrics(), nullptr);
-        auto& metrics = service->GetMetrics()->total_request;
+        ASSERT_NE(service->get_metrics(), nullptr);
+        auto& metrics = service->get_metrics()->total_request;
         EXPECT_EQ(metrics.put_requests.value(), 3);
         EXPECT_EQ(metrics.put_failures.value(), 3);
         EXPECT_EQ(metrics.put_bytes.value(), 0);
@@ -1989,13 +2011,13 @@ TEST_F(RealClientDeploymentTest, MetadataBatchAbortsOnAllocationFailure) {
         ASSERT_TRUE(held);
         EXPECT_EQ(
             real.batch_put_with_metadata({"blocked"}, {header}, {value}, local),
-            std::vector<int>{toInt(ErrorCode::INVALID_PARAMS)});
+            std::vector<int>{ToInt(ErrorCode::INVALID_PARAMS)});
         EXPECT_EQ(metrics.put_requests.value(), 4);
         EXPECT_EQ(metrics.put_failures.value(), 4);
         EXPECT_EQ(metrics.put_bytes.value(), 0);
         EXPECT_EQ(metrics.inflight.value(), 0);
     }
-    EXPECT_EQ(real.isExist("blocked"), 0);
+    EXPECT_EQ(real.is_exist("blocked"), 0);
     // Retry a valid batch after the failed allocations have been released.
     const std::vector<std::string> retry_keys{keys[0], keys[2]};
     results = real.batch_put_with_metadata(
@@ -2012,25 +2034,25 @@ TEST_F(RealClientDeploymentTest, MetadataBatchAbortsOnAllocationFailure) {
         std::string(static_cast<char*>(reads[1]->ptr()), reads[1]->size()),
         header);
 
-    ASSERT_EQ(real.tearDownAll(), 0);
+    ASSERT_EQ(real.tear_down_all(), 0);
     EXPECT_EQ(real.batch_put_with_metadata({"late"}, {header}, {value}, local),
-              std::vector<int>{toInt(ErrorCode::SHUTTING_DOWN)});
+              std::vector<int>{ToInt(ErrorCode::SHUTTING_DOWN)});
 }
 
 TEST_F(RealClientDeploymentTest, DummyBytesUseShmWhenTheRealPoolIsFull) {
     SharedFile file;
-    ASSERT_NO_FATAL_FAILURE(file.Init());
-    const auto id = generate_uuid();
+    ASSERT_NO_FATAL_FAILURE(file.init());
+    const auto id = GenerateUuid();
     ClientOwner owner;
     auto& real = *owner.client;
-    auto config = DeploymentConfig();
+    auto config = deployment_config_();
     config.start_local_only = true;
     config.ipc_socket_path = "ipc_external_pool_" + std::to_string(id.first);
     ASSERT_EQ(real.setup(config), 0);
-    constexpr uint64_t base = 0x100000;
+    constexpr uint64_t DUMMY_BASE = 0x100000;
     ASSERT_NO_FATAL_FAILURE(
-        RegisterShm(config.ipc_socket_path, file.fd(), id, base, true));
-    auto service = RealClientTestHelper::NativeClient(real);
+        RegisterShm(config.ipc_socket_path, file.fd(), id, DUMMY_BASE, true));
+    auto service = RealClientTestHelper::native_client(real);
     ASSERT_NE(service, nullptr);
     const auto& pool = service->local_buffer_allocator_;
     ASSERT_NE(pool, nullptr);
@@ -2038,8 +2060,8 @@ TEST_F(RealClientDeploymentTest, DummyBytesUseShmWhenTheRealPoolIsFull) {
     ASSERT_TRUE(held);
     const std::string value = "SHM data";
     const std::span<const char> bytes(value);
-    const auto local = LocalWriteConfig();
-    EXPECT_EQ(real.put("full", bytes, local), toInt(ErrorCode::INVALID_PARAMS));
+    const auto local = local_write_config_();
+    EXPECT_EQ(real.put("full", bytes, local), ToInt(ErrorCode::INVALID_PARAMS));
     ASSERT_TRUE(real.put_dummy_helper("single", bytes, local, id));
     ASSERT_TRUE(real.put_batch_dummy_helper({"batch"}, {bytes}, local, id));
     ASSERT_TRUE(
@@ -2055,7 +2077,7 @@ TEST_F(RealClientDeploymentTest, DummyBytesUseShmWhenTheRealPoolIsFull) {
     ASSERT_TRUE(batch[2]);
     ASSERT_TRUE(real.unmap_shm_internal(id));
     // Overwrite the backing file after detachment. Replies own their bytes.
-    std::memset(file.data, 0, SharedFile::kSize);
+    std::memset(file.data, 0, SharedFile::TEST_SIZE);
     EXPECT_EQ(*result, value + value);
     EXPECT_EQ(*batch[0], value);
     EXPECT_EQ(*batch[2], value);
@@ -2064,38 +2086,38 @@ TEST_F(RealClientDeploymentTest, DummyBytesUseShmWhenTheRealPoolIsFull) {
 TEST_F(RealClientDeploymentTest,
        CloseBeforeAdmissionRejectsBytesAndKeepsReadHandle) {
     ClientOwner owner;
-    auto config = DeploymentConfig();
+    auto config = deployment_config_();
     config.enable_metric_collection = true;
     auto& real = *owner.client;
     ASSERT_EQ(real.setup(config), 0);
     const std::string value = "still readable after close";
-    const auto local = LocalWriteConfig();
+    const auto local = local_write_config_();
     ASSERT_EQ(real.put("before", value, local), 0);
     auto handle = real.get_buffer("before");
     ASSERT_NE(handle, nullptr);
 
     // A caller can hold the Service reference without having entered it yet.
-    auto service = RealClientTestHelper::NativeClient(real);
+    auto service = RealClientTestHelper::native_client(real);
     ASSERT_NE(service, nullptr);
-    ASSERT_NE(service->GetMetrics(), nullptr);
-    EXPECT_EQ(service->GetMetrics()->total_request.inflight.value(), 0);
-    EXPECT_EQ(real.tearDownAll(), 0);
-    EXPECT_EQ(service->GetHealthStatus(), "STOPPED");
-    EXPECT_EQ(RealClientTestHelper::NativeClient(real), nullptr);
+    ASSERT_NE(service->get_metrics(), nullptr);
+    EXPECT_EQ(service->get_metrics()->total_request.inflight.value(), 0);
+    EXPECT_EQ(real.tear_down_all(), 0);
+    EXPECT_EQ(service->get_health_status(), "STOPPED");
+    EXPECT_EQ(RealClientTestHelper::native_client(real), nullptr);
     EXPECT_EQ(real.get_hostname(), "");
-    EXPECT_EQ(real.put("late", value, local), toInt(ErrorCode::SHUTTING_DOWN));
-    EXPECT_EQ(real.batchIsExist({"late", "before"}),
-              std::vector<int>(2, toInt(ErrorCode::SHUTTING_DOWN)));
+    EXPECT_EQ(real.put("late", value, local), ToInt(ErrorCode::SHUTTING_DOWN));
+    EXPECT_EQ(real.batch_is_exist({"late", "before"}),
+              std::vector<int>(2, ToInt(ErrorCode::SHUTTING_DOWN)));
 
     const std::span<const char> bytes(value);
-    auto late = service->Put("late", {&bytes, 1}, local);
+    auto late = service->put("late", {&bytes, 1}, local);
     ASSERT_FALSE(late);
     EXPECT_EQ(late.error(), ErrorCode::SHUTTING_DOWN);
-    auto writes = service->BatchPut({"one", "two"}, {bytes, bytes}, local);
+    auto writes = service->batch_put({"one", "two"}, {bytes, bytes}, local);
     const std::span<const char> parts[] = {bytes, bytes};
     const ClientServiceImpl::ValueParts values[] = {parts, parts};
-    auto segmented = service->BatchPut({"one", "two"}, values, local);
-    auto reads = service->BatchGet({"before", "late"});
+    auto segmented = service->batch_put({"one", "two"}, values, local);
+    auto reads = service->batch_get({"before", "late"});
     ASSERT_EQ(writes.size(), 2u);
     ASSERT_EQ(segmented.size(), 2u);
     ASSERT_EQ(reads.size(), 2u);
@@ -2107,7 +2129,7 @@ TEST_F(RealClientDeploymentTest,
         EXPECT_EQ(segmented[i].error(), ErrorCode::SHUTTING_DOWN);
         EXPECT_EQ(reads[i].error(), ErrorCode::SHUTTING_DOWN);
     }
-    EXPECT_EQ(service->GetMetrics()->total_request.inflight.value(), 0);
+    EXPECT_EQ(service->get_metrics()->total_request.inflight.value(), 0);
     std::weak_ptr<ClientServiceImpl> lifetime = service;
     service.reset();
     EXPECT_TRUE(lifetime.expired());
@@ -2116,34 +2138,34 @@ TEST_F(RealClientDeploymentTest,
 }
 
 TEST_F(RealClientDeploymentTest, OnlyServiceCountsAndDrainsRealRead) {
-    PausedReadMaster master(master_.GetWrapped());
-    ASSERT_TRUE(master.Start());
+    PausedReadMaster master(master_.get_wrapped());
+    ASSERT_TRUE(master.start());
     ClientOwner owner;
-    auto config = DeploymentConfig();
-    config.master_server_entry = master.Address();
+    auto config = deployment_config_();
+    config.master_server_entry = master.address();
     config.enable_metric_collection = true;
     auto& real = *owner.client;
     ASSERT_EQ(real.setup(config), 0);
-    auto native = RealClientTestHelper::NativeClient(real);
+    auto native = RealClientTestHelper::native_client(real);
     ASSERT_NE(native, nullptr);
-    ASSERT_NE(native->GetMetrics(), nullptr);
-    auto& inflight = native->GetMetrics()->total_request.inflight;
-    auto invalid = LocalWriteConfig();
+    ASSERT_NE(native->get_metrics(), nullptr);
+    auto& inflight = native->get_metrics()->total_request.inflight;
+    auto invalid = local_write_config_();
     invalid.local_write_waterline = 0.0;
     EXPECT_EQ(real.put("invalid", std::string("payload"), invalid),
-              toInt(ErrorCode::INVALID_PARAMS));
+              ToInt(ErrorCode::INVALID_PARAMS));
     EXPECT_EQ(inflight.value(), 0);
 
     auto read = std::async(std::launch::async,
                            [&] { return real.get_buffer("paused_read"); });
-    if (!master.WaitForRead()) {
-        master.Release();
+    if (!master.wait_for_read()) {
+        master.release();
         read.get();
         FAIL() << "Real read did not reach Master";
     }
     EXPECT_EQ(inflight.value(), 1);
     auto closed =
-        std::async(std::launch::async, [&] { return real.tearDownAll(); });
+        std::async(std::launch::async, [&] { return real.tear_down_all(); });
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(5);
     // STOPPING is published just before the tracker closes admission.
@@ -2152,12 +2174,12 @@ TEST_F(RealClientDeploymentTest, OnlyServiceCountsAndDrainsRealRead) {
         std::this_thread::yield();
     }
     EXPECT_FALSE(native->local_inflight_tracker_.is_running());
-    EXPECT_EQ(native->GetHealthStatus(), "STOPPING");
+    EXPECT_EQ(native->get_health_status(), "STOPPING");
     // The public reference is gone even while the old service is draining.
-    EXPECT_EQ(RealClientTestHelper::NativeClient(real), nullptr);
+    EXPECT_EQ(RealClientTestHelper::native_client(real), nullptr);
     auto late = std::async(std::launch::async, [&] {
-        EXPECT_EQ(real.isExist("late"), toInt(ErrorCode::SHUTTING_DOWN));
-        auto result = native->Get("late");
+        EXPECT_EQ(real.is_exist("late"), ToInt(ErrorCode::SHUTTING_DOWN));
+        auto result = native->get("late");
         ASSERT_FALSE(result);
         EXPECT_EQ(result.error(), ErrorCode::SHUTTING_DOWN);
     });
@@ -2165,7 +2187,7 @@ TEST_F(RealClientDeploymentTest, OnlyServiceCountsAndDrainsRealRead) {
               std::future_status::ready);
     EXPECT_EQ(closed.wait_for(std::chrono::milliseconds(0)),
               std::future_status::timeout);
-    master.Release();
+    master.release();
     late.get();
     EXPECT_EQ(read.get(), nullptr);
     EXPECT_EQ(closed.get(), 0);
@@ -2174,31 +2196,31 @@ TEST_F(RealClientDeploymentTest, OnlyServiceCountsAndDrainsRealRead) {
 
 TEST_F(RealClientDeploymentTest, CloseKeepsShmUntilPendingRpcLeaves) {
     SharedFile file;
-    ASSERT_NO_FATAL_FAILURE(file.Init());
-    const auto id = generate_uuid();
+    ASSERT_NO_FATAL_FAILURE(file.init());
+    const auto id = GenerateUuid();
     ClientOwner owner;
     auto& real = *owner.client;
-    auto config = DeploymentConfig();
+    auto config = deployment_config_();
     config.start_local_only = true;
     config.enable_metric_collection = true;
     config.ipc_socket_path = "ipc_lookup_" + std::to_string(id.first);
     ASSERT_TRUE(real.setup_internal(config, true, 2, 0));
     ASSERT_NO_FATAL_FAILURE(
         RegisterShm(config.ipc_socket_path, file.fd(), id, 0x100000));
-    auto native = RealClientTestHelper::NativeClient(real);
+    auto native = RealClientTestHelper::native_client(real);
     ASSERT_NE(native, nullptr);
-    ASSERT_NE(native->GetMetrics(), nullptr);
+    ASSERT_NE(native->get_metrics(), nullptr);
     ShmRpcPeer peer;
-    ASSERT_TRUE(peer.Connect(RealClientTestHelper::DummyRpcPort(real)));
-    const auto context = RealClientTestHelper::FindShmContext(real, id);
+    ASSERT_TRUE(peer.connect(RealClientTestHelper::dummy_rpc_port(real)));
+    const auto context = RealClientTestHelper::find_shm_context(real, id);
     ASSERT_NE(context, nullptr);
 
     // This peer has no heartbeat. Only the reader can take another reference
     // before it blocks on the context lock, before address translation.
-    std::unique_lock<SharedMutex> pause(context->mutex_);
+    std::unique_lock<SharedMutex> pause(context->mutex);
     const auto owners = context.use_count();
     auto read = std::async(std::launch::async, [&] {
-        return peer.Read({"late"}, {0x100000}, {SharedFile::kSize}, id);
+        return peer.read({"late"}, {0x100000}, {SharedFile::TEST_SIZE}, id);
     });
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -2207,20 +2229,20 @@ TEST_F(RealClientDeploymentTest, CloseKeepsShmUntilPendingRpcLeaves) {
         std::this_thread::yield();
     }
     EXPECT_GT(context.use_count(), owners);
-    EXPECT_EQ(native->GetMetrics()->total_request.inflight.value(), 0);
+    EXPECT_EQ(native->get_metrics()->total_request.inflight.value(), 0);
     auto closed =
-        std::async(std::launch::async, [&] { return real.tearDownAll(); });
+        std::async(std::launch::async, [&] { return real.tear_down_all(); });
     const auto stop_deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (native->GetHealthStatus() != "STOPPED" &&
+    while (native->get_health_status() != "STOPPED" &&
            std::chrono::steady_clock::now() < stop_deadline) {
         std::this_thread::yield();
     }
-    EXPECT_EQ(native->GetHealthStatus(), "STOPPED");
+    EXPECT_EQ(native->get_health_status(), "STOPPED");
     EXPECT_EQ(closed.wait_for(std::chrono::milliseconds(0)),
               std::future_status::timeout);
-    EXPECT_EQ(RealClientTestHelper::FindShmContext(real, id), context);
-    EXPECT_EQ(context->mapped_shms_.size(), 1);
+    EXPECT_EQ(RealClientTestHelper::find_shm_context(real, id), context);
+    EXPECT_EQ(context->mapped_shms.size(), 1);
     pause.unlock();
     // Closing the connection may discard the rejection response.
     auto response = read.get();
@@ -2230,59 +2252,60 @@ TEST_F(RealClientDeploymentTest, CloseKeepsShmUntilPendingRpcLeaves) {
         ASSERT_FALSE(response->front());
         EXPECT_EQ(response->front().error(), ErrorCode::SHUTTING_DOWN);
     }
-    EXPECT_TRUE(RealClientTestHelper::ShmMappingsEmpty(*context));
-    EXPECT_EQ(std::string(static_cast<char*>(file.data), SharedFile::kSize),
-              std::string(SharedFile::kSize, 0x5a));
+    EXPECT_TRUE(RealClientTestHelper::shm_mappings_empty(*context));
+    EXPECT_EQ(std::string(static_cast<char*>(file.data), SharedFile::TEST_SIZE),
+              std::string(SharedFile::TEST_SIZE, 0x5a));
 }
 
 TEST_F(RealClientDeploymentTest, DummyRpcStopWaitsBeforeNativeEntry) {
-    CheckDummyRpcDrain(DeploymentConfig(), LocalWriteConfig(), false);
+    CheckDummyRpcDrain(deployment_config_(), local_write_config_(), false);
 }
 
 TEST_F(RealClientDeploymentTest, DummyRpcStopWaitsAfterNativeReturn) {
-    CheckDummyRpcDrain(DeploymentConfig(), LocalWriteConfig(), true);
+    CheckDummyRpcDrain(deployment_config_(), local_write_config_(), true);
 }
 
 TEST_F(RealClientDeploymentTest, DummyGetIntoRespectsCapacityAndShmBounds) {
     DummyDeployment deployment;
-    ASSERT_NO_FATAL_FAILURE(deployment.Init(DeploymentConfig()));
+    ASSERT_NO_FATAL_FAILURE(deployment.init(deployment_config_()));
     auto& dummy = deployment.dummy;
     const std::string key = "dummy_get_into";
     const std::string value(512, 'v');
-    ASSERT_EQ(dummy.put(key, value, LocalWriteConfig()), 0);
+    ASSERT_EQ(dummy.put(key, value, local_write_config_()), 0);
 
-    auto* buffer =
-        reinterpret_cast<char*>(dummy.alloc_from_mem_pool(SharedFile::kSize));
+    auto* buffer = reinterpret_cast<char*>(
+        dummy.alloc_from_mem_pool(SharedFile::TEST_SIZE));
     ASSERT_NE(buffer, nullptr);
-    auto shm = ShmHelper::getInstance()->get_shm(buffer);
+    auto shm = ShmHelper::get_instance()->get_shm(buffer);
     ASSERT_NE(shm, nullptr);
     // Model page padding even on hosts without HugeTLB pages.
-    constexpr size_t requested = 3073;
-    shm->requested_size = requested;
-    const std::string sentinel(SharedFile::kSize, 0x5a);
+    constexpr size_t REQUESTED_BYTES = 3073;
+    shm->requested_size = REQUESTED_BYTES;
+    const std::string sentinel(SharedFile::TEST_SIZE, 0x5a);
     std::memcpy(buffer, sentinel.data(), sentinel.size());
-    const int invalid = toInt(ErrorCode::INVALID_PARAMS);
+    const int invalid = ToInt(ErrorCode::INVALID_PARAMS);
     ASSERT_EQ(dummy.get_into(key, buffer, value.size()), invalid);
     ASSERT_EQ(dummy.register_buffer(buffer, shm->size), 0);
 
-    constexpr size_t offset = 256;
-    auto* destination = buffer + offset;
+    constexpr size_t BUFFER_OFFSET = 256;
+    auto* destination = buffer + BUFFER_OFFSET;
     ASSERT_EQ(dummy.get_into(key, destination, 1024), value.size());
     auto expected = sentinel;
-    expected.replace(offset, value.size(), value);
+    expected.replace(BUFFER_OFFSET, value.size(), value);
     EXPECT_EQ(std::string(buffer, sentinel.size()), expected);
 
     std::memcpy(buffer, sentinel.data(), sentinel.size());
     ASSERT_EQ(dummy.get_into(key, destination, 511), invalid);
     ASSERT_EQ(dummy.get_into(key, destination, 0), invalid);
     ASSERT_EQ(dummy.get_into("missing", destination, 1024),
-              toInt(ErrorCode::OBJECT_NOT_FOUND));
+              ToInt(ErrorCode::OBJECT_NOT_FOUND));
     ASSERT_EQ(dummy.get_into("missing", destination, 0),
-              toInt(ErrorCode::OBJECT_NOT_FOUND));
+              ToInt(ErrorCode::OBJECT_NOT_FOUND));
     ASSERT_EQ(dummy.get_into(key, nullptr, value.size()), invalid);
     ASSERT_EQ(dummy.get_into(key, destination, SIZE_MAX), invalid);
-    ASSERT_EQ(dummy.get_into(key, buffer + requested, value.size()), invalid);
-    auto* last = buffer + requested - value.size();
+    ASSERT_EQ(dummy.get_into(key, buffer + REQUESTED_BYTES, value.size()),
+              invalid);
+    auto* last = buffer + REQUESTED_BYTES - value.size();
     ASSERT_EQ(dummy.get_into(key, last, value.size() + 1), invalid);
     EXPECT_EQ(std::string(buffer, sentinel.size()), sentinel);
 
@@ -2293,29 +2316,29 @@ TEST_F(RealClientDeploymentTest, DummyGetIntoRespectsCapacityAndShmBounds) {
 }
 
 TEST_F(RealClientDeploymentTest, DummyGetIntoForwardsReadConfig) {
-    auto config = DeploymentConfig();
+    auto config = deployment_config_();
     ClientOwner peer;
     ASSERT_EQ(peer.client->setup(config), 0);
     DummyDeployment deployment;
     config.runtime_config_json["read"]["p2p_config"]["priority_limit"] = 101;
-    ASSERT_NO_FATAL_FAILURE(deployment.Init(config));
-    auto service = RealClientTestHelper::NativeClient(*deployment.real.client);
-    auto remote = RealClientTestHelper::NativeClient(*peer.client);
+    ASSERT_NO_FATAL_FAILURE(deployment.init(config));
+    auto service = RealClientTestHelper::native_client(*deployment.real.client);
+    auto remote = RealClientTestHelper::native_client(*peer.client);
     ASSERT_NE(service, nullptr);
     ASSERT_NE(remote, nullptr);
-    ASSERT_TRUE(WaitForRoutableClient(service->GetMasterClient(),
-                                      remote->GetClientID()));
+    ASSERT_TRUE(WaitForRoutableClient(service->get_master_client(),
+                                      remote->get_client_id()));
 
     // Seed only the priority-100 peer so a local hit cannot bypass filtering.
     const std::string key = "dummy_remote_get_into";
     const std::string value = "remote";
-    ASSERT_EQ(peer.client->put(key, value, LocalWriteConfig()), 0);
+    ASSERT_EQ(peer.client->put(key, value, local_write_config_()), 0);
     auto& dummy = deployment.dummy;
     auto* target = deployment.host_buffer;
     ASSERT_EQ(dummy.get_into(key, target, 64),
-              toInt(ErrorCode::REPLICA_IS_NOT_READY));
+              ToInt(ErrorCode::REPLICA_IS_NOT_READY));
     ASSERT_EQ(dummy.get_into(key, target, value.size() - 1, ReadConfig{}),
-              toInt(ErrorCode::INVALID_PARAMS));
+              ToInt(ErrorCode::INVALID_PARAMS));
     EXPECT_EQ(std::string(target, 64), std::string(64, 0x5a));
     ASSERT_EQ(dummy.get_into(key, target, 64, ReadConfig{}), value.size());
     EXPECT_EQ(std::string(target, 64),
@@ -2334,22 +2357,22 @@ TEST(DummyGetIntoTest, RejectsMalformedBatchReplies) {
     } dummy;
 
     char target = 0;
-    const int failure = toInt(ErrorCode::RPC_FAIL);
+    const int failure = ToInt(ErrorCode::RPC_FAIL);
     EXPECT_EQ(dummy.get_into("key", &target, 1), failure);
     dummy.reply = {1, 1};
     EXPECT_EQ(dummy.get_into("key", &target, 1), failure);
     dummy.reply = {2};
     EXPECT_EQ(dummy.get_into("key", &target, 1), failure);
-    dummy.reply = {toInt(ErrorCode::SHUTTING_DOWN)};
+    dummy.reply = {ToInt(ErrorCode::SHUTTING_DOWN)};
     EXPECT_EQ(dummy.get_into("key", &target, 1),
-              toInt(ErrorCode::SHUTTING_DOWN));
+              ToInt(ErrorCode::SHUTTING_DOWN));
 }
 
 TEST_F(RealClientDeploymentTest, DummyPutFromKeepsExistingLocalValue) {
     DummyDeployment deployment;
-    ASSERT_NO_FATAL_FAILURE(deployment.Init(DeploymentConfig()));
+    ASSERT_NO_FATAL_FAILURE(deployment.init(deployment_config_()));
     auto& dummy = deployment.dummy;
-    const auto local = LocalWriteConfig();
+    const auto local = local_write_config_();
     const std::string key = "dummy_put_from";
     const std::string first = "first_value";
     const std::string second = "second_value_longer";
@@ -2366,27 +2389,27 @@ TEST_F(RealClientDeploymentTest, DummyPutFromKeepsExistingLocalValue) {
 
 TEST_F(RealClientDeploymentTest, DummyPutFromChecksLengthAndShmBounds) {
     DummyDeployment deployment;
-    ASSERT_NO_FATAL_FAILURE(deployment.Init(DeploymentConfig()));
+    ASSERT_NO_FATAL_FAILURE(deployment.init(deployment_config_()));
     auto& dummy = deployment.dummy;
-    auto* buffer =
-        reinterpret_cast<char*>(dummy.alloc_from_mem_pool(SharedFile::kSize));
+    auto* buffer = reinterpret_cast<char*>(
+        dummy.alloc_from_mem_pool(SharedFile::TEST_SIZE));
     ASSERT_NE(buffer, nullptr);
-    auto shm = ShmHelper::getInstance()->get_shm(buffer);
+    auto shm = ShmHelper::get_instance()->get_shm(buffer);
     ASSERT_NE(shm, nullptr);
-    constexpr size_t requested = 3073;
-    shm->requested_size = requested;
-    const auto local = LocalWriteConfig();
-    const int invalid = toInt(ErrorCode::INVALID_PARAMS);
+    constexpr size_t REQUESTED_BYTES = 3073;
+    shm->requested_size = REQUESTED_BYTES;
+    const auto local = local_write_config_();
+    const int invalid = ToInt(ErrorCode::INVALID_PARAMS);
     const std::string key = "dummy_put_from_invalid";
     ASSERT_EQ(dummy.put_from(key, buffer, 1, local), invalid);
     ASSERT_EQ(dummy.register_buffer(buffer, shm->size), 0);
     ASSERT_EQ(dummy.put_from(key, buffer, 0, local), invalid);
     ASSERT_EQ(dummy.put_from(key, nullptr, 1, local), invalid);
     ASSERT_EQ(dummy.put_from(key, buffer + 1, SIZE_MAX, local), invalid);
-    ASSERT_EQ(dummy.put_from(key, buffer + requested, 1, local), invalid);
-    auto* last = buffer + requested - 1;
+    ASSERT_EQ(dummy.put_from(key, buffer + REQUESTED_BYTES, 1, local), invalid);
+    auto* last = buffer + REQUESTED_BYTES - 1;
     ASSERT_EQ(dummy.put_from(key, last, 2, local), invalid);
-    EXPECT_EQ(dummy.isExist(key), 0);
+    EXPECT_EQ(dummy.is_exist(key), 0);
 
     *last = 'v';
     ASSERT_EQ(dummy.put_from("last_byte", last, 1, local), 0);
@@ -2397,20 +2420,20 @@ TEST_F(RealClientDeploymentTest, DummyPutFromChecksLengthAndShmBounds) {
 }
 
 TEST_F(RealClientDeploymentTest, DummyPutFromForwardsWriteConfig) {
-    auto config = DeploymentConfig();
+    auto config = deployment_config_();
     ClientOwner peer;
     auto peer_config = config;
     peer_config.tiered_backend_config["tiers"][0]["tags"].append("peer");
     ASSERT_EQ(peer.client->setup(peer_config), 0);
     DummyDeployment deployment;
     config.runtime_config_json["write"]["remote_weight"] = 1.0;
-    ASSERT_NO_FATAL_FAILURE(deployment.Init(config));
-    auto service = RealClientTestHelper::NativeClient(*deployment.real.client);
-    auto remote = RealClientTestHelper::NativeClient(*peer.client);
+    ASSERT_NO_FATAL_FAILURE(deployment.init(config));
+    auto service = RealClientTestHelper::native_client(*deployment.real.client);
+    auto remote = RealClientTestHelper::native_client(*peer.client);
     ASSERT_NE(service, nullptr);
     ASSERT_NE(remote, nullptr);
-    ASSERT_TRUE(WaitForRoutableClient(service->GetMasterClient(),
-                                      remote->GetClientID()));
+    ASSERT_TRUE(WaitForRoutableClient(service->get_master_client(),
+                                      remote->get_client_id()));
 
     auto& dummy = deployment.dummy;
     auto* source = deployment.host_buffer;
@@ -2419,7 +2442,7 @@ TEST_F(RealClientDeploymentTest, DummyPutFromForwardsWriteConfig) {
     ASSERT_EQ(dummy.put_from("remote", source, value.size()), 0);
     auto descriptors = peer.client->get_replica_desc("remote");
     ASSERT_EQ(descriptors.size(), 1u);
-    EXPECT_EQ(descriptors.front().client_id, remote->GetClientID());
+    EXPECT_EQ(descriptors.front().client_id, remote->get_client_id());
     auto result = peer.client->get_buffer("remote");
     ASSERT_NE(result, nullptr);
     EXPECT_EQ(std::string(static_cast<char*>(result->ptr()), result->size()),
@@ -2428,19 +2451,19 @@ TEST_F(RealClientDeploymentTest, DummyPutFromForwardsWriteConfig) {
     ASSERT_EQ(dummy.put_from("local", source, value.size(), WriteConfig{}), 0);
     descriptors = deployment.real.client->get_replica_desc("local");
     ASSERT_EQ(descriptors.size(), 1u);
-    EXPECT_EQ(descriptors.front().client_id, service->GetClientID());
+    EXPECT_EQ(descriptors.front().client_id, service->get_client_id());
 
     WriteConfig filtered;
     filtered.remote_weight = 1.0;
     filtered.tag_filters = {"peer"};
     EXPECT_EQ(dummy.put_from("filtered", source, value.size(), filtered),
-              toInt(ErrorCode::NO_AVAILABLE_CANDIDATE));
-    auto invalid = LocalWriteConfig();
+              ToInt(ErrorCode::NO_AVAILABLE_CANDIDATE));
+    auto invalid = local_write_config_();
     invalid.local_write_waterline = 0.0;
     EXPECT_EQ(dummy.put_from("invalid", source, value.size(), invalid),
-              toInt(ErrorCode::INVALID_PARAMS));
+              ToInt(ErrorCode::INVALID_PARAMS));
     EXPECT_EQ(dummy.put_from("remote", source, 0),
-              toInt(ErrorCode::INVALID_PARAMS));
+              ToInt(ErrorCode::INVALID_PARAMS));
 }
 
 TEST(DummyPutFromTest, ReturnsFirstBatchResultOrMinusOne) {
@@ -2456,33 +2479,33 @@ TEST(DummyPutFromTest, ReturnsFirstBatchResultOrMinusOne) {
 
     char source = 'v';
     EXPECT_EQ(dummy.put_from("key", &source, 1), -1);
-    dummy.reply = {0, toInt(ErrorCode::INVALID_PARAMS)};
+    dummy.reply = {0, ToInt(ErrorCode::INVALID_PARAMS)};
     EXPECT_EQ(dummy.put_from("key", &source, 1), 0);
-    dummy.reply = {toInt(ErrorCode::RPC_FAIL)};
-    EXPECT_EQ(dummy.put_from("key", &source, 1), toInt(ErrorCode::RPC_FAIL));
+    dummy.reply = {ToInt(ErrorCode::RPC_FAIL)};
+    EXPECT_EQ(dummy.put_from("key", &source, 1), ToInt(ErrorCode::RPC_FAIL));
 }
 
 TEST_F(RealClientDeploymentTest, DummyBatchIoUsesCurrentRealClientConfig) {
-    const auto config = DeploymentConfig();
+    const auto config = deployment_config_();
     ClientOwner peer;
     ASSERT_EQ(peer.client->setup(config), 0);
     DummyDeployment deployment;
-    ASSERT_NO_FATAL_FAILURE(deployment.Init(config));
-    auto service = RealClientTestHelper::NativeClient(*deployment.real.client);
-    auto remote = RealClientTestHelper::NativeClient(*peer.client);
+    ASSERT_NO_FATAL_FAILURE(deployment.init(config));
+    auto service = RealClientTestHelper::native_client(*deployment.real.client);
+    auto remote = RealClientTestHelper::native_client(*peer.client);
     ASSERT_NE(service, nullptr);
     ASSERT_NE(remote, nullptr);
-    ASSERT_TRUE(WaitForRoutableClient(service->GetMasterClient(),
-                                      remote->GetClientID()));
+    ASSERT_TRUE(WaitForRoutableClient(service->get_master_client(),
+                                      remote->get_client_id()));
 
     // Both clients have a single priority-100 tier. Force writes through
     // the master and keep reads remote so local hits cannot bypass the filter.
-    auto& runtime = service->getRuntimeConfigStore();
+    auto& runtime = service->get_runtime_config_store();
     Json::Value patch;
     patch["write"]["remote_weight"] = 1.0;
     patch["write"]["priority_limit"] = 101;
     patch["read"]["p2p_config"]["priority_limit"] = 101;
-    ASSERT_TRUE(runtime.loadFromJson(patch));
+    ASSERT_TRUE(runtime.load_from_json(patch));
 
     auto& dummy = deployment.dummy;
     auto* source = deployment.host_buffer;
@@ -2493,9 +2516,9 @@ TEST_F(RealClientDeploymentTest, DummyBatchIoUsesCurrentRealClientConfig) {
     const std::vector<size_t> sizes{3, 3};
     const std::vector<std::string> keys{"first", "second"};
     const std::vector<int> no_route(2,
-                                    toInt(ErrorCode::NO_AVAILABLE_CANDIDATE));
+                                    ToInt(ErrorCode::NO_AVAILABLE_CANDIDATE));
     const std::vector<int64_t> filtered(2,
-                                        toInt(ErrorCode::REPLICA_IS_NOT_READY));
+                                        ToInt(ErrorCode::REPLICA_IS_NOT_READY));
     const std::vector<int> written(2, 0);
     const std::vector<int64_t> bytes_read{3, 3};
 
@@ -2518,7 +2541,7 @@ TEST_F(RealClientDeploymentTest, DummyBatchIoUsesCurrentRealClientConfig) {
     // Use fresh keys after the update to avoid reusing a cached route.
     patch["write"]["priority_limit"] = 0;
     patch["read"]["p2p_config"]["priority_limit"] = 0;
-    ASSERT_TRUE(runtime.loadFromJson(patch));
+    ASSERT_TRUE(runtime.load_from_json(patch));
     const std::vector<std::string> updated{"third", "fourth"};
     ASSERT_EQ(dummy.batch_put_from(updated, sources, sizes), written);
     ReadConfig restrictive;
@@ -2531,15 +2554,15 @@ TEST_F(RealClientDeploymentTest, DummyBatchIoUsesCurrentRealClientConfig) {
 }
 
 TEST_F(RealClientDeploymentTest, CloseDrainsNativeReadBeforeStoppingDummyRpc) {
-    PausedReadMaster master(master_.GetWrapped());
-    ASSERT_TRUE(master.Start());
-    auto config = DeploymentConfig();
-    config.master_server_entry = master.Address();
+    PausedReadMaster master(master_.get_wrapped());
+    ASSERT_TRUE(master.start());
+    auto config = deployment_config_();
+    config.master_server_entry = master.address();
     DummyDeployment deployment;
-    ASSERT_NO_FATAL_FAILURE(deployment.Init(config));
+    ASSERT_NO_FATAL_FAILURE(deployment.init(config));
     auto& real = *deployment.real.client;
     auto& dummy = deployment.dummy;
-    const auto local = LocalWriteConfig();
+    const auto local = local_write_config_();
     const std::string part = "part";
     // Exercise both write RPCs before shutdown and again during drain.
     ASSERT_EQ(dummy.put_parts("parts", {part, part}, local), 0);
@@ -2550,15 +2573,15 @@ TEST_F(RealClientDeploymentTest, CloseDrainsNativeReadBeforeStoppingDummyRpc) {
     auto read = std::async(std::launch::async, [&] {
         return dummy.batch_get_into({"paused_read"},
                                     {deployment.host_buffer + part.size()},
-                                    {SharedFile::kSize - part.size()});
+                                    {SharedFile::TEST_SIZE - part.size()});
     });
-    if (!master.WaitForRead()) {
-        master.Release();
+    if (!master.wait_for_read()) {
+        master.release();
         read.get();
         FAIL() << "Dummy read did not enter the native Master RPC";
     }
     auto closed =
-        std::async(std::launch::async, [&] { return real.tearDownAll(); });
+        std::async(std::launch::async, [&] { return real.tear_down_all(); });
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (real.is_initialized() &&
@@ -2571,8 +2594,8 @@ TEST_F(RealClientDeploymentTest, CloseDrainsNativeReadBeforeStoppingDummyRpc) {
     // A late production RPC must still return a business rejection while
     // native drain is blocked; a stopped server would fail at the transport.
     auto late = std::async(std::launch::async, [&] {
-        const auto rejected = toInt(ErrorCode::SHUTTING_DOWN);
-        EXPECT_EQ(dummy.isExist("late"), rejected);
+        const auto rejected = ToInt(ErrorCode::SHUTTING_DOWN);
+        EXPECT_EQ(dummy.is_exist("late"), rejected);
         EXPECT_EQ(dummy.put_parts("late_parts", {part, part}, local), rejected);
         EXPECT_EQ(
             dummy.batch_put_from({"late_buffer"}, {deployment.host_buffer},
@@ -2582,7 +2605,7 @@ TEST_F(RealClientDeploymentTest, CloseDrainsNativeReadBeforeStoppingDummyRpc) {
     EXPECT_EQ(late.wait_for(std::chrono::seconds(5)),
               std::future_status::ready);
     // Release the native request even if a regression blocked the late call.
-    master.Release();
+    master.release();
     late.get();
     auto results = read.get();
     EXPECT_EQ(closed.get(), 0);
@@ -2590,18 +2613,18 @@ TEST_F(RealClientDeploymentTest, CloseDrainsNativeReadBeforeStoppingDummyRpc) {
     // The key is absent. RPC shutdown may also discard the response. This
     // checks drain ordering, not SHM lifetime during a successful transfer.
     EXPECT_LT(results.front(), 0);
-    EXPECT_EQ(std::string(deployment.host_buffer, SharedFile::kSize),
-              std::string(SharedFile::kSize, 0x5a));
+    EXPECT_EQ(std::string(deployment.host_buffer, SharedFile::TEST_SIZE),
+              std::string(SharedFile::TEST_SIZE, 0x5a));
 }
 
 TEST_F(RealClientDeploymentTest,
        SameDummyRunsReadsWritesAndQueriesConcurrently) {
-    PausedReadMaster master(master_.GetWrapped());
-    ASSERT_TRUE(master.Start());
-    auto config = DeploymentConfig();
-    config.master_server_entry = master.Address();
+    PausedReadMaster master(master_.get_wrapped());
+    ASSERT_TRUE(master.start());
+    auto config = deployment_config_();
+    config.master_server_entry = master.address();
     DummyDeployment deployment;
-    ASSERT_NO_FATAL_FAILURE(deployment.Init(config));
+    ASSERT_NO_FATAL_FAILURE(deployment.init(config));
     auto& dummy = deployment.dummy;
     auto* source = deployment.host_buffer;
     auto* write_source = source + 1024;
@@ -2610,7 +2633,7 @@ TEST_F(RealClientDeploymentTest,
     const std::string seed(64, 'r'), written(64, 'w');
     std::memcpy(source, seed.data(), seed.size());
     std::memcpy(write_source, written.data(), written.size());
-    const auto write_config = LocalWriteConfig();
+    const auto write_config = local_write_config_();
     ASSERT_EQ(
         dummy.batch_put_from({"seed"}, {source}, {seed.size()}, write_config),
         std::vector<int>{0});
@@ -2618,8 +2641,8 @@ TEST_F(RealClientDeploymentTest,
         return dummy.batch_get_into({"paused_read"}, {paused_destination},
                                     {64});
     });
-    if (!master.WaitForRead()) {
-        master.Release();
+    if (!master.wait_for_read()) {
+        master.release();
         paused.get();
         FAIL() << "Dummy read did not reach the native pause point";
     }
@@ -2653,7 +2676,7 @@ TEST_F(RealClientDeploymentTest,
     auto queries = std::async(std::launch::async, [&] {
         ready.wait();
         for (int i = 0; i < 8; ++i) {
-            if (dummy.isExist("seed") != 1) return false;
+            if (dummy.is_exist("seed") != 1) return false;
         }
         return true;
     });
@@ -2663,9 +2686,9 @@ TEST_F(RealClientDeploymentTest,
     for (auto* call : {&reader, &writer, &queries}) {
         const auto status = call->wait_for(std::chrono::seconds(5));
         EXPECT_EQ(status, std::future_status::ready);
-        if (status != std::future_status::ready) master.Release();
+        if (status != std::future_status::ready) master.release();
     }
-    master.Release();
+    master.release();
     EXPECT_TRUE(reader.get());
     EXPECT_TRUE(writer.get());
     EXPECT_TRUE(queries.get());
@@ -2681,33 +2704,33 @@ TEST_F(RealClientDeploymentTest,
     }
     EXPECT_EQ(std::string(source, seed.size()), seed);
     EXPECT_EQ(std::string(write_source, written.size()), written);
-    EXPECT_EQ(dummy.tearDownAll(), 0);
+    EXPECT_EQ(dummy.tear_down_all(), 0);
 }
 
 TEST_F(RealClientDeploymentTest, IpcStopWithoutConnections) {
-    CheckIpcStop(DeploymentConfig(), false, false);
+    CheckIpcStop(deployment_config_(), false, false);
 }
 
 TEST_F(RealClientDeploymentTest, IpcStopWithEmptyRequest) {
-    CheckIpcStop(DeploymentConfig(), true, false);
+    CheckIpcStop(deployment_config_(), true, false);
 }
 
 TEST_F(RealClientDeploymentTest, IpcStopWithPartialRequest) {
-    CheckIpcStop(DeploymentConfig(), true, true);
+    CheckIpcStop(deployment_config_(), true, true);
 }
 
 TEST_F(RealClientDeploymentTest, CloseWaitsForRegisteredShmPublication) {
     SharedFile file;
-    ASSERT_NO_FATAL_FAILURE(file.Init());
-    auto config = DeploymentConfig();
+    ASSERT_NO_FATAL_FAILURE(file.init());
+    auto config = deployment_config_();
     ASSERT_NO_FATAL_FAILURE(BorrowTcpEngine(config));
-    const auto id = generate_uuid();
+    const auto id = GenerateUuid();
     config.ipc_socket_path = "ipc_publish_" + std::to_string(getpid()) + "_" +
                              std::to_string(id.first);
     ClientOwner owner;
     ASSERT_EQ(owner.client->setup(config), 0);
     std::weak_ptr<ClientServiceImpl> native =
-        RealClientTestHelper::NativeClient(*owner.client);
+        RealClientTestHelper::native_client(*owner.client);
     std::weak_ptr<TransferEngine> engine = config.transfer_engine;
     std::vector<SegmentBufferInfo> before;
     ASSERT_EQ(
@@ -2719,9 +2742,9 @@ TEST_F(RealClientDeploymentTest, CloseWaitsForRegisteredShmPublication) {
     // Shared access lets the initial context lookup finish but blocks insertion
     // after mmap and TE registration. No production test hook is required.
     std::shared_lock<SharedMutex> pause_publish(
-        RealClientTestHelper::ShmMutex(*owner.client));
-    ShmRegisterRequest request{id.first, id.second, 0x100000, SharedFile::kSize,
-                               false};
+        RealClientTestHelper::shm_mutex(*owner.client));
+    ShmRegisterRequest request{id.first, id.second, 0x100000,
+                               SharedFile::TEST_SIZE, false};
     ASSERT_NO_FATAL_FAILURE(
         SendRegistrationRequest(peer.fd, file.fd(), request, sizeof(request)));
     uint64_t registered_addr = 0;
@@ -2736,7 +2759,7 @@ TEST_F(RealClientDeploymentTest, CloseWaitsForRegisteredShmPublication) {
         std::vector<SegmentBufferInfo> current;
         ASSERT_EQ(observer->getSegmentBuffers(LOCAL_SEGMENT_ID, current), 0);
         for (const auto& buffer : current) {
-            if (buffer.length == SharedFile::kSize &&
+            if (buffer.length == SharedFile::TEST_SIZE &&
                 std::none_of(
                     before.begin(), before.end(),
                     [&](const auto& old) { return old.addr == buffer.addr; })) {
@@ -2748,66 +2771,68 @@ TEST_F(RealClientDeploymentTest, CloseWaitsForRegisteredShmPublication) {
     }
     if (registered_addr == 0) {
         pause_publish.unlock();
-        EXPECT_EQ(owner.client->tearDownAll(), 0);
+        EXPECT_EQ(owner.client->tear_down_all(), 0);
         FAIL() << "IPC registration did not become visible in TE metadata";
     }
-    EXPECT_TRUE(RealClientTestHelper::ShmContexts(*owner.client).empty());
+    EXPECT_TRUE(RealClientTestHelper::shm_contexts(*owner.client).empty());
     auto closed = std::async(std::launch::async,
-                             [&] { return owner.client->tearDownAll(); });
+                             [&] { return owner.client->tear_down_all(); });
     EXPECT_EQ(closed.wait_for(std::chrono::milliseconds(100)),
               std::future_status::timeout);
     const auto stop_deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (RealClientTestHelper::IpcRunning(*owner.client) &&
+    while (RealClientTestHelper::ipc_running(*owner.client) &&
            std::chrono::steady_clock::now() < stop_deadline) {
         std::this_thread::yield();
     }
-    EXPECT_FALSE(RealClientTestHelper::IpcRunning(*owner.client));
+    EXPECT_FALSE(RealClientTestHelper::ipc_running(*owner.client));
     EXPECT_FALSE(native.expired());
     EXPECT_FALSE(engine.expired());
     pause_publish.unlock();
     EXPECT_EQ(closed.get(), 0);
-    EXPECT_FALSE(RealClientTestHelper::IpcThreadJoinable(*owner.client));
-    EXPECT_EQ(RealClientTestHelper::FindShmContext(*owner.client, id), nullptr);
+    EXPECT_FALSE(RealClientTestHelper::ipc_thread_joinable(*owner.client));
+    EXPECT_EQ(RealClientTestHelper::find_shm_context(*owner.client, id),
+              nullptr);
     EXPECT_TRUE(native.expired());
     EXPECT_TRUE(engine.expired());
 }
 
 TEST_F(RealClientDeploymentTest, RpcWaitReturnsAfterShmCleanup) {
     SharedFile file;
-    ASSERT_NO_FATAL_FAILURE(file.Init());
-    auto config = DeploymentConfig();
-    const auto id = generate_uuid();
+    ASSERT_NO_FATAL_FAILURE(file.init());
+    auto config = deployment_config_();
+    const auto id = GenerateUuid();
     config.ipc_socket_path =
         "ipc_wait_" + std::to_string(getpid()) + "_" + std::to_string(id.first);
     ClientOwner owner;
     ASSERT_TRUE(owner.client->setup_internal(
         config, /*enable_dummy_service=*/true, 2, 0));
-    ASSERT_NE(RealClientTestHelper::DummyRpcPort(*owner.client), 0);
+    ASSERT_NE(RealClientTestHelper::dummy_rpc_port(*owner.client), 0);
     ASSERT_NO_FATAL_FAILURE(
         RegisterShm(config.ipc_socket_path, file.fd(), id, 0x100000));
-    auto context = RealClientTestHelper::FindShmContext(*owner.client, id);
+    auto context = RealClientTestHelper::find_shm_context(*owner.client, id);
     ASSERT_NE(context, nullptr);
-    std::unique_lock<SharedMutex> held(context->mutex_);
+    std::unique_lock<SharedMutex> held(context->mutex);
     auto serving = std::async(std::launch::async, [&] {
         return owner.client->wait_dummy_rpc_server();
     });
     auto closed = std::async(std::launch::async,
-                             [&] { return owner.client->tearDownAll(); });
+                             [&] { return owner.client->tear_down_all(); });
     const auto close_deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(5);
     // The listener is already stopped when close detaches this context.
-    while (RealClientTestHelper::FindShmContext(*owner.client, id) &&
+    while (RealClientTestHelper::find_shm_context(*owner.client, id) &&
            std::chrono::steady_clock::now() < close_deadline) {
         std::this_thread::yield();
     }
-    EXPECT_EQ(RealClientTestHelper::FindShmContext(*owner.client, id), nullptr);
+    EXPECT_EQ(RealClientTestHelper::find_shm_context(*owner.client, id),
+              nullptr);
     EXPECT_EQ(serving.wait_for(std::chrono::milliseconds(100)),
               std::future_status::timeout);
     held.unlock();
     EXPECT_EQ(closed.get(), 0);
     EXPECT_EQ(serving.get(), 0);
-    EXPECT_TRUE(context->mapped_shms_.empty());
+    EXPECT_TRUE(context->mapped_shms.empty());
 }
 
 TEST_F(RealClientDeploymentTest, RpcBindFailureClosesClient) {
@@ -2815,8 +2840,8 @@ TEST_F(RealClientDeploymentTest, RpcBindFailureClosesClient) {
     auto exited = occupied.async_start();
     ASSERT_FALSE(exited.hasResult());
     const auto rpc_port = occupied.port();
-    auto config = DeploymentConfig();
-    const auto id = generate_uuid();
+    auto config = deployment_config_();
+    const auto id = GenerateUuid();
     config.ipc_socket_path = "ipc_rollback_" + std::to_string(getpid()) + "_" +
                              std::to_string(id.first);
     ClientOwner owner;
@@ -2826,9 +2851,9 @@ TEST_F(RealClientDeploymentTest, RpcBindFailureClosesClient) {
     EXPECT_EQ(result.error(), ErrorCode::RPC_FAIL);
     EXPECT_FALSE(owner.client->is_initialized());
     // Address reuse alone cannot prove worker joins or native-owner release.
-    EXPECT_FALSE(RealClientTestHelper::DummyMonitorJoinable(*owner.client));
-    EXPECT_FALSE(RealClientTestHelper::IpcThreadJoinable(*owner.client));
-    EXPECT_EQ(RealClientTestHelper::NativeClient(*owner.client), nullptr);
+    EXPECT_FALSE(RealClientTestHelper::dummy_monitor_joinable(*owner.client));
+    EXPECT_FALSE(RealClientTestHelper::ipc_thread_joinable(*owner.client));
+    EXPECT_EQ(RealClientTestHelper::native_client(*owner.client), nullptr);
 
     // Keep the failed client alive without an explicit teardown: setup rollback
     // must release its IPC listener. A fresh deployment reuses both addresses.
@@ -2838,14 +2863,15 @@ TEST_F(RealClientDeploymentTest, RpcBindFailureClosesClient) {
         config, /*enable_dummy_service=*/true, 1, rpc_port));
     EXPECT_TRUE(recovered.client->is_initialized());
     ShmRpcPeer rpc;
-    ASSERT_TRUE(rpc.Connect(rpc_port));
-    ASSERT_NO_FATAL_FAILURE(rpc.ExpectStatus(id, DummyClientStatus::HEALTH, 0));
+    ASSERT_TRUE(rpc.connect(rpc_port));
+    ASSERT_NO_FATAL_FAILURE(
+        rpc.expect_status(id, DummyClientStatus::HEALTH, 0));
     {
         Socket peer(ConnectIpc(config.ipc_socket_path));
         EXPECT_GE(peer.fd, 0);
     }
-    EXPECT_EQ(recovered.client->tearDownAll(), 0);
-    EXPECT_EQ(owner.client->tearDownAll(), 0);
+    EXPECT_EQ(recovered.client->tear_down_all(), 0);
+    EXPECT_EQ(owner.client->tear_down_all(), 0);
 }
 
 }  // namespace mooncake::testing

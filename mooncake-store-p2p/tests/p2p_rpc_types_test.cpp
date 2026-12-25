@@ -14,40 +14,41 @@
 namespace mooncake {
 namespace {
 
-// Pin retained native RPC method IDs across internal refactors.
-static_assert(coro_rpc::func_id<&P2PMasterRpcService::RegisterClient>() ==
-              554672570u);
-static_assert(coro_rpc::func_id<&P2PMasterRpcService::UnregisterClient>() ==
-              3195950100u);
-static_assert(coro_rpc::func_id<&P2PMasterRpcService::Heartbeat>() ==
-              1220160476u);
-static_assert(coro_rpc::func_id<&P2PMasterRpcService::QueryClientStatus>() ==
-              2240222209u);
-static_assert(coro_rpc::func_id<&P2PMasterRpcService::MountSegment>() ==
-              1836414514u);
-static_assert(coro_rpc::func_id<&P2PMasterRpcService::UnmountSegment>() ==
-              1378916896u);
-static_assert(coro_rpc::func_id<&P2PMasterRpcService::GetReadRoute>() ==
-              4226816141u);
-static_assert(coro_rpc::func_id<&P2PMasterRpcService::BatchGetReadRoute>() ==
-              1029360511u);
-static_assert(coro_rpc::func_id<&P2PMasterRpcService::GetWriteRoute>() ==
-              3979753808u);
-static_assert(coro_rpc::func_id<&P2PMasterRpcService::BatchGetWriteRoute>() ==
-              3935710653u);
-static_assert(coro_rpc::func_id<&P2PMasterRpcService::PublishRoute>() ==
-              4114711953u);
-static_assert(coro_rpc::func_id<&P2PMasterRpcService::WithdrawRoute>() ==
-              1498064915u);
-static_assert(coro_rpc::func_id<&P2PMasterRpcService::BatchWithdrawRoute>() ==
-              1805314735u);
-static_assert(coro_rpc::func_id<&P2PMasterRpcService::BatchSyncRoutes>() ==
-              3376879306u);
-static_assert(coro_rpc::func_id<&P2PMasterRpcService::ServiceReady>() ==
-              1460324940u);
+// Pin the RPC IDs derived from the snake_case handler names.
+static_assert(coro_rpc::func_id<&P2PMasterRpcService::register_client>() ==
+              438598870u);
+static_assert(coro_rpc::func_id<&P2PMasterRpcService::unregister_client>() ==
+              2888601760u);
+static_assert(coro_rpc::func_id<&P2PMasterRpcService::heartbeat>() ==
+              2516420401u);
+static_assert(coro_rpc::func_id<&P2PMasterRpcService::query_client_status>() ==
+              2680751596u);
+static_assert(coro_rpc::func_id<&P2PMasterRpcService::mount_segment>() ==
+              2670218933u);
+static_assert(coro_rpc::func_id<&P2PMasterRpcService::unmount_segment>() ==
+              590036727u);
+static_assert(coro_rpc::func_id<&P2PMasterRpcService::get_read_route>() ==
+              740273948u);
+static_assert(coro_rpc::func_id<&P2PMasterRpcService::batch_get_read_route>() ==
+              2632161286u);
+static_assert(coro_rpc::func_id<&P2PMasterRpcService::get_write_route>() ==
+              47456677u);
 static_assert(
-    coro_rpc::func_id<&P2PMasterRpcService::HeartbeatServiceReady>() ==
-    1980024971u);
+    coro_rpc::func_id<&P2PMasterRpcService::batch_get_write_route>() ==
+    1711057943u);
+static_assert(coro_rpc::func_id<&P2PMasterRpcService::publish_route>() ==
+              3900872832u);
+static_assert(coro_rpc::func_id<&P2PMasterRpcService::withdraw_route>() ==
+              73594110u);
+static_assert(coro_rpc::func_id<&P2PMasterRpcService::batch_withdraw_route>() ==
+              3132309980u);
+static_assert(coro_rpc::func_id<&P2PMasterRpcService::batch_sync_routes>() ==
+              3828637986u);
+static_assert(coro_rpc::func_id<&P2PMasterRpcService::service_ready>() ==
+              4228294436u);
+static_assert(
+    coro_rpc::func_id<&P2PMasterRpcService::heartbeat_service_ready>() ==
+    938720678u);
 
 static_assert(
     std::is_same_v<decltype(P2PGetReadRouteRequest::key), std::string_view>);

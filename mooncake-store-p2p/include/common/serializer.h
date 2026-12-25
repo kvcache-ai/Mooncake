@@ -60,8 +60,8 @@ static_assert(sizeof(SerializedByte) == 1,
  * @code
  * MyClass obj;
  * std::vector<SerializedByte> buffer;
- * serialize_to(obj, buffer);                    // Serialize
- * auto restored = deserialize_from<MyClass>(buffer);  // Deserialize
+ * SerializeTo(obj, buffer);                    // Serialize
+ * auto restored = DeserializeFrom<MyClass>(buffer);  // Deserialize
  * @endcode
  */
 
@@ -303,7 +303,7 @@ class SerializerReader {
  * @return ErrorCode indicating success or failure
  */
 template <typename T>
-[[nodiscard]] ErrorCode serialize_to_internal(
+[[nodiscard]] ErrorCode SerializeToInternal(
     const T* target, std::vector<SerializedByte>& buffer) {
     if (target == nullptr) {
         return ErrorCode::INVALID_PARAMS;
@@ -336,15 +336,15 @@ template <typename T>
 }
 
 template <typename T>
-[[nodiscard]] ErrorCode serialize_to(const T& target,
-                                     std::vector<SerializedByte>& buffer) {
-    return serialize_to_internal(std::addressof(target), buffer);
+[[nodiscard]] ErrorCode SerializeTo(const T& target,
+                                    std::vector<SerializedByte>& buffer) {
+    return SerializeToInternal(std::addressof(target), buffer);
 }
 
 template <typename T>
-[[nodiscard]] ErrorCode serialize_to(const std::shared_ptr<T>& target,
-                                     std::vector<SerializedByte>& buffer) {
-    return serialize_to_internal(target.get(), buffer);
+[[nodiscard]] ErrorCode SerializeTo(const std::shared_ptr<T>& target,
+                                    std::vector<SerializedByte>& buffer) {
+    return SerializeToInternal(target.get(), buffer);
 }
 
 /**
@@ -354,7 +354,7 @@ template <typename T>
  * @return Shared pointer to deserialized object, or nullptr on failure
  */
 template <typename T>
-[[nodiscard]] std::shared_ptr<T> deserialize_from(
+[[nodiscard]] std::shared_ptr<T> DeserializeFrom(
     const std::vector<SerializedByte>& buffer) {
     try {
         // Deserialize the object

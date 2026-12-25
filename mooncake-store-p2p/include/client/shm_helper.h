@@ -23,7 +23,7 @@ class ShmHelper {
         bool is_hugetlb = false;  // Actual memfd backing for this allocation.
     };
 
-    static ShmHelper* getInstance();
+    static ShmHelper* get_instance();
 
     void* allocate(size_t size);
     int free(void* addr);
@@ -73,7 +73,7 @@ class ShmHelper {
     ShmHelper();
     ~ShmHelper();
 
-    std::shared_ptr<ShmSegment> find_segment(void* addr, bool include_padding);
+    std::shared_ptr<ShmSegment> find_segment_(void* addr, bool include_padding);
     std::vector<std::shared_ptr<ShmSegment>> shms_;
     static std::mutex shm_mutex_;
     bool use_hugepage_ = false;

@@ -4,7 +4,7 @@
 
 namespace mooncake {
 
-inline constexpr size_t kDefaultRedisOpLogWriteBatchSize = 64;
-inline constexpr size_t kMaxRedisOpLogWriteBatchSize = 1024;
+inline constexpr size_t DEFAULT_REDIS_OP_LOG_WRITE_BATCH_SIZE = 64;
+inline constexpr size_t MAX_REDIS_OP_LOG_WRITE_BATCH_SIZE = 1024;
 
 }  // namespace mooncake

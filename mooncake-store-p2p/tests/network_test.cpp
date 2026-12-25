@@ -14,7 +14,7 @@ TEST(UtilsTest, IsPortAvailable) {
     // Find an available port
     int test_port = -1;
     for (int port = 50000; port < 50010; ++port) {
-        if (isPortAvailable(port)) {
+        if (IsPortAvailable(port)) {
             test_port = port;
             break;
         }
@@ -22,7 +22,7 @@ TEST(UtilsTest, IsPortAvailable) {
     ASSERT_NE(test_port, -1) << "Could not find available port for testing";
 
     // Initially the port should be available
-    EXPECT_TRUE(isPortAvailable(test_port));
+    EXPECT_TRUE(IsPortAvailable(test_port));
 
     // Bind to the port to make it unavailable
     int sock = socket(AF_INET, SOCK_STREAM, 0);
@@ -38,20 +38,20 @@ TEST(UtilsTest, IsPortAvailable) {
     ASSERT_EQ(listen(sock, 1), 0);
 
     // Now the port should be unavailable
-    EXPECT_FALSE(isPortAvailable(test_port));
+    EXPECT_FALSE(IsPortAvailable(test_port));
 
     // Clean up
     close(sock);
 
     // Port should be available again
-    EXPECT_TRUE(isPortAvailable(test_port));
+    EXPECT_TRUE(IsPortAvailable(test_port));
 }
 
 TEST(UtilsTest, IsPortAvailableWithBindingConflict) {
     // Find an available port
     int test_port = -1;
     for (int port = 40000; port < 40010; ++port) {
-        if (isPortAvailable(port)) {
+        if (IsPortAvailable(port)) {
             test_port = port;
             break;
         }
@@ -60,7 +60,7 @@ TEST(UtilsTest, IsPortAvailableWithBindingConflict) {
     ASSERT_NE(test_port, -1) << "Could not find available port for testing";
 
     // Initially the port should be available
-    EXPECT_TRUE(isPortAvailable(test_port));
+    EXPECT_TRUE(IsPortAvailable(test_port));
 
     // Bind to the port to make it unavailable
     int sock = socket(AF_INET, SOCK_STREAM, 0);
@@ -79,13 +79,13 @@ TEST(UtilsTest, IsPortAvailableWithBindingConflict) {
     ASSERT_EQ(listen(sock, 1), 0);
 
     // Now the port should be unavailable
-    EXPECT_FALSE(isPortAvailable(test_port));
+    EXPECT_FALSE(IsPortAvailable(test_port));
 
     // Clean up
     close(sock);
 
     // Port should be available again
-    EXPECT_TRUE(isPortAvailable(test_port));
+    EXPECT_TRUE(IsPortAvailable(test_port));
 }
 
 TEST(UtilsTest, AutoPortBinderMultipleInstances) {
@@ -93,8 +93,8 @@ TEST(UtilsTest, AutoPortBinderMultipleInstances) {
     AutoPortBinder binder1;
     AutoPortBinder binder2;
 
-    int port1 = binder1.getPort();
-    int port2 = binder2.getPort();
+    int port1 = binder1.get_port();
+    int port2 = binder2.get_port();
 
     EXPECT_GT(port1, 0);
     EXPECT_GT(port2, 0);
@@ -125,7 +125,7 @@ TEST(UtilsTest, AutoPortBinderRAII) {
     int port;
     {
         AutoPortBinder binder;
-        port = binder.getPort();
+        port = binder.get_port();
         EXPECT_GT(port, 0);  // Should successfully get a port
 
         // Try to bind to the same port - should fail due to conflict
@@ -165,7 +165,7 @@ TEST(UtilsTest, AutoPortBinderRAII) {
 TEST(UtilsTest, AutoPortBinderCustomRange) {
     // Test custom port range
     AutoPortBinder binder(50000, 50100);
-    int port = binder.getPort();
+    int port = binder.get_port();
 
     EXPECT_GE(port, 50000);
     EXPECT_LE(port, 50100);
@@ -201,9 +201,9 @@ TEST(UtilsTest, AutoPortBinderRebindRecoversAndReleasesPort) {
     {
         // A single-port range makes the conflict deterministic.
         AutoPortBinder binder(port, port);
-        ASSERT_EQ(binder.getPort(), -1);
+        ASSERT_EQ(binder.get_port(), -1);
         ASSERT_EQ(binder.rebind(), -1);
-        EXPECT_EQ(binder.getPort(), -1);
+        EXPECT_EQ(binder.get_port(), -1);
 
         const int close_result = close(occupied.fd);
         occupied.fd = -1;
@@ -213,7 +213,7 @@ TEST(UtilsTest, AutoPortBinderRebindRecoversAndReleasesPort) {
         for (int attempt = 0; attempt < 2; ++attempt) {
             SCOPED_TRACE(attempt);
             ASSERT_EQ(binder.rebind(), port);
-            EXPECT_EQ(binder.getPort(), port);
+            EXPECT_EQ(binder.get_port(), port);
 
             const int bind_result = bind(
                 probe.fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));

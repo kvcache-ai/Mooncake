@@ -44,8 +44,8 @@ struct PyTensorInfo {
         }
 
         // Check ndim is within valid range (0 to shape array size)
-        const int kMaxDims = kMaxTensorDims;
-        if (validated.header.ndim < 0 || validated.header.ndim > kMaxDims) {
+        const int MAX_DIMS = kMaxTensorDims;
+        if (validated.header.ndim < 0 || validated.header.ndim > MAX_DIMS) {
             return false;
         }
 
@@ -64,7 +64,7 @@ struct PyTensorInfo {
     }
 };
 
-inline std::vector<int64_t> tensor_shape_to_vector(const py::handle &tensor) {
+inline std::vector<int64_t> TensorShapeToVector(const py::handle &tensor) {
     py::tuple shape_tuple = py::cast<py::tuple>(tensor.attr("shape"));
     std::vector<int64_t> shape;
     shape.reserve(shape_tuple.size());
@@ -74,24 +74,23 @@ inline std::vector<int64_t> tensor_shape_to_vector(const py::handle &tensor) {
     return shape;
 }
 
-inline TensorMetadata build_full_tensor_metadata(const py::handle &tensor,
-                                                 TensorDtype dtype_enum,
-                                                 size_t tensor_size) {
-    auto shape = tensor_shape_to_vector(tensor);
+inline TensorMetadata BuildFullTensorMetadata(const py::handle &tensor,
+                                              TensorDtype dtype_enum,
+                                              size_t tensor_size) {
+    auto shape = TensorShapeToVector(tensor);
     TensorMetadata metadata = BuildTensorMetadata(
         static_cast<int32_t>(dtype_enum), shape, shape, TensorLayoutKind::FULL);
     metadata.header.data_bytes = tensor_size;
     return metadata;
 }
 
-inline TensorMetadata build_tp_shard_metadata(const py::handle &full_tensor,
-                                              const py::handle &shard_tensor,
-                                              TensorDtype dtype_enum,
-                                              int tp_rank, int tp_size,
-                                              int split_dim,
-                                              size_t tensor_size) {
-    auto global_shape = tensor_shape_to_vector(full_tensor);
-    auto local_shape = tensor_shape_to_vector(shard_tensor);
+inline TensorMetadata BuildTpShardMetadata(const py::handle &full_tensor,
+                                           const py::handle &shard_tensor,
+                                           TensorDtype dtype_enum, int tp_rank,
+                                           int tp_size, int split_dim,
+                                           size_t tensor_size) {
+    auto global_shape = TensorShapeToVector(full_tensor);
+    auto local_shape = TensorShapeToVector(shard_tensor);
     if (global_shape.size() != local_shape.size() || split_dim < 0 ||
         split_dim >= static_cast<int>(local_shape.size())) {
         return TensorMetadata{};
@@ -113,7 +112,7 @@ inline TensorMetadata build_tp_shard_metadata(const py::handle &full_tensor,
     return metadata;
 }
 
-inline py::object materialize_contiguous_tensor(const py::handle &tensor) {
+inline py::object MaterializeContiguousTensor(const py::handle &tensor) {
     py::object contiguous = tensor.attr("contiguous")();
 #ifdef USE_MLU
     if (!contiguous.is(tensor) &&
@@ -131,10 +130,10 @@ inline py::object materialize_contiguous_tensor(const py::handle &tensor) {
     return contiguous;
 }
 
-inline PyTensorInfo extract_tensor_info_impl(const py::object &tensor,
-                                             const std::string &key_name,
-                                             bool require_contiguous,
-                                             const char *role) {
+inline PyTensorInfo ExtractTensorInfoImpl(const py::object &tensor,
+                                          const std::string &key_name,
+                                          bool require_contiguous,
+                                          const char *role) {
     PyTensorInfo info = {0, 0, {}, py::none()};
     if (py::cast<std::string>(tensor.attr("__class__").attr("__name__"))
             .find("Tensor") == std::string::npos) {
@@ -153,7 +152,7 @@ inline PyTensorInfo extract_tensor_info_impl(const py::object &tensor,
         }
 
         py::object inspected =
-            require_contiguous ? tensor : materialize_contiguous_tensor(tensor);
+            require_contiguous ? tensor : MaterializeContiguousTensor(tensor);
         info.owner = inspected;
         info.data_ptr = py::cast<uintptr_t>(inspected.attr("data_ptr")());
         size_t numel = py::cast<size_t>(inspected.attr("numel")());
@@ -175,7 +174,7 @@ inline PyTensorInfo extract_tensor_info_impl(const py::object &tensor,
             return {0, 0, {}, py::none()};
         }
         info.metadata =
-            build_full_tensor_metadata(inspected, dtype_enum, info.tensor_size);
+            BuildFullTensorMetadata(inspected, dtype_enum, info.tensor_size);
     } catch (const std::exception &e) {
         LOG(ERROR) << "Error extracting tensor info: " << e.what();
         return {0, 0, {}, py::none()};
@@ -184,14 +183,14 @@ inline PyTensorInfo extract_tensor_info_impl(const py::object &tensor,
     return info;
 }
 
-inline PyTensorInfo extract_tensor_info(const py::object &tensor,
-                                        const std::string &key_name = "") {
-    return extract_tensor_info_impl(tensor, key_name, false, "Input");
+inline PyTensorInfo ExtractTensorInfo(const py::object &tensor,
+                                      const std::string &key_name = "") {
+    return ExtractTensorInfoImpl(tensor, key_name, false, "Input");
 }
 
-inline std::pair<int64_t, int64_t> calculate_shard_range(int64_t dim_size,
-                                                         int rank,
-                                                         int shard_count) {
+inline std::pair<int64_t, int64_t> CalculateShardRange(int64_t dim_size,
+                                                       int rank,
+                                                       int shard_count) {
     if (dim_size < 0 || shard_count <= 0 || rank < 0 || rank >= shard_count) {
         return {0, 0};
     }
@@ -202,42 +201,42 @@ inline std::pair<int64_t, int64_t> calculate_shard_range(int64_t dim_size,
     return {start, end - start};
 }
 
-inline bool is_uniform_shardable_dim(int64_t dim_size, int shard_count) {
+inline bool IsUniformShardableDim(int64_t dim_size, int shard_count) {
     return dim_size >= 0 && shard_count > 0 && dim_size % shard_count == 0;
 }
 
-inline bool validate_uniform_shard_request(const std::vector<int64_t> &shape,
-                                           int split_dim, int shard_count,
-                                           const std::string &error_context) {
+inline bool ValidateUniformShardRequest(const std::vector<int64_t> &shape,
+                                        int split_dim, int shard_count,
+                                        const std::string &error_context) {
     if (split_dim < 0 || split_dim >= static_cast<int>(shape.size()) ||
         shard_count <= 0) {
         LOG(ERROR) << error_context << ": invalid shard parameters";
         return false;
     }
-    if (!is_uniform_shardable_dim(shape[split_dim], shard_count)) {
+    if (!IsUniformShardableDim(shape[split_dim], shard_count)) {
         LOG(ERROR) << error_context << ": only uniform sharding is supported";
         return false;
     }
     return true;
 }
 
-inline std::optional<py::object> materialize_shard_tensor(
+inline std::optional<py::object> MaterializeShardTensor(
     const py::handle &tensor, int split_dim, int rank, int shard_count) {
-    auto shape = tensor_shape_to_vector(tensor);
+    auto shape = TensorShapeToVector(tensor);
     if (rank < 0 || rank >= shard_count ||
-        !validate_uniform_shard_request(shape, split_dim, shard_count,
-                                        "materialize_shard_tensor")) {
+        !ValidateUniformShardRequest(shape, split_dim, shard_count,
+                                     "materialize_shard_tensor")) {
         return std::nullopt;
     }
 
     py::object torch_tensor = py::borrow<py::object>(tensor);
     const auto [start, size] =
-        calculate_shard_range(shape[split_dim], rank, shard_count);
-    return materialize_contiguous_tensor(
+        CalculateShardRange(shape[split_dim], rank, shard_count);
+    return MaterializeContiguousTensor(
         torch_tensor.attr("narrow")(split_dim, start, size));
 }
 
-inline std::optional<std::vector<PyTensorInfo>> build_tp_shard_infos(
+inline std::optional<std::vector<PyTensorInfo>> BuildTpShardInfos(
     const py::handle &tensor, int tp_size, int split_dim,
     const std::function<std::string(int)> &key_for_rank) {
     TensorDtype dtype_enum = get_tensor_dtype(tensor.attr("dtype"));
@@ -245,9 +244,9 @@ inline std::optional<std::vector<PyTensorInfo>> build_tp_shard_infos(
         return std::nullopt;
     }
 
-    auto shape = tensor_shape_to_vector(tensor);
-    if (!validate_uniform_shard_request(shape, split_dim, tp_size,
-                                        "build_tp_shard_infos")) {
+    auto shape = TensorShapeToVector(tensor);
+    if (!ValidateUniformShardRequest(shape, split_dim, tp_size,
+                                     "build_tp_shard_infos")) {
         return std::nullopt;
     }
 
@@ -255,15 +254,15 @@ inline std::optional<std::vector<PyTensorInfo>> build_tp_shard_infos(
     infos.reserve(tp_size);
 
     for (int rank = 0; rank < tp_size; ++rank) {
-        auto chunk = materialize_shard_tensor(tensor, split_dim, rank, tp_size);
+        auto chunk = MaterializeShardTensor(tensor, split_dim, rank, tp_size);
         if (!chunk.has_value()) {
             return std::nullopt;
         }
 
-        auto info = extract_tensor_info(*chunk, key_for_rank(rank));
+        auto info = ExtractTensorInfo(*chunk, key_for_rank(rank));
         info.metadata =
-            build_tp_shard_metadata(tensor, *chunk, dtype_enum, rank, tp_size,
-                                    split_dim, info.tensor_size);
+            BuildTpShardMetadata(tensor, *chunk, dtype_enum, rank, tp_size,
+                                 split_dim, info.tensor_size);
         if (!info.valid()) {
             return std::nullopt;
         }

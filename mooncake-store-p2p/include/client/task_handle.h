@@ -46,9 +46,9 @@ inline async_simple::coro::Lazy<tl::expected<V, ErrorCode>> AwaitExpectedFuture(
 
 // ============================================================================
 // TaskHandle<V> — abstract base for pending operations.
-// Wait() returns tl::expected<V, ErrorCode>, where ErrorCode is the error type
+// wait() returns tl::expected<V, ErrorCode>, where ErrorCode is the error type
 // and V is the value type on success.
-// WaitAsync() is the coroutine-friendly entry; default falls back to Wait()
+// wait_async() is the coroutine-friendly entry; default falls back to wait()
 // (sync block on the coroutine's current thread). Subclasses backed by an
 // asynchronously-completed future (see FutureHandle) override it for true
 // suspension.
@@ -58,18 +58,18 @@ template <typename V>
 class TaskHandle {
    public:
     virtual ~TaskHandle() = default;
-    virtual tl::expected<V, ErrorCode> Wait() = 0;
-    virtual async_simple::coro::Lazy<tl::expected<V, ErrorCode>> WaitAsync() {
-        co_return Wait();
+    virtual tl::expected<V, ErrorCode> wait() = 0;
+    virtual async_simple::coro::Lazy<tl::expected<V, ErrorCode>> wait_async() {
+        co_return wait();
     }
 };
 
 template <typename V>
 class ImmediateHandle : public TaskHandle<V> {
    public:
-    tl::expected<V, ErrorCode> Wait() override { return {}; }
+    tl::expected<V, ErrorCode> wait() override { return {}; }
 
-    static std::unique_ptr<ImmediateHandle<V>> Create() {
+    static std::unique_ptr<ImmediateHandle<V>> create() {
         return std::make_unique<ImmediateHandle<V>>();
     }
 };
@@ -83,10 +83,10 @@ class CallableTaskHandle : public TaskHandle<V> {
               std::make_unique<Wrapper<std::decay_t<F>>>(std::forward<F>(fn))) {
     }
 
-    tl::expected<V, ErrorCode> Wait() override { return impl_->invoke(); }
+    tl::expected<V, ErrorCode> wait() override { return impl_->invoke(); }
 
     template <typename F>
-    static std::unique_ptr<CallableTaskHandle<V>> Create(F&& fn) {
+    static std::unique_ptr<CallableTaskHandle<V>> create(F&& fn) {
         return std::make_unique<CallableTaskHandle<V>>(std::forward<F>(fn));
     }
 
@@ -115,9 +115,9 @@ class FutureHandle : public TaskHandle<V> {
         : request_storage_(std::move(request_storage)),
           future_(std::move(future)) {}
 
-    // Block on the Future via CV. Do not syncAwait(WaitAsync()): that can
+    // Block on the Future via CV. Do not syncAwait(wait_async()): that can
     // resume on the completing thread and run caller continuation there.
-    tl::expected<V, ErrorCode> Wait() override {
+    tl::expected<V, ErrorCode> wait() override {
         try {
             return std::move(future_).get();
         } catch (const std::exception& e) {
@@ -129,12 +129,12 @@ class FutureHandle : public TaskHandle<V> {
         }
     }
 
-    async_simple::coro::Lazy<tl::expected<V, ErrorCode>> WaitAsync() override {
+    async_simple::coro::Lazy<tl::expected<V, ErrorCode>> wait_async() override {
         co_return co_await AwaitExpectedFuture(std::move(future_));
     }
 
     template <typename T>
-    static std::unique_ptr<FutureHandle<V>> Create(
+    static std::unique_ptr<FutureHandle<V>> create(
         std::shared_ptr<T> request_storage,
         async_simple::Future<tl::expected<V, ErrorCode>> future) {
         return std::make_unique<FutureHandle<V>>(std::move(request_storage),

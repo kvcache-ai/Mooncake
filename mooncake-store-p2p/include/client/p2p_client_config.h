@@ -163,11 +163,12 @@ struct P2PClientConfig {
 
     // PreWrite / PinKey key lease: maximum time (ms) a key may stay in
     // intermediate (lease-protected) state before expiring.
-    static constexpr uint32_t kP2pDefaultKeyLeaseDurationMs = 5000;
+    static constexpr uint32_t P2P_DEFAULT_KEY_LEASE_DURATION_MS = 5000;
     // Interval (ms) for the background scanner that removes expired leases.
-    static constexpr uint32_t kP2pDefaultKeyLeaseScanIntervalMs = 1000;
-    uint32_t p2p_key_lease_duration_ms = kP2pDefaultKeyLeaseDurationMs;
-    uint32_t p2p_key_lease_scan_interval_ms = kP2pDefaultKeyLeaseScanIntervalMs;
+    static constexpr uint32_t P2P_DEFAULT_KEY_LEASE_SCAN_INTERVAL_MS = 1000;
+    uint32_t p2p_key_lease_duration_ms = P2P_DEFAULT_KEY_LEASE_DURATION_MS;
+    uint32_t p2p_key_lease_scan_interval_ms =
+        P2P_DEFAULT_KEY_LEASE_SCAN_INTERVAL_MS;
 
     // Cross-node transfer direction (reverse = owner TE, forward = accessor
     // TE). Configured at client startup only.

@@ -13,13 +13,13 @@
 namespace mooncake {
 
 template <typename T>
-struct is_tl_expected : std::false_type {};
+struct IsTlExpected : std::false_type {};
 
 template <typename T>
-struct is_tl_expected<tl::expected<T, ErrorCode>> : std::true_type {};
+struct IsTlExpected<tl::expected<T, ErrorCode>> : std::true_type {};
 
 template <typename T>
-concept TlExpected = is_tl_expected<std::decay_t<T>>::value;
+concept TlExpected = IsTlExpected<std::decay_t<T>>::value;
 
 /**
  * @brief A helper function to execute a single RPC call, handling common tasks
@@ -38,9 +38,9 @@ concept TlExpected = is_tl_expected<std::decay_t<T>>::value;
  */
 template <typename RpcCallable, typename LogRequestCallable,
           typename IncReqMetric, typename IncFailMetric>
-auto execute_rpc(std::string_view rpc_name, RpcCallable&& rpc_call,
-                 LogRequestCallable&& log_request,
-                 IncReqMetric&& inc_req_metric, IncFailMetric&& inc_fail_metric)
+auto ExecuteRpc(std::string_view rpc_name, RpcCallable&& rpc_call,
+                LogRequestCallable&& log_request, IncReqMetric&& inc_req_metric,
+                IncFailMetric&& inc_fail_metric)
     requires TlExpected<std::invoke_result_t<RpcCallable>>
 {
     ScopedVLogTimer timer(1, rpc_name.data());
@@ -52,7 +52,7 @@ auto execute_rpc(std::string_view rpc_name, RpcCallable&& rpc_call,
     if (!result.has_value()) {
         inc_fail_metric();
     }
-    timer.LogResponseExpected(result);
+    timer.log_response_expected(result);
 
     return result;
 }

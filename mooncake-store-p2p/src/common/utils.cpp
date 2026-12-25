@@ -9,23 +9,23 @@
 namespace mooncake {
 
 namespace {
-const std::string kMetricClusterID = [] {
+const std::string METRIC_CLUSTER_ID = [] {
     const char* value = std::getenv("MC_STORE_CLUSTER_ID");
     return value ? std::string(value) : std::string();
 }();
 }  // namespace
 
-std::map<std::string, std::string> merge_labels(
+std::map<std::string, std::string> MergeLabels(
     const std::map<std::string, std::string>& labels) {
     std::map<std::string, std::string> merged_labels;
-    if (!kMetricClusterID.empty()) {
-        merged_labels["cluster_id"] = kMetricClusterID;
+    if (!METRIC_CLUSTER_ID.empty()) {
+        merged_labels["cluster_id"] = METRIC_CLUSTER_ID;
     }
     merged_labels.insert(labels.begin(), labels.end());
     return merged_labels;
 }
 
-std::string formatDeviceNames(const std::string& device_names) {
+std::string FormatDeviceNames(const std::string& device_names) {
     std::stringstream ss(device_names);
     std::string item;
     std::vector<std::string> tokens;
@@ -43,7 +43,7 @@ std::string formatDeviceNames(const std::string& device_names) {
     return formatted;
 }
 
-std::vector<std::string> splitString(const std::string& str, char delimiter,
+std::vector<std::string> SplitString(const std::string& str, char delimiter,
                                      bool trim_spaces, bool keep_empty) {
     std::vector<std::string> result;
 

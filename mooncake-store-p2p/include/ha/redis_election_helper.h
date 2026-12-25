@@ -28,8 +28,8 @@ class RedisElectionHelperTestPeer;
  *
  * Only uses standard Redis commands + Lua scripts.
  *
- * Thread safety: election_ctx_ is shared between KeepLeader (background
- * thread) and GetMasterView (called from any thread). All accesses to
+ * Thread safety: election_ctx_ is shared between keep_leader (background
+ * thread) and get_master_view (called from any thread). All accesses to
  * election_ctx_ are serialized via election_mutex_. subscribe_ctx_ is
  * serialized via subscribe_mutex_; polling connections are thread-local.
  */
@@ -52,43 +52,43 @@ class RedisElectionHelper {
      * @brief Connect to Redis. Must be called before ElectLeader.
      * @return ErrorCode::OK on success.
      */
-    ErrorCode Connect();
+    ErrorCode connect();
 
     /**
      * @brief Elect self as leader. Blocks until this node wins election.
-     *        Same semantics as P2PMasterView::ElectLeader.
+     *        Same semantics as P2PMasterView::elect_leader.
      * @param master_address The address to register as leader.
      * @param version Output: epoch (monotonic version) from INCR.
      * @param lease_id Output: opaque lease identifier (local counter).
      */
-    void ElectLeader(const std::string& master_address, ViewVersionId& version,
-                     int& lease_id);
+    void elect_leader(const std::string& master_address, ViewVersionId& version,
+                      int& lease_id);
 
     /**
      * @brief Optional check called immediately before each Redis election
      *        attempt. Returning false skips the Redis CAS and retries later.
      */
-    void SetShouldElect(ShouldElect should_elect);
+    void set_should_elect(ShouldElect should_elect);
 
     /**
      * @brief Keep leadership by periodically renewing TTL. Blocks until
      *        leadership is lost (key no longer ours, or connection error).
      * @param lease_id The lease ID returned by ElectLeader.
      */
-    void KeepLeader(int lease_id);
+    void keep_leader(int lease_id);
 
     /**
      * @brief Cancel the keep-alive loop. For graceful shutdown.
      */
-    void CancelKeepAlive();
+    void cancel_keep_alive();
 
     /**
-     * @brief Cancel any in-progress ElectLeader/WatchLeader call.
+     * @brief Cancel any in-progress ElectLeader/watch_leader_ call.
      */
-    void CancelElection();
+    void cancel_election();
 
     /** Cancel blocking operations and wait until they have exited. */
-    void Shutdown();
+    void shutdown();
 
     /**
      * @brief Release our current Redis leadership.
@@ -97,7 +97,7 @@ class RedisElectionHelper {
      * Deletes only our leader value and wakes waiting candidates. Ownership
      * is validated before deletion, so a replacement view is never removed.
      */
-    ErrorCode ReleaseLeader();
+    ErrorCode release_leader();
 
     /**
      * @brief Get current leader's address and version from Redis.
@@ -105,23 +105,23 @@ class RedisElectionHelper {
      * @param version Output: leader epoch.
      * @return ErrorCode::OK on success, error if key not found or Redis error.
      */
-    ErrorCode GetMasterView(std::string& master_address,
-                            ViewVersionId& version);
+    ErrorCode get_master_view(std::string& master_address,
+                              ViewVersionId& version);
 
     // === Serialization (public for testability) ===
 
     /**
      * @brief Serialize leader value as JSON.
      */
-    static std::string SerializeLeaderValue(const std::string& address,
-                                            ViewVersionId epoch, int ttl_sec);
+    static std::string serialize_leader_value(const std::string& address,
+                                              ViewVersionId epoch, int ttl_sec);
 
     /**
      * @brief Parse leader value from JSON. Returns false on parse failure.
      */
-    static bool ParseLeaderValue(const std::string& json,
-                                 std::string& out_address,
-                                 ViewVersionId& out_epoch);
+    static bool parse_leader_value(const std::string& json,
+                                   std::string& out_address,
+                                   ViewVersionId& out_epoch);
 
    private:
     friend class RedisElectionHelperTestPeer;
@@ -134,16 +134,16 @@ class RedisElectionHelper {
      * @brief Atomically try to elect self once and return the outcome.
      *        Caller must hold election_mutex_.
      */
-    ElectionAttemptResult TryElectOnce(const std::string& master_address,
-                                       ViewVersionId& out_epoch,
-                                       std::string& existing_value);
+    ElectionAttemptResult try_elect_once_(const std::string& master_address,
+                                          ViewVersionId& out_epoch,
+                                          std::string& existing_value);
 
     /**
      * @brief Watch leader key until it expires (replaces etcd
      * WatchUntilDeleted). Uses SUBSCRIBE for fast notification + fallback
      * polling.
      */
-    void WatchLeader();
+    void watch_leader_();
 
     /**
      * @brief Fast-path watch: SUBSCRIBE to leader event channel, with a
@@ -151,42 +151,42 @@ class RedisElectionHelper {
      *        and the watch completed, false if subscribe failed (caller
      *        should fall back to pure polling).
      */
-    bool WatchLeaderSubscribe();
+    bool watch_leader_subscribe_();
 
     /**
      * @brief Slow-path watch: pure polling via a separate connection.
      *        Blocks until the leader key expires or cancel is requested.
      */
-    void WatchLeaderPolling();
+    void watch_leader_polling_();
 
     // True only when a successful GET confirms the key is absent. The caller
     // owns ctx and retries on its normal, cancellable polling interval.
-    bool PollLeaderOnce(redisContext*& ctx);
+    bool poll_leader_once_(redisContext*& ctx);
 
     /** Publish a best-effort wake-up after an ownership change. */
-    void PublishLeaderEvent(const std::string& event);
+    void publish_leader_event_(const std::string& event);
 
     /**
-     * @brief Reconnect a broken redisContext.
+     * @brief reconnect_ a broken redisContext.
      *        Caller must hold election_mutex_ if reconnecting election_ctx_.
      */
-    bool Reconnect(redisContext*& ctx);
+    bool reconnect_(redisContext*& ctx);
 
     /** Caller must hold subscribe_mutex_. */
-    bool ReconnectSubscribeLocked(bool record_metric = true);
+    bool reconnect_subscribe_locked_(bool record_metric = true);
 
-    bool BeginBlockingOperation();
-    bool BeginKeepAliveOperation();
-    void EndBlockingOperation();
-    void EndKeepAliveOperation();
-    bool WaitForElectionCancellation(std::chrono::milliseconds timeout);
-    bool WaitForKeepAliveCancellation(std::chrono::milliseconds timeout);
+    bool begin_blocking_operation_();
+    bool begin_keep_alive_operation_();
+    void end_blocking_operation_();
+    void end_keep_alive_operation_();
+    bool wait_for_election_cancellation_(std::chrono::milliseconds timeout);
+    bool wait_for_keep_alive_cancellation_(std::chrono::milliseconds timeout);
 
     /**
      * @brief Create a new authenticated connection to Redis.
      *        Used internally by Connect and for the polling connection.
      */
-    redisContext* CreateConnection();
+    redisContext* create_connection_();
 
     // === Redis key naming ===
 

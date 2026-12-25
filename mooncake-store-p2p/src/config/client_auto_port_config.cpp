@@ -6,7 +6,7 @@
 
 namespace mooncake {
 
-ClientAutoPortConfig ClientAutoPortConfig::FromEnvironment() {
+ClientAutoPortConfig ClientAutoPortConfig::from_environment() {
     ClientAutoPortConfig config;
     using Variables = ClientAutoPortEnvironmentVariables;
 

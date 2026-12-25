@@ -4,44 +4,44 @@
 
 namespace mooncake {
 
-P2PWriteRouteConfig RuntimeConfigStore::getDefaultWriteConfig() const {
+P2PWriteRouteConfig RuntimeConfigStore::get_default_write_config() const {
     std::shared_lock lock(mu_);
     return write_;
 }
 
-P2PReadRouteConfig RuntimeConfigStore::getDefaultReadConfig() const {
+P2PReadRouteConfig RuntimeConfigStore::get_default_read_config() const {
     std::shared_lock lock(mu_);
     return read_;
 }
 
-bool RuntimeConfigStore::updateWriteConfig(const Json::Value& json) {
+bool RuntimeConfigStore::update_write_config(const Json::Value& json) {
     std::unique_lock lock(mu_);
-    return applyPatch(write_, json);
+    return apply_patch_(write_, json);
 }
 
-void RuntimeConfigStore::updateReadConfig(const Json::Value& json) {
+void RuntimeConfigStore::update_read_config(const Json::Value& json) {
     std::unique_lock lock(mu_);
-    applyPatch(read_, json);
+    apply_patch_(read_, json);
 }
 
-Json::Value RuntimeConfigStore::exportConfig() const {
+Json::Value RuntimeConfigStore::export_config() const {
     std::shared_lock lock(mu_);
     Json::Value root;
-    root["write"] = toJson(write_);
-    root["read"] = toJson(read_);
+    root["write"] = to_json_(write_);
+    root["read"] = to_json_(read_);
     return root;
 }
 
-bool RuntimeConfigStore::loadFromJson(const Json::Value& root) {
+bool RuntimeConfigStore::load_from_json(const Json::Value& root) {
     if (root.isNull() || !root.isObject()) return true;
 
     std::unique_lock lock(mu_);
     bool ok = true;
     if (root.isMember("write")) {
-        ok = applyPatch(write_, root["write"]);
+        ok = apply_patch_(write_, root["write"]);
     }
     if (root.isMember("read")) {
-        applyPatch(read_, root["read"]);
+        apply_patch_(read_, root["read"]);
     }
     lock.unlock();
 
@@ -51,8 +51,8 @@ bool RuntimeConfigStore::loadFromJson(const Json::Value& root) {
 
 // --- Patch helpers ---
 
-bool RuntimeConfigStore::applyPatch(P2PWriteRouteConfig& config,
-                                    const Json::Value& json) {
+bool RuntimeConfigStore::apply_patch_(P2PWriteRouteConfig& config,
+                                      const Json::Value& json) {
     if (!json.isObject()) return false;
 
     // Apply the patch to a copy so that a rejected patch leaves the original
@@ -93,7 +93,7 @@ bool RuntimeConfigStore::applyPatch(P2PWriteRouteConfig& config,
         patched.priority_limit = json["priority_limit"].asInt();
     }
 
-    if (!patched.IsValid()) {
+    if (!patched.is_valid()) {
         LOG(WARNING) << "write config patch would produce an invalid config"
                      << ", rejected: " << patched;
         return false;
@@ -103,8 +103,8 @@ bool RuntimeConfigStore::applyPatch(P2PWriteRouteConfig& config,
     return true;
 }
 
-void RuntimeConfigStore::applyPatch(P2PReadRouteConfig& config,
-                                    const Json::Value& json) {
+void RuntimeConfigStore::apply_patch_(P2PReadRouteConfig& config,
+                                      const Json::Value& json) {
     if (!json.isObject()) return;
     if (json.isMember("max_candidates") && json["max_candidates"].isUInt64()) {
         config.max_candidates = json["max_candidates"].asUInt64();
@@ -128,9 +128,9 @@ void RuntimeConfigStore::applyPatch(P2PReadRouteConfig& config,
     }
 }
 
-// --- toJson helpers ---
+// --- to_json_ helpers ---
 
-Json::Value RuntimeConfigStore::toJson(const P2PWriteRouteConfig& config) {
+Json::Value RuntimeConfigStore::to_json_(const P2PWriteRouteConfig& config) {
     Json::Value json;
     json["max_candidates"] = Json::Value::UInt64(config.max_candidates);
     json["strategy"] = static_cast<int>(config.strategy);
@@ -147,7 +147,7 @@ Json::Value RuntimeConfigStore::toJson(const P2PWriteRouteConfig& config) {
     return json;
 }
 
-Json::Value RuntimeConfigStore::toJson(const P2PReadRouteConfig& config) {
+Json::Value RuntimeConfigStore::to_json_(const P2PReadRouteConfig& config) {
     Json::Value json;
     json["max_candidates"] = Json::Value::UInt64(config.max_candidates);
     Json::Value p2p;

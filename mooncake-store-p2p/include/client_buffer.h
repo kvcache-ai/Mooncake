@@ -47,7 +47,7 @@ class ClientBufferAllocator
     ClientBufferAllocator(ClientBufferAllocator&&) = delete;
     ClientBufferAllocator& operator=(ClientBufferAllocator&&) = delete;
 
-    [[nodiscard]] void* getBase() const {
+    [[nodiscard]] void* get_base() const {
         return external_buffer_ ? external_buffer_ : owned_buffer_.get();
     }
 
@@ -111,7 +111,7 @@ class BufferHandle {
  * @param handle The buffer handle to split
  * @return Vector of slices covering the entire buffer
  */
-std::vector<Slice> split_into_slices(BufferHandle& handle);
+std::vector<Slice> SplitIntoSlices(BufferHandle& handle);
 
 /**
  * @brief Split a buffer into slices of maximum kMaxSliceSize
@@ -119,6 +119,6 @@ std::vector<Slice> split_into_slices(BufferHandle& handle);
  * @param length The length of the buffer to split
  * @return Vector of slices covering the entire buffer
  */
-std::vector<Slice> split_into_slices(void* buffer, size_t length);
+std::vector<Slice> SplitIntoSlices(void* buffer, size_t length);
 
 }  // namespace mooncake

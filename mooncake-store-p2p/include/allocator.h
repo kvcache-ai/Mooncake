@@ -45,14 +45,14 @@ class AllocatedBuffer {
 
     [[nodiscard]] std::size_t size() const noexcept { return this->size_; }
 
-    [[nodiscard]] bool isAllocatorValid() const {
+    [[nodiscard]] bool is_allocator_valid() const {
         return !allocator_.expired();
     }
 
     // Serialize the buffer into a descriptor for transfer
     [[nodiscard]] Descriptor get_descriptor() const;
 
-    [[nodiscard]] std::string getSegmentName() const noexcept;
+    [[nodiscard]] std::string get_segment_name() const noexcept;
 
     // Friend declaration for operator<<
     friend std::ostream& operator<<(std::ostream& os,
@@ -60,10 +60,10 @@ class AllocatedBuffer {
 
     // Represents the serializable state
     struct Descriptor {
-        uint64_t size_;
-        uintptr_t buffer_address_;
-        std::string transport_endpoint_;
-        YLT_REFL(Descriptor, size_, buffer_address_, transport_endpoint_);
+        uint64_t size;
+        uintptr_t buffer_address;
+        std::string transport_endpoint;
+        YLT_REFL(Descriptor, size, buffer_address, transport_endpoint);
     };
 
    private:
@@ -95,8 +95,8 @@ class BufferAllocatorBase {
     virtual void deallocate(AllocatedBuffer* handle) = 0;
     virtual size_t capacity() const = 0;
     virtual size_t size() const = 0;
-    virtual std::string getSegmentName() const = 0;
-    virtual std::string getTransportEndpoint() const = 0;
+    virtual std::string get_segment_name() const = 0;
+    virtual std::string get_transport_endpoint() const = 0;
 
     /**
      * Returns the largest free region available in this allocator.
@@ -104,7 +104,7 @@ class BufferAllocatorBase {
      * Note: This is a best-effort estimate used for filtering. The actual
      * allocation may still fail due to race conditions or fragmentation.
      */
-    virtual size_t getLargestFreeRegion() const = 0;
+    virtual size_t get_largest_free_region() const = 0;
 
    protected:
     UsageObserver on_allocated_;
@@ -131,15 +131,15 @@ class OffsetBufferAllocator
 
     size_t capacity() const override { return total_size_; }
     size_t size() const override { return cur_size_.load(); }
-    std::string getSegmentName() const override { return segment_name_; }
-    std::string getTransportEndpoint() const override {
+    std::string get_segment_name() const override { return segment_name_; }
+    std::string get_transport_endpoint() const override {
         return transport_endpoint_;
     }
 
     /**
      * Returns the actual largest free region from the offset allocator.
      */
-    size_t getLargestFreeRegion() const override;
+    size_t get_largest_free_region() const override;
 
    private:
     // metadata
@@ -160,7 +160,7 @@ class SimpleAllocator {
     ~SimpleAllocator();
     void* allocate(size_t size);
     void deallocate(void* ptr, size_t size);
-    void* getBase() const { return base_.get(); }
+    void* get_base() const { return base_.get(); }
 
    private:
     // Destroy the handles before the pool and its backing memory.

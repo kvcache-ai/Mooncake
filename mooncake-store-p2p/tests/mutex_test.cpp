@@ -123,7 +123,7 @@ TEST(SharedMutexTest, LocksOnConstructionExclusive) {
 TEST(SharedMutexTest, LocksOnConstructionShared) {
     SharedMutex mtx;
     {
-        SharedMutexLocker locker(&mtx, shared_lock);
+        SharedMutexLocker locker(&mtx, SHARED_LOCK);
         EXPECT_TRUE(
             mtx.try_lock_shared());  // Multiple shared locks should be allowed
         // Note: This test does not attempt recursive locking (UB), just checks
@@ -155,7 +155,7 @@ TEST(SharedMutexTest, TryLockSuccess) {
 
 TEST(SharedMutexTest, TryLockSharedSuccess) {
     SharedMutex mtx;
-    SharedMutexLocker locker(&mtx, shared_lock);
+    SharedMutexLocker locker(&mtx, SHARED_LOCK);
     locker.unlock();
 
     bool result = locker.try_lock_shared();

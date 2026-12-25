@@ -194,9 +194,9 @@ class P2PMasterMetricManager {
     int64_t get_batch_get_write_route_items();
     int64_t get_batch_get_write_route_failed_items();
 
-    void UpdateClientMetrics(const UUID& client_id,
-                             const ClientMetricSnapshot& snapshot);
-    void OnClientRemoved(const UUID& client_id);
+    void update_client_metrics(const UUID& client_id,
+                               const ClientMetricSnapshot& snapshot);
+    void on_client_removed(const UUID& client_id);
 
     // --- Serialization ---
     /**
@@ -215,8 +215,8 @@ class P2PMasterMetricManager {
     P2PMasterMetricManager();
 
     // Update all metrics once to ensure zero values are serialized.
-    void update_metrics_for_zero_output();
-    void update_arch_metrics_for_zero_output();
+    void update_metrics_for_zero_output_();
+    void update_arch_metrics_for_zero_output_();
 
     // --- Metric Members ---
 

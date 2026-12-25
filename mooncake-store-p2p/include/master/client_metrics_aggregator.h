@@ -19,11 +19,11 @@ class ClientMetricsAggregator {
    public:
     ClientMetricsAggregator();
 
-    void Update(const UUID& client_id, const ClientMetricSnapshot& snapshot);
-    void OnClientRemoved(const UUID& client_id);
+    void update(const UUID& client_id, const ClientMetricSnapshot& snapshot);
+    void on_client_removed(const UUID& client_id);
 
-    void Serialize(std::string& out);
-    std::string Summary();
+    void serialize(std::string& out);
+    std::string summary();
 
    private:
     struct CounterGroup {
@@ -41,21 +41,21 @@ class ClientMetricsAggregator {
     };
 
     // Applies a signed delta to a gauge (dec for negative deltas).
-    static void ApplyDelta(int64_t delta, ylt::metric::gauge_t& gauge);
+    static void apply_delta_(int64_t delta, ylt::metric::gauge_t& gauge);
 
-    void ApplyDataMetricDelta(const DataMetricSnapshot& old_v,
-                              const DataMetricSnapshot& new_v,
-                              CounterGroup& group);
+    void apply_data_metric_delta_(const DataMetricSnapshot& old_v,
+                                  const DataMetricSnapshot& new_v,
+                                  CounterGroup& group);
 
-    void ApplyRemoveMetricDelta(const UUID& client_id,
-                                const ClientRemovalMetrics& old_v,
-                                ClientRemovalMetrics& new_v);
+    void apply_remove_metric_delta_(const UUID& client_id,
+                                    const ClientRemovalMetrics& old_v,
+                                    ClientRemovalMetrics& new_v);
 
     // Updates retention aggregates using this client's stored baseline.
     // Callers must hold mutex_ and replace or erase the stored snapshot
     // afterwards.
-    void UpdateRetention(const UUID& client_id,
-                         const KeyRetentionSnapshot& current);
+    void update_retention_(const UUID& client_id,
+                           const KeyRetentionSnapshot& current);
 
     mutable std::mutex mutex_;
     // Per-client baselines. Only the gauges are subtracted on client removal.

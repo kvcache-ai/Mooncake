@@ -34,7 +34,7 @@ class ClientBufferTest : public ::testing::Test {
         google::ShutdownGoogleLogging();
     }
 
-    static void ExpectUnmapped(void* base) {
+    static void expect_unmapped_(void* base) {
         unsigned char state;
         const int rc = mincore(base, 1, &state);
         const int error = errno;
@@ -42,12 +42,13 @@ class ClientBufferTest : public ::testing::Test {
         EXPECT_EQ(error, ENOMEM);
     }
 
-    static size_t MappedSize(const ClientBufferAllocator& pool) {
+    static size_t mapped_size_(const ClientBufferAllocator& pool) {
         return pool.owned_buffer_.get_deleter().mapped_size;
     }
 
     // Helper function to verify buffer handle properties
-    void VerifyBufferHandle(const BufferHandle& handle, size_t expected_size) {
+    void verify_buffer_handle_(const BufferHandle& handle,
+                               size_t expected_size) {
         EXPECT_NE(handle.ptr(), nullptr);
         EXPECT_EQ(handle.size(), expected_size);
 
@@ -63,7 +64,7 @@ class ClientBufferTest : public ::testing::Test {
     }
 
     // Helper function to check memory alignment
-    void VerifyAlignment(void* ptr, size_t alignment = 64) {
+    void verify_alignment_(void* ptr, size_t alignment = 64) {
         uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
         EXPECT_EQ(addr % alignment, 0)
             << "Memory not aligned to " << alignment << " bytes";
@@ -105,7 +106,7 @@ TEST_F(ClientBufferTest, RdmaExternalBufferRetainsCallerOwnership) {
                                                        storage.size(), "rdma")
                              .value();
         ASSERT_NE(allocator, nullptr);
-        EXPECT_EQ(allocator->getBase(), storage.data());
+        EXPECT_EQ(allocator->get_base(), storage.data());
     }
     std::memset(storage.data(), 0xa5, storage.size());
     EXPECT_EQ(storage.front(), 0xa5);
@@ -113,24 +114,24 @@ TEST_F(ClientBufferTest, RdmaExternalBufferRetainsCallerOwnership) {
 }
 
 TEST_F(ClientBufferTest, MappedPoolKeepsPaddingPrivateUntilLastHandle) {
-    if (get_hugepage_size_from_env() != 0) {
+    if (GetHugepageSizeFromEnv() != 0) {
         GTEST_SKIP() << "This test uses a regular-page mapping";
     }
     const size_t page = getpagesize();
     const size_t requested = page + 64;
     auto pool = ClientBufferAllocator::create(requested, "tcp", true);
     ASSERT_EQ(pool->size(), requested);
-    EXPECT_EQ(MappedSize(*pool), 2 * page);
+    EXPECT_EQ(mapped_size_(*pool), 2 * page);
     EXPECT_FALSE(pool->allocate(requested + 1));
     auto handle = pool->allocate(64);
     ASSERT_TRUE(handle);
-    void* base = pool->getBase();
+    void* base = pool->get_base();
     pool.reset();
 
     unsigned char state;
     EXPECT_EQ(mincore(base, 1, &state), 0);
     handle.reset();
-    ExpectUnmapped(base);
+    expect_unmapped_(base);
 }
 
 // Test multiple allocations
@@ -151,7 +152,7 @@ TEST_F(ClientBufferTest, MultipleAllocations) {
         ASSERT_TRUE(handle_opt.has_value()) << "Failed to allocate block " << i;
 
         BufferHandle handle = std::move(handle_opt.value());
-        VerifyBufferHandle(handle, alloc_size);
+        verify_buffer_handle_(handle, alloc_size);
         handles.push_back(std::move(handle));
     }
 
@@ -236,7 +237,7 @@ TEST_F(ClientBufferTest, BufferHandleMoveConstructor) {
     EXPECT_EQ(handle1.size(), 0);
 
     // Verify memory is still usable through handle2
-    VerifyBufferHandle(handle2, alloc_size);
+    verify_buffer_handle_(handle2, alloc_size);
 }
 
 // Test split_into_slices function
@@ -253,14 +254,14 @@ TEST_F(ClientBufferTest, SplitIntoSlices) {
     BufferHandle handle = std::move(handle_opt.value());
 
     // Test split_into_slices
-    auto slices = split_into_slices(handle);
+    auto slices = SplitIntoSlices(handle);
 
     // Verify slices cover the entire buffer
     size_t total_slice_size = 0;
     for (const auto& slice : slices) {
         EXPECT_NE(slice.ptr, nullptr);
         EXPECT_GT(slice.size, 0);
-        EXPECT_LE(slice.size, kMaxSliceSize);
+        EXPECT_LE(slice.size, MAX_SLICE_SIZE);
         total_slice_size += slice.size;
     }
 
@@ -291,7 +292,7 @@ TEST_F(ClientBufferTest, SplitIntoSlicesSmallBuffer) {
 
     BufferHandle handle = std::move(handle_opt.value());
 
-    auto slices = split_into_slices(handle);
+    auto slices = SplitIntoSlices(handle);
 
     // Should have exactly one slice for small buffer
     EXPECT_EQ(slices.size(), 1);
@@ -311,13 +312,13 @@ TEST_F(ClientBufferTest, SplitIntoSlicesPtrLength) {
     BufferHandle handle = std::move(handle_opt.value());
     void* buffer_ptr = handle.ptr();
     size_t length = handle.size();
-    auto slices = split_into_slices(buffer_ptr, length);
+    auto slices = SplitIntoSlices(buffer_ptr, length);
     // Verify slices cover the entire buffer
     size_t total_slice_size = 0;
     for (const auto& slice : slices) {
         EXPECT_NE(slice.ptr, nullptr);
         EXPECT_GT(slice.size, 0);
-        EXPECT_LE(slice.size, kMaxSliceSize);
+        EXPECT_LE(slice.size, MAX_SLICE_SIZE);
         total_slice_size += slice.size;
     }
     EXPECT_EQ(total_slice_size, alloc_size);

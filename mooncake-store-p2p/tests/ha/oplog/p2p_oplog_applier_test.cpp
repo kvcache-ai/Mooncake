@@ -39,42 +39,42 @@ OpLogEntry MakeEntry(uint64_t seq, OpType type, const std::string& key,
 OpLogEntry MakePublishRouteEntry(uint64_t seq, const std::string& object_key,
                                  const PublishRoutePayload& payload) {
     std::string data = SerializeP2PPayload(payload);
-    return MakeEntry(seq, OpType_PUBLISH_ROUTE, object_key, data);
+    return MakeEntry(seq, OP_TYPE_PUBLISH_ROUTE, object_key, data);
 }
 
 // Helper to create a valid WITHDRAW_ROUTE entry.
 OpLogEntry MakeWithdrawRouteEntry(uint64_t seq, const std::string& object_key,
                                   const WithdrawRoutePayload& payload) {
     std::string data = SerializeP2PPayload(payload);
-    return MakeEntry(seq, OpType_WITHDRAW_ROUTE, object_key, data);
+    return MakeEntry(seq, OP_TYPE_WITHDRAW_ROUTE, object_key, data);
 }
 
 // Helper to create a valid MOUNT_SEGMENT entry.
 OpLogEntry MakeMountSegmentEntry(uint64_t seq,
                                  const MountSegmentPayload& payload) {
     std::string data = SerializeP2PPayload(payload);
-    return MakeEntry(seq, OpType_MOUNT_SEGMENT, "", data);
+    return MakeEntry(seq, OP_TYPE_MOUNT_SEGMENT, "", data);
 }
 
 // Helper to create a valid UNMOUNT_SEGMENT entry.
 OpLogEntry MakeUnmountSegmentEntry(uint64_t seq,
                                    const UnmountSegmentPayload& payload) {
     std::string data = SerializeP2PPayload(payload);
-    return MakeEntry(seq, OpType_UNMOUNT_SEGMENT, "", data);
+    return MakeEntry(seq, OP_TYPE_UNMOUNT_SEGMENT, "", data);
 }
 
 // Helper to create a valid REGISTER_CLIENT entry.
 OpLogEntry MakeRegisterClientEntry(uint64_t seq,
                                    const RegisterClientPayload& payload) {
     std::string data = SerializeP2PPayload(payload);
-    return MakeEntry(seq, OpType_REGISTER_CLIENT, "", data);
+    return MakeEntry(seq, OP_TYPE_REGISTER_CLIENT, "", data);
 }
 
 // Helper to create a valid UNREGISTER_CLIENT entry.
 OpLogEntry MakeUnregisterClientEntry(uint64_t seq,
                                      const UnregisterClientPayload& payload) {
     std::string data = SerializeP2PPayload(payload);
-    return MakeEntry(seq, OpType_UNREGISTER_CLIENT, "", data);
+    return MakeEntry(seq, OP_TYPE_UNREGISTER_CLIENT, "", data);
 }
 
 // Create a common REMOVE OpLog entry.
@@ -100,11 +100,11 @@ void SkipSequenceWithFutureAdd(P2POpLogApplier& applier,
     future.segment_id = MakeUUID(2000 + skipped_sequence_id, 0);
     future.size = 1024;
 
-    ASSERT_FALSE(applier.ApplyOpLogEntry(
+    ASSERT_FALSE(applier.apply_op_log_entry(
         MakePublishRouteEntry(skipped_sequence_id + 1, future_key, future)));
-    applier.ConfirmMissingSequenceIds({skipped_sequence_id});
-    EXPECT_EQ(applier.ProcessPendingEntries(), 1u);
-    EXPECT_EQ(applier.GetExpectedSequenceId(), skipped_sequence_id + 2);
+    applier.confirm_missing_sequence_ids({skipped_sequence_id});
+    EXPECT_EQ(applier.process_pending_entries(), 1u);
+    EXPECT_EQ(applier.get_expected_sequence_id(), skipped_sequence_id + 2);
 }
 }  // namespace
 
@@ -125,9 +125,9 @@ TEST(P2POpLogApplierTest, ApplyPublishRoute) {
     payload.size = 4096;
 
     auto entry = MakePublishRouteEntry(1, "model-weights", payload);
-    EXPECT_TRUE(applier.ApplyOpLogEntry(entry));
+    EXPECT_TRUE(applier.apply_op_log_entry(entry));
 
-    auto objects = store.GetRoutes();
+    auto objects = store.get_routes();
     ASSERT_EQ(objects.size(), 1u);
     EXPECT_NE(objects.find("model-weights"), objects.end());
     EXPECT_EQ(objects.at("model-weights").locations.size(), 1u);
@@ -147,18 +147,18 @@ TEST(P2POpLogApplierTest, ApplyWithdrawRoute) {
     add_payload.client_id = client;
     add_payload.segment_id = seg;
     add_payload.size = 1024;
-    EXPECT_TRUE(
-        applier.ApplyOpLogEntry(MakePublishRouteEntry(1, "key1", add_payload)));
+    EXPECT_TRUE(applier.apply_op_log_entry(
+        MakePublishRouteEntry(1, "key1", add_payload)));
 
     WithdrawRoutePayload rm_payload;
     rm_payload.object_key = "key1";
     rm_payload.client_id = client;
     rm_payload.segment_id = seg;
-    EXPECT_TRUE(
-        applier.ApplyOpLogEntry(MakeWithdrawRouteEntry(2, "key1", rm_payload)));
+    EXPECT_TRUE(applier.apply_op_log_entry(
+        MakeWithdrawRouteEntry(2, "key1", rm_payload)));
 
     // Object should be removed (no replicas left)
-    EXPECT_EQ(store.GetRouteKeyCount(), 0u);
+    EXPECT_EQ(store.get_route_key_count(), 0u);
 }
 
 TEST(P2POpLogApplierTest, RejectsCentralizedRemoveWithoutMutatingRoutes) {
@@ -166,46 +166,47 @@ TEST(P2POpLogApplierTest, RejectsCentralizedRemoveWithoutMutatingRoutes) {
     P2POpLogApplier applier(&store, "test-cluster");
 
     // Centralized operations cannot mutate P2P route state.
-    ASSERT_TRUE(store.PublishRoute(
+    ASSERT_TRUE(store.publish_route(
         "key1", P2PRouteLocation{MakeUUID(1, 0), MakeUUID(10, 0)}, 100, 1));
-    ASSERT_TRUE(store.GetRoute("key1").has_value());
+    ASSERT_TRUE(store.get_route("key1").has_value());
 
     auto entry = MakeRemoveEntry(1, "key1");
-    EXPECT_FALSE(applier.ApplyOpLogEntry(entry));
-    EXPECT_TRUE(store.GetRoute("key1").has_value());
-    EXPECT_FALSE(applier.IsHealthy());
+    EXPECT_FALSE(applier.apply_op_log_entry(entry));
+    EXPECT_TRUE(store.get_route("key1").has_value());
+    EXPECT_FALSE(applier.is_healthy());
 }
 
 TEST(P2POpLogApplierTest, PendingEntriesUseP2POperationDispatch) {
     P2PStandbyMetadataStore store;
     P2POpLogApplier applier(&store, "test-cluster");
-    ASSERT_TRUE(store.PublishRoute(
+    ASSERT_TRUE(store.publish_route(
         "key", P2PRouteLocation{MakeUUID(1, 0), MakeUUID(10, 0)}, 1024, 1));
-    EXPECT_FALSE(applier.ApplyOpLogEntry(MakeRemoveEntry(2, "key")));
+    EXPECT_FALSE(applier.apply_op_log_entry(MakeRemoveEntry(2, "key")));
 
     UnregisterClientPayload first;
     first.client_id = MakeUUID(2, 0);
-    EXPECT_TRUE(applier.ApplyOpLogEntry(MakeUnregisterClientEntry(1, first)));
-    EXPECT_FALSE(applier.IsHealthy());
-    EXPECT_EQ(applier.GetFailedSequenceId(), 2);
-    EXPECT_EQ(applier.GetExpectedSequenceId(), 2);
-    EXPECT_TRUE(store.RouteExists("key"));
+    EXPECT_TRUE(
+        applier.apply_op_log_entry(MakeUnregisterClientEntry(1, first)));
+    EXPECT_FALSE(applier.is_healthy());
+    EXPECT_EQ(applier.get_failed_sequence_id(), 2);
+    EXPECT_EQ(applier.get_expected_sequence_id(), 2);
+    EXPECT_TRUE(store.route_exists("key"));
 }
 
 TEST(P2POpLogApplierTest, PromotionGapsOnlyApplyP2PDeletes) {
     MockOpLogStore oplog;
     P2PStandbyMetadataStore store;
     P2POpLogApplier applier(&store, "test-cluster", &oplog);
-    ASSERT_TRUE(store.PublishRoute(
+    ASSERT_TRUE(store.publish_route(
         "key", P2PRouteLocation{MakeUUID(1, 0), MakeUUID(10, 0)}, 1024, 1));
     SkipSequenceWithFutureAdd(applier, 1, "future");
-    ASSERT_EQ(oplog.WriteOpLog(MakeRemoveEntry(1, "key")), ErrorCode::OK);
+    ASSERT_EQ(oplog.write_op_log(MakeRemoveEntry(1, "key")), ErrorCode::OK);
 
-    const auto gaps = applier.TryResolveGapsOnceForPromotion();
+    const auto gaps = applier.try_resolve_gaps_once_for_promotion();
     EXPECT_EQ(gaps.fetched, 1);
     EXPECT_EQ(gaps.applied_deletes, 0);
-    EXPECT_TRUE(applier.IsHealthy());
-    EXPECT_TRUE(store.RouteExists("key"));
+    EXPECT_TRUE(applier.is_healthy());
+    EXPECT_TRUE(store.route_exists("key"));
 }
 
 TEST(P2POpLogApplierTest, ApplyMountSegment) {
@@ -224,9 +225,9 @@ TEST(P2POpLogApplierTest, ApplyMountSegment) {
     payload.segment = segment;
 
     auto entry = MakeMountSegmentEntry(1, payload);
-    EXPECT_TRUE(applier.ApplyOpLogEntry(entry));
+    EXPECT_TRUE(applier.apply_op_log_entry(entry));
 
-    auto info = store.GetClientInfo(client);
+    auto info = store.get_client_info(client);
     ASSERT_TRUE(info.has_value());
     ASSERT_EQ(info->segments.size(), 1u);
     EXPECT_EQ(info->segments[0].id, seg_id);
@@ -240,7 +241,7 @@ TEST(P2POpLogApplierTest, ApplyUnmountSegment) {
     auto seg_id = MakeUUID(100, 0);
 
     // First register client and mount
-    store.RegisterClient(client, "1.2.3.4", 50051, {});
+    store.register_client(client, "1.2.3.4", 50051, {});
 
     P2PSegment segment;
     segment.id = seg_id;
@@ -249,7 +250,7 @@ TEST(P2POpLogApplierTest, ApplyUnmountSegment) {
     MountSegmentPayload mount_payload;
     mount_payload.client_id = client;
     mount_payload.segment = segment;
-    applier.ApplyOpLogEntry(MakeMountSegmentEntry(1, mount_payload));
+    applier.apply_op_log_entry(MakeMountSegmentEntry(1, mount_payload));
 
     // Add a replica on this segment
     PublishRoutePayload add_payload;
@@ -257,18 +258,18 @@ TEST(P2POpLogApplierTest, ApplyUnmountSegment) {
     add_payload.client_id = client;
     add_payload.segment_id = seg_id;
     add_payload.size = 1024;
-    applier.ApplyOpLogEntry(MakePublishRouteEntry(2, "key1", add_payload));
+    applier.apply_op_log_entry(MakePublishRouteEntry(2, "key1", add_payload));
 
-    ASSERT_EQ(store.GetRouteKeyCount(), 1u);
+    ASSERT_EQ(store.get_route_key_count(), 1u);
 
     // Unmount — should cascade delete replica
     UnmountSegmentPayload umount_payload;
     umount_payload.segment_id = seg_id;
     umount_payload.client_id = client;
-    applier.ApplyOpLogEntry(MakeUnmountSegmentEntry(3, umount_payload));
+    applier.apply_op_log_entry(MakeUnmountSegmentEntry(3, umount_payload));
 
-    EXPECT_EQ(store.GetRouteKeyCount(), 0u);  // Object removed (no replicas)
-    auto info = store.GetClientInfo(client);
+    EXPECT_EQ(store.get_route_key_count(), 0u);  // Object removed (no replicas)
+    auto info = store.get_client_info(client);
     ASSERT_TRUE(info.has_value());
     EXPECT_EQ(info->segments.size(), 0u);  // Segment removed
 }
@@ -291,9 +292,9 @@ TEST(P2POpLogApplierTest, ApplyRegisterClient) {
     payload.segments = {segment};
 
     auto entry = MakeRegisterClientEntry(1, payload);
-    EXPECT_TRUE(applier.ApplyOpLogEntry(entry));
+    EXPECT_TRUE(applier.apply_op_log_entry(entry));
 
-    auto info = store.GetClientInfo(client);
+    auto info = store.get_client_info(client);
     ASSERT_TRUE(info.has_value());
     EXPECT_EQ(info->ip_address, "192.168.1.100");
     EXPECT_EQ(info->rpc_port, 50051u);
@@ -315,15 +316,15 @@ TEST(P2POpLogApplierTest, ApplyUnregisterClient) {
     register_payload.ip_address = "192.168.1.100";
     register_payload.rpc_port = 50051;
     register_payload.segments = {MakeSegment(seg, 2048)};
-    EXPECT_TRUE(
-        applier.ApplyOpLogEntry(MakeRegisterClientEntry(1, register_payload)));
+    EXPECT_TRUE(applier.apply_op_log_entry(
+        MakeRegisterClientEntry(1, register_payload)));
 
     RegisterClientPayload other_register_payload;
     other_register_payload.client_id = other_client;
     other_register_payload.ip_address = "192.168.1.101";
     other_register_payload.rpc_port = 50052;
     other_register_payload.segments = {MakeSegment(other_seg, 4096)};
-    EXPECT_TRUE(applier.ApplyOpLogEntry(
+    EXPECT_TRUE(applier.apply_op_log_entry(
         MakeRegisterClientEntry(2, other_register_payload)));
 
     PublishRoutePayload replica_payload;
@@ -331,7 +332,7 @@ TEST(P2POpLogApplierTest, ApplyUnregisterClient) {
     replica_payload.client_id = client;
     replica_payload.segment_id = seg;
     replica_payload.size = 1024;
-    EXPECT_TRUE(applier.ApplyOpLogEntry(
+    EXPECT_TRUE(applier.apply_op_log_entry(
         MakePublishRouteEntry(3, "shared-key", replica_payload)));
 
     PublishRoutePayload other_replica_payload;
@@ -339,17 +340,17 @@ TEST(P2POpLogApplierTest, ApplyUnregisterClient) {
     other_replica_payload.client_id = other_client;
     other_replica_payload.segment_id = other_seg;
     other_replica_payload.size = 1024;
-    EXPECT_TRUE(applier.ApplyOpLogEntry(
+    EXPECT_TRUE(applier.apply_op_log_entry(
         MakePublishRouteEntry(4, "shared-key", other_replica_payload)));
 
     UnregisterClientPayload unregister_payload;
     unregister_payload.client_id = client;
-    EXPECT_TRUE(applier.ApplyOpLogEntry(
+    EXPECT_TRUE(applier.apply_op_log_entry(
         MakeUnregisterClientEntry(5, unregister_payload)));
 
-    EXPECT_FALSE(store.GetClientInfo(client).has_value());
-    ASSERT_TRUE(store.GetClientInfo(other_client).has_value());
-    auto objects = store.GetRoutes();
+    EXPECT_FALSE(store.get_client_info(client).has_value());
+    ASSERT_TRUE(store.get_client_info(other_client).has_value());
+    auto objects = store.get_routes();
     auto object_it = objects.find("shared-key");
     ASSERT_NE(object_it, objects.end());
     ASSERT_EQ(object_it->second.locations.size(), 1u);
@@ -367,25 +368,25 @@ TEST(P2POpLogApplierTest, ReplayPublishRouteAlreadyInSnapshotIsNoOp) {
 
     auto client = MakeUUID(1, 0);
     auto seg = MakeUUID(10, 0);
-    store.RegisterClient(client, "192.168.1.100", 50051,
-                         {MakeSegment(seg, 4096)});
-    ASSERT_TRUE(store.PublishRoute("snapshot-key",
-                                   P2PRouteLocation{client, seg}, 1024, 101));
-    applier.Recover(100);
+    store.register_client(client, "192.168.1.100", 50051,
+                          {MakeSegment(seg, 4096)});
+    ASSERT_TRUE(store.publish_route("snapshot-key",
+                                    P2PRouteLocation{client, seg}, 1024, 101));
+    applier.recover(100);
 
     PublishRoutePayload payload;
     payload.object_key = "snapshot-key";
     payload.client_id = client;
     payload.segment_id = seg;
     payload.size = 1024;
-    EXPECT_TRUE(applier.ApplyOpLogEntry(
+    EXPECT_TRUE(applier.apply_op_log_entry(
         MakePublishRouteEntry(101, "snapshot-key", payload)));
 
-    auto objects = store.GetRoutes();
+    auto objects = store.get_routes();
     ASSERT_EQ(objects.size(), 1u);
     ASSERT_EQ(objects.at("snapshot-key").locations.size(), 1u);
     EXPECT_EQ(objects.at("snapshot-key").last_sequence_id, 101u);
-    EXPECT_EQ(applier.GetExpectedSequenceId(), 102u);
+    EXPECT_EQ(applier.get_expected_sequence_id(), 102u);
 }
 
 TEST(P2POpLogApplierTest, ReplayMountSegmentAlreadyInSnapshotIsNoOp) {
@@ -395,19 +396,20 @@ TEST(P2POpLogApplierTest, ReplayMountSegmentAlreadyInSnapshotIsNoOp) {
     auto client = MakeUUID(1, 0);
     auto seg = MakeUUID(10, 0);
     P2PSegment segment = MakeSegment(seg, 4096);
-    store.RegisterClient(client, "192.168.1.100", 50051, {segment});
-    applier.Recover(100);
+    store.register_client(client, "192.168.1.100", 50051, {segment});
+    applier.recover(100);
 
     MountSegmentPayload payload;
     payload.client_id = client;
     payload.segment = segment;
-    EXPECT_TRUE(applier.ApplyOpLogEntry(MakeMountSegmentEntry(101, payload)));
+    EXPECT_TRUE(
+        applier.apply_op_log_entry(MakeMountSegmentEntry(101, payload)));
 
-    auto info = store.GetClientInfo(client);
+    auto info = store.get_client_info(client);
     ASSERT_TRUE(info.has_value());
     ASSERT_EQ(info->segments.size(), 1u);
     EXPECT_EQ(info->segments[0].id, seg);
-    EXPECT_EQ(applier.GetExpectedSequenceId(), 102u);
+    EXPECT_EQ(applier.get_expected_sequence_id(), 102u);
 }
 
 TEST(P2POpLogApplierTest, ReplayRegisterClientAlreadyInSnapshotIsStable) {
@@ -419,57 +421,59 @@ TEST(P2POpLogApplierTest, ReplayRegisterClientAlreadyInSnapshotIsStable) {
     auto later_seg = MakeUUID(20, 0);
     P2PSegment registration_segment = MakeSegment(registration_seg, 4096);
     P2PSegment later_segment = MakeSegment(later_seg, 8192);
-    store.RegisterClient(client, "192.168.1.100", 50051,
-                         {registration_segment, later_segment});
-    applier.Recover(100);
+    store.register_client(client, "192.168.1.100", 50051,
+                          {registration_segment, later_segment});
+    applier.recover(100);
 
     RegisterClientPayload payload;
     payload.client_id = client;
     payload.ip_address = "192.168.1.100";
     payload.rpc_port = 50051;
     payload.segments = {registration_segment};
-    EXPECT_TRUE(applier.ApplyOpLogEntry(MakeRegisterClientEntry(101, payload)));
+    EXPECT_TRUE(
+        applier.apply_op_log_entry(MakeRegisterClientEntry(101, payload)));
 
-    auto info = store.GetClientInfo(client);
+    auto info = store.get_client_info(client);
     ASSERT_TRUE(info.has_value());
     EXPECT_EQ(info->ip_address, "192.168.1.100");
     EXPECT_EQ(info->rpc_port, 50051u);
     ASSERT_EQ(info->segments.size(), 2u);
     EXPECT_EQ(info->segments[0].id, registration_seg);
     EXPECT_EQ(info->segments[1].id, later_seg);
-    EXPECT_EQ(applier.GetExpectedSequenceId(), 102u);
+    EXPECT_EQ(applier.get_expected_sequence_id(), 102u);
 }
 
 TEST(P2POpLogApplierTest, ReplayWithdrawRouteAlreadyReflectedInSnapshotIsNoOp) {
     P2PStandbyMetadataStore store;
     P2POpLogApplier applier(&store, "test-cluster");
-    applier.Recover(100);
+    applier.recover(100);
 
     WithdrawRoutePayload payload;
     payload.object_key = "removed-key";
     payload.client_id = MakeUUID(1, 0);
     payload.segment_id = MakeUUID(10, 0);
-    EXPECT_TRUE(applier.ApplyOpLogEntry(
+    EXPECT_TRUE(applier.apply_op_log_entry(
         MakeWithdrawRouteEntry(101, "removed-key", payload)));
 
-    EXPECT_EQ(store.GetRouteKeyCount(), 0u);
-    EXPECT_EQ(applier.GetExpectedSequenceId(), 102u);
+    EXPECT_EQ(store.get_route_key_count(), 0u);
+    EXPECT_EQ(applier.get_expected_sequence_id(), 102u);
 }
 
 TEST(P2POpLogApplierTest,
      ReplayUnmountSegmentAlreadyReflectedInSnapshotIsNoOp) {
     P2PStandbyMetadataStore store;
     P2POpLogApplier applier(&store, "test-cluster");
-    applier.Recover(100);
+    applier.recover(100);
 
     UnmountSegmentPayload payload;
     payload.client_id = MakeUUID(1, 0);
     payload.segment_id = MakeUUID(10, 0);
-    EXPECT_TRUE(applier.ApplyOpLogEntry(MakeUnmountSegmentEntry(101, payload)));
+    EXPECT_TRUE(
+        applier.apply_op_log_entry(MakeUnmountSegmentEntry(101, payload)));
 
-    EXPECT_EQ(store.GetRouteKeyCount(), 0u);
-    EXPECT_EQ(store.GetClients().size(), 0u);
-    EXPECT_EQ(applier.GetExpectedSequenceId(), 102u);
+    EXPECT_EQ(store.get_route_key_count(), 0u);
+    EXPECT_EQ(store.get_clients().size(), 0u);
+    EXPECT_EQ(applier.get_expected_sequence_id(), 102u);
 }
 
 TEST(P2POpLogApplierTest,
@@ -477,16 +481,16 @@ TEST(P2POpLogApplierTest,
     P2PStandbyMetadataStore store;
     P2POpLogApplier applier(&store, "test-cluster");
     auto client = MakeUUID(1, 0);
-    applier.Recover(100);
+    applier.recover(100);
 
     UnregisterClientPayload payload;
     payload.client_id = client;
     EXPECT_TRUE(
-        applier.ApplyOpLogEntry(MakeUnregisterClientEntry(101, payload)));
+        applier.apply_op_log_entry(MakeUnregisterClientEntry(101, payload)));
 
-    EXPECT_FALSE(store.GetClientInfo(client).has_value());
-    EXPECT_EQ(store.GetRouteKeyCount(), 0u);
-    EXPECT_EQ(applier.GetExpectedSequenceId(), 102u);
+    EXPECT_FALSE(store.get_client_info(client).has_value());
+    EXPECT_EQ(store.get_route_key_count(), 0u);
+    EXPECT_EQ(applier.get_expected_sequence_id(), 102u);
 }
 
 TEST(P2POpLogApplierTest, AlreadyAppliedP2PSequenceIsNoOp) {
@@ -501,23 +505,23 @@ TEST(P2POpLogApplierTest, AlreadyAppliedP2PSequenceIsNoOp) {
     first.client_id = client;
     first.segment_id = seg;
     first.size = 1024;
-    EXPECT_TRUE(applier.ApplyOpLogEntry(
+    EXPECT_TRUE(applier.apply_op_log_entry(
         MakePublishRouteEntry(1, "committed-key", first)));
-    EXPECT_EQ(applier.GetExpectedSequenceId(), 2u);
+    EXPECT_EQ(applier.get_expected_sequence_id(), 2u);
 
     PublishRoutePayload stale;
     stale.object_key = "stale-key";
     stale.client_id = MakeUUID(2, 0);
     stale.segment_id = MakeUUID(20, 0);
     stale.size = 2048;
-    EXPECT_TRUE(
-        applier.ApplyOpLogEntry(MakePublishRouteEntry(1, "stale-key", stale)));
+    EXPECT_TRUE(applier.apply_op_log_entry(
+        MakePublishRouteEntry(1, "stale-key", stale)));
 
-    auto objects = store.GetRoutes();
+    auto objects = store.get_routes();
     ASSERT_EQ(objects.size(), 1u);
     EXPECT_NE(objects.find("committed-key"), objects.end());
     EXPECT_EQ(objects.find("stale-key"), objects.end());
-    EXPECT_EQ(applier.GetExpectedSequenceId(), 2u);
+    EXPECT_EQ(applier.get_expected_sequence_id(), 2u);
 }
 
 // ============================================================================
@@ -544,11 +548,13 @@ TEST(P2POpLogApplierTest, EntriesAppliedInOrder) {
     p2.segment_id = seg;
     p2.size = 2048;
 
-    EXPECT_TRUE(applier.ApplyOpLogEntry(MakePublishRouteEntry(1, "key1", p1)));
-    EXPECT_TRUE(applier.ApplyOpLogEntry(MakePublishRouteEntry(2, "key2", p2)));
+    EXPECT_TRUE(
+        applier.apply_op_log_entry(MakePublishRouteEntry(1, "key1", p1)));
+    EXPECT_TRUE(
+        applier.apply_op_log_entry(MakePublishRouteEntry(2, "key2", p2)));
 
-    EXPECT_EQ(store.GetRouteKeyCount(), 2u);
-    EXPECT_EQ(applier.GetExpectedSequenceId(), 3u);
+    EXPECT_EQ(store.get_route_key_count(), 2u);
+    EXPECT_EQ(applier.get_expected_sequence_id(), 3u);
 }
 
 TEST(P2POpLogApplierTest, OutOfOrderEntryRejected) {
@@ -565,10 +571,11 @@ TEST(P2POpLogApplierTest, OutOfOrderEntryRejected) {
     p2.size = 2048;
 
     // Entry seq=2 arrives before seq=1 — should be rejected, not applied
-    EXPECT_FALSE(applier.ApplyOpLogEntry(MakePublishRouteEntry(2, "key2", p2)));
+    EXPECT_FALSE(
+        applier.apply_op_log_entry(MakePublishRouteEntry(2, "key2", p2)));
 
-    EXPECT_EQ(store.GetRouteKeyCount(), 0u);  // Not applied yet
-    EXPECT_EQ(applier.GetExpectedSequenceId(), 1u);
+    EXPECT_EQ(store.get_route_key_count(), 0u);  // Not applied yet
+    EXPECT_EQ(applier.get_expected_sequence_id(), 1u);
 }
 
 TEST(P2POpLogApplierTest, OutOfOrderEntryBufferedThenGapFillDrainsIt) {
@@ -591,13 +598,15 @@ TEST(P2POpLogApplierTest, OutOfOrderEntryBufferedThenGapFillDrainsIt) {
     p2.size = 2048;
 
     // seq=2 first — reported pending and buffered by the common applier.
-    EXPECT_FALSE(applier.ApplyOpLogEntry(MakePublishRouteEntry(2, "key2", p2)));
-    EXPECT_EQ(store.GetRouteKeyCount(), 0u);
+    EXPECT_FALSE(
+        applier.apply_op_log_entry(MakePublishRouteEntry(2, "key2", p2)));
+    EXPECT_EQ(store.get_route_key_count(), 0u);
 
     // seq=1 fills the gap; the common pending queue then applies seq=2.
-    EXPECT_TRUE(applier.ApplyOpLogEntry(MakePublishRouteEntry(1, "key1", p1)));
-    EXPECT_EQ(store.GetRouteKeyCount(), 2u);
-    EXPECT_EQ(applier.GetExpectedSequenceId(), 3u);
+    EXPECT_TRUE(
+        applier.apply_op_log_entry(MakePublishRouteEntry(1, "key1", p1)));
+    EXPECT_EQ(store.get_route_key_count(), 2u);
+    EXPECT_EQ(applier.get_expected_sequence_id(), 3u);
 }
 
 TEST(P2POpLogApplierTest, MissingEntryTimeoutSkipsGapAndDrainsP2PEntry) {
@@ -610,43 +619,43 @@ TEST(P2POpLogApplierTest, MissingEntryTimeoutSkipsGapAndDrainsP2PEntry) {
     payload.segment_id = MakeUUID(10, 0);
     payload.size = 1024;
 
-    EXPECT_FALSE(applier.ApplyOpLogEntry(
+    EXPECT_FALSE(applier.apply_op_log_entry(
         MakePublishRouteEntry(2, "after-gap", payload)));
-    applier.ProcessPendingEntries();  // start the common gap timer
+    applier.process_pending_entries();  // start the common gap timer
     std::this_thread::sleep_for(std::chrono::milliseconds(3100));
-    EXPECT_EQ(1u, applier.ProcessPendingEntries());
-    EXPECT_EQ(1u, store.GetRouteKeyCount());
-    EXPECT_EQ(3u, applier.GetExpectedSequenceId());
+    EXPECT_EQ(1u, applier.process_pending_entries());
+    EXPECT_EQ(1u, store.get_route_key_count());
+    EXPECT_EQ(3u, applier.get_expected_sequence_id());
 }
 
 TEST(P2POpLogApplierTest, LateSkippedP2PDeleteLikeEntriesAreApplied) {
     P2PStandbyMetadataStore store;
     P2POpLogApplier applier(&store, "test-cluster");
-    applier.Recover(1);
+    applier.recover(1);
 
     auto remove_client = MakeUUID(1, 0);
     auto remove_seg = MakeUUID(10, 0);
-    store.RegisterClient(remove_client, "192.168.1.100", 50051,
-                         {MakeSegment(remove_seg, 4096)});
-    ASSERT_TRUE(store.PublishRoute("late-remove-replica",
-                                   P2PRouteLocation{remove_client, remove_seg},
-                                   1024, 1));
+    store.register_client(remove_client, "192.168.1.100", 50051,
+                          {MakeSegment(remove_seg, 4096)});
+    ASSERT_TRUE(store.publish_route("late-remove-replica",
+                                    P2PRouteLocation{remove_client, remove_seg},
+                                    1024, 1));
     SkipSequenceWithFutureAdd(applier, 2, "future-after-remove-replica");
 
     WithdrawRoutePayload remove_payload;
     remove_payload.object_key = "late-remove-replica";
     remove_payload.client_id = remove_client;
     remove_payload.segment_id = remove_seg;
-    EXPECT_TRUE(applier.ApplyOpLogEntry(
+    EXPECT_TRUE(applier.apply_op_log_entry(
         MakeWithdrawRouteEntry(2, "late-remove-replica", remove_payload)));
-    EXPECT_EQ(store.GetRoutes().count("late-remove-replica"), 0u);
-    EXPECT_EQ(applier.GetExpectedSequenceId(), 4u);
+    EXPECT_EQ(store.get_routes().count("late-remove-replica"), 0u);
+    EXPECT_EQ(applier.get_expected_sequence_id(), 4u);
 
     auto unmount_client = MakeUUID(2, 0);
     auto unmount_seg = MakeUUID(20, 0);
-    store.RegisterClient(unmount_client, "192.168.1.101", 50052,
-                         {MakeSegment(unmount_seg, 4096)});
-    ASSERT_TRUE(store.PublishRoute(
+    store.register_client(unmount_client, "192.168.1.101", 50052,
+                          {MakeSegment(unmount_seg, 4096)});
+    ASSERT_TRUE(store.publish_route(
         "late-unmount-segment", P2PRouteLocation{unmount_client, unmount_seg},
         1024, 3));
     SkipSequenceWithFutureAdd(applier, 4, "future-after-unmount-segment");
@@ -654,36 +663,36 @@ TEST(P2POpLogApplierTest, LateSkippedP2PDeleteLikeEntriesAreApplied) {
     UnmountSegmentPayload unmount_payload;
     unmount_payload.client_id = unmount_client;
     unmount_payload.segment_id = unmount_seg;
-    EXPECT_TRUE(
-        applier.ApplyOpLogEntry(MakeUnmountSegmentEntry(4, unmount_payload)));
-    EXPECT_EQ(store.GetRoutes().count("late-unmount-segment"), 0u);
-    auto unmount_info = store.GetClientInfo(unmount_client);
+    EXPECT_TRUE(applier.apply_op_log_entry(
+        MakeUnmountSegmentEntry(4, unmount_payload)));
+    EXPECT_EQ(store.get_routes().count("late-unmount-segment"), 0u);
+    auto unmount_info = store.get_client_info(unmount_client);
     ASSERT_TRUE(unmount_info.has_value());
     EXPECT_TRUE(unmount_info->segments.empty());
-    EXPECT_EQ(applier.GetExpectedSequenceId(), 6u);
+    EXPECT_EQ(applier.get_expected_sequence_id(), 6u);
 
     auto unregister_client = MakeUUID(3, 0);
     auto unregister_seg = MakeUUID(30, 0);
-    store.RegisterClient(unregister_client, "192.168.1.102", 50053,
-                         {MakeSegment(unregister_seg, 4096)});
-    ASSERT_TRUE(store.PublishRoute(
+    store.register_client(unregister_client, "192.168.1.102", 50053,
+                          {MakeSegment(unregister_seg, 4096)});
+    ASSERT_TRUE(store.publish_route(
         "late-unregister-client",
         P2PRouteLocation{unregister_client, unregister_seg}, 1024, 5));
     SkipSequenceWithFutureAdd(applier, 6, "future-after-unregister-client");
 
     UnregisterClientPayload unregister_payload;
     unregister_payload.client_id = unregister_client;
-    EXPECT_TRUE(applier.ApplyOpLogEntry(
+    EXPECT_TRUE(applier.apply_op_log_entry(
         MakeUnregisterClientEntry(6, unregister_payload)));
-    EXPECT_FALSE(store.GetClientInfo(unregister_client).has_value());
-    EXPECT_EQ(store.GetRoutes().count("late-unregister-client"), 0u);
-    EXPECT_EQ(applier.GetExpectedSequenceId(), 8u);
+    EXPECT_FALSE(store.get_client_info(unregister_client).has_value());
+    EXPECT_EQ(store.get_routes().count("late-unregister-client"), 0u);
+    EXPECT_EQ(applier.get_expected_sequence_id(), 8u);
 }
 
 TEST(P2POpLogApplierTest, LateSkippedP2PAddLikeEntryIsDiscarded) {
     P2PStandbyMetadataStore store;
     P2POpLogApplier applier(&store, "test-cluster");
-    applier.Recover(1);
+    applier.recover(1);
 
     SkipSequenceWithFutureAdd(applier, 2, "future-after-add-like");
 
@@ -692,13 +701,13 @@ TEST(P2POpLogApplierTest, LateSkippedP2PAddLikeEntryIsDiscarded) {
     stale.client_id = MakeUUID(1, 0);
     stale.segment_id = MakeUUID(10, 0);
     stale.size = 1024;
-    EXPECT_TRUE(
-        applier.ApplyOpLogEntry(MakePublishRouteEntry(2, "late-add", stale)));
+    EXPECT_TRUE(applier.apply_op_log_entry(
+        MakePublishRouteEntry(2, "late-add", stale)));
 
-    auto objects = store.GetRoutes();
+    auto objects = store.get_routes();
     EXPECT_EQ(objects.count("late-add-replica"), 0u);
     EXPECT_EQ(objects.count("future-after-add-like"), 1u);
-    EXPECT_EQ(applier.GetExpectedSequenceId(), 4u);
+    EXPECT_EQ(applier.get_expected_sequence_id(), 4u);
 }
 
 // ============================================================================
@@ -711,37 +720,37 @@ TEST(P2POpLogApplierTest, UnknownOpTypeReturnsFalse) {
 
     // Use an OpType value that doesn't exist
     auto entry = MakeEntry(1, static_cast<OpType>(99), "key1", "");
-    EXPECT_FALSE(applier.ApplyOpLogEntry(entry));
-    EXPECT_FALSE(applier.IsHealthy());
-    EXPECT_EQ(1u, applier.GetFailedSequenceId());
-    EXPECT_EQ(99, applier.GetFailedOpType());
-    EXPECT_EQ("operation apply failed", applier.GetFailureReason());
+    EXPECT_FALSE(applier.apply_op_log_entry(entry));
+    EXPECT_FALSE(applier.is_healthy());
+    EXPECT_EQ(1u, applier.get_failed_sequence_id());
+    EXPECT_EQ(99, applier.get_failed_op_type());
+    EXPECT_EQ("operation apply failed", applier.get_failure_reason());
 }
 
 TEST(P2POpLogApplierTest, InvalidPublishRouteIsSkippedAsBestEffort) {
     P2PStandbyMetadataStore store;
     P2POpLogApplier applier(&store, "test-cluster");
 
-    auto entry = MakeEntry(1, OpType_PUBLISH_ROUTE, "key1", "invalid");
-    EXPECT_TRUE(applier.ApplyOpLogEntry(entry));
-    EXPECT_TRUE(applier.IsHealthy());
-    EXPECT_EQ(2u, applier.GetExpectedSequenceId());
-    EXPECT_EQ(0u, store.GetRouteKeyCount());
+    auto entry = MakeEntry(1, OP_TYPE_PUBLISH_ROUTE, "key1", "invalid");
+    EXPECT_TRUE(applier.apply_op_log_entry(entry));
+    EXPECT_TRUE(applier.is_healthy());
+    EXPECT_EQ(2u, applier.get_expected_sequence_id());
+    EXPECT_EQ(0u, store.get_route_key_count());
 }
 
 TEST(P2POpLogApplierTest, FutureInvalidPublishRoutePreservesOrdering) {
     P2PStandbyMetadataStore store;
     P2POpLogApplier applier(&store, "test-cluster");
 
-    auto invalid = MakeEntry(2, OpType_PUBLISH_ROUTE, "key2", "invalid");
-    EXPECT_FALSE(applier.ApplyOpLogEntry(invalid));
-    EXPECT_EQ(1u, applier.GetExpectedSequenceId());
+    auto invalid = MakeEntry(2, OP_TYPE_PUBLISH_ROUTE, "key2", "invalid");
+    EXPECT_FALSE(applier.apply_op_log_entry(invalid));
+    EXPECT_EQ(1u, applier.get_expected_sequence_id());
 
-    EXPECT_TRUE(applier.ApplyOpLogEntry(
-        MakeEntry(1, OpType_UNREGISTER_CLIENT, "",
+    EXPECT_TRUE(applier.apply_op_log_entry(
+        MakeEntry(1, OP_TYPE_UNREGISTER_CLIENT, "",
                   SerializeP2PPayload(UnregisterClientPayload{}))));
-    EXPECT_EQ(3u, applier.GetExpectedSequenceId());
-    EXPECT_TRUE(applier.IsHealthy());
+    EXPECT_EQ(3u, applier.get_expected_sequence_id());
+    EXPECT_TRUE(applier.is_healthy());
 }
 
 TEST(P2POpLogApplierTest, PublishSizeMismatchRemainsBestEffort) {
@@ -751,14 +760,14 @@ TEST(P2POpLogApplierTest, PublishSizeMismatchRemainsBestEffort) {
     payload.object_key = "key";
     payload.size = 1024;
     ASSERT_TRUE(
-        applier.ApplyOpLogEntry(MakePublishRouteEntry(1, "key", payload)));
+        applier.apply_op_log_entry(MakePublishRouteEntry(1, "key", payload)));
     payload.size = 2048;
     EXPECT_TRUE(
-        applier.ApplyOpLogEntry(MakePublishRouteEntry(2, "key", payload)));
-    EXPECT_TRUE(applier.IsHealthy());
-    EXPECT_EQ(applier.GetExpectedSequenceId(), 3);
-    ASSERT_TRUE(store.GetRoute("key").has_value());
-    EXPECT_EQ(store.GetRoute("key")->object_size, 1024);
+        applier.apply_op_log_entry(MakePublishRouteEntry(2, "key", payload)));
+    EXPECT_TRUE(applier.is_healthy());
+    EXPECT_EQ(applier.get_expected_sequence_id(), 3);
+    ASSERT_TRUE(store.get_route("key").has_value());
+    EXPECT_EQ(store.get_route("key")->object_size, 1024);
 }
 
 TEST(P2POpLogApplierTest, UnmountUsesClientAndSegmentIdentity) {
@@ -767,13 +776,14 @@ TEST(P2POpLogApplierTest, UnmountUsesClientAndSegmentIdentity) {
     const UUID segment{9, 9};
     const P2PRouteLocation first{{1, 1}, segment};
     const P2PRouteLocation second{{2, 2}, segment};
-    ASSERT_TRUE(store.PublishRoute("key", first, 1024, 1));
-    ASSERT_TRUE(store.PublishRoute("key", second, 1024, 1));
+    ASSERT_TRUE(store.publish_route("key", first, 1024, 1));
+    ASSERT_TRUE(store.publish_route("key", second, 1024, 1));
     UnmountSegmentPayload unmount;
     unmount.client_id = first.client_id;
     unmount.segment_id = segment;
-    ASSERT_TRUE(applier.ApplyOpLogEntry(MakeUnmountSegmentEntry(1, unmount)));
-    const auto route = store.GetRoute("key");
+    ASSERT_TRUE(
+        applier.apply_op_log_entry(MakeUnmountSegmentEntry(1, unmount)));
+    const auto route = store.get_route("key");
     ASSERT_TRUE(route.has_value());
     ASSERT_EQ(route->locations.size(), 1);
     EXPECT_EQ(route->locations.front(), second);
