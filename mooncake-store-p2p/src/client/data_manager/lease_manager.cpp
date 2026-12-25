@@ -61,7 +61,11 @@ size_t LeaseManager::shard_for_(std::string_view key) const {
 
 tl::expected<UUID, ErrorCode> LeaseManager::reserve_pending_write(
     std::string_view key, Clock::time_point deadline) {
-    if (key.empty()) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    if (key.empty()) {
+        LOG_EVERY_N(ERROR, 100)
+            << __func__ << ": empty key, error=" << ErrorCode::INVALID_PARAMS;
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
 
     auto& shard = *pending_writes_[shard_for_(key)];
     const auto now = clock_->now();
@@ -77,7 +81,8 @@ tl::expected<UUID, ErrorCode> LeaseManager::reserve_pending_write(
         if (it != shard.records.end()) {
             if (it->second.deadline > now) {
                 // Live claim. The caller has allocated nothing yet, which is
-                // the point of claiming before allocating.
+                // the point of claiming before allocating. Avoid logging
+                // expected write contention under the shard lock.
                 return tl::make_unexpected(ErrorCode::REPLICA_IS_PROCESSING);
             }
             evicted = std::move(it->second);
@@ -104,6 +109,9 @@ tl::expected<void, ErrorCode> LeaseManager::attach_pending_write_transaction(
     std::string_view key, const UUID& token, const UUID& tiler_id,
     std::variant<MutableBlock, CompletedBlock> transaction) {
     if (key.empty() || IsZeroUUID(token)) {
+        LOG_EVERY_N(ERROR, 100)
+            << __func__ << ": empty key or zero token, key=" << key
+            << ", error=" << ErrorCode::INVALID_PARAMS;
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     auto& shard = *pending_writes_[shard_for_(key)];
@@ -128,9 +136,9 @@ tl::expected<void, ErrorCode> LeaseManager::attach_pending_write_transaction(
         }
     }
     if (rejected.has_value()) {
-        LOG(ERROR)
-            << "AttachPendingWriteTransaction: no matching live claim, key="
-            << key;
+        LOG_EVERY_N(ERROR, 100)
+            << __func__ << ": no matching live claim, key=" << key
+            << ", tiler=" << tiler_id << ", error=" << error;
     }
     return tl::make_unexpected(error);
 }
@@ -139,6 +147,9 @@ tl::expected<LeaseManager::DetachedPendingWrite, ErrorCode>
 LeaseManager::detach_pending_write_transaction(std::string_view key,
                                                const UUID& token) {
     if (key.empty() || IsZeroUUID(token)) {
+        LOG_EVERY_N(ERROR, 100)
+            << __func__ << ": empty key or zero token, key=" << key
+            << ", error=" << ErrorCode::INVALID_PARAMS;
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     auto& shard = *pending_writes_[shard_for_(key)];
@@ -165,13 +176,21 @@ LeaseManager::detach_pending_write_transaction(std::string_view key,
             it->second.transaction.reset();
         }
     }
-    if (error != ErrorCode::OK) return tl::make_unexpected(error);
+    if (error != ErrorCode::OK) {
+        LOG_EVERY_N(ERROR, 100)
+            << __func__ << ": no matching live transaction, key=" << key
+            << ", error=" << error;
+        return tl::make_unexpected(error);
+    }
     return std::move(*detached);
 }
 
 tl::expected<PendingWriteLease, ErrorCode> LeaseManager::take_pending_write(
     std::string_view key, const UUID& token) {
     if (key.empty() || IsZeroUUID(token)) {
+        LOG_EVERY_N(ERROR, 100)
+            << __func__ << ": empty key or zero token, key=" << key
+            << ", error=" << ErrorCode::INVALID_PARAMS;
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     auto& shard = *pending_writes_[shard_for_(key)];
@@ -203,6 +222,12 @@ tl::expected<PendingWriteLease, ErrorCode> LeaseManager::take_pending_write(
     if (error != ErrorCode::OK) {
         // `taken` (an expired lease, if any) is destroyed here, unlocked.
         (void)have_taken;
+        // An absent claim is expected on an idempotent write_revoke.
+        if (error != ErrorCode::OBJECT_NOT_FOUND) {
+            LOG_EVERY_N(ERROR, 100)
+                << __func__ << ": rejected write lease, key=" << key
+                << ", error=" << error;
+        }
         return tl::make_unexpected(error);
     }
     return taken;
@@ -223,7 +248,11 @@ bool LeaseManager::has_pending_write(std::string_view key) const {
 
 tl::expected<PinLeaseResult, ErrorCode> LeaseManager::pin(
     ImmutableBlock block, Clock::time_point deadline) {
-    if (!block) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    if (!block) {
+        LOG_EVERY_N(ERROR, 100)
+            << __func__ << ": empty block, error=" << ErrorCode::INVALID_PARAMS;
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
 
     PinnedLeaseId id;
     id.key = block.key();
@@ -282,6 +311,9 @@ tl::expected<PinLeaseResult, ErrorCode> LeaseManager::pin(
 tl::expected<void, ErrorCode> LeaseManager::unpin(std::string_view key,
                                                   const UUID& token) {
     if (key.empty() || IsZeroUUID(token)) {
+        LOG_EVERY_N(ERROR, 100)
+            << __func__ << ": empty key or zero token, key=" << key
+            << ", error=" << ErrorCode::INVALID_PARAMS;
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     auto& shard = *pinned_reads_[shard_for_(key)];
@@ -307,8 +339,6 @@ tl::expected<void, ErrorCode> LeaseManager::unpin(std::string_view key,
             if (it == shard.records.end()) {
                 // by_token and records are maintained together, so this means
                 // the tables disagree.
-                LOG(ERROR) << "Pinned lease token index is out of sync, key="
-                           << key;
                 shard.by_token.erase(token_it);
                 error = ErrorCode::INTERNAL_ERROR;
             } else if (it->second.deadline <= now) {
@@ -329,7 +359,18 @@ tl::expected<void, ErrorCode> LeaseManager::unpin(std::string_view key,
     }
     // `released` dies here, unlocked, which is where the ImmutableBlock (and
     // possibly the physical block) is finally let go.
-    if (error != ErrorCode::OK) return tl::make_unexpected(error);
+    if (error != ErrorCode::OK) {
+        if (error == ErrorCode::INTERNAL_ERROR) {
+            LOG(ERROR) << __func__
+                       << ": pinned lease token index is out of sync, key="
+                       << key << ", error=" << error;
+        } else {
+            LOG_EVERY_N(ERROR, 100)
+                << __func__ << ": rejected read lease, key=" << key
+                << ", error=" << error;
+        }
+        return tl::make_unexpected(error);
+    }
     return {};
 }
 
