@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <csignal>
+#include <exception>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -20,6 +21,18 @@ namespace {
 constexpr int64_t WAIT_TIMEOUT_SECONDS = 10;
 constexpr auto DRAIN_REPORT_INTERVAL = std::chrono::seconds(10);
 constexpr auto POLL_INTERVAL = std::chrono::microseconds(100);
+
+void LogBatchCleanup(Transport::BatchID batch_id, const Status& status,
+                     const char* phase) {
+    if (status.ok()) return;
+    if (status.IsBatchCleanupDeferred()) {
+        VLOG(1) << "Batch cleanup deferred after " << phase
+                << ", batch=" << batch_id;
+        return;
+    }
+    LOG_EVERY_N(ERROR, 100) << "freeBatchID failed after " << phase
+                            << ", batch=" << batch_id << ", status=" << status;
+}
 
 async_simple::Future<tl::expected<void, ErrorCode>> MakeReadyFuture(
     tl::expected<void, ErrorCode> value) {
@@ -52,7 +65,12 @@ async_simple::Future<tl::expected<void, ErrorCode>> LaunchOnExecutor(
         } catch (...) {
             try {
                 promise->setException(std::current_exception());
+            } catch (const std::exception& e) {
+                LOG_EVERY_N(ERROR, 100)
+                    << "Transfer completion: setException failed: " << e.what();
             } catch (...) {
+                LOG_EVERY_N(ERROR, 100) << "Transfer completion: setException "
+                                           "threw an unknown exception";
             }
         }
         (*complete)();
@@ -62,7 +80,12 @@ async_simple::Future<tl::expected<void, ErrorCode>> LaunchOnExecutor(
     } catch (...) {
         try {
             promise->setException(std::current_exception());
+        } catch (const std::exception& e) {
+            LOG_EVERY_N(ERROR, 100)
+                << "Transfer launch: setException failed: " << e.what();
         } catch (...) {
+            LOG_EVERY_N(ERROR, 100)
+                << "Transfer launch: setException threw an unknown exception";
         }
         (*complete)();
     }
@@ -135,11 +158,7 @@ TransferCoordinator::submit_requests_(
         // Nothing reached the hardware, so the tasks stay WAITING forever and
         // the drain-then-free dance cannot help; free directly.
         auto freed = transfer_engine_->freeBatchID(batch_id);
-        if (!freed.ok()) {
-            LOG(WARNING) << "freeBatchID after a failed submit also failed, "
-                            "the descriptor may leak: "
-                         << freed.message();
-        }
+        LogBatchCleanup(batch_id, freed, "failed submission");
         return tl::make_unexpected(ErrorCode::TRANSFER_FAIL);
     }
     return batch_id;
@@ -287,10 +306,7 @@ void TransferCoordinator::cancel_batch_(Transport::BatchID batch_id,
         std::this_thread::sleep_for(POLL_INTERVAL);
     }
     auto freed = transfer_engine_->freeBatchID(batch_id);
-    if (!freed.ok()) {
-        LOG(WARNING) << "freeBatchID failed for a drained batch: "
-                     << freed.message();
-    }
+    LogBatchCleanup(batch_id, freed, "drain");
 }
 
 async_simple::coro::Lazy<void> TransferCoordinator::cancel_batch_coro_(
@@ -307,10 +323,7 @@ async_simple::coro::Lazy<void> TransferCoordinator::cancel_batch_coro_(
         (void)co_await coro_io::sleep_for(POLL_INTERVAL);
     }
     auto freed = transfer_engine_->freeBatchID(batch_id);
-    if (!freed.ok()) {
-        LOG(WARNING) << "freeBatchID failed for a drained batch: "
-                     << freed.message();
-    }
+    LogBatchCleanup(batch_id, freed, "async drain");
     co_return;
 }
 
@@ -335,7 +348,8 @@ tl::expected<void, ErrorCode> TransferCoordinator::wait_batch_(
             return tl::make_unexpected(ErrorCode::TRANSFER_FAIL);
         }
         if (poll == PollResult::COMPLETED) {
-            transfer_engine_->freeBatchID(batch_id);
+            auto freed = transfer_engine_->freeBatchID(batch_id);
+            LogBatchCleanup(batch_id, freed, "completion");
             return {};
         }
         std::this_thread::sleep_for(POLL_INTERVAL);
@@ -378,7 +392,8 @@ TransferCoordinator::wait_batch_coro_(Transport::BatchID batch_id,
             co_return tl::make_unexpected(ErrorCode::TRANSFER_FAIL);
         }
         if (poll == PollResult::COMPLETED) {
-            transfer_engine_->freeBatchID(batch_id);
+            auto freed = transfer_engine_->freeBatchID(batch_id);
+            LogBatchCleanup(batch_id, freed, "async completion");
             co_return tl::expected<void, ErrorCode>{};
         }
         (void)co_await coro_io::sleep_for(POLL_INTERVAL);

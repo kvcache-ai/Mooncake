@@ -36,10 +36,14 @@ inline async_simple::coro::Lazy<tl::expected<V, ErrorCode>> AwaitExpectedFuture(
     try {
         co_return co_await std::move(fut).via(ex);
     } catch (const std::exception& e) {
-        LOG(ERROR) << "AwaitExpectedFuture exception: " << e.what();
+        LOG_EVERY_N(ERROR, 100)
+            << "AwaitExpectedFuture failed, error=" << ErrorCode::INTERNAL_ERROR
+            << ": " << e.what();
         co_return tl::unexpected(ErrorCode::INTERNAL_ERROR);
     } catch (...) {
-        LOG(ERROR) << "AwaitExpectedFuture unknown exception";
+        LOG_EVERY_N(ERROR, 100)
+            << "AwaitExpectedFuture unknown exception, error="
+            << ErrorCode::INTERNAL_ERROR;
         co_return tl::unexpected(ErrorCode::INTERNAL_ERROR);
     }
 }
@@ -121,10 +125,14 @@ class FutureHandle : public TaskHandle<V> {
         try {
             return std::move(future_).get();
         } catch (const std::exception& e) {
-            LOG(ERROR) << "FutureHandle::Wait exception: " << e.what();
+            LOG_EVERY_N(ERROR, 100)
+                << "FutureHandle::wait failed, error="
+                << ErrorCode::INTERNAL_ERROR << ": " << e.what();
             return tl::unexpected(ErrorCode::INTERNAL_ERROR);
         } catch (...) {
-            LOG(ERROR) << "FutureHandle::Wait unknown exception";
+            LOG_EVERY_N(ERROR, 100)
+                << "FutureHandle::wait unknown exception, error="
+                << ErrorCode::INTERNAL_ERROR;
             return tl::unexpected(ErrorCode::INTERNAL_ERROR);
         }
     }

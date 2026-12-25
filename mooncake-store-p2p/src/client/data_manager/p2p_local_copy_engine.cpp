@@ -75,9 +75,11 @@ tl::expected<void, ErrorCode> P2PLocalCopyEngine::run_(
         // The staged copier accepts every pair, so reaching this means the
         // registry was built wrong rather than that the pair is exotic.
         unroutable_.fetch_add(1, std::memory_order_relaxed);
-        LOG(ERROR) << "No copier accepted a "
-                   << ToString(effective.source.domain) << " -> "
-                   << ToString(effective.destination.domain) << " copy";
+        LOG_EVERY_N(ERROR, 100)
+            << "No copier accepted " << ToString(effective.source.domain)
+            << " -> " << ToString(effective.destination.domain)
+            << ", bytes=" << effective.length
+            << ", error=" << ErrorCode::INVALID_PARAMS;
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     const CopyResult result = copier->copy(effective);
@@ -85,6 +87,12 @@ tl::expected<void, ErrorCode> P2PLocalCopyEngine::run_(
     bytes_.fetch_add(result.copied_bytes, std::memory_order_relaxed);
     if (!result.ok()) {
         failures_.fetch_add(1, std::memory_order_relaxed);
+        LOG_EVERY_N(ERROR, 100)
+            << "Local copy failed, source=" << ToString(effective.source.domain)
+            << ", destination=" << ToString(effective.destination.domain)
+            << ", requested=" << effective.length
+            << ", copied=" << result.copied_bytes
+            << ", error=" << result.status;
         return tl::make_unexpected(result.status);
     }
     return {};
@@ -93,6 +101,9 @@ tl::expected<void, ErrorCode> P2PLocalCopyEngine::run_(
 tl::expected<void, ErrorCode> P2PLocalCopyEngine::copy(
     const ImmutableBlock& source, MutableBlock& destination) const {
     if (!source || !destination) {
+        LOG_EVERY_N(ERROR, 100)
+            << "Local copy requires valid source and destination blocks, error="
+            << ErrorCode::INVALID_PARAMS;
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     const size_t total = source.size();
@@ -104,6 +115,9 @@ tl::expected<void, ErrorCode> P2PLocalCopyEngine::copy(
     BlockDataHandle* from = source.data_handle_for_copy();
     BlockDataHandle* into = destination.data_handle_for_copy();
     if (from == nullptr || into == nullptr) {
+        LOG_EVERY_N(ERROR, 100)
+            << "Local copy missing block handle, bytes=" << total
+            << ", error=" << ErrorCode::INTERNAL_ERROR;
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
 
@@ -117,9 +131,19 @@ tl::expected<void, ErrorCode> P2PLocalCopyEngine::copy(
 
 tl::expected<void, ErrorCode> P2PLocalCopyEngine::read_to_slices(
     const ImmutableBlock& source, const std::vector<Slice>& slices) const {
-    if (!source) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    if (!source) {
+        LOG_EVERY_N(ERROR, 100)
+            << __func__
+            << ": empty source block, error=" << ErrorCode::INVALID_PARAMS;
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
     BlockDataHandle* from = source.data_handle_for_copy();
-    if (from == nullptr) return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+    if (from == nullptr) {
+        LOG_EVERY_N(ERROR, 100)
+            << __func__ << ": missing source handle, key=" << source.key()
+            << ", error=" << ErrorCode::INTERNAL_ERROR;
+        return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+    }
 
     const size_t total = source.size();
     size_t offset = 0;
@@ -156,9 +180,20 @@ tl::expected<void, ErrorCode> P2PLocalCopyEngine::read_to_slices(
 
 tl::expected<void, ErrorCode> P2PLocalCopyEngine::write_from_slices(
     const std::vector<Slice>& slices, MutableBlock& destination) const {
-    if (!destination) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    if (!destination) {
+        LOG_EVERY_N(ERROR, 100)
+            << __func__
+            << ": empty destination block, error=" << ErrorCode::INVALID_PARAMS;
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
     BlockDataHandle* into = destination.data_handle_for_copy();
-    if (into == nullptr) return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+    if (into == nullptr) {
+        LOG_EVERY_N(ERROR, 100)
+            << __func__
+            << ": missing destination handle, bytes=" << destination.size()
+            << ", error=" << ErrorCode::INTERNAL_ERROR;
+        return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+    }
 
     const size_t capacity = destination.size();
     size_t offset = 0;
@@ -198,13 +233,24 @@ tl::expected<void, ErrorCode> P2PLocalCopyEngine::write_from_slices(
 tl::expected<void, ErrorCode> P2PLocalCopyEngine::read_to_buffer(
     const ImmutableBlock& source, void* destination, size_t size) const {
     if (!source || destination == nullptr) {
+        LOG_EVERY_N(ERROR, 100)
+            << __func__ << ": empty source or null destination, bytes=" << size
+            << ", error=" << ErrorCode::INVALID_PARAMS;
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     if (size < source.size()) {
+        LOG_EVERY_N(ERROR, 100)
+            << __func__ << ": destination too small, required=" << source.size()
+            << ", provided=" << size << ", error=" << ErrorCode::INVALID_PARAMS;
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     BlockDataHandle* from = source.data_handle_for_copy();
-    if (from == nullptr) return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+    if (from == nullptr) {
+        LOG_EVERY_N(ERROR, 100)
+            << __func__ << ": missing source handle, key=" << source.key()
+            << ", error=" << ErrorCode::INTERNAL_ERROR;
+        return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+    }
 
     CopyRequest request;
     request.source =

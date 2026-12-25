@@ -184,7 +184,12 @@ async_simple::Future<ResultType> AsyncMemcpyExecutor::submit_single_task(
         try {
             promise->setException(
                 std::make_exception_ptr(std::runtime_error("task cancelled")));
+        } catch (const std::exception& e) {
+            LOG_EVERY_N(ERROR, 100)
+                << "AsyncMemcpyExecutor cancellation failed: " << e.what();
         } catch (...) {
+            LOG_EVERY_N(ERROR, 100) << "AsyncMemcpyExecutor cancellation threw "
+                                       "an unknown exception";
         }
     };
 
