@@ -35,9 +35,9 @@ use crate::{LocalMemoryConfig, MooncakeCompatibilityFacade, StoreClient, StoreCl
 /// distinct owner-scoped segment.
 #[allow(dead_code)]
 pub(super) struct IsolationCluster {
-    pub metadata: Arc<InMemoryMetadataBackend>,
-    pub hub: Arc<TestTransport>,
-    pub clients: Vec<Arc<StoreClient>>,
+    pub(super) metadata: Arc<InMemoryMetadataBackend>,
+    hub: Arc<TestTransport>,
+    clients: Vec<Arc<StoreClient>>,
 }
 
 impl IsolationCluster {
@@ -45,7 +45,7 @@ impl IsolationCluster {
     /// client is configured with the **same default tenant**. These fixtures
     /// test logical namespace separation on an intentionally unbound backend;
     /// hard-isolated backends reject cross-tenant requests at the client edge.
-    pub fn with_clients(prefix: &str, n: usize) -> Self {
+    pub(super) fn with_clients(prefix: &str, n: usize) -> Self {
         Self::with_clients_setup(prefix, n, |_metadata| {})
     }
 
@@ -55,7 +55,7 @@ impl IsolationCluster {
     /// hot caches; otherwise the client may negative-cache "no policy"
     /// for the affected tenants and never observe the late install.
     #[allow(dead_code)]
-    pub fn with_clients_setup<F>(prefix: &str, n: usize, setup: F) -> Self
+    pub(super) fn with_clients_setup<F>(prefix: &str, n: usize, setup: F) -> Self
     where
         F: FnOnce(&Arc<InMemoryMetadataBackend>),
     {
@@ -93,7 +93,7 @@ impl IsolationCluster {
 
     /// Convenience: borrow the i-th client.
     #[allow(dead_code)]
-    pub fn client(&self, i: usize) -> &StoreClient {
+    pub(super) fn client(&self, i: usize) -> &StoreClient {
         &self.clients[i]
     }
 

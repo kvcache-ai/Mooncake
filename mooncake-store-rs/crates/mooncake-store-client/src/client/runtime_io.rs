@@ -2589,7 +2589,7 @@ impl StoreClient {
     /// Returns `Err` when its preconditions are not met (unresolved routes,
     /// unregistered destination buffers, cold backing, non-exact capacities);
     /// the caller then falls back to the payload-based implementation.
-    pub(crate) fn batch_get_into_multi_buffers_direct(
+    pub(super) fn batch_get_into_multi_buffers_direct(
         &self,
         requests: &mut [MultiBufferGetRequest<'_>],
     ) -> Result<Vec<usize>> {

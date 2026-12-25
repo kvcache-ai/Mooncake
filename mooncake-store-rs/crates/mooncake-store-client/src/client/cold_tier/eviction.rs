@@ -97,8 +97,7 @@ impl StorageOwnerState {
         let pending_delete_ids = self
             .pending_deletes
             .lock()
-            .entries
-            .values()
+            .tokens()
             .map(|entry| ClockEntryId {
                 route_key: entry.route_key.clone(),
                 segment_name: entry.identity.segment_name.clone(),

@@ -8,7 +8,7 @@ use mooncake_store_core::{Result, StoreError};
 
 mod backend;
 mod backing;
-pub mod extent_store;
+pub(crate) mod extent_store;
 mod managed;
 pub(in crate::client) mod managed_backend;
 mod object;
@@ -54,7 +54,7 @@ pub use kvcs::{
     KvcsLowLevelClient, KvcsMode,
 };
 
-pub(crate) fn ensure_batch_len(operation: &str, expected: usize, actual: usize) -> Result<()> {
+fn ensure_batch_len(operation: &str, expected: usize, actual: usize) -> Result<()> {
     if expected == actual {
         Ok(())
     } else {

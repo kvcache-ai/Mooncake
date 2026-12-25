@@ -1430,7 +1430,7 @@ struct BatchEntry {
 ///
 /// Flow: resolve routes → singleflight dedup (non-blocking) → group by device
 /// → batch staging alloc → batch SSD I/O → checksum → publish + pin.
-pub(in super::super) fn batch_read_from_cold_staged(
+pub(super) fn batch_read_from_cold_staged(
     storage_owner: &Arc<StorageOwnerState>,
     allocator: &Arc<parking_lot::Mutex<LocalAllocatorState>>,
     targets: Vec<crate::control_plane::ColdReadTarget>,
@@ -2262,7 +2262,7 @@ pub(in super::super) fn execute_owner_cold_restore_cas_phase(
 /// Eagerly initialize the staging pool during client startup.
 /// Called from `ensure_local_memory` after transports are registered, so the
 /// first cold restore batch does not pay the mmap + RDMA registration cost.
-pub(in super::super) fn try_init_staging_pool(storage_owner: &StorageOwnerState) -> Result<()> {
+fn try_init_staging_pool(storage_owner: &StorageOwnerState) -> Result<()> {
     get_or_init_staging_pool(storage_owner).map(|_| ())
 }
 

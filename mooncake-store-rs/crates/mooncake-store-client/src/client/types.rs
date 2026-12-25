@@ -6,10 +6,23 @@ pub use mooncake_store_route::placement::ObjectRef;
 
 #[derive(Clone, Debug, Default)]
 pub struct ReadQueryResultCache {
-    pub(super) entries: HashMap<ObjectKey, Option<ObjectRoute>>,
+    entries: HashMap<ObjectKey, Option<ObjectRoute>>,
 }
 
 impl ReadQueryResultCache {
+    pub(super) fn from_routes(
+        entries: impl IntoIterator<Item = (ObjectKey, Option<ObjectRoute>)>,
+    ) -> Self {
+        Self {
+            entries: entries.into_iter().collect(),
+        }
+    }
+
+    /// A cached miss must not trigger a second directory lookup.
+    pub(super) fn get(&self, key: &ObjectKey) -> Option<&Option<ObjectRoute>> {
+        self.entries.get(key)
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -145,13 +158,13 @@ impl NamespaceQuota {
 pub use mooncake_store_route::placement::ReplicationPolicy;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum ExplicitMigrationMode {
+pub(super) enum ExplicitMigrationMode {
     Copy,
     Move,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ReplicaReadSelector {
+pub(super) enum ReplicaReadSelector {
     Segment(SegmentName),
     /// Select the cold tier backing replica for a cold read (SSD restore).
     #[allow(dead_code)] // cold restore read path
@@ -165,11 +178,11 @@ pub enum ReplicaReadSelector {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ExplicitMigrationPlan {
-    pub mode: ExplicitMigrationMode,
-    pub source: ReplicaReadSelector,
-    pub target_segments: Vec<SegmentName>,
-    pub all_or_nothing: bool,
+pub(super) struct ExplicitMigrationPlan {
+    pub(super) mode: ExplicitMigrationMode,
+    pub(super) source: ReplicaReadSelector,
+    pub(super) target_segments: Vec<SegmentName>,
+    pub(super) all_or_nothing: bool,
 }
 
 #[derive(Clone, Debug)]

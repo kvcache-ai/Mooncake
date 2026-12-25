@@ -5,19 +5,19 @@ use parking_lot::Mutex;
 
 /// Counts readers of restored DRAM slots. A single promotion can serve several readers.
 #[derive(Default)]
-pub struct ReadPinRegistry {
+pub(super) struct ReadPinRegistry {
     pins: Mutex<BTreeMap<(SegmentName, u64), u32>>,
 }
 
 impl ReadPinRegistry {
     /// The owner acquires a pin when it prepares the slot for a reader.
-    pub fn pin(&self, segment: &SegmentName, offset: u64) {
+    pub(super) fn pin(&self, segment: &SegmentName, offset: u64) {
         let mut pins = self.pins.lock();
         *pins.entry((segment.clone(), offset)).or_default() += 1;
     }
 
     /// Confirm previously acquired pins. Retrying this probe must not add a reader.
-    pub fn pin_for_read<'a>(
+    pub(super) fn pin_for_read<'a>(
         &self,
         staged: impl IntoIterator<Item = &'a (SegmentName, u64)>,
     ) -> u64 {
@@ -28,11 +28,11 @@ impl ReadPinRegistry {
     }
 
     #[cfg(test)]
-    pub fn unpin(&self, segment: &SegmentName, offset: u64) {
+    pub(super) fn unpin(&self, segment: &SegmentName, offset: u64) {
         self.unpin_batch(&[(segment.clone(), offset)]);
     }
 
-    pub fn unpin_batch(&self, slots: &[(SegmentName, u64)]) {
+    pub(super) fn unpin_batch(&self, slots: &[(SegmentName, u64)]) {
         let mut pins = self.pins.lock();
         for slot in slots {
             if let Some(count) = pins.get_mut(slot) {
@@ -44,16 +44,16 @@ impl ReadPinRegistry {
         }
     }
 
-    pub fn is_pinned(&self, segment: &SegmentName, offset: u64) -> bool {
+    pub(super) fn is_pinned(&self, segment: &SegmentName, offset: u64) -> bool {
         self.pins.lock().contains_key(&(segment.clone(), offset))
     }
 
-    pub fn pinned_count(&self) -> usize {
+    pub(super) fn pinned_count(&self) -> usize {
         self.pins.lock().len()
     }
 
     /// The staging timeout can release a slot even when a reader never acknowledged it.
-    pub fn force_unpin(&self, segment: &SegmentName, offset: u64) {
+    pub(super) fn force_unpin(&self, segment: &SegmentName, offset: u64) {
         self.pins.lock().remove(&(segment.clone(), offset));
     }
 }

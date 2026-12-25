@@ -92,7 +92,7 @@ fn bootstrap_cold_tier_device(
     }
 }
 
-pub(crate) fn refresh_cold_tier_device_cache(
+pub(in crate::client) fn refresh_cold_tier_device_cache(
     metadata: &dyn MetadataBackend,
     cold_tier_device_cache: &SharedColdTierDeviceCache,
     operation: &'static str,

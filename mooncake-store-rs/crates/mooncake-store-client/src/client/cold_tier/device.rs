@@ -737,7 +737,7 @@ impl Drop for ColdTierAdmissionPermit {
 
 /// Free percentage for device selection.  Returns 0.0–100.0 when capacity is
 /// known, or -1.0 for unknown/zero capacity so those devices sort last.
-pub(crate) fn cold_tier_free_percentage(device: &ColdTierDeviceRecord) -> f64 {
+fn cold_tier_free_percentage(device: &ColdTierDeviceRecord) -> f64 {
     match device.capacity_bytes {
         Some(cap) if cap > 0 => {
             let used = device.used_bytes.saturating_add(device.reserved_bytes);

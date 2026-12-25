@@ -2294,11 +2294,9 @@ impl StoreClient {
                 .map(|key| ObjectKey::from_scope(scope, key))
                 .collect::<Vec<_>>();
             let routes = self.route_ops().load_routes(&object_keys)?;
-            let mut cache = ReadQueryResultCache::default();
-            for (object_key, route) in object_keys.into_iter().zip(routes) {
-                cache.entries.insert(object_key, route);
-            }
-            Ok(cache)
+            Ok(ReadQueryResultCache::from_routes(
+                object_keys.into_iter().zip(routes),
+            ))
         })();
         tracker.finish(
             &result,
@@ -2440,9 +2438,7 @@ impl StoreClient {
 
                 let resolved = metadata_cache.entry(key).or_insert_with(|| {
                     let object_key = ObjectKey::from_scope(scope, key);
-                    if let Some(cached) =
-                        query_cache.and_then(|cache| cache.entries.get(&object_key))
-                    {
+                    if let Some(cached) = query_cache.and_then(|cache| cache.get(&object_key)) {
                         self.resolve_readable_route(
                             tenant,
                             key,
