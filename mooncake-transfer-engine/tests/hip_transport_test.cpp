@@ -713,6 +713,119 @@ TEST(HipIpcTest, SameProcessOwnersShareAllocation) {
     for (void* ptr : {block, back}) (void)cudaFree(ptr);
 }
 
+// Regression test: auto-discover TransferEngine::init installs a host transport
+// (RDMA or TCP) and, when ENABLE_MULTI_PROTOCOL is compiled, co-installs HIP
+// onto LOCAL_SEGMENT_ID. Host DRAM buffers skipped by HipTransport must remain
+// transferable via the host transport instead of having LOCAL_SEGMENT_ID's
+// protocol overwritten with "hip".
+TEST(HipTransportTest, AutoDiscoverPreservesHostTransportForHostMemory) {
+    if (getenv("MC_HIP_TEST_IPC_TARGET") || getenv("MC_HIP_TEST_NO_DEVICES")) {
+        GTEST_SKIP();
+    }
+
+    char topo_path[] = "/tmp/mc_hip_empty_topo_XXXXXX";
+    int topo_fd = mkstemp(topo_path);
+    ASSERT_GE(topo_fd, 0);
+    ASSERT_EQ(write(topo_fd, "{}", 2), 2);
+    close(topo_fd);
+
+    const char* prev_topo = getenv("MC_CUSTOM_TOPO_JSON");
+    const std::string saved_topo = prev_topo ? prev_topo : "";
+    setenv("MC_CUSTOM_TOPO_JSON", topo_path, 1);
+
+    auto restore_env = [&]() {
+        if (prev_topo) {
+            setenv("MC_CUSTOM_TOPO_JSON", saved_topo.c_str(), 1);
+        } else {
+            unsetenv("MC_CUSTOM_TOPO_JSON");
+        }
+        unlink(topo_path);
+    };
+
+    TransferEngine owner(/*auto_discover=*/true);
+    TransferEngine reader(/*auto_discover=*/true);
+    ASSERT_EQ(owner.init(P2PHANDSHAKE, "127.0.0.1:17829", "127.0.0.1", 17829),
+              0);
+    ASSERT_EQ(reader.init(P2PHANDSHAKE, "127.0.0.1:17830", "127.0.0.1", 17830),
+              0);
+
+    std::vector<uint8_t> src(kLen, 0xA5);
+    std::vector<uint8_t> dst(kLen, 0x00);
+    ASSERT_EQ(owner.registerLocalMemory(src.data(), kLen, "cpu:0"), 0);
+    ASSERT_EQ(reader.registerLocalMemory(dst.data(), kLen, "cpu:0"), 0);
+
+    auto segment = reader.openSegment(owner.getLocalIpAndPort());
+    ASSERT_GE(segment, 0);
+
+    TransferRequest req;
+    req.opcode = TransferRequest::READ;
+    req.length = kLen;
+    req.source = dst.data();
+    req.target_id = segment;
+    req.target_offset = reinterpret_cast<uint64_t>(src.data());
+
+    auto batch_id = reader.allocateBatchID(1);
+    ASSERT_TRUE(reader.submitTransfer(batch_id, {req}).ok());
+    TransferStatus status;
+    do {
+        ASSERT_TRUE(reader.getTransferStatus(batch_id, 0, status).ok());
+    } while (status.s == TransferStatusEnum::WAITING);
+    EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
+    EXPECT_EQ(dst, src);
+    EXPECT_TRUE(reader.freeBatchID(batch_id).ok());
+
+    reader.unregisterLocalMemory(dst.data());
+    owner.unregisterLocalMemory(src.data());
+    restore_env();
+}
+
+TEST(HipTransportTest, NoDevicesChild) {
+    if (!getenv("MC_HIP_TEST_NO_DEVICES")) {
+        GTEST_SKIP()
+            << "Runs as the child of InstallFailsWhenNoDevicesVisible.";
+    }
+    TransferEngine manual(false);
+    ASSERT_EQ(manual.init(P2PHANDSHAKE, "127.0.0.1:17831", "127.0.0.1", 17831),
+              0);
+    EXPECT_EQ(manual.installTransport("hip", nullptr), nullptr);
+    EXPECT_EQ(manual.getTransport("hip"), nullptr);
+    auto desc = manual.getMetadata()->getSegmentDescByID(LOCAL_SEGMENT_ID);
+    if (desc) {
+        EXPECT_EQ(desc->protocol.find("hip"), std::string::npos);
+    }
+}
+
+TEST(HipTransportTest, InstallFailsWhenNoDevicesVisible) {
+    if (getenv("MC_HIP_TEST_IPC_TARGET") || getenv("MC_HIP_TEST_NO_DEVICES")) {
+        GTEST_SKIP();
+    }
+
+    std::vector<std::string> env = {
+        "MC_HIP_TEST_NO_DEVICES=1",
+        "HIP_VISIBLE_DEVICES=",
+        "ROCR_VISIBLE_DEVICES=",
+        "GTEST_FILTER=HipTransportTest.NoDevicesChild",
+    };
+    for (char** e = environ; *e; ++e) {
+        if (strncmp(*e, "GTEST_", 6) != 0 &&
+            strncmp(*e, "HIP_VISIBLE_DEVICES=", 20) != 0 &&
+            strncmp(*e, "ROCR_VISIBLE_DEVICES=", 21) != 0) {
+            env.emplace_back(*e);
+        }
+    }
+    std::vector<char*> envp;
+    for (auto& e : env) envp.push_back(e.data());
+    envp.push_back(nullptr);
+
+    char exe[] = "/proc/self/exe";
+    char* argv[] = {exe, nullptr};
+    pid_t pid;
+    ASSERT_EQ(posix_spawn(&pid, exe, nullptr, nullptr, argv, envp.data()), 0);
+    int wstatus = 0;
+    ASSERT_EQ(waitpid(pid, &wstatus, 0), pid);
+    EXPECT_TRUE(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+}
+
 int main(int argc, char** argv) {
     gflags::ParseCommandLineFlags(&argc, &argv, false);
     ::testing::InitGoogleTest(&argc, argv);
