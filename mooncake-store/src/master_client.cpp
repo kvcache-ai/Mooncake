@@ -95,6 +95,16 @@ struct RpcNameTraits<&MasterRpcContract::BatchGetReplicaList> {
 };
 
 template <>
+struct RpcNameTraits<&MasterRpcContract::PutStartStrict> {
+    static constexpr const char* value = "PutStartStrict";
+};
+
+template <>
+struct RpcNameTraits<&MasterRpcContract::BatchPutStartStrict> {
+    static constexpr const char* value = "BatchPutStartStrict";
+};
+
+template <>
 struct RpcNameTraits<&MasterRpcContract::BatchPiecePutStart> {
     static constexpr const char* value = "BatchPiecePutStart";
 };
@@ -925,9 +935,15 @@ MasterClient::PutStart(const std::string& key,
         total_slice_length += slice_length;
     }
 
-    auto result = invoke_rpc<&MasterRpcContract::PutStart,
-                             std::vector<Replica::Descriptor>>(
-        client_id_, key, total_slice_length, config, tenant_id_.value());
+    using Descriptors = std::vector<Replica::Descriptor>;
+    auto result =
+        config.allowed_memory_segments
+            ? invoke_rpc<&MasterRpcContract::PutStartStrict, Descriptors>(
+                  client_id_, key, total_slice_length, config,
+                  tenant_id_.value())
+            : invoke_rpc<&MasterRpcContract::PutStart, Descriptors>(
+                  client_id_, key, total_slice_length, config,
+                  tenant_id_.value());
     timer.LogResponseExpected(result);
     return result;
 }
@@ -950,10 +966,16 @@ MasterClient::BatchPutStart(
         total_slice_lengths.emplace_back(total_slice_length);
     }
 
-    auto result = invoke_batch_rpc<&MasterRpcContract::BatchPutStart,
-                                   std::vector<Replica::Descriptor>>(
-        keys.size(), client_id_, keys, total_slice_lengths, config,
-        tenant_id_.value());
+    using Descriptors = std::vector<Replica::Descriptor>;
+    auto result =
+        config.allowed_memory_segments
+            ? invoke_batch_rpc<&MasterRpcContract::BatchPutStartStrict,
+                               Descriptors>(keys.size(), client_id_, keys,
+                                            total_slice_lengths, config,
+                                            tenant_id_.value())
+            : invoke_batch_rpc<&MasterRpcContract::BatchPutStart, Descriptors>(
+                  keys.size(), client_id_, keys, total_slice_lengths, config,
+                  tenant_id_.value());
     timer.LogResponse("result=", result.size(), " operations");
     return result;
 }
@@ -1050,6 +1072,9 @@ MasterClient::UpsertStart(const std::string& key,
                           const std::vector<size_t>& slice_lengths,
                           const ReplicateConfig& config) {
     ScopedVLogTimer timer(1, "MasterClient::UpsertStart");
+    if (config.allowed_memory_segments) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
     timer.LogRequest("key=", key, ", slice_count=", slice_lengths.size());
 
     uint64_t total_slice_length = 0;
@@ -1070,6 +1095,9 @@ MasterClient::BatchUpsertStart(
     const std::vector<std::vector<uint64_t>>& slice_lengths,
     const ReplicateConfig& config) {
     ScopedVLogTimer timer(1, "MasterClient::BatchUpsertStart");
+    if (config.allowed_memory_segments) {
+        return {keys.size(), tl::make_unexpected(ErrorCode::INVALID_PARAMS)};
+    }
     timer.LogRequest("keys_count=", keys.size());
 
     std::vector<uint64_t> total_slice_lengths;

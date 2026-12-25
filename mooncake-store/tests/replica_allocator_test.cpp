@@ -165,6 +165,69 @@ TEST(ReplicaAllocatorTest, SameNameFallbackStaysWithinOneCandidateSet) {
     EXPECT_GT(failing->allocation_calls(), 0U);
 }
 
+TEST(ReplicaAllocatorTest, StrictNamesBoundFallbackAndEvictionDiagnostics) {
+    PlacementState state;
+    auto* other = state.Add("other", "endpoint-B");
+    std::vector<std::string> names{"missing", "endpoint-B"};
+    auto request = Request();
+    request.placement.allowed_segment_names = names;
+    PlacementDiagnostics diag;
+    ReplicaAllocator allocator(FreeRatioFirstPlacementPolicy{});
+    {
+        auto access = state.Access();
+        auto miss = allocator.Allocate(access, request, &diag);
+        ASSERT_FALSE(miss);
+        EXPECT_EQ(miss.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+        EXPECT_FALSE(diag.has_sufficient_active_entry_count);
+        EXPECT_FALSE(diag.has_serving_capacity_for_size);
+    }
+
+    auto* home = state.Add("home", "endpoint-A");
+    names = {"home", "home", "missing"};
+    request.placement.allowed_segment_names = names;
+    request.replicas.count = 2;
+    auto access = state.Access();
+    auto partial = allocator.Allocate(access, request, &diag);
+    ASSERT_TRUE(partial);
+    ASSERT_EQ(partial->size(), 1U);
+    EXPECT_EQ(ReplicaEndpoint(partial->front()), "endpoint-A");
+    EXPECT_FALSE(diag.has_sufficient_active_entry_count);
+    EXPECT_TRUE(diag.has_serving_capacity_for_size);
+
+    home->SetAlwaysFail();
+    request.replicas.count = 1;
+    auto full = allocator.Allocate(access, request, &diag);
+    ASSERT_FALSE(full);
+    EXPECT_EQ(full.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+    EXPECT_TRUE(diag.has_sufficient_active_entry_count);
+    EXPECT_EQ(other->allocation_calls(), 0U);
+
+    request.placement.allowed_segment_names.reset();
+    request.placement.preferred_segment_names = names;
+    auto soft = allocator.Allocate(access, request);
+    ASSERT_TRUE(soft);
+    EXPECT_EQ(ReplicaEndpoint(soft->front()), "endpoint-B");
+}
+
+TEST(ReplicaAllocatorTest, StrictNamesKeepCandidateKindAndExclusions) {
+    PlacementState state;
+    state.Add("native", "native");
+    state.Add("cxl", "cxl", 0, true, "binding");
+    std::vector<std::string> names{"native", "cxl"};
+    std::vector<std::string> excluded{"cxl"};
+    auto request = Request();
+    request.placement.allowed_segment_names = names;
+    request.placement.excluded_segment_names = excluded;
+    auto access = state.Access();
+    ReplicaAllocator allocator(
+        PreferredOnlyPlacementPolicy{AllocationCandidateKind::CXL});
+    EXPECT_FALSE(allocator.Allocate(access, request));
+    request.placement.excluded_segment_names = {};
+    auto result = allocator.Allocate(access, request);
+    ASSERT_TRUE(result);
+    EXPECT_EQ(ReplicaEndpoint(result->front()), "binding");
+}
+
 TEST(ReplicaAllocatorTest, FailedPreferencesFallBackBestEffort) {
     PlacementState state;
     state.Add("failed", "failed")->SetAlwaysFail();

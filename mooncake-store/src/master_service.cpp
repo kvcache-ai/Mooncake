@@ -5339,7 +5339,10 @@ auto MasterService::AllocateReplicas(const std::string& key,
         request.replicas.count = config.replica_num;
         request.replicas.type = ReplicaType::MEMORY;
         request.replicas.candidate_kind = AllocationCandidateKind::NATIVE;
-        if (!config.preferred_segment.empty()) {
+        if (config.allowed_memory_segments) {
+            request.placement.allowed_segment_names =
+                *config.allowed_memory_segments;
+        } else if (!config.preferred_segment.empty()) {
             request.placement.preferred_segment_name = config.preferred_segment;
         } else {
             request.placement.preferred_segment_names =
@@ -5350,8 +5353,9 @@ auto MasterService::AllocateReplicas(const std::string& key,
         }
         request.placement.fabric_domain = resolved->fabric_domain;
         request.placement.requester = std::move(resolved->requester);
-        if (!writer_host_id.empty() && !config.fabric_domain &&
-            !config.requester_placement && !config.requester_self_id) {
+        if (!config.allowed_memory_segments && !writer_host_id.empty() &&
+            !config.fabric_domain && !config.requester_placement &&
+            !config.requester_self_id) {
             request.host_affinity.writer_host_id = writer_host_id;
             request.host_affinity.object_key = key;
         }
@@ -6200,6 +6204,15 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
                              const uint64_t slice_length,
                              const ReplicateConfig& config)
     -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
+    if (config.allowed_memory_segments &&
+        (config.allowed_memory_segments->empty() || config.replica_num == 0 ||
+         config.nof_replica_num != 0 || config.dfs_replica_num != 0 ||
+         config.shared_nvme_kv_replica_num != 0 ||
+         std::any_of(config.allowed_memory_segments->begin(),
+                     config.allowed_memory_segments->end(),
+                     [](const auto& name) { return name.empty(); }))) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
     auto plan = PrepareWriteStart(client_id, key, object_id.tenant_id,
                                   slice_length, config, "put_start");
@@ -6222,8 +6235,8 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
         plan->residency_affinity_id, config.data_type);
     if (!member_tier) return tl::make_unexpected(member_tier.error());
     if (*member_tier == WeightResidencyState::COLD &&
-        (config.replica_num != 1 || config.nof_replica_num != 0 ||
-         config.dfs_replica_num != 0 ||
+        (config.allowed_memory_segments || config.replica_num != 1 ||
+         config.nof_replica_num != 0 || config.dfs_replica_num != 0 ||
          config.shared_nvme_kv_replica_num != 0)) {
         return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
     }
@@ -7023,6 +7036,9 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                                 const uint64_t slice_length,
                                 const ReplicateConfig& config)
     -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
+    if (config.allowed_memory_segments) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
     if (config.shared_nvme_kv_replica_num > 0) {
         return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
     }
