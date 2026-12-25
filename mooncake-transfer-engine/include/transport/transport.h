@@ -248,6 +248,7 @@ class Transport {
                 uint32_t retry_cnt;
                 uint32_t max_retry_cnt;
                 RdmaEndPoint *endpoint;  // Endpoint used for this transfer
+                void *dc_target;  // Resolved DcPeerTarget* when DC mode is used
                 RdmaCompletionToken auto_gid_token;
                 int qp_index;
             } rdma;
@@ -878,14 +879,24 @@ class Transport {
         std::atomic<uint64_t> pending{0};
 
         // Keep the normal RDMA post path off task and batch cache lines.
-        // A positive count is only a hint. The per-batch flag decides which
-        // slices to drop. The posting gate orders the increment with workers.
+        // `cancelled_batches` tracks active cancelled batches; `cancel_epoch`
+        // advances once per false->true transition so workers scan queued
+        // slices at most once per cancel event rather than on every post tick.
+        // The posting gate orders these updates with workers.
         inline static std::atomic<size_t> cancelled_batches{0};
+        inline static std::atomic<uint64_t> cancel_epoch{0};
+
+        static uint64_t cancelEpoch() {
+            return cancel_epoch.load(std::memory_order_acquire);
+        }
 
         void markCancelled() {
             cancelled_batches.fetch_add(1, std::memory_order_relaxed);
-            if (cancelled.exchange(true, std::memory_order_release))
+            if (cancelled.exchange(true, std::memory_order_release)) {
                 cancelled_batches.fetch_sub(1, std::memory_order_relaxed);
+                return;
+            }
+            cancel_epoch.fetch_add(1, std::memory_order_release);
         }
 
         ~BatchDesc() {

@@ -12,9 +12,11 @@
 #include <mutex>
 #include <string>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
 #include <thread>
 #include <unistd.h>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -262,12 +264,12 @@ class SharedUringRing {
     }
 
     tl::expected<size_t, ErrorCode> write(int fd, const void* buf, size_t len,
-                                          off_t off) {
+                                          off_t off, bool single_sqe = false) {
         cqe_errno_ = 0;
         if (!initialized_)
             return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
         return submit_rw(/*write=*/true, fd, const_cast<void*>(buf), len, off,
-                         /*use_fixed_buf=*/false);
+                         /*use_fixed_buf=*/false, single_sqe);
     }
 
     tl::expected<size_t, ErrorCode> vector_read(int fd, const iovec* iovs,
@@ -370,6 +372,7 @@ class SharedUringRing {
 
    private:
     friend void uring_testing::reset_thread_ring();
+    friend unsigned uring_testing::thread_ring_sqe_tail();
 
     // -----------------------------------------------------------------
     // Construction / destruction
@@ -657,10 +660,13 @@ class SharedUringRing {
         return {};
     }
 
-    // Chunked contiguous read or write.
+    // Chunked contiguous read or write. When `single_sqe` is set on a write,
+    // submit up to max_rw_count() in one SQE instead of splitting across
+    // QUEUE_DEPTH.
     tl::expected<size_t, ErrorCode> submit_rw(bool is_write, int fd, void* buf,
                                               size_t len, off_t off,
-                                              bool use_fixed_buf) {
+                                              bool use_fixed_buf,
+                                              bool single_sqe = false) {
         const ErrorCode err_code =
             is_write ? ErrorCode::FILE_WRITE_FAIL : ErrorCode::FILE_READ_FAIL;
         const bool fix_buf = (use_fixed_buf && buf_registered_);
@@ -671,7 +677,9 @@ class SharedUringRing {
         off_t cur = off;
 
         while (remaining > 0) {
-            size_t cs = calc_chunk(remaining, QUEUE_DEPTH);
+            size_t cs = (is_write && single_sqe)
+                            ? max_rw_count()
+                            : calc_chunk(remaining, QUEUE_DEPTH);
             uint64_t op = next_operation_tag();
             ReadDesc chunks[QUEUE_DEPTH];
             int n = 0;
@@ -874,6 +882,10 @@ void reset_thread_ring() { SharedUringRing::instance().reset_ring(); }
 void set_ring_exit_hook(std::function<void()> hook) {
     ring_exit_hook() = std::move(hook);
 }
+unsigned thread_ring_sqe_tail() {
+    auto& ring = SharedUringRing::instance();
+    return ring.initialized_ ? ring.ring_.sq.sqe_tail : 0;
+}
 }  // namespace uring_testing
 
 static void revoke_cloned_buffers_locked() {
@@ -898,7 +910,7 @@ UringFile::UringFile(const std::string& filename, int fd,
                      << filename;
     }
     if (use_direct_io_) {
-        LOG(INFO) << "[UringFile] O_DIRECT mode enabled for " << filename;
+        VLOG(1) << "[UringFile] O_DIRECT mode enabled for " << filename;
     }
 }
 
@@ -960,6 +972,46 @@ bool UringFile::in_registered_buffer(const void* buf, size_t len) const {
     return buf_addr >= rb && (buf_addr + len) <= (rb + r.buffer_size());
 }
 
+namespace {
+// Per-thread cache of st.st_dev -> in-place single-SQE limit: UringFile already
+// runs lock-free on a thread-local SharedUringRing, and bucket writes open a
+// new file per batch, so caching per thread avoids repeated sysfs reads without
+// adding a shared mutex.
+size_t cached_device_single_sqe_write_max(dev_t dev) {
+    constexpr size_t kMaxCachedDevices = 64;
+    thread_local std::unordered_map<dev_t, size_t> cache;
+    auto it = cache.find(dev);
+    if (it != cache.end()) return it->second;
+    const size_t limit = detail::read_device_single_sqe_write_max(dev);
+    if (cache.size() < kMaxCachedDevices) cache.emplace(dev, limit);
+    return limit;
+}
+}  // namespace
+
+bool UringFile::should_use_single_sqe(size_t length, off_t offset) const {
+    if (!use_direct_io_ || fd_ < 0) return false;
+    std::call_once(write_meta_once_, [this]() {
+        struct stat st{};
+        if (::fstat(fd_, &st) != 0 || !S_ISREG(st.st_mode)) return;
+        device_single_sqe_max_ = cached_device_single_sqe_write_max(st.st_dev);
+        known_file_size_.store(static_cast<int64_t>(st.st_size),
+                               std::memory_order_relaxed);
+    });
+    return detail::use_single_sqe_write(
+        length, offset, known_file_size_.load(std::memory_order_relaxed),
+        device_single_sqe_max_);
+}
+
+void UringFile::advance_known_file_size(off_t end_offset) {
+    if (!use_direct_io_ || end_offset <= 0) return;
+    int64_t target = static_cast<int64_t>(end_offset);
+    int64_t cur = known_file_size_.load(std::memory_order_relaxed);
+    while (cur >= 0 && target > cur &&
+           !known_file_size_.compare_exchange_weak(cur, target,
+                                                   std::memory_order_relaxed)) {
+    }
+}
+
 // ---------------------------------------------------------------------------
 // write
 // ---------------------------------------------------------------------------
@@ -989,7 +1041,8 @@ tl::expected<size_t, ErrorCode> UringFile::write(std::span<const char> data,
         src = static_cast<char*>(bounce);
     }
 
-    auto res = SharedUringRing::instance().write(fd_, src, write_len, 0);
+    auto res = SharedUringRing::instance().write(
+        fd_, src, write_len, 0, should_use_single_sqe(write_len, 0));
 
     if (bounce) free_aligned_buffer(bounce);
 
@@ -997,6 +1050,7 @@ tl::expected<size_t, ErrorCode> UringFile::write(std::span<const char> data,
         record_ring_errno();
         return make_error<size_t>(res.error());
     }
+    advance_known_file_size(static_cast<off_t>(res.value()));
     if (res.value() < length)
         return make_error<size_t>(ErrorCode::FILE_WRITE_FAIL);
     return length;
@@ -1063,8 +1117,13 @@ tl::expected<size_t, ErrorCode> UringFile::write_aligned(const void* buffer,
             return make_error<size_t>(ErrorCode::FILE_INVALID_BUFFER);
     }
 
-    auto res = SharedUringRing::instance().write(fd_, buffer, length, offset);
-    if (!res) record_ring_errno();
+    auto res = SharedUringRing::instance().write(
+        fd_, buffer, length, offset, should_use_single_sqe(length, offset));
+    if (!res) {
+        record_ring_errno();
+    } else {
+        advance_known_file_size(offset + static_cast<off_t>(res.value()));
+    }
     return res;
 }
 
@@ -1169,7 +1228,9 @@ tl::expected<size_t, ErrorCode> UringFile::vector_write(const iovec* iov,
     // Writing nothing is a no-op success.
     if (total == 0) return 0;
 
-    auto start = std::chrono::steady_clock::now();
+    const bool trace_timing = VLOG_IS_ON(1);
+    const auto start = trace_timing ? std::chrono::steady_clock::now()
+                                    : std::chrono::steady_clock::time_point{};
     tl::expected<size_t, ErrorCode> res;
 
     if (!use_direct_io_ ||
@@ -1206,23 +1267,31 @@ tl::expected<size_t, ErrorCode> UringFile::vector_write(const iovec* iov,
         }
         CopyFromIovec(static_cast<char*>(bounce.get()) + head, iov, iovcnt);
 
-        res = SharedUringRing::instance().write(fd_, bounce.get(), aligned_len,
-                                                aligned_off);
+        res = SharedUringRing::instance().write(
+            fd_, bounce.get(), aligned_len, aligned_off,
+            should_use_single_sqe(aligned_len, aligned_off));
 
         if (res && res.value() >= span) {
+            advance_known_file_size(aligned_off +
+                                    static_cast<off_t>(res.value()));
             res = total;
         } else if (res) {
+            advance_known_file_size(aligned_off +
+                                    static_cast<off_t>(res.value()));
             res = make_error<size_t>(ErrorCode::FILE_WRITE_FAIL);
         }
     }
     if (!res) record_ring_errno();
 
-    auto us = std::chrono::duration_cast<std::chrono::microseconds>(
-                  std::chrono::steady_clock::now() - start)
-                  .count();
-    if (us > 1000)
-        LOG(INFO) << "[UringFile::vector_write] fd=" << fd_
-                  << " iovcnt=" << iovcnt << " time=" << us << "us";
+    if (trace_timing) {
+        auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                      std::chrono::steady_clock::now() - start)
+                      .count();
+        if (us > 1000) {
+            VLOG(1) << "[UringFile::vector_write] fd=" << fd_
+                    << " iovcnt=" << iovcnt << " time=" << us << "us";
+        }
+    }
     return res;
 }
 
@@ -1237,7 +1306,9 @@ tl::expected<size_t, ErrorCode> UringFile::vector_read(const iovec* iov,
     // Reading nothing is a no-op success.
     if (expected_bytes == 0) return 0;
 
-    auto start = std::chrono::steady_clock::now();
+    const bool trace_timing = VLOG_IS_ON(1);
+    const auto start = trace_timing ? std::chrono::steady_clock::now()
+                                    : std::chrono::steady_clock::time_point{};
     tl::expected<size_t, ErrorCode> res;
 
     if (!use_direct_io_ ||
@@ -1264,18 +1335,20 @@ tl::expected<size_t, ErrorCode> UringFile::vector_read(const iovec* iov,
         }
     }
 
-    auto us = std::chrono::duration_cast<std::chrono::microseconds>(
-                  std::chrono::steady_clock::now() - start)
-                  .count();
-    if (us > 1000 || expected_bytes > 1024 * 1024) {
-        double mbps = (us > 0)
-                          ? (static_cast<double>(expected_bytes) / 1048576.0) /
-                                (static_cast<double>(us) / 1e6)
-                          : 0;
-        LOG(INFO) << "[UringFile::vector_read] fd=" << fd_
-                  << " iovcnt=" << iovcnt << " bytes=" << expected_bytes
-                  << " time=" << us << "us (" << (us / 1000.0) << "ms)"
-                  << " throughput=" << mbps << "MB/s";
+    if (trace_timing) {
+        auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                      std::chrono::steady_clock::now() - start)
+                      .count();
+        if (us > 1000 || expected_bytes > 1024 * 1024) {
+            double mbps =
+                (us > 0) ? (static_cast<double>(expected_bytes) / 1048576.0) /
+                               (static_cast<double>(us) / 1e6)
+                         : 0;
+            VLOG(1) << "[UringFile::vector_read] fd=" << fd_
+                    << " iovcnt=" << iovcnt << " bytes=" << expected_bytes
+                    << " time=" << us << "us (" << (us / 1000.0) << "ms)"
+                    << " throughput=" << mbps << "MB/s";
+        }
     }
 
     if (!res) {

@@ -2,6 +2,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <functional>
 #include <future>
@@ -22,6 +23,25 @@
 namespace mooncake {
 
 struct SsdMetric;
+
+// Keeps fast offload polling separate from the regular maintenance deadline.
+// The heartbeat timer records a regular tick only after that tick has run.
+class FileStorageHeartbeatSchedule {
+   public:
+    using Clock = std::chrono::steady_clock;
+
+    bool ShouldRunMaintenance(Clock::time_point now) const;
+    void RecordMaintenance(Clock::time_point now,
+                           Clock::duration regular_interval);
+    void RecordFailure();
+    Clock::time_point NextPoll(Clock::time_point now, bool productive,
+                               Clock::duration regular_interval,
+                               Clock::duration busy_interval);
+
+   private:
+    Clock::time_point next_maintenance_{};
+    Clock::time_point busy_until_{};
+};
 
 class FileStorage {
    public:
@@ -95,6 +115,7 @@ class FileStorage {
 
     struct LocalBatchResult {
         std::vector<uint64_t> pointers;
+        bool from_pinned_arena = false;
 
        private:
         friend class FileStorage;
@@ -122,14 +143,14 @@ class FileStorage {
         const std::vector<int64_t>& object_sizes);
 
     tl::expected<LocalBatchResult, ErrorCode> BatchGetLocal(
-        const std::vector<std::string>& keys,
-        const std::vector<int64_t>& sizes);
+        const std::vector<std::string>& keys, const std::vector<int64_t>& sizes,
+        bool prefer_pinned = true);
 
     tl::expected<LocalBatchResult, ErrorCode> BatchGetLocalRanges(
         const std::vector<std::string>& keys,
         const std::vector<int64_t>& offsets,
         const std::vector<int64_t>& lengths,
-        const std::vector<int64_t>& object_sizes);
+        const std::vector<int64_t>& object_sizes, bool prefer_pinned = true);
 
     [[nodiscard]] bool HasPinnedRestoreArena() const {
         return pinned_restore_arena_allocator_ != nullptr;
@@ -207,6 +228,18 @@ class FileStorage {
      */
     bool ReleaseBuffer(uint64_t batch_id);
 
+    /**
+     * @brief Whether the configured offload backend will submit O_DIRECT or
+     * io_uring fixed-buffer I/O against Store segments and the staging buffer
+     * (so Ascend must avoid VM_PFNMAP aclrtMallocHost pages).
+     *
+     * Gated on USE_URING and uring_supported (defaulting to
+     * UringFile::is_supported) so builds or kernels without io_uring stay on
+     * the default POSIX allocator.
+     */
+    static bool NeedsDirectIOMemory(const FileStorageConfig& config,
+                                    bool (*uring_supported)() = nullptr);
+
    private:
     friend class FileStorageTest;
 #ifdef USE_URING
@@ -266,6 +299,7 @@ class FileStorage {
         std::unordered_map<std::string, Slice> slices;
         std::vector<uint64_t> pointers;
         uint64_t total_size;
+        bool from_pinned_arena = false;
 
         AllocatedBatch() : batch_id(0), total_size(0) {}
         AllocatedBatch(AllocatedBatch&&) = default;
@@ -284,10 +318,14 @@ class FileStorage {
 
     /**
      * @brief Offload object data and metadata.
+     * @param productive On successful return, set to true when this cycle
+     *        stored at least one object. Deferred-only work keeps the current
+     *        polling cadence.
      * @return tl::expected<void, ErrorCode> indicating operation status.
      */
     tl::expected<void, ErrorCode> OffloadObjects(
-        const std::vector<OffloadTaskItem>& offloading_objects);
+        const std::vector<OffloadTaskItem>& offloading_objects,
+        bool* productive = nullptr);
 
     /**
      * @brief Classifies a BatchOffload error as affecting only the current
@@ -315,13 +353,16 @@ class FileStorage {
      * client.
      * 2. Receives feedback on which objects should be offloaded.
      * 3. Triggers asynchronous offloading of pending objects.
-     * 4. If offload work was returned, pulls and processes any pending L2->L1
-     *    promotion tasks queued by the master (mirror of step 1+2 in the
-     *    reverse direction).
-     * 5. Runs proactive local-disk watermark eviction.
+     * 4. On regular ticks, pulls and processes pending L2->L1 promotion tasks.
+     * 5. On regular ticks, runs proactive local-disk watermark eviction.
+     * @param run_maintenance Whether promotion and watermark maintenance are
+     *        due on this tick. Defaults to the legacy full heartbeat behavior.
+     * @param productive Set to true only when offload work was stored,
+     *        allowing the caller to schedule a fast re-poll.
      * @return tl::expected<void, ErrorCode> indicating operation status.
      */
-    tl::expected<void, ErrorCode> Heartbeat();
+    tl::expected<void, ErrorCode> Heartbeat(bool run_maintenance = true,
+                                            bool* productive = nullptr);
 
     /**
      * @brief Drives the L2->L1 promotion pipeline for one heartbeat tick.
@@ -358,7 +399,13 @@ class FileStorage {
         const std::vector<std::string>& evicted_keys);
 
     tl::expected<void, ErrorCode> BatchLoad(
-        std::unordered_map<std::string, Slice>& batch_object);
+        std::unordered_map<std::string, Slice>& batch_object,
+        BucketStorageBackend* bucket = nullptr,
+        const BucketStorageBackend::ReserveReadStaging& reserve = {});
+
+    tl::expected<std::shared_ptr<AllocatedBatch>, ErrorCode> LoadCoalescedBatch(
+        const std::vector<std::string>& keys, const std::vector<int64_t>& sizes,
+        BucketStorageBackend& bucket, bool& gc_triggered);
 
     tl::expected<void, ErrorCode> BatchLoadSpans(
         std::unordered_map<std::string, StorageValueSpan>& spans);
@@ -377,7 +424,7 @@ class FileStorage {
 
     tl::expected<std::shared_ptr<AllocatedBatch>, ErrorCode> AllocateBatch(
         const std::vector<std::string>& keys, const std::vector<int64_t>& sizes,
-        ClientBufferAllocator& allocator);
+        ClientBufferAllocator& allocator, bool gc_triggered = false);
 
     tl::expected<std::shared_ptr<AllocatedBatch>, ErrorCode> LoadBatch(
         const std::vector<std::string>& keys, const std::vector<int64_t>& sizes,
@@ -444,6 +491,7 @@ class FileStorage {
     std::shared_ptr<ClientBufferAllocator> pinned_restore_arena_allocator_;
     std::shared_ptr<StorageBackendInterface> storage_backend_;
     std::shared_ptr<ClientBufferAllocator> client_buffer_allocator_;
+    std::mutex bucket_uring_staging_mutex_;
     // Whether client_buffer_allocator_'s buffer is the io_uring fixed buffer,
     // which the destructor must unregister before the buffer is freed.
     bool uring_buffer_registered_ = false;
@@ -571,6 +619,7 @@ class FileStorage {
     std::optional<TimerScheduler> background_scheduler_;
     std::mutex heartbeat_wake_mutex_;
     TimerScheduler::TimerPtr heartbeat_timer_;
+    FileStorageHeartbeatSchedule heartbeat_schedule_;
     TimerScheduler::TimerPtr client_buffer_gc_timer_;
     std::future<void> rescan_future_;
     std::atomic<bool> metadata_resync_pending_{false};

@@ -240,8 +240,9 @@ std::string ValidateVllmGroupedStoredAssertions(
     if (group.match != MatchPolicy::kCheckpoint &&
         event.block_size != group.block_tokens && !dense_alias)
         return "event block_size conflicts with group logical span";
-    if (event.lora_name.value_or("") != service.lora_name ||
-        (event.lora_id && (*event.lora_id <= 0 || !event.lora_name)))
+    const auto lora_name = event.lora_name.value_or("");
+    if (lora_name != service.lora_name ||
+        (event.lora_id && (*event.lora_id <= 0 || lora_name.empty())))
         return "event LoRA conflicts with registration";
     if (event.kv_cache_spec_kind) {
         const auto& kind = *event.kv_cache_spec_kind;

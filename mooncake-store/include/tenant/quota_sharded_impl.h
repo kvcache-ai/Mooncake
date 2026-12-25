@@ -27,11 +27,13 @@ TenantQuotaResult ShardedTenantQuotaTable<NumShards>::UpsertTenantPolicy(
 template <size_t NumShards>
 TenantQuotaResult
 ShardedTenantQuotaTable<NumShards>::DisableTenantPolicyIfEmpty(
-    const TenantId& tenant_id) {
+    const TenantId& tenant_id,
+    std::optional<uint64_t> completed_before_lookup) {
     std::lock_guard<std::mutex> recompute_lock(recompute_mutex_);
     auto& shard = GetShard(tenant_id);
     std::lock_guard<std::mutex> lock(shard.mutex);
-    return shard.table.DisableTenantPolicyIfEmpty(tenant_id);
+    return shard.table.DisableTenantPolicyIfEmpty(tenant_id,
+                                                  completed_before_lookup);
 }
 
 template <size_t NumShards>

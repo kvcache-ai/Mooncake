@@ -1,5 +1,12 @@
 # Transfer Engine
 
+:::{toctree}
+:maxdepth: 1
+:hidden:
+
+TENT <../tent/overview>
+:::
+
 ## Overview
 Mooncake Transfer Engine is a high-performance, zero-copy data transfer library designed around two core abstractions: Segment and BatchTransfer.
 
@@ -479,6 +486,9 @@ For advanced users, TransferEngine provides the following advanced runtime optio
 - `MC_IB_PCI_RELAXED_ORDERING` Controls PCIe Relaxed Ordering (RO) for RDMA memory regions. `0`: disabled, `1`: enabled if supported by hardware (default), `2`: auto. Requires `ibv_reg_mr_iova2` (libibverbs ≥ 1.8); falls back to strict ordering if unavailable.
 - `MC_MLX5_QP_UDP_SPORTS` Comma-separated list of UDP source ports (0-65535) used to override the RoCEv2 UDP source port of each QP, for spreading traffic across different ECMP/LAG paths. QP at index *i* uses `list[i % size]`. Default empty (driver chooses). **Requires** an mlx5 NIC + RoCEv2, and the binary built with `-DUSE_MLX5DV=ON`. Recommend ports in the dynamic range 49152-65535. Example: `MC_MLX5_QP_UDP_SPORTS="49152,49153,49154,49155"`
 - `MC_MLX5_QP_LAG_PORT_BALANCE` Set to `1` or `true` to enable automatic LAG port balancing across bonded physical ports. QP at index *i* is pinned to port `(i % num_lag_ports) + 1`; the number of LAG ports is queried from hardware via `mlx5dv_query_device` at startup and printed in the device log. If the device is not in LAG mode the setting is a no-op. Default: disabled. **Requires** the binary built with `-DUSE_MLX5DV=ON`. Example: `MC_MLX5_QP_LAG_PORT_BALANCE=1`
+- `MC_USE_RDMA_DC` Set to `1`, `true`, `yes`, or `on` (case-insensitive) to enable experimental RDMA Dynamically Connected (DC, mlx5dv DCI/DCT) mode for classic `RdmaTransport` one-sided `READ`/`WRITE`. Default: `false` (classic RC). **Requires** an mlx5 NIC supporting DC and a binary built with `-DUSE_MLX5DV=ON`; fails explicitly with `ERR_NOT_IMPLEMENTED` (no silent fallback to RC) when `-DUSE_MLX5DV=ON` was not compiled in or the device does not support mlx5dv DC. Each RNIC context automatically generates a random non-zero 64-bit DCT access key published in segment metadata. Both peers must enable `MC_USE_RDMA_DC` (mixed RC/DC peers are rejected explicitly). In DC mode, `MC_RDMA_SIGNAL_INTERVAL > 1` is ignored (every WR is signaled) and native RDMA notifications are disabled (falling back to OOB TCP when `MC_RDMA_NOTIFY_OOB_FALLBACK=1`, the default). Applies to classic `rdma` transport only (not `rdma_twosided` or TENT).
+- `MC_RDMA_DC_NUM_DCI` Number of DCI QPs created per transfer worker thread on each RNIC when `MC_USE_RDMA_DC` is enabled. Valid range: `1` to `64`; default `4`. Invalid or out-of-range values are ignored with a warning. Total QPs per RNIC context is `1 + MC_WORKERS_PER_CTX * MC_RDMA_DC_NUM_DCI` (1 shared DCT plus per-worker DCIs), which stays constant per process regardless of peer count.
+- `MC_RDMA_DC_DCI_SELECTION` Policy for selecting DCI QPs within a worker thread when `MC_USE_RDMA_DC` is enabled. Valid values: `peer_hash` (default, case-insensitive) or `round_robin`. `peer_hash` hashes the peer NIC path to a single preferred DCI to preserve per-peer affinity; `round_robin` stripes each posted batch across all available healthy DCIs and is recommended on dual-port bonded LAG devices (`mlx5_bond_*`) to utilize aggregate link bandwidth. Invalid values are ignored with a warning.
 - `MC_GID_INDEX` The GID index used per device instance. Unset (the default): automatic selection — the engine ranks the device's GID table and picks the best candidate, preferring an entry with a network device. Set to `0` or higher to pin a specific GID index. When `MC_GID_INDEX` is unset, `NCCL_IB_GID_INDEX` is read as a fallback. On nodes where several pods share one RDMA device the GID table holds entries for the interfaces of all pods on the node, so pinning a fixed index (for example 3) can select another pod's interface — leave it unset to let the engine pick per instance
 - `MC_PKEY_INDEX` The QP `pkey_index` (partition key table index) used when transitioning the QP to the INIT state. Valid range: 0 to 65535. Default value 0. Set this when the partition key required for your fabric is not at index 0 of the HCA's pkey table
 - `MC_MAX_CQE_PER_CTX` The CQ buffer size per device instance, default value 4096
@@ -489,12 +499,12 @@ For advanced users, TransferEngine provides the following advanced runtime optio
 - `MC_MAX_RECV_WR` Receive queue depth of the classic RDMA transport's data RC QPs, 1-65535, clamped to the device's `max_qp_wr`. These QPs only carry one-sided READ/WRITE and never post a receive, so the receive queue is unused; when unset (the default) it equals `MC_MAX_WR` as before. Setting a small value (e.g. 16) reduces per-QP receive-queue memory on hosts with many endpoints. The native notification QP is not affected. Invalid values are ignored.
 - `MC_MAX_RD_ATOMIC` Initiator RD-atomic depth (`max_rd_atomic`, set when the QP moves to RTS): how many RDMA READ/atomic operations a data RC QP may have outstanding. 1-255, clamped to the device's `max_qp_init_rd_atom`. When unset (the default) the transport uses the device limit capped at 16.
 - `MC_MAX_DEST_RD_ATOMIC` Responder RD-atomic depth (`max_dest_rd_atomic`, set when the QP moves to RTR): how many incoming RDMA READ/atomic operations a data RC QP accepts. 1-255, clamped to the device's `max_qp_rd_atom`. When unset (the default) the transport uses the device limit capped at 16. Lower these on NICs that misbehave at a deeper READ depth; use the same value on both sides, because the responder depth must be at least the peer's initiator depth. The effective per-device values are logged at startup when either variable is set.
-- `MC_RDMA_SIGNAL_INTERVAL` How often classic RDMA posts a signaled WR. Default 1 (every WR produces a CQE, the historical path). Values greater than 1 post unsignaled WRs and complete them from a per-QP FIFO when a signaled CQE arrives; the last WR of each `ibv_post_send` chain is always signaled so the SQ cannot fill with only unsignaled WRs. Unsignaled WRs occupy SQ slots until that CQE, so large intervals may need a larger `MC_MAX_WR`. Interval `>1` also requires that failed and flushed WRs still generate CQEs without `IBV_SEND_SIGNALED` (InfiniBand RC). Providers that omit those CQEs must keep the default of 1. Invalid values are ignored. This option applies to classic `RdmaTransport` only.
+- `MC_RDMA_SIGNAL_INTERVAL` How often classic RDMA posts a signaled WR. Default 1 (every WR produces a CQE, the historical path). Values greater than 1 post unsignaled WRs and complete them from a per-QP FIFO when a signaled CQE arrives; the last WR of each `ibv_post_send` chain is always signaled so the SQ cannot fill with only unsignaled WRs. Unsignaled WRs occupy SQ slots until that CQE, so large intervals may need a larger `MC_MAX_WR`. Interval `>1` also requires that failed and flushed WRs still generate CQEs without `IBV_SEND_SIGNALED` (InfiniBand RC). Providers that omit those CQEs must keep the default of 1. Invalid values are ignored. This option applies to classic `RdmaTransport` only. Ignored when `MC_USE_RDMA_DC` is enabled (DC mode forces every WR signaled).
 - `MC_MAX_INLINE` The maximum Inline write data volume (bytes) supported per QP, default value 64 (or the highest value supported by the platform)
 - `MC_MTU` The MTU length used per device instance, can be 512, 1024, 2048, 4096, default value 4096 (or the maximum length supported by the platform)
 - `MC_WORKERS_PER_CTX` The number of asynchronous worker threads corresponding to each device instance
-- `MC_BATCH_SUBMIT_THREADS` Worker threads per engine for synchronous batch preparation and submission. Unset or `0` keeps the original path and starts no batch-submit workers; `1` measures the single-sub-batch executor overhead, and `2` or `4` splits an eligible batch into independent sub-batches. Values must be integers in `0..32`. This is separate from classic posting workers and TENT lanes.
-- `MC_BATCH_SUBMIT_MIN_SIZE` Minimum number of descriptors in an input batch required to use batch-submit worker threads, default `4096`, positive integer. The unit is descriptors, not bytes. Both settings are read when the engine is initialized. The pool admits at most 16 parent calls; further callers wait within their existing transfer deadline.
+- `MC_BATCH_SUBMIT_THREADS` Worker threads per engine for synchronous batch preparation and submission. The default of `0` starts no batch-submit workers. Set `1` for a single sub-batch or use `2` or `4` to split an eligible batch into independent sub-batches. Values must be integers in `0..32`. This is separate from classic posting workers and TENT lanes.
+- `MC_BATCH_SUBMIT_MIN_SIZE` Minimum number of descriptors in an input batch required to use batch-submit worker threads, default `4096`, positive integer. Both settings are read when the engine is initialized. The pool admits at most 16 parent calls. Further callers wait within their existing transfer deadline.
 
 - `MC_RDMA_WORKER_IDLE_SPIN_US` How long (in microseconds) an RDMA worker thread keeps busy-polling after its device instance becomes idle before it sleeps, default value 100000 (100 ms), range 0-10000000. Each polling worker occupies a whole CPU core, so a lower value saves CPU when transfers are intermittent, at the cost of a thread wake-up when the next transfer arrives. 0 sleeps as soon as the device instance is idle
 - `MC_SLICE_SIZE` The segmentation granularity of user requests in Transfer Engine
@@ -656,7 +666,8 @@ increase(mooncake_te_read_size_bytes_sum[2m])
 :::{toctree}
 :maxdepth: 1
 
-task-congestion-status-api
+Task Congestion Queries <task-congestion-status-api>
+Adaptive Congestion Control <adaptive-congestion-control-startup-config>
 :::
 
 ## Supported Protocols
@@ -664,7 +675,7 @@ task-congestion-status-api
 :::{toctree}
 :maxdepth: 1
 
-../../getting_started/supported-protocols
+Supported Protocols <../../getting_started/supported-protocols>
 :::
 
 ## Benchmark and Tuning Guide
@@ -672,7 +683,7 @@ task-congestion-status-api
 :::{toctree}
 :maxdepth: 1
 
-transfer-engine-bench-tuning
+Benchmarking & Tuning <transfer-engine-bench-tuning>
 :::
 
 ## Completion notification
@@ -680,5 +691,5 @@ transfer-engine-bench-tuning
 :::{toctree}
 :maxdepth: 1
 
-completion-notification
+Completion Notification <completion-notification>
 :::

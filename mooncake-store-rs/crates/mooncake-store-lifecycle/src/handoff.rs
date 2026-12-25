@@ -94,8 +94,12 @@ impl StartupActivation {
                 self.0.store(true, Ordering::SeqCst);
                 return Err(error);
             }
-            start_storage(&lease);
+            // The published lease is already Active, so route selection can choose this
+            // runtime while startup replays recovered routes. The in-process state has to
+            // accept those writes in the same window. Starting storage while the node is
+            // still Standby rejects the replay and quarantines the recovered payload.
             node.set(ClientLifecycleState::Active);
+            start_storage(&lease);
         }
         Ok(())
     }
