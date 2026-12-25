@@ -19,6 +19,16 @@ import mooncake
 from mooncake.engram import EngramStore, EngramStoreConfig
 
 
+def test_process_incarnation_for_container_init(monkeypatch):
+    from mooncake._engram.remote.control import process_incarnation
+
+    pid = os.getpid()
+    monkeypatch.setattr(os, "getppid", lambda: 0)
+    container_init = process_incarnation()
+    monkeypatch.setattr(os, "getppid", lambda: pid)
+    assert process_incarnation() == container_init
+
+
 def test_installed_runtime_contains_control_and_jit_inputs():
     package = Path(mooncake.__file__).resolve().parent
     installed = metadata.distribution("mooncake-transfer-engine")

@@ -25,7 +25,7 @@ __all__ = ["EngramStore", "EngramStoreConfig"]
 
 @dataclass(frozen=True)
 class EngramStoreConfig:
-    """One flat configuration; model-specific table metadata stays in Store.
+    """Store configuration. Model-specific table metadata stays in Store.
 
     Remote node/model identity, caller numbering and lookup capacity are
     supplied by the inference runtime, not by its user-facing JSON config.
@@ -45,12 +45,15 @@ class EngramStoreConfig:
     num_callers: int | None = None
     max_lookup_rows: int | None = None
     timeout: float = 300
+    backend_options: dict | None = None
 
     def __post_init__(self):
-        if self.backend not in ("local", "deepep_rdma"):
+        if self.backend not in ("local", "deepep_rdma", "memfabric_gva"):
             raise ValueError(f"Unsupported Engram backend: {self.backend!r}")
         if type(self.persistent) is not bool:
             raise ValueError("persistent must be a bool")
+        if self.backend_options is not None and self.backend != "memfabric_gva":
+            raise ValueError(f"{self.backend} does not accept backend_options")
         if self.local_dir is not None and (
             not isinstance(self.local_dir, (str, os.PathLike))
             or not os.fspath(self.local_dir)
@@ -81,7 +84,7 @@ class EngramStoreConfig:
                     raise ValueError(f"{name} requires backend='deepep_rdma'")
             return
         if self.local_dir is not None:
-            raise ValueError("deepep_rdma does not use local_dir")
+            raise ValueError(f"{self.backend} does not use local_dir")
         if self.assignment not in ("auto", "manual"):
             raise ValueError("Remote assignment must be 'auto' or 'manual'")
         for name, upper in (("group_size", 64), ("num_callers", 256)):
@@ -119,8 +122,7 @@ class EngramStore:
     are released on close or process exit. CPU lookup is synchronous. CUDA
     lookup enqueues the complete operation on the supplied stream, including
     completion, and returns None. ``EngramStoreConfig`` selects the
-    node-sharded DeepEP backend; ``store_client`` remains an unsupported
-    reserved argument.
+    remote backend; ``store_client`` remains an unsupported reserved argument.
     """
 
     def __init__(
@@ -177,6 +179,11 @@ class EngramStore:
             if self._persistent:
                 self._root /= hashlib.sha256(namespace.encode()).hexdigest()
             self._root.mkdir(parents=True, exist_ok=True)
+        elif config.backend == "memfabric_gva":
+            from ._engram.remote.memfabric_gva.backend import MemFabricBackend
+
+            self._remote = MemFabricBackend(config, self._specs, namespace)
+            self._assignment = self._remote.assignment
         else:
             if len(self._specs) < config.group_size:
                 raise ValueError("More storage nodes than Engram tables")
@@ -198,16 +205,27 @@ class EngramStore:
     def group_size(self):
         return None if self._assignment is None else self._assignment.group_size
 
-    def populate_and_sync(self, local_tables, *, table_owners):
-        """Publish this node's byte tables, connect, and wait for group readiness.
-
-        Construction already fixed node placement. Call before CUDA capture.
-        All local callers share one CPU allocation; input rows may be released
-        after return. Weights and placement remain immutable until close.
-        """
-        from ._engram.remote.deepep_rdma.backend import DeepEPBackend
-
+    def local_row_range(self, name):
+        """Collectively resolve this caller's half-open row range before loading."""
         with self._lock:
+            self._spec(name)
+            if not hasattr(self._remote, "local_row_range"):
+                raise NotImplementedError("Backend does not support row sharding")
+            return self._remote.local_row_range(name)
+
+    def populate_and_sync(self, local_tables, *, table_owners):
+        """Publish local tables and wait for group readiness before capture.
+
+        Pass table_owners=None for backend-assigned row ranges. Input rows
+        may be released after publication. Placement is immutable until close.
+        """
+        with self._lock:
+            if hasattr(self._remote, "populate_and_sync"):
+                return self._remote.populate_and_sync(
+                    local_tables, table_owners=table_owners
+                )
+            from ._engram.remote.deepep_rdma.backend import DeepEPBackend
+
             if self._assignment is None:
                 raise RuntimeError("populate_and_sync requires backend='deepep_rdma'")
             if self._closed or self._remote is not None or self._mappings:
@@ -509,6 +527,10 @@ class EngramStore:
         with self._lock:
             if self._closed:
                 return
+            if getattr(self._remote, "retry_close", False):
+                # Retain the lease if a collective close needs another attempt.
+                self._remote.close()
+                self._remote = None
             if self._remote is not None:
                 try:
                     self._remote.close()

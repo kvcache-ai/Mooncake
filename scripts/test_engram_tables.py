@@ -96,6 +96,49 @@ def test_auto_and_manual_config_have_distinct_placement_contracts():
         replace(manual, group_id=None)
 
 
+@pytest.fixture
+def remote_package(monkeypatch):
+    """Use the wheel package or its source tree equivalent for dispatch tests."""
+    try:
+        __import__("mooncake._engram")
+    except ModuleNotFoundError as exc:
+        if exc.name != "mooncake._engram":
+            raise
+        monkeypatch.syspath_prepend(
+            str(Path(__file__).resolve().parents[1] / "mooncake-store" / "src")
+        )
+        import engram
+
+        monkeypatch.setitem(sys.modules, "mooncake._engram", engram)
+
+
+def test_deepep_publish_and_failed_close(monkeypatch, remote_package):
+    from unittest.mock import Mock
+    from mooncake._engram.remote import control
+    from mooncake._engram.remote.deepep_rdma import backend
+
+    assignment = Mock(group_size=2, shard_id=0, identity="session")
+    monkeypatch.setattr(control, "Assignment", Mock(return_value=assignment))
+    remote = SimpleNamespace(close=Mock(side_effect=RuntimeError("peer")))
+    factory = Mock(return_value=remote)
+    monkeypatch.setattr(backend, "DeepEPBackend", factory)
+    tables = {name: {"num_rows": 4, "row_bytes": 8} for name in ("a", "b")}
+    store = EngramStore(tables=tables, namespace="test", config=remote_config())
+    with pytest.raises(NotImplementedError):
+        store.local_row_range("a")
+    with pytest.raises(TypeError):
+        store.populate_and_sync({})
+    owners = {"a": 0, "b": 1}
+    store.populate_and_sync({"a": object()}, table_owners=owners)
+    factory.assert_called_once()
+    assert factory.call_args.kwargs["owners"] == owners
+    assert factory.call_args.kwargs["session_id"] == "session"
+    with pytest.raises(RuntimeError, match="peer"):
+        store.close()
+    assignment.close.assert_called_once()
+    assert store._remote is None
+
+
 @pytest.mark.parametrize("nic_filter", [None, "=mlx5_0", "=mlx5_0,mlx5_1"])
 def test_remote_connection_preserves_nccl_nic_configuration(monkeypatch, nic_filter):
     # Wheel assembly installs this source package as mooncake._engram.
