@@ -15,9 +15,13 @@
 #ifndef TENT_PLATFORM_CUDA_UTILS_H
 #define TENT_PLATFORM_CUDA_UTILS_H
 
-#include <cuda.h>
+#include "cuda_driver.h"
 
+#include <cstdlib>
+#include <filesystem>
 #include <mutex>
+
+#include "tent/common/config.h"
 
 namespace mooncake {
 namespace tent {
@@ -27,12 +31,32 @@ namespace tent {
 inline CUresult cudaDriverInitResult() {
     static std::once_flag flag;
     static CUresult result = CUDA_ERROR_NOT_INITIALIZED;
-    std::call_once(flag, []() { result = cuInit(0); });
+    std::call_once(flag, []() {
+        // A missing driver permits the same host fallback as no visible
+        // devices. Preserve all errors from a loaded driver's cuInit.
+        result = isCudaDriverAvailable() ? MOONCAKE_CUDA_SYMBOL(cuInit)(0)
+                                         : CUDA_ERROR_NO_DEVICE;
+    });
     return result;
 }
 
 inline bool ensureCudaDriverInit() {
     return cudaDriverInitResult() == CUDA_SUCCESS;
+}
+
+// ibv_reg_mr() on CUDA device memory requires a loaded peer-memory module
+// unless WITH_NVIDIA_PEERMEM explicitly overrides the selection.
+// alixpu_peermem is an additional provider, not a reason to skip DMA-BUF.
+inline bool useCudaPeerMemoryModule(
+    bool dmabuf_unavailable = false,
+    const std::filesystem::path& modules = "/sys/module",
+    const char* override_value = std::getenv("WITH_NVIDIA_PEERMEM")) {
+    const bool loaded = std::filesystem::exists(modules / "nvidia_peermem") ||
+                        std::filesystem::exists(modules / "nv_peer_mem") ||
+                        (dmabuf_unavailable &&
+                         std::filesystem::exists(modules / "alixpu_peermem"));
+    return override_value ? ConfigHelper::parseBool(override_value, loaded)
+                          : loaded;
 }
 
 enum class CudaMemoryKind { Unknown, Host, Device, Managed };
@@ -64,7 +88,8 @@ inline CUresult getCudaPointerInfo(const void* ptr, CudaPointerInfo& info) {
                                         CU_POINTER_ATTRIBUTE_IS_MANAGED,
                                         CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL};
     void* values[] = {&mem_type, &managed, &device};
-    res = cuPointerGetAttributes(3, attributes, values, (CUdeviceptr)ptr);
+    res = MOONCAKE_CUDA_SYMBOL(cuPointerGetAttributes)(3, attributes, values,
+                                                       (CUdeviceptr)ptr);
     if (res != CUDA_SUCCESS) return res;
     if (managed > 1 ||
         (mem_type != 0 && mem_type != CU_MEMORYTYPE_HOST &&
@@ -86,7 +111,7 @@ inline CUresult getCudaPointerInfo(const void* ptr, CudaPointerInfo& info) {
     if (result.isCuda()) {
         if (device < 0) return CUDA_ERROR_INVALID_DEVICE;
         CUdevice cu_device;
-        res = cuDeviceGet(&cu_device, device);
+        res = MOONCAKE_CUDA_SYMBOL(cuDeviceGet)(&cu_device, device);
         if (res != CUDA_SUCCESS) return res;
         result.device = device;
     }

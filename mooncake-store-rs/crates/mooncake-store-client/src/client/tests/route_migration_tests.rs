@@ -134,6 +134,7 @@ fn explicit_copy_route_delta_preserves_existing_replicas_and_appends_targets() {
     let target_c_owner = ClientRuntimeId::new("store-c", ClientEpoch(1));
     let target_d_owner = ClientRuntimeId::new("store-d", ClientEpoch(1));
     let current = ObjectRoute {
+        storage_policy: None,
         key: ObjectKey::new("tenant-a::copy-key"),
         namespace: Some(NamespaceScope::with_defaults(Some("tenant-a"), None, None)),
         logical_key: Some("copy-key".to_string()),
@@ -147,6 +148,7 @@ fn explicit_copy_route_delta_preserves_existing_replicas_and_appends_targets() {
             ReplicaRoute {
                 owner: source_owner.clone(),
                 segment_name: SegmentName::new("seg-a"),
+                allocation_id: None,
                 offset: Some(0),
                 segment_offset: 0,
                 length: 11,
@@ -157,6 +159,7 @@ fn explicit_copy_route_delta_preserves_existing_replicas_and_appends_targets() {
             ReplicaRoute {
                 owner: replica_b_owner.clone(),
                 segment_name: SegmentName::new("seg-b"),
+                allocation_id: None,
                 offset: Some(128),
                 segment_offset: 128,
                 length: 11,
@@ -177,6 +180,7 @@ fn explicit_copy_route_delta_preserves_existing_replicas_and_appends_targets() {
             ReplicaRoute {
                 owner: target_c_owner.clone(),
                 segment_name: SegmentName::new("seg-c"),
+                allocation_id: None,
                 offset: Some(256),
                 segment_offset: 256,
                 length: 11,
@@ -187,6 +191,7 @@ fn explicit_copy_route_delta_preserves_existing_replicas_and_appends_targets() {
             ReplicaRoute {
                 owner: target_d_owner.clone(),
                 segment_name: SegmentName::new("seg-d"),
+                allocation_id: None,
                 offset: Some(384),
                 segment_offset: 384,
                 length: 11,
@@ -224,6 +229,7 @@ fn explicit_move_route_delta_replaces_source_replica_with_target() {
     let replica_b_owner = ClientRuntimeId::new("store-b", ClientEpoch(1));
     let target_c_owner = ClientRuntimeId::new("store-c", ClientEpoch(1));
     let current = ObjectRoute {
+        storage_policy: None,
         key: ObjectKey::new("tenant-a::move-key"),
         namespace: Some(NamespaceScope::with_defaults(Some("tenant-a"), None, None)),
         logical_key: Some("move-key".to_string()),
@@ -237,6 +243,7 @@ fn explicit_move_route_delta_replaces_source_replica_with_target() {
             ReplicaRoute {
                 owner: source_owner.clone(),
                 segment_name: SegmentName::new("seg-a"),
+                allocation_id: None,
                 offset: Some(0),
                 segment_offset: 0,
                 length: 17,
@@ -247,6 +254,7 @@ fn explicit_move_route_delta_replaces_source_replica_with_target() {
             ReplicaRoute {
                 owner: replica_b_owner.clone(),
                 segment_name: SegmentName::new("seg-b"),
+                allocation_id: None,
                 offset: Some(128),
                 segment_offset: 128,
                 length: 17,
@@ -266,6 +274,7 @@ fn explicit_move_route_delta_replaces_source_replica_with_target() {
         ReplicaRoute {
             owner: target_c_owner.clone(),
             segment_name: SegmentName::new("seg-c"),
+            allocation_id: None,
             offset: Some(256),
             segment_offset: 256,
             length: 17,
@@ -299,6 +308,7 @@ fn explicit_move_route_delta_replaces_source_replica_with_target() {
 fn explicit_route_delta_rejects_missing_source_or_duplicate_targets() {
     let source_owner = ClientRuntimeId::new("store-a", ClientEpoch(1));
     let current = ObjectRoute {
+        storage_policy: None,
         key: ObjectKey::new("tenant-a::invalid-key"),
         namespace: Some(NamespaceScope::with_defaults(Some("tenant-a"), None, None)),
         logical_key: Some("invalid-key".to_string()),
@@ -311,6 +321,7 @@ fn explicit_route_delta_rejects_missing_source_or_duplicate_targets() {
         replicas: vec![ReplicaRoute {
             owner: source_owner,
             segment_name: SegmentName::new("seg-a"),
+            allocation_id: None,
             offset: Some(0),
             segment_offset: 0,
             length: 9,
@@ -329,6 +340,7 @@ fn explicit_route_delta_rejects_missing_source_or_duplicate_targets() {
         vec![ReplicaRoute {
             owner: ClientRuntimeId::new("store-b", ClientEpoch(1)),
             segment_name: SegmentName::new("seg-b"),
+            allocation_id: None,
             offset: Some(64),
             segment_offset: 64,
             length: 9,
@@ -346,6 +358,7 @@ fn explicit_route_delta_rejects_missing_source_or_duplicate_targets() {
         vec![ReplicaRoute {
             owner: ClientRuntimeId::new("store-b", ClientEpoch(1)),
             segment_name: SegmentName::new("seg-a"),
+            allocation_id: None,
             offset: Some(64),
             segment_offset: 64,
             length: 9,
@@ -363,6 +376,7 @@ fn explicit_route_delta_rejects_missing_source_or_duplicate_targets() {
             ReplicaRoute {
                 owner: ClientRuntimeId::new("store-c", ClientEpoch(1)),
                 segment_name: SegmentName::new("seg-b"),
+                allocation_id: None,
                 offset: Some(128),
                 segment_offset: 128,
                 length: 9,
@@ -380,6 +394,7 @@ fn explicit_route_delta_rejects_missing_source_or_duplicate_targets() {
         vec![ReplicaRoute {
             owner: ClientRuntimeId::new("store-b", ClientEpoch(1)),
             segment_name: SegmentName::new("seg-b"),
+            allocation_id: None,
             offset: Some(128),
             segment_offset: 128,
             length: 9,
@@ -397,6 +412,7 @@ fn explicit_route_delta_rejects_missing_source_or_duplicate_targets() {
         ReplicaRoute {
             owner: ClientRuntimeId::new("store-b", ClientEpoch(1)),
             segment_name: SegmentName::new("seg-a"),
+            allocation_id: None,
             offset: Some(64),
             segment_offset: 64,
             length: 9,
@@ -2355,6 +2371,7 @@ fn explicit_source_selector_resolves_route_replica_by_segment_and_owner() {
     let source_owner = ClientRuntimeId::new("store-a", ClientEpoch(1));
     let replica_b_owner = ClientRuntimeId::new("store-b", ClientEpoch(1));
     let current = ObjectRoute {
+        storage_policy: None,
         key: ObjectKey::new("tenant-a::selector-key"),
         namespace: Some(NamespaceScope::with_defaults(Some("tenant-a"), None, None)),
         logical_key: Some("selector-key".to_string()),
@@ -2368,6 +2385,7 @@ fn explicit_source_selector_resolves_route_replica_by_segment_and_owner() {
             ReplicaRoute {
                 owner: source_owner.clone(),
                 segment_name: SegmentName::new("seg-a"),
+                allocation_id: None,
                 offset: Some(0),
                 segment_offset: 0,
                 length: 13,
@@ -2378,6 +2396,7 @@ fn explicit_source_selector_resolves_route_replica_by_segment_and_owner() {
             ReplicaRoute {
                 owner: replica_b_owner.clone(),
                 segment_name: SegmentName::new("seg-b"),
+                allocation_id: None,
                 offset: Some(128),
                 segment_offset: 128,
                 length: 13,
@@ -2417,6 +2436,7 @@ fn explicit_source_selector_resolves_route_replica_by_segment_and_owner() {
 fn explicit_source_selector_rejects_missing_or_owner_mismatched_replicas() {
     let source_owner = ClientRuntimeId::new("store-a", ClientEpoch(1));
     let current = ObjectRoute {
+        storage_policy: None,
         key: ObjectKey::new("tenant-a::selector-invalid"),
         namespace: Some(NamespaceScope::with_defaults(Some("tenant-a"), None, None)),
         logical_key: Some("selector-invalid".to_string()),
@@ -2429,6 +2449,7 @@ fn explicit_source_selector_rejects_missing_or_owner_mismatched_replicas() {
         replicas: vec![ReplicaRoute {
             owner: source_owner.clone(),
             segment_name: SegmentName::new("seg-a"),
+            allocation_id: None,
             offset: Some(0),
             segment_offset: 0,
             length: 7,

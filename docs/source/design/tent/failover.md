@@ -9,7 +9,9 @@ The design has two layers:
 1. **Cross-transport failover** in `TransferEngineImpl`. When a transport fails a task at the completion stage, the engine moves that task to the next available transport (for example RDMA → TCP). Submit-stage failures are not retried today; see Known Gaps.
 2. **Intra-RDMA rail recovery** in `RailMonitor`. When a specific (local NIC, remote NIC) rail keeps failing, the monitor pauses it with exponential cooldown; a successful transfer, or a probe / Half-Open trial on the paused rail, brings it back early.
 
-Application code submits a batch and polls `getTransferStatus`. It never sees a `FAILED` task as long as any healthy path remains and the failover budget is not exhausted.
+Application code submits a batch and polls `getTransferStatus`. When failover is enabled, the engine can retry a failed task on another healthy path within the failover budget.
+
+`waitBatchOnStream` checks the batch and all active sub-batches for stream-wait eligibility before sealing the batch. If these checks fail, the batch stays unchanged. Once TENT calls the first transport, it rejects further submissions and stream waits and disables failover for the batch. A transport can enqueue some event waits before returning an error. In that case, poll `getTransferStatus` until all tasks reach a terminal state before reusing the buffers.
 
 ## Fault Model
 
@@ -189,7 +191,7 @@ The harness — why a fake `Transport` is enough, how fakes are swapped in, and 
 * Derived (merged) alias tasks must follow their owner's recovered route and must not cause a duplicate physical submission.
 * Exhausting `max_failover_attempts` (including `0` and `1`) must surface `FAILED` and must not touch a transport beyond the budget.
 * `failover_count` is per-task: one failing request must not spend another request's budget.
-* With `enable_auto_failover_on_poll=false`, status polling is observational; `progressBatch` / `waitTransferCompletion` / `transferSync` still recover.
+* With `enable_auto_failover_on_poll=false`, status polling is observational; `progressBatch` / `waitTransferCompletion` / `submitAndWaitTransfer` still recover.
 
 Submit-stage recovery is exercised through the same FakeTransport harness with `force_submit_fail` backends (see `SubmitStageFailureFailsOverToSecondary` and friends in `engine_failover_e2e_test.cpp`).
 

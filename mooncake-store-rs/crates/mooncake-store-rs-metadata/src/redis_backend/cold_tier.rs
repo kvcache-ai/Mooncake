@@ -43,13 +43,20 @@ return {2, next_payload}
 "#;
 
 fn route_matches_cold_backing_filter(route: &ObjectRoute, filter: &ColdBackingRouteFilter) -> bool {
+    if filter
+        .after_key
+        .as_ref()
+        .is_some_and(|key| route.key <= *key)
+    {
+        return false;
+    }
     let Some(backing) = route.cold_backing.as_ref() else {
         return false;
     };
     if filter
         .device_id
         .as_ref()
-        .is_some_and(|device_id| backing.cold_tier_id != *device_id)
+        .is_some_and(|device_id| !backing.contains_cold_tier_id(device_id))
     {
         return false;
     }
@@ -81,6 +88,14 @@ fn route_matches_nof_backing_filter(route: &ObjectRoute, filter: &NofBackingRout
         .any(|(route_target_id, _, _)| route_target_id == target_id)
 }
 
+pub(super) struct ColdBackingIndexKeys {
+    device_indexes: Vec<String>,
+    state_index: String,
+    owner_index: String,
+}
+
+const COLD_DEVICE_REPLICA_INDEX_EPOCH: &str = "1";
+
 impl RedisMetadataBackend {
     pub(super) fn cold_backing_filter_index(
         &self,
@@ -98,26 +113,28 @@ impl RedisMetadataBackend {
             .map(|owner| self.keyspace.object_cold_backing_owner_index(owner))
     }
 
-    pub(super) fn cold_backing_index_keys(&self, route: Option<&ObjectRoute>) -> [String; 3] {
-        let device_index = route
-            .and_then(|route| route.cold_backing.as_ref())
-            .map(|backing| {
-                self.keyspace
-                    .object_cold_tier_device_index(&backing.cold_tier_id)
-            })
-            .unwrap_or_default();
-        let state_index = route
-            .and_then(|route| route.cold_backing.as_ref())
-            .map(|backing| self.keyspace.object_cold_backing_state_index(backing.state))
-            .unwrap_or_default();
-        let owner_index = route
-            .and_then(|route| route.cold_backing.as_ref())
-            .map(|backing| {
-                self.keyspace
-                    .object_cold_backing_owner_index(&backing.owner)
-            })
-            .unwrap_or_default();
-        [device_index, state_index, owner_index]
+    pub(super) fn cold_backing_index_keys(
+        &self,
+        route: Option<&ObjectRoute>,
+    ) -> ColdBackingIndexKeys {
+        let Some(backing) = route.and_then(|route| route.cold_backing.as_ref()) else {
+            return ColdBackingIndexKeys {
+                device_indexes: Vec::new(),
+                state_index: String::new(),
+                owner_index: String::new(),
+            };
+        };
+        let mut device_indexes = BTreeSet::new();
+        for device_id in backing.all_cold_tier_ids() {
+            device_indexes.insert(self.keyspace.object_cold_tier_device_index(device_id));
+        }
+        ColdBackingIndexKeys {
+            device_indexes: device_indexes.into_iter().collect(),
+            state_index: self.keyspace.object_cold_backing_state_index(backing.state),
+            owner_index: self
+                .keyspace
+                .object_cold_backing_owner_index(&backing.owner),
+        }
     }
 
     pub(super) fn nof_backing_filter_index(
@@ -144,12 +161,88 @@ impl RedisMetadataBackend {
         keys.into_iter().collect()
     }
 
+    fn cold_device_replica_index_current(&self, device_id: &str) -> Result<bool> {
+        let key = self
+            .keyspace
+            .object_cold_tier_device_replica_epoch(device_id);
+        let mut connection = self.connection("redis get cold device replica index epoch")?;
+        let value: Option<String> = connection
+            .get(key)
+            .map_err(|error| metadata_error("redis get cold device replica index epoch", error))?;
+        Ok(value.as_deref() == Some(COLD_DEVICE_REPLICA_INDEX_EPOCH))
+    }
+
+    fn mark_cold_device_replica_index_current(&self, device_id: &str) -> Result<()> {
+        let key = self
+            .keyspace
+            .object_cold_tier_device_replica_epoch(device_id);
+        let mut connection = self.connection("redis set cold device replica index epoch")?;
+        connection
+            .set::<_, _, ()>(key, COLD_DEVICE_REPLICA_INDEX_EPOCH)
+            .map_err(|error| metadata_error("redis set cold device replica index epoch", error))?;
+        Ok(())
+    }
+
+    /// Rebuild one device index so it contains primary and secondary copies.
+    ///
+    /// Indexes written before replica targets were recorded only contain the
+    /// primary device. Orphan sweep must not trust that partial set. The marker
+    /// makes the full scan happen once per device; later CAS updates maintain it.
+    fn rebuild_cold_device_route_index(
+        &self,
+        filter: &ColdBackingRouteFilter,
+    ) -> Result<Vec<ObjectRoute>> {
+        let device_id = filter.device_id.as_deref().ok_or_else(|| {
+            StoreError::InvalidState(
+                "cold device route index rebuild requires a device filter".to_string(),
+            )
+        })?;
+        let index = self.keyspace.object_cold_tier_device_index(device_id);
+        let device_filter = ColdBackingRouteFilter {
+            device_id: Some(device_id.to_string()),
+            ..ColdBackingRouteFilter::default()
+        };
+        let mut all_routes = self.list_object_routes()?;
+        all_routes.sort_by(|left, right| left.key.cmp(&right.key));
+        let device_routes = all_routes
+            .into_iter()
+            .filter(|route| route_matches_cold_backing_filter(route, &device_filter))
+            .collect::<Vec<_>>();
+        if !device_routes.is_empty() {
+            let index_keys = device_routes
+                .iter()
+                .map(|route| self.keyspace.object(&route.key))
+                .collect::<Vec<_>>();
+            let mut connection = self.connection("redis backfill cold device replica index")?;
+            connection
+                .sadd::<_, _, ()>(&index, index_keys)
+                .map_err(|error| metadata_error("redis sadd cold device replica index", error))?;
+        }
+        self.mark_cold_device_replica_index_current(device_id)?;
+        Ok(device_routes
+            .into_iter()
+            .filter(|route| route_matches_cold_backing_filter(route, filter))
+            .take(filter.limit.unwrap_or(usize::MAX))
+            .collect())
+    }
+
     pub(super) fn redis_list_object_routes_by_cold_backing(
         &self,
         filter: &ColdBackingRouteFilter,
     ) -> Result<Vec<ObjectRoute>> {
+        if let Some(device_id) = filter.device_id.as_deref() {
+            if !self.cold_device_replica_index_current(device_id)? {
+                return self.rebuild_cold_device_route_index(filter);
+            }
+        }
         let Some(index) = self.cold_backing_filter_index(filter) else {
-            return MetadataBackend::list_object_routes_by_cold_backing(self, filter);
+            let mut routes = self.list_object_routes()?;
+            routes.sort_by(|left, right| left.key.cmp(&right.key));
+            return Ok(routes
+                .into_iter()
+                .filter(|route| route_matches_cold_backing_filter(route, filter))
+                .take(filter.limit.unwrap_or(usize::MAX))
+                .collect());
         };
         let keys =
             self.query_readonly("redis list object routes by cold backing", |connection| {
@@ -190,11 +283,15 @@ impl RedisMetadataBackend {
                 .map_err(|error| metadata_error("redis srem cold backing route index", error))?;
         }
         if keys.is_empty() || routes.is_empty() {
-            let all_routes = self.list_object_routes()?;
+            let mut all_routes = self.list_object_routes()?;
+            all_routes.sort_by(|left, right| left.key.cmp(&right.key));
+            // Repair the complete index before paging; backfilling only the
+            // requested page would hide every subsequent page behind it.
+            let mut index_filter = filter.clone();
+            index_filter.after_key = None;
             routes = all_routes
                 .into_iter()
-                .filter(|route| route_matches_cold_backing_filter(route, filter))
-                .take(filter.limit.unwrap_or(usize::MAX))
+                .filter(|route| route_matches_cold_backing_filter(route, &index_filter))
                 .collect();
             if !routes.is_empty() {
                 let index_keys = routes
@@ -208,7 +305,11 @@ impl RedisMetadataBackend {
                         metadata_error("redis sadd cold backing route index", error)
                     })?;
             }
-            return Ok(routes);
+            return Ok(routes
+                .into_iter()
+                .filter(|route| route_matches_cold_backing_filter(route, filter))
+                .take(filter.limit.unwrap_or(usize::MAX))
+                .collect());
         }
         if !live_keys.is_empty() {
             let mut connection = self.connection("redis refresh cold backing route index")?;
@@ -216,6 +317,7 @@ impl RedisMetadataBackend {
                 .sadd::<_, _, ()>(&index, live_keys)
                 .map_err(|error| metadata_error("redis sadd cold backing route index", error))?;
         }
+        routes.sort_by(|left, right| left.key.cmp(&right.key));
         Ok(routes
             .into_iter()
             .filter(|route| route_matches_cold_backing_filter(route, filter))
@@ -228,7 +330,7 @@ impl RedisMetadataBackend {
         filter: &NofBackingRouteFilter,
     ) -> Result<Vec<ObjectRoute>> {
         let Some(index) = self.nof_backing_filter_index(filter) else {
-            return MetadataBackend::list_object_routes_by_nof_backing(self, filter);
+            return self.scan_object_routes_by_nof_backing(filter);
         };
         let keys =
             self.query_readonly("redis list object routes by nof backing", |connection| {
@@ -267,9 +369,23 @@ impl RedisMetadataBackend {
                 .map_err(|error| metadata_error("redis srem nof backing route index", error))?;
         }
         if routes.is_empty() {
-            return MetadataBackend::list_object_routes_by_nof_backing(self, filter);
+            return self.scan_object_routes_by_nof_backing(filter);
         }
         Ok(routes
+            .into_iter()
+            .filter(|route| route_matches_nof_backing_filter(route, filter))
+            .take(filter.limit.unwrap_or(usize::MAX))
+            .collect())
+    }
+
+    fn scan_object_routes_by_nof_backing(
+        &self,
+        filter: &NofBackingRouteFilter,
+    ) -> Result<Vec<ObjectRoute>> {
+        // A qualified trait call would re-enter the Redis override rather than
+        // invoke the trait's default implementation.
+        Ok(self
+            .list_object_routes()?
             .into_iter()
             .filter(|route| route_matches_nof_backing_filter(route, filter))
             .take(filter.limit.unwrap_or(usize::MAX))
@@ -282,17 +398,15 @@ impl RedisMetadataBackend {
         expected: Option<RouteVersion>,
         next: Option<&ObjectRoute>,
     ) -> Result<CasResult> {
-        let mut connection = self.connection("redis cas object route")?;
         let payload = next
             .map(|route| serde_json::to_string(route).map_err(json_error))
             .transpose()?;
         let next_version = next.map(|route| route.version.0).unwrap_or_default();
         let object_key = self.keyspace.object(key);
         let current = self.get_object_route(key)?;
-        let [old_device_index, old_state_index, old_owner_index] =
-            self.cold_backing_index_keys(current.as_ref());
-        let [new_device_index, new_state_index, new_owner_index] =
-            self.cold_backing_index_keys(next);
+        let mut connection = self.connection("redis cas object route")?;
+        let old_indexes = self.cold_backing_index_keys(current.as_ref());
+        let new_indexes = self.cold_backing_index_keys(next);
         let old_nof_indexes = self.nof_backing_index_keys(current.as_ref());
         let new_nof_indexes = self.nof_backing_index_keys(next);
         let script = Script::new(CAS_OBJECT_ROUTE_SCRIPT);
@@ -300,13 +414,17 @@ impl RedisMetadataBackend {
         invocation
             .key(&object_key)
             .key(self.keyspace.object_index())
-            .key(old_device_index.as_str())
-            .key(old_state_index.as_str())
-            .key(old_owner_index.as_str())
-            .key(new_device_index.as_str())
-            .key(new_state_index.as_str())
-            .key(new_owner_index.as_str());
+            .key(old_indexes.state_index.as_str())
+            .key(old_indexes.owner_index.as_str())
+            .key(new_indexes.state_index.as_str())
+            .key(new_indexes.owner_index.as_str());
+        for index in &old_indexes.device_indexes {
+            invocation.key(index.as_str());
+        }
         for index in &old_nof_indexes {
+            invocation.key(index.as_str());
+        }
+        for index in &new_indexes.device_indexes {
             invocation.key(index.as_str());
         }
         for index in &new_nof_indexes {
@@ -320,20 +438,28 @@ impl RedisMetadataBackend {
             )
             .arg(next_version.to_string())
             .arg(payload.clone().unwrap_or_else(|| "__delete__".to_string()))
-            .arg(if old_device_index.is_empty() {
+            .arg(if old_indexes.state_index.is_empty() {
                 "0"
             } else {
                 "1"
             })
-            .arg(if old_state_index.is_empty() { "0" } else { "1" })
-            .arg(if old_owner_index.is_empty() { "0" } else { "1" })
-            .arg(if new_device_index.is_empty() {
+            .arg(if old_indexes.owner_index.is_empty() {
                 "0"
             } else {
                 "1"
             })
-            .arg(if new_state_index.is_empty() { "0" } else { "1" })
-            .arg(if new_owner_index.is_empty() { "0" } else { "1" })
+            .arg(if new_indexes.state_index.is_empty() {
+                "0"
+            } else {
+                "1"
+            })
+            .arg(if new_indexes.owner_index.is_empty() {
+                "0"
+            } else {
+                "1"
+            })
+            .arg(old_indexes.device_indexes.len())
+            .arg(new_indexes.device_indexes.len())
             .arg(old_nof_indexes.len())
             .arg(new_nof_indexes.len());
         let current_payload = invocation
@@ -348,6 +474,7 @@ impl RedisMetadataBackend {
         Ok(CasResult {
             applied: current_payload.0 == 1,
             current,
+            delete_version: None,
             version_floor: None,
         })
     }

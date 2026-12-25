@@ -11,15 +11,15 @@ use mooncake_store_client::MooncakeCompatibilityFacade;
 use mooncake_store_core::StoreError;
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
-use tokio_stream::wrappers::TcpListenerStream;
+use tonic::transport::server::TcpIncoming;
 use tonic::transport::Server;
 use tonic::{Request, Response, Status};
 
 use crate::dispatcher::StoreDispatcher;
 use crate::shm::{
-    bind_shm_listener, dummy_ipc_socket_path, hot_cache_ipc_socket_path, map_registered_region,
-    recv_hot_cache_fd_request, recv_shm_register_request, send_hot_cache_fd_response,
-    send_shm_register_reply, DummyClientId, ShmRegisterRequest,
+    bind_shm_listener, dummy_ipc_socket_path, hot_cache_ipc_socket_path,
+    map_registered_region_with_options, recv_hot_cache_fd_request, recv_shm_register_request,
+    send_hot_cache_fd_response, send_shm_register_reply, DummyClientId, ShmRegisterRequest,
 };
 use crate::DEFAULT_COMPAT_WORKER_SCOPE;
 
@@ -355,11 +355,19 @@ pub fn start_dummy_store_server(
                         return;
                     }
                 };
+                // Caller-owned incoming streams must configure accepted sockets themselves.
+                let incoming = match TcpIncoming::from_listener(listener, true, None) {
+                    Ok(incoming) => incoming,
+                    Err(error) => {
+                        tracing::warn!(error = %error, "dummy gRPC incoming stream setup failed");
+                        return;
+                    }
+                };
                 let result = Server::builder()
                     .add_service(
                         pb::dummy_store_service_server::DummyStoreServiceServer::new(service),
                     )
-                    .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
+                    .serve_with_incoming_shutdown(incoming, async move {
                         let _ = shutdown_rx.await;
                     })
                     .await;
@@ -389,7 +397,11 @@ struct DummyStoreContext {
 
 impl DummyStoreContext {
     fn register_region(&self, request: ShmRegisterRequest, fd: OwnedFd) -> Result<(), StoreError> {
-        let mapped = map_registered_region(fd, request.size as usize)?;
+        let mapped = map_registered_region_with_options(
+            fd,
+            request.size as usize,
+            request.transparent_hugepage(),
+        )?;
         self.client.register_buffer(mapped.base(), mapped.len())?;
         let client_id = request_client_id(request.client_id_hi, request.client_id_lo);
         if let Some(previous) = self
