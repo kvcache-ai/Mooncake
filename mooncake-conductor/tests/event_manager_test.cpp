@@ -2030,13 +2030,21 @@ TEST(KVEventHandlerTest, VllmNamedLoraLifecycleKeepsContextsIsolated) {
         EXPECT_EQ(matched(base), 8);
 
         // Repeated announcements and an engine-local ID change do not create
-        // another owner for the same name and hash.
+        // another owner for the same name and hash; vLLM device announcements
+        // are reference-counted so each stored copy requires a matching
+        // removal.
         named.lora_id = 19;
         ASSERT_TRUE(DispatchVllm(handler, service, {named, named}, 0).empty());
+        const auto tail_presence = PrefixCacheTableTestPeer::Presence(
+            *manager.GetIndexer(), ContextFor(service), prefixes[1]);
+        ASSERT_TRUE(tail_presence.has_value());
+        EXPECT_EQ(tail_presence->device_owners.size(), 1u);
         VllmRemovedEvent tail{.block_hashes = {prefixes[1].value},
                               .medium = "GPU",
                               .group_idx = 0};
         ASSERT_TRUE(DispatchVllm(handler, service, {tail, tail}, 0).empty());
+        EXPECT_EQ(matched(service), 8);
+        ASSERT_TRUE(DispatchVllm(handler, service, {tail}, 0).empty());
         EXPECT_EQ(matched(service), 4);
         EXPECT_EQ(matched(other), 8);
         EXPECT_EQ(matched(base), 8);
@@ -2128,8 +2136,13 @@ TEST(KVEventHandlerTest, VllmFullPrefixSpecsSupportStoreRemoveAndClear) {
                                .medium = "GPU",
                                .group_idx = 0};
         ASSERT_TRUE(DispatchVllm(handler, service, {first}, 0).empty());
-        EXPECT_EQ(matched(), 0);
+        EXPECT_EQ(matched(), 8);
         auto view = manager.GetIndexer()->GetGlobalView();
+        ASSERT_EQ(view.contexts.size(), 1u);
+        EXPECT_EQ(view.contexts[0].prefix_count, 2u);
+        ASSERT_TRUE(DispatchVllm(handler, service, {first}, 0).empty());
+        EXPECT_EQ(matched(), 0);
+        view = manager.GetIndexer()->GetGlobalView();
         ASSERT_EQ(view.contexts.size(), 1u);
         EXPECT_EQ(view.contexts[0].prefix_count, 1u);
         ASSERT_TRUE(DispatchVllm(handler, service, {event}, 0).empty());
