@@ -14,9 +14,9 @@
 // group member whose memory is held leaves its group's entry, and the other
 // members stay; it joins again once let go.
 //
-// A standalone key ranks by its lease deadline minus its prefix age. Within
-// a rank, lists group keys by actual lease bucket. A wave counts due lists
-// without walking keys, and the cursor only copies keys from those lists.
+// A standalone key ranks by its lease deadline minus its prefix age. Each
+// shard defers keys ranked ahead of a live lease until its bucket is due.
+// Scans move them to their adjusted ranks before counting keys per bucket.
 // With `Options::defer_until_soft_pin_expiry`, a later soft pin sets a lower
 // bound on the rank. A group always ranks by its shared lease alone.
 // Soft pins are set, changed and dropped under the key's write lock; one that
@@ -74,6 +74,8 @@ class LeaseEvictionIndex final : public EvictionIndex {
         // than the soft pin runs out, rather than when its lease does: for an
         // evictor that may not evict soft-pinned objects.
         bool defer_until_soft_pin_expiry = false;
+        // Filing and scans must use the same clock.
+        Clock::time_point (*now)() = Clock::now;
     };
 
     LeaseEvictionIndex();
@@ -117,6 +119,7 @@ class LeaseEvictionIndex final : public EvictionIndex {
     struct Filing {
         Rank rank;
         uint32_t lease_delay;
+        bool live = false;
     };
     [[nodiscard]] Filing FilingOf(const route::WriteGuard& guard) const;
     // Cursor::StillAt for either cursor.

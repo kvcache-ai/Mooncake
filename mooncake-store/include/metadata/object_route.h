@@ -93,6 +93,8 @@ struct ObjectRef {
 // on KeySlot so filing a key allocates no node of its own.
 struct SlotEvictionState {
     bool filed{false};
+    // True if initially queued by lease. A scan can since have drained it.
+    bool filed_by_lease{false};
     uint16_t shard{0};
     // Buckets from the adjusted rank to the actual lease, under the shard lock.
     uint32_t lease_delay{0};

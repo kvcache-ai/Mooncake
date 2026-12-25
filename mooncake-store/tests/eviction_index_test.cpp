@@ -34,8 +34,8 @@ class LeaseEvictionIndexTest : public ::testing::Test {
     explicit LeaseEvictionIndexTest(bool defer_until_soft_pin_expiry)
         : ns_(TenantId(), nullptr, nullptr,
               std::make_unique<LeaseEvictionIndex>(LeaseEvictionIndex::Options{
-                  .defer_until_soft_pin_expiry =
-                      defer_until_soft_pin_expiry})) {}
+                  .defer_until_soft_pin_expiry = defer_until_soft_pin_expiry,
+                  .now = [] { return t0_; }})) {}
 
     // Publishes `key` holding `replicas` memory replicas in `status`, with its
     // lease ending at `deadline`.
@@ -150,7 +150,7 @@ class LeaseEvictionIndexTest : public ::testing::Test {
 
     size_t Filed() const { return ns_.eviction_index().Scan(t0_)->Total(); }
 
-    const Clock::time_point t0_{seconds(1000)};
+    static constexpr Clock::time_point t0_{seconds(1000)};
     // Declared before the namespace, so it outlives the replicas it gave out.
     std::shared_ptr<OffsetBufferAllocator> allocator_ =
         std::make_shared<OffsetBufferAllocator>(
@@ -279,6 +279,51 @@ TEST_F(LeaseEvictionIndexTest, LiveRefileDoesNotRevisitAMixedBucket) {
     EXPECT_TRUE(DueKeys(cutoff).empty());
     EXPECT_EQ(DueKeys(t0_ + seconds(5)), std::vector<std::string>{"renewed"});
     LetGo("due");
+}
+
+TEST_F(LeaseEvictionIndexTest, OneLeaseBucketDrainsIntoDistinctPrefixRanks) {
+    const auto deadline = t0_ + seconds(5);
+    Publish("shallow", deadline);
+    SetEvictionAge("shallow", seconds(2));
+    Publish("deep", deadline);
+    SetEvictionAge("deep", seconds(8));
+    Publish("held", deadline);
+    SetEvictionAge("held", seconds(6));
+    Hold("held");
+
+    auto early = ns_.eviction_index().ScanRanges(t0_, 1);
+    ASSERT_TRUE(early);
+    EXPECT_EQ(early->Total(), 2u);
+    EXPECT_EQ(early->Limit(), 0u);
+
+    auto due = ns_.eviction_index().ScanRanges(deadline, 1);
+    ASSERT_TRUE(due);
+    auto first = due->Next();
+    ASSERT_TRUE(first);
+    EXPECT_EQ(first->keys.front(), "deep");
+    LetGo("held");
+    auto second = due->Next();
+    ASSERT_TRUE(second);
+    EXPECT_EQ(second->keys.front(), "shallow");
+    EXPECT_FALSE(due->Next());
+    EXPECT_EQ(DueKeys(deadline),
+              (std::vector<std::string>{"deep", "held", "shallow"}));
+}
+
+TEST_F(LeaseEvictionIndexTest, OverlappingScansRespectTheirOwnLeaseCutoffs) {
+    Publish("expired", t0_);
+    Publish("live", t0_ + seconds(5));
+    SetEvictionAge("live", seconds(5));
+    auto older = ns_.eviction_index().ScanRanges(t0_, 1);
+    ASSERT_TRUE(older);
+    EXPECT_EQ(DueKeys(t0_ + seconds(5)).size(), 2u);
+
+    // The two keys now occupy the same rank, but only one was due.
+    auto entry = older->Next();
+    ASSERT_TRUE(entry);
+    EXPECT_EQ(entry->keys.front(), "expired");
+    EXPECT_FALSE(older->Next());
+    EXPECT_EQ(older->Examined(), 1u);
 }
 
 TEST_F(LeaseEvictionIndexTest, PrefixAgeNeverSplitsAGroup) {

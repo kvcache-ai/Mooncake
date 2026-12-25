@@ -203,82 +203,31 @@ class Buckets {
         Bucket(const Bucket&) = delete;
         Bucket& operator=(const Bucket&) = delete;
 
-        // Keys sharing an eviction rank can have different lease deadlines.
-        // Keep the common zero-delay list inline. Only aged keys that cross
-        // a bucket boundary need a second lookup, by actual lease bucket.
-        struct KeyList {
-            SlotList slots;
-            uint64_t last_refile_seq = 0;
-        };
-        using Delayed = std::map<uint32_t, KeyList>;
-
         [[nodiscard]] bool Empty() const {
-            return immediate.slots.empty() && !delayed && groups.empty();
+            return keys.empty() && groups.empty();
+        }
+        [[nodiscard]] size_t TotalKeys() const {
+            return keys.size() + group_members;
         }
 
-        void Add(route::KeySlot& slot, uint64_t refile_seq) {
-            const auto delay = slot.owner_state().eviction.lease_delay;
-            if (delay && !delayed) delayed = std::make_unique<Delayed>();
-            auto& list = delay ? (*delayed)[delay] : immediate;
-            list.slots.push_back(slot);
-            if (refile_seq != 0) list.last_refile_seq = refile_seq;
-        }
-
-        void Remove(route::KeySlot& slot) {
-            const auto delay = slot.owner_state().eviction.lease_delay;
-            if (!delay) {
-                immediate.slots.erase(immediate.slots.iterator_to(slot));
-                return;
-            }
-            const auto it = delayed->find(delay);
-            auto& slots = it->second.slots;
-            slots.erase(slots.iterator_to(slot));
-            if (slots.empty()) {
-                delayed->erase(it);
-                if (delayed->empty()) delayed.reset();
-            }
-        }
-
-        // Range planning sums constant-time list sizes. Copying visits the
-        // same lists, so a later lease is never charged to an earlier wave.
-        template <typename Visit>
-        void ForEachDueList(Rank rank, Rank last_rank, uint64_t min_refile_seq,
-                            Visit visit) const {
-            if (immediate.last_refile_seq >= min_refile_seq)
-                visit(immediate.slots);
-            if (!delayed) return;
-            for (const auto& [delay, list] : *delayed) {
-                if (rank + delay > last_rank) break;
-                if (list.last_refile_seq >= min_refile_seq) visit(list.slots);
-            }
-        }
-
-        [[nodiscard]] size_t DueKeys(Rank rank, Rank last_rank,
-                                     uint64_t min_refile_seq = 0) const {
-            size_t count =
-                last_group_refile_seq >= min_refile_seq ? group_members : 0;
-            ForEachDueList(
-                rank, last_rank, min_refile_seq,
-                [&](const SlotList& slots) { count += slots.size(); });
-            return count;
-        }
-
-        KeyList immediate;
-        std::unique_ptr<Delayed> delayed;
+        SlotList keys;
         Group::List groups;
         size_t group_members = 0;
-        uint64_t last_group_refile_seq = 0;
+        uint64_t last_refile_seq = 0;
     };
 
     using Map = std::unordered_map<Rank, Bucket>;
 
     void Add(Rank rank, route::KeySlot& slot, uint64_t refile_seq) {
-        GetOrCreate(rank).Add(slot, refile_seq);
+        Bucket& bucket = GetOrCreate(rank);
+        bucket.keys.push_back(slot);
+        // Deferred entries can arrive out of refile order.
+        bucket.last_refile_seq = std::max(bucket.last_refile_seq, refile_seq);
     }
 
     void Remove(Rank rank, route::KeySlot& slot) {
         if (hot_bucket_ != nullptr && hot_rank_ == rank) {
-            hot_bucket_->Remove(slot);
+            hot_bucket_->keys.erase(hot_bucket_->keys.iterator_to(slot));
             if (hot_bucket_->Empty()) {
                 hot_bucket_ = nullptr;
                 buckets_.erase(rank);
@@ -288,7 +237,7 @@ class Buckets {
             return;
         }
         const auto it = buckets_.find(rank);
-        it->second.Remove(slot);
+        it->second.keys.erase(it->second.keys.iterator_to(slot));
         DropIfEmpty(it);
     }
 
@@ -297,7 +246,7 @@ class Buckets {
         bucket.groups.push_back(group);
         bucket.group_members += group.member_count();
         if (refile_seq != 0) {
-            bucket.last_group_refile_seq = refile_seq;
+            bucket.last_refile_seq = refile_seq;
         }
     }
 
@@ -326,21 +275,23 @@ class Buckets {
     bool ReadMatching(Rank rank, Rank last_rank, uint64_t born_cutoff,
                       uint64_t min_refile_seq, CopiedBucket& out) const {
         const Bucket* bucket = Find(rank);
-        if (bucket == nullptr) return false;
+        if (bucket == nullptr) {
+            return false;
+        }
         bool had_unrefiled = false;
-        bucket->ForEachDueList(
-            rank, last_rank, min_refile_seq, [&](const SlotList& slots) {
-                for (const route::KeySlot& slot : slots) {
-                    const auto& state = slot.owner_state().eviction;
-                    if (state.born_seq <= born_cutoff &&
-                        state.refile_seq >= min_refile_seq) {
-                        out.StartEntry(rank, state.identity);
-                        out.AddKey(slot.key());
-                        if (state.refile_seq <= born_cutoff)
-                            had_unrefiled = true;
-                    }
+        for (const route::KeySlot& slot : bucket->keys) {
+            const route::SlotEvictionState& state = slot.owner_state().eviction;
+            // A later scan can drain leases beyond this cursor's cutoff.
+            if (state.born_seq <= born_cutoff &&
+                state.refile_seq >= min_refile_seq &&
+                rank + state.lease_delay <= last_rank) {
+                out.StartEntry(rank, state.identity);
+                out.AddKey(slot.key());
+                if (state.refile_seq <= born_cutoff) {
+                    had_unrefiled = true;
                 }
-            });
+            }
+        }
         for (const Group& group : bucket->groups) {
             if (group.born_seq() <= born_cutoff &&
                 group.refile_seq() >= min_refile_seq) {
@@ -496,6 +447,10 @@ struct ThreadShardHint {
 struct alignas(128) LeaseEvictionIndex::Shard {
     mutable std::mutex mutex;
     Buckets buckets;
+    // Under mutex, keys ranked ahead of a live lease share one intrusive
+    // list per lease bucket, independent of their adjusted ranks.
+    std::map<Rank, SlotList> deferred;
+    Rank drained_until = std::numeric_limits<Rank>::min();
     // Declared after `buckets` so groups unlink before their buckets go.
     std::unordered_map<const Lease*, std::unique_ptr<Group>> groups;
     uint64_t seq = 0;
@@ -519,14 +474,57 @@ struct alignas(128) LeaseEvictionIndex::Shard {
         return filed_group != nullptr && filed_group->lease() == group_lease;
     }
 
+    void LinkStandalone(route::KeySlot& slot, route::SlotEvictionState& state,
+                        Filing filing) {
+        state.lease_delay = filing.lease_delay;
+        const Rank lease = filing.rank + filing.lease_delay;
+        state.filed_by_lease = filing.live && lease > drained_until;
+        if (state.filed_by_lease) {
+            deferred[lease].push_back(slot);
+        } else {
+            buckets.Add(state.rank, slot, state.refile_seq);
+        }
+    }
+
+    void UnlinkStandalone(route::KeySlot& slot,
+                          const route::SlotEvictionState& state) {
+        const Rank lease = state.rank + state.lease_delay;
+        if (state.filed_by_lease && lease > drained_until) {
+            const auto it = deferred.find(lease);
+            auto& slots = it->second;
+            slots.erase(slots.iterator_to(slot));
+            if (slots.empty()) deferred.erase(it);
+        } else {
+            buckets.Remove(state.rank, slot);
+        }
+    }
+
+    // Advance once per scan. A later refile due by this cutoff goes straight
+    // to its rank, including between waves. Moving the hook under mutex leaves
+    // the filing record shared with key-lock readers untouched.
+    void DrainThrough(Rank cutoff) {
+        if (cutoff <= drained_until) return;
+        while (!deferred.empty() && deferred.begin()->first <= cutoff) {
+            auto it = deferred.begin();
+            auto& slots = it->second;
+            while (!slots.empty()) {
+                auto& slot = slots.front();
+                slots.pop_front();
+                const auto& state = slot.owner_state().eviction;
+                buckets.Add(state.rank, slot, state.refile_seq);
+            }
+            deferred.erase(it);
+        }
+        drained_until = cutoff;
+    }
+
     void FileStandalone(uint16_t shard_id, route::KeySlot& slot,
                         route::SlotEvictionState& state, Filing filing,
                         uint64_t standalone_id) {
         ++size;
         const uint64_t born = ++seq;
         state.FileStandalone(shard_id, filing.rank, standalone_id, born);
-        state.lease_delay = filing.lease_delay;
-        buckets.Add(filing.rank, slot, /*refile_seq=*/0);
+        LinkStandalone(slot, state, filing);
     }
 
     void FileInGroup(uint16_t shard_id, route::KeySlot& slot,
@@ -559,12 +557,10 @@ struct alignas(128) LeaseEvictionIndex::Shard {
         const Rank rank = filing.rank;
         Group* const filed_group = GroupOf(state);
         if (filed_group == nullptr) {
-            buckets.Remove(state.rank, slot);
-            const uint64_t refile_seq = ++seq;
+            UnlinkStandalone(slot, state);
             state.rank = rank;
-            state.refile_seq = refile_seq;
-            state.lease_delay = filing.lease_delay;
-            buckets.Add(rank, slot, refile_seq);
+            state.refile_seq = ++seq;
+            LinkStandalone(slot, state, filing);
         } else {
             filed_group->MoveTo(rank, seq);
             state.rank = rank;
@@ -575,7 +571,7 @@ struct alignas(128) LeaseEvictionIndex::Shard {
         --size;
         Group* const filed_group = GroupOf(state);
         if (filed_group == nullptr) {
-            buckets.Remove(state.rank, slot);
+            UnlinkStandalone(slot, state);
         } else if (filed_group->Leave(slot)) {
             groups.erase(groups.find(filed_group->lease()));
         }
@@ -604,8 +600,9 @@ class LeaseEvictionIndex::ShardedCursor final : public RangeCursor {
         : index_(index), last_rank_(last_rank) {
         size_t total = 0;
         for (uint16_t s = 0; s < kShards; ++s) {
-            const Shard& shard = index_.shards_[s];
+            Shard& shard = index_.shards_[s];
             std::lock_guard<std::mutex> lock(shard.mutex);
+            shard.DrainThrough(last_rank_);
             born_cutoff_[s] = shard.seq;
             wave_seq_[s] = shard.seq;
             total += shard.size;
@@ -698,12 +695,11 @@ class LeaseEvictionIndex::ShardedCursor final : public RangeCursor {
                     continue;
                 }
                 if (rank > prev_band) {
-                    const size_t keys = bucket.DueKeys(rank, last_rank_);
-                    if (keys == 0) continue;
-                    schedule_.push_back(WorkUnit{.rank = rank,
-                                                 .min_refile_seq = 0,
-                                                 .key_count = keys,
-                                                 .shard = s});
+                    schedule_.push_back(
+                        WorkUnit{.rank = rank,
+                                 .min_refile_seq = 0,
+                                 .key_count = bucket.TotalKeys(),
+                                 .shard = s});
                     continue;
                 }
                 uint64_t floor = prev_wave_seq;
@@ -711,7 +707,7 @@ class LeaseEvictionIndex::ShardedCursor final : public RangeCursor {
                 if (it != observed[s].end()) {
                     floor = it->second;
                 }
-                if (bucket.DueKeys(rank, last_rank_, floor + 1) != 0) {
+                if (bucket.last_refile_seq > floor) {
                     schedule_.push_back(WorkUnit{.rank = rank,
                                                  .min_refile_seq = floor + 1,
                                                  .key_count = 0,
@@ -744,8 +740,7 @@ class LeaseEvictionIndex::ShardedCursor final : public RangeCursor {
             std::lock_guard<std::mutex> lock(shard.mutex);
             for (const auto& [rank, bucket] : shard.buckets.map()) {
                 if (rank <= last_rank_) {
-                    const size_t keys = bucket.DueKeys(rank, last_rank_);
-                    if (keys != 0) sample.emplace_back(rank, keys);
+                    sample.emplace_back(rank, bucket.TotalKeys());
                 }
             }
         }
@@ -780,8 +775,7 @@ class LeaseEvictionIndex::ShardedCursor final : public RangeCursor {
             wave_seq_[s] = shard.seq;
             for (const auto& [rank, bucket] : shard.buckets.map()) {
                 if (rank <= band_rank_) {
-                    const size_t keys = bucket.DueKeys(rank, last_rank_);
-                    if (keys == 0) continue;
+                    const size_t keys = bucket.TotalKeys();
                     schedule_.push_back(WorkUnit{.rank = rank,
                                                  .min_refile_seq = 0,
                                                  .key_count = keys,
@@ -802,12 +796,11 @@ class LeaseEvictionIndex::ShardedCursor final : public RangeCursor {
                 wave_seq_[s] = shard.seq;
                 for (const auto& [rank, bucket] : shard.buckets.map()) {
                     if (rank > prev_band && rank <= last_rank_) {
-                        const size_t keys = bucket.DueKeys(rank, last_rank_);
-                        if (keys == 0) continue;
-                        schedule_.push_back(WorkUnit{.rank = rank,
-                                                     .min_refile_seq = 0,
-                                                     .key_count = keys,
-                                                     .shard = s});
+                        schedule_.push_back(
+                            WorkUnit{.rank = rank,
+                                     .min_refile_seq = 0,
+                                     .key_count = bucket.TotalKeys(),
+                                     .shard = s});
                     }
                 }
             }
@@ -904,8 +897,9 @@ class LeaseEvictionIndex::SerialCursor final : public Cursor {
         heads_.reserve(kShards);
         size_t total = 0;
         for (uint16_t s = 0; s < kShards; ++s) {
-            const Shard& shard = index_.shards_[s];
+            Shard& shard = index_.shards_[s];
             std::lock_guard<std::mutex> lock(shard.mutex);
+            shard.DrainThrough(last_rank_);
             born_cutoff_[s] = shard.seq;
             total += shard.size;
             AddHead(s, shard);
@@ -1222,7 +1216,10 @@ LeaseEvictionIndex::Filing LeaseEvictionIndex::FilingOf(
     // At most UINT32_MAX ms separate the two buckets. A later soft pin
     // already defers the key beyond the lease and needs no extra delay.
     const auto delay = deadline < lease ? BucketOf(lease) - rank : 0;
-    return {rank, static_cast<uint32_t>(delay)};
+    // PutEnd grants a zero-length lease. File those keys directly even
+    // when the shard has not had its first scan yet.
+    return {rank, static_cast<uint32_t>(delay),
+            delay != 0 && lease > options_.now()};
 }
 
 Rank LeaseEvictionIndex::BucketOf(Clock::time_point deadline) {
