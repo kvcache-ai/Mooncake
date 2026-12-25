@@ -11,6 +11,8 @@ pub use client::cold_tier::nof::{
     build_targets as kvcs_build_targets, configurations_from_env as kvcs_configurations_from_env,
     KvcsBackendConfig, KvcsCapiExecutor, KvcsLowLevelClient, KvcsMode,
 };
+#[cfg(feature = "hf3fs-kvcache")]
+pub use client::cold_tier::dfs::hf3fs_kvcache::Hf3fsKvCacheExecutor;
 pub use client::cold_tier::nof::{
     derive_physical_key, NofBackend, NofBacking, NofHealth, NofManagedAllocationRequest,
     NofManagedAllocator, NofManagedLimits, NofManagedLocator, NofManagedRead,

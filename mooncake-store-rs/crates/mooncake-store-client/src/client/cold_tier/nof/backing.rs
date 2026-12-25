@@ -78,6 +78,12 @@ pub trait NofBacking: Send + Sync {
     fn health_capability(&self) -> Option<&dyn NofHealth> {
         None
     }
+
+    /// When true, the object key is stored as given. The default hashes it for providers that
+    /// want a fixed-width internal key.
+    fn preserves_object_key(&self) -> bool {
+        false
+    }
 }
 
 pub(crate) fn validate_payload(route: &ColdBackingRoute, payload: &[u8]) -> Result<()> {

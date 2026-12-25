@@ -1,6 +1,7 @@
 mod cleanup;
 mod control;
 mod device;
+pub(crate) mod dfs;
 mod eviction;
 mod helpers;
 pub(crate) mod layout;
