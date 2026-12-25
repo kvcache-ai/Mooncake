@@ -19,6 +19,7 @@
 
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cstddef>
 #include <map>
 #include <memory>
@@ -236,8 +237,16 @@ class RdmaTransport : public Transport {
 
     // Notification worker thread
     void notifyWorkerThread();
+    bool canSleepOnNotifyEvents();
+    bool waitForNotifyCompletions();
+    void fallBackToNotifyPolling(const std::string& reason);
+    void drainNotifyEvents();
     std::thread notify_worker_;
     std::atomic<bool> notify_worker_running_;
+    int notify_wakeup_fd_ = -1;
+    bool notify_sleep_on_events_ = false;
+    static constexpr auto kNotifyIdleSpin = std::chrono::milliseconds(100);
+    static constexpr int kNotifyWaitTimeoutMs = 100;
     int notify_poll_interval_us_;                   // Adaptive polling interval
     static constexpr int kNotifyMinPollUs = 100;    // 100us
     static constexpr int kNotifyMaxPollUs = 10000;  // 10ms

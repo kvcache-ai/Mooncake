@@ -35,18 +35,23 @@ RdmaCQ::~RdmaCQ() {
 }
 
 int RdmaCQ::construct(RdmaContext* context, int cqe_limit, int index) {
-    context_ = context;
-    cqe_limit_ = cqe_limit;
-    auto native_context = context_->nativeContext();
+    auto native_context = context->nativeContext();
     ibv_comp_channel* comp_channel =
-        (context_->num_comp_channel_)
-            ? context_->comp_channel_[index % context_->num_comp_channel_]
+        (context->num_comp_channel_)
+            ? context->comp_channel_[index % context->num_comp_channel_]
             : nullptr;
     int comp_vector = (native_context->num_comp_vectors == 0)
                           ? 0
                           : index % native_context->num_comp_vectors;
-    cq_ = context_->verbs_.ibv_create_cq(native_context, cqe_limit, nullptr,
-                                         comp_channel, comp_vector);
+    return construct(context, cqe_limit, comp_channel, comp_vector);
+}
+
+int RdmaCQ::construct(RdmaContext* context, int cqe_limit,
+                      ibv_comp_channel* comp_channel, int comp_vector) {
+    context_ = context;
+    cqe_limit_ = cqe_limit;
+    cq_ = context_->verbs_.ibv_create_cq(context_->nativeContext(), cqe_limit,
+                                         nullptr, comp_channel, comp_vector);
     if (!cq_) {
         PLOG(ERROR) << "ibv_create_cq";
         return -1;

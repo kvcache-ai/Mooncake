@@ -125,6 +125,24 @@ class RdmaTransportTestPeer {
         transport.context_set_ = std::move(contexts);
     }
 
+    static void setNotifyWakeupFd(RdmaTransport& transport, int fd) {
+        transport.notify_wakeup_fd_ = fd;
+    }
+
+    static bool waitKeepsSleepingOnEvents(RdmaTransport& transport) {
+        transport.notify_sleep_on_events_ = true;
+        transport.waitForNotifyCompletions();
+        return transport.notify_sleep_on_events_;
+    }
+
+    static bool waitForNotifyCompletions(RdmaTransport& transport) {
+        return transport.waitForNotifyCompletions();
+    }
+
+    static bool canSleepOnNotifyEvents(RdmaTransport& transport) {
+        return transport.canSleepOnNotifyEvents();
+    }
+
     // Defaults to a monitor tick: that is what the orphan tests stand in for.
     static void reapOrphanSlices(RdmaTransport& transport,
                                  bool on_tick = true) {
@@ -2746,6 +2764,11 @@ struct FakeRnic {
     int pds_open = 0;
     int channels_open = 0;
     int cqs_open = 0;
+
+    int notify_cq_arms = 0;
+    int cq_event_acks = 0;
+    int req_notify_rc = 0;
+    ibv_comp_channel* cq_channel[kCqs] = {};
 };
 FakeRnic fake_rnic;
 
@@ -2851,10 +2874,37 @@ int fakeDestroyCompChannel(ibv_comp_channel*) {
     return 0;
 }
 
-ibv_cq* fakeCreateCq(ibv_context* context, int, void*, ibv_comp_channel*, int) {
+int fakeReqNotifyCq(ibv_cq*, int) {
+    ++fake_rnic.notify_cq_arms;
+    return fake_rnic.req_notify_rc;
+}
+
+int fakePollNoCompletion(ibv_cq*, int, ibv_wc*) { return 0; }
+
+int fakePollFlushedCompletion(ibv_cq*, int, ibv_wc* wc) {
+    wc[0] = {};
+    wc[0].status = IBV_WC_WR_FLUSH_ERR;
+    return 1;
+}
+
+int fakeGetCqEvent(ibv_comp_channel* channel, ibv_cq** cq, void** cq_context) {
+    uint64_t events = 0;
+    if (read(channel->fd, &events, sizeof(events)) != sizeof(events)) return -1;
+    *cq = &fake_rnic.cq[0];
+    *cq_context = nullptr;
+    return 0;
+}
+
+void fakeAckCqEvents(ibv_cq*, unsigned int nevents) {
+    fake_rnic.cq_event_acks += nevents;
+}
+
+ibv_cq* fakeCreateCq(ibv_context* context, int, void*,
+                     ibv_comp_channel* channel, int) {
     const int index = fake_rnic.cq_attempts++;
     if (context != &fake_rnic.native || index >= FakeRnic::kCqs) return nullptr;
     if (index == fake_rnic.fail_create_cq_at) return nullptr;
+    fake_rnic.cq_channel[index] = channel;
     ++fake_rnic.cqs_open;
     return &fake_rnic.cq[index];
 }
@@ -2911,6 +2961,8 @@ class RdmaContextEnableTest : public ::testing::Test {
         verbs.ibv_dealloc_pd = fakeDeallocPd;
         verbs.ibv_create_comp_channel = fakeCreateCompChannel;
         verbs.ibv_destroy_comp_channel = fakeDestroyCompChannel;
+        verbs.ibv_get_cq_event = fakeGetCqEvent;
+        verbs.ibv_ack_cq_events = fakeAckCqEvents;
         verbs.ibv_create_cq = fakeCreateCq;
         verbs.ibv_destroy_cq = fakeDestroyCq;
 
@@ -2957,14 +3009,128 @@ TEST_F(RdmaContextEnableTest, EnableBuildsEverythingAndDisableGivesItBack) {
     EXPECT_EQ(context_->status(), RdmaContext::DEVICE_ENABLED);
     EXPECT_EQ(fake_rnic.devices_open, 1);
     EXPECT_EQ(fake_rnic.pds_open, 1);
-    EXPECT_EQ(fake_rnic.channels_open, 1);
+    EXPECT_EQ(fake_rnic.channels_open, 2);  // data plus notification channel
     EXPECT_EQ(fake_rnic.cqs_open, 3);  // two data CQs plus the notification CQ
     EXPECT_EQ(RdmaContextTestPeer::cqCount(*context_), 2u);
     EXPECT_NE(context_->notifyCq(), nullptr);
+    EXPECT_GE(context_->notifyEventFd(), 0);
+    EXPECT_EQ(fake_rnic.cq_channel[0], &fake_rnic.channel[0]);
+    EXPECT_EQ(fake_rnic.cq_channel[1], &fake_rnic.channel[0]);
+    EXPECT_EQ(fake_rnic.cq_channel[2], &fake_rnic.channel[1]);
     EXPECT_GE(context_->eventFd(), 0);
 
     ASSERT_EQ(context_->disable(), 0);
     expectNothingHeld();
+}
+
+TEST_F(RdmaContextEnableTest, NotifyChannelFailureLeavesTheNotifyCqPolled) {
+    fake_rnic.fail_comp_channel_at = 1;  // after the one data channel
+    ASSERT_EQ(context_->enable(), 0);
+    EXPECT_NE(context_->notifyCq(), nullptr);
+    EXPECT_EQ(context_->notifyEventFd(), -1);
+    EXPECT_FALSE(context_->armNotifyCq());
+    ASSERT_EQ(context_->disable(), 0);
+    expectNothingHeld();
+}
+
+TEST_F(RdmaContextEnableTest, NicWithoutNotifyChannelKeepsTheWorkerPolling) {
+    fake_rnic.fail_comp_channel_at = 1;
+    ASSERT_EQ(context_->enable(), 0);
+    std::shared_ptr<RdmaContext> context = std::move(context_);
+    RdmaTransportTestPeer::bindContexts(transport_, {context});
+    const int wakeup_fd = eventfd(0, EFD_NONBLOCK);
+    ASSERT_GE(wakeup_fd, 0);
+    RdmaTransportTestPeer::setNotifyWakeupFd(transport_, wakeup_fd);
+    EXPECT_FALSE(RdmaTransportTestPeer::canSleepOnNotifyEvents(transport_));
+    RdmaTransportTestPeer::setNotifyWakeupFd(transport_, -1);
+    close(wakeup_fd);
+    RdmaTransportTestPeer::bindContexts(transport_, {});
+}
+
+class RdmaNotifyWaitTest : public RdmaContextEnableTest {
+   protected:
+    void SetUp() override {
+        RdmaContextEnableTest::SetUp();
+        fake_rnic.native.ops.req_notify_cq = fakeReqNotifyCq;
+        fake_rnic.native.ops.poll_cq = fakePollNoCompletion;
+        for (auto& cq : fake_rnic.cq) cq.context = &fake_rnic.native;
+        ASSERT_EQ(context_->enable(), 0);
+        context_shared_ = std::move(context_);
+        RdmaTransportTestPeer::bindContexts(transport_, {context_shared_});
+        wakeup_fd_ = eventfd(0, EFD_NONBLOCK);
+        ASSERT_GE(wakeup_fd_, 0);
+        RdmaTransportTestPeer::setNotifyWakeupFd(transport_, wakeup_fd_);
+    }
+
+    void TearDown() override {
+        RdmaTransportTestPeer::setNotifyWakeupFd(transport_, -1);
+        close(wakeup_fd_);
+        RdmaTransportTestPeer::bindContexts(transport_, {});
+        context_shared_.reset();
+        RdmaContextEnableTest::TearDown();
+    }
+
+    static void signal(int fd) {
+        const uint64_t one = 1;
+        ASSERT_EQ(write(fd, &one, sizeof(one)),
+                  static_cast<ssize_t>(sizeof(one)));
+    }
+
+    std::shared_ptr<RdmaContext> context_shared_;
+    int wakeup_fd_ = -1;
+};
+
+TEST_F(RdmaNotifyWaitTest, CompletionEventWakesTheWaitAndIsAcknowledged) {
+    signal(context_shared_->notifyEventFd());
+    EXPECT_TRUE(RdmaTransportTestPeer::waitKeepsSleepingOnEvents(transport_));
+    EXPECT_EQ(fake_rnic.notify_cq_arms, 1);
+    EXPECT_EQ(fake_rnic.cq_event_acks, 1);
+}
+
+TEST_F(RdmaNotifyWaitTest, CompletionCaughtWhileArmingIsReported) {
+    fake_rnic.native.ops.poll_cq = fakePollFlushedCompletion;
+    signal(context_shared_->notifyEventFd());
+    EXPECT_TRUE(RdmaTransportTestPeer::waitForNotifyCompletions(transport_));
+    EXPECT_EQ(fake_rnic.cq_event_acks, 1);
+}
+
+TEST_F(RdmaNotifyWaitTest, IdleTimeoutReportsNoCompletion) {
+    EXPECT_FALSE(RdmaTransportTestPeer::waitForNotifyCompletions(transport_));
+    EXPECT_EQ(fake_rnic.notify_cq_arms, 1);
+}
+
+TEST_F(RdmaNotifyWaitTest, WakeupFdEndsTheWaitAndIsDrained) {
+    signal(wakeup_fd_);
+    EXPECT_TRUE(RdmaTransportTestPeer::waitKeepsSleepingOnEvents(transport_));
+    EXPECT_EQ(fake_rnic.notify_cq_arms, 1);
+    EXPECT_EQ(fake_rnic.cq_event_acks, 0);
+    uint64_t pending = 0;
+    EXPECT_EQ(read(wakeup_fd_, &pending, sizeof(pending)), -1);
+}
+
+TEST_F(RdmaNotifyWaitTest, ArmFailureFallsBackAndDrainsEvents) {
+    fake_rnic.req_notify_rc = EINVAL;
+    signal(context_shared_->notifyEventFd());
+    EXPECT_FALSE(RdmaTransportTestPeer::waitKeepsSleepingOnEvents(transport_));
+    EXPECT_EQ(fake_rnic.notify_cq_arms, 1);
+    EXPECT_EQ(fake_rnic.cq_event_acks, 1);
+}
+
+TEST_F(RdmaNotifyWaitTest, FdErrorFallsBackInsteadOfSpinning) {
+    int pipe_fds[2];
+    ASSERT_EQ(pipe(pipe_fds), 0);
+    close(pipe_fds[1]);
+    const int channel_fd = fake_rnic.channel[1].fd;
+    fake_rnic.channel[1].fd = pipe_fds[0];
+    EXPECT_FALSE(RdmaTransportTestPeer::waitKeepsSleepingOnEvents(transport_));
+    fake_rnic.channel[1].fd = channel_fd;
+    close(pipe_fds[0]);
+}
+
+TEST_F(RdmaNotifyWaitTest, SleepNeedsTheWakeupFd) {
+    EXPECT_TRUE(RdmaTransportTestPeer::canSleepOnNotifyEvents(transport_));
+    RdmaTransportTestPeer::setNotifyWakeupFd(transport_, -1);
+    EXPECT_FALSE(RdmaTransportTestPeer::canSleepOnNotifyEvents(transport_));
 }
 
 // Nothing is opened when the name does not match, and the device list is

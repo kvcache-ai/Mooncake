@@ -17,6 +17,8 @@
 #include "tent/transport/rdma/quota.h"
 
 #include <glog/logging.h>
+#include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -24,6 +26,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <climits>
 #include <cstdlib>
@@ -417,6 +420,10 @@ Status RdmaTransport::install(std::string& local_segment_name,
 
     // Start notification worker thread
     if (params_->endpoint.enable_notifications) {
+        notify_wakeup_fd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        if (notify_wakeup_fd_ < 0)
+            PLOG(WARNING) << "eventfd for the notification worker, polling the "
+                             "notification CQs";
         notify_worker_running_ = true;
         notify_worker_ = std::thread(&RdmaTransport::notifyWorkerThread, this);
     }
@@ -466,8 +473,18 @@ Status RdmaTransport::uninstall() {
     if (installed_) {
         // Stop notification worker thread
         notify_worker_running_ = false;
+        if (notify_wakeup_fd_ >= 0) {
+            const uint64_t wake = 1;
+            if (write(notify_wakeup_fd_, &wake, sizeof(wake)) < 0)
+                PLOG(WARNING) << "write to the notification worker eventfd";
+        }
         if (notify_worker_.joinable()) {
             notify_worker_.join();
+        }
+        drainNotifyEvents();
+        if (notify_wakeup_fd_ >= 0) {
+            close(notify_wakeup_fd_);
+            notify_wakeup_fd_ = -1;
         }
 
         workers_.reset();
@@ -1208,6 +1225,7 @@ int RdmaTransport::processNotifyCompletions() {
         }
 
         if (completed == 0) continue;
+        total_completions += completed;
 
         // Process each completion
         for (int i = 0; i < completed; ++i) {
@@ -1298,9 +1316,84 @@ void RdmaTransport::unregisterNotifyQp(uint32_t qp_num) {
 }
 
 void RdmaTransport::notifyWorkerThread() {
+    notify_sleep_on_events_ = canSleepOnNotifyEvents();
+    auto last_completion = std::chrono::steady_clock::now();
     while (notify_worker_running_) {
-        processNotifyCompletions();
+        if (processNotifyCompletions() > 0) {
+            last_completion = std::chrono::steady_clock::now();
+        } else if (notify_sleep_on_events_ &&
+                   std::chrono::steady_clock::now() - last_completion >=
+                       kNotifyIdleSpin) {
+            if (waitForNotifyCompletions())
+                last_completion = std::chrono::steady_clock::now();
+            continue;
+        }
         usleep(notify_poll_interval_us_);
+    }
+}
+
+bool RdmaTransport::canSleepOnNotifyEvents() {
+    if (notify_wakeup_fd_ < 0) {
+        LOG(WARNING) << "No notification worker eventfd, polling the "
+                        "notification CQs";
+        return false;
+    }
+    for (auto& context : context_set_) {
+        if (!context || !context->notifyCq()) continue;
+        if (context->notifyEventFd() < 0) {
+            LOG(WARNING) << "No notification completion channel on "
+                         << context->name() << ", polling the notification CQs";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool RdmaTransport::waitForNotifyCompletions() {
+    std::vector<pollfd> fds;
+    for (auto& context : context_set_) {
+        if (!context || !context->notifyCq()) continue;
+        if (!context->armNotifyCq()) {
+            fallBackToNotifyPolling("a notification CQ could not be armed");
+            return false;
+        }
+        fds.push_back({context->notifyEventFd(), POLLIN, 0});
+    }
+    fds.push_back({notify_wakeup_fd_, POLLIN, 0});
+    if (processNotifyCompletions() > 0) {
+        drainNotifyEvents();
+        return true;
+    }
+    const int ready = poll(fds.data(), fds.size(), kNotifyWaitTimeoutMs);
+    if (ready < 0 && errno != EINTR) {
+        fallBackToNotifyPolling(std::string("poll failed: ") + strerror(errno));
+        return false;
+    }
+    if (ready <= 0) return false;
+    const bool fd_failed =
+        std::any_of(fds.begin(), fds.end(),
+                    [](const pollfd& fd) { return fd.revents & ~POLLIN; });
+    if (fd_failed) {
+        fallBackToNotifyPolling("poll reported an error on a notification fd");
+        return false;
+    }
+    drainNotifyEvents();
+    return false;
+}
+
+void RdmaTransport::fallBackToNotifyPolling(const std::string& reason) {
+    LOG(WARNING) << reason << ", polling the notification CQs from now on";
+    drainNotifyEvents();
+    notify_sleep_on_events_ = false;
+}
+
+void RdmaTransport::drainNotifyEvents() {
+    for (auto& context : context_set_)
+        if (context) context->consumeNotifyEvents();
+    if (notify_wakeup_fd_ >= 0) {
+        uint64_t wakeups = 0;
+        while (read(notify_wakeup_fd_, &wakeups, sizeof(wakeups)) > 0) {
+        }
     }
 }
 
