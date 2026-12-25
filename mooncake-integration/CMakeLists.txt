@@ -124,15 +124,17 @@ if(WITH_TE)
   endif()
 
   if(BUILD_UNIT_TESTS)
+    set(_mc_py_test_ld_dirs "$<TARGET_FILE_DIR:transfer_engine>")
     if(USE_TENT)
-      set(_mc_py_test_ld_path
-          "$<TARGET_FILE_DIR:transfer_engine>:$<TARGET_FILE_DIR:tent_metrics>:$<TARGET_FILE_DIR:asio_shared>:$ENV{LD_LIBRARY_PATH}"
-      )
-    else()
-      set(_mc_py_test_ld_path
-          "$<TARGET_FILE_DIR:transfer_engine>:$<TARGET_FILE_DIR:asio_shared>:$ENV{LD_LIBRARY_PATH}"
-      )
+      list(APPEND _mc_py_test_ld_dirs "$<TARGET_FILE_DIR:tent_metrics>")
     endif()
+    list(APPEND _mc_py_test_ld_dirs "$<TARGET_FILE_DIR:asio_shared>")
+    if(USE_ETCD AND NOT USE_ETCD_LEGACY)
+      list(APPEND _mc_py_test_ld_dirs
+           "${CMAKE_BINARY_DIR}/mooncake-common/etcd")
+    endif()
+    list(JOIN _mc_py_test_ld_dirs ":" _mc_py_test_ld_path)
+    set(_mc_py_test_ld_path "${_mc_py_test_ld_path}:$ENV{LD_LIBRARY_PATH}")
     add_test(
       NAME classic_python_batch_status_timeout_test
       COMMAND
