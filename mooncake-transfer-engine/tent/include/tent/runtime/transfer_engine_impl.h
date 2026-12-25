@@ -28,6 +28,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "batch_submit.h"
 #include "tent/common/config.h"
 #include "tent/common/config_lifecycle.h"
 #include "tent/common/status.h"
@@ -402,6 +403,8 @@ class TransferEngineImpl {
                         std::vector<TransferStatus>* status_list = nullptr,
                         uint64_t timeout_ms = 0);
 
+    Status waitBatchOnStream(BatchID batch_id, void* stream);
+
     Status submitAndWaitTransfer(const std::vector<Request>& request_list);
 
     uint64_t lockStageBuffer(const std::string& location);
@@ -582,6 +585,14 @@ class TransferEngineImpl {
                             const std::vector<Request>& request_list,
                             const std::unordered_set<SegmentID>& unreachable,
                             QueueOwnerKind owner_kind);
+
+    // submitInSegments() for a list already in merge order; see the
+    // definition.
+    Status submitMergeOrderedInSegments(
+        Batch* batch, const std::vector<Request>& request_list,
+        const std::unordered_set<SegmentID>& unreachable,
+        QueueOwnerKind owner_kind, PreparedSubmit& segment,
+        size_t start_task_id);
 
     void attachProgressNotifier(Batch* batch, Transport::SubBatchRef sub_batch);
 
@@ -782,6 +793,7 @@ class TransferEngineImpl {
 
    private:
     std::shared_ptr<Config> conf_;
+    BatchSubmitExecutor::Config batch_submit_config_;
     HpTcpTransportConfig hp_tcp_transport_config_;
     MnnvlConfig mnnvl_config_;
     std::shared_ptr<ControlService> metadata_;

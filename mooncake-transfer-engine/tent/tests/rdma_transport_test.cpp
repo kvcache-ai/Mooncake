@@ -1057,6 +1057,92 @@ TEST_F(RdmaMultiSliceSubmitTest, TaskHoldsOneReferencePerSliceAndOneForBatch) {
                       i * kMetadataLifetimeBlockSize);
 }
 
+class RdmaWorkerChoiceTest : public RdmaSliceMetadataLifetimeTest {
+   protected:
+    static constexpr size_t kSmall = 4096;
+    static constexpr size_t kLarge = 256 * 1024;
+
+    void SetUp() override {
+        RdmaSliceMetadataLifetimeTest::SetUp();
+        ASSERT_TRUE(transport_.freeSubBatch(batch_).ok());
+        RdmaTransportTestPeer::params(transport_)->workers.block_size = 1 << 20;
+        useWorkers(2);
+        ASSERT_TRUE(transport_.allocateSubBatch(batch_, 8).ok());
+    }
+
+    void useWorkers(int count) {
+        RdmaTransportTestPeer::destroyWorkerContexts(*workers_);
+        RdmaTransportTestPeer::params(transport_)->workers.num_workers = count;
+        RdmaTransportTestPeer::makeWorkerContexts(*workers_, count, true);
+    }
+
+    int submitAndGetFirstWorker(const std::vector<size_t>& lengths) {
+        std::vector<Request> requests;
+        for (size_t length : lengths) {
+            requests.push_back(request_);
+            requests.back().length = length;
+        }
+        auto* batch = static_cast<RdmaSubBatch*>(batch_);
+        const size_t first_task = batch->task_list.size();
+        EXPECT_TRUE(transport_.submitTransferTasks(batch_, requests).ok());
+        return firstWorkerOf(batch->task_list[first_task]);
+    }
+
+    int firstWorkerOf(const RdmaTask* task) {
+        for (auto* first : static_cast<RdmaSubBatch*>(batch_)->slice_chain)
+            for (auto* slice = first; slice; slice = slice->next)
+                if (slice->task == task &&
+                    slice->source_addr == task->request.source)
+                    return slice->owner_worker.load();
+        return -1;
+    }
+
+    void finishOneSliceOn(int worker) {
+        RdmaTransportTestPeer::addInflight(*workers_, worker, -1);
+    }
+};
+
+TEST_F(RdmaWorkerChoiceTest, LargeSliceReusesAnIdleWorkerAndLeavesABusyOne) {
+    const int first = submitAndGetFirstWorker({kLarge});
+    finishOneSliceOn(first);
+    EXPECT_EQ(submitAndGetFirstWorker({kLarge}), first);
+    EXPECT_NE(submitAndGetFirstWorker({kLarge}), first);
+}
+
+TEST_F(RdmaWorkerChoiceTest, LargeSlicesUseOneWorkerPerSliceInFlight) {
+    useWorkers(6);
+    const int first = submitAndGetFirstWorker({kLarge});
+    const int second = submitAndGetFirstWorker({kLarge});
+    EXPECT_NE(second, first);
+    finishOneSliceOn(first);
+    EXPECT_EQ(submitAndGetFirstWorker({kLarge}), first);
+    finishOneSliceOn(second);
+    EXPECT_EQ(submitAndGetFirstWorker({kLarge}), second);
+}
+
+TEST_F(RdmaWorkerChoiceTest, SmallSlicesStayOnTheCallersWorker) {
+    const int home = submitAndGetFirstWorker({kSmall});
+    EXPECT_EQ(submitAndGetFirstWorker({kSmall}), home);
+    EXPECT_NE(submitAndGetFirstWorker({kLarge}), home);
+    EXPECT_EQ(submitAndGetFirstWorker({kSmall}), home);
+}
+
+TEST_F(RdmaWorkerChoiceTest, SeveralSlicesStartAtTheCallersWorker) {
+    const int home = submitAndGetFirstWorker({kSmall});
+    RdmaTransportTestPeer::params(transport_)->workers.block_size = 128 * 1024;
+    EXPECT_EQ(submitAndGetFirstWorker({kLarge}), home);
+}
+
+TEST_F(RdmaWorkerChoiceTest, SmallSliceFollowsALargeOneToTheNextWorker) {
+    const int home = submitAndGetFirstWorker({kSmall});
+    finishOneSliceOn(home);
+    RdmaTransportTestPeer::addInflight(*workers_, 1 - home, 1);
+    EXPECT_EQ(submitAndGetFirstWorker({kLarge, kSmall}), home);
+    EXPECT_EQ(
+        firstWorkerOf(static_cast<RdmaSubBatch*>(batch_)->task_list.back()),
+        1 - home);
+}
+
 TEST_F(RdmaSliceMetadataLifetimeTest, AffinityRetryRechargesPinnedNic) {
     RdmaTransportTestPeer::setDestDeviceAffinity(*workers_, true);
     workers_->getDeviceSelector()->setSmartSelection(true);
@@ -4780,6 +4866,23 @@ std::vector<RdmaSlice*> RdmaWorkersSharedQpTest::post_order;
 std::vector<int> RdmaWorkersSharedQpTest::post_flags;
 std::vector<ibv_wc> RdmaWorkersSharedQpTest::cq_completions;
 
+TEST_F(RdmaWorkersSharedQpTest, DisabledNotificationsCreateNoNotifyQp) {
+    EndPointParams params = params_->endpoint;
+    const int qps_before_enabled = fake.next_qp;
+    auto enabled = std::make_shared<RdmaEndPoint>();
+    ASSERT_EQ(enabled->construct(context_.get(), &params, "peer:1"), 0);
+    EXPECT_EQ(fake.next_qp - qps_before_enabled, 2);
+
+    params.enable_notifications = false;
+    const int qps_before_disabled = fake.next_qp;
+    auto disabled = std::make_shared<RdmaEndPoint>();
+    ASSERT_EQ(disabled->construct(context_.get(), &params, "peer:2"), 0);
+    EXPECT_EQ(fake.next_qp - qps_before_disabled, 1);
+    EXPECT_EQ(disabled->notifyQpNum(), 0u);
+    EXPECT_EQ(disabled->deconstruct(), 0);
+    EXPECT_EQ(enabled->deconstruct(), 0);
+}
+
 TEST_F(RdmaWorkersSharedQpTest, EndpointPinsConstructionAddressGeneration) {
     const auto endpoint_address =
         RdmaEndPointTestPeer::localAddress(*endpoint_);
@@ -4955,6 +5058,96 @@ TEST_F(RdmaWorkersSharedQpTest,
     for (auto* task : tasks_) {
         EXPECT_EQ(task->status_word, COMPLETED);
         EXPECT_EQ(task->transferred_bytes, buffer.size());
+        EXPECT_EQ(task->ref_count.load(), 1);
+    }
+}
+
+// A posting round charges the selector once per device: the round's
+// placements and the post's backlog land in the shared counters before the
+// work requests are posted, and a completion pass gives both back, so the
+// counters read what is on the wire and return to zero.
+TEST_F(RdmaWorkersSharedQpTest, RoundChargesComeBackWhenTheSlicesComplete) {
+    constexpr int kSlices = 6;
+    params_->endpoint.max_qp_wr = 64;
+    RdmaTransportTestPeer::params(transport_)->endpoint.max_qp_wr = 64;
+    RdmaTransportTestPeer::setSliceTimeout(*workers_, UINT64_MAX);
+    ASSERT_TRUE(selector_->getSmartSelection());
+    auto metadata = std::make_shared<ControlService>("p2p", "", nullptr);
+    RdmaTransportTestPeer::bindMetadata(transport_, metadata);
+    std::vector<char> buffer(kSlices * 4096);
+    ASSERT_TRUE(metadata->segmentManager()
+                    .updateLocal([&](SegmentDesc& segment) {
+                        segment.type = SegmentType::Memory;
+                        segment.name = "round-local";
+                        segment.machine_id = "round-host";
+                        auto& memory =
+                            std::get<MemorySegmentDesc>(segment.detail);
+                        auto status = memory.topology.parse(
+                            R"({"nics":[{"name":"mc-tcp-0","type":1},
+                            {"name":"mc-absent-rnic-1","type":0}],
+                            "mems":[{"name":"cpu:0","type":0,
+                            "device_list":{"rank0":[1]}}]})");
+                        if (!status.ok()) return status;
+                        BufferDesc desc;
+                        desc.addr = reinterpret_cast<uint64_t>(buffer.data());
+                        desc.length = buffer.size();
+                        desc.location = "cpu:0";
+                        desc.lkey = {0, 101};
+                        desc.rkey = {0, 201};
+                        memory.buffers = {desc};
+                        return Status::OK();
+                    })
+                    .ok());
+    auto endpoint = context_->endpointStore()->getOrInsert(
+        MakeNicPath("round-local", "mc-absent-rnic-1"));
+    ASSERT_NE(endpoint, nullptr);
+    RdmaEndPointTestPeer::markReady(endpoint);
+    auto& worker = RdmaTransportTestPeer::workerContext(*workers_, 0);
+    for (int i = 0; i < kSlices; ++i) {
+        auto* slice = makeSlice();
+        // Fragments: none continues another on both sides.
+        slice->source_addr = buffer.data() + i * 4096;
+        slice->target_addr = reinterpret_cast<uint64_t>(buffer.data()) +
+                             (kSlices - 1 - i) * 4096;
+        slice->length = 4096;
+        slice->task->request.target_id = LOCAL_SEGMENT_ID;
+        slice->owner_worker = 0;
+        slice->counted_lane = 0;
+        slice->enqueue_ts = getCurrentTimeInNano();
+        worker.inflight_slices.fetch_add(1);
+        RdmaSliceList list{slice, 1};
+        worker.queues[PRIO_HIGH].push(list);
+    }
+
+    RdmaTransportTestPeer::postSend(*workers_, 0);
+    ASSERT_EQ(post_order.size(), kSlices);
+    EXPECT_FALSE(worker.sel_round.active());
+    EXPECT_EQ(selector_->getInflightBytes(kDev), kSlices * 4096u);
+    EXPECT_EQ(selector_->getPostedBytes(kDev), kSlices * 4096u);
+    for (auto* slice : post_order) {
+        EXPECT_EQ(slice->source_dev_id, kDev);
+        EXPECT_EQ(slice->charged_dev.load(), kDev);
+        EXPECT_EQ(slice->posted_dev.load(), kDev);
+    }
+
+    // The first two complete in one poll, the rest in another.
+    for (int i = 0; i < kSlices; ++i) {
+        ibv_wc wc{};
+        wc.wr_id = reinterpret_cast<uint64_t>(post_order[i]);
+        wc.status = IBV_WC_SUCCESS;
+        cq_completions.push_back(wc);
+        if (i == 1) {
+            RdmaTransportTestPeer::pollCompletions(*workers_, 0);
+            EXPECT_EQ(selector_->getInflightBytes(kDev), (kSlices - 2) * 4096u);
+            EXPECT_EQ(selector_->getPostedBytes(kDev), (kSlices - 2) * 4096u);
+        }
+    }
+    RdmaTransportTestPeer::pollCompletions(*workers_, 0);
+    EXPECT_EQ(selector_->getInflightBytes(kDev), 0u);
+    EXPECT_EQ(selector_->getPostedBytes(kDev), 0u);
+    EXPECT_EQ(worker.inflight_slices.load(), 0);
+    for (auto* task : tasks_) {
+        EXPECT_EQ(task->status_word, COMPLETED);
         EXPECT_EQ(task->ref_count.load(), 1);
     }
 }

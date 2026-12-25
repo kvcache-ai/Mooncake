@@ -1904,5 +1904,56 @@ TEST(ObjectRouteTest,
     EXPECT_EQ(ObjectRouteTestPeer::StripeBucketCount(route, target_stripe), 0u);
 }
 
+TEST(ObjectRouteTest,
+     ShardedCountersProduceUniqueNonZeroGenerationsAndExactCounts) {
+    ObjectRoute route;
+    constexpr size_t kKeys = 512;
+    std::vector<std::string> keys;
+    keys.reserve(kKeys);
+    for (size_t i = 0; i < kKeys; ++i) {
+        keys.push_back("sharded_k_" + std::to_string(i));
+    }
+
+    // Empty-route BatchRead works on both direct (<256) and grouped (>=256)
+    // paths.
+    size_t empty_hits = 0;
+    route.BatchRead(std::span<const std::string>(keys.data(), 16),
+                    [&](size_t, const ObjectMetadata&) { ++empty_hits; });
+    route.BatchRead(keys, [&](size_t, const ObjectMetadata&) { ++empty_hits; });
+    EXPECT_EQ(empty_hits, 0u);
+
+    std::unordered_set<Generation> seen_generations;
+    std::vector<Generation> first_generations(kKeys, 0);
+    for (size_t i = 0; i < kKeys; ++i) {
+        const Generation g = PublishObject(route, keys[i]);
+        EXPECT_NE(g, 0u);
+        EXPECT_EQ(g & (uint64_t{1} << 63), 0u);
+        EXPECT_TRUE(seen_generations.insert(g).second);
+        first_generations[i] = g;
+    }
+    EXPECT_EQ(route.ObjectCount(), kKeys);
+
+    // Tear down every even key and republish; generations for the same key must
+    // strictly increase and remain globally unique across stripes.
+    for (size_t i = 0; i < kKeys; i += 2) {
+        ASSERT_TRUE(TearDownKey(route, keys[i]));
+    }
+    EXPECT_EQ(route.ObjectCount(), kKeys / 2);
+
+    for (size_t i = 0; i < kKeys; i += 2) {
+        const Generation g = PublishObject(route, keys[i]);
+        EXPECT_GT(g, first_generations[i]);
+        EXPECT_EQ(g & (uint64_t{1} << 63), 0u);
+        EXPECT_TRUE(seen_generations.insert(g).second);
+    }
+    EXPECT_EQ(route.ObjectCount(), kKeys);
+
+    for (const auto& k : keys) {
+        ASSERT_TRUE(TearDownKey(route, k));
+    }
+    EXPECT_EQ(route.ObjectCount(), 0u);
+    EXPECT_TRUE(route.Empty());
+}
+
 }  // namespace
 }  // namespace mooncake

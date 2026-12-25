@@ -5471,6 +5471,62 @@ fn embedded_wrh_route_directory_serves_peer_clients_without_metadata_routes() {
 }
 
 #[test]
+fn first_transfer_window_only_closes_on_completion() {
+    use crate::transport::tests::ScriptedTransport;
+    use mooncake_store_rs_transport::{TransferProgress, TransferStatus};
+
+    let client = StoreClientBuilder::new(Arc::new(InMemoryMetadataBackend::new()), "gid-window")
+        .transfer_timeout(Duration::from_secs(10))
+        .build(test_future_expiry_ms())
+        .unwrap();
+    let peer = ClientRuntimeId::new("peer", ClientEpoch(1));
+    let transport = ScriptedTransport::new(
+        [
+            TransferStatus::Failed,
+            TransferStatus::Pending,
+            TransferStatus::Completed,
+        ]
+        .map(|status| TransferProgress {
+            status,
+            transferred_bytes: 0,
+        }),
+    );
+    let stall = || client.peer_stall_timeout(&transport, std::iter::once(&peer));
+    let wait = |timeout| {
+        client.wait_for_peer_batch(
+            &transport,
+            1,
+            std::iter::once(&peer),
+            super::RequestDeadline::after(timeout),
+        )
+    };
+    assert_eq!(stall(), Duration::from_secs(30));
+    assert!(wait(Duration::from_secs(1)).is_err());
+    assert_eq!(stall(), Duration::from_secs(30));
+    assert!(wait(Duration::ZERO).is_err());
+    assert_eq!(stall(), Duration::from_secs(30));
+    wait(Duration::from_secs(1)).unwrap();
+    assert_eq!(stall(), Duration::from_secs(10));
+}
+
+#[test]
+fn first_transfer_window_tracks_success_by_runtime() {
+    let mut state = StoreState::default();
+    let peer = ClientRuntimeId::new("peer", ClientEpoch(1));
+    let restarted = ClientRuntimeId::new("peer", ClientEpoch(2));
+    let other = ClientRuntimeId::new("other", ClientEpoch(1));
+    assert!(state.needs_first_transfer([&peer].into_iter()));
+    assert!(state.needs_first_transfer([&peer].into_iter()));
+    state.confirm_transfers([&peer].into_iter());
+    assert!(!state.needs_first_transfer([&peer].into_iter()));
+    assert!(state.needs_first_transfer([&peer, &other].into_iter()));
+    assert!(state.needs_first_transfer([&restarted].into_iter()));
+    state.confirm_transfers([&restarted, &other].into_iter());
+    state.confirm_transfers([&peer].into_iter());
+    assert!(!state.needs_first_transfer([&restarted, &other].into_iter()));
+}
+
+#[test]
 fn routed_read_skips_inactive_primary_replica_and_prunes_stale_route() {
     let metadata = Arc::new(InMemoryMetadataBackend::new());
     let store_a_transport = Arc::new(TestTransport::new("inactive-primary-a-segment"));
@@ -11222,6 +11278,7 @@ fn batch_get_into_small_scratch_uses_full_window_and_falls_back_on_oversized() {
         .build(test_future_expiry_ms())
         .expect("writer build should succeed");
     let reader = StoreClientBuilder::new(metadata, "reader-get-chunk-size")
+        .request_timeout(Duration::from_millis(250))
         .state(ClientLifecycleState::Active)
         .label("pool", "pool-a")
         .label("storage", "false")
@@ -11284,6 +11341,27 @@ fn batch_get_into_small_scratch_uses_full_window_and_falls_back_on_oversized() {
     assert_eq!(m0, p0);
     assert_eq!(m_big, p_big);
     assert_eq!(m2, p2);
+
+    // Temporary exhaustion must not register each destination as a fallback.
+    let held = reader
+        .state
+        .lock()
+        .memory_ref()
+        .unwrap()
+        .plan_scratch(&[128])
+        .unwrap();
+    let before = reader_transport.submitted_batch_sizes();
+    let error = reader
+        .batch_get_into(&mut [GetRequest::new("g-0", &mut b0)])
+        .unwrap_err();
+    assert!(error.to_string().contains("scratch"));
+    assert_eq!(reader_transport.submitted_batch_sizes(), before);
+    drop(held);
+    b0.fill(0);
+    reader
+        .batch_get_into(&mut [GetRequest::new("g-0", &mut b0)])
+        .unwrap();
+    assert_eq!(b0, p0);
 }
 
 #[test]

@@ -103,6 +103,9 @@ struct SelectionContext {
     bool xpu_ipc_only{false};
     bool mlu_ipc_only{false};
     bool rdma_device_direct{true};
+    // Cross-process NVLink requires an exported CUDA IPC/VMM handle on the
+    // peer buffer; local-segment copies bypass relocation.
+    bool nvlink_peer_ready{true};
 };
 
 /**

@@ -1834,6 +1834,7 @@ pub(crate) fn cold_tier_error_kind(error: &mooncake_store_core::StoreError) -> &
         mooncake_store_core::StoreError::InvalidState(_) => "invalid_state",
         mooncake_store_core::StoreError::Conflict(_) => "conflict",
         mooncake_store_core::StoreError::StaleEpoch(_) => "stale_epoch",
+        mooncake_store_core::StoreError::RouteCasUnknown(_) => "route_cas_unknown",
         mooncake_store_core::StoreError::Transport(_) => "transport",
         mooncake_store_core::StoreError::Allocator(_) => "allocator",
         mooncake_store_core::StoreError::Metadata(_) => "metadata",
