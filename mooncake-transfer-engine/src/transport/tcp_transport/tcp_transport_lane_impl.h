@@ -612,7 +612,8 @@ void TcpTransport::enqueuePooledTransfer(const std::string& logical_peer,
                         state->max_queued_transfers_per_peer,
                         state->max_pending_admissions_per_peer,
                         state->max_queued_bytes_per_peer,
-                        state->admission_timeout, state->failure_counters);
+                        state->admission_timeout, state->bind_src_addrs,
+                        state->dscp, state->failure_counters);
                     group->lanes.reserve(state->lanes_per_peer);
                     for (size_t i = 0; i < state->lanes_per_peer; ++i) {
                         group->lanes.push_back(std::make_shared<ConnectionLane>(
@@ -1047,6 +1048,7 @@ void TcpTransport::handleLaneResolved(
     }
 
     std::string initiation_error;
+    std::shared_ptr<std::vector<TcpConnectAttempt>> prepared_attempts;
     [[maybe_unused]] bool stale = false;
     {
         std::lock_guard<std::mutex> lock(group->mutex);
@@ -1058,12 +1060,26 @@ void TcpTransport::handleLaneResolved(
         } else {
             lane->connect_stage = LaneConnectStage::CONNECTING;
             try {
-                asio::async_connect(
-                    *lane->socket, results,
-                    [group, lane, epoch](asio::error_code connect_ec,
-                                         const asio::ip::tcp::endpoint&) {
-                        handleLaneConnected(group, lane, epoch, connect_ec);
-                    });
+                if (!group->bind_src_addrs.empty() || group->dscp.has_value()) {
+                    auto attempts =
+                        buildConnectAttempts(results, group->bind_src_addrs);
+                    if (attempts.empty()) {
+                        initiation_error =
+                            "no resolved endpoints matching local source "
+                            "address family";
+                    } else {
+                        prepared_attempts =
+                            std::make_shared<std::vector<TcpConnectAttempt>>(
+                                std::move(attempts));
+                    }
+                } else {
+                    asio::async_connect(
+                        *lane->socket, results,
+                        [group, lane, epoch](asio::error_code connect_ec,
+                                             const asio::ip::tcp::endpoint&) {
+                            handleLaneConnected(group, lane, epoch, connect_ec);
+                        });
+                }
             } catch (const std::exception& e) {
                 initiation_error = e.what();
             } catch (...) {
@@ -1075,8 +1091,93 @@ void TcpTransport::handleLaneResolved(
 #ifdef MOONCAKE_TCP_TRANSPORT_TEST_HOOKS
     if (stale) invokeLaneObserverHook(kLaneLateHandler, 0, 0, 0, false);
 #endif
-    if (!initiation_error.empty())
+    if (prepared_attempts) {
+        connectLaneEndpoints(group, lane, epoch, std::move(prepared_attempts),
+                             0);
+    } else if (!initiation_error.empty()) {
         handleLaneConnectFailure(group, lane, epoch, initiation_error);
+    }
+}
+
+void TcpTransport::connectLaneEndpoints(
+    const std::shared_ptr<PeerConnectionGroup>& group,
+    const std::shared_ptr<ConnectionLane>& lane, uint64_t epoch,
+    std::shared_ptr<std::vector<TcpConnectAttempt>> attempts, size_t index,
+    std::string last_error) {
+    std::string initiation_error;
+    std::string dscp_warning;
+    [[maybe_unused]] bool stale = false;
+    {
+        std::lock_guard<std::mutex> lock(group->mutex);
+        if (group->state != GroupState::OPEN ||
+            lane->state != LaneState::CONNECTING ||
+            lane->connect_stage != LaneConnectStage::CONNECTING ||
+            lane->operation_epoch != epoch || !lane->socket) {
+            stale = true;
+        } else {
+            try {
+                asio::error_code prep_ec;
+                std::string prep_stage;
+                std::string prep_src;
+                while (index < attempts->size()) {
+                    const auto& attempt = (*attempts)[index];
+                    prep_src = attempt.bind_src ? attempt.bind_src->to_string()
+                                                : std::string("auto");
+                    if (openAndPrepareClientSocket(
+                            *lane->socket, attempt.target, attempt.bind_src,
+                            group->dscp, prep_ec, &prep_stage, &dscp_warning)) {
+                        break;
+                    }
+                    last_error = prep_stage + " (src=" + prep_src +
+                                 "): " + prep_ec.message();
+                    ++index;
+                }
+                if (index >= attempts->size()) {
+                    initiation_error = last_error.empty()
+                                           ? "failed to prepare client socket"
+                                           : std::move(last_error);
+                } else {
+                    const auto target = (*attempts)[index].target;
+                    const std::string src_label = prep_src;
+                    lane->socket->async_connect(
+                        target, [group, lane, epoch, attempts, index,
+                                 src_label](asio::error_code connect_ec) {
+                            if (connect_ec &&
+                                connect_ec != asio::error::operation_aborted &&
+                                index + 1 < attempts->size()) {
+                                std::string err_desc =
+                                    "connect (src=" + src_label +
+                                    "): " + connect_ec.message();
+                                connectLaneEndpoints(group, lane, epoch,
+                                                     attempts, index + 1,
+                                                     std::move(err_desc));
+                                return;
+                            }
+                            if (connect_ec) {
+                                handleLaneConnectFailure(
+                                    group, lane, epoch,
+                                    "connect (src=" + src_label +
+                                        "): " + connect_ec.message());
+                                return;
+                            }
+                            handleLaneConnected(group, lane, epoch, connect_ec);
+                        });
+                }
+            } catch (const std::exception& e) {
+                initiation_error = e.what();
+            } catch (...) {
+                initiation_error = "unknown exception";
+            }
+        }
+    }
+
+    logTcpDscpWarningRateLimited(dscp_warning);
+#ifdef MOONCAKE_TCP_TRANSPORT_TEST_HOOKS
+    if (stale) invokeLaneObserverHook(kLaneLateHandler, 0, 0, 0, false);
+#endif
+    if (!initiation_error.empty()) {
+        handleLaneConnectFailure(group, lane, epoch, initiation_error);
+    }
 }
 
 void TcpTransport::handleLaneConnected(
@@ -1091,6 +1192,9 @@ void TcpTransport::handleLaneConnected(
     uint64_t pump_epoch = 0;
     [[maybe_unused]] bool stale = false;
     std::string option_error;
+#ifdef MOONCAKE_TCP_TRANSPORT_TEST_HOOKS
+    std::shared_ptr<asio::ip::tcp::socket> observed_socket;
+#endif
     {
         std::lock_guard<std::mutex> lock(group->mutex);
         if (group->state != GroupState::OPEN ||
@@ -1111,12 +1215,17 @@ void TcpTransport::handleLaneConnected(
                 lane->connect_stage = LaneConnectStage::NONE;
                 lane->state = LaneState::IDLE;
                 pump_epoch = requestGroupPumpLocked(*group);
+#ifdef MOONCAKE_TCP_TRANSPORT_TEST_HOOKS
+                observed_socket = lane->socket;
+#endif
             }
         }
     }
 
 #ifdef MOONCAKE_TCP_TRANSPORT_TEST_HOOKS
     if (stale) invokeLaneObserverHook(kLaneLateHandler, 0, 0, 0, false);
+    if (observed_socket)
+        invokeSocketOptionsObserverHook(false, *observed_socket);
 #endif
     if (!option_error.empty()) {
         handleLaneConnectFailure(group, lane, epoch, option_error);
