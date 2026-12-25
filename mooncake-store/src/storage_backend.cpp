@@ -32,6 +32,7 @@
 
 #include "mutex.h"
 #include "thread_pool.h"
+#include "parallel_for.h"
 #include "nvme_kv/backend.h"
 #include "common/timestamp.h"
 #include "common/file_util.h"
@@ -1820,47 +1821,12 @@ void BucketStorageBackend::ExecuteOffloadBatches(
             if (!process(i)) break;
         return;
     }
-    std::atomic<size_t> next{0};
-    std::atomic<bool> abort{false};
-    std::vector<std::future<void>> jobs;
-    jobs.reserve(
-        std::min<size_t>(count, file_storage_config_.offload_write_workers));
-    std::exception_ptr error;
-    try {
-        for (size_t w = 0;
-             w < std::min<size_t>(count,
-                                  file_storage_config_.offload_write_workers);
-             ++w) {
-            auto job = std::make_shared<std::packaged_task<void()>>([&] {
-                try {
-                    while (!abort.load()) {
-                        const size_t index = next.fetch_add(1);
-                        if (index >= count || abort.load()) break;
-                        if (!process(index)) abort.store(true);
-                    }
-                } catch (...) {
-                    abort.store(true);
-                    throw;  // packaged_task captures it; the pool thread
-                            // survives.
-                }
-            });
-            auto future = job->get_future();
-            offload_write_pool_->enqueue([job] { (*job)(); });
-            jobs.push_back(std::move(future));
-        }
-    } catch (...) {
-        abort.store(true);
-        error = std::current_exception();
+    auto error = ParallelFor(*offload_write_pool_, count, [&](size_t i) {
+        return process(i) ? LoopControl::Continue : LoopControl::Break;
+    });
+    if (error) {
+        std::rethrow_exception(error);
     }
-    // Never unwind captured state while a worker still uses it.
-    for (auto& job : jobs) {
-        try {
-            job.get();
-        } catch (...) {
-            if (!error) error = std::current_exception();
-        }
-    }
-    if (error) std::rethrow_exception(error);
 }
 
 void BucketStorageBackend::StopOffloadWorkers() {

@@ -142,6 +142,7 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     config/fileread_worker_pool_config.cpp
     config/offload_read_chunk_config.cpp
     config/nof_worker_pool_config.cpp
+    config/offload_parallel_worker_pool_config.cpp
     posix_file.cpp
     client_buffer.cpp
     aligned_client_buffer.cpp
