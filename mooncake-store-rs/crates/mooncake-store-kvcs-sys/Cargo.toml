@@ -1,0 +1,17 @@
+[package]
+name = "mooncake-store-kvcs-sys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+links = "kvcs"
+
+[features]
+# Workspace checks must also work on machines without the vendor SDK.
+sdk = ["dep:libc"]
+
+[dependencies]
+libc = { version = "0.2", optional = true }
+
+[lints]
+workspace = true

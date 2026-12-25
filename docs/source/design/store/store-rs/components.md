@@ -13,6 +13,7 @@ This document explains the repository by module and by runtime role.
 | Peer RPC | `mooncake-store-peer-rpc` | Node-to-node control transport |
 | Route authority | `mooncake-store-authority` | EmbeddedWrh publication, deletion, conflict resolution, mirror and repair decisions, local table and indexes |
 | Runtime | `mooncake-store-client` | User-facing API, storage operations and component assembly |
+| KVCS binding | `mooncake-store-kvcs-sys` | Optional SDK validation, native linkage and low-level C ABI bindings |
 | Python compatibility runtime | `mooncake-store-rs-runtime` | Python-facing setup, dispatcher, dummy service, and shm compatibility path |
 | Admin | `mooncake-store-rs-admin` | Admin service and standalone `mooncake-store-rs-admin` command |
 | CLI | `mooncake-store-rs-cli` | Standalone `mooncake-store-rs-client` and `mooncake-store-rs-bench` commands |
@@ -117,8 +118,8 @@ It contains the public builder, request API, allocator logic, route directory wi
 
 #### Internal runtime areas
 
-The client declares its request types, state, membership sync, adapters and
-request handlers as Rust modules. Each handler module can implement methods
+The client declares its request types, state, membership sync, adapters,
+cold-tier services and ExtentStore workers as Rust modules. Each handler module can implement methods
 on `StoreClient`. For example, `runtime_write` calls the publication error
 handler in `runtime_alloc` directly. That method is visible within `client`
 through `pub(super)`. The crate root exports the public request types and

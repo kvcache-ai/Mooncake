@@ -1,3 +1,4 @@
+use super::*;
 use crate::{
     NofBackend, NofBacking, NofHealth, NofManagedAllocationRequest, NofManagedAllocator,
     NofManagedLimits, NofManagedLocator, NofManagedRead, NofManagedReadRequest, NofManagedWrite,
@@ -7,8 +8,8 @@ use crate::{
     NofPhysicalWriteRequest, NofStorageHealth, NofTargetConfig,
 };
 
-use super::cold_tier::nof::managed_backend::NofManagedStorageBackend;
-use super::cold_tier::nof::NofManagedRecovery;
+use crate::client::cold_tier::nof::managed_backend::NofManagedStorageBackend;
+use crate::client::cold_tier::nof::NofManagedRecovery;
 use crate::client::RecoveredColdObject;
 
 struct FakePhysicalNof {
@@ -1273,7 +1274,7 @@ fn concurrent_managed_nof_recovery_keeps_every_target_for_the_same_object() {
             std::thread::spawn(move || {
                 let target_id = format!("nof-recovery-target-{index}");
                 let recovered = RecoveredColdObject {
-                    manifest: super::ColdObjectManifest {
+                    manifest: crate::client::ColdObjectManifest {
                         storage_policy: None,
                         key: ObjectKey::new("nof-recovery-race-key"),
                         namespace: None,
@@ -1288,17 +1289,17 @@ fn concurrent_managed_nof_recovery_keeps_every_target_for_the_same_object() {
                         checksum: Some(71),
                     },
                     path: std::path::PathBuf::from(format!("nof://{target_id}/{index}")),
-                    metadata: super::ColdPayloadMetadata {
+                    metadata: crate::client::ColdPayloadMetadata {
                         length: 128,
                         checksum: Some(71),
                     },
                 };
                 barrier.wait();
-                super::cold_tier_storage_backend::try_register_recovered_cold_object(
+                crate::client::cold_tier_storage_backend::try_register_recovered_cold_object(
                     directory.as_ref(),
                     &observer,
                     &recovered,
-                    super::cold_tier_storage_backend::RecoveredBackingKind::Nof,
+                    crate::client::cold_tier_storage_backend::RecoveredBackingKind::Nof,
                 )
             })
         })
@@ -1394,7 +1395,7 @@ fn managed_nof_resolved_read_keeps_selected_target() {
     let resolved = client
         .resolve_cold_backing_read(route, "default", "managed-nof-selected-key", &readable)
         .expect("managed NoF route should resolve through the local NoF target");
-    let cold = super::cold_tier::resolved_cold_backing(&resolved)
+    let cold = crate::client::cold_tier::resolved_cold_backing(&resolved)
         .expect("resolved NoF cold backing should be retained");
 
     assert_eq!(cold.cold_tier_id, "nof-managed-selected-b");

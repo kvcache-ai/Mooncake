@@ -1,3 +1,13 @@
+use super::{
+    cold_tier, refresh_cold_tier_device_cache, AllocationIdentity, AllocationLifecycleOwnerMode,
+    AllocationReleaseRequest, BatchPutItem, CasResult, ClockEntryId, ColdRestoreFlightKey,
+    ColdRestoreFlightRegistration, ColdRestoreIoTracker, ColdRestoreSingleflight,
+    ExplicitMigrationMode, ExplicitMigrationPlan, PendingAllocation, PendingDelete,
+    PendingPublication, ReplicaReadSelector, ReplicaTier, RestorePromotionKey,
+    RestorePromotionPushOutcome, RestorePromotionQueue, RestorePromotionTask, Result, RouteState,
+    StorageRuntimeReservationRequest, ALLOCATION_LIFECYCLE_CLOCK_CAPABILITY,
+    DEFAULT_PENDING_DELETE_GC_BATCH, PENDING_DELETE_MAX_ENTRIES,
+};
 use mooncake_store_core::RouteStore;
 use mooncake_store_lifecycle::NodeLifecycle;
 use mooncake_store_route::policy::effective_route_policy;
@@ -3113,9 +3123,6 @@ fn wait_for_route_replica_on_owner(
         sleep(Duration::from_millis(10));
     }
 }
-
-include!("cold_tier_restore_flow_tests.rs");
-include!("nof_runtime_tests.rs");
 
 fn test_storage_owner_state(
     runtime: &ClientRuntimeId,
@@ -22066,12 +22073,14 @@ fn readable_filter_suspect_preserves_create_conflict_and_explicit_delete() {
 }
 
 mod adversarial;
+mod cold_tier_restore_flow_tests;
 mod cold_tier_restore_tests;
 mod fault_injection_prop;
 mod isolation_test_harness;
 mod lifecycle_tests;
 mod namespace_adversarial;
 mod namespace_isolation_tests;
+mod nof_runtime_tests;
 mod perf_invariant_helpers;
 mod perf_invariant_tests;
 mod quota_prop;

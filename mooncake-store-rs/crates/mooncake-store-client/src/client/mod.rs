@@ -8,10 +8,11 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
-
 mod allocator;
 mod builder;
+mod cold_tier_restore_state;
+mod cold_tier_state;
+mod cold_tier_types;
 mod deletion;
 mod facade;
 mod helpers;
@@ -108,9 +109,33 @@ fn record_quota_event(operation: QuotaOperation, outcome: &'static str) {
     }
 }
 
-include!("cold_tier_types.rs");
-include!("cold_tier_state.rs");
-include!("cold_tier_restore_state.rs");
+pub use cold_tier_state::ColdTierShutdownMode;
+use cold_tier_state::{
+    cold_tier_device_visible_in_cache, shared_cold_tier_device_cache, ColdBackingIdentity,
+    ColdReclaimDisposition, ColdRestoreFlight, ColdRestoreFlightKey, ColdRestoreFlightLeader,
+    ColdRestoreFlightRegistration, ColdRestoreFlightState, ColdRestoreIoTracker,
+    ColdRestoreSingleflight, ColdRestoreSingleflightState, ColdTierAdmission,
+    ColdTierAdmissionBucket, ColdTierAdmissionOp, ColdTierAdmissionPermit,
+    ColdTierAdmissionRejection, ColdTierCleanupGuard, ColdTierCleanupManager,
+    ColdTierCleanupResult, ColdTierCompactionResult, ColdTierDeviceAdmissionState,
+    ColdTierDeviceSnapshot, ColdTierMaintenanceStats, ColdTierOffloadManager,
+    ColdTierOffloadRunGuard, FreeSchedulerState, HotReplicaTracker, OffloadPressureTracker,
+    OwnerColdRestoreFlightLeader, OwnerColdRestoreFlightMap, OwnerColdRestoreFlightRole,
+    OwnerColdRestoreOutcome, OwnerColdRestoreTiming, PendingBackingRoute, PendingDeleteGcResult,
+    PendingOffloadCasContext, PendingOffloadCasOutcome, PendingOffloadEntry, PendingOffloadKey,
+    PendingOffloadMaterialization, PendingOffloadPayload, PendingOffloadPrepareOutcome,
+    PendingOffloadQueue, PendingOffloadQueueSnapshot, PendingOffloadReadyRoute,
+    ReclaimQueueSnapshot, RestorePromotionKey, RestorePromotionPayload,
+    RestorePromotionPushOutcome, RestorePromotionQueue, RestorePromotionQueueState,
+    RestorePromotionTask, SharedColdRestoreSingleflight, SharedColdTierDeviceCache,
+    SharedRestorePromotionQueue, StorageOwnerColdTierConfig, DEFAULT_RESTORE_PROMOTION_QUEUE_LIMIT,
+};
+pub use cold_tier_types::{
+    ColdTierEvictionPriorityPolicy, ColdTierKind, ColdTierOffloadMode,
+    ColdTierOffloadPriorityConfig, ColdTierPendingOffloadPolicy, ColdTierRateLimitConfig,
+    ColdTierSsdEngine, ColdTierTarget, ColdTierTargetConfig, ColdTierTargetSpec,
+    ColdTierWatermarkConfig, DebugEvictAllResult,
+};
 
 pub use facade::MooncakeCompatibilityFacade;
 #[cfg(test)]

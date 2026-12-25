@@ -9,6 +9,7 @@ members = [
     "crates/mooncake-store-peer-rpc",
     "crates/mooncake-store-transport-core",
     "crates/mooncake-store-rs-metadata",
+    "crates/mooncake-store-kvcs-sys",
     "crates/mooncake-store-client",
     "crates/mooncake-store-e2e",
     "crates/mooncake-store-rs-runtime",
