@@ -1,6 +1,10 @@
 #include <gtest/gtest.h>
+#if defined(__linux__) && GTEST_HAS_DEATH_TEST
+#include <unistd.h>
+#endif
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <deque>
@@ -8,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -115,6 +120,37 @@ class MockInitiator : public NVMeoFInitiator {
     std::map<std::string, NofSegmentHandle*> handles_;
     std::array<uint64_t, 16> sentinels_{};
 };
+
+#if defined(__linux__) && GTEST_HAS_DEATH_TEST
+TEST(NofWorkerPoolDeathTest, ShutdownAsWorkerReturnsToIdle) {
+    struct LastPollInitiator : MockInitiator {
+        std::atomic<bool> drained{false};
+        int64_t PollCompletion(NofSegmentHandle* handle,
+                               uint32_t max) override {
+            auto count = MockInitiator::PollCompletion(handle, max);
+            if (count > 0) drained.store(true);
+            return count;
+        }
+    };
+
+    // A lost wakeup blocks join(), so bound the race in a child process.
+    ASSERT_EXIT(
+        {
+            alarm(15);
+            std::vector<uint8_t> buf(4096);
+            for (int i = 0; i < 100; ++i) {
+                auto mock = std::make_shared<LastPollInitiator>();
+                auto state = std::make_shared<NofOperationState>();
+                NofWorkerPool pool(mock, 0);
+                pool.submitTask(NofTask(mock->OpenSegment("mock"), buf.data(),
+                                        0, buf.size(), NofIOOp::kRead, state));
+                while (!mock->drained.load()) std::this_thread::yield();
+            }
+            _exit(0);
+        },
+        ::testing::ExitedWithCode(0), "");
+}
+#endif
 
 TEST(NofWorkerPoolTest, SubmitAndComplete) {
     auto mock = std::make_shared<MockInitiator>();

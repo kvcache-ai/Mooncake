@@ -381,6 +381,9 @@ NofWorkerPool::~NofWorkerPool() {
     }
 
     for (int i = 0; i < worker_count_; ++i) {
+        // A worker may have checked shutdown_ but not yet entered wait().
+        // Synchronize with that transition before notifying.
+        std::lock_guard<std::mutex> lock(queue_mutex_[i]);
         queue_cv_[i].notify_all();
     }
 
