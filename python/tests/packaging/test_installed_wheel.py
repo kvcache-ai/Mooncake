@@ -56,7 +56,6 @@ def test_wheel_imports_outside_the_repository(
         "mooncake/_engram/remote/memfabric_gva/backend.py",
         "mooncake/_engram/remote/memfabric_gva/host.py",
         "mooncake/_engram/remote/memfabric_gva/host_layout.py",
-        "mooncake/_engram/remote/memfabric_gva/gather.cpp",
     } <= wheel_files
     assert {"mooncake/py.typed", "mooncake/engine.pyi"} <= wheel_files
     assert not any(name.endswith("mooncake_store_rs.pth") for name in wheel_files)

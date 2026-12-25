@@ -50,7 +50,7 @@ def _stop_heartbeats():
 class Assignment:
     """One Store's immutable view of a node group; no per-lookup Master RPC."""
 
-    def __init__(self, config, *, pool_suffix=()):
+    def __init__(self, config):
         from mooncake._store import _EngramMasterClient
 
         self._client = _EngramMasterClient(master_address())
@@ -58,10 +58,10 @@ class Assignment:
         self._stop = threading.Event()
         self._error = None
         self._thread = None
-        pool = [config.backend, config.model_key, config.assignment, config.group_id]
-        pool.extend(pool_suffix)
         self._base = {
-            "pool": fingerprint(pool),
+            "pool": fingerprint(
+                [config.backend, config.model_key, config.assignment, config.group_id]
+            ),
             "node": config.node_id,
             "incarnation": process_incarnation(),
         }

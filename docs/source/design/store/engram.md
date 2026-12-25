@@ -245,7 +245,7 @@ import torch
 
 # Three workers on one node. Worker 1 contributes no table storage.
 config = EngramStoreConfig(
-    backend="memfabric", assignment="auto", group_size=1,
+    backend="memfabric_gva", assignment="auto", group_size=1,
     node_id=node_id, model_key=checkpoint_id, caller_id=worker_id,
     num_callers=3, max_lookup_rows=4096,
     backend_options={"store_url": "tcp://host:18500", "contribute": worker_id != 1},
@@ -254,7 +254,7 @@ specs = {"layer0": {"num_rows": 11, "row_bytes": 264}}
 with EngramStore(tables=specs, namespace="model-v1", config=config) as store:
     lo, hi = store.local_row_range("layer0")
     local = {"layer0": read_cpu_uint8_rows(lo, hi)} if lo < hi else {}
-    store.populate_and_sync(local)
+    views = store.populate_and_sync(local, table_owners=None)
     ids = torch.tensor([[5], [6]], dtype=torch.int64, device="npu")
     out = torch.empty((2, 1, 264), dtype=torch.uint8, device="npu")
     store.lookup(["layer0"], ids, out, stream=torch.npu.current_stream().npu_stream)
@@ -277,7 +277,7 @@ widths equal and at most 65,536 bytes. All slots together must fit uint32 IDs.
 
 Standard lookup uses the current NPU stream and preserves output for ID -1.
 Warm each name/offset combination before graph capture. On supported A3
-systems, `store.mapped_rows(name)` exposes a borrowed device tensor of
+systems, `views.get(name)` exposes a borrowed device tensor of
 contributor bases, rows_per_owner, num_rows and row_bytes. A model kernel
 can fuse gathering and dequantization. After masking and checking bounds,
 use `owner, local = divmod(id - offset, view.rows_per_owner)` and read
@@ -285,81 +285,12 @@ use `owner, local = divmod(id - offset, view.rows_per_owner)` and read
 standard lookup and decode the selected rows in the model. Finish device
 work and destroy graphs before collectively closing the Store.
 
-To migrate from BM, select `backend="memfabric"`, supply only `store_url` and
-`contribute` in `backend_options`, load row
-ranges and omit `table_owners`. The BM adapter's whole-head loader cannot
-be reused unchanged. Host initialization errors never select BM.
+The backend validates `store_url` and `contribute` before joining Master.
+Use `table_owners=None` for backend-assigned ranges. The returned mapping
+is read-only and may be empty. Standard lookup does not require a mapping.
+The static table spec remains global and never initiates a collective.
 
 Run `scripts/test_engram_host.py` with pytest for CPU contracts. For the
 hardware test, set MOONCAKE_MASTER and MOONCAKE_HOST_URL and run the test
 in each worker with RANK, WORLD_SIZE and LOCAL_RANK set. Use three workers
 for two contributors and one reader. Set MOONCAKE_HOST_GRAPH=1 for replay.
-
-## Experimental MemFabric BM GVA lookup on Ascend supernodes
-
-`backend="memfabric_gva"` with explicit `bm_id` and
-`bm_direct_access=True` creates a MemFabric Big Memory (BM) object and
-places each owner's immutable byte rows in its contributed HBM. Readers obtain
-the owner's BM GVA and run the existing AscendC gather kernel. This direct-read
-path requires A3/A5 validation: MemFabric documents BM GVA and copy APIs, but
-documents fine-grained AICore MTE reads for SHM. BM addresses must be
-validated on each deployed A3/A5 topology before enabling this path. A BM copy
-success alone is insufficient. The backend requires `memfabric_hybrid`,
-`torch_npu`, CANN's `bisheng` compiler, the MemFabric device headers
-(`MEMFABRIC_HYBRID_HOME_PATH`), and a running MemFabric config store. It detects
-the NPU SoC and compiles for its AscendC target on first use. It does not use
-TENT's host-initiated MemFabric GVA copy path.
-
-```python
-config = EngramStoreConfig(
-    backend="memfabric_gva", assignment="auto", group_size=2,
-    node_id=runtime_node_id, model_key=checkpoint_identity,
-    caller_id=local_caller_id, num_callers=local_caller_count,
-    max_lookup_rows=maximum_submitted_ids,
-    backend_options={
-        "store_url": "tcp://config-store:8570",
-        "bm_id": layer_unique_id,
-        "bm_direct_access": True,
-    },
-)
-store = EngramStore(tables=all_head_specs, namespace=layer_namespace, config=config)
-store.populate_and_sync(local_tables, table_owners=head_owners)
-store.lookup(head_names, npu_ids, npu_output, offsets=head_offsets,
-             stream=torch.npu.current_stream().npu_stream)
-```
-
-The runtime supplies a distinct BM object ID in `[0,64)` for each live
-Engram namespace. `bm_direct_access=True` is an explicit opt-in; the
-default rejects this backend until direct access is enabled explicitly.
-`start_store=True` may be
-set only for BM rank 0 when that rank starts the MemFabric config store;
-otherwise start it separately.
-Every node must have the same `num_callers`. The backend assigns each caller a
-BM rank and distributes its node's tables among those ranks. Each rank requests
-only its own table bytes, with a 2 MiB minimum and alignment; the common
-per-rank GVA window is rounded to 1 GiB. Physical allocation and supported
-granularity must be checked on the target BM release. Rows wider than 8192 bytes
-are rejected. After owners fill their tables, every rank probes the first row of
-each nonempty table through
-the gather kernel and compares it with the owner's digest before publishing
-readiness. This tests the actual device-read path, but a bad mapping can cause
-a device fault during the probe. Run it first in an isolated smoke process on
-the target topology. Publication and close are collective lifecycle operations;
-destroy captured graphs before closing the Store and close all participants
-concurrently. Warm each table combination before graph capture.
-
-This BM path has source-level and CPU contract coverage only. A3/A5 hardware
-validation must confirm kernel compilation, byte correctness, graph replay,
-topology reachability, teardown, and random-read latency before production use.
-The earlier A5 single-node smoke test on PR #6039 covered the SHM provider,
-not this BM implementation.
-A5 cross-node direct reads are not established. The BM Python binding does not
-expose a direct peer-MTE reachability check; its GVA and copy APIs do not prove
-that the SHM gather primitive is valid for BM-owned memory. See the
-[design RFC](https://github.com/kvcache-ai/Mooncake/issues/6038) for the
-provider choice and validation gates.
-
-On a configured A3/A5 node, run the opt-in smoke test with
-`MOONCAKE_TEST_ENGRAM_GVA=1`, `MOONCAKE_TEST_ENGRAM_GVA_STORE_URL`, and
-`MOONCAKE_MASTER` set:
-`pytest -q scripts/test_engram_memfabric_gva.py`.

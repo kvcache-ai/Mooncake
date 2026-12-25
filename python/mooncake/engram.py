@@ -48,15 +48,11 @@ class EngramStoreConfig:
     backend_options: dict | None = None
 
     def __post_init__(self):
-        if self.backend not in ("local", "deepep_rdma", "memfabric", "memfabric_gva"):
+        if self.backend not in ("local", "deepep_rdma", "memfabric_gva"):
             raise ValueError(f"Unsupported Engram backend: {self.backend!r}")
         if type(self.persistent) is not bool:
             raise ValueError("persistent must be a bool")
-        if self.backend in ("memfabric", "memfabric_gva"):
-            from ._engram.remote.memfabric_gva import validate_options
-
-            validate_options(self.backend, self.backend_options)
-        elif self.backend_options is not None:
+        if self.backend_options is not None and self.backend != "memfabric_gva":
             raise ValueError(f"{self.backend} does not accept backend_options")
         if self.local_dir is not None and (
             not isinstance(self.local_dir, (str, os.PathLike))
@@ -183,7 +179,7 @@ class EngramStore:
             if self._persistent:
                 self._root /= hashlib.sha256(namespace.encode()).hexdigest()
             self._root.mkdir(parents=True, exist_ok=True)
-        elif config.backend in ("memfabric", "memfabric_gva"):
+        elif config.backend == "memfabric_gva":
             from ._engram.remote.memfabric_gva.backend import MemFabricBackend
 
             self._remote = MemFabricBackend(config, self._specs, namespace)
@@ -210,34 +206,24 @@ class EngramStore:
         return None if self._assignment is None else self._assignment.group_size
 
     def local_row_range(self, name):
-        """Return the half-open range assigned to this caller before loading."""
+        """Collectively resolve this caller's half-open row range before loading."""
         with self._lock:
             self._spec(name)
             if not hasattr(self._remote, "local_row_range"):
                 raise NotImplementedError("Backend does not support row sharding")
             return self._remote.local_row_range(name)
 
-    def mapped_rows(self, name):
-        """Borrow an optional device mapping until close."""
-        with self._lock:
-            self._spec(name)
-            if not hasattr(self._remote, "mapped_rows"):
-                return None
-            return self._remote.mapped_rows(name)
+    def populate_and_sync(self, local_tables, *, table_owners):
+        """Publish local tables and wait for group readiness before capture.
 
-    def populate_and_sync(self, local_tables, *, table_owners=None):
-        """Publish local rows or whole tables and wait for group readiness.
-
-        Omit table_owners for row-sharded placement. Input rows may be
-        released after return. Weights and placement remain immutable until close.
+        Pass table_owners=None for backend-assigned row ranges. Input rows
+        may be released after publication. Placement is immutable until close.
         """
         with self._lock:
             if hasattr(self._remote, "populate_and_sync"):
                 return self._remote.populate_and_sync(
                     local_tables, table_owners=table_owners
                 )
-            if table_owners is None:
-                raise TypeError("Whole-table placement requires table_owners")
             from ._engram.remote.deepep_rdma.backend import DeepEPBackend
 
             if self._assignment is None:

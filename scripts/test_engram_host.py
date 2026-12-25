@@ -29,7 +29,7 @@ def specs(rows=11, width=264):
 
 def config(rank, world, url):
     return EngramStoreConfig(
-        backend="memfabric",
+        backend="memfabric_gva",
         assignment="manual",
         group_id="host-smoke",
         group_size=world,
@@ -44,20 +44,38 @@ def config(rank, world, url):
     )
 
 
-def test_host_config():
+def test_host_config(monkeypatch):
     from dataclasses import replace
 
     cfg = config(1, 3, "tcp://localhost:18000")
+    from mooncake._engram.remote import control
+
+    join = Mock()
+    monkeypatch.setattr(control, "Assignment", join)
     assert not cfg.backend_options["contribute"]
     for changes in (
         dict(contribute=1),
         dict(contribute=None),
-        dict(bm_id=1, bm_direct_access=True),
-        dict(start_store=True),
+        dict(unsupported=True),
         dict(store_url="tcp://host"),
     ):
+        bad = replace(cfg, backend_options=cfg.backend_options | changes)
         with pytest.raises(ValueError):
-            replace(cfg, backend_options=cfg.backend_options | changes)
+            EngramStore(tables=specs(), namespace="test", config=bad)
+    join.assert_not_called()
+
+
+def test_pool_identity(monkeypatch):
+    from mooncake._engram.remote import control
+
+    join = Mock()
+    monkeypatch.setattr(control, "Assignment", join)
+    keys = []
+    for rank, port in [(0, 18000), (1, 18000), (1, 18001)]:
+        cfg = config(rank, 3, f"tcp://host:{port}")
+        with EngramStore(tables=specs(), namespace="test", config=cfg):
+            keys.append(join.call_args.args[0].model_key)
+    assert keys[0] == keys[1] != keys[2]
 
 
 @pytest.mark.parametrize("rank,bounds", [(0, (0, 6)), (1, (0, 0)), (2, (6, 11))])
@@ -74,10 +92,11 @@ def test_host_dispatch(monkeypatch, rank, bounds):
     monkeypatch.setattr(host, "HostBackend", create)
     cfg = config(rank, 3, "tcp://host:18000")
     store = EngramStore(tables=specs(), namespace="example", config=cfg)
-    join.assert_called_once_with(cfg, pool_suffix=("tcp://host:18000",))
+    join.assert_called_once()
+    assert store.get_table_spec("a") == specs()["a"]
     create.assert_not_called()
-    with pytest.raises(RuntimeError, match="Publish"):
-        store.mapped_rows("a")
+    with pytest.raises(RuntimeError, match="populate_and_sync"):
+        store.lookup(["a"], [[3]], None)
     with pytest.raises(ValueError, match="contribute"):
         store.populate_and_sync({}, table_owners={"a": 0})
     assert store.local_row_range("a") == bounds
@@ -87,11 +106,12 @@ def test_host_dispatch(monkeypatch, rank, bounds):
         if rank != 1
         else {}
     )
-    store.populate_and_sync(rows)
+    views = store.populate_and_sync(rows, table_owners=None)
     pool.populate.assert_called_once_with(rows)
     create.assert_called_once()
-    pool.ready = True
-    assert store.mapped_rows("a") is pool.views["a"]
+    assert views["a"] is pool.views["a"]
+    with pytest.raises(TypeError):
+        views["a"] = object()
     store.lookup(["a"], [[3]], None, stream=42)
     pool.lookup.assert_called_once_with(("a",), [[3]], None, 42, (0,))
     pool.close.side_effect = [RuntimeError("peer"), None]
@@ -199,7 +219,9 @@ def test_host_smoke():
         start, end = store.local_row_range("a")
         assert cfg.backend_options["contribute"] or (start, end) == (0, 0)
         rows = np.arange(11 * 264, dtype=np.uint8).reshape(11, 264)
-        store.populate_and_sync({"a": rows[start:end]} if start < end else {})
+        store.populate_and_sync(
+            {"a": rows[start:end]} if start < end else {}, table_owners=None
+        )
         stream = torch.npu.current_stream()
         for dtype in (torch.int32, torch.int64):
             ids = torch.tensor(
