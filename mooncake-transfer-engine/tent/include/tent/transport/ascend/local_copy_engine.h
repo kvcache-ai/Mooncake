@@ -18,6 +18,7 @@
 #include <acl/acl.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -26,27 +27,42 @@
 #include "tent/common/status.h"
 #include "tent/common/types.h"
 #include "tent/transport/ascend/hixl_engine.h"
+#include "ubdma_copy.h"
 
 namespace mooncake {
 namespace tent {
 
-// Same-engine copies: one aclrtMemcpyAsync per slice plus a D2H of a host
-// completion flag. Poll success as *host_flag == 1. Any submit/timeout
-// failure destroys the stream, recreates it, and fails every in-flight group
-// on that stream.
+// Same-engine copies: one aclrtMemcpyAsync per slice spread over several
+// streams, each closed by a D2H of a host completion flag. A group is done
+// when every stream it used has set its flag, so nothing here waits on a
+// stream. Any submit/timeout failure destroys the streams, recreates them,
+// and fails every in-flight group on them.
 class LocalCopyEngine {
    public:
+    // Runs one stream's issue work. The transport supplies a pool so a group
+    // spread over several streams does not issue one stream at a time.
+    using TaskRunner = std::function<void(std::function<void()>)>;
+
     LocalCopyEngine() = default;
     ~LocalCopyEngine();
 
     LocalCopyEngine(const LocalCopyEngine&) = delete;
     LocalCopyEngine& operator=(const LocalCopyEngine&) = delete;
 
-    Status initialize(aclrtContext context, int32_t device_id);
+    // local_engine_count: how many local engines this process runs. With more
+    // than one, the six copy streams are created on the first submit instead of
+    // at initialize: a multi-engine process copies locally only on the devices
+    // it actually serves, so creating six streams for every engine at install
+    // would leave most of them unused.
+    Status initialize(aclrtContext context, int32_t device_id,
+                      size_t local_engine_count,
+                      int32_t transfer_timeout_ms = 10000);
     void finalize();
+    void setTaskRunner(TaskRunner runner, size_t worker_concurrency = 0);
 
     Status submit(bool write, const std::vector<HixlOpDesc>& ops, void*& req,
-                  std::vector<void*>& failed_handles);
+                  std::vector<void*>& failed_handles,
+                  bool uniform_kind = false);
 
     TransferStatusEnum poll(void* req);
     void release(void* req);
@@ -54,7 +70,12 @@ class LocalCopyEngine {
 
    private:
     struct Group {
-        volatile uint32_t* host_flag = nullptr;
+        // One flag per stream this group used, padded apart so two streams
+        // never land their completion write in the same cache line.
+        void* host_flags = nullptr;
+        size_t stream_count = 0;
+        bool use_ubdma = false;
+        std::vector<UbDmaSlotTarget> ubdma_targets;
         bool failed = false;
     };
 
@@ -66,21 +87,35 @@ class LocalCopyEngine {
 
        private:
         aclrtContext saved_{nullptr};
+        bool changed_{false};
         bool ok_{false};
     };
 
-    Status createStreamLocked();
-    Status allocHostFlag(volatile uint32_t*& flag);
-    void freeHostFlag(volatile uint32_t* flag);
+    std::unique_ptr<Group> acquireGroupLocked();
+    void recycleGroupLocked(std::unique_ptr<Group> group);
+    Status createStreamsLocked();
+    void destroyStreamsLocked();
+    bool issueGroupLocked(size_t stream_count,
+                          const std::function<bool(size_t)>& issue_stream);
+    Status allocHostFlags(Group& group);
+    void freeHostFlags(Group& group);
+    static volatile uint32_t* flagAt(const Group& group, size_t index);
     std::vector<void*> failAndRecreateLocked();
     static aclrtMemcpyKind memcpyKind(void* src, void* dst);
 
     mutable std::mutex mutex_;
     aclrtContext context_{nullptr};
     int32_t device_id_{-1};
-    aclrtStream stream_{nullptr};
+    std::vector<aclrtStream> streams_;
+    std::unique_ptr<UbDmaCopyEngine> ubdma_engine_;
+    bool ubdma_probed_{false};
     void* device_one_{nullptr};
     std::unordered_map<void*, std::unique_ptr<Group>> groups_;
+    std::vector<std::unique_ptr<Group>> free_groups_;
+    uint64_t next_handle_id_{1};
+    TaskRunner task_runner_;
+    size_t task_runner_concurrency_{0};
+    int32_t transfer_timeout_ms_{10000};
     bool initialized_{false};
 };
 

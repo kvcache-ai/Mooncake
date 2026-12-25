@@ -106,16 +106,17 @@ Status DeviceSelector::allocate(uint64_t total_length, uint32_t num_slices,
 
     // Exclude NICs that have proven unable to GPUDirect-DMA to this GPU. Only
     // engaged once something has actually been learned (permissive fabrics pay
-    // nothing) and only for GPU/cuda locations.
+    // nothing) and only for CUDA/MLU device locations.
     if (GdrReachability::hasAnyExclusion()) {
         LocationParser lp(location);
-        if (lp.type() == "cuda" && lp.index() >= 0) {
+        const int gpu_ordinal = gdrOrdinal(lp);
+        if (gpu_ordinal >= 0) {
             auto& gdr = GdrReachability::instance();
             for (const auto& kv : devices_) {
                 int dev_id = kv.first;
                 if (dev_id < 0 || dev_id >= 64) continue;
                 const auto* nic = local_topology_->getNicEntry(dev_id);
-                if (nic && !gdr.localReachable(nic->name, lp.index()))
+                if (nic && !gdr.localReachable(nic->name, gpu_ordinal))
                     device_mask &= ~(1ULL << dev_id);
             }
         }
@@ -221,6 +222,19 @@ int DeviceSelector::getDeviceRank(const std::string& location,
     return 0;
 }
 
+size_t DeviceSelector::candidateRankEnd(const Topology::MemEntry* entry,
+                                        uint64_t device_mask) const {
+    if (!sched_params_.closest_tier_only) return Topology::DevicePriorityRanks;
+    for (size_t rank = 0; rank < Topology::DevicePriorityRanks; ++rank) {
+        for (int dev_id : entry->device_list[rank]) {
+            if (usable(dev_id) && (device_mask & (1ULL << dev_id)) != 0 &&
+                isNumaEligible(entry, dev_id))
+                return rank + 1;
+        }
+    }
+    return Topology::DevicePriorityRanks;
+}
+
 Status DeviceSelector::buildCandidates(const Topology::MemEntry* entry,
                                        uint64_t slice_bytes,
                                        uint64_t device_mask,
@@ -247,8 +261,10 @@ Status DeviceSelector::buildCandidates(const Topology::MemEntry* entry,
         candidates.push_back(c);
     };
 
+    const size_t rank_end = candidateRankEnd(entry, device_mask);
+
     // First pass: filter by device priority (QoS filtering)
-    for (size_t rank = 0; rank < Topology::DevicePriorityRanks; ++rank) {
+    for (size_t rank = 0; rank < rank_end; ++rank) {
         for (int dev_id : entry->device_list[rank]) {
             if (!usable(dev_id)) continue;
             if ((device_mask & (1ULL << dev_id)) == 0) continue;
@@ -266,7 +282,7 @@ Status DeviceSelector::buildCandidates(const Topology::MemEntry* entry,
 
     // Retry without QoS filtering; availability and NUMA exclusion stay.
     if (candidates.empty()) {
-        for (size_t rank = 0; rank < Topology::DevicePriorityRanks; ++rank) {
+        for (size_t rank = 0; rank < rank_end; ++rank) {
             for (int dev_id : entry->device_list[rank]) {
                 if (!usable(dev_id)) continue;
                 if ((device_mask & (1ULL << dev_id)) == 0) continue;
@@ -554,6 +570,160 @@ Status DeviceSelector::release(int dev_id, uint64_t length, double latency) {
               sched_params_.bandwidth_learning_rate,
               static_cast<double>(length) / latency);
     return Status::OK();
+}
+
+Status DeviceSelector::releaseBatch(int dev_id, uint64_t length,
+                                    uint32_t samples, double sum_observed_bps) {
+    auto it = devices_.find(dev_id);
+    if (it == devices_.end())
+        return Status::InvalidArgument("device not found");
+    auto& dev = it->second;
+    // As in release(): inflight is only charged in smart mode.
+    if (!smart_selection_enabled_) return Status::OK();
+    dev.releaseInflight(length);
+    if (samples == 0) return Status::OK();
+    // `samples` steps on observations near their mean leave the old value
+    // weighted alpha^samples.
+    const double alpha =
+        std::pow(sched_params_.bandwidth_learning_rate, samples);
+    learnRate(dev, dev.ewma_bandwidth_bps, alpha, sum_observed_bps / samples);
+    return Status::OK();
+}
+
+void DeviceSelector::beginRound(SliceRound& round) const {
+    round.num_sets_ = 0;
+    round.num_devices_ = 0;
+    // Baseline mode keeps no inflight count to batch.
+    round.active_ = smart_selection_enabled_;
+}
+
+bool DeviceSelector::allocateInRound(SliceRound& round,
+                                     const Topology::MemEntry* entry,
+                                     uint64_t length, int priority,
+                                     uint64_t device_mask, int& chosen_dev_id) {
+    if (!round.active_ || !entry) return false;
+    // allocate() narrows the mask per GPU once an exclusion is learned.
+    if (GdrReachability::hasAnyExclusion()) return false;
+
+    SliceRound::Set* set = nullptr;
+    for (size_t i = 0; i < round.num_sets_; ++i) {
+        auto& candidate_set = round.sets_[i];
+        if (candidate_set.device_mask == device_mask &&
+            candidate_set.priority == priority &&
+            candidate_set.entry->name == entry->name) {
+            set = &candidate_set;
+            break;
+        }
+    }
+    if (!set) {
+        if (round.num_sets_ == SliceRound::kMaxSets) return false;
+        set = &round.sets_[round.num_sets_];
+        set->device_mask = device_mask;
+        set->priority = priority;
+        set->count = 0;
+        // allocate() looks the location up by name in the selector's own
+        // topology; the caller's entry may come from a segment's copy.
+        const auto* own = local_topology_->getMemEntry(entry->name);
+        if (!own) return false;
+        // A route snapshot can be replaced between slices in this round.
+        set->entry = own;
+        // The candidates buildCandidates() would score, with the load each
+        // has now and its weight; false if they do not fit the round.
+        auto add = [&](int dev_id, size_t rank) {
+            if (set->count == SliceRound::kMaxCandidates) return false;
+            DeviceInfo* info = &devices_.find(dev_id)->second;
+            uint32_t slot = 0;
+            while (slot < round.num_devices_ &&
+                   round.devices_[slot].info != info)
+                ++slot;
+            if (slot == round.num_devices_) {
+                if (slot == SliceRound::kMaxDevices) return false;
+                round.devices_[slot] = SliceRound::Device{info, 0, 0};
+                ++round.num_devices_;
+            }
+            auto& candidate = set->candidates[set->count++];
+            candidate.device = slot;
+            // Another mask may already have reserved credit on this NIC.
+            // Count the bytes placed, excluding this round's unused credit.
+            const auto& device = round.devices_[slot];
+            const uint64_t unused = device.charged - device.placed;
+            candidate.load =
+                static_cast<double>(info->getInflightBytes() - unused);
+            candidate.placed0 = device.placed;
+            candidate.weight = sched_params_.numa_tier_weights[rank] /
+                               info->getEwmaBandwidth();
+            return true;
+        };
+        const size_t rank_end = candidateRankEnd(own, device_mask);
+        bool fits = true;
+        for (int pass = 0; pass < 2 && fits && set->count == 0; ++pass) {
+            // The second pass drops QoS filtering, as buildCandidates() does.
+            for (size_t rank = 0; fits && rank < rank_end; ++rank) {
+                for (int dev_id : own->device_list[rank]) {
+                    if (!usable(dev_id)) continue;
+                    if ((device_mask & (1ULL << dev_id)) == 0) continue;
+                    if (!isNumaEligible(own, dev_id)) continue;
+                    if (pass == 0 && sched_params_.enable_priority_filtering &&
+                        getDevicePriority(dev_id) < priority)
+                        continue;
+                    if (!(fits = add(dev_id, rank))) break;
+                }
+            }
+        }
+        // Leave anything unusual (no candidate, too many) to allocate().
+        if (!fits || set->count == 0) return false;
+        ++round.num_sets_;
+    }
+
+    // buildCandidates()'s score without its jitter, which only ever broke
+    // ties: the lower device id wins those, as in its sort.
+    const SliceRound::Candidate* best = nullptr;
+    double best_score = 0.0;
+    int best_dev = -1;
+    for (uint32_t i = 0; i < set->count; ++i) {
+        const auto& candidate = set->candidates[i];
+        const auto& device = round.devices_[candidate.device];
+        if (!device.info->available.load(std::memory_order_relaxed)) continue;
+        const double score =
+            (candidate.load +
+             static_cast<double>(device.placed - candidate.placed0) +
+             static_cast<double>(length)) *
+            candidate.weight;
+        const int dev_id = device.info->dev_id;
+        if (!best ||
+            (std::abs(score - best_score) > sched_params_.score_jitter_range
+                 ? score < best_score
+                 : dev_id < best_dev)) {
+            best = &candidate;
+            best_score = score;
+            best_dev = dev_id;
+        }
+    }
+    if (!best) return false;
+    auto& device = round.devices_[best->device];
+    device.placed += length;
+    if (device.placed > device.charged) {
+        const uint64_t step =
+            std::max(kRoundCreditBytes, device.placed - device.charged);
+        device.info->addInflight(step);
+        device.charged += step;
+    }
+    chosen_dev_id = best_dev;
+    return true;
+}
+
+void DeviceSelector::endRound(SliceRound& round) {
+    for (size_t i = 0; i < round.num_devices_; ++i) {
+        auto& device = round.devices_[i];
+        if (device.charged > device.placed)
+            device.info->releaseInflight(device.charged - device.placed);
+        if (device.placed > 0)
+            device.info->total_bytes.fetch_add(device.placed,
+                                               std::memory_order_relaxed);
+    }
+    round.num_sets_ = 0;
+    round.num_devices_ = 0;
+    round.active_ = false;
 }
 
 Status DeviceSelector::getNicLoadStats(std::vector<NicLoadStats>& stats) const {

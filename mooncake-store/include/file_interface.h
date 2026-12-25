@@ -7,6 +7,7 @@
 #include "types.h"
 #include "mutex.h"
 #include <atomic>
+#include <mutex>
 #include <thread>
 #include <sys/file.h>
 #ifdef USE_URING
@@ -137,6 +138,9 @@ class StorageFile {
         return tl::make_unexpected(code);
     }
 
+    // errno of the first failed syscall; 0 for logical failures (e.g. EOF).
+    int sys_errno() const { return sys_errno_; }
+
     /**
      * @brief file locking mechanism
      */
@@ -148,6 +152,8 @@ class StorageFile {
         return FileLockRAII(fd_, FileLockRAII::LockType::READ);
     }
 
+    const std::string &filename() const { return filename_; }
+
     /**
      * @brief Gets the current error code
      * @return Current error code
@@ -155,10 +161,15 @@ class StorageFile {
     ErrorCode get_error_code() { return error_code_; }
 
    protected:
+    void record_sys_errno(int err) {
+        if (sys_errno_ == 0) sys_errno_ = err;
+    }
+
     bool delete_on_write_fail_ = true;
     std::string filename_;
     int fd_;
     ErrorCode error_code_{ErrorCode::OK};
+    int sys_errno_ = 0;
     std::atomic<bool> is_locked_{false};
 };
 
@@ -227,6 +238,18 @@ class UringFile : public StorageFile {
     };
     tl::expected<void, ErrorCode> batch_read(ReadDesc *descs, int cnt);
 
+    // Sliding-window batch read across files: items may target different
+    // UringFile instances of the calling thread, which share one ring. Keeps
+    // up to 32 reads in flight and submits a new one as soon as one completes.
+    // After the first failed read nothing more is submitted; the reads already
+    // in flight are still completed, and every desc records its own result.
+    struct BatchReadItem {
+        UringFile *file;
+        ReadDesc *desc;
+    };
+    static tl::expected<void, ErrorCode> batch_read_multi(BatchReadItem *items,
+                                                          int cnt);
+
     // Flush data to stable storage via IORING_FSYNC_DATASYNC.
     // Must be called after write_aligned and before writing dependent metadata.
     tl::expected<void, ErrorCode> datasync() override;
@@ -236,7 +259,14 @@ class UringFile : public StorageFile {
     // single thread before I/O threads begin. Other threads lazily pick up
     // the registration on their first I/O call via ensure_buf_registered().
     static bool register_global_buffer(void *buffer, size_t length);
+    // Unpins the buffer: releases the shared registration and every I/O
+    // thread's clone of it. Call after all I/O on the buffer has stopped and
+    // before the buffer is freed.
     static void unregister_global_buffer();
+
+    // Whether this process may create an io_uring; container seccomp
+    // profiles commonly reject io_uring_setup even when the kernel allows it.
+    static bool is_supported();
 
     bool register_buffer(void *buffer, size_t length);
     void unregister_buffer();
@@ -245,6 +275,18 @@ class UringFile : public StorageFile {
    private:
     bool use_direct_io_;
     static constexpr size_t ALIGNMENT_ = 4096;
+
+    // Lazily populated on the first O_DIRECT write (never touched on read-only
+    // files) to distinguish extending writes from in-place preallocated writes.
+    mutable std::once_flag write_meta_once_;
+    mutable size_t device_single_sqe_max_ = 0;
+    mutable std::atomic<int64_t> known_file_size_{-1};
+
+    bool should_use_single_sqe(size_t length, off_t offset) const;
+    void advance_known_file_size(off_t end_offset);
+
+    /// After a failed ring call: keep the errno of its first failed CQE.
+    void record_ring_errno();
 
     /// Allocate / free an O_DIRECT aligned bounce buffer.
     void *alloc_aligned_buffer(size_t size) const;

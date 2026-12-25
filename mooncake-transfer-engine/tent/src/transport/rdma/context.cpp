@@ -18,7 +18,6 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <sys/epoll.h>
-#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #ifdef USE_SHCA
@@ -27,6 +26,7 @@
 
 #include <atomic>
 #include <cassert>
+#include <cstring>
 #include <fstream>
 #include <memory>
 #include <thread>
@@ -34,8 +34,9 @@
 #include <dlfcn.h>
 
 #ifdef USE_CUDA
-#include <cuda.h>
+#include "cuda_driver.h"
 #include <cuda_runtime.h>
+#include "tent/platform/cuda_utils.h"
 #endif
 
 #include "ib_link_speed.h"
@@ -300,11 +301,15 @@ RdmaContext::RdmaContext(RdmaTransport& transport)
       status_(DEVICE_UNINIT),
       verbs_(IbvLoader::Instance().sym()) {
     static std::once_flag g_once_flag;
-    auto fork_init = [&]() {
-        int ret = verbs_.ibv_fork_init();
-        if (ret) PLOG(FATAL) << "ibv_fork_init";
-    };
-    std::call_once(g_once_flag, fork_init);
+    std::call_once(g_once_flag, [this]() { initForkCompatibility(verbs_); });
+}
+
+void RdmaContext::initForkCompatibility(const IbvSymbols& verbs) {
+    // ibv_fork_init() returns its error code; errno is not set.
+    const int ret = verbs.ibv_fork_init();
+    if (ret)
+        LOG(ERROR) << "ibv_fork_init failed: " << strerror(ret) << " (" << ret
+                   << "); continuing without libibverbs fork protection";
 }
 
 RdmaContext::~RdmaContext() {
@@ -540,24 +545,25 @@ int RdmaContext::resume() {
                : -1;
 }
 
-RdmaContext::MemReg RdmaContext::registerMemReg(void* addr, size_t length,
-                                                int access) {
+RdmaContext::MemReg RdmaContext::registerMemReg(
+    void* addr, size_t length, int access, const DmabufExport* shared_export) {
     if (status_ == DEVICE_DISABLED || status_ == DEVICE_UNINIT) {
         LOG(FATAL) << "RDMA context " << name() << " not constructed";
         return nullptr;
     }
 
 #ifdef USE_CUDA
-    // Ensure CUDA context is current for GPU memory registration
-    // This is needed for worker threads or callers from non-CUDA threads
+    // Keep the existing NVIDIA peer-memory preference and explicit override.
     CUmemorytype memType;
-    CUresult result = cuPointerGetAttribute(
+    CUresult result = MOONCAKE_CUDA_SYMBOL(cuPointerGetAttribute)(
         &memType, CU_POINTER_ATTRIBUTE_MEMORY_TYPE, (CUdeviceptr)addr);
 
-    if (result == CUDA_SUCCESS && memType == CU_MEMORYTYPE_DEVICE) {
+    const bool cuda_device =
+        result == CUDA_SUCCESS && memType == CU_MEMORYTYPE_DEVICE;
+    auto register_cuda_mr = [&]() -> MemReg {
         // Get device ordinal and set primary context current
         unsigned int devOrd = 0;
-        result = cuPointerGetAttribute(
+        result = MOONCAKE_CUDA_SYMBOL(cuPointerGetAttribute)(
             &devOrd, CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, (CUdeviceptr)addr);
         if (result != CUDA_SUCCESS) {
             LOG(ERROR) << "Failed to get CUDA device ordinal: " << result;
@@ -565,23 +571,23 @@ RdmaContext::MemReg RdmaContext::registerMemReg(void* addr, size_t length,
         }
 
         CUdevice cuDev;
-        result = cuDeviceGet(&cuDev, devOrd);
+        result = MOONCAKE_CUDA_SYMBOL(cuDeviceGet)(&cuDev, devOrd);
         if (result != CUDA_SUCCESS) {
             LOG(ERROR) << "Failed to get CUDA device: " << result;
             return nullptr;
         }
 
         CUcontext cuCtx;
-        result = cuDevicePrimaryCtxRetain(&cuCtx, cuDev);
+        result = MOONCAKE_CUDA_SYMBOL(cuDevicePrimaryCtxRetain)(&cuCtx, cuDev);
         if (result != CUDA_SUCCESS) {
             LOG(ERROR) << "Failed to retain CUDA primary context: " << result;
             return nullptr;
         }
 
-        result = cuCtxSetCurrent(cuCtx);
+        result = MOONCAKE_CUDA_SYMBOL(cuCtxSetCurrent)(cuCtx);
         if (result != CUDA_SUCCESS) {
             LOG(ERROR) << "Failed to set CUDA context current: " << result;
-            cuDevicePrimaryCtxRelease(cuDev);
+            MOONCAKE_CUDA_SYMBOL(cuDevicePrimaryCtxRelease)(cuDev);
             return nullptr;
         }
 
@@ -590,7 +596,7 @@ RdmaContext::MemReg RdmaContext::registerMemReg(void* addr, size_t length,
             verbs_.ibv_reg_mr_default(native_pd_, addr, length, access);
 
         // Release primary context reference
-        cuDevicePrimaryCtxRelease(cuDev);
+        MOONCAKE_CUDA_SYMBOL(cuDevicePrimaryCtxRelease)(cuDev);
 
         if (!entry) {
             const void* end = static_cast<const char*>(addr) + length;
@@ -602,30 +608,35 @@ RdmaContext::MemReg RdmaContext::registerMemReg(void* addr, size_t length,
         mr_set_.insert(entry);
         mr_set_mutex_.unlock();
         return entry;
-    }
+    };
+    if (cuda_device && useCudaPeerMemoryModule()) return register_cuda_mr();
 #endif
 
-    // Device memory with a dma-buf export (Intel XPU today): register the
-    // exported buffer so the NIC DMAs to VRAM directly. The exporter returns
-    // NotImplemented (platform has no export path) or InvalidArgument (not
-    // device memory) for everything that must take the plain ibv_reg_mr path
-    // below; any other failure, or a failed ibv_reg_dmabuf_mr, is reported as
-    // a registration failure so the buffer is staged instead of being
-    // registered as host memory (which would EFAULT or, worse, silently
-    // register the wrong pages).
+    // Register exported device memory so the NIC DMAs to VRAM directly.
+    // NotImplemented or InvalidArgument may describe ordinary host memory;
+    // the memory-type check below prevents an MLU pointer from reaching
+    // ibv_reg_mr if export is unavailable. Any other export failure, or a
+    // failed ibv_reg_dmabuf_mr, leaves the buffer to the staging route.
+    if (shared_export && shared_export->fd >= 0 && !supportsDmabuf())
+        return nullptr;
     if (verbs_.ibv_reg_dmabuf_mr) {
         DmabufExport handle;
-        Status s = dmabuf_exporter_ ? dmabuf_exporter_(addr, length, handle)
-                                    : Platform::getLoader().exportDmabuf(
-                                          addr, length, handle);
+        Status s = Status::NotImplemented("No shared dma-buf export");
+        if (shared_export) {
+            handle = *shared_export;
+            handle.close_fd = false;
+            if (handle.fd >= 0) s = Status::OK();
+        } else {
+            s = exportDmabuf(addr, length, handle);
+        }
+        DmabufExportGuard export_guard{handle};
         if (s.ok()) {
             ibv_mr* entry = verbs_.ibv_reg_dmabuf_mr(
                 native_pd_, handle.offset, length,
                 reinterpret_cast<uint64_t>(addr), handle.fd, access);
-            // The MR takes its own reference to the dma-buf. The fd itself
-            // stays with the exporting runtime (see DmabufExport): Level
-            // Zero hands out one cached descriptor per allocation, so
-            // closing it here would leave the driver with a stale fd.
+            // The MR takes its own reference to the dma-buf. Shared exports
+            // and Level Zero descriptors are borrowed; only a private,
+            // caller-owned export is closed by this guard.
             if (!entry) {
                 const void* end = static_cast<const char*>(addr) + length;
                 PLOG(ERROR)
@@ -645,6 +656,21 @@ RdmaContext::MemReg RdmaContext::registerMemReg(void* addr, size_t length,
             return nullptr;
         }
     }
+
+#ifdef USE_CUDA
+    // No DMA-BUF registration was available for this buffer. Only now
+    // consider the additional PPU peer-memory provider.
+    if (cuda_device && useCudaPeerMemoryModule(/*dmabuf_unavailable=*/true))
+        return register_cuda_mr();
+#endif
+
+    // Device memory without peer-memory must not reach the plain host MR path
+    // when dma-buf verbs or export are unavailable. The engine may still use a
+    // separate host stage buffer.
+    const auto memory_type = Platform::getLoader().getMemoryType(addr);
+    if (memory_type == MTYPE_MLU || memory_type == MTYPE_CUDA ||
+        memory_type == MTYPE_TPU)
+        return nullptr;
 
     // Standard CPU memory registration
     ibv_mr* entry = verbs_.ibv_reg_mr_default(native_pd_, addr, length, access);
@@ -708,16 +734,9 @@ int RdmaContext::unregisterMemReg(MemReg id) {
     // dma-buf MRs pin no host pages: rdma-core stores the dma-buf offset in
     // `addr`, not a host VMA, so there is no fork state to restore.
     if (is_dmabuf) return 0;
-    // Restore mergeability after ibv_dereg_mr. ibv_reg_mr calls
-    // madvise(MADV_DONTFORK) on the registered range when fork protection
-    // is active; failing to undo this on unregister leaves VMAs permanently
-    // split, exhausting vm.max_map_count under high register/unregister churn.
-    // See issue #3639.
-    if (madvise(region_addr, region_length, MADV_DOFORK) != 0) {
-        PLOG(WARNING) << "Failed to restore fork state for memory region at "
-                      << region_addr << " (" << region_length
-                      << " bytes), deregister already succeeded";
-    }
+    // No MADV_DOFORK here (reverted #3660): ibv_dereg_mr() already restores the
+    // fork state of a plain host MR through ibv_dofork_range(), and the extra
+    // call only failed with EINVAL/ENOMEM on dma-buf and device ranges.
 
     return 0;
 }

@@ -6,8 +6,8 @@ use mooncake_store_core::{
     ColdBackingRouteFilter, ColdTierDeviceFilter, ColdTierDeviceRecord, ColdTierDeviceUpdate,
     ColdTierPutDeviceResult, ColdTierUsageDelta, HandoffPlan, LogicalObjectId, MetadataBackend,
     NamespaceScope, ObjectKey, ObjectRoute, Result, ReuseIdentity, RoutePolicy, RoutePolicyDomain,
-    RouteVersion, SegmentAnnouncement, SegmentLifecycleState, SegmentName, SegmentReservation,
-    StoreError, TenantObjectAccounting, TenantPolicy, TenantPolicyScope, TenantQuotaAbortOutcome,
+    RouteVersion, SegmentAnnouncement, SegmentLifecycleState, SegmentName, StoreError,
+    TenantObjectAccounting, TenantPolicy, TenantPolicyScope, TenantQuotaAbortOutcome,
     TenantQuotaFinalizeOutcome, TenantQuotaFinalizeRequest, TenantQuotaReservation,
     TenantQuotaReservationOutcome, TenantQuotaReservationRequest, TenantQuotaState,
 };
@@ -102,6 +102,7 @@ pub(super) fn metadata_result_label<T>(result: &Result<T>) -> &'static str {
         Err(StoreError::Unsupported(_)) => "unsupported",
         Err(StoreError::Allocator(_)) => "allocator_error",
         Err(StoreError::Metadata(_)) => "metadata_error",
+        Err(StoreError::RouteCasUnknown(_)) => "route_cas_unknown",
         Err(StoreError::Transport(_)) => "transport_error",
         Err(StoreError::Backpressure(_)) => "backpressure",
     }
@@ -202,32 +203,12 @@ impl MetadataBackend for ObservedMetadataBackend {
         })
     }
 
-    fn reserve_segment(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-        length_bytes: u64,
-    ) -> Result<SegmentReservation> {
-        self.observe("reserve_segment", || {
-            self.inner.reserve_segment(owner, segment, length_bytes)
-        })
-    }
-
-    fn release_segment(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-        offset_bytes: u64,
-        length_bytes: u64,
-    ) -> Result<()> {
-        self.observe("release_segment", || {
-            self.inner
-                .release_segment(owner, segment, offset_bytes, length_bytes)
-        })
-    }
-
     fn get_object_route(&self, key: &ObjectKey) -> Result<Option<ObjectRoute>> {
         self.observe("get_object_route", || self.inner.get_object_route(key))
+    }
+
+    fn get_object_routes(&self, keys: &[ObjectKey]) -> Result<Vec<Option<ObjectRoute>>> {
+        self.observe("get_object_routes", || self.inner.get_object_routes(keys))
     }
 
     fn list_object_routes(&self) -> Result<Vec<ObjectRoute>> {

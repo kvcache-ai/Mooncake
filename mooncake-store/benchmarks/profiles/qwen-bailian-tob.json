@@ -1,0 +1,300 @@
+{
+  "format": "mooncake-master-profile-v1",
+  "model": "qwen-bailian-tob",
+  "desensitized": true,
+  "source": "Alibaba Qwen Bailian usage traces",
+  "key_bytes": 64,
+  "object_bytes": 24576,
+  "keys_per_clone": 1000000,
+  "amplify_for_100m": 100,
+  "read_hit_ratio": 0.5074,
+  "prefix_probe_ratio": 0.0,
+  "prefix_probe_hit_ratio": 0.0,
+  "hot_key_fraction": 0.0011,
+  "hot_access_prob": 0.8,
+  "put_batch_pmf": [
+    {
+      "size": 3,
+      "weight": 143712
+    },
+    {
+      "size": 14,
+      "weight": 8735
+    },
+    {
+      "size": 25,
+      "weight": 5844
+    },
+    {
+      "size": 36,
+      "weight": 3325
+    },
+    {
+      "size": 45,
+      "weight": 1154
+    },
+    {
+      "size": 55,
+      "weight": 773
+    },
+    {
+      "size": 65,
+      "weight": 394
+    },
+    {
+      "size": 76,
+      "weight": 282
+    },
+    {
+      "size": 85,
+      "weight": 232
+    },
+    {
+      "size": 95,
+      "weight": 139
+    },
+    {
+      "size": 107,
+      "weight": 141
+    },
+    {
+      "size": 115,
+      "weight": 115
+    },
+    {
+      "size": 125,
+      "weight": 99
+    },
+    {
+      "size": 135,
+      "weight": 75
+    },
+    {
+      "size": 146,
+      "weight": 44
+    },
+    {
+      "size": 156,
+      "weight": 49
+    },
+    {
+      "size": 165,
+      "weight": 47
+    },
+    {
+      "size": 175,
+      "weight": 32
+    },
+    {
+      "size": 185,
+      "weight": 45
+    },
+    {
+      "size": 196,
+      "weight": 22
+    },
+    {
+      "size": 207,
+      "weight": 31
+    },
+    {
+      "size": 220,
+      "weight": 19
+    },
+    {
+      "size": 235,
+      "weight": 22
+    },
+    {
+      "size": 250,
+      "weight": 21
+    },
+    {
+      "size": 265,
+      "weight": 14
+    },
+    {
+      "size": 278,
+      "weight": 12
+    },
+    {
+      "size": 294,
+      "weight": 16
+    },
+    {
+      "size": 318,
+      "weight": 14
+    },
+    {
+      "size": 347,
+      "weight": 12
+    },
+    {
+      "size": 418,
+      "weight": 12
+    },
+    {
+      "size": 521,
+      "weight": 10
+    },
+    {
+      "size": 729,
+      "weight": 11
+    }
+  ],
+  "get_batch_pmf": [
+    {
+      "size": 2,
+      "weight": 88661
+    },
+    {
+      "size": 6,
+      "weight": 23350
+    },
+    {
+      "size": 11,
+      "weight": 11666
+    },
+    {
+      "size": 13,
+      "weight": 30418
+    },
+    {
+      "size": 19,
+      "weight": 4593
+    },
+    {
+      "size": 22,
+      "weight": 2691
+    },
+    {
+      "size": 26,
+      "weight": 4258
+    },
+    {
+      "size": 31,
+      "weight": 995
+    },
+    {
+      "size": 34,
+      "weight": 516
+    },
+    {
+      "size": 39,
+      "weight": 229
+    },
+    {
+      "size": 44,
+      "weight": 1717
+    },
+    {
+      "size": 46,
+      "weight": 41
+    },
+    {
+      "size": 50,
+      "weight": 48
+    },
+    {
+      "size": 55,
+      "weight": 85
+    },
+    {
+      "size": 65,
+      "weight": 183
+    },
+    {
+      "size": 67,
+      "weight": 142
+    },
+    {
+      "size": 82,
+      "weight": 48
+    },
+    {
+      "size": 92,
+      "weight": 152
+    },
+    {
+      "size": 108,
+      "weight": 555
+    },
+    {
+      "size": 129,
+      "weight": 9
+    },
+    {
+      "size": 150,
+      "weight": 15
+    },
+    {
+      "size": 160,
+      "weight": 6
+    },
+    {
+      "size": 177,
+      "weight": 4
+    },
+    {
+      "size": 186,
+      "weight": 22
+    },
+    {
+      "size": 206,
+      "weight": 6
+    },
+    {
+      "size": 243,
+      "weight": 13
+    },
+    {
+      "size": 318,
+      "weight": 2
+    }
+  ],
+  "prefix_probe_pmf": [
+    {
+      "size": 1,
+      "weight": 1
+    }
+  ],
+  "arrival_us": {
+    "intra_burst_p50": 29000,
+    "intra_burst_p99": 204000,
+    "burst_gap_prob": 0.0665,
+    "burst_gap_us": 204000
+  },
+  "block_tokens": 64,
+  "provenance": {
+    "converter": "trace_to_profile.py",
+    "version": "2",
+    "trace": "qwen_traceB_blksz_16.jsonl",
+    "trace_url": "https://media.githubusercontent.com/media/alibaba-edu/qwen-bailian-usagetraces-anon/main/qwen_traceB_blksz_16.jsonl",
+    "licence": "Apache-2.0",
+    "trace_sha256": "68e3f98e2d601d60d0abf4b89bc8a3654372abab7b1cde6373a13d0054379d59",
+    "rows": 172800,
+    "format": "flat",
+    "timestamp_unit": "s",
+    "session_limit": null,
+    "max_batch_keys": null,
+    "trace_block_tokens": 16,
+    "page_tokens": 64,
+    "page_scale": 0.25,
+    "keys_per_clone": 1000000,
+    "replay_write_keys": 1161563,
+    "read_batches": 170425,
+    "write_batches": 165453,
+    "read_share_key": 0.5412,
+    "read_share_batch": 0.5074,
+    "read_share_req": 0.5074,
+    "mean_get_batch": 8.04,
+    "mean_put_batch": 7.02,
+    "session_field": null,
+    "replay": "gateway",
+    "nodes": null,
+    "local_share": null,
+    "sticky": null,
+    "global_share": 0.5,
+    "seed": 42
+  }
+}

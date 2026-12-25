@@ -6,13 +6,18 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
+#include <fstream>
 #include <limits>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <utility>
 
 #include <glog/logging.h>
+#include <numa.h>
+#include <unistd.h>
 
 namespace mooncake {
 namespace {
@@ -29,6 +34,28 @@ Status missingDriverFunction(const char* name) {
 
 bool isPowerOfTwo(size_t value) {
     return value != 0 && (value & (value - 1)) == 0;
+}
+
+// Free pages kept on the node beyond the allocation itself, so the kernel's
+// own reserves do not make cuMemCreate fall short.
+constexpr size_t kHostNumaFreeHeadroom = size_t{1} << 30;
+
+// Reads the bytes of "Node <id> <field>: <value> kB" from a node's meminfo.
+bool nodeMeminfoBytes(const std::string& meminfo, const std::string& field,
+                      size_t& bytes) {
+    std::istringstream lines(meminfo);
+    std::string line;
+    while (std::getline(lines, line)) {
+        std::istringstream words(line);
+        std::string node_word, node_id, name;
+        unsigned long long kib = 0;
+        if (!(words >> node_word >> node_id >> name >> kib)) continue;
+        if (name == field + ":") {
+            bytes = static_cast<size_t>(kib) * 1024;
+            return true;
+        }
+    }
+    return false;
 }
 
 CUmemAllocationProp hostNumaProp(int numa_node) {
@@ -63,20 +90,95 @@ NvlinkHostNumaAllocation::OwnedRanges() {
 NvlinkHostNumaAllocation::DriverApi
 NvlinkHostNumaAllocation::ProductionDriverApi() {
     return DriverApi{
-        cuDeviceGetCount,
-        cuDeviceGet,
-        cuDeviceGetAttribute,
-        cuMemGetAllocationGranularity,
-        cuMemCreate,
-        cuMemAddressReserve,
-        cuMemMap,
-        cuMemSetAccess,
-        cuMemUnmap,
-        cuMemAddressFree,
-        cuMemRelease,
-        cuMemRetainAllocationHandle,
-        cuMemExportToShareableHandle,
+        MOONCAKE_CUDA_SYMBOL(cuDeviceGetCount),
+        MOONCAKE_CUDA_SYMBOL(cuDeviceGet),
+        MOONCAKE_CUDA_SYMBOL(cuDeviceGetAttribute),
+        MOONCAKE_CUDA_SYMBOL(cuMemGetAllocationGranularity),
+        MOONCAKE_CUDA_SYMBOL(cuMemCreate),
+        MOONCAKE_CUDA_SYMBOL(cuMemAddressReserve),
+        MOONCAKE_CUDA_SYMBOL(cuMemMap),
+        MOONCAKE_CUDA_SYMBOL(cuMemSetAccess),
+        MOONCAKE_CUDA_SYMBOL(cuMemUnmap),
+        MOONCAKE_CUDA_SYMBOL(cuMemAddressFree),
+        MOONCAKE_CUDA_SYMBOL(cuMemRelease),
+        MOONCAKE_CUDA_SYMBOL(cuMemRetainAllocationHandle),
+        MOONCAKE_CUDA_SYMBOL(cuMemExportToShareableHandle),
+        MOONCAKE_CUDA_SYMBOL(cuDevicePrimaryCtxRetain),
+        MOONCAKE_CUDA_SYMBOL(cuDevicePrimaryCtxRelease),
+        MakeHostNumaPagesFree,
     };
+}
+
+Status NvlinkHostNumaAllocation::PlanHostNumaReclaim(
+    int numa_node, const std::string& meminfo, size_t length,
+    HostNumaReclaimPlan& plan) {
+    size_t file_bytes = 0;
+    size_t shmem_bytes = 0;
+    if (!nodeMeminfoBytes(meminfo, "MemFree", plan.free_bytes) ||
+        !nodeMeminfoBytes(meminfo, "FilePages", file_bytes) ||
+        !nodeMeminfoBytes(meminfo, "Shmem", shmem_bytes)) {
+        return Status::InvalidArgument(
+            "NUMA node " + std::to_string(numa_node) +
+            " meminfo lacks MemFree, FilePages or Shmem");
+    }
+    // Shmem is counted in FilePages but cannot be dropped without swap.
+    plan.reclaimable_bytes =
+        file_bytes > shmem_bytes ? file_bytes - shmem_bytes : 0;
+    plan.reclaim_bytes = 0;
+    if (length > std::numeric_limits<size_t>::max() - kHostNumaFreeHeadroom)
+        return Status::InvalidArgument("HOST_NUMA allocation length overflows");
+    const size_t needed = length + kHostNumaFreeHeadroom;
+    if (plan.free_bytes >= needed) return Status::OK();
+    if (plan.free_bytes + plan.reclaimable_bytes < needed) {
+        return Status::Memory(
+            "HOST_NUMA allocation of " + std::to_string(length) +
+            " bytes does not fit NUMA node " + std::to_string(numa_node) +
+            ": " + std::to_string(plan.free_bytes) + " bytes free and " +
+            std::to_string(plan.reclaimable_bytes) +
+            " bytes of reclaimable page cache");
+    }
+    plan.reclaim_bytes = needed - plan.free_bytes;
+    return Status::OK();
+}
+
+Status NvlinkHostNumaAllocation::MakeHostNumaPagesFree(int numa_node,
+                                                       size_t length) {
+    std::ifstream file("/sys/devices/system/node/node" +
+                       std::to_string(numa_node) + "/meminfo");
+    // Without per-node accounting cuMemCreate is the only judge.
+    if (!file) return Status::OK();
+    std::stringstream meminfo;
+    meminfo << file.rdbuf();
+    HostNumaReclaimPlan plan;
+    Status status = PlanHostNumaReclaim(numa_node, meminfo.str(), length, plan);
+    if (!status.ok() || plan.reclaim_bytes == 0) return status;
+
+    if (numa_available() < 0) return Status::OK();
+    struct bitmask* allowed = numa_get_mems_allowed();
+    const bool node_allowed =
+        allowed != nullptr && numa_bitmask_isbitset(allowed, numa_node);
+    if (allowed != nullptr) numa_bitmask_free(allowed);
+    if (!node_allowed) return Status::OK();
+
+    // cuMemCreate on HOST_NUMA takes only free pages and fails with out of
+    // memory instead of reclaiming page cache, as a node that recently read
+    // model weights is full of. Faulting in anonymous pages bound to the node
+    // makes the kernel reclaim that cache; the plan above checked that enough
+    // of it is reclaimable.
+    LOG(INFO) << "Reclaiming " << plan.reclaim_bytes
+              << " bytes of page cache on NUMA node " << numa_node
+              << " for a HOST_NUMA allocation of " << length << " bytes ("
+              << plan.free_bytes << " bytes free)";
+    void* scratch = numa_alloc_onnode(plan.reclaim_bytes, numa_node);
+    if (scratch == nullptr)
+        return Status::Memory("failed to map pages to reclaim on NUMA node " +
+                              std::to_string(numa_node));
+    const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    auto* bytes = static_cast<volatile char*>(scratch);
+    for (size_t offset = 0; offset < plan.reclaim_bytes; offset += page)
+        bytes[offset] = 0;
+    numa_free(scratch, plan.reclaim_bytes);
+    return Status::OK();
 }
 
 bool NvlinkHostNumaAllocation::RegisterOwnedRange(void* base, size_t length,
@@ -153,7 +255,10 @@ Status NvlinkHostNumaAllocation::DiscoverHostNumaNodes(
 Status NvlinkHostNumaAllocation::ValidateVisibleGpuFabricSupportWithDriverApi(
     const DriverApi& api, std::vector<CUdevice>& visible_devices) {
     visible_devices.clear();
-    if (std::getenv("MC_USE_NVLINK_IPC") != nullptr)
+    // Same meaning as in NvlinkTransport: only MC_USE_NVLINK_IPC=0 keeps
+    // fabric memory, any other value selects IPC.
+    const char* nvlink_ipc = std::getenv("MC_USE_NVLINK_IPC");
+    if (nvlink_ipc != nullptr && std::strcmp(nvlink_ipc, "0") != 0)
         return Status::NotSupportedTransport(
             "MC_USE_NVLINK_IPC disables Fabric allocations");
     if (!api.device_get_count) return missingDriverFunction("cuDeviceGetCount");
@@ -273,6 +378,18 @@ Status NvlinkHostNumaAllocation::GetAllocationGranularityWithDriverApi(
     return Status::OK();
 }
 
+CUdevice NvlinkHostNumaAllocation::GpuLocalToNode(
+    int numa_node, const DriverApi& api, const std::vector<CUdevice>& devices) {
+    for (CUdevice device : devices) {
+        int node = -1;
+        if (api.device_get_attribute(&node, CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID,
+                                     device) == CUDA_SUCCESS &&
+            node == numa_node)
+            return device;
+    }
+    return -1;
+}
+
 Status NvlinkHostNumaAllocation::Create(
     int numa_node, size_t requested_length, size_t required_va_alignment,
     std::unique_ptr<NvlinkHostNumaAllocation>& allocation) {
@@ -298,6 +415,10 @@ Status NvlinkHostNumaAllocation::CreateWithDriverApi(
     if (!api.mem_unmap) return missingDriverFunction("cuMemUnmap");
     if (!api.mem_address_free) return missingDriverFunction("cuMemAddressFree");
     if (!api.mem_release) return missingDriverFunction("cuMemRelease");
+    if (!api.device_primary_ctx_retain)
+        return missingDriverFunction("cuDevicePrimaryCtxRetain");
+    if (!api.device_primary_ctx_release)
+        return missingDriverFunction("cuDevicePrimaryCtxRelease");
 
     std::vector<CUdevice> visible_devices;
     Status status =
@@ -361,10 +482,32 @@ Status NvlinkHostNumaAllocation::CreateWithDriverApi(
         return cause;
     };
 
+    // When a peer imports the Fabric handle, the driver routes the mapping
+    // through a GPU of this process that sits on the memory's socket, if the
+    // process holds a context on one; otherwise through whichever GPU it has,
+    // and every access then also crosses the host's CPU-to-CPU link at less
+    // than half the rate. Keep such a context alive for as long as the
+    // allocation can be imported.
+    const CUdevice local_gpu = GpuLocalToNode(numa_node, api, visible_devices);
+    if (local_gpu >= 0) {
+        CUcontext context = nullptr;
+        CUresult result = api.device_primary_ctx_retain(&context, local_gpu);
+        if (result != CUDA_SUCCESS)
+            return cudaFailure("cuDevicePrimaryCtxRetain", result);
+        owner->local_gpu_ = local_gpu;
+        owner->context_retained_ = true;
+    }
+
+    if (api.make_host_numa_pages_free) {
+        Status pages = api.make_host_numa_pages_free(numa_node, length);
+        if (!pages.ok()) return rollback(pages);
+    }
+
     CUmemAllocationProp prop = hostNumaProp(numa_node);
     CUmemGenericAllocationHandle handle;
     CUresult result = api.mem_create(&handle, length, &prop, 0);
-    if (result != CUDA_SUCCESS) return cudaFailure("cuMemCreate", result);
+    if (result != CUDA_SUCCESS)
+        return rollback(cudaFailure("cuMemCreate", result));
     owner->allocation_handle_ = static_cast<uint64_t>(handle);
     owner->handle_owned_ = true;
 
@@ -440,6 +583,13 @@ Status NvlinkHostNumaAllocation::Release() {
         if (result != CUDA_SUCCESS) return cudaFailure("cuMemRelease", result);
         handle_owned_ = false;
         allocation_handle_ = 0;
+    }
+    if (context_retained_) {
+        CUresult result = driver_api_.device_primary_ctx_release(local_gpu_);
+        if (result != CUDA_SUCCESS)
+            return cudaFailure("cuDevicePrimaryCtxRelease", result);
+        context_retained_ = false;
+        local_gpu_ = -1;
     }
     length_ = 0;
     numa_node_ = -1;

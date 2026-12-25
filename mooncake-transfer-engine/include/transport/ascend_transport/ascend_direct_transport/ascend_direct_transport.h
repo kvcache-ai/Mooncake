@@ -31,6 +31,50 @@
 namespace mooncake {
 class TransferMetadata;
 
+// Thread-local vector buffer pool for AscendDirectTransport
+// TransferTask::slice_list. Reuses empty std::vector<Transport::Slice*> backing
+// buffers across batches so single-slice tasks avoid per-task malloc/free
+// without changing TransferTask layout in transport.h.
+class AscendSlicePool {
+   public:
+    static constexpr size_t kMaxCapacity = 65536;
+    static constexpr size_t kMaxCachedVecCapacity = 4;
+
+    AscendSlicePool() = default;
+    ~AscendSlicePool() = default;
+
+    AscendSlicePool(const AscendSlicePool&) = delete;
+    AscendSlicePool& operator=(const AscendSlicePool&) = delete;
+
+    // Defined out-of-line in ascend_direct_transport.cpp so libtransfer_engine
+    // (MultiTransport::tryFreeBatchID) and ascend_transport share one
+    // thread-local instance across DSO boundaries.
+    static AscendSlicePool& get();
+
+    void acquireSliceList(std::vector<Transport::Slice*>& dst) noexcept {
+        if (dst.capacity() == 0 && !free_slice_lists_.empty()) {
+            dst = std::move(free_slice_lists_.back());
+            free_slice_lists_.pop_back();
+        }
+    }
+
+    void recycleSliceList(std::vector<Transport::Slice*>& src) noexcept {
+        src.clear();
+        const size_t cap = src.capacity();
+        if (cap > 0 && cap <= kMaxCachedVecCapacity &&
+            free_slice_lists_.size() < kMaxCapacity) {
+            try {
+                free_slice_lists_.push_back(std::move(src));
+            } catch (...) {
+                // OOM on pool vector growth: leave src to be freed normally.
+            }
+        }
+    }
+
+   private:
+    std::vector<std::vector<Transport::Slice*>> free_slice_lists_;
+};
+
 class AscendDirectTransport : public Transport {
    public:
     using BufferDesc = TransferMetadata::BufferDesc;
@@ -41,6 +85,8 @@ class AscendDirectTransport : public Transport {
 
     ~AscendDirectTransport() override;
 
+    // In agent mode, bound callers use their current engine. Context-less
+    // callers resolve each local buffer from its registration.
     Status submitTransfer(BatchID batch_id,
                           const std::vector<TransferRequest>& entries) override;
 
@@ -55,6 +101,8 @@ class AscendDirectTransport : public Transport {
                 std::shared_ptr<Topology> topo) override;
 
     const char* getName() const override { return "ascend_direct"; }
+
+    int disconnectAllPeers();
 
     int registerLocalMemory(void* addr, size_t length,
                             const std::string& location, bool remote_accessible,
@@ -71,6 +119,9 @@ class AscendDirectTransport : public Transport {
 
    private:
     int allocateLocalSegmentID();
+    int32_t resolveLocalEngine(const TransferRequest& request,
+                               const SegmentDesc* local_desc,
+                               bool use_range_index) const;
 
     // Add one engine to segment desc
     int addEngineToSegmentDesc(int32_t device_id, aclrtContext context,
@@ -86,6 +137,8 @@ class AscendDirectTransport : public Transport {
     // client owns all devices) instead of using the single current-device
     // context.
     bool agent_mode_{false};
+    bool pairwise_{false};
+    bool dual_engine_{false};
     bool roce_mode_{false};
     // Whether this TE uses Ascend fabric memory (host mem for Store, e.g. RoCE
     // D2H/H2D). Captured once at install time from globalConfig() and gated on

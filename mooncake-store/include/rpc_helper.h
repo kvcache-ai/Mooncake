@@ -1,5 +1,6 @@
 #pragma once
 
+#include <ylt/coro_rpc/impl/errno.h>
 #include <ylt/struct_json/json_writer.h>
 
 #include <string_view>
@@ -11,6 +12,29 @@
 #include "common/scoped_vlog_timer.h"
 
 namespace mooncake {
+
+/**
+ * @brief Map a coro_rpc client error code to a Store ErrorCode.
+ *
+ * Separates deterministic peer-version mismatches (RPC_NOT_SUPPORTED for an
+ * unregistered method, RPC_INCOMPATIBLE for argument/result layout mismatch)
+ * and request deadlines (RPC_TIMEOUT) from generic transport failures
+ * (RPC_FAIL).
+ */
+inline constexpr ErrorCode map_coro_rpc_error(
+    coro_rpc::err_code code) noexcept {
+    switch (code.ec) {
+        case coro_rpc::errc::timed_out:
+            return ErrorCode::RPC_TIMEOUT;
+        case coro_rpc::errc::function_not_registered:
+            return ErrorCode::RPC_NOT_SUPPORTED;
+        case coro_rpc::errc::invalid_rpc_arguments:
+        case coro_rpc::errc::invalid_rpc_result:
+            return ErrorCode::RPC_INCOMPATIBLE;
+        default:
+            return ErrorCode::RPC_FAIL;
+    }
+}
 
 template <typename T>
 struct is_tl_expected : std::false_type {};

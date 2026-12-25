@@ -34,9 +34,55 @@
 #include "tent/common/config.h"
 #include "tent/platform/xpu.h"
 #include "tent/runtime/transfer_engine_impl.h"
+#include "tent/transfer_engine.h"
 #include "tent/transport/xpu/xpu_transport.h"
 
 namespace mooncake {
+class CountingXpuTransport : public tent::Transport {
+   public:
+    explicit CountingXpuTransport(std::shared_ptr<tent::Transport> delegate)
+        : delegate_(std::move(delegate)) {
+        caps = delegate_->capabilities();
+    }
+    tent::Status quiesce() override { return delegate_->quiesce(); }
+    tent::Status uninstall() override { return delegate_->uninstall(); }
+    tent::Status allocateSubBatch(SubBatchRef& batch, size_t size) override {
+        return delegate_->allocateSubBatch(batch, size);
+    }
+    tent::Status freeSubBatch(SubBatchRef& batch) override {
+        return delegate_->freeSubBatch(batch);
+    }
+    tent::Status submitTransferTasks(
+        SubBatchRef batch,
+        const std::vector<tent::Request>& requests) override {
+        submitted_requests.fetch_add(requests.size(),
+                                     std::memory_order_relaxed);
+        return delegate_->submitTransferTasks(batch, requests);
+    }
+    tent::Status getTransferStatus(SubBatchRef batch, int id,
+                                   tent::TransferStatus& status) override {
+        return delegate_->getTransferStatus(batch, id, status);
+    }
+    tent::Status addMemoryBuffer(tent::BufferDesc& desc,
+                                 const tent::MemoryOptions& options) override {
+        return delegate_->addMemoryBuffer(desc, options);
+    }
+    tent::Status removeMemoryBuffer(tent::BufferDesc& desc) override {
+        return delegate_->removeMemoryBuffer(desc);
+    }
+    bool tracksLocalBuffer(const tent::BufferDesc& desc) const override {
+        return delegate_->tracksLocalBuffer(desc);
+    }
+    bool supportsParallelBatchSubmit() const override {
+        return delegate_->supportsParallelBatchSubmit();
+    }
+    const char* getName() const override { return delegate_->getName(); }
+    std::atomic<size_t> submitted_requests{0};
+
+   private:
+    std::shared_ptr<tent::Transport> delegate_;
+};
+
 // Report one completed device copy as failed, so ProxyManager has to retry
 // orchestration. The underlying copy is synchronous and no I/O is abandoned.
 class FailOnceXpuTransport : public tent::Transport {
@@ -93,6 +139,13 @@ class TransferEngineImplTestPeer {
                                          const tent::Request& request,
                                          int index) {
         return engine.resolveTransport(request, index);
+    }
+    static std::shared_ptr<CountingXpuTransport> countXpuCopies(
+        tent::TransferEngineImpl& engine) {
+        auto wrapped = std::make_shared<CountingXpuTransport>(
+            engine.transport_list_[tent::XPU]);
+        engine.swapTransportForTest(tent::XPU, wrapped);
+        return wrapped;
     }
     // A private copy of the engine's cached descriptor of segment `id`.
     static std::shared_ptr<tent::SegmentDesc> snapshot(
@@ -205,7 +258,8 @@ class XpuEngineTest : public ::testing::TestWithParam<Params> {
         opts.location = location;
         ASSERT_TRUE(engine.allocateLocalMemory(out, kLength, opts).ok());
         ASSERT_NE(*out, nullptr);
-        opts.type = registration;
+        EXPECT_EQ(opts.type, UNSPEC);
+        if (registration != UNSPEC) opts.type = registration;
         ASSERT_TRUE(engine.registerLocalMemory({*out}, {kLength}, opts).ok());
         EXPECT_EQ(TransferEngineImplTestPeer::hasXpuTag(engine, *out),
                   &engine != a_.get() || local_xpu_);
@@ -285,6 +339,31 @@ TEST_P(XpuEngineTest, DefaultRegistrationSelectsLocalXpuCopy) {
     auto route = TransferEngineImplTestPeer::route(*a_, request);
     EXPECT_EQ(route.transport, XPU);
     EXPECT_TRUE(route.staging_params.empty());
+}
+
+// The generic allocator chosen for an unspecified host or XPU allocation does
+// not limit its registration (or mutate opts.type on failure): both buffers
+// still carry XpuTransport for copies and staging.
+TEST_P(XpuEngineTest, DefaultAllocationRegistersEveryTransport) {
+    MemoryOptions bad_opts;
+    bad_opts.location = "xpu:invalid";
+    void* bad_device = nullptr;
+    EXPECT_FALSE(a_->allocateLocalMemory(&bad_device, kLength, bad_opts).ok());
+    EXPECT_EQ(bad_opts.type, UNSPEC);
+
+    for (const char* location : {"cpu:0", "xpu:0"}) {
+        SCOPED_TRACE(location);
+        MemoryOptions opts;
+        opts.location = location;
+        void* buffer = nullptr;
+        ASSERT_TRUE(a_->allocateLocalMemory(&buffer, kLength, opts).ok());
+        EXPECT_EQ(opts.type, UNSPEC);
+        ASSERT_TRUE(a_->registerLocalMemory({buffer}, {kLength}, opts).ok());
+        EXPECT_EQ(TransferEngineImplTestPeer::hasXpuTag(*a_, buffer),
+                  local_xpu_);
+        EXPECT_TRUE(a_->unregisterLocalMemory(buffer, kLength).ok());
+        EXPECT_TRUE(a_->freeLocalMemory(buffer).ok());
+    }
 }
 
 // A process-local VRAM->VRAM request routes to XpuTransport (gpu_to_gpu) with
@@ -413,6 +492,151 @@ TEST_P(XpuEngineTest, DisabledXpuTransportRoutesByCapability) {
     ASSERT_NO_FATAL_FAILURE(transfer("xpu:0", "cpu:0", Request::READ));
 }
 
+// DirectRouteCache caches non-staged routes keyed by (source_key, target_key).
+// An unregistered XPU source (source_key == nullopt) sharing a batch and peer
+// target buffer with a direct host->host request must still stage rather than
+// hit a cached unstaged route (which HP TCP would reject).
+TEST_P(XpuEngineTest, MixedBatchStagesUnregisteredXpuSource) {
+    constexpr size_t kHalf = 4096;
+    void *reg_host = nullptr, *peer_host = nullptr, *unreg_xpu = nullptr;
+    ASSERT_NO_FATAL_FAILURE(allocate(*a_, "cpu:0", &reg_host));
+    ASSERT_NO_FATAL_FAILURE(allocate(*b_, "cpu:0", &peer_host));
+    MemoryOptions xpu_opts;
+    xpu_opts.location = "xpu:0";
+    ASSERT_TRUE(a_->allocateLocalMemory(&unreg_xpu, kHalf, xpu_opts).ok());
+    ASSERT_NE(unreg_xpu, nullptr);
+
+    std::vector<uint8_t> host_seed(kHalf, 0x33), xpu_seed(kHalf, 0x77),
+        zero(2 * kHalf, 0), readback(2 * kHalf, 0);
+    auto& platform = Platform::getLoader();
+    ASSERT_TRUE(platform.copy(reg_host, host_seed.data(), kHalf).ok());
+    ASSERT_TRUE(platform.copy(unreg_xpu, xpu_seed.data(), kHalf).ok());
+    ASSERT_TRUE(platform.copy(peer_host, zero.data(), 2 * kHalf).ok());
+
+    SegmentID target_id = 0;
+    ASSERT_TRUE(a_->openSegment(target_id, b_->getSegmentName()).ok());
+    Request r0{}, r1{};
+    r0.opcode = r1.opcode = Request::WRITE;
+    r0.target_id = r1.target_id = target_id;
+    r0.source = reg_host;
+    r0.target_offset = reinterpret_cast<uint64_t>(peer_host);
+    r0.length = kHalf;
+    r1.source = unreg_xpu;
+    r1.target_offset = reinterpret_cast<uint64_t>(peer_host) + kHalf;
+    r1.length = kHalf;
+
+    auto batch = a_->allocateBatch(2);
+    ASSERT_NE(batch, 0u);
+    batches_.push_back({a_.get(), batch});
+    ASSERT_TRUE(a_->submitTransfer(batch, {r0, r1}).ok());
+    auto status = wait(batch);
+    ASSERT_EQ(status.s, COMPLETED);
+    EXPECT_EQ(status.transferred_bytes, 2 * kHalf);
+    ASSERT_TRUE(platform.copy(readback.data(), peer_host, 2 * kHalf).ok());
+    EXPECT_TRUE(std::equal(readback.begin(), readback.begin() + kHalf,
+                           host_seed.begin()));
+    EXPECT_TRUE(
+        std::equal(readback.begin() + kHalf, readback.end(), xpu_seed.begin()));
+}
+
+TEST_P(XpuEngineTest, NetworkPolicyAndForceTcpKeepLocalCopiesOnXpuTransport) {
+    const bool hp_tcp = std::get<0>(GetParam());
+    const bool legacy = std::get<1>(GetParam());
+    const bool runtime_queue = std::get<2>(GetParam());
+
+    auto c = config();
+    if (legacy) {
+        // Legacy mode exercises `force_tcp` (protocol="tcp" / MC_FORCE_TCP=1),
+        // which delegates through TransportSelector even when legacy selection
+        // is enabled.
+        ConfigHelper::forceTcp(*c);
+        c->set("use_legacy_transport_selection", true);
+        c->set("enable_runtime_queue", runtime_queue);
+    } else {
+        // Selector mode exercises both `force_tcp` (on the TCP instances) and
+        // a network-only policy that omits `"xpu"` (on both TCP and HP_TCP).
+        if (!hp_tcp) ConfigHelper::forceTcp(*c);
+        const std::string net = hp_tcp ? "hp_tcp" : "tcp";
+        c->set("policy", json::parse(R"([{"name":"net_only",
+            "segment_type":"memory","transports":[")" +
+                                     net + R"("]}])"));
+    }
+
+    a_ = std::make_unique<TransferEngineImpl>(c);
+    b_ = std::make_unique<TransferEngineImpl>(c);
+    ASSERT_TRUE(a_->available());
+    ASSERT_TRUE(b_->available());
+    auto count_a = TransferEngineImplTestPeer::countXpuCopies(*a_);
+    auto count_b = TransferEngineImplTestPeer::countXpuCopies(*b_);
+
+    // 1. Local segment XPU<->DRAM copy stays on XpuTransport, never TCP RPC.
+    void *local_dev = nullptr, *local_host = nullptr;
+    ASSERT_NO_FATAL_FAILURE(allocate(*a_, "xpu:0", &local_dev));
+    ASSERT_NO_FATAL_FAILURE(allocate(*a_, "cpu:0", &local_host));
+    Request local_req{};
+    local_req.opcode = Request::WRITE;
+    local_req.source = local_dev;
+    local_req.target_id = LOCAL_SEGMENT_ID;
+    local_req.target_offset = reinterpret_cast<uint64_t>(local_host);
+    local_req.length = 4096;
+    EXPECT_EQ(TransferEngineImplTestPeer::route(*a_, local_req).transport, XPU);
+
+    std::vector<uint8_t> small_seed(4096, 0x4D), small_out(4096, 0);
+    auto& platform = Platform::getLoader();
+    ASSERT_TRUE(platform.copy(local_dev, small_seed.data(), 4096).ok());
+    ASSERT_TRUE(platform.copy(local_host, small_out.data(), 4096).ok());
+    auto local_batch = a_->allocateBatch(1);
+    ASSERT_NE(local_batch, 0u);
+    batches_.push_back({a_.get(), local_batch});
+    ASSERT_TRUE(a_->submitTransfer(local_batch, {local_req}).ok());
+    ASSERT_EQ(wait(local_batch).s, COMPLETED);
+    ASSERT_TRUE(platform.copy(small_out.data(), local_host, 4096).ok());
+    EXPECT_EQ(small_out, small_seed);
+    EXPECT_EQ(count_a->submitted_requests.load(), 1u);
+
+    // 2. Staged peer XPU<->XPU transfers carry the network hop on TCP/HP_TCP
+    // while keeping every local stage copy on XpuTransport.
+    const TransportType expected_net = (legacy || !hp_tcp) ? TCP : HP_TCP;
+    void* peer_dev = nullptr;
+    ASSERT_NO_FATAL_FAILURE(allocate(*b_, "xpu:0", &peer_dev));
+    SegmentID peer_id = 0;
+    ASSERT_TRUE(a_->openSegment(peer_id, b_->getSegmentName()).ok());
+
+    for (auto opcode : {Request::WRITE, Request::READ}) {
+        const size_t before_a = count_a->submitted_requests.load();
+        const size_t before_b = count_b->submitted_requests.load();
+        std::vector<uint8_t> seed(kLength), zero(kLength, 0), readback(kLength);
+        for (size_t i = 0; i < kLength; ++i)
+            seed[i] = static_cast<uint8_t>((i * 17 + opcode) % 251);
+        void* writer = opcode == Request::WRITE ? local_dev : peer_dev;
+        void* reader = opcode == Request::WRITE ? peer_dev : local_dev;
+        ASSERT_TRUE(platform.copy(writer, seed.data(), kLength).ok());
+        ASSERT_TRUE(platform.copy(reader, zero.data(), kLength).ok());
+
+        Request req{};
+        req.opcode = opcode;
+        req.source = local_dev;
+        req.target_id = peer_id;
+        req.target_offset = reinterpret_cast<uint64_t>(peer_dev);
+        req.length = kLength;
+        auto route = TransferEngineImplTestPeer::route(*a_, req);
+        ASSERT_EQ(route.transport, expected_net);
+        ASSERT_EQ(route.staging_params.size(), 3u);
+
+        auto batch = a_->allocateBatch(1);
+        ASSERT_NE(batch, 0u);
+        batches_.push_back({a_.get(), batch});
+        ASSERT_TRUE(a_->submitTransfer(batch, {req}).ok());
+        auto status = wait(batch);
+        ASSERT_EQ(status.s, COMPLETED);
+        ASSERT_TRUE(platform.copy(readback.data(), reader, kLength).ok());
+        EXPECT_EQ(readback, seed);
+        // kLength spans 2 chunks (4 MiB + 4 KiB) on both ends.
+        EXPECT_GE(count_a->submitted_requests.load() - before_a, 2u);
+        EXPECT_GE(count_b->submitted_requests.load() - before_b, 2u);
+    }
+}
+
 INSTANTIATE_TEST_SUITE_P(NetworkAndDispatchModes, XpuEngineTest,
                          ::testing::Combine(::testing::Bool(),
                                             ::testing::Bool(),
@@ -486,9 +710,7 @@ class XpuIpcEngineTest
         opts.location = location;
         ASSERT_TRUE(engine.allocateLocalMemory(out, kLength, opts).ok());
         ASSERT_NE(*out, nullptr);
-        // allocateLocalMemory picks a concrete transport in opts.type; register
-        // with every transport so the buffer carries the XPU tag and handle.
-        opts.type = UNSPEC;
+        EXPECT_EQ(opts.type, UNSPEC);
         ASSERT_TRUE(engine.registerLocalMemory({*out}, {kLength}, opts).ok());
         EXPECT_TRUE(TransferEngineImplTestPeer::hasXpuTag(engine, *out));
     }
@@ -991,10 +1213,10 @@ TEST_P(XpuDirectRdmaTest, HostOnlyPolicyKeepsStaging) {
     auto c = config();
     c->set("transports/tcp/enable", false);
     c->set("transports/hp_tcp/enable", true);
-    // The peer hop may only use HP TCP (XPU is local-segment only); the local
-    // stage hop still needs the XPU copy transport.
+    // The policy names only the DRAM network transport; TransportSelector
+    // still keeps XpuTransport for the local VRAM<->host stage hop.
     c->set("policy", json::parse(R"([{"name":"host_only",
-        "segment_type":"memory","transports":["hp_tcp","xpu"]}])"));
+        "segment_type":"memory","transports":["hp_tcp"]}])"));
     auto initiator = std::make_unique<TransferEngineImpl>(c);
     ASSERT_TRUE(initiator->available());
     void *local = nullptr, *peer = nullptr;
@@ -1160,6 +1382,157 @@ TEST_P(XpuIoUringFileTest, DeviceReadReturnsFileContents) {
 }
 
 INSTANTIATE_TEST_SUITE_P(SelectionModes, XpuIoUringFileTest, ::testing::Bool());
+
+// Parallel batch submission (MC_BATCH_SUBMIT_THREADS > 0) shards independent
+// descriptors across worker threads that have no caller-thread state. Exercise
+// both process-local XpuTransport copies and same-host peer copies (XPU IPC on
+// Level Zero GPUs, staged TCP on CPU fallback runtimes).
+class XpuParallelBatchSubmitTest : public ::testing::Test {
+   protected:
+    struct ScopedEnv {
+        const char* name;
+        std::optional<std::string> previous;
+        ScopedEnv(const char* key, const char* value) : name(key) {
+            if (const char* cur = std::getenv(key)) previous = cur;
+            setenv(key, value, 1);
+        }
+        ~ScopedEnv() {
+            if (previous)
+                setenv(name, previous->c_str(), 1);
+            else
+                unsetenv(name);
+        }
+    };
+
+    static std::shared_ptr<Config> makeConfig() {
+        auto c = std::make_shared<Config>();
+        c->set("metadata_type", "p2p");
+        c->set("metadata_servers", "");
+        c->set("rpc_server_hostname", "127.0.0.1");
+        c->set("rpc_server_port", "0");
+        c->set("log_level", "warning");
+        c->set("transports/tcp/enable", true);
+        c->set("transports/hp_tcp/enable", false);
+        c->set("transports/rdma/enable", false);
+        c->set("transports/shm/enable", false);
+        c->set("transports/io_uring/enable", false);
+        c->set("transports/mpcomm/enable", false);
+        c->set("transports/xpu/enable", true);
+        return c;
+    }
+
+    void SetUp() override {
+        auto& platform = Platform::getLoader(makeConfig());
+        MemoryOptions opts;
+        opts.location = "xpu:0";
+        void* probe = nullptr;
+        if (!platform.allocate(&probe, 4096, opts).ok())
+            GTEST_SKIP() << "No SYCL device available";
+        ASSERT_TRUE(platform.free(probe, 4096).ok());
+
+        ScopedEnv threads("MC_BATCH_SUBMIT_THREADS", "4");
+        ScopedEnv min_size("MC_BATCH_SUBMIT_MIN_SIZE", "1");
+        initiator_ = std::make_unique<TransferEngine>(makeConfig());
+        peer_ = std::make_unique<TransferEngine>(makeConfig());
+        ASSERT_TRUE(initiator_->available());
+        ASSERT_TRUE(peer_->available());
+    }
+
+    void TearDown() override {
+        // Release initiator first so any IPC imports drop before peer frees.
+        initiator_.reset();
+        peer_.reset();
+    }
+
+    void allocateRegistered(TransferEngine& engine, void** out, size_t bytes) {
+        MemoryOptions opts;
+        opts.location = "xpu:0";
+        ASSERT_TRUE(engine.allocateLocalMemory(out, bytes, opts).ok());
+        ASSERT_NE(*out, nullptr);
+        EXPECT_EQ(opts.type, UNSPEC);
+        ASSERT_TRUE(engine.registerLocalMemory({*out}, {bytes}, opts).ok());
+    }
+
+    void verifyStridedRoundTrip(TransferEngine& target_engine,
+                                SegmentID target_id) {
+        constexpr size_t kCount = 17;  // non-divisible across 4 workers
+        constexpr size_t kChunk = 8192;
+        constexpr size_t kStride = 2 * kChunk;  // non-contiguous descriptors
+        constexpr size_t kTotal = kCount * kStride;
+
+        void *local = nullptr, *remote = nullptr;
+        ASSERT_NO_FATAL_FAILURE(
+            allocateRegistered(*initiator_, &local, kTotal));
+        ASSERT_NO_FATAL_FAILURE(
+            allocateRegistered(target_engine, &remote, kTotal));
+
+        ASSERT_TRUE(initiator_->isBatchSubmitEligible(kCount));
+        ASSERT_TRUE(initiator_->supportsParallelBatchSubmit(target_id));
+
+        auto& platform = Platform::getLoader();
+        for (auto opcode : {Request::WRITE, Request::READ}) {
+            std::vector<uint8_t> seed(kTotal), sentinel(kTotal, 0x5A),
+                readback(kTotal, 0);
+            for (size_t i = 0; i < kTotal; ++i)
+                seed[i] = static_cast<uint8_t>((i * 29 + opcode) % 251);
+
+            void* writer = opcode == Request::WRITE ? local : remote;
+            void* reader = opcode == Request::WRITE ? remote : local;
+            ASSERT_TRUE(platform.copy(writer, seed.data(), kTotal).ok());
+            ASSERT_TRUE(platform.copy(reader, sentinel.data(), kTotal).ok());
+
+            std::vector<uint64_t> sources(kCount), destinations(kCount),
+                lengths(kCount, kChunk);
+            for (size_t i = 0; i < kCount; ++i) {
+                sources[i] = reinterpret_cast<uintptr_t>(
+                    static_cast<uint8_t*>(local) + i * kStride);
+                destinations[i] = reinterpret_cast<uintptr_t>(
+                    static_cast<uint8_t*>(remote) + i * kStride);
+            }
+            std::vector<uint8_t> states(kCount, 255);
+            auto status = initiator_->transferSyncArrays(sources, destinations,
+                                                         lengths, target_id,
+                                                         opcode, states, 15000);
+            ASSERT_TRUE(status.ok()) << status.ToString();
+            EXPECT_EQ(states, std::vector<uint8_t>(
+                                  kCount, static_cast<uint8_t>(COMPLETED)));
+
+            ASSERT_TRUE(platform.copy(readback.data(), reader, kTotal).ok());
+            for (size_t i = 0; i < kCount; ++i) {
+                const size_t base = i * kStride;
+                EXPECT_TRUE(std::equal(readback.begin() + base,
+                                       readback.begin() + base + kChunk,
+                                       seed.begin() + base))
+                    << "mismatch in chunk " << i << " opcode=" << opcode;
+                EXPECT_TRUE(std::all_of(readback.begin() + base + kChunk,
+                                        readback.begin() + base + kStride,
+                                        [](uint8_t b) { return b == 0x5A; }))
+                    << "gap overwritten in chunk " << i << " opcode=" << opcode;
+            }
+        }
+
+        EXPECT_TRUE(initiator_->unregisterLocalMemory(local, kTotal).ok());
+        EXPECT_TRUE(initiator_->freeLocalMemory(local).ok());
+        EXPECT_TRUE(target_engine.unregisterLocalMemory(remote, kTotal).ok());
+        EXPECT_TRUE(target_engine.freeLocalMemory(remote).ok());
+    }
+
+    std::unique_ptr<TransferEngine> initiator_;
+    std::unique_ptr<TransferEngine> peer_;
+};
+
+TEST_F(XpuParallelBatchSubmitTest, LocalSegmentNonContiguousReadAndWrite) {
+    ASSERT_NO_FATAL_FAILURE(
+        verifyStridedRoundTrip(*initiator_, LOCAL_SEGMENT_ID));
+}
+
+TEST_F(XpuParallelBatchSubmitTest, SameHostPeerNonContiguousReadAndWrite) {
+    SegmentID peer_id = 0;
+    ASSERT_TRUE(initiator_->openSegment(peer_id, peer_->getSegmentName()).ok());
+    ASSERT_NO_FATAL_FAILURE(verifyStridedRoundTrip(*peer_, peer_id));
+    EXPECT_TRUE(initiator_->closeSegment(peer_id).ok());
+}
+
 }  // namespace
 }  // namespace tent
 }  // namespace mooncake

@@ -1,16 +1,16 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mooncake_store_client::{
-    record_heartbeat_health, register_debug_evict_all, stable_phase_spread_ms, GetRequest,
+    record_heartbeat_health, register_debug_evict_all, DebugEvictAllResult, GetRequest,
     HealthChannel, HealthUpdate, MooncakeCompatibilityFacade, MultiBufferGetRequest,
-    MultiBufferPutRequest, ObjectRef, OperationTracker, ReadQueryResultCache, ReplicationPolicy,
-    ScratchReservation, StoreClient,
+    MultiBufferPutRequest, ObjectRef, OperationTracker, PutRequest, ReadQueryResultCache,
+    ReplicationPolicy, ScratchReservation, StoreClient,
 };
 use mooncake_store_core::{
     ClientEpoch, ClientLease, ClientLifecycleState, ClientRuntimeId, HandoffKind, HandoffPlan,
@@ -18,7 +18,7 @@ use mooncake_store_core::{
 };
 use parking_lot::Mutex;
 use tokio::runtime::Runtime;
-use tracing::{info, warn};
+use tracing::warn;
 
 use crate::config::CompatTimeoutConfig;
 use crate::dummy_service::pb;
@@ -27,7 +27,6 @@ use crate::shm::{DummyClientId, OwnedMappedRegion};
 
 type RegionKey = (u64, u64, u64);
 type RegionMap = BTreeMap<RegionKey, OwnedMappedRegion>;
-type TrackedKey = (String, String);
 const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 30_000;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -38,6 +37,10 @@ pub struct CompatNamespaceScope {
 }
 
 impl CompatNamespaceScope {
+    fn rpc_scope(&self, tenant: &str) -> CompatObjectScope {
+        CompatObjectScope::from_defaults(self, (!tenant.is_empty()).then(|| tenant.to_owned()))
+    }
+
     pub fn new(
         tenant: impl Into<String>,
         domain: Option<impl Into<String>>,
@@ -85,16 +88,12 @@ impl CompatObjectScope {
         }
     }
 
+    fn namespace(&self) -> NamespaceScope {
+        NamespaceScope::new(&self.tenant, &self.domain, &self.object_set)
+    }
+
     pub(crate) fn cache_namespace(&self) -> String {
-        ObjectKey::from_scope(
-            &NamespaceScope::with_defaults(
-                Some(self.tenant.as_str()),
-                Some(self.domain.as_str()),
-                Some(self.object_set.as_str()),
-            ),
-            "",
-        )
-        .0
+        ObjectKey::from_scope(&self.namespace(), "").0
     }
 }
 
@@ -140,16 +139,6 @@ fn apply_scope_to_multi_buffer_get_request<'a>(
     request
 }
 
-pub(crate) struct DispatcherState {
-    tracked_keys: BTreeSet<TrackedKey>,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-struct HeartbeatHealthState {
-    consecutive_failures: u64,
-    last_success_ms: u64,
-}
-
 struct HeartbeatLoopHandle {
     stop: Arc<AtomicBool>,
     thread: JoinHandle<()>,
@@ -164,14 +153,83 @@ struct HealthPublisher {
     health_timeout: Duration,
     runtime: String,
     executor: Arc<Runtime>,
-    heartbeat_health: Arc<Mutex<HeartbeatHealthState>>,
+    heartbeat_health: Arc<mooncake_store_lifecycle::HeartbeatRecovery>,
+}
+
+// Workers share a StoreClient, but each has its own SHM region. Fan out
+// invalidations without keeping a stopped worker's mapping alive.
+#[derive(Default)]
+struct HotCacheGroup {
+    members: Mutex<Vec<Weak<LocalHotCache>>>,
+}
+
+impl HotCacheGroup {
+    fn register(&self, cache: &Arc<LocalHotCache>) {
+        let mut members = self.members.lock();
+        members.retain(|member| member.strong_count() != 0);
+        members.push(Arc::downgrade(cache));
+    }
+
+    fn live(&self) -> Vec<Arc<LocalHotCache>> {
+        let mut caches = Vec::new();
+        self.members.lock().retain(|member| {
+            if let Some(cache) = member.upgrade() {
+                caches.push(cache);
+                true
+            } else {
+                false
+            }
+        });
+        caches
+    }
+
+    fn invalidate_keys(
+        &self,
+        defaults: &CompatNamespaceScope,
+        tenant: Option<String>,
+        keys: impl ExactSizeIterator<Item = String>,
+    ) {
+        if keys.len() == 0 {
+            return;
+        }
+        let caches = self.live();
+        if caches.is_empty() {
+            return;
+        }
+        let namespace = CompatObjectScope::from_defaults(defaults, tenant).cache_namespace();
+        for key in keys {
+            let key = HotCacheKey::new(namespace.clone(), key);
+            for cache in &caches {
+                cache.invalidate(&key);
+            }
+        }
+    }
+
+    fn invalidate(&self, scope: &CompatObjectScope, key: &str) {
+        let caches = self.live();
+        if caches.is_empty() {
+            return;
+        }
+        let key = HotCacheKey::new(scope.cache_namespace(), key);
+        for cache in caches {
+            cache.invalidate(&key);
+        }
+    }
+
+    fn evict_all(&self, client: &StoreClient) -> Result<DebugEvictAllResult, StoreError> {
+        let result = client.debug_evict_all()?;
+        // Even a partial eviction can remove replicas from any tenant.
+        for cache in self.live() {
+            cache.clear();
+        }
+        Ok(result)
+    }
 }
 
 pub struct StoreDispatcher {
     client: Arc<StoreClient>,
     health: Arc<HealthChannel>,
     regions: Arc<Mutex<RegionMap>>,
-    state: Arc<Mutex<DispatcherState>>,
     closed: Arc<AtomicBool>,
     health_inflight: Arc<AtomicBool>,
     heartbeat_loop: Arc<Mutex<Option<HeartbeatLoopHandle>>>,
@@ -181,8 +239,9 @@ pub struct StoreDispatcher {
     health_timeout: Duration,
     runtime: String,
     executor: Arc<Runtime>,
-    heartbeat_health: Arc<Mutex<HeartbeatHealthState>>,
+    heartbeat_health: Arc<mooncake_store_lifecycle::HeartbeatRecovery>,
     hot_cache: Option<Arc<LocalHotCache>>,
+    cache_group: Arc<HotCacheGroup>,
     #[cfg_attr(not(test), allow(dead_code))]
     compat_scope: String,
     default_scope: CompatNamespaceScope,
@@ -247,6 +306,7 @@ impl StoreDispatcher {
     ) -> Result<Self, StoreError> {
         Self::new_with_shared_client(
             Arc::new(client),
+            Arc::default(),
             timeouts,
             compat_scope.into(),
             default_scope,
@@ -259,6 +319,7 @@ impl StoreDispatcher {
     ) -> Result<Self, StoreError> {
         Self::new_with_shared_client(
             self.client.clone(),
+            self.cache_group.clone(),
             CompatTimeoutConfig {
                 request_timeout: self.request_timeout,
                 startup_timeout_override: self.registration_timeout_override,
@@ -273,6 +334,7 @@ impl StoreDispatcher {
 
     fn new_with_shared_client(
         client: Arc<StoreClient>,
+        cache_group: Arc<HotCacheGroup>,
         timeouts: CompatTimeoutConfig,
         compat_scope: String,
         default_scope: CompatNamespaceScope,
@@ -282,8 +344,12 @@ impl StoreDispatcher {
         let runtime = client.runtime_id().to_string();
         let health = Arc::new(client.health_channel());
         let hot_cache = LocalHotCache::from_env()?.map(Arc::new);
+        if let Some(cache) = &hot_cache {
+            cache_group.register(cache);
+        }
         let evict_client = client.clone();
-        register_debug_evict_all(Arc::new(move || evict_client.debug_evict_all()));
+        let evict_caches = cache_group.clone();
+        register_debug_evict_all(Arc::new(move || evict_caches.evict_all(&evict_client)));
         let executor = Arc::new(Runtime::new().map_err(|error| {
             StoreError::Transport(format!("dispatcher runtime should initialize: {error}"))
         })?);
@@ -292,9 +358,6 @@ impl StoreDispatcher {
             client,
             health,
             regions: Arc::new(Mutex::new(BTreeMap::new())),
-            state: Arc::new(Mutex::new(DispatcherState {
-                tracked_keys: BTreeSet::new(),
-            })),
             closed: Arc::new(AtomicBool::new(false)),
             health_inflight: Arc::new(AtomicBool::new(false)),
             heartbeat_loop: Arc::new(Mutex::new(None)),
@@ -304,8 +367,9 @@ impl StoreDispatcher {
             health_timeout: timeouts.heartbeat_timeout.max(Duration::from_millis(1)),
             runtime,
             executor,
-            heartbeat_health: Arc::new(Mutex::new(HeartbeatHealthState::default())),
+            heartbeat_health: Arc::default(),
             hot_cache,
+            cache_group,
             compat_scope,
             default_scope,
         })
@@ -321,12 +385,11 @@ impl StoreDispatcher {
             return Ok(());
         }
 
-        let lease_ttl_ms = lease_ttl_ms.max(1);
-        let interval_ms = effective_heartbeat_interval(
+        let schedule = mooncake_store_lifecycle::HeartbeatSchedule::new(
+            &self.runtime,
             requested_interval_ms.unwrap_or(DEFAULT_HEARTBEAT_INTERVAL_MS),
             lease_ttl_ms,
         );
-        let initial_delay_ms = initial_heartbeat_delay_ms(&self.runtime, interval_ms);
         let stop = Arc::new(AtomicBool::new(false));
         let publisher = self.health_publisher();
         let thread_stop = stop.clone();
@@ -334,12 +397,11 @@ impl StoreDispatcher {
         let thread = thread::Builder::new()
             .name(thread_name)
             .spawn(move || {
-                run_heartbeat_loop(
-                    publisher,
-                    thread_stop,
-                    lease_ttl_ms,
-                    interval_ms,
-                    initial_delay_ms,
+                schedule.run(
+                    &publisher.runtime,
+                    &thread_stop,
+                    &publisher.closed,
+                    |expiry| publisher.heartbeat(expiry),
                 );
             })
             .map_err(|error| {
@@ -514,6 +576,20 @@ impl StoreDispatcher {
         self.executor.block_on(self.run_async(f))
     }
 
+    /// Run a synchronous operation while allowing it to borrow its caller's buffers.
+    ///
+    /// The regular `run` path uses a timed blocking task. A timeout returns before that
+    /// task necessarily stops, so it cannot safely carry a borrowed buffer. This path
+    /// executes the closure before returning and is reserved for synchronous callers
+    /// that keep such buffers alive for the duration of the call.
+    pub fn run_borrowed<T, F>(&self, f: F) -> Result<T, StoreError>
+    where
+        F: FnOnce(&StoreClient) -> Result<T, StoreError>,
+    {
+        self.ensure_open()?;
+        f(self.client.as_ref())
+    }
+
     pub(crate) fn run_with_timeout<T, F>(
         &self,
         context: &'static str,
@@ -591,7 +667,7 @@ impl StoreDispatcher {
         &self,
         request: pb::HotCacheAcquireRequest,
     ) -> pb::HotCacheAcquireReply {
-        acquire_hot_cache_reply(self.hot_cache.as_ref(), self.client.as_ref(), request)
+        acquire_hot_cache_reply(self.hot_cache.as_ref(), &self.default_scope, request)
     }
 
     pub(crate) fn batch_acquire_hot_cache(
@@ -602,14 +678,10 @@ impl StoreDispatcher {
             .objects
             .into_iter()
             .map(|object| {
-                acquire_hot_cache_reply(
-                    self.hot_cache.as_ref(),
-                    self.client.as_ref(),
-                    pb::HotCacheAcquireRequest {
-                        key: object.key,
-                        tenant: object.tenant,
-                    },
-                )
+                self.acquire_hot_cache(pb::HotCacheAcquireRequest {
+                    key: object.key,
+                    tenant: object.tenant,
+                })
             })
             .collect();
         pb::BatchHotCacheAcquireReply { items }
@@ -737,7 +809,7 @@ impl StoreDispatcher {
         let scope = self.object_scope(tenant);
         self.run(move |client| {
             let key_refs = keys.iter().map(String::as_str).collect::<Vec<_>>();
-            client.batch_query_read_cache_in_tenant(&scope.tenant, &key_refs)
+            client.batch_query_read_cache_in_scope(&scope.namespace(), &key_refs)
         })
     }
 
@@ -770,36 +842,13 @@ impl StoreDispatcher {
     }
 
     pub fn invalidate_key(&self, key: String, tenant: Option<String>) {
-        let Some(cache) = self.hot_cache.as_ref() else {
-            return;
-        };
-        let scope = self.object_scope(tenant);
-        cache.invalidate(&HotCacheKey::new(scope.cache_namespace(), key));
+        self.cache_group
+            .invalidate_keys(&self.default_scope, tenant, std::iter::once(key));
     }
 
     pub fn invalidate_keys(&self, keys: Vec<String>, tenant: Option<String>) {
-        let Some(cache) = self.hot_cache.as_ref() else {
-            return;
-        };
-        let scope = self.object_scope(tenant);
-        let cache_tenant = scope.cache_namespace();
-        cache.invalidate_many(
-            keys.into_iter()
-                .map(|key| HotCacheKey::new(cache_tenant.clone(), key)),
-        );
-    }
-
-    pub fn untrack_key(&self, key: &str, tenant: Option<&str>) {
-        let scope = self.object_scope(tenant.map(str::to_string));
-        untrack_key(&self.state, &scope.tenant, key);
-    }
-
-    pub fn untrack_keys(&self, keys: &[String], tenant: Option<&str>) {
-        let tenant = self.object_scope(tenant.map(str::to_string)).tenant;
-        let mut state = self.state.lock();
-        for key in keys {
-            state.tracked_keys.remove(&(tenant.clone(), key.clone()));
-        }
+        self.cache_group
+            .invalidate_keys(&self.default_scope, tenant, keys.into_iter());
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -821,15 +870,16 @@ impl StoreDispatcher {
     }
 
     pub async fn put(&self, request: pb::PutRequest) -> Result<i32, StoreError> {
-        let state = self.state.clone();
-        let hot_cache = self.hot_cache.clone();
-        self.run_async(move |client| Ok(execute_put(client, hot_cache.as_ref(), &state, request)))
+        let cache_group = self.cache_group.clone();
+        let scope = self.default_scope.rpc_scope(&request.tenant);
+        self.run_async(move |client| Ok(execute_put(client, &cache_group, scope, request)))
             .await
     }
 
     pub async fn get(&self, request: pb::GetRequest) -> Result<pb::GetReply, StoreError> {
         let hot_cache = self.hot_cache.clone();
-        self.run_async(move |client| Ok(execute_get(client, hot_cache.as_ref(), request)))
+        let scope = self.default_scope.rpc_scope(&request.tenant);
+        self.run_async(move |client| Ok(execute_get(client, hot_cache.as_ref(), scope, request)))
             .await
     }
 
@@ -837,7 +887,8 @@ impl StoreDispatcher {
         &self,
         request: pb::BatchIsExistRequest,
     ) -> Result<Vec<i32>, StoreError> {
-        self.run_async(move |client| Ok(execute_batch_is_exist(client, request)))
+        let defaults = self.default_scope.clone();
+        self.run_async(move |client| Ok(execute_batch_is_exist(client, &defaults, request)))
             .await
     }
 
@@ -846,14 +897,14 @@ impl StoreDispatcher {
         request: pb::BatchPutFromRequest,
     ) -> Result<Vec<i32>, StoreError> {
         let regions = self.regions.clone();
-        let state = self.state.clone();
-        let hot_cache = self.hot_cache.clone();
+        let cache_group = self.cache_group.clone();
+        let scope = self.default_scope.rpc_scope(&request.tenant);
         self.run_async(move |client| {
             Ok(execute_batch_put_from(
                 client,
-                hot_cache.as_ref(),
+                &cache_group,
+                scope,
                 &regions,
-                &state,
                 request,
             ))
         })
@@ -865,14 +916,14 @@ impl StoreDispatcher {
         request: pb::BatchPutFromMultiBuffersRequest,
     ) -> Result<Vec<i32>, StoreError> {
         let regions = self.regions.clone();
-        let state = self.state.clone();
-        let hot_cache = self.hot_cache.clone();
+        let cache_group = self.cache_group.clone();
+        let scope = self.default_scope.rpc_scope(&request.tenant);
         self.run_async(move |client| {
             Ok(execute_batch_put_from_multi_buffers(
                 client,
-                hot_cache.as_ref(),
+                &cache_group,
+                scope,
                 &regions,
-                &state,
                 request,
             ))
         })
@@ -885,10 +936,12 @@ impl StoreDispatcher {
     ) -> Result<Vec<i64>, StoreError> {
         let regions = self.regions.clone();
         let hot_cache = self.hot_cache.clone();
+        let scope = self.default_scope.rpc_scope(&request.tenant);
         self.run_async(move |client| {
             Ok(execute_batch_get_into(
                 client,
                 hot_cache.as_ref(),
+                scope,
                 &regions,
                 request,
             ))
@@ -902,10 +955,12 @@ impl StoreDispatcher {
     ) -> Result<Vec<i64>, StoreError> {
         let regions = self.regions.clone();
         let hot_cache = self.hot_cache.clone();
+        let scope = self.default_scope.rpc_scope(&request.tenant);
         self.run_async(move |client| {
             Ok(execute_batch_get_into_multi_buffers(
                 client,
                 hot_cache.as_ref(),
+                scope,
                 &regions,
                 request,
             ))
@@ -918,15 +973,26 @@ impl StoreDispatcher {
         request: pb::GetIntoRangesRequest,
     ) -> Result<pb::GetIntoRangesReply, StoreError> {
         let regions = self.regions.clone();
-        self.run_async(move |client| Ok(execute_get_into_ranges_rpc(client, &regions, request)))
-            .await
+        let scope = self.default_scope.rpc_scope(&request.tenant);
+        self.run_async(move |client| {
+            Ok(execute_get_into_ranges_rpc(
+                client, scope, &regions, request,
+            ))
+        })
+        .await
     }
 
     pub async fn remove(&self, request: pb::RemoveRequest) -> Result<i32, StoreError> {
-        let state = self.state.clone();
-        let hot_cache = self.hot_cache.clone();
+        let cache_group = self.cache_group.clone();
+        let scope = self.default_scope.rpc_scope(&request.tenant);
         self.run_async(move |client| {
-            Ok(execute_remove(client, hot_cache.as_ref(), &state, request))
+            Ok(execute_remove(
+                client,
+                &cache_group,
+                &scope,
+                &request.key,
+                request.force,
+            ))
         })
         .await
     }
@@ -935,13 +1001,13 @@ impl StoreDispatcher {
         &self,
         request: pb::BatchRemoveRequest,
     ) -> Result<Vec<i32>, StoreError> {
-        let state = self.state.clone();
-        let hot_cache = self.hot_cache.clone();
+        let cache_group = self.cache_group.clone();
+        let defaults = self.default_scope.clone();
         self.run_async(move |client| {
             Ok(execute_batch_remove(
                 client,
-                hot_cache.as_ref(),
-                &state,
+                &cache_group,
+                &defaults,
                 request,
             ))
         })
@@ -949,17 +1015,19 @@ impl StoreDispatcher {
     }
 
     pub async fn remove_all(&self, force: bool) -> Result<(i32, i64), StoreError> {
-        let state = self.state.clone();
-        let hot_cache = self.hot_cache.clone();
-        self.run_async(move |client| {
-            Ok(execute_remove_all(
-                client,
-                hot_cache.as_ref(),
-                &state,
-                force,
-            ))
-        })
-        .await
+        let cache_group = self.cache_group.clone();
+        self.run_async(move |client| execute_remove_all(client, &cache_group, force))
+            .await
+    }
+
+    pub fn remove_all_blocking(&self, _force: bool) -> Result<(i32, i64), StoreError> {
+        let result = self.debug_evict_all()?;
+        Ok(remove_all_result_status(result.completed, result.evicted))
+    }
+
+    pub fn debug_evict_all(&self) -> Result<DebugEvictAllResult, StoreError> {
+        let cache_group = self.cache_group.clone();
+        self.run(move |client| cache_group.evict_all(client))
     }
 
     pub fn shutdown(&self) {
@@ -1064,54 +1132,28 @@ fn expect_exactly_one<T>(mut items: Vec<T>, operation: &str) -> Result<T, StoreE
 
 impl HealthPublisher {
     fn heartbeat(&self, expires_at_ms: u64) -> Result<(), StoreError> {
-        let heartbeat = self.health.prepare_heartbeat(expires_at_ms);
-        let recovered_from_failures = {
-            let heartbeat = self.heartbeat_health.lock();
-            heartbeat.consecutive_failures > 0
-        };
-        let result = run_health_update(
-            self.closed.as_ref(),
-            self.health_inflight.clone(),
-            self.health_timeout,
-            "heartbeat publish",
-            heartbeat,
-            self.executor.clone(),
-        );
-        match result {
-            Ok(()) => {
-                if recovered_from_failures {
-                    if let Err(error) = self.client.repair_local_metadata_after_heartbeat_recovery()
-                    {
-                        self.record_heartbeat_failure();
-                        return Err(error);
-                    }
-                }
-                self.record_heartbeat_success();
-                Ok(())
-            }
-            Err(error) => {
-                self.record_heartbeat_failure();
-                Err(error)
-            }
-        }
-    }
-
-    fn record_heartbeat_success(&self) {
-        let now_ms = current_time_ms();
-        let mut heartbeat = self.heartbeat_health.lock();
-        heartbeat.consecutive_failures = 0;
-        heartbeat.last_success_ms = now_ms;
-        record_heartbeat_health(&self.runtime, 0, now_ms);
-    }
-
-    fn record_heartbeat_failure(&self) {
-        let mut heartbeat = self.heartbeat_health.lock();
-        heartbeat.consecutive_failures = heartbeat.consecutive_failures.saturating_add(1);
-        record_heartbeat_health(
-            &self.runtime,
-            heartbeat.consecutive_failures,
-            heartbeat.last_success_ms,
-        );
+        let update = self.health.prepare_heartbeat(expires_at_ms);
+        self.heartbeat_health.renew(
+            || {
+                run_health_update(
+                    self.closed.as_ref(),
+                    self.health_inflight.clone(),
+                    self.health_timeout,
+                    "heartbeat publish",
+                    update,
+                    self.executor.clone(),
+                )
+            },
+            || self.client.repair_local_metadata_after_heartbeat_recovery(),
+            current_time_ms,
+            |health| {
+                record_heartbeat_health(
+                    &self.runtime,
+                    health.consecutive_failures,
+                    health.last_success_ms,
+                );
+            },
+        )
     }
 }
 
@@ -1165,23 +1207,40 @@ impl Drop for StoreDispatcher {
     }
 }
 
+fn scoped_put(
+    client: &StoreClient,
+    scope: &CompatObjectScope,
+    key: &str,
+    value: &[u8],
+    policy: Option<ReplicationPolicy>,
+) -> Result<(), StoreError> {
+    let mut request = PutRequest::new(key, value).tenant(scope.tenant());
+    if scope.domain != DEFAULT_DOMAIN {
+        request = request.domain(scope.domain());
+    }
+    if scope.object_set != DEFAULT_OBJECT_SET {
+        request = request.object_set(scope.object_set());
+    }
+    request.policy = policy;
+    client.put_request(&request).map(|_| ())
+}
+
 fn execute_put(
     client: &StoreClient,
-    hot_cache: Option<&Arc<LocalHotCache>>,
-    state: &Arc<Mutex<DispatcherState>>,
+    cache_group: &HotCacheGroup,
+    scope: CompatObjectScope,
     request: pb::PutRequest,
 ) -> i32 {
-    let tenant = normalized_tenant(client, &request.tenant);
-    let policy = proto_policy(&request.replication);
-    let result = match policy.as_ref() {
-        Some(policy) => {
-            client.put_in_tenant_with_policy(&tenant, &request.key, &request.value, policy)
-        }
-        None => client.put_in_tenant(&tenant, &request.key, &request.value),
-    };
-    if result.is_ok() {
-        track_key(state, tenant.clone(), request.key.clone());
-        invalidate_hot_cache(hot_cache, &tenant, &request.key);
+    if scoped_put(
+        client,
+        &scope,
+        &request.key,
+        &request.value,
+        proto_policy(&request.replication),
+    )
+    .is_ok()
+    {
+        cache_group.invalidate(&scope, &request.key);
         0
     } else {
         -1
@@ -1191,14 +1250,9 @@ fn execute_put(
 fn execute_get(
     client: &StoreClient,
     hot_cache: Option<&Arc<LocalHotCache>>,
+    scope: CompatObjectScope,
     request: pb::GetRequest,
 ) -> pb::GetReply {
-    let tenant = normalized_tenant(client, &request.tenant);
-    let scope = CompatObjectScope {
-        tenant,
-        domain: DEFAULT_DOMAIN.to_string(),
-        object_set: DEFAULT_OBJECT_SET.to_string(),
-    };
     match execute_get_value(client, hot_cache, scope, request.key) {
         Ok(value) => pb::GetReply { status: 0, value },
         Err(_) => pb::GetReply {
@@ -1272,17 +1326,24 @@ fn execute_get_into_value(
     size: usize,
 ) -> Result<usize, StoreError> {
     let target = unsafe { std::slice::from_raw_parts_mut(buffer_ptr as *mut u8, size) };
-    let cache_key = HotCacheKey::new(scope.cache_namespace(), key.clone());
+    get_into_slice(client, hot_cache, &scope, &key, target)
+}
+
+fn get_into_slice(
+    client: &StoreClient,
+    hot_cache: Option<&Arc<LocalHotCache>>,
+    scope: &CompatObjectScope,
+    key: &str,
+    target: &mut [u8],
+) -> Result<usize, StoreError> {
+    let cache_key = HotCacheKey::new(scope.cache_namespace(), key);
     if let Some(cache) = hot_cache {
         if let Some(hit) = cache.copy_into(&cache_key, target)? {
             return Ok(hit);
         }
     }
-    let mut request = apply_scope_to_get_request(GetRequest::new(key.as_str(), target), &scope);
-    let copied = expect_exactly_one(
-        client.batch_get_into(std::slice::from_mut(&mut request))?,
-        "batch_get_into",
-    )?;
+    let request = apply_scope_to_get_request(GetRequest::new(key, target), scope);
+    let copied = client.get_into_request(request)?;
     insert_hot_cache(hot_cache, cache_key, &target[..copied]);
     Ok(copied)
 }
@@ -1295,7 +1356,6 @@ fn execute_get_into_multi_value(
     buffer_ptrs: Vec<usize>,
     sizes: Vec<usize>,
 ) -> Result<usize, StoreError> {
-    let cache_key = HotCacheKey::new(scope.cache_namespace(), key.clone());
     let mut buffers = buffer_ptrs
         .iter()
         .zip(sizes.iter())
@@ -1303,8 +1363,19 @@ fn execute_get_into_multi_value(
             std::slice::from_raw_parts_mut(*buffer_ptr as *mut u8, *size)
         })
         .collect::<Vec<_>>();
+    get_into_slices(client, hot_cache, scope, &key, &mut buffers)
+}
+
+fn get_into_slices<'a>(
+    client: &StoreClient,
+    hot_cache: Option<&Arc<LocalHotCache>>,
+    scope: &'a CompatObjectScope,
+    key: &'a str,
+    buffers: &'a mut [&'a mut [u8]],
+) -> Result<usize, StoreError> {
+    let cache_key = HotCacheKey::new(scope.cache_namespace(), key);
     if let Some(cache) = hot_cache {
-        if let Some(hit) = cache.copy_into_multi(&cache_key, buffers.as_mut_slice())? {
+        if let Some(hit) = cache.copy_into_multi(&cache_key, buffers)? {
             return Ok(hit);
         }
     }
@@ -1313,13 +1384,12 @@ fn execute_get_into_multi_value(
         .map(|buffer| (buffer.as_ptr() as usize, buffer.len()))
         .collect::<Vec<_>>();
     let copied = {
-        let request = apply_scope_to_multi_buffer_get_request(
-            MultiBufferGetRequest::new(key.as_str(), buffers.as_mut_slice()),
+        let mut request = apply_scope_to_multi_buffer_get_request(
+            MultiBufferGetRequest::new(key, buffers),
             scope,
         );
-        let mut requests = vec![request];
         client
-            .batch_get_into_multi_buffers(requests.as_mut_slice())?
+            .batch_get_into_multi_buffers(std::slice::from_mut(&mut request))?
             .into_iter()
             .next()
             .unwrap_or_default()
@@ -1332,17 +1402,21 @@ fn execute_get_into_multi_value(
     Ok(copied)
 }
 
-fn execute_batch_is_exist(client: &StoreClient, request: pb::BatchIsExistRequest) -> Vec<i32> {
-    let tenants = request
+fn execute_batch_is_exist(
+    client: &StoreClient,
+    defaults: &CompatNamespaceScope,
+    request: pb::BatchIsExistRequest,
+) -> Vec<i32> {
+    let scopes = request
         .objects
         .iter()
-        .map(|object| normalized_tenant(client, &object.tenant))
+        .map(|object| defaults.rpc_scope(&object.tenant))
         .collect::<Vec<_>>();
     let refs = request
         .objects
         .iter()
-        .zip(tenants.iter())
-        .map(|(object, tenant)| ObjectRef::new(object.key.as_str()).tenant(tenant.as_str()))
+        .zip(scopes.iter())
+        .map(|(object, scope)| apply_scope_to_object_ref(ObjectRef::new(&object.key), scope))
         .collect::<Vec<_>>();
     client
         .batch_is_exist(&refs)
@@ -1352,13 +1426,12 @@ fn execute_batch_is_exist(client: &StoreClient, request: pb::BatchIsExistRequest
 
 fn execute_batch_put_from(
     client: &StoreClient,
-    hot_cache: Option<&Arc<LocalHotCache>>,
+    cache_group: &HotCacheGroup,
+    scope: CompatObjectScope,
     regions: &Arc<Mutex<RegionMap>>,
-    state: &Arc<Mutex<DispatcherState>>,
     request: pb::BatchPutFromRequest,
 ) -> Vec<i32> {
     let client_id = request_client_id(request.client_id_hi, request.client_id_lo);
-    let tenant = normalized_tenant(client, &request.tenant);
     let policy = proto_policy(&request.replication);
     let mut statuses = Vec::with_capacity(request.items.len());
     for item in &request.items {
@@ -1368,11 +1441,7 @@ fn execute_batch_put_from(
                 match resolve_shared_slice(&regions, client_id, buffer) {
                     Ok(payload) => {
                         let started = Instant::now();
-                        let result = match policy.as_ref() {
-                            Some(policy) => client
-                                .put_in_tenant_with_policy(&tenant, &item.key, payload, policy),
-                            None => client.put_in_tenant(&tenant, &item.key, payload),
-                        };
+                        let result = scoped_put(client, &scope, &item.key, payload, policy.clone());
                         if result.is_ok() {
                             0
                         } else {
@@ -1395,8 +1464,7 @@ fn execute_batch_put_from(
             None => -1,
         };
         if status == 0 {
-            track_key(state, tenant.clone(), item.key.clone());
-            invalidate_hot_cache(hot_cache, &tenant, &item.key);
+            cache_group.invalidate(&scope, &item.key);
         }
         statuses.push(status);
     }
@@ -1405,13 +1473,12 @@ fn execute_batch_put_from(
 
 fn execute_batch_put_from_multi_buffers(
     client: &StoreClient,
-    hot_cache: Option<&Arc<LocalHotCache>>,
+    cache_group: &HotCacheGroup,
+    scope: CompatObjectScope,
     regions: &Arc<Mutex<RegionMap>>,
-    state: &Arc<Mutex<DispatcherState>>,
     request: pb::BatchPutFromMultiBuffersRequest,
 ) -> Vec<i32> {
     let client_id = request_client_id(request.client_id_hi, request.client_id_lo);
-    let tenant = normalized_tenant(client, &request.tenant);
     let policy = proto_policy(&request.replication);
     let mut statuses = Vec::with_capacity(request.items.len());
     for item in &request.items {
@@ -1434,7 +1501,13 @@ fn execute_batch_put_from_multi_buffers(
                 } else {
                     let mut request =
                         MultiBufferPutRequest::new(item.key.as_str(), buffers.as_slice());
-                    request = request.tenant(tenant.as_str());
+                    request = request.tenant(scope.tenant());
+                    if scope.domain != DEFAULT_DOMAIN {
+                        request = request.domain(scope.domain());
+                    }
+                    if scope.object_set != DEFAULT_OBJECT_SET {
+                        request = request.object_set(scope.object_set());
+                    }
                     if let Some(policy) = policy.clone() {
                         request = request.replication(policy);
                     }
@@ -1459,8 +1532,7 @@ fn execute_batch_put_from_multi_buffers(
             None => -1,
         };
         if status == 0 {
-            track_key(state, tenant.clone(), item.key.clone());
-            invalidate_hot_cache(hot_cache, &tenant, &item.key);
+            cache_group.invalidate(&scope, &item.key);
         }
         statuses.push(status);
     }
@@ -1470,40 +1542,19 @@ fn execute_batch_put_from_multi_buffers(
 fn execute_batch_get_into(
     client: &StoreClient,
     hot_cache: Option<&Arc<LocalHotCache>>,
+    scope: CompatObjectScope,
     regions: &Arc<Mutex<RegionMap>>,
     request: pb::BatchGetIntoRequest,
 ) -> Vec<i64> {
     let client_id = request_client_id(request.client_id_hi, request.client_id_lo);
-    let tenant = normalized_tenant(client, &request.tenant);
     let mut lengths = Vec::with_capacity(request.items.len());
     for item in &request.items {
         let length = match item.buffer.as_ref() {
             Some(buffer) => {
                 let regions = regions.lock();
                 match resolve_shared_slice_mut(&regions, client_id, buffer) {
-                    Ok(target) => {
-                        let cache_key = HotCacheKey::new(tenant.clone(), item.key.clone());
-                        if let Some(cache) = hot_cache {
-                            match cache.copy_into(&cache_key, target) {
-                                Ok(Some(size)) => {
-                                    lengths.push(size as i64);
-                                    continue;
-                                }
-                                Ok(None) => {}
-                                Err(_) => {
-                                    lengths.push(-1);
-                                    continue;
-                                }
-                            }
-                        }
-                        match client.get_into_in_tenant(&tenant, &item.key, target) {
-                            Ok(size) => {
-                                insert_hot_cache(hot_cache, cache_key, &target[..size]);
-                                size as i64
-                            }
-                            Err(_) => -1,
-                        }
-                    }
+                    Ok(target) => get_into_slice(client, hot_cache, &scope, &item.key, target)
+                        .map_or(-1, |size| size as i64),
                     Err(_) => -1,
                 }
             }
@@ -1517,11 +1568,11 @@ fn execute_batch_get_into(
 fn execute_batch_get_into_multi_buffers(
     client: &StoreClient,
     hot_cache: Option<&Arc<LocalHotCache>>,
+    scope: CompatObjectScope,
     regions: &Arc<Mutex<RegionMap>>,
     request: pb::BatchGetIntoMultiBuffersRequest,
 ) -> Vec<i64> {
     let client_id = request_client_id(request.client_id_hi, request.client_id_lo);
-    let tenant = normalized_tenant(client, &request.tenant);
     let mut lengths = Vec::with_capacity(request.items.len());
     for item in &request.items {
         let length = match item.buffers.as_ref() {
@@ -1541,48 +1592,8 @@ fn execute_batch_get_into_multi_buffers(
                 if invalid {
                     -1
                 } else {
-                    let cache_key = HotCacheKey::new(tenant.clone(), item.key.clone());
-                    if let Some(cache) = hot_cache {
-                        match cache.copy_into_multi(&cache_key, buffers.as_mut_slice()) {
-                            Ok(Some(size)) => {
-                                lengths.push(size as i64);
-                                continue;
-                            }
-                            Ok(None) => {}
-                            Err(_) => {
-                                lengths.push(-1);
-                                continue;
-                            }
-                        }
-                    }
-                    let source_ptrs = buffers
-                        .iter()
-                        .map(|buffer| (buffer.as_ptr() as usize, buffer.len()))
-                        .collect::<Vec<_>>();
-                    let copied = {
-                        let mut request =
-                            MultiBufferGetRequest::new(item.key.as_str(), buffers.as_mut_slice());
-                        request = request.tenant(tenant.as_str());
-                        match client
-                            .batch_get_into_multi_buffers(std::slice::from_mut(&mut request))
-                        {
-                            Ok(mut sizes) => Some(sizes.pop().unwrap_or_default()),
-                            Err(_) => None,
-                        }
-                    };
-                    match copied {
-                        Some(copied) => {
-                            let sources = source_ptrs
-                                .iter()
-                                .map(|(ptr, len)| unsafe {
-                                    std::slice::from_raw_parts(*ptr as *const u8, *len)
-                                })
-                                .collect::<Vec<_>>();
-                            insert_hot_cache_from_slices(hot_cache, cache_key, &sources, copied);
-                            copied as i64
-                        }
-                        None => -1,
-                    }
+                    get_into_slices(client, hot_cache, &scope, &item.key, &mut buffers)
+                        .map_or(-1, |size| size as i64)
                 }
             }
             None => -1,
@@ -1684,6 +1695,44 @@ fn execute_batch_get_values_into_multi(
     all_buffer_ptrs: Vec<Vec<usize>>,
     all_sizes: Vec<Vec<usize>>,
 ) -> Result<Vec<i64>, StoreError> {
+    // Without a hot cache the whole batch can go through one data-plane call:
+    // store-client then issues a single transfer batch for every key instead
+    // of one submit/wait round trip per key. This is what makes multi-buffer
+    // reads bandwidth-bound instead of latency-bound.
+    if hot_cache.is_none() && keys.len() > 1 {
+        let mut buffer_groups: Vec<Vec<&mut [u8]>> = Vec::with_capacity(keys.len());
+        for (buffer_ptrs, sizes) in all_buffer_ptrs.iter().zip(all_sizes.iter()) {
+            let mut buffers = Vec::with_capacity(buffer_ptrs.len());
+            for (buffer_ptr, size) in buffer_ptrs.iter().zip(sizes.iter()) {
+                // Safety: the Python caller owns these buffers for the duration
+                // of the call; the pointer/size pairs are validated by the
+                // native facade entry point.
+                buffers
+                    .push(unsafe { std::slice::from_raw_parts_mut(*buffer_ptr as *mut u8, *size) });
+            }
+            buffer_groups.push(buffers);
+        }
+        let mut requests = keys
+            .iter()
+            .zip(buffer_groups.iter_mut())
+            .map(|(key, buffers)| {
+                apply_scope_to_multi_buffer_get_request(
+                    MultiBufferGetRequest::new(key.as_str(), buffers.as_mut_slice()),
+                    &scope,
+                )
+            })
+            .collect::<Vec<_>>();
+        match client.batch_get_into_multi_buffers(requests.as_mut_slice()) {
+            Ok(sizes) => return Ok(sizes.into_iter().map(|size| size as i64).collect()),
+            Err(error) => {
+                warn!(
+                    error = %error,
+                    items = requests.len(),
+                    "batched multi-buffer read failed, falling back to per-key reads"
+                );
+            }
+        }
+    }
     let mut lengths = Vec::with_capacity(keys.len());
     for ((key, buffer_ptrs), sizes) in keys.into_iter().zip(all_buffer_ptrs).zip(all_sizes) {
         let copied =
@@ -1700,7 +1749,7 @@ fn soft_get_status(error: &StoreError) -> i64 {
         StoreError::NotFound(_) => -1,
         StoreError::InvalidState(_) => -2,
         StoreError::Metadata(_) => -3,
-        StoreError::Transport(_) => -4,
+        StoreError::Transport(_) | StoreError::RouteCasUnknown(_) => -4,
         StoreError::Conflict(_) | StoreError::QuotaExceeded { .. } => -5,
         StoreError::StaleEpoch(_) => -6,
         StoreError::Unsupported(_) => -7,
@@ -1711,17 +1760,16 @@ fn soft_get_status(error: &StoreError) -> i64 {
 
 fn execute_remove(
     client: &StoreClient,
-    hot_cache: Option<&Arc<LocalHotCache>>,
-    state: &Arc<Mutex<DispatcherState>>,
-    request: pb::RemoveRequest,
+    cache_group: &HotCacheGroup,
+    scope: &CompatObjectScope,
+    key: &str,
+    force: bool,
 ) -> i32 {
-    let tenant = normalized_tenant(client, &request.tenant);
     if client
-        .remove_in_tenant(&tenant, &request.key, request.force)
+        .remove_in_scope(&scope.namespace(), key, force)
         .is_ok()
     {
-        invalidate_hot_cache(hot_cache, &tenant, &request.key);
-        untrack_key(state, &tenant, &request.key);
+        cache_group.invalidate(scope, key);
         0
     } else {
         -1
@@ -1730,8 +1778,8 @@ fn execute_remove(
 
 fn execute_batch_remove(
     client: &StoreClient,
-    hot_cache: Option<&Arc<LocalHotCache>>,
-    state: &Arc<Mutex<DispatcherState>>,
+    cache_group: &HotCacheGroup,
+    defaults: &CompatNamespaceScope,
     request: pb::BatchRemoveRequest,
 ) -> Vec<i32> {
     request
@@ -1740,13 +1788,10 @@ fn execute_batch_remove(
         .map(|obj| {
             execute_remove(
                 client,
-                hot_cache,
-                state,
-                pb::RemoveRequest {
-                    key: obj.key,
-                    tenant: obj.tenant,
-                    force: request.force,
-                },
+                cache_group,
+                &defaults.rpc_scope(&obj.tenant),
+                &obj.key,
+                request.force,
             )
         })
         .collect()
@@ -1754,32 +1799,31 @@ fn execute_batch_remove(
 
 fn execute_remove_all(
     client: &StoreClient,
-    hot_cache: Option<&Arc<LocalHotCache>>,
-    state: &Arc<Mutex<DispatcherState>>,
+    cache_group: &HotCacheGroup,
     force: bool,
-) -> (i32, i64) {
-    let keys = tracked_keys_snapshot(state);
-    let mut removed = 0i64;
-    for (tenant, key) in keys {
-        if client.remove_in_tenant(&tenant, &key, force).is_ok() {
-            invalidate_hot_cache(hot_cache, &tenant, &key);
-            untrack_key(state, &tenant, &key);
-            removed += 1;
-        }
-    }
-    (0, removed)
+) -> Result<(i32, i64), StoreError> {
+    // Keep the public `force` argument for Mooncake compatibility. Store-RS
+    // evict-all has one owner-local behavior and does not vary with `force`.
+    let _ = force;
+    let result = cache_group.evict_all(client)?;
+    Ok(remove_all_result_status(result.completed, result.evicted))
+}
+
+fn remove_all_result_status(completed: bool, evicted: usize) -> (i32, i64) {
+    let evicted = i64::try_from(evicted).unwrap_or(i64::MAX);
+    (if completed { 0 } else { -1 }, evicted)
 }
 
 fn acquire_hot_cache_reply(
     hot_cache: Option<&Arc<LocalHotCache>>,
-    client: &StoreClient,
+    defaults: &CompatNamespaceScope,
     request: pb::HotCacheAcquireRequest,
 ) -> pb::HotCacheAcquireReply {
     let Some(cache) = hot_cache else {
         return hot_cache_miss_reply();
     };
-    let tenant = normalized_tenant(client, &request.tenant);
-    let key = HotCacheKey::new(tenant, request.key);
+    let scope = defaults.rpc_scope(&request.tenant);
+    let key = HotCacheKey::new(scope.cache_namespace(), request.key);
     match cache.acquire(&key) {
         Some(handle) => pb::HotCacheAcquireReply {
             status: 0,
@@ -1813,12 +1857,6 @@ fn insert_hot_cache_from_slices(
 ) {
     if let Some(cache) = hot_cache {
         let _ = cache.insert_from_slices(key, sources, len);
-    }
-}
-
-fn invalidate_hot_cache(hot_cache: Option<&Arc<LocalHotCache>>, tenant: &str, key: &str) {
-    if let Some(cache) = hot_cache {
-        cache.invalidate(&HotCacheKey::new(tenant.to_string(), key.to_string()));
     }
 }
 
@@ -1879,112 +1917,11 @@ fn dispatcher_metric_scope(context: &'static str) -> &'static str {
     }
 }
 
-fn effective_heartbeat_interval(requested_ms: u64, lease_ttl_ms: u64) -> u64 {
-    let interval_ms = if requested_ms == 0 || requested_ms >= lease_ttl_ms {
-        (lease_ttl_ms / 3).max(1_000)
-    } else {
-        requested_ms
-    };
-    interval_ms.min(lease_ttl_ms.saturating_sub(1).max(1))
-}
-
-fn initial_heartbeat_delay_ms(runtime: &str, heartbeat_interval_ms: u64) -> u64 {
-    stable_phase_spread_ms(runtime, heartbeat_interval_ms, "heartbeat")
-}
-
-fn heartbeat_retry_delay_ms(heartbeat_interval_ms: u64) -> u64 {
-    heartbeat_interval_ms.clamp(500, 1_000)
-}
-
-fn run_heartbeat_loop(
-    publisher: HealthPublisher,
-    stop: Arc<AtomicBool>,
-    lease_ttl_ms: u64,
-    heartbeat_interval_ms: u64,
-    initial_delay_ms: u64,
-) {
-    let runtime = publisher.runtime.clone();
-    let mut next_heartbeat = current_time_ms().saturating_add(initial_delay_ms);
-    let mut consecutive_failures: u64 = 0;
-    let mut last_success_ms = current_time_ms();
-    while !stop.load(Ordering::SeqCst) && !publisher.closed.load(Ordering::SeqCst) {
-        let now_ms = current_time_ms();
-        if now_ms >= next_heartbeat {
-            match publisher.heartbeat(now_ms.saturating_add(lease_ttl_ms)) {
-                Ok(()) => {
-                    if consecutive_failures > 0 {
-                        eprintln!(
-                            "[mooncake-store] [{runtime}] heartbeat recovered after {consecutive_failures} consecutive failures"
-                        );
-                    }
-                    consecutive_failures = 0;
-                    last_success_ms = now_ms;
-                    next_heartbeat = now_ms.saturating_add(heartbeat_interval_ms);
-                }
-                Err(error) => {
-                    consecutive_failures = consecutive_failures.saturating_add(1);
-                    let retry_after_ms = heartbeat_retry_delay_ms(heartbeat_interval_ms);
-                    warn!(
-                        runtime,
-                        retry_after_ms,
-                        error = %error,
-                        "store dispatcher heartbeat failed"
-                    );
-                    let since_last_success_ms = now_ms.saturating_sub(last_success_ms);
-                    if since_last_success_ms >= lease_ttl_ms {
-                        eprintln!(
-                            "[mooncake-store] [{runtime}] CRITICAL: heartbeat failing for {since_last_success_ms}ms \
-                             (>= lease TTL {lease_ttl_ms}ms), lease may have expired. \
-                             failures={consecutive_failures}, last error: {error}"
-                        );
-                    } else if consecutive_failures == 3
-                        || (consecutive_failures > 3
-                            && matches!(consecutive_failures.checked_rem(10), Some(0)))
-                    {
-                        eprintln!(
-                            "[mooncake-store] [{runtime}] WARNING: heartbeat failed {consecutive_failures} times \
-                             ({since_last_success_ms}ms since last success), error: {error}"
-                        );
-                    }
-                    next_heartbeat = now_ms.saturating_add(retry_after_ms);
-                }
-            }
-            continue;
-        }
-        let sleep_ms = next_heartbeat.saturating_sub(now_ms).clamp(1, 100);
-        thread::sleep(Duration::from_millis(sleep_ms));
-    }
-    info!(runtime, "store dispatcher heartbeat loop stopped");
-}
-
 fn current_time_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("system clock should be after unix epoch")
         .as_millis() as u64
-}
-
-fn track_key(state: &Arc<Mutex<DispatcherState>>, tenant: String, key: String) {
-    state.lock().tracked_keys.insert((tenant, key));
-}
-
-fn tracked_keys_snapshot(state: &Arc<Mutex<DispatcherState>>) -> Vec<TrackedKey> {
-    state.lock().tracked_keys.iter().cloned().collect()
-}
-
-fn untrack_key(state: &Arc<Mutex<DispatcherState>>, tenant: &str, key: &str) {
-    state
-        .lock()
-        .tracked_keys
-        .remove(&(tenant.to_string(), key.to_string()));
-}
-
-fn normalized_tenant(client: &StoreClient, tenant: &str) -> String {
-    if tenant.is_empty() {
-        client.default_tenant().to_string()
-    } else {
-        tenant.to_string()
-    }
 }
 
 fn proto_policy(policy: &Option<pb::ReplicationPolicy>) -> Option<ReplicationPolicy> {
@@ -1993,6 +1930,11 @@ fn proto_policy(policy: &Option<pb::ReplicationPolicy>) -> Option<ReplicationPol
         .prefer_local(policy.prefer_local)
         .prefer_alloc_in_same_node(policy.prefer_alloc_in_same_node)
         .with_soft_pin(policy.with_soft_pin)
+        .storage_policy(mooncake_store_core::ObjectStoragePolicy {
+            with_hard_pin: policy.with_hard_pin,
+            group_ids: policy.group_ids.clone(),
+            data_type: policy.data_type.clone(),
+        })
         .replica_count(policy.replica_count.max(1) as usize);
     if !policy.preferred_segments.is_empty() {
         resolved = resolved.preferred_segments(policy.preferred_segments.clone());
@@ -2054,8 +1996,8 @@ fn execute_get_into_ranges(
     let size_refs: Vec<&[&[usize]]> = size_slices.iter().map(|v| v.as_slice()).collect();
 
     unsafe {
-        client.get_into_ranges_with_query_cache(
-            &scope.tenant,
+        client.get_into_ranges_in_scope_with_query_cache(
+            &scope.namespace(),
             &ptrs,
             buffer_sizes,
             &keys_slices,
@@ -2069,11 +2011,11 @@ fn execute_get_into_ranges(
 
 fn execute_get_into_ranges_rpc(
     client: &StoreClient,
+    scope: CompatObjectScope,
     regions: &Arc<Mutex<RegionMap>>,
     request: pb::GetIntoRangesRequest,
 ) -> pb::GetIntoRangesReply {
     let client_id = request_client_id(request.client_id_hi, request.client_id_lo);
-    let tenant = normalized_tenant(client, &request.tenant);
     let regions = regions.lock();
 
     let mut buffer_ptrs = Vec::with_capacity(request.buffers.len());
@@ -2140,11 +2082,6 @@ fn execute_get_into_ranges_rpc(
                 .collect::<Vec<_>>(),
         );
     }
-    let scope = CompatObjectScope {
-        tenant,
-        domain: DEFAULT_DOMAIN.to_string(),
-        object_set: DEFAULT_OBJECT_SET.to_string(),
-    };
     let results = execute_get_into_ranges(
         client,
         scope,
@@ -2193,7 +2130,7 @@ fn build_range_read_error_results(
 mod tests {
     use mooncake_store_client::StoreClient;
 
-    use super::StoreDispatcher;
+    use super::{remove_all_result_status, StoreDispatcher};
 
     #[test]
     fn dispatcher_handle_is_send_sync() {
@@ -2205,5 +2142,108 @@ mod tests {
     fn store_client_is_send() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<StoreClient>();
+    }
+
+    #[test]
+    fn hot_cache_only_rpc_treats_an_empty_tenant_as_omitted() {
+        let defaults = super::CompatNamespaceScope::new("tenant", Some("domain"), Some("set"));
+        assert_eq!(
+            super::CompatObjectScope::from_defaults(&defaults, Some(String::new())).tenant(),
+            ""
+        );
+        assert_eq!(defaults.rpc_scope("").tenant(), "tenant");
+    }
+
+    #[test]
+    fn hot_cache_parent_batch_invalidation_keeps_worker_pin_releasable() {
+        use crate::test_support::{build_client, env_test_lock, EnvVarGuard};
+        use mooncake_store_client::MooncakeCompatibilityFacade;
+
+        if !crate::test_support::in_hot_cache_test_process() {
+            return;
+        }
+        let _guard = env_test_lock().lock();
+        let _cache_size = EnvVarGuard::set("MC_STORE_LOCAL_HOT_CACHE_SIZE", "8");
+        let _block_size = EnvVarGuard::set("MC_STORE_LOCAL_HOT_BLOCK_SIZE", "8");
+        let _use_shm = EnvVarGuard::set("MC_STORE_LOCAL_HOT_CACHE_USE_SHM", "1");
+        let parent = StoreDispatcher::spawn(build_client("worker-pin"), "worker-pin").unwrap();
+        parent.register_local_memory().unwrap();
+        let worker = parent.fork_with_scope("worker").unwrap();
+        assert!(worker.hot_cache_fd().unwrap().is_some());
+        parent
+            .run(|client| {
+                client.put("old", b"old")?;
+                client.put("new", b"new")
+            })
+            .unwrap();
+        let acquire = |key: &str| {
+            worker.acquire_hot_cache(super::pb::HotCacheAcquireRequest {
+                key: key.into(),
+                tenant: String::new(),
+            })
+        };
+        assert_eq!(worker.get_value("old".into(), None).unwrap(), b"old");
+        let pin = acquire("old");
+        assert_eq!(pin.status, 0);
+        parent.invalidate_keys(vec!["old".into()], None);
+        assert_ne!(acquire("old").status, 0);
+        assert_eq!(
+            worker.release_hot_cache(super::pb::HotCacheReleaseRequest {
+                block_id: pin.block_id,
+                generation: pin.generation,
+            }),
+            0
+        );
+        assert_eq!(worker.get_value("new".into(), None).unwrap(), b"new");
+        let hit = acquire("new");
+        assert_eq!(hit.status, 0);
+        worker.release_hot_cache(super::pb::HotCacheReleaseRequest {
+            block_id: hit.block_id,
+            generation: hit.generation,
+        });
+    }
+
+    #[test]
+    fn hot_cache_prunes_stopped_workers_on_invalidation() {
+        use crate::test_support::{bind_addr, with_shm_hot_cache};
+
+        with_shm_hot_cache(|parent, _, _| {
+            let worker =
+                crate::start_dummy_store_server(parent.clone(), &bind_addr(), "second").unwrap();
+            assert_eq!(parent.cache_group.live().len(), 3);
+            worker.shutdown().unwrap();
+            parent.invalidate_key("key".into(), None);
+            assert_eq!(parent.cache_group.members.lock().len(), 2);
+        });
+    }
+
+    #[test]
+    fn hot_cache_remove_all_keeps_pinned_bytes_until_release() {
+        use crate::hot_cache::HotCacheKey;
+        use crate::test_support::{build_client, env_test_lock, EnvVarGuard};
+
+        let _guard = env_test_lock().lock();
+        let _cache_size = EnvVarGuard::set("MC_STORE_LOCAL_HOT_CACHE_SIZE", "8");
+        let _block_size = EnvVarGuard::set("MC_STORE_LOCAL_HOT_BLOCK_SIZE", "8");
+        let _use_shm = EnvVarGuard::unset("MC_STORE_LOCAL_HOT_CACHE_USE_SHM");
+        let dispatcher = StoreDispatcher::spawn(build_client("clear"), "clear").unwrap();
+        let cache = dispatcher.hot_cache.as_ref().unwrap();
+        let key = HotCacheKey::new(dispatcher.object_scope(None).cache_namespace(), "key");
+        assert!(cache.insert(key.clone(), b"old"));
+        let handle = cache.acquire(&key).unwrap();
+
+        assert_eq!(dispatcher.remove_all_blocking(false).unwrap(), (0, 0));
+        assert!(!cache.contains(&key));
+        assert!(!cache.insert(key.clone(), b"new"));
+        assert_eq!(cache.copy_handle_to_vec(handle).unwrap(), b"old");
+        cache.release(handle);
+        assert!(cache.insert(key.clone(), b"new"));
+        assert_eq!(cache.get(&key).unwrap(), b"new");
+    }
+
+    #[test]
+    fn remove_all_preserves_partial_eviction_count_and_reports_failure() {
+        assert_eq!(remove_all_result_status(true, 7), (0, 7));
+        assert_eq!(remove_all_result_status(false, 3), (-1, 3));
     }
 }

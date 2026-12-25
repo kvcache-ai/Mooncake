@@ -106,7 +106,16 @@ class RdmaContext {
     // everything else goes through ibv_reg_mr. Returns nullptr on failure
     // (including a failed dma-buf registration of an exportable buffer, which
     // makes the caller drop RDMA for that buffer and stage instead).
-    MemReg registerMemReg(void *addr, size_t length, int access);
+    // A shared export is borrowed; its owner closes it after all NICs finish.
+    // An empty shared export skips export and uses the ordinary MR path.
+    MemReg registerMemReg(void *addr, size_t length, int access,
+                          const DmabufExport *shared_export = nullptr);
+
+    Status exportDmabuf(void *addr, size_t length, DmabufExport &out) {
+        return dmabuf_exporter_
+                   ? dmabuf_exporter_(addr, length, out)
+                   : Platform::getLoader().exportDmabuf(addr, length, out);
+    }
 
     // True when this context can register dma-buf exported device memory.
     bool supportsDmabuf() const { return verbs_.ibv_reg_dmabuf_mr != nullptr; }
@@ -229,6 +238,14 @@ class RdmaContext {
             return static_cast<uint8_t>(device_max);
         return requested;
     }
+
+    // Ask libibverbs for fork protection, once per process. A failure is
+    // logged and the context goes on: kernels with copy-on-fork support do
+    // not need it (ibv_is_fork_initialized() reports IBV_FORK_UNNEEDED), yet
+    // ibv_fork_init() still returns EINVAL there once any memory region has
+    // been registered in the process. The classic engine handles it the same
+    // way.
+    static void initForkCompatibility(const IbvSymbols &verbs);
 
     int openDevice(const std::string &device_name, uint8_t port);
     // Decode one ibv_query_port result into active_speed_/active_width_.

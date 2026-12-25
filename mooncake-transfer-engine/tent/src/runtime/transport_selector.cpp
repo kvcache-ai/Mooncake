@@ -121,6 +121,7 @@ std::vector<SelectionPolicy> TransportSelector::getDefaultPolicies() {
 
 void TransportSelector::loadPolicies() {
     policies_.clear();
+    has_size_constraint_ = false;
 
     // Try to load from configuration - read from "policy" subtree
     auto policies_array = config_->getArray<json>("policy");
@@ -296,12 +297,17 @@ void TransportSelector::loadPolicies() {
         LOG(INFO) << "Loaded transport policy: " << policy.name
                   << " (segment_type=" << segment_type_str
                   << ", transports_count=" << policy.transports.size() << ")";
+        if (policy.min_size.has_value() || policy.max_size.has_value()) {
+            has_size_constraint_ = true;
+        }
         policies_.push_back(std::move(policy));
     }
 }
 
 TransportSelector::TransportSelector(std::shared_ptr<Config> config)
-    : config_(config), force_tcp_(config_->get("transports/force_tcp", false)) {
+    : config_(config),
+      force_tcp_(config_->get("transports/force_tcp", false)),
+      force_fabric_(config_->get("transports/force_fabric", false)) {
     loadPolicies();
 }
 
@@ -474,24 +480,59 @@ bool TransportSelector::isTransportAvailable(
         return false;
     }
 
-    // MLU requires process-local addresses. XPU also supports a same-host
-    // peer's buffer mapped into this process over IPC.
-    if (type == MLU && !context.local_segment) return false;
+    // MNNVL imports a handle from the peer buffer, even for another process
+    // on the same host. An explicit policy cannot supply a missing export.
+    // This checks registration, not link health. If MNNVL reports an in-flight
+    // link failure, resubmitTransferTask may retry the original request over
+    // RDMA if policy permits and RDMA is eligible. It does not resume at the
+    // last transferred byte.
+    if (type == MNNVL && context.segment_type == SegmentType::Memory &&
+        !context.local_segment &&
+        (!context.buffer_transports ||
+         std::find(context.buffer_transports->begin(),
+                   context.buffer_transports->end(),
+                   MNNVL) == context.buffer_transports->end())) {
+        return false;
+    }
+
+    if (type == NVLINK && context.segment_type == SegmentType::Memory &&
+        !context.local_segment && !context.nvlink_peer_ready) {
+        return false;
+    }
+
+    // Device IPC makes a same-host peer's buffer locally addressable.
+    const bool mlu_ipc =
+        type == MLU && !context.local_segment && context.mlu_ipc;
+    if (type == MLU && !context.local_segment &&
+        !(context.mlu_ipc && context.same_machine))
+        return false;
     const bool xpu_ipc =
         type == XPU && !context.local_segment && context.xpu_ipc;
     if (type == XPU && !context.local_segment &&
         !(context.xpu_ipc && context.same_machine))
         return false;
     if (context.xpu_ipc_only && type != XPU) return false;
-    if ((type == NVLINK || type == SHM || type == TPU) &&
-        !context.same_machine) {
+    if (context.mlu_ipc_only && type != MLU) return false;
+    if (!isPeerReachable(type, context.same_machine)) {
         return false;
     }
 
     const auto& caps = transport->capabilities();
+    if (context.local_mlu_staging) {
+        return type == MLU && context.local_segment &&
+               context.local_memory_type == MTYPE_MLU &&
+               context.remote_memory_type == MTYPE_MLU && caps.gpu_to_dram &&
+               caps.dram_to_gpu;
+    }
     // The IPC route copies the original buffers; only the network leg of a
     // staged request runs on host stage buffers.
-    if (context.host_staging && !xpu_ipc) {
+    if (context.host_staging && !xpu_ipc && !mlu_ipc) {
+        if (context.buffer_transports &&
+            std::find(context.buffer_transports->begin(),
+                      context.buffer_transports->end(),
+                      type) == context.buffer_transports->end()) {
+            return false;
+        }
         return (type == RDMA || type == FABRIC || type == TCP ||
                 type == HP_TCP) &&
                caps.dram_to_dram;
@@ -502,10 +543,17 @@ bool TransportSelector::isTransportAvailable(
     // and the staging capability checks share one device-type list and cannot
     // disagree. TPU and Intel XPU are included so their device<->host staging
     // hop routes to the matching staging transport (gpu_to_dram / dram_to_gpu).
-    // XPU also satisfies gpu_to_gpu, but only for the local segment (checked
-    // above), so cross-node device traffic without GPUDirect RDMA is always
-    // staged through host DRAM.
+    // XPU also satisfies gpu_to_gpu locally (checked above). Cross-node XPU
+    // and MLU traffic uses direct RDMA only when both buffers registered on
+    // RDMA; otherwise the engine stages it through host DRAM.
     auto is_gpu = [](MemoryType t) { return isGpuMemoryType(t); };
+
+    if (type == RDMA && context.segment_type == SegmentType::Memory &&
+        !context.local_segment && !context.rdma_device_direct &&
+        (is_gpu(context.local_memory_type) ||
+         is_gpu(context.remote_memory_type))) {
+        return false;
+    }
 
     // For file segments, check file-specific capabilities (original logic)
     if (context.segment_type == SegmentType::File) {
@@ -578,11 +626,42 @@ SelectionResult TransportSelector::select(
     // transports as a fallback.
     static const std::vector<TransportType> kEmpty;
     static const std::vector<TransportType> kTcpOnly{TCP};
-    const auto& raw =
+    static const std::vector<TransportType> kFabricOnly{FABRIC};
+    const TransportType local_device_transport =
+        !context.local_segment ? UNSPEC
+        : (context.local_memory_type == MTYPE_TPU ||
+           context.remote_memory_type == MTYPE_TPU)
+            ? TPU
+        : (context.local_memory_type == MTYPE_XPU ||
+           context.remote_memory_type == MTYPE_XPU)
+            ? XPU
+            : UNSPEC;
+    const auto& base_raw =
         force_tcp_ && context.segment_type == SegmentType::Memory ? kTcpOnly
+        : force_fabric_ && context.segment_type == SegmentType::Memory
+            ? kFabricOnly
         : !matching_policy->transports.empty() ? matching_policy->transports
         : context.buffer_transports            ? *context.buffer_transports
                                                : kEmpty;
+    // A local device<->host or intra-process device copy is not a network hop.
+    // When force_tcp, force_fabric, or a matching policy lists only network
+    // transports, keep the local device transport (TPU or XPU) first so local
+    // staging and device copies stay off TCP's RPC fallback and do not fail
+    // when the policy names only RDMA/HP TCP/Fabric.
+    std::vector<TransportType> local_device_raw;
+    const auto* raw_ptr = &base_raw;
+    if (local_device_transport != UNSPEC &&
+        context.segment_type == SegmentType::Memory &&
+        std::find(base_raw.begin(), base_raw.end(), local_device_transport) ==
+            base_raw.end() &&
+        (force_tcp_ || force_fabric_ || !matching_policy->transports.empty())) {
+        local_device_raw.reserve(base_raw.size() + 1);
+        local_device_raw.push_back(local_device_transport);
+        local_device_raw.insert(local_device_raw.end(), base_raw.begin(),
+                                base_raw.end());
+        raw_ptr = &local_device_raw;
+    }
+    const auto& raw = *raw_ptr;
 
     if (transport_index < 0) return result;
     const int original_index = transport_index;

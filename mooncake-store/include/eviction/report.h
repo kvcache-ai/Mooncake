@@ -2,6 +2,7 @@
 
 // What one eviction run did, object by object (Effect) and in total (Report).
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -47,6 +48,9 @@ struct Effect {
     uint64_t offload_bytes = 0;
     // The object holds nothing valid any more and must be torn down.
     bool needs_teardown = false;
+    // Nothing later in this run can be helped either (every offload
+    // destination is full): the run ends after this object.
+    bool exhausted = false;
     // The replicas taken off the object, freed when this is destroyed.
     std::vector<Replica> detached;
 
@@ -72,6 +76,17 @@ struct Report {
     uint64_t offload_rejected_drops = 0;
     // An OpLog write failed and cut the run short.
     bool stopped = false;
+    // The reclaimer could take nothing more (see Effect::exhausted) and the
+    // run ended early, leaving the keys where they are filed.
+    bool exhausted = false;
+    uint64_t visited = 0;
+    uint64_t moved = 0;
+    uint64_t busy =
+        0;  // Busy or concurrently removed before key-lock admission.
+    uint64_t lease_active = 0;
+    uint64_t scanned_slots = 0;
+    uint64_t scan_waves = 0;
+    uint32_t workers = 1;  // Largest worker count used by this run.
 
     [[nodiscard]] uint64_t Count(Outcome outcome) const {
         return outcomes[static_cast<size_t>(outcome)];
@@ -82,12 +97,34 @@ struct Report {
         return evicted_objects > 0 || Count(Outcome::kOffloadQueued) > 0;
     }
 
+    void Merge(const Report& other) {
+        evicted_objects += other.evicted_objects;
+        released_bytes += other.released_bytes;
+        offload_bytes += other.offload_bytes;
+        offload_cap_drops += other.offload_cap_drops;
+        offload_rejected_drops += other.offload_rejected_drops;
+        stopped = stopped || other.stopped;
+        exhausted = exhausted || other.exhausted;
+        visited += other.visited;
+        moved += other.moved;
+        busy += other.busy;
+        lease_active += other.lease_active;
+        scanned_slots += other.scanned_slots;
+        scan_waves += other.scan_waves;
+        workers = std::max(workers, other.workers);
+        for (size_t i = 0; i < outcomes.size(); ++i)
+            outcomes[i] += other.outcomes[i];
+    }
+
     void Add(const Effect& effect) {
         ++outcomes[static_cast<size_t>(effect.outcome)];
         released_bytes += effect.released_bytes;
         offload_bytes += effect.offload_bytes;
         if (effect.released_bytes > 0) {
             ++evicted_objects;
+        }
+        if (effect.exhausted) {
+            exhausted = true;
         }
         if (effect.reason == DropReason::kOffloadCap) {
             ++offload_cap_drops;
