@@ -6510,6 +6510,26 @@ tl::expected<void, ErrorCode> MasterService::FinishColdWrite(
                   request.reservation);
 }
 
+namespace {
+
+MetadataPayload MakeOpLogPayload(const ObjectMetadata& metadata) {
+    // Leases are not serialized: a standby does not evict, and a promoted
+    // primary grants fresh leases instead of restoring old ones.
+    MetadataPayload payload;
+    payload.client_id = metadata.client_id;
+    payload.size = metadata.TotalLength();
+    payload.group_id = metadata.group_id;
+    payload.session_id = metadata.session_id;
+    payload.data_type = metadata.data_type;
+    payload.hard_pinned = metadata.IsHardPinned();
+    payload.object_checksum = metadata.GetPart(0).checksum();
+    payload.residency_affinity_id = metadata.residency_affinity_id;
+    payload.kv_cache_kind = metadata.kv_cache_kind;
+    return payload;
+}
+
+}  // namespace
+
 auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
                            const TenantId& tenant_id, ReplicaType replica_type,
                            std::optional<ReplicaID> cold_reservation)
@@ -6600,6 +6620,20 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
         return tl::make_unexpected(import_write.error());
     }
 
+    // Reserve before any side effects. A full writer leaves this primary
+    // write in PROCESSING, so a retry cannot take the completed fast path.
+    std::optional<HaJournal::Reservation> oplog_slot;
+    if (ha_journal_.IsActive()) {
+        auto reserved = ReserveBatchOpLogSlot();
+        if (!reserved) {
+            LOG_EVERY_N(WARNING, 100)
+                << "PutEnd: OpLog reservation rejected for key=" << key
+                << ", err=" << static_cast<int>(reserved.error());
+            return tl::make_unexpected(reserved.error());
+        }
+        oplog_slot.emplace(std::move(*reserved));
+    }
+
     if (dfs_manager_.UsesImmutableBuckets() &&
         (replica_type == ReplicaType::ALL ||
          replica_type == ReplicaType::DFS)) {
@@ -6607,6 +6641,45 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
             dfs_manager_.CommitPendingReplicas(key, metadata.GetAllReplicas());
         if (!committed) {
             return tl::make_unexpected(committed.error());
+        }
+    }
+
+    const bool update_checksum = object_meta.object_checksum.has_value() ||
+                                 replica_type == ReplicaType::ALL ||
+                                 replica_type == ReplicaType::MEMORY ||
+                                 replica_type == ReplicaType::NOF_SSD;
+    if (oplog_slot) {
+        // Serialize the post-image under the key lock, without publishing it.
+        // Even after a successful reservation Commit can reject a fenced
+        // writer. Only an accepted entry may become readable.
+        auto payload = MakeOpLogPayload(metadata);
+        payload.replicas.reserve(metadata.GetAllReplicas().size());
+        for (const auto& replica : metadata.GetAllReplicas()) {
+            auto& desc =
+                payload.replicas.emplace_back(replica.get_descriptor());
+            if (replica.is_processing() && is_target_replica(replica)) {
+                desc.status = ReplicaStatus::COMPLETE;
+                if (metadata.pending_session_tag &&
+                    metadata.pending_session_tag->eligible_replica_ids.contains(
+                        replica.id())) {
+                    payload.session_id =
+                        metadata.pending_session_tag->session_id;
+                }
+            }
+        }
+        if (update_checksum) {
+            payload.object_checksum = object_meta.object_checksum;
+        }
+        auto bytes = struct_pack::serialize(payload);
+        auto queued = AppendReservedOpLogWithDurableFinalize(
+            std::move(*oplog_slot), OpType::PUT_END,
+            object_id.tenant_id.value(), key,
+            std::string(bytes.begin(), bytes.end()), nullptr);
+        if (!queued) {
+            LOG_EVERY_N(WARNING, 100)
+                << "PutEnd: OpLog commit rejected for key=" << key
+                << ", err=" << static_cast<int>(queued.error());
+            return tl::make_unexpected(queued.error());
         }
     }
 
@@ -6640,10 +6713,7 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
         ApplySoftPinEvaluation(accessor.View(), soft_pin_result);
     }
 
-    if (object_meta.object_checksum.has_value() ||
-        replica_type == ReplicaType::ALL ||
-        replica_type == ReplicaType::MEMORY ||
-        replica_type == ReplicaType::NOF_SSD) {
+    if (update_checksum) {
         metadata.MutablePart(0).SetChecksum(object_meta.object_checksum);
     }
 
@@ -6655,15 +6725,6 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
 
     FinishWritePublicationLocked(accessor, replica_type);
 
-    if (ha_journal_.IsActive()) {
-        std::string payload = SerializeMetadataForOpLog(metadata);
-        auto result = AppendOpLogVisibleBeforeDurable(
-            OpType::PUT_END, object_id.tenant_id.value(), key, payload);
-        if (!result) {
-            LOG(WARNING) << "PutEnd: OpLog queue failed for key=" << key
-                         << ", err=" << static_cast<int>(result.error());
-        }
-    }
     if (advanced_primary_write) {
         import_write->Accept();
     }
@@ -13082,19 +13143,8 @@ std::string MasterService::SerializeMetadataForOpLog(
 std::string MasterService::SerializeMetadataForOpLogFromReplicaDescriptors(
     const ObjectMetadata& metadata,
     const std::vector<Replica::Descriptor>& replicas) const {
-    // Leases are not serialized: a standby does not evict, and a promoted
-    // primary grants fresh leases instead of restoring old ones.
-    MetadataPayload payload;
-    payload.client_id = metadata.client_id;
-    payload.size = metadata.TotalLength();
+    MetadataPayload payload = MakeOpLogPayload(metadata);
     payload.replicas = replicas;
-    payload.group_id = metadata.group_id;
-    payload.session_id = metadata.session_id;
-    payload.data_type = metadata.data_type;
-    payload.hard_pinned = metadata.IsHardPinned();
-    payload.object_checksum = metadata.GetPart(0).checksum();
-    payload.residency_affinity_id = metadata.residency_affinity_id;
-    payload.kv_cache_kind = metadata.kv_cache_kind;
     auto result = struct_pack::serialize(payload);
     return std::string(result.begin(), result.end());
 }
