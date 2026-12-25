@@ -333,10 +333,9 @@ std::vector<void*> LocalCopyEngine::failAndRecreateLocked(void* failed_req,
     std::vector<void*> handles;
     handles.reserve(groups_.size());
     for (auto& [handle, group] : groups_) {
-        if (group->use_ubdma != use_ubdma) continue;
+        if (group->failed || group->use_ubdma != use_ubdma) continue;
         // The host flag follows the record on each participating ACL stream.
-        if (!use_ubdma && handle != failed_req && !group->failed &&
-            flagsReady(*group)) {
+        if (!use_ubdma && handle != failed_req && flagsReady(*group)) {
             continue;
         }
         group->failed = true;

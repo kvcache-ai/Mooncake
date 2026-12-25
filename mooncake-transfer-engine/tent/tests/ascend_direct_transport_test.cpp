@@ -1274,6 +1274,12 @@ TEST_F(AscendDirectTransportTest, StaleTimeoutDoesNotDrainNewCopy) {
     EXPECT_EQ(engine.failAndRecreate(old), std::vector<void*>{old});
     EXPECT_EQ(g_sync_calls.load(), syncs);
     EXPECT_EQ(engine.poll(next), TransferStatusEnum::PENDING);
+
+    // A later timeout must not report the failed handle a second time.
+    EXPECT_EQ(engine.failAndRecreate(next), std::vector<void*>{next});
+    EXPECT_EQ(engine.poll(old), TransferStatusEnum::FAILED);
+    engine.release(old);
+    EXPECT_TRUE(engine.failAndRecreate(old).empty());
     engine.finalize();
     DestroyEvents(first);
     DestroyEvents(second);
