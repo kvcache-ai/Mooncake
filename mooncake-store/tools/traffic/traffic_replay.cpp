@@ -349,9 +349,11 @@ void PrintUsage() {
         << "  --dry-run             parse and count without sending\n"
         << "  --rate QPS            fixed send rate\n"
         << "  --speed N             replay at N times the recorded speed, in\n"
-        << "                        timestamp order (holds the selected records\n"
+        << "                        timestamp order (holds the selected "
+           "records\n"
         << "                        in memory)\n"
-        << "  --allow-rpc-errors    exit 0 when the server returned errors; use\n"
+        << "  --allow-rpc-errors    exit 0 when the server returned errors; "
+           "use\n"
         << "                        only to test the transport\n"
         << "  --timeout-ms N        socket timeout (default 5000)\n"
         << "  --verbose             print progress\n";
@@ -691,11 +693,10 @@ int Run(const Options& options) {
     }
 
     if (ordered) {
-        std::stable_sort(batch.begin(), batch.end(),
-                         [](const Record& a, const Record& b) {
-                             return a.header.timestamp_ms <
-                                    b.header.timestamp_ms;
-                         });
+        std::stable_sort(
+            batch.begin(), batch.end(), [](const Record& a, const Record& b) {
+                return a.header.timestamp_ms < b.header.timestamp_ms;
+            });
         for (const Record& item : batch) {
             if (const int code = send(item); code != 0) {
                 return code;

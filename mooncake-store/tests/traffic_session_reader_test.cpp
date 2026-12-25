@@ -252,8 +252,7 @@ TEST_F(SessionReaderTest, RejectsMissingMiddleSegment) {
     ASSERT_TRUE(sink.OpenSession(dir_.path().string(), 1));
     const std::string payload(44, 'x');
     for (int index = 0; index < 3; ++index) {
-        auto record =
-            MakeRecord(7, static_cast<std::uint32_t>(index), payload);
+        auto record = MakeRecord(7, static_cast<std::uint32_t>(index), payload);
         struct iovec iov[1] = {{record.data(), record.size()}};
         ASSERT_TRUE(sink.WriteRecords(iov, 1, record.size(), 1));
     }

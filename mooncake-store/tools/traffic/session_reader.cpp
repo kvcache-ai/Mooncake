@@ -167,8 +167,7 @@ SessionReader::OpenResult SessionReader::OpenNextFile(std::string* error) {
     }
     ++expected_segment_seq_;
     if (segment_count_ == 0) {
-        std::memcpy(session_id_.data(), header.session_id,
-                    session_id_.size());
+        std::memcpy(session_id_.data(), header.session_id, session_id_.size());
         redaction_ = header.redaction;
     } else if (redaction_ != header.redaction ||
                !std::equal(session_id_.begin(), session_id_.end(),
