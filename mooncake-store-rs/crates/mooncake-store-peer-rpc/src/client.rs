@@ -1080,6 +1080,86 @@ impl ControlPlaneClient {
         result
     }
 
+    pub fn submit_route_migration(
+        &self,
+        lease: &ClientLease,
+        request: pb::SubmitMigrationTaskRequest,
+    ) -> Result<pb::RouteMigrationTask> {
+        let tracker = OperationTracker::new("control_route_migration_submit");
+        let result = (|| {
+            let mut reply = self.rpc_for_lease(lease, move |mut client| async move {
+                client.submit_route_migration(Request::new(request)).await
+            })?;
+            decode_error(reply.error.take())?;
+            if reply.request.is_none() {
+                return Err(StoreError::Transport(
+                    "control plane submit_route_migration reply is missing request".to_string(),
+                ));
+            }
+            if reply.task_id.trim().is_empty() {
+                return Err(StoreError::Transport(
+                    "control plane submit_route_migration reply is missing task_id".to_string(),
+                ));
+            }
+            Ok(reply)
+        })();
+        tracker.finish(&result, 0);
+        result
+    }
+
+    pub fn get_route_migration(
+        &self,
+        lease: &ClientLease,
+        task_id: &str,
+    ) -> Result<pb::RouteMigrationTask> {
+        let tracker = OperationTracker::new("control_route_migration_get");
+        let task_id = task_id.to_string();
+        let expected_task_id = task_id.clone();
+        let result = (|| {
+            let mut reply = self.rpc_for_lease(lease, move |mut client| async move {
+                client
+                    .get_route_migration(Request::new(pb::GetRouteMigrationRequest {
+                        task_id: task_id.clone(),
+                    }))
+                    .await
+            })?;
+            decode_error(reply.error.take())?;
+            if reply.task_id != expected_task_id {
+                return Err(StoreError::Transport(format!(
+                    "control plane get_route_migration reply task_id mismatch: expected={} actual={}",
+                    expected_task_id,
+                    reply.task_id
+                )));
+            }
+            if reply.task_id.trim().is_empty() {
+                return Err(StoreError::Transport(
+                    "control plane get_route_migration reply is missing task_id".to_string(),
+                ));
+            }
+            Ok(reply)
+        })();
+        tracker.finish(&result, 0);
+        result
+    }
+
+    pub fn list_route_migrations(
+        &self,
+        lease: &ClientLease,
+    ) -> Result<Vec<pb::RouteMigrationTask>> {
+        let tracker = OperationTracker::new("control_route_migration_list");
+        let result = (|| {
+            let reply = self.rpc_for_lease(lease, move |mut client| async move {
+                client
+                    .list_route_migrations(Request::new(pb::ListRouteMigrationsRequest {}))
+                    .await
+            })?;
+            decode_error(reply.error)?;
+            Ok(reply.tasks)
+        })();
+        tracker.finish(&result, 0);
+        result
+    }
+
     pub fn get_migration_execution_status(
         &self,
         lease: &ClientLease,
@@ -1132,6 +1212,24 @@ impl ControlPlaneClient {
             self.streams.lock().remove(&address);
             self.channels.lock().remove(&address);
         }
+    }
+
+    pub fn pin_for_read(
+        &self,
+        lease: &ClientLease,
+        segment_names: Vec<String>,
+        segment_offsets: Vec<u64>,
+    ) -> Result<u64> {
+        let channel = self.channel_for(lease)?;
+        let request = pb::PinForReadRequest {
+            segment_names,
+            segment_offsets,
+        };
+        let reply = self.rpc(
+            move |mut client| async move { client.pin_for_read(Request::new(request)).await },
+            channel,
+        )?;
+        Ok(reply.pinned)
     }
 
     pub fn reserve_any(
@@ -1742,44 +1840,6 @@ impl ControlPlaneClient {
         self.channels.lock().clear();
     }
 
-    pub fn probe_reachability(&self, lease: &ClientLease) -> ControlPlaneReachability {
-        self.probe_reachability_with_timeout(lease, CONNECT_TIMEOUT)
-    }
-
-    fn probe_reachability_with_timeout(
-        &self,
-        lease: &ClientLease,
-        timeout: Duration,
-    ) -> ControlPlaneReachability {
-        let address = match control_address(lease) {
-            Ok(address) => address,
-            Err(error) => return ControlPlaneReachability::Unknown(error),
-        };
-
-        let uri = normalize_control_uri(&address);
-        let endpoint = match Endpoint::from_shared(uri.clone()) {
-            Ok(endpoint) => endpoint
-                .connect_timeout(timeout)
-                .tcp_nodelay(true)
-                .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
-                .keep_alive_timeout(KEEPALIVE_TIMEOUT),
-            Err(error) => {
-                return ControlPlaneReachability::Unknown(StoreError::Transport(format!(
-                    "invalid control plane uri {uri}: {error}"
-                )));
-            }
-        };
-
-        let timeout = timeout.max(Duration::from_millis(1));
-        let result = self.block_on_control(async move {
-            tokio::time::timeout(timeout, endpoint.connect()).await
-        });
-        match result {
-            Ok(Ok(_)) => ControlPlaneReachability::Reachable,
-            Ok(Err(_)) | Err(_) => ControlPlaneReachability::Unreachable,
-        }
-    }
-
     #[cfg(any(test, feature = "test-support"))]
     pub fn active_stream_sessions(&self) -> usize {
         self.streams.lock().len()
@@ -1970,5 +2030,25 @@ mod contains_decode_tests {
             records.pop().expect("legacy item"),
             Err(StoreError::Unsupported(_))
         ));
+    }
+}
+
+impl mooncake_store_lifecycle::PeerConnector for ControlPlaneClient {
+    fn try_connect(&self, lease: &ClientLease, timeout: Duration) -> Result<bool> {
+        let uri = normalize_control_uri(&control_address(lease)?);
+        let endpoint = Endpoint::from_shared(uri.clone())
+            .map_err(|error| {
+                StoreError::Transport(format!("invalid control plane uri {uri}: {error}"))
+            })?
+            .connect_timeout(timeout)
+            .tcp_nodelay(true)
+            .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
+            .keep_alive_timeout(KEEPALIVE_TIMEOUT);
+        Ok(self.block_on_control(async move {
+            matches!(
+                tokio::time::timeout(timeout, endpoint.connect()).await,
+                Ok(Ok(_))
+            )
+        }))
     }
 }

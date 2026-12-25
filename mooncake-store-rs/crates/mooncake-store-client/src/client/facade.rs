@@ -1,3 +1,34 @@
+use super::deletion::RouteDeleteAction;
+use super::health::{ClientLeasePublisher, HealthChannel, HealthUpdate, HeartbeatLease};
+use super::helpers::{scatter_into_buffers, ResolvedObject};
+use super::membership_sync::flush_async_delete_pending;
+use super::remote::{ColdDeleteTarget, DeletePendingEntry};
+use super::runtime_io::ReadableRuntimeRefresh;
+use super::runtime_write::{BatchCreatePlan, BatchPutItem};
+use super::state_core::WriteMode;
+use super::types::{
+    GetRequest, MultiBufferGetRequest, MultiBufferPutRequest, ObjectRef, PutFromRequest,
+    PutRequest, ReadQueryResultCache, ReplicationPolicy,
+};
+use super::{
+    cold_tier, ColdTierShutdownMode, StoreClient, DEFAULT_PUT_WRITE_RETRY_LIMIT,
+    PENDING_DELETE_SHUTDOWN_FLUSH_CAPACITY,
+};
+use crate::memory::StorageSegmentSpec;
+use crate::observability::{
+    record_api_items, registry, ApiItemTrace, ApiItemsTraceRecord, OperationTracker,
+};
+use mooncake_store_core::{
+    ClientEpoch, ClientLifecycleState, ClientRuntimeId, HandoffKind, HandoffPlan, LogicalObjectId,
+    NamespaceScope, ObjectKey, ObjectRoute, Result, RouteUpdateResult as CasResult, RouteVersion,
+    SegmentAnnouncement, SegmentLifecycleState, SegmentName, StoreError,
+    ALLOCATION_LIFECYCLE_CLOCK_CAPABILITY,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::c_void;
+use std::sync::Arc;
+use tracing::{debug, info, info_span, warn};
+
 pub trait MooncakeCompatibilityFacade {
     fn heartbeat(&mut self, expires_at_ms: u64) -> Result<()>;
     fn enter_standby(&mut self) -> Result<()>;
@@ -35,7 +66,10 @@ pub trait MooncakeCompatibilityFacade {
         keys: &[&str],
     ) -> Result<ReadQueryResultCache>;
     fn list_routes_in_scope(&self, scope: &NamespaceScope) -> Result<Vec<ObjectRoute>>;
-    fn list_reuse_candidates(&self, reuse: &mooncake_store_core::ReuseIdentity) -> Result<Vec<ObjectRoute>>;
+    fn list_reuse_candidates(
+        &self,
+        reuse: &mooncake_store_core::ReuseIdentity,
+    ) -> Result<Vec<ObjectRoute>>;
     fn cas_route(
         &self,
         key: &str,
@@ -186,7 +220,7 @@ fn common_value<'a>(mut values: impl Iterator<Item = &'a str>) -> String {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum AllocationLifecycleOwnerMode {
+pub(super) enum AllocationLifecycleOwnerMode {
     Lifecycle,
     Legacy,
     Unknown,
@@ -225,9 +259,11 @@ impl StoreClient {
         result
     }
 
-    fn expect_exactly_one<T>(mut items: Vec<T>, operation: &str) -> Result<T> {
+    pub(super) fn expect_exactly_one<T>(mut items: Vec<T>, operation: &str) -> Result<T> {
         match items.len() {
-            1 => Ok(items.pop().expect("single-item vector should contain one element")),
+            1 => Ok(items
+                .pop()
+                .expect("single-item vector should contain one element")),
             0 => Err(StoreError::InvalidState(format!(
                 "expected exactly one {operation} result, got 0"
             ))),
@@ -237,7 +273,7 @@ impl StoreClient {
         }
     }
 
-    fn query_routes_by_object_keys_bounded(
+    pub(super) fn query_routes_by_object_keys_bounded(
         &self,
         keys: &[ObjectKey],
     ) -> Result<Vec<Option<ObjectRoute>>> {
@@ -246,7 +282,10 @@ impl StoreClient {
             .attribute_u64("mooncake.item_count", keys.len() as u64);
         let result: Result<Vec<Option<ObjectRoute>>> =
             self.route_ops().load_active_routes_bounded(keys);
-        tracker.finish(&result, result.as_ref().map(|routes| routes.len()).unwrap_or(0) as u64);
+        tracker.finish(
+            &result,
+            result.as_ref().map(|routes| routes.len()).unwrap_or(0) as u64,
+        );
         result
     }
 
@@ -257,91 +296,8 @@ impl StoreClient {
         self.filter_routes_to_readable(self.query_routes_by_object_keys_bounded(keys)?)
     }
 
-    fn route_delete_can_follow_rollout_handoff(
-        &self,
-        previous: &ObjectRoute,
-        current: &ObjectRoute,
-    ) -> bool {
-        if current.state != RouteState::Active
-            || previous.compatibility != current.compatibility
-            || previous.replicas.len() != current.replicas.len()
-        {
-            return false;
-        }
-
-        let mut changed_replica = false;
-        let mut handoffs =
-            std::collections::BTreeMap::<String, Option<mooncake_store_core::HandoffPlan>>::new();
-        for (before, after) in previous.replicas.iter().zip(current.replicas.iter()) {
-            if before.owner.stable_id != after.owner.stable_id
-                || before.length != after.length
-                || before.checksum.is_none()
-                || before.checksum != after.checksum
-                || before.tier != after.tier
-                || before.priority != after.priority
-            {
-                return false;
-            }
-            if before.owner == after.owner {
-                continue;
-            }
-            if after.owner.epoch <= before.owner.epoch {
-                return false;
-            }
-
-            changed_replica = true;
-            let handoff = handoffs
-                .entry(before.owner.stable_id.0.clone())
-                .or_insert_with(|| match self.metadata.get_handoff(&before.owner.stable_id) {
-                    Ok(handoff) => handoff,
-                    Err(error) => {
-                        warn!(
-                            runtime = %self.lease.runtime,
-                            stable_id = %before.owner.stable_id,
-                            error = %error,
-                            "failed to load handoff plan while validating rollout delete follow"
-                        );
-                        None
-                    }
-                });
-            let Some(handoff) = handoff.as_ref() else {
-                return false;
-            };
-            if !matches!(
-                handoff.kind,
-                HandoffKind::HotUpgrade | HandoffKind::HotStandbyPromotion
-            ) || handoff.from != before.owner
-                || handoff.to != after.owner
-            {
-                return false;
-            }
-        }
-
-        changed_replica
-    }
-
-    fn route_delete_can_follow_cold_restore(
-        previous: &ObjectRoute,
-        current: &ObjectRoute,
-    ) -> bool {
-        if previous.state != RouteState::Active
-            || current.state != RouteState::Active
-            || !previous.replicas.is_empty()
-            || current.replicas.is_empty()
-            || current.version <= previous.version
-        {
-            return false;
-        }
-
-        let mut restored = current.clone();
-        restored.version = previous.version;
-        restored.replicas.clear();
-        restored == *previous
-    }
-
     fn delete_nof_content(&self, route: &ObjectRoute) -> Result<()> {
-        self
-            .storage_owner
+        self.storage_owner
             .cold_tier_devices
             .nof_targets
             .delete_object(route)
@@ -357,24 +313,27 @@ impl StoreClient {
         tenant: &str,
         key: &str,
     ) -> Result<Option<ObjectRoute>> {
-        match current {
-            Some(current)
-                if force
-                    && attempt < DEFAULT_PUT_WRITE_RETRY_LIMIT
-                    && (Self::route_delete_can_follow_cold_restore(previous, &current)
-                        || self.route_delete_can_follow_rollout_handoff(previous, &current)) =>
-            {
-                Ok(Some(current))
-            }
-            Some(current) if current.state == RouteState::Active => Err(StoreError::Conflict(
-                format!("route delete lost race for tenant={tenant} key={key}"),
-            )),
-            _ if force => Ok(None),
-            _ => Err(StoreError::NotFound(format!("tenant={tenant} key={key}"))),
-        }
+        RouteDeleteAction::after_conflict(
+            previous,
+            current,
+            force,
+            attempt < DEFAULT_PUT_WRITE_RETRY_LIMIT,
+            tenant,
+            key,
+            |stable_id| match self.nodes.get_handoff(stable_id) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    warn!(
+                        runtime = %self.lease.runtime,
+                        %stable_id,
+                        %error,
+                        "failed to load handoff plan while validating rollout delete follow"
+                    );
+                    None
+                }
+            },
+        )
     }
-
-
 
     /// Prepare every lifecycle-capable allocation owner before deleting the route.
     /// The same owner-local queue used by post-delete notifications is used as the
@@ -429,22 +388,19 @@ impl StoreClient {
         }
         for (owner, entries) in remote {
             let lease = self.lookup_runtime_lease(&owner)?;
-            if !lease.compatibility.supports(ALLOCATION_LIFECYCLE_CLOCK_CAPABILITY) {
+            if !lease
+                .compatibility
+                .supports(ALLOCATION_LIFECYCLE_CLOCK_CAPABILITY)
+            {
                 return Err(StoreError::Unsupported(format!(
                     "allocation owner {} does not support owner-local delete reclaim",
                     owner
                 )));
             }
-            self.control_client.batch_notify_delete_pending(&lease, &entries)?;
+            self.remote.batch_notify_delete_pending(&lease, &entries)?;
         }
         Ok(())
     }
-
-
-
-
-
-
 
     pub(super) fn remove_object_route_with_retry(
         &self,
@@ -458,66 +414,43 @@ impl StoreClient {
         let mut attempt = 0usize;
 
         loop {
-            let Some(mut route) = current.take() else {
-                return if force {
-                    Ok(())
-                } else {
-                    Err(StoreError::NotFound(format!("tenant={tenant} key={key}")))
-                };
+            let Some((mut route, action)) = RouteDeleteAction::prepare(
+                current.take(),
+                force,
+                !self.storage_owner.cold_tier_devices.nof_targets.is_empty(),
+                tenant,
+                key,
+            )?
+            else {
+                return Ok(());
             };
-            if route.is_hard_pinned() && !force {
-                return Err(StoreError::Conflict(format!(
-                    "snapshot object requires explicit force removal: tenant={tenant} key={key}"
-                )));
-            }
-            let has_nof = !self.storage_owner.cold_tier_devices.nof_targets.is_empty();
-            let has_cold_backing = route.cold_backing.is_some();
-            if route.state != RouteState::Active
-                && !(has_nof && route.state == RouteState::Deleting)
-                && !(has_cold_backing && route.state == RouteState::Deleting)
-            {
-                return if force {
-                    Ok(())
-                } else {
-                    Err(StoreError::NotFound(format!("tenant={tenant} key={key}")))
-                };
-            }
-
             attempt = attempt.saturating_add(1);
-            if route.state == RouteState::Active {
+            if action.prepare_reclaim() {
                 self.prepare_route_storage_reclaim(&route)?;
             }
-            if !has_nof && has_cold_backing {
-                if route.state == RouteState::Deleting {
-                    // A re-delete of an already-Deleting cold route re-arms the
-                    // owner-local reclaim token (idempotent: the queue dedups by
-                    // cold target and the drain is a version-fenced point lookup).
-                    // This recovers the window where a prior delete was killed
-                    // between the route CAS and the enqueue, which under
-                    // EmbeddedWrh has no index-scan fallback.
-                    self.dispatch_cold_backing_delete(&route);
-                    return Ok(());
-                }
-                let mut deleting = route.clone();
-                deleting.version = route.version.next();
-                deleting.state = RouteState::Deleting;
-                if let Some(backing) = deleting.cold_backing.as_mut() {
-                    backing.state = mooncake_store_core::ColdBackingState::PendingDelete;
-                }
-                let quota_reservation =
-                    self.reserve_tenant_quota_for_delete(object_id, object_key, &route)?;
+            if action == RouteDeleteAction::RearmCold {
+                // Recover the window between committing Deleting and queueing reclaim.
+                self.dispatch_cold_backing_delete(&route);
+                return Ok(());
+            }
+            if action == RouteDeleteAction::MarkCold {
+                let deleting = action.deleting_route(&route);
+                let quota_reservation = self
+                    .tenant_quota
+                    .reserve_delete(object_id, object_key, &route)?;
                 let cas = self.route_ops().compare_and_swap_route(
                     object_key,
                     Some(route.version),
                     Some(&deleting),
                 )?;
                 if cas.applied {
-                    self.finalize_tenant_quota_delete(quota_reservation.as_ref())?;
+                    self.tenant_quota
+                        .finalize_delete(quota_reservation.as_ref())?;
                     self.storage_owner.sync_route(&deleting);
                     self.dispatch_cold_backing_delete(&deleting);
                     return Ok(());
                 }
-                let _ = self.abort_tenant_quota_reservation(
+                let _ = self.tenant_quota.abort(
                     quota_reservation.as_ref(),
                     "cold_route_delete_compare_and_swap_conflict",
                 );
@@ -531,10 +464,8 @@ impl StoreClient {
                 )?;
                 continue;
             }
-            if has_nof && route.state == RouteState::Active {
-                let mut deleting = route.clone();
-                deleting.version = route.version.next();
-                deleting.state = RouteState::Deleting;
+            if action == RouteDeleteAction::MarkNof {
+                let deleting = action.deleting_route(&route);
                 let cas = self.route_ops().compare_and_swap_route(
                     object_key,
                     Some(route.version),
@@ -554,38 +485,35 @@ impl StoreClient {
                     continue;
                 }
             }
-            if has_nof {
+            if action.requires_provider_delete() {
                 // Keep a deleting route while the provider delete is in progress so a failed
                 // provider operation remains retryable without persisted provider placement.
                 self.delete_nof_content(&route)?;
             }
-            let quota_reservation =
-                self.reserve_tenant_quota_for_delete(object_id, object_key, &route)?;
-            let cas = if has_nof {
+            let quota_reservation = self
+                .tenant_quota
+                .reserve_delete(object_id, object_key, &route)?;
+            let cas = if action.requires_provider_delete() {
                 self.route_ops()
                     .delete_route(object_key, Some(route.version))?
             } else {
-                self.route_ops().delete_route_with_version_fence(&route)?
+                self.route_ops().remove_route(&route)?
             };
             if cas.applied {
-                let finalize_result = self.finalize_tenant_quota_delete(quota_reservation.as_ref());
+                let finalize_result = self
+                    .tenant_quota
+                    .finalize_delete(quota_reservation.as_ref());
                 self.schedule_reclaim_after_logical_remove(&route);
                 finalize_result?;
                 return Ok(());
             }
 
-            let _ = self.abort_tenant_quota_reservation(
+            let _ = self.tenant_quota.abort(
                 quota_reservation.as_ref(),
                 "route_delete_compare_and_swap_conflict",
             );
-            current = self.retry_route_delete_conflict(
-                &route,
-                cas.current,
-                force,
-                attempt,
-                tenant,
-                key,
-            )?;
+            current =
+                self.retry_route_delete_conflict(&route, cas.current, force, attempt, tenant, key)?;
         }
     }
 
@@ -594,16 +522,17 @@ impl StoreClient {
             .attribute_u64("mooncake.item_count", objects.len() as u64);
         let result: Result<Vec<bool>> = (|| {
             for object in objects {
-                self.ensure_control_plane_tenant(
-                    object.tenant.unwrap_or(self.default_tenant()),
-                )?;
+                self.ensure_control_plane_tenant(object.tenant.unwrap_or(self.default_tenant()))?;
             }
             let keys = objects
                 .iter()
                 .map(|object| {
                     let tenant = object.tenant.unwrap_or(self.default_tenant());
-                    let scope =
-                        NamespaceScope::with_defaults(Some(tenant), object.domain, object.object_set);
+                    let scope = NamespaceScope::with_defaults(
+                        Some(tenant),
+                        object.domain,
+                        object.object_set,
+                    );
                     ObjectKey::from_scope(&scope, object.key)
                 })
                 .collect::<Vec<_>>();
@@ -614,7 +543,10 @@ impl StoreClient {
                 .collect();
             Ok(result)
         })();
-        tracker.finish(&result, result.as_ref().map(|items| items.len()).unwrap_or(0) as u64);
+        tracker.finish(
+            &result,
+            result.as_ref().map(|items| items.len()).unwrap_or(0) as u64,
+        );
         result
     }
 
@@ -679,7 +611,9 @@ impl StoreClient {
                 index,
                 key: request.key,
                 tenant: request.tenant.unwrap_or(self.default_tenant()),
-                domain: request.domain.unwrap_or(mooncake_store_core::DEFAULT_DOMAIN),
+                domain: request
+                    .domain
+                    .unwrap_or(mooncake_store_core::DEFAULT_DOMAIN),
                 object_set: request
                     .object_set
                     .unwrap_or(mooncake_store_core::DEFAULT_OBJECT_SET),
@@ -725,7 +659,9 @@ impl StoreClient {
                     index,
                     key: request.key,
                     tenant: request.tenant.unwrap_or(self.default_tenant()),
-                    domain: request.domain.unwrap_or(mooncake_store_core::DEFAULT_DOMAIN),
+                    domain: request
+                        .domain
+                        .unwrap_or(mooncake_store_core::DEFAULT_DOMAIN),
                     object_set: request
                         .object_set
                         .unwrap_or(mooncake_store_core::DEFAULT_OBJECT_SET),
@@ -747,17 +683,20 @@ impl StoreClient {
         });
     }
 
-    fn put_from_batch_namespace(&self, requests: &[PutFromRequest<'_>]) -> (String, String, String) {
+    fn put_from_batch_namespace(
+        &self,
+        requests: &[PutFromRequest<'_>],
+    ) -> (String, String, String) {
         let tenant = common_value(
             requests
                 .iter()
                 .map(|request| request.tenant.unwrap_or(self.default_tenant())),
         );
-        let domain = common_value(
-            requests
-                .iter()
-                .map(|request| request.domain.unwrap_or(mooncake_store_core::DEFAULT_DOMAIN)),
-        );
+        let domain = common_value(requests.iter().map(|request| {
+            request
+                .domain
+                .unwrap_or(mooncake_store_core::DEFAULT_DOMAIN)
+        }));
         let object_set = common_value(requests.iter().map(|request| {
             request
                 .object_set
@@ -772,11 +711,11 @@ impl StoreClient {
                 .iter()
                 .map(|request| request.tenant.unwrap_or(self.default_tenant())),
         );
-        let domain = common_value(
-            requests
-                .iter()
-                .map(|request| request.domain.unwrap_or(mooncake_store_core::DEFAULT_DOMAIN)),
-        );
+        let domain = common_value(requests.iter().map(|request| {
+            request
+                .domain
+                .unwrap_or(mooncake_store_core::DEFAULT_DOMAIN)
+        }));
         let object_set = common_value(requests.iter().map(|request| {
             request
                 .object_set
@@ -1110,7 +1049,7 @@ impl StoreClient {
             })
             .collect()
     }
-    fn allocation_lifecycle_owner_mode(
+    pub(super) fn allocation_lifecycle_owner_mode(
         &self,
         owner: &ClientRuntimeId,
     ) -> AllocationLifecycleOwnerMode {
@@ -1143,7 +1082,7 @@ impl StoreClient {
             })
     }
 
-    fn schedule_reclaim_after_logical_remove(&self, route: &ObjectRoute) {
+    pub(super) fn schedule_reclaim_after_logical_remove(&self, route: &ObjectRoute) {
         let mut legacy_route = route.clone();
         legacy_route.replicas.clear();
         legacy_route.cold_backing = None;
@@ -1152,7 +1091,9 @@ impl StoreClient {
         let reclaim_grace_ms = self.local_memory.reclaim_grace_ms;
 
         for replica in &route.replicas {
-            let Some(allocation_id) = replica.allocation_id.filter(|allocation_id| *allocation_id != 0)
+            let Some(allocation_id) = replica
+                .allocation_id
+                .filter(|allocation_id| *allocation_id != 0)
             else {
                 legacy_route.replicas.push(replica.clone());
                 continue;
@@ -1239,7 +1180,7 @@ impl StoreClient {
         let cold_entry = DeletePendingEntry {
             route_key: route.key.clone(),
             identity: None,
-            cold_backing: Some(crate::control_plane::ColdDeleteTarget {
+            cold_backing: Some(ColdDeleteTarget {
                 owner: cold_backing.owner.clone(),
                 cold_tier_id: cold_backing.cold_tier_id.clone(),
                 object_locator: cold_backing.object_locator.clone(),
@@ -1264,7 +1205,8 @@ impl StoreClient {
             }
         } else {
             self.retain_remote_delete_pending_for_shutdown(std::slice::from_ref(&cold_entry));
-            self.async_delete_pending.enqueue(std::slice::from_ref(&cold_entry));
+            self.async_delete_pending
+                .enqueue(std::slice::from_ref(&cold_entry));
         }
     }
 
@@ -1274,7 +1216,9 @@ impl StoreClient {
         }
         let overflow = {
             let mut state = self.state.lock();
-            state.pending_delete_notifications.extend(entries.iter().cloned());
+            state
+                .pending_delete_notifications
+                .extend(entries.iter().cloned());
             if state.pending_delete_notifications.len() <= PENDING_DELETE_SHUTDOWN_FLUSH_CAPACITY {
                 BTreeSet::new()
             } else {
@@ -1296,8 +1240,8 @@ impl StoreClient {
         }
         flush_async_delete_pending(
             &self.lease.runtime,
-            self.metadata.as_ref(),
-            self.control_client.as_ref(),
+            &self.nodes,
+            &self.remote,
             &self.live_client_cache,
             &forced,
         );
@@ -1310,8 +1254,6 @@ impl StoreClient {
         };
         self.flush_remote_delete_pending_now(entries);
     }
-
-
 }
 
 impl MooncakeCompatibilityFacade for StoreClient {
@@ -1356,22 +1298,16 @@ impl MooncakeCompatibilityFacade for StoreClient {
         )
         .entered();
         let tracker = OperationTracker::new("plan_handoff");
-        let plan = HandoffPlan {
-            stable_id: self.lease.runtime.stable_id.clone(),
-            from: self.lease.runtime.clone(),
-            to: ClientRuntimeId {
-                stable_id: self.lease.runtime.stable_id.clone(),
-                epoch: successor_epoch,
-            },
+        let result = self.nodes.plan_handoff(
+            &self.lease.runtime,
+            successor_epoch,
             kind,
             barrier_version,
             created_at_ms,
             deadline_ms,
-        };
-        let put_result = self.metadata.put_handoff(&plan);
-        tracker.finish(&put_result, 0);
-        put_result?;
-        Ok(plan)
+        );
+        tracker.finish(&result, 0);
+        result
     }
 
     fn mount_segment(&self, capacity_bytes: u64, used_bytes: u64, tags: Vec<String>) -> Result<()> {
@@ -1397,7 +1333,7 @@ impl MooncakeCompatibilityFacade for StoreClient {
             tags,
         };
         self.allocator.lock().upsert(&segment);
-        let result = self.metadata.publish_segment(&segment);
+        let result = self.nodes.publish_segment(&segment);
         tracker.finish(&result, used_bytes);
         registry::record_segment_lifecycle(
             "mount_segment",
@@ -1411,7 +1347,7 @@ impl MooncakeCompatibilityFacade for StoreClient {
         if !local.is_empty() {
             return Ok(local);
         }
-        self.metadata.list_segments(Some(&self.lease.runtime))
+        self.nodes.list_segments(Some(&self.lease.runtime))
     }
 
     fn expand_local_memory(&self, storage_bytes: usize) -> Result<SegmentAnnouncement> {
@@ -1498,7 +1434,7 @@ impl MooncakeCompatibilityFacade for StoreClient {
                 storage_bytes = announcement.capacity_bytes,
                 "expanded local memory with a new active segment"
             );
-            self.metadata.publish_segment(&announcement)?;
+            self.nodes.publish_segment(&announcement)?;
             announcements.push(announcement);
         }
         let result = announcements.into_iter().next().ok_or_else(|| {
@@ -1588,7 +1524,7 @@ impl MooncakeCompatibilityFacade for StoreClient {
             "retired drained segment"
         );
         let result = self
-            .metadata
+            .nodes
             .unpublish_segment(&self.lease.runtime, segment)
             .map(|_| true);
         tracker.finish(&result, 0);
@@ -1609,9 +1545,9 @@ impl MooncakeCompatibilityFacade for StoreClient {
         let tracker = OperationTracker::new("evacuate_owned_replicas");
         let result: Result<usize> = (|| {
             self.ensure_local_memory()?;
-            if self.lifecycle_state() != ClientLifecycleState::Draining {
-                self.enter_draining()?;
-            }
+            mooncake_store_lifecycle::prepare_evacuation(self.lifecycle_state(), || {
+                self.enter_draining()
+            })?;
             self.evacuate_owned_replicas_when_draining()
         })();
         tracker.finish(&result, 0);
@@ -1623,7 +1559,10 @@ impl MooncakeCompatibilityFacade for StoreClient {
     }
 
     fn query_route_in_tenant(&self, tenant: &str, key: &str) -> Result<Option<ObjectRoute>> {
-        self.query_route_in_scope(&NamespaceScope::with_defaults(Some(tenant), None, None), key)
+        self.query_route_in_scope(
+            &NamespaceScope::with_defaults(Some(tenant), None, None),
+            key,
+        )
     }
 
     fn query_route_in_scope(
@@ -1640,7 +1579,13 @@ impl MooncakeCompatibilityFacade for StoreClient {
         let result = self
             .ensure_control_plane_tenant(&object_id.scope.tenant)
             .and_then(|()| self.query_route_by_object_id_inner(object_id));
-        tracker.finish(&result, result.as_ref().map(|route| route.is_some() as u64).unwrap_or(0));
+        tracker.finish(
+            &result,
+            result
+                .as_ref()
+                .map(|route| route.is_some() as u64)
+                .unwrap_or(0),
+        );
         result
     }
 
@@ -1660,7 +1605,10 @@ impl MooncakeCompatibilityFacade for StoreClient {
         self.route_ops().list_routes_in_scope(scope)
     }
 
-    fn list_reuse_candidates(&self, reuse: &mooncake_store_core::ReuseIdentity) -> Result<Vec<ObjectRoute>> {
+    fn list_reuse_candidates(
+        &self,
+        reuse: &mooncake_store_core::ReuseIdentity,
+    ) -> Result<Vec<ObjectRoute>> {
         self.ensure_control_plane_tenant(&reuse.tenant)?;
         self.route_ops().list_reuse_candidates(reuse)
     }
@@ -1795,7 +1743,10 @@ impl MooncakeCompatibilityFacade for StoreClient {
             })
             .collect::<Result<Vec<_>>>()?;
         let result = self.route_ops().contains_active_routes_bounded(&keys);
-        tracker.finish(&result, result.as_ref().map(|items| items.len()).unwrap_or(0) as u64);
+        tracker.finish(
+            &result,
+            result.as_ref().map(|items| items.len()).unwrap_or(0) as u64,
+        );
         result
     }
 
@@ -1804,7 +1755,11 @@ impl MooncakeCompatibilityFacade for StoreClient {
     }
 
     fn remove_in_tenant(&self, tenant: &str, key: &str, force: bool) -> Result<()> {
-        self.remove_in_scope(&NamespaceScope::with_defaults(Some(tenant), None, None), key, force)
+        self.remove_in_scope(
+            &NamespaceScope::with_defaults(Some(tenant), None, None),
+            key,
+            force,
+        )
     }
 
     fn batch_remove(&self, objects: &[ObjectRef<'_>], force: bool) -> Result<()> {
@@ -1824,7 +1779,8 @@ impl MooncakeCompatibilityFacade for StoreClient {
                 object.key,
             );
             let object_key = mooncake_store_core::ObjectKey::from_logical_id(&object_id);
-            if let Err(error) = self.remove_object_route_with_retry(&object_id, &object_key, force) {
+            if let Err(error) = self.remove_object_route_with_retry(&object_id, &object_key, force)
+            {
                 let result: Result<()> = Err(error.clone());
                 tracker.finish(&result, 0);
                 return Err(error);
@@ -2067,8 +2023,9 @@ impl MooncakeCompatibilityFacade for StoreClient {
             .attribute_u64("mooncake.item_count", objects.len() as u64);
         let (mut resolved, resolved_indices) = self.resolve_objects(objects)?;
         if resolved.is_empty() && !objects.is_empty() {
-            let result: Result<Vec<Vec<u8>>> =
-                Err(StoreError::NotFound("no resolvable objects in batch".into()));
+            let result: Result<Vec<Vec<u8>>> = Err(StoreError::NotFound(
+                "no resolvable objects in batch".into(),
+            ));
             tracker.finish(&result, 0);
             return result;
         }
@@ -2129,8 +2086,9 @@ impl MooncakeCompatibilityFacade for StoreClient {
             .collect::<Vec<_>>();
         let (mut resolved, resolved_indices) = self.resolve_objects(&objects)?;
         if resolved.is_empty() && !requests.is_empty() {
-            let result: Result<Vec<usize>> =
-                Err(StoreError::NotFound("no resolvable objects in batch".into()));
+            let result: Result<Vec<usize>> = Err(StoreError::NotFound(
+                "no resolvable objects in batch".into(),
+            ));
             tracker.finish(&result, 0);
             return result;
         }
@@ -2240,7 +2198,10 @@ impl MooncakeCompatibilityFacade for StoreClient {
             tracker.finish(&result, 0);
             return result;
         }
-        if dst_offset.checked_add(size).is_none_or(|end| end > buffer_size) {
+        if dst_offset
+            .checked_add(size)
+            .is_none_or(|end| end > buffer_size)
+        {
             let result: Result<usize> = Err(StoreError::InvalidState(format!(
                 "destination overflow: dst_offset={dst_offset} + size={size} > buffer_size={buffer_size}"
             )));
@@ -2253,7 +2214,10 @@ impl MooncakeCompatibilityFacade for StoreClient {
             StoreError::NotFound(format!("tenant={tenant} key={key} could not be resolved"))
         })?;
         let object_length = entry.replica.length as usize;
-        if src_offset.checked_add(size).is_none_or(|end| end > object_length) {
+        if src_offset
+            .checked_add(size)
+            .is_none_or(|end| end > object_length)
+        {
             let result: Result<usize> = Err(StoreError::InvalidState(format!(
                 "source overflow: src_offset={src_offset} + size={size} > object_length={object_length}"
             )));
@@ -2330,13 +2294,14 @@ impl StoreClient {
                 .map(|key| ObjectKey::from_scope(scope, key))
                 .collect::<Vec<_>>();
             let routes = self.route_ops().load_routes(&object_keys)?;
-            let mut cache = ReadQueryResultCache::default();
-            for (object_key, route) in object_keys.into_iter().zip(routes) {
-                cache.entries.insert(object_key, route);
-            }
-            Ok(cache)
+            Ok(ReadQueryResultCache::from_routes(
+                object_keys.into_iter().zip(routes),
+            ))
         })();
-        tracker.finish(&result, result.as_ref().map(|cache| cache.len()).unwrap_or(0) as u64);
+        tracker.finish(
+            &result,
+            result.as_ref().map(|cache| cache.len()).unwrap_or(0) as u64,
+        );
         result
     }
 
@@ -2473,9 +2438,7 @@ impl StoreClient {
 
                 let resolved = metadata_cache.entry(key).or_insert_with(|| {
                     let object_key = ObjectKey::from_scope(scope, key);
-                    if let Some(cached) =
-                        query_cache.and_then(|cache| cache.entries.get(&object_key))
-                    {
+                    if let Some(cached) = query_cache.and_then(|cache| cache.get(&object_key)) {
                         self.resolve_readable_route(
                             tenant,
                             key,
@@ -2485,19 +2448,16 @@ impl StoreClient {
                             &refreshed_readable_runtimes,
                         )
                     } else {
-                        let route =
-                            self.route_ops()
-                                .load_route(&object_key)
-                                .and_then(|route| {
-                                    self.resolve_readable_route(
-                                        tenant,
-                                        key,
-                                        route,
-                                        &local_segments,
-                                        &readable_runtimes,
-                                        &refreshed_readable_runtimes,
-                                    )
-                                });
+                        let route = self.route_ops().load_route(&object_key).and_then(|route| {
+                            self.resolve_readable_route(
+                                tenant,
+                                key,
+                                route,
+                                &local_segments,
+                                &readable_runtimes,
+                                &refreshed_readable_runtimes,
+                            )
+                        });
                         if route.is_err() {
                             warn!(
                                 runtime = %self.lease.runtime,
@@ -2532,12 +2492,18 @@ impl StoreClient {
                         fragment_results.push(RANGE_READ_ERROR);
                         continue;
                     }
-                    if dst_offset.checked_add(size).is_none_or(|end| end > buffer_size) {
+                    if dst_offset
+                        .checked_add(size)
+                        .is_none_or(|end| end > buffer_size)
+                    {
                         fragment_results.push(RANGE_READ_ERROR);
                         continue;
                     }
                     let object_length = resolved_obj.replica.length as usize;
-                    if src_offset.checked_add(size).is_none_or(|end| end > object_length) {
+                    if src_offset
+                        .checked_add(size)
+                        .is_none_or(|end| end > object_length)
+                    {
                         fragment_results.push(RANGE_READ_ERROR);
                         continue;
                     }
@@ -2565,7 +2531,7 @@ impl StoreClient {
     }
 
     pub fn health_channel(&self) -> HealthChannel {
-        HealthChannel::new(self.metadata.clone(), self.lease(), self.lease_ttl_ms)
+        HealthChannel::new(self.nodes.clone(), self.lease(), self.lease_ttl_ms)
     }
 
     pub fn evacuate_owned_replicas_when_draining(&self) -> Result<usize> {
@@ -2586,7 +2552,7 @@ impl StoreClient {
     pub fn prepare_heartbeat(&mut self, expires_at_ms: u64) -> HeartbeatLease {
         let state = self.lifecycle_state();
         HealthUpdate(mooncake_store_lifecycle::LeaseUpdate::heartbeat(
-            Arc::new(ClientLeasePublisher(self.metadata.clone())),
+            Arc::new(ClientLeasePublisher(self.nodes.clone())),
             &mut self.lease,
             state,
             expires_at_ms,
@@ -2606,7 +2572,7 @@ impl StoreClient {
         );
         self.set_lifecycle_state(next_state);
         HealthUpdate(mooncake_store_lifecycle::LeaseUpdate::transition(
-            Arc::new(ClientLeasePublisher(self.metadata.clone())),
+            Arc::new(ClientLeasePublisher(self.nodes.clone())),
             &self.lease,
             operation,
         ))
@@ -2633,7 +2599,7 @@ impl Drop for StoreClient {
             // targets. Only then withdraw the owner label so a replacement
             // cannot start recovery while accepted writes are still flushing.
             self.storage_owner
-                .release_nof_ownership_on_shutdown(self.control_client.as_ref());
+                .release_nof_ownership_on_shutdown(&self.remote);
         }
         self.cold_tier.shutdown();
         if self.owns_local_state_lifecycle
@@ -2643,10 +2609,11 @@ impl Drop for StoreClient {
         }
         if self.owns_cold_tier_lifecycle {
             self.cleanup_owned_routes_on_shutdown();
-            self.storage_owner.unregister_cold_tier_devices_on_shutdown();
+            self.storage_owner
+                .unregister_cold_tier_devices_on_shutdown();
         }
         if !self.owns_local_state_lifecycle {
-            self._control_plane.shutdown();
+            self.peer_server.shutdown(&self.remote);
             return;
         }
         match self.cold_tier_shutdown_mode {
@@ -2659,8 +2626,7 @@ impl Drop for StoreClient {
                 let _ = self.flush_all_reclaims();
             }
         }
-        self.control_client.clear_channels();
-        self._control_plane.shutdown();
+        self.peer_server.shutdown(&self.remote);
         // Worker clones (restore-promotion threads) share the same
         // Arc<Mutex<StoreState>> as the primary client.  They must NOT
         // clean up shared state (memory, remote segments, local transports)
@@ -2695,7 +2661,6 @@ impl Drop for StoreClient {
             let _ = memory.release_scratch(transport);
         }
     }
-
 }
 
 impl StoreClient {
@@ -2764,7 +2729,7 @@ fn multi_buffer_requests_have_device_targets(requests: &[MultiBufferGetRequest<'
         request.buffers.iter().any(|buffer| {
             !buffer.is_empty()
                 && mooncake_store_rs_transport::ascend_pointer_is_device(
-                    buffer.as_ptr() as *mut c_void,
+                    buffer.as_ptr() as *mut c_void
                 ) == Some(true)
         })
     })
@@ -2783,15 +2748,14 @@ fn compat_put_policy(policy: Option<&ReplicationPolicy>) -> Option<ReplicationPo
     }
 }
 
-fn flatten_buffers_with_device_staging<'a>(
+pub(super) fn flatten_buffers_with_device_staging<'a>(
     buffers: &'a [&'a [u8]],
 ) -> Result<std::borrow::Cow<'a, [u8]>> {
     use std::ffi::c_void;
     if let [buffer] = buffers {
         if buffer.is_empty()
-            || mooncake_store_rs_transport::ascend_pointer_is_device(
-                buffer.as_ptr() as *mut c_void,
-            ) != Some(true)
+            || mooncake_store_rs_transport::ascend_pointer_is_device(buffer.as_ptr() as *mut c_void)
+                != Some(true)
         {
             return Ok(std::borrow::Cow::Borrowed(buffer));
         }
@@ -2800,9 +2764,8 @@ fn flatten_buffers_with_device_staging<'a>(
     let mut flattened = Vec::with_capacity(total);
     for buffer in buffers {
         if !buffer.is_empty()
-            && mooncake_store_rs_transport::ascend_pointer_is_device(
-                buffer.as_ptr() as *mut c_void,
-            ) == Some(true)
+            && mooncake_store_rs_transport::ascend_pointer_is_device(buffer.as_ptr() as *mut c_void)
+                == Some(true)
         {
             let mut host = vec![0u8; buffer.len()];
             mooncake_store_rs_transport::ascend_copy_d2h(

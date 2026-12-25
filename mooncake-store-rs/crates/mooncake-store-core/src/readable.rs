@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use mooncake_store_core::ClientRuntimeId;
+use crate::{ClientRuntimeId, ColdBackingState, ObjectRoute, RouteState};
 
 /// Name and epoch index for the current readable membership.
 ///
@@ -60,12 +60,37 @@ impl ReadableOwners {
             None => false,
         }
     }
+
+    pub fn route_is_readable(&self, route: &ObjectRoute) -> bool {
+        if route.state != RouteState::Active {
+            return false;
+        }
+        route
+            .replicas
+            .iter()
+            .any(|replica| self.contains(replica.owner.stable_id.0.as_str(), replica.owner.epoch.0))
+            || route
+                .nof_backing
+                .as_ref()
+                .is_some_and(|nof| nof.state == ColdBackingState::Materialized)
+            || route.cold_backing.as_ref().is_some_and(|cold| {
+                cold.state == ColdBackingState::Materialized
+                    && (self
+                        .contains_at_or_after(cold.owner.stable_id.0.as_str(), cold.owner.epoch.0)
+                        || cold.replicas.iter().any(|replica| {
+                            self.contains_at_or_after(
+                                replica.owner.stable_id.0.as_str(),
+                                replica.owner.epoch.0,
+                            )
+                        }))
+            })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mooncake_store_core::ClientEpoch;
+    use crate::ClientEpoch;
 
     #[test]
     fn readable_owners_distinguish_epochs_of_the_same_runtime() {

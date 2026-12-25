@@ -23,13 +23,14 @@ use mooncake_store_client::{
     StoreTransport,
 };
 use mooncake_store_core::{
-    CasResult, ClientLease, ClientLifecycleState, ClientRuntimeId, ClientStableId,
-    CompatibilityDescriptor, HandoffPlan, MetadataBackend, ObjectKey, ObjectRoute, RoutePolicy,
-    RoutePolicyDomain, RouteVersion, SegmentAnnouncement, SegmentLifecycleState, SegmentName,
-    StoreError, TenantObjectAccounting, TenantPolicy, TenantPolicyScope, TenantQuotaAbortOutcome,
+    ClientLease, ClientLifecycleState, ClientRuntimeId, ClientStableId, CompatibilityDescriptor,
+    HandoffPlan, MetadataBackend, ObjectKey, ObjectRoute, RoutePolicy, RoutePolicyDomain,
+    RouteVersion, SegmentAnnouncement, SegmentLifecycleState, SegmentName, StoreError,
+    TenantObjectAccounting, TenantPolicy, TenantPolicyScope, TenantQuotaAbortOutcome,
     TenantQuotaFinalizeOutcome, TenantQuotaFinalizeRequest, TenantQuotaReservation,
     TenantQuotaReservationOutcome, TenantQuotaReservationRequest, TenantQuotaState,
 };
+use mooncake_store_core::{RouteStore, RouteWriteResult};
 use mooncake_store_rs_metadata::InMemoryMetadataBackend;
 use mooncake_store_rs_transport::{
     Opcode, SegmentBuffer, SegmentInfo, SegmentKind, TransferProgress, TransferRequest,
@@ -417,14 +418,17 @@ pub fn build_client(name: &str) -> StoreClient {
     build_client_with_metadata(name, Arc::new(InMemoryMetadataBackend::new()))
 }
 
-pub fn build_client_with_metadata(name: &str, metadata: Arc<dyn MetadataBackend>) -> StoreClient {
+pub fn build_client_with_metadata(
+    name: &str,
+    metadata: Arc<impl mooncake_store_core::MetadataBackend + RouteStore + 'static>,
+) -> StoreClient {
     build_client_with_metadata_and_state(name, metadata, ClientLifecycleState::Active)
 }
 
 #[cfg(test)]
 pub(crate) fn build_client_with_metadata_and_expiry(
     name: &str,
-    metadata: Arc<dyn MetadataBackend>,
+    metadata: Arc<impl mooncake_store_core::MetadataBackend + RouteStore + 'static>,
     state: ClientLifecycleState,
     expires_at_ms: u64,
 ) -> StoreClient {
@@ -452,7 +456,7 @@ pub(crate) fn build_client_with_metadata_and_expiry(
 
 pub(crate) fn build_client_with_metadata_and_state(
     name: &str,
-    metadata: Arc<dyn MetadataBackend>,
+    metadata: Arc<impl mooncake_store_core::MetadataBackend + RouteStore + 'static>,
     state: ClientLifecycleState,
 ) -> StoreClient {
     let transport = Arc::new(TestTransport::new(&format!("{name}-segment")));
@@ -461,7 +465,7 @@ pub(crate) fn build_client_with_metadata_and_state(
 
 pub fn build_client_with_metadata_and_transport(
     name: &str,
-    metadata: Arc<dyn MetadataBackend>,
+    metadata: Arc<impl mooncake_store_core::MetadataBackend + RouteStore + 'static>,
     transport: Arc<dyn StoreTransport>,
     state: ClientLifecycleState,
 ) -> StoreClient {
@@ -605,6 +609,35 @@ impl RecoveryCountingMetadata {
     }
 }
 
+impl RouteStore for BlockingHealthMetadata {
+    fn compare_exchange(
+        &self,
+        key: &ObjectKey,
+        expected: Option<RouteVersion>,
+        next: Option<&ObjectRoute>,
+    ) -> mooncake_store_core::Result<RouteWriteResult> {
+        self.maybe_block(&self.block_route_cas);
+        self.inner.compare_exchange(key, expected, next)
+    }
+
+    fn get_object_route(
+        &self,
+        key: &ObjectKey,
+    ) -> mooncake_store_core::Result<Option<ObjectRoute>> {
+        self.maybe_block(&self.block_route_lookup);
+        if self.fail_route_lookup.load(Ordering::SeqCst) {
+            return Err(StoreError::Metadata(
+                "injected route lookup failure".to_string(),
+            ));
+        }
+        self.inner.get_object_route(key)
+    }
+
+    fn list_object_routes(&self) -> mooncake_store_core::Result<Vec<ObjectRoute>> {
+        self.inner.list_object_routes()
+    }
+}
+
 impl MetadataBackend for BlockingHealthMetadata {
     fn route_namespace(&self) -> String {
         self.inner.route_namespace()
@@ -684,34 +717,6 @@ impl MetadataBackend for BlockingHealthMetadata {
         next: SegmentLifecycleState,
     ) -> mooncake_store_core::Result<()> {
         self.inner.update_segment_state(owner, segment, next)
-    }
-
-    fn get_object_route(
-        &self,
-        key: &ObjectKey,
-    ) -> mooncake_store_core::Result<Option<ObjectRoute>> {
-        self.maybe_block(&self.block_route_lookup);
-        if self.fail_route_lookup.load(Ordering::SeqCst) {
-            return Err(StoreError::Metadata(
-                "injected route lookup failure".to_string(),
-            ));
-        }
-        self.inner.get_object_route(key)
-    }
-
-    fn list_object_routes(&self) -> mooncake_store_core::Result<Vec<ObjectRoute>> {
-        self.inner.list_object_routes()
-    }
-
-    fn compare_and_swap_object_route(
-        &self,
-        key: &ObjectKey,
-        expected: Option<RouteVersion>,
-        next: Option<&ObjectRoute>,
-    ) -> mooncake_store_core::Result<CasResult> {
-        self.maybe_block(&self.block_route_cas);
-        self.inner
-            .compare_and_swap_object_route(key, expected, next)
     }
 
     fn get_route_policy(
@@ -854,6 +859,35 @@ impl MetadataBackend for BlockingHealthMetadata {
 }
 
 #[cfg(test)]
+impl RouteStore for RecoveryCountingMetadata {
+    fn compare_exchange(
+        &self,
+        key: &ObjectKey,
+        expected: Option<RouteVersion>,
+        next: Option<&ObjectRoute>,
+    ) -> mooncake_store_core::Result<RouteWriteResult> {
+        self.inner.compare_exchange(key, expected, next)
+    }
+
+    fn get_object_route(
+        &self,
+        key: &ObjectKey,
+    ) -> mooncake_store_core::Result<Option<ObjectRoute>> {
+        if let Some(remaining) = self.route_read_budget.lock().as_mut() {
+            if *remaining == 0 {
+                return Err(StoreError::Metadata("simulated route outage".to_string()));
+            }
+            *remaining -= 1;
+        }
+        self.inner.get_object_route(key)
+    }
+
+    fn list_object_routes(&self) -> mooncake_store_core::Result<Vec<ObjectRoute>> {
+        self.inner.list_object_routes()
+    }
+}
+
+#[cfg(test)]
 impl MetadataBackend for RecoveryCountingMetadata {
     fn route_namespace(&self) -> String {
         self.inner.route_namespace()
@@ -937,33 +971,6 @@ impl MetadataBackend for RecoveryCountingMetadata {
         next: SegmentLifecycleState,
     ) -> mooncake_store_core::Result<()> {
         self.inner.update_segment_state(owner, segment, next)
-    }
-
-    fn get_object_route(
-        &self,
-        key: &ObjectKey,
-    ) -> mooncake_store_core::Result<Option<ObjectRoute>> {
-        if let Some(remaining) = self.route_read_budget.lock().as_mut() {
-            if *remaining == 0 {
-                return Err(StoreError::Metadata("simulated route outage".to_string()));
-            }
-            *remaining -= 1;
-        }
-        self.inner.get_object_route(key)
-    }
-
-    fn list_object_routes(&self) -> mooncake_store_core::Result<Vec<ObjectRoute>> {
-        self.inner.list_object_routes()
-    }
-
-    fn compare_and_swap_object_route(
-        &self,
-        key: &ObjectKey,
-        expected: Option<RouteVersion>,
-        next: Option<&ObjectRoute>,
-    ) -> mooncake_store_core::Result<CasResult> {
-        self.inner
-            .compare_and_swap_object_route(key, expected, next)
     }
 
     fn get_route_policy(

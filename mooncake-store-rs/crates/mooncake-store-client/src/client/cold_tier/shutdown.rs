@@ -157,7 +157,7 @@ impl StoreClient {
 
         let device_ids = self.storage_owner.cold_tier_devices.local_device_ids();
         for device_id in &device_ids {
-            let routes = match self.metadata.as_ref().list_object_routes_by_cold_backing(
+            let routes = match self.route_ops().list_routes_by_cold_backing(
                 &mooncake_store_core::ColdBackingRouteFilter {
                     device_id: Some(device_id.clone()),
                     limit: Some(MAX_DECOMMISSION_COLD_BACKINGS),

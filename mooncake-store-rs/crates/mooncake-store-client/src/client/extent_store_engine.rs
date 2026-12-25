@@ -7,7 +7,7 @@ use extent_store_manifest_log::{ExtentStoreManifestLog, ManifestScanIntegrity};
 #[cfg(feature = "gds")]
 use std::ffi::CString;
 use std::fs::{File as ExtentStoreFile, OpenOptions};
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Read, Write};
 use std::ops::DerefMut;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
@@ -222,7 +222,6 @@ struct ExtentStoreGdsLane {
     driver: Option<ExtentStoreCuFileDriver>,
 }
 
-#[cfg(feature = "gds")]
 struct ExtentStoreCuFileDriver;
 
 #[cfg(feature = "gds")]
@@ -459,27 +458,40 @@ struct ExtentStoreFixedFileGuard<'a> {
     fixed_file_key: Option<ExtentStoreFixedFileKey>,
 }
 
-include!("extent_store_io_worker.rs");
+#[path = "extent_store_io_worker.rs"]
+mod extent_store_io_worker;
+pub(super) use extent_store_io_worker::ExtentStoreBufferPool;
+use extent_store_io_worker::{
+    direct_reads_enabled, env_bool_default, env_u64, io_uring_unavailable, iouring_read_lane,
+    iouring_reads_enabled, packed_block_entry_count, packed_span_max_read_bytes,
+    pinned_cold_ordinary_fallback_enabled, pinned_prefetch_mode, read_io_worker_thread_count,
+    segment_preallocate_enabled, submit_read_batch_io_worker, submit_write_batch_io_worker,
+    ExtentStoreBufferLease, ExtentStoreBufferPoolState, ExtentStoreIoPriority,
+    ExtentStoreIoPriorityPermit, ExtentStoreIoPriorityState, ExtentStoreIoWorkerPool,
+    ExtentStoreReadWorker, ExtentStoreScratchArena, ExtentStoreScratchLease,
+};
+#[cfg(test)]
+use extent_store_io_worker::{direct_scratch_read_len, ExtentStoreScratchArenaState};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct ExtentStoreMaintenanceStats {
-    pub(crate) live_bytes: u64,
-    pub(crate) dead_bytes: u64,
-    pub(crate) segment_count: u64,
+struct ExtentStoreMaintenanceStats {
+    live_bytes: u64,
+    dead_bytes: u64,
+    segment_count: u64,
 }
 
 /// Counters for one orphan sweep pass over extent store segments.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct ExtentStoreOrphanSweepStats {
-    pub(crate) scanned_segments: u64,
-    pub(crate) scanned_records: u64,
-    pub(crate) reclaimed_records: u64,
-    pub(crate) reclaimed_bytes: u64,
-    pub(crate) unlinked_segments: u64,
-    pub(crate) skipped_segments: u64,
+pub(super) struct ExtentStoreOrphanSweepStats {
+    pub(super) scanned_segments: u64,
+    scanned_records: u64,
+    pub(super) reclaimed_records: u64,
+    pub(super) reclaimed_bytes: u64,
+    pub(super) unlinked_segments: u64,
+    pub(super) skipped_segments: u64,
     /// Entries left in place because a referenced packed block and its on-disk
     /// index disagree. The next pass retries once metadata settles.
-    pub(crate) deferred_records: u64,
+    pub(super) deferred_records: u64,
 }
 
 /// Generates `ExtentStoreIoCounters` (atomic) and `ExtentStoreIoStats` (snapshot) from a single
@@ -1379,7 +1391,7 @@ impl ExtentStoreEngine {
         self.io_counters.snapshot()
     }
 
-    pub(crate) fn maintenance_stats(&self) -> ExtentStoreMaintenanceStats {
+    fn maintenance_stats(&self) -> ExtentStoreMaintenanceStats {
         let inner = self.inner.lock();
         inner.segments.values().fold(
             ExtentStoreMaintenanceStats::default(),
@@ -2208,7 +2220,7 @@ impl ExtentStoreEngine {
     /// cannot change under the scan. A segment whose file was modified after it
     /// was selected is abandoned before anything is deleted. Segments are only
     /// unlinked once their live reference count reaches zero.
-    pub(crate) fn orphan_sweep(
+    fn orphan_sweep(
         &self,
         live: &ExtentStoreLiveIndex,
         max_segments: usize,
@@ -3818,7 +3830,7 @@ impl AlignedExtentStoreBuffer {
         Ok(buffer)
     }
 
-    pub(super) fn uninitialized(len: usize) -> Result<Self> {
+    fn uninitialized(len: usize) -> Result<Self> {
         if len == 0 {
             return Ok(Self {
                 ptr: std::ptr::NonNull::<u8>::dangling().as_ptr(),
@@ -4898,7 +4910,19 @@ fn push_iovec_after_skip(iovecs: &mut Vec<libc::iovec>, buffer: &[u8], remaining
     });
 }
 
-include!("extent_store_recovery.rs");
+#[path = "extent_store_recovery.rs"]
+mod extent_store_recovery;
+use extent_store_recovery::{
+    append_delete_journal_record, ensure_segment_allocated,
+    extent_store_pinned_error_allows_owned_fallback, maybe_validate_packed_block_payload,
+    open_segment, packed_entry_checksum_from_index, read_packed_block_entries,
+    recover_extent_store_segments, remove_extent_store_segment_file, validate_packed_block_buffer,
+    validate_pinned_record,
+};
+#[cfg(test)]
+use extent_store_recovery::{
+    delete_journal_path, encode_delete_journal_record, round_up_extent_store_allocation,
+};
 
 fn encode_record_header(
     header: &mut [u8],
@@ -4939,7 +4963,10 @@ fn encode_record_header_without_checksum(
     );
 }
 
-include!("extent_store_cold_backend.rs");
+#[path = "extent_store_cold_backend.rs"]
+mod extent_store_cold_backend;
+use extent_store_cold_backend::ExtentStorePinnedAccessTracker;
+pub(super) use extent_store_cold_backend::ExtentStoreStorageBackend;
 
 fn align_up(value: u64, alignment: u64) -> u64 {
     debug_assert!(alignment.is_power_of_two());
@@ -4952,6 +4979,7 @@ fn align_down(value: u64, alignment: u64) -> u64 {
 }
 
 #[cfg(test)]
+#[path = "."]
 mod extent_store_engine_tests {
     use super::*;
 
@@ -5059,8 +5087,8 @@ mod extent_store_engine_tests {
         );
     }
 
-    include!("extent_store_recovery_tests.rs");
-    include!("extent_store_io_worker_tests.rs");
+    mod extent_store_io_worker_tests;
+    mod extent_store_recovery_tests;
 
     #[test]
     fn disabled_fixed_buffer_registry_still_unbinds_existing_slot() {

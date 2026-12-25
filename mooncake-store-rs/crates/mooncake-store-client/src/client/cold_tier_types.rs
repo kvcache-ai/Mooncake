@@ -1,9 +1,12 @@
-// Cold tier configuration types.
-// Included via `include!()` at module level in mod.rs.
-//
-// These types are part of the public StoreClientBuilder API surface.
-// They configure device targets, watermarks, admission rate limits,
-// offload scheduling policy, and eviction priority.
+//! Cold tier configuration types.
+//!
+//! These types are part of the public StoreClientBuilder API surface.
+//! They configure device targets, watermarks, admission rate limits,
+//! offload scheduling policy, and eviction priority.
+
+use super::DEFAULT_RESTORE_PROMOTION_QUEUE_LIMIT;
+use mooncake_store_core::StoreError;
+use serde::{Deserialize, Serialize};
 
 /// Physical storage medium for a cold tier device.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

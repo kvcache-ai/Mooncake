@@ -9,7 +9,8 @@ use std::sync::Arc;
 
 use crate::client::cold_tier::nof::{NofBackend, NofTargetConfig, OpaquePhysicalKey};
 
-include!("capi.rs");
+mod capi;
+use capi::SDK_DEFAULT_MAX_VALUE_SIZE;
 
 mod executor;
 pub use executor::{KvcsCapiExecutor, KvcsLowLevelClient, KvcsMode};

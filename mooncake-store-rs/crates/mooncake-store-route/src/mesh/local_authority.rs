@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
+use mooncake_store_authority::{CasResult, RouteCasRequest};
 use mooncake_store_core::{
-    AllocationRouteIdentity, AllocationRouteReference, AllocationRouteReferenceState, CasResult,
-    ClientRuntimeId, ClientStableId, ObjectKey, ObjectRoute, Result, RouteCasRequest, RouteVersion,
+    AllocationRouteIdentity, AllocationRouteReference, AllocationRouteReferenceState,
+    ClientRuntimeId, ClientStableId, ObjectKey, ObjectRoute, Result, RouteVersion,
 };
 
 use super::registry::{
@@ -103,15 +104,6 @@ impl LocalRouteAuthority {
         )
     }
 
-    pub fn compare_and_swap_route(
-        &self,
-        key: &ObjectKey,
-        expected: Option<RouteVersion>,
-        next: Option<&ObjectRoute>,
-    ) -> Result<CasResult> {
-        authority_compare_and_swap(&self.namespace, &self.authority, key, expected, next)
-    }
-
     pub fn compare_and_swap_routes(&self, requests: &[RouteCasRequest]) -> Result<Vec<CasResult>> {
         authority_compare_and_swap_many(&self.namespace, &self.authority, requests)
     }
@@ -122,5 +114,16 @@ impl LocalRouteAuthority {
 
     pub fn replace_routes(&self, requests: &[RouteCasRequest]) -> Result<()> {
         authority_replace_many(&self.namespace, &self.authority, requests)
+    }
+}
+
+impl mooncake_store_authority::RouteCas for LocalRouteAuthority {
+    fn compare_and_swap_object_route(
+        &self,
+        key: &ObjectKey,
+        expected: Option<RouteVersion>,
+        next: Option<&ObjectRoute>,
+    ) -> Result<CasResult> {
+        authority_compare_and_swap(&self.namespace, &self.authority, key, expected, next)
     }
 }

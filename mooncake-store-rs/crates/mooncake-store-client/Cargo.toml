@@ -6,12 +6,13 @@ edition = "2021"
 [features]
 default = []
 gds = []
-# Opt-in dynamic link to the KVCS public C ABI. The vendor SDK stays outside Cargo's dependency
-# graph and is validated by build.rs only when this feature is enabled.
-kvcs-capi = []
+# Use the installed SDK only when the C API backend is requested.
+kvcs-capi = ["dep:mooncake-store-kvcs-sys"]
 nof-spdk = []
 
 [dependencies]
+mooncake-store-kvcs-sys = { path = "../mooncake-store-kvcs-sys", optional = true, features = ["sdk"] }
+mooncake-store-authority = { path = "../mooncake-store-authority" }
 libc = "0.2"
 io-uring = "0.7"
 mooncake-store-lifecycle      = { path = "../mooncake-store-lifecycle" }

@@ -1,88 +1,38 @@
+use super::*;
+use crate::control_plane::{
+    control_address_label, ControlPlaneClient, ControlPlaneHandle,
+    UnsupportedColdTierControlService,
+};
+use mooncake_store_core::{MetadataBackend, RouteStore};
+
+/// Helper clients inherit the same scoped providers during migration and hot upgrade.
+#[derive(Clone)]
+pub(super) struct HelperClientFactory {
+    metadata: Arc<dyn MetadataBackend>,
+    routes: Option<Arc<dyn RouteStore>>,
+}
+
+impl HelperClientFactory {
+    fn new(metadata: Arc<dyn MetadataBackend>, routes: Option<Arc<dyn RouteStore>>) -> Self {
+        Self { metadata, routes }
+    }
+
+    #[cfg(test)]
+    pub(super) fn storage_owner_test_backend(&self) -> Arc<dyn MetadataBackend> {
+        self.metadata.clone()
+    }
+
+    pub(super) fn builder(&self, stable_id: String) -> StoreClientBuilder {
+        StoreClientBuilder::from_backends(self.metadata.clone(), self.routes.clone(), stable_id)
+            .helper_runtime()
+    }
+}
+
 #[cfg(not(test))]
 const DEFAULT_STARTUP_PREWARM_MAX_DELAY: Duration = Duration::from_millis(250);
 #[cfg(test)]
 const DEFAULT_STARTUP_PREWARM_MAX_DELAY: Duration = Duration::ZERO;
 const STARTUP_PREWARM_SPREAD_ENV: &str = "MC_STORE_RS_STARTUP_PREWARM_SPREAD_MS";
-
-fn validate_startup_conflicts(
-    metadata: &dyn MetadataBackend,
-    control_client: &ControlPlaneClient,
-    local: &ClientLease,
-) -> Result<()> {
-    let Some(local_segment) = local.endpoints.segment_name.as_ref() else {
-        return validate_runtime_conflicts(metadata, control_client, local, None);
-    };
-    validate_runtime_conflicts(metadata, control_client, local, Some(local_segment))
-}
-
-fn validate_runtime_conflicts(
-    metadata: &dyn MetadataBackend,
-    control_client: &ControlPlaneClient,
-    local: &ClientLease,
-    local_segment: Option<&SegmentName>,
-) -> Result<()> {
-    if let Some(segment) = local_segment {
-        validate_segment_owner_conflict(metadata, control_client, local, segment)?;
-    }
-    Ok(())
-}
-
-fn validate_segment_owner_conflict(
-    metadata: &dyn MetadataBackend,
-    control_client: &ControlPlaneClient,
-    local: &ClientLease,
-    segment: &SegmentName,
-) -> Result<()> {
-    for remote in metadata.list_live_clients()? {
-        if remote.runtime == local.runtime || remote.state != ClientLifecycleState::Active {
-            continue;
-        }
-        let lease_names_segment = remote
-            .endpoints
-            .segment_name
-            .as_ref()
-            .is_some_and(|name| name == segment);
-        let metadata_names_segment = metadata
-            .get_segment(&remote.runtime, segment)?
-            .filter(|announcement| announcement.state == SegmentLifecycleState::Active)
-            .is_some();
-        if !lease_names_segment && !metadata_names_segment {
-            continue;
-        }
-        if !validate_reachable_runtime(control_client, local, &remote)? {
-            continue;
-        }
-        return Err(StoreError::Conflict(format!(
-            "segment {} is already owned by live runtime {}",
-            segment.0, remote.runtime
-        )));
-    }
-    Ok(())
-}
-
-fn validate_reachable_runtime(
-    control_client: &ControlPlaneClient,
-    local: &ClientLease,
-    remote: &ClientLease,
-) -> Result<bool> {
-    match control_client.probe_reachability(remote) {
-        crate::control_plane::ControlPlaneReachability::Reachable => Ok(true),
-        crate::control_plane::ControlPlaneReachability::Unreachable => {
-            debug!(
-                local_runtime = %local.runtime,
-                remote_runtime = %remote.runtime,
-                "startup guard ignored unreachable live lease during takeover validation"
-            );
-            Ok(false)
-        }
-        crate::control_plane::ControlPlaneReachability::Unknown(error) => {
-            Err(StoreError::Conflict(format!(
-                "startup guard cannot validate existing runtime {}: {error}",
-                remote.runtime
-            )))
-        }
-    }
-}
 
 fn normalize_storage_label(
     local_memory: &LocalMemoryConfig,
@@ -112,7 +62,8 @@ fn normalize_route_label(local_memory: &LocalMemoryConfig, labels: &mut BTreeMap
 
 pub struct StoreClientBuilder {
     metadata: Arc<dyn MetadataBackend>,
-    metadata_is_tenant_scoped: bool,
+    route_store: Option<Arc<dyn RouteStore>>,
+    is_helper: bool,
     stable_id: ClientStableId,
     compatibility: CompatibilityDescriptor,
     endpoints: ClientEndpointSet,
@@ -146,10 +97,45 @@ pub struct StoreClientBuilder {
 }
 
 impl StoreClientBuilder {
-    pub fn new(metadata: Arc<dyn MetadataBackend>, stable_id: impl Into<String>) -> Self {
+    /// Use a single built-in backend for the control plane and route storage.
+    pub fn new<B: MetadataBackend + RouteStore + 'static>(
+        backend: Arc<B>,
+        stable_id: impl Into<String>,
+    ) -> Self {
+        Self::new_with_backends(backend.clone(), backend, stable_id)
+    }
+
+    /// Build an embedded client with control-plane metadata only.
+    pub fn new_embedded(metadata: Arc<dyn MetadataBackend>, stable_id: impl Into<String>) -> Self {
+        Self::from_backends(
+            crate::observability::observe_metadata_backend(metadata),
+            None,
+            stable_id,
+        )
+    }
+
+    /// Attach the authoritative store for MetadataOnly or a recovery index for EmbeddedWrh.
+    pub fn new_with_backends(
+        metadata: Arc<dyn MetadataBackend>,
+        routes: Arc<dyn RouteStore>,
+        stable_id: impl Into<String>,
+    ) -> Self {
+        Self::from_backends(
+            crate::observability::observe_metadata_backend(metadata),
+            Some(crate::observability::observe_route_store(routes)),
+            stable_id,
+        )
+    }
+
+    fn from_backends(
+        metadata: Arc<dyn MetadataBackend>,
+        route_store: Option<Arc<dyn RouteStore>>,
+        stable_id: impl Into<String>,
+    ) -> Self {
         Self {
-            metadata: crate::observability::observe_metadata_backend(metadata),
-            metadata_is_tenant_scoped: false,
+            metadata,
+            route_store,
+            is_helper: false,
             stable_id: ClientStableId::new(stable_id),
             compatibility: CompatibilityDescriptor::default(),
             endpoints: ClientEndpointSet::default(),
@@ -217,8 +203,8 @@ impl StoreClientBuilder {
         self
     }
 
-    pub(crate) fn tenant_scoped_metadata(mut self) -> Self {
-        self.metadata_is_tenant_scoped = true;
+    fn helper_runtime(mut self) -> Self {
+        self.is_helper = true;
         self
     }
 
@@ -387,7 +373,7 @@ impl StoreClientBuilder {
 
     #[cfg(test)]
     #[allow(dead_code)]
-    fn cold_tier_backend_override(
+    pub(super) fn cold_tier_backend_override(
         mut self,
         cold_tier_id: impl Into<String>,
         backend: Arc<dyn PersistentStorageBackend>,
@@ -398,6 +384,14 @@ impl StoreClientBuilder {
     }
 
     pub fn build(self, expires_at_ms: u64) -> Result<StoreClient> {
+        if self.route_store.is_none()
+            && (self.route_control == RouteControlMode::MetadataOnly
+                || self.nof_targets.iter().any(|target| target.is_managed()))
+        {
+            return Err(StoreError::Unsupported(
+                "MetadataOnly routing and managed NoF require a route store with route CAS".into(),
+            ));
+        }
         crate::observability::install_peer_rpc_metrics();
         if self.default_tenant.is_empty() {
             return Err(StoreError::InvalidState(
@@ -415,10 +409,8 @@ impl StoreClientBuilder {
         let mut endpoints = self.endpoints;
         normalize_storage_label(&self.local_memory, &mut endpoints.labels)?;
         normalize_route_label(&self.local_memory, &mut endpoints.labels);
-        let nof_target_set_fingerprint = cold_tier::nof::target_set_fingerprint(
-            &self.nof_targets,
-            self.nof_replica_count,
-        )?;
+        let nof_target_set_fingerprint =
+            cold_tier::nof::target_set_fingerprint(&self.nof_targets, self.nof_replica_count)?;
         if let Some(fingerprint) = nof_target_set_fingerprint.as_ref() {
             endpoints.labels.insert(
                 cold_tier::nof::NOF_TARGET_SET_LABEL.to_string(),
@@ -459,7 +451,7 @@ impl StoreClientBuilder {
             }
         }
         let default_scope = NamespaceScope::with_defaults(Some(&self.default_tenant), None, None);
-        let runtime_metadata = if self.metadata_is_tenant_scoped
+        let runtime_metadata = if self.is_helper
             || self.metadata.bound_tenant() == Some(self.default_tenant.as_str())
         {
             self.metadata.clone()
@@ -468,10 +460,28 @@ impl StoreClientBuilder {
                 .for_tenant(&self.default_tenant)
                 .unwrap_or_else(|| self.metadata.clone())
         };
+        let route_store = self
+            .route_store
+            .map(|routes| {
+                if let Some(bound) = routes.bound_route_tenant() {
+                    if bound != self.default_tenant {
+                        return Err(StoreError::InvalidState(format!(
+                            "route store tenant {bound} does not match client tenant {}",
+                            self.default_tenant
+                        )));
+                    }
+                    return Ok(routes);
+                }
+                if self.is_helper {
+                    return Ok(routes);
+                }
+                Ok(routes
+                    .for_route_tenant(&self.default_tenant)
+                    .unwrap_or(routes))
+            })
+            .transpose()?;
         let effective_tenant_policy =
             resolve_effective_tenant_policy(runtime_metadata.as_ref(), &default_scope)?;
-        let effective_namespace_quota =
-            resolved_namespace_quota(&effective_tenant_policy).or(self.namespace_quota.clone());
         let effective_route_control = self.route_control;
         let mut effective_compatibility = self.compatibility;
         if effective_route_control == RouteControlMode::MetadataOnly {
@@ -490,12 +500,20 @@ impl StoreClientBuilder {
         let allocator = Arc::new(Mutex::new(LocalAllocatorState::default()));
         let lifecycle_state = Arc::new(NodeLifecycle::new(published_initial_state));
         let route_write_gate = Arc::new(RouteWriteGate::default());
+        let nodes = NodeRegistry::new(runtime_metadata.clone())
+            .with_managed_labels(&cold_tier::nof::NOF_MANAGED_LABELS);
         let route_namespace = runtime_metadata.route_namespace();
+        let bound_tenant = runtime_metadata.bound_tenant().map(str::to_owned);
+        let helpers = HelperClientFactory::new(runtime_metadata.clone(), route_store.clone());
         let live_client_cache = shared_live_client_cache(&route_namespace);
         let suspect_runtime_cache = shared_suspect_runtime_cache(&route_namespace);
         let cold_tier_device_cache = shared_cold_tier_device_cache(&route_namespace);
         let control_client = Arc::new(ControlPlaneClient::new()?);
+        let reachability = NodeReachability::new(control_client.clone());
+        let remote = RemoteAccess::new(control_client.clone());
 
+        // Migration writers inherit labels but never own the coordinating node's queue.
+        endpoints.labels.remove(crate::MIGRATION_COORDINATOR_LABEL);
         let template = ClientLease {
             runtime: ClientRuntimeId {
                 stable_id: self.stable_id.clone(),
@@ -506,12 +524,8 @@ impl StoreClientBuilder {
             endpoints: endpoints.clone(),
             expires_at_ms,
         };
-        validate_startup_conflicts(
-            runtime_metadata.as_ref(),
-            control_client.as_ref(),
-            &template,
-        )?;
-        let runtime = runtime_metadata.allocate_client_lease(&template)?;
+        reachability.validate_startup(&nodes, &template)?;
+        let runtime = nodes.allocate_client_lease(&template)?;
         let provisional_lease = ClientLease {
             runtime: runtime.clone(),
             state: template.state,
@@ -526,10 +540,13 @@ impl StoreClientBuilder {
             effective_route_control,
             effective_route_topk,
         )?;
-        let local_authority = Arc::new(LocalAuthorityAdapter {
-            lifecycle_state: lifecycle_state.clone(),
-            route_write_gate: route_write_gate.clone(),
-        });
+        let local_authority =
+            (effective_route_control == RouteControlMode::EmbeddedWrh).then(|| {
+                Arc::new(LocalAuthorityAdapter {
+                    lifecycle_state: lifecycle_state.clone(),
+                    route_write_gate: route_write_gate.clone(),
+                }) as Arc<dyn mooncake_store_route::RouteAuthorityService>
+            });
         let cold_tier_enabled = cold_tier::cold_tier_enabled();
         let nof_configured = !self.nof_targets.is_empty();
         if nof_configured && effective_route_control != RouteControlMode::EmbeddedWrh {
@@ -554,39 +571,23 @@ impl StoreClientBuilder {
                 ),
             },
             runtime_metadata.clone(),
+            route_store.clone(),
             &provisional_lease,
             control_client.clone(),
             live_client_cache.clone(),
             suspect_runtime_cache.clone(),
-        );
+        )?;
         // Pre-populate the live client cache before cold tier bootstrap so that
         // route_directory queries (which call cached_live_client_snapshot) do not
         // fail with "snapshot not initialized".
         if !resolved_cold_tier.is_empty() || nof_configured {
-            prewarm_live_client_cache(
-                runtime_metadata.as_ref(),
-                &live_client_cache,
-                &provisional_lease,
-            )?;
+            prewarm_live_client_cache(&nodes, &live_client_cache, &provisional_lease)?;
         }
         // Detect if any configured device was previously registered under a
         // different cold_tier_id (same physical target). Track old IDs so we
         // can register aliases in the backend resolver for route compatibility.
-        let mut cold_tier_aliases: Vec<(String, String)> = Vec::new(); // (old_id, new_id)
-        for resolved in &resolved_cold_tier {
-            if let Some(existing) =
-                find_existing_device_by_target(runtime_metadata.as_ref(), resolved)?
-            {
-                tracing::info!(
-                    old_device_id = %existing.device_id,
-                    new_cold_tier_id = %resolved.cold_tier_id,
-                    target = ?resolved.target,
-                    "cold tier device previously registered under different ID, will register alias"
-                );
-                cold_tier_aliases.push((existing.device_id.clone(), resolved.cold_tier_id.clone()));
-            }
-            bootstrap_cold_tier_device(runtime_metadata.as_ref(), &runtime, resolved)?;
-        }
+        let cold_tier_aliases =
+            cold_tier::register_devices(runtime_metadata.as_ref(), &runtime, &resolved_cold_tier)?;
         let default_cold_tier_id = resolved_cold_tier
             .first()
             .map(|r| r.cold_tier_id.clone())
@@ -650,6 +651,7 @@ impl StoreClientBuilder {
             self.nof_replica_count,
             runtime.clone(),
             runtime_metadata.clone(),
+            route_store.clone(),
             live_client_cache.clone(),
             nof_target_set_fingerprint.unwrap_or_default(),
         )?
@@ -658,7 +660,7 @@ impl StoreClientBuilder {
                 route_directory.clone(),
                 provisional_lease.clone(),
             ),
-            control_client.clone(),
+            remote.clone(),
         );
         for target_id in nof_targets.target_ids() {
             if cold_tier_resolver.has_backend(target_id) {
@@ -696,21 +698,28 @@ impl StoreClientBuilder {
             request_timeout_override: self.request_timeout_override,
             allocation_lifecycle: self.allocation_lifecycle,
         });
-        let migration_adapter =
-            Arc::new(LocalMigrationAdapter::new(LocalMigrationExecutionContext {
-                executor_stable_id: runtime.stable_id.clone(),
-                base_lease: provisional_lease.clone(),
-                metadata: runtime_metadata.clone(),
-                transport_factory: self.transport_factory.clone(),
-                default_tenant: self.default_tenant.clone(),
-                local_memory: self.local_memory.clone(),
-                write_mode: self.write_mode.clone(),
-                route_control: effective_route_control,
-                route_topk: effective_route_topk,
-                transfer_stall_timeout: self.transfer_stall_timeout,
-                request_timeout_override: self.request_timeout_override,
-                executions: Arc::new(Mutex::new(BTreeMap::new())),
-            }));
+        let executor = LocalMigrationAdapter::new(LocalMigrationExecutionContext {
+            executor_stable_id: runtime.stable_id.clone(),
+            base_lease: provisional_lease.clone(),
+            helpers: helpers.clone(),
+            transport_factory: self.transport_factory.clone(),
+            default_tenant: self.default_tenant.clone(),
+            local_memory: self.local_memory.clone(),
+            write_mode: self.write_mode.clone(),
+            route_control: effective_route_control,
+            route_topk: effective_route_topk,
+            transfer_stall_timeout: self.transfer_stall_timeout,
+            request_timeout_override: self.request_timeout_override,
+            executions: Arc::new(Mutex::new(BTreeMap::new())),
+        });
+        let migrations = Arc::new(NodeMigrations::new(
+            executor,
+            nodes.clone(),
+            RouteOperations::new(route_directory.clone(), provisional_lease.clone()),
+            remote.clone(),
+            self.default_tenant.clone(),
+            route_namespace.clone(),
+        ));
         let cold_tier_control: Arc<dyn crate::control_plane::ColdTierControlService> =
             if cold_tier_enabled {
                 storage_adapter.clone()
@@ -722,18 +731,25 @@ impl StoreClientBuilder {
             local_authority.clone(),
             storage_adapter.clone(),
             storage_adapter.clone(),
-            migration_adapter,
+            migrations.clone(),
             cold_tier_control,
         )?;
-        crate::route_directory::bind_local_authority_service(
-            &route_namespace,
-            &runtime.stable_id,
-            local_authority,
-        );
+        if let Some(local_authority) = local_authority {
+            crate::route_directory::bind_local_authority_service(
+                &route_namespace,
+                &runtime.stable_id,
+                local_authority,
+            );
+        }
         endpoints
             .labels
             .entry(control_address_label().to_string())
             .or_insert_with(|| control_plane.address().to_string());
+        if !self.is_helper {
+            endpoints
+                .labels
+                .insert(crate::MIGRATION_COORDINATOR_LABEL.into(), "true".into());
+        }
         let mut lease = ClientLease {
             runtime: runtime.clone(),
             state: published_initial_state,
@@ -741,65 +757,46 @@ impl StoreClientBuilder {
             endpoints,
             expires_at_ms,
         };
-        cold_tier::nof::upsert_client_lease_preserving_nof_labels(
-            runtime_metadata.as_ref(),
-            &mut lease,
-        )?;
-        prewarm_live_client_cache(runtime_metadata.as_ref(), &live_client_cache, &lease)?;
+        nodes.publish_lease(&mut lease)?;
+        prewarm_live_client_cache(&nodes, &live_client_cache, &lease)?;
         if !startup_activation_pending {
-            run_deferred_cold_tier_reconciles(
-                std::mem::take(&mut deferred_reconciles),
-                runtime_metadata.as_ref(),
-                route_directory.as_ref(),
-                &lease,
-            );
+            storage_owner.run_deferred_reconciles(std::mem::take(&mut deferred_reconciles), &lease);
         }
         let prewarm_delay = startup_prewarm_delay(&runtime, self.startup_prewarm_max_delay);
         if !prewarm_delay.is_zero() {
             std::thread::sleep(prewarm_delay);
-            refresh_live_client_cache(
-                runtime_metadata.as_ref(),
-                &live_client_cache,
-                "live_client_snapshot_prewarm",
-            )?;
+            refresh_live_client_cache(&nodes, &live_client_cache, "live_client_snapshot_prewarm")?;
         }
-        prewarm_segment_target_chunk_cache(
-            runtime_metadata.as_ref(),
-            &live_client_cache,
-            &state,
-            &lease,
-        )?;
-        live_client_cache.lock().store_tenant_quota_policy(
-            self.default_tenant.clone(),
-            None,
-            effective_namespace_quota
-                .as_ref()
-                .map(|quota| TenantQuotaPolicy {
-                    max_bytes: quota.max_bytes,
-                    max_objects: quota.max_objects,
-                }),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64,
-        );
+        prewarm_segment_target_chunk_cache(&nodes, &live_client_cache, &state, &lease)?;
+        let quota_policies = live_client_cache.lock().quota_policies.clone();
+        let fallback = effective_tenant_policy.quota.clone().or_else(|| {
+            self.namespace_quota.map(|quota| TenantQuotaPolicy {
+                max_bytes: quota.max_bytes,
+                max_objects: quota.max_objects,
+            })
+        });
+        quota_policies.seed(self.default_tenant.clone(), fallback.clone(), now_ms());
+        let tenant_quota = Arc::new(TenantQuota::new(
+            runtime_metadata.clone(),
+            quota_policies,
+            fallback,
+            runtime.clone(),
+            record_quota_event,
+        ));
         let refresh_cold_tier_devices = storage_owner.has_local_cold_tier_work();
         if refresh_cold_tier_devices {
-            refresh_cold_tier_device_cache(
-                runtime_metadata.as_ref(),
-                &cold_tier_device_cache,
-                "cold_tier_device_snapshot_prewarm",
-            )?;
+            storage_owner
+                .cold_tier_devices
+                .refresh_device_cache("cold_tier_device_snapshot_prewarm")?;
         }
         let membership_sync = spawn_membership_sync(
             &runtime,
-            runtime_metadata.clone(),
-            live_client_cache.clone(),
-            if refresh_cold_tier_devices {
-                Some(cold_tier_device_cache.clone())
-            } else {
-                None
+            MembershipServices {
+                nodes: nodes.clone(),
+                quota: tenant_quota.clone(),
+                cold_tier: refresh_cold_tier_devices.then(|| Arc::downgrade(&storage_owner)),
             },
+            live_client_cache.clone(),
             self.live_client_sync_interval,
             route_namespace.clone(),
             suspect_runtime_cache.clone(),
@@ -810,24 +807,20 @@ impl StoreClientBuilder {
             &self.local_memory,
             storage_owner.clone(),
         )?;
-        let async_replica_tracking = AsyncReplicaTrackHandle::spawn(
-            &runtime,
-            runtime_metadata.clone(),
-            control_client.clone(),
-            live_client_cache.clone(),
-        )?;
+        let report_peers = Arc::new(remote::ReportPeers {
+            nodes: nodes.clone(),
+            remote: remote.clone(),
+            cache: live_client_cache.clone(),
+        });
+        let async_replica_tracking =
+            AsyncReplicaTrackHandle::spawn(&runtime, report_peers.clone())?;
         let async_delete_pending = AsyncDeletePendingHandle::spawn(
             &runtime,
-            runtime_metadata.clone(),
-            control_client.clone(),
+            nodes.clone(),
+            remote.clone(),
             live_client_cache.clone(),
         )?;
-        let async_route_hit_reporting = AsyncRouteHitReportHandle::spawn(
-            &runtime,
-            runtime_metadata.clone(),
-            control_client.clone(),
-            live_client_cache.clone(),
-        )?;
+        let async_route_hit_reporting = AsyncRouteHitReportHandle::spawn(&runtime, report_peers)?;
         let cold_tier_configured =
             cold_tier_enabled && (!resolved_cold_tier.is_empty() || nof_configured);
         let restore_promotions = Arc::new(RestorePromotionQueue::new(1024, 32, 32));
@@ -844,10 +837,15 @@ impl StoreClientBuilder {
             cold_tier::ColdTierHandle::disabled(restore_promotions.clone())
         };
         Ok(StoreClient {
-            metadata: runtime_metadata,
+            nodes,
+            reachability,
+            route_namespace,
+            bound_tenant,
+            helpers,
             route_directory,
-            _control_plane: control_plane,
-            control_client,
+            peer_server: remote::PeerServer::new(control_plane),
+            migrations,
+            remote,
             allocator,
             storage_owner,
             lease,
@@ -868,12 +866,13 @@ impl StoreClientBuilder {
             request_timeout_override: self.request_timeout_override,
             lifecycle_state,
             route_write_gate,
-            startup_activation: mooncake_store_lifecycle::StartupActivation::new(startup_activation_pending),
+            startup_activation: mooncake_store_lifecycle::StartupActivation::new(
+                startup_activation_pending,
+            ),
             heartbeat_recovery: Default::default(),
-            tenant_quota_reservation_counter: Arc::new(AtomicU64::new(1)),
+            tenant_quota,
             route_control: effective_route_control,
             route_topk: effective_route_topk,
-            namespace_quota: effective_namespace_quota,
             execution_fairness: resolved_execution_fairness(&effective_tenant_policy)
                 .or(self.execution_fairness),
             bandwidth_shaping: resolved_bandwidth_shaping(&effective_tenant_policy)
@@ -904,104 +903,6 @@ fn delete_marker_budget_bytes(storage_bytes: usize) -> usize {
     ((storage_bytes as f64 * ratio) as usize).max(MIN_BUDGET_BYTES)
 }
 
-fn bootstrap_route_policy(
-    metadata: &dyn MetadataBackend,
-    lease: &ClientLease,
-    default_tenant: &str,
-    route_control: RouteControlMode,
-    route_topk: usize,
-) -> Result<()> {
-    let local = RoutePolicy {
-        route_topk: route_topk as u32,
-        route_control,
-        created_by: lease.runtime.clone(),
-        created_at_ms: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64,
-    };
-    bootstrap_default_route_policy(metadata, &local)?;
-    match effective_route_policy(metadata, default_tenant)? {
-        Some(effective) => validate_route_policy(&local, &effective),
-        None => Err(StoreError::InvalidState(
-            "default route policy is missing".to_string(),
-        )),
-    }
-}
-
-fn resolve_effective_tenant_policy(
-    metadata: &dyn MetadataBackend,
-    scope: &NamespaceScope,
-) -> Result<TenantPolicySpec> {
-    let mut resolved = TenantPolicySpec::default();
-    for policy_scope in TenantPolicyScope::ancestors(scope) {
-        if let Some(policy) = metadata.get_tenant_policy(&policy_scope)? {
-            resolved = resolved.merged_with(&policy.spec);
-        }
-    }
-    Ok(resolved)
-}
-
-fn route_topk_from_tenant_spec(spec: &TenantPolicySpec) -> Option<usize> {
-    spec.routing.as_ref()?.route_topk.map(|v| v as usize)
-}
-
-fn effective_route_policy(
-    metadata: &dyn MetadataBackend,
-    default_tenant: &str,
-) -> Result<Option<RoutePolicy>> {
-    if let Some(tenant_policy) =
-        metadata.get_route_policy(&RoutePolicyDomain::Tenant(default_tenant.to_string()))?
-    {
-        return Ok(Some(tenant_policy));
-    }
-    metadata.get_route_policy(&RoutePolicyDomain::Default)
-}
-
-fn bootstrap_default_route_policy(
-    metadata: &dyn MetadataBackend,
-    local: &RoutePolicy,
-) -> Result<()> {
-    let domain = RoutePolicyDomain::Default;
-    match metadata.get_route_policy(&domain)? {
-        Some(_) => Ok(()),
-        None => {
-            if metadata.put_route_policy_if_absent(&domain, local)? {
-                return Ok(());
-            }
-            metadata
-                .get_route_policy(&domain)?
-                .ok_or_else(|| {
-                    StoreError::InvalidState(
-                        "route policy bootstrap raced but no policy was readable afterward"
-                            .to_string(),
-                    )
-                })
-                .map(|_| ())
-        }
-    }
-}
-
-fn validate_route_policy(local: &RoutePolicy, existing: &RoutePolicy) -> Result<()> {
-    if local.semantically_matches(existing) {
-        return Ok(());
-    }
-    Err(StoreError::InvalidState(format!(
-        "route policy mismatch: local(route_control={:?}, route_topk={}) metadata(route_control={:?}, route_topk={})",
-        local.route_control,
-        local.route_topk,
-        existing.route_control,
-        existing.route_topk,
-    )))
-}
-
-fn resolved_namespace_quota(spec: &TenantPolicySpec) -> Option<NamespaceQuota> {
-    spec.quota.as_ref().map(|quota| NamespaceQuota {
-        max_bytes: quota.max_bytes,
-        max_objects: quota.max_objects,
-    })
-}
-
 fn resolved_execution_fairness(spec: &TenantPolicySpec) -> Option<ExecutionFairness> {
     spec.fairness.as_ref().map(|fairness| ExecutionFairness {
         max_remote_batch_items_per_tenant: fairness.max_remote_batch_items_per_tenant,
@@ -1021,11 +922,11 @@ fn resolved_placement_policy(spec: &TenantPolicySpec) -> Option<TenantPlacementP
 }
 
 fn prewarm_live_client_cache(
-    metadata: &dyn MetadataBackend,
+    nodes: &NodeRegistry,
     live_client_cache: &SharedLiveClientCache,
     local_lease: &ClientLease,
 ) -> Result<()> {
-    match metadata.list_live_clients() {
+    match nodes.list_live_clients() {
         Ok(leases) => {
             let live_leases = filter_live_client_leases(&leases);
             registry::record_runtime_leases(&live_leases);
@@ -1042,7 +943,7 @@ fn prewarm_live_client_cache(
 }
 
 fn prewarm_segment_target_chunk_cache(
-    metadata: &dyn MetadataBackend,
+    nodes: &NodeRegistry,
     live_client_cache: &SharedLiveClientCache,
     state: &Mutex<StoreState>,
     local_lease: &ClientLease,
@@ -1063,7 +964,7 @@ fn prewarm_segment_target_chunk_cache(
         let Some(segment_name) = lease.endpoints.segment_name.as_ref() else {
             continue;
         };
-        match metadata.get_segment(&lease.runtime, segment_name) {
+        match nodes.get_segment(&lease.runtime, segment_name) {
             Ok(Some(segment))
                 if segment.state == SegmentLifecycleState::Active
                     && !segment.target_chunks.is_empty() =>
@@ -1099,7 +1000,7 @@ fn startup_prewarm_max_delay_from_env() -> Duration {
         .unwrap_or(DEFAULT_STARTUP_PREWARM_MAX_DELAY)
 }
 
-fn startup_prewarm_delay(runtime: &ClientRuntimeId, max_delay: Duration) -> Duration {
+pub(super) fn startup_prewarm_delay(runtime: &ClientRuntimeId, max_delay: Duration) -> Duration {
     let max_delay_ms = max_delay.as_millis().min(u128::from(u64::MAX)) as u64;
     Duration::from_millis(stable_phase_spread_ms(
         &runtime.to_string(),

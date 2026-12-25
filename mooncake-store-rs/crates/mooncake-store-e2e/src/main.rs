@@ -1398,7 +1398,7 @@ fn verify_true_client_shrink(
 }
 
 fn verify_embedded_route_directory_offloads_metadata(
-    metadata: &dyn MetadataBackend,
+    metadata: &dyn mooncake_store_core::RouteStore,
     writer: &StoreClient,
     reader: &StoreClient,
     value_size: usize,

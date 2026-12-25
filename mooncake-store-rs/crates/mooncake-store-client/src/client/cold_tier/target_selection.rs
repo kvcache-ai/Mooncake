@@ -22,7 +22,7 @@ use super::replica_policy::{
 /// When a non-primary target is selected, rewrites `cold_backing` primary fields
 /// (`owner`, `cold_tier_id`, `object_locator`) so that the cold placeholder points
 /// at the selected local/remote target.
-pub(in super::super) fn select_cold_backing_target(
+pub(super) fn select_cold_backing_target(
     cold_backing: &mut mooncake_store_core::ColdBackingRoute,
     is_local: impl Fn(&str) -> bool,
 ) {
@@ -50,7 +50,7 @@ pub(in super::super) fn select_cold_backing_target(
     );
 }
 
-pub(in super::super) fn promote_cold_backing_target(
+pub(super) fn promote_cold_backing_target(
     cold_backing: &mut mooncake_store_core::ColdBackingRoute,
     selected: &ReplicaTargetResult,
 ) {
@@ -91,7 +91,7 @@ pub(in super::super) fn promote_cold_backing_target(
 /// `GLOBAL_ACCUM_IOS` uses `RwLock<HashMap>` + `AtomicU64` (shared read lock +
 /// atomic increment), and `inflight_snapshot` is taken once at construction via
 /// `try_lock`.  `select_target` avoids exclusive locks on the common path.
-pub(in super::super) struct ReplicaTargetSelector {
+pub(super) struct ReplicaTargetSelector {
     /// Per-target IO count within this batch.  Vec with linear scan — device
     /// count is tens at most, and contiguous memory beats HashMap key
     /// construction + hashing.  No clones needed for lookup (borrowed compare).
@@ -108,10 +108,10 @@ struct BatchIoEntry {
 }
 
 /// Result of target selection — full routing info for the chosen replica.
-pub(in super::super) struct ReplicaTargetResult {
-    pub owner: ClientRuntimeId,
-    pub target_id: String,
-    pub object_locator: String,
+pub(super) struct ReplicaTargetResult {
+    owner: ClientRuntimeId,
+    target_id: String,
+    object_locator: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -170,7 +170,7 @@ fn increment_global_accum(owner: &ClientRuntimeId, target_id: &str) {
 impl ReplicaTargetSelector {
     /// Create a new selector, snapshotting inflight restore counts from
     /// the admission controller (non-blocking: returns empty on contention).
-    pub fn new(admission: &super::super::ColdTierAdmission) -> Self {
+    pub(super) fn new(admission: &super::super::ColdTierAdmission) -> Self {
         let inflight_snapshot = match admission.try_snapshot_device_inflight() {
             Some(map) => map.into_iter().collect(),
             None => Vec::new(),
@@ -227,7 +227,7 @@ impl ReplicaTargetSelector {
     /// fairness.
     ///
     /// Hot path: zero exclusive locks; only lookup keys and the final result are cloned.
-    pub fn select_target(&mut self, backing: &ColdBackingRoute) -> ReplicaTargetResult {
+    pub(super) fn select_target(&mut self, backing: &ColdBackingRoute) -> ReplicaTargetResult {
         let targets = backing.all_targets();
         if targets.len() <= 1 {
             let target = targets

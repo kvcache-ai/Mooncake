@@ -14,7 +14,7 @@ pub struct NofManagedLimits {
 }
 
 impl NofManagedLimits {
-    pub(crate) fn validate(self) -> Result<Self> {
+    pub(super) fn validate(self) -> Result<Self> {
         if self.max_batch_items == 0 || self.max_batch_bytes == 0 {
             return Err(StoreError::InvalidState(
                 "managed NoF limits must be non-zero".to_string(),

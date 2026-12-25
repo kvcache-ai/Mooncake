@@ -1,7 +1,53 @@
-// Reuse one refresh result, including failure, within a single read operation.
-type ReadableRuntimeRefresh = std::cell::OnceCell<Result<BTreeSet<ClientRuntimeId>>>;
+use super::cold_tier::{
+    backend_load_cold_payload_batch_pinned, backend_remove_pending_source,
+    cold_backing_placeholder, payload_checksum, validate_cold_restore_payload,
+    validate_resolved_payload_checksum,
+};
+use super::helpers::{
+    compatibility_matches, next_route_version, now_ms, record_success_metric,
+    validate_replica_checksum, ResolvedObject,
+};
+use super::membership_sync::refresh_live_client_cache;
+use super::publication::Publication;
+use super::state_core::{
+    AllocationReleaseRequest, AllocationSpan, ReclaimMode, ReplicaWriteTarget,
+};
+use super::types::{
+    ExplicitMigrationMode, ExplicitMigrationPlan, MultiBufferGetRequest, ObjectRef,
+    ReplicaReadSelector, ReplicationPolicy,
+};
+#[cfg(test)]
+use super::ClientEpoch;
+use super::MooncakeCompatibilityFacade;
+use super::{
+    cold_tier, log_route_publish_sample, remote, ColdObjectPinnedRead, ColdTierShutdownMode,
+    RequestDeadline, RestorePromotionPayload, StoreClient, DEFAULT_ROUTE_REFRESH_RETRY_DELAY,
+};
+use crate::memory::{
+    execute_copy_instructions, PreparedCopy, RegionAllocation, ScratchReservation,
+};
+use crate::observability::{registry, OperationTracker};
+use crate::transport::{registration_chunks, wait_for_batch_completion_detailed, StoreTransport};
+use mooncake_store_core::{
+    ClientLease, ClientLifecycleState, ClientRuntimeId, LogicalObjectId, NamespaceScope, ObjectKey,
+    ObjectRoute, ReplicaRoute, ReplicaTier, Result, RouteControlMode, RouteState, RouteVersion,
+    SegmentAnnouncement, SegmentLifecycleState, SegmentName, SegmentTargetChunk, StoreError,
+    TenantQuotaReservationRequest,
+};
+use mooncake_store_route::placement::ResolvedReplicationPolicy;
+use mooncake_store_rs_transport::{
+    Opcode, SegmentInfo, TransferBatchHints, TransferPacingMode, TransferRequest,
+};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::c_void;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+use std::{ptr, slice};
+use tracing::{debug, info, info_span, warn};
 
-const TENANT_LOCAL_EVICTION_CANDIDATE_BATCH_SIZE: usize = 32;
+// Reuse one refresh result, including failure, within a single read operation.
+pub(super) type ReadableRuntimeRefresh = std::cell::OnceCell<Result<BTreeSet<ClientRuntimeId>>>;
+
 const PARALLEL_CHECKSUM_MIN_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PARALLEL_CHECKSUM_WORKERS: usize = 16;
 
@@ -15,7 +61,7 @@ struct PutObjectCurrentOptions<'a> {
 }
 
 impl StoreClient {
-    fn best_effort_release_reserved_allocations(
+    pub(super) fn best_effort_release_reserved_allocations(
         &self,
         targets: &[ReplicaWriteTarget],
         reservations: &[mooncake_store_core::SegmentReservation],
@@ -33,393 +79,43 @@ impl StoreClient {
         self.release_reservations_or_enqueue(reservations, reason);
     }
 
-    fn load_tenant_quota_policies(
-        &self,
-        tenants: &[String],
-    ) -> Result<BTreeMap<String, Option<TenantQuotaPolicy>>> {
-        let mut resolved = BTreeMap::new();
-        let now = now_ms();
-        let mut refresh_tenants = Vec::new();
-        {
-            let mut cache = self.live_client_cache.lock();
-            for tenant in tenants {
-                if let Some(quota) =
-                    cache.tenant_quota_policy(tenant, now, DEFAULT_TENANT_POLICY_CACHE_TTL_MS)
-                {
-                    resolved.insert(tenant.clone(), quota);
-                } else {
-                    refresh_tenants.push(tenant.clone());
-                }
-            }
-        }
-        if refresh_tenants.is_empty() {
-            return Ok(resolved);
-        }
-        let scopes = refresh_tenants
-            .iter()
-            .map(|tenant| TenantPolicyScope::new(tenant.as_str(), None::<String>, None::<String>))
-            .collect::<Vec<_>>();
-        let policies = self.metadata.get_tenant_policies(&scopes)?;
-        let mut cache = self.live_client_cache.lock();
-        for (tenant, policy) in refresh_tenants.into_iter().zip(policies) {
-            let version = policy.as_ref().map(|policy| policy.version);
-            let quota = policy.and_then(|policy| policy.spec.quota);
-            cache.store_tenant_quota_policy(tenant.clone(), version, quota.clone(), now);
-            resolved.insert(tenant, quota);
-        }
-        Ok(resolved)
-    }
-
-    fn tenant_quota_policy_for_object(
+    pub(super) fn reserve_tenant_quota_for_put(
         &self,
         object_id: &LogicalObjectId,
-    ) -> Result<Option<TenantQuotaPolicy>> {
-        let tenant = object_id.scope.tenant.clone();
-        if let Some(quota) = self
-            .load_tenant_quota_policies(std::slice::from_ref(&tenant))?
-            .remove(&tenant)
-            .flatten()
-        {
-            return Ok(Some(quota));
-        }
-        Ok(self
-            .namespace_quota
-            .as_ref()
-            .map(|quota| TenantQuotaPolicy {
-                max_bytes: quota.max_bytes,
-                max_objects: quota.max_objects,
-            }))
-    }
-
-    fn tenant_quota_scope(&self, object_id: &LogicalObjectId) -> TenantPolicyScope {
-        TenantPolicyScope::new(
-            object_id.scope.tenant.clone(),
-            None::<String>,
-            None::<String>,
-        )
-    }
-
-    fn route_committed_length(route: Option<&ObjectRoute>) -> u64 {
-        route
-            .and_then(|current| {
-                current
-                    .replicas
-                    .iter()
-                    .min_by_key(|replica| replica.priority)
-            })
-            .map(|replica| replica.length)
-            .unwrap_or(0)
-    }
-
-    fn next_tenant_quota_reservation_id(&self, object_id: &LogicalObjectId) -> String {
-        let next = self
-            .tenant_quota_reservation_counter
-            .fetch_add(1, Ordering::Relaxed);
-        format!(
-            "{}:{}:{}:{}",
-            self.lease.runtime.stable_id.0,
-            self.lease.runtime.epoch.0,
-            object_id.scope.tenant,
-            next
-        )
-    }
-
-    fn reserve_tenant_quota_for_put(
-        &self,
-        object_id: &LogicalObjectId,
-        scoped_key: &ObjectKey,
+        key: &ObjectKey,
         current: Option<&ObjectRoute>,
         value_len: usize,
         protected_keys: &[ObjectKey],
     ) -> Result<Option<TenantQuotaReservationRequest>> {
-        let Some(limit) = self.tenant_quota_policy_for_object(object_id)? else {
-            return Ok(None);
-        };
-        let current_object = self.metadata.get_tenant_object_accounting(scoped_key)?;
-        let previous_len = current_object
-            .as_ref()
-            .map(|object| object.committed_length)
-            .unwrap_or_else(|| Self::route_committed_length(current));
-        let delta_bytes = value_len as i64 - previous_len as i64;
-        let delta_objects = if previous_len == 0 { 1 } else { 0 };
-        let created_at_ms = now_ms();
-        let object_exceeds_byte_limit = limit
-            .max_bytes
-            .is_some_and(|max_bytes| delta_bytes.max(0) as u64 > max_bytes);
-        let object_exceeds_object_limit = limit
-            .max_objects
-            .is_some_and(|max_objects| delta_objects.max(0) as usize > max_objects);
-        let mut request = TenantQuotaReservationRequest {
-            reservation_id: self.next_tenant_quota_reservation_id(object_id),
-            scope: self.tenant_quota_scope(object_id),
-            key: scoped_key.clone(),
-            expected_object_version: current_object.as_ref().map(|object| object.version),
-            delta_bytes,
-            delta_objects,
-            limit,
-            expires_at_ms: created_at_ms.saturating_add(DEFAULT_TENANT_QUOTA_RESERVATION_TTL_MS),
-            created_at_ms,
-            writer_runtime: self.lease.runtime.clone(),
-        };
-        let mut eviction_candidates = VecDeque::new();
-        let mut attempted_victims = BTreeSet::new();
-        let max_evictions = self.tenant_local_eviction_budget(&request)?;
-        for _ in 0..max_evictions {
-            let reserve_result = self.metadata.reserve_tenant_quota(&request);
-            registry::record_tenant_quota_reservation(match &reserve_result {
-                Ok(_) => "ok",
-                Err(StoreError::Conflict(_) | StoreError::QuotaExceeded { .. }) => "conflict",
-                Err(_) => "error",
-            });
-            match reserve_result {
-                Ok(_) => return Ok(Some(request)),
-                Err(StoreError::QuotaExceeded { kind, message }) => {
-                    if object_exceeds_byte_limit || object_exceeds_object_limit {
-                        return Err(StoreError::QuotaExceeded { kind, message });
-                    }
-                    if !self.try_evict_one_object_in_tenant(
-                        object_id,
-                        scoped_key,
-                        &mut eviction_candidates,
-                        &mut attempted_victims,
-                        protected_keys,
-                    )? {
-                        registry::record_tenant_local_eviction("miss");
-                        return Err(StoreError::QuotaExceeded { kind, message });
-                    }
-                    registry::record_tenant_local_eviction("ok");
-                    let refreshed = self.metadata.get_tenant_object_accounting(scoped_key)?;
-                    request.expected_object_version =
-                        refreshed.as_ref().map(|object| object.version);
-                    continue;
+        self.tenant_quota.reserve_put(
+            object_id,
+            key,
+            current,
+            value_len,
+            |candidate| {
+                if protected_keys.contains(candidate) {
+                    return Ok(None);
                 }
-                Err(StoreError::Conflict(message))
-                    if message.contains("tenant quota bytes exceeded")
-                        || message.contains("tenant quota objects exceeded") =>
-                {
-                    if object_exceeds_byte_limit || object_exceeds_object_limit {
-                        return Err(StoreError::Conflict(message));
-                    }
-                    if !self.try_evict_one_object_in_tenant(
-                        object_id,
-                        scoped_key,
-                        &mut eviction_candidates,
-                        &mut attempted_victims,
-                        protected_keys,
-                    )? {
-                        registry::record_tenant_local_eviction("miss");
-                        return Err(StoreError::Conflict(message));
-                    }
-                    registry::record_tenant_local_eviction("ok");
-                    let refreshed = self.metadata.get_tenant_object_accounting(scoped_key)?;
-                    request.expected_object_version =
-                        refreshed.as_ref().map(|object| object.version);
-                    continue;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        Err(StoreError::Conflict(format!(
-            "tenant-local quota eviction exhausted retries for {}",
-            scoped_key.0
-        )))
+                self.route_ops().load_route(candidate)
+            },
+            |victim, key| self.remove_object_route_with_retry(victim, key, false),
+        )
     }
 
-    fn tenant_local_eviction_budget(
-        &self,
-        request: &TenantQuotaReservationRequest,
-    ) -> Result<usize> {
-        let state = self.metadata.get_tenant_quota_state(&request.scope)?;
-        let active_objects = state
-            .map(|state| {
-                state
-                    .used_objects
-                    .saturating_add(state.pending_reserved_objects)
-                    .saturating_add(request.delta_objects.max(0) as u64)
-            })
-            .unwrap_or_else(|| request.delta_objects.max(0) as u64);
-        Ok(active_objects.max(1).min(usize::MAX as u64) as usize)
-    }
-
-    fn try_evict_one_object_in_tenant(
-        &self,
-        object_id: &LogicalObjectId,
-        scoped_key: &ObjectKey,
-        eviction_candidates: &mut VecDeque<(ObjectKey, LogicalObjectId)>,
-        attempted_victims: &mut BTreeSet<ObjectKey>,
-        protected_keys: &[ObjectKey],
-    ) -> Result<bool> {
-        loop {
-            if eviction_candidates.is_empty() {
-                let scope = self.tenant_quota_scope(object_id);
-                let mut candidates = VecDeque::new();
-                for candidate in self.metadata.list_tenant_eviction_candidates(
-                    &scope,
-                    TENANT_LOCAL_EVICTION_CANDIDATE_BATCH_SIZE,
-                )? {
-                    if candidate.key == *scoped_key
-                        || protected_keys.contains(&candidate.key)
-                        || candidate.state != TenantObjectAccountingState::Active
-                        || attempted_victims.contains(&candidate.key)
-                    {
-                        continue;
-                    }
-                    let Some(route) = self.route_ops().load_route(&candidate.key)? else {
-                        attempted_victims.insert(candidate.key);
-                        continue;
-                    };
-                    let victim = mooncake_store_core::route_logical_object_id(&route)?;
-                    if victim.scope.tenant == object_id.scope.tenant {
-                        candidates.push_back((candidate.key, victim));
-                    }
-                }
-                if candidates.is_empty() {
-                    return Ok(false);
-                }
-                *eviction_candidates = candidates;
-            }
-            while let Some((victim_key, victim)) = eviction_candidates.pop_front() {
-                attempted_victims.insert(victim_key.clone());
-                if self
-                    .remove_object_route_with_retry(&victim, &victim_key, false)
-                    .is_ok()
-                {
-                    return Ok(true);
-                }
-            }
-        }
-    }
-
-    fn reserve_tenant_quota_for_delete(
-        &self,
-        object_id: &LogicalObjectId,
-        scoped_key: &ObjectKey,
-        route: &ObjectRoute,
-    ) -> Result<Option<TenantQuotaReservationRequest>> {
-        let Some(limit) = self.tenant_quota_policy_for_object(object_id)? else {
-            return Ok(None);
-        };
-        let current_object = self.metadata.get_tenant_object_accounting(scoped_key)?;
-        let previous_len = current_object
-            .as_ref()
-            .map(|object| object.committed_length)
-            .unwrap_or_else(|| Self::route_committed_length(Some(route)));
-        let created_at_ms = now_ms();
-        let request = TenantQuotaReservationRequest {
-            reservation_id: self.next_tenant_quota_reservation_id(object_id),
-            scope: self.tenant_quota_scope(object_id),
-            key: scoped_key.clone(),
-            expected_object_version: current_object.as_ref().map(|object| object.version),
-            delta_bytes: -(previous_len as i64),
-            delta_objects: -1,
-            limit,
-            expires_at_ms: created_at_ms.saturating_add(DEFAULT_TENANT_QUOTA_RESERVATION_TTL_MS),
-            created_at_ms,
-            writer_runtime: self.lease.runtime.clone(),
-        };
-        let reserve_result = self.metadata.reserve_tenant_quota(&request);
-        registry::record_tenant_quota_reservation(match &reserve_result {
-            Ok(_) => "ok",
-            Err(StoreError::Conflict(_) | StoreError::QuotaExceeded { .. }) => "conflict",
-            Err(_) => "error",
-        });
-        reserve_result?;
-        Ok(Some(request))
-    }
-
-    fn finalize_tenant_quota_put(
-        &self,
-        reservation: Option<&TenantQuotaReservationRequest>,
-        route: &ObjectRoute,
-        value_len: usize,
-    ) -> Result<()> {
-        let Some(reservation) = reservation else {
-            return Ok(());
-        };
-        let finalize_result = self
-            .metadata
-            .finalize_tenant_quota(&TenantQuotaFinalizeRequest {
-                reservation_id: reservation.reservation_id.clone(),
-                expected_object_version: reservation.expected_object_version,
-                committed_length: Some(value_len as u64),
-                route_version: Some(route.version),
-                state: TenantObjectAccountingState::Active,
-                updated_at_ms: now_ms(),
-                updated_by: self.lease.runtime.to_string(),
-            });
-        registry::record_tenant_quota_finalize(match &finalize_result {
-            Ok(_) => "ok",
-            Err(StoreError::Conflict(_)) => "conflict",
-            Err(_) => "error",
-        });
-        finalize_result?;
-        Ok(())
-    }
-
-    fn finalize_published_route(
+    pub(super) fn finalize_published_route(
         &self,
         reservation: Option<&TenantQuotaReservationRequest>,
         route: &ObjectRoute,
         value_len: usize,
         operation: &'static str,
     ) -> Result<Option<ObjectRoute>> {
-        self.finalize_tenant_quota_put(reservation, route, value_len)?;
+        self.tenant_quota
+            .finalize_put(reservation, route, value_len)?;
         log_route_publish_sample(&self.lease.runtime, route, value_len, operation);
         let _ = self
             .cold_tier
             .on_route_published(self.storage_owner.as_ref(), route);
         Ok(None)
-    }
-
-    fn finalize_tenant_quota_delete(
-        &self,
-        reservation: Option<&TenantQuotaReservationRequest>,
-    ) -> Result<()> {
-        let Some(reservation) = reservation else {
-            return Ok(());
-        };
-        let finalize_result = self
-            .metadata
-            .finalize_tenant_quota(&TenantQuotaFinalizeRequest {
-                reservation_id: reservation.reservation_id.clone(),
-                expected_object_version: reservation.expected_object_version,
-                committed_length: None,
-                route_version: None,
-                state: TenantObjectAccountingState::Deleted,
-                updated_at_ms: now_ms(),
-                updated_by: self.lease.runtime.to_string(),
-            });
-        registry::record_tenant_quota_finalize(match &finalize_result {
-            Ok(_) => "ok",
-            Err(StoreError::Conflict(_)) => "conflict",
-            Err(_) => "error",
-        });
-        finalize_result?;
-        Ok(())
-    }
-
-    fn abort_tenant_quota_reservation(
-        &self,
-        reservation: Option<&TenantQuotaReservationRequest>,
-        context: &str,
-    ) -> Result<()> {
-        let Some(reservation) = reservation else {
-            return Ok(());
-        };
-        let abort_result = self
-            .metadata
-            .abort_tenant_quota(&reservation.reservation_id);
-        registry::record_tenant_quota_abort(match &abort_result {
-            Ok(_) => "ok",
-            Err(StoreError::Conflict(_)) => "conflict",
-            Err(_) => "error",
-        });
-        abort_result.map(|_| ()).map_err(|error| {
-            StoreError::InvalidState(format!(
-                "failed to abort tenant quota reservation {} after {context}: {error}",
-                reservation.reservation_id
-            ))
-        })
     }
 
     fn put_object_with_policy_current(
@@ -450,11 +146,7 @@ impl StoreClient {
         }
         self.ensure_local_memory()?;
         self.flush_due_reclaims_best_effort();
-        if current.is_some_and(|route| route.state == RouteState::Deleting) {
-            return Err(StoreError::Conflict(format!(
-                "object deletion is still in progress for key {key}"
-            )));
-        }
+        Publication::check_publish_target(current, key)?;
         let mut object_ref = ObjectRef::new(key).tenant(tenant);
         if object_id.scope.domain != mooncake_store_core::DEFAULT_DOMAIN {
             object_ref = object_ref.domain(object_id.scope.domain.as_str());
@@ -483,11 +175,7 @@ impl StoreClient {
                 {
                     return Ok(route.clone());
                 }
-                if route.is_hard_pinned() || policy.storage_policy.with_hard_pin {
-                    return Err(StoreError::Conflict(format!(
-                        "immutable snapshot object already exists for key {key}"
-                    )));
-                }
+                Publication::check_overwrite(route, &policy.storage_policy, key)?;
             }
             attempt = attempt.saturating_add(1);
             self.flush_due_reclaims_best_effort();
@@ -513,16 +201,15 @@ impl StoreClient {
             let (targets, reservations) = match reserve_result {
                 Ok(reserved) => reserved,
                 Err(error) => {
-                    let quota_abort = self.abort_tenant_quota_reservation(
-                        quota_reservation.as_ref(),
-                        "allocation_reserve_failed",
-                    );
+                    let quota_abort = self
+                        .tenant_quota
+                        .abort(quota_reservation.as_ref(), "allocation_reserve_failed");
                     if attempt < max_write_attempts
                         && self.should_retry_put_after_reservation_failure(&error, &policy)
                     {
                         quota_abort?;
                         match refresh_live_client_cache(
-                            self.metadata.as_ref(),
+                            &self.nodes,
                             &self.live_client_cache,
                             "live_client_snapshot_put_reserve_failure",
                         ) {
@@ -574,10 +261,9 @@ impl StoreClient {
                         &reservations,
                         "put_stage_write_failed",
                     );
-                    let _ = self.abort_tenant_quota_reservation(
-                        quota_reservation.as_ref(),
-                        "replica_write_failed",
-                    );
+                    let _ = self
+                        .tenant_quota
+                        .abort(quota_reservation.as_ref(), "replica_write_failed");
                     self.note_remote_write_failure(&targets, &error, "remote_write_failed");
                     if attempt < max_write_attempts
                         && self.should_retry_put_after_write_failure(&error, &policy)
@@ -599,8 +285,7 @@ impl StoreClient {
             let expected_version = current.as_ref().map(|route| route.version);
             let next_version = current
                 .as_ref()
-                .map(|route| route.version.next())
-                .unwrap_or(RouteVersion(1));
+                .map_or(RouteVersion(1), |route| route.version.next());
             let checksum = payload_checksum(value);
             let mut route = ObjectRoute {
                 storage_policy: (!policy.storage_policy.is_default())
@@ -636,7 +321,8 @@ impl StoreClient {
                     .collect(),
                 cold_backing: None,
 
-                nof_backing: None,};
+                nof_backing: None,
+            };
             mooncake_store_core::apply_route_identity(&mut route, object_id);
             let cas_tracker = OperationTracker::new("put_stage_route_cas")
                 .attribute_str("mooncake.tenant", tenant)
@@ -678,43 +364,44 @@ impl StoreClient {
                     return Err(error);
                 }
             };
-            if !cas.applied && expected_version.is_none() && cas.current.is_none() {
-                if cas.delete_version.is_none() && cas.version_floor.is_some() {
-                    registry::record_delete_marker_event("legacy_floor_retry", 1);
+            let retry_version = match self.route_control {
+                RouteControlMode::MetadataOnly if cas.version_floor.is_none() => None,
+                RouteControlMode::EmbeddedWrh | RouteControlMode::MetadataOnly => {
+                    <dyn mooncake_store_authority::RouteCas>::retry_create_version(
+                        &cas,
+                        expected_version,
+                        route.version,
+                        || next_route_version(None, &self.route_ops(), &scoped_key),
+                    )
                 }
-                let retry_version = cas
-                    .delete_version
-                    .or(cas.version_floor)
-                    .map(|version| version.next())
-                    .unwrap_or_else(|| next_route_version(None, &self.route_ops(), &scoped_key));
-                if retry_version > route.version {
-                    route.version = retry_version;
-                    let retry_started = Instant::now();
-                    let retry_result =
-                        self.route_ops()
-                            .publish_route(&route.key, expected_version, &route);
-                    registry::record_replication_publish(
-                        match &retry_result {
-                            Ok(cas) if cas.applied => "ok",
-                            Ok(_) => "conflict",
-                            Err(StoreError::Conflict(_)) => "conflict",
-                            Err(_) => "error",
-                        },
-                        retry_started.elapsed(),
-                    );
-                    cas = match retry_result {
-                        Ok(cas) => cas,
-                        Err(error) => {
-                            self.handle_route_publish_error(
-                                &error,
-                                &reservations,
-                                quota_reservation.as_ref(),
-                                "put_stage_route_floor_retry_outcome_unknown",
-                            );
-                            return Err(error);
-                        }
-                    };
-                }
+            };
+            if let Some(retry_version) = retry_version {
+                route.version = retry_version;
+                let retry_started = Instant::now();
+                let retry_result =
+                    self.route_ops()
+                        .publish_route(&route.key, expected_version, &route);
+                registry::record_replication_publish(
+                    match &retry_result {
+                        Ok(cas) if cas.applied => "ok",
+                        Ok(_) => "conflict",
+                        Err(StoreError::Conflict(_)) => "conflict",
+                        Err(_) => "error",
+                    },
+                    retry_started.elapsed(),
+                );
+                cas = match retry_result {
+                    Ok(cas) => cas,
+                    Err(error) => {
+                        self.handle_route_publish_error(
+                            &error,
+                            &reservations,
+                            quota_reservation.as_ref(),
+                            "put_stage_route_floor_retry_outcome_unknown",
+                        );
+                        return Err(error);
+                    }
+                };
             }
             if !cas.applied {
                 self.best_effort_release_reserved_allocations(
@@ -722,7 +409,7 @@ impl StoreClient {
                     &reservations,
                     "put_stage_route_cas_conflict",
                 );
-                let _ = self.abort_tenant_quota_reservation(
+                let _ = self.tenant_quota.abort(
                     quota_reservation.as_ref(),
                     "route_compare_and_swap_conflict",
                 );
@@ -766,7 +453,7 @@ impl StoreClient {
         }
     }
 
-    fn put_object(
+    pub(super) fn put_object(
         &self,
         object: &ObjectRef<'_>,
         value: &[u8],
@@ -775,7 +462,7 @@ impl StoreClient {
         self.put_object_with_mode(object, value, policy, true)
     }
 
-    fn put_object_with_mode(
+    pub(super) fn put_object_with_mode(
         &self,
         object: &ObjectRef<'_>,
         value: &[u8],
@@ -785,7 +472,7 @@ impl StoreClient {
         self.put_object_with_mode_protected(object, value, policy, create_only, &[])
     }
 
-    fn put_object_with_mode_protected(
+    pub(super) fn put_object_with_mode_protected(
         &self,
         object: &ObjectRef<'_>,
         value: &[u8],
@@ -822,7 +509,7 @@ impl StoreClient {
         )
     }
 
-    fn put_object_from_registered(
+    pub(super) fn put_object_from_registered(
         &self,
         object: &ObjectRef<'_>,
         buffer: *mut c_void,
@@ -832,7 +519,7 @@ impl StoreClient {
         self.put_object_from_registered_protected(object, buffer, size, policy, &[])
     }
 
-    fn put_object_from_registered_protected(
+    pub(super) fn put_object_from_registered_protected(
         &self,
         object: &ObjectRef<'_>,
         buffer: *mut c_void,
@@ -870,7 +557,7 @@ impl StoreClient {
         )
     }
 
-    fn drain_segment_internal(
+    pub(super) fn drain_segment_internal(
         &self,
         segment: &SegmentName,
         allow_last_active_primary: bool,
@@ -916,14 +603,17 @@ impl StoreClient {
         self.allocator
             .lock()
             .update_state(segment, SegmentLifecycleState::Draining)?;
-        self.metadata.update_segment_state(
+        self.nodes.update_segment_state(
             &self.lease.runtime,
             segment,
             SegmentLifecycleState::Draining,
         )
     }
 
-    fn active_compatible_runtimes(&self, force_refresh: bool) -> Result<BTreeSet<ClientRuntimeId>> {
+    pub(super) fn active_compatible_runtimes(
+        &self,
+        force_refresh: bool,
+    ) -> Result<BTreeSet<ClientRuntimeId>> {
         Ok(self
             .available_compatible_live_clients(force_refresh)?
             .into_iter()
@@ -946,7 +636,7 @@ impl StoreClient {
         mooncake_store_core::route_logical_object_id(route)
     }
 
-    fn migration_policy_for_route(
+    pub(super) fn migration_policy_for_route(
         &self,
         route: &ObjectRoute,
         source_owner: &ClientRuntimeId,
@@ -998,7 +688,7 @@ impl StoreClient {
             .preferred_storage_owners(preferred))
     }
 
-    fn resolve_explicit_source_replica<'a>(
+    pub(super) fn resolve_explicit_source_replica<'a>(
         current: &'a ObjectRoute,
         selector: &ReplicaReadSelector,
     ) -> Result<Option<&'a ReplicaRoute>> {
@@ -1045,7 +735,9 @@ impl StoreClient {
 
     #[cfg(test)]
     #[allow(dead_code)]
-    fn explicit_migration_policy(plan: &ExplicitMigrationPlan) -> Result<ReplicationPolicy> {
+    pub(super) fn explicit_migration_policy(
+        plan: &ExplicitMigrationPlan,
+    ) -> Result<ReplicationPolicy> {
         if plan.target_segments.is_empty() {
             return Err(StoreError::InvalidState(
                 "explicit migration requires at least one target segment".to_string(),
@@ -1126,7 +818,6 @@ impl StoreClient {
             .storage_owner
             .cold_tier_devices
             .backend_for_with_refresh(
-                self.storage_owner.route_ops.metadata(),
                 &cold_backing,
                 "explicit_migration_cold_source_backend_resolve_refresh",
             )?;
@@ -1167,7 +858,7 @@ impl StoreClient {
             return Ok(());
         }
         let lease = self
-            .metadata
+            .nodes
             .get_client_lease(&source.owner)?
             .filter(|lease| compatibility_matches(&self.lease, lease))
             .ok_or_else(|| {
@@ -1179,17 +870,13 @@ impl StoreClient {
                 source.owner, lease.state
             )));
         }
-        match self.control_client.probe_reachability(&lease) {
-            crate::control_plane::ControlPlaneReachability::Reachable => Ok(()),
-            crate::control_plane::ControlPlaneReachability::Unreachable => {
-                self.mark_runtime_suspect(&source.owner, "explicit_source_control_unreachable");
-                Err(StoreError::Transport(format!(
-                    "explicit source runtime {} is unreachable before opening {}",
-                    source.owner, source.segment_name.0
-                )))
-            }
-            crate::control_plane::ControlPlaneReachability::Unknown(error) => Err(error),
-        }
+        self.reachability.require_peer(&lease, || {
+            self.mark_runtime_suspect(&source.owner, "explicit_source_control_unreachable");
+            format!(
+                "explicit source runtime {} is unreachable before opening {}",
+                source.owner, source.segment_name.0
+            )
+        })
     }
 
     fn explicit_migration_object_ref<'a>(
@@ -1212,7 +899,7 @@ impl StoreClient {
         object_ref
     }
 
-    fn execute_explicit_route_migration(
+    pub(super) fn execute_explicit_route_migration(
         &self,
         object_id: &LogicalObjectId,
         plan: &ExplicitMigrationPlan,
@@ -1522,7 +1209,7 @@ impl StoreClient {
         Ok((targets, reservations))
     }
 
-    fn build_explicit_copy_route_delta(
+    pub(super) fn build_explicit_copy_route_delta(
         current: &ObjectRoute,
         source_segment: &SegmentName,
         targets: Vec<ReplicaRoute>,
@@ -1545,7 +1232,7 @@ impl StoreClient {
         Ok(next)
     }
 
-    fn build_explicit_move_route_delta(
+    pub(super) fn build_explicit_move_route_delta(
         current: &ObjectRoute,
         source_segment: &SegmentName,
         target: ReplicaRoute,
@@ -1625,7 +1312,7 @@ impl StoreClient {
         }
     }
 
-    fn migrate_owned_route_via_writer(
+    pub(super) fn migrate_owned_route_via_writer(
         &self,
         writer: &StoreClient,
         route: &ObjectRoute,
@@ -1683,7 +1370,7 @@ impl StoreClient {
             ) {
                 Ok(next) => {
                     refresh_live_client_cache(
-                        self.metadata.as_ref(),
+                        &self.nodes,
                         &self.live_client_cache,
                         "live_client_snapshot_after_drain_route_publish",
                     )?;
@@ -1723,11 +1410,11 @@ impl StoreClient {
         )))
     }
 
-    fn migrate_owned_route(&self, route: &ObjectRoute) -> Result<bool> {
+    pub(super) fn migrate_owned_route(&self, route: &ObjectRoute) -> Result<bool> {
         self.migrate_owned_route_via_writer(self, route)
     }
 
-    fn migrate_owned_route_to_runtime(
+    pub(super) fn migrate_owned_route_to_runtime(
         &self,
         successor: &ClientRuntimeId,
         route: &ObjectRoute,
@@ -1735,7 +1422,7 @@ impl StoreClient {
         self.migrate_owned_route_to_runtime_via_writer(self, successor, route)
     }
 
-    fn migrate_owned_route_to_runtime_via_writer(
+    pub(super) fn migrate_owned_route_to_runtime_via_writer(
         &self,
         writer: &StoreClient,
         successor: &ClientRuntimeId,
@@ -1802,7 +1489,7 @@ impl StoreClient {
             ) {
                 Ok(next) => {
                     refresh_live_client_cache(
-                        self.metadata.as_ref(),
+                        &self.nodes,
                         &self.live_client_cache,
                         "live_client_snapshot_after_drain_route_publish",
                     )?;
@@ -1863,86 +1550,56 @@ impl StoreClient {
 
     fn current_owned_allocations(
         &self,
-        previous_owner_scan: mooncake_store_core::RouteOwnerScanStatus,
+        previous_owner_scan: mooncake_store_route::RouteOwnerScanStatus,
     ) -> Result<BTreeSet<AllocationSpan>> {
-        if previous_owner_scan == mooncake_store_core::RouteOwnerScanStatus::Incomplete {
+        if previous_owner_scan == mooncake_store_route::RouteOwnerScanStatus::Incomplete {
             return Err(StoreError::Transport(
-                "owner route scan incomplete; stale allocation reclamation is deferred"
-                    .to_string(),
+                "owner route scan incomplete; stale allocation reclamation is deferred".to_string(),
             ));
         }
         let mut allocations = BTreeSet::new();
         let owner = self.lease.runtime.clone();
-        let scan_status = self
-            .route_ops()
-            .visit_routes_by_replica_owner_with_status(&owner, &mut |route| {
-                let object_id = self.route_object_id(&route)?;
-                let tenant = object_id.scope.tenant;
-                let key = object_id.logical_key;
-                let Some(current) = self.query_route_in_tenant(&tenant, &key)? else {
-                    return Ok(());
-                };
-                if current.state != RouteState::Active {
-                    return Ok(());
-                }
-                for replica in current
-                    .replicas
-                    .iter()
-                    .filter(|replica| replica.owner == owner)
-                {
-                    allocations.insert(AllocationSpan {
-                        segment_name: replica.segment_name.clone(),
-                        offset_bytes: replica.segment_offset,
-                        length_bytes: replica.length,
-                    });
-                }
-                Ok(())
-            })?;
-        if scan_status == mooncake_store_core::RouteOwnerScanStatus::Incomplete {
+        let scan_status =
+            self.route_ops()
+                .visit_routes_by_replica_owner_with_status(&owner, &mut |route| {
+                    let object_id = self.route_object_id(&route)?;
+                    let tenant = object_id.scope.tenant;
+                    let key = object_id.logical_key;
+                    let Some(current) = self.query_route_in_tenant(&tenant, &key)? else {
+                        return Ok(());
+                    };
+                    if current.state != RouteState::Active {
+                        return Ok(());
+                    }
+                    for replica in current
+                        .replicas
+                        .iter()
+                        .filter(|replica| replica.owner == owner)
+                    {
+                        allocations.insert(AllocationSpan {
+                            segment_name: replica.segment_name.clone(),
+                            offset_bytes: replica.segment_offset,
+                            length_bytes: replica.length,
+                        });
+                    }
+                    Ok(())
+                })?;
+        if scan_status == mooncake_store_route::RouteOwnerScanStatus::Incomplete {
             return Err(StoreError::Transport(
-                "owner route scan incomplete; stale allocation reclamation is deferred"
-                    .to_string(),
+                "owner route scan incomplete; stale allocation reclamation is deferred".to_string(),
             ));
         }
         Ok(allocations)
     }
 
-    fn ensure_object_route_at_least(&self, route: &ObjectRoute) -> Result<()> {
+    pub(super) fn ensure_object_route_at_least(&self, route: &ObjectRoute) -> Result<()> {
         let route_ops = self.route_ops();
-        let Some(current) = route_ops.load_route(&route.key)? else {
-            let result = route_ops.publish_route(&route.key, None, route)?;
-            if result.applied
-                || result
-                    .current
-                    .as_ref()
-                    .is_some_and(|current| current.version >= route.version)
-            {
-                return Ok(());
-            }
-            return Err(StoreError::Conflict(format!(
-                "route {} update lost to older route version",
-                route.key.0
-            )));
-        };
-        if current.version >= route.version {
-            return Ok(());
-        }
-        let result = route_ops.publish_route(&route.key, Some(current.version), route)?;
-        if result.applied
-            || result
-                .current
-                .as_ref()
-                .is_some_and(|current| current.version >= route.version)
-        {
-            return Ok(());
-        }
-        Err(StoreError::Conflict(format!(
-            "route {} update lost to older route version",
-            route.key.0
-        )))
+        Publication::ensure_at_least(route, route_ops.load_route(&route.key)?, |expected| {
+            route_ops.publish_route(&route.key, expected, route)
+        })
     }
 
-    fn release_stale_local_allocations(
+    pub(super) fn release_stale_local_allocations(
         &self,
         live_allocations: &BTreeSet<AllocationSpan>,
     ) -> Result<usize> {
@@ -2012,7 +1669,7 @@ impl StoreClient {
         }
     }
 
-    fn evacuate_draining_routes_until_stable<F>(
+    pub(super) fn evacuate_draining_routes_until_stable<F>(
         &self,
         remaining_error_prefix: &str,
         mut migrate_route: F,
@@ -2059,15 +1716,16 @@ impl StoreClient {
             self.pin_draining_lease_for_evacuation()?;
             let owner = self.lease.runtime.clone();
             let mut had_routes = false;
-            let owner_scan_status = self
-                .route_ops()
-                .visit_routes_by_replica_owner_with_status(&owner, &mut |route| {
+            let owner_scan_status = self.route_ops().visit_routes_by_replica_owner_with_status(
+                &owner,
+                &mut |route| {
                     had_routes = true;
                     if migrate_route(&route)? {
                         migrated = migrated.saturating_add(1);
                     }
                     Ok(())
-                })?;
+                },
+            )?;
 
             let live_allocations = self.current_owned_allocations(owner_scan_status)?;
             let _ = self.release_stale_local_allocations(&live_allocations)?;
@@ -2092,7 +1750,7 @@ impl StoreClient {
         }
     }
 
-    fn select_readable_replica(
+    pub(super) fn select_readable_replica(
         route: &ObjectRoute,
         local_runtime: &ClientRuntimeId,
         local_segments: &BTreeSet<SegmentName>,
@@ -2139,7 +1797,7 @@ impl StoreClient {
         readable_runtimes.contains(&replica.owner)
     }
 
-    fn filter_routes_to_readable(
+    pub(super) fn filter_routes_to_readable(
         &self,
         routes: Vec<Option<ObjectRoute>>,
     ) -> Result<Vec<Option<ObjectRoute>>> {
@@ -2206,7 +1864,7 @@ impl StoreClient {
         Ok(routes)
     }
 
-    fn select_readable_replica_with_refresh(
+    pub(super) fn select_readable_replica_with_refresh(
         &self,
         route: &ObjectRoute,
     ) -> Result<Option<ReplicaRoute>> {
@@ -2246,7 +1904,7 @@ impl StoreClient {
         result
     }
 
-    fn local_storage_segments(&self) -> BTreeSet<SegmentName> {
+    pub(super) fn local_storage_segments(&self) -> BTreeSet<SegmentName> {
         self.state
             .lock()
             .memory_ref()
@@ -2368,7 +2026,7 @@ impl StoreClient {
             )
     }
 
-    fn note_remote_write_failure(
+    pub(super) fn note_remote_write_failure(
         &self,
         targets: &[ReplicaWriteTarget],
         error: &StoreError,
@@ -2410,13 +2068,13 @@ impl StoreClient {
             );
         }
         let _ = refresh_live_client_cache(
-            self.metadata.as_ref(),
+            &self.nodes,
             &self.live_client_cache,
             "live_client_snapshot_remote_write_failure",
         );
     }
 
-    fn fallback_replicas_for_route(
+    pub(super) fn fallback_replicas_for_route(
         route: &ObjectRoute,
         selected: &ReplicaRoute,
         local_runtime: &ClientRuntimeId,
@@ -2498,7 +2156,7 @@ impl StoreClient {
         }
     }
 
-    fn refresh_resolved_route_after_read_failure(
+    pub(super) fn refresh_resolved_route_after_read_failure(
         &self,
         entry: &mut ResolvedObject,
     ) -> Result<bool> {
@@ -2565,13 +2223,13 @@ impl StoreClient {
     }
 
     #[cfg(test)]
-    fn scoped_object_key_for_tenant(&self, tenant: &str, key: &str) -> ObjectKey {
+    pub(super) fn scoped_object_key_for_tenant(&self, tenant: &str, key: &str) -> ObjectKey {
         let object_id =
             LogicalObjectId::new(NamespaceScope::with_defaults(Some(tenant), None, None), key);
         mooncake_store_core::ObjectKey::from_logical_id(&object_id)
     }
 
-    fn resolve_readable_route(
+    pub(super) fn resolve_readable_route(
         &self,
         tenant: &str,
         logical_key: &str,
@@ -2652,7 +2310,7 @@ impl StoreClient {
         })
     }
 
-    fn resolve_objects(
+    pub(super) fn resolve_objects(
         &self,
         objects: &[ObjectRef<'_>],
     ) -> Result<(Vec<ResolvedObject>, Vec<usize>)> {
@@ -2810,25 +2468,25 @@ impl StoreClient {
         result
     }
 
-    fn shaping_max_remote_batch_burst_items(&self) -> Option<usize> {
+    pub(super) fn shaping_max_remote_batch_burst_items(&self) -> Option<usize> {
         self.bandwidth_shaping
             .as_ref()
             .and_then(|shaping| shaping.max_remote_batch_burst_items)
     }
 
-    fn shaping_max_remote_batch_bytes(&self) -> Option<usize> {
+    pub(super) fn shaping_max_remote_batch_bytes(&self) -> Option<usize> {
         self.bandwidth_shaping
             .as_ref()
             .and_then(|shaping| shaping.max_remote_batch_bytes)
     }
 
-    fn fairness_max_remote_batch_items_per_tenant(&self) -> Option<usize> {
+    pub(super) fn fairness_max_remote_batch_items_per_tenant(&self) -> Option<usize> {
         self.execution_fairness
             .as_ref()
             .and_then(|fairness| fairness.max_remote_batch_items_per_tenant)
     }
 
-    fn shaping_max_inflight_bytes_per_batch(&self) -> Option<u64> {
+    pub(super) fn shaping_max_inflight_bytes_per_batch(&self) -> Option<u64> {
         self.bandwidth_shaping
             .as_ref()
             .and_then(|shaping| shaping.max_inflight_bytes_per_batch)
@@ -2847,14 +2505,18 @@ impl StoreClient {
         burst_items.min(byte_items).min(fallback_items).max(1)
     }
 
-    fn remote_write_chunk_limit(&self, bytes_per_item: usize, fallback_items: usize) -> usize {
+    pub(super) fn remote_write_chunk_limit(
+        &self,
+        bytes_per_item: usize,
+        fallback_items: usize,
+    ) -> usize {
         self.fairness_max_remote_batch_items_per_tenant()
             .unwrap_or(fallback_items)
             .max(1)
             .min(self.remote_batch_chunk_limit(bytes_per_item, fallback_items))
     }
 
-    fn remote_batch_hints(
+    pub(super) fn remote_batch_hints(
         &self,
         tenant: &str,
         _bytes: u64,
@@ -2927,7 +2589,7 @@ impl StoreClient {
     /// Returns `Err` when its preconditions are not met (unresolved routes,
     /// unregistered destination buffers, cold backing, non-exact capacities);
     /// the caller then falls back to the payload-based implementation.
-    pub(crate) fn batch_get_into_multi_buffers_direct(
+    pub(super) fn batch_get_into_multi_buffers_direct(
         &self,
         requests: &mut [MultiBufferGetRequest<'_>],
     ) -> Result<Vec<usize>> {
@@ -3069,9 +2731,8 @@ impl StoreClient {
             // H2D copy -- that is what the C++ Store does for every replica.
             let local_device_destination = if is_local {
                 runs_per_request[index].first().is_some_and(|run| {
-                    mooncake_store_rs_transport::ascend_pointer_is_device(
-                        run.dest as *mut c_void,
-                    ) == Some(true)
+                    mooncake_store_rs_transport::ascend_pointer_is_device(run.dest as *mut c_void)
+                        == Some(true)
                 })
             } else {
                 false
@@ -3128,8 +2789,7 @@ impl StoreClient {
                     )?);
                 }
             } else {
-                let open_segment_name =
-                    self.replica_transport_open_segment_name(&entry.replica)?;
+                let open_segment_name = self.replica_transport_open_segment_name(&entry.replica)?;
                 let (segment, info) = {
                     let mut state = self.state.lock();
                     let (segment, mut info) =
@@ -3266,7 +2926,7 @@ impl StoreClient {
             .collect())
     }
 
-    fn execute_batch_get_into(
+    pub(super) fn execute_batch_get_into(
         &self,
         resolved: &mut [ResolvedObject],
         buffers: &mut [&mut [u8]],
@@ -3575,9 +3235,10 @@ impl StoreClient {
                         continue;
                     }
                     if !hot_pins_by_owner.contains_key(owner) {
-                        let lease_opt = self.metadata.get_client_lease(owner).ok().flatten();
+                        let lease_opt = self.nodes.get_client_lease(owner).ok().flatten();
                         if let Some(lease) = lease_opt {
-                            hot_pins_by_owner.insert(owner.clone(), (lease, Vec::new(), Vec::new()));
+                            hot_pins_by_owner
+                                .insert(owner.clone(), (lease, Vec::new(), Vec::new()));
                         } else {
                             // Can't resolve lease — skip pin for this owner
                             continue;
@@ -3591,9 +3252,9 @@ impl StoreClient {
 
                 // Issue PinForRead RPCs (synchronous, must confirm before RDMA)
                 for (owner, (lease, ref names, ref offsets)) in &hot_pins_by_owner {
-                    if let Err(e) =
-                        self.control_client
-                            .pin_for_read(lease, names.clone(), offsets.clone())
+                    if let Err(e) = self
+                        .remote
+                        .pin_for_read(lease, names.clone(), offsets.clone())
                     {
                         debug!(
                             runtime = %self.lease.runtime,
@@ -3621,9 +3282,7 @@ impl StoreClient {
             // drop the cached channel afterwards so a later owner shutdown is not held open
             // by an idle reader-side HTTP/2 connection.
             for (_owner, (lease, names, offsets)) in hot_pins_by_owner {
-                self.control_client
-                    .ack_cold_read_complete(&lease, names, offsets);
-                self.control_client.release_cached_channel(&lease);
+                self.remote.finish_hot_read(&lease, names, offsets);
             }
 
             rdma_result?;
@@ -3659,7 +3318,6 @@ impl StoreClient {
         let mut cold_ack_ms: u64 = 0;
 
         if !remote_cold_indices.is_empty() {
-            let route_namespace = self.metadata.route_namespace();
             debug!(
                 runtime = %self.lease.runtime,
                 items = remote_cold_indices.len(),
@@ -3669,12 +3327,7 @@ impl StoreClient {
             );
 
             // Phase 1: resolve owner leases and build gRPC request inputs (local metadata lookups, fast)
-            struct ColdReadInput {
-                index: usize,
-                owner_lease: ClientLease,
-                request: crate::control_plane::pb::ReadFromColdRequest,
-            }
-            let mut inputs: Vec<ColdReadInput> = Vec::with_capacity(remote_cold_indices.len());
+            let mut inputs = remote::ColdReadBatch::default();
             for &index in &remote_cold_indices {
                 let owner = resolved[index].replica.owner.clone();
                 let owner_lease = match self.lookup_cold_backing_owner_lease(&owner) {
@@ -3703,95 +3356,14 @@ impl StoreClient {
                         return Err(e);
                     }
                 };
-                let scope = resolved[index].route.namespace.clone().unwrap_or_else(|| {
-                    mooncake_store_core::NamespaceScope::with_defaults(
-                        Some(&resolved[index].tenant),
-                        None,
-                        None,
-                    )
-                });
-                let logical_key = resolved[index]
-                    .route
-                    .logical_key
-                    .clone()
-                    .unwrap_or_else(|| resolved[index].key.clone());
-                inputs.push(ColdReadInput {
-                    index,
-                    owner_lease: owner_lease.clone(),
-                    request: crate::control_plane::pb::ReadFromColdRequest {
-                        namespace: route_namespace.clone(),
-                        authority: owner_lease.runtime.stable_id.0.clone(),
-                        tenant: scope.tenant,
-                        key: logical_key,
-                        domain: scope.domain,
-                        object_set: scope.object_set,
-                    },
-                });
+                inputs.push(owner_lease, index, &resolved[index]);
             }
 
-            // Phase 2: Batch gRPC — group by owner, one BatchReadFromCold per owner.
-            // Server dispatches each target to read pool threads in parallel (same
-            // concurrency as N individual gRPCs), but only 1 gRPC round-trip per owner.
-            let control_client = &self.control_client;
             let cold_batch_start = Instant::now();
-
             let mut hard_error: Option<StoreError> = None;
-
-            // Group inputs by owner for batch gRPC.
-            struct BatchGroup {
-                owner_lease: ClientLease,
-                indices: Vec<usize>,
-                targets: Vec<crate::control_plane::pb::ColdReadTarget>,
-            }
-            let mut groups: BTreeMap<ClientRuntimeId, BatchGroup> = BTreeMap::new();
-            for input in inputs {
-                let group = groups
-                    .entry(input.owner_lease.runtime.clone())
-                    .or_insert_with(|| BatchGroup {
-                        owner_lease: input.owner_lease.clone(),
-                        indices: Vec::new(),
-                        targets: Vec::new(),
-                    });
-                group.indices.push(input.index);
-                group
-                    .targets
-                    .push(crate::control_plane::pb::ColdReadTarget {
-                        tenant: input.request.tenant,
-                        key: input.request.key,
-                        domain: input.request.domain,
-                        object_set: input.request.object_set,
-                    });
-            }
-
-            // Fire one batch gRPC per owner (parallel across owners).
-            struct BatchResult {
-                indices: Vec<usize>,
-                owner_lease: ClientLease,
-                replies: Vec<crate::control_plane::pb::ReadFromColdReply>,
-            }
-            let batch_results: Vec<Result<BatchResult>> = std::thread::scope(|s| {
-                let handles: Vec<_> = groups
-                    .into_values()
-                    .map(|group| {
-                        let ns = route_namespace.clone();
-                        s.spawn(move || {
-                            let request = crate::control_plane::pb::BatchReadFromColdRequest {
-                                namespace: ns,
-                                authority: group.owner_lease.runtime.stable_id.0.clone(),
-                                targets: group.targets,
-                            };
-                            let reply =
-                                control_client.batch_read_from_cold(&group.owner_lease, request)?;
-                            Ok(BatchResult {
-                                indices: group.indices,
-                                owner_lease: group.owner_lease,
-                                replies: reply.results,
-                            })
-                        })
-                    })
-                    .collect();
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
-            });
+            let batch_results = self
+                .remote
+                .batch_read_from_cold(&self.route_namespace, inputs);
 
             // Phase 3: Process batch results → RDMA+ACK.
             for result in batch_results {
@@ -3822,12 +3394,12 @@ impl StoreClient {
                             runtime = %self.lease.runtime,
                             tenant = %resolved[index].tenant,
                             key = %resolved[index].key,
-                            error = %err.message,
+                            error = %err,
                             "per-entry cold read error in batch"
                         );
                         hard_error = Some(StoreError::Transport(format!(
                             "cold read failed for key={}: {}",
-                            resolved[index].key, err.message,
+                            resolved[index].key, err,
                         )));
                         continue;
                     }
@@ -3847,21 +3419,14 @@ impl StoreClient {
                         reply.segment_offset,
                         index,
                     ));
-                    if let Err(error) = Self::validate_remote_cold_read_reply(&resolved[index], &reply)
+                    if let Err(error) =
+                        Self::validate_remote_cold_read_reply(&resolved[index], &reply)
                     {
                         hard_error = Some(error);
                         continue;
                     }
                     let segment_name = SegmentName::new(&reply.segment_name);
-                    let target_chunks = reply
-                        .target_chunks
-                        .into_iter()
-                        .map(|chunk| mooncake_store_core::SegmentTargetChunk {
-                            logical_offset: chunk.logical_offset,
-                            target_offset: chunk.target_offset,
-                            length_bytes: chunk.length_bytes,
-                        })
-                        .collect::<Vec<_>>();
+                    let target_chunks = reply.target_chunks;
                     self.state.lock().cache_segment_target_metadata(
                         &batch.owner_lease.runtime,
                         &segment_name,
@@ -3938,8 +3503,7 @@ impl StoreClient {
                     entry.2.push(*seg_offset);
                 }
                 for (_, (lease, names, offsets)) in ack_by_owner {
-                    self.control_client
-                        .ack_cold_read_complete(&lease, names, offsets);
+                    self.remote.ack_cold_read_complete(&lease, names, offsets);
                 }
             }
             cold_ack_ms = cold_ack_start.elapsed().as_millis() as u64;
@@ -3974,8 +3538,6 @@ impl StoreClient {
                 "retrying backpressured cold reads (concurrency-capped waves)"
             );
 
-            let route_namespace = self.metadata.route_namespace();
-            let control_client = &self.control_client;
             // Exact waves needed: ceil(pending / total_capacity) + buffer for CAS contention
             let max_waves = backpressured_cold_indices
                 .len()
@@ -4017,75 +3579,15 @@ impl StoreClient {
                     "cold_retry_wave_dispatch"
                 );
 
-                // Build inputs grouped by owner for batch gRPC.
-                struct RetryBatchGroup {
-                    owner_lease: ClientLease,
-                    indices: Vec<usize>,
-                    targets: Vec<crate::control_plane::pb::ColdReadTarget>,
-                }
-                let mut retry_groups: BTreeMap<ClientRuntimeId, RetryBatchGroup> = BTreeMap::new();
+                let mut retry_groups = remote::ColdReadBatch::default();
                 for &index in &fire_indices {
-                    let owner = resolved[index].replica.owner.clone();
-                    let owner_lease = self.lookup_cold_backing_owner_lease(&owner)?;
-                    let scope = resolved[index].route.namespace.clone().unwrap_or_else(|| {
-                        mooncake_store_core::NamespaceScope::with_defaults(
-                            Some(&resolved[index].tenant),
-                            None,
-                            None,
-                        )
-                    });
-                    let logical_key = resolved[index]
-                        .route
-                        .logical_key
-                        .clone()
-                        .unwrap_or_else(|| resolved[index].key.clone());
-                    let group = retry_groups
-                        .entry(owner_lease.runtime.clone())
-                        .or_insert_with(|| RetryBatchGroup {
-                            owner_lease: owner_lease.clone(),
-                            indices: Vec::new(),
-                            targets: Vec::new(),
-                        });
-                    group.indices.push(index);
-                    group
-                        .targets
-                        .push(crate::control_plane::pb::ColdReadTarget {
-                            tenant: scope.tenant,
-                            key: logical_key,
-                            domain: scope.domain,
-                            object_set: scope.object_set,
-                        });
+                    let lease =
+                        self.lookup_cold_backing_owner_lease(&resolved[index].replica.owner)?;
+                    retry_groups.push(lease, index, &resolved[index]);
                 }
-
-                // Batch gRPC: one per owner (parallel across owners).
-                struct RetryBatchResult {
-                    indices: Vec<usize>,
-                    owner_lease: ClientLease,
-                    replies: Vec<crate::control_plane::pb::ReadFromColdReply>,
-                }
-                let retry_batch_results: Vec<Result<RetryBatchResult>> = std::thread::scope(|s| {
-                    let handles: Vec<_> = retry_groups
-                        .into_values()
-                        .map(|group| {
-                            let ns = route_namespace.clone();
-                            s.spawn(move || {
-                                let request = crate::control_plane::pb::BatchReadFromColdRequest {
-                                    namespace: ns,
-                                    authority: group.owner_lease.runtime.stable_id.0.clone(),
-                                    targets: group.targets,
-                                };
-                                let reply = control_client
-                                    .batch_read_from_cold(&group.owner_lease, request)?;
-                                Ok(RetryBatchResult {
-                                    indices: group.indices,
-                                    owner_lease: group.owner_lease,
-                                    replies: reply.results,
-                                })
-                            })
-                        })
-                        .collect();
-                    handles.into_iter().map(|h| h.join().unwrap()).collect()
-                });
+                let retry_batch_results = self
+                    .remote
+                    .batch_read_from_cold(&self.route_namespace, retry_groups);
 
                 // Process retry results.
                 let mut retry_succeeded_pins: Vec<(ClientLease, String, u64, usize)> = Vec::new();
@@ -4119,12 +3621,12 @@ impl StoreClient {
                                 runtime = %self.lease.runtime,
                                 retry_round,
                                 key = %resolved[index].key,
-                                error = %err.message,
+                                error = %err,
                                 "per-entry cold read retry error"
                             );
                             retry_error = Some(StoreError::Transport(format!(
                                 "cold read retry failed for key={}: {}",
-                                resolved[index].key, err.message,
+                                resolved[index].key, err,
                             )));
                             continue;
                         }
@@ -4145,15 +3647,7 @@ impl StoreClient {
                             continue;
                         }
                         let segment_name = SegmentName::new(&reply.segment_name);
-                        let target_chunks = reply
-                            .target_chunks
-                            .into_iter()
-                            .map(|chunk| mooncake_store_core::SegmentTargetChunk {
-                                logical_offset: chunk.logical_offset,
-                                target_offset: chunk.target_offset,
-                                length_bytes: chunk.length_bytes,
-                            })
-                            .collect::<Vec<_>>();
+                        let target_chunks = reply.target_chunks;
                         self.state.lock().cache_segment_target_metadata(
                             &batch.owner_lease.runtime,
                             &segment_name,
@@ -4224,8 +3718,7 @@ impl StoreClient {
                         entry.2.push(*seg_offset);
                     }
                     for (_, (lease, names, offsets)) in ack_by_owner {
-                        self.control_client
-                            .ack_cold_read_complete(&lease, names, offsets);
+                        self.remote.ack_cold_read_complete(&lease, names, offsets);
                     }
                 }
 
@@ -4351,7 +3844,7 @@ impl StoreClient {
 
     fn validate_remote_cold_read_reply(
         resolved: &ResolvedObject,
-        reply: &crate::control_plane::pb::ReadFromColdReply,
+        reply: &remote::ColdReadReply,
     ) -> Result<()> {
         let cold_backing = cold_tier::resolved_cold_backing(resolved).ok_or_else(|| {
             StoreError::InvalidState(format!(
@@ -4647,11 +4140,8 @@ impl StoreClient {
         let backend = match self
             .storage_owner
             .cold_tier_devices
-            .backend_for_with_refresh(
-                self.storage_owner.route_ops.metadata(),
-                cold_backing,
-                reason,
-            ) {
+            .backend_for_with_refresh(cold_backing, reason)
+        {
             Ok(backend) => backend,
             Err(error) => {
                 warn!(
@@ -4675,7 +4165,7 @@ impl StoreClient {
         }
     }
 
-    fn report_get_hits_best_effort(&self, resolved: &[ResolvedObject]) {
+    pub(super) fn report_get_hits_best_effort(&self, resolved: &[ResolvedObject]) {
         if resolved.is_empty() {
             return;
         }
@@ -4691,7 +4181,10 @@ impl StoreClient {
         );
     }
 
-    fn report_route_hits_best_effort<'a>(&self, routes: impl IntoIterator<Item = &'a ObjectRoute>) {
+    pub(super) fn report_route_hits_best_effort<'a>(
+        &self,
+        routes: impl IntoIterator<Item = &'a ObjectRoute>,
+    ) {
         let Ok(readable_runtimes) = self.readable_runtime_set(false) else {
             return;
         };
@@ -4711,69 +4204,22 @@ impl StoreClient {
         readable_runtimes: &BTreeSet<ClientRuntimeId>,
         force_membership_refresh_on_miss: bool,
     ) {
-        let mut local_hits = BTreeSet::new();
-        let mut remote_hits = BTreeMap::<ClientRuntimeId, BTreeSet<ObjectKey>>::new();
-        for route in routes {
-            if route.state != RouteState::Active {
-                continue;
-            }
-            let mut reported_readable_replica = false;
-            for replica in &route.replicas {
-                if !Self::replica_is_readable(
+        let hits = mooncake_store_route::reporting::group_readable_hits(
+            routes,
+            &self.lease.runtime,
+            readable_runtimes,
+            |replica| {
+                Self::replica_is_readable(
                     replica,
                     &self.lease.runtime,
                     local_segments,
                     readable_runtimes,
-                ) {
-                    continue;
-                }
-                reported_readable_replica = true;
-                if replica.owner == self.lease.runtime {
-                    local_hits.insert(route.key.clone());
-                } else {
-                    remote_hits
-                        .entry(replica.owner.clone())
-                        .or_default()
-                        .insert(route.key.clone());
-                }
-            }
-            if reported_readable_replica {
-                continue;
-            }
-            if let Some(backing) = route
-                .nof_backing
-                .as_ref()
-                .filter(|backing| {
-                    backing.state == mooncake_store_core::ColdBackingState::Materialized
-                })
-            {
-                for (_, owner, _) in backing.all_targets() {
-                    if owner == &self.lease.runtime {
-                        local_hits.insert(route.key.clone());
-                    } else if readable_runtimes.contains(owner) {
-                        remote_hits
-                            .entry(owner.clone())
-                            .or_default()
-                            .insert(route.key.clone());
-                    }
-                }
-                continue;
-            }
-            let Some(cold_backing) = cold_tier::materialized_cold_backing(route) else {
-                continue;
-            };
-            if cold_backing.owner == self.lease.runtime {
-                local_hits.insert(route.key.clone());
-            } else if readable_runtimes.contains(&cold_backing.owner) {
-                remote_hits
-                    .entry(cold_backing.owner)
-                    .or_default()
-                    .insert(route.key.clone());
-            }
-        }
+                )
+            },
+        );
         self.report_grouped_route_hits_best_effort(
-            local_hits,
-            remote_hits,
+            hits.local,
+            hits.remote,
             force_membership_refresh_on_miss,
         );
     }
@@ -4798,11 +4244,11 @@ impl StoreClient {
             .enqueue(remote_hits, force_membership_refresh_on_miss);
     }
 
-    fn track_remote_storage_owners_best_effort(&self, routes: &[ObjectRoute]) {
+    pub(super) fn track_remote_storage_owners_best_effort(&self, routes: &[ObjectRoute]) {
         self.async_replica_tracking.enqueue(routes);
     }
 
-    fn note_remote_read_failure(
+    pub(super) fn note_remote_read_failure(
         &self,
         entries: &[&ResolvedObject],
         error: &StoreError,
@@ -4851,7 +4297,7 @@ impl StoreClient {
             }
         }
         let _ = refresh_live_client_cache(
-            self.metadata.as_ref(),
+            &self.nodes,
             &self.live_client_cache,
             "live_client_snapshot_remote_read_failure",
         );
@@ -4902,7 +4348,11 @@ impl StoreClient {
         Ok(Some((end, scratch)))
     }
 
-    fn segment_info_covers_target(info: &SegmentInfo, target_offset: u64, length: u64) -> bool {
+    pub(super) fn segment_info_covers_target(
+        info: &SegmentInfo,
+        target_offset: u64,
+        length: u64,
+    ) -> bool {
         let mut current = target_offset;
         let mut remaining = length;
         let mut buffers = info.buffers.iter().collect::<Vec<_>>();
@@ -4929,7 +4379,7 @@ impl StoreClient {
         true
     }
 
-    fn segment_relative_target_offset(
+    pub(super) fn segment_relative_target_offset(
         info: &SegmentInfo,
         segment_name: &SegmentName,
         segment_offset: u64,
@@ -4981,7 +4431,7 @@ impl StoreClient {
         )))
     }
 
-    fn storage_target_offset(
+    pub(super) fn storage_target_offset(
         target_chunks: &[SegmentTargetChunk],
         segment_name: &SegmentName,
         segment_offset: u64,
@@ -5135,7 +4585,7 @@ impl StoreClient {
             match local {
                 Some(segment) if segment.owner == replica.owner => segment,
                 _ => self
-                    .metadata
+                    .nodes
                     .get_segment(&replica.owner, &replica.segment_name)?
                     .ok_or_else(|| {
                         StoreError::NotFound(format!(
@@ -5171,7 +4621,7 @@ impl StoreClient {
         )
     }
 
-    fn target_buffer_transfer_requests(
+    pub(super) fn target_buffer_transfer_requests(
         opcode: Opcode,
         segment: u64,
         target_offset: u64,
@@ -5259,7 +4709,7 @@ impl StoreClient {
         Ok(requests)
     }
 
-    fn ensure_remote_runtime_reachable(
+    pub(super) fn ensure_remote_runtime_reachable(
         &self,
         runtime: &ClientRuntimeId,
         target: &str,
@@ -5269,16 +4719,10 @@ impl StoreClient {
         }
 
         let lease = self.lookup_runtime_lease(runtime)?;
-        match self.control_client.probe_reachability(&lease) {
-            crate::control_plane::ControlPlaneReachability::Reachable => Ok(()),
-            crate::control_plane::ControlPlaneReachability::Unreachable => {
-                self.mark_runtime_suspect(runtime, "remote_runtime_control_unreachable");
-                Err(StoreError::Transport(format!(
-                    "remote runtime {runtime} is unreachable before opening {target}"
-                )))
-            }
-            crate::control_plane::ControlPlaneReachability::Unknown(error) => Err(error),
-        }
+        self.reachability.require_peer(&lease, || {
+            self.mark_runtime_suspect(runtime, "remote_runtime_control_unreachable");
+            format!("remote runtime {runtime} is unreachable before opening {target}")
+        })
     }
 
     fn ensure_remote_replica_reachable(&self, replica: &ReplicaRoute) -> Result<()> {
@@ -5924,7 +5368,7 @@ impl StoreClient {
         Ok(true)
     }
 
-    fn execute_range_read(
+    pub(super) fn execute_range_read(
         &self,
         resolved: &mut ResolvedObject,
         buffer: &mut [u8],
@@ -6047,7 +5491,7 @@ impl StoreClient {
         wait_result
     }
 
-    fn read_single_object_with_failover(
+    pub(super) fn read_single_object_with_failover(
         &self,
         transport: &dyn StoreTransport,
         resolved: &mut ResolvedObject,
@@ -6071,11 +5515,8 @@ impl StoreClient {
                     route_version = resolved.route.version.0,
                     "triggering synchronous cold restore for selected cold backing"
                 );
-                crate::client::cold_tier::trigger_remote_owner_cold_restore(
-                    self,
-                    resolved,
-                    request_deadline,
-                )?;
+                self.migrations
+                    .restore_on_owner(self, resolved, request_deadline)?;
                 continue;
             }
             match self.execute_selected_replica_direct(
@@ -6130,11 +5571,10 @@ impl StoreClient {
                                 route_version = resolved.route.version.0,
                                 "RDMA failover triggering synchronous cold restore"
                             );
-                            match crate::client::cold_tier::trigger_remote_owner_cold_restore(
-                                self,
-                                resolved,
-                                request_deadline,
-                            ) {
+                            match self
+                                .migrations
+                                .restore_on_owner(self, resolved, request_deadline)
+                            {
                                 Ok(()) => continue,
                                 Err(cold_err) => {
                                     debug!(
@@ -6176,7 +5616,7 @@ impl StoreClient {
     }
 }
 
-fn replica_balance_hash(reader_id: &str, key: &str) -> u64 {
+pub(super) fn replica_balance_hash(reader_id: &str, key: &str) -> u64 {
     use xxhash_rust::xxh3::Xxh3Default;
 
     let mut hasher = Xxh3Default::new();

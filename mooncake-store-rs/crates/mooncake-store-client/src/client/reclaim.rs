@@ -10,29 +10,29 @@ use mooncake_store_core::{ObjectKey, RouteVersion};
 /// backpressure path without pretending that their physical resources are the
 /// same.
 #[derive(Clone, Debug)]
-pub(crate) struct ReclaimToken<K> {
-    pub(crate) route_key: ObjectKey,
-    pub(crate) expected_route_version: Option<RouteVersion>,
-    pub(crate) prepare_only: bool,
-    pub(crate) identity: K,
-    pub(crate) grace_ms: u64,
-    pub(crate) prepared_at_ms: u64,
-    pub(crate) confirmed_absent_at_ms: Option<u64>,
-    pub(crate) confirmation_attempts: u32,
-    pub(crate) next_attempt_at_ms: u64,
-    pub(crate) confirmation_in_progress: bool,
-    pub(crate) deferred: bool,
+pub(super) struct ReclaimToken<K> {
+    pub(super) route_key: ObjectKey,
+    pub(super) expected_route_version: Option<RouteVersion>,
+    pub(super) prepare_only: bool,
+    pub(super) identity: K,
+    pub(super) grace_ms: u64,
+    pub(super) prepared_at_ms: u64,
+    pub(super) confirmed_absent_at_ms: Option<u64>,
+    pub(super) confirmation_attempts: u32,
+    pub(super) next_attempt_at_ms: u64,
+    pub(super) confirmation_in_progress: bool,
+    pub(super) deferred: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub(crate) struct ReclaimReady<K> {
-    pub(crate) next_attempt_at_ms: u64,
-    pub(crate) identity: K,
+struct ReclaimReady<K> {
+    next_attempt_at_ms: u64,
+    identity: K,
 }
 
-pub(crate) struct ReclaimQueue<K> {
-    pub(crate) entries: BTreeMap<K, ReclaimToken<K>>,
-    pub(crate) ready: BTreeSet<ReclaimReady<K>>,
+pub(super) struct ReclaimQueue<K> {
+    entries: BTreeMap<K, ReclaimToken<K>>,
+    ready: BTreeSet<ReclaimReady<K>>,
 }
 
 impl<K> Default for ReclaimQueue<K> {
@@ -45,7 +45,28 @@ impl<K> Default for ReclaimQueue<K> {
 }
 
 impl<K: Clone + Ord> ReclaimQueue<K> {
-    pub(crate) fn insert(&mut self, token: ReclaimToken<K>) -> bool {
+    pub(super) fn next_due_at_ms(&self) -> Option<u64> {
+        self.ready.first().map(|entry| entry.next_attempt_at_ms)
+    }
+
+    pub(super) fn contains(&self, identity: &K) -> bool {
+        self.entries.contains_key(identity)
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(super) fn tokens(&self) -> impl Iterator<Item = &ReclaimToken<K>> {
+        self.entries.values()
+    }
+
+    pub(super) fn insert(&mut self, token: ReclaimToken<K>) -> bool {
         if let Some(existing) = self.entries.get_mut(&token.identity) {
             // A replay may only make a token eligible sooner.  It must not
             // reset a confirmed absence or retry history.
@@ -88,7 +109,7 @@ impl<K: Clone + Ord> ReclaimQueue<K> {
         true
     }
 
-    pub(crate) fn claim_due(&mut self, now_ms: u64, limit: usize) -> Vec<ReclaimToken<K>> {
+    pub(super) fn claim_due(&mut self, now_ms: u64, limit: usize) -> Vec<ReclaimToken<K>> {
         let mut claimed = Vec::with_capacity(limit.max(1));
         while claimed.len() < limit.max(1) {
             let Some(ready) = self.ready.first().cloned() else {
@@ -112,7 +133,7 @@ impl<K: Clone + Ord> ReclaimQueue<K> {
         claimed
     }
 
-    pub(crate) fn complete(&mut self, identity: &K) -> Option<ReclaimToken<K>> {
+    pub(super) fn complete(&mut self, identity: &K) -> Option<ReclaimToken<K>> {
         let token = self.entries.remove(identity)?;
         self.ready.remove(&ReclaimReady {
             next_attempt_at_ms: token.next_attempt_at_ms,
@@ -121,7 +142,7 @@ impl<K: Clone + Ord> ReclaimQueue<K> {
         Some(token)
     }
 
-    pub(crate) fn defer(
+    pub(super) fn defer(
         &mut self,
         identity: &K,
         now_ms: u64,
@@ -155,7 +176,7 @@ impl<K: Clone + Ord> ReclaimQueue<K> {
         ))
     }
 
-    pub(crate) fn reschedule(&mut self, identity: &K, next_attempt_at_ms: u64) -> bool {
+    pub(super) fn reschedule(&mut self, identity: &K, next_attempt_at_ms: u64) -> bool {
         let Some(token) = self.entries.get_mut(identity) else {
             return false;
         };
@@ -172,7 +193,7 @@ impl<K: Clone + Ord> ReclaimQueue<K> {
         true
     }
 
-    pub(crate) fn mark_absent(&mut self, identity: &K, now_ms: u64, grace_ms: u64) -> Option<u64> {
+    pub(super) fn mark_absent(&mut self, identity: &K, now_ms: u64, grace_ms: u64) -> Option<u64> {
         let token = self.entries.get_mut(identity)?;
         if !token.prepare_only {
             return Some(now_ms);
@@ -181,7 +202,7 @@ impl<K: Clone + Ord> ReclaimQueue<K> {
         Some(confirmed.saturating_add(grace_ms.max(token.grace_ms)))
     }
 
-    pub(crate) fn clear_absent(&mut self, identity: &K) {
+    pub(super) fn clear_absent(&mut self, identity: &K) {
         if let Some(token) = self.entries.get_mut(identity) {
             token.confirmed_absent_at_ms = None;
         }

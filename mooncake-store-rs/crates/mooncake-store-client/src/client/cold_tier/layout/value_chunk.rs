@@ -8,14 +8,14 @@ use mooncake_store_core::{Result, StoreError};
 ///
 /// This type intentionally knows nothing about providers, keys, record headers, or locators.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct ValueChunkPlan {
+pub(in crate::client::cold_tier) struct ValueChunkPlan {
     total_len: u64,
     max_chunk_len: u64,
     chunk_count: u64,
 }
 
 impl ValueChunkPlan {
-    pub(crate) fn new(total_len: u64, max_chunk_len: u64) -> Result<Self> {
+    pub(in crate::client::cold_tier) fn new(total_len: u64, max_chunk_len: u64) -> Result<Self> {
         if max_chunk_len == 0 {
             return Err(StoreError::InvalidState(
                 "value chunk limit must be non-zero".to_string(),
@@ -36,11 +36,11 @@ impl ValueChunkPlan {
         })
     }
 
-    pub(crate) fn chunk_count(self) -> u64 {
+    pub(in crate::client::cold_tier) fn chunk_count(self) -> u64 {
         self.chunk_count
     }
 
-    pub(crate) fn slices<'a>(
+    pub(in crate::client::cold_tier) fn slices<'a>(
         self,
         value: &'a [u8],
     ) -> Result<impl Iterator<Item = (u64, &'a [u8])> + 'a> {
@@ -62,7 +62,7 @@ impl ValueChunkPlan {
         Ok((0u64..).zip(value.chunks(chunk_len)))
     }
 
-    pub(crate) fn range(self, chunk_index: u64) -> Result<Range<u64>> {
+    pub(in crate::client::cold_tier) fn range(self, chunk_index: u64) -> Result<Range<u64>> {
         if chunk_index >= self.chunk_count {
             return Err(StoreError::InvalidState(format!(
                 "value chunk index {chunk_index} is outside {} chunks",

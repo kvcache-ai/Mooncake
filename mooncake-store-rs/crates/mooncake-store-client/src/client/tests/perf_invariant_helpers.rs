@@ -10,9 +10,7 @@ use mooncake_store_core::{ClientLifecycleState, MetadataBackend};
 use mooncake_store_test_utils::fixtures::test_future_expiry_ms;
 use mooncake_store_test_utils::transport::TestTransport;
 
-use crate::{
-    LocalMemoryConfig, MooncakeCompatibilityFacade, StoreClient, StoreClientBuilder,
-};
+use crate::{LocalMemoryConfig, MooncakeCompatibilityFacade, StoreClient, StoreClientBuilder};
 
 /// Tiny `LocalMemoryConfig` suitable for perf-invariant tests:
 ///   * 64 KiB storage / 4 KiB scratch — large enough to run hundreds of small
@@ -40,7 +38,7 @@ pub(super) fn build_perf_client(
 ) -> StoreClient {
     let segment_name = format!("{stable_id}-segment");
     let local_transport = Arc::new(transport.peer(&segment_name));
-    let client = StoreClientBuilder::new(metadata, stable_id)
+    let client = StoreClientBuilder::new_embedded(metadata, stable_id)
         .state(ClientLifecycleState::Active)
         .tenant(tenant)
         .label("pool", "perf-pool")

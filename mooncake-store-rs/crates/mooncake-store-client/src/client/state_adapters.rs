@@ -1,13 +1,35 @@
-struct LocalAuthorityAdapter {
-    lifecycle_state: SharedLifecycleState,
-    route_write_gate: SharedRouteWriteGate,
+use super::remote::DeletePendingEntry;
+use super::state_core::{LocalAllocatorState, StorageOwnerState};
+use super::types::AllocationLifecycleConfig;
+use super::{cold_tier, pending_publish_deadline_ms, SharedLifecycleState, SharedRouteWriteGate};
+use crate::route_directory::{
+    authority_compare_and_swap, authority_compare_and_swap_many, authority_contains_many,
+    authority_get, authority_list_routes_by_replica_owner, authority_replace,
+    authority_replace_many,
+};
+use mooncake_store_core::{
+    ClientRuntimeId, ClientStableId, ObjectKey, ObjectRoute, Result,
+    RouteUpdate as RouteCasRequest, RouteUpdateResult as CasResult, RouteVersion, SegmentName,
+    StoreError,
+};
+use mooncake_store_lifecycle::RouteWritePermit;
+use parking_lot::Mutex;
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::control_plane::{
+    AllocatorService, EvictionService, ReleaseOp, ReserveSpecificOp, RouteTrafficReport,
+};
+
+pub(super) struct LocalAuthorityAdapter {
+    pub(super) lifecycle_state: SharedLifecycleState,
+    pub(super) route_write_gate: SharedRouteWriteGate,
 }
-
-
 
 impl LocalAuthorityAdapter {
     fn ensure_accepting_writes(&self) -> Result<()> {
-        self.lifecycle_state.ensure_accepting_writes("route authority")
+        self.lifecycle_state
+            .ensure_accepting_writes("route authority")
     }
 
     fn write_guard(&self) -> Result<RouteWritePermit<'_>> {
@@ -52,9 +74,7 @@ impl mooncake_store_route::RouteAuthorityService for LocalAuthorityAdapter {
         identities: &[mooncake_store_core::AllocationRouteIdentity],
     ) -> Result<Vec<mooncake_store_core::AllocationRouteReferenceState>> {
         crate::route_directory::authority_get_allocation_route_references(
-            namespace,
-            authority,
-            identities,
+            namespace, authority, identities,
         )
     }
 
@@ -65,9 +85,7 @@ impl mooncake_store_route::RouteAuthorityService for LocalAuthorityAdapter {
         identities: &[mooncake_store_core::AllocationRouteIdentity],
     ) -> Result<Vec<mooncake_store_core::AllocationRouteReference>> {
         crate::route_directory::authority_get_allocation_route_reference_keys(
-            namespace,
-            authority,
-            identities,
+            namespace, authority, identities,
         )
     }
 
@@ -197,19 +215,20 @@ impl mooncake_store_route::RouteAuthorityService for LocalAuthorityAdapter {
     }
 }
 
-struct LocalAllocatorAdapter {
-    runtime: ClientRuntimeId,
-    allocator: Arc<Mutex<LocalAllocatorState>>,
-    storage_owner: Arc<StorageOwnerState>,
-    lifecycle_state: SharedLifecycleState,
-    transfer_stall_timeout: Duration,
-    request_timeout_override: Option<Duration>,
-    allocation_lifecycle: AllocationLifecycleConfig,
+pub(super) struct LocalAllocatorAdapter {
+    pub(super) runtime: ClientRuntimeId,
+    pub(super) allocator: Arc<Mutex<LocalAllocatorState>>,
+    pub(super) storage_owner: Arc<StorageOwnerState>,
+    pub(super) lifecycle_state: SharedLifecycleState,
+    pub(super) transfer_stall_timeout: Duration,
+    pub(super) request_timeout_override: Option<Duration>,
+    pub(super) allocation_lifecycle: AllocationLifecycleConfig,
 }
 
 impl LocalAllocatorAdapter {
-    fn ensure_accepting_writes(&self) -> Result<()> {
-        self.lifecycle_state.ensure_accepting_writes("storage allocator")
+    pub(super) fn ensure_accepting_writes(&self) -> Result<()> {
+        self.lifecycle_state
+            .ensure_accepting_writes("storage allocator")
     }
 
     fn pending_publish_deadline_ms(&self, length_bytes: u64) -> u64 {
@@ -340,6 +359,12 @@ impl LocalAllocatorAdapter {
 }
 
 impl AllocatorService for LocalAllocatorAdapter {
+    fn pin_for_read(&self, slots: &[(SegmentName, u64)]) -> u64 {
+        let pending = self.storage_owner.pending_staging_slots.lock();
+        let staged = slots.iter().filter(|slot| pending.contains_key(*slot));
+        self.storage_owner.read_pin_registry.pin_for_read(staged)
+    }
+
     fn reserve_any(
         &self,
         owner: &ClientRuntimeId,
@@ -385,15 +410,13 @@ impl AllocatorService for LocalAllocatorAdapter {
                 owner, self.runtime
             )));
         }
-        self.allocator
-            .lock()
-            .release(
-                owner,
-                segment_name,
-                offset_bytes,
-                length_bytes,
-                allocation_id,
-            )
+        self.allocator.lock().release(
+            owner,
+            segment_name,
+            offset_bytes,
+            length_bytes,
+            allocation_id,
+        )
     }
 
     fn batch_reserve_any(
@@ -536,319 +559,5 @@ impl EvictionService for LocalAllocatorAdapter {
 
     fn batch_notify_delete_pending(&self, entries: &[DeletePendingEntry]) -> Result<usize> {
         self.storage_owner.enqueue_delete_pending(entries)
-    }
-}
-
-#[derive(Clone, Debug)]
-struct MigrationExecutionRecord {
-    state: pb::MigrationExecutionState,
-    attempts: u32,
-    last_error: String,
-}
-
-#[derive(Clone)]
-struct MigrationWorkItem {
-    execution_id: String,
-    request: pb::SubmitMigrationTaskRequest,
-}
-
-#[derive(Clone)]
-struct LocalMigrationExecutionContext {
-    executor_stable_id: ClientStableId,
-    base_lease: ClientLease,
-    metadata: Arc<dyn MetadataBackend>,
-    transport_factory: Option<Arc<dyn StoreTransportFactory>>,
-    default_tenant: String,
-    local_memory: LocalMemoryConfig,
-    write_mode: WriteMode,
-    route_control: RouteControlMode,
-    route_topk: usize,
-    transfer_stall_timeout: Duration,
-    request_timeout_override: Option<Duration>,
-    executions: Arc<Mutex<BTreeMap<String, MigrationExecutionRecord>>>,
-}
-
-fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
-    match payload.downcast::<String>() {
-        Ok(message) => *message,
-        Err(payload) => match payload.downcast::<&'static str>() {
-            Ok(message) => (*message).to_string(),
-            Err(_) => "migration worker panicked".to_string(),
-        },
-    }
-}
-
-impl LocalMigrationExecutionContext {
-    fn update_execution(
-        &self,
-        execution_id: &str,
-        state: pb::MigrationExecutionState,
-        attempts: u32,
-        last_error: String,
-    ) {
-        self.executions.lock().insert(
-            execution_id.to_string(),
-            MigrationExecutionRecord {
-                state,
-                attempts,
-                last_error,
-            },
-        );
-    }
-
-    fn build_helper_writer(&self, execution_id: &str) -> Result<StoreClient> {
-        let Some(factory) = self.transport_factory.clone() else {
-            return Err(StoreError::Unsupported(
-                "migration helper writer requires a transport factory".to_string(),
-            ));
-        };
-
-        let helper_stable_id = format!(
-            "{}-migration-helper-{}",
-            self.executor_stable_id.0, execution_id
-        );
-        let helper_segment_name = format!(
-            "{}-segment-{}",
-            helper_stable_id.replace(':', "-"),
-            self.base_lease.runtime.epoch.0
-        );
-        let helper_transport = factory.create(&helper_segment_name)?;
-        let helper_expiry_ms = self
-            .base_lease
-            .expires_at_ms
-            .max(now_ms().saturating_add(30_000));
-
-        let mut builder = StoreClientBuilder::new(self.metadata.clone(), helper_stable_id)
-            .tenant_scoped_metadata()
-            .state(ClientLifecycleState::Active)
-            .activate_on_local_memory_registration()
-            .tenant(self.default_tenant.clone())
-            .compatibility(self.base_lease.compatibility.clone())
-            .local_memory(self.local_memory.clone())
-            .transport(helper_transport)
-            .transport_factory(factory)
-            .route_control(self.route_control)
-            .route_topk(self.route_topk)
-            .transfer_timeout(self.transfer_stall_timeout)
-            .startup_prewarm_max_delay(Duration::ZERO);
-        if let Some(timeout) = self.request_timeout_override {
-            builder = builder.request_timeout(timeout);
-        }
-
-        let mut labels = self.base_lease.endpoints.labels.clone();
-        labels.remove(control_address_label());
-        labels.insert("storage".to_string(), "false".to_string());
-        labels.insert("route".to_string(), "false".to_string());
-        for (key, value) in labels {
-            builder = builder.label(key, value);
-        }
-
-        if let WriteMode::Routed {
-            planner,
-            replica_count,
-        } = &self.write_mode
-        {
-            builder = builder.routed_writes(planner.clone(), *replica_count);
-        }
-
-        let helper = builder.build(helper_expiry_ms)?;
-        helper.register_local_memory()?;
-        Ok(helper)
-    }
-
-    fn build_task_plan(
-        &self,
-        request: &pb::SubmitMigrationTaskRequest,
-    ) -> Result<(LogicalObjectId, ExplicitMigrationPlan)> {
-        let mode = match pb::MigrationMode::try_from(request.mode) {
-            Ok(pb::MigrationMode::Copy) => ExplicitMigrationMode::Copy,
-            Ok(pb::MigrationMode::Move) => ExplicitMigrationMode::Move,
-            Ok(pb::MigrationMode::Unspecified) => {
-                return Err(StoreError::InvalidState(
-                    "migration task is missing mode".to_string(),
-                ));
-            }
-            Err(_) => {
-                return Err(StoreError::InvalidState(format!(
-                    "migration task has invalid mode value {}",
-                    request.mode
-                )));
-            }
-        };
-        let object_id = LogicalObjectId::new(
-            NamespaceScope::with_defaults(
-                Some(request.tenant.as_str()),
-                (!request.domain.is_empty()).then_some(request.domain.as_str()),
-                (!request.object_set.is_empty()).then_some(request.object_set.as_str()),
-            ),
-            request.key.as_str(),
-        );
-        let plan = ExplicitMigrationPlan {
-            mode,
-            source: ReplicaReadSelector::Segment(SegmentName::new(request.source_segment.clone())),
-            target_segments: request
-                .target_segments
-                .iter()
-                .cloned()
-                .map(SegmentName::new)
-                .collect(),
-            all_or_nothing: true,
-        };
-        Ok((object_id, plan))
-    }
-
-    fn execute_task(
-        &self,
-        execution_id: String,
-        request: pb::SubmitMigrationTaskRequest,
-    ) {
-        self.update_execution(
-            &execution_id,
-            pb::MigrationExecutionState::Running,
-            1,
-            String::new(),
-        );
-        let result = (|| -> Result<()> {
-            let helper = self.build_helper_writer(&execution_id)?;
-            let (object_id, plan) = self.build_task_plan(&request)?;
-            helper.execute_explicit_route_migration(&object_id, &plan)?;
-            Ok(())
-        })();
-        match result {
-            Ok(()) => self.update_execution(
-                &execution_id,
-                pb::MigrationExecutionState::Succeeded,
-                1,
-                String::new(),
-            ),
-            Err(error) => self.update_execution(
-                &execution_id,
-                pb::MigrationExecutionState::Failed,
-                1,
-                error.to_string(),
-            ),
-        }
-    }
-}
-
-#[derive(Clone)]
-struct LocalMigrationAdapter {
-    executor_stable_id: ClientStableId,
-    executions: Arc<Mutex<BTreeMap<String, MigrationExecutionRecord>>>,
-    next_execution_id: Arc<AtomicU64>,
-    task_sender: std::sync::mpsc::Sender<MigrationWorkItem>,
-}
-
-impl LocalMigrationAdapter {
-    fn new(context: LocalMigrationExecutionContext) -> Self {
-        let executions = context.executions.clone();
-        let next_execution_id = Arc::new(AtomicU64::new(1));
-        let (task_sender, task_receiver) = std::sync::mpsc::channel::<MigrationWorkItem>();
-        let worker_context = context.clone();
-        let worker_name = format!("store-migration-{}", context.executor_stable_id.0);
-        if let Err(error) = std::thread::Builder::new()
-            .name(worker_name)
-            .spawn(move || {
-                while let Ok(work_item) = task_receiver.recv() {
-                    worker_context.update_execution(
-                        &work_item.execution_id,
-                        pb::MigrationExecutionState::Dispatching,
-                        1,
-                        String::new(),
-                    );
-                    let execution_id = work_item.execution_id.clone();
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        worker_context.execute_task(work_item.execution_id, work_item.request);
-                    }));
-                    if let Err(payload) = result {
-                        worker_context.update_execution(
-                            &execution_id,
-                            pb::MigrationExecutionState::Failed,
-                            1,
-                            format!(
-                                "migration execution panicked: {}",
-                                panic_payload_message(payload)
-                            ),
-                        );
-                    }
-                }
-            })
-        {
-            warn!(
-                executor = %context.executor_stable_id,
-                error = %error,
-                "failed to spawn local migration worker"
-            );
-        }
-
-        Self {
-            executor_stable_id: context.executor_stable_id,
-            executions,
-            next_execution_id,
-            task_sender,
-        }
-    }
-}
-
-impl MigrationService for LocalMigrationAdapter {
-    fn submit_task(&self, request: &pb::SubmitMigrationTaskRequest) -> Result<String> {
-        if request.task_executor != self.executor_stable_id.0 {
-            return Err(StoreError::InvalidState(format!(
-                "migration task targets executor {} but request was submitted to {}",
-                request.task_executor, self.executor_stable_id
-            )));
-        }
-
-        let sequence = self.next_execution_id.fetch_add(1, Ordering::SeqCst);
-        let execution_id = format!("{}-{sequence}", self.executor_stable_id.0);
-        self.executions.lock().insert(
-            execution_id.clone(),
-            MigrationExecutionRecord {
-                state: pb::MigrationExecutionState::Pending,
-                attempts: 0,
-                last_error: String::new(),
-            },
-        );
-        let send_result = self.task_sender
-            .send(MigrationWorkItem {
-                execution_id: execution_id.clone(),
-                request: request.clone(),
-            })
-            .map_err(|_| {
-                StoreError::Transport(
-                    "migration task executor worker is not accepting new tasks".to_string(),
-                )
-            });
-        if let Err(error) = send_result {
-            self.executions.lock().insert(
-                execution_id.clone(),
-                MigrationExecutionRecord {
-                    state: pb::MigrationExecutionState::Failed,
-                    attempts: 0,
-                    last_error: error.to_string(),
-                },
-            );
-            return Err(error);
-        }
-        Ok(execution_id)
-    }
-
-    fn get_execution_status(&self, execution_id: &str) -> Result<MigrationExecutionStatus> {
-        let record = self
-            .executions
-            .lock()
-            .get(execution_id)
-            .cloned()
-            .ok_or_else(|| {
-                StoreError::NotFound(format!(
-                    "migration execution {} is not known by {}",
-                    execution_id, self.executor_stable_id
-                ))
-            })?;
-        Ok(MigrationExecutionStatus {
-            state: record.state,
-            attempts: record.attempts,
-            last_error: record.last_error,
-        })
     }
 }

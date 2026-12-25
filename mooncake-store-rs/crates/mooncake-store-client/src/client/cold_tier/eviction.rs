@@ -1,7 +1,6 @@
 use super::super::{
-    refresh_cold_tier_device_cache, ClockEntryId, DebugEvictAllResult, ObjectRoute,
-    OperationTracker, PendingOffloadPrepareOutcome, RestorePromotionQueue, Result,
-    StorageOwnerState,
+    ClockEntryId, DebugEvictAllResult, ObjectRoute, OperationTracker, PendingOffloadPrepareOutcome,
+    RestorePromotionQueue, Result, StorageOwnerState,
 };
 use super::{payload_checksum, pin_local_hot_replica_payload};
 use std::collections::{BTreeMap, BTreeSet};
@@ -98,8 +97,7 @@ impl StorageOwnerState {
         let pending_delete_ids = self
             .pending_deletes
             .lock()
-            .entries
-            .values()
+            .tokens()
             .map(|entry| ClockEntryId {
                 route_key: entry.route_key.clone(),
                 segment_name: entry.identity.segment_name.clone(),
@@ -283,11 +281,10 @@ impl StorageOwnerState {
         let tracker = OperationTracker::new("storage_owner_eviction_forced_offload");
         let result = (|| {
             let devices = if self.cold_tier_devices.has_any_local_backend() {
-                let devices = match self.cold_tier_devices.devices.lock().snapshot() {
+                let cached = self.cold_tier_devices.devices.lock().snapshot();
+                let devices = match cached {
                     Some(devices) => devices,
-                    None => refresh_cold_tier_device_cache(
-                        self.metadata.as_ref(),
-                        &self.cold_tier_devices.devices,
+                    None => self.cold_tier_devices.refresh_device_cache(
                         "cold_tier_device_snapshot_eviction_offload_prepare",
                     )?,
                 };

@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use mooncake_store_core::{ClientLease, ClientStableId, RouteCasRequest, StoreError};
+use mooncake_store_authority::RouteCasRequest;
+use mooncake_store_core::{ClientLease, ClientStableId, StoreError};
 use parking_lot::Mutex;
 use tracing::warn;
 
@@ -24,13 +25,6 @@ fn mirror_queue_capacity() -> usize {
         .filter(|value| *value > 0)
         .map(|value| value.min(65_536))
         .unwrap_or(QUEUE_CAPACITY)
-}
-
-fn is_delete_marker_request(request: &RouteCasRequest) -> bool {
-    request
-        .next
-        .as_ref()
-        .is_none_or(|route| route.state == mooncake_store_core::RouteState::Tombstone)
 }
 
 fn mirror_retry_attempts() -> usize {
@@ -228,7 +222,10 @@ impl AsyncRouteMirrorWorker {
         let Some(queue) = state.queue.as_ref() else {
             return;
         };
-        if requests.iter().any(is_delete_marker_request) {
+        if requests
+            .iter()
+            .any(<dyn mooncake_store_authority::RouteCas>::is_delete_marker)
+        {
             record_delete_marker_event("propagation_enqueued", 1);
         }
         let evicted = queue.push(RouteMirrorBatch {
@@ -236,7 +233,11 @@ impl AsyncRouteMirrorWorker {
             requests,
         });
         if let Some(batch) = evicted {
-            if batch.requests.iter().any(is_delete_marker_request) {
+            if batch
+                .requests
+                .iter()
+                .any(<dyn mooncake_store_authority::RouteCas>::is_delete_marker)
+            {
                 record_delete_marker_event("propagation_queue_overwrite", 1);
             }
             warn!(
@@ -305,12 +306,11 @@ pub(crate) fn mirror_secondary_batch(
     secondary: &ClientLease,
     requests: &[RouteCasRequest],
 ) {
-    let is_delete_marker = requests.iter().any(is_delete_marker_request);
-    let attempts = if is_delete_marker {
-        mirror_retry_attempts()
-    } else {
-        1
-    };
+    let is_delete_marker = requests
+        .iter()
+        .any(<dyn mooncake_store_authority::RouteCas>::is_delete_marker);
+    let attempts =
+        <dyn mooncake_store_authority::RouteCas>::mirror_attempts(requests, mirror_retry_attempts);
     let base_delay = mirror_retry_base_delay();
     for attempt in 0..attempts {
         let result = mirror_secondary_batch_once(namespace, authority_client, secondary, requests);
@@ -414,7 +414,8 @@ fn log_mirror_failure(
 mod tests {
     use super::*;
     use crate::shim::{RouteAuthorityRecord, RouteOwnerPageQuery};
-    use mooncake_store_core::{CasResult, ClientRuntimeId, ObjectKey, Result};
+    use mooncake_store_authority::CasResult;
+    use mooncake_store_core::{ClientRuntimeId, ObjectKey, Result};
 
     struct RecordingAuthorityClient {
         calls: Mutex<Vec<(String, Vec<RouteCasRequest>)>>,
@@ -573,10 +574,12 @@ mod tests {
 
     #[test]
     fn request_classifier_distinguishes_live_routes_and_deletes() {
-        assert!(!is_delete_marker_request(&test_cas_request("live")));
-        assert!(is_delete_marker_request(&test_delete_cas_request(
-            "deleted"
-        )));
+        assert!(!<dyn mooncake_store_authority::RouteCas>::is_delete_marker(
+            &test_cas_request("live")
+        ));
+        assert!(<dyn mooncake_store_authority::RouteCas>::is_delete_marker(
+            &test_delete_cas_request("deleted")
+        ));
     }
 
     #[test]

@@ -40,7 +40,7 @@ fn sample_cold_backing(
 
 #[test]
 fn cold_tier_offload_trigger_runs_as_async_task() {
-    let backend: Arc<dyn MetadataBackend> = Arc::new(InMemoryMetadataBackend::new());
+    let backend = Arc::new(InMemoryMetadataBackend::new());
     backend
         .upsert_client_lease(&live_lease("storage-a", 1))
         .expect("old lease should store");
@@ -111,7 +111,7 @@ fn cold_tier_offload_trigger_validates_request() {
 
 #[test]
 fn cold_tier_offload_finished_tasks_are_pruned_after_retention_window() {
-    let backend: Arc<dyn MetadataBackend> = Arc::new(InMemoryMetadataBackend::new());
+    let backend = Arc::new(InMemoryMetadataBackend::new());
     backend
         .upsert_client_lease(&live_lease("storage-a", 1))
         .expect("lease should store");
@@ -176,8 +176,8 @@ fn cold_tier_unregister_drains_then_force_marks_pending_delete() {
         ColdBackingState::Materialized,
     ));
     service
-        .backend()
-        .compare_and_swap_object_route(&route.key, None, Some(&route))
+        .route_store()
+        .compare_exchange(&route.key, None, Some(&route))
         .expect("route should seed");
 
     let draining = service
@@ -211,7 +211,7 @@ fn cold_tier_unregister_drains_then_force_marks_pending_delete() {
         .expect("device should exist");
     assert_eq!(forced_device.used_bytes, 12);
     let updated = service
-        .backend()
+        .route_store()
         .get_object_route(&route.key)
         .expect("route should load")
         .expect("route should remain");
@@ -264,8 +264,8 @@ fn cold_tier_force_unregister_rejects_cold_only_backing() {
         ColdBackingState::Materialized,
     ));
     service
-        .backend()
-        .compare_and_swap_object_route(&route.key, None, Some(&route))
+        .route_store()
+        .compare_exchange(&route.key, None, Some(&route))
         .expect("route should seed");
 
     let error = service
@@ -289,7 +289,7 @@ fn cold_tier_force_unregister_rejects_cold_only_backing() {
 
 #[test]
 fn cold_tier_drain_and_blockers_are_explicit_operations() {
-    let backend: Arc<dyn MetadataBackend> = Arc::new(InMemoryMetadataBackend::new());
+    let backend = Arc::new(InMemoryMetadataBackend::new());
     backend
         .upsert_client_lease(&live_lease("storage-a", 1))
         .expect("lease should seed");
@@ -311,8 +311,8 @@ fn cold_tier_drain_and_blockers_are_explicit_operations() {
         ColdBackingState::Materialized,
     ));
     service
-        .backend()
-        .compare_and_swap_object_route(&route.key, None, Some(&route))
+        .route_store()
+        .compare_exchange(&route.key, None, Some(&route))
         .expect("route should seed");
 
     let blockers = service
@@ -349,7 +349,7 @@ fn cold_tier_drain_and_blockers_are_explicit_operations() {
 
 #[test]
 fn cold_tier_drain_with_migration_tasks_stays_async() {
-    let backend: Arc<dyn MetadataBackend> = Arc::new(InMemoryMetadataBackend::new());
+    let backend = Arc::new(InMemoryMetadataBackend::new());
     backend
         .upsert_client_lease(&live_lease("storage-a", 1))
         .expect("lease should seed");
@@ -367,8 +367,8 @@ fn cold_tier_drain_with_migration_tasks_stays_async() {
         ColdBackingState::Materialized,
     ));
     service
-        .backend()
-        .compare_and_swap_object_route(&route.key, None, Some(&route))
+        .route_store()
+        .compare_exchange(&route.key, None, Some(&route))
         .expect("route should seed");
 
     let drained = service
@@ -398,13 +398,13 @@ fn cold_tier_drain_with_migration_tasks_stays_async() {
         .expect("device should exist");
     assert_eq!(stored.state, ColdTierDeviceState::Draining);
 
-    let tasks = service.list_route_migration_tasks();
+    let tasks = service.list_route_migration_tasks().unwrap();
     assert_eq!(tasks.count, 1);
 }
 
 #[test]
 fn cold_tier_manual_gc_and_free_call_storage_runtime() {
-    let backend: Arc<dyn MetadataBackend> = Arc::new(InMemoryMetadataBackend::new());
+    let backend = Arc::new(InMemoryMetadataBackend::new());
     backend
         .upsert_client_lease(&live_lease("runtime-a", 7))
         .expect("lease should seed");
@@ -437,7 +437,7 @@ fn cold_tier_manual_gc_and_free_call_storage_runtime() {
         ColdBackingState::PendingDelete,
     ));
     backend
-        .compare_and_swap_object_route(&route.key, None, Some(&route))
+        .compare_exchange(&route.key, None, Some(&route))
         .expect("route should seed");
 
     let gc = service
@@ -466,7 +466,7 @@ fn cold_tier_manual_gc_and_free_call_storage_runtime() {
 
 #[test]
 fn admin_get_cold_tier_device_does_not_persist_probe_capacity() {
-    let backend: Arc<dyn MetadataBackend> = Arc::new(InMemoryMetadataBackend::new());
+    let backend = Arc::new(InMemoryMetadataBackend::new());
     backend
         .upsert_client_lease(&live_lease("storage-a", 1))
         .expect("lease should store");
@@ -518,8 +518,11 @@ fn admin_get_cold_tier_device_does_not_persist_probe_capacity() {
 #[test]
 fn admin_service_uses_shared_in_memory_backend_for_cold_tier_queries() {
     let shared = Arc::new(InMemoryMetadataBackend::new_hard_isolated());
-    let tenant_backend = shared.for_tenant("tenant-a").expect("tenant view");
+    let tenant_backend = StoreBackends::from(shared.clone())
+        .for_tenant("tenant-a")
+        .expect("tenant view");
     tenant_backend
+        .metadata
         .upsert_client_lease(&ClientLease {
             runtime: ClientRuntimeId::new("store-a", ClientEpoch(7)),
             state: ClientLifecycleState::Active,
@@ -529,6 +532,7 @@ fn admin_service_uses_shared_in_memory_backend_for_cold_tier_queries() {
         })
         .expect("lease should store");
     tenant_backend
+        .metadata
         .put_cold_tier_device_if_absent(&sample_cold_tier_device("ssd-shared"))
         .expect("device should store");
 
@@ -548,21 +552,24 @@ fn admin_service_uses_shared_in_memory_backend_for_cold_tier_queries() {
 
 #[test]
 fn admin_service_cold_tier_object_lookup_uses_tenant_scoped_backend() {
-    let shared: Arc<dyn MetadataBackend> = Arc::new(InMemoryMetadataBackend::new_hard_isolated());
-    let tenant_a = shared
+    let shared = Arc::new(InMemoryMetadataBackend::new_hard_isolated());
+    let tenant_a = StoreBackends::from(shared.clone())
         .for_tenant("tenant-a")
         .expect("tenant-a view should exist");
-    let tenant_b = shared
+    let tenant_b = StoreBackends::from(shared.clone())
         .for_tenant("tenant-b")
         .expect("tenant-b view should exist");
     tenant_a
+        .metadata
         .put_cold_tier_device_if_absent(&sample_cold_tier_device("device-a"))
         .expect("tenant-a device should store");
     tenant_b
+        .metadata
         .put_cold_tier_device_if_absent(&sample_cold_tier_device("device-b"))
         .expect("tenant-b device should store");
     tenant_a
-        .compare_and_swap_object_route(
+        .routes
+        .compare_exchange(
             &ObjectKey::new("shared-key"),
             None,
             Some(&ObjectRoute {
@@ -586,7 +593,8 @@ fn admin_service_cold_tier_object_lookup_uses_tenant_scoped_backend() {
         )
         .expect("tenant-a route should store");
     tenant_b
-        .compare_and_swap_object_route(
+        .routes
+        .compare_exchange(
             &ObjectKey::new("shared-key"),
             None,
             Some(&ObjectRoute {
@@ -776,7 +784,7 @@ fn cold_tier_create_device_rejects_conflicting_target() {
 
 #[test]
 fn cold_tier_register_device_activates_and_dry_run_skips_mutation() {
-    let backend: Arc<dyn MetadataBackend> = Arc::new(InMemoryMetadataBackend::new());
+    let backend = Arc::new(InMemoryMetadataBackend::new());
     backend
         .upsert_client_lease(&live_lease("runtime-reg", 5))
         .expect("lease should store");
@@ -1009,14 +1017,17 @@ fn cold_tier_list_devices_filters_by_state_and_stable_id() {
     assert_eq!(by_stable.devices[0].device_id, "ssd-list-a");
 
     let by_state = service
-        .list_cold_tier_devices(None, None, Some(ColdTierDeviceState::DisabledByAdmin), None, None)
+        .list_cold_tier_devices(
+            None,
+            None,
+            Some(ColdTierDeviceState::DisabledByAdmin),
+            None,
+            None,
+        )
         .expect("list by state should succeed");
     assert!(by_state
         .devices
         .iter()
         .all(|d| d.state == ColdTierDeviceState::DisabledByAdmin));
-    assert!(by_state
-        .devices
-        .iter()
-        .any(|d| d.device_id == "ssd-list-b"));
+    assert!(by_state.devices.iter().any(|d| d.device_id == "ssd-list-b"));
 }

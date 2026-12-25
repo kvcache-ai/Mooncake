@@ -138,21 +138,25 @@ impl CompatRuntimeArgs {
             local_memory = local_memory.madv_hugepage(madv_hugepage);
         }
 
-        let mut builder = StoreClientBuilder::new(plan.metadata.clone(), stable_id.clone())
-            .state(self.initial_state)
-            .activate_on_local_memory_registration()
-            .compatibility(CompatibilityDescriptor::default())
-            .tenant(plan.tenant)
-            .segment_name(segment_name.clone())
-            .allocation_lifecycle(plan.allocation_lifecycle)
-            .local_memory(local_memory)
-            .transport(transport)
-            .transport_factory(factory)
-            .transfer_timeout(timeouts.transfer_stall_timeout)
-            .request_timeout(timeouts.request_timeout)
-            .route_control(self.route_control)
-            .route_topk(plan.route_topk)
-            .cold_tier_rate_limits(cold_tier_rate_limits);
+        let mut builder = StoreClientBuilder::new_with_backends(
+            plan.metadata.clone(),
+            plan.routes.clone(),
+            stable_id.clone(),
+        )
+        .state(self.initial_state)
+        .activate_on_local_memory_registration()
+        .compatibility(CompatibilityDescriptor::default())
+        .tenant(plan.tenant)
+        .segment_name(segment_name.clone())
+        .allocation_lifecycle(plan.allocation_lifecycle)
+        .local_memory(local_memory)
+        .transport(transport)
+        .transport_factory(factory)
+        .transfer_timeout(timeouts.transfer_stall_timeout)
+        .request_timeout(timeouts.request_timeout)
+        .route_control(self.route_control)
+        .route_topk(plan.route_topk)
+        .cold_tier_rate_limits(cold_tier_rate_limits);
 
         if !nof_targets.is_empty() {
             builder = builder

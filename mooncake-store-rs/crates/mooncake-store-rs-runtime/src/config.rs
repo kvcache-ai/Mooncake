@@ -1,3 +1,5 @@
+use mooncake_store_core::MetadataBackend;
+use mooncake_store_core::RouteStore;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -5,10 +7,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use mooncake_store_client::{AllocationLifecycleConfig, ColdTierTargetConfig, ColdTierTargetSpec};
 #[cfg(test)]
 use mooncake_store_client::{ColdTierKind, ColdTierSsdEngine};
-use mooncake_store_core::{MetadataBackend, Result, StoreError};
-use mooncake_store_rs_metadata::{
-    build_store_metadata_backend, resolve_redis_auth, MetadataKeyspace,
-};
+use mooncake_store_core::{Result, StoreError};
+use mooncake_store_rs_metadata::{build_store_backends, resolve_redis_auth, MetadataKeyspace};
 use mooncake_store_rs_transport::{
     ClassicEngineConfig, ClassicTransportProtocol, TentEngineConfig,
 };
@@ -155,6 +155,7 @@ pub enum CompatTransportConfig {
 /// `route_topk` remain here as compatibility fallbacks so existing integrations continue to work.
 pub struct CompatBuildPlan {
     pub metadata: Arc<dyn MetadataBackend>,
+    pub routes: Arc<dyn RouteStore>,
     pub transport_backend: TransportBackend,
     pub transport_config: CompatTransportConfig,
     pub timeouts: CompatTimeoutConfig,
@@ -267,7 +268,8 @@ impl CompatSetupArgs {
                 "metadata_url (setup arg7) is required: pass a redis:// or etcd:// URL for the Store-RS metadata backend".to_string(),
             ));
         }
-        let metadata = build_store_metadata_backend(&metadata_url, keyspace)?;
+        let mooncake_store_rs_metadata::StoreBackends { metadata, routes } =
+            build_store_backends(&metadata_url, keyspace)?;
         let transport_metadata_uri = resolve_transport_metadata_uri(&transport_metadata_url)?;
         let transport_config = build_transport_config(
             transport_backend,
@@ -338,6 +340,7 @@ impl CompatSetupArgs {
         }
         Ok(CompatBuildPlan {
             metadata,
+            routes,
             transport_backend,
             transport_config,
             timeouts,

@@ -1,4 +1,7 @@
 mod client;
+pub use client::migration;
+pub use migration::migration_task_owner;
+pub const MIGRATION_COORDINATOR_LABEL: &str = "migration-coordinator";
 use mooncake_store_peer_rpc as control_plane;
 mod memory;
 mod observability;

@@ -7,11 +7,13 @@ This document explains the repository by module and by runtime role.
 | Layer | Main Crates | Responsibility |
 |------|-------------|----------------|
 | Store model | `mooncake-store-core` | Shared types, traits, lifecycle, and route model |
-| Metadata | `mooncake-store-rs-metadata` | Persistent leases, segments, route policy, handoff, and `MetadataOnly` route state |
-| Node lifecycle | `mooncake-store-lifecycle` | Node state, lease updates and membership |
-| Mesh and peer RPC | `mooncake-store-route`, `mooncake-store-peer-rpc` | Authority selection, route operations and peer protocol transport |
-| Route authority | `mooncake-store-authority` | Local versioned route table and reverse indexes |
+| Metadata | `mooncake-store-rs-metadata` | Redis, etcd and in-memory implementations of the independent metadata and route interfaces |
+| Node lifecycle | `mooncake-store-lifecycle` | Node state, lease registration, membership, segment announcements and handoff |
+| Routing | `mooncake-store-route` | Tenant policy, logical quota, storage placement and route scheduling |
+| Peer RPC | `mooncake-store-peer-rpc` | Node-to-node control transport |
+| Route authority | `mooncake-store-authority` | EmbeddedWrh publication, deletion, conflict resolution, mirror and repair decisions, local table and indexes |
 | Runtime | `mooncake-store-client` | User-facing API, storage operations and component assembly |
+| KVCS binding | `mooncake-store-kvcs-sys` | Optional SDK validation, native linkage and low-level C ABI bindings |
 | Python compatibility runtime | `mooncake-store-rs-runtime` | Python-facing setup, dispatcher, dummy service, and shm compatibility path |
 | Admin | `mooncake-store-rs-admin` | Admin service and standalone `mooncake-store-rs-admin` command |
 | CLI | `mooncake-store-rs-cli` | Standalone `mooncake-store-rs-client` and `mooncake-store-rs-bench` commands |
@@ -34,18 +36,37 @@ Main content:
 - leases and lifecycle states
 - routes, replicas, segments, and versions
 - hugepage configuration parsing shared by Rust and Python entry points
-- store traits such as `MetadataBackend` and `RouteDirectory`
+- placement policy through `PlacementStrategy` and metadata access through `MetadataBackend`
 
 Read this crate first if you want to understand the data model before reading the runtime.
 
-## Metadata Backends
+## Metadata and route storage
+
+`StoreClientBuilder::new_with_backends(metadata, routes, id)` accepts independent
+`Arc<dyn MetadataBackend>` and `Arc<dyn RouteStore>` handles. Use
+`StoreClientBuilder::new(backend, id)` when one provider implements both traits.
+`StoreClientBuilder::new_embedded(metadata, id)` needs only a control-plane backend.
+`MetadataOnly` routing and managed NoF require a route store. The embedded
+directory and managed NoF access auxiliary records through the temporary
+`RouteRecoveryIndex` adapter. The centralized directory uses `RouteStore` directly.
+
+`mooncake-store-core` defines `RouteStore` and its two-field `RouteWriteResult`.
+`RouteDirectory` uses `RouteUpdate` and `RouteUpdateResult` for both modes.
+Only `EmbeddedWrh` supplies distributed delete metadata. For a standalone
+centralized directory, build `mooncake-store-route` without its default
+`embedded-wrh` feature. This removes the authority dependency. The full
+client includes both modes and selects a directory at startup.
 
 ### `mooncake-store-rs-metadata`
 
-Purpose:
-
-- store durable coordination state outside the client process
-- provide one backend interface with multiple implementations
+`build_store_backends` creates a `StoreBackends` pair for one configured keyspace.
+The built-in providers share a Redis connection pool, an etcd runtime or in-memory
+state across tenant views. Each `route_store.rs` module implements object reads
+and `RouteStore::compare_exchange`. The metadata directory returns the observed
+route and the outcome directly, without distributed publication retries.
+Redis applies the version check, route mutation and secondary index changes in
+one Lua script. In memory, route updates use a lock separate from lease updates.
+Callers that only need control-plane data can use `build_store_metadata_backend`.
 
 Backends:
 
@@ -61,7 +82,23 @@ Main responsibilities:
 - segment announcement storage under the owning runtime; Redis stores these records in the same TTL-backed client resource hash as the lease
 - segment lifecycle updates
 - route policy and handoff storage
-- route storage for `MetadataOnly` mode
+- object routes and backing indexes through `RouteStore`
+
+## Routing and resource decisions
+
+### `mooncake-store-route`
+
+| Module | Responsibility |
+|--------|----------------|
+| `policy` | Resolve scoped tenant settings and validate the routing configuration |
+| `quota` | Cache tenant limits, compute usage deltas, select eviction candidates and manage reservations |
+| `placement` | Filter storage owners and rank candidates for single and batched requests |
+| `directory` and `shim` | Provide route operations shared by centralized and embedded routing |
+| `mesh` | Select embedded authorities and schedule remote requests, mirrors and repairs |
+
+The first three modules work with either route mode. The client supplies
+membership and executes physical allocations, transfers and removals. It also
+applies fairness and shaping settings to request execution.
 
 ## Client Runtime
 
@@ -81,37 +118,47 @@ It contains the public builder, request API, allocator logic, route directory wi
 
 #### Internal runtime areas
 
+The client declares its request types, state, membership sync, adapters,
+cold-tier services and ExtentStore workers as Rust modules. Each handler module can implement methods
+on `StoreClient`. For example, `runtime_write` calls the publication error
+handler in `runtime_alloc` directly. That method is visible within `client`
+through `pub(super)`. The crate root exports the public request types and
+compatibility trait.
+
 | Area | Files | Responsibility |
 |------|-------|----------------|
 | Client assembly | `src/client/mod.rs`, `src/client/builder.rs` | public builder, client composition, startup defaults |
 | Client runtime | `src/client/runtime_core.rs`, `src/client/runtime_io.rs`, `src/client/runtime_write.rs`, `src/client/runtime_alloc.rs`, `src/client/facade.rs` | request-path logic, lifecycle, batching, reclaim, compatibility surface |
+| Node registry | `mooncake-store-lifecycle/src/registry.rs` | lease, segment and handoff operations across client and background tasks |
+| Cold device management | `src/client/cold_tier/registry.rs`, `src/client/cold_tier/device.rs` | registration, cached device discovery, selection and usage updates |
+| Helper clients | `src/client/builder.rs` | scoped builder creation for upgrades and migrations |
 | Membership sync | `src/client/membership_sync.rs`, `src/client/state_core.rs` | prewarmed live-client snapshot and background refresh |
-| Control plane | `mooncake-store-peer-rpc/src/{lib,client,server}.rs` | route RPC and allocator RPC between clients |
+| Remote access | `src/client/remote/{mod,allocator,cold,reporting}.rs` | shared peer access for reservations, releases, remote reads, acknowledgements and reports |
+| Reachability | `mooncake-store-lifecycle/src/reachability.rs` | peer checks during segment takeover and reads |
+| Route reporting | `mooncake-store-route/src/reporting.rs` | target selection, batching and asynchronous dispatch of hits and replica updates |
+| Control plane | `mooncake-store-peer-rpc/src/{lib,client,server}.rs` | peer transport, connection reuse, protobuf codecs and service dispatch |
 | Route control | `src/route_directory.rs` | embedded weighted rendezvous and metadata route mode |
 | Memory tracking | `src/memory.rs` | local storage segments, scratch, registered buffers |
-| Placement planning | `src/placement.rs` | storage-node filtering and selection helpers |
+| Placement planning | `src/placement.rs` | supply client snapshots to the route placement planner |
 | Observability | `src/observability.rs` | tracing, metrics registry, HTTP export |
 | Transport helpers | `src/transport.rs` | transfer submission and completion helpers |
 
+Read pin accounting belongs to the allocator. A promoted slot stays pinned
+until its final reader acknowledges completion or the staging timeout expires.
+Cold storage owns the staging buffers and their timeout policy.
+
 #### Explicit route migration runtime
 
-The client implements migration execution and the peer RPC crate carries its requests:
-
-- `src/client/runtime_io.rs`
-  - source-replica selection
-  - explicit `copy` / `move` route-delta construction
-  - payload copy, CAS route publish, and best-effort reclaim
-- `src/client/state_adapters.rs`
-  - executor-side task adapter
-  - background worker that turns a control-plane request into one runtime
-    migration execution
-- `mooncake-store-peer-rpc/src/`
-  - `SubmitMigrationTask` and `GetMigrationExecutionStatus`
-  - migration request validation and client/server wiring
-
-This runtime layer is intentionally lower-level than the admin queue and HTTP
-operator surface. It is the executor-side kernel that later stacked PRs build
-on top of.
+- `mooncake-store-client/src/client/migration/mod.rs` owns the task queue, retry budget,
+  status polling and route completion checks.
+- `src/client/migration/control.rs` connects the coordinator to the local
+  executor, peer RPCs and the active route directory.
+- `src/client/migration/executor.rs` runs individual attempts. The migration kernel
+  in `src/client/runtime_io.rs` copies the payload, publishes the route and
+  initiates reclamation.
+- `mooncake-store-peer-rpc` transports task submission, lookup and listing
+  separately from individual execution requests and status queries.
+- `mooncake-store-rs-admin` provides operator access over HTTP and the CLI.
 
 ## Transport Layer
 

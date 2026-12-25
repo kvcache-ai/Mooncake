@@ -30,11 +30,10 @@ use crate::{
     MooncakeCompatibilityFacade, MultiBufferPutRequest, ObjectRef, PutFromRequest, PutRequest,
 };
 
-mod harness {
-    include!("isolation_test_harness.rs");
-}
-
-use harness::{install_generous_quota_policy, install_tenant_quota_policy, IsolationCluster};
+use super::isolation_test_harness::{
+    default_isolation_storage_config, install_generous_quota_policy, install_tenant_quota_policy,
+    IsolationCluster,
+};
 
 #[test]
 fn single_put_request_preserves_namespace_qos_and_policy() {
@@ -76,6 +75,128 @@ fn single_put_request_preserves_namespace_qos_and_policy() {
 }
 
 #[test]
+fn metadata_only_routes_use_the_injected_store_in_the_bound_tenant() {
+    use std::sync::Arc;
+
+    use mooncake_store_core::RouteStore;
+    use mooncake_store_core::{ClientLifecycleState, RouteControlMode};
+    use mooncake_store_rs_metadata::InMemoryMetadataBackend;
+    use mooncake_store_test_utils::fixtures::test_future_expiry_ms;
+    use mooncake_store_test_utils::transport::TestTransport;
+
+    let control = Arc::new(InMemoryMetadataBackend::new_hard_isolated());
+    let routes = Arc::new(InMemoryMetadataBackend::new_hard_isolated());
+    let client = crate::StoreClientBuilder::new_with_backends(
+        control.clone(),
+        routes.clone(),
+        "separate-stores",
+    )
+    .route_control(RouteControlMode::MetadataOnly)
+    .state(ClientLifecycleState::Active)
+    .tenant("tenant-a")
+    .segment_name("separate-stores-segment")
+    .transport(Arc::new(TestTransport::new("separate-stores-segment")))
+    .local_memory(default_isolation_storage_config())
+    .build(test_future_expiry_ms())
+    .unwrap();
+    client.register_local_memory().unwrap();
+    client.put("key", b"value").unwrap();
+    let route = client.query_route("key").unwrap().unwrap();
+    assert_eq!(client.get("key").unwrap(), b"value");
+    let store = routes.for_route_tenant("tenant-a").unwrap();
+    assert_eq!(
+        store.get_object_route(&route.key).unwrap().as_ref(),
+        Some(&route)
+    );
+    assert!(routes
+        .for_route_tenant("tenant-b")
+        .unwrap()
+        .get_object_route(&route.key)
+        .unwrap()
+        .is_none());
+    assert!(control
+        .for_route_tenant("tenant-a")
+        .unwrap()
+        .get_object_route(&route.key)
+        .unwrap()
+        .is_none());
+    assert!(routes
+        .for_tenant("tenant-a")
+        .unwrap()
+        .list_live_clients()
+        .unwrap()
+        .is_empty());
+    assert!(!control
+        .for_tenant("tenant-a")
+        .unwrap()
+        .list_live_clients()
+        .unwrap()
+        .is_empty());
+    client.remove("key", false).unwrap();
+    assert!(store.get_object_route(&route.key).unwrap().is_none());
+}
+
+#[test]
+fn client_rejects_a_route_store_bound_to_another_tenant() {
+    use mooncake_store_core::RouteStore;
+    use mooncake_store_rs_metadata::InMemoryMetadataBackend;
+    use mooncake_store_test_utils::fixtures::test_future_expiry_ms;
+    use std::sync::Arc;
+    let control = Arc::new(InMemoryMetadataBackend::new_hard_isolated());
+    let routes = InMemoryMetadataBackend::new_hard_isolated();
+    let result = crate::StoreClientBuilder::new_with_backends(
+        control.clone(),
+        routes.for_route_tenant("tenant-b").unwrap(),
+        "wrong-route-tenant",
+    )
+    .tenant("tenant-a")
+    .build(test_future_expiry_ms());
+    assert!(
+        matches!(result, Err(StoreError::InvalidState(message)) if message.contains("route store tenant"))
+    );
+    assert!(control
+        .for_tenant("tenant-a")
+        .unwrap()
+        .list_live_clients()
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn embedded_client_accepts_a_metadata_backend_without_route_cas() {
+    use std::sync::Arc;
+
+    use mooncake_store_core::{ClientLifecycleState, RouteControlMode};
+    use mooncake_store_rs_metadata::InMemoryMetadataBackend;
+    use mooncake_store_test_utils::fixtures::test_future_expiry_ms;
+    use mooncake_store_test_utils::transport::TestTransport;
+
+    // Erase the concrete backend's CAS capability before passing it to the builder.
+    let metadata: Arc<dyn MetadataBackend> = Arc::new(InMemoryMetadataBackend::new_hard_isolated());
+    let unsupported = crate::StoreClientBuilder::new_embedded(metadata.clone(), "metadata-only")
+        .route_control(RouteControlMode::MetadataOnly)
+        .build(test_future_expiry_ms());
+    assert!(matches!(unsupported, Err(StoreError::Unsupported(_))));
+    assert!(metadata.list_live_clients().unwrap().is_empty());
+
+    let client = crate::StoreClientBuilder::new_embedded(metadata, "embedded-only")
+        .state(ClientLifecycleState::Active)
+        .tenant("tenant-a")
+        .segment_name("embedded-only-segment")
+        .transport(Arc::new(TestTransport::new("embedded-only-segment")))
+        .local_memory(default_isolation_storage_config())
+        .build(test_future_expiry_ms())
+        .unwrap();
+    client.register_local_memory().unwrap();
+    client.put("key", b"value").unwrap();
+    assert_eq!(client.get("key").unwrap(), b"value");
+    assert!(matches!(
+        client.get_in_tenant("tenant-b", "key"),
+        Err(StoreError::InvalidState(_))
+    ));
+}
+
+#[test]
 fn hard_isolated_client_rejects_cross_tenant_requests() {
     use std::sync::Arc;
 
@@ -89,7 +210,7 @@ fn hard_isolated_client_rejects_cross_tenant_requests() {
         .for_tenant("tenant-a")
         .expect("hard-isolated metadata should support tenant binding");
     assert!(matches!(
-        crate::StoreClientBuilder::new(tenant_a_metadata, "mismatched-client")
+        crate::StoreClientBuilder::new_embedded(tenant_a_metadata, "mismatched-client")
             .tenant("tenant-b")
             .build(test_future_expiry_ms()),
         Err(StoreError::InvalidState(_))
@@ -101,7 +222,7 @@ fn hard_isolated_client_rejects_cross_tenant_requests() {
         .tenant("tenant-a")
         .segment_name("tenant-bound-segment")
         .transport(transport)
-        .local_memory(harness::default_isolation_storage_config())
+        .local_memory(default_isolation_storage_config())
         .build(test_future_expiry_ms())
         .expect("tenant-bound client should build");
     client
@@ -512,8 +633,8 @@ fn tenant_quota_state_increments_only_for_owning_tenant() {
 fn tenant_quota_exhaustion_does_not_block_other_tenant() {
     // Production behaviour: when a tenant's per-tenant byte/object quota is
     // exceeded, the client first attempts a *tenant-local eviction* (see
-    // `runtime_io::reserve_tenant_quota_for_put` and
-    // `try_evict_one_object_in_tenant`).  So a single small overflow is NOT
+    // `TenantQuota::reserve_put` and
+    // `TenantQuota::evict_one`).  So a single small overflow is NOT
     // a deterministic rejection signal -- the runtime may make room by
     // evicting one of the tenant's own earlier objects.
     //
