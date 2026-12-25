@@ -600,6 +600,7 @@ struct StoreState {
     registered_buffers: BTreeMap<usize, usize>,
     local_transports: BTreeMap<String, Arc<dyn StoreTransport>>,
     remote_segments: BTreeMap<String, u64>,
+    confirmed_transfers: BTreeMap<ClientStableId, ClientEpoch>,
     remote_segment_infos: BTreeMap<String, SegmentInfo>,
     segment_target_metadata: BTreeMap<(ClientRuntimeId, SegmentName), SegmentTransportMetadata>,
     segment_open_metadata: BTreeMap<String, SegmentTransportMetadata>,
@@ -2199,8 +2200,6 @@ struct AllocationReleaseRequest {
 
 struct PendingRoutePublish {
     key: ObjectKey,
-    expected_version: Option<RouteVersion>,
-    previous: Option<ObjectRoute>,
     quota_reservation: Option<mooncake_store_core::TenantQuotaReservationRequest>,
     route: ObjectRoute,
 }

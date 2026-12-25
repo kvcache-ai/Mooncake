@@ -57,6 +57,8 @@ enum class GetResult {
 
 #define P2PHANDSHAKE "P2PHANDSHAKE"
 
+class RdmaRegistrationLease;
+
 class TransferMetadata {
    public:
     struct DeviceDesc {
@@ -92,6 +94,11 @@ class TransferMetadata {
         uint64_t offset{0};    // for cxl
         std::vector<std::string> tseg;      // for ub/urma
         std::vector<uint32_t> l_seg_index;  // for ub/urma
+        struct LocalLeaseRef {
+            std::shared_ptr<RdmaRegistrationLease> ptr;
+            bool operator==(const LocalLeaseRef &) const { return true; }
+        };
+        LocalLeaseRef rdma_lease;
 
         bool operator==(const BufferDesc &other) const = default;
     };

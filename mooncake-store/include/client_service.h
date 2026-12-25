@@ -392,7 +392,15 @@ class Client {
     tl::expected<void, ErrorCode> Put(
         const ObjectKey& key, std::vector<Slice>& slices,
         const ReplicateConfig& config,
-        const WriteBufferStager& prepare_memory = {});
+        const WriteBufferStager& prepare_memory = {},
+        bool require_direct = false);
+
+    // Strict registered-source writes use classic RDMA and physically drain
+    // before returning, including errors. The ordinary Put ABI is unchanged.
+    tl::expected<void, ErrorCode> Put(const ObjectKey& key,
+                                      std::vector<Slice>& slices,
+                                      const ReplicateConfig& config,
+                                      bool require_direct);
 
     /**
      * @brief Batch put data with replication
@@ -949,12 +957,25 @@ class Client {
 
     [[nodiscard]] const std::string& GetProtocol() const { return protocol_; }
 
-    [[nodiscard]] bool HasClassicTransport(const std::string& protocol) const {
+    [[nodiscard]] bool SupportsStrictDirectRead() const {
         return transfer_engine_.hasClassicEngine() &&
-               !transfer_engine_.isUsingTent() &&
+               !transfer_engine_.isUsingTent();
+    }
+
+    [[nodiscard]] bool SupportsExternalBufferRegistration() const {
+        return owns_transfer_engine_ && SupportsStrictDirectRead();
+    }
+
+    [[nodiscard]] bool HasClassicTransport(const std::string& protocol) const {
+        return SupportsStrictDirectRead() &&
                transfer_engine_.classicEngine()->getTransport(protocol) !=
                    nullptr;
     }
+
+    // Check the TE segment used for routing, not the Store allocator's
+    // protocol hint (which may still contain its historical TCP default).
+    [[nodiscard]] bool CanReadDirectToDevice(const Replica::Descriptor& replica,
+                                             bool destination_registered) const;
 
     [[nodiscard]] bool CanUseLocalMemcpy(const std::string& endpoint) const {
         return transfer_submitter_ != nullptr &&
@@ -1154,6 +1175,8 @@ class Client {
         std::map<std::string, std::string> labels, const std::string& tenant_id,
         std::shared_ptr<NVMeoFInitiator> nof_initiator);
 
+    bool CanTransferDirectMemory(const Replica::Descriptor& replica,
+                                 bool registered, bool allow_nvlink) const;
     /**
      * @brief Internal helper functions for initialization and data transfer
      */
@@ -1209,7 +1232,7 @@ class Client {
     // result of each such replica, in order.
     std::vector<std::pair<ReplicaType, ErrorCode>> WriteMemoryAndNofReplicas(
         const std::vector<Replica::Descriptor>& replicas,
-        std::vector<Slice>& slices);
+        std::vector<Slice>& slices, bool require_direct = false);
     ErrorCode TransferRead(
         const Replica::Descriptor& replica_descriptor,
         std::vector<Slice>& slices,
@@ -1335,6 +1358,7 @@ class Client {
 
     // Core components
     StoreTransferEngine transfer_engine_;
+    bool owns_transfer_engine_ = true;
     std::unique_ptr<store::GatherReadService> gather_service_;
     // Protects only gather_endpoint_; never held across an RPC.
     std::mutex gather_endpoint_mutex_;

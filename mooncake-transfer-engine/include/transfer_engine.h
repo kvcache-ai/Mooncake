@@ -361,6 +361,11 @@ class TransferEngine {
 
     Status getBatchTransferStatus(BatchID batch_id, TransferStatus& status);
 
+    // TENT only. Order a non-default device stream behind all submitted tasks.
+    // Once a transport wait starts, the batch stays sealed even on error.
+    // If the call fails, check completion on the host before reusing buffers.
+    Status waitBatchOnStream(BatchID batch_id, void* stream);
+
     // Engine-owned counter-mode eventfd for batch completion. -1 on
     // non-Linux, when eventfd() failed, or when this engine is the TENT
     // runtime. The caller may dup the fd. Destroying the engine closes
@@ -474,6 +479,7 @@ class TransferEngine {
     // Classic callers provide this through TransferEngine(auto_discover,
     // filter) before init() creates the native TENT engine.
     std::vector<std::string> tent_device_filter_;
+    std::optional<bool> tent_rdma_notify_enabled_;
     std::string metadata_conn_string_;
     bool use_tent_{false};
     friend class TransferEngineImplTestPeer;

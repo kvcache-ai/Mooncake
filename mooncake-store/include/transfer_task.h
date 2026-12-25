@@ -15,6 +15,7 @@
 #include <thread>
 #include <vector>
 
+#include "device/accelerator_device.h"
 #include "store_transfer_engine.h"
 #include "transfer_engine.h"
 #include "types.h"
@@ -406,14 +407,7 @@ class StoreScatterTransferOperation {
 /**
  * @brief Memory copy operation descriptor
  */
-struct MemcpyOperation {
-    void* dest;
-    const void* src;
-    size_t size;
-
-    MemcpyOperation(void* d, const void* s, size_t sz)
-        : dest(d), src(s), size(sz) {}
-};
+using MemcpyOperation = device::CopyRange;
 
 /**
  * @brief Memcpy task for async execution

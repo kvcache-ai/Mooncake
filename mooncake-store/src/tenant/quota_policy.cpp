@@ -9,6 +9,7 @@
 #include <glog/logging.h>
 
 #include "master_metric_manager.h"
+#include "metadata/namespace_table.h"
 
 namespace mooncake {
 namespace {
@@ -19,14 +20,6 @@ namespace {
 struct TenantAccount final : PolicyAttachment {
     explicit TenantAccount(TenantQuotaAccount& account) : account(account) {}
     TenantQuotaAccount& account;
-};
-
-// A write admitted while the policy lock was held, so a concurrent policy
-// delete cannot land between the admission check and the write.
-struct PolicyLockToken final : AdmissionToken {
-    explicit PolicyLockToken(std::unique_lock<std::mutex> lock)
-        : lock(std::move(lock)) {}
-    std::unique_lock<std::mutex> lock;
 };
 
 ErrorCode ToErrorCode(TenantQuotaError error) {
@@ -81,13 +74,12 @@ uint64_t SaturatingAdd(uint64_t lhs, uint64_t rhs) {
 
 }  // namespace
 
-TenantQuotaPolicy::TenantQuotaPolicy(StoreControl& store, Options options)
-    : store_(store),
-      options_(options),
-      manager_([this] { return store_.AllocatableMemoryBytes(); }) {
+TenantQuotaPolicy::TenantQuotaPolicy(TenantQuotaManager::CapacityFn capacity,
+                                     Options options)
+    : options_(options), manager_(std::move(capacity)) {
     // The master validates these ranges in its config; within them the
-    // eviction target stays below the watermark, so OnMaintenance never
-    // computes a negative byte count.
+    // eviction target stays below the watermark, so CollectEvictionTargets
+    // never computes a negative byte count.
     assert(options_.eviction_high_watermark_ratio >= 0.0 &&
            options_.eviction_high_watermark_ratio <= 1.0);
     assert(options_.eviction_ratio >= 0.0 && options_.eviction_ratio <= 1.0);
@@ -120,14 +112,16 @@ tl::expected<TenantQuotaSnapshot, ErrorCode> TenantQuotaPolicy::UpsertPolicy(
 }
 
 tl::expected<std::optional<TenantQuotaSnapshot>, ErrorCode>
-TenantQuotaPolicy::DeletePolicy(const TenantId& tenant_id) {
-    return manager_.DeletePolicy(tenant_id, [this](const TenantId& id) {
-        return store_.ObjectCount(id) > 0;
+TenantQuotaPolicy::DeletePolicy(const TenantId& tenant_id,
+                                const metadata::NamespaceTable& namespaces) {
+    return manager_.DeletePolicy(tenant_id, [&namespaces](const TenantId& id) {
+        const auto* ns = namespaces.Lookup(id);
+        return ns && ns->objects.ObjectCount() > 0;
     });
 }
 
 uint64_t TenantQuotaPolicy::AllocatableCapacityBytes() const {
-    return store_.AllocatableMemoryBytes();
+    return manager_.AllocatableCapacityBytes();
 }
 
 uint64_t TenantQuotaPolicy::MemoryCharge(const ObjectMetadata& metadata) {
@@ -168,13 +162,13 @@ std::unique_ptr<PolicyAttachment> TenantQuotaPolicy::OnNamespaceCreated(
     return std::make_unique<TenantAccount>(manager_.AccountFor(tenant_id));
 }
 
-tl::expected<std::unique_ptr<AdmissionToken>, ErrorCode>
+tl::expected<TenantQuotaPolicy::AdmissionGuard, ErrorCode>
 TenantQuotaPolicy::AdmitWrite(const TenantId& tenant_id) {
     auto lock = manager_.LockPolicy();
     if (!manager_.IsTenantRegistered(tenant_id)) {
         return tl::make_unexpected(ErrorCode::TENANT_NOT_REGISTERED);
     }
-    return std::make_unique<PolicyLockToken>(std::move(lock));
+    return lock;
 }
 
 tl::expected<void, ErrorCode> TenantQuotaPolicy::OnGrow(
@@ -255,14 +249,13 @@ void TenantQuotaPolicy::OnWriteRelease(const PolicyContext& ctx) {
     }
 }
 
-void TenantQuotaPolicy::OnRestored() {
+void TenantQuotaPolicy::OnRestored(const metadata::NamespaceTable& namespaces) {
     // No write is in flight, so every key's words and every account can be set
     // to what the restored objects owe.
     TenantQuotaUsageMap usage;
-    store_.VisitNamespaces([&](const TenantId& tenant_id,
-                               route::ObjectRoute& route) {
+    namespaces.Visit([&](const TenantId& tenant_id, metadata::Namespace& ns) {
         uint64_t charged_bytes = 0;
-        for (auto object : route.WriteCursor()) {
+        for (auto object : ns.objects.WriteCursor()) {
             const uint64_t charge = MemoryCharge(object.metadata());
             if (charged_bytes > TenantQuotaAccount::kMaxChargedBytes - charge) {
                 throw std::overflow_error(
@@ -278,14 +271,14 @@ void TenantQuotaPolicy::OnRestored() {
 
 void TenantQuotaPolicy::OnCapacityChanged() { manager_.Recompute(); }
 
-void TenantQuotaPolicy::OnMaintenance() {
-    if (options_.eviction_high_watermark_ratio <= 0.0) {
-        return;
+std::vector<TenantQuotaPolicy::EvictionTarget>
+TenantQuotaPolicy::CollectEvictionTargets(
+    std::chrono::steady_clock::time_point now) {
+    if (options_.eviction_high_watermark_ratio <= 0.0 ||
+        now < next_eviction_check_) {
+        return {};
     }
-    const auto now = std::chrono::steady_clock::now();
-    if (now < next_eviction_check_) {
-        return;
-    }
+    std::vector<EvictionTarget> targets;
     next_eviction_check_ = now + options_.eviction_check_interval;
 
     // Evict down to (watermark - eviction_ratio) of the tenant's quota,
@@ -321,12 +314,9 @@ void TenantQuotaPolicy::OnMaintenance() {
                 << " high_watermark=" << watermark
                 << " target_ratio=" << target_ratio
                 << " target_bytes=" << target_bytes;
-        const auto result =
-            store_.EvictNamespaceMemory(snapshot.tenant_id, target_bytes);
-        VLOG(1) << "[TENANT-EVICT-DONE] tenant=" << snapshot.tenant_id
-                << " freed_bytes=" << result.freed_bytes
-                << " evicted_objects=" << result.evicted_objects;
+        targets.push_back({snapshot.tenant_id, target_bytes});
     }
+    return targets;
 }
 
 }  // namespace mooncake
