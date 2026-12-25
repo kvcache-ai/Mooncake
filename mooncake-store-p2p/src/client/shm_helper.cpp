@@ -17,6 +17,7 @@
 #include <glog/logging.h>
 
 #include "common/client_buffer_allocation.h"
+#include "common/types.h"
 #include "config/hugepage_config.h"
 #include "environ.h"
 
@@ -88,28 +89,46 @@ static void ParallelPrefaultRange(void* base, size_t len,
     }
 }
 
+static ErrorCode ReleaseShmSegment(ShmHelper::ShmSegment& shm) {
+    // Linux can reuse the fd even if close reports an error. Only retry munmap.
+    const int fd = std::exchange(shm.fd, -1);
+    if (fd != -1 && close(fd) == -1) {
+        const int error = errno;
+        LOG(ERROR) << "Failed to close shared memory, fd=" << fd
+                   << ", addr=" << shm.base_addr << ", errno=" << error << ": "
+                   << strerror(error);
+    }
+    if (shm.base_addr && munmap(shm.base_addr, shm.size) == -1) {
+        const int error = errno;
+        LOG(ERROR) << "Failed to unmap shared memory, addr=" << shm.base_addr
+                   << ", size=" << shm.size << ", errno=" << error << ": "
+                   << strerror(error);
+        return ErrorCode::INTERNAL_ERROR;
+    }
+    return ErrorCode::OK;
+}
+
 bool ShmHelper::cleanup() {
     decltype(shms_) detached;
     {
         std::lock_guard lock(shm_mutex_);
         detached.swap(shms_);
     }
-    bool ret = true;
-    for (auto& shm : detached) {
-        if (shm->fd != -1) {
-            close(shm->fd);
-            shm->fd = -1;
-        }
-        if (shm->base_addr) {
-            if (munmap(shm->base_addr, shm->size) == -1) {
-                LOG(ERROR) << "Failed to unmap shared memory: "
-                           << strerror(errno);
-                ret = false;
-            }
-            shm->base_addr = nullptr;
-        }
+    std::erase_if(detached, [](const auto& shm) {
+        if (ReleaseShmSegment(*shm) != ErrorCode::OK) return false;
+        shm->base_addr = nullptr;
+        return true;
+    });
+    if (detached.empty()) return true;
+
+    // Keep failed mappings for retry alongside allocations made during cleanup.
+    std::lock_guard lock(shm_mutex_);
+    if (shms_.empty()) {
+        shms_.swap(detached);
+    } else {
+        shms_.insert(shms_.end(), detached.begin(), detached.end());
     }
-    return ret;
+    return false;
 }
 
 void* ShmHelper::allocate(size_t size) {
@@ -236,15 +255,7 @@ int ShmHelper::free(void* addr) {
         std::lock_guard lock(shm_mutex_);
         auto it = std::find(shms_.begin(), shms_.end(), shm);
         if (it != shms_.end() && shm->base_addr == addr) {
-            if (shm->fd != -1) {
-                close(shm->fd);
-                shm->fd = -1;
-            }
-            if (munmap(shm->base_addr, shm->size) == -1) {
-                LOG(ERROR) << "Failed to unmap shared memory during free: "
-                           << strerror(errno);
-                return -1;
-            }
+            if (ReleaseShmSegment(*shm) != ErrorCode::OK) return -1;
             LOG(INFO) << "Freed shared memory at " << addr
                       << ", size: " << shm->size;
             shms_.erase(it);
