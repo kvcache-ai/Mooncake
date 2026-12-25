@@ -98,6 +98,9 @@ tl::expected<ReclaimResult, ErrorCode> EvictEngine::reclaim_one_round(
     const ReclaimRequest& request) {
     TilerManager* tiler = tilers_->find(request.tiler_id);
     if (tiler == nullptr) {
+        LOG_EVERY_N(ERROR, 100)
+            << "EvictEngine::reclaim_one_round unknown tier="
+            << request.tiler_id << ", error=" << ErrorCode::INVALID_PARAMS;
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     {
@@ -149,8 +152,11 @@ tl::expected<ReclaimResult, ErrorCode> EvictEngine::reclaim_one_round(
         for (const auto& key : removed_keys) {
             auto notified = callbacks_->remove_replica(key, request.tiler_id);
             if (!notified) {
-                LOG(WARNING)
-                    << "remove-replica callback failed after evicting " << key;
+                LOG_EVERY_N(WARNING, 100)
+                    << "Replica removal notification failed after eviction, "
+                       "key="
+                    << key << ", tier=" << request.tiler_id
+                    << ", error=" << notified.error();
             }
         }
     }
@@ -175,6 +181,10 @@ tl::expected<ReclaimResult, ErrorCode> EvictEngine::reclaim_one_round(
 tl::expected<void, ErrorCode> EvictEngine::evict_one(const BlockToken& token) {
     TilerManager* tiler = tilers_->find(token.tiler_id);
     if (tiler == nullptr) {
+        LOG_EVERY_N(ERROR, 100)
+            << "EvictEngine::evict_one unknown tier=" << token.tiler_id
+            << ", key=" << token.key
+            << ", error=" << ErrorCode::OBJECT_NOT_FOUND;
         return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
     }
 
@@ -188,8 +198,10 @@ tl::expected<void, ErrorCode> EvictEngine::evict_one(const BlockToken& token) {
     if (callbacks_ != nullptr && callbacks_->remove_replica) {
         auto notified = callbacks_->remove_replica(token.key, token.tiler_id);
         if (!notified) {
-            LOG(WARNING) << "remove-replica callback failed after evicting "
-                         << token.key;
+            LOG_EVERY_N(WARNING, 100)
+                << "Replica removal notification failed after eviction, key="
+                << token.key << ", tier=" << token.tiler_id
+                << ", error=" << notified.error();
         }
     }
     if (on_evicted_ && outcome.was_sole_replica) on_evicted_(token.key);

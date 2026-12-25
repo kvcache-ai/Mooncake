@@ -75,11 +75,14 @@ class P2PClientConfigBuilder {
         size_t business_coro_worker_num = 32,
         int32_t heartbeat_rpc_timeout_ms = 1000) {
         if (heartbeat_rpc_timeout_ms <= 0) {
-            LOG(ERROR) << "heartbeat_rpc_timeout_ms must be greater than 0";
+            LOG(ERROR) << "heartbeat_rpc_timeout_ms must be positive, got "
+                       << heartbeat_rpc_timeout_ms
+                       << ", error=" << ErrorCode::INVALID_PARAMS;
             return tl::unexpected(ErrorCode::INVALID_PARAMS);
         }
         if (!IsP2PDataProtocol(protocol)) {
-            LOG(ERROR) << "unsupported_protocol protocol=" << protocol;
+            LOG(ERROR) << "unsupported_protocol protocol=" << protocol
+                       << ", error=" << ErrorCode::INVALID_PARAMS;
             return tl::unexpected(ErrorCode::INVALID_PARAMS);
         }
         P2PClientConfig config;
@@ -102,7 +105,9 @@ class P2PClientConfigBuilder {
             config.runtime_config_json = load_json_config_(rc_source);
             if (config.runtime_config_json.isNull() ||
                 !config.runtime_config_json.isObject()) {
-                LOG(ERROR) << "P2P runtime configuration must be a JSON object";
+                LOG(ERROR)
+                    << "P2P runtime configuration must be a JSON object, error="
+                    << ErrorCode::INVALID_PARAMS;
                 return tl::unexpected(ErrorCode::INVALID_PARAMS);
             }
         }
@@ -117,7 +122,8 @@ class P2PClientConfigBuilder {
         auto parsed_local_mode =
             parse_p2p_local_transfer_mode_(local_transfer_mode);
         if (!parsed_local_mode) {
-            LOG(ERROR) << "Failed to parse P2P local_transfer_mode";
+            LOG(ERROR) << "Invalid P2P local_transfer_mode, error="
+                       << ErrorCode::INVALID_PARAMS;
             return tl::unexpected(ErrorCode::INVALID_PARAMS);
         }
         config.local_transfer_mode = *parsed_local_mode;
@@ -134,8 +140,9 @@ class P2PClientConfigBuilder {
 
         if (!tiered_config.isObject() || !tiered_config["tiers"].isArray() ||
             tiered_config["tiers"].empty()) {
-            LOG(ERROR)
-                << "P2P tier configuration requires a non-empty tiers array";
+            LOG(ERROR) << "P2P tier configuration requires a non-empty tiers "
+                          "array, error="
+                       << ErrorCode::INVALID_PARAMS;
             return tl::unexpected(ErrorCode::INVALID_PARAMS);
         }
         config.tiered_backend_config = tiered_config;
@@ -150,7 +157,8 @@ class P2PClientConfigBuilder {
         auto parsed_direction =
             parse_p2p_transfer_direction_mode_(p2p_transfer_direction_mode);
         if (!parsed_direction) {
-            LOG(ERROR) << "Failed to parse p2p_transfer_direction_mode";
+            LOG(ERROR) << "Invalid p2p_transfer_direction_mode, error="
+                       << ErrorCode::INVALID_PARAMS;
             return tl::unexpected(ErrorCode::INVALID_PARAMS);
         }
         config.transfer_direction_mode = *parsed_direction;
@@ -249,7 +257,8 @@ class P2PClientConfigBuilder {
             !metric_report_interval_seconds || !heartbeat_rpc_port ||
             !heartbeat_rpc_timeout_ms || !http_port || !key_lease_duration_ms ||
             !key_lease_scan_interval_ms || !redis_config) {
-            LOG(ERROR) << "Failed to parse P2P numeric configuration";
+            LOG(ERROR) << "Failed to parse P2P numeric configuration, error="
+                       << ErrorCode::INVALID_PARAMS;
             return tl::unexpected(ErrorCode::INVALID_PARAMS);
         }
 

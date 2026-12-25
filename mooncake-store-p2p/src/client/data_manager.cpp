@@ -674,6 +674,9 @@ tl::expected<void, ErrorCode> ValidateDataManagerOptions(
                     }
                 }();
                 if (targets.empty()) {
+                    LOG(ERROR) << "ValidateDataManagerOptions: storage tier "
+                                  "has no physical targets, error="
+                               << ErrorCode::INVALID_PARAMS;
                     return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
                 }
                 size_t capacity = 0;
@@ -697,20 +700,38 @@ tl::expected<void, ErrorCode> ValidateDataManagerOptions(
                             target.capacity_bytes >
                                 static_cast<uint64_t>(
                                     std::numeric_limits<int64_t>::max())) {
+                            LOG(ERROR)
+                                << "Invalid SSD target, empty_path="
+                                << target.file_path.empty()
+                                << ", capacity=" << target.capacity_bytes
+                                << ", error=" << ErrorCode::INVALID_PARAMS;
                             return tl::make_unexpected(
                                 ErrorCode::INVALID_PARAMS);
                         }
                         std::error_code ec;
                         auto absolute =
                             std::filesystem::absolute(target.file_path, ec);
-                        if (ec)
+                        if (ec) {
+                            LOG(ERROR)
+                                << "Failed to resolve absolute path for SSD "
+                                   "file "
+                                << target.file_path
+                                << ", cause=" << ec.message()
+                                << ", error=" << ErrorCode::INVALID_PARAMS;
                             return tl::make_unexpected(
                                 ErrorCode::INVALID_PARAMS);
+                        }
                         auto path =
                             std::filesystem::weakly_canonical(absolute, ec);
-                        if (ec)
+                        if (ec) {
+                            LOG(ERROR)
+                                << "Failed to canonicalize path for SSD file "
+                                << target.file_path
+                                << ", cause=" << ec.message()
+                                << ", error=" << ErrorCode::INVALID_PARAMS;
                             return tl::make_unexpected(
                                 ErrorCode::INVALID_PARAMS);
+                        }
                         for (const auto& existing : storage_files) {
                             const bool same_file =
                                 std::filesystem::equivalent(path, existing, ec);
@@ -975,6 +996,10 @@ tl::expected<void, ErrorCode> DataManager::init() {
             AllocationSource source) -> tl::expected<MutableBlock, ErrorCode> {
             TilerManager* tiler = tilers_.find(tiler_id);
             if (tiler == nullptr) {
+                LOG_EVERY_N(ERROR, 100)
+                    << "Migration allocation requested unknown tier="
+                    << tiler_id << ", bytes=" << size
+                    << ", error=" << ErrorCode::INVALID_PARAMS;
                 return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
             }
             return allocate_with_policy_(*tiler, size, alignment, source);
@@ -1060,7 +1085,9 @@ tl::expected<void, ErrorCode> DataManager::init() {
         maintenance_worker_ =
             std::thread(&DataManager::maintenance_worker_main_, this);
     } catch (const std::exception& e) {
-        LOG(ERROR) << "Failed to start tier maintenance: " << e.what();
+        LOG(ERROR) << "Failed to start tier maintenance, tiers="
+                   << tilers_.size() << ", error=" << ErrorCode::INTERNAL_ERROR
+                   << ": " << e.what();
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
     initialized_ = true;
@@ -1128,9 +1155,10 @@ void DataManager::maintain_tiers_() {
         event.tiler_id = tiler->id();
         try {
             offload_consumer_->consume(event, DeliveryMode::QUEUED);
-        } catch (const std::bad_alloc&) {
-            LOG(WARNING)
-                << "Offload proposal deferred after allocation failure";
+        } catch (const std::bad_alloc& e) {
+            LOG_EVERY_N(WARNING, 100)
+                << "Offload proposal deferred, tier=" << event.tiler_id
+                << ", allocation failure: " << e.what();
         }
     }
 }
@@ -1207,7 +1235,10 @@ tl::expected<MutableBlock, ErrorCode> DataManager::allocate_with_policy_(
     size_t target_bytes = size_bytes;
     if (policy.reclaim_margin_bytes >
         std::numeric_limits<size_t>::max() - target_bytes) {
-        LOG(ERROR) << "reclaim_margin_bytes overflows the allocation size";
+        LOG_EVERY_N(ERROR, 100) << "Reclaim size overflow, tier=" << tiler.id()
+                                << ", bytes=" << size_bytes
+                                << ", margin=" << policy.reclaim_margin_bytes
+                                << ", error=" << allocated.error();
         return allocated;
     }
     target_bytes += policy.reclaim_margin_bytes;
@@ -1321,6 +1352,7 @@ void DataManager::notify_add_replica_(const std::string& key,
     auto result = metadata_callbacks_.add_replica(key, tier_id, size);
     if (!result) {
         LOG(WARNING) << "add-replica callback failed, key=" << key
+                     << ", tier=" << tier_id
                      << ", error=" << ToString(result.error());
     }
 }
@@ -1331,6 +1363,7 @@ void DataManager::notify_remove_replica_(const std::string& key,
     auto result = metadata_callbacks_.remove_replica(key, tier_id);
     if (!result) {
         LOG(WARNING) << "remove-replica callback failed, key=" << key
+                     << ", tier=" << tier_id
                      << ", error=" << ToString(result.error());
     }
 }
@@ -1345,6 +1378,9 @@ tl::expected<void, ErrorCode> DataManager::commit_block_(const std::string& key,
          ++attempt) {
         auto registration = block_registry_.register_block(key);
         if (!registration) {
+            LOG_EVERY_N(ERROR, 100) << "Failed to register block, key=" << key
+                                    << ", tier=" << tiler.id()
+                                    << ", error=" << registration.error();
             return tl::make_unexpected(registration.error());
         }
         const BlockRegistrationHandle handle = registration.value();
@@ -1395,7 +1431,8 @@ tl::expected<void, ErrorCode> DataManager::commit_block_(const std::string& key,
     registration_retry_exhausted_.fetch_add(1, std::memory_order_relaxed);
     LOG(ERROR) << "Gave up registering key=" << key << " after "
                << config_.max_registration_retry
-               << " attempts (concurrent delete churn)";
+               << " attempts (concurrent delete churn), error="
+               << ErrorCode::INTERNAL_ERROR;
     return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
 }
 
@@ -1461,11 +1498,18 @@ void DataManager::movement_worker_main_() {
 tl::expected<std::unique_ptr<TaskHandle<void>>, ErrorCode> DataManager::put(
     std::string_view key, std::vector<Slice>& slices) {
     if (key.empty() || slices.empty()) {
+        LOG_EVERY_N(ERROR, 100) << "DataManager::put invalid input, key=" << key
+                                << ", slices=" << slices.size()
+                                << ", error=" << ErrorCode::INVALID_PARAMS;
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     auto total = TotalSliceSize(slices);
     if (!total) return tl::make_unexpected(total.error());
-    if (*total == 0) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    if (*total == 0) {
+        LOG_EVERY_N(ERROR, 100) << "DataManager::put has no data, key=" << key
+                                << ", error=" << ErrorCode::INVALID_PARAMS;
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
 
     auto guard = lifecycle_->acquire();
     if (!guard) return tl::make_unexpected(guard.error());
@@ -1501,6 +1545,10 @@ tl::expected<std::unique_ptr<TaskHandle<void>>, ErrorCode> DataManager::put(
                                        AllocationSource::PUT);
     if (!block) {
         release_claim();
+        LOG_EVERY_N(ERROR, 100)
+            << "Put allocation failed, key=" << owned_key
+            << ", tier=" << target.id() << ", bytes=" << *total
+            << ", error=" << block.error();
         return tl::make_unexpected(block.error());
     }
 
@@ -1544,6 +1592,9 @@ tl::expected<std::unique_ptr<TaskHandle<void>>, ErrorCode> DataManager::put(
             leases_->detach_pending_write_transaction(owned_key, write_token);
         if (!detached) return tl::make_unexpected(detached.error());
         if (!std::holds_alternative<MutableBlock>(detached->transaction)) {
+            LOG_EVERY_N(ERROR, 100)
+                << "Put expected a mutable block, key=" << owned_key
+                << ", error=" << ErrorCode::INVALID_WRITE;
             return tl::make_unexpected(ErrorCode::INVALID_WRITE);
         }
         MutableBlock mutable_block =
@@ -1567,6 +1618,9 @@ tl::expected<std::unique_ptr<TaskHandle<void>>, ErrorCode> DataManager::put(
 tl::expected<ReadTaskHandle, ErrorCode> DataManager::get(
     std::string_view key, const std::vector<Slice>& slices) {
     if (key.empty() || slices.empty()) {
+        LOG_EVERY_N(ERROR, 100) << "DataManager::get invalid input, key=" << key
+                                << ", slices=" << slices.size()
+                                << ", error=" << ErrorCode::INVALID_PARAMS;
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     auto total = TotalSliceSize(slices);
@@ -1622,6 +1676,9 @@ tl::expected<ReadTaskHandle, ErrorCode> DataManager::get(
 tl::expected<ReadTaskHandle, ErrorCode> DataManager::get(
     std::string_view key, std::shared_ptr<ClientBufferAllocator> allocator) {
     if (key.empty() || !allocator) {
+        LOG_EVERY_N(ERROR, 100)
+            << "DataManager::get empty key or missing allocator, key=" << key
+            << ", error=" << ErrorCode::INVALID_PARAMS;
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
@@ -1650,7 +1707,11 @@ tl::expected<ReadTaskHandle, ErrorCode> DataManager::get(
 
 tl::expected<std::pair<UUID, uint64_t>, ErrorCode> DataManager::query(
     std::string_view key) {
-    if (key.empty()) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    if (key.empty()) {
+        LOG_EVERY_N(ERROR, 100)
+            << __func__ << ": empty key, error=" << ErrorCode::INVALID_PARAMS;
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
     auto guard = lifecycle_->acquire();
     if (!guard) return tl::make_unexpected(guard.error());
 
@@ -1670,7 +1731,11 @@ tl::expected<std::pair<UUID, uint64_t>, ErrorCode> DataManager::query(
 
 tl::expected<size_t, ErrorCode> DataManager::query_object_size(
     std::string_view key) {
-    if (key.empty()) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    if (key.empty()) {
+        LOG_EVERY_N(ERROR, 100)
+            << __func__ << ": empty key, error=" << ErrorCode::INVALID_PARAMS;
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
     auto guard = lifecycle_->acquire();
     if (!guard) return tl::make_unexpected(guard.error());
 
@@ -1734,7 +1799,11 @@ std::vector<UUID> DataManager::get_replica_tier_ids(
 
 tl::expected<void, ErrorCode> DataManager::delete_key(
     std::string_view key, std::optional<UUID> tier_id, bool notify_master) {
-    if (key.empty()) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    if (key.empty()) {
+        LOG_EVERY_N(ERROR, 100)
+            << __func__ << ": empty key, error=" << ErrorCode::INVALID_PARAMS;
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
     auto guard = lifecycle_->acquire();
     if (!guard) return tl::make_unexpected(guard.error());
 
@@ -1973,6 +2042,10 @@ AccessStats DataManager::get_hot_key_stats(
 tl::expected<PreWriteResponse, ErrorCode> DataManager::pre_write(
     std::string_view key, size_t size_bytes, std::optional<UUID> tier_id) {
     if (key.empty() || size_bytes == 0) {
+        LOG_EVERY_N(ERROR, 100)
+            << "DataManager::pre_write invalid input, key=" << key
+            << ", bytes=" << size_bytes
+            << ", error=" << ErrorCode::INVALID_PARAMS;
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     auto guard = lifecycle_->acquire();
@@ -2005,6 +2078,10 @@ tl::expected<PreWriteResponse, ErrorCode> DataManager::pre_write(
                                        AllocationSource::PRE_WRITE);
     if (!block) {
         release_claim();
+        LOG_EVERY_N(ERROR, 100)
+            << "Pre-write allocation failed, key=" << owned_key
+            << ", tier=" << (*target)->id() << ", bytes=" << size_bytes
+            << ", error=" << block.error();
         return tl::make_unexpected(block.error());
     }
 
@@ -2032,6 +2109,9 @@ tl::expected<PreWriteResponse, ErrorCode> DataManager::pre_write(
 tl::expected<void, ErrorCode> DataManager::write_commit(
     std::string_view key, const UUID& write_operation_id) {
     if (key.empty() || IsZeroUUID(write_operation_id)) {
+        LOG_EVERY_N(ERROR, 100)
+            << __func__ << ": empty key or zero operation ID, key=" << key
+            << ", error=" << ErrorCode::INVALID_PARAMS;
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     auto guard = lifecycle_->acquire();
@@ -2077,6 +2157,9 @@ tl::expected<void, ErrorCode> DataManager::write_commit(
 tl::expected<void, ErrorCode> DataManager::write_revoke(
     std::string_view key, const UUID& write_operation_id) {
     if (key.empty() || IsZeroUUID(write_operation_id)) {
+        LOG_EVERY_N(ERROR, 100)
+            << __func__ << ": empty key or zero operation ID, key=" << key
+            << ", error=" << ErrorCode::INVALID_PARAMS;
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
@@ -2100,7 +2183,11 @@ tl::expected<void, ErrorCode> DataManager::write_revoke(
 
 tl::expected<PinKeyResponse, ErrorCode> DataManager::pin_key(
     std::string_view key, std::optional<UUID> tier_id) {
-    if (key.empty()) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    if (key.empty()) {
+        LOG_EVERY_N(ERROR, 100)
+            << __func__ << ": empty key, error=" << ErrorCode::INVALID_PARAMS;
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
     auto guard = lifecycle_->acquire();
     if (!guard) return tl::make_unexpected(guard.error());
 
@@ -2149,6 +2236,9 @@ tl::expected<PinKeyResponse, ErrorCode> DataManager::pin_key(
 tl::expected<void, ErrorCode> DataManager::un_pin_key(
     std::string_view key, const UUID& read_operation_id) {
     if (key.empty() || IsZeroUUID(read_operation_id)) {
+        LOG_EVERY_N(ERROR, 100)
+            << __func__ << ": empty key or zero operation ID, key=" << key
+            << ", error=" << ErrorCode::INVALID_PARAMS;
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     return leases_->unpin(key, read_operation_id);
@@ -2199,10 +2289,20 @@ DataManager::prepare_remote_read_(std::string_view key) {
     auto staging =
         allocate_with_policy_(*candidates.front(), plan.size,
                               /*alignment=*/0, AllocationSource::ONBOARD);
-    if (!staging) return tl::make_unexpected(staging.error());
+    if (!staging) {
+        LOG_EVERY_N(ERROR, 100)
+            << "Remote read staging allocation failed, key=" << key
+            << ", bytes=" << plan.size << ", error=" << staging.error();
+        return tl::make_unexpected(staging.error());
+    }
 
     auto copied = local_copy_engine_->copy(plan.source, staging.value());
-    if (!copied) return tl::make_unexpected(copied.error());
+    if (!copied) {
+        LOG_EVERY_N(ERROR, 100)
+            << "Remote read staging copy failed, key=" << key
+            << ", bytes=" << plan.size << ", error=" << copied.error();
+        return tl::make_unexpected(copied.error());
+    }
 
     auto address = staging->get_transfer_address();
     if (!address.has_value()) {
@@ -2257,6 +2357,9 @@ DataManager::write_remote_data_async(
     size_t total = 0;
     for (const auto& buffer : src_buffers) total += buffer.size;
     if (total == 0) {
+        LOG_EVERY_N(ERROR, 100) << "Remote write has no data, key=" << owned_key
+                                << ", buffers=" << src_buffers.size()
+                                << ", error=" << ErrorCode::INVALID_PARAMS;
         co_return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
@@ -2295,6 +2398,10 @@ DataManager::write_remote_data_async(
         get_coro_executor());
     if (!transferred) {
         // Partial or failed transfer must not publish anything.
+        LOG_EVERY_N(ERROR, 100)
+            << "Remote write transfer failed, key=" << owned_key
+            << ", tier=" << target_id << ", bytes=" << total
+            << ", error=" << transferred.error();
         co_return tl::make_unexpected(transferred.error());
     }
 
@@ -2497,8 +2604,8 @@ void DataManager::destroy() {
             segment.name = view.get_name();
             auto result = metadata_callbacks_.segment_sync(segment, false);
             if (!result) {
-                LOG(WARNING)
-                    << "segment unmount callback failed for tier " << view.id;
+                LOG(WARNING) << "segment unmount callback failed for tier "
+                             << view.id << ", error=" << result.error();
             }
         }
         detached.clear();

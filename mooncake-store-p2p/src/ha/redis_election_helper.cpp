@@ -774,7 +774,8 @@ ErrorCode RedisElectionHelper::release_leader() {
         LOG(WARNING) << "ReleaseLeader: failed to release Redis leadership"
                      << ", error="
                      << redis_util::FormatCommandError(election_ctx_,
-                                                       reply.get());
+                                                       reply.get())
+                     << ", code=" << ErrorCode::INTERNAL_ERROR;
         return ErrorCode::INTERNAL_ERROR;
     }
 
@@ -881,7 +882,8 @@ bool RedisElectionHelper::reconnect_(redisContext*& ctx) {
 
     ctx = create_connection_();
     if (!ctx) {
-        LOG(ERROR) << "Reconnect: failed to connect to Redis";
+        LOG(ERROR) << "Reconnect: failed to connect to Redis, cluster="
+                   << cluster_id_;
         return false;
     }
 

@@ -801,7 +801,12 @@ void RedisMasterRegistryHeartbeat::stop() {
     }
     cv_.notify_all();
     thread_.join();
-    (void)registry_->remove(instance_id);
+    const auto result = registry_->remove(instance_id);
+    if (result != ErrorCode::OK) {
+        LOG(ERROR)
+            << "Failed to remove master heartbeat registration, instance_id="
+            << instance_id << ", error=" << result;
+    }
 }
 
 void RedisMasterRegistryHeartbeat::run_() {

@@ -390,7 +390,9 @@ int P2PMaster::run_standalone_() {
     HAStatusManager::instance().set_role_state("disabled", "STANDALONE");
     auto server = CreateRpcServer(config_);
     auto active_service = std::make_unique<P2PMasterRpcService>(config_);
-    if (!active_service->init()) {
+    if (auto result = active_service->init(); !result) {
+        LOG(ERROR) << "Standalone master initialization failed, cluster="
+                   << config_.cluster_id << ", rc=-1: " << result.error();
         return -1;
     }
     return run_active_rpc_servers_(
@@ -801,6 +803,10 @@ int P2PMaster::run_with_ha_() {
             std::make_unique<P2PMasterRpcService>(config_, view_version);
         active_service->set_stepdown_callback(stop_for_active_stepdown);
         if (auto result = active_service->init(); !result) {
+            LOG(ERROR) << "Primary initialization failed, cluster="
+                       << config_.cluster_id
+                       << ", view_version=" << view_version
+                       << ", rc=-1: " << result.error();
             RecordHAStartupFailure("primary", result.error());
             master_view->cancel_keep_alive(lease_id);
             keep_leader_thread.join();

@@ -147,7 +147,8 @@ tl::expected<size_t, ErrorCode> P2PSegmentManager::update_segment_usage(
     if (usage > it->second.size) {
         LOG(ERROR) << "usage is larger than segment size"
                    << ", segment_id=" << segment_id << ", usage=" << usage
-                   << ", segment_size=" << it->second.size;
+                   << ", segment_size=" << it->second.size
+                   << ", error=" << ErrorCode::INVALID_PARAMS;
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 

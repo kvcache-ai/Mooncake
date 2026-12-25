@@ -22,6 +22,10 @@ ErrorCode PollingOpLogChangeNotifier::start(
     uint64_t start_sequence_id, EntryCallback on_entry, ErrorCallback on_error,
     MaintenanceCallback on_maintenance) {
     if (running_.load()) {
+        LOG(ERROR) << "PollingOpLogChangeNotifier::start already running, "
+                      "start_sequence_id="
+                   << start_sequence_id
+                   << ", error=" << ErrorCode::INTERNAL_ERROR;
         return ErrorCode::INTERNAL_ERROR;
     }
 

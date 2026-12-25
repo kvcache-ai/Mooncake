@@ -31,9 +31,9 @@ tl::expected<void, ErrorCode> P2PClientMeta::mount_segment(
     SharedMutexLocker lock(&client_mutex_, SHARED_LOCK);
     auto check_ret = inner_status_check_();
     if (!check_ret.has_value()) {
-        LOG(ERROR) << "fail to inner check client status"
-                   << ", client_id=" << client_id_
-                   << ", ret=" << check_ret.error();
+        LOG_EVERY_N(ERROR, 100)
+            << __func__ << ": client status check failed"
+            << ", client_id=" << client_id_ << ", error=" << check_ret.error();
         return check_ret;
     }
 
@@ -66,9 +66,10 @@ tl::expected<void, ErrorCode> P2PClientMeta::unmount_segment(
         SharedMutexLocker lock(&client_mutex_, SHARED_LOCK);
         auto check_ret = inner_status_check_();
         if (!check_ret.has_value()) {
-            LOG(ERROR) << "fail to inner check client status"
-                       << ", client_id=" << client_id_
-                       << ", ret=" << check_ret.error();
+            LOG_EVERY_N(ERROR, 100)
+                << __func__ << ": client status check failed"
+                << ", client_id=" << client_id_
+                << ", error=" << check_ret.error();
             return check_ret;
         }
 
@@ -101,9 +102,9 @@ tl::expected<std::vector<P2PSegment>, ErrorCode> P2PClientMeta::get_segments() {
     SharedMutexLocker lock(&client_mutex_, SHARED_LOCK);
     auto check_ret = inner_status_check_();
     if (!check_ret.has_value()) {
-        LOG(ERROR) << "fail to inner check client status"
-                   << ", client_id=" << client_id_
-                   << ", ret=" << check_ret.error();
+        LOG_EVERY_N(ERROR, 100)
+            << __func__ << ": client status check failed"
+            << ", client_id=" << client_id_ << ", error=" << check_ret.error();
         return tl::make_unexpected(check_ret.error());
     }
     return segment_manager_.get_segments();
@@ -114,9 +115,9 @@ P2PClientMeta::query_segments(const std::string& segment_name) {
     SharedMutexLocker lock(&client_mutex_, SHARED_LOCK);
     auto check_ret = inner_status_check_();
     if (!check_ret.has_value()) {
-        LOG(ERROR) << "fail to inner check client status"
-                   << ", client_id=" << client_id_
-                   << ", ret=" << check_ret.error();
+        LOG_EVERY_N(ERROR, 100)
+            << __func__ << ": client status check failed"
+            << ", client_id=" << client_id_ << ", error=" << check_ret.error();
         return tl::make_unexpected(check_ret.error());
     }
     return segment_manager_.query_segments(segment_name);
@@ -127,9 +128,9 @@ tl::expected<P2PSegment, ErrorCode> P2PClientMeta::query_segment(
     SharedMutexLocker lock(&client_mutex_, SHARED_LOCK);
     auto check_ret = inner_status_check_();
     if (!check_ret.has_value()) {
-        LOG(ERROR) << "fail to inner check client status"
-                   << ", client_id=" << client_id_
-                   << ", ret=" << check_ret.error();
+        LOG_EVERY_N(ERROR, 100)
+            << __func__ << ": client status check failed"
+            << ", client_id=" << client_id_ << ", error=" << check_ret.error();
         return tl::make_unexpected(check_ret.error());
     }
     return segment_manager_.query_segment(segment_id);
@@ -140,9 +141,9 @@ tl::expected<void, ErrorCode> P2PClientMeta::check_segment_available(
     SharedMutexLocker lock(&client_mutex_, SHARED_LOCK);
     auto check_ret = inner_status_check_();
     if (!check_ret.has_value()) {
-        LOG(ERROR) << "fail to inner check client status"
-                   << ", client_id=" << client_id_
-                   << ", ret=" << check_ret.error();
+        LOG_EVERY_N(ERROR, 100)
+            << __func__ << ": client status check failed"
+            << ", client_id=" << client_id_ << ", error=" << check_ret.error();
         return check_ret;
     }
     return segment_manager_.check_segment_exists(segment_id);
@@ -339,9 +340,9 @@ tl::expected<std::vector<std::string>, ErrorCode> P2PClientMeta::query_ip() {
     SharedMutexLocker lock(&client_mutex_, SHARED_LOCK);
     auto check_ret = inner_status_check_();
     if (!check_ret.has_value()) {
-        LOG(ERROR) << "fail to inner check client status"
-                   << ", client_id=" << client_id_
-                   << ", ret=" << check_ret.error();
+        LOG_EVERY_N(ERROR, 100)
+            << __func__ << ": client status check failed"
+            << ", client_id=" << client_id_ << ", error=" << check_ret.error();
         return tl::make_unexpected(check_ret.error());
     }
     return std::vector<std::string>{ip_address_};

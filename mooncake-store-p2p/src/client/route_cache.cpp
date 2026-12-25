@@ -63,6 +63,8 @@ RouteCache::RouteCache(size_t max_memory_bytes, uint64_t ttl_ms)
 
     base_all_ = std::malloc(max_memory_bytes_);
     if (!base_all_) {
+        LOG(ERROR) << "RouteCache allocation failed, bytes="
+                   << max_memory_bytes_ << ", shards=" << shard_count_;
         throw std::runtime_error(
             "Failed to allocate master memory for RouteCache");
     }

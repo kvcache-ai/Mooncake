@@ -475,7 +475,8 @@ int main(int argc, char* argv[]) {
 
     auto config = mooncake::LoadP2PMasterConfig();
     if (!config) {
-        LOG(ERROR) << config.error();
+        LOG(ERROR) << "Invalid P2P master configuration, config_path="
+                   << FLAGS_config_path << ", rc=1: " << config.error();
         return 1;
     }
     return mooncake::P2PMaster(config.value()).run();

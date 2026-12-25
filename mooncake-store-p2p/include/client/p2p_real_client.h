@@ -6,6 +6,7 @@
 #include <boost/lockfree/queue.hpp>
 #include <boost/functional/hash.hpp>
 #include <future>
+#include <glog/logging.h>
 #include <list>
 #include <map>
 #include <memory>
@@ -84,7 +85,11 @@ class RealClient : public PyClient {
     int init_all(const std::string& protocol, const std::string& device_name,
                  size_t mount_segment_size = 1024 * 1024 * 16) override;
 
-    uint64_t alloc_from_mem_pool(size_t size) override { return 0; };
+    uint64_t alloc_from_mem_pool(size_t size) override {
+        LOG_EVERY_N(ERROR, 100)
+            << "RealClient::alloc_from_mem_pool is unsupported, bytes=" << size;
+        return 0;
+    }
 
     // Local readiness check used by the Python wrapper.
     bool is_initialized() const override {

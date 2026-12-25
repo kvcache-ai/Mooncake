@@ -64,7 +64,7 @@ ErrorCode LocalFsOpLogStore::init() {
         fs::create_directories(segments_dir_());
     } catch (const fs::filesystem_error& e) {
         LOG(ERROR) << "LocalFsOpLogStore::Init: failed to create directories: "
-                   << e.what();
+                   << e.what() << ", error=" << ErrorCode::INTERNAL_ERROR;
         return ErrorCode::INTERNAL_ERROR;
     }
 
@@ -77,7 +77,8 @@ ErrorCode LocalFsOpLogStore::init() {
             auto err = atomic_write_file_(latest_path, "0");
             if (err != ErrorCode::OK) {
                 LOG(ERROR) << "LocalFsOpLogStore::Init: failed to create "
-                              "latest file";
+                              "latest file, error="
+                           << err;
                 return err;
             }
         }
@@ -85,7 +86,8 @@ ErrorCode LocalFsOpLogStore::init() {
         auto recover_err = recover_persisted_state_();
         if (recover_err != ErrorCode::OK) {
             LOG(ERROR) << "LocalFsOpLogStore::Init: failed to recover "
-                          "persisted state";
+                          "persisted state, error="
+                       << recover_err;
             return recover_err;
         }
 
@@ -225,8 +227,8 @@ ErrorCode LocalFsOpLogStore::read_uint64_from_file_(const std::string& filepath,
     try {
         value = std::stoull(content);
     } catch (...) {
-        LOG(ERROR) << "ReadUint64FromFile: invalid content in " << filepath
-                   << ": " << content;
+        LOG_EVERY_N(ERROR, 100) << "Invalid OpLog sequence in " << filepath
+                                << ", error=" << ErrorCode::INTERNAL_ERROR;
         return ErrorCode::INTERNAL_ERROR;
     }
     return ErrorCode::OK;
@@ -592,7 +594,8 @@ void LocalFsOpLogStore::flush_batch_() {
         err = write_segment_file_(entries);
         if (err == ErrorCode::OK) break;
         LOG(WARNING) << "FlushBatch: WriteSegmentFile failed, retry "
-                     << (retry + 1) << "/" << FLUSH_RETRY_COUNT;
+                     << (retry + 1) << "/" << FLUSH_RETRY_COUNT
+                     << ", error=" << err;
         if (retry + 1 < FLUSH_RETRY_COUNT) {
             std::this_thread::sleep_for(
                 std::chrono::milliseconds(FLUSH_RETRY_INTERVAL_MS));
@@ -602,7 +605,7 @@ void LocalFsOpLogStore::flush_batch_() {
     if (err != ErrorCode::OK) {
         LOG(ERROR) << "FlushBatch: all retries failed, " << entries.size()
                    << " entries lost (seq " << entries.front().sequence_id
-                   << " - " << entries.back().sequence_id << ")";
+                   << " - " << entries.back().sequence_id << "), error=" << err;
         // Notify sync waiters so they don't block forever
         cv_sync_completed_.notify_all();
         return;
@@ -613,7 +616,13 @@ void LocalFsOpLogStore::flush_batch_() {
     last_persisted_seq_id_.store(max_seq);
 
     // Update latest file
-    atomic_write_file_(latest_file_path_(), std::to_string(max_seq));
+    const auto latest_error =
+        atomic_write_file_(latest_file_path_(), std::to_string(max_seq));
+    if (latest_error != ErrorCode::OK) {
+        LOG_EVERY_N(ERROR, 100)
+            << "Failed to update latest OpLog sequence, cluster=" << cluster_id_
+            << ", sequence_id=" << max_seq << ", error=" << latest_error;
+    }
 
     // Notify sync waiters
     cv_sync_completed_.notify_all();
@@ -726,6 +735,10 @@ ErrorCode LocalFsOpLogStore::update_latest_sequence_id(uint64_t sequence_id) {
 ErrorCode LocalFsOpLogStore::record_snapshot_sequence_id(
     const std::string& snapshot_id, uint64_t sequence_id) {
     if (!validate_snapshot_id_(snapshot_id)) {
+        LOG_EVERY_N(ERROR, 100)
+            << __func__ << ": invalid snapshot ID, cluster=" << cluster_id_
+            << ", id_length=" << snapshot_id.size()
+            << ", error=" << ErrorCode::INVALID_PARAMS;
         return ErrorCode::INVALID_PARAMS;
     }
     // Create snapshots directory lazily on first write
@@ -733,7 +746,7 @@ ErrorCode LocalFsOpLogStore::record_snapshot_sequence_id(
         fs::create_directories(snapshots_dir_());
     } catch (const fs::filesystem_error& e) {
         LOG(ERROR) << "RecordSnapshotSequenceId: failed to create dir: "
-                   << e.what();
+                   << e.what() << ", error=" << ErrorCode::INTERNAL_ERROR;
         return ErrorCode::INTERNAL_ERROR;
     }
     return atomic_write_file_(build_snapshot_path_(snapshot_id),
@@ -743,6 +756,10 @@ ErrorCode LocalFsOpLogStore::record_snapshot_sequence_id(
 ErrorCode LocalFsOpLogStore::get_snapshot_sequence_id(
     const std::string& snapshot_id, uint64_t& sequence_id) {
     if (!validate_snapshot_id_(snapshot_id)) {
+        LOG_EVERY_N(ERROR, 100)
+            << __func__ << ": invalid snapshot ID, cluster=" << cluster_id_
+            << ", id_length=" << snapshot_id.size()
+            << ", error=" << ErrorCode::INVALID_PARAMS;
         return ErrorCode::INVALID_PARAMS;
     }
 

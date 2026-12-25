@@ -45,7 +45,12 @@ bool RuntimeConfigStore::load_from_json(const Json::Value& root) {
     }
     lock.unlock();
 
-    LOG(INFO) << "Loaded runtime config: " << root.toStyledString();
+    if (ok) {
+        LOG(INFO) << "Loaded runtime config: " << root.toStyledString();
+    } else {
+        LOG(ERROR) << "RuntimeConfigStore::load_from_json rejected the write "
+                      "configuration";
+    }
     return ok;
 }
 

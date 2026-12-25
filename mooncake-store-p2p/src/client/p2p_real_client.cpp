@@ -392,7 +392,8 @@ ErrorCode RealClient::start_dummy_client_monitor_() {
             std::thread(&RealClient::dummy_client_monitor_func_, this);
     } catch (const std::exception& e) {
         dummy_client_monitor_running_ = false;
-        LOG(ERROR) << "Failed to start Dummy monitor: " << e.what();
+        LOG(ERROR) << "Failed to start Dummy monitor: " << e.what()
+                   << ", error=" << ErrorCode::INTERNAL_ERROR;
         return ErrorCode::INTERNAL_ERROR;
     }
     LOG(INFO) << "start dummy_client_monitor_thread";
@@ -450,7 +451,8 @@ ErrorCode RealClient::stop_dummy_client_monitor_() {
         try {
             dummy_client_monitor_thread_.join();
         } catch (const std::exception& e) {
-            LOG(ERROR) << "Failed to join Dummy monitor: " << e.what();
+            LOG(ERROR) << "Failed to join Dummy monitor: " << e.what()
+                       << ", error=" << ErrorCode::INTERNAL_ERROR;
             return ErrorCode::INTERNAL_ERROR;
         }
     }
@@ -487,7 +489,10 @@ ErrorCode RealClient::start_dummy_rpc_server_(size_t thread_count,
         // async_start() binds and listens before returning the exit future.
         dummy_rpc_exit_ = dummy_rpc_server_->async_start();
     } catch (const std::exception& e) {
-        LOG(ERROR) << "Failed to start Dummy RPC server: " << e.what();
+        LOG(ERROR) << "Failed to start Dummy RPC server, port=" << port
+                   << ", heartbeat_port=" << heartbeat_port
+                   << ", error=" << ErrorCode::INTERNAL_ERROR << ": "
+                   << e.what();
         return ErrorCode::INTERNAL_ERROR;
     }
     if (dummy_rpc_exit_.hasResult()) {
@@ -888,7 +893,8 @@ ErrorCode RealClient::release_shm_context_(ClientServiceImpl& service,
             pool.reset();
         }
     } catch (const std::exception& e) {
-        LOG(ERROR) << "Failed to prepare SHM cleanup: " << e.what();
+        LOG(ERROR) << "Failed to prepare SHM cleanup: " << e.what()
+                   << ", error=" << ErrorCode::RPC_FAIL;
         // No detachment was confirmed. Keep the registration retryable.
         return ErrorCode::RPC_FAIL;
     }
@@ -935,11 +941,13 @@ ErrorCode RealClient::MappedShm::release(ClientServiceImpl& service) {
             te_registered = false;
         } catch (const std::exception& e) {
             LOG(ERROR) << "SHM unregistration threw for " << shm_name
-                       << ", real_addr=" << shm_buffer << ": " << e.what();
+                       << ", real_addr=" << shm_buffer << ": " << e.what()
+                       << ", error=" << ErrorCode::INTERNAL_ERROR;
             return ErrorCode::INTERNAL_ERROR;
         } catch (...) {
             LOG(ERROR) << "Unknown SHM unregistration failure for " << shm_name
-                       << ", real_addr=" << shm_buffer;
+                       << ", real_addr=" << shm_buffer
+                       << ", error=" << ErrorCode::INTERNAL_ERROR;
             return ErrorCode::INTERNAL_ERROR;
         }
     }
@@ -1586,7 +1594,10 @@ RealClient::get_batch_dummy_helper(const std::vector<std::string>& keys,
                 const auto* data = static_cast<const char*>((*handle)->ptr());
                 results.emplace_back(std::string(data, (*handle)->size()));
             } catch (const std::exception& e) {
-                LOG(ERROR) << "Failed to copy Dummy get response: " << e.what();
+                LOG_EVERY_N(ERROR, 100)
+                    << "Failed to copy Dummy get response, client_id="
+                    << client_id << ", error=" << ErrorCode::INTERNAL_ERROR
+                    << ": " << e.what();
                 results.emplace_back(tl::unexpected(ErrorCode::INTERNAL_ERROR));
             }
         }

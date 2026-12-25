@@ -22,7 +22,8 @@ auto P2PRouteTable::publish(std::string_view key, uint64_t object_size,
     if (object_size == 0) {
         LOG(ERROR) << "Publish route rejected: object_size must be positive"
                    << ", key=" << key << ", client_id=" << location.client_id
-                   << ", segment_id=" << location.segment_id;
+                   << ", segment_id=" << location.segment_id
+                   << ", error=" << ErrorCode::INVALID_PARAMS;
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
@@ -33,7 +34,8 @@ auto P2PRouteTable::publish(std::string_view key, uint64_t object_size,
             LOG(ERROR) << "Publish route rejected: object size mismatch"
                        << ", key=" << key
                        << ", existing_size=" << entry.object_size
-                       << ", requested_size=" << object_size;
+                       << ", requested_size=" << object_size
+                       << ", error=" << ErrorCode::INVALID_PARAMS;
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
         if (std::find(entry.locations.begin(), entry.locations.end(),
@@ -59,7 +61,8 @@ auto P2PRouteTable::publish(std::string_view key, uint64_t object_size,
                          << ", key=" << key
                          << ", client_id=" << location.client_id
                          << ", segment_id=" << location.segment_id
-                         << ", max_clients_per_key=" << max_client_per_key;
+                         << ", max_clients_per_key=" << max_client_per_key
+                         << ", error=" << ErrorCode::REPLICA_NUM_EXCEEDED;
             return tl::make_unexpected(ErrorCode::REPLICA_NUM_EXCEEDED);
         }
 

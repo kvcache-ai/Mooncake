@@ -43,8 +43,9 @@ bool OpLogReplicator::start_from_sequence_id(uint64_t start_seq_id) {
     };
 
     auto on_error = [this](ErrorCode err) {
-        LOG(ERROR) << "OpLogReplicator: notifier error="
-                   << static_cast<int>(err);
+        LOG_EVERY_N(ERROR, 100)
+            << "OpLogReplicator: notifier failed after sequence_id="
+            << last_processed_sequence_id_.load() << ", error=" << err;
         notify_state_event_(err == ErrorCode::OPLOG_TRIMMED
                                 ? StandbyEvent::RESYNC_REQUIRED
                                 : StandbyEvent::WATCH_BROKEN);
@@ -69,8 +70,8 @@ bool OpLogReplicator::start_from_sequence_id(uint64_t start_seq_id) {
     ErrorCode err =
         notifier_->start(start_seq_id, on_entry, on_error, on_maintenance);
     if (err != ErrorCode::OK) {
-        LOG(ERROR) << "Failed to start OpLogChangeNotifier, error="
-                   << static_cast<int>(err);
+        LOG(ERROR) << "Failed to start OpLogChangeNotifier, start_sequence_id="
+                   << start_seq_id << ", error=" << err;
         return false;
     }
 

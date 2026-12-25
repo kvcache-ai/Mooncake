@@ -287,7 +287,8 @@ bool Acceptor::start(const std::string& name, int backlog, Handler handler) {
         thread_ = std::jthread(&Acceptor::run_, this, std::move(handler));
         running_ = true;
     } catch (const std::exception& e) {
-        LOG(ERROR) << "Failed to start IPC worker: " << e.what();
+        LOG(ERROR) << "Failed to start IPC worker, socket=" << name << ": "
+                   << e.what();
         CloseIpcFd(listener_, "listener");
         return false;
     }
@@ -337,7 +338,8 @@ bool Acceptor::stop() {
         try {
             thread_.join();
         } catch (const std::exception& e) {
-            LOG(ERROR) << "Failed to join IPC worker: " << e.what();
+            LOG(ERROR) << "Failed to join IPC worker, listener=" << listener_
+                       << ": " << e.what();
             return false;
         }
     }
@@ -359,7 +361,9 @@ void Acceptor::run_(Handler handler) {
         try {
             handler(connection);
         } catch (const std::exception& e) {
-            LOG(ERROR) << "IPC registration handler failed: " << e.what();
+            LOG_EVERY_N(ERROR, 100)
+                << "IPC registration handler failed, fd=" << connection.fd()
+                << ": " << e.what();
         }
         {
             std::lock_guard lock(mutex_);

@@ -29,11 +29,11 @@ std::unique_ptr<OpLogStore> OpLogStoreFactory::create(
             auto store = std::make_unique<LocalFsOpLogStore>(
                 cluster_id, oplog_root_dir, enable_batch_write,
                 poll_interval_ms);
-            if (store->init() != ErrorCode::OK) {
+            if (const auto error = store->init(); error != ErrorCode::OK) {
                 LOG(ERROR)
                     << "OpLogStoreFactory: failed to init LocalFsOpLogStore"
                     << ", cluster_id=" << cluster_id
-                    << ", root_dir=" << oplog_root_dir;
+                    << ", root_dir=" << oplog_root_dir << ", error=" << error;
                 return nullptr;
             }
             return store;
@@ -64,11 +64,11 @@ std::unique_ptr<OpLogStore> OpLogStoreFactory::create(
                 cluster_id, oplog_root_dir, enable_write, poll_interval_ms,
                 password, username, db_index, async_queue_max_entries,
                 overflow_mode, best_effort_max_retries, async_write_batch_size);
-            if (store->init() != ErrorCode::OK) {
+            if (const auto error = store->init(); error != ErrorCode::OK) {
                 LOG(ERROR)
                     << "OpLogStoreFactory: failed to init RedisOpLogStore"
                     << ", cluster_id=" << cluster_id
-                    << ", endpoint=" << oplog_root_dir;
+                    << ", endpoint=" << oplog_root_dir << ", error=" << error;
                 return nullptr;
             }
             return store;

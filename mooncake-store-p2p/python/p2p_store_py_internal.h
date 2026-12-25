@@ -176,7 +176,9 @@ inline PyTensorInfo ExtractTensorInfoImpl(const py::object &tensor,
         info.metadata =
             BuildFullTensorMetadata(inspected, dtype_enum, info.tensor_size);
     } catch (const std::exception &e) {
-        LOG(ERROR) << "Error extracting tensor info: " << e.what();
+        LOG_EVERY_N(ERROR, 100)
+            << "Failed to extract tensor info, role=" << role
+            << ", key=" << key_name << ": " << e.what();
         return {0, 0, {}, py::none()};
     }
 

@@ -153,8 +153,9 @@ ClientRpcService::read_remote_data(const RemoteReadRequest& request) {
         timer.log_response("error_code=", ErrorCode::OK);
         co_return result;
     } catch (const std::exception& e) {
-        LOG(ERROR) << "ReadRemoteData exception for key=" << request.key
-                   << ", what=" << e.what();
+        LOG_EVERY_N(ERROR, 100)
+            << "ReadRemoteData exception for key=" << request.key
+            << ", what=" << e.what() << ", error=" << ErrorCode::INTERNAL_ERROR;
         timer.log_response("error_code=", ErrorCode::INTERNAL_ERROR);
         if (metrics_) {
             metrics_->peer_request_metrics.read_remote_data.failures.inc();
@@ -163,8 +164,9 @@ ClientRpcService::read_remote_data(const RemoteReadRequest& request) {
         }
         co_return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     } catch (...) {
-        LOG(ERROR) << "ReadRemoteData unknown exception for key="
-                   << request.key;
+        LOG_EVERY_N(ERROR, 100)
+            << "ReadRemoteData unknown exception for key=" << request.key
+            << ", error=" << ErrorCode::INTERNAL_ERROR;
         timer.log_response("error_code=", ErrorCode::INTERNAL_ERROR);
         if (metrics_) {
             metrics_->peer_request_metrics.read_remote_data.failures.inc();
@@ -228,8 +230,9 @@ ClientRpcService::write_remote_data(const RemoteWriteRequest& request) {
         timer.log_response("error_code=", ErrorCode::OK);
         co_return result;
     } catch (const std::exception& e) {
-        LOG(ERROR) << "WriteRemoteData exception for key=" << request.key
-                   << ", what=" << e.what();
+        LOG_EVERY_N(ERROR, 100)
+            << "WriteRemoteData exception for key=" << request.key
+            << ", what=" << e.what() << ", error=" << ErrorCode::INTERNAL_ERROR;
         timer.log_response("error_code=", ErrorCode::INTERNAL_ERROR);
         if (metrics_) {
             metrics_->peer_request_metrics.write_remote_data.failures.inc();
@@ -238,8 +241,9 @@ ClientRpcService::write_remote_data(const RemoteWriteRequest& request) {
         }
         co_return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     } catch (...) {
-        LOG(ERROR) << "WriteRemoteData unknown exception for key="
-                   << request.key;
+        LOG_EVERY_N(ERROR, 100)
+            << "WriteRemoteData unknown exception for key=" << request.key
+            << ", error=" << ErrorCode::INTERNAL_ERROR;
         timer.log_response("error_code=", ErrorCode::INTERNAL_ERROR);
         if (metrics_) {
             metrics_->peer_request_metrics.write_remote_data.failures.inc();
@@ -548,10 +552,13 @@ ClientRpcService::remove_remote_data(const RemoteRemoveRequest& request) {
         }
         co_return result;
     } catch (const std::exception& e) {
-        LOG(ERROR) << "RemoveRemoteData exception, key=" << request.key
-                   << ", what=" << e.what();
+        LOG_EVERY_N(ERROR, 100)
+            << "RemoveRemoteData exception, key=" << request.key
+            << ", what=" << e.what() << ", error=" << ErrorCode::INTERNAL_ERROR;
     } catch (...) {
-        LOG(ERROR) << "RemoveRemoteData unknown exception, key=" << request.key;
+        LOG_EVERY_N(ERROR, 100)
+            << "RemoveRemoteData unknown exception, key=" << request.key
+            << ", error=" << ErrorCode::INTERNAL_ERROR;
     }
     co_return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
 }
@@ -581,9 +588,12 @@ ClientRpcService::remove_all_remote_data(
         }
         co_return result;
     } catch (const std::exception& e) {
-        LOG(ERROR) << "RemoveAllRemoteData exception: " << e.what();
+        LOG_EVERY_N(ERROR, 100) << "RemoveAllRemoteData exception: " << e.what()
+                                << ", error=" << ErrorCode::INTERNAL_ERROR;
     } catch (...) {
-        LOG(ERROR) << "RemoveAllRemoteData unknown exception";
+        LOG_EVERY_N(ERROR, 100)
+            << "RemoveAllRemoteData unknown exception, error="
+            << ErrorCode::INTERNAL_ERROR;
     }
     co_return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
 }
@@ -615,12 +625,17 @@ ClientRpcService::remove_by_regex_remote_data(
         }
         co_return result;
     } catch (const std::regex_error& e) {
-        LOG(ERROR) << "RemoveByRegexRemoteData: regex error: " << e.what();
+        LOG(ERROR) << "RemoveByRegexRemoteData: regex error: " << e.what()
+                   << ", error=" << ErrorCode::INVALID_PARAMS;
         co_return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     } catch (const std::exception& e) {
-        LOG(ERROR) << "RemoveByRegexRemoteData exception: " << e.what();
+        LOG_EVERY_N(ERROR, 100)
+            << "RemoveByRegexRemoteData exception: " << e.what()
+            << ", error=" << ErrorCode::INTERNAL_ERROR;
     } catch (...) {
-        LOG(ERROR) << "RemoveByRegexRemoteData unknown exception";
+        LOG_EVERY_N(ERROR, 100)
+            << "RemoveByRegexRemoteData unknown exception, error="
+            << ErrorCode::INTERNAL_ERROR;
     }
     co_return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
 }

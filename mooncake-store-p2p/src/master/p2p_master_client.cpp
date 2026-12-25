@@ -256,10 +256,11 @@ ErrorCode P2PMasterClient::connect(const std::string& master_addr) {
         return ErrorCode::OK;
     } catch (const std::exception& e) {
         LOG(ERROR) << "P2P master connection setup threw, address="
-                   << master_addr << ", what=" << e.what();
+                   << master_addr << ", what=" << e.what()
+                   << ", error=" << ErrorCode::INTERNAL_ERROR;
     } catch (...) {
         LOG(ERROR) << "P2P master connection setup threw unknown, address="
-                   << master_addr;
+                   << master_addr << ", error=" << ErrorCode::INTERNAL_ERROR;
     }
     client_addr_param_.clear();
     return ErrorCode::INTERNAL_ERROR;

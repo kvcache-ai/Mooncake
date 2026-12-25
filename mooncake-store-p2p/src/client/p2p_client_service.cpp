@@ -83,7 +83,8 @@ P2PClientService::P2PClientService(
             http_server_->set_max_http_body_size(kMaxHttpBodyBytes);
             LOG(INFO) << "Client HTTP server created on port " << http_port_;
         } catch (const std::exception& e) {
-            LOG(ERROR) << "Failed to create client HTTP server: " << e.what();
+            LOG(ERROR) << "Failed to create client HTTP server, port="
+                       << http_port_ << ": " << e.what();
             http_server_.reset();
             http_port_ = 0;
         }
@@ -219,10 +220,12 @@ ErrorCode P2PClientService::resolve_master_address_(
         return result;
     } catch (const std::exception& e) {
         LOG(ERROR) << "P2P master discovery threw, entry="
-                   << master_server_entry << ", what=" << e.what();
+                   << master_server_entry << ", what=" << e.what()
+                   << ", error=" << ErrorCode::INTERNAL_ERROR;
     } catch (...) {
         LOG(ERROR) << "P2P master discovery threw unknown, entry="
-                   << master_server_entry;
+                   << master_server_entry
+                   << ", error=" << ErrorCode::INTERNAL_ERROR;
     }
     return ErrorCode::INTERNAL_ERROR;
 }
@@ -233,7 +236,7 @@ ErrorCode P2PClientService::connect_to_master_(
         std::string master_address;
         auto err = resolve_master_address_(master_server_entry, master_address);
         if (err != ErrorCode::OK) {
-            LOG(ERROR) << "Failed to resolve P2P master address";
+            LOG(ERROR) << "Failed to resolve P2P master address, error=" << err;
             return err;
         }
         err = master_client_.connect(master_address);
@@ -259,9 +262,12 @@ ErrorCode P2PClientService::start_heartbeat_() {
         heartbeat_thread_ = std::thread([this] { heartbeat_thread_main_(); });
         return ErrorCode::OK;
     } catch (const std::exception& e) {
-        LOG(ERROR) << "Failed to start P2P heartbeat thread: " << e.what();
+        LOG(ERROR) << "Failed to start P2P heartbeat thread: " << e.what()
+                   << ", error=" << ErrorCode::INTERNAL_ERROR;
     } catch (...) {
-        LOG(ERROR) << "Failed to start P2P heartbeat thread: unknown exception";
+        LOG(ERROR)
+            << "Failed to start P2P heartbeat thread: unknown exception, error="
+            << ErrorCode::INTERNAL_ERROR;
     }
     return ErrorCode::INTERNAL_ERROR;
 }
@@ -532,9 +538,11 @@ ErrorCode P2PClientService::release_local_buffer_() {
         }
         return ErrorCode::OK;
     } catch (const std::exception& e) {
-        LOG(ERROR) << "ReleaseLocalBuffer failed: " << e.what();
+        LOG(ERROR) << "ReleaseLocalBuffer failed: " << e.what()
+                   << ", error=" << ErrorCode::INTERNAL_ERROR;
     } catch (...) {
-        LOG(ERROR) << "ReleaseLocalBuffer failed with unknown exception";
+        LOG(ERROR) << "ReleaseLocalBuffer failed with unknown exception, error="
+                   << ErrorCode::INTERNAL_ERROR;
     }
     return ErrorCode::INTERNAL_ERROR;
 }
@@ -589,7 +597,7 @@ ErrorCode P2PClientService::init(const P2PClientConfig& config) {
     //    Callbacks stay local until registration is published below.
     err = init_storage_(config);
     if (err != ErrorCode::OK) {
-        LOG(ERROR) << "Failed to initialize storage";
+        LOG(ERROR) << "Failed to initialize storage, error=" << err;
         return err;
     }
 
@@ -660,12 +668,14 @@ ErrorCode P2PClientService::init(const P2PClientConfig& config) {
     if (server_exit.hasResult()) {
         LOG(ERROR) << "P2P RPC server failed to start on port "
                    << config.client_rpc_port << ": "
-                   << server_exit.result().value().message();
+                   << server_exit.result().value().message()
+                   << ", error=" << ErrorCode::INTERNAL_ERROR;
         return ErrorCode::INTERNAL_ERROR;
     }
     client_rpc_port_ = client_rpc_server_->port();
     if (client_rpc_port_ == 0) {
-        LOG(ERROR) << "P2P RPC server did not publish a bound port";
+        LOG(ERROR) << "P2P RPC server did not publish a bound port, error="
+                   << ErrorCode::INTERNAL_ERROR;
         return ErrorCode::INTERNAL_ERROR;
     }
     LOG(INFO) << "P2P RPC server started on port " << client_rpc_port_;
@@ -846,7 +856,7 @@ std::shared_ptr<TransferEngine> P2PClientService::create_transfer_engine_(
         } catch (const std::exception& e) {
             LOG(ERROR) << protocol
                        << "_transport_install_failed error_message=\""
-                       << e.what() << "\"";
+                       << e.what() << "\", error=" << ErrorCode::INTERNAL_ERROR;
             error = ErrorCode::INTERNAL_ERROR;
             return nullptr;
         }
@@ -982,7 +992,8 @@ ErrorCode P2PClientService::init_local_buffer_allocator_(
             ClientBufferAllocator::create(pool_size, protocol, use_hugepage);
     } catch (const std::exception& e) {
         LOG(ERROR) << "Failed to allocate local buffer, size=" << pool_size
-                   << ", protocol=" << protocol << ": " << e.what();
+                   << ", protocol=" << protocol << ": " << e.what()
+                   << ", error=" << ErrorCode::INTERNAL_ERROR;
         return ErrorCode::INTERNAL_ERROR;
     }
     if (local_buffer_allocator_) {
@@ -1827,7 +1838,13 @@ std::vector<tl::expected<void, ErrorCode>> P2PClientService::batch_put(
         for (size_t i = 0; i < keys.size(); ++i) {
             const auto error =
                 CopyPutValue({&values[i], 1}, *pool, buffers, slices[i]);
-            if (error != ErrorCode::OK) return ErrorCode::INVALID_PARAMS;
+            if (error != ErrorCode::OK) {
+                LOG_EVERY_N(ERROR, 100)
+                    << "Batch put preparation failed, key=" << keys[i]
+                    << ", index=" << i << ", cause=" << error
+                    << ", error=" << ErrorCode::INVALID_PARAMS;
+                return ErrorCode::INVALID_PARAMS;
+            }
             auto [it, inserted] = first.emplace(keys[i], i);
             if (!inserted) slices[i] = slices[it->second];
         }
@@ -2175,12 +2192,14 @@ P2PClientService::create_put_handles_from_route_(
             first_task = ops->front()->dispatch();
         } catch (const std::exception& e) {
             LOG(ERROR) << "First-candidate dispatch threw, key: " << keys[i]
-                       << ", route: " << first_route << ", what: " << e.what();
+                       << ", route: " << first_route << ", what: " << e.what()
+                       << ", error=" << ErrorCode::INTERNAL_ERROR;
             tasks.push_back(tl::unexpected(ErrorCode::INTERNAL_ERROR));
             continue;
         } catch (...) {
             LOG(ERROR) << "First-candidate dispatch threw unknown, key: "
-                       << keys[i] << ", route: " << first_route;
+                       << keys[i] << ", route: " << first_route
+                       << ", error=" << ErrorCode::INTERNAL_ERROR;
             tasks.push_back(tl::unexpected(ErrorCode::INTERNAL_ERROR));
             continue;
         }
@@ -2380,11 +2399,15 @@ P2PClientService::RemoteReverseWriteOp::dispatch() {
                     out = tl::make_unexpected(result.error());
                 }
             } catch (const std::exception& e) {
-                LOG(ERROR) << "Remote write threw, key: " << req->key
-                           << ", what: " << e.what();
+                LOG_EVERY_N(ERROR, 100)
+                    << "Remote write threw, key: " << req->key
+                    << ", what: " << e.what()
+                    << ", error=" << ErrorCode::INTERNAL_ERROR;
                 out = tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
             } catch (...) {
-                LOG(ERROR) << "Remote write threw unknown, key: " << req->key;
+                LOG_EVERY_N(ERROR, 100)
+                    << "Remote write threw unknown, key: " << req->key
+                    << ", error=" << ErrorCode::INTERNAL_ERROR;
                 out = tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
             }
             promise->setValue(std::move(out));
@@ -2409,11 +2432,13 @@ async_simple::coro::Lazy<void> P2PClientService::run_write_with_retry_(
         } catch (const std::exception& e) {
             LOG(ERROR) << "Wait threw, key: " << key
                        << ", route: " << current_op->route()
-                       << ", what: " << e.what();
+                       << ", what: " << e.what()
+                       << ", error=" << ErrorCode::INTERNAL_ERROR;
             result = tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
         } catch (...) {
             LOG(ERROR) << "Wait threw unknown, key: " << key
-                       << ", route: " << current_op->route();
+                       << ", route: " << current_op->route()
+                       << ", error=" << ErrorCode::INTERNAL_ERROR;
             result = tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
         }
 
@@ -3372,7 +3397,8 @@ async_simple::coro::Lazy<void> P2PClientService::run_read_with_retry_(
                            << route->proxy.rpc_port
                            << ", client_id: " << route->proxy.client_id
                            << ", segment_id: " << route->proxy.segment_id
-                           << ", is_cached: " << route->is_cached;
+                           << ", is_cached: " << route->is_cached
+                           << ", error=" << final_result;
             } catch (...) {
                 auto elapsed =
                     std::chrono::duration_cast<std::chrono::microseconds>(
@@ -3389,7 +3415,8 @@ async_simple::coro::Lazy<void> P2PClientService::run_read_with_retry_(
                            << route->proxy.rpc_port
                            << ", client_id: " << route->proxy.client_id
                            << ", segment_id: " << route->proxy.segment_id
-                           << ", is_cached: " << route->is_cached;
+                           << ", is_cached: " << route->is_cached
+                           << ", error=" << final_result;
             }
             iter.evict(*route);
         }
@@ -3399,6 +3426,9 @@ async_simple::coro::Lazy<void> P2PClientService::run_read_with_retry_(
         tl::expected<void, ErrorCode> err = tl::make_unexpected(final_result);
         promise->setValue(std::move(err));
     } catch (...) {
+        LOG_EVERY_N(ERROR, 100)
+            << "Remote read retry loop threw, bytes=" << object_size
+            << ", error=" << ErrorCode::INTERNAL_ERROR;
         tl::expected<void, ErrorCode> internal_err =
             tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
         promise->setValue(std::move(internal_err));
@@ -3860,7 +3890,8 @@ tl::expected<long, ErrorCode> P2PClientService::inner_remove_by_regex_(
     try {
         regex.assign(pattern, std::regex::ECMAScript);
     } catch (const std::regex_error& e) {
-        LOG(ERROR) << "RemoveByRegex: invalid regex: " << e.what();
+        LOG(ERROR) << "RemoveByRegex: invalid regex: " << e.what()
+                   << ", error=" << ErrorCode::INVALID_PARAMS;
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
     if (is_local_service_()) {
@@ -4233,12 +4264,14 @@ P2PClientService::RemoteForwardWriteOp::run_forward_remote_put_(
     } catch (const std::exception& e) {
         LOG(ERROR) << "RunForwardRemotePut exception"
                    << ", key=" << (write_req ? write_req->key : "<null>")
-                   << ", what=" << e.what();
+                   << ", what=" << e.what()
+                   << ", error=" << ErrorCode::INTERNAL_ERROR;
         promise->setValue(tl::expected<void, ErrorCode>(
             tl::unexpected(ErrorCode::INTERNAL_ERROR)));
     } catch (...) {
         LOG(ERROR) << "RunForwardRemotePut unknown exception"
-                   << ", key=" << (write_req ? write_req->key : "<null>");
+                   << ", key=" << (write_req ? write_req->key : "<null>")
+                   << ", error=" << ErrorCode::INTERNAL_ERROR;
         promise->setValue(tl::expected<void, ErrorCode>(
             tl::unexpected(ErrorCode::INTERNAL_ERROR)));
     }

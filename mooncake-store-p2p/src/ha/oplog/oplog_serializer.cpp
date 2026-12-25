@@ -41,7 +41,9 @@ bool DeserializeOpLogEntry(const std::string& json_str, OpLogEntry& entry) {
 
     if (!reader->parse(json_str.data(), json_str.data() + json_str.size(),
                        &root, &errors)) {
-        LOG(ERROR) << "Failed to parse JSON: " << errors;
+        LOG_EVERY_N(ERROR, 100)
+            << "Failed to parse OpLog JSON, bytes=" << json_str.size() << ": "
+            << errors;
         return false;
     }
 
@@ -55,7 +57,9 @@ bool DeserializeOpLogEntry(const std::string& json_str, OpLogEntry& entry) {
         entry.checksum = root["checksum"].asUInt();
         entry.prefix_hash = root["prefix_hash"].asUInt();
     } catch (const std::exception& e) {
-        LOG(ERROR) << "Failed to deserialize OpLogEntry: " << e.what();
+        LOG_EVERY_N(ERROR, 100)
+            << "Failed to deserialize OpLogEntry, bytes=" << json_str.size()
+            << ": " << e.what();
         return false;
     }
 

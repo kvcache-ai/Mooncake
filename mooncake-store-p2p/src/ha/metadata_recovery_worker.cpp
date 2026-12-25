@@ -66,10 +66,12 @@ ErrorCode MetadataRecoveryWorker::start() {
         });
         return ErrorCode::OK;
     } catch (const std::exception& e) {
-        LOG(ERROR) << "Failed to start metadata recovery thread: " << e.what();
+        LOG(ERROR) << "Failed to start metadata recovery thread: " << e.what()
+                   << ", error=" << ErrorCode::INTERNAL_ERROR;
     } catch (...) {
-        LOG(ERROR)
-            << "Failed to start metadata recovery thread: unknown exception";
+        LOG(ERROR) << "Failed to start metadata recovery thread: unknown "
+                      "exception, error="
+                   << ErrorCode::INTERNAL_ERROR;
     }
     need_abort_.reset();
     status_.store(Status::FAILED, std::memory_order_release);
