@@ -206,7 +206,10 @@ impl ContainsVersion {
 
 fn contains_version_from_authority_value(value: RouteAuthorityValue) -> ContainsVersion {
     match value {
-        RouteAuthorityValue::Route(route) => ContainsVersion::Live(route.version),
+        RouteAuthorityValue::Route(route) if route.state == RouteState::Active => {
+            ContainsVersion::Live(route.version)
+        }
+        RouteAuthorityValue::Route(route) => ContainsVersion::Delete(route.version),
         RouteAuthorityValue::DeleteMarker(version) => ContainsVersion::Delete(version),
     }
 }
@@ -331,6 +334,14 @@ impl EmbeddedWrhRouteDirectory {
         error: &StoreError,
         context: &'static str,
     ) {
+        let error = match error {
+            StoreError::RouteCasUnknown(cause)
+                if matches!(cause.as_ref(), StoreError::Transport(_)) =>
+            {
+                cause.as_ref()
+            }
+            _ => error,
+        };
         maybe_mark_authority_suspect(
             &self.namespace,
             self.membership.as_ref(),
@@ -1470,6 +1481,14 @@ impl EmbeddedWrhRouteDirectory {
                                     resolved[index] = Some(Ok(result));
                                     resolved_authorities[index] = Some(authority.clone());
                                 }
+                                Err(error @ StoreError::RouteCasUnknown(_)) => {
+                                    self.maybe_mark_authority_suspect(
+                                        &authority,
+                                        &error,
+                                        "route_batch_cas_outcome_unknown",
+                                    );
+                                    resolved[index] = Some(Err(error));
+                                }
                                 Err(error) => {
                                     self.maybe_mark_authority_suspect(
                                         &authority,
@@ -1485,6 +1504,16 @@ impl EmbeddedWrhRouteDirectory {
                                     last_errors[index] = Some(error);
                                 }
                             }
+                        }
+                    }
+                    Err(error @ StoreError::RouteCasUnknown(_)) => {
+                        self.maybe_mark_authority_suspect(
+                            &authority,
+                            &error,
+                            "route_batch_cas_outcome_unknown",
+                        );
+                        for index in indices {
+                            resolved[index] = Some(Err(error.clone()));
                         }
                     }
                     Err(error) => {
@@ -1865,7 +1894,12 @@ impl EmbeddedWrhRouteDirectory {
         }
         Ok(resolved
             .into_iter()
-            .map(|value| matches!(value, Some(RouteAuthorityValue::Route(_))))
+            .map(|value| {
+                matches!(
+                    value,
+                    Some(RouteAuthorityValue::Route(route)) if route.state == RouteState::Active
+                )
+            })
             .collect())
     }
 }
@@ -2355,13 +2389,23 @@ impl RouteDirectory for EmbeddedWrhRouteDirectory {
                 .enumerate()
                 .filter_map(|(index, result)| result.is_none().then_some(index))
                 .collect::<Vec<_>>();
-            if !retry_indices.is_empty() {
+            'refresh: {
                 debug!(
                     runtime = %observer.runtime,
                     items = retry_indices.len(),
                     "refreshing live-client snapshot before retrying route authority selection"
                 );
-                let refreshed_candidates = self.authority_candidates_force_refresh(observer)?;
+                let refreshed_candidates = match self.authority_candidates_force_refresh(observer) {
+                    Ok(candidates) => candidates,
+                    Err(error) if retry_indices.len() == requests.len() => return Err(error),
+                    Err(error) => {
+                        // Preserve completed and uncertain results from the first attempt.
+                        for index in retry_indices {
+                            attempt.last_errors[index] = Some(error.clone());
+                        }
+                        break 'refresh;
+                    }
+                };
                 let retry_requests = retry_indices
                     .iter()
                     .map(|index| requests[*index].clone())
@@ -2785,6 +2829,7 @@ mod owner_page_contract_tests {
 
     struct CachedOnlyMembership {
         leases: Vec<ClientLease>,
+        suspects: Mutex<Vec<ClientRuntimeId>>,
     }
 
     struct RetainedMembership {
@@ -2846,10 +2891,11 @@ mod owner_page_contract_tests {
 
         fn mark_suspect(
             &self,
-            _runtime: ClientRuntimeId,
+            runtime: ClientRuntimeId,
             _quarantine_until: Instant,
             _observed: Option<&ClientLease>,
         ) {
+            self.suspects.lock().push(runtime);
         }
     }
 
@@ -3461,6 +3507,7 @@ mod owner_page_contract_tests {
                 allocation_references: BTreeMap::new(),
             }),
             Arc::new(CachedOnlyMembership {
+                suspects: Mutex::default(),
                 leases: vec![test_lease("authority-a"), test_lease("authority-b")],
             }),
         );
@@ -3626,6 +3673,163 @@ mod owner_page_contract_tests {
 
         assert_eq!(actual, expected);
         assert!(actual.len() <= 4);
+    }
+
+    #[test]
+    fn unknown_route_cas_is_not_replayed_when_a_sibling_forces_refresh() {
+        use crate::control::{RouteControlRequest, RouteControlResponse};
+
+        #[derive(Default)]
+        struct Transport(Mutex<Vec<ObjectKey>>);
+
+        impl RouteControlTransport for Transport {
+            fn send_route_control(
+                &self,
+                _lease: &ClientLease,
+                request: RouteControlRequest,
+            ) -> Result<RouteControlResponse> {
+                let RouteControlRequest::BatchCompareAndSwap { requests, .. } = request else {
+                    panic!("failed CAS must not be mirrored");
+                };
+                let mut calls = self.0.lock();
+                calls.extend(requests.iter().map(|request| request.key.clone()));
+                if requests.iter().any(|request| request.key.0 == "batch") {
+                    return Err(StoreError::InvalidState("batch".into()).into_route_cas_unknown());
+                }
+                Ok(RouteControlResponse::BatchCompareAndSwap(
+                    requests
+                        .iter()
+                        .map(|request| match request.key.0.as_str() {
+                            "item" => {
+                                Err(StoreError::InvalidState("item".into())
+                                    .into_route_cas_unknown())
+                            }
+                            _ => Err(StoreError::Transport("unreachable".into())),
+                        })
+                        .collect(),
+                ))
+            }
+        }
+
+        let observer = test_lease("cas-observer");
+        let transport = Arc::new(Transport::default());
+        let directory = build_embedded_wrh_route_directory(
+            2,
+            DEFAULT_DELETE_MARKER_BUDGET_BYTES,
+            Arc::new(InMemoryMetadataBackend::new()),
+            &observer,
+            transport.clone(),
+            Arc::new(TestMembership {
+                leases: vec![test_lease("cas-a"), test_lease("cas-b")],
+            }),
+        );
+        let requests = ["item", "retry", "batch"].map(|key| RouteCasRequest {
+            key: ObjectKey::new(key),
+            expected: None,
+            next: Some(route(key)),
+        });
+        let results = directory
+            .compare_and_swap_object_routes(&observer, &requests[..2])
+            .unwrap();
+        assert!(matches!(&results[0], Err(StoreError::RouteCasUnknown(_))));
+        assert!(matches!(&results[1], Err(StoreError::Transport(_))));
+        let results = directory
+            .compare_and_swap_object_routes(&observer, &requests[2..])
+            .unwrap();
+        assert!(matches!(&results[0], Err(StoreError::RouteCasUnknown(_))));
+        let calls = transport.0.lock();
+        let count = |key: &str| calls.iter().filter(|call| call.0 == key).count();
+        assert_eq!(count("retry"), 4);
+        assert_eq!(count("item"), 1);
+        assert_eq!(count("batch"), 1);
+        drop(calls);
+
+        let directory = build_embedded_wrh_route_directory(
+            2,
+            DEFAULT_DELETE_MARKER_BUDGET_BYTES,
+            Arc::new(InMemoryMetadataBackend::new()),
+            &observer,
+            transport,
+            Arc::new(RetainedMembership {
+                current: vec![test_lease("cas-a"), test_lease("cas-b")],
+                retained: Vec::new(),
+            }),
+        );
+        let results = directory
+            .compare_and_swap_object_routes(&observer, &requests[..2])
+            .unwrap();
+        assert!(matches!(&results[0], Err(StoreError::RouteCasUnknown(_))));
+        assert!(matches!(&results[1], Err(StoreError::Metadata(_))));
+    }
+
+    #[test]
+    fn route_cas_only_failed_readback_marks_the_authority_suspect() {
+        use crate::control::{RouteControlRequest, RouteControlResponse};
+
+        #[derive(Default)]
+        struct Transport(Mutex<Vec<ClientRuntimeId>>);
+
+        impl RouteControlTransport for Transport {
+            fn send_route_control(
+                &self,
+                lease: &ClientLease,
+                request: RouteControlRequest,
+            ) -> Result<RouteControlResponse> {
+                let RouteControlRequest::BatchCompareAndSwap { .. } = request else {
+                    panic!("uncertain CAS must not be mirrored");
+                };
+                let mut calls = self.0.lock();
+                calls.push(lease.runtime.clone());
+                match calls.len() {
+                    1 => Ok(RouteControlResponse::BatchCompareAndSwap(vec![Err(
+                        StoreError::InvalidState("route changed".into()).into_route_cas_unknown(),
+                    )])),
+                    2 => {
+                        Err(StoreError::Transport("readback timed out".into())
+                            .into_route_cas_unknown())
+                    }
+                    3 => Ok(RouteControlResponse::BatchCompareAndSwap(vec![Err(
+                        StoreError::Transport("item readback timed out".into())
+                            .into_route_cas_unknown(),
+                    )])),
+                    _ => panic!("uncertain CAS must not be retried"),
+                }
+            }
+        }
+
+        let observer = test_lease("cas-observer");
+        let transport = Arc::new(Transport::default());
+        let membership = Arc::new(CachedOnlyMembership {
+            leases: vec![test_lease("cas-a"), test_lease("cas-b")],
+            suspects: Mutex::default(),
+        });
+        let directory = build_embedded_wrh_route_directory(
+            2,
+            DEFAULT_DELETE_MARKER_BUDGET_BYTES,
+            Arc::new(InMemoryMetadataBackend::new()),
+            &observer,
+            transport.clone(),
+            membership.clone(),
+        );
+        for key in ["changed", "timeout", "item-timeout"] {
+            let results = directory
+                .compare_and_swap_object_routes(
+                    &observer,
+                    &[RouteCasRequest {
+                        key: ObjectKey::new(key),
+                        expected: None,
+                        next: Some(route(key)),
+                    }],
+                )
+                .unwrap();
+            assert!(matches!(&results[0], Err(StoreError::RouteCasUnknown(_))));
+            if key == "changed" {
+                assert!(membership.suspects.lock().is_empty());
+            }
+        }
+        let calls = transport.0.lock();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(&*membership.suspects.lock(), &calls[1..]);
     }
 
     fn mirror_regression_directory(
@@ -4226,6 +4430,177 @@ mod owner_page_contract_tests {
             .expect_err("the failed presence item should fail closed");
         assert!(error.to_string().contains(&keys[1].0));
         assert!(!error.to_string().contains(&keys[0].0));
+    }
+
+    #[test]
+    fn contains_validation_treats_deleting_route_as_absent_over_stale_active_mirror() {
+        let observer = test_lease("contains-deleting-observer");
+        let candidates = vec![
+            test_lease("contains-deleting-a"),
+            test_lease("contains-deleting-b"),
+        ];
+        let key = ObjectKey::new("contains-deleting-key");
+        let metadata = Arc::new(InMemoryMetadataBackend::new());
+        let namespace = metadata.route_namespace();
+        let ranked = ranked_top_authorities(&namespace, &candidates, &key, 2);
+
+        let mut stale_active = test_route(&key.0, &observer.runtime);
+        stale_active.version = RouteVersion(3);
+        stale_active.state = RouteState::Active;
+
+        let mut deleting = stale_active.clone();
+        deleting.version = RouteVersion(4);
+        deleting.state = RouteState::Deleting;
+        deleting.replicas.clear();
+        deleting.nof_backing = Some(mooncake_store_core::NofBackingRoute {
+            target_id: "nof-target".to_string(),
+            owner: observer.runtime.clone(),
+            object_locator: "nof-loc".to_string(),
+            length: 64,
+            checksum: None,
+            state: mooncake_store_core::ColdBackingState::Materialized,
+            replicas: Vec::new(),
+        });
+
+        let directory = EmbeddedWrhRouteDirectory::new(
+            2,
+            metadata,
+            &observer,
+            Arc::new(PresenceConfirmationClient {
+                inner: RecordingConfirmationClient {
+                    routes: BTreeMap::from([
+                        (ranked[0].runtime.stable_id.0.clone(), Some(deleting)),
+                        (ranked[1].runtime.stable_id.0.clone(), Some(stale_active)),
+                    ]),
+                    delete_versions: BTreeMap::new(),
+                    read_failures: BTreeSet::new(),
+                    queried_authorities: Arc::new(Mutex::new(Vec::new())),
+                },
+                presence_queries: Arc::new(Mutex::new(Vec::new())),
+                full_queries: None,
+                item_unsupported: BTreeSet::new(),
+                item_failures: BTreeSet::new(),
+                malformed: false,
+                contains_present: true,
+                // Force ranked[0] through legacy full-route read in presence validation.
+                unsupported: BTreeSet::from([ranked[0].runtime.stable_id.0.clone()]),
+            }),
+            Arc::new(TestMembership { leases: candidates }),
+        );
+
+        let keys = vec![key];
+        let ranked_vec = vec![ranked];
+        assert_eq!(
+            directory
+                .validate_contains_object_routes_presence(&keys, &ranked_vec)
+                .expect("presence validation should succeed"),
+            Some(vec![false])
+        );
+        assert_eq!(
+            directory
+                .validate_contains_object_routes_full(&keys, &ranked_vec)
+                .expect("full validation should succeed"),
+            vec![false]
+        );
+    }
+
+    #[test]
+    fn contains_validation_full_treats_equal_version_deleting_as_absent_over_readable_active() {
+        struct ReadableFilterGuard(String);
+        impl Drop for ReadableFilterGuard {
+            fn drop(&mut self) {
+                crate::update_readable_filter(&self.0, None);
+            }
+        }
+
+        let observer = test_lease("contains-eq-deleting-observer");
+        let candidates = vec![
+            test_lease("contains-eq-deleting-a"),
+            test_lease("contains-eq-deleting-b"),
+        ];
+        let key = ObjectKey::new("contains-eq-deleting-key");
+        let metadata = Arc::new(InMemoryMetadataBackend::new());
+        let namespace = metadata.route_namespace();
+        let _guard = ReadableFilterGuard(namespace.clone());
+        let ranked = ranked_top_authorities(&namespace, &candidates, &key, 2);
+
+        let nof_backing = mooncake_store_core::NofBackingRoute {
+            target_id: "nof-target".to_string(),
+            owner: observer.runtime.clone(),
+            object_locator: "nof-eq-loc".to_string(),
+            length: 64,
+            checksum: None,
+            state: mooncake_store_core::ColdBackingState::Materialized,
+            replicas: Vec::new(),
+        };
+
+        let mut active = test_route(&key.0, &observer.runtime);
+        active.version = RouteVersion(4);
+        active.state = RouteState::Active;
+        active.replicas.clear();
+        active.nof_backing = Some(nof_backing.clone());
+
+        let mut deleting = active.clone();
+        deleting.state = RouteState::Deleting;
+
+        let keys = vec![key];
+        let ranked_vec = vec![ranked.clone()];
+
+        for filter in [
+            None,
+            Some(BTreeSet::new()),
+            Some(BTreeSet::from([observer.runtime.clone()])),
+        ] {
+            crate::update_readable_filter(&namespace, filter);
+
+            for (r0, r1) in [
+                (deleting.clone(), active.clone()),
+                (active.clone(), deleting.clone()),
+            ] {
+                let directory = EmbeddedWrhRouteDirectory::new(
+                    2,
+                    metadata.clone(),
+                    &observer,
+                    Arc::new(PresenceConfirmationClient {
+                        inner: RecordingConfirmationClient {
+                            routes: BTreeMap::from([
+                                (ranked[0].runtime.stable_id.0.clone(), Some(r0)),
+                                (ranked[1].runtime.stable_id.0.clone(), Some(r1)),
+                            ]),
+                            delete_versions: BTreeMap::new(),
+                            read_failures: BTreeSet::new(),
+                            queried_authorities: Arc::new(Mutex::new(Vec::new())),
+                        },
+                        presence_queries: Arc::new(Mutex::new(Vec::new())),
+                        full_queries: None,
+                        item_unsupported: BTreeSet::new(),
+                        item_failures: BTreeSet::new(),
+                        malformed: false,
+                        contains_present: true,
+                        unsupported: BTreeSet::from([
+                            ranked[0].runtime.stable_id.0.clone(),
+                            ranked[1].runtime.stable_id.0.clone(),
+                        ]),
+                    }),
+                    Arc::new(TestMembership {
+                        leases: candidates.clone(),
+                    }),
+                );
+
+                assert_eq!(
+                    directory
+                        .validate_contains_object_routes_presence(&keys, &ranked_vec)
+                        .expect("presence validation should succeed"),
+                    Some(vec![false])
+                );
+                assert_eq!(
+                    directory
+                        .validate_contains_object_routes_full(&keys, &ranked_vec)
+                        .expect("full validation should succeed"),
+                    vec![false]
+                );
+            }
+        }
     }
 
     #[test]
@@ -5394,6 +5769,7 @@ mod owner_page_contract_tests {
                 ]),
             }),
             Arc::new(CachedOnlyMembership {
+                suspects: Mutex::default(),
                 leases: vec![test_lease("authority-a"), test_lease("authority-b")],
             }),
         );

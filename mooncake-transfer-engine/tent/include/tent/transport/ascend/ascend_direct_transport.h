@@ -235,10 +235,11 @@ class AscendDirectTransport : public Transport {
     Status resolveRequestWithSegment(const Request& request,
                                      PreparedRequest& prepared,
                                      SegmentDesc* desc, size_t local_engine_idx,
-                                     const HixlNameResolver* resolver,
+                                     HixlNameResolver& resolver,
+                                     bool& resolver_initialized,
+                                     bool& same_host,
                                      std::vector<size_t>& candidate_scratch,
-                                     SegmentResolveCache& cache,
-                                     bool same_host = true) const;
+                                     SegmentResolveCache& cache) const;
     const std::string& selectRemoteHixl(const HixlNameResolver& resolver,
                                         uint64_t dest_addr, size_t length,
                                         size_t local_engine_idx,
@@ -251,7 +252,7 @@ class AscendDirectTransport : public Transport {
                     size_t local_engine_idx, bool write,
                     const std::vector<HixlTask*>& tasks);
     void startLocalCopy(HixlSubBatch* batch, size_t local_engine_idx,
-                        bool write, const std::vector<HixlTask*>& tasks,
+                        bool write, std::vector<HixlTask*> tasks,
                         bool use_mapped_remote = false);
     void failLocalCopyStream(size_t engine_idx, TransferStatusEnum status);
     void markGroupHandles(size_t engine_idx, const std::vector<void*>& handles,
@@ -276,6 +277,9 @@ class AscendDirectTransport : public Transport {
 
     friend class AscendDirectTransportTestPeer;
 
+    // Monotonic instance ID used to key the thread-local poll cache without
+    // ABA collisions if a destroyed transport's address is later reused.
+    const uint64_t transport_id_;
     bool installed_{false};
     std::string local_segment_name_;
     std::string local_boot_id_;
@@ -323,9 +327,21 @@ class AscendDirectTransport : public Transport {
         bool is_host = false;
     };
 
+    struct LocalRangeSnapshotEntry {
+        uint64_t addr = 0;
+        uint64_t length = 0;
+        bool is_host = false;
+    };
+
     mutable std::mutex local_mem_mutex_;
     std::unordered_map<uint64_t, LocalMemRange> local_mem_ranges_;
+    std::shared_ptr<const std::vector<LocalRangeSnapshotEntry>>
+        local_ranges_snapshot_;
     std::unordered_map<uint64_t, HostPinHandle> addr_to_host_pins_;
+
+    void rebuildLocalRangesSnapshotLocked();
+    std::shared_ptr<const std::vector<LocalRangeSnapshotEntry>>
+    localRangesSnapshot() const;
 
     void pinHostMemoryForAddrLocked(void* addr, size_t length,
                                     void* acl_context);
