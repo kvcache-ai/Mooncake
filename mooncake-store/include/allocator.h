@@ -29,8 +29,25 @@ enum class ReplicaType {
     DISK = 1,        // Disk replica
     LOCAL_DISK = 2,  // Local disk replica
     NOF_SSD = 3,     // Nvme-oF SSD replica
-    ALL = 4,         // All synchronous replicas in put finalize path
-    DFS = 100,       // Distributed filesystem page-offset replica
+    // Foreground Put finalization: MEMORY, NOF_SSD, DFS and SHARED_NVME_KV.
+    ALL = 4,
+    DFS = 100,             // Distributed filesystem page-offset replica
+    SHARED_NVME_KV = 101,  // Shared NVMe KV replica
+};
+
+/**
+ * @brief How a reader transfers the contents of an allocated buffer.
+ *
+ * Mounted segment protocols (TCP, RDMA, NVLink, etc.) need no per-buffer
+ * protocol state because the owning allocator already carries them. `kCxl`
+ * keeps the client segment name after CXL conversion or restore, while
+ * `kOther` preserves a restored protocol that differs from the allocator's
+ * own protocol so descriptors round-trip unchanged.
+ */
+enum class BufferProtocol : uint8_t {
+    kTcp = 0,  // Default segment memory, addressed by its allocator
+    kCxl = 1,  // CXL memory, addressed by the client's segment name
+    kOther = 2,
 };
 
 struct LiveAllocation {
@@ -43,21 +60,30 @@ static constexpr size_t kAllocatorUnknownFreeSpace =
     std::numeric_limits<size_t>::max();
 
 // Forward declarations
+class AllocationCandidate;
 class BufferAllocatorBase;
 class Replica;
-class SegmentAllocatorRegistration;
+namespace test {
+struct AllocatedBufferTestPeer;
+}  // namespace test
 
 // Shared ownership of a segment incarnation, including its client session.
 // Copies retain the current generation, not future session replacements.
 // This is the state a buffer carries: which incarnation it belongs to and
 // whether that incarnation is still alive. Whether the segment currently
-// accepts new allocations belongs to SegmentAllocatorRegistration instead.
+// accepts new allocations belongs to AllocationCandidate / PlacementIndex.
 // Default construction yields an unbound lifetime with no heap allocation for
 // standalone buffers whose validity follows their allocator alone.
 class SegmentLifetime {
    public:
     SegmentLifetime() noexcept = default;
     explicit SegmentLifetime(ClientSessionSharedPtr session);
+    // A segment incarnation with no owning session yet, such as a
+    // standby-restored segment awaiting remount. Replicas bound to it stay
+    // valid until replaced or released, and serve reads only while `serving`.
+    static SegmentLifetime Standby(bool serving);
+
+    void SetServing(bool serving) noexcept;
 
     // Resource validity is independent of whether the owner currently serves.
     // SUSPECTED sessions retain valid resources for recovery.
@@ -66,7 +92,7 @@ class SegmentLifetime {
 
    private:
     friend class AllocatedBuffer;
-    friend class SegmentAllocatorRegistration;
+    friend class AllocationCandidate;
     struct State;
     [[nodiscard]] const ClientSessionSharedPtr& getClientSession()
         const noexcept;
@@ -156,22 +182,46 @@ class AllocatedBuffer {
     void* get_vaddr_from_cxl();
 
    private:
+    // Override protocol state for buffers whose descriptor does not simply
+    // inherit the owning allocator's mounted protocol: CXL buffers (carrying
+    // their client segment name and CXL-offset address) and restored
+    // descriptors whose protocol differs from the allocator's own protocol.
+    // Normal buffers allocated from any mounted segment (TCP, RDMA, NVLink,
+    // etc.) leave this null so they incur no extra heap allocation.
+    struct ProtocolState {
+        // Only kCxl or kOther; inherited allocator protocol uses nullptr.
+        BufferProtocol kind;
+        // kCxl: the client segment name the buffer transfers from.
+        // kOther: a restored protocol differing from the allocator's protocol.
+        std::string value;
+    };
+
+    [[nodiscard]] bool isCxlOffset() const noexcept {
+        return protocol_ && protocol_->kind == BufferProtocol::kCxl;
+    }
+
+    [[nodiscard]] std::string resolveProtocol(
+        const BufferAllocatorBase* alloc) const;
+
+    [[nodiscard]] std::string resolveEndpoint(
+        const std::shared_ptr<BufferAllocatorBase>& alloc,
+        std::optional<SegmentLocality>* locality) const;
+
     std::weak_ptr<BufferAllocatorBase> allocator_;
     // Set before publication; its validity is atomic and its owner session is
     // immutable.
     SegmentLifetime segment_lifetime_;
-    std::string segment_name_;
     void* buffer_ptr_{nullptr};
     std::size_t size_{0};
-    // The protocol a reader routes by, as get_descriptor() reports it: the
-    // mounted segment's protocol, or "cxl" once change_to_cxl() ran.
-    std::string protocol;
+    // Null when the buffer inherits its allocator's mounted protocol;
+    // allocated only for CXL bindings or mismatched restored descriptors.
+    std::unique_ptr<ProtocolState> protocol_;
     // RAII handle for buffer allocated by offset allocator
     std::optional<offset_allocator::OffsetAllocationHandle> offset_handle_{
         std::nullopt};
 
     friend class Replica;
-    friend class SegmentAllocatorRegistration;
+    friend struct test::AllocatedBufferTestPeer;
 };
 
 /**
@@ -226,25 +276,26 @@ class BufferAllocatorBase {
     virtual size_t getLargestFreeRegion() const = 0;
 
     /**
-     * Attach this allocator to a domain usage tracker exactly once, before it
-     * is published. Registration is immutable afterward and is released by
-     * RAII when the last shared_ptr to the allocator is dropped.
+     * Attach this allocator once to a domain usage tracker before publication.
+     * DetachUsageTracker removes the allocator's contribution while unmounting;
+     * both AttachUsageTracker and DetachUsageTracker are thread-safe against
+     * concurrent allocate/deallocate.
      */
     void AttachUsageTracker(
         const std::shared_ptr<StorageUsageTracker>& usage_tracker);
+    void DetachUsageTracker() noexcept;
 
    protected:
     [[nodiscard]] size_t GetUsageBytes() const noexcept {
-        return cur_size_.load(std::memory_order_relaxed);
+        return static_cast<size_t>(
+            usage_state_.load(std::memory_order_relaxed) &
+            StorageUsageRegistration::kUsedBytesMask);
     }
     void RecordAllocation(size_t bytes) noexcept;
     void RecordDeallocation(size_t bytes) noexcept;
-    void SetUsageBytesForRestore(size_t bytes) noexcept {
-        cur_size_.store(bytes, std::memory_order_relaxed);
-    }
 
    private:
-    std::atomic_size_t cur_size_{0};
+    std::atomic<uint64_t> usage_state_{0};
     std::unique_ptr<StorageUsageRegistration> usage_registration_;
     std::shared_ptr<const SegmentLocality> locality_;
     std::atomic<bool> has_locality_{false};
@@ -351,7 +402,6 @@ class CachelibBufferAllocator
     const size_t total_size_;
     const std::string transport_endpoint_;
     const std::string transport_protocol_;
-    const ReplicaType replica_type_;
 
     // metrics - removed allocated_bytes_ member
     // ylt::metric::gauge_t* allocated_bytes_{nullptr};
@@ -430,7 +480,6 @@ class OffsetBufferAllocator
     const size_t total_size_;
     const std::string transport_endpoint_;
     const std::string transport_protocol_;
-    const ReplicaType replica_type_;
 
     // offset allocator implementation
     std::shared_ptr<offset_allocator::OffsetAllocator> offset_allocator_;
@@ -456,6 +505,19 @@ CreateBufferAllocator(BufferAllocatorType allocator_type,
                       std::string transport_endpoint,
                       std::string transport_protocol,
                       ReplicaType replica_type = ReplicaType::MEMORY);
+
+struct RestoredBufferAllocator {
+    // Declared before `buffers` so unwinding destroys buffers before releasing
+    // the allocator they reference.
+    std::shared_ptr<BufferAllocatorBase> allocator;
+    std::vector<std::unique_ptr<AllocatedBuffer>> buffers;
+};
+
+tl::expected<RestoredBufferAllocator, ErrorCode> ImportBufferAllocator(
+    BufferAllocatorType allocator_type, std::string segment_name, size_t base,
+    size_t size, std::string transport_endpoint, std::string transport_protocol,
+    const std::vector<LiveAllocation>& allocations,
+    ReplicaType replica_type = ReplicaType::MEMORY);
 
 // The main difference is that it allocates real memory and returns it, while
 // BufferAllocator allocates an address

@@ -7,7 +7,7 @@ This guide walks you through the entire flow of getting started with Mooncake:
 1. **Install** Mooncake
 2. **Start** the Store master and **Send a request** with the Python Store API
 
-Serving-framework users can then connect SGLang, vLLM or other systems.
+You can then [connect a serving framework](#connect-a-serving-framework) such as SGLang, vLLM, or TokenSpeed.
 
 ## Prerequisites
 
@@ -28,6 +28,9 @@ The same package provides:
 - Mooncake Store Python bindings for vLLM and SGLang HiCache integrations.
 - Transfer Engine Python bindings and runtime components for direct
   `mooncake.engine.TransferEngine` usage.
+- The TENT runtime and its Python bindings. `import tent` uses the native TENT
+  API directly; setting `MC_USE_TENT=1` runs `mooncake.engine.TransferEngine`
+  on TENT without changing the calling code.
 
 ::::{tab-set}
 
@@ -419,7 +422,8 @@ print(data.decode())  # Output: Hello, Mooncake Store!
 store.close()
 ```
 
-## Connect vLLM or SGLang
+(connect-vllm-or-sglang)=
+## Connect a serving framework
 
 Choose the integration path that matches your serving deployment.
 
@@ -431,16 +435,17 @@ framework guides, not by calling Transfer Engine APIs directly:
 
 - [SGLang Disaggregated Serving with MooncakeTransferEngine](../deployment/integrations/sglang/pd-disaggregation.md)
 - [Disaggregated Prefill-Decode with MooncakeConnector](../deployment/integrations/vllm/disagg-prefill-decode.md)
+- [TokenSpeed PD disaggregation with Mooncake Transfer Engine](../deployment/integrations/tokenspeed.md#pd-disaggregation)
 
 ### Distributed KV Cache Pooling
 
-Mooncake Store provides distributed KV cache storage for vLLM and SGLang
-HiCache:
+Mooncake Store lets serving instances share cached prefixes.
 
 | Framework | Use case | Setup guide |
 |-----------|----------|-------------|
 | SGLang | HiCache L3 storage backend with Mooncake Store | [SGLang HiCache Quick Start](../deployment/integrations/sglang/hicache-quick-start.md) |
 | vLLM | KV cache storage and sharing with `MooncakeStoreConnector` | [vLLM KV Cache Storage & Sharing](../deployment/integrations/vllm/kv-cache-storage.md) |
+| TokenSpeed | Shared L3 storage beneath the host KV cache | [TokenSpeed with Mooncake Store](../deployment/integrations/tokenspeed.md#shared-l3-kv-cache) |
 
 ## AI Coding Assistant Skills
 
@@ -450,7 +455,7 @@ skills, Mooncake provides built-in playbooks for common development tasks:
 | Skill | Use it for |
 |-------|------------|
 | `/mooncake-troubleshoot` | Diagnose services, RDMA, environment variables, and runtime logs. |
-| `/mooncake-ci-local` | Run pre-PR local validation with Mooncake's CI script. |
+| `/mooncake-ci-local` | Run the local checks from Linux PR CI before opening a PR. |
 | `/mooncake-api` | Work with Mooncake Store, Transfer Engine, and EP/Backend Python APIs. |
 
 Install them from the Claude Code plugin marketplace without cloning the full

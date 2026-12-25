@@ -1,7 +1,7 @@
 """Python client e2e against a real conductor process.
 
-Spins up a real ``mooncake_conductor`` subprocess (a temporary JSON config
-pins free ports) and asserts through the pybind client over the RPC channel.
+Spins up a real ``mooncake_conductor`` subprocess with a temporary JSON config
+and asserts through the pybind client over the RPC channel.
 Run from the repo root:
 
     CONDUCTOR_BINARY=mooncake-conductor/build/mooncake_conductor \
@@ -17,7 +17,6 @@ import json
 import os
 import socket
 import subprocess
-import tempfile
 import time
 from pathlib import Path
 from urllib.request import Request, urlopen
@@ -31,13 +30,15 @@ from mooncake.conductor import ConductorClient
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
-def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+def _candidate_ports() -> tuple[int, int]:
+    # Keep both sockets bound until the kernel has chosen two distinct ports.
+    with socket.socket() as http, socket.socket() as rpc:
+        http.bind(("127.0.0.1", 0))
+        rpc.bind(("127.0.0.1", 0))
+        return http.getsockname()[1], rpc.getsockname()[1]
 
 
-def _log_tail(log_path: str, max_bytes: int = 4000) -> str:
+def _log_tail(log_path: Path, max_bytes: int = 4000) -> str:
     with open(log_path, "rb") as f:
         f.seek(0, os.SEEK_END)
         size = f.tell()
@@ -45,68 +46,95 @@ def _log_tail(log_path: str, max_bytes: int = 4000) -> str:
         return f.read().decode(errors="replace")
 
 
+def _wait_for_listeners(proc: subprocess.Popen, log_path: Path, rpc_port: int) -> bool:
+    """Return False for a port collision. Fail the test for other startup errors."""
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        log = log_path.read_text(errors="replace")
+        if proc.poll() is not None:
+            pytest.fail(f"conductor exited early rc={proc.returncode}:\n{log}")
+        if (
+            "RPC server failed err=address in used" in log
+            or "HTTP server failed err=Address already in use" in log
+        ):
+            return False
+        if "Failed to start HTTP server" in log or "Failed to start RPC server" in log:
+            pytest.fail(f"conductor listener failed:\n{log}")
+        # RPC starts after HTTP. A TCP connect alone can reach a competing
+        # listener before our child has even tried to bind.
+        if f"RPC server listening port={rpc_port}\n" in log:
+            return True
+        time.sleep(0.05)
+    pytest.fail(f"conductor did not start:\n{_log_tail(log_path)}")
+
+
 @pytest.fixture
-def conductor_endpoints():
-    http_port, rpc_port = _free_port(), _free_port()
-    while rpc_port == http_port:
-        rpc_port = _free_port()
-    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
-        json.dump(
-            {
-                "http_server_port": http_port,
-                "rpc_server_port": rpc_port,
-                "services": [],
-            },
-            f,
-        )
-        path = f.name
-    env = dict(os.environ, CONDUCTOR_CONFIG_PATH=path)
+def conductor_endpoints(tmp_path):
+    path = tmp_path / "conductor.json"
+    env = dict(os.environ, CONDUCTOR_CONFIG_PATH=str(path), CONDUCTOR_LOG_LEVEL="info")
     server_library_path = env.pop("CONDUCTOR_SERVER_LD_LIBRARY_PATH", None)
     if server_library_path is not None:
         env["LD_LIBRARY_PATH"] = server_library_path
     binary = os.environ["CONDUCTOR_BINARY"]  # points at the built binary
-    # Log to a temp file instead of a PIPE (a full pipe buffer would block
-    # the subprocess); the tail is attached when the process fails to start.
-    log = tempfile.NamedTemporaryFile("w+", suffix=".log", delete=False)
-    log_path = log.name
-    try:
-        proc = subprocess.Popen([binary], env=env, stdout=log, stderr=log)
-        deadline = time.time() + 10
-        try:
-            while time.time() < deadline:
-                try:
-                    with socket.create_connection(("127.0.0.1", rpc_port), 0.2):
-                        break
-                except OSError:
-                    if proc.poll() is not None:
-                        pytest.fail(
-                            f"conductor exited early rc={proc.returncode}:\n"
-                            f"{_log_tail(log_path)}"
-                        )
-                    time.sleep(0.1)
-            else:
-                proc.kill()
-                pytest.fail(f"conductor did not start:\n{_log_tail(log_path)}")
-            yield rpc_port, http_port
-        finally:
-            proc.terminate()
+    for attempt in range(1, 4):
+        http_port, rpc_port = _candidate_ports()
+        path.write_text(
+            json.dumps(
+                {
+                    "http_server_port": http_port,
+                    "rpc_server_port": rpc_port,
+                    "services": [],
+                }
+            )
+        )
+        log_path = tmp_path / f"conductor-{attempt}.log"
+        with log_path.open("w") as log:
+            proc = subprocess.Popen([binary], env=env, stdout=log, stderr=log)
             try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
-            # Pytest retains this output on failure, including failures after
-            # startup (e.g. event ingestion or RPC regressions).
-            print(f"Conductor server log:\n{_log_tail(log_path)}")
-    finally:
-        log.close()
-        os.unlink(path)
-        os.unlink(log_path)
+                if _wait_for_listeners(proc, log_path, rpc_port):
+                    yield rpc_port, http_port
+                    return
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                print(f"Conductor attempt {attempt}:\n{_log_tail(log_path)}")
+    pytest.fail(
+        f"conductor ports still in use after {attempt} attempts:\n{_log_tail(log_path)}"
+    )
 
 
 @pytest.fixture
 def conductor_server(conductor_endpoints):
     return conductor_endpoints[0]
+
+
+@pytest.mark.parametrize(
+    "occupied_endpoint, listening", [("http", True), ("rpc", True), ("rpc", False)]
+)
+def test_startup_with_occupied_port(occupied_endpoint, listening, monkeypatch, request):
+    with socket.socket() as competitor:
+        popen = subprocess.Popen
+
+        def race_first_launch(*args, env, **kwargs):
+            if competitor.getsockname()[1] == 0:
+                config = json.loads(Path(env["CONDUCTOR_CONFIG_PATH"]).read_text())
+                competitor.bind(
+                    ("127.0.0.1", config[f"{occupied_endpoint}_server_port"])
+                )
+                if listening:
+                    competitor.listen()
+            return popen(*args, env=env, **kwargs)
+
+        monkeypatch.setattr(subprocess, "Popen", race_first_launch)
+        rpc_port, http_port = request.getfixturevalue("conductor_endpoints")
+        assert competitor.getsockname()[1] not in (http_port, rpc_port)
+        with ConductorClient() as client:
+            assert client.setup(f"127.0.0.1:{rpc_port}") == 0
+            assert client.health_check() == 0
 
 
 def test_query_roundtrip(conductor_server):

@@ -36,6 +36,7 @@ namespace mooncake {
 class ShutdownToken;
 class TransferEngineImpl;
 class BatchSubmitExecutor;
+struct BatchTransferInfo;
 namespace tent {
 class Config;
 class TransferEngine;
@@ -194,6 +195,11 @@ class TransferEngine {
                             bool remote_accessible = true,
                             bool update_metadata = true);
 
+    using OwnedBuffer = std::unique_ptr<void, void (*)(void*)>;
+    // Takes ownership of an allocation after registerLocalMemory fails. Its
+    // deleter runs immediately unless its base is still pending rollback.
+    void releaseFailedRegistrationBuffer(OwnedBuffer buffer);
+
     // Allocate shared memory that ShmTransport can export to same-host peers.
     // Requires ShmTransport (MC_FORCE_SHM=1 or installTransport("shm")).
     // Caller must registerLocalMemory before remote access. Returns nullptr
@@ -213,23 +219,30 @@ class TransferEngine {
     using SubBatchRequestBuilder =
         std::function<std::vector<TransferRequest>(size_t begin, size_t end)>;
 
-    struct ParallelBatchTransferFailureInfo {
-        // At least one engine submit API returned an error.
-        bool submit_failed = false;
-        // Only native FAILED/TIMEOUT errors, without parent expiry/shutdown.
-        bool retryable = false;
-    };
-
     // Opt-in synchronous path for independent ranges to one peer.
     // nullopt means disabled, below threshold, or unsupported before publish.
     // The builder runs once per sub-batch and must return the requested range
     // as valid READ/WRITE requests to peer, preserving every request field.
     // The caller must ensure that all requests can execute independently;
     // these preconditions are not checked by scanning the built requests.
+    // Only nullopt permits fallback. For both synchronous entries below,
+    // Status::OK() alone does not imply that every transfer succeeded.
+    // states[i] reports descriptor i in input order. For whole-batch success
+    // pass &info and check status.ok() && info.allCompleted(states, COMPLETED).
+    // Consult info.retryable before retrying. If !info.all_drained the
+    // transport may still access the buffers, so do not reuse them.
     std::optional<Status> tryParallelBatchTransfer(
         SegmentID peer, size_t count, const SubBatchRequestBuilder& builder,
-        std::chrono::nanoseconds timeout,
-        ParallelBatchTransferFailureInfo* failure_info = nullptr);
+        std::chrono::steady_clock::time_point deadline,
+        std::span<uint8_t> states, BatchTransferInfo* out_info = nullptr);
+
+    // Same Status, states and BatchTransferInfo contract, one caller-thread
+    // range without parallel admission or a nullopt return.
+    Status transferSyncBatch(SegmentID peer, size_t count,
+                             const SubBatchRequestBuilder& builder,
+                             std::chrono::steady_clock::time_point deadline,
+                             std::span<uint8_t> states,
+                             BatchTransferInfo* out_info = nullptr);
 
     struct ScatterTransferRange {
         TransferRequest::OpCode opcode;
@@ -316,6 +329,14 @@ class TransferEngine {
     // cleanup means in-flight transport work may still own transfer buffers.
     Status freeBatchID(BatchID batch_id);
 
+    // Best-effort cancellation of a live batch. Classic TE returns OK and
+    // closes the batch to new submissions. Only RDMA observes the flag:
+    // unposted slices finish as FAILED and posted WRs can still complete.
+    // Other transports continue normally. TENT returns NotImplemented.
+    // Serialize with submit/free. Drain every task before reusing buffers
+    // or calling freeBatchID. Repeated cancellation is safe.
+    Status cancelBatch(BatchID batch_id);
+
     int getNotifies(std::vector<TransferMetadata::NotifyDesc>& notifies);
 
     // RDMA success means queued on the notification QP, not remote delivery.
@@ -338,6 +359,11 @@ class TransferEngine {
                                    TaskCongestionDetail& detail) const;
 
     Status getBatchTransferStatus(BatchID batch_id, TransferStatus& status);
+
+    // TENT only. Order a non-default device stream behind all submitted tasks.
+    // Once a transport wait starts, the batch stays sealed even on error.
+    // If the call fails, check completion on the host before reusing buffers.
+    Status waitBatchOnStream(BatchID batch_id, void* stream);
 
     // Engine-owned counter-mode eventfd for batch completion. -1 on
     // non-Linux, when eventfd() failed, or when this engine is the TENT
@@ -402,6 +428,12 @@ class TransferEngine {
     void setAutoDiscover(bool auto_discover);
     void setAutoDiscover(const AutoDiscoverConfig& config);
 
+    // Overrides MC_RDMA_NOTIFY_ENABLED for the rdma and rdma_twosided
+    // transports of this engine; without a call they follow the variable.
+    // Must be called before init(); a later call logs an error and changes
+    // nothing. Has no effect with TENT.
+    void setRdmaNotifyEnabled(bool enabled);
+
     void* getBaseAddr();
 
     void setWhitelistFilters(std::vector<std::string>&& filters);
@@ -424,6 +456,10 @@ class TransferEngine {
 
    private:
     struct TESubBatchAdapter;
+    Status runParentBatch(size_t count, const SubBatchRequestBuilder& builder,
+                          std::chrono::steady_clock::time_point deadline,
+                          std::span<uint8_t> states, BatchTransferInfo& info,
+                          BatchSubmitExecutor* executor);
 
     Status submitScatterTransfer(BatchID batch_id,
                                  const std::vector<TransferRequest>& entries);
@@ -442,6 +478,7 @@ class TransferEngine {
     // Classic callers provide this through TransferEngine(auto_discover,
     // filter) before init() creates the native TENT engine.
     std::vector<std::string> tent_device_filter_;
+    std::optional<bool> tent_rdma_notify_enabled_;
     std::string metadata_conn_string_;
     bool use_tent_{false};
     friend class TransferEngineImplTestPeer;

@@ -250,6 +250,7 @@ int tent_get_nic_load_stats(tent_engine_t engine, tent_nic_load_stat_t* stats,
 #include <mutex>
 #include <optional>
 #include <chrono>
+#include <span>
 #include <functional>
 #include <string>
 #include <unordered_map>
@@ -263,6 +264,7 @@ namespace mooncake {
 class TransferEngine;
 class TransferEngineImplTestPeer;
 class BatchSubmitExecutor;
+struct BatchTransferInfo;
 namespace tent {
 class TransferEngineImpl;
 class Config;
@@ -314,6 +316,21 @@ class TransferEngine {
 
     Status freeLocalMemory(void* addr);
 
+    // Map the published GVA region starting at gva on the
+    // caller's current device, at the same numeric address as its owner.
+    // Both map and unmap take the published region base.
+    // Success is idempotent and makes the region ready for direct kernel
+    // access. NVLINK and MNNVL support CUDA VMM regions; POSIX FD import
+    // uses pidfd_getfd and requires permission to access the exporting process.
+    Status mapRemoteMemory(SegmentID peer, void* gva, size_t size,
+                           TransportType type = UNSPEC);
+
+    // gva must be the published region base. The application synchronizes
+    // kernels and transfers using the region before unmapping it. The owner
+    // unregisters/frees only after all peers have finished using it.
+    Status unmapRemoteMemory(SegmentID peer, void* gva,
+                             TransportType type = UNSPEC);
+
     Status registerLocalMemory(void* addr, size_t size,
                                Permission permission = kGlobalReadWrite);
 
@@ -326,6 +343,9 @@ class TransferEngine {
     Status unregisterLocalMemory(std::vector<void*> addr_list,
                                  std::vector<size_t> size_list = {});
 
+    // GVA allocations require synchronization and local unregistration before
+    // freeLocalMemory. Explicit transport uninstall requires them to be freed;
+    // final engine destruction ends their lifetime.
     // advanced buffer allocate function
     Status allocateLocalMemory(void** addr, size_t size,
                                MemoryOptions& options);
@@ -347,22 +367,41 @@ class TransferEngine {
 
     using SubBatchRequestBuilder =
         std::function<std::vector<Request>(size_t begin, size_t end)>;
-    struct ParallelBatchTransferFailureInfo {
-        // At least one engine submit API returned an error.
-        bool submit_failed = false;
-        // Only native FAILED/TIMEOUT errors, without parent expiry/shutdown.
-        bool retryable = false;
-    };
     // Opt-in synchronous path for independent ranges to one peer.
     // nullopt means disabled, below threshold, or unsupported before publish.
     // The builder runs once per sub-batch and must return the requested range
     // as valid READ/WRITE requests to peer, preserving every request field.
     // The caller must ensure that all requests can execute independently;
     // these preconditions are not checked by scanning the built requests.
+    // Only nullopt permits fallback. For both synchronous entries below,
+    // Status::OK() alone does not imply that every transfer succeeded.
+    // states[i] reports descriptor i in input order. For whole-batch success
+    // pass &info and check status.ok() && info.allCompleted(states, COMPLETED).
+    // Consult info.retryable before retrying. If !info.all_drained the
+    // transport may still access the buffers, so do not reuse them.
     std::optional<Status> tryParallelBatchTransfer(
         SegmentID peer, size_t count, const SubBatchRequestBuilder& builder,
-        std::chrono::nanoseconds timeout,
-        ParallelBatchTransferFailureInfo* failure_info = nullptr);
+        std::chrono::steady_clock::time_point deadline,
+        std::span<uint8_t> states, BatchTransferInfo* out_info = nullptr);
+
+    // Same Status, states and BatchTransferInfo contract, one caller-thread
+    // range without parallel admission or a nullopt return.
+    Status transferSyncBatch(SegmentID peer, size_t count,
+                             const SubBatchRequestBuilder& builder,
+                             std::chrono::steady_clock::time_point deadline,
+                             std::span<uint8_t> states,
+                             BatchTransferInfo* out_info = nullptr);
+
+    // Independent arrays use the same batch-submit executor. One timeout
+    // covers preparation, admission and completion; zero is unbounded.
+    // On OK inspect every state, including FAILED, CANCELED or INVALID.
+    // A settled submit error maps to all INVALID. No whole-batch retry.
+    // Transfers still in flight return an error warning against payload reuse.
+    Status transferSyncArrays(std::span<const uint64_t> sources,
+                              std::span<const uint64_t> destinations,
+                              std::span<const uint64_t> lengths, SegmentID peer,
+                              Request::OpCode opcode, std::span<uint8_t> states,
+                              uint64_t timeout_ms = 0);
 
     Status submitTransfer(BatchID batch_id,
                           const std::vector<Request>& request_list,
@@ -398,6 +437,11 @@ class TransferEngine {
                         std::vector<TransferStatus>* status_list = nullptr,
                         uint64_t timeout_ms = 0);
 
+    // Order a non-default device stream behind all submitted tasks.
+    // Once a transport wait starts, the batch stays sealed even on error.
+    // If the call fails, check completion on the host before reusing buffers.
+    Status waitBatchOnStream(BatchID batch_id, void* stream);
+
     // Drive one progress step on a batch and return its aggregated status.
     // Unlike getTransferStatus, this always allows internal failover/resubmit
     // regardless of enable_auto_failover_on_poll. The call is non-blocking and
@@ -414,7 +458,11 @@ class TransferEngine {
 
    private:
     struct TentSubBatchAdapter;
-
+    void initBatchSubmitExecutor();
+    Status runParentBatch(size_t count, const SubBatchRequestBuilder& builder,
+                          std::chrono::steady_clock::time_point deadline,
+                          std::span<uint8_t> states, BatchTransferInfo& info,
+                          BatchSubmitExecutor* executor);
     Status submitTransferRequiringPostSubmitCancellation(
         BatchID batch_id, const std::vector<Request>& request_list);
 

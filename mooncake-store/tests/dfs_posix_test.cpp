@@ -5,8 +5,8 @@
 
 #include <atomic>
 #include <barrier>
-#include <mutex>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -16,6 +16,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -72,6 +73,7 @@ class EnvGuard {
         Save("MOONCAKE_DFS_SHARD_CAPACITY");
         Save("MOONCAKE_DFS_ALIGNMENT");
         Save("MOONCAKE_DFS_SINGLE_TENANT");
+        Save("MOONCAKE_DFS_READ_THREADS");
     }
 
     ~EnvGuard() {
@@ -1123,11 +1125,18 @@ TEST(ReplicaDfsTest, HelpersAndDescriptor) {
     replica.mark_processing();
     EXPECT_TRUE(replica.is_processing());
 
-    EXPECT_EQ(replica.get_refcnt(), 0);
-    replica.inc_refcnt();
-    EXPECT_TRUE(replica.is_busy());
-    replica.dec_refcnt();
-    EXPECT_FALSE(replica.is_busy());
+    EXPECT_EQ(replica.get_refcnt(), 0u);
+    {
+        auto pin = replica.Pin();
+        EXPECT_TRUE(pin.Active());
+        EXPECT_EQ(pin.replica_id(), replica.id());
+        EXPECT_EQ(replica.get_refcnt(), 1u);
+        EXPECT_TRUE(replica.is_busy());
+        pin.Reset();
+        EXPECT_FALSE(pin.Active());
+        EXPECT_EQ(replica.get_refcnt(), 0u);
+        EXPECT_FALSE(replica.is_busy());
+    }
 
     ReplicateConfig config;
     config.replica_num = 1;
@@ -1218,6 +1227,9 @@ class ControlledPosixFsAdapter : public PosixFsAdapter {
     void SetSupportsFdReopen(bool v) { supports_reopen_ = v; }
     bool SupportsFdReopen() const override { return supports_reopen_; }
 
+    void SetSupportsConcurrentReadAt(bool v) { concurrent_reads_ = v; }
+    bool SupportsConcurrentReadAt() const override { return concurrent_reads_; }
+
     // Models an adapter that keeps the "posix" name but constrains read
     // buffers (e.g. an O_DIRECT mode).
     void SetSupportsArbitraryHostReadBuffers(bool v) {
@@ -1292,7 +1304,77 @@ class ControlledPosixFsAdapter : public PosixFsAdapter {
     int64_t short_read_offset_ = -1;
     std::atomic<int64_t> fail_write_offset_once_{-1};
     bool supports_reopen_ = true;
+    bool concurrent_reads_ = true;
     bool arbitrary_host_read_buffers_ = true;
+};
+
+class BlockingReadFsAdapter : public ControlledPosixFsAdapter {
+   public:
+    explicit BlockingReadFsAdapter(bool block_all = true)
+        : block_all_(block_all) {}
+
+    bool WaitForReads(size_t count, std::chrono::milliseconds timeout =
+                                        std::chrono::seconds(5)) {
+        std::unique_lock lock(mutex_);
+        return cv_.wait_for(lock, timeout,
+                            [&] { return reads_started_ >= count; });
+    }
+
+    bool WaitForReadFailure() {
+        std::unique_lock lock(mutex_);
+        return cv_.wait_for(lock, std::chrono::seconds(5),
+                            [&] { return read_failed_; });
+    }
+
+    void ReleaseReads() {
+        std::lock_guard lock(mutex_);
+        released_ = true;
+        cv_.notify_all();
+    }
+
+    bool ClosedWhileReading() const { return closed_while_reading_.load(); }
+    int CloseCallCount() const { return close_calls_.load(); }
+
+    tl::expected<size_t, ErrorCode> ReadAt(int fd, iovec* iov, int iovcnt,
+                                           int64_t offset) override {
+        {
+            std::unique_lock lock(mutex_);
+            ++reads_started_;
+            ++active_reads_;
+            cv_.notify_all();
+            if (block_all_ || offset == 0) {
+                cv_.wait(lock, [&] { return released_; });
+            }
+        }
+        auto result = ControlledPosixFsAdapter::ReadAt(fd, iov, iovcnt, offset);
+        {
+            std::lock_guard lock(mutex_);
+            --active_reads_;
+            read_failed_ |= !result;
+            cv_.notify_all();
+        }
+        return result;
+    }
+
+    tl::expected<void, ErrorCode> CloseFile(int fd) override {
+        {
+            std::lock_guard lock(mutex_);
+            if (active_reads_ != 0) closed_while_reading_ = true;
+        }
+        ++close_calls_;
+        return PosixFsAdapter::CloseFile(fd);
+    }
+
+   private:
+    const bool block_all_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    size_t reads_started_ = 0;
+    size_t active_reads_ = 0;
+    bool released_ = false;
+    bool read_failed_ = false;
+    std::atomic<bool> closed_while_reading_{false};
+    std::atomic<int> close_calls_{0};
 };
 
 // Builds a backend backed by a ControlledPosixFsAdapter pointed at an existing
@@ -1315,7 +1397,7 @@ std::unique_ptr<DistributedStorageBackend> MakeControlledBackend(
     distributed_config.shard_capacity = 64 * 1024 * 1024;
     distributed_config.alignment = 4096;
 
-    *out_adapter = adapter.get();
+    if (out_adapter) *out_adapter = adapter.get();
     return std::make_unique<DistributedStorageBackend>(
         file_config, distributed_config, std::move(adapter));
 }
@@ -2257,6 +2339,12 @@ TEST_F(DfsBackendTest, BatchReadUsesExplicitDescriptorsAndMultipleSlices) {
 }
 
 TEST_F(DfsBackendTest, BatchReadPreservesPerKeyErrors) {
+    // Failures are injected by file offset, so the failing indexes stay fixed
+    // when the reads run concurrently. Use the pool to cover I/O errors and
+    // reopen-on-failure on the parallel path.
+    EnvGuard env;
+    env.Set("MOONCAKE_DFS_READ_THREADS", "8");
+
     FileStorageConfig file_config;
     file_config.storage_backend_type = StorageBackendType::kDistributed;
     file_config.storage_filepath = tmp_->path();
@@ -2342,6 +2430,133 @@ TEST_F(DfsBackendTest, RangeReadRejectsTruncatedObjectWithoutReadingTail) {
     ASSERT_FALSE(truncated[0].has_value());
     EXPECT_EQ(truncated[0].error(), ErrorCode::FILE_READ_FAIL);
     EXPECT_EQ(window.data()[0], 'Z');
+}
+
+TEST_F(DfsBackendTest, ConcurrentReadsShareOneCachedShard) {
+    for (bool concurrent : {false, true}) {
+        SCOPED_TRACE(concurrent);
+        auto adapter = std::make_unique<BlockingReadFsAdapter>();
+        auto* controlled = adapter.get();
+        controlled->SetSupportsConcurrentReadAt(concurrent);
+        auto backend =
+            MakeControlledBackend(tmp_->path(), nullptr, std::move(adapter));
+        ASSERT_TRUE(backend->Init());
+
+        AlignedBuffer source(4096), first(4096), second(4096);
+        source.Fill('R');
+        const DistributedFSDescriptor desc{ShardPath(0), 0, 4096, 4096, 0};
+        ASSERT_TRUE(backend->BatchWrite(
+            {{"key", desc, {{source.data(), source.size()}}}})[0]);
+
+        auto read = [&](AlignedBuffer& out) {
+            return backend->BatchRead(
+                {{"key", desc, {{out.data(), out.size()}}}});
+        };
+        auto first_read =
+            std::async(std::launch::async, [&] { return read(first); });
+        const bool first_entered = controlled->WaitForReads(1);
+        std::promise<void> second_started;
+        auto second_read = std::async(std::launch::async, [&] {
+            second_started.set_value();
+            return read(second);
+        });
+        second_started.get_future().wait();
+        const bool both_entered = controlled->WaitForReads(
+            2, concurrent ? std::chrono::seconds(5)
+                          : std::chrono::milliseconds(100));
+        controlled->ReleaseReads();
+
+        EXPECT_TRUE(first_entered);
+        EXPECT_EQ(both_entered, concurrent);
+        EXPECT_TRUE(first_read.get()[0]);
+        EXPECT_TRUE(second_read.get()[0]);
+        EXPECT_EQ(controlled->OpenCallCount(), 1);
+        EXPECT_EQ(std::memcmp(source.data(), first.data(), source.size()), 0);
+        EXPECT_EQ(std::memcmp(source.data(), second.data(), source.size()), 0);
+    }
+}
+
+TEST_F(DfsBackendTest, ShardWriteWaitsForActiveRead) {
+    auto adapter = std::make_unique<BlockingReadFsAdapter>();
+    auto* controlled = adapter.get();
+    auto backend =
+        MakeControlledBackend(tmp_->path(), nullptr, std::move(adapter));
+    ASSERT_TRUE(backend->Init());
+
+    AlignedBuffer source(4096), out(4096);
+    source.Fill('W');
+    const DistributedFSDescriptor desc{ShardPath(0), 0, 4096, 4096, 0};
+    const std::vector<DfsWriteRequest> writes{
+        {"key", desc, {{source.data(), source.size()}}}};
+    ASSERT_TRUE(backend->BatchWrite(writes)[0]);
+
+    auto reader = std::async(std::launch::async, [&] {
+        return backend->BatchRead({{"key", desc, {{out.data(), out.size()}}}});
+    });
+    const bool read_entered = controlled->WaitForReads(1);
+    std::promise<void> writer_started;
+    auto writer = std::async(std::launch::async, [&] {
+        writer_started.set_value();
+        return backend->BatchWrite(writes);
+    });
+    writer_started.get_future().wait();
+    const auto write_status = writer.wait_for(std::chrono::milliseconds(50));
+    const int write_calls = controlled->WriteCallCount();
+    controlled->ReleaseReads();
+
+    EXPECT_TRUE(read_entered);
+    EXPECT_EQ(write_status, std::future_status::timeout);
+    EXPECT_EQ(write_calls, 1);
+    EXPECT_TRUE(reader.get()[0]);
+    EXPECT_TRUE(writer.get()[0]);
+    EXPECT_EQ(std::memcmp(source.data(), out.data(), source.size()), 0);
+}
+
+TEST_F(DfsBackendTest, ShardReopenWaitsForOtherReaders) {
+    auto adapter = std::make_unique<BlockingReadFsAdapter>(false);
+    auto* controlled = adapter.get();
+    auto backend =
+        MakeControlledBackend(tmp_->path(), nullptr, std::move(adapter));
+    ASSERT_TRUE(backend->Init());
+
+    AlignedBuffer source(4096), first(4096), second(4096);
+    source.Fill('F');
+    const DistributedFSDescriptor first_desc{ShardPath(0), 0, 4096, 4096, 0};
+    const DistributedFSDescriptor second_desc{ShardPath(0), 4096, 4096, 4096,
+                                              0};
+    const auto writes = backend->BatchWrite(
+        {{"first", first_desc, {{source.data(), source.size()}}},
+         {"second", second_desc, {{source.data(), source.size()}}}});
+    ASSERT_TRUE(writes[0]);
+    ASSERT_TRUE(writes[1]);
+    // The offset-zero reader blocks before calling the real read; the other
+    // reader fails first and must wait for that reader before reopening.
+    controlled->FailReadCall(1);
+    auto first_read = std::async(std::launch::async, [&] {
+        return backend->BatchRead(
+            {{"first", first_desc, {{first.data(), first.size()}}}});
+    });
+    const bool first_entered = controlled->WaitForReads(1);
+    auto second_read = std::async(std::launch::async, [&] {
+        return backend->BatchRead(
+            {{"second", second_desc, {{second.data(), second.size()}}}});
+    });
+    const bool failure_observed = controlled->WaitForReadFailure();
+    const auto repair_status =
+        second_read.wait_for(std::chrono::milliseconds(50));
+    const int closes_before_release = controlled->CloseCallCount();
+    controlled->ReleaseReads();
+
+    EXPECT_TRUE(first_entered);
+    EXPECT_TRUE(failure_observed);
+    EXPECT_EQ(repair_status, std::future_status::timeout);
+    EXPECT_EQ(closes_before_release, 0);
+    EXPECT_TRUE(first_read.get()[0]);
+    EXPECT_TRUE(second_read.get()[0]);
+    EXPECT_FALSE(controlled->ClosedWhileReading());
+    EXPECT_EQ(controlled->OpenCallCount(), 2);
+    EXPECT_EQ(std::memcmp(source.data(), first.data(), source.size()), 0);
+    EXPECT_EQ(std::memcmp(source.data(), second.data(), source.size()), 0);
 }
 
 TEST_F(DfsBackendTest, WriteReopensStaleDescriptorAndSucceeds) {
@@ -2561,8 +2776,8 @@ TEST_F(DfsBackendTest, ConcurrentWritesWithReopenPreserveData) {
     constexpr int kThreads = 8;
     constexpr int64_t kBlock = 4096;
     // One thread's write fails exactly once and must recover via a single
-    // reopen. Because all shard I/O is serialized by the per-shard mutex, the
-    // close+reopen cannot race the other threads' concurrent writes.
+    // reopen. Shard writes and reopen are exclusive, so close+reopen cannot
+    // race the other threads' writes.
     controlled->FailWriteAtOffsetOnce(3 * kBlock);
 
     std::vector<std::unique_ptr<AlignedBuffer>> buffers(kThreads);
@@ -2818,6 +3033,308 @@ TEST(DfsStorageFactoryTest, CreatesDistributedBackendWithPosixAdapter) {
     ASSERT_TRUE(backend.has_value());
     ASSERT_NE(*backend, nullptr);
     EXPECT_TRUE((*backend)->Init().has_value());
+}
+
+// ---------------------------------------------------------------------------
+// Parallel BatchRead (MOONCAKE_DFS_READ_THREADS > 1). These build a backend
+// after setting the env so Init() picks up the worker pool; EnvGuard restores
+// MOONCAKE_DFS_READ_THREADS afterwards. Buffers use deterministic fills (no
+// RNG) so failures are reproducible.
+// ---------------------------------------------------------------------------
+namespace {
+
+std::string ParallelShardPath(const TempDir& tmp, int shard_idx,
+                              int shard_count) {
+    return tmp.file("dfs_shard_" +
+                    ShardAllocator::FormatShardIdx(shard_idx, shard_count) +
+                    ".data");
+}
+
+// Builds a POSIX DFS backend honoring the current MOONCAKE_DFS_READ_THREADS.
+// Shards are preallocated because the backend only opens prepared shards.
+std::unique_ptr<DistributedStorageBackend> MakePosixBackend(const TempDir& tmp,
+                                                            int shard_count) {
+    FileStorageConfig file_config;
+    file_config.storage_backend_type = StorageBackendType::kDistributed;
+    file_config.storage_filepath = tmp.path();
+
+    DistributedStorageConfig dcfg;
+    dcfg.fsdir = tmp.path();
+    dcfg.fs_adapter_type = "posix";
+    dcfg.shard_count = shard_count;
+    dcfg.shard_capacity = 64 * 1024 * 1024;
+    dcfg.alignment = 4096;
+
+    PosixFsAdapter adapter;
+    if (!adapter.Init(tmp.path())) return nullptr;
+    for (int i = 0; i < shard_count; ++i) {
+        if (!adapter.PreallocateFile(ParallelShardPath(tmp, i, shard_count),
+                                     dcfg.shard_capacity)) {
+            return nullptr;
+        }
+    }
+
+    auto backend = std::make_unique<DistributedStorageBackend>(
+        file_config, dcfg, std::make_unique<PosixFsAdapter>());
+    if (!backend->Init().has_value()) return nullptr;
+    return backend;
+}
+
+constexpr int kParallelObjectSize = 4096;
+
+struct StripedDataset {
+    std::vector<std::unique_ptr<AlignedBuffer>> src;
+    std::vector<DfsWriteRequest> writes;
+};
+
+// Writes `n` objects striped across shards, each filled with a distinct byte.
+bool WriteStriped(DistributedStorageBackend& backend, const TempDir& tmp,
+                  int shard_count, int n, StripedDataset& data) {
+    for (int i = 0; i < n; ++i) {
+        auto buffer = std::make_unique<AlignedBuffer>(kParallelObjectSize);
+        if (!buffer->data()) return false;
+        buffer->Fill(static_cast<char>('A' + (i % 26)));
+        const int shard = i % shard_count;
+        const uint64_t offset =
+            static_cast<uint64_t>(i / shard_count) * kParallelObjectSize;
+        data.writes.push_back(
+            {"k" + std::to_string(i),
+             {ParallelShardPath(tmp, shard, shard_count), offset,
+              kParallelObjectSize, kParallelObjectSize, shard},
+             {{buffer->data(), kParallelObjectSize}}});
+        data.src.push_back(std::move(buffer));
+    }
+    for (const auto& result : backend.BatchWrite(data.writes)) {
+        if (!result) return false;
+    }
+    return true;
+}
+
+// Reads objects [begin, begin + count) in one BatchRead and returns how many
+// failed or came back with the wrong content. Safe to call from any thread.
+int ReadAndCountMismatches(DistributedStorageBackend& backend,
+                           const StripedDataset& data, int begin, int count) {
+    std::vector<std::unique_ptr<AlignedBuffer>> dst;
+    std::vector<DfsReadRequest> reads;
+    for (int i = begin; i < begin + count; ++i) {
+        dst.push_back(std::make_unique<AlignedBuffer>(kParallelObjectSize));
+        if (!dst.back()->data()) return count;
+        reads.push_back({data.writes[i].key,
+                         data.writes[i].descriptor,
+                         {{dst.back()->data(), kParallelObjectSize}}});
+    }
+    auto results = backend.BatchRead(reads);
+    if (results.size() != static_cast<size_t>(count)) return count;
+    int mismatches = 0;
+    for (int j = 0; j < count; ++j) {
+        if (!results[j] ||
+            std::memcmp(dst[j]->data(), data.src[begin + j]->data(),
+                        kParallelObjectSize) != 0) {
+            ++mismatches;
+        }
+    }
+    return mismatches;
+}
+
+}  // namespace
+
+// Reads must return the same per-index result and content with and without the
+// pool. Thread count 1 pins the serial path, which posix no longer uses by
+// default. Data is spread across shards so the pool uses several fds.
+TEST(DfsBackendParallelTest, MatchesSerialAndPreservesOrder) {
+    for (const char* threads : {"1", "8"}) {
+        SCOPED_TRACE(std::string("MOONCAKE_DFS_READ_THREADS=") + threads);
+        EnvGuard env;
+        ConfigurePosixDfs(env);
+        env.Set("MOONCAKE_DFS_READ_THREADS", threads);
+
+        TempDir tmp("dfs_parallel_order");
+        constexpr int kShardCount = 8;
+        constexpr int kN = 256;
+        auto backend = MakePosixBackend(tmp, kShardCount);
+        ASSERT_NE(backend, nullptr);
+        StripedDataset data;
+        ASSERT_TRUE(WriteStriped(*backend, tmp, kShardCount, kN, data));
+        EXPECT_EQ(ReadAndCountMismatches(*backend, data, 0, kN), 0);
+    }
+}
+
+// Under concurrency the per-index error mapping must stay intact. Invalid
+// descriptors are used (not call-count injection) because BatchRead validates
+// each request independently, so the failing index is deterministic even when
+// requests run on different threads.
+TEST(DfsBackendParallelTest, MapsPerIndexErrorsByDescriptor) {
+    EnvGuard env;
+    ConfigurePosixDfs(env);
+    env.Set("MOONCAKE_DFS_READ_THREADS", "8");
+
+    TempDir tmp("dfs_parallel_errors");
+    constexpr int kShardCount = 4;
+    auto backend = MakePosixBackend(tmp, kShardCount);
+    ASSERT_NE(backend, nullptr);
+
+    constexpr int kSize = 4096;
+    AlignedBuffer payload(kSize);
+    ASSERT_NE(payload.data(), nullptr);
+    payload.Fill('V');
+    const DistributedFSDescriptor good_desc{
+        ParallelShardPath(tmp, 0, kShardCount), 0, kSize, kSize, 0};
+    auto w =
+        backend->BatchWrite({{"valid", good_desc, {{payload.data(), kSize}}}});
+    ASSERT_EQ(w.size(), 1u);
+    ASSERT_TRUE(w[0].has_value());
+
+    // Index layout: 0 ok, 1 bad shard_idx, 2 ok, 3 path mismatch,
+    // 4 unaligned offset, 5 ok.
+    const DistributedFSDescriptor bad_shard{
+        ParallelShardPath(tmp, 0, kShardCount), 0, kSize, kSize, 999};
+    const DistributedFSDescriptor bad_path{tmp.file("nonexistent.data"), 0,
+                                           kSize, kSize, 0};
+    const DistributedFSDescriptor bad_align{
+        ParallelShardPath(tmp, 0, kShardCount), 1, kSize, kSize, 0};
+
+    std::vector<std::unique_ptr<AlignedBuffer>> out;
+    for (int i = 0; i < 6; ++i) {
+        out.push_back(std::make_unique<AlignedBuffer>(kSize));
+    }
+    std::vector<DfsReadRequest> reads{
+        {"ok0", good_desc, {{out[0]->data(), kSize}}},
+        {"bad_shard", bad_shard, {{out[1]->data(), kSize}}},
+        {"ok2", good_desc, {{out[2]->data(), kSize}}},
+        {"bad_path", bad_path, {{out[3]->data(), kSize}}},
+        {"bad_align", bad_align, {{out[4]->data(), kSize}}},
+        {"ok5", good_desc, {{out[5]->data(), kSize}}},
+    };
+    auto r = backend->BatchRead(reads);
+    ASSERT_EQ(r.size(), 6u);
+    EXPECT_TRUE(r[0].has_value());
+    ASSERT_FALSE(r[1].has_value());
+    EXPECT_EQ(r[1].error(), ErrorCode::INVALID_PARAMS);
+    EXPECT_TRUE(r[2].has_value());
+    ASSERT_FALSE(r[3].has_value());
+    EXPECT_EQ(r[3].error(), ErrorCode::INVALID_PARAMS);
+    ASSERT_FALSE(r[4].has_value());
+    EXPECT_EQ(r[4].error(), ErrorCode::INVALID_PARAMS);
+    EXPECT_TRUE(r[5].has_value());
+    EXPECT_EQ(std::memcmp(out[0]->data(), payload.data(), kSize), 0);
+    EXPECT_EQ(std::memcmp(out[5]->data(), payload.data(), kSize), 0);
+}
+
+// Two requests may name one destination buffer. BatchRead keeps aliased
+// requests out of read coalescing, so both reach the fan-out as leaders and
+// would write that buffer from two threads. Only the serial loop orders them,
+// so the later request must win.
+TEST(DfsBackendParallelTest, AliasedDestinationsKeepRequestOrder) {
+    EnvGuard env;
+    ConfigurePosixDfs(env);
+    env.Set("MOONCAKE_DFS_READ_THREADS", "8");
+
+    TempDir tmp("dfs_parallel_alias");
+    constexpr int kShardCount = 4;
+    auto backend = MakePosixBackend(tmp, kShardCount);
+    ASSERT_NE(backend, nullptr);
+
+    constexpr int kSize = 4096;
+    AlignedBuffer first_payload(kSize), second_payload(kSize);
+    ASSERT_NE(first_payload.data(), nullptr);
+    ASSERT_NE(second_payload.data(), nullptr);
+    first_payload.Fill('A');
+    second_payload.Fill('B');
+    const DistributedFSDescriptor first_desc{
+        ParallelShardPath(tmp, 0, kShardCount), 0, kSize, kSize, 0};
+    const DistributedFSDescriptor second_desc{
+        ParallelShardPath(tmp, 0, kShardCount), kSize, kSize, kSize, 0};
+    auto w = backend->BatchWrite(
+        {{"first", first_desc, {{first_payload.data(), kSize}}},
+         {"second", second_desc, {{second_payload.data(), kSize}}}});
+    ASSERT_EQ(w.size(), 2u);
+    ASSERT_TRUE(w[0].has_value());
+    ASSERT_TRUE(w[1].has_value());
+
+    AlignedBuffer shared(kSize);
+    ASSERT_NE(shared.data(), nullptr);
+    std::vector<DfsReadRequest> reads{
+        {"first", first_desc, {{shared.data(), kSize}}},
+        {"second", second_desc, {{shared.data(), kSize}}},
+    };
+    auto r = backend->BatchRead(reads);
+    ASSERT_EQ(r.size(), 2u);
+    EXPECT_TRUE(r[0].has_value());
+    EXPECT_TRUE(r[1].has_value());
+    EXPECT_EQ(std::memcmp(shared.data(), second_payload.data(), kSize), 0);
+}
+
+// Empty and single-request batches must be handled even with the pool enabled
+// (n <= 1 falls back to the serial path).
+TEST(DfsBackendParallelTest, EmptyAndSingleRequestWithPoolEnabled) {
+    EnvGuard env;
+    ConfigurePosixDfs(env);
+    env.Set("MOONCAKE_DFS_READ_THREADS", "8");
+
+    TempDir tmp("dfs_parallel_edge");
+    constexpr int kShardCount = 2;
+    auto backend = MakePosixBackend(tmp, kShardCount);
+    ASSERT_NE(backend, nullptr);
+
+    EXPECT_TRUE(backend->BatchRead({}).empty());
+
+    constexpr int kSize = 4096;
+    AlignedBuffer payload(kSize);
+    ASSERT_NE(payload.data(), nullptr);
+    payload.Fill('X');
+    const DistributedFSDescriptor desc{ParallelShardPath(tmp, 1, kShardCount),
+                                       0, kSize, kSize, 1};
+    ASSERT_TRUE(
+        backend->BatchWrite({{"one", desc, {{payload.data(), kSize}}}})[0]
+            .has_value());
+
+    AlignedBuffer out(kSize);
+    ASSERT_NE(out.data(), nullptr);
+    auto r = backend->BatchRead({{"one", desc, {{out.data(), kSize}}}});
+    ASSERT_EQ(r.size(), 1u);
+    ASSERT_TRUE(r[0].has_value());
+    EXPECT_EQ(std::memcmp(out.data(), payload.data(), kSize), 0);
+}
+
+// Several threads calling BatchRead against a pool smaller than the caller
+// count. This is the shape that regressed before the calling thread began
+// draining the request cursor itself: the pool must not serialize independent
+// callers, and the shared cursor plus completion barrier must still hand every
+// caller exactly its own results.
+TEST(DfsBackendParallelTest, ConcurrentCallersWithSmallPool) {
+    EnvGuard env;
+    ConfigurePosixDfs(env);
+    env.Set("MOONCAKE_DFS_READ_THREADS", "2");  // deliberately < caller count
+
+    TempDir tmp("dfs_parallel_callers");
+    constexpr int kShardCount = 4;
+    auto backend = MakePosixBackend(tmp, kShardCount);
+    ASSERT_NE(backend, nullptr);
+
+    constexpr int kCallers = 8;
+    constexpr int kPerCaller = 16;
+    // Each caller reads a disjoint range, so a cross-caller mix-up shows up as
+    // a content mismatch.
+    StripedDataset data;
+    ASSERT_TRUE(
+        WriteStriped(*backend, tmp, kShardCount, kCallers * kPerCaller, data));
+
+    std::atomic<int> failures{0};
+    std::atomic<bool> start{false};
+    std::vector<std::thread> callers;
+    callers.reserve(kCallers);
+    for (int c = 0; c < kCallers; ++c) {
+        callers.emplace_back([&, c]() {
+            while (!start.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            failures += ReadAndCountMismatches(*backend, data, c * kPerCaller,
+                                               kPerCaller);
+        });
+    }
+    start.store(true, std::memory_order_release);
+    for (auto& t : callers) t.join();
+    EXPECT_EQ(failures.load(), 0);
 }
 
 }  // namespace mooncake::test

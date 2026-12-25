@@ -32,17 +32,21 @@ Under real workloads, Mooncake’s innovative architecture enables Kimi to handl
 
 <h2 id="updates">🔄 Updates</h2>
 
-<!-- Keep the seven most recent updates visible; archive older entries below. New PR/release dates use Asia/Shanghai (UTC+8). -->
+<!-- Keep the five most recent updates visible; archive older entries below. New PR/release dates use Asia/Shanghai (UTC+8). -->
 
+- **Dec 18, 2026**: [PyTorch 2.16](https://x.com/PyTorch/status/2132900852696269216) introduces Mooncake Transfer Engine as a backend for `torch.distributed._transport`, enabling one-sided tensor transfers for distributed workloads such as trainer-to-inference weight synchronization.
+- **Dec 11, 2026**: Cloudflare open-sourced [Infire](https://blog.cloudflare.com/open-sourcing-infire), a Rust-based LLM inference engine that leverages Mooncake Transfer Engine for GPU-to-GPU KV cache transfer over RDMA in PD-disaggregated serving.
+- **Nov 28, 2026**: vLLM added [Mooncake EP](https://github.com/vllm-project/vllm/pull/58375) as an all-to-all communication backend for expert-parallel MoE inference.
+- **Nov 25, 2026**: TorchTitan RL integrates Mooncake Transfer Engine for [trainer-to-rollout weight synchronization](https://github.com/pytorch/torchtitan/pull/5997) and Mooncake Store for cross-worker KV cache reuse in [vLLM](https://github.com/pytorch/torchtitan/pull/5727) and [SGLang](https://github.com/pytorch/torchtitan/pull/6027) rollouts.
 - **Nov 8, 2026**: [AMD ATOM integrated Mooncake](https://kvcache.ai/blog/atom-meets-mooncake/) for shared KV cache pooling and efficient KV transfer. In collaboration with NeuroSpark AI, the integration achieved over 95% prefix reuse and up to 2× higher throughput.
-- **Oct 10, 2026**: TensorRT-LLM merged a native [Mooncake Store connector](https://github.com/NVIDIA/TensorRT-LLM/pull/19171) into KVCMv2, enabling content-addressed KV cache pooling and prefix reuse across serving instances.
-- **Oct 6, 2026**: [TokenSpeed v0.1.1](https://github.com/lightseekorg/tokenspeed/releases/tag/v0.1.1) includes Mooncake Store as an L3 KV cache backend beneath its host cache, alongside Mooncake Transfer Engine support for PD and EPD disaggregation.
-- **Sept 17, 2026**: vLLM added [cross-encoder embedding reuse](https://github.com/vllm-project/vllm/pull/56242) through Mooncake Store, complementing its [encoder-cache transfer connector](https://github.com/vllm-project/vllm/pull/41567) for multimodal disaggregated serving. Both capabilities are included in [vLLM v0.31.0](https://github.com/vllm-project/vllm/releases/tag/v0.31.0).
-- **Aug 28, 2026**: LMDeploy merged [Mooncake Store support](https://github.com/InternLM/lmdeploy/pull/4903), enabling shared KV cache pooling and prefix reuse across PyTorch inference instances. Included in [LMDeploy v0.18.0](https://github.com/InternLM/lmdeploy/releases/tag/v0.18.0).
 
 <details>
 <summary>More</summary>
 
+- **Oct 10, 2026**: TensorRT-LLM merged a native [Mooncake Store connector](https://github.com/NVIDIA/TensorRT-LLM/pull/19171) into KVCMv2, enabling content-addressed KV cache pooling and prefix reuse across serving instances.
+- **Oct 6, 2026**: [TokenSpeed v0.1.1](https://github.com/lightseekorg/tokenspeed/releases/tag/v0.1.1) includes Mooncake Store as an L3 KV cache backend beneath its host cache, alongside Mooncake Transfer Engine support for PD and EPD disaggregation.
+- **Sept 17, 2026**: vLLM added [cross-encoder embedding reuse](https://github.com/vllm-project/vllm/pull/56242) through Mooncake Store, complementing its [encoder-cache transfer connector](https://github.com/vllm-project/vllm/pull/41567) for multimodal disaggregated serving. Both capabilities are included in [vLLM v0.31.0](https://github.com/vllm-project/vllm/releases/tag/v0.31.0).
+- **Aug 28, 2026**: LMDeploy merged [Mooncake Store support](https://github.com/InternLM/lmdeploy/pull/4903), enabling shared KV cache pooling and prefix reuse across PyTorch inference instances. Included in [LMDeploy v0.18.0](https://github.com/InternLM/lmdeploy/releases/tag/v0.18.0).
 - **Aug 24, 2026**: [AgentX / InferenceX v3](https://newsletter.semianalysis.com/p/agentx-inferencexv3-does-cuda-moat) highlights Mooncake's contributions to agentic inference workloads, including ROCm wheels, CI, and packaging improvements. [Mooncake optimization details](https://inferencex.semianalysis.com/agentx/optimizations/mooncake).
 - **Aug 20, 2026**: Mooncake is integrated into [Miles](https://github.com/radixark/miles) as a rollout data-transfer backend for the fragmented, heterogeneous data moving between rollout and training in disaggregated RL. Blogs: [KVCache.AI](https://kvcache.ai/blog/mooncake-rl-rollout-data-transfer/), [lmsys](https://www.lmsys.org/blog/2026-08-20-miles-mooncake-rollout-data-transfer).
 - **Aug 17, 2026**: Mooncake is integrated into [Speculators](https://github.com/vllm-project/speculators) as a distributed backend for multi-node online training, efficiently moves hidden-state between vLLM inference workers and Speculators trainers through RDMA, eliminating the need for massive hidden-state storage in offline training. [Benchmark on GB300 NVL72](https://x.com/mgoin_/status/2072785822231728363).
@@ -270,7 +274,7 @@ Mooncake connects inference engines, cache middleware, RL systems, and deploymen
 | --- | --- | --- | --- |
 | [SGLang](https://github.com/sgl-project/sglang) | TE, Store, EP/PG | PD/EPD transfer, HiCache, multimodal embedding caching, weight synchronization, and Elastic EP | [Integration guide](https://kvcache-ai.github.io/Mooncake/deployment/integrations/sglang/index.html), [Elastic EP](https://github.com/sgl-project/sglang/pull/10423) |
 | [vLLM](https://github.com/vllm-project/vllm) | TE, Store | PD transfer, shared KV pooling, encoder-cache transfer, and cross-encoder embedding reuse | [PD connector](https://docs.vllm.ai/en/latest/features/mooncake_connector_usage/), [Store connector](https://docs.vllm.ai/en/latest/features/mooncake_store_connector_usage/), [encoder connector](https://docs.vllm.ai/en/latest/features/mooncake_ec_connector_usage/) |
-| [TokenSpeed](https://github.com/lightseekorg/tokenspeed) | TE, Store | PD/EPD transfer and Store-backed L3 beneath the host KV cache | [Server configuration](https://github.com/lightseekorg/tokenspeed/blob/main/docs/configuration/server.md) |
+| [TokenSpeed](https://github.com/lightseekorg/tokenspeed) | TE, Store | PD/EPD transfer and Store-backed L3 beneath the host KV cache | [Integration guide](https://kvcache-ai.github.io/Mooncake/deployment/integrations/tokenspeed.html), [Server configuration](https://github.com/lightseekorg/tokenspeed/blob/main/docs/configuration/server.md) |
 | [TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM) | TE, Store | PD transfer and shared KV pooling through the KVCMv2 Store connector merged into main | [TE implementation](https://github.com/NVIDIA/TensorRT-LLM/tree/main/cpp/tensorrt_llm/executor/cache_transmission/mooncake_utils), [Store connector](https://github.com/NVIDIA/TensorRT-LLM/pull/19171) |
 | [LMDeploy](https://github.com/InternLM/lmdeploy) | TE, Store | PD transfer and cross-instance KV prefix reuse | [TE guide](https://kvcache-ai.github.io/Mooncake/deployment/integrations/lmdeploy.html), [Store connector](https://github.com/InternLM/lmdeploy/pull/4903) |
 | [vLLM-Ascend](https://github.com/vllm-project/vllm-ascend) | TE, Store | NPU PD transfer and KV pooling through AscendStoreConnector | [PD deployment](https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/tutorials/features/pd_disaggregation_mooncake_multi_node.md), [KV pool](https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/user_guide/feature_guide/kv_cache_pool_ascend_store.md) |
@@ -285,7 +289,7 @@ Mooncake connects inference engines, cache middleware, RL systems, and deploymen
 | [Infera](https://github.com/AMD-AGI/Infera) | TE via SGLang | PD disaggregation over Mooncake on ROCm | [1P1D example](https://github.com/AMD-AGI/Infera/blob/main/manual/examples/k8s_pd_1p1d_mooncake.md) |
 | [LMCache](https://github.com/LMCache/LMCache) | TE, Store | Remote KV storage, a native MP L2 adapter, and P2P cache sharing | [Store guide](https://docs.lmcache.ai/kv_cache/storage_backends/mooncake.html), [MP adapter](https://docs.lmcache.ai/mp/l2_storage.html#mooncake-store-mooncake-store-native-connector), [P2P backend](https://github.com/LMCache/LMCache/pull/4182) |
 | [FlexKV](https://github.com/taco-project/FlexKV) | TE, Store | Distributed cache reuse and a content-addressed REMOTE tier | [Distributed reuse](https://github.com/taco-project/FlexKV/blob/main/docs/dist_reuse/README_en.md), [Store backend](https://github.com/taco-project/FlexKV/pull/231) |
-| [Tair KVCache](https://github.com/alibaba/tair-kvcache) | Store | Mooncake Store as a data-storage backend for the KV Cache Manager | [Store backend](https://github.com/alibaba/tair-kvcache/blob/main/kv_cache_manager/data_storage/mooncake_backend.cc) |
+| [Tair KVCache](https://github.com/alibaba/tair-kvcache) | Store | Mooncake Store as a data-storage backend for the KV Cache Manager | [Store backend](https://github.com/alibaba/tair-kvcache/blob/main/src/master/data_storage/mooncake_backend.cc) |
 | [UCM](https://github.com/ModelEngine-Group/unified-cache-management) | Store | Shared KV store and PD transport for Ascend inference | [Store pipeline](https://ucm.readthedocs.io/en/latest/developer-guide/cache-configuration/mooncake/), [PD transport](https://ucm.readthedocs.io/en/latest/user-guide/capabilities/pd-disaggregation/distributed/) |
 | [Fluxon](https://github.com/Tele-AI/Fluxon) | Store | KV cache client backed by Mooncake Store | [Mooncake client](https://github.com/Tele-AI/Fluxon/blob/main/fluxon_py/kvclient/mooncake.py) |
 | [NIXL](https://github.com/ai-dynamo/nixl) | TE | Mooncake transport plugin for NIXL data movement | [Plugin guide](https://github.com/ai-dynamo/nixl/blob/main/src/plugins/mooncake/README.md) |
@@ -345,18 +349,6 @@ In addition to CUDA, Mooncake also supports other accelerator backends, along wi
 - [Build from Source](https://kvcache-ai.github.io/Mooncake/getting_started/build.html)
 - [Deployment Guide](https://kvcache-ai.github.io/Mooncake/deployment/mooncake-store-deployment-guide.html)
 
-To build one Transfer Engine and Store wheel per platform for GIL-enabled
-CPython 3.12 and newer, use CPython 3.12 and CMake 3.26 or newer.
-
-```bash
-uv build --wheel -Cwheel.py-api=cp312 -Ccmake.define.WITH_CONDUCTOR=OFF
-```
-
-The resulting wheel has the `cp312-abi3` tag. Builds that include the EP,
-Conductor or TENT Python extensions use the regular CPython-specific wheel.
-
-
-
 ### Skills for AI Assistants
 
 Mooncake ships a set of **built-in skills** under [`.claude/skills`](.claude/skills) — reusable, task-focused playbooks that an AI coding assistant (such as Claude Code) invokes automatically when your request matches, or that you can run as a slash command.
@@ -367,7 +359,7 @@ Mooncake ships a set of **built-in skills** under [`.claude/skills`](.claude/ski
 | Skill | Description |
 |-------|-------------|
 | `/mooncake-troubleshoot` | Diagnose Mooncake deployment and runtime issues (services, RDMA, env vars, logs). |
-| `/mooncake-ci-local` | Run pre-PR local validation via `scripts/run_ci_test.sh`. |
+| `/mooncake-ci-local` | Run the local checks from `.github/workflows/ci.yml` before opening a PR. |
 | `/mooncake-api` | Work with the Mooncake Store, Transfer Engine, and EP/Backend Python APIs. |
 
 Install them without cloning the repository via the [Claude Code plugin marketplace](https://code.claude.com/docs/en/plugin-marketplaces):

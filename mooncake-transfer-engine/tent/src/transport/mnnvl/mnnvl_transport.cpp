@@ -38,7 +38,7 @@
 #define SYS_pidfd_getfd 438 /* since Linux 5.6 */
 #endif
 
-#include <cuda.h>
+#include "cuda_driver.h"
 #include <cuda_runtime.h>
 
 #include "cuda_memcpy_batch_compat.h"
@@ -58,10 +58,10 @@ static Status buildCUmemAllocationProp(CUmemAllocationHandleType handle_type,
     prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
     prop.requestedHandleTypes = handle_type;
     CUdevice device;
-    CHECK_CU(cuDeviceGet(&device, device_id));
+    CHECK_CU(MOONCAKE_CUDA_SYMBOL(cuDeviceGet)(&device, device_id));
     prop.location.id = device;
     int flag = 0;
-    CHECK_CU(cuDeviceGetAttribute(
+    CHECK_CU(MOONCAKE_CUDA_SYMBOL(cuDeviceGetAttribute)(
         &flag, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED,
         device));
     if (flag) prop.allocFlags.gpuDirectRDMACapable = 1;
@@ -70,8 +70,8 @@ static Status buildCUmemAllocationProp(CUmemAllocationHandleType handle_type,
 
 static Status roundGranularity(CUmemAllocationProp &prop, size_t &granularity,
                                size_t &size) {
-    CHECK_CU(cuMemGetAllocationGranularity(&granularity, &prop,
-                                           CU_MEM_ALLOC_GRANULARITY_MINIMUM));
+    CHECK_CU(MOONCAKE_CUDA_SYMBOL(cuMemGetAllocationGranularity)(
+        &granularity, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM));
     if (granularity == 0 || size > SIZE_MAX - (granularity - 1))
         return Status::InvalidArgument(
             "Invalid MNNVL allocation granularity or size" LOC_MARK);
@@ -100,7 +100,8 @@ static Status buildEgmAllocationProp(CUmemAllocationHandleType handle_type,
 static bool isEgmAllocation(CUmemGenericAllocationHandle handle,
                             CUmemAllocationHandleType handle_type) {
     CUmemAllocationProp prop = {};
-    if (cuMemGetAllocationPropertiesFromHandle(&prop, handle) != CUDA_SUCCESS)
+    if (MOONCAKE_CUDA_SYMBOL(cuMemGetAllocationPropertiesFromHandle)(
+            &prop, handle) != CUDA_SUCCESS)
         return false;
     return prop.location.type == CU_MEM_LOCATION_TYPE_HOST_NUMA &&
            (prop.requestedHandleTypes & handle_type);
@@ -167,7 +168,7 @@ static bool supportFabricMem() {
 
     for (int device_id = 0; device_id < num_devices; ++device_id) {
         int device_support_fabric_mem = 0;
-        auto result = cuDeviceGetAttribute(
+        auto result = MOONCAKE_CUDA_SYMBOL(cuDeviceGetAttribute)(
             &device_support_fabric_mem,
             CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED, device_id);
         if (result != CUDA_SUCCESS || !device_support_fabric_mem) {
@@ -182,7 +183,7 @@ namespace {
 
 struct RetainedAllocation {
     CUmemGenericAllocationHandle handle;
-    ~RetainedAllocation() { (void)cuMemRelease(handle); }
+    ~RetainedAllocation() { (void)MOONCAKE_CUDA_SYMBOL(cuMemRelease)(handle); }
 };
 
 // CUDA calls below must restore the submitting/polling thread's device on
@@ -193,7 +194,8 @@ class MnnvlDeviceGuard {
     explicit MnnvlDeviceGuard(int device) {
         error_ = cudaGetDevice(&saved_);
         if (error_ != cudaSuccess || device < 0 || saved_ == device) return;
-        if (cuCtxGetCurrent(&saved_context_) != CUDA_SUCCESS)
+        if (MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&saved_context_) !=
+            CUDA_SUCCESS)
             saved_context_ = nullptr;
         error_ = cudaSetDevice(device);
         restore_ = error_ == cudaSuccess;
@@ -201,7 +203,7 @@ class MnnvlDeviceGuard {
     ~MnnvlDeviceGuard() {
         if (!restore_) return;
         if (saved_context_) {
-            auto result = cuCtxSetCurrent(saved_context_);
+            auto result = MOONCAKE_CUDA_SYMBOL(cuCtxSetCurrent)(saved_context_);
             if (result == CUDA_SUCCESS) return;
             LOG(WARNING) << "MnnvlTransport: unable to restore caller CUDA "
                             "context, cuResult "
@@ -227,11 +229,11 @@ class MnnvlCompletionContextGuard {
             error_ = CUDA_ERROR_INVALID_CONTEXT;
             return;
         }
-        error_ = cuCtxGetCurrent(&saved_);
+        error_ = MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&saved_);
         if (error_ != CUDA_SUCCESS) return;
 #if CUDA_VERSION >= 12000
         unsigned long long id = 0;
-        error_ = cuCtxGetId(event.context, &id);
+        error_ = MOONCAKE_CUDA_SYMBOL(cuCtxGetId)(event.context, &id);
         if (error_ != CUDA_SUCCESS) return;
         if (id != event.context_id) {
             error_ = CUDA_ERROR_INVALID_CONTEXT;
@@ -239,11 +241,12 @@ class MnnvlCompletionContextGuard {
         }
 #endif
         if (saved_ == event.context) return;
-        error_ = cuCtxSetCurrent(event.context);
+        error_ = MOONCAKE_CUDA_SYMBOL(cuCtxSetCurrent)(event.context);
         restore_ = error_ == CUDA_SUCCESS;
     }
     ~MnnvlCompletionContextGuard() {
-        if (restore_ && cuCtxSetCurrent(saved_) != CUDA_SUCCESS)
+        if (restore_ &&
+            MOONCAKE_CUDA_SYMBOL(cuCtxSetCurrent)(saved_) != CUDA_SUCCESS)
             LOG(WARNING) << "MnnvlTransport: unable to restore caller CUDA "
                             "context after completion event cleanup";
     }
@@ -348,15 +351,16 @@ Status MnnvlCompletionEventPool::acquire(int device,
     MnnvlDeviceGuard guard(device);
     CHECK_CUDA(guard.error());
     MnnvlCompletionEvent owner;
-    CHECK_CU(cuCtxGetCurrent(&owner.context));
+    CHECK_CU(MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&owner.context));
     if (!owner.context) {
         CHECK_CUDA(cudaFree(nullptr));
-        CHECK_CU(cuCtxGetCurrent(&owner.context));
+        CHECK_CU(MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&owner.context));
     }
     if (!owner.context)
         return Status::InternalError("No current MNNVL completion context");
 #if CUDA_VERSION >= 12000
-    CHECK_CU(cuCtxGetId(owner.context, &owner.context_id));
+    CHECK_CU(
+        MOONCAKE_CUDA_SYMBOL(cuCtxGetId)(owner.context, &owner.context_id));
 #endif
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -403,7 +407,8 @@ void MnnvlCompletionEventPool::release(int device,
                     events.begin(), events.end(),
                     [](const MnnvlCompletionEvent &event) {
                         unsigned long long id = 0;
-                        const auto error = cuCtxGetId(event.context, &id);
+                        const auto error = MOONCAKE_CUDA_SYMBOL(cuCtxGetId)(
+                            event.context, &id);
                         // Other errors do not establish that the owner died.
                         return error == CUDA_ERROR_INVALID_CONTEXT ||
                                error == CUDA_ERROR_CONTEXT_IS_DESTROYED ||
@@ -453,7 +458,13 @@ MnnvlSubBatch::~MnnvlSubBatch() {
 MnnvlTransport::MnnvlTransport()
     : installed_(false), relocate_epoch_(nextRelocateEpoch()) {}
 
-MnnvlTransport::~MnnvlTransport() { uninstall(); }
+MnnvlTransport::~MnnvlTransport() {
+    // Drain copies before ending the GVA allocations' owner lifetime.
+    auto status = quiesce();
+    if (!status.ok()) LOG(WARNING) << status.ToString();
+    gva_allocations_.clear();
+    uninstall();
+}
 
 Status MnnvlTransport::install(std::string &local_segment_name,
                                std::shared_ptr<ControlService> metadata,
@@ -469,7 +480,13 @@ Status MnnvlTransport::install(std::string &local_segment_name,
     completion_pool_ = std::make_shared<MnnvlCompletionEventPool>(
         options_.completion_event_pool ? options_.completion_event_pool_capacity
                                        : 0);
-    if (!supportFabricMem()) {
+    auto handle_type_str = conf->get("transports/nvlink/handle_type", "fabric");
+    handle_type_ = handle_type_str == "fabric"
+                       ? CU_MEM_HANDLE_TYPE_FABRIC
+                       : CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+    // Same-host POSIX-FD VMM sharing does not require a FABRIC-capable GPU.
+    // parseMnnvlConfig already rejects POSIX-FD handles in strict mode.
+    if (handle_type_ == CU_MEM_HANDLE_TYPE_FABRIC && !supportFabricMem()) {
         return Status::InvalidArgument(
             "CUDA Fabric handle type not supported " LOC_MARK);
     }
@@ -493,12 +510,6 @@ Status MnnvlTransport::install(std::string &local_segment_name,
     if (Platform::getLoader().type() != "cpu") caps.gpu_to_gpu = true;
 
     supported_ = true;
-    auto handle_type_str =
-        conf_->get("transports/nvlink/handle_type", "fabric");
-    if (handle_type_str == "fabric")
-        handle_type_ = CU_MEM_HANDLE_TYPE_FABRIC;
-    else
-        handle_type_ = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
     host_register_ = conf_->get("transports/nvlink/host_register", true);
     egm_enabled_ = options_.egm_enabled;
     egm_strict_ = conf_->get("transports/mnnvl/egm_strict", false);
@@ -526,10 +537,11 @@ Status MnnvlTransport::install(std::string &local_segment_name,
             CUmemAllocationProp prop = {};
             CHECK_STATUS(buildEgmAllocationProp(handle_type_, prop, node));
             CUmemGenericAllocationHandle allocation;
-            CHECK_CU(cuMemCreate(&allocation, granularity, &prop, 0));
+            CHECK_CU(MOONCAKE_CUDA_SYMBOL(cuMemCreate)(&allocation, granularity,
+                                                       &prop, 0));
             CUmemFabricHandle exported;
-            auto result = cuMemExportToShareableHandle(&exported, allocation,
-                                                       handle_type_, 0);
+            auto result = MOONCAKE_CUDA_SYMBOL(cuMemExportToShareableHandle)(
+                &exported, allocation, handle_type_, 0);
             LocalAllocation probe{nullptr, granularity, allocation, false};
             auto released = releaseLocalAllocation(probe);
             if (!released.ok()) {
@@ -566,6 +578,12 @@ Status MnnvlTransport::install(std::string &local_segment_name,
 
 Status MnnvlTransport::uninstall() {
     if (installed_) {
+        {
+            std::lock_guard<std::mutex> lock(allocate_mutex_);
+            if (!gva_allocations_.empty())
+                return Status::InvalidArgument(
+                    "Free GVA allocations before uninstall" LOC_MARK);
+        }
         CHECK_STATUS(quiesce());
         {
             std::lock_guard<std::mutex> lock(registration_mutex_);
@@ -581,9 +599,10 @@ Status MnnvlTransport::uninstall() {
         RWSpinlock::WriteGuard guard(relocate_lock_);
         for (auto &segment : relocate_map_) {
             for (auto &entry : segment.second)
-                releaseImportedEntry(entry.second);
+                CHECK_STATUS(releaseImportedEntry(entry.second));
         }
-        for (auto &entry : retired_entries_) releaseImportedEntry(entry);
+        for (auto &entry : retired_entries_)
+            CHECK_STATUS(releaseImportedEntry(entry));
         relocate_map_.clear();
         retired_entries_.clear();
         // Invalidate every thread's cached copy of the cleared mappings.
@@ -861,7 +880,8 @@ void MnnvlTransport::startTransfer(std::vector<MnnvlTask *> &tasks,
     err = cudaMemcpyBatchAsyncCompat(dsts.data(), srcs.data(), sizes.data(),
                                      srcs.size(), &attr, &attrs_idx, 1,
                                      &fail_idx, stream);
-    if (err != cudaSuccess && fail_idx < tasks.size()) {
+    if (err != cudaSuccess && err != cudaErrorCallRequiresNewerDriver &&
+        fail_idx < tasks.size()) {
         LOG(ERROR) << "MnnvlTransport::startTransfer internal error: "
                    << "cudaMemcpyBatchAsync failed at task index " << fail_idx
                    << " (src=" << srcs[fail_idx] << ", dst=" << dsts[fail_idx]
@@ -869,16 +889,21 @@ void MnnvlTransport::startTransfer(std::vector<MnnvlTask *> &tasks,
                    << "): " << cudaGetErrorString(err);
     }
 #else
-    err = cudaSuccess;
-    for (size_t i = 0; i < tasks.size(); ++i) {
-        auto single_err = cudaMemcpyAsync(dsts[i], srcs[i], sizes[i],
-                                          cudaMemcpyDefault, stream);
-        if (single_err != cudaSuccess) {
-            err = single_err;
-            break;
+    err = cudaErrorCallRequiresNewerDriver;
+#endif
+
+    // A runtime can expose batch memcpy while the installed driver cannot
+    // execute it. Mirror NVLink's fallback on the same ordered stream. Other
+    // errors may follow a partially accepted batch and must not replay copies.
+    if (err == cudaErrorCallRequiresNewerDriver) {
+        (void)cudaGetLastError();
+        err = cudaSuccess;
+        for (size_t i = 0; i < tasks.size(); ++i) {
+            err = cudaMemcpyAsync(dsts[i], srcs[i], sizes[i], cudaMemcpyDefault,
+                                  stream);
+            if (err != cudaSuccess) break;
         }
     }
-#endif
 
     if (err == cudaSuccess) {
         err = cudaEventRecord(completion.event, stream);
@@ -960,10 +985,10 @@ Status MnnvlTransport::getTransferStatus(SubBatchRef batch, int task_id,
 
 Status MnnvlTransport::ensureCudaContext() {
     CUcontext context = nullptr;
-    auto result = cuCtxGetCurrent(&context);
+    auto result = MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&context);
     if (result == CUDA_ERROR_NOT_INITIALIZED) {
-        CHECK_CU(cuInit(0));
-        result = cuCtxGetCurrent(&context);
+        CHECK_CU(MOONCAKE_CUDA_SYMBOL(cuInit)(0));
+        result = MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&context);
     }
     CHECK_CU(result);
     // Keep an application-supplied context rather than replacing it with
@@ -974,7 +999,7 @@ Status MnnvlTransport::ensureCudaContext() {
     CHECK_CUDA(cudaGetDevice(&device));
     CHECK_CUDA(cudaSetDevice(device));
     CHECK_CUDA(cudaFree(nullptr));
-    CHECK_CU(cuCtxGetCurrent(&context));
+    CHECK_CU(MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&context));
     if (!context)
         return Status::InternalError("No current MNNVL CUDA context" LOC_MARK);
     return Status::OK();
@@ -987,6 +1012,20 @@ Status MnnvlTransport::getLocalAllocationRange(uint64_t address, size_t length,
     if (!address || !length || length > UINT64_MAX - address)
         return Status::InvalidArgument("Invalid MNNVL buffer range" LOC_MARK);
     std::lock_guard<std::mutex> lock(allocate_mutex_);
+    for (const auto &entry : gva_allocations_) {
+        const auto &memory = *entry.second;
+        const auto allocation_base = memory.address();
+        if (!memory.mapped() || address < allocation_base ||
+            address - allocation_base >= memory.mappedSize())
+            continue;
+        const auto offset = address - allocation_base;
+        if (offset > memory.size() || length > memory.size() - offset)
+            return Status::InvalidArgument(
+                "MNNVL buffer exceeds its GVA allocation" LOC_MARK);
+        base = allocation_base;
+        size = memory.mappedSize();
+        return Status::OK();
+    }
     for (const auto &entry : allocate_set_) {
         const auto &allocation = entry.second;
         const auto allocation_base =
@@ -1005,6 +1044,59 @@ Status MnnvlTransport::getLocalAllocationRange(uint64_t address, size_t length,
     }
     // External allocations must still be checked through the CUDA query.
     return Status::OK();
+}
+
+namespace {
+
+Status collectMnnvlWaitEvents(Transport::SubBatchRef batch,
+                              std::vector<cudaEvent_t> *out_events) {
+    auto *mnnvl_batch = dynamic_cast<MnnvlSubBatch *>(batch);
+    if (!mnnvl_batch) {
+        return Status::InvalidArgument("Invalid MNNVL sub-batch" LOC_MARK);
+    }
+    std::lock_guard<std::mutex> lock(mnnvl_batch->mutex);
+    if (mnnvl_batch->task_list.empty()) {
+        return Status::InvalidArgument(
+            "Cannot wait on empty MNNVL sub-batch" LOC_MARK);
+    }
+    if (mnnvl_batch->completion_groups.empty()) {
+        return Status::InternalError(
+            "MNNVL sub-batch has no completion groups" LOC_MARK);
+    }
+    if (out_events) {
+        out_events->reserve(mnnvl_batch->completion_groups.size());
+    }
+    for (const auto &completion : mnnvl_batch->completion_groups) {
+        if (!completion || !completion->recorded || !completion->event) {
+            return Status::InternalError(
+                "MNNVL completion event is not recorded" LOC_MARK);
+        }
+        if (completion->result != cudaSuccess &&
+            completion->result != cudaErrorNotReady) {
+            return Status::InternalError(
+                std::string("MNNVL transfer failed: ") +
+                cudaGetErrorString(completion->result) + LOC_MARK);
+        }
+        if (out_events) {
+            out_events->push_back(completion->event);
+        }
+    }
+    return Status::OK();
+}
+
+}  // namespace
+
+Status MnnvlTransport::validateSubBatchStreamWait(SubBatchRef batch,
+                                                  void *stream) const {
+    CHECK_STATUS(collectMnnvlWaitEvents(batch, nullptr));
+    return validateCudaStreamForWait(static_cast<cudaStream_t>(stream));
+}
+
+Status MnnvlTransport::waitSubBatchOnStream(SubBatchRef batch, void *stream) {
+    std::vector<cudaEvent_t> events;
+    CHECK_STATUS(collectMnnvlWaitEvents(batch, &events));
+    return enqueueStreamWaitOnEvents(static_cast<cudaStream_t>(stream),
+                                     events.data(), events.size());
 }
 
 Status MnnvlTransport::addMemoryBuffer(BufferDesc &desc,
@@ -1048,8 +1140,8 @@ Status MnnvlTransport::addMemoryBuffer(BufferDesc &desc,
     if (options.perm == kLocalReadWrite) {
         if (!is_host) return Status::OK();
         CUmemGenericAllocationHandle local_handle;
-        if (cuMemRetainAllocationHandle(&local_handle, (void *)desc.addr) ==
-            CUDA_SUCCESS) {
+        if (MOONCAKE_CUDA_SYMBOL(cuMemRetainAllocationHandle)(
+                &local_handle, (void *)desc.addr) == CUDA_SUCCESS) {
             RetainedAllocation retained{local_handle};
             if (isEgmAllocation(local_handle, handle_type_))
                 return Status::OK();
@@ -1057,11 +1149,13 @@ Status MnnvlTransport::addMemoryBuffer(BufferDesc &desc,
         return pin_host();
     }
     CUmemGenericAllocationHandle handle;
-    auto result = cuMemRetainAllocationHandle(&handle, (void *)desc.addr);
+    auto result = MOONCAKE_CUDA_SYMBOL(cuMemRetainAllocationHandle)(
+        &handle, (void *)desc.addr);
     if (is_host) {
         bool egm = egm_enabled_ && result == CUDA_SUCCESS &&
                    isEgmAllocation(handle, handle_type_);
-        if (result == CUDA_SUCCESS && !egm) cuMemRelease(handle);
+        if (result == CUDA_SUCCESS && !egm)
+            MOONCAKE_CUDA_SYMBOL(cuMemRelease)(handle);
         if (!egm) {
             if (egm_strict_ && options.type == MNNVL) {
                 return Status::InvalidArgument(
@@ -1098,7 +1192,8 @@ Status MnnvlTransport::addMemoryBuffer(BufferDesc &desc,
     RetainedAllocation retained{handle};
     if (options_.require_fabric) {
         CUmemAllocationProp prop = {};
-        CHECK_CU(cuMemGetAllocationPropertiesFromHandle(&prop, handle));
+        CHECK_CU(MOONCAKE_CUDA_SYMBOL(cuMemGetAllocationPropertiesFromHandle)(
+            &prop, handle));
         if (!(prop.requestedHandleTypes & CU_MEM_HANDLE_TYPE_FABRIC)) {
             TentMetrics::instance().recordMnnvlEvent(
                 TentMetrics::MnnvlEvent::StrictFailure);
@@ -1113,8 +1208,8 @@ Status MnnvlTransport::addMemoryBuffer(BufferDesc &desc,
     size_t real_size = owned_size;
     result = CUDA_SUCCESS;
     if (!owned_base)
-        result = cuMemGetAddressRange(&real_base, &real_size,
-                                      (CUdeviceptr)desc.addr);
+        result = MOONCAKE_CUDA_SYMBOL(cuMemGetAddressRange)(
+            &real_base, &real_size, (CUdeviceptr)desc.addr);
     if (result != CUDA_SUCCESS || real_base == 0 || real_size == 0) {
         if (options_.require_fabric) {
             TentMetrics::instance().recordMnnvlEvent(
@@ -1147,15 +1242,15 @@ Status MnnvlTransport::addMemoryBuffer(BufferDesc &desc,
 
     int exported_fd = -1;
     if (handle_type_ == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) {
-        result =
-            cuMemExportToShareableHandle(&exported_fd, handle, handle_type_, 0);
+        result = MOONCAKE_CUDA_SYMBOL(cuMemExportToShareableHandle)(
+            &exported_fd, handle, handle_type_, 0);
         if (result == CUDA_SUCCESS)
             desc.mnnvl_handle =
                 std::to_string(getpid()) + "-" + std::to_string(exported_fd);
     } else {
         CUmemFabricHandle export_handle;
-        result = cuMemExportToShareableHandle(&export_handle, handle,
-                                              handle_type_, 0);
+        result = MOONCAKE_CUDA_SYMBOL(cuMemExportToShareableHandle)(
+            &export_handle, handle, handle_type_, 0);
         if (result == CUDA_SUCCESS)
             desc.mnnvl_handle =
                 serializeBinaryData(&export_handle, sizeof(CUmemFabricHandle));
@@ -1254,8 +1349,8 @@ Status MnnvlTransport::getEgmGranularity(int node, size_t &granularity) {
         return Status::InvalidArgument("Invalid EGM NUMA query" LOC_MARK);
     CUmemAllocationProp prop = {};
     CHECK_STATUS(buildEgmAllocationProp(handle_type_, prop, node));
-    CHECK_CU(cuMemGetAllocationGranularity(&granularity, &prop,
-                                           CU_MEM_ALLOC_GRANULARITY_MINIMUM));
+    CHECK_CU(MOONCAKE_CUDA_SYMBOL(cuMemGetAllocationGranularity)(
+        &granularity, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM));
     if (!granularity || (granularity & (granularity - 1)))
         return Status::InvalidArgument("Invalid EGM granularity" LOC_MARK);
     return Status::OK();
@@ -1265,13 +1360,47 @@ Status MnnvlTransport::allocateLocalMemory(void **addr, size_t size,
                                            MemoryOptions &options) {
     if (!addr)
         return Status::InvalidArgument("Null allocation output" LOC_MARK);
-    *addr = nullptr;
+    // A failed fixed-address allocation must preserve the caller's output.
+    if (!options.global_address) *addr = nullptr;
     if (!size) return Status::InvalidArgument("Empty allocation" LOC_MARK);
     LocationParser location(options.location);
     if (location.type() != "cuda" && location.type() != "cpu" &&
         options.location != kWildcardLocation)
         return Status::InvalidArgument(
             "Unsupported MNNVL allocation location" LOC_MARK);
+    if (options.global_address) {
+        const bool host = location.type() != "cuda";
+        if (!installed_ || (host && !egm_enabled_))
+            return Status::InvalidArgument(
+                "GVA requires CUDA or EGM memory" LOC_MARK);
+        CHECK_STATUS(ensureCudaContext());
+        CUmemAllocationProp properties{};
+        std::vector<CUmemAccessDesc> access;
+        CHECK_STATUS(CudaSharedMemory::allDeviceAccess(&access));
+        if (host) {
+            int numa = resolveEgmNumaNode(location);
+            CHECK_STATUS(
+                buildEgmAllocationProp(handle_type_, properties, numa));
+            CUmemAccessDesc cpu{};
+            cpu.location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA;
+            cpu.location.id = numa;
+            cpu.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+            access.push_back(cpu);
+        } else {
+            int device = location.index();
+            if (device < 0) CHECK_CUDA(cudaGetDevice(&device));
+            CHECK_STATUS(
+                buildCUmemAllocationProp(handle_type_, properties, device));
+        }
+        std::unique_ptr<CudaSharedMemory> memory;
+        CHECK_STATUS(CudaSharedMemory::create(properties, size, &memory));
+        CHECK_STATUS(memory->map(access, options.global_address));
+        void *result = (void *)memory->address();
+        std::lock_guard<std::mutex> lock(allocate_mutex_);
+        gva_allocations_[result] = std::move(memory);
+        *addr = result;
+        return Status::OK();
+    }
     bool is_host = location.type() != "cuda";
     if (is_host && !egm_enabled_) {
         if (egm_strict_)
@@ -1295,7 +1424,7 @@ Status MnnvlTransport::allocateLocalMemory(void **addr, size_t size,
 
     CUmemGenericAllocationHandle handle;
     void *ptr = nullptr;
-    auto result = cuMemCreate(&handle, size, &prop, 0);
+    auto result = MOONCAKE_CUDA_SYMBOL(cuMemCreate)(&handle, size, &prop, 0);
     if (result != CUDA_SUCCESS) {
         if (is_host && egm_strict_)
             return Status::InternalError(
@@ -1329,7 +1458,8 @@ Status MnnvlTransport::allocateLocalMemory(void **addr, size_t size,
             failed_allocations_.push_back(allocation);
         }
     };
-    result = cuMemAddressReserve((CUdeviceptr *)&ptr, size, granularity, 0, 0);
+    result = MOONCAKE_CUDA_SYMBOL(cuMemAddressReserve)((CUdeviceptr *)&ptr,
+                                                       size, granularity, 0, 0);
     if (result != CUDA_SUCCESS) {
         rollback();
         return Status::InternalError(
@@ -1338,7 +1468,8 @@ Status MnnvlTransport::allocateLocalMemory(void **addr, size_t size,
     }
 
     allocation.addr = ptr;
-    result = cuMemMap((CUdeviceptr)ptr, size, 0, handle, 0);
+    result =
+        MOONCAKE_CUDA_SYMBOL(cuMemMap)((CUdeviceptr)ptr, size, 0, handle, 0);
     if (result != CUDA_SUCCESS) {
         rollback();
         return Status::InternalError(std::string("cuMemMap: cuResult ") +
@@ -1368,8 +1499,8 @@ Status MnnvlTransport::allocateLocalMemory(void **addr, size_t size,
         accessDesc.push_back(host_access);
     }
 
-    result = cuMemSetAccess((CUdeviceptr)ptr, size, accessDesc.data(),
-                            accessDesc.size());
+    result = MOONCAKE_CUDA_SYMBOL(cuMemSetAccess)(
+        (CUdeviceptr)ptr, size, accessDesc.data(), accessDesc.size());
     if (result != CUDA_SUCCESS) {
         rollback();
         return Status::InternalError(std::string("cuMemSetAccess: cuResult ") +
@@ -1379,7 +1510,7 @@ Status MnnvlTransport::allocateLocalMemory(void **addr, size_t size,
     // The mapping holds its own reference to the physical allocation; drop
     // the creator reference so freeLocalMemory's unmap actually returns the
     // memory instead of leaking one reference per allocation.
-    result = cuMemRelease(handle);
+    result = MOONCAKE_CUDA_SYMBOL(cuMemRelease)(handle);
     if (result != CUDA_SUCCESS) {
         LOG(WARNING) << "MnnvlTransport: cuMemRelease after mapping failed: "
                      << result
@@ -1396,16 +1527,17 @@ Status MnnvlTransport::allocateLocalMemory(void **addr, size_t size,
 
 Status MnnvlTransport::releaseLocalAllocation(LocalAllocation &allocation) {
     if (allocation.mapped) {
-        CHECK_CU(cuMemUnmap((CUdeviceptr)allocation.addr, allocation.size));
+        CHECK_CU(MOONCAKE_CUDA_SYMBOL(cuMemUnmap)((CUdeviceptr)allocation.addr,
+                                                  allocation.size));
         allocation.mapped = false;
     }
     if (allocation.handle) {
-        CHECK_CU(cuMemRelease(allocation.handle));
+        CHECK_CU(MOONCAKE_CUDA_SYMBOL(cuMemRelease)(allocation.handle));
         allocation.handle = 0;
     }
     if (allocation.addr) {
-        CHECK_CU(
-            cuMemAddressFree((CUdeviceptr)allocation.addr, allocation.size));
+        CHECK_CU(MOONCAKE_CUDA_SYMBOL(cuMemAddressFree)(
+            (CUdeviceptr)allocation.addr, allocation.size));
         allocation.addr = nullptr;
     }
     return Status::OK();
@@ -1413,6 +1545,12 @@ Status MnnvlTransport::releaseLocalAllocation(LocalAllocation &allocation) {
 
 Status MnnvlTransport::freeLocalMemory(void *addr, size_t size) {
     std::lock_guard<std::mutex> lock(allocate_mutex_);
+    auto gva = gva_allocations_.find(addr);
+    if (gva != gva_allocations_.end()) {
+        CHECK_STATUS(gva->second->release());
+        gva_allocations_.erase(gva);
+        return Status::OK();
+    }
     auto it = allocate_set_.find(addr);
     if (it == allocate_set_.end()) {
         if (conf_ && conf_->get("transports/mnnvl/store_egm", false))
@@ -1424,45 +1562,6 @@ Status MnnvlTransport::freeLocalMemory(void *addr, size_t size) {
     CHECK_STATUS(releaseLocalAllocation(it->second));
     allocate_set_.erase(it);
     return Status::OK();
-}
-
-static std::pair<pid_t, int> parsePidFd(const std::string &handle_str) {
-    std::stringstream ss(handle_str);
-    std::string token;
-    std::vector<std::string> parts;
-
-    while (std::getline(ss, token, '-')) parts.push_back(token);
-    if (parts.size() != 2 || handle_str.empty() || handle_str.back() == '-' ||
-        parts[0].find_first_not_of("0123456789") != std::string::npos ||
-        parts[1].find_first_not_of("0123456789") != std::string::npos) {
-        throw std::runtime_error("Invalid mnnvl_handle format: " + handle_str);
-    }
-
-    size_t pid_end = 0, fd_end = 0;
-    int pid = std::stoi(parts[0], &pid_end);
-    int fd = std::stoi(parts[1], &fd_end);
-    if (pid <= 0 || fd < 0 || pid_end != parts[0].size() ||
-        fd_end != parts[1].size())
-        throw std::runtime_error("Invalid mnnvl_handle values: " + handle_str);
-    return {static_cast<pid_t>(pid), fd};
-}
-
-static int importFdFromProcess(pid_t pid, int remote_fd) {
-    int pidfd = syscall(SYS_pidfd_open, pid, 0);
-    if (pidfd < 0) {
-        perror("pidfd_open failed");
-        return -1;
-    }
-
-    int newfd = syscall(SYS_pidfd_getfd, pidfd, remote_fd, 0);
-    if (newfd < 0) {
-        perror("pidfd_getfd failed");
-        close(pidfd);
-        return -1;
-    }
-
-    close(pidfd);
-    return newfd;
 }
 
 // Legacy handles describe a whole allocation. Only subranges need an envelope.
@@ -1494,117 +1593,31 @@ static Status decodeMnnvlExport(const BufferDesc &buffer,
 }
 
 Status MnnvlTransport::importRemoteBuffer(const BufferDesc &buffer,
-                                          OpenedMnnvlEntry &entry) {
+                                          OpenedMnnvlEntry &entry,
+                                          bool fixed_address) {
     std::string raw_handle;
     uint64_t mapped_length, allocation_offset;
     CHECK_STATUS(decodeMnnvlExport(buffer, raw_handle, mapped_length,
                                    allocation_offset));
-    CUmemGenericAllocationHandle handle;
-    // A non-empty mnnvl_handle means the peer exported this buffer, whether
-    // it is device memory or EGM host memory.
-
-    // Do NOT switch to buffer.location's device index: that ordinal is the
-    // PEER's device index, relative to the peer's CUDA_VISIBLE_DEVICES. In
-    // the local process it may be an invalid ordinal, and even when
-    // numerically valid it may denote a different physical GPU. The driver
-    // calls below are device-agnostic: the VA mapping is process-wide and
-    // cuMemSetAccess grants read/write access to ALL local devices.
-    if (handle_type_ == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) {
-        std::pair<pid_t, int> pid_fd;
-        try {
-            pid_fd = parsePidFd(raw_handle);
-        } catch (const std::exception &e) {
-            return Status::InvalidArgument(
-                std::string("Malformed MNNVL handle: ") + e.what() + LOC_MARK);
-        }
-        int local_fd = importFdFromProcess(pid_fd.first, pid_fd.second);
-        if (local_fd < 0)
-            return Status::InternalError(
-                "Unable to import fd from remote process" LOC_MARK);
-        // For POSIX_FILE_DESCRIPTOR the driver takes the fd value itself
-        // (cast to void*), not a pointer to it; the export side is the one
-        // that takes a pointer. Passing &local_fd fails with
-        // CUDA_ERROR_UNKNOWN. The imported handle holds its own reference,
-        // so the fd is closed right away either way.
-        auto import_result = cuMemImportFromShareableHandle(
-            &handle, (void *)(uintptr_t)local_fd, handle_type_);
-        close(local_fd);
-        if (import_result != CUDA_SUCCESS) {
-            return Status::InternalError(
-                std::string("cuMemImportFromShareableHandle: cuResult ") +
-                std::to_string(import_result) + LOC_MARK);
-        }
-    } else {
-        if (raw_handle.size() != 2 * sizeof(CUmemFabricHandle))
-            return Status::InvalidArgument(
-                "Invalid peer MNNVL FABRIC handle length" LOC_MARK);
-        std::vector<unsigned char> output_buffer;
-        try {
-            deserializeBinaryData(raw_handle, output_buffer);
-        } catch (const std::exception &e) {
-            return Status::InvalidArgument(
-                std::string("Malformed MNNVL fabric handle: ") + e.what() +
-                LOC_MARK);
-        }
-        if (output_buffer.size() != sizeof(CUmemFabricHandle)) {
-            return Status::InternalError(
-                "Received MNNVL handle length incorrect" LOC_MARK);
-        }
-        CUmemFabricHandle export_handle;
-        memcpy(&export_handle, output_buffer.data(), sizeof(export_handle));
-        CHECK_CU(cuMemImportFromShareableHandle(&handle, &export_handle,
-                                                handle_type_));
-    }
-
-    void *mnnvl_addr = nullptr;
-    auto result =
-        cuMemAddressReserve((CUdeviceptr *)&mnnvl_addr, mapped_length, 0, 0, 0);
-    if (result != CUDA_SUCCESS) {
-        cuMemRelease(handle);
-        return Status::InternalError(
-            std::string("cuMemAddressReserve: cuResult ") +
-            std::to_string(result) + LOC_MARK);
-    }
-    result = cuMemMap((CUdeviceptr)mnnvl_addr, mapped_length, 0, handle, 0);
-    // The mapping holds its own reference to the allocation; drop the import
-    // reference either way so unmapping later really releases it.
-    cuMemRelease(handle);
-    if (result != CUDA_SUCCESS) {
-        cuMemAddressFree((CUdeviceptr)mnnvl_addr, mapped_length);
-        return Status::InternalError(std::string("cuMemMap: cuResult ") +
-                                     std::to_string(result) + LOC_MARK);
-    }
-
-    entry.mnnvl_addr = mnnvl_addr;
+    if (fixed_address && buffer.addr <= allocation_offset)
+        return Status::InvalidArgument(
+            "Invalid global allocation base" LOC_MARK);
+    const uint64_t requested_address =
+        fixed_address ? buffer.addr - allocation_offset : 0;
+    std::unique_ptr<CudaSharedMemory> memory;
+    CHECK_STATUS(CudaSharedMemory::importHandle(raw_handle, handle_type_,
+                                                mapped_length, &memory));
+    // Peer device ordinals are not local device ordinals. Grant access to all
+    // local devices without changing the caller's CUDA context.
+    std::vector<CUmemAccessDesc> access;
+    CHECK_STATUS(CudaSharedMemory::allDeviceAccess(&access));
+    CHECK_STATUS(memory->map(access, requested_address));
+    entry.mnnvl_addr = (void *)memory->address();
     entry.length = buffer.length;
-    entry.mapped_length = mapped_length;
+    entry.mapped_length = memory->mappedSize();
     entry.mapping_offset = allocation_offset;
     entry.mnnvl_handle = buffer.mnnvl_handle;
-
-    int device_count = 0;
-    auto cuda_err = cudaGetDeviceCount(&device_count);
-    if (cuda_err != cudaSuccess) {
-        releaseImportedEntry(entry);
-        return Status::InternalError(std::string("cudaGetDeviceCount: ") +
-                                     cudaGetErrorString(cuda_err) + LOC_MARK);
-    }
-    std::vector<CUmemAccessDesc> access_desc(device_count);
-    for (int device_id = 0; device_id < device_count; ++device_id) {
-        access_desc[device_id].location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-        access_desc[device_id].location.id = device_id;
-        access_desc[device_id].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    }
-    result = cuMemSetAccess((CUdeviceptr)mnnvl_addr, mapped_length,
-                            access_desc.data(), access_desc.size());
-    if (result != CUDA_SUCCESS) {
-        releaseImportedEntry(entry);
-        return Status::InternalError(std::string("cuMemSetAccess: cuResult ") +
-                                     std::to_string(result) + LOC_MARK);
-    }
-
-    int cuda_dev = -1;
-    if (cudaGetDevice(&cuda_dev) != cudaSuccess) cuda_dev = -1;
-    entry.cuda_id = cuda_dev;
+    entry.memory = std::move(memory);
     VLOG(1) << "MnnvlTransport: imported peer buffer location="
             << buffer.location << " bytes=" << buffer.length
             << " mapped_bytes=" << mapped_length
@@ -1614,25 +1627,20 @@ Status MnnvlTransport::importRemoteBuffer(const BufferDesc &buffer,
     return Status::OK();
 }
 
-void MnnvlTransport::releaseImportedEntry(const OpenedMnnvlEntry &entry) {
-    if (!entry.mnnvl_addr) return;
-    // Errors are only logged: this also runs at teardown, when the driver
-    // may already be shutting down.
-    auto result =
-        cuMemUnmap((CUdeviceptr)entry.mnnvl_addr, entry.mapped_length);
-    if (result != CUDA_SUCCESS)
-        VLOG(1) << "MnnvlTransport: cuMemUnmap of imported buffer "
-                << entry.mnnvl_addr << " failed: cuResult " << result;
-    result =
-        cuMemAddressFree((CUdeviceptr)entry.mnnvl_addr, entry.mapped_length);
-    if (result != CUDA_SUCCESS)
-        VLOG(1) << "MnnvlTransport: cuMemAddressFree of imported buffer "
-                << entry.mnnvl_addr << " failed: cuResult " << result;
+Status MnnvlTransport::releaseImportedEntry(const OpenedMnnvlEntry &entry) {
+    return entry.memory ? entry.memory->release() : Status::OK();
 }
 
 Status MnnvlTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
                                                    uint64_t length,
                                                    uint64_t target_id) {
+    return mapVmmMemory(dest_addr, length, target_id, false);
+}
+
+Status MnnvlTransport::mapVmmMemory(uint64_t &dest_addr, size_t length,
+                                    SegmentID target_id, bool fixed_address) {
+    if (fixed_address && !installed_)
+        return Status::InvalidArgument("MNNVL is not installed" LOC_MARK);
     if (dest_addr == 0 || length == 0 || length > UINT64_MAX - dest_addr)
         return Status::InvalidArgument("Invalid MNNVL target range" LOC_MARK);
 
@@ -1645,6 +1653,9 @@ Status MnnvlTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
     CHECK_STATUS(segment_manager.withCachedSegment(
         target_id, pin, [&](SegmentDesc *segment) {
             buffer = segment->findBuffer(dest_addr, length);
+            if (fixed_address && buffer && dest_addr != buffer->addr)
+                return Status::InvalidArgument(
+                    "Map the published region base" LOC_MARK);
             if (!buffer || buffer->mnnvl_handle.empty())
                 return Status::NeedsRefreshCache(
                     "Requested address is not in registered buffer" LOC_MARK);
@@ -1656,6 +1667,17 @@ Status MnnvlTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
                     "Peer buffer has no accessible MNNVL fabric export");
             return Status::OK();
         }));
+
+    auto relocate = [&](const OpenedMnnvlEntry &entry) -> Status {
+        const auto mapped_base =
+            (uint64_t)entry.mnnvl_addr + entry.mapping_offset;
+        if (fixed_address && mapped_base != buffer->addr)
+            return Status::InvalidArgument(
+                "Unmap the relocated region before mapping its global "
+                "address" LOC_MARK);
+        dest_addr = dest_addr - buffer->addr + mapped_base;
+        return Status::OK();
+    };
 
     // Lock-free fast path over a per-thread copy of relocate_map_. The cache
     // is shared by every transport on this thread; the process-unique epoch
@@ -1683,10 +1705,7 @@ Status MnnvlTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
         if (it != segment_it->second.end() &&
             it->second.length == buffer->length &&
             it->second.mnnvl_handle == buffer->mnnvl_handle) {
-            dest_addr = dest_addr - buffer->addr +
-                        (uint64_t)it->second.mnnvl_addr +
-                        it->second.mapping_offset;
-            return Status::OK();
+            return relocate(it->second);
         }
     }
 
@@ -1701,7 +1720,7 @@ Status MnnvlTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
     if (!reusable) {
         // Import first so a failure leaves the published mappings intact.
         OpenedMnnvlEntry mnnvl_entry;
-        CHECK_STATUS(importRemoteBuffer(*buffer, mnnvl_entry));
+        CHECK_STATUS(importRemoteBuffer(*buffer, mnnvl_entry, fixed_address));
         // Mappings overlapping this buffer were imported from a registration
         // the peer has since replaced. Retire rather than unmap them: copies
         // already queued may still target them.
@@ -1720,10 +1739,30 @@ Status MnnvlTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
         relocate_epoch_.store(nextRelocateEpoch(), std::memory_order_release);
     }
 
-    const auto &entry = entry_it->second;
-    dest_addr = dest_addr - buffer->addr + ((uint64_t)entry.mnnvl_addr) +
-                entry.mapping_offset;
     refresh_cache();
+    return relocate(entry_it->second);
+}
+
+Status MnnvlTransport::mapRemoteMemory(SegmentID peer, void *address,
+                                       size_t size) {
+    if (peer == LOCAL_SEGMENT_ID)
+        return Status::InvalidArgument("Expected a remote segment" LOC_MARK);
+    uint64_t value = (uint64_t)address;
+    return mapVmmMemory(value, size, peer, true);
+}
+
+Status MnnvlTransport::unmapRemoteMemory(SegmentID peer, void *address) {
+    CHECK_STATUS(quiesce());
+    RWSpinlock::WriteGuard guard(relocate_lock_);
+    auto remote = relocate_map_.find(peer);
+    if (remote == relocate_map_.end() ||
+        !remote->second.count((uint64_t)address))
+        return Status::InvalidArgument("VMM mapping does not exist" LOC_MARK);
+    auto region = remote->second.find((uint64_t)address);
+    CHECK_STATUS(releaseImportedEntry(region->second));
+    remote->second.erase(region);
+    if (remote->second.empty()) relocate_map_.erase(remote);
+    relocate_epoch_.store(nextRelocateEpoch(), std::memory_order_release);
     return Status::OK();
 }
 

@@ -179,6 +179,55 @@ Fixes:
 - Call `event.current_stream_wait()` or the returned `hook()` before consuming
   operation outputs.
 
+## GPU collectives between local GPUs do not use peer copies
+
+The legacy GPU collective worker stores chunks for peers on the same host
+directly through CUDA IPC mappings of their receive buffers (see Collectives in
+the [Mooncake PG design](../design/mooncake-backend-pg.md)). Each rank logs one
+`INFO` line per mapped peer, which `MC_LOG_LEVEL=WARNING` or `ERROR` hides:
+
+```text
+[PG] Collective chunks for same-host in-group rank <n> use peer copies
+```
+
+`MOONCAKE_PG_NVLINK_COPY` decides which peers are mapped. With `auto`, the
+default, only the peers whose GPUs this GPU reaches over NVLink are mapped: CUDA
+must report peer access and native atomics between the two GPUs. With `on`,
+every peer with peer access is mapped, PCIe-only ones included; use it only
+where CUDA peer-to-peer over PCIe is known to work. With `off`, the rank exports
+and maps nothing, so every chunk to and from it, its own pieces included, goes
+through Transfer Engine. Any other value fails the creation of the process
+group. Under `auto` and `on` the peer's GPU must also be visible to the rank's
+process (`CUDA_VISIBLE_DEVICES`), which it is not when a launcher gives each
+rank only its own GPU. Chunks for same-host peers that the policy leaves out go
+through Transfer Engine without a warning.
+
+When peer copies cannot be used, the affected chunks go through Transfer Engine
+and the rank logs a `[PG] Cannot ...` warning: one peer's chunks when its
+buffers cannot be mapped, every peer's when the rank cannot export its own.
+Transfer Engine logs the CUDA error of a failed IPC export or import in a
+`[P2P] ...` line. Common causes:
+
+- the kernel boot ID (`/proc/sys/kernel/random/boot_id`) is unreadable, so the
+  rank maps no peer; no `[P2P]` line accompanies it;
+- the ranks run in containers that do not share CUDA IPC, so the imports fail;
+- the receive buffers could not be exported for peer access.
+
+A rank keeps every import of a peer slot until shutdown, an import being the
+pair of receive buffers of one process, 32 MiB: those of processes that held the
+slot before, and those it could not use, such as one whose second buffer failed
+to map. Each holds the exporter's buffers allocated, so after two imports (up to
+64 MiB) the rank stops mapping the slot and logs once:
+
+```text
+[PG] Collective chunks for same-host in-group rank <n> use Transfer Engine from now on: 2 of its mappings are kept until shutdown
+```
+
+To compare against the Transfer Engine path, set `MOONCAKE_PG_NVLINK_COPY=off`
+on every rank before creating the process group. It does not affect the P2P
+route of the new GPU collective backend, which `MOONCAKE_PG_DISABLE_P2P_ROUTE`
+controls.
+
 ## P2P send/recv errors
 
 Mooncake PG's PyTorch P2P path currently supports single-tensor send/recv

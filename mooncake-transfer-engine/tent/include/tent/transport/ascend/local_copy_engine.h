@@ -27,6 +27,7 @@
 #include "tent/common/status.h"
 #include "tent/common/types.h"
 #include "tent/transport/ascend/hixl_engine.h"
+#include "ubdma_copy.h"
 
 namespace mooncake {
 namespace tent {
@@ -54,12 +55,14 @@ class LocalCopyEngine {
     // it actually serves, so creating six streams for every engine at install
     // would leave most of them unused.
     Status initialize(aclrtContext context, int32_t device_id,
-                      size_t local_engine_count);
+                      size_t local_engine_count,
+                      int32_t transfer_timeout_ms = 10000);
     void finalize();
-    void setTaskRunner(TaskRunner runner);
+    void setTaskRunner(TaskRunner runner, size_t worker_concurrency = 0);
 
     Status submit(bool write, const std::vector<HixlOpDesc>& ops, void*& req,
-                  std::vector<void*>& failed_handles);
+                  std::vector<void*>& failed_handles,
+                  bool uniform_kind = false);
 
     TransferStatusEnum poll(void* req);
     void release(void* req);
@@ -71,6 +74,8 @@ class LocalCopyEngine {
         // never land their completion write in the same cache line.
         void* host_flags = nullptr;
         size_t stream_count = 0;
+        bool use_ubdma = false;
+        std::vector<UbDmaSlotTarget> ubdma_targets;
         bool failed = false;
     };
 
@@ -82,9 +87,12 @@ class LocalCopyEngine {
 
        private:
         aclrtContext saved_{nullptr};
+        bool changed_{false};
         bool ok_{false};
     };
 
+    std::unique_ptr<Group> acquireGroupLocked();
+    void recycleGroupLocked(std::unique_ptr<Group> group);
     Status createStreamsLocked();
     void destroyStreamsLocked();
     bool issueGroupLocked(size_t stream_count,
@@ -99,9 +107,15 @@ class LocalCopyEngine {
     aclrtContext context_{nullptr};
     int32_t device_id_{-1};
     std::vector<aclrtStream> streams_;
+    std::unique_ptr<UbDmaCopyEngine> ubdma_engine_;
+    bool ubdma_probed_{false};
     void* device_one_{nullptr};
     std::unordered_map<void*, std::unique_ptr<Group>> groups_;
+    std::vector<std::unique_ptr<Group>> free_groups_;
+    uint64_t next_handle_id_{1};
     TaskRunner task_runner_;
+    size_t task_runner_concurrency_{0};
+    int32_t transfer_timeout_ms_{10000};
     bool initialized_{false};
 };
 

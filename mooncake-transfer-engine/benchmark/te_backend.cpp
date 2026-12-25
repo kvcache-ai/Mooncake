@@ -17,6 +17,7 @@
 #include <limits>
 
 #include "te_backend.h"
+#include "batch_submit.h"
 #include "utils.h"
 #include "split_output.h"
 #include "common.h"
@@ -239,8 +240,7 @@ static int parseIndex(const std::string& loc) {
 static void bindShmBufferToNode(void* addr, size_t size, int node) {
     if (!addr || size == 0) return;
 #ifdef __linux__
-    if (numa_available() < 0 || node < 0 ||
-        node >= numa_num_configured_nodes()) {
+    if (numa_available() < 0 || node < 0 || node > numa_max_node()) {
         LOG(WARNING) << "tebench: cannot pin shm buffer to cpu:" << node;
         firstTouchPages(addr, size);
         return;
@@ -398,7 +398,8 @@ static void* allocateHugepageOnNode(size_t size, int node) {
 static void freeMemoryPool(void* addr, size_t size) {
 #if defined(USE_CUDA) && defined(USE_MNNVL)
     CUmemGenericAllocationHandle handle;
-    auto result = cuMemRetainAllocationHandle(&handle, addr);
+    auto result =
+        MOONCAKE_CUDA_SYMBOL(cuMemRetainAllocationHandle)(&handle, addr);
     if (result == CUDA_SUCCESS) {
         mooncake::NvlinkTransport::freePinnedLocalMemory(addr);
         return;
@@ -425,7 +426,16 @@ int TEBenchRunner::allocateBuffers() {
     auto total_buffer_size = XferBenchConfig::total_buffer_size;
     const bool use_shm = engine_->getTransport("shm") != nullptr;
     if (XferBenchConfig::seg_type == "DRAM") {
-        int num_buffers = numa_num_configured_nodes();
+        // One buffer per NUMA node that has memory. Grace systems (GB200,
+        // GH200) expose many memory-less GPU nodes; binding to them fails
+        // mbind() with EINVAL and the target exits.
+        std::vector<int> mem_nodes;
+        std::string error;
+        if (!XferBenchConfig::resolveDramNumaNodes(mem_nodes, error)) {
+            LOG(ERROR) << "tebench: " << error;
+            return -1;
+        }
+        int num_buffers = static_cast<int>(mem_nodes.size());
         pinned_buffer_list_.resize(num_buffers, nullptr);
 #ifdef __linux__
         IsolatedLayout isolated{};
@@ -448,8 +458,11 @@ int TEBenchRunner::allocateBuffers() {
             dram_backing_ = DramBacking::kNuma;
 #endif
         }
+        uint64_t alloc_ns = 0, register_ns = 0;
         for (int i = 0; i < num_buffers; ++i) {
-            std::string location = "cpu:" + std::to_string(i);
+            const int node = mem_nodes[i];
+            std::string location = "cpu:" + std::to_string(node);
+            XferBenchTimer timer;
             if (dram_backing_ == DramBacking::kSharedMemory) {
                 mooncake::SharedMemoryOptions opt;
                 // Populate after pinning; MAP_POPULATE here would first-touch
@@ -464,28 +477,28 @@ int TEBenchRunner::allocateBuffers() {
                     engine_->allocateSharedMemory(total_buffer_size, opt);
                 if (pinned_buffer_list_[i]) {
                     bindShmBufferToNode(pinned_buffer_list_[i],
-                                        total_buffer_size, i);
+                                        total_buffer_size, node);
                     location = cpuLocationFromPages(pinned_buffer_list_[i],
-                                                    total_buffer_size, i);
+                                                    total_buffer_size, node);
                 }
             } else if (dram_backing_ == DramBacking::kMmap) {
                 pinned_buffer_list_[i] =
-                    allocateHugepageOnNode(total_buffer_size, i);
+                    allocateHugepageOnNode(total_buffer_size, node);
                 if (pinned_buffer_list_[i]) {
                     location = cpuLocationFromPages(pinned_buffer_list_[i],
-                                                    total_buffer_size, i);
+                                                    total_buffer_size, node);
                 }
             } else {
 #ifdef __linux__
                 pinned_buffer_list_[i] =
-                    allocateDramOnNode(total_buffer_size, i, isolated);
+                    allocateDramOnNode(total_buffer_size, node, isolated);
 #else
                 pinned_buffer_list_[i] =
-                    allocateDramOnNode(total_buffer_size, i);
+                    allocateDramOnNode(total_buffer_size, node);
 #endif
                 if (pinned_buffer_list_[i]) {
                     location = cpuLocationFromPages(pinned_buffer_list_[i],
-                                                    total_buffer_size, i);
+                                                    total_buffer_size, node);
                 }
             }
             if (!pinned_buffer_list_[i]) return -1;
@@ -494,12 +507,16 @@ int TEBenchRunner::allocateBuffers() {
                            << i;
                 return -1;
             }
+            alloc_ns += timer.lap_ns();
             if (engine_->registerLocalMemory(pinned_buffer_list_[i],
                                              total_buffer_size, location)) {
                 LOG(ERROR) << "Failed to register DRAM buffer " << i;
                 return -1;
             }
+            register_ns += timer.lap_ns();
         }
+        recordColdPhaseNs("alloc_us", alloc_ns);
+        recordColdPhaseNs("register_us", register_ns);
         if (use_shm) {
             LOG(INFO) << "tebench: DRAM buffers allocated from "
                       << (XferBenchConfig::use_hugepage ? "hugetlbfs"
@@ -535,19 +552,25 @@ int TEBenchRunner::allocateBuffers() {
                 << gpu_count << ")";
         }
         pinned_buffer_list_.resize(num_buffers, nullptr);
+        uint64_t alloc_ns = 0, register_ns = 0;
         for (int i = 0; i < num_buffers; ++i) {
             int gpu_id = start_gpu + i;
             auto location = std::string(GPU_PREFIX) + std::to_string(gpu_id);
+            XferBenchTimer timer;
             pinned_buffer_list_[i] =
                 allocateMemoryPool(total_buffer_size, gpu_id, true);
             if (!pinned_buffer_list_[i]) return -1;
+            alloc_ns += timer.lap_ns();
             if (engine_->registerLocalMemory(pinned_buffer_list_[i],
                                              total_buffer_size, location)) {
                 LOG(ERROR) << "Failed to register VRAM buffer on GPU "
                            << gpu_id;
                 return -1;
             }
+            register_ns += timer.lap_ns();
         }
+        recordColdPhaseNs("alloc_us", alloc_ns);
+        recordColdPhaseNs("register_us", register_ns);
 #endif
     } else {
         LOG(ERROR) << "--seg_type=" << XferBenchConfig::seg_type
@@ -572,12 +595,15 @@ int TEBenchRunner::freeBuffers() {
         return 0;
     }
     auto total_buffer_size = XferBenchConfig::total_buffer_size;
+    uint64_t unregister_ns = 0, free_ns = 0;
     for (size_t i = 0; i < pinned_buffer_list_.size(); ++i) {
         if (!pinned_buffer_list_[i]) continue;
+        XferBenchTimer timer;
         if (dram_backing_ == DramBacking::kSharedMemory) {
             engine_->freeSharedMemory(pinned_buffer_list_[i]);
         } else {
             engine_->unregisterLocalMemory(pinned_buffer_list_[i]);
+            unregister_ns += timer.lap_ns();
             if (dram_backing_ == DramBacking::kIsolatedMmap) {
 #ifdef __linux__
                 IsolatedLayout layout;
@@ -600,7 +626,10 @@ int TEBenchRunner::freeBuffers() {
                 freeMemoryPool(pinned_buffer_list_[i], total_buffer_size);
             }
         }
+        free_ns += timer.lap_ns();
     }
+    recordColdPhaseNs("unregister_us", unregister_ns);
+    recordColdPhaseNs("free_us", free_ns);
     pinned_buffer_list_.clear();
     dram_backing_ = DramBacking::kNone;
     mmap_guard_ = 0;
@@ -611,6 +640,7 @@ int TEBenchRunner::freeBuffers() {
 TEBenchRunner::TEBenchRunner() {
     // Disable auto-discovery when an explicit non-RDMA xport is requested
     // (e.g. flagcx, shm) so we can installTransport() ourselves below.
+    XferBenchTimer init_timer;
     bool auto_disc = XferBenchConfig::xport_type != "flagcx" &&
                      XferBenchConfig::xport_type != "shm" &&
                      XferBenchConfig::xport_type != "efa";
@@ -656,6 +686,7 @@ TEBenchRunner::TEBenchRunner() {
         LOG_ASSERT(xp) << "installTransport(efa) failed";
         LOG(INFO) << "tebench: EFA transport installed";
     }
+    recordColdPhaseNs("engine_init_us", init_timer.lap_ns());
     init_ok_ = (allocateBuffers() == 0);
     if (!init_ok_) {
         LOG(ERROR) << "TEBenchRunner initialization failed";
@@ -686,9 +717,15 @@ int TEBenchRunner::startInitiator(int num_threads) {
     }
     target_handles_.clear();
     target_infos_.clear();
+    XferBenchTimer open_timer;
     for (const auto& name : names) {
         SegmentID handle = engine_->openSegment(name);
         auto info = engine_->getMetadata()->getSegmentDescByID(handle);
+        if (!info || info->buffers.empty()) {
+            LOG(ERROR) << "Target segment " << name
+                       << " is unavailable or has no registered buffers";
+            return -1;
+        }
         std::sort(info->buffers.begin(), info->buffers.end(),
                   [](const TransferMetadata::BufferDesc& a,
                      const TransferMetadata::BufferDesc& b) {
@@ -697,6 +734,7 @@ int TEBenchRunner::startInitiator(int num_threads) {
         target_handles_.push_back(handle);
         target_infos_.push_back(std::move(info));
     }
+    recordColdPhaseNs("open_segment_us", open_timer.lap_ns());
     startWorkers(num_threads);
     return 0;
 }
@@ -773,7 +811,8 @@ double TEBenchRunner::runSingleTransfer(uint64_t local_addr, uint64_t target_id,
                                         uint64_t block_size,
                                         uint64_t batch_size, OpCode opcode,
                                         uint64_t deadline_ns,
-                                        IntentType intent_type) {
+                                        IntentType intent_type,
+                                        const uint64_t* block_offsets) {
     (void)deadline_ns;
     (void)intent_type;
     if (!running()) return -1.0;
@@ -782,21 +821,29 @@ double TEBenchRunner::runSingleTransfer(uint64_t local_addr, uint64_t target_id,
         std::vector<TransferRequest> requests;
         requests.reserve(end - begin);
         for (uint64_t i = begin; i < end; ++i) {
+            const uint64_t offset =
+                block_offsets ? block_offsets[i] : block_size * i;
             TransferRequest entry;
             entry.opcode =
                 opcode == READ ? TransferRequest::READ : TransferRequest::WRITE;
             entry.length = block_size;
-            entry.source = (void*)(local_addr + block_size * i);
+            entry.source = (void*)(local_addr + offset);
             entry.target_id = target_id;
-            entry.target_offset = target_addr + block_size * i;
+            entry.target_offset = target_addr + offset;
             requests.emplace_back(entry);
         }
         return requests;
     };
+    std::vector<uint8_t> states(batch_size);
+    mooncake::BatchTransferInfo info;
     auto parallel_result = engine_->tryParallelBatchTransfer(
-        target_id, batch_size, build, std::chrono::seconds(30));
+        target_id, batch_size, build,
+        std::chrono::steady_clock::now() + std::chrono::seconds(30), states,
+        &info);
     if (parallel_result) {
-        if (!parallel_result->ok()) {
+        if (!parallel_result->ok() ||
+            !info.allCompleted(states,
+                               mooncake::TransferStatusEnum::COMPLETED)) {
             // Ordinary free may defer cleanup while transport work still
             // owns the payload. Preserve the buffers until process exit.
             abandoned_batches_.fetch_add(1);
@@ -841,6 +888,7 @@ double TEBenchRunner::runSingleTransfer(uint64_t local_addr, uint64_t target_id,
     auto polled = waitForBatch(batch_id, overall_status, polls);
     if (!polled.ok()) return fail("Failed to poll transfer", polled);
     if (overall_status.s == TransferStatusEnum::COMPLETED) {
+        // End the transfer sample before split logging and batch cleanup.
         const uint64_t total_ns = timer.lap_ns(false);
         if (splitOutputEnabled()) {
             logSplitXfer({block_size, batch_size, splitWarmup(), submit_ns,
@@ -848,8 +896,7 @@ double TEBenchRunner::runSingleTransfer(uint64_t local_addr, uint64_t target_id,
         }
         auto released = releaseFinishedBatch(*engine_, batch_id);
         if (!released.ok()) return fail("Failed to free batch", released);
-        return static_cast<double>(parent_timer.lap_ns(false)) /
-               kNanosecondsPerMicrosecond;
+        return static_cast<double>(total_ns) / kNanosecondsPerMicrosecond;
     }
     if (overall_status.s == TransferStatusEnum::PENDING) {
         // Abandoned after a stop; waitForBatch() already counted it.

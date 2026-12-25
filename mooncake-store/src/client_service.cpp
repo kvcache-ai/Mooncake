@@ -5,7 +5,7 @@
 
 #include "ascii_string.h"
 #include "allocator.h"
-#include "segment.h"
+#include "segment/status.h"
 #include "nof/nof_runtime.h"
 
 #include <csignal>
@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
+#include <fstream>
 #include <future>
 #include <iomanip>
 #include <limits>
@@ -27,6 +28,8 @@
 #include <optional>
 #include <ranges>
 #include <span>
+#include <stdexcept>
+#include <string_view>
 #include <sched.h>
 #include <thread>
 #include <set>
@@ -40,12 +43,15 @@
 #include "transfer_task.h"
 #include "transport/transport.h"
 #include "config.h"
+#include "client_master_address.h"
 #include "ha/leadership/leader_coordinator_factory.h"
 #include "types.h"
 #include "client_buffer.h"
 #include "common/network.h"
+#include "common/prefix_matcher.h"
 #include "config/client_host_identity_config.h"
 #include "config/client_object_checksum_config.h"
+#include "remote_buffer_grouping.h"
 #include "replica_selection.h"
 #include "rpc_types.h"
 #include "local_hot_cache.h"
@@ -55,8 +61,12 @@
 #include "gpu_vendor/intra_nvlink.h"
 #endif
 #include "crc_checksum.h"
+#include "error.h"
 #include "config/client_numa_config.h"
+#include "config/shared_nvme_kv_config.h"
+#include "shared_nvme_kv_backend.h"
 #include "storage/distributed/distributed_storage_backend.h"
+#include "piece_put_validation.h"
 
 namespace mooncake {
 
@@ -65,9 +75,6 @@ std::optional<size_t> GetTransportRegistrationLimit(
     if (protocol == "efa" || protocol == "cxi") {
         return globalConfig().max_mr_size;
     }
-    if (protocol == "ub") {
-        return globalConfig().max_seg_size;
-    }
     return std::nullopt;
 }
 
@@ -75,6 +82,78 @@ namespace {
 
 constexpr size_t kObjectChecksumD2HChunkSize = 8 * 1024 * 1024;
 constexpr auto kInitialLeaderReadyTimeout = std::chrono::seconds(30);
+
+std::vector<RemoteBufferRange> QueryRemoteBufferRanges(
+    TransferEngine* transfer_engine, const std::string& endpoint) {
+    if (!transfer_engine) {
+        return {};
+    }
+    const SegmentHandle handle = transfer_engine->openSegment(endpoint);
+    if (handle == static_cast<SegmentHandle>(ERR_INVALID_ARGUMENT)) {
+        return {};
+    }
+    std::vector<SegmentBufferInfo> buffers;
+    if (transfer_engine->getSegmentBuffers(handle, buffers) != 0) {
+        return {};
+    }
+    return BuildDisjointRemoteBufferRanges(buffers);
+}
+
+// Partition a per-endpoint transfer group by remote registered buffer range
+// when a single Ascend endpoint hosts multiple disjoint buffers (e.g. a
+// multi-device standalone segment holder). Non-Ascend protocols, local-memcpy
+// targets, and single-buffer peers stay on the zero-copy fast path.
+template <typename Group, typename SubmitFn>
+void ForEachRemoteBufferSubGroup(TransferEngine* transfer_engine,
+                                 const TransferSubmitter* transfer_submitter,
+                                 std::string_view protocol,
+                                 const std::string& endpoint, Group& group,
+                                 SubmitFn&& submit_group) {
+    const size_t n = group.replicas.size();
+    if (n <= 1 || !ShouldPartitionRemoteBuffers(protocol) ||
+        (transfer_submitter &&
+         transfer_submitter->canUseLocalMemcpy(endpoint))) {
+        submit_group(group);
+        return;
+    }
+    const auto ranges = QueryRemoteBufferRanges(transfer_engine, endpoint);
+    if (ranges.empty()) {
+        submit_group(group);
+        return;
+    }
+    const size_t bucket_count = ranges.size() + 1;
+    std::vector<size_t> bucket_ids(n);
+    std::vector<size_t> counts(bucket_count, 0);
+    size_t non_empty_buckets = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const auto& bd =
+            group.replicas[i].get_memory_descriptor().buffer_descriptor;
+        const size_t b =
+            FindRemoteBufferBucket(ranges, bd.buffer_address_, bd.size_);
+        bucket_ids[i] = b;
+        if (counts[b]++ == 0) {
+            ++non_empty_buckets;
+        }
+    }
+    if (non_empty_buckets <= 1) {
+        submit_group(group);
+        return;
+    }
+    std::vector<Group> sub_groups(bucket_count);
+    for (size_t b = 0; b < bucket_count; ++b) {
+        if (counts[b] > 0) {
+            sub_groups[b].reserve(counts[b]);
+        }
+    }
+    for (size_t i = 0; i < n; ++i) {
+        sub_groups[bucket_ids[i]].appendFrom(group, i);
+    }
+    for (size_t b = 0; b < bucket_count; ++b) {
+        if (counts[b] > 0) {
+            submit_group(sub_groups[b]);
+        }
+    }
+}
 
 class ScopedObjectChecksumBuffer {
    public:
@@ -120,65 +199,25 @@ DefaultNofInitiatorFactoryForTestingSlot() {
     return factory;
 }
 
-struct ContiguousSliceRange {
-    void* ptr = nullptr;
-    size_t size = 0;
-};
-
-std::optional<ContiguousSliceRange> GetContiguousSliceRange(
-    std::span<const Slice> slices) {
-    if (slices.empty()) {
-        return std::nullopt;
-    }
-
-    uintptr_t expected_ptr = 0;
-    uintptr_t start_ptr = 0;
-    size_t total_size = 0;
-    for (size_t i = 0; i < slices.size(); ++i) {
-        const auto& slice = slices[i];
-        if (slice.ptr == nullptr) {
-            return std::nullopt;
-        }
-
-        const auto current_ptr = reinterpret_cast<uintptr_t>(slice.ptr);
-        if (i == 0) {
-            start_ptr = current_ptr;
-            expected_ptr = current_ptr;
-        } else if (current_ptr != expected_ptr) {
-            return std::nullopt;
-        }
-
-        if (slice.size > std::numeric_limits<size_t>::max() - total_size) {
-            return std::nullopt;
-        }
-        if (slice.size > std::numeric_limits<uintptr_t>::max() - current_ptr) {
-            return std::nullopt;
-        }
-
-        total_size += slice.size;
-        expected_ptr = current_ptr + slice.size;
-    }
-
-    if (total_size == 0) {
-        return std::nullopt;
-    }
-
-    return ContiguousSliceRange{.ptr = reinterpret_cast<void*>(start_ptr),
-                                .size = total_size};
-}
-
 ErrorCode ScatterFragmentError(const Status& status) {
     return status.IsInvalidArgument() ? ErrorCode::INVALID_PARAMS
                                       : ErrorCode::TRANSFER_FAIL;
 }
 
+struct ScatterEntryState {
+    size_t expected_fragments{0};
+    size_t completed_ok_fragments{0};
+    std::optional<ErrorCode> error;
+};
+
 void MarkScatterOperationFailure(
     std::vector<tl::expected<int64_t, ErrorCode>>& results,
-    const std::vector<std::optional<ErrorCode>>& entry_errors,
-    const Status& status) {
+    const std::vector<ScatterEntryState>& entry_states, const Status& status) {
     const auto error = ScatterFragmentError(status);
     for (size_t i = 0; i < results.size(); ++i) {
-        if (results[i].has_value() && !entry_errors[i].has_value()) {
+        const auto& state = entry_states[i];
+        if (results[i].has_value() && !state.error.has_value() &&
+            state.completed_ok_fragments < state.expected_fragments) {
             results[i] = tl::unexpected(error);
         }
     }
@@ -203,14 +242,16 @@ class ScatterRangeBuilder {
         ranges_.reserve(fragment_count);
     }
 
-    // `error_slot` is shared by every fragment of one entry and keeps the first
-    // failure. Callbacks run on the waiting thread, so no locking is needed.
+    // `entry_state` is shared by every fragment of one entry, tracking how
+    // many fragments succeeded and keeping the first failure. Callbacks run on
+    // the waiting thread, so no locking is needed.
     void Add(TransferRequest::OpCode opcode, const std::string& remote_segment,
              uint64_t remote_base, size_t remote_size, const Slice& slice,
-             uint64_t remote_offset, std::optional<ErrorCode>* error_slot) {
+             uint64_t remote_offset, ScatterEntryState* entry_state) {
         const size_t index = remote_offsets_.size();
         remote_offsets_.push_back(static_cast<size_t>(remote_offset));
         lengths_.push_back(slice.size);
+        ++entry_state->expected_fragments;
         ranges_.push_back(TransferEngine::ScatterTransferRange{
             .opcode = opcode,
             .remote_segment = remote_segment,
@@ -223,9 +264,11 @@ class ScatterRangeBuilder {
                 std::span<const size_t>(&remote_offsets_[index], 1),
             .lengths = std::span<const size_t>(&lengths_[index], 1),
             .on_fragment_complete =
-                [error_slot](size_t, const Status& status) {
-                    if (!status.ok() && !error_slot->has_value()) {
-                        *error_slot = ScatterFragmentError(status);
+                [entry_state](size_t, const Status& status) {
+                    if (status.ok()) {
+                        ++entry_state->completed_ok_fragments;
+                    } else if (!entry_state->error.has_value()) {
+                        entry_state->error = ScatterFragmentError(status);
                     }
                 },
         });
@@ -233,10 +276,10 @@ class ScatterRangeBuilder {
 
     void Add(TransferRequest::OpCode opcode,
              const AllocatedBuffer::Descriptor& handle, const Slice& slice,
-             uint64_t remote_offset, std::optional<ErrorCode>* error_slot) {
+             uint64_t remote_offset, ScatterEntryState* entry_state) {
         Add(opcode, handle.transport_endpoint_, handle.buffer_address_,
             static_cast<size_t>(handle.size_), slice, remote_offset,
-            error_slot);
+            entry_state);
     }
 
     bool empty() const { return ranges_.empty(); }
@@ -255,12 +298,14 @@ class ScatterRangeBuilder {
 void CompleteScatterRanges(
     Client& client, ScatterRangeBuilder& builder,
     std::vector<tl::expected<int64_t, ErrorCode>>& results,
-    const std::vector<std::optional<ErrorCode>>& entry_errors,
-    const char* submit_fail_msg, const char* entry_fail_prefix) {
+    const std::vector<ScatterEntryState>& entry_states,
+    const char* submit_fail_msg, const char* wait_fail_prefix,
+    const char* entry_fail_prefix,
+    TransferIntent intent = TransferIntent::kUnspecified) {
     if (builder.empty()) {
         return;
     }
-    auto operation = client.SubmitScatter(builder.ranges());
+    auto operation = client.SubmitScatterNative(builder.ranges(), intent);
     if (!operation) {
         LOG(ERROR) << submit_fail_msg;
         for (auto& result : results) {
@@ -270,14 +315,18 @@ void CompleteScatterRanges(
         }
         return;
     }
-    (void)operation->wait();
+    const auto status = operation->wait();
+    if (!status.ok()) {
+        LOG(ERROR) << wait_fail_prefix << status.ToString();
+        MarkScatterOperationFailure(results, entry_states, status);
+    }
     for (size_t i = 0; i < results.size(); ++i) {
-        if (!results[i].has_value() || !entry_errors[i].has_value()) {
+        if (!results[i].has_value() || !entry_states[i].error.has_value()) {
             continue;
         }
-        LOG(ERROR) << entry_fail_prefix << ", entry=" << i
-                   << ", error=" << static_cast<int>(entry_errors[i].value());
-        results[i] = tl::unexpected(entry_errors[i].value());
+        LOG(ERROR) << entry_fail_prefix << ", entry=" << i << ", error="
+                   << static_cast<int>(entry_states[i].error.value());
+        results[i] = tl::unexpected(entry_states[i].error.value());
     }
 }
 
@@ -285,12 +334,15 @@ struct ReplicaTransferSummary {
     size_t allocated_memory_replicas = 0;
     size_t allocated_nof_replicas = 0;
     size_t allocated_dfs_replicas = 0;
+    size_t allocated_shared_replicas = 0;
     size_t successful_memory_transfers = 0;
     size_t successful_nof_transfers = 0;
     size_t successful_dfs_transfers = 0;
+    size_t successful_shared_transfers = 0;
     size_t failed_memory_transfers = 0;
     size_t failed_nof_transfers = 0;
     size_t failed_dfs_transfers = 0;
+    size_t failed_shared_transfers = 0;
     ErrorCode first_error = ErrorCode::OK;
 
     void RecordAllocatedReplica(const Replica::Descriptor& replica) {
@@ -300,6 +352,8 @@ struct ReplicaTransferSummary {
             ++allocated_nof_replicas;
         } else if (replica.is_dfs_replica()) {
             ++allocated_dfs_replicas;
+        } else if (replica.is_shared_kv_replica()) {
+            ++allocated_shared_replicas;
         }
     }
 
@@ -310,6 +364,8 @@ struct ReplicaTransferSummary {
             ++successful_nof_transfers;
         } else if (replica_type == ReplicaType::DFS) {
             ++successful_dfs_transfers;
+        } else if (replica_type == ReplicaType::SHARED_NVME_KV) {
+            ++successful_shared_transfers;
         }
     }
 
@@ -320,6 +376,8 @@ struct ReplicaTransferSummary {
             ++failed_nof_transfers;
         } else if (replica_type == ReplicaType::DFS) {
             ++failed_dfs_transfers;
+        } else if (replica_type == ReplicaType::SHARED_NVME_KV) {
+            ++failed_shared_transfers;
         }
         if (first_error == ErrorCode::OK) {
             first_error = error;
@@ -332,7 +390,10 @@ bool NonDfsTransfersSucceeded(const ReplicaTransferSummary& summary) {
                summary.allocated_memory_replicas &&
            summary.successful_nof_transfers == summary.allocated_nof_replicas &&
            summary.failed_memory_transfers == 0 &&
-           summary.failed_nof_transfers == 0;
+           summary.failed_nof_transfers == 0 &&
+           summary.successful_shared_transfers ==
+               summary.allocated_shared_replicas &&
+           summary.failed_shared_transfers == 0;
 }
 
 bool AllAllocatedTransfersSucceeded(const ReplicaTransferSummary& summary) {
@@ -343,25 +404,29 @@ bool AllAllocatedTransfersSucceeded(const ReplicaTransferSummary& summary) {
 
 bool HasExpectedReplicaAllocation(const ReplicateConfig& config,
                                   const ReplicaTransferSummary& summary) {
-    if (config.nof_replica_num == 0 && config.dfs_replica_num == 0) {
+    if (config.nof_replica_num == 0 && config.dfs_replica_num == 0 &&
+        config.shared_nvme_kv_replica_num == 0) {
         return summary.allocated_memory_replicas > 0;
     }
     if (DetermineReplicaWriteMode(config) ==
         ReplicaWriteMode::FLEXIBLE_DUAL_REPLICA) {
         return summary.allocated_memory_replicas +
-                   summary.allocated_nof_replicas >
+                   summary.allocated_nof_replicas +
+                   summary.allocated_shared_replicas >
                0;
     }
     return summary.allocated_memory_replicas == config.replica_num &&
            summary.allocated_nof_replicas == config.nof_replica_num &&
-           summary.allocated_dfs_replicas == config.dfs_replica_num;
+           summary.allocated_dfs_replicas == config.dfs_replica_num &&
+           summary.allocated_shared_replicas ==
+               config.shared_nvme_kv_replica_num;
 }
 
 std::optional<ErrorCode> ValidatePreferSameNodeWriteConfig(
     const ReplicateConfig& config) {
-    if (config.nof_replica_num > 0) {
+    if (config.nof_replica_num > 0 || config.shared_nvme_kv_replica_num > 0) {
         LOG(ERROR) << "prefer_alloc_in_same_node is not supported with "
-                      "NoF replicas";
+                      "NoF or shared KV replicas";
         return ErrorCode::INVALID_PARAMS;
     }
     if (config.replica_num != 1) {
@@ -410,23 +475,37 @@ FinalizeDecision DetermineFinalizeDecision(
     }
 
     const bool memory_succeeded = summary.successful_memory_transfers > 0;
-    const bool nof_succeeded = summary.successful_nof_transfers > 0;
 
-    if (memory_succeeded && nof_succeeded) {
+    const bool shared = config.shared_nvme_kv_replica_num > 0;
+    const auto secondary_type =
+        shared ? ReplicaType::SHARED_NVME_KV : ReplicaType::NOF_SSD;
+    const bool secondary_succeeded =
+        shared ? summary.successful_shared_transfers > 0
+               : summary.successful_nof_transfers > 0;
+
+    if (memory_succeeded && secondary_succeeded) {
         return {.end_type = ReplicaType::ALL,
                 .revoke_type = std::nullopt,
                 .success = true,
                 .error = ErrorCode::OK};
     }
+
     if (memory_succeeded) {
+        const auto secondary_allocated = shared
+                                             ? summary.allocated_shared_replicas
+                                             : summary.allocated_nof_replicas;
         return {.end_type = ReplicaType::MEMORY,
-                .revoke_type = ReplicaType::NOF_SSD,
+                .revoke_type = secondary_allocated > 0
+                                   ? std::optional{secondary_type}
+                                   : std::nullopt,
                 .success = true,
                 .error = ErrorCode::OK};
     }
-    if (nof_succeeded) {
-        return {.end_type = ReplicaType::NOF_SSD,
-                .revoke_type = ReplicaType::MEMORY,
+    if (secondary_succeeded) {
+        return {.end_type = secondary_type,
+                .revoke_type = summary.allocated_memory_replicas > 0
+                                   ? std::optional{ReplicaType::MEMORY}
+                                   : std::nullopt,
                 .success = true,
                 .error = ErrorCode::OK};
     }
@@ -456,6 +535,24 @@ FinalizeDecision DetermineFinalizeDecision(
     }
     return slice_size;
 }
+
+struct Client::StorageHeartbeatState {
+    int ping_fail_count{0};
+    // Remounts and metadata retries share one slot.
+    std::future<void> remount_segment_future;
+    std::atomic<bool> gather_refresh_done{true};
+    std::thread gather_refresh_thread;
+
+    void Drain() {
+        if (gather_refresh_thread.joinable()) {
+            gather_refresh_thread.join();
+        }
+        // Finish remounts and metadata retries before destroying the client.
+        if (remount_segment_future.valid()) {
+            remount_segment_future.wait();
+        }
+    }
+};
 
 Client::Client(const std::string& local_hostname,
                const std::string& metadata_connstring,
@@ -503,14 +600,12 @@ Client::Client(const std::string& local_hostname,
 }
 
 Client::~Client() {
-    task_poll_running_ = false;
-    if (task_poll_thread_.joinable()) {
-        task_poll_thread_.join();
-    }
-
-    storage_heartbeat_running_ = false;
-    if (storage_heartbeat_thread_.joinable()) {
-        storage_heartbeat_thread_.join();
+    control_plane_scheduler_.Stop();
+    storage_heartbeat_timer_.reset();
+    task_poll_timer_.reset();
+    if (storage_heartbeat_state_) {
+        storage_heartbeat_state_->Drain();
+        storage_heartbeat_state_.reset();
     }
     // The heartbeat thread has drained any in-flight gather refresh.
     if (!gather_endpoint_.empty()) {
@@ -744,36 +839,6 @@ static std::vector<std::string> ParseDeviceNames(std::string_view value) {
     return devices;
 }
 
-tl::expected<std::optional<ha::HABackendSpec>, ErrorCode> ParseHABackendSpec(
-    const std::string& master_server_entry) {
-    const auto delimiter_pos = master_server_entry.find("://");
-    if (delimiter_pos == std::string::npos) {
-        return std::optional<ha::HABackendSpec>{std::nullopt};
-    }
-
-    const bool redis_cluster =
-        master_server_entry.substr(0, delimiter_pos) == "redis+cluster";
-    auto backend_type = ha::ParseHABackendType(
-        redis_cluster ? "redis" : master_server_entry.substr(0, delimiter_pos));
-    if (!backend_type.has_value()) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-
-    auto availability = ha::ValidateHABackendAvailability(backend_type.value());
-    if (availability != ErrorCode::OK) {
-        return tl::make_unexpected(availability);
-    }
-
-    return std::optional<ha::HABackendSpec>{ha::HABackendSpec{
-        .type = backend_type.value(),
-        .connstring = redis_cluster
-                          ? master_server_entry
-                          : master_server_entry.substr(delimiter_pos + 3),
-        .cluster_namespace = "",
-        .redis_read_only = backend_type.value() == ha::HABackendType::REDIS,
-    }};
-}
-
 tl::expected<void, ErrorCode> CheckRegisterMemoryParams(
     const void* addr, size_t length, const std::string& protocol) {
     if (addr == nullptr) {
@@ -796,7 +861,9 @@ tl::expected<void, ErrorCode> CheckRegisterMemoryParams(
 ErrorCode Client::ConnectToMaster(const std::string& master_server_entry) {
     auto ha_backend_spec = ParseHABackendSpec(master_server_entry);
     if (!ha_backend_spec) {
-        LOG(ERROR) << "Invalid HA backend entry: " << master_server_entry;
+        // Invalid HA entries may contain credentials; omit the raw input.
+        LOG(ERROR) << "Invalid HA backend entry: error="
+                   << toString(ha_backend_spec.error());
         return ha_backend_spec.error();
     }
 
@@ -805,22 +872,38 @@ ErrorCode Client::ConnectToMaster(const std::string& master_server_entry) {
             ha::CreateLeaderCoordinator(ha_backend_spec.value().value());
         if (!coordinator) {
             LOG(ERROR) << "Failed to create HA backend coordinator: "
-                       << toString(coordinator.error());
+                       << "backend="
+                       << ha::HABackendTypeToString(
+                              ha_backend_spec.value()->type)
+                       << " error=" << toString(coordinator.error());
             return coordinator.error();
         }
 
+        const auto diagnostics = coordinator.value()->GetDiscoveryDiagnostics();
         auto master_view = ha::ReadCurrentViewOrWaitForReady(
             *coordinator.value(), kInitialLeaderReadyTimeout);
         if (!master_view) {
             LOG(ERROR) << "Failed to discover a ready master view: "
-                       << toString(master_view.error());
+                       << "error=" << toString(master_view.error());
+            if (!diagnostics.empty()) {
+                LOG(ERROR) << "HA discovery details: " << diagnostics;
+            }
             return master_view.error();
         }
         if (!master_view->has_value()) {
             // An absent ready view can mean either no elected leader or an
             // elected leader whose endpoint is still hidden during recovery.
-            LOG(ERROR) << "No master became ready within "
-                       << kInitialLeaderReadyTimeout.count() << " seconds";
+            if (diagnostics.empty()) {
+                LOG(ERROR) << "No master became ready within "
+                           << kInitialLeaderReadyTimeout.count() << " seconds";
+            } else {
+                LOG(ERROR) << "No master became ready within "
+                           << kInitialLeaderReadyTimeout.count() << " seconds; "
+                           << diagnostics
+                           << ". Verify the HA endpoints and ensure Master "
+                              "--cluster_id matches client "
+                              "MC_STORE_CLUSTER_ID.";
+            }
             return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
         }
 
@@ -832,10 +915,6 @@ ErrorCode Client::ConnectToMaster(const std::string& master_server_entry) {
 
         leader_coordinator_ = std::move(coordinator.value());
         direct_master_address_.clear();
-        if (!leader_monitor_running_.exchange(true)) {
-            leader_monitor_thread_ =
-                std::thread([this]() { this->LeaderMonitorThreadMain(); });
-        }
         return ErrorCode::OK;
     } else {
         auto err = ConnectMasterEndpoint(master_server_entry);
@@ -861,13 +940,26 @@ void Client::EnterHaRuntimeMode() {
     // and leader-readiness probes use the separately configured fast-fail
     // control pool once initialization has completed.
     master_client_.EnableHaConnectionPolicy();
+
+    // Failed initialization attempts must not join a blocking backend watch
+    // before RealClient can retry with a different Store endpoint.
+    if (!leader_monitor_running_.exchange(true)) {
+        leader_monitor_thread_ =
+            std::thread([this]() { this->LeaderMonitorThreadMain(); });
+    }
 }
 
 ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
-    if (!metrics_) return master_client_.Connect(address);
-
-    return metrics_->master_heartbeat_metric.ObserveConnect(
-        [this, &address] { return master_client_.Connect(address); });
+    const auto err =
+        metrics_
+            ? metrics_->master_heartbeat_metric.ObserveConnect(
+                  [this, &address] { return master_client_.Connect(address); })
+            : master_client_.Connect(address);
+    if (err != ErrorCode::OK) {
+        LOG(ERROR) << "Master ServiceReady RPC failed: endpoint='" << address
+                   << "' error=" << toString(err);
+    }
+    return err;
 }
 
 ErrorCode Client::SwitchLeader(const ha::MasterView& target_view) {
@@ -960,21 +1052,30 @@ void Client::LeaderMonitorThreadMain() {
 }
 
 void Client::EnsureStorageControlPlaneStarted() {
-    if (!storage_heartbeat_running_.exchange(true)) {
-        storage_heartbeat_thread_ =
-            std::thread([this]() { this->StorageHeartbeatThreadMain(); });
-    }
+    std::call_once(storage_control_plane_once_, [this]() {
+        storage_heartbeat_state_ = std::make_unique<StorageHeartbeatState>();
+        storage_heartbeat_timer_ = control_plane_scheduler_.CreateTimer(
+            [this](TimerScheduler::Timer& self) {
+                self.Enable(RunStorageHeartbeatTick());
+            });
+        storage_heartbeat_timer_->Enable();
 
-    if (!task_poll_running_.exchange(true)) {
-        task_poll_thread_ =
-            std::thread([this]() { this->TaskPollThreadMain(); });
-    }
+        task_poll_timer_ = control_plane_scheduler_.CreateTimer(
+            [this](TimerScheduler::Timer& self) {
+                PollAndDispatchTasks();
+                self.Enable(std::chrono::milliseconds(1000));
+            });
+        task_poll_timer_->Enable();
+
+        control_plane_scheduler_.Start();
+    });
 }
 
 ErrorCode Client::InitTransferEngine(
     const std::string& local_hostname, const std::string& metadata_connstring,
-    const std::string& protocol,
-    const std::optional<std::string>& device_names) {
+    const std::string& protocol, const std::optional<std::string>& device_names,
+    bool& retryable_on_new_endpoint) {
+    retryable_on_new_endpoint = false;
     // TEs created through the Store entry (Client::Create ->
     // InitTransferEngine) are tagged so ascend_direct can resolve a per-role
     // link config (e.g. Store=RoCE/D2H, P2P=HCCS/D2D). The flag only needs to
@@ -986,6 +1087,13 @@ ErrorCode Client::InitTransferEngine(
     if (protocol == "ascend") {
         globalConfig().ascend_store_te_init = true;
     }
+
+    // The Store never sends or reads Transfer Engine notifications, so the
+    // engine it creates keeps RDMA notifications off; on ordinary rdma their
+    // channel registers 32 MiB per endpoint. MC_RDMA_NOTIFY_ENABLED does not
+    // turn them back on here. It still applies to an engine passed to
+    // Client::Create and to other engines in the process.
+    transfer_engine_->setRdmaNotifyEnabled(false);
 
     // Check if using TENT mode - TENT handles transport configuration
     // internally. Use the engine's own check rather than the raw env var:
@@ -1040,6 +1148,7 @@ ErrorCode Client::InitTransferEngine(
                                     hostname, port);
     if (rc != 0) {
         LOG(ERROR) << "Failed to initialize transfer engine, rc=" << rc;
+        retryable_on_new_endpoint = rc == ERR_RPC_META_CONFLICT;
         return ErrorCode::INTERNAL_ERROR;
     }
 
@@ -1241,6 +1350,53 @@ std::shared_ptr<NVMeoFInitiator> Client::GetNofInitiatorForTesting() const {
     return nof_initiator_;
 }
 
+tl::expected<void, ErrorCode> Client::InitSharedNvmeKv() {
+    const char* path = std::getenv("MOONCAKE_SHARED_NVME_KV_CONFIG");
+    if (!path || !*path) {
+        return {};
+    }
+    if (tenant_id() != TenantId::kDefaultValue) {
+        return tl::unexpected(ErrorCode::NOT_SUPPORTED);
+    }
+
+    std::ifstream input(path);
+    if (!input) {
+        LOG(ERROR) << "Cannot open shared NVMe KV config: " << path;
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+
+    auto config = SharedNvmeKvConfig::Parse(input);
+    if (!config) {
+        LOG(ERROR) << "Invalid shared NVMe KV config: " << config.error();
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+
+    std::vector<std::shared_ptr<NvmeKvObjectStore>> backends;
+    for (const auto& options : config->namespaces) {
+        auto connector = std::make_unique<NvmeKvConnector>();
+        auto result = connector->Init(options);
+        if (!result) {
+            return tl::unexpected(result.error());
+        }
+        backends.push_back(
+            SharedNvmeKvBackend::CreateObjectStore(std::move(connector)));
+    }
+
+    SetSharedKvBackends(std::move(backends));
+    return {};
+}
+
+void Client::SetSharedKvBackends(
+    std::vector<std::shared_ptr<NvmeKvObjectStore>> backends) {
+    if (shared_kv_backend_) {
+        throw std::invalid_argument(
+            "shared KV namespaces must be configured once");
+    }
+
+    shared_kv_backend_ =
+        std::make_shared<SharedNvmeKvBackend>(std::move(backends));
+}
+
 std::optional<std::shared_ptr<Client>> Client::Create(
     const std::string& local_hostname, const std::string& metadata_connstring,
     const std::string& protocol, const std::optional<std::string>& device_names,
@@ -1248,6 +1404,26 @@ std::optional<std::shared_ptr<Client>> Client::Create(
     const std::shared_ptr<TransferEngine>& transfer_engine,
     std::map<std::string, std::string> labels, const std::string& tenant_id,
     std::shared_ptr<NVMeoFInitiator> nof_initiator) {
+    auto result =
+        CreateWithError(local_hostname, metadata_connstring, protocol,
+                        device_names, master_server_entry, transfer_engine,
+                        std::move(labels), tenant_id, std::move(nof_initiator));
+    if (!result) {
+        return std::nullopt;
+    }
+    return std::move(result.value());
+}
+
+tl::expected<std::shared_ptr<Client>, Client::CreateFailure>
+Client::CreateWithError(const std::string& local_hostname,
+                        const std::string& metadata_connstring,
+                        const std::string& protocol,
+                        const std::optional<std::string>& device_names,
+                        const std::string& master_server_entry,
+                        const std::shared_ptr<TransferEngine>& transfer_engine,
+                        std::map<std::string, std::string> labels,
+                        const std::string& tenant_id,
+                        std::shared_ptr<NVMeoFInitiator> nof_initiator) {
     // Reused engines retain their metadata mode. In particular, P2PHANDSHAKE
     // must publish the engine's actual endpoint rather than the Store hostname.
     const auto& resolved_metadata =
@@ -1267,7 +1443,7 @@ std::optional<std::shared_ptr<Client>> Client::Create(
 
     ErrorCode err = client->ConnectToMaster(master_server_entry);
     if (err != ErrorCode::OK) {
-        return std::nullopt;
+        return tl::make_unexpected(CreateFailure{err});
     }
 
     // Initialize storage backend if storage_root_dir is valid
@@ -1298,11 +1474,12 @@ std::optional<std::shared_ptr<Client>> Client::Create(
                         << "Failed to initialize storage backend: " << prep_err
                         << ". Persistence was requested via fsdir but is "
                            "unavailable.";
-                    return std::nullopt;
+                    return tl::make_unexpected(CreateFailure{prep_err});
                 }
             } else {
                 LOG(ERROR) << "Invalid fsdir format: " << dir_string;
-                return std::nullopt;
+                return tl::make_unexpected(
+                    CreateFailure{ErrorCode::INVALID_PARAMS});
             }
         }
     } else {
@@ -1330,33 +1507,44 @@ std::optional<std::shared_ptr<Client>> Client::Create(
                         << "Failed to initialize storage backend: " << prep_err
                         << ". Persistence was requested via storage config "
                            "but is unavailable.";
-                    return std::nullopt;
+                    return tl::make_unexpected(CreateFailure{prep_err});
                 }
             } else {
                 LOG(ERROR) << "Invalid fsdir format: " << config.fsdir;
-                return std::nullopt;
+                return tl::make_unexpected(
+                    CreateFailure{ErrorCode::INVALID_PARAMS});
             }
         }
     }
 
-    client->EnterHaRuntimeMode();
+    auto shared_kv = client->InitSharedNvmeKv();
+    if (!shared_kv) {
+        LOG(ERROR) << "Failed to initialize shared NVMe KV: "
+                   << shared_kv.error();
+        return tl::make_unexpected(CreateFailure{shared_kv.error()});
+    }
 
     // this only performs RPC calls
     if (protocol == "rpc_only") {
         LOG(INFO) << "Use rpc only. Skip initializing transfer engine.";
+        client->EnterHaRuntimeMode();
         return client;
     }
 
     // Initialize transfer engine
     if (transfer_engine == nullptr) {
         client->transfer_engine_ = std::make_shared<TransferEngine>();
+        bool retryable_on_new_endpoint = false;
         err = client->InitTransferEngine(local_hostname, metadata_connstring,
-                                         protocol, device_names);
+                                         protocol, device_names,
+                                         retryable_on_new_endpoint);
         if (err != ErrorCode::OK) {
             LOG(ERROR) << "Failed to initialize transfer engine";
-            return std::nullopt;
+            return tl::make_unexpected(
+                CreateFailure{err, retryable_on_new_endpoint});
         }
     } else {
+        client->owns_transfer_engine_ = false;
         client->transfer_engine_ = transfer_engine;
         LOG(INFO) << "Use existing transfer engine instance. Skip its "
                      "initialization.";
@@ -1369,6 +1557,7 @@ std::optional<std::shared_ptr<Client>> Client::Create(
         LOG(ERROR) << "Failed to initialize local hot cache";
     }
 
+    client->EnterHaRuntimeMode();
     return client;
 }
 
@@ -1446,6 +1635,8 @@ Client::QueryByRegex(const std::string& str) {
 
 tl::expected<QueryResult, ErrorCode> Client::Query(
     const std::string& object_key) {
+    const auto token = hot_cache_ ? hot_cache_->AcquirePutToken(object_key)
+                                  : HotCachePutToken{};
     std::chrono::steady_clock::time_point start_time =
         std::chrono::steady_clock::now();
     auto result = master_client_.GetReplicaList(object_key);
@@ -1455,7 +1646,8 @@ tl::expected<QueryResult, ErrorCode> Client::Query(
     return tl::expected<QueryResult, ErrorCode>(
         tl::in_place, std::move(result.value().replicas),
         start_time + std::chrono::milliseconds(result.value().lease_ttl_ms),
-        result.value().object_checksum, result.value().resolved_tenant_id);
+        result.value().object_checksum, result.value().resolved_tenant_id,
+        token);
 }
 
 tl::expected<QueryResult, ErrorCode> Client::QueryReadOnly(
@@ -1479,6 +1671,8 @@ std::vector<tl::expected<QueryResult, ErrorCode>> Client::BatchQuery(
 
 std::vector<tl::expected<QueryResult, ErrorCode>> Client::BatchQuery(
     const std::vector<std::string>& object_keys, const std::string& tenant_id) {
+    const auto tokens = hot_cache_ ? hot_cache_->AcquirePutTokens(object_keys)
+                                   : std::vector<HotCachePutToken>{};
     std::chrono::steady_clock::time_point start_time =
         std::chrono::steady_clock::now();
     auto response = master_client_.BatchGetReplicaList(object_keys, tenant_id);
@@ -1504,7 +1698,8 @@ std::vector<tl::expected<QueryResult, ErrorCode>> Client::BatchQuery(
                 start_time +
                     std::chrono::milliseconds(response[i].value().lease_ttl_ms),
                 response[i].value().object_checksum,
-                response[i].value().resolved_tenant_id);
+                response[i].value().resolved_tenant_id,
+                tokens.empty() ? HotCachePutToken{} : tokens[i]);
         } else {
             results.emplace_back(tl::unexpected(response[i].error()));
         }
@@ -1665,6 +1860,10 @@ tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
     auto t0_get = std::chrono::steady_clock::now();
     if (replica.is_dfs_replica()) {
         err = ReadDfsReplica(object_key, replica, slices);
+    } else if (replica.is_shared_kv_replica()) {
+        auto results = ReadSharedKvReplicas(
+            {{object_key, replica.get_shared_kv_descriptor(), &slices}});
+        err = results[0] ? ErrorCode::OK : results[0].error();
     } else {
         err = TransferRead(replica, slices);
     }
@@ -1705,7 +1904,8 @@ tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
     // Skip when cache_used — data was already served from local cache, no need
     // to re-promote or increment the CMS counter.
     if (ShouldAdmitToHotCache(object_key, cache_used)) {
-        ProcessSlicesAsync(object_key, slices, replica);
+        ProcessSlicesAsync(object_key, slices, replica,
+                           query_result.hot_cache_token);
     }
 
     if (query_result.IsLeaseExpired()) {
@@ -1763,6 +1963,29 @@ tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
         return tl::unexpected(ErrorCode::LEASE_EXPIRED);
     }
     return {};
+}
+
+bool Client::CanReadDirectToDevice(const Replica::Descriptor& replica,
+                                   bool destination_registered) const {
+    return CanTransferDirectMemory(replica, destination_registered, true);
+}
+
+bool Client::CanTransferDirectMemory(const Replica::Descriptor& replica,
+                                     bool registered, bool allow_nvlink) const {
+    if (!replica.is_memory_replica() || !transfer_engine_ ||
+        transfer_engine_->isUsingTent()) {
+        return false;
+    }
+    const auto& endpoint =
+        replica.get_memory_descriptor().buffer_descriptor.transport_endpoint_;
+    auto metadata = transfer_engine_->getMetadata();
+    auto segment = metadata->getSegmentDescByName(endpoint);
+    // Only homogeneous transports with a direct device-memory path qualify.
+    // Mixed-protocol selection is address-dependent; do not guess its route.
+    return segment &&
+           ((allow_nvlink && segment->protocol == "nvlink") ||
+            (segment->protocol == "rdma" && registered)) &&
+           HasClassicTransport(segment->protocol);
 }
 
 std::optional<TransferEngine::ScatterTransferOperation> Client::SubmitScatter(
@@ -1826,11 +2049,27 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
         std::vector<Replica::Descriptor> replicas;
         std::vector<std::vector<Slice>> slices;
         std::vector<bool> cache_used;
+
+        void reserve(size_t count) {
+            indexes.reserve(count);
+            replicas.reserve(count);
+            slices.reserve(count);
+            cache_used.reserve(count);
+        }
+
+        void appendFrom(TargetReadGroup& src, size_t idx) {
+            indexes.push_back(src.indexes[idx]);
+            replicas.push_back(std::move(src.replicas[idx]));
+            slices.push_back(std::move(src.slices[idx]));
+            cache_used.push_back(src.cache_used[idx]);
+        }
     };
     std::unordered_map<std::string, TargetReadGroup> target_groups;
     std::vector<DfsReadRequest> dfs_read_requests;
     std::vector<size_t> dfs_read_indices;
     std::vector<Replica::Descriptor> dfs_read_replicas;
+    std::vector<SharedKvIORequest> shared_read_requests;
+    std::vector<size_t> shared_read_indices;
     std::vector<tl::expected<void, ErrorCode>> results(object_keys.size());
     // Record batch get transfer latency (Submit + Wait)
     auto t0_batch_get = std::chrono::steady_clock::now();
@@ -1906,16 +2145,14 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
             dfs_read_indices.push_back(i);
             dfs_read_replicas.push_back(replica);
             continue;
+        } else if (replica.is_shared_kv_replica()) {
+            shared_read_requests.push_back(
+                {key, replica.get_shared_kv_descriptor(), &slices_it->second});
+            shared_read_indices.push_back(i);
+            continue;
         } else if (replica.is_nof_replica()) {
-            auto contiguous_range = GetContiguousSliceRange(slices_it->second);
-            if (!contiguous_range.has_value()) {
-                LOG(ERROR) << "NoF transfer requires contiguous slices";
-                results[i] = tl::unexpected(ErrorCode::INVALID_PARAMS);
-                continue;
-            }
             future = transfer_submitter_->submit(
                 replica, slices_it->second, TransferRequest::READ,
-                contiguous_range->ptr, contiguous_range->size,
                 TransferIntent::kForegroundGet);
         } else if (group_by_target && replica.is_memory_replica()) {
             auto& group =
@@ -1928,7 +2165,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
             continue;
         } else {
             future = transfer_submitter_->submit(
-                replica, slices_it->second, TransferRequest::READ, nullptr, 0,
+                replica, slices_it->second, TransferRequest::READ,
                 TransferIntent::kForegroundGet);
         }
         if (!future) {
@@ -1950,27 +2187,33 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
     }
 
     for (auto& [endpoint, group] : target_groups) {
-        auto future = transfer_submitter_->submit_batch(
-            group.replicas, group.slices, TransferRequest::READ,
-            TransferIntent::kForegroundGet);
-        for (size_t j = 0; j < group.indexes.size(); ++j) {
-            const size_t index = group.indexes[j];
-            const auto& key = object_keys[index];
-            if (!future) {
-                if (hot_cache_ && group.cache_used[j]) {
-                    hot_cache_->ReleaseHotKey(key);
+        ForEachRemoteBufferSubGroup(
+            transfer_engine_.get(), transfer_submitter_.get(), protocol_,
+            endpoint, group, [&](TargetReadGroup& sub_group) {
+                auto future = transfer_submitter_->submit_batch(
+                    sub_group.replicas, sub_group.slices, TransferRequest::READ,
+                    TransferIntent::kForegroundGet);
+                for (size_t j = 0; j < sub_group.indexes.size(); ++j) {
+                    const size_t index = sub_group.indexes[j];
+                    const auto& key = object_keys[index];
+                    if (!future) {
+                        if (hot_cache_ && sub_group.cache_used[j]) {
+                            hot_cache_->ReleaseHotKey(key);
+                        }
+                        LOG(ERROR) << "Failed to submit batch transfer to "
+                                   << endpoint << " for key: " << key;
+                        results[index] =
+                            tl::unexpected(ErrorCode::TRANSFER_FAIL);
+                        continue;
+                    }
+                    pending_transfers.emplace_back(index, key, future->share(),
+                                                   sub_group.replicas[j],
+                                                   sub_group.cache_used[j]);
                 }
-                LOG(ERROR) << "Failed to submit batch transfer to " << endpoint
-                           << " for key: " << key;
-                results[index] = tl::unexpected(ErrorCode::TRANSFER_FAIL);
-                continue;
-            }
-            pending_transfers.emplace_back(index, key, future->share(),
-                                           group.replicas[j],
-                                           group.cache_used[j]);
-        }
-        VLOG(1) << "Submitted batch read of " << group.indexes.size()
-                << " keys from " << endpoint;
+                VLOG(1) << "Submitted batch read of "
+                        << sub_group.indexes.size() << " keys from "
+                        << endpoint;
+            });
     }
 
     if (!dfs_read_requests.empty()) {
@@ -2046,6 +2289,21 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
                 << ", latency_us=" << dfs_read_latency_us;
     }
 
+    if (!shared_read_requests.empty()) {
+        auto reads = ReadSharedKvReplicas(shared_read_requests);
+        for (size_t i = 0; i < shared_read_indices.size(); ++i) {
+            const size_t index = shared_read_indices[i];
+            const auto& request = shared_read_requests[i];
+            results[index] = reads[i];
+            if (results[index]) {
+                results[index] =
+                    VerifyObjectChecksum(request.key, *request.slice_lists,
+                                         request.descriptor.object_size,
+                                         query_results[index].object_checksum);
+            }
+        }
+    }
+
     // Wait for all transfers to complete
     for (auto& [index, key, future, stored_replica, cache_used] :
          pending_transfers) {
@@ -2078,12 +2336,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
 
             // Frequency admission: only promote frequently accessed keys.
             // Skip when cache was used (data served from local cache).
-            if (hot_cache_) {
-                auto slices_it = slices.find(key);
-                if (slices_it != slices.end() &&
-                    ShouldAdmitToHotCache(key, cache_used)) {
-                    ProcessSlicesAsync(key, slices_it->second, stored_replica);
-                }
+            if (ShouldAdmitToHotCache(key, cache_used)) {
+                ProcessSlicesAsync(key, slices_it->second, stored_replica,
+                                   query_results[index].hot_cache_token);
             }
         }
     }
@@ -2142,9 +2397,34 @@ bool Client::RedirectToHotCache(const std::string& key,
     return true;
 }
 
+ErrorCode Client::ReadColdStagingChunk(const std::string& endpoint,
+                                       uint64_t address, void* destination,
+                                       size_t size) {
+    Replica::Descriptor source;
+    MemoryDescriptor memory;
+    memory.buffer_descriptor.buffer_address_ = address;
+    memory.buffer_descriptor.size_ = size;
+    memory.buffer_descriptor.transport_endpoint_ = endpoint;
+    source.descriptor_variant = std::move(memory);
+    std::vector<Slice> slices{Slice{destination, size}};
+    return TransferRead(source, slices);
+}
+
 tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
                                           std::vector<Slice>& slices,
-                                          const ReplicateConfig& config) {
+                                          const ReplicateConfig& config,
+                                          bool require_direct) {
+    return Put(key, slices, config, {}, require_direct);
+}
+
+tl::expected<void, ErrorCode> Client::Put(
+    const ObjectKey& key, std::vector<Slice>& slices,
+    const ReplicateConfig& config, const WriteBufferStager& prepare_memory,
+    bool require_direct) {
+    if (require_direct &&
+        (object_checksum_enabled_ || !HasClassicTransport("rdma"))) {
+        return tl::unexpected(ErrorCode::NOT_SUPPORTED);
+    }
     std::optional<uint64_t> object_checksum;
     if (object_checksum_enabled_) {
         auto checksum_result = ComputeObjectChecksumForSlices(
@@ -2194,9 +2474,50 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
         return tl::unexpected(err);
     }
 
+    uint64_t shared_kv_allocation_id = 0;
+    for (const auto& replica : *start_result) {
+        if (replica.is_local_disk_replica()) {
+            if (!cold_write_handler_)
+                return tl::make_unexpected(ErrorCode::UNABLE_OFFLOAD);
+            auto result =
+                cold_write_handler_(key, replica, slices, object_checksum);
+            if (!result) {
+                // An unknown remote completion retains the reservation until
+                // its timeout.
+                return result;
+            }
+            return {};
+        }
+    }
+
+    if (prepare_memory) {
+        auto prepared = prepare_memory(slices);
+        if (!prepared) {
+            auto ignored = master_client_.PutRevoke(key, ReplicaType::ALL);
+            return tl::make_unexpected(prepared.error());
+        }
+        slices = std::move(*prepared);
+    }
+
     ReplicaTransferSummary transfer_summary;
+    if (require_direct &&
+        std::any_of(start_result->begin(), start_result->end(),
+                    [this](const auto& replica) {
+                        return !CanTransferDirectMemory(replica, true, false);
+                    })) {
+        auto revoked = master_client_.PutRevoke(key, ReplicaType::ALL);
+        if (!revoked) {
+            LOG(ERROR) << "Strict direct put revoke failed for key=" << key
+                       << ": " << toString(revoked.error());
+        }
+        return tl::unexpected(ErrorCode::NOT_SUPPORTED);
+    }
     for (const auto& replica : start_result.value()) {
         transfer_summary.RecordAllocatedReplica(replica);
+        if (replica.is_shared_kv_replica()) {
+            shared_kv_allocation_id =
+                replica.get_shared_kv_descriptor().allocation_id;
+        }
     }
 
     // Record Put transfer latency (all replicas)
@@ -2217,13 +2538,30 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
         }
     }
 
-    for (const auto& [replica_type, transfer_err] :
-         WriteMemoryAndNofReplicas(start_result.value(), slices)) {
+    for (const auto& [replica_type, transfer_err] : WriteMemoryAndNofReplicas(
+             start_result.value(), slices, require_direct)) {
         if (transfer_err != ErrorCode::OK) {
             transfer_summary.RecordFailure(replica_type, transfer_err);
             continue;
         }
         transfer_summary.RecordSuccess(replica_type);
+    }
+
+    if (transfer_summary.allocated_shared_replicas > 0) {
+        for (const auto& replica : start_result.value()) {
+            if (!replica.is_shared_kv_replica()) {
+                continue;
+            }
+
+            auto result = WriteSharedKvReplicas(
+                {{key, replica.get_shared_kv_descriptor(), &slices}})[0];
+            if (result) {
+                transfer_summary.RecordSuccess(ReplicaType::SHARED_NVME_KV);
+            } else {
+                transfer_summary.RecordFailure(ReplicaType::SHARED_NVME_KV,
+                                               result.error());
+            }
+        }
     }
 
     if (transfer_summary.allocated_dfs_replicas > 0 &&
@@ -2271,7 +2609,8 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
 
     if (finalize_decision.end_type.has_value()) {
         auto end_result = master_client_.PutEnd(
-            ObjectMeta{key, object_checksum}, *finalize_decision.end_type);
+            ObjectMeta{key, object_checksum, shared_kv_allocation_id},
+            *finalize_decision.end_type);
         if (!end_result) {
             ErrorCode err = end_result.error();
             LOG(ERROR) << "Failed to end put operation: " << err;
@@ -2280,8 +2619,8 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
     }
 
     if (finalize_decision.revoke_type.has_value()) {
-        auto revoke_result =
-            master_client_.PutRevoke(key, *finalize_decision.revoke_type);
+        auto revoke_result = master_client_.PutRevoke(
+            key, *finalize_decision.revoke_type, shared_kv_allocation_id);
         if (!revoke_result) {
             LOG(ERROR) << "Failed to revoke put operation";
             return tl::unexpected(revoke_result.error());
@@ -2322,7 +2661,9 @@ bool HasOnlyClientLocalDiskReplicas(
 
 Client::DiskReplicaHealResult Client::healDanglingLocalDiskReplica(
     const ObjectKey& key) {
-    auto replicas = master_client_.GetReplicaList(key);
+    // This lookup supports a write-path repair, not a client read. Do not
+    // extend read leases or record read hits while inspecting the old replica.
+    auto replicas = master_client_.GetReplicaListReadOnly(key);
     if (!replicas ||
         !HasOnlyClientLocalDiskReplicas(replicas->replicas, client_id_) ||
         !local_disk_probe_fn_) {
@@ -2542,6 +2883,8 @@ class PutOperation {
     size_t requested_memory_replicas = 0;
     size_t requested_nof_replicas = 0;
     size_t requested_dfs_replicas = 0;
+    size_t requested_shared_replicas = 0;
+    uint64_t shared_kv_allocation_id = 0;
     ReplicaTransferSummary transfer_summary;
 
     // Error context for debugging
@@ -2595,6 +2938,7 @@ class PutOperation {
         requested_memory_replicas = config.replica_num;
         requested_nof_replicas = config.nof_replica_num;
         requested_dfs_replicas = config.dfs_replica_num;
+        requested_shared_replicas = config.shared_nvme_kv_replica_num;
     }
 
     ReplicateConfig ToReplicateConfig() const {
@@ -2602,6 +2946,7 @@ class PutOperation {
         config.replica_num = requested_memory_replicas;
         config.nof_replica_num = requested_nof_replicas;
         config.dfs_replica_num = requested_dfs_replicas;
+        config.shared_nvme_kv_replica_num = requested_shared_replicas;
         return config;
     }
 
@@ -2609,6 +2954,10 @@ class PutOperation {
         transfer_summary = ReplicaTransferSummary{};
         for (const auto& replica : replicas) {
             transfer_summary.RecordAllocatedReplica(replica);
+            if (replica.is_shared_kv_replica()) {
+                shared_kv_allocation_id =
+                    replica.get_shared_kv_descriptor().allocation_id;
+            }
         }
     }
 
@@ -2647,21 +2996,53 @@ void Client::ComputeBatchObjectChecksums(std::vector<PutOperation>& ops) {
     }
 }
 
-ReplicateConfig Client::AttachBatchHcaAffinity(
-    const ReplicateConfig& config, const std::vector<PutOperation>& ops,
-    const std::vector<size_t>& indices) const {
-    if (!StoreHcaAffinityEnabled()) return config;
-    auto request = config.ForKeySubset(indices);
-    if (request.preferred_hca_names || request.per_key_preferred_hca_names)
-        return request;
+namespace {
+
+bool IsLegacyTcpProtoForced() noexcept {
+    const char* tcp_proto = std::getenv("MC_TCP_PROTO");
+    return tcp_proto != nullptr && std::strcmp(tcp_proto, "1") == 0;
+}
+
+}  // namespace
+
+template <typename SlicesAt>
+void Client::AttachBatchHcaAffinity(ReplicateConfig& request, size_t count,
+                                    SlicesAt&& slices_at) const {
+    if (!StoreHcaAffinityEnabled() || request.preferred_hca_names ||
+        request.per_key_preferred_hca_names) {
+        return;
+    }
     if (auto infer = MakeHcaAffinity()) {
         std::vector<std::vector<std::string>> hints;
+        hints.reserve(count);
         bool has_hint = false;
-        for (auto index : indices) {
-            hints.push_back(infer(ops[index].slices));
+        for (size_t i = 0; i < count; ++i) {
+            hints.push_back(infer(slices_at(i)));
             has_hint |= !hints.back().empty();
         }
-        if (has_hint) request.per_key_preferred_hca_names = std::move(hints);
+        if (has_hint) {
+            request.per_key_preferred_hca_names = std::move(hints);
+        }
+    }
+}
+
+template <typename SlicesAt>
+std::optional<ReplicateConfig> Client::PrepareBatchStartConfig(
+    const ReplicateConfig& base_config, size_t active_count,
+    std::span<const size_t> subset_indices, SlicesAt&& slices_at) const {
+    const bool need_subset =
+        !subset_indices.empty() && base_config.HasPerKeyHints();
+    const bool need_hca = StoreHcaAffinityEnabled() &&
+                          !base_config.preferred_hca_names &&
+                          !base_config.per_key_preferred_hca_names;
+    if (!need_subset && !need_hca) {
+        return std::nullopt;
+    }
+    ReplicateConfig request =
+        need_subset ? base_config.ForKeySubset(subset_indices) : base_config;
+    if (need_hca) {
+        AttachBatchHcaAffinity(request, active_count,
+                               std::forward<SlicesAt>(slices_at));
     }
     return request;
 }
@@ -2682,8 +3063,10 @@ void Client::healDanglingLocalDiskBatchStarts(
     }
     // One round trip for the whole subset: a healthy idempotent batch pays a
     // single batched query and no evictions, and the per-key work left over
-    // is a local filesystem probe.
-    auto replica_lists = master_client_.BatchGetReplicaList(candidate_keys);
+    // is a local filesystem probe. This is write-path bookkeeping, so the
+    // query must not grant read leases or generate read-side follow-ups.
+    auto replica_lists =
+        master_client_.BatchGetReplicaListReadOnly(candidate_keys);
     if (replica_lists.size() != candidate_keys.size()) {
         return;
     }
@@ -2733,9 +3116,7 @@ void Client::healDanglingLocalDiskBatchStarts(
         return;
     }
     const auto retry_config =
-        config.group_ids || config.session_ids ||
-                config.residency_affinity_ids ||
-                config.per_key_preferred_hca_names
+        config.HasPerKeyHints()
             ? std::make_optional(config.ForKeySubset(retry_config_indices))
             : std::nullopt;
     auto retry_responses = master_client_.BatchPutStart(
@@ -2758,7 +3139,11 @@ void Client::healDanglingLocalDiskBatchStarts(
         }
         op.replicas = std::move(retry_responses[r].value());
         op.RecordAllocatedReplicas();
-        if (!HasExpectedReplicaAllocation(config, op.transfer_summary)) {
+        if (std::none_of(op.replicas.begin(), op.replicas.end(),
+                         [](const auto& replica) {
+                             return replica.is_local_disk_replica();
+                         }) &&
+            !HasExpectedReplicaAllocation(config, op.transfer_summary)) {
             op.SetTerminalError(ErrorCode::NO_AVAILABLE_HANDLE,
                                 PutOperationState::MASTER_FAILED,
                                 "Allocated replicas do not satisfy "
@@ -2804,16 +3189,14 @@ void Client::StartBatchPut(std::vector<PutOperation>& ops,
         return;
     }
 
-    std::optional<ReplicateConfig> active_config;
-    if (StoreHcaAffinityEnabled()) {
-        active_config =
-            AttachBatchHcaAffinity(base_config, ops, active_indices);
-    } else if (active_indices.size() != ops.size() &&
-               (base_config.group_ids || base_config.session_ids ||
-                base_config.residency_affinity_ids ||
-                base_config.per_key_preferred_hca_names)) {
-        active_config = base_config.ForKeySubset(active_indices);
-    }
+    const auto subset_indices = active_indices.size() != ops.size()
+                                    ? std::span<const size_t>(active_indices)
+                                    : std::span<const size_t>{};
+    auto active_config = PrepareBatchStartConfig(
+        base_config, active_indices.size(), subset_indices,
+        [&](size_t i) -> std::span<const Slice> {
+            return ops[active_indices[i]].slices;
+        });
     const auto& config = active_config ? *active_config : base_config;
     auto start_responses =
         master_client_.BatchPutStart(keys, slice_lengths, config);
@@ -2851,7 +3234,11 @@ void Client::StartBatchPut(std::vector<PutOperation>& ops,
         } else {
             op.replicas = std::move(start_responses[i].value());
             op.RecordAllocatedReplicas();
-            if (!HasExpectedReplicaAllocation(config, op.transfer_summary)) {
+            if (std::none_of(op.replicas.begin(), op.replicas.end(),
+                             [](const auto& replica) {
+                                 return replica.is_local_disk_replica();
+                             }) &&
+                !HasExpectedReplicaAllocation(config, op.transfer_summary)) {
                 op.SetTerminalError(ErrorCode::NO_AVAILABLE_HANDLE,
                                     PutOperationState::MASTER_FAILED,
                                     "Allocated replicas do not satisfy "
@@ -2914,16 +3301,14 @@ void Client::StartBatchUpsert(std::vector<PutOperation>& ops,
         return;
     }
 
-    std::optional<ReplicateConfig> active_config;
-    if (StoreHcaAffinityEnabled()) {
-        active_config =
-            AttachBatchHcaAffinity(base_config, ops, active_indices);
-    } else if (active_indices.size() != ops.size() &&
-               (base_config.group_ids || base_config.session_ids ||
-                base_config.residency_affinity_ids ||
-                base_config.per_key_preferred_hca_names)) {
-        active_config = base_config.ForKeySubset(active_indices);
-    }
+    const auto subset_indices = active_indices.size() != ops.size()
+                                    ? std::span<const size_t>(active_indices)
+                                    : std::span<const size_t>{};
+    auto active_config = PrepareBatchStartConfig(
+        base_config, active_indices.size(), subset_indices,
+        [&](size_t i) -> std::span<const Slice> {
+            return ops[active_indices[i]].slices;
+        });
     const auto& config = active_config ? *active_config : base_config;
     auto start_responses =
         master_client_.BatchUpsertStart(keys, slice_lengths, config);
@@ -2988,6 +3373,18 @@ void Client::SubmitTransfers(std::vector<PutOperation>& ops,
         std::vector<Replica::Descriptor> replicas;
         std::vector<std::vector<Slice>> slices;
         std::vector<PutOperation*> ops;
+
+        void reserve(size_t count) {
+            replicas.reserve(count);
+            slices.reserve(count);
+            ops.reserve(count);
+        }
+
+        void appendFrom(TargetWriteGroup& src, size_t idx) {
+            replicas.push_back(std::move(src.replicas[idx]));
+            slices.push_back(std::move(src.slices[idx]));
+            ops.push_back(src.ops[idx]);
+        }
     };
     std::unordered_map<std::string, TargetWriteGroup> target_groups;
 
@@ -3039,28 +3436,10 @@ void Client::SubmitTransfers(std::vector<PutOperation>& ops,
                 const auto replica_type = replica.is_memory_replica()
                                               ? ReplicaType::MEMORY
                                               : ReplicaType::NOF_SSD;
-                std::optional<TransferFuture> submit_result;
-                if (replica.is_nof_replica()) {
-                    auto contiguous_range = GetContiguousSliceRange(op.slices);
-                    if (!contiguous_range.has_value()) {
-                        std::string failure_context =
-                            "NoF transfer requires contiguous slices for "
-                            "replica " +
-                            std::to_string(replica_idx);
-                        op.transfer_summary.RecordFailure(
-                            replica_type, ErrorCode::INVALID_PARAMS);
-                        op.AppendFailureContext(failure_context);
-                        continue;
-                    }
-                    submit_result = transfer_submitter_->submit(
-                        replica, op.slices, TransferRequest::WRITE,
-                        contiguous_range->ptr, contiguous_range->size,
-                        TransferIntent::kUnspecified);
-                } else {
-                    submit_result = transfer_submitter_->submit(
-                        replica, op.slices, TransferRequest::WRITE, nullptr, 0,
-                        TransferIntent::kUnspecified);
-                }
+                std::optional<TransferFuture> submit_result =
+                    transfer_submitter_->submit(replica, op.slices,
+                                                TransferRequest::WRITE,
+                                                TransferIntent::kUnspecified);
 
                 if (!submit_result) {
                     std::string failure_context =
@@ -3082,22 +3461,26 @@ void Client::SubmitTransfers(std::vector<PutOperation>& ops,
     }
 
     for (auto& [endpoint, group] : target_groups) {
-        auto submit_result = transfer_submitter_->submit_batch(
-            group.replicas, group.slices, TransferRequest::WRITE,
-            TransferIntent::kUnspecified);
-        for (auto* op : group.ops) {
-            if (!submit_result) {
-                op->transfer_summary.RecordFailure(ReplicaType::MEMORY,
-                                                   ErrorCode::TRANSFER_FAIL);
-                op->AppendFailureContext("Failed to submit batch transfer to " +
-                                         endpoint);
-                continue;
-            }
-            op->pending_transfers.emplace_back(ReplicaType::MEMORY,
-                                               submit_result->share());
-        }
-        VLOG(1) << "Submitted batch write of " << group.ops.size()
-                << " replicas to " << endpoint;
+        ForEachRemoteBufferSubGroup(
+            transfer_engine_.get(), transfer_submitter_.get(), protocol_,
+            endpoint, group, [&](TargetWriteGroup& sub_group) {
+                auto submit_result = transfer_submitter_->submit_batch(
+                    sub_group.replicas, sub_group.slices,
+                    TransferRequest::WRITE, TransferIntent::kUnspecified);
+                for (auto* op : sub_group.ops) {
+                    if (!submit_result) {
+                        op->transfer_summary.RecordFailure(
+                            ReplicaType::MEMORY, ErrorCode::TRANSFER_FAIL);
+                        op->AppendFailureContext(
+                            "Failed to submit batch transfer to " + endpoint);
+                        continue;
+                    }
+                    op->pending_transfers.emplace_back(ReplicaType::MEMORY,
+                                                       submit_result->share());
+                }
+                VLOG(1) << "Submitted batch write of " << sub_group.ops.size()
+                        << " replicas to " << endpoint;
+            });
     }
 }
 
@@ -3282,6 +3665,16 @@ std::vector<ErrorCode> Client::WriteDfsReplicas(
     return results;
 }
 
+std::vector<tl::expected<void, ErrorCode>> Client::WriteSharedKvReplicas(
+    const std::vector<SharedKvIORequest>& requests) {
+    if (!shared_kv_backend_ || tenant_id() != TenantId::kDefaultValue) {
+        return std::vector<tl::expected<void, ErrorCode>>(
+            requests.size(), tl::unexpected(ErrorCode::NOT_SUPPORTED));
+    }
+
+    return shared_kv_backend_->BatchWrite(requests);
+}
+
 void Client::SubmitDfsWrites(std::vector<PutOperation>& ops) {
     std::vector<std::string> keys;
     std::vector<const std::vector<Slice>*> slice_lists;
@@ -3342,6 +3735,63 @@ void Client::SubmitDfsWrites(std::vector<PutOperation>& ops) {
     }
 }
 
+void Client::SubmitSharedKvWrites(std::vector<PutOperation>& ops) {
+    std::vector<SharedKvIORequest> requests;
+    std::vector<size_t> op_indices;
+
+    for (size_t i = 0; i < ops.size(); ++i) {
+        const auto& op = ops[i];
+        if (op.IsResolved()) {
+            continue;
+        }
+
+        for (const auto& replica : op.replicas) {
+            if (!replica.is_shared_kv_replica()) {
+                continue;
+            }
+
+            requests.push_back(
+                {op.key, replica.get_shared_kv_descriptor(), &op.slices});
+            op_indices.push_back(i);
+        }
+    }
+
+    auto results = WriteSharedKvReplicas(requests);
+    for (size_t i = 0; i < results.size(); ++i) {
+        auto& op = ops[op_indices[i]];
+        if (results[i]) {
+            op.transfer_summary.RecordSuccess(ReplicaType::SHARED_NVME_KV);
+        } else {
+            op.transfer_summary.RecordFailure(ReplicaType::SHARED_NVME_KV,
+                                              results[i].error());
+            op.AppendFailureContext("Shared KV write failed: " +
+                                    toString(results[i].error()));
+        }
+    }
+}
+
+namespace {
+
+std::vector<uint64_t> CollectSharedKvAllocationIds(
+    const std::vector<PutOperation>& ops, const std::vector<size_t>& indices) {
+    std::vector<uint64_t> allocation_ids;
+    allocation_ids.reserve(indices.size());
+    bool has_shared = false;
+
+    for (const auto index : indices) {
+        const auto id = ops[index].shared_kv_allocation_id;
+        allocation_ids.push_back(id);
+        has_shared |= id != 0;
+    }
+
+    if (!has_shared) {
+        allocation_ids.clear();
+    }
+    return allocation_ids;
+}
+
+}  // namespace
+
 void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
     struct BatchFinalizeGroup {
         std::vector<std::string> keys;
@@ -3351,9 +3801,11 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
     BatchFinalizeGroup end_all_group;
     BatchFinalizeGroup end_memory_group;
     BatchFinalizeGroup end_nof_group;
+    BatchFinalizeGroup end_shared_group;
     BatchFinalizeGroup revoke_all_group;
     BatchFinalizeGroup revoke_memory_group;
     BatchFinalizeGroup revoke_nof_group;
+    BatchFinalizeGroup revoke_shared_group;
 
     std::vector<size_t> pending_finalize_actions(ops.size(), 0);
     std::vector<bool> should_succeed(ops.size(), false);
@@ -3387,6 +3839,12 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
                 case ReplicaType::NOF_SSD:
                     add_group_entry(is_end ? end_nof_group : revoke_nof_group,
                                     key, index);
+                    ++pending_finalize_actions[index];
+                    break;
+                case ReplicaType::SHARED_NVME_KV:
+                    add_group_entry(
+                        is_end ? end_shared_group : revoke_shared_group, key,
+                        index);
                     ++pending_finalize_actions[index];
                     break;
                 default:
@@ -3437,8 +3895,9 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
         std::vector<ObjectMeta> object_metas;
         object_metas.reserve(group.indices.size());
         for (size_t i = 0; i < group.indices.size(); ++i) {
-            object_metas.emplace_back(ObjectMeta{
-                group.keys[i], ops[group.indices[i]].object_checksum});
+            object_metas.emplace_back(
+                ObjectMeta{group.keys[i], ops[group.indices[i]].object_checksum,
+                           ops[group.indices[i]].shared_kv_allocation_id});
         }
         auto responses = master_client_.BatchPutEnd(object_metas, replica_type);
         if (responses.size() != group.keys.size()) {
@@ -3466,8 +3925,9 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
         if (group.keys.empty()) {
             return;
         }
-        auto responses =
-            master_client_.BatchPutRevoke(group.keys, replica_type);
+        auto responses = master_client_.BatchPutRevoke(
+            group.keys, replica_type,
+            CollectSharedKvAllocationIds(ops, group.indices));
         if (responses.size() != group.keys.size()) {
             for (size_t idx : group.indices) {
                 finalize_rpc_errors[idx] = ErrorCode::RPC_FAIL;
@@ -3491,9 +3951,11 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
     process_end_group(end_all_group, ReplicaType::ALL);
     process_end_group(end_memory_group, ReplicaType::MEMORY);
     process_end_group(end_nof_group, ReplicaType::NOF_SSD);
+    process_end_group(end_shared_group, ReplicaType::SHARED_NVME_KV);
     process_revoke_group(revoke_all_group, ReplicaType::ALL);
     process_revoke_group(revoke_memory_group, ReplicaType::MEMORY);
     process_revoke_group(revoke_nof_group, ReplicaType::NOF_SSD);
+    process_revoke_group(revoke_shared_group, ReplicaType::SHARED_NVME_KV);
 
     auto append_finalize_error_context = [&](PutOperation& op, size_t index) {
         if (finalize_rpc_errors[index].has_value()) {
@@ -3760,18 +4222,72 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
         }
     }
     StartBatchPut(ops, client_cfg);
+    std::vector<size_t> cold_indices;
+    for (size_t i = 0; i < ops.size(); ++i) {
+        auto& op = ops[i];
+        if (op.IsResolved()) continue;
+        auto cold = std::find_if(op.replicas.begin(), op.replicas.end(),
+                                 [](const auto& replica) {
+                                     return replica.is_local_disk_replica();
+                                 });
+        if (cold == op.replicas.end()) continue;
+        cold_indices.push_back(i);
+        // Exclude COLD from HOT staging/submission. The actual result is set
+        // below before any operation can be finalized or published.
+        op.SetSuccess();
+    }
+
     StageWriteBuffersForRemoteReplicas(ops, stager);
 
+    auto transfer_cold = [&] {
+        std::vector<tl::expected<void, ErrorCode>> results;
+        results.reserve(cold_indices.size());
+        for (const auto i : cold_indices) {
+            const auto& op = ops[i];
+            auto cold = std::find_if(op.replicas.begin(), op.replicas.end(),
+                                     [](const auto& replica) {
+                                         return replica.is_local_disk_replica();
+                                     });
+            results.push_back(
+                cold_write_handler_
+                    ? cold_write_handler_(op.key, *cold, op.slices,
+                                          op.object_checksum)
+                    : tl::expected<void, ErrorCode>(
+                          tl::make_unexpected(ErrorCode::UNABLE_OFFLOAD)));
+        }
+        return results;
+    };
+    const bool has_hot =
+        std::any_of(ops.begin(), ops.end(),
+                    [](const auto& op) { return !op.IsResolved(); });
+    // Keep HOT submission on the caller's device context. One MIXED-only task
+    // streams all COLD objects; it never mutates ops while HOT scans them.
+    std::future<std::vector<tl::expected<void, ErrorCode>>> cold_transfer;
+    std::vector<tl::expected<void, ErrorCode>> cold_results;
+    if (!cold_indices.empty() && has_hot)
+        cold_transfer = std::async(std::launch::async, transfer_cold);
+    else
+        cold_results = transfer_cold();
     auto t0 = std::chrono::steady_clock::now();
     SubmitTransfers(ops,
                     group_by_target || client_cfg.prefer_alloc_in_same_node);
     WaitForTransfers(ops);
+    SubmitSharedKvWrites(ops);
     SubmitDfsWrites(ops);
     auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                   std::chrono::steady_clock::now() - t0)
                   .count();
     if (metrics_) {
         metrics_->transfer_metric.batch_put_latency_us.observe(us);
+    }
+    if (cold_transfer.valid()) cold_results = cold_transfer.get();
+    for (size_t i = 0; i < cold_indices.size(); ++i) {
+        if (cold_results[i]) continue;
+        auto& op = ops[cold_indices[i]];
+        op.SetTerminalError(cold_results[i].error(),
+                            PutOperationState::TRANSFER_FAILED,
+                            "Cold write did not confirm completion");
+        op.replicas.clear();
     }
 
     FinalizeBatchPut(ops);
@@ -3797,6 +4313,11 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchUpsert(
         return std::vector<tl::expected<void, ErrorCode>>(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
+    if (config.shared_nvme_kv_replica_num > 0) {
+        return std::vector<tl::expected<void, ErrorCode>>(
+            keys.size(), tl::make_unexpected(ErrorCode::NOT_SUPPORTED));
+    }
+
     ReplicateConfig client_cfg = AttachHostId(config);
     if (protocol_ == "cxl") {
         client_cfg.preferred_segment = local_hostname_;
@@ -3898,6 +4419,23 @@ tl::expected<void, ErrorCode> Client::Remove(const ObjectKey& key, bool force) {
         hot_cache_->RemoveHotKey(key);
     }
     return {};
+}
+
+tl::expected<long, ErrorCode> Client::RemoveByPrefixes(
+    const std::vector<std::string>& prefixes, bool force) {
+    if (prefixes.empty()) return 0L;
+    if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs())
+        return tl::unexpected(ErrorCode::NOT_SUPPORTED);
+    if (!hot_cache_) return master_client_.RemoveByPrefixes(prefixes, force);
+    const auto matcher = PrefixMatcher::Create(prefixes);
+    if (!matcher) return tl::unexpected(ErrorCode::INVALID_PARAMS);
+
+    hot_cache_->BumpCacheEpoch();
+    auto result = master_client_.RemoveByPrefixes(prefixes, force);
+    // A peer may already have removed the key (zero count), or this RPC
+    // may have deleted some matches before reporting a persistence error.
+    hot_cache_->RemoveHotKeysByPrefixes(*matcher);
+    return result;
 }
 
 tl::expected<long, ErrorCode> Client::RemoveByRegex(const ObjectKey& str,
@@ -4321,6 +4859,19 @@ void Client::OnGracefulUnmountTimer(const UUID& segment_id, int retry_left) {
     }
 }
 
+std::function<tl::expected<void, ErrorCode>()> Client::WeightMemoryRelease(
+    void* address) const {
+    // Quarantine retains transport registration, not Client worker threads.
+    return [engine = transfer_engine_,
+            address]() -> tl::expected<void, ErrorCode> {
+        const int result = engine->unregisterLocalMemory(address, true);
+        if (result != 0 && result != ERR_ADDRESS_NOT_REGISTERED) {
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        return {};
+    };
+}
+
 tl::expected<void, ErrorCode> Client::RegisterLocalMemory(
     void* addr, size_t length, const std::string& location,
     bool remote_accessible, bool update_metadata) {
@@ -4460,9 +5011,9 @@ WeightRpcResult<WeightRevisionMetadata> Client::DeleteWeightRevision(
 void* Client::GetBaseAddr() { return transfer_engine_->getBaseAddr(); }
 
 tl::expected<void, ErrorCode> Client::MountLocalDiskSegment(
-    bool enable_offloading) {
-    auto response =
-        master_client_.MountLocalDiskSegment(client_id_, enable_offloading);
+    bool enable_offloading, const std::string& write_endpoint) {
+    auto response = master_client_.MountLocalDiskSegment(
+        client_id_, enable_offloading, write_endpoint);
 
     if (!response) {
         LOG(ERROR) << "MountLocalDiskSegment failed, error code is "
@@ -4842,7 +5393,8 @@ tl::expected<void, ErrorCode> Client::Move(const std::string& key,
                                            const std::string& tenant_id,
                                            const std::string& source,
                                            const std::string& target,
-                                           const UUID* task_id) {
+                                           const UUID* task_id,
+                                           bool* target_allocation_failed) {
     if (IsTaskCancellationRequested(task_id)) {
         return tl::unexpected(ErrorCode::TASK_CANCELED);
     }
@@ -4855,6 +5407,10 @@ tl::expected<void, ErrorCode> Client::Move(const std::string& key,
         master_client_.MoveStart(key, tenant_id, source, target);
     if (!move_start_result.has_value()) {
         ErrorCode error = move_start_result.error();
+        if (target_allocation_failed &&
+            error == ErrorCode::NO_AVAILABLE_HANDLE) {
+            *target_allocation_failed = true;
+        }
         LOG(ERROR) << "action=replica_move_failed" << ", key=" << key
                    << ", error=move_start_failed" << ", error_code=" << error;
         // MoveStart already validated existence, so we just return the error
@@ -5067,20 +5623,8 @@ tl::expected<TransferFuture, ErrorCode> Client::SubmitSingleTransfer(
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
 
-    std::optional<TransferFuture> future;
-    if (replica_descriptor.is_nof_replica()) {
-        auto contiguous_range = GetContiguousSliceRange(slices);
-        if (!contiguous_range.has_value()) {
-            LOG(ERROR) << "NoF transfer requires contiguous slices";
-            return tl::unexpected(ErrorCode::INVALID_PARAMS);
-        }
-        future = transfer_submitter_->submit(replica_descriptor, slices,
-                                             op_code, contiguous_range->ptr,
-                                             contiguous_range->size, intent);
-    } else {
-        future = transfer_submitter_->submit(replica_descriptor, slices,
-                                             op_code, nullptr, 0, intent);
-    }
+    std::optional<TransferFuture> future = transfer_submitter_->submit(
+        replica_descriptor, slices, op_code, intent);
     if (!future) {
         LOG(ERROR) << "Failed to submit transfer operation";
         return tl::unexpected(ErrorCode::TRANSFER_FAIL);
@@ -5150,7 +5694,7 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferReadRanges(
     // Every fragment of every entry goes into one scatter submit so the
     // transport sees the whole layer at once instead of one transfer per key.
     ScatterRangeBuilder builder(fragment_count);
-    std::vector<std::optional<ErrorCode>> entry_errors(replicas.size());
+    std::vector<ScatterEntryState> entry_states(replicas.size());
     for (size_t i = 0; i < replicas.size(); ++i) {
         if (slices[i].size() != src_offsets[i].size()) {
             LOG(ERROR) << "BatchTransferReadRanges fragment count mismatch, "
@@ -5172,7 +5716,7 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferReadRanges(
                                    std::span<const Slice>(&slices[i][j], 1),
                                    selected) != ErrorCode::OK ||
                     !selected.is_memory_replica()) {
-                    entry_errors[i] = ErrorCode::INVALID_REPLICA;
+                    entry_states[i].error = ErrorCode::INVALID_REPLICA;
                     break;
                 }
                 selected_replica = &selected;
@@ -5180,18 +5724,19 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferReadRanges(
             const auto& handle =
                 selected_replica->get_memory_descriptor().buffer_descriptor;
             builder.Add(TransferRequest::READ, handle, slices[i][j],
-                        src_offsets[i][j], &entry_errors[i]);
+                        src_offsets[i][j], &entry_states[i]);
             transferred += static_cast<int64_t>(slices[i][j].size);
         }
-        results[i] = entry_errors[i]
+        results[i] = entry_states[i].error
                          ? tl::expected<int64_t, ErrorCode>(
-                               tl::unexpected(*entry_errors[i]))
+                               tl::unexpected(*entry_states[i].error))
                          : tl::expected<int64_t, ErrorCode>(transferred);
     }
 
-    CompleteScatterRanges(*this, builder, results, entry_errors,
+    CompleteScatterRanges(*this, builder, results, entry_states,
                           "Failed to submit batch range read",
-                          "Range read failed");
+                          "Batch range read scatter operation failed: ",
+                          "Range read failed", intent);
     return results;
 }
 
@@ -5220,7 +5765,7 @@ Client::BatchTransferReadOffloadRanges(
     }
 
     ScatterRangeBuilder builder(fragment_count);
-    std::vector<std::optional<ErrorCode>> entry_errors(remote_bases.size());
+    std::vector<ScatterEntryState> entry_states(remote_bases.size());
     for (size_t i = 0; i < remote_bases.size(); ++i) {
         if (slices[i].size() != src_offsets[i].size()) {
             LOG(ERROR)
@@ -5233,41 +5778,16 @@ Client::BatchTransferReadOffloadRanges(
         for (size_t j = 0; j < slices[i].size(); ++j) {
             builder.Add(TransferRequest::READ, transfer_engine_addr,
                         remote_bases[i], remote_sizes[i], slices[i][j],
-                        src_offsets[i][j], &entry_errors[i]);
+                        src_offsets[i][j], &entry_states[i]);
             transferred += static_cast<int64_t>(slices[i][j].size);
         }
         results[i] = transferred;  // optimistic; corrected on await
     }
 
-    if (builder.empty()) {
-        return results;
-    }
-
-    auto operation = SubmitScatterNative(builder.ranges());
-    if (!operation) {
-        LOG(ERROR) << "Failed to submit batch offload range read";
-        for (auto& result : results) {
-            if (result.has_value()) {
-                result = tl::unexpected(ErrorCode::TRANSFER_FAIL);
-            }
-        }
-        return results;
-    }
-    const auto status = operation->wait();
-    if (!status.ok()) {
-        LOG(ERROR) << "Batch offload range read scatter operation failed: "
-                   << status.ToString();
-        MarkScatterOperationFailure(results, entry_errors, status);
-    }
-
-    for (size_t i = 0; i < results.size(); ++i) {
-        if (!results[i].has_value() || !entry_errors[i].has_value()) {
-            continue;
-        }
-        LOG(ERROR) << "Offload range read failed, entry=" << i
-                   << ", error=" << static_cast<int>(entry_errors[i].value());
-        results[i] = tl::unexpected(entry_errors[i].value());
-    }
+    CompleteScatterRanges(*this, builder, results, entry_states,
+                          "Failed to submit batch offload range read",
+                          "Batch offload range read scatter operation failed: ",
+                          "Offload range read failed");
     return results;
 }
 
@@ -5298,8 +5818,7 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferWriteRanges(
     // One scatter submit covers every replica of every entry, so replication
     // fans out inside a single transfer instead of one submit per fragment.
     ScatterRangeBuilder builder(fragment_count);
-    std::vector<std::optional<ErrorCode>> entry_errors(
-        replicas_per_entry.size());
+    std::vector<ScatterEntryState> entry_states(replicas_per_entry.size());
     for (size_t i = 0; i < replicas_per_entry.size(); ++i) {
         if (slices[i].size() != dst_offsets[i].size()) {
             LOG(ERROR) << "BatchTransferWriteRanges fragment count mismatch, "
@@ -5322,7 +5841,7 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferWriteRanges(
                 replica.get_memory_descriptor().buffer_descriptor;
             for (size_t j = 0; j < slices[i].size(); ++j) {
                 builder.Add(TransferRequest::WRITE, handle, slices[i][j],
-                            dst_offsets[i][j], &entry_errors[i]);
+                            dst_offsets[i][j], &entry_states[i]);
                 submitted = true;
             }
         }
@@ -5333,36 +5852,282 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferWriteRanges(
         results[i] = transferred;  // optimistic; corrected on await
     }
 
-    if (builder.empty()) {
+    CompleteScatterRanges(*this, builder, results, entry_states,
+                          "Failed to submit batch range write",
+                          "Batch range write scatter operation failed: ",
+                          "Range write failed", intent);
+    return results;
+}
+
+struct Client::PiecePutPipeline {
+    struct PendingPiecePut {
+        size_t item_index{0};
+        uint64_t length{0};
+        std::optional<WriteToken> token{std::nullopt};
+        ErrorCode error{ErrorCode::OK};
+    };
+
+    struct PiecePutBatch {
+        std::vector<PendingPiecePut> pending;
+        std::vector<PiecePutStartItem> start_items;
+        std::optional<ReplicateConfig> request_config;
+    };
+
+    struct PieceTransferPlan {
+        std::vector<size_t> pending_indices;
+        std::vector<std::vector<Replica::Descriptor>> replicas;
+        std::vector<std::vector<Slice>> slices;
+        std::vector<std::vector<uint64_t>> offsets;
+    };
+
+    Client& client;
+
+    std::vector<tl::expected<void, ErrorCode>> Run(
+        std::span<const PutItem> items, const ReplicateConfig& client_config) {
+        std::vector<tl::expected<void, ErrorCode>> results(
+            items.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+        auto batch = Prepare(items, client_config, results);
+        if (batch.pending.empty()) {
+            return results;
+        }
+        auto plan = Start(items, batch, client_config, results);
+        Transfer(plan, batch.pending);
+        Finish(items, batch.pending, results);
         return results;
     }
 
-    auto operation = SubmitScatterNative(builder.ranges(), intent);
-    if (!operation) {
-        LOG(ERROR) << "Failed to submit batch range write";
-        for (auto& result : results) {
-            if (result.has_value()) {
-                result = tl::unexpected(ErrorCode::TRANSFER_FAIL);
+    PiecePutBatch Prepare(std::span<const PutItem> items,
+                          const ReplicateConfig& client_config,
+                          std::vector<tl::expected<void, ErrorCode>>& results) {
+        PiecePutBatch batch;
+        if (client_config.HasPerKeyHints() &&
+            !client_config.HasValidBatchPerKeyHints(items.size())) {
+            return batch;
+        }
+
+        batch.pending.reserve(items.size());
+        batch.start_items.reserve(items.size());
+        for (size_t index = 0; index < items.size(); ++index) {
+            const auto& item = items[index];
+            const auto length = item.buffer.ValidatedTotalBytes();
+            if (!length ||
+                detail::ValidatePiecePutStartItem(
+                    item.key, *length, item.target) != ErrorCode::OK) {
+                results[index] = tl::unexpected(ErrorCode::INVALID_PARAMS);
+                continue;
+            }
+            batch.start_items.push_back(PiecePutStartItem{
+                .key = item.key,
+                .size = *length,
+                .target = item.target,
+            });
+            batch.pending.push_back(PendingPiecePut{
+                .item_index = index,
+                .length = *length,
+            });
+        }
+        if (batch.pending.empty()) {
+            return batch;
+        }
+
+        std::vector<size_t> active_indices;
+        if (batch.pending.size() != items.size() &&
+            client_config.HasPerKeyHints()) {
+            active_indices.reserve(batch.pending.size());
+            for (const auto& p : batch.pending) {
+                active_indices.push_back(p.item_index);
             }
         }
-        return results;
-    }
-    const auto status = operation->wait();
-    if (!status.ok()) {
-        LOG(ERROR) << "Batch range write scatter operation failed: "
-                   << status.ToString();
-        MarkScatterOperationFailure(results, entry_errors, status);
+        batch.request_config = client.PrepareBatchStartConfig(
+            client_config, batch.pending.size(), active_indices,
+            [&](size_t i) -> std::span<const Slice> {
+                return items[batch.pending[i].item_index].buffer.slices;
+            });
+        return batch;
     }
 
-    for (size_t i = 0; i < results.size(); ++i) {
-        if (!results[i].has_value() || !entry_errors[i].has_value()) {
-            continue;
+    PieceTransferPlan Start(
+        std::span<const PutItem> items, PiecePutBatch& batch,
+        const ReplicateConfig& client_config,
+        std::vector<tl::expected<void, ErrorCode>>& results) {
+        const bool legacy_tcp_proto_forced = IsLegacyTcpProtoForced();
+        std::unordered_map<std::string, std::optional<int>> tcp_proto_cache;
+        auto lookup_tcp_proto_version =
+            [metadata = client.transfer_engine_
+                            ? client.transfer_engine_->getMetadata()
+                            : nullptr,
+             &tcp_proto_cache](
+                const std::string& endpoint) -> std::optional<int> {
+            if (!metadata) {
+                return std::nullopt;
+            }
+            if (const auto it = tcp_proto_cache.find(endpoint);
+                it != tcp_proto_cache.end()) {
+                return it->second;
+            }
+            const auto target = metadata->getSegmentDescByName(endpoint);
+            const std::optional<int> version =
+                target ? std::optional<int>(target->tcp_proto_version)
+                       : std::nullopt;
+            tcp_proto_cache.emplace(endpoint, version);
+            return version;
+        };
+
+        const auto& request_config =
+            batch.request_config ? *batch.request_config : client_config;
+        auto starts = client.master_client_.BatchPiecePutStart(
+            batch.start_items, request_config);
+        if (starts.size() != batch.pending.size()) {
+            LOG(ERROR) << "BatchPiecePutStart response size mismatch: expected "
+                       << batch.pending.size() << ", got " << starts.size();
         }
-        LOG(ERROR) << "Range write failed, entry=" << i
-                   << ", error=" << static_cast<int>(entry_errors[i].value());
-        results[i] = tl::unexpected(entry_errors[i].value());
+        PieceTransferPlan plan;
+        for (size_t i = 0; i < batch.pending.size(); ++i) {
+            auto& p = batch.pending[i];
+            if (i >= starts.size()) {
+                results[p.item_index] = tl::unexpected(ErrorCode::RPC_FAIL);
+                continue;
+            }
+            if (!starts[i]) {
+                results[p.item_index] = tl::unexpected(starts[i].error());
+                continue;
+            }
+            auto& start = *starts[i];
+            p.token = std::move(start.token);
+            p.error = detail::ValidateAllocatedWriteReplicas(
+                start.replicas, p.length, lookup_tcp_proto_version,
+                legacy_tcp_proto_forced);
+            if (p.error != ErrorCode::OK) {
+                continue;
+            }
+
+            // Master already sliced PieceTarget descriptors to
+            // `[base + offset, length)`, so each piece writes from offset 0.
+            const auto& buffer = items[p.item_index].buffer;
+            plan.pending_indices.push_back(i);
+            plan.replicas.push_back(std::move(start.replicas));
+            plan.slices.push_back(buffer.slices);
+            plan.offsets.push_back(buffer.ZeroBasedOffsets());
+        }
+        return plan;
     }
-    return results;
+
+    void Transfer(PieceTransferPlan& plan,
+                  std::vector<PendingPiecePut>& pending) {
+        if (plan.pending_indices.empty()) {
+            return;
+        }
+        auto writes = client.BatchTransferWriteRanges(
+            plan.replicas, plan.slices, plan.offsets);
+        const size_t count = plan.pending_indices.size();
+        if (writes.size() != count) {
+            LOG(ERROR) << "BatchTransferWriteRanges result size mismatch: "
+                       << "expected " << count << ", got " << writes.size();
+        }
+        for (size_t i = 0; i < count; ++i) {
+            auto& p = pending[plan.pending_indices[i]];
+            if (i >= writes.size()) {
+                p.error = ErrorCode::TRANSFER_FAIL;
+            } else if (!writes[i].has_value()) {
+                p.error = writes[i].error();
+            }
+        }
+    }
+
+    void Finish(std::span<const PutItem> items,
+                std::vector<PendingPiecePut>& pending,
+                std::vector<tl::expected<void, ErrorCode>>& results) {
+        std::vector<size_t> finish_idx;
+        std::vector<PiecePutFinishRequest> finish_reqs;
+        finish_idx.reserve(pending.size());
+        finish_reqs.reserve(pending.size());
+        for (size_t i = 0; i < pending.size(); ++i) {
+            auto& p = pending[i];
+            if (!p.token.has_value()) {
+                continue;
+            }
+            const bool commit = (p.error == ErrorCode::OK);
+            if (!commit) {
+                results[p.item_index] = tl::unexpected(p.error);
+            }
+            finish_idx.push_back(i);
+            finish_reqs.push_back(PiecePutFinishRequest{
+                .token = std::move(*p.token),
+                .commit = commit,
+            });
+        }
+        if (finish_reqs.empty()) {
+            return;
+        }
+
+        auto confirmed = client.master_client_.BatchPiecePutFinish(finish_reqs);
+        if (confirmed.size() != finish_idx.size()) {
+            LOG(ERROR) << "BatchPiecePutFinish response size mismatch: "
+                       << "expected " << finish_idx.size() << ", got "
+                       << confirmed.size();
+        }
+
+        std::vector<std::string> committed_keys;
+        if (client.hot_cache_) {
+            committed_keys.reserve(finish_idx.size());
+        }
+        for (size_t i = 0; i < finish_idx.size(); ++i) {
+            const auto& p = pending[finish_idx[i]];
+            if (p.error != ErrorCode::OK) {
+                if (i >= confirmed.size()) {
+                    LOG(WARNING)
+                        << "BatchPiecePutFinish abort missing response for key="
+                        << items[p.item_index].key;
+                } else if (!confirmed[i]) {
+                    LOG(WARNING) << "BatchPiecePutFinish abort failed for key="
+                                 << items[p.item_index].key << ": "
+                                 << toString(confirmed[i].error());
+                }
+                continue;
+            }
+            if (i >= confirmed.size()) {
+                results[p.item_index] = tl::unexpected(ErrorCode::RPC_FAIL);
+                continue;
+            }
+            results[p.item_index] = confirmed[i];
+            if (client.hot_cache_ && results[p.item_index]) {
+                committed_keys.push_back(items[p.item_index].key);
+            }
+        }
+        if (client.hot_cache_ && !committed_keys.empty()) {
+            client.hot_cache_->RemoveHotKeys(committed_keys);
+        }
+    }
+};
+
+std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
+    std::span<const PutItem> items, const ReplicateConfig& config) {
+    if (items.empty()) {
+        return {};
+    }
+    const detail::PiecePutClientCaps client_caps{
+        .has_transfer_engine = transfer_engine_ != nullptr,
+        .protocol = protocol_,
+        .is_using_tent = transfer_engine_ && transfer_engine_->isUsingTent(),
+        .uses_kvcs = dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs(),
+        .object_checksum_enabled = object_checksum_enabled_,
+        .legacy_tcp_proto_forced = IsLegacyTcpProtoForced(),
+    };
+    if (const auto reason = detail::CheckClientPiecePutSupport(client_caps)) {
+        LOG(WARNING) << "BatchPut(PiecePut) not supported: " << *reason;
+        return std::vector<tl::expected<void, ErrorCode>>(
+            items.size(), tl::unexpected(ErrorCode::NOT_SUPPORTED));
+    }
+    if (const auto validation = detail::ValidatePiecePutConfig(config);
+        !validation.ok()) {
+        VLOG(1) << "BatchPut(PiecePut) rejected: " << toString(validation.error)
+                << ", reason=" << validation.reason;
+        return std::vector<tl::expected<void, ErrorCode>>(
+            items.size(), tl::unexpected(validation.error));
+    }
+
+    const ReplicateConfig client_config = AttachHostId(config);
+    return PiecePutPipeline{*this}.Run(items, client_config);
 }
 
 ErrorCode Client::TransferReadInternal(
@@ -5382,7 +6147,40 @@ ErrorCode Client::TransferReadInternal(
 std::vector<std::pair<ReplicaType, ErrorCode>>
 Client::WriteMemoryAndNofReplicas(
     const std::vector<Replica::Descriptor>& replicas,
-    std::vector<Slice>& slices) {
+    std::vector<Slice>& slices, bool require_direct) {
+    if (require_direct) {
+        // The strict Put preflight accepts only direct MEMORY replicas.
+        // One scatter submit covers all replicas so their writes overlap and
+        // wait for physical completion collectively. Each replica keeps its
+        // own entry so one failed replica does not mask another.
+        std::vector<uint64_t> offsets;
+        offsets.reserve(slices.size());
+        uint64_t offset = 0;
+        for (const auto& slice : slices) {
+            offsets.push_back(offset);
+            offset += slice.size;
+        }
+        std::vector<std::vector<Replica::Descriptor>> replicas_per_entry;
+        std::vector<std::vector<Slice>> slices_per_entry;
+        std::vector<std::vector<uint64_t>> offsets_per_entry;
+        replicas_per_entry.reserve(replicas.size());
+        slices_per_entry.reserve(replicas.size());
+        offsets_per_entry.reserve(replicas.size());
+        for (const auto& replica : replicas) {
+            replicas_per_entry.push_back({replica});
+            slices_per_entry.push_back(slices);
+            offsets_per_entry.push_back(offsets);
+        }
+        auto transferred = BatchTransferWriteRanges(
+            replicas_per_entry, slices_per_entry, offsets_per_entry);
+        std::vector<std::pair<ReplicaType, ErrorCode>> results;
+        results.reserve(transferred.size());
+        for (const auto& result : transferred) {
+            results.emplace_back(ReplicaType::MEMORY,
+                                 result ? ErrorCode::OK : result.error());
+        }
+        return results;
+    }
     // Submit all before waiting, as BatchPut does, so the writes overlap.
     std::vector<std::pair<ReplicaType, tl::expected<TransferFuture, ErrorCode>>>
         pending;
@@ -5648,6 +6446,55 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchReadFileReplicaRanges(
     return results;
 }
 
+std::vector<tl::expected<void, ErrorCode>> Client::ReadSharedKvReplicas(
+    const std::vector<SharedKvIORequest>& requests) {
+    if (!shared_kv_backend_) {
+        return std::vector<tl::expected<void, ErrorCode>>(
+            requests.size(), tl::unexpected(ErrorCode::NOT_SUPPORTED));
+    }
+
+    std::vector<tl::expected<void, ErrorCode>> results(
+        requests.size(), tl::unexpected(ErrorCode::NOT_SUPPORTED));
+    std::vector<std::vector<Slice>> output_slices(requests.size());
+    std::vector<SharedKvIORequest> reads;
+    std::vector<size_t> indices;
+
+    for (size_t i = 0; i < requests.size(); ++i) {
+        const auto& request = requests[i];
+        if (!request.slice_lists) {
+            results[i] = tl::unexpected(ErrorCode::INVALID_PARAMS);
+            continue;
+        }
+
+        auto range = GetContiguousSliceRange(*request.slice_lists);
+        if (!range) {
+            continue;
+        }
+
+        if (range->size < request.descriptor.object_size) {
+            results[i] = tl::unexpected(ErrorCode::INVALID_PARAMS);
+            continue;
+        }
+
+        output_slices[i].push_back(
+            {range->ptr, request.descriptor.object_size});
+        reads.push_back({request.key, request.descriptor, &output_slices[i]});
+        indices.push_back(i);
+    }
+
+    auto read_results = shared_kv_backend_->BatchRead(reads);
+    for (size_t i = 0; i < reads.size(); ++i) {
+        results[indices[i]] = read_results[i];
+        if (!read_results[i] &&
+            read_results[i].error() == ErrorCode::OBJECT_NOT_FOUND) {
+            auto ignored = master_client_.InvalidateSharedKv(
+                reads[i].key, reads[i].descriptor.allocation_id);
+            (void)ignored;
+        }
+    }
+    return results;
+}
+
 ErrorCode Client::TransferReadRange(
     const Replica::Descriptor& replica_descriptor, std::vector<Slice>& slices,
     uint64_t src_offset) {
@@ -5678,15 +6525,6 @@ void Client::PollAndDispatchTasks() {
     }
 }
 
-void Client::TaskPollThreadMain() {
-    const auto poll_interval = std::chrono::milliseconds(1000);
-
-    while (task_poll_running_.load()) {
-        PollAndDispatchTasks();
-        std::this_thread::sleep_for(poll_interval);
-    }
-}
-
 void Client::SubmitTask(const TaskAssignment& assignment) {
     if (!task_running_.load()) {
         LOG(WARNING) << "action=task_rejected" << ", task_id=" << assignment.id
@@ -5706,6 +6544,7 @@ void Client::SubmitTask(const TaskAssignment& assignment) {
 void Client::ExecuteTask(const ClientTask& client_task) {
     const auto& assignment = client_task.assignment;
     ErrorCode result = ErrorCode::OK;
+    bool target_allocation_failed = false;
 
     try {
         switch (assignment.type) {
@@ -5731,7 +6570,10 @@ void Client::ExecuteTask(const ClientTask& client_task) {
                 struct_json::from_json(payload, assignment.payload);
                 auto move_result =
                     Move(payload.key, payload.tenant_id, payload.source,
-                         payload.target, &assignment.id);
+                         payload.target, &assignment.id,
+                         assignment.retry_capacity_on_master.value_or(false)
+                             ? &target_allocation_failed
+                             : nullptr);
                 if (move_result.has_value()) {
                     result = ErrorCode::OK;
                 } else {
@@ -5790,6 +6632,7 @@ void Client::ExecuteTask(const ClientTask& client_task) {
         // Other errors (e.g., OBJECT_NOT_FOUND, REPLICA_NOT_FOUND) should
         // not be retried
         bool should_retry =
+            !target_allocation_failed &&
             (result == ErrorCode::NO_AVAILABLE_HANDLE) &&
             (current_retry_count < assignment.max_retry_attempts);
 
@@ -5820,23 +6663,28 @@ void Client::ExecuteTask(const ClientTask& client_task) {
             TaskCompleteRequest complete_request;
             complete_request.id = assignment.id;
             complete_request.status = TaskStatus::FAILED;
-            complete_request.message =
-                toString(result) + " (max retries reached: " +
-                std::to_string(assignment.max_retry_attempts) + ")";
+            complete_request.message = toString(result);
+            if (target_allocation_failed) {
+                complete_request.target_allocation_failed = true;
+            } else {
+                complete_request.message +=
+                    " (max retries reached: " +
+                    std::to_string(assignment.max_retry_attempts) + ")";
+            }
             report_completion(complete_request);
         }
     }
 }
 
-void Client::StorageHeartbeatThreadMain() {
+TimerScheduler::Duration Client::RunStorageHeartbeatTick() {
     // How many failed pings before reconnecting via the HA coordinator
-    const int max_ping_fail_count = 3;
+    constexpr int max_ping_fail_count = 3;
     // How long to wait for next ping after success
-    const int success_ping_interval_ms = 1000;
+    constexpr auto success_ping_interval = std::chrono::milliseconds(1000);
     // How long to wait for next ping after failure
-    const int fail_ping_interval_ms = 1000;
-    // Increment after a ping failure, reset after a ping success
-    int ping_fail_count = 0;
+    constexpr auto fail_ping_interval = std::chrono::milliseconds(1000);
+
+    auto& state = *storage_heartbeat_state_;
 
     auto remount_segment = [this]() {
         // This lock must be held until the remount rpc is finished,
@@ -5892,10 +6740,6 @@ void Client::StorageHeartbeatThreadMain() {
         // SEGMENT_NOT_FOUND, which also triggers ScanMeta to
         // re-register offloaded object metadata.
     };
-    // Remounts and metadata retries share one slot.
-    std::future<void> remount_segment_future;
-    std::atomic<bool> gather_refresh_done{true};
-    std::thread gather_refresh_thread;
 
     auto retry_metadata = [this]() {
         auto metadata = transfer_engine_->getMetadata();
@@ -5925,134 +6769,112 @@ void Client::StorageHeartbeatThreadMain() {
         }
     };
 
-    while (storage_heartbeat_running_.load()) {
-        // Join the remount segment thread if it is ready
-        if (remount_segment_future.valid() &&
-            remount_segment_future.wait_for(std::chrono::seconds(0)) ==
-                std::future_status::ready) {
-            remount_segment_future = std::future<void>();
-        }
-        auto ping_result = metrics_
-                               ? metrics_->master_heartbeat_metric.ObservePing(
-                                     [this] { return master_client_.Ping(); })
-                               : master_client_.Ping();
-        if (ping_result) {
-            // Skip refreshes while a publication is still in flight.
-            if (gather_refresh_done.load()) {
-                if (gather_refresh_thread.joinable()) {
-                    gather_refresh_thread.join();
-                }
-                std::string endpoint;
-                {
-                    std::lock_guard<std::mutex> lock(gather_endpoint_mutex_);
-                    endpoint = gather_endpoint_;
-                }
-                if (!endpoint.empty()) {
-                    gather_refresh_done.store(false);
-                    gather_refresh_thread =
-                        std::thread([this, endpoint = std::move(endpoint),
-                                     &gather_refresh_done] {
-                            try {
-                                (void)master_client_.PublishGatherEndpoint(
-                                    GetSegmentEndpoint(), endpoint);
-                            } catch (const std::exception& e) {
-                                LOG(WARNING)
-                                    << "Failed to refresh gather endpoint: "
-                                    << e.what();
-                            }
-                            gather_refresh_done.store(true);
-                        });
-                }
-            }
-            // Reset ping failure count
-            ping_fail_count = 0;
-            last_ping_success_.store(true);
-            auto& ping_response = ping_result.value();
-            if (ping_response.client_status == ClientStatus::NEED_REMOUNT &&
-                !remount_segment_future.valid()) {
-                // Ensure at most one remount segment thread is running
-                remount_segment_future =
-                    std::async(std::launch::async, remount_segment);
-            } else if ((segment_desc_publish_pending_.load() ||
-                        rpc_meta_publish_pending_.load()) &&
-                       !remount_segment_future.valid()) {
-                // Serialize retries with remount so an older attempt cannot
-                // clear the pending status of a newer publication.
-                remount_segment_future =
-                    std::async(std::launch::async, retry_metadata);
-            }
-
-            std::this_thread::sleep_for(
-                std::chrono::milliseconds(success_ping_interval_ms));
-            continue;
-        }
-
-        ping_fail_count++;
-        last_ping_success_.store(false);
-        if (ping_fail_count < max_ping_fail_count) {
-            LOG(ERROR) << "Failed to ping master";
-            std::this_thread::sleep_for(
-                std::chrono::milliseconds(fail_ping_interval_ms));
-            continue;
-        }
-
-        // Exceeded ping failure threshold. Reconnect based on mode.
-        if (leader_coordinator_) {
-            LOG(ERROR)
-                << "Failed to ping master for " << ping_fail_count
-                << " times; fetching latest master view and reconnecting";
-            auto current_view = leader_coordinator_->ReadCurrentView();
-            if (!current_view) {
-                LOG(ERROR) << "Failed to get new master view: "
-                           << toString(current_view.error());
-                std::this_thread::sleep_for(
-                    std::chrono::milliseconds(fail_ping_interval_ms));
-                continue;
-            }
-            if (!current_view.value().has_value()) {
-                LOG(WARNING) << "No active master view is published yet";
-                std::this_thread::sleep_for(
-                    std::chrono::milliseconds(fail_ping_interval_ms));
-                continue;
-            }
-
-            const auto& next_view = current_view.value().value();
-            auto err = SwitchLeader(next_view);
-            if (err != ErrorCode::OK) {
-                LOG(ERROR) << "Failed to connect to master "
-                           << next_view.leader_address << ": " << toString(err);
-                std::this_thread::sleep_for(
-                    std::chrono::milliseconds(fail_ping_interval_ms));
-                continue;
-            }
-
-            LOG(INFO) << "Reconnected to master " << next_view.leader_address;
-            ping_fail_count = 0;
-        } else {
-            const std::string current_master_address = direct_master_address_;
-            LOG(ERROR) << "Failed to ping master for " << ping_fail_count
-                       << " times (non-HA); reconnecting to "
-                       << current_master_address;
-            auto err = ConnectMasterEndpoint(current_master_address);
-            if (err != ErrorCode::OK) {
-                LOG(ERROR) << "Reconnect failed to " << current_master_address
-                           << ": " << toString(err);
-                std::this_thread::sleep_for(
-                    std::chrono::milliseconds(fail_ping_interval_ms));
-                continue;
-            }
-            LOG(INFO) << "Reconnected to master " << current_master_address;
-            last_ping_success_.store(true);
-            ping_fail_count = 0;
-        }
+    // Join the remount segment thread if it is ready
+    if (state.remount_segment_future.valid() &&
+        state.remount_segment_future.wait_for(std::chrono::seconds(0)) ==
+            std::future_status::ready) {
+        state.remount_segment_future = std::future<void>();
     }
-    if (gather_refresh_thread.joinable()) {
-        gather_refresh_thread.join();
+    auto ping_result = metrics_ ? metrics_->master_heartbeat_metric.ObservePing(
+                                      [this] { return master_client_.Ping(); })
+                                : master_client_.Ping();
+    if (ping_result) {
+        // Skip refreshes while a publication is still in flight.
+        if (state.gather_refresh_done.load()) {
+            if (state.gather_refresh_thread.joinable()) {
+                state.gather_refresh_thread.join();
+            }
+            std::string endpoint;
+            {
+                std::lock_guard<std::mutex> lock(gather_endpoint_mutex_);
+                endpoint = gather_endpoint_;
+            }
+            if (!endpoint.empty()) {
+                state.gather_refresh_done.store(false);
+                state.gather_refresh_thread =
+                    std::thread([this, endpoint = std::move(endpoint),
+                                 &done = state.gather_refresh_done] {
+                        try {
+                            (void)master_client_.PublishGatherEndpoint(
+                                GetSegmentEndpoint(), endpoint);
+                        } catch (const std::exception& e) {
+                            LOG(WARNING)
+                                << "Failed to refresh gather endpoint: "
+                                << e.what();
+                        }
+                        done.store(true);
+                    });
+            }
+        }
+        // Reset ping failure count
+        state.ping_fail_count = 0;
+        last_ping_success_.store(true);
+        auto& ping_response = ping_result.value();
+        if (ping_response.client_status == ClientStatus::NEED_REMOUNT &&
+            !state.remount_segment_future.valid()) {
+            // Ensure at most one remount segment thread is running
+            state.remount_segment_future =
+                std::async(std::launch::async, remount_segment);
+        } else if ((segment_desc_publish_pending_.load() ||
+                    rpc_meta_publish_pending_.load()) &&
+                   !state.remount_segment_future.valid()) {
+            // Serialize retries with remount so an older attempt cannot
+            // clear the pending status of a newer publication.
+            state.remount_segment_future =
+                std::async(std::launch::async, retry_metadata);
+        }
+
+        return success_ping_interval;
     }
-    // Finish remounts and metadata retries before destroying the client.
-    if (remount_segment_future.valid()) {
-        remount_segment_future.wait();
+
+    state.ping_fail_count++;
+    last_ping_success_.store(false);
+    if (state.ping_fail_count < max_ping_fail_count) {
+        LOG(ERROR) << "Failed to ping master";
+        return fail_ping_interval;
     }
+
+    // Exceeded ping failure threshold. Reconnect based on mode.
+    if (leader_coordinator_) {
+        LOG(ERROR) << "Failed to ping master for " << state.ping_fail_count
+                   << " times; fetching latest master view and reconnecting";
+        auto current_view = leader_coordinator_->ReadCurrentView();
+        if (!current_view) {
+            LOG(ERROR) << "Failed to get new master view: "
+                       << toString(current_view.error());
+            return fail_ping_interval;
+        }
+        if (!current_view.value().has_value()) {
+            LOG(WARNING) << "No active master view is published yet";
+            return fail_ping_interval;
+        }
+
+        const auto& next_view = current_view.value().value();
+        auto err = SwitchLeader(next_view);
+        if (err != ErrorCode::OK) {
+            LOG(ERROR) << "Failed to connect to master "
+                       << next_view.leader_address << ": " << toString(err);
+            return fail_ping_interval;
+        }
+
+        LOG(INFO) << "Reconnected to master " << next_view.leader_address;
+        state.ping_fail_count = 0;
+    } else {
+        const std::string current_master_address = direct_master_address_;
+        LOG(ERROR) << "Failed to ping master for " << state.ping_fail_count
+                   << " times (non-HA); reconnecting to "
+                   << current_master_address;
+        auto err = ConnectMasterEndpoint(current_master_address);
+        if (err != ErrorCode::OK) {
+            LOG(ERROR) << "Reconnect failed to " << current_master_address
+                       << ": " << toString(err);
+            return fail_ping_interval;
+        }
+        LOG(INFO) << "Reconnected to master " << current_master_address;
+        last_ping_success_.store(true);
+        state.ping_fail_count = 0;
+    }
+    return TimerScheduler::Duration::zero();
 }
 
 ErrorCode Client::FindFirstCompleteReplica(
@@ -6211,8 +7033,9 @@ void Client::UnregisterLocalHotCacheMemory() {
 
 void Client::ProcessSlicesAsync(const std::string& key,
                                 const std::vector<Slice>& slices,
-                                const Replica::Descriptor& replica) {
-    if (!(hot_cache_ && replica.is_memory_replica())) {
+                                const Replica::Descriptor& replica,
+                                HotCachePutToken token) {
+    if (!token.cache_epoch || !hot_cache_ || !replica.is_memory_replica()) {
         return;
     }
 
@@ -6236,7 +7059,7 @@ void Client::ProcessSlicesAsync(const std::string& key,
             ++device_dest_slices;
             continue;
         }
-        if (!hot_cache_handler_->SubmitPutTask(key, slices[i])) {
+        if (!hot_cache_handler_->SubmitPutTask(key, slices[i], token)) {
             LOG(ERROR) << "Failed to submit hot cache put task for key=" << key
                        << " slice_idx=" << i;
             return;
