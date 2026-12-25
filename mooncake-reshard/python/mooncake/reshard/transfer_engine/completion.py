@@ -209,25 +209,16 @@ _active_submission_engine_ids: set[tuple[str, int]] = set()
 
 
 def _completion_status_name(status: Any) -> str:
-    name = getattr(status, "name", None)
-    if isinstance(name, str):
-        return name
-    try:
-        value = int(status)
-    except (TypeError, ValueError):
-        value = None
-    by_value = {
-        0: "COMPLETED",
-        -1: "FAILED_DRAINED",
-        -2: "COMPLETION_UNKNOWN",
-    }
-    if value in by_value:
-        return by_value[value]
-    text = str(status)
-    for candidate in by_value.values():
-        if candidate in text:
-            return candidate
-    return text
+    # Only the two explicit terminal states prove that DMA has drained.
+    # Unknown adapter values must keep the ticket and its allocations alive.
+    value = getattr(status, "name", status)
+    if type(value) is int:
+        return {0: "COMPLETED", -1: "FAILED_DRAINED"}.get(value, "COMPLETION_UNKNOWN")
+    if isinstance(value, str):
+        name = value.removeprefix("ScatterTransferCompletionStatus.")
+        if name in ("COMPLETED", "FAILED_DRAINED"):
+            return name
+    return "COMPLETION_UNKNOWN"
 
 
 def _batch_transfer_with_completion_fence(
@@ -297,13 +288,12 @@ def _drain_completion_ticket(
         if status_name != "COMPLETION_UNKNOWN":
             break
         try:
-            status = ticket.drain(drain_timeout_ms)
+            status_name = _completion_status_name(ticket.drain(drain_timeout_ms))
         except Exception:
             # UNKNOWN means native DMA may still reference caller buffers.
             continue
         except BaseException as error:
             raise _CompletionWaitInterrupted(ticket, error) from error
-        status_name = _completion_status_name(status)
     if status_name == "COMPLETION_UNKNOWN":
         raise _CompletionUnknown(ticket)
     return 0 if status_name == "COMPLETED" else status_name
@@ -513,6 +503,9 @@ class PendingTransferManager:
                     "pending transfer resource handoff is incomplete: "
                     f"{pending_transfer_id}"
                 )
+            # Local registration cleanup also represents pre-submission ABORTED.
+            if isinstance(pending.ticket, _TerminalCleanupTicket):
+                return pending.ticket.status
             status = _completion_status_name(pending.ticket.status)
             if pending.restart_required and status == "COMPLETION_UNKNOWN":
                 return "COMPLETION_UNKNOWN_RESTART_REQUIRED"
@@ -542,7 +535,10 @@ class PendingTransferManager:
             cleanup_engine = pending.engine
         try:
             try:
-                status_name = _completion_status_name(ticket.drain(timeout_ms))
+                if isinstance(ticket, _TerminalCleanupTicket):
+                    status_name = ticket.status
+                else:
+                    status_name = _completion_status_name(ticket.drain(timeout_ms))
             except Exception:
                 return "COMPLETION_UNKNOWN"
             if status_name == "COMPLETION_UNKNOWN":

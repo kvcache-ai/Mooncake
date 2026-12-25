@@ -127,3 +127,24 @@ def test_pending_composite_checks_later_children_after_error(
     tickets[0].result = "COMPLETED"
     assert executor.drain_pending_transfer(pending_id, timeout_ms=0) == "FAILED_DRAINED"
     assert executor.pending_transfer_ids() == ()
+
+
+@pytest.mark.parametrize(
+    "status", ["NOT_COMPLETED", "IN_PROGRESS", "FAILED", "ABORTED"]
+)
+def test_unrecognized_child_status_keeps_batch_pending(
+    clock: Clock, status: str
+) -> None:
+    tickets = [Ticket(clock), Ticket(clock)]
+    executor, pending_id = pending(tickets)
+    tickets[0].result = "COMPLETED"
+    tickets[1].result = status
+
+    assert executor.drain_pending_transfer(pending_id, timeout_ms=0) == (
+        "COMPLETION_UNKNOWN"
+    )
+    assert executor.pending_transfer_ids() == (pending_id,)
+
+    tickets[1].result = "FAILED_DRAINED"
+    assert executor.drain_pending_transfer(pending_id, timeout_ms=0) == "FAILED_DRAINED"
+    assert executor.pending_transfer_ids() == ()
