@@ -23,6 +23,7 @@
 
 #include "common/network.h"
 #include "ha/ha_types.h"
+#include "ha/leadership/leadership_lease.h"
 #include "master_admin_service.h"
 #include "master_config.h"
 #include "master_metric_manager.h"
@@ -1974,6 +1975,31 @@ TEST_F(MasterAdminServerTest,
     admin.Stop();
 }
 
+TEST_F(MasterAdminServerTest,
+       ExpiredLeadershipLeaseMakesAdminServiceUnavailable) {
+    WrappedMasterServiceConfig config;
+    auto lease = std::make_shared<ha::LeadershipLease>();
+    lease->Confirm(ha::LeadershipLease::Clock::now(), std::chrono::seconds(60));
+    config.default_kv_lease_ttl = 0;
+    config.enable_metric_reporting = false;
+    config.leadership_lease = lease;
+    auto service = std::make_shared<WrappedMasterService>(config);
+    ASSERT_EQ(ErrorCode::OK, service->Start());
+    MasterAdminServer admin(0, false);
+    ASSERT_TRUE(admin.Start());
+    admin.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    admin.SetServiceDelegate(service);
+    admin.SetServiceAvailable(true);
+    auto check = [&](bool ready, int status) {
+        auto h = HttpGet(admin.port(), "/health");
+        auto key = ready ? "\"service_ready\":true" : "\"service_ready\":false";
+        EXPECT_TRUE(h.http_status == 200 && h.body.find(key) != h.body.npos);
+        EXPECT_EQ(HttpGet(admin.port(), "/get_all_keys").http_status, status);
+    };
+    check(true, 200);
+    lease->Invalidate();
+    check(false, 503);
+}
 }  // namespace test
 }  // namespace mooncake
 

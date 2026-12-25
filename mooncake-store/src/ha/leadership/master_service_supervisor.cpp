@@ -17,6 +17,7 @@
 #include "config/rpc_protocol_config.h"
 #include "ha/leadership/leader_coordinator_factory.h"
 #include "ha/leadership/leader_label_reconciler.h"
+#include "ha/leadership/leadership_lease.h"
 #include "ha/kv/ha_kv_backend_factory.h"
 #include "ha/oplog/oplog_batch_storage.h"
 #include "ha/oplog/oplog_test_failpoint.h"
@@ -602,6 +603,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
             if (ShutdownObserved(shutdown_requested)) {
                 shutdown_exit(phase, term_lease);  // Does not return.
             }
+            if (term_lease.renewal != nullptr) term_lease.renewal->Stop();
             const ErrorCode err =
                 leader_coordinator.ReleaseLeadership(*leadership_session);
             term_lease = ShutdownLease{.prior_release = err};
@@ -728,6 +730,10 @@ int RunSupervisorLoop(const HABackendSpec& spec,
 
         mooncake::WrappedMasterServiceConfig wrapped_config(
             config, leadership_session->view.view_version);
+        wrapped_config.leadership_lease = leadership_session->lease;
+        auto invalidate_lease = [lease = leadership_session->lease]() {
+            if (lease) lease->Invalidate();
+        };
         // The serving primary handles heartbeats/unmounts, so forward the
         // metadata cleanup config here like the non-HA path does.
         // Keep the gate alive until after the service is destroyed because the
@@ -759,6 +765,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                         MasterService::StopMode::kGracefulDrain);
                     server.stop();
                 } else {
+                    invalidate_lease();
                     wrapped_master_service->RequestStop();
                 }
             });
@@ -780,11 +787,15 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                 // writer accepting already-admitted RPCs during worker_pool
                 // drain while stopping workers/pruner and aborting retry waits.
                 // On step-down/failure, close admission immediately.
+                if (!graceful_sigterm_drain.load(std::memory_order_acquire)) {
+                    invalidate_lease();
+                }
                 wrapped_master_service->RequestStop(
                     graceful_sigterm_drain.load(std::memory_order_acquire)
                         ? MasterService::StopMode::kGracefulDrain
                         : MasterService::StopMode::kImmediate);
                 worker_pool.reset();
+                invalidate_lease();
                 StopLeadershipMonitor(monitor);
                 admin_server.WaitForActiveServiceRequests();
                 wrapped_master_service->Stop();
@@ -802,6 +813,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         };
         wrapped_master_service->SetBatchOpLogTerminalCallback(
             [&](const OrderedOpLogWriterTerminalState& state) {
+                invalidate_lease();
                 serving_state.RequestShutdown([&]() {
                     LOG(ERROR) << "Batch OpLog writer terminal: "
                                << toString(state.error);
@@ -921,7 +933,8 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         worker_pool = std::make_unique<RpcWorkerPool>(
             config.handler_worker_thread_num != 0
                 ? config.handler_worker_thread_num
-                : config.rpc_thread_num);
+                : config.rpc_thread_num,
+            leadership_session->lease);
         mooncake::RegisterRpcService(server, *wrapped_master_service,
                                      worker_pool.get());
         mooncake::RegisterSiblingRpcServices(server, sibling_services,
@@ -930,12 +943,13 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         auto leadership_monitor = leader_coordinator.StartLeadershipMonitor(
             *leadership_session,
             [&server, &admin_server, &serving_state, &listener_started,
-             &label_reconciler, &wrapped_master_service,
-             &graceful_sigterm_drain](auto reason) {
+             &label_reconciler, weak = std::weak_ptr(wrapped_master_service),
+             &graceful_sigterm_drain, invalidate_lease](auto reason) {
                 // Even if graceful SIGTERM already won serving_state, lease
                 // loss revokes authority to commit, so escalate immediately.
+                invalidate_lease();
                 graceful_sigterm_drain.store(false, std::memory_order_release);
-                wrapped_master_service->RequestStop();
+                if (auto svc = weak.lock()) svc->RequestStop();
                 serving_state.RequestShutdown([&]() {
                     admin_server.SetServiceAvailable(false);
                     label_reconciler.SetLeader(false);
@@ -969,7 +983,8 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         std::optional<async_simple::Future<coro_rpc::err_code>> ec;
         TestFailPoint::Wait("supervisor_before_serve_start");
         serving_state.RunIfActive([&]() {
-            if (!ShutdownObserved(shutdown_requested)) {
+            if (!ShutdownObserved(shutdown_requested) &&
+                wrapped_master_service->HasValidLeadershipLease()) {
                 ec.emplace(server.async_start());
                 listener_started = true;
             }
@@ -1012,8 +1027,13 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                 leader_coordinator.PublishServiceReady(*leadership_session);
             if (publish_ready_err == ErrorCode::OK) {
                 TestFailPoint::Wait("supervisor_before_serve_activation");
+                bool lease_expired_before_activation = false;
                 serving_state.RunIfActive([&]() {
                     if (ShutdownObserved(shutdown_requested)) {
+                        return;
+                    }
+                    if (!wrapped_master_service->HasValidLeadershipLease()) {
+                        lease_expired_before_activation = true;
                         return;
                     }
                     ActivateServingState(admin_server, wrapped_master_service,
@@ -1024,7 +1044,18 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                     promotion_ctx->objects.clear();
                     promotion_ctx->segments.clear();
                 });
+                if (lease_expired_before_activation) {
+                    invalidate_lease();
+                    serving_state.RequestShutdown([&]() {
+                        DeactivateServingState(admin_server, label_reconciler);
+                        SetRuntimeState(admin_server,
+                                        MasterRuntimeState::kStandby);
+                        wrapped_master_service->RequestStop();
+                        server.stop();
+                    });
+                }
             } else {
+                invalidate_lease();
                 serving_state.RequestShutdown([&]() {
                     DeactivateServingState(admin_server, label_reconciler);
                     wrapped_master_service->RequestStop();

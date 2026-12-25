@@ -412,7 +412,9 @@ MasterAdminServer::RuntimeSnapshot MasterAdminServer::SnapshotState() const {
         snapshot = RuntimeSnapshot{
             .state = state_,
             .leader_view = leader_view_,
-            .service_available = service_available_,
+            .service_available =
+                service_available_ &&
+                (!service_ || service_->HasValidLeadershipLease()),
         };
         state_provider = runtime_state_provider_;
     }
@@ -588,7 +590,8 @@ std::shared_ptr<WrappedMasterService> MasterAdminServer::AcquireActiveService()
     std::shared_ptr<WrappedMasterService> service;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
-        if (!service_available_ || !service_) {
+        if (!service_available_ || !service_ ||
+            !service_->HasValidLeadershipLease()) {
             return {};
         }
         service = service_;
