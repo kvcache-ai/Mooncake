@@ -23,9 +23,7 @@ def test_fallback_dispatch_and_combine_handle_inactive_rank_with_more_tokens(
 
     def _fake_all_gather_into_tensor(out, inp, group=None):
         assert out.shape[0] == 2
-        assert out.shape[1:] == inp.shape, (
-            f"shape mismatch: out={out.shape}, inp={inp.shape}"
-        )
+        assert out.shape[1:] == inp.shape
         out.zero_()
         out[0].copy_(inp)
 
