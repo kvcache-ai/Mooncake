@@ -21,10 +21,7 @@ fn spawn_membership_sync(
         ) {
             Ok(leases) => {
                 let readable = suspect_runtime_cache.readable_runtimes(&leases);
-                mooncake_store_route::update_readable_filter(
-                    &namespace,
-                    Some(readable),
-                );
+                mooncake_store_route::update_readable_filter(&namespace, Some(readable));
             }
             Err(error) => {
                 any_failed = true;
@@ -45,8 +42,15 @@ fn spawn_membership_sync(
         // Cold-tier device refresh is best-effort and excluded
         // from the main membership backoff. Skip it entirely
         // when this runtime has no local backend.
-        if let Some(owner) = services.cold_tier.as_ref().and_then(std::sync::Weak::upgrade) {
-            if let Err(error) = owner.cold_tier_devices.refresh_device_cache("cold_tier_device_snapshot_refresh") {
+        if let Some(owner) = services
+            .cold_tier
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+        {
+            if let Err(error) = owner
+                .cold_tier_devices
+                .refresh_device_cache("cold_tier_device_snapshot_refresh")
+            {
                 tracing::warn!(
                     error = %error,
                     "background cold tier device cache refresh failed"
@@ -249,7 +253,12 @@ fn flush_async_delete_pending(
         return;
     }
     let wanted = grouped.keys().cloned().collect::<BTreeSet<_>>();
-    let leases = match resolve_report_owners(nodes, live_client_cache, &wanted, Some("live_client_snapshot_replica_track")) {
+    let leases = match resolve_report_owners(
+        nodes,
+        live_client_cache,
+        &wanted,
+        Some("live_client_snapshot_replica_track"),
+    ) {
         Ok(leases) => leases,
         Err(error) => {
             tracing::debug!(
@@ -301,16 +310,14 @@ fn resolve_report_owners(
         .filter(|lease| wanted.contains(&lease.runtime))
         .map(|lease| (lease.runtime.clone(), lease))
         .collect::<BTreeMap<_, _>>();
-    if let Some(operation) = refresh.filter(|_| wanted.iter().any(|runtime| !leases.contains_key(runtime))) {
-        leases = refresh_live_client_cache(
-            nodes,
-            live_client_cache,
-            operation,
-        )?
-        .into_iter()
-        .filter(|lease| wanted.contains(&lease.runtime))
-        .map(|lease| (lease.runtime.clone(), lease))
-        .collect();
+    if let Some(operation) =
+        refresh.filter(|_| wanted.iter().any(|runtime| !leases.contains_key(runtime)))
+    {
+        leases = refresh_live_client_cache(nodes, live_client_cache, operation)?
+            .into_iter()
+            .filter(|lease| wanted.contains(&lease.runtime))
+            .map(|lease| (lease.runtime.clone(), lease))
+            .collect();
     }
     Ok(leases)
 }
@@ -337,9 +344,7 @@ pub(crate) fn refresh_live_client_cache(
     result
 }
 
-fn refresh_due_tenant_quota_policy_cache(
-    quota: &TenantQuota,
-) -> Result<()> {
+fn refresh_due_tenant_quota_policy_cache(quota: &TenantQuota) -> Result<()> {
     let now = current_time_ms();
     let tenants = quota.due_policy_refreshes(now);
     if tenants.is_empty() {

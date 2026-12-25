@@ -518,8 +518,11 @@ fn admin_get_cold_tier_device_does_not_persist_probe_capacity() {
 #[test]
 fn admin_service_uses_shared_in_memory_backend_for_cold_tier_queries() {
     let shared = Arc::new(InMemoryMetadataBackend::new_hard_isolated());
-    let tenant_backend = StoreBackends::from(shared.clone()).for_tenant("tenant-a").expect("tenant view");
-    tenant_backend.metadata
+    let tenant_backend = StoreBackends::from(shared.clone())
+        .for_tenant("tenant-a")
+        .expect("tenant view");
+    tenant_backend
+        .metadata
         .upsert_client_lease(&ClientLease {
             runtime: ClientRuntimeId::new("store-a", ClientEpoch(7)),
             state: ClientLifecycleState::Active,
@@ -528,7 +531,8 @@ fn admin_service_uses_shared_in_memory_backend_for_cold_tier_queries() {
             expires_at_ms: now_ms() + 60_000,
         })
         .expect("lease should store");
-    tenant_backend.metadata
+    tenant_backend
+        .metadata
         .put_cold_tier_device_if_absent(&sample_cold_tier_device("ssd-shared"))
         .expect("device should store");
 
@@ -549,17 +553,22 @@ fn admin_service_uses_shared_in_memory_backend_for_cold_tier_queries() {
 #[test]
 fn admin_service_cold_tier_object_lookup_uses_tenant_scoped_backend() {
     let shared = Arc::new(InMemoryMetadataBackend::new_hard_isolated());
-    let tenant_a = StoreBackends::from(shared.clone()).for_tenant("tenant-a")
+    let tenant_a = StoreBackends::from(shared.clone())
+        .for_tenant("tenant-a")
         .expect("tenant-a view should exist");
-    let tenant_b = StoreBackends::from(shared.clone()).for_tenant("tenant-b")
+    let tenant_b = StoreBackends::from(shared.clone())
+        .for_tenant("tenant-b")
         .expect("tenant-b view should exist");
-    tenant_a.metadata
+    tenant_a
+        .metadata
         .put_cold_tier_device_if_absent(&sample_cold_tier_device("device-a"))
         .expect("tenant-a device should store");
-    tenant_b.metadata
+    tenant_b
+        .metadata
         .put_cold_tier_device_if_absent(&sample_cold_tier_device("device-b"))
         .expect("tenant-b device should store");
-    tenant_a.routes
+    tenant_a
+        .routes
         .compare_exchange(
             &ObjectKey::new("shared-key"),
             None,
@@ -583,7 +592,8 @@ fn admin_service_cold_tier_object_lookup_uses_tenant_scoped_backend() {
             }),
         )
         .expect("tenant-a route should store");
-    tenant_b.routes
+    tenant_b
+        .routes
         .compare_exchange(
             &ObjectKey::new("shared-key"),
             None,
@@ -1007,14 +1017,17 @@ fn cold_tier_list_devices_filters_by_state_and_stable_id() {
     assert_eq!(by_stable.devices[0].device_id, "ssd-list-a");
 
     let by_state = service
-        .list_cold_tier_devices(None, None, Some(ColdTierDeviceState::DisabledByAdmin), None, None)
+        .list_cold_tier_devices(
+            None,
+            None,
+            Some(ColdTierDeviceState::DisabledByAdmin),
+            None,
+            None,
+        )
         .expect("list by state should succeed");
     assert!(by_state
         .devices
         .iter()
         .all(|d| d.state == ColdTierDeviceState::DisabledByAdmin));
-    assert!(by_state
-        .devices
-        .iter()
-        .any(|d| d.device_id == "ssd-list-b"));
+    assert!(by_state.devices.iter().any(|d| d.device_id == "ssd-list-b"));
 }

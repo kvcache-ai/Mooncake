@@ -35,7 +35,10 @@ pub trait MooncakeCompatibilityFacade {
         keys: &[&str],
     ) -> Result<ReadQueryResultCache>;
     fn list_routes_in_scope(&self, scope: &NamespaceScope) -> Result<Vec<ObjectRoute>>;
-    fn list_reuse_candidates(&self, reuse: &mooncake_store_core::ReuseIdentity) -> Result<Vec<ObjectRoute>>;
+    fn list_reuse_candidates(
+        &self,
+        reuse: &mooncake_store_core::ReuseIdentity,
+    ) -> Result<Vec<ObjectRoute>>;
     fn cas_route(
         &self,
         key: &str,
@@ -227,7 +230,9 @@ impl StoreClient {
 
     fn expect_exactly_one<T>(mut items: Vec<T>, operation: &str) -> Result<T> {
         match items.len() {
-            1 => Ok(items.pop().expect("single-item vector should contain one element")),
+            1 => Ok(items
+                .pop()
+                .expect("single-item vector should contain one element")),
             0 => Err(StoreError::InvalidState(format!(
                 "expected exactly one {operation} result, got 0"
             ))),
@@ -246,7 +251,10 @@ impl StoreClient {
             .attribute_u64("mooncake.item_count", keys.len() as u64);
         let result: Result<Vec<Option<ObjectRoute>>> =
             self.route_ops().load_active_routes_bounded(keys);
-        tracker.finish(&result, result.as_ref().map(|routes| routes.len()).unwrap_or(0) as u64);
+        tracker.finish(
+            &result,
+            result.as_ref().map(|routes| routes.len()).unwrap_or(0) as u64,
+        );
         result
     }
 
@@ -258,8 +266,7 @@ impl StoreClient {
     }
 
     fn delete_nof_content(&self, route: &ObjectRoute) -> Result<()> {
-        self
-            .storage_owner
+        self.storage_owner
             .cold_tier_devices
             .nof_targets
             .delete_object(route)
@@ -276,7 +283,12 @@ impl StoreClient {
         key: &str,
     ) -> Result<Option<ObjectRoute>> {
         RouteDeleteAction::after_conflict(
-            previous, current, force, attempt < DEFAULT_PUT_WRITE_RETRY_LIMIT, tenant, key,
+            previous,
+            current,
+            force,
+            attempt < DEFAULT_PUT_WRITE_RETRY_LIMIT,
+            tenant,
+            key,
             |stable_id| match self.nodes.get_handoff(stable_id) {
                 Ok(plan) => plan,
                 Err(error) => {
@@ -345,7 +357,10 @@ impl StoreClient {
         }
         for (owner, entries) in remote {
             let lease = self.lookup_runtime_lease(&owner)?;
-            if !lease.compatibility.supports(ALLOCATION_LIFECYCLE_CLOCK_CAPABILITY) {
+            if !lease
+                .compatibility
+                .supports(ALLOCATION_LIFECYCLE_CLOCK_CAPABILITY)
+            {
                 return Err(StoreError::Unsupported(format!(
                     "allocation owner {} does not support owner-local delete reclaim",
                     owner
@@ -355,12 +370,6 @@ impl StoreClient {
         }
         Ok(())
     }
-
-
-
-
-
-
 
     pub(super) fn remove_object_route_with_retry(
         &self,
@@ -380,7 +389,8 @@ impl StoreClient {
                 !self.storage_owner.cold_tier_devices.nof_targets.is_empty(),
                 tenant,
                 key,
-            )? else {
+            )?
+            else {
                 return Ok(());
             };
             attempt = attempt.saturating_add(1);
@@ -394,15 +404,17 @@ impl StoreClient {
             }
             if action == RouteDeleteAction::MarkCold {
                 let deleting = action.deleting_route(&route);
-                let quota_reservation =
-                    self.tenant_quota.reserve_delete(object_id, object_key, &route)?;
+                let quota_reservation = self
+                    .tenant_quota
+                    .reserve_delete(object_id, object_key, &route)?;
                 let cas = self.route_ops().compare_and_swap_route(
                     object_key,
                     Some(route.version),
                     Some(&deleting),
                 )?;
                 if cas.applied {
-                    self.tenant_quota.finalize_delete(quota_reservation.as_ref())?;
+                    self.tenant_quota
+                        .finalize_delete(quota_reservation.as_ref())?;
                     self.storage_owner.sync_route(&deleting);
                     self.dispatch_cold_backing_delete(&deleting);
                     return Ok(());
@@ -447,8 +459,9 @@ impl StoreClient {
                 // provider operation remains retryable without persisted provider placement.
                 self.delete_nof_content(&route)?;
             }
-            let quota_reservation =
-                self.tenant_quota.reserve_delete(object_id, object_key, &route)?;
+            let quota_reservation = self
+                .tenant_quota
+                .reserve_delete(object_id, object_key, &route)?;
             let cas = if action.requires_provider_delete() {
                 self.route_ops()
                     .delete_route(object_key, Some(route.version))?
@@ -456,7 +469,9 @@ impl StoreClient {
                 self.route_ops().remove_route(&route)?
             };
             if cas.applied {
-                let finalize_result = self.tenant_quota.finalize_delete(quota_reservation.as_ref());
+                let finalize_result = self
+                    .tenant_quota
+                    .finalize_delete(quota_reservation.as_ref());
                 self.schedule_reclaim_after_logical_remove(&route);
                 finalize_result?;
                 return Ok(());
@@ -466,14 +481,8 @@ impl StoreClient {
                 quota_reservation.as_ref(),
                 "route_delete_compare_and_swap_conflict",
             );
-            current = self.retry_route_delete_conflict(
-                &route,
-                cas.current,
-                force,
-                attempt,
-                tenant,
-                key,
-            )?;
+            current =
+                self.retry_route_delete_conflict(&route, cas.current, force, attempt, tenant, key)?;
         }
     }
 
@@ -482,16 +491,17 @@ impl StoreClient {
             .attribute_u64("mooncake.item_count", objects.len() as u64);
         let result: Result<Vec<bool>> = (|| {
             for object in objects {
-                self.ensure_control_plane_tenant(
-                    object.tenant.unwrap_or(self.default_tenant()),
-                )?;
+                self.ensure_control_plane_tenant(object.tenant.unwrap_or(self.default_tenant()))?;
             }
             let keys = objects
                 .iter()
                 .map(|object| {
                     let tenant = object.tenant.unwrap_or(self.default_tenant());
-                    let scope =
-                        NamespaceScope::with_defaults(Some(tenant), object.domain, object.object_set);
+                    let scope = NamespaceScope::with_defaults(
+                        Some(tenant),
+                        object.domain,
+                        object.object_set,
+                    );
                     ObjectKey::from_scope(&scope, object.key)
                 })
                 .collect::<Vec<_>>();
@@ -502,7 +512,10 @@ impl StoreClient {
                 .collect();
             Ok(result)
         })();
-        tracker.finish(&result, result.as_ref().map(|items| items.len()).unwrap_or(0) as u64);
+        tracker.finish(
+            &result,
+            result.as_ref().map(|items| items.len()).unwrap_or(0) as u64,
+        );
         result
     }
 
@@ -567,7 +580,9 @@ impl StoreClient {
                 index,
                 key: request.key,
                 tenant: request.tenant.unwrap_or(self.default_tenant()),
-                domain: request.domain.unwrap_or(mooncake_store_core::DEFAULT_DOMAIN),
+                domain: request
+                    .domain
+                    .unwrap_or(mooncake_store_core::DEFAULT_DOMAIN),
                 object_set: request
                     .object_set
                     .unwrap_or(mooncake_store_core::DEFAULT_OBJECT_SET),
@@ -613,7 +628,9 @@ impl StoreClient {
                     index,
                     key: request.key,
                     tenant: request.tenant.unwrap_or(self.default_tenant()),
-                    domain: request.domain.unwrap_or(mooncake_store_core::DEFAULT_DOMAIN),
+                    domain: request
+                        .domain
+                        .unwrap_or(mooncake_store_core::DEFAULT_DOMAIN),
                     object_set: request
                         .object_set
                         .unwrap_or(mooncake_store_core::DEFAULT_OBJECT_SET),
@@ -635,17 +652,20 @@ impl StoreClient {
         });
     }
 
-    fn put_from_batch_namespace(&self, requests: &[PutFromRequest<'_>]) -> (String, String, String) {
+    fn put_from_batch_namespace(
+        &self,
+        requests: &[PutFromRequest<'_>],
+    ) -> (String, String, String) {
         let tenant = common_value(
             requests
                 .iter()
                 .map(|request| request.tenant.unwrap_or(self.default_tenant())),
         );
-        let domain = common_value(
-            requests
-                .iter()
-                .map(|request| request.domain.unwrap_or(mooncake_store_core::DEFAULT_DOMAIN)),
-        );
+        let domain = common_value(requests.iter().map(|request| {
+            request
+                .domain
+                .unwrap_or(mooncake_store_core::DEFAULT_DOMAIN)
+        }));
         let object_set = common_value(requests.iter().map(|request| {
             request
                 .object_set
@@ -660,11 +680,11 @@ impl StoreClient {
                 .iter()
                 .map(|request| request.tenant.unwrap_or(self.default_tenant())),
         );
-        let domain = common_value(
-            requests
-                .iter()
-                .map(|request| request.domain.unwrap_or(mooncake_store_core::DEFAULT_DOMAIN)),
-        );
+        let domain = common_value(requests.iter().map(|request| {
+            request
+                .domain
+                .unwrap_or(mooncake_store_core::DEFAULT_DOMAIN)
+        }));
         let object_set = common_value(requests.iter().map(|request| {
             request
                 .object_set
@@ -1040,7 +1060,9 @@ impl StoreClient {
         let reclaim_grace_ms = self.local_memory.reclaim_grace_ms;
 
         for replica in &route.replicas {
-            let Some(allocation_id) = replica.allocation_id.filter(|allocation_id| *allocation_id != 0)
+            let Some(allocation_id) = replica
+                .allocation_id
+                .filter(|allocation_id| *allocation_id != 0)
             else {
                 legacy_route.replicas.push(replica.clone());
                 continue;
@@ -1152,7 +1174,8 @@ impl StoreClient {
             }
         } else {
             self.retain_remote_delete_pending_for_shutdown(std::slice::from_ref(&cold_entry));
-            self.async_delete_pending.enqueue(std::slice::from_ref(&cold_entry));
+            self.async_delete_pending
+                .enqueue(std::slice::from_ref(&cold_entry));
         }
     }
 
@@ -1162,7 +1185,9 @@ impl StoreClient {
         }
         let overflow = {
             let mut state = self.state.lock();
-            state.pending_delete_notifications.extend(entries.iter().cloned());
+            state
+                .pending_delete_notifications
+                .extend(entries.iter().cloned());
             if state.pending_delete_notifications.len() <= PENDING_DELETE_SHUTDOWN_FLUSH_CAPACITY {
                 BTreeSet::new()
             } else {
@@ -1198,8 +1223,6 @@ impl StoreClient {
         };
         self.flush_remote_delete_pending_now(entries);
     }
-
-
 }
 
 impl MooncakeCompatibilityFacade for StoreClient {
@@ -1491,7 +1514,9 @@ impl MooncakeCompatibilityFacade for StoreClient {
         let tracker = OperationTracker::new("evacuate_owned_replicas");
         let result: Result<usize> = (|| {
             self.ensure_local_memory()?;
-            mooncake_store_lifecycle::prepare_evacuation(self.lifecycle_state(), || self.enter_draining())?;
+            mooncake_store_lifecycle::prepare_evacuation(self.lifecycle_state(), || {
+                self.enter_draining()
+            })?;
             self.evacuate_owned_replicas_when_draining()
         })();
         tracker.finish(&result, 0);
@@ -1503,7 +1528,10 @@ impl MooncakeCompatibilityFacade for StoreClient {
     }
 
     fn query_route_in_tenant(&self, tenant: &str, key: &str) -> Result<Option<ObjectRoute>> {
-        self.query_route_in_scope(&NamespaceScope::with_defaults(Some(tenant), None, None), key)
+        self.query_route_in_scope(
+            &NamespaceScope::with_defaults(Some(tenant), None, None),
+            key,
+        )
     }
 
     fn query_route_in_scope(
@@ -1520,7 +1548,13 @@ impl MooncakeCompatibilityFacade for StoreClient {
         let result = self
             .ensure_control_plane_tenant(&object_id.scope.tenant)
             .and_then(|()| self.query_route_by_object_id_inner(object_id));
-        tracker.finish(&result, result.as_ref().map(|route| route.is_some() as u64).unwrap_or(0));
+        tracker.finish(
+            &result,
+            result
+                .as_ref()
+                .map(|route| route.is_some() as u64)
+                .unwrap_or(0),
+        );
         result
     }
 
@@ -1540,7 +1574,10 @@ impl MooncakeCompatibilityFacade for StoreClient {
         self.route_ops().list_routes_in_scope(scope)
     }
 
-    fn list_reuse_candidates(&self, reuse: &mooncake_store_core::ReuseIdentity) -> Result<Vec<ObjectRoute>> {
+    fn list_reuse_candidates(
+        &self,
+        reuse: &mooncake_store_core::ReuseIdentity,
+    ) -> Result<Vec<ObjectRoute>> {
         self.ensure_control_plane_tenant(&reuse.tenant)?;
         self.route_ops().list_reuse_candidates(reuse)
     }
@@ -1675,7 +1712,10 @@ impl MooncakeCompatibilityFacade for StoreClient {
             })
             .collect::<Result<Vec<_>>>()?;
         let result = self.route_ops().contains_active_routes_bounded(&keys);
-        tracker.finish(&result, result.as_ref().map(|items| items.len()).unwrap_or(0) as u64);
+        tracker.finish(
+            &result,
+            result.as_ref().map(|items| items.len()).unwrap_or(0) as u64,
+        );
         result
     }
 
@@ -1684,7 +1724,11 @@ impl MooncakeCompatibilityFacade for StoreClient {
     }
 
     fn remove_in_tenant(&self, tenant: &str, key: &str, force: bool) -> Result<()> {
-        self.remove_in_scope(&NamespaceScope::with_defaults(Some(tenant), None, None), key, force)
+        self.remove_in_scope(
+            &NamespaceScope::with_defaults(Some(tenant), None, None),
+            key,
+            force,
+        )
     }
 
     fn batch_remove(&self, objects: &[ObjectRef<'_>], force: bool) -> Result<()> {
@@ -1704,7 +1748,8 @@ impl MooncakeCompatibilityFacade for StoreClient {
                 object.key,
             );
             let object_key = mooncake_store_core::ObjectKey::from_logical_id(&object_id);
-            if let Err(error) = self.remove_object_route_with_retry(&object_id, &object_key, force) {
+            if let Err(error) = self.remove_object_route_with_retry(&object_id, &object_key, force)
+            {
                 let result: Result<()> = Err(error.clone());
                 tracker.finish(&result, 0);
                 return Err(error);
@@ -1947,8 +1992,9 @@ impl MooncakeCompatibilityFacade for StoreClient {
             .attribute_u64("mooncake.item_count", objects.len() as u64);
         let (mut resolved, resolved_indices) = self.resolve_objects(objects)?;
         if resolved.is_empty() && !objects.is_empty() {
-            let result: Result<Vec<Vec<u8>>> =
-                Err(StoreError::NotFound("no resolvable objects in batch".into()));
+            let result: Result<Vec<Vec<u8>>> = Err(StoreError::NotFound(
+                "no resolvable objects in batch".into(),
+            ));
             tracker.finish(&result, 0);
             return result;
         }
@@ -2009,8 +2055,9 @@ impl MooncakeCompatibilityFacade for StoreClient {
             .collect::<Vec<_>>();
         let (mut resolved, resolved_indices) = self.resolve_objects(&objects)?;
         if resolved.is_empty() && !requests.is_empty() {
-            let result: Result<Vec<usize>> =
-                Err(StoreError::NotFound("no resolvable objects in batch".into()));
+            let result: Result<Vec<usize>> = Err(StoreError::NotFound(
+                "no resolvable objects in batch".into(),
+            ));
             tracker.finish(&result, 0);
             return result;
         }
@@ -2120,7 +2167,10 @@ impl MooncakeCompatibilityFacade for StoreClient {
             tracker.finish(&result, 0);
             return result;
         }
-        if dst_offset.checked_add(size).is_none_or(|end| end > buffer_size) {
+        if dst_offset
+            .checked_add(size)
+            .is_none_or(|end| end > buffer_size)
+        {
             let result: Result<usize> = Err(StoreError::InvalidState(format!(
                 "destination overflow: dst_offset={dst_offset} + size={size} > buffer_size={buffer_size}"
             )));
@@ -2133,7 +2183,10 @@ impl MooncakeCompatibilityFacade for StoreClient {
             StoreError::NotFound(format!("tenant={tenant} key={key} could not be resolved"))
         })?;
         let object_length = entry.replica.length as usize;
-        if src_offset.checked_add(size).is_none_or(|end| end > object_length) {
+        if src_offset
+            .checked_add(size)
+            .is_none_or(|end| end > object_length)
+        {
             let result: Result<usize> = Err(StoreError::InvalidState(format!(
                 "source overflow: src_offset={src_offset} + size={size} > object_length={object_length}"
             )));
@@ -2216,7 +2269,10 @@ impl StoreClient {
             }
             Ok(cache)
         })();
-        tracker.finish(&result, result.as_ref().map(|cache| cache.len()).unwrap_or(0) as u64);
+        tracker.finish(
+            &result,
+            result.as_ref().map(|cache| cache.len()).unwrap_or(0) as u64,
+        );
         result
     }
 
@@ -2365,19 +2421,16 @@ impl StoreClient {
                             &refreshed_readable_runtimes,
                         )
                     } else {
-                        let route =
-                            self.route_ops()
-                                .load_route(&object_key)
-                                .and_then(|route| {
-                                    self.resolve_readable_route(
-                                        tenant,
-                                        key,
-                                        route,
-                                        &local_segments,
-                                        &readable_runtimes,
-                                        &refreshed_readable_runtimes,
-                                    )
-                                });
+                        let route = self.route_ops().load_route(&object_key).and_then(|route| {
+                            self.resolve_readable_route(
+                                tenant,
+                                key,
+                                route,
+                                &local_segments,
+                                &readable_runtimes,
+                                &refreshed_readable_runtimes,
+                            )
+                        });
                         if route.is_err() {
                             warn!(
                                 runtime = %self.lease.runtime,
@@ -2412,12 +2465,18 @@ impl StoreClient {
                         fragment_results.push(RANGE_READ_ERROR);
                         continue;
                     }
-                    if dst_offset.checked_add(size).is_none_or(|end| end > buffer_size) {
+                    if dst_offset
+                        .checked_add(size)
+                        .is_none_or(|end| end > buffer_size)
+                    {
                         fragment_results.push(RANGE_READ_ERROR);
                         continue;
                     }
                     let object_length = resolved_obj.replica.length as usize;
-                    if src_offset.checked_add(size).is_none_or(|end| end > object_length) {
+                    if src_offset
+                        .checked_add(size)
+                        .is_none_or(|end| end > object_length)
+                    {
                         fragment_results.push(RANGE_READ_ERROR);
                         continue;
                     }
@@ -2523,7 +2582,8 @@ impl Drop for StoreClient {
         }
         if self.owns_cold_tier_lifecycle {
             self.cleanup_owned_routes_on_shutdown();
-            self.storage_owner.unregister_cold_tier_devices_on_shutdown();
+            self.storage_owner
+                .unregister_cold_tier_devices_on_shutdown();
         }
         if !self.owns_local_state_lifecycle {
             self.peer_server.shutdown(&self.remote);
@@ -2574,7 +2634,6 @@ impl Drop for StoreClient {
             let _ = memory.release_scratch(transport);
         }
     }
-
 }
 
 impl StoreClient {
@@ -2643,7 +2702,7 @@ fn multi_buffer_requests_have_device_targets(requests: &[MultiBufferGetRequest<'
         request.buffers.iter().any(|buffer| {
             !buffer.is_empty()
                 && mooncake_store_rs_transport::ascend_pointer_is_device(
-                    buffer.as_ptr() as *mut c_void,
+                    buffer.as_ptr() as *mut c_void
                 ) == Some(true)
         })
     })
@@ -2668,9 +2727,8 @@ fn flatten_buffers_with_device_staging<'a>(
     use std::ffi::c_void;
     if let [buffer] = buffers {
         if buffer.is_empty()
-            || mooncake_store_rs_transport::ascend_pointer_is_device(
-                buffer.as_ptr() as *mut c_void,
-            ) != Some(true)
+            || mooncake_store_rs_transport::ascend_pointer_is_device(buffer.as_ptr() as *mut c_void)
+                != Some(true)
         {
             return Ok(std::borrow::Cow::Borrowed(buffer));
         }
@@ -2679,9 +2737,8 @@ fn flatten_buffers_with_device_staging<'a>(
     let mut flattened = Vec::with_capacity(total);
     for buffer in buffers {
         if !buffer.is_empty()
-            && mooncake_store_rs_transport::ascend_pointer_is_device(
-                buffer.as_ptr() as *mut c_void,
-            ) == Some(true)
+            && mooncake_store_rs_transport::ascend_pointer_is_device(buffer.as_ptr() as *mut c_void)
+                == Some(true)
         {
             let mut host = vec![0u8; buffer.len()];
             mooncake_store_rs_transport::ascend_copy_d2h(

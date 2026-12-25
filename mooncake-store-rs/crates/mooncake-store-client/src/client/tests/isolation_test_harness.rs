@@ -22,14 +22,15 @@ use std::sync::Arc;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+use mooncake_store_core::{
+    ClientLifecycleState, MetadataBackend, TenantPolicy, TenantPolicyScope, TenantPolicySpec,
+    TenantQuotaPolicy,
+};
 use mooncake_store_rs_metadata::InMemoryMetadataBackend;
-use mooncake_store_core::{MetadataBackend, ClientLifecycleState, TenantPolicy, TenantPolicyScope, TenantPolicySpec, TenantQuotaPolicy};
 use mooncake_store_test_utils::fixtures::test_future_expiry_ms;
 use mooncake_store_test_utils::transport::TestTransport;
 
-use crate::{
-    LocalMemoryConfig, MooncakeCompatibilityFacade, StoreClient, StoreClientBuilder,
-};
+use crate::{LocalMemoryConfig, MooncakeCompatibilityFacade, StoreClient, StoreClientBuilder};
 
 /// A fixture composed of several Active `StoreClient` instances sharing the
 /// same `InMemoryMetadataBackend` and `TestTransport` hub. Each client has a
@@ -178,9 +179,6 @@ pub(super) fn install_tenant_quota_policy(
 /// strict-quota path is exercised but never triggers admit-deny in tests
 /// that do not specifically target quota enforcement.
 #[allow(dead_code)]
-pub(super) fn install_generous_quota_policy(
-    metadata: &Arc<InMemoryMetadataBackend>,
-    tenant: &str,
-) {
+pub(super) fn install_generous_quota_policy(metadata: &Arc<InMemoryMetadataBackend>, tenant: &str) {
     install_tenant_quota_policy(metadata, tenant, Some(1u64 << 30), Some(1_000_000usize));
 }

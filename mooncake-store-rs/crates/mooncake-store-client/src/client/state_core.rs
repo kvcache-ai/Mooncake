@@ -20,7 +20,6 @@ impl LiveClientCache {
     pub(crate) fn retained_snapshot(&self) -> Option<Vec<ClientLease>> {
         self.membership.retained_snapshot()
     }
-
 }
 
 pub(crate) fn cached_live_client_snapshot(
@@ -55,8 +54,6 @@ pub(crate) fn shared_live_client_cache(namespace: &str) -> SharedLiveClientCache
         .or_insert_with(|| Arc::new(Mutex::new(LiveClientCache::default())))
         .clone()
 }
-
-
 
 fn current_time_ms() -> u64 {
     std::time::SystemTime::now()
@@ -541,7 +538,6 @@ mod state_core_tests {
         assert!(retry.is_ready(0));
         assert_eq!(retry.consecutive_failures, 0);
     }
-
 }
 
 #[derive(Default)]
@@ -692,8 +688,6 @@ type PendingDeleteQueue = ReclaimQueue<AllocationIdentity>;
 /// existing pending-delete GC reclaim path.
 type PendingColdDelete = ReclaimToken<ColdDeleteTarget>;
 type PendingColdDeleteQueue = ReclaimQueue<ColdDeleteTarget>;
-
-
 
 #[derive(Default)]
 struct LocalAllocatorState {
@@ -1341,9 +1335,9 @@ impl LocalAllocatorState {
         owner: &ClientRuntimeId,
         identity: &AllocationIdentity,
     ) -> bool {
-        self.allocation_pins.get(identity).is_some_and(|pin| {
-            pin.refs != 0 && pin.deferred_release_owner.as_ref() == Some(owner)
-        })
+        self.allocation_pins
+            .get(identity)
+            .is_some_and(|pin| pin.refs != 0 && pin.deferred_release_owner.as_ref() == Some(owner))
     }
 
     #[cfg(test)]
@@ -1691,9 +1685,7 @@ impl LocalAllocatorState {
                 },
             );
             if matches_current {
-                candidates.push(PendingPublication {
-                    identity,
-                });
+                candidates.push(PendingPublication { identity });
             }
         }
         candidates
@@ -1727,7 +1719,7 @@ impl LocalAllocatorState {
                     PendingAllocation::Legacy { .. } | PendingAllocation::Publication { .. } => {
                         None
                     }
-        });
+                });
         if let Some(previous_next_attempt_at_ms) = previous_next_attempt_at_ms {
             self.remove_pending_publication_ready(
                 previous_next_attempt_at_ms,
@@ -1756,7 +1748,6 @@ impl LocalAllocatorState {
             })
             .collect()
     }
-
 }
 
 #[derive(Clone, Copy)]
@@ -1866,7 +1857,13 @@ impl SegmentAllocator {
                 .ok_or_else(|| {
                 StoreError::InvalidState("segment reservation overflow".to_string())
             })?;
-            self.allocations.insert(offset_bytes, SegmentAllocation { length_bytes, allocation_id });
+            self.allocations.insert(
+                offset_bytes,
+                SegmentAllocation {
+                    length_bytes,
+                    allocation_id,
+                },
+            );
             return Ok(mooncake_store_core::SegmentReservation {
                 owner: owner.clone(),
                 segment_name: segment_name.clone(),
@@ -2226,7 +2223,6 @@ enum ReclaimMode {
     Scheduled,
     Immediate,
     Deferred,
-
 }
 
 #[cfg(test)]
@@ -2281,11 +2277,14 @@ mod offload_pin_tests {
                 reservation.allocation_id,
             )
             .expect("duplicate deferred release should be idempotent");
-        assert_eq!(allocator.allocation_identity(&AllocationSpan {
-            segment_name: segment_name.clone(),
-            offset_bytes: reservation.offset_bytes,
-            length_bytes: reservation.length_bytes,
-        }), Some(identity.clone()));
+        assert_eq!(
+            allocator.allocation_identity(&AllocationSpan {
+                segment_name: segment_name.clone(),
+                offset_bytes: reservation.offset_bytes,
+                length_bytes: reservation.length_bytes,
+            }),
+            Some(identity.clone())
+        );
         assert_eq!(allocator.usage_bytes().0, 4096);
 
         allocator

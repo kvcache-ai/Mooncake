@@ -62,7 +62,8 @@ impl StoreClient {
         value_len: usize,
         operation: &'static str,
     ) -> Result<Option<ObjectRoute>> {
-        self.tenant_quota.finalize_put(reservation, route, value_len)?;
+        self.tenant_quota
+            .finalize_put(reservation, route, value_len)?;
         log_route_publish_sample(&self.lease.runtime, route, value_len, operation);
         let _ = self
             .cold_tier
@@ -153,10 +154,9 @@ impl StoreClient {
             let (targets, reservations) = match reserve_result {
                 Ok(reserved) => reserved,
                 Err(error) => {
-                    let quota_abort = self.tenant_quota.abort(
-                        quota_reservation.as_ref(),
-                        "allocation_reserve_failed",
-                    );
+                    let quota_abort = self
+                        .tenant_quota
+                        .abort(quota_reservation.as_ref(), "allocation_reserve_failed");
                     if attempt < max_write_attempts
                         && self.should_retry_put_after_reservation_failure(&error, &policy)
                     {
@@ -214,10 +214,9 @@ impl StoreClient {
                         &reservations,
                         "put_stage_write_failed",
                     );
-                    let _ = self.tenant_quota.abort(
-                        quota_reservation.as_ref(),
-                        "replica_write_failed",
-                    );
+                    let _ = self
+                        .tenant_quota
+                        .abort(quota_reservation.as_ref(), "replica_write_failed");
                     self.note_remote_write_failure(&targets, &error, "remote_write_failed");
                     if attempt < max_write_attempts
                         && self.should_retry_put_after_write_failure(&error, &policy)
@@ -237,7 +236,9 @@ impl StoreClient {
                 }
             };
             let expected_version = current.as_ref().map(|route| route.version);
-            let next_version = current.as_ref().map_or(RouteVersion(1), |route| route.version.next());
+            let next_version = current
+                .as_ref()
+                .map_or(RouteVersion(1), |route| route.version.next());
             let checksum = payload_checksum(value);
             let mut route = ObjectRoute {
                 storage_policy: (!policy.storage_policy.is_default())
@@ -273,7 +274,8 @@ impl StoreClient {
                     .collect(),
                 cold_backing: None,
 
-                nof_backing: None,};
+                nof_backing: None,
+            };
             mooncake_store_core::apply_route_identity(&mut route, object_id);
             let cas_tracker = OperationTracker::new("put_stage_route_cas")
                 .attribute_str("mooncake.tenant", tenant)
@@ -1500,41 +1502,39 @@ impl StoreClient {
     ) -> Result<BTreeSet<AllocationSpan>> {
         if previous_owner_scan == mooncake_store_route::RouteOwnerScanStatus::Incomplete {
             return Err(StoreError::Transport(
-                "owner route scan incomplete; stale allocation reclamation is deferred"
-                    .to_string(),
+                "owner route scan incomplete; stale allocation reclamation is deferred".to_string(),
             ));
         }
         let mut allocations = BTreeSet::new();
         let owner = self.lease.runtime.clone();
-        let scan_status = self
-            .route_ops()
-            .visit_routes_by_replica_owner_with_status(&owner, &mut |route| {
-                let object_id = self.route_object_id(&route)?;
-                let tenant = object_id.scope.tenant;
-                let key = object_id.logical_key;
-                let Some(current) = self.query_route_in_tenant(&tenant, &key)? else {
-                    return Ok(());
-                };
-                if current.state != RouteState::Active {
-                    return Ok(());
-                }
-                for replica in current
-                    .replicas
-                    .iter()
-                    .filter(|replica| replica.owner == owner)
-                {
-                    allocations.insert(AllocationSpan {
-                        segment_name: replica.segment_name.clone(),
-                        offset_bytes: replica.segment_offset,
-                        length_bytes: replica.length,
-                    });
-                }
-                Ok(())
-            })?;
+        let scan_status =
+            self.route_ops()
+                .visit_routes_by_replica_owner_with_status(&owner, &mut |route| {
+                    let object_id = self.route_object_id(&route)?;
+                    let tenant = object_id.scope.tenant;
+                    let key = object_id.logical_key;
+                    let Some(current) = self.query_route_in_tenant(&tenant, &key)? else {
+                        return Ok(());
+                    };
+                    if current.state != RouteState::Active {
+                        return Ok(());
+                    }
+                    for replica in current
+                        .replicas
+                        .iter()
+                        .filter(|replica| replica.owner == owner)
+                    {
+                        allocations.insert(AllocationSpan {
+                            segment_name: replica.segment_name.clone(),
+                            offset_bytes: replica.segment_offset,
+                            length_bytes: replica.length,
+                        });
+                    }
+                    Ok(())
+                })?;
         if scan_status == mooncake_store_route::RouteOwnerScanStatus::Incomplete {
             return Err(StoreError::Transport(
-                "owner route scan incomplete; stale allocation reclamation is deferred"
-                    .to_string(),
+                "owner route scan incomplete; stale allocation reclamation is deferred".to_string(),
             ));
         }
         Ok(allocations)
@@ -1664,15 +1664,16 @@ impl StoreClient {
             self.pin_draining_lease_for_evacuation()?;
             let owner = self.lease.runtime.clone();
             let mut had_routes = false;
-            let owner_scan_status = self
-                .route_ops()
-                .visit_routes_by_replica_owner_with_status(&owner, &mut |route| {
+            let owner_scan_status = self.route_ops().visit_routes_by_replica_owner_with_status(
+                &owner,
+                &mut |route| {
                     had_routes = true;
                     if migrate_route(&route)? {
                         migrated = migrated.saturating_add(1);
                     }
                     Ok(())
-                })?;
+                },
+            )?;
 
             let live_allocations = self.current_owned_allocations(owner_scan_status)?;
             let _ = self.release_stale_local_allocations(&live_allocations)?;
@@ -2674,9 +2675,8 @@ impl StoreClient {
             // H2D copy -- that is what the C++ Store does for every replica.
             let local_device_destination = if is_local {
                 runs_per_request[index].first().is_some_and(|run| {
-                    mooncake_store_rs_transport::ascend_pointer_is_device(
-                        run.dest as *mut c_void,
-                    ) == Some(true)
+                    mooncake_store_rs_transport::ascend_pointer_is_device(run.dest as *mut c_void)
+                        == Some(true)
                 })
             } else {
                 false
@@ -2733,8 +2733,7 @@ impl StoreClient {
                     )?);
                 }
             } else {
-                let open_segment_name =
-                    self.replica_transport_open_segment_name(&entry.replica)?;
+                let open_segment_name = self.replica_transport_open_segment_name(&entry.replica)?;
                 let (segment, info) = {
                     let mut state = self.state.lock();
                     let (segment, mut info) =
@@ -3182,7 +3181,8 @@ impl StoreClient {
                     if !hot_pins_by_owner.contains_key(owner) {
                         let lease_opt = self.nodes.get_client_lease(owner).ok().flatten();
                         if let Some(lease) = lease_opt {
-                            hot_pins_by_owner.insert(owner.clone(), (lease, Vec::new(), Vec::new()));
+                            hot_pins_by_owner
+                                .insert(owner.clone(), (lease, Vec::new(), Vec::new()));
                         } else {
                             // Can't resolve lease — skip pin for this owner
                             continue;
@@ -3196,9 +3196,9 @@ impl StoreClient {
 
                 // Issue PinForRead RPCs (synchronous, must confirm before RDMA)
                 for (owner, (lease, ref names, ref offsets)) in &hot_pins_by_owner {
-                    if let Err(e) =
-                        self.remote
-                            .pin_for_read(lease, names.clone(), offsets.clone())
+                    if let Err(e) = self
+                        .remote
+                        .pin_for_read(lease, names.clone(), offsets.clone())
                     {
                         debug!(
                             runtime = %self.lease.runtime,
@@ -3305,7 +3305,9 @@ impl StoreClient {
 
             let cold_batch_start = Instant::now();
             let mut hard_error: Option<StoreError> = None;
-            let batch_results = self.remote.batch_read_from_cold(&self.route_namespace, inputs);
+            let batch_results = self
+                .remote
+                .batch_read_from_cold(&self.route_namespace, inputs);
 
             // Phase 3: Process batch results → RDMA+ACK.
             for result in batch_results {
@@ -3361,7 +3363,8 @@ impl StoreClient {
                         reply.segment_offset,
                         index,
                     ));
-                    if let Err(error) = Self::validate_remote_cold_read_reply(&resolved[index], &reply)
+                    if let Err(error) =
+                        Self::validate_remote_cold_read_reply(&resolved[index], &reply)
                     {
                         hard_error = Some(error);
                         continue;
@@ -3444,8 +3447,7 @@ impl StoreClient {
                     entry.2.push(*seg_offset);
                 }
                 for (_, (lease, names, offsets)) in ack_by_owner {
-                    self.remote
-                        .ack_cold_read_complete(&lease, names, offsets);
+                    self.remote.ack_cold_read_complete(&lease, names, offsets);
                 }
             }
             cold_ack_ms = cold_ack_start.elapsed().as_millis() as u64;
@@ -3523,10 +3525,13 @@ impl StoreClient {
 
                 let mut retry_groups = remote::ColdReadBatch::default();
                 for &index in &fire_indices {
-                    let lease = self.lookup_cold_backing_owner_lease(&resolved[index].replica.owner)?;
+                    let lease =
+                        self.lookup_cold_backing_owner_lease(&resolved[index].replica.owner)?;
                     retry_groups.push(lease, index, &resolved[index]);
                 }
-                let retry_batch_results = self.remote.batch_read_from_cold(&self.route_namespace, retry_groups);
+                let retry_batch_results = self
+                    .remote
+                    .batch_read_from_cold(&self.route_namespace, retry_groups);
 
                 // Process retry results.
                 let mut retry_succeeded_pins: Vec<(ClientLease, String, u64, usize)> = Vec::new();
@@ -3657,8 +3662,7 @@ impl StoreClient {
                         entry.2.push(*seg_offset);
                     }
                     for (_, (lease, names, offsets)) in ack_by_owner {
-                        self.remote
-                            .ack_cold_read_complete(&lease, names, offsets);
+                        self.remote.ack_cold_read_complete(&lease, names, offsets);
                     }
                 }
 
@@ -4080,10 +4084,8 @@ impl StoreClient {
         let backend = match self
             .storage_owner
             .cold_tier_devices
-            .backend_for_with_refresh(
-                cold_backing,
-                reason,
-            ) {
+            .backend_for_with_refresh(cold_backing, reason)
+        {
             Ok(backend) => backend,
             Err(error) => {
                 warn!(
@@ -4147,9 +4149,14 @@ impl StoreClient {
             routes,
             &self.lease.runtime,
             readable_runtimes,
-            |replica| Self::replica_is_readable(
-                replica, &self.lease.runtime, local_segments, readable_runtimes,
-            ),
+            |replica| {
+                Self::replica_is_readable(
+                    replica,
+                    &self.lease.runtime,
+                    local_segments,
+                    readable_runtimes,
+                )
+            },
         );
         self.report_grouped_route_hits_best_effort(
             hits.local,
@@ -5445,11 +5452,8 @@ impl StoreClient {
                     route_version = resolved.route.version.0,
                     "triggering synchronous cold restore for selected cold backing"
                 );
-                self.migrations.restore_on_owner(
-                    self,
-                    resolved,
-                    request_deadline,
-                )?;
+                self.migrations
+                    .restore_on_owner(self, resolved, request_deadline)?;
                 continue;
             }
             match self.execute_selected_replica_direct(
@@ -5504,11 +5508,10 @@ impl StoreClient {
                                 route_version = resolved.route.version.0,
                                 "RDMA failover triggering synchronous cold restore"
                             );
-                            match self.migrations.restore_on_owner(
-                                self,
-                                resolved,
-                                request_deadline,
-                            ) {
+                            match self
+                                .migrations
+                                .restore_on_owner(self, resolved, request_deadline)
+                            {
                                 Ok(()) => continue,
                                 Err(cold_err) => {
                                     debug!(
