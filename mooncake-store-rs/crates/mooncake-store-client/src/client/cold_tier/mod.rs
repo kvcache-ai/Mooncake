@@ -3,8 +3,6 @@ mod control;
 mod device;
 mod registry;
 pub(in crate::client) use device::ColdTierDeviceManager;
-#[cfg(feature = "kvcs-capi")]
-pub(in crate::client) use registry::bootstrap_cold_tier_device_record;
 pub(in crate::client) use registry::{refresh_cold_tier_device_cache, register_devices};
 mod eviction;
 mod helpers;

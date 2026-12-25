@@ -1,5 +1,6 @@
-// Cold tier state types and admission control.
-// Included via `include!()` at module level in state_core.rs.
+//! Cold tier state types and admission control.
+
+use super::*;
 
 /// Controls what happens to cold-tier routes and SSD data during `StoreClient::drop`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -22,18 +23,18 @@ pub(crate) type SharedColdTierDeviceCache = Arc<Mutex<ColdTierDeviceCache>>;
 #[derive(Default)]
 pub(crate) struct ColdTierDeviceCache {
     refreshed_at: Option<Instant>,
-    devices: Vec<ColdTierDeviceRecord>,
+    pub(super) devices: Vec<ColdTierDeviceRecord>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-struct ColdTierDeviceSnapshot {
+pub(super) struct ColdTierDeviceSnapshot {
     cache_initialized: bool,
-    total_devices: usize,
-    schedulable_devices: usize,
-    total_used_bytes: u64,
-    total_reserved_bytes: u64,
-    total_capacity_bytes: Option<u64>,
-    by_state: BTreeMap<mooncake_store_core::ColdTierDeviceState, usize>,
+    pub(super) total_devices: usize,
+    pub(super) schedulable_devices: usize,
+    pub(super) total_used_bytes: u64,
+    pub(super) total_reserved_bytes: u64,
+    pub(super) total_capacity_bytes: Option<u64>,
+    pub(super) by_state: BTreeMap<mooncake_store_core::ColdTierDeviceState, usize>,
 }
 
 pub(crate) fn cold_tier_device_visible_in_cache(device: &ColdTierDeviceRecord) -> bool {
@@ -43,7 +44,7 @@ pub(crate) fn cold_tier_device_visible_in_cache(device: &ColdTierDeviceRecord) -
 }
 
 impl ColdTierDeviceCache {
-    fn observability_snapshot(&self) -> ColdTierDeviceSnapshot {
+    pub(super) fn observability_snapshot(&self) -> ColdTierDeviceSnapshot {
         let visible_devices = self
             .devices
             .iter()
@@ -126,92 +127,92 @@ pub(crate) fn shared_cold_tier_device_cache(namespace: &str) -> SharedColdTierDe
         .clone()
 }
 
-struct StorageOwnerColdTierConfig {
-    resolver: ColdTierBackendResolver,
-    nof_targets: cold_tier::nof::NofTargetManager,
-    devices: SharedColdTierDeviceCache,
-    watermarks: ColdTierWatermarkConfig,
-    rate_limits: ColdTierRateLimitConfig,
-    offload_mode: ColdTierOffloadMode,
-    offload_priority: ColdTierOffloadPriorityConfig,
-    runtime: ClientRuntimeId,
+pub(super) struct StorageOwnerColdTierConfig {
+    pub(super) resolver: ColdTierBackendResolver,
+    pub(super) nof_targets: cold_tier::nof::NofTargetManager,
+    pub(super) devices: SharedColdTierDeviceCache,
+    pub(super) watermarks: ColdTierWatermarkConfig,
+    pub(super) rate_limits: ColdTierRateLimitConfig,
+    pub(super) offload_mode: ColdTierOffloadMode,
+    pub(super) offload_priority: ColdTierOffloadPriorityConfig,
+    pub(super) runtime: ClientRuntimeId,
 }
 
-struct ColdTierOffloadManager {
-    queue: Mutex<PendingOffloadQueue>,
-    materializing: AtomicBool,
-    settling_backings: Mutex<BTreeMap<ColdBackingIdentity, usize>>,
+pub(super) struct ColdTierOffloadManager {
+    pub(super) queue: Mutex<PendingOffloadQueue>,
+    pub(super) materializing: AtomicBool,
+    pub(super) settling_backings: Mutex<BTreeMap<ColdBackingIdentity, usize>>,
     /// Serializes local offload publication against extent-store orphan
     /// reclamation. Materialization holds read access from payload reservation
     /// through route CAS, rollback, and settlement; an orphan sweep takes write
     /// access around live-index construction and reclamation.
-    publication_gate: parking_lot::RwLock<()>,
+    pub(super) publication_gate: parking_lot::RwLock<()>,
     #[cfg(test)]
-    orphan_sweep_waiters: Mutex<usize>,
+    pub(super) orphan_sweep_waiters: Mutex<usize>,
     #[cfg(test)]
-    orphan_sweep_waiters_changed: parking_lot::Condvar,
+    pub(super) orphan_sweep_waiters_changed: parking_lot::Condvar,
 }
 
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
-struct ColdBackingIdentity {
-    owner: ClientRuntimeId,
-    cold_tier_id: String,
-    object_locator: String,
+pub(super) struct ColdBackingIdentity {
+    pub(super) owner: ClientRuntimeId,
+    pub(super) cold_tier_id: String,
+    pub(super) object_locator: String,
 }
 
 #[derive(Default)]
-struct ColdTierCleanupManager {
-    scheduler: Arc<Mutex<FreeSchedulerState>>,
+pub(super) struct ColdTierCleanupManager {
+    pub(super) scheduler: Arc<Mutex<FreeSchedulerState>>,
 }
 
-struct ColdTierCleanupGuard {
-    scheduler: Arc<Mutex<FreeSchedulerState>>,
-    device_id: String,
+pub(super) struct ColdTierCleanupGuard {
+    pub(super) scheduler: Arc<Mutex<FreeSchedulerState>>,
+    pub(super) device_id: String,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-struct PendingOffloadQueueSnapshot {
-    total_pending: usize,
-    ready: usize,
-    delayed: usize,
-    max_attempts: u32,
-    total_attempts: u64,
+pub(super) struct PendingOffloadQueueSnapshot {
+    pub(super) total_pending: usize,
+    pub(super) ready: usize,
+    pub(super) delayed: usize,
+    pub(super) max_attempts: u32,
+    pub(super) total_attempts: u64,
 }
 
-struct PendingOffloadQueue {
-    entries: VecDeque<PendingOffloadEntry>,
-    keys: BTreeSet<PendingOffloadKey>,
-    in_flight: BTreeSet<PendingOffloadKey>,
-    priority: ColdTierOffloadPriorityConfig,
+pub(super) struct PendingOffloadQueue {
+    pub(super) entries: VecDeque<PendingOffloadEntry>,
+    pub(super) keys: BTreeSet<PendingOffloadKey>,
+    pub(super) in_flight: BTreeSet<PendingOffloadKey>,
+    pub(super) priority: ColdTierOffloadPriorityConfig,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
-struct PendingOffloadKey {
-    route_key: ObjectKey,
+pub(super) struct PendingOffloadKey {
+    pub(super) route_key: ObjectKey,
 }
 
 #[derive(Clone, Debug)]
-struct PendingOffloadEntry {
-    key: PendingOffloadKey,
-    route_version: RouteVersion,
-    attempts: u32,
-    not_before: Instant,
-    enqueued_at: Instant,
-    length_bytes: Option<u64>,
+pub(super) struct PendingOffloadEntry {
+    pub(super) key: PendingOffloadKey,
+    pub(super) route_version: RouteVersion,
+    pub(super) attempts: u32,
+    pub(super) not_before: Instant,
+    pub(super) enqueued_at: Instant,
+    pub(super) length_bytes: Option<u64>,
 }
 
-struct ColdTierOffloadRunGuard<'a> {
-    manager: &'a ColdTierOffloadManager,
+pub(super) struct ColdTierOffloadRunGuard<'a> {
+    pub(super) manager: &'a ColdTierOffloadManager,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ColdTierAdmissionOp {
+pub(super) enum ColdTierAdmissionOp {
     Offload,
     Restore,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ColdTierAdmissionRejection {
+pub(super) enum ColdTierAdmissionRejection {
     RuntimeLimit,
     DeviceLimit,
     DevicePaused,
@@ -241,7 +242,7 @@ pub(super) struct OffloadPressureTracker {
 }
 
 impl OffloadPressureTracker {
-    fn new(config: &ColdTierRateLimitConfig) -> Self {
+    pub(super) fn new(config: &ColdTierRateLimitConfig) -> Self {
         Self {
             pending_depth: AtomicUsize::new(0),
             last_completion_ms: AtomicU64::new(0),
@@ -340,60 +341,60 @@ impl OffloadPressureTracker {
 type ClockHandoffHook = Box<dyn FnMut(&mut StorageClockState) + Send>;
 
 #[derive(Default)]
-struct HotReplicaTracker {
+pub(super) struct HotReplicaTracker {
     // Keep the hand and scan budget with one picker across clock lock handoffs.
     // Pickers and rebuilds take this before clock. Ordinary updates only take clock.
-    selection: Mutex<()>,
-    clock: Mutex<StorageClockState>,
+    pub(super) selection: Mutex<()>,
+    pub(super) clock: Mutex<StorageClockState>,
     #[cfg(test)]
-    before_handoff: Mutex<Option<ClockHandoffHook>>,
+    pub(super) before_handoff: Mutex<Option<ClockHandoffHook>>,
 }
 
-struct ColdTierAdmission {
-    config: ColdTierRateLimitConfig,
-    runtime_offload: Mutex<ColdTierAdmissionBucket>,
-    runtime_restore: Mutex<ColdTierAdmissionBucket>,
-    devices: Mutex<BTreeMap<String, ColdTierDeviceAdmissionState>>,
-    pressure: OffloadPressureTracker,
+pub(super) struct ColdTierAdmission {
+    pub(super) config: ColdTierRateLimitConfig,
+    pub(super) runtime_offload: Mutex<ColdTierAdmissionBucket>,
+    pub(super) runtime_restore: Mutex<ColdTierAdmissionBucket>,
+    pub(super) devices: Mutex<BTreeMap<String, ColdTierDeviceAdmissionState>>,
+    pub(super) pressure: OffloadPressureTracker,
 }
 
-struct ColdTierDeviceAdmissionState {
-    offload: ColdTierAdmissionBucket,
-    restore: ColdTierAdmissionBucket,
-    consecutive_errors: u32,
-    paused_until: Option<Instant>,
-    probe_in_flight: usize,
+pub(super) struct ColdTierDeviceAdmissionState {
+    pub(super) offload: ColdTierAdmissionBucket,
+    pub(super) restore: ColdTierAdmissionBucket,
+    pub(super) consecutive_errors: u32,
+    pub(super) paused_until: Option<Instant>,
+    pub(super) probe_in_flight: usize,
 }
 
-struct ColdTierAdmissionBucket {
-    max_in_flight: usize,
-    ops_per_sec: u32,
-    tokens: f64,
-    last_refill: Instant,
-    in_flight: usize,
+pub(super) struct ColdTierAdmissionBucket {
+    pub(super) max_in_flight: usize,
+    pub(super) ops_per_sec: u32,
+    pub(super) tokens: f64,
+    pub(super) last_refill: Instant,
+    pub(super) in_flight: usize,
 }
 
-struct ColdTierAdmissionPermit {
-    admission: Arc<ColdTierAdmission>,
-    device_id: String,
-    op: ColdTierAdmissionOp,
-    probe: bool,
-    released: AtomicBool,
+pub(super) struct ColdTierAdmissionPermit {
+    pub(super) admission: Arc<ColdTierAdmission>,
+    pub(super) device_id: String,
+    pub(super) op: ColdTierAdmissionOp,
+    pub(super) probe: bool,
+    pub(super) released: AtomicBool,
 }
 
 #[derive(Default)]
-struct FreeSchedulerState {
-    active_devices: BTreeSet<String>,
+pub(super) struct FreeSchedulerState {
+    pub(super) active_devices: BTreeSet<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct ColdTierCleanupResult {
-    scanned_devices: usize,
-    attempted_victims: usize,
-    freed_backings: usize,
-    skipped_backings: usize,
-    restored_devices: usize,
-    reached_low_watermark: bool,
+pub(super) struct ColdTierCleanupResult {
+    pub(super) scanned_devices: usize,
+    pub(super) attempted_victims: usize,
+    pub(super) freed_backings: usize,
+    pub(super) skipped_backings: usize,
+    pub(super) restored_devices: usize,
+    pub(super) reached_low_watermark: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -408,15 +409,15 @@ pub(crate) struct ColdTierCompactionResult {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct PendingDeleteGcResult {
-    scanned_routes: usize,
-    cas_removed_routes: usize,
-    backend_deleted: usize,
-    backend_missing: usize,
-    pending_source_deleted: usize,
-    cas_conflicts: usize,
-    backend_errors: usize,
-    used_bytes_released: u64,
+pub(super) struct PendingDeleteGcResult {
+    pub(super) scanned_routes: usize,
+    pub(super) cas_removed_routes: usize,
+    pub(super) backend_deleted: usize,
+    pub(super) backend_missing: usize,
+    pub(super) pending_source_deleted: usize,
+    pub(super) cas_conflicts: usize,
+    pub(super) backend_errors: usize,
+    pub(super) used_bytes_released: u64,
 }
 
 /// Outcome of one owner-side pending-delete cold reclaim attempt. Shared by the
@@ -440,30 +441,30 @@ pub(crate) struct ColdTierMaintenanceStats {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-struct ReclaimQueueSnapshot {
-    total_pending: usize,
-    due: usize,
-    cold_backing_reclaims: usize,
-    hot_segment_reclaims: usize,
-    by_qos_tier: BTreeMap<String, usize>,
-    by_policy_rank: BTreeMap<u8, usize>,
+pub(super) struct ReclaimQueueSnapshot {
+    pub(super) total_pending: usize,
+    pub(super) due: usize,
+    pub(super) cold_backing_reclaims: usize,
+    pub(super) hot_segment_reclaims: usize,
+    pub(super) by_qos_tier: BTreeMap<String, usize>,
+    pub(super) by_policy_rank: BTreeMap<u8, usize>,
 }
 
-type SharedRestorePromotionQueue = Arc<RestorePromotionQueue>;
-type SharedColdRestoreSingleflight = Arc<ColdRestoreSingleflight>;
+pub(super) type SharedRestorePromotionQueue = Arc<RestorePromotionQueue>;
+pub(super) type SharedColdRestoreSingleflight = Arc<ColdRestoreSingleflight>;
 
-const DEFAULT_RESTORE_PROMOTION_QUEUE_LIMIT: usize = 1024;
+pub(super) const DEFAULT_RESTORE_PROMOTION_QUEUE_LIMIT: usize = 1024;
 
-struct RestorePromotionQueue {
-    state: Mutex<RestorePromotionQueueState>,
-    idle: parking_lot::Condvar,
-    limit: usize,
-    batch_limit: usize,
-    max_in_flight: usize,
+pub(super) struct RestorePromotionQueue {
+    pub(super) state: Mutex<RestorePromotionQueueState>,
+    pub(super) idle: parking_lot::Condvar,
+    pub(super) limit: usize,
+    pub(super) batch_limit: usize,
+    pub(super) max_in_flight: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RestorePromotionPushOutcome {
+pub(super) enum RestorePromotionPushOutcome {
     Accepted,
     Shutdown,
     Duplicate,
@@ -472,40 +473,40 @@ enum RestorePromotionPushOutcome {
 }
 
 #[derive(Default)]
-struct RestorePromotionQueueState {
-    entries: VecDeque<RestorePromotionTask>,
-    keys: BTreeSet<RestorePromotionKey>,
-    in_flight: BTreeSet<RestorePromotionKey>,
-    worker_active: bool,
-    shutdown: bool,
+pub(super) struct RestorePromotionQueueState {
+    pub(super) entries: VecDeque<RestorePromotionTask>,
+    pub(super) keys: BTreeSet<RestorePromotionKey>,
+    pub(super) in_flight: BTreeSet<RestorePromotionKey>,
+    pub(super) worker_active: bool,
+    pub(super) shutdown: bool,
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct RestorePromotionKey {
-    route_key: ObjectKey,
-    route_version: RouteVersion,
+pub(super) struct RestorePromotionKey {
+    pub(super) route_key: ObjectKey,
+    pub(super) route_version: RouteVersion,
 }
 
 #[derive(Clone, Debug)]
-struct RestorePromotionTask {
-    key: RestorePromotionKey,
-    tenant: String,
-    object_id: LogicalObjectId,
-    qos_tier: Option<String>,
-    current: ObjectRoute,
-    payload: Arc<Vec<u8>>,
-    policy: ReplicationPolicy,
-    target_runtime: Option<ClientRuntimeId>,
-    target_segment: Option<SegmentName>,
+pub(super) struct RestorePromotionTask {
+    pub(super) key: RestorePromotionKey,
+    pub(super) tenant: String,
+    pub(super) object_id: LogicalObjectId,
+    pub(super) qos_tier: Option<String>,
+    pub(super) current: ObjectRoute,
+    pub(super) payload: Arc<Vec<u8>>,
+    pub(super) policy: ReplicationPolicy,
+    pub(super) target_runtime: Option<ClientRuntimeId>,
+    pub(super) target_segment: Option<SegmentName>,
 }
 
-enum RestorePromotionPayload<'a> {
+pub(super) enum RestorePromotionPayload<'a> {
     Borrowed(&'a [u8]),
     Shared(Arc<Vec<u8>>),
 }
 
 impl RestorePromotionPayload<'_> {
-    fn into_arc(self) -> Arc<Vec<u8>> {
+    pub(super) fn into_arc(self) -> Arc<Vec<u8>> {
         match self {
             Self::Borrowed(payload) => Arc::new(payload.to_vec()),
             Self::Shared(payload) => payload,
@@ -514,63 +515,63 @@ impl RestorePromotionPayload<'_> {
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct ColdRestoreFlightKey {
-    route_key: ObjectKey,
-    route_version: RouteVersion,
-    cold_tier_id: String,
-    object_locator: String,
-    length: u64,
-    checksum: Option<u64>,
+pub(super) struct ColdRestoreFlightKey {
+    pub(super) route_key: ObjectKey,
+    pub(super) route_version: RouteVersion,
+    pub(super) cold_tier_id: String,
+    pub(super) object_locator: String,
+    pub(super) length: u64,
+    pub(super) checksum: Option<u64>,
 }
 
-struct ColdRestoreSingleflight {
-    state: StdMutex<ColdRestoreSingleflightState>,
-    max_distinct_flights: usize,
-}
-
-#[derive(Default)]
-struct ColdRestoreSingleflightState {
-    flights: BTreeMap<ColdRestoreFlightKey, Arc<ColdRestoreFlight>>,
-}
-
-struct ColdRestoreFlight {
-    state: StdMutex<ColdRestoreFlightState>,
-    completed: StdCondvar,
-    waiters: AtomicUsize,
+pub(super) struct ColdRestoreSingleflight {
+    pub(super) state: StdMutex<ColdRestoreSingleflightState>,
+    pub(super) max_distinct_flights: usize,
 }
 
 #[derive(Default)]
-struct ColdRestoreFlightState {
-    result: Option<Result<Arc<Vec<u8>>>>,
+pub(super) struct ColdRestoreSingleflightState {
+    pub(super) flights: BTreeMap<ColdRestoreFlightKey, Arc<ColdRestoreFlight>>,
 }
 
-enum ColdRestoreFlightRegistration {
+pub(super) struct ColdRestoreFlight {
+    pub(super) state: StdMutex<ColdRestoreFlightState>,
+    pub(super) completed: StdCondvar,
+    pub(super) waiters: AtomicUsize,
+}
+
+#[derive(Default)]
+pub(super) struct ColdRestoreFlightState {
+    pub(super) result: Option<Result<Arc<Vec<u8>>>>,
+}
+
+pub(super) enum ColdRestoreFlightRegistration {
     Leader(ColdRestoreFlightLeader),
     Waiter(Arc<ColdRestoreFlight>),
     Rejected,
 }
 
-struct ColdRestoreFlightLeader {
-    key: ColdRestoreFlightKey,
-    flight: Arc<ColdRestoreFlight>,
-    singleflight: SharedColdRestoreSingleflight,
-    completed: bool,
+pub(super) struct ColdRestoreFlightLeader {
+    pub(super) key: ColdRestoreFlightKey,
+    pub(super) flight: Arc<ColdRestoreFlight>,
+    pub(super) singleflight: SharedColdRestoreSingleflight,
+    pub(super) completed: bool,
 }
 
-struct PendingOffloadMaterialization {
-    entry: PendingOffloadEntry,
-    route: ObjectRoute,
-    cold_backing: mooncake_store_core::ColdBackingRoute,
-    transient_nof: bool,
+pub(super) struct PendingOffloadMaterialization {
+    pub(super) entry: PendingOffloadEntry,
+    pub(super) route: ObjectRoute,
+    pub(super) cold_backing: mooncake_store_core::ColdBackingRoute,
+    pub(super) transient_nof: bool,
     /// The backing targets a provider-addressed physical KV target registered through NoF.
-    physical_nof: bool,
-    managed_nof: bool,
-    payload: PendingOffloadPayload,
-    device: Option<ColdTierDeviceRecord>,
-    permit: Option<ColdTierAdmissionPermit>,
+    pub(super) physical_nof: bool,
+    pub(super) managed_nof: bool,
+    pub(super) payload: PendingOffloadPayload,
+    pub(super) device: Option<ColdTierDeviceRecord>,
+    pub(super) permit: Option<ColdTierAdmissionPermit>,
 }
 
-enum PendingBackingRoute {
+pub(super) enum PendingBackingRoute {
     Cold(mooncake_store_core::ColdBackingRoute),
     Nof(mooncake_store_core::ColdBackingRoute),
     Managed {
@@ -580,29 +581,29 @@ enum PendingBackingRoute {
 }
 
 impl PendingBackingRoute {
-    fn is_nof(&self) -> bool {
+    pub(super) fn is_nof(&self) -> bool {
         matches!(self, Self::Nof(_) | Self::Managed { .. })
     }
 
-    fn is_request_local(&self) -> bool {
+    pub(super) fn is_request_local(&self) -> bool {
         matches!(self, Self::Nof(_))
     }
 
-    fn backing(&self) -> &mooncake_store_core::ColdBackingRoute {
+    pub(super) fn backing(&self) -> &mooncake_store_core::ColdBackingRoute {
         match self {
             Self::Cold(backing) | Self::Nof(backing) => backing,
             Self::Managed { backing, .. } => backing,
         }
     }
 
-    fn managed_route(&self) -> Option<&ObjectRoute> {
+    pub(super) fn managed_route(&self) -> Option<&ObjectRoute> {
         match self {
             Self::Managed { route, .. } => Some(route.as_ref()),
             _ => None,
         }
     }
 
-    fn publish_local(self, route: &mut ObjectRoute) {
+    pub(super) fn publish_local(self, route: &mut ObjectRoute) {
         match self {
             Self::Cold(backing) => route.cold_backing = Some(backing),
             Self::Managed {
@@ -614,19 +615,19 @@ impl PendingBackingRoute {
     }
 }
 
-enum PendingOffloadPayload {
+pub(super) enum PendingOffloadPayload {
     Hot(PinnedHotOffloadPayload),
     Ordinary(Vec<u8>),
 }
 
-struct PinnedHotOffloadPayload {
+pub(super) struct PinnedHotOffloadPayload {
     allocator: Arc<Mutex<LocalAllocatorState>>,
     identity: AllocationIdentity,
     region: StorageRegionSlice,
 }
 
 impl PendingOffloadPayload {
-    fn pin_local_memory(
+    pub(super) fn pin_local_memory(
         allocator: &Arc<Mutex<LocalAllocatorState>>,
         state: &Arc<Mutex<StoreState>>,
         replica: &ReplicaRoute,
@@ -687,18 +688,18 @@ impl PendingOffloadPayload {
         }
     }
 
-    fn from_vec(payload: Vec<u8>) -> Self {
+    pub(super) fn from_vec(payload: Vec<u8>) -> Self {
         Self::Ordinary(payload)
     }
 
-    fn as_slice(&self) -> &[u8] {
+    pub(super) fn as_slice(&self) -> &[u8] {
         match self {
             Self::Hot(payload) => payload.region.as_slice(),
             Self::Ordinary(payload) => payload,
         }
     }
 
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self.as_slice().len()
     }
 }
@@ -717,27 +718,27 @@ impl Drop for PinnedHotOffloadPayload {
     }
 }
 
-struct PendingOffloadReadyRoute {
-    index: usize,
-    materialized_cold_backing: mooncake_store_core::ColdBackingRoute,
-    next_route: ObjectRoute,
+pub(super) struct PendingOffloadReadyRoute {
+    pub(super) index: usize,
+    pub(super) materialized_cold_backing: mooncake_store_core::ColdBackingRoute,
+    pub(super) next_route: ObjectRoute,
 }
 
-struct PendingOffloadCasOutcome {
-    materialized: usize,
-    used_add_bytes: i64,
-    reserved_release_bytes: i64,
-    cleanup: Vec<mooncake_store_core::ColdBackingRoute>,
+pub(super) struct PendingOffloadCasOutcome {
+    pub(super) materialized: usize,
+    pub(super) used_add_bytes: i64,
+    pub(super) reserved_release_bytes: i64,
+    pub(super) cleanup: Vec<mooncake_store_core::ColdBackingRoute>,
 }
 
-struct PendingOffloadCasContext<'a> {
-    backend: &'a dyn PersistentStorageBackend,
-    pending: &'a [PendingOffloadMaterialization],
-    first_error: &'a mut Option<StoreError>,
-    outcome: &'a mut PendingOffloadCasOutcome,
+pub(super) struct PendingOffloadCasContext<'a> {
+    pub(super) backend: &'a dyn PersistentStorageBackend,
+    pub(super) pending: &'a [PendingOffloadMaterialization],
+    pub(super) first_error: &'a mut Option<StoreError>,
+    pub(super) outcome: &'a mut PendingOffloadCasOutcome,
 }
 
-enum PendingOffloadPrepareOutcome {
+pub(super) enum PendingOffloadPrepareOutcome {
     Ready(Box<PendingOffloadMaterialization>),
     Retry(PendingOffloadEntry),
     RetryAfter(PendingOffloadEntry, Duration),
@@ -753,24 +754,24 @@ enum PendingOffloadPrepareOutcome {
 /// Published as soon as SSD read completes — remote readers can RDMA from these
 /// coordinates immediately, without waiting for route CAS.
 #[derive(Clone, Debug)]
-struct OwnerColdRestoreOutcome {
-    segment_name: String,
-    segment_offset: u64,
-    length: u64,
-    checksum: Option<u64>,
-    target_chunks: Vec<SegmentTargetChunk>,
-    transport_endpoint: Option<String>,
-    transport_segment_descriptor: Option<String>,
-    timing: OwnerColdRestoreTiming,
+pub(super) struct OwnerColdRestoreOutcome {
+    pub(super) segment_name: String,
+    pub(super) segment_offset: u64,
+    pub(super) length: u64,
+    pub(super) checksum: Option<u64>,
+    pub(super) target_chunks: Vec<SegmentTargetChunk>,
+    pub(super) transport_endpoint: Option<String>,
+    pub(super) transport_segment_descriptor: Option<String>,
+    pub(super) timing: OwnerColdRestoreTiming,
 }
 
 #[derive(Clone, Debug, Default)]
-struct OwnerColdRestoreTiming {
-    admission_wait_us: u64,
-    ssd_read_us: u64,
-    memcpy_us: u64,
-    route_update_us: u64,
-    total_us: u64,
+pub(super) struct OwnerColdRestoreTiming {
+    pub(super) admission_wait_us: u64,
+    pub(super) ssd_read_us: u64,
+    pub(super) memcpy_us: u64,
+    pub(super) route_update_us: u64,
+    pub(super) total_us: u64,
 }
 
 /// Owner-side cold restore deduplication map.
@@ -786,19 +787,19 @@ struct OwnerColdRestoreTiming {
 /// 2. Leader: route CAS (async, not on waiter's critical path)
 ///
 /// Keyed by `ObjectKey` so concurrent requests for the same key share one SSD read.
-struct OwnerColdRestoreFlightMap {
+pub(super) struct OwnerColdRestoreFlightMap {
     state: StdMutex<BTreeMap<ObjectKey, Arc<OwnerColdRestoreFlight>>>,
     max_flights: usize,
 }
 
-struct OwnerColdRestoreFlight {
+pub(super) struct OwnerColdRestoreFlight {
     /// Set once SSD read is done and data is in segment (RDMA-ready).
     /// Waiters poll/wait on this.
     data_ready: StdMutex<Option<Result<OwnerColdRestoreOutcome>>>,
     data_ready_cv: StdCondvar,
 }
 
-enum OwnerColdRestoreFlightRole {
+pub(super) enum OwnerColdRestoreFlightRole {
     /// This caller is responsible for executing the promote.
     Leader(OwnerColdRestoreFlightLeader),
     /// Another caller is already promoting this key; wait for their result.
@@ -807,7 +808,7 @@ enum OwnerColdRestoreFlightRole {
     Rejected,
 }
 
-struct OwnerColdRestoreFlightLeader {
+pub(super) struct OwnerColdRestoreFlightLeader {
     key: ObjectKey,
     flight: Arc<OwnerColdRestoreFlight>,
     map: *const OwnerColdRestoreFlightMap,
@@ -821,7 +822,7 @@ struct OwnerColdRestoreFlightLeader {
 unsafe impl Send for OwnerColdRestoreFlightLeader {}
 
 impl OwnerColdRestoreFlightMap {
-    fn new(max_flights: usize) -> Self {
+    pub(super) fn new(max_flights: usize) -> Self {
         Self {
             state: StdMutex::new(BTreeMap::new()),
             max_flights: max_flights.max(1),
@@ -829,7 +830,7 @@ impl OwnerColdRestoreFlightMap {
     }
 
     /// Attempt to register as leader for `key`, or join an existing flight.
-    fn acquire(&self, key: &ObjectKey) -> OwnerColdRestoreFlightRole {
+    pub(super) fn acquire(&self, key: &ObjectKey) -> OwnerColdRestoreFlightRole {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(flight) = state.get(key) {
             return OwnerColdRestoreFlightRole::Waiter(flight.clone());
@@ -852,7 +853,7 @@ impl OwnerColdRestoreFlightMap {
 
     /// Wait for data to become RDMA-ready (SSD read done), with timeout.
     /// Does NOT wait for route CAS — that happens asynchronously.
-    fn wait(
+    pub(super) fn wait(
         &self,
         flight: &OwnerColdRestoreFlight,
         timeout: Duration,
@@ -888,7 +889,10 @@ impl OwnerColdRestoreFlightMap {
     /// Non-blocking check: returns the leader's published result if available,
     /// `None` if the leader is still in-flight. Used by batch coordinator to
     /// avoid blocking the coordinator thread on external singleflight leaders.
-    fn try_wait(&self, flight: &OwnerColdRestoreFlight) -> Option<Result<OwnerColdRestoreOutcome>> {
+    pub(super) fn try_wait(
+        &self,
+        flight: &OwnerColdRestoreFlight,
+    ) -> Option<Result<OwnerColdRestoreOutcome>> {
         let state = flight.data_ready.lock().unwrap_or_else(|e| e.into_inner());
         state.clone()
     }
@@ -906,7 +910,7 @@ impl OwnerColdRestoreFlightLeader {
     /// Publish RDMA coordinates to waiters — called as soon as SSD read is done.
     /// Waiters are unblocked immediately. Route CAS happens after this returns.
     /// The flight is removed from the map when this leader is dropped.
-    fn publish_data_ready(
+    pub(super) fn publish_data_ready(
         &mut self,
         result: Result<OwnerColdRestoreOutcome>,
     ) -> Result<OwnerColdRestoreOutcome> {

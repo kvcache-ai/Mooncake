@@ -1329,6 +1329,7 @@ dependencies = [
  "libc",
  "mooncake-store-authority",
  "mooncake-store-core",
+ "mooncake-store-kvcs-sys",
  "mooncake-store-lifecycle",
  "mooncake-store-peer-rpc",
  "mooncake-store-route",
@@ -1370,6 +1371,13 @@ dependencies = [
  "mooncake-store-rs-metadata",
  "mooncake-store-rs-transport",
  "redis",
+]
+
+[[package]]
+name = "mooncake-store-kvcs-sys"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

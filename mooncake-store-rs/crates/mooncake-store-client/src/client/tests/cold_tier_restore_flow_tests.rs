@@ -1,4 +1,3 @@
-#[allow(unused_imports)]
 use super::*;
 
 fn prometheus_counter_value(metrics: &str, name: &str, labels: &[&str]) -> u64 {
