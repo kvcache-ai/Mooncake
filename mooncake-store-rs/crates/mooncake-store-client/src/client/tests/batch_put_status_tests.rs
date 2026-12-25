@@ -74,6 +74,50 @@ fn cuda_put_uses_registered_subranges_for_remote_writes() {
 }
 
 #[test]
+fn registered_put_mixed_replica_checksums_match_in_both_orders() {
+    // Other PUT tests update the process-wide counter without taking metrics_test_lock.
+    const CHILD: &str = "MC_TEST_MIXED_REPLICA_CHECKSUM_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let thread = std::thread::current();
+        let name = thread.name().expect("named test thread");
+        assert!(name.contains("::batch_put_status_tests::"));
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let (remote, local) = batch_clients(4096, 4096);
+    let local_id = local.runtime_id();
+    let remote_id = remote.runtime_id();
+    let payload = b"mixed-replica-payload";
+    let expected = payload_checksum(payload);
+    for (key, owners) in [
+        ("local-first", [local_id, remote_id]),
+        ("remote-first", [remote_id, local_id]),
+    ] {
+        let policy = ReplicationPolicy::new()
+            .replica_count(2)
+            .prefer_local(false)
+            .preferred_storage_owners(owners.map(ClientRuntimeId::storage_key));
+        let before = snapshot_metrics().put_missing_checksum;
+        let statuses =
+            registered_batch_statuses(&local, &[PutRequest::new(key, payload).replication(policy)]);
+        assert!(statuses[0].is_ok(), "{key}: {statuses:?}");
+        let route = local.query_route(key).unwrap().unwrap();
+        assert_eq!(route.replicas.len(), owners.len());
+        for (replica, owner) in route.replicas.iter().zip(owners) {
+            assert_eq!(&replica.owner, owner, "{key}");
+            assert_eq!(replica.checksum, Some(expected), "{key}");
+        }
+        assert_eq!(snapshot_metrics().put_missing_checksum, before, "{key}");
+    }
+}
+
+#[test]
 fn routed_batch_statuses_preserve_mixed_publish_results_without_replay() {
     let metadata = Arc::new(NoHotPathMetadataBackend::new(Arc::new(
         InMemoryMetadataBackend::new(),
@@ -226,6 +270,10 @@ fn mixed_batch_evicts_only_unrelated_keys_on_a_specific_segment() {
 }
 
 fn pressure_clients(capacity: usize) -> (StoreClient, StoreClient) {
+    batch_clients(capacity, 0)
+}
+
+fn batch_clients(capacity: usize, writer_bytes: usize) -> (StoreClient, StoreClient) {
     let metadata = Arc::new(InMemoryMetadataBackend::new());
     let transport = Arc::new(TestTransport::new("pressure-storage-segment"));
     let peer = Arc::new(transport.peer("pressure-writer-segment"));
@@ -244,7 +292,7 @@ fn pressure_clients(capacity: usize) -> (StoreClient, StoreClient) {
         client
     };
     let storage = build("pressure-storage", transport, capacity);
-    let writer = build("pressure-writer", peer, 0);
+    let writer = build("pressure-writer", peer, writer_bytes);
     wait_for_membership_convergence(&[&storage, &writer]);
     (storage, writer)
 }

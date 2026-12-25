@@ -53,7 +53,12 @@ impl MemoryKind {
                 dst.cast(),
                 len,
             ),
-            Self::Ascend => ascend_copy_d2h(dst.cast(), src, len),
+            Self::Ascend => {
+                let mut host = vec![0u8; len];
+                ascend_copy_d2h(host.as_mut_ptr().cast(), src, len)?;
+                std::ptr::copy_nonoverlapping(host.as_ptr(), dst, len);
+                Ok(())
+            }
         }
     }
 }
