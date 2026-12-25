@@ -593,6 +593,14 @@ class TransferEngineImpl {
                             const std::unordered_set<SegmentID>& unreachable,
                             QueueOwnerKind owner_kind);
 
+    // submitInSegments() for a list already in merge order; see the
+    // definition.
+    Status submitMergeOrderedInSegments(
+        Batch* batch, const std::vector<Request>& request_list,
+        const std::unordered_set<SegmentID>& unreachable,
+        QueueOwnerKind owner_kind, PreparedSubmit& segment,
+        size_t start_task_id);
+
     void attachProgressNotifier(Batch* batch, Transport::SubBatchRef sub_batch);
 
     uint64_t nextBatchToken();

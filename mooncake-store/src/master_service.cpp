@@ -738,6 +738,8 @@ MasterService::MasterService(const MasterServiceConfig& config)
       default_kv_lease_ttl_(config.default_kv_lease_ttl),
       default_kv_soft_pin_ttl_(config.default_kv_soft_pin_ttl),
       max_kv_soft_pin_ttl_(config.max_kv_soft_pin_ttl),
+      weight_reconciliation_interval_(
+          std::chrono::milliseconds(config.weight_reconciliation_interval_ms)),
       allow_evict_soft_pinned_objects_(config.allow_evict_soft_pinned_objects),
       kv_cache_kind_policy_(
           ParseKVCacheKindPolicyOrDie(config.kv_cache_kind_evict)),
@@ -813,6 +815,15 @@ MasterService::MasterService(const MasterServiceConfig& config)
     if (config.weight_import_idle_timeout_ms == 0) {
         throw std::invalid_argument(
             "weight_import_idle_timeout_ms must be positive");
+    }
+    if (config.weight_reconciliation_interval_ms == 0) {
+        throw std::invalid_argument(
+            "weight_reconciliation_interval_ms must be positive");
+    }
+    if (config.weight_reconciliation_interval_ms >
+        static_cast<uint64_t>(std::chrono::milliseconds::max().count())) {
+        throw std::invalid_argument(
+            "weight_reconciliation_interval_ms is too large");
     }
     weight_manager_.SetImportIdleTimeoutMs(
         config.weight_import_idle_timeout_ms);
@@ -1090,10 +1101,9 @@ MasterService::MasterService(const MasterServiceConfig& config)
     weight_reconciliation_timer_ = weight_reconciliation_scheduler_.CreateTimer(
         [this](TimerScheduler::Timer& self) {
             RunWeightReconciliationTick();
-            self.Enable(std::chrono::milliseconds(kTaskCleanupThreadSleepMs));
+            self.Enable(weight_reconciliation_interval_);
         });
-    weight_reconciliation_timer_->Enable(
-        std::chrono::milliseconds(kTaskCleanupThreadSleepMs));
+    weight_reconciliation_timer_->Enable(weight_reconciliation_interval_);
     weight_reconciliation_scheduler_.Start();
 
     // NOTE: The async HTTP metadata cleanup worker is started lazily in
