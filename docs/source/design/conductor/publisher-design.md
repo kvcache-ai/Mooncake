@@ -9,7 +9,7 @@ existing RFC #1527 map protocol and supports `stored`, `removed`, and
 
 ## Transport
 
-The master binds a ZeroMQ PUB socket. Each multipart message is:
+The original ZeroMQ PUB socket sends three frames per message.
 
 1. an empty topic frame;
 2. an unsigned 64-bit big-endian transport sequence;
@@ -21,6 +21,7 @@ master flags are:
 
 - `enable_kv_events`
 - `kv_events_bind_endpoint`
+- `kv_events_topic_bind_endpoint`
 - `kv_events_backend_id`
 - `kv_events_model_name`
 - `kv_events_block_size`
@@ -33,6 +34,66 @@ master flags are:
 
 The feature is compiled only when `ENABLE_KV_EVENTS=ON`; public client APIs
 remain available and become no-ops for event metadata in builds without ZMQ.
+
+(master-sglang-topic-keys)=
+### Optional SGLang topic transport
+
+The {ref}`second PUB <master-sglang-topics>` uses one sequence per full
+`key_prefix`. It reuses the original MessagePack payload for a whole batch.
+For mixed batches the worker copies matching encoded maps in order. Stores
+and removals use the same key rules.
+
+The rightmost complete 64-digit hexadecimal field in the physical key ends
+the logical page key `<key_prefix>_<hash>`. The component suffix starts with
+an underscore and is bounded to 256 bytes including that underscore.
+A nonempty group ID must equal
+`sglang-hicache:<logical page key>` exactly. A shorter group cannot override
+a model name containing a hash. Grouped pages may omit the suffix.
+
+Without a group ID, the publisher recognizes these physical key formats.
+
+- HiCache uses `__k`, `_<rank>[_<pp>]_k`, `_<rank>[_<pp>]_v` or
+  `_dcp<rank>_cp<rank>[_<pp>]_k`.
+- Hybrid pools can use a single number for either an MHA tensor rank or
+  an MLA pipeline rank. For example, `_1_swa_k` and `_1_swa_v` form an MHA
+  pair, while `_1_swa` and `_1_indexer` are page-packed MLA components.
+  MHA can also use two numbers (tensor and pipeline) for paired K/V
+  components and Mamba states (`_0_1_temporal`, `_0_1_conv_1`). MLA can
+  also use empty or DCP/CP ranks, as in `__draft_k`, `__window_128`,
+  `__draft_indexer`, `__ernie55_mla` and `_dcp0_cp1_2_deepseek_v4_c4`.
+- Unified KV v1 uses `_ukv1-<digest>_L<start>-<end>[_H<head>]`. The digest
+  has 16 hexadecimal digits. Layer and head numbers are decimal.
+- Direct Linker uses a mandatory `_pp<rank>_<pool>` tail. It can be preceded
+  by `_tp<rank>` or `_tpshared_v1`, an optional `_dcp<size>r<rank>` after
+  the TP field, and an optional `_cp<rank>`. Ranks and sizes are decimal.
+  Pool names start with a lowercase ASCII letter and contain lowercase
+  letters, digits or underscores. Examples include `_cp0_pp0_swa`,
+  `_tp1_cp0_pp0_k` and `_tpshared_v1_cp0_pp0_deepseek_v4_c4`.
+
+Other ungrouped keys and conflicting group IDs stay on the original PUB.
+
+The worker keeps at most 128 prefixes and sends tenant clears to all
+resident topics, including idle ones. At capacity, a new prefix displaces
+the least recently used topic. Before eviction the worker flushes pending
+events for that topic and skips a sequence number to send an empty batch.
+New streams start at least two above the highest retired marker, so even a
+lost marker cannot hide reuse of a prefix. Only this bound survives eviction.
+Each resident topic advances independently. Clears do not refresh recency.
+
+Both sockets share one worker and one queue, with a ZMQ send high-water
+mark of 10,000 messages per peer. Dropping a queued event reserves a gap on
+the original stream and the affected topic. A lost clear affects all resident
+topics. The producer and worker each track at most 128 distinct lost prefixes
+per dequeue. Additional distinct losses conservatively create a gap on all
+resident topics. The worker applies gaps at the next dequeue, after any
+in-flight batch. A drop alone never creates a topic. For a nonresident
+prefix, the worker applies its recorded drops to the first sequence only
+if a matching event survives in that dequeue. It then discards the records.
+Each affected resident topic carries the gap on its next
+batch in that dequeue. Idle topics receive one empty batch even when all
+surviving keys were suppressed. An eviction marker satisfies the same
+notification. A failed send consumes a sequence on that socket and topic.
+ZMQ may silently drop messages, including markers. No replay is available.
 
 ## Object and medium state
 
@@ -74,9 +135,7 @@ leaves the announcement to the erase path. Subscribers additionally treat
 
 ## Event payload fields
 
-The publisher is deliberately key-agnostic. Store never parses, splits, or
-interprets an object key, so no key format is privileged and no connector needs
-a Mooncake-specific key convention. The raw Store key is forwarded verbatim as
+Topic selection does not change event encoding. The raw Store key is forwarded verbatim as
 `object_key`, and every field that would require interpreting that key stays
 empty:
 

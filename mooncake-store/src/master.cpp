@@ -375,6 +375,9 @@ DEFINE_bool(enable_kv_events, false,
             "Enable RFC #1527 KV cache event publisher over ZMQ");
 DEFINE_string(kv_events_bind_endpoint, "",
               "ZMQ PUB bind endpoint for KV events, e.g. tcp://0.0.0.0:5557");
+DEFINE_string(kv_events_topic_bind_endpoint, "",
+              "Separate ZMQ PUB endpoint for automatic HiCache key-prefix "
+              "topics (empty disables)");
 DEFINE_string(kv_events_model_name, "",
               "Fixed model name fallback for published KV events");
 DEFINE_string(kv_events_backend_id, "",
@@ -754,6 +757,9 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
     default_config.GetString("kv_events_bind_endpoint",
                              &master_config.kv_events_bind_endpoint,
                              FLAGS_kv_events_bind_endpoint);
+    default_config.GetString("kv_events_topic_bind_endpoint",
+                             &master_config.kv_events_topic_bind_endpoint,
+                             FLAGS_kv_events_topic_bind_endpoint);
     default_config.GetString("kv_events_model_name",
                              &master_config.kv_events_model_name,
                              FLAGS_kv_events_model_name);
@@ -1191,6 +1197,13 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
          !info.is_default) ||
         !conf_set) {
         master_config.kv_events_bind_endpoint = FLAGS_kv_events_bind_endpoint;
+    }
+    if ((google::GetCommandLineFlagInfo("kv_events_topic_bind_endpoint",
+                                        &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.kv_events_topic_bind_endpoint =
+            FLAGS_kv_events_topic_bind_endpoint;
     }
     if ((google::GetCommandLineFlagInfo("kv_events_model_name", &info) &&
          !info.is_default) ||

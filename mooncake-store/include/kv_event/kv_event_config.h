@@ -38,6 +38,9 @@ struct KvEventConfig {
     // Zero means unknown and is emitted as nil.
     uint32_t block_size{0};
     uint32_t dp_rank{0};
+
+    // Optional second PUB. Route HiCache pages by their full key prefix.
+    std::string topic_bind_endpoint;
 };
 
 }  // namespace mooncake
