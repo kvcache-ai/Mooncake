@@ -92,7 +92,7 @@ For users migrating from Transfer Engine, the following table shows how TE APIs 
 | `checkOverlap(addr, length)` | *Not available* | — |
 | `setAutoDiscover(auto_discover)` | *Not available* | Always enabled (ignored under `MC_USE_TENT`) |
 | `setWhitelistFilters(filters)` | *Not available* | Configure via `Config` |
-| `setRdmaNotifyEnabled(enabled)` | *Not available* | Ignored under `MC_USE_TENT` |
+| `setRdmaNotifyEnabled(enabled)` | *Not available* | Under `MC_USE_TENT`, call it before `init()`; it sets `transports/rdma/endpoint/enable_notifications` and takes precedence over `MC_TENT_CONF` |
 | `numContexts()` | *Not available* | — |
 | *Not available* | `available()` | TENT-only: check if engine initialized successfully |
 | *Not available* | `getSegmentName()` | TENT-only: get local segment name |
@@ -576,6 +576,14 @@ Sends a notification to a specific segment without data transfer.
 - `target_id`: The segment to notify.
 - `notifi`: The notification payload.
 - Return value: `Status::OK()` on success; otherwise a non-OK status.
+
+Over RDMA, every endpoint has a notification QP with two 16 MiB buffers, set up
+with the data connection. Setting `transports/rdma/endpoint/enable_notifications`
+to `false` (default `true`) skips them, which saves the memory and about 12 ms of
+connection setup on each side. Notifications to and from such an engine then go
+over RPC when `notification/rpc_fallback` is `true` (the default), and fail
+otherwise. Peers with different settings work together: a pair where either side
+has no notification QP uses RPC.
 
 #### TransferEngine::receiveNotification
 

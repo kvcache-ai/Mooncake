@@ -335,6 +335,17 @@ Status ConfigHelper::loadFromEnv(Config& config) {
     // Same-name remote NIC affinity. Workers read this key when selecting.
     setBoolConfig(config, "MC_ENABLE_DEST_DEVICE_AFFINITY",
                   "transports/rdma/dest_device_affinity");
+    // The other RDMA affinity knobs only exist in the classic transport.
+    // Warn instead of silently ignoring them under TENT.
+    for (const char* env :
+         {"MC_ENABLE_HCA_PEER_AFFINITY", "MC_NIC_PEER_AFFINITY",
+          "MC_RDMA_WRITE_PREFER_DEST_NIC"}) {
+        if (std::getenv(env)) {
+            LOG(WARNING) << env
+                         << " is ignored: TENT only supports "
+                            "MC_ENABLE_DEST_DEVICE_AFFINITY";
+        }
+    }
     // Restrict which RDMA NICs the engine discovers/uses (comma-separated
     // device names). MC_TE_FILTERS is an allow-list — same name and semantics
     // as the legacy Transfer Engine's device whitelist, so a single env works

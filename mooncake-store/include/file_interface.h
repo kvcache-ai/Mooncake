@@ -7,6 +7,7 @@
 #include "types.h"
 #include "mutex.h"
 #include <atomic>
+#include <mutex>
 #include <thread>
 #include <sys/file.h>
 #ifdef USE_URING
@@ -237,6 +238,18 @@ class UringFile : public StorageFile {
     };
     tl::expected<void, ErrorCode> batch_read(ReadDesc *descs, int cnt);
 
+    // Sliding-window batch read across files: items may target different
+    // UringFile instances of the calling thread, which share one ring. Keeps
+    // up to 32 reads in flight and submits a new one as soon as one completes.
+    // After the first failed read nothing more is submitted; the reads already
+    // in flight are still completed, and every desc records its own result.
+    struct BatchReadItem {
+        UringFile *file;
+        ReadDesc *desc;
+    };
+    static tl::expected<void, ErrorCode> batch_read_multi(BatchReadItem *items,
+                                                          int cnt);
+
     // Flush data to stable storage via IORING_FSYNC_DATASYNC.
     // Must be called after write_aligned and before writing dependent metadata.
     tl::expected<void, ErrorCode> datasync() override;
@@ -262,6 +275,15 @@ class UringFile : public StorageFile {
    private:
     bool use_direct_io_;
     static constexpr size_t ALIGNMENT_ = 4096;
+
+    // Lazily populated on the first O_DIRECT write (never touched on read-only
+    // files) to distinguish extending writes from in-place preallocated writes.
+    mutable std::once_flag write_meta_once_;
+    mutable size_t device_single_sqe_max_ = 0;
+    mutable std::atomic<int64_t> known_file_size_{-1};
+
+    bool should_use_single_sqe(size_t length, off_t offset) const;
+    void advance_known_file_size(off_t end_offset);
 
     /// After a failed ring call: keep the errno of its first failed CQE.
     void record_ring_errno();
