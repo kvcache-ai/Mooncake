@@ -2,6 +2,8 @@
 
 #include <glog/logging.h>
 
+#include <utility>
+
 #include "ha_metric_manager.h"
 #include "metadata_store.h"
 #include "ha/oplog/oplog_types.h"
@@ -30,6 +32,33 @@ bool MatchesWeightTenantAndKey(const OpLogEntry& entry,
                                const WeightRevisionIdentity& identity) {
     return NormalizeTenantId(entry.tenant_id) == identity.tenant_id &&
            entry.object_key == MakeWeightRevisionMetadataKey(identity);
+}
+
+bool IsValidWeightOperationUpdate(WeightResidencyOperation previous,
+                                  const WeightResidencyOperation& next) {
+    if (IsWeightOperationTerminal(previous.message) ||
+        IsWeightOperationTerminal(next.message) ||
+        next.updated_at_ms < previous.updated_at_ms ||
+        next.processed_units < previous.processed_units ||
+        next.processed_bytes < previous.processed_bytes ||
+        (next.message != previous.message &&
+         !IsValidWeightComponent(next.message))) {
+        return false;
+    }
+
+    // The primary only moves the cursor with progress. Without progress,
+    // only a new message can advance the operation's update time.
+    if (next.processed_units != previous.processed_units ||
+        next.processed_bytes != previous.processed_bytes) {
+        previous.processed_units = next.processed_units;
+        previous.processed_bytes = next.processed_bytes;
+        previous.cursor = next.cursor;
+    } else if (next.message == previous.message) {
+        return false;
+    }
+    previous.message = next.message;
+    previous.updated_at_ms = next.updated_at_ms;
+    return previous == next;
 }
 
 }  // namespace
@@ -296,7 +325,7 @@ bool OpLogApplier::ApplyWeightMetadataUpsert(const OpLogEntry& entry) {
         return false;
     }
 
-    const auto current = metadata_store_->GetWeightMetadata(next.identity);
+    auto current = metadata_store_->GetWeightMetadata(next.identity);
     if (!current.has_value()) {
         if (upsert.operation.has_value() &&
             upsert.operation->message == kWeightOperationCancelledMessage) {
@@ -315,25 +344,49 @@ bool OpLogApplier::ApplyWeightMetadataUpsert(const OpLogEntry& entry) {
         }
         return publish();
     }
-    if (*current == next) {
-        if (upsert.operation.has_value() &&
-            upsert.operation->message == kWeightOperationCancelledMessage) {
-            if (metadata_store_->GetWeightOperation(
-                    upsert.operation->operation_id) != upsert.operation) {
-                LOG(ERROR) << "OpLogApplier: cancellation duplicate operation "
-                              "mismatch, "
-                           << "key=" << entry.object_key
-                           << ", sequence_id=" << entry.sequence_id
-                           << ", operation_id="
-                           << upsert.operation->operation_id;
-                return false;
-            }
-            return true;
+    if (next.last_accessed_at_ms < current->last_accessed_at_ms) {
+        LOG(ERROR) << "OpLogApplier: weight access time regressed, key="
+                   << entry.object_key << ", sequence_id=" << entry.sequence_id
+                   << ", current=" << current->last_accessed_at_ms
+                   << ", incoming=" << next.last_accessed_at_ms;
+        return false;
+    }
+    if (current->metadata_generation == next.metadata_generation) {
+        // Lease upserts omit last_accessed_at_ms, so access time is best-effort
+        // across failover until a metadata upsert carries it. Upgrade readers
+        // first since disabling new writes cannot make older readers accept
+        // this same-generation update. Normalize only access time locally.
+        const bool access_advanced =
+            next.last_accessed_at_ms > current->last_accessed_at_ms;
+        current->last_accessed_at_ms = next.last_accessed_at_ms;
+        if (*current != next) {
+            LOG(ERROR) << "OpLogApplier: conflicting same-generation weight "
+                          "metadata, key="
+                       << entry.object_key
+                       << ", sequence_id=" << entry.sequence_id;
+            return false;
         }
-        return !upsert.operation.has_value() ||
-               metadata_store_->GetWeightOperation(
-                   upsert.operation->operation_id) == upsert.operation ||
-               publish();
+        if (!upsert.operation) {
+            return !access_advanced || publish();
+        }
+        const auto& operation = *upsert.operation;
+        auto previous =
+            metadata_store_->GetWeightOperation(operation.operation_id);
+        if (previous == upsert.operation) {
+            return !access_advanced || publish();
+        }
+        if (!previous ||
+            !IsValidWeightOperationUpdate(std::move(*previous), operation)) {
+            LOG(ERROR) << "OpLogApplier: "
+                       << (operation.message == kWeightOperationCancelledMessage
+                               ? "cancellation duplicate operation mismatch"
+                               : "invalid same-generation weight operation")
+                       << ", key=" << entry.object_key
+                       << ", sequence_id=" << entry.sequence_id
+                       << ", operation_id=" << operation.operation_id;
+            return false;
+        }
+        return publish();
     }
     if (upsert.operation.has_value() &&
         upsert.operation->message == kWeightOperationCancelledMessage) {

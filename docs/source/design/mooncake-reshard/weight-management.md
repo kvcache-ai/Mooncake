@@ -232,6 +232,12 @@ understand a new writer's format.
 The `cancelled` terminal message also requires upgraded readers before writers
 enable cancellation, even though the serialized envelope shape is unchanged.
 
+Lease acquisition and renewal persist the lease and its expiry. The lease
+record omits `last_accessed_at_ms`, so this timestamp is best-effort across
+failover. A migration progress upsert can carry the newer timestamp without
+advancing the metadata generation. If the standby is promoted before that
+upsert, it can retain the earlier timestamp with the lease and operation intact.
+
 Batch-OpLog snapshots containing weight state use a version-2 manifest with a
 checksummed weight-state artifact captured at the same replay cursor as object
 and segment metadata. Clusters with no weight records or allocated weight IDs
@@ -258,10 +264,13 @@ explicit rolling-upgrade capability assertion,
 not automatic standby discovery. Reads and ordinary KV operations are not
 gated by it.
 
-The capability flag admits new mutations; it is not a rollback switch.
-Disabling it does not remove existing weight state loaded through batch
-snapshot restore or standby promotion. Such a cluster still requires readers
-that support its weight OpLog and batch snapshot formats.
+Upgrade standby readers first. Older readers reject same-generation metadata
+upserts that advance `last_accessed_at_ms`. Existing primaries can already
+write these entries. The replay fix leaves the wire format unchanged.
+Disabling `weight_management_oplog_capability_confirmed` blocks new weight
+mutations but leaves persisted entries and restored weight state intact.
+Do not roll back to a reader that cannot replay the retained log or restore
+its snapshot.
 
 ## Serving-System Boundary
 
