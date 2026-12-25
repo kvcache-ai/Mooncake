@@ -622,16 +622,20 @@ enum PendingOffloadPayload {
 }
 
 struct PinnedHotOffloadPayload {
-    allocator: Arc<Mutex<LocalAllocatorState>>,
-    identity: AllocationIdentity,
     region: StorageRegionSlice,
+    _pin: LocalAllocationPin,
 }
 
-impl PendingOffloadPayload {
-    fn pin_local_memory(
+struct LocalAllocationPin {
+    allocator: Arc<Mutex<LocalAllocatorState>>,
+    identity: AllocationIdentity,
+}
+
+impl LocalAllocationPin {
+    fn acquire(
         allocator: &Arc<Mutex<LocalAllocatorState>>,
-        state: &Arc<Mutex<StoreState>>,
         replica: &ReplicaRoute,
+        expected_segment_epoch: Option<u64>,
     ) -> Result<Self> {
         let span = AllocationSpan {
             segment_name: replica.segment_name.clone(),
@@ -640,9 +644,14 @@ impl PendingOffloadPayload {
         };
         let identity = {
             let mut allocator = allocator.lock();
+            if expected_segment_epoch.is_some_and(|epoch| epoch != allocator.segment_epoch) {
+                return Err(StoreError::Allocator(
+                    "local segment retired during range prefetch".into(),
+                ));
+            }
             let identity = allocator.allocation_identity(&span).ok_or_else(|| {
                 StoreError::Allocator(format!(
-                    "local offload allocation is missing for {} offset={} len={}",
+                    "local allocation is missing for {} offset={} len={}",
                     replica.segment_name.0, replica.segment_offset, replica.length
                 ))
             })?;
@@ -651,7 +660,7 @@ impl PendingOffloadPayload {
                 .is_some_and(|allocation_id| allocation_id != identity.allocation_id)
             {
                 return Err(StoreError::Allocator(format!(
-                    "local offload allocation generation changed for {} offset={}: route={:?} current={}",
+                    "local allocation generation changed for {} offset={}: route={:?} current={}",
                     replica.segment_name.0,
                     replica.segment_offset,
                     replica.allocation_id,
@@ -661,32 +670,28 @@ impl PendingOffloadPayload {
             allocator.pin_allocation(&identity)?;
             identity
         };
+        Ok(Self {
+            allocator: Arc::clone(allocator),
+            identity,
+        })
+    }
+}
+
+impl PendingOffloadPayload {
+    fn pin_local_memory(
+        allocator: &Arc<Mutex<LocalAllocatorState>>,
+        state: &Arc<Mutex<StoreState>>,
+        replica: &ReplicaRoute,
+    ) -> Result<Self> {
+        let pin = LocalAllocationPin::acquire(allocator, replica, None)?;
         let region = state.lock().memory_ref().and_then(|memory| {
             memory.storage_slice(
                 &replica.segment_name,
                 replica.segment_offset as usize,
                 replica.length as usize,
             )
-        });
-        match region {
-            Ok(region) => Ok(Self::Hot(PinnedHotOffloadPayload {
-                allocator: Arc::clone(allocator),
-                identity,
-                region,
-            })),
-            Err(error) => {
-                if let Err(unpin_error) = allocator.lock().unpin_allocation(&identity) {
-                    warn!(
-                        segment = %identity.segment_name.0,
-                        offset_bytes = identity.offset_bytes,
-                        allocation_id = identity.allocation_id,
-                        error = %unpin_error,
-                        "failed to undo local offload allocation pin"
-                    );
-                }
-                Err(error)
-            }
-        }
+        })?;
+        Ok(Self::Hot(PinnedHotOffloadPayload { region, _pin: pin }))
     }
 
     fn from_vec(payload: Vec<u8>) -> Self {
@@ -705,7 +710,7 @@ impl PendingOffloadPayload {
     }
 }
 
-impl Drop for PinnedHotOffloadPayload {
+impl Drop for LocalAllocationPin {
     fn drop(&mut self) {
         if let Err(error) = self.allocator.lock().unpin_allocation(&self.identity) {
             warn!(
@@ -713,7 +718,7 @@ impl Drop for PinnedHotOffloadPayload {
                 offset_bytes = self.identity.offset_bytes,
                 allocation_id = self.identity.allocation_id,
                 error = %error,
-                "failed to release local offload allocation pin"
+                "failed to release local allocation pin"
             );
         }
     }

@@ -11,8 +11,8 @@ use parking_lot::{Condvar, Mutex};
 
 use crate::transport::StoreTransport;
 use crate::{
-    BandwidthShaping, MooncakeCompatibilityFacade, PlacementPlanner, StoreClient,
-    StoreClientBuilder,
+    BandwidthShaping, MooncakeCompatibilityFacade, PlacementPlanner, ReadQueryResultCache,
+    RouteControlMode, StoreClient, StoreClientBuilder,
 };
 
 use super::{
@@ -192,6 +192,14 @@ impl StoreTransport for DelayedTransport {
 }
 
 fn clients(point: DelayPoint) -> (StoreClient, StoreClient, Arc<DelayedTransport>) {
+    clients_with_storage(point, RouteControlMode::EmbeddedWrh, 0)
+}
+
+fn clients_with_storage(
+    point: DelayPoint,
+    mode: RouteControlMode,
+    bytes: usize,
+) -> (StoreClient, StoreClient, Arc<DelayedTransport>) {
     let metadata = Arc::new(InMemoryMetadataBackend::new());
     let base_transport = TestTransport::new("scratch-owner-segment");
     let gate = Arc::new(Gate::default());
@@ -206,6 +214,7 @@ fn clients(point: DelayPoint) -> (StoreClient, StoreClient, Arc<DelayedTransport
     });
     let owner = StoreClientBuilder::new(metadata.clone(), "scratch-owner")
         .state(ClientLifecycleState::Active)
+        .route_control(mode)
         .label("storage", "true")
         .segment_name("scratch-owner-segment")
         .transport(Arc::new(base_transport))
@@ -215,10 +224,12 @@ fn clients(point: DelayPoint) -> (StoreClient, StoreClient, Arc<DelayedTransport
     owner.register_local_memory().unwrap();
     let writer = StoreClientBuilder::new(metadata.clone(), "scratch-writer")
         .state(ClientLifecycleState::Active)
-        .label("storage", "false")
+        .route_control(mode)
+        .label("storage", if bytes == 0 { "false" } else { "true" })
         .segment_name("scratch-writer-segment")
         .transport(transport.clone())
-        .local_memory(storage_config_with_layout(0, SCRATCH_BYTES, 1))
+        .transport_factory(transport.inner.factory())
+        .local_memory(storage_config_with_layout(bytes, SCRATCH_BYTES, 1))
         .routed_writes(
             PlacementPlanner::new(metadata).require_label("storage", "true"),
             1,
@@ -229,6 +240,99 @@ fn clients(point: DelayPoint) -> (StoreClient, StoreClient, Arc<DelayedTransport
         .unwrap();
     writer.register_local_memory().unwrap();
     (owner, writer, transport)
+}
+
+fn check_ranges(reader: &StoreClient, cache: Option<&ReadQueryResultCache>, expected: [u8; 3]) {
+    let mut out = [0u8; 3];
+    let ptr = out.as_mut_ptr();
+    reader.register_buffer(ptr.cast(), 3).unwrap();
+    let zero: &[&[usize]] = &[&[0]];
+    let one: &[&[usize]] = &[&[1]];
+    // Each destination is one byte of the registered array.
+    let results = unsafe {
+        reader.get_into_ranges_with_query_cache(
+            "default",
+            &[ptr, ptr.add(1), ptr.add(2)],
+            &[1; 3],
+            &[&["A"], &["B"], &["A"]],
+            &[zero; 3],
+            &[zero; 3],
+            &[one; 3],
+            cache,
+        )
+    };
+    reader.unregister_buffer(ptr.cast(), 3).unwrap();
+    assert_eq!(out, expected);
+    let b = if expected[1] == 0 { -1 } else { 1 };
+    assert_eq!(results, [vec![vec![1]], vec![vec![b]], vec![vec![1]]]);
+}
+
+#[test]
+fn ranged_read_batches_only_uncached_routes() {
+    use RouteControlMode::{EmbeddedWrh, MetadataOnly};
+    for mode in [EmbeddedWrh, MetadataOnly] {
+        let (mut reader, _writer, _) = clients_with_storage(DelayPoint::Submit, mode, 0);
+        reader.put("A", b"A").unwrap();
+        let cache = reader
+            .batch_query_read_cache_in_tenant("default", &["A", "B"])
+            .unwrap();
+        reader.put("B", b"B").unwrap();
+        let calls = Arc::new(super::CountingRouteDirectory::new(
+            reader.route_directory.clone(),
+        ));
+        reader.route_directory = calls.clone();
+        check_ranges(&reader, Some(&cache), *b"A\0A");
+        assert_eq!(calls.full_reads(), 0);
+        check_ranges(&reader, None, *b"ABA");
+        assert_eq!(calls.get_object_routes_calls(), 1);
+        assert_eq!(calls.full_reads(), 1);
+    }
+}
+
+#[test]
+fn ranged_read_rejects_reused_allocations() {
+    use RouteControlMode::{EmbeddedWrh, MetadataOnly};
+    for mode in [EmbeddedWrh, MetadataOnly] {
+        for (remote, rebuild) in [(true, false), (false, false), (false, true)] {
+            let (owner, reader, delayed) = clients_with_storage(DelayPoint::Submit, mode, 4096);
+            let store = if remote { &owner } else { &reader };
+            let put = |client: &StoreClient, key: &str| {
+                let target = client.runtime_id().storage_key();
+                let policy = crate::ReplicationPolicy::new().preferred_storage_owner(target);
+                let route = client
+                    .put_with_policy(key, key.as_bytes(), &policy)
+                    .unwrap();
+                assert_eq!(&route.replicas[0].owner, client.runtime_id());
+                route
+            };
+            put(&owner, "A");
+            let b = &put(store, "B").replicas[0];
+            std::thread::scope(|s| {
+                s.spawn(|| check_ranges(&reader, None, *b"A\0A"));
+                // Hold A in flight while C takes B's exact slot.
+                assert!(delayed.gate.wait_until_paused());
+                store.remove("B", false).unwrap();
+                store.flush_all_reclaims().unwrap();
+                store.storage_owner.process_pending_deletes(1).unwrap();
+                if rebuild {
+                    let extra = store.expand_local_memory(4096).unwrap().segment_name;
+                    for name in [&b.segment_name, &extra] {
+                        store.drain_segment(name).unwrap();
+                        assert!(store.retire_segment(name).unwrap());
+                    }
+                    store.expand_local_memory(4096).unwrap();
+                }
+                let c = &put(store, "C").replicas[0];
+                assert_eq!(b.owner, c.owner);
+                assert_eq!(b.segment_name, c.segment_name);
+                assert_eq!(b.segment_offset, c.segment_offset);
+                assert_eq!(b.length, c.length);
+                assert!(b.allocation_id.is_some());
+                assert_eq!(b.allocation_id == c.allocation_id, rebuild);
+                delayed.gate.release();
+            });
+        }
+    }
 }
 
 fn overlapping_puts(point: DelayPoint, split_transfers: bool, delay_calls_to_skip: usize) {
