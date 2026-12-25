@@ -42,7 +42,7 @@ wrapped_gather_submit(mooncake::TransferEngine*, mooncake::BatchID, const std::v
 extern "C" mooncake::Status wrapped_gather_submit(
     mooncake::TransferEngine* engine, mooncake::BatchID batch,
     const std::vector<mooncake::TransferRequest>& entries) {
-    if ((fail_submission || fail_completion) && entries.size() == 1 &&
+    if ((fail_submission || fail_completion) && !entries.empty() &&
         entries[0].opcode == mooncake::TransferRequest::WRITE) {
         const auto write = ++test_writes;
         if (write == fail_submission)
@@ -613,6 +613,22 @@ class ScopedGatherEnv {
     std::string old_;
 };
 }  // namespace
+
+#ifdef MOONCAKE_GATHER_TEST_WRAPPED_SUBMIT
+TEST_F(GatherReadTest, DirectGroupAndSingletonTail) {
+    ScopedGatherEnv protocol_env("MC_STORE_OWNER_PUSH_PROTOCOL", "tcp");
+    ScopedGatherEnv group("MC_STORE_DIRECT_GROUP_SIZE", "8");
+    ScopedWriteFailure fault(3);
+    std::vector<GatherReadTarget> targets;
+    const auto dst = reinterpret_cast<uint64_t>(destination.get());
+    for (size_t i = 0; i < 9; ++i)
+        targets.push_back({dst + i * 64, 64, addresses({{i * 64, 64}}), 1});
+    auto result = client->submitGatherReadBatch(targets, destination).wait();
+    ASSERT_TRUE(result.ok()) << result.error;
+    EXPECT_EQ(test_writes, 2);
+    EXPECT_EQ(memcmp(destination.get(), source.get(), 9 * 64), 0);
+}
+#endif
 
 // No-fallback (strict) semantics require BOTH switches: otherwise a rejected
 // owner-push request would still be allowed to use the reader-initiated READ.
