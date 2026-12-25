@@ -65,6 +65,7 @@
 #include "storage/dfs_manager.h"
 #include "storage/kvcs_manager.h"
 #include "ha/ha_types.h"
+#include "ha/leadership/leadership_lease.h"
 #include "ha/orphaned_segments.h"
 #include "ha/snapshot/batch_oplog/promotion.h"
 #include "task_manager.h"
@@ -1089,6 +1090,10 @@ class MasterService {
      * activated on a service whose restore did not succeed.
      */
     void ActivateServing();
+
+    bool HasValidLeadershipLease() const noexcept {
+        return !leadership_lease_ || leadership_lease_->Valid();
+    }
 
     /**
      * @brief Query the status of a task
@@ -2175,6 +2180,7 @@ class MasterService {
         -> tl::expected<GetReplicaListResponse, ErrorCode>;
 
     ViewVersionId view_version_;
+    const std::shared_ptr<const ha::LeadershipLease> leadership_lease_;
 
     ClientSessionRegistry client_sessions_;
     const std::chrono::seconds nof_heartbeat_interval_sec_;

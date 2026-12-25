@@ -23,6 +23,7 @@
 
 #include "common/network.h"
 #include "ha/ha_types.h"
+#include "ha/leadership/leadership_lease.h"
 #include "master_admin_service.h"
 #include "master_config.h"
 #include "master_metric_manager.h"
@@ -1884,6 +1885,40 @@ TEST_F(MasterAdminServerTest,
     EXPECT_FALSE(weak_canary.expired());
     admin.Stop();
     EXPECT_TRUE(weak_canary.expired());
+}
+
+TEST_F(MasterAdminServerTest,
+       ExpiredLeadershipLeaseMakesAdminServiceUnavailable) {
+    auto lease = std::make_shared<ha::LeadershipLease>();
+    lease->Confirm(ha::LeadershipLease::Clock::now(), std::chrono::seconds(60));
+
+    WrappedMasterServiceConfig config;
+    config.default_kv_lease_ttl = 0;
+    config.enable_metric_reporting = false;
+    config.leadership_lease = lease;
+    auto service = std::make_shared<WrappedMasterService>(config);
+
+    int port = getFreeTcpPort();
+    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    ASSERT_TRUE(admin.Start());
+    admin.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    admin.SetServiceDelegate(service);
+    admin.SetServiceAvailable(true);
+
+    auto health_ok = HttpGet(port, "/health");
+    ASSERT_EQ(health_ok.http_status, 200);
+    EXPECT_NE(health_ok.body.find("\"service_ready\":true"), std::string::npos);
+    EXPECT_EQ(HttpGet(port, "/get_all_keys").http_status, 200);
+
+    lease->Invalidate();
+
+    auto health_lost = HttpGet(port, "/health");
+    ASSERT_EQ(health_lost.http_status, 200);
+    EXPECT_NE(health_lost.body.find("\"service_ready\":false"),
+              std::string::npos);
+    EXPECT_EQ(HttpGet(port, "/get_all_keys").http_status, 503);
+
+    admin.Stop();
 }
 
 }  // namespace test

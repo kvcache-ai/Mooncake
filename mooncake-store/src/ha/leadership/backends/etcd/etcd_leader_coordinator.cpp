@@ -222,6 +222,7 @@ EtcdLeaderCoordinator::TryAcquireLeadership(const std::string& leader_address) {
                                       ? spec_.leader_lease_ttl_sec
                                       : DEFAULT_MASTER_VIEW_LEASE_TTL_SEC;
     EtcdLeaseId lease_id = 0;
+    const auto grant_started = LeadershipLease::Clock::now();
     err = EtcdHelper::GrantLease(lease_ttl_sec, lease_id);
     if (err != ErrorCode::OK) {
         (void)ResetConnection();
@@ -266,12 +267,15 @@ EtcdLeaderCoordinator::TryAcquireLeadership(const std::string& leader_address) {
                            .view_version = view_version},
         .owner_token = owner_token,
         .lease_ttl = std::chrono::seconds(lease_ttl_sec),
+        .lease = std::make_shared<LeadershipLease>(),
     };
+    session.lease->Confirm(grant_started, session.lease_ttl);
 
     {
         std::lock_guard<std::mutex> lock(keepalive_mutex_);
         keepalive_owner_token_ = session.owner_token;
         keepalive_lease_id_ = lease_id;
+        keepalive_lease_ = session.lease;
         keepalive_stopped_ = false;
         keepalive_result_ = ErrorCode::OK;
         keepalive_shutdown_requested_ = false;
@@ -354,19 +358,29 @@ tl::expected<bool, ErrorCode> EtcdLeaderCoordinator::RenewLeadership(
                 thread_to_join = std::move(keepalive_thread_);
                 keepalive_owner_token_.clear();
                 keepalive_lease_id_ = 0;
+                keepalive_lease_.reset();
                 ClearLeadershipMonitorStateLocked();
                 should_return_false = true;
             } else {
-                return true;
+                return !session.lease || session.lease->Valid();
             }
         } else {
             keepalive_owner_token_ = session.owner_token;
             keepalive_lease_id_ = lease_id.value();
+            keepalive_lease_ = session.lease;
             keepalive_stopped_ = false;
             keepalive_result_ = ErrorCode::OK;
             started_keepalive = true;
-            keepalive_thread_ = std::thread([this, lease = lease_id.value()]() {
-                auto rc = EtcdHelper::KeepAlive(lease);
+            keepalive_thread_ = std::thread([this, id = lease_id.value(),
+                                             lease = session.lease,
+                                             ttl = session.lease_ttl]() {
+                auto rc = EtcdHelper::KeepAlive(
+                    id, lease.get(),
+                    std::chrono::duration_cast<std::chrono::seconds>(ttl)
+                        .count());
+                if (lease) {
+                    lease->Invalidate();
+                }
                 if (rc == ErrorCode::ETCD_OPERATION_ERROR) {
                     (void)EtcdHelper::ResetEtcdStoreClient(spec_.connstring);
                 }
@@ -591,6 +605,13 @@ ErrorCode EtcdLeaderCoordinator::ReleaseLeadership(
         }
 
         keepalive_shutdown_requested_ = true;
+        if (session.lease) {
+            session.lease->Invalidate();
+        }
+        if (keepalive_lease_) {
+            keepalive_lease_->Invalidate();
+            keepalive_lease_.reset();
+        }
         if (keepalive_lease_id_ != 0) {
             lease_id_to_cancel = keepalive_lease_id_;
         }
@@ -668,6 +689,10 @@ ErrorCode EtcdLeaderCoordinator::ShutdownKeepAliveThread() {
     {
         std::lock_guard<std::mutex> lock(keepalive_mutex_);
         keepalive_shutdown_requested_ = true;
+        if (keepalive_lease_) {
+            keepalive_lease_->Invalidate();
+            keepalive_lease_.reset();
+        }
         if (keepalive_lease_id_ != 0) {
             lease_id_to_release = keepalive_lease_id_;
             should_revoke = true;

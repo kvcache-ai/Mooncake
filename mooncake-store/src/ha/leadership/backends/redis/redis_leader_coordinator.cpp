@@ -21,6 +21,7 @@
 #include <ylt/util/tl/expected.hpp>
 
 #include "ha/common/redis/redis_connection.h"
+#include "ha/leadership/leadership_lease.h"
 
 namespace mooncake {
 namespace ha {
@@ -335,6 +336,7 @@ RedisLeaderCoordinator::TryAcquireLeadership(
     OwnerToken owner_token = MakeOwnerToken();
     ViewVersionId view_version = 0;
     bool acquired = false;
+    LeadershipLease::Clock::time_point acquire_started{};
 
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
@@ -344,6 +346,7 @@ RedisLeaderCoordinator::TryAcquireLeadership(
         }
 
         const auto ttl_ms = lease_ttl_.count();
+        acquire_started = LeadershipLease::Clock::now();
         auto reply =
             ExecuteLocked({"EVAL", kAcquireLeadershipScript, "2",
                            master_view_key_, view_version_key_, leader_address,
@@ -393,11 +396,14 @@ RedisLeaderCoordinator::TryAcquireLeadership(
         };
     }
 
+    auto lease = std::make_shared<LeadershipLease>();
+    lease->Confirm(acquire_started, lease_ttl_);
     LeadershipSession session{
         .view = MasterView{.leader_address = leader_address,
                            .view_version = view_version},
         .owner_token = std::move(owner_token),
         .lease_ttl = lease_ttl_,
+        .lease = std::move(lease),
     };
 
     return AcquireLeadershipResult{
@@ -433,7 +439,7 @@ tl::expected<bool, ErrorCode> RedisLeaderCoordinator::RenewLeadership(
                 renew_session_ = LeadershipSession{};
                 ClearLeadershipMonitorStateLocked();
             } else {
-                return true;
+                return !session.lease || session.lease->Valid();
             }
         } else {
             auto err = ConnectLocked();
@@ -441,10 +447,15 @@ tl::expected<bool, ErrorCode> RedisLeaderCoordinator::RenewLeadership(
                 return tl::make_unexpected(err);
             }
             bool renewed = false;
-            const auto renewal_started = std::chrono::steady_clock::now();
+            const auto renewal_started = LeadershipLease::Clock::now();
             err = RenewLeadershipOnceLocked(session, renewed);
             if (err != ErrorCode::OK) {
                 return tl::make_unexpected(err);
+            }
+            if (session.lease) {
+                renewed
+                    ? session.lease->Confirm(renewal_started, session.lease_ttl)
+                    : session.lease->Invalidate();
             }
             if (!renewed) {
                 return false;
@@ -484,8 +495,8 @@ tl::expected<bool, ErrorCode> RedisLeaderCoordinator::RenewLeadership(
                     }
 
                     // ACK latency must not extend the lease renewal cadence.
-                    next_renewal =
-                        std::chrono::steady_clock::now() + renew_interval;
+                    const auto attempt_started = LeadershipLease::Clock::now();
+                    next_renewal = attempt_started + renew_interval;
                     bool renewed = false;
                     err = RenewLeadershipOnceLocked(session, renewed);
                     if (err != ErrorCode::OK) {
@@ -498,6 +509,14 @@ tl::expected<bool, ErrorCode> RedisLeaderCoordinator::RenewLeadership(
                         loss_reason = LeadershipLossReason::kLostLeadership;
                         break;
                     }
+                    if (session.lease) {
+                        session.lease->Confirm(attempt_started,
+                                               session.lease_ttl);
+                    }
+                }
+
+                if (session.lease) {
+                    session.lease->Invalidate();
                 }
 
                 std::shared_ptr<std::atomic<bool>> monitor_armed;
@@ -616,6 +635,12 @@ ErrorCode RedisLeaderCoordinator::ReleaseLeadership(
         }
 
         renew_stop_requested_ = true;
+        if (session.lease) {
+            session.lease->Invalidate();
+        }
+        if (renew_session_.lease) {
+            renew_session_.lease->Invalidate();
+        }
         renew_cv_.notify_all();
         if (renew_thread_.joinable()) {
             thread_to_join = std::move(renew_thread_);
@@ -860,6 +885,9 @@ ErrorCode RedisLeaderCoordinator::ShutdownRenewThread() {
         std::lock_guard<std::mutex> lock(state_mutex_);
         shutdown_requested_ = true;
         renew_stop_requested_ = true;
+        if (renew_session_.lease) {
+            renew_session_.lease->Invalidate();
+        }
         renew_cv_.notify_all();
         if (renew_thread_.joinable()) {
             thread_to_join = std::move(renew_thread_);

@@ -2913,6 +2913,51 @@ TEST_F(HighAvailabilityTest, LeadershipMonitorReportsKeepAliveLoss) {
     ASSERT_EQ(ErrorCode::OK, coordinator->ReleaseLeadership(session));
 }
 
+TEST_F(HighAvailabilityTest,
+       EtcdLeadershipLeaseTracksRenewalAndInvalidatesOnLoss) {
+    if (auto skip_reason = GetEtcdSkipReason(); skip_reason.has_value()) {
+        GTEST_SKIP() << *skip_reason;
+    }
+
+    auto coordinator = CreateEtcdCoordinatorOrNull(FLAGS_etcd_endpoints);
+    ASSERT_NE(coordinator, nullptr);
+
+    auto acquire = coordinator->TryAcquireLeadership("0.0.0.0:7778");
+    ASSERT_TRUE(acquire.has_value());
+    ASSERT_EQ(ha::AcquireLeadershipStatus::ACQUIRED, acquire->status);
+    ASSERT_TRUE(acquire->session.has_value());
+    const auto session = *acquire->session;
+    ASSERT_NE(session.lease, nullptr);
+    EXPECT_TRUE(session.lease->Valid());
+
+    auto renew = coordinator->RenewLeadership(session);
+    ASSERT_TRUE(renew.has_value());
+    ASSERT_TRUE(renew.value());
+    EXPECT_TRUE(session.lease->Valid());
+
+    std::promise<ha::LeadershipLossReason> loss_promise;
+    auto loss_future = loss_promise.get_future();
+    auto monitor = coordinator->StartLeadershipMonitor(
+        session, [&loss_promise](ha::LeadershipLossReason reason) {
+            loss_promise.set_value(reason);
+        });
+    ASSERT_TRUE(monitor.has_value());
+
+    const auto lease_id =
+        static_cast<EtcdLeaseId>(std::stoll(session.owner_token));
+    ASSERT_EQ(ErrorCode::OK, EtcdHelper::CancelKeepAlive(lease_id));
+    ASSERT_EQ(loss_future.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    EXPECT_EQ(ha::LeadershipLossReason::kLostLeadership, loss_future.get());
+    EXPECT_FALSE(session.lease->Valid());
+    auto renew_after_loss = coordinator->RenewLeadership(session);
+    ASSERT_TRUE(renew_after_loss.has_value());
+    EXPECT_FALSE(renew_after_loss.value());
+
+    monitor.value()->Stop();
+    ASSERT_EQ(ErrorCode::OK, coordinator->ReleaseLeadership(session));
+}
+
 TEST_F(HighAvailabilityTest, EtcdStoreClientResetKeepsBasicOperationsWorking) {
     if (auto skip_reason = GetEtcdSkipReason(); skip_reason.has_value()) {
         GTEST_SKIP() << *skip_reason;

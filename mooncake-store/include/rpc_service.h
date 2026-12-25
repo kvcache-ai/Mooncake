@@ -42,6 +42,7 @@ class WrappedMasterService {
     // instance that is destroyed rather than reused if publication fails.
     void MarkReadyForServing();
     void ActivateServing();
+    bool HasValidLeadershipLease() const noexcept;
     MasterService::RestoreLifecycleState GetRestoreLifecycleState() const;
     // Constructor with optional metadata-cleanup-on-timeout configuration.
     // - http_metadata_server: in-process pointer used when the HTTP metadata

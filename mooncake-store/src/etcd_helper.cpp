@@ -13,6 +13,11 @@ std::mutex EtcdHelper::etcd_mutex_;
 bool EtcdHelper::etcd_connected_ = false;
 
 #ifdef STORE_USE_ETCD
+extern "C" int64_t MooncakeObserveEtcdLease(void* lease, int64_t started_ms,
+                                            int64_t ttl_ms) {
+    return mooncake::ha::LeadershipLease::Observe(lease, started_ms, ttl_ms);
+}
+
 ErrorCode EtcdHelper::SetMaxSendMessageBytes(int32_t max_bytes) {
     std::lock_guard<std::mutex> lock(etcd_mutex_);
     char* err_msg = nullptr;
@@ -354,10 +359,15 @@ ErrorCode EtcdHelper::CancelWatch(const char* key, const size_t key_size) {
     return ErrorCode::OK;
 }
 
-ErrorCode EtcdHelper::KeepAlive(EtcdLeaseId lease_id) {
+ErrorCode EtcdHelper::KeepAlive(EtcdLeaseId lease_id,
+                                ha::LeadershipLease* lease, int64_t ttl_sec) {
     char* err_msg = nullptr;
-    int err_code =
-        EtcdStoreKeepAliveWrapper(static_cast<GoInt64>(lease_id), &err_msg);
+    int err_code = lease ? EtcdStoreKeepAliveObservedWrapper(
+                               static_cast<GoInt64>(lease_id),
+                               static_cast<GoInt64>(ttl_sec),
+                               &MooncakeObserveEtcdLease, lease, &err_msg)
+                         : EtcdStoreKeepAliveWrapper(
+                               static_cast<GoInt64>(lease_id), &err_msg);
     if (err_code != 0) {
         LOG(ERROR) << "lease_id=" << lease_id << ", error=" << err_msg;
         free(err_msg);
@@ -675,7 +685,8 @@ ErrorCode EtcdHelper::CancelWatch(const char* key, const size_t key_size) {
     return ErrorCode::ETCD_OPERATION_ERROR;
 }
 
-ErrorCode EtcdHelper::KeepAlive(EtcdLeaseId lease_id) {
+ErrorCode EtcdHelper::KeepAlive(EtcdLeaseId lease_id, ha::LeadershipLease*,
+                                int64_t) {
     (void)lease_id;
     LOG(FATAL) << "Etcd is not enabled in compilation";
     return ErrorCode::ETCD_OPERATION_ERROR;

@@ -749,6 +749,7 @@ MasterService::MasterService(const MasterServiceConfig& config)
       nof_eviction_high_watermark_ratio_(
           config.nof_eviction_high_watermark_ratio),
       view_version_(config.view_version),
+      leadership_lease_(config.leadership_lease),
       client_sessions_(std::chrono::seconds(config.client_active_ttl_sec),
                        std::chrono::seconds(config.client_suspicion_ttl_sec),
                        [this] { return AdmitsBusinessWorkers(); }),
@@ -4135,6 +4136,9 @@ void MasterService::ActivateServing() {
 }
 
 bool MasterService::AdmitsBusinessWorkers() const {
+    if (!HasValidLeadershipLease()) {
+        return false;
+    }
     // Admission is evaluated once per worker iteration, so it gates the
     // start of business work, not work already in progress: a worker that
     // passed this check before the restore window opened runs its current
