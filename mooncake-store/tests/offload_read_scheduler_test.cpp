@@ -833,6 +833,94 @@ TEST(ReadOffloadObjectsInChunksTest, SmallReadOrSingleObjectIsOneRead) {
     }
 }
 
+TEST(OffloadRecoveryTest, FinishesOwnersAndStagedReadsBeforeSlowProbe) {
+    std::unordered_map<std::string, OffloadReadObjects> owners{
+        {"a", MakeObjects("a", 2, 1)}, {"b", MakeObjects("b", 2, 1)}};
+    // Fail the first owner regardless of unordered_map iteration order.
+    const auto first = owners.begin()->first;
+    using Errors = std::unordered_map<std::string, ErrorCode>;
+    const Errors original{{first + "00", ErrorCode::FILE_OPEN_FAIL},
+                          {first + "01", ErrorCode::FILE_OPEN_FAIL}};
+    int reads = 0, probes = 0;
+    bool expired = false;
+    int staged_reads = 0;
+    auto read = [&](const auto &endpoint, const auto &) {
+        ++reads;
+        EXPECT_FALSE(expired);
+        return endpoint == first ? original : Errors{};
+    };
+    auto read_staged = [&] {
+        EXPECT_EQ(reads, 2);
+        EXPECT_FALSE(expired);
+        ++staged_reads;
+    };
+    auto probe = [&](const auto &endpoint, const auto &) {
+        EXPECT_EQ(reads, 2);
+        EXPECT_EQ(staged_reads, 1);
+        EXPECT_EQ(endpoint, first);
+        ++probes;
+        expired = true;
+        return std::vector<uint8_t>{1, 2};
+    };
+    EXPECT_EQ(
+        ReadOffloadOwnersWithRecovery(owners, 0, read, read_staged, probe,
+                                      [&](const auto &) { return expired; }),
+        original);
+    EXPECT_EQ(reads, 2);
+    EXPECT_EQ(probes, 1);
+    EXPECT_EQ(staged_reads, 1);
+}
+
+TEST(OffloadRecoveryTest, StagedReadsRunWithoutOffloadFailures) {
+    std::unordered_map<std::string, OffloadReadObjects> owners;
+    auto read = [](const auto &, const auto &) {
+        return std::unordered_map<std::string, ErrorCode>{};
+    };
+    auto probe = [](const auto &, const auto &) {
+        ADD_FAILURE() << "unexpected probe";
+        return std::vector<uint8_t>{};
+    };
+    for (bool mixed : {false, true}) {
+        if (mixed) owners.emplace("owner", MakeObjects("", 2, 1));
+        int staged_reads = 0;
+        const auto errors = ReadOffloadOwnersWithRecovery(
+            owners, 0, read, [&] { ++staged_reads; }, probe,
+            [](const auto &) { return false; });
+        EXPECT_TRUE(errors.empty());
+        EXPECT_EQ(staged_reads, 1);
+    }
+}
+
+TEST(OffloadRecoveryTest, DoesNotRegroupMissingAndShortChunks) {
+    std::unordered_map<std::string, OffloadReadObjects> owners{
+        {"owner", MakeObjects("", 4, 1)}};
+    using Errors = std::unordered_map<std::string, ErrorCode>;
+    int reads = 0, probes = 0;
+    auto read = [&](const auto &, const auto &objects) -> Errors {
+        if (++reads == 1) {
+            return {{"00", ErrorCode::FILE_OPEN_FAIL},
+                    {"01", ErrorCode::FILE_OPEN_FAIL},
+                    {"02", ErrorCode::FILE_READ_FAIL},
+                    {"03", ErrorCode::FILE_READ_FAIL}};
+        }
+        EXPECT_EQ(KeysOf(objects), std::set<std::string>{"00"});
+        return {};
+    };
+    auto probe = [&](const auto &, const auto &keys) {
+        ++probes;
+        std::vector<uint8_t> states;
+        for (const auto &key : keys) states.push_back(key == "01" ? 2 : 1);
+        return states;
+    };
+    const auto failed = ReadOffloadOwnersWithRecovery(
+        owners, 2, read, [] {}, probe, [](const auto &) { return false; });
+    EXPECT_EQ(probes, 1);
+    EXPECT_EQ(reads, 2);
+    EXPECT_EQ(failed, (Errors{{"01", ErrorCode::FILE_OPEN_FAIL},
+                              {"02", ErrorCode::FILE_READ_FAIL},
+                              {"03", ErrorCode::FILE_READ_FAIL}}));
+}
+
 TEST(ReadOffloadObjectsInChunksTest, LargeReadIsSplitIntoBoundedChunks) {
     auto objects = MakeObjects("k", 64, 1 << 20);
     RecordingReader recorder;
