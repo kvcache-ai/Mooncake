@@ -1349,6 +1349,10 @@ def _apply_tenant_id_alias(config: dict) -> dict:
     if not _has_value(tenant_id):
         return config
     tenant = config.get("tenant")
+    if not _has_value(tenant) and str(tenant_id) == "default":
+        # MooncakeConfig fills in "default" when no tenant is configured, so
+        # leave `tenant` unset and let MC_STORE_RS_TENANT apply.
+        return config
     if _has_value(tenant) and str(tenant) != str(tenant_id):
         raise ValueError(
             f"setup config `tenant` ({tenant!r}) conflicts with "

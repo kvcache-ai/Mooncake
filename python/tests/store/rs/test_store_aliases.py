@@ -370,6 +370,22 @@ def test_setup_config_tenant_id_overrides_env_default(
     assert calls[0][2]["tenant"] == "tenant-a"
 
 
+def test_setup_config_default_tenant_id_keeps_env_default(
+    store_module, monkeypatch
+) -> None:
+    # MooncakeConfig reports tenant_id="default" when no tenant is configured,
+    # and mc_store_rest_server always passes it on.
+    monkeypatch.setenv("MC_STORE_RS_TENANT", "tenant-from-env")
+    store, calls = _record_setup(store_module)
+
+    store.setup({**_UPSTREAM_SETUP_CONFIG, "tenant_id": "default"})
+    assert calls[-1][2]["tenant"] == "tenant-from-env"
+
+    monkeypatch.delenv("MC_STORE_RS_TENANT")
+    store.setup({**_UPSTREAM_SETUP_CONFIG, "tenant_id": "default"})
+    assert calls[-1][2]["tenant"] == "default"
+
+
 def test_setup_config_rejects_conflicting_tenant_and_tenant_id(
     store_module, monkeypatch
 ) -> None:
