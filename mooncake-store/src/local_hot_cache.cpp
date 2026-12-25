@@ -161,14 +161,33 @@ HotMemBlock* LocalHotCache::GetHotKey(const std::string& key) {
 }
 
 void LocalHotCache::ReleaseHotKey(const std::string& key) {
-    std::unique_lock<std::shared_mutex> lk(lru_mutex_);
-    auto it = key_to_lru_it_.find(key);
-    if (it != key_to_lru_it_.end()) {
-        HotMemBlock* block = *(it->second);
-        if (block && block->ref_count > 0) {
-            block->ref_count--;
+    // Fast path: key is still published. Holding shared_lock prevents writers
+    // from removing or reusing the block while readers decrement ref_count
+    // atomically without serializing concurrent GetHotKey/ReleaseHotKey calls.
+    {
+        std::shared_lock<std::shared_mutex> lk(lru_mutex_);
+        auto it = key_to_lru_it_.find(key);
+        if (it != key_to_lru_it_.end()) {
+            HotMemBlock* block = *(it->second);
+            if (!block) {
+                return;
+            }
+            int expected = block->ref_count.load(std::memory_order_relaxed);
+            while (expected > 0 &&
+                   !block->ref_count.compare_exchange_weak(
+                       expected, expected - 1, std::memory_order_acq_rel,
+                       std::memory_order_relaxed)) {
+            }
             return;
         }
+    }
+
+    // Slow path: key was not published during the fast-path lookup. If it has
+    // since been republished, no earlier removed block can still be active for
+    // it (putHotKeyLocked invariant), so leave the new entry untouched.
+    std::unique_lock<std::shared_mutex> lk(lru_mutex_);
+    if (key_to_lru_it_.find(key) != key_to_lru_it_.end()) {
+        return;
     }
 
     // The entry may have been removed while a reader still holds the block.
@@ -463,14 +482,9 @@ void LocalHotCache::drainDeferredTouches() {
         if (blk && blk->accessed.exchange(false, std::memory_order_relaxed)) {
             if (it != lru_queue_.begin()) {
                 auto cur = it++;
+                // std::list::splice preserves iterators, so key_to_lru_it_
+                // remains valid without an extra map lookup.
                 lru_queue_.splice(lru_queue_.begin(), lru_queue_, cur);
-                // Update the map iterator
-                if (!blk->key_.empty()) {
-                    auto map_it = key_to_lru_it_.find(blk->key_);
-                    if (map_it != key_to_lru_it_.end()) {
-                        map_it->second = lru_queue_.begin();
-                    }
-                }
             } else {
                 ++it;
             }
