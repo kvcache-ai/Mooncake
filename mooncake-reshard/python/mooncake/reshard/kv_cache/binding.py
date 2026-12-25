@@ -43,6 +43,8 @@ def validate_runtime_binding(
     if snapshot is not None:
         if not isinstance(snapshot, KVCacheSnapshotDescriptor):
             raise TypeError("snapshot must be a KVCacheSnapshotDescriptor")
+        if snapshot.resource_id != placement.resource_id:
+            raise ValueError("snapshot resource_id differs from placement")
         if binding.snapshot_id != snapshot.snapshot_id:
             raise ValueError("runtime binding snapshot_id differs")
         if binding.snapshot_digest != snapshot.digest:
@@ -82,6 +84,8 @@ def validate_runtime_binding(
             raise ValueError("runtime binding itemsize differs from placement")
         if len(fragment.local_shape) != 3:
             raise ValueError("NHD runtime buffer must have rank three")
+        if snapshot is not None and snapshot.token_count > fragment.local_shape[0]:
+            raise ValueError("snapshot exceeds runtime buffer token capacity")
         expected_dim = descriptor.head_dim(item.component)
         if fragment.local_shape[1:] != (part.head_count, expected_dim):
             raise ValueError("runtime binding local_shape differs from placement")

@@ -853,3 +853,43 @@ def test_prepare_snapshot_identity(
         prepared = prepare_kv_cache_transfer(plan, sb, tb)
         assert prepared.snapshot_id == sb.snapshot_id
         assert prepared.snapshot_digest == sb.snapshot_digest
+
+
+def test_binding_cannot_attest_snapshot_of_another_resource() -> None:
+    placement = _placement("source", ((0,),), 1)
+    snapshot = _snapshot(resource_id="kv:other")
+    binding = _binding(
+        placement, "source-p0-t0", base_address=1_000_000_000, snapshot=snapshot
+    )
+    with pytest.raises(ValueError, match="snapshot resource_id"):
+        validate_runtime_binding(placement, binding, snapshot=snapshot)
+
+
+@pytest.mark.parametrize("source_rows,target_rows", [(7, 8), (8, 7), (8, 8)])
+def test_prepare_checks_snapshot_length_against_both_views(
+    source_rows: int, target_rows: int
+) -> None:
+    snapshot = _snapshot(token_start=128, token_count=8)
+    source = _placement("source", ((0,),), 1)
+    target = _placement("target", ((0,),), 1)
+    plan = _plan(source, target, "target-p0-t0", snapshot=snapshot)
+    src = _binding(
+        source,
+        "source-p0-t0",
+        base_address=1_000_000_000,
+        snapshot=snapshot,
+        capacity_tokens=source_rows,
+    )
+    dst = _binding(
+        target,
+        "target-p0-t0",
+        base_address=2_000_000_000,
+        snapshot=snapshot,
+        capacity_tokens=target_rows,
+    )
+    if min(source_rows, target_rows) < snapshot.token_count:
+        with pytest.raises(ValueError, match="token capacity"):
+            prepare_kv_cache_transfer(plan, src, dst)
+    else:
+        # Absolute token positions need no leading padding in a local view.
+        assert prepare_kv_cache_transfer(plan, src, dst).edges
