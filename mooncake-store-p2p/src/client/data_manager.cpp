@@ -152,8 +152,10 @@ class ConfigReader {
                 return;
             }
             out = static_cast<size_t>(bytes);
-        } catch (const std::exception&) {
-            fail_(field, "must be a byte count or byte-size string");
+        } catch (const std::exception& e) {
+            fail_(field, e.what());
+        } catch (...) {
+            fail_(field, "unknown exception while parsing byte count");
         }
     }
 
@@ -169,7 +171,9 @@ class ConfigReader {
         return valid_ && node_.isMember(field);
     }
     void fail_(const char* field, const char* message) {
-        LOG(ERROR) << path_ << (*field ? "." : "") << field << " " << message;
+        LOG(ERROR) << "ParseDataManagerOptions: " << path_
+                   << (*field ? "." : "") << field << ": " << message
+                   << ", error=" << ErrorCode::INVALID_PARAMS;
         valid_ = false;
     }
     const Json::Value& node_;
