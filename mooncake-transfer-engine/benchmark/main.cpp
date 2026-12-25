@@ -27,6 +27,7 @@
 #endif
 
 #include <atomic>
+#include <cstdlib>
 #include <mutex>
 #include <random>
 #include <thread>
@@ -454,6 +455,13 @@ int main(int argc, char* argv[]) {
     const auto& workload_classes = config.workload_classes;
     std::unique_ptr<BenchRunner> runner;
     if (XferBenchConfig::backend == "classic") {
+        // The classic runner needs Classic TE metadata. Keep the compatibility
+        // switches from redirecting TransferEngine to TENT in this CLI process.
+        if (unsetenv("MC_USE_TENT") != 0 || unsetenv("MC_USE_TEV1") != 0) {
+            PLOG(ERROR)
+                << "Failed to clear TENT overrides for --backend=classic";
+            return EXIT_FAILURE;
+        }
         runner = std::make_unique<TEBenchRunner>();
     } else {
 #ifdef USE_TENT

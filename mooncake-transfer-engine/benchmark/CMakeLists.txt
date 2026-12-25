@@ -195,6 +195,15 @@ if(BUILD_UNIT_TESTS)
     PROPERTIES PASS_REGULAR_EXPRESSION "--seg_type must be DRAM or VRAM"
                TIMEOUT 10)
 
+  if(USE_TENT AND USE_TCP)
+    add_test(
+      NAME tebench_classic_backend_test
+      COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/classic_backend_test.sh"
+              $<TARGET_FILE:tebench>)
+    set_tests_properties(tebench_classic_backend_test
+                         PROPERTIES TIMEOUT 30 LABELS integration)
+  endif()
+
   if(WITH_METRICS AND USE_TCP)
     add_executable(
       tebench_metrics_integration_test
