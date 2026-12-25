@@ -368,22 +368,29 @@ int processBatchSizes(
     return 0;
 }
 
+bool everyWorkerFitsInBuffers(const BenchRunner& runner,
+                              const AddressLayout& layout, int num_threads) {
+    for (int thread_id = 0; thread_id < num_threads; ++thread_id) {
+        if (!runner.getLocalBufferBase(thread_id, layout.span_bytes) ||
+            !runner.getTargetBufferBase(thread_id, layout.span_bytes)) {
+            LOG(ERROR) << "One operation of " << layout.span_bytes
+                       << " bytes does not fit in the buffers of thread "
+                       << thread_id;
+            return false;
+        }
+    }
+    return true;
+}
+
 // Runs one operation between the worker's own regions, at the start block and
-// batch sizes. Returns elapsed microseconds, or a negative value on failure.
+// batch sizes. The regions must fit, see everyWorkerFitsInBuffers. Returns
+// elapsed microseconds, or a negative value on failure.
 double runColdTransfer(BenchRunner& runner, const OpMode& op_mode,
                        const AddressLayout& layout, int thread_id) {
-    const auto local_addr =
-        runner.getLocalBufferBase(thread_id, layout.span_bytes);
-    const auto target_addr =
-        runner.getTargetBufferBase(thread_id, layout.span_bytes);
-    if (!local_addr || !target_addr) {
-        LOG(ERROR) << "One operation of " << layout.span_bytes
-                   << " bytes does not fit in the buffers of thread "
-                   << thread_id;
-        return -1.0;
-    }
     return runner.runSingleTransfer(
-        *local_addr, runner.getTargetSegmentId(thread_id), *target_addr,
+        runner.getLocalBufferBase(thread_id, layout.span_bytes).value(),
+        runner.getTargetSegmentId(thread_id),
+        runner.getTargetBufferBase(thread_id, layout.span_bytes).value(),
         XferBenchConfig::start_block_size, XferBenchConfig::start_batch_size,
         op_mode.opcode, 0, IntentType::INTENT_UNSPEC, layout.offsetData());
 }
@@ -474,8 +481,8 @@ void holdConnections() {
 
 // Worker i serves target i. The first --cold_connected_targets workers connect
 // beforehand and keep transferring while the others make their first transfer.
-// Returns 0 on success, 1 if some targets failed to connect, and -1 if the
-// run was not completed.
+// Returns 0 on success, 1 if some targets failed while connecting, and -1 if
+// the run was not completed.
 int measureConcurrentConnect(BenchRunner& runner, const OpMode& op_mode,
                              const AddressLayout& layout) {
     const int targets = static_cast<int>(runner.getTargetCount());
@@ -502,6 +509,7 @@ int measureConcurrentConnect(BenchRunner& runner, const OpMode& op_mode,
     runner.setStopOnFailure(false);
     std::atomic<int> connecting{targets - connected};
     uint64_t connect_all_ns = 0;
+    size_t connected_failed = 0;
     XferMetricStats first;
     XferMetricStats during;
     XferBenchTimer timer;
@@ -511,12 +519,13 @@ int measureConcurrentConnect(BenchRunner& runner, const OpMode& op_mode,
         };
         if (thread_id < connected) {
             XferMetricStats samples;
+            double us;
             do {
-                const double us = transfer();
-                if (us < 0) return -1;
-                samples.add(us);
-            } while (connecting.load(std::memory_order_acquire) > 0);
+                us = transfer();
+                if (us >= 0) samples.add(us);
+            } while (us >= 0 && connecting.load(std::memory_order_acquire) > 0);
             std::lock_guard<std::mutex> lock(mutex);
+            if (us < 0) ++connected_failed;
             during.add(samples.values());
             return 0;
         }
@@ -538,10 +547,13 @@ int measureConcurrentConnect(BenchRunner& runner, const OpMode& op_mode,
     if (first.count() > 0) recordColdDistribution("first", first);
     if (connected > 0) {
         recordColdCount("connected_targets", connected);
+        recordColdCount("connected_failed_targets", connected_failed);
         recordColdDistribution("connected_before", before);
-        recordColdDistribution("connected_during", during);
+        if (during.count() > 0) {
+            recordColdDistribution("connected_during", during);
+        }
     }
-    return failed == 0 ? 0 : 1;
+    return failed == 0 && connected_failed == 0 ? 0 : 1;
 }
 
 int runColdInitiator(BenchRunner& runner, const OpMode& op_mode) {
@@ -556,6 +568,10 @@ int runColdInitiator(BenchRunner& runner, const OpMode& op_mode) {
     const size_t targets =
         splitCommaSeparated(XferBenchConfig::target_seg_name).size();
     if (runner.startInitiator(static_cast<int>(targets)) != 0) return -1;
+    if (!everyWorkerFitsInBuffers(runner, layout, static_cast<int>(targets))) {
+        runner.stopInitiator();
+        return -1;
+    }
     const bool concurrent_connect =
         targets > 1 || XferBenchConfig::cold_start_at_ms != 0;
     const int rc = concurrent_connect

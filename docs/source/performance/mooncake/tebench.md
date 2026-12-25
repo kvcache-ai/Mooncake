@@ -400,13 +400,13 @@ then has these fields in place of the single-target transfer fields:
 | `connecting_targets`, `failed_targets` | Targets connected to at the same time, and how many of their first transfers failed |
 | `connect_all_us` | Time until the last first transfer finished, whether it succeeded or failed |
 | `first_p50_us`, `first_p99_us`, `first_max_us` | Distribution of the successful first transfers over the targets |
-| `connected_targets` | Value of `--cold_connected_targets`; this field and the next two rows appear only when it is set |
+| `connected_targets`, `connected_failed_targets` | Value of `--cold_connected_targets`, and how many of those targets had a failed transfer while the others connected; these fields and the next two rows appear only when it is set |
 | `connected_before_p50_us`, `..._p99_us`, `..._max_us` | Transfer latency to the already connected targets before the others connect, over `--duration` seconds after `--warmup_ms` |
-| `connected_during_p50_us`, `..._p99_us`, `..._max_us` | The same while the others connect |
+| `connected_during_p50_us`, `..._p99_us`, `..._max_us` | The same for the successful transfers while the others connect; left out if there were none |
 
-A failed target does not stop the others. The line is still printed, and the
-initiator exits with an error. The connections stay open and idle for
-`--duration` seconds before the initiator exits.
+A target that fails while the others connect does not stop them. The line is
+still printed, and the initiator exits with an error. The connections stay open
+and idle for `--duration` seconds before the initiator exits.
 
 **One initiator, many targets**
 
@@ -417,7 +417,8 @@ initiator exits with an error. The connections stay open and idle for
 
 **Effect on connected peers.** `--cold_connected_targets=<N>` connects to the
 first `N` targets beforehand and keeps transferring to them while the others
-connect. `N` must be smaller than the number of targets.
+connect. `N` must be smaller than the number of targets. If one of them already
+fails before the others start to connect, the run ends without a `[cold]` line.
 
 ```bash
 ./tebench --target_seg_name=<SEG_A>,<SEG_B>,<SEG_C> --backend=tent \
