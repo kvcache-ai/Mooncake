@@ -61,6 +61,7 @@ endif()
 
 # Add subdirectories
 add_subdirectory(src)
+include(src/compression/cpu_int4.cmake)
 
 if (STORE_USE_ETCD)
     add_subdirectory(tools)
