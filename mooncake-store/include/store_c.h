@@ -37,6 +37,7 @@ enum mooncake_soft_pin_action {
 };
 
 struct mooncake_replicate_config {
+    /* Number of replicas to create; 0 selects the store default. */
     size_t replica_num;
     int with_hard_pin;
     const char **preferred_segments;
