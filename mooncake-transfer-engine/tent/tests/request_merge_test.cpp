@@ -304,7 +304,7 @@ TEST(RequestMergeTest, KeepsDifferentSelectionAttributesSplit) {
         const char* name;
         void (*set_different)(Request&, Request&);
     };
-    const std::array<AttributeCase, 4> cases = {{
+    const std::array<AttributeCase, 6> cases = {{
         {"priority",
          [](Request& first, Request& second) {
              first.priority = PRIO_HIGH;
@@ -320,6 +320,13 @@ TEST(RequestMergeTest, KeepsDifferentSelectionAttributesSplit) {
              first.intent_type = IntentType::FOREGROUND_GET;
              second.intent_type = IntentType::MIGRATION;
          }},
+        {"deadline_ns",
+         [](Request& first, Request& second) {
+             first.deadline_ns = 100;
+             second.deadline_ns = 200;
+         }},
+        {"no deadline",
+         [](Request& first, Request&) { first.deadline_ns = 100; }},
         {"producer_event",
          [](Request& first, Request& second) {
              first.producer_event = reinterpret_cast<void*>(uintptr_t{1});
@@ -360,6 +367,7 @@ TEST(RequestMergeTest, MergesMatchingSelectionAttributes) {
         request.priority = PRIO_LOW;
         request.policy_name = "background";
         request.intent_type = IntentType::MIGRATION;
+        request.deadline_ns = 100;
         request.producer_event = reinterpret_cast<void*>(uintptr_t{1});
     }
     std::vector<RequestBoundaryInfo> boundaries = {
@@ -371,6 +379,7 @@ TEST(RequestMergeTest, MergesMatchingSelectionAttributes) {
 
     ASSERT_EQ(merged.request_list.size(), 1u);
     EXPECT_EQ(merged.request_list[0].length, 2048u);
+    EXPECT_EQ(merged.request_list[0].deadline_ns, 100u);
     EXPECT_EQ(merged.request_list[0].producer_event,
               reinterpret_cast<void*>(uintptr_t{1}));
     EXPECT_EQ(merged.task_lookup.at(0), merged.task_lookup.at(1));
