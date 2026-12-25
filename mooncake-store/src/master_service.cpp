@@ -1461,6 +1461,21 @@ ErrorCode MasterService::ImportRemountAllocator(
     return ErrorCode::OK;
 }
 
+namespace {
+
+// PublishRestoredObjects only indexes live memory replicas on an
+// OrphanedSegment (historical REMOVED/FAILED standby tombstones are excluded at
+// restore time). Any indexed replica subsequently marked REMOVED on this
+// primary is awaiting its durable OpLog finalizer and still owns its memory
+// range.
+bool RetainsRestoredMemoryRange(const Replica& replica) {
+    return replica.is_live_memory_replica() ||
+           (replica.is_memory_replica() &&
+            replica.status() == ReplicaStatus::REMOVED);
+}
+
+}  // namespace
+
 tl::expected<MasterService::RemountPrepareStatus, ErrorCode>
 MasterService::PrepareRemountPlans(const std::vector<Segment>& segments,
                                    const UUID& client_id,
@@ -1551,7 +1566,7 @@ MasterService::PrepareRemountPlans(const std::vector<Segment>& segments,
                 for (const Replica& candidate :
                      guard->metadata().GetAllReplicas()) {
                     if (candidate.id() == restored.replica_id &&
-                        candidate.is_live_memory_replica()) {
+                        RetainsRestoredMemoryRange(candidate)) {
                         replica = &candidate;
                         break;
                     }
@@ -1640,15 +1655,17 @@ tl::expected<bool, ErrorCode> MasterService::CommitRemountPlans(
             Replica* replica =
                 accessor.Get().GetFirstReplica([&](const Replica& candidate) {
                     return candidate.id() == entry.replica_id &&
-                           candidate.is_live_memory_replica();
+                           RetainsRestoredMemoryRange(candidate);
                 });
             if (replica == nullptr) {
                 plan.buffers[i].reset();
                 continue;
             }
             (void)replica->replace_memory_buffer(std::move(plan.buffers[i]));
-            accessor.Get().GrantReadLease(
-                std::chrono::milliseconds(default_kv_lease_ttl_));
+            if (replica->is_live_memory_replica()) {
+                accessor.Get().GrantReadLease(
+                    std::chrono::milliseconds(default_kv_lease_ttl_));
+            }
         }
     }
     // End adopted orphans only after every shared-endpoint segment has swapped

@@ -9245,6 +9245,228 @@ TEST_F(MasterServiceHATest,
     }
 }
 
+TEST_F(MasterServiceHATest,
+       RemountKeepsPendingRemovedReplicaRangeReservedUntilDurable) {
+    constexpr size_t kObjectSize = 4096;
+    for (auto allocator_type :
+         {BufferAllocatorType::OFFSET, BufferAllocatorType::CACHELIB}) {
+        SCOPED_TRACE(allocator_type == BufferAllocatorType::OFFSET
+                         ? "OFFSET"
+                         : "CACHELIB");
+        const std::string cluster_id =
+            allocator_type == BufferAllocatorType::OFFSET
+                ? "remount_pending_remove_offset"
+                : "remount_pending_remove_cachelib";
+        auto backend = std::make_shared<BlockingBatchHaKvBackend>();
+        const auto make_config = [&]() {
+            return MasterServiceConfig::builder()
+                .set_enable_ha(true)
+                .set_enable_oplog(true)
+                .set_cluster_id(cluster_id)
+                .set_memory_allocator(allocator_type)
+                .build();
+        };
+
+        const UUID owner_id = generate_uuid();
+        const Segment segment = MakeSegment("remount_pending_remove_segment");
+        uintptr_t k1_addr = 0;
+
+        // 1. Primary m1 mounts the segment and commits k1 durably to OpLog.
+        {
+            MasterService m1(make_config());
+            MasterServiceTestPeer::StopEvictionForTesting(m1);
+            ASSERT_EQ(ErrorCode::OK,
+                      MasterServiceTestPeer(m1).SetBatchOpLogBackendForTesting(
+                          backend));
+            ASSERT_TRUE(m1.MountSegment(segment, owner_id).has_value());
+            PutObjectOnSegment(m1, owner_id, "k1", segment.name, kObjectSize);
+
+            const auto k1_replicas =
+                ReplicaDescriptorsForTesting(m1, kDefaultTenant, "k1");
+            ASSERT_EQ(1u, k1_replicas.size());
+            k1_addr = k1_replicas.front()
+                          .get_memory_descriptor()
+                          .buffer_descriptor.buffer_address_;
+            EXPECT_EQ(kDefaultSegmentBase, k1_addr);
+            m1.StopBatchOpLogWriter();
+        }
+
+        // 2. Standby replays the durable OpLog and promotes as primary m2.
+        auto standby_store = std::make_unique<StandbyMetadataStore>();
+        OpLogApplier applier(standby_store.get(), cluster_id);
+        OpLogBatchStandbyReader reader(cluster_id, *backend, applier);
+        const auto replayed = reader.PollOnce();
+        ASSERT_EQ(ErrorCode::OK, replayed.error);
+        ASSERT_TRUE(replayed.durable_prefix_present);
+        ReplicaID max_live_id = 0;
+        ASSERT_TRUE(standby_store->ValidateReplicaIds(max_live_id));
+
+        BatchOpLogPromotionHandoff handoff;
+        handoff.metadata_store = std::move(standby_store);
+        handoff.segments = {
+            MakeStandbyMemorySegment(segment.name, segment.size)};
+        handoff.applied_cursor = replayed.durable_prefix;
+        handoff.max_replica_id = max_live_id;
+
+        MasterService m2(make_config());
+        MasterServiceTestPeer::StopEvictionForTesting(m2);
+        ASSERT_TRUE(m2.RestoreFromBatchOpLogPromotion(handoff, 16).has_value());
+        auto* writer = InstallGatedWriter(m2, backend);
+        ASSERT_NE(nullptr, writer);
+        struct AllowOnExit {
+            std::shared_ptr<BlockingBatchHaKvBackend> backend;
+            ~AllowOnExit() { backend->AllowTxn(); }
+        } allow_on_exit{backend};
+
+        // 3. Before the segment owner remounts on m2, k1's lease expires and
+        //    Remove(k1) returns OK while its REMOVE OpLog batch is blocked
+        //    from reaching the HA KV backend.
+        SetLeaseDeadlineForTesting(m2, kDefaultTenant, "k1",
+                                   std::chrono::system_clock::time_point{});
+        backend->BlockTxn();
+        ASSERT_TRUE(m2.Remove("k1", kDefaultTenant).has_value());
+        ASSERT_TRUE(backend->WaitForBlockedTxn());
+
+        auto get_removed = m2.GetReplicaList("k1", kDefaultTenant);
+        ASSERT_FALSE(get_removed.has_value());
+        EXPECT_EQ(ErrorCode::OBJECT_NOT_FOUND, get_removed.error());
+
+        // 4. Segment owner remounts on m2 while REMOVE(k1) is still pending.
+        //    k1's range must stay reserved in the rebuilt allocator and must
+        //    not refresh k1's expired read lease.
+        ASSERT_TRUE(m2.ReMountSegment({segment}, owner_id).has_value());
+        EXPECT_EQ(kObjectSize,
+                  SegmentAllocatedSizeForTesting(m2, segment.name));
+        EXPECT_EQ(kObjectSize, m2.GetStorageUsageSnapshot().memory.used_bytes);
+        EXPECT_EQ(std::chrono::system_clock::time_point{},
+                  LeaseDeadlineForTesting(m2, kDefaultTenant, "k1"));
+        get_removed = m2.GetReplicaList("k1", kDefaultTenant);
+        ASSERT_FALSE(get_removed.has_value());
+        EXPECT_EQ(ErrorCode::OBJECT_NOT_FOUND, get_removed.error());
+
+        // 5. PutStart(k2) while REMOVE(k1) is pending must NOT receive an
+        //    address overlapping k1's range.
+        ReplicateConfig put_cfg;
+        put_cfg.replica_num = 1;
+        put_cfg.preferred_segments = {segment.name};
+        auto put_k2 =
+            m2.PutStart(owner_id, "k2", kDefaultTenant, kObjectSize, put_cfg);
+        ASSERT_TRUE(put_k2.has_value()) << toString(put_k2.error());
+        ASSERT_EQ(1u, put_k2->size());
+        const uintptr_t k2_addr = put_k2->front()
+                                      .get_memory_descriptor()
+                                      .buffer_descriptor.buffer_address_;
+        EXPECT_TRUE(k2_addr + kObjectSize <= k1_addr ||
+                    k1_addr + kObjectSize <= k2_addr)
+            << "PutStart(k2) overlapped pending-REMOVE k1 range: k1_addr=0x"
+            << std::hex << k1_addr << ", k2_addr=0x" << k2_addr << std::dec;
+        ASSERT_TRUE(
+            m2.PutEnd(owner_id, "k2", kDefaultTenant, ReplicaType::MEMORY)
+                .has_value());
+        EXPECT_EQ(2 * kObjectSize,
+                  SegmentAllocatedSizeForTesting(m2, segment.name));
+
+        // 6. If m2 loses leadership before REMOVE(k1) reaches the backend, the
+        //    next primary m3 replays the durable OpLog and restores k1 at
+        //    k1_addr, disjoint from k2_addr.
+        {
+            StandbyMetadataStore m3_standby;
+            OpLogApplier m3_applier(&m3_standby, cluster_id);
+            OpLogBatchStandbyReader m3_reader(cluster_id, *backend, m3_applier);
+            const auto m3_replayed = m3_reader.PollOnce();
+            ASSERT_EQ(ErrorCode::OK, m3_replayed.error);
+            const auto restored_k1 = m3_standby.GetMetadata(
+                std::string(kDefaultTenant.value()), "k1");
+            ASSERT_TRUE(restored_k1.has_value());
+            ASSERT_EQ(1u, restored_k1->replicas.size());
+            const uintptr_t m3_k1_addr = restored_k1->replicas.front()
+                                             .get_memory_descriptor()
+                                             .buffer_descriptor.buffer_address_;
+            EXPECT_EQ(k1_addr, m3_k1_addr);
+            EXPECT_TRUE(k2_addr + kObjectSize <= m3_k1_addr ||
+                        m3_k1_addr + kObjectSize <= k2_addr);
+        }
+
+        // 7. Once REMOVE(k1) becomes durable and its callback finalizes on m2,
+        //    k1's metadata is erased and its range is cleanly reclaimed.
+        backend->AllowTxn();
+        ASSERT_TRUE(writer->RunCallbacksThrough(
+            handoff.applied_cursor.last_seq + 3, std::chrono::seconds(5)));
+
+        EXPECT_FALSE(HasMetadataEntryForTesting(m2, kDefaultTenant, "k1"));
+        EXPECT_EQ(kObjectSize,
+                  SegmentAllocatedSizeForTesting(m2, segment.name));
+        EXPECT_EQ(kObjectSize, m2.GetStorageUsageSnapshot().memory.used_bytes);
+
+        auto put_k3 =
+            m2.PutStart(owner_id, "k3", kDefaultTenant, kObjectSize, put_cfg);
+        ASSERT_TRUE(put_k3.has_value()) << toString(put_k3.error());
+        ASSERT_EQ(1u, put_k3->size());
+        const uintptr_t k3_addr = put_k3->front()
+                                      .get_memory_descriptor()
+                                      .buffer_descriptor.buffer_address_;
+        EXPECT_EQ(k1_addr, k3_addr);
+        ASSERT_TRUE(
+            m2.PutEnd(owner_id, "k3", kDefaultTenant, ReplicaType::MEMORY)
+                .has_value());
+    }
+}
+
+TEST_F(MasterServiceHATest,
+       RemountThenUnmountWhileRemovePendingFinalizesCleanly) {
+    constexpr size_t kObjectSize = 4096;
+    const std::string cluster_id = "remount_unmount_pending_remove";
+    auto backend = std::make_shared<BlockingBatchHaKvBackend>();
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_cluster_id(cluster_id)
+                      .build();
+
+    const UUID owner_id = generate_uuid();
+    const Segment segment =
+        MakeSegment("remount_unmount_pending_remove_segment");
+    auto object = MakeStandbyObject("k1", segment.name, kObjectSize);
+    object.metadata.replicas.front()
+        .get_memory_descriptor()
+        .buffer_descriptor.buffer_address_ = kDefaultSegmentBase;
+
+    MasterService service(config);
+    MasterServiceTestPeer::StopEvictionForTesting(service);
+    ASSERT_TRUE(service
+                    .RestoreFromStandbySnapshot(
+                        {object}, 0,
+                        {MakeStandbyMemorySegment(segment.name, segment.size)})
+                    .has_value());
+    auto* writer = InstallGatedWriter(service, backend);
+    ASSERT_NE(nullptr, writer);
+    struct AllowOnExit {
+        std::shared_ptr<BlockingBatchHaKvBackend> backend;
+        ~AllowOnExit() { backend->AllowTxn(); }
+    } allow_on_exit{backend};
+
+    SetLeaseDeadlineForTesting(service, kDefaultTenant, "k1",
+                               std::chrono::system_clock::time_point{});
+    backend->BlockTxn();
+    ASSERT_TRUE(service.Remove("k1", kDefaultTenant).has_value());
+    ASSERT_TRUE(backend->WaitForBlockedTxn());
+
+    // Remount twice (second is idempotent) while REMOVE is still pending.
+    ASSERT_TRUE(service.ReMountSegment({segment}, owner_id).has_value());
+    ASSERT_TRUE(service.ReMountSegment({segment}, owner_id).has_value());
+    EXPECT_EQ(kObjectSize,
+              SegmentAllocatedSizeForTesting(service, segment.name));
+
+    // Unmount the segment before REMOVE finalizes; the expired allocator must
+    // not cause double-free, crash, or leaked metadata when REMOVE finalizes.
+    ASSERT_TRUE(service.UnmountSegment(segment.id, owner_id).has_value());
+    backend->AllowTxn();
+    ASSERT_TRUE(writer->RunCallbacksThrough(3, std::chrono::seconds(5)));
+
+    EXPECT_FALSE(HasMetadataEntryForTesting(service, kDefaultTenant, "k1"));
+    EXPECT_EQ(0u, service.GetStorageUsageSnapshot().memory.used_bytes);
+}
+
 }  // namespace mooncake::test
 
 int main(int argc, char** argv) {
