@@ -76,6 +76,24 @@ int mooncake_store_setup(mooncake_store_t store, const char *local_hostname,
                          const char *device_name,
                          const char *master_server_addr);
 
+/* Start this handle as a standalone (dummy) client instead of an embedded
+ * RealClient. It talks to a RealClient service on the same host over RPC and
+ * uses shared memory for the data path, so the calling process does not mount
+ * segments, drive RDMA or manage storage backends itself.
+ *
+ *   server_address  RealClient service address, e.g. "127.0.0.1:50052".
+ *   ipc_socket_path Unix socket used to exchange shared memory fds. NULL or
+ *                   empty uses @mooncake_client_<port>.sock for the port of
+ *                   server_address, the same default as mooncake_client.
+ *                   Pass an explicit path when the service runs in another pod.
+ *
+ * Call either mooncake_store_setup() or this function once per handle; the
+ * mode cannot be switched after the first successful call. */
+int mooncake_store_setup_dummy(mooncake_store_t store, uint64_t mem_pool_size,
+                               uint64_t local_buffer_size,
+                               const char *server_address,
+                               const char *ipc_socket_path);
+
 int mooncake_store_init_all(mooncake_store_t store, const char *protocol,
                             const char *device_name,
                             uint64_t mount_segment_size);
@@ -186,6 +204,23 @@ int mooncake_store_register_buffer(mooncake_store_t store, void *buffer,
                                    size_t size);
 
 int mooncake_store_unregister_buffer(mooncake_store_t store, void *buffer);
+
+// ---------------------------------------------------------------------------
+// Memory pool (standalone client only)
+// ---------------------------------------------------------------------------
+
+/* Take a buffer from the dummy client's shared memory pool. Returns its
+ * address, or 0 when the handle is not a standalone client or the allocation
+ * fails. As with alloc_from_mem_pool() on the Python side, the buffer is not
+ * visible to the RealClient service until it is registered, so call
+ * mooncake_store_register_buffer() with the same address and size before
+ * passing it to a put or get. Release it with mooncake_store_free(). */
+uint64_t mooncake_store_alloc(mooncake_store_t store, size_t size);
+
+/* Drop the RealClient side mapping of a buffer from mooncake_store_alloc()
+ * (if it was registered) and release the local shared memory segment.
+ * Returns 0 on success. */
+int mooncake_store_free(mooncake_store_t store, uint64_t ptr);
 
 // ---------------------------------------------------------------------------
 // Replica migration tasks and DrainJobs
