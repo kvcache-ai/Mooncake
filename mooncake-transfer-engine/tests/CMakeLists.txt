@@ -1022,3 +1022,10 @@ endif()
 if(COMMAND mooncake_set_heavy_compile_target)
   mooncake_set_heavy_compile_target(tcp_write_visibility_test)
 endif()
+
+if(WITH_TOKENSPEED_C_API)
+  add_executable(tokenspeed_c_api_test ${WORKSPACE}/tokenspeed_c_api_test.cpp)
+  target_link_libraries(tokenspeed_c_api_test PRIVATE tokenspeed_transfer_engine
+                                                      gtest gtest_main pthread)
+  add_test(NAME tokenspeed_c_api_test COMMAND tokenspeed_c_api_test)
+endif()

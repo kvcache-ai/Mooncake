@@ -617,6 +617,7 @@ The following options can be passed to `cmake ..`.
 | `-DWITH_STORE_GO=ON/OFF` | `OFF` | Build Go bindings for Mooncake Store when `-DWITH_STORE=ON`. |
 | `-DWITH_CONDUCTOR=ON/OFF` | `OFF` | Build the Mooncake Conductor service. |
 | `-DWITH_P2P_STORE=ON/OFF` | `OFF` | Enable Golang support and build the P2P Store component. Requires Go 1.23+. |
+| `-DWITH_TOKENSPEED_C_API=ON/OFF` | `OFF` | Build `libtokenspeed_transfer_engine.so`, the C entry points ([`transfer_engine_tokenspeed.h`](https://github.com/kvcache-ai/Mooncake/blob/main/mooncake-transfer-engine/include/transfer_engine_tokenspeed.h)) that TokenSpeed loads for PD KV transfer. They use the engine the build selects, including TENT (`-DUSE_TENT=ON`, run with `MC_USE_TENT=1`). Point TokenSpeed at the library with `TOKENSPEED_MOONCAKE_LIBRARY`. |
 | `-DWITH_RUST_EXAMPLE=ON/OFF` | `OFF` | Build the Transfer Engine Rust library (`transfer_engine_rust`), tests, and sample benchmark. |
 | `-DWITH_STORE_RUST=ON/OFF` | `ON` | Build Mooncake Store Rust bindings and CMake Rust targets. |
 | `-DWITH_STORE_RS=ON/OFF` | `OFF` | Build the Rust-native Mooncake Store (Store-RS), its Python extension, and the standalone commands. Requires `-DWITH_TE=ON`, `-DUSE_TENT=ON`, and `cargo`. See {ref}`Build with Store-RS <build-with-store-rs>`. |
