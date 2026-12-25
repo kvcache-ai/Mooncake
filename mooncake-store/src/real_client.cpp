@@ -5929,9 +5929,10 @@ RealClient::get_into_ranges_internal(
                 }
                 const auto &replica = entry_it->second.metadata->replica;
                 const bool direct_read =
-                    !replica.is_memory_replica() ||
-                    (client_->CanUseLocalMemcpy(replica) &&
-                     runtime_accelerator.FindDeviceForPointer(buffers[i]));
+                    !direct_only &&
+                    (!replica.is_memory_replica() ||
+                     (client_->CanUseLocalMemcpy(replica) &&
+                      runtime_accelerator.FindDeviceForPointer(buffers[i])));
                 if (!direct_read) continue;
                 for (size_t k = 0; k < dst_groups[j].size(); ++k) {
                     if (dst_groups[j][k] <= capacities[i] &&
@@ -5943,32 +5944,52 @@ RealClient::get_into_ranges_internal(
             }
         }
     }
-    std::unordered_map<std::string, tl::expected<QueryResult, ErrorCode>>
+    struct CallerCacheRenewalEntry {
+        tl::expected<QueryResult, ErrorCode> result;
+        std::chrono::steady_clock::time_point fetched_at{};
+    };
+    std::unordered_map<std::string, CallerCacheRenewalEntry>
         caller_cache_renewals;
-    bool caller_cache_renewals_loaded = false;
+    auto is_fresh_caller_cache_renewal =
+        [&](const CallerCacheRenewalEntry &cached,
+            std::chrono::steady_clock::time_point now) {
+            return cached.result && cached.result->lease_timeout > now &&
+                   now < lease_refresh_at(*cached.result, cached.fetched_at);
+        };
     auto load_caller_cache_renewals = [&](const std::string &current_key) {
-        if (caller_cache_renewals_loaded) return;
-        caller_cache_renewals_loaded = true;
+        const auto now = std::chrono::steady_clock::now();
         std::vector<std::string> keys;
         keys.reserve(caller_cache_renewal_candidates.size() + 1);
         for (const auto &key : caller_cache_renewal_candidates) {
             const auto entry_it = metadata_cache.find(key);
-            if (entry_it != metadata_cache.end() &&
-                entry_it->second.from_caller_cache &&
-                entry_it->second.metadata && entry_it->second.renewable) {
-                keys.push_back(key);
+            if (entry_it == metadata_cache.end() ||
+                !entry_it->second.from_caller_cache ||
+                !entry_it->second.metadata || !entry_it->second.renewable ||
+                now < entry_it->second.refresh_at) {
+                continue;
             }
+            const auto cached_it = caller_cache_renewals.find(key);
+            if (cached_it != caller_cache_renewals.end() &&
+                is_fresh_caller_cache_renewal(cached_it->second, now)) {
+                continue;
+            }
+            keys.push_back(key);
         }
         if (std::ranges::find(keys, current_key) == keys.end()) {
             keys.push_back(current_key);
         }
         auto refreshed = client_->BatchQuery(keys);
+        const auto fetched_at = std::chrono::steady_clock::now();
         for (size_t i = 0; i < keys.size(); ++i) {
             tl::expected<QueryResult, ErrorCode> query_result =
                 i < refreshed.size()
                     ? std::move(refreshed[i])
                     : tl::unexpected(ErrorCode::INTERNAL_ERROR);
-            caller_cache_renewals.emplace(keys[i], std::move(query_result));
+            caller_cache_renewals.erase(keys[i]);
+            caller_cache_renewals.emplace(
+                keys[i],
+                CallerCacheRenewalEntry{.result = std::move(query_result),
+                                        .fetched_at = fetched_at});
         }
     };
 
@@ -5984,20 +6005,37 @@ RealClient::get_into_ranges_internal(
                 }
                 return {};
             }
-            load_caller_cache_renewals(key);
-            const auto renewal_it = caller_cache_renewals.find(key);
-            if (renewal_it == caller_cache_renewals.end()) {
-                entry.renewable = false;
-                entry.refresh_at = entry.metadata->query_result.lease_timeout;
-                if (std::chrono::steady_clock::now() >=
-                    entry.metadata->query_result.lease_timeout) {
-                    return tl::unexpected(ErrorCode::LEASE_EXPIRED);
-                }
+            if (now_before < entry.refresh_at &&
+                now_before < entry.metadata->query_result.lease_timeout) {
                 return {};
             }
-            const auto &queried = renewal_it->second;
+            std::optional<CallerCacheRenewalEntry> renewal;
+            if (auto it = caller_cache_renewals.find(key);
+                it != caller_cache_renewals.end()) {
+                if (is_fresh_caller_cache_renewal(it->second, now_before)) {
+                    renewal.emplace(std::move(it->second));
+                }
+                caller_cache_renewals.erase(it);
+            }
+            if (!renewal) {
+                load_caller_cache_renewals(key);
+                if (auto it = caller_cache_renewals.find(key);
+                    it != caller_cache_renewals.end()) {
+                    renewal.emplace(std::move(it->second));
+                    caller_cache_renewals.erase(it);
+                }
+            }
             const auto now = std::chrono::steady_clock::now();
-            if (queried && queried->lease_timeout > now) {
+            if (!renewal) {
+                if (now >= entry.metadata->query_result.lease_timeout) {
+                    return tl::unexpected(ErrorCode::LEASE_EXPIRED);
+                }
+                entry.refresh_at =
+                    lease_refresh_at(entry.metadata->query_result, now);
+                return {};
+            }
+            const auto &queried = renewal->result;
+            if (queried) {
                 auto matched = std::ranges::find_if(
                     queried->replicas,
                     [&](const Replica::Descriptor &candidate) {
@@ -6006,24 +6044,45 @@ RealClient::get_into_ranges_internal(
                                    candidate, entry.metadata->replica);
                     });
                 if (matched != queried->replicas.end()) {
-                    const auto matched_replica = *matched;
-                    const auto old_total_size = entry.metadata->total_size;
-                    entry.metadata.emplace(RangedReadMetadata{
-                        .query_result = QueryResult(
-                            std::vector<Replica::Descriptor>{matched_replica},
-                            queried->lease_timeout, queried->object_checksum,
-                            queried->resolved_tenant_id,
-                            queried->hot_cache_token),
-                        .replica = matched_replica,
-                        .total_size = old_total_size,
-                    });
+                    if (queried->lease_timeout > now) {
+                        const auto matched_replica = *matched;
+                        const auto old_total_size = entry.metadata->total_size;
+                        entry.metadata.emplace(RangedReadMetadata{
+                            .query_result = QueryResult(
+                                std::vector<Replica::Descriptor>{
+                                    matched_replica},
+                                queried->lease_timeout,
+                                queried->object_checksum,
+                                queried->resolved_tenant_id,
+                                queried->hot_cache_token),
+                            .replica = matched_replica,
+                            .total_size = old_total_size,
+                        });
+                        entry.refresh_at = lease_refresh_at(
+                            entry.metadata->query_result, renewal->fetched_at);
+                        return {};
+                    }
+                    // Identity still matches, but the renewed lease elapsed
+                    // before use; keep renewable=true so a later retry can
+                    // still re-query if the previous lease remains valid.
+                    if (now >= entry.metadata->query_result.lease_timeout) {
+                        return tl::unexpected(ErrorCode::LEASE_EXPIRED);
+                    }
                     entry.refresh_at =
                         lease_refresh_at(entry.metadata->query_result, now);
                     return {};
                 }
+                entry.renewable = false;
+                entry.refresh_at = entry.metadata->query_result.lease_timeout;
+            } else if (queried.error() == ErrorCode::OBJECT_NOT_FOUND) {
+                entry.renewable = false;
+                entry.refresh_at = entry.metadata->query_result.lease_timeout;
+            } else {
+                // Transient query failure: back off until the midpoint of the
+                // remaining lease instead of permanently disabling renewal.
+                entry.refresh_at =
+                    lease_refresh_at(entry.metadata->query_result, now);
             }
-            entry.renewable = false;
-            entry.refresh_at = entry.metadata->query_result.lease_timeout;
             if (now >= entry.metadata->query_result.lease_timeout) {
                 return tl::unexpected(ErrorCode::LEASE_EXPIRED);
             }
