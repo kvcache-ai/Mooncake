@@ -1,6 +1,5 @@
 use crate::control_plane::{
-    AllocatorService, EvictionService,
-    ReleaseOp, ReserveSpecificOp, RouteTrafficReport,
+    AllocatorService, EvictionService, ReleaseOp, ReserveSpecificOp, RouteTrafficReport,
 };
 
 struct LocalAuthorityAdapter {
@@ -8,11 +7,10 @@ struct LocalAuthorityAdapter {
     route_write_gate: SharedRouteWriteGate,
 }
 
-
-
 impl LocalAuthorityAdapter {
     fn ensure_accepting_writes(&self) -> Result<()> {
-        self.lifecycle_state.ensure_accepting_writes("route authority")
+        self.lifecycle_state
+            .ensure_accepting_writes("route authority")
     }
 
     fn write_guard(&self) -> Result<RouteWritePermit<'_>> {
@@ -57,9 +55,7 @@ impl mooncake_store_route::RouteAuthorityService for LocalAuthorityAdapter {
         identities: &[mooncake_store_core::AllocationRouteIdentity],
     ) -> Result<Vec<mooncake_store_core::AllocationRouteReferenceState>> {
         crate::route_directory::authority_get_allocation_route_references(
-            namespace,
-            authority,
-            identities,
+            namespace, authority, identities,
         )
     }
 
@@ -70,9 +66,7 @@ impl mooncake_store_route::RouteAuthorityService for LocalAuthorityAdapter {
         identities: &[mooncake_store_core::AllocationRouteIdentity],
     ) -> Result<Vec<mooncake_store_core::AllocationRouteReference>> {
         crate::route_directory::authority_get_allocation_route_reference_keys(
-            namespace,
-            authority,
-            identities,
+            namespace, authority, identities,
         )
     }
 
@@ -214,7 +208,8 @@ struct LocalAllocatorAdapter {
 
 impl LocalAllocatorAdapter {
     fn ensure_accepting_writes(&self) -> Result<()> {
-        self.lifecycle_state.ensure_accepting_writes("storage allocator")
+        self.lifecycle_state
+            .ensure_accepting_writes("storage allocator")
     }
 
     fn pending_publish_deadline_ms(&self, length_bytes: u64) -> u64 {
@@ -396,15 +391,13 @@ impl AllocatorService for LocalAllocatorAdapter {
                 owner, self.runtime
             )));
         }
-        self.allocator
-            .lock()
-            .release(
-                owner,
-                segment_name,
-                offset_bytes,
-                length_bytes,
-                allocation_id,
-            )
+        self.allocator.lock().release(
+            owner,
+            segment_name,
+            offset_bytes,
+            length_bytes,
+            allocation_id,
+        )
     }
 
     fn batch_reserve_any(

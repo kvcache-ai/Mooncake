@@ -10,9 +10,7 @@ use mooncake_store_core::{ClientLifecycleState, MetadataBackend};
 use mooncake_store_test_utils::fixtures::test_future_expiry_ms;
 use mooncake_store_test_utils::transport::TestTransport;
 
-use crate::{
-    LocalMemoryConfig, MooncakeCompatibilityFacade, StoreClient, StoreClientBuilder,
-};
+use crate::{LocalMemoryConfig, MooncakeCompatibilityFacade, StoreClient, StoreClientBuilder};
 
 /// Tiny `LocalMemoryConfig` suitable for perf-invariant tests:
 ///   * 64 KiB storage / 4 KiB scratch — large enough to run hundreds of small

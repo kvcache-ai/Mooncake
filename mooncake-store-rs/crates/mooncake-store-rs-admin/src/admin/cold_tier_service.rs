@@ -110,13 +110,11 @@ impl ColdTierOffloadTaskManager {
     fn prune_finished_tasks(&self) {
         let now = now_ms();
         let mut tasks = self.state.tasks.lock();
-        tasks.retain(|_, record| {
-            match record.state {
-                ColdTierOffloadTaskState::Succeeded | ColdTierOffloadTaskState::Failed => {
-                    now.saturating_sub(record.updated_at_ms) < COLD_TIER_OFFLOAD_TASK_RETAIN_MS
-                }
-                _ => true,
+        tasks.retain(|_, record| match record.state {
+            ColdTierOffloadTaskState::Succeeded | ColdTierOffloadTaskState::Failed => {
+                now.saturating_sub(record.updated_at_ms) < COLD_TIER_OFFLOAD_TASK_RETAIN_MS
             }
+            _ => true,
         });
     }
 
@@ -445,237 +443,233 @@ fn require_device(
     backend: &dyn MetadataBackend,
     device_id: &str,
 ) -> AdminResult<ColdTierDeviceRecord> {
-    backend.get_cold_tier_device(device_id)?.ok_or_else(|| {
-        StoreError::NotFound(format!("cold tier device {device_id} not found"))
-    })
+    backend
+        .get_cold_tier_device(device_id)?
+        .ok_or_else(|| StoreError::NotFound(format!("cold tier device {device_id} not found")))
 }
 
 impl AdminService {
-
-pub fn trigger_cold_tier_offload(
-    &self,
-    request: TriggerColdTierOffloadRequest,
-) -> AdminResult<TriggerColdTierOffloadResponse> {
-    if request.max_tasks == Some(0) {
-        return Err(StoreError::InvalidState(
-            "cold tier offload trigger max_tasks must be greater than zero".to_string(),
-        ));
+    pub fn trigger_cold_tier_offload(
+        &self,
+        request: TriggerColdTierOffloadRequest,
+    ) -> AdminResult<TriggerColdTierOffloadResponse> {
+        if request.max_tasks == Some(0) {
+            return Err(StoreError::InvalidState(
+                "cold tier offload trigger max_tasks must be greater than zero".to_string(),
+            ));
+        }
+        let max_tasks = request.max_tasks.unwrap_or(64);
+        let response = self
+            .cold_tier_offloads
+            .submit(request.stable_id, max_tasks)?;
+        info!(
+            task_id = %response.task_id,
+            stable_id = %response.stable_id,
+            max_tasks,
+            batch_size = response.batch_size,
+            "admin submitted cold tier pending offload materialization task"
+        );
+        Ok(response)
     }
-    let max_tasks = request.max_tasks.unwrap_or(64);
-    let response = self
-        .cold_tier_offloads
-        .submit(request.stable_id, max_tasks)?;
-    info!(
-        task_id = %response.task_id,
-        stable_id = %response.stable_id,
-        max_tasks,
-        batch_size = response.batch_size,
-        "admin submitted cold tier pending offload materialization task"
-    );
-    Ok(response)
-}
 
-pub fn get_cold_tier_offload_task(
-    &self,
-    task_id: &str,
-) -> AdminResult<TriggerColdTierOffloadResponse> {
-    self.cold_tier_offloads.get(task_id)
-}
-
-pub fn list_cold_tier_offload_tasks(&self) -> ListColdTierOffloadTasksResponse {
-    self.cold_tier_offloads.list()
-}
-
-pub fn create_cold_tier_device(
-    &self,
-    tenant: Option<&str>,
-    request: CreateColdTierDeviceRequest,
-) -> AdminResult<CreateColdTierDeviceResponse> {
-    let backend = self.backend_for_tenant(tenant)?;
-    validate_cold_tier_device_request(&request)?;
-    // Admin create currently uses cold_tier_id as the device key so persisted routes can keep
-    // using their compatibility cold_tier_id field as the backend lookup key.
-    let device_id = request.cold_tier_id.clone();
-    let existing = backend.list_cold_tier_devices(&ColdTierDeviceFilter {
-        stable_id: Some(request.stable_id.clone()),
-        ..ColdTierDeviceFilter::default()
-    })?;
-    if existing.iter().any(|device| {
-        device.cold_tier_id == request.cold_tier_id && device.device_id != device_id
-    }) {
-        return Err(StoreError::Conflict(format!(
-            "cold tier device {} already exists with a different target definition",
-            request.cold_tier_id
-        )));
+    pub fn get_cold_tier_offload_task(
+        &self,
+        task_id: &str,
+    ) -> AdminResult<TriggerColdTierOffloadResponse> {
+        self.cold_tier_offloads.get(task_id)
     }
-    let record = ColdTierDeviceRecord {
-        device_id: device_id.clone(),
-        stable_id: request.stable_id,
-        epoch: None,
-        cold_tier_id: request.cold_tier_id,
-        kind: request.kind,
-        target: request.target.clone(),
-        root_dir: None,
-        state: ColdTierDeviceState::Unregistered,
-        capacity_bytes: request.capacity_override_bytes,
-        used_bytes: 0,
-        reserved_bytes: 0,
-        failure_count: 0,
-        last_error: None,
-        tags: request.tags,
-        updated_at_ms: now_ms(),
-    };
-    match backend.put_cold_tier_device_if_absent(&record)? {
-        ColdTierPutDeviceResult::Created(created) => Ok(CreateColdTierDeviceResponse {
-            device: cold_tier_device_response(&created),
-            message: "cold tier device definition created".to_string(),
-        }),
-        ColdTierPutDeviceResult::Existing(existing) => {
-            if existing.stable_id != record.stable_id
-                || existing.cold_tier_id != record.cold_tier_id
-                || existing.kind != record.kind
-                || existing.target != record.target
-            {
-                return Err(StoreError::Conflict(format!(
-                    "cold tier device {} already exists with a different target definition",
-                    record.cold_tier_id
-                )));
+
+    pub fn list_cold_tier_offload_tasks(&self) -> ListColdTierOffloadTasksResponse {
+        self.cold_tier_offloads.list()
+    }
+
+    pub fn create_cold_tier_device(
+        &self,
+        tenant: Option<&str>,
+        request: CreateColdTierDeviceRequest,
+    ) -> AdminResult<CreateColdTierDeviceResponse> {
+        let backend = self.backend_for_tenant(tenant)?;
+        validate_cold_tier_device_request(&request)?;
+        // Admin create currently uses cold_tier_id as the device key so persisted routes can keep
+        // using their compatibility cold_tier_id field as the backend lookup key.
+        let device_id = request.cold_tier_id.clone();
+        let existing = backend.list_cold_tier_devices(&ColdTierDeviceFilter {
+            stable_id: Some(request.stable_id.clone()),
+            ..ColdTierDeviceFilter::default()
+        })?;
+        if existing.iter().any(|device| {
+            device.cold_tier_id == request.cold_tier_id && device.device_id != device_id
+        }) {
+            return Err(StoreError::Conflict(format!(
+                "cold tier device {} already exists with a different target definition",
+                request.cold_tier_id
+            )));
+        }
+        let record = ColdTierDeviceRecord {
+            device_id: device_id.clone(),
+            stable_id: request.stable_id,
+            epoch: None,
+            cold_tier_id: request.cold_tier_id,
+            kind: request.kind,
+            target: request.target.clone(),
+            root_dir: None,
+            state: ColdTierDeviceState::Unregistered,
+            capacity_bytes: request.capacity_override_bytes,
+            used_bytes: 0,
+            reserved_bytes: 0,
+            failure_count: 0,
+            last_error: None,
+            tags: request.tags,
+            updated_at_ms: now_ms(),
+        };
+        match backend.put_cold_tier_device_if_absent(&record)? {
+            ColdTierPutDeviceResult::Created(created) => Ok(CreateColdTierDeviceResponse {
+                device: cold_tier_device_response(&created),
+                message: "cold tier device definition created".to_string(),
+            }),
+            ColdTierPutDeviceResult::Existing(existing) => {
+                if existing.stable_id != record.stable_id
+                    || existing.cold_tier_id != record.cold_tier_id
+                    || existing.kind != record.kind
+                    || existing.target != record.target
+                {
+                    return Err(StoreError::Conflict(format!(
+                        "cold tier device {} already exists with a different target definition",
+                        record.cold_tier_id
+                    )));
+                }
+                Ok(CreateColdTierDeviceResponse {
+                    device: cold_tier_device_response(&existing),
+                    message: "cold tier device definition already exists".to_string(),
+                })
             }
-            Ok(CreateColdTierDeviceResponse {
-                device: cold_tier_device_response(&existing),
-                message: "cold tier device definition already exists".to_string(),
-            })
         }
     }
-}
 
-pub fn list_cold_tier_devices(
-    &self,
-    tenant: Option<&str>,
-    stable_id: Option<&str>,
-    state: Option<ColdTierDeviceState>,
-    schedulable: Option<bool>,
-    kind: Option<&str>,
-) -> AdminResult<ListColdTierDevicesResponse> {
-    let backend = self.backend_for_tenant(tenant)?;
-    let devices = backend
-        .list_cold_tier_devices(&ColdTierDeviceFilter {
-            stable_id: stable_id.map(ToString::to_string),
-            state,
-            schedulable,
-            kind: kind.map(ToString::to_string),
-        })?
-        .into_iter()
-        .map(|device| cold_tier_device_response(&device))
-        .collect();
-    Ok(ListColdTierDevicesResponse { devices })
-}
-
-pub fn get_cold_tier_device(
-    &self,
-    tenant: Option<&str>,
-    device_id: &str,
-) -> AdminResult<ColdTierDeviceResponse> {
-    let backend = self.backend_for_tenant(tenant)?;
-    let mut device = require_device(backend.as_ref(), device_id)?;
-    if let Ok(lease) = resolve_live_lease_from_backend(backend.as_ref(), &device.stable_id) {
-        if let Ok(probe) = self
-            .peer
-            .probe_cold_tier_device(&lease, device_id)
-        {
-            device.capacity_bytes = Some(probe.capacity_bytes);
-            device.used_bytes = probe.used_bytes;
-            device.reserved_bytes = probe.reserved_bytes;
-            device.last_error = if probe.last_error.is_empty() {
-                None
-            } else {
-                Some(probe.last_error)
-            };
-        }
+    pub fn list_cold_tier_devices(
+        &self,
+        tenant: Option<&str>,
+        stable_id: Option<&str>,
+        state: Option<ColdTierDeviceState>,
+        schedulable: Option<bool>,
+        kind: Option<&str>,
+    ) -> AdminResult<ListColdTierDevicesResponse> {
+        let backend = self.backend_for_tenant(tenant)?;
+        let devices = backend
+            .list_cold_tier_devices(&ColdTierDeviceFilter {
+                stable_id: stable_id.map(ToString::to_string),
+                state,
+                schedulable,
+                kind: kind.map(ToString::to_string),
+            })?
+            .into_iter()
+            .map(|device| cold_tier_device_response(&device))
+            .collect();
+        Ok(ListColdTierDevicesResponse { devices })
     }
-    Ok(cold_tier_device_response(&device))
-}
 
-pub fn register_cold_tier_device(
-    &self,
-    tenant: Option<&str>,
-    device_id: &str,
-    request: ColdTierRegisterRequest,
-) -> AdminResult<ColdTierRegisterResponse> {
-    let backend = self.backend_for_tenant(tenant)?;
-    let routes = self.routes_for_tenant(tenant)?;
-    let device = require_device(backend.as_ref(), device_id)?;
-    let epoch = current_live_epoch(backend.as_ref(), &device.stable_id)?;
-    let next = if request.dry_run {
-        device.clone()
-    } else {
-        let mut update = ColdTierDeviceUpdate::new(now_ms());
-        update.expected_updated_at_ms = Some(device.updated_at_ms);
-        update.epoch = Some(Some(epoch));
-        update.state = Some(ColdTierDeviceState::Healthy);
-        update.last_error = Some(None);
-        backend.update_cold_tier_device(device_id, update)?
-    };
-    Ok(ColdTierRegisterResponse {
-        device_id: next.device_id.clone(),
-        stable_id: next.stable_id.clone(),
-        epoch: Some(epoch),
-        cold_tier_id: next.cold_tier_id.clone(),
-        state: next.state,
-        schedulable: next.schedulable(),
-        dry_run: request.dry_run,
-        scanned_objects: if request.scan_existing {
-            Self::count_cold_tier_backing_objects(routes.as_ref(), device_id)?
-        } else {
-            0
-        },
-        used_bytes: next.used_bytes,
-        message: if request.dry_run {
-            "cold tier device register dry run succeeded".to_string()
-        } else {
-            "cold tier device registration requested; storage runtime owns local validation"
-                .to_string()
-        },
-    })
-}
+    pub fn get_cold_tier_device(
+        &self,
+        tenant: Option<&str>,
+        device_id: &str,
+    ) -> AdminResult<ColdTierDeviceResponse> {
+        let backend = self.backend_for_tenant(tenant)?;
+        let mut device = require_device(backend.as_ref(), device_id)?;
+        if let Ok(lease) = resolve_live_lease_from_backend(backend.as_ref(), &device.stable_id) {
+            if let Ok(probe) = self.peer.probe_cold_tier_device(&lease, device_id) {
+                device.capacity_bytes = Some(probe.capacity_bytes);
+                device.used_bytes = probe.used_bytes;
+                device.reserved_bytes = probe.reserved_bytes;
+                device.last_error = if probe.last_error.is_empty() {
+                    None
+                } else {
+                    Some(probe.last_error)
+                };
+            }
+        }
+        Ok(cold_tier_device_response(&device))
+    }
 
-pub fn unregister_cold_tier_device(
-    &self,
-    tenant: Option<&str>,
-    device_id: &str,
-    request: ColdTierUnregisterRequest,
-) -> AdminResult<ColdTierUnregisterResponse> {
-    let backend = self.backend_for_tenant(tenant)?;
-    let routes = self.routes_for_tenant(tenant)?;
-    let device = require_device(backend.as_ref(), device_id)?;
-    let blockers = Self::cold_tier_blocker_summary(routes.as_ref(), device_id)?;
-    let (blocked_objects, reclaimable_objects) =
-        (blockers.blocked_objects, blockers.reclaimable_objects);
-    if request.dry_run {
-        return Ok(ColdTierUnregisterResponse {
-            device_id: device.device_id.clone(),
-            stable_id: device.stable_id.clone(),
-            cold_tier_id: device.cold_tier_id.clone(),
-            state: device.state,
-            schedulable: device.schedulable(),
-            dry_run: true,
-            blocked_objects,
-            inflight_operations: device.reserved_bytes,
-            message: if blocked_objects == 0 {
-                "cold tier device can be unregistered from Mooncake active registry".to_string()
-            } else if request.force {
-                "cold tier device can be force-unregistered after draining route-visible cold backing objects".to_string()
+    pub fn register_cold_tier_device(
+        &self,
+        tenant: Option<&str>,
+        device_id: &str,
+        request: ColdTierRegisterRequest,
+    ) -> AdminResult<ColdTierRegisterResponse> {
+        let backend = self.backend_for_tenant(tenant)?;
+        let routes = self.routes_for_tenant(tenant)?;
+        let device = require_device(backend.as_ref(), device_id)?;
+        let epoch = current_live_epoch(backend.as_ref(), &device.stable_id)?;
+        let next = if request.dry_run {
+            device.clone()
+        } else {
+            let mut update = ColdTierDeviceUpdate::new(now_ms());
+            update.expected_updated_at_ms = Some(device.updated_at_ms);
+            update.epoch = Some(Some(epoch));
+            update.state = Some(ColdTierDeviceState::Healthy);
+            update.last_error = Some(None);
+            backend.update_cold_tier_device(device_id, update)?
+        };
+        Ok(ColdTierRegisterResponse {
+            device_id: next.device_id.clone(),
+            stable_id: next.stable_id.clone(),
+            epoch: Some(epoch),
+            cold_tier_id: next.cold_tier_id.clone(),
+            state: next.state,
+            schedulable: next.schedulable(),
+            dry_run: request.dry_run,
+            scanned_objects: if request.scan_existing {
+                Self::count_cold_tier_backing_objects(routes.as_ref(), device_id)?
             } else {
-                "cold tier device unregister requires force to drain route-visible cold backing objects".to_string()
+                0
             },
-        });
+            used_bytes: next.used_bytes,
+            message: if request.dry_run {
+                "cold tier device register dry run succeeded".to_string()
+            } else {
+                "cold tier device registration requested; storage runtime owns local validation"
+                    .to_string()
+            },
+        })
     }
-    if blocked_objects > 0 && !request.force {
-        let mut update = ColdTierDeviceUpdate::new(now_ms());
-        update.expected_updated_at_ms = Some(device.updated_at_ms);
-        update.state = Some(ColdTierDeviceState::Draining);
-        let next = backend.update_cold_tier_device(device_id, update)?;
-        return Ok(ColdTierUnregisterResponse {
+
+    pub fn unregister_cold_tier_device(
+        &self,
+        tenant: Option<&str>,
+        device_id: &str,
+        request: ColdTierUnregisterRequest,
+    ) -> AdminResult<ColdTierUnregisterResponse> {
+        let backend = self.backend_for_tenant(tenant)?;
+        let routes = self.routes_for_tenant(tenant)?;
+        let device = require_device(backend.as_ref(), device_id)?;
+        let blockers = Self::cold_tier_blocker_summary(routes.as_ref(), device_id)?;
+        let (blocked_objects, reclaimable_objects) =
+            (blockers.blocked_objects, blockers.reclaimable_objects);
+        if request.dry_run {
+            return Ok(ColdTierUnregisterResponse {
+                device_id: device.device_id.clone(),
+                stable_id: device.stable_id.clone(),
+                cold_tier_id: device.cold_tier_id.clone(),
+                state: device.state,
+                schedulable: device.schedulable(),
+                dry_run: true,
+                blocked_objects,
+                inflight_operations: device.reserved_bytes,
+                message: if blocked_objects == 0 {
+                    "cold tier device can be unregistered from Mooncake active registry".to_string()
+                } else if request.force {
+                    "cold tier device can be force-unregistered after draining route-visible cold backing objects".to_string()
+                } else {
+                    "cold tier device unregister requires force to drain route-visible cold backing objects".to_string()
+                },
+            });
+        }
+        if blocked_objects > 0 && !request.force {
+            let mut update = ColdTierDeviceUpdate::new(now_ms());
+            update.expected_updated_at_ms = Some(device.updated_at_ms);
+            update.state = Some(ColdTierDeviceState::Draining);
+            let next = backend.update_cold_tier_device(device_id, update)?;
+            return Ok(ColdTierUnregisterResponse {
             device_id: next.device_id.clone(),
             stable_id: next.stable_id.clone(),
             cold_tier_id: next.cold_tier_id.clone(),
@@ -688,243 +682,240 @@ pub fn unregister_cold_tier_device(
                 "cold tier device is draining; {blocked_objects} route-visible cold backing objects remain"
             ),
         });
-    }
-    if blocked_objects > 0 && reclaimable_objects != blocked_objects {
-        return Err(StoreError::Conflict(format!(
+        }
+        if blocked_objects > 0 && reclaimable_objects != blocked_objects {
+            return Err(StoreError::Conflict(format!(
             "cold tier device {device_id} has {blocked_objects} route-visible cold backing objects; {reclaimable_objects} are reclaimable"
         )));
-    }
-    if blocked_objects > 0 {
-        Self::mark_cold_tier_backings_pending_delete(routes.as_ref(), device_id)?;
-    }
-    let latest = require_device(backend.as_ref(), device_id)?;
-    if latest.reserved_bytes > 0 {
-        return Err(StoreError::Conflict(format!(
-            "cold tier device {device_id} has {} bytes reserved by inflight operations",
-            latest.reserved_bytes
-        )));
-    }
-    let mut update = ColdTierDeviceUpdate::new(now_ms());
-    update.expected_updated_at_ms = Some(latest.updated_at_ms);
-    update.state = Some(ColdTierDeviceState::Unregistered);
-    update.epoch = Some(None);
-    let next = backend.update_cold_tier_device(device_id, update)?;
-    Ok(ColdTierUnregisterResponse {
-        device_id: next.device_id.clone(),
-        stable_id: next.stable_id.clone(),
-        cold_tier_id: next.cold_tier_id.clone(),
-        state: next.state,
-        schedulable: next.schedulable(),
-        dry_run: false,
-        blocked_objects,
-        inflight_operations: next.reserved_bytes,
-        message: if blocked_objects == 0 {
-            "cold tier device unregistered from Mooncake active registry".to_string()
-        } else {
-            format!(
+        }
+        if blocked_objects > 0 {
+            Self::mark_cold_tier_backings_pending_delete(routes.as_ref(), device_id)?;
+        }
+        let latest = require_device(backend.as_ref(), device_id)?;
+        if latest.reserved_bytes > 0 {
+            return Err(StoreError::Conflict(format!(
+                "cold tier device {device_id} has {} bytes reserved by inflight operations",
+                latest.reserved_bytes
+            )));
+        }
+        let mut update = ColdTierDeviceUpdate::new(now_ms());
+        update.expected_updated_at_ms = Some(latest.updated_at_ms);
+        update.state = Some(ColdTierDeviceState::Unregistered);
+        update.epoch = Some(None);
+        let next = backend.update_cold_tier_device(device_id, update)?;
+        Ok(ColdTierUnregisterResponse {
+            device_id: next.device_id.clone(),
+            stable_id: next.stable_id.clone(),
+            cold_tier_id: next.cold_tier_id.clone(),
+            state: next.state,
+            schedulable: next.schedulable(),
+            dry_run: false,
+            blocked_objects,
+            inflight_operations: next.reserved_bytes,
+            message: if blocked_objects == 0 {
+                "cold tier device unregistered from Mooncake active registry".to_string()
+            } else {
+                format!(
                 "cold tier device unregistered after marking {blocked_objects} cold backing objects pending delete"
             )
-        },
-    })
-}
-
-pub fn disable_cold_tier_device(
-    &self,
-    tenant: Option<&str>,
-    device_id: &str,
-    _request: ColdTierDisableRequest,
-) -> AdminResult<ColdTierStateChangeResponse> {
-    let backend = self.backend_for_tenant(tenant)?;
-    let device = require_device(backend.as_ref(), device_id)?;
-    match device.state {
-        ColdTierDeviceState::Healthy | ColdTierDeviceState::Full => {}
-        ColdTierDeviceState::DisabledByAdmin => {
-            return Ok(ColdTierStateChangeResponse {
-                device_id: device.device_id.clone(),
-                state: device.state,
-                schedulable: device.schedulable(),
-                message: "cold tier device already disabled".to_string(),
-            });
-        }
-        other => {
-            return Err(StoreError::InvalidState(format!(
-                "cannot disable cold tier device in state {:?}",
-                other
-            )));
-        }
+            },
+        })
     }
-    let mut update = ColdTierDeviceUpdate::new(now_ms());
-    update.expected_updated_at_ms = Some(device.updated_at_ms);
-    update.state = Some(ColdTierDeviceState::DisabledByAdmin);
-    let next = backend.update_cold_tier_device(device_id, update)?;
-    Ok(ColdTierStateChangeResponse {
-        device_id: next.device_id.clone(),
-        state: next.state,
-        schedulable: next.schedulable(),
-        message: "cold tier device disabled for new offloads".to_string(),
-    })
-}
 
-pub fn enable_cold_tier_device(
-    &self,
-    tenant: Option<&str>,
-    device_id: &str,
-    _request: ColdTierEnableRequest,
-) -> AdminResult<ColdTierStateChangeResponse> {
-    let backend = self.backend_for_tenant(tenant)?;
-    let device = require_device(backend.as_ref(), device_id)?;
-    match device.state {
-        ColdTierDeviceState::DisabledByAdmin | ColdTierDeviceState::Full => {}
-        ColdTierDeviceState::Healthy => {
-            return Ok(ColdTierStateChangeResponse {
-                device_id: device.device_id.clone(),
-                state: device.state,
-                schedulable: device.schedulable(),
-                message: "cold tier device already enabled".to_string(),
-            });
+    pub fn disable_cold_tier_device(
+        &self,
+        tenant: Option<&str>,
+        device_id: &str,
+        _request: ColdTierDisableRequest,
+    ) -> AdminResult<ColdTierStateChangeResponse> {
+        let backend = self.backend_for_tenant(tenant)?;
+        let device = require_device(backend.as_ref(), device_id)?;
+        match device.state {
+            ColdTierDeviceState::Healthy | ColdTierDeviceState::Full => {}
+            ColdTierDeviceState::DisabledByAdmin => {
+                return Ok(ColdTierStateChangeResponse {
+                    device_id: device.device_id.clone(),
+                    state: device.state,
+                    schedulable: device.schedulable(),
+                    message: "cold tier device already disabled".to_string(),
+                });
+            }
+            other => {
+                return Err(StoreError::InvalidState(format!(
+                    "cannot disable cold tier device in state {:?}",
+                    other
+                )));
+            }
         }
-        other => {
-            return Err(StoreError::InvalidState(format!(
-                "cannot enable cold tier device in state {:?}",
-                other
-            )));
-        }
+        let mut update = ColdTierDeviceUpdate::new(now_ms());
+        update.expected_updated_at_ms = Some(device.updated_at_ms);
+        update.state = Some(ColdTierDeviceState::DisabledByAdmin);
+        let next = backend.update_cold_tier_device(device_id, update)?;
+        Ok(ColdTierStateChangeResponse {
+            device_id: next.device_id.clone(),
+            state: next.state,
+            schedulable: next.schedulable(),
+            message: "cold tier device disabled for new offloads".to_string(),
+        })
     }
-    let mut update = ColdTierDeviceUpdate::new(now_ms());
-    update.expected_updated_at_ms = Some(device.updated_at_ms);
-    update.state = Some(ColdTierDeviceState::Healthy);
-    let next = backend.update_cold_tier_device(device_id, update)?;
-    Ok(ColdTierStateChangeResponse {
-        device_id: next.device_id.clone(),
-        state: next.state,
-        schedulable: next.schedulable(),
-        message: "cold tier device enabled".to_string(),
-    })
-}
 
-pub fn get_cold_tier_blockers(
-    &self,
-    tenant: Option<&str>,
-    device_id: &str,
-) -> AdminResult<ColdTierBlockersResponse> {
-    let backend = self.backend_for_tenant(tenant)?;
-    let routes = self.routes_for_tenant(tenant)?;
-    let device = require_device(backend.as_ref(), device_id)?;
-    let blockers = Self::cold_tier_blocker_summary(routes.as_ref(), device_id)?;
-    Ok(ColdTierBlockersResponse {
-        device_id: device.device_id.clone(),
-        state: device.state,
-        schedulable: device.schedulable(),
-        blocked_objects: blockers.blocked_objects,
-        reclaimable_objects: blockers.reclaimable_objects,
-        pending_delete_objects: blockers.pending_delete_objects,
-        inflight_operations: device.reserved_bytes,
-    })
-}
+    pub fn enable_cold_tier_device(
+        &self,
+        tenant: Option<&str>,
+        device_id: &str,
+        _request: ColdTierEnableRequest,
+    ) -> AdminResult<ColdTierStateChangeResponse> {
+        let backend = self.backend_for_tenant(tenant)?;
+        let device = require_device(backend.as_ref(), device_id)?;
+        match device.state {
+            ColdTierDeviceState::DisabledByAdmin | ColdTierDeviceState::Full => {}
+            ColdTierDeviceState::Healthy => {
+                return Ok(ColdTierStateChangeResponse {
+                    device_id: device.device_id.clone(),
+                    state: device.state,
+                    schedulable: device.schedulable(),
+                    message: "cold tier device already enabled".to_string(),
+                });
+            }
+            other => {
+                return Err(StoreError::InvalidState(format!(
+                    "cannot enable cold tier device in state {:?}",
+                    other
+                )));
+            }
+        }
+        let mut update = ColdTierDeviceUpdate::new(now_ms());
+        update.expected_updated_at_ms = Some(device.updated_at_ms);
+        update.state = Some(ColdTierDeviceState::Healthy);
+        let next = backend.update_cold_tier_device(device_id, update)?;
+        Ok(ColdTierStateChangeResponse {
+            device_id: next.device_id.clone(),
+            state: next.state,
+            schedulable: next.schedulable(),
+            message: "cold tier device enabled".to_string(),
+        })
+    }
 
-pub fn drain_cold_tier_device(
-    &self,
-    tenant: Option<&str>,
-    device_id: &str,
-    request: ColdTierDrainRequest,
-) -> AdminResult<ColdTierDrainResponse> {
-    let backend = self.backend_for_tenant(tenant)?;
-    let routes = self.routes_for_tenant(tenant)?;
-    let device = require_device(backend.as_ref(), device_id)?;
-    let blockers = Self::cold_tier_blocker_summary(routes.as_ref(), device_id)?;
-    if request.dry_run {
-        return Ok(ColdTierDrainResponse {
+    pub fn get_cold_tier_blockers(
+        &self,
+        tenant: Option<&str>,
+        device_id: &str,
+    ) -> AdminResult<ColdTierBlockersResponse> {
+        let backend = self.backend_for_tenant(tenant)?;
+        let routes = self.routes_for_tenant(tenant)?;
+        let device = require_device(backend.as_ref(), device_id)?;
+        let blockers = Self::cold_tier_blocker_summary(routes.as_ref(), device_id)?;
+        Ok(ColdTierBlockersResponse {
             device_id: device.device_id.clone(),
             state: device.state,
             schedulable: device.schedulable(),
-            dry_run: true,
             blocked_objects: blockers.blocked_objects,
             reclaimable_objects: blockers.reclaimable_objects,
-            marked_pending_delete: 0,
-            collected_pending_delete: 0,
-            migration_tasks_submitted: 0,
-            message: "cold tier drain dry run succeeded".to_string(),
-        });
+            pending_delete_objects: blockers.pending_delete_objects,
+            inflight_operations: device.reserved_bytes,
+        })
     }
-    let migration_tasks =
-        self.submit_cold_tier_drain_migrations(routes.as_ref(), device_id, &request)?;
-    let blockers_after_migration =
-        Self::cold_tier_blocker_summary(routes.as_ref(), device_id)?;
-    let marked = if blockers_after_migration.blocked_objects == 0 {
-        0
-    } else if blockers_after_migration.reclaimable_objects
-        == blockers_after_migration.blocked_objects
-    {
-        Self::mark_cold_tier_backings_pending_delete(routes.as_ref(), device_id)?
-    } else if migration_tasks > 0 {
-        0
-    } else {
-        return Err(StoreError::Conflict(format!(
-            "cold tier device {device_id} has {} blocked objects; only {} are reclaimable",
-            blockers_after_migration.blocked_objects,
-            blockers_after_migration.reclaimable_objects
-        )));
-    };
-    let collected_pending_delete =
-        if blockers_after_migration.pending_delete_objects > 0 || marked > 0 {
-            self.manual_gc_cold_tier_device(tenant, device_id)?
-                .collected_objects
-        } else {
+
+    pub fn drain_cold_tier_device(
+        &self,
+        tenant: Option<&str>,
+        device_id: &str,
+        request: ColdTierDrainRequest,
+    ) -> AdminResult<ColdTierDrainResponse> {
+        let backend = self.backend_for_tenant(tenant)?;
+        let routes = self.routes_for_tenant(tenant)?;
+        let device = require_device(backend.as_ref(), device_id)?;
+        let blockers = Self::cold_tier_blocker_summary(routes.as_ref(), device_id)?;
+        if request.dry_run {
+            return Ok(ColdTierDrainResponse {
+                device_id: device.device_id.clone(),
+                state: device.state,
+                schedulable: device.schedulable(),
+                dry_run: true,
+                blocked_objects: blockers.blocked_objects,
+                reclaimable_objects: blockers.reclaimable_objects,
+                marked_pending_delete: 0,
+                collected_pending_delete: 0,
+                migration_tasks_submitted: 0,
+                message: "cold tier drain dry run succeeded".to_string(),
+            });
+        }
+        let migration_tasks =
+            self.submit_cold_tier_drain_migrations(routes.as_ref(), device_id, &request)?;
+        let blockers_after_migration = Self::cold_tier_blocker_summary(routes.as_ref(), device_id)?;
+        let marked = if blockers_after_migration.blocked_objects == 0 {
             0
+        } else if blockers_after_migration.reclaimable_objects
+            == blockers_after_migration.blocked_objects
+        {
+            Self::mark_cold_tier_backings_pending_delete(routes.as_ref(), device_id)?
+        } else if migration_tasks > 0 {
+            0
+        } else {
+            return Err(StoreError::Conflict(format!(
+                "cold tier device {device_id} has {} blocked objects; only {} are reclaimable",
+                blockers_after_migration.blocked_objects,
+                blockers_after_migration.reclaimable_objects
+            )));
         };
-    let final_blockers = Self::cold_tier_blocker_summary(routes.as_ref(), device_id)?;
-    // Re-fetch device to get fresh updated_at_ms after intervening mutations.
-    let device = require_device(backend.as_ref(), device_id)?;
-    let mut update = ColdTierDeviceUpdate::new(now_ms());
-    update.expected_updated_at_ms = Some(device.updated_at_ms);
-    update.state = Some(ColdTierDeviceState::Draining);
-    let next = backend.update_cold_tier_device(device_id, update)?;
-    let message = if final_blockers.blocked_objects > 0 && migration_tasks > 0 {
-        format!(
+        let collected_pending_delete =
+            if blockers_after_migration.pending_delete_objects > 0 || marked > 0 {
+                self.manual_gc_cold_tier_device(tenant, device_id)?
+                    .collected_objects
+            } else {
+                0
+            };
+        let final_blockers = Self::cold_tier_blocker_summary(routes.as_ref(), device_id)?;
+        // Re-fetch device to get fresh updated_at_ms after intervening mutations.
+        let device = require_device(backend.as_ref(), device_id)?;
+        let mut update = ColdTierDeviceUpdate::new(now_ms());
+        update.expected_updated_at_ms = Some(device.updated_at_ms);
+        update.state = Some(ColdTierDeviceState::Draining);
+        let next = backend.update_cold_tier_device(device_id, update)?;
+        let message = if final_blockers.blocked_objects > 0 && migration_tasks > 0 {
+            format!(
             "cold tier device drain requested; submitted {migration_tasks} cold-only migration tasks and waiting for route migration before reclaim"
         )
-    } else if marked > 0 {
-        format!(
+        } else if marked > 0 {
+            format!(
             "cold tier device drain requested; marked {marked} reclaimable cold backing objects pending delete"
         )
-    } else if migration_tasks > 0 {
-        format!(
+        } else if migration_tasks > 0 {
+            format!(
             "cold tier device drain requested; submitted {migration_tasks} cold-only migration tasks"
         )
-    } else {
-        "cold tier device drain requested".to_string()
-    };
-    Ok(ColdTierDrainResponse {
-        device_id: next.device_id.clone(),
-        state: next.state,
-        schedulable: next.schedulable(),
-        dry_run: false,
-        blocked_objects: final_blockers.blocked_objects,
-        reclaimable_objects: final_blockers.reclaimable_objects,
-        marked_pending_delete: marked,
-        collected_pending_delete,
-        migration_tasks_submitted: migration_tasks,
-        message,
-    })
-}
+        } else {
+            "cold tier device drain requested".to_string()
+        };
+        Ok(ColdTierDrainResponse {
+            device_id: next.device_id.clone(),
+            state: next.state,
+            schedulable: next.schedulable(),
+            dry_run: false,
+            blocked_objects: final_blockers.blocked_objects,
+            reclaimable_objects: final_blockers.reclaimable_objects,
+            marked_pending_delete: marked,
+            collected_pending_delete,
+            migration_tasks_submitted: migration_tasks,
+            message,
+        })
+    }
 
-pub fn manual_gc_cold_tier_device(
-    &self,
-    tenant: Option<&str>,
-    device_id: &str,
-) -> AdminResult<ColdTierManualGcResponse> {
-    let backend = self.backend_for_tenant(tenant)?;
-    let routes = self.routes_for_tenant(tenant)?;
-    let device = require_device(backend.as_ref(), device_id)?;
-    let pending_delete_objects =
-        Self::count_pending_delete_cold_tier_objects(routes.as_ref(), device_id)?;
-    let lease = resolve_live_lease_from_backend(backend.as_ref(), &device.stable_id)?;
-    let collected_objects = self.peer.manual_cold_tier_gc(
-        &lease,
-        device_id,
-        pending_delete_objects.max(1),
-    )?;
-    Ok(ColdTierManualGcResponse {
+    pub fn manual_gc_cold_tier_device(
+        &self,
+        tenant: Option<&str>,
+        device_id: &str,
+    ) -> AdminResult<ColdTierManualGcResponse> {
+        let backend = self.backend_for_tenant(tenant)?;
+        let routes = self.routes_for_tenant(tenant)?;
+        let device = require_device(backend.as_ref(), device_id)?;
+        let pending_delete_objects =
+            Self::count_pending_delete_cold_tier_objects(routes.as_ref(), device_id)?;
+        let lease = resolve_live_lease_from_backend(backend.as_ref(), &device.stable_id)?;
+        let collected_objects =
+            self.peer
+                .manual_cold_tier_gc(&lease, device_id, pending_delete_objects.max(1))?;
+        Ok(ColdTierManualGcResponse {
         device_id: device.device_id,
         pending_delete_objects,
         collected_objects,
@@ -932,20 +923,18 @@ pub fn manual_gc_cold_tier_device(
             "manual cold tier GC completed on storage runtime; collected {collected_objects} pending-delete objects"
         ),
     })
-}
+    }
 
-pub fn manual_free_cold_tier_device(
-    &self,
-    tenant: Option<&str>,
-    device_id: &str,
-) -> AdminResult<ColdTierManualFreeResponse> {
-    let backend = self.backend_for_tenant(tenant)?;
-    let device = require_device(backend.as_ref(), device_id)?;
-    let lease = resolve_live_lease_from_backend(backend.as_ref(), &device.stable_id)?;
-    let free = self
-        .peer
-        .manual_cold_tier_free(&lease, device_id, 64)?;
-    Ok(ColdTierManualFreeResponse {
+    pub fn manual_free_cold_tier_device(
+        &self,
+        tenant: Option<&str>,
+        device_id: &str,
+    ) -> AdminResult<ColdTierManualFreeResponse> {
+        let backend = self.backend_for_tenant(tenant)?;
+        let device = require_device(backend.as_ref(), device_id)?;
+        let lease = resolve_live_lease_from_backend(backend.as_ref(), &device.stable_id)?;
+        let free = self.peer.manual_cold_tier_free(&lease, device_id, 64)?;
+        Ok(ColdTierManualFreeResponse {
         device_id: device.device_id,
         inflight_operations: device.reserved_bytes,
         attempted_victims: free.attempted_victims,
@@ -958,248 +947,245 @@ pub fn manual_free_cold_tier_device(
             free.freed_backings, free.collected_backings
         ),
     })
-}
-
-pub fn get_cold_tier_quarantine(
-    &self,
-    tenant: Option<&str>,
-    device_id: &str,
-) -> AdminResult<ColdTierQuarantineReport> {
-    let backend = self.backend_for_tenant(tenant)?;
-    let device = require_device(backend.as_ref(), device_id)?;
-    let root_dir = cold_tier_root_dir(&device)?;
-    let encoded_cold_tier_id = encode_cold_tier_path_component(&device.cold_tier_id);
-    let mut files = scan_cold_tier_quarantine_dir(
-        "final",
-        &root_dir
-            .join(&encoded_cold_tier_id)
-            .join("__orphan_quarantine__"),
-    )?;
-    files.extend(scan_cold_tier_quarantine_dir(
-        "pending",
-        &root_dir
-            .join("__pending__")
-            .join(&encoded_cold_tier_id)
-            .join("__orphan_quarantine__"),
-    )?);
-    files.sort_by(|left, right| {
-        left.area
-            .cmp(&right.area)
-            .then_with(|| left.file_name.cmp(&right.file_name))
-    });
-    let total_bytes = files.iter().map(|file| file.size_bytes).sum();
-    let root_dir = root_dir.to_string_lossy().into_owned();
-    Ok(ColdTierQuarantineReport {
-        device_id: device.device_id,
-        cold_tier_id: device.cold_tier_id,
-        root_dir,
-        count: files.len(),
-        total_bytes,
-        files,
-    })
-}
-
-pub fn get_cold_tier_object(
-    &self,
-    tenant: Option<&str>,
-    key: &str,
-) -> AdminResult<GetColdTierObjectResponse> {
-    let backend = self.backend_for_tenant(tenant)?;
-    let route = self.routes_for_tenant(tenant)?.get_object_route(&ObjectKey::new(key))?;
-    let cold_backing = route
-        .as_ref()
-        .and_then(|route| self.debug_route_cold_backing(backend.as_ref(), route));
-    Ok(GetColdTierObjectResponse {
-        key: key.to_string(),
-        cold_backing,
-    })
-}
-
-fn debug_route_cold_backing(
-    &self,
-    backend: &dyn MetadataBackend,
-    route: &ObjectRoute,
-) -> Option<ColdTierObjectBackingResponse> {
-    route
-        .cold_backing
-        .as_ref()
-        .map(|backing| ColdTierObjectBackingResponse {
-            device_id: backing.cold_tier_id.clone(),
-            cold_tier_id: self.cold_tier_id_for_device(backend, &backing.cold_tier_id),
-            owner: ColdTierObjectBackingOwnerResponse {
-                stable_id: backing.owner.stable_id.to_string(),
-                epoch: backing.owner.epoch.0,
-            },
-            state: format_cold_backing_state(backing.state).to_string(),
-            locator: backing.object_locator.clone(),
-            length: backing.length,
-            checksum: backing.checksum,
-        })
-}
-
-fn cold_tier_id_for_device(&self, backend: &dyn MetadataBackend, device_id: &str) -> String {
-    backend
-        .get_cold_tier_device(device_id)
-        .ok()
-        .flatten()
-        .map(|device| device.cold_tier_id)
-        .unwrap_or_else(|| device_id.to_string())
-}
-
-fn count_cold_tier_backing_objects(
-    backend: &dyn RouteStore,
-    device_id: &str,
-) -> AdminResult<u64> {
-    Ok(backend
-        .list_object_routes_by_cold_backing(&mooncake_store_core::ColdBackingRouteFilter {
-            device_id: Some(device_id.to_string()),
-            ..mooncake_store_core::ColdBackingRouteFilter::default()
-        })?
-        .into_iter()
-        .filter(|route| {
-            route
-                .cold_backing
-                .as_ref()
-                .is_some_and(|backing| backing.cold_tier_id == device_id)
-        })
-        .count() as u64)
-}
-
-fn cold_tier_blocker_summary(
-    backend: &dyn RouteStore,
-    device_id: &str,
-) -> AdminResult<ColdTierBlockerSummary> {
-    let mut summary = ColdTierBlockerSummary::default();
-    for route in backend.list_object_routes_by_cold_backing(
-        &mooncake_store_core::ColdBackingRouteFilter {
-            device_id: Some(device_id.to_string()),
-            ..mooncake_store_core::ColdBackingRouteFilter::default()
-        },
-    )? {
-        let Some(backing) = route.cold_backing.as_ref() else {
-            continue;
-        };
-        if backing.cold_tier_id != device_id {
-            continue;
-        }
-        if backing.state == ColdBackingState::PendingDelete {
-            summary.pending_delete_objects = summary.pending_delete_objects.saturating_add(1);
-            continue;
-        }
-        summary.blocked_objects = summary.blocked_objects.saturating_add(1);
-        if backing.state == ColdBackingState::Materialized && !route.replicas.is_empty() {
-            summary.reclaimable_objects = summary.reclaimable_objects.saturating_add(1);
-        }
     }
-    Ok(summary)
-}
 
-fn count_pending_delete_cold_tier_objects(
-    backend: &dyn RouteStore,
-    device_id: &str,
-) -> AdminResult<u64> {
-    Ok(Self::cold_tier_blocker_summary(backend, device_id)?.pending_delete_objects)
-}
-
-fn submit_cold_tier_drain_migrations(
-    &self,
-    backend: &dyn RouteStore,
-    device_id: &str,
-    request: &ColdTierDrainRequest,
-) -> AdminResult<u64> {
-    let Some(task_executor) = request.migration_task_executor.as_ref() else {
-        return Ok(0);
-    };
-    if task_executor.trim().is_empty() || request.migration_target_segments.is_empty() {
-        return Ok(0);
-    }
-    let mut submitted = 0u64;
-    for route in backend.list_object_routes_by_cold_backing(
-        &mooncake_store_core::ColdBackingRouteFilter {
-            device_id: Some(device_id.to_string()),
-            ..mooncake_store_core::ColdBackingRouteFilter::default()
-        },
-    )? {
-        let Some(backing) = route.cold_backing.as_ref() else {
-            continue;
-        };
-        if backing.cold_tier_id != device_id
-            || backing.state != ColdBackingState::Materialized
-            || !route.replicas.is_empty()
-        {
-            continue;
-        }
-        let source_segment =
-            mooncake_store_core::COLD_TIER_MIGRATION_SOURCE_SEGMENT.to_string();
-        let namespace = route.namespace.clone().unwrap_or_default();
-        self.submit_route_migration_task(
-            RouteMigrationMode::Move,
-            RouteMigrationTaskSubmitRequest {
-                authority: route
-                    .sharing_scope
-                    .clone()
-                    .unwrap_or_else(|| namespace.tenant.clone()),
-                tenant: namespace.tenant,
-                domain: Some(namespace.domain),
-                object_set: Some(namespace.object_set),
-                key: route
-                    .logical_key
-                    .clone()
-                    .unwrap_or_else(|| route.key.0.clone()),
-                source_segment,
-                target_segments: request.migration_target_segments.clone(),
-                task_executor: task_executor.clone(),
-                max_retries: request.migration_max_retries,
-            },
+    pub fn get_cold_tier_quarantine(
+        &self,
+        tenant: Option<&str>,
+        device_id: &str,
+    ) -> AdminResult<ColdTierQuarantineReport> {
+        let backend = self.backend_for_tenant(tenant)?;
+        let device = require_device(backend.as_ref(), device_id)?;
+        let root_dir = cold_tier_root_dir(&device)?;
+        let encoded_cold_tier_id = encode_cold_tier_path_component(&device.cold_tier_id);
+        let mut files = scan_cold_tier_quarantine_dir(
+            "final",
+            &root_dir
+                .join(&encoded_cold_tier_id)
+                .join("__orphan_quarantine__"),
         )?;
-        submitted = submitted.saturating_add(1);
+        files.extend(scan_cold_tier_quarantine_dir(
+            "pending",
+            &root_dir
+                .join("__pending__")
+                .join(&encoded_cold_tier_id)
+                .join("__orphan_quarantine__"),
+        )?);
+        files.sort_by(|left, right| {
+            left.area
+                .cmp(&right.area)
+                .then_with(|| left.file_name.cmp(&right.file_name))
+        });
+        let total_bytes = files.iter().map(|file| file.size_bytes).sum();
+        let root_dir = root_dir.to_string_lossy().into_owned();
+        Ok(ColdTierQuarantineReport {
+            device_id: device.device_id,
+            cold_tier_id: device.cold_tier_id,
+            root_dir,
+            count: files.len(),
+            total_bytes,
+            files,
+        })
     }
-    Ok(submitted)
-}
 
-fn mark_cold_tier_backings_pending_delete(
-    backend: &dyn RouteStore,
-    device_id: &str,
-) -> AdminResult<u64> {
-    let mut marked = 0u64;
-    for route in backend.list_object_routes_by_cold_backing(
-        &mooncake_store_core::ColdBackingRouteFilter {
-            device_id: Some(device_id.to_string()),
-            ..mooncake_store_core::ColdBackingRouteFilter::default()
-        },
-    )? {
-        let Some(backing) = route.cold_backing.as_ref() else {
-            continue;
+    pub fn get_cold_tier_object(
+        &self,
+        tenant: Option<&str>,
+        key: &str,
+    ) -> AdminResult<GetColdTierObjectResponse> {
+        let backend = self.backend_for_tenant(tenant)?;
+        let route = self
+            .routes_for_tenant(tenant)?
+            .get_object_route(&ObjectKey::new(key))?;
+        let cold_backing = route
+            .as_ref()
+            .and_then(|route| self.debug_route_cold_backing(backend.as_ref(), route));
+        Ok(GetColdTierObjectResponse {
+            key: key.to_string(),
+            cold_backing,
+        })
+    }
+
+    fn debug_route_cold_backing(
+        &self,
+        backend: &dyn MetadataBackend,
+        route: &ObjectRoute,
+    ) -> Option<ColdTierObjectBackingResponse> {
+        route
+            .cold_backing
+            .as_ref()
+            .map(|backing| ColdTierObjectBackingResponse {
+                device_id: backing.cold_tier_id.clone(),
+                cold_tier_id: self.cold_tier_id_for_device(backend, &backing.cold_tier_id),
+                owner: ColdTierObjectBackingOwnerResponse {
+                    stable_id: backing.owner.stable_id.to_string(),
+                    epoch: backing.owner.epoch.0,
+                },
+                state: format_cold_backing_state(backing.state).to_string(),
+                locator: backing.object_locator.clone(),
+                length: backing.length,
+                checksum: backing.checksum,
+            })
+    }
+
+    fn cold_tier_id_for_device(&self, backend: &dyn MetadataBackend, device_id: &str) -> String {
+        backend
+            .get_cold_tier_device(device_id)
+            .ok()
+            .flatten()
+            .map(|device| device.cold_tier_id)
+            .unwrap_or_else(|| device_id.to_string())
+    }
+
+    fn count_cold_tier_backing_objects(
+        backend: &dyn RouteStore,
+        device_id: &str,
+    ) -> AdminResult<u64> {
+        Ok(backend
+            .list_object_routes_by_cold_backing(&mooncake_store_core::ColdBackingRouteFilter {
+                device_id: Some(device_id.to_string()),
+                ..mooncake_store_core::ColdBackingRouteFilter::default()
+            })?
+            .into_iter()
+            .filter(|route| {
+                route
+                    .cold_backing
+                    .as_ref()
+                    .is_some_and(|backing| backing.cold_tier_id == device_id)
+            })
+            .count() as u64)
+    }
+
+    fn cold_tier_blocker_summary(
+        backend: &dyn RouteStore,
+        device_id: &str,
+    ) -> AdminResult<ColdTierBlockerSummary> {
+        let mut summary = ColdTierBlockerSummary::default();
+        for route in backend.list_object_routes_by_cold_backing(
+            &mooncake_store_core::ColdBackingRouteFilter {
+                device_id: Some(device_id.to_string()),
+                ..mooncake_store_core::ColdBackingRouteFilter::default()
+            },
+        )? {
+            let Some(backing) = route.cold_backing.as_ref() else {
+                continue;
+            };
+            if backing.cold_tier_id != device_id {
+                continue;
+            }
+            if backing.state == ColdBackingState::PendingDelete {
+                summary.pending_delete_objects = summary.pending_delete_objects.saturating_add(1);
+                continue;
+            }
+            summary.blocked_objects = summary.blocked_objects.saturating_add(1);
+            if backing.state == ColdBackingState::Materialized && !route.replicas.is_empty() {
+                summary.reclaimable_objects = summary.reclaimable_objects.saturating_add(1);
+            }
+        }
+        Ok(summary)
+    }
+
+    fn count_pending_delete_cold_tier_objects(
+        backend: &dyn RouteStore,
+        device_id: &str,
+    ) -> AdminResult<u64> {
+        Ok(Self::cold_tier_blocker_summary(backend, device_id)?.pending_delete_objects)
+    }
+
+    fn submit_cold_tier_drain_migrations(
+        &self,
+        backend: &dyn RouteStore,
+        device_id: &str,
+        request: &ColdTierDrainRequest,
+    ) -> AdminResult<u64> {
+        let Some(task_executor) = request.migration_task_executor.as_ref() else {
+            return Ok(0);
         };
-        if backing.cold_tier_id != device_id || backing.state == ColdBackingState::PendingDelete
-        {
-            continue;
+        if task_executor.trim().is_empty() || request.migration_target_segments.is_empty() {
+            return Ok(0);
         }
-        if backing.state != ColdBackingState::Materialized || route.replicas.is_empty() {
-            return Err(StoreError::Conflict(format!(
-                "cold tier device {device_id} has non-reclaimable backing for route {}",
-                route.key.0
-            )));
+        let mut submitted = 0u64;
+        for route in backend.list_object_routes_by_cold_backing(
+            &mooncake_store_core::ColdBackingRouteFilter {
+                device_id: Some(device_id.to_string()),
+                ..mooncake_store_core::ColdBackingRouteFilter::default()
+            },
+        )? {
+            let Some(backing) = route.cold_backing.as_ref() else {
+                continue;
+            };
+            if backing.cold_tier_id != device_id
+                || backing.state != ColdBackingState::Materialized
+                || !route.replicas.is_empty()
+            {
+                continue;
+            }
+            let source_segment =
+                mooncake_store_core::COLD_TIER_MIGRATION_SOURCE_SEGMENT.to_string();
+            let namespace = route.namespace.clone().unwrap_or_default();
+            self.submit_route_migration_task(
+                RouteMigrationMode::Move,
+                RouteMigrationTaskSubmitRequest {
+                    authority: route
+                        .sharing_scope
+                        .clone()
+                        .unwrap_or_else(|| namespace.tenant.clone()),
+                    tenant: namespace.tenant,
+                    domain: Some(namespace.domain),
+                    object_set: Some(namespace.object_set),
+                    key: route
+                        .logical_key
+                        .clone()
+                        .unwrap_or_else(|| route.key.0.clone()),
+                    source_segment,
+                    target_segments: request.migration_target_segments.clone(),
+                    task_executor: task_executor.clone(),
+                    max_retries: request.migration_max_retries,
+                },
+            )?;
+            submitted = submitted.saturating_add(1);
         }
-        let mut next = route.clone();
-        next.version = next.version.next();
-        if let Some(next_backing) = next.cold_backing.as_mut() {
-            next_backing.state = ColdBackingState::PendingDelete;
-        }
-        let cas = backend.compare_exchange(
-            &route.key,
-            Some(route.version),
-            Some(&next),
-        )?;
-        if !cas.applied {
-            return Err(StoreError::Conflict(format!(
-                "route {} changed while draining cold tier device {device_id}",
-                route.key.0
-            )));
-        }
-        marked = marked.saturating_add(1);
+        Ok(submitted)
     }
-    Ok(marked)
-}
 
+    fn mark_cold_tier_backings_pending_delete(
+        backend: &dyn RouteStore,
+        device_id: &str,
+    ) -> AdminResult<u64> {
+        let mut marked = 0u64;
+        for route in backend.list_object_routes_by_cold_backing(
+            &mooncake_store_core::ColdBackingRouteFilter {
+                device_id: Some(device_id.to_string()),
+                ..mooncake_store_core::ColdBackingRouteFilter::default()
+            },
+        )? {
+            let Some(backing) = route.cold_backing.as_ref() else {
+                continue;
+            };
+            if backing.cold_tier_id != device_id || backing.state == ColdBackingState::PendingDelete
+            {
+                continue;
+            }
+            if backing.state != ColdBackingState::Materialized || route.replicas.is_empty() {
+                return Err(StoreError::Conflict(format!(
+                    "cold tier device {device_id} has non-reclaimable backing for route {}",
+                    route.key.0
+                )));
+            }
+            let mut next = route.clone();
+            next.version = next.version.next();
+            if let Some(next_backing) = next.cold_backing.as_mut() {
+                next_backing.state = ColdBackingState::PendingDelete;
+            }
+            let cas = backend.compare_exchange(&route.key, Some(route.version), Some(&next))?;
+            if !cas.applied {
+                return Err(StoreError::Conflict(format!(
+                    "route {} changed while draining cold tier device {device_id}",
+                    route.key.0
+                )));
+            }
+            marked = marked.saturating_add(1);
+        }
+        Ok(marked)
+    }
 } // impl AdminService

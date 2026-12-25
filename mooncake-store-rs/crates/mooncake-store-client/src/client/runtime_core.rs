@@ -87,7 +87,10 @@ impl StoreClient {
         if !deferred.is_empty() {
             self.storage_owner.run_deferred_reconciles(deferred, lease);
         }
-        if let Err(error) = self.cold_tier.run_startup(self.storage_owner.clone(), lease) {
+        if let Err(error) = self
+            .cold_tier
+            .run_startup(self.storage_owner.clone(), lease)
+        {
             tracing::warn!(error = %error, "cold tier startup deferred to background tick");
         }
     }
@@ -116,11 +119,8 @@ impl StoreClient {
         &self,
         current_state: ClientLifecycleState,
     ) -> Result<Option<HandoffPlan>> {
-        self.nodes.targeted_handoff(
-            &self.lease.runtime,
-            current_state,
-            Self::current_time_ms,
-        )
+        self.nodes
+            .targeted_handoff(&self.lease.runtime, current_state, Self::current_time_ms)
     }
 
     pub fn activate_if_targeted_handoff(&mut self) -> Result<Option<HandoffPlan>> {
@@ -151,7 +151,9 @@ impl StoreClient {
         &mut self,
         successor: &ClientRuntimeId,
     ) -> Result<usize> {
-        mooncake_store_lifecycle::prepare_evacuation(self.lifecycle_state(), || self.enter_draining())?;
+        mooncake_store_lifecycle::prepare_evacuation(self.lifecycle_state(), || {
+            self.enter_draining()
+        })?;
         self.evacuate_owned_replicas_to_runtime_when_draining(successor)
     }
 
@@ -194,7 +196,9 @@ impl StoreClient {
         .entered();
         let tracker = OperationTracker::new("evacuate_owned_replicas_via");
         let result = (|| {
-            mooncake_store_lifecycle::prepare_evacuation(self.lifecycle_state(), || self.enter_draining())?;
+            mooncake_store_lifecycle::prepare_evacuation(self.lifecycle_state(), || {
+                self.enter_draining()
+            })?;
             let Some(state) = writer.runtime_state(&self.lease.runtime)? else {
                 return Err(StoreError::NotFound(format!(
                     "runtime {} is not available",
@@ -326,7 +330,9 @@ impl StoreClient {
             .expires_at_ms
             .max(Self::current_time_ms().saturating_add(30_000));
 
-        let mut builder = self.helpers.builder(helper_stable_id)
+        let mut builder = self
+            .helpers
+            .builder(helper_stable_id)
             .state(ClientLifecycleState::Active)
             .activate_on_local_memory_registration()
             .tenant(self.default_tenant.clone())
@@ -710,7 +716,8 @@ impl StoreClient {
         protected_keys: &[ObjectKey],
     ) -> Result<mooncake_store_core::SegmentReservation> {
         if *owner == self.lease.runtime {
-            self.lifecycle_state.ensure_accepting_writes("local storage allocator")?;
+            self.lifecycle_state
+                .ensure_accepting_writes("local storage allocator")?;
             let _ = self
                 .storage_owner
                 .process_due_delete_pending_for_reserve()?;
@@ -776,7 +783,9 @@ impl StoreClient {
         }
 
         let owner_lease = self.lookup_runtime_lease(owner)?;
-        let rpc_result = self.remote.reserve(&owner_lease, owner, segment_name, length_bytes);
+        let rpc_result = self
+            .remote
+            .reserve(&owner_lease, owner, segment_name, length_bytes);
         match rpc_result {
             Ok(reservation) => Ok(reservation),
             Err(error) => {
@@ -1141,8 +1150,7 @@ impl StoreClient {
         // C++ Store always has a master-chosen segment; a masterless client
         // can race peer announcements, so keep the local segment as a last
         // resort regardless of the prefer-local policy.
-        if !excluded.contains(&self.lease.runtime)
-            && self.can_prefer_local_storage_for_write_mode()
+        if !excluded.contains(&self.lease.runtime) && self.can_prefer_local_storage_for_write_mode()
         {
             let candidate = ReplicaPlacementCandidate {
                 target: ReplicaPlacementTarget::StorageRuntime(self.lease.runtime.clone()),

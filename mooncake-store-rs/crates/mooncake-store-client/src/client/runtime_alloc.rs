@@ -96,7 +96,8 @@ impl StoreClient {
         reservations: &[mooncake_store_core::SegmentReservation],
         reason: &str,
     ) {
-        let mut releases_by_owner = BTreeMap::<ClientRuntimeId, Vec<AllocationReleaseRequest>>::new();
+        let mut releases_by_owner =
+            BTreeMap::<ClientRuntimeId, Vec<AllocationReleaseRequest>>::new();
         for reservation in reservations {
             releases_by_owner
                 .entry(reservation.owner.clone())
@@ -129,8 +130,7 @@ impl StoreClient {
         for reservation in reservations {
             match self.allocation_lifecycle_owner_mode(&reservation.owner) {
                 AllocationLifecycleOwnerMode::Legacy => legacy.push(reservation.clone()),
-                AllocationLifecycleOwnerMode::Lifecycle
-                | AllocationLifecycleOwnerMode::Unknown => {
+                AllocationLifecycleOwnerMode::Lifecycle | AllocationLifecycleOwnerMode::Unknown => {
                     // Route CAS may already have committed although its reply was lost.
                     // The allocation owner holds the exact PendingPublish token and will
                     // resolve it against the authority instead of risking a stale release.
@@ -180,11 +180,8 @@ impl StoreClient {
         if releases.is_empty() {
             return;
         }
-        let (failed_indices, first_error) = self.release_reclaim_allocations_best_effort(
-            releases,
-            true,
-            "reservation_rollback",
-        );
+        let (failed_indices, first_error) =
+            self.release_reclaim_allocations_best_effort(releases, true, "reservation_rollback");
         let failed = failed_indices.iter().copied().collect::<BTreeSet<_>>();
         for (index, release) in releases.iter().enumerate() {
             if failed.contains(&index) {
@@ -479,7 +476,10 @@ impl StoreClient {
         }
 
         for (storage_runtime, (lease, indices)) in remote_groups {
-            match self.remote.release_batch(&lease, &storage_runtime, requests, &indices) {
+            match self
+                .remote
+                .release_batch(&lease, &storage_runtime, requests, &indices)
+            {
                 Ok(results) => {
                     for (index, result) in indices.iter().copied().zip(results) {
                         if let Err(error) = result {
@@ -657,7 +657,10 @@ impl StoreClient {
         }
 
         for (storage_runtime, (lease, indices)) in remote_groups {
-            match self.remote.release_batch(&lease, &storage_runtime, requests, &indices) {
+            match self
+                .remote
+                .release_batch(&lease, &storage_runtime, requests, &indices)
+            {
                 Ok(results) => {
                     for (index, result) in indices.iter().copied().zip(results) {
                         if let Err(error) = result {
@@ -711,8 +714,7 @@ impl StoreClient {
                                 "allocator batch reclaim release rpc failed"
                             );
                             crate::observability::registry::record_reclaim_release(
-                                context,
-                                "error",
+                                context, "error",
                             );
                             record_failure(index, error);
                         }
@@ -817,8 +819,7 @@ impl StoreClient {
             let mut state = self.state.lock();
             std::mem::take(&mut state.pending_reclaims)
         };
-        let (failed, result) =
-            self.execute_pending_reclaims(pending.into(), "flush_all_reclaims");
+        let (failed, result) = self.execute_pending_reclaims(pending.into(), "flush_all_reclaims");
         if !failed.is_empty() {
             self.retry_failed_reclaims(&failed);
         }
@@ -970,13 +971,13 @@ impl StoreClient {
         (failed, result)
     }
 
-
     fn reclaim_cold_backings_by_owner(
         &self,
         route_key: &ObjectKey,
         cold_backing: &mooncake_store_core::ColdBackingRoute,
     ) -> Result<()> {
-        let mut groups = BTreeMap::<ClientRuntimeId, Vec<mooncake_store_core::ColdBackingRoute>>::new();
+        let mut groups =
+            BTreeMap::<ClientRuntimeId, Vec<mooncake_store_core::ColdBackingRoute>>::new();
         for target in cold_tier::persistent_backing_targets(cold_backing) {
             let owner = self
                 .storage_owner
@@ -996,12 +997,8 @@ impl StoreClient {
                     .collect::<Vec<_>>()
             } else {
                 let lease = self.lookup_runtime_lease(&owner)?;
-                self.remote.reclaim_cold_backings(
-                    &lease,
-                    &namespace,
-                    route_key,
-                    &targets,
-                )?
+                self.remote
+                    .reclaim_cold_backings(&lease, &namespace, route_key, &targets)?
             };
             for (target, result) in targets.iter().zip(results) {
                 match result {
@@ -1162,11 +1159,7 @@ impl StoreClient {
         };
         let page_mode = self.local_memory.page_mode()?;
         let mut extra_segments = Vec::with_capacity(extra_names.len());
-        for (plan, segment_name) in storage_segments
-            .into_iter()
-            .skip(1)
-            .zip(extra_names)
-        {
+        for (plan, segment_name) in storage_segments.into_iter().skip(1).zip(extra_names) {
             let local_transport = self.transport_factory()?.create(&segment_name.0)?;
             extra_segments.push(StartupSegmentPlan {
                 segment_name,
@@ -1179,58 +1172,61 @@ impl StoreClient {
             });
         }
 
-        let registrations = match std::thread::scope(|scope| -> Result<Vec<StartupSegmentRegistration>> {
-            let mut handles = Vec::with_capacity(extra_segments.len());
-            for plan in extra_segments {
-                handles.push(scope.spawn(move || {
-                    let region = crate::memory::RegisteredRegion::register_startup_storage(
-                        plan.transport.as_ref(),
-                        plan.capacity_bytes,
-                        &plan.location,
-                        plan.alignment,
-                        page_mode,
-                    )?;
-                    Ok::<StartupSegmentRegistration, StoreError>(StartupSegmentRegistration {
-                        segment_name: plan.segment_name,
-                        transport: plan.transport,
-                        region,
-                        state: plan.state,
-                        tags: plan.tags,
-                    })
-                }));
-            }
+        let registrations =
+            match std::thread::scope(|scope| -> Result<Vec<StartupSegmentRegistration>> {
+                let mut handles = Vec::with_capacity(extra_segments.len());
+                for plan in extra_segments {
+                    handles.push(scope.spawn(move || {
+                        let region = crate::memory::RegisteredRegion::register_startup_storage(
+                            plan.transport.as_ref(),
+                            plan.capacity_bytes,
+                            &plan.location,
+                            plan.alignment,
+                            page_mode,
+                        )?;
+                        Ok::<StartupSegmentRegistration, StoreError>(StartupSegmentRegistration {
+                            segment_name: plan.segment_name,
+                            transport: plan.transport,
+                            region,
+                            state: plan.state,
+                            tags: plan.tags,
+                        })
+                    }));
+                }
 
-            let mut completed = Vec::with_capacity(handles.len());
-            for handle in handles {
-                match handle.join() {
-                    Ok(Ok(registration)) => completed.push(registration),
-                    Ok(Err(error)) => {
-                        for registration in completed {
-                            let _ = registration.region.release(registration.transport.as_ref());
+                let mut completed = Vec::with_capacity(handles.len());
+                for handle in handles {
+                    match handle.join() {
+                        Ok(Ok(registration)) => completed.push(registration),
+                        Ok(Err(error)) => {
+                            for registration in completed {
+                                let _ =
+                                    registration.region.release(registration.transport.as_ref());
+                            }
+                            return Err(error);
                         }
-                        return Err(error);
-                    }
-                    Err(_) => {
-                        for registration in completed {
-                            let _ = registration.region.release(registration.transport.as_ref());
+                        Err(_) => {
+                            for registration in completed {
+                                let _ =
+                                    registration.region.release(registration.transport.as_ref());
+                            }
+                            return Err(StoreError::Transport(
+                                "startup storage registration worker panicked".to_string(),
+                            ));
                         }
-                        return Err(StoreError::Transport(
-                            "startup storage registration worker panicked".to_string(),
-                        ));
                     }
                 }
-            }
-            Ok(completed)
-        }) {
-            Ok(registrations) => registrations,
-            Err(error) => {
-                if initial_config.storage_bytes > 0 {
-                    let _ = memory.remove_storage_segment(transport, &primary_segment);
+                Ok(completed)
+            }) {
+                Ok(registrations) => registrations,
+                Err(error) => {
+                    if initial_config.storage_bytes > 0 {
+                        let _ = memory.remove_storage_segment(transport, &primary_segment);
+                    }
+                    let _ = memory.release_scratch(transport);
+                    return Err(error);
                 }
-                let _ = memory.release_scratch(transport);
-                return Err(error);
-            }
-        };
+            };
 
         for registration in registrations {
             let segment_name = registration.segment_name.clone();
@@ -1314,16 +1310,17 @@ impl StoreClient {
     fn refresh_lease_for_local_segment_publish(&self) -> Result<()> {
         let mut lease = self.lease.clone();
         lease.state = self.lifecycle_state();
-        lease.expires_at_ms = lease
-            .expires_at_ms
-            .max(now_ms().saturating_add(
-                self.lease_ttl_ms
-                    .max(DEFAULT_SEGMENT_PUBLISH_LEASE_TTL_MS),
-            ));
+        lease.expires_at_ms = lease.expires_at_ms.max(
+            now_ms().saturating_add(self.lease_ttl_ms.max(DEFAULT_SEGMENT_PUBLISH_LEASE_TTL_MS)),
+        );
         self.nodes.publish_lease(&mut lease)
     }
 
-    fn publish_local_segments(&self, segments: &[StorageExtentInfo], used_bytes: u64) -> Result<()> {
+    fn publish_local_segments(
+        &self,
+        segments: &[StorageExtentInfo],
+        used_bytes: u64,
+    ) -> Result<()> {
         for segment in segments {
             self.publish_local_segment(segment, used_bytes)?;
         }
@@ -1356,8 +1353,7 @@ impl StoreClient {
     fn release_route_allocations(&self, route: &ObjectRoute) -> Result<()> {
         self.storage_owner.untrack_route(route);
         let pending = self.pending_reclaims_for_route(route, now_ms())?;
-        let (failed, result) =
-            self.execute_pending_reclaims(pending, "release_route_allocations");
+        let (failed, result) = self.execute_pending_reclaims(pending, "release_route_allocations");
         if !failed.is_empty() {
             self.retry_failed_reclaims(&failed);
         }
