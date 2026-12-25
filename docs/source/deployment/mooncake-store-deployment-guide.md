@@ -1485,6 +1485,14 @@ shared-memory lock can occupy the only worker and delay heartbeats. Ascend
 registration also runs on an RPC worker. Configure enough workers for the
 concurrent blocking RPCs because heartbeats share the worker pool.
 
+A dummy client also does not expire while one of its data requests is still
+running, and the request renews the client's deadline when it returns. A
+request can block a worker for longer than the TTL, for example a transfer to a
+node that left the cluster waits for the transfer timeout. This protects only
+the client that sent the request: heartbeats from other clients still wait for
+a free worker, so size `--threads` for the requests that can block at the same
+time.
+
 ```bash
 mooncake_client \
   --global_segment_size="4GB" \
