@@ -804,7 +804,8 @@ static ibv_wr_opcode getOpCode(RdmaSlice* slice) {
 
 int RdmaEndPoint::submitSlices(std::vector<RdmaSlice*>& slice_list,
                                int qp_index,
-                               const std::function<void(RdmaSlice*)>& on_post) {
+                               const std::function<void(RdmaSlice*)>& on_post,
+                               const std::function<void()>& before_post) {
     const static int kSgeEntries = 1;
     RWSpinlock::ReadGuard guard(lock_);
     if (qp_list_.empty()) return 0;
@@ -899,6 +900,7 @@ int RdmaEndPoint::submitSlices(std::vector<RdmaSlice*>& slice_list,
         wr.wr.rdma.rkey = current->target_rkey;
         sge_idx += wr.num_sge;
     }
+    if (before_post) before_post();
 
     int rc = 0;
     {

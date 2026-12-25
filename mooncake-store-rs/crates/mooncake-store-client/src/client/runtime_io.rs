@@ -4311,6 +4311,17 @@ impl StoreClient {
         })?;
         let checksum_ms = checksum_start.elapsed().as_millis() as u64;
 
+        // The SSD owner does not share this reader's suspect runtime cache.
+        for &index in &remote_cold_indices {
+            if !resolved[index].route.replicas.is_empty() {
+                cold_tier::enqueue_restore_promotion(
+                    self,
+                    &resolved[index],
+                    RestorePromotionPayload::Borrowed(&buffers[index][..lengths[index]]),
+                );
+            }
+        }
+
         let retry_ms = if backpressured_cold_indices_count > 0 {
             retry_start.elapsed().as_millis() as u64
         } else {
