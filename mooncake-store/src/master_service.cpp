@@ -376,43 +376,6 @@ struct MasterService::MemoryEviction {
         MasterService& service_;
     };
 
-    class OffloadQueue final : public eviction::OffloadQueue {
-       public:
-        OffloadQueue(MasterService& service, const MemoryEviction& eviction)
-            : service_(service), eviction_(eviction) {}
-
-        // Async, each copy is tracked in flight and refused (kOwnerFull) by
-        // an owner without room.
-        Pushed Push(const TenantId& tenant_id, const std::string& key,
-                    Replica& source,
-                    std::vector<UUID>* mirror_clients) override {
-            Pushed pushed;
-            std::optional<OffloadEnqueueOptions> tracked;
-            if (eviction_.async.enabled) {
-                tracked = eviction_.CopyOptions();
-            }
-            const auto queued = service_.PushOffloadingQueue(
-                ObjectIdentity{tenant_id, key}, source, mirror_clients,
-                tracked ? &*tracked : nullptr);
-            if (queued) {
-                pushed.result = Pushed::Result::kQueued;
-                pushed.token = *queued;
-            } else if (queued.error() == ErrorCode::KEYS_ULTRA_LIMIT) {
-                pushed.result = Pushed::Result::kOwnerFull;
-            }
-            return pushed;
-        }
-
-        bool AllFull() const override {
-            return eviction_.async.enabled &&
-                   !eviction_.Survey().any_owner_has_room;
-        }
-
-       private:
-        MasterService& service_;
-        const MemoryEviction& eviction_;
-    };
-
     // Async offload-on-evict (--offload_on_evict_async).
     struct AsyncOffload {
         bool enabled = false;
@@ -453,8 +416,7 @@ struct MasterService::MemoryEviction {
                      ReplicaKind::kKvcsDfs),
           immediate(service),
           oplog(service),
-          offload_queue(service, *this),
-          offloading(immediate, offload_queue, settings.offload),
+          offloading(immediate, service.offload_manager_, settings.offload),
           log(settings.offload.cap),
           evictor(service.namespaces_, policy,
                   settings.through_oplog
@@ -486,19 +448,8 @@ struct MasterService::MemoryEviction {
                          replica.id()) != plan.release.end();
     }
 
-    // Async: how eviction queues a copy, tracked in flight and bounded by
-    // its owners' room.
-    OffloadEnqueueOptions CopyOptions() const {
-        return {.pending_limit = service.offload_config_.offloading_queue_limit,
-                .track = true,
-                .max_inflight = async.owner_room,
-                .stall_window = async.stall_window,
-                .expires_at = std::chrono::system_clock::now() +
-                              service.put_start_release_timeout_sec_};
-    }
-
     // Async: eviction's copies in flight (pending or taken), as
-    // LocalSsdTaskDispatcher counts them per owner, and what eviction makes
+    // OffloadManager counts them per owner, and what eviction makes
     // of them.
     struct InFlight {
         uint64_t bytes = 0;
@@ -516,7 +467,7 @@ struct MasterService::MemoryEviction {
         InFlight in_flight;
         const auto now = std::chrono::steady_clock::now();
         for (const auto& owner :
-             service.local_ssd_task_dispatcher_.GetOffloadStates(tenant_id)) {
+             service.offload_manager_.GetOffloadStates(tenant_id)) {
             const uint64_t bytes = owner.bytes();
             in_flight.bytes += bytes;
             in_flight.objects += owner.objects();
@@ -682,7 +633,6 @@ struct MasterService::MemoryEviction {
     Policy dfs_policy;
     ImmediateReclaimer immediate;
     OpLogReclaimer oplog;
-    OffloadQueue offload_queue;
     eviction::OffloadingReclaimer offloading;
     eviction::MetricsObserver metrics;
     eviction::LogObserver log;
@@ -777,8 +727,17 @@ MasterService::MasterService(const MasterServiceConfig& config)
       enable_multi_tenants_(config.enable_multi_tenants),
       offload_config_(config.offload_config),
       segment_pool_(CreateMasterRegionDrivers(config)),
-      local_ssd_task_dispatcher_(config.offload_config.enable_offload &&
-                                 config.offload_config.offload_ordered_buckets),
+      local_ssd_task_dispatcher_(),
+      offload_manager_(
+          [this](std::string_view segment_name) -> std::optional<UUID> {
+              return segment_pool_.AcquireReadAccess()
+                  .Catalog()
+                  .FindOwnerClientId(segment_name, RegionMedia::MEMORY);
+          },
+          config.offload_config,
+          std::chrono::seconds(config.put_start_release_timeout_sec),
+          config.offload_config.enable_offload&& config.offload_config
+              .offload_ordered_buckets),
       memory_allocator_type_(config.memory_allocator),
       allocation_strategy_type_(config.enable_cxl
                                     ? AllocationStrategyType::CXL
@@ -976,7 +935,12 @@ MasterService::MasterService(const MasterServiceConfig& config)
                       << ", stall_ms=" << async_offload.stall_window.count();
         }
     }
-    if (local_ssd_task_dispatcher_.ordered_offloads()) {
+    offload_manager_.ConfigureEvictOffload({
+        .async_enabled = async_offload.enabled,
+        .owner_room = async_offload.owner_room,
+        .stall_window = async_offload.stall_window,
+    });
+    if (offload_manager_.ordered_offloads()) {
         LOG(INFO) << "offload_ordered_buckets: offload tasks are handed to "
                      "the clients in enqueue order";
     }
@@ -1916,57 +1880,44 @@ bool MasterService::QueueManagedWeightMemberOffload(
         return metadata.group_id == revision.manifest.payload_group_id &&
                metadata.data_type == ObjectDataType::WEIGHT;
     }
-    if (auto* offloading_task = accessor.GetState().offloading_task()) {
-        if (offloading_task->weight_operation_id.has_value() &&
-            offloading_task->weight_operation_id != revision.operation_id) {
+    switch (offload_manager_.TryAttachWeightOp(tenant_id, member_key,
+                                               revision.operation_id)) {
+        case OffloadManager::WeightAttach::kConflict:
             return false;
-        }
-        if (!offloading_task->weight_operation_id.has_value() &&
-            revision.operation_id.has_value()) {
-            offloading_task->weight_operation_id = revision.operation_id;
-        }
-        return true;
+        case OffloadManager::WeightAttach::kAttached:
+            return true;
+        case OffloadManager::WeightAttach::kNoTask:
+            break;
     }
-    ReplicaPin source_pin;
-    std::vector<UUID> mirror_clients;
-    uint64_t token = 0;
+    OffloadManager::StartOptions opts;
     // Async: tracked, so its source is kept for the store reading it if the
     // object goes, but outside eviction's room.
-    std::optional<OffloadEnqueueOptions> tracked;
-    if (offload_async_) {
-        tracked = TrackedOffloadOptions();
-    }
+    opts.enqueue =
+        offload_async_
+            ? TrackedOffloadOptions()
+            : OffloadEnqueueOptions{.pending_limit =
+                                        offload_config_.offloading_queue_limit};
+    opts.managed_weight = true;
+    opts.weight_operation_id = revision.operation_id;
+    bool started = false;
     metadata.VisitReplicas(
         [this](const Replica& replica) {
             return replica.is_memory_replica() && IsReplicaReadable(replica);
         },
         [&, this](Replica& replica) {
-            if (source_pin.Active()) {
+            if (started) {
                 return;
             }
-            std::vector<UUID> replica_mirror_clients;
-            auto queued = PushOffloadingQueue(
-                MakeObjectIdentity(member_key, tenant_id), replica,
-                &replica_mirror_clients, tracked ? &*tracked : nullptr, true);
-            if (queued) {
-                source_pin = replica.Pin();
-                mirror_clients = std::move(replica_mirror_clients);
-                token = *queued;
+            Replica* ptr = &replica;
+            auto pushed = offload_manager_.Start(
+                tenant_id, member_key, std::span<Replica* const>(&ptr, 1),
+                opts);
+            if (pushed.result ==
+                eviction::OffloadQueue::Pushed::Result::kQueued) {
+                started = true;
             }
         });
-    if (source_pin.Active()) {
-        const ReplicaID source_id = source_pin.replica_id();
-        accessor.GetState().EmplaceOffloadingTask({
-            .source_id = source_id,
-            .start_time = std::chrono::system_clock::now(),
-            .mirror_clients = std::move(mirror_clients),
-            .source_pin = std::move(source_pin),
-            .weight_operation_id = revision.operation_id,
-            .token = token,
-        });
-        return true;
-    }
-    return false;
+    return started;
 }
 
 void MasterService::EvictManagedWeightMembersToCold(
@@ -2455,21 +2406,17 @@ void MasterService::EraseMetadata(metadata::Namespace& ns,
         ns.BeforeTearDown(hold);
     }
 
-    // Clean up offloading_task before erasing metadata (releasing its
-    // ReplicaPin automatically). When BatchEvict deletes metadata, Store
-    // Worker may still have an in-flight offload for this key. Without this
-    // cleanup the task becomes an orphan that only expires after 600s.
-    if (state.offloading_task() && offload_async_) {
-        // A store may be reading the source right now.
-        DetachOrCancelOffload(metadata, state, ObjectIdentity{tenant_id, key});
-    } else if (state.offloading_task()) {
-        state.ClearOffloadingTask();
-
-        // The mailbox entry must be dropped too, otherwise the next
-        // OffloadObjectHeartbeat drains a task-less key back to the client and
-        // produces an orphan bucket.
-        local_ssd_task_dispatcher_.RemoveOffloadFromAll(tenant_id, key);
-    }
+    // Clean up any active offload before erasing metadata (releasing its
+    // ReplicaPin or detaching the physical source for tracked in-flight
+    // copies).
+    offload_manager_.DetachOrCancel(
+        tenant_id, key, /*match_source=*/{},
+        offload_async_
+            ? std::function<OffloadManager::DetachedSource(ReplicaID)>(
+                  [this, &metadata](ReplicaID source_id) {
+                      return PopDetachedOffloadSource(metadata, source_id);
+                  })
+            : std::function<OffloadManager::DetachedSource(ReplicaID)>{});
     state.ClearReplicationTask();
     ErasePromotionTaskIfPresent(state);
     dynamic_replication_.ClearPendingLocked(tenant_id, key, state);
@@ -2996,8 +2943,11 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
                         result->reported_capacity);
                     quota_recompute_needed = true;
                 }
-                if (offload_async_) {
-                    EndOffloads(result->ended_offloads);
+                if (!result->ended_offload_keys.empty()) {
+                    RefileEvictionKeys(result->ended_offload_keys);
+                }
+                if (offload_async_ && result->tracked_offload_ended) {
+                    memory_eviction_->coordinator.NotifyAsyncProgress();
                 }
             }
             job.local_ssd_unregistered = true;
@@ -4964,14 +4914,19 @@ auto MasterService::BatchReplicaClear(
 
             // Async: a store may be reading the source of the object's copy
             // from this segment.
-            if (offload_async_ && accessor.GetState().offloading_task()) {
-                const Replica* source = metadata.GetReplicaByID(
-                    accessor.GetState().offloading_task()->source_id);
-                if (source != nullptr && match_replica_on_segment(*source)) {
-                    DetachOrCancelOffload(
-                        metadata, accessor.GetState(),
-                        MakeObjectIdentity(key, normalized_tenant));
-                }
+            if (offload_async_) {
+                offload_manager_.DetachOrCancel(
+                    normalized_tenant, key,
+                    [&metadata,
+                     &match_replica_on_segment](ReplicaID source_id) {
+                        const Replica* source =
+                            metadata.GetReplicaByID(source_id);
+                        return source != nullptr &&
+                               match_replica_on_segment(*source);
+                    },
+                    [this, &metadata](ReplicaID source_id) {
+                        return PopDetachedOffloadSource(metadata, source_id);
+                    });
             }
             EraseReplicasWithCacheTotalAccounting(accessor,
                                                   match_replica_on_segment);
@@ -6675,38 +6630,28 @@ void MasterService::FinishWritePublicationLocked(MetadataAccessorRW& accessor,
     auto& metadata = accessor.Get();
     if (replica_type != ReplicaType::DFS &&
         offload_config_.ShouldOffloadOnPutEnd() &&
-        !accessor.GetState().offloading_task() &&
+        !offload_manager_.HasActiveOffload(accessor.GetTenantId(),
+                                           accessor.GetKey()) &&
         !metadata.HasReplica([](const Replica& replica) {
             return replica.is_dfs_replica() && replica.is_processing();
         })) {
-        const ObjectIdentity object_id{accessor.GetTenantId(),
-                                       accessor.GetKey()};
-        auto& state = accessor.GetState();
-        // One marker covers every mirror pushed below, so the mirrors are
-        // collected before the marker is recorded.
-        ReplicaPin source_pin;
-        std::vector<UUID> mirror_clients;
-        const bool managed_weight =
-            metadata.data_type == ObjectDataType::WEIGHT &&
-            weight_manager_.IsManagedGroup(metadata.group_id);
+        boost::container::small_vector<Replica*, 4> sources;
         metadata.VisitReplicas(
             [](const Replica& replica) {
                 return replica.is_completed() && replica.is_memory_replica();
             },
-            [this, &object_id, &source_pin, &mirror_clients,
-             managed_weight](Replica& replica) {
-                auto result =
-                    PushOffloadingQueue(object_id, replica, &mirror_clients,
-                                        nullptr, managed_weight);
-                if (result && !source_pin.Active()) {
-                    source_pin = replica.Pin();
-                }
-            });
-        if (source_pin.Active()) {
-            const ReplicaID source_id = source_pin.replica_id();
-            state.EmplaceOffloadingTask(
-                {source_id, std::chrono::system_clock::now(),
-                 std::move(mirror_clients), std::move(source_pin)});
+            [&sources](Replica& replica) { sources.push_back(&replica); });
+        if (!sources.empty()) {
+            OffloadManager::StartOptions opts;
+            opts.enqueue.pending_limit = offload_config_.offloading_queue_limit;
+            opts.managed_weight =
+                metadata.data_type == ObjectDataType::WEIGHT &&
+                weight_manager_.IsManagedGroup(metadata.group_id);
+            opts.best_effort_mirrors = true;
+            (void)offload_manager_.Start(
+                accessor.GetTenantId(), accessor.GetKey(),
+                std::span<Replica* const>(sources.data(), sources.size()),
+                opts);
         }
     }
 
@@ -7203,7 +7148,8 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                 // over. Once a store worker owns the task it is reading the
                 // source buffer for its SSD write, so the upsert waits for
                 // NotifyOffloadSuccess to clear the marker instead.
-                if (!CancelQueuedOffloadTask(accessor.GetState(), object_id)) {
+                if (!offload_manager_.TryCancelPending(object_id.tenant_id,
+                                                       object_id.user_key)) {
                     LOG(INFO) << "key=" << key
                               << ", error=object_has_offloading_task";
                     return tl::make_unexpected(
@@ -8330,7 +8276,9 @@ tl::expected<MoveStartResponse, ErrorCode> MasterService::MoveStart(
                    << ", replica not found or not completed";
         return tl::make_unexpected(ErrorCode::REPLICA_NOT_FOUND);
     }
-    if (accessor.InProcessing() || accessor.GetState().offloading_task() ||
+    if (accessor.InProcessing() ||
+        offload_manager_.HasActiveOffload(accessor.GetTenantId(),
+                                          accessor.GetKey()) ||
         source->is_busy()) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
@@ -8469,7 +8417,9 @@ tl::expected<void, ErrorCode> MasterService::MoveEnd(
 
     // The Move owns one reference. A task that still needs the source must
     // release its reference while the replica is still in the metadata.
-    if (source->get_refcnt() != 1 || accessor.GetState().offloading_task()) {
+    if (source->get_refcnt() != 1 ||
+        offload_manager_.HasActiveOffload(accessor.GetTenantId(),
+                                          accessor.GetKey())) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
 
@@ -9111,22 +9061,29 @@ void MasterService::RegisterLocalSsdClient(const UUID& client_id,
                                            const std::string& write_endpoint) {
     auto mount_lock = local_ssd_mount_lock_.LockExclusive(client_id);
     local_ssd_manager_.RegisterClient(client_id, write_endpoint);
-    local_ssd_task_dispatcher_.RegisterClient(client_id, enable_offloading);
+    local_ssd_task_dispatcher_.RegisterClient(client_id);
+    offload_manager_.RegisterClient(client_id, enable_offloading);
 }
 
 std::optional<MasterService::LocalSsdUnregisterResult>
 MasterService::UnregisterLocalSsdClient(const UUID& client_id) {
     auto mount_lock = local_ssd_mount_lock_.LockExclusive(client_id);
     auto capacity = local_ssd_manager_.UnregisterClient(client_id);
-    auto ended = local_ssd_task_dispatcher_.UnregisterClient(client_id);
-    if (!capacity && !ended) {
+    const bool dispatcher_existed =
+        local_ssd_task_dispatcher_.UnregisterClient(client_id);
+    auto offload_unreg = offload_manager_.UnregisterClient(client_id);
+    if (!capacity && !dispatcher_existed && !offload_unreg) {
         return std::nullopt;
     }
-    DCHECK_EQ(capacity.has_value(), ended.has_value());
+    DCHECK_EQ(capacity.has_value(), dispatcher_existed);
+    DCHECK_EQ(capacity.has_value(), offload_unreg.has_value());
     return LocalSsdUnregisterResult{
         .reported_capacity = capacity.value_or(0),
-        .ended_offloads = std::move(ended).value_or(
-            std::vector<LocalSsdTaskDispatcher::EndedOffload>{})};
+        .tracked_offload_ended =
+            offload_unreg ? offload_unreg->tracked_ended : false,
+        .ended_offload_keys = offload_unreg
+                                  ? std::move(offload_unreg->ended_keys)
+                                  : std::vector<OffloadManager::EndedKey>{}};
 }
 
 auto MasterService::MountLocalDiskSegment(const UUID& client_id,
@@ -9186,9 +9143,12 @@ auto MasterService::UnmountLocalDiskSegment(const UUID& client_id)
         MasterMetricManager::instance().dec_total_file_capacity(
             unregistered->reported_capacity);
     }
-    if (offload_async_ && !unregistered->ended_offloads.empty()) {
+    if (!unregistered->ended_offload_keys.empty()) {
         std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-        EndOffloads(unregistered->ended_offloads);
+        RefileEvictionKeys(unregistered->ended_offload_keys);
+    }
+    if (offload_async_ && unregistered->tracked_offload_ended) {
+        memory_eviction_->coordinator.NotifyAsyncProgress();
     }
 
     // Explicit unmount removes this owner's disk replicas even while its
@@ -9213,43 +9173,20 @@ auto MasterService::OffloadObjectHeartbeat(const UUID& client_id,
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-    auto pending = local_ssd_task_dispatcher_.SetOffloadingAndTakePending(
-        client_id, enable_offloading);
-    if (!pending) {
+    auto result =
+        offload_manager_.HandleHeartbeat(client_id, enable_offloading);
+    if (!result) {
         LOG(ERROR) << "Local disk segment not found with client id = "
                    << client_id;
-        return tl::make_unexpected(pending.error());
+        return tl::make_unexpected(result.error());
     }
-    if (enable_offloading) {
-        return std::move(*pending);
+    if (!result->ended_keys.empty()) {
+        RefileEvictionKeys(result->ended_keys);
     }
-    // Offloading is disabled: clear the pending queue to prevent unbounded
-    // growth that would trigger KEYS_ULTRA_LIMIT in PushOffloadingQueue. We
-    // must also clean up the corresponding offloading tasks (releasing their
-    // source ReplicaPins) to avoid resource leaks and blocked writes
-    // (OBJECT_HAS_REPLICATION_TASK).
-    // Async: a tracked copy ended with its entry, this store's copy only.
-    std::vector<LocalSsdTaskDispatcher::EndedOffload> ended;
-    for (auto& task : *pending) {
-        if (task.token.value_or(0) != 0) {
-            ended.push_back(LocalSsdTaskDispatcher::EndedOffload{
-                .client_id = client_id,
-                .tenant_id = TenantId(task.tenant_id),
-                .key = std::move(task.key),
-                .token = *task.token});
-            continue;
-        }
-        const auto object_id =
-            MakeObjectIdentity(task.key, TenantId(task.tenant_id));
-        MetadataAccessorRW accessor(this, object_id);
-        if (accessor.Exists()) {
-            accessor.GetState().ClearOffloadingTask();
-        }
+    if (offload_async_ && result->tracked_ended) {
+        memory_eviction_->coordinator.NotifyAsyncProgress();
     }
-    if (!ended.empty()) {
-        EndOffloads(ended);
-    }
-    return std::vector<OffloadTaskItem>{};
+    return std::move(result->tasks);
 }
 
 auto MasterService::PollRemoveAll(const UUID& client_id)
@@ -9324,62 +9261,32 @@ auto MasterService::NotifyOffloadSuccess(
                                          : TenantId::Default();
         const auto request_object_id =
             MakeObjectIdentityForRequest(task.key, task_tenant);
-        // Async: the report is for the copy queued with this token, and only
-        // the task that still carries it is that copy's. A report without
-        // one, or a task without one (untracked), matches as before.
         const uint64_t token = task.token.value_or(0);
-        const auto is_this_copy = [token](const OffloadingTask& offload) {
-            return token == 0 || offload.token == 0 || offload.token == token;
-        };
-        // A tracked task ends with the copy of each store it lists
-        // (eviction's lists one, its source's host). An untracked task ends
-        // with its first report, as before.
-        const auto ends_task = [&client_id](OffloadingTask& offload) {
-            if (offload.token == 0) {
-                return true;
-            }
-            std::erase(offload.mirror_clients, client_id);
-            return offload.mirror_clients.empty();
-        };
-        // Async: the store's copy ended, landed or not, so its tracked
-        // entry goes, and a source detached for it with it (under
-        // master_state_mutex_, as the other paths release theirs). Before
-        // the key is held: until the task below goes, no round queues the
-        // key again.
-        if (offload_async_) {
-            std::shared_lock<std::shared_mutex> shared_lock(
-                master_state_mutex_);
-            tracked_ended |= local_ssd_task_dispatcher_.CompleteOffload(
-                client_id, task_tenant, task.key, token);
-        }
 
-        // NACK sentinel: offload failed on worker. Clean up the
-        // offloading_task (auto-unpinning source via ReplicaPin) and skip
-        // AddReplica.
+        // NACK sentinel: offload failed on worker. Clean up the offload task
+        // (auto-unpinning source via ReplicaPin) without acquiring KeySlot.
         if (metadata.data_size < 0) {
-            std::shared_lock<std::shared_mutex> shared_lock(
-                master_state_mutex_);
-            MetadataAccessorRW accessor(this, request_object_id);
-            if (accessor.Exists()) {
-                auto* offloading_task = accessor.GetState().offloading_task();
-                if (offloading_task && is_this_copy(*offloading_task) &&
-                    ends_task(*offloading_task)) {
-                    if (offloading_task->weight_operation_id.has_value()) {
-                        failed_weight_operation_ids.push_back(
-                            *offloading_task->weight_operation_id);
-                    }
-                    accessor.GetState().ClearOffloadingTask();
-                    MasterMetricManager::instance().inc_offload_failed(
-                        UuidToString(client_id));
-                    // Async: the next round would queue the key again at
-                    // once, for the store that just failed it. The key keeps
-                    // its rank, and a round that may drop ignores the wait.
-                    if (offload_async_) {
-                        accessor.GetState().DelayOffloadRetry(
-                            std::chrono::system_clock::now() +
-                            kOffloadNackBackoff);
-                    }
+            OffloadManager::AckResult ack;
+            {
+                std::shared_lock<std::shared_mutex> shared_lock(
+                    master_state_mutex_);
+                ack = offload_manager_.CompleteCopy(
+                    client_id, task_tenant, task.key, token,
+                    /*succeeded=*/false,
+                    offload_async_
+                        ? std::chrono::system_clock::now() + kOffloadNackBackoff
+                        : std::chrono::system_clock::time_point{});
+                if (ack.matched && ack.task_ended) {
+                    // Unpinned source: touch the write guard so
+                    // LeaseEvictionIndex re-files the key immediately.
+                    MetadataAccessorRW accessor(this, request_object_id);
+                    (void)accessor;
                 }
+            }
+            tracked_ended |= ack.tracked_ended;
+            if (ack.failed_weight_operation_id.has_value()) {
+                failed_weight_operation_ids.push_back(
+                    *ack.failed_weight_operation_id);
             }
             continue;
         }
@@ -9389,6 +9296,7 @@ auto MasterService::NotifyOffloadSuccess(
                         owner_session);
         bool handled_existing_object = false;
         bool added_new_local_disk_replica = false;
+        OffloadManager::DetachedSource released_detached;
         {
             std::shared_lock<std::shared_mutex> shared_lock(
                 master_state_mutex_);
@@ -9408,95 +9316,75 @@ auto MasterService::NotifyOffloadSuccess(
             const bool segment_mounted = !offload_config_.enable_offload ||
                                          HasMountedLocalDiskSegment(client_id);
             MetadataAccessorRW accessor(this, request_object_id);
-            if (accessor.Exists()) {
+            const auto ack = offload_manager_.CompleteCopy(
+                client_id, task_tenant, task.key, token, /*succeeded=*/true);
+            tracked_ended |= ack.tracked_ended;
+            released_detached = ack.released_detached;
+            if (accessor.Exists() && ack.matched) {
                 auto& obj_metadata = accessor.Get();
-                auto* offloading_task = accessor.GetState().offloading_task();
-                const bool ours =
-                    offloading_task && is_this_copy(*offloading_task);
-                if (ours && replica.type() != ReplicaType::LOCAL_DISK) {
+                if (replica.type() != ReplicaType::LOCAL_DISK) {
                     LOG(ERROR) << "Invalid replica type: " << replica.type()
                                << ". Expected ReplicaType::LOCAL_DISK.";
-                    // Async: this store's tracked entry went above
-                    // (CompleteOffload), and no reaper ends a tracked task
-                    // without one.
-                    if (offloading_task->token != 0 &&
-                        ends_task(*offloading_task)) {
-                        accessor.GetState().ClearOffloadingTask();
-                    }
                     batch_error = ErrorCode::INVALID_PARAMS;
                     break;
                 }
 
                 // Existing orphan objects can only bypass tenant registration
-                // for a master-admitted offload completion. Without this task
-                // marker, fall through to the regular registration check.
-                if (ours) {
-                    // Async: eviction's own copy (managed weights leave
-                    // memory only through their manager), and when it was
-                    // queued.
-                    const bool evict_copy = offloading_task->token != 0 &&
-                                            !(obj_metadata.IsGrouped() &&
-                                              weight_manager_.IsManagedGroup(
-                                                  obj_metadata.group_id));
-                    const auto queued_at = offloading_task->start_time;
-                    // A tracked copy still going to another store keeps the
-                    // task, and with it the source.
-                    const bool task_ended = ends_task(*offloading_task);
-                    if (task_ended) {
-                        accessor.GetState().ClearOffloadingTask();
-                    }
-
-                    if (!segment_mounted) {
-                        // The offload bookkeeping above still ran; only the
-                        // registration is refused.
-                        refused_unmounted = true;
-                    } else if (!obj_metadata.HasReplica(
-                                   &Replica::fn_is_local_disk_replica)) {
-                        std::vector<Replica> replicas;
-                        replicas.emplace_back(std::move(replica));
-                        obj_metadata.AddReplicas(std::move(replicas));
-                        SyncCacheTotalAccounting(obj_metadata);
-                        MasterMetricManager::instance().inc_offload_completed(
-                            UuidToString(client_id));
-                        added_new_local_disk_replica = true;
-                    } else {
-                        obj_metadata.VisitReplicas(
-                            [client_id](const Replica& rep) {
-                                return rep.type() == ReplicaType::LOCAL_DISK &&
-                                       rep.get_descriptor()
-                                               .get_local_disk_descriptor()
-                                               .client_id == client_id;
-                            },
-                            [&replica](Replica& rep) {
-                                rep.get_descriptor()
+                // for a master-admitted offload completion.
+                const bool evict_copy =
+                    ack.evict_copy &&
+                    !(obj_metadata.IsGrouped() &&
+                      weight_manager_.IsManagedGroup(obj_metadata.group_id));
+                if (!segment_mounted) {
+                    // The offload bookkeeping above still ran; only the
+                    // registration is refused.
+                    refused_unmounted = true;
+                } else if (!obj_metadata.HasReplica(
+                               &Replica::fn_is_local_disk_replica)) {
+                    std::vector<Replica> replicas;
+                    replicas.emplace_back(std::move(replica));
+                    obj_metadata.AddReplicas(std::move(replicas));
+                    SyncCacheTotalAccounting(obj_metadata);
+                    MasterMetricManager::instance().inc_offload_completed(
+                        UuidToString(client_id));
+                    added_new_local_disk_replica = true;
+                } else {
+                    obj_metadata.VisitReplicas(
+                        [client_id](const Replica& rep) {
+                            return rep.type() == ReplicaType::LOCAL_DISK &&
+                                   rep.get_descriptor()
+                                           .get_local_disk_descriptor()
+                                           .client_id == client_id;
+                        },
+                        [&replica](Replica& rep) {
+                            rep.get_descriptor()
+                                .get_local_disk_descriptor()
+                                .transport_endpoint =
+                                replica.get_descriptor()
                                     .get_local_disk_descriptor()
-                                    .transport_endpoint =
-                                    replica.get_descriptor()
-                                        .get_local_disk_descriptor()
-                                        .transport_endpoint;
-                                rep.get_descriptor()
-                                    .get_local_disk_descriptor()
-                                    .object_size =
-                                    replica.get_descriptor()
-                                        .get_local_disk_descriptor()
-                                        .object_size;
-                            });
-                    }
-                    // Under the key's lock, so the release that publishes
-                    // the KV delta reports the memory gone.
-                    if (offload_async_ && evict_copy && task_ended &&
-                        segment_mounted) {
-                        MasterMetricManager::instance()
-                            .observe_offload_evict_write_latency(
-                                MicrosSince(queued_at));
-                        freed_on_landing =
-                            memory_eviction_->FreeLandedOffloadSource(
-                                accessor, queued_at);
-                    }
-                    handled_existing_object = true;
+                                    .transport_endpoint;
+                            rep.get_descriptor()
+                                .get_local_disk_descriptor()
+                                .object_size = replica.get_descriptor()
+                                                   .get_local_disk_descriptor()
+                                                   .object_size;
+                        });
                 }
+                // Under the key's lock, so the release that publishes
+                // the KV delta reports the memory gone.
+                if (offload_async_ && evict_copy && ack.task_ended &&
+                    segment_mounted) {
+                    MasterMetricManager::instance()
+                        .observe_offload_evict_write_latency(
+                            MicrosSince(ack.queued_at));
+                    freed_on_landing =
+                        memory_eviction_->FreeLandedOffloadSource(
+                            accessor, ack.queued_at);
+                }
+                handled_existing_object = true;
             }
         }
+        released_detached.reset();
 
         if (!handled_existing_object && token != 0 && offload_async_) {
             // A copy the master no longer waits for: its object was removed
@@ -9569,84 +9457,6 @@ auto MasterService::NotifyOffloadSuccess(
     return {};
 }
 
-tl::expected<uint64_t, ErrorCode> MasterService::PushOffloadingQueue(
-    const ObjectIdentity& object_id, Replica& replica,
-    std::vector<UUID>* mirror_clients, const OffloadEnqueueOptions* tracked,
-    bool managed_weight) {
-    // A memory replica has one backing segment. PutEnd calls once per mirror.
-    const auto segment_names = replica.get_segment_names();
-    if (segment_names.size() != 1 || !segment_names.front()) {
-        return tl::make_unexpected(ErrorCode::UNABLE_OFFLOADING);
-    }
-    const auto& segment_name = *segment_names.front();
-    Replica::Descriptor source_descriptor;
-    if (!TryGetReadableReplicaDescriptor(replica, source_descriptor) ||
-        !source_descriptor.is_memory_replica()) {
-        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-    }
-    const auto source_session = replica.getClientSession();
-    if (!source_session) {
-        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-    }
-    const auto client_id =
-        segment_pool_.AcquireReadAccess().Catalog().FindOwnerClientId(
-            segment_name, RegionMedia::MEMORY);
-    if (!client_id) {
-        return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
-    }
-    // Callers hold the source object's key. Terminal cleanup must acquire the
-    // same key before it can remove the source or unregister the destination.
-    if (!source_session->IsServing()) {
-        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-    }
-    tl::expected<uint64_t, ErrorCode> queued;
-    {
-        auto read_access = segment_pool_.AcquireReadAccess();
-        if (read_access.Catalog().FindOwnerClientId(
-                segment_name, RegionMedia::MEMORY) != client_id ||
-            !TryGetReadableReplicaDescriptor(replica, source_descriptor)) {
-            return tl::make_unexpected(
-                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-        }
-        const int64_t size =
-            source_descriptor.get_memory_descriptor().buffer_descriptor.size_;
-        // Async: tracked in flight, and refused by a destination without
-        // room.
-        queued = local_ssd_task_dispatcher_.EnqueueOffload(
-            std::span<const UUID>(&*client_id, 1),
-            OffloadTaskItem{.tenant_id = object_id.tenant_id.value(),
-                            .key = object_id.user_key,
-                            .size = size,
-                            .token = {},
-                            .managed_weight = managed_weight},
-            tracked != nullptr
-                ? *tracked
-                : OffloadEnqueueOptions{
-                      .pending_limit = offload_config_.offloading_queue_limit});
-    }
-    if (!queued) {
-        const ErrorCode err = queued.error();
-        if (err == ErrorCode::SEGMENT_NOT_FOUND) {
-            return tl::make_unexpected(ErrorCode::UNABLE_OFFLOADING);
-        }
-        if (err == ErrorCode::KEYS_ULTRA_LIMIT) {
-            if (tracked != nullptr) {
-                MasterMetricManager::instance().inc_offload_evict_no_room();
-            } else {
-                MasterMetricManager::instance().inc_offload_enqueue_rejected(
-                    UuidToString(*client_id));
-            }
-        }
-        return tl::make_unexpected(err);
-    }
-    if (mirror_clients) {
-        mirror_clients->push_back(*client_id);
-    }
-    MasterMetricManager::instance().inc_offload_enqueued(
-        UuidToString(*client_id));
-    return *queued;
-}
-
 OffloadEnqueueOptions MasterService::TrackedOffloadOptions() const {
     return {.pending_limit = offload_config_.offloading_queue_limit,
             .track = true,
@@ -9654,28 +9464,6 @@ OffloadEnqueueOptions MasterService::TrackedOffloadOptions() const {
             .stall_window = std::chrono::milliseconds(0),
             .expires_at = std::chrono::system_clock::now() +
                           put_start_release_timeout_sec_};
-}
-
-bool MasterService::CancelQueuedOffloadTask(route::ObjectState& state,
-                                            const ObjectIdentity& object_id) {
-    auto* offloading_task = state.offloading_task();
-    if (!offloading_task) {
-        return true;
-    }
-    const auto& mirror_clients = offloading_task->mirror_clients;
-    if (mirror_clients.empty()) {
-        return false;
-    }
-
-    if (!local_ssd_task_dispatcher_.CancelOffloadsIfAllPending(
-            mirror_clients, object_id.tenant_id, object_id.user_key)) {
-        return false;
-    }
-
-    MasterMetricManager::instance().inc_offload_cancelled(
-        UuidToString(mirror_clients[0]));
-    state.ClearOffloadingTask();
-    return true;
 }
 
 // Promotion-on-hit
@@ -10905,29 +10693,6 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
         if (!accessor.IsPublished()) {
             continue;
         }
-        auto* task = accessor.GetState().offloading_task();
-        // Async: a tracked copy ends by its entry's deadline, the entry with
-        // it (EndExpiredOffloads). Ending the task alone here would leave
-        // the entry holding its owner's room and refusing the key's next
-        // copy.
-        if (!task || (offload_async_ && task->token != 0)) {
-            continue;
-        }
-        const auto ttl = task->start_time + put_start_release_timeout_sec_;
-        if (ttl > now) {
-            continue;
-        }
-        LOG(WARNING) << "Offloading task expired for key: " << key
-                     << " tenant=" << tenant_id;
-        accessor.GetState().ClearOffloadingTask();
-    }
-
-    for (const auto& key : keys) {
-        MetadataAccessorRW accessor(this, ObjectIdentity{tenant_id, key},
-                                    MetadataAccessorRW::AsIs{});
-        if (!accessor.IsPublished()) {
-            continue;
-        }
         auto& metadata = accessor.Get();
         auto* task = accessor.GetState().promotion_task();
         if (!task) {
@@ -11054,7 +10819,7 @@ MasterService::AsyncEvictionTick MasterService::RunAsyncEvictionTick(
         // it took: they hold its room, and once it stalls it gets none, so
         // every tick finds no room and runs no round to sweep them.
         std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-        EndExpiredOffloads(now);
+        ReapExpiredOffloads(now);
         swept.offloads = now;
     }
     return tick;
@@ -11068,37 +10833,11 @@ void MasterService::DiscardExpired(std::chrono::system_clock::time_point now) {
         });
     ReleaseExpiredDiscardedReplicas(now);
     aborted_piece_writes_.Prune(now);
-    EndExpiredOffloads(now);
+    ReapExpiredOffloads(now);
 }
 
-void MasterService::DetachOrCancelOffload(ObjectMetadata& metadata,
-                                          route::ObjectState& state,
-                                          const ObjectIdentity& object_id) {
-    OffloadingTask& task = *state.offloading_task();
-    // Still queued everywhere: no store reads the source.
-    if (task.mirror_clients.empty() ||
-        local_ssd_task_dispatcher_.CancelOffloadsIfAllPending(
-            task.mirror_clients, object_id.tenant_id, object_id.user_key)) {
-        if (!task.mirror_clients.empty()) {
-            MasterMetricManager::instance().inc_offload_cancelled(
-                UuidToString(task.mirror_clients[0]));
-        }
-        state.ClearOffloadingTask();
-        return;
-    }
-    if (task.token == 0) {
-        // An untracked copy: as without async.
-        state.ClearOffloadingTask();
-        local_ssd_task_dispatcher_.RemoveOffloadFromAll(object_id.tenant_id,
-                                                        object_id.user_key);
-        return;
-    }
-    // A store took the copy and may be reading the source: the source
-    // leaves the object, and the copies in flight hold it until each ends.
-    const ReplicaID source_id = task.source_id;
-    const uint64_t token = task.token;
-    const std::vector<UUID> clients = std::move(task.mirror_clients);
-    const auto expires_at = task.start_time + put_start_release_timeout_sec_;
+OffloadManager::DetachedSource MasterService::PopDetachedOffloadSource(
+    ObjectMetadata& metadata, ReplicaID source_id) {
     auto source = std::make_shared<std::vector<Replica>>(
         PopReplicasWithCacheTotalAccounting(
             metadata, [source_id](const Replica& replica) {
@@ -11107,59 +10846,33 @@ void MasterService::DetachOrCancelOffload(ObjectMetadata& metadata,
     // Out of the object as any removed replica: a dynamic replica it was is
     // forgotten (BatchReplicaClear may keep the rest of the object).
     dynamic_replication_.RecordReplicaRemoval(metadata, {source_id});
-    // Out of the object nothing evicts or moves the source, so its
-    // ReplicaPin goes with the task.
-    state.ClearOffloadingTask();
-    // A copy that ended meanwhile holds nothing; with none left the source
-    // goes here, under the key, as the rest of a torn-down object does.
-    const auto detached = local_ssd_task_dispatcher_.DetachOffloadSource(
-        clients, object_id.tenant_id, object_id.user_key, token,
-        std::move(source), expires_at);
-    if (detached.held_by > 0) {
-        MasterMetricManager::instance().inc_offload_evict_detached();
+    return source;
+}
+
+void MasterService::RefileEvictionKeys(
+    const std::vector<OffloadManager::EndedKey>& ended_keys) {
+    for (const auto& ended : ended_keys) {
+        MetadataAccessorRW accessor(this,
+                                    ObjectIdentity{ended.tenant_id, ended.key},
+                                    MetadataAccessorRW::AsIs{});
+        (void)accessor;
     }
 }
 
-void MasterService::EndOffloads(
-    const std::vector<LocalSsdTaskDispatcher::EndedOffload>& ended) {
-    if (ended.empty()) {
-        return;
-    }
-    for (const auto& offload : ended) {
-        MetadataAccessorRW accessor(
-            this, ObjectIdentity{offload.tenant_id, offload.key},
-            MetadataAccessorRW::AsIs{});
-        if (!accessor.IsPublished()) {
-            continue;
-        }
-        auto* task = accessor.GetState().offloading_task();
-        if (!task || task->token != offload.token) {
-            continue;
-        }
-        // Unpins the source (its ReplicaPin) with the last copy.
-        std::erase(task->mirror_clients, offload.client_id);
-        if (task->mirror_clients.empty()) {
-            accessor.GetState().ClearOffloadingTask();
-        }
-    }
-    VLOG(1) << "action=end_tracked_offloads, count=" << ended.size();
-    // Their owners have room again.
-    memory_eviction_->coordinator.NotifyAsyncProgress();
-}
-
-size_t MasterService::EndExpiredOffloads(
+size_t MasterService::ReapExpiredOffloads(
     std::chrono::system_clock::time_point now) {
-    if (!offload_async_) {
-        return 0;
+    const auto reaped = offload_manager_.ReapExpired(now);
+    if (!reaped.ended_keys.empty()) {
+        RefileEvictionKeys(reaped.ended_keys);
     }
-    // A source detached for one goes with it.
-    const auto expired = local_ssd_task_dispatcher_.ReapExpiredOffloads(now);
-    if (!expired.empty()) {
+    if (reaped.expired_count > 0 && offload_async_) {
         LOG(WARNING) << "action=offloads_expired_unreported, count="
-                     << expired.size();
+                     << reaped.expired_count;
     }
-    EndOffloads(expired);
-    return expired.size();
+    if (reaped.tracked_ended && offload_async_) {
+        memory_eviction_->coordinator.NotifyAsyncProgress();
+    }
+    return reaped.expired_count;
 }
 
 MasterService::BatchEvictResult MasterService::BatchEvict(
@@ -11181,7 +10894,7 @@ MasterService::BatchEvictResult MasterService::BatchEvict(
         });
     const uint64_t released_discarded = ReleaseExpiredDiscardedReplicas(now);
     aborted_piece_writes_.Prune(now);
-    const size_t expired_offloads = EndExpiredOffloads(now);
+    const size_t expired_offloads = ReapExpiredOffloads(now);
     eviction::ObjectGoal goal{.target_ratio = evict_ratio_target,
                               .min_ratio = evict_ratio_lowerbound};
     std::optional<eviction::OffloadingReclaimer::RunScope> offload_scope;
@@ -12498,7 +12211,8 @@ tl::expected<MasterService::DrainMove, ErrorCode> MasterService::PlanDrainMove(
     if ((!can_move_with_read_lease && !metadata.IsLeaseExpired()) ||
         !metadata.AllReplicas(&Replica::fn_is_completed) ||
         state.is_processing || state.replication_task() ||
-        state.offloading_task()) {
+        offload_manager_.HasActiveOffload(candidate.tenant_id,
+                                          candidate.object.key)) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
 

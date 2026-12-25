@@ -4,10 +4,12 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <limits>
 #include <memory>
 #include <set>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -81,17 +83,25 @@ class FakeReclaimer final : public eviction::Reclaimer {
     tl::expected<eviction::Effect, ErrorCode> Apply(
         metadata::Namespace& ns, const route::WriteGuard& hold,
         const eviction::Plan& plan, const eviction::Report&) override {
-        if (static_cast<int>(applies++) == fail_at) {
+        size_t apply_index = 0;
+        {
+            std::lock_guard lock(mu);
+            apply_index = applies++;
+        }
+        if (static_cast<int>(apply_index) == fail_at) {
             return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
         }
         if (on_apply) {
             on_apply(ns, hold.key());
         }
-        applied.push_back(hold.key());
+        {
+            std::lock_guard lock(mu);
+            applied.push_back(hold.key());
+        }
         ObjectMetadata& metadata = hold.metadata();
         eviction::Effect effect;
         effect.exhausted =
-            exhaust_at >= 0 && static_cast<int>(applies) > exhaust_at;
+            exhaust_at >= 0 && static_cast<int>(apply_index + 1) > exhaust_at;
         if (keep) {
             effect.outcome = Outcome::kKept;
             return effect;
@@ -107,17 +117,20 @@ class FakeReclaimer final : public eviction::Reclaimer {
 
     void TearDown(metadata::Namespace&,
                   const route::WriteGuard& hold) override {
-        torn_down.push_back(hold.key());
+        {
+            std::lock_guard lock(mu);
+            torn_down.push_back(hold.key());
+        }
         hold.TearDown();
     }
 
     int fail_at = -1;
     int exhaust_at = -1;
     bool keep = false;
-    // Whether it says it supports concurrent callbacks; it does not, but a
-    // test may need an evictor that would run in parallel.
+    // Whether it says it supports concurrent callbacks.
     bool parallel = false;
     std::function<void(metadata::Namespace&, const std::string&)> on_apply;
+    std::mutex mu;
     size_t applies = 0;
     std::vector<std::string> applied;
     std::vector<std::string> torn_down;
@@ -688,14 +701,37 @@ TEST_F(EvictorTest, AScopedRunStaysInItsNamespace) {
 // --- OffloadingReclaimer -----------------------------------------------------
 
 // Accepts the first `capacity` offloads from eligible sources, each with
-// `token`.
+// `token`, pinning the source replica just as OffloadManager does.
 class FakeOffloadQueue final : public eviction::OffloadQueue {
    public:
-    Pushed Push(const TenantId&, const std::string& key, Replica& source,
-                std::vector<UUID>* mirror_clients) override {
+    bool HasActiveOffload(const TenantId& tenant_id,
+                          std::string_view key) const override {
+        std::lock_guard lock(mu);
+        return active.contains(tenant_id.MakeScopedKey(key));
+    }
+
+    bool IsRetryDue(const TenantId& tenant_id, std::string_view key,
+                    Clock::time_point now) const override {
+        std::lock_guard lock(mu);
+        auto it = retry_after.find(tenant_id.MakeScopedKey(key));
+        return it == retry_after.end() || now >= it->second;
+    }
+
+    void DelayRetry(const TenantId& tenant_id, std::string_view key,
+                    Clock::time_point until) override {
+        std::lock_guard lock(mu);
+        retry_after[tenant_id.MakeScopedKey(key)] = until;
+    }
+
+    Pushed Push(const TenantId& tenant_id, const std::string& key,
+                Replica& source, Clock::time_point) override {
+        if (on_push) {
+            on_push(key);
+        }
+        std::lock_guard lock(mu);
         ++attempts;
         Pushed result;
-        if (source.id() == rejected_source) {
+        if (source.id() == rejected_source || rejected_keys.contains(key)) {
             result.result = Pushed::Result::kRejected;
             return result;
         }
@@ -703,24 +739,66 @@ class FakeOffloadQueue final : public eviction::OffloadQueue {
             result.result = refused_as;
             return result;
         }
+        const std::string scoped = tenant_id.MakeScopedKey(key);
+        if (active.contains(scoped)) {
+            result.result = Pushed::Result::kRejected;
+            return result;
+        }
         pushed.push_back(key);
-        mirror_clients->push_back(UUID{7, 7});
+        active.emplace(scoped, ActiveTask{source.id(), token, source.Pin()});
         result.result = Pushed::Result::kQueued;
         result.token = token;
         return result;
     }
 
     bool AllFull() const override {
+        std::lock_guard lock(mu);
         return report_all_full && pushed.size() >= capacity;
     }
 
+    struct ActiveTask {
+        ReplicaID source_id = 0;
+        uint64_t token = 0;
+        ReplicaPin pin;
+    };
+
+    std::optional<ReplicaID> ActiveSourceId(const TenantId& tenant_id,
+                                            std::string_view key) const {
+        std::lock_guard lock(mu);
+        auto it = active.find(tenant_id.MakeScopedKey(key));
+        if (it == active.end()) {
+            return std::nullopt;
+        }
+        return it->second.source_id;
+    }
+
+    std::optional<uint64_t> ActiveToken(const TenantId& tenant_id,
+                                        std::string_view key) const {
+        std::lock_guard lock(mu);
+        auto it = active.find(tenant_id.MakeScopedKey(key));
+        if (it == active.end()) {
+            return std::nullopt;
+        }
+        return it->second.token;
+    }
+
+    bool HasRetryDelay(const TenantId& tenant_id, std::string_view key) const {
+        std::lock_guard lock(mu);
+        return retry_after.contains(tenant_id.MakeScopedKey(key));
+    }
+
+    mutable std::mutex mu;
     size_t capacity = SIZE_MAX;
     std::optional<ReplicaID> rejected_source;
+    std::set<std::string> rejected_keys;
+    std::function<void(const std::string&)> on_push;
     Pushed::Result refused_as = Pushed::Result::kOwnerFull;
     bool report_all_full = false;
     uint64_t token = 0;
     size_t attempts = 0;
     std::vector<std::string> pushed;
+    std::unordered_map<std::string, ActiveTask> active;
+    std::unordered_map<std::string, Clock::time_point> retry_after;
 };
 
 class OffloadingReclaimerTest : public EvictorTest {
@@ -737,8 +815,8 @@ class OffloadingReclaimerTest : public EvictorTest {
         auto plan = policy_.Decide(candidate);
         EXPECT_TRUE(plan.has_value());
         auto effect = reclaimer.Apply(ns, *hold, *plan, so_far);
-        if (effect && hold->state().offloading_task()) {
-            offloading_source_ = hold->state().offloading_task()->source_id;
+        if (effect) {
+            offloading_source_ = queue_.ActiveSourceId(TenantId("a"), key);
         }
         return effect;
     }
@@ -845,30 +923,52 @@ TEST_F(OffloadingReclaimerTest, ARejectedOffloadKeepsTheObjectUnlessForced) {
 }
 
 TEST_F(OffloadingReclaimerTest, PastTheCapAForcedRunDropsWithoutOffload) {
-    Publish("a", "k", seconds(10));
-    eviction::Report so_far;
-    so_far.outcomes[static_cast<size_t>(Outcome::kOffloadQueued)] = 2;
+    Publish("a", "k1", seconds(12));
+    Publish("a", "k2", seconds(11));
+    Publish("a", "k3", seconds(10));
+    eviction::OffloadingReclaimer reclaimer(inner_, queue_,
+                                            {.cap = 2, .force_evict = true});
+    reclaimer.OnRunBegin();
+    metadata::Namespace& ns = namespaces_.GetOrCreate(TenantId("a"));
+    auto apply = [&](const std::string& key) {
+        auto hold = ns.objects.Write(key);
+        EXPECT_TRUE(hold.has_value());
+        auto plan = policy_.Decide(
+            eviction::Candidate{ns.View(*hold), Clock::now(), false});
+        EXPECT_TRUE(plan.has_value());
+        return reclaimer.Apply(ns, *hold, *plan, {});
+    };
 
-    auto effect = Apply("k", {.cap = 2, .force_evict = true}, so_far);
+    ASSERT_EQ(apply("k1")->outcome, Outcome::kOffloadQueued);
+    ASSERT_EQ(apply("k2")->outcome, Outcome::kOffloadQueued);
+    auto effect = apply("k3");
 
     ASSERT_TRUE(effect.has_value());
     EXPECT_EQ(effect->outcome, Outcome::kDropped);
     EXPECT_EQ(effect->reason, eviction::DropReason::kOffloadCap);
-    EXPECT_TRUE(queue_.pushed.empty());
+    EXPECT_EQ(queue_.pushed, (std::vector<std::string>{"k1", "k2"}));
 }
 
 // Async: each owner's room bounds the offloads in flight, not a run's cap.
 TEST_F(OffloadingReclaimerTest, AnAsyncRunIsNotCapped) {
-    Publish("a", "k", seconds(10));
-    eviction::Report so_far;
-    so_far.outcomes[static_cast<size_t>(Outcome::kOffloadQueued)] = 2;
-
-    auto effect =
-        Apply("k", {.cap = 2, .force_evict = true, .async = true}, so_far);
-
-    ASSERT_TRUE(effect.has_value());
-    EXPECT_EQ(effect->outcome, Outcome::kOffloadQueued);
-    EXPECT_EQ(queue_.pushed, std::vector<std::string>{"k"});
+    Publish("a", "k1", seconds(12));
+    Publish("a", "k2", seconds(11));
+    Publish("a", "k3", seconds(10));
+    eviction::OffloadingReclaimer reclaimer(
+        inner_, queue_, {.cap = 2, .force_evict = true, .async = true});
+    reclaimer.OnRunBegin();
+    metadata::Namespace& ns = namespaces_.GetOrCreate(TenantId("a"));
+    for (const char* key : {"k1", "k2", "k3"}) {
+        auto hold = ns.objects.Write(key);
+        ASSERT_TRUE(hold.has_value());
+        auto plan = policy_.Decide(
+            eviction::Candidate{ns.View(*hold), Clock::now(), false});
+        ASSERT_TRUE(plan.has_value());
+        auto effect = reclaimer.Apply(ns, *hold, *plan, {});
+        ASSERT_TRUE(effect.has_value());
+        EXPECT_EQ(effect->outcome, Outcome::kOffloadQueued);
+    }
+    EXPECT_EQ(queue_.pushed, (std::vector<std::string>{"k1", "k2", "k3"}));
 }
 
 // Async force_evict drops an object it cannot queue only under pressure.
@@ -896,12 +996,8 @@ TEST_F(OffloadingReclaimerTest, TheTaskCarriesTheCopyToken) {
 
     ASSERT_EQ(Apply("k", {.async = true})->outcome, Outcome::kOffloadQueued);
 
-    auto hold = namespaces_.GetOrCreate(TenantId("a")).objects.Write("k");
-    ASSERT_TRUE(hold.has_value());
-    ASSERT_NE(hold->state().offloading_task(), nullptr);
-    EXPECT_EQ(hold->state().offloading_task()->token, 42u);
-    EXPECT_EQ(hold->state().offloading_task()->mirror_clients,
-              std::vector<UUID>{UUID(7, 7)});
+    EXPECT_TRUE(queue_.HasActiveOffload(TenantId("a"), "k"));
+    EXPECT_EQ(queue_.ActiveToken(TenantId("a"), "k"), 42u);
 }
 
 // A destination that refuses for another reason than a full queue is not
@@ -917,11 +1013,7 @@ TEST_F(OffloadingReclaimerTest, ARefusedObjectWaitsBeforeItIsAskedAgain) {
     EXPECT_EQ(queue_.attempts, 1u);
     ASSERT_EQ(Apply("k", options)->outcome, Outcome::kKept);
     EXPECT_EQ(queue_.attempts, 1u);
-    {
-        auto hold = namespaces_.GetOrCreate(TenantId("a")).objects.Write("k");
-        ASSERT_TRUE(hold.has_value());
-        EXPECT_NE(hold->state().offload_retry_after, 0u);
-    }
+    EXPECT_TRUE(queue_.HasRetryDelay(TenantId("a"), "k"));
 
     auto dropped = Apply("k", options, {}, /*pressure=*/true);
     ASSERT_TRUE(dropped.has_value());
@@ -938,9 +1030,7 @@ TEST_F(OffloadingReclaimerTest, AFullDestinationLeavesNoWait) {
     ASSERT_EQ(Apply("k", {.async = true})->outcome, Outcome::kKept);
     ASSERT_EQ(Apply("k", {.async = true})->outcome, Outcome::kKept);
     EXPECT_EQ(queue_.attempts, 2u);
-    auto hold = namespaces_.GetOrCreate(TenantId("a")).objects.Write("k");
-    ASSERT_TRUE(hold.has_value());
-    EXPECT_EQ(hold->state().offload_retry_after, 0u);
+    EXPECT_FALSE(queue_.HasRetryDelay(TenantId("a"), "k"));
 }
 
 // A run that queues nothing new (RunScope with queueing off, as while
@@ -1096,32 +1186,227 @@ TEST_F(QueuedOffloadTest, UnderPressureAFullSetOfDestinationsDoesNotEndTheRun) {
     EXPECT_EQ(queue_.attempts, 4u);
 }
 
-// The OffloadingReclaimer keeps the run-wide state of its runs (the cap, the
-// pressure a RunScope sets) and does not support concurrent callbacks, so an
-// evictor with it runs serially whatever its worker count and however
-// parallel the policy and the reclaimer it wraps: count_queued and the kept
-// keys' rank hold as on the serial walk, for a tenant's run too.
-TEST_F(QueuedOffloadTest, AnOffloadingRunStaysSerialWithWorkers) {
+// OffloadingReclaimer forwards SupportsParallel() from its inner reclaimer:
+// a serial inner (such as OpLogReclaimer) stays serial, while a parallel inner
+// (such as ImmediateReclaimer) runs in parallel with exact atomic cap and
+// early-stop semantics.
+TEST_F(QueuedOffloadTest, SupportsParallelForwardsInnerReclaimer) {
     PublishFour();
     policy_.parallel = true;
-    inner_.parallel = true;
-    eviction::OffloadingReclaimer reclaimer(inner_, queue_, {.async = true});
-    EXPECT_FALSE(reclaimer.SupportsParallel());
-    eviction::Evictor evictor(namespaces_, policy_, reclaimer, {}, 4);
+    inner_.parallel = false;
+    eviction::OffloadingReclaimer serial_reclaimer(inner_, queue_,
+                                                   {.async = true});
+    EXPECT_FALSE(serial_reclaimer.SupportsParallel());
+    eviction::Evictor serial_evictor(namespaces_, policy_, serial_reclaimer, {},
+                                     4);
 
-    auto report = evictor.Run(
+    auto report = serial_evictor.Run(
         Scope::All(), ObjectGoal{.target_ratio = 0.5, .count_queued = true});
     EXPECT_EQ(report.workers, 1u);
     EXPECT_EQ(report.scan_waves, 0u);
     EXPECT_EQ(queue_.pushed, (std::vector<std::string>{"k0", "k1"}));
 
-    // A tenant's run, as EvictNamespaceMemory makes it.
-    report = evictor.Run(TenantId("a"),
-                         ByteGoal{.target_bytes = 256, .count_queued = true});
-    EXPECT_EQ(report.workers, 1u);
-    EXPECT_EQ(report.scan_waves, 0u);
-    EXPECT_EQ(queue_.pushed,
-              (std::vector<std::string>{"k0", "k1", "k2", "k3"}));
+    inner_.parallel = true;
+    eviction::OffloadingReclaimer parallel_reclaimer(inner_, queue_,
+                                                     {.async = true});
+    EXPECT_TRUE(parallel_reclaimer.SupportsParallel());
+}
+
+TEST_F(QueuedOffloadTest, ParallelOffloadingEnforcesBoundedCapAcrossWorkers) {
+    constexpr int kKeys = 200;
+    constexpr long kCap = 25;
+    constexpr uint32_t kWorkers = 4;
+    for (int i = 0; i < kKeys; ++i) {
+        Publish("a", "k" + std::to_string(i), seconds(kKeys + 10 - i));
+    }
+    policy_.parallel = true;
+    inner_.parallel = true;
+    eviction::OffloadingReclaimer reclaimer(
+        inner_, queue_, {.cap = kCap, .force_evict = true, .async = false});
+    ASSERT_TRUE(reclaimer.SupportsParallel());
+    eviction::Evictor evictor(namespaces_, policy_, reclaimer, {}, kWorkers);
+
+    const auto report =
+        evictor.Run(Scope::All(), ObjectGoal{.target_ratio = 1.0});
+    // Post-push confirmed cap counter: at least kCap queued, at most
+    // kWorkers - 1 concurrent in-flight overshoot (matching
+    // Evictor::RunRanges); remaining objects drop past cap.
+    const size_t queued = report.Count(Outcome::kOffloadQueued);
+    EXPECT_GE(queued, static_cast<size_t>(kCap));
+    EXPECT_LE(queued, static_cast<size_t>(kCap + kWorkers - 1));
+    EXPECT_EQ(queue_.pushed.size(), queued);
+    EXPECT_EQ(report.evicted_objects, static_cast<size_t>(kKeys) - queued);
+    EXPECT_FALSE(report.exhausted);
+}
+
+// A worker whose Push fails must not cause a concurrent worker to falsely drop
+// an offloadable object (force_evict=true) or prematurely exhaust the run
+// (force_evict=false) when cap=1.
+TEST_F(QueuedOffloadTest,
+       ParallelFailedPushDoesNotFalseDropOrPrematurelyAbort) {
+    for (const bool force_evict : {true, false}) {
+        SCOPED_TRACE(force_evict ? "force_evict=true" : "force_evict=false");
+        const std::string bad_key = force_evict ? "bad_f" : "bad_nf";
+        const std::string good_key = force_evict ? "good_f" : "good_nf";
+        Publish("a", bad_key, seconds(20));
+        Publish("a", good_key, seconds(10));
+
+        queue_.pushed.clear();
+        queue_.active.clear();
+        queue_.rejected_keys = {bad_key};
+
+        std::promise<void> bad_in_push;
+        std::promise<void> release_bad;
+        auto release_future = release_bad.get_future().share();
+        queue_.on_push = [&](const std::string& key) {
+            if (key == bad_key) {
+                bad_in_push.set_value();
+                release_future.wait();
+            }
+        };
+
+        eviction::OffloadingReclaimer reclaimer(
+            inner_, queue_,
+            {.cap = 1, .force_evict = force_evict, .async = false});
+        reclaimer.OnRunBegin();
+
+        metadata::Namespace& ns = namespaces_.GetOrCreate(TenantId("a"));
+        auto make_plan = [](const ObjectMetadata& meta) {
+            eviction::Plan plan;
+            for (const auto& r : meta.GetAllReplicas()) {
+                plan.release.push_back(r.id());
+            }
+            return plan;
+        };
+
+        tl::expected<eviction::Effect, ErrorCode> bad_effect;
+        std::thread worker_a([&] {
+            auto hold = ns.objects.Write(bad_key);
+            ASSERT_TRUE(hold);
+            bad_effect =
+                reclaimer.Apply(ns, *hold, make_plan(hold->metadata()), {});
+        });
+
+        // Wait until worker A is mid-Push on `bad_key`, then run worker B on
+        // `good_key`: with confirmed post-push cap counting, worker B must
+        // queue `good_key` rather than dropping or stopping early.
+        bad_in_push.get_future().wait();
+        tl::expected<eviction::Effect, ErrorCode> good_effect;
+        {
+            auto hold = ns.objects.Write(good_key);
+            ASSERT_TRUE(hold);
+            good_effect =
+                reclaimer.Apply(ns, *hold, make_plan(hold->metadata()), {});
+        }
+        release_bad.set_value();
+        worker_a.join();
+        queue_.on_push = nullptr;
+
+        ASSERT_TRUE(good_effect.has_value());
+        EXPECT_EQ(good_effect->outcome, Outcome::kOffloadQueued);
+        EXPECT_EQ(queue_.pushed, (std::vector<std::string>{good_key}));
+        EXPECT_FALSE(good_effect->exhausted);
+        ASSERT_TRUE(bad_effect.has_value());
+        if (force_evict) {
+            EXPECT_EQ(bad_effect->reason,
+                      eviction::DropReason::kOffloadRejected);
+        } else {
+            EXPECT_EQ(bad_effect->outcome, Outcome::kKept);
+        }
+    }
+}
+
+// Under sync non-forced mode, when AllFull() is true, OffloadingReclaimer stops
+// issuing new Push() calls for the rest of the run, but must NOT set
+// exhausted=true: already-on-disk keys behind memory-only keys must still be
+// reclaimed since sync NotifyOffloadSuccess does not free memory on landing.
+TEST_F(QueuedOffloadTest,
+       SyncNonForcedStopsQueueingWhenAllFullButFreesOnDiskKeys) {
+    constexpr int kMemOnly = 300;
+    constexpr int kOnDisk = 10;
+    for (int i = 0; i < kMemOnly; ++i) {
+        Publish("a", "mem_" + std::to_string(i), seconds(1000 - i));
+    }
+    for (int i = 0; i < kOnDisk; ++i) {
+        const std::string key = "disk_" + std::to_string(i);
+        Publish("a", key, seconds(200 - i));
+        auto hold = namespaces_.GetOrCreate(TenantId("a")).objects.Write(key);
+        ASSERT_TRUE(hold);
+        std::vector<Replica> disk;
+        disk.emplace_back(UUID{9, 9}, 64, "ssd://host",
+                          ReplicaStatus::COMPLETE);
+        hold->metadata().AddReplicas(std::move(disk));
+    }
+    queue_.capacity = 0;
+    queue_.report_all_full = true;
+    queue_.refused_as = eviction::OffloadQueue::Pushed::Result::kOwnerFull;
+
+    const auto report =
+        RunOffloading(ObjectGoal{.target_ratio = 1.0},
+                      {.cap = 1000, .force_evict = false, .async = false});
+    EXPECT_FALSE(report.exhausted);
+    EXPECT_EQ(queue_.attempts, 1u);
+    EXPECT_EQ(report.Count(Outcome::kOffloadQueued), 0u);
+    EXPECT_EQ(report.evicted_objects, static_cast<size_t>(kOnDisk));
+}
+
+// Under sync non-forced mode (both when some destinations still have room and
+// when all destinations are full/disabled), memory-only keys ahead of
+// already-on-disk keys must never starve DRAM reclamation, including in
+// parallel runs.
+TEST_F(QueuedOffloadTest, SyncNonForcedDoesNotStarveBehindHostWithoutSsd) {
+    for (const bool all_full : {false, true}) {
+        SCOPED_TRACE(all_full ? "all_full=true" : "all_full=false");
+        constexpr int kRejected = 300;
+        constexpr int kOffloadable = 10;
+        constexpr int kOnDisk = 10;
+        const std::string pfx = all_full ? "af_" : "na_";
+
+        queue_.pushed.clear();
+        queue_.active.clear();
+        queue_.rejected_keys.clear();
+        queue_.attempts = 0;
+        queue_.capacity = all_full ? 0 : SIZE_MAX;
+        queue_.report_all_full = all_full;
+
+        for (int i = 0; i < kRejected; ++i) {
+            const std::string key = pfx + "no_ssd_" + std::to_string(i);
+            Publish("a", key, seconds(1000 - i));
+            queue_.rejected_keys.insert(key);
+        }
+        for (int i = 0; i < kOffloadable; ++i) {
+            Publish("a", pfx + "ok_" + std::to_string(i), seconds(500 - i));
+        }
+        for (int i = 0; i < kOnDisk; ++i) {
+            const std::string key = pfx + "disk_" + std::to_string(i);
+            Publish("a", key, seconds(200 - i));
+            auto hold =
+                namespaces_.GetOrCreate(TenantId("a")).objects.Write(key);
+            ASSERT_TRUE(hold);
+            std::vector<Replica> disk;
+            disk.emplace_back(UUID{9, 9}, 64, "ssd://host",
+                              ReplicaStatus::COMPLETE);
+            hold->metadata().AddReplicas(std::move(disk));
+        }
+
+        policy_.parallel = true;
+        inner_.parallel = true;
+        eviction::OffloadingReclaimer reclaimer(
+            inner_, queue_, {.cap = 5, .force_evict = false, .async = false});
+        eviction::Evictor evictor(namespaces_, policy_, reclaimer, {}, 4);
+        const auto report =
+            evictor.Run(Scope::All(), ObjectGoal{.target_ratio = 1.0});
+        EXPECT_FALSE(report.exhausted);
+        EXPECT_EQ(report.evicted_objects, static_cast<size_t>(kOnDisk));
+        if (!all_full) {
+            // Sync non-forced does not apply `cap` (matching main): all
+            // offloadable keys queue even though cap=5.
+            EXPECT_EQ(report.Count(Outcome::kOffloadQueued),
+                      static_cast<size_t>(kOffloadable));
+        } else {
+            EXPECT_EQ(report.Count(Outcome::kOffloadQueued), 0u);
+        }
+    }
 }
 
 // --- Report observers --------------------------------------------------------

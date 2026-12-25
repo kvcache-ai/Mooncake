@@ -1,9 +1,7 @@
 #include "eviction/offloading_reclaimer.h"
 
+#include <algorithm>
 #include <utility>
-
-#include "metadata/object_state.h"
-#include "object_runtime_state.h"
 
 namespace mooncake {
 namespace eviction {
@@ -13,31 +11,51 @@ tl::expected<Effect, ErrorCode> OffloadingReclaimer::Apply(
     const Report& so_far) {
     ObjectMetadata& metadata = hold.metadata();
     // A local-disk replica whose removal awaits durability no longer keeps
-    // the data, so it does not spare the object its offload.
-    if (metadata.HasReplica([](const Replica& replica) {
-            return replica.is_local_disk_replica() && replica.is_completed();
-        })) {
+    // the data, so it does not spare the object its offload. Also check
+    // whether any memory replica is pinned: every active offload holds a
+    // ReplicaPin on its source, so unpinned objects skip OffloadQueue lookup.
+    bool has_local_disk = false;
+    bool has_pinned_memory = false;
+    for (const Replica& replica : metadata.GetAllReplicas()) {
+        if (replica.is_local_disk_replica() && replica.is_completed()) {
+            has_local_disk = true;
+            break;
+        }
+        if (replica.is_memory_replica() && replica.get_refcnt() > 0) {
+            has_pinned_memory = true;
+        }
+    }
+    if (has_local_disk) {
         return inner_.Apply(ns, hold, plan, so_far);
     }
     // The replica an offload in flight pinned keeps the data until it lands.
-    if (hold.state().offloading_task()) {
+    if (has_pinned_memory && queue_.HasActiveOffload(ns.id(), hold.key())) {
         return inner_.Apply(ns, hold, plan, so_far);
     }
-    if (!options_.async && options_.force_evict &&
-        static_cast<long>(so_far.Count(Outcome::kOffloadQueued)) >=
-            options_.cap) {
-        return WithoutOffload(ns, hold, plan, so_far, DropReason::kOffloadCap);
+
+    if (!options_.async && options_.force_evict) {
+        const long already_queued =
+            std::max(run_queued_.load(std::memory_order_relaxed),
+                     static_cast<long>(so_far.Count(Outcome::kOffloadQueued)));
+        if (already_queued >= options_.cap) {
+            return WithoutOffload(ns, hold, plan, so_far,
+                                  DropReason::kOffloadCap);
+        }
     }
+    if (!options_.async && !options_.force_evict &&
+        stop_queueing_.load(std::memory_order_relaxed)) {
+        return Effect{};
+    }
+
     const bool pressure =
         options_.async && pressure_.load(std::memory_order_relaxed);
     // Drop what cannot be queued: always with force_evict, but async only
     // under pressure.
     const bool may_drop = options_.force_evict && (!options_.async || pressure);
-    route::ObjectState& state = hold.state();
     const Clock::time_point now = Clock::now();
     // A copy of this object failed or could not be queued a moment ago, or
     // the run queues nothing new.
-    if (options_.async && (!state.OffloadRetryDue(now) ||
+    if (options_.async && (!queue_.IsRetryDue(ns.id(), hold.key(), now) ||
                            !queueing_.load(std::memory_order_relaxed))) {
         if (may_drop) {
             return WithoutOffload(ns, hold, plan, so_far,
@@ -53,24 +71,17 @@ tl::expected<Effect, ErrorCode> OffloadingReclaimer::Apply(
         if (source == nullptr) {
             continue;
         }
-        std::vector<UUID> mirror_clients;
         OffloadQueue::Pushed pushed =
-            queue_.Push(ns.id(), hold.key(), *source, &mirror_clients);
+            queue_.Push(ns.id(), hold.key(), *source, now);
         if (!pushed.queued()) {
             (pushed.result == OffloadQueue::Pushed::Result::kOwnerFull
                  ? owner_full
                  : rejected) = true;
             continue;
         }
-        state.offload_retry_after = 0;
-        state.EmplaceOffloadingTask(OffloadingTask{
-            .source_id = id,
-            .start_time = now,
-            .mirror_clients = std::move(mirror_clients),
-            .source_pin = source->Pin(),
-            .weight_operation_id = std::nullopt,
-            .token = pushed.token,
-        });
+        if (!options_.async && options_.force_evict) {
+            run_queued_.fetch_add(1, std::memory_order_relaxed);
+        }
 
         Plan rest;
         for (const ReplicaID other : plan.release) {
@@ -98,11 +109,17 @@ tl::expected<Effect, ErrorCode> OffloadingReclaimer::Apply(
         // (no disk, not serving) is not asked again for a while. A full one
         // is: the key keeps its place for the room that frees up next.
         if (rejected) {
-            state.DelayOffloadRetry(now + kRetryBackoff);
+            queue_.DelayRetry(ns.id(), hold.key(), now + kRetryBackoff);
         }
         // Every destination full and no pressure to free anything else:
         // nothing later in this run can be queued.
         kept.exhausted = owner_full && !pressure && queue_.AllFull();
+    } else if ((owner_full || rejected) && queue_.AllFull()) {
+        // Sync non-forced: stop queueing new offloads for the rest of this
+        // run, but do NOT set exhausted=true so the Evictor keeps walking and
+        // freeing memory of keys that already have completed LOCAL_DISK
+        // replicas (sync NotifyOffloadSuccess does not free memory on landing).
+        stop_queueing_.store(true, std::memory_order_relaxed);
     }
     return kept;
 }
