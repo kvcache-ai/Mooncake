@@ -905,39 +905,33 @@ mod state_store_tests {
 
     #[test]
     fn clock_scan_allows_updates_but_excludes_other_pickers() {
-        use std::sync::mpsc::sync_channel;
-
         let tracker = HotReplicaTracker::default();
         let runtime = test_runtime();
         let route = test_route("hot", &runtime);
         tracker.track_route(&route, &runtime);
         tracker.mark_hot_keys(std::slice::from_ref(&route.key));
-        tracker
-            .clock
-            .lock()
-            .entries
-            .resize_with(16 * HotReplicaTracker::CLOCK_SCAN_CHUNK, || None);
-        let (tx, rx) = sync_channel(0);
-        let mut start = Some(tx);
+
+        let handoff = Arc::new(parking_lot::Condvar::new());
+        let notify = handoff.clone();
         *tracker.before_handoff.lock() = Some(Box::new(move |_| {
-            if let Some(tx) = start.take() {
-                tx.send(()).unwrap();
-            }
-            std::thread::yield_now();
+            notify.notify_one();
         }));
 
         std::thread::scope(|scope| {
-            let tracker_ref = &tracker;
-            let update = scope.spawn(move || {
-                rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
-                let mut clock = tracker_ref.clock.lock();
-                assert!(tracker_ref.selection.try_lock().is_none());
-                clock.mark_hot_keys(&[route.key]);
-            });
-            assert!(tracker
-                .pick_victim(None, ColdTierEvictionPriorityPolicy::Clock, 0)
-                .is_some());
-            update.join().unwrap();
+            // Hold clock until wait_for queues us. Notifying while the picker
+            // holds clock requeues us on that mutex before its first bump.
+            let mut clock = tracker.clock.lock();
+            clock
+                .entries
+                .resize_with(HotReplicaTracker::CLOCK_SCAN_CHUNK + 1, || None);
+            let picker =
+                scope.spawn(|| tracker.pick_victim(None, ColdTierEvictionPriorityPolicy::Clock, 0));
+            let wait = handoff.wait_for(&mut clock, std::time::Duration::from_secs(5));
+            assert!(!wait.timed_out(), "picker did not reach the clock handoff");
+            assert!(tracker.selection.try_lock().is_none());
+            clock.mark_hot_keys(&[route.key]);
+            drop(clock);
+            assert!(picker.join().unwrap().is_some());
         });
     }
 
