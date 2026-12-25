@@ -323,14 +323,15 @@ bool LocalCopyEngine::drainStreamsLocked() {
     return synced == count;
 }
 
-void LocalCopyEngine::failAndRecreateLocked(
-    void* failed_req, bool use_ubdma, std::vector<void*>* failed_handles) {
+std::vector<void*> LocalCopyEngine::failAndRecreateLocked(void* failed_req,
+                                                          bool use_ubdma) {
     if (use_ubdma) {
         ubdma_engine_->ResetOnError();
     } else if (!drainStreamsLocked()) {
         destroyStreamsLocked();
     }
-    if (failed_handles) failed_handles->reserve(groups_.size());
+    std::vector<void*> handles;
+    handles.reserve(groups_.size());
     for (auto& [handle, group] : groups_) {
         if (group->use_ubdma != use_ubdma) continue;
         // The host flag follows the record on each participating ACL stream.
@@ -339,8 +340,9 @@ void LocalCopyEngine::failAndRecreateLocked(
             continue;
         }
         group->failed = true;
-        if (failed_handles) failed_handles->push_back(handle);
+        handles.push_back(handle);
     }
+    return handles;
 }
 
 std::vector<void*> LocalCopyEngine::failAndRecreate(void* failed_req) {
@@ -350,9 +352,7 @@ std::vector<void*> LocalCopyEngine::failAndRecreate(void* failed_req) {
     // A previous reset already failed this group. Leave newer requests alone.
     if (it->second->failed) return {failed_req};
     ContextGuard guard(context_);
-    std::vector<void*> handles;
-    failAndRecreateLocked(failed_req, it->second->use_ubdma, &handles);
-    return handles;
+    return failAndRecreateLocked(failed_req, it->second->use_ubdma);
 }
 
 Status LocalCopyEngine::submit(bool write, const std::vector<HixlOpDesc>& ops,
@@ -434,8 +434,8 @@ Status LocalCopyEngine::submit(bool write, const std::vector<HixlOpDesc>& ops,
                     return Status::OK();
                 }
                 if (ures == UbDmaSubmitResult::kFailed) {
-                    failAndRecreateLocked(nullptr, /*use_ubdma=*/true,
-                                          &failed_handles);
+                    failed_handles =
+                        failAndRecreateLocked(nullptr, /*use_ubdma=*/true);
                     return Status::InternalError(
                         "UB DMA submit failed" LOC_MARK);
                 }
@@ -500,7 +500,7 @@ Status LocalCopyEngine::submit(bool write, const std::vector<HixlOpDesc>& ops,
 
     if (!issueGroupLocked(stream_count, issue_stream)) {
         // Drain queued writes before releasing this unpublished group's flags.
-        failAndRecreateLocked(nullptr, /*use_ubdma=*/false, &failed_handles);
+        failed_handles = failAndRecreateLocked(nullptr, /*use_ubdma=*/false);
         freeHostFlags(*group);
         recycleGroupLocked(std::move(group));
         return Status::InternalError("ACL copy submission failed" LOC_MARK);
@@ -590,7 +590,7 @@ TransferStatusEnum LocalCopyEngine::poll(void* req) {
         }
         if (pr == UbDmaPollResult::kFailed) {
             ContextGuard guard(context_);
-            failAndRecreateLocked(req, /*use_ubdma=*/true, nullptr);
+            failAndRecreateLocked(req, /*use_ubdma=*/true);
             return TransferStatusEnum::FAILED;
         }
         return TransferStatusEnum::PENDING;

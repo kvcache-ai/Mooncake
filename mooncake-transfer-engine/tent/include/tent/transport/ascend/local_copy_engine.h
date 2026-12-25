@@ -109,8 +109,7 @@ class LocalCopyEngine {
     // True only when the streams are safe to reuse. A timeout with
     // outstanding records disables further submissions.
     bool drainStreamsLocked();
-    void failAndRecreateLocked(void* failed_req, bool use_ubdma,
-                               std::vector<void*>* failed_handles);
+    std::vector<void*> failAndRecreateLocked(void* failed_req, bool use_ubdma);
     static aclrtMemcpyKind memcpyKind(void* src, void* dst);
 
     mutable std::mutex mutex_;
