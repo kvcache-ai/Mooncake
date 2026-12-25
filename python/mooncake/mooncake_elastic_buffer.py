@@ -1,7 +1,7 @@
 import os
 import socket
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, List, Optional, Sequence, Tuple, Union
 
@@ -416,36 +416,6 @@ class _PreparedMembership:
     old_collectives: TCPStoreCollectives
     candidate: Optional[Any]
     consumed: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class ExpertLayout:
-    """One layer's contiguous, evenly sharded experts for a single membership."""
-
-    buffer: "ElasticBuffer"
-    num_experts: int
-    num_ranks: int
-    generation: Optional[Tuple[int, ...]]
-    _key: object = field(default_factory=object, init=False, repr=False)
-
-    def _checked_buffer(self, handle: Optional[EPHandle]) -> "ElasticBuffer":
-        buf = self.buffer
-        if self.generation != buf._generation or self.num_ranks != buf.num_ranks:
-            raise RuntimeError("Expert layout is stale; rebind after scaling")
-        if handle is not None and getattr(handle, "_layout_key", None) is not self._key:
-            raise ValueError("EPHandle belongs to another expert layout")
-        return buf
-
-    def dispatch(self, x, topk_idx=None, topk_weights=None, *, handle=None, **kwargs):
-        buf = self._checked_buffer(handle)
-        if handle is not None:
-            return buf.dispatch(x, topk_idx, topk_weights, handle=handle, **kwargs)
-        result = buf.dispatch(x, topk_idx, topk_weights, self.num_experts, **kwargs)
-        result[3]._layout_key = self._key
-        return result
-
-    def combine(self, x, handle, *args, **kwargs):
-        return self._checked_buffer(handle).combine(x, handle, *args, **kwargs)
 
 
 class ElasticBuffer:
@@ -2355,11 +2325,6 @@ class ElasticBuffer:
             )
         return num_experts
 
-    def bind_layout(self, num_experts: int) -> ExpertLayout:
-        """Bind once per MoE layer. Rebind after scaling or redistributing experts."""
-        num_experts = self._require_num_experts(num_experts)
-        return ExpertLayout(self, num_experts, self.num_ranks, self._generation)
-
     def dispatch(
         self,
         x: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
@@ -2805,4 +2770,4 @@ class ElasticBuffer:
         )
 
 
-__all__ = ["ElasticBuffer", "EPHandle", "EventOverlap", "ExpertLayout"]
+__all__ = ["ElasticBuffer", "EPHandle", "EventOverlap"]
