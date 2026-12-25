@@ -60,8 +60,17 @@ DEFINE_int32(warmup_ms, 1000,
 DEFINE_bool(cold_path, false,
             "Time engine init, buffer allocation and registration, segment "
             "open, the first transfers and unregistration once, print them "
-            "as one [cold] line per process and exit. Uses one thread and "
-            "the start block and batch sizes.");
+            "as one [cold] line per process and exit. Uses the start block "
+            "and batch sizes and one thread, or one thread per target when "
+            "--target_seg_name lists several.");
+DEFINE_int32(cold_connected_targets, 0,
+             "With --cold_path and several targets: connect to the first N "
+             "targets beforehand and report their transfer latency before and "
+             "while the others connect (0 connects to all targets at once).");
+DEFINE_uint64(cold_start_at_ms, 0,
+              "With --cold_path: wait until this Unix time in milliseconds "
+              "before the first transfers, so that several initiator "
+              "processes connect at the same time (0 does not wait).");
 DEFINE_int32(start_num_threads, 1,
              "Start number of concurrent worker threads.");
 DEFINE_int32(max_num_threads, 1,
@@ -194,6 +203,8 @@ size_t XferBenchConfig::max_batch_size = 0;
 int XferBenchConfig::duration = 0;
 int XferBenchConfig::warmup_ms = 1000;
 bool XferBenchConfig::cold_path = false;
+int XferBenchConfig::cold_connected_targets = 0;
+uint64_t XferBenchConfig::cold_start_at_ms = 0;
 int XferBenchConfig::max_num_threads = 0;
 int XferBenchConfig::start_num_threads = 0;
 size_t XferBenchConfig::target_offset = 0;
@@ -312,6 +323,8 @@ void XferBenchConfig::loadFromFlags() {
     duration = FLAGS_duration;
     warmup_ms = FLAGS_warmup_ms;
     cold_path = FLAGS_cold_path;
+    cold_connected_targets = FLAGS_cold_connected_targets;
+    cold_start_at_ms = FLAGS_cold_start_at_ms;
 
     metadata_type = FLAGS_metadata_type;
     metadata_url_list = FLAGS_metadata_url_list;

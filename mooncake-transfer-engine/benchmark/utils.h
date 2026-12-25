@@ -96,6 +96,8 @@ struct XferBenchConfig {
     static int duration;
     static int warmup_ms;
     static bool cold_path;
+    static int cold_connected_targets;
+    static uint64_t cold_start_at_ms;
     static int max_num_threads;
     static int start_num_threads;
     static size_t target_offset;
@@ -186,6 +188,8 @@ struct XferMetricStats {
     }
 
     size_t count() const { return samples.size(); }
+
+    const std::vector<double>& values() const { return samples; }
 
    private:
     const std::vector<double>& sortedSamples() const;

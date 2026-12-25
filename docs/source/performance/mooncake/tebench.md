@@ -369,8 +369,9 @@ one-off costs of a process once and prints them as a single `[cold]` line:
 | `first_minus_steady_us` | `first_us` minus `steady_p50_us`, the one-off cost of the first transfer |
 | `unregister_us`, `free_us` | Unregistering and freeing the buffers when the process exits. With Classic TE shared-memory buffers, `freeSharedMemory` does both, so `unregister_us` is 0 and `free_us` includes unregistration |
 
-The initiator uses one thread and `--start_block_size` and
-`--start_batch_size`, and requires `--op_type=read` or `write` and a positive
+With a single target, the initiator uses one thread. Section 4.6 covers several
+targets. The initiator uses `--start_block_size` and `--start_batch_size`, and
+requires `--op_type=read` or `write` and a positive
 `--duration`. It rejects `--check_consistency`, `--target_access=random`, QoS
 and workload classes, `--deadline_us`, `--deadline_tight_threads`,
 `--request_interval_us`, `--tent_intent_type`, `--result_output_jsonl` and
@@ -386,6 +387,63 @@ submit and wait.
 ./tebench --target_seg_name=<SEG> --backend=tent --op_type=write \
   --total_buffer_size=1073741824 --cold_path
 ```
+
+### 4.6 Connecting to Many Peers at Once
+
+`--cold_path` with several targets in `--target_seg_name` measures how long it
+takes to connect to all of them at the same time. The initiator uses one thread
+per target, and every thread makes its first transfer at once. The `[cold]` line
+then has these fields in place of the single-target transfer fields:
+
+| Field | Meaning |
+| ----- | ------- |
+| `connecting_targets`, `failed_targets` | Targets connected to at the same time, and how many of their first transfers failed |
+| `connect_all_us` | Time until the last first transfer finished, whether it succeeded or failed |
+| `first_p50_us`, `first_p99_us`, `first_max_us` | Distribution of the successful first transfers over the targets |
+| `connected_targets` | Value of `--cold_connected_targets`; this field and the next two rows appear only when it is set |
+| `connected_before_p50_us`, `..._p99_us`, `..._max_us` | Transfer latency to the already connected targets before the others connect, over `--duration` seconds after `--warmup_ms` |
+| `connected_during_p50_us`, `..._p99_us`, `..._max_us` | The same while the others connect |
+
+A failed target does not stop the others. The line is still printed, and the
+initiator exits with an error. The connections stay open and idle for
+`--duration` seconds before the initiator exits.
+
+**One initiator, many targets**
+
+```bash
+./tebench --target_seg_name=<SEG_A>,<SEG_B>,<SEG_C> --backend=tent \
+  --op_type=write --cold_path
+```
+
+**Effect on connected peers.** `--cold_connected_targets=<N>` connects to the
+first `N` targets beforehand and keeps transferring to them while the others
+connect. `N` must be smaller than the number of targets.
+
+```bash
+./tebench --target_seg_name=<SEG_A>,<SEG_B>,<SEG_C> --backend=tent \
+  --op_type=write --cold_path --cold_connected_targets=1
+```
+
+**Many initiators, one target.** Give every initiator the same
+`--cold_start_at_ms`, a Unix time in milliseconds. Each one sets itself up, waits
+for that time and then connects. It reports the fields above even with a single
+target. Choose a time late enough for every initiator to be ready: one that is
+not ready in time exits with an error. With `--cold_connected_targets`, getting
+ready also takes `--warmup_ms` plus `--duration`. Initiators on different hosts need
+synchronized clocks. `--duration` must be longer than connecting takes, so that
+no initiator closes its connection while others are still connecting.
+
+```bash
+START=$(( $(date +%s%3N) + 5000 ))
+for i in $(seq 16); do
+  ./tebench --target_seg_name=<SEG> --backend=tent --op_type=write \
+    --total_buffer_size=16777216 --cold_path --cold_start_at_ms=$START &
+done
+wait
+```
+
+Every thread polls for its own completion, so use a machine with more free cores
+than targets, or the result includes waiting for a core.
 
 ## 5. Runtime Configuration
 
