@@ -2245,9 +2245,46 @@ tl::expected<void, ErrorCode> BucketStorageBackend::BatchLoadSpans(
     return ReadBucketValues(spans, false);
 }
 
+std::optional<tl::expected<void, ErrorCode>>
+BucketStorageBackend::TryBatchLoadDirect(
+    std::unordered_map<std::string, Slice>& batch_object) {
+#ifndef USE_URING
+    (void)batch_object;
+    return std::nullopt;
+#else
+    // Buffered POSIX reads benefit from PackedRead coalescing in staging; only
+    // bypass staging for O_DIRECT io_uring reads where memcpy dominates CPU.
+    if (!file_storage_config_.use_uring) {
+        return std::nullopt;
+    }
+    std::unordered_map<std::string, StorageValueSpan> spans;
+    spans.reserve(batch_object.size());
+    for (const auto& [key, slice] : batch_object) {
+        const uintptr_t ptr_addr = reinterpret_cast<uintptr_t>(slice.ptr);
+        if (!slice.ptr || slice.size == 0 ||
+            (ptr_addr % kDirectIOAlignment) != 0 ||
+            (slice.size % kDirectIOAlignment) != 0) {
+            return std::nullopt;
+        }
+        spans.emplace(key, StorageValueSpan{0, slice.size, slice});
+    }
+    return ReadBucketValuesImpl(spans, /*require_exact_size=*/true, {},
+                                /*require_direct_no_headroom=*/true);
+#endif
+}
+
 tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
     std::unordered_map<std::string, StorageValueSpan>& spans,
     bool require_exact_size, const ReserveReadStaging& reserve) {
+    return *ReadBucketValuesImpl(spans, require_exact_size, reserve,
+                                 /*require_direct_no_headroom=*/false);
+}
+
+std::optional<tl::expected<void, ErrorCode>>
+BucketStorageBackend::ReadBucketValuesImpl(
+    std::unordered_map<std::string, StorageValueSpan>& spans,
+    bool require_exact_size, const ReserveReadStaging& reserve,
+    bool require_direct_no_headroom) {
     // Step 1: Build read plan by copying metadata under lock
     // BucketReadGuard increments inflight_reads_ to prevent deletion during IO.
     // When the guard goes out of scope, it decrements the counter.
@@ -2327,6 +2364,22 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
                            << ", length=" << dest_slice.size
                            << ", data_size=" << metadata.data_size;
                 return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+            }
+
+            if (require_direct_no_headroom) {
+#ifdef USE_URING
+                if (file_storage_config_.use_uring) {
+                    if (metadata.offset < 0 || metadata.key_size < 0) {
+                        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+                    }
+                    const uint64_t actual_offset =
+                        static_cast<uint64_t>(metadata.offset) +
+                        static_cast<uint64_t>(metadata.key_size) + span.offset;
+                    if ((actual_offset % kDirectIOAlignment) != 0) {
+                        return std::nullopt;
+                    }
+                }
+#endif
             }
 
             // Create guard for this bucket if not already guarded
@@ -2722,7 +2775,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
     }
 
     // bucket_guards go out of scope here, decrementing inflight_reads_
-    return {};
+    return tl::expected<void, ErrorCode>{};
 }
 
 tl::expected<void, ErrorCode> BucketStorageBackend::GetBucketKeys(

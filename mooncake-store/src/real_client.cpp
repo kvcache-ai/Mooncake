@@ -11439,6 +11439,63 @@ RealClient::batch_get_into_offload_object_internal(
         offsets_arg = &value_offsets;
         object_sizes_arg = &object_sizes;
     }
+    // Fast-path for same-process LOCAL_DISK reads into host memory: read
+    // directly into caller buffers without staging allocation or memcpy.
+    // Backends verify on-disk/buffer alignment atomically under lock and
+    // return std::nullopt to fall back to the staging path when ineligible.
+    if (!read_range && file_storage_ && file_storage_->SupportsDirectLoad() &&
+        !local_rpc_addr.empty() && target_rpc_service_addr == local_rpc_addr &&
+        !objects.empty()) {
+        auto accelerators =
+            device::GetAcceleratorRegistry().RuntimeAccelerators();
+        bool all_direct_host = true;
+        for (const auto &kv : objects) {
+            if (kv.second.size() != 1) {
+                all_direct_host = false;
+                break;
+            }
+            const auto &sl = kv.second[0];
+            if (!sl.ptr || sl.size == 0 ||
+                accelerators.FindDeviceForPointer(sl.ptr) != nullptr) {
+                all_direct_host = false;
+                break;
+            }
+        }
+        if (all_direct_host) {
+            RpcDrainGuard::ScopedCall local_inflight(offload_rpc_drain_);
+            if (!local_inflight.ok() ||
+                closed_.load(std::memory_order_acquire)) {
+                return tl::unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+            }
+            const auto start_time = std::chrono::steady_clock::now();
+            const TenantId tenant_id(client_->tenant_id());
+            std::unordered_map<std::string, Slice> direct_slices;
+            direct_slices.reserve(objects.size());
+            for (const auto &kv : objects) {
+                direct_slices.emplace(tenant_id.MakeScopedKey(kv.first),
+                                      kv.second[0]);
+            }
+            auto direct_res = file_storage_->TryBatchLoadDirect(direct_slices);
+            if (direct_res.has_value()) {
+                offload_rpc_read_count_.fetch_add(1, std::memory_order_relaxed);
+                local_direct_read_count_.fetch_add(1,
+                                                   std::memory_order_relaxed);
+                const auto elapsed_ms =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - start_time)
+                        .count();
+                if (!chunk_of_split_read || VLOG_IS_ON(1)) {
+                    LOG(INFO)
+                        << "Time taken for direct local offload read: "
+                        << elapsed_ms << "ms, with target_rpc_service_addr: "
+                        << target_rpc_service_addr
+                        << ", key size: " << objects.size() << ".";
+                }
+                return *direct_res;
+            }
+        }
+    }
+
     auto restored =
         restore_offload_objects(target_rpc_service_addr, keys, sizes, objects,
                                 true, offsets_arg, object_sizes_arg);

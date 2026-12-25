@@ -448,6 +448,21 @@ class StorageBackendInterface {
     virtual tl::expected<void, ErrorCode> BatchLoad(
         std::unordered_map<std::string, Slice>& batched_slices) = 0;
 
+    // Fast pre-check so callers avoid allocating a direct-read request map when
+    // this backend/configuration cannot serve TryBatchLoadDirect.
+    [[nodiscard]] virtual bool SupportsDirectLoad() const { return false; }
+
+    // Attempts to read directly into caller-owned host buffers without
+    // allocating staging headroom. Returns std::nullopt when the backend or
+    // on-disk layout cannot safely read directly into the supplied buffers
+    // (e.g. O_DIRECT alignment would require headroom beyond slice.size); the
+    // caller should fall back to staging.
+    virtual std::optional<tl::expected<void, ErrorCode>> TryBatchLoadDirect(
+        std::unordered_map<std::string, Slice>& batched_slices) {
+        (void)batched_slices;
+        return std::nullopt;
+    }
+
     // Reads a byte window of each value. The default reads the whole value
     // and copies the window. Backends that can seek override this so a layer
     // read does not load the rest of the object.
@@ -1054,6 +1069,17 @@ class BucketStorageBackend : public StorageBackendInterface {
     tl::expected<void, ErrorCode> BatchLoad(
         std::unordered_map<std::string, Slice>& batched_slices) override;
 
+    [[nodiscard]] bool SupportsDirectLoad() const override {
+#ifdef USE_URING
+        return file_storage_config_.use_uring;
+#else
+        return false;
+#endif
+    }
+
+    std::optional<tl::expected<void, ErrorCode>> TryBatchLoadDirect(
+        std::unordered_map<std::string, Slice>& batched_slices) override;
+
     // Reserve an aligned span for the guarded read plan and return object
     // views into it. The caller owns the span for the lifetime of the views.
     using ReserveReadStaging = std::function<void*(size_t)>;
@@ -1264,6 +1290,11 @@ class BucketStorageBackend : public StorageBackendInterface {
     tl::expected<void, ErrorCode> ReadBucketValues(
         std::unordered_map<std::string, StorageValueSpan>& spans,
         bool require_exact_size, const ReserveReadStaging& reserve = {});
+
+    std::optional<tl::expected<void, ErrorCode>> ReadBucketValuesImpl(
+        std::unordered_map<std::string, StorageValueSpan>& spans,
+        bool require_exact_size, const ReserveReadStaging& reserve,
+        bool require_direct_no_headroom);
 
     tl::expected<std::shared_ptr<BucketMetadata>, ErrorCode> BuildBucket(
         int64_t bucket_id,
