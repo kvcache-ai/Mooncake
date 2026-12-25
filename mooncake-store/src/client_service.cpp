@@ -39,6 +39,9 @@
 
 #include "common.h"
 #include "transfer_engine.h"
+#if defined(USE_TENT) && defined(USE_MEMFABRIC)
+#include "tent/transfer_engine.h"
+#endif
 #include "topology.h"
 #include "transfer_task.h"
 #include "transport/transport.h"
@@ -1339,15 +1342,14 @@ std::optional<std::shared_ptr<Client>> Client::Create(
 }
 
 tl::expected<std::shared_ptr<Client>, Client::CreateFailure>
-Client::CreateWithError(const std::string& local_hostname,
-                        const std::string& metadata_connstring,
-                        const std::string& protocol,
-                        const std::optional<std::string>& device_names,
-                        const std::string& master_server_entry,
-                        const std::shared_ptr<TransferEngine>& transfer_engine,
-                        std::map<std::string, std::string> labels,
-                        const std::string& tenant_id,
-                        std::shared_ptr<NVMeoFInitiator> nof_initiator) {
+Client::CreateWithError(
+    const std::string& local_hostname, const std::string& metadata_connstring,
+    const std::string& protocol, const std::optional<std::string>& device_names,
+    const std::string& master_server_entry,
+    const std::shared_ptr<TransferEngine>& transfer_engine,
+    std::map<std::string, std::string> labels, const std::string& tenant_id,
+    std::shared_ptr<NVMeoFInitiator> nof_initiator,
+    [[maybe_unused]] std::optional<size_t> global_segment_size) {
     // Reused engines retain their metadata mode. In particular, P2PHANDSHAKE
     // must publish the engine's actual endpoint rather than the Store hostname.
     const auto& resolved_metadata =
@@ -1473,6 +1475,24 @@ Client::CreateWithError(const std::string& local_hostname,
         LOG(INFO) << "Use existing transfer engine instance. Skip its "
                      "initialization.";
     }
+
+#if defined(USE_TENT) && defined(USE_MEMFABRIC)
+    // Check the installed role before the hot cache can register memory.
+    if (auto engine = client->transfer_engine_->getTentEngine();
+        engine && global_segment_size.has_value()) {
+        using Role = tent::TransferEngine::MemFabricRole;
+        const auto role = engine->memFabricRole();
+        if ((role == Role::Provider && *global_segment_size == 0) ||
+            (role == Role::Proxy && *global_segment_size != 0)) {
+            LOG(ERROR)
+                << (role == Role::Provider
+                        ? "MemFabric Provider requires global_segment_size > 0"
+                        : "MemFabric Proxy requires global_segment_size = 0");
+            return tl::make_unexpected(
+                CreateFailure{ErrorCode::INVALID_PARAMS});
+        }
+    }
+#endif
 
     client->InitTransferSubmitter();
     // Initialize local hot cache

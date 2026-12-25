@@ -66,6 +66,8 @@ class MemFabricTransport : public Transport {
                    std::shared_ptr<Config> conf = nullptr) override;
     Status uninstall() override;
     Status quiesce() override;
+    bool isProvider() const;
+    bool isProxy() const;
 
     Status allocateSubBatch(SubBatchRef& batch, size_t max_size) override;
     Status freeSubBatch(SubBatchRef& batch) override;
@@ -112,6 +114,8 @@ class MemFabricTransport : public Transport {
     // Called with inflight_mu_ held; also serializes registration and teardown.
     Status initializeLocked();
     Status bindDevice() const;
+    bool useProviderService() const;
+    uint32_t transFlags() const;
     Status publishLocalDevices();
     Status resolveDestUrl(const Request& request, std::string& dest_url) const;
     // Caller holds inflight_mu_; shared by public polling and quiesce().
@@ -127,6 +131,7 @@ class MemFabricTransport : public Transport {
     smem_trans_t handle_{nullptr};
     std::shared_ptr<ControlService> metadata_;
     std::string local_segment_name_;
+    uint32_t deployment_flags_ = 0;
     MemFabricConfig config_;
 
     mutable std::mutex inflight_mu_;

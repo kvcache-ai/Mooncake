@@ -103,6 +103,26 @@ By default, enable either Ascend / Ascend Direct (HIXL) or MemFabric.
 | `MC_STORE_USE_HUGEPAGE` | No | — | Set to `1` to enable Store hugepage allocation (recommended when using Store pooling) |
 | `MC_STORE_HUGEPAGE_SIZE` | No | `2MB` | Hugepage size: `2MB` / `512MB` / `1GB`; must match the system-allocated hugepage size |
 
+### Standalone Store provider
+
+With protocol=ascend, use device_rdma or device_urma and disable GVA.
+The separate mooncake_client selects the provider role automatically and
+requires global_segment_size > 0 in one contiguous Host DRAM range per
+Trans handle. For embedded Store clients, set
+`transports/memfabric/standalone` to true in the JSON file named by
+`MC_TENT_CONF` and pass global_segment_size=0 to Store setup. A nonzero
+local_buffer_size is allowed. Store checks the installed MemFabric role
+against global_segment_size before initializing the local hot cache or
+registering client buffers. A mismatch returns INVALID_PARAMS, including
+when the client reuses an existing TENT engine.
+Leave standalone unset or false for integrated clients.
+
+Deploy matching Mooncake and MemFabric builds on both peers. Each Trans
+instance fixes its role at initialization. TENT resolves the target through
+`memfabric_unique_id` and sends batch flags of zero. Trans checks the peer
+role and device protocol when joining the group. An older MemFabric library
+can ignore the role flags and silently use a single device on both peers.
+
 ### TENT Config File Example
 
 ```json

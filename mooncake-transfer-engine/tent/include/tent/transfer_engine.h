@@ -286,6 +286,9 @@ class TransferEngine {
    public:
     bool available() const;
 
+    enum class MemFabricRole { Normal, Provider, Proxy };
+    MemFabricRole memFabricRole() const;
+
     const std::string getSegmentName() const;
 
     const std::string getRpcServerAddress() const;

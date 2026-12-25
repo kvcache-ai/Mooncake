@@ -416,6 +416,9 @@ struct MockMemFabricState {
     int get_rpc_port_calls = 0;
     int batch_copy_calls = 0;
     std::vector<smem_trans_opcode_t> batch_opcodes;
+    uint32_t init_flags = 0;
+    uint32_t create_flags = 0;
+    std::vector<uint32_t> batch_flags;
     int status_query_calls = 0;
     int register_mem_calls = 0;
     int32_t register_mem_ret = 0;
@@ -455,9 +458,10 @@ int32_t mockSmemMemFree(void* address) {
     return 0;
 }
 
-int32_t mockSmemTransInit(uint32_t device, uint32_t) {
+int32_t mockSmemTransInit(uint32_t device, uint32_t flags) {
     std::lock_guard<std::mutex> lock(g_state->mu);
     g_state->init_calls++;
+    g_state->init_flags = flags;
     g_state->init_device = device;
     return g_state->init_ret;
 }
@@ -477,6 +481,7 @@ int32_t mockSmemTransConfigInit(smem_trans_config_t* config) {
 smem_trans_t mockSmemTransCreate(const smem_trans_config_t* config, uint32_t) {
     std::lock_guard<std::mutex> lock(g_state->mu);
     g_state->create_calls++;
+    g_state->create_flags = config->flags;
     g_state->create_device = config->deviceId;
     g_state->create_url = config->url;
     g_state->create_nic = config->nic;
@@ -548,7 +553,10 @@ int32_t mockSmemTransBatchCopy(smem_trans_t, smem_trans_batch_params_t* params,
     g_state->batch_copy_calls++;
     g_state->cv.notify_all();
     g_state->cv.wait(lock, [] { return !g_state->block_submit; });
-    if (params) g_state->batch_opcodes.push_back(params->opcode);
+    if (params) {
+        g_state->batch_opcodes.push_back(params->opcode);
+        g_state->batch_flags.push_back(params->flags);
+    }
     g_state->submitted_copies.push_back(
         {params->opcode,
          std::vector<void*>(params->srcList,
@@ -691,7 +699,8 @@ class MemFabricTransportTest : public ::testing::Test {
         return Initialize(*transport_);
     }
 
-    Status Configure(const char* protocol = "device_rdma", bool store = false) {
+    Status Configure(const char* protocol = "device_rdma", bool store = false,
+                     bool standalone = false, bool provider = true) {
         if (protocol) {
             setenv("MF_PROTOCOL", protocol, 1);
         } else {
@@ -699,6 +708,8 @@ class MemFabricTransportTest : public ::testing::Test {
         }
         auto conf = std::make_shared<Config>();
         conf->set("transports/memfabric/store_te_init", store);
+        conf->set("transports/memfabric/standalone", standalone);
+        conf->set("transports/memfabric/provider", provider);
         return transport_->install(name_, metadata_, nullptr, conf);
     }
 
@@ -1041,6 +1052,121 @@ TEST_F(MemFabricTransportTest, FirstLocalSdmaBatchSkipsNativeRegistration) {
         EXPECT_EQ(buffer.transports, (std::vector<TransportType>{MEMFABRIC}));
 }
 
+TEST_F(MemFabricTransportTest, StandaloneEntrySelectsProviderForDeviceStore) {
+    setenv("MF_STORE_PROTOCOL", "device_rdma", 1);
+    ASSERT_TRUE(Configure(nullptr, true, true, true).ok());
+    EXPECT_TRUE(transport_->isProvider());
+    BufferDesc desc{};
+    desc.addr = 0x201000;
+    desc.length = 4096;
+    ASSERT_TRUE(transport_->addMemoryBuffer(desc, MemoryOptions{}).ok());
+    EXPECT_FALSE(PublishedEndpoint().empty());
+    EXPECT_EQ(state_->init_flags, 1U << 28);
+    EXPECT_EQ(state_->create_flags, 1U << 28);
+    ASSERT_TRUE(transport_->removeMemoryBuffer(desc).ok());
+    ASSERT_TRUE(transport_->addMemoryBuffer(desc, MemoryOptions{}).ok());
+    EXPECT_EQ(state_->registered_addrs,
+              (std::vector<void*>{reinterpret_cast<void*>(0x200000)}));
+    EXPECT_EQ(state_->registered_sizes, (std::vector<size_t>{0x200000}));
+}
+
+TEST_F(MemFabricTransportTest, ProviderRejectsExtraRangesBeforeRegistration) {
+    ASSERT_TRUE(Configure("device_urma", true, true).ok());
+    ASSERT_TRUE(transport_->isProvider());
+    std::vector<BufferDesc> buffers(2);
+    buffers[0].addr = 0x200000;
+    buffers[1].addr = 0x400000;
+    buffers[0].length = buffers[1].length = 0x200000;
+    EXPECT_TRUE(transport_->addMemoryBuffer(buffers, MemoryOptions{})
+                    .IsInvalidArgument());
+    EXPECT_EQ(state_->register_mem_calls, 0);
+    auto& first = buffers.front();
+    ASSERT_TRUE(transport_->addMemoryBuffer(first, MemoryOptions{}).ok());
+    EXPECT_TRUE(transport_->addMemoryBuffer(buffers.back(), MemoryOptions{})
+                    .IsInvalidArgument());
+    ASSERT_TRUE(transport_->removeMemoryBuffer(first).ok());
+    EXPECT_TRUE(transport_->addMemoryBuffer(buffers.back(), MemoryOptions{})
+                    .IsInvalidArgument());
+    ASSERT_TRUE(transport_->addMemoryBuffer(first, MemoryOptions{}).ok());
+    EXPECT_EQ(state_->register_mem_calls, 1);
+}
+
+TEST_F(MemFabricTransportTest, StandaloneRoleReflectsInstalledTransport) {
+    ASSERT_TRUE(Configure("device_urma", true, true, false).ok());
+    EXPECT_TRUE(transport_->isProxy());
+    EXPECT_FALSE(transport_->isProvider());
+    EXPECT_EQ(state_->init_calls, 0);
+}
+
+TEST_F(MemFabricTransportTest, IntegratedStoreHasNoStandaloneRole) {
+    ASSERT_TRUE(Configure("device_rdma", true, false, false).ok());
+    EXPECT_FALSE(transport_->isProxy());
+    EXPECT_FALSE(transport_->isProvider());
+    ASSERT_TRUE(Initialize(*transport_).ok());
+    EXPECT_EQ(state_->init_flags, 0U);
+}
+
+TEST_F(MemFabricTransportTest, StoreWithoutStandaloneKeepsOrdinaryTrans) {
+    ASSERT_TRUE(Configure("device_urma", true).ok());
+    EXPECT_FALSE(transport_->isProvider());
+}
+
+TEST_F(MemFabricTransportTest, StandaloneDoesNotAffectNonStoreTE) {
+    ASSERT_TRUE(Configure("device_rdma", false, true).ok());
+    EXPECT_FALSE(transport_->isProvider());
+}
+
+TEST_F(MemFabricTransportTest, StandaloneSdmaProviderKeepsOrdinaryTrans) {
+    g_device_count = 2;
+    g_device_id = 1;
+    ASSERT_TRUE(Configure("device_sdma", true, true, true).ok());
+    EXPECT_TRUE(transport_->isProvider());
+    EXPECT_FALSE(transport_->isProxy());
+    ASSERT_TRUE(Initialize(*transport_).ok());
+    EXPECT_EQ(state_->init_calls, 1);
+    EXPECT_EQ(state_->create_calls, 1);
+    EXPECT_EQ(state_->init_flags, 0U);
+    EXPECT_EQ(state_->create_flags, 0U);
+    EXPECT_EQ(state_->init_device, 1);
+    EXPECT_EQ(state_->create_device, 1);
+
+    g_device_id = 0;
+    std::vector<BufferDesc> buffers(2);
+    buffers[0].addr = 0x200000;
+    buffers[1].addr = 0x600000;
+    buffers[1].location = "npu:1";
+    buffers[0].length = buffers[1].length = 0x200000;
+    ASSERT_TRUE(transport_->addMemoryBuffer(buffers, MemoryOptions{}).ok());
+    EXPECT_EQ(g_device_id, 1);
+    EXPECT_EQ(state_->register_mem_calls, 2);
+}
+
+TEST_F(MemFabricTransportTest, StandaloneSdmaProxyKeepsOrdinaryTrans) {
+    ASSERT_TRUE(Configure("device_sdma", true, true, false).ok());
+    EXPECT_TRUE(transport_->isProxy());
+    EXPECT_FALSE(transport_->isProvider());
+    ASSERT_TRUE(Initialize(*transport_).ok());
+    EXPECT_EQ(state_->init_calls, 1);
+    EXPECT_EQ(state_->create_calls, 1);
+    EXPECT_EQ(state_->init_flags, 0U);
+    EXPECT_EQ(state_->create_flags, 0U);
+}
+
+TEST_F(MemFabricTransportTest, IntegratedSdmaHasNoStandaloneRole) {
+    ASSERT_TRUE(Configure("device_sdma", true, false, false).ok());
+    EXPECT_FALSE(transport_->isProvider());
+    EXPECT_FALSE(transport_->isProxy());
+}
+
+TEST_F(MemFabricTransportTest, AscendDirectAgentDoesNotEnableProvider) {
+    setenv("MF_STORE_PROTOCOL", "device_rdma", 1);
+    auto conf = std::make_shared<Config>();
+    conf->set("transports/memfabric/store_te_init", true);
+    conf->set("transports/ascend_direct/agent_mode", true);
+    ASSERT_TRUE(transport_->install(name_, metadata_, nullptr, conf).ok());
+    EXPECT_FALSE(transport_->isProvider());
+}
+
 TEST_F(MemFabricTransportTest, InstallSucceeds) {
     ASSERT_TRUE(Install().ok());
     EXPECT_EQ(state_->init_calls, 1);
@@ -1377,6 +1503,22 @@ TEST_F(MemFabricTransportTest, MixedWriteAndReadToSamePeerSubmitsTwoBatches) {
             EXPECT_EQ(status.transferred_bytes, requests[i].length);
         }
     }
+}
+
+TEST_F(MemFabricTransportTest, ProxyRoleIsFixedBeforeSubmission) {
+    ASSERT_TRUE(Configure("device_rdma", true, true, false).ok());
+    ASSERT_TRUE(Initialize(*transport_).ok());
+    EXPECT_EQ(state_->init_flags, 1U << 29);
+    EXPECT_EQ(state_->create_flags, 1U << 29);
+    ASSERT_TRUE(transport_->allocateSubBatch(batch_, 4).ok());
+    char src[64]{};
+    std::vector<Request> requests{MakeWrite(src, 0x1000, sizeof(src))};
+    ASSERT_FALSE(PublishedEndpoint().empty());
+    ASSERT_TRUE(transport_->submitTransferTasks(batch_, requests).ok());
+    TransferStatus status{};
+    ASSERT_TRUE(transport_->getTransferStatus(batch_, 0, status).ok());
+    EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
+    EXPECT_EQ(state_->batch_flags, (std::vector<uint32_t>{0}));
 }
 
 TEST_F(MemFabricTransportTest, SubmitAndGetStatusCompleted) {

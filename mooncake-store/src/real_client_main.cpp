@@ -171,6 +171,9 @@ int main(int argc, char *argv[]) {
     // just set to true, does not affect GPU process.
     globalConfig().ascend_agent_mode = true;
 #endif
+#ifdef USE_MEMFABRIC
+    globalConfig().memfabric_provider = true;
+#endif
 
     auto client_inst = RealClient::create();
     const std::string ipc_socket_path =
