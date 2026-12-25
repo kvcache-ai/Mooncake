@@ -217,6 +217,14 @@ class DramBlockPoolState final : public BlockPoolState {
         // then fall through the rest: this is the pool's own placement and
         // failover, invisible above.
         const size_t arena_count = arenas_.size();
+        if (arena_count == 0) {
+            LOG_EVERY_N(ERROR, 100)
+                << "DramBlockPool::allocate has no arenas, pool_id=" << pool_id_
+                << ", size=" << size
+                << ", error=" << ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+            return tl::make_unexpected(
+                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        }
         const size_t start =
             next_arena_.fetch_add(1, std::memory_order_relaxed) % arena_count;
         for (size_t i = 0; i < arena_count; ++i) {
@@ -617,6 +625,14 @@ class SSDBlockPoolState final : public BlockPoolState {
         const size_t padded = size + alignment - 1;
 
         const size_t device_count = devices_.size();
+        if (device_count == 0) {
+            LOG_EVERY_N(ERROR, 100)
+                << "SSDBlockPool::allocate has no devices, pool_id=" << pool_id_
+                << ", size=" << size
+                << ", error=" << ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+            return tl::make_unexpected(
+                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        }
         const size_t start =
             next_device_.fetch_add(1, std::memory_order_relaxed) % device_count;
         for (size_t i = 0; i < device_count; ++i) {
