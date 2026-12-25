@@ -167,7 +167,10 @@ class WeightStreamCoordinator:
             raise ValueError("Retired stream generation")
         self._check_world_size(writers)
         self.check_failure(generation)
-        return [self.headers.get((generation, writer)) for writer in range(writers)]
+        return [
+            copy.deepcopy(self.headers.get((generation, writer)))
+            for writer in range(writers)
+        ]
 
     def _check_world_size(self, writers: int) -> None:
         if type(writers) is not int or writers <= 0:
