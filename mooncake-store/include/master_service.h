@@ -2586,6 +2586,10 @@ class MasterService {
     void OnKvWriteRelease(const TenantId& tenant_id,
                           const route::WriteGuard& guard);
     void PublishKvCleared(const TenantId& tenant_id);
+    // Publishes `lookup` for an answered existence query; called after the
+    // query, outside the key's lock.
+    void PublishKvLookup(const std::string& key, const TenantId& tenant_id,
+                         const tl::expected<bool, ErrorCode>& result);
 
     // OpLog publishing substrate (Layer 0)
     HaJournal ha_journal_;

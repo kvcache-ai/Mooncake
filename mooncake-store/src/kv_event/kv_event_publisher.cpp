@@ -34,7 +34,7 @@ void PackOptionalString(msgpack::packer<msgpack::sbuffer>& packer,
 }
 
 size_t ComputeEventMapSize(bool is_stored, bool is_cleared, bool emit_legacy,
-                           bool emit_object_key) {
+                           bool emit_object_key, bool emit_size) {
     if (is_cleared) {
         // Envelope only: event_id, timestamp, event_type, model_name,
         // block_size, additional_salt, lora_name, tenant_id, backend_id,
@@ -57,10 +57,22 @@ size_t ComputeEventMapSize(bool is_stored, bool is_cleared, bool emit_legacy,
         if (emit_legacy) {
             map_size += 1;  // parent_block_hash
         }
+        if (emit_size) {
+            map_size += 1;  // size_bytes
+        }
     } else {
         map_size += 1;  // base_block_idx
     }
     return map_size;
+}
+
+// `accessed` and `lookup` have no legacy vLLM/SGLang equivalent, so they never
+// carry `type`, hash, or block fields, even in legacy mode.
+size_t ComputeAccessEventMapSize(bool is_lookup, bool emit_object_key) {
+    // The cleared envelope plus object_key.
+    const size_t map_size = 11 + (emit_object_key ? 1 : 0);
+    // lookup: hit. accessed: group_id, session_id, size_bytes.
+    return map_size + (is_lookup ? 1 : 3);
 }
 
 // Events always carry a concrete tenant so subscribers can key on it without
@@ -152,12 +164,10 @@ KvEventPublisher::~KvEventPublisher() {
     }
 }
 
-void KvEventPublisher::PublishTransition(std::string_view object_key,
-                                         std::string_view tenant_id,
-                                         std::string_view group_id,
-                                         std::string_view session_id,
-                                         uint8_t removed_mask,
-                                         uint8_t stored_mask) {
+void KvEventPublisher::PublishTransition(
+    std::string_view object_key, std::string_view tenant_id,
+    std::string_view group_id, std::string_view session_id,
+    uint8_t removed_mask, uint8_t stored_mask, uint64_t size_bytes) {
     if (!config_.enabled || (removed_mask | stored_mask) == 0) {
         return;
     }
@@ -182,13 +192,13 @@ void KvEventPublisher::PublishTransition(std::string_view object_key,
             PushEventLocked(
                 PendingEvent{EventKind::kStored, std::string(object_key), "cpu",
                              normalized_tenant, std::string(group_id),
-                             std::string(session_id)});
+                             std::string(session_id), size_bytes});
         }
         if ((stored_mask & kMediumDisk) != 0) {
             PushEventLocked(
                 PendingEvent{EventKind::kStored, std::string(object_key),
                              "disk", normalized_tenant, std::string(group_id),
-                             std::string(session_id)});
+                             std::string(session_id), size_bytes});
         }
         notify = notify || (previous_size < kMaxBatchSize &&
                             queue_.size() >= kMaxBatchSize);
@@ -196,6 +206,44 @@ void KvEventPublisher::PublishTransition(std::string_view object_key,
     if (notify) {
         queue_cv_.notify_one();
     }
+}
+
+void KvEventPublisher::PublishAccessed(std::string_view object_key,
+                                       std::string_view tenant_id,
+                                       std::string_view group_id,
+                                       std::string_view session_id,
+                                       uint8_t medium, uint64_t size_bytes) {
+    if (!access_events_enabled()) {
+        return;
+    }
+    PendingEvent event{.kind = EventKind::kAccessed,
+                       .object_key = std::string(object_key),
+                       .medium = medium == kMediumCpu ? "cpu" : "disk",
+                       .tenant_id = NormalizeTenant(tenant_id),
+                       .group_id = std::string(group_id),
+                       .session_id = std::string(session_id),
+                       .size_bytes = size_bytes};
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        PushEventLocked(std::move(event));
+    }
+    queue_cv_.notify_one();
+}
+
+void KvEventPublisher::PublishLookup(std::string_view object_key,
+                                     std::string_view tenant_id, bool hit) {
+    if (!access_events_enabled()) {
+        return;
+    }
+    PendingEvent event{.kind = EventKind::kLookup,
+                       .object_key = std::string(object_key),
+                       .tenant_id = NormalizeTenant(tenant_id),
+                       .hit = hit};
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        PushEventLocked(std::move(event));
+    }
+    queue_cv_.notify_one();
 }
 
 void KvEventPublisher::PublishCleared(std::string_view tenant_id) {
@@ -336,8 +384,13 @@ void KvEventPublisher::PublishBatch(const std::vector<PendingEvent>& batch) {
     for (const auto& item : encoded) {
         const bool is_stored = item.pending.kind == EventKind::kStored;
         const bool is_cleared = item.pending.kind == EventKind::kCleared;
+        const bool is_accessed = item.pending.kind == EventKind::kAccessed;
+        const bool is_lookup = item.pending.kind == EventKind::kLookup;
         const char* rfc_type =
             is_stored ? "stored" : (is_cleared ? "cleared" : "removed");
+        if (is_accessed || is_lookup) {
+            rfc_type = is_lookup ? "lookup" : "accessed";
+        }
         const char* legacy_type =
             is_stored ? "BlockStored"
                       : (is_cleared ? "AllBlocksCleared" : "BlockRemoved");
@@ -345,9 +398,12 @@ void KvEventPublisher::PublishBatch(const std::vector<PendingEvent>& batch) {
         // building the PendingEvent, so no re-check is needed here.
         const std::string& tenant_id = item.pending.tenant_id;
 
-        const size_t map_size = ComputeEventMapSize(
-            is_stored, is_cleared, config_.emit_legacy_compat_fields,
-            config_.emit_object_key);
+        const size_t map_size =
+            is_accessed || is_lookup
+                ? ComputeAccessEventMapSize(is_lookup, config_.emit_object_key)
+                : ComputeEventMapSize(
+                      is_stored, is_cleared, config_.emit_legacy_compat_fields,
+                      config_.emit_object_key, config_.emit_access_events);
 
         packer.pack_map(map_size);
         packer.pack("event_id");
@@ -356,7 +412,7 @@ void KvEventPublisher::PublishBatch(const std::vector<PendingEvent>& batch) {
         packer.pack(timestamp_ms);
         packer.pack("event_type");
         packer.pack(rfc_type);
-        if (config_.emit_legacy_compat_fields) {
+        if (config_.emit_legacy_compat_fields && !is_accessed && !is_lookup) {
             packer.pack("type");
             packer.pack(legacy_type);
         }
@@ -385,12 +441,27 @@ void KvEventPublisher::PublishBatch(const std::vector<PendingEvent>& batch) {
             continue;
         }
 
-        packer.pack("group_id");
-        PackOptionalString(packer, item.pending.group_id);
+        if (!is_lookup) {
+            packer.pack("group_id");
+            PackOptionalString(packer, item.pending.group_id);
+        }
 
         if (config_.emit_object_key) {
             packer.pack("object_key");
             packer.pack(item.pending.object_key);
+        }
+
+        if (is_lookup) {
+            packer.pack("hit");
+            packer.pack(item.pending.hit);
+            continue;
+        }
+        if (is_accessed) {
+            packer.pack("session_id");
+            PackOptionalString(packer, item.pending.session_id);
+            packer.pack("size_bytes");
+            packer.pack(item.pending.size_bytes);
+            continue;
         }
 
         packer.pack("seq_hashes");
@@ -413,6 +484,10 @@ void KvEventPublisher::PublishBatch(const std::vector<PendingEvent>& batch) {
             if (config_.emit_legacy_compat_fields) {
                 packer.pack("parent_block_hash");
                 packer.pack_nil();
+            }
+            if (config_.emit_access_events) {
+                packer.pack("size_bytes");
+                packer.pack(item.pending.size_bytes);
             }
         } else {
             packer.pack("base_block_idx");

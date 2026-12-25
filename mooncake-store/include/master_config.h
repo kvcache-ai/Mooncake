@@ -255,6 +255,7 @@ struct MasterConfig {
     uint32_t kv_events_dp_rank = 0;
     bool kv_events_emit_legacy_compat = true;
     bool kv_events_emit_object_key = true;
+    bool kv_events_emit_access_events = false;
     uint32_t kv_events_queue_capacity = 65536;
 };
 
@@ -374,6 +375,7 @@ class MasterServiceSupervisorConfig {
     uint32_t kv_events_dp_rank = 0;
     bool kv_events_emit_legacy_compat = true;
     bool kv_events_emit_object_key = true;
+    bool kv_events_emit_access_events = false;
     uint32_t kv_events_queue_capacity = 65536;
 
     // Pod identity for K8s label-based routing
@@ -447,6 +449,7 @@ class MasterServiceSupervisorConfig {
         kv_events_dp_rank = config.kv_events_dp_rank;
         kv_events_emit_legacy_compat = config.kv_events_emit_legacy_compat;
         kv_events_emit_object_key = config.kv_events_emit_object_key;
+        kv_events_emit_access_events = config.kv_events_emit_access_events;
         kv_events_queue_capacity = config.kv_events_queue_capacity;
         rpc_port = static_cast<int>(config.rpc_port);
         rpc_thread_num = static_cast<size_t>(config.rpc_thread_num);
@@ -671,6 +674,7 @@ class WrappedMasterServiceConfig {
     uint32_t kv_events_dp_rank = 0;
     bool kv_events_emit_legacy_compat = true;
     bool kv_events_emit_object_key = true;
+    bool kv_events_emit_access_events = false;
     uint32_t kv_events_queue_capacity = 65536;
     std::string ha_backend_type = "etcd";
     std::string ha_backend_connstring;
@@ -784,6 +788,7 @@ class WrappedMasterServiceConfig {
         kv_events_dp_rank = config.kv_events_dp_rank;
         kv_events_emit_legacy_compat = config.kv_events_emit_legacy_compat;
         kv_events_emit_object_key = config.kv_events_emit_object_key;
+        kv_events_emit_access_events = config.kv_events_emit_access_events;
         kv_events_queue_capacity = config.kv_events_queue_capacity;
         ha_backend_type = config.ha_backend_type;
         ha_redis_expected_replicas_per_shard =
@@ -927,6 +932,7 @@ class WrappedMasterServiceConfig {
         kv_events_dp_rank = config.kv_events_dp_rank;
         kv_events_emit_legacy_compat = config.kv_events_emit_legacy_compat;
         kv_events_emit_object_key = config.kv_events_emit_object_key;
+        kv_events_emit_access_events = config.kv_events_emit_access_events;
         kv_events_queue_capacity = config.kv_events_queue_capacity;
         ha_backend_type = config.ha_backend_type;
         ha_redis_expected_replicas_per_shard =
@@ -1451,6 +1457,7 @@ class MasterServiceConfig {
     uint32_t kv_events_dp_rank = 0;
     bool kv_events_emit_legacy_compat = true;
     bool kv_events_emit_object_key = true;
+    bool kv_events_emit_access_events = false;
     uint32_t kv_events_queue_capacity = 65536;
     std::string ha_backend_type = "etcd";
     std::string ha_backend_connstring;
@@ -1564,6 +1571,7 @@ class MasterServiceConfig {
         kv_events_dp_rank = config.kv_events_dp_rank;
         kv_events_emit_legacy_compat = config.kv_events_emit_legacy_compat;
         kv_events_emit_object_key = config.kv_events_emit_object_key;
+        kv_events_emit_access_events = config.kv_events_emit_access_events;
         kv_events_queue_capacity = config.kv_events_queue_capacity;
         ha_backend_type = config.ha_backend_type;
         ha_redis_expected_replicas_per_shard =
