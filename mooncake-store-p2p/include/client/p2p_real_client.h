@@ -109,8 +109,11 @@ class RealClient : public PyClient {
      * @return Number of bytes read on success, negative value on error
      * @note The buffer address must be previously registered with
      * register_buffer() for zero-copy operations.
-     * @note Keep the KVCS Host write range registered and writable until
-     * return.
+     * @note For KVCS copy-back, the actual Host write range must stay within
+     * registered, writable, CPU-accessible memory. Do not unregister, free,
+     * or reuse that memory until the entire call returns.
+     * @note KVCS will not access the destination after the call returns, even
+     * on timeout or failure.
      */
     int64_t get_into(
         const std::string& key, void* buffer, size_t size,
