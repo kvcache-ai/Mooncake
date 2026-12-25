@@ -5,6 +5,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
+#include <exception>
 #include <functional>
 #include <iomanip>
 #include <limits>
@@ -65,6 +66,33 @@ void RecordHAStartupFailure(const std::string& role, std::string error) {
 void RecordHAStartupFailure(const std::string& role, const std::string& message,
                             ErrorCode error) {
     RecordHAStartupFailure(role, message + ": " + ToString(error));
+}
+
+// The caller owns the service so it can join the keep-leader thread before
+// destroying a partially initialized primary.
+ErrorCode InitMasterRpcService(const P2PMasterConfig& config,
+                               ViewVersionId view_version,
+                               const auto& on_stepdown,
+                               std::unique_ptr<P2PMasterRpcService>& service) {
+    std::string reason;
+    try {
+        service = std::make_unique<P2PMasterRpcService>(config, view_version);
+        if (config.ha.enabled) service->set_stepdown_callback(on_stepdown);
+        auto result = service->init();
+        if (result) return ErrorCode::OK;
+        reason = std::move(result.error());
+    } catch (const std::exception& e) {
+        reason = e.what();
+    } catch (...) {
+        reason = "Unknown exception initializing P2P master RPC service";
+    }
+
+    LOG(ERROR) << (config.ha.enabled ? "Primary" : "Standalone master")
+               << " initialization failed, cluster=" << config.cluster_id
+               << ", view_version=" << view_version
+               << ", error=" << ErrorCode::INTERNAL_ERROR << ": " << reason;
+    if (config.ha.enabled) RecordHAStartupFailure("primary", std::move(reason));
+    return ErrorCode::INTERNAL_ERROR;
 }
 
 std::unique_ptr<coro_rpc::coro_rpc_server> CreateRpcServer(
@@ -389,10 +417,10 @@ int P2PMaster::run_standalone_() {
         config_.oplog.catchup_stall_timeout_sec);
     HAStatusManager::instance().set_role_state("disabled", "STANDALONE");
     auto server = CreateRpcServer(config_);
-    auto active_service = std::make_unique<P2PMasterRpcService>(config_);
-    if (auto result = active_service->init(); !result) {
-        LOG(ERROR) << "Standalone master initialization failed, cluster="
-                   << config_.cluster_id << ", rc=-1: " << result.error();
+    std::unique_ptr<P2PMasterRpcService> active_service;
+    if (InitMasterRpcService(config_, /*view_version=*/0,
+                             /*on_stepdown=*/nullptr,
+                             active_service) != ErrorCode::OK) {
         return -1;
     }
     return run_active_rpc_servers_(
@@ -799,15 +827,10 @@ int P2PMaster::run_with_ha_() {
         // The active service serves the full HTTP surface (including
         // business endpoints) on the same metrics port, so hand it over now.
         status_http_server.stop();
-        auto active_service =
-            std::make_unique<P2PMasterRpcService>(config_, view_version);
-        active_service->set_stepdown_callback(stop_for_active_stepdown);
-        if (auto result = active_service->init(); !result) {
-            LOG(ERROR) << "Primary initialization failed, cluster="
-                       << config_.cluster_id
-                       << ", view_version=" << view_version
-                       << ", rc=-1: " << result.error();
-            RecordHAStartupFailure("primary", result.error());
+        std::unique_ptr<P2PMasterRpcService> active_service;
+        if (InitMasterRpcService(config_, view_version,
+                                 stop_for_active_stepdown,
+                                 active_service) != ErrorCode::OK) {
             master_view->cancel_keep_alive(lease_id);
             keep_leader_thread.join();
             return -1;

@@ -8,6 +8,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -18,6 +19,7 @@
 #include "ha/oplog/oplog_store.h"
 #include "ha/oplog/p2p_oplog_applier.h"
 #include "ha/oplog/p2p_oplog_types.h"
+#include "master/p2p_master.h"
 #include "common/p2p_rpc_types.h"
 #include "common/types.h"
 #include "mock_oplog_store.h"
@@ -671,6 +673,25 @@ TEST_F(P2PRecordOpLogTest, EnabledOpLogFailsFastWhenStoreInitFails) {
     config.oplog.data_dir = invalid_root.string();
 
     EXPECT_THROW(P2PMasterService service(config), std::runtime_error);
+}
+
+TEST_F(P2PRecordOpLogTest, StandaloneMasterRejectsFailedOpLogStartup) {
+    // A regular file cannot contain the OpLog directory.
+    std::ofstream(test_dir_) << "file";
+    ASSERT_TRUE(std::filesystem::is_regular_file(test_dir_));
+    auto config = make_config_();
+    config.rpc.address = "127.0.0.1";
+    config.rpc.port = 0;
+    config.metrics.http_port = 0;
+    config.metrics.enable_reporting = false;
+
+    P2PMaster master(config);
+    auto result =
+        std::async(std::launch::async, [&master] { return master.run(); });
+    const auto completed = result.wait_for(std::chrono::seconds(5));
+    if (completed != std::future_status::ready) P2PMaster::request_shutdown();
+    EXPECT_EQ(completed, std::future_status::ready);
+    EXPECT_EQ(result.get(), -1);
 }
 
 TEST_F(P2PRecordOpLogTest, DisabledOpLogDoesNotCreateManager) {

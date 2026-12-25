@@ -276,6 +276,21 @@ TEST_F(RedisElectionHelperTest, StandbyStartupFailureRecordsReason) {
                                    "Failed to start P2P standby");
 }
 
+TEST_F(RedisElectionHelperTest, PrimaryOpLogStartupFailureStopsKeepAlive) {
+    auto config = MakeRedisMasterConfig(FLAGS_redis_password);
+    config.oplog.enabled = true;
+    config.oplog.store_type = "redis";
+    // The standby reader uses default queue settings. Only the primary writer
+    // sees this invalid capacity, after election and keep-alive startup.
+    config.oplog.async_queue_max_entries = 0;
+    expect_master_startup_failure_(config, "primary",
+                                   "failed to initialize OpLogStore");
+    // Only the renewal loop clears the leader gauge after election.
+    EXPECT_NE(HAMetricManager::instance().serialize_metrics().find(
+                  "ha_election_is_leader 0"),
+              std::string::npos);
+}
+
 TEST_F(RedisElectionHelperTest, PrimarySnapshotPortConflictRecordsReason) {
     asio::io_context io;
     asio::ip::tcp::acceptor reserved(io,
