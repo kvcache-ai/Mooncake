@@ -577,13 +577,14 @@ Sends a notification to a specific segment without data transfer.
 - `notifi`: The notification payload.
 - Return value: `Status::OK()` on success; otherwise a non-OK status.
 
-Over RDMA, every endpoint has a notification QP with two 16 MiB buffers, set up
-with the data connection. Setting `transports/rdma/endpoint/enable_notifications`
-to `false` (default `true`) skips them, which saves the memory and part of the
-connection setup on each side. Notifications to and from such an engine then go
-over RPC when `notification/rpc_fallback` is `true` (the default), and fail
-otherwise. Peers with different settings work together: a pair where either side
-has no notification QP uses RPC.
+Over RDMA, every endpoint has a notification QP and a 16 MiB receive buffer, set
+up with the data connection. The first notification an endpoint sends also
+allocates and registers a 16 MiB send buffer, so it takes a few milliseconds
+longer than later ones. Setting `transports/rdma/endpoint/enable_notifications`
+to `false` (default `true`) skips all of this and saves the memory. Notifications
+to and from such an engine then go over RPC when `notification/rpc_fallback` is
+`true` (the default), and fail otherwise. Peers with different settings work
+together: a pair where either side has no notification QP uses RPC.
 
 #### TransferEngine::receiveNotification
 

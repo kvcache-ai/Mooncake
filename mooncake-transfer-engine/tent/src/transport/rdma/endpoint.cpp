@@ -206,18 +206,6 @@ int RdmaEndPoint::construct(RdmaContext* context, EndPointParams* params,
         return -1;
     }
 
-    // Allocate one contiguous send buffer, logically split into
-    // kNotifyMaxPendingSends slots to avoid DMA-vs-overwrite races.
-    notify_send_buffer_.reset(new char[kNotifyBufferBytes]);
-    notify_send_mr_ = context_->verbs_.ibv_reg_mr_default(
-        context_->nativePD(), notify_send_buffer_.get(), kNotifyBufferBytes,
-        IBV_ACCESS_LOCAL_WRITE);
-    if (!notify_send_mr_) {
-        PLOG(ERROR) << "Failed to register notification send buffer";
-        deconstruct();
-        return -1;
-    }
-
     return 0;
 }
 
@@ -1404,6 +1392,23 @@ static int setupNotifyQpConnection(ibv_qp* qp, RdmaContext* ctx,
     return 0;
 }
 
+bool RdmaEndPoint::ensureNotifySendBuffer() {
+    if (notify_send_mr_) return true;
+    std::unique_ptr<char[]> buffer(new char[kNotifyBufferBytes]);
+    auto* mr = context_->verbs_.ibv_reg_mr_default(
+        context_->nativePD(), buffer.get(), kNotifyBufferBytes,
+        IBV_ACCESS_LOCAL_WRITE);
+    if (!mr) {
+        PLOG(ERROR) << "Failed to register notification send buffer on "
+                       "endpoint "
+                    << endpoint_name_;
+        return false;
+    }
+    notify_send_buffer_ = std::move(buffer);
+    notify_send_mr_ = mr;
+    return true;
+}
+
 bool RdmaEndPoint::sendNotification(const std::string& name,
                                     const std::string& msg) {
     // Flow control: wait for pending sends to complete
@@ -1420,8 +1425,13 @@ bool RdmaEndPoint::sendNotification(const std::string& name,
             << "Notification QP not connected on endpoint " << endpoint_name_;
         return false;
     }
+    // Not under notify_resource_mutex_: a worker handling a received
+    // notification would wait for the registration. Teardown cannot run
+    // meanwhile, because it first clears notify_connected_ under
+    // notify_send_mutex_.
+    if (!ensureNotifySendBuffer()) return false;
     std::lock_guard<std::mutex> resource_guard(notify_resource_mutex_);
-    if (!notify_qp_ || !notify_send_mr_) return false;
+    if (!notify_qp_) return false;
 
     // Pick the next send slot — flow control guarantees this slot's previous
     // DMA has completed (at most kNotifyMaxPendingSends-1 in-flight).
