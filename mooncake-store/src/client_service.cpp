@@ -1968,6 +1968,23 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
     std::vector<std::tuple<size_t, std::string, TransferFuture,
                            Replica::Descriptor, bool>>
         pending_transfers;
+    const uint64_t batch_touch_epoch =
+        hot_cache_ ? hot_cache_->NextTouchEpoch() : 0;
+    // Keep hits pinned until the last miss has tried to reserve a block.
+    struct DeferredHotReleases {
+        LocalHotCache* cache;
+        decltype(pending_transfers)& pending;
+        void ReleaseAll(bool wait = false) {
+            if (!cache) return;
+            for (auto& [index, key, future, replica, hit] : pending) {
+                if (!hit) continue;
+                if (wait) future.wait();
+                cache->ReleaseHotKey(key);
+            }
+            cache = nullptr;
+        }
+        ~DeferredHotReleases() { ReleaseAll(true); }
+    } releases{hot_cache_.get(), pending_transfers};
     struct TargetReadGroup {
         std::vector<size_t> indexes;
         std::vector<Replica::Descriptor> replicas;
@@ -2028,7 +2045,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
 
         bool cache_used = false;
         if (hot_cache_ && replica.is_memory_replica()) {
-            cache_used = RedirectToHotCache(key, replica);
+            cache_used = RedirectToHotCache(key, replica, batch_touch_epoch,
+                                            static_cast<uint32_t>(i));
             if (cache_used) {
                 total_cache_hits++;
             }
@@ -2208,15 +2226,17 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
         }
     }
 
+    struct AdmitCandidate {
+        size_t index;
+        const std::vector<Slice>* slices;
+        const Replica::Descriptor* replica;
+    };
+    std::vector<AdmitCandidate> admit_candidates;
     // Wait for all transfers to complete
     for (auto& [index, key, future, stored_replica, cache_used] :
          pending_transfers) {
         ErrorCode result = future.get();
 
-        // Release the cache block after transfer completes (memcpy is done)
-        if (hot_cache_ && cache_used) {
-            hot_cache_->ReleaseHotKey(key);
-        }
         if (result != ErrorCode::OK) {
             LOG(ERROR) << "Transfer failed for key: " << key
                        << " with error: " << static_cast<int>(result);
@@ -2238,12 +2258,30 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
             }
             results[index] = {};
 
-            // Frequency admission: only promote frequently accessed keys.
-            // Skip when cache was used (data served from local cache).
-            if (ShouldAdmitToHotCache(key, cache_used)) {
-                ProcessSlicesAsync(key, slices_it->second, stored_replica,
-                                   query_results[index].hot_cache_token);
+            if (hot_cache_ && !cache_used) {
+                admit_candidates.push_back(
+                    {index, &slices_it->second, &stored_replica});
             }
+        }
+    }
+
+    // Transfer reads from hit blocks are now complete; unpin them before
+    // admitting misses so shallower misses can displace deeper hits while
+    // shallower hits remain protected by their batch rank stamp.
+    releases.ReleaseAll();
+
+    // Endpoint grouping can reorder transfers. Reserve capacity root first
+    // and coalesce duplicate missed keys to their shallowest prefix position.
+    std::sort(admit_candidates.begin(), admit_candidates.end(),
+              [](const auto& a, const auto& b) { return a.index < b.index; });
+    std::set<std::string> submitted_keys;
+    for (const auto& [index, data, replica] : admit_candidates) {
+        const auto& key = object_keys[index];
+        if (ShouldAdmitToHotCache(key, /*cache_used=*/false) &&
+            submitted_keys.insert(key).second) {
+            ProcessSlicesAsync(key, *data, *replica,
+                               query_results[index].hot_cache_token,
+                               batch_touch_epoch, static_cast<uint32_t>(index));
         }
     }
 
@@ -2277,18 +2315,20 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
 }
 
 bool Client::RedirectToHotCache(const std::string& key,
-                                Replica::Descriptor& replica) {
+                                Replica::Descriptor& replica, uint64_t epoch,
+                                uint32_t prefix_pos) {
     if (!replica.is_memory_replica() || !hot_cache_) {
         return false;
     }
 
     auto& mem_desc = replica.get_memory_descriptor();
-    HotMemBlock* blk = hot_cache_->GetHotKey(key);
+    HotMemBlock* blk = hot_cache_->GetHotKey(key, epoch, prefix_pos);
     if (blk == nullptr) {
         return false;
     }
 
     if (mem_desc.buffer_descriptor.size_ != blk->size) {
+        hot_cache_->ReleaseHotKey(key);
         LOG(ERROR) << "Cache hit but size mismatch for key: " << key;
         return false;
     }
@@ -6971,7 +7011,8 @@ void Client::UnregisterLocalHotCacheMemory() {
 void Client::ProcessSlicesAsync(const std::string& key,
                                 const std::vector<Slice>& slices,
                                 const Replica::Descriptor& replica,
-                                HotCachePutToken token) {
+                                HotCachePutToken token, uint64_t epoch,
+                                uint32_t prefix_pos) {
     if (!token.cache_epoch || !hot_cache_ || !replica.is_memory_replica()) {
         return;
     }
@@ -6996,9 +7037,10 @@ void Client::ProcessSlicesAsync(const std::string& key,
             ++device_dest_slices;
             continue;
         }
-        if (!hot_cache_handler_->SubmitPutTask(key, slices[i], token)) {
-            LOG(ERROR) << "Failed to submit hot cache put task for key=" << key
-                       << " slice_idx=" << i;
+        if (!hot_cache_handler_->SubmitPutTask(key, slices[i], token, epoch,
+                                               prefix_pos)) {
+            VLOG(1) << "Failed to submit hot cache put task for key=" << key
+                    << " slice_idx=" << i;
             return;
         }
     }

@@ -111,6 +111,27 @@ class LocalHotCacheTest : public ::testing::Test {
         if (test_client_) CleanupTestClient(*test_client_);
     }
 
+    class EnvGuard {
+       public:
+        explicit EnvGuard(const char* key) : key_(key) {
+            if (const char* value = std::getenv(key_)) {
+                old_value_ = value;
+            }
+        }
+
+        ~EnvGuard() {
+            if (old_value_.has_value()) {
+                setenv(key_, old_value_->c_str(), 1);
+            } else {
+                unsetenv(key_);
+            }
+        }
+
+       private:
+        const char* key_;
+        std::optional<std::string> old_value_;
+    };
+
     // Helper to create a slice with test data
     Slice CreateSlice(size_t size, char fill_char = 'A') {
         std::vector<char> data(size, fill_char);
@@ -1473,6 +1494,318 @@ TEST_F(LocalHotCacheTest, BatchGetSkipsHotCacheWritebackForDeviceDestination) {
     }
 }
 
+TEST_F(LocalHotCacheTest, DrainDeferredTouchesPreservesBatchPrefixOrder) {
+    LocalHotCache cache(8 * 64, 64);
+    const auto epoch = cache.NextTouchEpoch();
+    auto key = [](int i) { return "k_" + std::to_string(i); };
+    for (int i : {5, 0, 7, 2, 6, 1, 3, 4}) {
+        auto* block = cache.GetFreeBlock();
+        ASSERT_NE(block, nullptr);
+        block->key_ = key(i);
+        ASSERT_TRUE(cache.PutHotKey(block, epoch, i));
+    }
+    for (int i = 7; i >= 0; --i) {
+        if (i < 5) {
+            const auto round = cache.NextTouchEpoch();
+            for (int j = 0; j <= i; ++j) {
+                if (j % 2 == 0) {
+                    ASSERT_TRUE(cache.TouchHotKey(key(j), round, j));
+                } else {
+                    ASSERT_NE(cache.GetHotKey(key(j), round, j), nullptr);
+                    cache.ReleaseHotKey(key(j));
+                }
+            }
+            // A duplicate and a delayed older touch cannot demote the root.
+            ASSERT_TRUE(cache.TouchHotKey(key(0), round, 99));
+            ASSERT_TRUE(cache.TouchHotKey(key(0), epoch, 0));
+        }
+        ASSERT_NE(cache.GetFreeBlock(), nullptr);
+        EXPECT_FALSE(cache.HasHotKey(key(i))) << i;
+        for (int j = 0; j < i; ++j) EXPECT_TRUE(cache.HasHotKey(key(j)));
+    }
+}
+
+TEST_F(LocalHotCacheTest, SharedPrefixOutlivesOlderAndDeeperBranches) {
+    LocalHotCache cache(6 * 64, 64);
+    for (const std::string branch : {"a", "b"}) {
+        const auto epoch = cache.NextTouchEpoch();
+        const std::vector<std::string> keys = {"sys_0", "sys_1", branch + "_2",
+                                               branch + "_3"};
+        for (uint32_t i = 0; i < keys.size(); ++i) {
+            if (cache.TouchHotKey(keys[i], epoch, i)) continue;
+            auto* block = cache.GetFreeBlock();
+            ASSERT_NE(block, nullptr);
+            block->key_ = keys[i];
+            ASSERT_TRUE(cache.PutHotKey(block, epoch, i));
+        }
+    }
+    for (const auto* key : {"a_3", "a_2", "b_3", "b_2", "sys_1", "sys_0"}) {
+        ASSERT_TRUE(cache.HasHotKey(key)) << key;
+        ASSERT_NE(cache.GetFreeBlock(), nullptr);
+        EXPECT_FALSE(cache.HasHotKey(key)) << key;
+    }
+}
+
+TEST_F(LocalHotCacheTest, PublishedRootSurvivesLaterAdmissionInSameBatch) {
+    auto cache = std::make_shared<LocalHotCache>(64, 64);
+    const auto epoch = cache->NextTouchEpoch();
+    const auto slice = CreateSlice(32);
+    {
+        LocalHotCacheHandler handler(cache);
+        ASSERT_TRUE(handler.SubmitPutTask(
+            "root", slice, cache->AcquirePutToken("root"), epoch, 0));
+    }  // Joining the workers forces publication before the next submission.
+    ASSERT_TRUE(cache->HasHotKey("root"));
+    LocalHotCacheHandler handler(cache);
+    EXPECT_FALSE(handler.SubmitPutTask(
+        "leaf", slice, cache->AcquirePutToken("leaf"), epoch, 1));
+    EXPECT_TRUE(cache->HasHotKey("root"));
+}
+
+TEST_F(LocalHotCacheTest,
+       BatchGetOversizedPrefixStabilizesRootWithoutThrashing) {
+    auto& writer = SetupTestClientWithHotCache();
+    ASSERT_NE(writer.segment_ptr, nullptr);
+    EnvGuard block_size("MC_STORE_LOCAL_HOT_BLOCK_SIZE");
+    EnvGuard threshold("MC_STORE_LOCAL_HOT_ADMISSION_THRESHOLD");
+    setenv("MC_STORE_LOCAL_HOT_BLOCK_SIZE", "8388608", 1);  // 32 MiB / 8 MiB
+    setenv("MC_STORE_LOCAL_HOT_ADMISSION_THRESHOLD", "2", 1);
+    auto reader = CreateTestClient(getLocalIpAddress() + ":12346");
+    ASSERT_TRUE(reader);
+    auto cache = (*reader)->GetHotCache();
+    ASSERT_TRUE(cache);
+    ASSERT_EQ(cache->GetCacheSize(), 4u);
+
+    const std::vector<std::string> keys = {"p_0", "p_1", "p_2",
+                                           "p_3", "p_4", "p_5"};
+    std::unordered_map<std::string, std::vector<Slice>> slices;
+    for (const auto& key : keys) {
+        PutTestData(writer.client.get(), key, key);
+        slices[key] = {CreateSlice(key.size())};
+    }
+    for (int request = 1; request <= 5; ++request) {
+        SCOPED_TRACE(request);
+        for (const auto& key : keys) {
+            std::memset(slices[key][0].ptr, 0, key.size());
+        }
+        const auto queries = (*reader)->BatchQuery(keys);
+        ASSERT_EQ(queries.size(), keys.size());
+        std::vector<QueryResult> replicas;
+        for (const auto& query : queries) {
+            ASSERT_TRUE(query);
+            replicas.push_back(*query);
+        }
+        const auto results = (*reader)->BatchGet(
+            keys, replicas, slices, /*group_by_target=*/request % 2 == 0);
+        ASSERT_EQ(results.size(), keys.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            ASSERT_TRUE(results[i]) << keys[i];
+            EXPECT_EQ(std::memcmp(slices[keys[i]][0].ptr, keys[i].data(),
+                                  keys[i].size()),
+                      0);
+        }
+        if (request == 2) {
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            for (size_t i = 0; i < 4; ++i) {
+                while (!cache->HasHotKey(keys[i]) &&
+                       std::chrono::steady_clock::now() < deadline) {
+                    std::this_thread::yield();
+                }
+                ASSERT_TRUE(cache->HasHotKey(keys[i])) << keys[i];
+            }
+        }
+        for (size_t i = 0; i < keys.size(); ++i) {
+            EXPECT_EQ(cache->HasHotKey(keys[i]), request >= 2 && i < 4)
+                << keys[i];
+            if (i < 4 && request >= 2) {
+                EXPECT_EQ((*reader)->GetAdmissionCount(keys[i]), 2);
+            }
+        }
+    }
+    // No pins may survive the last request.
+    for (int i = 3; i >= 0; --i) {
+        ASSERT_NE(cache->GetFreeBlock(), nullptr);
+        EXPECT_FALSE(cache->HasHotKey(keys[i]));
+    }
+}
+
+TEST_F(LocalHotCacheTest, RemovedWhilePinnedBlockDoesNotEraseRepublishedKey) {
+    LocalHotCache cache(128, 64);  // 2 blocks
+    const Slice slice_a = CreateSlice(32, 'A');
+    const Slice slice_b = CreateSlice(32, 'B');
+    ASSERT_TRUE(PutHotKeyHelper(cache, "dup", slice_a));
+
+    HotMemBlock* pinned = cache.GetHotKey("dup");
+    ASSERT_NE(pinned, nullptr);
+    ASSERT_TRUE(cache.RemoveHotKey("dup"));
+    ASSERT_FALSE(cache.HasHotKey("dup"));
+
+    // While the retired block is still held by an active reader, duplicate
+    // publication for the same key is rejected without leaking the free block.
+    EXPECT_FALSE(PutHotKeyHelper(cache, "dup", slice_b));
+    EXPECT_FALSE(cache.HasHotKey("dup"));
+
+    // Releasing the retired block clears its stale key_ and rank so a fresh
+    // publication succeeds and recycling the retired block preserves "dup".
+    cache.ReleaseHotKey("dup");
+    ASSERT_TRUE(PutHotKeyHelper(cache, "dup", slice_b));
+    ASSERT_TRUE(cache.HasHotKey("dup"));
+
+    HotMemBlock* recycled = cache.GetFreeBlock();
+    ASSERT_NE(recycled, nullptr);
+    EXPECT_EQ(recycled, pinned);
+    EXPECT_TRUE(cache.HasHotKey("dup"));
+    recycled->key_.clear();
+    EXPECT_FALSE(cache.PutHotKey(recycled));
+
+    HotMemBlock* live = cache.GetHotKey("dup");
+    ASSERT_NE(live, nullptr);
+    VerifySliceData(live, 32, 'B');
+    cache.ReleaseHotKey("dup");
+}
+
+TEST_F(LocalHotCacheTest,
+       DuplicateRaceLoserUpgradesLiveRankAndBraceInitUsesTokenOverload) {
+    LocalHotCache cache(3 * 64, 64);
+    const auto epoch = cache.NextTouchEpoch();
+
+    // Brace-initialized second argument must bind to HotCachePutToken overload
+    // (rejected after BumpKeyGeneration), never bypassing token validation.
+    cache.BumpKeyGeneration("stale_key");
+    HotMemBlock* stale_blk = cache.GetFreeBlock();
+    ASSERT_NE(stale_blk, nullptr);
+    stale_blk->key_ = "stale_key";
+    EXPECT_FALSE(cache.PutHotKey(stale_blk, {}));
+    EXPECT_FALSE(cache.HasHotKey("stale_key"));
+
+    // Simulate two concurrent fills detached before either publishes:
+    // worker 1 publishes "dup" at deeper pos=5, "mid" publishes at pos=1,
+    // and worker 2 loses the race for "dup" with shallower pos=0 -> must
+    // upgrade "dup" ahead of "mid".
+    HotMemBlock* blk_dup_deep = cache.GetFreeBlock();
+    HotMemBlock* blk_dup_root = cache.GetFreeBlock();
+    HotMemBlock* blk_mid = cache.GetFreeBlock();
+    ASSERT_NE(blk_dup_deep, nullptr);
+    ASSERT_NE(blk_dup_root, nullptr);
+    ASSERT_NE(blk_mid, nullptr);
+
+    blk_dup_deep->key_ = "dup";
+    ASSERT_TRUE(cache.PutHotKey(blk_dup_deep, epoch, 5));
+    blk_mid->key_ = "mid";
+    ASSERT_TRUE(cache.PutHotKey(blk_mid, epoch, 1));
+    blk_dup_root->key_ = "dup";
+    EXPECT_FALSE(cache.PutHotKey(blk_dup_root, epoch, 0));
+
+    // One free block returned by the race loser; next eviction must evict
+    // "mid" (pos=1) before upgraded "dup" (pos=0).
+    HotMemBlock* free_blk = cache.GetFreeBlock();
+    ASSERT_NE(free_blk, nullptr);
+    EXPECT_TRUE(cache.HasHotKey("dup"));
+    EXPECT_TRUE(cache.HasHotKey("mid"));
+
+    HotMemBlock* evicted_mid = cache.GetFreeBlock();
+    ASSERT_NE(evicted_mid, nullptr);
+    EXPECT_FALSE(cache.HasHotKey("mid"));
+    EXPECT_TRUE(cache.HasHotKey("dup"));
+    free_blk->key_.clear();
+    evicted_mid->key_.clear();
+    cache.PutHotKey(free_blk);
+    cache.PutHotKey(evicted_mid);
+}
+
+TEST_F(LocalHotCacheTest, EpochBoundaryRebasesWithoutWrappingOrder) {
+    LocalHotCache cache(2 * 64, 64);
+    constexpr uint64_t kMaxEpoch = (1ULL << 40) - 1;
+
+    HotMemBlock* b0 = cache.GetFreeBlock();
+    HotMemBlock* b1 = cache.GetFreeBlock();
+    ASSERT_NE(b0, nullptr);
+    ASSERT_NE(b1, nullptr);
+    b0->key_ = "root_at_boundary";
+    b1->key_ = "leaf_at_boundary";
+    ASSERT_TRUE(cache.PutHotKey(b0, kMaxEpoch, 0));
+    ASSERT_TRUE(cache.PutHotKey(b1, kMaxEpoch, 1));
+
+    // Subsequent NextTouchEpoch() after hitting the 40-bit boundary must rebase
+    // cleanly so touching "leaf_at_boundary" in a newer epoch outranks the
+    // older boundary entry without 64-bit shift overflow.
+    const uint64_t after_rebase = cache.NextTouchEpoch();
+    ASSERT_GT(after_rebase, 0u);
+    ASSERT_LT(after_rebase, kMaxEpoch);
+    ASSERT_TRUE(cache.TouchHotKey("leaf_at_boundary", after_rebase, 0));
+
+    HotMemBlock* victim = cache.GetFreeBlock();
+    ASSERT_NE(victim, nullptr);
+    EXPECT_FALSE(cache.HasHotKey("root_at_boundary"));
+    EXPECT_TRUE(cache.HasHotKey("leaf_at_boundary"));
+    victim->key_.clear();
+    cache.PutHotKey(victim);
+}
+
+TEST_F(LocalHotCacheTest,
+       BatchGetShallowerMissDisplacesDeeperHitInSingleBlockCache) {
+    auto& writer = SetupTestClientWithHotCache();
+    ASSERT_NE(writer.segment_ptr, nullptr);
+    EnvGuard cache_size("MC_STORE_LOCAL_HOT_CACHE_SIZE");
+    EnvGuard block_size("MC_STORE_LOCAL_HOT_BLOCK_SIZE");
+    EnvGuard threshold("MC_STORE_LOCAL_HOT_ADMISSION_THRESHOLD");
+    setenv("MC_STORE_LOCAL_HOT_CACHE_SIZE", "8388608", 1);  // 1 block (8 MiB)
+    setenv("MC_STORE_LOCAL_HOT_BLOCK_SIZE", "8388608", 1);
+    setenv("MC_STORE_LOCAL_HOT_ADMISSION_THRESHOLD", "1", 1);
+    auto reader = CreateTestClient(getLocalIpAddress() + ":12347");
+    ASSERT_TRUE(reader);
+    auto cache = (*reader)->GetHotCache();
+    ASSERT_TRUE(cache);
+    ASSERT_EQ(cache->GetCacheSize(), 1u);
+
+    PutTestData(writer.client.get(), "root", "root_payload");
+    PutTestData(writer.client.get(), "leaf", "leaf_payload");
+    std::unordered_map<std::string, std::vector<Slice>> slices;
+    slices["root"] = {CreateSlice(12)};
+    slices["leaf"] = {CreateSlice(12)};
+
+    // Pre-warm the single block with "leaf".
+    {
+        const auto q = (*reader)->BatchQuery({"leaf"});
+        ASSERT_EQ(q.size(), 1u);
+        ASSERT_TRUE(q[0]);
+        const auto r = (*reader)->BatchGet({"leaf"}, {*q[0]}, slices);
+        ASSERT_EQ(r.size(), 1u);
+        ASSERT_TRUE(r[0]);
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!cache->HasHotKey("leaf") &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+        ASSERT_TRUE(cache->HasHotKey("leaf"));
+    }
+
+    // Request ["root", "leaf"]: "leaf" is a deeper hit (pos=1) while "root"
+    // is a shallower miss (pos=0). Once transfers complete, "leaf" must unpin
+    // so "root" (pos=0) displaces "leaf" (pos=1).
+    {
+        const auto q = (*reader)->BatchQuery({"root", "leaf"});
+        ASSERT_EQ(q.size(), 2u);
+        ASSERT_TRUE(q[0]);
+        ASSERT_TRUE(q[1]);
+        const auto r =
+            (*reader)->BatchGet({"root", "leaf"}, {*q[0], *q[1]}, slices);
+        ASSERT_EQ(r.size(), 2u);
+        ASSERT_TRUE(r[0]);
+        ASSERT_TRUE(r[1]);
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!cache->HasHotKey("root") &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+        EXPECT_TRUE(cache->HasHotKey("root"));
+        EXPECT_FALSE(cache->HasHotKey("leaf"));
+    }
+}
+
 // Test deferred LRU touch ordering: accessed blocks survive eviction
 TEST_F(LocalHotCacheTest, DeferredLRUTouchOrdering) {
     // 3-block cache (48MB / 16MB = 3 blocks)
@@ -1647,27 +1980,6 @@ TEST_F(LocalHotCacheTest, CacheBlockWriteAndRetrieve) {
 }
 
 TEST_F(LocalHotCacheTest, AdmissionSketchNotIncrementedOnCacheHit) {
-    class EnvGuard {
-       public:
-        explicit EnvGuard(const char* key) : key_(key) {
-            if (const char* value = std::getenv(key_)) {
-                old_value_ = value;
-            }
-        }
-
-        ~EnvGuard() {
-            if (old_value_.has_value()) {
-                setenv(key_, old_value_->c_str(), 1);
-            } else {
-                unsetenv(key_);
-            }
-        }
-
-       private:
-        const char* key_;
-        std::optional<std::string> old_value_;
-    };
-
     EnvGuard cache_size_guard("MC_STORE_LOCAL_HOT_CACHE_SIZE");
     EnvGuard memcpy_guard("MC_STORE_MEMCPY");
     setenv("MC_STORE_LOCAL_HOT_CACHE_SIZE", "33554432", 1);  // 32MB
