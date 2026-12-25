@@ -286,62 +286,51 @@ aclrtMemcpyKind LocalCopyEngine::memcpyKind(void* src, void* dst) {
     return ACL_MEMCPY_DEVICE_TO_HOST;
 }
 
-// A consumer may already be waiting for a record queued behind a copy.
-// StreamAbort discards that record. Drain only during recovery or teardown,
-// with a single budget independent of an already expired request deadline.
+// Aborting a producer can discard a record that a consumer already waits on.
 bool LocalCopyEngine::drainStreamsLocked() {
-    // A failed submission can have queued writes before it enters groups_.
-    if (streams_.empty()) return true;
     using namespace std::chrono;
     const auto deadline = steady_clock::now() + seconds(10);
-    // Share the remaining budget so one slow producer cannot starve the rest.
-    bool drained = true;
-    for (size_t i = 0; i < streams_.size(); ++i) {
-        const auto share =
-            ceil<milliseconds>((deadline - steady_clock::now()) /
-                               static_cast<int>(streams_.size() - i));
-        if (share.count() <= 0) {
-            drained = false;
-            break;
-        }
-        const auto ret = aclrtSynchronizeStreamWithTimeout(
-            streams_[i], static_cast<int32_t>(share.count()));
-        if (ret != ACL_ERROR_NONE) {
-            drained = false;
+    const int count = static_cast<int>(streams_.size());
+    int synced = 0;
+    for (int i = 0; i < count; ++i) {
+        const auto share = (deadline - steady_clock::now()) / (count - i);
+        if (share <= milliseconds::zero()) break;
+        const auto ms = static_cast<int32_t>(ceil<milliseconds>(share).count());
+        const auto ret = aclrtSynchronizeStreamWithTimeout(streams_[i], ms);
+        if (ret == ACL_ERROR_NONE) {
+            ++synced;
+        } else {
             LOG(ERROR) << "ACL copy drain failed on device " << device_id_
                        << ", stream " << i << ", ret=" << ret;
         }
     }
-    const auto pending = [](const auto& entry) {
-        const auto& group = entry.second;
-        return group && !group->failed && !group->use_ubdma &&
-               !flagsReady(*group);
-    };
-    if (drained) return std::none_of(groups_.begin(), groups_.end(), pending);
 
-    // Flags protect published records, but cannot prove that a partially
-    // submitted copy has stopped writing. Discard these streams after waiting.
-    while (std::any_of(groups_.begin(), groups_.end(), pending)) {
-        if (steady_clock::now() >= deadline) {
-            LOG(ERROR) << "Unconfirmed ACL records on device " << device_id_
-                       << ". Consumer waits may be incomplete";
-            initialized_ = false;
-            break;
+    // A flag confirms a published record, not a partially submitted copy.
+    // Even if all flags arrive after a sync error, discard the streams.
+    for (const auto& [handle, group] : groups_) {
+        if (!group || group->failed || group->use_ubdma) continue;
+        while (!flagsReady(*group)) {
+            if (synced == count) return false;
+            if (steady_clock::now() >= deadline) {
+                LOG(ERROR) << "Unconfirmed ACL records on device "
+                           << device_id_;
+                initialized_ = false;
+                return false;
+            }
+            std::this_thread::sleep_for(milliseconds(1));
         }
-        std::this_thread::sleep_for(milliseconds(1));
     }
-    return false;
+    return synced == count;
 }
 
-std::vector<void*> LocalCopyEngine::recoverLocked(void* failed_req,
-                                                  bool use_ubdma) {
+void LocalCopyEngine::failAndRecreateLocked(
+    void* failed_req, bool use_ubdma, std::vector<void*>* failed_handles) {
     if (use_ubdma) {
         ubdma_engine_->ResetOnError();
     } else if (!drainStreamsLocked()) {
         destroyStreamsLocked();
     }
-    std::vector<void*> handles;
-    handles.reserve(groups_.size());
+    if (failed_handles) failed_handles->reserve(groups_.size());
     for (auto& [handle, group] : groups_) {
         if (group->use_ubdma != use_ubdma) continue;
         // The host flag follows the record on each participating ACL stream.
@@ -350,17 +339,20 @@ std::vector<void*> LocalCopyEngine::recoverLocked(void* failed_req,
             continue;
         }
         group->failed = true;
-        handles.push_back(handle);
+        if (failed_handles) failed_handles->push_back(handle);
     }
-    return handles;
 }
 
 std::vector<void*> LocalCopyEngine::failAndRecreate(void* failed_req) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = groups_.find(failed_req);
     if (it == groups_.end()) return {};
+    // A previous reset already failed this group. Leave newer requests alone.
+    if (it->second->failed) return {failed_req};
     ContextGuard guard(context_);
-    return recoverLocked(failed_req, it->second->use_ubdma);
+    std::vector<void*> handles;
+    failAndRecreateLocked(failed_req, it->second->use_ubdma, &handles);
+    return handles;
 }
 
 Status LocalCopyEngine::submit(bool write, const std::vector<HixlOpDesc>& ops,
@@ -438,17 +430,12 @@ Status LocalCopyEngine::submit(bool write, const std::vector<HixlOpDesc>& ops,
                     ugroup->use_ubdma = true;
                     ugroup->ubdma_targets.assign(targets.begin(),
                                                  targets.end());
-                    uint64_t handle_id = next_handle_id_++;
-                    if (handle_id == 0) {
-                        handle_id = next_handle_id_++;
-                    }
-                    req = reinterpret_cast<void*>(
-                        static_cast<uintptr_t>(handle_id));
-                    groups_[req] = std::move(ugroup);
+                    req = publishGroupLocked(std::move(ugroup));
                     return Status::OK();
                 }
                 if (ures == UbDmaSubmitResult::kFailed) {
-                    failed_handles = recoverLocked(nullptr, /*use_ubdma=*/true);
+                    failAndRecreateLocked(nullptr, /*use_ubdma=*/true,
+                                          &failed_handles);
                     return Status::InternalError(
                         "UB DMA submit failed" LOC_MARK);
                 }
@@ -471,13 +458,6 @@ Status LocalCopyEngine::submit(bool write, const std::vector<HixlOpDesc>& ops,
         recycleGroupLocked(std::move(group));
         return flag_status;
     }
-
-    // This unpublished group owns its flags until any queued writes stop.
-    auto fail_stream = [&]() {
-        failed_handles = recoverLocked(nullptr, /*use_ubdma=*/false);
-        freeHostFlags(*group);
-        recycleGroupLocked(std::move(group));
-    };
 
     const size_t stream_count = group->stream_count;
     // Allocate slots before dispatch. Each worker writes only its own slot.
@@ -519,19 +499,27 @@ Status LocalCopyEngine::submit(bool write, const std::vector<HixlOpDesc>& ops,
     };
 
     if (!issueGroupLocked(stream_count, issue_stream)) {
-        fail_stream();
+        // Drain queued writes before releasing this unpublished group's flags.
+        failAndRecreateLocked(nullptr, /*use_ubdma=*/false, &failed_handles);
+        freeHostFlags(*group);
+        recycleGroupLocked(std::move(group));
         return Status::InternalError("ACL copy submission failed" LOC_MARK);
     }
 
+    req = publishGroupLocked(std::move(group));
+    return Status::OK();
+}
+
+void* LocalCopyEngine::publishGroupLocked(std::unique_ptr<Group> group) {
     // Monotonic opaque token so a released group handle is never reused by a
     // later submission while another thread is finishing a stale poll.
     uint64_t handle_id = next_handle_id_++;
     if (handle_id == 0) {
         handle_id = next_handle_id_++;
     }
-    req = reinterpret_cast<void*>(static_cast<uintptr_t>(handle_id));
+    auto* req = reinterpret_cast<void*>(static_cast<uintptr_t>(handle_id));
     groups_[req] = std::move(group);
-    return Status::OK();
+    return req;
 }
 
 bool LocalCopyEngine::issueGroupLocked(
@@ -602,13 +590,7 @@ TransferStatusEnum LocalCopyEngine::poll(void* req) {
         }
         if (pr == UbDmaPollResult::kFailed) {
             ContextGuard guard(context_);
-            ubdma_engine_->ResetOnError();
-            for (auto& [handle, g] : groups_) {
-                (void)handle;
-                if (g && g->use_ubdma) {
-                    g->failed = true;
-                }
-            }
+            failAndRecreateLocked(req, /*use_ubdma=*/true, nullptr);
             return TransferStatusEnum::FAILED;
         }
         return TransferStatusEnum::PENDING;

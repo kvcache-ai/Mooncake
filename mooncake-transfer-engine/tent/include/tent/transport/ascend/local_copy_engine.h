@@ -96,6 +96,7 @@ class LocalCopyEngine {
     };
 
     std::unique_ptr<Group> acquireGroupLocked();
+    void* publishGroupLocked(std::unique_ptr<Group> group);
     void recycleGroupLocked(std::unique_ptr<Group> group);
     Status createStreamsLocked();
     void destroyStreamsLocked();
@@ -108,7 +109,8 @@ class LocalCopyEngine {
     // True only when the streams are safe to reuse. A timeout with
     // outstanding records disables further submissions.
     bool drainStreamsLocked();
-    std::vector<void*> recoverLocked(void* failed_req, bool use_ubdma);
+    void failAndRecreateLocked(void* failed_req, bool use_ubdma,
+                               std::vector<void*>* failed_handles);
     static aclrtMemcpyKind memcpyKind(void* src, void* dst);
 
     mutable std::mutex mutex_;

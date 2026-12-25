@@ -1240,6 +1240,27 @@ TEST_F(AscendDirectTransportTest, FailedFirstSubmitDrainsAndReusesStreams) {
     for (auto event : events) aclrtDestroyEvent(event);
 }
 
+TEST_F(AscendDirectTransportTest, StaleTimeoutDoesNotDrainNewCopy) {
+    LocalCopyEngine engine;
+    ASSERT_TRUE(engine.initialize(ContextForDevice(0), 0, 1).ok());
+    g_defer_copies = true;
+    void *old = nullptr, *next = nullptr;
+    std::vector<void*> failed;
+    std::vector<aclrtEvent> first, second;
+    ASSERT_TRUE(engine.submit(true, {}, old, failed, first).ok());
+    ASSERT_EQ(engine.failAndRecreate(old), std::vector<void*>{old});
+    ASSERT_TRUE(engine.submit(true, {}, next, failed, second).ok());
+
+    // A second poller times out the old handle before it is released.
+    const int syncs = g_sync_calls.load();
+    EXPECT_EQ(engine.failAndRecreate(old), std::vector<void*>{old});
+    EXPECT_EQ(g_sync_calls.load(), syncs);
+    EXPECT_EQ(engine.poll(next), TransferStatusEnum::PENDING);
+    engine.finalize();
+    for (auto event : first) aclrtDestroyEvent(event);
+    for (auto event : second) aclrtDestroyEvent(event);
+}
+
 TEST_F(AscendDirectTransportTest, DrainContinuesAfterFirstStreamError) {
     CheckEarlierStreamWait(1);
 }
