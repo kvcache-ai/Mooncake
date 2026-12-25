@@ -6388,6 +6388,17 @@ class RdmaNotifySendSlotTest : public RdmaWorkersSharedQpTest {
    protected:
     static std::vector<uint64_t> posted;
     static bool refuse;
+    static int registrations;
+    static int deregistrations;
+    static bool fail_registration;
+    static ibv_mr* countRegMr(ibv_pd*, void*, size_t, int) {
+        ++registrations;
+        return fail_registration ? nullptr : &fake.mr;
+    }
+    static int countDeregMr(ibv_mr*) {
+        ++deregistrations;
+        return 0;
+    }
     static int postNotify(ibv_qp*, ibv_send_wr* wr, ibv_send_wr** bad_wr) {
         posted.push_back(wr->wr_id);
         *bad_wr = refuse ? wr : nullptr;
@@ -6397,11 +6408,20 @@ class RdmaNotifySendSlotTest : public RdmaWorkersSharedQpTest {
         RdmaWorkersSharedQpTest::SetUp();
         posted.clear();
         refuse = false;
+        registrations = 0;
+        deregistrations = 0;
+        fail_registration = false;
         fake.native.ops.post_send = postNotify;
+        auto& verbs = RdmaContextTestPeer::verbs(*context_);
+        verbs.ibv_reg_mr_default = countRegMr;
+        verbs.ibv_dereg_mr = countDeregMr;
     }
 };
 std::vector<uint64_t> RdmaNotifySendSlotTest::posted;
 bool RdmaNotifySendSlotTest::refuse = false;
+int RdmaNotifySendSlotTest::registrations = 0;
+int RdmaNotifySendSlotTest::deregistrations = 0;
+bool RdmaNotifySendSlotTest::fail_registration = false;
 
 TEST_F(RdmaNotifySendSlotTest, AFailedPostDoesNotTakeASendSlot) {
     RdmaEndPointTestPeer::markNotifyConnected(endpoint_);
@@ -6414,6 +6434,31 @@ TEST_F(RdmaNotifySendSlotTest, AFailedPostDoesNotTakeASendSlot) {
     ASSERT_TRUE(endpoint_->sendNotification("n", "m"));
     // 256 would reuse slot 0, whose wr_id 0 is still in flight.
     EXPECT_EQ(posted.back(), 255u);
+}
+
+TEST_F(RdmaNotifySendSlotTest, OnlyTheFirstSendRegistersTheSendBuffer) {
+    auto endpoint = std::make_shared<RdmaEndPoint>();
+    ASSERT_EQ(endpoint->construct(context_.get(), &params_->endpoint, "peer:1"),
+              0);
+    EXPECT_EQ(registrations, 1);  // the receive buffer
+    RdmaEndPointTestPeer::markNotifyConnected(endpoint);
+    ASSERT_TRUE(endpoint->sendNotification("n", "m"));
+    EXPECT_EQ(registrations, 2);
+    ASSERT_TRUE(endpoint->sendNotification("n", "m"));
+    EXPECT_EQ(registrations, 2);
+    EXPECT_EQ(endpoint->deconstruct(), 0);
+    EXPECT_EQ(deregistrations, 2);
+}
+
+TEST_F(RdmaNotifySendSlotTest, AFailedSendBufferRegistrationIsRetried) {
+    RdmaEndPointTestPeer::markNotifyConnected(endpoint_);
+    fail_registration = true;
+    EXPECT_FALSE(endpoint_->sendNotification("n", "m"));
+    EXPECT_TRUE(posted.empty());
+    EXPECT_TRUE(endpoint_->notifyConnected());
+    fail_registration = false;
+    EXPECT_TRUE(endpoint_->sendNotification("n", "m"));
+    EXPECT_EQ(posted, std::vector<uint64_t>{0});
 }
 
 // The handler reads the slice well past acknowledge(), which is what
