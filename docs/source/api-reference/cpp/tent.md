@@ -579,7 +579,7 @@ Sends a notification to a specific segment without data transfer.
 
 Over RDMA, every endpoint has a notification QP with two 16 MiB buffers, set up
 with the data connection. Setting `transports/rdma/endpoint/enable_notifications`
-to `false` (default `true`) skips them, which saves the memory and about 12 ms of
+to `false` (default `true`) skips them, which saves the memory and part of the
 connection setup on each side. Notifications to and from such an engine then go
 over RPC when `notification/rpc_fallback` is `true` (the default), and fail
 otherwise. Peers with different settings work together: a pair where either side

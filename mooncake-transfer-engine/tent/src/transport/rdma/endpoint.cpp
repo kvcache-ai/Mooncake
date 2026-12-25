@@ -196,10 +196,10 @@ int RdmaEndPoint::construct(RdmaContext* context, EndPointParams* params,
     // Allocate one contiguous recv buffer, logically split into
     // kNotifyMaxPendingSends slots. One MR covers every slot so high
     // endpoint counts do not explode ibv_reg_mr.
-    notify_recv_buffer_.resize(kNotifyBufferSize * kNotifyMaxPendingSends);
+    notify_recv_buffer_.reset(new char[kNotifyBufferBytes]);
     notify_recv_mr_ = context_->verbs_.ibv_reg_mr_default(
-        context_->nativePD(), notify_recv_buffer_.data(),
-        notify_recv_buffer_.size(), IBV_ACCESS_LOCAL_WRITE);
+        context_->nativePD(), notify_recv_buffer_.get(), kNotifyBufferBytes,
+        IBV_ACCESS_LOCAL_WRITE);
     if (!notify_recv_mr_) {
         PLOG(ERROR) << "Failed to register notification recv buffer";
         deconstruct();
@@ -208,10 +208,10 @@ int RdmaEndPoint::construct(RdmaContext* context, EndPointParams* params,
 
     // Allocate one contiguous send buffer, logically split into
     // kNotifyMaxPendingSends slots to avoid DMA-vs-overwrite races.
-    notify_send_buffer_.resize(kNotifyBufferSize * kNotifyMaxPendingSends);
+    notify_send_buffer_.reset(new char[kNotifyBufferBytes]);
     notify_send_mr_ = context_->verbs_.ibv_reg_mr_default(
-        context_->nativePD(), notify_send_buffer_.data(),
-        notify_send_buffer_.size(), IBV_ACCESS_LOCAL_WRITE);
+        context_->nativePD(), notify_send_buffer_.get(), kNotifyBufferBytes,
+        IBV_ACCESS_LOCAL_WRITE);
     if (!notify_send_mr_) {
         PLOG(ERROR) << "Failed to register notification send buffer";
         deconstruct();
@@ -282,7 +282,7 @@ int RdmaEndPoint::deconstructUnlocked() {
                     notify_recv_mr_ = nullptr;
                 }
             }
-            if (!notify_recv_mr_) notify_recv_buffer_.clear();
+            if (!notify_recv_mr_) notify_recv_buffer_.reset();
 
             if (notify_send_mr_) {
                 if (context_->verbs_.ibv_dereg_mr(notify_send_mr_)) {
@@ -292,7 +292,7 @@ int RdmaEndPoint::deconstructUnlocked() {
                     notify_send_mr_ = nullptr;
                 }
             }
-            if (!notify_send_mr_) notify_send_buffer_.clear();
+            if (!notify_send_mr_) notify_send_buffer_.reset();
         } else {
             result = -1;
         }
@@ -1271,13 +1271,12 @@ bool RdmaEndPoint::decodeNotifyPayload(const char* data, size_t byte_len,
 }
 
 void RdmaEndPoint::postNotifyRecv(size_t idx) {
-    if (!notify_qp_ || !notify_recv_mr_ || idx >= kNotifyMaxPendingSends ||
-        notify_recv_buffer_.size() < (idx + 1) * kNotifyBufferSize)
+    if (!notify_qp_ || !notify_recv_mr_ || idx >= kNotifyMaxPendingSends)
         return;
 
     ibv_sge sge = {};
     sge.addr = reinterpret_cast<uint64_t>(
-        notifySlotPtr(notify_recv_buffer_.data(), idx));
+        notifySlotPtr(notify_recv_buffer_.get(), idx));
     sge.length = kNotifyBufferSize;
     sge.lkey = notify_recv_mr_->lkey;
 
@@ -1427,7 +1426,7 @@ bool RdmaEndPoint::sendNotification(const std::string& name,
     // Pick the next send slot — flow control guarantees this slot's previous
     // DMA has completed (at most kNotifyMaxPendingSends-1 in-flight).
     size_t slot = notify_send_wr_id_ % kNotifyMaxPendingSends;
-    char* slot_ptr = notifySlotPtr(notify_send_buffer_.data(), slot);
+    char* slot_ptr = notifySlotPtr(notify_send_buffer_.get(), slot);
     uint32_t total_size = 0;
     if (!encodeNotifyPayload(slot_ptr, name, msg, &total_size)) {
         LOG(ERROR) << "Failed to encode notification payload";
@@ -1476,8 +1475,7 @@ bool RdmaEndPoint::handleNotifyRecv(size_t buffer_idx, size_t byte_len) {
             << " was torn down before the completion was handled";
         return false;
     }
-    if (buffer_idx >= kNotifyMaxPendingSends ||
-        notify_recv_buffer_.size() < (buffer_idx + 1) * kNotifyBufferSize) {
+    if (buffer_idx >= kNotifyMaxPendingSends) {
         LOG(ERROR) << "Invalid recv buffer index: " << buffer_idx;
         return false;
     }
@@ -1488,7 +1486,7 @@ bool RdmaEndPoint::handleNotifyRecv(size_t buffer_idx, size_t byte_len) {
         return false;
     }
 
-    char* data = notifySlotPtr(notify_recv_buffer_.data(), buffer_idx);
+    char* data = notifySlotPtr(notify_recv_buffer_.get(), buffer_idx);
     std::string name;
     std::string msg;
     if (!decodeNotifyPayload(data, byte_len, &name, &msg)) {
