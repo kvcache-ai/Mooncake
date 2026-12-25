@@ -309,6 +309,23 @@ struct MasterService::MemoryEviction {
        public:
         explicit OpLogReclaimer(MasterService& service) : service_(service) {}
 
+        bool WaitForRetry(ErrorCode error,
+                          std::chrono::milliseconds timeout) override {
+            if (error != ErrorCode::TASK_PENDING_LIMIT_EXCEEDED) {
+                return false;
+            }
+            const auto has_exclusive_waiter = [this] {
+                return service_.pending_exclusive_state_ops_.load(
+                           std::memory_order_acquire) > 0;
+            };
+            if (has_exclusive_waiter()) {
+                return false;
+            }
+            const bool woke = service_.ha_journal_.WaitForAvailableSlot(
+                timeout, has_exclusive_waiter);
+            return woke && !has_exclusive_waiter();
+        }
+
         tl::expected<eviction::Effect, ErrorCode> Apply(
             metadata::Namespace& ns, const route::WriteGuard& hold,
             const eviction::Plan& plan, const eviction::Report&) override {
@@ -324,11 +341,23 @@ struct MasterService::MemoryEviction {
             // consumed reservation cannot strand REMOVED replicas.
             auto reservation = service_.ReserveBatchOpLogSlot();
             if (!reservation) {
-                LOG(WARNING)
-                    << "Eviction: OpLog reservation failed for key=" << key
-                    << ", err=" << static_cast<int>(reservation.error())
-                    << ", stopping eviction scan";
-                return tl::make_unexpected(reservation.error());
+                const ErrorCode error = reservation.error();
+                if (error == ErrorCode::TASK_PENDING_LIMIT_EXCEEDED) {
+                    LOG_EVERY_N(WARNING, 100)
+                        << "Eviction: OpLog queue full for key="
+                        << hold.ref().key << ", err=" << static_cast<int>(error)
+                        << ", waiting for capacity";
+                    VLOG(1)
+                        << "Eviction: OpLog queue full for key="
+                        << hold.ref().key << ", err=" << static_cast<int>(error)
+                        << ", waiting for capacity";
+                } else {
+                    LOG(WARNING)
+                        << "Eviction: OpLog reservation failed for key=" << key
+                        << ", err=" << static_cast<int>(error)
+                        << ", stopping eviction scan";
+                }
+                return tl::make_unexpected(error);
             }
             std::vector<ReplicaID> removed_ids;
             metadata.VisitReplicas(in_plan, [&removed_ids](Replica& replica) {
@@ -1596,7 +1625,7 @@ tl::expected<bool, ErrorCode> MasterService::CommitRemountPlans(
     const std::vector<Segment>& segments,
     ClientSessionRegistry::Registration& remount,
     std::vector<RemountSegmentPlan>& plans) {
-    std::unique_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
+    ExclusiveMasterStateLock snapshot_lock(*this);
     // BeginRemount holds a shared lifecycle lock (excluding Restore/Reset) and
     // an exclusive client operation lock, so orphans can only be removed via
     // concurrent Adopt between Phase 1 and Phase 3, never inserted or replaced.
@@ -3207,7 +3236,7 @@ auto MasterService::GracefulUnmountSegment(const UUID& segment_id,
                                            uint64_t grace_period_ms)
     -> tl::expected<void, ErrorCode> {
     {
-        std::unique_lock<std::shared_mutex> lock(master_state_mutex_);
+        ExclusiveMasterStateLock lock(*this);
         auto segment_access = segment_pool_.AcquireWriteAccess();
 
         auto generation = segment_access.BeginGracefulUnmount(
@@ -4181,7 +4210,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
     // Exclude registration/removal before taking the snapshot lock. Restore
     // holds the lifecycle barrier, not the registry lock, so Ping can continue.
     auto restore = client_sessions_.BeginRestore();
-    std::unique_lock snapshot_lock(master_state_mutex_);
+    ExclusiveMasterStateLock snapshot_lock(*this);
     // The ordered writer initializes its sequence from durable_prefix.
     const auto& resolve_standby_object = ResolveStandbyObject;
 
