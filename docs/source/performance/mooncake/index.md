@@ -17,12 +17,12 @@ This section collects Mooncake performance evaluations and benchmark results for
 :maxdepth: 1
 :hidden:
 
-storage-benchmark
-allocator-benchmark-result
-allocation-strategy-benchmark-result
-ssd-offload-benchmark-results
-store-rs-benchmark
-store-rs-cold-tier-performance
-tebench
-thead-ppu-icn
+KV Cache Storage <storage-benchmark>
+Memory Allocator <allocator-benchmark-result>
+Allocation Strategies <allocation-strategy-benchmark-result>
+SSD Offload <ssd-offload-benchmark-results>
+Store-RS Benchmark Tool <store-rs-benchmark>
+Store-RS Cold Tier <store-rs-cold-tier-performance>
+Transfer Engine (tebench) <tebench>
+T-Head PPU Interconnects <thead-ppu-icn>
 :::

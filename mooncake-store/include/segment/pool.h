@@ -50,6 +50,7 @@ class SegmentPool final {
         std::span<const std::string> preferred_hca_names = {}) const;
 
     [[nodiscard]] StorageUsageSnapshot GetMemoryUsageSnapshot() const;
+    [[nodiscard]] uint64_t AllocatableMemoryBytes() const;
     [[nodiscard]] StorageUsage GetMemoryUsage() const noexcept {
         return memory_usage_tracker_->GetUsage();
     }

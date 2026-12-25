@@ -1848,6 +1848,27 @@ TEST_F(LocalHotCacheTest, CountMinSketchZeroDimensions) {
     EXPECT_EQ(sketch.count("zero_key"), 1);
 }
 
+TEST_F(LocalHotCacheTest, CountMinSketchPowerOfTwoAndArbitraryWidths) {
+    for (size_t width :
+         {size_t{1}, size_t{5}, size_t{8}, size_t{13}, size_t{64}}) {
+        CountMinSketch sketch(width, 4);
+        EXPECT_EQ(sketch.count("alpha"), 0) << "width=" << width;
+        EXPECT_EQ(sketch.increment("alpha"), 1) << "width=" << width;
+        const size_t decay_period = width / 2;
+        if (decay_period <= 1) {
+            // width=1 has decay_period=0, so the 1st increment auto-decays.
+            EXPECT_EQ(sketch.count("alpha"), 0) << "width=" << width;
+        } else {
+            EXPECT_EQ(sketch.count("alpha"), 1) << "width=" << width;
+            EXPECT_EQ(sketch.increment("alpha"), 2) << "width=" << width;
+            // width=5 has decay_period=2, so the 2nd increment auto-decays.
+            const uint8_t expected_after_second = decay_period == 2 ? 1 : 2;
+            EXPECT_EQ(sketch.count("alpha"), expected_after_second)
+                << "width=" << width;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Admission helpers when hot cache / sketch is disabled
 // ---------------------------------------------------------------------------

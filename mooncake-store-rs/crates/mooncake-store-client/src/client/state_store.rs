@@ -32,21 +32,7 @@ impl Drop for StaleCandidateReconcileGuard<'_> {
     }
 }
 
-impl RouteWriteGate {
-    fn lock(&self) -> RouteWritePermit<'_> {
-        RouteWritePermit {
-            guard: Some(self.state.lock()),
-        }
-    }
-}
 
-impl Drop for RouteWritePermit<'_> {
-    fn drop(&mut self) {
-        if let Some(guard) = self.guard.take() {
-            parking_lot::MutexGuard::unlock_fair(guard);
-        }
-    }
-}
 
 impl StoreState {
     fn memory_ref(&self) -> Result<&LocalMemoryState> {
@@ -708,6 +694,247 @@ mod state_store_tests {
             }
         }
         assert!(clock.entries.len() <= 64);
+    }
+
+    #[test]
+    fn clock_scan_continues_past_a_chunk_and_respects_segment_affinity() {
+        let runtime = test_runtime();
+        let tracker = HotReplicaTracker::default();
+        let target = SegmentName("target".to_string());
+        for i in 0..HotReplicaTracker::CLOCK_SCAN_CHUNK {
+            tracker.track_route(&test_route(&format!("other-{i}"), &runtime), &runtime);
+        }
+        let mut route = test_route("last", &runtime);
+        route.replicas[0].segment_name = target.clone();
+        tracker.track_route(&route, &runtime);
+        tracker.mark_hot_keys(std::slice::from_ref(&route.key));
+
+        let pick = || tracker.pick_victim(Some(&target), ColdTierEvictionPriorityPolicy::Clock, 0);
+        assert_eq!(pick().unwrap().route_key, route.key);
+        assert_eq!(tracker.clock.lock().hand, 0);
+        tracker.untrack_route(&route, &runtime);
+        assert!(pick().is_none());
+    }
+
+    #[test]
+    fn clock_scan_rechecks_reused_slots_between_chunks() {
+        let runtime = test_runtime();
+        let mut clock = StorageClockState::default();
+        let first = test_route("first", &runtime);
+        let old = test_route("old", &runtime);
+        clock.track_route(&first, &runtime);
+        clock.track_route(&old, &runtime);
+        clock.mark_hot_keys(std::slice::from_ref(&first.key));
+        let mut scan = ClockScan::new(clock.entries.len());
+        assert!(clock.scan_clock(None, 1, &mut scan).is_none());
+        clock.untrack_route(&old, &runtime);
+        let new = test_route("new", &runtime);
+        clock.track_fresh_route(&new, &runtime);
+        assert!(clock.scan_clock(None, 2, &mut scan).is_none());
+        assert_eq!(
+            clock.scan_clock(None, 1, &mut scan).unwrap().route_key,
+            new.key
+        );
+    }
+
+    #[test]
+    fn clock_scan_preserves_initial_ring_on_growth() {
+        let runtime = test_runtime();
+        let tracker = HotReplicaTracker::default();
+        let target = test_route("target", &runtime);
+        // The only matching entry requires the very last step of the third pass.
+        tracker
+            .clock
+            .lock()
+            .entries
+            .resize_with(HotReplicaTracker::CLOCK_SCAN_CHUNK, || None);
+        tracker.track_route(&target, &runtime);
+        tracker.mark_hot_keys(std::slice::from_ref(&target.key));
+        let mut other = test_route("other", &runtime);
+        other.replicas[0].segment_name = SegmentName::new("other");
+        *tracker.before_handoff.lock() = Some(Box::new(move |clock| {
+            clock.track_route(&other, &runtime);
+        }));
+
+        let victim = tracker.pick_victim(
+            Some(&target.replicas[0].segment_name),
+            ColdTierEvictionPriorityPolicy::Clock,
+            0,
+        );
+        assert_eq!(victim.unwrap().route_key, target.key);
+        assert_eq!(
+            tracker.clock.lock().entries.len(),
+            HotReplicaTracker::CLOCK_SCAN_CHUNK + 2
+        );
+    }
+
+    #[test]
+    fn clock_scan_bounds_reheating_and_skips_retries_for_missing_segments() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Exactly one chunk per pass. Reheat after the first or second pass,
+        // on every handoff, or search for a segment with no matching entry.
+        for (reheat, missing, expected_passes) in
+            [(1, false, 4), (2, false, 5), (0, false, 5), (0, true, 3)]
+        {
+            let runtime = test_runtime();
+            let tracker = HotReplicaTracker::default();
+            let target = test_route("target", &runtime);
+            tracker.track_route(&target, &runtime);
+            tracker.mark_hot_keys(std::slice::from_ref(&target.key));
+            tracker
+                .clock
+                .lock()
+                .entries
+                .resize_with(HotReplicaTracker::CLOCK_SCAN_CHUNK, || None);
+            let count = Arc::new(AtomicUsize::new(0));
+            let handoffs = count.clone();
+            let key = target.key.clone();
+            *tracker.before_handoff.lock() = Some(Box::new(move |clock| {
+                let pass = handoffs.fetch_add(1, Ordering::Relaxed) + 1;
+                assert!(pass < expected_passes);
+                if reheat == 0 || pass == reheat {
+                    clock.mark_hot_keys(std::slice::from_ref(&key));
+                }
+            }));
+            let segment = SegmentName::new("absent");
+            let victim = tracker.pick_victim(
+                missing.then_some(&segment),
+                ColdTierEvictionPriorityPolicy::Clock,
+                0,
+            );
+            assert_eq!(
+                victim.map(|id| id.route_key),
+                (reheat != 0).then_some(target.key)
+            );
+            assert_eq!(count.load(Ordering::Relaxed) + 1, expected_passes);
+        }
+    }
+
+    #[test]
+    fn clock_reservation_rechecks_identity_and_prefers_cold_entries() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for replace in [false, true] {
+            let tracker = HotReplicaTracker::default();
+            let runtime = test_runtime();
+            let hot = test_route("hot", &runtime);
+            let cold = test_route("cold", &runtime);
+            tracker.track_route(&hot, &runtime);
+            tracker.track_route(&cold, &runtime);
+            tracker.untrack_route(&cold, &runtime);
+            tracker.mark_hot_keys(std::slice::from_ref(&hot.key));
+            tracker
+                .clock
+                .lock()
+                .entries
+                .resize_with(HotReplicaTracker::CLOCK_SCAN_CHUNK, || None);
+            let pass = AtomicUsize::new(0);
+            let cold_key = cold.key.clone();
+            *tracker.before_handoff.lock() = Some(Box::new(move |clock| {
+                if pass.fetch_add(1, Ordering::Relaxed) == 3 {
+                    if replace {
+                        clock.untrack_route(&hot, &runtime);
+                        let mut replacement = hot.clone();
+                        replacement.replicas[0].allocation_id = Some(99);
+                        clock.track_fresh_route(&replacement, &runtime);
+                    } else {
+                        clock.track_route(&cold, &runtime);
+                    }
+                } else {
+                    clock.mark_hot_keys(std::slice::from_ref(&hot.key));
+                }
+            }));
+            let choice = tracker.select_victim(
+                None,
+                ColdTierEvictionPriorityPolicy::Clock,
+                0,
+                ReadCreditPolicy::AllowOneOverride,
+            );
+            if replace {
+                assert!(choice.is_none());
+            } else {
+                assert!(matches!(choice, Some(ClockChoice::Cold(id)) if id.route_key == cold_key));
+            }
+        }
+    }
+
+    #[test]
+    fn clock_scan_stops_if_ring_shrinks() {
+        check_invalidated_fallback(true);
+    }
+
+    #[test]
+    fn clock_reservation_skips_hit_after_last_visit() {
+        check_invalidated_fallback(false);
+    }
+
+    fn check_invalidated_fallback(shrink: bool) {
+        let tracker = HotReplicaTracker::default();
+        let runtime = test_runtime();
+        let hot = test_route("hot", &runtime);
+        tracker.track_route(&hot, &runtime);
+        tracker.mark_hot_keys(std::slice::from_ref(&hot.key));
+        let mut clock = tracker.clock.lock();
+        clock
+            .entries
+            .resize_with(HotReplicaTracker::CLOCK_SCAN_CHUNK + 1, || None);
+        drop(clock);
+        *tracker.before_handoff.lock() = Some(Box::new(move |clock| {
+            // One handoff after the first chunk, one at each wrap. The
+            // fifth visit to slot zero precedes the last handoff.
+            if shrink {
+                clock.entries.truncate(1);
+            } else {
+                clock.mark_hot_keys(std::slice::from_ref(&hot.key));
+            }
+        }));
+        assert!(tracker
+            .select_victim(
+                None,
+                ColdTierEvictionPriorityPolicy::Clock,
+                0,
+                ReadCreditPolicy::AllowOneOverride,
+            )
+            .is_none());
+    }
+
+    #[test]
+    fn clock_scan_allows_updates_but_excludes_other_pickers() {
+        use std::sync::mpsc::sync_channel;
+
+        let tracker = HotReplicaTracker::default();
+        let runtime = test_runtime();
+        let route = test_route("hot", &runtime);
+        tracker.track_route(&route, &runtime);
+        tracker.mark_hot_keys(std::slice::from_ref(&route.key));
+        tracker
+            .clock
+            .lock()
+            .entries
+            .resize_with(16 * HotReplicaTracker::CLOCK_SCAN_CHUNK, || None);
+        let (tx, rx) = sync_channel(0);
+        let mut start = Some(tx);
+        *tracker.before_handoff.lock() = Some(Box::new(move |_| {
+            if let Some(tx) = start.take() {
+                tx.send(()).unwrap();
+            }
+            std::thread::yield_now();
+        }));
+
+        std::thread::scope(|scope| {
+            let tracker_ref = &tracker;
+            let update = scope.spawn(move || {
+                rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                let mut clock = tracker_ref.clock.lock();
+                assert!(tracker_ref.selection.try_lock().is_none());
+                clock.mark_hot_keys(&[route.key]);
+            });
+            assert!(tracker
+                .pick_victim(None, ColdTierEvictionPriorityPolicy::Clock, 0)
+                .is_some());
+            update.join().unwrap();
+        });
     }
 
     #[test]
@@ -1887,11 +2114,11 @@ impl StorageOwnerState {
         }
         let has_usable_cold_tier_device = self.has_usable_cold_tier_device()?;
 
-        let budget = self.hot_replicas.clock.lock().eviction_budget();
+        let budget = self.hot_replicas.candidate_budget();
         let mut victims = Vec::with_capacity(batch_size.min(budget));
         let mut seen = BTreeSet::new();
         for _ in 0..budget.max(1) {
-            let victim = self.hot_replicas.clock.lock().pick_victim(
+            let victim = self.hot_replicas.pick_victim(
                 None,
                 self.offload_priority.eviction_policy,
                 self.offload_priority.eviction_scan_limit,
@@ -2111,30 +2338,34 @@ impl StorageOwnerState {
     }
 
     fn evict_one_for_reservation(
-        self: &Arc<Self>,
+        &self,
         preferred_segment: Option<&SegmentName>,
+        protected_keys: &[ObjectKey],
     ) -> Result<bool> {
-        let preferred_segment = preferred_segment.cloned();
-        if tokio::runtime::Handle::try_current().is_ok() {
-            let storage_owner = Arc::clone(self);
-            let thread = std::thread::Builder::new()
+        // Build the lookup only on a reserve miss. The scoped worker joins
+        // before the caller can release the batch's keys.
+        let protected = protected_keys.iter().collect::<BTreeSet<_>>();
+        let evict = || self.evict_one_for_reservation_blocking(preferred_segment, &protected);
+        if tokio::runtime::Handle::try_current().is_err() {
+            return evict();
+        }
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
                 .name(format!(
                     "mooncake-storage-owner-reserve-evict-{}",
                     self.runtime.stable_id.0
                 ))
-                .spawn(move || {
-                    storage_owner.evict_one_for_reservation_blocking(preferred_segment.as_ref())
-                })
+                .spawn_scoped(scope, evict)
                 .map_err(|error| {
                     StoreError::Transport(format!(
                         "failed to spawn storage-owner eviction worker: {error}"
                     ))
-                })?;
-            return thread.join().map_err(|_| {
-                StoreError::Transport("storage-owner eviction worker panicked".to_string())
-            })?;
-        }
-        self.evict_one_for_reservation_blocking(preferred_segment.as_ref())
+                })?
+                .join()
+                .map_err(|_| {
+                    StoreError::Transport("storage-owner eviction worker panicked".to_string())
+                })?
+        })
     }
 
     pub(super) fn evict_one_clean_and_reserve_bounded(
@@ -2156,7 +2387,7 @@ impl StorageOwnerState {
                 return Ok(Some(reservation));
             }
         }
-        let budget = self.hot_replicas.eviction_budget().max(1);
+        let budget = self.hot_replicas.candidate_budget().max(1);
         for _ in 0..budget {
             let victim = self.hot_replicas.pick_victim(
                 preferred_segment,
@@ -2218,6 +2449,7 @@ impl StorageOwnerState {
     fn evict_one_for_reservation_blocking(
         &self,
         preferred_segment: Option<&SegmentName>,
+        protected_keys: &BTreeSet<&ObjectKey>,
     ) -> Result<bool> {
         if self.process_pending_deletes(PENDING_DELETE_CONFIRMATION_BATCH)? > 0 {
             return Ok(true);
@@ -2228,13 +2460,23 @@ impl StorageOwnerState {
         if self.process_pending_evictions(PENDING_EVICTION_CONFIRMATION_BATCH)? > 0 {
             return Ok(true);
         }
-        if preferred_segment.is_none()
+        // The background batch selector has no per-request exclusions.
+        // Protected reservations use the filtered single-victim path below.
+        if protected_keys.is_empty()
+            && preferred_segment.is_none()
             && self.has_usable_cold_tier_device()?
             && self.evict_background_batch(u64::MAX, DEFAULT_OFFLOAD_MATERIALIZE_BATCH)? > 0
         {
             return Ok(true);
         }
-        if self.evict_one_blocking(preferred_segment)? {
+        if self
+            .evict_one_for(
+                preferred_segment,
+                ReadCreditPolicy::AllowOneOverride,
+                protected_keys,
+            )?
+            .made_progress
+        {
             return Ok(true);
         }
         // A reserve miss that cannot make progress through normal CLOCK
@@ -2456,6 +2698,19 @@ impl StorageOwnerState {
         &self,
         preferred_segment: Option<&SegmentName>,
     ) -> Result<EvictionAttempt> {
+        self.evict_one_for(
+            preferred_segment,
+            ReadCreditPolicy::Respect,
+            &BTreeSet::new(),
+        )
+    }
+
+    fn evict_one_for(
+        &self,
+        preferred_segment: Option<&SegmentName>,
+        read_credits: ReadCreditPolicy,
+        protected_keys: &BTreeSet<&ObjectKey>,
+    ) -> Result<EvictionAttempt> {
         let tracker = OperationTracker::new("storage_owner_evict_one");
         let result = (|| {
             if self.process_pending_deletes(PENDING_DELETE_CONFIRMATION_BATCH)? > 0 {
@@ -2470,25 +2725,26 @@ impl StorageOwnerState {
                     ..EvictionAttempt::default()
                 });
             }
-            let budget = {
-                let clock = self.hot_replicas.clock.lock();
-                clock.eviction_budget()
-            };
+            let budget = self.hot_replicas.candidate_budget();
             for _ in 0..budget.max(1) {
-                let victim = {
-                    let mut clock = self.hot_replicas.clock.lock();
-                    clock.pick_victim(
-                        preferred_segment,
-                        self.offload_priority.eviction_policy,
-                        self.offload_priority.eviction_scan_limit,
-                    )
-                };
-                let Some(victim) = victim else {
+                let choice = self.hot_replicas.select_victim_with_protected_keys(
+                    preferred_segment,
+                    self.offload_priority.eviction_policy,
+                    self.offload_priority.eviction_scan_limit,
+                    read_credits,
+                    protected_keys,
+                );
+                let Some(victim) = choice else {
                     break;
                 };
-                let outcome = self.evict_candidate_with_outcome(&victim)?;
+                let outcome = self.evict_candidate_with_outcome(victim.id())?;
                 if outcome.made_progress {
                     return Ok(outcome);
+                }
+                // A protected candidate gets one attempt, including all normal
+                // pin, allocation identity and route checks. Never loop on it.
+                if matches!(victim, ClockChoice::Protected(_)) {
+                    break;
                 }
             }
             // No CLOCK victim made progress. A bounded allocator-candidate pass
@@ -3511,7 +3767,7 @@ impl StorageOwnerState {
                     route_count = route_count.saturating_add(1);
                     Ok(())
                 })?;
-            *self.hot_replicas.clock.lock() = clock;
+            self.hot_replicas.replace_clock(clock);
             debug!(
                 runtime = %self.runtime,
                 routes = route_count,
@@ -3550,8 +3806,52 @@ pub(in crate::client) fn nof_backing_clock_segment(target_id: &str) -> SegmentNa
     SegmentName::new(format!("__nof_backing__/{target_id}"))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadCreditPolicy {
+    Respect,
+    AllowOneOverride,
+}
+
+enum ClockChoice {
+    Cold(ClockEntryId),
+    Protected(ClockEntryId),
+}
+
+impl ClockChoice {
+    fn id(&self) -> &ClockEntryId {
+        match self {
+            Self::Cold(id) | Self::Protected(id) => id,
+        }
+    }
+}
+
+struct ClockScan {
+    ring_len: usize,
+    saw_protected: bool,
+    remember_read: bool,
+    first_read: Option<(usize, ClockEntryId)>,
+    last_read: Option<(usize, ClockEntryId)>,
+}
+
+impl ClockScan {
+    fn new(ring_len: usize) -> Self {
+        Self {
+            ring_len,
+            saw_protected: false,
+            remember_read: false,
+            first_read: None,
+            last_read: None,
+        }
+    }
+}
+
 impl StorageClockState {
     const READ_HOT_CLOCK_CREDIT: u8 = 2;
+    const BASE_CLOCK_PASSES: usize = Self::READ_HOT_CLOCK_CREDIT as usize + 1;
+    // A single selection can extend the base scan when hits restore credits.
+    // Its 5N slot limit is independent of the outer candidate budget.
+    const MAX_CLOCK_PASSES: usize = 5;
+    const REMEMBER_ON_PASS: usize = Self::MAX_CLOCK_PASSES - 1;
 
     fn for_runtime(runtime: &ClientRuntimeId) -> Self {
         Self {
@@ -3561,8 +3861,8 @@ impl StorageClockState {
         }
     }
 
-    fn eviction_budget(&self) -> usize {
-        self.entries.len().saturating_mul(3)
+    fn base_scan_steps(&self) -> usize {
+        self.entries.len().saturating_mul(Self::BASE_CLOCK_PASSES)
     }
 
     fn tracked_replica_count_excluding(&self, excluded: &BTreeSet<ClockEntryId>) -> usize {
@@ -3778,47 +4078,125 @@ impl StorageClockState {
         RouteTrafficReport::new(keys.len(), bytes)
     }
 
+    #[cfg(test)]
     fn pick_victim(
         &mut self,
         preferred_segment: Option<&SegmentName>,
         policy: ColdTierEvictionPriorityPolicy,
         scan_limit: usize,
     ) -> Option<ClockEntryId> {
+        self.pick_victim_with_protected_keys(
+            preferred_segment,
+            policy,
+            scan_limit,
+            &BTreeSet::new(),
+        )
+    }
+
+    fn pick_victim_with_protected_keys(
+        &mut self,
+        preferred_segment: Option<&SegmentName>,
+        policy: ColdTierEvictionPriorityPolicy,
+        scan_limit: usize,
+        protected_keys: &BTreeSet<&ObjectKey>,
+    ) -> Option<ClockEntryId> {
         match policy {
-            ColdTierEvictionPriorityPolicy::Clock => self.pick_victim_clock(preferred_segment),
-            ColdTierEvictionPriorityPolicy::ColdestLargestFirst => {
-                self.pick_victim_coldest_largest_first(preferred_segment, scan_limit)
+            ColdTierEvictionPriorityPolicy::Clock => {
+                self.pick_victim_clock_with_protected_keys(preferred_segment, protected_keys)
             }
+            ColdTierEvictionPriorityPolicy::ColdestLargestFirst => self
+                .pick_victim_coldest_largest_first(preferred_segment, scan_limit, protected_keys),
         }
     }
 
+    #[cfg(test)]
     fn pick_victim_clock(
         &mut self,
         preferred_segment: Option<&SegmentName>,
     ) -> Option<ClockEntryId> {
-        if self.entries.is_empty() {
+        self.pick_victim_clock_with_protected_keys(preferred_segment, &BTreeSet::new())
+    }
+
+    fn pick_victim_clock_with_protected_keys(
+        &mut self,
+        preferred_segment: Option<&SegmentName>,
+        protected_keys: &BTreeSet<&ObjectKey>,
+    ) -> Option<ClockEntryId> {
+        let mut scan = ClockScan::new(self.entries.len());
+        self.scan_clock_with_protected_keys(
+            preferred_segment,
+            self.base_scan_steps(),
+            &mut scan,
+            protected_keys,
+        )
+    }
+
+    #[cfg(test)]
+    fn scan_clock(
+        &mut self,
+        preferred_segment: Option<&SegmentName>,
+        limit: usize,
+        scan: &mut ClockScan,
+    ) -> Option<ClockEntryId> {
+        self.scan_clock_with_protected_keys(preferred_segment, limit, scan, &BTreeSet::new())
+    }
+
+    fn scan_clock_with_protected_keys(
+        &mut self,
+        preferred_segment: Option<&SegmentName>,
+        limit: usize,
+        scan: &mut ClockScan,
+        protected_keys: &BTreeSet<&ObjectKey>,
+    ) -> Option<ClockEntryId> {
+        if scan.ring_len == 0 {
             return None;
         }
-        let limit = self.eviction_budget().max(1);
+        // remove_id leaves holes. Slots must not move or disappear during a
+        // handoff. Appended slots belong to the next selection.
+        debug_assert!(scan.ring_len <= self.entries.len());
+        self.hand %= scan.ring_len;
+        let mut last_read = None;
         for _ in 0..limit {
-            let index = self.hand % self.entries.len();
-            self.hand = (self.hand + 1) % self.entries.len();
+            let index = self.hand;
+            self.hand += 1;
+            if self.hand == scan.ring_len {
+                self.hand = 0;
+            }
             let Some(entry) = self.entries[index].as_mut() else {
                 continue;
             };
             if preferred_segment.is_some_and(|segment| entry.id.segment_name != *segment) {
                 continue;
             }
+            if protected_keys.contains(&entry.id.route_key) {
+                continue;
+            }
             if entry.hot_credit > 0 {
+                if scan.remember_read {
+                    if scan.first_read.is_none() {
+                        scan.first_read = Some((index, entry.id.clone()));
+                    } else {
+                        last_read = Some(index);
+                    }
+                }
+                scan.saw_protected = true;
                 entry.hot_credit -= 1;
                 entry.hot = entry.hot_credit > 0;
                 continue;
             }
             if entry.fresh_write {
+                scan.saw_protected = true;
                 entry.fresh_write = false;
                 continue;
             }
             return Some(entry.id.clone());
+        }
+        // The last matching replica has the shortest window for another hit
+        // after its final visit. Copy its identity only once per locked chunk.
+        if let Some(index) = last_read {
+            scan.last_read = self.entries[index]
+                .as_ref()
+                .map(|entry| (index, entry.id.clone()));
         }
         None
     }
@@ -3887,6 +4265,8 @@ impl StorageClockState {
         let Some(index) = self.by_id.remove(id) else {
             return;
         };
+        // Scans retain slot indices across handoffs. Never compact or shrink
+        // here. Whole-ring replacement must hold the selection lock.
         self.entries[index] = None;
         self.free_slots.push(index);
         if let Some(indices) = self.by_key.get_mut(&id.route_key) {
@@ -3932,11 +4312,12 @@ impl StorageClockState {
         &mut self,
         preferred_segment: Option<&SegmentName>,
         scan_limit: usize,
+        protected_keys: &BTreeSet<&ObjectKey>,
     ) -> Option<ClockEntryId> {
         if self.entries.is_empty() {
             return None;
         }
-        let limit = scan_limit.max(1).min(self.eviction_budget().max(1));
+        let limit = scan_limit.max(1).min(self.base_scan_steps().max(1));
         let mut selected: Option<(ClockEntryId, u64)> = None;
         for _ in 0..limit {
             let index = self.hand % self.entries.len();
@@ -3945,6 +4326,9 @@ impl StorageClockState {
                 continue;
             };
             if preferred_segment.is_some_and(|segment| entry.id.segment_name != *segment) {
+                continue;
+            }
+            if protected_keys.contains(&entry.id.route_key) {
                 continue;
             }
             if entry.hot {
@@ -3962,14 +4346,26 @@ impl StorageClockState {
 
 #[allow(dead_code)]
 impl HotReplicaTracker {
+    const CLOCK_SCAN_CHUNK: usize = 4096;
+
     fn for_runtime(runtime: &ClientRuntimeId) -> Self {
         Self {
+            selection: Mutex::new(()),
             clock: Mutex::new(StorageClockState::for_runtime(runtime)),
+            #[cfg(test)]
+            before_handoff: Mutex::new(None),
         }
     }
 
-    fn eviction_budget(&self) -> usize {
-        self.clock.lock().eviction_budget()
+    // Preserve the existing outer retry limit. Each attempt can run a full
+    // selection, so this counts candidates, not slots inspected.
+    fn candidate_budget(&self) -> usize {
+        const ATTEMPTS_PER_SLOT: usize = 3;
+        self.clock
+            .lock()
+            .entries
+            .len()
+            .saturating_mul(ATTEMPTS_PER_SLOT)
     }
 
     fn track_route(&self, route: &ObjectRoute, runtime: &ClientRuntimeId) {
@@ -4008,9 +4404,116 @@ impl HotReplicaTracker {
         policy: ColdTierEvictionPriorityPolicy,
         scan_limit: usize,
     ) -> Option<ClockEntryId> {
-        self.clock
-            .lock()
-            .pick_victim(preferred_segment, policy, scan_limit)
+        match self.select_victim_with_protected_keys(
+            preferred_segment,
+            policy,
+            scan_limit,
+            ReadCreditPolicy::Respect,
+            &BTreeSet::new(),
+        ) {
+            Some(ClockChoice::Cold(id)) => Some(id),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn select_victim(
+        &self,
+        preferred_segment: Option<&SegmentName>,
+        policy: ColdTierEvictionPriorityPolicy,
+        scan_limit: usize,
+        read_credits: ReadCreditPolicy,
+    ) -> Option<ClockChoice> {
+        self.select_victim_with_protected_keys(
+            preferred_segment,
+            policy,
+            scan_limit,
+            read_credits,
+            &BTreeSet::new(),
+        )
+    }
+
+    fn select_victim_with_protected_keys(
+        &self,
+        preferred_segment: Option<&SegmentName>,
+        policy: ColdTierEvictionPriorityPolicy,
+        scan_limit: usize,
+        read_credits: ReadCreditPolicy,
+        protected_keys: &BTreeSet<&ObjectKey>,
+    ) -> Option<ClockChoice> {
+        let _selection = self.selection.lock();
+        let mut clock = self.clock.lock();
+        if policy != ColdTierEvictionPriorityPolicy::Clock
+            || clock.base_scan_steps() <= Self::CLOCK_SCAN_CHUNK
+        {
+            return clock
+                .pick_victim_with_protected_keys(
+                    preferred_segment,
+                    policy,
+                    scan_limit,
+                    protected_keys,
+                )
+                .map(ClockChoice::Cold);
+        }
+
+        let mut scan = ClockScan::new(clock.entries.len());
+        for pass in 1..=StorageClockState::MAX_CLOCK_PASSES {
+            // A hit between chunks can restore both credits. Only extend the
+            // scan if a matching entry was still protected on the last pass.
+            if pass > StorageClockState::BASE_CLOCK_PASSES && !scan.saw_protected {
+                break;
+            }
+            scan.saw_protected = false;
+            // Remember both ends of the matching set before the final pass.
+            // A cold alternative still takes priority.
+            scan.remember_read = read_credits == ReadCreditPolicy::AllowOneOverride
+                && pass == StorageClockState::REMEMBER_ON_PASS;
+            let mut remaining = scan.ring_len;
+            while remaining > 0 {
+                if pass != 1 || remaining != scan.ring_len {
+                    #[cfg(test)]
+                    if let Some(hook) = self.before_handoff.lock().as_mut() {
+                        hook(&mut clock);
+                    }
+                    parking_lot::MutexGuard::bump(&mut clock);
+                    // A shorter ring invalidates both the cursor and any saved victim.
+                    if clock.entries.len() < scan.ring_len {
+                        return None;
+                    }
+                }
+                let steps = remaining.min(Self::CLOCK_SCAN_CHUNK);
+                if let Some(victim) = clock.scan_clock_with_protected_keys(
+                    preferred_segment,
+                    steps,
+                    &mut scan,
+                    protected_keys,
+                ) {
+                    return Some(ClockChoice::Cold(victim));
+                }
+                remaining -= steps;
+            }
+        }
+        // On a sparse ring even the last match can be hit again before the
+        // scan ends. Keep the first as a backup, but return at most one victim.
+        for (index, id) in [scan.last_read, scan.first_read].into_iter().flatten() {
+            let Some(entry) = clock.entries.get(index).and_then(Option::as_ref) else {
+                continue;
+            };
+            // Full credit means a newer hit since the final visit.
+            if entry.id == id
+                && !entry.fresh_write
+                && entry.hot_credit != StorageClockState::READ_HOT_CLOCK_CREDIT
+            {
+                clock.hand = (index + 1) % scan.ring_len;
+                return Some(ClockChoice::Protected(id));
+            }
+        }
+        None
+    }
+
+    fn replace_clock(&self, clock: StorageClockState) {
+        let _selection = self.selection.lock();
+        *self.clock.lock() = clock;
     }
 
     fn remove_id(&self, id: &ClockEntryId) {
@@ -4026,7 +4529,7 @@ impl HotReplicaTracker {
         for route in routes {
             clock.track_route(route, runtime);
         }
-        *self.clock.lock() = clock;
+        self.replace_clock(clock);
     }
 }
 

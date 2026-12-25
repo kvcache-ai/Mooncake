@@ -244,7 +244,7 @@ ErrorCode ClientTestWrapper::BatchSmoke(const std::string& key_prefix) {
 }
 
 bool ClientTestWrapper::HasDiskReplica(const std::string& key) {
-    auto query_result = client_->Query(key);
+    auto query_result = client_->QueryReadOnly(key);
     if (!query_result.has_value()) return false;
     for (const auto& replica : query_result.value().replicas) {
         if (replica.is_disk_replica()) return true;
@@ -253,7 +253,7 @@ bool ClientTestWrapper::HasDiskReplica(const std::string& key) {
 }
 
 bool ClientTestWrapper::HasLocalDiskReplica(const std::string& key) {
-    auto query_result = client_->Query(key);
+    auto query_result = client_->QueryReadOnly(key);
     if (!query_result.has_value()) return false;
     for (const auto& replica : query_result.value().replicas) {
         if (replica.is_local_disk_replica()) return true;
@@ -262,7 +262,7 @@ bool ClientTestWrapper::HasLocalDiskReplica(const std::string& key) {
 }
 
 bool ClientTestWrapper::HasMemoryReplica(const std::string& key) {
-    auto query_result = client_->Query(key);
+    auto query_result = client_->QueryReadOnly(key);
     if (!query_result.has_value()) return false;
     for (const auto& replica : query_result.value().replicas) {
         if (replica.is_memory_replica()) return true;

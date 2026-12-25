@@ -7,8 +7,8 @@ snapshots.
 :::{toctree}
 :maxdepth: 1
 
-reshard-manifest
-model-weight-reshard-planner
-model-weight-store-upload-planning
-weight-management
+Resource Manifest <reshard-manifest>
+Weight Reshard Planner <model-weight-reshard-planner>
+Weight Upload Planning <model-weight-store-upload-planning>
+Weight Management <weight-management>
 :::

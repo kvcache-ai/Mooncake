@@ -3,7 +3,7 @@
 #pragma once
 
 #include <gtest/gtest.h>
-#include <cuda.h>
+#include "cuda_driver.h"
 #include <cuda_runtime.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -204,16 +204,18 @@ inline void increment(void* address) {
 }
 )ptx";
     CUmodule module;
-    ASSERT_EQ(cuModuleLoadData(&module, program), CUDA_SUCCESS);
+    ASSERT_EQ(MOONCAKE_CUDA_SYMBOL(cuModuleLoadData)(&module, program),
+              CUDA_SUCCESS);
     CUfunction function;
-    ASSERT_EQ(cuModuleGetFunction(&function, module, "increment"),
+    ASSERT_EQ(MOONCAKE_CUDA_SYMBOL(cuModuleGetFunction)(&function, module,
+                                                        "increment"),
               CUDA_SUCCESS);
     void* arguments[] = {&address};
-    ASSERT_EQ(cuLaunchKernel(function, 1, 1, 1, 1, 1, 1, 0, nullptr, arguments,
-                             nullptr),
+    ASSERT_EQ(MOONCAKE_CUDA_SYMBOL(cuLaunchKernel)(
+                  function, 1, 1, 1, 1, 1, 1, 0, nullptr, arguments, nullptr),
               CUDA_SUCCESS);
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-    ASSERT_EQ(cuModuleUnload(module), CUDA_SUCCESS);
+    ASSERT_EQ(MOONCAKE_CUDA_SYMBOL(cuModuleUnload)(module), CUDA_SUCCESS);
 }
 
 inline void copy(TransferEngine& engine, SegmentID peer, void* local,

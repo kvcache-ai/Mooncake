@@ -6,6 +6,7 @@
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <concepts>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstdint>
@@ -29,20 +30,24 @@ namespace mooncake {
 // A caller can use this before publishing sub-batches to preserve the legacy
 // path for overlapping destinations. The common ordered case allocates no
 // storage; shuffled input needs one interval index, never payload copies.
-inline bool independentTransferDestinations(
-    std::span<const uintptr_t> addresses, std::span<const size_t> lengths) {
+template <class Addresses, class Lengths>
+    requires std::unsigned_integral<typename Addresses::value_type> &&
+             std::unsigned_integral<typename Lengths::value_type>
+bool independentTransferDestinations(const Addresses& addresses,
+                                     const Lengths& lengths) {
+    using Address = typename Addresses::value_type;
     if (addresses.size() != lengths.size()) return false;
     bool ordered = true;
-    uintptr_t previous_end = 0;
+    Address previous_end = 0;
     for (size_t i = 0; i < addresses.size(); ++i) {
         if (lengths[i] == 0 ||
-            lengths[i] > std::numeric_limits<uintptr_t>::max() - addresses[i])
+            lengths[i] > std::numeric_limits<Address>::max() - addresses[i])
             return false;
         if (i && addresses[i] < previous_end) ordered = false;
         previous_end = addresses[i] + lengths[i];
     }
     if (ordered) return true;
-    std::vector<std::pair<uintptr_t, uintptr_t>> intervals;
+    std::vector<std::pair<Address, Address>> intervals;
     intervals.reserve(addresses.size());
     for (size_t i = 0; i < addresses.size(); ++i)
         intervals.emplace_back(addresses[i], addresses[i] + lengths[i]);
@@ -52,12 +57,52 @@ inline bool independentTransferDestinations(
     return true;
 }
 
+enum class BatchTransferStage {
+    None,
+    Build,
+    Allocate,
+    Submit,
+    Progress,
+    Collect,
+    Execute
+};
+enum class BatchTransferStop {
+    None,
+    TransferFailure,
+    OperationError,
+    Deadline,
+    Shutdown
+};
+
+struct BatchTransferInfo {
+    bool submit_failed = false;
+    bool retryable = false;
+    bool all_drained = true;
+    BatchTransferStage error_stage = BatchTransferStage::None;
+    BatchTransferStop stop_reason = BatchTransferStop::None;
+    std::string release_error;
+
+    // Check the operation Status separately. A successful call can still
+    // report failed descriptors or a deadline reached before completion.
+    [[nodiscard]] bool allCompleted(std::span<const uint8_t> states,
+                                    uint8_t completed_state) const {
+        return !submit_failed && all_drained && release_error.empty() &&
+               error_stage == BatchTransferStage::None &&
+               stop_reason == BatchTransferStop::None &&
+               std::all_of(states.begin(), states.end(),
+                           [completed_state](uint8_t state) {
+                               return state == completed_state;
+                           });
+    }
+};
+
 // A bounded, engine-owned executor for independent synchronous sub-batches.
 // All callbacks finish before execute() returns. Native cleanup follows the
 // ordinary batch contract, including deferred cleanup on failure or timeout.
 class BatchSubmitExecutor {
    public:
     using Clock = std::chrono::steady_clock;
+    using StopReason = BatchTransferStop;
     struct Result {
         int code = 0;
         std::string error;
@@ -92,41 +137,116 @@ class BatchSubmitExecutor {
         size_t begin;
         size_t end;
     };
-    struct Cancellation {
-        std::atomic<bool>& stopped;
+    struct ParentBatch;
+    using Work = std::function<Result(Range, ParentBatch&)>;
+
+    // One attempt owns all ranges. Each callback writes just its own
+    // SubBatch and output slice. Only the caller reads them after joining.
+    struct ParentBatch {
+        enum class TransferState { NotSubmitted, MayBeInFlight, Drained };
+        struct SubBatch {
+            TransferState transfer_state = TransferState::NotSubmitted;
+            Result result;
+            BatchTransferStage error_stage = BatchTransferStage::None;
+            std::string secondary_errors, release_error;
+        };
+
+        ParentBatch(size_t count, Clock::time_point until,
+                    std::span<uint8_t> output, Work function)
+            : deadline(until),
+              states(output),
+              sub_batches(count),
+              work(std::move(function)),
+              remaining_sub_batches(count) {}
+
         Clock::time_point deadline;
-        const std::atomic<bool>* shutdown = nullptr;
-        // A sibling failure stops new submissions, but accepted siblings keep
-        // their ordinary polling lifecycle until terminal, deadline or
-        // shutdown.
-        bool requested() const {
-            return stopped.load(std::memory_order_acquire) || expired();
+        Clock::time_point drain_deadline = Clock::time_point::max();
+        std::span<uint8_t> states;
+        std::vector<SubBatch> sub_batches;
+        Work work;
+        std::atomic<bool> stop_submissions{false};
+        std::atomic<bool> cancel_in_flight{false};
+        std::atomic<bool> shutdown{false};
+        std::mutex mutex;
+        std::condition_variable finished;
+        size_t remaining_sub_batches;
+
+        // A transfer failure stops submissions. Accepted siblings can
+        // still complete normally unless shutdown, deadline or an API
+        // error requires cancellation.
+        bool submissionStopped() const {
+            return stop_submissions.load(std::memory_order_acquire) ||
+                   expired();
         }
         bool expired() const {
-            return Clock::now() >= deadline ||
-                   (shutdown && shutdown->load(std::memory_order_acquire));
+            return shutdown.load(std::memory_order_acquire) ||
+                   Clock::now() >= deadline;
         }
-        void requestStop() const {
-            stopped.store(true, std::memory_order_release);
+        void stopSubmissions() {
+            stop_submissions.store(true, std::memory_order_release);
         }
+        Clock::time_point beginDrain() {
+            stopSubmissions();
+            std::lock_guard<std::mutex> lock(mutex);
+            // A blocking submit or poll may already have outlasted the
+            // transfer deadline. Start one shared budget on first drain.
+            if (drain_deadline == Clock::time_point::max())
+                drain_deadline = Clock::now() + std::chrono::milliseconds(600);
+            cancel_in_flight.store(true, std::memory_order_release);
+            return drain_deadline;
+        }
+
+        void run(Range range) {
+            auto& sub = sub_batches[range.index];
+            if (submissionStopped()) {
+                sub.result = Result::Canceled();
+                return;
+            }
+            try {
+                sub.result = work(range, *this);
+            } catch (const std::exception& error) {
+                beginDrain();
+                sub.error_stage = BatchTransferStage::Build;
+                sub.result = Result::Error(error.what());
+            } catch (...) {
+                beginDrain();
+                sub.error_stage = BatchTransferStage::Build;
+                sub.result =
+                    Result::Error("Unknown batch construction exception");
+            }
+            if (!sub.result.ok()) stopSubmissions();
+        }
+
+        Result summarize(BatchTransferInfo& info) const;
     };
-    using Work = std::function<Result(Range, const Cancellation&)>;
 
     struct Config {
+        static constexpr size_t kMaxThreads = 32;
         size_t threads = 0;
         size_t min_descriptors = 4096;
         size_t max_parents = 16;
 
         static Config fromEnvironment() {
-            return {read("MC_BATCH_SUBMIT_THREADS", 0, 0, 32),
-                    read("MC_BATCH_SUBMIT_MIN_SIZE", 4096, 1, SIZE_MAX), 16};
+            Config config;
+            config.applyEnvironmentOverrides();
+            return config;
+        }
+
+        // Missing variables leave the engine's settings intact. Invalid
+        // variables retain the original fallback to the built-in defaults.
+        void applyEnvironmentOverrides() {
+            const Config defaults;
+            read("MC_BATCH_SUBMIT_THREADS", threads, defaults.threads, 0,
+                 kMaxThreads);
+            read("MC_BATCH_SUBMIT_MIN_SIZE", min_descriptors,
+                 defaults.min_descriptors, 1, SIZE_MAX);
         }
 
        private:
-        static size_t read(const char* name, size_t fallback, size_t low,
-                           size_t high) {
+        static void read(const char* name, size_t& out, size_t fallback,
+                         size_t low, size_t high) {
             const char* value = std::getenv(name);
-            if (!value) return fallback;
+            if (!value) return;
             const std::string text(value);
             size_t parsed = 0;
             auto [end, ec] =
@@ -135,17 +255,17 @@ class BatchSubmitExecutor {
                 parsed < low || parsed > high) {
                 LOG(WARNING) << "Invalid " << name << " environment value: '"
                              << value << "', using default " << fallback;
-                return fallback;
+                parsed = fallback;
             }
-            return parsed;
+            out = parsed;
         }
     };
 
     BatchSubmitExecutor() : BatchSubmitExecutor(Config::fromEnvironment()) {}
 
     explicit BatchSubmitExecutor(Config config) : config_(config) {
-        if (config.threads > 32 || config.min_descriptors == 0 ||
-            config.max_parents == 0)
+        if (config.threads > Config::kMaxThreads ||
+            config.min_descriptors == 0 || config.max_parents == 0)
             throw std::invalid_argument("Invalid batch submit config");
         try {
             for (size_t i = 0; i < config_.threads; ++i)
@@ -179,14 +299,23 @@ class BatchSubmitExecutor {
         return ranges;
     }
 
-    Result execute(size_t count, Clock::time_point deadline, Work work) {
-        if (!eligible(count))
-            return Result::Error("Batch submit executor not eligible");
-        if (active_executor_ == this)
-            return Result::Error("Recursive batch submission would deadlock");
+    Result execute(size_t count, Clock::time_point deadline, Work work,
+                   std::span<uint8_t> states = {},
+                   BatchTransferInfo* out_info = nullptr) {
+        BatchTransferInfo ignored;
+        auto& info = out_info ? *out_info : ignored;
+        info = {};
+        if (!eligible(count) || active_executor_ == this) {
+            info.error_stage = BatchTransferStage::Build;
+            info.stop_reason = StopReason::OperationError;
+            return Result::Error(
+                active_executor_ == this
+                    ? "Recursive batch submission would deadlock"
+                    : "Batch submit executor not eligible");
+        }
         auto ranges = partition(count, config_.threads);
         auto parent = std::make_shared<ParentBatch>(ranges.size(), deadline,
-                                                    std::move(work));
+                                                    states, std::move(work));
         // Build every job before publishing any: allocation failure cannot
         // leave a partially published parent with an unpayable completion
         // count.
@@ -196,10 +325,14 @@ class BatchSubmitExecutor {
             std::unique_lock<std::mutex> lock(mutex_);
             if (!admission_.wait_until(lock, deadline, [&] {
                     return stopping_ || parents_.size() < config_.max_parents;
-                }))
+                })) {
+                info.stop_reason = StopReason::Deadline;
                 return Result::Error("Parallel batch admission timed out");
-            if (stopping_)
+            }
+            if (stopping_) {
+                info.stop_reason = StopReason::Shutdown;
                 return Result::Error("Batch submit executor is shutting down");
+            }
             parents_.push_back(parent);
             jobs_.splice(jobs_.end(), pending);
         }
@@ -212,7 +345,7 @@ class BatchSubmitExecutor {
             });
         }
         if (timed_out) {
-            parent->stopped.store(true, std::memory_order_release);
+            parent->stopSubmissions();
             cancelQueued(parent);
             std::unique_lock<std::mutex> lock(parent->mutex);
             // Dequeued jobs still own caller input until their callbacks end.
@@ -225,38 +358,7 @@ class BatchSubmitExecutor {
         }
         admission_.notify_one();
         idle_.notify_all();
-        Result outcome = Result::OK();
-        bool submit_failed = false;
-        bool retryable = true;
-        for (const auto& result : parent->sub_batch_results) {
-            submit_failed |= result.submit_failed;
-            if (!result.ok() && !result.isCanceled()) {
-                if (outcome.ok()) outcome = result;
-                retryable &= result.retryable;
-            }
-        }
-        const bool expired = timed_out || parent->deadline_expired;
-        const bool shutdown = parent->shutdown.load(std::memory_order_acquire);
-        // Keep the first actual error for diagnosis, but decide retry using
-        // every sub-batch and the parent's termination reason.
-        retryable &= !outcome.ok() && !submit_failed && !expired && !shutdown &&
-                     Clock::now() < deadline;
-        if (outcome.ok()) {
-            if (expired)
-                outcome = Result::Error("Parallel batch transfer timed out");
-            else if (shutdown)
-                outcome =
-                    Result::Error("Batch submit executor is shutting down");
-            else
-                for (const auto& result : parent->sub_batch_results)
-                    if (!result.ok()) {
-                        outcome = result;
-                        break;
-                    }
-        }
-        outcome.submit_failed = submit_failed;
-        outcome.retryable = retryable;
-        return outcome;
+        return parent->summarize(info);
     }
 
     void shutdown() {
@@ -266,7 +368,7 @@ class BatchSubmitExecutor {
             std::lock_guard<std::mutex> lock(mutex_);
             stopping_ = true;
             for (auto& parent : parents_) {
-                parent->stopped.store(true, std::memory_order_release);
+                parent->stopSubmissions();
                 parent->shutdown.store(true, std::memory_order_release);
             }
         }
@@ -279,37 +381,14 @@ class BatchSubmitExecutor {
     }
 
    private:
-    struct ParentBatch {
-        ParentBatch(size_t count, Clock::time_point until, Work function)
-            : remaining_sub_batches(count),
-              deadline(until),
-              work(std::move(function)),
-              sub_batch_results(count) {}
-        std::mutex mutex;
-        std::condition_variable finished;
-        size_t remaining_sub_batches;
-        bool deadline_expired = false;
-        std::atomic<bool> stopped{false};
-        std::atomic<bool> shutdown{false};
-        Clock::time_point deadline;
-        Work work;
-        std::vector<Result> sub_batch_results;
-    };
     struct Job {
         std::shared_ptr<ParentBatch> parent;
         Range range;
     };
 
-    static void finishJob(const Job& job, Result result) {
+    static void finishJob(const Job& job) {
         auto& parent = *job.parent;
-        if (!result.ok()) parent.stopped.store(true, std::memory_order_release);
         std::lock_guard<std::mutex> lock(parent.mutex);
-        // Completion can satisfy wait_until's predicate after the deadline
-        // without reporting a timeout. Record canceled jobs that reached it;
-        // execute() reports the parent reason after checking actual errors.
-        if (result.isCanceled() && Clock::now() >= parent.deadline)
-            parent.deadline_expired = true;
-        parent.sub_batch_results[job.range.index] = std::move(result);
         if (--parent.remaining_sub_batches == 0) parent.finished.notify_one();
     }
 
@@ -326,7 +405,10 @@ class BatchSubmitExecutor {
         // The queue lock gives either this caller or a worker each job, never
         // both. Settle without allocating error strings or holding the queue
         // lock; execute() supplies the timeout diagnostic after joining.
-        for (const auto& job : canceled) finishJob(job, Result::Canceled());
+        for (const auto& job : canceled) {
+            parent->sub_batches[job.range.index].result = Result::Canceled();
+            finishJob(job);
+        }
     }
 
     void worker() {
@@ -340,23 +422,8 @@ class BatchSubmitExecutor {
                 job = std::move(jobs_.front());
                 jobs_.pop_front();
             }
-            auto& parent = *job.parent;
-            Cancellation cancellation{parent.stopped, parent.deadline,
-                                      &parent.shutdown};
-            Result result;
-            if (cancellation.requested()) {
-                result = Result::Canceled("Parent canceled before preparation");
-            } else {
-                try {
-                    result = parent.work(job.range, cancellation);
-                } catch (const std::exception& error) {
-                    result = Result::Error(error.what());
-                } catch (...) {
-                    result =
-                        Result::Error("Unknown batch submission exception");
-                }
-            }
-            finishJob(job, std::move(result));
+            job.parent->run(job.range);
+            finishJob(job);
         }
         active_executor_ = nullptr;
     }
@@ -371,71 +438,218 @@ class BatchSubmitExecutor {
     std::vector<std::thread> threads_;
 };
 
+inline BatchSubmitExecutor::Result BatchSubmitExecutor::ParentBatch::summarize(
+    BatchTransferInfo& info) const {
+    using Stage = BatchTransferStage;
+    info = {};
+    Result outcome = Result::OK();
+    bool retryable = true;
+    bool all_completed = true;
+    std::string errors;
+    for (size_t i = 0; i < sub_batches.size(); ++i) {
+        const auto& sub = sub_batches[i];
+        const auto& result = sub.result;
+        all_completed &=
+            sub.transfer_state == TransferState::Drained && result.ok();
+        info.all_drained &= sub.transfer_state != TransferState::MayBeInFlight;
+        info.submit_failed |= result.submit_failed;
+        // A sibling canceled before submission neither masks a real error
+        // nor disqualifies an otherwise retryable transfer.
+        if (!result.ok()) {
+            if (outcome.ok() || outcome.isCanceled()) outcome = result;
+            if (!result.isCanceled()) retryable &= result.retryable;
+        }
+        if (!sub.release_error.empty())
+            info.release_error += "sub-batch " + std::to_string(i) + ": " +
+                                  sub.release_error + "; ";
+        if (sub.error_stage == Stage::None) continue;
+        errors += "sub-batch " + std::to_string(i) + ": " + result.error +
+                  "; " + sub.secondary_errors;
+        if (info.error_stage == Stage::None ||
+            info.error_stage == Stage::Submit)
+            info.error_stage = sub.error_stage;
+    }
+    if (!info.all_drained) {
+        if (errors.empty() && !outcome.error.empty())
+            errors = outcome.error + "; ";
+        errors +=
+            "the batch may still access src and dst, so do not reuse them";
+        if (info.error_stage == Stage::None) info.error_stage = Stage::Collect;
+    }
+    if (!errors.empty()) outcome = Result::Error(std::move(errors));
+    // Normal completion was checked at the terminal poll/collect. A delay
+    // in release, joining workers or waking the caller cannot revoke it.
+    if (all_completed && outcome.ok()) return outcome;
+    if (Clock::now() >= deadline) {
+        info.stop_reason = StopReason::Deadline;
+        if (outcome.ok() || outcome.isCanceled())
+            outcome = Result::Error("Parallel batch transfer timed out");
+    } else if (shutdown.load(std::memory_order_acquire)) {
+        info.stop_reason = StopReason::Shutdown;
+        if (outcome.ok() || outcome.isCanceled())
+            outcome = Result::Error("Batch submit executor is shutting down");
+    } else if (info.error_stage != Stage::None) {
+        info.stop_reason = StopReason::OperationError;
+    } else if (!outcome.ok()) {
+        info.stop_reason = StopReason::TransferFailure;
+    }
+    info.retryable = info.stop_reason == StopReason::TransferFailure &&
+                     !outcome.isCanceled() && retryable && info.all_drained &&
+                     !info.submit_failed;
+    outcome.submit_failed = info.submit_failed;
+    outcome.retryable = info.retryable;
+    return outcome;
+}
+
 struct SubBatchProgress {
     bool terminal = false;
     bool success = false;
     std::string error;
     bool retryable = false;
+    bool operation_failed = false;
 };
 
-// Each adapter owns one native handle. The parent keeps request storage alive
-// until every callback ends. Errors/timeouts use ordinary native free, which
-// may defer cleanup and does not promise that payload access has stopped.
+// Only the backend operations differ between classic TE and TENT.
 template <class Adapter>
 BatchSubmitExecutor::Result runSubBatch(
-    Adapter& adapter, const BatchSubmitExecutor::Cancellation& cancellation) {
+    Adapter& adapter, BatchSubmitExecutor::ParentBatch& parent,
+    BatchSubmitExecutor::Range range) {
     using Executor = BatchSubmitExecutor;
+    using Stage = BatchTransferStage;
+    using TransferState = Executor::ParentBatch::TransferState;
+    auto& sub = parent.sub_batches[range.index];
+    auto output = parent.states.subspan(range.begin, range.end - range.begin);
     Executor::Result result;
-    bool allocated = false;
+    // Keep a submit failure even if a later progress/collect API error
+    // takes precedence for the array entry point.
+    auto fail = [&](Stage stage, std::string message) {
+        parent.beginDrain();
+        if (sub.error_stage != Stage::None &&
+            sub.error_stage != Stage::Submit) {
+            sub.secondary_errors += message + "; ";
+            return;
+        }
+        if (sub.error_stage == Stage::Submit)
+            sub.secondary_errors += result.error + "; ";
+        sub.error_stage = stage;
+        result = result.submit_failed || stage == Stage::Submit
+                     ? Executor::Result::SubmitError(std::move(message))
+                     : Executor::Result::Error(std::move(message));
+    };
+    uint64_t polls = 0;
+    // A successful terminal observation supersedes an earlier slice timeout.
+    // Keep the actual states even if a blocking poll crossed the deadline.
+    auto completion = [&] {
+        return parent.expired() ? Executor::Result::Canceled()
+                                : Executor::Result::OK();
+    };
+    auto failure = [&](const SubBatchProgress& progress) {
+        const auto message = progress.error.empty()
+                                 ? "Sub-batch transfer failed"
+                                 : progress.error;
+        return progress.retryable ? Executor::Result::TransferError(message)
+                                  : Executor::Result::Error(message);
+    };
     try {
         result = adapter.allocate();
-        if (!result.ok()) return result;
-        allocated = true;
-        if (cancellation.requested()) {
-            result =
-                Executor::Result::Canceled("Parent canceled before submission");
+        if (!result.ok()) {
+            fail(Stage::Allocate, std::move(result.error));
+            return result;
+        }
+        if (parent.submissionStopped()) {
+            result = Executor::Result::Canceled();
         } else {
+            // A failed submit can still leave some work on the transport.
+            sub.transfer_state = TransferState::MayBeInFlight;
             result = adapter.submit();
+            if (!result.ok()) fail(Stage::Submit, std::move(result.error));
         }
-    } catch (const std::exception& error) {
-        result = Executor::Result::Error(error.what());
-    } catch (...) {
-        result = Executor::Result::Error("Unknown synchronous batch exception");
-    }
-    if (!allocated) return result;
-    while (result.ok()) {
-        if (cancellation.expired()) {
-            result = Executor::Result::Canceled("Parent transfer canceled");
-            break;
-        }
-        try {
+        while (sub.transfer_state == TransferState::MayBeInFlight &&
+               !parent.cancel_in_flight.load(std::memory_order_acquire) &&
+               !parent.expired()) {
             auto progress = adapter.poll();
-            if (progress.terminal) {
-                if (!progress.success) {
-                    auto error = progress.error.empty()
-                                     ? "Sub-batch transfer failed"
-                                     : progress.error;
-                    result =
-                        progress.retryable
-                            ? Executor::Result::TransferError(std::move(error))
-                            : Executor::Result::Error(std::move(error));
-                }
+            if (progress.operation_failed) {
+                fail(Stage::Progress, std::move(progress.error));
                 break;
             }
-        } catch (const std::exception& error) {
-            if (result.ok()) result = Executor::Result::Error(error.what());
-        } catch (...) {
-            if (result.ok())
-                result =
-                    Executor::Result::Error("Unknown batch polling exception");
+            if (progress.terminal) {
+                if (progress.success) {
+                    result = completion();
+                    adapter.complete(output);
+                    sub.transfer_state = TransferState::Drained;
+                    break;
+                }
+                // Stop new submissions before potentially blocking cleanup.
+                parent.stopSubmissions();
+                result = failure(progress);
+                progress = adapter.collect(output);
+                if (progress.operation_failed) {
+                    fail(Stage::Collect, std::move(progress.error));
+                    break;
+                }
+                if (progress.terminal) {
+                    sub.transfer_state = TransferState::Drained;
+                    result =
+                        progress.success ? completion() : failure(progress);
+                    break;
+                }
+            }
+            adapter.wait(polls++);
         }
-        if (result.ok()) std::this_thread::yield();
+    } catch (const std::exception& error) {
+        fail(Stage::Execute, error.what());
+    } catch (...) {
+        fail(Stage::Execute, "Unknown synchronous batch exception");
     }
-    // Never retry a free that may already have invalidated the native handle.
-    auto released = adapter.release();
-    // A native release error must not be hidden by cooperative cancellation.
-    if (result.isCanceled() && !released.ok()) return released;
-    return result.ok() ? std::move(released) : result;
+    if (sub.transfer_state == TransferState::MayBeInFlight) {
+        const auto until = parent.beginDrain();
+        if (result.ok()) result = Executor::Result::Canceled();
+        try {
+            adapter.cancel();
+            for (;;) {
+                auto progress = adapter.poll();
+                if (progress.operation_failed) {
+                    fail(Stage::Progress, std::move(progress.error));
+                    break;
+                }
+                if (progress.terminal) {
+                    progress = adapter.collect(output);
+                    if (progress.operation_failed) {
+                        fail(Stage::Collect, std::move(progress.error));
+                        break;
+                    }
+                    if (progress.terminal) {
+                        sub.transfer_state = TransferState::Drained;
+                        break;
+                    }
+                }
+                if (Executor::Clock::now() >= until) break;
+                adapter.wait(polls++);
+            }
+        } catch (const std::exception& error) {
+            fail(Stage::Execute, error.what());
+        } catch (...) {
+            fail(Stage::Execute, "Unknown batch drain exception");
+        }
+    }
+    if (adapter.allocated()) {
+        Executor::Result released;
+        try {
+            released = adapter.release();
+        } catch (const std::exception& error) {
+            released = Executor::Result::Error(error.what());
+        } catch (...) {
+            released =
+                Executor::Result::Error("Unknown batch release exception");
+        }
+        if (!released.ok()) {
+            sub.release_error = released.error;
+            LOG(WARNING) << "Synchronous batch cleanup: " << released.error;
+            if (result.ok() || result.isCanceled())
+                result = std::move(released);
+        }
+    }
+    return result;
 }
 
 }  // namespace mooncake
