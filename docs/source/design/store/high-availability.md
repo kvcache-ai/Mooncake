@@ -108,6 +108,8 @@ The normal cache write path does not synchronously wait for each OpLog entry to 
 
 Removal uses a stricter sequence. The master reserves an OpLog slot before marking replicas removed. If reservation fails, `Remove` returns the error and leaves the object unremoved. After the `REMOVE` is queued, the durable finalizer completes replica cleanup. Thus the same admission error can have different API behavior for `PutEnd` and `Remove`.
 
+`Remove`, `BatchRemove`, and `RemoveAll` take one per-key decision: an unexpired lease (unless forced), every replica complete, and no replication task. A batch removal of a key that keeps a readable replica next to a stale one deletes the whole key exactly like `Remove`; it does not answer `OBJECT_ALREADY_EXISTS` for a key it was asked to delete. The stale-handle sweep is still journaled on the batch path, and it is the removal only when it leaves no valid replica behind. A removal the writer refuses leaves the key as it was, for every entry point.
+
 These semantics apply to the cache-oriented metadata path and should not be described as synchronous durability. The distinction between API success, OpLog admission, and a mutation covered by the durable prefix is important when interpreting logs and operational metrics.
 
 ## Snapshot and Restore
