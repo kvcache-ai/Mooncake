@@ -27,6 +27,7 @@
 #endif
 
 #include <atomic>
+#include <cstdlib>
 #include <functional>
 #include <mutex>
 #include <random>
@@ -641,6 +642,9 @@ int main(int argc, char* argv[]) {
     const auto& workload_classes = config.workload_classes;
     std::unique_ptr<BenchRunner> runner;
     if (XferBenchConfig::backend == "classic") {
+        // The Classic runner needs segment metadata unavailable through TENT.
+        unsetenv("MC_USE_TENT");
+        unsetenv("MC_USE_TEV1");
         runner = std::make_unique<TEBenchRunner>();
     } else {
 #ifdef USE_TENT
