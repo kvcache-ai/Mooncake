@@ -748,18 +748,28 @@ void OffsetAllocator::freeAllocation(const OffsetAllocation& allocation,
             static_cast<uint64_t>(m_allocator->free(allocation))
             << m_multiplier_bits;
         if (m_largest_free_region_tightened) {
-            // Before free, the hint is an upper bound for every existing free
-            // region. Only the newly merged region can raise that bound.
             const uint64_t current_hint =
                 m_largest_free_region.load(std::memory_order_relaxed);
-            if (freed_region > current_hint) {
-                m_largest_free_region.store(freed_region,
-                                            std::memory_order_relaxed);
-            }
-            const uint64_t allocator_capacity =
-                static_cast<uint64_t>(m_allocator->m_size) << m_multiplier_bits;
-            if (freed_region >= allocator_capacity) {
-                m_largest_free_region_tightened = false;
+            if (current_hint == 0 && freed_region > 0) {
+                // When the hint was zeroed due to metadata-node exhaustion,
+                // larger free regions may already exist in the bins. Recompute
+                // the authoritative largest free region once node capacity is
+                // available again.
+                refreshLargestFreeRegion();
+            } else {
+                // Before free, the hint is an upper bound for every existing
+                // free region. Only the newly merged region can raise that
+                // bound.
+                if (freed_region > current_hint) {
+                    m_largest_free_region.store(freed_region,
+                                                std::memory_order_relaxed);
+                }
+                const uint64_t allocator_capacity =
+                    static_cast<uint64_t>(m_allocator->m_size)
+                    << m_multiplier_bits;
+                if (freed_region >= allocator_capacity) {
+                    m_largest_free_region_tightened = false;
+                }
             }
         }
         // Update lightweight metrics.  Saturate instead of wrapping:
