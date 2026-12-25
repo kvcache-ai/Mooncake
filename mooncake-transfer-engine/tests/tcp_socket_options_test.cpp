@@ -41,9 +41,11 @@ std::optional<uint8_t> tcpTransportParseDscpForTest(const char* value) noexcept;
 bool tcpTransportParseBoolEnvForTest(const char* name, const char* value,
                                      bool default_value) noexcept;
 bool tcpTransportProbeClientSocketOptionsForTest(
-    const char* target_ip, uint16_t port,
-    const std::vector<std::string>& bind_src_ips, std::optional<uint8_t> dscp,
-    int* out_v4_dscp, int* out_v6_dscp, std::string* out_local_ip) noexcept;
+    const char* target_ip, uint16_t port, const char* bind_src_ip,
+    std::optional<uint8_t> dscp, int* out_v4_dscp, int* out_v6_dscp,
+    std::string* out_local_ip, int* out_bind_no_port = nullptr) noexcept;
+void tcpTransportGetLastListenerDscpForTest(int* out_v4_dscp,
+                                            int* out_v6_dscp) noexcept;
 }  // namespace mooncake
 #endif
 
@@ -229,7 +231,7 @@ class TcpSocketOptionsTest : public ::testing::Test {
     void SetUp() override {
         proto_env_ = std::make_unique<ScopedEnvVar>("MC_TCP_PROTO", "2");
         tent_env_ = std::make_unique<ScopedEnvVar>("MC_USE_TENT", "0");
-        tev1_env_ = std::make_unique<ScopedEnvVar>("MC_USE_TEV1", "1");
+        tev1_env_ = std::make_unique<ScopedEnvVar>("MC_USE_TEV1", nullptr);
         clearObservedSockets();
 #ifdef MOONCAKE_TCP_TRANSPORT_TEST_HOOKS
         tcpTransportSetSocketOptionsObserverHookForTest(&recordObservedSocket);
@@ -337,6 +339,15 @@ TEST_F(TcpSocketOptionsTest, DscpAppliedOnClientAndServerSocketsPooled) {
     }
     EXPECT_TRUE(saw_client);
     EXPECT_TRUE(saw_server);
+
+    int listener_v4_dscp = -1;
+    int listener_v6_dscp = -1;
+    tcpTransportGetLastListenerDscpForTest(&listener_v4_dscp,
+                                           &listener_v6_dscp);
+    EXPECT_EQ(listener_v4_dscp, 46);
+    if (listener_v6_dscp >= 0) {
+        EXPECT_EQ(listener_v6_dscp, 46);
+    }
 }
 
 TEST_F(TcpSocketOptionsTest, ExplicitZeroAndInvalidDscp) {
@@ -478,13 +489,135 @@ TEST_F(TcpSocketOptionsTest, BindSrcAndDscpUnpooled) {
     }
     EXPECT_TRUE(saw_client);
     EXPECT_TRUE(saw_server);
+
+    int listener_v4_dscp = -1;
+    int listener_v6_dscp = -1;
+    tcpTransportGetLastListenerDscpForTest(&listener_v4_dscp,
+                                           &listener_v6_dscp);
+    EXPECT_EQ(listener_v4_dscp, 18);
+    if (listener_v6_dscp >= 0) {
+        EXPECT_EQ(listener_v6_dscp, 18);
+    }
 }
 
 TEST_F(TcpSocketOptionsTest, BindSrcRejectsUnspecifiedAddressOnInstall) {
     ScopedEnvVar bind_env("MC_TCP_ENABLE_BIND_SRC", "1");
-    auto engine = std::make_unique<TransferEngine>(false);
-    ASSERT_EQ(engine->init(P2PHANDSHAKE, "0.0.0.0", "0.0.0.0", 0), 0);
-    EXPECT_EQ(engine->installTransport("tcp", nullptr), nullptr);
+    for (const char* addr : {"0.0.0.0", "[::]", "[::ffff:0.0.0.0]"}) {
+        auto engine = std::make_unique<TransferEngine>(false);
+        ASSERT_EQ(engine->init(P2PHANDSHAKE, addr, addr, 0), 0);
+        EXPECT_EQ(engine->installTransport("tcp", nullptr), nullptr)
+            << "Expected install() to reject unspecified address " << addr;
+    }
+}
+
+TEST_F(TcpSocketOptionsTest, BindSrcRejectsNonLocalAndHostnameOnInstall) {
+    ScopedEnvVar bind_env("MC_TCP_ENABLE_BIND_SRC", "1");
+    for (const char* addr : {"192.0.2.1", "localhost"}) {
+        auto engine = std::make_unique<TransferEngine>(false);
+        ASSERT_EQ(engine->init(P2PHANDSHAKE, addr, addr, 0), 0);
+        EXPECT_EQ(engine->installTransport("tcp", nullptr), nullptr)
+            << "Expected install() to reject address " << addr;
+    }
+}
+
+TEST_F(TcpSocketOptionsTest, BindSrcTransferToClosedPortFailsCleanly) {
+    const std::string client_ip =
+        canBindLoopbackV4("127.0.0.2") ? "127.0.0.2" : "127.0.0.1";
+    constexpr size_t kBufSize = 64 * 1024;
+    constexpr size_t kLen = 4096;
+
+    for (const char* pool_val : {"1", "0"}) {
+        ScopedEnvVar pool_env("MC_TCP_ENABLE_CONNECTION_POOL", pool_val);
+        ScopedEnvVar lanes_env("MC_TCP_LANES_PER_PEER", "2");
+        ScopedEnvVar bind_env("MC_TCP_ENABLE_BIND_SRC", "1");
+        ScopedEnvVar dscp_env("MC_TCP_DSCP", "26");
+
+        PeerNode server, client;
+        ASSERT_NO_FATAL_FAILURE(server.init("127.0.0.1", kBufSize));
+        ASSERT_NO_FATAL_FAILURE(client.init(client_ip, kBufSize));
+
+        auto seg_id =
+            client.engine->openSegment(server.engine->getLocalIpAndPort());
+        auto desc = client.engine->getMetadata()->getSegmentDescByID(seg_id);
+        ASSERT_NE(desc, nullptr);
+        const uint64_t remote_base = desc->buffers[0].addr;
+
+        // Tear down the server so its TCP data port refuses connections.
+        server.engine.reset();
+
+        auto batch_id = client.engine->allocateBatchID(1);
+        ASSERT_NE(batch_id, INVALID_BATCH_ID);
+        TransferRequest req{};
+        req.opcode = TransferRequest::WRITE;
+        req.source = client.buffer;
+        req.target_id = seg_id;
+        req.target_offset = remote_base;
+        req.length = kLen;
+        ASSERT_TRUE(client.engine->submitTransfer(batch_id, {req}).ok());
+
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        TransferStatus status{};
+        while (std::chrono::steady_clock::now() < deadline) {
+            ASSERT_TRUE(
+                client.engine->getTransferStatus(batch_id, 0, status).ok());
+            if (status.s != TransferStatusEnum::WAITING) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        auto freed = client.engine->freeBatchID(batch_id);
+        ASSERT_TRUE(freed.ok() || freed.IsBatchCleanupDeferred());
+        EXPECT_EQ(status.s, TransferStatusEnum::FAILED)
+            << "Expected FAILED for closed port with pool=" << pool_val;
+    }
+}
+
+TEST_F(TcpSocketOptionsTest, BindSrcAddressFamilyMismatchFailsCleanly) {
+    if (!canBindLoopbackV6()) {
+        GTEST_SKIP() << "IPv6 loopback ::1 is unavailable";
+    }
+    constexpr size_t kBufSize = 64 * 1024;
+    constexpr size_t kLen = 4096;
+
+    for (const char* pool_val : {"1", "0"}) {
+        ScopedEnvVar pool_env("MC_TCP_ENABLE_CONNECTION_POOL", pool_val);
+        ScopedEnvVar lanes_env("MC_TCP_LANES_PER_PEER", "2");
+        ScopedEnvVar bind_env("MC_TCP_ENABLE_BIND_SRC", "1");
+        ScopedEnvVar dscp_env("MC_TCP_DSCP", nullptr);
+
+        PeerNode server, client;
+        ASSERT_NO_FATAL_FAILURE(server.init("127.0.0.1", kBufSize));
+        ASSERT_NO_FATAL_FAILURE(client.init("[::1]", kBufSize));
+
+        auto seg_id =
+            client.engine->openSegment(server.engine->getLocalIpAndPort());
+        auto desc = client.engine->getMetadata()->getSegmentDescByID(seg_id);
+        ASSERT_NE(desc, nullptr);
+        const uint64_t remote_base = desc->buffers[0].addr;
+
+        auto batch_id = client.engine->allocateBatchID(1);
+        ASSERT_NE(batch_id, INVALID_BATCH_ID);
+        TransferRequest req{};
+        req.opcode = TransferRequest::WRITE;
+        req.source = client.buffer;
+        req.target_id = seg_id;
+        req.target_offset = remote_base;
+        req.length = kLen;
+        ASSERT_TRUE(client.engine->submitTransfer(batch_id, {req}).ok());
+
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        TransferStatus status{};
+        while (std::chrono::steady_clock::now() < deadline) {
+            ASSERT_TRUE(
+                client.engine->getTransferStatus(batch_id, 0, status).ok());
+            if (status.s != TransferStatusEnum::WAITING) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        auto freed = client.engine->freeBatchID(batch_id);
+        ASSERT_TRUE(freed.ok() || freed.IsBatchCleanupDeferred());
+        EXPECT_EQ(status.s, TransferStatusEnum::FAILED)
+            << "Expected FAILED for family mismatch with pool=" << pool_val;
+    }
 }
 
 TEST_F(TcpSocketOptionsTest, DualStackClientAndMappedIpv6Dscp) {
@@ -506,49 +639,72 @@ TEST_F(TcpSocketOptionsTest, DualStackClientAndMappedIpv6Dscp) {
         }
     });
 
-    // 1) Native IPv6 ::1 with DSCP 38 and dual-stack bind source candidates
-    //    (IPv4 listed before IPv6; matcher must pick ::1 rather than failing).
+    // 1) Native IPv6 ::1 with DSCP 38 and IPv6 bind source.
     int v4_dscp = -1;
     int v6_dscp = -1;
+    int bind_no_port = -1;
     std::string local_ip;
     EXPECT_TRUE(tcpTransportProbeClientSocketOptionsForTest(
-        "::1", listener.port, {"127.0.0.1", "::1"}, uint8_t{38}, &v4_dscp,
-        &v6_dscp, &local_ip));
+        "::1", listener.port, "::1", uint8_t{38}, &v4_dscp, &v6_dscp, &local_ip,
+        &bind_no_port));
     EXPECT_EQ(v6_dscp, 38);
     EXPECT_EQ(local_ip, "::1");
+#ifdef IP_BIND_ADDRESS_NO_PORT
+    EXPECT_EQ(bind_no_port, 1);
+#endif
 
-    // 2) Single-stack IPv4 target with dual-stack bind source candidates
-    //    (IPv6 listed before IPv4; matcher must pick 127.0.0.1).
+    // 2) Single-stack IPv4 target with IPv4 bind source.
     v4_dscp = -1;
     v6_dscp = -1;
+    bind_no_port = -1;
     local_ip.clear();
     EXPECT_TRUE(tcpTransportProbeClientSocketOptionsForTest(
-        "127.0.0.1", listener.port, {"::1", "127.0.0.1"}, uint8_t{42}, &v4_dscp,
-        &v6_dscp, &local_ip));
+        "127.0.0.1", listener.port, "127.0.0.1", uint8_t{42}, &v4_dscp,
+        &v6_dscp, &local_ip, &bind_no_port));
     EXPECT_EQ(v4_dscp, 42);
     EXPECT_EQ(local_ip, "127.0.0.1");
+#ifdef IP_BIND_ADDRESS_NO_PORT
+    EXPECT_EQ(bind_no_port, 1);
+#endif
 
     // 3) Explicit IPv4-mapped IPv6 client target (::ffff:127.0.0.1):
     //    Linux must set IP_TOS as well as IPV6_TCLASS; IPv4 bind source must
     //    map cleanly to ::ffff:<v4>.
     v4_dscp = -1;
     v6_dscp = -1;
+    bind_no_port = -1;
     local_ip.clear();
     const std::string mapped_src =
         canBindLoopbackV4("127.0.0.2") ? "127.0.0.2" : "127.0.0.1";
     EXPECT_TRUE(tcpTransportProbeClientSocketOptionsForTest(
-        "::ffff:127.0.0.1", listener.port, {mapped_src}, uint8_t{46}, &v4_dscp,
-        &v6_dscp, &local_ip));
+        "::ffff:127.0.0.1", listener.port, mapped_src.c_str(), uint8_t{46},
+        &v4_dscp, &v6_dscp, &local_ip, &bind_no_port));
     EXPECT_EQ(v6_dscp, 46);
 #ifdef __linux__
     EXPECT_EQ(v4_dscp, 46);
 #endif
+#ifdef IP_BIND_ADDRESS_NO_PORT
+    EXPECT_EQ(bind_no_port, 1);
+#endif
     EXPECT_TRUE(ipMatchesV4(local_ip, mapped_src))
         << "Got local_ip=" << local_ip;
 
-    // 4) No matching address family must fail cleanly (no unbound fallback).
+    // 4) Unbound socket leaves IP_BIND_ADDRESS_NO_PORT unset.
+    bind_no_port = -1;
+    EXPECT_TRUE(tcpTransportProbeClientSocketOptionsForTest(
+        "127.0.0.1", listener.port, nullptr, uint8_t{10}, &v4_dscp, nullptr,
+        nullptr, &bind_no_port));
+    EXPECT_EQ(v4_dscp, 10);
+#ifdef IP_BIND_ADDRESS_NO_PORT
+    EXPECT_EQ(bind_no_port, 0);
+#endif
+
+    // 5) No matching address family must fail cleanly (no unbound fallback).
     EXPECT_FALSE(tcpTransportProbeClientSocketOptionsForTest(
-        "127.0.0.1", listener.port, {"::1"}, uint8_t{46}, nullptr, nullptr,
+        "127.0.0.1", listener.port, "::1", uint8_t{46}, nullptr, nullptr,
+        nullptr));
+    EXPECT_FALSE(tcpTransportProbeClientSocketOptionsForTest(
+        "::ffff:127.0.0.1", listener.port, "::1", uint8_t{46}, nullptr, nullptr,
         nullptr));
 
     stop_accept.store(true, std::memory_order_release);

@@ -612,7 +612,7 @@ void TcpTransport::enqueuePooledTransfer(const std::string& logical_peer,
                         state->max_queued_transfers_per_peer,
                         state->max_pending_admissions_per_peer,
                         state->max_queued_bytes_per_peer,
-                        state->admission_timeout, state->bind_src_addrs,
+                        state->admission_timeout, state->bind_src_addr,
                         state->dscp, state->failure_counters);
                     group->lanes.reserve(state->lanes_per_peer);
                     for (size_t i = 0; i < state->lanes_per_peer; ++i) {
@@ -1060,9 +1060,10 @@ void TcpTransport::handleLaneResolved(
         } else {
             lane->connect_stage = LaneConnectStage::CONNECTING;
             try {
-                if (!group->bind_src_addrs.empty() || group->dscp.has_value()) {
+                if (group->bind_src_addr.has_value() ||
+                    group->dscp.has_value()) {
                     auto attempts =
-                        buildConnectAttempts(results, group->bind_src_addrs);
+                        buildConnectAttempts(results, group->bind_src_addr);
                     if (attempts.empty()) {
                         initiation_error =
                             "no resolved endpoints matching local source "

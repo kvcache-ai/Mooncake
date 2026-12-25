@@ -222,7 +222,7 @@ class TcpTransport : public Transport {
     size_t num_io_threads_ = 1;
     bool enable_connection_pool_ = true;
     bool enable_bind_src_ = false;
-    std::vector<asio::ip::address> bind_src_addrs_;
+    std::optional<asio::ip::address> bind_src_addr_;
     std::optional<uint8_t> dscp_;
 
     // Client-side bounded work queues and fixed connection lanes.
@@ -365,7 +365,7 @@ class TcpTransport : public Transport {
                             size_t pending_admission_capacity_arg,
                             uint64_t queued_byte_capacity_arg,
                             std::chrono::milliseconds admission_timeout_arg,
-                            std::vector<asio::ip::address> bind_src_addrs_arg,
+                            std::optional<asio::ip::address> bind_src_addr_arg,
                             std::optional<uint8_t> dscp_arg,
                             std::shared_ptr<FailureCounters> counters_arg)
             : key(std::move(key_arg)),
@@ -374,7 +374,7 @@ class TcpTransport : public Transport {
               pending_admission_capacity(pending_admission_capacity_arg),
               queued_byte_capacity(queued_byte_capacity_arg),
               admission_timeout(admission_timeout_arg),
-              bind_src_addrs(std::move(bind_src_addrs_arg)),
+              bind_src_addr(std::move(bind_src_addr_arg)),
               dscp(dscp_arg),
               failure_counters(std::move(counters_arg)) {}
 
@@ -392,7 +392,7 @@ class TcpTransport : public Transport {
         uint64_t queued_byte_capacity;
         uint64_t admitted_bytes = 0;
         std::chrono::milliseconds admission_timeout;
-        std::vector<asio::ip::address> bind_src_addrs;
+        std::optional<asio::ip::address> bind_src_addr;
         std::optional<uint8_t> dscp;
         std::shared_ptr<asio::steady_timer> admission_timer;
         uint64_t admission_epoch = 0;
@@ -422,7 +422,7 @@ class TcpTransport : public Transport {
         size_t max_pending_admissions_per_peer = 1024;
         uint64_t max_queued_bytes_per_peer = 0;
         std::chrono::milliseconds admission_timeout{1000};
-        std::vector<asio::ip::address> bind_src_addrs;
+        std::optional<asio::ip::address> bind_src_addr;
         std::optional<uint8_t> dscp;
         std::unordered_map<ConnectionKey, std::shared_ptr<PeerConnectionGroup>,
                            ConnectionKeyHash>

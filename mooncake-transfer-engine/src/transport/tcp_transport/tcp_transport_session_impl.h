@@ -84,11 +84,9 @@ static void logTcpDscpWarningRateLimited(const std::string& warning) {
     }
 }
 
-static void applyTcpSocketDscp(tcpsocket& socket, uint8_t dscp, bool is_v6,
-                               bool is_v4_mapped,
-                               std::string* warning_out = nullptr) {
+static void applyTcpFdDscp(int fd, uint8_t dscp, bool is_v6, bool is_v4_mapped,
+                           std::string* warning_out = nullptr) {
     const int value = static_cast<int>(dscp) << 2;
-    const auto fd = socket.native_handle();
     auto record_err = [&](const char* opt_name, int err) {
         std::string msg =
             std::string("TcpTransport: setsockopt(") + opt_name +
@@ -124,88 +122,111 @@ static void applyTcpSocketDscp(tcpsocket& socket, uint8_t dscp, bool is_v6,
 #endif
 }
 
-static bool resolveBindSrcAddresses(asio::io_context& ioc,
-                                    const std::string& local_host,
-                                    std::vector<asio::ip::address>& out,
-                                    std::string& error) {
-    out.clear();
+static void applyTcpSocketDscp(tcpsocket& socket, uint8_t dscp, bool is_v6,
+                               bool is_v4_mapped,
+                               std::string* warning_out = nullptr) {
+    applyTcpFdDscp(socket.native_handle(), dscp, is_v6, is_v4_mapped,
+                   warning_out);
+}
+
+static bool resolveBindSrcAddress(asio::io_context& ioc,
+                                  const std::string& local_host,
+                                  asio::ip::address& out, std::string& error) {
     if (local_host.empty()) {
         error = "local RPC host address is empty";
         return false;
     }
-    auto append_unique = [&](const asio::ip::address& addr) {
-        if (addr.is_unspecified()) return;
-        if (std::find(out.begin(), out.end(), addr) == out.end()) {
-            out.push_back(addr);
-        }
-    };
 
     asio::error_code ec;
     auto literal = asio::ip::make_address(local_host, ec);
-    if (!ec) {
-        if (literal.is_unspecified()) {
-            error = "cannot bind egress source to unspecified address '" +
-                    local_host + "'";
-            return false;
-        }
-        out.push_back(literal);
-        return true;
+    if (ec) {
+        error = "local RPC host '" + local_host +
+                "' is not a valid IP address (hostnames are not supported "
+                "when MC_TCP_ENABLE_BIND_SRC is enabled)";
+        return false;
     }
 
-    asio::ip::tcp::resolver resolver(ioc);
-    auto resolved = resolver.resolve(local_host, "", ec);
+    const bool is_v4_mapped = literal.is_v6() && literal.to_v6().is_v4_mapped();
+    if (literal.is_unspecified() ||
+        (is_v4_mapped &&
+         asio::ip::make_address_v4(asio::ip::v4_mapped, literal.to_v6())
+             .is_unspecified())) {
+        error = "cannot bind egress source to unspecified address '" +
+                local_host + "'";
+        return false;
+    }
+
+    // Verify that the address belongs to a local interface so install() fails
+    // early rather than failing every outbound transfer at runtime.
+    tcpsocket probe(ioc);
+    const auto proto =
+        literal.is_v6() ? asio::ip::tcp::v6() : asio::ip::tcp::v4();
+    probe.open(proto, ec);
     if (ec) {
-        error = "failed to resolve '" + local_host + "': " + ec.message();
+        error = "failed to open probe socket for '" + local_host +
+                "': " + ec.message();
         return false;
     }
-    for (const auto& entry : resolved) {
-        append_unique(entry.endpoint().address());
+    if (is_v4_mapped) {
+        asio::error_code v6only_ec;
+        probe.set_option(asio::ip::v6_only(false), v6only_ec);
     }
-    if (out.empty()) {
-        error = "resolved '" + local_host +
-                "' only to unspecified or empty addresses";
+#ifdef IP_BIND_ADDRESS_NO_PORT
+    const int one = 1;
+    (void)::setsockopt(probe.native_handle(), IPPROTO_IP,
+                       IP_BIND_ADDRESS_NO_PORT, &one, sizeof(one));
+#endif
+    probe.bind(asio::ip::tcp::endpoint(literal, 0), ec);
+    asio::error_code close_ec;
+    probe.close(close_ec);
+    if (ec) {
+        error = "local address '" + local_host +
+                "' is not bindable on this host: " + ec.message();
         return false;
     }
+
+    out = literal;
     return true;
 }
 
 static std::vector<TcpConnectAttempt> buildConnectAttempts(
     const asio::ip::tcp::resolver::results_type& results,
-    const std::vector<asio::ip::address>& bind_src_addrs) {
+    const std::optional<asio::ip::address>& bind_src_addr) {
     std::vector<TcpConnectAttempt> attempts;
     for (const auto& entry : results) {
         const auto ep = entry.endpoint();
-        if (bind_src_addrs.empty()) {
+        if (!bind_src_addr.has_value()) {
             attempts.push_back(TcpConnectAttempt{ep, std::nullopt});
             continue;
         }
+        const auto& src = *bind_src_addr;
+        const bool src_v4 = src.is_v4();
+        const bool src_v4_mapped = src.is_v6() && src.to_v6().is_v4_mapped();
         const auto target_addr = ep.address();
         const bool target_v4 = target_addr.is_v4();
         const bool target_v4_mapped =
             target_addr.is_v6() && target_addr.to_v6().is_v4_mapped();
-        std::vector<asio::ip::address> matched;
-        auto push_unique = [&](const asio::ip::address& candidate) {
-            if (std::find(matched.begin(), matched.end(), candidate) ==
-                matched.end()) {
-                matched.push_back(candidate);
+
+        if (target_v4) {
+            if (src_v4) {
+                attempts.push_back(TcpConnectAttempt{ep, src});
+            } else if (src_v4_mapped) {
+                attempts.push_back(TcpConnectAttempt{
+                    ep, asio::ip::make_address_v4(asio::ip::v4_mapped,
+                                                  src.to_v6())});
             }
-        };
-        for (const auto& src : bind_src_addrs) {
-            if (target_v4) {
-                if (src.is_v4()) push_unique(src);
-            } else if (target_v4_mapped) {
-                if (src.is_v6()) {
-                    push_unique(src);
-                } else if (src.is_v4()) {
-                    push_unique(asio::ip::make_address_v6(asio::ip::v4_mapped,
-                                                          src.to_v4()));
-                }
-            } else {
-                if (src.is_v6()) push_unique(src);
+        } else if (target_v4_mapped) {
+            if (src_v4_mapped) {
+                attempts.push_back(TcpConnectAttempt{ep, src});
+            } else if (src_v4) {
+                attempts.push_back(TcpConnectAttempt{
+                    ep, asio::ip::make_address_v6(asio::ip::v4_mapped,
+                                                  src.to_v4())});
             }
-        }
-        for (const auto& src : matched) {
-            attempts.push_back(TcpConnectAttempt{ep, src});
+        } else {
+            if (src.is_v6() && !src_v4_mapped) {
+                attempts.push_back(TcpConnectAttempt{ep, src});
+            }
         }
     }
     return attempts;
@@ -225,7 +246,19 @@ static bool openAndPrepareClientSocket(
         if (stage_out) *stage_out = "open";
         return false;
     }
+    const bool is_v6 = target.protocol() == asio::ip::tcp::v6();
+    const bool is_v4_mapped = is_v6 && target.address().is_v6() &&
+                              target.address().to_v6().is_v4_mapped();
     if (bind_src_addr.has_value()) {
+        if (is_v4_mapped) {
+            asio::error_code v6only_ec;
+            socket.set_option(asio::ip::v6_only(false), v6only_ec);
+        }
+#ifdef IP_BIND_ADDRESS_NO_PORT
+        const int one = 1;
+        (void)::setsockopt(socket.native_handle(), IPPROTO_IP,
+                           IP_BIND_ADDRESS_NO_PORT, &one, sizeof(one));
+#endif
         socket.bind(asio::ip::tcp::endpoint(*bind_src_addr, 0), ec);
         if (ec) {
             if (stage_out) *stage_out = "bind";
@@ -235,9 +268,6 @@ static bool openAndPrepareClientSocket(
         }
     }
     if (dscp.has_value()) {
-        const bool is_v6 = target.protocol() == asio::ip::tcp::v6();
-        const bool is_v4_mapped = is_v6 && target.address().is_v6() &&
-                                  target.address().to_v6().is_v4_mapped();
         applyTcpSocketDscp(socket, *dscp, is_v6, is_v4_mapped,
                            dscp_warning_out);
     }
@@ -1254,7 +1284,17 @@ struct TcpContext {
             if (!ec) acceptor.bind(endpoint, ec);
             if (!ec)
                 acceptor.listen(asio::socket_base::max_listen_connections, ec);
-            if (!ec) return;
+            if (!ec) {
+                if (dscp_.has_value()) {
+                    applyTcpFdDscp(acceptor.native_handle(), *dscp_,
+                                   /*is_v6=*/true, /*is_v4_mapped=*/true);
+                }
+#ifdef MOONCAKE_TCP_TRANSPORT_TEST_HOOKS
+                recordListenerDscpForTest(acceptor.native_handle(),
+                                          /*is_v6=*/true);
+#endif
+                return;
+            }
             std::error_code close_ec;
             acceptor.close(close_ec);
         }
@@ -1270,6 +1310,14 @@ struct TcpContext {
         if (!ec) acceptor.bind(endpoint_v4, ec);
         if (!ec) acceptor.listen(asio::socket_base::max_listen_connections, ec);
         if (!ec) {
+            if (dscp_.has_value()) {
+                applyTcpFdDscp(acceptor.native_handle(), *dscp_,
+                               /*is_v6=*/false, /*is_v4_mapped=*/false);
+            }
+#ifdef MOONCAKE_TCP_TRANSPORT_TEST_HOOKS
+            recordListenerDscpForTest(acceptor.native_handle(),
+                                      /*is_v6=*/false);
+#endif
             LOG(ERROR) << "Failed to set up IPv6 dual-stack listener: "
                        << ipv6_error.message()
                        << " (error code: " << ipv6_error.value() << ")";

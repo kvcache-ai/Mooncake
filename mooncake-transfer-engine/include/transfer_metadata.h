@@ -208,6 +208,10 @@ class TransferMetadata {
         int tmp_sockfd{-1};
 #endif
         int sockfd{-1};  // Local reservation; transferred by addRpcMetaEntry().
+        // Local-only: true when TransferEngineImpl::init() fell back to
+        // findLocalIpAddresses()[0] under the new RPC mapping
+        // (MC_TCP_BIND_ADDRESS unset).
+        bool ip_auto_selected{false};
     };
 
     struct HandShakeDesc {
