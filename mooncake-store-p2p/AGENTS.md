@@ -13,11 +13,6 @@ These rules apply to all P2P Store code, including public C++ APIs.
   error code, and cause of failure. Include relevant object identifiers when
   available. Rate-limit frequent errors as needed. Document the reason for
   any other exception to this rule.
-- **Choose internal return types by outcome.** Return `ErrorCode` for status
-  alone and `tl::expected<T, ErrorCode>` for operations that return data and
-  can fail. Use `bool` for predicates and `std::optional<T>` for normal absence.
-  If both absence and failure are possible, use
-  `tl::expected<std::optional<T>, ErrorCode>`. Preserve public contracts.
 
 ## Concurrency and Buffer Lifetimes
 
@@ -26,15 +21,6 @@ These rules apply to all P2P Store code, including public C++ APIs.
 - **Check buffer lifetimes.** Reuse or free a buffer only when no in-flight
   operation can access it again. Apply this rule on every exit path, including
   timeouts and cancellation.
-- **Manage resources explicitly.** Keep construction and destruction simple.
-  Move complex setup, allocation, and cleanup into lifecycle methods as needed.
-  Roll back failed `init` calls so callers can retry. Make `stop`, `wait`, and
-  `destroy` idempotent. `stop` rejects new work and signals shutdown without
-  blocking. `wait` drains in-flight work and joins workers. Keep dependencies
-  alive until callbacks finish and leases are released, even after a timeout.
-  Only then may `destroy` release resources. Callers manage normal shutdown
-  explicitly. Destructors may call these methods as a fallback and must never
-  let exceptions escape. Add only the methods the resource needs.
 
 ## Naming and Formatting
 
