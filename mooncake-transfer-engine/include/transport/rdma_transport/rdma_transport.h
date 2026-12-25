@@ -34,12 +34,14 @@
 
 #include "topology.h"
 #include "transfer_metadata.h"
+#include "transport/rdma_transport/rdma_registration_lease.h"
 #include "transport/transport.h"
 
 namespace mooncake {
 
 struct DmabufExport;
 class RdmaContext;
+class RdmaDcContext;
 class RdmaEndPoint;
 class TransferMetadata;
 class RdmaTransportTestPeer;
@@ -47,6 +49,7 @@ class WorkerPool;
 
 class RdmaTransport : public Transport {
     friend class RdmaContext;
+    friend class RdmaDcContext;
     friend class RdmaEndPoint;
     friend class RdmaTransportTestPeer;
     friend class RdmaNotificationTestPeer;
@@ -129,6 +132,10 @@ class RdmaTransport : public Transport {
     void markPendingRepublish(uint64_t addr, std::vector<uint64_t> keys);
     void clearPending(uint64_t addr);
 
+    static void releaseSliceRegistrationLease(Slice *slice);
+    static bool acquireSliceRegistrationLease(Slice *slice,
+                                              RdmaRegistrationLease *lease);
+
     // amdgpu before 6.19.14 charges a NIC's dma-buf pin of KFD-allocated VRAM
     // against the KFD free pool a second time; only pins taken through its
     // peer-memory client are offset. Holding one such pin per allocation keeps
@@ -165,7 +172,8 @@ class RdmaTransport : public Transport {
     int allocateLocalSegmentID();
 
     int refreshLocalDeviceDesc(const std::string &device_name, uint32_t lid,
-                               const std::string &gid);
+                               const std::string &gid, uint32_t dct_num = 0,
+                               uint64_t dc_key = 0);
 
     // Pre-touches through context_list_[context_index], which must be a NIC
     // the buffer is being registered on.
@@ -348,6 +356,13 @@ class RdmaTransport : public Transport {
     std::mutex pending_cleanup_mutex_;
     std::unordered_set<uint64_t> pending_dereg_;
     std::unordered_map<uint64_t, std::vector<uint64_t>> pending_republish_;
+
+    std::mutex registration_leases_mutex_;
+    std::unordered_map<uint64_t,
+                       std::vector<std::shared_ptr<RdmaRegistrationLease>>>
+        registration_leases_;
+    static constexpr int64_t kUnregisterDrainTimeoutMs = 5000;
+    int64_t unregister_drain_timeout_ms_ = kUnregisterDrainTimeoutMs;
 
     struct KfdPinAnchor {
         ibv_mr *mr = nullptr;

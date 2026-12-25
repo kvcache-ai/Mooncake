@@ -77,8 +77,8 @@ Heartbeat Thread                                     Master                     
       │─ BatchQueryReadOnly(keys) ────────────────────▶│                                  │
       │◀─ {key→Slice} ─────────────────────────────────│                                  │
       │                                                │                                  │
-      │  [PrepareEviction: remove old buckets, notify master via BatchEvictDiskReplica]   │
-      │─ BatchEvictDiskReplica(evicted_keys) ─────────▶│  (master removes stale replicas) │
+      │  [PrepareEviction: select buckets and keep pending keys readable]                 │
+      │─ BatchEvictLocalDiskBuckets(keys, ends) ─────▶│  (one decision per bucket)      │
       │  [FinalizeEviction: delete evicted files]                                         │
       │                                                │                                  │
       │  BatchOffload(slices) ← read slices ──────────────────────────────────────────────│
@@ -91,9 +91,9 @@ Heartbeat Thread                                     Master                     
 
 Step by step:
 
-1. **Heartbeat**: Every `MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS` seconds, the heartbeat thread calls `client_->OffloadObjectHeartbeat(enable_offloading_, offloading_objects)`. The master returns a list of `OffloadTaskItem` entries (`{tenant_id, key, size}`) queued for this client.
+1. **Heartbeat**: The heartbeat timer calls `client_->OffloadObjectHeartbeat(enable_offloading_, offloading_objects)` after each regular or adaptive wait. The master returns a list of `OffloadTaskItem` entries (`{tenant_id, key, size}`) queued for this client. After a tick that stored work, including a successful managed-weight `OffloadStream` write, the client re-polls immediately and then every `MOONCAKE_OFFLOAD_BUSY_POLL_INTERVAL_MS` for one `MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS` period. A tick that only deferred work keeps the current cadence: the next busy poll during a busy burst, otherwise the regular interval. A failed heartbeat ends the busy window and returns to the regular maintenance deadline. Idle clients return to the regular interval. Fast ticks handle offload only; promotion, reclaim, and disk-watermark maintenance retain the regular cadence.
 2. **Read slices from memory**: `FileStorage::OffloadObjects` groups the keys into buckets (for `BucketStorageBackend`) and calls `BatchQuerySegmentSlices` to obtain `{key → Slice}` metadata via `client_->BatchQueryReadOnly` (without extending read leases) and read slice payloads from the local memory segment.
-3. **Write-time eviction** (when enabled and capacity is reached): Before writing, the backend selects eviction candidates, invokes `eviction_handler` (`client_->BatchEvictDiskReplica`) to remove stale `LOCAL_DISK` replicas from the master in one batched RPC, and then frees the corresponding on-disk storage.
+3. **Write-time eviction** (when enabled and capacity is reached). Before writing, the backend asks the master to remove the selected `LOCAL_DISK` replicas and frees only the approved storage. The bucket protocol below also applies to watermark eviction.
 4. **Write to SSD**: `StorageBackend::BatchOffload` serializes and writes the key-value data to disk.
 5. **Notify master**: On success, `complete_handler` calls `client_->NotifyOffloadSuccess(keys, metadatas)`. The master adds a `LOCAL_DISK` replica entry (carrying the real client's RPC address as `transport_endpoint`) to the object's replica list.
 
@@ -142,6 +142,16 @@ Step by step:
 4. **Transfer data**: Remote restores use the Transfer Engine (RDMA or TCP). The same-process pinned branch submits H2D copies from the local restore arena and supports per-object source offsets for tensor payloads.
 5. **Release buffer**: Remote restores call `release_offload_buffer(batch_id)` and retain TTL GC as a failure fallback. A same-process allocation is held by an RAII owner through the synchronous H2D operation and released automatically on success or failure; it is never published in the remote batch map.
 
+`get_buffer()` and `batch_get_buffer()` prefer memory replicas. If a memory
+transfer fails with `TRANSFER_FAIL`, they refresh the query and try a complete,
+same-sized `LOCAL_DISK` replica with a fresh lease, using the existing SSD
+checksum and lease checks. This fallback preserves the memory replica's route, so an
+owner that recovers can serve subsequent reads. It starts after the memory
+transfer has failed or timed out; it does not shorten the transport timeout.
+While the master still advertises an unreachable memory replica, each later
+read may repeat that timeout before falling back to SSD. Batch reads refresh
+failed keys together, querying each distinct key once.
+
 ### Failed-Disk Tier Fencing
 
 When a local SSD fails at runtime, `FileStorage` can fence the client's `LOCAL_DISK` tier so the master stops routing reads or offload work to the dead disk. Currently, only `BucketStorageBackend` wires disk I/O errors into `NotifyDiskError`.
@@ -165,7 +175,7 @@ Objects are grouped into **buckets** before being written to disk. Each bucket p
 
 Bucket IDs are monotonically increasing integers generated by `BucketIdGenerator` from a shifted timestamp mixed with `getpid() & SEQUENCE_MASK` (`SEQUENCE_BITS = 12`, so PIDs alias mod 4096), so `buckets_` (a `std::map<int64_t, BucketMetadata>`) is ordered by creation time. The PID salt only narrows the collision window; exclusive directory locking (`flock`) and `O_EXCL` on bucket creation remain the load-bearing guards.
 
-**Multi-disk layout**: `MOONCAKE_OFFLOAD_FILE_STORAGE_PATH` accepts a comma-separated list of directories. `BucketStorageBackend` maintains an independent `DiskState` per disk (quota, physical usage cache, `fifo_index`, and `lru_index`) and selects target disks round-robin via `SelectDiskForWrite`.
+For a **multi-disk layout**, set `MOONCAKE_OFFLOAD_FILE_STORAGE_PATH` to a comma-separated list of directories. `BucketStorageBackend` maintains an independent `DiskState` per disk (quota, physical usage cache, `fifo_index`, and `lru_index`). `PrepareEviction` tries eligible disks in round-robin order when reserving space for a write.
 
 **Grouping and carryover (`GroupOffloadingKeysByBucket`)**: Objects are accumulated into a bucket until either `bucket_size_limit` (default 256 MB) or `bucket_keys_limit` (default 500) is reached. Objects in an underfilled tail are held in `ungrouped_offloading_objects_`, while `FileStorage` retains their `OffloadTaskItem` state across heartbeats in `deferred_task_by_storage_key_`:
 
@@ -209,10 +219,10 @@ A single pre-allocated file (`kv_cache.data`) is shared by all objects. Space wi
 
 | Policy | Candidate selection (per disk) |
 |--------|--------------------------------|
-| `FIFO` | `disk.fifo_index.begin()` — oldest bucket ID on that disk |
+| `FIFO` | `disk.fifo_index.begin()`, ordered by `{fifo_seq_, bucket_id}` on that disk |
 | `LRU` (default) | `disk.lru_index`, ordered by `{last_access_ns_, bucket_id}` on that disk |
 
-`last_access_ns_` is an atomic `int64_t` initialized to `steady_clock::now()` when a new bucket is committed and updated on every `BatchLoad` with relaxed ordering. Buckets recovered from disk on startup start with `last_access_ns_ == 0`, so unread recovered buckets are evicted before newly written or recently read buckets under LRU.
+`last_access_ns_` is an atomic `int64_t` initialized to `steady_clock::now()` when a new bucket is committed and updated on every `BatchLoad` with relaxed ordering. Buckets recovered from disk on startup start with `last_access_ns_ == 0`, so unread recovered buckets are evicted before newly written or recently read buckets under LRU. `fifo_seq_` is a monotonic per-disk counter seeded from `bucket_id` on startup recovery, incremented on new bucket commits, and advanced on restore when the master refuses eviction of a protected or busy bucket (`OBJECT_HAS_LEASE` or `UNAVAILABLE_IN_CURRENT_STATUS`).
 
 - **Physical disk cap (`MOONCAKE_OFFLOAD_BUCKET_MAX_PHYSICAL_BYTES`)**: A disk's `total_size_` is a *logical* per-instance byte counter (incremented on bucket write, decremented by the bucket's logical size on whole-bucket eviction), so it ignores filesystem block rounding. `MOONCAKE_OFFLOAD_BUCKET_MAX_PHYSICAL_BYTES` (default `0` = disabled) adds a hard cap on real on-disk usage per disk directory, measured by `ActualDiskBytesUsedLocked()`:
   - Scans the disk's `storage_path` with `std::filesystem::recursive_directory_iterator` and sums `stat.st_blocks * 512` (matching `du` and Kubernetes `emptyDir` `sizeLimit`, including block rounding and excluding sparse holes). Because `BucketStorageBackend` enforces one live client per directory via `flock`, each rank uses its own directory (or disk) and the physical cap bounds that rank's footprint.
@@ -222,11 +232,11 @@ A single pre-allocated file (`kv_cache.data`) is shared by all objects. Space wi
 
 #### OffsetAllocatorStorageBackend
 
-`OffsetAllocatorStorageBackend` supports opt-in write-time FIFO eviction when `MOONCAKE_OFFSET_EVICTION_POLICY=fifo` (default `none`, under which writes fail once capacity is full). When byte or key usage crosses `MOONCAKE_OFFSET_HIGH_RATIO` (default `0.90`), it evicts oldest records in FIFO order down toward `MOONCAKE_OFFSET_LOW_RATIO` (default `0.80`). Even when usage is below the high watermarks, a failed allocation (for example, due to fragmentation) can trigger fallback FIFO eviction and a retry. `MOONCAKE_OFFSET_MAX_EVICT_PER_OFFLOAD` (default `4096`) limits the number of records selected per eviction pass. Like `BucketStorageBackend`, it notifies the master via `BatchEvictDiskReplica` before freeing the evicted extents. This path is separate from proactive disk-watermark eviction, which is a no-op for `OffsetAllocatorStorageBackend`.
+`OffsetAllocatorStorageBackend` supports opt-in write-time FIFO eviction when `MOONCAKE_OFFSET_EVICTION_POLICY=fifo` (default `none`, under which writes fail once capacity is full). When byte or key usage crosses `MOONCAKE_OFFSET_HIGH_RATIO` (default `0.90`), it evicts oldest records in FIFO order down toward `MOONCAKE_OFFSET_LOW_RATIO` (default `0.80`). Even when usage is below the high watermarks, a failed allocation (for example, due to fragmentation) can trigger fallback FIFO eviction and a retry. `MOONCAKE_OFFSET_MAX_EVICT_PER_OFFLOAD` (default `4096`) limits the number of records selected per eviction pass. It notifies the master via `BatchEvictDiskReplica` before freeing the evicted extents. This path is separate from proactive disk-watermark eviction, which is a no-op for `OffsetAllocatorStorageBackend`.
 
 ### Proactive disk-watermark eviction
 
-`FileStorage::Heartbeat()` also calls the backend-level proactive disk watermark path when `MOONCAKE_OFFLOAD_ENABLE_DISK_WATERMARK_EVICTION=true`. The high watermark decides when eviction starts and the low watermark decides the target usage after eviction. This path is independent of write admission, so disk usage can move back toward the low watermark even when no new write arrives.
+On regular heartbeat ticks, `FileStorage::Heartbeat()` calls the backend-level proactive disk watermark path when `MOONCAKE_OFFLOAD_ENABLE_DISK_WATERMARK_EVICTION=true`. The high watermark decides when eviction starts and the low watermark decides the target usage after eviction. This path is independent of write admission, so disk usage can move back toward the low watermark even when no new write arrives.
 
 | Backend | Candidate source |
 |---------|------------------|
@@ -242,15 +252,23 @@ For `BucketStorageBackend`, write-time eviction and watermark eviction both use 
 
 Eviction is split into two phases so the master is notified before files are deleted and no in-flight reads are interrupted.
 
-**Phase 1 — `PrepareEviction(required_size, disk_index)`** (called under exclusive lock):
+**Phase 1 — `PrepareEviction()`** (under the exclusive metadata lock)
 
-1. Repeatedly call `SelectEvictionCandidate()` on the target disk until projected post-eviction usage is within every configured cap: `disk.total_size + required_size <= disk.max_total_size` (logical), and — when `max_physical_bytes > 0` — `physical_used_start + required_size - accumulated_freed_space <= max_physical_bytes` (physical), where `physical_used_start` is the `ActualDiskBytesUsedLocked()` snapshot taken once at the start of the call. If candidates are exhausted before the caps are satisfied, the write is rejected with `FILE_WRITE_FAIL`.
-2. For each selected whole bucket: remove it from `buckets_`, the disk's FIFO/LRU index, and `object_bucket_map_`, and subtract its logical size from `disk.total_size` (and `total_size_`).
-3. Collect all evicted keys and bucket metadata into a `PendingEviction` struct and return it — no file I/O at this point.
+1. Reserve the incoming write's keys and logical bytes. When a physical cap is enabled, also reserve the block-rounded sizes of its data and metadata files. Watermark eviction uses a logical target without reserving a write.
+2. Select whole buckets on the target disk. The logical quota includes pending writes and space awaiting eviction decisions from other rounds. The physical projection adds pending reservations to the disk scan, avoids counting bytes already visible in the scan twice, and subtracts the space the selected buckets would free.
+3. Move matching keys into the pending read index and record each bucket's boundary in `PendingEviction`. If the selection cannot bring a write within both limits, restore the buckets, release the reservation, and return `NO_AVAILABLE_DISK`.
 
 **Between phases** — notify master:
 
-The caller invokes `eviction_handler` with the full list of evicted keys, which sends one batched `MasterClient::BatchEvictDiskReplica` RPC. If master notification fails, the prepared bucket metadata is restored.
+`FileStorage` sends the matched tenant-scoped keys and exclusive bucket ends in one `BatchEvictLocalDiskBuckets` RPC per selection. The master holds the target keys while checking eligibility and removing replicas. A promotion or prefetch pin protects its SSD source even when another copy is readable. A live read lease, a hard pin, or a `PROTECT` policy protects the last readable copy. An active soft pin does the same when soft-pin eviction is disabled. One protected or busy key defers its entire bucket without blocking independent buckets. Pending keys remain readable and visible to local file and size probes until the decision arrives.
+
+The backend restores deferred buckets, rotates protected or busy buckets (`OBJECT_HAS_LEASE` or `UNAVAILABLE_IN_CURRENT_STATUS`) to the tail of `lru_index` and `fifo_index`, and skips them when selecting replacements in the same pass. It releases the write reservation before retrying and never resubmits approved buckets. A write can try another disk. Watermark eviction stays on the disk that triggered it.
+
+With HA operation logging enabled, the master reserves one journal entry per distinct matching key and commits each bucket as a single group. Keep `MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT` (default 500) at or below `--oplog_batch_max_entries` (default 1024). Lowering the bucket limit only affects new files. An existing bucket with more matching keys than the journal limit cannot be evicted until the group fits.
+
+Journal backpressure leaves LRU timestamps and FIFO sequence numbers unchanged. If an earlier bucket with keys was approved in the same RPC, its reservation may have filled the journal. Later throttled buckets remain eligible for the next round. Otherwise, the backend skips throttled buckets for the rest of the pass. After two consecutive rounds in which the journal rejects every candidate for lack of space, the backend stops retrying. Watermark eviction continues on the next disk.
+
+Upgrade the master first. An older master cannot approve the new RPC, so the new store restores pending buckets and can run out of write space. Older stores continue to use the per-key RPC and do not gain lease protection.
 
 **Phase 2 — `FinalizeEviction(pending)`** (called after master notification):
 

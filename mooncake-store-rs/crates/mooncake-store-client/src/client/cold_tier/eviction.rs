@@ -197,10 +197,9 @@ impl StorageOwnerState {
         &self,
         route: &ObjectRoute,
     ) -> Result<Option<ObjectRoute>> {
-        if route.cold_backing.is_none()
-            && !self.cold_tier_devices.nof_targets.is_empty()
-            && !self.cold_tier_devices.nof_targets.is_managed()
-        {
+        // Object targets keep placement inside the provider. A physical target has to
+        // publish cold_backing before its hot replica is dropped, or the object disappears.
+        if route.cold_backing.is_none() && self.cold_tier_devices.nof_targets.is_object() {
             return self.ensure_request_local_nof_copy(route);
         }
         let cold_state = route

@@ -55,6 +55,10 @@ Real-mode `batch_put_from(...)` keeps the caller's batch together by default so 
 can coalesce placement, remote transfer, route publication, and replica tracking. Operators that
 prefer Python-side sharding for a specific workload can set
 `MC_STORE_RS_PY_BATCH_PUT_FROM_FANOUT` to an explicit positive fanout width.
+The client filters repeated keys before splitting the batch. Each shard
+protects all original keys during allocation and tenant quota eviction.
+If one shard fails, the other shards keep their individual results.
+
 Real-mode callers use `register_buffer(ptr, size)` for registered source buffers,
 matching the upstream Mooncake Python API. CUDA buffers are transferred as
 registered sources and are not read by the CPU; writes therefore require remote
@@ -452,6 +456,21 @@ Important notes:
 
 ### Basic I/O
 
+Public puts create a new object. Putting an existing scoped key reports a failed
+write and preserves the original payload. After a successful remove, a new put
+can create that key again.
+
+`batch_put` returns one integer status per input key in the original order.
+The first occurrence of a new scoped key can succeed. Later duplicates receive
+a negative status, and unrelated keys can still succeed.
+In dummy mode, an individual put RPC failure gives that item a negative
+status. The client continues with the remaining distinct keys.
+
+For raw multi-buffer writes, keep the source
+buffers valid and unchanged until the call returns. These calls wait for the
+client to finish using the borrowed buffers, even if that takes longer than
+the dispatcher request timeout.
+
 - `put`, `get`, `remove`
 - `batch_put`, `batch_get`, `batch_remove`
 - `query_route`, `is_exist`, `get_size`
@@ -474,7 +493,8 @@ The Python compatibility API treats KV cache data-plane failures as best-effort 
 - `get(...)` and `batch_get(...)` return empty byte payloads on soft failures
 - `get_into(...)`, `batch_get_into(...)`, and `batch_get_into_multi_buffers(...)` return copied lengths and use `-1` for soft misses
 - `put(...)`, `put_from(...)`, `batch_put_from(...)`, and related buffer write APIs return `-1` or per-item negative statuses on true write failures
-- `batch_put_from(...)` reports per-key best-effort statuses; route-CAS conflicts are success, preserving insert-if-absent cache semantics under concurrent writers, and use one exact bounded recheck only when the CAS response omits the already-published active route
+- `batch_put_from(...)` reports a status for each key. An existing object or a lost concurrent create race returns a conflict for that key. Other keys can still succeed.
+- `batch_put_from_multi_buffers(...)` returns a list of statuses in input order for both byte buffers and raw descriptors. Callers that previously checked a single integer for byte buffers must check each status. For example, two new keys around an existing key return `[0, -1, 0]` when both creates succeed. The existing value stays unchanged.
 - `is_exist(...)` and `batch_is_exist(...)` return `1` for hit, `0` for miss, and negative status codes for soft backend failures
 - soft-fail downgrade covers transient native exceptions, including metadata and transport errors, at the Python compatibility boundary
 

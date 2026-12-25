@@ -18,7 +18,9 @@ RankPair = tuple[int, int]
 def _build_preload(output: Path) -> None:
     source = Path(__file__).with_name("transfer_fault_preload.cpp")
     repository_root = Path(__file__).resolve().parents[2]
-    transfer_engine_include = repository_root / "mooncake-transfer-engine" / "include"
+    transfer_engine_include = (
+        repository_root / "mooncake-transfer-engine" / "include"
+    )
     process_group_include = repository_root / "mooncake-pg" / "include"
     # transport.h includes a header that CMake generates in the build tree.
     generated_config = next(
@@ -112,7 +114,9 @@ counter()
         reason = result.stderr.strip() or result.stdout.strip()
         if not reason:
             reason = f"exit code {result.returncode}"
-        raise unittest.SkipTest(f"transfer fault injection is unavailable: {reason}")
+        raise unittest.SkipTest(
+            f"transfer fault injection is unavailable: {reason}"
+        )
 
 
 @contextmanager
@@ -146,9 +150,12 @@ class TransferFault:
         is_available.restype = ctypes.c_int
         if not is_available():
             raise RuntimeError(
-                "preloaded transfer fault shim cannot resolve its " "required symbols"
+                "preloaded transfer fault shim cannot resolve its "
+                "required symbols"
             )
-        self._clear_failed_targets = self._library.mooncakePgTestClearFailedTargets
+        self._clear_failed_targets = (
+            self._library.mooncakePgTestClearFailedTargets
+        )
         self._clear_failed_targets.argtypes = []
         self._clear_failed_targets.restype = None
         self._add_failed_target = self._library.mooncakePgTestAddFailedTarget
@@ -163,6 +170,9 @@ class TransferFault:
         self._get_count = self._library.mooncakePgTestGetFailureCount
         self._get_count.argtypes = []
         self._get_count.restype = ctypes.c_uint64
+        self._reject_writes = self._library.mooncakePgTestRejectWrites
+        self._reject_writes.argtypes = [ctypes.c_int] * 3
+        self._reject_writes.restype = None
         self._delay_flags = self._library.mooncakePgTestDelayFlagCompletion
         self._delay_flags.argtypes = [ctypes.c_int64]
         self._delay_flags.restype = None
@@ -198,12 +208,20 @@ class TransferFault:
         if not normalized:
             raise ValueError("at least one failed link is required")
         for source_rank, target_rank in normalized:
-            if source_rank < 0 or target_rank < 0 or source_rank == target_rank:
-                raise ValueError("failed links require distinct, non-negative ranks")
+            if (
+                source_rank < 0
+                or target_rank < 0
+                or source_rank == target_rank
+            ):
+                raise ValueError(
+                    "failed links require distinct, non-negative ranks"
+                )
         return normalized
 
     @contextmanager
-    def failing_links(self, links: Iterable[RankPair]) -> Generator[None, None, None]:
+    def failing_links(
+        self, links: Iterable[RankPair]
+    ) -> Generator[None, None, None]:
         """Fail directed links whose source is this worker's rank."""
         if self._active:
             raise RuntimeError("fault scopes cannot be nested")
@@ -235,6 +253,23 @@ class TransferFault:
         """Fail one directed global-rank link within this scope."""
         with self.failing_links(((source_rank, target_rank),)):
             yield
+
+    @contextmanager
+    def rejecting_writes(
+        self, *, period: int = 1, after_tasks: bool = False, min_writes: int = 1
+    ) -> Generator[None, None, None]:
+        """Make submitTransfer fail for every period-th batch of writes.
+
+        Only batches of at least min_writes writes count.
+
+        The engine creates no task for such a batch or, with after_tasks,
+        takes it and reports its requests as failed.
+        """
+        self._reject_writes(period, int(after_tasks), min_writes)
+        try:
+            yield
+        finally:
+            self._reject_writes(0, 0, 1)
 
     def delay_flag_completion(self, seconds: float) -> None:
         """Make this rank's sync flag writes report completion late."""

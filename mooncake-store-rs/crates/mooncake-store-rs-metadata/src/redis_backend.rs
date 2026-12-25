@@ -32,26 +32,23 @@ use crate::MetadataKeyspace;
 const CAS_OBJECT_ROUTE_SCRIPT: &str = r#"
 local key = KEYS[1]
 local index = KEYS[2]
-local old_device_index = KEYS[3]
-local old_state_index = KEYS[4]
-local old_owner_index = KEYS[5]
-local new_device_index = KEYS[6]
-local new_state_index = KEYS[7]
-local new_owner_index = KEYS[8]
+local old_state_index = KEYS[3]
+local old_owner_index = KEYS[4]
+local new_state_index = KEYS[5]
+local new_owner_index = KEYS[6]
 local expected = ARGV[1]
 local next_version = ARGV[2]
 local payload = ARGV[3]
-local has_old_device_index = ARGV[4]
-local has_old_state_index = ARGV[5]
-local has_old_owner_index = ARGV[6]
-local has_new_device_index = ARGV[7]
-local has_new_state_index = ARGV[8]
-local has_new_owner_index = ARGV[9]
+local has_old_state_index = ARGV[4]
+local has_old_owner_index = ARGV[5]
+local has_new_state_index = ARGV[6]
+local has_new_owner_index = ARGV[7]
+local old_device_index_count = tonumber(ARGV[8])
+local new_device_index_count = tonumber(ARGV[9])
 local old_nof_index_count = tonumber(ARGV[10])
 local new_nof_index_count = tonumber(ARGV[11])
 local current_payload = redis.call('HGET', key, 'payload')
 local current_version = redis.call('HGET', key, 'version')
-
 if expected == '__none__' then
     if current_payload then
         return {0, current_payload}
@@ -61,11 +58,13 @@ else
         return {0, current_payload or ''}
     end
 end
-
-if has_old_device_index == '1' then redis.call('SREM', old_device_index, key) end
 if has_old_state_index == '1' then redis.call('SREM', old_state_index, key) end
 if has_old_owner_index == '1' then redis.call('SREM', old_owner_index, key) end
-local old_nof_index_offset = 8
+local old_device_index_offset = 6
+for i = 1, old_device_index_count do
+    redis.call('SREM', KEYS[old_device_index_offset + i], key)
+end
+local old_nof_index_offset = old_device_index_offset + old_device_index_count
 for i = 1, old_nof_index_count do
     redis.call('SREM', KEYS[old_nof_index_offset + i], key)
 end
@@ -74,13 +73,15 @@ if payload == '__delete__' then
     redis.call('SREM', index, key)
     return {1, ''}
 end
-
 redis.call('HSET', key, 'version', next_version, 'payload', payload)
 redis.call('SADD', index, key)
-if has_new_device_index == '1' then redis.call('SADD', new_device_index, key) end
 if has_new_state_index == '1' then redis.call('SADD', new_state_index, key) end
 if has_new_owner_index == '1' then redis.call('SADD', new_owner_index, key) end
-local new_nof_index_offset = 8 + old_nof_index_count
+local new_device_index_offset = old_nof_index_offset + old_nof_index_count
+for i = 1, new_device_index_count do
+    redis.call('SADD', KEYS[new_device_index_offset + i], key)
+end
+local new_nof_index_offset = new_device_index_offset + new_device_index_count
 for i = 1, new_nof_index_count do
     redis.call('SADD', KEYS[new_nof_index_offset + i], key)
 end
@@ -115,6 +116,7 @@ local key = KEYS[1]
 local index_key = KEYS[2]
 local expected = ARGV[1]
 local payload = ARGV[2]
+local is_delete = payload == '__delete__'
 
 local index_type = redis.call('TYPE', index_key)
 if type(index_type) == 'table' then
@@ -126,6 +128,10 @@ end
 
 local current_payload = redis.call('GET', key)
 if not current_payload then
+    if is_delete then
+        redis.call('SREM', index_key, key)
+        return {0, ''}
+    end
     if expected ~= '__none__' then
         return {0, ''}
     end
@@ -133,12 +139,14 @@ else
     local current = cjson.decode(current_payload)
     local current_version = tonumber(current['version'])
     local expected_version = tonumber(expected)
-    if expected == '__none__' or current_version ~= expected_version then
+    if (not is_delete and expected == '__none__')
+        or (expected ~= '__none__' and current_version ~= expected_version)
+    then
         return {0, current_payload}
     end
 end
 
-if payload == '__delete__' then
+if is_delete then
     redis.call('DEL', key)
     redis.call('SREM', index_key, key)
     return {1, current_payload or ''}
@@ -2333,14 +2341,10 @@ impl MetadataBackend for RedisMetadataBackend {
             )?)
         };
         match (expected_version, current.as_ref()) {
-            (None, None) => Ok(false),
+            (_, None) => Ok(false),
             (Some(expected), Some(current)) => Err(StoreError::Conflict(format!(
                 "tenant policy version mismatch for {}: expected={} actual={}",
                 scope.tenant, expected, current.version
-            ))),
-            (Some(expected), None) => Err(StoreError::Conflict(format!(
-                "tenant policy missing for {} at expected version {}",
-                scope.tenant, expected
             ))),
             (None, Some(_)) => Err(StoreError::Conflict(format!(
                 "tenant policy delete rejected for {}",
@@ -4209,6 +4213,102 @@ mod tests {
     }
 
     #[test]
+    fn redis_cold_backing_device_index_includes_replicas() {
+        let Some(server) = RedisTestServer::start() else {
+            return;
+        };
+        let keyspace = MetadataKeyspace::new("test/redis-cold-replica-index");
+        let backend = RedisMetadataBackend::new(
+            RedisMetadataConfig::new(server.url()).keyspace(keyspace.clone()),
+        )
+        .unwrap();
+        let mut primary_only = sample_route(1);
+        primary_only.key = ObjectKey::new("primary-only");
+        primary_only.cold_backing = Some(mooncake_store_core::ColdBackingRoute {
+            owner: sample_runtime(),
+            cold_tier_id: "ssd-b".to_string(),
+            object_locator: "loc-b-only".to_string(),
+            length: 4,
+            checksum: None,
+            state: mooncake_store_core::ColdBackingState::Materialized,
+            replicas: vec![],
+        });
+        let mut replicated = sample_route(1);
+        replicated.key = ObjectKey::new("replicated");
+        replicated.cold_backing = Some(mooncake_store_core::ColdBackingRoute {
+            owner: sample_runtime(),
+            cold_tier_id: "ssd-a".to_string(),
+            object_locator: "loc-a".to_string(),
+            length: 4,
+            checksum: None,
+            state: mooncake_store_core::ColdBackingState::Materialized,
+            replicas: vec![mooncake_store_core::ColdBackingReplica {
+                owner: sample_runtime(),
+                cold_tier_id: "ssd-b".to_string(),
+                object_locator: "loc-b".to_string(),
+            }],
+        });
+        for route in [&primary_only, &replicated] {
+            assert!(
+                backend
+                    .compare_and_swap_object_route(&route.key, None, Some(route))
+                    .unwrap()
+                    .applied
+            );
+        }
+        let client = redis::Client::open(server.url()).unwrap();
+        let mut connection = client.get_connection().unwrap();
+        let replica_index = keyspace.object_cold_tier_device_index("ssd-b");
+        let members: Vec<String> = connection.smembers(&replica_index).unwrap();
+        let replicated_member = keyspace.object(&replicated.key);
+        assert!(
+            members.iter().any(|member| member == &replicated_member),
+            "replica device index should contain the replicated route, got {members:?}"
+        );
+        connection
+            .srem::<_, _, ()>(&replica_index, &replicated_member)
+            .unwrap();
+        connection
+            .del::<_, ()>(keyspace.object_cold_tier_device_replica_epoch("ssd-b"))
+            .unwrap();
+        let listed = backend
+            .list_object_routes_by_cold_backing(&mooncake_store_core::ColdBackingRouteFilter {
+                device_id: Some("ssd-b".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        let keys = listed
+            .iter()
+            .map(|route| route.key.0.as_str())
+            .collect::<Vec<_>>();
+        assert!(keys.contains(&"primary-only"), "{keys:?}");
+        assert!(keys.contains(&"replicated"), "{keys:?}");
+        let members: Vec<String> = connection.smembers(&replica_index).unwrap();
+        assert!(members.iter().any(|member| member == &replicated_member));
+        assert!(
+            backend
+                .compare_and_swap_object_route(&replicated.key, Some(replicated.version), None)
+                .unwrap()
+                .applied
+        );
+        let listed = backend
+            .list_object_routes_by_cold_backing(&mooncake_store_core::ColdBackingRouteFilter {
+                device_id: Some("ssd-b".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(listed.iter().all(|route| route.key != replicated.key));
+        let members: Vec<String> = connection.smembers(&replica_index).unwrap();
+        assert!(members.iter().all(|member| member != &replicated_member));
+        let primary_members: Vec<String> = connection
+            .smembers(keyspace.object_cold_tier_device_index("ssd-a"))
+            .unwrap();
+        assert!(primary_members
+            .iter()
+            .all(|member| member != &replicated_member));
+    }
+
+    #[test]
     fn redis_backend_uses_and_prunes_object_index() {
         let Some(server) = RedisTestServer::start() else {
             return;
@@ -4669,6 +4769,63 @@ mod tests {
             .smembers(tenant_keyspace.tenant_policy_index("tenant/a"))
             .expect("tenant policy index should load after delete");
         assert!(tenant_index.is_empty());
+    }
+
+    #[test]
+    fn redis_backend_tenant_policy_delete_matches_backend_contract() {
+        let Some(server) = RedisTestServer::start() else {
+            return;
+        };
+        let backend = RedisMetadataBackend::new(RedisMetadataConfig::new(server.url()).keyspace(
+            MetadataKeyspace::new("test/redis-tenant-policy-delete-contract"),
+        ))
+        .expect("redis backend should initialize");
+        let scope = TenantPolicyScope::new("tenant/a", Some("domain-1"), None::<String>);
+        let policy = TenantPolicy {
+            scope: scope.clone(),
+            spec: TenantPolicySpec::default(),
+            version: 1,
+            updated_at_ms: 10,
+            updated_by: "admin".to_string(),
+        };
+        backend
+            .put_tenant_policy(&policy, None)
+            .expect("tenant policy insert should succeed");
+        assert!(matches!(
+            backend.put_tenant_policy(&policy, None),
+            Err(StoreError::Conflict(_))
+        ));
+
+        let keyspace = backend.keyspace.tenant_prefixed("tenant/a");
+        let policy_key = keyspace.tenant_policy(&scope);
+        let index_key = keyspace.tenant_policy_index("tenant/a");
+        let mut connection = redis::Client::open(server.url())
+            .expect("redis client should open")
+            .get_connection()
+            .expect("redis connection should succeed");
+        let index_members = |conn: &mut redis::Connection| -> Vec<String> {
+            conn.smembers(&index_key)
+                .expect("tenant policy index should load")
+        };
+
+        assert!(matches!(
+            backend.delete_tenant_policy(&scope, Some(99)),
+            Err(StoreError::Conflict(_))
+        ));
+        assert_eq!(backend.get_tenant_policy(&scope).unwrap(), Some(policy));
+        assert_eq!(index_members(&mut connection), vec![policy_key.clone()]);
+
+        assert!(backend.delete_tenant_policy(&scope, None).unwrap());
+        assert_eq!(backend.get_tenant_policy(&scope).unwrap(), None);
+        assert!(index_members(&mut connection).is_empty());
+
+        for expected in [None, Some(1)] {
+            connection
+                .sadd::<_, _, ()>(&index_key, &policy_key)
+                .expect("stale tenant policy index member should be added");
+            assert!(!backend.delete_tenant_policy(&scope, expected).unwrap());
+            assert!(index_members(&mut connection).is_empty());
+        }
     }
 
     #[test]
