@@ -608,6 +608,8 @@ TEST_F(ShmAllocationTest, MixedBatchRejectsOnlyTheInvalidBuffer) {
         std::vector<BufferDesc> shm_batch{batch[0], invalid};
         EXPECT_TRUE(transport.addMemoryBuffer(shm_batch, shm_options)
                         .IsInvalidArgument());
+        EXPECT_TRUE(shm_batch[0].shm_path.empty());
+        EXPECT_TRUE(shm_batch[0].transports.empty());
     }
 
     ASSERT_TRUE(transport_.freeLocalMemory(split, 2 * page_size_).ok());

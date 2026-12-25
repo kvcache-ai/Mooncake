@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <iomanip>
 #include <memory>
+#include <utility>
 
 #include "tent/common/status.h"
 #include "tent/runtime/slab.h"
@@ -232,7 +233,8 @@ Status ShmTransport::addMemoryBuffer(std::vector<BufferDesc> &desc_list,
     const bool shm_required = options.type != UNSPEC;
     bool any_accepted = false;
     Status first_rejection = Status::OK();
-    for (auto &desc : desc_list) {
+    auto staged_descs = desc_list;
+    for (auto &desc : staged_descs) {
         auto status = addMemoryBuffer(desc, options);
         if (status.ok()) {
             any_accepted = true;
@@ -243,7 +245,9 @@ Status ShmTransport::addMemoryBuffer(std::vector<BufferDesc> &desc_list,
         LOG(WARNING) << "Registering " << (void *)desc.addr
                      << " without SHM: " << status.ToString();
     }
-    return any_accepted ? Status::OK() : first_rejection;
+    if (!any_accepted) return first_rejection;
+    desc_list = std::move(staged_descs);
+    return Status::OK();
 }
 
 Status ShmTransport::removeMemoryBuffer(BufferDesc &desc) {
