@@ -34,19 +34,31 @@ TransferEngine::TransferEngine(const std::string config_path) {
         LOG(ERROR) << "Failed to read config file " << config_path << ": "
                    << status.ToString();
     }
-    impl_ = std::make_unique<TransferEngineImpl>(conf, status.ok());
-    initBatchSubmitExecutor();
+    initialize(std::move(conf), status.ok());
 }
 
-TransferEngine::TransferEngine(std::shared_ptr<Config> conf)
-    : impl_(std::make_unique<TransferEngineImpl>(std::move(conf))) {
-    initBatchSubmitExecutor();
+TransferEngine::TransferEngine(std::shared_ptr<Config> conf) {
+    initialize(std::move(conf), true);
 }
 
-void TransferEngine::initBatchSubmitExecutor() {
+void TransferEngine::initialize(std::shared_ptr<Config> config, bool loaded) {
+    ConfigResolver resolver;
+    impl_.reset(new TransferEngineImpl(std::move(config), loaded, resolver));
     if (!impl_->available()) return;
     batch_submit_executor_ =
         std::make_shared<BatchSubmitExecutor>(impl_->batch_submit_config_);
+    const auto& settings = batch_submit_executor_->config();
+    const auto& keys = TentConfigKeys::all();
+    resolver.record(keys.batch_submit_threads, settings.threads);
+    resolver.record(
+        keys.batch_submit_min_descriptors,
+        settings.threads ? json(settings.min_descriptors) : json(nullptr),
+        "inactive");
+    impl_->config_report_ = resolver.freezeReport();
+}
+
+Status TransferEngine::getConfigReportJson(std::string& out) const {
+    return impl_->getConfigReportJson(out);
 }
 
 TransferEngine::~TransferEngine() {

@@ -20,7 +20,7 @@ TENT was introduced to address these issues by moving more decisions into the ru
 
 ## Core Design
 
-TENT is based on three design choices.
+TENT is based on four design choices.
 
 ### Dynamic Transport Selection
 
@@ -46,11 +46,18 @@ If a path becomes slow or unavailable, the runtime temporarily stops scheduling 
 
 Slices are retried when necessary, and recovered paths are added back once they become stable. From the application's perspective, transfers continue to work, possibly with reduced performance for a short period.
 
+### Centralized Startup Configuration
+
+As TENT gains more configuration options, it becomes harder to tell whether each worker is running with the settings the application requested. Environment overrides and runtime constraints can change those settings without preventing startup. For example, an engine can start even if a requested optional transport fails to install.
+
+TENT tracks where settings come from and what each engine actually applies. Callers such as vLLM and SGLang can use the [startup report](configuration.md) to verify a deployment, compare workers, and trace unexpected behavior to a specific override or initialization decision.
+
 ## Architecture Overview
 
 At a high level, TENT consists of:
 
 * A declarative API for submitting transfer requests
+* A per-engine configuration resolver and startup report
 * A segment abstraction that represents data locations
 * A set of pluggable transport backends (RDMA, NVLink, shared memory, etc.)
 * A runtime that performs path selection, scheduling, and failure handling
@@ -72,6 +79,14 @@ TENT is intended for cases where data transfer is on the critical path, such as:
 TENT extends the classic Mooncake Transfer Engine by moving transport selection, scheduling, and failure handling into the runtime. This allows applications to run efficiently on heterogeneous and changing hardware without embedding transport-specific logic.
 
 The design favors predictable behavior and operational simplicity over manual tuning and static configuration.
+
+## TENT Configuration
+
+:::{toctree}
+:maxdepth: 1
+
+Configuration and Startup Reports <configuration>
+:::
 
 ## TENT C++ API Reference
 

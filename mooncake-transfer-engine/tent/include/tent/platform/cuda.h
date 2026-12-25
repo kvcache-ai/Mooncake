@@ -149,7 +149,8 @@ class CudaSharedMemory {
 
 class CudaPlatform : public Platform {
    public:
-    CudaPlatform(std::shared_ptr<Config> config) : conf(std::move(config)) {}
+    CudaPlatform(std::shared_ptr<Config> config)
+        : Platform(std::move(config)) {}
 
     virtual ~CudaPlatform() {}
 
@@ -191,7 +192,6 @@ class CudaPlatform : public Platform {
     // kCurrentDevice for host memory.
     Status getPointerDeviceId(void* addr, int& device);
 
-    std::shared_ptr<Config> conf;
     CUDAStreamPool stream_pool;
 };
 

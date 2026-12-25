@@ -503,6 +503,16 @@ PYBIND11_MODULE(tent, m) {
             "Internal protocol exposing the underlying "
             "std::shared_ptr<mooncake::tent::TransferEngine> as a PyCapsule "
             "for cross-extension reuse (e.g. Mooncake Store).")
+        .def(
+            "get_config_report",
+            [](const TransferEngine& self) {
+                std::string report;
+                ThrowStatus(self.getConfigReportJson(report),
+                            "get_config_report");
+                return py::module_::import("json").attr("loads")(report);
+            },
+            "Return an independent copy of this engine's startup configuration "
+            "report.")
 
         .def("get_segment_name", &TransferEngine::getSegmentName)
         .def("get_rpc_server_address", &TransferEngine::getRpcServerAddress)
