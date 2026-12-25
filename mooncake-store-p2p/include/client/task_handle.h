@@ -1,5 +1,6 @@
 #pragma once
 
+#include <exception>
 #include <memory>
 
 #include <glog/logging.h>
@@ -87,7 +88,20 @@ class CallableTaskHandle : public TaskHandle<V> {
               std::make_unique<Wrapper<std::decay_t<F>>>(std::forward<F>(fn))) {
     }
 
-    tl::expected<V, ErrorCode> wait() override { return impl_->invoke(); }
+    tl::expected<V, ErrorCode> wait() override {
+        try {
+            return impl_->invoke();
+        } catch (const std::exception& e) {
+            LOG_EVERY_N(ERROR, 100)
+                << "CallableTaskHandle::wait failed, error="
+                << ErrorCode::INTERNAL_ERROR << ": " << e.what();
+        } catch (...) {
+            LOG_EVERY_N(ERROR, 100)
+                << "CallableTaskHandle::wait unknown exception, error="
+                << ErrorCode::INTERNAL_ERROR;
+        }
+        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+    }
 
     template <typename F>
     static std::unique_ptr<CallableTaskHandle<V>> create(F&& fn) {

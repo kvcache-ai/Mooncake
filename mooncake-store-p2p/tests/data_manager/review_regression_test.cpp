@@ -10,12 +10,14 @@
 #include <mutex>
 #include <regex>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
 
 #include "client/p2p_client_metric.h"
+#include "client/task_handle.h"
 #include "data_manager_test_helper.h"
 
 namespace mooncake {
@@ -272,6 +274,25 @@ TEST_F(ReviewRegressionTest, LocalIoWorkersDispatchInTeMode) {
     const auto caller = std::this_thread::get_id();
     ASSERT_TRUE(put_("te-workers", std::string(4096, 't')));
     EXPECT_NE(committed.get_future().get(), caller);
+}
+
+TEST(CallableTaskHandleTest, WaitConvertsCallbackException) {
+    auto task =
+        CallableTaskHandle<void>::create([]() -> tl::expected<void, ErrorCode> {
+            throw std::runtime_error("injected task failure");
+        });
+    auto result = task->wait();
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error(), ErrorCode::INTERNAL_ERROR);
+}
+
+TEST(CallableTaskHandleTest, WaitAsyncConvertsUnknownCallbackException) {
+    struct TaskFailure {};
+    auto task = CallableTaskHandle<void>::create(
+        []() -> tl::expected<void, ErrorCode> { throw TaskFailure{}; });
+    auto result = async_simple::coro::syncAwait(task->wait_async());
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error(), ErrorCode::INTERNAL_ERROR);
 }
 
 TEST_F(ReviewRegressionTest, DeferredHandleRejectsExecutionAfterDestruction) {
