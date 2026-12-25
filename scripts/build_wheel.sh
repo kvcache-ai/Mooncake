@@ -417,6 +417,7 @@ cleanup_migrated_python_staging() {
         mv "${PG_MODULE_BACKUP}" "${PG_MODULE_SOURCE}"
         PG_MODULE_BACKUP=""
     fi
+    rm -f "${MIGRATED_PYTHON_STAGING_DIR}/allocator_tpu.py"
     rm -rf "${STORE_FACADE_STAGING_DIR}"
     rm -rf "${RESHARD_STAGING_DIR}"
     rm -rf "${MIGRATED_PYTHON_STAGING_DIR}/_engram"
@@ -434,6 +435,10 @@ for module in "${MIGRATED_PYTHON_MODULES[@]}"; do
     cp "${MIGRATED_PYTHON_SOURCE_DIR}/${module}" \
        "${MIGRATED_PYTHON_STAGING_DIR}/${module}"
 done
+if cmake_option_enabled USE_TPU; then
+    cp mooncake-integration/allocator_tpu.py "${MIGRATED_PYTHON_STAGING_DIR}/allocator_tpu.py"
+    cp "${BUILD_DIR}/mooncake-transfer-engine/tent/plugins/tpu/libmooncake_tpu_pjrt.so" "${MIGRATED_PYTHON_STAGING_DIR}/libmooncake_tpu_pjrt.so"
+fi
 cp -R "${STORE_FACADE_SOURCE_DIR}" "${STORE_FACADE_STAGING_DIR}"
 cp -R "${RESHARD_SOURCE_DIR}" "${RESHARD_STAGING_DIR}"
 stage_engram_backend "$BUILD_ROOT" "$BUILD_DIR_ABS" "$MIGRATED_PYTHON_STAGING_DIR"

@@ -549,24 +549,77 @@ The two stages are chained automatically by the TENT staging pipeline
 (`ProxyManager`), so no separate networked TPU transport is required.
 
 **Status:** Experimental. The C++/TENT data path is gated behind `-DUSE_TPU=ON`
-(OFF by default). A serving-framework (JAX / PyTorch-XLA) integration layer is
-planned as a follow-up.
+(OFF by default). Mooncake ships a built-in adapter that delegates device
+copies to a pluggable TPU buffer provider; PyTorch (TorchTPU) and JAX providers
+are available in [tpu-sync](https://github.com/google/tpu-sync).
 
 **Use When:**
 - Disaggregated prefill/decode serving on TPU hosts
 - KV-cache transfer between TPU nodes over RDMA/TCP
 
 **Requirements:**
-- Built with `-DUSE_TPU=ON -DUSE_TENT=ON`
-- A PJRT device-copy adapter shared library exposing the `mc_tpu_pjrt_*` C ABI
-  (see `tpu_pjrt_abi.h`). The adapter is resolved at runtime via `dlopen`; its
-  path defaults to `libmooncake_tpu_pjrt.so` and can be overridden with the
-  `MC_TPU_PJRT_LIB` environment variable. No PJRT/TPU SDK is required at build
-  time. When the adapter and buffer provider (`tpu_buffer_provider.h`) expose
-  the optional `dma_map`/`dma_unmap` callbacks, TENT also DMA-maps its own host
-  staging pools (never user host memory); adapters or providers without them
-  still work, with slower HBM ↔ host copies.
+- Built with `-DUSE_TPU=ON -DUSE_TENT=ON`. Only TPU builds install both
+  `mooncake.allocator_tpu` and its adapter, `libmooncake_tpu_pjrt.so`.
+- A TPU buffer provider library implementing `tpu_buffer_provider.h`, built
+  with the ML framework so that it can reach the framework's device buffers.
+  No PJRT/TPU SDK is required to build Mooncake. Providers with DMA mapping
+  callbacks require an adapter built with the extended provider table. If you
+  override `MC_TPU_PJRT_LIB`, upgrade the adapter before the provider.
 - An RDMA (or TCP) transport enabled for the host ↔ host hop.
+
+**Usage:** register the framework's device arrays with the adapter *before*
+creating the `TransferEngine` (TENT reads the TPU device topology from the
+adapter once, at construction), then register the returned fake addresses with the
+engine:
+
+```python
+import os
+from mooncake import allocator_tpu
+
+# Defaults to tpu-sync's PyTorch provider; pass framework="jax" for JAX,
+# or provider=... for a custom TPU buffer provider.
+shards = allocator_tpu.prepare(kv_caches)
+
+os.environ["MC_USE_TENT"] = "1"
+from mooncake.engine import TransferEngine
+engine = TransferEngine()
+engine.initialize(...)
+flat = [shard for group in shards for shard in group]
+addresses = [shard.fake_addr for shard in flat]
+if engine.batch_register_memory(addresses, [shard.size for shard in flat]) != 0:
+    raise RuntimeError("Failed to register TPU buffers")
+```
+
+Fake addresses are for Mooncake's bookkeeping only and must never be
+dereferenced. Byte offsets within a fake address index the buffer's on-device layout,
+so both ends of a transfer must use identical shapes, dtypes and shardings.
+
+A provider may accept only some device offsets. tpu-sync accepts offsets that
+are multiples of 32 bytes, with any length and any host buffer, so with
+tpu-sync each TPU side of a transfer must start at a 32-byte-aligned offset.
+Transfers at offsets the provider rejects fail; Mooncake never rounds them.
+
+**Lifecycle:**
+
+1. A shard refers to the device buffer that backed the tensor at export time.
+   TorchTPU can replace that buffer even for in-place operations such as
+   `fill_()` or `copy_()`. If the buffer changes, unregister the old shards,
+   call `prepare()` again and register the new addresses before transferring.
+   Do not donate a JAX array while its shards are registered.
+2. Framework operations and Mooncake copies are not synchronized. Do not write
+   to a transfer source or read or write a transfer destination until the
+   transfer finishes.
+3. Wait for all transfers to finish. Unregister the addresses from the engine
+   first, then pass the original shards returned by `prepare()` to the adapter:
+
+   ```python
+   if engine.batch_unregister_memory(addresses) != 0:
+       raise RuntimeError("Failed to unregister TPU buffers")
+   allocator_tpu.unregister(shards)  # Release the provider handles.
+   ```
+
+4. Destroy the `TransferEngine` before explicitly shutting down the TPU/PJRT
+   runtime so that TENT can unmap its host staging pools.
 
 **Design notes:**
 - TPU memory is reported as a distinct memory type (`tpu:N` locations); the
@@ -575,9 +628,15 @@ planned as a follow-up.
 - `TpuTransport` runs local HBM ↔ host copies on a background thread pool
   configured by `transports/tpu/max_concurrent_tasks` (default `4`, valid range
   `> 0`; non-positive values fail installation with `InvalidArgument`).
-- TENT DMA-maps its own host staging pools while they are registered and unmaps
-  them on unregister or `TransferEngine` teardown; destroy the `TransferEngine`
-  before explicitly shutting down the TPU/PJRT runtime.
+- The adapter implements the `mc_tpu_pjrt_*` C ABI (`tpu_pjrt_abi.h`) that TENT
+  resolves via `dlopen`; its path defaults to `libmooncake_tpu_pjrt.so` and can
+  be overridden with `MC_TPU_PJRT_LIB`, which `mooncake.allocator_tpu` sets to the
+  packaged adapter so that TENT and Python share one registry. A custom adapter
+  implementing the same ABI can still be used instead.
+- When the adapter and provider support `dma_map`/`dma_unmap`, TENT DMA-maps
+  its own host staging pools (never user host memory). Without these callbacks,
+  HBM ↔ host copies still work but may be slower. TENT unmaps the pools on
+  unregister or `TransferEngine` teardown.
 
 (intel-xpu-transport)=
 ### Intel XPU Transport (xpu)

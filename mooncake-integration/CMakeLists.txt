@@ -183,6 +183,16 @@ if(USE_UBSHMEM)
     COMPONENT python)
 endif()
 
+if(USE_TPU AND TARGET tent_tpu_pjrt_adapter)
+  # The allocator loads the adapter from the same package directory.
+  install(
+    FILES "${CMAKE_CURRENT_SOURCE_DIR}/allocator_tpu.py"
+    DESTINATION ${MOONCAKE_PYTHON_INSTALL_DIR}
+    COMPONENT python)
+  install(TARGETS tent_tpu_pjrt_adapter
+          LIBRARY DESTINATION ${MOONCAKE_PYTHON_INSTALL_DIR} COMPONENT python)
+endif()
+
 if(WITH_STORE)
   add_subdirectory(../mooncake-store/src/engram
                    ${CMAKE_BINARY_DIR}/mooncake-store/src/engram)
