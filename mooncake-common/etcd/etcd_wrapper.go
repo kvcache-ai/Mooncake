@@ -1287,10 +1287,7 @@ func EtcdStoreGetRangeAsJsonWrapper(startKey *C.char, startKeySize C.int, endKey
 		Key   string `json:"key"`
 		Value string `json:"value"`
 	}
-	kvs := make([]kvPair, 0, len(resp.Kvs))
-	for _, kv := range resp.Kvs {
-		kvs = append(kvs, kvPair{Key: string(kv.Key), Value: string(kv.Value)})
-	}
+	kvs := rangeAsKvJson(resp)
 	b, jerr := json.Marshal(kvs)
 	if jerr != nil {
 		*errMsg = C.CString(jerr.Error())
@@ -1300,6 +1297,25 @@ func EtcdStoreGetRangeAsJsonWrapper(startKey *C.char, startKeySize C.int, endKey
 	*outJson = C.CString(string(b))
 	*outJsonSize = C.int(len(b))
 	return 0
+}
+
+// rangeAsKvJson flattens a range response into JSON-encodable pairs.
+//
+// clientv3 may hand back a nil response together with a nil error, so this
+// deliberately does not dereference resp: an empty or nil response yields an
+// empty list instead of a nil pointer dereference inside the C wrapper.
+func rangeAsKvJson(resp *clientv3.GetResponse) []map[string]string {
+	pairs := make([]map[string]string, 0)
+	if resp == nil {
+		return pairs
+	}
+	for _, kv := range resp.Kvs {
+		pairs = append(pairs, map[string]string{
+			"key":   string(kv.Key),
+			"value": string(kv.Value),
+		})
+	}
+	return pairs
 }
 
 //export EtcdStoreGetFirstKeyWithPrefixWrapper
