@@ -117,6 +117,13 @@ It contains the public builder, request API, allocator logic, route directory wi
 
 #### Internal runtime areas
 
+The client declares its request types, state, membership sync, adapters and
+request handlers as Rust modules. Each handler module can implement methods
+on `StoreClient`. For example, `runtime_write` calls the publication error
+handler in `runtime_alloc` directly. That method is visible within `client`
+through `pub(super)`. The crate root exports the public request types and
+compatibility trait.
+
 | Area | Files | Responsibility |
 |------|-------|----------------|
 | Client assembly | `src/client/mod.rs`, `src/client/builder.rs` | public builder, client composition, startup defaults |

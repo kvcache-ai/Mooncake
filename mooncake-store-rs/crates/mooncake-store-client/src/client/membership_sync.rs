@@ -1,10 +1,25 @@
-struct MembershipServices {
-    nodes: NodeRegistry,
-    quota: Arc<TenantQuota>,
-    cold_tier: Option<std::sync::Weak<StorageOwnerState>>,
+use super::remote::{DeletePendingEntry, RemoteAccess};
+use super::state_core::{current_time_ms, SharedLiveClientCache, StorageOwnerState};
+use crate::memory::LocalMemoryConfig;
+use crate::observability::{registry, OperationTracker};
+use mooncake_store_core::{
+    ClientLease, ClientRuntimeId, Result, StoreError, ALLOCATION_LIFECYCLE_CLOCK_CAPABILITY,
+};
+use mooncake_store_lifecycle::{
+    filter_live_client_leases, MembershipSyncHandle, NodeRegistry, SharedSuspectRuntimeCache,
+};
+use mooncake_store_route::quota::TenantQuota;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub(super) struct MembershipServices {
+    pub(super) nodes: NodeRegistry,
+    pub(super) quota: Arc<TenantQuota>,
+    pub(super) cold_tier: Option<std::sync::Weak<StorageOwnerState>>,
 }
 
-fn spawn_membership_sync(
+pub(super) fn spawn_membership_sync(
     runtime: &ClientRuntimeId,
     services: MembershipServices,
     live_client_cache: SharedLiveClientCache,
@@ -61,20 +76,20 @@ fn spawn_membership_sync(
     })
 }
 
-struct AsyncEvictionHandle {
+pub(super) struct AsyncEvictionHandle {
     shutdown: Option<std::sync::mpsc::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl AsyncEvictionHandle {
-    fn disabled() -> Self {
+    pub(super) fn disabled() -> Self {
         Self {
             shutdown: None,
             thread: None,
         }
     }
 
-    fn spawn(
+    pub(super) fn spawn(
         runtime: &ClientRuntimeId,
         lease: &ClientLease,
         local_memory: &LocalMemoryConfig,
@@ -116,7 +131,7 @@ impl AsyncEvictionHandle {
         })
     }
 
-    fn shutdown(&mut self) {
+    pub(super) fn shutdown(&mut self) {
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
         }
@@ -137,20 +152,20 @@ const ASYNC_DELETE_PENDING_DRAIN_BUDGET: usize = 4096;
 const ASYNC_DELETE_PENDING_RECV_TIMEOUT: Duration = Duration::from_millis(100);
 const ASYNC_DELETE_PENDING_COALESCE_WINDOW: Duration = Duration::from_millis(2);
 
-struct AsyncDeletePendingHandle {
+pub(super) struct AsyncDeletePendingHandle {
     sender: Option<std::sync::mpsc::SyncSender<Vec<DeletePendingEntry>>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl AsyncDeletePendingHandle {
-    fn disabled() -> Self {
+    pub(super) fn disabled() -> Self {
         Self {
             sender: None,
             thread: None,
         }
     }
 
-    fn spawn(
+    pub(super) fn spawn(
         runtime: &ClientRuntimeId,
         nodes: NodeRegistry,
         remote: RemoteAccess,
@@ -198,7 +213,7 @@ impl AsyncDeletePendingHandle {
         })
     }
 
-    fn enqueue(&self, entries: &[DeletePendingEntry]) {
+    pub(super) fn enqueue(&self, entries: &[DeletePendingEntry]) {
         if entries.is_empty() {
             return;
         }
@@ -217,7 +232,7 @@ impl AsyncDeletePendingHandle {
         }
     }
 
-    fn shutdown(&mut self) {
+    pub(super) fn shutdown(&mut self) {
         self.sender.take();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -231,7 +246,7 @@ impl Drop for AsyncDeletePendingHandle {
     }
 }
 
-fn flush_async_delete_pending(
+pub(super) fn flush_async_delete_pending(
     local_runtime: &ClientRuntimeId,
     nodes: &NodeRegistry,
     remote: &RemoteAccess,
@@ -296,7 +311,7 @@ fn flush_async_delete_pending(
     }
 }
 
-fn resolve_report_owners(
+pub(super) fn resolve_report_owners(
     nodes: &NodeRegistry,
     live_client_cache: &SharedLiveClientCache,
     wanted: &BTreeSet<ClientRuntimeId>,

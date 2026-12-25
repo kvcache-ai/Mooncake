@@ -1,11 +1,42 @@
-pub(crate) type SharedLiveClientCache = Arc<Mutex<LiveClientCache>>;
+use super::allocator::ReadPinRegistry;
+use super::cold_tier::{ColdTierDeviceManager, EvictionReadySignal};
+use super::helpers::align_up_u64;
+use super::reclaim::{ReclaimQueue, ReclaimToken};
+use super::remote::{ColdDeleteTarget, DeletePendingEntry};
+use super::types::AllocationLifecycleConfig;
+use super::{
+    cold_tier, ColdRestoreIoTracker, ColdTierCleanupManager, ColdTierOffloadManager,
+    ColdTierOffloadMode, ColdTierOffloadPriorityConfig, HotReplicaTracker,
+    OwnerColdRestoreFlightMap,
+};
+use crate::memory::LocalMemoryState;
+use crate::observability::registry;
+use crate::placement::PlacementPlanner;
+use crate::transport::StoreTransport;
+#[cfg(test)]
+use mooncake_store_core::{ClientEpoch, CompatibilityDescriptor, ReplicaTier, RouteState};
+use mooncake_store_core::{
+    ClientLease, ClientRuntimeId, LogicalObjectId, ObjectKey, ObjectRoute, ReplicaRoute, Result,
+    RouteVersion, SegmentAnnouncement, SegmentLifecycleState, SegmentName, SegmentTargetChunk,
+    StoreError,
+};
+use mooncake_store_lifecycle::{LiveMembership, NodeRegistry};
+use mooncake_store_route::quota::QuotaPolicyCache;
+use mooncake_store_route::RouteOperations;
+use mooncake_store_rs_transport::SegmentInfo;
+use parking_lot::Mutex;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
-include!("cold_tier_state.rs");
+pub(crate) type SharedLiveClientCache = Arc<Mutex<LiveClientCache>>;
 
 #[derive(Default)]
 pub(crate) struct LiveClientCache {
     membership: LiveMembership,
-    quota_policies: Arc<QuotaPolicyCache>,
+    pub(super) quota_policies: Arc<QuotaPolicyCache>,
 }
 
 impl LiveClientCache {
@@ -55,7 +86,7 @@ pub(crate) fn shared_live_client_cache(namespace: &str) -> SharedLiveClientCache
         .clone()
 }
 
-fn current_time_ms() -> u64 {
+pub(super) fn current_time_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("time should advance")
@@ -541,94 +572,96 @@ mod state_core_tests {
 }
 
 #[derive(Default)]
-struct StoreState {
-    memory: Option<LocalMemoryState>,
-    registered_buffers: BTreeMap<usize, usize>,
-    local_transports: BTreeMap<String, Arc<dyn StoreTransport>>,
-    remote_segments: BTreeMap<String, u64>,
-    remote_segment_infos: BTreeMap<String, SegmentInfo>,
-    segment_target_metadata: BTreeMap<(ClientRuntimeId, SegmentName), SegmentTransportMetadata>,
-    segment_open_metadata: BTreeMap<String, SegmentTransportMetadata>,
-    pending_reclaims: VecDeque<PendingReclaim>,
-    pending_delete_notifications: BTreeSet<DeletePendingEntry>,
-    next_local_segment_id: u64,
+pub(super) struct StoreState {
+    pub(super) memory: Option<LocalMemoryState>,
+    pub(super) registered_buffers: BTreeMap<usize, usize>,
+    pub(super) local_transports: BTreeMap<String, Arc<dyn StoreTransport>>,
+    pub(super) remote_segments: BTreeMap<String, u64>,
+    pub(super) remote_segment_infos: BTreeMap<String, SegmentInfo>,
+    pub(super) segment_target_metadata:
+        BTreeMap<(ClientRuntimeId, SegmentName), SegmentTransportMetadata>,
+    pub(super) segment_open_metadata: BTreeMap<String, SegmentTransportMetadata>,
+    pub(super) pending_reclaims: VecDeque<PendingReclaim>,
+    pub(super) pending_delete_notifications: BTreeSet<DeletePendingEntry>,
+    pub(super) next_local_segment_id: u64,
 }
 
 #[derive(Clone, Debug, Default)]
-struct SegmentTransportMetadata {
-    target_chunks: Vec<SegmentTargetChunk>,
-    transport_endpoint: Option<String>,
-    transport_segment_descriptor: Option<String>,
+pub(super) struct SegmentTransportMetadata {
+    pub(super) target_chunks: Vec<SegmentTargetChunk>,
+    pub(super) transport_endpoint: Option<String>,
+    pub(super) transport_segment_descriptor: Option<String>,
 }
 
 /// Central state for a storage-owner runtime.  Cold tier fields
 /// (cold_tier_devices, hot_replicas, offload_mode, offload_priority)
 /// are consumed by the offload/restore pipeline.
-struct StorageOwnerState {
-    runtime: ClientRuntimeId,
-    route_ops: RouteOperations,
-    nodes: NodeRegistry,
-    route_namespace: String,
-    allocator: Arc<Mutex<LocalAllocatorState>>,
-    state: Arc<Mutex<StoreState>>,
-    cold_tier_devices: ColdTierDeviceManager,
-    hot_replicas: HotReplicaTracker,
-    nof_backing_tracking_enabled: bool,
-    nof_backings: HotReplicaTracker,
-    pending_offloads: ColdTierOffloadManager,
-    cold_tier_cleanup: ColdTierCleanupManager,
-    initial_cold_backing_repair_at_ms: AtomicU64,
-    extent_orphan_sweep_at_ms: AtomicU64,
-    pending_evictions: Mutex<BTreeMap<AllocationIdentity, PendingEviction>>,
-    pending_deletes: Mutex<PendingDeleteQueue>,
-    pending_cold_deletes: Mutex<PendingColdDeleteQueue>,
-    pending_delete_gc_cursors: Mutex<BTreeMap<Option<String>, ObjectKey>>,
-    pending_delete_next_due_at_ms: AtomicU64,
-    pending_publication_authority_retry: Mutex<PendingPublicationAuthorityRetry>,
+pub(super) struct StorageOwnerState {
+    pub(super) runtime: ClientRuntimeId,
+    pub(super) route_ops: RouteOperations,
+    pub(super) nodes: NodeRegistry,
+    pub(super) route_namespace: String,
+    pub(super) allocator: Arc<Mutex<LocalAllocatorState>>,
+    pub(super) state: Arc<Mutex<StoreState>>,
+    pub(super) cold_tier_devices: ColdTierDeviceManager,
+    pub(super) hot_replicas: HotReplicaTracker,
+    pub(super) nof_backing_tracking_enabled: bool,
+    pub(super) nof_backings: HotReplicaTracker,
+    pub(super) pending_offloads: ColdTierOffloadManager,
+    pub(super) cold_tier_cleanup: ColdTierCleanupManager,
+    pub(super) initial_cold_backing_repair_at_ms: AtomicU64,
+    pub(super) extent_orphan_sweep_at_ms: AtomicU64,
+    pub(super) pending_evictions: Mutex<BTreeMap<AllocationIdentity, PendingEviction>>,
+    pub(super) pending_deletes: Mutex<PendingDeleteQueue>,
+    pub(super) pending_cold_deletes: Mutex<PendingColdDeleteQueue>,
+    pub(super) pending_delete_gc_cursors: Mutex<BTreeMap<Option<String>, ObjectKey>>,
+    pub(super) pending_delete_next_due_at_ms: AtomicU64,
+    pub(super) pending_publication_authority_retry: Mutex<PendingPublicationAuthorityRetry>,
     // Bounded candidate reconciliation is independent from owner-wide audit.
     // Normal CLOCK eviction only reaches it for a known stale candidate.
-    stale_candidate_reconcile_completed_at_ms: AtomicU64,
-    stale_candidate_reconcile_started_at_ms: AtomicU64,
-    stale_candidate_reconcile_in_progress: AtomicBool,
-    offload_mode: ColdTierOffloadMode,
-    offload_priority: ColdTierOffloadPriorityConfig,
-    owner_cold_restore_flights: OwnerColdRestoreFlightMap,
-    cold_restore_io_tracker: ColdRestoreIoTracker,
+    pub(super) stale_candidate_reconcile_completed_at_ms: AtomicU64,
+    pub(super) stale_candidate_reconcile_started_at_ms: AtomicU64,
+    pub(super) stale_candidate_reconcile_in_progress: AtomicBool,
+    pub(super) offload_mode: ColdTierOffloadMode,
+    pub(super) offload_priority: ColdTierOffloadPriorityConfig,
+    pub(super) owner_cold_restore_flights: OwnerColdRestoreFlightMap,
+    pub(super) cold_restore_io_tracker: ColdRestoreIoTracker,
     /// Signaled by offload when an entry becomes Materialized (clean).
-    eviction_ready_signal: EvictionReadySignal,
-    read_pin_registry: ReadPinRegistry,
-    staging_pool: Mutex<Option<Arc<cold_tier::ColdRestoreStagingPool>>>,
-    pending_staging_slots: Mutex<HashMap<(SegmentName, u64), (cold_tier::StagingSlot, Instant)>>,
-    staging_pool_bytes: usize,
-    staging_slot_ttl: Duration,
+    pub(super) eviction_ready_signal: EvictionReadySignal,
+    pub(super) read_pin_registry: ReadPinRegistry,
+    pub(super) staging_pool: Mutex<Option<Arc<cold_tier::ColdRestoreStagingPool>>>,
+    pub(super) pending_staging_slots:
+        Mutex<HashMap<(SegmentName, u64), (cold_tier::StagingSlot, Instant)>>,
+    pub(super) staging_pool_bytes: usize,
+    pub(super) staging_slot_ttl: Duration,
 }
 
 #[derive(Default)]
-struct StorageClockState {
-    entries: Vec<Option<ClockEntry>>,
-    free_slots: Vec<usize>,
-    by_id: BTreeMap<ClockEntryId, usize>,
-    by_key: BTreeMap<ObjectKey, Vec<usize>>,
-    pending_hot_keys: BTreeSet<ObjectKey>,
-    hand: usize,
-    stale_reclaim_hand: usize,
+pub(super) struct StorageClockState {
+    pub(super) entries: Vec<Option<ClockEntry>>,
+    pub(super) free_slots: Vec<usize>,
+    pub(super) by_id: BTreeMap<ClockEntryId, usize>,
+    pub(super) by_key: BTreeMap<ObjectKey, Vec<usize>>,
+    pub(super) pending_hot_keys: BTreeSet<ObjectKey>,
+    pub(super) hand: usize,
+    pub(super) stale_reclaim_hand: usize,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
-struct ClockEntryId {
-    route_key: ObjectKey,
-    segment_name: SegmentName,
-    segment_offset: u64,
-    allocation_id: Option<u64>,
+pub(super) struct ClockEntryId {
+    pub(super) route_key: ObjectKey,
+    pub(super) segment_name: SegmentName,
+    pub(super) segment_offset: u64,
+    pub(super) allocation_id: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
-struct ClockEntry {
-    id: ClockEntryId,
-    length_bytes: u64,
-    hot: bool,
-    hot_credit: u8,
-    fresh_write: bool,
+pub(super) struct ClockEntry {
+    pub(super) id: ClockEntryId,
+    pub(super) length_bytes: u64,
+    pub(super) hot: bool,
+    pub(super) hot_credit: u8,
+    pub(super) fresh_write: bool,
 }
 
 /// The exact local allocator record an eviction is allowed to release.
@@ -637,32 +670,32 @@ struct ClockEntry {
 /// that permits same-name segment recreation must add its incarnation here and
 /// to `ReplicaRoute` before treating it as destructively reusable.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Ord, PartialOrd)]
-struct AllocationIdentity {
-    segment_name: SegmentName,
-    offset_bytes: u64,
-    length_bytes: u64,
-    allocation_id: u64,
+pub(super) struct AllocationIdentity {
+    pub(super) segment_name: SegmentName,
+    pub(super) offset_bytes: u64,
+    pub(super) length_bytes: u64,
+    pub(super) allocation_id: u64,
 }
 
 #[derive(Clone, Debug)]
-struct EvictionToken {
-    identity: AllocationIdentity,
-    kind: PendingEvictionKind,
-    route_key: Option<ObjectKey>,
-    expected_version: RouteVersion,
-    evicted_replica: Option<ReplicaRoute>,
-    clock_id: Option<ClockEntryId>,
-    next_route: Option<ObjectRoute>,
+pub(super) struct EvictionToken {
+    pub(super) identity: AllocationIdentity,
+    pub(super) kind: PendingEvictionKind,
+    pub(super) route_key: Option<ObjectKey>,
+    pub(super) expected_version: RouteVersion,
+    pub(super) evicted_replica: Option<ReplicaRoute>,
+    pub(super) clock_id: Option<ClockEntryId>,
+    pub(super) next_route: Option<ObjectRoute>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PendingEvictionKind {
+pub(super) enum PendingEvictionKind {
     RouteCas,
     AllocationCandidate,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PendingEvictionPhase {
+pub(super) enum PendingEvictionPhase {
     Prepared,
     ReadyToCommit,
     PendingConfirmation,
@@ -670,36 +703,36 @@ enum PendingEvictionPhase {
 }
 
 #[derive(Clone, Debug)]
-struct PendingEviction {
-    token: EvictionToken,
-    phase: PendingEvictionPhase,
-    confirmation_attempts: u32,
-    next_attempt_at_ms: u64,
-    confirmation_in_progress: bool,
-    deferred: bool,
+pub(super) struct PendingEviction {
+    pub(super) token: EvictionToken,
+    pub(super) phase: PendingEvictionPhase,
+    pub(super) confirmation_attempts: u32,
+    pub(super) next_attempt_at_ms: u64,
+    pub(super) confirmation_in_progress: bool,
+    pub(super) deferred: bool,
 }
 
-type PendingDelete = ReclaimToken<AllocationIdentity>;
-type PendingDeleteQueue = ReclaimQueue<AllocationIdentity>;
+pub(super) type PendingDelete = ReclaimToken<AllocationIdentity>;
+pub(super) type PendingDeleteQueue = ReclaimQueue<AllocationIdentity>;
 
 /// Cold-backing instantiation of the same generic owner-local reclaim queue
 /// used for DRAM allocation deletes. The queue carries only protocol state;
 /// the physical cold payload deletion and used_bytes release reuse the
 /// existing pending-delete GC reclaim path.
-type PendingColdDelete = ReclaimToken<ColdDeleteTarget>;
-type PendingColdDeleteQueue = ReclaimQueue<ColdDeleteTarget>;
+pub(super) type PendingColdDelete = ReclaimToken<ColdDeleteTarget>;
+pub(super) type PendingColdDeleteQueue = ReclaimQueue<ColdDeleteTarget>;
 
 #[derive(Default)]
-struct LocalAllocatorState {
-    segments: BTreeMap<SegmentName, SegmentAllocator>,
+pub(super) struct LocalAllocatorState {
+    pub(super) segments: BTreeMap<SegmentName, SegmentAllocator>,
     // Exact lookup only; the ready queues maintain retry order.
-    pending_allocations: HashMap<AllocationSpan, PendingAllocation>,
-    allocation_pins: BTreeMap<AllocationIdentity, AllocationPinState>,
+    pub(super) pending_allocations: HashMap<AllocationSpan, PendingAllocation>,
+    pub(super) allocation_pins: BTreeMap<AllocationIdentity, AllocationPinState>,
     // Legacy reservations and publication recovery use separate ready indexes.
     pending_deadlines: BTreeSet<PendingDeadline>,
     // Order deadline buckets and deduplicate exact identities within each bucket.
     // Reserve avoids comparing full segment names in the ordered tree.
-    pending_publication_ready: BTreeMap<u64, HashSet<AllocationIdentity>>,
+    pub(super) pending_publication_ready: BTreeMap<u64, HashSet<AllocationIdentity>>,
     pending_publication_count: usize,
     pending_publication_bytes: u64,
 
@@ -707,7 +740,7 @@ struct LocalAllocatorState {
 }
 
 #[derive(Clone, Debug)]
-enum PendingAllocation {
+pub(super) enum PendingAllocation {
     // Local publication is synchronously tracked by the allocation owner.
     Legacy {
         deadline_ms: u64,
@@ -722,8 +755,8 @@ enum PendingAllocation {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
-struct PendingPublication {
-    identity: AllocationIdentity,
+pub(super) struct PendingPublication {
+    pub(super) identity: AllocationIdentity,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -733,17 +766,17 @@ struct PendingDeadline {
 }
 
 #[derive(Default)]
-struct PendingPublicationAuthorityRetry {
+pub(super) struct PendingPublicationAuthorityRetry {
     consecutive_failures: u32,
     next_attempt_at_ms: u64,
 }
 
 impl PendingPublicationAuthorityRetry {
-    fn is_ready(&self, now_ms: u64) -> bool {
+    pub(super) fn is_ready(&self, now_ms: u64) -> bool {
         self.next_attempt_at_ms <= now_ms
     }
 
-    fn defer(&mut self, runtime: &ClientRuntimeId, now_ms: u64) -> u64 {
+    pub(super) fn defer(&mut self, runtime: &ClientRuntimeId, now_ms: u64) -> u64 {
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         let shift = self.consecutive_failures.saturating_sub(1).min(6);
         let base_delay_ms = 1_000u64.saturating_mul(1u64 << shift).min(60_000);
@@ -761,16 +794,16 @@ impl PendingPublicationAuthorityRetry {
         self.next_attempt_at_ms
     }
 
-    fn reset(&mut self) {
+    pub(super) fn reset(&mut self) {
         self.consecutive_failures = 0;
         self.next_attempt_at_ms = 0;
     }
 }
 
 #[derive(Clone, Debug, Default)]
-struct AllocationPinState {
+pub(super) struct AllocationPinState {
     refs: u32,
-    deferred_release_owner: Option<ClientRuntimeId>,
+    pub(super) deferred_release_owner: Option<ClientRuntimeId>,
 }
 
 struct UntrackedCandidateScan<'a> {
@@ -792,7 +825,7 @@ struct UntrackedCandidateScanProgress {
 }
 
 impl LocalAllocatorState {
-    fn upsert(&mut self, announcement: &SegmentAnnouncement) {
+    pub(super) fn upsert(&mut self, announcement: &SegmentAnnouncement) {
         match self.segments.get_mut(&announcement.segment_name) {
             Some(segment) => {
                 segment.merge_announcement(announcement);
@@ -808,20 +841,20 @@ impl LocalAllocatorState {
         }
     }
 
-    fn announcement(&self, segment_name: &SegmentName) -> Option<SegmentAnnouncement> {
+    pub(super) fn announcement(&self, segment_name: &SegmentName) -> Option<SegmentAnnouncement> {
         self.segments
             .get(segment_name)
             .map(|segment| segment.announcement.clone())
     }
 
-    fn announcements(&self) -> Vec<SegmentAnnouncement> {
+    pub(super) fn announcements(&self) -> Vec<SegmentAnnouncement> {
         self.segments
             .values()
             .map(|segment| segment.announcement.clone())
             .collect()
     }
 
-    fn usage_bytes(&self) -> (u64, u64) {
+    pub(super) fn usage_bytes(&self) -> (u64, u64) {
         self.segments
             .values()
             .fold((0u64, 0u64), |(used, capacity), segment| {
@@ -832,7 +865,7 @@ impl LocalAllocatorState {
             })
     }
 
-    fn can_fit_after_eviction(
+    pub(super) fn can_fit_after_eviction(
         &self,
         segment_name: Option<&SegmentName>,
         length_bytes: u64,
@@ -858,13 +891,16 @@ impl LocalAllocatorState {
             .collect()
     }
 
-    fn allocation_id(&self, allocation: &AllocationSpan) -> Option<u64> {
+    pub(super) fn allocation_id(&self, allocation: &AllocationSpan) -> Option<u64> {
         self.segments
             .get(&allocation.segment_name)?
             .allocation_id(allocation.offset_bytes, allocation.length_bytes)
     }
 
-    fn allocation_identity(&self, allocation: &AllocationSpan) -> Option<AllocationIdentity> {
+    pub(super) fn allocation_identity(
+        &self,
+        allocation: &AllocationSpan,
+    ) -> Option<AllocationIdentity> {
         self.allocation_id(allocation)
             .map(|allocation_id| AllocationIdentity {
                 segment_name: allocation.segment_name.clone(),
@@ -877,7 +913,7 @@ impl LocalAllocatorState {
     /// Selects only a bounded number of allocator-owned records that neither
     /// CLOCK nor an in-flight eviction token currently owns. The cursor moves
     /// across calls so a large allocator is never converted into a full scan.
-    fn untracked_reconcile_candidates(
+    pub(super) fn untracked_reconcile_candidates(
         &mut self,
         tracked_identities: &BTreeSet<AllocationIdentity>,
         legacy_tracked_spans: &BTreeSet<AllocationSpan>,
@@ -1002,7 +1038,7 @@ impl LocalAllocatorState {
         }
     }
 
-    fn update_state(
+    pub(super) fn update_state(
         &mut self,
         segment_name: &SegmentName,
         next: SegmentLifecycleState,
@@ -1016,7 +1052,7 @@ impl LocalAllocatorState {
         Ok(())
     }
 
-    fn remove(&mut self, segment_name: &SegmentName) {
+    pub(super) fn remove(&mut self, segment_name: &SegmentName) {
         if let Some(segment) = self.segments.remove(segment_name) {
             registry::record_segment_removed(&segment.announcement);
         }
@@ -1033,7 +1069,7 @@ impl LocalAllocatorState {
             .retain(|identity, _| identity.segment_name != *segment_name);
     }
 
-    fn reserve_any(
+    pub(super) fn reserve_any(
         &mut self,
         owner: &ClientRuntimeId,
         length_bytes: u64,
@@ -1068,7 +1104,7 @@ impl LocalAllocatorState {
         }))
     }
 
-    fn reserve_any_with_pending(
+    pub(super) fn reserve_any_with_pending(
         &mut self,
         owner: &ClientRuntimeId,
         length_bytes: u64,
@@ -1079,7 +1115,7 @@ impl LocalAllocatorState {
         Ok(reservation)
     }
 
-    fn reserve_any_with_pending_publication_limited(
+    pub(super) fn reserve_any_with_pending_publication_limited(
         &mut self,
         owner: &ClientRuntimeId,
         length_bytes: u64,
@@ -1093,7 +1129,7 @@ impl LocalAllocatorState {
     }
 
     #[cfg(test)]
-    fn reserve_any_with_pending_publication(
+    pub(super) fn reserve_any_with_pending_publication(
         &mut self,
         owner: &ClientRuntimeId,
         length_bytes: u64,
@@ -1107,7 +1143,7 @@ impl LocalAllocatorState {
         )
     }
 
-    fn reserve_specific(
+    pub(super) fn reserve_specific(
         &mut self,
         owner: &ClientRuntimeId,
         segment_name: &SegmentName,
@@ -1122,7 +1158,7 @@ impl LocalAllocatorState {
         Ok(reservation)
     }
 
-    fn reserve_specific_with_pending(
+    pub(super) fn reserve_specific_with_pending(
         &mut self,
         owner: &ClientRuntimeId,
         segment_name: &SegmentName,
@@ -1134,7 +1170,7 @@ impl LocalAllocatorState {
         Ok(reservation)
     }
 
-    fn reserve_specific_with_pending_publication_limited(
+    pub(super) fn reserve_specific_with_pending_publication_limited(
         &mut self,
         owner: &ClientRuntimeId,
         segment_name: &SegmentName,
@@ -1165,7 +1201,7 @@ impl LocalAllocatorState {
         )
     }
 
-    fn release(
+    pub(super) fn release(
         &mut self,
         owner: &ClientRuntimeId,
         segment_name: &SegmentName,
@@ -1243,7 +1279,7 @@ impl LocalAllocatorState {
         Ok(())
     }
 
-    fn pin_allocation(&mut self, identity: &AllocationIdentity) -> Result<()> {
+    pub(super) fn pin_allocation(&mut self, identity: &AllocationIdentity) -> Result<()> {
         let span = AllocationSpan {
             segment_name: identity.segment_name.clone(),
             offset_bytes: identity.offset_bytes,
@@ -1271,7 +1307,7 @@ impl LocalAllocatorState {
         Ok(())
     }
 
-    fn unpin_allocation(&mut self, identity: &AllocationIdentity) -> Result<()> {
+    pub(super) fn unpin_allocation(&mut self, identity: &AllocationIdentity) -> Result<()> {
         let Some(pin) = self.allocation_pins.get_mut(identity) else {
             return Err(StoreError::InvalidState(format!(
                 "allocation pin is missing for {} offset={} generation={}",
@@ -1330,7 +1366,7 @@ impl LocalAllocatorState {
     /// Whether `owner` already released `identity` and the physical release is
     /// only waiting for the last borrower to unpin. Releasing it again is a
     /// no-op, so callers must not count it as a new reclaim.
-    fn release_deferred_until_unpin(
+    pub(super) fn release_deferred_until_unpin(
         &self,
         owner: &ClientRuntimeId,
         identity: &AllocationIdentity,
@@ -1341,13 +1377,13 @@ impl LocalAllocatorState {
     }
 
     #[cfg(test)]
-    fn allocation_is_pinned(&self, identity: &AllocationIdentity) -> bool {
+    pub(super) fn allocation_is_pinned(&self, identity: &AllocationIdentity) -> bool {
         self.allocation_pins
             .get(identity)
             .is_some_and(|pin| pin.refs != 0)
     }
 
-    fn mark_pending_allocation(
+    pub(super) fn mark_pending_allocation(
         &mut self,
         segment_name: &SegmentName,
         offset_bytes: u64,
@@ -1368,7 +1404,7 @@ impl LocalAllocatorState {
             .insert(allocation, PendingAllocation::Legacy { deadline_ms });
     }
 
-    fn mark_pending_reservation(
+    pub(super) fn mark_pending_reservation(
         &mut self,
         reservation: &mooncake_store_core::SegmentReservation,
         deadline_ms: u64,
@@ -1381,7 +1417,7 @@ impl LocalAllocatorState {
         );
     }
 
-    fn mark_pending_publication(
+    pub(super) fn mark_pending_publication(
         &mut self,
         reservation: &mooncake_store_core::SegmentReservation,
         deadline_ms: u64,
@@ -1498,7 +1534,7 @@ impl LocalAllocatorState {
         Some(pending)
     }
 
-    fn clear_pending_route(&mut self, route: &ObjectRoute, runtime: &ClientRuntimeId) {
+    pub(super) fn clear_pending_route(&mut self, route: &ObjectRoute, runtime: &ClientRuntimeId) {
         for replica in route
             .replicas
             .iter()
@@ -1522,7 +1558,7 @@ impl LocalAllocatorState {
         }
     }
 
-    fn clear_pending_identity(&mut self, identity: &AllocationIdentity) {
+    pub(super) fn clear_pending_identity(&mut self, identity: &AllocationIdentity) {
         let allocation = AllocationSpan {
             segment_name: identity.segment_name.clone(),
             offset_bytes: identity.offset_bytes,
@@ -1533,7 +1569,7 @@ impl LocalAllocatorState {
         }
     }
 
-    fn pending_allocations(&mut self, now_ms: u64) -> BTreeSet<AllocationSpan> {
+    pub(super) fn pending_allocations(&mut self, now_ms: u64) -> BTreeSet<AllocationSpan> {
         self.pending_allocations
             .iter()
             .filter(|(allocation, pending)| match pending {
@@ -1546,7 +1582,7 @@ impl LocalAllocatorState {
             .collect()
     }
 
-    fn is_pending_allocation(&self, allocation: &AllocationSpan, now_ms: u64) -> bool {
+    pub(super) fn is_pending_allocation(&self, allocation: &AllocationSpan, now_ms: u64) -> bool {
         self.pending_allocations
             .get(allocation)
             .is_some_and(|pending| match pending {
@@ -1557,7 +1593,7 @@ impl LocalAllocatorState {
             })
     }
 
-    fn next_pending_deadline_ms(&mut self, now_ms: u64) -> Option<u64> {
+    pub(super) fn next_pending_deadline_ms(&mut self, now_ms: u64) -> Option<u64> {
         let legacy_deadline = loop {
             let Some(deadline) = self.pending_deadlines.first().cloned() else {
                 break None;
@@ -1626,7 +1662,7 @@ impl LocalAllocatorState {
         }
     }
 
-    fn claim_due_pending_publications(
+    pub(super) fn claim_due_pending_publications(
         &mut self,
         now_ms: u64,
         limit: usize,
@@ -1691,7 +1727,7 @@ impl LocalAllocatorState {
         candidates
     }
 
-    fn retry_pending_publication(
+    pub(super) fn retry_pending_publication(
         &mut self,
         publication: &PendingPublication,
         next_attempt_at_ms: u64,
@@ -1729,7 +1765,7 @@ impl LocalAllocatorState {
         }
     }
 
-    fn stale_allocations(
+    pub(super) fn stale_allocations(
         &mut self,
         live_allocations: &BTreeSet<AllocationSpan>,
         now_ms: u64,
@@ -1756,16 +1792,16 @@ struct SegmentAllocation {
     allocation_id: u64,
 }
 
-struct SegmentAllocator {
-    announcement: SegmentAnnouncement,
-    cursor_bytes: u64,
-    free_spans: FreeSpanSet,
+pub(super) struct SegmentAllocator {
+    pub(super) announcement: SegmentAnnouncement,
+    pub(super) cursor_bytes: u64,
+    pub(super) free_spans: FreeSpanSet,
     allocations: BTreeMap<u64, SegmentAllocation>,
-    next_allocation_id: u64,
+    pub(super) next_allocation_id: u64,
 }
 
 impl SegmentAllocator {
-    fn new(announcement: SegmentAnnouncement) -> Self {
+    pub(super) fn new(announcement: SegmentAnnouncement) -> Self {
         Self {
             cursor_bytes: announcement.used_bytes,
             announcement,
@@ -1775,7 +1811,7 @@ impl SegmentAllocator {
         }
     }
 
-    fn merge_announcement(&mut self, next: &SegmentAnnouncement) {
+    pub(super) fn merge_announcement(&mut self, next: &SegmentAnnouncement) {
         self.announcement.owner = next.owner.clone();
         self.announcement.segment_name = next.segment_name.clone();
         self.announcement.transport_endpoint = next.transport_endpoint.clone();
@@ -1828,7 +1864,7 @@ impl SegmentAllocator {
         Ok(allocation_id)
     }
 
-    fn reserve(
+    pub(super) fn reserve(
         &mut self,
         owner: &ClientRuntimeId,
         segment_name: &SegmentName,
@@ -1908,7 +1944,7 @@ impl SegmentAllocator {
         })
     }
 
-    fn release(
+    pub(super) fn release(
         &mut self,
         owner: &ClientRuntimeId,
         segment_name: &SegmentName,
@@ -1969,7 +2005,7 @@ impl SegmentAllocator {
 }
 
 #[derive(Clone)]
-struct FreeSpan {
+pub(super) struct FreeSpan {
     offset_bytes: u64,
     length_bytes: u64,
 }
@@ -2086,13 +2122,13 @@ impl FreeSpanSet {
         self.spans.pop().map(|span| span.offset_bytes)
     }
 
-    fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         self.spans.clear();
     }
 }
 
 #[derive(Clone)]
-enum WriteMode {
+pub(super) enum WriteMode {
     LocalOnly,
     Routed {
         planner: PlacementPlanner,
@@ -2101,66 +2137,64 @@ enum WriteMode {
 }
 
 #[derive(Clone, Debug)]
-struct ReplicaWriteTarget {
-    storage_runtime: ClientRuntimeId,
-    segment_name: SegmentName,
-    transport_endpoint: Option<String>,
-    target_chunks: Vec<mooncake_store_core::SegmentTargetChunk>,
+pub(super) struct ReplicaWriteTarget {
+    pub(super) storage_runtime: ClientRuntimeId,
+    pub(super) segment_name: SegmentName,
+    pub(super) transport_endpoint: Option<String>,
+    pub(super) target_chunks: Vec<mooncake_store_core::SegmentTargetChunk>,
 }
 
-struct PreparedObjectWrite<'a> {
-    tenant: &'a str,
-    object_id: LogicalObjectId,
-    qos_tier: Option<&'a str>,
-    scoped_key: ObjectKey,
-    value: Option<&'a [u8]>,
-    value_len: usize,
-    checksum: Option<u64>,
-    registered_source: Option<*mut c_void>,
-    quota_reservation: Option<mooncake_store_core::TenantQuotaReservationRequest>,
-    targets: Vec<ReplicaWriteTarget>,
-    reservations: Vec<mooncake_store_core::SegmentReservation>,
+pub(super) struct PreparedObjectWrite<'a> {
+    pub(super) tenant: &'a str,
+    pub(super) object_id: LogicalObjectId,
+    pub(super) qos_tier: Option<&'a str>,
+    pub(super) scoped_key: ObjectKey,
+    pub(super) value: Option<&'a [u8]>,
+    pub(super) value_len: usize,
+    pub(super) checksum: Option<u64>,
+    pub(super) registered_source: Option<*mut c_void>,
+    pub(super) quota_reservation: Option<mooncake_store_core::TenantQuotaReservationRequest>,
+    pub(super) targets: Vec<ReplicaWriteTarget>,
+    pub(super) reservations: Vec<mooncake_store_core::SegmentReservation>,
 }
 
 impl PreparedObjectWrite<'_> {
-    fn value_tenant(&self) -> &str {
+    pub(super) fn value_tenant(&self) -> &str {
         self.tenant
     }
 }
 
 #[derive(Clone, Debug)]
-struct StorageRuntimeReservationRequest {
-    storage_runtime: ClientRuntimeId,
-    segment_name: Option<SegmentName>,
-    length_bytes: u64,
-    require_local_memory: bool,
+pub(super) struct StorageRuntimeReservationRequest {
+    pub(super) storage_runtime: ClientRuntimeId,
+    pub(super) segment_name: Option<SegmentName>,
+    pub(super) length_bytes: u64,
+    pub(super) require_local_memory: bool,
 }
 
 #[derive(Clone, Debug)]
-struct AllocationReleaseRequest {
-    storage_runtime: ClientRuntimeId,
-    segment_name: SegmentName,
-    offset_bytes: u64,
-    length_bytes: u64,
-    allocation_id: u64,
+pub(super) struct AllocationReleaseRequest {
+    pub(super) storage_runtime: ClientRuntimeId,
+    pub(super) segment_name: SegmentName,
+    pub(super) offset_bytes: u64,
+    pub(super) length_bytes: u64,
+    pub(super) allocation_id: u64,
 }
 
-struct PendingRoutePublish {
-    key: ObjectKey,
-    quota_reservation: Option<mooncake_store_core::TenantQuotaReservationRequest>,
-    route: ObjectRoute,
+pub(super) struct PendingRoutePublish {
+    pub(super) key: ObjectKey,
+    pub(super) quota_reservation: Option<mooncake_store_core::TenantQuotaReservationRequest>,
+    pub(super) route: ObjectRoute,
 }
-
-use mooncake_store_route::placement::ResolvedReplicationPolicy;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PreferredSegmentSource {
+pub(super) enum PreferredSegmentSource {
     Request,
     TenantPolicy,
 }
 
 impl PreferredSegmentSource {
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::Request => "request",
             Self::TenantPolicy => "tenant_policy",
@@ -2169,7 +2203,7 @@ impl PreferredSegmentSource {
 }
 
 #[derive(Clone, Debug)]
-enum ReplicaPlacementTarget {
+pub(super) enum ReplicaPlacementTarget {
     StorageRuntime(ClientRuntimeId),
     Segment {
         storage_runtime: ClientRuntimeId,
@@ -2178,7 +2212,7 @@ enum ReplicaPlacementTarget {
 }
 
 impl ReplicaPlacementTarget {
-    fn storage_runtime(&self) -> &ClientRuntimeId {
+    pub(super) fn storage_runtime(&self) -> &ClientRuntimeId {
         match self {
             Self::StorageRuntime(storage_runtime) => storage_runtime,
             Self::Segment {
@@ -2189,37 +2223,37 @@ impl ReplicaPlacementTarget {
 }
 
 #[derive(Clone, Debug)]
-struct ReplicaPlacementCandidate {
-    target: ReplicaPlacementTarget,
-    soft: bool,
+pub(super) struct ReplicaPlacementCandidate {
+    pub(super) target: ReplicaPlacementTarget,
+    pub(super) soft: bool,
 }
 
 #[derive(Clone, Debug)]
-struct PendingReclaim {
-    due_at_ms: u64,
-    policy_rank: u8,
-    tenant: String,
-    qos_tier: String,
+pub(super) struct PendingReclaim {
+    pub(super) due_at_ms: u64,
+    pub(super) policy_rank: u8,
+    pub(super) tenant: String,
+    pub(super) qos_tier: String,
     #[allow(dead_code)] // cold tier cleanup resolves backing for SSD deletion
-    route_key: ObjectKey,
-    storage_runtime: ClientRuntimeId,
-    segment_name: SegmentName,
-    offset_bytes: u64,
-    length_bytes: u64,
-    allocation_id: u64,
+    pub(super) route_key: ObjectKey,
+    pub(super) storage_runtime: ClientRuntimeId,
+    pub(super) segment_name: SegmentName,
+    pub(super) offset_bytes: u64,
+    pub(super) length_bytes: u64,
+    pub(super) allocation_id: u64,
     #[allow(dead_code)] // cold tier cleanup schedules SSD deletion after route removal
-    cold_backing: Option<mooncake_store_core::ColdBackingRoute>,
+    pub(super) cold_backing: Option<mooncake_store_core::ColdBackingRoute>,
 }
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-struct AllocationSpan {
-    segment_name: SegmentName,
-    offset_bytes: u64,
-    length_bytes: u64,
+pub(super) struct AllocationSpan {
+    pub(super) segment_name: SegmentName,
+    pub(super) offset_bytes: u64,
+    pub(super) length_bytes: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ReclaimMode {
+pub(super) enum ReclaimMode {
     Scheduled,
     Immediate,
     Deferred,

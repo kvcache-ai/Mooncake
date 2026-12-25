@@ -1,70 +1,69 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr;
-use std::slice;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     Arc, Condvar as StdCondvar, Mutex as StdMutex, OnceLock,
 };
-use std::thread::sleep;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 mod allocator;
+mod builder;
+mod deletion;
+mod facade;
+mod helpers;
+mod membership_sync;
+pub mod migration;
 mod publication;
+mod reclaim;
+mod remote;
+mod runtime_alloc;
+mod runtime_core;
+mod runtime_io;
+mod runtime_write;
+mod state_adapters;
+mod state_core;
+mod state_store;
+mod types;
+
 use allocator::ReadPinRegistry;
 use mooncake_store_core::ALLOCATION_LIFECYCLE_CLOCK_CAPABILITY;
 use mooncake_store_core::{
-    AllocationRouteIdentity, ClientEndpointSet, ClientEpoch, ClientLease, ClientLifecycleState,
-    ClientRuntimeId, ClientStableId, ColdTierDeviceRecord, ColdTierDeviceState,
-    ColdTierDeviceUpdate, CompatibilityDescriptor, HandoffKind, HandoffPlan, LogicalObjectId,
-    NamespaceScope, ObjectKey, ObjectRoute, ReplicaRoute, ReplicaTier, Result, RouteControlMode,
-    RouteState, RouteVersion, SegmentAnnouncement, SegmentLifecycleState, SegmentName,
-    SegmentTargetChunk, StoreError, TenantPlacementPolicy, TenantPolicySpec, TenantQuotaPolicy,
-    TenantQuotaReservationRequest,
+    ClientEndpointSet, ClientEpoch, ClientLease, ClientLifecycleState, ClientRuntimeId,
+    ClientStableId, ColdTierDeviceRecord, ColdTierDeviceState, ColdTierDeviceUpdate,
+    CompatibilityDescriptor, LogicalObjectId, NamespaceScope, ObjectKey, ObjectRoute, ReplicaRoute,
+    ReplicaTier, Result, RouteControlMode, RouteState, RouteVersion, SegmentLifecycleState,
+    SegmentName, SegmentTargetChunk, StoreError, TenantPlacementPolicy, TenantPolicySpec,
+    TenantQuotaPolicy,
 };
 use mooncake_store_core::{RouteUpdate as RouteCasRequest, RouteUpdateResult as CasResult};
 pub(crate) use mooncake_store_lifecycle::SharedSuspectRuntimeCache;
 use mooncake_store_lifecycle::{
-    filter_live_client_leases, shared_suspect_runtime_cache, LiveMembership, MembershipSyncHandle,
-    NodeLifecycle, RouteWriteGate, RouteWritePermit,
+    filter_live_client_leases, shared_suspect_runtime_cache, MembershipSyncHandle, NodeLifecycle,
+    RouteWriteGate,
 };
 use mooncake_store_route::policy::{
     bootstrap_route_policy, resolve_effective_tenant_policy, route_topk_from_tenant_spec,
 };
-use mooncake_store_route::quota::{QuotaOperation, QuotaPolicyCache, TenantQuota};
-use mooncake_store_route::{RouteDirectory, RouteHitReporter, RouteOperations};
-use mooncake_store_rs_transport::{
-    Opcode, SegmentBuffer, SegmentInfo, TentEngine, TransferBatchHints, TransferPacingMode,
-    TransferRequest,
-};
+use mooncake_store_route::quota::{QuotaOperation, TenantQuota};
+use mooncake_store_route::{RouteDirectory, RouteOperations};
+use mooncake_store_rs_transport::{SegmentBuffer, SegmentInfo, TentEngine};
 use parking_lot::Mutex;
-use publication::Publication;
-use tracing::{debug, info, info_span, trace, warn};
+use tracing::{debug, info, trace, warn};
 
 use mooncake_store_route::reporting::{AsyncReplicaTrackHandle, AsyncRouteHitReportHandle};
-mod remote;
-use remote::{ColdDeleteTarget, DeletePendingEntry, RemoteAccess};
+#[cfg(test)]
+use remote::DeletePendingEntry;
+use remote::RemoteAccess;
 
-use crate::memory::{
-    execute_copy_instructions, LocalMemoryConfig, LocalMemoryState, PreparedCopy, RegionAllocation,
-    ScratchReservation, StorageExtentInfo, StorageRegionSlice, StorageSegmentSpec,
-};
-use crate::observability::{
-    record_api_items, registry, ApiItemTrace, ApiItemsTraceRecord, OperationTracker,
-};
+use crate::memory::{LocalMemoryConfig, StorageRegionSlice};
+use crate::observability::{registry, OperationTracker};
 use crate::placement::PlacementPlanner;
-use crate::route_directory::{
-    authority_compare_and_swap, authority_compare_and_swap_many, authority_contains_many,
-    authority_get, authority_list_routes_by_replica_owner, authority_replace,
-    authority_replace_many, build_route_directory,
-};
-use crate::transport::{
-    registration_chunks, wait_for_batch_completion_detailed, StoreTransport, StoreTransportFactory,
-    TentStoreTransport,
-};
+use crate::route_directory::build_route_directory;
+use crate::transport::{StoreTransport, StoreTransportFactory, TentStoreTransport};
 
 const DEFAULT_TENANT: &str = "default";
 const DEFAULT_TRANSFER_STALL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -109,27 +108,65 @@ fn record_quota_event(operation: QuotaOperation, outcome: &'static str) {
     }
 }
 
-include!("types.rs");
 include!("cold_tier_types.rs");
-mod builder;
-pub mod migration;
+include!("cold_tier_state.rs");
+include!("cold_tier_restore_state.rs");
+
+pub use facade::MooncakeCompatibilityFacade;
+#[cfg(test)]
+use facade::{flatten_buffers_with_device_staging, AllocationLifecycleOwnerMode};
+use runtime_alloc::run_bounded_parallel_jobs;
+#[cfg(test)]
+use runtime_io::replica_balance_hash;
+#[cfg(test)]
+use runtime_write::{BatchCandidateCursor, BatchPutItem};
+
 #[cfg(test)]
 use builder::startup_prewarm_delay;
 use builder::HelperClientFactory;
 pub use builder::StoreClientBuilder;
+#[cfg(test)]
+use helpers::{
+    align_up_u64, copy_into_region, flatten_slices, record_success_metric, scatter_into_buffers,
+};
+use helpers::{
+    compatibility_matches, control_bind_host, now_ms, validate_replica_checksum, ResolvedObject,
+};
+pub(crate) use membership_sync::refresh_live_client_cache;
+use membership_sync::{
+    resolve_report_owners, spawn_membership_sync, AsyncDeletePendingHandle, AsyncEvictionHandle,
+    MembershipServices,
+};
 use migration::{LocalMigrationAdapter, LocalMigrationExecutionContext, NodeMigrations};
 #[cfg(test)]
 use migration::{MigrationExecutionRecord, MigrationWorkItem};
 use mooncake_store_lifecycle::{NodeReachability, NodeRegistry};
-include!("state_core.rs");
-include!("membership_sync.rs");
-include!("state_adapters.rs");
-include!("state_store.rs");
-include!("helpers.rs");
-mod deletion;
-use deletion::RouteDeleteAction;
-mod reclaim;
-use reclaim::{ReclaimQueue, ReclaimToken};
+use state_adapters::{LocalAllocatorAdapter, LocalAuthorityAdapter};
+#[cfg(feature = "nof-spdk")]
+use state_core::FreeSpanSet;
+pub(crate) use state_core::{
+    cached_live_client_snapshot, cached_retained_live_client_snapshot, SharedLiveClientCache,
+};
+use state_core::{
+    current_time_ms, shared_live_client_cache, AllocationIdentity, AllocationReleaseRequest,
+    AllocationSpan, ClockEntryId, LocalAllocatorState, PendingColdDeleteQueue, PendingDeleteQueue,
+    PendingPublicationAuthorityRetry, ReplicaPlacementTarget, StorageClockState, StorageOwnerState,
+    StorageRuntimeReservationRequest, StoreState, WriteMode,
+};
+#[cfg(test)]
+use state_core::{
+    LiveClientCache, PendingAllocation, PendingDelete, PendingEvictionPhase, PendingPublication,
+    PendingReclaim, ReplicaPlacementCandidate, ReplicaWriteTarget, SegmentAllocator,
+};
+use state_store::{nof_backing_clock_segment, PENDING_DELETE_CONFIRMATION_BATCH};
+#[cfg(test)]
+use state_store::{PENDING_DELETE_MAX_ENTRIES, PENDING_EVICTION_RETRY_MAX_MS};
+pub use types::{
+    AllocationLifecycleConfig, BandwidthShaping, ExecutionFairness, ExplicitMigrationMode,
+    ExplicitMigrationPlan, GetRequest, MultiBufferGetRequest, MultiBufferPutRequest,
+    NamespaceQuota, ObjectRef, PutFromRequest, PutRequest, ReadQueryResultCache,
+    ReplicaReadSelector, ReplicationPolicy,
+};
 
 /// Cold tier persistent storage backend abstraction.
 /// Contains PersistentStorageBackend trait, LocalDir backend, and ColdTierBackendResolver.
@@ -147,13 +184,9 @@ use extent_store_engine::ExtentStoreStorageBackend;
 /// Cold tier device management, admission control, offload pipeline, and cleanup.
 #[allow(dead_code)]
 pub(crate) mod cold_tier;
-use self::cold_tier::{
-    backend_load_cold_payload_batch_pinned, backend_remove_pending_source,
-    cold_backing_placeholder, payload_checksum, validate_cold_restore_payload,
-    validate_resolved_payload_checksum, ColdTierHandle, EvictionReadySignal,
-};
 #[cfg(test)]
 use self::cold_tier::{backend_store_cold_payload_batch, restore_payload_from_cold_backing};
+use self::cold_tier::{payload_checksum, ColdTierHandle, EvictionReadySignal};
 use cold_tier::{refresh_cold_tier_device_cache, ColdTierDeviceManager};
 
 type SharedRouteWriteGate = Arc<RouteWriteGate>;
@@ -217,7 +250,6 @@ pub struct StoreClient {
 }
 
 mod health;
-use health::ClientLeasePublisher;
 pub use health::{HealthChannel, HealthUpdate, HeartbeatLease};
 
 #[derive(Copy, Clone, Debug)]
@@ -317,12 +349,6 @@ impl StoreClient {
         RequestDeadline::after(timeout)
     }
 }
-
-include!("runtime_core.rs");
-include!("runtime_alloc.rs");
-include!("runtime_io.rs");
-include!("runtime_write.rs");
-include!("facade.rs");
 
 pub use mooncake_store_lifecycle::stable_phase_spread_ms;
 

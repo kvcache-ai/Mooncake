@@ -1,3 +1,29 @@
+use super::cold_tier::payload_checksum;
+use super::helpers::{copy_into_region, next_route_versions, record_success_metric};
+use super::membership_sync::refresh_live_client_cache;
+use super::state_core::{
+    PendingRoutePublish, PreferredSegmentSource, PreparedObjectWrite, ReplicaPlacementCandidate,
+    ReplicaPlacementTarget, ReplicaWriteTarget, StorageRuntimeReservationRequest,
+};
+use super::state_store::remote_segment_cache_stale;
+use super::types::{ObjectRef, PutRequest, ReplicationPolicy};
+use super::StoreClient;
+use crate::memory::ScratchReservation;
+use crate::observability::{registry, OperationTracker};
+use crate::transport::wait_for_batch_completion_detailed;
+use mooncake_store_core::{
+    ClientRuntimeId, LogicalObjectId, NamespaceScope, ObjectKey, ObjectRoute, ReplicaRoute,
+    ReplicaTier, Result, RouteControlMode, RouteState, RouteUpdate as RouteCasRequest,
+    RouteVersion, SegmentName, StoreError, TenantQuotaReservationRequest,
+};
+use mooncake_store_rs_transport::{Opcode, SegmentInfo, TransferPacingMode};
+use std::collections::{BTreeSet, HashMap};
+use std::ffi::c_void;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+use std::{ptr, slice};
+use tracing::debug;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum BatchPutReserveRetryReason {
     NoPlacementCandidates,
@@ -39,7 +65,7 @@ impl BatchPutReserveStageError {
     }
 }
 
-struct BatchCandidateCursor<'a> {
+pub(super) struct BatchCandidateCursor<'a> {
     ranked_indices: &'a [usize],
     next_shared: usize,
     next_ranked: usize,
@@ -48,7 +74,7 @@ struct BatchCandidateCursor<'a> {
 }
 
 impl<'a> BatchCandidateCursor<'a> {
-    fn new(
+    pub(super) fn new(
         ranked_indices: &'a [usize],
         local_fallback_allowed: bool,
         local_in_shared: bool,
@@ -90,7 +116,7 @@ impl<'a> BatchCandidateCursor<'a> {
         }
     }
 
-    fn has_remaining_candidate(
+    pub(super) fn has_remaining_candidate(
         &mut self,
         shared_candidates: &[ReplicaPlacementCandidate],
         ranked_owners: &[ClientRuntimeId],
@@ -105,7 +131,7 @@ impl<'a> BatchCandidateCursor<'a> {
         self.next_ranked < self.ranked_indices.len() || self.local_fallback_pending
     }
 
-    fn take_next_candidate(
+    pub(super) fn take_next_candidate(
         &mut self,
         shared_candidates: &[ReplicaPlacementCandidate],
         ranked_owners: &[ClientRuntimeId],
@@ -145,19 +171,19 @@ impl<'a> BatchCandidateCursor<'a> {
 }
 
 #[derive(Clone, Debug)]
-struct BatchPutItem<'a> {
-    tenant: Option<&'a str>,
-    domain: Option<&'a str>,
-    object_set: Option<&'a str>,
-    qos_tier: Option<&'a str>,
-    key: &'a str,
-    value: Option<&'a [u8]>,
-    value_len: usize,
-    registered_source: Option<*mut c_void>,
+pub(super) struct BatchPutItem<'a> {
+    pub(super) tenant: Option<&'a str>,
+    pub(super) domain: Option<&'a str>,
+    pub(super) object_set: Option<&'a str>,
+    pub(super) qos_tier: Option<&'a str>,
+    pub(super) key: &'a str,
+    pub(super) value: Option<&'a [u8]>,
+    pub(super) value_len: usize,
+    pub(super) registered_source: Option<*mut c_void>,
 }
 
 impl<'a> BatchPutItem<'a> {
-    fn from_put_request(request: &PutRequest<'a>) -> Self {
+    pub(super) fn from_put_request(request: &PutRequest<'a>) -> Self {
         Self {
             tenant: request.tenant,
             domain: request.domain,
@@ -178,13 +204,13 @@ impl<'a> BatchPutItem<'a> {
 // A batch can be split by policy, validation or retries. Decide which inputs
 // are eligible before any write and keep the same eviction exclusions throughout.
 #[derive(Default)]
-struct BatchCreatePlan {
-    keys: Vec<ObjectKey>,
-    duplicates: HashMap<usize, StoreError>,
+pub(super) struct BatchCreatePlan {
+    pub(super) keys: Vec<ObjectKey>,
+    pub(super) duplicates: HashMap<usize, StoreError>,
 }
 
 impl BatchCreatePlan {
-    fn new(keys: impl ExactSizeIterator<Item = ObjectKey>) -> Self {
+    pub(super) fn new(keys: impl ExactSizeIterator<Item = ObjectKey>) -> Self {
         let mut first = HashMap::with_capacity(keys.len());
         let mut duplicates = HashMap::new();
         for (index, key) in keys.enumerate() {
@@ -277,7 +303,7 @@ impl StoreClient {
         parts.join(",")
     }
 
-    fn segment_name(&self) -> Result<SegmentName> {
+    pub(super) fn segment_name(&self) -> Result<SegmentName> {
         self.lease
             .endpoints
             .segment_name
@@ -293,7 +319,7 @@ impl StoreClient {
             .map(|reason| reason.retry_delay(attempt))
             .unwrap_or_else(|| Duration::from_millis(0))
     }
-    fn write_reserved_replicas(
+    pub(super) fn write_reserved_replicas(
         &self,
         targets: &[ReplicaWriteTarget],
         reservations: &[mooncake_store_core::SegmentReservation],
@@ -497,7 +523,7 @@ impl StoreClient {
         }
     }
 
-    fn batch_put_scoped_routed(
+    pub(super) fn batch_put_scoped_routed(
         &self,
         requests: &[PutRequest<'_>],
         policy: Option<&ReplicationPolicy>,
@@ -511,7 +537,7 @@ impl StoreClient {
             .collect()
     }
 
-    fn batch_put_scoped_routed_statuses(
+    pub(super) fn batch_put_scoped_routed_statuses(
         &self,
         requests: &[BatchPutItem<'_>],
         policy: Option<&ReplicationPolicy>,
@@ -553,7 +579,7 @@ impl StoreClient {
             .collect()
     }
 
-    fn batch_put_scoped_routed_statuses_inner(
+    pub(super) fn batch_put_scoped_routed_statuses_inner(
         &self,
         requests: &[BatchPutItem<'_>],
         policy: Option<&ReplicationPolicy>,
@@ -1828,7 +1854,10 @@ impl StoreClient {
         Ok(statuses)
     }
 
-    fn validate_unique_requests(&self, requests: &[BatchPutItem<'_>]) -> Result<Vec<ObjectKey>> {
+    pub(super) fn validate_unique_requests(
+        &self,
+        requests: &[BatchPutItem<'_>],
+    ) -> Result<Vec<ObjectKey>> {
         let mut seen = std::collections::BTreeSet::new();
         for request in requests {
             let key = self.batch_put_object_key(request);
@@ -1851,7 +1880,7 @@ impl StoreClient {
         )
     }
 
-    fn batch_scoped_key(
+    pub(super) fn batch_scoped_key(
         &self,
         tenant: Option<&str>,
         domain: Option<&str>,

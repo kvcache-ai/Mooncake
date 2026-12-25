@@ -1,28 +1,41 @@
+use super::cold_tier::payload_checksum;
+use super::StoreClient;
+use crate::memory::{RegionAllocation, ScratchReservation};
+use crate::observability::{registry, OperationTracker};
+use mooncake_store_core::{
+    ClientLease, ObjectKey, ObjectRoute, ReplicaRoute, Result, RouteVersion, StoreError,
+};
+use mooncake_store_route::{RouteHitReporter, RouteOperations};
+use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::ptr;
+use std::time::{SystemTime, UNIX_EPOCH};
+
 #[derive(Clone)]
-struct ResolvedObject {
-    tenant: String,
-    key: String,
-    route: ObjectRoute,
-    replica: ReplicaRoute,
-    fallback_replicas: VecDeque<ReplicaRoute>,
+pub(super) struct ResolvedObject {
+    pub(super) tenant: String,
+    pub(super) key: String,
+    pub(super) route: ObjectRoute,
+    pub(super) replica: ReplicaRoute,
+    pub(super) fallback_replicas: VecDeque<ReplicaRoute>,
     /// Request-local NoF read descriptor. It must never be published through RouteOperations.
-    transient_nof_read: Option<mooncake_store_core::ColdBackingRoute>,
+    pub(super) transient_nof_read: Option<mooncake_store_core::ColdBackingRoute>,
 }
 
-fn copy_into_region(allocation: RegionAllocation, value: &[u8]) {
+pub(super) fn copy_into_region(allocation: RegionAllocation, value: &[u8]) {
     unsafe {
         ptr::copy_nonoverlapping(value.as_ptr(), allocation.addr.cast::<u8>(), value.len());
     }
 }
 
-fn record_success_metric(operation: &'static str, bytes_in: u64, bytes_out: u64) {
+pub(super) fn record_success_metric(operation: &'static str, bytes_in: u64, bytes_out: u64) {
     let result: Result<()> = Ok(());
     OperationTracker::new(operation)
         .input_bytes(bytes_in)
         .finish(&result, bytes_out);
 }
 
-fn next_route_version(
+pub(super) fn next_route_version(
     current: Option<&ObjectRoute>,
     route_ops: &RouteOperations,
     key: &ObjectKey,
@@ -30,7 +43,7 @@ fn next_route_version(
     route_ops.next_route_version(current, key)
 }
 
-fn next_route_versions(
+pub(super) fn next_route_versions(
     current: &[Option<ObjectRoute>],
     route_ops: &RouteOperations,
     keys: &[ObjectKey],
@@ -38,7 +51,7 @@ fn next_route_versions(
     route_ops.next_route_versions(current, keys)
 }
 
-fn validate_replica_checksum(replica: &ReplicaRoute, payload: &[u8]) -> Result<()> {
+pub(super) fn validate_replica_checksum(replica: &ReplicaRoute, payload: &[u8]) -> Result<()> {
     let Some(expected) = replica.checksum else {
         registry::record_checksum_validation("missing");
         return Ok(());
@@ -56,7 +69,7 @@ fn validate_replica_checksum(replica: &ReplicaRoute, payload: &[u8]) -> Result<(
 }
 
 #[allow(dead_code)]
-fn flatten_slices(buffers: &[&[u8]]) -> Vec<u8> {
+pub(super) fn flatten_slices(buffers: &[&[u8]]) -> Vec<u8> {
     let total = buffers.iter().map(|buffer| buffer.len()).sum();
     let mut payload = Vec::with_capacity(total);
     for buffer in buffers {
@@ -65,7 +78,7 @@ fn flatten_slices(buffers: &[&[u8]]) -> Vec<u8> {
     payload
 }
 
-fn scatter_into_buffers(payload: &[u8], buffers: &mut [&mut [u8]]) {
+pub(super) fn scatter_into_buffers(payload: &[u8], buffers: &mut [&mut [u8]]) {
     let mut cursor = 0usize;
     for buffer in buffers {
         if cursor >= payload.len() {
@@ -82,15 +95,15 @@ fn scatter_into_buffers(payload: &[u8], buffers: &mut [&mut [u8]]) {
     }
 }
 
-fn compatibility_matches(left: &ClientLease, right: &ClientLease) -> bool {
+pub(super) fn compatibility_matches(left: &ClientLease, right: &ClientLease) -> bool {
     left.compatibility.is_compatible_with(&right.compatibility)
 }
 
-fn should_mark_runtime_suspect_after_allocator_error(error: &StoreError) -> bool {
+pub(super) fn should_mark_runtime_suspect_after_allocator_error(error: &StoreError) -> bool {
     matches!(error, StoreError::Transport(_) | StoreError::Unsupported(_))
 }
 
-fn control_bind_host(rpc_address: &str) -> String {
+pub(super) fn control_bind_host(rpc_address: &str) -> String {
     if rpc_address.is_empty() {
         return "127.0.0.1".to_string();
     }
@@ -102,12 +115,12 @@ fn control_bind_host(rpc_address: &str) -> String {
         .to_string()
 }
 
-fn align_up_u64(value: u64, alignment: u64) -> u64 {
+pub(super) fn align_up_u64(value: u64, alignment: u64) -> u64 {
     let mask = alignment.saturating_sub(1);
     value.saturating_add(mask) & !mask
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("time should advance")
@@ -115,7 +128,7 @@ fn now_ms() -> u64 {
 }
 
 impl StoreClient {
-    fn route_ops(&self) -> RouteOperations {
+    pub(super) fn route_ops(&self) -> RouteOperations {
         RouteOperations::new(self.route_directory.clone(), self.lease.clone())
     }
 

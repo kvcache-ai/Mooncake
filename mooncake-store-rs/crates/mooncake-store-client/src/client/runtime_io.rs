@@ -1,5 +1,52 @@
+use super::cold_tier::{
+    backend_load_cold_payload_batch_pinned, backend_remove_pending_source,
+    cold_backing_placeholder, payload_checksum, validate_cold_restore_payload,
+    validate_resolved_payload_checksum,
+};
+use super::helpers::{
+    compatibility_matches, next_route_version, now_ms, record_success_metric,
+    validate_replica_checksum, ResolvedObject,
+};
+use super::membership_sync::refresh_live_client_cache;
+use super::publication::Publication;
+use super::state_core::{
+    AllocationReleaseRequest, AllocationSpan, ReclaimMode, ReplicaWriteTarget,
+};
+use super::types::{
+    ExplicitMigrationMode, ExplicitMigrationPlan, MultiBufferGetRequest, ObjectRef,
+    ReplicaReadSelector, ReplicationPolicy,
+};
+#[cfg(test)]
+use super::ClientEpoch;
+use super::MooncakeCompatibilityFacade;
+use super::{
+    cold_tier, log_route_publish_sample, remote, ColdObjectPinnedRead, ColdTierShutdownMode,
+    RequestDeadline, RestorePromotionPayload, StoreClient, DEFAULT_ROUTE_REFRESH_RETRY_DELAY,
+};
+use crate::memory::{
+    execute_copy_instructions, PreparedCopy, RegionAllocation, ScratchReservation,
+};
+use crate::observability::{registry, OperationTracker};
+use crate::transport::{registration_chunks, wait_for_batch_completion_detailed, StoreTransport};
+use mooncake_store_core::{
+    ClientLease, ClientLifecycleState, ClientRuntimeId, LogicalObjectId, NamespaceScope, ObjectKey,
+    ObjectRoute, ReplicaRoute, ReplicaTier, Result, RouteControlMode, RouteState, RouteVersion,
+    SegmentAnnouncement, SegmentLifecycleState, SegmentName, SegmentTargetChunk, StoreError,
+    TenantQuotaReservationRequest,
+};
+use mooncake_store_route::placement::ResolvedReplicationPolicy;
+use mooncake_store_rs_transport::{
+    Opcode, SegmentInfo, TransferBatchHints, TransferPacingMode, TransferRequest,
+};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::c_void;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+use std::{ptr, slice};
+use tracing::{debug, info, info_span, warn};
+
 // Reuse one refresh result, including failure, within a single read operation.
-type ReadableRuntimeRefresh = std::cell::OnceCell<Result<BTreeSet<ClientRuntimeId>>>;
+pub(super) type ReadableRuntimeRefresh = std::cell::OnceCell<Result<BTreeSet<ClientRuntimeId>>>;
 
 const PARALLEL_CHECKSUM_MIN_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PARALLEL_CHECKSUM_WORKERS: usize = 16;
@@ -14,7 +61,7 @@ struct PutObjectCurrentOptions<'a> {
 }
 
 impl StoreClient {
-    fn best_effort_release_reserved_allocations(
+    pub(super) fn best_effort_release_reserved_allocations(
         &self,
         targets: &[ReplicaWriteTarget],
         reservations: &[mooncake_store_core::SegmentReservation],
@@ -32,7 +79,7 @@ impl StoreClient {
         self.release_reservations_or_enqueue(reservations, reason);
     }
 
-    fn reserve_tenant_quota_for_put(
+    pub(super) fn reserve_tenant_quota_for_put(
         &self,
         object_id: &LogicalObjectId,
         key: &ObjectKey,
@@ -55,7 +102,7 @@ impl StoreClient {
         )
     }
 
-    fn finalize_published_route(
+    pub(super) fn finalize_published_route(
         &self,
         reservation: Option<&TenantQuotaReservationRequest>,
         route: &ObjectRoute,
@@ -406,7 +453,7 @@ impl StoreClient {
         }
     }
 
-    fn put_object(
+    pub(super) fn put_object(
         &self,
         object: &ObjectRef<'_>,
         value: &[u8],
@@ -415,7 +462,7 @@ impl StoreClient {
         self.put_object_with_mode(object, value, policy, true)
     }
 
-    fn put_object_with_mode(
+    pub(super) fn put_object_with_mode(
         &self,
         object: &ObjectRef<'_>,
         value: &[u8],
@@ -425,7 +472,7 @@ impl StoreClient {
         self.put_object_with_mode_protected(object, value, policy, create_only, &[])
     }
 
-    fn put_object_with_mode_protected(
+    pub(super) fn put_object_with_mode_protected(
         &self,
         object: &ObjectRef<'_>,
         value: &[u8],
@@ -462,7 +509,7 @@ impl StoreClient {
         )
     }
 
-    fn put_object_from_registered(
+    pub(super) fn put_object_from_registered(
         &self,
         object: &ObjectRef<'_>,
         buffer: *mut c_void,
@@ -472,7 +519,7 @@ impl StoreClient {
         self.put_object_from_registered_protected(object, buffer, size, policy, &[])
     }
 
-    fn put_object_from_registered_protected(
+    pub(super) fn put_object_from_registered_protected(
         &self,
         object: &ObjectRef<'_>,
         buffer: *mut c_void,
@@ -510,7 +557,7 @@ impl StoreClient {
         )
     }
 
-    fn drain_segment_internal(
+    pub(super) fn drain_segment_internal(
         &self,
         segment: &SegmentName,
         allow_last_active_primary: bool,
@@ -563,7 +610,10 @@ impl StoreClient {
         )
     }
 
-    fn active_compatible_runtimes(&self, force_refresh: bool) -> Result<BTreeSet<ClientRuntimeId>> {
+    pub(super) fn active_compatible_runtimes(
+        &self,
+        force_refresh: bool,
+    ) -> Result<BTreeSet<ClientRuntimeId>> {
         Ok(self
             .available_compatible_live_clients(force_refresh)?
             .into_iter()
@@ -586,7 +636,7 @@ impl StoreClient {
         mooncake_store_core::route_logical_object_id(route)
     }
 
-    fn migration_policy_for_route(
+    pub(super) fn migration_policy_for_route(
         &self,
         route: &ObjectRoute,
         source_owner: &ClientRuntimeId,
@@ -638,7 +688,7 @@ impl StoreClient {
             .preferred_storage_owners(preferred))
     }
 
-    fn resolve_explicit_source_replica<'a>(
+    pub(super) fn resolve_explicit_source_replica<'a>(
         current: &'a ObjectRoute,
         selector: &ReplicaReadSelector,
     ) -> Result<Option<&'a ReplicaRoute>> {
@@ -685,7 +735,9 @@ impl StoreClient {
 
     #[cfg(test)]
     #[allow(dead_code)]
-    fn explicit_migration_policy(plan: &ExplicitMigrationPlan) -> Result<ReplicationPolicy> {
+    pub(super) fn explicit_migration_policy(
+        plan: &ExplicitMigrationPlan,
+    ) -> Result<ReplicationPolicy> {
         if plan.target_segments.is_empty() {
             return Err(StoreError::InvalidState(
                 "explicit migration requires at least one target segment".to_string(),
@@ -847,7 +899,7 @@ impl StoreClient {
         object_ref
     }
 
-    fn execute_explicit_route_migration(
+    pub(super) fn execute_explicit_route_migration(
         &self,
         object_id: &LogicalObjectId,
         plan: &ExplicitMigrationPlan,
@@ -1157,7 +1209,7 @@ impl StoreClient {
         Ok((targets, reservations))
     }
 
-    fn build_explicit_copy_route_delta(
+    pub(super) fn build_explicit_copy_route_delta(
         current: &ObjectRoute,
         source_segment: &SegmentName,
         targets: Vec<ReplicaRoute>,
@@ -1180,7 +1232,7 @@ impl StoreClient {
         Ok(next)
     }
 
-    fn build_explicit_move_route_delta(
+    pub(super) fn build_explicit_move_route_delta(
         current: &ObjectRoute,
         source_segment: &SegmentName,
         target: ReplicaRoute,
@@ -1260,7 +1312,7 @@ impl StoreClient {
         }
     }
 
-    fn migrate_owned_route_via_writer(
+    pub(super) fn migrate_owned_route_via_writer(
         &self,
         writer: &StoreClient,
         route: &ObjectRoute,
@@ -1358,11 +1410,11 @@ impl StoreClient {
         )))
     }
 
-    fn migrate_owned_route(&self, route: &ObjectRoute) -> Result<bool> {
+    pub(super) fn migrate_owned_route(&self, route: &ObjectRoute) -> Result<bool> {
         self.migrate_owned_route_via_writer(self, route)
     }
 
-    fn migrate_owned_route_to_runtime(
+    pub(super) fn migrate_owned_route_to_runtime(
         &self,
         successor: &ClientRuntimeId,
         route: &ObjectRoute,
@@ -1370,7 +1422,7 @@ impl StoreClient {
         self.migrate_owned_route_to_runtime_via_writer(self, successor, route)
     }
 
-    fn migrate_owned_route_to_runtime_via_writer(
+    pub(super) fn migrate_owned_route_to_runtime_via_writer(
         &self,
         writer: &StoreClient,
         successor: &ClientRuntimeId,
@@ -1540,14 +1592,14 @@ impl StoreClient {
         Ok(allocations)
     }
 
-    fn ensure_object_route_at_least(&self, route: &ObjectRoute) -> Result<()> {
+    pub(super) fn ensure_object_route_at_least(&self, route: &ObjectRoute) -> Result<()> {
         let route_ops = self.route_ops();
         Publication::ensure_at_least(route, route_ops.load_route(&route.key)?, |expected| {
             route_ops.publish_route(&route.key, expected, route)
         })
     }
 
-    fn release_stale_local_allocations(
+    pub(super) fn release_stale_local_allocations(
         &self,
         live_allocations: &BTreeSet<AllocationSpan>,
     ) -> Result<usize> {
@@ -1617,7 +1669,7 @@ impl StoreClient {
         }
     }
 
-    fn evacuate_draining_routes_until_stable<F>(
+    pub(super) fn evacuate_draining_routes_until_stable<F>(
         &self,
         remaining_error_prefix: &str,
         mut migrate_route: F,
@@ -1698,7 +1750,7 @@ impl StoreClient {
         }
     }
 
-    fn select_readable_replica(
+    pub(super) fn select_readable_replica(
         route: &ObjectRoute,
         local_runtime: &ClientRuntimeId,
         local_segments: &BTreeSet<SegmentName>,
@@ -1745,7 +1797,7 @@ impl StoreClient {
         readable_runtimes.contains(&replica.owner)
     }
 
-    fn filter_routes_to_readable(
+    pub(super) fn filter_routes_to_readable(
         &self,
         routes: Vec<Option<ObjectRoute>>,
     ) -> Result<Vec<Option<ObjectRoute>>> {
@@ -1812,7 +1864,7 @@ impl StoreClient {
         Ok(routes)
     }
 
-    fn select_readable_replica_with_refresh(
+    pub(super) fn select_readable_replica_with_refresh(
         &self,
         route: &ObjectRoute,
     ) -> Result<Option<ReplicaRoute>> {
@@ -1852,7 +1904,7 @@ impl StoreClient {
         result
     }
 
-    fn local_storage_segments(&self) -> BTreeSet<SegmentName> {
+    pub(super) fn local_storage_segments(&self) -> BTreeSet<SegmentName> {
         self.state
             .lock()
             .memory_ref()
@@ -1974,7 +2026,7 @@ impl StoreClient {
             )
     }
 
-    fn note_remote_write_failure(
+    pub(super) fn note_remote_write_failure(
         &self,
         targets: &[ReplicaWriteTarget],
         error: &StoreError,
@@ -2022,7 +2074,7 @@ impl StoreClient {
         );
     }
 
-    fn fallback_replicas_for_route(
+    pub(super) fn fallback_replicas_for_route(
         route: &ObjectRoute,
         selected: &ReplicaRoute,
         local_runtime: &ClientRuntimeId,
@@ -2104,7 +2156,7 @@ impl StoreClient {
         }
     }
 
-    fn refresh_resolved_route_after_read_failure(
+    pub(super) fn refresh_resolved_route_after_read_failure(
         &self,
         entry: &mut ResolvedObject,
     ) -> Result<bool> {
@@ -2171,13 +2223,13 @@ impl StoreClient {
     }
 
     #[cfg(test)]
-    fn scoped_object_key_for_tenant(&self, tenant: &str, key: &str) -> ObjectKey {
+    pub(super) fn scoped_object_key_for_tenant(&self, tenant: &str, key: &str) -> ObjectKey {
         let object_id =
             LogicalObjectId::new(NamespaceScope::with_defaults(Some(tenant), None, None), key);
         mooncake_store_core::ObjectKey::from_logical_id(&object_id)
     }
 
-    fn resolve_readable_route(
+    pub(super) fn resolve_readable_route(
         &self,
         tenant: &str,
         logical_key: &str,
@@ -2258,7 +2310,7 @@ impl StoreClient {
         })
     }
 
-    fn resolve_objects(
+    pub(super) fn resolve_objects(
         &self,
         objects: &[ObjectRef<'_>],
     ) -> Result<(Vec<ResolvedObject>, Vec<usize>)> {
@@ -2416,25 +2468,25 @@ impl StoreClient {
         result
     }
 
-    fn shaping_max_remote_batch_burst_items(&self) -> Option<usize> {
+    pub(super) fn shaping_max_remote_batch_burst_items(&self) -> Option<usize> {
         self.bandwidth_shaping
             .as_ref()
             .and_then(|shaping| shaping.max_remote_batch_burst_items)
     }
 
-    fn shaping_max_remote_batch_bytes(&self) -> Option<usize> {
+    pub(super) fn shaping_max_remote_batch_bytes(&self) -> Option<usize> {
         self.bandwidth_shaping
             .as_ref()
             .and_then(|shaping| shaping.max_remote_batch_bytes)
     }
 
-    fn fairness_max_remote_batch_items_per_tenant(&self) -> Option<usize> {
+    pub(super) fn fairness_max_remote_batch_items_per_tenant(&self) -> Option<usize> {
         self.execution_fairness
             .as_ref()
             .and_then(|fairness| fairness.max_remote_batch_items_per_tenant)
     }
 
-    fn shaping_max_inflight_bytes_per_batch(&self) -> Option<u64> {
+    pub(super) fn shaping_max_inflight_bytes_per_batch(&self) -> Option<u64> {
         self.bandwidth_shaping
             .as_ref()
             .and_then(|shaping| shaping.max_inflight_bytes_per_batch)
@@ -2453,14 +2505,18 @@ impl StoreClient {
         burst_items.min(byte_items).min(fallback_items).max(1)
     }
 
-    fn remote_write_chunk_limit(&self, bytes_per_item: usize, fallback_items: usize) -> usize {
+    pub(super) fn remote_write_chunk_limit(
+        &self,
+        bytes_per_item: usize,
+        fallback_items: usize,
+    ) -> usize {
         self.fairness_max_remote_batch_items_per_tenant()
             .unwrap_or(fallback_items)
             .max(1)
             .min(self.remote_batch_chunk_limit(bytes_per_item, fallback_items))
     }
 
-    fn remote_batch_hints(
+    pub(super) fn remote_batch_hints(
         &self,
         tenant: &str,
         _bytes: u64,
@@ -2870,7 +2926,7 @@ impl StoreClient {
             .collect())
     }
 
-    fn execute_batch_get_into(
+    pub(super) fn execute_batch_get_into(
         &self,
         resolved: &mut [ResolvedObject],
         buffers: &mut [&mut [u8]],
@@ -4109,7 +4165,7 @@ impl StoreClient {
         }
     }
 
-    fn report_get_hits_best_effort(&self, resolved: &[ResolvedObject]) {
+    pub(super) fn report_get_hits_best_effort(&self, resolved: &[ResolvedObject]) {
         if resolved.is_empty() {
             return;
         }
@@ -4125,7 +4181,10 @@ impl StoreClient {
         );
     }
 
-    fn report_route_hits_best_effort<'a>(&self, routes: impl IntoIterator<Item = &'a ObjectRoute>) {
+    pub(super) fn report_route_hits_best_effort<'a>(
+        &self,
+        routes: impl IntoIterator<Item = &'a ObjectRoute>,
+    ) {
         let Ok(readable_runtimes) = self.readable_runtime_set(false) else {
             return;
         };
@@ -4185,11 +4244,11 @@ impl StoreClient {
             .enqueue(remote_hits, force_membership_refresh_on_miss);
     }
 
-    fn track_remote_storage_owners_best_effort(&self, routes: &[ObjectRoute]) {
+    pub(super) fn track_remote_storage_owners_best_effort(&self, routes: &[ObjectRoute]) {
         self.async_replica_tracking.enqueue(routes);
     }
 
-    fn note_remote_read_failure(
+    pub(super) fn note_remote_read_failure(
         &self,
         entries: &[&ResolvedObject],
         error: &StoreError,
@@ -4289,7 +4348,11 @@ impl StoreClient {
         Ok(Some((end, scratch)))
     }
 
-    fn segment_info_covers_target(info: &SegmentInfo, target_offset: u64, length: u64) -> bool {
+    pub(super) fn segment_info_covers_target(
+        info: &SegmentInfo,
+        target_offset: u64,
+        length: u64,
+    ) -> bool {
         let mut current = target_offset;
         let mut remaining = length;
         let mut buffers = info.buffers.iter().collect::<Vec<_>>();
@@ -4316,7 +4379,7 @@ impl StoreClient {
         true
     }
 
-    fn segment_relative_target_offset(
+    pub(super) fn segment_relative_target_offset(
         info: &SegmentInfo,
         segment_name: &SegmentName,
         segment_offset: u64,
@@ -4368,7 +4431,7 @@ impl StoreClient {
         )))
     }
 
-    fn storage_target_offset(
+    pub(super) fn storage_target_offset(
         target_chunks: &[SegmentTargetChunk],
         segment_name: &SegmentName,
         segment_offset: u64,
@@ -4558,7 +4621,7 @@ impl StoreClient {
         )
     }
 
-    fn target_buffer_transfer_requests(
+    pub(super) fn target_buffer_transfer_requests(
         opcode: Opcode,
         segment: u64,
         target_offset: u64,
@@ -4646,7 +4709,7 @@ impl StoreClient {
         Ok(requests)
     }
 
-    fn ensure_remote_runtime_reachable(
+    pub(super) fn ensure_remote_runtime_reachable(
         &self,
         runtime: &ClientRuntimeId,
         target: &str,
@@ -5305,7 +5368,7 @@ impl StoreClient {
         Ok(true)
     }
 
-    fn execute_range_read(
+    pub(super) fn execute_range_read(
         &self,
         resolved: &mut ResolvedObject,
         buffer: &mut [u8],
@@ -5428,7 +5491,7 @@ impl StoreClient {
         wait_result
     }
 
-    fn read_single_object_with_failover(
+    pub(super) fn read_single_object_with_failover(
         &self,
         transport: &dyn StoreTransport,
         resolved: &mut ResolvedObject,
@@ -5553,7 +5616,7 @@ impl StoreClient {
     }
 }
 
-fn replica_balance_hash(reader_id: &str, key: &str) -> u64 {
+pub(super) fn replica_balance_hash(reader_id: &str, key: &str) -> u64 {
     use xxhash_rust::xxh3::Xxh3Default;
 
     let mut hasher = Xxh3Default::new();

@@ -1,3 +1,34 @@
+use super::deletion::RouteDeleteAction;
+use super::health::{ClientLeasePublisher, HealthChannel, HealthUpdate, HeartbeatLease};
+use super::helpers::{scatter_into_buffers, ResolvedObject};
+use super::membership_sync::flush_async_delete_pending;
+use super::remote::{ColdDeleteTarget, DeletePendingEntry};
+use super::runtime_io::ReadableRuntimeRefresh;
+use super::runtime_write::{BatchCreatePlan, BatchPutItem};
+use super::state_core::WriteMode;
+use super::types::{
+    GetRequest, MultiBufferGetRequest, MultiBufferPutRequest, ObjectRef, PutFromRequest,
+    PutRequest, ReadQueryResultCache, ReplicationPolicy,
+};
+use super::{
+    cold_tier, ColdTierShutdownMode, StoreClient, DEFAULT_PUT_WRITE_RETRY_LIMIT,
+    PENDING_DELETE_SHUTDOWN_FLUSH_CAPACITY,
+};
+use crate::memory::StorageSegmentSpec;
+use crate::observability::{
+    record_api_items, registry, ApiItemTrace, ApiItemsTraceRecord, OperationTracker,
+};
+use mooncake_store_core::{
+    ClientEpoch, ClientLifecycleState, ClientRuntimeId, HandoffKind, HandoffPlan, LogicalObjectId,
+    NamespaceScope, ObjectKey, ObjectRoute, Result, RouteUpdateResult as CasResult, RouteVersion,
+    SegmentAnnouncement, SegmentLifecycleState, SegmentName, StoreError,
+    ALLOCATION_LIFECYCLE_CLOCK_CAPABILITY,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::c_void;
+use std::sync::Arc;
+use tracing::{debug, info, info_span, warn};
+
 pub trait MooncakeCompatibilityFacade {
     fn heartbeat(&mut self, expires_at_ms: u64) -> Result<()>;
     fn enter_standby(&mut self) -> Result<()>;
@@ -189,7 +220,7 @@ fn common_value<'a>(mut values: impl Iterator<Item = &'a str>) -> String {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum AllocationLifecycleOwnerMode {
+pub(super) enum AllocationLifecycleOwnerMode {
     Lifecycle,
     Legacy,
     Unknown,
@@ -228,7 +259,7 @@ impl StoreClient {
         result
     }
 
-    fn expect_exactly_one<T>(mut items: Vec<T>, operation: &str) -> Result<T> {
+    pub(super) fn expect_exactly_one<T>(mut items: Vec<T>, operation: &str) -> Result<T> {
         match items.len() {
             1 => Ok(items
                 .pop()
@@ -242,7 +273,7 @@ impl StoreClient {
         }
     }
 
-    fn query_routes_by_object_keys_bounded(
+    pub(super) fn query_routes_by_object_keys_bounded(
         &self,
         keys: &[ObjectKey],
     ) -> Result<Vec<Option<ObjectRoute>>> {
@@ -1018,7 +1049,7 @@ impl StoreClient {
             })
             .collect()
     }
-    fn allocation_lifecycle_owner_mode(
+    pub(super) fn allocation_lifecycle_owner_mode(
         &self,
         owner: &ClientRuntimeId,
     ) -> AllocationLifecycleOwnerMode {
@@ -1051,7 +1082,7 @@ impl StoreClient {
             })
     }
 
-    fn schedule_reclaim_after_logical_remove(&self, route: &ObjectRoute) {
+    pub(super) fn schedule_reclaim_after_logical_remove(&self, route: &ObjectRoute) {
         let mut legacy_route = route.clone();
         legacy_route.replicas.clear();
         legacy_route.cold_backing = None;
@@ -2721,7 +2752,7 @@ fn compat_put_policy(policy: Option<&ReplicationPolicy>) -> Option<ReplicationPo
     }
 }
 
-fn flatten_buffers_with_device_staging<'a>(
+pub(super) fn flatten_buffers_with_device_staging<'a>(
     buffers: &'a [&'a [u8]],
 ) -> Result<std::borrow::Cow<'a, [u8]>> {
     use std::ffi::c_void;

@@ -15,20 +15,14 @@
 // ---------------------------------------------------------------------------
 
 use std::collections::HashSet;
-use std::sync::Arc;
 
 use mooncake_store_core::{
     LogicalObjectId, NamespaceScope, ObjectKey, DEFAULT_DOMAIN, DEFAULT_OBJECT_SET, DEFAULT_TENANT,
 };
-use mooncake_store_test_utils::transport::TestTransport;
 
 use crate::{MooncakeCompatibilityFacade, PutRequest};
 
-mod harness {
-    include!("isolation_test_harness.rs");
-}
-
-use harness::IsolationCluster;
+use super::isolation_test_harness::IsolationCluster;
 
 // ===========================================================================
 // 1. canonical_prefix / canonical_key — pure adversarial input fuzzing
@@ -321,13 +315,4 @@ fn object_key_round_trip_on_canonical_form_is_stable() {
     let raw = "tenant/domain/set/key";
     let key = ObjectKey::new(raw);
     assert_eq!(key.0, raw);
-}
-
-// ---------------------------------------------------------------------------
-// Suppress unused-import warning for harness types we only conditionally
-// reach via the `mod harness { include! ... }` shim.
-// ---------------------------------------------------------------------------
-#[allow(dead_code)]
-fn _adversarial_harness_marker() -> Arc<TestTransport> {
-    Arc::new(TestTransport::new("unused"))
 }

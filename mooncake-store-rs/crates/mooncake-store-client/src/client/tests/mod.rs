@@ -22068,9 +22068,11 @@ fn readable_filter_suspect_preserves_create_conflict_and_explicit_delete() {
 mod adversarial;
 mod cold_tier_restore_tests;
 mod fault_injection_prop;
+mod isolation_test_harness;
 mod lifecycle_tests;
 mod namespace_adversarial;
 mod namespace_isolation_tests;
+mod perf_invariant_helpers;
 mod perf_invariant_tests;
 mod quota_prop;
 mod review_gc_starvation;

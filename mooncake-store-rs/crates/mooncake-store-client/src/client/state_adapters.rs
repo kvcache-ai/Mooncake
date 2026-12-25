@@ -1,10 +1,29 @@
+use super::remote::DeletePendingEntry;
+use super::state_core::{LocalAllocatorState, StorageOwnerState};
+use super::types::AllocationLifecycleConfig;
+use super::{cold_tier, pending_publish_deadline_ms, SharedLifecycleState, SharedRouteWriteGate};
+use crate::route_directory::{
+    authority_compare_and_swap, authority_compare_and_swap_many, authority_contains_many,
+    authority_get, authority_list_routes_by_replica_owner, authority_replace,
+    authority_replace_many,
+};
+use mooncake_store_core::{
+    ClientRuntimeId, ClientStableId, ObjectKey, ObjectRoute, Result,
+    RouteUpdate as RouteCasRequest, RouteUpdateResult as CasResult, RouteVersion, SegmentName,
+    StoreError,
+};
+use mooncake_store_lifecycle::RouteWritePermit;
+use parking_lot::Mutex;
+use std::sync::Arc;
+use std::time::Duration;
+
 use crate::control_plane::{
     AllocatorService, EvictionService, ReleaseOp, ReserveSpecificOp, RouteTrafficReport,
 };
 
-struct LocalAuthorityAdapter {
-    lifecycle_state: SharedLifecycleState,
-    route_write_gate: SharedRouteWriteGate,
+pub(super) struct LocalAuthorityAdapter {
+    pub(super) lifecycle_state: SharedLifecycleState,
+    pub(super) route_write_gate: SharedRouteWriteGate,
 }
 
 impl LocalAuthorityAdapter {
@@ -196,18 +215,18 @@ impl mooncake_store_route::RouteAuthorityService for LocalAuthorityAdapter {
     }
 }
 
-struct LocalAllocatorAdapter {
-    runtime: ClientRuntimeId,
-    allocator: Arc<Mutex<LocalAllocatorState>>,
-    storage_owner: Arc<StorageOwnerState>,
-    lifecycle_state: SharedLifecycleState,
-    transfer_stall_timeout: Duration,
-    request_timeout_override: Option<Duration>,
-    allocation_lifecycle: AllocationLifecycleConfig,
+pub(super) struct LocalAllocatorAdapter {
+    pub(super) runtime: ClientRuntimeId,
+    pub(super) allocator: Arc<Mutex<LocalAllocatorState>>,
+    pub(super) storage_owner: Arc<StorageOwnerState>,
+    pub(super) lifecycle_state: SharedLifecycleState,
+    pub(super) transfer_stall_timeout: Duration,
+    pub(super) request_timeout_override: Option<Duration>,
+    pub(super) allocation_lifecycle: AllocationLifecycleConfig,
 }
 
 impl LocalAllocatorAdapter {
-    fn ensure_accepting_writes(&self) -> Result<()> {
+    pub(super) fn ensure_accepting_writes(&self) -> Result<()> {
         self.lifecycle_state
             .ensure_accepting_writes("storage allocator")
     }
