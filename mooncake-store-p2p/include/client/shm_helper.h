@@ -5,7 +5,6 @@
 #include <cstddef>
 #include <memory>
 #include <mutex>
-#include <shared_mutex>
 #include <string>
 #include <vector>
 
@@ -22,17 +21,7 @@ class ShmHelper {
         bool registered = false;
         bool is_local = false;
         bool is_hugetlb = false;  // Actual memfd backing for this allocation.
-
-       private:
-        friend class ShmHelper;
-        std::shared_mutex mapping_mutex_;
-        bool active_ = true;  // Guarded by mapping_mutex_.
     };
-
-    // The caller retains the segment while the guard is held. Unlike a
-    // shared_ptr alone, this guard prevents free()/cleanup() from unmapping it.
-    static std::shared_lock<std::shared_mutex> pin_mapping(
-        const std::shared_ptr<ShmSegment>& shm);
 
     static ShmHelper* get_instance();
 

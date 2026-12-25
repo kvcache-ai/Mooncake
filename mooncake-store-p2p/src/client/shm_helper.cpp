@@ -96,8 +96,6 @@ bool ShmHelper::cleanup() {
     }
     bool ret = true;
     for (auto& shm : detached) {
-        std::unique_lock mapping_lock(shm->mapping_mutex_);
-        shm->active_ = false;
         if (shm->fd != -1) {
             close(shm->fd);
             shm->fd = -1;
@@ -233,18 +231,8 @@ std::shared_ptr<ShmHelper::ShmSegment> ShmHelper::find_segment_(
     return nullptr;
 }
 
-std::shared_lock<std::shared_mutex> ShmHelper::pin_mapping(
-    const std::shared_ptr<ShmSegment>& shm) {
-    if (!shm) return {};
-    std::shared_lock lock(shm->mapping_mutex_);
-    if (!shm->active_) return {};
-    return lock;
-}
-
 int ShmHelper::free(void* addr) {
     if (auto shm = get_shm(addr)) {
-        // Wait for this mapping's copies without holding the SHM index lock.
-        std::unique_lock mapping_lock(shm->mapping_mutex_);
         std::lock_guard lock(shm_mutex_);
         auto it = std::find(shms_.begin(), shms_.end(), shm);
         if (it != shms_.end() && shm->base_addr == addr) {
@@ -257,7 +245,6 @@ int ShmHelper::free(void* addr) {
                            << strerror(errno);
                 return -1;
             }
-            shm->active_ = false;
             LOG(INFO) << "Freed shared memory at " << addr
                       << ", size: " << shm->size;
             shms_.erase(it);

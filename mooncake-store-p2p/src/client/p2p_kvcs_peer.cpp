@@ -403,7 +403,7 @@ struct ReadReply {
     ErrorCode error = ErrorCode::OK;
 };
 
-enum class IoOp { QUERY, GET, PUT, COUNT };
+enum class IoOp { QUERY, MANIFEST_GET, PAYLOAD_GET, PUT, COUNT };
 enum class IoOutcome { NONE, HEALTHY, FAILED };
 
 constexpr size_t IoIndex(IoOp op) { return static_cast<size_t>(op); }
@@ -533,7 +533,10 @@ class ColdRuntime {
             return UNAVAILABLE;
         }
         const auto& query = circuit_for_(IoOp::QUERY);
-        if (!query.open && !circuit_for_(IoOp::GET).open && job->joinable) {
+        if (!query.open && !circuit_for_(IoOp::MANIFEST_GET).open &&
+            (job->purpose != ReadPurpose::GET ||
+             !circuit_for_(IoOp::PAYLOAD_GET).open) &&
+            job->joinable) {
             const auto matches = [&](const std::shared_ptr<ReadJob>& pending) {
                 return pending && pending->deadline <= job->deadline &&
                        pending->subscribers < READ_SUBSCRIBERS &&
@@ -687,13 +690,18 @@ class ColdRuntime {
         return allowed ? ErrorCode::OK : UNAVAILABLE;
     }
 
-    ErrorCode admit_io_(IoOp op, Deadline deadline, JobIo& io) {
+    ErrorCode admit_io_(IoOp op, Deadline deadline, JobIo& io,
+                        bool duplicate_probe) {
         std::lock_guard lock(mutex_);
         const auto status = check_io_(op, deadline, io);
         if (status != ErrorCode::OK) return status;
+        auto& circuit = circuits_[IoIndex(op)];
+        // Only a foreground payload read can prove GET recovery.
+        if (op == IoOp::PAYLOAD_GET && duplicate_probe && circuit.open) {
+            return UNAVAILABLE;
+        }
         auto& attempt = io.attempts[IoIndex(op)];
         if (!attempt) {
-            auto& circuit = circuits_[IoIndex(op)];
             attempt.emplace(IoAttempt{circuit.epoch, circuit.open});
             circuit.trial = circuit.open;
         }
@@ -753,7 +761,7 @@ class ColdRuntime {
         if (count == 0) return {};
         constexpr auto FAILURE = ErrorCode::RPC_FAIL;
         const bool put = op == IoOp::PUT;
-        const auto admission = admit_io_(op, deadline, io);
+        const auto admission = admit_io_(op, deadline, io, duplicate_probe);
         if (admission != ErrorCode::OK) {
             if (metrics_ && admission == UNAVAILABLE) ++metrics_->degraded;
             return std::vector<ErrorCode>(count, put ? FAILURE : admission);
@@ -800,10 +808,10 @@ class ColdRuntime {
                     ++stats->timeouts;
                 }
             }
-            // Existing objects and duplicate verification do not prove
-            // recovery. A normal GET/Query miss is a definitive response.
+            // A payload GET votes healthy only after assembling a full object.
             if (outcome == IoOutcome::NONE && !duplicate_probe &&
-                (results[i] == ErrorCode::OK || (!put && results[i] == MISS))) {
+                op != IoOp::PAYLOAD_GET &&
+                (status == ErrorCode::OK || (!put && status == MISS))) {
                 outcome = IoOutcome::HEALTHY;
             }
         }
@@ -826,7 +834,7 @@ class ColdRuntime {
                                         bool duplicate_probe = false) {
         std::vector<size_t> lengths(metrics_ ? keys.size() : 0);
         return call_io_(
-            IoOp::GET, keys.size(), deadline, job_io,
+            IoOp::PAYLOAD_GET, keys.size(), deadline, job_io,
             metrics_ ? &metrics_->get : nullptr,
             [&] {
                 if (!metrics_)
@@ -898,7 +906,8 @@ class ColdRuntime {
                 meta_indices.push_back(i);
             }
         }
-        const auto status = data_io_(IoOp::GET, meta_io, job.deadline, job.io);
+        const auto status =
+            data_io_(IoOp::MANIFEST_GET, meta_io, job.deadline, job.io);
         for (size_t j = 0; j < status.size(); ++j) {
             auto& size = reply.items[meta_indices[j]].size;
             if (status[j] != ErrorCode::OK) {
@@ -961,7 +970,7 @@ class ColdRuntime {
         ErrorCode admission;
         {
             std::lock_guard lock(mutex_);
-            admission = check_io_(IoOp::GET, job.deadline, job.io);
+            admission = check_io_(IoOp::PAYLOAD_GET, job.deadline, job.io);
         }
         if (admission != ErrorCode::OK) {
             if (metrics_ && admission == UNAVAILABLE) ++metrics_->degraded;
@@ -1034,7 +1043,8 @@ class ColdRuntime {
                                                         : inlined[j]);
             }
         }
-        const auto results = data_io_(IoOp::GET, io, job.deadline, job.io);
+        const auto results =
+            data_io_(IoOp::PAYLOAD_GET, io, job.deadline, job.io);
         for (size_t j = 0; j < results.size(); ++j) {
             auto& size = items[owners[j]].size;
             // A transport error takes priority over a definitive miss from
@@ -1083,11 +1093,23 @@ class ColdRuntime {
             } else {
                 reply.error = UNAVAILABLE;
             }
+            const bool payload_complete =
+                job->purpose == ReadPurpose::GET &&
+                reply.error == ErrorCode::OK &&
+                std::any_of(reply.items.begin(), reply.items.end(),
+                            [](const ColdItem& item) {
+                                return static_cast<bool>(item.bytes);
+                            });
             ColdClock::duration drain{};
             {
                 std::lock_guard lock(mutex_);
                 const bool timeout = ColdClock::now() >= job->deadline;
                 if (timeout) record_read_timeout_(*job);
+                auto& payload = job->io.attempts[IoIndex(IoOp::PAYLOAD_GET)];
+                if (!timeout && payload_complete && payload) {
+                    payload->outcome =
+                        std::max(payload->outcome, IoOutcome::HEALTHY);
+                }
                 finish_job_io_(job->io);
                 // Close can claim the reply without reclaiming the SDK buffers.
                 if (active_read_) {
@@ -1179,7 +1201,7 @@ class ColdRuntime {
                 results[i] = published[j];
             }
         }
-        const auto verified = data_io_(IoOp::GET, verify, deadline, io,
+        const auto verified = data_io_(IoOp::MANIFEST_GET, verify, deadline, io,
                                        /*duplicate_probe=*/true);
         for (size_t j = 0; j < verified.size(); ++j) {
             const auto i = verifying[j];

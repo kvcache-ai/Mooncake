@@ -999,19 +999,6 @@ void* RealClient::MappedShm::translate(uint64_t address, size_t size) const {
 // Buffer registration
 // ============================================================================
 
-struct RealClient::DirectRegistration {
-    DirectRegistration(Slice range,
-                       std::shared_ptr<ShmHelper::ShmSegment> mapping)
-        : range(range), mapping(std::move(mapping)) {}
-
-    const Slice range;
-    const std::shared_ptr<ShmHelper::ShmSegment> mapping;
-    // Published after TE registration. Unregister revokes it under the
-    // exclusive copy lock; readers recheck after taking the shared lock.
-    std::atomic<bool> active{false};
-    std::shared_mutex copy_mutex;
-};
-
 int RealClient::register_buffer(void* buffer, size_t size) {
     return ToPyRet(register_buffer_internal_(buffer, size));
 }
@@ -1031,13 +1018,10 @@ tl::expected<void, ErrorCode> RealClient::register_buffer_internal_(
     }
 
     auto shm = ShmHelper::get_instance()->get_mapping_for_registration(buffer);
-    auto mapping_guard = ShmHelper::pin_mapping(shm);
-    std::lock_guard update_lock(direct_registration_update_mutex_);
     const bool kvcs_enabled = (*service)->is_kvcs_enabled_();
     size_t registration_size = size;
     if (shm) {
-        if (!mapping_guard ||
-            !ClientServiceImpl::contains_slice_(
+        if (!ClientServiceImpl::contains_slice_(
                 {shm->base_addr, shm->requested_size}, {buffer, size})) {
             LOG(ERROR) << "Direct registration outside active SHM, buffer="
                        << buffer << ", size=" << size;
@@ -1054,31 +1038,10 @@ tl::expected<void, ErrorCode> RealClient::register_buffer_internal_(
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
 
-    std::shared_ptr<DirectRegistration> registration;
-    if (kvcs_enabled) {
-        try {
-            std::lock_guard lock(direct_registrations_mutex_);
-            if (!direct_registrations_.contains(address)) {
-                registration = std::make_shared<DirectRegistration>(
-                    Slice{buffer, size}, shm);
-                direct_registrations_.emplace(address, registration);
-            }
-        } catch (const std::exception& e) {
-            LOG(ERROR) << "Failed to prepare direct SHM registration for "
-                       << buffer << ": " << e.what();
-            return tl::unexpected(ErrorCode::INTERNAL_ERROR);
-        }
-    }
     auto result = (*service)->register_transfer_buffer(
         buffer, registration_size, kWildcardLocation);
-    if (result) {
-        if (registration) registration->active.store(true);
-    } else {
-        if (registration) {
-            std::lock_guard lock(direct_registrations_mutex_);
-            direct_registrations_.erase(address);
-        }
-        LOG(ERROR) << "register_buffer_internal failed"
+    if (!result) {
+        LOG(ERROR) << "register_buffer_internal failed, buffer=" << buffer
                    << ", error=" << result.error();
     }
     return result;
@@ -1095,35 +1058,11 @@ tl::expected<void, ErrorCode> RealClient::unregister_buffer_internal_(
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return tl::unexpected(service.error());
     }
-    const auto address = reinterpret_cast<uintptr_t>(buffer);
-    const auto lookup = [&]() -> std::shared_ptr<DirectRegistration> {
-        std::lock_guard lock(direct_registrations_mutex_);
-        auto it = direct_registrations_.find(address);
-        return it == direct_registrations_.end() ? nullptr : it->second;
-    };
-    std::shared_ptr<DirectRegistration> registration;
-    std::unique_lock<std::shared_mutex> copy_lock;
-    std::unique_lock update_lock(direct_registration_update_mutex_);
-    registration = lookup();
-    if (registration) {
-        // Wait for this registration's copies without blocking other updates.
-        update_lock.unlock();
-        copy_lock = std::unique_lock(registration->copy_mutex);
-        update_lock.lock();
-        if (lookup() != registration) {
-            return {};  // Another unregister removed this identity.
-        }
-        registration->active.store(false);
-    }
     auto unregister_result = (*service)->unregister_local_memory(buffer, true);
     if (!unregister_result) {
         LOG(ERROR) << "Unregister buffer failed with error: "
                    << ToString(unregister_result.error());
         return tl::unexpected(unregister_result.error());
-    }
-    if (registration) {
-        std::lock_guard lock(direct_registrations_mutex_);
-        direct_registrations_.erase(address);
     }
     return {};
 }
@@ -1728,68 +1667,21 @@ RealClient::batch_get_buffer_internal_(
 
 ClientServiceImpl::ColdDestination RealClient::resolve_direct_cold_destination_(
     ClientServiceImpl& service, std::span<const Slice> capacities) {
-    std::vector<std::shared_ptr<DirectRegistration>> captured;
-    {
-        std::unique_lock lock(direct_registrations_mutex_, std::defer_lock);
-        bool first = true;
-        for (const auto& capacity : capacities) {
-            if (capacity.size == 0) continue;
-            const Slice byte{capacity.ptr, 1};
-            if (!service.is_local_buffer_(byte)) {
-                if (!lock.owns_lock()) lock.lock();
-                auto it = direct_registrations_.upper_bound(
-                    reinterpret_cast<uintptr_t>(byte.ptr));
-                if (it != direct_registrations_.begin() &&
-                    (--it)->second->active.load() &&
-                    ClientServiceImpl::contains_slice_(it->second->range,
-                                                       byte)) {
-                    captured.push_back(it->second);
-                } else if (first) {
-                    return {};  // Don't fetch into an unknown first
-                                // destination.
-                }
-            }
-            first = false;
-        }
-        if (first) return {};
-    }
+    const auto host_range = [&service](const Slice& slice) {
+        if (service.is_local_buffer_(slice)) return true;
+        const auto shm = ShmHelper::get_instance()->get_shm(slice.ptr);
+        return shm && ClientServiceImpl::contains_slice_(
+                          {shm->base_addr, shm->requested_size}, slice);
+    };
+    const auto first = std::find_if(capacities.begin(), capacities.end(),
+                                    [](const Slice& s) { return s.size != 0; });
+    if (first == capacities.end() || !host_range({first->ptr, 1})) return {};
 
-    return [&service, captured = std::move(captured)](
-               std::span<const Slice> slices,
-               const ClientServiceImpl::ColdCopy& copy) {
-        std::vector<std::shared_ptr<DirectRegistration>> registrations;
-        for (const auto& slice : slices) {
-            if (service.is_local_buffer_(slice)) continue;
-            auto it = std::find_if(
-                captured.begin(), captured.end(), [&](const auto& reg) {
-                    return ClientServiceImpl::contains_slice_(reg->range,
-                                                              slice);
-                });
-            if (it == captured.end()) return false;
-            registrations.push_back(*it);
-        }
-        // These are the identities captured before the KVCS read, not a fresh
-        // lookup by address. Pin each once, in order, and only for the copy.
-        std::sort(registrations.begin(), registrations.end());
-        registrations.erase(
-            std::unique(registrations.begin(), registrations.end()),
-            registrations.end());
-        std::vector<std::shared_lock<std::shared_mutex>> registration_guards;
-        std::vector<std::shared_ptr<ShmHelper::ShmSegment>> mappings;
-        for (const auto& reg : registrations) {
-            registration_guards.emplace_back(reg->copy_mutex);
-            if (!reg->active.load()) return false;
-            mappings.push_back(reg->mapping);
-        }
-        std::sort(mappings.begin(), mappings.end());
-        mappings.erase(std::unique(mappings.begin(), mappings.end()),
-                       mappings.end());
-        std::vector<std::shared_lock<std::shared_mutex>> mapping_guards;
-        for (const auto& mapping : mappings) {
-            auto guard = ShmHelper::pin_mapping(mapping);
-            if (!guard) return false;
-            mapping_guards.push_back(std::move(guard));
-        }
+    return [host_range](std::span<const Slice> slices,
+                        const ClientServiceImpl::ColdCopy& copy) {
+        // Registration subranges and their lifetime are the caller's contract.
+        if (!std::all_of(slices.begin(), slices.end(), host_range))
+            return false;
         copy();
         return true;
     };

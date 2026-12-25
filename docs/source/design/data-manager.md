@@ -318,7 +318,10 @@ releases the snapshot, and submits SDK I/O. Migration and replication commits
 are not cold write sources. Cold copy-back supports only CPU-accessible
 memory. Dummy reads reuse the client's validated shared-memory mapping. With
 KVCS enabled, direct RealClient registration requires a live `ShmHelper`
-allocation; only the registered subrange is eligible for cold copy-back.
+allocation. The caller must keep the actual write ranges registered and
+writable throughout the synchronous read, without unregistering, freeing or
+reusing those buffers before it returns. Cold copy-back checks the destination
+capacity and the requested SHM range, not Transfer Engine registration identity.
 
 The physical root is `mc1:<hex namespace>.p2p-v2-<hex SHA-256(logical key)>`,
 using lowercase hex and hashing the logical key bytes. Cold keys are nonempty
@@ -359,11 +362,11 @@ same cold operation and ordered list of valid keys can share a queued or active
 job and its remaining deadline. The Peer does not retain completed results for
 later requests. New cold reads are rejected while the active read is past its
 deadline but has not finished. Queue-only read timeouts and these rejections
-do not count against any circuit. Query, GET and PUT track failures and
-recovery separately at the driver boundary. A successful Query does not reset
-a failing GET or PUT, and an Exists that needs only Query can still succeed
-when GET is open. An expired in-flight operation cannot change circuit state
-when it completes later.
+do not count against any circuit. Query, manifest GET, payload GET and PUT
+track failure and recovery separately. Exists and GetSize can still read a
+manifest while the payload circuit is open; neither can reset that circuit.
+Only a complete, in-budget foreground payload read can prove recovery. An
+expired in-flight operation cannot change circuit state when it completes later.
 The Peer bounds owned read and write payloads separately at 128 MiB each,
 including late operations and read results held by callers. The write worker
 groups up to 32 logical objects or

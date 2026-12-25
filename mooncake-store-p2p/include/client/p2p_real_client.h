@@ -11,7 +11,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -109,7 +108,9 @@ class RealClient : public PyClient {
      * @param size Size of the buffer
      * @return Number of bytes read on success, negative value on error
      * @note The buffer address must be previously registered with
-     * register_buffer() for zero-copy operations
+     * register_buffer() for zero-copy operations.
+     * @note Keep the KVCS Host write range registered and writable until
+     * return.
      */
     int64_t get_into(
         const std::string& key, void* buffer, size_t size,
@@ -124,7 +125,7 @@ class RealClient : public PyClient {
      * @return Vector of 64-bit integers, where each element is the number of
      * bytes read on success, or a negative value on error
      * @note The buffer addresses must be previously registered with
-     * register_buffer() for zero-copy operations
+     * register_buffer() for zero-copy operations. See get_into() for KVCS.
      */
     std::vector<int64_t> batch_get_into(
         const std::vector<std::string>& keys, const std::vector<void*>& buffers,
@@ -141,7 +142,7 @@ class RealClient : public PyClient {
      * @return Vector of integers, where each element is the number of bytes
      * read on success, or a negative value on error
      * @note The buffer addresses must be previously registered with
-     * register_buffer() for zero-copy operations
+     * register_buffer() for zero-copy operations. See get_into() for KVCS.
      */
     std::vector<int> batch_get_into_multi_buffers(
         const std::vector<std::string>& keys,
@@ -399,8 +400,6 @@ class RealClient : public PyClient {
             GUARDED_BY(mutex) = nullptr;
     };
 
-    struct DirectRegistration;
-
     ClientServiceImpl::ColdDestination resolve_direct_cold_destination_(
         ClientServiceImpl& service, std::span<const Slice> capacities);
     std::vector<tl::expected<int64_t, ErrorCode>> batch_get_direct_(
@@ -537,13 +536,6 @@ class RealClient : public PyClient {
 
    private:
     std::string protocol_;
-
-    // Serialize direct TE registration mutations. Cold readers only use the
-    // index for capture and never hold either global mutex during the copy.
-    std::mutex direct_registration_update_mutex_;
-    std::mutex direct_registrations_mutex_;
-    std::map<uintptr_t, std::shared_ptr<DirectRegistration>>
-        direct_registrations_;
 
     // Serialize competing registrations without blocking readers during mmap.
     Mutex shm_registration_mutex_;
