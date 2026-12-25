@@ -5,6 +5,7 @@
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <memory>
 #include <sstream>
 #include <utility>
 
@@ -109,22 +110,29 @@ redisContext* CreateConnection(const std::string& redis_endpoint,
     connect_timeout.tv_sec = connect_timeout_ms / 1000;
     connect_timeout.tv_usec = (connect_timeout_ms % 1000) * 1000;
 
-    redisContext* ctx =
-        redisConnectWithTimeout(host.c_str(), port, connect_timeout);
+    std::unique_ptr<redisContext, decltype(&redisFree)> connection(
+        redisConnectWithTimeout(host.c_str(), port, connect_timeout),
+        &redisFree);
+    auto* ctx = connection.get();
     if (!ctx || ctx->err) {
         LOG(ERROR) << "RedisUtil: failed to connect to Redis"
                    << ", endpoint=" << redis_endpoint
                    << ", error=" << (ctx ? ctx->errstr : "null");
-        if (ctx) {
-            redisFree(ctx);
-        }
         return nullptr;
     }
 
     struct timeval command_timeout;
     command_timeout.tv_sec = command_timeout_ms / 1000;
     command_timeout.tv_usec = (command_timeout_ms % 1000) * 1000;
-    redisSetTimeout(ctx, command_timeout);
+    const int rc = redisSetTimeout(ctx, command_timeout);
+    if (rc != REDIS_OK) {
+        LOG(ERROR) << "RedisUtil: failed to set command timeout"
+                   << ", endpoint=" << redis_endpoint
+                   << ", timeout_ms=" << command_timeout_ms << ", rc=" << rc
+                   << ", ctx_err=" << ctx->err
+                   << ", ctx_errstr=" << ctx->errstr;
+        return nullptr;
+    }
 
     if (!username.empty()) {
         RedisReplyPtr auth((redisReply*)redisCommand(
@@ -134,7 +142,6 @@ redisContext* CreateConnection(const std::string& redis_endpoint,
             LOG(ERROR) << "RedisUtil: AUTH failed"
                        << ", endpoint=" << redis_endpoint
                        << ", error=" << FormatCommandError(ctx, auth.get());
-            redisFree(ctx);
             return nullptr;
         }
     } else if (!password.empty()) {
@@ -144,7 +151,6 @@ redisContext* CreateConnection(const std::string& redis_endpoint,
             LOG(ERROR) << "RedisUtil: AUTH failed"
                        << ", endpoint=" << redis_endpoint
                        << ", error=" << FormatCommandError(ctx, auth.get());
-            redisFree(ctx);
             return nullptr;
         }
     }
@@ -157,12 +163,11 @@ redisContext* CreateConnection(const std::string& redis_endpoint,
                        << ", endpoint=" << redis_endpoint
                        << ", db_index=" << db_index
                        << ", error=" << FormatCommandError(ctx, select.get());
-            redisFree(ctx);
             return nullptr;
         }
     }
 
-    return ctx;
+    return connection.release();
 }
 
 }  // namespace redis_util

@@ -884,6 +884,23 @@ TEST_F(RedisElectionHelperTest, CreateConnectionHostOnlyEndpoint) {
     EXPECT_NE(ErrorCode::OK, helper.connect());
 }
 
+TEST_F(RedisElectionHelperTest,
+       RejectsConnectionWhenSettingCommandTimeoutFails) {
+    // Skip AUTH and SELECT so a later command cannot mask a timeout error.
+    auto create_connection = [](int timeout_ms) {
+        return std::unique_ptr<redisContext, decltype(&redisFree)>(
+            redis_util::CreateConnection(FLAGS_redis_endpoint, "", "",
+                                         /*db_index=*/0,
+                                         /*connect_timeout_ms=*/5000,
+                                         timeout_ms),
+            &redisFree);
+    };
+    ASSERT_NE(create_connection(3000), nullptr);
+    // Linux rejects the negative tv_usec produced by -1 ms.
+    EXPECT_EQ(create_connection(-1), nullptr);
+    EXPECT_NE(create_connection(3000), nullptr);
+}
+
 TEST(RedisUtilTest, ParseEndpoint) {
     std::string host;
     int port = 0;
