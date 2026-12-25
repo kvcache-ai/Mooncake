@@ -96,7 +96,6 @@ class LocalCopyEngine {
     };
 
     std::unique_ptr<Group> acquireGroupLocked();
-    void* publishGroupLocked(std::unique_ptr<Group> group);
     void recycleGroupLocked(std::unique_ptr<Group> group);
     Status createStreamsLocked();
     void destroyStreamsLocked();

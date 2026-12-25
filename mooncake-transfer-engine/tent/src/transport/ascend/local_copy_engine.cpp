@@ -429,7 +429,13 @@ Status LocalCopyEngine::submit(bool write, const std::vector<HixlOpDesc>& ops,
                     ugroup->use_ubdma = true;
                     ugroup->ubdma_targets.assign(targets.begin(),
                                                  targets.end());
-                    req = publishGroupLocked(std::move(ugroup));
+                    uint64_t handle_id = next_handle_id_++;
+                    if (handle_id == 0) {
+                        handle_id = next_handle_id_++;
+                    }
+                    req = reinterpret_cast<void*>(
+                        static_cast<uintptr_t>(handle_id));
+                    groups_[req] = std::move(ugroup);
                     return Status::OK();
                 }
                 if (ures == UbDmaSubmitResult::kFailed) {
@@ -505,20 +511,15 @@ Status LocalCopyEngine::submit(bool write, const std::vector<HixlOpDesc>& ops,
         return Status::InternalError("ACL copy submission failed" LOC_MARK);
     }
 
-    req = publishGroupLocked(std::move(group));
-    return Status::OK();
-}
-
-void* LocalCopyEngine::publishGroupLocked(std::unique_ptr<Group> group) {
     // Monotonic opaque token so a released group handle is never reused by a
     // later submission while another thread is finishing a stale poll.
     uint64_t handle_id = next_handle_id_++;
     if (handle_id == 0) {
         handle_id = next_handle_id_++;
     }
-    auto* req = reinterpret_cast<void*>(static_cast<uintptr_t>(handle_id));
+    req = reinterpret_cast<void*>(static_cast<uintptr_t>(handle_id));
     groups_[req] = std::move(group);
-    return req;
+    return Status::OK();
 }
 
 bool LocalCopyEngine::issueGroupLocked(
