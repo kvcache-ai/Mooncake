@@ -314,8 +314,7 @@ OffsetAllocation __Allocator::allocate(uint32 size, bool round_up) {
         // fit a node in the bin just below the rounded-up search start.
         binIndex = SmallFloat::uintToFloatRoundDown(size);
         nodeIndex = m_binIndices[binIndex];
-        while (nodeIndex != Node::unused &&
-               nodeAt(nodeIndex).dataSize < size) {
+        while (nodeIndex != Node::unused && nodeAt(nodeIndex).dataSize < size) {
             nodeIndex = nodeAt(nodeIndex).binListNext;
         }
         if (nodeIndex == Node::unused) {
