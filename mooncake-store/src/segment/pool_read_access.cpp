@@ -1,6 +1,7 @@
 #include "segment/pool_read_access.h"
 
 #include <algorithm>
+#include <unordered_set>
 
 namespace mooncake {
 
@@ -54,6 +55,31 @@ ErrorCode SegmentPool::ReadAccess::QueryMemorySegmentUsage(
             total_used += kind_used;
             total_capacity += kind_capacity;
         }
+    }
+    if (total_capacity == 0) {
+        return ErrorCode::SEGMENT_NOT_FOUND;
+    }
+    used = total_used;
+    capacity = total_capacity;
+    return ErrorCode::OK;
+}
+
+ErrorCode SegmentPool::ReadAccess::QueryMountedMemoryUsage(
+    std::string_view name, size_t& used, size_t& capacity) const {
+    size_t total_used = 0;
+    size_t total_capacity = 0;
+    std::unordered_set<const BufferAllocatorBase*> counted;
+    for (const auto& mounted : catalog_.RegionsByName(name)) {
+        if (!IsMemoryRegionKind(mounted.kind)) {
+            continue;
+        }
+        const auto* resource = GetResource(mounted);
+        const auto allocator = resource ? resource->allocator() : nullptr;
+        if (!allocator || !counted.insert(allocator.get()).second) {
+            continue;
+        }
+        total_used += allocator->size();
+        total_capacity += allocator->capacity();
     }
     if (total_capacity == 0) {
         return ErrorCode::SEGMENT_NOT_FOUND;

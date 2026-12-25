@@ -3502,7 +3502,7 @@ auto MasterService::GetSegmentsDetail()
 
         // Query allocator used/capacity
         size_t used = 0, capacity = 0;
-        (void)segment_access.QueryMemorySegmentUsage(segment.name, used,
+        (void)segment_access.QueryMountedMemoryUsage(segment.name, used,
                                                      capacity);
         info.allocator_used_bytes = used;
         info.allocator_capacity_bytes = capacity;
@@ -3517,7 +3517,7 @@ auto MasterService::QuerySegments(const std::string& segment)
     -> tl::expected<std::pair<size_t, size_t>, ErrorCode> {
     auto segment_access = segment_pool_.AcquireReadAccess();
     size_t used = 0, capacity = 0;
-    auto err = segment_access.QueryMemorySegmentUsage(segment, used, capacity);
+    auto err = segment_access.QueryMountedMemoryUsage(segment, used, capacity);
     if (err != ErrorCode::OK) {
         return tl::make_unexpected(err);
     }
