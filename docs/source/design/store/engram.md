@@ -36,6 +36,9 @@ store.close()
 - `populate(table_id, rows)`: copies contiguous CPU `uint8 [N,R]`
   data. Local publication is create-only, locked across processes and atomic.
   The input can be released after return. Existing tables are never overwritten.
+- `populate_from_reader(table_id, read_rows_into)`: fills an anonymous local
+  table (`persistent=False`) through synchronous `read_rows_into(start, buffer)`
+  calls. See [Loading from a row reader](#loading-from-a-row-reader).
 - `lookup(table_ids, row_ids, output, *, stream=None, offsets=None)`: reads IDs
   `[T,K]` into caller-owned `uint8 [T,K,R]` output. The K table names may repeat,
   and all selected rows have width R. CPU IDs are NumPy arrays or CPU tensors
@@ -57,6 +60,30 @@ use -1 instead.
 Row bytes must be contiguous. Nonoverlapping positive outer strides support
 both token-major and head-major output; strided ID matrices are also accepted.
 IDs and output must not overlap. Empty token batches are supported.
+
+## Loading from a row reader
+
+For a `uint8 [num_rows, row_bytes]` checkpoint matching `specs` above:
+
+```python
+rows = np.load("table.npy", mmap_mode="r", allow_pickle=False)
+
+def read_rows_into(start, buffer):
+    np.copyto(buffer, rows[start : start + len(buffer)])
+
+with EngramStore(tables=specs, namespace="model-revision/layout-v1",
+                 local_dir="/dev/shm/engram", persistent=False) as store:
+    store.populate_from_reader("layer1/head0", read_rows_into)
+```
+
+`start` is a table-local row index; `buffer` is a contiguous `uint8` view of the
+final snapshot. Fill it synchronously and do not retain it. Failed population
+can be retried; existing tables cannot be overwritten.
+
+The internal `step` bounds each call to 32 MiB (or one larger row), avoiding a
+full staging matrix and allowing readers to limit temporary loading memory.
+It is not caller-configurable. The final table remains fully allocated;
+additional memory depends on the reader. Only anonymous local tables are supported.
 
 ## Wheel installation
 
