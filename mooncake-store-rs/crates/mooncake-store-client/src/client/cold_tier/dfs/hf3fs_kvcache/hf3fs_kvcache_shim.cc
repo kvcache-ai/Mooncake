@@ -1,5 +1,6 @@
 // Narrow C ABI over the C++ 3FS vnext KVCache SDK.
-// Rust owns object batching. This file owns BlobKey, registered buffers, and status extraction.
+// Rust owns object batching. This file owns BlobKey, registered buffers, and
+// status extraction.
 
 #include <KvCacheLib.h>
 
@@ -74,7 +75,8 @@ hf3fs::kvcache::lib::BlobKey blob_key(const char* key, size_t len) {
 
 size_t acquire(Client* client) {
     std::unique_lock<std::mutex> lock(client->free_mu);
-    client->free_cv.wait(lock, [&] { return client->closing || !client->free_slots.empty(); });
+    client->free_cv.wait(
+        lock, [&] { return client->closing || !client->free_slots.empty(); });
     if (client->closing || client->free_slots.empty()) return SIZE_MAX;
     const size_t slot = client->free_slots.back();
     client->free_slots.pop_back();
@@ -95,7 +97,8 @@ extern "C" {
 
 int mooncake_hf3fs_kvcache_connect(const char* launcher, const char* table,
                                    uint64_t buffer_bytes, unsigned buffers,
-                                   uint32_t ec_data, uint32_t ec_parity, void** out) {
+                                   uint32_t ec_data, uint32_t ec_parity,
+                                   void** out) {
     if (out == nullptr || launcher == nullptr || table == nullptr ||
         buffer_bytes == 0 || buffer_bytes % kAlign != 0 || buffers == 0 ||
         ec_data == 0) {
@@ -105,8 +108,10 @@ int mooncake_hf3fs_kvcache_connect(const char* launcher, const char* table,
     static std::once_flag once;
     std::call_once(once, [] { hf3fs::kvcache::lib::init(); });
     auto created = hf3fs::kvcache::lib::KvCacheLibClient::createFromMgmtd(
-        launcher, hf3fs::kvcache::lib::RuntimeConfigType::KVCACHE, std::nullopt);
-    if (!created) return created.error().code() == 0 ? 1 : created.error().code();
+        launcher, hf3fs::kvcache::lib::RuntimeConfigType::KVCACHE,
+        std::nullopt);
+    if (!created)
+        return created.error().code() == 0 ? 1 : created.error().code();
     auto opened = (*created)->open_table(table);
     if (!opened) {
         (*created)->shutdown();
@@ -155,8 +160,9 @@ void mooncake_hf3fs_kvcache_close(void* raw) {
     if (client->client) client->client->shutdown();
 }
 
-int mooncake_hf3fs_kvcache_put(void* raw, uint64_t timeout_us, const PutView* items,
-                               size_t count, int32_t* statuses) {
+int mooncake_hf3fs_kvcache_put(void* raw, uint64_t timeout_us,
+                               const PutView* items, size_t count,
+                               int32_t* statuses) {
     auto* client = static_cast<Client*>(raw);
     if (client == nullptr || items == nullptr || statuses == nullptr) return 3;
     size_t cursor = 0;
@@ -168,18 +174,22 @@ int mooncake_hf3fs_kvcache_put(void* raw, uint64_t timeout_us, const PutView* it
         uint64_t offset = 0;
         const size_t begin = cursor;
         for (; cursor < count; ++cursor) {
-            const uint64_t stride = padded(items[cursor].len, client->ec_data, client->ec_parity);
+            const uint64_t stride =
+                padded(items[cursor].len, client->ec_data, client->ec_parity);
             if (stride == 0 || stride > client->buffer_bytes) {
                 release(client, slot);
                 return 3;
             }
-            if (!writes.empty() && offset > client->buffer_bytes - stride) break;
-            auto* dst = static_cast<char*>(client->buffers[slot]->data) + offset;
+            if (!writes.empty() && offset > client->buffer_bytes - stride)
+                break;
+            auto* dst =
+                static_cast<char*>(client->buffers[slot]->data) + offset;
             std::memset(dst, 0, stride);
             std::memcpy(dst, items[cursor].bytes, items[cursor].len);
             hf3fs::kvcache::lib::WriteRequest write;
             write.key = blob_key(items[cursor].key, items[cursor].key_len);
-            write.buf = client->client->sub_slice(*client->buffers[slot]->handle, offset, stride);
+            write.buf = client->client->sub_slice(
+                *client->buffers[slot]->handle, offset, stride);
             if (!write.buf) {
                 release(client, slot);
                 return 1;
@@ -188,19 +198,22 @@ int mooncake_hf3fs_kvcache_put(void* raw, uint64_t timeout_us, const PutView* it
             writes.push_back(std::move(write));
             offset += stride;
         }
-        auto result = client->table->write(writes.data(), writes.size(), timeout_us);
+        auto result =
+            client->table->write(writes.data(), writes.size(), timeout_us);
         if (result.size() != writes.size()) {
             release(client, slot);
             return 1;
         }
-        for (size_t i = 0; i < result.size(); ++i) statuses[begin + i] = result[i].code();
+        for (size_t i = 0; i < result.size(); ++i)
+            statuses[begin + i] = result[i].code();
         release(client, slot);
     }
     return 0;
 }
 
-int mooncake_hf3fs_kvcache_check(void* raw, uint64_t timeout_us, const char* key,
-                                 size_t key_len, StatusView* out) {
+int mooncake_hf3fs_kvcache_check(void* raw, uint64_t timeout_us,
+                                 const char* key, size_t key_len,
+                                 StatusView* out) {
     auto* client = static_cast<Client*>(raw);
     if (client == nullptr || key == nullptr || out == nullptr) return 3;
     auto blob = blob_key(key, key_len);
@@ -209,7 +222,9 @@ int mooncake_hf3fs_kvcache_check(void* raw, uint64_t timeout_us, const char* key
     if (!checked[0]) {
         out->code = checked[0].error().code();
         out->data_length = 0;
-        out->present = (out->code == kChunkNotFound || out->code == kEcUnrecoverable) ? 0 : 1;
+        out->present =
+            (out->code == kChunkNotFound || out->code == kEcUnrecoverable) ? 0
+                                                                           : 1;
         return 0;
     }
     out->code = 0;
@@ -218,10 +233,12 @@ int mooncake_hf3fs_kvcache_check(void* raw, uint64_t timeout_us, const char* key
     return 0;
 }
 
-int mooncake_hf3fs_kvcache_get(void* raw, uint64_t timeout_us, const char* key, size_t key_len,
-                               uint64_t logical, uint8_t* dst, StatusView* out) {
+int mooncake_hf3fs_kvcache_get(void* raw, uint64_t timeout_us, const char* key,
+                               size_t key_len, uint64_t logical, uint8_t* dst,
+                               StatusView* out) {
     auto* client = static_cast<Client*>(raw);
-    if (client == nullptr || key == nullptr || dst == nullptr || out == nullptr) return 3;
+    if (client == nullptr || key == nullptr || dst == nullptr || out == nullptr)
+        return 3;
     const size_t slot = acquire(client);
     if (slot == SIZE_MAX) return 7029;
     std::lock_guard<std::mutex> slot_lock(client->buffers[slot]->mu);
@@ -232,13 +249,15 @@ int mooncake_hf3fs_kvcache_get(void* raw, uint64_t timeout_us, const char* key, 
     }
     hf3fs::kvcache::lib::ReadRequest read;
     read.key = blob_key(key, key_len);
-    read.buf = client->client->sub_slice(*client->buffers[slot]->handle, 0, stride);
+    read.buf =
+        client->client->sub_slice(*client->buffers[slot]->handle, 0, stride);
     read.dataLength = logical;
     if (!read.buf) {
         release(client, slot);
         return 1;
     }
-    auto result = client->table->read(&read, 1, hf3fs::kvcache::lib::ReadOptions::withTimeout(timeout_us));
+    auto result = client->table->read(
+        &read, 1, hf3fs::kvcache::lib::ReadOptions::withTimeout(timeout_us));
     if (result.size() != 1) {
         release(client, slot);
         return 1;
@@ -262,8 +281,9 @@ int mooncake_hf3fs_kvcache_get(void* raw, uint64_t timeout_us, const char* key, 
     return 0;
 }
 
-int mooncake_hf3fs_kvcache_remove(void* raw, uint64_t timeout_us, const char* key,
-                                  size_t key_len, StatusView* out) {
+int mooncake_hf3fs_kvcache_remove(void* raw, uint64_t timeout_us,
+                                  const char* key, size_t key_len,
+                                  StatusView* out) {
     auto* client = static_cast<Client*>(raw);
     if (client == nullptr || key == nullptr || out == nullptr) return 3;
     auto blob = blob_key(key, key_len);
