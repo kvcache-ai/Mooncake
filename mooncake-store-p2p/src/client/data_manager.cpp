@@ -6,11 +6,11 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <limits>
 #include <regex>
 #include <set>
-#include <stdexcept>
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
@@ -2610,33 +2610,6 @@ void DataManager::destroy() {
         }
         detached.clear();
     }
-}
-
-void DataManager::drain_for_test_() {
-    if (leases_) leases_->scan_expired_now();
-    if (!event_center_) return;
-
-    // Apply every published fact, then wait for the commands it produced to
-    // settle. Without the second half a test could compare state while a
-    // migration was still running.
-    for (int attempt = 0; attempt < 1000; ++attempt) {
-        std::lock_guard<std::mutex> lock(maintenance_mu_);
-        if (!maintenance_stopped_) maintain_tiers_();
-        event_center_->drain_for_test();
-        const EventCenterMetrics metrics = event_center_->metrics();
-        const size_t queued =
-            migration_engine_ ? migration_engine_->outstanding_count() : 0;
-        if (queued == 0 && metrics.event_queue_depth == 0) {
-            if (!maintenance_stopped_) maintain_tiers_();
-            event_center_->drain_for_test();
-            if (!migration_engine_ ||
-                migration_engine_->outstanding_count() == 0)
-                return;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    LOG(ERROR) << "DataManager::DrainForTest timed out";
-    throw std::runtime_error("DataManager::DrainForTest timed out");
 }
 
 async_simple::Executor* DataManager::get_coro_executor() const {

@@ -30,7 +30,7 @@
 #include "client/p2p_kvcs_peer.h"
 #include "client/peer_client.h"
 #include "client/shm_helper.h"
-#include "data_manager/data_manager_test_helper.h"
+#include "data_manager/drain_test_helper.h"
 
 #define private public
 #include "client/p2p_client_service.h"
@@ -433,7 +433,7 @@ class P2PRealClientTest : public ::testing::Test {
         auto service = RealClientTestHelper::native_client(*clients_[peer]);
         ASSERT_NE(service, nullptr);
         ASSERT_FALSE(service->kvcs_peer_->is_enabled());
-        service->data_manager_->drain_for_test_();
+        DrainDataManagerForTest(*service->data_manager_);
         ASSERT_EQ(service->kvcs_peer_->set_enabled(true), ErrorCode::OK);
     }
 

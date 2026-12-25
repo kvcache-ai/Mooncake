@@ -19,7 +19,7 @@
 #include <utility>
 #include <vector>
 
-#include "data_manager_test_helper.h"
+#include "drain_test_helper.h"
 #include "transfer_engine.h"
 #include "common/types.h"
 #include "common/utils.h"
@@ -175,7 +175,7 @@ class Replay {
         return UUID{0, 0};
     }
 
-    void drain() { manager_->drain_for_test_(); }
+    void drain() { DrainDataManagerForTest(*manager_); }
 
     std::vector<std::string> take_callbacks() {
         return callbacks_.take_sorted();

@@ -362,9 +362,6 @@ class DataManager final {
     uint64_t hot_key_truncation_count() const;
 
    private:
-    // Wait for background events and the migrations they trigger to settle.
-    void drain_for_test_();
-
     struct ReplicaSite {
         TilerManager* tiler = nullptr;
         ImmutableBlock block;

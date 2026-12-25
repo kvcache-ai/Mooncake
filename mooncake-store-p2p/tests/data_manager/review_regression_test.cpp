@@ -18,7 +18,7 @@
 
 #include "client/p2p_client_metric.h"
 #include "client/task_handle.h"
-#include "data_manager_test_helper.h"
+#include "drain_test_helper.h"
 
 namespace mooncake {
 namespace {
@@ -116,7 +116,7 @@ TEST_F(ReviewRegressionTest, ResidencyAndBurstOffloadUseProductionHooks) {
     build_();
     for (int i = 0; i < 7; ++i)
         ASSERT_TRUE(put_(std::to_string(i), std::string(1u << 20, 'x')));
-    manager_->drain_for_test_();
+    DrainDataManagerForTest(*manager_);
     auto tiers = manager_->get_tier_views();
     EXPECT_EQ(metric_->key_count.value({tiers.front().get_name()}), 7);
     check_counts_();
@@ -126,7 +126,7 @@ TEST_F(ReviewRegressionTest, ResidencyAndBurstOffloadUseProductionHooks) {
          i < 200 && manager_->get_tier_views().front().usage >= 4u << 20; ++i) {
         std::this_thread::sleep_for(10ms);
     }
-    manager_->drain_for_test_();
+    DrainDataManagerForTest(*manager_);
     EXPECT_LT(manager_->get_tier_views().front().usage, 4u << 20);
     check_counts_();
     EXPECT_GT(metric_->offloaded_keys.value({tiers.front().get_name()}), 0);
@@ -138,7 +138,7 @@ TEST_F(ReviewRegressionTest, ResidencyAndBurstOffloadUseProductionHooks) {
         ASSERT_TRUE(read);
         ASSERT_TRUE(read->task_handle->wait());
     }
-    manager_->drain_for_test_();
+    DrainDataManagerForTest(*manager_);
     check_counts_();
     EXPECT_GT(metric_->onboarded_keys.value({tiers.back().get_name()}), 0);
     EXPECT_TRUE(manager_->delete_key("0"));
@@ -149,7 +149,7 @@ TEST_F(ReviewRegressionTest, ResidencyAndBurstOffloadUseProductionHooks) {
     for (int i = 0; i < 7; ++i)
         ASSERT_TRUE(put_(std::to_string(i), std::string(1u << 20, 'y')));
     clock_->advance(1001ms);
-    manager_->drain_for_test_();
+    DrainDataManagerForTest(*manager_);
     EXPECT_LT(manager_->get_tier_views().front().usage, 4u << 20);
     check_counts_();
     EXPECT_TRUE(manager_->remove_all());
@@ -174,7 +174,7 @@ TEST_F(ReviewRegressionTest, RegexDeleteCountsOneKeyAndWithdrawsBothTiers) {
     std::string data(tiers.front().capacity / 2, 'x');
     ASSERT_TRUE(put_("two_tiers", data));
     clock_->advance(1001ms);
-    manager_->drain_for_test_();
+    DrainDataManagerForTest(*manager_);
     ASSERT_TRUE(manager_->exist("two_tiers", tiers.back().id));
     ASSERT_FALSE(manager_->exist("two_tiers", tiers.front().id));
 
@@ -185,7 +185,7 @@ TEST_F(ReviewRegressionTest, RegexDeleteCountsOneKeyAndWithdrawsBothTiers) {
         ASSERT_TRUE(read);
         ASSERT_TRUE(read->task_handle->wait());
     }
-    manager_->drain_for_test_();
+    DrainDataManagerForTest(*manager_);
     ASSERT_EQ(manager_->get_replica_tier_ids("two_tiers").size(), 2u);
     withdrawn->clear();  // Exclude the earlier offload.
 
