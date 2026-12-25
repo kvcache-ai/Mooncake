@@ -53,5 +53,49 @@ TEST(LocalHotCacheConcurrencyTest, DetachedFillDoesNotRaceWithActiveKeyScans) {
     cache.ReleaseHotKey("completed-fill");
 }
 
+TEST(LocalHotCacheConcurrencyTest,
+     RemoveHotKeysByRegexDoesNotMissConcurrentPublish) {
+    LocalHotCache cache(256, 64);
+
+    for (int i = 0; i < 500; ++i) {
+        const std::string existing_key =
+            "regex-race/existing_" + std::to_string(i);
+        const std::string racing_key = "regex-race/racing_" + std::to_string(i);
+
+        auto* existing = cache.GetFreeBlock();
+        auto* racing = cache.GetFreeBlock();
+        ASSERT_NE(existing, nullptr);
+        ASSERT_NE(racing, nullptr);
+        existing->key_ = existing_key;
+        ASSERT_TRUE(cache.PutHotKey(existing));
+
+        // Capture the fill token before regex removal begins. Whether
+        // PutHotKey runs before or after RemoveHotKeysByRegex acquires its
+        // exclusive lock, racing_key must not survive in the cache.
+        const auto token = cache.AcquirePutToken(racing_key);
+        racing->key_ = racing_key;
+
+        std::atomic<int> ready{0};
+        std::atomic<bool> go{false};
+        std::thread publisher([&] {
+            ready.fetch_add(1, std::memory_order_release);
+            while (!go.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            cache.PutHotKey(racing, token);
+        });
+
+        while (ready.load(std::memory_order_acquire) < 1) {
+            std::this_thread::yield();
+        }
+        go.store(true, std::memory_order_release);
+        cache.RemoveHotKeysByRegex("^regex-race/");
+        publisher.join();
+
+        EXPECT_FALSE(cache.HasHotKey(existing_key));
+        EXPECT_FALSE(cache.HasHotKey(racing_key));
+    }
+}
+
 }  // namespace
 }  // namespace mooncake
