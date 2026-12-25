@@ -369,6 +369,7 @@ class TransferMetadata {
                                                  HandShakeDesc &local_desc)>;
     int startHandshakeDaemon(OnReceiveHandShake on_receive_handshake,
                              uint16_t listen_port, int sockfd);
+    void stopHandshakeDaemon();
 
     int sendHandshake(const std::string &peer_server_name,
                       const HandShakeDesc &local_desc,

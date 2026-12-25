@@ -48,6 +48,9 @@ BarexTransport::BarexTransport() {}
 BarexTransport::~BarexTransport() { shutdownResources(); }
 
 void BarexTransport::shutdownResources() {
+    if (metadata_) {
+        metadata_->stopHandshakeDaemon();
+    }
 #ifdef CONFIG_USE_BATCH_DESC_SET
     for (auto &entry : batch_desc_set_) delete entry.second;
     batch_desc_set_.clear();

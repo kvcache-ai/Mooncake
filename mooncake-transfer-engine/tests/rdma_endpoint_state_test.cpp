@@ -19,6 +19,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <future>
 #include <initializer_list>
 #include <iterator>
@@ -85,6 +86,11 @@ class RdmaTransportTestPeer {
                            std::shared_ptr<RdmaContext> context) {
         transport.context_list_.push_back(std::move(context));
     }
+
+    static int startHandshakeDaemon(RdmaTransport &transport,
+                                    std::string &local_server_name) {
+        return transport.startHandshakeDaemon(local_server_name);
+    }
 };
 
 class RdmaContextTestPeer {
@@ -116,6 +122,20 @@ class RdmaContextTestPeer {
     static void bindFakeEndpointStore(RdmaContext &context, ibv_cq *cq) {
         bindCompletionQueue(context, cq);
         context.endpoint_store_ = std::make_shared<SIEVEEndpointStore>(8);
+        context.transfer_worker_count_ = 1;
+        context.endpoint_lifecycle_locks_.clear();
+        context.endpoint_lifecycle_locks_.push_back(
+            std::make_unique<std::mutex>());
+        context.active_.store(true, std::memory_order_release);
+    }
+
+    static void bindCustomEndpointStore(RdmaContext &context,
+                                        std::shared_ptr<EndpointStore> store) {
+        // Null native CQ satisfies cq_list_.empty() == false without touching
+        // libibverbs during RdmaContext::deconstruct().
+        context.cq_list_.emplace_back();
+        context.cq_list_.back().native = nullptr;
+        context.endpoint_store_ = std::move(store);
         context.transfer_worker_count_ = 1;
         context.endpoint_lifecycle_locks_.clear();
         context.endpoint_lifecycle_locks_.push_back(
@@ -1808,6 +1828,146 @@ TEST_F(RdmaEndPointStateTest, ActiveAdvisoryAdvancesOnceAndBindsSelectedGid) {
     EXPECT_TRUE(token.valid);
     EXPECT_EQ(token.selection_epoch, selected.selection_epoch);
     EXPECT_EQ(context_->gid(), initial.selection.gid);
+}
+
+// Regression test for #6884: destroying a real, un-subclassed RdmaTransport
+// while TransferMetadata stays alive and a passive peer handshake is in flight
+// inside RdmaTransport::onSetupRdmaConnections() -> context_list_[0] must stop
+// and join the handshake listener before context_list_ is cleared or `this` is
+// freed.
+TEST(RdmaTransportShutdownTest,
+     DestructorDrainsInFlightPassiveHandshakeBeforeFreeingContextList) {
+    struct BlockingEndpointStore : public SIEVEEndpointStore {
+        BlockingEndpointStore(std::promise<void> *entered,
+                              std::shared_future<void> release,
+                              std::atomic<int> *calls)
+            : SIEVEEndpointStore(8),
+              entered_(entered),
+              release_(std::move(release)),
+              calls_(calls) {}
+
+        std::shared_ptr<RdmaEndPoint> getEndpoint(
+            const std::string & /*peer_nic_path*/) override {
+            if (calls_->fetch_add(1) == 0) {
+                entered_->set_value();
+                release_.wait();
+            }
+            return nullptr;
+        }
+
+        std::shared_ptr<RdmaEndPoint> insertEndpoint(
+            const std::string & /*peer_nic_path*/, RdmaContext * /*context*/,
+            ibv_cq * /*cq*/) override {
+            return nullptr;
+        }
+
+       private:
+        std::promise<void> *entered_;
+        std::shared_future<void> release_;
+        std::atomic<int> *calls_;
+    };
+
+    int sockfd = -1;
+    const uint16_t port = findAvailableTcpPort(sockfd);
+    ASSERT_NE(port, 0u);
+    ASSERT_GE(sockfd, 0);
+
+    const std::string host = globalConfig().use_ipv6 ? "::1" : "127.0.0.1";
+    std::string server_name = maybeWrapIpV6(host) + ":" + std::to_string(port);
+
+    // Synchronization state outlives both transport and server_metadata.
+    std::promise<void> entered_promise;
+    auto entered_future = entered_promise.get_future();
+    std::promise<void> release_promise;
+    auto release_future = release_promise.get_future().share();
+    std::atomic<int> store_calls{0};
+    std::atomic<bool> released{false};
+    auto release_once = [&] {
+        if (!released.exchange(true)) {
+            release_promise.set_value();
+        }
+    };
+
+    auto server_metadata = std::make_shared<TransferMetadata>(P2PHANDSHAKE);
+    TransferMetadata::RpcMetaDesc rpc{};
+    rpc.ip_or_host_name = host;
+    rpc.rpc_port = port;
+    rpc.sockfd = sockfd;
+    ASSERT_EQ(server_metadata->addRpcMetaEntry(server_name, rpc), 0);
+
+    auto topology = std::make_shared<Topology>();
+    ASSERT_EQ(topology->parse(R"({"cpu:0": [["mlx5_0"], []]})"), 0);
+
+    auto transport = std::make_unique<RdmaTransport>();
+    auto context = std::make_shared<RdmaContext>(*transport, "mlx5_0");
+    auto blocking_store = std::make_shared<BlockingEndpointStore>(
+        &entered_promise, release_future, &store_calls);
+    RdmaContextTestPeer::bindCustomEndpointStore(*context, blocking_store);
+    RdmaTransportTestPeer::bindMetadata(*transport, server_metadata,
+                                        server_name);
+    RdmaTransportTestPeer::bindTopology(*transport, topology);
+    RdmaTransportTestPeer::addContext(*transport, std::move(context));
+    ASSERT_EQ(
+        RdmaTransportTestPeer::startHandshakeDaemon(*transport, server_name),
+        0);
+
+    // Promises captured by destroyer must be declared before guard so guard
+    // always unblocks and joins both threads before promises unwind.
+    TransferMetadata client(P2PHANDSHAKE);
+    TransferMetadata::HandShakeDesc reply;
+    int client_rc = 0;
+    std::promise<void> destroy_started_promise;
+    auto destroy_started_future = destroy_started_promise.get_future();
+    std::promise<void> destroy_done_promise;
+    auto destroy_done_future = destroy_done_promise.get_future();
+    std::thread client_thread;
+    std::thread destroyer;
+    struct Guard {
+        std::function<void()> release;
+        std::thread *t1;
+        std::thread *t2;
+        ~Guard() {
+            release();
+            if (t2->joinable()) t2->join();
+            if (t1->joinable()) t1->join();
+        }
+    } guard{release_once, &client_thread, &destroyer};
+
+    client_thread = std::thread([&] {
+        TransferMetadata::HandShakeDesc req;
+        req.local_nic_path = "peer:1@mlx5_0";
+        req.peer_nic_path = server_name + "@mlx5_0";
+        client_rc = client.sendHandshake(server_name, req, reply);
+    });
+
+    ASSERT_EQ(entered_future.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+
+    destroyer = std::thread([&] {
+        destroy_started_promise.set_value();
+        // Keep server_metadata alive while destroying RdmaTransport, mirroring
+        // TransferEngineImpl::freeEngine() (multi_transports_.reset() before
+        // metadata_.reset()).
+        transport.reset();
+        destroy_done_promise.set_value();
+    });
+
+    ASSERT_EQ(destroy_started_future.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    // ~RdmaTransport() must block in stopHandshakeDaemon() until the in-flight
+    // onSetupRdmaConnections() callback finishes.
+    EXPECT_EQ(destroy_done_future.wait_for(std::chrono::milliseconds(50)),
+              std::future_status::timeout);
+
+    release_once();
+    ASSERT_EQ(destroy_done_future.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    destroyer.join();
+    client_thread.join();
+
+    EXPECT_NE(client_rc, 0);
+    EXPECT_FALSE(reply.reply_msg.empty());
+    EXPECT_EQ(store_calls.load(), 1);
 }
 
 }  // namespace

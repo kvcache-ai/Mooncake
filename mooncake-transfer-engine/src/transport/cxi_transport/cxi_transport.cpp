@@ -48,6 +48,9 @@ CxiTransport::CxiTransport() {
 }
 
 CxiTransport::~CxiTransport() {
+    if (metadata_) {
+        metadata_->stopHandshakeDaemon();
+    }
     stopWorkerThreads();
     metadata_->removeSegmentDesc(local_server_name_);
     batch_desc_set_.clear();

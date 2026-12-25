@@ -24,12 +24,11 @@
 #include <poll.h>
 #include <sys/socket.h>
 
+#include <mutex>
 #include <random>
 
 #ifdef USE_REDIS
 #include <hiredis/hiredis.h>
-
-#include <mutex>
 #endif
 
 #ifdef USE_HTTP
@@ -914,37 +913,55 @@ struct SocketHandShakePlugin : public HandShakePlugin {
         }
     }
 
-    virtual ~SocketHandShakePlugin() {
-        if (listener_running_) {
-            listener_running_ = false;
+    void stopDaemon() override {
+        std::lock_guard<std::mutex> lock(daemon_mutex_);
+        if (listener_running_.exchange(false)) {
             if (wake_pipe_[1] >= 0) {
                 char byte = 1;
                 ssize_t ignored = write(wake_pipe_[1], &byte, 1);
                 (void)ignored;
             }
+        }
+        if (listener_.joinable()) {
             listener_.join();
         }
         closeWakePipe();
         closeListen();
+        // Drop callbacks only after listener_ has exited so no transport
+        // raw-this capture can outlive daemon teardown.
+        {
+            std::lock_guard<std::mutex> cb_lock(callback_mutex_);
+            on_connection_callback_ = nullptr;
+            on_metadata_callback_ = nullptr;
+            on_notify_callback_ = nullptr;
+            on_probe_callback_ = nullptr;
+        }
     }
 
+    virtual ~SocketHandShakePlugin() { stopDaemon(); }
+
     virtual void registerOnConnectionCallBack(OnReceiveCallBack callback) {
-        on_connection_callback_ = callback;
+        std::lock_guard<std::mutex> lock(callback_mutex_);
+        on_connection_callback_ = std::move(callback);
     }
 
     virtual void registerOnMetadataCallBack(OnReceiveCallBack callback) {
-        on_metadata_callback_ = callback;
+        std::lock_guard<std::mutex> lock(callback_mutex_);
+        on_metadata_callback_ = std::move(callback);
     }
 
     virtual void registerOnNotifyCallBack(OnReceiveCallBack callback) {
-        on_notify_callback_ = callback;
+        std::lock_guard<std::mutex> lock(callback_mutex_);
+        on_notify_callback_ = std::move(callback);
     }
 
     virtual void registerOnProbeCallBack(OnReceiveCallBack callback) {
-        on_probe_callback_ = callback;
+        std::lock_guard<std::mutex> lock(callback_mutex_);
+        on_probe_callback_ = std::move(callback);
     }
 
     virtual int startDaemon(uint16_t listen_port, int sockfd) {
+        std::lock_guard<std::mutex> lock(daemon_mutex_);
         if (listener_running_) {
             // A supplied reservation is consumed even if no new daemon is
             // needed.
@@ -1124,24 +1141,33 @@ struct SocketHandShakePlugin : public HandShakePlugin {
                     continue;
                 }
 
-                // old protocol equals Connection type
-                if (type == HandShakeRequestType::Connection ||
-                    type == HandShakeRequestType::OldProtocol) {
-                    if (on_connection_callback_)
-                        on_connection_callback_(peer, local);
-                } else if (type == HandShakeRequestType::Metadata) {
-                    if (on_metadata_callback_)
-                        on_metadata_callback_(peer, local);
-                } else if (type == HandShakeRequestType::Notify) {
-                    if (on_notify_callback_) on_notify_callback_(peer, local);
-                } else if (type == HandShakeRequestType::Probe) {
-                    if (on_probe_callback_) on_probe_callback_(peer, local);
-                } else {
+                // Copy the target callback under callback_mutex_ and invoke it
+                // after releasing the lock (never run callbacks while locked).
+                OnReceiveCallBack cb;
+                bool known_type = true;
+                {
+                    std::lock_guard<std::mutex> cb_lock(callback_mutex_);
+                    // old protocol equals Connection type
+                    if (type == HandShakeRequestType::Connection ||
+                        type == HandShakeRequestType::OldProtocol) {
+                        cb = on_connection_callback_;
+                    } else if (type == HandShakeRequestType::Metadata) {
+                        cb = on_metadata_callback_;
+                    } else if (type == HandShakeRequestType::Notify) {
+                        cb = on_notify_callback_;
+                    } else if (type == HandShakeRequestType::Probe) {
+                        cb = on_probe_callback_;
+                    } else {
+                        known_type = false;
+                    }
+                }
+                if (!known_type) {
                     LOG(ERROR) << "SocketHandShakePlugin: unexpected handshake "
                                   "message type";
                     close(conn_fd);
                     continue;
                 }
+                if (cb) cb(peer, local);
 
                 int ret =
                     writeString(conn_fd, type, Json::FastWriter{}.write(local));
@@ -1589,12 +1615,20 @@ struct SocketHandShakePlugin : public HandShakePlugin {
         return 0;
     }
 
+    // Serializes startDaemon() and stopDaemon() lifecycle transitions
+    // (listener_running_, listener_, listen_fd_, wake_pipe_). Never acquired
+    // by listener_. Lock order when both are taken: daemon_mutex_ then
+    // callback_mutex_.
+    std::mutex daemon_mutex_;
     std::atomic<bool> listener_running_;
     std::thread listener_;
     int listen_fd_;
     int wake_pipe_[2]{-1, -1};
     int listen_backlog_;
 
+    // Guards on_*_callback_ between registerOn*CallBack(), stopDaemon(), and
+    // listener_ callback snapshot copies. Never held while invoking a callback.
+    std::mutex callback_mutex_;
     OnReceiveCallBack on_connection_callback_;
     OnReceiveCallBack on_metadata_callback_;
     OnReceiveCallBack on_notify_callback_;

@@ -34,6 +34,12 @@ RdmaTwoSidedTransport::RdmaTwoSidedTransport() {
 }
 
 RdmaTwoSidedTransport::~RdmaTwoSidedTransport() {
+    // Stop the handshake daemon before tearing down derived ctrl-channel state
+    // (ctrl_mutex_, ctrl_channels_) so an in-flight onSetupCtrlChannel() cannot
+    // race with derived-before-base destruction.
+    if (metadata_) {
+        metadata_->stopHandshakeDaemon();
+    }
     stopCtrlWorker();
     std::lock_guard<std::mutex> lock(ctrl_mutex_);
     for (auto &entry : ctrl_channels_) {

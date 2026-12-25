@@ -521,6 +521,9 @@ class NcclHostTransport::Impl {
     explicit Impl(NcclHostTransport* owner) : owner_(owner) {}
 
     ~Impl() {
+        if (metadata_) {
+            metadata_->stopHandshakeDaemon();
+        }
         std::unordered_map<std::string, std::shared_ptr<NcclSession>> sessions;
         {
             std::lock_guard<std::mutex> lock(sessions_mutex_);
