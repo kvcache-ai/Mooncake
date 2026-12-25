@@ -22,6 +22,14 @@ when the batch already has tasks. A second submit on an opted-in batch is
 rejected. Transports that complete only by foreground polling are not
 eligible; those batches stay on today's submit and status-query path.
 
+### Support matrix (classic TE)
+
+| Transport | Completion notification | Validation depth |
+| --- | --- | --- |
+| RDMA | Supported | Production-tested |
+| TCP | Supported (RFC #5751) | Loopback-tested |
+| Poll-driven / other | Not eligible | Callers keep `getBatchTransferStatus` |
+
 Poll-driven transports, a disabled facility, and an application deadline
 all fall back to `getBatchTransferStatus`. An application deadline ends
 the wait. It does not by itself settle a batch that still has a running

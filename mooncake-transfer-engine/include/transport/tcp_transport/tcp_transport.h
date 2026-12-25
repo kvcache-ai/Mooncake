@@ -176,6 +176,12 @@ class TcpTransport : public Transport {
 
     bool supportsParallelBatchSubmit() const override { return true; }
 
+    // Same completion-notification latch path as RDMA: TCP finishes slices
+    // from asio IO threads via markSuccess/markFailed, so eventfd wake works
+    // once this flag admits TCP into MultiTransport's opted-in submit path
+    // (RFC #5751 / #5164 follow-up).
+    bool supportsBatchCompletionCounter() const override { return true; }
+
    private:
     int install(std::string &local_server_name,
                 std::shared_ptr<TransferMetadata> meta,
