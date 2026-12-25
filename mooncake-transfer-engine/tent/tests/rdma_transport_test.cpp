@@ -35,6 +35,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -2513,6 +2514,41 @@ TEST(RdmaSlicePlanTest, DegenerateInputsStayInRange) {
     EXPECT_GT(no_block.count, 0u);
     EXPECT_LE(no_block.count, 64u);
     EXPECT_EQ(walkPlan(no_block, 4096).size(), no_block.count);
+}
+
+std::vector<int> pickWorkers(const std::vector<int>& nics, int next_worker) {
+    NicWorkers nic_workers;
+    std::vector<int> workers;
+    for (int nic : nics)
+        workers.push_back(pickSliceWorker(nic, nic_workers, next_worker));
+    return workers;
+}
+
+TEST(RdmaSliceWorkerTest, SlicesOnTheSameNicShareAWorker) {
+    EXPECT_EQ(pickWorkers({7, 2, 7, 5, 2, 7}, 3),
+              (std::vector<int>{3, 4, 3, 5, 4, 3}));
+}
+
+TEST(RdmaSliceWorkerTest, ANicMovesToTheNextWorkerWhenItsWorkerIsFull) {
+    std::vector<int> expected(kNicSlicesPerWorker, 3);
+    expected.push_back(4);
+    EXPECT_EQ(pickWorkers(std::vector<int>(kNicSlicesPerWorker + 1, 7), 3),
+              expected);
+}
+
+TEST(RdmaSliceWorkerTest, NicsBeyondTheTableRotateOverWorkers) {
+    const int table_size = static_cast<int>(NicWorkers{}.entries.size());
+    std::vector<int> nics(table_size);
+    std::iota(nics.begin(), nics.end(), 0);
+    nics.insert(nics.end(), {table_size, table_size, 0});
+    const auto workers = pickWorkers(nics, 0);
+    EXPECT_EQ(workers[table_size], table_size);
+    EXPECT_EQ(workers[table_size + 1], table_size + 1);
+    EXPECT_EQ(workers[table_size + 2], 0);
+}
+
+TEST(RdmaSliceWorkerTest, SlicesWithoutANicRotateOverWorkers) {
+    EXPECT_EQ(pickWorkers({-1, -1, -1}, 3), (std::vector<int>{3, 4, 5}));
 }
 
 // ibv_query_port_speed() exists only in rdma-core >= 62. It must be resolved
