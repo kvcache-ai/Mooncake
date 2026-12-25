@@ -162,6 +162,17 @@ TEST(PrintStatsTest, EmptyRunPrintsZerosInsteadOfInfOrNan) {
     EXPECT_EQ(no_ops_out.find("nan"), std::string::npos) << no_ops_out;
 }
 
+TEST(PrintStatsTest, ExplicitLayoutCountsPayloadOncePerBatch) {
+    XferBenchStats stats;
+    stats.total_duration.add(1e6);
+    stats.transfer_duration.add(std::vector<double>{10.0, 30.0});
+    testing::internal::CaptureStdout();
+    printStats(0, 7, stats, 1, 3000000);
+    const std::string out = testing::internal::GetCapturedStdout();
+    EXPECT_NE(out.find("explicit"), std::string::npos) << out;
+    EXPECT_NE(out.find("0.006000"), std::string::npos) << out;
+}
+
 TEST(PrintStatsTest, NonEmptyRunKeepsFormula) {
     XferBenchStats stats;
     stats.total_duration.add(std::vector<double>{1e6, 1e6});

@@ -16,6 +16,7 @@
 #define TEBENCH_BENCH_CONFIG_H
 
 #include <cstdint>
+#include <iosfwd>
 #include <string>
 #include <vector>
 
@@ -86,9 +87,13 @@ struct OpMode {
     bool random_access = false;
 };
 
+bool parseWriteLayout(std::istream& input, WriteLayout* result,
+                      std::string* error);
+
 // Flag values parsed and checked once before the run starts.
 struct BenchConfig {
     OpMode op_mode;
+    WriteLayout write_layout;
     std::vector<QosClassConfig> qos_classes;
     std::vector<WorkloadClassConfig> workload_classes;
 };

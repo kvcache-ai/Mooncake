@@ -542,8 +542,7 @@ Status TENTBenchRunner::waitForBatch(BatchID batch_id, TransferStatus& status,
 double TENTBenchRunner::runSingleTransfer(
     uint64_t local_addr, uint64_t target_id, uint64_t target_addr,
     uint64_t block_size, uint64_t batch_size, OpCode opcode,
-    uint64_t deadline_ns, IntentType intent_type,
-    const uint64_t* block_offsets) {
+    uint64_t deadline_ns, IntentType intent_type, BatchLayout layout) {
     if (!running()) return -1.0;
 
     auto abortTransfer = [&](const char* why) {
@@ -557,14 +556,13 @@ double TENTBenchRunner::runSingleTransfer(
         std::vector<Request> requests;
         requests.reserve(end - begin);
         for (uint64_t i = begin; i < end; ++i) {
-            const uint64_t offset =
-                block_offsets ? block_offsets[i] : block_size * i;
+            const auto range = layout.at(i, block_size);
             Request entry;
             entry.opcode = opcode == READ ? Request::READ : Request::WRITE;
-            entry.length = block_size;
-            entry.source = (void*)(local_addr + offset);
+            entry.length = range.length;
+            entry.source = (void*)(local_addr + range.source_offset);
             entry.target_id = target_id;
-            entry.target_offset = target_addr + offset;
+            entry.target_offset = target_addr + range.target_offset;
             entry.transport_hint = transport_hint_;
             entry.deadline_ns = deadline_ns;
             entry.intent_type = intent_type == IntentType::INTENT_UNSPEC
