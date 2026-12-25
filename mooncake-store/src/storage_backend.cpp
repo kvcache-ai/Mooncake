@@ -2432,6 +2432,17 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
                              int disk_index,
                              const std::vector<DiskBucketEntry>& disk_buckets)
         -> tl::expected<void, ErrorCode> {
+        const auto log_incomplete = [](int64_t bucket_id,
+                                       const PackedRead& read, size_t bytes,
+                                       bool completed) {
+            LOG(ERROR) << "Coalesced Bucket read incomplete, bucket_id="
+                       << bucket_id << ", file_offset=" << read.file_start
+                       << ", aligned_bytes=" << read.file_end - read.file_start
+                       << ", required_bytes="
+                       << read.payload_end - read.file_start
+                       << ", bytes_read=" << bytes
+                       << ", completed=" << completed;
+        };
 #ifdef USE_URING
         // The reads of several buckets of this disk are issued together, so
         // that they are in flight at once. At most kMaxOpenBucketFiles files
@@ -2440,6 +2451,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
         // otherwise hold one descriptor per bucket.
         constexpr size_t kMaxOpenBucketFiles = 32;
         struct UringBucketReads {
+            int64_t bucket_id;
             UringFile* file;
             const std::vector<ReadPlan>* plans;
         };
@@ -2450,6 +2462,93 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
         // io_uring batch.
         const auto read_uring_group = [&]() -> tl::expected<void, ErrorCode> {
             if (uring_buckets.empty()) return {};
+            if (staging) {
+                struct StagedReadMeta {
+                    int64_t bucket_id;
+                    const PackedRead* read;
+                };
+                size_t total = 0;
+                for (const auto& bucket : uring_buckets)
+                    total += packed_reads.at(bucket.bucket_id).size();
+                std::vector<UringFile::ReadDesc> descs;
+                std::vector<StagedReadMeta> metas;
+                std::vector<UringFile::BatchReadItem> items;
+                descs.reserve(total);
+                metas.reserve(total);
+                items.reserve(total);
+
+                for (const auto& bucket : uring_buckets) {
+                    for (const auto& read : packed_reads.at(bucket.bucket_id)) {
+                        descs.push_back(UringFile::ReadDesc{
+                            staging + read.arena_offset,
+                            read.file_end - read.file_start,
+                            static_cast<off_t>(read.file_start)});
+                        metas.push_back(
+                            StagedReadMeta{bucket.bucket_id, &read});
+                        // descs was reserved above; this pointer stays valid.
+                        items.push_back(UringFile::BatchReadItem{
+                            bucket.file, &descs.back()});
+                    }
+                }
+
+                auto batch_read_result = UringFile::batch_read_multi(
+                    items.data(), static_cast<int>(items.size()));
+                if (!batch_read_result) {
+                    bool desc_failed = false;
+                    int read_errno = 0;
+                    for (size_t i = 0; i < descs.size(); ++i) {
+                        if (descs[i].error == ErrorCode::OK) continue;
+                        const int desc_errno = items[i].file->sys_errno();
+                        const auto& read = *metas[i].read;
+                        LOG(ERROR)
+                            << "Coalesced Bucket batch_read_multi failed, "
+                               "bucket_id="
+                            << metas[i].bucket_id
+                            << ", file_offset=" << read.file_start
+                            << ", aligned_bytes="
+                            << read.file_end - read.file_start
+                            << ", required_bytes="
+                            << read.payload_end - read.file_start
+                            << ", bytes_read=" << descs[i].bytes_read
+                            << ", completed=" << descs[i].completed
+                            << ", error=" << descs[i].error
+                            << ErrnoSuffix(desc_errno);
+                        if (!desc_failed) read_errno = desc_errno;
+                        desc_failed = true;
+                    }
+                    if (!desc_failed) {
+                        read_errno = items[0].file->sys_errno();
+                        LOG(ERROR)
+                            << "Coalesced Bucket batch_read_multi failed for "
+                               "the batch of "
+                            << descs.size()
+                            << " reads: " << batch_read_result.error()
+                            << ErrnoSuffix(read_errno);
+                    }
+                    NotifyDiskError(read_errno, "read");
+                    return tl::make_unexpected(batch_read_result.error());
+                }
+
+                for (size_t i = 0; i < descs.size(); ++i) {
+                    const auto& read = *metas[i].read;
+                    if (!descs[i].completed ||
+                        descs[i].bytes_read <
+                            read.payload_end - read.file_start) {
+                        log_incomplete(metas[i].bucket_id, read,
+                                       descs[i].bytes_read, descs[i].completed);
+                        return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+                    }
+                }
+                for (const auto& bucket : uring_buckets) {
+                    for (const auto& plan : *bucket.plans) {
+                        plan.span_ptr->slice.ptr = staging + plan.staged_offset;
+                    }
+                }
+                uring_buckets.clear();
+                uring_files.clear();  // closes the group's files
+                return {};
+            }
+
             // Per-read bookkeeping, parallel to descs.
             struct UringReadPlan {
                 const ReadPlan* plan;
@@ -2570,96 +2669,10 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
             }
             auto& file = file_res.value();
 
-            if (staging) {
-                const auto& reads = packed_reads.at(bucket_id);
-                const auto required_bytes = [](const PackedRead& read) {
-                    return read.payload_end - read.file_start;
-                };
-                const auto log_incomplete_read = [&](const PackedRead& read,
-                                                     size_t bytes,
-                                                     bool completed) {
-                    LOG(ERROR)
-                        << "Coalesced Bucket read incomplete, bucket_id="
-                        << bucket_id << ", file_offset=" << read.file_start
-                        << ", aligned_bytes=" << read.file_end - read.file_start
-                        << ", required_bytes=" << required_bytes(read)
-                        << ", bytes_read=" << bytes
-                        << ", completed=" << completed;
-                };
-#ifdef USE_URING
-                if (auto* uring_file = dynamic_cast<UringFile*>(file.get())) {
-                    std::vector<UringFile::ReadDesc> descs;
-                    descs.reserve(reads.size());
-                    for (const auto& read : reads) {
-                        descs.push_back({staging + read.arena_offset,
-                                         read.file_end - read.file_start,
-                                         static_cast<off_t>(read.file_start)});
-                    }
-                    auto result = uring_file->batch_read(
-                        descs.data(), static_cast<int>(descs.size()));
-                    if (!result) {
-                        const int err = uring_file->sys_errno();
-                        NotifyDiskError(err, "read");
-                        LOG(ERROR)
-                            << "Coalesced Bucket batch_read failed, bucket_id="
-                            << bucket_id << ", error=" << result.error()
-                            << ErrnoSuffix(err);
-                        for (size_t i = 0; i < descs.size(); ++i) {
-                            if (descs[i].error != ErrorCode::OK) {
-                                log_incomplete_read(reads[i],
-                                                    descs[i].bytes_read,
-                                                    descs[i].completed);
-                                break;
-                            }
-                        }
-                        return tl::make_unexpected(result.error());
-                    }
-                    for (size_t i = 0; i < descs.size(); ++i) {
-                        if (!descs[i].completed ||
-                            descs[i].bytes_read < required_bytes(reads[i])) {
-                            log_incomplete_read(reads[i], descs[i].bytes_read,
-                                                descs[i].completed);
-                            return tl::make_unexpected(
-                                ErrorCode::FILE_READ_FAIL);
-                        }
-                    }
-                } else
-#endif
-                {
-                    for (const auto& read : reads) {
-                        iovec iov{staging + read.arena_offset,
-                                  read.file_end - read.file_start};
-                        auto result =
-                            file->vector_read(&iov, 1, read.file_start);
-                        if (!result) {
-                            const int err = file->sys_errno();
-                            NotifyDiskError(err, "preadv");
-                            LOG(ERROR)
-                                << "Coalesced Bucket preadv failed, bucket_id="
-                                << bucket_id
-                                << ", file_offset=" << read.file_start
-                                << ", aligned_bytes=" << iov.iov_len
-                                << ", error=" << result.error()
-                                << ErrnoSuffix(err);
-                            return tl::make_unexpected(result.error());
-                        }
-                        if (*result < required_bytes(read)) {
-                            log_incomplete_read(read, *result, true);
-                            return tl::make_unexpected(
-                                ErrorCode::FILE_READ_FAIL);
-                        }
-                    }
-                }
-                for (const auto& plan : read_plans) {
-                    plan.span_ptr->slice.ptr = staging + plan.staged_offset;
-                }
-                continue;
-            }
-
 #ifdef USE_URING
             if (auto* uring_file = dynamic_cast<UringFile*>(file.get())) {
                 uring_buckets.push_back(
-                    UringBucketReads{uring_file, &read_plans});
+                    UringBucketReads{bucket_id, uring_file, &read_plans});
                 uring_files.push_back(std::move(file));
                 if (uring_files.size() >= kMaxOpenBucketFiles) {
                     auto group_result = read_uring_group();
@@ -2668,6 +2681,33 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
                 continue;
             }
 #endif
+
+            if (staging) {
+                const auto& reads = packed_reads.at(bucket_id);
+                for (const auto& read : reads) {
+                    iovec iov{staging + read.arena_offset,
+                              read.file_end - read.file_start};
+                    auto result = file->vector_read(&iov, 1, read.file_start);
+                    if (!result) {
+                        const int err = file->sys_errno();
+                        NotifyDiskError(err, "preadv");
+                        LOG(ERROR)
+                            << "Coalesced Bucket preadv failed, bucket_id="
+                            << bucket_id << ", file_offset=" << read.file_start
+                            << ", aligned_bytes=" << iov.iov_len
+                            << ", error=" << result.error() << ErrnoSuffix(err);
+                        return tl::make_unexpected(result.error());
+                    }
+                    if (*result < read.payload_end - read.file_start) {
+                        log_incomplete(bucket_id, read, *result, true);
+                        return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+                    }
+                }
+                for (const auto& plan : read_plans) {
+                    plan.span_ptr->slice.ptr = staging + plan.staged_offset;
+                }
+                continue;
+            }
 
             for (const auto& plan : read_plans) {
                 int64_t actual_offset =

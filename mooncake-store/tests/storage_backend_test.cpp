@@ -7418,6 +7418,27 @@ static void RunUringLoadAcrossBuckets(const std::string& storage_filepath) {
             << keys[i];
     }
 
+    // Coalesced staged reads take the cross-bucket sliding-window path too.
+    std::unordered_map<std::string, Slice> staged_batch;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        staged_batch.emplace(keys[i], Slice{nullptr, kValueSize});
+    }
+    AlignedBuffer staging_buf(nullptr, &std::free);
+    auto staged_result = storage_backend.BatchLoadWithStaging(
+        staged_batch, [&](size_t bytes) -> void* {
+            void* ptr = nullptr;
+            if (posix_memalign(&ptr, 4096, bytes) != 0) return nullptr;
+            staging_buf.reset(ptr);
+            return ptr;
+        });
+    ASSERT_TRUE(staged_result.has_value()) << staged_result.error();
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const auto& loaded = staged_batch.at(keys[i]);
+        EXPECT_EQ(std::string_view(static_cast<char*>(loaded.ptr), loaded.size),
+                  values[i])
+            << keys[i];
+    }
+
     // Span reads (a window inside each value) take the same path.
     constexpr uint64_t kSpanOffset = 777;
     constexpr size_t kSpanLength = 1000;
@@ -7539,6 +7560,27 @@ TEST_F(StorageBackendTest, BucketBatchLoadUringBoundsOpenFiles) {
                   values[i])
             << keys[i];
     }
+
+    // Coalesced staged reads span the same 48 buckets under the same fd bound.
+    std::unordered_map<std::string, Slice> staged_batch;
+    for (int i = 0; i < kBuckets; ++i) {
+        staged_batch.emplace(keys[i], Slice{nullptr, kValueSize});
+    }
+    AlignedBuffer staging_buf(nullptr, &std::free);
+    auto staged_result = storage_backend.BatchLoadWithStaging(
+        staged_batch, [&](size_t bytes) -> void* {
+            void* ptr = nullptr;
+            if (posix_memalign(&ptr, 4096, bytes) != 0) return nullptr;
+            staging_buf.reset(ptr);
+            return ptr;
+        });
+    ASSERT_TRUE(staged_result.has_value()) << staged_result.error();
+    for (int i = 0; i < kBuckets; ++i) {
+        const auto& loaded = staged_batch.at(keys[i]);
+        EXPECT_EQ(std::string_view(static_cast<char*>(loaded.ptr), loaded.size),
+                  values[i])
+            << keys[i];
+    }
 }
 
 // A failed read reports its errno to the disk-error observer once per batch,
@@ -7592,6 +7634,43 @@ TEST_F(StorageBackendTest, BucketBatchLoadUringReportsDiskErrorOnce) {
     EXPECT_FALSE(storage_backend.BatchLoad(load_batch).has_value());
     munmap(mem, 2 * kValueSize);
     // The observer is told once for the batch, not once per key.
+    ASSERT_EQ(reported.size(), 1u);
+    EXPECT_EQ(reported[0], std::make_pair(EFAULT, std::string("read")));
+
+    // Same invariant on the coalesced staged path across multiple buckets.
+    reported.clear();
+    std::string extra_val(kValueSize, 'v');
+    std::unordered_map<std::string, std::vector<Slice>> extra_batch{
+        {"uring_read_error_key_extra",
+         std::vector<Slice>{Slice{extra_val.data(), extra_val.size()}}}};
+    ASSERT_TRUE(storage_backend
+                    .BatchOffload(extra_batch,
+                                  [](const std::vector<std::string>&,
+                                     std::vector<StorageObjectMetadata>&) {
+                                      return ErrorCode::OK;
+                                  })
+                    .has_value());
+    void* staged_mem = nullptr;
+    size_t staged_len = 0;
+    std::unordered_map<std::string, Slice> staged_batch;
+    for (int i = 0; i < kKeyCount; ++i) {
+        staged_batch.emplace("uring_read_error_key_" + std::to_string(i),
+                             Slice{nullptr, kValueSize});
+    }
+    staged_batch.emplace("uring_read_error_key_extra",
+                         Slice{nullptr, kValueSize});
+    EXPECT_FALSE(
+        storage_backend
+            .BatchLoadWithStaging(
+                staged_batch,
+                [&](size_t bytes) -> void* {
+                    staged_len = bytes;
+                    staged_mem = mmap(nullptr, bytes, PROT_NONE,
+                                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                    return staged_mem == MAP_FAILED ? nullptr : staged_mem;
+                })
+            .has_value());
+    if (staged_mem && staged_mem != MAP_FAILED) munmap(staged_mem, staged_len);
     ASSERT_EQ(reported.size(), 1u);
     EXPECT_EQ(reported[0], std::make_pair(EFAULT, std::string("read")));
 }
@@ -7668,6 +7747,29 @@ TEST_F(StorageBackendTest, BucketBatchLoadUringRejectsMisalignedDestination) {
         }
     }
     EXPECT_TRUE(logged) << "the failed batch was not logged";
+
+    // Same pre-submit rejection on the coalesced staged path.
+    ErrorLogSink staged_sink;
+    google::AddLogSink(&staged_sink);
+    std::vector<char> staged_unaligned(4 * kValueSize + 1);
+    std::unordered_map<std::string, Slice> staged_batch{
+        {"misaligned_destination_key", Slice{nullptr, kValueSize}}};
+    auto staged_res = storage_backend.BatchLoadWithStaging(
+        staged_batch,
+        [&](size_t) -> void* { return staged_unaligned.data() + 1; });
+    google::RemoveLogSink(&staged_sink);
+    ASSERT_FALSE(staged_res.has_value());
+    EXPECT_EQ(staged_res.error(), ErrorCode::FILE_INVALID_BUFFER);
+    EXPECT_TRUE(reported.empty());
+    bool staged_logged = false;
+    for (const auto& line : staged_sink.errors) {
+        if (line.find(
+                "Coalesced Bucket batch_read_multi failed for the batch") !=
+            std::string::npos) {
+            staged_logged = true;
+        }
+    }
+    EXPECT_TRUE(staged_logged) << "the failed staged batch was not logged";
 }
 
 TEST_F(StorageBackendTest, BucketBatchLoadRejectsShortRead) {
@@ -7728,6 +7830,21 @@ TEST_F(StorageBackendTest, BucketBatchLoadRejectsShortRead) {
     auto load_result = storage_backend.BatchLoad(load_batch);
     ASSERT_FALSE(load_result.has_value());
     EXPECT_EQ(load_result.error(), ErrorCode::FILE_READ_FAIL);
+
+    std::unordered_map<std::string, Slice> staged_batch;
+    for (int i = 0; i < kKeyCount; ++i) {
+        staged_batch.emplace(keys[i], Slice{nullptr, kValueSize});
+    }
+    AlignedBuffer staging_buf(nullptr, &std::free);
+    auto staged_result = storage_backend.BatchLoadWithStaging(
+        staged_batch, [&](size_t bytes) -> void* {
+            void* ptr = nullptr;
+            if (posix_memalign(&ptr, 4096, bytes) != 0) return nullptr;
+            staging_buf.reset(ptr);
+            return ptr;
+        });
+    ASSERT_FALSE(staged_result.has_value());
+    EXPECT_EQ(staged_result.error(), ErrorCode::FILE_READ_FAIL);
 }
 
 // With io_uring, a failed read CQE reaches the disk-error observer with its
