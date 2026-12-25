@@ -326,11 +326,24 @@ concept CanReport = requires(ConfigResolver& resolver, const Key& key) {
     resolver.record(key, nullptr);
 };
 
+template <typename Key>
+concept OutputOnly = requires(ConfigResolver& resolver, const Key& key) {
+    resolver.record(key, 1);
+} && !requires(ConfigResolver& resolver, const Key& key, const Config& config) {
+    resolver.get(config, key);
+} && !requires(ConfigResolver& resolver, const Key& key) {
+    resolver.observe(key, "caller_config", 1);
+} && !requires(ConfigResolver& resolver, const Key& key) {
+    resolver.resolve(key, 1);
+};
+
 TEST(TransferEngineConfigOverrideTest, KeyDeclarationsControlReportVisibility) {
     const auto& keys = TentConfigKeys::all();
     static_assert(CanReport<decltype(keys.metadata_type)>);
     static_assert(!CanReport<decltype(keys.metadata_servers)>);
-    static_assert(!CanReport<decltype(keys.rdma_enable_notifications)>);
+    static_assert(CanReport<decltype(keys.rdma_enable_notifications)>);
+    static_assert(!CanReport<decltype(keys.rdma_qp_pools)>);
+    static_assert(OutputOnly<decltype(keys.rdma_data_qp_count)>);
 
     std::unordered_map<std::string, bool> fields;
     for (const auto& field : keys.fields()) {
@@ -338,10 +351,77 @@ TEST(TransferEngineConfigOverrideTest, KeyDeclarationsControlReportVisibility) {
             << field.path;
     }
     EXPECT_TRUE(fields.at(keys.metadata_type.path));
+    EXPECT_FALSE(fields.contains(keys.rdma_data_qp_count.path));
     EXPECT_FALSE(fields.at(keys.metadata_servers.path));
     for (int i = 1; i < kSupportedTransportTypes; ++i) {
         const auto& key = keys.transportEnable(static_cast<TransportType>(i));
         EXPECT_TRUE(fields.at(key.path)) << key.path;
+    }
+}
+
+TEST(TransferEngineConfigOverrideTest,
+     UninstalledTransportKeepsExplicitInputs) {
+    EnvVarGuard tcp("MC_FORCE_TCP", "1");
+    EnvVarGuard conf("MC_TENT_CONF", R"({"transports/rdma/device/port":null})");
+    EnvVarGuard port("MC_IB_PORT", nullptr);
+    EnvVarGuard mtu("MC_MTU", "9000");
+    EnvVarGuard workers("MC_WORKERS_PER_CTX", "bad");
+    Config config;
+    config.set("transports/rdma/device/port", 1);
+    config.set("transports/rdma/endpoint/data_qp_count", 9999);
+    ConfigResolver resolver;
+    ASSERT_TRUE(resolver.prepare(config).ok());
+    const auto& keys = TentConfigKeys::all();
+    EXPECT_FALSE(resolver.tryGet(config, keys.rdma_num_workers));
+    resolver.resolve(keys.transportEnable(RDMA), false);
+    resolver.record(RDMA, false);
+    const auto settings = json::parse(resolver.freezeReport()).at("settings");
+    const std::string prefix = "mooncake.tent.transports.rdma.";
+    const auto& path = settings.at(prefix + "endpoint.path_mtu");
+    EXPECT_EQ(path.at("source"), "MC_MTU");
+    EXPECT_TRUE(path.at("resolved").is_null());
+    EXPECT_TRUE(path.at("effective").is_null());
+    EXPECT_EQ(path.at("reason"), "inactive");
+    EXPECT_EQ(path.at("history"),
+              json::array({{{"source", "MC_MTU"}, {"value", 9000}}}));
+    EXPECT_EQ(settings.at(prefix + "workers.num_workers").at("source"),
+              "MC_WORKERS_PER_CTX");
+    const auto& history = settings.at(prefix + "device.port").at("history");
+    ASSERT_EQ(history.size(), 2u);
+    EXPECT_EQ(history.at(0).at("value"), 1);
+    EXPECT_TRUE(history.at(1).at("value").is_null());
+    EXPECT_FALSE(settings.contains(prefix + "num_lanes"));
+    EXPECT_FALSE(settings.contains(prefix + "endpoint.data_qp_count"));
+}
+
+TEST(TransferEngineConfigOverrideTest, DeviceObservationsRequireInstallation) {
+    const auto& keys = TentConfigKeys::all();
+    const auto& key = keys.rdma_max_cqe;
+    const std::string path = "mooncake.tent.transports.rdma.device.max_cqe";
+    for (bool installed : {false, true}) {
+        ConfigResolver resolver;
+        resolver.resolve(keys.transportEnable(RDMA), true);
+        resolver.observe(key, "caller_config", 8192);
+        resolver.select(key, "caller_config");
+        resolver.resolve(key, 8192, 4096);
+        resolver.observeDevice(key, "b", 4096, "device_limit");
+        resolver.observeDevice(key, "a", 4096, "device_limit");
+        EXPECT_FALSE(
+            json::parse(resolver.freezeReport()).at("settings").contains(path));
+        resolver.record(RDMA, installed);
+        const auto entry =
+            json::parse(resolver.freezeReport()).at("settings").at(path);
+        EXPECT_EQ(entry.at("resolved"), 8192);
+        if (installed) {
+            EXPECT_EQ(entry.at("effective"), 4096);
+            EXPECT_EQ(entry.at("reason"), "device_limit");
+            EXPECT_EQ(entry.at("devices").at(0).at("device"), "a");
+            EXPECT_FALSE(entry.at("devices").at(0).contains("state"));
+        } else {
+            EXPECT_TRUE(entry.at("effective").is_null());
+            EXPECT_EQ(entry.at("reason"), "inactive");
+            EXPECT_FALSE(entry.contains("devices"));
+        }
     }
 }
 

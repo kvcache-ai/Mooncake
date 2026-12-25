@@ -35,6 +35,9 @@
 
 namespace mooncake {
 namespace tent {
+struct TentConfigBundle;
+class ConfigResolver;
+
 struct Capabilities {
     bool dram_to_dram = false;
     bool dram_to_gpu = false;  // dram as local side, gpu as peer side
@@ -77,6 +80,15 @@ class Transport {
                            std::shared_ptr<Topology> local_topology,
                            std::shared_ptr<Config> conf = nullptr) {
         return Status::OK();
+    }
+
+    // The bundle and resolver are borrowed for installation only.
+    virtual Status installWithConfig(std::string& local_segment_name,
+                                     std::shared_ptr<ControlService> metadata,
+                                     std::shared_ptr<Topology> local_topology,
+                                     std::shared_ptr<Config> conf,
+                                     const TentConfigBundle&, ConfigResolver&) {
+        return install(local_segment_name, metadata, local_topology, conf);
     }
 
     virtual Status uninstall() { return Status::OK(); }

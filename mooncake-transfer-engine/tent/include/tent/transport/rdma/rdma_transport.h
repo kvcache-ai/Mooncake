@@ -23,6 +23,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -38,6 +39,7 @@
 
 namespace mooncake {
 namespace tent {
+class BootstrapConfig;
 class RdmaContext;
 class RdmaEndPoint;
 class Workers;
@@ -69,7 +71,14 @@ class RdmaTransport : public Transport {
     virtual Status install(std::string& local_segment_name,
                            std::shared_ptr<ControlService> metadata,
                            std::shared_ptr<Topology> local_topology,
-                           std::shared_ptr<Config> conf = nullptr);
+                           std::shared_ptr<Config> conf = nullptr) override;
+
+    Status installWithConfig(std::string& local_segment_name,
+                             std::shared_ptr<ControlService> metadata,
+                             std::shared_ptr<Topology> local_topology,
+                             std::shared_ptr<Config> conf,
+                             const TentConfigBundle& bundle,
+                             ConfigResolver& resolver) override;
 
     virtual Status uninstall();
 
@@ -137,6 +146,13 @@ class RdmaTransport : public Transport {
     bool supportsParallelBatchSubmit() const override { return true; }
 
    private:
+    Status configureLaneCount(const BootstrapConfig& config,
+                              ConfigResolver& resolver);
+    Status convertConfToRdmaParams(const TentConfigBundle& bundle,
+                                   ConfigResolver& resolver);
+    void observeDeviceSettings(ConfigResolver& resolver) const;
+    void recordSettings(ConfigResolver& resolver) const;
+
     // Builds context_set_ with one slot per NicID; returns how many RNICs
     // came up. Remaining slots hold inert contexts.
     size_t initializeContexts();

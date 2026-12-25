@@ -299,8 +299,10 @@ TransportConfig TransportConfig::fromConfig(const Config& config, bool hp_tcp,
         const auto& key = keys.transportEnable(type);
         if (type == HP_TCP)
             result.enabled[i] = hp_tcp;
-        else
+        else {
             result.enabled[i] = resolver.tryGet(config, key);
+            if (!result.enabled[i]) resolver.select(key, "native_default");
+        }
         resolver.resolve(key, result.isEnabled(type));
     }
     return result;
@@ -404,7 +406,7 @@ void restoreCallerSettings(Config& config, const Config& caller,
         assert(key.fallback);
         auto value = resolver.tryGet(caller, key);
         config.set(key.path, value.value_or(*key.fallback));
-        if (value) resolver.select(key, "caller_config");
+        resolver.select(key, value ? "caller_config" : "native_default");
     };
     restoreKey(keys.metadata_type);
     restoreKey(keys.metadata_servers);
@@ -478,9 +480,7 @@ Status ConfigResolver::prepare(Config& config) {
     }
 }
 
-namespace {
-
-std::string reportKey(const std::string& path) {
+std::string ConfigResolver::reportKey(const std::string& path) {
     std::string key = "mooncake.tent.";
     for (char ch : path) {
         if (ch == '.' || ch == '\\') key += '\\';
@@ -488,6 +488,8 @@ std::string reportKey(const std::string& path) {
     }
     return key;
 }
+
+namespace {
 
 json safeValue(const json& value) {
     // Only scalar knobs and device-name lists are part of the report.
@@ -549,6 +551,64 @@ bool ConfigResolver::configuredPath(const std::string& path) const {
                                    it->second.source != "native_default");
 }
 
+void ConfigResolver::record(TransportType type, bool installed) {
+    const auto& key = TentConfigKeys::all().transportEnable(type);
+    if (installed || configured(key))
+        record(key, installed, "transport_not_installed");
+    const auto prefix = key.path.substr(0, key.path.rfind('/') + 1);
+    for (auto it = traces_.lower_bound(prefix); it != traces_.end(); ++it) {
+        auto& [path, field] = *it;
+        if (!path.starts_with(prefix)) break;
+        if (path == key.path) continue;
+        if (installed) {
+            if (!field.devices.empty())
+                recordDevices(path, std::move(field.devices));
+            continue;
+        }
+
+        // Installation may have stopped at any point, even before parsing.
+        // Discard partial observations and retain only explicit inputs.
+        field.devices = nullptr;
+        if (field.inputs.empty()) continue;
+        if (field.resolved) {
+            recordResult(path, nullptr, "inactive", {});
+        } else {
+            add(reportKey(path), field.source, nullptr, nullptr, "inactive",
+                field.inputs);
+        }
+    }
+}
+
+void ConfigResolver::recordDevices(const std::string& path, json devices) {
+    json details = json::array();
+    json common;
+    std::string reason;
+    bool missing = false;
+    bool heterogeneous = false;
+    for (auto& item : devices) {
+        const auto& value = item.at("effective");
+        if (value.is_null()) {
+            missing = true;
+        } else if (common.is_null()) {
+            common = value;
+            reason = item.value("reason", "");
+        } else if (value != common) {
+            heterogeneous = true;
+        }
+        details.push_back(std::move(item));
+    }
+
+    // Missing evidence cannot erase a known difference between devices.
+    if (heterogeneous)
+        recordResult(path, nullptr, "heterogeneous_devices",
+                     std::move(details));
+    else if (missing)
+        recordResult(path, nullptr, "unavailable", std::move(details));
+    else
+        recordResult(path, common, reason.empty() ? nullptr : reason.c_str(),
+                     std::move(details));
+}
+
 void ConfigResolver::recordResult(const std::string& path,
                                   const json& effective, const char* reason,
                                   json devices) {
@@ -556,15 +616,22 @@ void ConfigResolver::recordResult(const std::string& path,
         std::string_view(reason) == "inactive" && !configuredPath(path))
         return;
     const auto& field = traces_[path];
-    if (field.resolved.is_null()) {
+    if (!field.resolved) {
         LOG(ERROR) << "Missing resolution for TENT setting " << path;
         return;
     }
-    const auto& resolved = field.resolved;
-    const auto& fallback = field.fallback;
+    const auto& resolved = *field.resolved;
+    if (resolved.is_null()) {
+        assert(effective.is_null() && reason &&
+               std::string_view(reason) == "inactive");
+        add(reportKey(path), field.source, resolved, effective, reason,
+            field.inputs);
+        return;
+    }
     json history = json::array();
-    if (field.source != "native_default")
-        history.push_back({{"source", "native_default"}, {"value", fallback}});
+    if (field.fallback && field.source != "native_default")
+        history.push_back(
+            {{"source", "native_default"}, {"value", *field.fallback}});
     // Keep the input order, including equal values from different sources.
     // RPC integer strings are lossless. Keep raw metrics environment
     // text and the original values of lossy casts.
@@ -655,33 +722,29 @@ Status ConfigHelper::applyEnvironment(Config& config,
     if (const char* mode = std::getenv("MC_MNNVL_SYNC_MODE"))
         config.set("transports/mnnvl/sync_mode", std::string(mode));
     setConfig(config, "MC_RDMA_BIND_ADDRESS", "transports/rdma/bind_address");
-    setConfig(config, "MC_NUM_CQ_PER_CTX",
-              "transports/rdma/device/num_cq_list");
+    apply("MC_NUM_CQ_PER_CTX", keys.rdma_num_cq_list);
     setConfig(config, "MC_NUM_COMP_CHANNELS_PER_CTX",
               "transports/rdma/device/num_comp_channels");
-    setConfig(config, "MC_IB_PORT", "transports/rdma/device/port");
-    setConfig(config, "MC_GID_INDEX", "transports/rdma/device/gid_index");
-    setConfig(config, "NCCL_IB_GID_INDEX", "transports/rdma/device/gid_index");
-    setConfig(config, "MC_MAX_CQE_PER_CTX", "transports/rdma/device/max_cqe");
+    apply("MC_IB_PORT", keys.rdma_port);
+    apply("MC_GID_INDEX", keys.rdma_gid_index);
+    apply("NCCL_IB_GID_INDEX", keys.rdma_gid_index);
+    apply("MC_MAX_CQE_PER_CTX", keys.rdma_max_cqe);
     setConfig(config, "MC_MAX_EP_PER_CTX",
               "transports/rdma/endpoint/endpoint_store_cap");
-    setConfig(config, "MC_NUM_QP_PER_EP",
-              "transports/rdma/endpoint/qp_mul_factor");
-    setConfig(config, "MC_MAX_SGE", "transports/rdma/endpoint/max_sge");
-    setConfig(config, "MC_MAX_WR", "transports/rdma/endpoint/max_qp_wr");
-    setConfig(config, "MC_TENT_RDMA_SIGNAL_INTERVAL",
-              "transports/rdma/endpoint/signal_interval");
+    apply("MC_NUM_QP_PER_EP", keys.rdma_qp_mul_factor);
+    apply("MC_MAX_SGE", keys.rdma_max_sge);
+    apply("MC_MAX_WR", keys.rdma_max_qp_wr);
+    apply("MC_TENT_RDMA_SIGNAL_INTERVAL", keys.rdma_signal_interval);
     setConfig(config, "MC_MAX_INLINE",
               "transports/rdma/endpoint/max_inline_bytes");
     setConfig(config, "MC_PKEY_INDEX", "transports/rdma/endpoint/pkey_index");
-    setConfig(config, "MC_MTU", "transports/rdma/endpoint/path_mtu");
+    apply("MC_MTU", keys.rdma_path_mtu);
     setConfig(config, "MC_IB_TC", "transports/rdma/endpoint/traffic_class");
     setConfig(config, "MC_IB_SL", "transports/rdma/endpoint/service_level");
     setConfig(config, "MC_IB_PCI_RELAXED_ORDERING",
               "transports/rdma/pci_relaxed_ordering");
-    setConfig(config, "MC_WORKERS_PER_CTX",
-              "transports/rdma/workers/num_workers");
-    setConfig(config, "MC_SLICE_SIZE", "transports/rdma/workers/block_size");
+    apply("MC_WORKERS_PER_CTX", keys.rdma_num_workers);
+    apply("MC_SLICE_SIZE", keys.rdma_block_size);
     setConfig(config, "MC_RETRY_CNT",
               "transports/rdma/workers/max_retry_count");
     setBoolConfig(config, "MC_DISABLE_GPU_DIRECT_RDMA",
