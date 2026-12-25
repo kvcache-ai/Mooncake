@@ -35,7 +35,7 @@ static std::string elastic_hybrid_combine_jit_source(
            << num_scaleup_warps << ", " << num_forward_warps << ", "
            << num_scaleout_ranks << ", " << num_scaleup_ranks << ", " << hidden
            << ", " << num_max_tokens_per_rank << ", " << num_experts << ", "
-           << num_topk << ", Ops::kNumQPs, NUM_TIMEOUT_CYCLES>(p);\n"
+           << num_topk << ", Ops::kNumQPs, -1>(p);\n"
            << "}\n";
     return source.str();
 }

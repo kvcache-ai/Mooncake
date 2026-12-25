@@ -2,9 +2,10 @@
 
 import pickle
 import socket
+import time
 from contextlib import contextmanager
 from datetime import timedelta
-from typing import Any, Iterator, List, Tuple
+from typing import Any, Callable, Iterator, List, Optional, Tuple
 
 
 def clone_tcp_store(store: Any) -> Any:
@@ -105,6 +106,7 @@ class TCPStoreCollectives:
         world_size: int,
         namespace: str,
         timeout_secs: int,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> None:
         if not namespace:
             raise ValueError("store_namespace must be a non-empty string.")
@@ -120,7 +122,36 @@ class TCPStoreCollectives:
         self.world_size = world_size
         self.namespace = namespace
         self.timeout = timedelta(seconds=timeout_secs)
+        self._cancel_check = cancel_check
         self._round = 0
+
+    def _wait_keys(self, keys: List[str]) -> None:
+        if self._cancel_check is None:
+            self.store.wait(keys, self.timeout)
+            return
+        deadline = time.monotonic() + self.timeout.total_seconds()
+        check_fn = getattr(self.store, "check", None)
+        while True:
+            if self._cancel_check():
+                raise RuntimeError("ElasticBuffer Store collective cancelled")
+            if callable(check_fn) and check_fn(keys):
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self.store.wait(keys, timedelta(milliseconds=1))
+                return
+            if callable(check_fn):
+                time.sleep(min(0.05, remaining))
+                continue
+            chunk = min(0.1, remaining)
+            try:
+                self.store.wait(keys, timedelta(seconds=chunk))
+                return
+            except Exception:
+                if self._cancel_check():
+                    raise RuntimeError("ElasticBuffer Store collective cancelled")
+                if time.monotonic() >= deadline:
+                    raise
 
     def all_gather(self, operation: str, value: Any) -> List[Any]:
         round_idx = self._round
@@ -132,7 +163,7 @@ class TCPStoreCollectives:
         self.store.set(
             payload_keys[self.rank], pickle.dumps((operation, self.world_size, value))
         )
-        self.store.wait(payload_keys, self.timeout)
+        self._wait_keys(payload_keys)
         records = [pickle.loads(item) for item in self.store.multi_get(payload_keys)]
         operations = {record[0] for record in records}
         world_sizes = {record[1] for record in records}
