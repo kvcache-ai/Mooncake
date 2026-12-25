@@ -1142,6 +1142,7 @@ TransferSubmitter::TransferSubmitter(
     //   - TCP-only environment: enable memcpy (avoids TCP loopback overhead)
     //   - RDMA/other transports: disable memcpy (RDMA is more efficient)
     const auto config = TransferSubmitterConfig::FromEnvironment();
+    batch_get_inflight_bytes_ = config.batch_get_inflight_bytes;
     if (config.memcpy_enabled_override.has_value()) {
         memcpy_enabled_ = *config.memcpy_enabled_override;
     } else {

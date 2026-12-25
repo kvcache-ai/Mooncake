@@ -406,6 +406,15 @@ if(USE_HTTP)
                  real_client_auto_port_retry_test.cpp)
 endif()
 add_store_test(client_tcp_local_memcpy_test client_tcp_local_memcpy_test.cpp)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT BUILD_SHARED_LIBS)
+  target_compile_definitions(client_tcp_local_memcpy_test
+                             PRIVATE MOONCAKE_TEST_TRACK_BATCH_GET)
+  target_link_options(
+    client_tcp_local_memcpy_test
+    PRIVATE
+    "-Wl,--wrap=_ZN8mooncake14TransferEngine14submitTransferEmRKSt6vectorINS_9Transport15TransferRequestESaIS3_EE"
+    "-Wl,--wrap=_ZN8mooncake14TransferEngine11freeBatchIDEm")
+endif()
 add_store_test(pybind_client_test pybind_client_test.cpp)
 add_store_test(standalone_client_test standalone_client_test.cpp)
 add_store_test(client_rdma_notify_test client_rdma_notify_test.cpp)

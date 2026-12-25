@@ -334,9 +334,10 @@ class Client {
      * @param query_results Previously queried object metadata for each key
      * @param slices Map of object keys to their data slices
      * @param group_by_target Read exact-size memory replicas on the same
-     * segment with one transfer submission. A failed submission or transfer
-     * then fails every key in that group. A size mismatch stays per key.
-     * Defaults to false.
+     * segment together within each byte window. A failed submission or
+     * transfer then fails every key in that submission. Defaults to false
+     * (one submission per key). Both modes bound outstanding memory reads
+     * per endpoint. A size mismatch stays per key.
      * @return Vector of ErrorCode results for each object
      */
     std::vector<tl::expected<void, ErrorCode>> BatchGet(
