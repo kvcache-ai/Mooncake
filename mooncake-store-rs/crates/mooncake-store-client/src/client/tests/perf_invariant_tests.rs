@@ -42,11 +42,7 @@ use mooncake_store_test_utils::transport::TestTransport;
 
 use crate::{MooncakeCompatibilityFacade, PlacementPlanner, ReplicationPolicy, StoreClientBuilder};
 
-mod helpers {
-    include!("perf_invariant_helpers.rs");
-}
-
-use helpers::build_perf_client;
+use super::perf_invariant_helpers::{build_perf_client, perf_storage_config};
 
 // ===========================================================================
 // Invariant 1: default-scope put hot path is hot-cache friendly
@@ -183,7 +179,7 @@ fn routed_put_reuses_prewarmed_segment_target_chunks() {
         .label("pool", "perf-target-pool")
         .label("storage", "true")
         .transport(storage_transport.clone())
-        .local_memory(helpers::perf_storage_config())
+        .local_memory(perf_storage_config())
         .build(test_future_expiry_ms())
         .expect("storage build should succeed");
     storage
@@ -197,7 +193,7 @@ fn routed_put_reuses_prewarmed_segment_target_chunks() {
         .label("pool", "perf-target-pool")
         .label("storage", "false")
         .transport(writer_transport)
-        .local_memory(helpers::perf_storage_config())
+        .local_memory(perf_storage_config())
         .routed_writes(
             PlacementPlanner::new(metadata.clone()).require_label("storage", "true"),
             1,

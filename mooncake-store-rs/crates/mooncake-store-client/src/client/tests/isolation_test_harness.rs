@@ -9,8 +9,6 @@
 //   * Each client owns its own segment (`<stable_id>-segment`) and its own
 //     transport peer derived from a shared in-process hub, mirroring how the
 //     existing integration tests publish multiple storage nodes.
-//   * Provide a wait_for_membership_convergence helper since the one in
-//     `mod.rs` is private to that file.
 //
 // The helpers here are intentionally minimal: no advanced placement
 // configuration, no eviction watermarks, no routed-write planner.  The

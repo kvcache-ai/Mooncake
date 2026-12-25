@@ -1,8 +1,12 @@
+use mooncake_store_core::{ClientRuntimeId, ObjectKey, ObjectRoute, SegmentName};
+use std::collections::HashMap;
+use std::ffi::c_void;
+
 pub use mooncake_store_route::placement::ObjectRef;
 
 #[derive(Clone, Debug, Default)]
 pub struct ReadQueryResultCache {
-    entries: HashMap<ObjectKey, Option<ObjectRoute>>,
+    pub(super) entries: HashMap<ObjectKey, Option<ObjectRoute>>,
 }
 
 impl ReadQueryResultCache {

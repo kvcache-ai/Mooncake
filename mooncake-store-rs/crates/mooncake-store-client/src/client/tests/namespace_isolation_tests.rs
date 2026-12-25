@@ -30,11 +30,10 @@ use crate::{
     MooncakeCompatibilityFacade, MultiBufferPutRequest, ObjectRef, PutFromRequest, PutRequest,
 };
 
-mod harness {
-    include!("isolation_test_harness.rs");
-}
-
-use harness::{install_generous_quota_policy, install_tenant_quota_policy, IsolationCluster};
+use super::isolation_test_harness::{
+    default_isolation_storage_config, install_generous_quota_policy, install_tenant_quota_policy,
+    IsolationCluster,
+};
 
 #[test]
 fn single_put_request_preserves_namespace_qos_and_policy() {
@@ -97,7 +96,7 @@ fn metadata_only_routes_use_the_injected_store_in_the_bound_tenant() {
     .tenant("tenant-a")
     .segment_name("separate-stores-segment")
     .transport(Arc::new(TestTransport::new("separate-stores-segment")))
-    .local_memory(harness::default_isolation_storage_config())
+    .local_memory(default_isolation_storage_config())
     .build(test_future_expiry_ms())
     .unwrap();
     client.register_local_memory().unwrap();
@@ -185,7 +184,7 @@ fn embedded_client_accepts_a_metadata_backend_without_route_cas() {
         .tenant("tenant-a")
         .segment_name("embedded-only-segment")
         .transport(Arc::new(TestTransport::new("embedded-only-segment")))
-        .local_memory(harness::default_isolation_storage_config())
+        .local_memory(default_isolation_storage_config())
         .build(test_future_expiry_ms())
         .unwrap();
     client.register_local_memory().unwrap();
@@ -223,7 +222,7 @@ fn hard_isolated_client_rejects_cross_tenant_requests() {
         .tenant("tenant-a")
         .segment_name("tenant-bound-segment")
         .transport(transport)
-        .local_memory(harness::default_isolation_storage_config())
+        .local_memory(default_isolation_storage_config())
         .build(test_future_expiry_ms())
         .expect("tenant-bound client should build");
     client

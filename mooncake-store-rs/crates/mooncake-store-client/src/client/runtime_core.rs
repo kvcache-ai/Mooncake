@@ -1,3 +1,29 @@
+use super::helpers::{
+    compatibility_matches, now_ms, should_mark_runtime_suspect_after_allocator_error,
+};
+use super::membership_sync::refresh_live_client_cache;
+use super::publication::Publication;
+use super::state_core::{
+    cached_live_client_snapshot, PreferredSegmentSource, ReplicaPlacementCandidate,
+    ReplicaPlacementTarget, ReplicaWriteTarget, StorageRuntimeReservationRequest, WriteMode,
+};
+use super::types::{ObjectRef, ReplicationPolicy};
+use super::MooncakeCompatibilityFacade;
+use super::{
+    cold_tier, pending_publish_deadline_ms, remote, StoreClient, DEFAULT_PUT_WRITE_RETRY_LIMIT,
+    DEFAULT_REQUEST_TIMEOUT_CAP, DEFAULT_SUSPECT_RUNTIME_TTL,
+};
+use crate::observability::{registry, OperationTracker};
+use crate::placement::PlacementPlanner;
+use mooncake_store_core::{
+    ClientLease, ClientLifecycleState, ClientRuntimeId, HandoffPlan, ObjectKey, ObjectRoute,
+    ReplicaRoute, Result, SegmentAnnouncement, SegmentLifecycleState, SegmentName, StoreError,
+};
+use mooncake_store_route::placement::ResolvedReplicationPolicy;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tracing::{debug, info, info_span, warn};
+
 struct PreferredSegmentReservationContext<'a> {
     tenant: &'a str,
     key: &'a str,
@@ -17,7 +43,7 @@ impl StoreClient {
             .saturating_add(Duration::from_secs(5))
     }
 
-    fn pin_draining_lease_for_evacuation(&self) -> Result<()> {
+    pub(super) fn pin_draining_lease_for_evacuation(&self) -> Result<()> {
         mooncake_store_lifecycle::renew_draining_lease(
             &self.lifecycle_state,
             || self.lease(),
@@ -44,7 +70,7 @@ impl StoreClient {
         )
     }
 
-    fn reserve_local_pending(
+    pub(super) fn reserve_local_pending(
         &self,
         owner: &ClientRuntimeId,
         segment_name: Option<&SegmentName>,
@@ -78,7 +104,7 @@ impl StoreClient {
         }
     }
 
-    fn set_lifecycle_state(&self, next_state: ClientLifecycleState) {
+    pub(super) fn set_lifecycle_state(&self, next_state: ClientLifecycleState) {
         self.lifecycle_state.set(next_state);
     }
 
@@ -95,7 +121,7 @@ impl StoreClient {
         }
     }
 
-    fn complete_startup_activation_after_local_memory_registration(&self) -> Result<()> {
+    pub(super) fn complete_startup_activation_after_local_memory_registration(&self) -> Result<()> {
         self.startup_activation.complete(
             &self.lifecycle_state,
             || self.lease(),
@@ -369,7 +395,7 @@ impl StoreClient {
         Ok(Some(helper))
     }
 
-    fn default_replica_count(&self) -> usize {
+    pub(super) fn default_replica_count(&self) -> usize {
         let fallback = match &self.write_mode {
             WriteMode::LocalOnly => 1,
             WriteMode::Routed { replica_count, .. } => *replica_count,
@@ -377,7 +403,7 @@ impl StoreClient {
         ReplicationPolicy::default_replica_count(self.placement_policy.as_ref(), fallback)
     }
 
-    fn request_placement_planner(&self) -> PlacementPlanner {
+    pub(super) fn request_placement_planner(&self) -> PlacementPlanner {
         match &self.write_mode {
             WriteMode::LocalOnly => {
                 PlacementPlanner::from_registry(self.nodes.clone()).require_label("storage", "true")
@@ -386,7 +412,7 @@ impl StoreClient {
         }
     }
 
-    fn write_retry_limit(
+    pub(super) fn write_retry_limit(
         &self,
         policy: &ResolvedReplicationPolicy,
         ranked_candidate_count: usize,
@@ -409,7 +435,7 @@ impl StoreClient {
             .max(soft_candidate_count)
     }
 
-    fn live_clients_snapshot(&self, force_refresh: bool) -> Result<Vec<ClientLease>> {
+    pub(super) fn live_clients_snapshot(&self, force_refresh: bool) -> Result<Vec<ClientLease>> {
         if force_refresh {
             return refresh_live_client_cache(
                 &self.nodes,
@@ -428,7 +454,10 @@ impl StoreClient {
             .collect())
     }
 
-    fn available_compatible_live_clients(&self, force_refresh: bool) -> Result<Vec<ClientLease>> {
+    pub(super) fn available_compatible_live_clients(
+        &self,
+        force_refresh: bool,
+    ) -> Result<Vec<ClientLease>> {
         let leases = self.compatible_live_clients(force_refresh)?;
         Ok(self.suspect_runtime_cache.available_leases(leases))
     }
@@ -448,7 +477,7 @@ impl StoreClient {
             .as_millis() as u64
     }
 
-    fn mark_runtime_suspect(&self, runtime: &ClientRuntimeId, context: &'static str) {
+    pub(super) fn mark_runtime_suspect(&self, runtime: &ClientRuntimeId, context: &'static str) {
         if *runtime == self.lease.runtime {
             return;
         }
@@ -469,15 +498,18 @@ impl StoreClient {
         );
     }
 
-    fn runtime_is_suspect(&self, runtime: &ClientRuntimeId) -> bool {
+    pub(super) fn runtime_is_suspect(&self, runtime: &ClientRuntimeId) -> bool {
         self.suspect_runtime_cache.contains(runtime)
     }
 
-    fn suspect_runtime_snapshot(&self) -> BTreeSet<ClientRuntimeId> {
+    pub(super) fn suspect_runtime_snapshot(&self) -> BTreeSet<ClientRuntimeId> {
         self.suspect_runtime_cache.snapshot()
     }
 
-    fn readable_runtime_set(&self, force_refresh: bool) -> Result<BTreeSet<ClientRuntimeId>> {
+    pub(super) fn readable_runtime_set(
+        &self,
+        force_refresh: bool,
+    ) -> Result<BTreeSet<ClientRuntimeId>> {
         Ok(self
             .available_compatible_live_clients(force_refresh)?
             .into_iter()
@@ -502,7 +534,7 @@ impl StoreClient {
             .ok_or_else(|| StoreError::NotFound(format!("runtime {} is not available", runtime)))
     }
 
-    fn lookup_runtime_lease(&self, runtime: &ClientRuntimeId) -> Result<ClientLease> {
+    pub(super) fn lookup_runtime_lease(&self, runtime: &ClientRuntimeId) -> Result<ClientLease> {
         match self.lookup_runtime_lease_once(runtime, false) {
             Ok(lease) => Ok(lease),
             Err(StoreError::NotFound(_)) => self.lookup_runtime_lease_once(runtime, true),
@@ -521,7 +553,10 @@ impl StoreClient {
             .ok_or_else(|| StoreError::NotFound(format!("runtime {} is not available", runtime)))
     }
 
-    fn lookup_runtime_lease_for_release(&self, runtime: &ClientRuntimeId) -> Result<ClientLease> {
+    pub(super) fn lookup_runtime_lease_for_release(
+        &self,
+        runtime: &ClientRuntimeId,
+    ) -> Result<ClientLease> {
         match self.lookup_runtime_lease_for_release_once(runtime, false) {
             Ok(lease) => Ok(lease),
             Err(StoreError::NotFound(_)) => {
@@ -531,7 +566,7 @@ impl StoreClient {
         }
     }
 
-    fn transport_open_segment_name<'a>(
+    pub(super) fn transport_open_segment_name<'a>(
         segment_name: &'a SegmentName,
         transport_endpoint: Option<&'a str>,
     ) -> &'a str {
@@ -541,11 +576,14 @@ impl StoreClient {
             .unwrap_or(&segment_name.0)
     }
 
-    fn replica_transport_open_segment_name(&self, replica: &ReplicaRoute) -> Result<String> {
+    pub(super) fn replica_transport_open_segment_name(
+        &self,
+        replica: &ReplicaRoute,
+    ) -> Result<String> {
         self.remote_transport_open_segment_name(&replica.owner, &replica.segment_name)
     }
 
-    fn remote_transport_open_segment_name(
+    pub(super) fn remote_transport_open_segment_name(
         &self,
         owner: &ClientRuntimeId,
         segment_name: &SegmentName,
@@ -596,7 +634,7 @@ impl StoreClient {
         .to_string())
     }
 
-    fn local_transport_open_segment_name(&self, segment_name: &SegmentName) -> String {
+    pub(super) fn local_transport_open_segment_name(&self, segment_name: &SegmentName) -> String {
         self.local_transport_endpoint(segment_name)
             .unwrap_or_else(|| segment_name.0.clone())
     }
@@ -624,7 +662,7 @@ impl StoreClient {
         Ok(leases)
     }
 
-    fn lookup_runtime_leases(
+    pub(super) fn lookup_runtime_leases(
         &self,
         runtimes: impl IntoIterator<Item = ClientRuntimeId>,
     ) -> Result<BTreeMap<ClientRuntimeId, ClientLease>> {
@@ -691,7 +729,7 @@ impl StoreClient {
             }))
     }
 
-    fn reserve_segment_allocation(
+    pub(super) fn reserve_segment_allocation(
         &self,
         owner: &ClientRuntimeId,
         segment_name: Option<&SegmentName>,
@@ -707,7 +745,7 @@ impl StoreClient {
         )
     }
 
-    fn reserve_segment_allocation_with_protected_keys(
+    pub(super) fn reserve_segment_allocation_with_protected_keys(
         &self,
         owner: &ClientRuntimeId,
         segment_name: Option<&SegmentName>,
@@ -797,7 +835,7 @@ impl StoreClient {
         }
     }
 
-    fn resolve_replication_policy(
+    pub(super) fn resolve_replication_policy(
         &self,
         policy: Option<&ReplicationPolicy>,
     ) -> Result<ResolvedReplicationPolicy> {
@@ -808,7 +846,7 @@ impl StoreClient {
         )
     }
 
-    fn existing_snapshot_matches(
+    pub(super) fn existing_snapshot_matches(
         &self,
         route: &ObjectRoute,
         policy: &mooncake_store_core::ObjectStoragePolicy,
@@ -840,7 +878,7 @@ impl StoreClient {
             })
     }
 
-    fn can_prefer_local_storage_for_write_mode(&self) -> bool {
+    pub(super) fn can_prefer_local_storage_for_write_mode(&self) -> bool {
         if self.lifecycle_state() != ClientLifecycleState::Active {
             return false;
         }
@@ -858,7 +896,7 @@ impl StoreClient {
         }
     }
 
-    fn should_skip_candidate(&self, error: &StoreError, soft: bool) -> bool {
+    pub(super) fn should_skip_candidate(&self, error: &StoreError, soft: bool) -> bool {
         soft && matches!(
             error,
             StoreError::Allocator(_)
@@ -869,7 +907,7 @@ impl StoreClient {
         )
     }
 
-    fn reserve_candidate(
+    pub(super) fn reserve_candidate(
         &self,
         candidate: &ReplicaPlacementTarget,
         length_bytes: usize,
@@ -924,7 +962,7 @@ impl StoreClient {
             .expect("one reservation per request")
     }
 
-    fn reserve_replica_targets(
+    pub(super) fn reserve_replica_targets(
         &self,
         object: &ObjectRef<'_>,
         length_bytes: usize,
@@ -936,7 +974,7 @@ impl StoreClient {
         self.reserve_replica_targets_with_protected_keys(object, length_bytes, policy, &[])
     }
 
-    fn reserve_replica_targets_with_protected_keys(
+    pub(super) fn reserve_replica_targets_with_protected_keys(
         &self,
         object: &ObjectRef<'_>,
         length_bytes: usize,
@@ -1280,7 +1318,7 @@ impl StoreClient {
         Ok(last_backpressure)
     }
 
-    fn log_skipped_preferred_segment(
+    pub(super) fn log_skipped_preferred_segment(
         &self,
         tenant: &str,
         key: &str,
@@ -1313,7 +1351,7 @@ impl StoreClient {
         );
     }
 
-    fn preferred_segment_skip_reason(error: &StoreError) -> &'static str {
+    pub(super) fn preferred_segment_skip_reason(error: &StoreError) -> &'static str {
         match error {
             StoreError::NotFound(_) => "not_found",
             StoreError::InvalidState(_) => "owner_unavailable",
@@ -1323,7 +1361,10 @@ impl StoreClient {
         }
     }
 
-    fn lookup_preferred_segment(&self, segment_name: &SegmentName) -> Result<SegmentAnnouncement> {
+    pub(super) fn lookup_preferred_segment(
+        &self,
+        segment_name: &SegmentName,
+    ) -> Result<SegmentAnnouncement> {
         let live_clients = self.available_compatible_live_clients(false)?;
         for lease in live_clients
             .iter()

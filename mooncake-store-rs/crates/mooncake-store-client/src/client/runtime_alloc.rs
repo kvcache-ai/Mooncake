@@ -1,5 +1,26 @@
+use super::facade::AllocationLifecycleOwnerMode;
+use super::helpers::{now_ms, should_mark_runtime_suspect_after_allocator_error};
+use super::state_core::{
+    AllocationReleaseRequest, PendingReclaim, ReclaimMode, ReplicaWriteTarget,
+    StorageRuntimeReservationRequest,
+};
+use super::{
+    cold_tier, remote, ColdTierShutdownMode, StoreClient, DEFAULT_SEGMENT_PUBLISH_LEASE_TTL_MS,
+};
+use crate::memory::{LocalMemoryState, StorageExtentInfo};
+use crate::observability::registry;
+use crate::transport::{StoreTransport, StoreTransportFactory};
+use mooncake_store_core::{
+    ClientLease, ClientLifecycleState, ClientRuntimeId, ObjectKey, ObjectRoute, Result, RouteState,
+    SegmentLifecycleState, SegmentName, SegmentTargetChunk, StoreError,
+    TenantQuotaReservationRequest,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use tracing::{debug, info, warn};
+
 impl StoreClient {
-    fn replica_write_target(
+    pub(super) fn replica_write_target(
         &self,
         storage_runtime: &ClientRuntimeId,
         segment_name: &SegmentName,
@@ -70,7 +91,7 @@ impl StoreClient {
         ))
     }
 
-    fn resolve_reserved_replica_write_target(
+    pub(super) fn resolve_reserved_replica_write_target(
         &self,
         storage_runtime: &ClientRuntimeId,
         reservation: mooncake_store_core::SegmentReservation,
@@ -84,14 +105,14 @@ impl StoreClient {
         }
     }
 
-    fn release_unresolved_reservation(
+    pub(super) fn release_unresolved_reservation(
         &self,
         reservation: &mooncake_store_core::SegmentReservation,
     ) {
         self.release_reservation_or_enqueue(reservation, "replica_target_lookup_failed");
     }
 
-    fn release_reservations_or_enqueue(
+    pub(super) fn release_reservations_or_enqueue(
         &self,
         reservations: &[mooncake_store_core::SegmentReservation],
         reason: &str,
@@ -115,7 +136,7 @@ impl StoreClient {
         }
     }
 
-    fn handle_route_publish_error(
+    pub(super) fn handle_route_publish_error(
         &self,
         error: &StoreError,
         reservations: &[mooncake_store_core::SegmentReservation],
@@ -172,7 +193,7 @@ impl StoreClient {
         );
     }
 
-    fn release_allocation_requests_or_enqueue(
+    pub(super) fn release_allocation_requests_or_enqueue(
         &self,
         releases: &[AllocationReleaseRequest],
         reason: &str,
@@ -230,7 +251,7 @@ impl StoreClient {
         }
     }
 
-    fn enqueue_unresolved_reservation_reclaim(&self, release: AllocationReleaseRequest) {
+    pub(super) fn enqueue_unresolved_reservation_reclaim(&self, release: AllocationReleaseRequest) {
         let qos_tier = mooncake_store_core::DEFAULT_QOS_TIER.to_string();
         self.state.lock().enqueue_pending_reclaim(PendingReclaim {
             due_at_ms: now_ms(),
@@ -247,7 +268,7 @@ impl StoreClient {
         });
     }
 
-    fn reserve_specific_segment(
+    pub(super) fn reserve_specific_segment(
         &self,
         storage_runtime: &ClientRuntimeId,
         segment_name: &SegmentName,
@@ -264,14 +285,14 @@ impl StoreClient {
     }
 
     #[cfg(test)]
-    fn reserve_storage_runtime_segments_batch(
+    pub(super) fn reserve_storage_runtime_segments_batch(
         &self,
         requests: &[StorageRuntimeReservationRequest],
     ) -> Result<Vec<Result<(ReplicaWriteTarget, mooncake_store_core::SegmentReservation)>>> {
         self.reserve_storage_runtime_segments_batch_for_create(requests, &[])
     }
 
-    fn reserve_storage_runtime_segments_batch_for_create(
+    pub(super) fn reserve_storage_runtime_segments_batch_for_create(
         &self,
         requests: &[StorageRuntimeReservationRequest],
         protected_keys: &[ObjectKey],
@@ -434,7 +455,7 @@ impl StoreClient {
             .collect()
     }
 
-    fn release_segment_allocations_batch(
+    pub(super) fn release_segment_allocations_batch(
         &self,
         requests: &[AllocationReleaseRequest],
     ) -> Result<()> {
@@ -795,7 +816,7 @@ impl StoreClient {
         result
     }
 
-    fn flush_due_reclaims_best_effort(&self) {
+    pub(super) fn flush_due_reclaims_best_effort(&self) {
         if let Err(error) = self.flush_due_reclaims() {
             debug!(
                 runtime = %self.lease.runtime,
@@ -814,7 +835,7 @@ impl StoreClient {
         }
     }
 
-    fn flush_all_reclaims(&self) -> Result<()> {
+    pub(super) fn flush_all_reclaims(&self) -> Result<()> {
         let pending = {
             let mut state = self.state.lock();
             std::mem::take(&mut state.pending_reclaims)
@@ -826,7 +847,7 @@ impl StoreClient {
         result
     }
 
-    fn flush_all_reclaims_preserve_cold_tier(&self) -> Result<()> {
+    pub(super) fn flush_all_reclaims_preserve_cold_tier(&self) -> Result<()> {
         let pending = {
             let mut state = self.state.lock();
             std::mem::take(&mut state.pending_reclaims)
@@ -843,7 +864,7 @@ impl StoreClient {
         result
     }
 
-    fn schedule_route_reclaim(&self, route: &ObjectRoute) -> Result<()> {
+    pub(super) fn schedule_route_reclaim(&self, route: &ObjectRoute) -> Result<()> {
         self.storage_owner.untrack_route(route);
         let grace_ms = self.local_memory.reclaim_grace_ms;
         if grace_ms == 0 {
@@ -855,7 +876,7 @@ impl StoreClient {
         Ok(())
     }
 
-    fn pending_reclaims_for_route(
+    pub(super) fn pending_reclaims_for_route(
         &self,
         route: &ObjectRoute,
         due_at_ms: u64,
@@ -1068,7 +1089,7 @@ impl StoreClient {
         }
     }
 
-    fn reclaim_route(&self, route: &ObjectRoute, mode: ReclaimMode) -> Result<()> {
+    pub(super) fn reclaim_route(&self, route: &ObjectRoute, mode: ReclaimMode) -> Result<()> {
         match mode {
             ReclaimMode::Scheduled | ReclaimMode::Immediate => {
                 self.schedule_reclaim_after_logical_remove(route);
@@ -1078,19 +1099,19 @@ impl StoreClient {
         }
     }
 
-    fn transport(&self) -> Result<&dyn StoreTransport> {
+    pub(super) fn transport(&self) -> Result<&dyn StoreTransport> {
         self.transport
             .as_deref()
             .ok_or_else(|| StoreError::Unsupported("transport is not configured".to_string()))
     }
 
-    fn transport_factory(&self) -> Result<&dyn StoreTransportFactory> {
+    pub(super) fn transport_factory(&self) -> Result<&dyn StoreTransportFactory> {
         self.transport_factory.as_deref().ok_or_else(|| {
             StoreError::Unsupported("transport factory is not configured".to_string())
         })
     }
 
-    fn storage_segment_plans(
+    pub(super) fn storage_segment_plans(
         &self,
         storage_bytes: usize,
     ) -> Result<Vec<crate::memory::LocalRegionPlan>> {
@@ -1102,7 +1123,7 @@ impl StoreClient {
         config.storage_region_plans(None)
     }
 
-    fn ensure_local_memory(&self) -> Result<()> {
+    pub(super) fn ensure_local_memory(&self) -> Result<()> {
         if self.state.lock().memory.is_some() {
             return Ok(());
         }
@@ -1252,7 +1273,7 @@ impl StoreClient {
         Ok(())
     }
 
-    fn scoped_key(&self, tenant: &str, key: &str) -> ObjectKey {
+    pub(super) fn scoped_key(&self, tenant: &str, key: &str) -> ObjectKey {
         mooncake_store_core::scoped_object_key(tenant, key)
     }
 
@@ -1276,7 +1297,7 @@ impl StoreClient {
         self.nodes.publish_segment(&announcement)
     }
 
-    fn local_transport_endpoint(&self, segment_name: &SegmentName) -> Option<String> {
+    pub(super) fn local_transport_endpoint(&self, segment_name: &SegmentName) -> Option<String> {
         let transport = {
             let state = self.state.lock();
             state.local_transports.get(&segment_name.0).cloned()
@@ -1288,7 +1309,10 @@ impl StoreClient {
             .filter(|endpoint| !endpoint.is_empty() && endpoint != &segment_name.0)
     }
 
-    fn local_transport_segment_descriptor(&self, segment_name: &SegmentName) -> Option<String> {
+    pub(super) fn local_transport_segment_descriptor(
+        &self,
+        segment_name: &SegmentName,
+    ) -> Option<String> {
         let transport = {
             let state = self.state.lock();
             state.local_transports.get(&segment_name.0).cloned()
@@ -1327,7 +1351,7 @@ impl StoreClient {
         Ok(())
     }
 
-    fn reserve_storage_runtime_segment(
+    pub(super) fn reserve_storage_runtime_segment(
         &self,
         storage_runtime: &ClientRuntimeId,
         length_bytes: usize,
@@ -1361,7 +1385,7 @@ impl StoreClient {
     }
 }
 
-fn run_bounded_parallel_jobs<Input, Output, F>(
+pub(super) fn run_bounded_parallel_jobs<Input, Output, F>(
     jobs: Vec<Input>,
     max_parallelism: usize,
     worker: F,
