@@ -1716,6 +1716,11 @@ else:
 #### batch_is_exist()
 Check existence of multiple objects in a single batch operation.
 
+Calls on the same RealClient (including requests from its DummyClients) can
+share an in-flight existence lookup for the same key. Replica-descriptor
+queries share a separate in-flight lookup, because the existence RPC grants a
+lease without returning replica descriptors. Completed results are not cached.
+
 ```python
 def batch_is_exist(self, keys: List[str]) -> List[int]
 ```
