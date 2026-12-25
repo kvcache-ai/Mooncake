@@ -7,8 +7,11 @@
 #include <boost/functional/hash.hpp>
 #include <future>
 #include <list>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -401,6 +404,16 @@ class RealClient : public PyClient {
             GUARDED_BY(mutex_) = nullptr;
     };
 
+    struct DirectRegistration;
+
+    ClientServiceImpl::ColdDestination resolve_direct_cold_destination(
+        ClientServiceImpl& service, std::span<const Slice> capacities);
+    std::vector<tl::expected<int64_t, ErrorCode>> batch_get_direct(
+        ClientServiceImpl& service, const std::vector<std::string>& keys,
+        const std::vector<std::vector<void*>>& all_buffers,
+        const std::vector<std::vector<size_t>>& all_sizes,
+        const std::optional<ReadConfig>& config);
+
     // boost lockfree queue requires trivial assignment operator
     struct PodUUID {
         uint64_t first_;
@@ -443,7 +456,8 @@ class RealClient : public PyClient {
     std::vector<tl::expected<int64_t, ErrorCode>> batch_get_into_internal(
         const std::vector<std::string>& keys, const std::vector<void*>& buffers,
         const std::vector<size_t>& sizes,
-        const std::optional<ReadConfig>& config = std::nullopt);
+        const std::optional<ReadConfig>& config = std::nullopt,
+        bool translated_shm = false);
 
     std::vector<tl::expected<int64_t, ErrorCode>>
     batch_get_into_multi_buffers_internal(
@@ -490,7 +504,8 @@ class RealClient : public PyClient {
         const std::string& key,
         std::shared_ptr<ClientBufferAllocator> client_buffer_allocator =
             nullptr,
-        const std::optional<ReadConfig>& config = std::nullopt);
+        const std::optional<ReadConfig>& config = std::nullopt,
+        bool dummy_allocator = false);
 
     std::vector<std::shared_ptr<BufferHandle>> batch_get_buffer_internal(
         const std::vector<std::string>& keys,
@@ -527,6 +542,13 @@ class RealClient : public PyClient {
 
    private:
     std::string protocol_;
+
+    // Serialize direct TE registration mutations. Cold readers only use the
+    // index for capture and never hold either global mutex during the copy.
+    std::mutex direct_registration_update_mutex_;
+    std::mutex direct_registrations_mutex_;
+    std::map<uintptr_t, std::shared_ptr<DirectRegistration>>
+        direct_registrations_;
 
     // Serialize competing registrations without blocking readers during mmap.
     Mutex shm_registration_mutex_;

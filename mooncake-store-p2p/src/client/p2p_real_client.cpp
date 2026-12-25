@@ -735,8 +735,8 @@ tl::expected<void, ErrorCode> RealClient::map_shm_internal(
         new_allocator = std::move(*allocator);
     }
 
-    auto registration = (*service)->RegisterSharedHostBuffer(
-        shm_buffer, shm_size, requested_size, kWildcardLocation);
+    auto registration = (*service)->RegisterTransferBuffer(shm_buffer, shm_size,
+                                                           kWildcardLocation);
     if (!registration) {
         LOG(ERROR) << "Failed to register SHM: " << registration.error();
         if (munmap(shm_buffer, shm_size) != 0) {
@@ -967,6 +967,19 @@ void* RealClient::MappedShm::translate(uint64_t address, size_t size) const {
 // Buffer registration
 // ============================================================================
 
+struct RealClient::DirectRegistration {
+    DirectRegistration(Slice range,
+                       std::shared_ptr<ShmHelper::ShmSegment> mapping)
+        : range(range), mapping(std::move(mapping)) {}
+
+    const Slice range;
+    const std::shared_ptr<ShmHelper::ShmSegment> mapping;
+    // Published after TE registration. Unregister revokes it under the
+    // exclusive copy lock; readers recheck after taking the shared lock.
+    std::atomic<bool> active{false};
+    std::shared_mutex copy_mutex;
+};
+
 int RealClient::register_buffer(void* buffer, size_t size) {
     return to_py_ret(register_buffer_internal(buffer, size));
 }
@@ -978,36 +991,61 @@ tl::expected<void, ErrorCode> RealClient::register_buffer_internal(
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return tl::unexpected(service.error());
     }
-    size_t registration_size = size;
+    const auto address = reinterpret_cast<uintptr_t>(buffer);
+    if (!buffer || size == 0 || size > UINTPTR_MAX - address) {
+        LOG(ERROR) << "Invalid direct registration, buffer=" << buffer
+                   << ", size=" << size;
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+
     auto shm = ShmHelper::getInstance()->get_mapping_for_registration(buffer);
+    auto mapping_guard = ShmHelper::pin_mapping(shm);
+    std::lock_guard update_lock(direct_registration_update_mutex_);
+    const bool kvcs_enabled = (*service)->IsKvcsEnabled();
+    size_t registration_size = size;
     if (shm) {
-        const bool at_base = buffer == shm->base_addr;
-        size_t available = shm->requested_size;
-        if (!at_base) {
-            // A caller may register a view starting inside the allocation.
-            const auto offset = reinterpret_cast<uintptr_t>(buffer) -
-                                reinterpret_cast<uintptr_t>(shm->base_addr);
-            if (offset >= shm->requested_size) {
-                LOG(ERROR) << "Registration starts in SHM padding, offset="
-                           << offset
-                           << ", requested_size=" << shm->requested_size;
-                return tl::unexpected(ErrorCode::INVALID_PARAMS);
-            }
-            available -= offset;
-        }
-        if (size > available) {
-            LOG(ERROR) << "Registration exceeds SHM bounds, buffer=" << buffer
-                       << ", size=" << size << ", available=" << available;
+        if (!mapping_guard ||
+            !ClientServiceImpl::ContainsSlice(
+                {shm->base_addr, shm->requested_size}, {buffer, size})) {
+            LOG(ERROR) << "Direct registration outside active SHM, buffer="
+                       << buffer << ", size=" << size;
             return tl::unexpected(ErrorCode::INVALID_PARAMS);
         }
-        // Widen only the TE registration for a nonempty HugeTLB base request.
-        if (at_base && shm->is_hugetlb && size > 0) {
+        // TE can register the full HugeTLB mapping; the cold copy cannot.
+        if (buffer == shm->base_addr && shm->is_hugetlb) {
             registration_size = shm->size;
+        }
+    } else if (kvcs_enabled) {
+        LOG_EVERY_N(ERROR, 100)
+            << "KVCS direct registration requires ShmHelper memory, buffer="
+            << buffer << ", size=" << size;
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+
+    std::shared_ptr<DirectRegistration> registration;
+    if (kvcs_enabled) {
+        try {
+            std::lock_guard lock(direct_registrations_mutex_);
+            if (!direct_registrations_.contains(address)) {
+                registration = std::make_shared<DirectRegistration>(
+                    Slice{buffer, size}, shm);
+                direct_registrations_.emplace(address, registration);
+            }
+        } catch (const std::exception& e) {
+            LOG(ERROR) << "Failed to prepare direct SHM registration for "
+                       << buffer << ": " << e.what();
+            return tl::unexpected(ErrorCode::INTERNAL_ERROR);
         }
     }
     auto result = (*service)->RegisterTransferBuffer(buffer, registration_size,
                                                      kWildcardLocation);
-    if (!result) {
+    if (result) {
+        if (registration) registration->active.store(true);
+    } else {
+        if (registration) {
+            std::lock_guard lock(direct_registrations_mutex_);
+            direct_registrations_.erase(address);
+        }
         LOG(ERROR) << "register_buffer_internal failed"
                    << ", error=" << result.error();
     }
@@ -1025,11 +1063,35 @@ tl::expected<void, ErrorCode> RealClient::unregister_buffer_internal(
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return tl::unexpected(service.error());
     }
+    const auto address = reinterpret_cast<uintptr_t>(buffer);
+    const auto lookup = [&]() -> std::shared_ptr<DirectRegistration> {
+        std::lock_guard lock(direct_registrations_mutex_);
+        auto it = direct_registrations_.find(address);
+        return it == direct_registrations_.end() ? nullptr : it->second;
+    };
+    std::shared_ptr<DirectRegistration> registration;
+    std::unique_lock<std::shared_mutex> copy_lock;
+    std::unique_lock update_lock(direct_registration_update_mutex_);
+    registration = lookup();
+    if (registration) {
+        // Wait for this registration's copies without blocking other updates.
+        update_lock.unlock();
+        copy_lock = std::unique_lock(registration->copy_mutex);
+        update_lock.lock();
+        if (lookup() != registration) {
+            return {};  // Another unregister removed this identity.
+        }
+        registration->active.store(false);
+    }
     auto unregister_result = (*service)->unregisterLocalMemory(buffer, true);
     if (!unregister_result) {
         LOG(ERROR) << "Unregister buffer failed with error: "
                    << toString(unregister_result.error());
         return tl::unexpected(unregister_result.error());
+    }
+    if (registration) {
+        std::lock_guard lock(direct_registrations_mutex_);
+        direct_registrations_.erase(address);
     }
     return {};
 }
@@ -1522,7 +1584,8 @@ RealClient::get_buffer_info_dummy_helper(
     }
 
     auto buffer_handle =
-        get_buffer_internal(key, context.client_buffer_allocator_, config);
+        get_buffer_internal(key, context.client_buffer_allocator_, config,
+                            /*dummy_allocator=*/true);
     if (!buffer_handle) {
         LOG(ERROR) << "Failed to get buffer for key: " << key;
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
@@ -1550,14 +1613,14 @@ RealClient::get_buffer_info_dummy_helper(
 std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
     const std::string& key,
     std::shared_ptr<ClientBufferAllocator> client_buffer_allocator,
-    const std::optional<ReadConfig>& config) {
+    const std::optional<ReadConfig>& config, bool dummy_allocator) {
     auto service = GetService();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
         return nullptr;
     }
-    auto result =
-        (*service)->Get(key, config, std::move(client_buffer_allocator));
+    auto result = std::move((*service)->BatchGetAllocated(
+        {key}, config, std::move(client_buffer_allocator), dummy_allocator)[0]);
     if (!result) {
         if (result.error() != ErrorCode::OBJECT_NOT_FOUND) {
             LOG_EVERY_N(ERROR, 100)
@@ -1616,6 +1679,85 @@ RealClient::batch_get_buffer_internal(const std::vector<std::string>& keys,
 // Reads into registered buffers
 // ============================================================================
 
+ClientServiceImpl::ColdDestination RealClient::resolve_direct_cold_destination(
+    ClientServiceImpl& service, std::span<const Slice> capacities) {
+    std::vector<std::shared_ptr<DirectRegistration>> captured;
+    {
+        std::unique_lock lock(direct_registrations_mutex_, std::defer_lock);
+        bool first = true;
+        for (const auto& capacity : capacities) {
+            if (capacity.size == 0) continue;
+            const Slice byte{capacity.ptr, 1};
+            if (!service.IsLocalBuffer(byte)) {
+                if (!lock.owns_lock()) lock.lock();
+                auto it = direct_registrations_.upper_bound(
+                    reinterpret_cast<uintptr_t>(byte.ptr));
+                if (it != direct_registrations_.begin() &&
+                    (--it)->second->active.load() &&
+                    ClientServiceImpl::ContainsSlice(it->second->range, byte)) {
+                    captured.push_back(it->second);
+                } else if (first) {
+                    return {};  // Don't fetch into an unknown first
+                                // destination.
+                }
+            }
+            first = false;
+        }
+        if (first) return {};
+    }
+
+    return [&service, captured = std::move(captured)](
+               std::span<const Slice> slices,
+               const ClientServiceImpl::ColdCopy& copy) {
+        std::vector<std::shared_ptr<DirectRegistration>> registrations;
+        for (const auto& slice : slices) {
+            if (service.IsLocalBuffer(slice)) continue;
+            auto it = std::find_if(
+                captured.begin(), captured.end(), [&](const auto& reg) {
+                    return ClientServiceImpl::ContainsSlice(reg->range, slice);
+                });
+            if (it == captured.end()) return false;
+            registrations.push_back(*it);
+        }
+        // These are the identities captured before the KVCS read, not a fresh
+        // lookup by address. Pin each once, in order, and only for the copy.
+        std::sort(registrations.begin(), registrations.end());
+        registrations.erase(
+            std::unique(registrations.begin(), registrations.end()),
+            registrations.end());
+        std::vector<std::shared_lock<std::shared_mutex>> registration_guards;
+        std::vector<std::shared_ptr<ShmHelper::ShmSegment>> mappings;
+        for (const auto& reg : registrations) {
+            registration_guards.emplace_back(reg->copy_mutex);
+            if (!reg->active.load()) return false;
+            mappings.push_back(reg->mapping);
+        }
+        std::sort(mappings.begin(), mappings.end());
+        mappings.erase(std::unique(mappings.begin(), mappings.end()),
+                       mappings.end());
+        std::vector<std::shared_lock<std::shared_mutex>> mapping_guards;
+        for (const auto& mapping : mappings) {
+            auto guard = ShmHelper::pin_mapping(mapping);
+            if (!guard) return false;
+            mapping_guards.push_back(std::move(guard));
+        }
+        copy();
+        return true;
+    };
+}
+
+std::vector<tl::expected<int64_t, ErrorCode>> RealClient::batch_get_direct(
+    ClientServiceImpl& service, const std::vector<std::string>& keys,
+    const std::vector<std::vector<void*>>& all_buffers,
+    const std::vector<std::vector<size_t>>& all_sizes,
+    const std::optional<ReadConfig>& config) {
+    return service.BatchGetInto(keys, all_buffers, all_sizes, config,
+                                [&](std::span<const Slice> capacities) {
+                                    return resolve_direct_cold_destination(
+                                        service, capacities);
+                                });
+}
+
 int64_t RealClient::get_into(const std::string& key, void* buffer, size_t size,
                              const std::optional<ReadConfig>& config) {
     return to_py_ret(get_into_internal(key, buffer, size, config));
@@ -1632,7 +1774,8 @@ tl::expected<int64_t, ErrorCode> RealClient::get_into_internal(
         return tl::unexpected(service.error());
     }
 
-    auto result = (*service)->Get(key, {buffer}, {size}, config);
+    auto result = std::move(
+        batch_get_direct(**service, {key}, {{buffer}}, {{size}}, config)[0]);
     if (!result && result.error() != ErrorCode::OBJECT_NOT_FOUND) {
         LOG_EVERY_N(ERROR, 100)
             << "Get failed, key=" << key << ", error=" << result.error();
@@ -1688,14 +1831,16 @@ RealClient::batch_get_into_dummy_helper(
         return std::vector<tl::expected<int64_t, ErrorCode>>(
             keys.size(), tl::unexpected(buffers.error()));
     }
-    return batch_get_into_internal(keys, *buffers, sizes, config);
+    return batch_get_into_internal(keys, *buffers, sizes, config,
+                                   /*translated_shm=*/true);
 }
 
 std::vector<tl::expected<int64_t, ErrorCode>>
 RealClient::batch_get_into_internal(const std::vector<std::string>& keys,
                                     const std::vector<void*>& buffers,
                                     const std::vector<size_t>& sizes,
-                                    const std::optional<ReadConfig>& config) {
+                                    const std::optional<ReadConfig>& config,
+                                    bool translated_shm) {
     // Validate preconditions
     auto service = GetService();
     if (!service) {
@@ -1722,7 +1867,12 @@ RealClient::batch_get_into_internal(const std::vector<std::string>& keys,
         all_buffers[i] = {buffers[i]};
         all_sizes[i] = {sizes[i]};
     }
-    auto results = (*service)->BatchGet(keys, all_buffers, all_sizes, config);
+    auto results =
+        translated_shm
+            ? (*service)->BatchGetInto(
+                  keys, all_buffers, all_sizes, config,
+                  ClientServiceImpl::TranslatedColdDestination)
+            : batch_get_direct(**service, keys, all_buffers, all_sizes, config);
     for (size_t i = 0; i < results.size(); ++i) {
         if (!results[i] && results[i].error() != ErrorCode::OBJECT_NOT_FOUND) {
             LOG_EVERY_N(ERROR, 100)
@@ -1760,7 +1910,8 @@ RealClient::batch_get_into_multi_buffers_internal(
     const std::vector<std::string>& keys,
     const std::vector<std::vector<void*>>& all_buffers,
     const std::vector<std::vector<size_t>>& all_sizes,
-    bool prefer_alloc_in_same_node, const std::optional<ReadConfig>& config) {
+    bool /*prefer_alloc_in_same_node*/,
+    const std::optional<ReadConfig>& config) {
     // Validate preconditions
     auto service = GetService();
     if (!service) {
@@ -1781,8 +1932,8 @@ RealClient::batch_get_into_multi_buffers_internal(
         return {};
     }
 
-    auto results = (*service)->BatchGet(keys, all_buffers, all_sizes, config,
-                                        prefer_alloc_in_same_node);
+    auto results =
+        batch_get_direct(**service, keys, all_buffers, all_sizes, config);
     for (size_t i = 0; i < results.size(); ++i) {
         if (!results[i] && results[i].error() != ErrorCode::OBJECT_NOT_FOUND) {
             LOG_EVERY_N(ERROR, 100)

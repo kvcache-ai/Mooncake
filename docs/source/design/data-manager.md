@@ -269,7 +269,10 @@ Set `kvcs_enabled` in the Real Peer's startup configuration to opt in; it
 is off by default. For example, set `MC_RUNTIME_CONFIG` to
 `{"kvcs_enabled":true}` or add that member to the existing Peer configuration.
 Change the configuration and restart the Real Peer to enable or disable KVCS.
-`GET /kvcs/config` reports the effective state. The Master requires no KVCS
+`GET /kvcs/config` reports the effective state as `{"enabled": ...}`.
+`GET /config` returns only the live read and write configuration, which can be
+posted back to `/config/update`. Including `kvcs_enabled` in that update is
+rejected, even if its value is unchanged. The Master requires no KVCS
 configuration or additional RPCs. Dummy clients keep their existing interface.
 
 All participating Peers use the same backend and `MOONCAKE_KVCS_NAMESPACE`
@@ -312,8 +315,10 @@ for the committed block. Inline event delivery, saturation, expiration, or an
 unavailable source may drop cold work. The background stage checks the original
 identity and `BlockId`, reads the committed Host snapshot into owned memory,
 releases the snapshot, and submits SDK I/O. Migration and replication commits
-are not cold write sources. Cold reads into caller memory still require a known
-Host destination.
+are not cold write sources. Cold copy-back supports only CPU-accessible
+memory. Dummy reads reuse the client's validated shared-memory mapping. With
+KVCS enabled, direct RealClient registration requires a live `ShmHelper`
+allocation; only the registered subrange is eligible for cold copy-back.
 
 The physical root is `mc1:<hex namespace>.p2p-v2-<hex SHA-256(logical key)>`,
 using lowercase hex and hashing the logical key bytes. Cold keys are nonempty
@@ -354,17 +359,19 @@ same cold operation and ordered list of valid keys can share a queued or active
 job and its remaining deadline. The Peer does not retain completed results for
 later requests. New cold reads are rejected while the active read is past its
 deadline but has not finished. Queue-only read timeouts and these rejections
-do not count against the circuit. If a recovery read has started driver I/O
-and exceeds its deadline, a new recovery attempt can run after cooldown even
-if that read is still draining. Its late completion cannot change the circuit.
+do not count against any circuit. Query, GET and PUT track failures and
+recovery separately at the driver boundary. A successful Query does not reset
+a failing GET or PUT, and an Exists that needs only Query can still succeed
+when GET is open. An expired in-flight operation cannot change circuit state
+when it completes later.
 The Peer bounds owned read and write payloads separately at 128 MiB each,
 including late operations and read results held by callers. The write worker
 groups up to 32 logical objects or
 64 MiB per batch. A write batch is reported as timed out after 30 seconds even
 if the SDK has not returned. New cold writes are dropped until that batch drains;
 its buffers remain owned by the worker, and ordinary writes still proceed.
-After sustained failures, either a read or a write can make
-one recovery attempt after a cooldown, without changing the startup switch.
+After sustained failures, the affected operation allows one recovery attempt
+after its cooldown, subject to the same worker and buffer limits.
 
 Stopping the Real Peer wakes waiting cold reads and stops local staging
 without waiting for a stuck SDK call. The in-flight SDK domain owns the client,
@@ -375,17 +382,18 @@ reflect the SDK's reported result. When supplied, SDK error codes are logged
 with the operation to help distinguish timeout, connection, and backend errors.
 The Peer never deletes cold objects on Query failure or a miss.
 
-Use the Real Peer's `/metrics` endpoint to track cold write coverage and drop
+KVCS metrics follow `enable_client_metric_collection` (on by default). Turning
+it off skips cold peer and SDK measurements without changing budgets, deadlines
+or circuit behavior. Use the Real Peer's `/metrics` endpoint to track cold write coverage and drop
 reasons, queue depth, and outstanding bytes. Read outcome counters distinguish
 data GET from metadata lookup. `p2p_kvcs_cold_read_joined_total` counts callers
 that share a queued or active cold job; timeouts are counted once per job.
 `p2p_kvcs_cold_read_rejected_by_reason_total` distinguishes full queues,
 oversized key lists, and an expired active read (`active_read_timeout`), all
 counted once per rejected job, from a full staging buffer, counted once per
-rejected allocation. `p2p_kvcs_cold_read_copy_lock_wait_ns` and
-`p2p_kvcs_cold_read_copy_memcpy_ns` are histograms for successful cold object
-copies: wait time to acquire the final Host buffer lock and time spent copying
-all slices, respectively. Neither includes SDK I/O or Host range validation.
+rejected allocation. `p2p_kvcs_cold_read_copy_memcpy_ns` measures the time
+spent copying all slices of a successful cold read, excluding SDK I/O and Host
+range validation.
 I/O counters report physical items, completed payload bytes, errors, and
 elapsed time at the driver boundary, not individual native SDK batch latencies.
 

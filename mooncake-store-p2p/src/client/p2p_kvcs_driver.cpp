@@ -702,6 +702,8 @@ class NativeDriver final : public P2PKvcsDriver {
                 part.result = ErrorCode::OPERATION_TIMEOUT;
             } else if (Clock::now() >= deadline) {
                 continue;
+            } else if (status == 0 || status == -ENOENT) {
+                part.result = ErrorCode::OBJECT_NOT_FOUND;
             } else if (status == static_cast<int>(part.size) &&
                        lengths[i] == part.size) {
                 if (scratch[i]) CopyPart(part, scratch[i].get(), true);

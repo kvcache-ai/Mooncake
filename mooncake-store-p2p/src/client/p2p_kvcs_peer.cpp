@@ -217,7 +217,7 @@ struct ColdMetrics final : P2PKvcsDriver::LatencyObserver {
     Counter stage_queue{0}, stage_inflight{0}, write_queue{0},
         write_inflight{0};
     Counter read_queue{0}, read_inflight{0};
-    Counter read_buffer_bytes{0}, write_buffer_bytes{0};
+    Counter write_buffer_bytes{0};
     ReadMetrics data_read, lookup;
     Counter read_timeouts{0}, read_joined{0};
     Counter read_queue_rejected{0}, read_buffer_rejected{0},
@@ -228,10 +228,6 @@ struct ColdMetrics final : P2PKvcsDriver::LatencyObserver {
         100,     250,      500,      1000,     2500,     5000,    10000,
         25000,   50000,    100000,   250000,   500000,   1000000, 2500000,
         5000000, 10000000, 25000000, 50000000, 100000000};
-    ylt::metric::histogram_t read_copy_lock_wait{
-        "p2p_kvcs_cold_read_copy_lock_wait_ns",
-        "Time waiting for the cold read copy lock in nanoseconds",
-        kCopyBucketsNs};
     ylt::metric::histogram_t read_copy_memcpy{
         "p2p_kvcs_cold_read_copy_memcpy_ns",
         "Time copying a cold object into its Host destination in nanoseconds",
@@ -286,7 +282,7 @@ struct ColdMetrics final : P2PKvcsDriver::LatencyObserver {
         drops[static_cast<size_t>(reason)] += count;
     }
 
-    std::string Text() {
+    std::string Text(size_t read_buffer_bytes) {
         std::ostringstream out;
         const auto emit = [&](std::string_view name, uint64_t value) {
             out << "p2p_kvcs_cold_" << name << ' ' << value << '\n';
@@ -354,7 +350,6 @@ struct ColdMetrics final : P2PKvcsDriver::LatencyObserver {
         io("put", put);
         io("query", query);
         auto text = out.str();
-        read_copy_lock_wait.serialize(text);
         read_copy_memcpy.serialize(text);
         read_phases.serialize(text);
         driver_phases.serialize(text);
@@ -363,13 +358,15 @@ struct ColdMetrics final : P2PKvcsDriver::LatencyObserver {
 };
 
 struct ReadLatencySample {
-    ColdMetrics& metrics;
+    ColdMetrics* metrics;
     ReadPurpose purpose;
     Deadline start;
 
     ~ReadLatencySample() {
-        metrics.ObserveRead(purpose, ReadPhase::kTotal,
-                            ColdClock::now() - start);
+        if (metrics) {
+            metrics->ObserveRead(purpose, ReadPhase::kTotal,
+                                 ColdClock::now() - start);
+        }
     }
 };
 
@@ -382,18 +379,19 @@ bool BackendError(ErrorCode status) {
 
 struct ReadStorage {
     struct Charge {
-        std::shared_ptr<ColdMetrics> metrics;
+        // Returned and SDK-owned buffers can outlive their runtime.
+        std::shared_ptr<std::atomic<size_t>> used;
         size_t size;
-        Charge(std::shared_ptr<ColdMetrics> metrics, size_t size)
-            : metrics(std::move(metrics)), size(size) {
-            this->metrics->read_buffer_bytes += size;
+        Charge(std::shared_ptr<std::atomic<size_t>> used, size_t size)
+            : used(std::move(used)), size(size) {
+            *this->used += size;
         }
-        ~Charge() { metrics->read_buffer_bytes -= size; }
+        ~Charge() { *used -= size; }
     } charge;
     Bytes bytes;
 
-    ReadStorage(const std::shared_ptr<ColdMetrics>& metrics, size_t size)
-        : charge(metrics, size), bytes(size) {}
+    ReadStorage(const std::shared_ptr<std::atomic<size_t>>& used, size_t size)
+        : charge(used, size), bytes(size) {}
 };
 
 struct ColdItem {
@@ -406,6 +404,24 @@ struct ReadReply {
     ErrorCode error = ErrorCode::OK;
 };
 
+enum class IoOp { kQuery, kGet, kPut, kCount };
+enum class IoOutcome { kNone, kHealthy, kFailed };
+
+constexpr size_t IoIndex(IoOp op) { return static_cast<size_t>(op); }
+
+struct IoAttempt {
+    size_t epoch;
+    bool trial;
+    IoOutcome outcome = IoOutcome::kNone;
+};
+
+// Guarded by ColdRuntime::mutex_. Fold calls of the same type in one job so
+// e.g. a successful root Query cannot mask a failing part Query.
+struct JobIo {
+    std::array<std::optional<IoAttempt>, IoIndex(IoOp::kCount)> attempts;
+    std::optional<IoOp> active;
+};
+
 struct ReadJob {
     std::vector<std::string> roots;
     Deadline deadline;
@@ -416,10 +432,8 @@ struct ReadJob {
     bool joinable = true;
     // Protected by the runtime lock.
     size_t subscribers = 1;
-    size_t epoch = 0;
-    bool trial = false;
     bool timed_out = false;
-    bool driver_started = false;
+    JobIo io;
 };
 
 struct WriteJob {
@@ -461,11 +475,14 @@ class ColdRuntime {
    public:
     ColdRuntime(std::shared_ptr<RuntimeSlot> slot,
                 std::unique_ptr<P2PKvcsDriver> driver,
-                std::shared_ptr<ColdMetrics> metrics, PeerConfig settings)
+                std::shared_ptr<ColdMetrics> metrics,
+                std::shared_ptr<std::atomic<size_t>> read_buffer_bytes,
+                PeerConfig settings)
         : config(std::move(settings)),
           slot_(std::move(slot)),
           driver_(std::move(driver)),
-          metrics_(std::move(metrics)) {}
+          metrics_(std::move(metrics)),
+          read_buffer_bytes_(std::move(read_buffer_bytes)) {}
 
     static void Start(const std::shared_ptr<ColdRuntime>& runtime) {
         std::lock_guard lock(runtime->mutex_);
@@ -493,12 +510,14 @@ class ColdRuntime {
             reads.swap(reads_);
             active = std::move(active_read_);
             writes.swap(writes_);
-            metrics_->read_queue -= reads.size();
-            metrics_->write_queue -= writes.size();
-            metrics_->Drop(DropReason::kUnavailable, writes.size());
+            if (metrics_) {
+                metrics_->read_queue -= reads.size();
+                metrics_->write_queue -= writes.size();
+                metrics_->Drop(DropReason::kUnavailable, writes.size());
+            }
             write_items_ -= writes.size();
             for (const auto& job : writes) write_bytes_ -= job.bytes.size();
-            metrics_->write_buffer_bytes = write_bytes_;
+            if (metrics_) metrics_->write_buffer_bytes = write_bytes_;
         }
         cv_.notify_all();
         if (active) active->reply.set_value({{}, ErrorCode::SHUTTING_DOWN});
@@ -511,13 +530,13 @@ class ColdRuntime {
         std::lock_guard lock(mutex_);
         if (closed_) return ErrorCode::SHUTTING_DOWN;
         if (active_read_ && ColdClock::now() >= active_read_->deadline) {
-            ++metrics_->read_active_timeout_rejected;
+            if (metrics_) ++metrics_->read_active_timeout_rejected;
             return kUnavailable;
         }
-        if (!open_ && job->joinable) {
+        const auto& query = CircuitFor(IoOp::kQuery);
+        if (!query.open && !CircuitFor(IoOp::kGet).open && job->joinable) {
             const auto matches = [&](const std::shared_ptr<ReadJob>& pending) {
-                return pending && pending->epoch == epoch_ &&
-                       pending->deadline <= job->deadline &&
+                return pending && pending->deadline <= job->deadline &&
                        pending->subscribers < kReadSubscribers &&
                        pending->purpose == job->purpose &&
                        pending->roots == job->roots &&
@@ -534,23 +553,24 @@ class ColdRuntime {
             if (shared) {
                 job = std::move(shared);
                 ++job->subscribers;
-                ++metrics_->read_joined;
+                if (metrics_) ++metrics_->read_joined;
                 return ErrorCode::OK;
             }
         }
-        if (open_ && (!CanTrial() || read_busy_ || !reads_.empty())) {
-            ++metrics_->degraded;
+        if (query.open &&
+            (!query.CanStart() || active_read_ || !reads_.empty())) {
+            if (metrics_) ++metrics_->degraded;
             return kUnavailable;
         }
         if (reads_.size() >= kReadJobs) {
-            ++metrics_->read_queue_rejected;
+            if (metrics_) ++metrics_->read_queue_rejected;
             return kUnavailable;
         }
         reads_.push_back(job);
-        job->enqueued_at = ColdClock::now();
-        job->epoch = epoch_;
-        job->trial = trial_ = open_;
-        ++metrics_->read_queue;
+        if (metrics_) {
+            job->enqueued_at = ColdClock::now();
+            ++metrics_->read_queue;
+        }
         cv_.notify_all();
         return ErrorCode::OK;
     }
@@ -562,53 +582,48 @@ class ColdRuntime {
             reads_.begin(), reads_.end(),
             [&](const auto& pending) { return pending.get() == &job; });
         if (it != reads_.end()) {
-            const auto queued = ColdClock::now() - job.enqueued_at;
-            ReleaseUnusedTrial(job);
             reads_.erase(it);
-            --metrics_->read_queue;
-            lock.unlock();
-            metrics_->ObserveRead(job.purpose, ReadPhase::kQueueTimeout,
-                                  queued);
-        } else if (active_read_.get() == &job && job.trial &&
-                   job.driver_started) {
-            // Let the next trial proceed without reclaiming SDK buffers.
-            UpdateCircuit(job.epoch, job.trial, true);
+            if (metrics_) {
+                const auto queued = ColdClock::now() - job.enqueued_at;
+                --metrics_->read_queue;
+                lock.unlock();
+                metrics_->ObserveRead(job.purpose, ReadPhase::kQueueTimeout,
+                                      queued);
+            }
+        } else if (active_read_.get() == &job) {
+            FinishJobIo(job.io);
         }
     }
 
     bool ReserveWrite(size_t size) {
         std::lock_guard lock(mutex_);
-        if (closed_ ||
-            (active_write_ && ColdClock::now() >= active_write_->deadline) ||
-            (open_ && (!CanTrial() || active_write_ || !writes_.empty()))) {
+        if (!CanQueueWrite()) {
             DropUnavailable();
             return false;
         }
         if (write_items_ == kWriteItems ||
             size > kBufferBudgetBytes - write_bytes_) {
-            metrics_->Drop(DropReason::kWriteFull);
+            if (metrics_) metrics_->Drop(DropReason::kWriteFull);
             return false;
         }
         ++write_items_;
         write_bytes_ += size;
-        metrics_->write_buffer_bytes = write_bytes_;
+        if (metrics_) metrics_->write_buffer_bytes = write_bytes_;
         return true;
     }
 
     bool EnqueueWrite(WriteJob job) {
         std::lock_guard lock(mutex_);
-        if (closed_ ||
-            (active_write_ && ColdClock::now() >= active_write_->deadline) ||
-            (open_ && (!CanTrial() || active_write_ || !writes_.empty()))) {
+        if (!CanQueueWrite()) {
             DropUnavailable();
             return false;
         }
         if (ColdClock::now() >= job.expires) {
-            metrics_->Drop(DropReason::kExpired);
+            if (metrics_) metrics_->Drop(DropReason::kExpired);
             return false;
         }
         writes_.push_back(std::move(job));
-        ++metrics_->write_queue;
+        if (metrics_) ++metrics_->write_queue;
         cv_.notify_all();
         return true;
     }
@@ -617,7 +632,7 @@ class ColdRuntime {
         std::lock_guard lock(mutex_);
         --write_items_;
         write_bytes_ -= size;
-        metrics_->write_buffer_bytes = write_bytes_;
+        if (metrics_) metrics_->write_buffer_bytes = write_bytes_;
     }
 
     const PeerConfig config;
@@ -632,140 +647,213 @@ class ColdRuntime {
         // Even SDK client destruction belongs to the background runtime.
     }
 
-    void DropUnavailable() {
-        metrics_->Drop(DropReason::kUnavailable);
-        if (open_) ++metrics_->degraded;
+    struct Circuit {
+        bool open = false;
+        bool trial = false;
+        unsigned failures = 0;
+        size_t epoch = 0;
+        Deadline retry_at{};
+
+        bool CanStart() const {
+            return !open || (!trial && ColdClock::now() >= retry_at);
+        }
+    };
+
+    const Circuit& CircuitFor(IoOp op) const { return circuits_[IoIndex(op)]; }
+
+    bool CanQueueWrite() const {
+        const auto& put = CircuitFor(IoOp::kPut);
+        return !closed_ &&
+               (!active_write_ || ColdClock::now() < active_write_->deadline) &&
+               (!put.open ||
+                (put.CanStart() && !active_write_ && writes_.empty()));
     }
 
-    bool CanTrial() const { return !trial_ && ColdClock::now() >= retry_at_; }
+    void DropUnavailable() {
+        if (!metrics_) return;
+        metrics_->Drop(DropReason::kUnavailable);
+        if (CircuitFor(IoOp::kPut).open) ++metrics_->degraded;
+    }
 
-    ErrorCode AdmitIo(Deadline deadline, bool trial, ReadJob* read = nullptr) {
-        std::lock_guard lock(mutex_);
+    // Check without claiming a half-open trial; allocation may skip the call.
+    ErrorCode CheckIo(IoOp op, Deadline deadline, const JobIo& io) const {
         if (closed_) return ErrorCode::SHUTTING_DOWN;
         if (ColdClock::now() >= deadline) return ErrorCode::OPERATION_TIMEOUT;
-        if (open_ && !(trial && trial_)) return kUnavailable;
-        if (read) read->driver_started = true;
+        const auto& attempt = io.attempts[IoIndex(op)];
+        const auto& circuit = CircuitFor(op);
+        const bool allowed =
+            attempt ? attempt->epoch == circuit.epoch : circuit.CanStart();
+        return allowed ? ErrorCode::OK : kUnavailable;
+    }
+
+    ErrorCode AdmitIo(IoOp op, Deadline deadline, JobIo& io) {
+        std::lock_guard lock(mutex_);
+        const auto status = CheckIo(op, deadline, io);
+        if (status != ErrorCode::OK) return status;
+        auto& attempt = io.attempts[IoIndex(op)];
+        if (!attempt) {
+            auto& circuit = circuits_[IoIndex(op)];
+            attempt.emplace(IoAttempt{circuit.epoch, circuit.open});
+            circuit.trial = circuit.open;
+        }
+        io.active = op;
         return ErrorCode::OK;
     }
 
-    // Ignore completions from before the most recent circuit transition.
-    void UpdateCircuit(size_t epoch, bool trial, bool failed) {
-        if (closed_ || epoch != epoch_) return;
-        if (trial) {
-            trial_ = false;
-            if (!failed) {
-                open_ = false;
-                failures_ = 0;
-                ++epoch_;
-                return;
-            }
-        } else if (open_) {
-            return;
-        } else if (!failed) {
-            failures_ = 0;
-            return;
-        } else if (++failures_ < kCircuitFailures) {
-            return;
+    void FinishIo(JobIo& io, IoOutcome outcome) {
+        std::lock_guard lock(mutex_);
+        if (!io.active) return;  // The watchdog or caller already timed it out.
+        auto& attempt = *io.attempts[IoIndex(*io.active)];
+        attempt.outcome = std::max(attempt.outcome, outcome);
+        io.active.reset();
+    }
+
+    // A deadline only faults the operation still in the driver. Completed
+    // operations retain their own outcomes, and unstarted ones have no vote.
+    void FinishJobIo(JobIo& io) {
+        if (io.active) {
+            io.attempts[IoIndex(*io.active)]->outcome = IoOutcome::kFailed;
+            io.active.reset();
         }
-        open_ = true;
-        retry_at_ = ColdClock::now() + kCircuitCooldown;
-        ++epoch_;
-        ++metrics_->circuit_opened;
+        for (size_t i = 0; i < circuits_.size(); ++i) {
+            auto attempt = std::exchange(io.attempts[i], std::nullopt);
+            auto& circuit = circuits_[i];
+            if (!attempt || closed_ || attempt->epoch != circuit.epoch)
+                continue;
+            if (attempt->trial) circuit.trial = false;
+            if (attempt->outcome == IoOutcome::kNone) continue;
+            if (attempt->outcome == IoOutcome::kHealthy) {
+                circuit.failures = 0;
+                if (attempt->trial) {
+                    circuit.open = false;
+                    ++circuit.epoch;
+                }
+            } else if (attempt->trial ||
+                       ++circuit.failures >= kCircuitFailures) {
+                circuit.open = true;
+                circuit.retry_at = ColdClock::now() + kCircuitCooldown;
+                ++circuit.epoch;
+                if (metrics_) ++metrics_->circuit_opened;
+            }
+        }
     }
 
     void RecordReadTimeout(ReadJob& job) {
         if (job.timed_out) return;
         job.timed_out = true;
-        ++metrics_->read_timeouts;
+        if (metrics_) ++metrics_->read_timeouts;
     }
 
-    void ReleaseUnusedTrial(const ReadJob& job) {
-        if (job.trial && !closed_ && job.epoch == epoch_) trial_ = false;
-    }
-
-    template <typename Result, typename Call, typename Measure>
-    std::vector<Result> CallIo(size_t count, Deadline deadline, bool trial,
-                               IoMetrics& stats, Result failure, Call call,
-                               Measure measure, ReadJob* read = nullptr) {
+    template <typename Call, typename Measure>
+    std::vector<ErrorCode> CallIo(IoOp op, size_t count, Deadline deadline,
+                                  JobIo& io, IoMetrics* stats, Call call,
+                                  Measure measure,
+                                  bool duplicate_probe = false) {
         if (count == 0) return {};
-        const bool put = &stats == &metrics_->put;
-        const auto admission = AdmitIo(deadline, trial, read);
-        if (admission != ErrorCode::OK)
-            return std::vector<Result>(count, put ? failure : admission);
-        const auto start = ColdClock::now();
-        ++stats.calls;
-        stats.items += count;
-        std::vector<Result> results;
+        constexpr auto failure = ErrorCode::RPC_FAIL;
+        const bool put = op == IoOp::kPut;
+        const auto admission = AdmitIo(op, deadline, io);
+        if (admission != ErrorCode::OK) {
+            if (metrics_ && admission == kUnavailable) ++metrics_->degraded;
+            return std::vector<ErrorCode>(count, put ? failure : admission);
+        }
+        const auto start = stats ? ColdClock::now() : Deadline{};
+        if (stats) {
+            ++stats->calls;
+            stats->items += count;
+        }
+        std::vector<ErrorCode> results;
         try {
             results = call();
         } catch (...) {
             LOG_EVERY_N(WARNING, 100) << "P2P KVCS driver call threw";
         }
-        stats.latency_us +=
-            std::chrono::duration_cast<std::chrono::microseconds>(
-                ColdClock::now() - start)
-                .count();
-        if (results.size() != count) {
-            stats.errors += count;
-            return std::vector<Result>(count, failure);
+        const auto finished_at = ColdClock::now();
+        if (stats) {
+            stats->latency_us +=
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    finished_at - start)
+                    .count();
         }
+        if (results.size() != count) {
+            FinishIo(io, IoOutcome::kFailed);
+            if (stats) stats->errors += count;
+            return std::vector<ErrorCode>(count, failure);
+        }
+        auto outcome =
+            finished_at >= deadline ? IoOutcome::kFailed : IoOutcome::kNone;
         for (size_t i = 0; i < count; ++i) {
-            const auto [status, bytes] = measure(results[i], i);
-            stats.bytes += bytes;
-            if (BackendError(status)) ++stats.errors;
-            if (status == ErrorCode::OPERATION_TIMEOUT ||
-                (put && status == ErrorCode::TRANSFER_FAIL)) {
-                ++stats.timeouts;
+            const auto status = results[i];
+            const bool failed =
+                BackendError(status) &&
+                !(put && status == ErrorCode::OBJECT_ALREADY_EXISTS);
+            if (failed &&
+                (!duplicate_probe || status != ErrorCode::INVALID_WRITE)) {
+                outcome = IoOutcome::kFailed;
+            }
+            if (stats) {
+                stats->bytes += measure(status, i);
+                if (failed) ++stats->errors;
+                if (status == ErrorCode::OPERATION_TIMEOUT ||
+                    (put && status == ErrorCode::TRANSFER_FAIL)) {
+                    ++stats->timeouts;
+                }
+            }
+            // Existing objects and duplicate verification do not prove
+            // recovery. A normal GET/Query miss is a definitive response.
+            if (outcome == IoOutcome::kNone && !duplicate_probe &&
+                (results[i] == ErrorCode::OK ||
+                 (!put && results[i] == kMiss))) {
+                outcome = IoOutcome::kHealthy;
             }
         }
+        FinishIo(io, outcome);
         return results;
     }
 
     std::vector<ErrorCode> Query(const std::vector<std::string>& keys,
-                                 Deadline deadline, bool trial,
-                                 ReadJob* read = nullptr) {
-        return CallIo<ErrorCode>(
-            keys.size(), deadline, trial, metrics_->query, ErrorCode::RPC_FAIL,
-            [&] { return driver_->Query(keys, deadline); },
-            [](ErrorCode status, size_t) { return std::pair{status, 0}; },
-            read);
+                                 ReadJob& job) {
+        return CallIo(
+            IoOp::kQuery, keys.size(), job.deadline, job.io,
+            metrics_ ? &metrics_->query : nullptr,
+            [&] { return driver_->Query(keys, job.deadline); },
+            [](ErrorCode, size_t) { return 0; });
     }
 
     std::vector<ErrorCode> ReadValues(const std::vector<std::string>& keys,
-                                      Deadline deadline, bool trial,
-                                      const P2PKvcsDriver::ValueSink& sink) {
-        std::vector<size_t> lengths(keys.size());
-        return CallIo<ErrorCode>(
-            keys.size(), deadline, trial, metrics_->get, ErrorCode::RPC_FAIL,
+                                      Deadline deadline, JobIo& job_io,
+                                      const P2PKvcsDriver::ValueSink& sink,
+                                      bool duplicate_probe = false) {
+        std::vector<size_t> lengths(metrics_ ? keys.size() : 0);
+        return CallIo(
+            IoOp::kGet, keys.size(), deadline, job_io,
+            metrics_ ? &metrics_->get : nullptr,
             [&] {
+                if (!metrics_) return driver_->ReadValues(keys, deadline, sink);
                 return driver_->ReadValues(keys, deadline,
                                            [&](size_t i, auto data) {
                                                lengths[i] = data.size();
                                                return sink(i, data);
                                            });
             },
-            [&](ErrorCode status, size_t i) {
-                return std::pair{status, lengths[i]};
-            });
+            [&](ErrorCode, size_t i) { return lengths[i]; }, duplicate_probe);
     }
 
-    std::vector<ErrorCode> DataIo(const std::vector<P2PKvcsIo>& io,
-                                  Deadline deadline, bool put = false,
-                                  bool trial = false) {
-        return CallIo<ErrorCode>(
-            io.size(), deadline, trial, put ? metrics_->put : metrics_->get,
-            ErrorCode::RPC_FAIL,
+    std::vector<ErrorCode> DataIo(IoOp op, const std::vector<P2PKvcsIo>& io,
+                                  Deadline deadline, JobIo& job_io,
+                                  bool duplicate_probe = false) {
+        const bool put = op == IoOp::kPut;
+        return CallIo(
+            op, io.size(), deadline, job_io,
+            metrics_ ? (put ? &metrics_->put : &metrics_->get) : nullptr,
             [&] {
                 return put ? driver_->Put(io, deadline)
                            : driver_->Get(io, deadline);
             },
             [&](ErrorCode status, size_t i) {
-                return std::pair{
-                    put && status == ErrorCode::OBJECT_ALREADY_EXISTS
-                        ? ErrorCode::OK
-                        : status,
-                    status == ErrorCode::OK ? io[i].object_size : 0};
-            });
+                return status == ErrorCode::OK ? io[i].object_size : 0;
+            },
+            duplicate_probe);
     }
 
     ReadReply Resolve(ReadJob& job) {
@@ -782,7 +870,7 @@ class ColdRuntime {
             physical.push_back(job.roots[i]);
             physical.push_back(job.roots[i] + ".meta");
         }
-        const auto presence = Query(physical, job.deadline, job.trial, &job);
+        const auto presence = Query(physical, job);
         std::vector<Manifest> manifests(indices.size());
         std::vector<P2PKvcsIo> meta_io;
         std::vector<size_t> meta_indices;
@@ -809,7 +897,7 @@ class ColdRuntime {
                 meta_indices.push_back(i);
             }
         }
-        const auto status = DataIo(meta_io, job.deadline, false, job.trial);
+        const auto status = DataIo(IoOp::kGet, meta_io, job.deadline, job.io);
         for (size_t j = 0; j < status.size(); ++j) {
             auto& size = reply.items[meta_indices[j]].size;
             if (status[j] != ErrorCode::OK) {
@@ -829,7 +917,7 @@ class ColdRuntime {
         return reply;
     }
 
-    void CheckParts(const ReadJob& job, std::vector<ColdItem>& items) {
+    void CheckParts(ReadJob& job, std::vector<ColdItem>& items) {
         std::vector<std::string> keys;
         std::vector<size_t> owners;
         for (size_t i = 0; i < items.size(); ++i) {
@@ -840,7 +928,7 @@ class ColdRuntime {
                          owners.push_back(i);
                      });
         }
-        const auto results = Query(keys, job.deadline, job.trial);
+        const auto results = Query(keys, job);
         for (size_t j = 0; j < results.size(); ++j) {
             auto& size = items[owners[j]].size;
             if (results[j] != ErrorCode::OK &&
@@ -851,19 +939,37 @@ class ColdRuntime {
     }
 
     std::shared_ptr<Bytes> AllocateRead(size_t size) {
-        if (size > kBufferBudgetBytes - metrics_->read_buffer_bytes.load()) {
-            ++metrics_->read_buffer_rejected;
+        if (size > kBufferBudgetBytes - read_buffer_bytes_->load()) {
+            if (metrics_) ++metrics_->read_buffer_rejected;
             return {};
         }
         try {
-            auto storage = std::make_shared<ReadStorage>(metrics_, size);
+            auto storage =
+                std::make_shared<ReadStorage>(read_buffer_bytes_, size);
             return std::shared_ptr<Bytes>(storage, &storage->bytes);
         } catch (const std::bad_alloc&) {
             return {};
         }
     }
 
-    void GetObjects(const ReadJob& job, std::vector<ColdItem>& items) {
+    void GetObjects(ReadJob& job, std::vector<ColdItem>& items) {
+        if (std::none_of(items.begin(), items.end(), [](const ColdItem& item) {
+                return item.size.has_value();
+            })) {
+            return;
+        }
+        ErrorCode admission;
+        {
+            std::lock_guard lock(mutex_);
+            admission = CheckIo(IoOp::kGet, job.deadline, job.io);
+        }
+        if (admission != ErrorCode::OK) {
+            if (metrics_ && admission == kUnavailable) ++metrics_->degraded;
+            for (auto& item : items) {
+                if (item.size) item.size = tl::make_unexpected(admission);
+            }
+            return;
+        }
         std::vector<P2PKvcsIo> io;
         std::vector<std::shared_ptr<Bytes>> buffers(items.size());
         std::vector<size_t> owners, inline_owners;
@@ -871,11 +977,6 @@ class ColdRuntime {
         for (size_t i = 0; i < items.size(); ++i) {
             auto& size = items[i].size;
             if (!size) continue;
-            const auto admission = AdmitIo(job.deadline, job.trial);
-            if (admission != ErrorCode::OK) {
-                size = tl::make_unexpected(admission);
-                continue;
-            }
             if (!*size) {
                 inline_owners.push_back(i);
                 inline_keys.push_back(job.roots[i]);
@@ -896,12 +997,13 @@ class ColdRuntime {
         }
         std::mutex allocation_mutex;
         const auto inlined = ReadValues(
-            inline_keys, job.deadline, job.trial,
+            inline_keys, job.deadline, job.io,
             [&](size_t index, std::span<const std::byte> value) {
                 if (value.empty() || value.size() > kChunkBytes)
                     return ErrorCode::INVALID_READ;
                 auto& bytes = buffers[inline_owners[index]];
-                const auto waiting_since = ColdClock::now();
+                const auto waiting_since =
+                    metrics_ ? ColdClock::now() : Deadline{};
                 Deadline acquired_at;
                 {
                     // Different SDK batches can deliver their payloads
@@ -912,8 +1014,10 @@ class ColdRuntime {
                         bytes = AllocateRead(value.size());
                     }
                 }
-                metrics_->ObserveRead(job.purpose, ReadPhase::kAllocLock,
-                                      acquired_at - waiting_since);
+                if (metrics_) {
+                    metrics_->ObserveRead(job.purpose, ReadPhase::kAllocLock,
+                                          acquired_at - waiting_since);
+                }
                 if (acquired_at >= job.deadline)
                     return ErrorCode::OPERATION_TIMEOUT;
                 if (!bytes) return ErrorCode::BUFFER_OVERFLOW;
@@ -930,7 +1034,7 @@ class ColdRuntime {
                                                         : inlined[j]);
             }
         }
-        const auto results = DataIo(io, job.deadline, false, job.trial);
+        const auto results = DataIo(IoOp::kGet, io, job.deadline, job.io);
         for (size_t j = 0; j < results.size(); ++j) {
             auto& size = items[owners[j]].size;
             // A transport error takes priority over a definitive miss from
@@ -948,28 +1052,29 @@ class ColdRuntime {
     void ReadLoop() {
         for (;;) {
             std::shared_ptr<ReadJob> job;
-            bool admitted;
-            Deadline dequeued_at;
+            Deadline dequeued_at{};
             {
                 std::unique_lock lock(mutex_);
                 cv_.wait(lock, [&] { return closed_ || !reads_.empty(); });
                 if (closed_) return;
                 job = std::move(reads_.front());
                 reads_.pop_front();
-                dequeued_at = ColdClock::now();
                 active_read_ = job;
-                --metrics_->read_queue;
-                ++metrics_->read_inflight;
-                read_busy_ = true;
-                admitted = job->epoch == epoch_ && (!open_ || job->trial);
+                if (metrics_) {
+                    dequeued_at = ColdClock::now();
+                    --metrics_->read_queue;
+                    ++metrics_->read_inflight;
+                }
             }
-            metrics_->ObserveRead(job->purpose,
-                                  dequeued_at < job->deadline
-                                      ? ReadPhase::kQueueWait
-                                      : ReadPhase::kQueueTimeout,
-                                  dequeued_at - job->enqueued_at);
+            if (metrics_) {
+                metrics_->ObserveRead(job->purpose,
+                                      dequeued_at < job->deadline
+                                          ? ReadPhase::kQueueWait
+                                          : ReadPhase::kQueueTimeout,
+                                      dequeued_at - job->enqueued_at);
+            }
             ReadReply reply;
-            const bool executing = admitted && ColdClock::now() < job->deadline;
+            const bool executing = ColdClock::now() < job->deadline;
             if (executing) {
                 try {
                     reply = Resolve(*job);
@@ -978,25 +1083,13 @@ class ColdRuntime {
                 }
             } else {
                 reply.error = kUnavailable;
-                if (!admitted) ++metrics_->degraded;
             }
-            const bool failed =
-                BackendError(reply.error) ||
-                std::any_of(reply.items.begin(), reply.items.end(),
-                            [](const ColdItem& item) {
-                                return !item.size &&
-                                       BackendError(item.size.error());
-                            });
             ColdClock::duration drain{};
             {
                 std::lock_guard lock(mutex_);
                 const bool timeout = ColdClock::now() >= job->deadline;
                 if (timeout) RecordReadTimeout(*job);
-                if (job->driver_started) {
-                    UpdateCircuit(job->epoch, job->trial, timeout || failed);
-                } else {
-                    ReleaseUnusedTrial(*job);
-                }
+                FinishJobIo(job->io);
                 // Close can claim the reply without reclaiming the SDK buffers.
                 if (active_read_) {
                     active_read_.reset();
@@ -1007,20 +1100,21 @@ class ColdRuntime {
                         job->reply.set_value({{}, reply.error});
                     }
                 }
-                read_busy_ = false;
-                --metrics_->read_inflight;
-                if (executing && timeout) {
-                    drain = ColdClock::now() - job->deadline;
+                if (metrics_) {
+                    --metrics_->read_inflight;
+                    if (executing && timeout) {
+                        drain = ColdClock::now() - job->deadline;
+                    }
                 }
             }
-            if (drain != ColdClock::duration::zero()) {
+            if (metrics_ && drain != ColdClock::duration::zero()) {
                 metrics_->ObserveRead(job->purpose, ReadPhase::kDrain, drain);
             }
         }
     }
 
     void Put(std::span<WriteJob> jobs, std::span<ErrorCode> results,
-             Deadline deadline, bool trial) {
+             Deadline deadline, JobIo& io) {
         std::vector<P2PKvcsIo> parts;
         std::vector<size_t> owners;
         for (size_t i = 0; i < jobs.size(); ++i) {
@@ -1038,7 +1132,7 @@ class ColdRuntime {
                 results[i] = status;
             }
         };
-        const auto statuses = DataIo(parts, deadline, true, trial);
+        const auto statuses = DataIo(IoOp::kPut, parts, deadline, io);
         std::vector<std::string> duplicates;
         std::vector<size_t> duplicate_parts;
         for (size_t i = 0; i < statuses.size(); ++i) {
@@ -1049,12 +1143,14 @@ class ColdRuntime {
                 set_error(owners[i], statuses[i]);
             }
         }
-        const auto duplicate_status =
-            ReadValues(duplicates, deadline, trial, [&](size_t i, auto value) {
+        const auto duplicate_status = ReadValues(
+            duplicates, deadline, io,
+            [&](size_t i, auto value) {
                 return value.size() == parts[duplicate_parts[i]].object_size
                            ? ErrorCode::OK
                            : ErrorCode::INVALID_WRITE;
-            });
+            },
+            /*duplicate_probe=*/true);
         for (size_t i = 0; i < duplicate_status.size(); ++i) {
             if (duplicate_status[i] != ErrorCode::OK) {
                 set_error(owners[duplicate_parts[i]], duplicate_status[i]);
@@ -1073,7 +1169,7 @@ class ColdRuntime {
                                      manifests[i].data(), manifests[i].size()));
             publishing.push_back(i);
         }
-        const auto published = DataIo(publish, deadline, true, trial);
+        const auto published = DataIo(IoOp::kPut, publish, deadline, io);
         for (size_t j = 0; j < published.size(); ++j) {
             const auto i = publishing[j];
             if (published[j] == ErrorCode::OBJECT_ALREADY_EXISTS) {
@@ -1084,7 +1180,8 @@ class ColdRuntime {
                 results[i] = published[j];
             }
         }
-        const auto verified = DataIo(verify, deadline, false, trial);
+        const auto verified = DataIo(IoOp::kGet, verify, deadline, io,
+                                     /*duplicate_probe=*/true);
         for (size_t j = 0; j < verified.size(); ++j) {
             const auto i = verifying[j];
             results[i] = verified[j];
@@ -1097,17 +1194,18 @@ class ColdRuntime {
     struct ActiveWrite {
         Deadline deadline;
         size_t count;
-        size_t epoch;
-        bool trial;
+        JobIo io;
         bool reported = false;
     };
 
     void ReportWriteTimeout(ActiveWrite& write) {
         if (write.reported) return;
         write.reported = true;
-        metrics_->write_timeouts += write.count;
-        metrics_->write_errors += write.count;
-        UpdateCircuit(write.epoch, write.trial, true);
+        if (metrics_) {
+            metrics_->write_timeouts += write.count;
+            metrics_->write_errors += write.count;
+        }
+        FinishJobIo(write.io);
     }
 
     void WatchWrites() {
@@ -1130,19 +1228,19 @@ class ColdRuntime {
             size_t count = 0;
             size_t bytes = 0;
             Deadline deadline;
-            bool trial = false;
             {
                 std::unique_lock lock(mutex_);
                 cv_.wait(lock, [&] { return closed_ || !writes_.empty(); });
                 if (closed_) return;
+                const auto& put = CircuitFor(IoOp::kPut);
                 while (!writes_.empty() && count < jobs.size()) {
                     auto& job = writes_.front();
                     const auto size = job.bytes.size();
                     if (size > kMaxObjectBytes - bytes) break;
                     const bool expired = ColdClock::now() >= job.expires;
-                    if (expired || (open_ && !CanTrial())) {
+                    if (expired || !put.CanStart()) {
                         if (expired) {
-                            metrics_->Drop(DropReason::kExpired);
+                            if (metrics_) metrics_->Drop(DropReason::kExpired);
                         } else {
                             DropUnavailable();
                         }
@@ -1151,25 +1249,24 @@ class ColdRuntime {
                     } else {
                         jobs[count++] = std::move(job);
                         bytes += size;
-                        if (open_) trial = trial_ = true;
                     }
                     writes_.pop_front();
-                    --metrics_->write_queue;
-                    if (trial) break;
+                    if (metrics_) --metrics_->write_queue;
+                    if (put.open && count != 0) break;
                 }
-                metrics_->write_buffer_bytes = write_bytes_;
+                if (metrics_) metrics_->write_buffer_bytes = write_bytes_;
                 if (count == 0) continue;
                 deadline = ColdClock::now() + config.write_timeout;
-                active_write_.emplace(
-                    ActiveWrite{deadline, count, epoch_, trial});
-                metrics_->write_inflight += count;
+                active_write_.emplace(ActiveWrite{deadline, count, {}});
+                if (metrics_) metrics_->write_inflight += count;
                 cv_.notify_all();
             }
             std::array<ErrorCode, kWriteBatchItems> statuses;
             statuses.fill(ErrorCode::OK);
             try {
                 Put(std::span(jobs).first(count),
-                    std::span(statuses).first(count), deadline, trial);
+                    std::span(statuses).first(count), deadline,
+                    active_write_->io);
             } catch (...) {
                 statuses.fill(ErrorCode::INTERNAL_ERROR);
                 LOG_EVERY_N(WARNING, 100) << "P2P KVCS cold write failed";
@@ -1180,24 +1277,24 @@ class ColdRuntime {
             if (ColdClock::now() >= write.deadline) {
                 ReportWriteTimeout(write);
             } else {
-                bool failed = false;
-                for (const auto status : std::span(statuses).first(count)) {
-                    if (status == ErrorCode::TRANSFER_FAIL)
-                        ++metrics_->write_timeouts;
-                    if (status != ErrorCode::OK) {
-                        ++metrics_->write_errors;
-                        failed = true;
-                    } else {
-                        ++metrics_->written;
+                FinishJobIo(write.io);
+                if (metrics_) {
+                    for (const auto status : std::span(statuses).first(count)) {
+                        if (status == ErrorCode::TRANSFER_FAIL)
+                            ++metrics_->write_timeouts;
+                        if (status != ErrorCode::OK) {
+                            ++metrics_->write_errors;
+                        } else {
+                            ++metrics_->written;
+                        }
                     }
                 }
-                UpdateCircuit(write.epoch, write.trial, failed);
             }
             active_write_.reset();
             write_items_ -= count;
             write_bytes_ -= bytes;
-            metrics_->write_inflight -= count;
-            metrics_->write_buffer_bytes = write_bytes_;
+            if (metrics_) metrics_->write_inflight -= count;
+            if (metrics_) metrics_->write_buffer_bytes = write_bytes_;
             cv_.notify_all();
         }
     }
@@ -1205,6 +1302,7 @@ class ColdRuntime {
     const std::shared_ptr<RuntimeSlot> slot_;
     std::unique_ptr<P2PKvcsDriver> driver_;
     const std::shared_ptr<ColdMetrics> metrics_;
+    const std::shared_ptr<std::atomic<size_t>> read_buffer_bytes_;
     // Guards queues, worker ownership, byte reservations, and circuit state.
     std::mutex mutex_;
     std::condition_variable cv_;
@@ -1214,21 +1312,20 @@ class ColdRuntime {
     bool closed_ = false;
     unsigned workers_ = 0;
     size_t write_items_ = 0, write_bytes_ = 0;
-    bool open_ = false, trial_ = false, read_busy_ = false;
     std::optional<ActiveWrite> active_write_;
-    unsigned failures_ = 0;
-    size_t epoch_ = 0;
-    Deadline retry_at_{};
+    std::array<Circuit, IoIndex(IoOp::kCount)> circuits_;
 };
 
 }  // namespace
 
 struct P2PKvcsPeer::Impl final : EventConsumer {
     Impl(std::function<bool()> online, DriverFactory factory,
-         std::chrono::milliseconds write_timeout)
+         std::chrono::milliseconds write_timeout, bool collect_metrics)
         : online_(std::move(online)),
           driver_factory_(std::move(factory)),
-          write_timeout_(write_timeout) {}
+          write_timeout_(write_timeout),
+          metrics_(collect_metrics ? std::make_shared<ColdMetrics>()
+                                   : nullptr) {}
 
     Subscription SubscriptionInfo() const override {
         return {"kvcs_cold", Subscription::MaskOf(EventType::kCommit)};
@@ -1239,35 +1336,35 @@ struct P2PKvcsPeer::Impl final : EventConsumer {
             event.commit_source != CommitSource::kUserWrite || !IsEnabled()) {
             return ConsumeResult::kIgnored;
         }
-        ++metrics_->offered;
+        if (metrics_) ++metrics_->offered;
         if (mode == DeliveryMode::kInline) {
-            metrics_->Drop(DropReason::kInline);
+            if (metrics_) metrics_->Drop(DropReason::kInline);
             return ConsumeResult::kIgnored;
         }
         if (!event.block_id || !event.registration || !ValidKey(event.key) ||
             event.size_bytes == 0 || event.size_bytes > kMaxObjectBytes) {
-            metrics_->Drop(DropReason::kInvalid);
+            if (metrics_) metrics_->Drop(DropReason::kInvalid);
             return ConsumeResult::kIgnored;
         }
         try {
             std::lock_guard lock(stage_mutex_);
             if (!runtime_ || !manager_) {
-                metrics_->Drop(DropReason::kUnavailable);
+                if (metrics_) metrics_->Drop(DropReason::kUnavailable);
                 return ConsumeResult::kIgnored;
             }
             if (staging_.size() == kStageItems) {
-                metrics_->Drop(DropReason::kStageFull);
+                if (metrics_) metrics_->Drop(DropReason::kStageFull);
                 return ConsumeResult::kIgnored;
             }
             staging_.push_back(
                 {{event.key, event.registration->Id(), *event.registration,
                   event.tiler_id, *event.block_id, event.size_bytes},
                  ColdClock::now() + kWriteQueueTtl});
-            ++metrics_->stage_queue;
+            if (metrics_) ++metrics_->stage_queue;
             stage_cv_.notify_one();
             return ConsumeResult::kApplied;
         } catch (...) {
-            metrics_->Drop(DropReason::kStageError);
+            if (metrics_) metrics_->Drop(DropReason::kStageError);
             return ConsumeResult::kFailed;
         }
     }
@@ -1303,8 +1400,9 @@ struct P2PKvcsPeer::Impl final : EventConsumer {
                               : P2PKvcsDriver::Create(config->driver, metrics_);
             if (!driver) return driver.error();
             if (!*driver) return ErrorCode::INTERNAL_ERROR;
-            runtime = std::make_shared<ColdRuntime>(slot, std::move(*driver),
-                                                    metrics_, *config);
+            runtime = std::make_shared<ColdRuntime>(
+                slot, std::move(*driver), metrics_, read_buffer_bytes_,
+                *config);
             previous_ = slot;
             ColdRuntime::Start(runtime);
             config_ = std::move(config);
@@ -1335,8 +1433,10 @@ struct P2PKvcsPeer::Impl final : EventConsumer {
             std::lock_guard lock(stage_mutex_);
             enabled_.store(false);
             runtime = std::move(runtime_);
-            metrics_->Drop(DropReason::kUnavailable, staging_.size());
-            metrics_->stage_queue -= staging_.size();
+            if (metrics_) {
+                metrics_->Drop(DropReason::kUnavailable, staging_.size());
+                metrics_->stage_queue -= staging_.size();
+            }
             staging_.clear();
         }
         if (runtime) runtime->Close();
@@ -1358,24 +1458,26 @@ struct P2PKvcsPeer::Impl final : EventConsumer {
                 manager = manager_;
                 job = std::move(staging_.front());
                 staging_.pop_front();
-                --metrics_->stage_queue;
-                ++metrics_->stage_inflight;
+                if (metrics_) {
+                    --metrics_->stage_queue;
+                    ++metrics_->stage_inflight;
+                }
             }
             const auto size = job.token.size_bytes;
             if (ColdClock::now() >= job.expires) {
-                metrics_->Drop(DropReason::kExpired);
+                if (metrics_) metrics_->Drop(DropReason::kExpired);
             } else if (!Online()) {
-                metrics_->Drop(DropReason::kUnavailable);
+                if (metrics_) metrics_->Drop(DropReason::kUnavailable);
             } else if (runtime->ReserveWrite(size)) {
                 bool queued = false;
                 try {
                     queued = Stage(*manager, *runtime, job);
                 } catch (...) {
-                    metrics_->Drop(DropReason::kStageError);
+                    if (metrics_) metrics_->Drop(DropReason::kStageError);
                 }
                 if (!queued) runtime->ReleaseWrite(size);
             }
-            --metrics_->stage_inflight;
+            if (metrics_) --metrics_->stage_inflight;
         }
     }
 
@@ -1383,23 +1485,24 @@ struct P2PKvcsPeer::Impl final : EventConsumer {
                const StageJob& job) {
         auto root = EncodeRoot(runtime.config.key_prefix, job.token.key);
         if (root.empty()) {
-            metrics_->Drop(DropReason::kStageError);
+            if (metrics_) metrics_->Drop(DropReason::kStageError);
             return false;
         }
         Bytes bytes;
         {
+            // TODO: Move source checks and copying into the shared Tier path.
             auto block = manager.MatchCommit(job.token);
             if (!block) {
-                metrics_->Drop(DropReason::kStale);
+                if (metrics_) metrics_->Drop(DropReason::kStale);
                 return false;
             }
             if (!block->DataHandleForCopy()->DirectCpuAccess()) {
-                metrics_->Drop(DropReason::kStageError);
+                if (metrics_) metrics_->Drop(DropReason::kStageError);
                 return false;
             }
             bytes.resize(block->Size());
             if (!block->Read(0, bytes)) {
-                metrics_->Drop(DropReason::kStageError);
+                if (metrics_) metrics_->Drop(DropReason::kStageError);
                 return false;
             }
         }
@@ -1414,9 +1517,11 @@ struct P2PKvcsPeer::Impl final : EventConsumer {
         using Result = tl::expected<Value, ErrorCode>;
         if (keys.empty()) return {};
         const auto start = ColdClock::now();
-        const ReadLatencySample latency{*metrics_, purpose, start};
-        auto& stats = purpose == ReadPurpose::kGet ? metrics_->data_read
-                                                   : metrics_->lookup;
+        const ReadLatencySample latency{metrics_.get(), purpose, start};
+        auto* stats = metrics_
+                          ? (purpose == ReadPurpose::kGet ? &metrics_->data_read
+                                                          : &metrics_->lookup)
+                          : nullptr;
         const char* op = purpose == ReadPurpose::kGet    ? "GET"
                          : purpose == ReadPurpose::kSize ? "GetSize"
                                                          : "Exists";
@@ -1427,12 +1532,12 @@ struct P2PKvcsPeer::Impl final : EventConsumer {
         };
         const auto all = [&](ErrorCode status) {
             log_failure(status);
-            if (BackendError(status)) stats.errors += keys.size();
+            if (stats && BackendError(status)) stats->errors += keys.size();
             return std::vector<Result>(keys.size(),
                                        tl::make_unexpected(status));
         };
         if (keys.size() > kReadKeys) {
-            ++metrics_->read_key_limit_rejected;
+            if (metrics_) ++metrics_->read_key_limit_rejected;
             return all(kUnavailable);
         }
         std::shared_ptr<ColdRuntime> runtime;
@@ -1449,7 +1554,7 @@ struct P2PKvcsPeer::Impl final : EventConsumer {
             bool has_key = false;
             for (const auto& key : keys) {
                 if (ColdClock::now() >= job->deadline) {
-                    ++metrics_->read_timeouts;
+                    if (metrics_) ++metrics_->read_timeouts;
                     return all(ErrorCode::OPERATION_TIMEOUT);
                 }
                 if (!ValidKey(key)) {
@@ -1477,14 +1582,14 @@ struct P2PKvcsPeer::Impl final : EventConsumer {
             ErrorCode first_error = ErrorCode::OK;
             for (const auto& item : reply.items) {
                 if (item.size) {
-                    ++stats.hits;
+                    if (stats) ++stats->hits;
                     results.emplace_back(select(item));
                 } else {
                     const auto error = item.size.error();
                     if (error == kMiss) {
-                        ++stats.misses;
+                        if (stats) ++stats->misses;
                     } else {
-                        if (BackendError(error)) ++stats.errors;
+                        if (stats && BackendError(error)) ++stats->errors;
                         if (first_error == ErrorCode::OK) first_error = error;
                     }
                     results.emplace_back(tl::make_unexpected(error));
@@ -1500,8 +1605,9 @@ struct P2PKvcsPeer::Impl final : EventConsumer {
     const std::function<bool()> online_;
     const DriverFactory driver_factory_;
     const std::chrono::milliseconds write_timeout_;
-    const std::shared_ptr<ColdMetrics> metrics_ =
-        std::make_shared<ColdMetrics>();
+    const std::shared_ptr<ColdMetrics> metrics_;
+    const std::shared_ptr<std::atomic<size_t>> read_buffer_bytes_ =
+        std::make_shared<std::atomic<size_t>>(0);
     // Serializes startup, shutdown, and replacement of the DataManager.
     std::mutex lifecycle_mutex_;
     std::optional<PeerConfig> config_;
@@ -1516,13 +1622,15 @@ struct P2PKvcsPeer::Impl final : EventConsumer {
     std::deque<StageJob> staging_;
 };
 
-P2PKvcsPeer::P2PKvcsPeer(std::function<bool()> online)
-    : P2PKvcsPeer(std::move(online), {}) {}
+P2PKvcsPeer::P2PKvcsPeer(std::function<bool()> online, bool collect_metrics)
+    : P2PKvcsPeer(std::move(online), {}, std::chrono::seconds(30),
+                  collect_metrics) {}
 
 P2PKvcsPeer::P2PKvcsPeer(std::function<bool()> online, DriverFactory factory,
-                         std::chrono::milliseconds write_timeout)
+                         std::chrono::milliseconds write_timeout,
+                         bool collect_metrics)
     : impl_(std::make_unique<Impl>(std::move(online), std::move(factory),
-                                   write_timeout)) {}
+                                   write_timeout, collect_metrics)) {}
 
 P2PKvcsPeer::~P2PKvcsPeer() { (void)SetEnabled(false); }
 
@@ -1562,16 +1670,17 @@ std::vector<tl::expected<P2PKvcsPeer::ReadBuffer, ErrorCode>> P2PKvcsPeer::Read(
         [](const ColdItem& item) { return item.bytes; });
 }
 
-void P2PKvcsPeer::RecordReadCopy(ColdClock::duration lock_wait,
-                                 ColdClock::duration copy_time) {
-    using std::chrono::duration_cast;
-    using std::chrono::nanoseconds;
-    impl_->metrics_->read_copy_lock_wait.observe(
-        duration_cast<nanoseconds>(lock_wait).count());
+void P2PKvcsPeer::RecordReadCopy(ColdClock::duration copy_time) {
+    if (!impl_->metrics_) return;
     impl_->metrics_->read_copy_memcpy.observe(
-        duration_cast<nanoseconds>(copy_time).count());
+        std::chrono::duration_cast<std::chrono::nanoseconds>(copy_time)
+            .count());
 }
 
-std::string P2PKvcsPeer::Metrics() const { return impl_->metrics_->Text(); }
+std::string P2PKvcsPeer::Metrics() const {
+    return impl_->metrics_
+               ? impl_->metrics_->Text(impl_->read_buffer_bytes_->load())
+               : std::string{};
+}
 
 }  // namespace mooncake

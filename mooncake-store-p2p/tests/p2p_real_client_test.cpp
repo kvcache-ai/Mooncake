@@ -29,6 +29,7 @@
 #include "client/p2p_kvcs_driver.h"
 #include "client/p2p_kvcs_peer.h"
 #include "client/peer_client.h"
+#include "client/shm_helper.h"
 #include "data_manager/data_manager_test_helper.h"
 
 #define private public
@@ -327,7 +328,8 @@ class P2PRealClientTest : public ::testing::Test {
         LocalTransferMode local_mode = LocalTransferMode::TE,
         size_t route_cache_max_memory_bytes = 0,
         std::shared_ptr<FakeColdStorage> storage = nullptr,
-        std::chrono::milliseconds write_timeout = 30s) {
+        std::chrono::milliseconds write_timeout = 30s,
+        bool collect_metrics = true) {
         ASSERT_TRUE(master_.Start());
         P2PMasterClient observer(generate_uuid());
         ASSERT_EQ(observer.Connect(master_.master_address()), ErrorCode::OK);
@@ -342,7 +344,7 @@ class P2PRealClientTest : public ::testing::Test {
                     /*client_rpc_port=*/0)
                     .value();
             config.enable_http_server = false;
-            config.enable_metric_collection = false;
+            config.enable_metric_collection = storage && collect_metrics;
             config.async_sender_thread_count = 0;
             config.te_async_poll_worker_num = 2;
             config.transfer_direction_mode = direction;
@@ -371,7 +373,7 @@ class P2PRealClientTest : public ::testing::Test {
                         return std::unique_ptr<P2PKvcsDriver>(
                             std::make_unique<RecordingColdDriver>(storage));
                     },
-                    write_timeout);
+                    write_timeout, config.enable_metric_collection);
                 ASSERT_EQ(service->Init(config), ErrorCode::OK);
                 RealClientColdPeerTestAccess::Install(
                     *client, std::move(service), config);
@@ -732,6 +734,179 @@ TEST_F(P2PRealClientTest, FailedColdWriteLeavesOrdinaryReplicaReadable) {
     EXPECT_EQ(clients_[0]->get_buffer(key), nullptr);
 }
 
+TEST_F(P2PRealClientTest, ColdDirectGetUsesExactRegisteredShmRanges) {
+    auto storage = std::make_shared<FakeColdStorage>();
+    ASSERT_NO_FATAL_FAILURE(StartColdClients(storage, 1));
+    auto& client = *clients_[0];
+    auto service = RealClientTestHelper::NativeClient(client);
+    const auto invalid = toInt(ErrorCode::INVALID_PARAMS);
+    std::string external(256, 'z');
+    ASSERT_EQ(client.register_buffer(external.data(), external.size()), 0);
+    ASSERT_EQ(client.unregister_buffer(external.data()), 0);
+    ASSERT_NO_FATAL_FAILURE(EnableFakeColdPeer(0));
+    EXPECT_EQ(client.register_buffer(external.data(), external.size()),
+              invalid);
+
+    const std::string key = "registered_shm";
+    const std::string value(128, 'r');
+    P2PWriteRouteConfig local;
+    local.remote_weight = 0.0;
+    ASSERT_EQ(client.put(key, value, local), 0);
+    ASSERT_TRUE(storage->WaitForValue(value));
+    ASSERT_EQ(client.remove(key), 0);
+    ASSERT_TRUE(WaitForOrdinaryRemoval(service->GetMasterClient(), key));
+
+    auto* shm = ShmHelper::getInstance();
+    auto free_shm = [shm](void* ptr) { EXPECT_EQ(shm->free(ptr), 0); };
+    std::unique_ptr<void, decltype(free_shm)> allocation(shm->allocate(256),
+                                                         free_shm);
+    ASSERT_TRUE(allocation);
+    auto* base = static_cast<char*>(allocation.get());
+    auto* first = base + 16;
+    auto* second = base + 160;
+    EXPECT_EQ(client.register_buffer(first, 0), invalid);
+    EXPECT_EQ(client.register_buffer(first, 241), invalid);
+    ASSERT_EQ(client.register_buffer(first, 128), 0);
+    ASSERT_EQ(client.register_buffer(second, 64), 0);
+    std::memset(base, 'z', 256);
+
+    // A large supplied capacity is fine only if the actual copy fits.
+    EXPECT_EQ(client.get_into(key, first, 144), 128);
+    EXPECT_EQ(std::string_view(first, 144), value + std::string(16, 'z'));
+    std::memset(base, 'z', 256);
+    EXPECT_EQ(client.get_into(key, first + 1, 128), invalid);
+    EXPECT_EQ(client.batch_get_into_multi_buffers({key}, {{first, second + 1}},
+                                                  {{64, 64}}, false),
+              (std::vector<int>{invalid}));
+    EXPECT_EQ(std::string_view(base, 256), std::string(256, 'z'));
+    EXPECT_EQ(client.batch_get_into_multi_buffers({key}, {{first, second}},
+                                                  {{64, 64}}, false),
+              (std::vector<int>{128}));
+    EXPECT_EQ(std::string_view(first, 64), std::string(64, 'r'));
+    EXPECT_EQ(std::string_view(second, 64), std::string(64, 'r'));
+    EXPECT_EQ(std::string_view(first + 64, 64), std::string(64, 'z'));
+
+    // Transfer-engine registration alone does not authorize a KVCS CPU copy.
+    auto custom =
+        ClientBufferAllocator::create(external.data(), external.size());
+    ASSERT_TRUE(custom);
+    ASSERT_TRUE(service->RegisterTransferBuffer(
+        external.data(), external.size(), kWildcardLocation));
+    EXPECT_EQ(service->Get(key, std::nullopt, *custom),
+              tl::make_unexpected(ErrorCode::INVALID_PARAMS));
+    EXPECT_EQ(external, std::string(256, 'z'));
+    EXPECT_TRUE(service->unregisterLocalMemory(external.data()));
+    EXPECT_EQ(client.unregister_buffer(first), 0);
+    EXPECT_EQ(client.unregister_buffer(second), 0);
+}
+
+TEST_F(P2PRealClientTest, ColdDirectGetRejectsRevokedRegistrationAndMapping) {
+    const ScopedTestEnv timeout("MOONCAKE_KVCS_COLD_TIMEOUT_MS", "30000");
+    auto storage = std::make_shared<FakeColdStorage>();
+    storage->hold_get = true;
+    ASSERT_NO_FATAL_FAILURE(StartColdClients(storage, 1));
+    ASSERT_NO_FATAL_FAILURE(EnableFakeColdPeer(0));
+    auto& client = *clients_[0];
+    auto service = RealClientTestHelper::NativeClient(client);
+    const std::vector<std::string> keys{"replace_registration", "free_mapping"};
+    P2PWriteRouteConfig local;
+    local.remote_weight = 0.0;
+    char fill = 'r';
+    for (const auto& key : keys) {
+        const std::string value(128, fill++);
+        ASSERT_EQ(client.put(key, value, local), 0);
+        ASSERT_TRUE(storage->WaitForValue(value));
+        ASSERT_EQ(client.remove(key), 0);
+        ASSERT_TRUE(WaitForOrdinaryRemoval(service->GetMasterClient(), key));
+    }
+
+    auto* shm = ShmHelper::getInstance();
+    auto free_shm = [shm](void* ptr) { EXPECT_EQ(shm->free(ptr), 0); };
+    std::unique_ptr<void, decltype(free_shm)> replacement(shm->allocate(128),
+                                                          free_shm);
+    std::unique_ptr<void, decltype(free_shm)> unmapped(shm->allocate(128),
+                                                       free_shm);
+    ASSERT_TRUE(replacement && unmapped);
+    void* const replaced_addr = replacement.get();
+    void* const freed_addr = unmapped.get();
+    ASSERT_EQ(client.register_buffer(replaced_addr, 128), 0);
+    ASSERT_EQ(client.register_buffer(freed_addr, 128), 0);
+    std::memset(replaced_addr, 'z', 128);
+
+    auto read = std::async(std::launch::async, [&] {
+        return client.batch_get_into(keys, {replaced_addr, freed_addr},
+                                     {128, 128});
+    });
+    const bool get_started = storage->WaitForGet();
+    EXPECT_TRUE(get_started);
+    if (get_started) {
+        EXPECT_EQ(client.unregister_buffer(replaced_addr), 0);
+        EXPECT_EQ(client.register_buffer(replaced_addr, 128), 0);
+        unmapped.reset();
+    }
+    storage->ReleaseGet();
+    const auto invalid = toInt(ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(read.get(), (std::vector<int64_t>{invalid, invalid}));
+    EXPECT_EQ(std::string_view(static_cast<char*>(replaced_addr), 128),
+              std::string(128, 'z'));
+    EXPECT_EQ(client.unregister_buffer(replaced_addr), 0);
+    EXPECT_EQ(client.unregister_buffer(freed_addr), 0);
+}
+
+TEST_F(P2PRealClientTest, ColdDummyGetUsesTranslatedShmAndAllocator) {
+    auto storage = std::make_shared<FakeColdStorage>();
+    ASSERT_NO_FATAL_FAILURE(StartColdClients(storage, 1));
+    ASSERT_NO_FATAL_FAILURE(EnableFakeColdPeer(0));
+    auto& client = *clients_[0];
+    auto service = RealClientTestHelper::NativeClient(client);
+    const std::string key = "dummy_shm_get";
+    const std::string value(128, 'd');
+    P2PWriteRouteConfig local;
+    local.remote_weight = 0.0;
+    ASSERT_EQ(client.put(key, value, local), 0);
+    ASSERT_TRUE(storage->WaitForValue(value));
+    ASSERT_EQ(client.remove(key), 0);
+    ASSERT_TRUE(WaitForOrdinaryRemoval(service->GetMasterClient(), key));
+
+    constexpr size_t capacity = 64 * 1024;
+    auto* shm = ShmHelper::getInstance();
+    auto free_shm = [shm](void* ptr) { EXPECT_EQ(shm->free(ptr), 0); };
+    std::unique_ptr<void, decltype(free_shm)> allocation(
+        shm->allocate(capacity), free_shm);
+    ASSERT_TRUE(allocation);
+    auto* base = static_cast<char*>(allocation.get());
+    const auto segment = shm->get_shm(base);
+    ASSERT_TRUE(segment);
+    const int fd = dup(segment->fd);
+    ASSERT_GE(fd, 0);
+    const auto id = generate_uuid();
+    const auto dummy_base = reinterpret_cast<uint64_t>(base);
+    ASSERT_TRUE(RealClientTestHelper::MapShm(client, fd, dummy_base, capacity,
+                                             /*local=*/true, id));
+
+    auto allocated = client.get_buffer_info_dummy_helper(key, std::nullopt, id);
+    ASSERT_TRUE(allocated);
+    const auto [address, size] = *allocated;
+    ASSERT_EQ(size, value.size());
+    ASSERT_GE(address, dummy_base);
+    ASSERT_LE(address - dummy_base, capacity - size);
+    EXPECT_EQ(std::string_view(base + (address - dummy_base), size), value);
+
+    const size_t offset = capacity - value.size();
+    std::memset(base + offset, 'z', value.size());
+    auto too_large = client.batch_get_into_dummy_helper(
+        {key}, {dummy_base + offset}, {value.size() + 1}, std::nullopt, id);
+    EXPECT_EQ(too_large.at(0), tl::make_unexpected(ErrorCode::INVALID_PARAMS));
+    EXPECT_EQ(std::string_view(base + offset, value.size()),
+              std::string(value.size(), 'z'));
+    auto into = client.batch_get_into_dummy_helper(
+        {key}, {dummy_base + offset}, {value.size()}, std::nullopt, id);
+    ASSERT_TRUE(into.at(0));
+    EXPECT_EQ(*into[0], value.size());
+    EXPECT_EQ(std::string_view(base + offset, value.size()), value);
+    EXPECT_TRUE(client.unmap_shm_internal(id));
+}
+
 TEST_F(P2PRealClientTest, ColdBatchPreservesOrdinaryErrorsAndReadDestinations) {
     const std::string good(128, 'g');
     const std::string query_failure(140, 'q');
@@ -831,10 +1006,34 @@ TEST_F(P2PRealClientTest, ColdBatchPreservesOrdinaryErrorsAndReadDestinations) {
               tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE));
 
     const auto metrics = service->kvcs_peer_->Metrics();
-    EXPECT_NE(metrics.find("p2p_kvcs_cold_read_copy_lock_wait_ns_count 3\n"),
-              std::string::npos);
     EXPECT_NE(metrics.find("p2p_kvcs_cold_read_copy_memcpy_ns_count 3\n"),
               std::string::npos);
+}
+
+TEST_F(P2PRealClientTest, ColdMetricsFollowClientCollectionSetting) {
+    P2PClientService disabled("P2PHANDSHAKE", 0, false, {}, false);
+    P2PClientService enabled("P2PHANDSHAKE", 0, false, {}, true);
+    EXPECT_TRUE(disabled.kvcs_peer_->Metrics().empty());
+    EXPECT_FALSE(enabled.kvcs_peer_->Metrics().empty());
+
+    auto storage = std::make_shared<FakeColdStorage>();
+    ASSERT_NO_FATAL_FAILURE(
+        StartClients(1, "127.0.0.1", 0, TransferDirectionMode::REVERSE,
+                     LocalTransferMode::TE, 0, storage, 30s, false));
+    ASSERT_NO_FATAL_FAILURE(EnableFakeColdPeer(0));
+    auto& client = *clients_[0];
+    auto service = RealClientTestHelper::NativeClient(client);
+    P2PWriteRouteConfig local;
+    local.remote_weight = 0.0;
+    const std::string key = "cold_without_metrics";
+    const std::string value(128, 'm');
+    ASSERT_EQ(client.put(key, value, local), 0);
+    ASSERT_TRUE(storage->WaitForValue(value));
+    ASSERT_EQ(client.remove(key), 0);
+    ASSERT_TRUE(WaitForOrdinaryRemoval(service->GetMasterClient(), key));
+    EXPECT_EQ(client.isExist(key), 1);
+    ExpectValue(client.get_buffer(key), value);
+    EXPECT_TRUE(service->kvcs_peer_->Metrics().empty());
 }
 
 TEST_F(P2PRealClientTest, ColdWriteTimesOutWhileSdkStillOwnsTheBuffer) {
@@ -918,12 +1117,185 @@ TEST_F(P2PRealClientTest, WriteOnlyColdPeerCanRecoverAfterCircuitOpens) {
     EXPECT_EQ(storage->ReadCounts(), (std::pair<size_t, size_t>{0, 0}));
 }
 
+namespace {
+
+bool ColdMetricIs(const P2PKvcsPeer& peer, std::string_view name,
+                  size_t count) {
+    return peer.Metrics().find(std::string("p2p_kvcs_cold_") +
+                               std::string(name) + " " + std::to_string(count) +
+                               "\n") != std::string::npos;
+}
+
+}  // namespace
+
+TEST_F(P2PRealClientTest, ManifestGetCircuitIgnoresInterleavedQueryOutcomes) {
+    const ScopedTestEnv timeout("MOONCAKE_KVCS_COLD_TIMEOUT_MS", "5000");
+    auto storage = std::make_shared<FakeColdStorage>();
+    const std::string multipart(4 * 1024 * 1024 + 37, 'm');
+    const std::string uncertain(129, 'q');
+    storage->failed_get_size = sizeof(uint64_t);
+    storage->uncertain_query_size = uncertain.size();
+    ASSERT_NO_FATAL_FAILURE(StartColdClients(storage, 1));
+    ASSERT_NO_FATAL_FAILURE(EnableFakeColdPeer(0));
+    auto& client = *clients_[0];
+    auto& peer = *RealClientTestHelper::NativeClient(client)->kvcs_peer_;
+    P2PWriteRouteConfig local;
+    local.remote_weight = 0.0;
+    ASSERT_EQ(client.put("manifest", multipart, local), 0);
+    ASSERT_EQ(client.put("uncertain", uncertain, local), 0);
+    ASSERT_TRUE(WaitForColdCondition(
+        [&] { return ColdMetricIs(peer, "write_written_total", 2); }));
+
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_EQ(peer.CheckExists({"uncertain"}).at(0),
+                  tl::make_unexpected(ErrorCode::RPC_FAIL));
+        EXPECT_EQ(peer.CheckExists({"missing"}).at(0),
+                  tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND));
+        EXPECT_EQ(peer.Read({"manifest"}).at(0),
+                  tl::make_unexpected(ErrorCode::RPC_FAIL));
+        if (i == 0) {
+            ASSERT_EQ(client.put("fresh_put", std::string(127, 'p'), local), 0);
+            ASSERT_TRUE(WaitForColdCondition(
+                [&] { return ColdMetricIs(peer, "write_written_total", 3); }));
+        } else if (i == 1) {
+            // A duplicate PUT's successful verification GET must not erase
+            // the two manifest GET failures.
+            ASSERT_EQ(client.remove("uncertain"), 0);
+            ASSERT_TRUE(WaitForOrdinaryRemoval(
+                RealClientTestHelper::NativeClient(client)->GetMasterClient(),
+                "uncertain"));
+            const auto read_keys = storage->ReadCounts().second;
+            ASSERT_EQ(client.put("uncertain", uncertain, local), 0);
+            ASSERT_TRUE(WaitForColdCondition(
+                [&] { return ColdMetricIs(peer, "write_written_total", 4); }));
+            EXPECT_EQ(storage->ReadCounts().second, read_keys + 1);
+        }
+    }
+    ASSERT_TRUE(ColdMetricIs(peer, "circuit_opened_total", 1));
+    const auto dispatched = storage->ReadCounts();
+    EXPECT_EQ(peer.Read({"missing"}).at(0),
+              tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND));
+    EXPECT_EQ(storage->ReadCounts().second, dispatched.second);
+    EXPECT_EQ(peer.CheckExists({"uncertain"}).at(0),
+              tl::make_unexpected(ErrorCode::RPC_FAIL));
+
+    {
+        std::lock_guard lock(storage->mutex);
+        storage->failed_get_size = 0;
+    }
+    ASSERT_TRUE(WaitForColdCondition([&] {
+        const auto result = peer.CheckExists({"manifest"}).at(0);
+        if (result) return *result;
+        EXPECT_EQ(result.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+        return false;
+    }));
+    // An Exists that fetched the manifest is a real GET recovery trial.
+    const auto read = peer.Read({"manifest"});
+    ASSERT_TRUE(read.at(0));
+    EXPECT_EQ((*read.at(0))->size(), multipart.size());
+    EXPECT_TRUE(ColdMetricIs(peer, "circuit_opened_total", 1));
+}
+
+TEST_F(P2PRealClientTest, PartQueryAndPutCircuitsOpenAndRecoverIndependently) {
+    const ScopedTestEnv timeout("MOONCAKE_KVCS_COLD_TIMEOUT_MS", "5000");
+    auto storage = std::make_shared<FakeColdStorage>();
+    constexpr size_t tail_size = 37;
+    const std::string multipart(4 * 1024 * 1024 + tail_size, 'm');
+    const std::string failed_put(257, 'f');
+    storage->uncertain_query_size = tail_size;
+    storage->failed_put_size = failed_put.size();
+    ASSERT_NO_FATAL_FAILURE(StartColdClients(storage, 1));
+    ASSERT_NO_FATAL_FAILURE(EnableFakeColdPeer(0));
+    auto& client = *clients_[0];
+    auto& peer = *RealClientTestHelper::NativeClient(client)->kvcs_peer_;
+    P2PWriteRouteConfig local;
+    local.remote_weight = 0.0;
+    ASSERT_EQ(client.put("multipart_query", multipart, local), 0);
+    ASSERT_TRUE(WaitForColdCondition(
+        [&] { return ColdMetricIs(peer, "write_written_total", 1); }));
+
+    for (size_t i = 1; i <= 3; ++i) {
+        EXPECT_EQ(peer.CheckExists({"multipart_query"}).at(0),
+                  tl::make_unexpected(ErrorCode::RPC_FAIL));
+        ASSERT_EQ(
+            client.put("put_fault_" + std::to_string(i), failed_put, local), 0);
+        ASSERT_TRUE(WaitForColdCondition(
+            [&] { return ColdMetricIs(peer, "write_errors_total", i); }));
+    }
+    ASSERT_TRUE(ColdMetricIs(peer, "circuit_opened_total", 2));
+    {
+        std::lock_guard lock(storage->mutex);
+        storage->uncertain_query_size = 0;
+    }
+    ASSERT_TRUE(WaitForColdCondition([&] {
+        const auto result = peer.CheckExists({"multipart_query"}).at(0);
+        if (result) return *result;
+        EXPECT_EQ(result.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+        return false;
+    }));
+    EXPECT_TRUE(ColdMetricIs(peer, "write_written_total", 1));
+    {
+        std::lock_guard lock(storage->mutex);
+        storage->failed_put_size = 0;
+    }
+    // A new PUT, rather than the successful query, is the PUT trial.
+    size_t attempt = 0;
+    const std::string recovered = "put recovery after query";
+    ASSERT_TRUE(WaitForColdCondition([&] {
+        {
+            std::lock_guard lock(storage->mutex);
+            if (std::any_of(storage->objects.begin(), storage->objects.end(),
+                            [&](const auto& entry) {
+                                return entry.second == recovered;
+                            })) {
+                return true;
+            }
+        }
+        EXPECT_EQ(client.put("put_recovery_" + std::to_string(attempt++),
+                             recovered, local),
+                  0);
+        return false;
+    }));
+    EXPECT_TRUE(ColdMetricIs(peer, "circuit_opened_total", 2));
+}
+
+TEST_F(P2PRealClientTest, MissingPartDoesNotTripColdCircuits) {
+    const ScopedTestEnv timeout("MOONCAKE_KVCS_COLD_TIMEOUT_MS", "5000");
+    auto storage = std::make_shared<FakeColdStorage>();
+    ASSERT_NO_FATAL_FAILURE(StartColdClients(storage, 1));
+    ASSERT_NO_FATAL_FAILURE(EnableFakeColdPeer(0));
+    auto& client = *clients_[0];
+    auto& peer = *RealClientTestHelper::NativeClient(client)->kvcs_peer_;
+    P2PWriteRouteConfig local;
+    local.remote_weight = 0.0;
+    const std::string multipart(4 * 1024 * 1024 + 37, 'm');
+    ASSERT_EQ(client.put("missing_part", multipart, local), 0);
+    ASSERT_TRUE(WaitForColdCondition(
+        [&] { return ColdMetricIs(peer, "write_written_total", 1); }));
+    {
+        std::lock_guard lock(storage->mutex);
+        ASSERT_EQ(std::erase_if(storage->objects,
+                                [](const auto& entry) {
+                                    return entry.first.ends_with(".part_1");
+                                }),
+                  1u);
+    }
+    const auto miss = tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
+    for (int i = 0; i < 4; ++i) {
+        EXPECT_EQ(peer.CheckExists({"missing_part"}).at(0), miss);
+        EXPECT_EQ(peer.LookupSizes({"missing_part"}).at(0), miss);
+        EXPECT_EQ(peer.Read({"missing_part"}).at(0), miss);
+    }
+    EXPECT_TRUE(ColdMetricIs(peer, "circuit_opened_total", 0));
+}
+
 TEST_F(P2PRealClientTest, ColdWriteRecoversWhileReadTrialStillDrains) {
     const ScopedTestEnv timeout("MOONCAKE_KVCS_COLD_TIMEOUT_MS", "1000");
     auto storage = std::make_shared<FakeColdStorage>();
-    storage->hold_get = true;
     const std::string failed(257, 'f');
+    const std::string seed(128, 'r');
     storage->failed_put_size = failed.size();
+    storage->failed_get_size = seed.size();
     ASSERT_NO_FATAL_FAILURE(StartColdClients(storage, 1));
     ASSERT_NO_FATAL_FAILURE(EnableFakeColdPeer(0));
     auto& client = *clients_[0];
@@ -937,18 +1309,25 @@ TEST_F(P2PRealClientTest, ColdWriteRecoversWhileReadTrialStillDrains) {
                    std::to_string(count) + "\n") != std::string::npos;
     };
     const std::string key = "read_trial";
-    const std::string seed(128, 'r');
     ASSERT_EQ(client.put(key, seed, local), 0);
     ASSERT_TRUE(storage->WaitForValue(seed));
     for (size_t i = 1; i <= 3; ++i) {
+        EXPECT_EQ(peer.Read({key}).at(0),
+                  tl::make_unexpected(ErrorCode::RPC_FAIL));
         ASSERT_EQ(client.put("failure_" + std::to_string(i), failed, local), 0);
         ASSERT_TRUE(WaitForColdCondition(
             [&] { return metric_is("write_errors_total", i); }));
     }
-    ASSERT_TRUE(metric_is("circuit_opened_total", 1));
+    ASSERT_TRUE(metric_is("circuit_opened_total", 2));
+    const auto initial_reads = storage->ReadCounts().second;
+    {
+        std::lock_guard lock(storage->mutex);
+        storage->hold_get = true;
+        storage->failed_get_size = 0;
+    }
     EXPECT_TRUE(WaitForColdCondition([&] {
         const auto result = peer.Read({key});
-        if (storage->ReadCounts().second == 0) return false;
+        if (storage->ReadCounts().second == initial_reads) return false;
         EXPECT_EQ(result.at(0),
                   tl::make_unexpected(ErrorCode::OPERATION_TIMEOUT));
         return true;
@@ -977,10 +1356,17 @@ TEST_F(P2PRealClientTest, ColdWriteRecoversWhileReadTrialStillDrains) {
     storage->ReleaseGet();
     EXPECT_TRUE(
         WaitForColdCondition([&] { return metric_is("read_inflight", 0); }));
-    EXPECT_TRUE(metric_is("circuit_opened_total", 2));
-    const auto result = peer.Read({key});
-    ASSERT_TRUE(result.at(0));
-    EXPECT_EQ((*result.at(0))->size(), seed.size());
+    EXPECT_TRUE(metric_is("circuit_opened_total", 3));
+    EXPECT_TRUE(WaitForColdCondition([&] {
+        const auto result = peer.Read({key}).at(0);
+        if (!result) {
+            EXPECT_EQ(result.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+            return false;
+        }
+        EXPECT_EQ((*result)->size(), seed.size());
+        return true;
+    }));
+    EXPECT_TRUE(metric_is("circuit_opened_total", 3));
 }
 
 TEST_F(P2PRealClientTest, MultipartColdObjectCanBeRepairedByAnotherPeer) {
@@ -1138,18 +1524,19 @@ TEST_F(P2PRealClientTest, QueuedColdReadTimeoutsDoNotTripCircuit) {
     const auto drained = peer.Metrics();
     EXPECT_EQ(PeerPhaseCount(drained, "exists", "read_timeout_drain"), 0);
     EXPECT_TRUE(metric_is("read_inflight", 0));
-    const auto recovered = lookup();
-    ASSERT_TRUE(recovered.at(0));
-    EXPECT_TRUE(*recovered.at(0));
+    const auto available = lookup();
+    ASSERT_TRUE(available.at(0));
+    EXPECT_TRUE(*available.at(0));
 
     {
         std::lock_guard lock(storage->mutex);
         storage->failed_get_size = value.size();
     }
-    for (int i = 0; i < 3; ++i) {
-        EXPECT_EQ(peer.Read({key}).at(0),
-                  tl::make_unexpected(ErrorCode::RPC_FAIL));
-    }
+    // The Query did not reset the active GET timeout. Two more GET failures
+    // trip the circuit; the queued timeout must not count as a third failure.
+    EXPECT_EQ(peer.Read({key}).at(0), tl::make_unexpected(ErrorCode::RPC_FAIL));
+    EXPECT_TRUE(metric_is("circuit_opened_total", 0));
+    EXPECT_EQ(peer.Read({key}).at(0), tl::make_unexpected(ErrorCode::RPC_FAIL));
     EXPECT_TRUE(metric_is("circuit_opened_total", 1));
 }
 

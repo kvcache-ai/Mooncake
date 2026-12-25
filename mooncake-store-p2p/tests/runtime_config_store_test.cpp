@@ -122,15 +122,36 @@ TEST_F(RuntimeConfigTest, KvcsEnablementIsStartupOnly) {
     ASSERT_TRUE(status["enabled"].isBool());
     EXPECT_FALSE(status["enabled"].asBool());
     EXPECT_EQ(HttpPost(Url("/kvcs/config", "enabled=true")).status, 404);
-    EXPECT_EQ(
-        HttpPost(Url("/config/update"), R"({"kvcs_enabled":true})").status,
-        400);
-    const auto after = HttpGet(Url("/kvcs/config"));
-    ASSERT_EQ(after.status, 200);
-    EXPECT_EQ(ParseJson(after.body), status);
+
     const auto full = HttpGet(Url("/config"));
     ASSERT_EQ(full.status, 200);
-    EXPECT_EQ(ParseJson(full.body)["kvcs_enabled"], status["enabled"]);
+    const auto config = ParseJson(full.body);
+    EXPECT_FALSE(config.isMember("kvcs_enabled"));
+    EXPECT_EQ(config, ParseJson(p2p_store().exportConfig().toStyledString()));
+
+    const auto round_trip = HttpPost(Url("/config/update"), full.body);
+    EXPECT_EQ(round_trip.status, 200);
+    EXPECT_EQ(ParseJson(round_trip.body), config);
+
+    auto rejected = config;
+    rejected["write"]["max_candidates"] =
+        config["write"]["max_candidates"].asUInt64() + 1;
+    rejected["read"]["max_candidates"] =
+        config["read"]["max_candidates"].asUInt64() + 1;
+    const bool enabled = status["enabled"].asBool();
+    for (const bool requested : {enabled, !enabled}) {
+        SCOPED_TRACE(requested);
+        rejected["kvcs_enabled"] = requested;
+        const auto response =
+            HttpPost(Url("/config/update"), rejected.toStyledString());
+        EXPECT_EQ(response.status, 400);
+        const auto current = HttpGet(Url("/config"));
+        ASSERT_EQ(current.status, 200);
+        EXPECT_EQ(ParseJson(current.body), config);
+        const auto after = HttpGet(Url("/kvcs/config"));
+        ASSERT_EQ(after.status, 200);
+        EXPECT_EQ(ParseJson(after.body), status);
+    }
 }
 
 TEST_F(RuntimeConfigTest, KvcsStartupConfigRejectsNonBoolean) {

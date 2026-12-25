@@ -95,10 +95,6 @@ class P2PClientService final {
     tl::expected<void, ErrorCode> unregisterLocalMemory(
         void* addr, bool update_metadata = true);
 
-    tl::expected<void, ErrorCode> RegisterSharedHostBuffer(
-        void* addr, size_t size, size_t usable_size,
-        const std::string& location);
-
     /**
      * @brief Proactively unregister from the master, pause heartbeats, and
      * switch to a stable LOCAL_ONLY service.
@@ -384,8 +380,7 @@ class P2PClientService final {
         return service_state_.load(std::memory_order_acquire);
     }
     bool IsLocalService() const;
-    // Caller holds host_buffers_mutex_ through validation and any byte copy.
-    bool IsHostMemoryLocked(std::span<const Slice> slices) const;
+    bool IsKvcsEnabled() const;
     void PublishServiceState(P2PClientServiceState state, const char* reason)
         REQUIRES(lifecycle_mutex_);
 
@@ -577,11 +572,41 @@ class P2PClientService final {
         std::vector<ResolvedRoute> pre_fetched);
 
    private:
+    friend class RealClient;
+
+    using ColdCopy = std::function<void()>;
+    // Validate every actual slice and keep it live through the synchronous
+    // copy.
+    using ColdDestination =
+        std::function<bool(std::span<const Slice>, const ColdCopy&)>;
+    // Resolve a destination before the KVCS read, retaining any identities
+    // needed to revalidate it after the read.
+    using ResolveColdDestination =
+        std::function<ColdDestination(std::span<const Slice>)>;
+
+    static bool ContainsSlice(const Slice& range, const Slice& slice);
+    bool IsLocalBuffer(const Slice& slice) const;
+
+    // Only the translated Dummy helpers may supply a trusted SHM destination
+    // or allocator. They hold the ShmContext read lock for the entire call.
+    static ColdDestination TranslatedColdDestination(std::span<const Slice>);
+    std::vector<tl::expected<std::shared_ptr<BufferHandle>, ErrorCode>>
+    BatchGetAllocated(const std::vector<std::string>& keys,
+                      const std::optional<P2PReadRouteConfig>& config,
+                      std::shared_ptr<ClientBufferAllocator> allocator,
+                      bool dummy_allocator);
+    std::vector<tl::expected<int64_t, ErrorCode>> BatchGetInto(
+        const std::vector<std::string>& keys,
+        const std::vector<std::vector<void*>>& all_buffers,
+        const std::vector<std::vector<size_t>>& all_sizes,
+        const std::optional<P2PReadRouteConfig>& config,
+        const ResolveColdDestination& resolve_destination = {});
+
     template <typename ResultT, typename CreateHandlesFn, typename ExtractFn,
-              typename ColdEligibleFn, typename PrepareColdFn>
+              typename DestinationFn, typename PrepareColdFn>
     std::vector<tl::expected<ResultT, ErrorCode>> BatchGetImpl(
         const std::vector<std::string>& keys, CreateHandlesFn&& create_handles,
-        ExtractFn&& extract, ColdEligibleFn&& cold_eligible,
+        ExtractFn&& extract, DestinationFn&& resolve_destination,
         PrepareColdFn&& prepare_cold);
 
     std::vector<tl::expected<ReadTaskHandle, ErrorCode>> BatchCreateGetHandles(
@@ -737,8 +762,6 @@ class P2PClientService final {
     int metric_sync_heartbeat_count_ = 0;
     P2PMasterClient master_client_;
     std::unique_ptr<P2PKvcsPeer> kvcs_peer_;
-    mutable std::mutex host_buffers_mutex_;
-    std::map<uintptr_t, size_t> shared_host_buffers_;
     uint16_t client_rpc_port_ = 0;
 
     std::unique_ptr<coro_rpc::coro_rpc_server> client_rpc_server_;

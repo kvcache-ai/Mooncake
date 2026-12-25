@@ -28,10 +28,11 @@ class P2PKvcsPeer {
             const P2PKvcsDriverConfig&)>;
     using ReadBuffer = std::shared_ptr<const std::vector<std::byte>>;
 
-    explicit P2PKvcsPeer(std::function<bool()> online);
+    P2PKvcsPeer(std::function<bool()> online, bool collect_metrics);
     P2PKvcsPeer(
         std::function<bool()> online, DriverFactory driver_factory,
-        std::chrono::milliseconds write_timeout = std::chrono::seconds(30));
+        std::chrono::milliseconds write_timeout = std::chrono::seconds(30),
+        bool collect_metrics = true);
     ~P2PKvcsPeer();
 
     EventConsumer* CommitConsumer();
@@ -44,8 +45,7 @@ class P2PKvcsPeer {
         const std::vector<std::string>& keys);
     [[nodiscard]] std::vector<tl::expected<ReadBuffer, ErrorCode>> Read(
         const std::vector<std::string>& keys);
-    void RecordReadCopy(std::chrono::steady_clock::duration lock_wait,
-                        std::chrono::steady_clock::duration copy_time);
+    void RecordReadCopy(std::chrono::steady_clock::duration copy_time);
     [[nodiscard]] std::string Metrics() const;
 
    private:

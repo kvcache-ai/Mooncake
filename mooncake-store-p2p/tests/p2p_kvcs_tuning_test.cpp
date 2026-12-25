@@ -427,6 +427,34 @@ TEST_F(P2PKvcsTuningTest, DataOperationsPreserveStatusAndExactReadLength) {
     ExpectBatches(BatchOp::kGet, {1, 1, 1});
 }
 
+TEST_F(P2PKvcsTuningTest, BufferedGetTreatsZeroAndEnoentAsMisses) {
+    ASSERT_NO_FATAL_FAILURE(UseSingleWorkerWindows());
+    ASSERT_EQ(setenv("MOONCAKE_KVCS_READ_KEYS_PER_BATCH", "2", 1), 0);
+    auto driver = Create();
+    ASSERT_TRUE(driver.has_value());
+    ASSERT_NO_FATAL_FAILURE(ObserveFake(RTLD_NOLOAD));
+    std::string buffer(2, '\0');
+    const auto io = SplitObject(buffer);
+    const auto get = [&] { return (*driver)->Get(io, Clock::now() + 5s); };
+
+    sdk_->get_responses = {{"object.part_0", {0, 0}},
+                           {"object.part_1", {-ENOENT, 0}}};
+    EXPECT_EQ(get(), std::vector<ErrorCode>{kNotFound});
+    EXPECT_EQ(buffer, std::string(2, '\0'));
+
+    sdk_->batch_return[BatchOp::kGet] = -EIO;
+    EXPECT_EQ(get(), std::vector<ErrorCode>{kUnknown});
+    sdk_->batch_return[BatchOp::kGet] = -ETIMEDOUT;
+    EXPECT_EQ(get(), kSdkReadTimeout);
+    sdk_->batch_return[BatchOp::kGet].reset();
+
+    sdk_->get_responses["object.part_1"] = {-ETIMEDOUT, 0};
+    EXPECT_EQ(get(), kSdkReadTimeout);
+    sdk_->get_responses["object.part_1"] = {-EIO, 0};
+    EXPECT_EQ(get(), std::vector<ErrorCode>{ErrorCode::TRANSFER_FAIL});
+    ExpectBatches(BatchOp::kGet, {2, 2, 2, 2, 2});
+}
+
 TEST_F(P2PKvcsTuningTest, CallbackGetUsesActualLengthAndOrderedOutcomes) {
     ASSERT_NO_FATAL_FAILURE(UseSingleWorkerWindows());
     ASSERT_EQ(setenv("MOONCAKE_KVCS_READ_KEYS_PER_BATCH", "8", 1), 0);

@@ -89,9 +89,15 @@ static void parallel_prefault_range(void* base, size_t len,
 }
 
 bool ShmHelper::cleanup() {
-    std::lock_guard<std::mutex> lock(shm_mutex_);
+    decltype(shms_) detached;
+    {
+        std::lock_guard lock(shm_mutex_);
+        detached.swap(shms_);
+    }
     bool ret = true;
-    for (auto& shm : shms_) {
+    for (auto& shm : detached) {
+        std::unique_lock mapping_lock(shm->mapping_mutex_);
+        shm->active_ = false;
         if (shm->fd != -1) {
             close(shm->fd);
             shm->fd = -1;
@@ -105,7 +111,6 @@ bool ShmHelper::cleanup() {
             shm->base_addr = nullptr;
         }
     }
-    shms_.clear();
     return ret;
 }
 
@@ -229,21 +234,33 @@ std::shared_ptr<ShmHelper::ShmSegment> ShmHelper::find_segment(
     return nullptr;
 }
 
+std::shared_lock<std::shared_mutex> ShmHelper::pin_mapping(
+    const std::shared_ptr<ShmSegment>& shm) {
+    if (!shm) return {};
+    std::shared_lock lock(shm->mapping_mutex_);
+    if (!shm->active_) return {};
+    return lock;
+}
+
 int ShmHelper::free(void* addr) {
-    std::lock_guard<std::mutex> lock(shm_mutex_);
-    for (auto it = shms_.begin(); it != shms_.end(); ++it) {
-        if ((*it)->base_addr == addr) {
-            if ((*it)->fd != -1) {
-                close((*it)->fd);
+    if (auto shm = get_shm(addr)) {
+        // Wait for this mapping's copies without holding the SHM index lock.
+        std::unique_lock mapping_lock(shm->mapping_mutex_);
+        std::lock_guard lock(shm_mutex_);
+        auto it = std::find(shms_.begin(), shms_.end(), shm);
+        if (it != shms_.end() && shm->base_addr == addr) {
+            if (shm->fd != -1) {
+                close(shm->fd);
+                shm->fd = -1;
             }
-            if ((*it)->base_addr &&
-                munmap((*it)->base_addr, (*it)->size) == -1) {
+            if (munmap(shm->base_addr, shm->size) == -1) {
                 LOG(ERROR) << "Failed to unmap shared memory during free: "
                            << strerror(errno);
                 return -1;
             }
+            shm->active_ = false;
             LOG(INFO) << "Freed shared memory at " << addr
-                      << ", size: " << (*it)->size;
+                      << ", size: " << shm->size;
             shms_.erase(it);
             return 0;
         }
