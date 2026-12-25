@@ -328,6 +328,13 @@ if(NOT SKBUILD)
     FILES_MATCHING
     PATTERN "*.py")
 
+  install(
+    DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../python/mooncake/compression/"
+    DESTINATION "${MOONCAKE_PYTHON_INSTALL_DIR}/compression"
+    COMPONENT python
+    FILES_MATCHING
+    PATTERN "*.py")
+
   if(WITH_TE)
     install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../python/mooncake/engine.pyi"
             DESTINATION ${MOONCAKE_PYTHON_INSTALL_DIR})
