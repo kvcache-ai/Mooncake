@@ -172,9 +172,13 @@ struct RdmaSlice {
     // asynchronous completion handling has finished with the slice.
     int source_gpu_ordinal = -1;
     int target_gpu_ordinal = -1;
+    // Set only for GPU memory (ordinal >= 0 on that side), the only case
+    // GdrReachability learns about; empty or null otherwise. The machine id
+    // points at a process-wide interned copy that is never freed, so a slice
+    // does not copy and free the long id string on every use.
     std::string source_nic_name;
     std::string target_nic_name;
-    std::string target_machine_id;
+    const std::string* target_machine_id = nullptr;
 
     std::weak_ptr<RdmaEndPoint> ep_weak_ptr;
     // Whether this slice's posted WR generates a CQE during normal operation.
