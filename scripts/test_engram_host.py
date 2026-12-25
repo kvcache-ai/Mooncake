@@ -1,6 +1,8 @@
 """CPU contracts and opt-in multi-process MemFabric Host smoke test."""
 
 import os
+import sys
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -13,7 +15,12 @@ except ModuleNotFoundError as exc:
     if exc.name != "mooncake._engram":
         raise
     # In a source checkout the wheel's private package is still named engram.
+    import engram
     from engram.remote.memfabric_gva.host_layout import HostLayout
+
+    @pytest.fixture(autouse=True)
+    def source_package(monkeypatch):
+        monkeypatch.setitem(sys.modules, "mooncake._engram", engram)
 
 
 def specs(rows=11, width=264):
@@ -22,7 +29,7 @@ def specs(rows=11, width=264):
 
 def config(rank, world, url):
     return EngramStoreConfig(
-        backend="memfabric_gva",
+        backend="memfabric",
         assignment="manual",
         group_id="host-smoke",
         group_size=world,
@@ -33,8 +40,7 @@ def config(rank, world, url):
         num_callers=1,
         max_lookup_rows=64,
         timeout=45,
-        memfabric_store_url=url,
-        contribute=rank != 1,
+        backend_options={"store_url": url, "contribute": rank != 1},
     )
 
 
@@ -42,16 +48,60 @@ def test_host_config():
     from dataclasses import replace
 
     cfg = config(1, 3, "tcp://localhost:18000")
-    assert cfg.host_offload and not cfg.contribute
+    assert not cfg.backend_options["contribute"]
     for changes in (
         dict(contribute=1),
         dict(contribute=None),
-        dict(memfabric_bm_id=1, memfabric_bm_direct_access=True),
-        dict(memfabric_start_store=True),
-        dict(memfabric_store_url="tcp://host"),
+        dict(bm_id=1, bm_direct_access=True),
+        dict(start_store=True),
+        dict(store_url="tcp://host"),
     ):
         with pytest.raises(ValueError):
-            replace(cfg, **changes)
+            replace(cfg, backend_options=cfg.backend_options | changes)
+
+
+@pytest.mark.parametrize("rank,bounds", [(0, (0, 6)), (1, (0, 0)), (2, (6, 11))])
+def test_host_dispatch(monkeypatch, rank, bounds):
+    from mooncake._engram.remote import control
+    from mooncake._engram.remote.memfabric_gva import host
+
+    assignment = Mock(group_size=3, shard_id=rank)
+    join = Mock(return_value=assignment)
+    monkeypatch.setattr(control, "Assignment", join)
+    pool = Mock(ready=False, views={"a": object()})
+    pool.local_range.return_value = bounds
+    create = Mock(return_value=pool)
+    monkeypatch.setattr(host, "HostBackend", create)
+    cfg = config(rank, 3, "tcp://host:18000")
+    store = EngramStore(tables=specs(), namespace="example", config=cfg)
+    join.assert_called_once_with(cfg, pool_suffix=("tcp://host:18000",))
+    create.assert_not_called()
+    with pytest.raises(RuntimeError, match="Publish"):
+        store.mapped_rows("a")
+    with pytest.raises(ValueError, match="contribute"):
+        store.populate_and_sync({}, table_owners={"a": 0})
+    assert store.local_row_range("a") == bounds
+    assert create.call_args.args[-1].contribute == (rank != 1)
+    rows = (
+        {"a": np.zeros((bounds[1] - bounds[0], 264), dtype=np.uint8)}
+        if rank != 1
+        else {}
+    )
+    store.populate_and_sync(rows)
+    pool.populate.assert_called_once_with(rows)
+    create.assert_called_once()
+    pool.ready = True
+    assert store.mapped_rows("a") is pool.views["a"]
+    store.lookup(["a"], [[3]], None, stream=42)
+    pool.lookup.assert_called_once_with(("a",), [[3]], None, 42, (0,))
+    pool.close.side_effect = [RuntimeError("peer"), None]
+    with pytest.raises(RuntimeError, match="peer"):
+        store.close()
+    assignment.close.assert_not_called()
+    store.close()
+    assignment.close.assert_called_once()
+    with pytest.raises(RuntimeError, match="closed"):
+        store.local_row_range("a")
 
 
 @pytest.mark.parametrize("owners", [[], [1, 1], [-1], [3]])
@@ -147,7 +197,7 @@ def test_host_smoke():
     store = EngramStore(tables=specs(), namespace="host-lookup", config=cfg)
     with store:
         start, end = store.local_row_range("a")
-        assert cfg.contribute or (start, end) == (0, 0)
+        assert cfg.backend_options["contribute"] or (start, end) == (0, 0)
         rows = np.arange(11 * 264, dtype=np.uint8).reshape(11, 264)
         store.populate_and_sync({"a": rows[start:end]} if start < end else {})
         stream = torch.npu.current_stream()

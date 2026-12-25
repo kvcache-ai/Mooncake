@@ -32,11 +32,12 @@ def test_memfabric_gva_byte_rows_and_mask():
         caller_id=0,
         num_callers=1,
         max_lookup_rows=3,
-        memfabric_store_url=store_url,
-        memfabric_bm_id=int(os.environ.get("MOONCAKE_TEST_ENGRAM_GVA_BM_ID", "0")),
-        memfabric_start_store=os.environ.get("MOONCAKE_TEST_ENGRAM_GVA_START_STORE")
-        == "1",
-        memfabric_bm_direct_access=True,
+        backend_options=dict(
+            store_url=store_url,
+            bm_id=int(os.environ.get("MOONCAKE_TEST_ENGRAM_GVA_BM_ID", "0")),
+            start_store=os.environ.get("MOONCAKE_TEST_ENGRAM_GVA_START_STORE") == "1",
+            bm_direct_access=True,
+        ),
     )
     with EngramStore(
         tables={"table": {"num_rows": 3, "row_bytes": 264}},

@@ -25,7 +25,8 @@ def check(status, op):
 
 
 class HostBackend:
-    def __init__(self, config, tables, assignment, namespace):
+    def __init__(self, config, tables, assignment, namespace, options):
+        self.options = options
         import torch
         import torch_npu  # noqa: F401
         from memfabric_hybrid import offload
@@ -45,13 +46,13 @@ class HostBackend:
         native = offload.OffloadConfig()
         native.device_id = self.device.index
         native.world_size = config.group_size * config.num_callers
-        native.store_url = config.memfabric_store_url
+        native.store_url = self.options.store_url
         native.scene = offload.Scene.SHARED
         soc = torch.npu.get_device_name(self.device)
         if soc.startswith(("Ascend910B", "Ascend950")):
             native.executor = offload.Executor.AICPU
         rank, owners = self.pool.join(
-            native, config.contribute, max(1, int(config.timeout))
+            native, self.options.contribute, max(1, int(config.timeout))
         )
         try:
             self._initialize(
@@ -70,8 +71,10 @@ class HostBackend:
         # Mooncake's independent group before publishing any weights.
         rendezvous = assignment.rendezvous(namespace, "offload", config.timeout)
         member = assignment.shard_id * config.num_callers + config.caller_id
-        identity = fingerprint([tables, list(owners), config.memfabric_store_url])
-        rendezvous.publish(f"member/{member}", [identity, rank, config.contribute])
+        identity = fingerprint([tables, list(owners), self.options.store_url])
+        rendezvous.publish(
+            f"member/{member}", [identity, rank, self.options.contribute]
+        )
         seen = set()
         for i in range(native.world_size):
             key, peer, contributes = rendezvous.wait(f"member/{i}")
@@ -84,7 +87,7 @@ class HostBackend:
                 raise ValueError("MemFabric group or contributor mismatch")
             seen.add(peer)
         native.reserve_size = layout.reserve
-        native.alloc_size = layout.reserve if config.contribute else 0
+        native.alloc_size = layout.reserve if self.options.contribute else 0
         check(self.pool.initialize(native), "initialize")
         self._allocate(config, layout, owners, soc)
 
@@ -92,7 +95,7 @@ class HostBackend:
         import torch
 
         try:
-            if config.contribute:
+            if self.options.contribute:
                 address = self.pool.malloc(layout.reserve, 0)
                 if not address:
                     raise MemoryError("MemFabric Host allocation failed")

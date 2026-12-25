@@ -4,7 +4,6 @@ import errno
 import gc
 import os
 import sys
-import threading
 from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -97,7 +96,23 @@ def test_auto_and_manual_config_have_distinct_placement_contracts():
         replace(manual, group_id=None)
 
 
-def test_memfabric_gva_config_and_bm_layout(monkeypatch):
+@pytest.fixture
+def remote_package(monkeypatch):
+    """Use the wheel package or its source tree equivalent for dispatch tests."""
+    try:
+        __import__("mooncake._engram")
+    except ModuleNotFoundError as exc:
+        if exc.name != "mooncake._engram":
+            raise
+        monkeypatch.syspath_prepend(
+            str(Path(__file__).resolve().parents[1] / "mooncake-store" / "src")
+        )
+        import engram
+
+        monkeypatch.setitem(sys.modules, "mooncake._engram", engram)
+
+
+def test_memfabric_gva_config_and_bm_layout(monkeypatch, remote_package):
     monkeypatch.syspath_prepend(
         str(Path(__file__).resolve().parents[1] / "mooncake-store" / "src")
     )
@@ -106,21 +121,22 @@ def test_memfabric_gva_config_and_bm_layout(monkeypatch):
 
     config = remote_config(
         backend="memfabric_gva",
-        memfabric_store_url="tcp://host:8570",
-        memfabric_bm_id=3,
-        memfabric_bm_direct_access=True,
+        backend_options=dict(
+            store_url="tcp://host:8570", bm_id=3, bm_direct_access=True
+        ),
     )
-    assert config.memfabric_bm_id == 3
+    assert config.backend_options["bm_id"] == 3
     for change in (
-        {"memfabric_bm_id": 64},
-        {"memfabric_bm_id": True},
-        {"memfabric_store_url": ""},
-        {"memfabric_bm_direct_access": False},
+        {"bm_id": 64},
+        {"bm_id": True},
+        {"store_url": ""},
+        {"bm_direct_access": False},
+        {"contribute": True},
     ):
         with pytest.raises(ValueError):
-            replace(config, **change)
+            replace(config, backend_options=config.backend_options | change)
     with pytest.raises(ValueError):
-        replace(remote_config(), memfabric_bm_id=3)
+        replace(remote_config(), backend_options=config.backend_options)
 
     def get_soc_name():
         return soc_name
@@ -204,24 +220,61 @@ def test_memfabric_bm_runtime_uses_explicit_rank_and_releases(monkeypatch):
     assert calls[-2:] == ["bm-uninitialize", "mf-uninitialize"]
 
 
-def test_remote_close_keeps_resources_when_peer_barrier_fails():
-    store = object.__new__(EngramStore)
-    store._lock = threading.RLock()
-    store._closed = False
-    store._cuda_lookups = {}
-    store._cuda_tables = {}
-    store._mappings = {}
-    backend = SimpleNamespace(close=lambda: (_ for _ in ()).throw(RuntimeError("peer")))
-    assignment = SimpleNamespace(close=lambda: None)
-    store._remote = backend
-    store._assignment = assignment
+def test_memfabric_explicit_bm_dispatch(monkeypatch, remote_package):
+    from unittest.mock import Mock
+    from mooncake._engram.remote import control
+    from mooncake._engram.remote.memfabric_gva import backend
+
+    assignment = Mock(group_size=2, shard_id=0)
+    monkeypatch.setattr(control, "Assignment", Mock(return_value=assignment))
+    factory = Mock()
+    monkeypatch.setattr(backend, "MemFabricGvaBackend", factory)
+    config = remote_config(
+        backend="memfabric_gva",
+        backend_options=dict(
+            store_url="tcp://host:8570", bm_id=3, bm_direct_access=True
+        ),
+    )
+    tables = {name: {"num_rows": 4, "row_bytes": 8} for name in ("a", "b")}
+    with EngramStore(tables=tables, namespace="test", config=config) as store:
+        with pytest.raises(NotImplementedError):
+            store.local_row_range("a")
+        with pytest.raises(ValueError, match="table_owners"):
+            store.populate_and_sync({})
+        factory.assert_not_called()
+        store.populate_and_sync({"a": object()}, table_owners={"a": 0, "b": 1})
+        assert factory.call_args.kwargs["config"].bm_id == 3
+        assert store.mapped_rows("a") is None
+    factory.return_value.close.assert_called_once()
+    assignment.close.assert_called_once()
+
+
+def test_deepep_publish_and_failed_close(monkeypatch, remote_package):
+    from unittest.mock import Mock
+    from mooncake._engram.remote import control
+    from mooncake._engram.remote.deepep_rdma import backend
+
+    assignment = Mock(group_size=2, shard_id=0, identity="session")
+    monkeypatch.setattr(control, "Assignment", Mock(return_value=assignment))
+    remote = SimpleNamespace(close=Mock(side_effect=RuntimeError("peer")))
+    factory = Mock(return_value=remote)
+    monkeypatch.setattr(backend, "DeepEPBackend", factory)
+    tables = {name: {"num_rows": 4, "row_bytes": 8} for name in ("a", "b")}
+    store = EngramStore(tables=tables, namespace="test", config=remote_config())
+    assert store.mapped_rows("a") is None
+    with pytest.raises(NotImplementedError):
+        store.local_row_range("a")
+    with pytest.raises(TypeError):
+        store.populate_and_sync({})
+    owners = {"a": 0, "b": 1}
+    store.populate_and_sync({"a": object()}, table_owners=owners)
+    factory.assert_called_once()
+    assert factory.call_args.kwargs["owners"] == owners
+    assert factory.call_args.kwargs["session_id"] == "session"
     with pytest.raises(RuntimeError, match="peer"):
         store.close()
-    assert store._remote is backend and store._assignment is assignment
-    assert not store._closed
-    backend.close = lambda: None
-    store.close()
-    assert store._closed
+    assignment.close.assert_called_once()
+    assert store._remote is None
 
 
 @pytest.mark.parametrize("nic_filter", [None, "=mlx5_0", "=mlx5_0,mlx5_1"])

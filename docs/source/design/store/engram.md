@@ -245,10 +245,10 @@ import torch
 
 # Three workers on one node. Worker 1 contributes no table storage.
 config = EngramStoreConfig(
-    backend="memfabric_gva", assignment="auto", group_size=1,
+    backend="memfabric", assignment="auto", group_size=1,
     node_id=node_id, model_key=checkpoint_id, caller_id=worker_id,
     num_callers=3, max_lookup_rows=4096,
-    memfabric_store_url="tcp://host:18500", contribute=worker_id != 1,
+    backend_options={"store_url": "tcp://host:18500", "contribute": worker_id != 1},
 )
 specs = {"layer0": {"num_rows": 11, "row_bytes": 264}}
 with EngramStore(tables=specs, namespace="model-v1", config=config) as store:
@@ -285,7 +285,8 @@ use `owner, local = divmod(id - offset, view.rows_per_owner)` and read
 standard lookup and decode the selected rows in the model. Finish device
 work and destroy graphs before collectively closing the Store.
 
-To migrate from BM, omit all BM options, supply `contribute`, load row
+To migrate from BM, select `backend="memfabric"`, supply only `store_url` and
+`contribute` in `backend_options`, load row
 ranges and omit `table_owners`. The BM adapter's whole-head loader cannot
 be reused unchanged. Host initialization errors never select BM.
 
@@ -296,8 +297,8 @@ for two contributors and one reader. Set MOONCAKE_HOST_GRAPH=1 for replay.
 
 ## Experimental MemFabric BM GVA lookup on Ascend supernodes
 
-`backend="memfabric_gva"` with explicit `memfabric_bm_id` and
-`memfabric_bm_direct_access=True` creates a MemFabric Big Memory (BM) object and
+`backend="memfabric_gva"` with explicit `bm_id` and
+`bm_direct_access=True` creates a MemFabric Big Memory (BM) object and
 places each owner's immutable byte rows in its contributed HBM. Readers obtain
 the owner's BM GVA and run the existing AscendC gather kernel. This direct-read
 path requires A3/A5 validation: MemFabric documents BM GVA and copy APIs, but
@@ -315,9 +316,11 @@ config = EngramStoreConfig(
     node_id=runtime_node_id, model_key=checkpoint_identity,
     caller_id=local_caller_id, num_callers=local_caller_count,
     max_lookup_rows=maximum_submitted_ids,
-    memfabric_store_url="tcp://config-store:8570",
-    memfabric_bm_id=layer_unique_id,
-    memfabric_bm_direct_access=True,
+    backend_options={
+        "store_url": "tcp://config-store:8570",
+        "bm_id": layer_unique_id,
+        "bm_direct_access": True,
+    },
 )
 store = EngramStore(tables=all_head_specs, namespace=layer_namespace, config=config)
 store.populate_and_sync(local_tables, table_owners=head_owners)
@@ -326,9 +329,9 @@ store.lookup(head_names, npu_ids, npu_output, offsets=head_offsets,
 ```
 
 The runtime supplies a distinct BM object ID in `[0,64)` for each live
-Engram namespace. `memfabric_bm_direct_access=True` is an explicit opt-in; the
+Engram namespace. `bm_direct_access=True` is an explicit opt-in; the
 default rejects this backend until direct access is enabled explicitly.
-`memfabric_start_store=True` may be
+`start_store=True` may be
 set only for BM rank 0 when that rank starts the MemFabric config store;
 otherwise start it separately.
 Every node must have the same `num_callers`. The backend assigns each caller a

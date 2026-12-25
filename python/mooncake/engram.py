@@ -25,7 +25,7 @@ __all__ = ["EngramStore", "EngramStoreConfig"]
 
 @dataclass(frozen=True)
 class EngramStoreConfig:
-    """One flat configuration; model-specific table metadata stays in Store.
+    """Store configuration. Model-specific table metadata stays in Store.
 
     Remote node/model identity, caller numbering and lookup capacity are
     supplied by the inference runtime, not by its user-facing JSON config.
@@ -45,70 +45,19 @@ class EngramStoreConfig:
     num_callers: int | None = None
     max_lookup_rows: int | None = None
     timeout: float = 300
-    memfabric_store_url: str | None = None
-    memfabric_bm_id: int | None = None
-    memfabric_start_store: bool = False
-    memfabric_bm_direct_access: bool = False
-    contribute: bool | None = None
-
-    @property
-    def host_offload(self):
-        return self.backend == "memfabric_gva" and self.memfabric_bm_id is None
+    backend_options: dict | None = None
 
     def __post_init__(self):
-        if self.backend not in ("local", "deepep_rdma", "memfabric_gva"):
+        if self.backend not in ("local", "deepep_rdma", "memfabric", "memfabric_gva"):
             raise ValueError(f"Unsupported Engram backend: {self.backend!r}")
         if type(self.persistent) is not bool:
             raise ValueError("persistent must be a bool")
-        if type(self.memfabric_start_store) is not bool:
-            raise ValueError("memfabric_start_store must be a bool")
-        if type(self.memfabric_bm_direct_access) is not bool:
-            raise ValueError("memfabric_bm_direct_access must be a bool")
-        if self.backend == "memfabric_gva":
-            if not isinstance(
-                self.memfabric_store_url, str
-            ) or not self.memfabric_store_url.startswith(("tcp://", "etcd://")):
-                raise ValueError("memfabric_gva requires a MemFabric config-store URL")
-            if self.host_offload:
-                from urllib.parse import urlsplit
+        if self.backend in ("memfabric", "memfabric_gva"):
+            from ._engram.remote.memfabric_gva import validate_options
 
-                endpoint = urlsplit(self.memfabric_store_url)
-                if (
-                    endpoint.scheme != "tcp"
-                    or not endpoint.hostname
-                    or not endpoint.port
-                ):
-                    raise ValueError("Host offload requires tcp://host:port")
-                if type(self.contribute) is not bool:
-                    raise ValueError("Host offload requires contribute=True or False")
-                if self.memfabric_start_store or self.memfabric_bm_direct_access:
-                    raise ValueError("Host offload does not use BM options")
-            elif (
-                type(self.memfabric_bm_id) is not int
-                or not 0 <= self.memfabric_bm_id < 64
-            ):
-                raise ValueError("memfabric_bm_id must be in [0,64)")
-            if not self.host_offload and not self.memfabric_bm_direct_access:
-                raise ValueError(
-                    "BM AICore GVA reads require explicit "
-                    "memfabric_bm_direct_access=True"
-                )
-        elif (
-            any(
-                getattr(self, name) is not None
-                for name in (
-                    "memfabric_store_url",
-                    "memfabric_bm_id",
-                )
-            )
-            or self.memfabric_start_store
-            or self.memfabric_bm_direct_access
-        ):
-            raise ValueError("MemFabric settings require backend='memfabric_gva'")
-        if self.contribute is not None and not self.host_offload:
-            raise ValueError(
-                "contribute requires MemFabric Host offload without BM options"
-            )
+            validate_options(self.backend, self.backend_options)
+        elif self.backend_options is not None:
+            raise ValueError(f"{self.backend} does not accept backend_options")
         if self.local_dir is not None and (
             not isinstance(self.local_dir, (str, os.PathLike))
             or not os.fspath(self.local_dir)
@@ -136,10 +85,10 @@ class EngramStoreConfig:
                 "max_lookup_rows",
             ):
                 if getattr(self, name) is not None:
-                    raise ValueError(f"{name} requires a remote backend")
+                    raise ValueError(f"{name} requires backend='deepep_rdma'")
             return
         if self.local_dir is not None:
-            raise ValueError("Remote backends do not use local_dir")
+            raise ValueError(f"{self.backend} does not use local_dir")
         if self.assignment not in ("auto", "manual"):
             raise ValueError("Remote assignment must be 'auto' or 'manual'")
         for name, upper in (("group_size", 64), ("num_callers", 256)):
@@ -234,11 +183,16 @@ class EngramStore:
             if self._persistent:
                 self._root /= hashlib.sha256(namespace.encode()).hexdigest()
             self._root.mkdir(parents=True, exist_ok=True)
+        elif config.backend in ("memfabric", "memfabric_gva"):
+            from ._engram.remote.memfabric_gva.backend import MemFabricBackend
+
+            self._remote = MemFabricBackend(config, self._specs, namespace)
+            self._assignment = self._remote.assignment
         else:
-            if not config.host_offload and len(self._specs) < config.group_size:
+            if len(self._specs) < config.group_size:
                 raise ValueError("More storage nodes than Engram tables")
             if len({spec["row_bytes"] for spec in self._specs.values()}) != 1:
-                raise ValueError("Remote Engram tables require equal byte-row widths")
+                raise ValueError("deepep_rdma requires equal byte-row widths")
             from ._engram.remote.control import Assignment
 
             self._assignment = Assignment(config)
@@ -255,67 +209,44 @@ class EngramStore:
     def group_size(self):
         return None if self._assignment is None else self._assignment.group_size
 
-    def _host_pool(self):
-        if not self._config.host_offload or self._closed:
-            raise RuntimeError("Expected an open MemFabric Host store")
-        self._assignment.check()
-        if self._remote is None:
-            from ._engram.remote.memfabric_gva.host import HostBackend
-
-            self._remote = HostBackend(
-                self._config, self._specs, self._assignment, self._namespace
-            )
-        return self._remote
-
     def local_row_range(self, name):
-        """Join collectively on first use. Return the local half-open row range."""
+        """Return the half-open range assigned to this caller before loading."""
         with self._lock:
             self._spec(name)
-            return self._host_pool().local_range(name)
+            if not hasattr(self._remote, "local_row_range"):
+                raise NotImplementedError("Backend does not support row sharding")
+            return self._remote.local_row_range(name)
 
     def mapped_rows(self, name):
-        """Borrow a ready Host table's device mapping, or None if unavailable."""
+        """Borrow an optional device mapping until close."""
         with self._lock:
             self._spec(name)
-            if not self._config.host_offload or not getattr(
-                self._remote, "ready", False
-            ):
-                raise RuntimeError("Publish Host tables before borrowing mappings")
-            self._assignment.check()
-            return self._remote.views.get(name)
+            if not hasattr(self._remote, "mapped_rows"):
+                return None
+            return self._remote.mapped_rows(name)
 
     def populate_and_sync(self, local_tables, *, table_owners=None):
-        """Publish this node's byte tables, connect, and wait for group readiness.
+        """Publish local rows or whole tables and wait for group readiness.
 
-        Construction already fixed node placement. Call before CUDA capture.
-        Input rows may be released after return. Weights and placement remain
-        immutable until close. Host offload takes only nonempty local row
-        ranges. Whole-table backends require table_owners.
+        Omit table_owners for row-sharded placement. Input rows may be
+        released after return. Weights and placement remain immutable until close.
         """
         with self._lock:
-            if self._assignment is None:
-                raise RuntimeError("populate_and_sync requires a remote backend")
-            if self._config.host_offload:
-                if table_owners is not None:
-                    raise ValueError("Host offload assigns rows through contribute")
-                self._host_pool().populate(local_tables)
-                return
+            if hasattr(self._remote, "populate_and_sync"):
+                return self._remote.populate_and_sync(
+                    local_tables, table_owners=table_owners
+                )
             if table_owners is None:
-                raise ValueError("Whole-table backends require table_owners")
+                raise TypeError("Whole-table placement requires table_owners")
+            from ._engram.remote.deepep_rdma.backend import DeepEPBackend
+
+            if self._assignment is None:
+                raise RuntimeError("populate_and_sync requires backend='deepep_rdma'")
             if self._closed or self._remote is not None or self._mappings:
                 raise RuntimeError("populate_and_sync requires a fresh EngramStore")
             self._assignment.check()
             config = self._config
-            if config.backend == "memfabric_gva":
-                from ._engram.remote.memfabric_gva.backend import MemFabricGvaBackend
-
-                backend = MemFabricGvaBackend
-            else:
-                from ._engram.remote.deepep_rdma.backend import DeepEPBackend
-
-                backend = DeepEPBackend
-            extra = {"config": config} if config.backend == "memfabric_gva" else {}
-            self._remote = backend(
+            self._remote = DeepEPBackend(
                 tables=self._specs,
                 namespace=self._namespace,
                 local_tables=local_tables,
@@ -329,7 +260,6 @@ class EngramStore:
                 max_lookup_rows=config.max_lookup_rows,
                 timeout=config.timeout,
                 assignment=self._assignment,
-                **extra,
             )
 
     def _spec(self, name):
@@ -611,12 +541,17 @@ class EngramStore:
         with self._lock:
             if self._closed:
                 return
-            if self._remote is not None:
-                # Retain the backend and lease when remote cleanup needs a retry.
+            if getattr(self._remote, "retry_close", False):
+                # Retain the lease if a collective close needs another attempt.
                 self._remote.close()
                 self._remote = None
-                if self._assignment is not None:
-                    self._assignment.close()
+            if self._remote is not None:
+                try:
+                    self._remote.close()
+                finally:
+                    self._remote = None
+                    if self._assignment is not None:
+                        self._assignment.close()
             elif self._assignment is not None:
                 self._assignment.close()
             for lookup in self._cuda_lookups.values():

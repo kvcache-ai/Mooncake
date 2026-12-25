@@ -50,7 +50,7 @@ def _stop_heartbeats():
 class Assignment:
     """One Store's immutable view of a node group; no per-lookup Master RPC."""
 
-    def __init__(self, config):
+    def __init__(self, config, *, pool_suffix=()):
         from mooncake._store import _EngramMasterClient
 
         self._client = _EngramMasterClient(master_address())
@@ -59,9 +59,7 @@ class Assignment:
         self._error = None
         self._thread = None
         pool = [config.backend, config.model_key, config.assignment, config.group_id]
-        if config.host_offload:
-            # A fixed native group cannot share placement with another pool.
-            pool.extend(["host", config.memfabric_store_url])
+        pool.extend(pool_suffix)
         self._base = {
             "pool": fingerprint(pool),
             "node": config.node_id,

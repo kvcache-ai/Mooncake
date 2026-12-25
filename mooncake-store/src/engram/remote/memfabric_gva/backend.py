@@ -1,4 +1,4 @@
-"""Engram AICore lookup from MemFabric BM HBM addresses."""
+"""MemFabric Engram backend with SHARED Host rows or explicit BM placement."""
 
 import contextlib
 import ctypes
@@ -6,8 +6,95 @@ import hashlib
 
 import numpy as np
 
+from . import BmOptions, HostOptions, validate_options
 from .layout import BmLayout
 from .runtime import acquire, release
+
+
+class MemFabricBackend:
+    """Join Master at construction, defer collective allocation until loading."""
+
+    retry_close = True
+
+    def __init__(self, config, tables, namespace):
+        from ..control import Assignment
+
+        self.options = validate_options(config.backend, config.backend_options)
+        self.config = config
+        self.tables = tables
+        self.namespace = namespace
+        self.pool = None
+        if len({spec["row_bytes"] for spec in tables.values()}) != 1:
+            raise ValueError("MemFabric requires equal byte-row widths")
+        if isinstance(self.options, BmOptions) and len(tables) < config.group_size:
+            raise ValueError("More storage nodes than Engram tables")
+        # Readers and contributors join the same group. Distinct native
+        # pools must not share a Master assignment.
+        suffix = (
+            (self.options.store_url,) if isinstance(self.options, HostOptions) else ()
+        )
+        self.assignment = Assignment(config, pool_suffix=suffix)
+
+    def _host_pool(self):
+        from .host import HostBackend
+
+        self.assignment.check()
+        if self.pool is None:
+            self.pool = HostBackend(
+                self.config, self.tables, self.assignment, self.namespace, self.options
+            )
+        return self.pool
+
+    def local_row_range(self, name):
+        if not isinstance(self.options, HostOptions):
+            raise NotImplementedError("BM uses whole-table placement")
+        return self._host_pool().local_range(name)
+
+    def mapped_rows(self, name):
+        if not isinstance(self.options, HostOptions):
+            return None
+        if self.pool is None or not self.pool.ready:
+            raise RuntimeError("Publish Host tables before borrowing mappings")
+        self.assignment.check()
+        return self.pool.views.get(name)
+
+    def populate_and_sync(self, local_tables, *, table_owners):
+        if isinstance(self.options, HostOptions):
+            if table_owners is not None:
+                raise ValueError("Host offload assigns rows through contribute")
+            self._host_pool().populate(local_tables)
+            return
+
+        if table_owners is None:
+            raise ValueError("BM requires table_owners")
+        if self.pool is not None:
+            raise RuntimeError("BM tables already published")
+        self.assignment.check()
+        config = self.config
+        self.pool = MemFabricGvaBackend(
+            tables=self.tables,
+            namespace=self.namespace,
+            local_tables=local_tables,
+            owners=table_owners,
+            shard_id=self.assignment.shard_id,
+            num_shards=self.assignment.group_size,
+            caller_id=config.caller_id,
+            num_callers=config.num_callers,
+            max_lookup_rows=config.max_lookup_rows,
+            timeout=config.timeout,
+            assignment=self.assignment,
+            config=self.options,
+        )
+
+    def lookup(self, names, ids, output, stream, offsets):
+        if self.pool is None:
+            raise RuntimeError("Call populate_and_sync before remote lookup")
+        self.pool.lookup(names, ids, output, stream, offsets)
+
+    def close(self):
+        if self.pool is not None:
+            self.pool.close()
+            self.pool = None
 
 
 class MemFabricGvaBackend:
@@ -43,14 +130,14 @@ class MemFabricGvaBackend:
         self.bm = self.handle = self.kernel = None
         self.rank_gvas = {}
         self._runtime_owned = False
-        self.bm_id = config.memfabric_bm_id
+        self.bm_id = config.bm_id
         if torch.npu.is_current_stream_capturing():
             raise RuntimeError("Initialize MemFabric GVA before graph capture")
         if set(local_tables) != set(self.layout.local_names(shard_id)):
             raise ValueError("local_tables must contain this node's assigned tables")
         if self.layout.world < 1 or self.capacity < 1:
             raise ValueError("Invalid MemFabric GVA group or lookup capacity")
-        if config.memfabric_start_store and self.rank != 0:
+        if config.start_store and self.rank != 0:
             raise ValueError("Only MemFabric rank 0 may start the config store")
         try:
             self._initialize(local_tables, config, namespace, timeout)
@@ -69,7 +156,7 @@ class MemFabricGvaBackend:
         rendezvous = self.assignment.rendezvous(namespace, "memfabric_gva", timeout)
         identity = [
             self.layout.identity,
-            config.memfabric_bm_id,
+            config.bm_id,
             architecture,
         ]
         rendezvous.publish(f"layout/{self.rank}", identity)
@@ -78,12 +165,12 @@ class MemFabricGvaBackend:
                 raise ValueError("MemFabric GVA group layout mismatch")
         self.assignment.check()
         self.bm = acquire(
-            config.memfabric_store_url,
+            config.store_url,
             self.layout.world,
             self.rank,
             self.device,
             self.bm_id,
-            config.memfabric_start_store,
+            config.start_store,
             timeout,
         )
         self._runtime_owned = True
@@ -125,7 +212,7 @@ class MemFabricGvaBackend:
         )
         acl.aclrtMemcpy.restype = ctypes.c_int
         probes = {}
-        for name in self.layout.local_names(self.rank // config.num_callers):
+        for name in self.layout.local_names(self.rank // self.layout.num_callers):
             if self.layout.rank[name] != self.rank:
                 continue
             spec = self.layout.tables[name]
