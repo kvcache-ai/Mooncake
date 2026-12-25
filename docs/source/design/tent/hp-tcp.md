@@ -178,10 +178,9 @@ Entries pair by index, and both hosts need working source-address routes for
 those pairs. Reused sockets retain that mapping; failed sockets are closed
 before later requests reconnect.
 
-`MC_TENT_CONF` loads a complete configuration, so include the transport enable
-flags even when using tebench's `--xport_type=hp_tcp`. To check data with the
-existing benchmark, start its target, then run an initiator with its advertised
-segment name:
+`MC_TENT_CONF` preserves unrelated caller settings. To check data with
+`tebench`, start the target and pass its advertised segment name to the
+initiator.
 
 ```bash
 MC_TENT_CONF=client.json tebench --backend=tent --xport_type=hp_tcp \
