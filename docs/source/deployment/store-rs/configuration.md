@@ -534,7 +534,7 @@ Important Python-only compatibility knobs:
 
 | Parameter | Meaning |
 |-----------|---------|
-| `stable_id` | persistent client identity |
+| `stable_id` | persistent client identity; defaults to a per-client id (`py-store-<ns>-<pid>-<hex>`), where the suffix is 64 bits of OS entropy, so ids stay distinct across processes and hosts. A default id is new on every start — the previous lease expires by TTL instead of being taken over. Set `stable_id` explicitly (or `MC_STORE_RS_STABLE_ID`) when a restart must take over the previous lease |
 | `tenant` | default tenant scope |
 | `domain` | default domain scope; falls back to `default` when omitted or empty |
 | `object_set` | default object-set scope; falls back to `default` when omitted or empty |
