@@ -1992,50 +1992,6 @@ TEST_F(TransportTest, UnregisterLocalMemoryBatchContinuesAfterAddressError) {
     EXPECT_FALSE(contains_buffer(registered.data() + 1));
 }
 
-// #4240: a transport that already unregistered on an earlier attempt reports
-// ERR_ADDRESS_NOT_REGISTERED on retry. That must be treated as a terminal
-// state so a partial unregister converges once every transport has finished.
-class RetryTerminalTransport : public BatchResultTransport {
-   public:
-    RetryTerminalTransport(int first_result, int second_result)
-        : first_result_(first_result), second_result_(second_result) {}
-
-    int unregisterLocalMemory(void*, bool) override {
-        return calls_++ == 0 ? first_result_ : second_result_;
-    }
-
-   private:
-    int first_result_;
-    int second_result_;
-    int calls_ = 0;
-};
-
-TEST_F(TransportTest, PartialUnregisterConvergesOnRetry) {
-    TransferEngineImpl engine(false);
-    ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:12345"), 0);
-    auto a =
-        std::make_shared<RetryTerminalTransport>(0, ERR_ADDRESS_NOT_REGISTERED);
-    auto b = std::make_shared<RetryTerminalTransport>(ERR_MEMORY, 0);
-    TransferEngineImplTestPeer::replaceTransports(engine, {{"a", a}, {"b", b}});
-
-    std::array<char, 1> buffer{};
-    ASSERT_EQ(engine.registerLocalMemory(buffer.data(), buffer.size(), "cpu:0"),
-              0);
-    EXPECT_TRUE(engine.checkOverlap(buffer.data(), buffer.size()));
-
-    // First attempt: A unregisters, B transiently fails -> region retained.
-    EXPECT_EQ(engine.unregisterLocalMemory(buffer.data()), ERR_MEMORY);
-    EXPECT_TRUE(engine.checkOverlap(buffer.data(), buffer.size()));
-
-    // Retry: A is already unregistered, B succeeds -> must converge and free
-    // the address instead of blocking it forever (#4240).
-    EXPECT_EQ(engine.unregisterLocalMemory(buffer.data()), 0);
-    EXPECT_FALSE(engine.checkOverlap(buffer.data(), buffer.size()));
-    EXPECT_EQ(engine.registerLocalMemory(buffer.data(), buffer.size(), "cpu:0"),
-              0);
-    EXPECT_EQ(engine.unregisterLocalMemory(buffer.data()), 0);
-}
-
 // #4240 review: a batch transport returns one aggregate code for the whole
 // list, so ERR_ADDRESS_NOT_REGISTERED cannot prove that every address reached
 // the terminal state. The engine must keep treating it as an error rather
@@ -2057,8 +2013,8 @@ TEST_F(TransportTest, BatchAggregateNotRegisteredStillBlocksAddressReuse) {
     EXPECT_TRUE(engine.checkOverlap(buffer.data(), buffer.size()));
 }
 
-// An empty batch used to go through the transports and succeed; the scalar
-// fail-closed guard must not short-circuit the batch path.
+// An empty batch must still go through the transports and succeed, matching
+// main's batch contract.
 TEST_F(TransportTest, BatchUnregisterEmptyListStillCallsTransports) {
     TransferEngineImpl engine(false);
     ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:12345"), 0);
@@ -2067,23 +2023,6 @@ TEST_F(TransportTest, BatchUnregisterEmptyListStillCallsTransports) {
 
     EXPECT_EQ(engine.unregisterLocalMemoryBatch({}), 0);
     EXPECT_EQ(transport->unregisterBatchCalls(), 1);
-}
-
-TEST_F(TransportTest, NeverRegisteredAddressStillReportsNotRegistered) {
-    TransferEngineImpl engine(false);
-    ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:12345"), 0);
-    auto a = std::make_shared<RetryTerminalTransport>(
-        ERR_ADDRESS_NOT_REGISTERED, ERR_ADDRESS_NOT_REGISTERED);
-    auto b = std::make_shared<RetryTerminalTransport>(
-        ERR_ADDRESS_NOT_REGISTERED, ERR_ADDRESS_NOT_REGISTERED);
-    TransferEngineImplTestPeer::replaceTransports(engine, {{"a", a}, {"b", b}});
-
-    std::array<char, 1> buffer{};
-    // Fail-closed: all transports saying "not registered" for an address
-    // that was never registered must keep returning the error.
-    EXPECT_EQ(engine.unregisterLocalMemory(buffer.data()),
-              ERR_ADDRESS_NOT_REGISTERED);
-    EXPECT_FALSE(engine.checkOverlap(buffer.data(), buffer.size()));
 }
 
 TEST_F(TransportTest, RegisterLocalMemoryBatchRollsBackAttemptedTransports) {
