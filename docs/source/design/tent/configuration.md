@@ -122,14 +122,67 @@ variable and `TENT_METRICS_HTTP_PORT=bad` falls back to `native_default`.
 Both resolve to `9100` and retain the original environment text in `history`.
 
 The report covers engine identity, RPC, runtime and failover settings,
-BatchSubmit, transport selection, RDMA filters and metrics. Individual
-transports can use the same framework to track and report their own settings.
-That integration is not yet implemented.
+BatchSubmit, transport selection, RDMA filters, selected RDMA settings and
+metrics. Other transports can use the same framework to report their settings.
 
 The report excludes metadata server addresses and arbitrary JSON. An
 explicitly configured but unused field can have `reason: inactive`.
 Unconfigured inactive fields and unused transports can be absent. A missing
 key alone does not tell you whether a feature is enabled.
+
+## Inspect RDMA at startup
+
+For an engine with RDMA enabled, inspect the transport switch and the
+settings under `mooncake.tent.transports.rdma.` in the same snapshot.
+
+```python
+settings = engine.get_config_report()["settings"]
+prefix = "mooncake.tent.transports.rdma."
+for key, entry in settings.items():
+    if key.startswith(prefix):
+        print(key[len(prefix):], entry)
+```
+
+The table uses report suffixes. In either JSON document, use nested objects
+under `transports.rdma` or a top-level path such as
+`"transports/rdma/endpoint/max_qp_wr"`.
+
+| Setting | What startup confirms |
+| --- | --- |
+| `num_lanes` | The common parallelism, six by default. Explicit `device.num_cq_list`, `endpoint.qp_mul_factor` and `workers.num_workers` appear separately. Positive values must agree. |
+| `device.port`, `device.gid_index`, `device.max_cqe` | The port, selected GID indices and software limits for data completion queues (CQs). |
+| `endpoint.max_qp_wr`, `endpoint.max_sge`, `endpoint.path_mtu` | Shared limits after device initialization. MTU is reported in bytes. |
+| `endpoint.signal_interval` | The send interval after applying the work request depth limit. TENT reads `MC_TENT_RDMA_SIGNAL_INTERVAL`. |
+| `endpoint.enable_notifications` | Whether the RDMA notification worker started. RPC fallback is independent. |
+| `workers.block_size`, `enable_smart_scheduling` | The base slice size in bytes and the selector's scheduling mode. See [slice spraying](slice-spraying.md). |
+| `endpoint.data_qp_count` | The number of data queue pairs (QPs) in the software layout. Valid `endpoint.qp_pools` entries supply the total when present. The layout excludes notification QPs. Hardware QPs are created on demand. |
+
+For example, `MC_MAX_WR=256` and `MC_TENT_RDMA_SIGNAL_INTERVAL=256` on
+a device supporting that depth produce the following entry for
+`endpoint.signal_interval` when no other inputs set it.
+
+```json
+{
+  "source": "MC_TENT_RDMA_SIGNAL_INTERVAL",
+  "resolved": 256,
+  "effective": 128,
+  "reason": "qp_depth_limit",
+  "history": [{"source": "native_default", "value": 1}]
+}
+```
+
+`device.gid_index` and `device.max_cqe` always include a `devices` list on
+successful installation, even for one NIC. Each entry gives the device name,
+startup state (`DEVICE_ENABLED` or `DEVICE_PAUSED`), effective value and any
+reason such as `auto_selected` or `device_limit`. The parent gives the common
+value, or null with `heterogeneous_devices` when values differ. Missing
+evidence is marked `unavailable`. Each CQ keeps the limit it was created with.
+A later NIC can lower shared endpoint limits even if its initialization fails.
+
+If RDMA is skipped or installation fails, explicitly supplied settings have
+`effective: null` and `reason: inactive`. A setting that passed validation
+keeps its resolved value. If validation failed or never ran, `resolved` is
+null and `history` preserves all inputs. The derived QP count is absent.
 
 ## How TENT combines inputs
 
@@ -149,10 +202,10 @@ environment or default. Omit the nested value or set it to null to use the
 flat key.
 
 Undeclared paths keep their original spelling. For example, if a caller sets
-`transports/rdma/endpoint/max_qp_wr` to 4096 with `Config::set()`, a flat
-`{"transports/rdma/endpoint/max_qp_wr":128}` in `MC_TENT_CONF` leaves the
-nested value at 4096. To override it, use
-`{"transports":{"rdma":{"endpoint":{"max_qp_wr":128}}}}`.
+`transports/rdma/endpoint/traffic_class` to 32 with `Config::set()`, a flat
+`{"transports/rdma/endpoint/traffic_class":64}` in `MC_TENT_CONF` leaves the
+nested value at 32. To override it, use
+`{"transports":{"rdma":{"endpoint":{"traffic_class":64}}}}`.
 [HP TCP](hp-tcp.md) reads the entire `transports/hp_tcp` object, so keep its
 settings nested as well.
 
@@ -229,7 +282,10 @@ ReportedKey<bool> enable_progress_worker{*this, "enable_progress_worker", false}
 The nested `Key` constructor registers the path in the same inventory used by
 `prepare()`. A new JSON field needs no separate entry in a merge or report list.
 Use `Key<T>` for private settings such as `metadata_servers`.
-Only `ReportedKey<T>` permits reporting. Never register credentials or whole
+Use `ReportedKey<T>` for inputs that may be reported. Reserve `DerivedKey<T>`
+for output-only results such as `rdma_data_qp_count`. It takes a path, stays
+outside the input inventory and accepts only `record(key, value)`.
+Never register credentials or whole
 configuration documents for export. For a transport enable switch, reuse
 `keys.transportEnable(type)`, which is generated from the transport enum.
 
@@ -257,9 +313,14 @@ the bootstrap view and the failover policy reads the runtime view.
   declaration and pass it to `get(view, key, fallback)`.
 - Use `tryGet(view, key)` when absence differs from explicit `false`, or
   `raw(view, key)` when the module must validate JSON before conversion.
-  For a reportable key, finish validation with `resolve(key, value)` or pass
-  the module's default as the third argument. RPC thread counts use a
-  dynamic default.
+  A trial read leaves the source unchanged. If validation chooses a fallback,
+  call `select(key, "native_default")`. Commit a reportable value after
+  validation with `resolve(key, value)` or pass the module's default as the
+  third argument. For compatibility keys with no independent default, call
+  `resolve(key, candidate, std::nullopt)`. This overload skips keys with no
+  observed input. If an input produced no usable candidate, it selects
+  `native_default`, saves a null resolution and preserves the input in
+  history. Report that key as inactive.
 - For an environment input, use `resolver.env.get(name)` so the parser and
   report see the same input. Use `observe(key, name, value)` once for each
   supplied input and `select(key, source)` when choosing the winner or a
@@ -283,3 +344,107 @@ Test the default, an explicit value equal to the default, a conflicting
 override, and any validation or runtime adjustment. Check the component's
 state and the corresponding report entry. Existing examples live in
 `tests/transfer_engine_config_override_test.cpp` and `tests/test_python_guards.py`.
+
+## Integrate a transport with the configuration spine
+
+A transport decides how to parse its settings and where to verify the result.
+The engine supplies the inputs and publishes one report after installation.
+You can migrate a transport one setting at a time. RDMA illustrates a
+partial migration in `src/transport/rdma/rdma_transport.cpp`. The
+[RDMA table](#inspect-rdma-at-startup) lists the settings and derived
+result that use the startup report. The private input `endpoint.qp_pools`
+contributes to the derived QP count. Unmigrated settings such as
+`endpoint.traffic_class` still use `Config::get` and stay out of the report.
+
+### 1. Declare the transport's settings
+
+Follow [the key declaration steps](#add-a-configuration-setting). Keep input
+paths under `transports/<name>/` so the resolver can identify them even when
+the engine skips the transport. Reuse the generated enable switch. For
+example, RDMA declares its data CQ limit in `TentConfigKeys` and maps the
+environment override in `ConfigHelper::applyEnvironment`.
+
+```cpp
+// include/tent/common/config.h
+ReportedKey<int> rdma_max_cqe{*this, "transports/rdma/device/max_cqe"};
+
+// src/common/config.cpp, inside applyEnvironment()
+apply("MC_MAX_CQE_PER_CTX", keys.rdma_max_cqe);
+```
+
+### 2. Resolve inputs during installation
+
+Override `Transport::installWithConfig`. The engine passes the usual four
+`install` arguments followed by `const TentConfigBundle& bundle` and
+`ConfigResolver& resolver`. Forward both through any transport wrapper.
+Use the supplied views during construction and keep the resolver out of
+worker threads.
+
+```cpp
+const auto& keys = TentConfigKeys::all();
+const auto& bootstrap = *bundle.bootstrap;
+auto& device = params_->device;
+device.max_cqe = resolver.get(bootstrap, keys.rdma_max_cqe, device.max_cqe);
+```
+
+RDMA reads its device limits from `*bundle.bootstrap` and smart scheduling
+from `*bundle.runtime->config`. For interdependent settings, use `tryGet`
+and validate the group before calling `resolve`. RDMA checks that all
+specified lane counts agree, then passes each legacy candidate to
+`resolve(key, candidate, std::nullopt)`. On success, `configured(key)`
+identifies which inputs to report and `resolved(key)` retrieves their
+values before lane counts were aligned.
+
+Keep the four-argument `install` for direct callers. RDMA builds a bundle
+from the supplied configuration (or an empty one for a null pointer) and
+delegates to `installWithConfig` with a local resolver. It skips `prepare`
+so a direct call does not reapply engine overrides. The base implementation
+of `installWithConfig` delegates to `install` for transports using the
+original interface. Rebuild C++ transports and consumers together because
+the virtual method changes the `Transport` vtable.
+
+### 3. Capture per-device results when resources are ready
+
+Use `resolved(key)` to read the typed request after initialization has
+changed shared parameters. It returns an empty optional for a missing or
+null resolution. RDMA inspects the data CQs after creating all contexts
+and before starting workers that can refresh device state.
+
+```cpp
+const auto requested = resolver.resolved(keys.rdma_max_cqe);
+// Inside the loop over initialized contexts, including paused devices.
+const auto limit = dataCqLimit(*context);
+const char* reason =
+    limit && requested && *limit < *requested ? "device_limit" : nullptr;
+resolver.observeDevice(keys.rdma_max_cqe, context->name(), limit, reason, state);
+```
+
+Call `observeDevice` once per key and device. Supply a stable device name,
+the confirmed value (or `std::nullopt` for missing evidence), an optional
+reason and an optional state. The transport supplies the meaning of these
+strings. For example, a paused NIC can have a confirmed CQ limit, a
+`device_limit` adjustment and a `DEVICE_PAUSED` state at the same time.
+
+### 4. Report shared results and verify installation
+
+For a setting shared by all devices, call `record` once on the success path
+after the last operation that could change it. For example, each NIC can
+lower the same work request limit during initialization.
+
+```cpp
+resolver.record(keys.rdma_max_qp_wr, params_->endpoint.max_qp_wr, "device_limit");
+```
+
+The engine calls `resolver.record(type, installed)`. On success, the resolver
+sorts device observations by name and computes the parent value. A confirmed
+difference yields `heterogeneous_devices`. Missing evidence without a known
+difference yields `unavailable`. This completes the per-device keys, so
+they need no separate `record(key, ...)` call. If installation fails or the
+engine skips the transport, the resolver discards pending observations and
+marks explicit inputs inactive. Publish derived results only on success.
+
+Test a successful install, a skipped transport and a failure after partial
+initialization. Compare the report with the created resources. See
+`tests/rdma_transport_test.cpp` for mixed device limits and
+`tests/transfer_engine_config_override_test.cpp` for publication on success
+and cleanup on failure.
