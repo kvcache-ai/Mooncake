@@ -1485,6 +1485,20 @@ shared-memory lock can occupy the only worker and delay heartbeats. Ascend
 registration also runs on an RPC worker. Configure enough workers for the
 concurrent blocking RPCs because heartbeats share the worker pool.
 
+The real client unmaps a dummy client's shared memory once that client's
+heartbeat has been silent for longer than the live TTL, set by
+`MC_DUMMY_CLIENT_TTL_SEC` (default `10` seconds). Any dummy data request that
+blocks a worker delays heartbeats as well, not only one waiting for the
+shared-memory lock. For example, when a node leaves the cluster during scale
+down, transfers to it block until the transfer timeout. If every worker can be
+blocked for longer than the TTL, the real client unmaps the segments of dummy
+clients that are still alive and they have to remount. Add workers, raise the
+TTL above the longest expected blocking request, or both. A larger TTL also
+delays reclaiming the memory of dummy clients that have really exited. Unset,
+empty and invalid values (non-integer, zero, negative) fall back to the
+default with an error log, and the effective value is logged when the monitor
+starts.
+
 ```bash
 mooncake_client \
   --global_segment_size="4GB" \

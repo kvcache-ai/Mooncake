@@ -9907,6 +9907,22 @@ tl::expected<PingResponse, ErrorCode> RealClient::ping(const UUID &client_id) {
     return PingResponse(view_version_, client_status);
 }
 
+int64_t ResolveDummyClientLiveTtlSec() {
+    const char *env = std::getenv("MC_DUMMY_CLIENT_TTL_SEC");
+    if (env == nullptr || *env == '\0') {
+        return DEFAULT_CLIENT_LIVE_TTL_SEC;
+    }
+    const auto parsed =
+        TryParseInteger<int64_t>(env, {.trim_ascii_whitespace = true});
+    if (!parsed.has_value() || *parsed <= 0) {
+        LOG(ERROR) << "Invalid MC_DUMMY_CLIENT_TTL_SEC value: '" << env
+                   << "', falling back to default ("
+                   << DEFAULT_CLIENT_LIVE_TTL_SEC << "s)";
+        return DEFAULT_CLIENT_LIVE_TTL_SEC;
+    }
+    return *parsed;
+}
+
 void RealClient::run_dummy_client_monitor_tick() {
     const auto ttl = std::chrono::seconds(dummy_client_live_ttl_sec_);
     std::vector<UUID> expired_clients;
@@ -9967,7 +9983,8 @@ int RealClient::start_dummy_client_monitor() {
         });
     dummy_client_monitor_timer_->Enable();
     dummy_client_monitor_scheduler_.Start();
-    LOG(INFO) << "start dummy_client_monitor_thread";
+    LOG(INFO) << "start dummy_client_monitor_thread (ttl="
+              << dummy_client_live_ttl_sec_ << "s)";
     return 0;
 }
 

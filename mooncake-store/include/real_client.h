@@ -54,6 +54,11 @@ class RegisteredPinnedRegion;
 class UdsAcceptor;
 class UdsConnection;
 
+// Effective live TTL used by the dummy-client monitor before it unmaps a
+// client's shared memory. Reads MC_DUMMY_CLIENT_TTL_SEC and falls back to
+// DEFAULT_CLIENT_LIVE_TTL_SEC when unset, empty or not a positive integer.
+int64_t ResolveDummyClientLiveTtlSec();
+
 // Global resource tracker to handle cleanup on abnormal termination
 class ResourceTracker {
    public:
@@ -1514,7 +1519,7 @@ class RealClient : public PyClient {
     std::weak_ptr<Client> dummy_ping_client_;
     std::unordered_map<UUID, size_t, boost::hash<UUID>>
         pending_dummy_registrations_;
-    const int64_t dummy_client_live_ttl_sec_ = DEFAULT_CLIENT_LIVE_TTL_SEC;
+    const int64_t dummy_client_live_ttl_sec_ = ResolveDummyClientLiveTtlSec();
     class DummyRegistrationGuard {
        public:
         DummyRegistrationGuard(RealClient &owner, const UUID &client_id);
