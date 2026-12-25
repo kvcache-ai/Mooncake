@@ -191,7 +191,7 @@ int main(int argc, char* argv[]) {
         *config, /*enable_dummy_service=*/true, FLAGS_threads, dummy_rpc_port,
         static_cast<uint16_t>(FLAGS_dummy_heartbeat_rpc_port));
     if (!res) {
-        LOG(FATAL) << "Failed to setup client: " << ToString(res.error());
+        LOG(ERROR) << "Failed to setup client: " << ToString(res.error());
         return -1;
     }
 

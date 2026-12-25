@@ -10,9 +10,16 @@ These rules apply to all P2P Store code, including public C++ APIs.
   Python exception behavior in bindings. Third-party code, test frameworks,
   and deliberate fault injection may use exceptions.
 - **Log every error return.** Include propagated errors. State the operation,
-  error code, and cause of failure. Include relevant object identifiers when
-  available. Rate-limit frequent errors as needed. Document the reason for
-  any other exception to this rule.
+  error code, and cause of failure. Include relevant identifiers as needed.
+  Use `VLOG(1)` for routine cache misses, `WARNING` when a route points to a
+  peer missing the object, and `ERROR` for unexpected failures. Use `INFO` for
+  significant operational events as needed.
+  Keep the event's severity on retries. Rate-limit frequent logs and group
+  batch failures by error code as needed. Higher `VLOG` levels add detail.
+  Document the reason for any other exception to this rule.
+- **Avoid `FATAL` and `CHECK` in business code.** Use them only when safe
+  recovery is impossible and continuing risks data corruption or serious
+  consistency violations.
 
 ## Concurrency and Buffer Lifetimes
 

@@ -2728,9 +2728,9 @@ std::vector<tl::expected<ResultT, ErrorCode>> P2PClientService::batch_get_impl_(
             for (size_t i = 0; i < handles.size(); ++i) {
                 if (!handles[i]) {
                     if (handles[i].error() != ErrorCode::OBJECT_NOT_FOUND) {
-                        LOG(ERROR)
-                            << "Failed to create get handle for key: "
-                            << keys[i] << ", error: " << handles[i].error();
+                        VLOG(2)
+                            << "Failed to create get handle, key=" << keys[i]
+                            << ", error=" << handles[i].error();
                     }
                     results[i] = tl::unexpected(handles[i].error());
                 } else {
@@ -2746,7 +2746,8 @@ std::vector<tl::expected<ResultT, ErrorCode>> P2PClientService::batch_get_impl_(
                             LOG(ERROR) << "Failed to get key: " << keys[i]
                                        << ", error: " << wait_result.error();
                         } else {
-                            VLOG(1) << "key not found: " << keys[i];
+                            VLOG(1) << "Read task missed before fallback, key="
+                                    << keys[i];
                         }
                         results[i] = tl::unexpected(wait_result.error());
                     } else {
@@ -2978,10 +2979,10 @@ P2PClientService::batch_create_get_handles_impl_(
     }
 
     if (is_local_service_()) {
-        // A local miss is final while the master is unreachable.
-        for (size_t i : miss_indices) {
-            LOG(WARNING) << "degraded service: key not found locally"
-                         << ", key=" << keys[i];
+        if (VLOG_IS_ON(1)) {
+            for (size_t i : miss_indices) {
+                VLOG(1) << "Local-only read miss, key=" << keys[i];
+            }
         }
         return handles;
     }
@@ -2999,11 +3000,7 @@ P2PClientService::batch_create_get_handles_impl_(
         const size_t i = miss_indices[j];
         if (!routes[j]) {
             if (routes[j].error() == ErrorCode::OBJECT_NOT_FOUND) {
-                // Local miss + master has no route => the key does not exist
-                // anywhere in the cluster. This is the authoritative end-to-end
-                // read miss for a non-degraded service.
-                LOG(WARNING) << "remote read miss: key not found in cluster"
-                             << ", key=" << keys[i];
+                VLOG(1) << "Local and master route miss, key=" << keys[i];
             }
             handles[i] = tl::unexpected(routes[j].error());
         } else {
@@ -3044,16 +3041,15 @@ P2PClientService::batch_fetch_read_routes_(
     responses = master_client_.batch_get_read_route(miss_keys, config);
     for (size_t k = 0; k < responses.size(); ++k) {
         if (!responses[k]) {
-            if (responses[k].error() != ErrorCode::OBJECT_NOT_FOUND) {
-                LOG(ERROR) << "BatchFetchReadRoutes failed: "
-                           << responses[k].error();
-            }
+            // The Master client already reported the batch failure.
             result[miss_pos[k]] = tl::unexpected(responses[k].error());
             continue;
         }
         auto routes = route_descriptors_to_routes_(responses[k].value());
         if (routes.empty()) {
-            LOG(ERROR) << "invalid route, key=" << miss_keys[k];
+            LOG_EVERY_N(ERROR, 100)
+                << "Invalid batch read route, key=" << miss_keys[k]
+                << ", error=" << ErrorCode::INTERNAL_ERROR;
             result[miss_pos[k]] = tl::unexpected(ErrorCode::INTERNAL_ERROR);
             continue;
         }

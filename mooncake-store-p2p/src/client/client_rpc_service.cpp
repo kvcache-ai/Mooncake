@@ -124,11 +124,15 @@ ClientRpcService::read_remote_data(const RemoteReadRequest& request) {
             request.key, request.dest_buffers);
 
         if (!result.has_value()) {
-            LOG(ERROR) << "ReadRemoteData failed for key: " << request.key
-                       << ", error: " << ToString(result.error());
             timer.log_response("error_code=", result.error());
             if (result.error() == ErrorCode::OBJECT_NOT_FOUND) {
+                LOG_EVERY_N(WARNING, 100)
+                    << "ReadRemoteData: routed object missing on peer, key="
+                    << request.key << ", error=" << result.error();
                 data_manager_.rectify_read_route(request.key);
+            } else {
+                LOG(ERROR) << "ReadRemoteData failed for key: " << request.key
+                           << ", error: " << ToString(result.error());
             }
             if (metrics_) {
                 if (result.error() == ErrorCode::OBJECT_NOT_FOUND) {
@@ -441,8 +445,14 @@ tl::expected<PinKeyResponse, ErrorCode> ClientRpcService::pin_key(
 
     auto result = data_manager_.pin_key(request.key, request.target_tier_id);
     if (!result) {
-        LOG(ERROR) << "PinKey failed for key: " << request.key
-                   << ", error: " << ToString(result.error());
+        if (result.error() == ErrorCode::OBJECT_NOT_FOUND) {
+            LOG_EVERY_N(WARNING, 100)
+                << "PinKey: routed object missing on peer, key=" << request.key
+                << ", error=" << result.error();
+        } else {
+            LOG(ERROR) << "PinKey failed for key: " << request.key
+                       << ", error: " << ToString(result.error());
+        }
         timer.log_response("error_code=", result.error());
         if (metrics_) {
             if (result.error() == ErrorCode::OBJECT_NOT_FOUND) {
