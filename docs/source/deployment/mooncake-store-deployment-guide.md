@@ -1573,6 +1573,7 @@ The following `MC_*` variables are read directly by the engine/client at runtime
 | `MC_RPC_CONNECT_TIMEOUT_MS` | `30000` initially; `1000` during HA runtime | Connection-establishment timeout (ms) for the master RPC client and for the store→store SSD offload client. HA clients retain the normal retry budget during initial discovery and configuration, then use one bounded attempt per runtime reconnect because their monitor and heartbeat loops own the retry schedule. An explicit value overrides both defaults. Worth lowering when SSD offload is enabled: an offload read that picks a store which has gone away without deregistering waits this long on each of 3 connect attempts (91 s at the default) before returning a clean miss |
 | `MC_RPC_CLIENT_IO_THREADS` | `min(16, online CPU count)`, minimum `1` | Fallback number of threads and `io_context` instances for each component's RPC client I/O pool. A positive integer overrides the default; invalid values and `0` use the default |
 | `MC_STORE_RPC_CLIENT_IO_THREADS` | `MC_RPC_CLIENT_IO_THREADS` | Store/Master client RPC I/O pool size. This pool is isolated from Transfer Engine traffic. Invalid values and `0` use the fallback |
+| `MC_STORE_BATCH_GET_FANOUT` | `1` | Maximum parallel `BatchGetReplicaList` RPCs per large lookup (1–4). Set before loading the client library. Invalid values fall back to `1`. Clients that parse gflags can override it with `--store_batch_get_fanout` |
 | `MC_TE_RPC_CLIENT_IO_THREADS` | `MC_RPC_CLIENT_IO_THREADS` | Transfer Engine and TENT client RPC I/O pool size. This pool is isolated from Store/Master traffic. Invalid values and `0` use the fallback |
 | `MC_USE_TENT` / `MC_USE_TEV1` | unset | Set to any value to enable the TENT (next-gen) transfer engine. Required for Intel XPU deployments (`USE_XPU=ON`): the classic engine has no XPU support |
 | `MC_STORE_CLUSTER_ID` | unset (HA discovery: `mooncake_cluster`) | HA leader-discovery namespace; must match the masters' `--cluster_id`. Also labels client metrics. Set before client startup, and update it when rebuilding with a new cluster ID |
@@ -1581,6 +1582,18 @@ RPC client I/O pool settings are read and resolved once when the process-wide
 `Environ` singleton is initialized. Changes therefore require a process
 restart. When Store and Transfer Engine run in the same process, each component
 owns the configured number of threads and `io_context` instances.
+
+Parallel replica lookup is off by default. To reduce latency when the master has
+spare capacity, try `MC_STORE_BATCH_GET_FANOUT=2`. The client uses at most one
+RPC per 512 keys (rounded down, minimum one), up to the configured limit. Keys
+are grouped by hash so duplicates stay together. Batches below 1,024 keys, HA
+clients and concurrent calls while another batch in the process is split use
+one RPC. Only metadata lookups are split, not data transfers.
+
+Results retain input order and per-key errors. A transport error or a malformed
+shard response fails the whole batch. RPC metrics count individual requests.
+With many client processes or a busy master, extra requests can increase tail
+latency. Compare under your expected load and set the limit to `1` to disable.
 
 #### Topology Discovery
 

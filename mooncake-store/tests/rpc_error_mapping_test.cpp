@@ -1,11 +1,16 @@
 // Tests for mapping coro_rpc compatibility/protocol errors to Mooncake Store
 // ErrorCodes across MasterClient and DummyClient (single and batch RPCs).
 
+#include <gflags/gflags.h>
 #include <gtest/gtest.h>
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
 #include <ylt/util/utils.hpp>
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
+#include <future>
 #include <memory>
 #include <optional>
 #include <string>
@@ -20,6 +25,7 @@
 #include "version.h"
 
 namespace mooncake {
+DECLARE_uint32(store_batch_get_fanout);
 namespace {
 
 struct IncompatibleWirePayload {
@@ -211,6 +217,131 @@ class ScopedStubServer {
     coro_rpc::coro_rpc_server server_;
 };
 
+struct BatchLookupStub {
+    std::atomic<size_t> calls{0};
+    std::atomic<size_t> duplicate_batches{0};
+    std::promise<void> entered;
+    std::promise<void> release;
+    ScopedStubServer server;
+
+    std::vector<tl::expected<GetReplicaListResponse, ErrorCode>> Lookup(
+        const std::vector<std::string>& keys, const std::string& tenant) {
+        ++calls;
+        auto contains = [&](const char* key) {
+            return std::find(keys.begin(), keys.end(), key) != keys.end();
+        };
+        if (contains("duplicate")) ++duplicate_batches;
+        if (contains("block")) {
+            entered.set_value();
+            EXPECT_EQ(release.get_future().wait_for(std::chrono::seconds(10)),
+                      std::future_status::ready);
+        }
+        auto result = StubValidBatchGetReplicaList(keys, tenant);
+        if (contains("truncate")) result.pop_back();
+        return result;
+    }
+
+    std::string Start() {
+        server.server().register_handler<StubServiceReady>(
+            coro_rpc::func_id<&MasterRpcContract::ServiceReady>());
+        server.server().register_handler<&BatchLookupStub::Lookup>(
+            this, coro_rpc::func_id<&MasterRpcContract::BatchGetReplicaList>());
+        return server.Start();
+    }
+};
+
+std::vector<std::string> LookupKeys(size_t count) {
+    std::vector<std::string> keys;
+    for (size_t i = 0; i < count; ++i) keys.push_back(std::to_string(i));
+    return keys;
+}
+
+TEST_F(TcpRpcEnvTest, BatchLookupPreservesPositionsAndRejectsShortShards) {
+    gflags::FlagSaver flags;
+    FLAGS_store_batch_get_fanout = 4;
+    BatchLookupStub stub;
+    MasterClient client(generate_uuid());
+    ASSERT_EQ(client.Connect(stub.Start()), ErrorCode::OK);
+    auto keys = LookupKeys(2048);
+    keys.front() = keys.back() = "duplicate";
+    keys[12] = "missing";
+    keys[33] = "truncate";
+    auto failed = client.BatchGetReplicaList(keys);
+    ASSERT_EQ(failed.size(), keys.size());
+    for (const auto& item : failed) {
+        ASSERT_FALSE(item.has_value());
+        EXPECT_EQ(item.error(), ErrorCode::RPC_FAIL);
+    }
+    EXPECT_EQ(stub.calls.exchange(0), 4u);
+    EXPECT_EQ(stub.duplicate_batches.exchange(0), 1u);
+
+    keys[33] = "ok";
+    auto items = client.BatchGetReplicaList(keys, "tenant-a");
+    EXPECT_EQ(stub.calls.load(), 4u);
+    EXPECT_EQ(stub.duplicate_batches.load(), 1u);
+    ASSERT_EQ(items.size(), keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const auto& item = items[i];
+        if (keys[i] == "missing") {
+            ASSERT_FALSE(item.has_value());
+            EXPECT_EQ(item.error(), ErrorCode::OBJECT_NOT_FOUND);
+            continue;
+        }
+        ASSERT_TRUE(item.has_value());
+        EXPECT_EQ(item->resolved_tenant_id, "tenant-a");
+        EXPECT_EQ(item->lease_ttl_ms, 5000u);
+        EXPECT_EQ(item->object_checksum, 0xCAFEBABEULL);
+        ASSERT_EQ(item->replicas.size(), 1u);
+        EXPECT_EQ(item->replicas.front()
+                      .get_memory_descriptor()
+                      .buffer_descriptor.transport_endpoint_,
+                  "long_transport_endpoint_exceeding_sso_" + keys[i]);
+    }
+}
+
+TEST_F(TcpRpcEnvTest, BatchLookupLimitsFanoutAndSkipsHa) {
+    gflags::FlagSaver flags;
+    BatchLookupStub stub;
+    MasterClient client(generate_uuid());
+    ASSERT_EQ(client.Connect(stub.Start()), ErrorCode::OK);
+    auto check = [&](size_t count, size_t calls) {
+        auto items = client.BatchGetReplicaList(LookupKeys(count));
+        ASSERT_EQ(items.size(), count);
+        EXPECT_EQ(stub.calls.exchange(0), calls);
+    };
+    FLAGS_store_batch_get_fanout = 1;
+    check(2048, 1);
+    FLAGS_store_batch_get_fanout = 4;
+    check(1023, 1);
+    check(1024, 2);
+    client.EnableHaConnectionPolicy();
+    check(2048, 1);
+}
+
+TEST_F(TcpRpcEnvTest, ConcurrentBatchLookupUsesOneRpcWithoutWaiting) {
+    gflags::FlagSaver flags;
+    FLAGS_store_batch_get_fanout = 4;
+    BatchLookupStub first, second;
+    MasterClient a(generate_uuid()), b(generate_uuid());
+    ASSERT_EQ(a.Connect(first.Start()), ErrorCode::OK);
+    ASSERT_EQ(b.Connect(second.Start()), ErrorCode::OK);
+    auto keys = LookupKeys(2048);
+    keys.front() = "block";
+    auto pending = std::async(std::launch::async,
+                              [&] { return a.BatchGetReplicaList(keys); });
+    EXPECT_EQ(first.entered.get_future().wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    auto result = b.BatchGetReplicaList(LookupKeys(2048));
+    first.release.set_value();
+    EXPECT_EQ(second.calls.load(), 1u);
+    ASSERT_EQ(result.size(), keys.size());
+    EXPECT_TRUE(result.front().has_value());
+    auto completed = pending.get();
+    EXPECT_EQ(first.calls.load(), 4u);
+    ASSERT_EQ(completed.size(), keys.size());
+    EXPECT_TRUE(completed.front().has_value());
+}
+
 TEST_F(TcpRpcEnvTest, MasterClientSurfacesNotSupportedAndIncompatibleErrors) {
     ScopedStubServer stub;
     auto& server = stub.server();
@@ -274,6 +405,15 @@ TEST_F(TcpRpcEnvTest, MasterClientSurfacesNotSupportedAndIncompatibleErrors) {
     auto batch_replicas = client.BatchGetReplicaList({"k1", "k2"});
     ASSERT_EQ(batch_replicas.size(), 2u);
     for (const auto& entry : batch_replicas) {
+        ASSERT_FALSE(entry.has_value());
+        EXPECT_EQ(entry.error(), ErrorCode::RPC_INCOMPATIBLE);
+    }
+
+    gflags::FlagSaver flags;
+    FLAGS_store_batch_get_fanout = 2;
+    auto split = client.BatchGetReplicaList(LookupKeys(1024));
+    ASSERT_EQ(split.size(), 1024u);
+    for (const auto& entry : split) {
         ASSERT_FALSE(entry.has_value());
         EXPECT_EQ(entry.error(), ErrorCode::RPC_INCOMPATIBLE);
     }

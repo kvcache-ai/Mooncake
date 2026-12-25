@@ -1,15 +1,23 @@
 #include "master_client.h"
 
+#include <async_simple/coro/Collect.h>
 #include <async_simple/coro/FutureAwaiter.h>
 #include <async_simple/coro/Lazy.h>
 #include <async_simple/coro/SyncAwait.h>
 
+#include <gflags/gflags.h>
+
+#include <algorithm>
+#include <atomic>
 #include <csignal>
+#include <functional>
 #include <string>
 #include <vector>
 #include <ylt/coro_rpc/impl/coro_rpc_client.hpp>
 #include <ylt/util/tl/expected.hpp>
 
+#include "environ.h"
+#include "environment_variables.h"
 #include "mutex.h"
 #include "gather_read_directory.h"
 #include "master_rpc_contract.h"
@@ -556,61 +564,67 @@ tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc(Args&&... args) {
         client_accessor_, std::forward<Args>(args)...);
 }
 
+namespace {
+
+template <typename T>
+using BatchReply = std::vector<tl::expected<T, ErrorCode>>;
+
+// Callers keep the drain guard, pool and RPC arguments alive until syncAwait
+// returns, including when several requests share a single pool snapshot.
+template <auto ServiceMethod, typename ResultType, typename... Args>
+async_simple::coro::Lazy<tl::expected<BatchReply<ResultType>, ErrorCode>>
+SendBatchRpc(const std::shared_ptr<RpcClientPool::ClientPool>& pool,
+             MasterClientMetric* metrics, Args&&... args) {
+    if (metrics) {
+        metrics->rpc_count.inc({RpcNameTraits<ServiceMethod>::value});
+    }
+    const auto start_time = std::chrono::steady_clock::now();
+    auto ret = co_await pool->send_request(
+        [&](coro_io::client_reuse_hint, coro_rpc::coro_rpc_client& client) {
+            return client.send_request<ServiceMethod>(
+                std::forward<Args>(args)...);
+        });
+    if (!ret.has_value()) {
+        LOG(ERROR) << "Client not available";
+        co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
+    }
+    auto result = co_await std::move(ret.value());
+    if (!result) {
+        const ErrorCode err_code = map_coro_rpc_error(result.error().code);
+        LOG(ERROR) << "Batch RPC call failed: method="
+                   << RpcNameTraits<ServiceMethod>::value
+                   << ", error=" << toString(err_code)
+                   << ", detail=" << result.error().msg;
+        co_return tl::make_unexpected(err_code);
+    }
+    if (metrics) {
+        auto latency = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - start_time);
+        metrics->rpc_latency.observe({RpcNameTraits<ServiceMethod>::value},
+                                     latency.count());
+    }
+    co_return std::move(result->result());
+}
+
+}  // namespace
+
 template <auto ServiceMethod, typename ResultType, typename... Args>
 std::vector<tl::expected<ResultType, ErrorCode>> MasterClient::invoke_batch_rpc(
     size_t input_size, Args&&... args) {
     RpcDrainGuard::ScopedCall inflight(rpc_drain_);
     if (!inflight.ok()) {
-        return std::vector<tl::expected<ResultType, ErrorCode>>(
-            input_size, tl::make_unexpected(ErrorCode::RPC_FAIL));
+        return BatchReply<ResultType>(input_size,
+                                      tl::make_unexpected(ErrorCode::RPC_FAIL));
     }
     auto pool = client_accessor_.GetClientPool();
-
-    // Increment RPC counter
-    if (metrics_) {
-        metrics_->rpc_count.inc({RpcNameTraits<ServiceMethod>::value});
+    auto reply =
+        async_simple::coro::syncAwait(SendBatchRpc<ServiceMethod, ResultType>(
+            pool, metrics_, std::forward<Args>(args)...));
+    if (!reply) {
+        return BatchReply<ResultType>(input_size,
+                                      tl::make_unexpected(reply.error()));
     }
-
-    auto start_time = std::chrono::steady_clock::now();
-    return async_simple::coro::syncAwait(
-        [&]() -> async_simple::coro::Lazy<
-                  std::vector<tl::expected<ResultType, ErrorCode>>> {
-            auto ret = co_await pool->send_request(
-                [&](coro_io::client_reuse_hint,
-                    coro_rpc::coro_rpc_client& client) {
-                    return client.send_request<ServiceMethod>(
-                        std::forward<Args>(args)...);
-                });
-            if (!ret.has_value()) {
-                LOG(ERROR) << "Client not available";
-                co_return std::vector<tl::expected<ResultType, ErrorCode>>(
-                    input_size, tl::make_unexpected(ErrorCode::RPC_FAIL));
-            }
-            auto result = co_await std::move(ret.value());
-            if (!result) {
-                const ErrorCode err_code =
-                    map_coro_rpc_error(result.error().code);
-                LOG(ERROR) << "Batch RPC call failed: method="
-                           << RpcNameTraits<ServiceMethod>::value
-                           << ", error=" << toString(err_code)
-                           << ", detail=" << result.error().msg;
-                std::vector<tl::expected<ResultType, ErrorCode>> error_results;
-                error_results.reserve(input_size);
-                for (size_t i = 0; i < input_size; ++i) {
-                    error_results.emplace_back(tl::make_unexpected(err_code));
-                }
-                co_return error_results;
-            }
-            if (metrics_) {
-                auto end_time = std::chrono::steady_clock::now();
-                auto latency =
-                    std::chrono::duration_cast<std::chrono::microseconds>(
-                        end_time - start_time);
-                metrics_->rpc_latency.observe(
-                    {RpcNameTraits<ServiceMethod>::value}, latency.count());
-            }
-            co_return std::move(result->result());
-        }());
+    return std::move(*reply);
 }
 
 MasterClient::~MasterClient() {
@@ -831,6 +845,94 @@ tl::expected<GetReplicaListResponse, ErrorCode> MasterClient::GetReplicaList(
     return result;
 }
 
+namespace {
+
+constexpr uint32_t kMaxBatchGetFanout = 4;
+constexpr size_t kMinKeysPerRpc = 512;
+
+uint32_t DefaultBatchGetFanout() {
+    const auto value = Environ::Process().GetTypedOr(
+        RpcClientIoEnvironmentVariables::MC_STORE_BATCH_GET_FANOUT, 1);
+    return value >= 1 && value <= static_cast<int>(kMaxBatchGetFanout) ? value
+                                                                       : 1;
+}
+
+using ReplicaBatch = BatchReply<GetReplicaListResponse>;
+
+ReplicaBatch QueryReplicaShards(
+    const std::shared_ptr<RpcClientPool::ClientPool>& pool,
+    MasterClientMetric* metrics, const std::vector<std::string>& keys,
+    const std::string& tenant, size_t width) {
+    struct Shard {
+        std::vector<std::string> keys;
+        std::vector<size_t> indices;
+    };
+    std::vector<Shard> shards(width);
+    for (auto& shard : shards) {
+        shard.keys.reserve(keys.size() / width);
+        shard.indices.reserve(keys.size() / width);
+    }
+    // The Master counts a key once per RPC for dynamic replication. Keep all
+    // occurrences together, in their original order, even across shard
+    // boundaries.
+    for (size_t i = 0; i < keys.size(); ++i) {
+        auto& shard = shards[std::hash<std::string>{}(keys[i]) % width];
+        shard.keys.push_back(keys[i]);
+        shard.indices.push_back(i);
+    }
+    std::erase_if(shards,
+                  [](const Shard& shard) { return shard.keys.empty(); });
+    using Request =
+        async_simple::coro::Lazy<tl::expected<ReplicaBatch, ErrorCode>>;
+    std::vector<Request> requests;
+    requests.reserve(shards.size());
+    for (const auto& shard : shards) {
+        requests.push_back(SendBatchRpc<&MasterRpcContract::BatchGetReplicaList,
+                                        GetReplicaListResponse>(
+            pool, metrics, shard.keys, tenant));
+    }
+    auto replies = async_simple::coro::syncAwait(
+        async_simple::coro::collectAll(std::move(requests)));
+    // Drain all requests before propagating a transport or framing error to
+    // the whole logical batch. Application errors remain per key.
+    for (size_t i = 0; i < replies.size(); ++i) {
+        if (replies[i].hasError()) {
+            LOG(ERROR) << "BatchGetReplicaList shard failed: shard=" << i;
+            return ReplicaBatch(keys.size(),
+                                tl::make_unexpected(ErrorCode::RPC_FAIL));
+        }
+        const auto& reply = replies[i].value();
+        if (!reply) {
+            return ReplicaBatch(keys.size(),
+                                tl::make_unexpected(reply.error()));
+        }
+        if (reply->size() != shards[i].indices.size()) {
+            LOG(ERROR)
+                << "BatchGetReplicaList response size mismatch: expected="
+                << shards[i].indices.size() << " got=" << reply->size();
+            return ReplicaBatch(keys.size(),
+                                tl::make_unexpected(ErrorCode::RPC_FAIL));
+        }
+    }
+    ReplicaBatch results(keys.size(), tl::make_unexpected(ErrorCode::RPC_FAIL));
+    for (size_t i = 0; i < replies.size(); ++i) {
+        auto& reply = *replies[i].value();
+        for (size_t j = 0; j < reply.size(); ++j) {
+            results[shards[i].indices[j]] = std::move(reply[j]);
+        }
+    }
+    return results;
+}
+
+}  // namespace
+
+DEFINE_uint32(
+    store_batch_get_fanout, DefaultBatchGetFanout(),
+    "Maximum parallel replica lookup RPCs for large batches (1-4, default 1)");
+DEFINE_validator(store_batch_get_fanout, [](const char*, uint32_t value) {
+    return value >= 1 && value <= kMaxBatchGetFanout;
+});
+
 std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
 MasterClient::BatchGetReplicaList(const std::vector<std::string>& object_keys) {
     return BatchGetReplicaList(object_keys, tenant_id_.value());
@@ -843,6 +945,28 @@ MasterClient::BatchGetReplicaList(const std::vector<std::string>& object_keys,
     timer.LogRequest("keys_count=", object_keys.size(),
                      ", tenant_id=", tenant_id);
 
+    // Only one logical query may amplify RPC traffic per process. Other
+    // callers keep the ordinary single RPC rather than waiting for a permit.
+    static std::atomic_flag splitting = ATOMIC_FLAG_INIT;
+    const auto width = std::min<size_t>(FLAGS_store_batch_get_fanout,
+                                        object_keys.size() / kMinKeysPerRpc);
+    if (width > 1 &&
+        !ha_connection_policy_enabled_.load(std::memory_order_acquire) &&
+        !splitting.test_and_set(std::memory_order_acquire)) {
+        struct Release {
+            ~Release() { splitting.clear(std::memory_order_release); }
+        } release;
+        RpcDrainGuard::ScopedCall inflight(rpc_drain_);
+        if (!inflight.ok()) {
+            return ReplicaBatch(object_keys.size(),
+                                tl::make_unexpected(ErrorCode::RPC_FAIL));
+        }
+        auto result =
+            QueryReplicaShards(client_accessor_.GetClientPool(), metrics_,
+                               object_keys, tenant_id, width);
+        timer.LogResponse("result=", result.size(), " operations");
+        return result;
+    }
     auto result = invoke_batch_rpc<&MasterRpcContract::BatchGetReplicaList,
                                    GetReplicaListResponse>(
         object_keys.size(), object_keys, tenant_id);

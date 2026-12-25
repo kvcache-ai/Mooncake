@@ -383,6 +383,7 @@ struct S3ClientEnvironmentVariables {
 struct RpcClientIoEnvironmentVariables {
     MC_DEFINE_ENV_VAR(int, MC_RPC_CLIENT_IO_THREADS);
     MC_DEFINE_ENV_VAR(int, MC_STORE_RPC_CLIENT_IO_THREADS);
+    MC_DEFINE_ENV_VAR(int, MC_STORE_BATCH_GET_FANOUT);
     MC_DEFINE_ENV_VAR(int, MC_TE_RPC_CLIENT_IO_THREADS);
 };
 
