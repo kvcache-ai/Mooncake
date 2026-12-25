@@ -302,7 +302,6 @@ if(CURL_FOUND AND OpenSSL_FOUND)
     APPEND
     MOONCAKE_STORE_CLIENT_SOURCES
     storage/distributed/rest_object_storage_adapter.cpp
-    storage/distributed/object_storage_xml.cpp
     config/s3_adapter_config.cpp
     storage/distributed/s3_adapter.cpp)
   list(APPEND EXTRA_LIBS CURL::libcurl OpenSSL::Crypto)
@@ -312,6 +311,11 @@ else()
   set(MOONCAKE_S3_ADAPTER_ENABLED
       FALSE
       CACHE INTERNAL "Whether the S3-compatible adapter is built")
+endif()
+
+if(MOONCAKE_OSS_ADAPTER_ENABLED OR MOONCAKE_S3_ADAPTER_ENABLED)
+  list(APPEND MOONCAKE_STORE_CLIENT_SOURCES
+       storage/distributed/object_storage_xml.cpp)
 endif()
 
 # Find AWS SDK
