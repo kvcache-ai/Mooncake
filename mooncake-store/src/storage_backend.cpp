@@ -2907,6 +2907,12 @@ tl::expected<void, ErrorCode> BucketStorageBackend::Init() {
                         << entry.path().string() << " (" << e.what() << ")";
                     continue;
                 }
+                if (bucket_id_str != std::to_string(bucket_id)) {
+                    LOG(WARNING)
+                        << "Skipping non-canonical bucket metadata file: "
+                        << entry.path().string();
+                    continue;
+                }
                 // Bucket ids are unique within a disk (they are the file
                 // name), so a collision here means the same id exists on two
                 // disks. Keep the copy found first and drop the other rather
@@ -3040,6 +3046,12 @@ tl::expected<void, ErrorCode> BucketStorageBackend::Init() {
                         << "Skipping orphan-scan file with a non-numeric "
                            "bucket id: "
                         << entry.path().string() << " (" << e.what() << ")";
+                    continue;
+                }
+
+                if (bucket_id_str != std::to_string(bucket_id)) {
+                    LOG(WARNING) << "Skipping non-canonical bucket data file: "
+                                 << entry.path().string();
                     continue;
                 }
 
