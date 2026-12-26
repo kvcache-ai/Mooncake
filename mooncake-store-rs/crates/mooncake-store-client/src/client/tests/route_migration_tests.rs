@@ -1762,6 +1762,7 @@ fn local_migration_adapter_marks_failed_when_worker_channel_is_closed() {
     ));
     let adapter = LocalMigrationAdapter {
         executor_stable_id: ClientStableId::new("closed-executor"),
+        executor_epoch: 1,
         executions: executions.clone(),
         next_execution_id: Arc::new(AtomicU64::new(1)),
         task_sender,
@@ -1788,7 +1789,7 @@ fn local_migration_adapter_marks_failed_when_worker_channel_is_closed() {
 
     let record = executions
         .lock()
-        .get("closed-executor-1")
+        .get("closed-executor-e1-1")
         .cloned()
         .expect("failed submission should still leave an execution record");
     assert_eq!(
@@ -1800,6 +1801,71 @@ fn local_migration_adapter_marks_failed_when_worker_channel_is_closed() {
         record.last_error.contains("not accepting new tasks"),
         "unexpected last_error: {}",
         record.last_error
+    );
+}
+
+#[test]
+fn local_migration_adapter_scopes_execution_ids_by_epoch() {
+    let (sender_e1, _receiver_e1) = mpsc::channel::<MigrationWorkItem>();
+    let (sender_e2, _receiver_e2) = mpsc::channel::<MigrationWorkItem>();
+    let executions_e1 = Arc::new(Mutex::new(
+        BTreeMap::<String, MigrationExecutionRecord>::new(),
+    ));
+    let executions_e2 = Arc::new(Mutex::new(
+        BTreeMap::<String, MigrationExecutionRecord>::new(),
+    ));
+    let adapter_e1 = LocalMigrationAdapter {
+        executor_stable_id: ClientStableId::new("shared-executor"),
+        executor_epoch: 1,
+        executions: executions_e1,
+        next_execution_id: Arc::new(AtomicU64::new(1)),
+        task_sender: sender_e1,
+    };
+    let adapter_e2 = LocalMigrationAdapter {
+        executor_stable_id: ClientStableId::new("shared-executor"),
+        executor_epoch: 2,
+        executions: executions_e2.clone(),
+        next_execution_id: Arc::new(AtomicU64::new(1)),
+        task_sender: sender_e2,
+    };
+    let request = crate::control_plane::pb::SubmitMigrationTaskRequest {
+        namespace: "default".to_string(),
+        authority: "shared-executor".to_string(),
+        tenant: "default".to_string(),
+        key: "k1".to_string(),
+        mode: crate::control_plane::pb::MigrationMode::Move as i32,
+        source_segment: "source-segment".to_string(),
+        target_segments: vec!["target-segment".to_string()],
+        task_executor: "shared-executor".to_string(),
+        max_retries: 1,
+        domain: String::new(),
+        object_set: String::new(),
+    };
+
+    let id_e1 = MigrationService::submit_task(&adapter_e1, &request).expect("epoch 1 submit");
+    let id_e2 = MigrationService::submit_task(&adapter_e2, &request).expect("epoch 2 submit");
+
+    assert_eq!(id_e1, "shared-executor-e1-1");
+    assert_eq!(id_e2, "shared-executor-e2-1");
+    assert_ne!(id_e1, id_e2);
+
+    // Simulate epoch 2's execution succeeding; polling epoch 1's id against epoch 2 must still return NotFound.
+    executions_e2.lock().insert(
+        id_e2.clone(),
+        MigrationExecutionRecord {
+            state: crate::control_plane::pb::MigrationExecutionState::Succeeded,
+            attempts: 1,
+            last_error: String::new(),
+        },
+    );
+    let err = MigrationService::get_execution_status(&adapter_e2, &id_e1)
+        .expect_err("successor epoch must not match prior epoch execution id");
+    assert!(matches!(err, StoreError::NotFound(_)));
+    let status_e2 = MigrationService::get_execution_status(&adapter_e2, &id_e2)
+        .expect("epoch 2 status lookup should succeed");
+    assert_eq!(
+        status_e2.state,
+        crate::control_plane::pb::MigrationExecutionState::Succeeded
     );
 }
 

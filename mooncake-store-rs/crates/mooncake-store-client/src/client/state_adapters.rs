@@ -734,6 +734,7 @@ impl LocalMigrationExecutionContext {
 #[derive(Clone)]
 struct LocalMigrationAdapter {
     executor_stable_id: ClientStableId,
+    executor_epoch: u64,
     executions: Arc<Mutex<BTreeMap<String, MigrationExecutionRecord>>>,
     next_execution_id: Arc<AtomicU64>,
     task_sender: std::sync::mpsc::Sender<MigrationWorkItem>,
@@ -741,6 +742,7 @@ struct LocalMigrationAdapter {
 
 impl LocalMigrationAdapter {
     fn new(context: LocalMigrationExecutionContext) -> Self {
+        let executor_epoch = context.base_lease.runtime.epoch.0;
         let executions = context.executions.clone();
         let next_execution_id = Arc::new(AtomicU64::new(1));
         let (task_sender, task_receiver) = std::sync::mpsc::channel::<MigrationWorkItem>();
@@ -783,6 +785,7 @@ impl LocalMigrationAdapter {
 
         Self {
             executor_stable_id: context.executor_stable_id,
+            executor_epoch,
             executions,
             next_execution_id,
             task_sender,
@@ -800,7 +803,10 @@ impl MigrationService for LocalMigrationAdapter {
         }
 
         let sequence = self.next_execution_id.fetch_add(1, Ordering::SeqCst);
-        let execution_id = format!("{}-{sequence}", self.executor_stable_id.0);
+        let execution_id = format!(
+            "{}-e{}-{sequence}",
+            self.executor_stable_id.0, self.executor_epoch
+        );
         self.executions.lock().insert(
             execution_id.clone(),
             MigrationExecutionRecord {
