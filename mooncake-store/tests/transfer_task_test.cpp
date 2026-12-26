@@ -6,10 +6,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <stdexcept>
 #include <thread>
@@ -448,6 +451,7 @@ TEST_F(TransferTaskTest, MemcpyWorkerPoolBatchesCudaCopies) {
         std::memset(destination, 0, kTotal);
         std::memset(stale, 0x5a, kTotal);
         ASSERT_EQ(cudaMemset(gpu, 0, kTotal), cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
 
         // Host slice i goes to device slice kSlices - 1 - i, after a stale
         // write to the same slice, and comes back.
@@ -467,6 +471,122 @@ TEST_F(TransferTaskTest, MemcpyWorkerPoolBatchesCudaCopies) {
         if (pinned) cudaFreeHost(host);
     }
     cudaFree(gpu);
+}
+
+// A batched CUDA copy must use a non-blocking stream so concurrent work queued
+// on the legacy default stream (such as vLLM CUDA graph replays) does not
+// serialize or starve MemcpyWorkerPool copies.
+TEST_F(TransferTaskTest,
+       MemcpyWorkerPoolCopyBatchDoesNotBlockOnLegacyDefaultStream) {
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
+        GTEST_SKIP() << "CUDA device is unavailable";
+    }
+
+    constexpr size_t kSlices = 8;
+    constexpr size_t kSliceSize = 32 * 1024;
+    constexpr size_t kTotal = kSlices * kSliceSize;
+
+    char* gpu_raw = nullptr;
+    ASSERT_EQ(cudaMalloc(reinterpret_cast<void**>(&gpu_raw), kTotal),
+              cudaSuccess);
+    std::unique_ptr<char, decltype(&cudaFree)> gpu(gpu_raw, &cudaFree);
+
+    char* host_raw = nullptr;
+    ASSERT_EQ(cudaMallocHost(reinterpret_cast<void**>(&host_raw), 2 * kTotal),
+              cudaSuccess);
+    std::unique_ptr<char, decltype(&cudaFreeHost)> host(host_raw,
+                                                        &cudaFreeHost);
+
+    char* source = host.get();
+    char* destination = host.get() + kTotal;
+    for (size_t i = 0; i < kTotal; ++i) {
+        source[i] = static_cast<char>(i * 17 + 3);
+    }
+    std::memset(destination, 0, kTotal);
+    ASSERT_EQ(cudaMemset(gpu.get(), 0, kTotal), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
+
+    struct Stream0Gate {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool entered = false;
+        bool released = false;
+    } gate;
+
+    auto release_gate = [&gate]() {
+        {
+            std::lock_guard<std::mutex> lock(gate.mu);
+            gate.released = true;
+        }
+        gate.cv.notify_all();
+    };
+    struct GateGuard {
+        decltype(release_gate)& release;
+        ~GateGuard() {
+            release();
+            cudaStreamSynchronize(nullptr);
+        }
+    } gate_guard{release_gate};
+
+    auto block_stream0 = [](void* user_data) {
+        auto* g = static_cast<Stream0Gate*>(user_data);
+        std::unique_lock<std::mutex> lock(g->mu);
+        g->entered = true;
+        g->cv.notify_all();
+        g->cv.wait_for(lock, std::chrono::seconds(5),
+                       [g] { return g->released; });
+    };
+
+    ASSERT_EQ(cudaLaunchHostFunc(nullptr, block_stream0, &gate), cudaSuccess);
+    {
+        std::unique_lock<std::mutex> lock(gate.mu);
+        ASSERT_TRUE(gate.cv.wait_for(lock, std::chrono::seconds(2), [&gate] {
+            return gate.entered;
+        })) << "Legacy default stream callback did not start in time";
+    }
+
+    MemcpyWorkerPool pool;
+    auto run_async = [&pool](std::vector<MemcpyOperation> operations) {
+        auto state = std::make_shared<MemcpyOperationState>();
+        pool.submitTask(MemcpyTask(std::move(operations), state));
+        return std::async(std::launch::async, [state] {
+            state->wait_for_completion();
+            return state->get_result();
+        });
+    };
+
+    std::vector<MemcpyOperation> to_device, to_host;
+    to_device.reserve(kSlices);
+    to_host.reserve(kSlices);
+    for (size_t i = 0; i < kSlices; ++i) {
+        char* device_slice = gpu.get() + i * kSliceSize;
+        to_device.emplace_back(device_slice, source + i * kSliceSize,
+                               kSliceSize);
+        to_host.emplace_back(destination + i * kSliceSize, device_slice,
+                             kSliceSize);
+    }
+
+    // Both CopyBatch tasks must finish while legacy stream 0 is still occupied.
+    auto h2d_future = run_async(std::move(to_device));
+    const auto h2d_status = h2d_future.wait_for(std::chrono::seconds(1));
+    if (h2d_status != std::future_status::ready) {
+        release_gate();
+    }
+    ASSERT_EQ(h2d_status, std::future_status::ready)
+        << "H2D CopyBatch blocked on busy legacy default stream";
+    ASSERT_EQ(h2d_future.get(), ErrorCode::OK);
+
+    auto d2h_future = run_async(std::move(to_host));
+    const auto d2h_status = d2h_future.wait_for(std::chrono::seconds(1));
+    if (d2h_status != std::future_status::ready) {
+        release_gate();
+    }
+    ASSERT_EQ(d2h_status, std::future_status::ready)
+        << "D2H CopyBatch blocked on busy legacy default stream";
+    ASSERT_EQ(d2h_future.get(), ErrorCode::OK);
+
+    EXPECT_EQ(std::memcmp(source, destination, kTotal), 0);
 }
 
 TEST_F(TransferTaskTest, TransferScatterHandlesFragmentedGpuBuffers) {
