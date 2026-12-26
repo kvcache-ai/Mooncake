@@ -1662,6 +1662,190 @@ TEST(Mutations, VllmCpuLocalCountsResetWhenOwnershipIsDropped) {
     store_and_remove_leave_no_owner("StoreShared");
 }
 
+// Within a single worker and KV cache group, vLLM's BlockPool can hold
+// multiple physical device blocks with the same hash and emits one
+// BlockRemoved per evicted physical copy. Evicting one copy must not drop a
+// shared prefix whose other physical copy is still resident.
+TEST(Query, VllmDeviceDuplicateHashSurvivesEvictionOfOneCopy) {
+    PrefixCacheTable table;
+    const ContextKey context = TestContext(128);
+    auto registration = Registration();
+    registration.context = context;
+    registration.effective_block_size = context.block_size;
+    RegisterOrFail(table, registration);
+
+    // Two 34-block prompts (4,352 tokens each) share block 0 and diverge
+    // afterwards. Replaying both stores announces block 0 twice on the same
+    // worker, mirroring two physical device blocks with the same hash.
+    const std::vector<int32_t> tokens_a = Tokens(34 * 128);
+    std::vector<int32_t> tokens_b = tokens_a;
+    for (size_t i = 128; i < tokens_b.size(); ++i) {
+        tokens_b[i] = 100000 + static_cast<int32_t>(i);
+    }
+
+    auto compute_hashes = [&](const std::vector<int32_t>& tokens)
+        -> std::vector<ProjectedPrefix> {
+        std::string error;
+        auto strategy = mooncake::conductor::prefixindex::CreateHashStrategy(
+            TestProfile(), &error);
+        EXPECT_NE(strategy, nullptr) << error;
+        if (!strategy) return {};
+        std::vector<HashBlock> blocks;
+        EXPECT_EQ(strategy->Compute(context, tokens, std::nullopt, &blocks),
+                  "");
+        std::vector<ProjectedPrefix> projected;
+        projected.reserve(blocks.size());
+        for (const auto& block : blocks) {
+            projected.push_back(block.projected);
+        }
+        return projected;
+    };
+    const auto ha = compute_hashes(tokens_a);
+    const auto hb = compute_hashes(tokens_b);
+    ASSERT_EQ(ha.size(), 34u);
+    ASSERT_EQ(hb.size(), 34u);
+    ASSERT_EQ(ha[0], hb[0]);
+    ASSERT_NE(ha[1], hb[1]);
+
+    auto make_device = [&](const std::vector<ProjectedPrefix>& prefixes) {
+        return EngineMutation{.context = context,
+                              .prefixes = prefixes,
+                              .owner = DeviceOwner(),
+                              .effective_block_size = context.block_size,
+                              .cache_group = 0,
+                              .tier = StorageTier::kDevice};
+    };
+    const auto store_a = make_device(ha);
+    const auto store_b = make_device(hb);
+
+    ASSERT_EQ(table.StoreEngine(store_a), "");
+    ASSERT_EQ(table.StoreEngine(store_b), "");
+    EXPECT_EQ(table.Query(context, tokens_b).at("instance-a").device, 4352);
+
+    // Evict prompt A's physical blocks: block 0 still has prompt B's copy, so
+    // prompt B retains all 4,352 cached tokens while prompt A falls back to the
+    // shared first block (128 tokens).
+    ASSERT_EQ(table.RemoveEngine(store_a), "");
+    EXPECT_EQ(table.Query(context, tokens_b).at("instance-a").device, 4352);
+    EXPECT_EQ(table.Query(context, tokens_a).at("instance-a").device, 128);
+
+    // Evict prompt B's physical blocks as well: the last copy of block 0 leaves
+    // the index and both prompts report zero cached tokens.
+    ASSERT_EQ(table.RemoveEngine(store_b), "");
+    EXPECT_EQ(table.Query(context, tokens_b).at("instance-a").device, 0);
+    EXPECT_EQ(table.Query(context, tokens_a).at("instance-a").device, 0);
+    EXPECT_TRUE(PrefixCacheTableTestPeer::Snapshot(table)
+                    .contexts.at(context)
+                    .blocks.empty());
+}
+
+// A vLLM owner's device announcement count must not outlive its ownership:
+// after ClearEngine or Unregister drops the owner, a fresh store and single
+// removal leave no device owner. Extra or unknown removals must not underflow.
+TEST(Mutations, VllmDeviceCountsResetWhenOwnershipIsDropped) {
+    PrefixCacheTable table;
+    RegisterOrFail(table, Registration());
+    const auto hashes = Hashes(Tokens(16));
+    ASSERT_EQ(hashes.size(), 1u);
+    const auto device = Device(hashes);
+    // A disk copy keeps the block entry alive across every lifecycle step.
+    ASSERT_EQ(table.StoreShared(Shared(hashes, StorageTier::kDisk)), "");
+    auto announce_twice = [&] {
+        ASSERT_EQ(table.StoreEngine(device), "");
+        ASSERT_EQ(table.StoreEngine(device), "");
+    };
+    auto store_and_remove_leave_no_owner = [&](const char* after) {
+        SCOPED_TRACE(after);
+        ASSERT_EQ(table.StoreEngine(device), "");
+        ASSERT_EQ(table.RemoveEngine(device), "");
+        EXPECT_TRUE(Presence(table, hashes[0]).device_owners.empty());
+    };
+
+    auto clear_all = ClearFor(device.owner);
+    clear_all.tier = std::nullopt;
+    announce_twice();
+    ASSERT_EQ(table.ClearEngine(clear_all), "");
+    store_and_remove_leave_no_owner("ClearEngine(all)");
+
+    auto clear_device = ClearFor(device.owner);
+    clear_device.tier = StorageTier::kDevice;
+    announce_twice();
+    ASSERT_EQ(table.ClearEngine(clear_device), "");
+    store_and_remove_leave_no_owner("ClearEngine(kDevice)");
+
+    announce_twice();
+    ASSERT_EQ(table.Unregister(TestContext(), "instance-a", 0), "");
+    RegisterOrFail(table, Registration());
+    store_and_remove_leave_no_owner("Unregister");
+
+    // Removing an absent owner or removing past zero must be a safe no-op.
+    ASSERT_EQ(table.RemoveEngine(
+                  Device(hashes, DeviceOwner("instance-b", 0, "stream-b"))),
+              "");
+    ASSERT_EQ(table.RemoveEngine(device), "");
+    store_and_remove_leave_no_owner("ExtraRemove");
+}
+
+TEST(Mutations, VllmDeviceCountsStayIndependentAcrossOwnersAndTiers) {
+    PrefixCacheTable table;
+    RegisterOrFail(table, Registration("instance-a", 0));
+    RegisterOrFail(table, Registration("instance-a", 1));
+    const auto hashes = Hashes(Tokens(16));
+    ASSERT_EQ(hashes.size(), 1u);
+    const auto rank0 = DeviceOwner("instance-a", 0, "stream-0");
+    const auto rank1 = DeviceOwner("instance-a", 1, "stream-1");
+    const auto dev0 = Device(hashes, rank0);
+    const auto dev1 = Device(hashes, rank1);
+    auto cpu0 = Device(hashes, rank0);
+    cpu0.tier = StorageTier::kCpuLocal;
+
+    ASSERT_EQ(table.StoreEngine(dev0), "");
+    ASSERT_EQ(table.StoreEngine(dev0), "");
+    ASSERT_EQ(table.StoreEngine(dev0), "");
+    ASSERT_EQ(table.StoreEngine(dev1), "");
+    ASSERT_EQ(table.StoreEngine(cpu0), "");
+
+    // Suppressing vLLM cpu_local via shared CPU must not alter device counts.
+    const auto shared = Shared(hashes, StorageTier::kCpuShare);
+    ASSERT_EQ(table.StoreShared(shared), "");
+    EXPECT_TRUE(Presence(table, hashes[0]).cpu_local_owners.empty());
+    ASSERT_EQ(table.RemoveEngine(dev0), "");
+    ASSERT_EQ(table.RemoveEngine(dev0), "");
+    EXPECT_EQ(Presence(table, hashes[0]).device_owners,
+              (std::set<EngineOwner>{rank0, rank1}));
+
+    // Single removal of rank1 removes rank1 while rank0 remains at count 1.
+    ASSERT_EQ(table.RemoveEngine(dev1), "");
+    EXPECT_EQ(Presence(table, hashes[0]).device_owners,
+              (std::set<EngineOwner>{rank0}));
+
+    // Third removal of rank0 clears rank0 from device_owners.
+    ASSERT_EQ(table.RemoveEngine(dev0), "");
+    EXPECT_TRUE(Presence(table, hashes[0]).device_owners.empty());
+}
+
+TEST(Mutations, SglangDeviceDuplicateStoreAndRemoveRemainIdempotent) {
+    PrefixCacheTable table;
+    auto registration = Registration("instance-a", 0, PublisherKind::kSglang);
+    registration.profile = SglangProfile();
+    RegisterOrFail(table, registration);
+    const auto tokens = Tokens(32);
+    const auto hashes = SglangHashes(tokens);
+    ASSERT_EQ(hashes.size(), 2u);
+    const auto device = Device(hashes);
+
+    ASSERT_EQ(table.StoreEngine(device), "");
+    ASSERT_EQ(table.StoreEngine(device), "");
+    EXPECT_EQ(table.Query(TestContext(), tokens).at("instance-a").device, 32);
+
+    // SGLang retains set semantics: a single removal drops the owner.
+    ASSERT_EQ(table.RemoveEngine(device), "");
+    EXPECT_EQ(table.Query(TestContext(), tokens).at("instance-a").device, 0);
+    EXPECT_TRUE(PrefixCacheTableTestPeer::Snapshot(table)
+                    .contexts.at(TestContext())
+                    .blocks.empty());
+}
+
 TEST(Mutations, FourTierMutationsRejectWrongOwnerFamily) {
     PrefixCacheTable table;
     RegisterOrFail(table, Registration());
