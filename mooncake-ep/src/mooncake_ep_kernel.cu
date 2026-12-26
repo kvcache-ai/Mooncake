@@ -33,6 +33,7 @@ using mooncake::device::mc_ld_nc_f32;
 using mooncake::device::mc_st_na;
 using mooncake::device::mc_ld_acquire;
 using mooncake::device::mc_st_release;
+using mooncake::device::mc_st_release_u32;
 using mooncake::device::mc_atomic_add_release;
 #ifdef MOONCAKE_EP_USE_MUSA
 using mooncake::device::mc_atomic_add_relaxed;
@@ -363,7 +364,8 @@ __global__ void barrier_kernel(
     const int dst_rank = threadIdx.x;
     if (dst_rank < rank_bound && dst_rank < capacity_ranks &&
         dst_rank != rank && active_ranks[dst_rank]) {
-        const int sequence = atomicAdd(send_count + dst_rank, 1) + 1;
+        const uint32_t sequence =
+            atomicAdd(reinterpret_cast<uint32_t*>(send_count + dst_rank), 1u) + 1u;
         auto* remote_arrival_local = arrivals + rank;
         const auto comm_ctx = make_comm_ctx(
             gdr_buffer, nvlink_available, ipc_peer_ptrs, raddrs, rkeys,
@@ -371,7 +373,7 @@ __global__ void barrier_kernel(
             MAX_QP_COUNT);
         void* p2p_dst = mc_route_put(comm_ctx, dst_rank, remote_arrival_local);
         if (p2p_dst != nullptr) {
-            mc_st_release(reinterpret_cast<int*>(p2p_dst), sequence);
+            mc_st_release_u32(reinterpret_cast<uint32_t*>(p2p_dst), sequence);
         } else {
             mc_fence();
             mc_rdma_put(comm_ctx, 0, dst_rank, num_qp_per_rank,
@@ -380,7 +382,9 @@ __global__ void barrier_kernel(
         }
 
         const auto start = clock64();
-        while (mc_ld_acquire(arrivals + dst_rank) != sequence) {
+        // A fast peer can publish the next round before we read this one.
+        while (static_cast<uint32_t>(mc_ld_acquire(arrivals + dst_rank)) -
+                   sequence >= 0x80000000u) {
             if (!active_ranks[dst_rank]) break;
             if (timeout_ticks != -1 && clock64() - start > timeout_ticks) {
                 active_ranks[dst_rank] = 0;
