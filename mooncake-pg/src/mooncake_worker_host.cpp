@@ -2,7 +2,9 @@
 // Compiled by g++ for both CUDA and MUSA builds. Uses kernel launch wrappers
 // from mooncake_worker_kernels.cuh instead of <<<>>> syntax.
 
+#include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <thread>
 #include <utility>
@@ -419,13 +421,18 @@ void MooncakeWorker::putTaskCuda(
             // preparePeerCopies visits active slots in rank order. With both
             // targets present, the local target is unconditional. Only the
             // remote target needs the worker's permission and version check.
-            const bool direct =
-                allGatherOutput && !is_capturing && tensorSize > chunkSize &&
-                opType == OpType::AllGather && meta->maxGroupSize == 2 &&
-                copies.numTargets == 2;
+            bool direct = allGatherOutput && !is_capturing &&
+                          tensorSize > chunkSize &&
+                          opType == OpType::AllGather &&
+                          meta->maxGroupSize == 2 && copies.numTargets == 2;
             if (direct) {
-                copies.dst[meta->rank] =
-                    allGatherOutput + meta->rank * tensorSize + pos;
+                auto* local = allGatherOutput + meta->rank * tensorSize + pos;
+                // Preserve the widest access the staged piece allows, up to
+                // int4. realSize is nonzero; its low bit gives its alignment.
+                const size_t width = std::min<size_t>(16, realSize & -realSize);
+                direct =
+                    (reinterpret_cast<uintptr_t>(local) & (width - 1)) == 0;
+                if (direct) copies.dst[meta->rank] = local;
             }
             const bool launched = launchPeerCopies(copies, enq_stream.get());
             local_enqueued = direct && launched;

@@ -242,19 +242,25 @@ def _all_gather_slices_worker(ctx: MooncakePGWorkerContext) -> None:
     # Two 8 MiB chunks and a short tail. Rank 1's final output stride is
     # the full input size, while the tail in staging has a stride of 29.
     errors = []
-    for n, guard in ((24 * 1024 * 1024, 16), (16 * 1024 * 1024 + 29, 1)):
+    odd = 16 * 1024 * 1024 + 29
+    # With the same odd pitch, align neither local slice, only rank 0,
+    # then only rank 1 (3 + 29 is a multiple of 16).
+    cases = ((24 * 1024 * 1024, 16), (odd, 1), (odd, 16), (odd, 3))
+    for case, (n, guard) in enumerate(cases):
         storage = torch.empty(2 * n + 2 * guard, dtype=torch.int8, device=device)
         output = storage[guard:-guard]
+        if output.data_ptr() % 16 != guard % 16:
+            errors.append(f"unexpected output alignment for {n=} {guard=}")
         for in_place in (True, False):
             # Distinguish fresh data from the previous call's staged slice.
-            salt = 10 if in_place else 20
+            salt = 4 * case + (0 if in_place else 2)
             parts = [_pattern(n, salt + rank, torch.int8, device) for rank in range(2)]
             storage.fill_(-1)
             source = parts[ctx.rank]
             if in_place:
                 source = output.narrow(0, ctx.rank * n, n).copy_(source)
             dist.all_gather_into_tensor(output, source)
-            name = f"all_gather {n=} {in_place=}"
+            name = f"all_gather {n=} {guard=} {in_place=}"
             _check(errors, name, output, torch.cat(parts))
             if (storage[:guard] != -1).any() or (storage[-guard:] != -1).any():
                 errors.append(f"{name} wrote outside the output")
