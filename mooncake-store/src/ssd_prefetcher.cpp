@@ -77,11 +77,12 @@ std::optional<SsdPrefetchRoute> ClassifySsdPrefetchRoute(
 // triple for every remaining key before the cooldown could engage, and leave
 // registered-but-never-executed tasks behind on the master. Keys past the
 // stop point were never registered, so there is nothing to release.
-void RegisterAndPromote(Client& client, FileStorage& file_storage,
+// Return true when subsequent local chunks should also back off.
+bool RegisterAndPromote(Client& client, FileStorage& file_storage,
                         const std::shared_ptr<PrefetchThrottle>& throttle,
                         const std::vector<std::string>& keys,
                         const std::vector<int64_t>& sizes,
-                        const std::string& tenant_id) {
+                        const std::string& tenant_id, int64_t reserved_at) {
     const std::string own_tenant = client.tenant_id();
     auto on_key_done = [throttle, own_tenant, tenant_id](const std::string& key,
                                                          bool success) {
@@ -127,12 +128,18 @@ void RegisterAndPromote(Client& client, FileStorage& file_storage,
             // one were never registered on the master.
             if (throttle) {
                 throttle->enterCooldown();
+                for (size_t j = i + 1; j < keys.size(); ++j) {
+                    throttle->markSkipped(
+                        ScopeTenantKey(own_tenant, tenant_id, keys[j]),
+                        reserved_at);
+                }
             }
             LOG(INFO) << "SSD prefetch: DRAM saturated, backing off "
                          "(ssd_prefetch_cooldown_sec)";
-            break;
+            return throttle && throttle->inCooldown();
         }
     }
+    return false;
 }
 
 }  // namespace
@@ -216,7 +223,8 @@ void SsdPrefetcher::TriggerPrefetch(const std::vector<std::string>& keys,
     // turn out DRAM-resident still occupy a TTL slot; that is the accepted
     // price for keeping hot probes RPC-free. The async job re-classifies
     // precisely and marks those keys kAlreadyResident.
-    auto reserved = throttle->reserve(keys);
+    int64_t reserved_at = -1;
+    auto reserved = throttle->reserve(keys, &reserved_at);
     if (reserved.empty()) {
         return;
     }
@@ -225,10 +233,12 @@ void SsdPrefetcher::TriggerPrefetch(const std::vector<std::string>& keys,
     SubmitJob([client = std::move(client),
                file_storage = std::move(file_storage),
                client_requester = std::move(client_requester), throttle,
-               local_rpc_addr, keys = std::move(reserved)]() {
+               local_rpc_addr, reserved_at, keys = std::move(reserved)]() {
         std::unordered_map<std::string, std::vector<std::string>> remote_keys;
         std::unordered_map<std::string, std::vector<int64_t>> remote_sizes;
 
+        // Keep classifying remote holders even after local DRAM fills up.
+        bool local_pressure = false;
         for (size_t offset = 0; offset < keys.size();
              offset += kPrefetchMetadataChunkSize) {
             const size_t end =
@@ -266,6 +276,10 @@ void SsdPrefetcher::TriggerPrefetch(const std::vector<std::string>& keys,
                 if (file_storage &&
                     (route->holder_endpoint.empty() ||
                      route->holder_endpoint == local_rpc_addr)) {
+                    if (local_pressure) {
+                        throttle->markSkipped(chunk[i], reserved_at);
+                        continue;
+                    }
                     // Only the process that actually has the SSD object may
                     // RegisterPrefetchTask. EngineCore (segment=0) otherwise
                     // leaves a PROCESSING MEMORY replica that get() waits on
@@ -300,8 +314,9 @@ void SsdPrefetcher::TriggerPrefetch(const std::vector<std::string>& keys,
             }
 
             if (file_storage && !local_keys.empty()) {
-                RegisterAndPromote(*client, *file_storage, throttle, local_keys,
-                                   local_sizes, client->tenant_id());
+                local_pressure = RegisterAndPromote(
+                    *client, *file_storage, throttle, local_keys, local_sizes,
+                    client->tenant_id(), reserved_at);
             }
         }
 
@@ -351,7 +366,8 @@ void SsdPrefetcher::RunLocalPrefetch(const std::vector<std::string>& keys,
     for (const auto& key : keys) {
         scoped_keys.push_back(ScopeTenantKey(own_tenant, tenant_id, key));
     }
-    auto reserved = throttle->reserve(scoped_keys);
+    int64_t reserved_at = -1;
+    auto reserved = throttle->reserve(scoped_keys, &reserved_at);
     if (reserved.empty()) {
         return;
     }
@@ -368,7 +384,7 @@ void SsdPrefetcher::RunLocalPrefetch(const std::vector<std::string>& keys,
     }
     SubmitJob([client = std::move(client),
                file_storage = std::move(file_storage), throttle, own_tenant,
-               tenant_id, keys = std::move(raw_keys)]() {
+               tenant_id, reserved_at, keys = std::move(raw_keys)]() {
         std::vector<std::string> local_keys;
         std::vector<int64_t> local_sizes;
         local_keys.reserve(keys.size());
@@ -389,7 +405,7 @@ void SsdPrefetcher::RunLocalPrefetch(const std::vector<std::string>& keys,
             local_sizes.push_back(*local_size);
         }
         RegisterAndPromote(*client, *file_storage, throttle, local_keys,
-                           local_sizes, tenant_id);
+                           local_sizes, tenant_id, reserved_at);
     });
 }
 }  // namespace mooncake
