@@ -317,15 +317,10 @@ def test_rs_group_rejection_also_applies_to_append_and_raw_bundle(rs_store) -> N
         transfer.cleanup_dataproto(ref)
 
 
-def test_tensor_from_read_result_keeps_owner_alive_without_redis(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import gc
+def _import_tensor_from_read_result(monkeypatch: pytest.MonkeyPatch):
     import sys
     import types
-    import weakref
 
-    torch = pytest.importorskip("torch")
     try:
         from mooncake.store.rs.store import _tensor_from_read_result
     except ImportError:
@@ -341,6 +336,18 @@ def test_tensor_from_read_result_keeps_owner_alive_without_redis(
         _tensor_from_read_result = importlib.import_module(
             "mooncake.store.rs.store"
         )._tensor_from_read_result
+    return _tensor_from_read_result
+
+
+def test_tensor_from_read_result_keeps_owner_alive_without_redis(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import gc
+    import types
+    import weakref
+
+    torch = pytest.importorskip("torch")
+    _tensor_from_read_result = _import_tensor_from_read_result(monkeypatch)
 
     source = torch.arange(64, dtype=torch.uint8).reshape(8, 8)
     backing = source.clone()
@@ -367,6 +374,56 @@ def test_tensor_from_read_result_keeps_owner_alive_without_redis(
     del view
     gc.collect()
     assert owner() is None
+
+
+def test_tensor_from_read_result_empty_without_redis(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+
+    torch = pytest.importorskip("torch")
+    convert = _import_tensor_from_read_result(monkeypatch)
+    backing = torch.empty(1, dtype=torch.uint8)
+
+    result = convert(
+        types.SimpleNamespace(
+            dtype=0,
+            shape=(0, 4),
+            data_ptr=backing.data_ptr(),
+            data_bytes=0,
+        ),
+        owner=backing,
+    )
+
+    assert tuple(result.shape) == (0, 4)
+    assert result.dtype == torch.float32
+    assert result.numel() == 0
+    assert result.device.type == "cpu"
+
+    with torch.device("meta"):
+        meta_result = convert(
+            types.SimpleNamespace(
+                dtype=0,
+                shape=(0, 4),
+                data_ptr=backing.data_ptr(),
+                data_bytes=0,
+            ),
+            owner=backing,
+        )
+    assert tuple(meta_result.shape) == (0, 4)
+    assert meta_result.dtype == torch.float32
+    assert meta_result.device.type == "cpu"
+
+    with pytest.raises(ValueError, match="byte count"):
+        convert(
+            types.SimpleNamespace(
+                dtype=0,
+                shape=(1, 4),
+                data_ptr=backing.data_ptr(),
+                data_bytes=0,
+            ),
+            owner=backing,
+        )
 
 
 def test_get_tensor_keeps_destination_alive_for_derived_views(rs_store) -> None:
