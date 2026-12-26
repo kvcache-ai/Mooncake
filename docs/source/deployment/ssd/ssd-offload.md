@@ -716,15 +716,50 @@ For OffsetAllocator, `--test=restart` enables relaxed persistence so the
 backend checkpoints its index on clean shutdown. Other tests keep the default
 persistence setting.
 
+Use `--test=concurrent_offload` with `--num_threads=N` to measure concurrent
+writes across disjoint key ranges (for example, bounded concurrent Bucket
+writes or multi-disk parallel writes). OffsetAllocator requires
+`--num_threads=1` for `concurrent_offload`, and `--test=all` does not run
+`concurrent_offload` automatically.
+
+`load` and `concurrent_load` stay `sequential` by default unless `--pattern` is
+explicitly passed. Supported `--pattern` values are `sequential`, `uniform`,
+`zipf` (requires `--zipf_skew > 0`), and `scattered`, which strides by
+`--batch_size` across pre-populated batches so each read batch spreads across
+distinct buckets and disks. Unknown `--pattern` values and
+`--flush_between_ops=true` (unimplemented) fail fast during validation.
+
 In `mixed_rw`, OffsetAllocator defaults to one writer because it requires
 serialized writes. Use `--write_threads=0` for a read-only run. The other
 backends default to two writers. Readers and writers use separate keys.
+Pass `--duration_sec=T` (`> 0`, default `0`) to run all `mixed_rw` readers and
+writers over a shared time-bounded window instead of a fixed `--num_operations`
+per thread, avoiding a solo tail when readers and writers run at different
+speeds. Even in duration mode, `--num_operations` still sizes the pre-populated
+read set (`num_operations * batch_size * (read_threads + write_threads) / 2`
+keys; with default `num_operations=1000`, `batch_size=32`, `value_size=128 KiB`,
+`read_threads=8`, and `write_threads=2`, pre-population uses ~19.53 GiB of the
+default 20 GiB `--capacity_gb`), so reduce `--num_operations` or increase
+`--capacity_gb` to leave room for writers and backend overhead. In duration
+mode writers generate monotonically increasing keys above the pre-populated read
+set, and total **logical payload** bytes (`value_size`, including pre-populated
+keys, excluding keys, metadata, and backend alignment padding such as aligned
+Bucket writes) are bounded by `--capacity_gb`. The run fails if the logical
+payload budget is exhausted, if a backend I/O error stops the run early, or if
+an enabled reader or writer group executes zero operations. Pass
+`--write_rate_mbps=R` (`> 0`,
+default `0` = unlimited) to pace aggregate write throughput evenly across
+writer threads in `mixed_rw`, `offload`, or `concurrent_offload`
+(`--duration_sec` is only supported with `mixed_rw`, `--write_rate_mbps` is not
+supported with `--run_all`/`--backend=all`, and unsupported combinations fail
+fast).
 For `churn`, choose a `--fill_ratio` in (0, 1] large enough to store one value.
 When random sampling selects a key more than once in a batch, throughput counts
-the bytes submitted for that key once. Neither workload verifies value contents.
-Use `load`, `concurrent_load` or `offload` for sampled readback verification.
-With `--verify_rate=N`, sampling starts at the first measured operation and
-continues every N operations.
+the bytes submitted for that key once. Neither `mixed_rw` nor `churn` verifies
+value contents. Use `load`, `concurrent_load`, `offload` or
+`concurrent_offload` for sampled readback verification. With `--verify_rate=N`,
+sampling starts at the first measured operation and continues every N
+operations.
 
 The benchmark exits with a nonzero status on I/O errors, including cache
 preparation failures and refused aligned direct writes. Normal Store offload
