@@ -5,9 +5,12 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <fstream>
 #include <limits>
 #include <mutex>
-#include <sstream>
+
+#include <unistd.h>
 #include <unordered_set>
 
 #include "tent/thirdparty/nlohmann/json.h"
@@ -37,24 +40,55 @@ uint64_t generationSeed() {
     return seed == 0 ? 1 : seed;
 }
 
-}  // namespace
-
-Status encodeBufferMetadata(const UbBufferMetadata& metadata,
-                            std::string& encoded) {
-    if (metadata.schema_version != UbBufferMetadata::kSchemaVersion ||
-        metadata.generation == 0 || metadata.length == 0 ||
-        metadata.segments.empty()) {
-        return Status::InvalidArgument("Invalid UB buffer metadata" LOC_MARK);
+// Like Classic UB, inspect kernel page size only when a split is needed.
+// Check each seam's mapping, not just the mapping at the buffer base.
+std::vector<HugePageMapping> hugeMappings(uint64_t base, uint64_t end) {
+    const auto base_page_size = sysconf(_SC_PAGESIZE);
+    std::vector<HugePageMapping> mappings;
+    std::ifstream smaps("/proc/self/smaps");
+    std::string line;
+    unsigned long long start = 0, finish = 0, kb = 0;
+    while (std::getline(smaps, line)) {
+        unsigned long long next_start = 0, next_finish = 0;
+        if (std::sscanf(line.c_str(), "%llx-%llx", &next_start, &next_finish) ==
+            2) {
+            if (next_start >= end) break;
+            start = next_start;
+            finish = next_finish;
+        } else if (finish > base &&
+                   std::sscanf(line.c_str(), "KernelPageSize: %llu kB", &kb) ==
+                       1 &&
+                   base_page_size > 0 &&
+                   kb * 1024 > static_cast<uint64_t>(base_page_size)) {
+            mappings.push_back({start, finish, kb * 1024});
+        }
     }
+    return mappings;
+}
 
-    uint64_t metadata_end = 0;
-    if (!checkedEnd(metadata.base, metadata.length, metadata_end)) {
-        return Status::InvalidArgument(
-            "UB buffer metadata range overflows" LOC_MARK);
+bool validChunkLayout(const UbBufferMetadata& metadata) {
+    uint64_t end = 0;
+    if (!metadata.generation || !metadata.length || metadata.chunks.empty() ||
+        !checkedEnd(metadata.base, metadata.length, end))
+        return false;
+    uint64_t offset = 0;
+    for (const auto& chunk : metadata.chunks) {
+        if (chunk.offset != offset || !chunk.length ||
+            chunk.length > metadata.length - offset)
+            return false;
+        offset += chunk.length;
     }
-    json segments = json::array();
+    return offset == metadata.length;
+}
+
+Status encodeSegments(const std::vector<UbBufferSegmentMetadata>& descriptors,
+                      json& segments) {
+    if (descriptors.empty()) {
+        return Status::InvalidArgument("Missing UB segment metadata" LOC_MARK);
+    }
+    segments = json::array();
     std::unordered_set<Topology::NicID> topology_ids;
-    for (const auto& segment : metadata.segments) {
+    for (const auto& segment : descriptors) {
         if (segment.topology_id < 0 || segment.device_name.empty() ||
             segment.eid.empty() || segment.descriptor.hex.empty() ||
             segment.descriptor.urma_abi_size == 0 ||
@@ -73,14 +107,121 @@ Status encodeBufferMetadata(const UbBufferMetadata& metadata,
                {"urma_abi_size", segment.descriptor.urma_abi_size},
                {"hex", segment.descriptor.hex}}}});
     }
-    encoded = json{{"schema_version", metadata.schema_version},
-                   {"generation", metadata.generation},
-                   {"base", metadata.base},
-                   {"length", metadata.length},
-                   {"location", metadata.location},
-                   {"permission", static_cast<int>(metadata.permission)},
-                   {"segments", std::move(segments)}}
-                  .dump();
+    return Status::OK();
+}
+
+Status decodeSegments(const json& items,
+                      std::vector<UbBufferSegmentMetadata>& segments) {
+    if (!items.is_array() || items.empty()) {
+        return Status::InvalidMetadataType(
+            "Missing UB segment metadata" LOC_MARK);
+    }
+    std::unordered_set<Topology::NicID> topology_ids;
+    for (const auto& item : items) {
+        UbBufferSegmentMetadata segment;
+        segment.topology_id = item.at("topology_id").get<int>();
+        segment.device_name = item.at("device_name").get<std::string>();
+        segment.eid = item.at("eid").get<std::string>();
+        segment.eid_index = item.at("eid_index").get<int>();
+        const auto& descriptor = item.at("descriptor");
+        segment.descriptor.schema_version =
+            descriptor.at("schema_version").get<uint32_t>();
+        segment.descriptor.urma_api_version =
+            descriptor.at("urma_api_version").get<uint32_t>();
+        segment.descriptor.urma_abi_size =
+            descriptor.at("urma_abi_size").get<uint32_t>();
+        segment.descriptor.hex = descriptor.at("hex").get<std::string>();
+        if (segment.topology_id < 0 || segment.device_name.empty() ||
+            segment.eid.empty() || segment.descriptor.hex.empty() ||
+            segment.descriptor.schema_version !=
+                SegmentDescriptor::kSchemaVersion ||
+            segment.descriptor.urma_abi_size == 0 ||
+            !topology_ids.insert(segment.topology_id).second) {
+            return Status::InvalidMetadataType(
+                "Invalid UB segment descriptor envelope" LOC_MARK);
+        }
+        segments.push_back(std::move(segment));
+    }
+    return Status::OK();
+}
+
+}  // namespace
+
+Status planBufferChunks(uint64_t base, uint64_t length,
+                        uint64_t max_segment_size,
+                        const std::vector<HugePageMapping>& huge_mappings,
+                        std::vector<PlannedChunk>& chunks) {
+    chunks.clear();
+    uint64_t end = 0;
+    if (length == 0 || max_segment_size == 0 ||
+        !checkedEnd(base, length, end)) {
+        return Status::InvalidArgument(
+            "Invalid UB buffer chunk planning range" LOC_MARK);
+    }
+    auto mapping = huge_mappings.begin();
+    for (uint64_t cursor = base; cursor < end;) {
+        uint64_t seam = cursor + std::min(max_segment_size, end - cursor);
+        if (seam < end) {
+            while (mapping != huge_mappings.end() && mapping->end <= seam)
+                ++mapping;
+            if (mapping != huge_mappings.end() && mapping->base < seam &&
+                mapping->page_size > 0) {
+                seam -= (seam - mapping->base) % mapping->page_size;
+                if (seam <= cursor) {
+                    return Status::InvalidArgument(
+                        "MC_MAX_SEG_SIZE cannot form a HugeTLB-aligned UB "
+                        "chunk" LOC_MARK);
+                }
+            }
+        }
+        chunks.push_back({cursor, seam - cursor});
+        cursor = seam;
+    }
+    return Status::OK();
+}
+
+const UbBufferChunkMetadata* UbBufferMetadata::findChunk(uint64_t address,
+                                                         size_t size) const {
+    if (address < base) return nullptr;
+    const uint64_t offset = address - base;
+    auto it = std::upper_bound(
+        chunks.begin(), chunks.end(), offset,
+        [](uint64_t value, const auto& chunk) { return value < chunk.offset; });
+    if (it == chunks.begin()) return nullptr;
+    --it;
+    const auto within = offset - it->offset;
+    return within < it->length && size <= it->length - within ? &*it : nullptr;
+}
+
+Status encodeBufferMetadata(const UbBufferMetadata& metadata,
+                            std::string& encoded) {
+    if (!validChunkLayout(metadata)) {
+        return Status::InvalidArgument(
+            "Invalid UB buffer chunk layout" LOC_MARK);
+    }
+    const bool chunked = metadata.chunks.size() > 1;
+    json value{
+        {"schema_version", chunked ? UbBufferMetadata::kChunkedSchemaVersion
+                                   : UbBufferMetadata::kSchemaVersion},
+        {"generation", metadata.generation},
+        {"base", metadata.base},
+        {"length", metadata.length},
+        {"location", metadata.location},
+        {"permission", static_cast<int>(metadata.permission)}};
+    if (!chunked) {
+        CHECK_STATUS(encodeSegments(metadata.chunks.front().segments,
+                                    value["segments"]));
+    } else {
+        auto& chunks = value["chunks"] = json::array();
+        for (const auto& chunk : metadata.chunks) {
+            json segments;
+            CHECK_STATUS(encodeSegments(chunk.segments, segments));
+            chunks.push_back({{"offset", chunk.offset},
+                              {"length", chunk.length},
+                              {"segments", std::move(segments)}});
+        }
+    }
+    encoded = value.dump();
     return Status::OK();
 }
 
@@ -88,19 +229,19 @@ Status decodeBufferMetadata(std::string_view encoded,
                             UbBufferMetadata& metadata) {
     try {
         const auto value = json::parse(encoded);
-        if (!value.is_object() || !value.contains("schema_version") ||
-            !value.contains("generation") || !value.contains("base") ||
-            !value.contains("length") || !value.contains("permission") ||
-            !value.contains("segments")) {
-            return Status::MalformedJson(
-                "Missing required UB buffer metadata field" LOC_MARK);
-        }
-
-        UbBufferMetadata parsed;
-        parsed.schema_version = value.at("schema_version").get<uint32_t>();
-        if (parsed.schema_version != UbBufferMetadata::kSchemaVersion) {
+        const auto& version = value.at("schema_version");
+        const bool chunked = version == UbBufferMetadata::kChunkedSchemaVersion;
+        if (!version.is_number_unsigned() ||
+            (!chunked && version != UbBufferMetadata::kSchemaVersion)) {
             return Status::InvalidMetadataType(
                 "Unsupported UB buffer metadata version" LOC_MARK);
+        }
+        UbBufferMetadata parsed;
+        if (!value.at("generation").is_number_unsigned() ||
+            !value.at("base").is_number_unsigned() ||
+            !value.at("length").is_number_unsigned()) {
+            return Status::InvalidMetadataType(
+                "Invalid UB buffer range or generation" LOC_MARK);
         }
         parsed.generation = value.at("generation").get<uint64_t>();
         parsed.base = value.at("base").get<uint64_t>();
@@ -113,42 +254,34 @@ Status decodeBufferMetadata(std::string_view encoded,
                 "Invalid UB buffer permission" LOC_MARK);
         }
         parsed.permission = static_cast<Permission>(permission);
-        if (parsed.generation == 0 || parsed.length == 0 ||
-            !value.at("segments").is_array() || value.at("segments").empty()) {
-            return Status::InvalidMetadataType(
-                "Invalid UB buffer metadata values" LOC_MARK);
-        }
-        uint64_t metadata_end = 0;
-        if (!checkedEnd(parsed.base, parsed.length, metadata_end)) {
-            return Status::InvalidMetadataType(
-                "UB buffer metadata range overflows" LOC_MARK);
-        }
-
-        std::unordered_set<Topology::NicID> topology_ids;
-        for (const auto& item : value.at("segments")) {
-            UbBufferSegmentMetadata segment;
-            segment.topology_id = item.at("topology_id").get<int>();
-            segment.device_name = item.at("device_name").get<std::string>();
-            segment.eid = item.at("eid").get<std::string>();
-            segment.eid_index = item.at("eid_index").get<int>();
-            const auto& descriptor = item.at("descriptor");
-            segment.descriptor.schema_version =
-                descriptor.at("schema_version").get<uint32_t>();
-            segment.descriptor.urma_api_version =
-                descriptor.at("urma_api_version").get<uint32_t>();
-            segment.descriptor.urma_abi_size =
-                descriptor.at("urma_abi_size").get<uint32_t>();
-            segment.descriptor.hex = descriptor.at("hex").get<std::string>();
-            if (segment.topology_id < 0 || segment.device_name.empty() ||
-                segment.eid.empty() || segment.descriptor.hex.empty() ||
-                segment.descriptor.schema_version !=
-                    SegmentDescriptor::kSchemaVersion ||
-                segment.descriptor.urma_abi_size == 0 ||
-                !topology_ids.insert(segment.topology_id).second) {
+        if (!chunked) {
+            UbBufferChunkMetadata chunk{0, parsed.length, {}};
+            CHECK_STATUS(decodeSegments(value.at("segments"), chunk.segments));
+            parsed.chunks.push_back(std::move(chunk));
+        } else {
+            const auto& chunks = value.at("chunks");
+            if (!chunks.is_array() || chunks.size() < 2) {
                 return Status::InvalidMetadataType(
-                    "Invalid UB segment descriptor envelope" LOC_MARK);
+                    "Missing UB chunks" LOC_MARK);
             }
-            parsed.segments.push_back(std::move(segment));
+            for (const auto& item : chunks) {
+                const auto& offset = item.at("offset");
+                const auto& length = item.at("length");
+                if (!offset.is_number_unsigned() ||
+                    !length.is_number_unsigned()) {
+                    return Status::InvalidMetadataType(
+                        "Invalid UB chunk boundary" LOC_MARK);
+                }
+                UbBufferChunkMetadata chunk{
+                    offset.get<uint64_t>(), length.get<uint64_t>(), {}};
+                CHECK_STATUS(
+                    decodeSegments(item.at("segments"), chunk.segments));
+                parsed.chunks.push_back(std::move(chunk));
+            }
+        }
+        if (!validChunkLayout(parsed)) {
+            return Status::InvalidMetadataType(
+                "Invalid UB buffer chunk layout" LOC_MARK);
         }
         metadata = std::move(parsed);
         return Status::OK();
@@ -158,9 +291,28 @@ Status decodeBufferMetadata(std::string_view encoded,
     }
 }
 
+Status decodeBufferMetadata(const BufferDesc& desc,
+                            UbBufferMetadata& metadata) {
+    auto attr = desc.transport_attrs.find(TransportType::UB);
+    if (attr == desc.transport_attrs.end()) {
+        return Status::NeedsRefreshCache(
+            "Remote buffer has no UB metadata" LOC_MARK);
+    }
+    CHECK_STATUS(decodeBufferMetadata(attr->second, metadata));
+    if (metadata.base != desc.addr || metadata.length != desc.length) {
+        return Status::NeedsRefreshCache(
+            "Remote UB metadata does not match BufferDesc" LOC_MARK);
+    }
+    return Status::OK();
+}
+
 UbBufferManager::UbBufferManager(std::shared_ptr<UrmaAdapter> adapter,
-                                 std::vector<UbContextPtr> contexts)
-    : adapter_(std::move(adapter)), contexts_(std::move(contexts)) {
+                                 std::vector<UbContextPtr> contexts,
+                                 uint64_t max_segment_size)
+    : adapter_(std::move(adapter)),
+      contexts_(std::move(contexts)),
+      max_segment_size_(max_segment_size ? max_segment_size
+                                         : kDefaultMaxSegmentSize) {
     next_generation_.store(generationSeed(), std::memory_order_relaxed);
     for (const auto& context : contexts_) {
         if (context) context_by_topology_id_[context->topologyId()] = context;
@@ -188,6 +340,7 @@ size_t UbBufferManager::ImportKeyHash::operator()(
     combine(std::hash<int>{}(key.remote_topology_id));
     combine(std::hash<uint64_t>{}(key.buffer_base));
     combine(std::hash<uint64_t>{}(key.generation));
+    combine(std::hash<uint64_t>{}(key.chunk_offset));
     return seed;
 }
 
@@ -221,13 +374,12 @@ Status UbBufferManager::addBufferInternal(BufferDesc& desc,
             "Cannot register an empty UB buffer or without contexts" LOC_MARK);
     }
     AddressRange range{desc.addr, desc.length};
-    uint64_t ignored = 0;
-    if (!checkedEnd(range.base, range.length, ignored)) {
+    uint64_t end = 0;
+    if (!checkedEnd(range.base, range.length, end)) {
         return Status::InvalidArgument("UB buffer address overflow" LOC_MARK);
     }
 
     LocalRecord record;
-    record.options = options;
     record.generation =
         next_generation_.fetch_add(1, std::memory_order_relaxed);
     if (record.generation == 0) {
@@ -242,56 +394,65 @@ Status UbBufferManager::addBufferInternal(BufferDesc& desc,
     metadata.location = desc.location;
     metadata.permission = options.perm;
 
+    const auto huge_mappings = range.length > max_segment_size_
+                                   ? hugeMappings(range.base, end)
+                                   : std::vector<HugePageMapping>{};
+    std::vector<PlannedChunk> planned;
+    CHECK_STATUS(planBufferChunks(range.base, range.length, max_segment_size_,
+                                  huge_mappings, planned));
+    record.chunks.reserve(planned.size());
+    metadata.chunks.reserve(planned.size());
+    for (const auto& chunk : planned) {
+        record.chunks.push_back({{chunk.base, chunk.length}, {}});
+        metadata.chunks.push_back({chunk.base - range.base, chunk.length, {}});
+    }
+
+    auto rollback = [&](Status status) {
+        (void)unregisterRecord(record);
+        retainPendingRecord(record);
+        return status;
+    };
     SegmentOptions segment_options;
     segment_options.access = segmentAccess(options.perm);
-    for (const auto& context : contexts_) {
-        if (!context || !context->active()) continue;
-        LocalSegmentPtr segment;
-        auto status = adapter_->registerLocalSegment(context->handle(),
-                                                     desc.addr, desc.length,
-                                                     segment_options, segment);
-        if (!status.ok()) {
-            if (segment) {
-                record.segments.emplace(context->topologyId(),
-                                        std::move(segment));
+    for (size_t i = 0; i < record.chunks.size(); ++i) {
+        auto& chunk = record.chunks[i];
+        for (const auto& context : contexts_) {
+            if (!context || !context->active()) continue;
+            auto& segment = chunk.segments[context->topologyId()];
+            auto status = adapter_->registerLocalSegment(
+                context->handle(), chunk.range.base, chunk.range.length,
+                segment_options, segment);
+            if (!status.ok()) return rollback(status);
+            if (!segment) {
+                return rollback(Status::InternalError(
+                    "URMA adapter returned no registered segment" LOC_MARK));
             }
-            (void)unregisterRecord(record);
-            retainPendingRecord(record);
-            return status;
+            metadata.chunks[i].segments.push_back(UbBufferSegmentMetadata{
+                context->topologyId(), context->deviceInfo().native_device_name,
+                context->deviceInfo().eid,
+                static_cast<int>(context->deviceInfo().eid_index),
+                segment->descriptor()});
         }
-        metadata.segments.push_back(UbBufferSegmentMetadata{
-            context->topologyId(), context->deviceInfo().native_device_name,
-            context->deviceInfo().eid,
-            static_cast<int>(context->deviceInfo().eid_index),
-            segment->descriptor()});
-        record.segments.emplace(context->topologyId(), std::move(segment));
-    }
-    if (record.segments.empty()) {
-        return Status::DeviceNotFound(
-            "No active UB context accepted the buffer" LOC_MARK);
+        if (chunk.segments.empty()) {
+            return rollback(Status::DeviceNotFound(
+                "No active UB context accepted the buffer" LOC_MARK));
+        }
     }
 
     std::string encoded;
     auto status = encodeBufferMetadata(metadata, encoded);
-    if (!status.ok()) {
-        (void)unregisterRecord(record);
-        retainPendingRecord(record);
-        return status;
-    }
+    if (!status.ok()) return rollback(status);
 
     {
         std::unique_lock<std::shared_mutex> lock(local_mutex_);
         auto next = local_buffers_.lower_bound(range);
-        if ((next != local_buffers_.end() &&
-             next->first.base < range.base + range.length) ||
+        if ((next != local_buffers_.end() && next->first.base < end) ||
             (next != local_buffers_.begin() &&
              std::prev(next)->first.base + std::prev(next)->first.length >
                  range.base)) {
             lock.unlock();
-            (void)unregisterRecord(record);
-            retainPendingRecord(record);
-            return Status::InvalidArgument(
-                "Overlapping UB buffer registration" LOC_MARK);
+            return rollback(Status::InvalidArgument(
+                "Overlapping UB buffer registration" LOC_MARK));
         }
         local_buffers_.emplace(range, std::move(record));
     }
@@ -325,36 +486,47 @@ Status UbBufferManager::addBuffers(std::vector<BufferDesc>& descs,
     return Status::OK();
 }
 
+Status UbBufferManager::unregisterSegment(LocalSegmentPtr& segment) {
+    auto status = adapter_->unregisterLocalSegment(segment);
+    if (status.ok() && segment) {
+        return Status::InternalError(
+            "URMA adapter retained a local segment after successful "
+            "unregister" LOC_MARK);
+    }
+    return status;
+}
+
 Status UbBufferManager::unregisterRecord(LocalRecord& record) {
     Status first_error = Status::OK();
-    for (auto it = record.segments.begin(); it != record.segments.end();) {
-        auto status = adapter_->unregisterLocalSegment(it->second);
-        if (!status.ok()) {
-            if (first_error.ok()) first_error = status;
-            ++it;
-            continue;
-        }
-        if (it->second) {
-            if (first_error.ok()) {
-                first_error = Status::InternalError(
-                    "URMA adapter retained a local segment after successful "
-                    "unregister" LOC_MARK);
+    record.retiring = true;
+    for (auto& chunk : record.chunks) {
+        for (auto it = chunk.segments.begin(); it != chunk.segments.end();) {
+            auto& segment = it->second;
+            if (segment) {
+                auto status = unregisterSegment(segment);
+                if (!status.ok() && first_error.ok()) first_error = status;
             }
-            ++it;
-            continue;
+            if (segment) {
+                ++it;
+            } else {
+                it = chunk.segments.erase(it);
+            }
         }
-        it = record.segments.erase(it);
     }
+    std::erase_if(record.chunks,
+                  [](const auto& chunk) { return chunk.segments.empty(); });
     return first_error;
 }
 
 void UbBufferManager::retainPendingRecord(LocalRecord& record) {
-    if (record.segments.empty()) return;
+    if (record.chunks.empty()) return;
     std::unique_lock<std::shared_mutex> lock(local_mutex_);
-    for (auto& [_, segment] : record.segments) {
-        if (segment) pending_local_segments_.push_back(std::move(segment));
+    for (auto& chunk : record.chunks) {
+        for (auto& [_, segment] : chunk.segments) {
+            pending_local_segments_.push_back(std::move(segment));
+        }
     }
-    record.segments.clear();
+    record.chunks.clear();
 }
 
 Status UbBufferManager::removeBuffer(BufferDesc& desc) {
@@ -365,7 +537,7 @@ Status UbBufferManager::removeBuffer(BufferDesc& desc) {
         auto it = local_buffers_.find(AddressRange{desc.addr, desc.length});
         if (it != local_buffers_.end()) {
             status = unregisterRecord(it->second);
-            if (status.ok() && it->second.segments.empty()) {
+            if (status.ok() && it->second.chunks.empty()) {
                 local_buffers_.erase(it);
                 removed = true;
             }
@@ -393,7 +565,7 @@ Status UbBufferManager::clear() {
         for (auto it = local_buffers_.begin(); it != local_buffers_.end();) {
             auto status = unregisterRecord(it->second);
             if (!status.ok() && first_error.ok()) first_error = status;
-            if (status.ok() && it->second.segments.empty()) {
+            if (status.ok() && it->second.chunks.empty()) {
                 it = local_buffers_.erase(it);
             } else {
                 ++it;
@@ -401,16 +573,9 @@ Status UbBufferManager::clear() {
         }
         for (auto it = pending_local_segments_.begin();
              it != pending_local_segments_.end();) {
-            auto status = adapter_->unregisterLocalSegment(*it);
-            if (!status.ok()) {
-                if (first_error.ok()) first_error = status;
-                ++it;
-            } else if (*it) {
-                if (first_error.ok()) {
-                    first_error = Status::InternalError(
-                        "URMA adapter retained a pending local segment after "
-                        "successful unregister" LOC_MARK);
-                }
+            auto status = unregisterSegment(*it);
+            if (!status.ok() && first_error.ok()) first_error = status;
+            if (*it) {
                 ++it;
             } else {
                 it = pending_local_segments_.erase(it);
@@ -457,29 +622,62 @@ Status UbBufferManager::clear() {
     return first_error;
 }
 
+const UbBufferManager::LocalRecord* UbBufferManager::findLocalRecord(
+    uint64_t address, size_t length) const {
+    auto it = local_buffers_.upper_bound(
+        AddressRange{address, std::numeric_limits<uint64_t>::max()});
+    if (it == local_buffers_.begin()) return nullptr;
+    --it;
+    return length != 0 && !it->second.retiring &&
+                   it->first.contains(address, length)
+               ? &it->second
+               : nullptr;
+}
+
+Status UbBufferManager::localChunkEnds(uint64_t address, size_t length,
+                                       std::vector<uint64_t>& ends) const {
+    ends.clear();
+    std::shared_lock<std::shared_mutex> lock(local_mutex_);
+    const auto* record = findLocalRecord(address, length);
+    if (!record) {
+        return Status::AddressNotRegistered(
+            "Local UB range is not within one registered buffer" LOC_MARK);
+    }
+    for (const auto& chunk : record->chunks) {
+        const auto end = chunk.range.base + chunk.range.length;
+        if (end <= address) continue;
+        ends.push_back(end);
+        if (end >= address + length) break;
+    }
+    return Status::OK();
+}
+
 Status UbBufferManager::findLocal(uint64_t address, size_t length,
                                   Topology::NicID local_topology_id,
                                   LocalSegmentRef& result) const {
     std::shared_lock<std::shared_mutex> lock(local_mutex_);
-    auto it = local_buffers_.upper_bound(
-        AddressRange{address, std::numeric_limits<uint64_t>::max()});
-    if (it == local_buffers_.begin()) {
+    const auto* record = findLocalRecord(address, length);
+    if (!record) {
         return Status::AddressNotRegistered(
-            "Local UB address is not registered" LOC_MARK);
+            "Local UB range is not within one registered buffer" LOC_MARK);
     }
-    --it;
-    if (!it->first.contains(address, length)) {
+    auto it = std::upper_bound(record->chunks.begin(), record->chunks.end(),
+                               address, [](uint64_t value, const auto& chunk) {
+                                   return value < chunk.range.base;
+                               });
+    const auto& chunk = *std::prev(it);
+    if (!chunk.range.contains(address, length)) {
         return Status::AddressNotRegistered(
-            "Local UB range crosses a registration boundary" LOC_MARK);
+            "Local UB range crosses a chunk boundary" LOC_MARK);
     }
-    auto segment = it->second.segments.find(local_topology_id);
-    if (segment == it->second.segments.end()) {
+    auto segment = chunk.segments.find(local_topology_id);
+    if (segment == chunk.segments.end()) {
         return Status::AddressNotRegistered(
-            "Local UB buffer is not registered on selected device" LOC_MARK);
+            "Local UB chunk is not registered on selected device" LOC_MARK);
     }
     result = LocalSegmentRef{findContext(local_topology_id), segment->second,
-                             it->second.generation, it->first.base,
-                             it->first.length};
+                             record->generation, chunk.range.base,
+                             chunk.range.length};
     return Status::OK();
 }
 
@@ -490,25 +688,24 @@ Status UbBufferManager::importRemote(SegmentID remote_segment_id,
                                      Request::OpCode opcode, uint64_t address,
                                      size_t length,
                                      ImportedSegmentRef& result) {
-    auto attr = remote_buffer.transport_attrs.find(TransportType::UB);
-    if (attr == remote_buffer.transport_attrs.end()) {
-        return Status::NeedsRefreshCache(
-            "Remote buffer has no UB metadata" LOC_MARK);
-    }
     UbBufferMetadata metadata;
-    CHECK_STATUS(decodeBufferMetadata(attr->second, metadata));
-    if (metadata.base != remote_buffer.addr ||
-        metadata.length != remote_buffer.length) {
-        return Status::NeedsRefreshCache(
-            "Remote UB metadata does not match BufferDesc" LOC_MARK);
-    }
-    uint64_t remote_end = 0;
-    uint64_t query_end = 0;
-    if (!checkedEnd(metadata.base, metadata.length, remote_end) ||
-        !checkedEnd(address, length, query_end) || address < metadata.base ||
-        query_end > remote_end) {
+    CHECK_STATUS(decodeBufferMetadata(remote_buffer, metadata));
+    return importRemote(remote_segment_id, local_topology_id,
+                        remote_topology_id, metadata, opcode, address, length,
+                        result);
+}
+
+Status UbBufferManager::importRemote(SegmentID remote_segment_id,
+                                     Topology::NicID local_topology_id,
+                                     Topology::NicID remote_topology_id,
+                                     const UbBufferMetadata& metadata,
+                                     Request::OpCode opcode, uint64_t address,
+                                     size_t length,
+                                     ImportedSegmentRef& result) {
+    const auto* chunk = metadata.findChunk(address, length);
+    if (!chunk) {
         return Status::InvalidArgument(
-            "Remote UB request is outside the registered buffer" LOC_MARK);
+            "Remote UB slice is not within one registered chunk" LOC_MARK);
     }
     if (!permissionAllows(metadata.permission, opcode)) {
         return Status::InvalidArgument(
@@ -516,11 +713,11 @@ Status UbBufferManager::importRemote(SegmentID remote_segment_id,
     }
 
     auto descriptor = std::find_if(
-        metadata.segments.begin(), metadata.segments.end(),
+        chunk->segments.begin(), chunk->segments.end(),
         [remote_topology_id](const UbBufferSegmentMetadata& segment) {
             return segment.topology_id == remote_topology_id;
         });
-    if (descriptor == metadata.segments.end()) {
+    if (descriptor == chunk->segments.end()) {
         return Status::NeedsRefreshCache(
             "Remote UB buffer lacks selected device descriptor" LOC_MARK);
     }
@@ -530,8 +727,8 @@ Status UbBufferManager::importRemote(SegmentID remote_segment_id,
             "Selected local UB context is unavailable" LOC_MARK);
     }
 
-    ImportKey key{local_topology_id, remote_segment_id, remote_topology_id,
-                  metadata.base, metadata.generation};
+    ImportKey key{local_topology_id, remote_segment_id,   remote_topology_id,
+                  metadata.base,     metadata.generation, chunk->offset};
     RemoteSegmentPtr imported;
     {
         // Serialize the provider import with the second cache lookup. This
@@ -591,9 +788,12 @@ Status UbBufferManager::importRemote(SegmentID remote_segment_id,
             }
         }
     }
-    result =
-        ImportedSegmentRef{context,       imported,        metadata.generation,
-                           metadata.base, metadata.length, remote_topology_id};
+    result = ImportedSegmentRef{context,
+                                imported,
+                                metadata.generation,
+                                metadata.base + chunk->offset,
+                                chunk->length,
+                                remote_topology_id};
     return Status::OK();
 }
 

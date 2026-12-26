@@ -211,7 +211,8 @@ class UbWorkers final {
     std::vector<LocalDeviceCandidate> orderedLocalDevices(
         const PendingSlice& pending) const;
     static std::vector<Topology::NicID> orderedRemoteDevices(
-        const SegmentDesc& segment, const BufferDesc& buffer);
+        const SegmentDesc& segment, const BufferDesc& buffer,
+        const UbBufferChunkMetadata& chunk);
 
     std::shared_ptr<UrmaAdapter> adapter_;
     std::vector<UbContextPtr> contexts_;

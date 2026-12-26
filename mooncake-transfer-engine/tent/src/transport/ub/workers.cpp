@@ -48,7 +48,6 @@ constexpr size_t kMinResolvedCandidates = 2;
 
 struct UbWorkers::Route {
     SegmentDescRef pin;
-    BufferDesc* remote_buffer{nullptr};
     UbBufferMetadata metadata;
     std::vector<Topology::NicID> remote_devices;
 };
@@ -545,17 +544,16 @@ Status UbWorkers::buildRoute(const PendingSlice& pending, Route& route) {
                 return Status::NeedsRefreshCache(
                     "UB target range is not registered" LOC_MARK);
             }
-            auto attr = buffer->transport_attrs.find(TransportType::UB);
-            if (attr == buffer->transport_attrs.end()) {
-                return Status::NeedsRefreshCache(
-                    "UB target buffer has no transport metadata" LOC_MARK);
+            CHECK_STATUS(decodeBufferMetadata(*buffer, route.metadata));
+            const auto& spec = pending.slice->spec();
+            const auto* chunk =
+                route.metadata.findChunk(spec.remote_address, spec.length);
+            if (!chunk) {
+                return Status::InvalidArgument(
+                    "UB target slice crosses a registration chunk" LOC_MARK);
             }
-            UbBufferMetadata metadata;
-            auto status = decodeBufferMetadata(attr->second, metadata);
-            if (!status.ok()) return status;
-            route.remote_buffer = buffer;
-            route.metadata = std::move(metadata);
-            route.remote_devices = orderedRemoteDevices(*segment, *buffer);
+            route.remote_devices =
+                orderedRemoteDevices(*segment, *buffer, *chunk);
             if (route.remote_devices.empty()) {
                 return Status::DeviceNotFound(
                     "UB target has no active advertised device" LOC_MARK);
@@ -620,14 +618,11 @@ std::vector<UbWorkers::LocalDeviceCandidate> UbWorkers::orderedLocalDevices(
 }
 
 std::vector<Topology::NicID> UbWorkers::orderedRemoteDevices(
-    const SegmentDesc& segment, const BufferDesc& buffer) {
+    const SegmentDesc& segment, const BufferDesc& buffer,
+    const UbBufferChunkMetadata& chunk) {
     std::vector<Topology::NicID> ordered;
-    auto attr = buffer.transport_attrs.find(TransportType::UB);
-    if (attr == buffer.transport_attrs.end()) return ordered;
-    UbBufferMetadata metadata;
-    if (!decodeBufferMetadata(attr->second, metadata).ok()) return ordered;
     std::unordered_set<Topology::NicID> advertised;
-    for (const auto& item : metadata.segments) {
+    for (const auto& item : chunk.segments) {
         advertised.insert(item.topology_id);
     }
     std::unordered_set<Topology::NicID> seen;
@@ -644,7 +639,7 @@ std::vector<Topology::NicID> UbWorkers::orderedRemoteDevices(
             for (auto id : memory->device_list[rank]) append(id);
         }
     }
-    for (const auto& item : metadata.segments) append(item.topology_id);
+    for (const auto& item : chunk.segments) append(item.topology_id);
     return ordered;
 }
 
@@ -900,11 +895,10 @@ void UbWorkers::processPending(const PendingSlice& pending,
         return;
     }
     ImportedSegmentRef remote;
-    status = buffers_->importRemote(pending.target_id, path.local_topology_id,
-                                    path.remote_device_id, *route.remote_buffer,
-                                    pending.opcode,
-                                    pending.slice->spec().remote_address,
-                                    pending.slice->spec().length, remote);
+    status = buffers_->importRemote(
+        pending.target_id, path.local_topology_id, path.remote_device_id,
+        route.metadata, pending.opcode, pending.slice->spec().remote_address,
+        pending.slice->spec().length, remote);
     if (!status.ok()) {
         (void)quota_->release(reservation);
         const bool retryable = status.IsNeedsRefreshCache();

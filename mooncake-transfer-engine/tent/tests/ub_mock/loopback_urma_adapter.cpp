@@ -35,6 +35,7 @@ constexpr uint32_t kDescriptorSize = 16;
 std::atomic<uint64_t> g_read_requests{0};
 std::atomic<uint64_t> g_write_requests{0};
 std::atomic<uint64_t> g_bytes{0};
+std::atomic<size_t> g_registration_limit{0};
 
 DeviceInfo loopbackDevice() {
     DeviceInfo info;
@@ -231,6 +232,10 @@ class LoopbackUrmaAdapter final : public UrmaAdapter {
         if (address == 0 || length == 0) {
             return Status::InvalidArgument("empty loopback segment");
         }
+        if (registration_limit_ && length > registration_limit_) {
+            return Status::InvalidArgument(
+                "loopback segment exceeds registration limit");
+        }
         segment = std::make_shared<LoopbackLocalSegment>(
             address, length, makeDescriptor(address, length));
         return Status::OK();
@@ -360,6 +365,7 @@ class LoopbackUrmaAdapter final : public UrmaAdapter {
 
    private:
     const DeviceInfo device_ = loopbackDevice();
+    const size_t registration_limit_ = g_registration_limit.load();
     std::atomic<bool> initialized_{false};
     std::atomic<uint32_t> next_jetty_id_{1};
 };
@@ -373,6 +379,10 @@ std::shared_ptr<UrmaAdapter> createLoopbackUrmaAdapter() {
 bool loopbackRequested() {
     const char* value = std::getenv(kLoopbackEnv);
     return value && value[0] != '\0' && std::strcmp(value, "0") != 0;
+}
+
+void setLoopbackRegistrationLimit(size_t bytes) {
+    g_registration_limit.store(bytes);
 }
 
 LoopbackStats loopbackStats() {

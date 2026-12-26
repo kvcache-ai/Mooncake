@@ -48,6 +48,8 @@ struct LoopbackStats {
     uint64_t bytes = 0;
 };
 LoopbackStats loopbackStats();
+// Applies to adapters created after the call; zero means no fake limit.
+void setLoopbackRegistrationLimit(size_t bytes);
 void resetLoopbackStats();
 
 }  // namespace mock
