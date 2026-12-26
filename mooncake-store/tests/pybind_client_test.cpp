@@ -2360,6 +2360,128 @@ TEST_F(RealClientTest,
     ASSERT_EQ(py_client_->unregister_buffer(dst1.data()), 0);
 }
 
+TEST_F(RealClientTest,
+       GetIntoRangesColdLocalDiskKeysBatchQueryWithoutPerKeyQueries) {
+    ScopedEnvVar local_memcpy("MC_STORE_MEMCPY", "1");
+    ScopedEnvVar heartbeat("MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS", "1");
+    ScopedEnvVar storage_backend("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+                                 "bucket_storage_backend");
+    ScopedEnvVar bucket_keys("MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT", "1");
+
+    char path[] = "/tmp/mooncake_ranged_cold_disk_XXXXXX";
+    const char* created = mkdtemp(path);
+    ASSERT_NE(created, nullptr);
+    ssd_path_ = created;
+
+    ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
+                                  .set_enable_offload(true)
+                                  .set_default_kv_lease_ttl(10000)
+                                  .build()));
+    master_address_ = master_.master_address();
+    ASSERT_EQ(
+        py_client_->setup_real("localhost:17961", "P2PHANDSHAKE",
+                               16 * 1024 * 1024, 16 * 1024 * 1024, "tcp", "",
+                               master_address_, nullptr, "", true, ssd_path_),
+        0);
+
+    constexpr size_t kNumKeys = 4;
+    constexpr size_t kObjSize = 64 * 1024;
+    std::vector<std::string> keys;
+    keys.reserve(kNumKeys);
+    for (size_t i = 0; i < kNumKeys; ++i) {
+        keys.push_back("ranged_cold_disk_key_" + std::to_string(i));
+        std::string payload(kObjSize, static_cast<char>('A' + i));
+        ASSERT_EQ(py_client_->put(keys.back(), std::span<const char>(payload)),
+                  0);
+    }
+
+    const auto offload_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now() < offload_deadline) {
+        bool all_on_disk = true;
+        for (const auto& key : keys) {
+            bool has_disk = false;
+            for (const auto& replica : py_client_->get_replica_desc(key)) {
+                if (replica.is_local_disk_replica()) {
+                    has_disk = true;
+                    break;
+                }
+            }
+            if (!has_disk) {
+                all_on_disk = false;
+                break;
+            }
+        }
+        if (all_on_disk) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+
+    const auto clear_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < clear_deadline) {
+        py_client_->batch_replica_clear(keys, "localhost:17961");
+        bool all_disk_only = true;
+        for (const auto& key : keys) {
+            auto replicas = py_client_->get_replica_desc(key);
+            if (replicas.size() != 1u ||
+                !replicas.front().is_local_disk_replica()) {
+                all_disk_only = false;
+                break;
+            }
+        }
+        if (all_disk_only) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    for (const auto& key : keys) {
+        auto replicas = py_client_->get_replica_desc(key);
+        ASSERT_EQ(replicas.size(), 1u);
+        ASSERT_TRUE(replicas.front().is_local_disk_replica());
+    }
+
+    std::string dst0(kNumKeys * 64, '.');
+    std::string dst1(kNumKeys * 64, '.');
+    ASSERT_EQ(py_client_->register_buffer(dst0.data(), dst0.size()), 0);
+    ASSERT_EQ(py_client_->register_buffer(dst1.data(), dst1.size()), 0);
+
+    std::vector<void*> buffers = {dst0.data(), dst1.data()};
+    std::vector<std::vector<std::string>> all_keys(2, keys);
+    std::vector<std::vector<std::vector<size_t>>> all_dst(2), all_src(2),
+        all_sz(2);
+    for (size_t i = 0; i < kNumKeys; ++i) {
+        all_dst[0].push_back({i * 64});
+        all_src[0].push_back({128});
+        all_sz[0].push_back({64});
+
+        all_dst[1].push_back({i * 64});
+        all_src[1].push_back({256});
+        all_sz[1].push_back({64});
+    }
+
+    auto& metrics = MasterMetricManager::instance();
+    const int64_t q_before = metrics.get_get_replica_list_requests();
+    const int64_t bq_before = metrics.get_batch_get_replica_list_requests();
+    const int64_t bq_items_before = metrics.get_batch_get_replica_list_items();
+
+    auto res = py_client_->get_into_ranges(buffers, all_keys, all_dst, all_src,
+                                           all_sz, nullptr);
+
+    EXPECT_EQ(metrics.get_get_replica_list_requests() - q_before, 0);
+    EXPECT_EQ(metrics.get_batch_get_replica_list_requests() - bq_before, 1);
+    EXPECT_EQ(metrics.get_batch_get_replica_list_items() - bq_items_before,
+              static_cast<int64_t>(kNumKeys));
+    ASSERT_EQ(res.size(), 2u);
+    for (size_t i = 0; i < kNumKeys; ++i) {
+        EXPECT_EQ(res[0][i], (std::vector<int64_t>{64}));
+        EXPECT_EQ(res[1][i], (std::vector<int64_t>{64}));
+        const std::string expected(64, static_cast<char>('A' + i));
+        EXPECT_EQ(dst0.substr(i * 64, 64), expected);
+        EXPECT_EQ(dst1.substr(i * 64, 64), expected);
+    }
+
+    ASSERT_EQ(py_client_->unregister_buffer(dst0.data()), 0);
+    ASSERT_EQ(py_client_->unregister_buffer(dst1.data()), 0);
+}
+
 // Test Get Operation will fail if the lease has expired.
 // Set the lease time to 1ms and use large data size to ensure the lease will
 // expire.
