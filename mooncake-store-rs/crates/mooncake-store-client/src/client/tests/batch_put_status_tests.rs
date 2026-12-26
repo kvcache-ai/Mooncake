@@ -381,6 +381,7 @@ struct BatchReplyFaultRouteDirectory {
     version_retry: bool,
     reply_error: fn(String) -> StoreError,
     calls: AtomicUsize,
+    delayed: Option<OnceLock<ObjectRoute>>,
 }
 
 impl RouteDirectory for BatchReplyFaultRouteDirectory {
@@ -400,6 +401,15 @@ impl RouteDirectory for BatchReplyFaultRouteDirectory {
         next: Option<&ObjectRoute>,
     ) -> mooncake_store_core::Result<mooncake_store_core::CasResult> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(delayed) = &self.delayed {
+            if *key == self.key && delayed.set(next.unwrap().clone()).is_ok() {
+                assert!(expected.is_none());
+                return Err((self.reply_error)("injected delayed CAS".to_string()));
+            }
+            return self
+                .inner
+                .compare_and_swap_object_route(observer, key, expected, next);
+        }
         let result = self
             .inner
             .compare_and_swap_object_route(observer, key, expected, next)?;
@@ -416,12 +426,10 @@ impl RouteDirectory for BatchReplyFaultRouteDirectory {
     ) -> mooncake_store_core::Result<Vec<mooncake_store_core::Result<mooncake_store_core::CasResult>>>
     {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
-        if self.version_retry && call > 0 {
+        if self.delayed.is_some() || (self.version_retry && call > 0) {
             self.inner
                 .compare_and_swap_object_routes(observer, requests)?;
-            return Err((self.reply_error)(
-                "injected version retry reply loss".to_string(),
-            ));
+            return Err((self.reply_error)("injected batch reply loss".to_string()));
         }
         Ok(requests
             .iter()
@@ -486,6 +494,7 @@ fn route_cas_unknown_retains_put_allocation_and_quota() {
             version_retry,
             reply_error: |message| StoreError::Transport(message).into_route_cas_unknown(),
             calls: AtomicUsize::new(0),
+            delayed: None,
         });
         client.route_directory = directory.clone();
         let error = if batch {
@@ -526,6 +535,188 @@ fn route_cas_unknown_retains_put_allocation_and_quota() {
         assert_eq!(quota.pending_reserved_objects, 1);
         assert_eq!(quota.used_bytes, if batch { 5 } else { 0 });
     }
+}
+
+fn unknown_put_client(
+    mode: RouteControlMode,
+) -> (
+    StoreClient,
+    Arc<CountingMetadataBackend>,
+    Arc<BatchReplyFaultRouteDirectory>,
+) {
+    let metadata = Arc::new(CountingMetadataBackend::new(Arc::new(
+        InMemoryMetadataBackend::new(),
+    )));
+    let name = "delayed-unknown-put";
+    let transport = Arc::new(TestTransport::new(name));
+    let mut client = StoreClientBuilder::new(metadata.clone(), name)
+        .state(ClientLifecycleState::Active)
+        .route_control(mode)
+        .allocation_lifecycle(AllocationLifecycleConfig::new().max_pending_publications(1))
+        .label("storage", "true")
+        .transport(transport.clone())
+        .transport_factory(transport.factory())
+        .local_memory(storage_config_with_bytes(4096))
+        .routed_writes(PlacementPlanner::new(metadata.clone()), 1)
+        .build(test_future_expiry_ms())
+        .unwrap();
+    client.register_local_memory().unwrap();
+    let directory = Arc::new(BatchReplyFaultRouteDirectory {
+        inner: client.route_directory.clone(),
+        key: ObjectKey::from_logical_id(&LogicalObjectId::new(
+            NamespaceScope::default(),
+            "unknown",
+        )),
+        version_retry: false,
+        reply_error: |message| StoreError::Transport(message).into_route_cas_unknown(),
+        calls: AtomicUsize::new(0),
+        delayed: Some(OnceLock::new()),
+    });
+    client.route_directory = directory.clone();
+    (client, metadata, directory)
+}
+
+#[test]
+fn route_cas_unknown_full_ledger_rechecks_below_byte_budget() {
+    let (client, _, directory) = unknown_put_client(RouteControlMode::EmbeddedWrh);
+    assert!(matches!(
+        client.put("unknown", b"tiny"),
+        Err(StoreError::RouteCasUnknown(_))
+    ));
+    assert!(!client.allocator.lock().unknown_over_budget());
+    assert!(client.put("blocked", b"x").is_err());
+    let route = directory.delayed.as_ref().unwrap().get().unwrap();
+    assert!(
+        directory
+            .inner
+            .compare_and_swap_object_route(&client.lease, &route.key, None, Some(route))
+            .unwrap()
+            .applied
+    );
+    wait_for_unknown_put(|| client.allocator.lock().unknown_bytes == 0);
+    client.put("unblocked", b"x").unwrap();
+    assert_eq!(client.get("unknown").unwrap(), b"tiny");
+}
+
+#[test]
+fn route_cas_unknown_batch_recovers_published_allocations() {
+    let (client, metadata, _) = unknown_put_client(RouteControlMode::MetadataOnly);
+    let keys: Vec<_> = (0..65).map(|n| format!("batch-{n}")).collect();
+    let requests: Vec<_> = keys
+        .iter()
+        .map(|k| PutRequest::new(k.as_str(), &[5; 48]))
+        .collect();
+    assert!(matches!(
+        client.batch_put(&requests),
+        Err(StoreError::RouteCasUnknown(_))
+    ));
+    wait_for_unknown_put(|| client.allocator.lock().unknown_bytes == 0);
+    assert!(metadata.get_object_routes_calls.load(Ordering::Relaxed) > 0);
+    assert_eq!(client.allocator.lock().usage_bytes().0, 65 * 48);
+    assert_eq!(client.get("batch-64").unwrap(), vec![5; 48]);
+}
+
+fn delayed_unknown_put() -> (
+    StoreClient,
+    Arc<CountingMetadataBackend>,
+    ObjectRoute,
+    AllocationSpan,
+) {
+    let (client, metadata, directory) = unknown_put_client(RouteControlMode::MetadataOnly);
+    client.put("donor", &[9; 64]).unwrap();
+    // A single 64-byte allocation exceeds 1% of this 4096-byte pool.
+    let error = client.put("unknown", &[7; 64]).unwrap_err();
+    assert!(matches!(error, StoreError::RouteCasUnknown(_)), "{error:?}");
+    let reads = metadata.get_object_route_calls();
+    wait_for_unknown_put(|| metadata.get_object_route_calls() >= reads + 2);
+    let route = directory.delayed.as_ref().unwrap().get().unwrap().clone();
+    let replica = &route.replicas[0];
+    let span = AllocationSpan {
+        segment_name: replica.segment_name.clone(),
+        offset_bytes: replica.segment_offset,
+        length_bytes: replica.length,
+    };
+    assert!(replica.allocation_id.is_some());
+    assert_eq!(
+        client.allocator.lock().allocation_id(&span),
+        replica.allocation_id
+    );
+    assert_eq!(client.allocator.lock().unknown_bytes, 64);
+    assert_eq!(client.next_pending_publish_deadline_ms(), None);
+    assert!(client.put("blocked", b"x").is_err());
+    (client, metadata, route, span)
+}
+
+fn wait_for_unknown_put(mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !done() {
+        assert!(
+            Instant::now() < deadline,
+            "unknown PUT reconciliation timed out"
+        );
+        sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn route_cas_unknown_preserves_delayed_publication_after_missing_reads() {
+    let (client, metadata, route, span) = delayed_unknown_put();
+    let result = metadata
+        .compare_and_swap_object_route(&route.key, None, Some(&route))
+        .unwrap();
+    assert!(result.applied);
+    let replica = &route.replicas[0];
+    wait_for_unknown_put(|| {
+        !client
+            .allocator
+            .lock()
+            .pending_allocations
+            .contains_key(&span)
+    });
+    assert_eq!(
+        client.allocator.lock().allocation_id(&span),
+        replica.allocation_id
+    );
+    assert_eq!(client.get("unknown").unwrap(), vec![7; 64]);
+    assert_eq!(client.allocator.lock().unknown_bytes, 0);
+    client.put("unblocked", b"x").unwrap();
+}
+
+#[test]
+fn route_cas_unknown_survives_intervening_insert_and_delete() {
+    let (client, metadata, route, span) = delayed_unknown_put();
+    let mut competing = route.clone();
+    competing.replicas = client.query_route("donor").unwrap().unwrap().replicas;
+    let cas = |expected, next| {
+        metadata
+            .compare_and_swap_object_route(&route.key, expected, next)
+            .unwrap()
+            .applied
+    };
+    assert!(cas(None, Some(&competing)));
+    let reads = metadata.get_object_route_calls();
+    wait_for_unknown_put(|| metadata.get_object_route_calls() >= reads + 2);
+    assert_eq!(
+        client.allocator.lock().allocation_id(&span),
+        route.replicas[0].allocation_id
+    );
+    assert!(cas(Some(competing.version), None));
+    assert!(cas(None, Some(&route)));
+    wait_for_unknown_put(|| client.allocator.lock().unknown_bytes == 0);
+    assert_eq!(client.get("unknown").unwrap(), vec![7; 64]);
+    assert_eq!(client.get("donor").unwrap(), vec![9; 64]);
+}
+
+#[test]
+fn route_cas_unknown_budget_follows_pool_growth() {
+    let (client, _, route, span) = delayed_unknown_put();
+    client.expand_local_memory(4096).unwrap();
+    assert!(!client.allocator.lock().unknown_over_budget());
+    client.put("after-growth", b"x").unwrap();
+    assert_eq!(
+        client.allocator.lock().allocation_id(&span),
+        route.replicas[0].allocation_id
+    );
 }
 
 fn assert_pending_publication_retains_allocation(storage: &StoreClient, route: &ObjectRoute) {
@@ -579,6 +770,7 @@ fn routed_batch_statuses_preserve_success_when_another_publish_reply_is_lost() {
             version_retry,
             reply_error: StoreError::Transport,
             calls: AtomicUsize::new(0),
+            delayed: None,
         });
         writer.route_directory = directory.clone();
         let statuses = registered_batch_statuses(

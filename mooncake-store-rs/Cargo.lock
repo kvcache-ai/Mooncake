@@ -1323,6 +1323,7 @@ name = "mooncake-store-client"
 version = "0.1.0"
 dependencies = [
  "criterion",
+ "hashlink",
  "io-uring",
  "is-terminal",
  "libc",

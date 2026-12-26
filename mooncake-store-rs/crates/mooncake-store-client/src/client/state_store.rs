@@ -2448,9 +2448,7 @@ impl StorageOwnerState {
         if self.process_pending_deletes(PENDING_DELETE_CONFIRMATION_BATCH)? > 0 {
             return Ok(true);
         }
-        if self.recover_due_pending_publications()? > 0 {
-            return Ok(true);
-        }
+        self.recover_due_pending_publications()?;
         if self.process_pending_evictions(PENDING_EVICTION_CONFIRMATION_BATCH)? > 0 {
             return Ok(true);
         }
@@ -2506,8 +2504,73 @@ impl StorageOwnerState {
         retry.reset();
     }
 
+    const PUBLICATION_BATCH: usize = 64;
+
+    fn check_unknown_publications(&self) {
+        let mut local = Vec::new();
+        let mut keys = Vec::new();
+        let mut remote = false;
+        {
+            let Some(mut allocator) = self.allocator.try_lock() else {
+                return;
+            };
+            if !allocator.publication_backpressure && !allocator.unknown_over_budget() {
+                return;
+            }
+            for _ in 0..allocator.unknown.len().min(Self::PUBLICATION_BATCH) {
+                let Some((identity, mut entry)) = allocator.unknown.pop_front() else {
+                    break;
+                };
+                if let Some(key) = &entry.key {
+                    local.push(identity.clone());
+                    keys.push(key.clone());
+                } else {
+                    if !entry.scheduled {
+                        allocator.retry_pending_publication(
+                            &PendingPublication {
+                                identity: identity.clone(),
+                            },
+                            now_ms(),
+                        );
+                        entry.scheduled = true;
+                    }
+                    remote = true;
+                }
+                allocator.unknown.insert(identity, entry);
+            }
+        }
+        if remote {
+            let _ = self.recover_due_pending_publications();
+        }
+        if local.is_empty() {
+            return;
+        }
+        let Ok(current) = self.route_ops.load_routes(&keys) else {
+            return;
+        };
+        if current.len() != local.len() {
+            return;
+        }
+        // Neither a miss nor a competing route rules out a delayed CAS.
+        for ((identity, key), route) in local.into_iter().zip(keys).zip(current) {
+            let Some(route) = route else { continue };
+            if route.key == key
+                && route.replicas.iter().any(|r| {
+                    r.owner == self.runtime
+                        && r.segment_name == identity.segment_name
+                        && r.segment_offset == identity.offset_bytes
+                        && r.length == identity.length_bytes
+                        && r.allocation_id == Some(identity.allocation_id)
+                })
+            {
+                if let Err(error) = self.track_routes_with_initial_cold_backing(&[route]) {
+                    debug!(%error, "failed to track confirmed publication");
+                }
+            }
+        }
+    }
+
     pub(super) fn recover_due_pending_publications(&self) -> Result<usize> {
-        const PENDING_PUBLICATION_CONFIRMATION_BATCH: usize = 64;
         const PENDING_PUBLICATION_LOCAL_RETRY_DELAY_MS: u64 = 1_000;
 
         let now_ms = now_ms();
@@ -2518,7 +2581,7 @@ impl StorageOwnerState {
         let publications = self
             .allocator
             .lock()
-            .claim_due_pending_publications(now_ms, PENDING_PUBLICATION_CONFIRMATION_BATCH);
+            .claim_due_pending_publications(now_ms, Self::PUBLICATION_BATCH);
         if publications.is_empty() {
             return Ok(0);
         }
@@ -2560,7 +2623,6 @@ impl StorageOwnerState {
         };
 
         self.reset_pending_publication_authority_retry();
-        let mut recovered = 0usize;
         let mut authority_retries = Vec::new();
         for (publication, reference) in publications.iter().zip(references) {
             match reference.state {
@@ -2633,34 +2695,11 @@ impl StorageOwnerState {
                     }
                 }
                 mooncake_store_core::AllocationRouteReferenceState::Absent => {
-                    let release = self.allocator.lock().release(
-                        &self.runtime,
-                        &publication.identity.segment_name,
-                        publication.identity.offset_bytes,
-                        publication.identity.length_bytes,
-                        publication.identity.allocation_id,
-                    );
-                    match release {
-                        Ok(()) => {
-                            registry::record_eviction_guard_event(
-                                "pending_publication",
-                                "released",
-                            );
-                            recovered = recovered.saturating_add(1);
-                        }
-                        Err(error) => {
-                            debug!(
-                                runtime = %self.runtime,
-                                allocation_id = publication.identity.allocation_id,
-                                error = %error,
-                                "pending publication release failed; retaining reservation"
-                            );
-                            self.retry_pending_publications(
-                                std::slice::from_ref(publication),
-                                now_ms.saturating_add(PENDING_PUBLICATION_LOCAL_RETRY_DELAY_MS),
-                            );
-                        }
-                    }
+                    // Absence is a snapshot. A delayed writer can still publish this
+                    // generation after the lookup, even past its reservation deadline.
+                    self.allocator
+                        .lock()
+                        .quarantine_publication(&publication.identity, None);
                 }
                 mooncake_store_core::AllocationRouteReferenceState::Conflict => {
                     authority_retries.push(publication.clone());
@@ -2668,7 +2707,7 @@ impl StorageOwnerState {
             }
         }
         self.defer_pending_publications_after_authority_failure(&authority_retries, now_ms);
-        Ok(recovered)
+        Ok(0)
     }
 
     fn retry_pending_publications(
