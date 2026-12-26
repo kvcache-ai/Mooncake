@@ -25,9 +25,17 @@ def plan_byte_ranges(
     integer(max_ranges, "range budget", 1)
     if len(source.slices) * len(target.slices) > 10_000_000:
         raise ValueError("slice comparison budget exceeded")
+    # Source boxes are disjoint. An exact match rules out any other intersection.
+    by_box = (
+        {(s.origin, s.shape): s for s in source.slices}
+        if len(source.slices) > 1 and len(target.slices) > 1
+        else {}
+    )
     rows: list[ByteRange] = []
     for t in target.slices:
-        for s in source.slices:
+        match = by_box.get((t.origin, t.shape))
+        candidates = (match,) if match is not None else source.slices
+        for s in candidates:
             box = box_intersection(s.origin, s.shape, t.origin, t.shape)
             if box is None:
                 continue
