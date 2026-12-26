@@ -315,10 +315,12 @@ class MooncakeDistributedStore:
         self._default_object_set: str | None = None
 
     def __getattr__(self, name: str):
+        native = self.__dict__.get("_native")
         if (
             name in _REMOVED_PARALLEL_METHODS
             or name.startswith("_")
-            or not callable(getattr(_native.MooncakeDistributedStore, name, None))
+            or native is None
+            or not callable(getattr(native, name, None))
         ):
             raise AttributeError(name)
         return lambda *args, **kwargs: self._invoke(name, *args, **kwargs)
