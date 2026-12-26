@@ -1,7 +1,8 @@
 file(GLOB TCP_SOURCES "*.cpp")
-file(GLOB TCP_IMPL_HEADERS "*_impl.h")
+# TCP sources hipify gpu_staging_pool.h with their implementation headers.
+file(GLOB TCP_IMPL_HEADERS "*_impl.h" "gpu_staging_pool.h")
 
-if (USE_HIP)
+if(USE_HIP)
   list(APPEND TCP_SOURCES ${TCP_IMPL_HEADERS})
   hipify_files(TCP_SOURCES)
 endif()
