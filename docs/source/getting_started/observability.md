@@ -37,7 +37,7 @@ The metrics block consists of the following sections:
 
 | Field | Description |
 |-------|-------------|
-| `Mem Storage` | Current memory usage / total memory capacity, with percentage |
+| `Mem Storage` | Space allocated to objects / total capacity of the mounted memory segments, with percentage. This is logical usage, not the resident memory of the clients |
 | `SSD Storage` | Current SSD-backed storage usage / total SSD capacity |
 
 #### Keys and Clients
@@ -190,6 +190,15 @@ against a container-level metric.
 
 These come from `/proc/self/status` and are exported whichever allocator the
 binary is linked against, so they stay comparable across an allocator change.
+
+To see the physical footprint of the memory pool, read
+`mooncake_process_rss_bytes` from the [client endpoint](#client-metrics-endpoint)
+of each process that contributes a segment; the master's value covers only the
+master process. Client RSS does not follow `Mem Storage` down after an eviction,
+because evicted space is reused inside the segment rather than returned to the
+OS. Linux does not count HugeTLB pages in RSS, so for segments allocated with
+`MC_STORE_USE_HUGEPAGE` check `HugetlbPages` in `/proc/<pid>/status` instead. See
+[Eviction and Client Memory Footprint](#store-segment-memory-footprint).
 
 When the binary is built with `-DSTORE_USE_JEMALLOC=ON` (see below),
 `mooncake_jemalloc_enabled` reports `1` and the allocator's own accounting is

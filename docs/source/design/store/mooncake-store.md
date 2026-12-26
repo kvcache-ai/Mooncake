@@ -358,6 +358,15 @@ Workers claim disjoint shard-bucket ranges in ascending deadline order and recla
 
 For grouped objects, memory eviction resolves the current group membership and attempts to reclaim eligible members together. A target does not deliberately stop halfway through a group, but this is not an atomic all-or-nothing operation: busy, renewed or failed members may survive. Groups and already-in-flight work can exceed the requested target. Detached buffers are released outside key locks, and all workers finish before soft-pin fallback runs.
 
+(store-segment-memory-footprint)=
+### Eviction and Client Memory Footprint
+
+Eviction frees space inside a segment; it does not shrink the segment. The Master returns the evicted ranges to its allocator so later writes can reuse them, but the client that contributed the segment keeps the whole region allocated and registered with the Transfer Engine. Plan host memory for the full `global_segment_size` of every client plus the process's own usage, not for the current `Mem Storage` usage.
+
+- With RDMA, memory registration normally pins the whole segment when it is mounted. When a segment is not populated at mount time, its pages become resident as objects are first written, so the resident set size (RSS) climbs towards the segment size and then stays there across eviction cycles.
+- Do not call `madvise(MADV_DONTNEED)` on a mounted segment to reclaim evicted ranges. The NIC keeps using the pages pinned at registration while the CPU sees newly faulted ones, so transfers and local accesses no longer refer to the same data.
+- To give memory back without restarting the client, release a whole segment. Segments created with `allocate_and_mount_segment()` can be released with `unmount_and_free_segment()`; memory replicas stored in them are lost. The segment created by `setup()` from `global_segment_size` cannot be released this way and lives until the client is closed. To keep part of the pool adjustable, use a smaller `global_segment_size` and add the rest with `allocate_and_mount_segment()`. See the [Python API reference](../../api-reference/python/mooncake-store.md).
+
 ## Lease
 
 A readable hit from `ExistKey` or `GetReplicaList` extends the object's read
