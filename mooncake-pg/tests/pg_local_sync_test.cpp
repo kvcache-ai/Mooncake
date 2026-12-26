@@ -238,7 +238,9 @@ TEST_F(LocalSyncTest, ActiveReplacementCannotReuseFoundersFlag) {
     CollectiveLocalSync peer;
     peer.initialize(1);
     ASSERT_TRUE(peer.localEndpoint());
+    view.members[0].endpoint->recv_sync[0] = 0x1000;
     view.members[0].endpoint->collective_local_sync = *peer.localEndpoint();
+    view.members[1].endpoint->recv_sync[0] = 0x2000;
     view.members[1].endpoint->collective_local_sync = endpoint;
     receiver.updatePeers(view, epochs);
     peer.updatePeers(view, epochs);
@@ -249,17 +251,45 @@ TEST_F(LocalSyncTest, ActiveReplacementCannotReuseFoundersFlag) {
     const auto old_tag = syncFlagTag(epochs[0], run);
     const auto word = syncFlagWord(old_tag, 23);
     peer.publishFlag(kReceiver, 1, 1, SyncFlag{{word, word}});
-    ASSERT_EQ(receiver.loadRunFlag(1, 1, 1, old_tag), word);
+    ASSERT_EQ(receiver.loadRunFlag(1, 1, 1, run), word);
 
+    // Same-process re-registration clears endpoint transiently, then
+    // republishes the same communicator with bumped epochs. Outgoing local
+    // publishes switch to TE, while the already-delivered flag remains valid.
     view.status = GroupStatus::Ready;
+    auto saved_ep = *view.members[0].endpoint;
+    view.members[0].endpoint = std::nullopt;
+    ++epochs[0];
+    receiver.updatePeers(view, epochs);
+    EXPECT_FALSE(receiver.canPublish(1));
+    EXPECT_FALSE(receiver.peerReplaced(1));
+    EXPECT_EQ(receiver.loadRunFlag(1, 1, 1, run), word);
+
+    ++saved_ep.endpoint_epoch;
+    view.members[0].endpoint = saved_ep;
+    receiver.updatePeers(view, epochs);
+    EXPECT_FALSE(receiver.canPublish(1));
+    EXPECT_FALSE(receiver.peerReplaced(1));
+    EXPECT_EQ(receiver.loadRunFlag(1, 1, 1, run + 1), 0u);
+    EXPECT_EQ(receiver.loadRunFlag(1, 1, 1, run), word);
+
+    // An actual replacement communicator publishes a different instance_id
+    // and recv_sync, rejecting any stale founder flag in the memfd inbox.
+    CollectiveLocalSync replacement;
+    replacement.initialize(1);
+    ASSERT_TRUE(replacement.localEndpoint());
     ++view.members[0].endpoint->endpoint_epoch;
+    view.members[0].endpoint->recv_sync[0] = 0x3000;
+    view.members[0].endpoint->collective_local_sync =
+        *replacement.localEndpoint();
     ++epochs[0];
     receiver.updatePeers(view, epochs);
     ASSERT_TRUE(view.members[0].isActive());
     EXPECT_TRUE(receiver.canPublish(kReceiver));
     EXPECT_FALSE(receiver.canPublish(1));
+    EXPECT_TRUE(receiver.peerReplaced(1));
     ASSERT_TRUE(syncFlagTagIsRun(old_tag, run));
-    EXPECT_EQ(receiver.loadRunFlag(1, 1, 1, syncFlagTag(epochs[0], run)), 0);
+    EXPECT_EQ(receiver.loadRunFlag(1, 1, 1, run), 0u);
 }
 
 TEST_F(LocalSyncTest, OneWayImportStillReceivesInFlightFlags) {
@@ -271,7 +301,7 @@ TEST_F(LocalSyncTest, OneWayImportStillReceivesInFlightFlags) {
     const auto tag = syncFlagTag(5, 2);
     const auto word = syncFlagWord(tag, 17);
     sender.publishFlag(kReceiver, 0, 0, SyncFlag{{word, word}});
-    EXPECT_EQ(receiver.loadRunFlag(0, 0, kSender, tag), word);
+    EXPECT_EQ(receiver.loadRunFlag(0, 0, kSender, 2), word);
 }
 
 TEST_F(LocalSyncTest, LocalOnlyFailureReportsButSuccessDoesNotHealLink) {
@@ -280,7 +310,7 @@ TEST_F(LocalSyncTest, LocalOnlyFailureReportsButSuccessDoesNotHealLink) {
     const auto tag = syncFlagTag(5, 0);
     const auto word = syncFlagWord(tag, 0);
     sender.publishFlag(kReceiver, 0, 0, SyncFlag{{word, word}});
-    EXPECT_EQ(sender.loadRunFlag(0, 0, kReceiver, syncFlagTag(3, 0)), 0);
+    EXPECT_EQ(sender.loadRunFlag(0, 0, kReceiver, 0), 0u);
     // Only a failed liveness probe turns the missing flag into a failure.
     EXPECT_EQ(reportLink(false, false), LinkEvent::EventType::None);
     EXPECT_EQ(reportLink(true, false), LinkEvent::EventType::Failure);
@@ -352,7 +382,9 @@ TEST_F(LocalSyncTest, ClaimedRunPreservesInboxAcrossConcurrentRetirement) {
     const auto tag = syncFlagTag(5, pre_half0.run);
     const auto word = syncFlagWord(tag, 9);
     sender.publishFlag(kReceiver, 0, pre_half0.run % 2, SyncFlag{{word, word}});
-    EXPECT_EQ(receiver.loadRunFlag(0, pre_half0.run % 2, kSender, tag), word);
+    EXPECT_EQ(
+        receiver.loadRunFlag(0, pre_half0.run % 2, kSender, pre_half0.run),
+        word);
 }
 #else
 TEST(PgLocalSyncTest, UnsupportedHostDoesNotExport) {

@@ -17,8 +17,9 @@ namespace mooncake {
 // TransferGroupMeta::halfReads) as they were when the flag was posted, one word
 // per half. A word holds the count in its low 32 bits and the sender's tag (see
 // syncFlagTag) in its high 32 bits. The flag word is the word of the flag's own
-// half. Transfer Engine matches the run number even across a view update.
-// The founding inbox also needs the sender's epoch to reject a replaced rank.
+// half. Both Transfer Engine and the founding inbox match the run number even
+// across a same-process view update; once a different communicator replaces a
+// peer slot, loadRunFlag ignores the founding inbox for that slot.
 //
 // A reader reads each word with one aligned 8-byte load and trusts a count
 // only next to the tag it expects: its run's number and the process now in the
@@ -178,10 +179,16 @@ class CollectiveLocalSync {
             .load(std::memory_order_acquire);
     }
     // Receiving is independent of whether we could import the reverse route.
+    // Ignore the founding inbox once a different communicator replaces
+    // `sender`.
     uint64_t loadRunFlag(int half, int flag_set, InGroupRank sender,
-                         uint32_t expected_tag) const {
+                         uint32_t run) const {
+        if (peers_[sender].replaced.load(std::memory_order_acquire)) return 0;
         const auto word = loadFlagWord(half, flag_set, sender, half);
-        return syncFlagWordTag(word) == expected_tag ? word : 0;
+        return syncFlagTagIsRun(syncFlagWordTag(word), run) ? word : 0;
+    }
+    bool peerReplaced(InGroupRank sender) const {
+        return peers_[sender].replaced.load(std::memory_order_acquire);
     }
     void clearFlagWord(int half, int flag_set, InGroupRank sender) {
         auto& flag = inbox_->flags[half][flag_set][sender].flag;
@@ -206,8 +213,14 @@ class CollectiveLocalSync {
         LocalFlagInbox* inbox = nullptr;
         uint64_t endpoint_epoch = 0;
         uint64_t rank_epoch = 0;
+        // Founding communicator identity (Agent thread only).
+        bool founding_seen = false;
+        uint64_t founding_instance_id = 0;
+        uint64_t founding_recv_sync = 0;
         // Publishes the immutable fields above to the worker.
         std::atomic<bool> active{false};
+        // Set once a different communicator publishes in this slot.
+        std::atomic<bool> replaced{false};
     };
 
     InGroupRank self_ = kInvalidInGroupRank;
