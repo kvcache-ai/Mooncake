@@ -444,14 +444,10 @@ void EnterStandbyMode(MasterAdminServer& admin_server,
     if (err != ErrorCode::OK) {
         LOG(WARNING) << "Failed to start standby replication: "
                      << toString(err);
-        SetRuntimeState(admin_server, MasterRuntimeState::kStandby);
-        return;
     }
 
     SetRuntimeState(admin_server, standby_controller.GetStandbyRuntimeState());
-    admin_server.SetRuntimeStateProvider([&standby_controller] {
-        return standby_controller.GetStandbyRuntimeState();
-    });
+    admin_server.BindRuntimeStateCell(standby_controller.RuntimeStateCell());
 }
 
 int RunSupervisorLoop(const HABackendSpec& spec,
@@ -639,7 +635,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
             continue;
         }
 
-        admin_server.SetRuntimeStateProvider({});
+        admin_server.BindRuntimeStateCell(nullptr);
         auto promotion_ctx = standby_controller.PromoteStandbyAndExport();
         if (ShutdownObserved(shutdown_requested)) {
             return shutdown_exit("promotion", term_lease);
@@ -663,6 +659,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                                   term_lease);  // Does not return.
                 }
                 if (promotion_ctx->metadata_store &&
+                    promotion_ctx->applied_cursor.batch_id != 0 &&
                     promotion_ctx->applied_cursor.last_seq != 0) {
                     const uint64_t applied_seq =
                         promotion_ctx->applied_cursor.last_seq;
@@ -683,8 +680,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
 
         if (renewal.Lost()) {
             LOG(WARNING) << "Leadership expired during oplog catch-up, "
-                         << "applied_seq="
-                         << promotion_ctx->applied_cursor.last_seq;
+                         << "applied_seq=" << promotion_ctx->applied_seq_id();
             return_to_standby(std::nullopt);
             LogLeadershipReleaseWarning("catch-up lease loss",
                                         release_term("catch_up_loss"));
@@ -798,24 +794,21 @@ int RunSupervisorLoop(const HABackendSpec& spec,
 
         // Restore is the serving gate: do not register or expose a candidate
         // service until the complete promotion context has been applied.
-        // Keep the handoff until serving is established so restore failure
-        // or a later lease loss can still resume from the applied cursor.
+        // Keep the handoff until serving is established so warmup or a later
+        // lease loss can still resume from the applied cursor; a failed
+        // restore clears the store so corrupt state is never re-preserved.
         SetRuntimeState(admin_server, MasterRuntimeState::kRecovering);
-        // This review unit can replay and snapshot obligations but cannot yet
-        // resume their Master lifecycle. Never serve after dropping that state.
+        const size_t chunk_objects =
+            config.snapshot_chunk_object_count > 0
+                ? static_cast<size_t>(config.snapshot_chunk_object_count)
+                : kDefaultBatchOpLogPromotionChunkObjects;
+        const auto restore_mode =
+            config.enable_oplog_snapshot
+                ? ha::PromotionRestoreMode::kBoundedFailFast
+                : ha::PromotionRestoreMode::kTolerantRepair;
         auto restore_result =
-            promotion_ctx->HasObjectReplicaState()
-                ? tl::expected<void, ErrorCode>(
-                      tl::unexpected(ErrorCode::NOT_SUPPORTED))
-            : promotion_ctx->metadata_store
-                ? wrapped_master_service->RestoreFromBatchOpLogPromotion(
-                      *promotion_ctx->metadata_store,
-                      promotion_ctx->applied_cursor, promotion_ctx->segments,
-                      promotion_ctx->max_replica_id,
-                      static_cast<size_t>(config.snapshot_chunk_object_count))
-                : wrapped_master_service->RestoreFromStandby(
-                      promotion_ctx->objects, promotion_ctx->applied_seq_id,
-                      promotion_ctx->segments, promotion_ctx->weight_metadata);
+            wrapped_master_service->RestoreFromPromotionContext(
+                *promotion_ctx, chunk_objects, restore_mode);
         if (ShutdownObserved(shutdown_requested)) {
             std::unique_ptr<LeadershipMonitorHandle> no_monitor;
             stop_term_resources(no_monitor);
@@ -826,6 +819,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                        << toString(restore_result.error());
             release_service();
             DeactivateServingState(admin_server, label_reconciler);
+            promotion_ctx->metadata_store.reset();
             return_to_standby(leadership_session->view);
             SetRuntimeState(admin_server, MasterRuntimeState::kRecovering);
             if (HandleLeadershipPhaseError("standby restore failure",
@@ -842,7 +836,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         // endpoint, otherwise a lease lost mid-restore keeps recovering.
         if (renewal.Lost()) {
             LOG(WARNING) << "Leadership expired during restore, applied_seq="
-                         << promotion_ctx->applied_cursor.last_seq;
+                         << promotion_ctx->applied_seq_id();
             release_service();
             DeactivateServingState(admin_server, label_reconciler);
             return_to_standby(std::nullopt);
@@ -1027,8 +1021,6 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                     // Serving owns the restored index now; drop the handoff
                     // so the standby copy is not held for the whole term.
                     promotion_ctx->metadata_store.reset();
-                    promotion_ctx->objects.clear();
-                    promotion_ctx->segments.clear();
                 });
             } else {
                 serving_state.RequestShutdown([&]() {

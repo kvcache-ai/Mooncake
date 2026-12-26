@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -42,6 +43,41 @@ struct OpLogBatchStandbyPollResult {
     bool has_more_pages{false};
     DurablePrefix durable_prefix{};
     uint64_t compaction_floor{0};
+};
+
+// Tracks serializable follower suffix lag across paginated polls and escalates
+// to LINEARIZABLE reads once waiting exceeds the caller's threshold.
+class OpLogBatchSuffixWaitTracker {
+   public:
+    OpLogBatchStandbyReadMode SelectReadMode(
+        std::chrono::steady_clock::time_point now,
+        std::chrono::milliseconds linearizable_after) const {
+        if (waiting_since_ && now - *waiting_since_ >= linearizable_after) {
+            return OpLogBatchStandbyReadMode::LINEARIZABLE;
+        }
+        return OpLogBatchStandbyReadMode::SERIALIZABLE;
+    }
+
+    void Observe(const OpLogBatchStandbyPollResult& result,
+                 std::chrono::steady_clock::time_point now) {
+        if (result.disposition ==
+            OpLogBatchStandbyPollDisposition::WAITING_FOR_SUFFIX) {
+            if (!waiting_since_) {
+                waiting_since_ = now;
+            }
+        } else if (result.error == ErrorCode::OK && !result.has_more_pages) {
+            waiting_since_.reset();
+        }
+    }
+
+    std::optional<std::chrono::steady_clock::time_point> WaitingSince() const {
+        return waiting_since_;
+    }
+
+    void Reset() { waiting_since_.reset(); }
+
+   private:
+    std::optional<std::chrono::steady_clock::time_point> waiting_since_;
 };
 
 class OpLogBatchStandbyReader {

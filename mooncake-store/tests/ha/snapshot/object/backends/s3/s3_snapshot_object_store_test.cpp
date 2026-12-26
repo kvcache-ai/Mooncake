@@ -357,8 +357,7 @@ TEST_F(S3SnapshotObjectStoreTest, BucketHeadFailuresDoNotFallBack) {
             BatchOpLogSnapshotProvider provider(kCluster, backend, *store_,
                                                 root);
             StandbyMetadataStore metadata;
-            StandbySegmentRegistry registry;
-            auto result = provider.RestoreBaseline(metadata, registry);
+            auto result = provider.RestoreBaseline(metadata);
             ASSERT_FALSE(result);
             EXPECT_EQ(ErrorCode::ETCD_OPERATION_ERROR, result.error());
             EXPECT_EQ(0u, metadata.GetKeyCount());
@@ -378,13 +377,12 @@ TEST_F(S3SnapshotObjectStoreTest, ExplicitMissingKeyDoesNotRequireBucketCheck) {
     PrepareBackend(backend, root);
     BatchOpLogSnapshotProvider provider(kCluster, backend, *store_, root);
     StandbyMetadataStore metadata;
-    StandbySegmentRegistry registry;
-    auto result = provider.RestoreBaseline(metadata, registry);
+    auto result = provider.RestoreBaseline(metadata);
     ASSERT_TRUE(result) << toString(result.error());
     EXPECT_EQ(1u, result->last_included_batch_id);
     EXPECT_EQ(2u, result->last_applied_batch_id);
-    EXPECT_TRUE(metadata.Exists("tenant", "surviving"));
-    EXPECT_FALSE(metadata.Exists("tenant", "removed-by-suffix"));
+    EXPECT_TRUE(metadata.GetObject("tenant", "surviving").has_value());
+    EXPECT_FALSE(metadata.GetObject("tenant", "removed-by-suffix").has_value());
 }
 
 TEST_F(S3SnapshotObjectStoreTest, DoesNotClassifyFreeTextAsNotFound) {
@@ -416,8 +414,7 @@ TEST_F(S3SnapshotObjectStoreTest, RejectsFallbackWithoutRequiredSuffix) {
     PrepareBackend(backend, root, false);
     BatchOpLogSnapshotProvider provider(kCluster, backend, *store_, root);
     StandbyMetadataStore metadata;
-    StandbySegmentRegistry registry;
-    auto result = provider.RestoreBaseline(metadata, registry);
+    auto result = provider.RestoreBaseline(metadata);
     ASSERT_FALSE(result);
     EXPECT_EQ(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP, result.error());
     EXPECT_EQ(0u, metadata.GetKeyCount());
@@ -434,16 +431,15 @@ TEST_F(S3SnapshotObjectStoreTest,
             BatchOpLogSnapshotProvider provider(kCluster, backend, *store_,
                                                 root);
             StandbyMetadataStore metadata;
-            StandbySegmentRegistry registry;
             OpLogApplier applier(&metadata, kCluster);
-            auto result =
-                provider.RestoreBaseline(metadata, registry, &applier);
+            auto result = provider.RestoreBaseline(metadata, &applier);
             ASSERT_TRUE(result) << toString(result.error());
             EXPECT_EQ(1u, result->last_included_batch_id);
             EXPECT_EQ(2u, result->last_applied_batch_id);
             EXPECT_EQ(2u, result->last_applied_seq);
-            EXPECT_TRUE(metadata.Exists("tenant", "surviving"));
-            EXPECT_FALSE(metadata.Exists("tenant", "removed-by-suffix"));
+            EXPECT_TRUE(metadata.GetObject("tenant", "surviving").has_value());
+            EXPECT_FALSE(
+                metadata.GetObject("tenant", "removed-by-suffix").has_value());
         }
     }
 }
@@ -461,8 +457,7 @@ TEST_F(S3SnapshotObjectStoreTest, InfrastructureErrorsDoNotFallBack) {
                 BatchOpLogSnapshotProvider provider(kCluster, backend, *store_,
                                                     root);
                 StandbyMetadataStore metadata;
-                StandbySegmentRegistry registry;
-                auto result = provider.RestoreBaseline(metadata, registry);
+                auto result = provider.RestoreBaseline(metadata);
                 ASSERT_FALSE(result);
                 EXPECT_EQ(ErrorCode::ETCD_OPERATION_ERROR, result.error());
                 EXPECT_EQ(0u, metadata.GetKeyCount());
@@ -485,8 +480,7 @@ TEST_F(S3SnapshotObjectStoreTest, HttpFailureOverridesMissingKeyCode) {
         PrepareBackend(backend, root);
         BatchOpLogSnapshotProvider provider(kCluster, backend, *store_, root);
         StandbyMetadataStore metadata;
-        StandbySegmentRegistry registry;
-        auto result = provider.RestoreBaseline(metadata, registry);
+        auto result = provider.RestoreBaseline(metadata);
         EXPECT_FALSE(result);
         if (!result) EXPECT_EQ(ErrorCode::ETCD_OPERATION_ERROR, result.error());
         EXPECT_EQ(0u, metadata.GetKeyCount());

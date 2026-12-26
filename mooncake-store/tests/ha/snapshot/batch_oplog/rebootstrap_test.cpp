@@ -147,14 +147,13 @@ class RebootstrapTest : public ::testing::Test {
         objects_ = std::make_unique<LocalFileSnapshotObjectStore>(root_);
         HotStandbyConfig config;
         config.enable_snapshot_bootstrap = true;
-        config.enable_verification = false;
         config.oplog_poll_interval_ms = 10;
         config.batch_oplog_retry_timeout_sec = 1;
         config.oplog_standby_max_batches_per_poll = 2;
         service_ = std::make_unique<HotStandbyService>(config);
         lag_backend_ =
             std::make_shared<AdvancingSuffixLagBackend>("n09", backend_);
-        service_->SetCatchUpBatchKvBackendForTesting(lag_backend_);
+        service_->SetBatchKvBackend(lag_backend_);
         service_->SetBatchOpLogSnapshotProvider(
             std::make_unique<BatchOpLogSnapshotProvider>(
                 "n09", *lag_backend_, *objects_, "snapshots"));
@@ -245,32 +244,32 @@ class RebootstrapTest : public ::testing::Test {
         });
     }
     void ExpectOldState() {
-        StandbySnapshot snapshot;
-        ASSERT_TRUE(service_->ExportStandbySnapshot(snapshot));
-        EXPECT_EQ(1u, snapshot.oplog_sequence_id);
-        ASSERT_EQ(2u, snapshot.objects.size());
-        ASSERT_EQ(1u, snapshot.segments.size());
-        EXPECT_EQ("old", snapshot.segments[0].segment_name);
-        EXPECT_FALSE(service_->IsReadyForPromotion());
-        EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS,
-                  service_->Promote());
+        EXPECT_EQ(ha::StandbyPhase::kRebootstrapping, service_->GetPhase());
+        EXPECT_EQ(1u, service_->GetLatestAppliedSequenceId());
+        EXPECT_EQ(2u, service_->GetMetadataCount());
+        auto promoted = service_->PromoteAndDetach();
+        ASSERT_FALSE(promoted.has_value());
+        EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, promoted.error());
     }
     void ExpectRecovered() {
         ASSERT_TRUE(WaitUntil([&] {
             return service_->GetLatestAppliedSequenceId() == 4 &&
-                   !service_->GetSyncStatus().is_recovering;
+                   service_->GetPhase() == ha::StandbyPhase::kFollowing;
         }));
         EXPECT_EQ(4,
                   HAMetricManager::instance().get_oplog_applied_sequence_id());
-        EXPECT_TRUE(service_->IsReadyForPromotion());
-        auto handoff = service_->PromoteAndDetachBatchOpLogStore();
+        EXPECT_EQ(ha::StandbyPhase::kFollowing, service_->GetPhase());
+        auto handoff = service_->PromoteAndDetach();
         ASSERT_TRUE(handoff);
         EXPECT_EQ(4u, handoff->applied_cursor.batch_id);
         EXPECT_EQ(4u, handoff->applied_cursor.last_seq);
         EXPECT_EQ(1u, handoff->metadata_store->GetKeyCount());
-        EXPECT_TRUE(handoff->metadata_store->Exists("new"));
-        ASSERT_EQ(1u, handoff->segments.size());
-        EXPECT_EQ("new", handoff->segments[0].segment_name);
+        EXPECT_TRUE(
+            handoff->metadata_store->GetObject("default", "new").has_value());
+        const auto segments =
+            handoff->metadata_store->OpenSnapshotReader().Segments();
+        ASSERT_EQ(1u, segments.size());
+        EXPECT_EQ("new", segments[0].segment_name);
     }
     void ArmSwap() {
         setenv("MOONCAKE_TEST_FAILPOINT_DIR", root_.c_str(), 1);
@@ -298,10 +297,9 @@ TEST_F(RebootstrapTest, SnapshotBootstrapWithoutSuffixSetsAppliedMetric) {
         [](auto& runtime) { runtime.applied_batch = 0; });
     HotStandbyConfig config;
     config.enable_snapshot_bootstrap = true;
-    config.enable_verification = false;
     config.oplog_poll_interval_ms = 1;
     service_ = std::make_unique<HotStandbyService>(config);
-    service_->SetCatchUpBatchKvBackendForTesting(backend_);
+    service_->SetBatchKvBackend(backend_);
     service_->SetBatchOpLogSnapshotProvider(
         std::make_unique<BatchOpLogSnapshotProvider>("n09", *backend_,
                                                      *objects_, "snapshots"));
@@ -322,18 +320,20 @@ TEST_F(RebootstrapTest, RebootstrapWithoutSuffixSetsAppliedMetric) {
     Compact();
     ASSERT_TRUE(WaitUntil([&] {
         return service_->GetLatestAppliedSequenceId() == 4 &&
-               !service_->GetSyncStatus().is_recovering;
+               service_->GetPhase() == ha::StandbyPhase::kFollowing;
     }));
     EXPECT_EQ(0u, metrics.get_snapshot_runtime().suffix_batches);
     EXPECT_EQ(4u, metrics.get_snapshot_runtime().applied_batch);
     EXPECT_EQ(4, metrics.get_oplog_applied_sequence_id());
     EXPECT_EQ(4u, service_->GetSyncStatus().applied_seq_id);
-    EXPECT_TRUE(service_->IsReadyForPromotion());
-    auto handoff = service_->PromoteAndDetachBatchOpLogStore();
+    EXPECT_EQ(ha::StandbyPhase::kFollowing, service_->GetPhase());
+    auto handoff = service_->PromoteAndDetach();
     ASSERT_TRUE(handoff);
     EXPECT_EQ(4u, handoff->applied_cursor.last_seq);
-    ASSERT_EQ(1u, handoff->segments.size());
-    EXPECT_EQ("new", handoff->segments[0].segment_name);
+    const auto segments =
+        handoff->metadata_store->OpenSnapshotReader().Segments();
+    ASSERT_EQ(1u, segments.size());
+    EXPECT_EQ("new", segments[0].segment_name);
 }
 
 TEST_F(RebootstrapTest, CorruptLatestUsesFallbackAndReplaysSuffix) {
@@ -380,7 +380,7 @@ TEST_F(RebootstrapTest, WaitsBetweenPagesWhileSerializableRangeLags) {
 
     ASSERT_TRUE(WaitUntil([&] {
         return service_->GetLatestAppliedSequenceId() == 5 &&
-               !service_->GetSyncStatus().is_recovering;
+               service_->GetPhase() == ha::StandbyPhase::kFollowing;
     }));
     const auto range_times = backend_->SerializableRangeTimes();
     ASSERT_GE(range_times.size(), 5u);
@@ -395,19 +395,22 @@ TEST_F(RebootstrapTest,
 
     ASSERT_TRUE(WaitUntil([&] {
         return service_->GetLatestAppliedSequenceId() >= 6 &&
-               !service_->GetSyncStatus().is_recovering;
+               service_->GetPhase() == ha::StandbyPhase::kFollowing;
     }));
-    EXPECT_TRUE(service_->IsReadyForPromotion());
-    StandbySnapshot snapshot;
-    ASSERT_TRUE(service_->ExportStandbySnapshot(snapshot));
-    ASSERT_EQ(1u, snapshot.segments.size());
-    EXPECT_EQ("new", snapshot.segments[0].segment_name);
+    EXPECT_EQ(ha::StandbyPhase::kFollowing, service_->GetPhase());
+    auto handoff = service_->PromoteAndDetach();
+    ASSERT_TRUE(handoff);
+    const auto segments =
+        handoff->metadata_store->OpenSnapshotReader().Segments();
+    ASSERT_EQ(1u, segments.size());
+    EXPECT_EQ("new", segments[0].segment_name);
 }
 
 TEST_F(RebootstrapTest, NoEligibleSnapshotPreservesStateAndRetriesOnline) {
     Compact();
-    ASSERT_TRUE(
-        WaitUntil([&] { return service_->GetSyncStatus().is_recovering; }));
+    ASSERT_TRUE(WaitUntil([&] {
+        return service_->GetPhase() == ha::StandbyPhase::kRebootstrapping;
+    }));
     ExpectOldState();
     Publish(3, "new", false);
     ExpectRecovered();
@@ -419,8 +422,9 @@ TEST_F(RebootstrapTest, CorruptCandidatePreservesOldStateUntilRepaired) {
         ha::BuildBatchOpLogSnapshotObjectChunkKey("snapshots", "3-1", 0),
         "corrupt"));
     Compact();
-    ASSERT_TRUE(
-        WaitUntil([&] { return service_->GetSyncStatus().is_recovering; }));
+    ASSERT_TRUE(WaitUntil([&] {
+        return service_->GetPhase() == ha::StandbyPhase::kRebootstrapping;
+    }));
     ExpectOldState();
     Publish(3, "new", false);
     ExpectRecovered();
@@ -455,7 +459,7 @@ TEST_F(RebootstrapTest, StopDuringSwapDoesNotDeadlockOrInstallCandidate) {
     }));
     auto stopped = std::async(std::launch::async, [&] { service_->Stop(); });
     EXPECT_TRUE(WaitUntil(
-        [&] { return service_->GetState() == StandbyState::STOPPED; }));
+        [&] { return service_->GetPhase() == ha::StandbyPhase::kStopped; }));
     ReleaseSwap();
     ASSERT_EQ(std::future_status::ready,
               stopped.wait_for(std::chrono::seconds(5)));
@@ -483,20 +487,22 @@ TEST_F(RebootstrapTest, FloorAdvancingBeforeSwapRejectsCandidate) {
     Publish(4, "new", false);
     ASSERT_TRUE(WaitUntil([&] {
         return service_->GetLatestAppliedSequenceId() == 4 &&
-               !service_->GetSyncStatus().is_recovering;
+               service_->GetPhase() == ha::StandbyPhase::kFollowing;
     }));
-    EXPECT_TRUE(service_->IsReadyForPromotion());
+    EXPECT_EQ(ha::StandbyPhase::kFollowing, service_->GetPhase());
 }
 #endif
 
 TEST_F(RebootstrapTest, RestartResumesPreservedPromotionCursor) {
     service_->Stop();
     auto metadata = std::make_unique<StandbyMetadataStore>();
-    ASSERT_TRUE(metadata->RestoreMetadata("default", "advanced", {}));
-    DurablePrefix cursor{.batch_id = 50, .last_seq = 50};
-    ASSERT_EQ(ErrorCode::OK, service_->PreservePromotionBaseline(
-                                 std::move(metadata), cursor,
-                                 /*producer_view_version=*/7, {}));
+    metadata->PutObject("default", "advanced", {});
+    ha::PromotionContext context;
+    context.metadata_store = std::move(metadata);
+    context.applied_cursor = {.batch_id = 50, .last_seq = 50};
+    context.producer_view_version = 7;
+    ASSERT_EQ(ErrorCode::OK,
+              service_->PreservePromotionBaseline(std::move(context)));
     Prefix(50);
     HAMetricManager::instance().set_oplog_applied_sequence_id(0);
     ASSERT_EQ(ErrorCode::OK, service_->Start("", "", "n09"));
@@ -507,18 +513,20 @@ TEST_F(RebootstrapTest, RestartResumesPreservedPromotionCursor) {
 }
 
 TEST_F(RebootstrapTest,
-       MarkAppliedCursorForRestartSkipsStaleCursorWhileRecovering) {
+       RestartAfterStopDuringRebootstrapLoadsNewSnapshotBaseline) {
     // Trigger compaction without publishing a replacement snapshot yet so the
-    // standby stays in recovering_ with stale pre-compaction state at seq 1.
+    // standby stays in kRebootstrapping with stale pre-compaction state at seq
+    // 1.
     Compact();
-    ASSERT_TRUE(
-        WaitUntil([&] { return service_->GetSyncStatus().is_recovering; }));
-    EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, service_->Promote());
+    ASSERT_TRUE(WaitUntil([&] {
+        return service_->GetPhase() == ha::StandbyPhase::kRebootstrapping;
+    }));
+    auto blocked = service_->PromoteAndDetach();
+    ASSERT_FALSE(blocked.has_value());
+    EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, blocked.error());
 
-    // Stop() joins ReplicationLoop while recovering_ remains true; calling
-    // MarkAppliedCursorForRestart() must NOT preserve the stale seq-1 cursor.
+    // Stop() while kRebootstrapping clears the stale pre-compaction cursor.
     service_->Stop();
-    service_->MarkAppliedCursorForRestart();
 
     // Publish a snapshot covering seq 3 and restart: Start() must synchronously
     // load the snapshot baseline and replay suffix batch 4 without relying on
@@ -531,7 +539,7 @@ TEST_F(RebootstrapTest,
             .total;
     ASSERT_EQ(ErrorCode::OK, service_->Start("", "", "n09"));
     EXPECT_EQ(4u, service_->GetLatestAppliedSequenceId());
-    EXPECT_FALSE(service_->GetSyncStatus().is_recovering);
+    EXPECT_EQ(ha::StandbyPhase::kFollowing, service_->GetPhase());
     ExpectRecovered();
     EXPECT_EQ(rebootstrap_before,
               HAMetricManager::instance()

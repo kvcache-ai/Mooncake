@@ -7,11 +7,11 @@
 #include <limits>
 #include <string>
 
-#include "ha/snapshot/batch_oplog/promotion.h"
+#include "ha/promotion_context.h"
 #include "master_service.h"
 
 DEFINE_uint64(objects, 100000, "Synthetic standby object count");
-DEFINE_uint64(chunk_objects, 1000, "Objects drained per chunk");
+DEFINE_uint64(chunk_objects, 1000, "Objects copied per chunk");
 
 namespace {
 
@@ -51,13 +51,11 @@ int main(int argc, char** argv) {
         replica.status = mooncake::ReplicaStatus::COMPLETE;
         replica.descriptor_variant = mooncake::DiskDescriptor{"bench", 1};
         metadata.replicas.push_back(std::move(replica));
-        if (!source_store->PutMetadata("default", "bench-" + std::to_string(i),
-                                       metadata)) {
-            return 1;
-        }
+        source_store->PutObject("default", "bench-" + std::to_string(i),
+                                metadata);
     }
 
-    mooncake::BatchOpLogPromotionHandoff handoff;
+    mooncake::ha::PromotionContext handoff;
     handoff.metadata_store = std::move(source_store);
     handoff.applied_cursor = {.batch_id = 1, .last_seq = 1};
     handoff.max_replica_id = FLAGS_objects;
@@ -65,8 +63,8 @@ int main(int argc, char** argv) {
         mooncake::MasterServiceConfig::builder().set_enable_ha(false).build());
 
     const auto started = std::chrono::steady_clock::now();
-    auto restored = primary.RestoreFromBatchOpLogPromotion(
-        std::move(handoff), static_cast<size_t>(FLAGS_chunk_objects));
+    auto restored = primary.RestoreFromPromotionContext(
+        handoff, static_cast<size_t>(FLAGS_chunk_objects));
     if (!restored) {
         std::cerr << "restore failed: " << static_cast<int>(restored.error())
                   << '\n';

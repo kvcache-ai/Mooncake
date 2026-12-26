@@ -24,7 +24,6 @@ class HaKvBackend;
 class SnapshotMaintenanceLease;
 class SnapshotObjectStore;
 class StandbyMetadataStore;
-class StandbySegmentRegistry;
 
 struct BatchOpLogSnapshotCoordinatorConfig {
     uint64_t snapshot_interval_seconds{
@@ -48,7 +47,6 @@ struct BatchOpLogSnapshotCoordinatorStatus {
 struct StandbySnapshotView {
     DurablePrefix applied_prefix;
     const StandbyMetadataStore& metadata_store;
-    const StandbySegmentRegistry& segment_registry;
 };
 
 // Coordinates the opt-in batch-OpLog snapshot path without depending on
