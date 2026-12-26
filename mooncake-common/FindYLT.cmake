@@ -57,6 +57,10 @@ FetchContent_Populate(yalantinglibs)
 add_subdirectory(${yalantinglibs_SOURCE_DIR} ${yalantinglibs_BINARY_DIR}
                  EXCLUDE_FROM_ALL)
 
+# Do not let async_simple enable its libaio executor based on host headers.
+# Mooncake does not submit I/O through it, and yalantinglibs does not link libaio.
+target_compile_definitions(yalantinglibs INTERFACE ASYNC_SIMPLE_HAS_NOT_AIO)
+
 # Suppress warnings for CMake before 3.25
 get_target_property(YLT_INCL_DIRS yalantinglibs INTERFACE_INCLUDE_DIRECTORIES)
 set_target_properties(
