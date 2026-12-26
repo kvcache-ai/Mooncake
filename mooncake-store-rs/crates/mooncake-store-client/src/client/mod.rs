@@ -57,8 +57,8 @@ use crate::route_directory::{
     authority_replace_many, build_route_directory,
 };
 use crate::transport::{
-    registration_chunks, wait_for_batch_completion_detailed, StoreTransport, StoreTransportFactory,
-    TentStoreTransport,
+    batch_tasks_finished, registration_chunks, wait_for_batch_completion_detailed, StoreTransport,
+    StoreTransportFactory, TentStoreTransport,
 };
 
 const DEFAULT_TENANT: &str = "default";
