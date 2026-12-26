@@ -56,6 +56,54 @@ def _wait_native_event_on_current_stream(event: "ep.EventHandle") -> None:
     event.current_stream_wait(_native_current_stream_ptr())
 
 
+def _validate_dispatch_out(
+    out: object,
+    x: torch.Tensor,
+    use_fp8: bool,
+    num_local_experts: int,
+    rank_bound: int,
+    max_tokens: int,
+) -> Tuple[Any, ...]:
+    try:
+        n = len(out)  # type: ignore[arg-type]
+    except TypeError:
+        raise ValueError("dispatch out must be a tuple of tensors.") from None
+    tokens, hidden, device = rank_bound * max_tokens, x.size(1), x.device
+    if n == 5:
+        x_out, scales, count, src, layout = out  # type: ignore[misc]
+    elif n == 4 and not use_fp8:
+        x_out, count, src, layout = out  # type: ignore[misc]
+        scales = None
+    else:
+        raise ValueError("invalid dispatch out structure")
+    le = num_local_experts
+    x_dtype = torch.float8_e4m3fn if use_fp8 else torch.bfloat16
+    specs = [
+        ("packed_recv_x", x_out, (le, tokens, hidden), x_dtype),
+        ("packed_recv_count", count, (le,), torch.int32),
+        ("packed_recv_src_info", src, (le, tokens), torch.int32),
+        ("packed_recv_layout_range", layout, (le, rank_bound), torch.int64),
+    ]
+    for name, t, shape, dtype in specs:
+        if not isinstance(t, torch.Tensor):
+            raise ValueError(f"{name} must be a torch.Tensor.")
+        if (tuple(t.shape), t.dtype, t.device) != (shape, dtype, device):
+            raise ValueError(f"{name} has wrong shape/dtype/device.")
+        if not t.is_contiguous():
+            raise ValueError(f"{name} must be contiguous.")
+    if use_fp8:
+        expected = ((le, tokens, hidden // 128), torch.float32, device)
+        if (
+            not isinstance(scales, torch.Tensor)
+            or (tuple(scales.shape), scales.dtype, scales.device) != expected
+            or not scales.transpose(1, 2).is_contiguous()
+        ):
+            raise ValueError("invalid packed_recv_x_scales for dispatch out")
+    elif scales is not None:
+        raise ValueError("packed_recv_x_scales must be None when use_fp8 is False.")
+    return x_out, scales, count, src, layout
+
+
 class EventOverlap:
     """
     A wrapper class to manage CUDA events, also for better overlapping convenience.
@@ -953,6 +1001,7 @@ class Buffer:
         round_scale: bool = False,
         async_finish: bool = False,
         return_recv_hook: bool = False,
+        out: Optional[Tuple[Any, ...]] = None,
     ):
         self._require_elastic_runtime()
         if round_scale:
@@ -1004,6 +1053,7 @@ class Buffer:
             return_recv_hook,
             _cumulative_local_expert_recv_stats=(cumulative_local_expert_recv_stats),
             _rank_bound=rank_bound,
+            out=out,
         )
         recv_x, recv_count, handle, event, hook = result
         hook = self._wrap_hook_with_resources(hook, (self, result))
@@ -1022,6 +1072,7 @@ class Buffer:
         async_finish: bool = False,
         return_recv_hook: bool = False,
         topk_weights: Optional[torch.Tensor] = None,
+        out: Optional[Tuple[Any, ...]] = None,
         *,
         _cumulative_local_expert_recv_stats: Optional[torch.Tensor] = None,
         _rank_bound: Optional[int] = None,
@@ -1099,6 +1150,16 @@ class Buffer:
         runtime_return_recv_hook = return_recv_hook or (
             _USE_SPLIT_SEND_RECV and not self._use_fallback
         )
+        validated_out = None
+        if out is not None:
+            validated_out = _validate_dispatch_out(
+                out,
+                x,
+                use_fp8,
+                num_local_experts,
+                rank_bound,
+                num_max_dispatch_tokens_per_rank,
+            )
 
         if self._use_fallback:
             (
@@ -1117,6 +1178,26 @@ class Buffer:
                 use_fp8,
                 return_recv_hook,
             )
+            if validated_out is not None:
+                (
+                    out_recv_x,
+                    out_recv_x_scales,
+                    out_recv_count,
+                    out_recv_src_info,
+                    out_recv_layout_range,
+                ) = validated_out
+                out_recv_x.copy_(packed_recv_x)
+                if use_fp8:
+                    assert out_recv_x_scales is not None
+                    out_recv_x_scales.copy_(packed_recv_x_scales)
+                out_recv_count.copy_(packed_recv_count)
+                out_recv_src_info.copy_(packed_recv_src_info)
+                out_recv_layout_range.copy_(packed_recv_layout_range)
+                packed_recv_x = out_recv_x
+                packed_recv_x_scales = out_recv_x_scales if use_fp8 else None
+                packed_recv_count = out_recv_count
+                packed_recv_src_info = out_recv_src_info
+                packed_recv_layout_range = out_recv_layout_range
             backend_active_ranks = self._active_ranks_tensor(
                 device=active_ranks.device, dtype=active_ranks.dtype
             )
@@ -1126,44 +1207,54 @@ class Buffer:
             ):
                 active_ranks.copy_(backend_active_ranks)
         else:
-            packed_recv_x = torch.empty(
+            if validated_out is not None:
                 (
-                    num_local_experts,
-                    rank_bound * num_max_dispatch_tokens_per_rank,
-                    x.size(1),
-                ),
-                dtype=torch.float8_e4m3fn if use_fp8 else torch.bfloat16,
-                device=x.device,
-            )
-            # The kernel clears these too; keep the historical zero-initialization.
-            packed_recv_count = torch.zeros(
-                (num_local_experts,), dtype=torch.int32, device=x.device
-            )
-            packed_recv_src_info = torch.empty(
-                (
-                    num_local_experts,
-                    rank_bound * num_max_dispatch_tokens_per_rank,
-                ),
-                dtype=torch.int32,
-                device=x.device,
-            )
-            packed_recv_layout_range = torch.empty(
-                (num_local_experts, rank_bound),
-                dtype=torch.int64,
-                device=x.device,
-            )
-            packed_recv_x_scales = None
-            if use_fp8:
-                assert (rank_bound * num_max_dispatch_tokens_per_rank) % 4 == 0
-                packed_recv_x_scales = torch.empty(
+                    packed_recv_x,
+                    packed_recv_x_scales,
+                    packed_recv_count,
+                    packed_recv_src_info,
+                    packed_recv_layout_range,
+                ) = validated_out
+            else:
+                packed_recv_x = torch.empty(
                     (
                         num_local_experts,
-                        x.size(1) // 128,
+                        rank_bound * num_max_dispatch_tokens_per_rank,
+                        x.size(1),
+                    ),
+                    dtype=torch.float8_e4m3fn if use_fp8 else torch.bfloat16,
+                    device=x.device,
+                )
+                # The kernel clears packed_recv_count in its send phase, so no
+                # host-side zero-initialization is required.
+                packed_recv_count = torch.empty(
+                    (num_local_experts,), dtype=torch.int32, device=x.device
+                )
+                packed_recv_src_info = torch.empty(
+                    (
+                        num_local_experts,
                         rank_bound * num_max_dispatch_tokens_per_rank,
                     ),
-                    dtype=torch.float32,
+                    dtype=torch.int32,
                     device=x.device,
-                ).transpose(1, 2)
+                )
+                packed_recv_layout_range = torch.empty(
+                    (num_local_experts, rank_bound),
+                    dtype=torch.int64,
+                    device=x.device,
+                )
+                packed_recv_x_scales = None
+                if use_fp8:
+                    assert (rank_bound * num_max_dispatch_tokens_per_rank) % 4 == 0
+                    packed_recv_x_scales = torch.empty(
+                        (
+                            num_local_experts,
+                            x.size(1) // 128,
+                            rank_bound * num_max_dispatch_tokens_per_rank,
+                        ),
+                        dtype=torch.float32,
+                        device=x.device,
+                    ).transpose(1, 2)
             # The MACA split path requests the native receive hook even when
             # the caller did not.  Native EP forbids async+hook together;
             # the wrapper owns completion through the phase-fence hook.

@@ -82,6 +82,58 @@ def test_main(
                     return_recv_hook=return_recv_hook,
                 )
                 hook() if return_recv_hook else event.current_stream_wait()
+
+            # Check pre-allocated dispatch outputs and dirty count clearing.
+            out_x = torch.empty(
+                (num_local_experts, num_ranks * num_tokens, hidden),
+                dtype=torch.float8_e4m3fn if dispatch_use_fp8 else torch.bfloat16,
+                device="cuda",
+            )
+            out_count = torch.full(
+                (num_local_experts,), 0x7FFFFFFF, dtype=torch.int32, device="cuda"
+            )
+            out_src = torch.empty(
+                (num_local_experts, num_ranks * num_tokens),
+                dtype=torch.int32,
+                device="cuda",
+            )
+            out_layout = torch.empty(
+                (num_local_experts, num_ranks), dtype=torch.int64, device="cuda"
+            )
+            out_scales = (
+                torch.empty(
+                    (num_local_experts, hidden // 128, num_ranks * num_tokens),
+                    dtype=torch.float32,
+                    device="cuda",
+                ).transpose(1, 2)
+                if dispatch_use_fp8
+                else None
+            )
+            out = (
+                (out_x, out_scales, out_count, out_src, out_layout)
+                if dispatch_use_fp8
+                else (out_x, out_count, out_src, out_layout)
+            )
+            packed_recv_x, packed_recv_count, handle, event, hook = buffer.dispatch(
+                x,
+                topk_idx,
+                active_ranks,
+                num_tokens,
+                num_experts,
+                -1,
+                use_fp8=dispatch_use_fp8,
+                async_finish=not return_recv_hook,
+                return_recv_hook=return_recv_hook,
+                out=out,
+            )
+            hook() if return_recv_hook else event.current_stream_wait()
+            if dispatch_use_fp8:
+                assert packed_recv_x[0] is out_x and packed_recv_x[1] is out_scales
+            else:
+                assert packed_recv_x is out_x
+            assert packed_recv_count is out_count
+            assert handle[0] is out_src and handle[1] is out_layout
+
             packed_recv_x = (
                 (packed_recv_x[0], packed_recv_x[1].contiguous())
                 if dispatch_use_fp8
