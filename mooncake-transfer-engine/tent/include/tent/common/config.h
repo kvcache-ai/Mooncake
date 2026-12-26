@@ -29,6 +29,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -245,6 +246,12 @@ class TentConfigKeys {
     template <typename T>
     using ReportedKey = Key<T, true>;
 
+    // Output only. There is no corresponding input to normalize or trace.
+    template <typename T>
+    struct DerivedKey {
+        const std::string path;
+    };
+
     static const TentConfigKeys& all();
     const auto& fields() const { return fields_; }
     const ReportedKey<bool>& transportEnable(TransportType type) const {
@@ -279,7 +286,32 @@ class TentConfigKeys {
         *this, "topology/rdma_whitelist", std::vector<std::string>{}};
     ReportedKey<std::vector<std::string>> rdma_blacklist{
         *this, "topology/rdma_blacklist", std::vector<std::string>{}};
-    Key<bool> rdma_enable_notifications{
+    ReportedKey<int> rdma_num_lanes{*this, "transports/rdma/num_lanes"};
+    ReportedKey<int> rdma_num_cq_list{*this,
+                                      "transports/rdma/device/num_cq_list"};
+    ReportedKey<int> rdma_qp_mul_factor{
+        *this, "transports/rdma/endpoint/qp_mul_factor"};
+    ReportedKey<int> rdma_num_workers{*this,
+                                      "transports/rdma/workers/num_workers"};
+    ReportedKey<uint8_t> rdma_port{*this, "transports/rdma/device/port"};
+    ReportedKey<int> rdma_gid_index{*this, "transports/rdma/device/gid_index"};
+    ReportedKey<int> rdma_max_cqe{*this, "transports/rdma/device/max_cqe"};
+    ReportedKey<int> rdma_max_qp_wr{*this,
+                                    "transports/rdma/endpoint/max_qp_wr"};
+    ReportedKey<int> rdma_max_sge{*this, "transports/rdma/endpoint/max_sge"};
+    ReportedKey<size_t> rdma_path_mtu{*this,
+                                      "transports/rdma/endpoint/path_mtu"};
+    ReportedKey<int> rdma_signal_interval{
+        *this, "transports/rdma/endpoint/signal_interval"};
+    ReportedKey<int> rdma_block_size{*this,
+                                     "transports/rdma/workers/block_size"};
+    Key<std::vector<json>> rdma_qp_pools{
+        *this, "transports/rdma/endpoint/qp_pools", std::vector<json>{}};
+    DerivedKey<int> rdma_data_qp_count{
+        "transports/rdma/endpoint/data_qp_count"};
+    ReportedKey<bool> rdma_smart_scheduling{
+        *this, "transports/rdma/enable_smart_scheduling", false};
+    ReportedKey<bool> rdma_enable_notifications{
         *this, "transports/rdma/endpoint/enable_notifications", true};
     ReportedKey<bool> force_tcp{*this, "transports/force_tcp", false};
     ReportedKey<bool> force_fabric{*this, "transports/force_fabric", false};
@@ -306,10 +338,8 @@ class ConfigResolver {
     // after choosing its default or validating a raw JSON value.
     template <typename View, typename T, bool Report>
     std::optional<T> tryGet(const View& config,
-                            const TentConfigKeys::Key<T, Report>& key) {
-        auto value = config.template tryGet<T>(key.path);
-        if (!value) select(key, "native_default");
-        return value;
+                            const TentConfigKeys::Key<T, Report>& key) const {
+        return config.template tryGet<T>(key.path);
     }
 
     template <typename View, typename T, bool Report>
@@ -321,7 +351,9 @@ class ConfigResolver {
     template <typename View, typename T, bool Report>
     T get(const View& config, const TentConfigKeys::Key<T, Report>& key,
           const T& fallback) {
-        auto value = tryGet(config, key).value_or(fallback);
+        auto candidate = tryGet(config, key);
+        if (!candidate) select(key, "native_default");
+        auto value = candidate.value_or(fallback);
         if constexpr (Report) resolve(key, value, fallback);
         return value;
     }
@@ -360,9 +392,53 @@ class ConfigResolver {
         resolve(key, value, *key.fallback);
     }
 
+    // Inputs without a standalone default are reported only when supplied.
+    // Commit JSON null if an observed input produced no usable value.
+    template <typename T>
+    void resolve(const TentConfigKeys::ReportedKey<T>& key,
+                 const std::optional<T>& candidate, std::nullopt_t) {
+        assert(!key.fallback);
+        if (!configured(key)) return;
+        auto& field = traces_[key.path];
+        if (!candidate) field.source = "native_default";
+        field.fallback.reset();
+        field.resolved = candidate ? json(*candidate) : json(nullptr);
+    }
+
     template <typename T>
     bool configured(const TentConfigKeys::ReportedKey<T>& key) const {
         return configuredPath(key.path);
+    }
+
+    // Read the typed decision before any runtime limits were applied.
+    template <typename T>
+    std::optional<T> resolved(const TentConfigKeys::ReportedKey<T>& key) const {
+        const auto it = traces_.find(key.path);
+        if (it == traces_.end()) return std::nullopt;
+        const auto& value = it->second.resolved;
+        if (!value || value->is_null()) return std::nullopt;
+        return value->template get<T>();
+    }
+
+    // Snapshot each device while the transport owns the evidence. Publish
+    // these observations only once the engine confirms installation.
+    template <typename T>
+    void observeDevice(const TentConfigKeys::ReportedKey<T>& key,
+                       const std::string& device,
+                       std::type_identity_t<std::optional<T>> effective,
+                       const char* reason = nullptr,
+                       const char* state = nullptr) {
+        auto& field = traces_[key.path];
+        json item = {
+            {"device", device},
+            {"effective", effective ? json(*effective) : json(nullptr)}};
+        if (!effective)
+            item["reason"] = "unavailable";
+        else if (reason && field.resolved &&
+                 *field.resolved != item["effective"])
+            item["reason"] = reason;
+        if (state) item["state"] = state;
+        field.devices[device] = std::move(item);
     }
 
     // Only the component applying a setting can attest to its effective value.
@@ -372,19 +448,27 @@ class ConfigResolver {
                 json devices = {}) {
         recordResult(key.path, effective, reason, std::move(devices));
     }
+    template <typename T>
+    void record(const TentConfigKeys::DerivedKey<T>& key, const T& value) {
+        add(reportKey(key.path), "derived", value, value);
+    }
+    void record(TransportType type, bool installed);
     std::string freezeReport() const;
 
    private:
     struct Trace {
         json inputs = json::array();
         std::string source = "native_default";
-        json fallback;
-        json resolved;
+        std::optional<json> fallback;
+        std::optional<json> resolved;
+        json devices;  // Indexed by device name until installation completes.
         void observe(const std::string& name, const json& value) {
             inputs.push_back({{"source", name}, {"value", value}});
         }
     };
+    static std::string reportKey(const std::string& path);
     bool configuredPath(const std::string& path) const;
+    void recordDevices(const std::string& path, json devices);
     void recordResult(const std::string& path, const json& effective,
                       const char* reason, json devices);
     void add(const std::string& key, const std::string& source,

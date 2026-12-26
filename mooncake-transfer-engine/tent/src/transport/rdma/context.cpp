@@ -834,9 +834,10 @@ RdmaAddressRefreshResult RdmaContext::refreshAddress(
 
 RdmaCQ* RdmaContext::cq(int index) {
     // params_ is null until construct(): an inert context has no CQs.
-    if (!params_ || index < 0 || index >= params_->device.num_cq_list)
+    if (!params_ || index < 0 || index >= params_->device.num_cq_list ||
+        index >= static_cast<int>(cq_list_.size()))
         return nullptr;
-    return cq_list_.empty() ? nullptr : cq_list_[index];
+    return cq_list_[index];
 }
 
 int RdmaContext::openDevice(const std::string& device_name, uint8_t port) {

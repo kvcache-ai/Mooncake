@@ -17,6 +17,7 @@
 
 #include <infiniband/verbs.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -59,6 +60,9 @@ struct EndPointParams {
     // Generate a CQE for every Nth data WR and for the tail of
     // each post chain. One preserves the historical per-WR signaling.
     int signal_interval = 1;
+    int effectiveSignalInterval() const {
+        return std::min(signal_interval, std::max(1, max_qp_wr / 2));
+    }
     int max_inline_bytes = 64;
     bool enable_notifications = true;
     ibv_mtu path_mtu = IBV_MTU_4096;
@@ -197,6 +201,7 @@ struct WorkerParams {
     uint64_t grace_period_ns = 5000000;  // 5ms
     std::string rail_topo_path;
     bool show_latency_info = false;
+    bool enable_smart_scheduling = false;
 };
 
 struct RdmaParams {

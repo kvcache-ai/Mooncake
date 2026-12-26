@@ -32,6 +32,7 @@
 #include <limits>
 #include <sstream>
 
+#include "tent/common/config_lifecycle.h"
 #include "tent/common/status.h"
 #include "tent/common/utils/ip.h"
 #include "tent/transport/rdma/buffers.h"
@@ -45,15 +46,6 @@
 #include "tent/runtime/topology.h"
 #include "tent/common/utils/random.h"
 #include "tent/thirdparty/nlohmann/json.h"
-
-#define SET_DEVICE(key, param) \
-    param = conf->get("transports/rdma/device/" #key, param)
-
-#define SET_ENDPOINT(key, param) \
-    param = conf->get("transports/rdma/endpoint/" #key, param)
-
-#define SET_WORKERS(key, param) \
-    param = conf->get("transports/rdma/workers/" #key, param)
 
 namespace mooncake {
 namespace tent {
@@ -102,18 +94,50 @@ uint16_t getRdmaBindDefaultPort(const Config& config) {
     return 0;
 }
 
+std::optional<size_t> mtuBytes(ibv_mtu mtu) {
+    switch (mtu) {
+        case IBV_MTU_256:
+            return 256;
+        case IBV_MTU_512:
+            return 512;
+        case IBV_MTU_1024:
+            return 1024;
+        case IBV_MTU_2048:
+            return 2048;
+        case IBV_MTU_4096:
+            return 4096;
+        default:
+            return std::nullopt;
+    }
+}
+
+// Each data CQ keeps its creation-time limit, even when a later NIC
+// reduces the shared max_cqe. Never include the notification CQ.
+std::optional<int> dataCqLimit(RdmaContext& context) {
+    std::optional<int> limit;
+    for (int i = 0; i < context.cqCount(); ++i) {
+        const auto* cq = context.cq(i);
+        if (!cq || cq->maxCqe() < 0 || (limit && *limit != cq->maxCqe()))
+            return std::nullopt;
+        limit = cq->maxCqe();
+    }
+    return limit;
+}
+
 }  // namespace
 
-static Status configureLaneCount(std::shared_ptr<Config> conf,
-                                 std::shared_ptr<RdmaParams> params) {
+Status RdmaTransport::configureLaneCount(const BootstrapConfig& config,
+                                         ConfigResolver& resolver) {
+    const auto& keys = TentConfigKeys::all();
+    const auto lanes = resolver.tryGet(config, keys.rdma_num_lanes);
+    const auto cq = resolver.tryGet(config, keys.rdma_num_cq_list);
+    const auto qp = resolver.tryGet(config, keys.rdma_qp_mul_factor);
+    const auto workers = resolver.tryGet(config, keys.rdma_num_workers);
     constexpr int kUnset = -1;
-    const int num_lanes = conf->get("transports/rdma/num_lanes", kUnset);
-    const int num_cq_list =
-        conf->get("transports/rdma/device/num_cq_list", kUnset);
-    const int qp_mul_factor =
-        conf->get("transports/rdma/endpoint/qp_mul_factor", kUnset);
-    const int num_workers =
-        conf->get("transports/rdma/workers/num_workers", kUnset);
+    const int num_lanes = lanes.value_or(kUnset);
+    const int num_cq_list = cq.value_or(kUnset);
+    const int qp_mul_factor = qp.value_or(kUnset);
+    const int num_workers = workers.value_or(kUnset);
 
     auto validate_positive = [](int value, const char* name) -> Status {
         if (value == kUnset || value > 0) return Status::OK();
@@ -132,7 +156,7 @@ static Status configureLaneCount(std::shared_ptr<Config> conf,
     status = validate_positive(num_workers, "workers.num_workers");
     if (!status.ok()) return status;
 
-    int lane_count = params->num_lanes;
+    int lane_count = params_->num_lanes;
     if (num_lanes != kUnset) {
         lane_count = num_lanes;
     } else if (num_cq_list != kUnset) {
@@ -159,70 +183,118 @@ static Status configureLaneCount(std::shared_ptr<Config> conf,
     status = validate_match(num_workers, "workers.num_workers");
     if (!status.ok()) return status;
 
-    if (num_cq_list != kUnset || qp_mul_factor != kUnset ||
-        num_workers != kUnset) {
+    const bool has_legacy = num_cq_list != kUnset || qp_mul_factor != kUnset ||
+                            num_workers != kUnset;
+    if (has_legacy) {
         LOG(WARNING) << "Legacy RDMA parallelism knobs "
                      << "(device.num_cq_list, endpoint.qp_mul_factor, "
                      << "workers.num_workers) are deprecated; prefer "
                      << "transports/rdma/num_lanes";
     }
 
-    params->num_lanes = lane_count;
-    params->device.num_cq_list = lane_count;
-    params->endpoint.qp_mul_factor = lane_count;
-    params->workers.num_workers = lane_count;
+    // Commit the four inputs only once the whole group is valid.
+    if (num_lanes == kUnset)
+        resolver.select(keys.rdma_num_lanes,
+                        has_legacy ? "derived" : "native_default");
+    resolver.resolve(keys.rdma_num_lanes, lane_count, params_->num_lanes);
+    resolver.resolve(keys.rdma_num_cq_list, cq, std::nullopt);
+    resolver.resolve(keys.rdma_qp_mul_factor, qp, std::nullopt);
+    resolver.resolve(keys.rdma_num_workers, workers, std::nullopt);
+
+    params_->num_lanes = lane_count;
+    params_->device.num_cq_list = lane_count;
+    params_->endpoint.qp_mul_factor = lane_count;
+    params_->workers.num_workers = lane_count;
     return Status::OK();
 }
 
-static Status convertConfToRdmaParams(std::shared_ptr<Config> conf,
-                                      std::shared_ptr<RdmaParams> params) {
-    auto status = configureLaneCount(conf, params);
+Status RdmaTransport::convertConfToRdmaParams(const TentConfigBundle& bundle,
+                                              ConfigResolver& resolver) {
+    const auto& bootstrap = *bundle.bootstrap;
+    const auto& keys = TentConfigKeys::all();
+    auto status = configureLaneCount(bootstrap, resolver);
     if (!status.ok()) return status;
 
-    SET_DEVICE(num_comp_channels, params->device.num_comp_channels);
-    SET_DEVICE(port, params->device.port);
-    SET_DEVICE(gid_index, params->device.gid_index);
-    SET_DEVICE(max_cqe, params->device.max_cqe);
+    auto& device = params_->device;
+    device.num_comp_channels = conf_->get(
+        "transports/rdma/device/num_comp_channels", device.num_comp_channels);
+    device.port = resolver.get(bootstrap, keys.rdma_port, device.port);
+    device.gid_index =
+        resolver.get(bootstrap, keys.rdma_gid_index, device.gid_index);
+    device.max_cqe = resolver.get(bootstrap, keys.rdma_max_cqe, device.max_cqe);
 
-    SET_ENDPOINT(endpoint_store_cap, params->endpoint.endpoint_store_cap);
-    SET_ENDPOINT(max_sge, params->endpoint.max_sge);
-    SET_ENDPOINT(max_qp_wr, params->endpoint.max_qp_wr);
-    SET_ENDPOINT(signal_interval, params->endpoint.signal_interval);
-    SET_ENDPOINT(max_inline_bytes, params->endpoint.max_inline_bytes);
-    SET_ENDPOINT(enable_notifications, params->endpoint.enable_notifications);
-    SET_ENDPOINT(pkey_index, params->endpoint.pkey_index);
-    SET_ENDPOINT(hop_limit, params->endpoint.hop_limit);
-    SET_ENDPOINT(flow_label, params->endpoint.flow_label);
-    SET_ENDPOINT(traffic_class, params->endpoint.traffic_class);
-    SET_ENDPOINT(service_level, params->endpoint.service_level);
-    SET_ENDPOINT(src_path_bits, params->endpoint.src_path_bits);
-    SET_ENDPOINT(static_rate, params->endpoint.static_rate);
-    SET_ENDPOINT(rq_psn, params->endpoint.rq_psn);
-    SET_ENDPOINT(max_dest_rd_atomic, params->endpoint.max_dest_rd_atomic);
-    SET_ENDPOINT(min_rnr_timer, params->endpoint.min_rnr_timer);
-    SET_ENDPOINT(sq_psn, params->endpoint.sq_psn);
-    SET_ENDPOINT(send_timeout, params->endpoint.send_timeout);
-    SET_ENDPOINT(send_retry_count, params->endpoint.send_retry_count);
-    SET_ENDPOINT(send_rnr_count, params->endpoint.send_rnr_count);
-    SET_ENDPOINT(max_rd_atomic, params->endpoint.max_rd_atomic);
+    auto& endpoint = params_->endpoint;
+    endpoint.endpoint_store_cap =
+        conf_->get("transports/rdma/endpoint/endpoint_store_cap",
+                   endpoint.endpoint_store_cap);
+    endpoint.max_sge =
+        resolver.get(bootstrap, keys.rdma_max_sge, endpoint.max_sge);
+    endpoint.max_qp_wr =
+        resolver.get(bootstrap, keys.rdma_max_qp_wr, endpoint.max_qp_wr);
+    endpoint.max_inline_bytes = conf_->get(
+        "transports/rdma/endpoint/max_inline_bytes", endpoint.max_inline_bytes);
+    endpoint.enable_notifications =
+        resolver.get(bootstrap, keys.rdma_enable_notifications);
+    endpoint.pkey_index =
+        conf_->get("transports/rdma/endpoint/pkey_index", endpoint.pkey_index);
+    endpoint.hop_limit =
+        conf_->get("transports/rdma/endpoint/hop_limit", endpoint.hop_limit);
+    endpoint.flow_label =
+        conf_->get("transports/rdma/endpoint/flow_label", endpoint.flow_label);
+    endpoint.traffic_class = conf_->get(
+        "transports/rdma/endpoint/traffic_class", endpoint.traffic_class);
+    endpoint.service_level = conf_->get(
+        "transports/rdma/endpoint/service_level", endpoint.service_level);
+    endpoint.src_path_bits = conf_->get(
+        "transports/rdma/endpoint/src_path_bits", endpoint.src_path_bits);
+    endpoint.static_rate = conf_->get("transports/rdma/endpoint/static_rate",
+                                      endpoint.static_rate);
+    endpoint.rq_psn =
+        conf_->get("transports/rdma/endpoint/rq_psn", endpoint.rq_psn);
+    endpoint.max_dest_rd_atomic =
+        conf_->get("transports/rdma/endpoint/max_dest_rd_atomic",
+                   endpoint.max_dest_rd_atomic);
+    endpoint.min_rnr_timer = conf_->get(
+        "transports/rdma/endpoint/min_rnr_timer", endpoint.min_rnr_timer);
+    endpoint.sq_psn =
+        conf_->get("transports/rdma/endpoint/sq_psn", endpoint.sq_psn);
+    endpoint.send_timeout = conf_->get("transports/rdma/endpoint/send_timeout",
+                                       endpoint.send_timeout);
+    endpoint.send_retry_count = conf_->get(
+        "transports/rdma/endpoint/send_retry_count", endpoint.send_retry_count);
+    endpoint.send_rnr_count = conf_->get(
+        "transports/rdma/endpoint/send_rnr_count", endpoint.send_rnr_count);
+    endpoint.max_rd_atomic = conf_->get(
+        "transports/rdma/endpoint/max_rd_atomic", endpoint.max_rd_atomic);
 
-    if (params->endpoint.signal_interval <= 0) {
+    const auto interval = resolver.tryGet(bootstrap, keys.rdma_signal_interval);
+    if (interval && *interval <= 0) {
         std::stringstream ss;
-        ss << "Invalid RDMA endpoint.signal_interval: "
-           << params->endpoint.signal_interval
+        ss << "Invalid RDMA endpoint.signal_interval: " << *interval
            << ", expected a positive integer";
         return Status::InvalidArgument(ss.str() + LOC_MARK);
     }
 
-    size_t mtu_val = conf->get("transports/rdma/endpoint/path_mtu", 4096);
+    const int default_interval = endpoint.signal_interval;
+    if (!interval) resolver.select(keys.rdma_signal_interval, "native_default");
+    endpoint.signal_interval = interval.value_or(default_interval);
+    resolver.resolve(keys.rdma_signal_interval, endpoint.signal_interval,
+                     default_interval);
+
+    const auto default_mtu = mtuBytes(endpoint.path_mtu).value();
+    const auto mtu = resolver.tryGet(bootstrap, keys.rdma_path_mtu);
+    if (!mtu) resolver.select(keys.rdma_path_mtu, "native_default");
+    const size_t mtu_val = mtu.value_or(default_mtu);
     if (mtu_val == 4096)
-        params->endpoint.path_mtu = IBV_MTU_4096;
+        endpoint.path_mtu = IBV_MTU_4096;
     else if (mtu_val == 2048)
-        params->endpoint.path_mtu = IBV_MTU_2048;
+        endpoint.path_mtu = IBV_MTU_2048;
     else if (mtu_val == 1024)
-        params->endpoint.path_mtu = IBV_MTU_1024;
+        endpoint.path_mtu = IBV_MTU_1024;
     else
-        params->endpoint.path_mtu = IBV_MTU_512;
+        endpoint.path_mtu = IBV_MTU_512;
+    resolver.resolve(keys.rdma_path_mtu, mtuBytes(endpoint.path_mtu).value(),
+                     default_mtu);
 
     // Optional per-pool QP layout (RFC #2568 step 2). Each entry defines a
     // named pool with its own QP count and link-layer SL/TC;
@@ -230,9 +302,8 @@ static Status convertConfToRdmaParams(std::shared_ptr<Config> conf,
     // default pool (unchanged). The pool SL/TC live here in the RDMA config,
     // not in SelectionPolicy, to keep the link-layer QoS definition in the
     // transport layer; policies only reference a pool by name.
-    params->endpoint.qp_pools.clear();
-    auto qp_pools_json =
-        conf->getArray<nlohmann::json>("transports/rdma/endpoint/qp_pools");
+    endpoint.qp_pools.clear();
+    const auto qp_pools_json = resolver.get(bootstrap, keys.rdma_qp_pools);
     for (const auto& pool_json : qp_pools_json) {
         if (!pool_json.is_object()) {
             LOG(WARNING) << "Ignore non-object entry in qp_pools";
@@ -252,21 +323,35 @@ static Status convertConfToRdmaParams(std::shared_ptr<Config> conf,
         }
         seg.service_level = pool_json.value("service_level", -1);
         seg.traffic_class = pool_json.value("traffic_class", -1);
-        params->endpoint.qp_pools.push_back(std::move(seg));
+        endpoint.qp_pools.push_back(std::move(seg));
     }
-    if (!params->endpoint.qp_pools.empty()) {
-        LOG(INFO) << "Configured " << params->endpoint.qp_pools.size()
+    if (!endpoint.qp_pools.empty()) {
+        LOG(INFO) << "Configured " << endpoint.qp_pools.size()
                   << " QP pool(s) for per-class link-layer isolation";
     }
 
-    SET_WORKERS(max_retry_count, params->workers.max_retry_count);
-    SET_WORKERS(block_size, params->workers.block_size);
-    SET_WORKERS(grace_period_ns, params->workers.grace_period_ns);
-    SET_WORKERS(rail_topo_path, params->workers.rail_topo_path);
+    auto& workers = params_->workers;
+    workers.max_retry_count = conf_->get(
+        "transports/rdma/workers/max_retry_count", workers.max_retry_count);
+    workers.grace_period_ns = conf_->get(
+        "transports/rdma/workers/grace_period_ns", workers.grace_period_ns);
+    workers.rail_topo_path = conf_->get(
+        "transports/rdma/workers/rail_topo_path", workers.rail_topo_path);
 
-    params->verbose = conf->get("verbose", false);
-    params->log_slice_affinity =
-        conf->get("transports/rdma/log_slice_affinity", false);
+    const int default_block = workers.block_size;
+    const auto block = resolver.tryGet(bootstrap, keys.rdma_block_size);
+    if (!block) resolver.select(keys.rdma_block_size, "native_default");
+    workers.block_size = block.value_or(default_block);
+    // planRdmaSlices treats a zero base block as one byte.
+    resolver.resolve(keys.rdma_block_size,
+                     workers.block_size == 0 ? 1 : workers.block_size,
+                     default_block);
+    workers.enable_smart_scheduling =
+        resolver.get(*bundle.runtime->config, keys.rdma_smart_scheduling);
+
+    params_->verbose = conf_->get("verbose", false);
+    params_->log_slice_affinity =
+        conf_->get("transports/rdma/log_slice_affinity", false);
     return Status::OK();
 }
 
@@ -354,6 +439,17 @@ Status RdmaTransport::install(std::string& local_segment_name,
                               std::shared_ptr<ControlService> metadata,
                               std::shared_ptr<Topology> local_topology,
                               std::shared_ptr<Config> conf) {
+    if (!conf) conf = std::make_shared<Config>();
+    ConfigResolver resolver;
+    const auto bundle = buildTentConfigBundle(*conf);
+    return installWithConfig(local_segment_name, metadata, local_topology, conf,
+                             bundle, resolver);
+}
+
+Status RdmaTransport::installWithConfig(
+    std::string& local_segment_name, std::shared_ptr<ControlService> metadata,
+    std::shared_ptr<Topology> local_topology, std::shared_ptr<Config> conf,
+    const TentConfigBundle& bundle, ConfigResolver& resolver) {
     if (installed_) {
         return Status::InvalidArgument(
             "RDMA transport has been installed" LOC_MARK);
@@ -371,7 +467,7 @@ Status RdmaTransport::install(std::string& local_segment_name,
 
     conf_ = conf;
     params_ = std::make_shared<RdmaParams>();
-    auto param_status = convertConfToRdmaParams(conf_, params_);
+    auto param_status = convertConfToRdmaParams(bundle, resolver);
     if (!param_status.ok()) return param_status;
     metadata_ = metadata;
     local_segment_name_ = local_segment_name;
@@ -403,6 +499,8 @@ Status RdmaTransport::install(std::string& local_segment_name,
         return Status::DeviceNotFound(std::string(error_message) + LOC_MARK);
     }
 
+    // Capture before the worker monitor can refresh GIDs or link state.
+    observeDeviceSettings(resolver);
     if (conf_->get("verbose", false)) {
         local_topology_->print();
     }
@@ -428,7 +526,75 @@ Status RdmaTransport::install(std::string& local_segment_name,
         caps.gpu_to_dram = true;
         caps.gpu_to_gpu = true;
     }
+    recordSettings(resolver);
     return Status::OK();
+}
+
+void RdmaTransport::observeDeviceSettings(ConfigResolver& resolver) const {
+    const auto& keys = TentConfigKeys::all();
+    const auto requested_gid = resolver.resolved(keys.rdma_gid_index);
+    const auto requested_cqe = resolver.resolved(keys.rdma_max_cqe);
+    for (const auto& context : context_set_) {
+        const auto status = context->status();
+        if (status != RdmaContext::DEVICE_ENABLED &&
+            status != RdmaContext::DEVICE_PAUSED)
+            continue;
+        const auto name = context->name();
+        const char* state = status == RdmaContext::DEVICE_PAUSED
+                                ? "DEVICE_PAUSED"
+                                : "DEVICE_ENABLED";
+        const int gid = context->gidIndex();
+        resolver.observeDevice(
+            keys.rdma_gid_index, name,
+            gid >= 0 ? std::optional<int>(gid) : std::nullopt,
+            requested_gid && *requested_gid < 0 ? "auto_selected" : nullptr,
+            state);
+        const auto limit = dataCqLimit(*context);
+        resolver.observeDevice(keys.rdma_max_cqe, name, limit,
+                               limit && requested_cqe && *limit < *requested_cqe
+                                   ? "device_limit"
+                                   : nullptr,
+                               state);
+    }
+}
+
+void RdmaTransport::recordSettings(ConfigResolver& resolver) const {
+    const auto& keys = TentConfigKeys::all();
+    const auto& endpoint = params_->endpoint;
+    resolver.record(keys.rdma_num_lanes, params_->num_lanes);
+    for (const auto* key : {&keys.rdma_num_cq_list, &keys.rdma_qp_mul_factor,
+                            &keys.rdma_num_workers}) {
+        if (!resolver.configured(*key)) continue;
+        const auto value = resolver.resolved(*key);
+        if (value && *value > 0)
+            resolver.record(*key, params_->num_lanes);
+        else
+            resolver.record(*key, nullptr, "inactive");
+    }
+
+    // Endpoint QPs are lazy. Report the software layout and shared limits,
+    // not a claim about how many QPs the hardware has allocated.
+    const auto layout =
+        computeQpPoolSegments(endpoint.qp_pools, endpoint.qp_mul_factor);
+    if (layout.valid) resolver.record(keys.rdma_data_qp_count, layout.total_qp);
+    resolver.record(keys.rdma_port, params_->device.port);
+    resolver.record(keys.rdma_max_qp_wr, endpoint.max_qp_wr, "device_limit");
+    resolver.record(keys.rdma_max_sge, endpoint.max_sge, "device_limit");
+    if (auto mtu = mtuBytes(endpoint.path_mtu))
+        resolver.record(keys.rdma_path_mtu, *mtu, "device_limit");
+    else
+        resolver.record(keys.rdma_path_mtu, nullptr, "unavailable");
+    resolver.record(keys.rdma_signal_interval,
+                    endpoint.effectiveSignalInterval(), "qp_depth_limit");
+    const auto block = params_->workers.block_size;
+    if (block < 0)
+        resolver.record(keys.rdma_block_size, nullptr, "unavailable");
+    else
+        resolver.record(keys.rdma_block_size, std::max(1, block));
+    resolver.record(keys.rdma_enable_notifications,
+                    notify_worker_running_.load());
+    resolver.record(keys.rdma_smart_scheduling,
+                    workers_->getDeviceSelector()->getSmartSelection());
 }
 
 Status RdmaTransport::quiesce() {

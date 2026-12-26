@@ -43,6 +43,7 @@
 #include <vector>
 
 #include "tent/common/config.h"
+#include "tent/common/config_lifecycle.h"
 #include "tent/common/types.h"
 #include "tent/common/utils/string_builder.h"
 #include "tent/transfer_engine.h"
@@ -72,6 +73,24 @@ constexpr int kGdrFailureThreshold = 2;
 // Friend accessor for driving initializeContexts() without a full install().
 class RdmaTransportTestPeer {
    public:
+    static Status parseSettings(RdmaTransport& transport,
+                                ConfigResolver& resolver) {
+        const auto bundle = buildTentConfigBundle(*transport.conf_);
+        return transport.convertConfToRdmaParams(bundle, resolver);
+    }
+
+    static void recordSettings(RdmaTransport& transport,
+                               ConfigResolver& resolver) {
+        transport.workers_ = makeWorkers(transport);
+        transport.recordSettings(resolver);
+        transport.workers_.reset();
+    }
+
+    static void observeDeviceSettings(RdmaTransport& transport,
+                                      ConfigResolver& resolver) {
+        transport.observeDeviceSettings(resolver);
+    }
+
     static void setDestDeviceAffinity(Workers& workers, bool enabled) {
         workers.dest_device_affinity_ = enabled;
     }
@@ -112,7 +131,7 @@ class RdmaTransportTestPeer {
         transport.params_ = std::make_shared<RdmaParams>();
         transport.conf_ = std::make_shared<Config>();
         // Exercise smart-mode accounting and EWMA updates explicitly.
-        transport.conf_->set("transports/rdma/enable_smart_scheduling", true);
+        transport.params_->workers.enable_smart_scheduling = true;
     }
 
     static void bindMetadata(RdmaTransport& transport,
@@ -1705,6 +1724,56 @@ bool waitBatchDone(TransferEngine& engine, BatchID batch) {
     return false;
 }
 
+TEST(RdmaParamsTest, CompatibilityInputsAreReportedOnlyWhenObserved) {
+    using Peer = RdmaTransportTestPeer;
+    const auto& keys = TentConfigKeys::all();
+    for (bool observed : {false, true}) {
+        RdmaTransport transport;
+        Peer::bindTopology(transport, std::make_shared<Topology>());
+        auto config = transport.config();
+        config->set(keys.rdma_qp_mul_factor.path, 8);
+        config->set(keys.rdma_num_cq_list.path, -1);
+        config->set(keys.rdma_num_workers.path, "bad");
+        config->set(keys.rdma_smart_scheduling.path, true);
+        config->set(keys.rdma_signal_interval.path, 256);
+        config->set(keys.rdma_data_qp_count.path, 9999);
+        ConfigResolver resolver;
+        if (observed) {
+            ASSERT_TRUE(resolver.prepare(*config).ok());
+        }
+        ASSERT_TRUE(Peer::parseSettings(transport, resolver).ok());
+        EXPECT_EQ(Peer::params(transport)->num_lanes, 8);
+        Peer::recordSettings(transport, resolver);
+        const auto settings =
+            json::parse(resolver.freezeReport()).at("settings");
+        const std::string path = "mooncake.tent.transports.rdma.";
+        EXPECT_EQ(settings.at(path + "endpoint.data_qp_count").at("effective"),
+                  8);
+        EXPECT_EQ(
+            settings.at(path + "endpoint.signal_interval").at("effective"),
+            128);
+        EXPECT_EQ(settings.at(path + "enable_smart_scheduling").at("effective"),
+                  true);
+        if (!observed) {
+            EXPECT_FALSE(settings.contains(path + "endpoint.qp_mul_factor"));
+            EXPECT_FALSE(settings.contains(path + "device.num_cq_list"));
+            EXPECT_FALSE(settings.contains(path + "workers.num_workers"));
+            continue;
+        }
+        EXPECT_EQ(resolver.resolved(keys.rdma_qp_mul_factor), 8);
+        EXPECT_EQ(resolver.resolved(keys.rdma_num_cq_list), -1);
+        EXPECT_FALSE(resolver.resolved(keys.rdma_num_workers));
+        const auto& qp = settings.at(path + "endpoint.qp_mul_factor");
+        EXPECT_EQ(qp.at("effective"), 8);
+        EXPECT_FALSE(qp.contains("history"));
+        EXPECT_EQ(settings.at(path + "device.num_cq_list").at("resolved"), -1);
+        const auto& workers = settings.at(path + "workers.num_workers");
+        EXPECT_TRUE(workers.at("resolved").is_null());
+        EXPECT_EQ(workers.at("reason"), "inactive");
+        EXPECT_EQ(workers.at("history").at(0).at("value"), "bad");
+    }
+}
+
 TEST(RdmaParamsTest, DefaultsKeepLaneCountsAligned) {
     RdmaParams params;
 
@@ -2718,6 +2787,9 @@ struct FakeRnic {
 
     // What the device reports.
     int phys_port_cnt = 1;
+    int max_cqe = 4096;
+    int max_qp_wr = 1024;
+    ibv_mtu active_mtu = IBV_MTU_1024;
     ibv_port_state port_state = IBV_PORT_ACTIVE;
     uint64_t effective_speed_100mbps = 0;
 
@@ -2779,10 +2851,10 @@ int fakeQueryDevice(ibv_context* context, ibv_device_attr* attr) {
         return EINVAL;
     *attr = {};
     attr->phys_port_cnt = fake_rnic.phys_port_cnt;
-    attr->max_cqe = 4096;
+    attr->max_cqe = fake_rnic.max_cqe;
     attr->max_cq = 64;
     attr->max_sge = 8;
-    attr->max_qp_wr = 1024;
+    attr->max_qp_wr = fake_rnic.max_qp_wr;
     return 0;
 }
 
@@ -2796,7 +2868,7 @@ int fakeRnicQueryPort(ibv_context* context, uint8_t, ibv_port_attr* attr) {
     attr->state = fake_rnic.port_state;
     attr->active_speed = 128;  // NDR
     attr->active_width = 2;    // 4x -> 400 Gbps encoded
-    attr->active_mtu = IBV_MTU_1024;
+    attr->active_mtu = fake_rnic.active_mtu;
     attr->lid = 7;
     attr->gid_tbl_len = 4;
     return 0;
@@ -2952,6 +3024,79 @@ class RdmaContextEnableTest : public ::testing::Test {
     int channel_fd_[FakeRnic::kChannels] = {-1, -1};
 };
 
+TEST_F(RdmaContextEnableTest, ReportUsesEachCqLimitBeforeSharedParamsConverge) {
+    const auto& keys = TentConfigKeys::all();
+    ConfigResolver resolver;
+    resolver.resolve(keys.rdma_gid_index, -1, -1);
+    resolver.resolve(keys.rdma_max_cqe, 8192, 4096);
+    params_->device.max_cqe = fake_rnic.max_cqe = 8192;
+    params_->endpoint.max_qp_wr = fake_rnic.max_qp_wr = 4096;
+    ASSERT_EQ(context_->enable(), 0);
+    auto second = std::make_shared<RdmaContext>(transport_);
+    RdmaContextTestPeer::verbs(*second) = RdmaContextTestPeer::verbs(*context_);
+    RdmaContextTestPeer::prepareForEnable(*second, FakeRnic::kName, params_);
+    fake_rnic.max_cqe = 4096;
+    fake_rnic.max_qp_wr = 1024;
+    fake_rnic.port_state = IBV_PORT_DOWN;
+    ASSERT_EQ(second->enable(), 0);
+    ASSERT_EQ(second->status(), RdmaContext::DEVICE_PAUSED);
+    RdmaContextTestPeer::seedAddress(*second, "mc-fake-rnic-1", 7, 3, {},
+                                     second->status());
+    auto first = std::shared_ptr<RdmaContext>(std::move(context_));
+    RdmaTransportTestPeer::bindContexts(
+        transport_, {second, std::make_shared<RdmaContext>(transport_), first});
+    RdmaTransportTestPeer::observeDeviceSettings(transport_, resolver);
+    // A later refresh must not change the startup observations.
+    RdmaContextTestPeer::seedAddress(*second, "mc-fake-rnic-1", 7, 5, {},
+                                     RdmaContext::DEVICE_ENABLED);
+    resolver.resolve(keys.transportEnable(RDMA), true);
+    resolver.record(RDMA, true);
+    EXPECT_EQ(params_->endpoint.max_qp_wr, 1024);
+    const auto settings = json::parse(resolver.freezeReport()).at("settings");
+    const auto& cqe =
+        settings.at("mooncake.tent.transports.rdma.device.max_cqe");
+    EXPECT_EQ(cqe.at("reason"), "heterogeneous_devices");
+    const auto& devices = cqe.at("devices");
+    ASSERT_EQ(devices.size(), 2u);
+    EXPECT_EQ(devices.at(0).at("effective"), 8192);
+    EXPECT_FALSE(devices.at(0).contains("reason"));
+    EXPECT_EQ(devices.at(1).at("effective"), 4096);
+    EXPECT_EQ(devices.at(1).at("reason"), "device_limit");
+    EXPECT_EQ(devices.at(1).at("state"), "DEVICE_PAUSED");
+    const auto& gid =
+        settings.at("mooncake.tent.transports.rdma.device.gid_index");
+    EXPECT_EQ(gid.at("reason"), "heterogeneous_devices");
+    EXPECT_EQ(gid.at("devices").at(1).at("effective"), 3);
+    EXPECT_EQ(gid.at("devices").at(1).at("reason"), "auto_selected");
+    RdmaTransportTestPeer::bindContexts(transport_, {});
+}
+
+TEST_F(RdmaContextEnableTest, ShortCqListCannotAttestToDeviceLimit) {
+    params_->device.num_cq_list = 1;
+    EXPECT_EQ(context_->cq(0), nullptr);
+    ASSERT_EQ(context_->enable(), 0);
+    // The configured count can differ from the resources actually present.
+    params_->device.num_cq_list = 2;
+    EXPECT_EQ(context_->cq(-1), nullptr);
+    EXPECT_NE(context_->cq(0), nullptr);
+    EXPECT_EQ(context_->cq(1), nullptr);
+    RdmaTransportTestPeer::bindContexts(
+        transport_, {std::shared_ptr<RdmaContext>(std::move(context_))});
+    ConfigResolver resolver;
+    const auto& keys = TentConfigKeys::all();
+    resolver.resolve(keys.rdma_gid_index, -1, -1);
+    resolver.resolve(keys.rdma_max_cqe, 4096, 4096);
+    RdmaTransportTestPeer::observeDeviceSettings(transport_, resolver);
+    resolver.resolve(keys.transportEnable(RDMA), true);
+    resolver.record(RDMA, true);
+    const auto settings = json::parse(resolver.freezeReport()).at("settings");
+    const auto& cqe =
+        settings.at("mooncake.tent.transports.rdma.device.max_cqe");
+    EXPECT_EQ(cqe.at("reason"), "unavailable");
+    EXPECT_TRUE(cqe.at("devices").at(0).at("effective").is_null());
+    RdmaTransportTestPeer::bindContexts(transport_, {});
+}
+
 TEST_F(RdmaContextEnableTest, EnableBuildsEverythingAndDisableGivesItBack) {
     ASSERT_EQ(context_->enable(), 0);
     EXPECT_EQ(context_->status(), RdmaContext::DEVICE_ENABLED);
@@ -3014,8 +3159,10 @@ TEST_F(RdmaContextEnableTest, NoUsableGidClosesTheDevice) {
 }
 
 TEST_F(RdmaContextEnableTest, AllocPdFailureClosesTheDevice) {
+    params_->endpoint.max_qp_wr = 4096;
     fake_rnic.fail_alloc_pd = true;
     EXPECT_EQ(context_->enable(), -1);
+    EXPECT_EQ(params_->endpoint.max_qp_wr, fake_rnic.max_qp_wr);
     expectNothingHeld();
     EXPECT_EQ(fake_rnic.alloc_pd_attempts, 1);
 }
@@ -3055,12 +3202,24 @@ TEST_F(RdmaContextEnableTest, FinalPortQueryFailureReleasesEverything) {
 // A port that is not ACTIVE at open is not a failure: everything is built and
 // the context waits in DEVICE_PAUSED for a PORT_ACTIVE event.
 TEST_F(RdmaContextEnableTest, PortThatIsNotActiveEnablesPaused) {
+    RdmaTransportTestPeer::params(transport_) = params_;
+    transport_.config()->set(TentConfigKeys::all().rdma_num_lanes.path, 2);
+    ConfigResolver resolver;
+    ASSERT_TRUE(
+        RdmaTransportTestPeer::parseSettings(transport_, resolver).ok());
+    fake_rnic.active_mtu = static_cast<ibv_mtu>(0);
     fake_rnic.port_state = IBV_PORT_DOWN;
     ASSERT_EQ(context_->enable(), 0);
     EXPECT_EQ(context_->status(), RdmaContext::DEVICE_PAUSED);
     EXPECT_EQ(fake_rnic.pds_open, 1);
     EXPECT_EQ(fake_rnic.cqs_open, 3);
     EXPECT_NE(context_->notifyCq(), nullptr);
+    RdmaTransportTestPeer::recordSettings(transport_, resolver);
+    const auto settings = json::parse(resolver.freezeReport()).at("settings");
+    const auto& mtu =
+        settings.at("mooncake.tent.transports.rdma.endpoint.path_mtu");
+    EXPECT_TRUE(mtu.at("effective").is_null());
+    EXPECT_EQ(mtu.at("reason"), "unavailable");
 }
 
 // openDevice() seeds the link speed, so a context is never selected on the

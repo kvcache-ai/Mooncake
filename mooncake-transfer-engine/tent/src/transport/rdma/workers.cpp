@@ -131,9 +131,8 @@ Workers::Workers(RdmaTransport* transport)
 
     // Keep smart scheduling opt-in while platform-specific scheduling issues
     // are investigated (false = simple round-robin).
-    bool enable_smart_scheduling =
-        conf->get("transports/rdma/enable_smart_scheduling", false);
-    device_selector_->setSmartSelection(enable_smart_scheduling);
+    device_selector_->setSmartSelection(
+        transport_->params_->workers.enable_smart_scheduling);
 
     // ============================================================
     // NUMA Distance Penalties

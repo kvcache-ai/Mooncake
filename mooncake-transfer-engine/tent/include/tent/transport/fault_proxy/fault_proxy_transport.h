@@ -71,6 +71,19 @@ class FaultProxyTransport : public Transport {
                               conf);
     }
 
+    Status installWithConfig(std::string& local_segment_name,
+                             std::shared_ptr<ControlService> metadata,
+                             std::shared_ptr<Topology> local_topology,
+                             std::shared_ptr<Config> conf,
+                             const TentConfigBundle& bundle,
+                             ConfigResolver& resolver) override {
+        if (policy_.fail_install)
+            return Status::InternalError(
+                "fault injected: install failure" LOC_MARK);
+        return real_->installWithConfig(local_segment_name, metadata,
+                                        local_topology, conf, bundle, resolver);
+    }
+
     Status uninstall() override { return real_->uninstall(); }
 
     // -- Capabilities --------------------------------------------------------
