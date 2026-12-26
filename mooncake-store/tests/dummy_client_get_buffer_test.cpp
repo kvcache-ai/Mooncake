@@ -617,6 +617,81 @@ TEST_F(DummyClientGetBufferTest, GetBuffer_HotCachePath) {
     EXPECT_EQ(got, data) << "Data mismatch on hot cache path";
 }
 
+// ---- Test: hot cache mapping is refreshed after a RealClient restart ----
+TEST_F(DummyClientGetBufferTest,
+       HotCacheMappingRefreshesAfterRealClientRestart) {
+    ASSERT_TRUE(SetupStack()) << "Failed to bring up real+dummy stack";
+
+    const std::string key_a = "restart_hot_a";
+    const std::string data_a(kPayloadSize, 'A');
+    PutData(key_a, data_a);
+    WarmHotCache(key_a);
+    auto old_buf = dummy_client_->get_buffer(key_a);
+    ASSERT_NE(old_buf, nullptr);
+    ASSERT_TRUE(dummy_client_->is_hot_cache_ptr(old_buf->ptr()));
+    ASSERT_EQ(
+        std::string(static_cast<const char *>(old_buf->ptr()), old_buf->size()),
+        data_a);
+
+    // Stop the old RealClient and wait for the dummy heartbeat to notice.
+    rpc_server_->stop();
+    rpc_server_.reset();
+    real_client_->tearDownAll();
+    real_client_.reset();
+    for (int i = 0; i < 50 && dummy_client_->health_check() == HC_HEALTHY;
+         ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    ASSERT_NE(dummy_client_->health_check(), HC_HEALTHY);
+
+    // Bring a new RealClient up on the same RPC port and IPC socket.
+    real_client_ = RealClient::create();
+    const std::string rdma_devices =
+        (FLAGS_protocol == "rdma") ? FLAGS_device_name : "";
+    ASSERT_EQ(real_client_->setup_real(
+                  "localhost:17815", "P2PHANDSHAKE", kSegmentSize,
+                  kLocalBufSize, FLAGS_protocol, rdma_devices,
+                  master_.master_address(), nullptr, ipc_path_),
+              0);
+    rpc_server_ = std::make_unique<coro_rpc::coro_rpc_server>(
+        /*thread_num=*/2, /*port=*/rpc_port_, /*address=*/"127.0.0.1",
+        std::chrono::seconds(0), /*tcp_no_delay=*/true);
+    RegisterRpcHandlers(*rpc_server_, *real_client_);
+    auto ec = rpc_server_->async_start();
+    ASSERT_FALSE(ec.hasResult());
+    for (int i = 0; i < 150 && dummy_client_->health_check() != HC_HEALTHY;
+         ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    ASSERT_EQ(dummy_client_->health_check(), HC_HEALTHY)
+        << "dummy did not reconnect to the restarted real client";
+
+    const std::string key_b = "restart_hot_b";
+    const std::string data_b(kPayloadSize, 'B');
+    PutData(key_b, data_b);
+    WarmHotCache(key_b);
+    auto new_buf = dummy_client_->get_buffer(key_b);
+    ASSERT_NE(new_buf, nullptr);
+    ASSERT_TRUE(dummy_client_->is_hot_cache_ptr(new_buf->ptr()))
+        << "new hot-cache buffer should use the refreshed mapping";
+    EXPECT_EQ(
+        std::string(static_cast<const char *>(new_buf->ptr()), new_buf->size()),
+        data_b);
+
+    auto batch = dummy_client_->batch_get_buffer({key_b});
+    ASSERT_EQ(batch.size(), 1u);
+    ASSERT_NE(batch[0], nullptr);
+    ASSERT_TRUE(dummy_client_->is_hot_cache_ptr(batch[0]->ptr()));
+    EXPECT_EQ(std::string(static_cast<const char *>(batch[0]->ptr()),
+                          batch[0]->size()),
+              data_b);
+
+    // The outstanding handle across the restart keeps its old mapping alive.
+    EXPECT_EQ(
+        std::string(static_cast<const char *>(old_buf->ptr()), old_buf->size()),
+        data_a);
+}
+
 // ---- Test: batch_get_buffer mixed hot-cache + fallback ----
 TEST_F(DummyClientGetBufferTest, BatchGetBuffer) {
     ASSERT_TRUE(SetupStack()) << "Failed to bring up real+dummy stack";
