@@ -1,6 +1,7 @@
 import gc
 import math
 import os
+import unittest
 
 import torch
 import torch.distributed as dist
@@ -8,6 +9,7 @@ import torch.multiprocessing as mp
 
 from mooncake import pg
 from pg_test_utils import (
+    ROCM_TORCH,
     MooncakePGCUDABackendTestCase,
     cuda_runtime_available,
     temporary_env,
@@ -353,6 +355,7 @@ def graph_failure_worker(context, broken_rank, ready, broken, recovered):
         dist.destroy_process_group(group)
 
 
+@unittest.skipIf(ROCM_TORCH, "the new GPU collective backend is CUDA-only")
 class TreeGraphTests(MooncakePGCUDABackendTestCase):
     world_size = 2
     spawn_timeout_s = 180.0

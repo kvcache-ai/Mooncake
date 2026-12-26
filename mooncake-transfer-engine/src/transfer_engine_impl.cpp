@@ -633,7 +633,8 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
 #endif
 
 #ifdef USE_HIP
-        if (!multi_transports_->getTransport("hylink")) {
+        if (!globalConfig().hip_host_transport &&
+            !multi_transports_->getTransport("hylink")) {
             Transport* hip_transport =
                 multi_transports_->installTransport("hip", nullptr);
             if (!hip_transport) {

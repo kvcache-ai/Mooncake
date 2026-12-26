@@ -18,6 +18,7 @@ import torch.multiprocessing as mp
 from mooncake import pg
 
 from pg_test_utils import (
+    ROCM_TORCH,
     MooncakePGCUDABackendTestCase,
     MooncakePGWorkerContext,
     native_stderr,
@@ -757,6 +758,7 @@ def _all_pairs_have_nvlink(device_count: int) -> bool:
     )
 
 
+@unittest.skipIf(ROCM_TORCH, "same-host peer copies are CUDA-only")
 class TestMooncakePGPeerCopyCUDA(MooncakePGCUDABackendTestCase):
     world_size = 2
     spawn_timeout_s = 180.0

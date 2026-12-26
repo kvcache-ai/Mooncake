@@ -357,6 +357,9 @@ PGResult<void> MooncakePGContext::initialize(int rank, int world_size) {
 #ifdef USE_MACA
         PG_VALIDATE_ARG(globalConfig().maca_host_transport,
                         "MACA PG requires MC_MACA_HOST_TRANSPORT=1|true");
+#elif defined(USE_HIP)
+        PG_VALIDATE_ARG(globalConfig().hip_host_transport,
+                        "HIP PG requires MC_HIP_HOST_TRANSPORT=1|true");
 #endif
         // P2PHANDSHAKE publishes host_ip:<rpc_port> as the segment name. The
         // default host_ip is 127.0.0.1, which hangs multi-node jobs that forget

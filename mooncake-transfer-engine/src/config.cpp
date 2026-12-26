@@ -898,6 +898,12 @@ void loadGlobalConfig(GlobalConfig& config) {
                            config.maca_host_transport);
     }
 
+    const char* hip_host_transport_env = std::getenv("MC_HIP_HOST_TRANSPORT");
+    if (hip_host_transport_env) {
+        parseBoolConfigEnv(hip_host_transport_env, "MC_HIP_HOST_TRANSPORT",
+                           config.hip_host_transport);
+    }
+
     const char* enable_parallel_reg_mr =
         std::getenv("MC_ENABLE_PARALLEL_REG_MR");
     if (enable_parallel_reg_mr) {
