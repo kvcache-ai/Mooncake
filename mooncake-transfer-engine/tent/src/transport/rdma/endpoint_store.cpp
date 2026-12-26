@@ -74,7 +74,11 @@ std::shared_ptr<RdmaEndPoint> FIFOEndpointStore::getOrInsert(
         LOG(ERROR) << "Failed to construct endpoint for key " << key;
         return nullptr;
     }
-    while (this->size() >= max_size_) evictOne();
+    while (max_size_ > 0 && this->size() >= max_size_) {
+        const size_t before = this->size();
+        evictOne();
+        if (this->size() >= before) break;
+    }
     endpoint_map_[key] = endpoint;
     fifo_list_.push_back(key);
     auto it = fifo_list_.end();
@@ -260,7 +264,11 @@ std::shared_ptr<RdmaEndPoint> SIEVEEndpointStore::getOrInsert(
         LOG(ERROR) << "Failed to construct endpoint for key " << key;
         return nullptr;
     }
-    while (this->size() >= max_size_) evictOne();
+    while (max_size_ > 0 && this->size() >= max_size_) {
+        const size_t before = this->size();
+        evictOne();
+        if (this->size() >= before) break;
+    }
     endpoint_map_[key] = std::make_pair(endpoint, false);
     fifo_list_.push_front(key);
     fifo_map_[key] = fifo_list_.begin();
@@ -313,7 +321,8 @@ void SIEVEEndpointStore::evictOne() {
             break;
         }
     }
-    hand_ = (o == fifo_list_.begin() ? --fifo_list_.end() : std::prev(o));
+    hand_ =
+        (o == fifo_list_.begin() ? std::nullopt : std::optional(std::prev(o)));
     fifo_list_.erase(o);
     fifo_map_.erase(victim);
     auto victim_instance = endpoint_map_[victim].first;

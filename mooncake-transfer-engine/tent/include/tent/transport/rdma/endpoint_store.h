@@ -17,6 +17,7 @@
 
 #include <infiniband/verbs.h>
 
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <optional>
@@ -62,7 +63,7 @@ class EndpointStore {
 class FIFOEndpointStore : public EndpointStore {
    public:
     FIFOEndpointStore(RdmaContext &context, size_t max_size)
-        : context_(context), max_size_(max_size) {}
+        : context_(context), max_size_(std::max<size_t>(1, max_size)) {}
 
     std::shared_ptr<RdmaEndPoint> get(const std::string &key) override;
 
@@ -97,7 +98,9 @@ class FIFOEndpointStore : public EndpointStore {
 class SIEVEEndpointStore : public EndpointStore {
    public:
     SIEVEEndpointStore(RdmaContext &context, size_t max_size)
-        : context_(context), waiting_list_len_(0), max_size_(max_size) {}
+        : context_(context),
+          waiting_list_len_(0),
+          max_size_(std::max<size_t>(1, max_size)) {}
 
     std::shared_ptr<RdmaEndPoint> get(const std::string &key) override;
 
