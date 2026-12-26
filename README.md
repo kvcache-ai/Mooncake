@@ -375,6 +375,29 @@ The `--sparse .claude-plugin` flag fetches only the marketplace catalog, and eac
 
 </details>
 
+### RDMA peer metadata retirement
+
+The periodic RDMA reclaimer retires cached endpoint instances previously observed
+in accepted metadata when no cached segment still references their NIC path.
+Shared NIC identities and buffer-only updates preserve the endpoint. Metadata
+unavailability is not authoritative absence: cleanup requires a successful
+replacement or the existing repeated-absence cache invalidation. Posted work must
+drain before the existing two-phase endpoint destruction can free resources.
+
+Outbound queued slices validate their selected path against cached target metadata
+before endpoint lookup, including the optional thread-local endpoint cache. This
+never performs a metadata RPC. Unknown inbound peers remain allowed; if metadata
+appears and disappears before their first periodic observation, they are outside
+this cleanup guarantee. Metadata reacceptance after a retirement decision can
+cause a benign eviction/reconnect, not deletion of a newer endpoint instance.
+
+These internal EndpointStore vtable and endpoint-layout additions require
+rebuilding the native SDK and all consumers; they change no wire format or
+configuration defaults. Hardware-free `rdma_metadata_retirement_test` checks the
+cache trigger, stale outbound admission and drain ordering, not native DMA or RSS
+reduction. Datapath performance and deployed SDK provenance still require
+qualification before treating this as a production memory-growth fix.
+
 <h2 id="trace">📦 Open Source Traces and Tools </h2>
 
 We open-source anonymized request traces containing request arrival times, input and output token counts, and remapped block hashes. These traces are designed to support reproducible simulation and evaluation of caching behavior while preserving user privacy. The released traces and related details are available in [FAST25-release](FAST25-release).

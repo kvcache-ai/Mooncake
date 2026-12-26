@@ -66,6 +66,10 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
     friend class RdmaEndPointTestPeer;
     friend class RdmaNotificationTestPeer;
     friend class RdmaContext;
+    friend class WorkerPool;
+    // Once observed in accepted metadata, absence can retire this instance.
+    // Scoped to the endpoint lifetime; unknown inbound peers remain allowed.
+    std::atomic<bool> metadata_observed_{false};
     friend class RdmaTransport;
 
    public:
