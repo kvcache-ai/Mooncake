@@ -18,7 +18,18 @@ ErrorCode MasterServiceTestPeer::SetBatchOpLogBackendForTesting(
     std::shared_ptr<HaKvBackend> backend) {
     // Explicit test injection keeps the zero-view fixture API. A configured
     // view still exercises the production fenced path.
-    return service_.ha_journal_.Initialize(std::move(backend));
+    const auto err = service_.ha_journal_.Initialize(std::move(backend));
+    if (err != ErrorCode::OK) return err;
+    {
+        std::lock_guard<std::mutex> lock(
+            service_.pending_graceful_updates_mutex_);
+        service_.pending_graceful_updates_.clear();
+    }
+    if (service_.ha_journal_.IsActive() && service_.IsStarted()) {
+        std::shared_lock<std::shared_mutex> lock(service_.master_state_mutex_);
+        service_.ArmOrphanExpiryTimerLocked();
+    }
+    return err;
 }
 
 void MasterServiceTestPeer::SetBatchOpLogWriterFactoryForTesting(

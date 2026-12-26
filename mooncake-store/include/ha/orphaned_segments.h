@@ -1,7 +1,9 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -34,6 +36,9 @@ struct OrphanedSegment {
     std::shared_ptr<BufferAllocatorBase> keepalive;
     SegmentLifetime lifetime;
     uint64_t charged_bytes = 0;
+    // max() disables expiry; min() retires immediately (gracefully unmounting).
+    std::chrono::steady_clock::time_point expires_at =
+        std::chrono::steady_clock::time_point::max();
     // Live memory replicas restored onto the segment, grouped by tenant so
     // TenantId is not repeated per replica and remount looks up each namespace
     // once.
@@ -114,6 +119,46 @@ class OrphanedSegments {
         by_name_.erase(segment.name);
     }
 
+    const OrphanedSegment* FindByName(const std::string& name) const {
+        auto it = by_name_.find(name);
+        return it == by_name_.end() ? nullptr : &it->second;
+    }
+
+    std::optional<std::chrono::steady_clock::time_point> EarliestExpiry()
+        const {
+        using Clock = std::chrono::steady_clock;
+        std::optional<Clock::time_point> earliest;
+        for (const auto& [name, orphan] : by_name_) {
+            if (orphan.expires_at != Clock::time_point::max() &&
+                (!earliest || orphan.expires_at < *earliest)) {
+                earliest = orphan.expires_at;
+            }
+        }
+        return earliest;
+    }
+
+    std::vector<std::string> CollectExpiredNames(
+        std::chrono::steady_clock::time_point now) const {
+        std::vector<std::string> names;
+        for (const auto& [name, orphan] : by_name_) {
+            if (orphan.expires_at <= now) names.push_back(name);
+        }
+        return names;
+    }
+
+    // Drop the returned orphan outside locks to avoid nested teardown.
+    std::optional<OrphanedSegment> RetireIfExpired(
+        const std::string& name, std::chrono::steady_clock::time_point now) {
+        auto it = by_name_.find(name);
+        if (it == by_name_.end() || it->second.expires_at > now) {
+            return std::nullopt;
+        }
+        OrphanedSegment orphan = std::move(it->second);
+        name_by_endpoint_.erase(orphan.info.transport_endpoint);
+        by_name_.erase(it);
+        return orphan;
+    }
+
    private:
     static ErrorCode CheckMatch(const OrphanedSegment& orphan,
                                 const Segment& segment) {
@@ -126,11 +171,6 @@ class OrphanedSegments {
             return ErrorCode::INVALID_PARAMS;
         }
         return ErrorCode::OK;
-    }
-
-    const OrphanedSegment* FindByName(const std::string& name) const {
-        auto it = by_name_.find(name);
-        return it == by_name_.end() ? nullptr : &it->second;
     }
 
     std::unordered_map<std::string, OrphanedSegment> by_name_;

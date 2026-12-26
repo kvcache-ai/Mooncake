@@ -309,6 +309,7 @@ class MasterService {
     auto UnmountSegment(const UUID& segment_id, const UUID& client_id)
         -> tl::expected<void, ErrorCode>;
 
+    // Success means accepted. Journal durability may still be pending.
     auto GracefulUnmountSegment(const UUID& segment_id, const UUID& client_id,
                                 uint64_t grace_period_ms)
         -> tl::expected<void, ErrorCode>;
@@ -1788,10 +1789,30 @@ class MasterService {
         uint64_t generation{0};
     };
 
+    struct PendingGracefulUpdate {
+        UUID client_id;
+        uint64_t generation{0};
+        uint64_t sequence_id{0};
+        std::string endpoint;
+    };
+    bool IsStoppingOrStopped() const noexcept;
+    void ScheduleGracefulUnmountDeadline(
+        const GracefulUnmountRecord& record,
+        TimerScheduler::Clock::time_point expire_time);
+    bool IsRetryableOpLogAdmissionError(ErrorCode err) const;
+
     void StartReplicaCleanupWorker();
     void StopReplicaCleanupWorker();
     void ScheduleReplicaCleanup();
 
+    // Leaf lock for in-flight SEGMENT_UPDATE entries (may nest inside
+    // master_state_mutex_ and segment_pool_).
+    std::mutex pending_graceful_updates_mutex_;
+    std::unordered_map<UUID, PendingGracefulUpdate, boost::hash<UUID>>
+        pending_graceful_updates_;
+    std::atomic<uint64_t> graceful_unmount_backpressure_retries_{0};
+    std::function<void(const UUID&, std::chrono::milliseconds)>
+        graceful_unmount_before_await_hook_;
     TimerScheduler graceful_unmount_scheduler_{1};
     DeadlineQueue<GracefulUnmountRecord> graceful_unmount_deadlines_;
     TimerScheduler replica_cleanup_scheduler_{1};
@@ -1887,6 +1908,8 @@ class MasterService {
         30000;  // 30000 ms sleep between task cleanup checks
     TimerScheduler periodic_scheduler_{1};
     TimerScheduler::TimerPtr task_cleanup_timer_;
+    // Earliest finite OrphanedSegment deadline on periodic_scheduler_.
+    TimerScheduler::TimerPtr orphan_expiry_timer_;
     TimerScheduler weight_reconciliation_scheduler_{1};
     TimerScheduler::TimerPtr weight_reconciliation_timer_;
 
@@ -2180,6 +2203,8 @@ class MasterService {
     ViewVersionId view_version_;
 
     ClientSessionRegistry client_sessions_;
+    // Retention bound after promotion (active + suspicion TTL).
+    const std::chrono::steady_clock::duration orphan_segment_ttl_;
     const std::chrono::seconds nof_heartbeat_interval_sec_;
     const std::chrono::milliseconds nof_heartbeat_probe_timeout_ms_;
     const uint32_t nof_heartbeat_failures_threshold_;
@@ -2539,6 +2564,10 @@ class MasterService {
 
     // Guarded by master_state_mutex_.
     OrphanedSegments orphaned_segments_;
+    void ArmOrphanExpiryTimerLocked();  // requires master_state_mutex_
+    void RetireExpiredOrphanedSegments(
+        std::chrono::steady_clock::time_point now);
+    std::function<void(const std::string&)> orphan_retired_hook_;
     // Keeps the allocators behind restored NoF replicas alive. No remount
     // adopts them, so they last until the next restore.
     std::vector<std::shared_ptr<BufferAllocatorBase>> restored_nof_allocators_;

@@ -82,6 +82,35 @@ tl::expected<OpLogEntry, ErrorCode> BuildSegmentMountOpLogEntry(
     return entry;
 }
 
+tl::expected<OpLogEntry, ErrorCode> BuildSegmentGracefulUnmountOpLogEntry(
+    const Segment& segment) {
+    SegmentUpdateOp op{
+        segment.name, segment.te_endpoint, segment.size, true, "", true};
+    auto bytes = struct_pack::serialize(op);
+    OpLogEntry entry;
+    entry.op_type = OpType::SEGMENT_UPDATE;
+    entry.tenant_id = TenantId::Default().value();
+    entry.object_key = segment.te_endpoint;
+    entry.payload.assign(bytes.begin(), bytes.end());
+    if (!ValidateOpLogBatchEntry(entry)) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    return entry;
+}
+
+std::chrono::steady_clock::duration ComputeOrphanSegmentTtl(
+    int64_t active_ttl_sec, int64_t suspicion_ttl_sec) {
+    using Clock = std::chrono::steady_clock;
+    constexpr auto kMaxSec =
+        std::chrono::duration_cast<std::chrono::seconds>(Clock::duration::max())
+            .count();
+    const int64_t active = std::max<int64_t>(0, active_ttl_sec);
+    const int64_t suspicion = std::max<int64_t>(0, suspicion_ttl_sec);
+    return active > kMaxSec - suspicion
+               ? Clock::duration::max()
+               : std::chrono::seconds(active + suspicion);
+}
+
 uint64_t SaturatingMultiply(uint64_t lhs, uint64_t rhs) {
     if (lhs != 0 && rhs > std::numeric_limits<uint64_t>::max() / lhs) {
         return std::numeric_limits<uint64_t>::max();
@@ -842,6 +871,17 @@ MasterService::MasterService(const MasterServiceConfig& config)
               auto result = this->CompleteGracefulUnmount(
                   record.segment_id, record.client_id, record.generation);
               if (!result.has_value()) {
+                  if (this->IsRetryableOpLogAdmissionError(result.error())) {
+                      this->graceful_unmount_backpressure_retries_.fetch_add(
+                          1, std::memory_order_relaxed);
+                      LOG_EVERY_N(WARNING, 10)
+                          << "Graceful unmount backpressure, requeuing id="
+                          << record.segment_id << ", gen=" << record.generation;
+                      this->graceful_unmount_deadlines_.Schedule(
+                          record, TimerScheduler::Clock::now() +
+                                      std::chrono::milliseconds(100));
+                      return;
+                  }
                   LOG(WARNING)
                       << "Failed to complete graceful unmount, segment_id="
                       << record.segment_id << ", client_id=" << record.client_id
@@ -869,6 +909,8 @@ MasterService::MasterService(const MasterServiceConfig& config)
       client_sessions_(std::chrono::seconds(config.client_active_ttl_sec),
                        std::chrono::seconds(config.client_suspicion_ttl_sec),
                        [this] { return IsStarted(); }),
+      orphan_segment_ttl_(ComputeOrphanSegmentTtl(
+          config.client_active_ttl_sec, config.client_suspicion_ttl_sec)),
       nof_heartbeat_interval_sec_(
           std::chrono::seconds(config.nof_heartbeat_interval_sec)),
       nof_heartbeat_probe_timeout_ms_(
@@ -1216,6 +1258,11 @@ MasterService::MasterService(const MasterServiceConfig& config)
             RunTaskCleanupTick();
             self.Enable(std::chrono::milliseconds(kTaskCleanupThreadSleepMs));
         });
+    orphan_expiry_timer_ = periodic_scheduler_.CreateTimer([this]() {
+        if (IsStarted()) {
+            RetireExpiredOrphanedSegments(std::chrono::steady_clock::now());
+        }
+    });
 
     weight_reconciliation_timer_ = weight_reconciliation_scheduler_.CreateTimer(
         [this](TimerScheduler::Timer& self) {
@@ -1512,6 +1559,7 @@ ErrorCode MasterService::Start(ErrorCode* kv_event_error) {
     if (memory_eviction_) {
         memory_eviction_->coordinator.NotifyMemoryHighWatermark();
     }
+    RetireExpiredOrphanedSegments(std::chrono::steady_clock::now());
     LOG(INFO) << "Master lifecycle -> Running";
     return ErrorCode::OK;
 }
@@ -1947,6 +1995,7 @@ tl::expected<bool, ErrorCode> MasterService::CommitRemountPlans(
     for (const auto& plan : plans) {
         orphaned_segments_.Adopt(plan.segment);
     }
+    ArmOrphanExpiryTimerLocked();
     remount.Commit();
     return true;
 }
@@ -3023,7 +3072,12 @@ void MasterService::ClearInvalidHandles() {
 }
 
 void MasterService::ClearInvalidHandlesLocked() {
-    (void)ClearStaleHandles(IsDefaultStaleReplica);
+    auto result = ClearStaleHandles(IsDefaultStaleReplica);
+    if (!result && IsRetryableOpLogAdmissionError(result.error())) {
+        LOG_EVERY_N(WARNING, 20) << "ClearInvalidHandles backpressure; retry";
+        if (replica_cleanup_timer_)
+            replica_cleanup_timer_->Enable(std::chrono::milliseconds(100));
+    }
 }
 
 void MasterService::ClearLocalDiskHandlesOwnedBy(const UUID& owner) {
@@ -3400,7 +3454,21 @@ auto MasterService::UnmountSegmentImpl(
     std::optional<OpLogEntry> entry;
     if (ha_journal_.IsActive()) {
         auto reserved = ReserveBatchOpLogSlot();
-        if (!reserved) return tl::make_unexpected(reserved.error());
+        if (!reserved) {
+            if (expected_graceful_generation &&
+                IsRetryableOpLogAdmissionError(reserved.error())) {
+                std::shared_lock<std::shared_mutex> lock(master_state_mutex_);
+                auto access = segment_pool_.AcquireReadAccess();
+                const auto* m = access.Catalog().Find(segment_id);
+                if (!m || !MatchesRegionMedia(m->kind, RegionMedia::MEMORY) ||
+                    m->client_id != client_id ||
+                    m->status != SegmentStatus::GRACEFULLY_UNMOUNTING ||
+                    m->generation != *expected_graceful_generation) {
+                    return {};
+                }
+            }
+            return tl::make_unexpected(reserved.error());
+        }
         reservation.emplace(std::move(reserved.value()));
     }
     std::optional<RegionUnmountTxn> unmount_txn;
@@ -3463,36 +3531,176 @@ auto MasterService::UnmountSegmentImpl(
         }
     }
 
-    // 3. Commit the unmount operation
+    // 3. Commit unmount and sequence SEGMENT_UNMOUNT under segment_access.
     {
         auto segment_access = segment_pool_.AcquireWriteAccess();
         auto err = unmount_txn->Commit(segment_access);
         if (err != ErrorCode::OK) {
             return tl::make_unexpected(err);
         }
-    }
-
-    if (entry) {
-        auto persisted = PersistSegmentOpForHA(
-            "UnmountSegment", std::move(*reservation), *entry,
-            [this](const OpLogEntry&) { ScheduleReplicaCleanup(); });
-        if (!persisted) return persisted;
+        if (entry) {
+            auto persisted = PersistSegmentOpForHA(
+                "UnmountSegment", std::move(*reservation), *entry,
+                [this](const OpLogEntry&) { ScheduleReplicaCleanup(); });
+            if (!persisted) return persisted;
+        }
     }
     NotifyPolicyCapacityChanged();
     return {};
+}
+
+bool MasterService::IsStoppingOrStopped() const noexcept {
+    const LifecycleState state = state_.load(std::memory_order_acquire);
+    return state == LifecycleState::kStopping ||
+           state == LifecycleState::kStopped;
+}
+
+void MasterService::ScheduleGracefulUnmountDeadline(
+    const GracefulUnmountRecord& record,
+    TimerScheduler::Clock::time_point expire_time) {
+    if (IsStoppingOrStopped()) return;
+    graceful_unmount_deadlines_.Schedule(record, expire_time);
+    if (!IsStoppingOrStopped()) {
+        graceful_unmount_scheduler_.Start();
+    }
+}
+
+bool MasterService::IsRetryableOpLogAdmissionError(ErrorCode err) const {
+    return !IsStoppingOrStopped() &&
+           (err == ErrorCode::TASK_PENDING_LIMIT_EXCEEDED ||
+            err == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) &&
+           ha_journal_.CanRetryAdmission();
 }
 
 auto MasterService::GracefulUnmountSegment(const UUID& segment_id,
                                            const UUID& client_id,
                                            uint64_t grace_period_ms)
     -> tl::expected<void, ErrorCode> {
+    const auto expire_time = TimerScheduler::Clock::now() +
+                             std::chrono::milliseconds(grace_period_ms);
+    GracefulUnmountRecord record{segment_id, client_id, 0};
+    std::optional<uint64_t> await_seq;
+    std::string await_endpoint;
+    bool arm_after_await = false;
+    auto lookup_pending = [&](std::optional<uint64_t> required_gen) {
+        std::lock_guard<std::mutex> lock(pending_graceful_updates_mutex_);
+        auto it = pending_graceful_updates_.find(segment_id);
+        if (it == pending_graceful_updates_.end() ||
+            it->second.client_id != client_id ||
+            (required_gen && it->second.generation != *required_gen)) {
+            return false;
+        }
+        record.generation = it->second.generation;
+        await_seq = it->second.sequence_id;
+        await_endpoint = it->second.endpoint;
+        return true;
+    };
+    auto finish_await = [&]() -> tl::expected<void, ErrorCode> {
+        // The client holds its segment mutex across this RPC.
+        constexpr uint64_t kMaxGracefulWaitMs = 50;
+        const auto repair_ms = restore_repair_durable_timeout_ms_;
+        const auto timeout = std::chrono::milliseconds(
+            repair_ms ? std::min(repair_ms, kMaxGracefulWaitMs)
+                      : kMaxGracefulWaitMs);
+        if (graceful_unmount_before_await_hook_) {
+            graceful_unmount_before_await_hook_(segment_id, timeout);
+        }
+        if (const auto err =
+                ha_journal_.AwaitDurable(*await_seq, timeout).get();
+            err != ErrorCode::OK) {
+            // A wait and a terminal retry can report the same write error.
+            if ((err == ErrorCode::PERSISTENT_FAIL ||
+                 err == ErrorCode::ETCD_OPERATION_ERROR ||
+                 err == ErrorCode::ETCD_CTX_CANCELLED) &&
+                !IsStoppingOrStopped() && ha_journal_.CanRetryAdmission()) {
+                LOG_EVERY_N(WARNING, 10)
+                    << "Graceful unmount accepted on wait timeout, endpoint="
+                    << await_endpoint << ", seq=" << *await_seq
+                    << ", err=" << toString(err);
+                return {};
+            }
+            LOG(WARNING) << "GracefulUnmountSegment: await failed endpoint="
+                         << await_endpoint << ", seq=" << *await_seq
+                         << ", err=" << toString(err);
+            return tl::make_unexpected(err);
+        }
+        if (arm_after_await) {
+            ScheduleGracefulUnmountDeadline(record, expire_time);
+        }
+        return {};
+    };
+    // Reserve before mutating so backpressure rejects without state changes.
+    std::optional<HaJournal::Reservation> reservation;
+    std::optional<OpLogEntry> entry;
+    if (ha_journal_.IsActive()) {
+        auto reserved = ReserveBatchOpLogSlot();
+        if (!reserved) {
+            if (reserved.error() != ErrorCode::TASK_PENDING_LIMIT_EXCEEDED &&
+                reserved.error() != ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
+                return tl::make_unexpected(reserved.error());
+            }
+            {
+                std::shared_lock<std::shared_mutex> lock(master_state_mutex_);
+                auto access = segment_pool_.AcquireReadAccess();
+                const auto* mounted = access.Catalog().Find(segment_id);
+                if (mounted &&
+                    MatchesRegionMedia(mounted->kind, RegionMedia::MEMORY)) {
+                    if (mounted->status !=
+                            SegmentStatus::GRACEFULLY_UNMOUNTING ||
+                        !lookup_pending(mounted->generation)) {
+                        return tl::make_unexpected(reserved.error());
+                    }
+                    arm_after_await = true;
+                } else if (!lookup_pending(std::nullopt)) {
+                    return {};
+                }
+            }
+            return finish_await();
+        }
+        reservation.emplace(std::move(reserved.value()));
+    }
+    bool was_gracefully_unmounting = false;
     {
         std::unique_lock<std::shared_mutex> lock(master_state_mutex_);
         auto segment_access = segment_pool_.AcquireWriteAccess();
+        if (reservation) {
+            const auto* mounted = segment_access.Catalog().Find(segment_id);
+            const bool is_memory =
+                mounted &&
+                MatchesRegionMedia(mounted->kind, RegionMedia::MEMORY);
+            was_gracefully_unmounting =
+                is_memory &&
+                mounted->status == SegmentStatus::GRACEFULLY_UNMOUNTING;
+            if (is_memory && mounted->client_id == client_id &&
+                (mounted->status == SegmentStatus::OK ||
+                 mounted->status == SegmentStatus::DRAINING ||
+                 was_gracefully_unmounting) &&
+                !mounted->segment.te_endpoint.empty()) {
+                const auto& regions = segment_access.Catalog().Regions();
+                const auto& ep = mounted->segment.te_endpoint;
+                const bool shared_active = std::any_of(
+                    regions.begin(), regions.end(), [&](const auto& o) {
+                        return o.segment.id != segment_id &&
+                               IsMemoryRegionKind(o.kind) &&
+                               o.segment.te_endpoint == ep &&
+                               o.status !=
+                                   SegmentStatus::GRACEFULLY_UNMOUNTING &&
+                               o.status != SegmentStatus::UNMOUNTING;
+                    });
+                if (!shared_active) {
+                    auto prepared =
+                        BuildSegmentGracefulUnmountOpLogEntry(mounted->segment);
+                    if (!prepared) return tl::make_unexpected(prepared.error());
+                    entry.emplace(std::move(*prepared));
+                }
+            }
+        }
 
         auto generation = segment_access.BeginGracefulUnmount(
             segment_id, client_id, RegionMedia::MEMORY);
-        if (!generation) {
+        if (!generation &&
+            !(generation.error() == ErrorCode::SEGMENT_NOT_FOUND &&
+              ha_journal_.IsActive() && lookup_pending(std::nullopt))) {
             if (generation.error() == ErrorCode::SEGMENT_NOT_FOUND) {
                 return {};
             }
@@ -3510,17 +3718,42 @@ auto MasterService::GracefulUnmountSegment(const UUID& segment_id,
             }
             return tl::make_unexpected(generation.error());
         }
-
-        const auto expire_time = TimerScheduler::Clock::now() +
-                                 std::chrono::milliseconds(grace_period_ms);
-        graceful_unmount_deadlines_.Schedule(
-            {segment_id, client_id, *generation}, expire_time);
+        if (generation) {
+            record.generation = *generation;
+            if (ha_journal_.IsActive() && was_gracefully_unmounting &&
+                lookup_pending(*generation)) {
+                arm_after_await = true;
+            } else if (reservation && entry) {
+                // Sequence UPDATE before UNMOUNT/mount; prevent early erase.
+                std::lock_guard<std::mutex> pending_lock(
+                    pending_graceful_updates_mutex_);
+                auto cb = [this, record, expire_time](const OpLogEntry& e) {
+                    {
+                        std::lock_guard<std::mutex> cb_lock(
+                            pending_graceful_updates_mutex_);
+                        auto it =
+                            pending_graceful_updates_.find(record.segment_id);
+                        if (it != pending_graceful_updates_.end() &&
+                            it->second.sequence_id == e.sequence_id) {
+                            pending_graceful_updates_.erase(it);
+                        }
+                    }
+                    ScheduleGracefulUnmountDeadline(record, expire_time);
+                };
+                auto seq = AppendReservedOpLogWithDurableFinalize(
+                    std::move(*reservation), entry->op_type, entry->tenant_id,
+                    entry->object_key, entry->payload, std::move(cb));
+                if (!seq) return tl::make_unexpected(seq.error());
+                pending_graceful_updates_[segment_id] = {
+                    client_id, record.generation, *seq, entry->object_key};
+                await_seq = *seq;
+                await_endpoint = entry->object_key;
+            }
+        }
     }
-    const LifecycleState state = state_.load(std::memory_order_acquire);
-    if (state != LifecycleState::kStopping &&
-        state != LifecycleState::kStopped) {
-        graceful_unmount_scheduler_.Start();
-    }
+    reservation.reset();
+    if (await_seq) return finish_await();
+    ScheduleGracefulUnmountDeadline(record, expire_time);
     return {};
 }
 
@@ -4915,6 +5148,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
     // the client/snapshot mutexes held here prevent any reader from observing
     // a partial swap.
     size_t unreadable_segments = 0;
+    const auto restore_commit_now = std::chrono::steady_clock::now();
     for (size_t i = 0; i < orphans.size(); ++i) {
         auto charged =
             restored_accounted_memory_bytes.find(orphans[i].info.segment_name);
@@ -4923,6 +5157,17 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
         }
         if (!orphan_readable[i]) {
             ++unreadable_segments;
+        }
+        using Clock = std::chrono::steady_clock;
+        if (orphan_readable[i]) {
+            orphans[i].expires_at = Clock::time_point::max();
+        } else if (orphans[i].info.gracefully_unmounting.value_or(false)) {
+            orphans[i].expires_at = Clock::time_point::min();
+        } else if (orphan_segment_ttl_ >=
+                   Clock::time_point::max() - restore_commit_now) {
+            orphans[i].expires_at = Clock::time_point::max();
+        } else {
+            orphans[i].expires_at = restore_commit_now + orphan_segment_ttl_;
         }
         orphans[i].lifetime.SetServing(orphan_readable[i]);
     }
@@ -13345,6 +13590,113 @@ tl::expected<void, ErrorCode> MasterService::PersistSegmentOpForHA(
         return tl::make_unexpected(result.error());
     }
     return {};
+}
+
+void MasterService::ArmOrphanExpiryTimerLocked() {
+    if (!orphan_expiry_timer_ || !IsStarted()) {
+        return;
+    }
+    if (auto earliest = orphaned_segments_.EarliestExpiry()) {
+        orphan_expiry_timer_->EnableAt(*earliest);
+    } else {
+        orphan_expiry_timer_->Disable();
+    }
+}
+
+void MasterService::RetireExpiredOrphanedSegments(
+    std::chrono::steady_clock::time_point now) {
+    if (!IsStarted() || (enable_oplog_ && !ha_journal_.IsActive())) return;
+    std::vector<std::string> expired_names;
+    {
+        std::shared_lock<std::shared_mutex> lock(master_state_mutex_);
+        expired_names = orphaned_segments_.CollectExpiredNames(now);
+    }
+    bool retired_any = false, needs_sync_cleanup = false;
+    bool retry_for_backpressure = false, has_invalid_entry = false;
+    for (const auto& name : expired_names) {
+        std::optional<HaJournal::Reservation> reservation;
+        if (ha_journal_.IsActive()) {
+            auto reserved = ReserveBatchOpLogSlot();
+            if (!reserved) {
+                if (IsRetryableOpLogAdmissionError(reserved.error())) {
+                    retry_for_backpressure = true;
+                    break;
+                }
+                LOG(WARNING) << "Orphan retire reserve failed: " << name
+                             << ", err=" << toString(reserved.error());
+                return;
+            }
+            reservation.emplace(std::move(reserved.value()));
+        }
+        std::optional<OrphanedSegment> retired_orphan;
+        bool endpoint_remounted = false, unmount_committed = false;
+        std::string endpoint;
+        bool was_graceful = false;
+        {
+            std::unique_lock<std::shared_mutex> lock(master_state_mutex_);
+            const auto* candidate = orphaned_segments_.FindByName(name);
+            if (!candidate || candidate->expires_at > now) continue;
+            endpoint = candidate->info.transport_endpoint;
+            was_graceful =
+                candidate->info.gracefully_unmounting.value_or(false);
+            endpoint_remounted =
+                segment_pool_.AcquireReadAccess().HasSegmentByEndpoint(
+                    endpoint);
+            if (!endpoint_remounted && reservation && !endpoint.empty()) {
+                auto bytes = struct_pack::serialize(SegmentUnmountOp{endpoint});
+                OpLogEntry entry;
+                entry.op_type = OpType::SEGMENT_UNMOUNT;
+                entry.tenant_id = TenantId::Default().value();
+                entry.object_key = endpoint;
+                entry.payload.assign(bytes.begin(), bytes.end());
+                if (!ValidateOpLogBatchEntry(entry)) {
+                    LOG(ERROR) << "Orphan retire invalid entry: " << name;
+                    has_invalid_entry = true;
+                    continue;
+                }
+                // Commit under master_state_mutex_ before any concurrent mount.
+                auto persisted = PersistSegmentOpForHA(
+                    "RetireExpiredOrphanedSegments", std::move(*reservation),
+                    entry,
+                    [this](const OpLogEntry&) { ScheduleReplicaCleanup(); });
+                if (!persisted) {
+                    if (IsRetryableOpLogAdmissionError(persisted.error())) {
+                        retry_for_backpressure = true;
+                        break;
+                    }
+                    LOG(WARNING) << "Orphan retire persist failed: " << name
+                                 << ", err=" << toString(persisted.error());
+                    return;
+                }
+                unmount_committed = true;
+            }
+            retired_orphan = orphaned_segments_.RetireIfExpired(name, now);
+            if (!retired_orphan) continue;
+            // DummyBufferAllocator dtor performs no nested locks or I/O.
+            retired_orphan->keepalive.reset();
+        }
+        retired_orphan.reset();
+        retired_any = true;
+        LOG(INFO) << "Retired orphaned standby segment: segment_name=" << name
+                  << ", endpoint=" << endpoint
+                  << ", gracefully_unmounting=" << was_graceful
+                  << ", endpoint_remounted=" << endpoint_remounted;
+        if (orphan_retired_hook_) orphan_retired_hook_(name);
+        if (endpoint_remounted && ha_journal_.IsActive()) {
+            ScheduleReplicaCleanup();
+        } else if (!unmount_committed) {
+            needs_sync_cleanup = true;
+        }
+    }
+    if (needs_sync_cleanup) ClearInvalidHandles();
+    if (retired_any) NotifyPolicyCapacityChanged();
+    if (retry_for_backpressure) {
+        if (orphan_expiry_timer_ && IsStarted())
+            orphan_expiry_timer_->Enable(std::chrono::milliseconds(100));
+    } else if (!has_invalid_entry) {
+        std::shared_lock<std::shared_mutex> lock(master_state_mutex_);
+        ArmOrphanExpiryTimerLocked();
+    }
 }
 
 std::vector<Replica::Descriptor>

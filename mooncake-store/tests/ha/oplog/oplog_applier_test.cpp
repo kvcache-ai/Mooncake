@@ -1700,6 +1700,58 @@ TEST_F(OpLogApplierTest, AppliesWeightLineageWithCasOrdering) {
     check_transition(importing, interrupted, false);
 }
 
+struct LegacySegmentWire {
+    std::string segment_name, transport_endpoint;
+    uint64_t capacity;
+    bool is_memory_segment;
+    std::string file_path;
+    YLT_REFL(LegacySegmentWire, segment_name, transport_endpoint, capacity,
+             is_memory_segment, file_path);
+};
+
+TEST_F(OpLogApplierTest, GracefulUnmountSegmentUpdateWireCompatibility) {
+    using Segments = std::vector<StandbySegmentInfo>;
+    constexpr auto legacy = struct_pack::get_type_code<LegacySegmentWire>();
+    EXPECT_EQ(2068251716u, legacy);
+    EXPECT_EQ(legacy, struct_pack::get_type_code<SegmentUpdateOp>());
+    EXPECT_EQ(legacy, struct_pack::get_type_code<StandbySegmentInfo>());
+    EXPECT_EQ(1780755370u, struct_pack::get_type_code<Segments>());
+    const LegacySegmentWire old{"s", "ep", 1024, true, ""};
+    auto up = struct_pack::deserialize<SegmentUpdateOp>(SerializePayload(old));
+    ASSERT_TRUE(up && !up->gracefully_unmounting.has_value());
+    SegmentUpdateOp op{"s", "ep", 1024, true, "", true};
+    auto bytes = SerializePayload(op);
+    auto current = struct_pack::deserialize<SegmentUpdateOp>(bytes);
+    ASSERT_TRUE(current && current->gracefully_unmounting.value_or(false));
+    auto decoded = struct_pack::deserialize<LegacySegmentWire>(bytes);
+    ASSERT_TRUE(decoded && SerializePayload(old) == SerializePayload(*decoded));
+
+    Segments pair{{"a", "ep1", 1024, true, "", true},
+                  {"b", "ep2", 2048, true, "", false}};
+    auto restored = struct_pack::deserialize<Segments>(SerializePayload(pair));
+    ASSERT_TRUE(restored && restored->size() == 2);
+    EXPECT_TRUE(restored->front().gracefully_unmounting.value_or(false));
+    EXPECT_FALSE(restored->back().gracefully_unmounting.value_or(true));
+}
+
+TEST_F(OpLogApplierTest, GracefulUnmountFlagSetByUpdateAndClearedByMount) {
+    const auto mount = MakeSegmentMountPayload("s", "ep", 4096);
+    const auto update = MakeEntry(
+        2, OpType::SEGMENT_UPDATE, "ep",
+        SerializePayload(SegmentUpdateOp{"s", "ep", 4096, true, "", true}));
+    auto apply = [&](const OpLogEntry& entry, bool flag) {
+        ASSERT_TRUE(applier_->ApplyOpLogEntry(entry));
+        auto info = applier_->GetSegmentRegistry().GetSegment("ep");
+        ASSERT_TRUE(info);
+        EXPECT_EQ(flag, info->gracefully_unmounting.value_or(false));
+        EXPECT_EQ(entry.sequence_id + 1, applier_->GetExpectedSequenceId());
+    };
+    apply(MakeEntry(1, OpType::SEGMENT_MOUNT, "s", mount), false);
+    apply(update, true);
+    apply(update, true);
+    apply(MakeEntry(3, OpType::SEGMENT_MOUNT, "s", mount), false);
+}
+
 }  // namespace mooncake::test
 
 int main(int argc, char** argv) {
