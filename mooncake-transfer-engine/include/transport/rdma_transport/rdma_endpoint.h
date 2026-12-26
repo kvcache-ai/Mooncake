@@ -167,9 +167,35 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
         char *slot, const TransferMetadata::NotifyDesc &notify);
     static bool decodeNotification(const char *slot, size_t bytes,
                                    TransferMetadata::NotifyDesc &notify);
-    int constructNotification();
-    int connectNotification(const ibv_gid &gid, uint32_t lid, uint32_t peer_qp,
-                            int local_gid_index);
+    // A notification QP with its buffers and their registrations. The first
+    // notification builds it with neither lock_ nor notify_.mutex held: the
+    // registrations take milliseconds and every data submission needs lock_.
+    struct NotifyResources {
+        ibv_qp *qp = nullptr;
+        ibv_mr *send_mr = nullptr, *recv_mr = nullptr;
+        std::unique_ptr<char[]> send_buffer, recv_buffer;
+        uint32_t inline_bytes = 0;
+        // Destroys the QP, then the registrations, then frees the buffers.
+        // Stops at the first failure and may be called again.
+        int release();
+        // Keeps the buffers if release() fails: the device may still use them.
+        ~NotifyResources();
+    };
+    // The data handshake's path to the peer, which a notification QP reuses.
+    struct NotifyPath {
+        ibv_gid gid{};
+        uint32_t lid = 0;
+        int gid_index = 0;
+    };
+    int createNotification(NotifyResources &res) const;
+    int openNotification(uint32_t &qp_num);
+    int ensureNotification();
+    int abandonNotification(bool stale);
+    int acceptNotification(const HandShakeDesc &request, HandShakeDesc &reply);
+    void fillNotificationRequest(HandShakeDesc &desc) const;
+    bool matchesNotification(const HandShakeDesc &desc) const;
+    int connectNotification(const NotifyPath &path, uint32_t peer_qp,
+                            bool peer_ready = true);
     uint32_t notificationQpNum() const;
     int postNotificationReceive(size_t slot);
     void handleNotificationCompletion(
@@ -285,18 +311,38 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
             cv.notify_all();
             return error;
         }
+        // The installed QP; none before the first notification or after
+        // closeNotification().
+        ibv_qp *qp() const { return res ? res->qp : nullptr; }
         mutable std::mutex mutex;
         std::condition_variable cv;
-        ibv_qp *qp = nullptr;
-        ibv_mr *send_mr = nullptr, *recv_mr = nullptr;
-        std::unique_ptr<char[]> send_buffer, recv_buffer;
+        // Held through openNotification() and by nothing else, so that the
+        // first sender and the peer's request create one QP between them
+        // while `mutex` stays free during the registrations.
+        std::mutex create_mutex;
+        // Shared with a thread in connectNotification(), which uses the QP
+        // without `mutex`.
+        std::shared_ptr<NotifyResources> res;
         uint64_t next_send = 0;
         size_t pending = 0;
-        uint32_t peer_qp = 0, inline_bytes = 0;
+        uint32_t peer_qp = 0;
         int error = 0;
-        bool enabled = false, connected = false, reconnect_needed = false;
+        // `eager`: the QP is created with the endpoint and exchanged in the
+        // data handshake (MC_RDMA_NOTIFY_LAZY=0). Otherwise it is created on
+        // the first notification: `opening` is set while one sender creates
+        // it and asks the peer for its own, and a QP that only answered the
+        // peer's request is connected but not `send_ready` until the peer
+        // has read the reply and connected.
+        bool eager = false, connected = false, reconnect_needed = false;
+        bool opening = false, send_ready = false;
+        // Set while a thread moves the QP to RTR and RTS without `mutex`.
+        // Nobody else changes or destroys the QP meanwhile: a stop or close
+        // leaves it to that thread.
+        bool connecting = false;
     } notify_;
     uint32_t peer_notify_qp_num_ = 0;
+    // Guarded by lock_. Kept for a notification QP created later.
+    NotifyPath notify_path_;
 
     std::string peer_nic_path_;
 #ifdef WITH_METRICS
