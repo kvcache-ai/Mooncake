@@ -16,6 +16,7 @@
 #include <hiredis/hiredis.h>
 
 #include "ha/leadership/leader_coordinator_factory.h"
+#include "ha/leadership/leadership_lease.h"
 #include "ha/leadership/backends/redis/redis_leader_coordinator.h"
 #include "ha/common/redis/redis_test_utils.h"
 #include "ha/leadership/high_availability_test_fixture.h"
@@ -237,6 +238,52 @@ TEST_F(RedisLeaderPolicyTest,
               coordinator.LastOwnershipReconciliation());
     EXPECT_FALSE(coordinator.RenewLeadership(*acquired->session).value());
     EXPECT_EQ(ErrorCode::OK, coordinator.ReleaseLeadership(*acquired->session));
+}
+
+TEST_F(RedisLeaderPolicyTest,
+       LeadershipLeaseConfirmedAndInvalidatedOnReleaseAndLoss) {
+    {
+        ScriptedRedisPeer peer(
+            {"*2\r\n:1\r\n:7\r\n", ":1\r\n", ":1\r\n", ":1\r\n"});
+        Coordinator coordinator(
+            MakeRedisBackendSpec(peer.endpoint(), "lease-release"));
+        ASSERT_EQ(ErrorCode::OK, coordinator.Connect());
+        const auto acquired = coordinator.TryAcquireLeadership("leader");
+        ASSERT_TRUE(acquired);
+        ASSERT_TRUE(acquired->session);
+        ASSERT_NE(acquired->session->lease, nullptr);
+        EXPECT_TRUE(acquired->session->lease->Valid());
+        EXPECT_EQ(ErrorCode::OK,
+                  coordinator.ReleaseLeadership(*acquired->session));
+        EXPECT_FALSE(acquired->session->lease->Valid());
+    }
+    {
+        ScriptedRedisPeer peer({"*2\r\n:1\r\n:7\r\n", ":1\r\n", ":1\r\n",
+                                ":1\r\n", ":1\r\n", ":0\r\n", "OWNER", ":1\r\n",
+                                ":1\r\n"});
+        Coordinator coordinator(
+            MakeRedisBackendSpec(peer.endpoint(), "lease-loss"));
+        ASSERT_EQ(ErrorCode::OK, coordinator.Connect());
+        const auto acquired = coordinator.TryAcquireLeadership("leader");
+        ASSERT_TRUE(acquired);
+        ASSERT_TRUE(acquired->session);
+        ASSERT_NE(acquired->session->lease, nullptr);
+        EXPECT_TRUE(acquired->session->lease->Valid());
+        ASSERT_TRUE(coordinator.RenewLeadership(*acquired->session).value());
+        std::promise<ha::LeadershipLossReason> lost;
+        auto future = lost.get_future();
+        auto monitor = coordinator.StartLeadershipMonitor(
+            *acquired->session, [&lost](ha::LeadershipLossReason reason) {
+                lost.set_value(reason);
+            });
+        ASSERT_TRUE(monitor);
+        ASSERT_EQ(std::future_status::ready,
+                  future.wait_for(std::chrono::seconds(4)));
+        EXPECT_EQ(ha::LeadershipLossReason::kRenewError, future.get());
+        EXPECT_FALSE(acquired->session->lease->Valid());
+        EXPECT_EQ(ErrorCode::OK,
+                  coordinator.ReleaseLeadership(*acquired->session));
+    }
 }
 
 std::vector<std::string> PersistentStartupReplies() {

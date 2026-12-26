@@ -23,13 +23,17 @@ struct SiblingRpcServices {
 inline void RegisterSiblingRpcServices(coro_rpc::coro_rpc_server& server,
                                        SiblingRpcServices& siblings,
                                        RpcWorkerPool* worker_pool = nullptr) {
-    server.register_handler<&store::GatherReadDirectory::Publish,
-                            &store::GatherReadDirectory::Resolve>(
-        &siblings.gather_directory);
     if (worker_pool != nullptr) {
+        worker_pool->RegisterInline<&store::GatherReadDirectory::Publish>(
+            server, siblings.gather_directory);
+        worker_pool->RegisterInline<&store::GatherReadDirectory::Resolve>(
+            server, siblings.gather_directory);
         worker_pool->Register<&EngramCoordinator::EngramControl>(
             server, siblings.engram_coordinator);
     } else {
+        server.register_handler<&store::GatherReadDirectory::Publish,
+                                &store::GatherReadDirectory::Resolve>(
+            &siblings.gather_directory);
         server.register_handler<&EngramCoordinator::EngramControl>(
             &siblings.engram_coordinator);
     }

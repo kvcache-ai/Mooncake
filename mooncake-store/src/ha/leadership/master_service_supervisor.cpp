@@ -17,6 +17,7 @@
 #include "config/rpc_protocol_config.h"
 #include "ha/leadership/leader_coordinator_factory.h"
 #include "ha/leadership/leader_label_reconciler.h"
+#include "ha/leadership/leadership_lease.h"
 #include "ha/kv/ha_kv_backend_factory.h"
 #include "ha/oplog/oplog_batch_storage.h"
 #include "ha/oplog/oplog_test_failpoint.h"
@@ -732,6 +733,12 @@ int RunSupervisorLoop(const HABackendSpec& spec,
 
         mooncake::WrappedMasterServiceConfig wrapped_config(
             config, leadership_session->view.view_version);
+        wrapped_config.leadership_lease = leadership_session->lease;
+        auto invalidate_lease = [&]() {
+            if (leadership_session->lease) {
+                leadership_session->lease->Invalidate();
+            }
+        };
         // The serving primary handles heartbeats/unmounts, so forward the
         // metadata cleanup config here like the non-HA path does.
         // Keep the gate alive until after the service is destroyed because the
@@ -756,6 +763,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                 // release the last service owner. A terminal writer callback
                 // captures wrapped_master_service by reference.
                 serving_state.RequestShutdown([] {});
+                invalidate_lease();
                 wrapped_master_service->RequestStopBatchOpLogPruningWorker();
                 worker_pool.reset();
                 StopLeadershipMonitor(monitor);
@@ -777,6 +785,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                               term_lease);  // Does not return.
             }
             serving_state.RequestShutdown([] {});
+            invalidate_lease();
             wrapped_master_service->RequestStopBatchOpLogPruningWorker();
             worker_pool.reset();
             wrapped_master_service->StopBatchOpLogPruningWorker();
@@ -786,6 +795,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         wrapped_master_service->SetBatchOpLogTerminalCallback(
             [&](const OrderedOpLogWriterTerminalState& state) {
                 serving_state.RequestShutdown([&]() {
+                    invalidate_lease();
                     LOG(ERROR) << "Batch OpLog writer terminal: "
                                << toString(state.error);
                     DeactivateServingState(admin_server, label_reconciler);
@@ -915,7 +925,8 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         worker_pool = std::make_unique<RpcWorkerPool>(
             config.handler_worker_thread_num != 0
                 ? config.handler_worker_thread_num
-                : config.rpc_thread_num);
+                : config.rpc_thread_num,
+            leadership_session->lease);
         mooncake::RegisterRpcService(server, *wrapped_master_service,
                                      worker_pool.get());
         mooncake::RegisterSiblingRpcServices(server, sibling_services,
@@ -924,8 +935,9 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         auto leadership_monitor = leader_coordinator.StartLeadershipMonitor(
             *leadership_session,
             [&server, &admin_server, &serving_state, &label_reconciler,
-             &wrapped_master_service](auto reason) {
+             &wrapped_master_service, &invalidate_lease](auto reason) {
                 serving_state.RequestShutdown([&]() {
+                    invalidate_lease();
                     admin_server.SetServiceAvailable(false);
                     label_reconciler.SetLeader(false);
                     SetRuntimeState(admin_server, MasterRuntimeState::kStandby);
@@ -960,6 +972,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
 
         ServingShutdownTrigger shutdown_trigger(shutdown_requested, [&]() {
             serving_state.RequestShutdown([&]() {
+                invalidate_lease();
                 admin_server.SetServiceAvailable(false);
                 label_reconciler.SetLeader(false);
                 SetRuntimeState(admin_server, MasterRuntimeState::kStandby);
@@ -972,7 +985,9 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         std::optional<async_simple::Future<coro_rpc::err_code>> ec;
         TestFailPoint::Wait("supervisor_before_serve_start");
         serving_state.RunIfActive([&]() {
-            if (!ShutdownObserved(shutdown_requested)) {
+            if (!ShutdownObserved(shutdown_requested) &&
+                (!leadership_session->lease ||
+                 leadership_session->lease->Valid())) {
                 ec.emplace(server.async_start());
             }
         });
@@ -1018,8 +1033,14 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                 leader_coordinator.PublishServiceReady(*leadership_session);
             if (publish_ready_err == ErrorCode::OK) {
                 TestFailPoint::Wait("supervisor_before_serve_activation");
+                bool lease_expired_before_activation = false;
                 serving_state.RunIfActive([&]() {
                     if (ShutdownObserved(shutdown_requested)) {
+                        return;
+                    }
+                    if (leadership_session->lease &&
+                        !leadership_session->lease->Valid()) {
+                        lease_expired_before_activation = true;
                         return;
                     }
                     ActivateServingState(admin_server, wrapped_master_service,
@@ -1030,8 +1051,20 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                     promotion_ctx->objects.clear();
                     promotion_ctx->segments.clear();
                 });
+                if (lease_expired_before_activation) {
+                    serving_state.RequestShutdown([&]() {
+                        invalidate_lease();
+                        DeactivateServingState(admin_server, label_reconciler);
+                        SetRuntimeState(admin_server,
+                                        MasterRuntimeState::kStandby);
+                        wrapped_master_service
+                            ->RequestStopBatchOpLogPruningWorker();
+                        server.stop();
+                    });
+                }
             } else {
                 serving_state.RequestShutdown([&]() {
+                    invalidate_lease();
                     DeactivateServingState(admin_server, label_reconciler);
                     server.stop();
                 });

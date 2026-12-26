@@ -10,6 +10,7 @@
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
 
 #include "embedded_master.h"
+#include "ha/leadership/leadership_lease.h"
 #include "master_client.h"
 #include "master_config.h"
 #include "master_rpc_contract.h"
@@ -237,6 +238,70 @@ TEST(MasterRpcContractAndSiblingsTest,
     }
 
     master.Stop();
+}
+
+TEST(MasterRpcContractAndSiblingsTest,
+     ExpiredLeadershipLeaseFencesMasterAndSiblingRpcs) {
+    auto lease = std::make_shared<ha::LeadershipLease>();
+    lease->Confirm(ha::LeadershipLease::Clock::now(), std::chrono::seconds(60));
+
+    WrappedMasterServiceConfig config;
+    config.default_kv_lease_ttl = 0;
+    config.enable_metric_reporting = false;
+    config.leadership_lease = lease;
+    WrappedMasterService service(config);
+    service.MarkReadyForServing();
+    service.ActivateServing();
+
+    SiblingRpcServices siblings;
+    RpcWorkerPool worker_pool(2, lease);
+    coro_rpc::coro_rpc_server server(2, /*port=*/0, "127.0.0.1",
+                                     std::chrono::seconds(0), true);
+    RegisterRpcService(server, service, &worker_pool);
+    RegisterSiblingRpcServices(server, siblings, &worker_pool);
+    auto started = server.async_start();
+    ASSERT_FALSE(started.hasResult());
+    const std::string address = "127.0.0.1:" + std::to_string(server.port());
+
+    MasterClient client(generate_uuid());
+    ASSERT_EQ(client.Connect(address), ErrorCode::OK);
+    ASSERT_TRUE(client.Ping().has_value());
+    ASSERT_TRUE(client.ExistKey("k1").has_value());
+    ASSERT_TRUE(client.PublishGatherEndpoint("owner-f", "127.0.0.1:9300", false)
+                    .has_value());
+    ASSERT_TRUE(
+        client.EngramControl(MakeEngramJoin("node-f", "inc-f")).has_value());
+
+    lease->Invalidate();
+
+    EXPECT_EQ(client.Connect(address), ErrorCode::RPC_FAIL);
+    auto ping = client.Ping();
+    ASSERT_FALSE(ping.has_value());
+    EXPECT_EQ(ping.error(), ErrorCode::RPC_FAIL);
+    auto exist = client.ExistKey("k1");
+    ASSERT_FALSE(exist.has_value());
+    EXPECT_EQ(exist.error(), ErrorCode::RPC_FAIL);
+    ReplicateConfig rep_cfg;
+    auto put_start = client.PutStart("k1", {64}, rep_cfg);
+    ASSERT_FALSE(put_start.has_value());
+    EXPECT_EQ(put_start.error(), ErrorCode::RPC_FAIL);
+    auto remove_all = client.RemoveAll();
+    ASSERT_FALSE(remove_all.has_value());
+    EXPECT_EQ(remove_all.error(), ErrorCode::RPC_FAIL);
+    auto publish =
+        client.PublishGatherEndpoint("owner-f", "127.0.0.1:9301", false);
+    ASSERT_FALSE(publish.has_value());
+    EXPECT_EQ(publish.error(), ErrorCode::RPC_FAIL);
+    auto engram = client.EngramControl(MakeEngramJoin("node-f", "inc-f"));
+    ASSERT_FALSE(engram.has_value());
+    EXPECT_EQ(engram.error(), ErrorCode::RPC_FAIL);
+
+    // PutStart must not have mutated service state.
+    auto direct_exist = service.ExistKey("k1");
+    ASSERT_TRUE(direct_exist.has_value());
+    EXPECT_FALSE(direct_exist.value());
+
+    server.stop();
 }
 
 }  // namespace

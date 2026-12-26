@@ -68,6 +68,7 @@ class EtcdLeaderCoordinator final : public LeaderCoordinator {
     std::thread keepalive_thread_;
     OwnerToken keepalive_owner_token_;
     EtcdLeaseId keepalive_lease_id_ = 0;
+    std::shared_ptr<LeadershipLease> keepalive_lease_;
     bool keepalive_stopped_ = false;
     bool keepalive_shutdown_requested_ = false;
     ErrorCode keepalive_result_ = ErrorCode::OK;

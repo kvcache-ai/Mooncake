@@ -412,6 +412,10 @@ MasterAdminServer::RuntimeSnapshot MasterAdminServer::SnapshotState() const {
     if (state_provider) {
         snapshot.state = state_provider();
     }
+    if (snapshot.service_available && snapshot.service &&
+        !snapshot.service->HasValidLeadershipLease()) {
+        snapshot.service_available = false;
+    }
     return snapshot;
 }
 
