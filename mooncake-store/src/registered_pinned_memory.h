@@ -47,6 +47,8 @@ class RegisteredPinnedMemoryManager {
 
     static RegisteredPinnedMemoryManager& instance();
 
+    bool will_attempt_pin(size_t size) const;
+
     std::shared_ptr<RegisteredPinnedRegion> try_pin(void* addr, size_t size,
                                                     const std::string& owner);
 

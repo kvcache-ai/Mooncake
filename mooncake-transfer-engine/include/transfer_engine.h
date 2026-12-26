@@ -195,6 +195,10 @@ class TransferEngine {
                             bool remote_accessible = true,
                             bool update_metadata = true);
 
+    int registerLocalMemory(void* addr, size_t length,
+                            const std::string& location, bool remote_accessible,
+                            bool update_metadata, bool pre_populated);
+
     using OwnedBuffer = std::unique_ptr<void, void (*)(void*)>;
     // Takes ownership of an allocation after registerLocalMemory fails. Its
     // deleter runs immediately unless its base is still pending rollback.

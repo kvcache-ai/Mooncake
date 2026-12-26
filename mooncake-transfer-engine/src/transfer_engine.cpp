@@ -216,6 +216,15 @@ int TransferEngine::registerLocalMemory(void* addr, size_t length,
                                       update_metadata);
 }
 
+int TransferEngine::registerLocalMemory(void* addr, size_t length,
+                                        const std::string& location,
+                                        bool remote_accessible,
+                                        bool update_metadata,
+                                        bool pre_populated) {
+    return impl_->registerLocalMemory(addr, length, location, remote_accessible,
+                                      update_metadata, pre_populated);
+}
+
 int TransferEngine::unregisterLocalMemory(void* addr, bool update_metadata) {
     return impl_->unregisterLocalMemory(addr, update_metadata);
 }
@@ -928,7 +937,17 @@ int TransferEngine::registerLocalMemory(void* addr, size_t length,
                                         const std::string& location,
                                         bool remote_accessible,
                                         bool update_metadata) {
+    return registerLocalMemory(addr, length, location, remote_accessible,
+                               update_metadata, false);
+}
+
+int TransferEngine::registerLocalMemory(void* addr, size_t length,
+                                        const std::string& location,
+                                        bool remote_accessible,
+                                        bool update_metadata,
+                                        bool pre_populated) {
     if (use_tent_) {
+        (void)pre_populated;
         mooncake::tent::MemoryOptions option;
         option.perm = remote_accessible ? mooncake::tent::kGlobalReadWrite
                                         : mooncake::tent::kLocalReadWrite;
@@ -938,7 +957,8 @@ int TransferEngine::registerLocalMemory(void* addr, size_t length,
         return tentToClassicError(status.code());
     } else
         return impl_->registerLocalMemory(addr, length, location,
-                                          remote_accessible, update_metadata);
+                                          remote_accessible, update_metadata,
+                                          pre_populated);
 }
 
 int TransferEngine::unregisterLocalMemory(void* addr, bool update_metadata) {

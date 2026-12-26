@@ -87,6 +87,15 @@ RegisteredPinnedMemoryManager::RegisteredPinnedMemoryManager(
 #endif
 }
 
+bool RegisteredPinnedMemoryManager::will_attempt_pin(size_t size) const {
+    if (size == 0 || limit_bytes_ == 0 || !pin_ops_.register_region ||
+        !pin_ops_.unregister_region) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    return size <= limit_bytes_ && pinned_bytes_ <= limit_bytes_ - size;
+}
+
 std::shared_ptr<RegisteredPinnedRegion> RegisteredPinnedMemoryManager::try_pin(
     void* addr, size_t size, const std::string& owner) {
     if (!addr || size == 0 || limit_bytes_ == 0) return nullptr;

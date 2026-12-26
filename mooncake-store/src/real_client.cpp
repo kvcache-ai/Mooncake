@@ -118,6 +118,21 @@ bool IsHostStoreSegmentProtocol(const std::string &protocol) {
            protocol == "efa" || protocol == "cxi" || protocol == "rpc_only";
 }
 
+#if !defined(USE_VRAM_SEGMENT)
+bool HasCudaDevice() {
+#ifdef USE_CUDA
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    return device_count > 0;
+#else
+    return false;
+#endif
+}
+#endif
+
 #ifdef USE_ASCEND_DIRECT
 // Split standalone store capacity across NPUs: cap each mount at total/n.
 size_t AgentModeStoreChunkCap(size_t total_size) {
@@ -1451,6 +1466,19 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
 
         const bool parallel_hugetlb_population =
             (protocol == "rdma" || protocol == "efa") && use_hugepage_;
+#if !defined(USE_VRAM_SEGMENT)
+        const bool transport_will_pin =
+            global_segment_size > 0 &&
+            (client_->HasClassicTransport("rdma") ||
+             client_->HasClassicTransport("rdma_twosided"));
+        std::optional<bool> cuda_device_available;
+        auto has_cuda_device_cached = [&]() {
+            if (!cuda_device_available.has_value()) {
+                cuda_device_available = HasCudaDevice();
+            }
+            return *cuda_device_available;
+        };
+#endif
 
         while (global_segment_size > 0) {
             size_t segment_size = GetNextSegmentSize(
@@ -1616,9 +1644,11 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
 #endif
             }
 
-            // Populate HugeTLB pages in parallel immediately before transfer-
-            // engine registration. NUMA mappings use node-local workers for
-            // each mbind region; direct mappings use the generic worker pool.
+            // Populate pages in parallel immediately before CUDA/RDMA
+            // registration. HugeTLB mappings use dedicated hugepage workers;
+            // large unpopulated anonymous host mappings use MADV_POPULATE_WRITE
+            // when CUDA pinning or classic RDMA registration will pin them.
+            bool pre_populated = false;
             if (parallel_hugetlb_population) {
                 if (!seg_numa_nodes.empty()) {
                     populate_hugetlb_numa_mapping(ptr, mapped_size,
@@ -1627,11 +1657,34 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                     populate_hugetlb_mapping(ptr, mapped_size);
                 }
             }
+#if !defined(USE_VRAM_SEGMENT)
+            else if (!egm_config.enabled && !use_hugepage_ &&
+                     IsHostStoreSegmentProtocol(this->protocol) &&
+                     mapped_size >= 64ULL * 1024 * 1024 &&
+                     (transport_will_pin ||
+                      (RegisteredPinnedMemoryManager::instance()
+                           .will_attempt_pin(mapped_size) &&
+                       has_cuda_device_cached()))) {
+                pre_populated = populate_host_memory_parallel(ptr, mapped_size);
+            }
+#endif
 
             auto pinned_region =
                 TryPinStoreSegment(ptr, mapped_size, this->protocol, "setup");
-            auto mount_result =
-                client_->MountSegment(ptr, mount_size, protocol, seg_location);
+#if !defined(USE_VRAM_SEGMENT)
+            const bool hugetlb_populated =
+                !egm_config.enabled && use_hugepage_ &&
+                IsHostStoreSegmentProtocol(this->protocol) &&
+                (seg_numa_nodes.empty() || parallel_hugetlb_population);
+            const bool segment_pre_populated = pre_populated ||
+                                               (pinned_region != nullptr) ||
+                                               hugetlb_populated;
+#else
+            (void)pre_populated;
+            const bool segment_pre_populated = false;
+#endif
+            auto mount_result = client_->MountSegment(
+                ptr, mount_size, protocol, seg_location, segment_pre_populated);
             if (!mount_result.has_value()) {
                 if (!ReleasePinnedRegionForFree(pinned_region,
                                                 "Store setup segment")) {
@@ -2626,6 +2679,18 @@ int RealClient::allocateAndMountSegment(
     size_t remaining = aligned_total_size;
     std::vector<std::string> mounted_ids;
     std::vector<AllocatedSegmentRecord> allocated_records;
+#if !defined(USE_VRAM_SEGMENT)
+    const bool transport_will_pin =
+        client_->HasClassicTransport("rdma") ||
+        client_->HasClassicTransport("rdma_twosided");
+    std::optional<bool> cuda_device_available;
+    auto has_cuda_device_cached = [&]() {
+        if (!cuda_device_available.has_value()) {
+            cuda_device_available = HasCudaDevice();
+        }
+        return *cuda_device_available;
+    };
+#endif
 
     while (remaining > 0) {
         size_t chunk_size =
@@ -2641,10 +2706,27 @@ int RealClient::allocateAndMountSegment(
             break;
         }
 
+#if !defined(USE_VRAM_SEGMENT)
+        bool pre_populated = false;
+        if (IsHostStoreSegmentProtocol(protocol) &&
+            chunk_size >= 64ULL * 1024 * 1024 &&
+            (transport_will_pin ||
+             (RegisteredPinnedMemoryManager::instance().will_attempt_pin(
+                  chunk_size) &&
+              has_cuda_device_cached()))) {
+            pre_populated = populate_host_memory_parallel(ptr, chunk_size);
+        }
+#endif
         auto pinned_region =
             TryPinStoreSegment(ptr, chunk_size, protocol, "allocated");
-        auto result =
-            client_->MountSegmentAndGetId(ptr, chunk_size, protocol, location);
+#if !defined(USE_VRAM_SEGMENT)
+        const bool segment_pre_populated =
+            pre_populated || (pinned_region != nullptr);
+#else
+        const bool segment_pre_populated = false;
+#endif
+        auto result = client_->MountSegmentAndGetId(
+            ptr, chunk_size, protocol, location, segment_pre_populated);
         if (!result.has_value()) {
             LOG(ERROR) << "MountSegmentAndGetId failed";
             if (ReleasePinnedRegionForFree(pinned_region,

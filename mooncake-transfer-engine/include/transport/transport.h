@@ -1063,6 +1063,16 @@ class Transport {
         const std::vector<void *> &addr_list) = 0;
 
     virtual const char *getName() const = 0;
+
+    virtual int registerLocalMemoryPrePopulated(void *addr, size_t length,
+                                                const std::string &location,
+                                                bool remote_accessible,
+                                                bool update_metadata,
+                                                bool pre_populated) {
+        (void)pre_populated;
+        return registerLocalMemory(addr, length, location, remote_accessible,
+                                   update_metadata);
+    }
 };
 
 inline bool Transport::isSliceCancelled(const Slice *slice) {

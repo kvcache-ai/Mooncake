@@ -63,6 +63,13 @@ void populate_hugetlb_mapping(void* ptr, size_t total_size);
 void populate_hugetlb_numa_mapping(void* ptr, size_t total_size,
                                    const std::vector<int>& numa_nodes);
 
+// Populate writable anonymous host pages in parallel before CUDA/RDMA
+// registration. Uses chunked 64 MiB MADV_POPULATE_WRITE across up to
+// min(available_cpus, 8) threads, falling back to non-destructive page-stride
+// atomic writes when MADV_POPULATE_WRITE is unavailable. Only whole pages
+// strictly inside [ptr, ptr + total_size) are populated.
+bool populate_host_memory_parallel(void* ptr, size_t total_size) noexcept;
+
 void* allocate_buffer_mmap_memory(size_t total_size, size_t alignment);
 
 void* allocate_buffer_mmap_memory(size_t total_size, size_t alignment,
