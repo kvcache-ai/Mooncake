@@ -148,6 +148,11 @@ class Workers {
     // lane's reclaim list instead.
     bool routeSetRemoval(WorkerContext& self, RdmaSlice* slice);
 
+    // Insert/erase a slice from `worker.inflight_slice_set` while keeping
+    // `slice->inflight_set_refs` synchronized with actual set membership.
+    void insertInflightSet(WorkerContext& worker, RdmaSlice* slice);
+    void eraseInflightSet(WorkerContext& worker, RdmaSlice* slice);
+
     // Take out the slices other lanes swept on this lane's behalf.
     void drainReclaimed(WorkerContext& worker);
 
@@ -411,21 +416,21 @@ class Workers {
                 return 0;
             }
 
-            void insert(RdmaSlice* key) {
-                if (!key) return;
+            bool insert(RdmaSlice* key) {
+                if (!key) return false;
                 if (slots_.empty()) {
                     slots_.assign(kInitialCapacity, nullptr);
                 } else {
                     const size_t mask = slots_.size() - 1;
                     size_t idx = hashPtr(key) & mask;
                     while (RdmaSlice* cur = slots_[idx]) {
-                        if (cur == key) return;
+                        if (cur == key) return false;
                         idx = (idx + 1) & mask;
                     }
                     if ((size_ + 1) * 10 < slots_.size() * 7) {
                         slots_[idx] = key;
                         ++size_;
-                        return;
+                        return true;
                     }
                     rehash(slots_.size() * 2);
                 }
@@ -434,6 +439,7 @@ class Workers {
                 while (slots_[idx] != nullptr) idx = (idx + 1) & mask;
                 slots_[idx] = key;
                 ++size_;
+                return true;
             }
 
             size_t erase(RdmaSlice* key) noexcept {
@@ -534,6 +540,7 @@ class Workers {
         InflightSliceSet inflight_slice_set;
         std::mutex reclaim_mutex;
         std::vector<RdmaSlice*> reclaimed;
+        std::atomic<bool> reclaim_pending{false};
         std::atomic<int64_t> inflight_slices = 0;
 
         std::mutex mutex;

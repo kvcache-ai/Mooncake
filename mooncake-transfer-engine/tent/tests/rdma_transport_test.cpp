@@ -353,6 +353,10 @@ class RdmaTransportTestPeer {
                                  bool bytes_moved = false) {
         workers.retireSweptSlice(self, slice, now_ns, nullptr, bytes_moved);
     }
+    static void insertInflightSet(Workers& workers, WorkerContext& worker,
+                                  RdmaSlice* slice) {
+        workers.insertInflightSet(worker, slice);
+    }
     static void drainReclaimed(Workers& workers, WorkerContext& worker) {
         workers.drainReclaimed(worker);
     }
@@ -361,6 +365,7 @@ class RdmaTransportTestPeer {
     static void clearReclaimed(WorkerContext& worker) {
         std::lock_guard<std::mutex> lock(worker.reclaim_mutex);
         worker.reclaimed.clear();
+        worker.reclaim_pending.store(false, std::memory_order_relaxed);
     }
     static bool dropUnpostableSlice(Workers& workers, WorkerContext& worker,
                                     RdmaSlice* slice) {
@@ -3826,7 +3831,7 @@ class RdmaWorkersTimeoutTest : public ::testing::Test {
         slice_->counted_lane = 0;  // as Workers::submit() marks it
         ASSERT_EQ(selector_->getInflightBytes(kDev), kLen);
 
-        ctx_.inflight_slice_set.insert(slice_);
+        RdmaTransportTestPeer::insertInflightSet(*workers_, ctx_, slice_);
         RdmaTransportTestPeer::setSliceTimeout(*workers_, 1'000'000);  // 1 ms
     }
 
@@ -4174,11 +4179,11 @@ TEST(RdmaWorkersOwnershipTest, SweepByAnotherLaneIsRoutedToTheOwner) {
     slice->source_dev_id = chosen;
     slice->charged_dev = chosen;
     RdmaTransportTestPeer::notePostedSlice(*workers, slice);
-    lane_b.inflight_slice_set.insert(slice);
+    RdmaTransportTestPeer::insertInflightSet(*workers, lane_b, slice);
     lane_b.inflight_slices.store(1);
     // Lane A still holds an entry from an earlier attempt of the same slice
     // (a retry moved it to lane B before A's set was drained).
-    lane_a.inflight_slice_set.insert(slice);
+    RdmaTransportTestPeer::insertInflightSet(*workers, lane_a, slice);
     ASSERT_EQ(selector->getInflightBytes(kDev), kLen);
     ASSERT_EQ(selector->getPostedBytes(kDev), kLen);
 
@@ -6112,6 +6117,45 @@ TEST_F(RdmaWorkersSharedQpTest, StaleSetEntryIsTakenOutByTheLaneHoldingIt) {
                                                 /*now_ns=*/2'000'000);
 
     EXPECT_TRUE(lane1.inflight_slice_set.empty());
+    EXPECT_EQ(slice->inflight_set_refs.load(), 0);
+}
+
+// asyncPostSend() runs before asyncPollCq() on each worker tick. If a lane
+// posts a retried or reused slice before draining its reclaimed list, the
+// subsequent drainReclaimed() in expireTimedOutSlices() would erase the newly
+// posted slice from inflight_slice_set (ABA). Draining reclaimed entries at
+// the start of asyncPostSend() prevents that stale removal.
+TEST_F(RdmaWorkersSharedQpTest,
+       PostSendDrainsReclaimedBeforeInsertingIntoInflightSet) {
+    auto* slice = postSlice(/*lane=*/1, /*enqueue_ts=*/0);
+    auto& lane1 = RdmaTransportTestPeer::workerContext(*workers_, 1);
+    ASSERT_EQ(lane1.inflight_slice_set.count(slice), 1u);
+    ASSERT_EQ(slice->inflight_set_refs.load(), 1);
+
+    // Lane 0 polls an error and schedules a retry, queueing slice on
+    // lane1.reclaimed while lane1.inflight_slice_set still holds it.
+    completeWith(slice, IBV_WC_RETRY_EXC_ERR);
+    ASSERT_EQ(lane1.inflight_slice_set.count(slice), 1u);
+    ASSERT_EQ(slice->inflight_set_refs.load(), 1);
+
+    // Lane 1 enters asyncPostSend(): it must drain reclaimed entries before
+    // any new markPosted() can insert the same address back into the set.
+    RdmaTransportTestPeer::postSend(*workers_, /*worker_id=*/1);
+    EXPECT_TRUE(lane1.inflight_slice_set.empty());
+    EXPECT_EQ(slice->inflight_set_refs.load(), 0);
+
+    // Re-post the same slice on lane 1 and run a non-expired sweep pass: the
+    // freshly posted entry must remain tracked and not be erased by a stale
+    // reclaimed record.
+    RdmaTransportTestPeer::markPosted(*workers_, lane1, slice, /*post_ts=*/10);
+    EXPECT_EQ(lane1.inflight_slice_set.count(slice), 1u);
+    EXPECT_EQ(slice->inflight_set_refs.load(), 1);
+
+    RdmaTransportTestPeer::setSliceTimeout(*workers_, 1'000'000);
+    RdmaTransportTestPeer::expireTimedOutSlices(*workers_, lane1,
+                                                /*now_ns=*/100);
+    EXPECT_EQ(lane1.inflight_slice_set.count(slice), 1u);
+    EXPECT_EQ(slice->inflight_set_refs.load(), 1);
 }
 
 // The other half of that window. While the slice waits on lane 0's queue for
@@ -6345,14 +6389,63 @@ TEST_F(RdmaSliceOrphanTest, AFreedBatchReturnsASettledSliceStraightAway) {
 }
 
 // The completion may never arrive -- destroying a queue pair clears the
-// completions naming it -- so a gone endpoint settles the orphan too.
+// completions naming it -- so a gone endpoint settles the completion side of
+// the orphan, and the slice is reaped once the lane that posted it also drops
+// its inflight_slice_set entry.
 TEST_F(RdmaSliceOrphanTest, AnOrphanIsReapedOnceItsEndpointIsGone) {
     auto* slice = postSlice(/*lane=*/0, /*enqueue_ts=*/0);
+    auto& lane0 = RdmaTransportTestPeer::workerContext(*workers_, 0);
     freeBatchHolding(slice);
     ASSERT_EQ(RdmaTransportTestPeer::orphanSliceCount(transport_), 1u);
 
     endpoint_.reset();
     ASSERT_TRUE(slice->ep_weak_ptr.expired());
+    // Endpoint teardown canceled the slice, but lane 0's inflight_slice_set
+    // still holds a raw pointer until lane 0 retires the terminal entry.
+    RdmaTransportTestPeer::reapOrphanSlices(transport_);
+    EXPECT_EQ(RdmaTransportTestPeer::orphanSliceCount(transport_), 1u);
+
+    RdmaTransportTestPeer::expireTimedOutSlices(*workers_, lane0,
+                                                /*now_ns=*/1'000'000);
+    EXPECT_TRUE(lane0.inflight_slice_set.empty());
+    EXPECT_EQ(slice->inflight_set_refs.load(), 0);
+    RdmaTransportTestPeer::reapOrphanSlices(transport_);
+    EXPECT_EQ(RdmaTransportTestPeer::orphanSliceCount(transport_), 0u);
+}
+
+// A cross-lane completion drops completions_owed to 0 while the posting lane's
+// inflight_slice_set still holds the slice until it drains reclaimed. The
+// batch free and orphan reaper must keep the slice alive until
+// inflight_set_refs also reaches 0.
+TEST_F(RdmaSliceOrphanTest,
+       CrossLaneCompletionHoldsSliceUntilOwningLaneDrainsSet) {
+    auto* slice = postSlice(/*lane=*/1, /*enqueue_ts=*/0);
+    auto& lane1 = RdmaTransportTestPeer::workerContext(*workers_, 1);
+    ASSERT_EQ(slice->completions_owed.load(), 1);
+    ASSERT_EQ(slice->inflight_set_refs.load(), 1);
+
+    // Lane 0 polls completion for lane 1's slice: completions_owed reaches 0,
+    // but lane 1 has not drained its reclaimed list yet.
+    completeWith(slice, IBV_WC_SUCCESS);
+    ASSERT_EQ(slice->word, COMPLETED);
+    ASSERT_EQ(slice->completions_owed.load(), 0);
+    ASSERT_EQ(slice->inflight_set_refs.load(), 1);
+    ASSERT_EQ(lane1.inflight_slice_set.count(slice), 1u);
+
+    // Freeing the sub-batch must retain the slice as an orphan rather than
+    // returning it to the slab while lane 1 still references it.
+    freeBatchHolding(slice);
+    EXPECT_EQ(RdmaTransportTestPeer::orphanSliceCount(transport_), 1u);
+
+    RdmaTransportTestPeer::reapOrphanSlices(transport_);
+    EXPECT_EQ(RdmaTransportTestPeer::orphanSliceCount(transport_), 1u);
+
+    // Once lane 1 drains reclaimed, its set entry is erased, inflight_set_refs
+    // drops to 0, and the orphan reaper can safely return the slice to slab.
+    RdmaTransportTestPeer::drainReclaimed(*workers_, lane1);
+    EXPECT_TRUE(lane1.inflight_slice_set.empty());
+    EXPECT_EQ(slice->inflight_set_refs.load(), 0);
+
     RdmaTransportTestPeer::reapOrphanSlices(transport_);
     EXPECT_EQ(RdmaTransportTestPeer::orphanSliceCount(transport_), 0u);
 }
@@ -6513,8 +6606,12 @@ TEST_F(RdmaSliceOrphanTest, AnUnsettledOrphanSurvivesRepeatedReaps) {
     ASSERT_EQ(RdmaTransportTestPeer::orphanSliceCount(transport_), 2u);
 
     // One of them gets its completion; the other is scanned three times and
-    // stays exactly once in the list.
+    // stays exactly once in the list. `settled` was posted on lane 1 and
+    // completed on lane 0, so lane 1 drains its reclaimed set entry before
+    // `settled` is safe to reap.
     completeWith(settled, IBV_WC_SUCCESS);
+    RdmaTransportTestPeer::drainReclaimed(
+        *workers_, RdmaTransportTestPeer::workerContext(*workers_, 1));
     for (int pass = 0; pass < 3; ++pass) {
         RdmaTransportTestPeer::reapOrphanSlices(transport_);
         ASSERT_EQ(RdmaTransportTestPeer::orphanSliceCount(transport_), 1u)
