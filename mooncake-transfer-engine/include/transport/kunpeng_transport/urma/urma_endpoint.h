@@ -194,7 +194,7 @@ class UrmaEndpoint : public UbEndPoint {
                           std::vector<uint32_t> peer_jetty_num_list,
                           std::string* reply_msg = nullptr);
 
-    int doSetupConnection(int qp_index, const std::string& peer_eid,
+    int doSetupConnection(int qp_index, const urma_eid_t& peer_eid,
                           uint32_t peer_jetty_num,
                           std::string* reply_msg = nullptr);
 
