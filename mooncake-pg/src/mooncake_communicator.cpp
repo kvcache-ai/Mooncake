@@ -87,6 +87,25 @@ loadCollectiveAlgorithmFromEnvironment() {
                                               : std::string_view("auto"));
 }
 
+PGResult<void> applyLocalSyncEnvironment(bool& enabled) {
+    const char* raw_value = std::getenv("MOONCAKE_PG_LOCAL_SYNC");
+    if (!raw_value) return {};
+
+    const std::string_view value(raw_value);
+    PG_VALIDATE_ARG(value == "on" || value == "off",
+                    "MOONCAKE_PG_LOCAL_SYNC must be 'on' or 'off'");
+    enabled = value == "on";
+    // Forced TCP v1 reports completion on socket submission. A local flag
+    // could overtake the payload before the receiver has applied it.
+    const char* tcp_proto = std::getenv("MC_TCP_PROTO");
+    if (enabled && tcp_proto && std::string_view(tcp_proto) == "1") {
+        LOG(WARNING) << "[PG] MC_TCP_PROTO=1 does not acknowledge writes; "
+                        "collective flags use Transfer Engine";
+        enabled = false;
+    }
+    return {};
+}
+
 #if defined(USE_CUDA)
 PGResult<void> applyNvlinkCopyEnvironment(bool& enabled, bool& nvlink_only) {
     const char* raw_value = std::getenv("MOONCAKE_PG_NVLINK_COPY");
@@ -676,6 +695,9 @@ PGResult<void> MooncakeCommunicator::initialize(
                     "rank");
     auto initial_rank_order = std::move(config.global_ranks);
 
+    bool local_sync_enabled = false;
+    PG_TRY(applyLocalSyncEnvironment(local_sync_enabled));
+
 #if defined(USE_CUDA)
     // Same-host peers store collective chunks straight into the receive
     // buffers through peer copies, by default only those reached over NVLink.
@@ -824,6 +846,13 @@ PGResult<void> MooncakeCommunicator::initialize(
         meta_->peerMappings = &peer_mappings_;
         meta_->peerReplacedAt = peer_mappings_.replacedAtHostPointer();
     }
+    if (local_sync_enabled) {
+        meta_->localSyncAllowsTeData =
+            context_.engine && context_.engine->isTcpOnly();
+        local_sync_ = std::make_unique<CollectiveLocalSync>();
+        local_sync_->initialize(rank_);
+        if (local_sync_->hasLocalInbox()) meta_->localSync = local_sync_.get();
+    }
     p2p_proxy_->bindMeta(meta_);
 
     // Active ranks will be filled by applyGroupState, so only allocate their
@@ -870,6 +899,8 @@ PGResult<void> MooncakeCommunicator::initialize(
         .p2p_ack_region = reinterpret_cast<uint64_t>(p2p_proxy_->ack_region()),
         .device_collective = std::move(device_group_endpoint),
         .collective_peer = peer_mappings_.localEndpoint(),
+        .collective_local_sync =
+            local_sync_ ? local_sync_->localEndpoint() : std::nullopt,
     };
 
 #if MOONCAKE_PG_HAS_COLLECTIVE_V2
@@ -973,6 +1004,9 @@ MooncakeCommunicator::~MooncakeCommunicator() {
     } catch (const std::exception& error) {
         LOG(ERROR) << "Mooncake communicator shutdown failed: " << error.what();
     }
+    // Shutdown could fail before the drain or time out during it. A worker
+    // still holding the table can poll and publish through its mappings.
+    if (meta_ && meta_->localSync) (void)local_sync_.release();
 }
 
 int MooncakeCommunicator::getSize() const {
@@ -1660,9 +1694,9 @@ PGResult<void> MooncakeCommunicator::shutdown() {
         has_hung_operation |= !p2p_proxy_->drainTasks();
     }
     // Phase 2: Drain collective tasks for this communicator.
-    if (worker_ && meta_) {
-        has_hung_operation |= !worker_->drainTasks(meta_.get());
-    }
+    const bool collectives_drained =
+        !worker_ || !meta_ || worker_->drainTasks(meta_.get());
+    has_hung_operation |= !collectives_drained;
     // Phase 3: Device synchronization.
     if (has_device_state && !has_hung_operation) cudaDeviceSynchronize();
 
@@ -1672,6 +1706,8 @@ PGResult<void> MooncakeCommunicator::shutdown() {
     // The device is idle, so no peer copy can still store through a mapping.
     // A hung operation might, so its mappings are leaked instead.
     if (!has_hung_operation) peer_mappings_.release();
+
+    if (collectives_drained && meta_) meta_->localSync = nullptr;
 
     if (!has_hung_operation && meta_) {
         for (size_t index = 0; index < 2; ++index) {
@@ -1997,6 +2033,14 @@ void MooncakeCommunicator::applyGroupState(
                             !previous_active_ranks[local_rank];
         }
         if (any_admitted) {
+            // Founders become active at registration, before publishing
+            // endpoints. Every later admission reuses run numbers, so new
+            // runs must ignore the founding inbox, even on surviving ranks.
+            const bool retire_local_sync =
+                mode != CollectiveExtensionState::Isolated;
+            if (meta_->localSync && retire_local_sync) {
+                local_sync_->retireAll();
+            }
             // A rank admitted here took no part in the runs before, and a peer
             // may still be reading some of them. It learns how many reads the
             // peer must reach first from the runs the peer had started when
@@ -2007,9 +2051,8 @@ void MooncakeCommunicator::applyGroupState(
                 reinterpret_cast<HalfSendSync*>(cpu_sync_send_region_[0])
                     ->readCounts;
             for (int half = 0; half < 2; ++half) {
-                admission_half_runs_[half] +=
-                    meta_->bufferHalfRuns[half].exchange(
-                        0, std::memory_order_relaxed);
+                admission_half_runs_[half] += resetBufferHalfRun(
+                    meta_->bufferHalfRuns[half], retire_local_sync);
                 std::atomic_ref<uint64_t>(counts.admissionHalfRuns[half])
                     .store(syncFlagWord(tag, admission_half_runs_[half]),
                            std::memory_order_release);
@@ -2020,6 +2063,8 @@ void MooncakeCommunicator::applyGroupState(
             }
         }
     }
+
+    if (meta_->localSync) local_sync_->updatePeers(view, rank_epochs);
 
     // The execution mode determines the effective active ranks consumed by
     // kernels. Isolated and Quiescing use a local-only mask; Normal follows the
@@ -2144,6 +2189,10 @@ void MooncakeCommunicator::applyRankStateUpdate(GlobalRank rank,
     PG_ASSERT(in_group_rank >= 0 && in_group_rank < meta_->maxGroupSize,
               "Bad in-group rank");
 
+    if (meta_->localSync && (state != RankState::Healthy ||
+                             rank_epoch != meta_->rankEpochs[rank])) {
+        local_sync_->invalidatePeer(in_group_rank);
+    }
     meta_->rankStates[rank] = state;
     meta_->rankEpochs[rank] = rank_epoch;
     meta_->maybeActivatable[in_group_rank] = activatable;
@@ -2153,6 +2202,7 @@ void MooncakeCommunicator::onPeerLinkReset(InGroupRank peer) {
     if (shutdown_requested_) return;
     if (p2p_proxy_) p2p_proxy_->resetPeerState(peer);
     if (peer >= 0 && peer < max_group_size_) {
+        if (meta_->localSync) local_sync_->invalidatePeer(peer);
         meta_->segmentIDs[peer] = static_cast<TransferMetadata::SegmentID>(-1);
     }
 }

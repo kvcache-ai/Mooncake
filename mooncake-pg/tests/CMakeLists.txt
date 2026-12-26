@@ -47,6 +47,30 @@ endif()
 include(GoogleTest)
 gtest_discover_tests(pg_tree_host_test)
 
+# The memfd helpers use glog. Keep standalone planning tests available
+# even on hosts without the logging library.
+if(MOONCAKE_PG_HOST_TESTS_ONLY)
+  include(${CMAKE_CURRENT_SOURCE_DIR}/../../mooncake-common/FindGLOG.cmake)
+endif()
+if(TARGET glog::glog)
+  add_executable(pg_local_sync_test pg_local_sync_test.cpp
+                                    ../src/collective_local_sync.cpp)
+  target_compile_features(pg_local_sync_test PRIVATE cxx_std_20)
+  target_include_directories(
+    pg_local_sync_test
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../mooncake-transfer-engine/include)
+  target_link_libraries(pg_local_sync_test PRIVATE gtest_main glog::glog)
+  if(TARGET yalantinglibs::yalantinglibs)
+    target_link_libraries(pg_local_sync_test
+                          PRIVATE yalantinglibs::yalantinglibs)
+  else()
+    target_include_directories(pg_local_sync_test SYSTEM
+                               PRIVATE ${MOONCAKE_PG_YLT_INCLUDE_DIR})
+  endif()
+  add_test(NAME pg_local_sync_test COMMAND pg_local_sync_test)
+endif()
+
 if(NOT MOONCAKE_PG_HOST_TESTS_ONLY AND USE_CUDA)
   add_executable(pg_tree_runtime_host_test tree_coordinator_test.cpp
                                            gpu_stream_capture_test.cpp)

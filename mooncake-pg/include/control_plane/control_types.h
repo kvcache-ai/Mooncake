@@ -199,6 +199,16 @@ struct CollectivePeerEndpoint {
     bool operator==(const CollectivePeerEndpoint&) const = default;
 };
 
+// A host worker's optional same-host inbox for collective sync flags.
+struct CollectiveLocalSyncEndpoint {
+    uint32_t version = 1;
+    uint64_t region_bytes = 0;
+    uint64_t instance_id = 0;
+    std::string handle;
+
+    bool operator==(const CollectiveLocalSyncEndpoint&) const = default;
+};
+
 // Group-level, per-(group_id, rank) buffer/sync/P2P addresses.
 struct GroupEndpointInfo {
     // Coordinator-assigned endpoint version.
@@ -223,6 +233,8 @@ struct GroupEndpointInfo {
     // would change struct_pack's wire type hash. compatible keeps the schema
     // of older builds, which decode it as absent.
     struct_pack::compatible<CollectivePeerEndpoint, 20261126> collective_peer;
+    struct_pack::compatible<CollectiveLocalSyncEndpoint, 20261226>
+        collective_local_sync;
 
     bool operator==(const GroupEndpointInfo&) const = default;
 };
