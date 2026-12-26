@@ -4620,9 +4620,17 @@ BucketStorageBackend::ReserveAndEvict(
     constexpr size_t kMaxThrottledPasses = 2;
     size_t throttled_passes = 0;
     std::unordered_set<int64_t> excluded;
+    int retry_disk = disk_hint;
     for (size_t pass = 0; pass < kMaxPasses; ++pass) {
-        auto prepared = PrepareEviction(required_size, write_keys, disk_hint,
+        auto prepared = PrepareEviction(required_size, write_keys, retry_disk,
                                         excluded, files);
+        if (!prepared && retry_disk != disk_hint &&
+            prepared.error() == ErrorCode::NO_AVAILABLE_DISK) {
+            // The original disk cannot fit this write. Resume round robin.
+            retry_disk = disk_hint;
+            prepared = PrepareEviction(required_size, write_keys, retry_disk,
+                                       excluded, files);
+        }
         if (!prepared) return tl::make_unexpected(prepared.error());
         PendingEviction pending = std::move(*prepared);
         if (pending.buckets.empty()) return pending;
@@ -4706,7 +4714,15 @@ BucketStorageBackend::ReserveAndEvict(
         retained.write_size = pending.write_size;
         retained.write_bucket_id = pending.write_bucket_id;
         RestorePreparedEviction(std::move(retained));
-        if (!approved.buckets.empty()) commit(approved);
+        if (!approved.buckets.empty()) {
+            commit(approved);
+            // Reuse the space just freed without taking another writer's turn.
+            if (disk_hint < 0 && disk_paths_.size() > 1) {
+                retry_disk = approved.disk_index;
+            }
+        } else {
+            retry_disk = disk_hint;
+        }
         if (failure != ErrorCode::OK) return tl::make_unexpected(failure);
 
         // Try another candidate once when the entire round was throttled.

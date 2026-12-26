@@ -8793,6 +8793,50 @@ int64_t DirectoryBytes(const std::string& dir) {
     return bytes;
 }
 
+void CheckFallbackAfterPartialEviction(const std::string& root,
+                                       int bucket_count, ErrorCode refusal) {
+    FileStorageConfig config;
+    config.storage_filepath = root + "/disk0";
+    auto opts = EvictReadBucketConfig();
+    opts.bucket_size_limit = 16 * 1024;
+    // Leave room for metadata, but a 12 KiB write still needs two victims.
+    opts.max_total_size = bucket_count * kEvictReadValueSize + 4 * 1024;
+    {
+        BucketStorageBackend first(config, opts);
+        ASSERT_TRUE(first.Init());
+        for (int i = 0; i < bucket_count; ++i) {
+            ASSERT_TRUE(OffloadEvictReadKey(first, i, nullptr));
+        }
+    }
+
+    config.storage_filepath += "," + root + "/disk1";
+    BucketStorageBackend backend(config, opts);
+    ASSERT_TRUE(backend.Init());
+    int rounds = 0;
+    backend.SetBucketEvictionHandler([&](const auto& keys, const auto& ends) {
+        std::vector<tl::expected<void, ErrorCode>> results(
+            ends.size(), tl::make_unexpected(refusal));
+        if (++rounds == 1) {
+            EXPECT_EQ(keys, (std::vector<std::string>{EvictReadKey(0),
+                                                      EvictReadKey(1)}));
+            results.at(0) = tl::expected<void, ErrorCode>{};
+        }
+        return results;
+    });
+
+    // Try disk0 once more after evicting 0, then use the empty disk1.
+    auto written = OffloadEvictReadKeys(
+        backend, {bucket_count, bucket_count + 1}, nullptr);
+    EXPECT_EQ(rounds, 2);
+    ASSERT_TRUE(written) << written.error();
+    EXPECT_TRUE(
+        fs::exists(root + "/disk1/" + std::to_string(*written) + ".bucket"));
+    EXPECT_EQ(LoadError(backend, 0), ErrorCode::INVALID_KEY);
+    EXPECT_TRUE(ReadsBack(backend, 1));
+    EXPECT_TRUE(ReadsBack(backend, bucket_count));
+    EXPECT_TRUE(ReadsBack(backend, bucket_count + 1));
+}
+
 }  // namespace
 
 TEST_F(StorageBackendTest, MultiDiskSplitAsciiList) {
@@ -8999,6 +9043,100 @@ TEST_F(StorageBackendTest, MultiDiskRoundRobinDoesNotStarveDisksUnderEviction) {
         EXPECT_LE(global_newest - newest[d], static_cast<int64_t>(kDisks))
             << "disk" << d << " stopped receiving recent writes (starvation)";
     }
+}
+
+TEST_F(StorageBackendTest, MultiDiskWriteReusesSpaceAfterPartialEviction) {
+    for (const int disks : {1, 2}) {
+        SCOPED_TRACE(::testing::Message() << "disks=" << disks);
+        const auto root = data_path + "/case" + std::to_string(disks);
+        FileStorageConfig config;
+        config.storage_filepath = root + "/disk0";
+        if (disks == 2) config.storage_filepath += "," + root + "/disk1";
+        auto opts = EvictReadBucketConfig();
+        opts.bucket_size_limit = 16 * 1024;
+        BucketStorageBackend backend(config, opts);
+        ASSERT_TRUE(backend.Init());
+
+        // Each 20 KiB quota fits three 6 KiB buckets. Round robin puts
+        // 0,1,2 on disk0 and (when present) 3,4,5 on disk1.
+        for (int i = 0; i < 3; ++i) {
+            for (int d = 0; d < disks; ++d) {
+                ASSERT_TRUE(OffloadEvictReadKey(backend, i + 3 * d, nullptr));
+            }
+        }
+        ASSERT_EQ(CountMetaFiles(root + "/disk0"), 3);
+        if (disks == 2) {
+            ASSERT_EQ(CountMetaFiles(root + "/disk1"), 3);
+        }
+
+        std::vector<std::vector<std::string>> rounds;
+        backend.SetBucketEvictionHandler(
+            [&](const auto& keys, const auto& ends) {
+                rounds.push_back(keys);
+                std::vector<tl::expected<void, ErrorCode>> results(ends.size());
+                // Only the single-key bucket holding 0 has a lease.
+                for (size_t i = 0; i < ends.size(); ++i) {
+                    if (keys.at(ends[i] - 1) == EvictReadKey(0)) {
+                        results[i] =
+                            tl::make_unexpected(ErrorCode::OBJECT_HAS_LEASE);
+                    }
+                }
+                return results;
+            });
+
+        // The incoming 12 KiB bucket needs two victims. After 1 is removed,
+        // evicting just 2 on disk0 suffices even when disk1 is available.
+        auto written = OffloadEvictReadKeys(backend, {6, 7}, nullptr);
+        ASSERT_TRUE(written);
+        EXPECT_EQ(rounds,
+                  (std::vector<std::vector<std::string>>{
+                      {EvictReadKey(0), EvictReadKey(1)}, {EvictReadKey(2)}}));
+        std::vector<int> evicted;
+        for (int i = 0; i < 3 * disks; ++i) {
+            auto exists = backend.IsExist(EvictReadKey(i));
+            ASSERT_TRUE(exists.has_value());
+            if (!*exists) {
+                evicted.push_back(i);
+            } else {
+                EXPECT_TRUE(ReadsBack(backend, i)) << i;
+            }
+        }
+        EXPECT_EQ(evicted, (std::vector<int>{1, 2}));
+        EXPECT_TRUE(ReadsBack(backend, 6));
+        EXPECT_TRUE(ReadsBack(backend, 7));
+        const auto file = "/" + std::to_string(*written) + ".bucket";
+        EXPECT_TRUE(fs::exists(root + "/disk0" + file))
+            << "New bucket on disk1: " << fs::exists(root + "/disk1" + file);
+        EXPECT_EQ(CountMetaFiles(root), 3 * disks - 2 + 1);
+
+        if (disks == 2) {
+            // The retry must not consume disk1's turn.
+            auto next = OffloadOneKey(backend, "next", 512);
+            ASSERT_TRUE(next);
+            EXPECT_TRUE(fs::exists(root + "/disk1/" + std::to_string(*next) +
+                                   ".bucket"));
+
+            // Back on disk0, even evicting {6,7} cannot fit 15 KiB next
+            // to the leased bucket. The write must fall back to disk1.
+            auto large = OffloadOneKey(backend, "large", 15 * 1024);
+            ASSERT_TRUE(large);
+            EXPECT_TRUE(fs::exists(root + "/disk1/" + std::to_string(*large) +
+                                   ".bucket"));
+            EXPECT_TRUE(ReadsBack(backend, 0));
+        }
+    }
+}
+
+TEST_F(StorageBackendTest, MultiDiskFallsBackAfterThrottledRetry) {
+    // Staying on disk0 would exhaust both fully throttled passes.
+    CheckFallbackAfterPartialEviction(data_path, 3,
+                                      ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+}
+
+TEST_F(StorageBackendTest, MultiDiskFallsBackAfterLeasedRetry) {
+    // Enough leased candidates to exhaust all 64 passes on disk0.
+    CheckFallbackAfterPartialEviction(data_path, 66,
+                                      ErrorCode::OBJECT_HAS_LEASE);
 }
 
 // Each disk enforces its own quota. A backend that evicted against a single
