@@ -118,6 +118,17 @@ bool IsHostStoreSegmentProtocol(const std::string &protocol) {
            protocol == "efa" || protocol == "cxi" || protocol == "rpc_only";
 }
 
+#ifdef USE_CUDA
+template <typename T>
+std::vector<T> PickSubset(const std::vector<T> &src,
+                          const std::vector<size_t> &idxs) {
+    std::vector<T> out;
+    out.reserve(idxs.size());
+    for (size_t idx : idxs) out.push_back(src[idx]);
+    return out;
+}
+#endif
+
 #ifdef USE_ASCEND_DIRECT
 // Split standalone store capacity across NPUs: cap each mount at total/n.
 size_t AgentModeStoreChunkCap(size_t total_size) {
@@ -312,6 +323,39 @@ std::vector<tl::expected<void, ErrorCode>> BatchWriteFromMultiBuffers(
     return ((*client).*write)(keys, batched_slices.value(), config, stager,
                               group_by_target);
 }
+
+#ifdef USE_CUDA
+std::vector<tl::expected<void, ErrorCode>> BatchWriteContiguousFromStaging(
+    const std::shared_ptr<Client> &client, const std::vector<std::string> &keys,
+    const std::vector<void *> &buffers, const std::vector<size_t> &sizes,
+    const ReplicateConfig &config, bool stage_nonlocal,
+    BatchWriteMethod write) {
+    if (!client) {
+        LOG(ERROR) << "Client is not initialized";
+        return std::vector<tl::expected<void, ErrorCode>>(
+            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    }
+    if (stage_nonlocal) {
+        // VMM staging already stages device memory into registered buffers;
+        // double-staging into ephemeral BufferHandles would break RDMA
+        // quarantine lifetime on TRANSFER_FAIL.
+        LOG(ERROR) << "stage_nonlocal is not supported for CUDA VMM-staged "
+                      "writes";
+        return std::vector<tl::expected<void, ErrorCode>>(
+            keys.size(), tl::unexpected(ErrorCode::NOT_SUPPORTED));
+    }
+    std::vector<std::vector<Slice>> batched_slices;
+    batched_slices.reserve(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        batched_slices.push_back(
+            std::vector<Slice>{Slice{buffers[i], sizes[i]}});
+    }
+    const bool group_by_target = GroupMultiBufferTransfers(
+        client->GetProtocol(), config.prefer_alloc_in_same_node);
+    return ((*client).*write)(keys, batched_slices, config,
+                              Client::WriteBufferStager{}, group_by_target);
+}
+#endif
 
 // Backing slot for RealClient::SetNofRuntimeFactoryForTesting.
 std::function<NofRuntime()> &NofRuntimeFactoryForTestingSlot() {
@@ -979,6 +1023,29 @@ RealClient::RealClient() : prefetcher_(std::make_unique<SsdPrefetcher>()) {
     // Initialize logging severity (leave as before)
     mooncake::init_ylt_log_level();
     use_hugepage_ = HugepageConfig::IsEnabledFromEnvironment();
+#ifdef USE_CUDA
+    vmm_staging_ = std::make_unique<device::CudaVmmStaging>(
+        device::CudaVmmStaging::Backend{
+            [this](void *buf, size_t sz) {
+                return register_buffer_native_locked(buf, sz);
+            },
+            [this](void *buf) { return unregister_buffer_native_locked(buf); },
+            [this](const std::vector<std::string> &k,
+                   const std::vector<void *> &b, const std::vector<size_t> &s,
+                   const ReplicateConfig &cfg) {
+                return batch_put_from_native(k, b, s, cfg);
+            },
+            [this](const std::vector<std::string> &k,
+                   const std::vector<void *> &b, const std::vector<size_t> &s) {
+                return batch_get_into_native(k, b, s);
+            },
+            [this](const std::vector<std::string> &k,
+                   const std::vector<void *> &b, const std::vector<size_t> &s,
+                   const ReplicateConfig &cfg) {
+                return batch_upsert_from_native(k, b, s, cfg);
+            }},
+        CudaVmmStagingConfig::FromEnvironment());
+#endif
 }
 
 RealClient::~RealClient() {
@@ -1126,6 +1193,21 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             return tl::unexpected(ErrorCode::INTERNAL_ERROR);
         }
     }
+    if (vmm_cleanup_failed_.load(std::memory_order_acquire)) {
+        LOG(ERROR) << "Cannot re-initialize: a previous teardown left "
+                      "quarantined CUDA VMM staging resources; create a "
+                      "new client instead";
+        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+    }
+#ifdef USE_CUDA
+    if (vmm_staging_ && !vmm_staging_->Reopen()) {
+        vmm_cleanup_failed_.store(true, std::memory_order_release);
+        LOG(ERROR) << "Cannot re-initialize: CUDA VMM staging refused reopen "
+                      "due to quarantined resources; create a new client "
+                      "instead";
+        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+    }
+#endif
     // Reset the teardown latch so this instance can be torn down again.
     closed_.store(false, std::memory_order_release);
     offload_rpc_drain_ = RpcDrainGuard{};
@@ -2065,6 +2147,15 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
     }
 
     ErrorCode cleanup_error = storage_shutdown_error_;
+#ifdef USE_CUDA
+    if (vmm_staging_ && !vmm_staging_->Shutdown()) {
+        vmm_cleanup_failed_.store(true, std::memory_order_release);
+        LOG(ERROR) << "CUDA VMM staging shutdown left quarantined resources";
+        if (cleanup_error == ErrorCode::OK) {
+            cleanup_error = ErrorCode::INTERNAL_ERROR;
+        }
+    }
+#endif
     if (client_) {
         if (!egm_segment_ptrs_.empty()) {
             for (auto it = egm_segment_ptrs_.rbegin();
@@ -5057,6 +5148,22 @@ tl::expected<void, ErrorCode> RealClient::register_buffer_internal(
         LOG(ERROR) << "Client is not initialized";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
+#ifdef USE_CUDA
+    if (vmm_staging_) return vmm_staging_->RegisterBuffer(buffer, size);
+#endif
+    try {
+        return register_buffer_native_locked(buffer, size);
+    } catch (...) {
+        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+    }
+}
+
+tl::expected<void, ErrorCode> RealClient::register_buffer_native_locked(
+    void *buffer, size_t size) {
+    if (!client_) {
+        LOG(ERROR) << "Client is not initialized";
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
 
     // Only a HugeTLB segment's base address is widened to the physical
     // segment. ShmHelper::allocate rounds the mapping up to hugepage
@@ -5091,43 +5198,130 @@ tl::expected<void, ErrorCode> RealClient::register_buffer_internal(
         }
     }
 
-    // Gather reads are owner-initiated WRITEs. Publish Store output buffers
-    // on supported classic transports; TE's registration defaults stay intact.
-    auto result = client_->RegisterLocalMemory(
-        buffer, registration_size, kWildcardLocation,
-        client_->SupportsGatherRead(), true);
-    // #3131: SPDK's RDMA transport keeps its own translation table, which TE
-    // registration does not cover. Register the same (possibly widened) range
-    // as TE; failure is non-fatal (same policy as the shm paths).
-    if (result && nof_runtime_.initiator) {
-        auto rc =
-            nof_runtime_.initiator->RegisterMemory(buffer, registration_size);
-        if (rc == ErrorCode::NOF_REGISTRATION_STUCK) {
-            // The failed page is terminally quarantined (never unregistered,
-            // never munmapped): the buffer must not be freed or remapped.
-            LOG(ERROR) << "NoF memory registration left unconfirmed "
-                          "translation state for buffer "
-                       << buffer << ", size " << registration_size
-                       << "; the affected NoF page is quarantined. Do not "
-                          "free or remap this buffer.";
-        } else if (rc != ErrorCode::OK) {
-            LOG(WARNING) << "NoF memory registration failed for buffer "
-                         << buffer << ", size " << registration_size << ": "
-                         << toString(rc)
-                         << "; buffer stays registered with the transfer "
-                            "engine, but NoF I/O to it will fail. Use "
-                            "hugepage-backed memory for NoF, or set "
-                            "MC_NOF_BACKEND=none if NoF is not intended.";
+    struct RegisteringGuard {
+        std::shared_mutex &mu;
+        std::unordered_set<void *> &set;
+        void *buf;
+        bool active = true;
+        ~RegisteringGuard() noexcept {
+            if (!active) return;
+            std::unique_lock<std::shared_mutex> lock(mu);
+            set.erase(buf);
         }
+    } reg_guard{registered_buffer_mutex_, registering_buffers_, buffer, true};
+
+    bool reg_attempted = false;
+    bool nof_registered = false;
+    bool nof_uncertain = false;
+    auto verify_te_unregistered = [&]() noexcept -> bool {
+        try {
+            auto &hook = TeUnregisterHookForTestingSlot();
+            auto unreg = hook ? hook(buffer)
+                              : client_->unregisterLocalMemory(buffer, true);
+            return unreg.has_value() ||
+                   unreg.error() == ErrorCode::NOT_REGISTERED;
+        } catch (...) {
+            return false;
+        }
+    };
+    auto rollback_native = [&]() noexcept -> bool {
+        bool ok = true;
+        if (reg_attempted && !verify_te_unregistered()) {
+            ok = false;
+        }
+        if (nof_uncertain) {
+            ok = false;
+        } else if (nof_registered && nof_runtime_.initiator) {
+            try {
+                if (nof_runtime_.initiator->UnregisterMemory(buffer) !=
+                    ErrorCode::OK) {
+                    ok = false;
+                }
+            } catch (...) {
+                ok = false;
+            }
+        }
+        return ok;
+    };
+
+    try {
+        // Gather reads are owner-initiated WRITEs. Publish Store output buffers
+        // on supported classic transports; TE's registration defaults stay
+        // intact.
+        reg_attempted = true;
+        auto result = client_->RegisterLocalMemory(
+            buffer, registration_size, kWildcardLocation,
+            client_->SupportsGatherRead(), true);
+        if (!result && result.error() != ErrorCode::INVALID_PARAMS &&
+            !verify_te_unregistered()) {
+            // TransferEngineImpl may log a failed partial rollback and still
+            // return the original registration error while leaving an MR live.
+            // Signal uncertain registration so callers quarantine the buffer.
+            LOG(ERROR) << "Native registration failed for " << buffer
+                       << " and rollback verification failed; MR state is "
+                       << "uncertain";
+            throw std::runtime_error(
+                "Uncertain native registration rollback state");
+        }
+        // #3131: SPDK's RDMA transport keeps its own translation table, which
+        // TE registration does not cover. Register the same (possibly widened)
+        // range as TE; failure is non-fatal (same policy as the shm paths).
+        if (result && nof_runtime_.initiator) {
+            nof_uncertain = true;
+            auto rc = nof_runtime_.initiator->RegisterMemory(buffer,
+                                                             registration_size);
+            if (rc == ErrorCode::OK) {
+                nof_uncertain = false;
+                nof_registered = true;
+            } else if (rc == ErrorCode::NOF_REGISTRATION_STUCK) {
+                // The failed page is terminally quarantined (never
+                // unregistered, never munmapped): the buffer must not be freed
+                // or remapped.
+                nof_registered = true;
+                LOG(ERROR) << "NoF memory registration left unconfirmed "
+                              "translation state for buffer "
+                           << buffer << ", size " << registration_size
+                           << "; the affected NoF page is quarantined. Do not "
+                              "free or remap this buffer.";
+            } else {
+                nof_uncertain = false;
+                LOG(WARNING)
+                    << "NoF memory registration failed for buffer " << buffer
+                    << ", size " << registration_size << ": " << toString(rc)
+                    << "; buffer stays registered with the transfer "
+                       "engine, but NoF I/O to it will fail. Use "
+                       "hugepage-backed memory for NoF, or set "
+                       "MC_NOF_BACKEND=none if NoF is not intended.";
+            }
+        }
+        {
+            std::unique_lock<std::shared_mutex> lock(registered_buffer_mutex_);
+            // Insert before erasing registering_buffers_ so an allocation
+            // failure triggers RegisteringGuard + rollback_native cleanly.
+            // The record keeps the logical size: writable-region resolution
+            // must not expose the physical segment beyond what the caller
+            // registered.
+            if (result) {
+                registered_buffer_sizes_.emplace(
+                    buffer, BufferRegistrationRecord{size});
+            }
+            registering_buffers_.erase(buffer);
+            reg_guard.active = false;
+        }
+        return result;
+    } catch (...) {
+        if (!rollback_native()) {
+            // Native MR state is uncertain (rollback failed or threw): rethrow
+            // so callers like CudaVmmStaging quarantine instead of freeing.
+            LOG(ERROR) << "Exception during native buffer registration for "
+                       << buffer << " and rollback failed; registration state "
+                       << "is uncertain";
+            throw;
+        }
+        LOG(ERROR) << "Exception during native buffer registration for "
+                   << buffer << "; rolled back native registration cleanly";
+        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
     }
-    {
-        std::unique_lock<std::shared_mutex> lock(registered_buffer_mutex_);
-        registering_buffers_.erase(buffer);
-        // The record keeps the logical size: writable-region resolution must
-        // not expose the physical segment beyond what the caller registered.
-        if (result) registered_buffer_sizes_[buffer] = {size};
-    }
-    return result;
 }
 
 int RealClient::register_buffer(void *buffer, size_t size) {
@@ -5137,6 +5331,20 @@ int RealClient::register_buffer(void *buffer, size_t size) {
 tl::expected<void, ErrorCode> RealClient::unregister_buffer_internal(
     void *buffer) {
     std::shared_lock lifetime_lock(teardown_mutex_);
+    if (!client_) {
+        LOG(ERROR) << "Client is not initialized";
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+#ifdef USE_CUDA
+    if (vmm_staging_) {
+        if (auto res = vmm_staging_->UnregisterBuffer(buffer)) return *res;
+    }
+#endif
+    return unregister_buffer_native_locked(buffer);
+}
+
+tl::expected<void, ErrorCode> RealClient::unregister_buffer_native_locked(
+    void *buffer) {
     if (!client_) {
         LOG(ERROR) << "Client is not initialized";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
@@ -5597,6 +5805,24 @@ tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
 tl::expected<int64_t, ErrorCode> RealClient::get_into_range_internal(
     const std::string &key, void *buffer, size_t dst_offset, size_t src_offset,
     size_t size, bool size_is_buffer_capacity, bool verify_checksum) {
+#ifdef USE_CUDA
+    if (client_ && vmm_staging_ && vmm_staging_->HasVmmBuffers() &&
+        dst_offset == 0 && src_offset == 0 && size_is_buffer_capacity &&
+        verify_checksum) {
+        void *bufs[1] = {buffer};
+        size_t szs[1] = {size};
+        std::vector<device::VmmKeySlices> ks = {{&key, bufs, szs, 1}};
+        auto staged = vmm_staging_->TryBatchGet(
+            ks, /*exact_size_match=*/false,
+            [&](const std::vector<size_t> &,
+                device::CudaVmmStaging::GetRes &out) {
+                auto nr = batch_get_into_native({key}, {buffer}, {size});
+                out[0] = nr.empty() ? tl::unexpected(ErrorCode::INTERNAL_ERROR)
+                                    : nr[0];
+            });
+        if (staged) return (*staged)[0];
+    }
+#endif
     auto metadata_result = resolve_ranged_read_metadata(key);
     if (!metadata_result) {
         if ((metadata_result.error() == ErrorCode::OBJECT_NOT_FOUND ||
@@ -5614,6 +5840,7 @@ tl::expected<int64_t, ErrorCode> RealClient::get_into_range_internal(
 
 int64_t RealClient::get_into(const std::string &key, void *buffer,
                              size_t size) {
+    std::shared_lock lifetime_lock(teardown_mutex_);
     auto result = execute_timed_operation<tl::expected<int64_t, ErrorCode>>(
         [&]() {
             return get_into_range_internal(key, buffer, 0, 0, size, true, true);
@@ -6228,6 +6455,7 @@ std::string RealClient::get_hostname() const { return local_hostname; }
 std::vector<int> RealClient::batch_put_from(
     const std::vector<std::string> &keys, const std::vector<void *> &buffers,
     const std::vector<size_t> &sizes, const ReplicateConfig &config) {
+    std::shared_lock lifetime_lock(teardown_mutex_);
     auto internal_results =
         execute_timed_operation<std::vector<tl::expected<void, ErrorCode>>>(
             [&]() {
@@ -6270,6 +6498,7 @@ RealClient::batch_put_from_dummy_helper(
     }
 #endif
 
+    std::shared_lock lifetime_lock(teardown_mutex_);
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
@@ -6304,6 +6533,44 @@ std::vector<tl::expected<void, ErrorCode>> RealClient::batch_put_from_internal(
 
     if (keys.size() != buffers.size() || keys.size() != sizes.size()) {
         LOG(ERROR) << "Mismatched sizes for keys, buffers, and sizes";
+        return std::vector<tl::expected<void, ErrorCode>>(
+            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    }
+    if (config.HasPerKeyHints() &&
+        !config.HasValidBatchPerKeyHints(keys.size())) {
+        return std::vector<tl::expected<void, ErrorCode>>(
+            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    }
+#ifdef USE_CUDA
+    if (vmm_staging_ && vmm_staging_->HasVmmBuffers()) {
+        std::vector<device::VmmKeySlices> ks(keys.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            ks[i] = {&keys[i], &buffers[i], &sizes[i], 1};
+        }
+        auto staged = vmm_staging_->TryBatchPut(
+            ks, config,
+            [&](const std::vector<size_t> &idxs,
+                device::CudaVmmStaging::PutRes &out) {
+                const ReplicateConfig sub_cfg = config.HasPerKeyHints()
+                                                    ? config.ForKeySubset(idxs)
+                                                    : config;
+                auto nr = batch_put_from_native(
+                    PickSubset(keys, idxs), PickSubset(buffers, idxs),
+                    PickSubset(sizes, idxs), sub_cfg);
+                for (size_t j = 0; j < idxs.size() && j < nr.size(); ++j)
+                    out[idxs[j]] = nr[j];
+            });
+        if (staged) return *staged;
+    }
+#endif
+    return batch_put_from_native(keys, buffers, sizes, config);
+}
+
+std::vector<tl::expected<void, ErrorCode>> RealClient::batch_put_from_native(
+    const std::vector<std::string> &keys, const std::vector<void *> &buffers,
+    const std::vector<size_t> &sizes, const ReplicateConfig &config) {
+    if (!client_) {
+        LOG(ERROR) << "Client is not initialized";
         return std::vector<tl::expected<void, ErrorCode>>(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
@@ -6349,11 +6616,29 @@ tl::expected<void, ErrorCode> RealClient::put_from_internal(
         LOG(ERROR) << "Client is not initialized";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
+    if (config.HasPerKeyHints() && !config.HasValidBatchPerKeyHints(1)) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
 
     if (size == 0) {
         LOG(WARNING) << "Attempting to put empty data for key: " << key;
         return {};
     }
+#ifdef USE_CUDA
+    if (vmm_staging_ && vmm_staging_->HasVmmBuffers()) {
+        void *bufs[1] = {buffer};
+        size_t szs[1] = {size};
+        std::vector<device::VmmKeySlices> ks = {{&key, bufs, szs, 1}};
+        auto staged = vmm_staging_->TryBatchPut(
+            ks, config,
+            [&](const std::vector<size_t> &,
+                device::CudaVmmStaging::PutRes &out) {
+                auto slices = split_into_slices(buffer, size);
+                out[0] = client_->Put(key, slices, config);
+            });
+        if (staged) return (*staged)[0];
+    }
+#endif
 
     // Create slices directly from the user buffer
     std::vector<mooncake::Slice> slices = split_into_slices(buffer, size);
@@ -6385,6 +6670,7 @@ int RealClient::put_from_direct(const std::string &key, void *buffer,
 
 int RealClient::put_from(const std::string &key, void *buffer, size_t size,
                          const ReplicateConfig &config) {
+    std::shared_lock lifetime_lock(teardown_mutex_);
     auto result = execute_timed_operation<tl::expected<void, ErrorCode>>(
         [&]() { return put_from_internal(key, buffer, size, config); },
         [](const auto &ret) { return ret.has_value(); },
@@ -6475,10 +6761,28 @@ tl::expected<void, ErrorCode> RealClient::upsert_from_internal(
         LOG(ERROR) << "Client is not initialized";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
+    if (config.HasPerKeyHints() && !config.HasValidBatchPerKeyHints(1)) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
     if (size == 0) {
         LOG(WARNING) << "Attempting to upsert empty data for key: " << key;
         return {};
     }
+#ifdef USE_CUDA
+    if (vmm_staging_ && vmm_staging_->HasVmmBuffers()) {
+        void *bufs[1] = {buffer};
+        size_t szs[1] = {size};
+        std::vector<device::VmmKeySlices> ks = {{&key, bufs, szs, 1}};
+        auto staged = vmm_staging_->TryBatchUpsert(
+            ks, config,
+            [&](const std::vector<size_t> &,
+                device::CudaVmmStaging::PutRes &out) {
+                auto slices = split_into_slices(buffer, size);
+                out[0] = client_->Upsert(key, slices, config);
+            });
+        if (staged) return (*staged)[0];
+    }
+#endif
 
     std::vector<mooncake::Slice> slices = split_into_slices(buffer, size);
 
@@ -6491,6 +6795,7 @@ tl::expected<void, ErrorCode> RealClient::upsert_from_internal(
 
 int RealClient::upsert_from(const std::string &key, void *buffer, size_t size,
                             const ReplicateConfig &config) {
+    std::shared_lock lifetime_lock(teardown_mutex_);
     auto result = execute_timed_operation<tl::expected<void, ErrorCode>>(
         [&]() { return upsert_from_internal(key, buffer, size, config); },
         [](const auto &ret) { return ret.has_value(); },
@@ -6521,7 +6826,44 @@ RealClient::batch_upsert_from_internal(const std::vector<std::string> &keys,
         return std::vector<tl::expected<void, ErrorCode>>(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
+    if (config.HasPerKeyHints() &&
+        !config.HasValidBatchPerKeyHints(keys.size())) {
+        return std::vector<tl::expected<void, ErrorCode>>(
+            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    }
+#ifdef USE_CUDA
+    if (vmm_staging_ && vmm_staging_->HasVmmBuffers()) {
+        std::vector<device::VmmKeySlices> ks(keys.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            ks[i] = {&keys[i], &buffers[i], &sizes[i], 1};
+        }
+        auto staged = vmm_staging_->TryBatchUpsert(
+            ks, config,
+            [&](const std::vector<size_t> &idxs,
+                device::CudaVmmStaging::PutRes &out) {
+                const ReplicateConfig sub_cfg = config.HasPerKeyHints()
+                                                    ? config.ForKeySubset(idxs)
+                                                    : config;
+                auto nr = batch_upsert_from_native(
+                    PickSubset(keys, idxs), PickSubset(buffers, idxs),
+                    PickSubset(sizes, idxs), sub_cfg);
+                for (size_t j = 0; j < idxs.size() && j < nr.size(); ++j)
+                    out[idxs[j]] = nr[j];
+            });
+        if (staged) return *staged;
+    }
+#endif
+    return batch_upsert_from_native(keys, buffers, sizes, config);
+}
 
+std::vector<tl::expected<void, ErrorCode>> RealClient::batch_upsert_from_native(
+    const std::vector<std::string> &keys, const std::vector<void *> &buffers,
+    const std::vector<size_t> &sizes, const ReplicateConfig &config) {
+    if (!client_) {
+        LOG(ERROR) << "Client is not initialized";
+        return std::vector<tl::expected<void, ErrorCode>>(
+            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    }
     std::vector<std::vector<mooncake::Slice>> ordered_batched_slices;
     ordered_batched_slices.reserve(keys.size());
 
@@ -6536,6 +6878,7 @@ RealClient::batch_upsert_from_internal(const std::vector<std::string> &keys,
 std::vector<int> RealClient::batch_upsert_from(
     const std::vector<std::string> &keys, const std::vector<void *> &buffers,
     const std::vector<size_t> &sizes, const ReplicateConfig &config) {
+    std::shared_lock lifetime_lock(teardown_mutex_);
     auto internal_results =
         execute_timed_operation<std::vector<tl::expected<void, ErrorCode>>>(
             [&]() {
@@ -6563,6 +6906,7 @@ std::vector<int> RealClient::batch_upsert_from(
 tl::expected<void, ErrorCode> RealClient::upsert_from_dummy_helper(
     const std::string &key, uint64_t dummy_buffer, size_t size,
     const ReplicateConfig &config, const UUID &client_id) {
+    std::shared_lock lifetime_lock(teardown_mutex_);
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
@@ -6590,6 +6934,7 @@ RealClient::batch_upsert_from_dummy_helper(
     const std::vector<uint64_t> &dummy_buffers,
     const std::vector<size_t> &sizes, const ReplicateConfig &config,
     const UUID &client_id) {
+    std::shared_lock lifetime_lock(teardown_mutex_);
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
@@ -6817,6 +7162,7 @@ int RealClient::upsert_batch(const std::vector<std::string> &keys,
 std::vector<int64_t> RealClient::batch_get_into(
     const std::vector<std::string> &keys, const std::vector<void *> &buffers,
     const std::vector<size_t> &sizes) {
+    std::shared_lock lifetime_lock(teardown_mutex_);
     auto internal_results =
         execute_timed_operation<std::vector<tl::expected<int64_t, ErrorCode>>>(
             [&]() { return batch_get_into_internal(keys, buffers, sizes); },
@@ -6847,8 +7193,11 @@ RealClient::batch_get_into_dummy_helper(
     const std::vector<uint64_t> &dummy_buffers,
     const std::vector<size_t> &sizes, int32_t device_id,
     const UUID &client_id) {
-    // Hold shared_lock for the entire operation to prevent SHM from being
-    // unmapped while batch_get_into_internal is using the translated buffers.
+    // Hold teardown_mutex_ before dummy_client_mutex_ (strict lock order) for
+    // the entire operation to prevent teardown or SHM unmap while
+    // batch_get_into_internal is using the translated buffers.
+    auto lifetime_lock =
+        std::make_shared<std::shared_lock<std::shared_mutex>>(teardown_mutex_);
     auto lock = std::make_shared<std::shared_lock<std::shared_mutex>>(
         dummy_client_mutex_);
     auto it = shm_contexts_.find(client_id);
@@ -6878,6 +7227,7 @@ RealClient::batch_get_into_dummy_helper(
         std::vector<std::string> keys;
         std::vector<size_t> sizes;
         std::vector<void *> buffers;
+        std::shared_ptr<std::shared_lock<std::shared_mutex>> lifetime_lock;
         std::shared_ptr<std::shared_lock<std::shared_mutex>> lock;
         int32_t device_id;
     };
@@ -6885,6 +7235,7 @@ RealClient::batch_get_into_dummy_helper(
     state->keys = keys;
     state->sizes = sizes;
     state->buffers = std::move(buffers_result.value());
+    state->lifetime_lock = std::move(lifetime_lock);
     state->lock = std::move(lock);
     state->device_id = device_id;
 
@@ -6920,6 +7271,7 @@ RealClient::WithMappedDummyMultiBuffers(
 #else
     (void)device_id;
 #endif
+    std::shared_lock lifetime_lock(teardown_mutex_);
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
     if (!client_) {
         LOG(ERROR) << "Client is not initialized";
@@ -7014,6 +7366,7 @@ std::vector<tl::expected<void, ErrorCode>>
 RealClient::batch_write_from_cuda_ipc_dummy_helper(
     const std::vector<CudaIpcWriteRequest> &requests,
     const ReplicateConfig &config, const UUID &client_id, bool is_upsert) {
+    std::shared_lock lifetime_lock(teardown_mutex_);
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
@@ -7086,6 +7439,7 @@ RealClient::batch_write_from_cuda_ipc_dummy_helper(
 std::vector<tl::expected<int64_t, ErrorCode>>
 RealClient::batch_get_into_cuda_ipc_dummy_helper(
     const std::vector<CudaIpcReadRequest> &requests, const UUID &client_id) {
+    std::shared_lock lifetime_lock(teardown_mutex_);
     {
         std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
         if (shm_contexts_.find(client_id) == shm_contexts_.end()) {
@@ -7149,6 +7503,7 @@ tl::expected<int64_t, ErrorCode> RealClient::get_into_range_shm_helper(
     const std::string &key, uint64_t dummy_buffer, size_t dst_offset,
     size_t src_offset, size_t size, bool size_is_buffer_capacity,
     bool verify_checksum, const UUID &client_id) {
+    std::shared_lock lifetime_lock(teardown_mutex_);
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
@@ -7279,7 +7634,36 @@ RealClient::batch_get_into_internal(const std::vector<std::string> &keys,
     if (keys.empty()) {
         return {};
     }
+#ifdef USE_CUDA
+    if (vmm_staging_ && vmm_staging_->HasVmmBuffers()) {
+        std::vector<device::VmmKeySlices> ks(keys.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            ks[i] = {&keys[i], &buffers[i], &sizes[i], 1};
+        }
+        auto staged = vmm_staging_->TryBatchGet(
+            ks, /*exact_size_match=*/false,
+            [&](const std::vector<size_t> &idxs,
+                device::CudaVmmStaging::GetRes &out) {
+                auto nr = batch_get_into_native(PickSubset(keys, idxs),
+                                                PickSubset(buffers, idxs),
+                                                PickSubset(sizes, idxs));
+                for (size_t j = 0; j < idxs.size() && j < nr.size(); ++j)
+                    out[idxs[j]] = nr[j];
+            });
+        if (staged) return *staged;
+    }
+#endif
+    return batch_get_into_native(keys, buffers, sizes);
+}
 
+std::vector<tl::expected<int64_t, ErrorCode>> RealClient::batch_get_into_native(
+    const std::vector<std::string> &keys, const std::vector<void *> &buffers,
+    const std::vector<size_t> &sizes) {
+    if (!client_) {
+        LOG(ERROR) << "Client is not initialized";
+        return std::vector<tl::expected<int64_t, ErrorCode>>(
+            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    }
     const auto query_results = client_->BatchQuery(keys);
     return batch_get_into_internal(keys, buffers, sizes, query_results,
                                    LocalDiskOffloadReader{});
@@ -7794,6 +8178,7 @@ std::vector<int> RealClient::batch_put_from_multi_buffers(
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &sizes,
     const ReplicateConfig &config, bool stage_nonlocal) {
+    std::shared_lock lifetime_lock(teardown_mutex_);
     auto internal_results =
         execute_timed_operation<std::vector<tl::expected<void, ErrorCode>>>(
             [&]() {
@@ -9292,6 +9677,7 @@ std::vector<int> RealClient::batch_upsert_from_multi_buffers(
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &sizes,
     const ReplicateConfig &config, bool stage_nonlocal) {
+    std::shared_lock lifetime_lock(teardown_mutex_);
     auto internal_results =
         execute_timed_operation<std::vector<tl::expected<void, ErrorCode>>>(
             [&]() {
@@ -9315,6 +9701,60 @@ RealClient::batch_upsert_from_multi_buffers_internal(
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     const ReplicateConfig &config, bool stage_nonlocal) {
+    if (!client_) {
+        LOG(ERROR) << "Client is not initialized";
+        return std::vector<tl::expected<void, ErrorCode>>(
+            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    }
+    if (keys.size() != all_buffers.size() || keys.size() != all_sizes.size()) {
+        LOG(ERROR) << "Mismatched sizes for keys, buffers, and sizes";
+        return std::vector<tl::expected<void, ErrorCode>>(
+            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    }
+    if (config.HasPerKeyHints() &&
+        !config.HasValidBatchPerKeyHints(keys.size())) {
+        return std::vector<tl::expected<void, ErrorCode>>(
+            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    }
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (all_buffers[i].size() != all_sizes[i].size()) {
+            LOG(ERROR) << "Mismatched buffers and sizes of key:" << keys[i];
+            return std::vector<tl::expected<void, ErrorCode>>(
+                keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+        }
+    }
+#ifdef USE_CUDA
+    if (vmm_staging_ && vmm_staging_->HasVmmBuffers() && !keys.empty()) {
+        std::vector<device::VmmKeySlices> ks(keys.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            ks[i] = {&keys[i], all_buffers[i].data(), all_sizes[i].data(),
+                     all_buffers[i].size()};
+        }
+        auto staged = vmm_staging_->TryBatchUpsert(
+            ks, config,
+            [&](const std::vector<size_t> &idxs,
+                device::CudaVmmStaging::PutRes &out) {
+                const ReplicateConfig sub_cfg = config.HasPerKeyHints()
+                                                    ? config.ForKeySubset(idxs)
+                                                    : config;
+                auto nr = BatchWriteFromMultiBuffers(
+                    client_, PickSubset(keys, idxs),
+                    PickSubset(all_buffers, idxs), PickSubset(all_sizes, idxs),
+                    sub_cfg, client_buffer_allocator_, stage_nonlocal,
+                    &Client::BatchUpsert);
+                for (size_t j = 0; j < idxs.size() && j < nr.size(); ++j)
+                    out[idxs[j]] = nr[j];
+            },
+            [&](const std::vector<std::string> &ck,
+                const std::vector<void *> &cb, const std::vector<size_t> &cs,
+                const ReplicateConfig &ccfg) {
+                return BatchWriteContiguousFromStaging(client_, ck, cb, cs,
+                                                       ccfg, stage_nonlocal,
+                                                       &Client::BatchUpsert);
+            });
+        if (staged) return *staged;
+    }
+#endif
     return BatchWriteFromMultiBuffers(client_, keys, all_buffers, all_sizes,
                                       config, client_buffer_allocator_,
                                       stage_nonlocal, &Client::BatchUpsert);
@@ -9326,6 +9766,60 @@ RealClient::batch_put_from_multi_buffers_internal(
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     const ReplicateConfig &config, bool stage_nonlocal) {
+    if (!client_) {
+        LOG(ERROR) << "Client is not initialized";
+        return std::vector<tl::expected<void, ErrorCode>>(
+            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    }
+    if (keys.size() != all_buffers.size() || keys.size() != all_sizes.size()) {
+        LOG(ERROR) << "Mismatched sizes for keys, buffers, and sizes";
+        return std::vector<tl::expected<void, ErrorCode>>(
+            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    }
+    if (config.HasPerKeyHints() &&
+        !config.HasValidBatchPerKeyHints(keys.size())) {
+        return std::vector<tl::expected<void, ErrorCode>>(
+            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    }
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (all_buffers[i].size() != all_sizes[i].size()) {
+            LOG(ERROR) << "Mismatched buffers and sizes of key:" << keys[i];
+            return std::vector<tl::expected<void, ErrorCode>>(
+                keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+        }
+    }
+#ifdef USE_CUDA
+    if (vmm_staging_ && vmm_staging_->HasVmmBuffers() && !keys.empty()) {
+        std::vector<device::VmmKeySlices> ks(keys.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            ks[i] = {&keys[i], all_buffers[i].data(), all_sizes[i].data(),
+                     all_buffers[i].size()};
+        }
+        auto staged = vmm_staging_->TryBatchPut(
+            ks, config,
+            [&](const std::vector<size_t> &idxs,
+                device::CudaVmmStaging::PutRes &out) {
+                const ReplicateConfig sub_cfg = config.HasPerKeyHints()
+                                                    ? config.ForKeySubset(idxs)
+                                                    : config;
+                auto nr = BatchWriteFromMultiBuffers(
+                    client_, PickSubset(keys, idxs),
+                    PickSubset(all_buffers, idxs), PickSubset(all_sizes, idxs),
+                    sub_cfg, client_buffer_allocator_, stage_nonlocal,
+                    &Client::BatchPut);
+                for (size_t j = 0; j < idxs.size() && j < nr.size(); ++j)
+                    out[idxs[j]] = nr[j];
+            },
+            [&](const std::vector<std::string> &ck,
+                const std::vector<void *> &cb, const std::vector<size_t> &cs,
+                const ReplicateConfig &ccfg) {
+                return BatchWriteContiguousFromStaging(client_, ck, cb, cs,
+                                                       ccfg, stage_nonlocal,
+                                                       &Client::BatchPut);
+            });
+        if (staged) return *staged;
+    }
+#endif
     return BatchWriteFromMultiBuffers(client_, keys, all_buffers, all_sizes,
                                       config, client_buffer_allocator_,
                                       stage_nonlocal, &Client::BatchPut);
@@ -9336,6 +9830,7 @@ std::vector<int> RealClient::batch_get_into_multi_buffers(
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     bool prefer_alloc_in_same_node) {
+    std::shared_lock lifetime_lock(teardown_mutex_);
     auto internal_results =
         execute_timed_operation<std::vector<tl::expected<int64_t, ErrorCode>>>(
             [&]() {
@@ -9404,9 +9899,6 @@ RealClient::batch_get_into_multi_buffers_internal(
         return std::vector<tl::expected<int64_t, ErrorCode>>(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
-    const bool group_by_target = GroupMultiBufferTransfers(
-        client_->GetProtocol(), prefer_alloc_in_same_node);
-
     if (keys.size() != all_buffers.size() || keys.size() != all_sizes.size()) {
         LOG(ERROR) << "Input vector sizes mismatch: keys=" << keys.size()
                    << ", buffers=" << all_buffers.size()
@@ -9414,13 +9906,75 @@ RealClient::batch_get_into_multi_buffers_internal(
         return std::vector<tl::expected<int64_t, ErrorCode>>(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
+    if (keys.empty()) {
+        return {};
+    }
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (all_buffers[i].size() != all_sizes[i].size()) {
+            LOG(ERROR) << "Mismatched buffers and sizes for key: " << keys[i]
+                       << " (buffers=" << all_buffers[i].size()
+                       << ", sizes=" << all_sizes[i].size() << ")";
+            return std::vector<tl::expected<int64_t, ErrorCode>>(
+                keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+        }
+        uint64_t dst_total = 0;
+        for (size_t sz : all_sizes[i]) {
+            if (sz > std::numeric_limits<uint64_t>::max() - dst_total) {
+                LOG(ERROR) << "Buffer size sum overflow for key: " << keys[i];
+                return std::vector<tl::expected<int64_t, ErrorCode>>(
+                    keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+            }
+            dst_total += sz;
+        }
+    }
+#ifdef USE_CUDA
+    if (vmm_staging_ && vmm_staging_->HasVmmBuffers()) {
+        std::vector<device::VmmKeySlices> ks(keys.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            ks[i] = {&keys[i], all_buffers[i].data(), all_sizes[i].data(),
+                     all_buffers[i].size()};
+        }
+        auto staged = vmm_staging_->TryBatchGet(
+            ks, /*exact_size_match=*/true,
+            [&](const std::vector<size_t> &idxs,
+                device::CudaVmmStaging::GetRes &out) {
+                auto nr = batch_get_into_multi_buffers_native(
+                    PickSubset(keys, idxs), PickSubset(all_buffers, idxs),
+                    PickSubset(all_sizes, idxs), prefer_alloc_in_same_node);
+                for (size_t j = 0; j < idxs.size() && j < nr.size(); ++j)
+                    out[idxs[j]] = nr[j];
+            },
+            [&](const std::vector<std::string> &ck,
+                const std::vector<void *> &cb, const std::vector<size_t> &cs) {
+                std::vector<std::vector<void *>> one_bufs(ck.size());
+                std::vector<std::vector<size_t>> one_sizes(ck.size());
+                for (size_t i = 0; i < ck.size(); ++i) {
+                    one_bufs[i] = {cb[i]};
+                    one_sizes[i] = {cs[i]};
+                }
+                return batch_get_into_multi_buffers_native(
+                    ck, one_bufs, one_sizes, prefer_alloc_in_same_node,
+                    /*exact_size_only=*/true);
+            });
+        if (staged) return *staged;
+    }
+#endif
+    return batch_get_into_multi_buffers_native(keys, all_buffers, all_sizes,
+                                               prefer_alloc_in_same_node);
+}
+
+std::vector<tl::expected<int64_t, ErrorCode>>
+RealClient::batch_get_into_multi_buffers_native(
+    const std::vector<std::string> &keys,
+    const std::vector<std::vector<void *>> &all_buffers,
+    const std::vector<std::vector<size_t>> &all_sizes,
+    bool prefer_alloc_in_same_node, bool exact_size_only) {
+    const bool group_by_target = GroupMultiBufferTransfers(
+        client_->GetProtocol(), prefer_alloc_in_same_node);
 
     const size_t num_keys = keys.size();
     std::vector<tl::expected<int64_t, ErrorCode>> results;
     results.reserve(num_keys);
-    if (num_keys == 0) {
-        return results;
-    }
     // Query metadata for all keys
     const auto query_results = client_->BatchQuery(keys);
     // Process each key individually and prepare for batch transfer
@@ -9500,6 +10054,13 @@ RealClient::batch_get_into_multi_buffers_internal(
             LOG(ERROR) << "Buffer too small for key '" << key
                        << "': required=" << total_size
                        << ", available=" << dst_total_size;
+            results.emplace_back(tl::unexpected(ErrorCode::INVALID_PARAMS));
+            continue;
+        }
+        if (exact_size_only && dst_total_size != total_size) {
+            LOG(ERROR) << "Exact buffer size mismatch for key '" << key
+                       << "': object_size=" << total_size
+                       << ", buffer_size=" << dst_total_size;
             results.emplace_back(tl::unexpected(ErrorCode::INVALID_PARAMS));
             continue;
         }

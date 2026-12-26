@@ -897,7 +897,7 @@ int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
     // Makes a surviving MR of a failed attempt reachable for a later
     // unregisterLocalMemory(), which only knows the caller's address.
     auto recordOrphanBookkeepingLocked = [&](const RegisteredPlan &plan) {
-        if (!hugetlb_backed || retained_bases.empty()) return;
+        if (retained_bases.empty()) return;
         if (plan.chunks.size() > 1) {
             // A chunked buffer is re-enumerated through chunk_map_, which
             // unregister consults before any bookkeeping keyed by address.
@@ -919,7 +919,7 @@ int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
         }
         // The single-buffer path deregisters by the caller's address, which
         // only resolves to the widened MR through the alias.
-        if (plan.widened) {
+        if (hugetlb_backed && plan.widened) {
             hugepage_widen_aliases_[(uint64_t)addr] = (uint64_t)plan.mr_base;
         }
         markPendingDereg((uint64_t)addr);
@@ -1201,6 +1201,8 @@ int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
             }
             if (hugetlb_backed) {
                 releaseClaimsLocked(plan.chunks.size());
+            }
+            if (!retained_bases.empty()) {
                 recordOrphanBookkeepingLocked(plan);
             }
         };
@@ -1276,6 +1278,8 @@ int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
             if (hugetlb_backed) {
                 std::lock_guard<std::mutex> lock(hugetlb_registry_mutex_);
                 releaseClaimsLocked(used.chunks.size());
+                recordOrphanBookkeepingLocked(used);
+            } else if (!retained_bases.empty()) {
                 recordOrphanBookkeepingLocked(used);
             }
             return rc;

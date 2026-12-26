@@ -61,6 +61,15 @@ if(USE_CUDA)
   set_tests_properties(cuda_ipc_buffer_test PROPERTIES SKIP_RETURN_CODE 77
                                                        TIMEOUT 60)
 endif()
+add_store_test(cuda_vmm_staging_test cuda_vmm_staging_test.cpp)
+if(USE_CUDA)
+  target_compile_definitions(cuda_vmm_staging_test PRIVATE USE_CUDA)
+  target_include_directories(cuda_vmm_staging_test
+                             PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+  target_link_libraries(cuda_vmm_staging_test
+                        PRIVATE ${CMAKE_DL_LIBS} CUDA::cudart)
+endif()
+set_tests_properties(cuda_vmm_staging_test PROPERTIES TIMEOUT 120)
 if(USE_MLU)
   foreach(mlu_test mlu_accelerator_test mlu_store_test)
     # These tests do not use master_service_test_peer, which would pull the
