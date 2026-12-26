@@ -118,9 +118,12 @@ void CollectiveLocalSync::initialize(InGroupRank self) {
     }
     endpoint.region_bytes = bytes;
     // As for an Agent session, distinguish allocations even across PID reuse.
+    static std::atomic<uint64_t> next_instance{1};
     const auto now =
         std::chrono::steady_clock::now().time_since_epoch().count();
-    endpoint.instance_id = (uint64_t(getpid()) << 32) ^ uint64_t(now);
+    endpoint.instance_id =
+        (uint64_t(getpid()) << 32) ^ uint64_t(now) ^
+        next_instance.fetch_add(1, std::memory_order_relaxed);
     if (!endpoint.instance_id) endpoint.instance_id = 1;
 
     // Value-initialize every flag before publishing the header.
@@ -153,6 +156,26 @@ void CollectiveLocalSync::updatePeers(
         const auto global = view.rank_order[slot];
         const auto& member = view.members[global];
         const auto& ep = member.endpoint;
+        auto& peer = peers_[slot];
+        if (!bound_) {
+            if (member.isActive() && ep) {
+                peer.founding_seen = true;
+                peer.founding_instance_id =
+                    ep->collective_local_sync
+                        ? ep->collective_local_sync->instance_id
+                        : 0;
+                peer.founding_recv_sync = ep->recv_sync[0];
+            }
+        } else if (ep && peer.founding_seen) {
+            const uint64_t current_id =
+                ep->collective_local_sync
+                    ? ep->collective_local_sync->instance_id
+                    : 0;
+            if (current_id != peer.founding_instance_id ||
+                ep->recv_sync[0] != peer.founding_recv_sync) {
+                peer.replaced.store(true, std::memory_order_release);
+            }
+        }
         if (!member.isActive() || !ep || !ep->collective_local_sync) {
             invalidatePeer(slot);
         } else if (!bound_) {

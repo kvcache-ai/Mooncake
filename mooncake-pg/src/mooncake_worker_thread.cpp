@@ -922,15 +922,13 @@ void MooncakeWorker::startWorker() {
                             ++local_received;
                             continue;
                         }
-                        // A replacement can keep its slot and run number.
-                        // Reject the old occupant's local flag, but still
-                        // accept a TE run before the new view reaches us.
+                        // Accept a founding peer's local flag by run number
+                        // across same-process re-registration; loadRunFlag
+                        // ignores the inbox once a new communicator replaces j.
                         uint64_t flag_word = 0;
                         if (inbox) {
-                            const auto tag = syncFlagTag(
-                                group->rankEpochs[group->rank_order[j]],
-                                syncFlagRun[i]);
-                            flag_word = inbox->loadRunFlag(half, set, j, tag);
+                            flag_word = inbox->loadRunFlag(half, set, j,
+                                                           syncFlagRun[i]);
                         }
                         const bool from_local = flag_word != 0;
                         if (!from_local) {
@@ -1023,8 +1021,8 @@ void MooncakeWorker::startWorker() {
                                     reads.rankEpoch, syncFlagRun[i]);
                                 uint64_t words[2] = {};
                                 if (inbox) {
-                                    words[half] =
-                                        inbox->loadRunFlag(half, set, j, tag);
+                                    words[half] = inbox->loadRunFlag(
+                                        half, set, j, syncFlagRun[i]);
                                 }
                                 const bool local = words[half] != 0;
                                 if (!local) {
