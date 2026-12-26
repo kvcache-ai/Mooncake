@@ -1191,7 +1191,7 @@ TEST_F(DataManagerContractTest, WriteRevokeRejectsForeignToken) {
 }
 
 // ===========================================================================
-// PinKey / UnPinKey
+// PinKey / UnpinKey
 // ===========================================================================
 
 TEST_F(DataManagerContractTest, PinKeyReturnsUsableAddressAndRefCounts) {
@@ -1214,8 +1214,8 @@ TEST_F(DataManagerContractTest, PinKeyReturnsUsableAddressAndRefCounts) {
     EXPECT_EQ(second->read_operation_id, first->read_operation_id);
 
     // Two unpins are needed to release it.
-    ASSERT_TRUE(dm_().un_pin_key(key, first->read_operation_id).has_value());
-    ASSERT_TRUE(dm_().un_pin_key(key, first->read_operation_id).has_value());
+    ASSERT_TRUE(dm_().unpin_key(key, first->read_operation_id).has_value());
+    ASSERT_TRUE(dm_().unpin_key(key, first->read_operation_id).has_value());
 }
 
 TEST_F(DataManagerContractTest, PinKeyOnMissingKeyReturnsObjectNotFound) {
@@ -1230,32 +1230,32 @@ TEST_F(DataManagerContractTest, PinKeyRejectsEmptyKey) {
     EXPECT_EQ(pin.error(), ErrorCode::INVALID_PARAMS);
 }
 
-TEST_F(DataManagerContractTest, UnPinKeyRejectsForeignToken) {
+TEST_F(DataManagerContractTest, UnpinKeyRejectsForeignToken) {
     const std::string key = "contract_unpin_token";
     ASSERT_TRUE(put_(key, make_payload_(64)).has_value());
     auto pin = dm_().pin_key(key);
     ASSERT_TRUE(pin.has_value());
 
-    auto wrong = dm_().un_pin_key(key, GenerateUuid());
+    auto wrong = dm_().unpin_key(key, GenerateUuid());
     ASSERT_FALSE(wrong.has_value());
     EXPECT_EQ(wrong.error(), ErrorCode::INVALID_READ);
 
-    ASSERT_TRUE(dm_().un_pin_key(key, pin->read_operation_id).has_value());
+    ASSERT_TRUE(dm_().unpin_key(key, pin->read_operation_id).has_value());
 }
 
-TEST_F(DataManagerContractTest, UnPinKeyIsIdempotentWithoutLease) {
+TEST_F(DataManagerContractTest, UnpinKeyIsIdempotentWithoutLease) {
     const std::string key = "contract_unpin_absent";
     ASSERT_TRUE(put_(key, make_payload_(64)).has_value());
     // Never pinned: unpinning is a no-op success.
-    EXPECT_TRUE(dm_().un_pin_key(key, GenerateUuid()).has_value());
+    EXPECT_TRUE(dm_().unpin_key(key, GenerateUuid()).has_value());
 }
 
-TEST_F(DataManagerContractTest, UnPinKeyRejectsInvalidArguments) {
-    auto empty_key = dm_().un_pin_key("", GenerateUuid());
+TEST_F(DataManagerContractTest, UnpinKeyRejectsInvalidArguments) {
+    auto empty_key = dm_().unpin_key("", GenerateUuid());
     ASSERT_FALSE(empty_key.has_value());
     EXPECT_EQ(empty_key.error(), ErrorCode::INVALID_PARAMS);
 
-    auto zero_token = dm_().un_pin_key("contract_unpin_zero", UUID{0, 0});
+    auto zero_token = dm_().unpin_key("contract_unpin_zero", UUID{0, 0});
     ASSERT_FALSE(zero_token.has_value());
     EXPECT_EQ(zero_token.error(), ErrorCode::INVALID_PARAMS);
 }
@@ -1276,7 +1276,7 @@ TEST_F(DataManagerContractTest, PinnedDataStaysReadableAfterDelete) {
         std::string(reinterpret_cast<const char*>(pin->remote_buffer.addr),
                     payload.size()),
         payload);
-    EXPECT_TRUE(dm_().un_pin_key(key, pin->read_operation_id).has_value());
+    EXPECT_TRUE(dm_().unpin_key(key, pin->read_operation_id).has_value());
 }
 
 // ===========================================================================
@@ -1396,7 +1396,7 @@ TEST_F(DataManagerContractTest, LeaseDrainKeepsCompletionOperationsAvailable) {
         dm_().write_revoke(write_key, pre->write_operation_id).has_value());
     EXPECT_EQ(drained.wait_for(std::chrono::milliseconds(50)),
               std::future_status::timeout);
-    EXPECT_TRUE(dm_().un_pin_key(read_key, pin->read_operation_id).has_value());
+    EXPECT_TRUE(dm_().unpin_key(read_key, pin->read_operation_id).has_value());
     EXPECT_EQ(drained.wait_for(std::chrono::seconds(2)),
               std::future_status::ready);
     drained.get();

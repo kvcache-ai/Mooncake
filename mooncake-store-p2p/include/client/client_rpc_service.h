@@ -96,7 +96,7 @@ class ClientRpcService {
     tl::expected<PinKeyResponse, ErrorCode> pin_key(
         const PinKeyRequest& request);
 
-    tl::expected<void, ErrorCode> un_pin_key(const UnPinKeyRequest& request);
+    tl::expected<void, ErrorCode> unpin_key(const UnpinKeyRequest& request);
 
    private:
     void record_peer_inflight_(bool entering);
@@ -111,7 +111,7 @@ class ClientRpcService {
     // Reads, writes, deletes, PreWrite and PinKey.
     InflightTracker normal_op_tracker_;
     // RPCs that complete or release existing leases: WriteCommit, WriteRevoke
-    // and UnPinKey. Keep accepting them while new operations are draining,
+    // and UnpinKey. Keep accepting them while new operations are draining,
     // then wait for their handlers after the lease records have drained.
     InflightTracker finish_op_tracker_;
 };

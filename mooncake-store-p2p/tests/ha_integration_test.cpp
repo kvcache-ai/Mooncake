@@ -2102,7 +2102,7 @@ TEST_F(HAIntegrationTest, MemcpyLocalModePublishesForwardTransferEndpoints) {
     EXPECT_FALSE(pin->remote_buffer.segment_endpoint.empty());
     EXPECT_EQ(pin->remote_buffer.segment_endpoint, client->te_endpoint_);
     EXPECT_TRUE(
-        rpc.un_pin_key({"forward-source", pin->read_operation_id}).has_value());
+        rpc.unpin_key({"forward-source", pin->read_operation_id}).has_value());
     auto write = rpc.pre_write({"forward-destination", 5, std::nullopt});
     ASSERT_TRUE(write.has_value());
     EXPECT_FALSE(write->remote_buffer.segment_endpoint.empty());

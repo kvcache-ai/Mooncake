@@ -104,7 +104,7 @@ TEST_F(ClientRpcServiceTest, RejectsPeerRequestsUntilReadyAndAfterStop) {
     unavailable(pending.write_commit(WriteCommitRequest{}));
     unavailable(pending.write_revoke(WriteRevokeRequest{}));
     unavailable(pending.pin_key(PinKeyRequest{}));
-    unavailable(pending.un_pin_key(UnPinKeyRequest{}));
+    unavailable(pending.unpin_key(UnpinKeyRequest{}));
 
     pending.set_ready();
     auto invalid = pending.pre_write(PreWriteRequest{});
@@ -115,7 +115,7 @@ TEST_F(ClientRpcServiceTest, RejectsPeerRequestsUntilReadyAndAfterStop) {
     unavailable(pending.pre_write(PreWriteRequest{}));
     unavailable(pending.write_commit(WriteCommitRequest{}));
     unavailable(pending.write_revoke(WriteRevokeRequest{}));
-    unavailable(pending.un_pin_key(UnPinKeyRequest{}));
+    unavailable(pending.unpin_key(UnpinKeyRequest{}));
     EXPECT_FALSE(pending.is_ready());
     unavailable(async_simple::coro::syncAwait(
         pending.remove_remote_data(RemoteRemoveRequest{"key", client_id_})));
@@ -239,7 +239,7 @@ TEST_F(ClientRpcServiceTest, ReadRemoteDataKeyNotFound) {
 }
 
 // ============================================================================
-// PinKey / un_pin_key (forward read control plane)
+// PinKey / unpin_key (forward read control plane)
 // ============================================================================
 
 TEST_F(ClientRpcServiceTest, PinKeyEmptyKey) {
@@ -262,7 +262,7 @@ TEST_F(ClientRpcServiceTest, PinKeyObjectNotFound) {
     EXPECT_EQ(result.error(), ErrorCode::OBJECT_NOT_FOUND);
 }
 
-TEST_F(ClientRpcServiceTest, PinKeyAfterPutThenUnPin) {
+TEST_F(ClientRpcServiceTest, PinKeyAfterPutThenUnpin) {
     const std::string key = "rpc_svc_pin_after_put";
     const std::string blob = "payload";
     auto buf = string_to_buffer_(blob);
@@ -283,13 +283,13 @@ TEST_F(ClientRpcServiceTest, PinKeyAfterPutThenUnPin) {
     EXPECT_NE(pin_res->read_operation_id.second, 0u);
 
     // TransferEngine is not initialized in this unit test, so no TE read
-    // occurs; UnPinKey only drives DataManager pin refcount.
-    UnPinKeyRequest unpin;
+    // occurs; UnpinKey only drives DataManager pin refcount.
+    UnpinKeyRequest unpin;
     unpin.key = key;
     unpin.read_operation_id = pin_res->read_operation_id;
-    auto unpin_res = rpc_service_->un_pin_key(unpin);
+    auto unpin_res = rpc_service_->unpin_key(unpin);
     ASSERT_TRUE(unpin_res.has_value())
-        << "UnPinKey failed: " << static_cast<int>(unpin_res.error());
+        << "UnpinKey failed: " << static_cast<int>(unpin_res.error());
 }
 
 TEST_F(ClientRpcServiceTest, PinKeyTwiceSameTokenThenUnpinTwice) {
@@ -315,17 +315,17 @@ TEST_F(ClientRpcServiceTest, PinKeyTwiceSameTokenThenUnpinTwice) {
     EXPECT_EQ(first->read_operation_id, second->read_operation_id);
 
     // TransferEngine is not initialized in this unit test, so no TE read
-    // occurs; UnPinKey only drives DataManager pin refcount.
-    UnPinKeyRequest unpin;
+    // occurs; UnpinKey only drives DataManager pin refcount.
+    UnpinKeyRequest unpin;
     unpin.key = key;
     unpin.read_operation_id = first->read_operation_id;
-    auto u1 = rpc_service_->un_pin_key(unpin);
+    auto u1 = rpc_service_->unpin_key(unpin);
     ASSERT_TRUE(u1.has_value())
-        << "first UnPinKey failed: " << static_cast<int>(u1.error());
+        << "first UnpinKey failed: " << static_cast<int>(u1.error());
 
-    auto u2 = rpc_service_->un_pin_key(unpin);
+    auto u2 = rpc_service_->unpin_key(unpin);
     ASSERT_TRUE(u2.has_value())
-        << "second UnPinKey failed: " << static_cast<int>(u2.error());
+        << "second UnpinKey failed: " << static_cast<int>(u2.error());
 }
 
 TEST_F(ClientRpcServiceTest, PinKeyAfterUnpinNewToken) {
@@ -346,48 +346,48 @@ TEST_F(ClientRpcServiceTest, PinKeyAfterUnpinNewToken) {
         << "first PinKey failed: " << static_cast<int>(pin1.error());
 
     // TransferEngine is not initialized in this unit test, so no TE read
-    // occurs; UnPinKey only drives DataManager pin refcount.
-    UnPinKeyRequest unpin1;
+    // occurs; UnpinKey only drives DataManager pin refcount.
+    UnpinKeyRequest unpin1;
     unpin1.key = key;
     unpin1.read_operation_id = pin1->read_operation_id;
-    auto un1 = rpc_service_->un_pin_key(unpin1);
+    auto un1 = rpc_service_->unpin_key(unpin1);
     ASSERT_TRUE(un1.has_value())
-        << "first UnPinKey failed: " << static_cast<int>(un1.error());
+        << "first UnpinKey failed: " << static_cast<int>(un1.error());
 
     auto pin2 = rpc_service_->pin_key(pin_req);
     ASSERT_TRUE(pin2.has_value()) << "second PinKey after unpin failed: "
                                   << static_cast<int>(pin2.error());
     EXPECT_NE(pin1->read_operation_id, pin2->read_operation_id);
 
-    UnPinKeyRequest unpin2;
+    UnpinKeyRequest unpin2;
     unpin2.key = key;
     unpin2.read_operation_id = pin2->read_operation_id;
-    auto un2 = rpc_service_->un_pin_key(unpin2);
+    auto un2 = rpc_service_->unpin_key(unpin2);
     ASSERT_TRUE(un2.has_value())
-        << "second UnPinKey failed: " << static_cast<int>(un2.error());
+        << "second UnpinKey failed: " << static_cast<int>(un2.error());
 }
 
-TEST_F(ClientRpcServiceTest, UnPinKeyEmptyKey) {
-    UnPinKeyRequest req;
+TEST_F(ClientRpcServiceTest, UnpinKeyEmptyKey) {
+    UnpinKeyRequest req;
     req.key = "";
     req.read_operation_id = {1, 2};
 
-    auto result = rpc_service_->un_pin_key(req);
+    auto result = rpc_service_->unpin_key(req);
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
 }
 
-TEST_F(ClientRpcServiceTest, UnPinKeyZeroToken) {
-    UnPinKeyRequest req;
+TEST_F(ClientRpcServiceTest, UnpinKeyZeroToken) {
+    UnpinKeyRequest req;
     req.key = "rpc_svc_unpin_zero";
     req.read_operation_id = {0, 0};
 
-    auto result = rpc_service_->un_pin_key(req);
+    auto result = rpc_service_->unpin_key(req);
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
 }
 
-TEST_F(ClientRpcServiceTest, UnPinKeyWrongTokenAfterPin) {
+TEST_F(ClientRpcServiceTest, UnpinKeyWrongTokenAfterPin) {
     const std::string key = "rpc_svc_unpin_wrong_token";
     const std::string blob = "x";
     auto buf = string_to_buffer_(blob);
@@ -402,19 +402,19 @@ TEST_F(ClientRpcServiceTest, UnPinKeyWrongTokenAfterPin) {
     auto pin_res = rpc_service_->pin_key(pin_req);
     ASSERT_TRUE(pin_res.has_value());
 
-    UnPinKeyRequest bad;
+    UnpinKeyRequest bad;
     bad.key = key;
     bad.read_operation_id = pin_res->read_operation_id;
     bad.read_operation_id.first += 1;
-    auto bad_res = rpc_service_->un_pin_key(bad);
+    auto bad_res = rpc_service_->unpin_key(bad);
     ASSERT_FALSE(bad_res.has_value());
     EXPECT_EQ(bad_res.error(), ErrorCode::INVALID_READ);
 
-    UnPinKeyRequest ok;
+    UnpinKeyRequest ok;
     ok.key = key;
     ok.read_operation_id = pin_res->read_operation_id;
-    auto ok_res = rpc_service_->un_pin_key(ok);
-    ASSERT_TRUE(ok_res.has_value()) << "UnPinKey with correct token failed: "
+    auto ok_res = rpc_service_->unpin_key(ok);
+    ASSERT_TRUE(ok_res.has_value()) << "UnpinKey with correct token failed: "
                                     << static_cast<int>(ok_res.error());
 }
 
@@ -653,7 +653,7 @@ TEST_F(ClientRpcServiceTest, DrainKeepsCompletionRpcsUntilAllTokensReturn) {
     EXPECT_FALSE(wrong_revoke.has_value());
     if (!wrong_revoke)
         EXPECT_EQ(wrong_revoke.error(), ErrorCode::INVALID_WRITE);
-    auto wrong_unpin = rpc_service_->un_pin_key({pin_key, GenerateUuid()});
+    auto wrong_unpin = rpc_service_->unpin_key({pin_key, GenerateUuid()});
     EXPECT_FALSE(wrong_unpin.has_value());
     if (!wrong_unpin) EXPECT_EQ(wrong_unpin.error(), ErrorCode::INVALID_READ);
     EXPECT_TRUE(
@@ -662,12 +662,12 @@ TEST_F(ClientRpcServiceTest, DrainKeepsCompletionRpcsUntilAllTokensReturn) {
     EXPECT_TRUE(
         rpc_service_->write_revoke({revoke_key, revoke->write_operation_id})
             .has_value());
-    EXPECT_TRUE(rpc_service_->un_pin_key({pin_key, pin->read_operation_id})
-                    .has_value());
+    EXPECT_TRUE(
+        rpc_service_->unpin_key({pin_key, pin->read_operation_id}).has_value());
     EXPECT_EQ(stopped.wait_for(std::chrono::milliseconds(100)),
               std::future_status::timeout);
     EXPECT_TRUE(
-        rpc_service_->un_pin_key({pin_key, second_pin->read_operation_id})
+        rpc_service_->unpin_key({pin_key, second_pin->read_operation_id})
             .has_value());
     EXPECT_EQ(stopped.wait_for(std::chrono::seconds(2)),
               std::future_status::ready);
@@ -676,7 +676,7 @@ TEST_F(ClientRpcServiceTest, DrainKeepsCompletionRpcsUntilAllTokensReturn) {
     rpc_service_->set_ready();
     unavailable(
         rpc_service_->write_commit({commit_key, commit->write_operation_id}));
-    unavailable(rpc_service_->un_pin_key({pin_key, pin->read_operation_id}));
+    unavailable(rpc_service_->unpin_key({pin_key, pin->read_operation_id}));
     rpc_service_->stop();
 }
 

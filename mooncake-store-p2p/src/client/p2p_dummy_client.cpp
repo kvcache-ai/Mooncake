@@ -138,7 +138,7 @@ ErrorCode DummyClient::connect_(const std::string& server_address) {
     }
     auto pool = client_accessor_.get_client_pool();
     auto result =
-        InvokeRpcVia<&RealClient::service_ready_internal, DeploymentMode>(pool);
+        InvokeRpcVia<&RealClient::service_ready, DeploymentMode>(pool);
     if (!result.has_value()) {
         timer.log_response("error_code=", result.error());
         return result.error();
@@ -296,7 +296,7 @@ int DummyClient::tear_down_all() {
 
 int64_t DummyClient::unregister_shm() {
     std::lock_guard lock(shm_mutex_);
-    auto result = InvokeRpcVia<&RealClient::unmap_shm_internal, void>(
+    auto result = InvokeRpcVia<&RealClient::unmap_shm, void>(
         client_accessor_.get_client_pool(), client_id_);
     if (!result) {
         LOG(ERROR) << "Failed to unmap DummyClient SHM: " << result.error();
@@ -360,7 +360,7 @@ int DummyClient::unregister_buffer(void* buffer) {
         LOG(ERROR) << "Invalid buffer address for unregistration";
         return -1;
     }
-    auto ret = invoke_rpc_<&RealClient::unregister_shm_buffer_internal, void>(
+    auto ret = invoke_rpc_<&RealClient::unregister_shm_buffer, void>(
         reinterpret_cast<uint64_t>(buffer), client_id_);
     // Real owns cleanup after detachment (INTERNAL_ERROR) or has no such
     // mapping (INVALID_PARAMS). An unconfirmed RPC must remain retryable.
@@ -411,64 +411,55 @@ int DummyClient::put_parts(const std::string& key,
         key, values, config, client_id_));
 }
 
+// For integer RPCs, the expected holds a transport error or the exact
+// RealClient result, including negative business errors.
 int DummyClient::remove(const std::string& key, bool force) {
-    return ToPyRet(invoke_rpc_<&RealClient::remove_internal, void>(key, force));
+    return ToPyRet(invoke_rpc_<&RealClient::remove, int>(key, force));
 }
 
 long DummyClient::remove_by_regex(const std::string& str, bool force) {
-    return ToPyRet(
-        invoke_rpc_<&RealClient::remove_by_regex_internal, long>(str, force));
+    return ToPyRet(invoke_rpc_<&RealClient::remove_by_regex, long>(str, force));
 }
 
 long DummyClient::remove_all(bool force) {
-    return ToPyRet(
-        invoke_rpc_<&RealClient::remove_all_internal, int64_t>(force));
+    return ToPyRet(invoke_rpc_<&RealClient::remove_all, long>(force));
 }
 
 long DummyClient::remove_all_local() {
-    return ToPyRet(
-        invoke_rpc_<&RealClient::remove_all_local_internal, int64_t>());
+    return ToPyRet(invoke_rpc_<&RealClient::remove_all_local, long>());
 }
 
 int DummyClient::remove_local(const std::string& key) {
-    return ToPyRet(invoke_rpc_<&RealClient::remove_local_internal, void>(key));
+    return ToPyRet(invoke_rpc_<&RealClient::remove_local, int>(key));
 }
 
 int DummyClient::is_exist(const std::string& key) {
-    auto result = invoke_rpc_<&RealClient::is_exist_internal, bool>(key);
-
-    if (result.has_value()) {
-        return *result ? 1 : 0;  // 1 if exists, 0 if not
-    } else {
-        return ToInt(result.error());
-    }
+    return ToPyRet(invoke_rpc_<&RealClient::is_exist, int>(key));
 }
 
 std::vector<int> DummyClient::batch_is_exist(
     const std::vector<std::string>& keys) {
-    auto internal_results =
-        invoke_batch_rpc_<&RealClient::batch_is_exist_internal, bool>(
-            keys.size(), keys);
-    std::vector<int> results;
-    results.reserve(internal_results.size());
-
-    ErrorCode first_error = ErrorCode::OK;
-    for (const auto& result : internal_results) {
-        results.push_back(static_cast<int>(ToPyRet(result)));
-        if (!result && first_error == ErrorCode::OK)
-            first_error = result.error();
-    }
-    if (first_error != ErrorCode::OK) {
+    auto results =
+        invoke_rpc_<&RealClient::batch_is_exist, std::vector<int>>(keys);
+    if (!results) {
         LOG_EVERY_N(WARNING, 100)
-            << "Dummy batchIsExist failed, first_error=" << first_error
+            << "Dummy batch_is_exist RPC failed, error=" << results.error()
             << ", batch_keys=" << keys.size();
+        return std::vector<int>(keys.size(), ToInt(results.error()));
     }
-
-    return results;
+    for (int result : *results) {
+        if (result < 0) {
+            LOG_EVERY_N(WARNING, 100)
+                << "Dummy batch_is_exist failed, first_error="
+                << FromInt(result) << ", batch_keys=" << keys.size();
+            break;
+        }
+    }
+    return std::move(*results);
 }
 
 int64_t DummyClient::get_size(const std::string& key) {
-    return ToPyRet(invoke_rpc_<&RealClient::get_size_internal, int64_t>(key));
+    return ToPyRet(invoke_rpc_<&RealClient::get_size, int64_t>(key));
 }
 
 std::shared_ptr<BufferHandle> DummyClient::get_buffer(

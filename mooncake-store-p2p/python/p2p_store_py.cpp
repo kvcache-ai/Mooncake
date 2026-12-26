@@ -1182,8 +1182,8 @@ static void BindStoreMethods(py::module_& m, StoreBinding& store) {
                 return client->batch_is_exist(keys);
             },
             py::arg("keys"),
-            "Check if multiple objects exist. Returns list of results: 1 if "
-            "exists, 0 if not exists, -1 if error")
+            "Return one result per key in input order: 1 if present, 0 if "
+            "absent, or a negative error code.")
         .def("close",
              [](MooncakeStorePyWrapper& self) {
                  if (!self.store_) return 0;

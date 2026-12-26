@@ -48,8 +48,8 @@ class PeerClient {
     async_simple::coro::Lazy<tl::expected<PinKeyResponse, ErrorCode>>
     async_pin_key(const PinKeyRequest& request);
 
-    async_simple::coro::Lazy<tl::expected<void, ErrorCode>> async_un_pin_key(
-        const UnPinKeyRequest& request);
+    async_simple::coro::Lazy<tl::expected<void, ErrorCode>> async_unpin_key(
+        const UnpinKeyRequest& request);
 
     // --- Sync single-key interfaces ---
     tl::expected<void, ErrorCode> read_remote_data(
@@ -66,7 +66,7 @@ class PeerClient {
         const WriteRevokeRequest& request);
     tl::expected<PinKeyResponse, ErrorCode> pin_key(
         const PinKeyRequest& request);
-    tl::expected<void, ErrorCode> un_pin_key(const UnPinKeyRequest& request);
+    tl::expected<void, ErrorCode> unpin_key(const UnpinKeyRequest& request);
 
    private:
     std::shared_ptr<coro_io::client_pools<coro_rpc::coro_rpc_client>>

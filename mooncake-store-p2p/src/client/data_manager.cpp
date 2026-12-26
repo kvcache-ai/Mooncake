@@ -2178,7 +2178,7 @@ tl::expected<void, ErrorCode> DataManager::write_revoke(
 }
 
 // ---------------------------------------------------------------------------
-// Forward protocol: PinKey / UnPinKey
+// Forward protocol: PinKey / UnpinKey
 // ---------------------------------------------------------------------------
 
 tl::expected<PinKeyResponse, ErrorCode> DataManager::pin_key(
@@ -2223,7 +2223,7 @@ tl::expected<PinKeyResponse, ErrorCode> DataManager::pin_key(
 
     const auto deadline = clock_->now() + leases_->lease_duration();
     // The lease takes the snapshot, which is the only thing keeping the
-    // published address valid until UnPin or expiry.
+    // published address valid until unpin_key or expiry.
     auto pinned = leases_->pin(std::move(exact->block), deadline);
     if (!pinned) return tl::make_unexpected(pinned.error());
 
@@ -2233,7 +2233,7 @@ tl::expected<PinKeyResponse, ErrorCode> DataManager::pin_key(
     return response;
 }
 
-tl::expected<void, ErrorCode> DataManager::un_pin_key(
+tl::expected<void, ErrorCode> DataManager::unpin_key(
     std::string_view key, const UUID& read_operation_id) {
     if (key.empty() || IsZeroUUID(read_operation_id)) {
         LOG_EVERY_N(ERROR, 100)

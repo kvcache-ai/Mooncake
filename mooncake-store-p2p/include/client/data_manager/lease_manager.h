@@ -15,7 +15,7 @@
 //
 //  2. A pinned lease is identified by (key, registration identity, BlockId),
 //     because a key can be deleted and recreated, or its block replaced by a
-//     migration, while an old lease is still alive. UnPinKey only knows
+//     migration, while an old lease is still alive. UnpinKey only knows
 //     (key, token), so a token -> identity index is mandatory: without it
 //     every unpin would scan a whole shard.
 

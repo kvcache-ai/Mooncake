@@ -553,14 +553,14 @@ TEST_F(P2PRealClientTest, SetupAndIdempotentClose) {
         ASSERT_NE(service, nullptr);
         ASSERT_NE(service->local_buffer_allocator_, nullptr);
     }
-    ASSERT_TRUE(client->service_ready_internal());
+    ASSERT_TRUE(client->service_ready());
 
     EXPECT_EQ(client->tear_down_all(), 0);
     EXPECT_FALSE(client->is_initialized());
     EXPECT_EQ(client->get_deployment_mode(), DeploymentMode::P2P);
     EXPECT_TRUE(client->get_hostname().empty());
     EXPECT_EQ(client->tear_down_all(), 0);
-    auto readiness = client->service_ready_internal();
+    auto readiness = client->service_ready();
     ASSERT_FALSE(readiness);
     EXPECT_EQ(readiness.error(), ErrorCode::SHUTTING_DOWN);
     const std::string value = "closed";
@@ -901,7 +901,7 @@ TEST_F(P2PRealClientTest, ColdDummyGetUsesTranslatedShmAndAllocator) {
     ASSERT_TRUE(into.at(0));
     EXPECT_EQ(*into[0], value.size());
     EXPECT_EQ(std::string_view(base + offset, value.size()), value);
-    EXPECT_TRUE(client.unmap_shm_internal(id));
+    EXPECT_TRUE(client.unmap_shm(id));
 }
 
 TEST_F(P2PRealClientTest, ColdBatchPreservesOrdinaryErrorsAndReadDestinations) {
@@ -1758,7 +1758,7 @@ TEST_F(P2PRealClientTest, StoppingColdPeerWakesReadBeforeSdkReturns) {
 
 TEST_F(P2PRealClientTest, LegacyInitAllReportsNotImplemented) {
     RealClient client;
-    auto readiness = client.service_ready_internal();
+    auto readiness = client.service_ready();
     ASSERT_FALSE(readiness);
     EXPECT_EQ(readiness.error(), ErrorCode::INTERNAL_ERROR);
     EXPECT_EQ(client.init_all("tcp", "", 16 * 1024 * 1024),

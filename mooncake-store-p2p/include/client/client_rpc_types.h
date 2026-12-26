@@ -148,11 +148,11 @@ struct PinKeyResponse {
 
 YLT_REFL(PinKeyResponse, remote_buffer, read_operation_id);
 
-struct UnPinKeyRequest {
+struct UnpinKeyRequest {
     std::string_view key;
     UUID read_operation_id;
 };
 
-YLT_REFL(UnPinKeyRequest, key, read_operation_id);
+YLT_REFL(UnpinKeyRequest, key, read_operation_id);
 
 }  // namespace mooncake

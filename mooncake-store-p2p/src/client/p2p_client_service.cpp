@@ -52,7 +52,7 @@ constexpr int DEFAULT_HEARTBEAT_FAILURE_THRESHOLD = 10;
 constexpr int MIN_HA_HEARTBEAT_FAILURE_THRESHOLD = 2;
 constexpr int HEARTBEAT_INTERVAL_MS = 1000;
 
-// Max retries when AsyncWriteRevoke or AsyncUnPinKey fails on the forward path
+// Max retries when AsyncWriteRevoke or AsyncUnpinKey fails on the forward path
 // (e.g. after TE write failure, or read cleanup). LEASE_EXPIRED is treated as
 // success; a missing owner record is already OK (idempotent).
 constexpr int REVOKE_RETRY_MAX_CNT = 3;
@@ -3264,7 +3264,7 @@ P2PClientService::run_forward_read_on_route_(
     if (!tr) {
         LOG(ERROR) << "Forward TE read failed, key=" << req->key
                    << ", error=" << tr.error();
-        UnPinKeyRequest cleanup;
+        UnpinKeyRequest cleanup;
         cleanup.key = req->key;
         cleanup.read_operation_id = read_operation_id;
         metric_util::Stopwatch rollback_sw;
@@ -3274,7 +3274,7 @@ P2PClientService::run_forward_read_on_route_(
             if (metrics_) {
                 metrics_->rollback.unpin_key_requests.inc();
             }
-            auto r = co_await route.peer->async_un_pin_key(cleanup);
+            auto r = co_await route.peer->async_unpin_key(cleanup);
             if (r) {
                 cleanup_ok = true;
                 break;
@@ -3286,7 +3286,7 @@ P2PClientService::run_forward_read_on_route_(
             }
             if (attempt + 1 < REVOKE_RETRY_MAX_CNT) {
                 LOG(WARNING)
-                    << "AsyncUnPinKey retry after TE failure, key=" << req->key
+                    << "AsyncUnpinKey retry after TE failure, key=" << req->key
                     << ", attempt=" << (attempt + 1)
                     << ", error=" << cleanup_error;
             }
@@ -3302,12 +3302,12 @@ P2PClientService::run_forward_read_on_route_(
             }
         }
         if (!cleanup_ok) {
-            LOG(ERROR) << "AsyncUnPinKey failed after TE read failure, key="
+            LOG(ERROR) << "AsyncUnpinKey failed after TE read failure, key="
                        << req->key << ", error=" << cleanup_error;
         }
         co_return tr.error();
     }
-    // Success: skip UnPinKey to save RPC latency; owner lease / scanner
+    // Success: skip UnpinKey to save RPC latency; owner lease / scanner
     // releases pin.
     co_return ErrorCode::OK;
 }
