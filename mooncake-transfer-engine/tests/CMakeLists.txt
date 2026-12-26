@@ -148,6 +148,10 @@ target_link_libraries(flagcx_transport_internal_test PUBLIC gtest gtest_main)
 add_test(NAME flagcx_transport_internal_test
          COMMAND flagcx_transport_internal_test)
 
+add_executable(path_stats_test ${WORKSPACE}/path_stats_test.cpp)
+target_link_libraries(path_stats_test PUBLIC transfer_engine gtest gtest_main)
+add_test(NAME path_stats_test COMMAND path_stats_test)
+
 if(WITH_METRICS)
   add_executable(transfer_engine_metrics_test
                  ${WORKSPACE}/transfer_engine_metrics_test.cpp)

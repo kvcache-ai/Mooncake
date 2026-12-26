@@ -28,6 +28,7 @@
 
 #include "memory_location.h"
 #include "multi_transport.h"
+#include "path_stats.h"
 #include "task_congestion_status.h"
 #include "transfer_metadata.h"
 #include "transport/transport.h"
@@ -392,6 +393,18 @@ class TransferEngine {
     Status drainCompletions(std::vector<BatchCompletion>& out);
 
     Status getNicLoadStats(std::vector<NicLoadStats>& stats) const;
+
+    // Windowed transfer statistics of the paths to `target`, merged over the
+    // transports this engine installed; see path_stats.h. A segment with no
+    // finished transfer yet reads as OK with empty buckets. NotImplemented
+    // unless MC_TE_PATH_STATS=1 (and WITH_METRICS), and under TENT.
+    Status getPathStats(SegmentHandle target, PathStatsSnapshot& stats) const;
+    // By name, for callers that know endpoints only. Never fetches remote
+    // metadata: a segment this engine has not opened is InvalidArgument.
+    Status getPathStats(const std::string& segment_name,
+                        PathStatsSnapshot& stats) const;
+    // Every path of this engine; empty when disabled or under TENT.
+    std::vector<PathStatsSnapshot> listPathStats() const;
 
     Transport* getTransport(const std::string& proto);
 

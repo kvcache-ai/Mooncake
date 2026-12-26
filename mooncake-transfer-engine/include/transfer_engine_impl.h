@@ -265,6 +265,12 @@ class TransferEngineImpl {
                                                           detail);
     }
 
+    // See TransferEngine::getPathStats().
+    Status getPathStats(SegmentID target, PathStatsSnapshot& stats) const;
+    Status getPathStats(const std::string& segment_name,
+                        PathStatsSnapshot& stats) const;
+    std::vector<PathStatsSnapshot> listPathStats() const;
+
     Status getTransferStatus(BatchID batch_id, size_t task_id,
                              TransferStatus& status) {
         Status result =

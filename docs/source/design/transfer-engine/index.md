@@ -566,6 +566,10 @@ For advanced users, TransferEngine provides the following advanced runtime optio
 - `MC_TE_METRIC_HTTP_PORT` Port for the metrics HTTP server. Default value 0, which disables the server.
 - `MC_TE_METRIC_HTTP_HOST` Bind address for the metrics HTTP server. Default value `0.0.0.0`.
 - `MC_TE_METRIC_HTTP_THREADS` Number of metrics HTTP server threads. Default value 1.
+- `MC_TE_PATH_STATS` Enable the in-process [per-path statistics](#per-path-statistics) (`1` or `true`). Disabled by default; independent of `MC_TE_METRIC`.
+- `MC_TE_PATH_STATS_WINDOW_MS` Length of the per-path statistics window in milliseconds, rounded up to a whole number of slices. Default value 10000, valid range 1 to 3600000.
+- `MC_TE_PATH_STATS_SLICES` Number of slices the window rolls by. A slice lasts the window divided by this number, rounded up to whole milliseconds, and the window uses as many slices as it then needs, which can be fewer: a 10 ms window in 600 slices uses 10 slices of 1 ms, a 1000 ms window 500 slices of 2 ms. Default value 10, valid range 1 to 600.
+- `MC_TE_PATH_STATS_MAX` Maximum number of paths with their own statistics, counting those of transports destroyed since; further paths share one overflow entry. Default value 1024, valid range 0 to 1048576.
 
 ## C++ API Reference
 
@@ -628,6 +632,32 @@ refuses it before creating any slice. Cleanup may record tasks after the
 application stops polling, but it does not guarantee coverage of every
 abandoned task. Failure ratios cover recorded tasks only. Include both
 failures and timeouts when computing the overall unsuccessful-task ratio.
+
+(per-path-statistics)=
+### Per-path statistics
+
+With `MC_TE_PATH_STATS=1`, the Classic Transfer Engine also keeps windowed
+statistics per path, a path being one installed transport and one target
+segment. They are not exported to Prometheus; in-process cost estimators read
+them with `TransferEngine::getPathStats(segment)` (by handle or by segment
+name; the name form never fetches remote metadata) or `listPathStats()`.
+
+Each snapshot carries the bytes of tasks submitted on the path that are not
+terminal yet (`inflight_bytes`), and for each of 13 size classes (class `i`
+holds tasks of `[4 KiB << i, 4 KiB << (i + 1))` bytes; class 0 also holds
+smaller tasks and class 12 everything from 16 MiB up) the count, bytes,
+latency sum and sum of squares of completed tasks plus the number of failed,
+canceled or timed-out tasks, summed over the last
+`MC_TE_PATH_STATS_WINDOW_MS`. A task is recorded once, by the status query,
+`freeBatchID()` call or cleanup pass that first observes it terminal, as for
+the metrics above. Unlike the metrics, latency ends when the last slice of
+the task completes in every build, for transports that report slice
+completions as they happen (RDMA, TCP and most others), so a caller that
+polls the tasks of a batch in order does not add its delay to later tasks.
+A task that the transport refuses before creating any slice records nothing;
+freeing its batch gives back its in-flight bytes. A grouped scatter task whose
+requests target several segments is not attributed to any path. TENT is not
+covered yet.
 
 ### Caveats
 
