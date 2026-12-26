@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="1264" viewBox="0 0 1080 1264" role="img" aria-labelledby="title desc" lang="en">
+  <title id="title">Writing a new key K to A</title>
+  <desc id="desc">A commits the replica locally and attempts to enqueue the location update before returning the write result. In the remote case, A issues a TE READ within the peer RPC to pull the value from B. A separate background worker sends batches of location updates to the Master.</desc>
+  <defs>
+    <style>text { font-family: Arial, Helvetica, "Liberation Sans", sans-serif; }</style>
+    <marker id="c" viewBox="0 0 12 12" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" refX="11" refY="6" orient="auto"><path d="M0 0 12 6 0 12Z" fill="#225fb5"/></marker>
+    <marker id="r" viewBox="0 0 12 12" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" refX="11" refY="6" orient="auto"><path d="M0 0 12 6 0 12Z" fill="#8155af"/></marker>
+    <marker id="d" viewBox="0 0 12 12" markerUnits="userSpaceOnUse" markerWidth="17" markerHeight="17" refX="11" refY="6" orient="auto"><path d="M0 0 12 6 0 12Z" fill="#008076"/></marker>
+  </defs>
+  <rect width="1080" height="1264" fill="#fff"/>
+  <text x="26" y="53" font-size="31" font-weight="700" fill="#102f4c" text-anchor="start">Writing a new key K to A</text>
+  <path d="M572 42h47" fill="none" stroke="#225fb5" stroke-width="3" stroke-linecap="butt" stroke-linejoin="round" marker-end="url(#c)"/>
+  <text x="631" y="49" font-size="20" font-weight="700" fill="#1d57a7" text-anchor="start">Control</text>
+  <path d="M735 42h47" fill="none" stroke="#8155af" stroke-width="3" stroke-dasharray="8 6" stroke-linecap="butt" stroke-linejoin="round" marker-end="url(#r)"/>
+  <text x="794" y="49" font-size="20" font-weight="700" fill="#7043a3" text-anchor="start">Routing</text>
+  <path d="M902 42h47" fill="none" stroke="#008076" stroke-width="4.6" stroke-linecap="butt" stroke-linejoin="round" marker-end="url(#d)"/>
+  <text x="961" y="49" font-size="20" font-weight="700" fill="#006f64" text-anchor="start">Payload</text>
+  <path d="M24 75H1056" fill="none" stroke="#c7d7e3" stroke-width="1.5"/>
+  <!-- The foreground local put stops at the application reply. -->
+  <rect x="24" y="94" width="1032" height="47" rx="9" fill="#102f4c" stroke="#102f4c" stroke-width="1.6"/>
+  <text x="46" y="125" font-size="22" font-weight="700" fill="#fff" text-anchor="start">Local write · A writes to its own storage</text>
+  <text x="1033" y="124" font-size="19" font-weight="400" fill="#d4e8f4" text-anchor="end">No placement request to the Master</text>
+  <rect x="95.5" y="159" width="265" height="40" rx="9" fill="#e8f2ff" stroke="#a7c4e7" stroke-width="1.6"/>
+  <text x="228" y="186" font-size="21" font-weight="700" fill="#102f4c" text-anchor="middle">A · Application</text>
+  <rect x="620" y="159" width="334" height="40" rx="9" fill="#e3f6f1" stroke="#8acbbd" stroke-width="1.6"/>
+  <text x="787" y="186" font-size="18.5" font-weight="700" fill="#006f64" text-anchor="middle">A · Real Client with DataManager</text>
+  <path d="M228 200V384" fill="none" stroke="#9ab3c9" stroke-width="2" stroke-dasharray="6 6"/>
+  <path d="M787 200V384" fill="none" stroke="#9ab3c9" stroke-width="2" stroke-dasharray="6 6"/>
+  <path d="M228 244H787" fill="none" stroke="#225fb5" stroke-width="3" marker-end="url(#c)"/>
+  <text x="507.5" y="232" font-size="20" font-weight="700" fill="#1d57a7" text-anchor="middle">put(K, "moon")</text>
+  <rect x="564" y="257" width="446" height="40" rx="9" fill="#e3f6f1" stroke="#8acbbd" stroke-width="1.6"/>
+  <text x="787" y="284" font-size="19" font-weight="700" fill="#006f64" text-anchor="middle">Write to DRAM and commit K to the index</text>
+  <rect x="564" y="308" width="446" height="40" rx="9" fill="#f3edfb" stroke="#c7b4e5" stroke-width="1.6"/>
+  <text x="787" y="335" font-size="20" font-weight="700" fill="#7043a3" text-anchor="middle">Try to enqueue the location update</text>
+  <path d="M787 384H228" fill="none" stroke="#225fb5" stroke-width="3" marker-end="url(#c)"/>
+  <text x="507.5" y="372" font-size="20" font-weight="700" fill="#1d57a7" text-anchor="middle">Return success</text>
+  <!-- The route lookup precedes the peer RPC and carries no payload. -->
+  <g transform="translate(0 23)">
+  <rect x="24" y="390" width="1032" height="47" rx="9" fill="#102f4c" stroke="#102f4c" stroke-width="1.6"/>
+  <text x="46" y="421" font-size="22" font-weight="700" fill="#fff" text-anchor="start">Remote write (reverse) · B writes to A</text>
+  <text x="1033" y="420" font-size="19" font-weight="400" fill="#d4e8f4" text-anchor="end">A issues a TE READ · Data flows from B to A</text>
+  <rect x="53" y="455" width="244" height="40" rx="9" fill="#e8f2ff" stroke="#a7c4e7" stroke-width="1.6"/>
+  <text x="175" y="482" font-size="21" font-weight="700" fill="#102f4c" text-anchor="middle">B · Requester</text>
+  <rect x="485.5" y="455" width="331" height="40" rx="9" fill="#e3f6f1" stroke="#8acbbd" stroke-width="1.6"/>
+  <text x="651" y="482" font-size="18.5" font-weight="700" fill="#006f64" text-anchor="middle">A · Real Client with DataManager</text>
+  <rect x="856.5" y="455" width="189" height="40" rx="9" fill="#f3edfb" stroke="#c7b4e5" stroke-width="1.6"/>
+  <text x="951" y="482" font-size="21" font-weight="700" fill="#7043a3" text-anchor="middle">Master</text>
+  <path d="M175 496V603" fill="none" stroke="#9ab3c9" stroke-width="2" stroke-dasharray="6 6"/>
+  <path d="M651 496V603" fill="none" stroke="#9ab3c9" stroke-width="2" stroke-dasharray="6 6"/>
+  <path d="M951 496V579" fill="none" stroke="#9ab3c9" stroke-width="2" stroke-dasharray="6 6"/>
+  <path d="M175 538H951" fill="none" stroke="#8155af" stroke-width="3" stroke-dasharray="8 6" marker-end="url(#r)"/>
+  <text x="563" y="528" font-size="20" font-weight="700" fill="#7043a3" text-anchor="middle" style="paint-order:stroke;stroke:#fff;stroke-width:6px;stroke-linejoin:round">Request write candidates for K with size and policy</text>
+  <path d="M951 579H175" fill="none" stroke="#8155af" stroke-width="3" stroke-dasharray="8 6" marker-end="url(#r)"/>
+  <text x="563" y="569" font-size="20" font-weight="700" fill="#7043a3" text-anchor="middle" style="paint-order:stroke;stroke:#fff;stroke-width:6px;stroke-linejoin:round">Return A and its peer RPC endpoint</text>
+  <!-- The peer handler waits for TE, commits and attempts to enqueue before replying. -->
+  <rect x="24" y="603" width="1032" height="425" rx="13" fill="#f5f9fe" stroke="#94b7de" stroke-width="1.6"/>
+  <rect x="25" y="604" width="1030" height="44" rx="12" fill="#e2eefb" stroke="#e2eefb" stroke-width="1.6"/>
+  <text x="540" y="633" font-size="21" font-weight="700" fill="#1d57a7" text-anchor="middle">One peer RPC · write_remote_data</text>
+  <path d="M175 648V1005" fill="none" stroke="#9ab3c9" stroke-width="2" stroke-dasharray="6 6"/>
+  <path d="M651 648V1005" fill="none" stroke="#9ab3c9" stroke-width="2" stroke-dasharray="6 6"/>
+  <path d="M175 690H651" fill="none" stroke="#225fb5" stroke-width="3" marker-end="url(#c)"/>
+  <text x="413" y="678" font-size="18.5" font-weight="700" fill="#1d57a7" text-anchor="middle">Write request · K and B's source buffer descriptor</text>
+  <rect x="439.5" y="702" width="423" height="40" rx="9" fill="#fff" stroke="#bacfe0" stroke-width="1.6"/>
+  <text x="651" y="729" font-size="18.5" font-weight="700" fill="#102f4c" text-anchor="middle">A's DataManager allocates the target block</text>
+  <rect x="75" y="754" width="924" height="107" rx="10" fill="#fff" stroke="#c1d6e8" stroke-width="1.6"/>
+  <text x="500" y="782" font-size="20" font-weight="700" fill="#1d57a7" text-anchor="middle">A issues a TE READ from B's source buffer</text>
+  <path d="M729 794H271" fill="none" stroke="#225fb5" stroke-width="3" marker-end="url(#c)"/>
+  <text x="500" y="827" font-size="20" font-weight="700" fill="#006f64" text-anchor="middle">Data flows from B to A · moon (4 bytes)</text>
+  <path d="M271 841H729" fill="none" stroke="#008076" stroke-width="5.5" marker-end="url(#d)"/>
+  <text x="165" y="800" font-size="20" font-weight="700" fill="#102f4c" text-anchor="middle">B · Requester</text>
+  <text x="165" y="832" font-size="19" font-weight="700" fill="#006f64" text-anchor="middle">Source buffer</text>
+  <text x="860" y="800" font-size="20" font-weight="700" fill="#102f4c" text-anchor="middle">A · Storage node</text>
+  <text x="860" y="832" font-size="19" font-weight="700" fill="#006f64" text-anchor="middle">Target in DRAM</text>
+  <rect x="439.5" y="873" width="423" height="40" rx="9" fill="#e3f6f1" stroke="#8acbbd" stroke-width="1.6"/>
+  <text x="651" y="900" font-size="19" font-weight="700" fill="#006f64" text-anchor="middle">Transfer complete · A commits the replica</text>
+  <rect x="439.5" y="923" width="423" height="40" rx="9" fill="#f3edfb" stroke="#c7b4e5" stroke-width="1.6"/>
+  <text x="651" y="950" font-size="20" font-weight="700" fill="#7043a3" text-anchor="middle">Try to enqueue the location update</text>
+  <path d="M651 1005H175" fill="none" stroke="#225fb5" stroke-width="3" marker-end="url(#c)"/>
+  <text x="413" y="993" font-size="20" font-weight="700" fill="#1d57a7" text-anchor="middle">Write response · Success and segment ID</text>
+  <!-- Background delivery has no ordering dependency on the application reply. -->
+  </g>
+  <g transform="translate(0 44)">
+  <rect x="24" y="1035" width="1032" height="47" rx="9" fill="#102f4c" stroke="#102f4c" stroke-width="1.6"/>
+  <text x="46" y="1066" font-size="22" font-weight="700" fill="#fff" text-anchor="start">Background reporting for both write paths</text>
+  <text x="1033" y="1065" font-size="19" font-weight="400" fill="#d4e8f4" text-anchor="end">put returns without waiting for the Master</text>
+  <rect x="24" y="1102" width="252" height="87" rx="9" fill="#f3edfb" stroke="#c7b4e5" stroke-width="1.6"/>
+  <text x="150" y="1137" font-size="21" font-weight="700" fill="#7043a3" text-anchor="middle">A's update queue</text>
+  <text x="150" y="1169" font-size="19" font-weight="400" fill="#102f4c" text-anchor="middle">K · (A, S1) · 4 bytes</text>
+  <path d="M276 1145H424" fill="none" stroke="#8155af" stroke-width="3" stroke-dasharray="8 6" marker-end="url(#r)"/>
+  <text x="350" y="1130" font-size="18" font-weight="700" fill="#7043a3" text-anchor="middle">Take a batch</text>
+  <rect x="424" y="1102" width="230" height="87" rx="9" fill="#f3edfb" stroke="#c7b4e5" stroke-width="1.6"/>
+  <text x="539" y="1137" font-size="21" font-weight="700" fill="#7043a3" text-anchor="middle">A's worker</text>
+  <text x="539" y="1169" font-size="19" font-weight="400" fill="#102f4c" text-anchor="middle">Location updates</text>
+  <path d="M654 1145H829" fill="none" stroke="#8155af" stroke-width="3" stroke-dasharray="8 6" marker-end="url(#r)"/>
+  <text x="741" y="1130" font-size="18" font-weight="700" fill="#7043a3" text-anchor="middle">Report batch</text>
+  <rect x="829" y="1102" width="227" height="87" rx="9" fill="#f3edfb" stroke="#c7b4e5" stroke-width="1.6"/>
+  <text x="942" y="1137" font-size="22" font-weight="700" fill="#7043a3" text-anchor="middle">Master</text>
+  <text x="942" y="1169" font-size="19" font-weight="400" fill="#102f4c" text-anchor="middle">Update routes</text>
+  </g>
+</svg>

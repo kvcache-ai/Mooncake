@@ -4,7 +4,7 @@ DataManager manages the replicas held by a native Mooncake Store P2P peer.
 It allocates blocks, serves local and remote I/O, and moves replicas between
 local DRAM and SSD tiers. The P2P master tracks nodes, segments, and replica
 locations for routing. Each peer manages the bytes for its own replicas and
-uses the [Transfer Engine](transfer-engine/index.md) for network transfers.
+uses the [Transfer Engine](../../../transfer-engine/index.md) for network transfers.
 
 The P2P client service uses `DataManager` for local reads and writes, lookup
 and deletion, replica enumeration, and peer transfer protocols.
@@ -14,7 +14,7 @@ and deletion, replica enumeration, and peer transfer protocols.
 ![DataManager component relationships](data-manager-components.svg)
 
 `ParseDataManagerOptions()` turns the tier JSON into `DataManagerOptions`.
-`DataManager::Create()` initializes the local storage pools from those settings.
+`DataManager::create()` initializes the local storage pools from those settings.
 `DataManager` coordinates request handling, key registration,
 peer leases and I/O. Each `TilerManager` owns a `BlockIndex` for replica visibility
 and a `BlockPool` for physical allocation. For remote I/O, `TransferCoordinator`
@@ -69,6 +69,10 @@ ordered implementation supports `lru`, `multi_lru`, and `tinylfu_lru`.
 Victim selection returns weak tokens, and removal validates the block ID.
 See the [BlockIndex interface](https://github.com/kvcache-ai/Mooncake/blob/P2P-Mooncake-Store/mooncake-store-p2p/include/client/data_manager/block_index.h) for publication, lookup, and removal contracts.
 
+With `tinylfu_lru`, a background worker scans the index in batches after
+frequency estimates decay. It can demote entries to a colder band within
+the same tier, changing eviction order without moving replica data.
+
 ## Local and peer I/O
 
 A local put allocates a block, writes the slices, and commits the replica.
@@ -80,7 +84,7 @@ The P2P client supports two peer transfer directions:
 | Direction | Remote write | Remote read |
 | --- | --- | --- |
 | Reverse (default) | The destination peer pulls data from buffers supplied by the requester and commits its local block. | The owner sends data to the requester's buffers. For an SSD source, the owner first copies the block into registered DRAM. |
-| Forward | The requester reserves space with `PreWrite`, transfers data, and calls `WriteCommit` or `WriteRevoke`. | The requester obtains an address with `PinKey` and initiates the transfer. A lease keeps the source alive. The selected replica must be addressable by Transfer Engine. |
+| Forward | The requester reserves space with `pre_write`, transfers data, and calls `write_commit` or `write_revoke`. | The requester obtains an address with `pin_key` and initiates the transfer. A lease keeps the source alive. The selected replica must be addressable by Transfer Engine. |
 
 Both remote write paths require an addressable destination. If allocation
 fails, the request can return `NO_AVAILABLE_HANDLE`. Background movement
@@ -217,20 +221,18 @@ Allocate, copy and complete destination block
 Revalidate source and publish destination replica
     |
     v
-onboard_keeps_source?
-    | yes (default) --> Keep slower replica
-    | no            --> Remove slower replica
+Keep the slower replica
 ```
 
-The worker can skip allocation and copying in migrate mode if the destination
-has acquired a matching replica by the time the request runs.
+Onboard always retains the source replica. Configuration validation rejects
+`tier_placement.onboard_keeps_source` set to `false`.
 
 ## Transfer lifetime and shutdown
 
 `TransferCoordinator` owns transfer batches until their backend tasks reach
 terminal states. Timeouts can require draining outstanding I/O, so buffers
-must remain valid while the backend can still access them. `Stop()` blocks
-new operations, handles queued work, and drains active work. `Destroy()`
+must remain valid while the backend can still access them. `stop()` blocks
+new operations, handles queued work, and drains active work. `destroy()`
 then releases the tiers and reports their removal through metadata callbacks.
 
 ## SSD durability and restart recovery
@@ -249,9 +251,8 @@ To use DRAM and SSD together, supply a different file or inline JSON through
 `tiered_backend_config`. The client loads one configuration. Cross-node I/O
 requires DRAM registration with Transfer Engine, which is enabled by default.
 
-- [Configuration reference](https://github.com/kvcache-ai/Mooncake/blob/P2P-Mooncake-Store/mooncake-store-p2p/conf/data_manager_configuration.md)
+- {ref}`Tiered storage configuration and allocator node capacity <store-p2p-tiered-storage>` in the [configuration reference](../../../../deployment/store-p2p/configuration.md)
 - [Full DRAM and SSD configuration example](https://github.com/kvcache-ai/Mooncake/blob/P2P-Mooncake-Store/mooncake-store-p2p/conf/data_manager_full_example.json)
-- [Allocator node capacity](https://github.com/kvcache-ai/Mooncake/blob/P2P-Mooncake-Store/mooncake-store-p2p/conf/data_manager_allocator_capacity.md)
 - [DataManager interface](https://github.com/kvcache-ai/Mooncake/blob/P2P-Mooncake-Store/mooncake-store-p2p/include/client/data_manager.h)
 - [DataManager implementation](https://github.com/kvcache-ai/Mooncake/blob/P2P-Mooncake-Store/mooncake-store-p2p/src/client/data_manager.cpp)
 - [Storage components](https://github.com/kvcache-ai/Mooncake/tree/P2P-Mooncake-Store/mooncake-store-p2p/src/client/data_manager)

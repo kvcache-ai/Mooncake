@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="602" viewBox="0 0 1080 602" lang="en" role="img" aria-labelledby="title desc">
+  <title id="title">Node health state machine at the Master</title>
+  <desc id="desc">A node starts in HEALTH. After the disconnection timeout, the Master keeps its locations but excludes it from routing. Heartbeats can restore HEALTH before the Master declares the node failed. The failure timeout can move either state to CRASHED. Routing requires both HEALTH and an ONLINE report.</desc>
+  <defs>
+    <style>
+      text { font-family: Arial, Helvetica, "Liberation Sans", sans-serif; fill: #102f4c; font-size: 21px; }
+      .title { font-size: 31px; font-weight: 700; }
+      .head { font-size: 24px; font-weight: 650; }
+      .bold { font-weight: 600; }
+      .note { font-size: 19px; fill: #405b73; }
+      .white { fill: #fff; }
+      .blue { fill: #1d57a7; }
+      .purple { fill: #7043a3; }
+      .green { fill: #006f64; }
+      .orange { fill: #994910; }
+      .control, .loss, .recovery { fill: none; stroke-linejoin: round; stroke-width: 3; }
+      .control { stroke: #225fb5; marker-end: url(#blue-arrow); }
+      .loss { stroke: #bb5a16; marker-end: url(#orange-arrow); }
+      .recovery { stroke: #008076; marker-end: url(#green-arrow); }
+      .panel { fill: #f4f8fc; stroke: #b7cde0; stroke-width: 1.6; }
+      .inner { fill: #fff; stroke: #c4d5e5; stroke-width: 1.5; }
+      .store { fill: #e3f6f1; stroke: #8ecfc0; stroke-width: 1.5; }
+      .warm { fill: #fff4e8; stroke: #ecc092; stroke-width: 1.5; }
+    </style>
+    <marker id="blue-arrow" viewBox="0 0 12 12" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" refX="11" refY="6" orient="auto">
+      <path d="M0 0 12 6 0 12Z" fill="#225fb5"/>
+    </marker>
+    <marker id="orange-arrow" viewBox="0 0 12 12" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" refX="11" refY="6" orient="auto">
+      <path d="M0 0 12 6 0 12Z" fill="#bb5a16"/>
+    </marker>
+    <marker id="green-arrow" viewBox="0 0 12 12" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" refX="11" refY="6" orient="auto">
+      <path d="M0 0 12 6 0 12Z" fill="#008076"/>
+    </marker>
+  </defs>
+  <rect width="1080" height="602" fill="#fff"/>
+  <text x="24" y="50" class="title">Node health state machine at the Master</text>
+  <path d="M24 74H1056" stroke="#c6d6e4" stroke-width="1.5"/>
+
+  <g id="registration">
+    <circle cx="143" cy="106" r="6" fill="#225fb5"/>
+    <path class="control" d="M143 111V157"/>
+    <text x="163" y="136" class="note bold blue">Node registers</text>
+    <text x="1056" y="131" text-anchor="end" class="note">The Master checks how long it has been since the last heartbeat.</text>
+  </g>
+  <g id="health-states" text-anchor="middle">
+    <rect x="24" y="160" width="238" height="168" rx="11" class="store"/>
+    <text x="143" y="204" class="head green">Healthy</text>
+    <text x="143" y="239" class="bold green">HEALTH</text>
+    <path d="M48 259H238" stroke="#9cd6ca" stroke-width="1.4"/>
+    <text x="143" y="285" class="note">Service must also</text>
+    <text x="143" y="311" class="note">be online</text>
+
+    <rect x="410" y="160" width="260" height="168" rx="11" class="warm"/>
+    <text x="540" y="204" class="head orange">Disconnected</text>
+    <text x="540" y="239" class="bold orange">DISCONNECTION</text>
+    <path d="M434 259H646" stroke="#ecc092" stroke-width="1.4"/>
+    <text x="540" y="285" class="note">Keep locations,</text>
+    <text x="540" y="311" class="note">exclude from routing</text>
+
+    <rect x="818" y="160" width="238" height="168" rx="11" fill="#fff0ec" stroke="#dfafa4" stroke-width="1.5"/>
+    <text x="937" y="204" class="head" style="fill:#963f30">Failed</text>
+    <text x="937" y="239" class="bold" style="fill:#963f30">CRASHED</text>
+    <path d="M842 259H1032" stroke="#dfafa4" stroke-width="1.4"/>
+    <text x="937" y="285" class="note">Remove membership</text>
+    <text x="937" y="311" class="note">record and locations</text>
+  </g>
+
+  <g id="heartbeat-transitions" text-anchor="middle">
+    <text x="336" y="177" class="note bold orange">Disconnect</text>
+    <text x="336" y="200" class="note bold orange">timeout</text>
+    <path class="loss" d="M264 213H407"/>
+    <path class="recovery" d="M408 271H265"/>
+    <text x="336" y="294" class="note bold green">Heartbeats</text>
+    <text x="336" y="317" class="note bold green">resume</text>
+    <text x="744" y="177" class="note bold orange">Failure</text>
+    <text x="744" y="200" class="note bold orange">timeout</text>
+    <path class="loss" d="M672 213H815"/>
+    <path class="loss" d="M143 330V390H937V331"/>
+    <text x="540" y="374" class="bold orange">The failure timeout has already elapsed at the next health check.</text>
+  </g>
+
+  <g id="routing-eligibility" text-anchor="middle">
+    <path d="M24 430H1056" stroke="#c6d6e4" stroke-width="1.5"/>
+    <rect x="24" y="465" width="295" height="108" rx="10" class="panel"/>
+    <text x="171" y="505" class="note">Master’s health check</text>
+    <text x="171" y="544" class="bold blue">Status is HEALTH</text>
+    <text x="359" y="528" class="head">and</text>
+    <rect x="399" y="465" width="295" height="108" rx="10" class="panel"/>
+    <text x="546" y="505" class="note">Latest Real Client report</text>
+    <text x="546" y="544" class="bold blue">Service state is ONLINE</text>
+    <path class="control" d="M695 519H770"/>
+    <rect x="773" y="465" width="283" height="108" rx="10" fill="#102f4c"/>
+    <text x="914" y="516" class="bold white">Eligible for read</text>
+    <text x="914" y="550" class="bold white">and write routes</text>
+  </g>
+</svg>

@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="704" viewBox="0 0 1080 704" role="img" aria-labelledby="title desc" lang="en">
+  <title id="title">Event-driven, pluggable storage tiers in DataManager</title>
+  <desc id="desc">The storage tiers publish events to EventCenter. The offload policy receives commit events and the promotion policy receives access events. When a policy submits a task, MigrationEngine moves or copies blocks between local DRAM and SSD tiers. Separate interfaces let developers extend policies and storage media independently.</desc>
+  <defs>
+    <style>
+      text { font-family: Arial, Helvetica, "Liberation Sans", sans-serif; fill: #102f4c; font-size: 21px; }
+      .title { font-size: 31px; font-weight: 700; }
+      .head { font-size: 24px; font-weight: 700; }
+      .bold { font-weight: 700; }
+      .note { font-size: 19px; fill: #405b73; }
+      .white { fill: #fff; }
+      .blue { fill: #1d57a7; }
+      .green { fill: #006f64; }
+      .orange { fill: #994910; }
+      .control, .event, .data { fill: none; stroke-linejoin: round; }
+      .control { stroke: #225fb5; stroke-width: 3; marker-end: url(#b); }
+      .event { stroke: #be570e; stroke-width: 3; stroke-dasharray: 3 7; stroke-linecap: round; marker-end: url(#p); }
+      .data { stroke: #008076; stroke-width: 5; marker-end: url(#g); }
+      .panel { fill: #f4f8fc; stroke: #b7cde0; stroke-width: 1.6; }
+      .inner { fill: white; stroke: #c4d5e5; stroke-width: 1.5; }
+      .store { fill: #e3f6f1; stroke: #8ecfc0; stroke-width: 1.5; }
+    </style>
+    <marker id="b" viewBox="0 0 12 12" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" refX="11" refY="6" orient="auto">
+      <path d="M0 0 12 6 0 12Z" fill="#225fb5"/>
+    </marker>
+    <marker id="p" viewBox="0 0 12 12" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" refX="11" refY="6" orient="auto">
+      <path d="M0 0 12 6 0 12Z" fill="#be570e"/>
+    </marker>
+    <marker id="g" viewBox="0 0 12 12" markerUnits="userSpaceOnUse" markerWidth="16" markerHeight="16" refX="11" refY="6" orient="auto">
+      <path d="M0 0 12 6 0 12Z" fill="#008076"/>
+    </marker>
+  </defs>
+  <rect width="1080" height="704" fill="white"/>
+  <text x="24" y="54" class="title" style="font-size:29px">Event-driven, pluggable storage tiers</text>
+  <g class="bold">
+    <path class="control" d="M574 43h47"/>
+    <text x="632" y="50" class="note">Tasks</text>
+    <path class="event" d="M748 43h47"/>
+    <text x="806" y="50" class="note">Events</text>
+    <path class="data" d="M920 43h47"/>
+    <text x="979" y="50" class="note">Copies</text>
+  </g>
+  <path d="M24 74H1056" stroke="#c6d6e4" stroke-width="1.5"/>
+
+  <g id="events" text-anchor="middle">
+    <rect x="120" y="96" width="840" height="76" rx="10" fill="#102f4c"/>
+    <text x="540" y="127" class="head white">EventCenter</text>
+    <text x="540" y="155" class="note white">Delivers storage events to subscribers</text>
+    <path class="event" d="M121 610H48V134H116"/>
+    <path class="event" d="M959 610H1032V134H964"/>
+    <rect x="10" y="330" width="76" height="65" fill="white"/>
+    <text x="48" y="354" class="note orange bold">Publish</text>
+    <text x="48" y="381" class="note orange bold">events</text>
+    <rect x="994" y="330" width="76" height="65" fill="white"/>
+    <text x="1032" y="354" class="note orange bold">Publish</text>
+    <text x="1032" y="381" class="note orange bold">events</text>
+    <path class="event" d="M312 174V233"/>
+    <text x="292" y="211" class="note orange bold" text-anchor="end">Commit events</text>
+    <text x="540" y="211" class="note bold">EventConsumer interface</text>
+    <path class="event" d="M768 174V233"/>
+    <text x="787" y="211" class="note orange bold" text-anchor="start">Access events</text>
+  </g>
+
+  <g id="policy" text-anchor="middle">
+    <rect class="panel" x="120" y="236" width="384" height="98" rx="10"/>
+    <text x="312" y="275" class="head">Offload policy</text>
+    <text x="312" y="311" class="note" style="font-size:17px">Select cold blocks at the high watermark</text>
+    <rect class="panel" x="576" y="236" width="384" height="98" rx="10"/>
+    <text x="768" y="275" class="head">Promotion policy</text>
+    <text x="768" y="311" class="note">Check read frequency and free space</text>
+    <path class="control" d="M312 335V393"/>
+    <path class="control" d="M768 335V393"/>
+    <text x="540" y="371" class="bold blue">Submit tasks when conditions are met</text>
+  </g>
+
+  <g id="movement" text-anchor="middle">
+    <rect x="120" y="396" width="840" height="82" rx="10" fill="#e3eefc" stroke="#9cbee6" stroke-width="1.5"/>
+    <text x="540" y="429" class="head blue">MigrationEngine</text>
+    <text x="540" y="461" class="note">Schedules copies between tiers and updates local replica indexes</text>
+    <path class="control" d="M279 479V538"/>
+    <path class="control" d="M801 479V538"/>
+    <text x="540" y="517" class="note bold blue">BlockPool and Copier interfaces</text>
+  </g>
+
+  <g id="storage" text-anchor="middle">
+    <rect class="store" x="120" y="541" width="318" height="139" rx="10"/>
+    <text x="279" y="577" class="head green">DRAM tier</text>
+    <text x="279" y="610" class="note">Block index · Access priority</text>
+    <rect x="137" y="626" width="284" height="39" class="inner" rx="6"/>
+    <text x="279" y="652" class="note green bold" style="font-size:17.5px">DRAM pool · Memory regions</text>
+    <rect x="642" y="541" width="318" height="139" rx="10" fill="#fff4e8" stroke="#ecc092" stroke-width="1.5"/>
+    <text x="801" y="577" class="head orange">SSD tier</text>
+    <text x="801" y="610" class="note">Block index · Access priority</text>
+    <rect x="659" y="626" width="284" height="39" class="inner" rx="6"/>
+    <text x="801" y="652" class="note orange bold">SSD pool · Files</text>
+    <text x="540" y="571" class="bold green">Offload</text>
+    <path class="data" d="M442 589H638"/>
+    <path class="data" d="M638 631H442"/>
+    <text x="540" y="666" class="bold green">Promote</text>
+  </g>
+</svg>

@@ -1,0 +1,109 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="742" viewBox="0 0 1080 742" lang="en" role="img" aria-labelledby="title desc">
+  <title id="title">Master architecture and metadata</title>
+  <desc id="desc">The client manager keeps one record per Real Client. K has two locations on A, in S1 and S2. J is in S1 on B. The Master combines membership records with the routing table and selects A's higher-priority S1 for reads of K. Both nodes qualify as write candidates for a new key.</desc>
+  <defs>
+    <style>
+      text { font-family: Arial, Helvetica, "Liberation Sans", sans-serif; fill: #102f4c; font-size: 21px; }
+      .title { font-size: 31px; font-weight: 700; }
+      .head { font-size: 24px; font-weight: 650; }
+      .bold { font-weight: 600; }
+      .note { font-size: 19px; fill: #405b73; }
+      .white { fill: #fff; }
+      .blue { fill: #1d57a7; }
+      .purple { fill: #7043a3; }
+      .green { fill: #006f64; }
+      .orange { fill: #994910; }
+      .control, .route, .join { fill: none; stroke-linejoin: round; stroke-width: 3; }
+      .control { stroke: #225fb5; marker-end: url(#blue-arrow); }
+      .route { stroke: #8155af; stroke-dasharray: 8 6; marker-end: url(#purple-arrow); }
+      .join { stroke: #8155af; stroke-width: 2.5; }
+      .panel { fill: #f4f8fc; stroke: #b7cde0; stroke-width: 1.6; }
+      .inner { fill: #fff; stroke: #c4d5e5; stroke-width: 1.5; }
+      .position { fill: #fff; stroke: #c7afe1; stroke-width: 1.6; }
+      .store { fill: #e3f6f1; stroke: #8ecfc0; stroke-width: 1.5; }
+      .warm { fill: #fff4e8; stroke: #ecc092; stroke-width: 1.5; }
+    </style>
+    <marker id="blue-arrow" viewBox="0 0 12 12" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" refX="11" refY="6" orient="auto">
+      <path d="M0 0 12 6 0 12Z" fill="#225fb5"/>
+    </marker>
+    <marker id="purple-arrow" viewBox="0 0 12 12" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" refX="11" refY="6" orient="auto">
+      <path d="M0 0 12 6 0 12Z" fill="#8155af"/>
+    </marker>
+  </defs>
+  <rect width="1080" height="742" fill="#fff"/>
+  <text x="24" y="50" class="title">Master architecture and metadata</text>
+  <path class="route" d="M865 42H796"/>
+  <text x="1055" y="49" text-anchor="end" class="note purple bold">Segment lookup</text>
+  <path d="M24 74H1056" stroke="#c6d6e4" stroke-width="1.5"/>
+
+  <g id="client-manager">
+    <rect x="24" y="98" width="504" height="366" rx="12" class="panel"/>
+    <text x="46" y="137" class="head blue">Client manager</text>
+    <text x="506" y="136" text-anchor="end" class="note blue">One record per Real Client</text>
+    <text x="46" y="170" class="note">Endpoint, status, and segments by client ID</text>
+    <g id="client-a" text-anchor="middle">
+      <rect x="42" y="192" width="468" height="148" rx="9" class="inner"/>
+      <text x="107" y="258" class="bold">Node A</text>
+      <text x="107" y="289" class="note" style="font-size:17px">Healthy, online</text>
+      <rect x="172" y="204" width="326" height="56" rx="7" class="store"/>
+      <text x="211" y="240" class="green bold">S1</text>
+      <text x="299" y="240" class="green bold">DRAM</text>
+      <text x="424" y="239" class="note green">Priority 10</text>
+      <rect x="172" y="272" width="326" height="56" rx="7" class="warm"/>
+      <text x="211" y="308" class="orange bold">S2</text>
+      <text x="299" y="308" class="orange bold">SSD</text>
+      <text x="424" y="307" class="note orange">Priority 5</text>
+    </g>
+    <g id="client-b" text-anchor="middle">
+      <rect x="42" y="356" width="468" height="88" rx="9" class="inner"/>
+      <text x="107" y="393" class="bold">Node B</text>
+      <text x="107" y="423" class="note" style="font-size:17px">Healthy, online</text>
+      <rect x="172" y="372" width="326" height="56" rx="7" class="store"/>
+      <text x="211" y="408" class="green bold">S1</text>
+      <text x="299" y="408" class="green bold">DRAM</text>
+      <text x="424" y="407" class="note green">Priority 10</text>
+    </g>
+  </g>
+
+  <g id="route-table">
+    <rect x="610" y="98" width="446" height="366" rx="12" fill="#f8f5fc" stroke="#cdb9e4" stroke-width="1.6"/>
+    <text x="632" y="137" class="head purple">Routing table</text>
+    <text x="632" y="170" class="note">Object size and published locations by key</text>
+    <g text-anchor="middle">
+      <path class="join" d="M792 232H828V300H792 M828 266H866 M792 400H866"/>
+      <rect x="632" y="204" width="160" height="56" rx="7" class="position"/>
+      <text x="712" y="240" class="bold purple">(A, S1)</text>
+      <rect x="632" y="272" width="160" height="56" rx="7" class="position"/>
+      <text x="712" y="308" class="bold purple">(A, S2)</text>
+      <rect x="866" y="204" width="168" height="124" rx="9" class="position"/>
+      <text x="950" y="258" class="head">Key K</text>
+      <text x="950" y="291" class="note">4 MiB</text>
+      <rect x="632" y="372" width="160" height="56" rx="7" class="position"/>
+      <text x="712" y="408" class="bold purple">(B, S1)</text>
+      <rect x="866" y="356" width="168" height="88" rx="9" class="position"/>
+      <text x="950" y="394" class="head">Key J</text>
+      <text x="950" y="424" class="note">2 MiB</text>
+    </g>
+  </g>
+  <g id="location-references">
+    <path class="route" d="M630 232H501"/>
+    <path class="route" d="M630 300H501"/>
+    <path class="route" d="M630 400H501"/>
+  </g>
+
+  <g id="routing">
+    <path class="control" d="M276 465V504"/>
+    <path class="control" d="M833 465V504"/>
+    <rect x="24" y="507" width="1032" height="163" rx="12" fill="#102f4c"/>
+    <text x="540" y="546" class="head white" text-anchor="middle">Master routing service</text>
+    <g text-anchor="middle">
+      <rect x="42" y="566" width="489" height="86" rx="8" fill="#214766"/>
+      <text x="286" y="600" class="white bold">Read route for K</text>
+      <text x="286" y="633" class="white">S1 on A, A’s endpoint, and the object size</text>
+      <rect x="549" y="566" width="489" height="86" rx="8" fill="#214766"/>
+      <text x="793" y="600" class="white bold">Write route for a new key</text>
+      <text x="793" y="633" class="white">Candidate nodes A and B</text>
+    </g>
+  </g>
+  <text x="24" y="714" class="note">This example uses the default policies. Both nodes have enough free space for the new object.</text>
+</svg>

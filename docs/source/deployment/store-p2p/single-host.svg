@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="492" viewBox="0 0 1080 492" role="img" aria-labelledby="title desc" lang="en">
+  <title id="title">Two ways to run a Real Client on one host</title>
+  <desc id="desc">On the left, setup creates a Real Client in the application process. On the right, two applications call setup_dummy to share a standalone Real Client on local port 50052. Neither deployment requires a Master.</desc>
+  <defs>
+    <style>
+      text { font-family: Inter, "Helvetica Neue", Arial, sans-serif; fill: #102f4c; font-size: 22px; }
+      .head { font-size: 26px; font-weight: 650; }
+      .name { font-size: 24px; font-weight: 650; }
+      .note { font-size: 19px; fill: #405b73; }
+      .mono { font-family: "SFMono-Regular",Menlo,Consolas,monospace; font-size: 20px; }
+      .blue { fill: #1d57a7; }
+      .green { fill: #006f64; }
+      .white { fill: #fff; }
+      .panel { fill: #f4f8fc; stroke: #b7cde0; stroke-width: 1.6; }
+      .process { fill: #fff; stroke: #93b2ce; stroke-width: 1.7; }
+      .store { fill: #e3f6f1; stroke: #8ecfc0; stroke-width: 1.5; }
+      .rpc { fill: none; stroke: #225fb5; stroke-width: 3; stroke-linejoin: round; marker-end: url(#ctrl); }
+      .data { fill: none; stroke: #007a70; stroke-width: 4; marker-end: url(#payload); }
+    </style>
+    <marker id="ctrl" viewBox="0 0 12 12" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" refX="11" refY="6" orient="auto-start-reverse">
+      <path d="M0 0 12 6 0 12Z" fill="#225fb5"/>
+    </marker>
+    <marker id="payload" viewBox="0 0 12 12" markerUnits="userSpaceOnUse" markerWidth="15" markerHeight="15" refX="11" refY="6" orient="auto-start-reverse">
+      <path d="M0 0 12 6 0 12Z" fill="#007a70"/>
+    </marker>
+  </defs>
+  <rect width="1080" height="492" fill="#fff"/>
+  <rect class="panel" x="8" y="8" width="520" height="476" rx="15"/>
+  <rect class="panel" x="552" y="8" width="520" height="476" rx="15"/>
+  <g text-anchor="middle">
+    <text x="268" y="53" class="head">Embedded Real Client</text>
+    <text x="812" y="53" class="head">Shared Real Client</text>
+    <rect class="process" x="36" y="80" width="464" height="376" rx="11"/>
+    <text x="268" y="117" class="name">Application process</text>
+    <rect x="64" y="138" width="408" height="52" rx="8" fill="#eaf2ff"/>
+    <text x="268" y="172" class="blue">Application code</text>
+    <path d="M268 190V270" class="rpc"/>
+    <text x="284" y="237" class="mono blue" text-anchor="start">setup(config)</text>
+    <rect x="64" y="272" width="408" height="74" rx="9" fill="#153d5e"/>
+    <text x="268" y="318" class="name white">Real Client</text>
+    <path d="M268 346V384" class="data"/>
+    <rect x="64" y="386" width="408" height="50" rx="8" class="store"/>
+    <text x="268" y="419" class="green">Private DRAM cache</text>
+    <rect class="process" x="580" y="80" width="220" height="110" rx="11"/>
+    <rect class="process" x="824" y="80" width="220" height="110" rx="11"/>
+    <text x="690" y="120" class="name">Process 1</text>
+    <text x="934" y="120" class="name">Process 2</text>
+    <text x="690" y="161" class="blue">Dummy Client</text>
+    <text x="934" y="161" class="blue">Dummy Client</text>
+    <path d="M690 190V250" class="rpc"/>
+    <path d="M934 190V250" class="rpc"/>
+    <text x="812" y="226" class="mono blue">setup_dummy()</text>
+    <rect class="process" x="580" y="252" width="464" height="204" rx="11"/>
+    <rect x="608" y="272" width="408" height="74" rx="9" fill="#153d5e"/>
+    <text x="812" y="303" class="name white">Standalone Real Client</text>
+    <text x="812" y="331" class="mono white">127.0.0.1:50052</text>
+    <path d="M812 346V384" class="data"/>
+    <rect x="608" y="386" width="408" height="50" rx="8" class="store"/>
+    <text x="812" y="419" class="green">Shared DRAM cache</text>
+  </g>
+</svg>

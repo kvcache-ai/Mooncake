@@ -32,11 +32,12 @@ the import raises `ImportError` without switching backends. Build with
 `WITH_STORE_P2P=ON` for P2P. This choice is independent of Transfer Engine
 selection and the standalone commands.
 
-This page describes the shared facade and the default centralized backend. See
-the [Store-RS Python API](store-rs.md) for backend-specific runtime behavior, API
-coverage, and compatibility notes. The
-{ref}`Build with Store-RS <build-with-store-rs>` section shows how to
-build the root wheel with Store-RS enabled.
+This page describes the shared Python interface and the default centralized
+backend. For backend-specific behavior, API coverage, and limitations, see
+the [Store-RS Python API](store-rs.md) and the [Store-P2P Python API](store-p2p.md).
+
+For build instructions, see {ref}`Build with Store-RS <build-with-store-rs>`
+and {ref}`Build with Store-P2P <build-with-store-p2p>`.
 
 ## Quick Start
 

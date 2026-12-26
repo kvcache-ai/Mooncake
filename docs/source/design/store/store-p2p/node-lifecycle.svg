@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="738" viewBox="0 0 1080 738" lang="en" role="img" aria-labelledby="title desc">
+  <title id="title">Node lifecycle and cluster membership</title>
+  <desc id="desc">The Master tracks membership and excludes disconnected nodes from routing. Deregistration or a confirmed failure removes the node record, segments, and replica locations. A Real Client that deregisters enters local-only mode. If it loses contact with the Master for an extended period, it can enter degraded mode and retry in the background.</desc>
+  <defs>
+    <style>
+      text { font-family: Arial, Helvetica, "Liberation Sans", sans-serif; fill: #102f4c; font-size: 21px; }
+      .title { font-size: 31px; font-weight: 700; }
+      .head { font-size: 24px; font-weight: 700; }
+      .bold { font-weight: 700; }
+      .note { font-size: 19px; fill: #405b73; }
+      .white { fill: #fff; }
+      .blue { fill: #1d57a7; }
+      .green { fill: #006f64; }
+      .orange { fill: #994910; }
+      .control, .loss, .data { fill: none; stroke-linejoin: round; }
+      .control { stroke: #225fb5; stroke-width: 3; marker-end: url(#b); }
+      .loss { stroke: #bb5a16; stroke-width: 3; fill: none; marker-end: url(#p); }
+      .data { stroke: #008076; stroke-width: 3; marker-end: url(#g); }
+      .panel { fill: #f4f8fc; stroke: #b7cde0; stroke-width: 1.6; }
+      .inner { fill: white; stroke: #c4d5e5; stroke-width: 1.5; }
+      .store { fill: #e3f6f1; stroke: #8ecfc0; stroke-width: 1.5; }
+    </style>
+    <marker id="b" viewBox="0 0 12 12" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" refX="11" refY="6" orient="auto">
+      <path d="M0 0 12 6 0 12Z" fill="#225fb5"/>
+    </marker>
+    <marker id="p" viewBox="0 0 12 12" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" refX="11" refY="6" orient="auto">
+      <path d="M0 0 12 6 0 12Z" fill="#bb5a16"/>
+    </marker>
+    <marker id="g" viewBox="0 0 12 12" markerUnits="userSpaceOnUse" markerWidth="16" markerHeight="16" refX="11" refY="6" orient="auto">
+      <path d="M0 0 12 6 0 12Z" fill="#008076"/>
+    </marker>
+  </defs>
+  <rect width="1080" height="738" fill="#fff"/>
+  <text class="title" x="24" y="49">Node lifecycle and cluster membership</text>
+  <text class="note" x="24" y="85">The Master and Real Client detect connectivity changes independently and may change state at different times.</text>
+
+  <g id="master-view">
+    <rect x="24" y="111" width="1032" height="54" rx="8" fill="#102f4c"/>
+    <text x="44" y="146" class="head white">Master · Cluster membership</text>
+    <text x="1036" y="145" text-anchor="end" class="note white">Only healthy, online nodes qualify for reads and writes.</text>
+    <g text-anchor="middle">
+      <rect x="24" y="197" width="242" height="102" rx="10" class="panel"/>
+      <text x="145" y="236" class="head">Unregistered</text>
+      <text x="145" y="272" class="note">No active registration</text>
+      <rect x="419" y="197" width="242" height="102" rx="10" class="store"/>
+      <text x="540" y="236" class="head green">Healthy</text>
+      <text x="540" y="272" class="note">Eligible when online</text>
+      <rect x="814" y="197" width="242" height="102" rx="10" fill="#fff4e8" stroke="#ecc092" stroke-width="1.5"/>
+      <text x="935" y="236" class="head orange">Disconnected</text>
+      <text x="935" y="272" class="note">Registered but ineligible</text>
+
+      <text x="342" y="187" class="note bold blue">Register node</text>
+      <text x="342" y="208" class="note bold blue">and segments</text>
+      <path d="M268 220H416" class="control"/>
+      <path d="M417 267H269" class="control"/>
+      <text x="342" y="294" class="note bold blue">Deregister</text>
+
+      <text x="737" y="187" class="note bold orange">Heartbeat</text>
+      <text x="737" y="208" class="note bold orange">timeout</text>
+      <path d="M663 220H811" class="loss"/>
+      <path d="M812 267H664" class="data"/>
+      <text x="737" y="291" class="note bold green">Heartbeats</text>
+      <text x="737" y="312" class="note bold green">resume</text>
+
+      <path d="M935 301V370H145V302" class="loss"/>
+      <text x="540" y="356" class="orange bold">On failure, remove the node, its segments, and replica locations.</text>
+    </g>
+  </g>
+
+  <g id="client-view">
+    <rect x="24" y="405" width="1032" height="54" rx="8" fill="#102f4c"/>
+    <text x="44" y="440" class="head white">Real Client · Service state</text>
+    <text x="1036" y="439" text-anchor="end" class="note white">Local-only and degraded clients can still read and write locally.</text>
+    <g text-anchor="middle">
+      <rect x="24" y="491" width="242" height="102" rx="10" class="panel"/>
+      <text x="145" y="530" class="head blue">Local only</text>
+      <text x="145" y="566" class="note">Awaits registration</text>
+      <rect x="419" y="491" width="242" height="102" rx="10" class="store"/>
+      <text x="540" y="530" class="head green">Online</text>
+      <text x="540" y="566" class="note">Local and remote I/O</text>
+      <rect x="814" y="491" width="242" height="102" rx="10" fill="#fff4e8" stroke="#ecc092" stroke-width="1.5"/>
+      <text x="935" y="530" class="head orange">Degraded</text>
+      <text x="935" y="566" class="note">Retries connection</text>
+      <text x="342" y="499" class="note bold blue">Register</text>
+      <path d="M268 514H416" class="control"/>
+      <path d="M417 561H269" class="control"/>
+      <text x="342" y="588" class="note bold blue">Deregister</text>
+      <text x="737" y="481" class="note bold orange">Repeated</text>
+      <text x="737" y="502" class="note bold orange">timeouts</text>
+      <path d="M663 514H811" class="loss"/>
+      <path d="M812 561H664" class="data"/>
+      <text x="737" y="588" class="note bold green">Re-register</text>
+      <path d="M935 595V651H145V596" class="control"/>
+      <text x="540" y="638" class="bold blue">Deregister while degraded</text>
+    </g>
+  </g>
+  <path d="M24 682H1056" stroke="#c6d6e4" stroke-width="1.5"/>
+  <text x="24" y="716" class="note">New nodes can accept writes. Deregistration removes replica locations from routes without migrating the data.</text>
+</svg>

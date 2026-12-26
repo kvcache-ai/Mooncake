@@ -7,6 +7,7 @@ Kubernetes environments.
 |-------|-------------|
 | [Mooncake Store Deployment and Tuning](mooncake-store-deployment-guide) | Configure Store clients, metadata services, storage tiers, and production tuning. |
 | [Store-RS](store-rs/index) | Build, deploy, configure, and validate the Rust-native Store implementation. |
+| [Store-P2P](store-p2p/index) | Build, deploy, configure, and validate the Store-P2P distributed storage architecture. |
 | [Store-RS Cold-Tier Validation](store-rs/cold-tier) | Review cold-tier validation status and current test entry points. |
 | [KV Cache Sharing and Isolation](kv-cache-sharing-and-isolation) | Define cache-sharing boundaries across models, releases, request groups, and Mooncake tenants. |
 | [Kubernetes Deployment](kubernetes-deployment-guide/index) | Deploy Mooncake Store and Transfer Engine integrations on Kubernetes. |
@@ -19,6 +20,7 @@ Kubernetes environments.
 
 Mooncake Store <mooncake-store-deployment-guide>
 Store-RS <store-rs/index>
+Store-P2P <store-p2p/index>
 Kubernetes <kubernetes-deployment-guide/index>
 Mooncake EP JIT Kernels <mooncake-ep-jit>
 :::
