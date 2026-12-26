@@ -531,8 +531,10 @@ struct SsdMetric {
                                     "SSD total latency quantiles (us)",
                                     {0.5, 0.9, 0.99}, labels),
           ssd_disk_fenced("mooncake_ssd_disk_fenced",
-                          "SSD offload directories fenced by a disk failure",
-                          labels),
+                          "1 after a disk failure fenced the SSD tier", labels),
+          ssd_fenced_disk_count(
+              "mooncake_ssd_fenced_disk_count",
+              "SSD offload directories fenced by a disk failure", labels),
           start_time_(std::chrono::steady_clock::now()) {}
 
     ylt::metric::counter_t ssd_read_bytes;
@@ -548,6 +550,7 @@ struct SsdMetric {
     ylt::metric::summary_t ssd_write_latency_summary;
     ylt::metric::summary_t ssd_total_latency_summary;
     ylt::metric::gauge_t ssd_disk_fenced;
+    ylt::metric::gauge_t ssd_fenced_disk_count;
     std::chrono::steady_clock::time_point start_time_;
 
     // SSD prefetch (SSD->DRAM promotion on exist) observation. Counted on the
@@ -570,6 +573,7 @@ struct SsdMetric {
         ssd_write_latency_summary.serialize(str);
         ssd_total_latency_summary.serialize(str);
         ssd_disk_fenced.serialize(str);
+        ssd_fenced_disk_count.serialize(str);
     }
 
     std::string summary_metrics() {

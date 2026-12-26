@@ -348,7 +348,10 @@ FileStorage::FileStorage(const FileStorageConfig& config,
             OnDiskError(err, op, disk_index);
         });
     // Export 0 from the start: an unset gauge has no series at all.
-    if (ssd_metric_) ssd_metric_->ssd_disk_fenced.update(0);
+    if (ssd_metric_) {
+        ssd_metric_->ssd_disk_fenced.update(0);
+        ssd_metric_->ssd_fenced_disk_count.update(0);
+    }
 
     // Register the client buffer with the process-wide io_uring fixed-buffer
     // mechanism. This must happen before any I/O threads start so that they
@@ -1461,24 +1464,36 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
 }
 
 tl::expected<void, ErrorCode> FileStorage::NotifyEvictedDiskReplicas(
-    const std::vector<std::string>& evicted_keys) {
+    const std::vector<std::string>& evicted_keys,
+    std::vector<std::string>* failed_keys) {
     if (evicted_keys.empty()) return {};
 
     std::optional<ErrorCode> first_error;
-    std::unordered_map<TenantId, std::vector<std::string>, TenantIdHash>
-        keys_by_tenant;
+    struct TenantKeys {
+        std::vector<std::string> keys;
+        std::vector<std::string> storage_keys;  // parallel to keys
+    };
+    std::unordered_map<TenantId, TenantKeys, TenantIdHash> keys_by_tenant;
     for (const auto& storage_key : evicted_keys) {
         auto [tenant_id, key] = TenantId::ParseScopedKey(storage_key);
-        keys_by_tenant[tenant_id].push_back(key);
+        auto& tenant_keys = keys_by_tenant[tenant_id];
+        tenant_keys.keys.push_back(key);
+        if (failed_keys) tenant_keys.storage_keys.push_back(storage_key);
     }
 
-    for (const auto& [tenant_id, keys] : keys_by_tenant) {
+    for (const auto& [tenant_id, tenant_keys] : keys_by_tenant) {
+        const auto& keys = tenant_keys.keys;
         auto results = client_->BatchEvictDiskReplica(keys, tenant_id.value(),
                                                       ReplicaType::LOCAL_DISK);
         if (results.size() != keys.size()) {
             LOG(ERROR) << "BatchEvictDiskReplica returned " << results.size()
                        << " result(s) for " << keys.size()
                        << " key(s), tenant_id=" << tenant_id;
+            if (failed_keys) {
+                failed_keys->insert(failed_keys->end(),
+                                    tenant_keys.storage_keys.begin(),
+                                    tenant_keys.storage_keys.end());
+            }
             if (!first_error.has_value()) {
                 first_error = ErrorCode::INTERNAL_ERROR;
             }
@@ -1495,6 +1510,9 @@ tl::expected<void, ErrorCode> FileStorage::NotifyEvictedDiskReplicas(
                 }
                 if (!first_error.has_value()) {
                     first_error = results[i].error();
+                }
+                if (failed_keys) {
+                    failed_keys->push_back(tenant_keys.storage_keys[i]);
                 }
                 LOG(WARNING)
                     << "Failed to notify master about evicted local disk key: "
@@ -2198,7 +2216,12 @@ void FileStorage::OnDiskError(int err, const char* op, int disk_index) {
                << "), fs_check_errno=" << check_err
                << ", path=" << disk_roots_[disk_index].path
                << ", fenced_disks=" << fenced << "/" << disk_roots_.size();
-    if (ssd_metric_) ssd_metric_->ssd_disk_fenced.inc();
+    if (ssd_metric_) {
+        ssd_metric_->ssd_fenced_disk_count.inc();
+        if (fenced == disk_roots_.size()) {
+            ssd_metric_->ssd_disk_fenced.update(1);
+        }
+    }
     WakeHeartbeat();
 }
 
@@ -2223,7 +2246,9 @@ void FileStorage::ApplyPartialDiskFence() {
         ColdReadInvalidation invalidate(*this);
         out_of_time = storage_backend_->WithdrawFencedDisks(
             [this](const std::vector<std::string>& keys) {
-                return NotifyEvictedDiskReplicas(keys);
+                std::vector<std::string> failed_keys;
+                (void)NotifyEvictedDiskReplicas(keys, &failed_keys);
+                return failed_keys;
             },
             std::chrono::steady_clock::now() + kWithdrawalBudget);
     }

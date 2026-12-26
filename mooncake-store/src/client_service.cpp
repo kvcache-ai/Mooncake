@@ -2454,9 +2454,15 @@ tl::expected<void, ErrorCode> Client::Put(
     // Start put operation
     auto start_result = master_client_.PutStart(key, slice_lengths, client_cfg);
     if (!start_result &&
-        start_result.error() == ErrorCode::OBJECT_ALREADY_EXISTS &&
-        healDanglingLocalDiskReplica(key) == DiskReplicaHealResult::kEvicted) {
-        start_result = master_client_.PutStart(key, slice_lengths, client_cfg);
+        start_result.error() == ErrorCode::OBJECT_ALREADY_EXISTS) {
+        const auto healed = healDanglingLocalDiskReplica(key);
+        if (healed == DiskReplicaHealResult::kEvicted) {
+            start_result =
+                master_client_.PutStart(key, slice_lengths, client_cfg);
+        } else if (healed == DiskReplicaHealResult::kUnavailable) {
+            start_result =
+                tl::unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        }
     }
     if (!start_result) {
         ErrorCode err = start_result.error();
@@ -2676,12 +2682,14 @@ Client::DiskReplicaHealResult Client::healDanglingLocalDiskReplica(
     // the file is still there. Only a proven-gone answer evicts; present or
     // unknown (transport/config trouble) keeps the old idempotent path, so a
     // healthy replica can never be evicted by mistake.
-    const std::optional<bool> file_gone = local_disk_probe_fn_(key);
-    if (file_gone == false) {
-        return DiskReplicaHealResult::kPresent;
+    const auto exists = local_disk_probe_fn_(key);
+    if (!exists) {
+        return exists.error() == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS
+                   ? DiskReplicaHealResult::kUnavailable
+                   : DiskReplicaHealResult::kUnknown;
     }
-    if (file_gone != true) {
-        return DiskReplicaHealResult::kUnknown;
+    if (*exists) {
+        return DiskReplicaHealResult::kPresent;
     }
     auto evicted =
         master_client_.EvictDiskReplica(key, ReplicaType::LOCAL_DISK);
@@ -3077,9 +3085,15 @@ void Client::healDanglingLocalDiskBatchStarts(
                                      replica_lists[j]->replicas, client_id_)) {
             continue;
         }
-        const std::optional<bool> file_gone =
-            local_disk_probe_fn_(candidate_keys[j]);
-        if (file_gone != true) {
+        const auto exists = local_disk_probe_fn_(candidate_keys[j]);
+        if (!exists &&
+            exists.error() == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
+            ops[active_indices[already_exists[j]]].SetTerminalError(
+                exists.error(), PutOperationState::MASTER_FAILED,
+                "The only replica is on a fenced SSD directory");
+            continue;
+        }
+        if (!exists || *exists) {
             continue;
         }
         evict_keys.emplace_back(candidate_keys[j]);

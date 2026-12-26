@@ -757,10 +757,13 @@ class Client {
     /**
      * @brief Installs the existence probe used by the dangling-replica heal.
      * The probe lives outside this class because the offload file storage is
-     * owned by the caller (RealClient), not by Client.
+     * owned by the caller (RealClient), not by Client. It returns whether the
+     * backing file exists. UNAVAILABLE_IN_CURRENT_STATUS means the copy cannot
+     * be read (its directory is fenced); any other error means unknown.
      */
-    void SetLocalDiskProbe(
-        std::function<std::optional<bool>(const std::string& key)> probe) {
+    using LocalDiskProbe =
+        std::function<tl::expected<bool, ErrorCode>(const std::string& key)>;
+    void SetLocalDiskProbe(LocalDiskProbe probe) {
         local_disk_probe_fn_ = std::move(probe);
     }
 
@@ -1088,6 +1091,9 @@ class Client {
         kUnknown,
         // The backing file provably exists; nothing was evicted.
         kPresent,
+        // The only copy is on a fenced directory, which FileStorage is
+        // withdrawing; nothing was evicted. Put must not report success.
+        kUnavailable,
         // The backing file is proven gone and the dangling replica was
         // evicted, so the operation can be retried.
         kEvicted,
@@ -1398,10 +1404,8 @@ class Client {
     // Probe used by healDanglingLocalDiskReplica to prove a completed
     // LOCAL_DISK replica's backing file is gone. Installed by the owner of
     // the offload file storage (RealClient); unset means no local-disk
-    // offload is active and the heal stays inert. true: file is gone,
-    // false: file present, nullopt: unknown (keep the old path).
-    std::function<std::optional<bool>(const std::string& key)>
-        local_disk_probe_fn_;
+    // offload is active and the heal stays inert.
+    LocalDiskProbe local_disk_probe_fn_;
 
     // For high availability
     std::unique_ptr<ha::LeaderCoordinator> leader_coordinator_;

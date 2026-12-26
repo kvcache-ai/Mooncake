@@ -503,13 +503,18 @@ class StorageBackendInterface {
     virtual bool FenceDisk(int /* disk_index */) { return false; }
     virtual bool IsDiskFenced(int /* disk_index */) const { return false; }
 
+    // Withdraws the replicas of these keys from the master and returns the
+    // keys whose replica the master may still hold.
+    using WithdrawalHandler = std::function<std::vector<std::string>(
+        const std::vector<std::string>& keys)>;
+
     // Drops the objects on fenced directories from the index, one bucket at a
     // time, once the handler has withdrawn their replicas from the master.
-    // The files are left alone. A bucket the handler refuses, or one still
+    // The files are left alone. A key the handler returns, or a bucket still
     // being registered, stays indexed for a later call. Returns true if it made
     // progress but stopped at the deadline, so the caller should call again.
     virtual bool WithdrawFencedDisks(
-        const EvictionHandler& /* handler */,
+        const WithdrawalHandler& /* handler */,
         std::chrono::steady_clock::time_point /* deadline */) {
         return false;
     }
@@ -990,6 +995,8 @@ class StorageBackendAdaptor : public StorageBackendInterface {
 struct DiskState {
     int64_t max_total_size = 0;
     int64_t total_size = 0;
+    // Entries of object_bucket_map_ whose bucket is on this disk.
+    int64_t total_keys = 0;
     int64_t pending_write_size = 0;
     int64_t pending_eviction_size = 0;
     struct PendingPhysicalWrite {
@@ -1143,7 +1150,7 @@ class BucketStorageBackend : public StorageBackendInterface {
     bool FenceDisk(int disk_index) override;
     bool IsDiskFenced(int disk_index) const override;
     bool WithdrawFencedDisks(
-        const EvictionHandler& handler,
+        const WithdrawalHandler& handler,
         std::chrono::steady_clock::time_point deadline) override;
     int64_t GetHealthyCapacity() const override;
 
@@ -1485,6 +1492,10 @@ class BucketStorageBackend : public StorageBackendInterface {
     void DetachBucketLocked(
         std::map<int64_t, std::shared_ptr<BucketMetadata>>::iterator bucket_it,
         PendingEviction& pending);
+
+    // Keys and bytes that count toward the node-wide limits: everything
+    // committed, except on fenced disks. Called under mutex_.
+    OffloadMetadata GetAdmissionUsageLocked() const;
 
     void RestorePreparedEviction(PendingEviction&& pending);
 

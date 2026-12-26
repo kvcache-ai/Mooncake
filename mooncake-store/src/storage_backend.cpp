@@ -1982,15 +1982,14 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
     auto enable_offloading_res = IsEnableOffloading();
     if (writer &&
         bucket_backend_config_.eviction_policy == BucketEvictionPolicy::NONE) {
-        auto metadata = GetStoreMetadata();
-        if (!metadata) return tl::make_unexpected(metadata.error());
+        SharedMutexLocker lock(&mutex_, shared_lock);
+        const auto usage = GetAdmissionUsageLocked();
         const auto& object = *batch_object.begin();
+        const auto size = static_cast<int64_t>(object.first.size() +
+                                               object.second.front().size);
         enable_offloading_res =
-            metadata->total_keys + 1 <= file_storage_config_.total_keys_limit &&
-            metadata->total_size +
-                    static_cast<int64_t>(object.first.size() +
-                                         object.second.front().size) <=
-                file_storage_config_.total_size_limit;
+            usage.total_keys + 1 <= file_storage_config_.total_keys_limit &&
+            usage.total_size + size <= file_storage_config_.total_size_limit;
     }
     if (!enable_offloading_res) {
         return tl::make_unexpected(enable_offloading_res.error());
@@ -2149,6 +2148,7 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
         }
         auto& disk = disks_[disk_index];
         disk.total_size += committed_data_size;
+        disk.total_keys += static_cast<int64_t>(committed_indices.size());
         auto ts = 0LL;
         // Update LRU timestamp for in case of eviction.
         if (bucket_backend_config_.eviction_policy ==
@@ -2805,6 +2805,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::Init() {
         buckets_.clear();
         for (auto& disk : disks_) {
             disk.total_size = 0;
+            disk.total_keys = 0;
             disk.pending_write_size = 0;
             disk.pending_eviction_size = 0;
             disk.pending_physical_writes.clear();
@@ -3010,10 +3011,17 @@ tl::expected<void, ErrorCode> BucketStorageBackend::Init() {
                         bucket_id, meta.metadatas[i].offset,
                         meta.metadatas[i].key_size, meta.metadatas[i].data_size,
                         ""};
-                    if (!object_bucket_map_.insert(meta.keys[i],
-                                                   object_metadata) &&
-                        object_bucket_map_.find(meta.keys[i])->bucket_id <
-                            bucket_id) {
+                    if (object_bucket_map_.insert(meta.keys[i],
+                                                  object_metadata)) {
+                        ++disk.total_keys;
+                        continue;
+                    }
+                    const int64_t old_bucket_id =
+                        object_bucket_map_.find(meta.keys[i])->bucket_id;
+                    if (old_bucket_id < bucket_id) {
+                        const int from = buckets_.at(old_bucket_id)->disk_index;
+                        --disks_[from].total_keys;
+                        ++disk.total_keys;
                         object_bucket_map_.insert_or_assign(meta.keys[i],
                                                             object_metadata);
                     }
@@ -3233,9 +3241,10 @@ tl::expected<bool, ErrorCode> BucketStorageBackend::IsExist(
         return false;
     }
     // Whether the file survives is unknown, and probing a dead device could
-    // block while mutex_ is held.
+    // block while mutex_ is held. The distinct error tells Put that the copy
+    // cannot be read, unlike a probe that merely failed.
     if (IsDiskFenced(disk_index)) {
-        return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
     auto path = GetBucketDataPath(bucket_id, disk_index);
     if (!path) {
@@ -3278,7 +3287,7 @@ bool BucketStorageBackend::IsDiskFenced(int disk_index) const {
 }
 
 bool BucketStorageBackend::WithdrawFencedDisks(
-    const EvictionHandler& handler,
+    const WithdrawalHandler& handler,
     std::chrono::steady_clock::time_point deadline) {
     std::vector<int64_t> bucket_ids;
     {
@@ -3292,6 +3301,7 @@ bool BucketStorageBackend::WithdrawFencedDisks(
     }
     size_t withdrawn = 0;
     size_t refused = 0;
+    bool progress = false;
     bool timed_out = false;
     for (const int64_t bucket_id : bucket_ids) {
         if (std::chrono::steady_clock::now() >= deadline) {
@@ -3314,23 +3324,43 @@ bool BucketStorageBackend::WithdrawFencedDisks(
             disks_[pending.disk_index].pending_eviction_size +=
                 pending.evicted_size;
         }
-        if (handler && !pending.keys.empty() && !handler(pending.keys)) {
-            // Queue behind the other buckets, so that refusals cannot use up
-            // every call's deadline.
-            pending.rotated_buckets.insert(bucket_id);
-            RestorePreparedEviction(std::move(pending));
-            ++refused;
+        std::vector<std::string> unresolved;
+        if (handler && !pending.keys.empty()) {
+            unresolved = handler(pending.keys);
+        }
+        if (unresolved.empty()) {
+            CommitPreparedEviction(pending);
+            ++withdrawn;
+            progress = true;
             continue;
         }
-        CommitPreparedEviction(pending);
-        ++withdrawn;
+        progress |= unresolved.size() < pending.keys.size();
+        ++refused;
+        // Queue behind the other buckets, so that refusals cannot use up every
+        // call's deadline.
+        pending.rotated_buckets.insert(bucket_id);
+        const std::unordered_set<std::string> keep(unresolved.begin(),
+                                                   unresolved.end());
+        SharedMutexLocker lock(&mutex_);
+        // Keys the master did withdraw are released now, so that they can be
+        // offloaded to a healthy disk; restoring skips them.
+        for (const auto& key : pending.keys) {
+            if (keep.contains(key)) continue;
+            auto it = evicting_objects_.find(key);
+            if (it != evicting_objects_.end() &&
+                it->second.metadata.bucket_id == bucket_id) {
+                pending_eviction_keys_.erase(key);
+                evicting_objects_.erase(it);
+            }
+        }
+        RestorePreparedEvictionLocked(std::move(pending));
     }
     if (withdrawn != 0 || refused != 0) {
         LOG(INFO) << "action=withdraw_fenced_disks, withdrawn_buckets="
                   << withdrawn << ", refused_buckets=" << refused
                   << ", timed_out=" << timed_out;
     }
-    return timed_out && withdrawn != 0;
+    return timed_out && progress;
 }
 
 int64_t BucketStorageBackend::GetHealthyCapacity() const {
@@ -3371,17 +3401,12 @@ tl::expected<bool, ErrorCode> BucketStorageBackend::IsEnableOffloading() {
         return true;
     }
 
-    auto store_metadata_result = GetStoreMetadata();
-    if (!store_metadata_result) {
-        LOG(ERROR) << "Failed to get store metadata: "
-                   << store_metadata_result.error();
-        return tl::make_unexpected(store_metadata_result.error());
-    }
-    const auto& store_metadata = store_metadata_result.value();
+    SharedMutexLocker lock(&mutex_, shared_lock);
+    const auto usage = GetAdmissionUsageLocked();
     auto enable_offloading =
-        store_metadata.total_keys + bucket_backend_config_.bucket_keys_limit <=
+        usage.total_keys + bucket_backend_config_.bucket_keys_limit <=
             file_storage_config_.total_keys_limit &&
-        store_metadata.total_size + bucket_backend_config_.bucket_size_limit <=
+        usage.total_size + bucket_backend_config_.bucket_size_limit <=
             file_storage_config_.total_size_limit;
     return enable_offloading;
 }
@@ -3501,6 +3526,19 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BucketScan(
         }
     }
     return 0;
+}
+
+OffloadMetadata BucketStorageBackend::GetAdmissionUsageLocked() const {
+    int64_t keys = static_cast<int64_t>(object_bucket_map_.size());
+    int64_t size = 0;
+    for (size_t i = 0; i < disks_.size(); ++i) {
+        if (IsDiskFenced(static_cast<int>(i))) {
+            keys -= disks_[i].total_keys;
+        } else {
+            size += disks_[i].total_size;
+        }
+    }
+    return OffloadMetadata(keys, size);
 }
 
 tl::expected<OffloadMetadata, ErrorCode>
@@ -3937,10 +3975,10 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
             auto write_result =
                 file->vector_write(iovs.data() + i, count, offset);
             if (!write_result) {
-                const int write_errno = errno;
+                NotifyDiskError(file->sys_errno(), "pwritev", disk_index);
                 LOG(ERROR) << "vector_write failed for: " << bucket_id
-                           << ", error: " << write_result.error() << " ("
-                           << strerror(write_errno) << ")";
+                           << ", error: " << write_result.error()
+                           << ErrnoSuffix(file->sys_errno());
                 return tl::make_unexpected(write_result.error());
             }
             offset += static_cast<off_t>(write_result.value());
@@ -4183,6 +4221,7 @@ void BucketStorageBackend::RollbackCommittedBucket(
             object_bucket_map_.erase_if(key, [&](const auto& metadata) {
                 if (metadata.bucket_id != bucket_id) return false;
                 disk.total_size -= metadata.data_size + metadata.key_size;
+                --disk.total_keys;
                 return true;
             });
         }
@@ -4194,8 +4233,9 @@ void BucketStorageBackend::RollbackCommittedBucket(
             auto it = buckets_.find(old.bucket_id);
             if (it != buckets_.end() &&
                 object_bucket_map_.insert(keys[source.key_index], old)) {
-                disks_[it->second->disk_index].total_size +=
-                    old.data_size + old.key_size;
+                auto& old_disk = disks_[it->second->disk_index];
+                old_disk.total_size += old.data_size + old.key_size;
+                ++old_disk.total_keys;
             }
         }
 
@@ -4509,14 +4549,16 @@ BucketStorageBackend::PrepareEvictionOnDiskLocked(
         if (!result.write_keys.empty()) {
             if (bucket_backend_config_.eviction_policy ==
                 BucketEvictionPolicy::NONE) {
-                int64_t reserved_size = 0;
-                for (const auto& entry : disks_) {
-                    reserved_size +=
-                        entry.total_size + entry.pending_write_size;
+                const auto usage = GetAdmissionUsageLocked();
+                int64_t reserved_size = usage.total_size;
+                for (size_t i = 0; i < disks_.size(); ++i) {
+                    if (IsDiskFenced(static_cast<int>(i))) continue;
+                    reserved_size += disks_[i].pending_write_size;
                 }
                 // IsEnableOffloading() is only an advisory snapshot. Reserve
                 // against committed data and every concurrent writer here.
-                if (object_bucket_map_.size() + pending_write_keys_.size() +
+                if (static_cast<size_t>(usage.total_keys) +
+                            pending_write_keys_.size() +
                             result.write_keys.size() >
                         static_cast<size_t>(
                             file_storage_config_.total_keys_limit) ||
@@ -4832,6 +4874,7 @@ void BucketStorageBackend::DetachBucketLocked(
                 const int64_t object_size =
                     metadata.data_size + metadata.key_size;
                 disk.total_size -= object_size;
+                --disk.total_keys;
                 evicted_size += object_size;
                 evicted_object = metadata;
                 return true;
@@ -4914,8 +4957,9 @@ void BucketStorageBackend::FinishEvictingKeysLocked(
                 // A newer write may already own and account for this key.
                 const auto& old = it->second.metadata;
                 if (restore && object_bucket_map_.insert(key, old)) {
-                    disks_[pending.disk_index].total_size +=
-                        old.data_size + old.key_size;
+                    auto& disk = disks_[pending.disk_index];
+                    disk.total_size += old.data_size + old.key_size;
+                    ++disk.total_keys;
                 }
                 pending_eviction_keys_.erase(key);
                 evicting_objects_.erase(it);
@@ -5173,6 +5217,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::DeleteBucket(
             object_bucket_map_.erase_if(key, [&](const auto& metadata) {
                 if (metadata.bucket_id != bucket_id) return false;
                 disk.total_size -= metadata.data_size + metadata.key_size;
+                --disk.total_keys;
                 return true;
             });
         }
@@ -5333,6 +5378,7 @@ void BucketStorageBackend::UnmapKeys(
             object_bucket_map_.erase_if(key, [&](const auto& mapped) {
                 if (mapped.bucket_id != bucket_id) return false;
                 disk.total_size -= mapped.data_size + mapped.key_size;
+                --disk.total_keys;
                 return true;
             });
         }

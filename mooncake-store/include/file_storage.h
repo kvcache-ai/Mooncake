@@ -395,8 +395,10 @@ class FileStorage {
 
     tl::expected<void, ErrorCode> RunDiskWatermarkEviction();
 
+    // failed_keys, if given, receives the keys the master may still list.
     tl::expected<void, ErrorCode> NotifyEvictedDiskReplicas(
-        const std::vector<std::string>& evicted_keys);
+        const std::vector<std::string>& evicted_keys,
+        std::vector<std::string>* failed_keys = nullptr);
 
     tl::expected<void, ErrorCode> BatchLoad(
         std::unordered_map<std::string, Slice>& batch_object,
