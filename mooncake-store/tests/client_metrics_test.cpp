@@ -6,7 +6,9 @@
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
+#include <filesystem>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -758,6 +760,142 @@ TEST_F(ClientMetricsTest, HttpMetricsPortConflictDoesNotFailSetup) {
 
     EXPECT_EQ(second_client->tearDownAll(), 0);
     EXPECT_EQ(first_client->tearDownAll(), 0);
+}
+
+TEST_F(ClientMetricsTest, HttpSsdDailyWriteBytesExportedAfterOffload) {
+    ScopedEnv metric_env("MC_STORE_CLIENT_METRIC");
+    ScopedEnv backend_env("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR");
+    ScopedEnv bucket_keys_env("MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT");
+    ScopedEnv heartbeat_env("MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS");
+    ScopedEnv local_buf_env("MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES");
+    setenv("MC_STORE_CLIENT_METRIC", "1", 1);
+    setenv("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+           "bucket_storage_backend", 1);
+    setenv("MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT", "1", 1);
+    setenv("MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS", "1", 1);
+    setenv("MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES", "1048576", 1);
+
+    std::unordered_set<int> used_ports;
+    const int http_port = GetTestPort(used_ports);
+    const int client_port = GetTestPort(used_ports);
+    const int rpc_port = GetTestPort(used_ports);
+    ASSERT_GT(http_port, 0);
+    ASSERT_GT(client_port, 0);
+    ASSERT_GT(rpc_port, 0);
+
+    mooncake::testing::InProcMaster master;
+    ASSERT_TRUE(master.Start(mooncake::InProcMasterConfigBuilder()
+                                 .set_enable_offload(true)
+                                 .set_default_kv_lease_ttl(0)
+                                 .set_http_metadata_port(0)
+                                 .build()));
+
+    std::error_code ec;
+    const auto ssd_dir =
+        std::filesystem::temp_directory_path() /
+        ("mooncake_http_daily_ssd_" + std::to_string(http_port) + "_" +
+         std::to_string(
+             std::chrono::steady_clock::now().time_since_epoch().count()));
+    ASSERT_TRUE(std::filesystem::create_directories(ssd_dir, ec))
+        << ec.message();
+    struct DirCleanup {
+        std::filesystem::path path;
+        ~DirCleanup() {
+            std::error_code rm_ec;
+            std::filesystem::remove_all(path, rm_ec);
+        }
+    } cleanup{ssd_dir};
+
+    auto client = RealClient::create();
+    auto setup_result = client->setup_internal(
+        "127.0.0.1:" + std::to_string(client_port), "P2PHANDSHAKE",
+        16 * 1024 * 1024, 4 * 1024 * 1024, "tcp", "", master.master_address(),
+        nullptr, "", rpc_port, /*enable_ssd_offload=*/true,
+        /*start_offload_rpc_server=*/true, ssd_dir.string(), "default",
+        /*enable_client_http_server=*/true, http_port);
+    ASSERT_TRUE(setup_result.has_value()) << toString(setup_result.error());
+
+    auto parse_metric_value =
+        [](const std::string& body,
+           const std::string& name) -> std::optional<int64_t> {
+        std::istringstream lines(body);
+        std::string line;
+        while (std::getline(lines, line)) {
+            if (line.starts_with(name + "{") || line.starts_with(name + " ")) {
+                const auto space = line.rfind(' ');
+                if (space == std::string::npos) return std::nullopt;
+                try {
+                    return static_cast<int64_t>(
+                        std::stod(line.substr(space + 1)));
+                } catch (...) {
+                    return std::nullopt;
+                }
+            }
+        }
+        return std::nullopt;
+    };
+
+    const std::string metrics_url =
+        "http://127.0.0.1:" + std::to_string(http_port) + "/metrics";
+    const std::string summary_url =
+        "http://127.0.0.1:" + std::to_string(http_port) + "/metrics/summary";
+
+    auto initial_metrics = FetchUrl(metrics_url);
+    ASSERT_EQ(initial_metrics.status, 200);
+    auto initial_daily = parse_metric_value(initial_metrics.body,
+                                            "mooncake_ssd_daily_write_bytes");
+    ASSERT_TRUE(initial_daily.has_value()) << initial_metrics.body;
+    EXPECT_EQ(*initial_daily, 0);
+
+    auto initial_summary = FetchUrl(summary_url);
+    ASSERT_EQ(initial_summary.status, 200);
+    EXPECT_NE(initial_summary.body.find("SSD Daily Write: 0 B"),
+              std::string::npos)
+        << initial_summary.body;
+
+    constexpr size_t kPayloadBytes = 64 * 1024;
+    std::string payload(kPayloadBytes, 'd');
+    ReplicateConfig rep_cfg;
+    rep_cfg.replica_num = 1;
+    ASSERT_EQ(client->put("http-daily-ssd-key",
+                          std::span<const char>(payload.data(), payload.size()),
+                          rep_cfg),
+              0);
+
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    int64_t observed_daily = 0;
+    int64_t observed_total = 0;
+    HttpResponse latest_metrics;
+    while (std::chrono::steady_clock::now() < deadline) {
+        latest_metrics = FetchUrl(metrics_url);
+        if (latest_metrics.status == 200) {
+            auto daily = parse_metric_value(latest_metrics.body,
+                                            "mooncake_ssd_daily_write_bytes");
+            auto total = parse_metric_value(latest_metrics.body,
+                                            "mooncake_ssd_write_bytes_total");
+            if (daily.has_value() &&
+                *daily >= static_cast<int64_t>(kPayloadBytes)) {
+                observed_daily = *daily;
+                observed_total = total.value_or(0);
+                break;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+
+    EXPECT_EQ(observed_daily, static_cast<int64_t>(kPayloadBytes))
+        << latest_metrics.body;
+    EXPECT_EQ(observed_total, static_cast<int64_t>(kPayloadBytes))
+        << latest_metrics.body;
+
+    auto final_summary = FetchUrl(summary_url);
+    ASSERT_EQ(final_summary.status, 200);
+    EXPECT_NE(final_summary.body.find("SSD Daily Write: 64.00 KB"),
+              std::string::npos)
+        << final_summary.body;
+
+    EXPECT_EQ(client->tearDownAll(), 0);
 }
 
 }  // namespace mooncake::test

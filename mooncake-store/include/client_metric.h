@@ -4,7 +4,10 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <ctime>
+#include <functional>
 #include <iomanip>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -12,6 +15,7 @@
 #include <unordered_set>
 #include <vector>
 #include <ylt/metric/counter.hpp>
+#include <ylt/metric/gauge.hpp>
 #include <ylt/metric/histogram.hpp>
 #include <ylt/metric/summary.hpp>
 #include "allocator_metric.h"
@@ -497,11 +501,20 @@ inline const std::vector<double> kSsdLatencyBucket = {
 };
 
 struct SsdMetric {
-    SsdMetric(std::map<std::string, std::string> labels = {})
+    using SystemClockFn =
+        std::function<std::chrono::system_clock::time_point()>;
+
+    SsdMetric(std::map<std::string, std::string> labels = {},
+              SystemClockFn system_clock_fn = {})
         : ssd_read_bytes("mooncake_ssd_read_bytes_total",
                          "Total bytes read from SSD", labels),
           ssd_write_bytes("mooncake_ssd_write_bytes_total",
                           "Total bytes written to SSD", labels),
+          ssd_daily_write_bytes(
+              "mooncake_ssd_daily_write_bytes",
+              "Bytes written to SSD on the current local calendar day (resets "
+              "at local 00:00)",
+              labels),
           ssd_read_ops("mooncake_ssd_read_ops_total",
                        "Total number of SSD read operations (key count)",
                        labels),
@@ -532,10 +545,21 @@ struct SsdMetric {
                                     {0.5, 0.9, 0.99}, labels),
           ssd_disk_fenced("mooncake_ssd_disk_fenced",
                           "1 after a disk failure fenced the SSD tier", labels),
-          start_time_(std::chrono::steady_clock::now()) {}
+          start_time_(std::chrono::steady_clock::now()),
+          system_clock_fn_(
+              system_clock_fn
+                  ? std::move(system_clock_fn)
+                  : []() { return std::chrono::system_clock::now(); }),
+          daily_write_day_(LocalCalendarDay(system_clock_fn_())) {
+        // ylt omits untouched zero gauges from Prometheus output; initialize
+        // explicitly so the series is emitted even before the first write or
+        // immediately after midnight rollover.
+        ssd_daily_write_bytes.update(0);
+    }
 
     ylt::metric::counter_t ssd_read_bytes;
     ylt::metric::counter_t ssd_write_bytes;
+    ylt::metric::gauge_t ssd_daily_write_bytes;
     ylt::metric::counter_t ssd_read_ops;
     ylt::metric::counter_t ssd_write_ops;
     ylt::metric::histogram_t ssd_read_latency_us;
@@ -555,9 +579,58 @@ struct SsdMetric {
     std::atomic<uint64_t> prefetch_complete_total{0};
     std::atomic<uint64_t> prefetch_fail_total{0};
 
+    // Records a completed SSD write batch/stream into both cumulative counters
+    // and the current-day write gauge.
+    void ObserveWrite(int64_t ops, int64_t bytes, uint64_t latency_us) {
+        if (ops > 0) {
+            ssd_write_ops.inc(ops);
+            ssd_total_ops.inc(ops);
+        }
+        if (bytes > 0) {
+            ssd_write_bytes.inc(bytes);
+            ssd_total_bytes.inc(bytes);
+        }
+        RecordDailyWriteBytes(bytes);
+        ssd_write_latency_us.observe(latency_us);
+        ssd_write_latency_summary.observe(latency_us);
+        ssd_total_latency_us.observe(latency_us);
+        ssd_total_latency_summary.observe(latency_us);
+    }
+
+    // Adds bytes written to SSD to the current local calendar day's total,
+    // resetting to 0 whenever the local calendar day changes. Non-positive
+    // values still check for day rollover without modifying the daily total.
+    void RecordDailyWriteBytes(int64_t bytes) {
+        std::lock_guard<std::mutex> lock(daily_write_mutex_);
+        const bool rolled_over = RolloverDailyWriteLocked();
+        if (bytes > 0) {
+            if (daily_write_bytes_ >
+                std::numeric_limits<int64_t>::max() - bytes) {
+                daily_write_bytes_ = std::numeric_limits<int64_t>::max();
+            } else {
+                daily_write_bytes_ += bytes;
+            }
+            ssd_daily_write_bytes.update(daily_write_bytes_);
+        } else if (rolled_over) {
+            ssd_daily_write_bytes.update(0);
+        }
+    }
+
+    // Returns bytes written to SSD on the current local calendar day,
+    // resetting the gauge to 0 if the local calendar day has rolled over.
+    int64_t GetDailyWriteBytes() {
+        std::lock_guard<std::mutex> lock(daily_write_mutex_);
+        if (RolloverDailyWriteLocked()) {
+            ssd_daily_write_bytes.update(0);
+        }
+        return daily_write_bytes_;
+    }
+
     void serialize(std::string& str) {
+        (void)GetDailyWriteBytes();
         ssd_read_bytes.serialize(str);
         ssd_write_bytes.serialize(str);
+        ssd_daily_write_bytes.serialize(str);
         ssd_read_ops.serialize(str);
         ssd_write_ops.serialize(str);
         ssd_read_latency_us.serialize(str);
@@ -577,6 +650,7 @@ struct SsdMetric {
 
         auto read_bytes = ssd_read_bytes.value();
         auto write_bytes = ssd_write_bytes.value();
+        auto daily_write_bytes = GetDailyWriteBytes();
         auto read_ops = ssd_read_ops.value();
         auto write_ops = ssd_write_ops.value();
 
@@ -607,6 +681,9 @@ struct SsdMetric {
                << (write_ops / elapsed_s);
         }
         ss << "\n";
+
+        ss << "SSD Daily Write: " << byte_size_to_string(daily_write_bytes)
+           << "\n";
 
         auto total_bytes = ssd_total_bytes.value();
         auto total_ops = ssd_total_ops.value();
@@ -639,6 +716,45 @@ struct SsdMetric {
     }
 
    private:
+    // Local calendar date encoded as YYYYMMDD (e.g., 20261221) so midnight
+    // rollover stays aligned with local 00:00 across DST transitions.
+    static int64_t LocalCalendarDay(std::chrono::system_clock::time_point tp) {
+        const std::time_t now_time = std::chrono::system_clock::to_time_t(tp);
+        std::tm local_tm{};
+#ifdef _WIN32
+        if (localtime_s(&local_tm, &now_time) != 0) {
+            return static_cast<int64_t>(now_time / 86400);
+        }
+#else
+        if (localtime_r(&now_time, &local_tm) == nullptr) {
+            return static_cast<int64_t>(now_time / 86400);
+        }
+#endif
+        return static_cast<int64_t>(local_tm.tm_year + 1900) * 10000 +
+               static_cast<int64_t>(local_tm.tm_mon + 1) * 100 +
+               static_cast<int64_t>(local_tm.tm_mday);
+    }
+
+    // Requires daily_write_mutex_. Reads the non-blocking clock source under
+    // the lock to linearize midnight rollovers across concurrent writers and
+    // scrapes. Returns true when the local calendar day rolled over.
+    bool RolloverDailyWriteLocked() {
+        const int64_t today = LocalCalendarDay(system_clock_fn_());
+        if (today != daily_write_day_) {
+            daily_write_day_ = today;
+            daily_write_bytes_ = 0;
+            return true;
+        }
+        return false;
+    }
+
+    SystemClockFn system_clock_fn_;
+    // Protects daily_write_day_, daily_write_bytes_, and synchronized updates
+    // to ssd_daily_write_bytes across offload workers and metrics scrapes.
+    std::mutex daily_write_mutex_;
+    int64_t daily_write_day_{0};
+    int64_t daily_write_bytes_{0};
+
     std::string format_summary_percentiles(ylt::metric::summary_t& summary) {
         double sum = 0;
         uint64_t count = 0;
