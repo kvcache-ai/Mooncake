@@ -1934,10 +1934,21 @@ class FileStorageTest : public ::testing::Test {
         return file_storage.config_.enable_dfs;
     }
 
-    tl::expected<void, ErrorCode> FileStorageNotifyEvictedDiskReplicas(
+    tl::expected<StorageBackendInterface::EvictionResults, ErrorCode>
+    FileStorageNotifyEvictedDiskReplicas(
         FileStorage& fileStorage,
         const std::vector<std::string>& evicted_keys) {
         return fileStorage.NotifyEvictedDiskReplicas(evicted_keys);
+    }
+
+    std::shared_ptr<StorageBackendInterface> GetStorageBackend(
+        FileStorage& fileStorage) {
+        return fileStorage.storage_backend_;
+    }
+
+    tl::expected<void, ErrorCode> FileStorageRunDiskWatermarkEviction(
+        FileStorage& fileStorage) {
+        return fileStorage.RunDiskWatermarkEviction();
     }
 
     tl::expected<void, ErrorCode> FileStorageGroupOffloadingKeysByBucket(
@@ -2430,7 +2441,7 @@ class FileStorageTest : public ::testing::Test {
                   static_cast<int64_t>(expected_keys.size()));
 
         for (const auto& key : expected_keys) {
-            auto query_result = fileStorage.client_->Query(key);
+            auto query_result = fileStorage.client_->QueryReadOnly(key);
             ASSERT_TRUE(query_result.has_value());
             bool has_local_disk_replica = false;
             for (const auto& replica : query_result->replicas) {
@@ -2459,7 +2470,7 @@ class FileStorageTest : public ::testing::Test {
             ASSERT_TRUE(exists.has_value());
             EXPECT_FALSE(exists.value());
 
-            auto query_result = fileStorage.client_->Query(key);
+            auto query_result = fileStorage.client_->QueryReadOnly(key);
             ASSERT_FALSE(query_result.has_value());
             EXPECT_EQ(query_result.error(), ErrorCode::OBJECT_NOT_FOUND);
         }
@@ -4333,7 +4344,7 @@ TEST_F(FileStorageTest, NotifyEvictedDiskReplicasUsesTenantScopedKeys) {
     ASSERT_TRUE(client.value()->NotifyOffloadSuccess(tasks, metadatas));
 
     for (const auto& task : tasks) {
-        auto before = client.value()->BatchQuery({key}, task.tenant_id);
+        auto before = client.value()->BatchQueryReadOnly({key}, task.tenant_id);
         ASSERT_EQ(before.size(), 1);
         ASSERT_TRUE(before[0].has_value());
         bool has_local_disk_replica = false;
@@ -4347,9 +4358,12 @@ TEST_F(FileStorageTest, NotifyEvictedDiskReplicasUsesTenantScopedKeys) {
         file_storage, {TenantId("tenant_a").MakeScopedKey(key),
                        TenantId("tenant_b").MakeScopedKey(key)});
     ASSERT_TRUE(notify_result.has_value());
+    ASSERT_EQ(notify_result->size(), 2);
+    EXPECT_TRUE((*notify_result)[0]);
+    EXPECT_TRUE((*notify_result)[1]);
 
     for (const auto& task : tasks) {
-        auto after = client.value()->BatchQuery({key}, task.tenant_id);
+        auto after = client.value()->BatchQueryReadOnly({key}, task.tenant_id);
         ASSERT_EQ(after.size(), 1);
         ASSERT_FALSE(after[0].has_value());
         EXPECT_EQ(after[0].error(), ErrorCode::OBJECT_NOT_FOUND);
@@ -4606,6 +4620,87 @@ TEST_F(FileStorageTest,
     config.kv_cache_kinds = std::vector<KVCacheKind>{
         KVCacheKind::FULL, KVCacheKind::SWA, KVCacheKind::MAMBA};
     RunBatchPutHealWipeScenario(data_path, config);
+}
+
+TEST_F(FileStorageTest,
+       BatchPutAfterPhysicalWipePreservesReplacementAndReportsUnhealed) {
+    testing::InProcMaster master;
+    auto master_config =
+        InProcMasterConfigBuilder().set_enable_offload(true).build();
+    ASSERT_TRUE(master.Start(master_config));
+
+    std::string local_rpc_addr =
+        "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    auto client = Client::Create(local_rpc_addr, master.metadata_url(), "tcp",
+                                 std::nullopt, master.master_address());
+    ASSERT_TRUE(client.has_value());
+    ASSERT_TRUE(client.value()->MountLocalDiskSegment(true).has_value());
+
+    constexpr size_t kSegSize = 32 * 1024 * 1024;
+    void* seg_ptr = allocate_buffer_allocator_memory(kSegSize);
+    ASSERT_NE(seg_ptr, nullptr);
+    auto free_seg = std::unique_ptr<void, void (*)(void*)>(
+        seg_ptr, [](void* p) { free_memory("buffer_allocator", p); });
+    ASSERT_TRUE(
+        client.value()->MountSegment(seg_ptr, kSegSize, "tcp").has_value());
+    SimpleAllocator allocator(16 * 1024 * 1024);
+    ASSERT_TRUE(client.value()
+                    ->RegisterLocalMemory(allocator.getBase(), 16 * 1024 * 1024,
+                                          "cpu:0", false, false)
+                    .has_value());
+
+    // Register 65 LOCAL_DISK-only keys on master (index 0 will be concurrently
+    // replaced before conditional heal; index 64 exceeds the 64-key heal cap).
+    std::vector<ObjectKey> keys;
+    keys.reserve(65);
+    keys.push_back("wiped_replaced");
+    for (int i = 0; i < 64; ++i) {
+        keys.push_back("wiped_" + std::to_string(i));
+    }
+    std::vector<StorageObjectMetadata> metas(keys.size());
+    for (auto& m : metas) {
+        m.data_size = 64;
+        m.transport_endpoint = local_rpc_addr;
+    }
+    ASSERT_TRUE(client.value()->NotifyOffloadSuccess(keys, metas).has_value());
+
+    bool replaced_once = false;
+    client.value()->SetLocalDiskProbe(
+        [&](const std::string& k) -> std::optional<bool> {
+            if (k == "wiped_replaced" && !replaced_once) {
+                replaced_once = true;
+                // Simulate a concurrent writer replacing the replica after
+                // healDanglingLocalDiskBatchStarts inspected the old ReplicaID.
+                EXPECT_TRUE(
+                    client.value()->Remove(k, /*force=*/true).has_value());
+                StorageObjectMetadata replacement;
+                replacement.data_size = 64;
+                replacement.transport_endpoint = local_rpc_addr;
+                EXPECT_TRUE(client.value()
+                                ->NotifyOffloadSuccess({k}, {replacement})
+                                .has_value());
+            }
+            return true;
+        });
+
+    std::string payload(64, 'z');
+    std::vector<std::vector<Slice>> batched_slices;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        void* buf = allocator.allocate(64);
+        ASSERT_NE(buf, nullptr);
+        std::memcpy(buf, payload.data(), 64);
+        batched_slices.push_back({Slice{buf, 64}});
+    }
+
+    auto results = client.value()->BatchPut(keys, batched_slices, {});
+    ASSERT_EQ(results.size(), keys.size());
+    EXPECT_TRUE(results[0].has_value())
+        << "Concurrently replaced replica must preserve idempotent success";
+    for (size_t i = 1; i < 64; ++i) {
+        EXPECT_TRUE(results[i].has_value()) << "i=" << i;
+    }
+    ASSERT_FALSE(results[64].has_value());
+    EXPECT_EQ(results[64].error(), ErrorCode::OBJECT_NOT_FOUND);
 }
 
 TEST_F(FileStorageTest, ClassifyDiskErrno) {

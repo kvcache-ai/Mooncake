@@ -7946,10 +7946,17 @@ TEST_F(MasterServiceHATest, RemovedReplicaDoesNotVetoBucketBeforeCleanup) {
     ASSERT_EQ(1u, hits.size());
     ASSERT_TRUE(hits.front().value_or(false));
 
+    const auto replicas =
+        ReplicaDescriptorsForTesting(service, kDefaultTenant, "hot");
+    const auto local = std::find_if(
+        replicas.begin(), replicas.end(),
+        [](const auto& replica) { return replica.is_local_disk_replica(); });
+    ASSERT_NE(local, replicas.end());
+
     // The old API hides the leased copy before its durable callback erases it.
     writer->HoldCallbacks();
-    auto removed = service.EvictDiskReplica(owner, "hot", kDefaultTenant,
-                                            ReplicaType::LOCAL_DISK);
+    auto removed = service.EvictDiskReplicaIfCurrent(
+        owner, "hot", kDefaultTenant, ReplicaType::LOCAL_DISK, local->id);
     auto hidden = service.GetReplicaList("hot", kDefaultTenant);
     auto results =
         service.BatchEvictLocalDiskBuckets(owner, {"hot", "cold"}, {2});

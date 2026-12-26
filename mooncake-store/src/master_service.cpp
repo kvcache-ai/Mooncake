@@ -7576,6 +7576,33 @@ tl::expected<void, ErrorCode> MasterService::InvalidateSharedKv(
     return {};
 }
 
+eviction::LocalDiskUnitPolicy MasterService::MakeLocalDiskUnitPolicy(
+    const UUID& client_id, ReplicaType replica_type) const {
+    eviction::LocalDiskUnitPolicy::TargetPredicate target;
+    if (replica_type == ReplicaType::DISK) {
+        target = [](const Replica& replica) {
+            return replica.is_disk_replica();
+        };
+    }
+    return eviction::LocalDiskUnitPolicy(
+        client_id,
+        {.managed_group =
+             [this](const std::string& group) {
+                 return weight_manager_.IsManagedGroup(group);
+             },
+         .readable = [this](const Replica& r) { return IsReplicaReadable(r); },
+         .kind_control =
+             [this](const ObjectMetadata& meta) {
+                 return KindEvictControl(meta);
+             },
+         .soft_pin_active =
+             [this](const eviction::Candidate& c) {
+                 return IsSoftPinActive(c.object, c.now);
+             },
+         .allow_soft_pinned = allow_evict_soft_pinned_objects_},
+        std::move(target));
+}
+
 auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
                                          const std::string& key,
                                          const TenantId& tenant_id,
@@ -7632,6 +7659,19 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
         LOG(INFO) << "key=" << key << ", replica_id=" << *expected_replica_id
                   << ", info=eviction_precondition_miss";
         return false;
+    }
+
+    if (expected_replica_id == nullptr) {
+        const auto policy = MakeLocalDiskUnitPolicy(client_id, replica_type);
+        auto plan = policy.Decide(
+            {accessor.View(), eviction::Clock::now(), /*fallback=*/false});
+        if (!plan && plan.error() != eviction::SkipReason::kNothingToRelease) {
+            VLOG(1) << "key=" << key
+                    << ", tenant_id=" << object_id.tenant_id.value()
+                    << ", info=skip_protected_last_disk_replica";
+            return tl::make_unexpected(
+                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        }
     }
 
     if (ha_journal_.IsActive()) {
@@ -7734,22 +7774,8 @@ MasterService::BatchEvictLocalDiskBuckets(
             bucket_ends.size(), tl::make_unexpected(ErrorCode::INVALID_PARAMS));
     }
 
-    const eviction::LocalDiskUnitPolicy policy(
-        client_id,
-        {.managed_group =
-             [this](const std::string& group) {
-                 return weight_manager_.IsManagedGroup(group);
-             },
-         .readable = [this](const Replica& r) { return IsReplicaReadable(r); },
-         .kind_control =
-             [this](const ObjectMetadata& meta) {
-                 return KindEvictControl(meta);
-             },
-         .soft_pin_active =
-             [this](const eviction::Candidate& c) {
-                 return IsSoftPinActive(c.object, c.now);
-             },
-         .allow_soft_pinned = allow_evict_soft_pinned_objects_});
+    const auto policy =
+        MakeLocalDiskUnitPolicy(client_id, ReplicaType::LOCAL_DISK);
     const auto target = [&policy](const Replica& r) {
         return policy.Targets(r);
     };

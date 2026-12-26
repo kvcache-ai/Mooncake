@@ -21,13 +21,18 @@ class LocalDiskUnitPolicy final : public EvictionPolicy {
         bool allow_soft_pinned;
     };
 
-    LocalDiskUnitPolicy(UUID owner, Checks checks)
-        : owner_(owner), checks_(std::move(checks)) {}
+    using TargetPredicate = std::function<bool(const Replica&)>;
+
+    LocalDiskUnitPolicy(UUID owner, Checks checks, TargetPredicate target = {})
+        : owner_(owner),
+          checks_(std::move(checks)),
+          target_(std::move(target)) {}
 
     bool Targets(const Replica& replica) const {
         // A previous eviction owns cleanup of a removed replica.
         return replica.status() != ReplicaStatus::REMOVED &&
-               replica.get_local_disk_client_id() == owner_;
+               (target_ ? target_(replica)
+                        : replica.get_local_disk_client_id() == owner_);
     }
 
     tl::expected<Plan, SkipReason> Decide(
@@ -72,6 +77,7 @@ class LocalDiskUnitPolicy final : public EvictionPolicy {
    private:
     UUID owner_;
     Checks checks_;
+    TargetPredicate target_;
 };
 
 }  // namespace mooncake::eviction
