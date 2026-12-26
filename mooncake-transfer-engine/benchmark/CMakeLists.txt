@@ -245,8 +245,22 @@ if(BUILD_UNIT_TESTS)
             "${CMAKE_CURRENT_SOURCE_DIR}/../tent/include")
   add_test(NAME tebench_target_metrics_test COMMAND tebench_target_metrics_test)
 
-  add_executable(tebench_bench_runner_test tests/bench_runner_test.cpp
-                                           bench_runner.cpp utils.cpp)
+  add_executable(
+    tebench_bench_runner_test
+    tests/bench_runner_test.cpp
+    main.cpp
+    bench_runner.cpp
+    bench_config.cpp
+    workload_config.cpp
+    utils.cpp
+    split_output.cpp
+    qos_metrics_adapter.cpp
+    target_metrics.cpp)
+  target_compile_definitions(tebench_bench_runner_test PRIVATE TEBENCH_NO_MAIN)
+  if(NOT USE_TENT)
+    target_sources(tebench_bench_runner_test
+                   PRIVATE ../tent/src/common/qos_metrics.cpp)
+  endif()
   target_link_libraries(tebench_bench_runner_test PRIVATE transfer_engine gtest
                                                           gtest_main)
   if(USE_TENT)

@@ -13,9 +13,15 @@
 // limitations under the License.
 
 #include "bench_runner.h"
+#include "bench_config.h"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <csignal>
+#include <cstdlib>
+#include <cstring>
 #include <future>
 #include <thread>
 
@@ -61,6 +67,108 @@ class FakeRunner : public BenchRunner {
         return targetSlotAddress(base, length, bytes, slot_id);
     }
 };
+
+// Exercise the real measurement loop with a backend that can report success
+// while skipping all or part of a READ.
+class VerifiedReadRunner : public FakeRunner {
+   public:
+    enum Copy { Full, SkipFirst, SkipSecond, DropBlock, DropLastByte };
+    static constexpr size_t kBlock = 16;
+
+    VerifiedReadRunner(const AddressLayout& layout, Copy copy) : copy_(copy) {
+        target_handles_ = {1};
+        const auto base = reinterpret_cast<uint64_t>(remote_.data());
+        fillOrVerifyLayoutRuns(base, kBlock, layout, stableDataSeed(base),
+                               false);
+        // Simulate a successful warmup without depending on wall-clock timing.
+        local_ = remote_;
+    }
+
+    std::optional<uint64_t> getLocalBufferBase(int, uint64_t) const override {
+        return reinterpret_cast<uint64_t>(local_.data());
+    }
+    std::optional<uint64_t> getTargetBufferBase(int, uint64_t) const override {
+        return reinterpret_cast<uint64_t>(remote_.data());
+    }
+
+    double runSingleTransfer(uint64_t addr, uint64_t, uint64_t target,
+                             uint64_t block, uint64_t batch, OpCode op,
+                             uint64_t, IntentType,
+                             const uint64_t* offsets) override {
+        if (op != READ || block != kBlock || batch != 2) return -1;
+        // The gap between discrete blocks must survive the local fill.
+        if (offsets &&
+            !std::equal(local_.begin() + kBlock, local_.begin() + 2 * kBlock,
+                        remote_.begin() + kBlock)) {
+            return -1;
+        }
+        ++reads;
+        // Stop after two operations in this single-worker child process.
+        if (reads == 2) XferBenchConfig::duration = 0;
+        if ((reads == 1 && copy_ == SkipFirst) ||
+            (reads == 2 && copy_ == SkipSecond)) {
+            return 1.0;
+        }
+        for (size_t i = 0; i < batch; ++i) {
+            if (reads == 2 && copy_ == DropBlock && i == 0) continue;
+            const auto offset = offsets ? offsets[i] : i * block;
+            const bool shorten =
+                reads == 2 && copy_ == DropLastByte && i == batch - 1;
+            std::memcpy(reinterpret_cast<void*>(addr + offset),
+                        reinterpret_cast<const void*>(target + offset),
+                        shorten ? block - 1 : block);
+        }
+        return 1.0;
+    }
+
+    int reads = 0;
+
+   private:
+    Copy copy_;
+    std::array<uint8_t, 3 * kBlock> remote_{}, local_{};
+};
+
+// Run in a death-test child so the worker and flag changes are isolated.
+void runVerifiedReads(const char* spec, VerifiedReadRunner::Copy copy) {
+    using C = XferBenchConfig;
+    C::target_seg_name = "fake";
+    C::op_type = "read_verify";
+    C::target_access = "fixed";
+    C::addr_layout = spec;
+    C::warmup_ms = 0;
+    C::duration = 30;
+    C::start_batch_size = C::max_batch_size = 2;
+    C::start_block_size = C::max_block_size = VerifiedReadRunner::kBlock;
+    OpMode mode;
+    AddressLayout layout;
+    std::string error;
+    ASSERT_TRUE(parseOpMode(&mode, &error)) << error;
+    ASSERT_TRUE(
+        buildAddressLayout(spec, C::start_block_size, 2, &layout, &error))
+        << error;
+    VerifiedReadRunner runner(layout, copy);
+    ASSERT_EQ(runner.startInitiator(1), 0);
+    const int rc =
+        processBatchSizes(runner, C::start_block_size, 2, 1, mode, {});
+    runner.stopInitiator();
+    std::_Exit(rc == 0 && runner.reads == 2 ? EXIT_SUCCESS : EXIT_FAILURE);
+}
+
+TEST(BenchRunnerDeathTest, ReadVerifyRequiresEveryReadToOverwriteThePayload) {
+    using Runner = VerifiedReadRunner;
+    for (const char* layout : {"contiguous", "1,1"}) {
+        SCOPED_TRACE(layout);
+        EXPECT_EXIT(runVerifiedReads(layout, Runner::Full),
+                    ::testing::ExitedWithCode(0), "");
+        for (auto fault : {Runner::SkipFirst, Runner::SkipSecond,
+                           Runner::DropBlock, Runner::DropLastByte}) {
+            SCOPED_TRACE(fault);
+            EXPECT_EXIT(runVerifiedReads(layout, fault),
+                        ::testing::KilledBySignal(SIGABRT),
+                        "Inconsistent data detected");
+        }
+    }
+}
 
 TEST(BenchRunnerTest, RunsEveryTaskAndReusesThePool) {
     FakeRunner runner;
