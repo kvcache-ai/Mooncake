@@ -265,7 +265,7 @@ Unregisters the region.
 
 - `addr`: The starting address of the registration space;
 - `update_metadata`: Whether to publish the unregistration to the metadata service.
-- Return value: If successful, returns 0; otherwise, returns a negative value.
+- Return value: If successful, returns 0; otherwise, returns a negative value. For RDMA, `unregisterLocalMemory` waits for in-flight local slices referencing the region to complete (up to 5 s) before deregistering the MR, and returns `ERR_BATCH_BUSY` without deregistering if transfers remain in flight or another unregister for the same address is already draining.
 
 #### TransferEngine::allocateSharedMemory
 

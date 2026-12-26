@@ -10,6 +10,7 @@
 //   Phase 5 — performance benchmarks (latency and throughput logging)
 //   Phase 6 — FaultyTransport network-fault integration
 
+use std::collections::BTreeSet;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -27,8 +28,8 @@ use mooncake_store_rs_metadata::InMemoryMetadataBackend;
 use mooncake_store_test_utils::transport::{FaultyTransport, TestTransport};
 
 use crate::{
-    metrics_test_lock, snapshot_metrics, MooncakeCompatibilityFacade, ObjectRef, PutRequest,
-    ReplicationPolicy, StoreClientBuilder,
+    metrics_test_lock, snapshot_metrics, MooncakeCompatibilityFacade, MultiBufferPutRequest,
+    ObjectRef, PutRequest, ReplicationPolicy, StoreClientBuilder,
 };
 
 use super::{
@@ -260,17 +261,23 @@ fn remove_nonexistent_returns_not_found_or_ok() {
 }
 
 #[test]
-fn overwrite_updates_data() {
+fn duplicate_put_is_rejected_and_preserves_original_data() {
     let meta = Arc::new(InMemoryMetadataBackend::new());
     let transport = Arc::new(TestTransport::new("ow-seg"));
     let client = make_writer(&meta, &transport);
     client.register_local_memory().expect("register");
 
     client.put("key", b"first").expect("first put");
-    client.put("key", b"second").expect("second put");
+    let error = client
+        .put("key", b"second")
+        .expect_err("duplicate put must fail");
+    assert!(matches!(error, StoreError::Conflict(_)));
 
     let got = client.get("key").expect("get");
-    assert_eq!(got, b"second", "overwrite must update the stored value");
+    assert_eq!(
+        got, b"first",
+        "duplicate put must preserve the stored value"
+    );
 }
 
 #[test]
@@ -1358,19 +1365,21 @@ fn data_integrity_repeated_pattern() {
 }
 
 #[test]
-fn data_integrity_multiple_overwrites_preserve_latest() {
+fn repeated_duplicate_puts_preserve_first_value() {
     let meta = Arc::new(InMemoryMetadataBackend::new());
     let transport = Arc::new(TestTransport::new("ow-int-seg"));
     let client = make_writer(&meta, &transport);
     client.register_local_memory().expect("register");
 
-    for i in 0..10 {
-        client
+    client.put("ow-key", b"iter-0").expect("initial put");
+    for i in 1..10 {
+        let error = client
             .put("ow-key", format!("iter-{i}").as_bytes())
-            .expect("put");
+            .expect_err("duplicate put must fail");
+        assert!(matches!(error, StoreError::Conflict(_)));
     }
     let got = client.get("ow-key").expect("get");
-    assert_eq!(got, b"iter-9", "last overwrite must win");
+    assert_eq!(got, b"iter-0", "first put must remain authoritative");
 }
 
 // ===========================================================================
@@ -1422,23 +1431,25 @@ fn multi_tenant_remove_in_tenant_does_not_affect_other() {
 }
 
 // ===========================================================================
-// Additional stress — overwrite burst, multi-tenant fanout
+// Additional stress — duplicate put burst, multi-tenant fanout
 // ===========================================================================
 
 #[test]
-fn stress_rapid_overwrite_100_times() {
+fn stress_rapid_duplicate_put_100_times() {
     let meta = Arc::new(InMemoryMetadataBackend::new());
     let transport = Arc::new(TestTransport::new("ow-stress-seg"));
     let client = make_writer(&meta, &transport);
     client.register_local_memory().expect("register");
 
-    for i in 0..100 {
-        client
+    client.put("burst-key", b"v0").expect("initial put");
+    for i in 1..100 {
+        let error = client
             .put("burst-key", format!("v{i}").as_bytes())
-            .expect("put");
+            .expect_err("duplicate put must fail");
+        assert!(matches!(error, StoreError::Conflict(_)));
     }
     let got = client.get("burst-key").expect("get");
-    assert_eq!(got, b"v99", "after 100 overwrites latest value wins");
+    assert_eq!(got, b"v0", "duplicate puts must preserve the first value");
 }
 
 #[test]
@@ -1521,6 +1532,31 @@ fn snapshot_policy_survives_public_put_and_requires_force_cleanup() {
 }
 
 #[test]
+fn snapshot_policy_upsert_with_changed_same_size_payload_conflicts() {
+    let meta = Arc::new(InMemoryMetadataBackend::new());
+    let transport = Arc::new(TestTransport::new("snapshot-upsert-conflict"));
+    let client = make_writer(&meta, &transport);
+    client.register_local_memory().unwrap();
+
+    let original = b"original";
+    client
+        .put_with_policy("snapshot-upsert", original, &snapshot_policy())
+        .unwrap();
+
+    let replacement = b"newbytes";
+    assert_eq!(original.len(), replacement.len());
+    let buffers = [replacement.as_slice()];
+    let request =
+        MultiBufferPutRequest::new("snapshot-upsert", &buffers).replication(snapshot_policy());
+    let error = client
+        .batch_upsert_from_multi_buffers(&[request])
+        .expect_err("hard-pinned upsert must reject changed bytes");
+    assert!(matches!(error, StoreError::Conflict(_)));
+    assert_eq!(client.get("snapshot-upsert").unwrap(), original);
+    client.remove("snapshot-upsert", true).unwrap();
+}
+
+#[test]
 fn snapshot_policy_survives_public_batch_put() {
     let meta = Arc::new(InMemoryMetadataBackend::new());
     let transport = Arc::new(TestTransport::new("snapshot-batch-policy"));
@@ -1572,4 +1608,119 @@ fn snapshot_hard_pin_survives_public_allocation_pressure() {
     assert!(client.put("pressure", &[9; 32]).is_err());
     assert_eq!(client.get("snapshot").unwrap(), vec![7; 32]);
     client.remove("snapshot", true).unwrap();
+}
+
+#[test]
+fn flatten_single_host_buffer_reuses_input_slice() {
+    let input = b"single-buffer";
+    let buffers = [input.as_slice()];
+    let flattened = crate::client::flatten_buffers_with_device_staging(&buffers).unwrap();
+    assert_eq!(flattened.as_ptr(), input.as_ptr());
+    assert_eq!(flattened.as_ref(), input);
+}
+
+#[test]
+fn upsert_reclaims_bounded_segment_capacity() {
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let transport = Arc::new(TestTransport::new("upsert-capacity-segment"));
+    let segment_name = "upsert-capacity-segment";
+    let client = StoreClientBuilder::new(metadata, "upsert-capacity-writer")
+        .state(ClientLifecycleState::Active)
+        .segment_name(segment_name)
+        .transport(transport)
+        .local_memory(storage_config_with_bytes(16))
+        .build(test_future_expiry_ms())
+        .expect("client should build");
+    client.register_local_memory().unwrap();
+
+    let policy = ReplicationPolicy::new().preferred_segment(segment_name);
+    let mut offsets = BTreeSet::new();
+    for round in 0..16u8 {
+        let payload = vec![round; 8];
+        let buffers = [payload.as_slice()];
+        let request =
+            MultiBufferPutRequest::new("upsert-capacity-key", &buffers).replication(policy.clone());
+        let route = client
+            .batch_upsert_from_multi_buffers(&[request])
+            .expect("upsert should fit after reclaim")
+            .pop()
+            .expect("upsert should return one route");
+        let replica = route.replicas.first().expect("route should have a replica");
+        assert_eq!(replica.segment_name, SegmentName::new(segment_name));
+        offsets.insert(replica.segment_offset);
+        assert!(
+            offsets.len() <= 2,
+            "upsert leaked bounded capacity: offsets={offsets:?}"
+        );
+        assert_eq!(client.get("upsert-capacity-key").unwrap(), payload);
+    }
+}
+
+#[test]
+fn batch_filter_respects_tenants_and_keeps_the_first_result_on_failure() {
+    let meta = Arc::new(InMemoryMetadataBackend::new());
+    let transport = Arc::new(TestTransport::new("batch-scope"));
+    let client = make_writer(&meta, &transport);
+    client.register_local_memory().unwrap();
+    let other = ReplicationPolicy::new().with_soft_pin(true);
+    let statuses = client.batch_put_statuses(&[
+        PutRequest::new("shared", b"value").tenant("a"),
+        PutRequest::new("shared", b"value")
+            .tenant("b")
+            .replication(other),
+        PutRequest::new("shared", b"value").tenant("a"),
+    ]);
+    assert!(statuses[0].is_ok() && statuses[1].is_ok(), "{statuses:?}");
+    assert!(matches!(statuses[2], Err(StoreError::Conflict(_))));
+    for tenant in ["a", "b"] {
+        assert_eq!(client.get_in_tenant(tenant, "shared").unwrap(), b"value");
+    }
+
+    // The first buffer is unregistered. Retrying the same key later in the
+    // batch would hide the invalid descriptor and publish an unexpected route.
+    let unregistered = b"value";
+    let mut registered = unregistered.to_vec();
+    let ptr = registered.as_mut_ptr().cast();
+    client.register_buffer(ptr, registered.len()).unwrap();
+    let statuses = client.batch_put_from_statuses(&[
+        crate::PutFromRequest::new(
+            "duplicate",
+            unregistered.as_ptr().cast(),
+            unregistered.len(),
+        ),
+        crate::PutFromRequest::new("duplicate", ptr, registered.len()),
+        crate::PutFromRequest::new("independent", ptr, registered.len()),
+    ]);
+    client.unregister_buffer(ptr, registered.len()).unwrap();
+    assert!(matches!(statuses[0], Err(StoreError::Allocator(_))));
+    assert!(
+        matches!(statuses[1], Err(StoreError::Conflict(_))),
+        "{statuses:?}"
+    );
+    assert!(statuses[2].is_ok());
+    assert!(!client.is_exist("duplicate").unwrap());
+}
+
+#[test]
+fn batch_put_statuses_keep_first_duplicate_and_continue_other_keys() {
+    let meta = Arc::new(InMemoryMetadataBackend::new());
+    let transport = Arc::new(TestTransport::new("batch-duplicate-status-seg"));
+    let client = make_writer(&meta, &transport);
+    client.register_local_memory().expect("register");
+
+    let requests = [
+        PutRequest::new("duplicate", b"first"),
+        PutRequest::new("duplicate", b"second"),
+        PutRequest::new("independent", b"third"),
+    ];
+    let statuses = client.batch_put_statuses(&requests);
+
+    assert!(statuses[0].is_ok());
+    assert!(matches!(statuses[1], Err(StoreError::Conflict(_))));
+    assert!(statuses[2].is_ok());
+    assert_eq!(client.get("duplicate").expect("get duplicate"), b"first");
+    assert_eq!(
+        client.get("independent").expect("get independent"),
+        b"third"
+    );
 }

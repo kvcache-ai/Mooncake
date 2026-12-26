@@ -196,7 +196,7 @@ impl StorageOwnerState {
                 .cold_tier_devices
                 .nof_targets
                 .pending_backing(route, length, checksum)?
-                .map(&wrap_nof));
+                .map(wrap_nof));
         }
         let select_devices = |s: &Self| -> Result<Vec<ColdTierDeviceRecord>> {
             if replica_count > 1 {

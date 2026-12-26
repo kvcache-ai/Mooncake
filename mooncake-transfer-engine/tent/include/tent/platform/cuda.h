@@ -149,7 +149,8 @@ class CudaSharedMemory {
 
 class CudaPlatform : public Platform {
    public:
-    CudaPlatform(std::shared_ptr<Config> config) : conf(std::move(config)) {}
+    CudaPlatform(std::shared_ptr<Config> config)
+        : Platform(std::move(config)) {}
 
     virtual ~CudaPlatform() {}
 
@@ -191,9 +192,17 @@ class CudaPlatform : public Platform {
     // kCurrentDevice for host memory.
     Status getPointerDeviceId(void* addr, int& device);
 
-    std::shared_ptr<Config> conf;
     CUDAStreamPool stream_pool;
 };
+
+// Validate that `stream` is a non-default, non-capturing CUDA stream with a
+// valid CUDA context (pure read-only preflight; does not enqueue GPU work).
+Status validateCudaStreamForWait(cudaStream_t stream);
+
+// Enqueue device-side waits on a non-default, non-capturing CUDA stream in
+// that stream's CUDA context, restoring the caller's CUDA context on return.
+Status enqueueStreamWaitOnEvents(cudaStream_t stream, const cudaEvent_t* events,
+                                 size_t count);
 
 }  // namespace tent
 }  // namespace mooncake
