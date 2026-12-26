@@ -390,7 +390,9 @@ WrappedMasterService::BatchReplicaClear(
             failure_count);
     }
 
-    timer.LogResponseExpected(result);
+    if (!result.has_value()) {
+        timer.LogResponseExpected(result);
+    }
     return result;
 }
 
@@ -484,7 +486,7 @@ WrappedMasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
             auto error = results[i].error();
             if (error == ErrorCode::OBJECT_NOT_FOUND ||
                 error == ErrorCode::REPLICA_IS_NOT_READY) {
-                VLOG(1) << "BatchGetReplicaList failed for key[" << i << "] '"
+                VLOG(2) << "BatchGetReplicaList failed for key[" << i << "] '"
                         << keys[i] << "': " << toString(error);
             } else {
                 LOG(ERROR) << "BatchGetReplicaList failed for key[" << i

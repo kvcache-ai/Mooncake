@@ -3300,7 +3300,7 @@ auto MasterService::ExistKeyImpl(const std::string& key,
     MetadataAccessorRO accessor(this,
                                 MakeObjectIdentityForRequest(key, tenant_id));
     if (!accessor.Exists()) {
-        VLOG(1) << "key=" << key << ", info=object_not_found";
+        VLOG(2) << "key=" << key << ", info=object_not_found";
         return false;
     }
 
@@ -4869,7 +4869,7 @@ auto MasterService::BatchReplicaClear(
                         continue;
                     }
                     cleared_keys.emplace_back(key);
-                    VLOG(1)
+                    VLOG(2)
                         << "BatchReplicaClear: tenant=" << normalized_tenant
                         << " successfully cleared all replicas for key=" << key
                         << " for client_id=" << client_id;
@@ -4880,7 +4880,7 @@ auto MasterService::BatchReplicaClear(
             // Erase the entire metadata (all replicas will be deallocated)
             accessor.Erase();
             cleared_keys.emplace_back(key);
-            VLOG(1) << "BatchReplicaClear: tenant=" << normalized_tenant
+            VLOG(2) << "BatchReplicaClear: tenant=" << normalized_tenant
                     << " successfully cleared all replicas for key=" << key
                     << " for client_id=" << client_id;
         } else {
@@ -4954,7 +4954,7 @@ auto MasterService::BatchReplicaClear(
                         continue;
                     }
                     cleared_keys.emplace_back(key);
-                    VLOG(1) << "BatchReplicaClear: tenant=" << normalized_tenant
+                    VLOG(2) << "BatchReplicaClear: tenant=" << normalized_tenant
                             << " successfully cleared replicas on segment_name="
                             << segment_name << " for key=" << key
                             << " for client_id=" << client_id;
@@ -4982,7 +4982,7 @@ auto MasterService::BatchReplicaClear(
             }
 
             cleared_keys.emplace_back(key);
-            VLOG(1) << "BatchReplicaClear: tenant=" << normalized_tenant
+            VLOG(2) << "BatchReplicaClear: tenant=" << normalized_tenant
                     << " successfully cleared replicas on segment_name="
                     << segment_name << " for key=" << key
                     << " for client_id=" << client_id;
@@ -5084,7 +5084,7 @@ auto MasterService::GetReplicaList(const std::string& key,
         MasterMetricManager::instance().inc_total_get_nums();
 
         if (!accessor.Exists()) {
-            VLOG(1) << "key=" << key << ", info=object_not_found";
+            VLOG(2) << "key=" << key << ", info=object_not_found";
             return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
         }
         return ReadReplicaList(object_id.tenant_id, key, accessor.Get(),
@@ -5228,7 +5228,7 @@ MasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
         MasterMetricManager::instance().inc_total_get_nums();
         MetadataAccessorRO accessor(this, normalized_tenant, keys[i]);
         if (!accessor.Exists()) {
-            VLOG(1) << "key=" << keys[i] << ", info=object_not_found";
+            VLOG(2) << "key=" << keys[i] << ", info=object_not_found";
             continue;
         }
         results[i] = ReadReplicaList(normalized_tenant, keys[i], accessor.Get(),
@@ -5529,7 +5529,7 @@ auto MasterService::InsertMetadata(
     replica_list.reserve(replicas.size());
     eligible_replica_ids.reserve(replicas.size());
     int i = 0;
-    VLOG(1) << "PutStart, create replicas: client_id=" << client_id
+    VLOG(2) << "PutStart, create replicas: client_id=" << client_id
             << ", key=" << key << ", value_length=" << value_length;
     for (const auto& replica : replicas) {
         const auto desc = replica.get_descriptor();
@@ -5542,19 +5542,19 @@ auto MasterService::InsertMetadata(
 
         if (replica.is_memory_replica()) {
             const auto& mem_desc = desc.get_memory_descriptor();
-            VLOG(1) << "Replica #" << ++i << ": buffer_address="
+            VLOG(2) << "Replica #" << ++i << ": buffer_address="
                     << mem_desc.buffer_descriptor.buffer_address_
                     << ", transport_endpoint="
                     << mem_desc.buffer_descriptor.transport_endpoint_;
         } else if (replica.is_nof_replica()) {
             const auto& nof_desc = desc.get_nof_descriptor();
-            VLOG(1) << "Replica #" << ++i << ": buffer_address="
+            VLOG(2) << "Replica #" << ++i << ": buffer_address="
                     << nof_desc.buffer_descriptor.buffer_address_
                     << ", transport_endpoint="
                     << nof_desc.buffer_descriptor.transport_endpoint_;
         } else if (replica.is_dfs_replica()) {
             const auto& dfs_desc = desc.get_dfs_descriptor();
-            VLOG(1) << "Replica #" << ++i << ": dfs_file=" << dfs_desc.file_path
+            VLOG(2) << "Replica #" << ++i << ": dfs_file=" << dfs_desc.file_path
                     << ", offset=" << dfs_desc.offset
                     << ", shard_idx=" << dfs_desc.shard_idx;
         }
@@ -5696,7 +5696,7 @@ auto MasterService::PrepareWriteStart(
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
-    VLOG(1) << "key=" << key << ", value_length=" << slice_length
+    VLOG(2) << "key=" << key << ", value_length=" << slice_length
             << ", config=" << config << ", action=" << action << "_begin";
 
     if (!config.ValidSessionIds(1) || !config.ValidKVCacheKinds(1)) {
@@ -7248,7 +7248,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
             // Allocate fresh buffers, identical to PutStart. Objects are always
             // routed by hash(tenant, key); group_id does not affect routing.
             if (!accessor.IsPublished()) {
-                VLOG(1) << "key=" << key << ", action=upsert_start_case_a";
+                VLOG(2) << "key=" << key << ", action=upsert_start_case_a";
                 auto result = AllocateAndInsertMetadata(
                     accessor, client_id, slice_length, allocation_config,
                     writer_host_id, allocation_group_id,
@@ -7366,7 +7366,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                         replica_list.emplace_back(replica.get_descriptor());
                     }
 
-                    VLOG(1) << "key=" << key
+                    VLOG(2) << "key=" << key
                             << ", action=upsert_start_case_b_inplace";
                     return replica_list;
                 }
@@ -7439,7 +7439,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                 // `metadata` is not used past this point.
                 accessor.Erase(EraseMode::kReplace);
 
-                VLOG(1) << "key=" << key
+                VLOG(2) << "key=" << key
                         << ", action=upsert_start_case_c_reallocate";
                 tl::expected<std::vector<Replica::Descriptor>, AllocationError>
                     allocate_result =
@@ -8638,7 +8638,7 @@ tl::expected<void, ErrorCode> MasterService::MoveRevoke(
 // the other refusals mean a write or a copy is still on the object.
 static void LogRemoveRefused(const std::string& key, ErrorCode error) {
     if (error == ErrorCode::OBJECT_HAS_LEASE) {
-        VLOG(1) << "key=" << key << ", error=object_has_lease";
+        VLOG(2) << "key=" << key << ", error=object_has_lease";
     } else if (error == ErrorCode::REPLICA_IS_NOT_READY) {
         LOG(ERROR) << "key=" << key << ", error=replica_not_ready";
     } else {
@@ -8750,7 +8750,7 @@ MasterService::RemoveResult MasterService::RemoveTenantObjects(
         }
         auto checked = CheckRemovable(metadata, state, force, now);
         if (!checked) {
-            VLOG(1) << "key=" << key << ", action=remove_skipped"
+            VLOG(2) << "key=" << key << ", action=remove_skipped"
                     << ", error=" << toString(checked.error());
         }
         return checked.has_value();
@@ -8956,7 +8956,7 @@ auto MasterService::BatchRemove(const std::vector<std::string>& keys,
         MetadataAccessorRW accessor(this,
                                     MakeObjectIdentity(key, normalized_tenant));
         if (!accessor.IsPublished()) {
-            VLOG(1) << "key=" << key << ", error=object_not_found";
+            VLOG(2) << "key=" << key << ", error=object_not_found";
             results[original_idx] =
                 tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
             continue;
