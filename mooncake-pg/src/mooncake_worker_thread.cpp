@@ -1,5 +1,6 @@
 #include <cuda_alike.h>
 #include <algorithm>
+#include <bit>
 #include <optional>
 #include <thread>
 #include <mooncake_worker.cuh>
@@ -212,6 +213,12 @@ void MooncakeWorker::startWorker() {
         // the run uses.
         uint32_t syncFlagRun[kNumTasks_]{};
         size_t syncFlagOffset[kNumTasks_]{};
+        static_assert(kMaxNumRanks <= 64);
+        // Also track TE attempts for link reports, including peer-copy retries.
+        uint64_t teDataSent[kNumTasks_]{};
+        uint64_t expectedFlags[kNumTasks_]{};
+        uint64_t localFlagSent[kNumTasks_]{};
+        CollectiveLocalSync* localInbox[kNumTasks_]{};
         // A task that waits for its targets to read asks them for their read
         // counts with a batch of its own, and asks again later while a target
         // is still short. readEpochs holds the rank epoch each target had when
@@ -240,21 +247,11 @@ void MooncakeWorker::startWorker() {
         bool peerCopiesChecked[kNumTasks_]{};
         size_t rankToTaskId[kNumTasks_][kMaxNumRanks];
         int32_t failedRanks[kNumTasks_][kMaxNumRanks]{};
-        int32_t attemptedRanks[kNumTasks_][kMaxNumRanks]{};
         int32_t* active_failed_ranks_hint[kNumTasks_]{};
         bool task_detected_failure[kNumTasks_]{};
 
         auto hasFailed = [&failedRanks](size_t task_id, int rank) {
             return failedRanks[task_id][rank] != 0;
-        };
-        auto markFailed = [&failedRanks](size_t task_id, int rank) {
-            failedRanks[task_id][rank] = 1;
-        };
-        auto hasAttempted = [&attemptedRanks](size_t task_id, int rank) {
-            return attemptedRanks[task_id][rank] != 0;
-        };
-        auto markAttempted = [&attemptedRanks](size_t task_id, int rank) {
-            attemptedRanks[task_id][rank] = 1;
         };
 
         while (running_) {
@@ -266,6 +263,12 @@ void MooncakeWorker::startWorker() {
                 }
 
                 auto group = (TransferGroupMeta*)task.transferGroupMeta;
+                auto markFailed = [&](int rank) {
+                    failedRanks[i][rank] = 1;
+                    task_detected_failure[i] = true;
+                    if (group->localSync)
+                        group->localSync->invalidatePeer(rank);
+                };
                 const auto op_type = static_cast<OpType>(task.opType);
                 const bool skipTransfer = collectiveSkipsData(
                     op_type, group->rank, task.broadcastRoot);
@@ -274,6 +277,7 @@ void MooncakeWorker::startWorker() {
                            collectiveSendsTo(op_type, j, task.broadcastRoot);
                 };
                 auto dataWrite = [&](int j) {
+                    teDataSent[i] |= uint64_t{1} << j;
                     const uint64_t source =
                         group->segmentInfos[group->rank]
                             .send_buffer[task.bufferOffset] +
@@ -331,8 +335,7 @@ void MooncakeWorker::startWorker() {
                         std::clamp(waited, std::chrono::microseconds(1000),
                                    std::chrono::microseconds(100000));
                     auto giveUpOn = [&](int j) {
-                        markFailed(i, j);
-                        task_detected_failure[i] = true;
+                        markFailed(j);
                         LOG(ERROR) << "Rank " << group->globalRank
                                    << " submission to peer " << j
                                    << " rejected for op " << (int)task.opType;
@@ -391,18 +394,23 @@ void MooncakeWorker::startWorker() {
                     // A slot is reused by unrelated tasks. Start with fresh
                     // task-local observations so stale failures/attempts from
                     // the previous occupant cannot affect this task.
-                    for (size_t j = 0; j < kMaxNumRanks; ++j) {
-                        failedRanks[i][j] = 0;
-                        attemptedRanks[i][j] = 0;
-                    }
+                    std::fill_n(failedRanks[i], kMaxNumRanks, 0);
+                    teDataSent[i] = 0;
                     task_detected_failure[i] = false;
                     active_failed_ranks_hint[i] = task.failedRanksHint;
                     // Consecutive runs of a half alternate between its two
                     // sets of sync flags.
                     syncFlagRun[i] =
                         group->bufferHalfRuns[task.bufferOffset].fetch_add(
-                            1, std::memory_order_relaxed);
+                            1, std::memory_order_acquire);
                     syncFlagOffset[i] = syncFlagRun[i] % 2;
+                    // An admission may land while the last run still waits
+                    // on its outgoing TE batch. It keeps its inbox. A fetch
+                    // after the release reset observes retirement instead.
+                    localInbox[i] =
+                        group->localSync && group->localSync->hasLocalInbox()
+                            ? group->localSync
+                            : nullptr;
                     // Once admitted, this rank waits for each peer to read
                     // what it had started before the admission (see
                     // PeerReads::admissionAwaited).
@@ -428,7 +436,7 @@ void MooncakeWorker::startWorker() {
                     batchAllocated[i] = false;
                     localPieceCopied[i] = peerCopied(task, *group, group->rank);
                     peerCopiesChecked[i] = false;
-                    if (skipTransfer) {
+                    if (skipTransfer || task.dataSize == 0) {
                         submitted_task_sequence_[i].store(
                             submit_sequence, std::memory_order_release);
                         task_status[i].store(TRANSFERRED_1,
@@ -478,9 +486,7 @@ void MooncakeWorker::startWorker() {
                                    group->segmentIDs[j]) != PeerLiveness::Alive;
                     };
                     auto giveUpOn = [&](int j) {
-                        markFailed(i, j);
-                        markAttempted(i, j);
-                        task_detected_failure[i] = true;
+                        markFailed(j);
                         LOG(ERROR) << "Rank " << group->globalRank
                                    << " [READS] no read count from peer " << j
                                    << " (global=" << group->rank_order[j]
@@ -673,9 +679,6 @@ void MooncakeWorker::startWorker() {
                         }
                         rankToTaskId[i][j] = entries.size();
                         entries.push_back(dataWrite(j));
-
-                        // Attempted to transfer to this peer
-                        markAttempted(i, j);
                     }
                     // Before the clearance, which is given only once.
                     if (!submitBatch(entries)) {
@@ -737,8 +740,7 @@ void MooncakeWorker::startWorker() {
                                         PeerLiveness::Alive;
                                 }
                                 if (peer_dead) {
-                                    markFailed(i, j);
-                                    task_detected_failure[i] = true;
+                                    markFailed(j);
                                     LOG(ERROR)
                                         << "Rank " << group->globalRank
                                         << " [DATA] transfer to peer " << j
@@ -792,7 +794,6 @@ void MooncakeWorker::startWorker() {
                             if (j == group->rank) localPieceCopied[i] = false;
                             rankToTaskId[i][j] = entries.size();
                             entries.push_back(dataWrite(j));
-                            markAttempted(i, j);
                         }
                         if (!submitBatch(entries)) {
                             continue;
@@ -829,7 +830,9 @@ void MooncakeWorker::startWorker() {
                         rankToTaskId[i][j] = kInvalidTaskId;
                     }
                     std::vector<TransferRequest> entries;
-                    entries.reserve(group->maxGroupSize);
+                    if (!localInbox[i]) entries.reserve(group->maxGroupSize);
+                    expectedFlags[i] = 0;
+                    uint64_t local = 0;
                     for (int j = 0; j < group->maxGroupSize; ++j) {
                         if (!group->activeRanks[j] || hasFailed(i, j)) {
                             continue;
@@ -837,6 +840,15 @@ void MooncakeWorker::startWorker() {
                         // The GPU stored the local piece, so it needs no
                         // loopback flag.
                         if (j == group->rank && localPieceCopied[i]) {
+                            continue;
+                        }
+                        const auto bit = uint64_t{1} << j;
+                        expectedFlags[i] |= bit;
+                        if (localInbox[i] &&
+                            localInbox[i]->canPublishFlag(
+                                j, teDataSent[i],
+                                group->localSyncAllowsTeData)) {
+                            local |= bit;
                             continue;
                         }
                         rankToTaskId[i][j] = entries.size();
@@ -852,10 +864,24 @@ void MooncakeWorker::startWorker() {
                                                  sizeof(SyncFlag),
                             .length = kSyncFlagBytes,
                         });
-                        markAttempted(i, j);
                     }
+                    // A rejected batch is retried from this state. Publish
+                    // local flags only once it succeeds. An empty submission
+                    // resets the retry state without allocating a batch.
                     if (!submitBatch(entries)) {
                         continue;
+                    }
+                    localFlagSent[i] = local;
+                    while (local) {
+                        const int j = std::countr_zero(local);
+                        localInbox[i]->publishFlag(j, task.bufferOffset,
+                                                   syncFlagOffset[i],
+                                                   *source_ptr);
+                        local &= local - 1;
+                    }
+                    if (group->localSync) {
+                        group->localSync->recordSent(
+                            std::popcount(localFlagSent[i]), entries.size());
                     }
                     activeTime[i] = clock::now();
                     task_status[i].store(SIGNALED_1, std::memory_order_release);
@@ -871,23 +897,47 @@ void MooncakeWorker::startWorker() {
                         std::chrono::duration_cast<std::chrono::microseconds>(
                             now - activeTime[i]);
 
-                    TransferStatus status;
+                    auto* inbox = localInbox[i];
+                    const auto set = syncFlagOffset[i];
+                    uint64_t local_received = 0;
+                    uint64_t te_received = 0;
                     for (int j = 0; j < group->maxGroupSize; ++j) {
-                        if (!group->activeRanks[j] || hasFailed(i, j)) {
+                        const auto bit = uint64_t{1} << j;
+                        if (!(expectedFlags[i] & bit) ||
+                            !group->activeRanks[j] || hasFailed(i, j)) {
                             continue;
                         }
-                        if (rankToTaskId[i][j] == kInvalidTaskId) {
-                            continue;
+                        TransferStatus status{};
+                        if (localFlagSent[i] & bit) {
+                            status.s = TransferStatusEnum::COMPLETED;
+                        } else if (rankToTaskId[i][j] != kInvalidTaskId) {
+                            group->engine->getTransferStatus(
+                                batchIDs[i], rankToTaskId[i][j], status);
                         }
-                        group->engine->getTransferStatus(
-                            batchIDs[i], rankToTaskId[i][j], status);
-                        // A flag of an earlier run on this flag set, which
-                        // landed after that run had given up on its sender,
-                        // does not count.
-                        const uint64_t flag_word =
-                            loadSyncFlagWord(signal_ptr[j].words[half]);
-                        if (!syncFlagTagIsRun(syncFlagWordTag(flag_word),
-                                              syncFlagRun[i]) ||
+                        // A replacement can keep its slot and run number.
+                        // Reject the old occupant's local flag, but still
+                        // accept a TE run before the new view reaches us.
+                        uint64_t flag_word = 0;
+                        if (inbox) {
+                            const auto tag = syncFlagTag(
+                                group->rankEpochs[group->rank_order[j]],
+                                syncFlagRun[i]);
+                            flag_word = inbox->loadRunFlag(half, set, j, tag);
+                        }
+                        const bool from_local = flag_word != 0;
+                        if (!from_local) {
+                            flag_word =
+                                loadSyncFlagWord(signal_ptr[j].words[half]);
+                        }
+                        const bool incoming = syncFlagTagIsRun(
+                            syncFlagWordTag(flag_word), syncFlagRun[i]);
+                        if (incoming) {
+                            if (from_local)
+                                ++local_received;
+                            else
+                                ++te_received;
+                        }
+                        if (!incoming ||
                             status.s != TransferStatusEnum::COMPLETED) {
                             bool peer_dead = false;
                             if (status.s == TransferStatusEnum::FAILED) {
@@ -900,8 +950,7 @@ void MooncakeWorker::startWorker() {
                                             PeerLiveness::Alive;
                             }
                             if (peer_dead) {
-                                markFailed(i, j);
-                                task_detected_failure[i] = true;
+                                markFailed(j);
                                 LOG(ERROR)
                                     << "Rank " << group->globalRank
                                     << " [SYNC] sync to peer " << j
@@ -941,6 +990,10 @@ void MooncakeWorker::startWorker() {
                         activeTime[i] = clock::now();
                     }
                     if (task_done) {
+                        if (group->localSync) {
+                            group->localSync->recordReceived(local_received,
+                                                             te_received);
+                        }
                         // A peer's flag tells what the peer had read when it
                         // sent it, and the peer reads this run next. So it has
                         // read this run once its count for the half has passed
@@ -961,11 +1014,22 @@ void MooncakeWorker::startWorker() {
                                 const uint32_t tag = syncFlagTag(
                                     reads.rankEpoch, syncFlagRun[i]);
                                 uint64_t words[2] = {};
-                                words[half] =
-                                    loadSyncFlagWord(signal_ptr[j].words[half]);
+                                if (inbox) {
+                                    words[half] =
+                                        inbox->loadRunFlag(half, set, j, tag);
+                                }
+                                const bool local = words[half] != 0;
+                                if (!local) {
+                                    words[half] = loadSyncFlagWord(
+                                        signal_ptr[j].words[half]);
+                                }
                                 if (syncFlagWordTag(words[half]) == tag) {
-                                    words[1 - half] = loadSyncFlagWord(
-                                        signal_ptr[j].words[1 - half]);
+                                    words[1 - half] =
+                                        local ? inbox->loadFlagWord(half, set,
+                                                                    j, 1 - half)
+                                              : loadSyncFlagWord(
+                                                    signal_ptr[j]
+                                                        .words[1 - half]);
                                     for (int h = 0; h < 2; ++h) {
                                         if (syncFlagWordTag(words[h]) == tag) {
                                             notePeerRead(
@@ -978,6 +1042,7 @@ void MooncakeWorker::startWorker() {
                                     reads.awaited[half] = true;
                                 }
                             }
+                            if (inbox) inbox->clearFlagWord(half, set, j);
                             std::atomic_ref<uint64_t>(signal_ptr[j].words[half])
                                 .store(0, std::memory_order_relaxed);
                         }
@@ -1009,14 +1074,10 @@ void MooncakeWorker::startWorker() {
 
                         // Push link event via communicator's Agent.
                         if (group->communicator) {
-                            bool has_any_attempted = false;
-                            for (int j = 0; j < group->maxGroupSize; ++j) {
-                                if (hasAttempted(i, j)) {
-                                    has_any_attempted = true;
-                                    break;
-                                }
-                            }
-                            if (has_any_attempted) {
+                            const auto te_attempts =
+                                teDataSent[i] |
+                                (expectedFlags[i] & ~localFlagSent[i]);
+                            if (te_attempts || task_detected_failure[i]) {
                                 LinkEvent event;
                                 const auto max_world_size =
                                     group->communicator->getMaxWorldSize();
@@ -1025,15 +1086,16 @@ void MooncakeWorker::startWorker() {
                                 event.target_rank_epochs.assign(max_world_size,
                                                                 0);
                                 for (int j = 0; j < group->maxGroupSize; ++j) {
-                                    const auto peer_global =
-                                        group->rank_order[j];
-                                    if (!hasAttempted(i, j)) continue;
-                                    event.events[peer_global] =
-                                        hasFailed(i, j)
-                                            ? LinkEvent::EventType::Failure
-                                            : LinkEvent::EventType::Success;
-                                    event.target_rank_epochs[peer_global] =
-                                        group->rankEpochs[peer_global];
+                                    const bool used_te =
+                                        te_attempts & (uint64_t{1} << j);
+                                    const auto type =
+                                        reportLink(hasFailed(i, j), used_te);
+                                    if (type == LinkEvent::EventType::None)
+                                        continue;
+                                    const auto peer = group->rank_order[j];
+                                    event.events[peer] = type;
+                                    event.target_rank_epochs[peer] =
+                                        group->rankEpochs[peer];
                                 }
                                 group->communicator->getAgent().pushLinkEvent(
                                     event);
