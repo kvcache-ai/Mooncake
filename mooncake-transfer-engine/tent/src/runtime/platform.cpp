@@ -58,28 +58,22 @@ Platform::RdmaFilters Platform::rdmaFilters() const {
             conf_->getArray<std::string>(keys.rdma_blacklist.path)};
 }
 
+bool Platform::RdmaFilters::selects(const std::string& device_name) const {
+    const auto contains = [&](const std::vector<std::string>& names) {
+        return std::find(names.begin(), names.end(), device_name) !=
+               names.end();
+    };
+    return whitelist.empty() ? !contains(blacklist) : contains(whitelist);
+}
+
 void Platform::filterInfiniBandDevices(
     std::vector<Topology::NicEntry>& devices) const {
-    const auto [whitelist, blacklist] = rdmaFilters();
-    std::vector<Topology::NicEntry> new_devices;
-    if (!whitelist.empty()) {
-        for (auto& entry : devices) {
-            if (std::find(whitelist.begin(), whitelist.end(), entry.name) !=
-                whitelist.end())
-                new_devices.push_back(entry);
-        }
-        devices.swap(new_devices);
-        return;
-    }
-    if (!blacklist.empty()) {
-        for (auto& entry : devices) {
-            if (std::find(blacklist.begin(), blacklist.end(), entry.name) ==
-                blacklist.end())
-                new_devices.push_back(entry);
-        }
-        devices.swap(new_devices);
-        return;
-    }
+    const auto filters = rdmaFilters();
+    devices.erase(std::remove_if(devices.begin(), devices.end(),
+                                 [&](const auto& entry) {
+                                     return !filters.selects(entry.name);
+                                 }),
+                  devices.end());
 }
 
 Platform& Platform::getLoader(std::shared_ptr<Config> conf) {
