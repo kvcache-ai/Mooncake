@@ -1867,6 +1867,15 @@ class MasterService {
     const double eviction_high_watermark_ratio_;      // in range [0.0, 1.0]
     const double nof_eviction_ratio_;                 // in range [0.0, 1.0]
     const double nof_eviction_high_watermark_ratio_;  // in range [0.0, 1.0]
+    const double eviction_age_ms_per_prefix_token_;
+
+    uint32_t PrefixEvictionAgeMs(const ReplicateConfig& config) const {
+        // Clamp before conversion, including when the product overflows.
+        const double age_ms = static_cast<double>(config.PrefixPosition()) *
+                              eviction_age_ms_per_prefix_token_;
+        return static_cast<uint32_t>(
+            std::min<double>(age_ms, std::numeric_limits<uint32_t>::max()));
+    }
 
     // Memory eviction (see eviction::Evictor) and what it is built from: the
     // policy, the reclaimer the HA and offload settings call for, and the
@@ -2006,6 +2015,11 @@ class MasterService {
 
         // Get metadata (only call when IsPublished() is true)
         ObjectMetadata& Get() { return guard_->metadata(); }
+
+        void SetEvictionAgeMs(uint32_t age_ms) {
+            assert(IsPublished());
+            guard_->owner_state().eviction_age_ms = age_ms;
+        }
 
         // The held key's guard and namespace, for eviction's index and
         // reclaimers (only call when IsPublished() is true).

@@ -116,6 +116,7 @@ struct PutStartActionData {
     std::vector<std::string> preferred_nodes;
     std::string host_id;
     std::optional<std::vector<std::string>> group_ids{};
+    std::optional<uint64_t> prefix_position{};
     bool prefer_same_node{false};
     SoftPinAction soft_pin_action{SoftPinAction::PRESERVE};
     std::optional<uint64_t> soft_pin_ttl_ms{};
@@ -189,6 +190,11 @@ struct PutStartAction : PutStartActionData {
 
     PutStartAction& InGroups(std::initializer_list<std::string> values) {
         group_ids.emplace(values.begin(), values.end());
+        return *this;
+    }
+
+    PutStartAction& AtPrefixPosition(uint64_t value) {
+        prefix_position = value;
         return *this;
     }
 
@@ -1815,6 +1821,8 @@ struct ObjectsSpecData {
     std::string tenant{TenantId::Default().value()};
     std::string preferred_node;
     std::string group_id;
+    std::optional<uint64_t> prefix_position_base{};
+    uint64_t prefix_position_step{0};
     bool with_soft_pin{false};
     bool with_hard_pin{false};
     std::optional<std::chrono::system_clock::time_point> lease_timeout_base{};
@@ -1881,6 +1889,14 @@ struct ObjectsSpec : ObjectsSpecData {
         requires(expectation == ObjectExpectation::UNSPECIFIED)
     {
         group_id = std::move(value);
+        return *this;
+    }
+
+    ObjectsSpec& AtPrefixPositionsFrom(uint64_t base, uint64_t step)
+        requires(expectation == ObjectExpectation::UNSPECIFIED)
+    {
+        prefix_position_base = base;
+        prefix_position_step = step;
         return *this;
     }
 

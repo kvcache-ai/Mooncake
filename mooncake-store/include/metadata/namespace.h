@@ -178,6 +178,7 @@ class Namespace final : private route::RouteObserver {
         if (observer_ != nullptr) {
             observer_->OnBeforeTearDown(id_, guard);
         }
+        guard.owner_state().eviction_age_ms = 0;
     }
 
     void OnWriteRelease(const route::WriteGuard& guard) override {
@@ -196,7 +197,7 @@ class Namespace final : private route::RouteObserver {
     }
 
     static bool IsInitial(const route::SlotOwnerState& owner) {
-        return !owner.in_flight_listed &&
+        return !owner.in_flight_listed && owner.eviction_age_ms == 0 &&
                owner.eviction == route::SlotEvictionState{} &&
                owner.policy_words == decltype(owner.policy_words){};
     }
