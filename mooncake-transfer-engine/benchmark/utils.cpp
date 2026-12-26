@@ -120,6 +120,11 @@ DEFINE_uint64(request_interval_us, 0,
               "at most 1 / (interval + transfer latency) requests per "
               "second. The wait busy-yields, so a pacing thread may keep "
               "a core occupied.");
+DEFINE_uint64(inflight_batches, 1,
+              "Batches each initiator thread keeps in flight. Above 1 a "
+              "thread submits the next batch before the oldest completes, "
+              "and each in-flight batch uses its own slot of the thread's "
+              "region on both sides.");
 DEFINE_uint64(deadline_us, 0,
               "tent only: relative per-transfer deadline in microseconds for "
               "tight worker threads (0 disables deadline tagging); cannot be "
@@ -209,6 +214,7 @@ std::string XferBenchConfig::qos_output_jsonl;
 std::string XferBenchConfig::result_output_jsonl;
 std::string XferBenchConfig::split_output_jsonl;
 uint64_t XferBenchConfig::request_interval_us = 0;
+uint64_t XferBenchConfig::inflight_batches = 1;
 uint64_t XferBenchConfig::deadline_us = 0;
 int XferBenchConfig::deadline_tight_threads = 0;
 bool XferBenchConfig::deadline_bw_arbitration = false;
@@ -306,6 +312,7 @@ void XferBenchConfig::loadFromFlags() {
     result_output_jsonl = FLAGS_result_output_jsonl;
     split_output_jsonl = FLAGS_split_output_jsonl;
     request_interval_us = FLAGS_request_interval_us;
+    inflight_batches = FLAGS_inflight_batches;
     deadline_us = FLAGS_deadline_us;
     deadline_tight_threads = FLAGS_deadline_tight_threads;
     deadline_bw_arbitration = FLAGS_deadline_bw_arbitration;

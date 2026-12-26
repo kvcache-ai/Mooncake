@@ -20,6 +20,8 @@
 #include <cstring>
 #include <functional>
 #include <numeric>
+#include <utility>
+#include <vector>
 
 namespace mooncake::tent {
 namespace {
@@ -162,6 +164,56 @@ TEST(BenchConfigTest, ColdPathRejectsUnsupportedInitiatorFlags) {
         apply();
         EXPECT_FALSE(validateConfig(&config, &error)) << expected;
         EXPECT_NE(error.find(expected), std::string::npos) << error;
+    }
+    XferBenchConfig::loadFromFlags();
+}
+
+TEST(BenchConfigTest, InflightBatchesChecksOnlyInitiatorFlags) {
+    XferBenchConfig::loadFromFlags();
+    XferBenchConfig::inflight_batches = 0;
+    BenchConfig config;
+    std::string error;
+    EXPECT_TRUE(validateConfig(&config, &error)) << error;
+    XferBenchConfig::target_seg_name = "target";
+    EXPECT_FALSE(validateConfig(&config, &error));
+    EXPECT_NE(error.find("--inflight_batches must be positive"),
+              std::string::npos)
+        << error;
+    XferBenchConfig::loadFromFlags();
+}
+
+TEST(BenchConfigTest, InflightBatchesRejectsUnsupportedInitiatorFlags) {
+    const std::vector<std::pair<std::function<void()>, std::string>> cases = {
+        {[] { XferBenchConfig::op_type = "write_seed"; },
+         "--op_type=write_seed"},
+        {[] { XferBenchConfig::op_type = "read_verify"; },
+         "--op_type=read_verify"},
+        {[] { XferBenchConfig::target_access = "random"; },
+         "--target_access=random"},
+        {[] {
+             XferBenchConfig::workload_classes_json =
+                 R"([{"name":"a","threads":1,"block_size":4096,)"
+                 R"("batch_size":1,"intent_type":"foreground_get",)"
+                 R"("slo_us":100,"weight":1}])";
+         },
+         "--workload_classes_json"},
+        {[] { XferBenchConfig::cold_path = true; }, "--cold_path"},
+    };
+    for (const auto& [apply, expected] : cases) {
+        XferBenchConfig::loadFromFlags();
+        XferBenchConfig::inflight_batches = 8;
+        XferBenchConfig::target_seg_name = "target";
+        BenchConfig config;
+        std::string error;
+        EXPECT_TRUE(validateConfig(&config, &error)) << error;
+        apply();
+        EXPECT_FALSE(validateConfig(&config, &error)) << expected;
+        EXPECT_NE(error.find("cannot be combined with " + expected),
+                  std::string::npos)
+            << error;
+        XferBenchConfig::inflight_batches = 1;
+        EXPECT_TRUE(validateConfig(&config, &error))
+            << expected << ": " << error;
     }
     XferBenchConfig::loadFromFlags();
 }
