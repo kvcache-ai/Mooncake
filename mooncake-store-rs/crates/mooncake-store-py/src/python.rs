@@ -1297,12 +1297,11 @@ impl PyMooncakeDistributedStore {
                 let mut values = Vec::with_capacity(keys.len());
                 for key in keys {
                     let (status, value) = dummy.get(&key, tenant)?;
-                    if status != 0 {
-                        return Err(StoreError::NotFound(format!(
-                            "dummy store batch_get failed for key={key}"
-                        )));
+                    if status == 0 {
+                        values.push(value);
+                    } else {
+                        values.push(Vec::new());
                     }
-                    values.push(value);
                 }
                 Ok(values)
             })
@@ -4202,6 +4201,43 @@ mod tests {
         allocator
             .free(read_ptr)
             .expect("dummy read buffer should free");
+        server.shutdown().expect("dummy server should stop");
+    }
+
+    #[test]
+    fn dummy_batch_get_returns_empty_bytes_for_missing_keys() {
+        init_python();
+        let (mut store, server) = build_dummy_store("py-dummy-batch-get-partial");
+        store
+            .put(
+                "alpha",
+                b"one".to_vec(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                true,
+                false,
+                false,
+            )
+            .expect("dummy put should succeed");
+
+        Python::with_gil(|py| {
+            let batch = store
+                .batch_get(
+                    py,
+                    vec!["alpha".to_string(), "missing".to_string()],
+                    None,
+                )
+                .expect("dummy batch_get should succeed with a partial miss");
+            assert_eq!(batch.len(), 2);
+            assert_eq!(batch[0].bind(py).as_bytes(), b"one");
+            assert_eq!(batch[1].bind(py).as_bytes(), b"");
+        });
+
+        store.close();
         server.shutdown().expect("dummy server should stop");
     }
 
