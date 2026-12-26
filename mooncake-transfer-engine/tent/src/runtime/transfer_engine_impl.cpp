@@ -1438,6 +1438,25 @@ Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
                         "memory" LOC_MARK);
                 }
             }
+            for (const auto& desc : descs) {
+                const bool registered =
+                    !desc.transports.empty() ||
+                    std::any_of(
+                        registered_transports.begin(),
+                        registered_transports.end(), [&](TransportType type) {
+                            return transport_list_[type]->tracksLocalBuffer(
+                                desc);
+                        });
+                if (registered) continue;
+                for (auto type : transports) {
+                    auto rejection =
+                        transport_list_[type]->validateMemoryBuffer(desc,
+                                                                    options);
+                    if (rejection.ok()) continue;
+                    rollbackRegisteredTransports();
+                    return rejection;
+                }
+            }
             // desc.transports lists the transports that actually registered
             // the buffer (each transport appends itself on success).
             for (auto& desc : descs) {

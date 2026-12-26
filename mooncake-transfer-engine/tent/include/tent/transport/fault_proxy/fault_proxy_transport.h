@@ -134,6 +134,11 @@ class FaultProxyTransport : public Transport {
 
     // -- Memory management (pass-through) ------------------------------------
 
+    Status validateMemoryBuffer(const BufferDesc& desc,
+                                const MemoryOptions& options) override {
+        return real_->validateMemoryBuffer(desc, options);
+    }
+
     Status addMemoryBuffer(BufferDesc& desc,
                            const MemoryOptions& options) override {
         return real_->addMemoryBuffer(desc, options);

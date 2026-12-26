@@ -62,7 +62,13 @@ class ShmTransport : public Transport {
     virtual Status getTransferStatus(SubBatchRef batch, int task_id,
                                      TransferStatus &status);
 
+    virtual Status validateMemoryBuffer(const BufferDesc &desc,
+                                        const MemoryOptions &options);
+
     virtual Status addMemoryBuffer(BufferDesc &desc,
+                                   const MemoryOptions &options);
+
+    virtual Status addMemoryBuffer(std::vector<BufferDesc> &desc_list,
                                    const MemoryOptions &options);
 
     virtual Status removeMemoryBuffer(BufferDesc &desc);
@@ -82,6 +88,13 @@ class ShmTransport : public Transport {
     void startTransfer(ShmTask *task, ShmSubBatch *batch);
 
     void *createSharedMemory(const std::string &path, size_t size);
+
+    Status findAllocationPath(const BufferDesc &desc, std::string &path);
+
+    bool isAllocationPath(const std::string &path);
+
+    Status resolveShmPath(const BufferDesc &desc, const MemoryOptions &options,
+                          std::string &path);
 
     Status relocateSharedMemoryAddress(uint64_t &dest_addr, uint64_t length,
                                        uint64_t target_id);
@@ -105,12 +118,18 @@ class ShmTransport : public Transport {
 
     RWSpinlock relocate_lock_;
     HashMap relocate_map_;
+    std::vector<OpenedShmEntry> outgrown_mappings_;
     std::shared_ptr<Config> conf_;
 
     std::string machine_id_;
 
+    struct AllocatedShmEntry {
+        std::string path;
+        size_t length;
+    };
+
     std::mutex shm_path_mutex_;
-    std::unordered_map<void *, std::string> shm_path_map_;
+    std::unordered_map<void *, AllocatedShmEntry> shm_path_map_;
 
     std::string cxl_mount_path_;
 
