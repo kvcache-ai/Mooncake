@@ -180,6 +180,49 @@ bool validateHugepage(std::string* error) {
     return true;
 }
 
+bool validateAddrBuffers(std::string* error) {
+    const std::string& split = XferBenchConfig::addr_buffer_split;
+    if (split != "run" && split != "request") {
+        return fail(error, "--addr_buffer_split must be run or request, got '" +
+                               split + "'");
+    }
+    const uint64_t buffers = XferBenchConfig::addr_buffers;
+    if (buffers == 0) return fail(error, "--addr_buffers must be positive");
+    if (buffers == 1) return true;
+    if (XferBenchConfig::xport_type == "shm") {
+        return fail(error,
+                    "--addr_buffers > 1 cannot be combined with "
+                    "--xport_type=shm");
+    }
+    if (XferBenchConfig::seg_type != "DRAM" ||
+        !XferBenchConfig::seg_type_mix.empty()) {
+        return fail(error,
+                    "--addr_buffers > 1 requires --seg_type=DRAM without "
+                    "--seg_type_mix");
+    }
+    if (XferBenchConfig::total_buffer_size % buffers != 0) {
+        return fail(error,
+                    "--total_buffer_size must be a multiple of --addr_buffers");
+    }
+    return true;
+}
+
+bool validateInitiatorAddrBuffers(std::string* error) {
+    if (XferBenchConfig::addr_buffers == 1) return true;
+    if (XferBenchConfig::max_num_threads != 1) {
+        return fail(error, "--addr_buffers > 1 requires --max_num_threads=1");
+    }
+    if (XferBenchConfig::target_offset != 0 ||
+        XferBenchConfig::target_range_size != 0 ||
+        XferBenchConfig::target_window_size != 0) {
+        return fail(error,
+                    "--addr_buffers > 1 cannot be combined with "
+                    "--target_offset, --target_range_size or "
+                    "--target_window_size");
+    }
+    return true;
+}
+
 bool parseClasses(BenchConfig* config, std::string* error) {
     auto& workload_classes = config->workload_classes;
     auto& qos_classes = config->qos_classes;
@@ -337,12 +380,12 @@ bool validateSweep(std::string* error) {
 }
 
 bool validateLayouts(const BenchConfig& config, std::string* error) {
+    if (!validateInitiatorAddrBuffers(error)) return false;
     AddressLayout layout;
     if (!config.workload_classes.empty()) {
         for (const auto& workload : config.workload_classes) {
-            if (!buildAddressLayout(XferBenchConfig::addr_layout,
-                                    workload.block_size, workload.batch_size,
-                                    &layout, error)) {
+            if (!buildAddressLayoutFromFlags(
+                    workload.block_size, workload.batch_size, &layout, error)) {
                 return false;
             }
         }
@@ -350,9 +393,8 @@ bool validateLayouts(const BenchConfig& config, std::string* error) {
     }
     for (size_t batch = XferBenchConfig::start_batch_size;
          batch <= XferBenchConfig::max_batch_size; batch *= 2) {
-        if (!buildAddressLayout(XferBenchConfig::addr_layout,
-                                XferBenchConfig::max_block_size, batch, &layout,
-                                error)) {
+        if (!buildAddressLayoutFromFlags(XferBenchConfig::max_block_size, batch,
+                                         &layout, error)) {
             return false;
         }
     }
@@ -384,6 +426,45 @@ bool buildAddressLayout(const std::string& spec, uint64_t block_size,
     }
     *layout = std::move(result);
     return true;
+}
+
+bool spreadOverBuffers(uint64_t buffers, const std::string& split,
+                       uint64_t piece_bytes, uint64_t block_size,
+                       AddressLayout* layout, std::string* error) {
+    if (buffers <= 1) return true;
+    const bool by_request = split == "request";
+    if (layout->span_bytes > piece_bytes)
+        return fail(error, "address span " +
+                               std::to_string(layout->span_bytes) +
+                               " does not fit in one --addr_buffers piece of " +
+                               std::to_string(piece_bytes) + " bytes");
+    const uint64_t batch_size = std::accumulate(
+        layout->run_lengths.begin(), layout->run_lengths.end(), uint64_t{0});
+    if (layout->offsets.empty()) {
+        layout->offsets.resize(batch_size);
+        for (uint64_t i = 0; i < batch_size; ++i)
+            layout->offsets[i] = i * block_size;
+    }
+    uint64_t request = 0;
+    for (uint64_t run = 0; run < layout->run_lengths.size(); ++run) {
+        for (uint64_t i = 0; i < layout->run_lengths[run]; ++i, ++request) {
+            const uint64_t piece = (by_request ? request : run) % buffers;
+            layout->offsets[request] += piece * piece_bytes;
+        }
+    }
+    if (by_request) layout->run_lengths.assign(batch_size, 1);
+    layout->piece_bytes = piece_bytes;
+    return true;
+}
+
+bool buildAddressLayoutFromFlags(uint64_t block_size, uint64_t batch_size,
+                                 AddressLayout* layout, std::string* error) {
+    return buildAddressLayout(XferBenchConfig::addr_layout, block_size,
+                              batch_size, layout, error) &&
+           spreadOverBuffers(XferBenchConfig::addr_buffers,
+                             XferBenchConfig::addr_buffer_split,
+                             XferBenchConfig::addrBufferBytes(), block_size,
+                             layout, error);
 }
 
 uint64_t sweepSpanBytes() {
@@ -463,6 +544,7 @@ bool validateConfig(BenchConfig* config, std::string* error) {
                                XferBenchConfig::seg_type + "'");
     }
     if (XferBenchConfig::use_hugepage && !validateHugepage(error)) return false;
+    if (!validateAddrBuffers(error)) return false;
     if (!parseClasses(config, error)) return false;
     if (!validateDeadlineAndIntent(*config, error)) return false;
     // The target ignores the operation and sweep flags.
