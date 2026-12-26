@@ -509,11 +509,21 @@ The trace must be JSONL with a `hash_ids` list per row and a `timestamp` in
 milliseconds (or FreeInference sessions, selected with
 `--format freeinference`, which also accepts `.jsonl.zst`); add
 `--l3-filter --session-field <column>` when the trace carries a session id and
-the L3 view is what should be measured. `--trace-block-tokens` must match the
-trace (`512` for FAST'25, `16` for Bailian and FreeInference) and
-`--page-tokens` the page the plan issues (64 by default). The converter records
-its own invocation in `provenance`, and `--expect-req` / `--expect-key` plus
-`--max-mix-delta` make it fail when the replay does not reproduce a known mix.
+the L3 view is what should be measured. Set `--page-tokens` to the page size
+the plan issues (64 by default).
+
+When the trace block size is known, pass `--trace-block-tokens` explicitly
+(512 for FAST'25, 16 for Bailian and FreeInference). If omitted or set to
+zero, the converter samples up to 2,000 flat rows with `input_length`.
+It assumes that `hash_ids` includes a final partial block when present.
+If exactly one integer block size fits all sampled rows, it uses that size.
+Otherwise it falls back to the rounded median of `input_length / len(hash_ids)`,
+which can underestimate the size for partial blocks. Traces without input
+lengths require an explicit size.
+
+The converter records the resolved size in `provenance`. Use `--expect-req`
+or `--expect-key` with `--max-mix-delta` to fail the conversion when the
+replay does not reproduce a known mix.
 
 A hand-written profile is also accepted: drop a plain JSON file at
 `mooncake-store/benchmarks/profiles/<model>.json`
