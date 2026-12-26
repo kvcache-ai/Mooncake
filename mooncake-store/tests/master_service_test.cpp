@@ -1088,6 +1088,44 @@ TEST_F(MasterServiceTest, MountUnmountSegmentWithOffsetAllocator) {
     EXPECT_TRUE(unmount_result4.has_value());
 }
 
+TEST_F(MasterServiceTest, SoftPinFallbackHonorsPriorityUntilRenewed) {
+    auto config = MasterServiceConfig::builder()
+                      .set_default_kv_lease_ttl(0)
+                      .set_allow_evict_soft_pinned_objects(true)
+                      .build();
+    MasterService service(config);
+    MasterServiceTestPeer::StopEvictionForTesting(service);
+    const auto owner = PrepareSimpleSegment(service).client_id;
+    const auto tenant = TenantId::Default();
+    const std::vector<std::string> keys = {"first", "replace", "renew", "last"};
+    for (const auto& key : keys) {
+        ASSERT_TRUE(service.PutStart(owner, key, tenant, 1024, {}));
+        ASSERT_TRUE(service.PutEnd(owner, key, tenant, ReplicaType::MEMORY));
+        ASSERT_TRUE(service.BatchUpdateSoftPin({key}, tenant, 60000,
+                                               SoftPinPriority::kHigh)[0]);
+        if (key == "replace") {
+            ASSERT_TRUE(service.UpsertStart(owner, key, tenant, 2048, {}));
+            ASSERT_TRUE(
+                service.UpsertEnd(owner, key, tenant, ReplicaType::MEMORY));
+        }
+    }
+    for (const auto& result :
+         service.BatchUpdateSoftPin({"renew", "last"}, tenant, 60000)) {
+        ASSERT_TRUE(result);
+    }
+    MasterServiceTestPeer peer(service);
+    peer.RunBatchEvictForTesting(1.0, 0.5);
+    EXPECT_TRUE(service.ExistKey("first", tenant).value());
+    EXPECT_TRUE(service.ExistKey("replace", tenant).value());
+    EXPECT_FALSE(service.ExistKey("renew", tenant).value());
+    EXPECT_FALSE(service.ExistKey("last", tenant).value());
+
+    // A high priority pin is still soft when no other candidate remains.
+    peer.RunBatchEvictForTesting(1.0, 1.0);
+    EXPECT_FALSE(service.ExistKey("first", tenant).value());
+    EXPECT_FALSE(service.ExistKey("replace", tenant).value());
+}
+
 TEST_F(MasterServiceTest, StandaloneSoftPinLifecycle) {
     auto config = MasterServiceConfig::builder()
                       .set_max_kv_soft_pin_ttl(60000)

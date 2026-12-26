@@ -1375,8 +1375,9 @@ struct HttpSoftPinRequest {
     std::string tenant_id{"default"};
     std::vector<std::string> keys;
     std::optional<uint64_t> ttl_ms;
+    std::optional<std::string> priority;
 };
-YLT_REFL(HttpSoftPinRequest, tenant_id, keys, ttl_ms);
+YLT_REFL(HttpSoftPinRequest, tenant_id, keys, ttl_ms, priority);
 
 struct HttpSoftPinResult {
     std::string key;
@@ -1421,9 +1422,25 @@ void MasterAdminServer::HandleSoftPin(coro_http::coro_http_request& req,
                            "only for soft_pin");
         return;
     }
+    if (request.priority &&
+        (unpin || *request.ttl_ms == 0 ||
+         (*request.priority != "normal" && *request.priority != "high"))) {
+        WriteErrorResponse(
+            resp, coro_http::status_type::bad_request,
+            ErrorCode::INVALID_PARAMS,
+            "priority requires a positive TTL and must be normal or high");
+        return;
+    }
     WithActiveService(resp, [&](auto service) {
-        const auto results = service->BatchUpdateSoftPin(
-            request.keys, unpin ? 0 : *request.ttl_ms, request.tenant_id);
+        const auto priority = request.priority == "high"
+                                  ? SoftPinPriority::kHigh
+                                  : SoftPinPriority::kNormal;
+        const auto results = service->BatchUpdateSoftPinWithPriority(
+            request.keys, unpin ? 0 : *request.ttl_ms, request.tenant_id,
+            priority);
+        if (request.priority) {
+            resp.add_header("Mooncake-Soft-Pin-Priority", *request.priority);
+        }
         HttpSoftPinResponse payload;
         payload.results.reserve(results.size());
         for (size_t i = 0; i < results.size(); ++i) {

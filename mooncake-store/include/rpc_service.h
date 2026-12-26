@@ -204,6 +204,12 @@ class WrappedMasterService {
         const std::vector<std::string>& keys, uint64_t ttl_ms,
         const std::string& tenant_id = "default");
 
+    // Only HTTP callers can select a priority. Leave the registered RPC
+    // unchanged.
+    std::vector<tl::expected<void, ErrorCode>> BatchUpdateSoftPinWithPriority(
+        const std::vector<std::string>& keys, uint64_t ttl_ms,
+        const std::string& tenant_id, SoftPinPriority priority);
+
     std::vector<tl::expected<void, ErrorCode>> BatchRemove(
         const std::vector<std::string>& keys, bool force = false,
         const std::string& tenant_id = "default");

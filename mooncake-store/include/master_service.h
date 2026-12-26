@@ -739,7 +739,8 @@ class MasterService {
     // Update existing objects without transferring data. Results follow input
     // order; batches are not atomic. A zero TTL clears the soft pin.
     auto BatchUpdateSoftPin(const std::vector<std::string>& keys,
-                            const TenantId& tenant_id, uint64_t ttl_ms)
+                            const TenantId& tenant_id, uint64_t ttl_ms,
+                            SoftPinPriority priority = SoftPinPriority::kNormal)
         -> std::vector<tl::expected<void, ErrorCode>>;
 
     /**
@@ -1577,8 +1578,7 @@ class MasterService {
                         const std::chrono::system_clock::time_point& now,
                         const ResolvedSoftPinRequest& soft_pin_request,
                         std::vector<Replica>&& replicas,
-                        std::optional<std::chrono::system_clock::time_point>
-                            committed_soft_pin_timeout = std::nullopt)
+                        ObjectMetadata::CommittedSoftPin committed_pin = {})
         -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode>;
 
     // Helper: allocate replicas, publish the object under the key `accessor`
@@ -1591,8 +1591,7 @@ class MasterService {
         const std::string& residency_affinity_id,
         const std::chrono::system_clock::time_point& now,
         const ResolvedSoftPinRequest& soft_pin_request,
-        std::optional<std::chrono::system_clock::time_point>
-            committed_soft_pin_timeout = std::nullopt)
+        ObjectMetadata::CommittedSoftPin committed_pin = {})
         -> tl::expected<std::vector<Replica::Descriptor>, AllocationError>;
 
     // What PutStart and UpsertStart settle before they take the key.

@@ -224,18 +224,23 @@ struct MasterService::MemoryEviction {
                 return tl::make_unexpected(
                     eviction::SkipReason::kKindProtected);
             }
-            if (kind_control == KVCacheEvictControl::DEFER &&
-                !candidate.fallback) {
-                return tl::make_unexpected(eviction::SkipReason::kDeferred);
-            }
             if (service_.IsSoftPinActive(candidate.object, candidate.now)) {
                 if (!allow_soft_pinned_) {
                     return tl::make_unexpected(
                         eviction::SkipReason::kSoftPinned);
                 }
                 if (!candidate.fallback) {
+                    if (kind_ == ReplicaKind::kMemory &&
+                        metadata.soft_pin_priority == SoftPinPriority::kHigh) {
+                        return tl::make_unexpected(
+                            eviction::SkipReason::kDeferredLast);
+                    }
                     return tl::make_unexpected(eviction::SkipReason::kDeferred);
                 }
+            }
+            if (kind_control == KVCacheEvictControl::DEFER &&
+                !candidate.fallback) {
+                return tl::make_unexpected(eviction::SkipReason::kDeferred);
             }
             eviction::Plan plan;
             for (const Replica& replica : metadata.GetAllReplicas()) {
@@ -2619,7 +2624,8 @@ auto MasterService::ResolveSoftPinRequest(const ReplicateConfig& config) const
 
 auto MasterService::BatchUpdateSoftPin(const std::vector<std::string>& keys,
                                        const TenantId& tenant_id,
-                                       uint64_t ttl_ms)
+                                       uint64_t ttl_ms,
+                                       SoftPinPriority priority)
     -> std::vector<tl::expected<void, ErrorCode>> {
     ReplicateConfig config;
     config.soft_pin_action = SoftPinAction::ENABLE;
@@ -2662,7 +2668,8 @@ auto MasterService::BatchUpdateSoftPin(const std::vector<std::string>& keys,
         }
         ApplySoftPinEvaluation(
             accessor.View(),
-            metadata.ApplySoftPin(*request, std::chrono::system_clock::now()));
+            metadata.ApplySoftPin(*request, std::chrono::system_clock::now(),
+                                  priority));
         results.emplace_back();
     }
     return results;
@@ -5515,13 +5522,12 @@ auto MasterService::InsertMetadata(
     const std::chrono::system_clock::time_point& now,
     const ResolvedSoftPinRequest& soft_pin_request,
     std::vector<Replica>&& replicas,
-    std::optional<std::chrono::system_clock::time_point>
-        committed_soft_pin_timeout)
+    ObjectMetadata::CommittedSoftPin committed_pin)
     -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
     assert(!accessor.IsPublished());
     const std::string& key = accessor.GetKey();
     const TenantId& tenant_id = accessor.GetTenantId();
-    const auto deadline_to_index = committed_soft_pin_timeout;
+    const auto deadline_to_index = committed_pin.deadline;
 
     uint64_t shared_allocation_id = 0;
     std::vector<Replica::Descriptor> replica_list;
@@ -5561,10 +5567,11 @@ auto MasterService::InsertMetadata(
     }
 
     accessor.Publish(client_id, now, value_length, std::move(replicas),
-                     std::move(committed_soft_pin_timeout),
-                     config.with_hard_pin, config.data_type, group_id,
-                     residency_affinity_id, config.KVCacheKindForKey(0));
+                     committed_pin.deadline, config.with_hard_pin,
+                     config.data_type, group_id, residency_affinity_id,
+                     config.KVCacheKindForKey(0));
     auto& metadata = accessor.Get();
+    metadata.soft_pin_priority = committed_pin.priority;
     metadata.shared_kv_allocation_id = shared_allocation_id;
     metadata.BeginSessionTag(config.SessionId(), eligible_replica_ids);
     metadata.BeginSoftPinAction(soft_pin_request,
@@ -5584,8 +5591,7 @@ auto MasterService::AllocateAndInsertMetadata(
     const std::string& group_id, const std::string& residency_affinity_id,
     const std::chrono::system_clock::time_point& now,
     const ResolvedSoftPinRequest& soft_pin_request,
-    std::optional<std::chrono::system_clock::time_point>
-        committed_soft_pin_timeout)
+    ObjectMetadata::CommittedSoftPin committed_pin)
     -> tl::expected<std::vector<Replica::Descriptor>, AllocationError> {
     assert(!accessor.IsPublished());
     const std::string& key = accessor.GetKey();
@@ -5604,8 +5610,7 @@ auto MasterService::AllocateAndInsertMetadata(
 
     return InsertMetadata(accessor, client_id, value_length, config, group_id,
                           residency_affinity_id, now, soft_pin_request,
-                          std::move(allocation_result.value()),
-                          std::move(committed_soft_pin_timeout));
+                          std::move(allocation_result.value()), committed_pin);
 }
 
 auto MasterService::PrepareWriteStart(
@@ -6326,14 +6331,14 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
                 return InsertMetadata(
                     accessor, client_id, slice_length, config, plan->group_id,
                     plan->residency_affinity_id, now, plan->soft_pin_request,
-                    std::move(replicas), std::nullopt);
+                    std::move(replicas));
             }
             return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
         }
         return AllocateAndInsertMetadata(
             accessor, client_id, slice_length, config, plan->writer_host_id,
             plan->group_id, plan->residency_affinity_id, now,
-            plan->soft_pin_request, std::nullopt);
+            plan->soft_pin_request);
     };
 
     // Tenant over-quota remains a background-eviction concern. Bucket-count
@@ -7061,8 +7066,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
     std::string allocation_group_id = group_id;
     std::string allocation_session_id;
     std::string allocation_residency_affinity_id = residency_affinity_id;
-    std::optional<std::chrono::system_clock::time_point>
-        allocation_committed_soft_pin_timeout;
+    ObjectMetadata::CommittedSoftPin allocation_pin;
     auto admit = [&]()
         -> tl::expected<std::vector<Replica::Descriptor>, AllocationError> {
         auto now = std::chrono::system_clock::now();
@@ -7233,12 +7237,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                         allocation_session_id = metadata.session_id;
                         allocation_residency_affinity_id =
                             metadata.residency_affinity_id;
-                        allocation_committed_soft_pin_timeout =
-                            metadata.GetCommittedSoftPinTimeout();
-                        if (allocation_committed_soft_pin_timeout &&
-                            *allocation_committed_soft_pin_timeout <= now) {
-                            allocation_committed_soft_pin_timeout.reset();
-                        }
+                        allocation_pin = metadata.ActiveSoftPin(now);
                         accessor.Erase();
                     }
                 }
@@ -7253,7 +7252,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                     accessor, client_id, slice_length, allocation_config,
                     writer_host_id, allocation_group_id,
                     allocation_residency_affinity_id, now, soft_pin_request,
-                    allocation_committed_soft_pin_timeout);
+                    allocation_pin);
                 if (result) {
                     accessor.Get().session_id = allocation_session_id;
                 }
@@ -7383,12 +7382,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                 // §2.2.2).
                 allocation_config.with_hard_pin =
                     allocation_config.with_hard_pin || metadata.IsHardPinned();
-                allocation_committed_soft_pin_timeout =
-                    metadata.GetCommittedSoftPinTimeout();
-                if (allocation_committed_soft_pin_timeout &&
-                    *allocation_committed_soft_pin_timeout <= now) {
-                    allocation_committed_soft_pin_timeout.reset();
-                }
+                allocation_pin = metadata.ActiveSoftPin(now);
 
                 allocation_group_id = metadata.group_id;
                 allocation_session_id = metadata.session_id;
@@ -7451,14 +7445,13 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                                   allocation_residency_affinity_id, now,
                                   soft_pin_request,
                                   std::move(*replacement_replicas),
-                                  allocation_committed_soft_pin_timeout))
+                                  allocation_pin))
                             : AllocateAndInsertMetadata(
                                   accessor, client_id, slice_length,
                                   allocation_config, writer_host_id,
                                   allocation_group_id,
                                   allocation_residency_affinity_id, now,
-                                  soft_pin_request,
-                                  allocation_committed_soft_pin_timeout);
+                                  soft_pin_request, allocation_pin);
                 if (allocate_result && accessor.IsPublished()) {
                     accessor.Get().session_id = allocation_session_id;
                 }
