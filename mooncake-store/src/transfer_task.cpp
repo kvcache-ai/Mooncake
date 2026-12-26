@@ -1335,25 +1335,14 @@ class StoreScatterTransferOperation::Impl {
     Status wait() {
         if (classic_operation_) return classic_operation_->wait();
 #ifdef USE_TENT
-        const auto deadline = std::chrono::steady_clock::now() +
-                              std::chrono::seconds(GetTentPositiveEnvOrDefault(
-                                  "MC_TENT_TRANSFER_TIMEOUT_S", 60));
         while (!completed_) {
             poll();
-            if (!completed_) std::this_thread::sleep_for(kPollInterval);
-            if (!completed_ && std::chrono::steady_clock::now() >= deadline) {
-                requestAbort(Status::Socket("TENT scatter transfer timed out"));
-                const auto cleanup_deadline =
-                    std::chrono::steady_clock::now() +
-                    std::chrono::seconds(GetTentPositiveEnvOrDefault(
-                        "MC_TENT_CANCEL_GRACE_S", 1));
-                while (!completed_ &&
-                       std::chrono::steady_clock::now() < cleanup_deadline) {
-                    poll();
-                    if (!completed_) std::this_thread::sleep_for(kPollInterval);
-                }
-                if (!completed_) forceCleanup();
+            if (completed_) break;
+            if (std::chrono::steady_clock::now() >= transfer_deadline_) {
+                abortOnTransferTimeout();
+                break;
             }
+            std::this_thread::sleep_for(kPollInterval);
         }
 #endif
         return aggregate_status_;
@@ -1362,13 +1351,26 @@ class StoreScatterTransferOperation::Impl {
     Status waitFor(std::chrono::nanoseconds timeout) {
         if (classic_operation_) return classic_operation_->waitFor(timeout);
 #ifdef USE_TENT
-        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        const auto now = std::chrono::steady_clock::now();
+        const auto poll_deadline =
+            timeout <= std::chrono::nanoseconds::zero()
+                ? now
+                : (timeout >= std::chrono::steady_clock::time_point::max() - now
+                       ? std::chrono::steady_clock::time_point::max()
+                       : now + timeout);
         while (!completed_) {
             poll();
             if (completed_) break;
-            if (std::chrono::steady_clock::now() >= deadline) {
-                requestAbort(Status::Clock("scatter transfer wait timed out"));
-                return aggregate_status_;
+            const auto current = std::chrono::steady_clock::now();
+            if (current >= transfer_deadline_) {
+                abortOnTransferTimeout();
+                break;
+            }
+            if (current >= poll_deadline) {
+                // waitFor() is a polling deadline, not a transfer-cancellation
+                // request. Leave the operation alive so callers can refresh
+                // metadata and wait again without poisoning aggregate_status_.
+                return Status::Clock("scatter transfer wait timed out");
             }
             std::this_thread::sleep_for(kPollInterval);
         }
@@ -1427,6 +1429,20 @@ class StoreScatterTransferOperation::Impl {
         if (batch_id_ != 0) tent_engine_->freeBatch(batch_id_);
         batch_id_ = 0;
         finish();
+    }
+
+    void abortOnTransferTimeout() {
+        requestAbort(Status::Socket("TENT scatter transfer timed out"));
+        const auto cleanup_deadline =
+            std::chrono::steady_clock::now() +
+            std::chrono::seconds(
+                GetTentPositiveEnvOrDefault("MC_TENT_CANCEL_GRACE_S", 1));
+        while (!completed_ &&
+               std::chrono::steady_clock::now() < cleanup_deadline) {
+            poll();
+            if (!completed_) std::this_thread::sleep_for(kPollInterval);
+        }
+        if (!completed_) forceCleanup();
     }
 
     void build(const std::vector<TransferEngine::ScatterTransferRange>& ranges,
@@ -1557,6 +1573,9 @@ class StoreScatterTransferOperation::Impl {
             return;
         }
         remaining_ = tent_requests_.size();
+        transfer_deadline_ = std::chrono::steady_clock::now() +
+                             std::chrono::seconds(GetTentPositiveEnvOrDefault(
+                                 "MC_TENT_TRANSFER_TIMEOUT_S", 60));
     }
 
     void poll() {
@@ -1615,6 +1634,8 @@ class StoreScatterTransferOperation::Impl {
     BatchID batch_id_ = 0;
     size_t remaining_ = 0;
     bool abort_requested_ = false;
+    std::chrono::steady_clock::time_point transfer_deadline_ =
+        std::chrono::steady_clock::time_point::max();
     std::chrono::steady_clock::time_point abort_deadline_ =
         std::chrono::steady_clock::time_point::max();
 #endif

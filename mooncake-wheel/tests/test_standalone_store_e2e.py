@@ -129,6 +129,53 @@ class TestStandaloneStoreE2E(unittest.TestCase):
         finally:
             self.assertEqual(self.store.unregister_buffer(ptr), 0)
 
+    def test_ranged_read_snapshot_concurrent_readers(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        num_keys = 8
+        obj_size = 4096
+        keys = [
+            f"snap_conc_{i}_{os.getpid()}_{time.time_ns()}" for i in range(num_keys)
+        ]
+        payloads = [
+            bytes([(i * 31 + j) % 251 for j in range(obj_size)])
+            for i in range(num_keys)
+        ]
+        for k, data in zip(keys, payloads):
+            self.assertEqual(self.store.put(k, data), 0)
+
+        snapshot = self.store.prepare_get_into_ranges_snapshot(keys)
+        num_threads = 4
+        bufs = [(ctypes.c_ubyte * (num_keys * 512))() for _ in range(num_threads)]
+        ptrs = [ctypes.addressof(b) for b in bufs]
+        for p, b in zip(ptrs, bufs):
+            self.assertEqual(self.store.register_buffer(p, len(b)), 0)
+        try:
+
+            def worker(tid: int) -> None:
+                src_off = (tid * 512) % (obj_size - 512)
+                dst_offs = [[i * 512] for i in range(num_keys)]
+                src_offs = [[src_off] for _ in range(num_keys)]
+                sizes = [[512] for _ in range(num_keys)]
+                for _ in range(5):
+                    res = self.store.get_into_ranges_from_snapshot(
+                        snapshot, [ptrs[tid]], [keys], [dst_offs], [src_offs], [sizes]
+                    )
+                    self.assertEqual(res, [[[512] for _ in range(num_keys)]])
+                    raw = bytes(bufs[tid])
+                    for i in range(num_keys):
+                        self.assertEqual(
+                            raw[i * 512 : (i + 1) * 512],
+                            payloads[i][src_off : src_off + 512],
+                        )
+
+            with ThreadPoolExecutor(max_workers=num_threads) as pool:
+                for fut in [pool.submit(worker, t) for t in range(num_threads)]:
+                    fut.result()
+        finally:
+            for p in ptrs:
+                self.assertEqual(self.store.unregister_buffer(p), 0)
+
     def test_session_ranges_put_get(self) -> None:
         num_layers = 4
         page_size = 4096

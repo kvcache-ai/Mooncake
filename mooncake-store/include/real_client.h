@@ -48,6 +48,9 @@ class RealClient;
 namespace test {
 class PrefetchTeardownTest;
 }  // namespace test
+namespace device {
+class RuntimeAccelerator;
+}  // namespace device
 class NvlinkHostNumaAllocation;
 struct EgmStorePoolConfig;
 class RegisteredPinnedRegion;
@@ -1384,12 +1387,39 @@ class RealClient : public PyClient {
         // keep the same cleanup state across retries and address reuse.
         std::shared_ptr<BufferCleanup> cleanup = nullptr;
     };
+    struct WritableBufferSnapshot {
+        struct Region {
+            void *base{nullptr};
+            uintptr_t base_addr{0};
+            size_t size{0};
+            uintptr_t max_end{0};
+
+            bool contains(uintptr_t target) const noexcept {
+                return target >= base_addr && (target - base_addr) < size;
+            }
+        };
+
+        std::vector<Region> registered_regions;
+        std::optional<WritableBufferRegion> local_region;
+
+        std::optional<WritableBufferRegion> resolve(
+            void *buffer,
+            const device::RuntimeAccelerator *runtime_accelerator =
+                nullptr) const;
+    };
+
+    void rebuild_writable_buffer_snapshot_locked() const;
+    std::shared_ptr<const WritableBufferSnapshot> get_writable_buffer_snapshot()
+        const;
+
     // A present record means "registered OR cleanup-pending": a record is
     // retained when NoF/TE cleanup failed, in which case the buffer must
     // stay mapped until the cleanup retry succeeds (or process exit).
     std::unordered_map<void *, BufferRegistrationRecord>
         registered_buffer_sizes_;
     std::optional<WritableBufferRegion> local_buffer_region_;
+    mutable std::shared_ptr<const WritableBufferSnapshot>
+        writable_buffer_snapshot_;
 
     // KV transfer sessions (process-local; not shared with DummyClient).
     // get_sessions_ stores a FilterQueryResult'd QueryResult (single complete

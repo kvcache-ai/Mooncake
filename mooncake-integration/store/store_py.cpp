@@ -754,9 +754,10 @@ class RangedReadSnapshotPy {
    public:
     RangedReadSnapshotPy(std::shared_ptr<PyClient> store,
                          std::vector<std::string> keys)
-        : store_(store), keys_(std::move(keys)) {
-        snapshot_ = store->prepare_get_into_ranges_snapshot(keys_);
-    }
+        : store_(store),
+          keys_(std::move(keys)),
+          snapshot_(std::make_shared<PyClient::RangedReadSnapshot>(
+              store->prepare_get_into_ranges_snapshot(keys_))) {}
 
     bool belongs_to(const std::shared_ptr<PyClient> &store) const {
         const auto owner = store_.lock();
@@ -769,7 +770,6 @@ class RangedReadSnapshotPy {
         const std::vector<std::vector<std::vector<size_t>>> &all_dst_offsets,
         const std::vector<std::vector<std::vector<size_t>>> &all_src_offsets,
         const std::vector<std::vector<std::vector<size_t>>> &all_sizes) {
-        std::lock_guard<std::mutex> lock(mutex_);
         // A snapshot must not keep a closed Store and its segments alive;
         // reject use after close instead of reading through a torn-down
         // client.
@@ -779,12 +779,20 @@ class RangedReadSnapshotPy {
                 "RangedReadSnapshot is no longer usable: the Store was "
                 "closed");
         }
-        if (snapshot_.should_refresh()) {
-            store->refresh_get_into_ranges_snapshot(snapshot_, keys_);
+        std::shared_ptr<const PyClient::RangedReadSnapshot> active_snapshot;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!snapshot_ || snapshot_->should_refresh()) {
+                auto refreshed =
+                    std::make_shared<PyClient::RangedReadSnapshot>();
+                store->refresh_get_into_ranges_snapshot(*refreshed, keys_);
+                snapshot_ = std::move(refreshed);
+            }
+            active_snapshot = snapshot_;
         }
         return store->get_into_ranges_from_snapshot(
             buffers, all_keys, all_dst_offsets, all_src_offsets, all_sizes,
-            snapshot_);
+            *active_snapshot);
     }
 
    private:
@@ -793,7 +801,7 @@ class RangedReadSnapshotPy {
     // later reader can observe a stale MEMORY replica (issue #5464).
     std::weak_ptr<PyClient> store_;
     std::vector<std::string> keys_;
-    PyClient::RangedReadSnapshot snapshot_;
+    std::shared_ptr<const PyClient::RangedReadSnapshot> snapshot_;
     std::mutex mutex_;
 };
 
