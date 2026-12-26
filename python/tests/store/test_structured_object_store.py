@@ -1006,6 +1006,21 @@ def test_high_level_put_preserves_grouped_tensor_fast_path(object_type) -> None:
     assert torch.equal(actual, tensor)
 
 
+def test_high_level_put_falls_back_to_torch_save_for_native_unsupported_dtype() -> None:
+    torch = pytest.importorskip("torch")
+    store, transfer = make_transfer()
+    tensor = torch.tensor([1 + 2j, 3 + 4j], dtype=torch.complex64)
+
+    ref = transfer.put({"input_ids": tensor}, type="dict", stage="rollout")
+    result = transfer.get(ref, type="dict")
+    payload = ref.stage_refs["rollout"].manifest["buffers"]["batch.input_ids"]
+
+    assert payload["format"] == "torch_save"
+    assert store.put_tensor_calls == 0
+    assert store.pub_tensor_calls == 0
+    assert torch.equal(result["input_ids"], tensor)
+
+
 def test_high_level_append_preserves_grouped_tensor_fast_path() -> None:
     torch = pytest.importorskip("torch")
     store, transfer = make_transfer()
