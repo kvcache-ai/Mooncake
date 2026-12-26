@@ -2036,8 +2036,9 @@ void MooncakeCommunicator::applyGroupState(
             // Founders become active at registration, before publishing
             // endpoints. Every later admission reuses run numbers, so new
             // runs must ignore the founding inbox, even on surviving ranks.
-            if (meta_->localSync &&
-                mode != CollectiveExtensionState::Isolated) {
+            const bool retire_local_sync =
+                mode != CollectiveExtensionState::Isolated;
+            if (meta_->localSync && retire_local_sync) {
                 local_sync_->retireAll();
             }
             // A rank admitted here took no part in the runs before, and a peer
@@ -2050,9 +2051,8 @@ void MooncakeCommunicator::applyGroupState(
                 reinterpret_cast<HalfSendSync*>(cpu_sync_send_region_[0])
                     ->readCounts;
             for (int half = 0; half < 2; ++half) {
-                admission_half_runs_[half] +=
-                    meta_->bufferHalfRuns[half].exchange(
-                        0, std::memory_order_release);
+                admission_half_runs_[half] += resetBufferHalfRun(
+                    meta_->bufferHalfRuns[half], retire_local_sync);
                 std::atomic_ref<uint64_t>(counts.admissionHalfRuns[half])
                     .store(syncFlagWord(tag, admission_half_runs_[half]),
                            std::memory_order_release);

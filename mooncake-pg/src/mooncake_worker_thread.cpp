@@ -399,16 +399,16 @@ void MooncakeWorker::startWorker() {
                     task_detected_failure[i] = false;
                     active_failed_ranks_hint[i] = task.failedRanksHint;
                     // Consecutive runs of a half alternate between its two
-                    // sets of sync flags.
-                    syncFlagRun[i] =
-                        group->bufferHalfRuns[task.bufferOffset].fetch_add(
-                            1, std::memory_order_acquire);
+                    // sets of sync flags. Inbox access is tied to the run
+                    // counter's retirement bit so a pre-reset run keeps its
+                    // inbox even if retireAll() lands before this line, while
+                    // every post-reset run ignores the founding inbox.
+                    const auto claimed = claimBufferHalfRun(
+                        group->bufferHalfRuns[task.bufferOffset]);
+                    syncFlagRun[i] = claimed.run;
                     syncFlagOffset[i] = syncFlagRun[i] % 2;
-                    // An admission may land while the last run still waits
-                    // on its outgoing TE batch. It keeps its inbox. A fetch
-                    // after the release reset observes retirement instead.
                     localInbox[i] =
-                        group->localSync && group->localSync->hasLocalInbox()
+                        group->localSync && !claimed.local_sync_retired
                             ? group->localSync
                             : nullptr;
                     // Once admitted, this rank waits for each peer to read
@@ -913,6 +913,14 @@ void MooncakeWorker::startWorker() {
                         } else if (rankToTaskId[i][j] != kInvalidTaskId) {
                             group->engine->getTransferStatus(
                                 batchIDs[i], rankToTaskId[i][j], status);
+                        }
+                        // A self flag published locally by this worker already
+                        // landed synchronously; same-process re-registration
+                        // can advance our rank epoch while waiting on peers,
+                        // and self is never timeout-probed.
+                        if (j == group->rank && (localFlagSent[i] & bit)) {
+                            ++local_received;
+                            continue;
                         }
                         // A replacement can keep its slot and run number.
                         // Reject the old occupant's local flag, but still
