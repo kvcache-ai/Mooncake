@@ -601,7 +601,7 @@ TEST_F(NvlinkSubmitAtomicityTest, SuccessfulReleaseNeedsNoDeviceSwitch) {
     auto pool = std::make_shared<cuda_completion::EventPool>(0);
     auto event = reinterpret_cast<cudaEvent_t>(42);
     auto* completion = new cuda_completion::Completion{event, 0, pool, {1}};
-    completion->result.store(cudaSuccess);
+    completion->state.store(cuda_completion::Completion::State::Succeeded);
     g_current_device = 1;
     g_fail_device_switch = true;
     cuda_completion::release(completion);
@@ -615,7 +615,7 @@ TEST_F(NvlinkSubmitAtomicityTest, FailedReleaseStillDestroysEvent) {
     auto pool = std::make_shared<cuda_completion::EventPool>(0);
     auto event = reinterpret_cast<cudaEvent_t>(42);
     auto* completion = new cuda_completion::Completion{event, 0, pool, {1}};
-    completion->result.store(cudaErrorUnknown);
+    completion->state.store(cuda_completion::Completion::State::Failed);
     const int destroyed = g_event_destroys;
     g_current_device = 1;
     g_fail_device_switch = true;
@@ -698,7 +698,9 @@ TEST_F(NvlinkSubmitAtomicityTest, FailedCopyKeepsItsMappingUntilBatchFree) {
     auto batch_id = batches_->allocateBatchID(1);
     g_stream_query_result = cudaErrorUnknown;
 
-    EXPECT_EQ(submitRemoteAndPoll(batch_id), TransferStatusEnum::FAILED);
+    ASSERT_EQ(submitRemoteAndPoll(batch_id), TransferStatusEnum::WAITING);
+    g_stream_query_result = cudaSuccess;
+    EXPECT_EQ(poll(batch_id, 0), TransferStatusEnum::FAILED);
     transport_->reclaimIdleMappings(0);
     EXPECT_EQ(closeCalls(), 0u);
 

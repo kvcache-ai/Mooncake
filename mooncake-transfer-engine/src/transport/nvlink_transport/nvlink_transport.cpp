@@ -118,6 +118,9 @@ class PerDeviceStreamPool {
         }
         cudaSetDevice(saved_device);
     }
+    cudaStream_t detach(int device) {
+        return pool_.extract(device).mapped().stream;
+    }
 
    private:
     std::unordered_map<int, CudaStreamEntry> pool_;
@@ -490,14 +493,16 @@ static bool submitBatchMemcpyByDevice(
                 submitBatchMemcpy(group_slices, group_srcs, group_dsts,
                                   group_sizes, policy.get(), stream, device);
 #ifdef USE_CUDA
-                cuda_completion::record(group_slices, stream, device);
+                cuda_completion::record(group_slices, stream, device,
+                                        tl_device_stream_pool);
 #endif
                 return true;
             }
             submitBatchMemcpy(group_slices, group_srcs, group_dsts, group_sizes,
                               policy.get(), stream, device);
 #ifdef USE_CUDA
-            cuda_completion::record(group_slices, stream, device);
+            cuda_completion::record(group_slices, stream, device,
+                                    tl_device_stream_pool);
 #endif
             return true;
         };
@@ -756,9 +761,7 @@ void NvlinkTransport::attachMapping(Slice *slice, OpenedShmEntry *mapping) {
             &slice->local.mapping, nullptr, __ATOMIC_ACQ_REL));
         if (!mapping) return cuda_completion::cleanup(slice);
         if (auto *completion = cuda_completion::take(slice)) {
-            cuda_completion::DeviceGuard guard(completion->device);
-            if (!guard.ok() ||
-                cudaEventSynchronize(completion->event) != cudaSuccess) {
+            if (!completion->settled(true)) {
                 // Transfer the pin and event reference, never the dying slice.
                 auto *owner = mapping->owner;
                 std::lock_guard<std::mutex> lock(owner->drain_mutex_);
@@ -814,9 +817,7 @@ void NvlinkTransport::retryPendingDrains(bool shutdown) {
     }
     // Never block normal reclaim on a copy or hold a lock across CUDA calls.
     for (auto [mapping, completion] : pending) {
-        auto result = shutdown ? cudaEventSynchronize(completion->event)
-                               : cudaEventQuery(completion->event);
-        if (result == cudaSuccess) {
+        if (completion->settled(shutdown)) {
             unpinMapping(mapping);
         } else if (!shutdown) {
             std::lock_guard<std::mutex> lock(drain_mutex_);

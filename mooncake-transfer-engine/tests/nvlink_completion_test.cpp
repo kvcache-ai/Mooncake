@@ -151,7 +151,8 @@ TEST_P(NvlinkCompletionTest, DeviceGuardFailureRetriesSharedCompletion) {
     completion->device = device;
     EXPECT_EQ(cudaGetLastError(), cudaErrorInvalidDevice);
     EXPECT_EQ(slice->local.cuda_event, completion);
-    EXPECT_EQ(completion->result.load(), cudaErrorNotReady);
+    EXPECT_EQ(completion->state.load(),
+              cuda_completion::Completion::State::Pending);
 
     ASSERT_EQ(cudaStreamSynchronize(stream(batch)), cudaSuccess);
     EXPECT_EQ(status(batch, 1), Transport::COMPLETED);

@@ -98,6 +98,9 @@ class PerDeviceStreamPool {
         }
         cudaSetDevice(saved_device);
     }
+    cudaStream_t detach(int device) {
+        return pool_.extract(device).mapped().stream;
+    }
 
    private:
     std::unordered_map<int, CudaStreamEntry> pool_;
@@ -574,7 +577,8 @@ Status IntraNodeNvlinkTransport::submitTransfer(
     // Phase 2: Submit all memcpy operations
     submitBatchMemcpy(slices, srcs, dsts, sizes, stream);
 #ifdef USE_CUDA
-    cuda_completion::record(slices, stream, stream_entry.device_id);
+    cuda_completion::record(slices, stream, stream_entry.device_id,
+                            tl_device_stream_pool);
 #endif
 
     return Status::OK();
@@ -719,7 +723,8 @@ Status IntraNodeNvlinkTransport::submitTransferTask(
     // Phase 2: Submit all memcpy operations
     submitBatchMemcpy(slices, srcs, dsts, sizes, stream);
 #ifdef USE_CUDA
-    cuda_completion::record(slices, stream, stream_entry.device_id);
+    cuda_completion::record(slices, stream, stream_entry.device_id,
+                            tl_device_stream_pool);
 #endif
 
     return Status::OK();
