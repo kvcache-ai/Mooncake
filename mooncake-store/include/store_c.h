@@ -76,6 +76,15 @@ int mooncake_store_setup(mooncake_store_t store, const char *local_hostname,
                          const char *device_name,
                          const char *master_server_addr);
 
+/* Same as mooncake_store_setup, but binds the client to the tenant named by
+ * tenant_id. A NULL or empty tenant_id means "default". The master must have
+ * the tenant registered when it enforces multi-tenant admission. */
+int mooncake_store_setup_with_tenant(
+    mooncake_store_t store, const char *local_hostname,
+    const char *metadata_server, uint64_t global_segment_size,
+    uint64_t local_buffer_size, const char *protocol, const char *device_name,
+    const char *master_server_addr, const char *tenant_id);
+
 int mooncake_store_init_all(mooncake_store_t store, const char *protocol,
                             const char *device_name,
                             uint64_t mount_segment_size);
