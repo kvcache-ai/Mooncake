@@ -37,13 +37,13 @@ class EndpointTestAccess {
         endpoint.notify_qp_ = &qp;
         endpoint.notify_recv_mr_ = &recv_mr;
         endpoint.notify_send_mr_ = &send_mr;
-        endpoint.notify_recv_buffer_.resize(128);
-        endpoint.notify_send_buffer_.resize(128);
+        endpoint.notify_recv_buffer_ = std::make_unique<char[]>(128);
+        endpoint.notify_send_buffer_ = std::make_unique<char[]>(128);
         endpoint.status_.store(RdmaEndPoint::EP_HANDSHAKING);
     }
-    static size_t notificationBytes(const RdmaEndPoint& endpoint) {
-        return endpoint.notify_recv_buffer_.size() +
-               endpoint.notify_send_buffer_.size();
+    static int notificationBufferCount(const RdmaEndPoint& endpoint) {
+        return (endpoint.notify_recv_buffer_ != nullptr) +
+               (endpoint.notify_send_buffer_ != nullptr);
     }
 
     // Puts a context-less endpoint into the state a completed bootstrap
@@ -535,27 +535,27 @@ TEST_F(RdmaTeardownTest, ExplicitEndpointTeardownRetainsBuffersUntilRetry) {
     fail_qp = true;
     EXPECT_NE(endpoint_->deconstruct(), 0);
     EXPECT_EQ(deregistrations, 0u);
-    EXPECT_EQ(EndpointTestAccess::notificationBytes(*endpoint_), 256u);
+    EXPECT_EQ(EndpointTestAccess::notificationBufferCount(*endpoint_), 2);
     fail_qp = false;
     fail_mr = true;
     EXPECT_NE(endpoint_->deconstruct(), 0);
     EXPECT_EQ(deregistrations, 2u);
-    EXPECT_EQ(EndpointTestAccess::notificationBytes(*endpoint_), 256u);
+    EXPECT_EQ(EndpointTestAccess::notificationBufferCount(*endpoint_), 2);
     fail_mr = false;
     EXPECT_EQ(endpoint_->deconstruct(), 0);
     EXPECT_EQ(deregistrations, 4u);
-    EXPECT_EQ(EndpointTestAccess::notificationBytes(*endpoint_), 0u);
+    EXPECT_EQ(EndpointTestAccess::notificationBufferCount(*endpoint_), 0);
 }
 
 TEST_F(RdmaTeardownTest, ExplicitContextDisableCanBeRetried) {
     bindStore();
     fail_qp = true;
     EXPECT_NE(context_->disable(), 0);
-    EXPECT_EQ(EndpointTestAccess::notificationBytes(*endpoint_), 256u);
+    EXPECT_EQ(EndpointTestAccess::notificationBufferCount(*endpoint_), 2);
     fail_qp = false;
     EXPECT_EQ(context_->disable(), 0);
     EXPECT_EQ(endpoint_->status(), RdmaEndPoint::EP_DESTROYED);
-    EXPECT_EQ(EndpointTestAccess::notificationBytes(*endpoint_), 0u);
+    EXPECT_EQ(EndpointTestAccess::notificationBufferCount(*endpoint_), 0);
 }
 
 TEST_F(RdmaTeardownTest, EndpointDestructorStopsOnLiveQp) {
