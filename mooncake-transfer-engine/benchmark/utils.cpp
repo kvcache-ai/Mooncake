@@ -17,6 +17,7 @@
 #include <gflags/gflags.h>
 #include <numa.h>
 #include <cctype>
+#include <cstdio>
 #include <charconv>
 #include <iostream>
 #include <optional>
@@ -56,6 +57,11 @@ DEFINE_uint64(max_batch_size, 1, "Maximum batch size (number of requests).");
 DEFINE_int32(duration, 5, "Number of duration per test case.");
 DEFINE_int32(warmup_ms, 1000,
              "Warmup time per test case in milliseconds (0 disables warmup).");
+DEFINE_bool(cold_path, false,
+            "Time engine init, buffer allocation and registration, segment "
+            "open, the first transfers and unregistration once, print them "
+            "as one [cold] line per process and exit. Uses one thread and "
+            "the start block and batch sizes.");
 DEFINE_int32(start_num_threads, 1,
              "Start number of concurrent worker threads.");
 DEFINE_int32(max_num_threads, 1,
@@ -187,6 +193,7 @@ size_t XferBenchConfig::start_batch_size = 0;
 size_t XferBenchConfig::max_batch_size = 0;
 int XferBenchConfig::duration = 0;
 int XferBenchConfig::warmup_ms = 1000;
+bool XferBenchConfig::cold_path = false;
 int XferBenchConfig::max_num_threads = 0;
 int XferBenchConfig::start_num_threads = 0;
 size_t XferBenchConfig::target_offset = 0;
@@ -304,6 +311,7 @@ void XferBenchConfig::loadFromFlags() {
     deadline_bw_arbitration = FLAGS_deadline_bw_arbitration;
     duration = FLAGS_duration;
     warmup_ms = FLAGS_warmup_ms;
+    cold_path = FLAGS_cold_path;
 
     metadata_type = FLAGS_metadata_type;
     metadata_url_list = FLAGS_metadata_url_list;
@@ -418,6 +426,37 @@ double XferMetricStats::percentile(double p) const {
     } else {
         return sorted[idx];
     }
+}
+
+static std::vector<std::pair<std::string, std::string>>& coldPhases() {
+    static std::vector<std::pair<std::string, std::string>> phases;
+    return phases;
+}
+
+void recordColdPhase(const std::string& name, double us) {
+    if (!XferBenchConfig::cold_path) return;
+    char value[64];
+    std::snprintf(value, sizeof(value), "%.1f", us);
+    coldPhases().emplace_back(name, value);
+}
+
+void recordColdPhaseNs(const std::string& name, uint64_t ns) {
+    recordColdPhase(name, static_cast<double>(ns) / kNanosecondsPerMicrosecond);
+}
+
+void recordColdCount(const std::string& name, uint64_t count) {
+    if (!XferBenchConfig::cold_path) return;
+    coldPhases().emplace_back(name, std::to_string(count));
+}
+
+void clearColdPhases() { coldPhases().clear(); }
+
+std::string coldPhaseLine(const std::string& role) {
+    std::string out = "[cold] role=" + role;
+    for (const auto& [name, value] : coldPhases()) {
+        out += " " + name + "=" + value;
+    }
+    return out;
 }
 
 void printStatsHeader() {

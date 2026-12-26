@@ -221,9 +221,8 @@ ctest -R tent_mpcomm_transport_test --output-on-failure
 ```
 
 `--xport_type=mpcomm` selects the `MemoryOptions.type` used when registering buffers. It also
-restricts the enabled transports, but setting `MC_TENT_CONF` replaces the configuration wholesale
-and undoes that (see [Important Notes](#important-notes)), so the examples below list the
-`transports` gates explicitly. Keeping them in a shell variable avoids repeating the block:
+restricts the enabled transports. The examples use a shell variable to share the same
+transport settings between the target and initiator.
 
 ```bash
 XPORTS='"transports":{"mpcomm":{"enable":true},"rdma":{"enable":false},
@@ -420,11 +419,8 @@ configuration keys.
    `transport_attrs` are derived from that name, MPComm would then advertise an unreachable
    endpoint. `tebench` has no command-line flag for it, so pass it through `MC_TENT_CONF`.
 
-3. **`MC_TENT_CONF` replaces the configuration wholesale.** Keys other than the metadata identity
-   (`metadata_type`, `metadata_servers`, `local_segment_name`, `rpc_server_hostname`,
-   `rpc_server_port`) are not preserved across the load. If you set `MC_TENT_CONF` *and* rely on
-   `--xport_type` to disable the other transports, list the `transports` gates explicitly in
-   `MC_TENT_CONF` as well, otherwise they revert to their defaults.
+3. **`MC_TENT_CONF` merges fields.** A hostname-only override preserves the transport
+   selection from `--xport_type`.
 
 4. **Segment metadata mutation.** The transport publishes its endpoint through
    `SegmentManager::updateLocal()`. Snapshots returned by `getLocal()` are copy-on-write and must

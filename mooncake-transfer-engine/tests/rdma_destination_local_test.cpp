@@ -156,9 +156,18 @@ TEST(DestinationNicConfig, ImpliesDestinationAffinity) {
     EXPECT_FALSE(config.rdma_write_prefer_dest_nic);
 }
 
+TEST(DestinationNicConfig, BooleanFalseDisablesDestinationAffinity) {
+    EnvVar affinity("MC_ENABLE_DEST_DEVICE_AFFINITY", "0");
+    EnvVar peer_affinity("MC_ENABLE_HCA_PEER_AFFINITY", nullptr);
+    EnvVar knob("MC_RDMA_WRITE_PREFER_DEST_NIC", nullptr);
+    const auto config = loadedConfig();
+    EXPECT_FALSE(config.enable_dest_device_affinity);
+}
+
 TEST(DestinationNicConfig, YieldsToHcaPeerAffinity) {
     EnvVar affinity("MC_ENABLE_DEST_DEVICE_AFFINITY", nullptr);
     EnvVar peer_affinity("MC_ENABLE_HCA_PEER_AFFINITY", "1");
+    EnvVar nic_affinity("MC_NIC_PEER_AFFINITY", "rail0=rail0");
     EnvVar knob("MC_RDMA_WRITE_PREFER_DEST_NIC", "1");
     const auto config = loadedConfig();
     EXPECT_FALSE(config.rdma_write_prefer_dest_nic);
@@ -166,15 +175,57 @@ TEST(DestinationNicConfig, YieldsToHcaPeerAffinity) {
     EXPECT_TRUE(config.enable_hca_peer_affinity);
 }
 
-TEST(DestinationNicConfig, AllThreeKeepTheAffinityClashAsIs) {
-    // The option yields to HCA peer affinity first; the existing clash between
-    // the two affinities then turns both off, as without the option.
+TEST(DestinationNicConfig, DisabledDestinationAffinityDoesNotConflict) {
+    EnvVar affinity("MC_ENABLE_DEST_DEVICE_AFFINITY", "0");
+    EnvVar peer_affinity("MC_ENABLE_HCA_PEER_AFFINITY", "1");
+    EnvVar nic_affinity("MC_NIC_PEER_AFFINITY", "rail0=rail0");
+    EnvVar knob("MC_RDMA_WRITE_PREFER_DEST_NIC", nullptr);
+    const auto config = loadedConfig();
+    EXPECT_TRUE(config.enable_hca_peer_affinity);
+    EXPECT_FALSE(config.enable_dest_device_affinity);
+}
+
+TEST(DestinationNicConfig, HcaPeerAffinityWinsWhenAllThreeRequested) {
     EnvVar affinity("MC_ENABLE_DEST_DEVICE_AFFINITY", "1");
     EnvVar peer_affinity("MC_ENABLE_HCA_PEER_AFFINITY", "1");
+    EnvVar nic_affinity("MC_NIC_PEER_AFFINITY", "rail0=rail0");
     EnvVar knob("MC_RDMA_WRITE_PREFER_DEST_NIC", "1");
     const auto config = loadedConfig();
     EXPECT_FALSE(config.rdma_write_prefer_dest_nic);
     EXPECT_FALSE(config.enable_dest_device_affinity);
+    EXPECT_TRUE(config.enable_hca_peer_affinity);
+}
+
+TEST(DestinationNicConfig, HcaPeerAffinityWithoutMappingFallsBack) {
+    EnvVar affinity("MC_ENABLE_DEST_DEVICE_AFFINITY", nullptr);
+    EnvVar peer_affinity("MC_ENABLE_HCA_PEER_AFFINITY", "1");
+    EnvVar nic_affinity("MC_NIC_PEER_AFFINITY", nullptr);
+    EnvVar knob("MC_RDMA_WRITE_PREFER_DEST_NIC", "1");
+    const auto config = loadedConfig();
+    EXPECT_FALSE(config.enable_hca_peer_affinity);
+    EXPECT_TRUE(config.rdma_write_prefer_dest_nic);
+    EXPECT_TRUE(config.enable_dest_device_affinity);
+}
+
+TEST(DestinationNicConfig, HcaPeerAffinityWithoutMappingKeepsDefault) {
+    EnvVar affinity("MC_ENABLE_DEST_DEVICE_AFFINITY", nullptr);
+    EnvVar peer_affinity("MC_ENABLE_HCA_PEER_AFFINITY", "1");
+    EnvVar nic_affinity("MC_NIC_PEER_AFFINITY", nullptr);
+    EnvVar knob("MC_RDMA_WRITE_PREFER_DEST_NIC", nullptr);
+    const auto config = loadedConfig();
+    EXPECT_FALSE(config.enable_hca_peer_affinity);
+    EXPECT_FALSE(config.enable_dest_device_affinity);
+    EXPECT_FALSE(config.rdma_write_prefer_dest_nic);
+}
+
+TEST(DestinationNicConfig, WritePreferDestNicImpliesRequestedDest) {
+    EnvVar affinity("MC_ENABLE_DEST_DEVICE_AFFINITY", "1");
+    EnvVar peer_affinity("MC_ENABLE_HCA_PEER_AFFINITY", nullptr);
+    EnvVar nic_affinity("MC_NIC_PEER_AFFINITY", nullptr);
+    EnvVar knob("MC_RDMA_WRITE_PREFER_DEST_NIC", "1");
+    const auto config = loadedConfig();
+    EXPECT_TRUE(config.rdma_write_prefer_dest_nic);
+    EXPECT_TRUE(config.enable_dest_device_affinity);
     EXPECT_FALSE(config.enable_hca_peer_affinity);
 }
 }  // namespace

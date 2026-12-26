@@ -2318,6 +2318,13 @@ class ElasticBuffer:
             return max(1, min(24, sm_count // 4))
         return max(1, min(40, sm_count // 2, num_experts * max(1, num_topk)))
 
+    def _require_num_experts(self, num_experts: Optional[int]) -> int:
+        if num_experts is None or num_experts % self.num_ranks:
+            raise ValueError(
+                "num_experts is required and must be divisible by num_ranks"
+            )
+        return num_experts
+
     def dispatch(
         self,
         x: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
@@ -2338,6 +2345,7 @@ class ElasticBuffer:
         EPHandle,
         EventOverlap,
     ]:
+        """Pass the global num_experts for fresh routes or reuse a cached handle."""
         if not self._active:
             raise RuntimeError("rank is outside the active ElasticBuffer membership")
         if self.runtime is None:
@@ -2362,7 +2370,9 @@ class ElasticBuffer:
             num_max_tokens_per_rank = (
                 num_max_tokens_per_rank or handle.num_max_tokens_per_rank
             )
-            num_experts = num_experts or handle.num_experts
+            if num_experts is not None and num_experts != handle.num_experts:
+                raise ValueError("num_experts conflicts with cached EPHandle")
+            num_experts = handle.num_experts
             expert_alignment = (
                 handle.expert_alignment
                 if expert_alignment is None
@@ -2375,6 +2385,7 @@ class ElasticBuffer:
                 raise AssertionError(
                     "topk_idx must be provided when cached handle is not provided"
                 )
+            num_experts = self._require_num_experts(num_experts)
             expert_alignment = 1 if expert_alignment is None else expert_alignment
             do_cpu_sync = True if do_cpu_sync is None else do_cpu_sync
         if do_expand:
@@ -2390,8 +2401,6 @@ class ElasticBuffer:
         assert x_data.dim() == 2 and x_data.is_contiguous()
         # The kernels copy scale factors as 4-byte packs.
         assert sf is None or (sf.dim() == 2 and sf.element_size() == 4)
-        if num_experts is None:
-            num_experts = int(torch.max(topk_idx).item()) + 1
         if num_max_tokens_per_rank is None:
             num_max_tokens_per_rank = self.num_max_tokens_per_rank or x_data.shape[0]
         if num_sms is None:
@@ -2699,7 +2708,11 @@ class ElasticBuffer:
         assert x.dim() == 2 and x.is_contiguous()
         assert x.dtype == torch.bfloat16
         active_ranks = self._active_ranks
-        if topk_weights is None:
+        if handle.do_expand and topk_weights is not None:
+            raise ValueError(
+                "expanded combine expects weights applied to expert outputs"
+            )
+        if topk_weights is None and not handle.do_expand:
             topk_weights = torch.ones_like(
                 handle.topk_idx, dtype=torch.float32, device=x.device
             )
@@ -2713,7 +2726,7 @@ class ElasticBuffer:
             handle.topk_idx.data_ptr(),
             handle.topk_idx.shape[0],
             handle.topk_idx.shape[1],
-            topk_weights.data_ptr(),
+            0 if topk_weights is None else topk_weights.data_ptr(),
             handle.psum_num_recv_tokens_per_scaleup_rank.data_ptr(),
             handle.recv_src_metadata.data_ptr(),
             0

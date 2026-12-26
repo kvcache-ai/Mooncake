@@ -123,6 +123,29 @@ if(WITH_TE)
     endif()
   endif()
 
+  if(BUILD_UNIT_TESTS)
+    set(_mc_py_test_ld_dirs "$<TARGET_FILE_DIR:transfer_engine>")
+    if(USE_TENT)
+      list(APPEND _mc_py_test_ld_dirs "$<TARGET_FILE_DIR:tent_metrics>")
+    endif()
+    list(APPEND _mc_py_test_ld_dirs "$<TARGET_FILE_DIR:asio_shared>")
+    if(USE_ETCD AND NOT USE_ETCD_LEGACY)
+      list(APPEND _mc_py_test_ld_dirs
+           "${CMAKE_BINARY_DIR}/mooncake-common/etcd")
+    endif()
+    list(JOIN _mc_py_test_ld_dirs ":" _mc_py_test_ld_path)
+    set(_mc_py_test_ld_path "${_mc_py_test_ld_path}:$ENV{LD_LIBRARY_PATH}")
+    add_test(
+      NAME classic_python_batch_status_timeout_test
+      COMMAND
+        ${CMAKE_COMMAND} -E env MC_USE_TENT=0 MC_FORCE_TCP=1
+        MOONCAKE_LOCAL_HOSTNAME=127.0.0.1 PYTHONPATH=$<TARGET_FILE_DIR:engine>
+        LD_LIBRARY_PATH=${_mc_py_test_ld_path} ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_batch_status_timeout_boundary.py)
+    set_tests_properties(classic_python_batch_status_timeout_test
+                         PROPERTIES TIMEOUT 60)
+  endif()
+
   if(BUILD_UNIT_TESTS AND USE_TENT)
     add_test(
       NAME tent_python_send_probe_test
@@ -204,6 +227,10 @@ if(WITH_STORE)
     store/store_py.cpp
     store/buffer_pool.cpp
     integration_utils.h)
+  if(TARGET mooncake_compression)
+    target_link_libraries(store PRIVATE mooncake_compression)
+    target_compile_definitions(store PRIVATE MOONCAKE_STORE_COMPRESSION)
+  endif()
   set_target_properties(store PROPERTIES OUTPUT_NAME "_store" INSTALL_RPATH
                                                               "$ORIGIN")
   if(COMMAND mooncake_set_heavy_compile_target)

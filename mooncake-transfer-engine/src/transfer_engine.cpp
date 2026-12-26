@@ -350,6 +350,10 @@ Status TransferEngine::getBatchTransferStatus(BatchID batch_id,
     return impl_->getBatchTransferStatus(batch_id, status);
 }
 
+Status TransferEngine::waitBatchOnStream(BatchID, void*) {
+    return Status::NotImplemented("waitBatchOnStream requires TENT");
+}
+
 int TransferEngine::completionFd() const { return impl_->completionFd(); }
 
 Status TransferEngine::enableBatchCompletionNotification(BatchID batch_id) {
@@ -660,6 +664,7 @@ TransferEngine::TransferEngine(TransferEngine&& other) noexcept
       tent_compat_transport_(std::move(other.tent_compat_transport_)),
       shutdown_token_(nullptr),
       tent_device_filter_(std::move(other.tent_device_filter_)),
+      tent_rdma_notify_enabled_(other.tent_rdma_notify_enabled_),
       metadata_conn_string_(std::move(other.metadata_conn_string_)),
       use_tent_(other.use_tent_) {
     const bool shutdown_enabled = static_cast<bool>(other.shutdown_token_);
@@ -678,6 +683,7 @@ TransferEngine& TransferEngine::operator=(TransferEngine&& other) noexcept {
     impl_tent_ = std::move(other.impl_tent_);
     tent_compat_transport_ = std::move(other.tent_compat_transport_);
     tent_device_filter_ = std::move(other.tent_device_filter_);
+    tent_rdma_notify_enabled_ = other.tent_rdma_notify_enabled_;
     metadata_conn_string_ = std::move(other.metadata_conn_string_);
     use_tent_ = other.use_tent_;
     const bool shutdown_enabled = static_cast<bool>(other.shutdown_token_);
@@ -729,6 +735,10 @@ std::shared_ptr<mooncake::tent::Config> TransferEngine::buildTentConfig(
     }
     if (!tent_device_filter_.empty()) {
         config->set("topology/rdma_whitelist", tent_device_filter_);
+    }
+    if (tent_rdma_notify_enabled_) {
+        config->set("transports/rdma/endpoint/enable_notifications",
+                    *tent_rdma_notify_enabled_);
     }
     return config;
 }
@@ -1211,6 +1221,19 @@ Status TransferEngine::getBatchTransferStatus(BatchID batch_id,
         return impl_->getBatchTransferStatus(batch_id, status);
 }
 
+Status TransferEngine::waitBatchOnStream(BatchID batch_id, void* stream) {
+    if (!use_tent_ || !impl_tent_) {
+        return Status::NotImplemented("waitBatchOnStream requires TENT");
+    }
+    auto status = impl_tent_->waitBatchOnStream(batch_id, stream);
+    if (status.ok()) return Status::OK();
+    if (status.IsInvalidArgument())
+        return Status::InvalidArgument(status.message());
+    if (status.IsNotImplemented())
+        return Status::NotImplemented(status.message());
+    return Status::Context(status.ToString());
+}
+
 int TransferEngine::completionFd() const {
     // TENT batches do not use classic BatchDesc, so the eventfd stays off
     // until that runtime publishes through its own progress path.
@@ -1332,7 +1355,16 @@ void TransferEngine::setAutoDiscover(const AutoDiscoverConfig& config) {
 }
 
 void TransferEngine::setRdmaNotifyEnabled(bool enabled) {
-    if (!use_tent_) impl_->setRdmaNotifyEnabled(enabled);
+    if (!use_tent_) {
+        impl_->setRdmaNotifyEnabled(enabled);
+        return;
+    }
+    if (impl_tent_) {
+        LOG(ERROR) << "setRdmaNotifyEnabled() must be called before "
+                      "init(); ignoring it";
+        return;
+    }
+    tent_rdma_notify_enabled_ = enabled;
 }
 
 void TransferEngine::setWhitelistFilters(std::vector<std::string>&& filters) {

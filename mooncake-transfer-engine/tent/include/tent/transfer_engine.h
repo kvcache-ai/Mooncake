@@ -286,6 +286,10 @@ class TransferEngine {
    public:
     bool available() const;
 
+    // Redacted, immutable startup settings. Requires a successful
+    // initialization.
+    Status getConfigReportJson(std::string& out) const;
+
     const std::string getSegmentName() const;
 
     const std::string getRpcServerAddress() const;
@@ -439,6 +443,11 @@ class TransferEngine {
                         std::vector<TransferStatus>* status_list = nullptr,
                         uint64_t timeout_ms = 0);
 
+    // Order a non-default device stream behind all submitted tasks.
+    // Once a transport wait starts, the batch stays sealed even on error.
+    // If the call fails, check completion on the host before reusing buffers.
+    Status waitBatchOnStream(BatchID batch_id, void* stream);
+
     // Drive one progress step on a batch and return its aggregated status.
     // Unlike getTransferStatus, this always allows internal failover/resubmit
     // regardless of enable_auto_failover_on_poll. The call is non-blocking and
@@ -455,6 +464,7 @@ class TransferEngine {
 
    private:
     struct TentSubBatchAdapter;
+    void initialize(std::shared_ptr<Config> config, bool loaded);
     Status runParentBatch(size_t count, const SubBatchRequestBuilder& builder,
                           std::chrono::steady_clock::time_point deadline,
                           std::span<uint8_t> states, BatchTransferInfo& info,
