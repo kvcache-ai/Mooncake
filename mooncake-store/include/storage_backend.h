@@ -489,10 +489,41 @@ class StorageBackendInterface {
         // Default: no-op (no test failures injected)
     }
 
-    // Receives each failed disk syscall's errno and name, on the I/O thread.
-    // Set before any I/O starts; backends without errno reporting ignore it.
-    using DiskErrorObserver = std::function<void(int err, const char* op)>;
+    // Receives each failed disk syscall's errno and name, on the I/O thread,
+    // with the index of the offload directory it hit (the position in
+    // ResolveOffloadDiskPaths(storage_filepath)). Set before any I/O starts;
+    // backends without errno reporting ignore it.
+    using DiskErrorObserver =
+        std::function<void(int err, const char* op, int disk_index)>;
     virtual void SetDiskErrorObserver(DiskErrorObserver /* observer */) {}
+
+    // Permanently stops reads, writes and scans on one offload directory.
+    // Takes no lock, so an I/O thread may call it. Returns false if the
+    // directory is unknown or already fenced.
+    virtual bool FenceDisk(int /* disk_index */) { return false; }
+    virtual bool IsDiskFenced(int /* disk_index */) const { return false; }
+
+    // Withdraws the replicas of these keys from the master and returns the
+    // keys whose replica the master may still hold.
+    using WithdrawalHandler = std::function<std::vector<std::string>(
+        const std::vector<std::string>& keys)>;
+
+    // Drops the objects on fenced directories from the index, one bucket at a
+    // time, once the handler has withdrawn their replicas from the master.
+    // The files are left alone. A key the handler returns, or a bucket still
+    // being registered, stays indexed for a later call. Returns true if it made
+    // progress but stopped at the deadline, so the caller should call again.
+    virtual bool WithdrawFencedDisks(
+        const WithdrawalHandler& /* handler */,
+        std::chrono::steady_clock::time_point /* deadline */) {
+        return false;
+    }
+
+    // SSD capacity to report to the master: total_size_limit, capped by what
+    // the directories that are not fenced can hold once one is fenced.
+    virtual int64_t GetHealthyCapacity() const {
+        return file_storage_config_.total_size_limit;
+    }
 
     // Remove all persisted objects from disk. Called during RemoveAll to
     // clean up physical SSD files alongside master metadata deletion.
@@ -964,6 +995,8 @@ class StorageBackendAdaptor : public StorageBackendInterface {
 struct DiskState {
     int64_t max_total_size = 0;
     int64_t total_size = 0;
+    // Entries of object_bucket_map_ whose bucket is on this disk.
+    int64_t total_keys = 0;
     int64_t pending_write_size = 0;
     int64_t pending_eviction_size = 0;
     struct PendingPhysicalWrite {
@@ -1113,6 +1146,13 @@ class BucketStorageBackend : public StorageBackendInterface {
     void SetDiskErrorObserver(DiskErrorObserver observer) override {
         disk_error_observer_ = std::move(observer);
     }
+
+    bool FenceDisk(int disk_index) override;
+    bool IsDiskFenced(int disk_index) const override;
+    bool WithdrawFencedDisks(
+        const WithdrawalHandler& handler,
+        std::chrono::steady_clock::time_point deadline) override;
+    int64_t GetHealthyCapacity() const override;
 
     /**
      * @brief Checks whether the backend is allowed to continue offloading.
@@ -1309,7 +1349,7 @@ class BucketStorageBackend : public StorageBackendInterface {
     // direct_write (Write only): an aligned direct bucket data file, opened
     // for O_DIRECT where the file system allows it.
     tl::expected<std::unique_ptr<StorageFile>, ErrorCode> OpenFile(
-        const std::string& path, FileMode mode,
+        const std::string& path, FileMode mode, int disk_index,
         bool direct_write = false) const;
 
     tl::expected<void, ErrorCode> GroupOffloadingKeysByBucket(
@@ -1445,6 +1485,18 @@ class BucketStorageBackend : public StorageBackendInterface {
         int disk_index, const std::unordered_set<int64_t>& excluded,
         const std::optional<PendingBucketFiles>& files);
 
+    // Moves one bucket and the keys it owns out of the live index into
+    // pending, readable through evicting_objects_ until commit or restoration.
+    // The caller adds pending.evicted_size to the disk's
+    // pending_eviction_size. Called under mutex_ (exclusive).
+    void DetachBucketLocked(
+        std::map<int64_t, std::shared_ptr<BucketMetadata>>::iterator bucket_it,
+        PendingEviction& pending);
+
+    // Keys and bytes that count toward the node-wide limits: everything
+    // committed, except on fenced disks. Called under mutex_.
+    OffloadMetadata GetAdmissionUsageLocked() const;
+
     void RestorePreparedEviction(PendingEviction&& pending);
 
     void RestorePreparedEvictionLocked(PendingEviction&& pending);
@@ -1561,8 +1613,10 @@ class BucketStorageBackend : public StorageBackendInterface {
     }
 
    private:
-    void NotifyDiskError(int err, const char* op) const {
-        if (err != 0 && disk_error_observer_) disk_error_observer_(err, op);
+    void NotifyDiskError(int err, const char* op, int disk_index) const {
+        if (err != 0 && disk_error_observer_) {
+            disk_error_observer_(err, op, disk_index);
+        }
     }
 
     DiskErrorObserver disk_error_observer_;
@@ -1623,6 +1677,10 @@ class BucketStorageBackend : public StorageBackendInterface {
     // by Init() under mutex_; never mutated afterwards, so the write and
     // delete paths can resolve file paths without holding the lock.
     std::vector<std::string> disk_paths_;
+    // Set by FenceDisk() and never cleared, indexed in lockstep with
+    // disk_paths_. Atomic rather than guarded by mutex_ because the I/O thread
+    // that hit the error sets it.
+    std::vector<std::atomic<bool>> disk_fenced_;
     // Per-disk quotas, accounting and eviction indexes, indexed in lockstep
     // with disk_paths_. Never resized after construction.
     mutable std::vector<DiskState> GUARDED_BY(mutex_) disks_;
@@ -1669,7 +1727,7 @@ class BucketStorageBackend : public StorageBackendInterface {
 
     // Get or open a file with caching support
     tl::expected<std::shared_ptr<StorageFile>, ErrorCode> GetOrOpenFile(
-        const std::string& path, FileMode mode) const;
+        const std::string& path, FileMode mode, int disk_index) const;
 
     // Clear file cache (called on destruction or when needed)
     void ClearFileCache();

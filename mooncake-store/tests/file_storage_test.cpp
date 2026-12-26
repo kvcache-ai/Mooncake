@@ -17,6 +17,7 @@
 #include <functional>
 #include <future>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -35,6 +36,7 @@
 #include "common/network.h"
 #include "config.h"
 #include "file_storage.h"
+#include "master_metric_manager.h"
 #include "storage_backend.h"
 #include "tenant_id.h"
 #include "test_server_helpers.h"
@@ -134,14 +136,14 @@ class FailingReadBackend : public BucketStorageBackend {
     tl::expected<void, ErrorCode> BatchLoad(
         std::unordered_map<std::string, Slice>&) override {
         ++loads;
-        observer_(read_errno_, "preadv");
+        observer_(read_errno_, "preadv", 0);
         return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
     }
 
     tl::expected<void, ErrorCode> BatchLoadSpans(
         std::unordered_map<std::string, StorageValueSpan>&) override {
         ++span_loads;
-        observer_(read_errno_, "preadv");
+        observer_(read_errno_, "preadv", 0);
         return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
     }
 
@@ -1611,7 +1613,7 @@ class FileStorageTest : public ::testing::Test {
         auto backend = file_storage.storage_backend_;
         ASSERT_TRUE(backend->Init());
         if (fence_before_offload) {
-            file_storage.OnDiskError(ENODEV, "pwritev");
+            file_storage.OnDiskError(ENODEV, "pwritev", 0);
         }
         if (workers > 1 && !fail_write && !fence_before_offload) {
             tasks.push_back(
@@ -2060,16 +2062,26 @@ class FileStorageTest : public ::testing::Test {
     }
 
     static void InjectDiskError(FileStorage& fileStorage, int err,
-                                const char* op) {
-        fileStorage.OnDiskError(err, op);
+                                const char* op, int disk_index = 0) {
+        fileStorage.OnDiskError(err, op, disk_index);
     }
 
     static bool IsDiskFenced(FileStorage& fileStorage) {
         return fileStorage.disk_fenced_.load();
     }
 
-    static int CheckFilesystemOf(FileStorage& fileStorage, bool sync_first) {
-        return fileStorage.CheckFilesystem(sync_first);
+    static bool IsRootFenced(FileStorage& fileStorage, int disk_index) {
+        return fileStorage.storage_backend_->IsDiskFenced(disk_index);
+    }
+
+    static void SetFilesystemCheck(FileStorage& fileStorage,
+                                   std::function<int(bool sync_first)> check) {
+        fileStorage.test_filesystem_check_ = std::move(check);
+    }
+
+    static int CheckFilesystemOf(FileStorage& fileStorage, int disk_index,
+                                 bool sync_first) {
+        return fileStorage.CheckFilesystem(disk_index, sync_first);
     }
 
     static std::vector<int> DiskRootFds(FileStorage& fileStorage) {
@@ -2285,9 +2297,10 @@ class FileStorageTest : public ::testing::Test {
         auto backend = std::make_shared<FailingReadBackend>(
             config, bucket_config, read_errno);
         file_storage.storage_backend_ = backend;
-        backend->SetDiskErrorObserver([&file_storage](int err, const char* op) {
-            file_storage.OnDiskError(err, op);
-        });
+        backend->SetDiskErrorObserver(
+            [&file_storage](int err, const char* op, int disk_index) {
+                file_storage.OnDiskError(err, op, disk_index);
+            });
         ASSERT_TRUE(backend->Init());
         if (check_errno != kRealFilesystemCheck) {
             file_storage.test_filesystem_check_ = [&out,
@@ -2380,6 +2393,273 @@ class FileStorageTest : public ::testing::Test {
         EXPECT_TRUE(client->unregisterLocalMemory(allocator.getBase()));
     }
 
+    // A store offloading to disk_count directories, which fail one by one.
+    // Until the last one fails, only the failed directories' replicas leave
+    // the master, and the others keep serving reads and taking offloads.
+    void RunPartialDiskFenceScenario(int disk_count) {
+        testing::InProcMaster master;
+        ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
+                                     .set_enable_offload(true)
+                                     .set_default_kv_lease_ttl(0)
+                                     .set_root_fs_dir("")
+                                     .build()));
+        constexpr size_t kSegmentSize = 16 * 1024 * 1024;
+        std::unique_ptr<void, decltype(&std::free)> segment(
+            allocate_buffer_allocator_memory(kSegmentSize), &std::free);
+        ASSERT_NE(segment, nullptr);
+        SimpleAllocator allocator(kSegmentSize);
+        const std::string endpoint =
+            "127.0.0.1:" + std::to_string(getFreeTcpPort());
+        auto client_result =
+            Client::Create(endpoint, master.metadata_url(), "tcp", std::nullopt,
+                           master.master_address());
+        ASSERT_TRUE(client_result.has_value());
+        auto client = client_result.value();
+        ASSERT_TRUE(client->MountSegment(segment.get(), kSegmentSize, "tcp"));
+        ASSERT_TRUE(client->RegisterLocalMemory(
+            allocator.getBase(), kSegmentSize, "cpu:0", false, false));
+        ASSERT_TRUE(client->MountLocalDiskSegment(true).has_value());
+
+        FileStorageConfig config = FileStorageConfig::FromEnvironment();
+        config.local_buffer_size = 4 * 1024 * 1024;
+        config.storage_filepath.clear();
+        std::vector<fs::path> roots;
+        for (int i = 0; i < disk_count; ++i) {
+            roots.push_back(fs::path(data_path) /
+                            ("partial_fence_" + std::to_string(disk_count) +
+                             "_" + std::to_string(i)));
+            fs::create_directories(roots.back());
+            config.storage_filepath +=
+                (i == 0 ? "" : ",") + roots.back().string();
+        }
+        constexpr int64_t kQuota = 64 * 1024 * 1024;
+        BucketBackendConfig bucket_config;
+        bucket_config.bucket_keys_limit = 1;
+        bucket_config.bucket_size_limit = 16 * 1024 * 1024;
+        bucket_config.max_total_size = kQuota;
+        bucket_config.eviction_policy = BucketEvictionPolicy::FIFO;
+        SsdMetric metric;
+        FileStorage file_storage(config, client, endpoint, &metric);
+        auto backend =
+            std::make_shared<BucketStorageBackend>(config, bucket_config);
+        file_storage.storage_backend_ = backend;
+        ASSERT_TRUE(backend->Init());
+        {
+            MutexLocker locker(&file_storage.offloading_mutex_);
+            file_storage.enable_offloading_ = true;
+        }
+
+        const std::string value(64, 'v');
+        void* buffer = allocator.allocate(value.size());
+        ASSERT_NE(buffer, nullptr);
+        std::memcpy(buffer, value.data(), value.size());
+        std::vector<Slice> slices{{buffer, value.size()}};
+        ReplicateConfig replicate;
+        replicate.replica_num = 1;
+        std::vector<std::string> keys;
+        auto put_and_offload = [&](const std::string& prefix) {
+            for (int i = 0; i < 2 * disk_count; ++i) {
+                keys.push_back(prefix + std::to_string(i));
+                ASSERT_TRUE(client->Put(keys.back(), slices, replicate));
+            }
+            ASSERT_TRUE(file_storage.Heartbeat());
+        };
+        auto scoped = [](const std::string& key) {
+            return TenantId::Default().MakeScopedKey(key);
+        };
+        auto disk_of = [&](const std::string& key) {
+            std::unordered_map<std::string, StorageObjectMetadata> metadata;
+            if (!backend->BatchQuery({scoped(key)}, metadata)) return -1;
+            const auto file =
+                std::to_string(metadata.at(scoped(key)).bucket_id) + ".bucket";
+            for (int i = 0; i < disk_count; ++i) {
+                if (fs::exists(roots[i] / file)) return i;
+            }
+            return -1;
+        };
+        auto has_disk_replica = [&](const std::string& key) {
+            auto query = client->Query(key);
+            return query &&
+                   std::any_of(query->replicas.begin(), query->replicas.end(),
+                               [](const Replica::Descriptor& replica) {
+                                   return replica.is_local_disk_replica();
+                               });
+        };
+        auto readable = [&](const std::string& key) {
+            std::string out(value.size(), '\0');
+            std::unordered_map<std::string, Slice> batch{
+                {scoped(key), Slice{out.data(), out.size()}}};
+            return file_storage.BatchLoad(batch).has_value() && out == value;
+        };
+        std::vector<OffloadTaskItem> items;
+
+        put_and_offload("initial_");
+        // The metric is process-wide, so compare against its other clients.
+        file_storage.ReportHealthyCapacity();
+        const int64_t other_capacity =
+            MasterMetricManager::instance().get_total_file_capacity() -
+            config.total_size_limit;
+        for (int failed = 0; failed + 1 < disk_count; ++failed) {
+            SCOPED_TRACE(failed);
+            std::map<std::string, int> disks;
+            for (const auto& key : keys) disks[key] = disk_of(key);
+            ASSERT_TRUE(std::any_of(
+                disks.begin(), disks.end(),
+                [&](const auto& entry) { return entry.second == failed; }));
+            file_storage.OnDiskError(ENODEV, "preadv", failed);
+            EXPECT_FALSE(file_storage.disk_fenced_.load());
+            for (const auto& [key, disk] : disks) {
+                EXPECT_EQ(readable(key), disk > failed) << key;
+            }
+            ASSERT_TRUE(file_storage.Heartbeat());
+            EXPECT_FALSE(file_storage.draining_.load());
+            for (const auto& [key, disk] : disks) {
+                EXPECT_EQ(has_disk_replica(key), disk > failed) << key;
+            }
+            EXPECT_EQ(MasterMetricManager::instance().get_total_file_capacity(),
+                      other_capacity + (disk_count - failed - 1) * kQuota);
+            EXPECT_EQ(metric.ssd_disk_fenced.value(), 0);
+            EXPECT_EQ(metric.ssd_fenced_disk_count.value(), failed + 1);
+
+            const size_t old_keys = keys.size();
+            put_and_offload("after_" + std::to_string(failed) + "_");
+            for (size_t i = old_keys; i < keys.size(); ++i) {
+                EXPECT_GT(disk_of(keys[i]), failed) << keys[i];
+                EXPECT_TRUE(has_disk_replica(keys[i])) << keys[i];
+                EXPECT_TRUE(readable(keys[i])) << keys[i];
+            }
+            EXPECT_TRUE(client->OffloadObjectHeartbeat(true, items));
+        }
+
+        file_storage.OnDiskError(ENODEV, "preadv", disk_count - 1);
+        EXPECT_TRUE(file_storage.disk_fenced_.load());
+        EXPECT_EQ(metric.ssd_disk_fenced.value(), 1);
+        EXPECT_EQ(metric.ssd_fenced_disk_count.value(), disk_count);
+        for (int i = 0; i < 2; ++i) (void)file_storage.Heartbeat();
+        EXPECT_TRUE(file_storage.draining_.load());
+        EXPECT_FALSE(client->OffloadObjectHeartbeat(true, items));
+        for (const auto& key : keys) EXPECT_FALSE(readable(key)) << key;
+
+        allocator.deallocate(buffer, value.size());
+        EXPECT_TRUE(client->UnmountSegment(segment.get(), kSegmentSize));
+        EXPECT_TRUE(client->unregisterLocalMemory(allocator.getBase()));
+    }
+
+    // Two keys whose only replicas are on different directories, one of which
+    // is fenced. Until the withdrawal, Put and BatchPut of the fenced key must
+    // fail instead of reporting an idempotent success; afterwards Put stores
+    // the value.
+    void RunPutDuringDiskFenceScenario() {
+        testing::InProcMaster master;
+        ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
+                                     .set_enable_offload(true)
+                                     .set_default_kv_lease_ttl(0)
+                                     .set_root_fs_dir("")
+                                     .build()));
+        constexpr size_t kSegmentSize = 16 * 1024 * 1024;
+        std::unique_ptr<void, decltype(&std::free)> segment(
+            allocate_buffer_allocator_memory(kSegmentSize), &std::free);
+        ASSERT_NE(segment, nullptr);
+        SimpleAllocator allocator(kSegmentSize);
+        const std::string endpoint =
+            "127.0.0.1:" + std::to_string(getFreeTcpPort());
+        auto client_result =
+            Client::Create(endpoint, master.metadata_url(), "tcp", std::nullopt,
+                           master.master_address());
+        ASSERT_TRUE(client_result.has_value());
+        auto client = client_result.value();
+        ASSERT_TRUE(client->MountSegment(segment.get(), kSegmentSize, "tcp"));
+        ASSERT_TRUE(client->RegisterLocalMemory(
+            allocator.getBase(), kSegmentSize, "cpu:0", false, false));
+        ASSERT_TRUE(client->MountLocalDiskSegment(true).has_value());
+
+        FileStorageConfig config = FileStorageConfig::FromEnvironment();
+        config.local_buffer_size = 4 * 1024 * 1024;
+        const fs::path root0 = fs::path(data_path) / "put_fence_0";
+        const fs::path root1 = fs::path(data_path) / "put_fence_1";
+        fs::create_directories(root0);
+        fs::create_directories(root1);
+        config.storage_filepath = root0.string() + "," + root1.string();
+        BucketBackendConfig bucket_config;
+        bucket_config.bucket_keys_limit = 1;
+        bucket_config.bucket_size_limit = 16 * 1024 * 1024;
+        bucket_config.max_total_size = 64 * 1024 * 1024;
+        bucket_config.eviction_policy = BucketEvictionPolicy::FIFO;
+        FileStorage file_storage(config, client, endpoint);
+        auto backend =
+            std::make_shared<BucketStorageBackend>(config, bucket_config);
+        file_storage.storage_backend_ = backend;
+        ASSERT_TRUE(backend->Init());
+        {
+            MutexLocker locker(&file_storage.offloading_mutex_);
+            file_storage.enable_offloading_ = true;
+        }
+        auto scoped = [](const std::string& key) {
+            return TenantId::Default().MakeScopedKey(key);
+        };
+        client->SetLocalDiskProbe([&](const std::string& key) {
+            return file_storage.Exists(scoped(key));
+        });
+
+        std::string value(64, 'v');
+        std::string fenced_key, healthy_key;
+        for (const std::string key : {"put_fence_a", "put_fence_b"}) {
+            std::unordered_map<std::string, std::vector<Slice>> object;
+            object[scoped(key)].push_back(Slice{value.data(), value.size()});
+            const std::vector<std::string> notify_keys{key};
+            auto bucket_id = backend->BatchOffload(
+                object,
+                [&](const std::vector<std::string>&,
+                    std::vector<StorageObjectMetadata>& metadatas) {
+                    for (auto& metadata : metadatas) {
+                        metadata.transport_endpoint = endpoint;
+                    }
+                    auto result =
+                        client->NotifyOffloadSuccess(notify_keys, metadatas);
+                    return result ? ErrorCode::OK : result.error();
+                });
+            ASSERT_TRUE(bucket_id);
+            const auto file = std::to_string(*bucket_id) + ".bucket";
+            (fs::exists(root0 / file) ? fenced_key : healthy_key) = key;
+        }
+        ASSERT_FALSE(fenced_key.empty());
+        ASSERT_FALSE(healthy_key.empty());
+
+        void* buffer = allocator.allocate(value.size());
+        ASSERT_NE(buffer, nullptr);
+        std::memcpy(buffer, value.data(), value.size());
+        std::vector<Slice> slices{{buffer, value.size()}};
+        ReplicateConfig replicate;
+        replicate.replica_num = 1;
+
+        file_storage.OnDiskError(ENODEV, "preadv", 0);
+        auto put = client->Put(fenced_key, slices, replicate);
+        ASSERT_FALSE(put.has_value());
+        EXPECT_EQ(put.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        EXPECT_TRUE(client->Put(healthy_key, slices, replicate));
+        std::vector<std::vector<Slice>> batched_slices{slices, slices};
+        const std::vector<ObjectKey> batch_keys{fenced_key, healthy_key};
+        auto batch = client->BatchPut(batch_keys, batched_slices, replicate);
+        ASSERT_EQ(batch.size(), 2u);
+        ASSERT_FALSE(batch[0].has_value());
+        EXPECT_EQ(batch[0].error(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        EXPECT_TRUE(batch[1].has_value());
+
+        ASSERT_TRUE(file_storage.Heartbeat());
+        EXPECT_TRUE(client->Put(fenced_key, slices, replicate));
+        auto query = client->Query(fenced_key);
+        ASSERT_TRUE(query.has_value());
+        EXPECT_TRUE(std::any_of(query->replicas.begin(), query->replicas.end(),
+                                [](const Replica::Descriptor& replica) {
+                                    return replica.is_memory_replica();
+                                }));
+
+        client->SetLocalDiskProbe(nullptr);
+        allocator.deallocate(buffer, value.size());
+        EXPECT_TRUE(client->UnmountSegment(segment.get(), kSegmentSize));
+        EXPECT_TRUE(client->unregisterLocalMemory(allocator.getBase()));
+    }
+
     // An EIO from second_op arrives while the check for an EIO from first_op
     // is running (simulated by re-entering from inside the check). Check i
     // answers check_errnos[i], or 0 past the end; synced records whether
@@ -2392,12 +2672,13 @@ class FileStorageTest : public ::testing::Test {
         fileStorage.test_filesystem_check_ =
             [&fileStorage, second_op, check_errnos, &synced](bool sync) {
                 synced.push_back(sync);
-                if (synced.size() == 1) fileStorage.OnDiskError(EIO, second_op);
+                if (synced.size() == 1)
+                    fileStorage.OnDiskError(EIO, second_op, 0);
                 return synced.size() <= check_errnos.size()
                            ? check_errnos[synced.size() - 1]
                            : 0;
             };
-        fileStorage.OnDiskError(EIO, first_op);
+        fileStorage.OnDiskError(EIO, first_op, 0);
         return fileStorage.disk_fenced_.load();
     }
 
@@ -2545,12 +2826,8 @@ class FileStorageTest : public ::testing::Test {
         // Wire the probe the way RealClient does in production: existence
         // against this process's offload files.
         client.value()->SetLocalDiskProbe(
-            [&file_storage](const std::string& k) -> std::optional<bool> {
-                auto exists = file_storage.Exists(k);
-                if (!exists) {
-                    return std::nullopt;
-                }
-                return !*exists;
+            [&file_storage](const std::string& k) {
+                return file_storage.Exists(k);
             });
 
         auto query = client.value()->Query(key);
@@ -2684,12 +2961,8 @@ class FileStorageTest : public ::testing::Test {
         ASSERT_TRUE(offload_result.has_value());
 
         client.value()->SetLocalDiskProbe(
-            [&file_storage](const std::string& k) -> std::optional<bool> {
-                auto exists = file_storage.Exists(k);
-                if (!exists) {
-                    return std::nullopt;
-                }
-                return !*exists;
+            [&file_storage](const std::string& k) {
+                return file_storage.Exists(k);
             });
 
         file_storage.storage_backend_->RemoveAll();
@@ -4677,8 +4950,8 @@ TEST_F(FileStorageTest, DiskFenceEnodevFencesWithoutFilesystemCheck) {
     EXPECT_TRUE(out.offload_released);
 }
 
-// With several disks in storage_filepath, the filesystem check opens and
-// checks every root, instead of stat-ing the whole list as one path (ENOENT,
+// With several disks in storage_filepath, the filesystem check opens and can
+// check each root, instead of stat-ing the whole list as one path (ENOENT,
 // which would let a dead disk go unfenced).
 TEST_F(FileStorageTest, DiskFenceChecksEveryOffloadRoot) {
     const auto root_a = fs::path(data_path) / "fence_root_a";
@@ -4692,8 +4965,49 @@ TEST_F(FileStorageTest, DiskFenceChecksEveryOffloadRoot) {
     ASSERT_EQ(fds.size(), 2u);
     EXPECT_GE(fds[0], 0);
     EXPECT_GE(fds[1], 0);
-    EXPECT_EQ(CheckFilesystemOf(file_storage, /*sync_first=*/false), 0);
-    EXPECT_EQ(CheckFilesystemOf(file_storage, /*sync_first=*/true), 0);
+    for (int disk : {0, 1}) {
+        EXPECT_EQ(CheckFilesystemOf(file_storage, disk, /*sync_first=*/false),
+                  0);
+        EXPECT_EQ(CheckFilesystemOf(file_storage, disk, /*sync_first=*/true),
+                  0);
+    }
+}
+
+TEST_F(FileStorageTest, DiskFenceKeepsHealthyDirectoryOfTwo) {
+    RunPartialDiskFenceScenario(2);
+}
+
+TEST_F(FileStorageTest, DiskFenceKeepsHealthyDirectoriesOfThree) {
+    RunPartialDiskFenceScenario(3);
+}
+
+TEST_F(FileStorageTest, DiskFenceFailsPutUntilReplicaIsWithdrawn) {
+    RunPutDuringDiskFenceScenario();
+}
+
+// A check on one root neither fences nor holds up another root.
+TEST_F(FileStorageTest, DiskFenceChecksOnlyTheFailedRoot) {
+    const auto root_a = fs::path(data_path) / "fence_check_a";
+    const auto root_b = fs::path(data_path) / "fence_check_b";
+    fs::create_directories(root_a);
+    fs::create_directories(root_b);
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = root_a.string() + "," + root_b.string();
+    FileStorage file_storage(config, nullptr, "localhost:9004");
+    int checks = 0;
+    SetFilesystemCheck(file_storage, [&](bool) {
+        const int check = ++checks;
+        // The second root fails while the first root's check is running.
+        if (check == 1) {
+            InjectDiskError(file_storage, EIO, "preadv", 1);
+            EXPECT_TRUE(IsRootFenced(file_storage, 1));
+        }
+        return check == 2 ? EIO : 0;
+    });
+    InjectDiskError(file_storage, EIO, "preadv", 0);
+    EXPECT_EQ(checks, 2);
+    EXPECT_FALSE(IsRootFenced(file_storage, 0));
+    EXPECT_FALSE(IsDiskFenced(file_storage));
 }
 
 // A task carried across a bucket deferral (#3006) is NACKed by the fence:

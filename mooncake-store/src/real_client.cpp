@@ -1733,24 +1733,18 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     if (enable_ssd_offload) {
         // The dangling-replica heal in Client::Put needs an existence check
         // against this process's offload files, which only the FileStorage
-        // owns. true: backing file is gone, false: present, nullopt: unknown.
-        // Offload storage keys are tenant-scoped (the default tenant
+        // owns. Offload storage keys are tenant-scoped (the default tenant
         // included), so probe with the scoped key: a raw object key never
         // hits the scoped index and would report every healthy file gone.
         std::weak_ptr<FileStorage> weak_storage = file_storage_;
         client_->SetLocalDiskProbe(
-            [weak_storage,
-             tenant_id](const std::string &key) -> std::optional<bool> {
+            [weak_storage, tenant_id](
+                const std::string &key) -> tl::expected<bool, ErrorCode> {
                 auto storage = weak_storage.lock();
                 if (!storage) {
-                    return std::nullopt;
+                    return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
                 }
-                auto exists =
-                    storage->Exists(TenantId(tenant_id).MakeScopedKey(key));
-                if (!exists) {
-                    return std::nullopt;
-                }
-                return !*exists;
+                return storage->Exists(TenantId(tenant_id).MakeScopedKey(key));
             });
     }
     client_requester_ = std::make_shared<ClientRequester>();
