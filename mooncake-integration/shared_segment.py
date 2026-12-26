@@ -571,6 +571,9 @@ def _tensor_from_device_ptr(
     )
     view = torch.empty(0, dtype=dtype, device=device)
     view.set_(storage, 0, shape, _contiguous_strides(shape))
+    # Attach to the wrapped storage so detached views and other derived tensors
+    # keep the segment alive; a raw StorageBase may not allow instance attrs.
+    view.untyped_storage()._mooncake_segment = holder
     view._mooncake_segment = holder
     return view
 
@@ -580,5 +583,8 @@ def _tensor_from_host_addr(
 ) -> torch.Tensor:
     buffer = (ctypes.c_int8 * nbytes).from_address(host_addr)
     view = torch.frombuffer(buffer, dtype=dtype).view(shape)
+    # Keep the segment alive through the shared storage so detached views and
+    # other derived tensors cannot outlive the mapping.
+    view.untyped_storage()._mooncake_segment = holder
     view._mooncake_segment = holder
     return view
