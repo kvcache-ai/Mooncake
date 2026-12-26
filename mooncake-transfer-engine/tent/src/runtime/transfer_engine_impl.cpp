@@ -915,6 +915,14 @@ Status TransferEngineImpl::closeSegment(SegmentID handle) {
     return metadata_->segmentManager().closeRemote(handle);
 }
 
+Status TransferEngineImpl::refreshSegment(const std::string& segment_name) {
+    if (!available()) {
+        return Status::InternalError(
+            "TransferEngine is not available" LOC_MARK);
+    }
+    return metadata_->segmentManager().refreshRemote(segment_name);
+}
+
 Status TransferEngineImpl::getSegmentInfo(SegmentID handle, SegmentInfo& info) {
     // Owning reference: keeps the snapshot alive while we read through it.
     SegmentDescRef desc;

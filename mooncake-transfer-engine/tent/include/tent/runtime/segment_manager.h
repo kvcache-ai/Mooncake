@@ -55,6 +55,8 @@ class SegmentManager {
 
     Status closeRemote(SegmentID handle);
 
+    Status refreshRemote(const std::string &segment_name);
+
     // Use `withCachedSegment()` when you want automatic
     // cache invalidation and retry on stale segment cache.
     Status getRemoteCached(SegmentDesc *&desc, SegmentID handle);

@@ -397,6 +397,12 @@ int TransferEngine::syncSegmentCache(const std::string& segment_name) {
     return impl_->syncSegmentCache(segment_name);
 }
 
+int TransferEngine::refreshCachedSegment(const std::string& segment_name) {
+    auto metadata = impl_->getMetadata();
+    if (!metadata) return ERR_NOT_IMPLEMENTED;
+    return metadata->refreshCachedSegment(segment_name);
+}
+
 std::shared_ptr<TransferMetadata> TransferEngine::getMetadata() {
     return impl_->getMetadata();
 }
@@ -1314,6 +1320,17 @@ int TransferEngine::syncSegmentCache(const std::string& segment_name) {
         return 0;
     else
         return impl_->syncSegmentCache(segment_name);
+}
+
+int TransferEngine::refreshCachedSegment(const std::string& segment_name) {
+    if (use_tent_) {
+        if (!impl_tent_) return ERR_CONTEXT;
+        return tentToClassicError(
+            impl_tent_->refreshSegment(segment_name).code());
+    }
+    auto metadata = impl_->getMetadata();
+    if (!metadata) return ERR_NOT_IMPLEMENTED;
+    return metadata->refreshCachedSegment(segment_name);
 }
 
 std::shared_ptr<TransferMetadata> TransferEngine::getMetadata() {

@@ -320,6 +320,8 @@ class TransferEngineImpl {
 
     Status closeSegment(SegmentID handle);
 
+    Status refreshSegment(const std::string& segment_name);
+
     Status getSegmentInfo(SegmentID handle, SegmentInfo& info);
 
    public:

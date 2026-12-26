@@ -421,6 +421,8 @@ class TransferEngine {
 
     int syncSegmentCache(const std::string& segment_name = "");
 
+    int refreshCachedSegment(const std::string& segment_name);
+
     std::shared_ptr<TransferMetadata> getMetadata();
 
     bool checkOverlap(void* addr, uint64_t length);
