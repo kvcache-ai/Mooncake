@@ -437,6 +437,15 @@ struct ObjectMetadata {
         return has_group_lease_ ? group_lease_.get() : nullptr;
     }
 
+    // Pointer to the inline lock-free Lease for an ungrouped object, or
+    // nullptr for any grouped object (whose lease union may be re-tagged by
+    // SetGroupLease()). Because ObjectMetadata is non-movable and
+    // SetGroupLease() requires IsGrouped(), this pointer remains valid and
+    // active until the object is torn down.
+    [[nodiscard]] const Lease* StandaloneInlineLease() const noexcept {
+        return (!IsGrouped() && !has_group_lease_) ? &inline_lease_ : nullptr;
+    }
+
     // Owning handle to the shared group lease, or nullptr when ungrouped (or
     // before RebuildGroupState attaches one). Caller holds the key's route lock
     // (shared or exclusive); copying an unmutated std::shared_ptr is

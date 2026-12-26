@@ -175,6 +175,7 @@ class Namespace final : private route::RouteObserver {
     }
 
     void OnBeforeTearDown(const route::WriteGuard& guard) override {
+        eviction_index_->OnBeforeTearDown(guard);
         if (observer_ != nullptr) {
             observer_->OnBeforeTearDown(id_, guard);
         }

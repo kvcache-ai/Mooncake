@@ -91,41 +91,68 @@ struct ObjectRef {
 
 // Per-slot filing record owned by the namespace's EvictionIndex. Stored inline
 // on KeySlot so filing a key allocates no node of its own.
+//
+// Lock discipline: `filed`, `shard`, `identity`, `born_seq`, and
+// `group_or_lease` are mutated only while holding both the key's write lock
+// and the index's shard lock (so either lock suffices to read them). `rank`
+// and `refile_seq` are mutated under the shard lock (`rank` is atomic so
+// OnWrite can fast-check whether a rank changed under the key's write lock
+// before taking the shard lock).
 struct SlotEvictionState {
     bool filed{false};
     uint16_t shard{0};
-    int64_t rank{0};
+    std::atomic<int64_t> rank{0};
     uint64_t identity{0};
     uint64_t born_seq{0};
     uint64_t refile_seq{0};
-    void* group{nullptr};
+    // Group* when filed in a group, or non-owning const Lease* (guaranteed
+    // alive until OnBeforeTearDown unfiles the slot) when filed standalone for
+    // an ungrouped object; nullptr otherwise.
+    const void* group_or_lease{nullptr};
 
-    bool operator==(const SlotEvictionState&) const noexcept = default;
+    bool operator==(const SlotEvictionState& other) const noexcept {
+        return filed == other.filed && shard == other.shard &&
+               rank.load(std::memory_order_relaxed) ==
+                   other.rank.load(std::memory_order_relaxed) &&
+               identity == other.identity && born_seq == other.born_seq &&
+               refile_seq == other.refile_seq &&
+               group_or_lease == other.group_or_lease;
+    }
 
     void FileStandalone(uint16_t chosen_shard, int64_t at_rank,
-                        uint64_t entry_identity, uint64_t born) noexcept {
-        *this = SlotEvictionState{
-            .filed = true,
-            .shard = chosen_shard,
-            .rank = at_rank,
-            .identity = entry_identity,
-            .born_seq = born,
-        };
+                        uint64_t entry_identity, uint64_t born,
+                        const void* lease_ptr = nullptr) noexcept {
+        filed = true;
+        shard = chosen_shard;
+        rank.store(at_rank, std::memory_order_relaxed);
+        identity = entry_identity;
+        born_seq = born;
+        refile_seq = 0;
+        group_or_lease = lease_ptr;
     }
 
     void FileGroup(uint16_t group_shard, int64_t at_rank,
                    uint64_t entry_identity, void* group_ptr) noexcept {
-        *this = SlotEvictionState{
-            .filed = true,
-            .shard = group_shard,
-            .rank = at_rank,
-            .identity = entry_identity,
-            .group = group_ptr,
-        };
+        filed = true;
+        shard = group_shard;
+        rank.store(at_rank, std::memory_order_relaxed);
+        identity = entry_identity;
+        born_seq = 0;
+        refile_seq = 0;
+        group_or_lease = group_ptr;
     }
 
-    void Clear() noexcept { *this = SlotEvictionState{}; }
+    void Clear() noexcept {
+        filed = false;
+        shard = 0;
+        rank.store(0, std::memory_order_relaxed);
+        identity = 0;
+        born_seq = 0;
+        refile_seq = 0;
+        group_or_lease = nullptr;
+    }
 };
+static_assert(sizeof(SlotEvictionState) == 48);
 
 // What the route's owner keeps on every slot, guarded by the slot lock. The
 // route stores it and never reads it; it survives the objects published in the
@@ -163,6 +190,7 @@ class KeySlot {
 
     const std::string& key() const noexcept { return *key_; }
     const SlotOwnerState& owner_state() const noexcept { return owner_; }
+    SlotEvictionState& eviction_state() noexcept { return owner_.eviction; }
 
    private:
     friend class ObjectRoute;

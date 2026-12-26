@@ -76,6 +76,9 @@ class EvictionIndex {
                                            const Entry& entry) const = 0;
         // How many keys were filed when the walk began.
         [[nodiscard]] virtual size_t Total() const = 0;
+        // Entries (counted in keys) refiled inside the index during scanning
+        // without being yielded to callers.
+        [[nodiscard]] virtual uint64_t Refiled() const { return 0; }
     };
 
     // Optional parallel range scan. A wave's schedule is immutable while
@@ -131,6 +134,11 @@ class EvictionIndex {
     // observes reads. It must not touch the slot's owner state, which the
     // shared lock does not guard.
     virtual void OnRead(const route::ReadGuard& guard) = 0;
+    // Called inside Guard::TearDown with the key's write lock held and the
+    // object's record still alive, so an index that reads lock-free fields of
+    // a filed object under its own lock can unlink the slot before teardown
+    // destroys the record.
+    virtual void OnBeforeTearDown(const route::WriteGuard& /*guard*/) {}
     // Called as a write guard on the key is released, with the key's lock
     // held exclusively: files, refiles or drops the key to match the object
     // it holds now.
