@@ -1287,6 +1287,8 @@ class MasterService {
     void RunTaskCleanupTick();
     void RunWeightReconciliationTick();
     void RunJobDispatchTick();
+    void ArmJobDispatchLocked();
+    void StopJobDispatch();
 
     // Internal data structures
     struct ObjectIdentity {
@@ -2437,6 +2439,8 @@ class MasterService {
         std::deque<DrainCandidate> ready;
         std::deque<DrainCandidate> delayed;
         uint64_t blocked_units{0};
+        // At most one wake for the current head of the delayed queue.
+        TimerScheduler::Clock::time_point retry_wake_at{};
     };
 
     enum class DrainStopReason { NONE, USER, TIMEOUT };
@@ -2482,8 +2486,11 @@ class MasterService {
     tl::expected<UUID, ErrorCode> CreateMoveTaskInternal(
         const std::string& key, const TenantId& tenant_id,
         const std::string& source, const std::string& target,
-        bool retained_by_drain);
+        const DrainJob* drain_job);
     void ProcessDrainJobs();
+    void ProcessDrainJobBatch(
+        const std::vector<std::shared_ptr<DrainJob>>& jobs, bool full_sweep);
+    void NotifyJobDispatch(const UUID& job_id);
     void ProcessDrainJobStop(DrainJob& job);
     bool ApplyDrainJobTimeout(DrainJob& job);
     void HandleDrainJobTimeout(const std::weak_ptr<DrainJob>& job);
@@ -2505,12 +2512,22 @@ class MasterService {
         const std::unordered_set<std::string>* failed_targets);
 
     std::atomic<bool> job_dispatch_active_{false};
+    // Protects the timer, pending completions and both deadlines. Never
+    // acquire a job lock or wait for a callback while holding this mutex.
+    std::mutex job_dispatch_mutex_;
     TimerScheduler::TimerPtr job_dispatch_timer_;
+    std::unordered_set<UUID, boost::hash<UUID>> woken_drain_jobs_;
+    TimerScheduler::Clock::time_point next_job_sweep_{};
+    TimerScheduler::Clock::time_point next_completion_round_{};
     static constexpr uint64_t kJobDispatchThreadSleepMs = 500;
+    // Floor for post-round cooldown; a slow round backs off by its own
+    // duration unless the full sweep is due first.
+    static constexpr uint64_t kMinJobDispatchIntervalMs = 10;
     std::mutex job_mutex_;
     std::map<UUID, std::shared_ptr<DrainJob>> drain_jobs_
         GUARDED_BY(job_mutex_);
     DeadlineQueue<std::weak_ptr<DrainJob>> drain_job_deadlines_;
+    DeadlineQueue<UUID> drain_retry_deadlines_;
 
     std::unique_ptr<KvEventPublisher> kv_event_publisher_;
     bool kv_events_enabled_{false};
