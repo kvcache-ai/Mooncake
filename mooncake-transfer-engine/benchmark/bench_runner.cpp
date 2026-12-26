@@ -19,6 +19,8 @@
 #include <unistd.h>
 
 #include <cstdlib>
+#include <cstring>
+#include <random>
 
 namespace mooncake {
 namespace tent {
@@ -105,6 +107,68 @@ int BenchRunner::runInitiatorTasks(
     cv_task_.notify_all();
     cv_done_.wait(lk, [&] { return pending_ == 0; });
     return (task_failed_ || !running()) ? -1 : 0;
+}
+
+int BenchRunner::checkWriteLayout(uint64_t local_addr, uint64_t target_id,
+                                  uint64_t target_addr,
+                                  const WriteLayout& layout) {
+    // Bound scratch space even when a sparse target dwarfs the local buffer.
+    const uint64_t chunk = std::min<uint64_t>(layout.source_span, 1 << 20);
+    auto* local = reinterpret_cast<uint8_t*>(local_addr);
+    auto contiguous = [&](uint64_t offset, uint64_t bytes, OpCode op) {
+        return runSingleTransfer(local_addr, target_id, target_addr + offset,
+                                 bytes, 1, op, 0, {});
+    };
+    std::memset(local, 0, chunk);
+    for (uint64_t pos = 0; pos < layout.target_span;) {
+        const auto n = std::min(chunk, layout.target_span - pos);
+        if (contiguous(pos, n, WRITE) < 0) return -1;
+        pos += n;
+    }
+
+    // Generate payload in target order, scattering it to the source. Reserve
+    // 0 for holes and 255 for untouched source bytes and stale reads.
+    auto sorted = layout.ranges;
+    std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
+        return a.target_offset < b.target_offset;
+    });
+    std::minstd_rand rng;
+    auto next = [&]() { return static_cast<uint8_t>(1 + rng() % 254); };
+    std::memset(local, 255, layout.source_span);
+    for (const auto& r : sorted)
+        std::generate_n(local + r.source_offset, r.length, next);
+    if (runSingleTransfer(local_addr, target_id, target_addr, 0,
+                          layout.ranges.size(), WRITE, 0, {},
+                          {nullptr, layout.ranges.data()}) < 0)
+        return -1;
+
+    // A READ with the same mapping could undo a misplaced WRITE. Instead
+    // read linearly, regenerating the expected stream across chunk boundaries.
+    rng.seed();
+    std::vector<uint8_t> expected(chunk);
+    auto it = sorted.begin();
+    for (uint64_t pos = 0; pos < layout.target_span;) {
+        const auto n = std::min(chunk, layout.target_span - pos);
+        std::memset(local, 255, n);
+        if (contiguous(pos, n, READ) < 0) return -1;
+        std::fill_n(expected.begin(), n, 0);
+        while (it != sorted.end() && it->target_offset < pos + n) {
+            const auto begin = std::max(pos, it->target_offset);
+            const auto end = it->target_offset + it->length;
+            std::generate_n(expected.data() + (begin - pos),
+                            std::min(end, pos + n) - begin, next);
+            if (end > pos + n) break;
+            ++it;
+        }
+        const auto diff = std::mismatch(local, local + n, expected.begin());
+        if (diff.first != local + n) {
+            LOG(ERROR) << "WRITE layout mismatch at target offset "
+                       << pos + (diff.first - local);
+            return -1;
+        }
+        pos += n;
+    }
+    return 0;
 }
 
 size_t BenchRunner::getTargetIndex(int thread_id) const {
