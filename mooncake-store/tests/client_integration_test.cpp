@@ -1257,8 +1257,46 @@ TEST_F(ClientIntegrationTest, BatchWriteStagesActualNonLocalAllocation) {
     ++expected_stage_calls;
     EXPECT_EQ(stage_calls, expected_stage_calls);
 
+    // Single-key Put skips local staging and revokes on stager failure.
+    Client::WriteBufferStager fail_stager = [](const std::vector<Slice>&)
+        -> tl::expected<std::vector<Slice>, ErrorCode> {
+        return tl::unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+    };
+    ReplicateConfig local_cfg, remote_cfg;
+    local_cfg.preferred_segment = "localhost:17813";
+    remote_cfg.preferred_segment = "localhost:17812";
+    const size_t local_inc =
+        test_client_->CanUseLocalMemcpy(test_client_->GetTransportEndpoint())
+            ? 0
+            : 1;
+    std::vector<std::string> extra_keys;
+    auto run_put = [&](const std::string& k, std::string& v,
+                       const ReplicateConfig& cfg,
+                       const Client::WriteBufferStager& s) {
+        std::vector<Slice> sl{{v.data(), v.size()}};
+        return test_client_->Put(k, sl, cfg, s);
+    };
+    for (bool remote : {false, true}) {
+        std::string k = remote ? "single_put_remote" : "single_put_local";
+        std::string v = k + "_val";
+        ASSERT_TRUE(run_put(k, v, remote ? remote_cfg : local_cfg, stager));
+        expected_stage_calls += remote ? 1 : local_inc;
+        EXPECT_EQ(stage_calls, expected_stage_calls);
+        extra_keys.push_back(k);
+    }
+    std::string fk = "single_put_fail", fv = fk + "_val";
+    auto err = run_put(fk, fv, remote_cfg, fail_stager);
+    ASSERT_FALSE(err.has_value());
+    EXPECT_EQ(err.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+    auto ex = test_client_->IsExist(fk);
+    ASSERT_TRUE(ex.has_value() && !*ex);
+    ASSERT_TRUE(run_put(fk, fv, remote_cfg, stager));
+    ++expected_stage_calls;
+    extra_keys.push_back(fk);
+
     EXPECT_TRUE(test_client_->Remove("batch_write_actual_local", true));
     EXPECT_TRUE(test_client_->Remove("batch_write_actual_remote", true));
+    for (const auto& k : extra_keys) EXPECT_TRUE(test_client_->Remove(k, true));
     for (const auto& [ptr, size] : staged_allocations) {
         client_buffer_allocator_->deallocate(ptr, size);
     }
