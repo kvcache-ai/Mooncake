@@ -1427,6 +1427,40 @@ TEST_F(RealClientTest, PosixDfsHostReadsSkipStagingBuffer) {
         {key}, {pieces}, {piece_sizes}, true);
     EXPECT_EQ(many, std::vector<int>{static_cast<int>(kObjectSize)});
     EXPECT_EQ(scattered, source);
+
+    // Each object fits, but only one fits at a time. A duplicate of the
+    // first key must use the first wave's bytes before they are recycled.
+    const std::string other_key = "posix_dfs_second";
+    const std::string other(kObjectSize, 'B');
+    config.replica_num = 0;
+    ASSERT_EQ(py_client_->put(other_key, other, config), 0);
+    auto original = std::move(py_client_->client_buffer_allocator_);
+    py_client_->client_buffer_allocator_ =
+        ClientBufferAllocator::create(kObjectSize + 4096);
+    std::fill(scattered.begin(), scattered.end(), 'Z');
+    std::string second(kObjectSize, 'Z');
+    std::string last(kObjectSize, 'Z');
+    // Stay just over the direct preadv limit. Avoid thousands of extra
+    // per-slice device probes under the fixture's one-second lease.
+    const size_t count = IOV_MAX + 1;
+    auto split = [count](std::string& value) {
+        std::vector<void*> parts;
+        parts.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            parts.push_back(value.data() + i * kPieceSize);
+        }
+        return parts;
+    };
+    std::vector<size_t> lengths(count, kPieceSize);
+    lengths.back() = kObjectSize - (count - 1) * kPieceSize;
+    const auto staged = py_client_->batch_get_into_multi_buffers(
+        {key, other_key, key}, {split(scattered), split(second), split(last)},
+        {lengths, lengths, lengths}, true);
+    py_client_->client_buffer_allocator_ = std::move(original);
+    EXPECT_EQ(staged, std::vector<int>(3, static_cast<int>(kObjectSize)));
+    EXPECT_EQ(scattered, source);
+    EXPECT_EQ(second, other);
+    EXPECT_EQ(last, source);
 }
 
 #ifdef MOONCAKE_TEST_CUDA_H2D
