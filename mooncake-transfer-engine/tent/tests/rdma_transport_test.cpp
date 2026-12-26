@@ -18,6 +18,7 @@
 #include <gtest/gtest.h>
 #include <infiniband/verbs.h>
 #include <sys/eventfd.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -61,6 +62,22 @@
 #include "tent/transport/rdma/slice.h"
 #include "tent/transport/rdma/workers.h"
 #include "../src/platform/xpu/xpu_dmabuf_utils.h"
+
+namespace {
+std::mutex g_populate_mutex;
+std::vector<uintptr_t> g_populate_starts;
+}  // namespace
+
+extern "C" int __real_madvise(void* addr, size_t length, int advice);
+extern "C" int __wrap_madvise(void* addr, size_t length, int advice) {
+#ifdef MADV_POPULATE_WRITE
+    if (advice == MADV_POPULATE_WRITE) {
+        std::lock_guard<std::mutex> guard(g_populate_mutex);
+        g_populate_starts.push_back(reinterpret_cast<uintptr_t>(addr));
+    }
+#endif
+    return __real_madvise(addr, length, advice);
+}
 
 namespace mooncake {
 namespace tent {
@@ -4608,7 +4625,11 @@ class RdmaWorkersSharedQpTest : public ::testing::Test {
     }
     static int destroyQp(ibv_qp*) { return 0; }
     static int modifyQp(ibv_qp*, ibv_qp_attr*, int) { return 0; }
-    static ibv_mr* regMr(ibv_pd*, void*, size_t, int) { return &fake.mr; }
+    static std::atomic<int> reg_mr_calls;
+    static ibv_mr* regMr(ibv_pd*, void*, size_t, int) {
+        reg_mr_calls.fetch_add(1);
+        return &fake.mr;
+    }
     static int deregMr(ibv_mr*) { return 0; }
     static int pollCq(ibv_cq*, int num_entries, ibv_wc* wc) {
         const int count = std::min(num_entries, (int)cq_completions.size());
@@ -4861,10 +4882,61 @@ class RdmaWorkersSharedQpTest : public ::testing::Test {
 };
 
 RdmaWorkersSharedQpTest::FakeState RdmaWorkersSharedQpTest::fake;
+std::atomic<int> RdmaWorkersSharedQpTest::reg_mr_calls{0};
 std::mutex RdmaWorkersSharedQpTest::post_mutex;
 std::vector<RdmaSlice*> RdmaWorkersSharedQpTest::post_order;
 std::vector<int> RdmaWorkersSharedQpTest::post_flags;
 std::vector<ibv_wc> RdmaWorkersSharedQpTest::cq_completions;
+
+#ifdef MADV_POPULATE_WRITE
+void clearPopulateStarts() {
+    std::lock_guard<std::mutex> guard(g_populate_mutex);
+    g_populate_starts.clear();
+}
+
+std::vector<uintptr_t> populateStartsIn(uintptr_t start, size_t length) {
+    std::lock_guard<std::mutex> guard(g_populate_mutex);
+    std::vector<uintptr_t> starts;
+    for (auto addr : g_populate_starts)
+        if (addr >= start && addr < start + length) starts.push_back(addr);
+    return starts;
+}
+
+TEST_F(RdmaWorkersSharedQpTest, WarmupTouchesEachHugePageOfResidentMemory) {
+    constexpr size_t kHugePage = 2ull << 20;
+    const size_t length = 2 * kHugePage;
+    void* raw = mmap(nullptr, length + kHugePage, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(raw, MAP_FAILED);
+    const uintptr_t start =
+        (reinterpret_cast<uintptr_t>(raw) + kHugePage - 1) & ~(kHugePage - 1);
+    memset(reinterpret_cast<void*>(start), 1, length);
+    reg_mr_calls = 0;
+    clearPopulateStarts();
+    EXPECT_FALSE(
+        transport_.warmupMemory(reinterpret_cast<void*>(start), length));
+    EXPECT_EQ(reg_mr_calls.load(), 0);
+    EXPECT_EQ(populateStartsIn(start, length),
+              (std::vector<uintptr_t>{start, start + kHugePage}));
+    munmap(raw, length + kHugePage);
+}
+
+TEST_F(RdmaWorkersSharedQpTest, WarmupRegistersUntouchedLargeMemory) {
+    if (std::thread::hardware_concurrency() < 4)
+        GTEST_SKIP() << "MR warm-up needs 4 hardware threads";
+    const size_t length = kMrWarmupMinBytes;
+    void* addr = mmap(nullptr, length, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    ASSERT_NE(addr, MAP_FAILED);
+    reg_mr_calls = 0;
+    clearPopulateStarts();
+    EXPECT_TRUE(transport_.warmupMemory(addr, length));
+    EXPECT_GT(reg_mr_calls.load(), 0);
+    EXPECT_TRUE(
+        populateStartsIn(reinterpret_cast<uintptr_t>(addr), length).empty());
+    munmap(addr, length);
+}
+#endif
 
 TEST_F(RdmaWorkersSharedQpTest, DisabledNotificationsCreateNoNotifyQp) {
     EndPointParams params = params_->endpoint;

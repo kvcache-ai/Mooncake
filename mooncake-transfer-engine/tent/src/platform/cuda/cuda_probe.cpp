@@ -357,11 +357,8 @@ std::vector<RangeLocation> CudaPlatform::getLocation(
         pages[i] = (void*)((char*)aligned_start + i * kPageSize);
     }
 
-    if (!skip_prefault) {
-        prefaultBeforeProbe(pages, n, aligned_start, "CudaPlatform");
-    }
-
-    int rc = numa_move_pages(0, n, pages, nullptr, status, 0);
+    int rc = probePageNodes(pages, n, aligned_start, status, skip_prefault,
+                            "CudaPlatform");
     if (rc != 0) {
         // PLOG(WARNING) << "Failed to get NUMA node, addr: " << start
         //               << ", len: " << len;
