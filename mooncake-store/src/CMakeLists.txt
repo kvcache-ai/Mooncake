@@ -34,6 +34,7 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     client_offboarding.cpp
     client_session_registry.cpp
     dynamic_replication_controller.cpp
+    eviction/cache_entry_age.cpp
     eviction/coordinator.cpp
     eviction/evictor.cpp
     eviction/offloading_reclaimer.cpp

@@ -123,13 +123,52 @@ The Store and TE endpoints can belong to the same process but remain independent
 
 Derived non-success ratios have no denominator when there is no terminal TE traffic, so Grafana displays **No data** instead of a misleading zero. All rate queries use `$__rate_interval`, and Prometheus handles counter resets. Aggregate metrics avoid request IDs, object keys, segment IDs, peer labels, and raw pointers.
 
+## 5. Cache entry age at eviction
+
+Start the master with `--kv_cache_metrics_sample=0.01` to independently sample
+1% of eligible final evictions. The flag accepts a finite floating-point rate
+in `0..1`: `0` disables sampling (the default), and `1` samples every eligible
+eviction. The rate is per master service.
+
+`master_cache_entry_eviction_age_seconds{tier="store"}` measures the time
+from the start of the latest write to eviction of the last valid completed
+replica, regardless of storage tier. The age includes write latency. A completed
+upsert starts a new age from its write start, whether it overwrites buffers in
+place or reallocates them. Offload, promotion and partial eviction do not emit
+a sample while a valid replica remains. Administrative deletes and client loss
+do not produce eviction samples.
+
+The `tier="store"` label is the only exported scope today. It keeps the store
+series stable if per-tier observations are added later; no per-tier timestamps
+or unused configuration options are tracked now.
+
+Example p50 eviction age by store (change `0.5` to `0.9` for p90):
+
+```promql
+histogram_quantile(0.5,
+  sum by (cluster, namespace, job, le) (
+    rate(master_cache_entry_eviction_age_seconds_bucket{tier="store"}[5m])
+  )
+)
+```
+
+Filter the selected store before aggregating and avoid combining stores with
+different sampling rates. Histograms appear after real observations, including
+zero-valued ages, with no synthetic samples. Counts describe sampled evictions.
+
+The metric reuses the existing wall clock write timestamp without growing
+per-key metadata. Clock adjustments can affect the duration; samples with a
+future write timestamp are skipped. Age ends at logical eviction, before any
+deferred HA physical reclamation. Restored entries are excluded until a fresh
+write gives them a known start time. Snapshot and OpLog schemas are unchanged.
+
 Run the static dashboard contract checks after editing the JSON:
 
 ```bash
 python3 monitoring/tests/test_core_dashboard.py
 ```
 
-## 5. Classic TE RDMA Rails
+## 6. Classic TE RDMA Rails
 
 A rail connects one local RDMA NIC to one remote RDMA NIC. Set `MC_TE_METRIC_RAIL=1` before starting the process and enable the TE HTTP endpoint with `MC_TE_METRIC=1` and a nonzero `MC_TE_METRIC_HTTP_PORT` as above. Rail collection is off by default. The four counters appear in `/metrics` with labels `local_nic`, `peer` (the advertised server name, including its port if present), and `peer_nic`.
 

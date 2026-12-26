@@ -1858,6 +1858,8 @@ class MasterService {
     const bool allow_evict_soft_pinned_objects_;
     const KVCacheKindPolicy kv_cache_kind_policy_;
 
+    const double kv_cache_metrics_sample_;
+
     // Eviction related members
     std::atomic<bool> need_mem_eviction_{
         false};  // Set to trigger memory eviction when allocation fails
