@@ -235,29 +235,38 @@ class BatchSubmitExecutor {
         // Missing variables leave the engine's settings intact. Invalid
         // variables retain the original fallback to the built-in defaults.
         void applyEnvironmentOverrides() {
+            applyOverrides(std::getenv("MC_BATCH_SUBMIT_THREADS"),
+                           std::getenv("MC_BATCH_SUBMIT_MIN_SIZE"));
+        }
+
+        // TENT supplies its captured inputs and records which ones were valid.
+        std::pair<bool, bool> applyOverrides(const char* workers,
+                                             const char* minimum) {
             const Config defaults;
-            read("MC_BATCH_SUBMIT_THREADS", threads, defaults.threads, 0,
-                 kMaxThreads);
-            read("MC_BATCH_SUBMIT_MIN_SIZE", min_descriptors,
-                 defaults.min_descriptors, 1, SIZE_MAX);
+            return {read("MC_BATCH_SUBMIT_THREADS", workers, threads,
+                         defaults.threads, 0, kMaxThreads),
+                    read("MC_BATCH_SUBMIT_MIN_SIZE", minimum, min_descriptors,
+                         defaults.min_descriptors, 1, SIZE_MAX)};
         }
 
        private:
-        static void read(const char* name, size_t& out, size_t fallback,
-                         size_t low, size_t high) {
-            const char* value = std::getenv(name);
-            if (!value) return;
+        static bool read(const char* name, const char* value, size_t& out,
+                         size_t fallback, size_t low, size_t high) {
+            if (!value) return false;
             const std::string text(value);
             size_t parsed = 0;
             auto [end, ec] =
                 std::from_chars(text.data(), text.data() + text.size(), parsed);
             if (ec != std::errc{} || end != text.data() + text.size() ||
                 parsed < low || parsed > high) {
-                LOG(WARNING) << "Invalid " << name << " environment value: '"
-                             << value << "', using default " << fallback;
-                parsed = fallback;
+                LOG(WARNING)
+                    << "Invalid " << name
+                    << " environment value, using default " << fallback;
+                out = fallback;
+                return false;
             }
             out = parsed;
+            return true;
         }
     };
 

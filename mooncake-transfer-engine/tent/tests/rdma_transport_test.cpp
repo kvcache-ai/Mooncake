@@ -3080,6 +3080,30 @@ TEST_F(RdmaContextEnableTest, OpenDeviceFallsBackToTheEncodedRate) {
     EXPECT_DOUBLE_EQ(context_->linkSpeedGbps(), 400.0);  // NDR 4x encoded
 }
 
+#ifdef USE_CUDA
+struct ScopedEnvVar {
+    std::string name;
+    bool had_prev = false;
+    std::string prev_val;
+
+    ScopedEnvVar(const char* var_name, const char* value) : name(var_name) {
+        if (const char* cur = std::getenv(var_name)) {
+            had_prev = true;
+            prev_val = cur;
+        }
+        ::setenv(var_name, value, 1);
+    }
+
+    ~ScopedEnvVar() {
+        if (had_prev) {
+            ::setenv(name.c_str(), prev_val.c_str(), 1);
+        } else {
+            ::unsetenv(name.c_str());
+        }
+    }
+};
+#endif
+
 // Keep these stand-ins separate from the multi-NIC registration test helpers.
 namespace dmabuf_registration {
 
@@ -3124,6 +3148,7 @@ struct FakeMrVerbs {
     int reg_mr_calls = 0;
     int reg_dmabuf_calls = 0;
     int dereg_calls = 0;
+    bool fail_reg_mr = false;
     bool fail_dmabuf_reg = false;
     uint64_t last_offset = 0;
     size_t last_length = 0;
@@ -3135,6 +3160,10 @@ FakeMrVerbs fake_mr;
 
 ibv_mr* fakeRegMr(ibv_pd*, void* addr, size_t length, int) {
     ++fake_mr.reg_mr_calls;
+    if (fake_mr.fail_reg_mr) {
+        errno = EFAULT;
+        return nullptr;
+    }
     fake_mr.host_mr.addr = addr;
     fake_mr.host_mr.length = length;
     return &fake_mr.host_mr;
@@ -3382,6 +3411,103 @@ TEST_F(RdmaContextDmabufTest, SharedExportWithoutDmabufVerbsFails) {
     EXPECT_TRUE(fdOpen(shared.fd));
     close(shared.fd);
 }
+
+#ifdef USE_CUDA
+TEST_F(RdmaContextDmabufTest, CudaPeermemSuccessSkipsDmabufAndRestoresContext) {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) GTEST_SKIP();
+    void* dev_ptr = nullptr;
+    ASSERT_EQ(cudaSuccess, cudaMalloc(&dev_ptr, 4096));
+    ScopedEnvVar peermem_env("WITH_NVIDIA_PEERMEM", "1");
+
+    int exporter_calls = 0;
+    context_->setDmabufExporter([&](void*, size_t, DmabufExport& out) {
+        ++exporter_calls;
+        out.fd = openFd();
+        out.close_fd = true;
+        return Status::OK();
+    });
+
+    RdmaContext::MemReg mr = nullptr;
+    std::thread worker([&] {
+        CUcontext before = nullptr;
+        CUcontext after = nullptr;
+        ASSERT_EQ(CUDA_SUCCESS, MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&before));
+        ASSERT_EQ(nullptr, before);
+        mr = context_->registerMemReg(dev_ptr, 4096, IBV_ACCESS_LOCAL_WRITE);
+        ASSERT_EQ(CUDA_SUCCESS, MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&after));
+        EXPECT_EQ(nullptr, after);
+    });
+    worker.join();
+
+    ASSERT_EQ(mr, &fake_mr.host_mr);
+    EXPECT_EQ(fake_mr.reg_mr_calls, 1);
+    EXPECT_EQ(fake_mr.reg_dmabuf_calls, 0);
+    EXPECT_EQ(exporter_calls, 0);
+    EXPECT_EQ(context_->unregisterMemReg(mr), 0);
+    EXPECT_EQ(cudaSuccess, cudaFree(dev_ptr));
+}
+
+TEST_F(RdmaContextDmabufTest,
+       CudaPeermemFailureFallsBackToDmabufAndRestoresContext) {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) GTEST_SKIP();
+    void* dev_ptr = nullptr;
+    ASSERT_EQ(cudaSuccess, cudaMalloc(&dev_ptr, 4096));
+    ScopedEnvVar peermem_env("WITH_NVIDIA_PEERMEM", "1");
+
+    fake_mr.fail_reg_mr = true;
+    int fd = openFd();
+    int exporter_calls = 0;
+    context_->setDmabufExporter([&](void*, size_t, DmabufExport& out) {
+        ++exporter_calls;
+        out.fd = fd;
+        out.offset = 64;
+        out.close_fd = true;
+        return Status::OK();
+    });
+
+    RdmaContext::MemReg mr = nullptr;
+    std::thread worker([&] {
+        CUcontext before = nullptr;
+        CUcontext after = nullptr;
+        ASSERT_EQ(CUDA_SUCCESS, MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&before));
+        ASSERT_EQ(nullptr, before);
+        mr = context_->registerMemReg(dev_ptr, 4096, IBV_ACCESS_LOCAL_WRITE);
+        ASSERT_EQ(CUDA_SUCCESS, MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&after));
+        EXPECT_EQ(nullptr, after);
+    });
+    worker.join();
+
+    ASSERT_EQ(mr, &fake_mr.dmabuf_mr);
+    EXPECT_EQ(fake_mr.reg_mr_calls, 1);
+    EXPECT_EQ(exporter_calls, 1);
+    EXPECT_EQ(fake_mr.reg_dmabuf_calls, 1);
+    EXPECT_EQ(fake_mr.last_fd, fd);
+    EXPECT_EQ(fake_mr.last_offset, 64u);
+    EXPECT_FALSE(fdOpen(fd));
+    EXPECT_EQ(context_->unregisterMemReg(mr), 0);
+    EXPECT_EQ(cudaSuccess, cudaFree(dev_ptr));
+}
+
+TEST_F(RdmaContextDmabufTest,
+       CudaPeermemFailureWithoutDmabufDoesNotRetryPeermem) {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) GTEST_SKIP();
+    void* dev_ptr = nullptr;
+    ASSERT_EQ(cudaSuccess, cudaMalloc(&dev_ptr, 4096));
+    ScopedEnvVar peermem_env("WITH_NVIDIA_PEERMEM", "1");
+
+    fake_mr.fail_reg_mr = true;
+    RdmaContextTestPeer::verbs(*context_).ibv_reg_dmabuf_mr = nullptr;
+
+    EXPECT_EQ(context_->registerMemReg(dev_ptr, 4096, IBV_ACCESS_LOCAL_WRITE),
+              nullptr);
+    EXPECT_EQ(fake_mr.reg_mr_calls, 1);
+    EXPECT_EQ(fake_mr.reg_dmabuf_calls, 0);
+    EXPECT_EQ(cudaSuccess, cudaFree(dev_ptr));
+}
+#endif
 
 TEST(RdmaContextDmabufSymbolTest, LoaderExposesOptionalDmabufVerb) {
     // ibv_reg_dmabuf_mr is optional: the loader must come up either way, and
@@ -6388,6 +6514,17 @@ class RdmaNotifySendSlotTest : public RdmaWorkersSharedQpTest {
    protected:
     static std::vector<uint64_t> posted;
     static bool refuse;
+    static int registrations;
+    static int deregistrations;
+    static bool fail_registration;
+    static ibv_mr* countRegMr(ibv_pd*, void*, size_t, int) {
+        ++registrations;
+        return fail_registration ? nullptr : &fake.mr;
+    }
+    static int countDeregMr(ibv_mr*) {
+        ++deregistrations;
+        return 0;
+    }
     static int postNotify(ibv_qp*, ibv_send_wr* wr, ibv_send_wr** bad_wr) {
         posted.push_back(wr->wr_id);
         *bad_wr = refuse ? wr : nullptr;
@@ -6397,11 +6534,20 @@ class RdmaNotifySendSlotTest : public RdmaWorkersSharedQpTest {
         RdmaWorkersSharedQpTest::SetUp();
         posted.clear();
         refuse = false;
+        registrations = 0;
+        deregistrations = 0;
+        fail_registration = false;
         fake.native.ops.post_send = postNotify;
+        auto& verbs = RdmaContextTestPeer::verbs(*context_);
+        verbs.ibv_reg_mr_default = countRegMr;
+        verbs.ibv_dereg_mr = countDeregMr;
     }
 };
 std::vector<uint64_t> RdmaNotifySendSlotTest::posted;
 bool RdmaNotifySendSlotTest::refuse = false;
+int RdmaNotifySendSlotTest::registrations = 0;
+int RdmaNotifySendSlotTest::deregistrations = 0;
+bool RdmaNotifySendSlotTest::fail_registration = false;
 
 TEST_F(RdmaNotifySendSlotTest, AFailedPostDoesNotTakeASendSlot) {
     RdmaEndPointTestPeer::markNotifyConnected(endpoint_);
@@ -6414,6 +6560,31 @@ TEST_F(RdmaNotifySendSlotTest, AFailedPostDoesNotTakeASendSlot) {
     ASSERT_TRUE(endpoint_->sendNotification("n", "m"));
     // 256 would reuse slot 0, whose wr_id 0 is still in flight.
     EXPECT_EQ(posted.back(), 255u);
+}
+
+TEST_F(RdmaNotifySendSlotTest, OnlyTheFirstSendRegistersTheSendBuffer) {
+    auto endpoint = std::make_shared<RdmaEndPoint>();
+    ASSERT_EQ(endpoint->construct(context_.get(), &params_->endpoint, "peer:1"),
+              0);
+    EXPECT_EQ(registrations, 1);  // the receive buffer
+    RdmaEndPointTestPeer::markNotifyConnected(endpoint);
+    ASSERT_TRUE(endpoint->sendNotification("n", "m"));
+    EXPECT_EQ(registrations, 2);
+    ASSERT_TRUE(endpoint->sendNotification("n", "m"));
+    EXPECT_EQ(registrations, 2);
+    EXPECT_EQ(endpoint->deconstruct(), 0);
+    EXPECT_EQ(deregistrations, 2);
+}
+
+TEST_F(RdmaNotifySendSlotTest, AFailedSendBufferRegistrationIsRetried) {
+    RdmaEndPointTestPeer::markNotifyConnected(endpoint_);
+    fail_registration = true;
+    EXPECT_FALSE(endpoint_->sendNotification("n", "m"));
+    EXPECT_TRUE(posted.empty());
+    EXPECT_TRUE(endpoint_->notifyConnected());
+    fail_registration = false;
+    EXPECT_TRUE(endpoint_->sendNotification("n", "m"));
+    EXPECT_EQ(posted, std::vector<uint64_t>{0});
 }
 
 // The handler reads the slice well past acknowledge(), which is what
@@ -6912,11 +7083,13 @@ struct FakeMrVerbs {
     ibv_mr mr[kNics][kSlots]{};
     std::atomic<int> next_slot[kNics]{};
     std::atomic<int> reg_calls[kNics]{};
+    std::atomic<int> dmabuf_reg_calls[kNics]{};
     std::atomic<int> dereg_calls[kNics]{};
     int dmabuf_fd[kNics][kSlots]{};
     // Registrations the fake refuses: NIC index, and either any address
     // (nullptr) or one specific buffer.
     std::atomic<int> fail_nic{-1};
+    std::atomic<bool> fail_plain_reg_mr{false};
     void* fail_addr = nullptr;
 
     int nicOf(ibv_pd* p) const { return p == &pd[0] ? 0 : 1; }
@@ -6927,9 +7100,8 @@ struct FakeMrVerbs {
 
 FakeMrVerbs fake_mr;
 
-ibv_mr* fakeRegMr(ibv_pd* pd, void* addr, size_t length, int) {
+ibv_mr* allocFakeMr(ibv_pd* pd, void* addr, size_t length) {
     int nic = fake_mr.nicOf(pd);
-    fake_mr.reg_calls[nic]++;
     if (fake_mr.fail_nic.load() == nic &&
         (fake_mr.fail_addr == nullptr || fake_mr.fail_addr == addr)) {
         errno = ENOMEM;
@@ -6945,15 +7117,28 @@ ibv_mr* fakeRegMr(ibv_pd* pd, void* addr, size_t length, int) {
     return mr;
 }
 
+ibv_mr* fakeRegMr(ibv_pd* pd, void* addr, size_t length, int) {
+    int nic = fake_mr.nicOf(pd);
+    fake_mr.reg_calls[nic]++;
+    if (fake_mr.fail_plain_reg_mr.load()) {
+        errno = EFAULT;
+        return nullptr;
+    }
+    return allocFakeMr(pd, addr, length);
+}
+
 ibv_mr* fakeRegDmabufMr(ibv_pd* pd, uint64_t offset, size_t length,
                         uint64_t iova, int fd, int access) {
+    (void)access;
     // Check during every import, including a failing NIC and the second NIC
     // in the sequential batch path: a borrowed fd must remain open for both.
     EXPECT_NE(fcntl(fd, F_GETFD), -1);
     EXPECT_EQ(offset, 17u);
-    auto* mr = fakeRegMr(pd, reinterpret_cast<void*>(iova), length, access);
+    const int nic = fake_mr.nicOf(pd);
+    fake_mr.reg_calls[nic]++;
+    fake_mr.dmabuf_reg_calls[nic]++;
+    auto* mr = allocFakeMr(pd, reinterpret_cast<void*>(iova), length);
     if (mr) {
-        const int nic = fake_mr.nicOf(pd);
         const auto slot = mr - &fake_mr.mr[nic][0];
         fake_mr.dmabuf_fd[nic][slot] = fd;
         mr->addr = reinterpret_cast<void*>(offset);
@@ -7138,6 +7323,53 @@ TEST_F(RdmaBufferRegistrationTest, ExportFailureDoesNotRegisterAnyNic) {
     EXPECT_EQ(fake_mr.reg_calls[1].load(), 0);
     EXPECT_TRUE(desc.rkey.empty());
 }
+
+#ifdef USE_CUDA
+TEST_F(RdmaBufferRegistrationTest,
+       CudaPeermemFailureFallsBackToOneSharedDmabufAcrossNics) {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) GTEST_SKIP();
+    void* dev_ptr = nullptr;
+    ASSERT_EQ(cudaSuccess, cudaMalloc(&dev_ptr, 4096));
+
+    ScopedEnvVar peermem_env("WITH_NVIDIA_PEERMEM", "1");
+
+    int exported_fd = open("/dev/null", O_RDONLY);
+    ASSERT_GE(exported_fd, 0);
+    std::atomic<int> export_calls{0};
+    for (auto& context : contexts_) {
+        RdmaContextTestPeer::verbs(*context).ibv_reg_dmabuf_mr =
+            fakeRegDmabufMr;
+        context->setDmabufExporter([&](void*, size_t, DmabufExport& out) {
+            ++export_calls;
+            out.fd = exported_fd;
+            out.offset = 17;
+            out.close_fd = true;
+            return Status::OK();
+        });
+    }
+
+    fake_mr.fail_plain_reg_mr = true;
+    auto desc = describe(dev_ptr, 4096);
+    auto status = manager_.addBuffer(desc, options_);
+
+    ASSERT_TRUE(status.ok()) << status.ToString();
+    EXPECT_EQ(export_calls.load(), 1);
+    EXPECT_EQ(fake_mr.dmabuf_reg_calls[0].load(), 1);
+    EXPECT_EQ(fake_mr.dmabuf_reg_calls[1].load(), 1);
+    EXPECT_EQ(fake_mr.reg_calls[0].load(), 2);
+    EXPECT_EQ(fake_mr.reg_calls[1].load(), 2);
+    EXPECT_EQ(fcntl(exported_fd, F_GETFD), -1);
+    EXPECT_EQ(RdmaContextTestPeer::mrCount(*contexts_[0]), 1u);
+    EXPECT_EQ(RdmaContextTestPeer::mrCount(*contexts_[1]), 1u);
+    ASSERT_EQ(desc.rkey.size(), 2u);
+    EXPECT_NE(desc.rkey[0], 0u);
+    EXPECT_NE(desc.rkey[1], 0u);
+
+    ASSERT_TRUE(manager_.removeBuffer(desc).ok());
+    EXPECT_EQ(cudaSuccess, cudaFree(dev_ptr));
+}
+#endif
 
 TEST_F(RdmaBufferRegistrationTest,
        ANicThatRefusesReleasesTheRegistrationsThatSucceeded) {
