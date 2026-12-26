@@ -18,6 +18,7 @@
 // `Lease` itself is lock-free atomic, so all lease accessors are lock-free.
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstdint>
@@ -67,7 +68,7 @@ struct ObjectMetadata {
         if (soft_pin_timeout) {
             MasterMetricManager::instance().dec_soft_pin_key_count(1);
         }
-        if (has_group_lease_) {
+        if (HasGroupLease()) {
             std::destroy_at(&group_lease_);
         } else {
             std::destroy_at(&inline_lease_);
@@ -102,7 +103,6 @@ struct ObjectMetadata {
           key_group(
               MasterMetricManager::instance().classify_key_group(key_.value)),
           hard_pinned(enable_hard_pin),
-          has_group_lease_(false),
           inline_lease_(),
           soft_pin_timeout(std::move(committed_soft_pin_timeout)) {
         parts_.emplace_back(value_length, std::move(reps));
@@ -189,11 +189,17 @@ struct ObjectMetadata {
     const bool hard_pinned{false};  // immutable, set at creation
     bool memory_cache_total_accounted{false};
     bool disk_cache_total_accounted{false};
-    // Occupies the existing 1-byte padding slot immediately before the 16-byte
-    // lease union so the tag and `inline_lease_` share one cache line with zero
-    // sizeof(ObjectMetadata) growth relative to a standalone shared_ptr<Lease>.
-    // Mutated only under the key's exclusive route lock via `SetGroupLease()`.
-    bool has_group_lease_{false};
+    // Flag bits in the 1-byte padding slot immediately before the 16-byte
+    // lease union, so they add nothing to sizeof(ObjectMetadata):
+    // - kGroupLease tags the live union member. It changes only under the
+    //   key's exclusive route lock, in `SetGroupLease()`.
+    // - kReadSinceWritten is set when a client gets this write's replicas or
+    //   prefetches it, and cleared by an in-place overwrite; drains move such
+    //   objects first. Readers set it holding only the shared key lock, so the
+    //   byte is atomic and each bit is changed without touching the other.
+    static constexpr uint8_t kGroupLease = 1 << 0;
+    static constexpr uint8_t kReadSinceWritten = 1 << 1;
+    mutable std::atomic<uint8_t> flags_{0};
     // Authoritative lease: `inline_lease_` is active for ungrouped objects (and
     // for grouped objects before PublishLocked / RebuildGroupState attaches a
     // shared lease); `group_lease_` is active only once attached via
@@ -416,17 +422,18 @@ struct ObjectMetadata {
     void SetGroupLease(std::shared_ptr<Lease> lease) noexcept {
         assert(IsGrouped());
         if (lease) {
-            if (has_group_lease_) {
+            if (HasGroupLease()) {
                 group_lease_ = std::move(lease);
             } else {
                 std::destroy_at(&inline_lease_);
                 std::construct_at(&group_lease_, std::move(lease));
-                has_group_lease_ = true;
+                flags_.fetch_or(kGroupLease, std::memory_order_relaxed);
             }
-        } else if (has_group_lease_) {
+        } else if (HasGroupLease()) {
             std::destroy_at(&group_lease_);
             std::construct_at(&inline_lease_);
-            has_group_lease_ = false;
+            flags_.fetch_and(static_cast<uint8_t>(~kGroupLease),
+                             std::memory_order_relaxed);
         }
     }
 
@@ -434,7 +441,7 @@ struct ObjectMetadata {
     // before RebuildGroupState attaches one). Caller holds the key's route lock
     // (shared or exclusive).
     [[nodiscard]] const Lease* GroupLeaseRaw() const noexcept {
-        return has_group_lease_ ? group_lease_.get() : nullptr;
+        return HasGroupLease() ? group_lease_.get() : nullptr;
     }
 
     // Owning handle to the shared group lease, or nullptr when ungrouped (or
@@ -443,7 +450,7 @@ struct ObjectMetadata {
     // thread-safe.
     [[nodiscard]] std::shared_ptr<const Lease> GroupLeaseShared()
         const noexcept {
-        return has_group_lease_ ? group_lease_ : nullptr;
+        return HasGroupLease() ? group_lease_ : nullptr;
     }
 
     // Grant a read lease at now() + ttl on the authoritative lease. Caller
@@ -466,6 +473,23 @@ struct ObjectMetadata {
     void SetLeaseDeadline(
         std::chrono::system_clock::time_point deadline) const {
         ActiveLease().SetDeadline(deadline);
+    }
+
+    bool ReadSinceWritten() const {
+        return flags_.load(std::memory_order_relaxed) & kReadSinceWritten;
+    }
+
+    // Caller holds the key's route lock (shared or exclusive).
+    void MarkRead() const {
+        if (!ReadSinceWritten()) {
+            flags_.fetch_or(kReadSinceWritten, std::memory_order_relaxed);
+        }
+    }
+
+    // Caller holds the key's exclusive route lock.
+    void ClearRead() {
+        flags_.fetch_and(static_cast<uint8_t>(~kReadSinceWritten),
+                         std::memory_order_relaxed);
     }
 
     // Whether the authoritative lease is expired.
@@ -729,8 +753,12 @@ struct ObjectMetadata {
         dynamic_replica_state_.reset();
     }
 
+    bool HasGroupLease() const noexcept {
+        return flags_.load(std::memory_order_relaxed) & kGroupLease;
+    }
+
     [[nodiscard]] Lease& ActiveLease() const noexcept {
-        if (!has_group_lease_) [[likely]] {
+        if (!HasGroupLease()) [[likely]] {
             return inline_lease_;
         }
         return *group_lease_;
