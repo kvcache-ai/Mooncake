@@ -70,6 +70,17 @@ set_target_properties(
              "$ORIGIN/../lib:$ORIGIN/../../mooncake-common${TANGRT_RPATH}")
 
 if(BUILD_UNIT_TESTS)
+  add_executable(tebench_host_data_test tests/host_data_test.cpp utils.cpp
+                                        data_utils.cpp)
+  target_link_libraries(
+    tebench_host_data_test PRIVATE $<TARGET_PROPERTY:tebench,LINK_LIBRARIES>
+                                   gtest gtest_main)
+  target_include_directories(
+    tebench_host_data_test
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../tent/include")
+  add_test(NAME tebench_host_data_test COMMAND tebench_host_data_test)
+
   if(USE_TENT)
     add_executable(
       tebench_tent_config_test
@@ -107,7 +118,8 @@ if(BUILD_UNIT_TESTS)
   endif()
 
   if(USE_MLU)
-    add_executable(tebench_mlu_data_test tests/mlu_data_test.cpp utils.cpp)
+    add_executable(tebench_mlu_data_test tests/mlu_data_test.cpp utils.cpp
+                                         data_utils.cpp)
     target_link_libraries(tebench_mlu_data_test PRIVATE transfer_engine gtest
                                                         gtest_main)
     target_include_directories(
@@ -118,7 +130,8 @@ if(BUILD_UNIT_TESTS)
   endif()
 
   if(USE_XPU)
-    add_executable(tebench_xpu_data_test tests/xpu_data_test.cpp utils.cpp)
+    add_executable(tebench_xpu_data_test tests/xpu_data_test.cpp utils.cpp
+                                         data_utils.cpp)
     target_link_libraries(
       tebench_xpu_data_test PRIVATE transfer_engine tent_link_group gtest
                                     gtest_main)
@@ -232,8 +245,9 @@ if(BUILD_UNIT_TESTS)
             "${CMAKE_CURRENT_SOURCE_DIR}/../tent/include")
   add_test(NAME tebench_qos_metrics_test COMMAND tebench_qos_metrics_test)
 
-  add_executable(tebench_target_metrics_test tests/target_metrics_test.cpp
-                                             target_metrics.cpp utils.cpp)
+  add_executable(
+    tebench_target_metrics_test tests/target_metrics_test.cpp
+                                target_metrics.cpp utils.cpp data_utils.cpp)
   target_link_libraries(tebench_target_metrics_test PRIVATE transfer_engine
                                                             gtest gtest_main)
   if(USE_TENT)
