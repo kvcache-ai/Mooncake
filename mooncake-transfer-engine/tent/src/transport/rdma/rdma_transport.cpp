@@ -698,6 +698,7 @@ Status RdmaTransport::submitTransferTasks(
             next_worker_idx =
                 leastBusyWorker(*workers_, slice_lists, tl_caller_id);
 
+        NicWorkers nic_workers;
         uint64_t offset = 0;
         for (uint64_t slice_idx = 0; slice_idx < num_slices; ++slice_idx) {
             // The last slice takes what is left, which is a block plus a
@@ -726,13 +727,14 @@ Status RdmaTransport::submitTransferTasks(
                                          std::memory_order_relaxed);
             }
             offset += length;
-            int part_id = next_worker_idx % num_workers;
+            int part_id = pickSliceWorker(slice->source_dev_id, nic_workers,
+                                          next_worker_idx) %
+                          num_workers;
             auto& list = slice_lists[part_id];
             auto& tail = slice_tails[part_id];
             list.num_slices++;
             if (static_cast<size_t>(list.num_slices) >= watermarks[part_id])
                 flush_ready = true;
-            next_worker_idx++;
             if (list.first) {
                 tail->next = slice;
                 tail = slice;

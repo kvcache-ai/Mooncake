@@ -15,6 +15,8 @@
 #ifndef TENT_SLICE_H
 #define TENT_SLICE_H
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -87,6 +89,37 @@ inline RdmaSlicePlan planRdmaSlices(uint64_t length, uint64_t base_block,
         if (static_cast<double>(tail) < merge_ratio * block_size) --count;
     }
     return {block_size, count};
+}
+
+inline constexpr int kNicSlicesPerWorker = 8;
+
+struct NicWorker {
+    int nic;
+    int worker;
+    int num_slices;
+};
+
+struct NicWorkers {
+    std::array<NicWorker, 16> entries;
+    size_t count = 0;
+};
+
+inline int pickSliceWorker(int nic, NicWorkers& nic_workers, int& next_worker) {
+    if (nic < 0) return next_worker++;
+    auto* const end = nic_workers.entries.data() + nic_workers.count;
+    auto* current = std::find_if(
+        nic_workers.entries.data(), end,
+        [nic](const NicWorker& entry) { return entry.nic == nic; });
+    if (current == end) {
+        if (nic_workers.count == nic_workers.entries.size())
+            return next_worker++;
+        *current = {nic, 0, 0};
+        ++nic_workers.count;
+    }
+    if (current->num_slices % kNicSlicesPerWorker == 0)
+        current->worker = next_worker++;
+    ++current->num_slices;
+    return current->worker;
 }
 
 // Forward declarations
