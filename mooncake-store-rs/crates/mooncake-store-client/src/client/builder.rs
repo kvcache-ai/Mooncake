@@ -124,6 +124,8 @@ pub struct StoreClientBuilder {
     write_mode: WriteMode,
     route_control: RouteControlMode,
     route_topk: usize,
+    max_route_entries: Option<usize>,
+    metadata_memory_budget_bytes: Option<usize>,
     live_client_sync_interval: Duration,
     transfer_stall_timeout: Duration,
     request_timeout_override: Option<Duration>,
@@ -161,6 +163,8 @@ impl StoreClientBuilder {
             write_mode: WriteMode::LocalOnly,
             route_control: RouteControlMode::EmbeddedWrh,
             route_topk: DEFAULT_ROUTE_TOPK,
+            max_route_entries: None,
+            metadata_memory_budget_bytes: None,
             live_client_sync_interval: DEFAULT_LIVE_CLIENT_SYNC_INTERVAL,
             transfer_stall_timeout: transfer_stall_timeout_from_env(),
             request_timeout_override: request_timeout_override_from_env(),
@@ -397,6 +401,18 @@ impl StoreClientBuilder {
         self
     }
 
+    /// Limit live entries in this embedded route authority, including mirrors.
+    pub fn max_route_entries(mut self, limit: usize) -> Self {
+        self.max_route_entries = Some(limit);
+        self
+    }
+
+    /// Estimate the live route limit at one KiB per entry, rounded down.
+    pub fn metadata_memory_budget_bytes(mut self, bytes: usize) -> Self {
+        self.metadata_memory_budget_bytes = Some(bytes);
+        self
+    }
+
     pub fn build(self, expires_at_ms: u64) -> Result<StoreClient> {
         crate::observability::install_peer_rpc_metrics();
         if self.default_tenant.is_empty() {
@@ -549,6 +565,14 @@ impl StoreClientBuilder {
             crate::route_directory::RouteDirectoryBuildConfig {
                 mode: effective_route_control,
                 route_topk: effective_route_topk,
+                max_route_entries: match self.metadata_memory_budget_bytes {
+                    Some(bytes) => Some(
+                        self.max_route_entries
+                            .unwrap_or(usize::MAX)
+                            .min(bytes / 1024),
+                    ),
+                    None => self.max_route_entries,
+                },
                 delete_marker_budget_bytes: delete_marker_budget_bytes(
                     self.local_memory.storage_bytes,
                 ),

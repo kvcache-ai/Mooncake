@@ -3129,6 +3129,7 @@ fn test_storage_owner_state(
             mode: RouteControlMode::MetadataOnly,
             route_topk: 2,
             delete_marker_budget_bytes: 64 * 1024 * 1024,
+            max_route_entries: None,
         },
         metadata.clone(),
         &lease,
@@ -18385,6 +18386,7 @@ fn evacuation_blocks_stale_release_after_incomplete_owner_scan() {
             mode: RouteControlMode::EmbeddedWrh,
             route_topk: 3,
             delete_marker_budget_bytes: 0,
+            max_route_entries: None,
         },
         metadata.clone(),
         &empty_authority,
@@ -23711,6 +23713,94 @@ fn background_eviction_recovers_after_bounded_route_miss() {
     client
         .put("after-recovery", b"fedcba9876543210")
         .expect("public put must resume after the bounded lookup recovers");
+}
+
+#[test]
+fn route_entry_limit_rejects_new_put_and_allows_reuse() {
+    let client = StoreClientBuilder::new(Arc::new(InMemoryMetadataBackend::new()), "limit")
+        .state(ClientLifecycleState::Active)
+        .label("storage", "true")
+        .transport(Arc::new(TestTransport::new("limit-segment")))
+        .local_memory(storage_config_with_bytes(4096))
+        .max_route_entries(2)
+        .metadata_memory_budget_bytes(2047)
+        .build(test_future_expiry_ms())
+        .unwrap();
+    client.register_local_memory().unwrap();
+    client.put("first", b"a").unwrap();
+    let used = client.allocator.lock().usage_bytes();
+    let error = client.put("second", b"b").unwrap_err();
+    assert!(matches!(error, StoreError::Backpressure(_)), "{error:?}");
+    assert_eq!(client.allocator.lock().usage_bytes(), used);
+    client
+        .put_object_with_mode(&ObjectRef::new("first"), b"c", None, false)
+        .unwrap();
+    assert_eq!(client.get("first").unwrap(), b"c");
+    client.remove("first", true).unwrap();
+    client.put("second", b"b").unwrap();
+    assert_eq!(client.get("second").unwrap(), b"b");
+}
+
+#[test]
+fn route_entry_limit_keeps_mirrored_deletes_in_coalesced_batches() {
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let client = StoreClientBuilder::new(metadata.clone(), "limit-mirror")
+        .state(ClientLifecycleState::Active)
+        .label("storage", "true")
+        .transport(Arc::new(TestTransport::new("limit-mirror-segment")))
+        .local_memory(storage_config_with_bytes(4096))
+        .max_route_entries(1)
+        .build(test_future_expiry_ms())
+        .unwrap();
+    client.register_local_memory().unwrap();
+    let existing = client.put("existing", b"a").unwrap();
+    let mut other = existing.clone();
+    other.key = ObjectKey::new("other");
+    let adapter = LocalAuthorityAdapter {
+        lifecycle_state: test_lifecycle_state(ClientLifecycleState::Active),
+        route_write_gate: test_route_write_gate(),
+    };
+    let results = adapter.batch_replace_routes(
+        &metadata.route_namespace(),
+        &client.runtime_id().stable_id,
+        &[
+            RouteCasRequest {
+                key: other.key.clone(),
+                expected: None,
+                next: Some(other),
+            },
+            RouteCasRequest {
+                key: existing.key.clone(),
+                expected: Some(existing.version),
+                next: None,
+            },
+        ],
+    );
+    assert!(matches!(results[0], Err(StoreError::Backpressure(_))));
+    assert!(results[1].is_ok());
+    assert!(client.query_route("existing").unwrap().is_none());
+}
+
+#[test]
+fn route_entry_limit_releases_rejected_routed_batch() {
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let client = StoreClientBuilder::new(metadata.clone(), "batch-limit")
+        .state(ClientLifecycleState::Active)
+        .label("storage", "true")
+        .transport(Arc::new(TestTransport::new("batch-limit-segment")))
+        .local_memory(storage_config_with_bytes(4096))
+        .routed_writes(PlacementPlanner::new(metadata), 1)
+        .metadata_memory_budget_bytes(4096)
+        .max_route_entries(1)
+        .build(test_future_expiry_ms())
+        .unwrap();
+    client.register_local_memory().unwrap();
+    let error = client
+        .batch_put(&[PutRequest::new("a", b"a"), PutRequest::new("b", b"b")])
+        .unwrap_err();
+    assert!(matches!(error, StoreError::Backpressure(_)), "{error:?}");
+    assert_eq!(client.allocator.lock().usage_bytes().0, 0);
+    client.put("c", b"c").unwrap();
 }
 
 #[test]

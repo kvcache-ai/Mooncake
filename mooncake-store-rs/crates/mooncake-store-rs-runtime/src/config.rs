@@ -32,6 +32,8 @@ const EVICTION_HIGH_WATERMARK_ENV: &str = "MC_STORE_RS_EVICTION_HIGH_WATERMARK_P
 const EVICTION_LOW_WATERMARK_ENV: &str = "MC_STORE_RS_EVICTION_LOW_WATERMARK_PERCENT";
 const MAX_PENDING_PUBLICATIONS_ENV: &str = "MC_STORE_RS_MAX_PENDING_PUBLICATIONS";
 const MAX_PENDING_PUBLICATION_BYTES_ENV: &str = "MC_STORE_RS_MAX_PENDING_PUBLICATION_BYTES";
+const MAX_ROUTE_ENTRIES_ENV: &str = "MC_STORE_RS_MAX_ROUTE_ENTRIES";
+const METADATA_MEMORY_BUDGET_BYTES_ENV: &str = "MC_STORE_RS_METADATA_MEMORY_BUDGET_BYTES";
 const CLASSIC_GID_INDEX_ENV: &str = "MC_STORE_RS_GID_INDEX";
 const COLD_TIER_TARGETS_ENV: &str = "MC_STORE_RS_COLD_TIER_TARGETS";
 
@@ -166,6 +168,8 @@ pub struct CompatBuildPlan {
     pub routed_writes: bool,
     pub replica_count: usize,
     pub route_topk: usize,
+    pub max_route_entries: Option<usize>,
+    pub metadata_memory_budget_bytes: Option<usize>,
     pub storage_bytes: usize,
     pub scratch_bytes: usize,
     pub eviction_high_watermark_percent: Option<u8>,
@@ -212,6 +216,8 @@ pub struct CompatSetupArgs {
     pub routed_writes: bool,
     pub replica_count: usize,
     pub route_topk: usize,
+    pub max_route_entries: Option<usize>,
+    pub metadata_memory_budget_bytes: Option<usize>,
     pub keyspace: Option<String>,
     pub expires_at_ms: Option<u64>,
     pub use_hugepage: Option<bool>,
@@ -233,6 +239,8 @@ impl CompatSetupArgs {
             eviction_low_watermark_percent,
             max_pending_publications,
             max_pending_publication_bytes,
+            max_route_entries,
+            metadata_memory_budget_bytes,
             protocol,
             _rdma_devices: _,
             transport_rpc_port,
@@ -349,6 +357,14 @@ impl CompatSetupArgs {
             routed_writes,
             replica_count: replica_count.max(1),
             route_topk,
+            max_route_entries: resolve_optional_integer_env_override(
+                max_route_entries,
+                MAX_ROUTE_ENTRIES_ENV,
+            )?,
+            metadata_memory_budget_bytes: resolve_optional_integer_env_override(
+                metadata_memory_budget_bytes,
+                METADATA_MEMORY_BUDGET_BYTES_ENV,
+            )?,
             storage_bytes: global_segment_size,
             scratch_bytes: local_buffer_size,
             eviction_high_watermark_percent,
@@ -799,6 +815,8 @@ mod tests {
             eviction_low_watermark_percent: None,
             max_pending_publications: None,
             max_pending_publication_bytes: None,
+            max_route_entries: None,
+            metadata_memory_budget_bytes: None,
             protocol: "tcp".to_string(),
             _rdma_devices: String::new(),
             transport_rpc_port: None,
@@ -824,6 +842,25 @@ mod tests {
     fn build_compat_setup_args(args: CompatSetupArgs) -> Result<CompatBuildPlan> {
         let _guard = env_test_lock().lock();
         args.build()
+    }
+
+    #[test]
+    fn compat_setup_route_entry_limit() {
+        let _guard = env_test_lock().lock();
+        std::env::remove_var(MAX_ROUTE_ENTRIES_ENV);
+        let plan = sample_compat_setup_args().build().unwrap();
+        assert_eq!(plan.max_route_entries, None);
+        std::env::set_var(MAX_ROUTE_ENTRIES_ENV, "17");
+        let plan = sample_compat_setup_args().build().unwrap();
+        assert_eq!(plan.max_route_entries, Some(17));
+        std::env::set_var(MAX_ROUTE_ENTRIES_ENV, "invalid");
+        let invalid = sample_compat_setup_args().build();
+        let mut args = sample_compat_setup_args();
+        args.max_route_entries = Some(3);
+        let explicit = args.build();
+        std::env::remove_var(MAX_ROUTE_ENTRIES_ENV);
+        assert!(invalid.is_err());
+        assert_eq!(explicit.unwrap().max_route_entries, Some(3));
     }
 
     #[test]
@@ -990,6 +1027,8 @@ mod tests {
             eviction_low_watermark_percent: None,
             max_pending_publications: None,
             max_pending_publication_bytes: None,
+            max_route_entries: None,
+            metadata_memory_budget_bytes: None,
             protocol: "tcp".to_string(),
             _rdma_devices: String::new(),
             transport_rpc_port: None,
@@ -1129,6 +1168,8 @@ mod tests {
             eviction_low_watermark_percent: None,
             max_pending_publications: None,
             max_pending_publication_bytes: None,
+            max_route_entries: None,
+            metadata_memory_budget_bytes: None,
             protocol: "tcp".to_string(),
             _rdma_devices: String::new(),
             transport_rpc_port: None,
@@ -1170,6 +1211,8 @@ mod tests {
             eviction_low_watermark_percent: None,
             max_pending_publications: None,
             max_pending_publication_bytes: None,
+            max_route_entries: None,
+            metadata_memory_budget_bytes: None,
             protocol: "tcp".to_string(),
             _rdma_devices: String::new(),
             transport_rpc_port: None,
@@ -1209,6 +1252,8 @@ mod tests {
             eviction_low_watermark_percent: None,
             max_pending_publications: None,
             max_pending_publication_bytes: None,
+            max_route_entries: None,
+            metadata_memory_budget_bytes: None,
             protocol: "tcp".to_string(),
             _rdma_devices: String::new(),
             transport_rpc_port: None,
@@ -1248,6 +1293,8 @@ mod tests {
             eviction_low_watermark_percent: None,
             max_pending_publications: None,
             max_pending_publication_bytes: None,
+            max_route_entries: None,
+            metadata_memory_budget_bytes: None,
             protocol: "rdma".to_string(),
             _rdma_devices: String::new(),
             transport_rpc_port: Some(17112),
@@ -1309,6 +1356,8 @@ mod tests {
             eviction_low_watermark_percent: None,
             max_pending_publications: None,
             max_pending_publication_bytes: None,
+            max_route_entries: None,
+            metadata_memory_budget_bytes: None,
             protocol: "tcp".to_string(),
             _rdma_devices: String::new(),
             transport_rpc_port: None,
@@ -1357,6 +1406,8 @@ mod tests {
             eviction_low_watermark_percent: None,
             max_pending_publications: None,
             max_pending_publication_bytes: None,
+            max_route_entries: None,
+            metadata_memory_budget_bytes: None,
             protocol: "tcp".to_string(),
             _rdma_devices: String::new(),
             transport_rpc_port: None,
@@ -1399,6 +1450,8 @@ mod tests {
             eviction_low_watermark_percent: None,
             max_pending_publications: None,
             max_pending_publication_bytes: None,
+            max_route_entries: None,
+            metadata_memory_budget_bytes: None,
             protocol: "tcp".to_string(),
             _rdma_devices: String::new(),
             transport_rpc_port: None,
@@ -1469,6 +1522,8 @@ mod tests {
             eviction_low_watermark_percent: None,
             max_pending_publications: None,
             max_pending_publication_bytes: None,
+            max_route_entries: None,
+            metadata_memory_budget_bytes: None,
             protocol: "tcp".to_string(),
             _rdma_devices: String::new(),
             transport_rpc_port: None,

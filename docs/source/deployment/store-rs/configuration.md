@@ -329,6 +329,33 @@ Use `MetadataOnly` for bring-up and debugging. Use `EmbeddedWrh` for normal depl
 
 Embedded route authorities maintain in-memory indexes for scope and reuse-identity lookups. Hot-path existence and prefix-reuse queries resolve through exact route-authority reads instead of scanning the metadata backend or the full local route map. Batched existence checks stop at the mirrored `route_topk` authority set, so common misses do not fan out to every live authority.
 
+### Local route entry limit
+
+To derive a limit at startup, set `MC_STORE_RS_METADATA_MEMORY_BUDGET_BYTES`,
+`--metadata-memory-budget-bytes` (standalone client or benchmark),
+`metadata_memory_budget_bytes` (Python setup), or
+`StoreClientBuilder::metadata_memory_budget_bytes(bytes)` (Rust).
+The Store divides the byte budget by 1,024 and rounds down. For example,
+6 GiB (6,442,450,944 bytes) allows 6,291,456 live entries. Less than 1 KiB
+blocks new entries. If both limits are set, the smaller entry count wins.
+This estimate neither reserves memory nor enforces an RSS limit. Budget
+separately for other Store allocations and calibrate for your key sizes and replicas.
+
+Set `--max-route-entries` on the standalone client or benchmark, `max_route_entries` in
+Python setup, or `MC_STORE_RS_MAX_ROUTE_ENTRIES` for these entrypoints. In Rust, use
+`StoreClientBuilder::max_route_entries(limit)`. The default is unlimited. Zero blocks
+all new live entries. Set the limit on each Store hosting an embedded authority.
+
+Each local authority (route namespace and stable ID) counts its primary and mirrored
+live routes together. At capacity, creating a new entry returns backpressure. Reads,
+updates to existing entries, and deletes remain available. Submit deletes separately
+before adding keys at capacity, since the local batch check does not credit pending
+deletes. A primary rejection does not fail over to another authority. Secondary
+mirroring remains asynchronous and best effort. A full mirror can reject new
+entries after the primary has committed. An entry limit does not bound process
+memory or trigger eviction. Leave
+headroom for variable key sizes, indexes, delete markers, and other runtime allocations.
+
 ### Route authority policy
 
 `route_topk` controls how many WRH-ranked route authorities each key uses.

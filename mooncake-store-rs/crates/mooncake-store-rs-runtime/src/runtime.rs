@@ -153,6 +153,12 @@ impl CompatRuntimeArgs {
             .route_control(self.route_control)
             .route_topk(plan.route_topk)
             .cold_tier_rate_limits(cold_tier_rate_limits);
+        if let Some(limit) = plan.max_route_entries {
+            builder = builder.max_route_entries(limit);
+        }
+        if let Some(bytes) = plan.metadata_memory_budget_bytes {
+            builder = builder.metadata_memory_budget_bytes(bytes);
+        }
 
         if !nof_targets.is_empty() {
             builder = builder
@@ -312,6 +318,8 @@ mod tests {
                 eviction_low_watermark_percent: None,
                 max_pending_publications: None,
                 max_pending_publication_bytes: None,
+                max_route_entries: None,
+                metadata_memory_budget_bytes: None,
                 protocol: protocol.to_string(),
                 _rdma_devices: String::new(),
                 transport_rpc_port: None,

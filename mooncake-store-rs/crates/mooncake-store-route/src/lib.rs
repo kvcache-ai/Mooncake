@@ -14,7 +14,7 @@ pub use mesh::{
 pub use metrics::{set_route_metrics_sink, RouteMetricsSink};
 pub use mooncake_store_authority::RouteGaugeSnapshot;
 pub use shim::{
-    build_route_directory, RouteAuthorityPresence, RouteAuthorityRecord, RouteAuthorityService,
-    RouteHitReporter, RouteMembershipProvider, RouteOperations, RouteOwnerPage,
-    RouteOwnerPageQuery, DEFAULT_ROUTE_OWNER_PAGE_SIZE,
+    build_route_directory, build_route_directory_with_limit, RouteAuthorityPresence,
+    RouteAuthorityRecord, RouteAuthorityService, RouteHitReporter, RouteMembershipProvider,
+    RouteOperations, RouteOwnerPage, RouteOwnerPageQuery, DEFAULT_ROUTE_OWNER_PAGE_SIZE,
 };

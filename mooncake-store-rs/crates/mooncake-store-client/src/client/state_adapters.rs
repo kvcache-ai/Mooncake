@@ -170,10 +170,7 @@ impl mooncake_store_route::RouteAuthorityService for LocalAuthorityAdapter {
         };
         match authority_compare_and_swap_many(namespace, authority, requests) {
             Ok(results) => results.into_iter().map(Ok).collect(),
-            Err(error) => requests
-                .iter()
-                .map(|_| Err(StoreError::NotFound(error.to_string())))
-                .collect(),
+            Err(error) => requests.iter().map(|_| Err(error.clone())).collect(),
         }
     }
 
@@ -189,10 +186,15 @@ impl mooncake_store_route::RouteAuthorityService for LocalAuthorityAdapter {
         };
         match authority_replace_many(namespace, authority, requests) {
             Ok(()) => requests.iter().map(|_| Ok(())).collect(),
-            Err(error) => requests
+            // Coalesced mirrors may include unrelated deletes and overwrites.
+            // Capacity rejection happens before any item has been applied.
+            Err(StoreError::Backpressure(_)) if requests.len() > 1 => requests
                 .iter()
-                .map(|_| Err(StoreError::NotFound(error.to_string())))
+                .map(|request| {
+                    authority_replace_many(namespace, authority, std::slice::from_ref(request))
+                })
                 .collect(),
+            Err(error) => requests.iter().map(|_| Err(error.clone())).collect(),
         }
     }
 }
