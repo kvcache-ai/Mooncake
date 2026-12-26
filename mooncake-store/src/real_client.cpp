@@ -24,6 +24,7 @@
 #include <new>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -51,6 +52,7 @@
 #include "config/cxl_segment_config.h"
 #include "config/egm_store_pool_config.h"
 #include "config/hugepage_config.h"
+#include "config/multi_buffer_chunk_config.h"
 #include "integer_parser.h"
 #include "mutex.h"
 #include "rpc_helper.h"
@@ -280,13 +282,32 @@ using BatchWriteMethod = std::vector<tl::expected<void, ErrorCode>> (Client::*)(
     const std::vector<ObjectKey> &, std::vector<std::vector<Slice>> &,
     const ReplicateConfig &, const Client::WriteBufferStager &, bool);
 
+std::vector<tl::expected<void, ErrorCode>>
+BatchWriteFromMultiBuffersSingleChunk(
+    const std::shared_ptr<Client> &client, const std::vector<std::string> &keys,
+    std::vector<std::vector<Slice>> &batched_slices,
+    const ReplicateConfig &config,
+    const std::shared_ptr<ClientBufferAllocator> &allocator,
+    bool stage_nonlocal, bool group_by_target, BatchWriteMethod write) {
+    std::vector<BufferHandle> staging_handles;
+    staging_handles.reserve(stage_nonlocal ? keys.size() : 0);
+    Client::WriteBufferStager stager;
+    if (stage_nonlocal) {
+        stager = [&](const std::vector<Slice> &slices) {
+            return StageWriteSlices(allocator, slices, staging_handles);
+        };
+    }
+    return ((*client).*write)(keys, batched_slices, config, stager,
+                              group_by_target);
+}
+
 std::vector<tl::expected<void, ErrorCode>> BatchWriteFromMultiBuffers(
     const std::shared_ptr<Client> &client, const std::vector<std::string> &keys,
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     const ReplicateConfig &config,
     const std::shared_ptr<ClientBufferAllocator> &allocator,
-    bool stage_nonlocal, BatchWriteMethod write) {
+    bool stage_nonlocal, size_t max_slices, BatchWriteMethod write) {
     if (!client) {
         LOG(ERROR) << "Client is not initialized";
         return std::vector<tl::expected<void, ErrorCode>>(
@@ -299,18 +320,82 @@ std::vector<tl::expected<void, ErrorCode>> BatchWriteFromMultiBuffers(
             keys.size(), tl::unexpected(batched_slices.error()));
     }
 
-    std::vector<BufferHandle> staging_handles;
-    staging_handles.reserve(stage_nonlocal ? keys.size() : 0);
-    Client::WriteBufferStager stager;
-    if (stage_nonlocal) {
-        stager = [&](const std::vector<Slice> &slices) {
-            return StageWriteSlices(allocator, slices, staging_handles);
-        };
-    }
     const bool group_by_target = GroupMultiBufferTransfers(
         client->GetProtocol(), config.prefer_alloc_in_same_node);
-    return ((*client).*write)(keys, batched_slices.value(), config, stager,
-                              group_by_target);
+
+    // Bypass chunk planning when chunking is disabled or when
+    // prefer_alloc_in_same_node is set (which relies on batch-wide first-key
+    // segment placement affinity in the master).
+    if (max_slices == 0 || config.prefer_alloc_in_same_node) {
+        return BatchWriteFromMultiBuffersSingleChunk(
+            client, keys, batched_slices.value(), config, allocator,
+            stage_nonlocal, group_by_target, write);
+    }
+
+    std::vector<size_t> slice_counts;
+    slice_counts.reserve(batched_slices->size());
+    for (const auto &slices : *batched_slices) {
+        slice_counts.push_back(slices.size());
+    }
+    const auto chunks = PlanMultiBufferChunks(slice_counts, max_slices);
+    if (chunks.size() <= 1) {
+        return BatchWriteFromMultiBuffersSingleChunk(
+            client, keys, batched_slices.value(), config, allocator,
+            stage_nonlocal, group_by_target, write);
+    }
+
+    // Fall back to the single-batch path when duplicate write keys exist so
+    // master allocation, finalization, and preemption semantics stay identical.
+    std::unordered_set<std::string_view> seen_keys;
+    seen_keys.reserve(keys.size());
+    for (const auto &key : keys) {
+        if (!seen_keys.emplace(key).second) {
+            return BatchWriteFromMultiBuffersSingleChunk(
+                client, keys, batched_slices.value(), config, allocator,
+                stage_nonlocal, group_by_target, write);
+        }
+    }
+
+    // Validate whole-batch per-key hints before writing any chunk so a
+    // malformed config fails the full call identically to an unchunked write.
+    if (!config.HasValidBatchPerKeyHints(keys.size())) {
+        return std::vector<tl::expected<void, ErrorCode>>(
+            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    }
+
+    std::vector<tl::expected<void, ErrorCode>> results;
+    results.reserve(keys.size());
+    const bool has_per_key_hints = config.HasPerKeyHints();
+    for (const auto &chunk : chunks) {
+        const size_t chunk_size = chunk.end - chunk.begin;
+        std::vector<std::string> chunk_keys;
+        chunk_keys.reserve(chunk_size);
+        std::vector<std::vector<Slice>> chunk_slices;
+        chunk_slices.reserve(chunk_size);
+        std::vector<size_t> chunk_indices;
+        if (has_per_key_hints) {
+            chunk_indices.reserve(chunk_size);
+        }
+        for (size_t i = chunk.begin; i < chunk.end; ++i) {
+            chunk_keys.push_back(keys[i]);
+            chunk_slices.push_back(std::move((*batched_slices)[i]));
+            if (has_per_key_hints) {
+                chunk_indices.push_back(i);
+            }
+        }
+        std::optional<ReplicateConfig> chunk_config;
+        if (has_per_key_hints) {
+            chunk_config = config.ForKeySubset(chunk_indices);
+        }
+        auto chunk_results = BatchWriteFromMultiBuffersSingleChunk(
+            client, chunk_keys, chunk_slices,
+            chunk_config ? *chunk_config : config, allocator, stage_nonlocal,
+            group_by_target, write);
+        for (auto &res : chunk_results) {
+            results.push_back(std::move(res));
+        }
+    }
+    return results;
 }
 
 // Backing slot for RealClient::SetNofRuntimeFactoryForTesting.
@@ -979,6 +1064,8 @@ RealClient::RealClient() : prefetcher_(std::make_unique<SsdPrefetcher>()) {
     // Initialize logging severity (leave as before)
     mooncake::init_ylt_log_level();
     use_hugepage_ = HugepageConfig::IsEnabledFromEnvironment();
+    multi_buffer_max_slices_ =
+        MultiBufferChunkConfig::FromEnvironment().max_slices;
 }
 
 RealClient::~RealClient() {
@@ -9315,9 +9402,9 @@ RealClient::batch_upsert_from_multi_buffers_internal(
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     const ReplicateConfig &config, bool stage_nonlocal) {
-    return BatchWriteFromMultiBuffers(client_, keys, all_buffers, all_sizes,
-                                      config, client_buffer_allocator_,
-                                      stage_nonlocal, &Client::BatchUpsert);
+    return BatchWriteFromMultiBuffers(
+        client_, keys, all_buffers, all_sizes, config, client_buffer_allocator_,
+        stage_nonlocal, multi_buffer_max_slices_, &Client::BatchUpsert);
 }
 
 std::vector<tl::expected<void, ErrorCode>>
@@ -9326,9 +9413,9 @@ RealClient::batch_put_from_multi_buffers_internal(
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     const ReplicateConfig &config, bool stage_nonlocal) {
-    return BatchWriteFromMultiBuffers(client_, keys, all_buffers, all_sizes,
-                                      config, client_buffer_allocator_,
-                                      stage_nonlocal, &Client::BatchPut);
+    return BatchWriteFromMultiBuffers(
+        client_, keys, all_buffers, all_sizes, config, client_buffer_allocator_,
+        stage_nonlocal, multi_buffer_max_slices_, &Client::BatchPut);
 }
 
 std::vector<int> RealClient::batch_get_into_multi_buffers(
@@ -9566,32 +9653,52 @@ RealClient::batch_get_into_multi_buffers_internal(
 
     // ---- Memory/NOF replica: existing BatchGet path ----
     if (!valid_operations.empty()) {
-        std::vector<std::string> batch_keys;
-        std::vector<QueryResult> batch_query_results;
-        std::unordered_map<std::string, std::vector<Slice>> batch_slices;
-        batch_keys.reserve(valid_operations.size());
-        batch_query_results.reserve(valid_operations.size());
         // The slice map is keyed by string, so duplicate keys would collapse
         // onto one destination. Transfer each unique key once (first
         // occurrence as primary) and fan the verified bytes out locally.
         const auto dedup = PlanDuplicateKeys(valid_operations);
-        for (const size_t op_idx : dedup.primaries) {
-            const auto &op = valid_operations[op_idx];
-            batch_keys.push_back(op.key);
-            batch_query_results.push_back(op.query_result);
-            batch_slices[op.key] = op.slices;
-        }
+        auto run_chunk = [&](size_t begin, size_t end) {
+            const size_t chunk_size = end - begin;
+            std::vector<std::string> batch_keys;
+            std::vector<QueryResult> batch_query_results;
+            std::unordered_map<std::string, std::vector<Slice>> batch_slices;
+            batch_keys.reserve(chunk_size);
+            batch_query_results.reserve(chunk_size);
+            batch_slices.reserve(chunk_size);
+            for (size_t k = begin; k < end; ++k) {
+                const auto &op = valid_operations[dedup.primaries[k]];
+                batch_keys.push_back(op.key);
+                batch_query_results.push_back(op.query_result);
+                batch_slices.emplace(op.key, op.slices);
+            }
 
-        auto batch_get_results = client_->BatchGet(
-            batch_keys, batch_query_results, batch_slices, group_by_target);
+            auto batch_get_results = client_->BatchGet(
+                batch_keys, batch_query_results, batch_slices, group_by_target);
 
-        for (size_t j = 0; j < batch_get_results.size(); ++j) {
-            const auto &op = valid_operations[dedup.primaries[j]];
-            if (!batch_get_results[j]) {
-                const auto error = batch_get_results[j].error();
-                LOG(ERROR) << "BatchGet failed for key '" << op.key
-                           << "': " << toString(error);
-                results[op.original_index] = tl::unexpected(error);
+            for (size_t j = 0; j < batch_get_results.size(); ++j) {
+                const auto &op = valid_operations[dedup.primaries[begin + j]];
+                if (!batch_get_results[j]) {
+                    const auto error = batch_get_results[j].error();
+                    LOG(ERROR) << "BatchGet failed for key '" << op.key
+                               << "': " << toString(error);
+                    results[op.original_index] = tl::unexpected(error);
+                }
+            }
+        };
+
+        if (multi_buffer_max_slices_ == 0) {
+            run_chunk(0, dedup.primaries.size());
+        } else {
+            std::vector<size_t> primary_slice_counts;
+            primary_slice_counts.reserve(dedup.primaries.size());
+            for (const size_t op_idx : dedup.primaries) {
+                primary_slice_counts.push_back(
+                    valid_operations[op_idx].slices.size());
+            }
+            const auto chunks = PlanMultiBufferChunks(primary_slice_counts,
+                                                      multi_buffer_max_slices_);
+            for (const auto &chunk : chunks) {
+                run_chunk(chunk.begin, chunk.end);
             }
         }
 

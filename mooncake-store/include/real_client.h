@@ -1322,6 +1322,9 @@ class RealClient : public PyClient {
     int64_t ssd_prefetch_dedup_ttl_sec_ = DEFAULT_SSD_PREFETCH_DEDUP_TTL_SEC;
     bool use_hugepage_ = false;
     bool prefer_direct_io_host_mmap_ = false;
+    // Slice-budget cap per internal chunk for multi-buffer batch PUT/Upsert/GET
+    // calls (MC_STORE_MULTI_BUFFER_MAX_SLICES; 0 disables chunking).
+    size_t multi_buffer_max_slices_ = 0;
     // NoF runtime (initiator + DMA allocator) created during setup_internal.
     // Both components are additionally owned by client_ /
     // client_buffer_allocator_ (in the PyClient base), so member declaration

@@ -398,6 +398,12 @@ struct GatherReadEnvironmentVariables {
     MC_DEFINE_ENV_VAR(std::string, MC_STORE_OWNER_PUSH_QUEUE_MS);
 };
 
+struct MultiBufferChunkEnvironmentVariables {
+    // Keep the raw string so invalid values can emit a warning and fall back
+    // to the default slice budget.
+    MC_DEFINE_ENV_VAR(std::string, MC_STORE_MULTI_BUFFER_MAX_SLICES);
+};
+
 #undef MC_DEFINE_ENV_VAR
 
 }  // namespace mooncake
