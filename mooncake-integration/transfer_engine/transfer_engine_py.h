@@ -21,6 +21,8 @@
 #include <fstream>
 #include <iomanip>
 #include <memory>
+#include <mutex>
+#include <shared_mutex>
 #include <stack>
 #include <string>
 #include <vector>
@@ -311,13 +313,17 @@ class TransferEnginePy {
 
     int refreshSession(const std::string &peer_server_name);
 
-    std::shared_ptr<TransferEngine> getEngine() const { return engine_; }
+    std::shared_ptr<TransferEngine> getEngine() const {
+        std::shared_lock<std::shared_mutex> guard(engine_mutex_);
+        return engine_;
+    }
 
     // Experimental: the caller must globally fence transfers and exclude all
     // concurrent submissions and memory registration changes. This mutex does
     // not establish engine-wide quiescence. Failure can leave a partial reset.
     int resetReshardPeersQuiescent(const std::vector<std::string> &peers) {
 #ifdef USE_INTRA_NVLINK
+        std::shared_lock<std::shared_mutex> engine_guard(engine_mutex_);
         std::lock_guard<std::mutex> guard(mutex_);
         auto *transport = dynamic_cast<mooncake::IntraNodeNvlinkTransport *>(
             engine_->getTransport("nvlink_intra"));
@@ -338,7 +344,10 @@ class TransferEnginePy {
 #endif
     }
 
-    uintptr_t getEnginePtr() const { return (uintptr_t)engine_.get(); }
+    uintptr_t getEnginePtr() const {
+        std::shared_lock<std::shared_mutex> guard(engine_mutex_);
+        return (uintptr_t)engine_.get();
+    }
 
    private:
     void evictStaleSegment(const std::string &target_hostname,
@@ -364,14 +373,22 @@ class TransferEnginePy {
 
     int doBuddyAllocate(int class_id);
 
+    void reconcileExternalRegistrations(const std::vector<uintptr_t> &addresses,
+                                        bool registration, int result);
+
+    int releaseManagedBuffers();
+
    private:
     std::shared_ptr<TransferEngine> engine_;
     Transport *xport_;
 
+    mutable std::shared_mutex engine_mutex_;
     std::mutex mutex_;
     std::vector<std::stack<char *>> free_list_;
     std::vector<char *> buffer_list_;
     std::unordered_set<char *> large_buffer_list_;
+    std::unordered_set<uintptr_t> active_managed_buffers_;
+    std::unordered_set<uintptr_t> external_registered_buffers_;
     std::unordered_map<std::string, Transport::SegmentHandle> handle_map_;
     bool auto_discovery_;
 

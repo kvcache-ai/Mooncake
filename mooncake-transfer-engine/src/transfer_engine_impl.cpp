@@ -22,6 +22,7 @@
 #include <limits>
 #include <netdb.h>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <sys/resource.h>
 #include <unistd.h>
@@ -138,6 +139,17 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
                         "initialization, but this may cause issues if too many "
                         "files are opened.";
     }
+
+    // Validate the backend before reserving an RPC socket. A failed metadata
+    // constructor must not leave an invalid object or leak a socket on retries.
+    std::shared_ptr<TransferMetadata> metadata;
+    try {
+        metadata = std::make_shared<TransferMetadata>(metadata_conn_string);
+    } catch (const std::invalid_argument& e) {
+        LOG(ERROR) << "Unable to initialize transfer metadata: " << e.what();
+        return ERR_INVALID_ARGUMENT;
+    }
+
     // Set resources to the maximum value
 #ifdef USE_BAREX
     const char* use_barex_env = std::getenv("USE_BAREX");
@@ -298,7 +310,7 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
 #endif
               << "";
 
-    metadata_ = std::make_shared<TransferMetadata>(metadata_conn_string);
+    metadata_ = std::move(metadata);
     // init() has many failure exits, and barex may never start at all, so
     // release the reserved port on every path out of here. When barex does
     // start, startHandshakeDaemon() has already closed the fd before binding
