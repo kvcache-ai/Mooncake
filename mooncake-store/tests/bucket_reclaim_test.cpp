@@ -66,7 +66,8 @@ class BucketReclaimTest : public ::testing::Test {
         std::vector<std::string> keys;
         std::vector<StorageObjectMetadata> metadatas;
         std::vector<int64_t> buckets;
-        EXPECT_TRUE(backend_->BucketScan(0, keys, metadatas, buckets, 1000));
+        EXPECT_TRUE(
+            backend_->BucketScan({0, 0}, keys, metadatas, buckets, 1000));
         std::vector<std::pair<std::string, int64_t>> scanned;
         for (size_t i = 0; i < keys.size(); ++i) {
             scanned.emplace_back(keys[i], metadatas[i].bucket_id);
