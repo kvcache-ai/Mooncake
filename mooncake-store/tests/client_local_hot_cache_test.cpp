@@ -192,7 +192,7 @@ class LocalHotCacheTest : public ::testing::Test {
     static std::string master_address_;
     static std::string metadata_url_;
 
-    TestClientContext& SetupTestClientWithHotCache() {
+    TestClientContext& EnableHotCache() {
         auto& ctx = test_client_.emplace();
         if (const char* previous =
                 std::getenv("MC_STORE_LOCAL_HOT_CACHE_SIZE")) {
@@ -200,7 +200,11 @@ class LocalHotCacheTest : public ::testing::Test {
         }
         setenv("MC_STORE_LOCAL_HOT_CACHE_SIZE", "33554432",
                1);  // 32MB = 2 blocks
+        return ctx;
+    }
 
+    TestClientContext& SetupTestClientWithHotCache() {
+        auto& ctx = EnableHotCache();
         std::string local_ip = getLocalIpAddress();
         std::string local_hostname = local_ip + ":12345";
 
@@ -330,6 +334,54 @@ TEST_F(LocalHotCacheTest, ClientPrefixRemovalReachesMasterAndInvalidatesCache) {
     std::vector<Slice> slices{{readback.data(), readback.size()}};
     ASSERT_TRUE(ctx.client->Get(keep, slices).has_value());
     EXPECT_EQ(readback, replacement);
+}
+
+TEST_F(LocalHotCacheTest, RemoveAllInvalidatesCachedValueWhenCountIsZero) {
+    auto& writer = SetupTestClientWithHotCache();
+    ASSERT_NE(writer.segment_ptr, nullptr);
+    auto reader = CreateTestClient(getLocalIpAddress() + ":12346");
+    ASSERT_TRUE(reader);
+    auto cache = (*reader)->GetHotCache();
+    ASSERT_TRUE(cache);
+    ASSERT_TRUE(writer.client->RemoveAll(true));
+
+    const std::string key = "remove-all/reused";
+    std::string original = "old";
+    PutTestData(writer.client.get(), key, original);
+    ASSERT_TRUE(
+        PutHotKeyHelper(*cache, key, {original.data(), original.size()}));
+
+    ASSERT_TRUE(writer.client->Remove(key, true));
+    const auto removed = (*reader)->RemoveAll(true);
+    ASSERT_TRUE(removed);
+    EXPECT_EQ(*removed, 0);
+    EXPECT_FALSE(cache->HasHotKey(key));
+
+    // A same-size replacement passes the cache hit size check.
+    PutTestData(writer.client.get(), key, "new");
+    std::string bytes(original.size(), ' ');
+    std::vector<Slice> slices{{bytes.data(), bytes.size()}};
+    ASSERT_TRUE((*reader)->Get(key, slices));
+    EXPECT_EQ(bytes, "new");
+}
+
+TEST_F(LocalHotCacheTest, RemoveAllInvalidatesCacheOnRpcFailure) {
+    InProcMaster master;
+    ASSERT_TRUE(master.Start(InProcMasterConfigBuilder().build()));
+    EnableHotCache();
+    auto client = Client::Create(getLocalIpAddress() + ":12345", "P2PHANDSHAKE",
+                                 "tcp", std::nullopt, master.master_address());
+    ASSERT_TRUE(client);
+    auto cache = (*client)->GetHotCache();
+    ASSERT_TRUE(cache);
+    const std::string key = "remove-all/rpc-failure";
+    ASSERT_TRUE(PutHotKeyHelper(*cache, key, CreateSlice(32)));
+
+    master.Stop();
+    const auto removed = (*client)->RemoveAll(true);
+    ASSERT_FALSE(removed);
+    EXPECT_EQ(removed.error(), ErrorCode::RPC_FAIL);
+    EXPECT_FALSE(cache->HasHotKey(key));
 }
 
 TEST_F(LocalHotCacheTest, PrefixRemovalRejectsFillFromEarlierRemoteRead) {
