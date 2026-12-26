@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "device/accelerator_device.h"
+#include "store_transfer_engine.h"
 #include "transfer_engine.h"
 #include "types.h"
 #include "replica.h"
@@ -278,8 +279,17 @@ class TransferEngineOperationState : public OperationState {
    public:
     TransferEngineOperationState(TransferEngine& engine, BatchID batch_id,
                                  size_t batch_size)
-        : engine_(engine),
-          tent_engine_(engine.getTentEngine().get()),
+        : classic_engine_(&engine),
+          tent_engine_(engine.getTentEngine()),
+          batch_id_(batch_id),
+          batch_size_(batch_size),
+          start_ts_(getCurrentTimeInMilli()) {}
+
+    TransferEngineOperationState(
+        std::shared_ptr<mooncake::tent::TransferEngine> tent_engine,
+        BatchID batch_id, size_t batch_size)
+        : classic_engine_(nullptr),
+          tent_engine_(std::move(tent_engine)),
           batch_id_(batch_id),
           batch_size_(batch_size),
           start_ts_(getCurrentTimeInMilli()) {}
@@ -304,8 +314,8 @@ class TransferEngineOperationState : public OperationState {
 
     void set_result_internal(ErrorCode error_code);
 
-    TransferEngine& engine_;
-    mooncake::tent::TransferEngine* tent_engine_;
+    TransferEngine* classic_engine_;
+    std::shared_ptr<mooncake::tent::TransferEngine> tent_engine_;
     BatchID batch_id_;
     size_t batch_size_;
     size_t next_pending_task_{0};
@@ -666,6 +676,13 @@ class TransferSubmitter {
         std::shared_ptr<NVMeoFInitiator> nof_initiator = nullptr,
         NofMetric* nof_metric = nullptr);
 
+    explicit TransferSubmitter(
+        StoreTransferEngine engine, std::shared_ptr<StorageBackend>& backend,
+        const std::string& local_hostname,
+        TransferMetric* transfer_metric = nullptr, int numa_socket_id = 0,
+        std::shared_ptr<NVMeoFInitiator> nof_initiator = nullptr,
+        NofMetric* nof_metric = nullptr);
+
     /**
      * @brief Submit an asynchronous transfer operation
      *
@@ -734,11 +751,14 @@ class TransferSubmitter {
                                       const std::string& local_endpoint);
 
    private:
-    TransferEngine& engine_;
-    mooncake::tent::TransferEngine* tent_engine_ = nullptr;
+    void initRuntime(bool is_tcp_only, int numa_socket_id);
+
+    StoreTransferEngine engine_owner_;
+    TransferEngine* classic_engine_ = nullptr;
+    std::shared_ptr<mooncake::tent::TransferEngine> tent_engine_;
     // Cached at construction: the local transport endpoint never changes for
     // the lifetime of the TransferSubmitter, so we avoid calling
-    // engine_.getLocalIpAndPort() (which allocates a string) on every transfer.
+    // getLocalIpAndPort() (which allocates a string) on every transfer.
     const std::string local_endpoint_;
     std::unique_ptr<MemcpyWorkerPool> memcpy_pool_;
     std::shared_ptr<NVMeoFInitiator> nof_initiator_;

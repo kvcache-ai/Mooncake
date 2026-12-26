@@ -39,6 +39,7 @@ class BatchSubmitExecutor;
 struct BatchTransferInfo;
 namespace tent {
 class Config;
+class Topology;
 class TransferEngine;
 };  // namespace tent
 
@@ -483,6 +484,11 @@ class TransferEngine {
     bool use_tent_{false};
     friend class TransferEngineImplTestPeer;
 };
+
+// Project a native TENT topology into the classic 2-tier Topology matrix.
+// Defined when built with USE_TENT.
+std::shared_ptr<Topology> convertTentTopologyToClassic(
+    const tent::Topology& tent_topo);
 }  // namespace mooncake
 
 #endif
