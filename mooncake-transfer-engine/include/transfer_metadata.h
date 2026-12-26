@@ -25,6 +25,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -395,11 +396,33 @@ class TransferMetadata {
     void dumpMetadataContentUnlocked();
 
    private:
+    struct Subscriber {
+        std::string host;
+        uint16_t port{0};
+        uint64_t generation{0};
+    };
+
+    struct PendingInvalidationRetry {
+        std::string host;
+        uint16_t port{0};
+        uint32_t attempts{0};
+        std::chrono::steady_clock::time_point next_retry_at{};
+        uint64_t generation{0};
+    };
+
+    struct InFlightInvalidation {
+        uint64_t latest_generation{0};
+        uint32_t active_rpcs{0};
+    };
+
     static constexpr SegmentID kInvalidSegmentID = static_cast<SegmentID>(-1);
     std::shared_ptr<const Watch> watchSegment(const std::string &name);
     std::shared_ptr<SegmentDesc> fetchAndCache(const std::string &name,
                                                SegmentID expected_id);
-    void notifySubscribers();
+    void notifySubscribers(bool retries_only = false);
+    void scheduleInvalidationRetry(
+        std::chrono::steady_clock::time_point deadline);
+    void stopInvalidationRetryTimer();
     int syncSegmentCacheImpl(const std::string &segment_name, bool strict);
 
     std::shared_ptr<SegmentDesc> getSegmentDescInternal(
@@ -427,7 +450,11 @@ class TransferMetadata {
     // local cache
     RWSpinlock segment_lock_;
     std::unordered_map<uint64_t, std::weak_ptr<Watch>> watches_;
-    std::unordered_map<uint64_t, std::pair<std::string, uint16_t>> subscribers_;
+    uint64_t next_subscriber_generation_{0};
+    std::unordered_map<uint64_t, Subscriber> subscribers_;
+    std::unordered_map<uint64_t, PendingInvalidationRetry>
+        pending_invalidation_retries_;
+    std::unordered_map<uint64_t, InFlightInvalidation> in_flight_invalidations_;
     std::unordered_map<uint64_t, std::shared_ptr<SegmentDesc>>
         segment_id_to_desc_map_;
     std::unordered_map<std::string, uint64_t> segment_name_to_id_map_;
@@ -455,6 +482,9 @@ class TransferMetadata {
     std::shared_ptr<MetadataStoragePlugin> storage_plugin_;
     struct MetadataRefreshPoller;
     std::unique_ptr<MetadataRefreshPoller> metadata_refresh_poller_;
+    std::mutex invalidation_retry_mutex_;
+    bool invalidation_retry_stopping_{false};
+    std::unique_ptr<MetadataRefreshPoller> invalidation_retry_poller_;
 };
 
 }  // namespace mooncake

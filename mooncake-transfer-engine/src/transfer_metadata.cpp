@@ -27,6 +27,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <unordered_map>
 #include <utility>
@@ -387,6 +388,7 @@ TransferMetadata::TransferMetadata(
 
 TransferMetadata::~TransferMetadata() {
     stopMetadataRefreshPollingThread();
+    stopInvalidationRetryTimer();
     closeTmpFd();
     handshake_plugin_.reset();
     if (local_rpc_meta_.sockfd >= 0) close(local_rpc_meta_.sockfd);
@@ -440,6 +442,44 @@ void TransferMetadata::stopMetadataRefreshPollingThread() {
     if (metadata_refresh_poller_) {
         metadata_refresh_poller_->scheduler.Stop();
         metadata_refresh_poller_->timer.reset();
+    }
+}
+
+void TransferMetadata::scheduleInvalidationRetry(
+    std::chrono::steady_clock::time_point deadline) {
+    std::lock_guard<std::mutex> lock(invalidation_retry_mutex_);
+    if (invalidation_retry_stopping_) return;
+    if (!invalidation_retry_poller_) {
+        invalidation_retry_poller_ = std::make_unique<MetadataRefreshPoller>();
+        invalidation_retry_poller_->timer =
+            invalidation_retry_poller_->scheduler.CreateTimer(
+                [this](TimerScheduler::Timer &) {
+                    try {
+                        notifySubscribers(true);
+                    } catch (const std::exception &e) {
+                        LOG(ERROR)
+                            << "Exception in P2P invalidation retry timer: "
+                            << e.what();
+                    } catch (...) {
+                        LOG(ERROR) << "Unknown exception in P2P invalidation "
+                                      "retry timer";
+                    }
+                });
+        invalidation_retry_poller_->scheduler.Start();
+    }
+    invalidation_retry_poller_->timer->EnableAt(deadline);
+}
+
+void TransferMetadata::stopInvalidationRetryTimer() {
+    std::unique_ptr<MetadataRefreshPoller> poller;
+    {
+        std::lock_guard<std::mutex> lock(invalidation_retry_mutex_);
+        invalidation_retry_stopping_ = true;
+        poller = std::move(invalidation_retry_poller_);
+    }
+    if (poller) {
+        poller->scheduler.Stop();
+        poller->timer.reset();
     }
 }
 
@@ -1489,14 +1529,33 @@ int TransferMetadata::receivePeerMetadata(const Json::Value &peer_json,
         if (includesRdma(local_desc->protocol) &&
             peer_json["watch_token"].isUInt64() &&
             peer_json["watch_host"].isString() &&
-            peer_json["watch_port"].isUInt() &&
-            subscribers_.size() < getHandshakeMaxNotifyEntries()) {
+            peer_json["watch_port"].isUInt()) {
             const auto port = peer_json["watch_port"].asUInt();
-            if (port && port <= UINT16_MAX &&
-                !peer_json["watch_host"].asString().empty()) {
-                subscribers_.try_emplace(peer_json["watch_token"].asUInt64(),
-                                         peer_json["watch_host"].asString(),
-                                         port);
+            const auto host = peer_json["watch_host"].asString();
+            if (port && port <= UINT16_MAX && !host.empty()) {
+                const uint64_t token = peer_json["watch_token"].asUInt64();
+                auto sub_it = subscribers_.find(token);
+                if (sub_it != subscribers_.end()) {
+                    const uint64_t generation = ++next_subscriber_generation_;
+                    sub_it->second = Subscriber{
+                        host, static_cast<uint16_t>(port), generation};
+                    pending_invalidation_retries_.erase(token);
+                    if (auto flight_it = in_flight_invalidations_.find(token);
+                        flight_it != in_flight_invalidations_.end()) {
+                        flight_it->second.latest_generation = generation;
+                    }
+                } else if (subscribers_.size() <
+                           getHandshakeMaxNotifyEntries()) {
+                    const uint64_t generation = ++next_subscriber_generation_;
+                    subscribers_.emplace(
+                        token, Subscriber{host, static_cast<uint16_t>(port),
+                                          generation});
+                    pending_invalidation_retries_.erase(token);
+                    if (auto flight_it = in_flight_invalidations_.find(token);
+                        flight_it != in_flight_invalidations_.end()) {
+                        flight_it->second.latest_generation = generation;
+                    }
+                }
             }
         }
     }
@@ -1504,35 +1563,149 @@ int TransferMetadata::receivePeerMetadata(const Json::Value &peer_json,
     return ret;
 }
 
-void TransferMetadata::notifySubscribers() {
-    decltype(subscribers_) subscribers;
+void TransferMetadata::notifySubscribers(bool retries_only) {
+    if (!handshake_plugin_) return;
+    constexpr uint32_t kMaxInvalidationRetryAttempts = 5;
+    constexpr auto kInitialInvalidationRetryDelay =
+        std::chrono::milliseconds(50);
+
+    std::unordered_map<uint64_t, PendingInvalidationRetry> batch;
+    std::optional<std::chrono::steady_clock::time_point> pending_deadline;
     {
         RWSpinlock::WriteGuard guard(segment_lock_);
-        if (subscribers_.empty()) return;
-        subscribers.swap(subscribers_);
+        const auto now = std::chrono::steady_clock::now();
+        if (!retries_only) {
+            batch.swap(pending_invalidation_retries_);
+            for (auto &[token, sub] : subscribers_) {
+                batch[token] = PendingInvalidationRetry{
+                    std::move(sub.host), sub.port, 0, now, sub.generation};
+            }
+            subscribers_.clear();
+        } else {
+            for (auto it = pending_invalidation_retries_.begin();
+                 it != pending_invalidation_retries_.end();) {
+                if (it->second.next_retry_at <= now) {
+                    batch.emplace(it->first, std::move(it->second));
+                    it = pending_invalidation_retries_.erase(it);
+                } else {
+                    if (!pending_deadline ||
+                        it->second.next_retry_at < *pending_deadline) {
+                        pending_deadline = it->second.next_retry_at;
+                    }
+                    ++it;
+                }
+            }
+        }
+        for (const auto &[token, entry] : batch) {
+            auto &flight = in_flight_invalidations_[token];
+            flight.latest_generation =
+                std::max(flight.latest_generation, entry.generation);
+            ++flight.active_rpcs;
+        }
     }
+    if (batch.empty()) {
+        if (pending_deadline) {
+            scheduleInvalidationRetry(*pending_deadline);
+        }
+        return;
+    }
+
     // One RPC per endpoint, including concurrent first opens and aliases.
     // Keep all their tokens: overwriting a late subscription could otherwise
     // strand a newer cached descriptor. Never hold segment_lock_ across I/O.
     using Endpoint = std::pair<std::string, uint16_t>;
-    std::map<Endpoint, Json::Value> requests;
-    for (const auto &[token, endpoint] : subscribers)
-        requests[endpoint]["invalidate_watch"].append(Json::UInt64(token));
+    struct BatchEntry {
+        uint64_t token{0};
+        uint32_t prior_attempts{0};
+        uint64_t generation{0};
+    };
+    struct PeerBatch {
+        Json::Value request;
+        std::vector<BatchEntry> entries;
+    };
+    std::map<Endpoint, PeerBatch> requests;
+    for (const auto &[token, entry] : batch) {
+        auto &peer_batch = requests[{entry.host, entry.port}];
+        peer_batch.request["invalidate_watch"].append(Json::UInt64(token));
+        peer_batch.entries.push_back(
+            BatchEntry{token, entry.attempts, entry.generation});
+    }
     std::vector<decltype(requests)::const_iterator> peers;
+    peers.reserve(requests.size());
     for (auto it = requests.cbegin(); it != requests.cend(); ++it)
         peers.push_back(it);
+    std::vector<uint8_t> peer_failed(peers.size(), 0);
     constexpr size_t kMaxConcurrentInvalidations = 8;
     runBoundedBatch(peers.size(), kMaxConcurrentInvalidations, [&](size_t i) {
-        const auto &[endpoint, request] = *peers[i];
+        const auto &[endpoint, peer_batch] = *peers[i];
         Json::Value reply;
         if (handshake_plugin_->exchangeMetadata(endpoint.first, endpoint.second,
-                                                request, reply) ||
+                                                peer_batch.request, reply) ||
             !reply.isObject() || reply["ack"] != Json::Value(true)) {
+            peer_failed[i] = 1;
             LOG_EVERY_N(WARNING, 100)
                 << "P2P metadata invalidation not acknowledged";
         }
         return 0;
     });
+
+    std::optional<std::chrono::steady_clock::time_point> earliest_deadline;
+    {
+        RWSpinlock::WriteGuard guard(segment_lock_);
+        const auto finish_now = std::chrono::steady_clock::now();
+        const size_t max_entries = getHandshakeMaxNotifyEntries();
+        for (size_t i = 0; i < peers.size(); ++i) {
+            const auto &[endpoint, peer_batch] = *peers[i];
+            for (const auto &entry : peer_batch.entries) {
+                bool is_stale = subscribers_.contains(entry.token);
+                if (auto flight_it = in_flight_invalidations_.find(entry.token);
+                    flight_it != in_flight_invalidations_.end()) {
+                    if (entry.generation <
+                        flight_it->second.latest_generation) {
+                        is_stale = true;
+                    }
+                    if (--flight_it->second.active_rpcs == 0) {
+                        in_flight_invalidations_.erase(flight_it);
+                    }
+                }
+                if (!peer_failed[i] || is_stale) continue;
+                const uint32_t next_attempts = entry.prior_attempts + 1;
+                if (next_attempts >= kMaxInvalidationRetryAttempts) continue;
+                const auto delay = kInitialInvalidationRetryDelay *
+                                   (1u << (next_attempts - 1));
+                const auto next_retry_at = finish_now + delay;
+                auto it = pending_invalidation_retries_.find(entry.token);
+                if (it != pending_invalidation_retries_.end()) {
+                    if (entry.generation > it->second.generation) {
+                        it->second = PendingInvalidationRetry{
+                            endpoint.first, endpoint.second, next_attempts,
+                            next_retry_at, entry.generation};
+                    } else if (entry.generation == it->second.generation) {
+                        it->second.attempts =
+                            std::max(it->second.attempts, next_attempts);
+                        it->second.next_retry_at =
+                            std::min(it->second.next_retry_at, next_retry_at);
+                    }
+                } else if (pending_invalidation_retries_.size() < max_entries) {
+                    pending_invalidation_retries_.emplace(
+                        entry.token,
+                        PendingInvalidationRetry{
+                            endpoint.first, endpoint.second, next_attempts,
+                            next_retry_at, entry.generation});
+                }
+            }
+        }
+        for (const auto &[token, entry] : pending_invalidation_retries_) {
+            (void)token;
+            if (!earliest_deadline ||
+                entry.next_retry_at < *earliest_deadline) {
+                earliest_deadline = entry.next_retry_at;
+            }
+        }
+    }
+    if (earliest_deadline) {
+        scheduleInvalidationRetry(*earliest_deadline);
+    }
 }
 
 std::shared_ptr<TransferMetadata::SegmentDesc> TransferMetadata::getSegmentDesc(

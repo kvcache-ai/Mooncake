@@ -34,6 +34,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -842,6 +843,211 @@ TEST(TransferMetadataInvalidationTest,
     ASSERT_NE(refreshed, nullptr);
     EXPECT_EQ(refreshed->buffers[0].rkey[0], 3U);
     EXPECT_EQ(fetches.load(), 3);
+}
+
+TEST(TransferMetadataInvalidationTest, P2PNotificationRetriesTransientFailure) {
+    ScopedMetadataRefreshConfig restore(0, true);
+    TransferMetadata receiver(P2PHANDSHAKE);
+    const auto [host, receiver_port] =
+        parseHostNameWithPort(startRdmaPeer(receiver));
+
+    constexpr uint64_t kToken = 0x123456789abcdef0ULL;
+    // Declare callback-captured state before the plugin so the listener thread
+    // joins in ~HandShakePlugin() before these locals are destroyed.
+    std::mutex mu;
+    std::condition_variable cv;
+    int attempts = 0;
+    bool acked = false;
+
+    int peer_fd = -1;
+    const auto peer_port = findAvailableTcpPort(peer_fd);
+    ASSERT_NE(peer_port, 0);
+    auto peer = HandShakePlugin::Create(P2PHANDSHAKE);
+    peer->registerOnMetadataCallBack(
+        [&](const Json::Value &request, Json::Value &reply) {
+            if (!request.isMember("invalidate_watch")) return -1;
+            const auto &tokens = request["invalidate_watch"];
+            bool found = false;
+            if (tokens.isArray()) {
+                for (const auto &t : tokens) {
+                    if (t.isUInt64() && t.asUInt64() == kToken) {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if (!found) return -1;
+            std::lock_guard<std::mutex> lock(mu);
+            ++attempts;
+            if (attempts < 3) {
+                cv.notify_all();
+                return -1;
+            }
+            reply["ack"] = true;
+            acked = true;
+            cv.notify_all();
+            return 0;
+        });
+    ASSERT_EQ(peer->startDaemon(peer_port, peer_fd), 0);
+
+    Json::Value sub_req, sub_reply;
+    sub_req["watch_token"] = Json::UInt64(kToken);
+    sub_req["watch_port"] = peer_port;
+    ASSERT_EQ(peer->exchangeMetadata(host, receiver_port, sub_req, sub_reply),
+              0);
+
+    // Trigger a single publication; transient failures must be retried in the
+    // background without requiring another updateLocalSegmentDesc().
+    ASSERT_EQ(receiver.updateLocalSegmentDesc(), 0);
+    {
+        std::unique_lock<std::mutex> lock(mu);
+        ASSERT_TRUE(
+            cv.wait_for(lock, std::chrono::seconds(5), [&] { return acked; }));
+        EXPECT_EQ(attempts, 3);
+        // Wait past the maximum single-step retry backoff (400 ms) via cv so
+        // any spurious post-ack retry wakes immediately.
+        EXPECT_FALSE(cv.wait_for(lock, std::chrono::milliseconds(500),
+                                 [&] { return attempts != 3; }));
+        EXPECT_EQ(attempts, 3);
+    }
+}
+
+TEST(TransferMetadataInvalidationTest, P2PWatchTokenReconnectUpdatesEndpoint) {
+    ScopedMetadataRefreshConfig restore(0, true);
+    TransferMetadata receiver(P2PHANDSHAKE);
+    const auto [host, receiver_port] =
+        parseHostNameWithPort(startRdmaPeer(receiver));
+
+    constexpr uint64_t kToken = 0xfeedfacecafebeefULL;
+    // Declare callback-captured state before the plugins for safe teardown.
+    std::atomic<int> old_hits{0};
+    std::atomic<int> new_hits{0};
+
+    int old_fd = -1;
+    const auto old_port = findAvailableTcpPort(old_fd);
+    ASSERT_NE(old_port, 0);
+    auto old_peer = HandShakePlugin::Create(P2PHANDSHAKE);
+    old_peer->registerOnMetadataCallBack(
+        [&](const Json::Value &request, Json::Value &reply) {
+            if (request.isMember("invalidate_watch")) {
+                ++old_hits;
+                reply["ack"] = true;
+            }
+            return 0;
+        });
+    ASSERT_EQ(old_peer->startDaemon(old_port, old_fd), 0);
+
+    int new_fd = -1;
+    const auto new_port = findAvailableTcpPort(new_fd);
+    ASSERT_NE(new_port, 0);
+    auto new_peer = HandShakePlugin::Create(P2PHANDSHAKE);
+    new_peer->registerOnMetadataCallBack(
+        [&](const Json::Value &request, Json::Value &reply) {
+            if (request.isMember("invalidate_watch") &&
+                request["invalidate_watch"].isArray()) {
+                for (const auto &t : request["invalidate_watch"]) {
+                    if (t.isUInt64() && t.asUInt64() == kToken) {
+                        ++new_hits;
+                    }
+                }
+                reply["ack"] = true;
+            }
+            return 0;
+        });
+    ASSERT_EQ(new_peer->startDaemon(new_port, new_fd), 0);
+
+    // Subscribe first with old_port, then reconnect with the same watch token
+    // on new_port.
+    Json::Value req, reply;
+    req["watch_token"] = Json::UInt64(kToken);
+    req["watch_port"] = old_port;
+    ASSERT_EQ(old_peer->exchangeMetadata(host, receiver_port, req, reply), 0);
+
+    req["watch_port"] = new_port;
+    ASSERT_EQ(new_peer->exchangeMetadata(host, receiver_port, req, reply), 0);
+
+    ASSERT_EQ(receiver.updateLocalSegmentDesc(), 0);
+    EXPECT_EQ(new_hits.load(), 1);
+    EXPECT_EQ(old_hits.load(), 0);
+}
+
+TEST(TransferMetadataInvalidationTest,
+     P2PReconnectCancelsPendingRetryToOldEndpoint) {
+    ScopedMetadataRefreshConfig restore(0, true);
+    TransferMetadata receiver(P2PHANDSHAKE);
+    const auto [host, receiver_port] =
+        parseHostNameWithPort(startRdmaPeer(receiver));
+
+    constexpr uint64_t kToken = 0xabcdef0123456789ULL;
+    std::mutex mu;
+    std::condition_variable cv;
+    int old_hits = 0;
+    int new_hits = 0;
+
+    int old_fd = -1;
+    const auto old_port = findAvailableTcpPort(old_fd);
+    ASSERT_NE(old_port, 0);
+    auto old_peer = HandShakePlugin::Create(P2PHANDSHAKE);
+    old_peer->registerOnMetadataCallBack(
+        [&](const Json::Value &request, Json::Value &) {
+            if (request.isMember("invalidate_watch")) {
+                std::lock_guard<std::mutex> lock(mu);
+                ++old_hits;
+                cv.notify_all();
+            }
+            return -1;
+        });
+    ASSERT_EQ(old_peer->startDaemon(old_port, old_fd), 0);
+
+    int new_fd = -1;
+    const auto new_port = findAvailableTcpPort(new_fd);
+    ASSERT_NE(new_port, 0);
+    auto new_peer = HandShakePlugin::Create(P2PHANDSHAKE);
+    new_peer->registerOnMetadataCallBack(
+        [&](const Json::Value &request, Json::Value &reply) {
+            if (request.isMember("invalidate_watch") &&
+                request["invalidate_watch"].isArray()) {
+                std::lock_guard<std::mutex> lock(mu);
+                for (const auto &t : request["invalidate_watch"]) {
+                    if (t.isUInt64() && t.asUInt64() == kToken) {
+                        ++new_hits;
+                    }
+                }
+                reply["ack"] = true;
+                cv.notify_all();
+            }
+            return 0;
+        });
+    ASSERT_EQ(new_peer->startDaemon(new_port, new_fd), 0);
+
+    // Subscribe on old_port and fail the initial invalidation so a retry is
+    // queued, then reconnect with the same watch token on new_port.
+    Json::Value req, reply;
+    req["watch_token"] = Json::UInt64(kToken);
+    req["watch_port"] = old_port;
+    ASSERT_EQ(old_peer->exchangeMetadata(host, receiver_port, req, reply), 0);
+    ASSERT_EQ(receiver.updateLocalSegmentDesc(), 0);
+
+    req["watch_port"] = new_port;
+    ASSERT_EQ(new_peer->exchangeMetadata(host, receiver_port, req, reply), 0);
+
+    int old_hits_after_reconnect = 0;
+    {
+        std::unique_lock<std::mutex> lock(mu);
+        EXPECT_GE(old_hits, 1);
+        old_hits_after_reconnect = old_hits;
+        EXPECT_FALSE(cv.wait_for(lock, std::chrono::milliseconds(500), [&] {
+            return old_hits != old_hits_after_reconnect;
+        }));
+    }
+
+    // Subsequent update notifies only the reconnected endpoint.
+    ASSERT_EQ(receiver.updateLocalSegmentDesc(), 0);
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        EXPECT_EQ(new_hits, 1);
+        EXPECT_EQ(old_hits, old_hits_after_reconnect);
+    }
 }
 
 TEST(TransferMetadataInvalidationTest,
