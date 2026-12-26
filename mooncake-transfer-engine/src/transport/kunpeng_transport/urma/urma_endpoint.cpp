@@ -700,7 +700,7 @@ int UrmaEndpoint::construct(GlobalConfig& config) {
     jfc_outstanding_ = (volatile int*)jfc->jfc_cfg.user_ctx;
 
     max_wr_depth_ = (int)max_wr_depth;  // work request
-    wr_depth_list_ = new volatile int[num_jetty_list];
+    wr_depth_list_ = new volatile int[num_jetty_list]();
     if (!wr_depth_list_) {
         LOG(ERROR) << "Failed to allocate memory for work request depth list";
         return ERR_MEMORY;
@@ -744,47 +744,72 @@ int UrmaEndpoint::construct(GlobalConfig& config) {
     return 0;
 }
 
+UrmaEndpoint::~UrmaEndpoint() { deconstruct(); }
+
 int UrmaEndpoint::deconstruct() {
+    RWSpinlock::WriteGuard guard(lock_);
+    if (jetty_list_.empty() && wr_depth_list_ == nullptr &&
+        imported_jetty_map_.empty()) {
+        return 0;
+    }
     int ret = 0;
     for (size_t i = 0; i < jetty_list_.size(); ++i) {
-        auto imported_it = imported_jetty_map_.find(jetty_list_[i]);
-        auto imported_jetty = (imported_it != imported_jetty_map_.end())
-                                  ? imported_it->second
-                                  : nullptr;
-        if (context_->rmMode()) {
-            // RM mode (UBoE): the channel is established by import_jetty
-            // alone, so there is no unbind; just release the imported
-            // remote jetty.
+        if (jetty_list_[i] != nullptr) {
+            auto imported_it = imported_jetty_map_.find(jetty_list_[i]);
+            auto imported_jetty = (imported_it != imported_jetty_map_.end())
+                                      ? imported_it->second
+                                      : nullptr;
+            bool unimport_after_delete = false;
             if (imported_jetty != nullptr) {
-                ret = urma_unimport_jetty(imported_jetty);
-                if (ret) PLOG(ERROR) << "Failed to unimport jetty";
-                imported_jetty_map_.erase(jetty_list_[i]);
+                if (context_->rmMode()) {
+                    // RM mode (UBoE): the channel is established by
+                    // import_jetty alone, so there is no unbind; just release
+                    // the imported remote jetty.
+                    ret = urma_unimport_jetty(imported_jetty);
+                    if (ret) PLOG(ERROR) << "Failed to unimport jetty";
+                } else {
+                    ret = urma_unbind_jetty(jetty_list_[i]);
+                    if (ret) {
+                        PLOG(ERROR) << "Failed to unbind jetty";
+                        // If unbind failed, deleting the local jetty severs
+                        // the binding; retry unimport after deletion.
+                        unimport_after_delete = true;
+                    } else {
+                        ret = urma_unimport_jetty(imported_jetty);
+                        if (ret) PLOG(ERROR) << "Failed to unimport jetty";
+                    }
+                }
+                imported_jetty_map_.erase(imported_it);
             }
-        } else {
-            ret = urma_unbind_jetty(jetty_list_[i]);
-            if (ret) PLOG(ERROR) << "Failed to unbind jetty";
-            if (imported_jetty != nullptr) {
+            ret = urma_delete_jetty(jetty_list_[i]);
+            if (ret) PLOG(ERROR) << "Failed to delete jetty";
+            if (unimport_after_delete) {
                 ret = urma_unimport_jetty(imported_jetty);
                 if (ret) PLOG(ERROR) << "Failed to unimport jetty";
             }
         }
-        ret = urma_delete_jetty(jetty_list_[i]);
-        if (ret) PLOG(ERROR) << "Failed to delete jetty";
-        // After destroying QP, the wr_depth_list_ won't change
-        bool displayed = false;
-        if (wr_depth_list_[i] != 0) {
-            if (!displayed) {
-                LOG(WARNING) << "Outstanding work requests found, CQ will not "
-                                "be generated";
-                displayed = true;
+        // After destroying jetty, wr_depth_list_ won't change.
+        if (wr_depth_list_ != nullptr && wr_depth_list_[i] != 0) {
+            LOG(WARNING) << "Outstanding work requests found, CQ will not "
+                            "be generated";
+            if (jfc_outstanding_ != nullptr) {
+                __sync_fetch_and_sub(jfc_outstanding_, wr_depth_list_[i]);
             }
-            __sync_fetch_and_sub(jfc_outstanding_, wr_depth_list_[i]);
             wr_depth_list_[i] = 0;
         }
     }
+    for (auto& kv : imported_jetty_map_) {
+        if (kv.second != nullptr) {
+            ret = urma_unimport_jetty(kv.second);
+            if (ret) PLOG(ERROR) << "Failed to unimport jetty";
+        }
+    }
+    imported_jetty_map_.clear();
     jetty_list_.clear();
     delete[] wr_depth_list_;
-    imported_jetty_map_.clear();
+    wr_depth_list_ = nullptr;
+    set_active(false);
+    status_.store(UNCONNECTED, std::memory_order_release);
     return 0;
 }
 
@@ -879,36 +904,29 @@ void UrmaEndpoint::disconnectUnlocked() {
     attr.state = URMA_JETTY_STATE_RESET;
 
     for (size_t i = 0; i < jetty_list_.size(); ++i) {
+        if (jetty_list_[i] == nullptr) continue;
         int ret = urma_modify_jetty(jetty_list_[i], &attr);
         if (ret) PLOG(ERROR) << "Failed to modify jetty to RESET";
         auto imported_it = imported_jetty_map_.find(jetty_list_[i]);
         auto imported_jetty = (imported_it != imported_jetty_map_.end())
                                   ? imported_it->second
                                   : nullptr;
-        if (context_->rmMode()) {
-            // RM mode (UBoE): no bind was performed, only unimport.
-            if (imported_jetty != nullptr) {
-                ret = urma_unimport_jetty(imported_jetty);
-                if (ret) PLOG(ERROR) << "Failed to unimport jetty";
-                imported_jetty_map_.erase(jetty_list_[i]);
+        if (imported_jetty != nullptr) {
+            if (!context_->rmMode()) {
+                ret = urma_unbind_jetty(jetty_list_[i]);
+                if (ret) PLOG(ERROR) << "Failed to unbind jetty";
             }
-        } else {
-            ret = urma_unbind_jetty(jetty_list_[i]);
-            if (ret) PLOG(ERROR) << "Failed to unbind jetty";
-            if (imported_jetty != nullptr) {
-                ret = urma_unimport_jetty(imported_jetty);
-                if (ret) PLOG(ERROR) << "Failed to unimport jetty";
-            }
+            ret = urma_unimport_jetty(imported_jetty);
+            if (ret) PLOG(ERROR) << "Failed to unimport jetty";
+            imported_jetty_map_.erase(imported_it);
         }
         // After resetting QP, the wr_depth_list_ won't change
-        bool displayed = false;
-        if (wr_depth_list_[i] != 0) {
-            if (!displayed) {
-                LOG(WARNING) << "Outstanding work requests found, JFC will not "
-                                "be generated";
-                displayed = true;
+        if (wr_depth_list_ != nullptr && wr_depth_list_[i] != 0) {
+            LOG(WARNING) << "Outstanding work requests found, JFC will not "
+                            "be generated";
+            if (jfc_outstanding_ != nullptr) {
+                __sync_fetch_and_sub(jfc_outstanding_, wr_depth_list_[i]);
             }
-            __sync_fetch_and_sub(jfc_outstanding_, wr_depth_list_[i]);
             wr_depth_list_[i] = 0;
         }
     }
@@ -961,9 +979,15 @@ int UrmaEndpoint::setupConnectionsByPassive(const HandShakeDesc& peer_desc,
 }
 
 bool UrmaEndpoint::hasOutstandingSlice() const {
-    if (active_) return true;
+    // Reclaim can run in the passive handshake. An active handshake or a
+    // submit that still holds the endpoint lock must be allowed to finish.
+    if (!lock_.tryLock()) return true;
+    std::lock_guard<RWSpinlock> guard(lock_, std::adopt_lock);
+    if (active()) return true;
+    if (wr_depth_list_ == nullptr) return false;
     for (size_t i = 0; i < jetty_list_.size(); i++)
-        if (wr_depth_list_[i] != 0) return true;
+        if (__atomic_load_n(&wr_depth_list_[i], __ATOMIC_ACQUIRE) != 0)
+            return true;
     return false;
 }
 
@@ -971,10 +995,12 @@ int UrmaEndpoint::submitPostSend(
     std::vector<Transport::Slice*>& slice_list,
     std::vector<Transport::Slice*>& failed_slice_list) {
     RWSpinlock::WriteGuard guard(lock_);
-    if (!active_) return 0;
+    if (!active() || jetty_list_.empty() || wr_depth_list_ == nullptr) return 0;
     int jetty_index = SimpleRandom::Get().next(jetty_list_.size());
-    int wr_count = std::min(max_wr_depth_ - wr_depth_list_[jetty_index],
-                            (int)slice_list.size());
+    int outstanding =
+        __atomic_load_n(&wr_depth_list_[jetty_index], __ATOMIC_RELAXED);
+    int wr_count =
+        std::min(max_wr_depth_ - outstanding, (int)slice_list.size());
     wr_count =
         std::min(int(globalConfig().max_jfc_e) - *jfc_outstanding_, wr_count);
     if (wr_count <= 0) return 0;
