@@ -73,6 +73,8 @@ class ResourceTracker {
 
     // Cleanup all registered resources
     void cleanupAllResources();
+    static bool cleanupInstance(PyClient &client);
+    friend class RealClientShutdownTestPeer;
 
     // Signal handler function
     static void signalHandler(int signal);
@@ -405,6 +407,15 @@ class RealClient : public PyClient {
                                  bool force = false);
 
     int tearDownAll();
+
+    // Zero skips new requests. Earlier graceful unmounts still have to finish.
+    // A rejected preflight leaves the client usable. After submission,
+    // retries keep the original grace and wait for all outstanding releases.
+    void set_shutdown_grace_period(uint64_t seconds);
+    // Blocks until teardown stops the standalone listener and drains its
+    // handlers.
+    int RunStandaloneRpcServer(
+        std::unique_ptr<coro_rpc::coro_rpc_server> server);
 
     // Test-only seam: when set, setup_internal() builds the NoF runtime from
     // this factory instead of CreateNofRuntime(). Not thread-safe; set before
@@ -927,6 +938,7 @@ class RealClient : public PyClient {
         const std::vector<std::string> &keys, bool force = false);
 
     tl::expected<void, ErrorCode> tearDownAll_internal();
+    bool HasPendingGracefulClose();
 
     // Idempotently releases this client's NoF registrations for all recorded
     // user buffers; failures keep their records and latch
@@ -1484,6 +1496,7 @@ class RealClient : public PyClient {
     // Reject new work once teardown begins; cleanup calls serialize to
     // completion
     std::atomic<bool> closed_{false};
+    std::atomic<uint64_t> shutdown_grace_period_ms_{0};
 
     // Latched when teardown's NoF buffer cleanup failed: repeat teardown
     // calls retry the cleanup and keep reporting the failure until it heals.
@@ -1568,11 +1581,26 @@ class RealClient : public PyClient {
     tl::expected<std::string, ErrorCode> StartEmbeddedMaster(
         bool enable_ssd_offload);
 
+    friend class ResourceTracker;
+    tl::expected<void, ErrorCode> TearDownResources(bool final_release);
+
     // Register and unregister share this lock while using the backends.
     // Teardown takes it exclusively before destroying the client.
     std::shared_mutex teardown_mutex_;
+    // A rejected preflight must preserve the Python handle without closing
+    // mount admission or forcing the next close to request grace.
+    bool graceful_close_pending_{false};
+    // Under teardown_mutex_. Closing mount admission alone sends no RPC.
+    bool graceful_unmount_submitted_{false};
+    // Under teardown_mutex_. A second exit hook must retain quarantined maps.
+    bool segment_memory_quarantined_{false};
+    // Owned by the standalone process, published under teardown_mutex_.
+    std::unique_ptr<coro_rpc::coro_rpc_server> main_rpc_server_;
     ErrorCode storage_shutdown_error_ = ErrorCode::OK;
     RpcDrainGuard offload_rpc_drain_;
+    // Close admission and finish in-flight mounts and explicit unmounts
+    // before taking the graceful unmount snapshot.
+    RpcDrainGuard mount_drain_;
     friend class RealClientShutdownTestPeer;
     void InitColdWrites();
     void StopColdWrites();
@@ -1705,6 +1733,8 @@ class RealClient : public PyClient {
 
     // Owners awaiting teardown, including mounts without a Client record.
     std::vector<std::unique_ptr<NvlinkHostNumaAllocation>> egm_segment_ptrs_;
+    // Client segment id of each EGM owner that mounted, by base.
+    std::unordered_map<void *, UUID> egm_segment_ids_;
 
     void ReleaseMountedSegmentRecord(const std::string &segment_id);
     void ReleaseAllMountedSegmentRecords();

@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <thread>
@@ -18,6 +19,7 @@
 #include <unordered_set>
 
 #include "client_metric.h"
+#include "deadline_queue.h"
 #include "timer_scheduler.h"
 #include "ha/leadership/leader_coordinator.h"
 #include "master_client.h"
@@ -596,6 +598,13 @@ class Client {
         const UUID& segment_id, uint64_t grace_period_ms = 0,
         std::function<void(const UUID&)> cleanup_callback = {});
 
+    // Keeps the control plane running until removal, the master's read
+    // lease and local deregistration have all completed. On failure the
+    // caller must retain the backing and can retry the wait.
+    bool GracefulUnmountAllAndWait(
+        uint64_t grace_period_ms,
+        std::function<void(const UUID&)> cleanup_callback = {});
+
     /**
      * @brief Registers memory buffer with TransferEngine for data transfer
      * @param addr Memory address to register
@@ -1133,6 +1142,8 @@ class Client {
 
    private:
     friend class RealClient;
+    friend class FileStorage;
+    friend class RealClientShutdownTestPeer;
 
     struct CreateFailure {
         ErrorCode code;
@@ -1362,6 +1373,21 @@ class Client {
     std::unordered_map<UUID, std::function<void(const UUID&)>,
                        boost::hash<UUID>>
         graceful_unmount_cleanup_callbacks_;
+    // Notified, with mounted_segments_mutex_, after a release finishes.
+    std::condition_variable graceful_unmount_released_cv_;
+    std::optional<uint64_t> initial_read_lease_ms_;
+    tl::expected<std::chrono::milliseconds, ErrorCode> GracefulLeaseHold(
+        uint64_t grace_period_ms);
+    tl::expected<void, ErrorCode> UnmountWithLease(
+        const UUID& segment_id, uint64_t grace_period_ms,
+        std::chrono::milliseconds lease_hold,
+        std::function<void(const UUID&)> cleanup_callback);
+    bool UnmountAllWithLease(
+        uint64_t grace_period_ms,
+        const tl::expected<std::chrono::milliseconds, ErrorCode>& hold,
+        std::function<void(const UUID&)> cleanup_callback = {});
+    bool WaitForGracefulUnmounts();
+    void AbandonGracefulUnmounts();
 
     /**
      * @brief Internal helper to unmount a segment by iterator.
@@ -1370,13 +1396,64 @@ class Client {
     tl::expected<void, ErrorCode> UnmountSegmentImpl(
         std::unordered_map<UUID, Segment, boost::hash<UUID>>::iterator it);
 
+    // Copy, move and SSD offload can receive a local pointer during unmount.
+    // Track each call from before the metadata RPC through its last use.
+    // This cannot fence inbound TCP writes or late TE completions after a
+    // timeout: TransferWrite and TransferWriteRange report TRANSFER_FAIL
+    // for both timeouts and completed failures.
+    class ReplicaTransferGuard {
+       public:
+        explicit ReplicaTransferGuard(Client& client);
+        ~ReplicaTransferGuard();
+        ReplicaTransferGuard(const ReplicaTransferGuard&) = delete;
+        ReplicaTransferGuard& operator=(const ReplicaTransferGuard&) = delete;
+
+       private:
+        Client& client_;
+        uint64_t id_;
+    };
+    // Protected by mounted_segments_mutex_. Only calls admitted through the
+    // removal confirmation can still receive a descriptor for the old segment.
+    uint64_t last_replica_transfer_{0};
+    std::set<uint64_t> active_replica_transfers_;
+
+    struct GracefulUnmountCheck {
+        UUID segment_id;
+        TimerScheduler::Clock::time_point give_up_at;
+        std::chrono::milliseconds lease_hold;
+        bool removed_by_master = false;
+        uint64_t last_transfer_at_removal{0};
+    };
+    // Protected by mounted_segments_mutex_. An earlier unmount may have
+    // a longer deadline than the grace requested by close().
+    struct GracefulRelease {
+        TimerScheduler::Clock::time_point deadline;
+        std::optional<GracefulUnmountCheck> stalled;
+    };
+    std::unordered_map<UUID, GracefulRelease, boost::hash<UUID>>
+        graceful_releases_;
+    // How often the client asks the master whether a gracefully unmounting
+    // segment is gone, which may be before its grace period ends.
+    static constexpr std::chrono::seconds kGracefulUnmountPollInterval{1};
+    // Past the grace period, how long polling continues before giving up.
+    static constexpr std::chrono::seconds kGracefulUnmountGiveUpDelay{40};
+    // Past grace + lease hold, how long GracefulUnmountAllAndWait waits.
+    static constexpr std::chrono::seconds kGracefulUnmountWaitSlack{3};
     void StartGracefulUnmountTimer(const UUID& segment_id,
-                                   uint64_t grace_period_ms);
-    void OnGracefulUnmountTimer(const UUID& segment_id, int retry_left);
-    bool WaitForGracefulUnmountDelay(std::chrono::milliseconds delay);
-    std::mutex graceful_unmount_timer_mutex_;
-    std::condition_variable graceful_unmount_timer_cv_;
-    bool graceful_unmount_timer_stopping_{false};
+                                   uint64_t grace_period_ms,
+                                   std::chrono::milliseconds lease_hold);
+    void OnGracefulUnmountTimer(const GracefulUnmountCheck& check);
+    bool MasterRemovedSegment(const UUID& segment_id);
+    // Unregisters the segment's MR, runs its cleanup callback, then drops it
+    // from gracefully_unmounting_segments_.
+    bool ReleaseGracefulUnmount(const UUID& segment_id);
+    // A status RPC may block. Keep it off the heartbeat and task schedulers.
+    // Start this scheduler only on the first graceful unmount.
+    TimerScheduler graceful_unmount_scheduler_{1};
+    DeadlineQueue<GracefulUnmountCheck> graceful_unmount_deadlines_{
+        graceful_unmount_scheduler_, [this](const GracefulUnmountCheck& check) {
+            OnGracefulUnmountTimer(check);
+        }};
 
     // Configuration
     const std::string local_hostname_;

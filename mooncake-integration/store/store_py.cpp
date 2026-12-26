@@ -809,10 +809,13 @@ class MooncakeStorePyWrapper {
 #ifdef MOONCAKE_STORE_COMPRESSION
     std::mutex kv_lifecycle_mutex_;
     size_t active_kv_operations_{};
+    size_t pending_kv_shutdowns_{};
 
     struct KvOperation {
         explicit KvOperation(MooncakeStorePyWrapper &owner) : owner_(owner) {
             std::lock_guard lock(owner.kv_lifecycle_mutex_);
+            if (owner.pending_kv_shutdowns_)
+                throw std::runtime_error("Store is closing");
             if (!owner.is_client_initialized())
                 throw std::runtime_error("Store not initialized");
             client = owner.store_;
@@ -827,10 +830,31 @@ class MooncakeStorePyWrapper {
         MooncakeStorePyWrapper &owner_;
         std::shared_ptr<PyClient> client;
     };
+
+    // Keeps new KV operations out while close() waits without the GIL. It
+    // cannot hold the mutex that long: a thread blocked on it keeps the GIL.
+    struct KvShutdown {
+        explicit KvShutdown(MooncakeStorePyWrapper &owner) : owner_(owner) {
+            std::lock_guard lock(owner.kv_lifecycle_mutex_);
+            if (owner.active_kv_operations_)
+                throw std::runtime_error("Store has active KV operations");
+            ++owner.pending_kv_shutdowns_;
+        }
+        KvShutdown(const KvShutdown &) = delete;
+        ~KvShutdown() {
+            std::lock_guard lock(owner_.kv_lifecycle_mutex_);
+            --owner_.pending_kv_shutdowns_;
+        }
+
+        MooncakeStorePyWrapper &owner_;
+    };
 #endif
 
     // Helper to initialize real client and register it
     std::shared_ptr<RealClient> init_real_client() {
+        if (real_client_ && real_client_->HasPendingGracefulClose()) {
+            return nullptr;
+        }
         auto &resource_tracker = ResourceTracker::getInstance();
         auto real_client = RealClient::create();
         use_dummy_client_ = false;
@@ -3506,6 +3530,9 @@ NB_MODULE(_store, m) {
                int client_http_port = DEFAULT_CLIENT_HTTP_PORT,
                bool enable_embedded_master = false) {
                 auto real_client = self.init_real_client();
+                if (!real_client)
+                    return static_cast<int>(
+                        ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
                 std::shared_ptr<mooncake::TransferEngine> transfer_engine =
                     nullptr;
                 if (!engine.is_none()) {
@@ -3541,6 +3568,9 @@ NB_MODULE(_store, m) {
             "setup",
             [](MooncakeStorePyWrapper &self, const py::dict &config_dict) {
                 auto real_client = self.init_real_client();
+                if (!real_client)
+                    return static_cast<int>(
+                        ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
 
                 // Convert py::dict to ConfigDict (all values as strings)
                 ConfigDict config;
@@ -3599,6 +3629,11 @@ NB_MODULE(_store, m) {
             [](MooncakeStorePyWrapper &self, size_t mem_pool_size,
                size_t local_buffer_size, const std::string &server_address,
                const std::string &ipc_socket_path) {
+                if (self.real_client_ &&
+                    self.real_client_->HasPendingGracefulClose()) {
+                    return static_cast<int>(
+                        ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+                }
                 auto &resource_tracker = ResourceTracker::getInstance();
                 self.use_dummy_client_ = true;
                 self.store_ = std::make_shared<DummyClient>();
@@ -3944,20 +3979,45 @@ NB_MODULE(_store, m) {
             "placeholder for the lowercase hex of a hash_len-byte hash.")
         .def(
             "close",
-            [](MooncakeStorePyWrapper &self) {
+            [](MooncakeStorePyWrapper &self, uint64_t grace_period_seconds) {
 #ifdef MOONCAKE_STORE_COMPRESSION
-                std::lock_guard lock(self.kv_lifecycle_mutex_);
-                if (self.active_kv_operations_)
-                    throw std::runtime_error("Store has active KV operations");
+                MooncakeStorePyWrapper::KvShutdown shutdown(self);
 #endif
-                int rc = self.store_ ? self.store_->tearDownAll() : 0;
-                self.store_.reset();
-                self.real_client_.reset();
-                self.use_dummy_client_ = false;
+                // Hold a strong reference across the GIL release. Another
+                // Python thread may close or reinitialize the wrapper.
+                const auto store = self.store_;
+                if (!store) return 0;
+                // A retry keeps the grace only if shutdown has already started.
+                if (self.real_client_ && grace_period_seconds > 0) {
+                    self.real_client_->set_shutdown_grace_period(
+                        grace_period_seconds);
+                } else if (grace_period_seconds > 0) {
+                    LOG(WARNING) << "close() ignores grace_period_seconds "
+                                    "on a dummy client";
+                }
+                int rc;
+                {
+                    std::optional<py::gil_scoped_release> release;
+                    if (self.real_client_) release.emplace();
+                    rc = store->tearDownAll();
+                }
+                // A graceful wait can fail while the client still owns live
+                // registrations. Keep it available for a subsequent close.
+                if (self.store_ == store &&
+                    !(rc && self.real_client_ &&
+                      self.real_client_->HasPendingGracefulClose())) {
+                    self.store_.reset();
+                    self.real_client_.reset();
+                    self.use_dummy_client_ = false;
+                }
                 return rc;
             },
-            "Close the store and clear the native client, including on "
-            "cleanup failure. A nonzero result is terminal, not retryable.")
+            py::arg("grace_period_seconds") = 0,
+            "Close the store. A rejected lease check leaves the client usable "
+            "and allows close(0). Once unmounts start, close waits for "
+            "removal, "
+            "read leases and local transfers. A failed wait retains buffers "
+            "for retry.")
         .def("health_check", &MooncakeStorePyWrapper::health_check,
              "Health check for store connectivity. "
              "Returns 0 if healthy, 1 if not initialized/closed, "

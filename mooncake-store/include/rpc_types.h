@@ -196,6 +196,8 @@ struct GetStorageConfigResponse {
     std::string fsdir;
     bool enable_disk_eviction;
     uint64_t quota_bytes;
+    // Missing on masters that predate lease-aware client shutdown.
+    struct_pack::compatible<uint64_t, 1> read_lease_ttl_ms;
 
     GetStorageConfigResponse() : enable_disk_eviction(true), quota_bytes(0) {}
     GetStorageConfigResponse(const std::string& fsdir_param,
@@ -204,7 +206,8 @@ struct GetStorageConfigResponse {
           enable_disk_eviction(enable_eviction),
           quota_bytes(quota) {}
 };
-YLT_REFL(GetStorageConfigResponse, fsdir, enable_disk_eviction, quota_bytes);
+YLT_REFL(GetStorageConfigResponse, fsdir, enable_disk_eviction, quota_bytes,
+         read_lease_ttl_ms);
 
 struct NoFSegmentOwnerInfo {
     UUID segment_id;

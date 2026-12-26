@@ -9095,15 +9095,12 @@ tl::expected<std::string, ErrorCode> MasterService::GetFsdir() const {
 
 tl::expected<GetStorageConfigResponse, ErrorCode>
 MasterService::GetStorageConfig() const {
-    if (root_fs_dir_.empty() || cluster_id_.empty()) {
-        LOG(INFO)
-            << "Storage root directory or cluster ID is not set. persisting "
-               "data is disabled.";
-        return GetStorageConfigResponse("", enable_disk_eviction_,
-                                        quota_bytes_);
-    }
-    std::string fsdir = root_fs_dir_ + "/" + cluster_id_;
-    return GetStorageConfigResponse(fsdir, enable_disk_eviction_, quota_bytes_);
+    auto fsdir = GetFsdir();
+    if (!fsdir) return tl::make_unexpected(fsdir.error());
+    GetStorageConfigResponse config(*fsdir, enable_disk_eviction_,
+                                    quota_bytes_);
+    config.read_lease_ttl_ms = default_kv_lease_ttl_;
+    return config;
 }
 
 void MasterService::RegisterLocalSsdClient(const UUID& client_id,

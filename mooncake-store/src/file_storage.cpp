@@ -1015,6 +1015,7 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
     bool stored_any = false;
     for (const auto& task : offloading_objects) {
         if (!task.managed_weight) continue;
+        Client::ReplicaTransferGuard transfer(*client_);
         std::unordered_map<std::string, std::vector<Slice>> sources;
         auto queried =
             BatchQuerySegmentSlices({task.key}, task.tenant_id, sources);
@@ -1187,6 +1188,8 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
             return false;
         }
         try {
+            // Host slices still point into the segment during BatchOffload.
+            Client::ReplicaTransferGuard transfer(*client_);
             std::unordered_map<std::string, std::vector<Slice>> batch_object;
             std::unordered_map<std::string, std::vector<std::string>>
                 storage_keys_by_tenant;
@@ -2568,6 +2571,7 @@ tl::expected<void, ErrorCode> FileStorage::BatchLoadSpans(
 tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
     const std::vector<std::string>& keys, const std::string& tenant_id,
     std::unordered_map<std::string, std::vector<Slice>>& batched_slices) {
+    // Callers hold ReplicaTransferGuard until all local slice reads finish.
     // The offload task's refcount already pins the source replica; a read
     // lease would keep the object unevictable for a full TTL after offload.
     auto batched_query_results = client_->BatchQueryReadOnly(keys, tenant_id);

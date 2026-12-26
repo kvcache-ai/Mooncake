@@ -1509,6 +1509,7 @@ mooncake_client \
 | `--start_offload_rpc_server` | `true` | Start the offload RPC server for dummy clients |
 | `--enable_http_server` | `false` | Enable client-side `/health`, `/metrics`, `/metrics/summary`, and `/version` endpoints |
 | `--http_port` | `9300` | Client-side HTTP endpoint port |
+| `--shutdown_grace_seconds` | `0` | On signal-driven shutdown, request a graceful unmount and continue serving reads and moves. Requires a master reporting its read lease. Allow time for the configured lease after removal, polling and teardown before Kubernetes terminates the process. Zero requests no new grace period. Values above 31,536,000 seconds are capped at 365 days. |
 
 The real client queues shared-memory registration connections while serving
 another client. It reads `MOONCAKE_UDS_LISTEN_BACKLOG` to configure its UDS

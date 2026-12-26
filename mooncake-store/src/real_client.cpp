@@ -874,7 +874,17 @@ void ResourceTracker::registerInstance(
     instances_.push_back(instance);
 }
 
+bool ResourceTracker::cleanupInstance(PyClient &client) {
+    // Process exit has no caller to retry a failed graceful close.
+    if (auto *real = dynamic_cast<RealClient *>(&client)) {
+        return real->TearDownResources(/*final_release=*/true).has_value();
+    }
+    return client.tearDownAll() == 0;
+}
+
 void ResourceTracker::cleanupAllResources() {
+    // A concurrent signal must wait for atexit cleanup before re-raising.
+    MutexLocker locker(&mutex_);
     // Ensure this runs only once
     bool expected = false;
     if (!cleaned_.compare_exchange_strong(expected, true,
@@ -882,12 +892,12 @@ void ResourceTracker::cleanupAllResources() {
         return;
     }
 
-    MutexLocker locker(&mutex_);
-
     for (auto &wp : instances_) {
         if (auto sp = wp.lock()) {
             LOG(INFO) << "Cleaning up DistributedObjectStore instance";
-            sp->tearDownAll();
+            if (!cleanupInstance(*sp)) {
+                LOG(ERROR) << "Store shutdown failed during process exit";
+            }
         }
     }
 }
@@ -985,7 +995,7 @@ RealClient::~RealClient() {
     // All close paths share the same ordered teardown owner.
     // A destructor cannot propagate errors, but a teardown failure (e.g.
     // unconfirmed NoF cleanup) must still leave a trace.
-    if (!tearDownAll_internal()) {
+    if (!TearDownResources(/*final_release=*/true)) {
         LOG(ERROR) << "RealClient teardown completed with cleanup failures; "
                       "some buffers must stay mapped until process exit";
     }
@@ -1080,11 +1090,17 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     bool enable_client_http_server, int client_http_port,
     bool enable_embedded_master, bool enable_ssd_prefetch,
     int64_t ssd_prefetch_cooldown_sec, int64_t ssd_prefetch_dedup_ttl_sec) {
-    // Re-entry guard (mirrors initAll_internal): a second setup would
-    // overwrite client_ and skip the first instance's ordered cleanup.
-    if (client_) {
-        LOG(ERROR) << "Client is already initialized";
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    // A second setup must not overwrite a live client or reuse records
+    // quarantined by terminal process cleanup.
+    {
+        std::shared_lock lock(teardown_mutex_);
+        if (segment_memory_quarantined_) {
+            return tl::unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        }
+        if (client_) {
+            LOG(ERROR) << "Client is already initialized";
+            return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        }
     }
     constexpr int64_t max_prefetch_seconds =
         std::numeric_limits<int64_t>::max() / 1000;
@@ -1129,6 +1145,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     // Reset the teardown latch so this instance can be torn down again.
     closed_.store(false, std::memory_order_release);
     offload_rpc_drain_ = RpcDrainGuard{};
+    mount_drain_ = RpcDrainGuard{};
     storage_shutdown_error_ = ErrorCode::OK;
 
     this->protocol = protocol;
@@ -1630,8 +1647,8 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
 
             auto pinned_region =
                 TryPinStoreSegment(ptr, mapped_size, this->protocol, "setup");
-            auto mount_result =
-                client_->MountSegment(ptr, mount_size, protocol, seg_location);
+            auto mount_result = client_->MountSegmentAndGetId(
+                ptr, mount_size, protocol, seg_location);
             if (!mount_result.has_value()) {
                 if (!ReleasePinnedRegionForFree(pinned_region,
                                                 "Store setup segment")) {
@@ -1646,6 +1663,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                     std::move(pinned_region));
             }
             if (egm_config.enabled) {
+                egm_segment_ids_.emplace(ptr, *mount_result);
                 egm_node_sizes[egm_node_index] -= segment_size;
                 if (egm_node_sizes[egm_node_index] == 0) ++egm_node_index;
             }
@@ -1873,6 +1891,7 @@ inline std::optional<int> get_config_int(const ConfigDict &config,
     }
     return *parsed_value;
 }
+
 }  // namespace
 
 tl::expected<void, ErrorCode> RealClient::setup_internal(
@@ -2025,13 +2044,96 @@ int RealClient::initAll(const std::string &protocol_,
         initAll_internal(protocol_, device_name, mount_segment_size));
 }
 
+int RealClient::RunStandaloneRpcServer(
+    std::unique_ptr<coro_rpc::coro_rpc_server> server) {
+    std::unique_lock lock(teardown_mutex_);
+    if (closed_.load() || !client_ || main_rpc_server_) return -1;
+    main_rpc_server_ = std::move(server);
+    auto stopped = main_rpc_server_->async_start();
+    if (stopped.hasResult()) {
+        LOG(ERROR) << "Failed to start the main client RPC listener: "
+                   << stopped.result().value();
+        main_rpc_server_.reset();
+        return -1;
+    }
+    lock.unlock();
+    std::move(stopped).get();
+    // A signal thread can still be finishing teardown after stop unblocks us.
+    lock.lock();
+    return closed_.load() ? 0 : -1;
+}
+
+bool RealClient::HasPendingGracefulClose() {
+    std::shared_lock lock(teardown_mutex_);
+    return graceful_close_pending_;
+}
+
 tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
+    return TearDownResources(/*final_release=*/false);
+}
+
+tl::expected<void, ErrorCode> RealClient::TearDownResources(
+    bool final_release) {
     std::lock_guard teardown_lock(teardown_mutex_);
-    // Serialize complete cleanup, including retries after a failed unregister.
+    if (segment_memory_quarantined_) {
+        // The tracker and destructor can both run. An empty client_ after
+        // terminal teardown is no confirmation that the segments are safe.
+        return tl::unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    const uint64_t grace_period_ms = shutdown_grace_period_ms_.exchange(0);
+    const bool retrying = closed_.load(std::memory_order_acquire);
+    tl::expected<std::chrono::milliseconds, ErrorCode> hold =
+        std::chrono::milliseconds::zero();
+    if (client_ && grace_period_ms) {
+        hold = client_->GracefulLeaseHold(grace_period_ms);
+        if (!hold && !final_release && !retrying) {
+            std::lock_guard lock(client_->mounted_segments_mutex_);
+            if (!client_->mounted_segments_.empty()) {
+                // No request was sent. Leave the client usable and let the
+                // caller retry with grace or explicitly close immediately.
+                graceful_close_pending_ = true;
+                return tl::unexpected(hold.error());
+            }
+        }
+    }
+
     closed_.store(true, std::memory_order_release);
+    while (!mount_drain_.drain_for(std::chrono::seconds(30))) {
+        LOG(WARNING) << "Waiting for in-flight segment changes during teardown";
+    }
+
+    const bool release_safe =
+        !client_ ||
+        (grace_period_ms ? client_->UnmountAllWithLease(grace_period_ms, hold)
+                         : client_->WaitForGracefulUnmounts());
+    graceful_close_pending_ = !release_safe && !final_release;
+    if (graceful_close_pending_) {
+        // A racing mount can finish after a rejected preflight. Even on
+        // retry, preserve grace only once a request may have reached master.
+        if (grace_period_ms) {
+            std::lock_guard lock(client_->mounted_segments_mutex_);
+            graceful_unmount_submitted_ |=
+                hold.has_value() ||
+                !client_->gracefully_unmounting_segments_.empty();
+            if (graceful_unmount_submitted_) {
+                shutdown_grace_period_ms_.store(grace_period_ms);
+            }
+        }
+        return tl::unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+
+    graceful_unmount_submitted_ = false;
+
     // Stop new offload work before draining any pool it can submit to.
     while (!offload_rpc_drain_.drain_for(std::chrono::seconds(30))) {
         LOG(WARNING) << "Waiting for in-flight offload RPCs during teardown";
+    }
+
+    // The main listener also exposes non-offload handlers using client_.
+    // Stop its workers before resetting any of their dependencies.
+    if (main_rpc_server_) {
+        main_rpc_server_->stop();
+        main_rpc_server_.reset();
     }
 
     // Drain the prefetch pool before any resource release below. Pool jobs
@@ -2064,13 +2166,28 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
         if (!result) storage_shutdown_error_ = result.error();
     }
 
-    ErrorCode cleanup_error = storage_shutdown_error_;
+    ErrorCode cleanup_error = release_safe
+                                  ? storage_shutdown_error_
+                                  : ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
     if (client_) {
+        if (!release_safe) {
+            // Detach callbacks capturing this RealClient even if another
+            // owner keeps Client alive after teardown.
+            client_->AbandonGracefulUnmounts();
+        }
         if (!egm_segment_ptrs_.empty()) {
             for (auto it = egm_segment_ptrs_.rbegin();
                  it != egm_segment_ptrs_.rend(); ++it) {
                 auto &owner = *it;
                 if (!owner) continue;
+                if (!release_safe) {
+                    (void)owner.release();
+                    continue;
+                }
+                if (grace_period_ms &&
+                    egm_segment_ids_.contains(owner->base())) {
+                    continue;
+                }
                 auto result =
                     client_->UnmountSegment(owner->base(), owner->length());
                 if (!result) {
@@ -2135,12 +2252,31 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
         }
     }
     egm_segment_ptrs_.clear();
-    ReleaseAllMountedSegmentRecords();
-    ReleaseAllAllocatedSegmentRecords();
+    egm_segment_ids_.clear();
+    if (release_safe) {
+        ReleaseAllMountedSegmentRecords();
+        ReleaseAllAllocatedSegmentRecords();
+    } else {
+        // Last owner destroyed after an unconfirmed removal or failed
+        // deregistration. Quarantine the backing until process exit.
+        LOG(ERROR) << "Retaining segment memory after failed graceful close";
+        segment_memory_quarantined_ = true;
+        setup_segment_memory_must_leak_ = true;
+        for (auto &ptr : ascend_segment_ptrs_) ptr.release();
+        for (auto &ptr : ub_segment_ptrs_) ptr.release();
+#ifdef USE_VRAM_SEGMENT
+        for (auto &ptr : vram_segment_ptrs_) ptr.release();
+#endif
+#if defined(USE_SUNRISE)
+        for (auto &ptr : sunrise_segment_ptrs_) ptr.release();
+#endif
+    }
     client_buffer_allocator_.reset();
     port_binder_.reset();
-    const bool setup_segments_safe_to_free = ReleasePinnedRegionsForFree(
-        setup_segment_pinned_regions_, "Store setup segment");
+    const bool setup_segments_safe_to_free =
+        release_safe &&
+        ReleasePinnedRegionsForFree(setup_segment_pinned_regions_,
+                                    "Store setup segment");
     if (!setup_segments_safe_to_free || setup_segment_memory_must_leak_) {
         for (auto &ptr : hugepage_segment_ptrs_) ptr.release();
         for (auto &ptr : segment_ptrs_) ptr.release();
@@ -2296,10 +2432,24 @@ ErrorCode RealClient::RetryQuarantinedShmsLocked() {
 
 int RealClient::tearDownAll() { return to_py_ret(tearDownAll_internal()); }
 
+void RealClient::set_shutdown_grace_period(uint64_t seconds) {
+    const auto grace = TimerScheduler::ClampSeconds(seconds);
+    if (static_cast<uint64_t>(grace.count() / 1000) != seconds) {
+        LOG(WARNING) << "Clamped shutdown grace period to " << grace.count()
+                     << " ms";
+    }
+    shutdown_grace_period_ms_.store(grace.count());
+}
+
 int RealClient::mountSegment(const std::string &path, size_t offset,
                              size_t size, const std::string &protocol,
                              const std::string &location,
                              std::vector<std::string> &out_segment_ids) {
+    RpcDrainGuard::ScopedCall mounting(mount_drain_);
+    if (!mounting.ok()) {
+        LOG(ERROR) << "Client is closing";
+        return -1;
+    }
     if (!client_) {
         LOG(ERROR) << "Client not initialized";
         return -1;
@@ -2466,12 +2616,18 @@ void RealClient::ReleaseAllAllocatedSegmentRecords() {
 
 int RealClient::unmountSegment(const std::vector<std::string> &segment_ids,
                                uint64_t grace_period_seconds) {
+    RpcDrainGuard::ScopedCall unmounting(mount_drain_);
+    if (!unmounting.ok()) {
+        LOG(ERROR) << "Client is closing";
+        return -1;
+    }
     if (!client_) {
         LOG(ERROR) << "Client not initialized";
         return -1;
     }
 
-    uint64_t grace_period_ms = grace_period_seconds * 1000;
+    const uint64_t grace_period_ms =
+        TimerScheduler::ClampSeconds(grace_period_seconds).count();
     int first_error = 0;
     struct SegmentToUnmount {
         std::string segment_id;
@@ -2525,9 +2681,7 @@ int RealClient::unmountSegment(const std::vector<std::string> &segment_ids,
             continue;  // Don't release local resources on failure
         }
 
-        // For immediate unmount, clean up local mmap/fd right away.
-        // For graceful unmount, local mmap/fd is kept until the segment
-        // is actually removed or the client destructor runs.
+        // Graceful unmount releases the mapping in its completion callback.
         if (grace_period_ms == 0) {
             std::lock_guard<std::mutex> lock(mounted_segment_records_mutex_);
             auto it = mounted_segment_records_.find(entry.segment_id);
@@ -2551,6 +2705,11 @@ int RealClient::mountSegment(void *buffer, size_t size,
                              const std::string &protocol,
                              const std::string &location,
                              std::vector<std::string> &out_segment_ids) {
+    RpcDrainGuard::ScopedCall mounting(mount_drain_);
+    if (!mounting.ok()) {
+        LOG(ERROR) << "Client is closing";
+        return -1;
+    }
     if (!client_) {
         LOG(ERROR) << "Client not initialized";
         return -1;
@@ -2602,6 +2761,11 @@ int RealClient::mountSegment(void *buffer, size_t size,
 int RealClient::allocateAndMountSegment(
     size_t size, const std::string &protocol, const std::string &location,
     std::vector<std::string> &out_segment_ids, size_t *out_allocated_size) {
+    RpcDrainGuard::ScopedCall mounting(mount_drain_);
+    if (!mounting.ok()) {
+        LOG(ERROR) << "Client is closing";
+        return -1;
+    }
     if (!client_) {
         LOG(ERROR) << "Client not initialized";
         return -1;
@@ -2692,12 +2856,18 @@ int RealClient::allocateAndMountSegment(
 int RealClient::unmountAndFreeSegment(
     const std::vector<std::string> &segment_ids,
     uint64_t grace_period_seconds) {
+    RpcDrainGuard::ScopedCall unmounting(mount_drain_);
+    if (!unmounting.ok()) {
+        LOG(ERROR) << "Client is closing";
+        return -1;
+    }
     if (!client_) {
         LOG(ERROR) << "Client not initialized";
         return -1;
     }
 
-    uint64_t grace_period_ms = grace_period_seconds * 1000;
+    const uint64_t grace_period_ms =
+        TimerScheduler::ClampSeconds(grace_period_seconds).count();
     int first_error = 0;
     struct SegmentToUnmount {
         std::string segment_id;
@@ -11326,7 +11496,9 @@ RealClient::restore_offload_objects(
         }
         local_inflight =
             std::make_unique<RpcDrainGuard::ScopedCall>(offload_rpc_drain_);
-        if (!local_inflight->ok() || closed_.load(std::memory_order_acquire)) {
+        // Like the offload RPCs, stay available while close() waits out its
+        // grace period. Teardown closes the drain before stopping storage.
+        if (!local_inflight->ok()) {
             return tl::unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
         }
         auto result = value_offsets != nullptr

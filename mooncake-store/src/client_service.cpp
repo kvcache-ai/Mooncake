@@ -618,11 +618,7 @@ Client::~Client() {
         leader_monitor_thread_.join();
     }
 
-    {
-        std::lock_guard<std::mutex> lock(graceful_unmount_timer_mutex_);
-        graceful_unmount_timer_stopping_ = true;
-    }
-    graceful_unmount_timer_cv_.notify_all();
+    graceful_unmount_scheduler_.Stop();
 
     // Stop queued timer/task callbacks before tearing down segment state.
     task_running_ = false;
@@ -634,25 +630,18 @@ Client::~Client() {
 
     // Make copies to avoid modifying while iterating
     std::vector<Segment> mounted_segments_copy;
-    std::vector<Segment> gracefully_unmounting_segments_copy;
-    std::vector<std::pair<UUID, std::function<void(const UUID&)>>>
-        graceful_cleanup_callbacks;
     {
         std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
         mounted_segments_copy.reserve(mounted_segments_.size());
         for (auto& entry : mounted_segments_) {
             mounted_segments_copy.emplace_back(entry.second);
         }
-        for (auto& entry : gracefully_unmounting_segments_) {
-            gracefully_unmounting_segments_copy.emplace_back(entry.second);
+        // A failed graceful wait is not permission to revoke a live reader's
+        // registration or run a backing-memory release callback.
+        for (const auto& [id, _] : gracefully_unmounting_segments_) {
+            LOG(ERROR) << "action=retain_unconfirmed_segment, segment_id="
+                       << UuidToString(id);
         }
-        graceful_cleanup_callbacks.reserve(
-            graceful_unmount_cleanup_callbacks_.size());
-        for (auto& entry : graceful_unmount_cleanup_callbacks_) {
-            graceful_cleanup_callbacks.emplace_back(entry.first,
-                                                    std::move(entry.second));
-        }
-        graceful_unmount_cleanup_callbacks_.clear();
     }
 
     // Unmount mounted segments: notify master + local cleanup
@@ -665,27 +654,11 @@ Client::~Client() {
         }
     }
 
-    // Unregister gracefully unmounting segments: master already has timer
-    for (auto& segment : gracefully_unmounting_segments_copy) {
-        int rc = transfer_engine_->unregisterLocalMemory(
-            reinterpret_cast<void*>(segment.base));
-        if (rc != 0 && rc != ERR_ADDRESS_NOT_REGISTERED) {
-            LOG(ERROR) << "Failed to unregister transfer buffer in destructor: "
-                       << rc;
-        }
-    }
-
-    // Clear any remaining segments
     {
-        std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
+        std::lock_guard lock(mounted_segments_mutex_);
         mounted_segments_.clear();
         gracefully_unmounting_segments_.clear();
-    }
-
-    for (auto& entry : graceful_cleanup_callbacks) {
-        if (entry.second) {
-            entry.second(entry.first);
-        }
+        graceful_unmount_cleanup_callbacks_.clear();
     }
 
     // Stop hot cache handler before unregistering/freeing its backing memory.
@@ -1484,6 +1457,9 @@ Client::CreateWithError(const std::string& local_hostname,
         }
     } else {
         auto config = config_response.value();
+        if (config.read_lease_ttl_ms) {
+            client->initial_read_lease_ms_ = *config.read_lease_ttl_ms;
+        }
         if (config.fsdir.empty()) {
             LOG(INFO)
                 << "Storage root directory is not set. persisting data is "
@@ -4738,6 +4714,42 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
 tl::expected<void, ErrorCode> Client::UnmountSegmentById(
     const UUID& segment_id, uint64_t grace_period_ms,
     std::function<void(const UUID&)> cleanup_callback) {
+    auto hold = GracefulLeaseHold(grace_period_ms);
+    if (!hold) return tl::unexpected(hold.error());
+    return UnmountWithLease(segment_id, grace_period_ms, *hold,
+                            std::move(cleanup_callback));
+}
+
+tl::expected<std::chrono::milliseconds, ErrorCode> Client::GracefulLeaseHold(
+    uint64_t grace_period_ms) {
+    if (!grace_period_ms) return std::chrono::milliseconds::zero();
+    if (!initial_read_lease_ms_) {
+        LOG(ERROR)
+            << "Graceful unmount requires a master advertising the read lease";
+        return tl::unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    const auto config = master_client_.GetStorageConfig();
+    if (!config) return tl::unexpected(config.error());
+    if (!config->read_lease_ttl_ms) {
+        return tl::unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    const auto max_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        TimerScheduler::Clock::time_point::max() -
+        TimerScheduler::Clock::now() - kGracefulUnmountGiveUpDelay -
+        kGracefulUnmountWaitSlack);
+    const auto ttl =
+        std::max<uint64_t>(*initial_read_lease_ms_, *config->read_lease_ttl_ms);
+    if (ttl > static_cast<uint64_t>(max_ms.count()) ||
+        grace_period_ms > static_cast<uint64_t>(max_ms.count()) - ttl) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    return std::chrono::milliseconds(ttl);
+}
+
+tl::expected<void, ErrorCode> Client::UnmountWithLease(
+    const UUID& segment_id, uint64_t grace_period_ms,
+    std::chrono::milliseconds lease_hold,
+    std::function<void(const UUID&)> cleanup_callback) {
     std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
     auto segment = mounted_segments_.find(segment_id);
     if (segment == mounted_segments_.end()) {
@@ -4764,99 +4776,223 @@ tl::expected<void, ErrorCode> Client::UnmountSegmentById(
             std::move(cleanup_callback);
     }
     mounted_segments_.erase(segment);
-    StartGracefulUnmountTimer(segment_id, grace_period_ms);
+    StartGracefulUnmountTimer(segment_id, grace_period_ms, lease_hold);
     return {};
 }
 
-bool Client::WaitForGracefulUnmountDelay(std::chrono::milliseconds delay) {
-    std::unique_lock<std::mutex> lock(graceful_unmount_timer_mutex_);
-    return graceful_unmount_timer_cv_.wait_for(
-        lock, delay, [this]() { return graceful_unmount_timer_stopping_; });
+bool Client::GracefulUnmountAllAndWait(
+    uint64_t grace_period_ms,
+    std::function<void(const UUID&)> cleanup_callback) {
+    return UnmountAllWithLease(grace_period_ms,
+                               GracefulLeaseHold(grace_period_ms),
+                               std::move(cleanup_callback));
+}
+
+bool Client::UnmountAllWithLease(
+    uint64_t grace_period_ms,
+    const tl::expected<std::chrono::milliseconds, ErrorCode>& hold,
+    std::function<void(const UUID&)> cleanup_callback) {
+    std::vector<UUID> segment_ids;
+    {
+        std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
+        for (const auto& [id, segment] : mounted_segments_) {
+            segment_ids.push_back(id);
+        }
+    }
+    if (segment_ids.empty()) return WaitForGracefulUnmounts();
+    if (!hold) {
+        LOG(ERROR) << "action=graceful_unmount_config_failed, error="
+                   << toString(hold.error());
+        return false;
+    }
+    bool all_accepted = true;
+    for (const auto& id : segment_ids) {
+        auto result =
+            UnmountWithLease(id, grace_period_ms, *hold, cleanup_callback);
+        if (!result) {
+            all_accepted = false;
+            LOG(WARNING) << "Graceful unmount failed for segment "
+                         << UuidToString(id) << ": "
+                         << toString(result.error());
+        }
+    }
+
+    return WaitForGracefulUnmounts() && all_accepted;
+}
+
+void Client::AbandonGracefulUnmounts() {
+    graceful_unmount_scheduler_.Stop();
+    decltype(mounted_segments_) unconfirmed;
+    {
+        std::lock_guard lock(mounted_segments_mutex_);
+        graceful_unmount_cleanup_callbacks_.clear();
+        unconfirmed.swap(mounted_segments_);
+    }
+    // A lost reply can leave an accepted unmount in the mounted map.
+    // Stop advertising it without revoking a potentially live registration.
+    for (const auto& [id, _] : unconfirmed) {
+        if (auto result = master_client_.UnmountSegment(id); !result) {
+            LOG(ERROR) << "action=retire_unconfirmed_segment, segment_id="
+                       << UuidToString(id)
+                       << ", error=" << toString(result.error());
+        }
+    }
+}
+
+bool Client::WaitForGracefulUnmounts() {
+    std::unique_lock lock(mounted_segments_mutex_);
+    const auto now = TimerScheduler::Clock::now();
+    for (auto& [_, release] : graceful_releases_) {
+        // A later close retries a stalled poll or deregistration exactly
+        // once per call. Never skip the lease after a late confirmation.
+        if (release.stalled) {
+            auto& check = *release.stalled;
+            check.give_up_at = now + kGracefulUnmountGiveUpDelay;
+            release.deadline = check.give_up_at + kGracefulUnmountWaitSlack;
+            graceful_unmount_deadlines_.Schedule(check, now);
+            release.stalled.reset();
+        }
+        release.deadline =
+            std::max(release.deadline, now + kGracefulUnmountWaitSlack);
+    }
+    while (!graceful_releases_.empty()) {
+        const auto next = std::min_element(
+            graceful_releases_.begin(), graceful_releases_.end(),
+            [](const auto& lhs, const auto& rhs) {
+                return lhs.second.deadline < rhs.second.deadline;
+            });
+        const auto deadline = next->second.deadline;
+        if (TimerScheduler::Clock::now() >= deadline) {
+            LOG(ERROR) << "action=graceful_unmount_timeout, segment_id="
+                       << UuidToString(next->first);
+            return false;
+        }
+        graceful_unmount_released_cv_.wait_until(lock, deadline);
+    }
+    return true;
 }
 
 void Client::StartGracefulUnmountTimer(const UUID& segment_id,
-                                       uint64_t grace_period_ms) {
-    auto delay =
-        std::chrono::milliseconds(grace_period_ms) + std::chrono::seconds(10);
-    task_thread_pool_.enqueue([this, segment_id, delay]() {
-        if (this->WaitForGracefulUnmountDelay(delay)) {
-            return;
-        }
-        this->OnGracefulUnmountTimer(segment_id, /*retry_left=*/3);
-    });
+                                       uint64_t grace_period_ms,
+                                       std::chrono::milliseconds lease_hold) {
+    const auto now = TimerScheduler::Clock::now();
+    const auto grace_end = now + std::chrono::milliseconds(grace_period_ms);
+    graceful_releases_[segment_id].deadline =
+        grace_end + lease_hold + kGracefulUnmountWaitSlack;
+    graceful_unmount_deadlines_.Schedule(
+        GracefulUnmountCheck{
+            segment_id, grace_end + kGracefulUnmountGiveUpDelay, lease_hold},
+        now + kGracefulUnmountPollInterval);
+    graceful_unmount_scheduler_.Start();
 }
 
-void Client::OnGracefulUnmountTimer(const UUID& segment_id, int retry_left) {
-    // Query master to confirm the segment has been removed
+void Client::OnGracefulUnmountTimer(const GracefulUnmountCheck& check) {
+    using Clock = TimerScheduler::Clock;
+    if (check.removed_by_master) {
+        bool in_use;
+        {
+            std::lock_guard lock(mounted_segments_mutex_);
+            in_use = !active_replica_transfers_.empty() &&
+                     *active_replica_transfers_.begin() <=
+                         check.last_transfer_at_removal;
+        }
+        if (in_use) {
+            // Local copies are independent of remote read leases. Do not
+            // spend the deregistration retry budget while a copy is live.
+            auto retry = check;
+            retry.give_up_at = Clock::now() + kGracefulUnmountGiveUpDelay;
+            graceful_unmount_deadlines_.Schedule(
+                retry, Clock::now() + kGracefulUnmountPollInterval);
+            return;
+        }
+        if (ReleaseGracefulUnmount(check.segment_id)) return;
+    } else if (MasterRemovedSegment(check.segment_id)) {
+        const auto now = Clock::now();
+        // A slow confirmation must not spend any of the read lease.
+        const auto release_at = now + check.lease_hold;
+        uint64_t last_transfer;
+        {
+            std::lock_guard lock(mounted_segments_mutex_);
+            last_transfer = last_replica_transfer_;
+            graceful_releases_[check.segment_id].deadline =
+                release_at + kGracefulUnmountWaitSlack;
+        }
+        graceful_unmount_released_cv_.notify_all();
+        graceful_unmount_deadlines_.Schedule(
+            GracefulUnmountCheck{check.segment_id,
+                                 release_at + kGracefulUnmountGiveUpDelay,
+                                 check.lease_hold, true, last_transfer},
+            release_at);
+        return;
+    }
+    const auto now = Clock::now();
+    if (now < check.give_up_at) {
+        graceful_unmount_deadlines_.Schedule(
+            check, now + kGracefulUnmountPollInterval);
+        return;
+    }
+    {
+        std::lock_guard lock(mounted_segments_mutex_);
+        auto& release = graceful_releases_.at(check.segment_id);
+        release.stalled = check;
+        release.deadline = now;
+    }
+    graceful_unmount_released_cv_.notify_all();
+    LOG(WARNING) << "Graceful unmount cleanup timeout for segment "
+                 << UuidToString(check.segment_id);
+}
+
+bool Client::MasterRemovedSegment(const UUID& segment_id) {
+    auto status = master_client_.QuerySegmentStatusById(segment_id);
+    if (status) {
+        return status.value() == SegmentStatus::UNDEFINED;
+    }
+    if (status.error() == ErrorCode::SEGMENT_NOT_FOUND) {
+        return true;
+    }
+    LOG(WARNING) << "Failed to query graceful unmount segment status: "
+                 << toString(status.error());
+    return false;
+}
+
+bool Client::ReleaseGracefulUnmount(const UUID& segment_id) {
+    std::function<void(const UUID&)> cleanup_callback;
     {
         std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
         auto it = gracefully_unmounting_segments_.find(segment_id);
         if (it == gracefully_unmounting_segments_.end()) {
-            // Already cleaned up (e.g. by destructor)
-            return;
+            return true;
+        }
+        if (gather_service_)
+            gather_service_->removeSource(
+                reinterpret_cast<void*>(it->second.base));
+        int rc = transfer_engine_->unregisterLocalMemory(
+            reinterpret_cast<void*>(it->second.base));
+        if (rc != 0 && rc != ERR_ADDRESS_NOT_REGISTERED) {
+            // Retry without releasing the backing.
+            LOG(ERROR) << "Failed to unregister TE MR for graceful unmount"
+                       << ", segment_id=" << UuidToString(segment_id)
+                       << ", error=" << rc;
+            return false;
+        }
+        auto callback_it = graceful_unmount_cleanup_callbacks_.find(segment_id);
+        if (callback_it != graceful_unmount_cleanup_callbacks_.end()) {
+            cleanup_callback = std::move(callback_it->second);
+            graceful_unmount_cleanup_callbacks_.erase(callback_it);
         }
     }
-
-    auto status = master_client_.QuerySegmentStatusById(segment_id);
-    bool removed = false;
-    if (!status) {
-        if (status.error() == ErrorCode::SEGMENT_NOT_FOUND) {
-            removed = true;
-        } else {
-            LOG(WARNING) << "Failed to query graceful unmount segment status: "
-                         << toString(status.error());
-        }
-    } else if (status.value() == SegmentStatus::UNDEFINED) {
-        removed = true;
+    if (cleanup_callback) {
+        cleanup_callback(segment_id);
     }
-
-    if (removed) {
-        std::function<void(const UUID&)> cleanup_callback;
-        {
-            std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
-            auto it = gracefully_unmounting_segments_.find(segment_id);
-            if (it != gracefully_unmounting_segments_.end()) {
-                if (gather_service_)
-                    gather_service_->removeSource(
-                        reinterpret_cast<void*>(it->second.base));
-                int rc = transfer_engine_->unregisterLocalMemory(
-                    reinterpret_cast<void*>(it->second.base));
-                if (rc != 0 && rc != ERR_ADDRESS_NOT_REGISTERED) {
-                    LOG(ERROR)
-                        << "Failed to unregister TE MR for graceful unmount: "
-                        << rc;
-                }
-                gracefully_unmounting_segments_.erase(it);
-            }
-            auto callback_it =
-                graceful_unmount_cleanup_callbacks_.find(segment_id);
-            if (callback_it != graceful_unmount_cleanup_callbacks_.end()) {
-                cleanup_callback = std::move(callback_it->second);
-                graceful_unmount_cleanup_callbacks_.erase(callback_it);
-            }
-        }
-        if (cleanup_callback) {
-            cleanup_callback(segment_id);
-        }
-        return;
+    // Erase only after the callback, so a waiter that sees the segment gone
+    // also sees what its callback did.
+    {
+        std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
+        gracefully_unmounting_segments_.erase(segment_id);
+        graceful_releases_.erase(segment_id);
     }
-
-    if (retry_left > 0) {
-        try {
-            task_thread_pool_.enqueue([this, segment_id, retry_left]() {
-                if (this->WaitForGracefulUnmountDelay(
-                        std::chrono::seconds(10))) {
-                    return;
-                }
-                this->OnGracefulUnmountTimer(segment_id, retry_left - 1);
-            });
-        } catch (const std::runtime_error& e) {
-            VLOG(1) << "Skip graceful unmount retry enqueue: " << e.what();
-        }
-    } else {
-        LOG(WARNING) << "Graceful unmount cleanup timeout for segment "
-                     << UuidToString(segment_id);
-    }
+    graceful_unmount_released_cv_.notify_all();
+    return true;
 }
 
 std::function<tl::expected<void, ErrorCode>()> Client::WeightMemoryRelease(
@@ -5212,6 +5348,18 @@ bool Client::IsTaskCancellationRequested(const UUID* task_id) {
     return master_client_.IsTaskCancellationRequested(*task_id).value_or(false);
 }
 
+Client::ReplicaTransferGuard::ReplicaTransferGuard(Client& client)
+    : client_(client) {
+    std::lock_guard lock(client_.mounted_segments_mutex_);
+    id_ = ++client_.last_replica_transfer_;
+    client_.active_replica_transfers_.insert(id_);
+}
+
+Client::ReplicaTransferGuard::~ReplicaTransferGuard() {
+    std::lock_guard lock(client_.mounted_segments_mutex_);
+    client_.active_replica_transfers_.erase(id_);
+}
+
 tl::expected<void, ErrorCode> Client::ExecuteReplicaTransfer(
     const std::string& key, const std::string& action_name,
     std::function<tl::expected<void, ErrorCode>()> end_fn,
@@ -5334,6 +5482,7 @@ tl::expected<void, ErrorCode> Client::Copy(
     LOG(INFO) << "action=replica_copy_start" << ", key=" << key
               << ", targets_count=" << targets.size();
 
+    ReplicaTransferGuard transfer(*this);
     // Call CopyStart first - it validates existence and allocates replicas
     auto start_result =
         dynamic_replication_lease_id == UUID{}
@@ -5401,6 +5550,7 @@ tl::expected<void, ErrorCode> Client::Move(const std::string& key,
     LOG(INFO) << "action=replica_move_start" << ", key=" << key
               << ", source_segment=" << source << ", target_segment=" << target;
 
+    ReplicaTransferGuard transfer(*this);
     // Call MoveStart first - it validates existence and allocates replica if
     // needed
     auto move_start_result =
@@ -7089,11 +7239,15 @@ bool Client::IsReplicaOnLocalMemory(const Replica::Descriptor& replica) {
     // Fallback: the replica's endpoint may address one of this client's
     // mounted segments by segment name or TE endpoint (e.g. when the writer
     // published the segment under a name different from local_hostname_).
+    // A gracefully unmounting segment still holds the objects its drain moves.
     std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
-    for (const auto& [segment_id, segment] : mounted_segments_) {
-        if (replica_transfer_endpoint == segment.name ||
-            replica_transfer_endpoint == segment.te_endpoint) {
-            return true;
+    for (const auto* segments :
+         {&mounted_segments_, &gracefully_unmounting_segments_}) {
+        for (const auto& [segment_id, segment] : *segments) {
+            if (replica_transfer_endpoint == segment.name ||
+                replica_transfer_endpoint == segment.te_endpoint) {
+                return true;
+            }
         }
     }
     return false;
