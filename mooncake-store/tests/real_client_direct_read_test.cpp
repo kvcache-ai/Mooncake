@@ -99,7 +99,7 @@ TEST_F(DirectGpuReadTest, DummyBufferAcquiresAdmitConcurrentReaders) {
                     client_.batch_acquire_buffer_dummy({"missing"}, client_id);
                 EXPECT_EQ(results.size(), 1u);
                 if (results.empty()) {
-                    return tl::expected<std::tuple<uint64_t, size_t>,
+                    return tl::expected<std::tuple<uint64_t, size_t, uint64_t>,
                                         ErrorCode>(
                         tl::unexpected(ErrorCode::INTERNAL_ERROR));
                 }

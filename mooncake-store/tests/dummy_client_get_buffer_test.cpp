@@ -14,6 +14,8 @@
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -32,6 +34,54 @@ DEFINE_string(protocol, "tcp", "Transfer protocol: rdma|tcp");
 DEFINE_string(device_name, "", "Device name to use, valid if protocol=rdma");
 
 namespace mooncake {
+class DummyClientTeardownTestPeer {
+   public:
+    static void SetConnected(DummyClient &client, bool connected) {
+        client.connected_.store(connected, std::memory_order_release);
+    }
+    static bool Connected(DummyClient &client) {
+        return client.connected_.load(std::memory_order_acquire);
+    }
+    static size_t PendingBufferReleaseCount(DummyClient &client) {
+        std::lock_guard<std::mutex> lock(client.pending_buffer_releases_mutex_);
+        return client.pending_buffer_releases_.size();
+    }
+};
+
+class RealClientHeartbeatTestPeer {
+   public:
+    static size_t ActiveHandleCount(RealClient &client) {
+        std::shared_lock lock(client.dummy_client_mutex_);
+        if (client.shm_contexts_.empty()) return 0;
+        EXPECT_EQ(client.shm_contexts_.size(), 1u);
+        auto &context = client.shm_contexts_.begin()->second;
+        std::lock_guard handles_lock(context.handles_mutex);
+        return context.active_handles.size();
+    }
+    static bool ExpireSingleContext(RealClient &client) {
+        UUID id{};
+        {
+            std::shared_lock lock(client.dummy_client_mutex_);
+            if (client.shm_contexts_.size() != 1u) return false;
+            id = client.shm_contexts_.begin()->first;
+        }
+        {
+            std::lock_guard lock(client.dummy_heartbeat_mutex_);
+            client.dummy_heartbeats_[id] = {
+                std::chrono::steady_clock::now() -
+                    std::chrono::seconds(DEFAULT_CLIENT_LIVE_TTL_SEC + 1),
+                false};
+        }
+        return client.try_expire_dummy_client(id);
+    }
+    static bool HasMappedAllocator(RealClient &client) {
+        std::shared_lock lock(client.dummy_client_mutex_);
+        if (client.shm_contexts_.size() != 1u) return false;
+        return client.shm_contexts_.begin()->second.client_buffer_allocator !=
+               nullptr;
+    }
+};
+
 namespace testing {
 
 // Register all RPC handlers that DummyClient needs
@@ -235,6 +285,141 @@ class DummyClientGetBufferTest : public ::testing::Test {
     std::optional<std::string> saved_hot_block_env_;
     std::optional<std::string> saved_hot_shm_env_;
 };
+template <class Predicate>
+static bool WaitEventually(
+    Predicate predicate,
+    std::chrono::milliseconds timeout = std::chrono::milliseconds(5000)) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    do {
+        if (predicate()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    } while (std::chrono::steady_clock::now() < deadline);
+    return false;
+}
+
+TEST_F(DummyClientGetBufferTest,
+       DisconnectedDestructionReplaysBufferReleaseOnReconnect) {
+    ASSERT_TRUE(SetupStack()) << "Failed to bring up real+dummy stack";
+
+    // Control: while connected, RAII destruction reaches RealClient immediately
+    // and removes the owning handle.
+    auto control = dummy_client_->allocate_client_buffer(64);
+    ASSERT_TRUE(control.has_value());
+    ASSERT_EQ(RealClientHeartbeatTestPeer::ActiveHandleCount(*real_client_),
+              1u);
+    control.reset();
+    EXPECT_EQ(RealClientHeartbeatTestPeer::ActiveHandleCount(*real_client_),
+              0u);
+    EXPECT_EQ(
+        DummyClientTeardownTestPeer::PendingBufferReleaseCount(*dummy_client_),
+        0u);
+
+    // Short disconnect: destroying the handle while disconnected queues the
+    // release instead of dropping it, and reconnecting replays it before the
+    // next allocation.
+    auto lost = dummy_client_->allocate_client_buffer(64);
+    ASSERT_TRUE(lost.has_value());
+    ASSERT_EQ(RealClientHeartbeatTestPeer::ActiveHandleCount(*real_client_),
+              1u);
+    DummyClientTeardownTestPeer::SetConnected(*dummy_client_, false);
+    ASSERT_FALSE(DummyClientTeardownTestPeer::Connected(*dummy_client_));
+    lost.reset();
+    EXPECT_EQ(RealClientHeartbeatTestPeer::ActiveHandleCount(*real_client_),
+              1u);
+    EXPECT_EQ(
+        DummyClientTeardownTestPeer::PendingBufferReleaseCount(*dummy_client_),
+        1u);
+
+    DummyClientTeardownTestPeer::SetConnected(*dummy_client_, true);
+    auto recovered = dummy_client_->allocate_client_buffer(64);
+    ASSERT_TRUE(recovered.has_value());
+    EXPECT_EQ(
+        DummyClientTeardownTestPeer::PendingBufferReleaseCount(*dummy_client_),
+        0u);
+    EXPECT_EQ(RealClientHeartbeatTestPeer::ActiveHandleCount(*real_client_),
+              1u);
+    recovered.reset();
+    EXPECT_EQ(RealClientHeartbeatTestPeer::ActiveHandleCount(*real_client_),
+              0u);
+
+    // Idle reconnect: even without another allocation, the periodic ping tick
+    // flushes queued releases once connected again.
+    auto idle_pending = dummy_client_->allocate_client_buffer(64);
+    ASSERT_TRUE(idle_pending.has_value());
+    ASSERT_EQ(RealClientHeartbeatTestPeer::ActiveHandleCount(*real_client_),
+              1u);
+    DummyClientTeardownTestPeer::SetConnected(*dummy_client_, false);
+    idle_pending.reset();
+    ASSERT_EQ(
+        DummyClientTeardownTestPeer::PendingBufferReleaseCount(*dummy_client_),
+        1u);
+    DummyClientTeardownTestPeer::SetConnected(*dummy_client_, true);
+    ASSERT_TRUE(WaitEventually([&] {
+        return RealClientHeartbeatTestPeer::ActiveHandleCount(*real_client_) ==
+                   0u &&
+               DummyClientTeardownTestPeer::PendingBufferReleaseCount(
+                   *dummy_client_) == 0u;
+    }));
+
+    // Allocator-backed get_buffer fallback also replays disconnected releases.
+    const std::string key = "disconnected_get_buffer_release_replay";
+    const std::string data(64, 'x');
+    PutData(key, data);
+    auto got = dummy_client_->get_buffer(key);
+    ASSERT_NE(got, nullptr);
+    ASSERT_FALSE(dummy_client_->is_hot_cache_ptr(got->ptr()));
+    ASSERT_EQ(RealClientHeartbeatTestPeer::ActiveHandleCount(*real_client_),
+              1u);
+    DummyClientTeardownTestPeer::SetConnected(*dummy_client_, false);
+    got.reset();
+    EXPECT_EQ(RealClientHeartbeatTestPeer::ActiveHandleCount(*real_client_),
+              1u);
+    EXPECT_EQ(
+        DummyClientTeardownTestPeer::PendingBufferReleaseCount(*dummy_client_),
+        1u);
+    DummyClientTeardownTestPeer::SetConnected(*dummy_client_, true);
+    ASSERT_TRUE(WaitEventually([&] {
+        return RealClientHeartbeatTestPeer::ActiveHandleCount(*real_client_) ==
+                   0u &&
+               DummyClientTeardownTestPeer::PendingBufferReleaseCount(
+                   *dummy_client_) == 0u;
+    }));
+
+    // Expiry + remount while a release is queued: the stale queued release is
+    // settled cleanly after remount and does not disturb fresh allocations.
+    auto expired_buf = dummy_client_->allocate_client_buffer(64);
+    ASSERT_TRUE(expired_buf.has_value());
+    void *const old_ptr = expired_buf->ptr();
+    DummyClientTeardownTestPeer::SetConnected(*dummy_client_, false);
+    expired_buf.reset();
+    ASSERT_EQ(
+        DummyClientTeardownTestPeer::PendingBufferReleaseCount(*dummy_client_),
+        1u);
+    ASSERT_TRUE(WaitEventually([&] {
+        return RealClientHeartbeatTestPeer::ExpireSingleContext(*real_client_);
+    }));
+    DummyClientTeardownTestPeer::SetConnected(*dummy_client_, true);
+    ASSERT_TRUE(WaitEventually([&] {
+        return RealClientHeartbeatTestPeer::HasMappedAllocator(*real_client_) &&
+               dummy_client_->health_check() == HC_HEALTHY &&
+               DummyClientTeardownTestPeer::PendingBufferReleaseCount(
+                   *dummy_client_) == 0u;
+    }));
+
+    auto fresh_1 = dummy_client_->allocate_client_buffer(64);
+    auto fresh_2 = dummy_client_->allocate_client_buffer(64);
+    ASSERT_TRUE(fresh_1.has_value());
+    ASSERT_TRUE(fresh_2.has_value());
+    EXPECT_EQ(fresh_1->ptr(), old_ptr);
+    EXPECT_NE(fresh_2->ptr(), fresh_1->ptr());
+    EXPECT_EQ(RealClientHeartbeatTestPeer::ActiveHandleCount(*real_client_),
+              2u);
+    fresh_1.reset();
+    fresh_2.reset();
+    EXPECT_EQ(RealClientHeartbeatTestPeer::ActiveHandleCount(*real_client_),
+              0u);
+}
+
 // ---- Regression: a stable hot-cache entry must be invalidated by remove ----
 TEST_F(DummyClientGetBufferTest,
        StableHotCacheEntryShouldBeInvalidatedByRemove) {
