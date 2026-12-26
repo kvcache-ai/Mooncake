@@ -41,6 +41,9 @@ UbTransport::UbTransport(UB_ENDPOINT_TYPE endpoint_type)
 }
 
 UbTransport::~UbTransport() {
+    if (metadata_) {
+        metadata_->stopHandshakeDaemon();
+    }
 #ifdef CONFIG_USE_BATCH_DESC_SET
     batch_desc_set_.clear();
 #endif

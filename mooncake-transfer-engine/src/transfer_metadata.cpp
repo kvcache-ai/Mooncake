@@ -2191,6 +2191,12 @@ int TransferMetadata::startHandshakeDaemon(
     return 0;
 }
 
+void TransferMetadata::stopHandshakeDaemon() {
+    if (handshake_plugin_) {
+        handshake_plugin_->stopDaemon();
+    }
+}
+
 int TransferMetadata::sendHandshake(const std::string &peer_server_name,
                                     const HandShakeDesc &local_desc,
                                     HandShakeDesc &peer_desc) {

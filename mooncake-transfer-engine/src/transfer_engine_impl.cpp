@@ -659,6 +659,10 @@ int TransferEngineImpl::freeEngine() {
         } else {
             metadata_->removeRpcMetaEntry(local_server_name_);
         }
+        // Stop and join the handshake listener before tearing down transports
+        // so in-flight passive callbacks cannot access destroyed transport
+        // state (such as RdmaTransport::context_list_).
+        metadata_->stopHandshakeDaemon();
     }
     rpc_meta_entry_conflict_ = false;
     multi_transports_.reset();

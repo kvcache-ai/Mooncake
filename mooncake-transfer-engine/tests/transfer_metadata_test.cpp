@@ -36,6 +36,8 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <future>
 #include <mutex>
 #include <new>
 #include <set>
@@ -2169,6 +2171,120 @@ TEST(BarexPortAllocationTest, ValidatesAccPortRangeBounds) {
     }
 }
 #endif
+
+TEST(HandshakeDaemonTest,
+     StopHandshakeDaemonDrainsInFlightCallbackBeforeTeardown) {
+    int sockfd = -1;
+    const uint16_t port = findAvailableTcpPort(sockfd);
+    ASSERT_GT(port, 0);
+    ASSERT_GE(sockfd, 0);
+
+    const std::string host = globalConfig().use_ipv6 ? "::1" : "127.0.0.1";
+    const std::string server_name =
+        maybeWrapIpV6(host) + ":" + std::to_string(port);
+
+    TransferMetadata server(P2PHANDSHAKE);
+    TransferMetadata::RpcMetaDesc rpc{};
+    rpc.ip_or_host_name = host;
+    rpc.rpc_port = port;
+    rpc.sockfd = sockfd;
+    ASSERT_EQ(server.addRpcMetaEntry(server_name, rpc), 0);
+
+    // Simulate transport-owned heap state (e.g. RdmaTransport::context_list_)
+    // captured by raw pointer in the handshake callback.
+    auto transport_state = std::make_unique<std::vector<int>>(4, 42);
+    auto *raw_state = transport_state.get();
+
+    std::promise<void> entered_promise;
+    auto entered_future = entered_promise.get_future();
+    std::promise<void> release_promise;
+    auto release_future = release_promise.get_future();
+    std::atomic<bool> released{false};
+    auto release_once = [&] {
+        if (!released.exchange(true)) {
+            release_promise.set_value();
+        }
+    };
+    std::atomic<int> callback_calls{0};
+
+    ASSERT_EQ(server.startHandshakeDaemon(
+                  [raw_state, &entered_promise, &release_future,
+                   &callback_calls](const TransferMetadata::HandShakeDesc &,
+                                    TransferMetadata::HandShakeDesc &local) {
+                      if (callback_calls.fetch_add(1) == 0) {
+                          entered_promise.set_value();
+                          release_future.wait();
+                      }
+                      // Under ASan, tearing down transport_state before
+                      // stopHandshakeDaemon() drains this callback triggers a
+                      // deterministic heap-use-after-free here.
+                      local.payload =
+                          "drained:" + std::to_string((*raw_state)[0]);
+                      return 0;
+                  },
+                  port, server.localRpcMeta().sockfd),
+              0);
+
+    TransferMetadata client(P2PHANDSHAKE);
+    int client_rc = -1;
+    TransferMetadata::HandShakeDesc response;
+    std::promise<void> stop_started_promise;
+    auto stop_started_future = stop_started_promise.get_future();
+    std::promise<void> stop_done_promise;
+    auto stop_done_future = stop_done_promise.get_future();
+    std::thread client_thread;
+    std::thread stopper;
+    struct ThreadCleanup {
+        std::function<void()> release;
+        std::thread *t1;
+        std::thread *t2;
+        ~ThreadCleanup() {
+            release();
+            if (t2->joinable()) t2->join();
+            if (t1->joinable()) t1->join();
+        }
+    } cleanup{release_once, &client_thread, &stopper};
+
+    client_thread = std::thread([&] {
+        TransferMetadata::HandShakeDesc request;
+        request.payload = "ping";
+        client_rc = client.sendHandshake(server_name, request, response);
+    });
+
+    // Block deterministically until the listener thread is inside the callback.
+    ASSERT_EQ(entered_future.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+
+    stopper = std::thread([&] {
+        stop_started_promise.set_value();
+        server.stopHandshakeDaemon();
+        transport_state.reset();
+        stop_done_promise.set_value();
+    });
+
+    ASSERT_EQ(stop_started_future.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    // stopHandshakeDaemon() must not return while the callback is still active.
+    EXPECT_EQ(stop_done_future.wait_for(std::chrono::milliseconds(50)),
+              std::future_status::timeout);
+
+    release_once();
+    ASSERT_EQ(stop_done_future.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    stopper.join();
+    client_thread.join();
+
+    EXPECT_EQ(client_rc, 0);
+    EXPECT_EQ(response.payload, "drained:42");
+    EXPECT_EQ(callback_calls.load(), 1);
+
+    // Repeated stopHandshakeDaemon() calls must be safe no-ops, and new peer
+    // handshakes must fail once the daemon is stopped.
+    server.stopHandshakeDaemon();
+    TransferMetadata::HandShakeDesc after_req;
+    TransferMetadata::HandShakeDesc after_resp;
+    EXPECT_NE(client.sendHandshake(server_name, after_req, after_resp), 0);
+}
 
 }  // namespace mooncake
 
