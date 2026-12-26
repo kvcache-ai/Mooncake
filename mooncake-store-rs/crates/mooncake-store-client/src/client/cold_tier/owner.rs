@@ -192,6 +192,7 @@ pub(super) struct NofOwnerState {
     managed: bool,
     pub(super) targets: BTreeMap<String, Arc<NofRuntimeTarget>>,
     owners: parking_lot::RwLock<BTreeMap<String, ClientRuntimeId>>,
+    owner_keys: parking_lot::RwLock<BTreeMap<String, String>>,
     handoff_snapshots: parking_lot::Mutex<BTreeMap<String, NofHandoffSnapshot>>,
     handoff_dirty_targets: parking_lot::Mutex<BTreeSet<String>>,
     remote_unhealthy_targets: parking_lot::RwLock<BTreeSet<String>>,
@@ -222,6 +223,7 @@ impl NofOwnerState {
             managed,
             targets,
             owners: parking_lot::RwLock::new(BTreeMap::new()),
+            owner_keys: parking_lot::RwLock::new(BTreeMap::new()),
             handoff_snapshots: parking_lot::Mutex::new(BTreeMap::new()),
             handoff_dirty_targets: parking_lot::Mutex::new(BTreeSet::new()),
             remote_unhealthy_targets: parking_lot::RwLock::new(BTreeSet::new()),
@@ -231,15 +233,21 @@ impl NofOwnerState {
         }
     }
 
+    pub(super) fn set_owner_keys(&self, keys: BTreeMap<String, String>) {
+        *self.owner_keys.write() = keys;
+    }
+
     pub(super) fn refresh_ownership(&self) {
         if self.released.load(Ordering::Acquire) {
             return;
         }
         let leases = self.live_clients.lock().snapshot().unwrap_or_default();
+        let owner_keys = self.owner_keys.read();
         let preferred = assign_target_owners(
             self.targets.keys().map(String::as_str),
             &leases,
             &self.target_set_fingerprint,
+            &owner_keys,
         );
         let next = if self.managed {
             self.rebalance_managed_ownership(&preferred);
@@ -478,6 +486,12 @@ impl NofOwnerState {
         if self.released.load(Ordering::Acquire) {
             return;
         }
+        let shared_targets = self
+            .owner_keys
+            .read()
+            .keys()
+            .cloned()
+            .collect::<BTreeSet<_>>();
         let unhealthy = self
             .locally_owned_target_ids()
             .into_iter()
@@ -486,7 +500,8 @@ impl NofOwnerState {
                     .targets
                     .get(target_id)
                     .expect("ownership only contains registered NoF targets");
-                !target.heartbeat(target_id)
+                let unhealthy = !target.heartbeat(target_id);
+                unhealthy && !shared_targets.contains(target_id)
             })
             .collect();
         self.publish_unhealthy_targets(unhealthy);
@@ -597,8 +612,15 @@ impl NofOwnerState {
         }
         let leases = self.live_clients.lock().snapshot().unwrap_or_default();
         for target_id in self.locally_owned_target_ids() {
+            let owner_key = {
+                let owner_keys = self.owner_keys.read();
+                owner_keys
+                    .get(&target_id)
+                    .cloned()
+                    .unwrap_or_else(|| target_id.clone())
+            };
             let Some(successor) = select_target_owner(
-                &target_id,
+                &owner_key,
                 &leases,
                 &self.target_set_fingerprint,
                 Some(&self.local_runtime),
@@ -689,6 +711,17 @@ impl NofOwnerState {
         &self,
         target_id: &str,
     ) -> Result<PersistentStorageBackendHealth> {
+        if self.owner_keys.read().contains_key(target_id) {
+            if !self.targets.contains_key(target_id) {
+                return Err(StoreError::InvalidState(format!(
+                    "NoF target backend {target_id} is not registered"
+                )));
+            }
+            return Ok(PersistentStorageBackendHealth {
+                capacity_bytes: None,
+                available_bytes: None,
+            });
+        }
         let owner = self.owner_for(target_id).ok_or_else(|| {
             StoreError::Transport(format!("NoF target {target_id} has no live owner"))
         })?;
@@ -897,12 +930,17 @@ fn assign_target_owners<'a>(
     target_ids: impl Iterator<Item = &'a str>,
     leases: &[ClientLease],
     target_set_fingerprint: &str,
+    owner_keys: &BTreeMap<String, String>,
 ) -> BTreeMap<String, ClientRuntimeId> {
     // LiveClientCache already removes expired leases and older active epochs.
     let now_ms = crate::client::current_time_ms();
     target_ids
         .filter_map(|target_id| {
-            select_target_owner(target_id, leases, target_set_fingerprint, None, now_ms)
+            let owner_key = owner_keys
+                .get(target_id)
+                .map(String::as_str)
+                .unwrap_or(target_id);
+            select_target_owner(owner_key, leases, target_set_fingerprint, None, now_ms)
                 .map(|owner| (target_id.to_string(), owner.runtime.clone()))
         })
         .collect()
@@ -1107,7 +1145,39 @@ mod tests {
             target_ids.iter().map(String::as_str),
             leases,
             "same-target-set",
+            &BTreeMap::new(),
         )
+    }
+
+    #[test]
+    fn shared_pool_owner_key_is_shared_by_its_mounts() {
+        let leases = vec![
+            owner_lease("node-a", 1, "same-target-set"),
+            owner_lease("node-b", 1, "same-target-set"),
+            owner_lease("node-c", 1, "same-target-set"),
+            owner_lease("node-z", 1, "other-target-set"),
+        ];
+        let targets = vec!["kvcs:pool-a".to_string(), "kvcs:pool-b".to_string()];
+        let mut owner_keys = BTreeMap::new();
+        owner_keys.insert("kvcs:pool-a".to_string(), "pool".to_string());
+        owner_keys.insert("kvcs:pool-b".to_string(), "pool".to_string());
+        let now_ms = crate::client::current_time_ms();
+        let pool_owner = select_target_owner("pool", &leases, "same-target-set", None, now_ms)
+            .expect("pool owner");
+        let target_owner =
+            select_target_owner("kvcs:pool-a", &leases, "same-target-set", None, now_ms)
+                .expect("target owner");
+        let shared = assign_target_owners(
+            targets.iter().map(String::as_str),
+            &leases,
+            "same-target-set",
+            &owner_keys,
+        );
+        assert_eq!(shared["kvcs:pool-a"], pool_owner.runtime);
+        assert_eq!(shared["kvcs:pool-b"], pool_owner.runtime);
+        assert_ne!(pool_owner.runtime.stable_id.0, "node-z");
+        let local = assigned(&targets, &leases);
+        assert_eq!(local["kvcs:pool-a"], target_owner.runtime);
     }
 
     #[test]

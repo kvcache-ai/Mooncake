@@ -40,10 +40,12 @@ class AsyncTransferExecutor : public TransferExecutorBase {
 
     int initialize() override;
     void finalize() override;
-    ExecuteResult execute(
-        size_t local_engine_idx, const std::string& target_adxl_engine_name,
-        hixl::TransferOp operation,
-        const std::vector<Transport::Slice*>& slice_list) override;
+    ExecuteResult execute(size_t local_engine_idx,
+                          const std::string& target_adxl_engine_name,
+                          hixl::TransferOp operation,
+                          std::vector<Transport::Slice*>& slice_list,
+                          const std::shared_ptr<TransferMetadata::SegmentDesc>&
+                              target_segment_desc = nullptr) override;
 
    protected:
     void drainInFlightTransfers() override;
@@ -51,8 +53,10 @@ class AsyncTransferExecutor : public TransferExecutorBase {
    private:
     struct QueryBatch {
         std::vector<Transport::Slice*> slices;
-        size_t engine_idx;
+        size_t engine_idx = 0;
         std::string target_adxl_engine_name;
+        hixl::TransferReq req_handle = nullptr;
+        int64_t start_time = 0;
     };
 
     struct BatchPollResult {
@@ -73,7 +77,7 @@ class AsyncTransferExecutor : public TransferExecutorBase {
     // and drops their active_async_tasks_ count.
     void abandonInFlightBatches(std::vector<QueryBatch>& pending);
     void processOneBatch(QueryBatch& batch, BatchPollResult& result);
-    void failAllPendingOnRoute(size_t engine_idx, const std::string& target,
+    void failAllPendingOnRoute(size_t engine_idx, std::string target,
                                std::vector<QueryBatch>& pending,
                                const std::string& reason,
                                bool adxl_already_disconnected);
@@ -84,6 +88,7 @@ class AsyncTransferExecutor : public TransferExecutorBase {
     std::atomic<bool> running_{false};
     std::thread query_thread_;
     std::queue<QueryBatch> query_slice_queue_;
+    std::atomic<bool> query_queue_non_empty_{false};
     std::mutex query_mutex_;
     std::condition_variable query_cv_;
 

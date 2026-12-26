@@ -12,6 +12,14 @@ target_compile_features(pg_host_ip_resolve_test PRIVATE cxx_std_20)
 target_link_libraries(pg_host_ip_resolve_test PUBLIC gtest gtest_main)
 add_test(NAME pg_host_ip_resolve_test COMMAND pg_host_ip_resolve_test)
 
+# Header-only pg_utils tests (no CUDA / mooncake_pg link).
+add_executable(pg_utils_test pg_utils_test.cpp)
+target_include_directories(pg_utils_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_compile_features(pg_utils_test PRIVATE cxx_std_20)
+target_link_libraries(pg_utils_test PUBLIC gtest gtest_main)
+add_test(NAME pg_utils_test COMMAND pg_utils_test)
+
 # Tree planning tests do not link the PG runtime or require a GPU.
 add_executable(
   pg_tree_host_test
@@ -50,6 +58,34 @@ if(NOT MOONCAKE_PG_HOST_TESTS_ONLY AND USE_CUDA)
   target_link_libraries(
     pg_tree_runtime_host_test
     PRIVATE mooncake_pg gtest_main asio_shared yalantinglibs::yalantinglibs
-            CUDA::cudart CUDA::cuda_driver)
+            CUDA::cudart ${CMAKE_DL_LIBS})
   gtest_discover_tests(pg_tree_runtime_host_test)
+
+  add_executable(pg_worker_test mooncake_worker_test.cpp)
+  target_compile_features(pg_worker_test PRIVATE cxx_std_20)
+  target_include_directories(
+    pg_worker_test
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../mooncake-transfer-engine/include
+            ${CMAKE_CURRENT_BINARY_DIR}/../../mooncake-transfer-engine/include)
+  target_link_libraries(
+    pg_worker_test
+    PRIVATE mooncake_pg
+            gtest_main
+            glog::glog
+            asio_shared
+            yalantinglibs::yalantinglibs
+            CUDA::cudart
+            ${CMAKE_DL_LIBS})
+  gtest_discover_tests(pg_worker_test)
+
+  add_executable(pg_reduce_kernel_test reduce_kernel_test.cpp)
+  target_compile_features(pg_reduce_kernel_test PRIVATE cxx_std_20)
+  target_include_directories(
+    pg_reduce_kernel_test
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../mooncake-transfer-engine/include)
+  target_link_libraries(pg_reduce_kernel_test PRIVATE mooncake_pg_device
+                                                      gtest_main CUDA::cudart)
+  gtest_discover_tests(pg_reduce_kernel_test)
 endif()

@@ -15,6 +15,10 @@
 #include "tent/transport/rdma/buffers.h"
 #include "tent/transport/rdma/context.h"
 
+#ifdef USE_CUDA
+#include "tent/platform/cuda_utils.h"
+#endif
+
 #include <algorithm>
 #include <future>
 #include <thread>
@@ -111,49 +115,88 @@ Status LocalBufferManager::addBufferInternal(BufferDesc& desc,
 
     // Share one export across NICs. In particular, repeated CNDrv exports
     // must not create a separate dma-buf mapping for each context.
+    // When CUDA peer-memory is active, try ibv_reg_mr first and only export a
+    // shared dma-buf if peer-memory rejects the buffer (e.g., CUDA VMM).
+    bool defer_cuda_dmabuf = false;
+#ifdef USE_CUDA
+    if (useCudaPeerMemoryModule() &&
+        Platform::getLoader().getMemoryType((void*)desc.addr) == MTYPE_CUDA) {
+        defer_cuda_dmabuf = true;
+    }
+#endif
+
     DmabufExport handle;
     DmabufExportGuard export_guard{handle};
-    for (auto* context : context_list_) {
-        if (!context || !context->supportsDmabuf()) continue;
-        auto status =
-            context->exportDmabuf((void*)desc.addr, desc.length, handle);
+    auto export_shared_dmabuf = [&]() -> Status {
+        for (auto* context : context_list_) {
+            if (!context || !context->supportsDmabuf()) continue;
+            return context->exportDmabuf((void*)desc.addr, desc.length, handle);
+        }
+        return Status::NotImplemented("No dma-buf capable RDMA context");
+    };
+    if (!defer_cuda_dmabuf) {
+        auto status = export_shared_dmabuf();
         if (!status.ok() && !status.IsNotImplemented() &&
             !status.IsInvalidArgument())
             return status;
-        break;
     }
 
     std::vector<RdmaContext::MemReg> mem_reg_list(context_list_.size(),
                                                   nullptr);
     bool use_parallel_reg = !force_sequential && context_count > 1;
-    if (use_parallel_reg) {
-        std::vector<std::future<void>> tasks;
-        tasks.reserve(context_count);
-        void* addr = (void*)desc.addr;
-        size_t length = desc.length;
-        for (size_t id = 0; id < context_list_.size(); ++id) {
-            auto* context = context_list_[id];
-            if (!context) continue;
-            // Calculate access flags per context (for relaxed ordering support)
-            int access = getAccessFlags(options.perm,
-                                        context->isRelaxedOrderingEnabled());
-            tasks.emplace_back(std::async(
-                std::launch::async,
-                [context, &mem_reg_list, &handle, id, addr, length, access]() {
-                    mem_reg_list[id] =
-                        context->registerMemReg(addr, length, access, &handle);
-                }));
+    auto register_all_contexts = [&]() {
+        if (use_parallel_reg) {
+            std::vector<std::future<void>> tasks;
+            tasks.reserve(context_count);
+            void* addr = (void*)desc.addr;
+            size_t length = desc.length;
+            for (size_t id = 0; id < context_list_.size(); ++id) {
+                auto* context = context_list_[id];
+                if (!context) continue;
+                int access = getAccessFlags(
+                    options.perm, context->isRelaxedOrderingEnabled());
+                tasks.emplace_back(std::async(
+                    std::launch::async, [context, &mem_reg_list, &handle, id,
+                                         addr, length, access]() {
+                        mem_reg_list[id] = context->registerMemReg(
+                            addr, length, access, &handle);
+                    }));
+            }
+            for (auto& task : tasks) task.get();
+        } else {
+            for (size_t id = 0; id < context_list_.size(); ++id) {
+                auto* context = context_list_[id];
+                if (!context) continue;
+                int access = getAccessFlags(
+                    options.perm, context->isRelaxedOrderingEnabled());
+                mem_reg_list[id] = context->registerMemReg(
+                    (void*)desc.addr, range.length, access, &handle);
+            }
         }
-        for (auto& task : tasks) task.get();
-    } else {
+    };
+
+    register_all_contexts();
+
+    auto has_failed_context = [&]() {
         for (size_t id = 0; id < context_list_.size(); ++id) {
-            auto* context = context_list_[id];
-            if (!context) continue;
-            // Calculate access flags per context (for relaxed ordering support)
-            int access = getAccessFlags(options.perm,
-                                        context->isRelaxedOrderingEnabled());
-            mem_reg_list[id] = context->registerMemReg(
-                (void*)desc.addr, range.length, access, &handle);
+            if (context_list_[id] && !mem_reg_list[id]) return true;
+        }
+        return false;
+    };
+
+    if (defer_cuda_dmabuf && has_failed_context()) {
+        for (size_t id = 0; id < context_list_.size(); ++id) {
+            if (context_list_[id] && mem_reg_list[id]) {
+                context_list_[id]->unregisterMemReg(mem_reg_list[id]);
+                mem_reg_list[id] = nullptr;
+            }
+        }
+        auto status = export_shared_dmabuf();
+        if (status.ok() && handle.fd >= 0) {
+            register_all_contexts();
+        } else if (!status.ok() && !status.IsNotImplemented() &&
+                   !status.IsInvalidArgument()) {
+            return status;
         }
     }
     // The buffer is usable only if every enabled NIC registered it: slice

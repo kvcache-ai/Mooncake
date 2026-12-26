@@ -363,6 +363,15 @@ environment setup must be prepared separately.
 | Iluvatar CoreX | `-DUSE_COREX=ON` | Install CoreX SDK. | Set `COREX_HOME`, or pass `-DCOREX_ROOT=/path/to/corex`. Use `-DCOREX_INCLUDE_DIR` and `-DCOREX_LIB_DIR` for custom layouts. |
 | Biren GPU | `-DUSE_SUPA=ON` | Install Biren SUPA SDK. | Set `BIREN_HOME` to the SDK root containing `supa/include` and `supa/lib`, or pass `-DBIREN_HOME=/path/to/biren-sdk`. Uses a CUDA-compatible runtime. |
 
+```{admonition} CUDA Driver API loading
+:class: note
+CUDA builds require CUDA Toolkit headers and `libcudart`. Mooncake loads
+`libcuda.so.1` on the first driver request and resolves each API separately.
+CPU-only operations can proceed without a driver. GPU operations require a
+compatible NVIDIA driver and return a CUDA error if the library or a required
+symbol is missing.
+```
+
 ```{admonition} NCCL host RMA constraints
 :class: important
 The first valid NCCL host WRITE freezes the ordered CUDA-buffer catalog before
@@ -588,6 +597,7 @@ The following options can be passed to `cmake ..`.
 
 | Option | Default | Description |
 | --- | --- | --- |
+| `-DUSE_MLX5DV=ON/OFF` | `OFF` | Enable mlx5 direct verbs (`libmlx5`) support for classic RDMA, including RoCEv2 QP UDP source port overrides (`MC_MLX5_QP_UDP_SPORTS`), LAG port balancing (`MC_MLX5_QP_LAG_PORT_BALANCE`), and experimental RDMA Dynamically Connected (DC) transport (`MC_USE_RDMA_DC`). Requires `infiniband/mlx5dv.h` and `libmlx5` with mlx5dv DC support. |
 | `-DUSE_EFA=ON/OFF` | `OFF` | Enable AWS Elastic Fabric Adapter transport via libfabric. See [EFA Transport](../design/transfer-engine/transport/efa_transport.md). |
 | `-DUSE_CXI=ON/OFF` | Disabled unless set | Enable HPE Slingshot Cassini transport via libfabric's CXI provider. See {ref}`Build with HPE Slingshot <build-with-hpe-slingshot-cxi>`. |
 | `-DUSE_NOF=ON/OFF` | `OFF` | Build Mooncake Store with NVMe-oF SSD pool support. Use `sudo bash dependencies.sh --with-spdk` before enabling it. |

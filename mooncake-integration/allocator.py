@@ -31,7 +31,8 @@ class NVLinkAllocator:
     def _get_so_path(cls) -> str:
         return get_mooncake_so_path(
             "nvlink_allocator.so",
-            "SGLANG_MOONCAKE_CUSTOM_MEM_POOL require mooncake-transfer-engine >= 0.3.3.post2.",
+            "SGLANG_CUSTOM_MEM_POOL (formerly SGLANG_MOONCAKE_CUSTOM_MEM_POOL) "
+            "requires mooncake-transfer-engine >= 0.3.3.post2.",
         )
 
     @classmethod

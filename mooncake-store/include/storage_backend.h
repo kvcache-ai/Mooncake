@@ -63,6 +63,10 @@ struct BucketMetadata {
     // Last access timestamp in nanoseconds; used by LRU eviction policy.
     // Updated on every read with relaxed ordering (approximate is sufficient).
     mutable std::atomic<int64_t> last_access_ns_{0};
+    // Monotonic per-disk FIFO sequence; guarded by
+    // BucketStorageBackend::mutex_ and not serialized. Advanced when eviction
+    // is refused for a protected bucket so it rotates behind cold buckets.
+    uint64_t fifo_seq_ = 0;
     // Guarded by BucketStorageBackend::mutex_; not serialized.
     enum class Notification : uint8_t { Settled, InFlight, AwaitingRecovery };
     Notification notification_ = Notification::Settled;
@@ -345,6 +349,9 @@ struct FileStorageConfig {
     // Interval between heartbeats sent to the control plane (in seconds)
     uint32_t heartbeat_interval_seconds = 10;
 
+    // Fast offload-only polling after productive work. Promotion, reclaim, and
+    // disk watermark maintenance retain the regular heartbeat cadence.
+    uint32_t heartbeat_busy_poll_interval_ms = 100;
     // Interval between reclaim passes (bucket backend only); 0 disables them.
     uint32_t reclaim_interval_seconds = 10;
     // Time in which the passes check every stored key against the master.
@@ -967,10 +974,11 @@ struct DiskState {
     uint64_t physical_block_size = 0;
     std::unordered_map<std::string, PendingPhysicalWrite>
         pending_physical_writes;
-    // FIFO eviction index: bucket ids on this disk, ascending = oldest first.
-    // buckets_ alone is not enough once buckets live on several disks, since
-    // its begin() may point at a bucket on a different disk.
-    std::set<int64_t> fifo_index;
+    // FIFO eviction index: {fifo_seq, bucket_id} on this disk, ascending =
+    // oldest first. Protected buckets advance fifo_seq when refused by master;
+    // guarded by BucketStorageBackend::mutex_.
+    std::set<std::pair<uint64_t, int64_t>> fifo_index;
+    uint64_t next_fifo_seq = 0;
     // LRU eviction index: {last_access_ns, bucket_id} for buckets on this
     // disk. Maintained lazily; SelectEvictionCandidate() repairs stale entries.
     std::set<std::pair<int64_t, int64_t>> lru_index;
@@ -999,6 +1007,11 @@ class BucketStorageBackend : public StorageBackendInterface {
     void ExecuteOffloadBatches(
         size_t count, const std::function<bool(size_t)>& process) override;
     void StopOffloadWorkers() override;
+
+    // Executes independent per-disk I/O tasks using the backend's bounded
+    // worker pool, or runs inline when tasks.size() <= 1 or on single-disk
+    // configurations.
+    void RunDiskTasks(std::vector<std::function<void()>> tasks);
 
     tl::expected<int64_t, ErrorCode> OffloadStream(
         const std::string& key, uint64_t size, const StreamWriter& writer,
@@ -1041,6 +1054,13 @@ class BucketStorageBackend : public StorageBackendInterface {
      */
     tl::expected<void, ErrorCode> BatchLoad(
         std::unordered_map<std::string, Slice>& batched_slices) override;
+
+    // Reserve an aligned span for the guarded read plan and return object
+    // views into it. The caller owns the span for the lifetime of the views.
+    using ReserveReadStaging = std::function<void*(size_t)>;
+    tl::expected<void, ErrorCode> BatchLoadWithStaging(
+        std::unordered_map<std::string, Slice>& batch_object,
+        const ReserveReadStaging& reserve);
 
     tl::expected<void, ErrorCode> BatchLoadSpans(
         std::unordered_map<std::string, StorageValueSpan>& spans) override;
@@ -1252,7 +1272,7 @@ class BucketStorageBackend : public StorageBackendInterface {
 
     tl::expected<void, ErrorCode> ReadBucketValues(
         std::unordered_map<std::string, StorageValueSpan>& spans,
-        bool require_exact_size);
+        bool require_exact_size, const ReserveReadStaging& reserve = {});
 
     tl::expected<std::shared_ptr<BucketMetadata>, ErrorCode> BuildBucket(
         int64_t bucket_id,
@@ -1364,6 +1384,10 @@ class BucketStorageBackend : public StorageBackendInterface {
             buckets;  // (bucket_id, metadata) for file deletion
         std::vector<uint32_t> bucket_ends;  // Exclusive ends in matched keys.
         std::vector<int64_t> bucket_bytes;  // Matched bytes plus metadata.
+        // Protected buckets (OBJECT_HAS_LEASE / UNAVAILABLE_IN_CURRENT_STATUS)
+        // whose fifo_seq_ advances on restore, leaving throttled and failed
+        // buckets at their original FIFO positions.
+        std::unordered_set<int64_t> rotated_buckets;
         std::vector<std::string> write_keys;
         // Duplicates bypassed instead of failing the batch: already
         // persisted, or being persisted by a concurrent offload. The
@@ -1567,6 +1591,10 @@ class BucketStorageBackend : public StorageBackendInterface {
     void ReleaseDiskOwnerLocks();
 
     std::unique_ptr<ThreadPool> offload_write_pool_;
+    // Bounded multi-disk I/O pool (created in Init() when disk_paths_.size() >
+    // 1). Kept separate from offload_write_pool_ so background offload writes
+    // cannot head-of-line block foreground reads or deadlock nested calls.
+    std::unique_ptr<ThreadPool> disk_io_pool_;
     std::atomic<bool> test_datasync_failure_{false};
     std::atomic<size_t> last_aligned_copy_bytes_{0};
     std::atomic<bool> test_direct_io_unavailable_{false};
