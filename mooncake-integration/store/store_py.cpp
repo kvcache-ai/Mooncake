@@ -4517,8 +4517,8 @@ NB_MODULE(_store, m) {
                     buffers.push_back(reinterpret_cast<void *>(ptr));
                 }
                 py::gil_scoped_release release;
-                return self.store_->batch_get_into_by_handles(
-                    keys, handles, buffers, sizes);
+                return self.store_->batch_get_into_by_handles(keys, handles,
+                                                              buffers, sizes);
             },
             py::arg("keys"), py::arg("handles"), py::arg("buffer_ptrs"),
             py::arg("sizes"),

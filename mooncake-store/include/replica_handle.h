@@ -142,10 +142,9 @@ inline std::optional<QueryResult> DecodeReplicaHandle(
 
     std::vector<Replica::Descriptor> replicas;
     replicas.push_back(std::move(desc));
-    return QueryResult(
-        std::move(replicas),
-        std::chrono::steady_clock::now() +
-            std::chrono::milliseconds(remaining_ms));
+    return QueryResult(std::move(replicas),
+                       std::chrono::steady_clock::now() +
+                           std::chrono::milliseconds(remaining_ms));
 }
 
 }  // namespace replica_handle

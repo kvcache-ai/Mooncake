@@ -470,8 +470,7 @@ class PyClient {
     virtual std::vector<int64_t> batch_get_into_by_handles(
         const std::vector<std::string> &keys,
         const std::vector<std::string> & /*handles*/,
-        const std::vector<void *> &buffers,
-        const std::vector<size_t> &sizes) {
+        const std::vector<void *> &buffers, const std::vector<size_t> &sizes) {
         return batch_get_into(keys, buffers, sizes);
     }
 

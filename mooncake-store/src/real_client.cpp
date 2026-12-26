@@ -6256,15 +6256,16 @@ std::vector<int> RealClient::batch_put_from(
 }
 
 std::pair<std::vector<int>, std::vector<std::string>>
-RealClient::batch_put_from_with_handles(
-    const std::vector<std::string> &keys, const std::vector<void *> &buffers,
-    const std::vector<size_t> &sizes, const ReplicateConfig &config,
-    int64_t lease_ttl_ms) {
+RealClient::batch_put_from_with_handles(const std::vector<std::string> &keys,
+                                        const std::vector<void *> &buffers,
+                                        const std::vector<size_t> &sizes,
+                                        const ReplicateConfig &config,
+                                        int64_t lease_ttl_ms) {
     const size_t n = keys.size();
     std::vector<int> py_results(n, toInt(ErrorCode::INVALID_PARAMS));
     std::vector<std::string> handles(n);
-    if (!client_ || config.prefer_alloc_in_same_node ||
-        n != buffers.size() || n != sizes.size()) {
+    if (!client_ || config.prefer_alloc_in_same_node || n != buffers.size() ||
+        n != sizes.size()) {
         return {std::move(py_results), std::move(handles)};
     }
     if (n == 0) {
@@ -6277,9 +6278,9 @@ RealClient::batch_put_from_with_handles(
             split_into_slices(buffers[i], sizes[i]));
     }
     std::vector<std::vector<Replica::Descriptor>> out_replicas;
-    auto res = client_->BatchPutWithReplicas(
-        keys, ordered_batched_slices, config, {}, /*group_by_target=*/true,
-        &out_replicas);
+    auto res =
+        client_->BatchPutWithReplicas(keys, ordered_batched_slices, config, {},
+                                      /*group_by_target=*/true, &out_replicas);
     for (size_t i = 0; i < n; ++i) {
         py_results[i] = to_py_ret(res[i]);
         if (res[i] && i < out_replicas.size()) {
@@ -6292,8 +6293,8 @@ RealClient::batch_put_from_with_handles(
 
 std::vector<int64_t> RealClient::batch_get_into_by_handles(
     const std::vector<std::string> &keys,
-    const std::vector<std::string> &handles,
-    const std::vector<void *> &buffers, const std::vector<size_t> &sizes) {
+    const std::vector<std::string> &handles, const std::vector<void *> &buffers,
+    const std::vector<size_t> &sizes) {
     const size_t n = keys.size();
     std::vector<int64_t> out(n, toInt(ErrorCode::INVALID_PARAMS));
     if (!client_ || n != handles.size() || n != buffers.size() ||
