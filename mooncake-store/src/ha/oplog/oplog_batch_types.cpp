@@ -36,7 +36,8 @@ bool ValidateOpLogBatchRecordShape(const OpLogBatchRecord& batch,
     if (reason != nullptr) {
         reason->clear();
     }
-    if (batch.schema_version != kOpLogBatchRecordSchemaVersion) {
+    if (batch.schema_version != kOpLogBatchRecordSchemaVersion &&
+        batch.schema_version != kOpLogBatchRecordSchemaVersionLegacy) {
         SetReason(reason, "unsupported schema_version");
         return false;
     }

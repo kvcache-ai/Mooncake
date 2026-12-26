@@ -8,7 +8,10 @@
 
 namespace mooncake {
 
-static constexpr uint32_t kOpLogBatchRecordSchemaVersion = 1;
+// Version 2 stores tenant ids and object keys as Base64 so that arbitrary
+// bytes survive the JSON round trip. Version 1 is still accepted on read.
+static constexpr uint32_t kOpLogBatchRecordSchemaVersion = 2;
+static constexpr uint32_t kOpLogBatchRecordSchemaVersionLegacy = 1;
 static constexpr uint32_t kDurablePrefixSchemaVersion = 1;
 static constexpr int kOpLogBatchIdWidth = 20;
 

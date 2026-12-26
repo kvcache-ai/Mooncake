@@ -9,6 +9,8 @@
 #include <string>
 #include <vector>
 
+#include "common/base64.h"
+
 #if __has_include(<jsoncpp/json/json.h>)
 #include <jsoncpp/json/json.h>
 #else
@@ -278,7 +280,7 @@ TEST(OpLogBatchRecordCodecTest, EncodesCompactArraySchema) {
 
     ASSERT_TRUE(root.isArray());
     ASSERT_EQ(6u, root.size());
-    EXPECT_EQ(kOpLogBatchRecordSchemaVersion, root[0].asUInt());
+    EXPECT_EQ(kOpLogBatchRecordSchemaVersionLegacy, root[0].asUInt());
     EXPECT_EQ(3u, root[1].asUInt64());
     EXPECT_EQ(10u, root[2].asUInt64());
     EXPECT_EQ(10u, root[3].asUInt64());
@@ -308,6 +310,106 @@ TEST(OpLogBatchRecordCodecTest, RebuildsNonPersistedEntryFields) {
     EXPECT_EQ(0u, out.entries[0].timestamp_ms);
     EXPECT_EQ(0u, out.entries[0].prefix_hash);
     EXPECT_TRUE(VerifyOpLogChecksum(out.entries[0]));
+}
+
+TEST(OpLogBatchRecordCodecTest, PreservesBinaryObjectKey) {
+    // JSON strings cannot carry arbitrary bytes: JsonCpp replaces invalid UTF-8
+    // with U+FFFD. A binary key must survive the encode/decode round trip.
+    const std::string key(
+        "\x61\x05\xd6\xcc\x76\xaf\x40\x03\x25\xe9\x4d\x58\x8c\xe5\x11\xbe"
+        "\x5b\xfd\xbb\x73\xb4\x37\xdc\x51\xec\xa4\x39\x17\xd7\xa4\x3e\x3d",
+        32);
+    auto in = MakeBatch(3, {MakeEntry(10, OpType::PUT_END, key)});
+
+    const auto encoded = EncodeOpLogBatchRecord(in);
+    const auto root = ParseJson(encoded);
+    ASSERT_TRUE(root.isArray());
+    EXPECT_EQ(kOpLogBatchRecordSchemaVersion, root[0].asUInt());
+
+    OpLogBatchRecord out;
+    std::string reason;
+    ASSERT_TRUE(DecodeOpLogBatchRecord(encoded, &out, &reason)) << reason;
+    ASSERT_EQ(1u, out.entries.size());
+    EXPECT_EQ(key, out.entries[0].object_key);
+}
+
+TEST(OpLogBatchRecordCodecTest, PreservesBinaryTenantId) {
+    const std::string tenant("\x80tenant\xff", 8);
+    auto entry = MakeEntry(10);
+    entry.tenant_id = tenant;
+    auto in = MakeBatch(3, {entry});
+
+    OpLogBatchRecord out;
+    std::string reason;
+    ASSERT_TRUE(
+        DecodeOpLogBatchRecord(EncodeOpLogBatchRecord(in), &out, &reason))
+        << reason;
+    ASSERT_EQ(1u, out.entries.size());
+    EXPECT_EQ(tenant, out.entries[0].tenant_id);
+    EXPECT_EQ(entry.object_key, out.entries[0].object_key);
+}
+
+TEST(OpLogBatchRecordCodecTest, KeepsVersionOneForUtf8Fields) {
+    // Batches without binary fields keep the version 1 wire format so that an
+    // older standby can still follow a rolling upgrade.
+    const auto encoded = EncodeOpLogBatchRecord(MakeBatch(3, {MakeEntry(10)}));
+    const auto root = ParseJson(encoded);
+    ASSERT_TRUE(root.isArray());
+    EXPECT_EQ(kOpLogBatchRecordSchemaVersionLegacy, root[0].asUInt());
+    EXPECT_EQ("tenant", root[4][0][1].asString());
+    EXPECT_EQ("key", root[4][0][2].asString());
+}
+
+TEST(OpLogBatchRecordCodecTest, DecodesVersionOneBatch) {
+    Json::Value root(Json::arrayValue);
+    root.append(static_cast<Json::UInt>(1));
+    root.append(static_cast<Json::UInt64>(3));
+    root.append(static_cast<Json::UInt64>(10));
+    root.append(static_cast<Json::UInt64>(10));
+    Json::Value entry(Json::arrayValue);
+    entry.append(static_cast<Json::UInt>(1));
+    entry.append("tenant");
+    entry.append("legacy-key");
+    entry.append(base64::Encode("value"));
+    Json::Value entries(Json::arrayValue);
+    entries.append(entry);
+    root.append(entries);
+    Json::Value checksum_payload(Json::arrayValue);
+    for (Json::ArrayIndex i = 0; i < 5; ++i) {
+        checksum_payload.append(root[i]);
+    }
+    const auto serialized = WriteJson(checksum_payload);
+    root.append(static_cast<Json::UInt>(
+        XXH32(serialized.data(), serialized.size(), 0)));
+
+    OpLogBatchRecord out;
+    std::string reason;
+    ASSERT_TRUE(DecodeOpLogBatchRecord(WriteJson(root), &out, &reason))
+        << reason;
+    ASSERT_EQ(1u, out.entries.size());
+    EXPECT_EQ("legacy-key", out.entries[0].object_key);
+    EXPECT_EQ("tenant", out.entries[0].tenant_id);
+}
+
+TEST(OpLogBatchRecordCodecTest, RejectsNonCanonicalBase64Key) {
+    const std::string key("\x80\x81", 2);
+    auto root = ParseJson(EncodeOpLogBatchRecord(
+        MakeBatch(3, {MakeEntry(10, OpType::PUT_END, key)})));
+    ASSERT_TRUE(root.isArray());
+    ASSERT_EQ(6u, root.size());
+    root[4][0][2] = "%%%";
+    Json::Value checksum_payload(Json::arrayValue);
+    for (Json::ArrayIndex i = 0; i < 5; ++i) {
+        checksum_payload.append(root[i]);
+    }
+    const auto serialized = WriteJson(checksum_payload);
+    root[5] =
+        static_cast<Json::UInt>(XXH32(serialized.data(), serialized.size(), 0));
+
+    OpLogBatchRecord out;
+    std::string reason;
+    EXPECT_FALSE(DecodeOpLogBatchRecord(WriteJson(root), &out, &reason));
+    EXPECT_NE(std::string::npos, reason.find("base64"));
 }
 
 TEST(OpLogBatchRecordCodecTest, RoundTripsMultiEntryBatch) {
