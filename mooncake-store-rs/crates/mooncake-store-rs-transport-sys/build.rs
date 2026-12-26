@@ -13,6 +13,7 @@ fn main() {
         println!("cargo:rerun-if-env-changed={name}");
     }
     println!("cargo:rerun-if-changed=src/classic_shim.cc");
+    println!("cargo:rerun-if-changed=src/cuda_shim.cc");
     println!("cargo:rerun-if-changed=src/tent_shim.cc");
 
     if skip_native_build() {

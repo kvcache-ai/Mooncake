@@ -1,3 +1,4 @@
+use super::super::MemoryKind;
 use super::*;
 
 fn routed_status_writer(
@@ -34,6 +35,86 @@ fn routed_status_writer(
         .expect("writer should register");
     wait_for_membership_convergence(&[&storage, &writer]);
     (storage, writer, writer_transport)
+}
+
+#[test]
+fn cuda_put_uses_registered_subranges_for_remote_writes() {
+    let _guard = metrics_test_lock().lock();
+    reset_metrics();
+    let (owner, writer, transport) =
+        routed_status_writer(Arc::new(InMemoryMetadataBackend::new()), "cuda-direct");
+    let mut direct = [1u8, 2, 3, 4, 5];
+    let base = direct.as_mut_ptr().cast();
+    writer.register_buffer(base, direct.len()).unwrap();
+    // TestTransport reads host backing, so a registered range can stand in for a TE source.
+    writer
+        .state
+        .lock()
+        .registered_buffers
+        .get_mut(&(base as usize))
+        .unwrap()
+        .kind = MemoryKind::Cuda(0);
+    let src = direct[1..].as_ptr().cast();
+    writer
+        .batch_put_from(&[PutFromRequest::new("direct", src, 4)])
+        .unwrap();
+    let sources = transport.submitted_request_sources();
+    assert_eq!(sources[0][0], src as usize);
+    let route = writer.query_route("direct").unwrap().unwrap();
+    assert_eq!(route.replicas[0].checksum, None);
+    assert!(snapshot_metrics().put_missing_checksum >= 1);
+    assert!(matches!(
+        writer.put_from("direct", base.cast_const(), 4),
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(owner.get("direct").unwrap(), [2, 3, 4, 5]);
+    writer.put_from("single", src, 4).unwrap();
+    assert_eq!(owner.get("single").unwrap(), [2, 3, 4, 5]);
+    writer.unregister_buffer(base, direct.len()).unwrap();
+}
+
+#[test]
+fn registered_put_mixed_replica_checksums_match_in_both_orders() {
+    // Other PUT tests update the process-wide counter without taking metrics_test_lock.
+    const CHILD: &str = "MC_TEST_MIXED_REPLICA_CHECKSUM_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let thread = std::thread::current();
+        let name = thread.name().expect("named test thread");
+        assert!(name.contains("::batch_put_status_tests::"));
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let (remote, local) = batch_clients(4096, 4096);
+    let local_id = local.runtime_id();
+    let remote_id = remote.runtime_id();
+    let payload = b"mixed-replica-payload";
+    let expected = payload_checksum(payload);
+    for (key, owners) in [
+        ("local-first", [local_id, remote_id]),
+        ("remote-first", [remote_id, local_id]),
+    ] {
+        let policy = ReplicationPolicy::new()
+            .replica_count(2)
+            .prefer_local(false)
+            .preferred_storage_owners(owners.map(ClientRuntimeId::storage_key));
+        let before = snapshot_metrics().put_missing_checksum;
+        let statuses =
+            registered_batch_statuses(&local, &[PutRequest::new(key, payload).replication(policy)]);
+        assert!(statuses[0].is_ok(), "{key}: {statuses:?}");
+        let route = local.query_route(key).unwrap().unwrap();
+        assert_eq!(route.replicas.len(), owners.len());
+        for (replica, owner) in route.replicas.iter().zip(owners) {
+            assert_eq!(&replica.owner, owner, "{key}");
+            assert_eq!(replica.checksum, Some(expected), "{key}");
+        }
+        assert_eq!(snapshot_metrics().put_missing_checksum, before, "{key}");
+    }
 }
 
 #[test]
@@ -189,6 +270,10 @@ fn mixed_batch_evicts_only_unrelated_keys_on_a_specific_segment() {
 }
 
 fn pressure_clients(capacity: usize) -> (StoreClient, StoreClient) {
+    batch_clients(capacity, 0)
+}
+
+fn batch_clients(capacity: usize, writer_bytes: usize) -> (StoreClient, StoreClient) {
     let metadata = Arc::new(InMemoryMetadataBackend::new());
     let transport = Arc::new(TestTransport::new("pressure-storage-segment"));
     let peer = Arc::new(transport.peer("pressure-writer-segment"));
@@ -207,7 +292,7 @@ fn pressure_clients(capacity: usize) -> (StoreClient, StoreClient) {
         client
     };
     let storage = build("pressure-storage", transport, capacity);
-    let writer = build("pressure-writer", peer, 0);
+    let writer = build("pressure-writer", peer, writer_bytes);
     wait_for_membership_convergence(&[&storage, &writer]);
     (storage, writer)
 }

@@ -31,8 +31,8 @@ use mooncake_store_lifecycle::{
 };
 use mooncake_store_route::{RouteHitReporter, RouteOperations};
 use mooncake_store_rs_transport::{
-    Opcode, SegmentBuffer, SegmentInfo, TentEngine, TransferBatchHints, TransferPacingMode,
-    TransferRequest,
+    MemoryKind, Opcode, SegmentBuffer, SegmentInfo, TentEngine, TransferBatchHints,
+    TransferPacingMode, TransferRequest,
 };
 use parking_lot::Mutex;
 use tracing::{debug, info, info_span, trace, warn};
