@@ -518,6 +518,7 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
         if (scan_meta_result.error() ==
                 ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS ||
             scan_meta_result.error() == ErrorCode::RPC_FAIL ||
+            scan_meta_result.error() == ErrorCode::RPC_TIMEOUT ||
             scan_meta_result.error() == ErrorCode::INTERNAL_ERROR) {
             // A restarted owner may mount before the old incarnation expires.
             // Reuse the existing heartbeat rescan retry after that fence opens.
@@ -1549,7 +1550,12 @@ constexpr auto kReclaimPassBudget = std::chrono::seconds(2);
 bool FileStorage::FindDeadKeys(
     const std::vector<std::pair<int64_t, std::string>>& bucket_keys,
     bool offload_targets,
-    std::unordered_map<int64_t, std::vector<std::string>>& dead_keys) {
+    std::unordered_map<int64_t, std::vector<std::string>>& dead_keys,
+    const std::unordered_set<int64_t>& recovering) {
+    auto backend =
+        recovering.empty()
+            ? nullptr
+            : std::dynamic_pointer_cast<BucketStorageBackend>(storage_backend_);
     std::unordered_map<TenantId, std::vector<size_t>, TenantIdHash>
         indices_by_tenant;
     for (size_t i = 0; i < bucket_keys.size(); ++i) {
@@ -1577,8 +1583,25 @@ bool FileStorage::FindDeadKeys(
             for (size_t i = 0; i < results.size(); ++i) {
                 // Stored key: dead once the object is gone (replica lists omit
                 // unreadable replicas). Offload target: dead without ours.
+                const auto& [bucket_id, storage_key] =
+                    bucket_keys[indices[begin + i]];
                 bool dead = false;
                 if (results[i]) {
+                    // A lost completion reply need not wait for failover and
+                    // a full rescan. Reuse the heartbeat's existing query.
+                    if (backend && recovering.contains(bucket_id)) {
+                        for (const auto& replica : results[i]->replicas) {
+                            if (replica.status != ReplicaStatus::COMPLETE ||
+                                !is_ours(replica))
+                                continue;
+                            const auto& disk =
+                                replica.get_local_disk_descriptor();
+                            if (disk.client_id == client_->getClientId()) {
+                                backend->ConfirmStreamReplica(
+                                    bucket_id, storage_key, disk.object_size);
+                            }
+                        }
+                    }
                     dead = offload_targets &&
                            std::none_of(results[i]->replicas.begin(),
                                         results[i]->replicas.end(), is_ours);
@@ -1589,8 +1612,6 @@ bool FileStorage::FindDeadKeys(
                     return false;
                 }
                 if (dead) {
-                    const auto& [bucket_id, storage_key] =
-                        bucket_keys[indices[begin + i]];
                     dead_keys[bucket_id].push_back(storage_key);
                 }
             }
@@ -1647,8 +1668,9 @@ void FileStorage::ReclaimRemovedObjects() {
         }
         --reclaim_passes_left_;
 
-        auto candidates = bucket_backend->GetReclaimCandidates(
-            reclaim_cursor_, reclaim_keys_per_pass_);
+        std::unordered_set<int64_t> recovering;
+        auto candidates = bucket_backend->CollectReclaimCandidates(
+            reclaim_cursor_, reclaim_keys_per_pass_, &recovering);
         std::vector<std::pair<int64_t, std::string>> bucket_keys;
         for (size_t i = 0; i < candidates.size(); ++i) {
             auto& [bucket_id, storage_keys] = candidates[i];
@@ -1663,7 +1685,7 @@ void FileStorage::ReclaimRemovedObjects() {
             // A master that does not answer for every key voids this pass
             // and the previous one's verdicts; a later pass takes them again.
             if (!FindDeadKeys(bucket_keys, /*offload_targets=*/false,
-                              reclaim_dead_keys_)) {
+                              reclaim_dead_keys_, recovering)) {
                 LOG(WARNING) << "Reclaim pass skipped: the master did not "
                                 "answer for every key";
                 reclaim_dead_keys_.clear();
@@ -1995,11 +2017,16 @@ tl::expected<void, ErrorCode> FileStorage::RecoverOffloadedObjects(
             if (!recovered && (recovered.error() ==
                                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS ||
                                recovered.error() == ErrorCode::RPC_FAIL ||
+                               recovered.error() == ErrorCode::RPC_TIMEOUT ||
                                recovered.error() == ErrorCode::INTERNAL_ERROR))
                 retry_error = recovered.error();
-            if (!recovered)
+            if (!recovered) {
+                // The batch may still succeed. Mark this scan copy as
+                // deferred so it cannot release the stream's eviction guard.
+                metadatas[i].data_size = -1;
                 LOG(WARNING) << "Cold recovery deferred for key=" << keys[i]
                              << ", error=" << recovered.error();
+            }
             continue;
         }
         ordinary_keys.push_back(keys[i]);
