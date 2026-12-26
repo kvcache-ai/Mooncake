@@ -88,6 +88,7 @@ class Topology {
     void clear();
 
     Status discover(const std::vector<Platform*>& platforms);
+    bool usedPlatformDiscovery() const { return used_platform_discovery_; }
 
     Status parse(const std::string& json_content);
 
@@ -137,6 +138,9 @@ class Topology {
    public:
     std::vector<NicEntry> nic_list_;
     std::vector<MemEntry> mem_list_;
+
+   private:
+    bool used_platform_discovery_ = false;
 };
 
 class LocationParser {

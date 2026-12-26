@@ -1,14 +1,61 @@
 """Check that guard exits return safely and preserve Python exceptions."""
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import tent
 
 
 class PythonGuardTest(unittest.TestCase):
+    def test_config_report_is_a_startup_snapshot(self):
+        overrides = {
+            "MC_TENT_CONF": '{"log_level":"info"}',
+            "MC_BATCH_SUBMIT_THREADS": "2",
+            "MC_BATCH_SUBMIT_MIN_SIZE": "8",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "tent.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "rpc_server_hostname": "127.0.0.1",
+                        "batch_submit": {"min_descriptors": 4},
+                        "metrics": {"enabled": False},
+                    }
+                )
+            )
+            with patch.dict(os.environ, overrides):
+                engine = tent.TransferEngine(str(path))
+            path.unlink()
+            self.assertTrue(engine.available())
+            report = engine.get_config_report()
+            self.assertEqual(report["schema_version"], 1)
+            settings = report["settings"]
+            self.assertEqual(
+                settings["mooncake.tent.rpc_server_port"]["effective"],
+                engine.get_rpc_server_port(),
+            )
+            minimum = settings["mooncake.tent.batch_submit.min_descriptors"]
+            self.assertEqual(minimum["source"], "MC_BATCH_SUBMIT_MIN_SIZE")
+            self.assertEqual(minimum["effective"], 8)
+            self.assertEqual(
+                minimum["history"][-1], {"source": "caller_config", "value": 4}
+            )
+            snapshot = json.dumps(report, sort_keys=True)
+            minimum["history"].clear()
+            self.assertEqual(
+                json.dumps(engine.get_config_report(), sort_keys=True), snapshot
+            )
+
+            failed = tent.TransferEngine(str(path))
+            self.assertFalse(failed.available())
+            with self.assertRaises(tent.TentException):
+                failed.get_config_report()
+
     def test_context_manager_exits(self):
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "tent.json"

@@ -17,7 +17,7 @@
 #include <gtest/gtest.h>
 #include <unistd.h>
 
-#include "metadata/namespace.h"
+#include "metadata/namespace_table.h"
 #include "tenant/quota_policy_store.h"
 
 namespace mooncake {
@@ -30,38 +30,6 @@ namespace {
 
 const TenantId kTenantA("tenant-a");
 const TenantId kTenantB("tenant-b");
-
-// The store a policy is built over: namespaces it creates on demand with the
-// policy attached, a settable capacity, and every eviction it is asked for.
-class FakeStore final : public StoreControl {
-   public:
-    void VisitNamespaces(
-        const std::function<void(const TenantId&, route::ObjectRoute&)>& fn)
-        override {
-        for (auto& [tenant_id, ns] : namespaces) {
-            fn(tenant_id, ns->objects);
-        }
-    }
-
-    size_t ObjectCount(const TenantId& tenant_id) const override {
-        const auto it = namespaces.find(tenant_id);
-        return it == namespaces.end() ? 0 : it->second->objects.ObjectCount();
-    }
-
-    uint64_t AllocatableMemoryBytes() const override { return capacity; }
-
-    EvictionResult EvictNamespaceMemory(const TenantId& tenant_id,
-                                        uint64_t target_bytes) override {
-        evictions.emplace_back(tenant_id, target_bytes);
-        return {.freed_bytes = target_bytes, .evicted_objects = 1};
-    }
-
-    uint64_t capacity = 1 << 20;
-    std::unordered_map<TenantId, std::unique_ptr<metadata::Namespace>,
-                       TenantIdHash>
-        namespaces;
-    std::vector<std::pair<TenantId, uint64_t>> evictions;
-};
 
 std::vector<Replica> MemoryReplicas(
     std::initializer_list<ReplicaStatus> statuses) {
@@ -102,7 +70,7 @@ class TenantQuotaPolicyTest : public ::testing::Test {
 
     void TearDown() override {
         // The namespaces hold the accounts the policy hands out.
-        store_.namespaces.clear();
+        namespaces_.reset();
         policy_.reset();
         std::error_code ec;
         std::filesystem::remove(policy_path_, ec);
@@ -111,21 +79,22 @@ class TenantQuotaPolicyTest : public ::testing::Test {
     // Builds the policy over the same policy file, so registered tenants carry
     // over; namespaces must be created again afterwards.
     void MakePolicy(TenantQuotaPolicy::Options options) {
-        store_.namespaces.clear();
+        namespaces_.reset();
         policy_.reset();
-        policy_ = std::make_unique<TenantQuotaPolicy>(store_, options);
+        policy_ = std::make_unique<TenantQuotaPolicy>(
+            [this] { return capacity_; }, options);
+        namespaces_ = std::make_unique<metadata::NamespaceTable>(
+            [this](const TenantId& tenant_id) {
+                return std::make_unique<metadata::Namespace>(
+                    tenant_id, policy_.get(),
+                    policy_->OnNamespaceCreated(tenant_id));
+            });
         policy_->OpenPolicyStoreOrThrow("file", policy_path_, "test_cluster");
     }
 
     // The tenant's namespace, created on first use as the core would.
     metadata::Namespace& NamespaceOf(const TenantId& tenant_id) {
-        auto& ns = store_.namespaces[tenant_id];
-        if (ns == nullptr) {
-            ns = std::make_unique<metadata::Namespace>(
-                tenant_id, policy_.get(),
-                policy_->OnNamespaceCreated(tenant_id));
-        }
-        return *ns;
+        return namespaces_->GetOrCreate(tenant_id);
     }
 
     void Register(const TenantId& tenant_id, uint64_t quota_bytes) {
@@ -166,7 +135,8 @@ class TenantQuotaPolicyTest : public ::testing::Test {
                                       ("mooncake_tenant_quota_policy_test_" +
                                        std::to_string(::getpid()) + ".yaml"))
                                          .string();
-    FakeStore store_;
+    uint64_t capacity_ = 1 << 20;
+    std::unique_ptr<metadata::NamespaceTable> namespaces_;
     std::unique_ptr<TenantQuotaPolicy> policy_;
 };
 
@@ -198,7 +168,7 @@ TEST_F(TenantQuotaPolicyTest, AdmitsWritesOnlyForRegisteredTenants) {
     Register(kTenantA, 1000);
     auto admitted = policy_->AdmitWrite(kTenantA);
     ASSERT_TRUE(admitted.has_value());
-    EXPECT_NE(admitted->get(), nullptr);
+    EXPECT_TRUE(admitted->owns_lock());
 }
 
 TEST_F(TenantQuotaPolicyTest, AnAdmittedWriteHoldsOffAPolicyDelete) {
@@ -206,11 +176,12 @@ TEST_F(TenantQuotaPolicyTest, AnAdmittedWriteHoldsOffAPolicyDelete) {
     auto admitted = policy_->AdmitWrite(kTenantA);
     ASSERT_TRUE(admitted.has_value());
 
-    auto deleted = std::async(std::launch::async,
-                              [&] { return policy_->DeletePolicy(kTenantA); });
+    auto deleted = std::async(std::launch::async, [&] {
+        return policy_->DeletePolicy(kTenantA, *namespaces_);
+    });
     EXPECT_EQ(deleted.wait_for(std::chrono::milliseconds(50)),
               std::future_status::timeout);
-    admitted->reset();
+    admitted->unlock();
     EXPECT_TRUE(deleted.get().has_value());
     EXPECT_FALSE(policy_->IsTenantRegistered(kTenantA));
 }
@@ -381,14 +352,14 @@ TEST_F(TenantQuotaPolicyTest, RestoreRebuildsAccountsAndKeyWords) {
 
     // Restored metadata the policy never saw: a cursor changes objects and
     // words without reporting a write release.
-    for (auto& [tenant_id, ns] : store_.namespaces) {
-        for (auto object : ns->objects.WriteCursor()) {
+    namespaces_->Visit([](const TenantId&, metadata::Namespace& ns) {
+        for (auto object : ns.objects.WriteCursor()) {
             object.metadata().AddReplicas(
                 MemoryReplicas({ReplicaStatus::COMPLETE}));
             object.owner_state().policy_words = {0, 0};
         }
-    }
-    policy_->OnRestored();
+    });
+    policy_->OnRestored(*namespaces_);
 
     EXPECT_EQ(Charged(kTenantA), 500u);
     EXPECT_EQ(Charged(kTenantB), 100u);
@@ -408,12 +379,12 @@ TEST_F(TenantQuotaPolicyTest, RestoreRebuildsAccountsAndKeyWords) {
 }
 
 TEST_F(TenantQuotaPolicyTest, CapacityChangesReachTheEffectiveQuotas) {
-    store_.capacity = 1000;
+    capacity_ = 1000;
     Register(kTenantA, 1000);
     EXPECT_EQ(policy_->GetSnapshot(kTenantA)->effective_quota_bytes, 1000u);
     EXPECT_EQ(policy_->AllocatableCapacityBytes(), 1000u);
 
-    store_.capacity = 400;
+    capacity_ = 400;
     policy_->OnCapacityChanged();
     EXPECT_EQ(policy_->GetSnapshot(kTenantA)->effective_quota_bytes, 400u);
 }
@@ -424,7 +395,7 @@ TEST_F(TenantQuotaPolicyTest, ATenantWithObjectsCannotBeDeleted) {
     Put(kTenantA, "k", 0, 100, {ReplicaStatus::FAILED});
     ASSERT_EQ(Charged(kTenantA), 0u);
 
-    auto refused = policy_->DeletePolicy(kTenantA);
+    auto refused = policy_->DeletePolicy(kTenantA, *namespaces_);
     ASSERT_FALSE(refused.has_value());
     EXPECT_EQ(refused.error(), ErrorCode::TENANT_NOT_EMPTY);
     EXPECT_TRUE(policy_->IsTenantRegistered(kTenantA));
@@ -436,7 +407,7 @@ TEST_F(TenantQuotaPolicyTest, ATenantWithObjectsCannotBeDeleted) {
         ns.BeforeTearDown(*guard);
         guard->TearDown();
     }
-    EXPECT_TRUE(policy_->DeletePolicy(kTenantA).has_value());
+    EXPECT_TRUE(policy_->DeletePolicy(kTenantA, *namespaces_).has_value());
     EXPECT_FALSE(policy_->IsTenantRegistered(kTenantA));
 }
 
@@ -451,14 +422,14 @@ TEST_F(TenantQuotaPolicyTest, AWriteThatChargesNothingHoldsOffTheDelete) {
         ASSERT_EQ(Charged(kTenantA), 0u);
         ASSERT_EQ(ns.objects.ObjectCount(), 0u);
 
-        auto refused = policy_->DeletePolicy(kTenantA);
+        auto refused = policy_->DeletePolicy(kTenantA, *namespaces_);
         ASSERT_FALSE(refused.has_value());
         EXPECT_EQ(refused.error(), ErrorCode::TENANT_NOT_EMPTY);
         EXPECT_TRUE(policy_->IsTenantRegistered(kTenantA));
     }
     // Let go without publishing: the key's words are back to their initial
     // value and the tenant can go.
-    EXPECT_TRUE(policy_->DeletePolicy(kTenantA).has_value());
+    EXPECT_TRUE(policy_->DeletePolicy(kTenantA, *namespaces_).has_value());
     EXPECT_FALSE(policy_->IsTenantRegistered(kTenantA));
 
     auto guard = ns.objects.WriteKey("k");
@@ -478,11 +449,12 @@ TEST_F(TenantQuotaPolicyTest, MaintenanceEvictsTenantsOverTheWatermark) {
         {ReplicaStatus::COMPLETE, ReplicaStatus::COMPLETE});
     Put(kTenantB, "b", 0, 512, {ReplicaStatus::COMPLETE});
 
-    policy_->OnMaintenance();
+    auto targets =
+        policy_->CollectEvictionTargets(std::chrono::steady_clock::now());
     // A is evicted down to watermark - eviction_ratio = 1/2: 3/8 of 1024.
-    ASSERT_EQ(store_.evictions.size(), 1u);
-    EXPECT_EQ(store_.evictions[0].first, kTenantA);
-    EXPECT_EQ(store_.evictions[0].second, 384u);
+    ASSERT_EQ(targets.size(), 1u);
+    EXPECT_EQ(targets[0].tenant_id, kTenantA);
+    EXPECT_EQ(targets[0].target_bytes, 384u);
 }
 
 TEST_F(TenantQuotaPolicyTest, MaintenanceChecksAtMostOncePerInterval) {
@@ -493,9 +465,10 @@ TEST_F(TenantQuotaPolicyTest, MaintenanceChecksAtMostOncePerInterval) {
     Put(kTenantA, "a", 0, 448,
         {ReplicaStatus::COMPLETE, ReplicaStatus::COMPLETE});
 
-    policy_->OnMaintenance();
-    policy_->OnMaintenance();
-    EXPECT_EQ(store_.evictions.size(), 1u);
+    const auto now = std::chrono::steady_clock::now();
+    auto targets = policy_->CollectEvictionTargets(now);
+    EXPECT_TRUE(policy_->CollectEvictionTargets(now).empty());
+    EXPECT_EQ(targets.size(), 1u);
 }
 
 TEST_F(TenantQuotaPolicyTest, MaintenanceWithoutAWatermarkEvictsNothing) {
@@ -504,8 +477,9 @@ TEST_F(TenantQuotaPolicyTest, MaintenanceWithoutAWatermarkEvictsNothing) {
     Put(kTenantA, "a", 0, 1024,
         {ReplicaStatus::COMPLETE, ReplicaStatus::COMPLETE});
 
-    policy_->OnMaintenance();
-    EXPECT_TRUE(store_.evictions.empty());
+    auto targets =
+        policy_->CollectEvictionTargets(std::chrono::steady_clock::now());
+    EXPECT_TRUE(targets.empty());
 }
 
 }  // namespace

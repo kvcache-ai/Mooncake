@@ -273,9 +273,11 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
     // returns, so whatever the poller must find in place (the posted
     // device, the set entry) has to be written first. Slices the hardware
     // rejects come back with `failed` set; the caller undoes what it did for
-    // them.
+    // them. `before_post`, when given, runs once after the last `on_post`
+    // and before ibv_post_send, for what the caller gathered across them.
     int submitSlices(std::vector<RdmaSlice*>& slice_list, int qp_index,
-                     const std::function<void(RdmaSlice*)>& on_post = {});
+                     const std::function<void(RdmaSlice*)>& on_post = {},
+                     const std::function<void()>& before_post = {});
 
     int submitRecvImmDataRequest(int qp_index, uint64_t id);
 
@@ -344,6 +346,10 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
     void rearmNotifyRecv(size_t idx);
     void repostAllNotifyRecvs();
 
+    // Allocates and registers the send buffer unless that has been done.
+    // Requires notify_send_mutex_ and a connected notify QP.
+    bool ensureNotifySendBuffer();
+
     static char* notifySlotPtr(char* base, size_t idx);
     static bool encodeNotifyPayload(char* slot, const std::string& name,
                                     const std::string& msg, uint32_t* out_len);
@@ -397,11 +403,15 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
 
     // Notification buffers. Send and recv each use one contiguous host buffer
     // split into kNotifyMaxPendingSends slots, registered with a single MR.
+    // They are not zero-filled: only bytes a notification wrote are ever read.
+    // The send buffer exists only once this endpoint has sent a notification.
     static constexpr size_t kNotifyBufferSize = 65536;  // 64 KB
     static constexpr size_t kNotifyMaxPendingSends = 256;
-    std::vector<char> notify_recv_buffer_;
+    static constexpr size_t kNotifyBufferBytes =
+        kNotifyBufferSize * kNotifyMaxPendingSends;
+    std::unique_ptr<char[]> notify_recv_buffer_;
     ibv_mr* notify_recv_mr_ = nullptr;
-    std::vector<char> notify_send_buffer_;
+    std::unique_ptr<char[]> notify_send_buffer_;
     ibv_mr* notify_send_mr_ = nullptr;
     // Serializes notification buffer/QP access against deconstruction.
     std::mutex notify_resource_mutex_;

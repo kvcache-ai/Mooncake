@@ -211,13 +211,25 @@ MooncakeWorker::MooncakeWorker(int cuda_device_index)
     }
 
     if (cuda_device_index_ >= 0) {
-        for (auto& enqueue_stream : enqueue_streams_) {
+        for (size_t i = 0; i < kNumCudaTasks_; ++i) {
             auto stream_result =
                 GpuStream::createNonBlocking(cuda_device_index_);
             PG_ASSERT(stream_result.has_value(),
                       "create CUDA worker enqueue stream failed: ",
                       stream_result.error().message);
-            enqueue_stream.emplace(std::move(stream_result).value());
+            enqueue_streams_[i].emplace(std::move(stream_result).value());
+
+            auto entry_event_result = GpuEvent::create(cuda_device_index_);
+            PG_ASSERT(entry_event_result.has_value(),
+                      "create CUDA worker entry event failed: ",
+                      entry_event_result.error().message);
+            entry_events_[i].emplace(std::move(entry_event_result).value());
+
+            auto return_event_result = GpuEvent::create(cuda_device_index_);
+            PG_ASSERT(return_event_result.has_value(),
+                      "create CUDA worker return event failed: ",
+                      return_event_result.error().message);
+            return_events_[i].emplace(std::move(return_event_result).value());
         }
     }
 
@@ -357,16 +369,27 @@ void MooncakeWorker::putTaskCuda(
     CollectivePeerTable peers;
     if (meta->peerMappings) meta->peerMappings->resolve(is_capturing, peers);
 
-    auto event_start_result = GpuEvent::create(issue_stream.deviceIndex());
-    PG_ASSERT(event_start_result.has_value(),
-              "create CUDA worker entry event failed: ",
-              event_start_result.error().message);
-    auto event_start = std::move(event_start_result).value();
-    PG_ASSERT_OK(event_start.record(issue_stream));
-    PG_ASSERT_OK(enq_stream.waitEvent(event_start));
+    auto select_event = [&](std::optional<GpuEvent>& pooled,
+                            std::optional<GpuEvent>& capture_scratch,
+                            int device_index, const char* role) -> GpuEvent& {
+        if (!is_capturing) {
+            return pooled.value();
+        }
+        auto event_result = GpuEvent::create(device_index);
+        PG_ASSERT(event_result.has_value(), "create CUDA worker ", role,
+                  " event failed: ", event_result.error().message);
+        capture_scratch.emplace(std::move(event_result).value());
+        return *capture_scratch;
+    };
 
-    std::vector<CudaTaskSubmissionToken> submitted_tasks;
-    submitted_tasks.reserve((tensorSize + chunkSize - 1) / chunkSize);
+    std::optional<GpuEvent> capture_entry_event;
+    GpuEvent& entry_event =
+        select_event(entry_events_[cudaTaskSlot], capture_entry_event,
+                     issue_stream.deviceIndex(), "entry");
+    PG_ASSERT_OK(entry_event.record(issue_stream));
+    PG_ASSERT_OK(enq_stream.waitEvent(entry_event));
+
+    uint64_t last_task_sequence = 0;
 
     // Keep every chunk of one collective on the same task slot and enqueue
     // stream. The next collective rotates to the other CUDA task slot.
@@ -376,8 +399,7 @@ void MooncakeWorker::putTaskCuda(
 
         const uint64_t taskSequence =
             next_cuda_task_sequence_.fetch_add(1, std::memory_order_relaxed);
-        submitted_tasks.push_back(
-            {.task_id = taskId, .sequence = taskSequence});
+        last_task_sequence = taskSequence;
         copyToSendBuffer(
             (void*)meta->segmentInfos[meta->rank].send_buffer[bufferOffset],
             pos, realSize, enq_stream.get());
@@ -438,17 +460,16 @@ void MooncakeWorker::putTaskCuda(
     // gate. The submission step includes waiting for the targets to read the
     // half (AWAITING_READERS), so when a chunk reuses a half whose last run a
     // target has not read yet, the caller waits here for that read too.
-    if (!is_capturing) {
-        waitUntilTasksSubmitted(submitted_tasks);
+    if (!is_capturing && last_task_sequence != 0) {
+        waitUntilTasksSubmitted(taskId, last_task_sequence);
     }
 
-    auto event_end_result = GpuEvent::create(enq_stream.deviceIndex());
-    PG_ASSERT(event_end_result.has_value(),
-              "create CUDA worker return event failed: ",
-              event_end_result.error().message);
-    auto event_end = std::move(event_end_result).value();
-    PG_ASSERT_OK(event_end.record(enq_stream));
-    PG_ASSERT_OK(issue_stream.waitEvent(event_end));
+    std::optional<GpuEvent> capture_return_event;
+    GpuEvent& return_event =
+        select_event(return_events_[cudaTaskSlot], capture_return_event,
+                     enq_stream.deviceIndex(), "return");
+    PG_ASSERT_OK(return_event.record(enq_stream));
+    PG_ASSERT_OK(issue_stream.waitEvent(return_event));
 }
 
 }  // namespace mooncake

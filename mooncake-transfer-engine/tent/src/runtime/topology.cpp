@@ -43,6 +43,7 @@ Topology::~Topology() {}
 bool Topology::empty() const { return nic_list_.empty() && mem_list_.empty(); }
 
 void Topology::clear() {
+    used_platform_discovery_ = false;
     nic_list_.clear();
     mem_list_.clear();
 }
@@ -112,6 +113,7 @@ Status Topology::discover(const std::vector<Platform*>& platforms) {
     for (auto& entry : platforms) {
         CHECK_STATUS(entry->probe(nic_list_, mem_list_));
     }
+    used_platform_discovery_ = !platforms.empty();
 #ifdef USE_UB
     // UB discovery is intentionally adapter-backed instead of inferring UB
     // devices from verbs/sysfs names. One topology NIC is emitted per EID and

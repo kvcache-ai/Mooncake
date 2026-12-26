@@ -34,11 +34,20 @@ pub enum StoreError {
     #[error("metadata error: {0}")]
     Metadata(String),
 
+    #[error("route CAS outcome unknown: {0}")]
+    RouteCasUnknown(#[source] Box<StoreError>),
+
     #[error("transport error: {0}")]
     Transport(String),
 
     #[error("backpressure: {0}")]
     Backpressure(String),
+}
+
+impl StoreError {
+    pub fn into_route_cas_unknown(self) -> Self {
+        Self::RouteCasUnknown(Box::new(self))
+    }
 }
 
 #[cfg(test)]

@@ -197,3 +197,38 @@ TEST(CudaPointerGpuTest, ExportDmabufAlignmentSubRangeAndContextRestoration) {
     EXPECT_EQ(cudaSuccess, cudaFree(unaligned));
     EXPECT_EQ(cudaSuccess, cudaFree(base));
 }
+
+TEST(CudaPointerGpuTest, ExportDmabufDoesNotShortCircuitOnPeerMemoryEnv) {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) GTEST_SKIP();
+    ASSERT_EQ(cudaSuccess, cudaSetDevice(0));
+    CudaPlatform platform(nullptr);
+
+    void* dev_ptr = nullptr;
+    ASSERT_EQ(cudaSuccess, cudaMalloc(&dev_ptr, 4096));
+
+    const char* prev_peermem = std::getenv("WITH_NVIDIA_PEERMEM");
+    const std::string saved_peermem = prev_peermem ? prev_peermem : "";
+    ASSERT_EQ(0, ::setenv("WITH_NVIDIA_PEERMEM", "1", 1));
+
+    DmabufExport exp;
+    Status s = platform.exportDmabuf(dev_ptr, 4096, exp);
+
+    if (prev_peermem != nullptr) {
+        ::setenv("WITH_NVIDIA_PEERMEM", saved_peermem.c_str(), 1);
+    } else {
+        ::unsetenv("WITH_NVIDIA_PEERMEM");
+    }
+
+    if (s.ok()) {
+        EXPECT_GE(exp.fd, 0);
+        EXPECT_TRUE(exp.close_fd);
+        exp.close();
+    } else {
+        EXPECT_TRUE(s.IsNotImplemented()) << s.ToString();
+        EXPECT_EQ(std::string(s.message()).find("peer-memory"),
+                  std::string::npos)
+            << s.ToString();
+    }
+    EXPECT_EQ(cudaSuccess, cudaFree(dev_ptr));
+}

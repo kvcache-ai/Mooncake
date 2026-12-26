@@ -168,6 +168,8 @@ One driver may call the transfer from several threads; catalog calls are seriali
 
 Appends only take effect through the catalog that indexes the fragment: a writer that appends on its own handle gets a new handle the driver never sees. Likewise, after handing a handle to a managed registration, the writer should not clean it up itself.
 
+Pass the keys to `DataProtoCatalogTransfer.append()` in fragment row order. The append resolves existing field locations before writing. At publication, the catalog rejects the entire append if any key no longer refers to its row, a resolved field location changed, or a target key already has a field with the same name. The transfer cleans up the unpublished fields. Check the current fragment and fields before retrying.
+
 ## Tensor and ndarray behavior
 
 Tensor fields are stored through the best available Mooncake path:
@@ -212,6 +214,29 @@ result = transfer.get_dataproto(
 ```
 
 The destination owner or lease must remain alive for as long as the materialized data may be used.
+
+## Payload-only tensor destinations
+
+`FieldSchema.direct_alignment` opts a dense `torch_tensor` field into a strict read into a caller-owned contiguous CPU/CUDA tensor. Other fields keep ordinary materialization. The same declaration is available on `StructuredObjectPayload.field_schemas`.
+
+```python
+ref = transfer.put_dataproto(data, field_schemas={
+    "selection": FieldSchema(codec="torch_tensor", direct_alignment=64),
+})
+lease = transfer.buffer_pool.register_external_region(
+    target.data_ptr(), target.nbytes, owner=target.untyped_storage()
+)
+try:
+    with lease.borrow():
+        result = transfer.get_dataproto(ref, destinations={
+            "selection": tensor_destination(target, alignment=64, pre_registered=True),
+        })
+        assert result["batch"]["selection"] is target
+finally:
+    lease.release()
+```
+
+The caller keeps the target registered and controls consumer completion. Drain I/O and consumers, release borrows and leases, then close or reconfigure the Store. Raw register/unregister of managed ranges is unsupported. Reads validate layout, shape, dtype, alignment, bounds and cross-field overlap; unsupported paths fail without staging. Whole reads and row selections are supported. Strict I/O requires a classic Transfer Engine memory replica; TCP and TENT are rejected. CUDA reads wait for prior work on the calling stream. Failed unregisters keep ownership for retry through `retry_pending_external_registrations()`, ambiguous registrations pin the owner until process exit, and scatter views pass `allocation=output_tensor` so the root meets schema alignment.
 
 ## Copy policy
 
