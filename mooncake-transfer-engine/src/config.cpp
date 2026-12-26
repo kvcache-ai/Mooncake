@@ -549,6 +549,10 @@ void loadGlobalConfig(GlobalConfig& config) {
         }
     }
 
+    if (const char* value = std::getenv("MC_TCP_CUDA_CALLER_ORDERED"))
+        parseBoolConfigEnv(value, "MC_TCP_CUDA_CALLER_ORDERED",
+                           config.tcp_cuda_caller_ordered);
+
     const char* disable_metacache = std::getenv("MC_DISABLE_METACACHE");
     if (disable_metacache) {
         config.metacache = false;
