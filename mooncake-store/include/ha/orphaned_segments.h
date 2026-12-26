@@ -36,7 +36,9 @@ struct OrphanedSegment {
     uint64_t charged_bytes = 0;
     // Live memory replicas restored onto the segment, grouped by tenant so
     // TenantId is not repeated per replica and remount looks up each namespace
-    // once.
+    // once. Entries may transition to pending-REMOVED before remount and still
+    // retain their memory range until removal is durable (see
+    // RetainsRestoredMemoryRange).
     std::unordered_map<TenantId, std::vector<OrphanedReplica>, TenantIdHash>
         replicas_by_tenant;
 };
