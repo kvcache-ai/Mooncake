@@ -144,6 +144,7 @@ class FakeTransport : public Transport {
 
     std::atomic<int> install_calls{0};
     std::atomic<int> submit_calls{0};
+    std::atomic<int> cancellable_submits{0};
     // Number of individual requests handed to submitTransferTasks().
     std::atomic<int> submitted_request_count{0};
     std::atomic<int> status_calls{0};
@@ -178,6 +179,7 @@ class FakeTransport : public Transport {
     Status submitTransferTasks(
         SubBatchRef batch, const std::vector<Request>& request_list) override {
         ++submit_calls;
+        if (batch->require_post_submit_cancellation) ++cancellable_submits;
         submitted_request_count += (int)request_list.size();
         if (force_submit_fail_) {
             return Status::InternalError(
@@ -717,7 +719,7 @@ TEST(EngineFailoverE2E, PostSubmitCancellationRequirementPinsValidatedRoute) {
 
     std::vector<uint8_t> buffer(4096, 0xA5);
     ASSERT_TRUE(engine.registerLocalMemory(buffer.data(), buffer.size()).ok());
-    const auto batch_id = engine.allocateBatch(1);
+    const auto batch_id = engine.allocateBatch(2);
     ASSERT_NE(batch_id, static_cast<BatchID>(0));
 
     Request request;
@@ -732,9 +734,16 @@ TEST(EngineFailoverE2E, PostSubmitCancellationRequirementPinsValidatedRoute) {
             engine, batch_id, {request})
             .ok());
     EXPECT_EQ(transport->submit_calls.load(), 1);
+    EXPECT_EQ(transport->cancellable_submits.load(), 1);
     TransferStatus status;
     ASSERT_TRUE(engine.getTransferStatus(batch_id, 0, status).ok());
     EXPECT_EQ(status.s, COMPLETED);
+
+    // An ordinary submit reusing the same sub-batch goes through the queue.
+    ASSERT_TRUE(engine.submitTransfer(batch_id, {request}).ok());
+    EXPECT_EQ(pollUntilDone(engine, batch_id, 1).s, COMPLETED);
+    EXPECT_EQ(transport->submit_calls.load(), 2);
+    EXPECT_EQ(transport->cancellable_submits.load(), 1);
     EXPECT_TRUE(engine.freeBatch(batch_id).ok());
     EXPECT_TRUE(
         engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());

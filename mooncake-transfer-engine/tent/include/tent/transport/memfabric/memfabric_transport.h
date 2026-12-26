@@ -2,6 +2,7 @@
 #define MEMFABRIC_TRANSPORT_H_
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <memory>
 #include <map>
@@ -35,7 +36,18 @@ struct MemFabricConfig {
 struct MemFabricCopyCompletion {
     std::atomic<TransferStatusEnum> status{TransferStatusEnum::PENDING};
 };
+
+struct MemFabricStoreCopy {
+    // INITIAL is cancellable. A worker claims all slices of a task at once.
+    std::atomic<TransferStatusEnum> status{INITIAL};
+    size_t slices = 0;
+    std::chrono::steady_clock::time_point deadline;
+    bool timed_out = false;  // protected by inflight_mu_
+    std::atomic<bool> uncertain{false};
+};
+
 struct MemFabricTask {
+    std::shared_ptr<MemFabricStoreCopy> store_copy;
     std::shared_ptr<MemFabricCopyCompletion> gva_completion;
     Request request;
     volatile TransferStatusEnum status_word = TransferStatusEnum::PENDING;
@@ -66,6 +78,8 @@ class MemFabricTransport : public Transport {
                    std::shared_ptr<Config> conf = nullptr) override;
     Status uninstall() override;
     Status quiesce() override;
+    bool supportsCancellation() const override;
+    Status cancelTransferTask(SubBatchRef batch, int task_id) override;
 
     Status allocateSubBatch(SubBatchRef& batch, size_t max_size) override;
     Status freeSubBatch(SubBatchRef& batch) override;
@@ -92,6 +106,10 @@ class MemFabricTransport : public Transport {
     bool supportNotification() const override { return false; }
 
    private:
+    // Only Store scatter on supported device protocols uses this queue.
+    // Workers own their descriptors and never access a SubBatch or its lock.
+    bool store_scatter_ = false;
+    std::unique_ptr<ThreadPool> store_workers_;
     struct GvaCopyGroup {
         std::vector<MemFabricGvaCopy> copies;
         std::shared_ptr<MemFabricCopyCompletion> completion =

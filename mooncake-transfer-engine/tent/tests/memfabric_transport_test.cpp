@@ -606,6 +606,28 @@ int32_t mockSmemTransBatchStatusQuery(smem_trans_t, uint64_t batchId,
     return query_ret;
 }
 
+int32_t mockStoreCopy(const void** src, void** dst, size_t* sizes,
+                      uint32_t count) {
+    std::unique_lock<std::mutex> lock(g_state->mu);
+    ++g_state->batch_copy_calls;
+    g_state->cv.notify_all();
+    if (!g_state->cv.wait_for(lock, std::chrono::seconds(8),
+                              [] { return !g_state->block_submit; }))
+        return SM_INVALID_PARAM;
+    for (uint32_t i = 0; i < count; ++i) std::memcpy(dst[i], src[i], sizes[i]);
+    return SM_OK;
+}
+
+int32_t mockStoreRead(smem_trans_t, void** local, const char*,
+                      const void** remote, size_t* sizes, uint32_t count,
+                      uint32_t) {
+    return mockStoreCopy(remote, local, sizes, count);
+}
+int32_t mockStoreWrite(smem_trans_t, const void** local, const char*,
+                       void** remote, size_t* sizes, uint32_t count, uint32_t) {
+    return mockStoreCopy(local, remote, sizes, count);
+}
+
 int32_t mockSmemSetLogLevel(int) {
     std::unique_lock<std::mutex> lock(g_state->mu);
     g_state->set_log_level_calls++;
@@ -682,6 +704,21 @@ class MemFabricTransportTest : public ::testing::Test {
         std::lock_guard<std::mutex> lock(transport.inflight_mu_);
         return transport.initializeLocked();
     }
+
+    void BlockStoreCopies(bool block) {
+        std::lock_guard<std::mutex> lock(state_->mu);
+        state_->block_submit = block;
+        state_->cv.notify_all();
+    }
+
+    bool WaitForStorePosts(int count) {
+        std::unique_lock<std::mutex> lock(state_->mu);
+        return state_->cv.wait_for(lock, std::chrono::seconds(3), [&] {
+            return state_->batch_copy_calls >= count;
+        });
+    }
+
+    void DisableSyncRead() { MemFabricUnderApi::pSmemTransBatchRead = nullptr; }
 
     // Complete both phases for tests that exercise the native transport.
     Status Install(const char* protocol = "device_rdma", bool store = false) {
@@ -882,6 +919,8 @@ void MemFabricTransportTest::InstallMockApi() {
     MemFabricUnderApi::pSmemTransBatchRegisterMem =
         &mockSmemTransBatchRegisterMem;
     MemFabricUnderApi::pSmemTransDeregisterMem = &mockSmemTransDeregisterMem;
+    MemFabricUnderApi::pSmemTransBatchRead = mockStoreRead;
+    MemFabricUnderApi::pSmemTransBatchWrite = mockStoreWrite;
     MemFabricUnderApi::pSmemTransBatchCopy = &mockSmemTransBatchCopy;
     MemFabricUnderApi::pSmemTransBatchStatusQuery =
         &mockSmemTransBatchStatusQuery;
@@ -1059,6 +1098,7 @@ TEST_F(MemFabricTransportTest, StoreProtocolOverridesTransportAndAllocator) {
         InstallMockApi();
         ASSERT_TRUE(Install("device_urma", true).ok());
         EXPECT_EQ(Protocol(), store_protocol);
+        EXPECT_TRUE(transport_->supportsCancellation());
         EXPECT_EQ(memfabric_use_fabric_mem("ascend"),
                   std::string(store_protocol) == "device_sdma");
         EXPECT_STREQ(std::getenv("MF_PROTOCOL"), "device_urma");
@@ -1376,6 +1416,222 @@ TEST_F(MemFabricTransportTest, MixedWriteAndReadToSamePeerSubmitsTwoBatches) {
             EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
             EXPECT_EQ(status.transferred_bytes, requests[i].length);
         }
+    }
+}
+
+class MemFabricStoreProtocolTest
+    : public MemFabricTransportTest,
+      public ::testing::WithParamInterface<const char*> {};
+
+TEST_P(MemFabricStoreProtocolTest, StandaloneRejectsScatterCancellation) {
+    ASSERT_TRUE(Install(GetParam()).ok());
+    EXPECT_FALSE(transport_->supportsCancellation());
+}
+
+TEST_P(MemFabricStoreProtocolTest, StoreAcceptsScatterCancellation) {
+    ASSERT_TRUE(Install(GetParam(), true).ok());
+    ASSERT_TRUE(transport_->supportsCancellation());
+    ASSERT_TRUE(transport_->allocateSubBatch(batch_, 2).ok());
+    EXPECT_TRUE(transport_->cancelTransferTask(batch_, -1).IsInvalidArgument());
+    EXPECT_TRUE(transport_->cancelTransferTask(batch_, 0).IsInvalidArgument());
+}
+
+TEST_P(MemFabricStoreProtocolTest, StoreOrdinaryReadWriteUseNativeAsync) {
+    ASSERT_TRUE(Install(GetParam(), true).ok());
+    ASSERT_TRUE(transport_->allocateSubBatch(batch_, 2).ok());
+    state_->copy_data = true;
+    char src = 'x', dst = 'y', remote_src = 'a', remote_dst = 'b';
+    ASSERT_TRUE(
+        transport_
+            ->submitTransferTasks(
+                batch_,
+                {MakeWrite(&src, reinterpret_cast<uint64_t>(&remote_dst), 1),
+                 MakeRead(&dst, reinterpret_cast<uint64_t>(&remote_src), 1)})
+            .ok());
+    auto* sub = static_cast<MemFabricSubBatch*>(batch_);
+    ASSERT_EQ(sub->task_list.size(), 2u);
+    for (int i = 0; i < 2; ++i) {
+        EXPECT_FALSE(sub->task_list[i].store_copy);
+        EXPECT_TRUE(
+            transport_->cancelTransferTask(batch_, i).IsNotImplemented());
+    }
+    ASSERT_TRUE(transport_->freeSubBatch(batch_).ok());
+    EXPECT_EQ(state_->batch_opcodes.size(), 2u);
+    EXPECT_EQ(state_->status_query_calls, 2);
+    EXPECT_EQ(remote_dst, src);
+    EXPECT_EQ(dst, remote_src);
+}
+
+TEST_P(MemFabricStoreProtocolTest,
+       StoreMixedSubmissionsKeepIndependentCompletion) {
+    ASSERT_TRUE(Install(GetParam(), true).ok());
+    ASSERT_TRUE(transport_->allocateSubBatch(batch_, 2).ok());
+    char src = 'x', scatter_dst = 'y', async_dst = 'z';
+    auto read = [&](char* dst) {
+        return MakeRead(dst, reinterpret_cast<uint64_t>(&src), 1);
+    };
+    state_->copy_data = true;
+    // Exercise a native ID equal to the default ID of a worker task.
+    state_->next_batch_id = 0;
+    batch_->require_post_submit_cancellation = true;
+    ASSERT_TRUE(
+        transport_->submitTransferTasks(batch_, {read(&scatter_dst)}).ok());
+    batch_->require_post_submit_cancellation = false;
+    ASSERT_TRUE(
+        transport_->submitTransferTasks(batch_, {read(&async_dst)}).ok());
+    auto* sub = static_cast<MemFabricSubBatch*>(batch_);
+    ASSERT_TRUE(sub->task_list[0].store_copy);
+    ASSERT_FALSE(sub->task_list[1].store_copy);
+    TransferStatus status{};
+    ASSERT_TRUE(transport_->getTransferStatus(batch_, 1, status).ok());
+    EXPECT_EQ(status.s, COMPLETED);
+    EXPECT_EQ(sub->pending_batch_count, 1u);
+    EXPECT_EQ(sub->task_list[0].status_word, PENDING);
+    ASSERT_TRUE(transport_->freeSubBatch(batch_).ok());
+    EXPECT_EQ(InflightCount(), 0);
+    EXPECT_EQ(scatter_dst, src);
+    EXPECT_EQ(async_dst, src);
+    EXPECT_EQ(state_->status_query_calls, 1);
+}
+
+TEST_P(MemFabricStoreProtocolTest, StoreKeepsAsyncPathWithoutSyncApi) {
+    DisableSyncRead();
+    ASSERT_TRUE(Install(GetParam(), true).ok());
+    EXPECT_FALSE(transport_->supportsCancellation());
+    ASSERT_TRUE(transport_->allocateSubBatch(batch_, 1).ok());
+    char local[32]{};
+    batch_->require_post_submit_cancellation = true;
+    EXPECT_TRUE(transport_
+                    ->submitTransferTasks(
+                        batch_, {MakeRead(local, 0x1000, sizeof(local))})
+                    .IsNotImplemented());
+    EXPECT_EQ(batch_->size(), 0u);
+    batch_->require_post_submit_cancellation = false;
+    ASSERT_TRUE(transport_
+                    ->submitTransferTasks(
+                        batch_, {MakeRead(local, 0x1000, sizeof(local))})
+                    .ok());
+    EXPECT_TRUE(transport_->cancelTransferTask(batch_, 0).IsNotImplemented());
+    SetQueryResult(SM_OK);
+    ASSERT_TRUE(transport_->freeSubBatch(batch_).ok());
+    EXPECT_EQ(state_->status_query_calls, 1);
+}
+
+TEST_P(MemFabricStoreProtocolTest,
+       StoreCancelDrainsPostedAndSkipsQueuedRanges) {
+    ASSERT_TRUE(Install(GetParam(), true).ok());
+    ASSERT_TRUE(transport_->allocateSubBatch(batch_, 6).ok());
+    batch_->require_post_submit_cancellation = true;
+    std::array<char, 32> source{}, target{};
+    source.fill('X');
+    auto read = [&](size_t index) {
+        return MakeRead(target.data() + index,
+                        reinterpret_cast<uint64_t>(source.data() + index), 1);
+    };
+    // Occupy both workers so the third group stays cancellable.
+    BlockStoreCopies(true);
+    ASSERT_TRUE(transport_->submitTransferTasks(batch_, {read(0)}).ok());
+    ASSERT_TRUE(transport_->submitTransferTasks(batch_, {read(1)}).ok());
+    ASSERT_TRUE(WaitForStorePosts(2));
+    ASSERT_TRUE(
+        transport_->submitTransferTasks(batch_, {read(2), read(3), read(4)})
+            .ok());
+    ASSERT_TRUE(transport_->submitTransferTasks(batch_, {read(5)}).ok());
+    for (int i : {0, 3, 5}) {
+        EXPECT_TRUE(transport_->cancelTransferTask(batch_, i).ok());
+        EXPECT_TRUE(transport_->cancelTransferTask(batch_, i).ok());
+    }
+    TransferStatus status{};
+    EXPECT_TRUE(transport_->getTransferStatus(batch_, 0, status).ok());
+    EXPECT_EQ(status.s, PENDING);
+    EXPECT_TRUE(transport_->getTransferStatus(batch_, 3, status).ok());
+    EXPECT_EQ(status.s, CANCELED);
+    EXPECT_EQ(status.transferred_bytes, 0u);
+    EXPECT_EQ(target[3], 0);
+    BlockStoreCopies(false);
+    ASSERT_TRUE(transport_->quiesce().ok());
+    for (int i = 0; i < 6; ++i) {
+        const bool skipped = i == 3 || i == 5;
+        EXPECT_TRUE(transport_->getTransferStatus(batch_, i, status).ok());
+        EXPECT_EQ(status.s, skipped ? CANCELED : COMPLETED);
+        EXPECT_EQ(status.transferred_bytes, skipped ? 0u : 1u);
+        EXPECT_EQ(target[i], skipped ? 0 : 'X');
+    }
+    EXPECT_TRUE(transport_->cancelTransferTask(batch_, 0).ok());
+    EXPECT_EQ(state_->batch_copy_calls, 3);
+    EXPECT_EQ(InflightCount(), 0);
+    EXPECT_EQ(batch_->size(), 6u);
+}
+
+TEST_P(MemFabricStoreProtocolTest, ExpiredStoreReadNeverReachesDevice) {
+    ASSERT_TRUE(Install(GetParam(), true).ok());
+    ASSERT_TRUE(transport_->allocateSubBatch(batch_, 1).ok());
+    batch_->require_post_submit_cancellation = true;
+    char src = 'x', dst = 'y';
+    SetTransferTimeout(0);
+    ASSERT_TRUE(
+        transport_
+            ->submitTransferTasks(
+                batch_, {MakeRead(&dst, reinterpret_cast<uint64_t>(&src), 1)})
+            .ok());
+    SetTransferTimeout(3000);
+    ASSERT_TRUE(transport_->quiesce().ok());
+    TransferStatus status{};
+    ASSERT_TRUE(transport_->getTransferStatus(batch_, 0, status).ok());
+    EXPECT_EQ(status.s, TIMEOUT);
+    ASSERT_TRUE(transport_->uninstall().ok());
+    EXPECT_EQ(state_->batch_copy_calls, 0);
+    EXPECT_EQ(dst, 'y');
+}
+
+TEST_P(MemFabricStoreProtocolTest, StoreTimeoutWaitsForLateWrite) {
+    ASSERT_TRUE(Install(GetParam(), true).ok());
+    ASSERT_TRUE(transport_->allocateSubBatch(batch_, 1).ok());
+    batch_->require_post_submit_cancellation = true;
+    std::array<char, 64> source{}, target{};
+    source.fill('W');
+    BlockStoreCopies(true);
+    ASSERT_TRUE(
+        transport_
+            ->submitTransferTasks(
+                batch_, {MakeWrite(source.data(),
+                                   reinterpret_cast<uint64_t>(target.data()),
+                                   source.size())})
+            .ok());
+    ASSERT_TRUE(WaitForStorePosts(1));
+    // Expire the deadline after the worker has claimed the task.
+    auto* sub = static_cast<MemFabricSubBatch*>(batch_);
+    sub->task_list[0].store_copy->deadline = std::chrono::steady_clock::now();
+    SetTransferTimeout(0);
+    TransferStatus status{};
+    EXPECT_TRUE(transport_->getTransferStatus(batch_, 0, status).ok());
+    EXPECT_EQ(status.s, PENDING);
+    EXPECT_TRUE(transport_->cancelTransferTask(batch_, 0).ok());
+    EXPECT_FALSE(transport_->freeSubBatch(batch_).ok());
+    EXPECT_NE(batch_, nullptr);
+    EXPECT_EQ(InflightCount(), 1);
+    SetTransferTimeout(3000);
+    BlockStoreCopies(false);
+    ASSERT_TRUE(transport_->quiesce().ok());
+    EXPECT_EQ(source, target);
+    EXPECT_TRUE(transport_->getTransferStatus(batch_, 0, status).ok());
+    EXPECT_EQ(status.s, TIMEOUT);
+    EXPECT_EQ(status.transferred_bytes, 0u);
+    EXPECT_EQ(InflightCount(), 0);
+}
+
+INSTANTIATE_TEST_SUITE_P(Protocols, MemFabricStoreProtocolTest,
+                         ::testing::Values("device_sdma", "device_rdma",
+                                           "device_urma"));
+
+TEST_F(MemFabricTransportTest, OtherStoreProtocolsRemainAsyncOnly) {
+    for (const char* protocol : {"host_rdma", "host_urma", "device_uboe"}) {
+        SCOPED_TRACE(protocol);
+        InstallMockApi();
+        setenv("MF_STORE_PROTOCOL", protocol, 1);
+        ASSERT_TRUE(Install("device_urma", true).ok());
+        EXPECT_FALSE(transport_->supportsCancellation());
+        ASSERT_TRUE(transport_->uninstall().ok());
     }
 }
 

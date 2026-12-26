@@ -3716,6 +3716,8 @@ Status TransferEngineImpl::commitPreparedSubmit(
                                       static_cast<TransportType>(type),
                                       attempt_start);
             }
+            sub_batch->require_post_submit_cancellation =
+                prepared.require_post_submit_cancellation;
             auto status =
                 transport->submitTransferTasks(sub_batch, *submit_requests);
             if (!status.ok()) {
@@ -4288,6 +4290,7 @@ Status TransferEngineImpl::dispatchQueuedOwner(QueueOwnerId owner_id) {
     }
     task.sub_task_id = sub_batch->size();
     startTransportAttempt(task, task.type, std::chrono::steady_clock::now());
+    sub_batch->require_post_submit_cancellation = false;
     auto status = transport->submitTransferTasks(sub_batch, {task.request});
     if (!status.ok()) {
         if (task.failure_stage < 0) task.failure_stage = 0;
@@ -4799,6 +4802,7 @@ Status TransferEngineImpl::resubmitTransferTask(Batch* batch, size_t task_id) {
     task.sub_task_id = sub_batch->size();
     task.type = type;
     startTransportAttempt(task, type, std::chrono::steady_clock::now());
+    sub_batch->require_post_submit_cancellation = false;
     auto status = transport->submitTransferTasks(sub_batch, {task.request});
     if (!status.ok()) {
         if (task.failure_stage < 0) task.failure_stage = 0;
