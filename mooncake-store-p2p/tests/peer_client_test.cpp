@@ -112,9 +112,9 @@ class PeerClientTest : public ::testing::Test {
         return req;
     }
 
-    UnPinKeyRequest make_unpin_request_(std::string_view key,
+    UnpinKeyRequest make_unpin_request_(std::string_view key,
                                         UUID token) const {
-        UnPinKeyRequest req;
+        UnpinKeyRequest req;
         req.key = key;
         req.read_operation_id = token;
         return req;
@@ -134,7 +134,7 @@ class PeerClientTest : public ::testing::Test {
         auto pin_res = peer_client_->pin_key(make_pin_request_(key));
         ASSERT_TRUE(pin_res.has_value()) << "Expected key to exist: " << key;
 
-        auto unpin_res = peer_client_->un_pin_key(
+        auto unpin_res = peer_client_->unpin_key(
             make_unpin_request_(key, pin_res->read_operation_id));
         ASSERT_TRUE(unpin_res.has_value())
             << "Failed to unpin verification key: " << key;
@@ -216,7 +216,7 @@ TEST_F(PeerClientTest, AsyncReadRemoteDataWithExistingKey) {
 }
 
 // ============================================================================
-// PinKey / un_pin_key (async)
+// PinKey / unpin_key (async)
 // ============================================================================
 
 TEST_F(PeerClientTest, AsyncPinKeyEmptyKey) {
@@ -246,10 +246,10 @@ TEST_F(PeerClientTest, AsyncPinKeyAfterPut) {
     EXPECT_NE(pin_res->read_operation_id.second, 0u);
 
     auto unpin_res =
-        async_simple::coro::syncAwait(peer_client_->async_un_pin_key(
+        async_simple::coro::syncAwait(peer_client_->async_unpin_key(
             make_unpin_request_(key, pin_res->read_operation_id)));
     ASSERT_TRUE(unpin_res.has_value())
-        << "AsyncUnPinKey failed: " << static_cast<int>(unpin_res.error());
+        << "AsyncUnpinKey failed: " << static_cast<int>(unpin_res.error());
 }
 
 TEST_F(PeerClientTest, AsyncPinKeyTwiceSameTokenThenUnpinTwice) {
@@ -266,14 +266,14 @@ TEST_F(PeerClientTest, AsyncPinKeyTwiceSameTokenThenUnpinTwice) {
         << "second AsyncPinKey failed: " << static_cast<int>(second.error());
     EXPECT_EQ(first->read_operation_id, second->read_operation_id);
 
-    auto u1 = async_simple::coro::syncAwait(peer_client_->async_un_pin_key(
+    auto u1 = async_simple::coro::syncAwait(peer_client_->async_unpin_key(
         make_unpin_request_(key, first->read_operation_id)));
     ASSERT_TRUE(u1.has_value())
-        << "first AsyncUnPinKey failed: " << static_cast<int>(u1.error());
-    auto u2 = async_simple::coro::syncAwait(peer_client_->async_un_pin_key(
+        << "first AsyncUnpinKey failed: " << static_cast<int>(u1.error());
+    auto u2 = async_simple::coro::syncAwait(peer_client_->async_unpin_key(
         make_unpin_request_(key, first->read_operation_id)));
     ASSERT_TRUE(u2.has_value())
-        << "second AsyncUnPinKey failed: " << static_cast<int>(u2.error());
+        << "second AsyncUnpinKey failed: " << static_cast<int>(u2.error());
 }
 
 TEST_F(PeerClientTest, ConcurrentAsyncPinKeySameKey) {
@@ -306,14 +306,14 @@ TEST_F(PeerClientTest, ConcurrentAsyncPinKeySameKey) {
     }
     EXPECT_EQ(results[0]->read_operation_id, results[1]->read_operation_id);
 
-    auto u1 = async_simple::coro::syncAwait(peer_client_->async_un_pin_key(
+    auto u1 = async_simple::coro::syncAwait(peer_client_->async_unpin_key(
         make_unpin_request_(key, results[0]->read_operation_id)));
     ASSERT_TRUE(u1.has_value())
-        << "first AsyncUnPinKey failed: " << static_cast<int>(u1.error());
-    auto u2 = async_simple::coro::syncAwait(peer_client_->async_un_pin_key(
+        << "first AsyncUnpinKey failed: " << static_cast<int>(u1.error());
+    auto u2 = async_simple::coro::syncAwait(peer_client_->async_unpin_key(
         make_unpin_request_(key, results[0]->read_operation_id)));
     ASSERT_TRUE(u2.has_value())
-        << "second AsyncUnPinKey failed: " << static_cast<int>(u2.error());
+        << "second AsyncUnpinKey failed: " << static_cast<int>(u2.error());
 }
 
 TEST_F(PeerClientTest, AsyncPinKeyAfterUnpinNewToken) {
@@ -325,10 +325,10 @@ TEST_F(PeerClientTest, AsyncPinKeyAfterUnpinNewToken) {
     ASSERT_TRUE(pin1.has_value())
         << "first AsyncPinKey failed: " << static_cast<int>(pin1.error());
 
-    auto un1 = async_simple::coro::syncAwait(peer_client_->async_un_pin_key(
+    auto un1 = async_simple::coro::syncAwait(peer_client_->async_unpin_key(
         make_unpin_request_(key, pin1->read_operation_id)));
     ASSERT_TRUE(un1.has_value())
-        << "first AsyncUnPinKey failed: " << static_cast<int>(un1.error());
+        << "first AsyncUnpinKey failed: " << static_cast<int>(un1.error());
 
     auto pin2 = async_simple::coro::syncAwait(
         peer_client_->async_pin_key(make_pin_request_(key)));
@@ -336,27 +336,27 @@ TEST_F(PeerClientTest, AsyncPinKeyAfterUnpinNewToken) {
                                   << static_cast<int>(pin2.error());
     EXPECT_NE(pin1->read_operation_id, pin2->read_operation_id);
 
-    auto un2 = async_simple::coro::syncAwait(peer_client_->async_un_pin_key(
+    auto un2 = async_simple::coro::syncAwait(peer_client_->async_unpin_key(
         make_unpin_request_(key, pin2->read_operation_id)));
     ASSERT_TRUE(un2.has_value())
-        << "second AsyncUnPinKey failed: " << static_cast<int>(un2.error());
+        << "second AsyncUnpinKey failed: " << static_cast<int>(un2.error());
 }
 
-TEST_F(PeerClientTest, AsyncUnPinKeyEmptyKey) {
+TEST_F(PeerClientTest, AsyncUnpinKeyEmptyKey) {
     auto result = async_simple::coro::syncAwait(
-        peer_client_->async_un_pin_key(make_unpin_request_("", {1, 2})));
+        peer_client_->async_unpin_key(make_unpin_request_("", {1, 2})));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
 }
 
-TEST_F(PeerClientTest, AsyncUnPinKeyZeroToken) {
-    auto result = async_simple::coro::syncAwait(peer_client_->async_un_pin_key(
+TEST_F(PeerClientTest, AsyncUnpinKeyZeroToken) {
+    auto result = async_simple::coro::syncAwait(peer_client_->async_unpin_key(
         make_unpin_request_("peer_async_unpin_zero_token", {0, 0})));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
 }
 
-TEST_F(PeerClientTest, AsyncUnPinKeyWrongTokenAfterPin) {
+TEST_F(PeerClientTest, AsyncUnpinKeyWrongTokenAfterPin) {
     const std::string key = "peer_async_unpin_wrong_token";
     restart_server_with_pre_put_(key, "x");
 
@@ -367,14 +367,14 @@ TEST_F(PeerClientTest, AsyncUnPinKeyWrongTokenAfterPin) {
     auto bad_token = pin_res->read_operation_id;
     bad_token.first += 1;
     auto bad_res = async_simple::coro::syncAwait(
-        peer_client_->async_un_pin_key(make_unpin_request_(key, bad_token)));
+        peer_client_->async_unpin_key(make_unpin_request_(key, bad_token)));
     ASSERT_FALSE(bad_res.has_value());
     EXPECT_EQ(bad_res.error(), ErrorCode::INVALID_READ);
 
-    auto ok_res = async_simple::coro::syncAwait(peer_client_->async_un_pin_key(
+    auto ok_res = async_simple::coro::syncAwait(peer_client_->async_unpin_key(
         make_unpin_request_(key, pin_res->read_operation_id)));
     ASSERT_TRUE(ok_res.has_value())
-        << "AsyncUnPinKey with correct token failed: "
+        << "AsyncUnpinKey with correct token failed: "
         << static_cast<int>(ok_res.error());
 }
 
@@ -705,7 +705,7 @@ TEST_F(PeerClientTest, SyncReadRemoteDataWithExistingKey) {
 }
 
 // ============================================================================
-// Sync PinKey / UnPinKey
+// Sync PinKey / UnpinKey
 // ============================================================================
 
 TEST_F(PeerClientTest, SyncPinKeyEmptyKey) {
@@ -723,10 +723,10 @@ TEST_F(PeerClientTest, SyncPinKeyAfterPut) {
         << "PinKey failed: " << static_cast<int>(pin_res.error());
     EXPECT_GT(pin_res->remote_buffer.size, 0u);
 
-    auto unpin_res = peer_client_->un_pin_key(
+    auto unpin_res = peer_client_->unpin_key(
         make_unpin_request_(key, pin_res->read_operation_id));
     ASSERT_TRUE(unpin_res.has_value())
-        << "UnPinKey failed: " << static_cast<int>(unpin_res.error());
+        << "UnpinKey failed: " << static_cast<int>(unpin_res.error());
 }
 
 TEST_F(PeerClientTest, SyncPinKeyTwiceSameTokenThenUnpinTwice) {
@@ -741,14 +741,14 @@ TEST_F(PeerClientTest, SyncPinKeyTwiceSameTokenThenUnpinTwice) {
         << "second PinKey failed: " << static_cast<int>(second.error());
     EXPECT_EQ(first->read_operation_id, second->read_operation_id);
 
-    auto u1 = peer_client_->un_pin_key(
+    auto u1 = peer_client_->unpin_key(
         make_unpin_request_(key, first->read_operation_id));
     ASSERT_TRUE(u1.has_value())
-        << "first UnPinKey failed: " << static_cast<int>(u1.error());
-    auto u2 = peer_client_->un_pin_key(
+        << "first UnpinKey failed: " << static_cast<int>(u1.error());
+    auto u2 = peer_client_->unpin_key(
         make_unpin_request_(key, first->read_operation_id));
     ASSERT_TRUE(u2.has_value())
-        << "second UnPinKey failed: " << static_cast<int>(u2.error());
+        << "second UnpinKey failed: " << static_cast<int>(u2.error());
 }
 
 TEST_F(PeerClientTest, SyncPinKeyAfterUnpinNewToken) {
@@ -759,24 +759,24 @@ TEST_F(PeerClientTest, SyncPinKeyAfterUnpinNewToken) {
     ASSERT_TRUE(pin1.has_value())
         << "first PinKey failed: " << static_cast<int>(pin1.error());
 
-    auto un1 = peer_client_->un_pin_key(
+    auto un1 = peer_client_->unpin_key(
         make_unpin_request_(key, pin1->read_operation_id));
     ASSERT_TRUE(un1.has_value())
-        << "first UnPinKey failed: " << static_cast<int>(un1.error());
+        << "first UnpinKey failed: " << static_cast<int>(un1.error());
 
     auto pin2 = peer_client_->pin_key(make_pin_request_(key));
     ASSERT_TRUE(pin2.has_value()) << "second PinKey after unpin failed: "
                                   << static_cast<int>(pin2.error());
     EXPECT_NE(pin1->read_operation_id, pin2->read_operation_id);
 
-    auto un2 = peer_client_->un_pin_key(
+    auto un2 = peer_client_->unpin_key(
         make_unpin_request_(key, pin2->read_operation_id));
     ASSERT_TRUE(un2.has_value())
-        << "second UnPinKey failed: " << static_cast<int>(un2.error());
+        << "second UnpinKey failed: " << static_cast<int>(un2.error());
 }
 
-TEST_F(PeerClientTest, SyncUnPinKeyZeroToken) {
-    auto result = peer_client_->un_pin_key(
+TEST_F(PeerClientTest, SyncUnpinKeyZeroToken) {
+    auto result = peer_client_->unpin_key(
         make_unpin_request_("peer_sync_unpin_zero", {0, 0}));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
@@ -946,10 +946,10 @@ TEST_F(PeerClientTest, AsyncPinKeyWithoutConnect) {
     EXPECT_EQ(result.error(), ErrorCode::RPC_FAIL);
 }
 
-TEST_F(PeerClientTest, AsyncUnPinKeyWithoutConnect) {
+TEST_F(PeerClientTest, AsyncUnpinKeyWithoutConnect) {
     PeerClient unconnected_client;
     auto result = async_simple::coro::syncAwait(
-        unconnected_client.async_un_pin_key(make_unpin_request_("k", {1, 1})));
+        unconnected_client.async_unpin_key(make_unpin_request_("k", {1, 1})));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::RPC_FAIL);
 }
@@ -961,10 +961,10 @@ TEST_F(PeerClientTest, SyncPinKeyWithoutConnect) {
     EXPECT_EQ(result.error(), ErrorCode::RPC_FAIL);
 }
 
-TEST_F(PeerClientTest, SyncUnPinKeyWithoutConnect) {
+TEST_F(PeerClientTest, SyncUnpinKeyWithoutConnect) {
     PeerClient unconnected_client;
     auto result =
-        unconnected_client.un_pin_key(make_unpin_request_("k", {1, 1}));
+        unconnected_client.unpin_key(make_unpin_request_("k", {1, 1}));
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::RPC_FAIL);
 }

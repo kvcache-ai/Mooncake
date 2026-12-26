@@ -476,9 +476,9 @@ tl::expected<PinKeyResponse, ErrorCode> ClientRpcService::pin_key(
     return std::move(*result);
 }
 
-tl::expected<void, ErrorCode> ClientRpcService::un_pin_key(
-    const UnPinKeyRequest& request) {
-    ScopedVLogTimer timer(1, "ClientRpcService::UnPinKey");
+tl::expected<void, ErrorCode> ClientRpcService::unpin_key(
+    const UnpinKeyRequest& request) {
+    ScopedVLogTimer timer(1, "ClientRpcService::UnpinKey");
     timer.log_request("key=", request.key);
 
     auto inflight_handle = finish_op_tracker_.enter();
@@ -495,7 +495,7 @@ tl::expected<void, ErrorCode> ClientRpcService::un_pin_key(
     metric_util::Stopwatch sw;
 
     if (request.key.empty() || IsZeroUUID(request.read_operation_id)) {
-        LOG(ERROR) << "UnPinKeyRequest: invalid key or token";
+        LOG(ERROR) << "UnpinKeyRequest: invalid key or token";
         timer.log_response("error_code=", ErrorCode::INVALID_PARAMS);
         if (metrics_) {
             metrics_->peer_request_metrics.unpin_key.failures.inc();
@@ -506,9 +506,9 @@ tl::expected<void, ErrorCode> ClientRpcService::un_pin_key(
     }
 
     auto result =
-        data_manager_.un_pin_key(request.key, request.read_operation_id);
+        data_manager_.unpin_key(request.key, request.read_operation_id);
     if (!result) {
-        LOG(ERROR) << "UnPinKey failed for key: " << request.key
+        LOG(ERROR) << "UnpinKey failed for key: " << request.key
                    << ", error: " << ToString(result.error());
         timer.log_response("error_code=", result.error());
         if (metrics_) {
@@ -663,7 +663,7 @@ void RegisterClientRpcService(coro_rpc::coro_rpc_server& server,
     server.register_handler<&ClientRpcService::write_commit>(&service);
     server.register_handler<&ClientRpcService::write_revoke>(&service);
     server.register_handler<&ClientRpcService::pin_key>(&service);
-    server.register_handler<&ClientRpcService::un_pin_key>(&service);
+    server.register_handler<&ClientRpcService::unpin_key>(&service);
 }
 
 }  // namespace mooncake

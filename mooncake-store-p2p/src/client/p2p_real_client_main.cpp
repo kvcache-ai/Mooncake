@@ -187,7 +187,7 @@ int main(int argc, char* argv[]) {
     }
 
     auto client_inst = RealClient::create();
-    auto res = client_inst->setup_internal(
+    auto res = client_inst->setup(
         *config, /*enable_dummy_service=*/true, FLAGS_threads, dummy_rpc_port,
         static_cast<uint16_t>(FLAGS_dummy_heartbeat_rpc_port));
     if (!res) {

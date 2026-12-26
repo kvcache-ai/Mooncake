@@ -195,10 +195,10 @@ std::shared_ptr<RealClient> RealClient::create() {
 }
 
 int RealClient::setup(const ClientConfig& config) {
-    return ToPyRet(setup_internal(config));
+    return ToPyRet(setup(config, /*enable_dummy_service=*/false));
 }
 
-tl::expected<void, ErrorCode> RealClient::setup_internal(
+tl::expected<void, ErrorCode> RealClient::setup(
     const ClientConfig& config, bool enable_dummy_service,
     size_t rpc_thread_count, uint16_t rpc_port,
     uint16_t dummy_heartbeat_rpc_port) {
@@ -433,7 +433,7 @@ void RealClient::dummy_client_monitor_func_() {
 
         // Unmap expired clients
         for (auto& client_id : expired_clients) {
-            auto result = unmap_shm_internal(client_id);
+            auto result = unmap_shm(client_id);
             if (!result) {
                 LOG(ERROR) << "Expired SHM cleanup failed, client_id="
                            << client_id << ", error=" << result.error();
@@ -537,29 +537,29 @@ void RealClient::register_dummy_rpc_handlers_() {
     server.register_handler<&RealClient::put_dummy_helper>(this);
     server.register_handler<&RealClient::put_batch_dummy_helper>(this);
     server.register_handler<&RealClient::put_parts_dummy_helper>(this);
-    server.register_handler<&RealClient::remove_internal>(this);
-    server.register_handler<&RealClient::remove_by_regex_internal>(this);
-    server.register_handler<&RealClient::remove_all_internal>(this);
-    server.register_handler<&RealClient::remove_all_local_internal>(this);
-    server.register_handler<&RealClient::remove_local_internal>(this);
-    server.register_handler<&RealClient::is_exist_internal>(this);
-    server.register_handler<&RealClient::batch_is_exist_internal>(this);
-    server.register_handler<&RealClient::get_size_internal>(this);
+    server.register_handler<&RealClient::remove>(this);
+    server.register_handler<&RealClient::remove_by_regex>(this);
+    server.register_handler<&RealClient::remove_all>(this);
+    server.register_handler<&RealClient::remove_all_local>(this);
+    server.register_handler<&RealClient::remove_local>(this);
+    server.register_handler<&RealClient::is_exist>(this);
+    server.register_handler<&RealClient::batch_is_exist>(this);
+    server.register_handler<&RealClient::get_size>(this);
     server.register_handler<&RealClient::get_replica_desc>(this);
     server.register_handler<&RealClient::batch_get_replica_desc>(this);
     server.register_handler<&RealClient::get_dummy_helper>(this);
     server.register_handler<&RealClient::get_batch_dummy_helper>(this);
     server.register_handler<&RealClient::batch_put_from_dummy_helper>(this);
     server.register_handler<&RealClient::batch_get_into_dummy_helper>(this);
-    server.register_handler<&RealClient::unmap_shm_internal>(this);
-    server.register_handler<&RealClient::unregister_shm_buffer_internal>(this);
-    server.register_handler<&RealClient::service_ready_internal>(this);
+    server.register_handler<&RealClient::unmap_shm>(this);
+    server.register_handler<&RealClient::unregister_shm_buffer>(this);
+    server.register_handler<&RealClient::service_ready>(this);
     if (!dummy_heartbeat_server_) {
         server.register_handler<&RealClient::ping>(this);
     }
 }
 
-tl::expected<DeploymentMode, ErrorCode> RealClient::service_ready_internal() {
+tl::expected<DeploymentMode, ErrorCode> RealClient::service_ready() {
     const auto state = state_.load(std::memory_order_acquire);
     if (state != State::READY) {
         const auto error = state == State::CLOSING || state == State::CLOSED
@@ -803,13 +803,12 @@ tl::expected<void, ErrorCode> RealClient::map_shm_internal_(
     return {};
 }
 
-tl::expected<void, ErrorCode> RealClient::unregister_shm_buffer_internal(
+tl::expected<void, ErrorCode> RealClient::unregister_shm_buffer(
     uint64_t dummy_base_addr, const UUID& client_id) {
     return cleanup_shm_(client_id, dummy_base_addr);
 }
 
-tl::expected<void, ErrorCode> RealClient::unmap_shm_internal(
-    const UUID& client_id) {
+tl::expected<void, ErrorCode> RealClient::unmap_shm(const UUID& client_id) {
     return cleanup_shm_(client_id, std::nullopt);
 }
 
@@ -1902,95 +1901,66 @@ RealClient::batch_get_into_multi_buffers_internal_(
 // ============================================================================
 
 int RealClient::is_exist(const std::string& key) {
-    auto result = is_exist_internal(key);
-
-    if (result.has_value()) {
-        return *result ? 1 : 0;  // 1 if exists, 0 if not
-    } else {
-        return ToInt(result.error());
-    }
-}
-
-tl::expected<bool, ErrorCode> RealClient::is_exist_internal(
-    const std::string& key) {
     auto service = get_service_();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
-        return tl::unexpected(service.error());
+        return ToInt(service.error());
     }
     auto result = (*service)->is_exist(key);
     if (!result) {
         LOG_EVERY_N(ERROR, 100)
             << "IsExist failed, key=" << key << ", error=" << result.error();
     }
-    return result;
+    return ToPyRet(result);
 }
 
 std::vector<int> RealClient::batch_is_exist(
     const std::vector<std::string>& keys) {
-    auto internal_results = batch_is_exist_internal(keys);
-    std::vector<int> results;
-    results.reserve(internal_results.size());
-
-    for (const auto& result : internal_results) {
-        if (result.has_value()) {
-            results.push_back(result.value() ? 1 : 0);  // 1 if exists, 0 if not
-        } else {
-            results.push_back(ToInt(result.error()));
-        }
-    }
-
-    return results;
-}
-
-std::vector<tl::expected<bool, ErrorCode>> RealClient::batch_is_exist_internal(
-    const std::vector<std::string>& keys) {
     auto service = get_service_();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
-        return std::vector<tl::expected<bool, ErrorCode>>(
-            keys.size(), tl::unexpected(service.error()));
+        return std::vector<int>(keys.size(), ToInt(service.error()));
     }
-
     if (keys.empty()) {
-        LOG(WARNING) << "Empty keys vector provided to batchIsExist_internal";
-        return std::vector<tl::expected<bool, ErrorCode>>();
+        LOG(WARNING) << "Empty keys vector provided to batch_is_exist";
+        return {};
     }
 
-    // Call client BatchIsExist and return the vector<expected> directly
-    auto results = (*service)->batch_is_exist(keys);
-    for (size_t i = 0; i < results.size(); ++i) {
-        if (!results[i]) {
-            LOG_EVERY_N(ERROR, 100)
-                << "BatchIsExist failed, first_error=" << results[i].error()
-                << ", batch_keys=" << keys.size();
-            break;
+    std::vector<int> results;
+    results.reserve(keys.size());
+    ErrorCode first_error = ErrorCode::OK;
+    for (const auto& result : (*service)->batch_is_exist(keys)) {
+        results.push_back(ToPyRet(result));
+        if (!result && first_error == ErrorCode::OK) {
+            first_error = result.error();
         }
+    }
+    if (first_error != ErrorCode::OK) {
+        LOG_EVERY_N(ERROR, 100)
+            << "BatchIsExist failed, first_error=" << first_error
+            << ", batch_keys=" << keys.size();
     }
     return results;
 }
 
 int64_t RealClient::get_size(const std::string& key) {
-    return ToPyRet(get_size_internal(key));
-}
-
-tl::expected<int64_t, ErrorCode> RealClient::get_size_internal(
-    const std::string& key) {
     auto service = get_service_();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
-        return tl::unexpected(service.error());
+        return ToInt(service.error());
     }
     auto result = (*service)->get_object_size(key);
     if (!result) {
-        if (result.error() != ErrorCode::OBJECT_NOT_FOUND &&
-            result.error() != ErrorCode::NOT_IMPLEMENTED) {
+        if (result.error() == ErrorCode::OBJECT_NOT_FOUND ||
+            result.error() == ErrorCode::NOT_IMPLEMENTED) {
+            VLOG(1) << "GetObjectSize unavailable, key=" << key
+                    << ", error=" << result.error();
+        } else {
             LOG_EVERY_N(ERROR, 100) << "GetObjectSize failed, key=" << key
                                     << ", error=" << result.error();
         }
-        return tl::unexpected(result.error());
     }
-    return static_cast<int64_t>(*result);
+    return ToPyRet(result);
 }
 
 std::vector<ObjectDescriptor> RealClient::get_replica_desc(
@@ -2048,95 +2018,71 @@ RealClient::batch_get_replica_desc(const std::vector<std::string>& keys) {
 // ============================================================================
 
 int RealClient::remove(const std::string& key, bool force) {
-    return ToPyRet(remove_internal(key, force));
-}
-
-tl::expected<void, ErrorCode> RealClient::remove_internal(
-    const std::string& key, bool force) {
     auto service = get_service_();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
-        return tl::unexpected(service.error());
+        return ToInt(service.error());
     }
-    auto remove_result = (*service)->remove(key, force);
-    if (!remove_result) {
+    auto result = (*service)->remove(key, force);
+    if (!result) {
         LOG(ERROR) << "Remove failed, key=" << key
-                   << ", error=" << remove_result.error();
-        return tl::unexpected(remove_result.error());
+                   << ", error=" << result.error();
     }
-    return {};
+    return ToPyRet(result);
 }
 
 long RealClient::remove_by_regex(const std::string& str, bool force) {
-    return ToPyRet(remove_by_regex_internal(str, force));
-}
-
-tl::expected<long, ErrorCode> RealClient::remove_by_regex_internal(
-    const std::string& str, bool force) {
     auto service = get_service_();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
-        return tl::unexpected(service.error());
+        return ToInt(service.error());
     }
     auto result = (*service)->remove_by_regex(str, force);
     if (!result) {
-        LOG(ERROR) << "removeByRegex_internal failed"
+        LOG(ERROR) << "RemoveByRegex failed, pattern=" << str
                    << ", error=" << result.error();
     }
-    return result;
+    return ToPyRet(result);
 }
 
 long RealClient::remove_all(bool force) {
-    return ToPyRet(remove_all_internal(force));
-}
-
-tl::expected<int64_t, ErrorCode> RealClient::remove_all_internal(bool force) {
     auto service = get_service_();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
-        return tl::unexpected(service.error());
+        return ToInt(service.error());
     }
     auto result = (*service)->remove_all(force);
     if (!result) {
-        LOG(ERROR) << "removeAll_internal failed"
-                   << ", error=" << result.error();
+        LOG(ERROR) << "RemoveAll failed, error=" << result.error();
     }
-    return result;
+    return ToPyRet(result);
 }
 
 int RealClient::remove_local(const std::string& key) {
-    return ToPyRet(remove_local_internal(key));
-}
-
-tl::expected<void, ErrorCode> RealClient::remove_local_internal(
-    const std::string& key) {
     auto service = get_service_();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
-        return tl::unexpected(service.error());
+        return ToInt(service.error());
     }
     auto result = (*service)->remove_local(key);
     if (!result) {
-        LOG(ERROR) << "removeLocal_internal failed, error=" << result.error();
+        LOG(ERROR) << "RemoveLocal failed, key=" << key
+                   << ", error=" << result.error();
     }
-    return result;
+    return ToPyRet(result);
 }
 
 long RealClient::remove_all_local() {
-    return ToPyRet(remove_all_local_internal());
-}
-
-tl::expected<int64_t, ErrorCode> RealClient::remove_all_local_internal() {
     auto service = get_service_();
     if (!service) {
         LOG(ERROR) << __func__ << ": no service, error=" << service.error();
-        return tl::unexpected(service.error());
+        return ToInt(service.error());
     }
     auto result = (*service)->remove_all_local();
     if (!result) {
         LOG(ERROR) << "RemoveAllLocal failed, error=" << result.error();
     }
-    return result;
+    return ToPyRet(result);
 }
 
 }  // namespace mooncake

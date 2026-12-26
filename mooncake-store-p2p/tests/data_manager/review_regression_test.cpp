@@ -353,7 +353,7 @@ TEST_F(ReviewRegressionTest, LeaseDrainWaitsForLostPeerTokensToExpire) {
     if (drain.wait_for(3s) != std::future_status::ready) {
         ADD_FAILURE() << "Lease scanner did not unblock shutdown";
         manager_->write_revoke("pending", write->write_operation_id);
-        manager_->un_pin_key("pinned", pin->read_operation_id);
+        manager_->unpin_key("pinned", pin->read_operation_id);
     }
     drain.get();
     EXPECT_FALSE(manager_->exist("pending"));

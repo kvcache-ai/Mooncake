@@ -78,7 +78,15 @@ class RealClient : public PyClient {
     // Factory to create shared instances and auto-register to ResourceTracker
     static std::shared_ptr<RealClient> create();
 
+    // The one-argument form starts an embedded client without Dummy RPC.
     int setup(const ClientConfig& config);
+
+    // Standalone deployment enables both Dummy RPC and heartbeat monitoring.
+    tl::expected<void, ErrorCode> setup(const ClientConfig& config,
+                                        bool enable_dummy_service,
+                                        size_t rpc_thread_count = 1,
+                                        uint16_t rpc_port = 50052,
+                                        uint16_t dummy_heartbeat_rpc_port = 0);
 
     int wait_dummy_rpc_server();
 
@@ -286,23 +294,23 @@ class RealClient : public PyClient {
     /**
      * @brief Check if an object exists
      * @param key Key to check
-     * @return 1 if exists, 0 if not exists, -1 if error
+     * @return 1 if present, 0 if absent, or a negative error code
      */
     int is_exist(const std::string& key) override;
 
     /**
      * @brief Check if multiple objects exist
      * @param keys Vector of keys to check
-     * @return Vector of existence results: 1 if exists, 0 if not exists, -1 if
-     * error
+     * @return One result per key in input order: 1 if present, 0 if absent,
+     * or a negative error code
      */
-    std::vector<int> batch_is_exist(const std::vector<std::string>& keys);
+    std::vector<int> batch_is_exist(
+        const std::vector<std::string>& keys) override;
 
     /**
      * @brief Get the size of an object
      * @param key Key of the object
-     * @return Size of the object in bytes, or -1 if error or object doesn't
-     * exist
+     * @return Size in bytes, or a negative error code
      */
     int64_t get_size(const std::string& key) override;
 
@@ -339,38 +347,13 @@ class RealClient : public PyClient {
         const std::vector<size_t>& sizes,
         const std::optional<WriteConfig>& config, const UUID& client_id);
 
-    tl::expected<void, ErrorCode> unmap_shm_internal(const UUID& client_id);
+    tl::expected<void, ErrorCode> unmap_shm(const UUID& client_id);
 
-    tl::expected<void, ErrorCode> unregister_shm_buffer_internal(
+    tl::expected<void, ErrorCode> unregister_shm_buffer(
         uint64_t dummy_base_addr, const UUID& client_id);
 
     // Dummy connection handshake: readiness and deployment architecture.
-    tl::expected<DeploymentMode, ErrorCode> service_ready_internal();
-
-    // Standalone deployment enables both Dummy RPC and heartbeat monitoring.
-    tl::expected<void, ErrorCode> setup_internal(
-        const ClientConfig& config, bool enable_dummy_service = false,
-        size_t rpc_thread_count = 1, uint16_t rpc_port = 50052,
-        uint16_t dummy_heartbeat_rpc_port = 0);
-
-    tl::expected<void, ErrorCode> remove_internal(const std::string& key,
-                                                  bool force = false);
-
-    tl::expected<long, ErrorCode> remove_by_regex_internal(
-        const std::string& str, bool force = false);
-
-    tl::expected<int64_t, ErrorCode> remove_all_internal(bool force = false);
-
-    tl::expected<int64_t, ErrorCode> remove_all_local_internal();
-
-    tl::expected<void, ErrorCode> remove_local_internal(const std::string& key);
-
-    tl::expected<bool, ErrorCode> is_exist_internal(const std::string& key);
-
-    std::vector<tl::expected<bool, ErrorCode>> batch_is_exist_internal(
-        const std::vector<std::string>& keys);
-
-    tl::expected<int64_t, ErrorCode> get_size_internal(const std::string& key);
+    tl::expected<DeploymentMode, ErrorCode> service_ready();
 
     std::map<std::string, std::vector<ObjectDescriptor>> batch_get_replica_desc(
         const std::vector<std::string>& keys);

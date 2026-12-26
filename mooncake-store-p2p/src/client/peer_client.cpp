@@ -197,7 +197,7 @@ PeerClient::async_pin_key(const PinKeyRequest& request) {
 }
 
 async_simple::coro::Lazy<tl::expected<void, ErrorCode>>
-PeerClient::async_un_pin_key(const UnPinKeyRequest& request) {
+PeerClient::async_unpin_key(const UnpinKeyRequest& request) {
     if (!client_pool_) {
         LOG_EVERY_N(ERROR, 100)
             << __func__ << ": peer pool unavailable, endpoint=" << endpoint_
@@ -207,16 +207,16 @@ PeerClient::async_un_pin_key(const UnPinKeyRequest& request) {
 
     auto ret = co_await client_pool_->send_request(
         [&](coro_io::client_reuse_hint, coro_rpc::coro_rpc_client& client) {
-            return client.send_request<&ClientRpcService::un_pin_key>(request);
+            return client.send_request<&ClientRpcService::unpin_key>(request);
         });
     if (!ret.has_value()) {
-        LOG(ERROR) << "AsyncUnPinKey: client not available";
+        LOG(ERROR) << "AsyncUnpinKey: client not available";
         co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
     }
 
     auto result = co_await std::move(ret.value());
     if (!result) {
-        LOG(ERROR) << "AsyncUnPinKey: RPC call failed: " << result.error().msg;
+        LOG(ERROR) << "AsyncUnpinKey: RPC call failed: " << result.error().msg;
         co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
     }
 
@@ -335,9 +335,9 @@ tl::expected<PinKeyResponse, ErrorCode> PeerClient::pin_key(
     return async_simple::coro::syncAwait(async_pin_key(request));
 }
 
-tl::expected<void, ErrorCode> PeerClient::un_pin_key(
-    const UnPinKeyRequest& request) {
-    return async_simple::coro::syncAwait(async_un_pin_key(request));
+tl::expected<void, ErrorCode> PeerClient::unpin_key(
+    const UnpinKeyRequest& request) {
+    return async_simple::coro::syncAwait(async_unpin_key(request));
 }
 
 }  // namespace mooncake

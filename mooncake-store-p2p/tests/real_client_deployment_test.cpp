@@ -513,8 +513,8 @@ struct DummyDeployment {
                                  std::to_string(getpid()) + "_" +
                                  std::to_string(id.first);
         config.local_buffer_size = 0;
-        ASSERT_TRUE(real.client->setup_internal(
-            config, /*enable_dummy_service=*/true, 4, 0));
+        ASSERT_TRUE(
+            real.client->setup(config, /*enable_dummy_service=*/true, 4, 0));
         const auto port = RealClientTestHelper::dummy_rpc_port(*real.client);
         ASSERT_NE(port, 0);
         auto dummy_config = P2PClientConfigBuilder::build_dummy(
@@ -659,7 +659,7 @@ class ShmRpcPeer {
 
     auto unmap(const UUID& id) {
         return async_simple::coro::syncAwait(
-            peer_.call<&RealClient::unmap_shm_internal>(id));
+            peer_.call<&RealClient::unmap_shm>(id));
     }
 
     void expect_status(const UUID& id, DummyClientStatus status,
@@ -683,8 +683,8 @@ void CheckIpcRecovery(Config config, const WriteConfig& write_config) {
     config.ipc_socket_path = "real_deployment_" + std::to_string(getpid()) +
                              "_" + std::to_string(id.first);
     ClientOwner owner;
-    ASSERT_TRUE(owner.client->setup_internal(
-        config, /*enable_dummy_service=*/true, 4, 0));
+    ASSERT_TRUE(
+        owner.client->setup(config, /*enable_dummy_service=*/true, 4, 0));
     ShmRpcPeer rpc;
     ASSERT_TRUE(
         rpc.connect(RealClientTestHelper::dummy_rpc_port(*owner.client)));
@@ -761,8 +761,8 @@ void CheckUnmapWaitsForContext(Config config, const WriteConfig& write_config,
     const auto id = GenerateUuid();
     config.ipc_socket_path = "ipc_unmap_" + std::to_string(getpid()) + "_" +
                              std::to_string(id.first);
-    ASSERT_TRUE(owner.client->setup_internal(
-        config, /*enable_dummy_service=*/true, 4, 0));
+    ASSERT_TRUE(
+        owner.client->setup(config, /*enable_dummy_service=*/true, 4, 0));
     ASSERT_NO_FATAL_FAILURE(
         RegisterShm(config.ipc_socket_path, file.fd(), id, 0x100000));
     const auto port = RealClientTestHelper::dummy_rpc_port(*owner.client);
@@ -828,7 +828,7 @@ void CheckUnmapWaitsForContext(Config config, const WriteConfig& write_config,
               std::future_status::timeout);
     // A concurrent replay must not acknowledge an unfinished cleanup.
     auto replay = std::async(std::launch::async, [&] {
-        return owner.client->unregister_shm_buffer_internal(0x100000, id);
+        return owner.client->unregister_shm_buffer(0x100000, id);
     });
     EXPECT_EQ(replay.wait_for(std::chrono::seconds(2)),
               std::future_status::ready);
@@ -1260,11 +1260,9 @@ TEST_F(RealClientDeploymentTest, ShmRetriesAfterClassicTcpUnregisterError) {
     auto other = deployment_config_();
     ASSERT_NO_FATAL_FAILURE(BorrowTcpEngine(other));
     service->transfer_engine_ = other.transfer_engine;
-    const auto result =
-        real.unregister_shm_buffer_internal(mapping.base, mapping.id);
+    const auto result = real.unregister_shm_buffer(mapping.base, mapping.id);
     // A lost reply can lead to a replay while the TE error persists.
-    const auto replay =
-        real.unregister_shm_buffer_internal(mapping.base, mapping.id);
+    const auto replay = real.unregister_shm_buffer(mapping.base, mapping.id);
     service->transfer_engine_ = engine;
     ASSERT_FALSE(result);
     EXPECT_EQ(result.error(), ErrorCode::INTERNAL_ERROR);
@@ -1280,7 +1278,7 @@ TEST_F(RealClientDeploymentTest, ShmRetriesAfterClassicTcpUnregisterError) {
         EXPECT_TRUE(pending.front().te_registered);
         EXPECT_EQ(pending.front().shm_buffer, mapping.address);
     }
-    ASSERT_TRUE(real.unregister_shm_buffer_internal(mapping.base, mapping.id));
+    ASSERT_TRUE(real.unregister_shm_buffer(mapping.base, mapping.id));
     ExpectRegistration(*engine, mapping.address, 0);
     EXPECT_TRUE(RealClientTestHelper::shm_mappings_empty(*mapping.context));
 }
@@ -1360,7 +1358,7 @@ TEST_F(RealClientDeploymentTest, ShmUnconfirmedUnregisterKeepsDummyFlag) {
     DummyDeployment deployment;
     auto& real = *deployment.real.client;
     // No service is available to confirm detachment before setup.
-    auto early = real.unregister_shm_buffer_internal(0x100000, GenerateUuid());
+    auto early = real.unregister_shm_buffer(0x100000, GenerateUuid());
     ASSERT_FALSE(early);
     EXPECT_EQ(early.error(), ErrorCode::RPC_FAIL);
 
@@ -1407,11 +1405,11 @@ TEST_F(RealClientDeploymentTest, DummyCloseReportsFailureAndRealRetriesUnmap) {
     ASSERT_EQ(QuarantineSize(real), 1u);
     // Real only needs munmap. Calling TE again would fail here.
     service->transfer_engine_.reset();
-    auto result = real.unmap_shm_internal(id);
+    auto result = real.unmap_shm(id);
     service->transfer_engine_ = engine;
     ASSERT_TRUE(result);
     EXPECT_EQ(QuarantineSize(real), 0u);
-    EXPECT_TRUE(real.unmap_shm_internal(id));
+    EXPECT_TRUE(real.unmap_shm(id));
 }
 
 TEST_F(RealClientDeploymentTest, DummyRemountsWhileOldPoolIsQuarantined) {
@@ -1425,7 +1423,7 @@ TEST_F(RealClientDeploymentTest, DummyRemountsWhileOldPoolIsQuarantined) {
     ASSERT_NO_FATAL_FAILURE(fault.inject(*old, 0));
     // Invoke the same group removal as the expiry monitor, without stopping
     // Dummy. Keep the old mapping alive across the actual heartbeat replay.
-    auto removed = real.unmap_shm_internal(id);
+    auto removed = real.unmap_shm(id);
     ASSERT_FALSE(removed);
     EXPECT_EQ(removed.error(), ErrorCode::INTERNAL_ERROR);
     EXPECT_TRUE(RealClientTestHelper::shm_mappings_empty(*old));
@@ -1480,12 +1478,12 @@ TEST_F(RealClientDeploymentTest, PendingShmDoesNotFailAnotherClientCleanup) {
     ASSERT_NO_FATAL_FAILURE(other.map(real, file));
     MunmapFailure fault;
     ASSERT_NO_FATAL_FAILURE(fault.inject(*first.context, 0));
-    ASSERT_FALSE(real.unmap_shm_internal(first.id));
+    ASSERT_FALSE(real.unmap_shm(first.id));
 
     // An unrelated request retries the old segment, which still fails.
-    ASSERT_TRUE(real.unregister_shm_buffer_internal(other.base, other.id));
+    ASSERT_TRUE(real.unregister_shm_buffer(other.base, other.id));
     ASSERT_NO_FATAL_FAILURE(fault.restore(real));
-    ASSERT_TRUE(real.unmap_shm_internal(other.id));
+    ASSERT_TRUE(real.unmap_shm(other.id));
     EXPECT_EQ(QuarantineSize(real), 0u);
 }
 
@@ -1502,7 +1500,7 @@ TEST_F(RealClientDeploymentTest, ShmCloseRetriesEarlierUnregisterFailure) {
     auto* address = pool.address;
     auto service = RealClientTestHelper::native_client(real);
     service->transfer_engine_.reset();
-    auto result = real.unmap_shm_internal(pool.id);
+    auto result = real.unmap_shm(pool.id);
     service->transfer_engine_ = config.transfer_engine;
     ASSERT_FALSE(result);
     EXPECT_EQ(result.error(), ErrorCode::INTERNAL_ERROR);
@@ -1535,7 +1533,7 @@ TEST_F(RealClientDeploymentTest, ShmCloseFailureDoesNotKeepServiceAlive) {
     config.local_buffer_size = 0;
     ASSERT_NO_FATAL_FAILURE(BorrowTcpEngine(config));
     auto real = RealClient::create();
-    ASSERT_TRUE(real->setup_internal(config, true, 2, 0));
+    ASSERT_TRUE(real->setup(config, true, 2, 0));
     TestMapping mapping{0x100000};
     ASSERT_NO_FATAL_FAILURE(mapping.map(*real, file));
     auto* address = mapping.address;
@@ -1552,7 +1550,7 @@ TEST_F(RealClientDeploymentTest, ShmCloseFailureDoesNotKeepServiceAlive) {
     EXPECT_EQ(result, ToInt(ErrorCode::INTERNAL_ERROR));
     EXPECT_TRUE(lifetime.expired());
     EXPECT_FALSE(real->is_initialized());
-    EXPECT_FALSE(real->unmap_shm_internal(mapping.id));
+    EXPECT_FALSE(real->unmap_shm(mapping.id));
     EXPECT_EQ(real->wait_dummy_rpc_server(), ToInt(ErrorCode::INTERNAL_ERROR));
     real.reset();
 
@@ -1643,7 +1641,7 @@ TEST_F(RealClientDeploymentTest, DeploymentModeIsIndependentOfReadiness) {
     ClientOwner owner;
     EXPECT_EQ(owner.client->get_deployment_mode(), EXPECTED_MODE);
     EXPECT_FALSE(owner.client->is_initialized());
-    auto readiness = owner.client->service_ready_internal();
+    auto readiness = owner.client->service_ready();
     ASSERT_FALSE(readiness);
     EXPECT_EQ(readiness.error(), ErrorCode::INTERNAL_ERROR);
     const auto dummy_id = GenerateUuid();
@@ -1654,7 +1652,7 @@ TEST_F(RealClientDeploymentTest, DeploymentModeIsIndependentOfReadiness) {
     ASSERT_EQ(owner.client->setup(deployment_config_()), 0);
     EXPECT_EQ(owner.client->get_deployment_mode(), EXPECTED_MODE);
     EXPECT_TRUE(owner.client->is_initialized());
-    readiness = owner.client->service_ready_internal();
+    readiness = owner.client->service_ready();
     ASSERT_TRUE(readiness);
     EXPECT_EQ(readiness.value(), EXPECTED_MODE);
     ping = owner.client->ping(dummy_id);
@@ -1665,7 +1663,7 @@ TEST_F(RealClientDeploymentTest, DeploymentModeIsIndependentOfReadiness) {
     EXPECT_EQ(owner.client->tear_down_all(), 0);
     EXPECT_EQ(owner.client->get_deployment_mode(), EXPECTED_MODE);
     EXPECT_FALSE(owner.client->is_initialized());
-    readiness = owner.client->service_ready_internal();
+    readiness = owner.client->service_ready();
     ASSERT_FALSE(readiness);
     EXPECT_EQ(readiness.error(), ErrorCode::SHUTTING_DOWN);
     ping = owner.client->ping(dummy_id);
@@ -1840,8 +1838,8 @@ void CheckDummyRpcDrain(ClientConfig config, const WriteConfig& write_config,
             EXPECT_NE(owner.client->get_deployment_mode(),
                       DeploymentMode::UNKNOWN);
             EXPECT_FALSE(owner.client->is_initialized());
-            expect_shutdown(owner.client->service_ready_internal());
-            expect_shutdown(owner.client->unmap_shm_internal(id));
+            expect_shutdown(owner.client->service_ready());
+            expect_shutdown(owner.client->unmap_shm(id));
             struct stat original{};
             ASSERT_EQ(fstat(file.fd(), &original), 0);
             const int rejected_fd = dup(file.fd());
@@ -2075,7 +2073,7 @@ TEST_F(RealClientDeploymentTest, DummyBytesUseShmWhenTheRealPoolIsFull) {
     ASSERT_TRUE(batch[0]);
     EXPECT_FALSE(batch[1]);
     ASSERT_TRUE(batch[2]);
-    ASSERT_TRUE(real.unmap_shm_internal(id));
+    ASSERT_TRUE(real.unmap_shm(id));
     // Overwrite the backing file after detachment. Replies own their bytes.
     std::memset(file.data, 0, SharedFile::TEST_SIZE);
     EXPECT_EQ(*result, value + value);
@@ -2204,7 +2202,7 @@ TEST_F(RealClientDeploymentTest, CloseKeepsShmUntilPendingRpcLeaves) {
     config.start_local_only = true;
     config.enable_metric_collection = true;
     config.ipc_socket_path = "ipc_lookup_" + std::to_string(id.first);
-    ASSERT_TRUE(real.setup_internal(config, true, 2, 0));
+    ASSERT_TRUE(real.setup(config, true, 2, 0));
     ASSERT_NO_FATAL_FAILURE(
         RegisterShm(config.ipc_socket_path, file.fd(), id, 0x100000));
     auto native = RealClientTestHelper::native_client(real);
@@ -2811,8 +2809,8 @@ TEST_F(RealClientDeploymentTest, RpcWaitReturnsAfterShmCleanup) {
     config.ipc_socket_path =
         "ipc_wait_" + std::to_string(getpid()) + "_" + std::to_string(id.first);
     ClientOwner owner;
-    ASSERT_TRUE(owner.client->setup_internal(
-        config, /*enable_dummy_service=*/true, 2, 0));
+    ASSERT_TRUE(
+        owner.client->setup(config, /*enable_dummy_service=*/true, 2, 0));
     ASSERT_NE(RealClientTestHelper::dummy_rpc_port(*owner.client), 0);
     ASSERT_NO_FATAL_FAILURE(
         RegisterShm(config.ipc_socket_path, file.fd(), id, 0x100000));
@@ -2851,8 +2849,8 @@ TEST_F(RealClientDeploymentTest, RpcBindFailureClosesClient) {
     config.ipc_socket_path = "ipc_rollback_" + std::to_string(getpid()) + "_" +
                              std::to_string(id.first);
     ClientOwner owner;
-    auto result = owner.client->setup_internal(
-        config, /*enable_dummy_service=*/true, 1, rpc_port);
+    auto result =
+        owner.client->setup(config, /*enable_dummy_service=*/true, 1, rpc_port);
     ASSERT_FALSE(result);
     EXPECT_EQ(result.error(), ErrorCode::RPC_FAIL);
     EXPECT_FALSE(owner.client->is_initialized());
@@ -2865,8 +2863,8 @@ TEST_F(RealClientDeploymentTest, RpcBindFailureClosesClient) {
     // must release its IPC listener. A fresh deployment reuses both addresses.
     occupied.stop();
     ClientOwner recovered;
-    ASSERT_TRUE(recovered.client->setup_internal(
-        config, /*enable_dummy_service=*/true, 1, rpc_port));
+    ASSERT_TRUE(recovered.client->setup(config, /*enable_dummy_service=*/true,
+                                        1, rpc_port));
     EXPECT_TRUE(recovered.client->is_initialized());
     ShmRpcPeer rpc;
     ASSERT_TRUE(rpc.connect(rpc_port));

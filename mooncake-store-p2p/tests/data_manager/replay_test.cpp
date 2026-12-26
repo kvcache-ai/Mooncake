@@ -406,16 +406,16 @@ std::vector<Step> BuildTrace() {
                                : "ok new-token");
     });
     steps.emplace_back("unpin wrong token", [](Replay& r) {
-        auto result = r.manager().un_pin_key("diff/obj/1", GenerateUuid());
+        auto result = r.manager().unpin_key("diff/obj/1", GenerateUuid());
         return result ? std::string("ok") : Err(result.error());
     });
     steps.emplace_back("unpin missing key", [](Replay& r) {
-        auto result = r.manager().un_pin_key("diff/absent", GenerateUuid());
+        auto result = r.manager().unpin_key("diff/absent", GenerateUuid());
         return result ? std::string("ok") : Err(result.error());
     });
     steps.emplace_back("unpin twice", [](Replay& r) {
-        auto first = r.manager().un_pin_key("diff/obj/1", r.tokens["pin1"]);
-        auto second = r.manager().un_pin_key("diff/obj/1", r.tokens["pin1"]);
+        auto first = r.manager().unpin_key("diff/obj/1", r.tokens["pin1"]);
+        auto second = r.manager().unpin_key("diff/obj/1", r.tokens["pin1"]);
         return (first ? std::string("ok") : Err(first.error())) + "/" +
                (second ? std::string("ok") : Err(second.error()));
     });

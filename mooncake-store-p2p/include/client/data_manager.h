@@ -315,8 +315,8 @@ class DataManager final {
     tl::expected<PinKeyResponse, ErrorCode> pin_key(
         std::string_view key, std::optional<UUID> tier_id = std::nullopt);
 
-    tl::expected<void, ErrorCode> un_pin_key(std::string_view key,
-                                             const UUID& read_operation_id);
+    tl::expected<void, ErrorCode> unpin_key(std::string_view key,
+                                            const UUID& read_operation_id);
 
     // ================================================================
     // TransferEngine
