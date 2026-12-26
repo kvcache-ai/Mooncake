@@ -7,6 +7,7 @@
 #include <limits>
 #include <random>
 #include <sstream>
+#include <unordered_map>
 #include <utility>
 
 #include <glog/logging.h>
@@ -57,6 +58,30 @@ Status FirstError(Status first, const Status& next) {
 
 Status NeedsRefresh(const std::string& message) {
     return Status::NeedsRefreshCache(message + LOC_MARK);
+}
+
+// Every request needs the peer's endpoint and buffer attributes, but their text
+// changes only when the peer publishes new metadata. Parse each text once per
+// thread. The text is the whole input of `decode`, so an entry never goes
+// stale.
+template <typename Attr>
+Status GetOrDecodeAttr(const std::string& encoded,
+                       Status (*decode)(const std::string&, Attr*),
+                       std::shared_ptr<const Attr>* attr) {
+    constexpr size_t kMaxDecoded = 1024;
+    thread_local std::unordered_map<std::string, std::shared_ptr<const Attr>>
+        decoded;
+    const auto it = decoded.find(encoded);
+    if (it != decoded.end()) {
+        *attr = it->second;
+        return Status::OK();
+    }
+    auto parsed = std::make_shared<Attr>();
+    CHECK_STATUS(decode(encoded, parsed.get()));
+    if (decoded.size() >= kMaxDecoded) decoded.clear();
+    decoded.emplace(encoded, parsed);
+    *attr = std::move(parsed);
+    return Status::OK();
 }
 
 Status CheckRuntimeHealth(
@@ -526,8 +551,8 @@ Status HighPerformanceTcpTransport::planTask(
     CHECK_STATUS(
         registry_.acquireLocalLease(local_addr, request.length, &local_lease));
 
-    HighPerformanceTcpEndpointAttr endpoint_attr;
-    HighPerformanceTcpBufferAttr buffer_attr;
+    std::shared_ptr<const HighPerformanceTcpEndpointAttr> endpoint_attr;
+    std::shared_ptr<const HighPerformanceTcpBufferAttr> buffer_attr;
     SegmentDescRef pin;
     const size_t endpoint_count =
         params_.rail_addresses.empty() ? 1 : params_.rail_addresses.size();
@@ -547,12 +572,13 @@ Status HighPerformanceTcpTransport::planTask(
             if (endpoint_it == segment->getMemory().transport_attrs.end()) {
                 return NeedsRefresh("HP TCP endpoint metadata is missing");
             }
-            Status decoded = DecodeHighPerformanceTcpEndpointAttr(
-                endpoint_it->second, &endpoint_attr);
+            Status decoded = GetOrDecodeAttr(
+                endpoint_it->second, DecodeHighPerformanceTcpEndpointAttr,
+                &endpoint_attr);
             if (!decoded.ok()) {
                 return NeedsRefresh("HP TCP endpoint metadata is incompatible");
             }
-            if (endpoint_attr.endpoints.size() != endpoint_count) {
+            if (endpoint_attr->endpoints.size() != endpoint_count) {
                 return NeedsRefresh(
                     "HP TCP local and remote rail counts differ");
             }
@@ -561,8 +587,9 @@ Status HighPerformanceTcpTransport::planTask(
             if (registration_it == buffer->transport_attrs.end()) {
                 return NeedsRefresh("HP TCP buffer registration is missing");
             }
-            decoded = DecodeHighPerformanceTcpBufferAttr(
-                registration_it->second, &buffer_attr);
+            decoded = GetOrDecodeAttr(registration_it->second,
+                                      DecodeHighPerformanceTcpBufferAttr,
+                                      &buffer_attr);
             if (!decoded.ok()) {
                 return NeedsRefresh("HP TCP buffer metadata is incompatible");
             }
@@ -570,11 +597,11 @@ Status HighPerformanceTcpTransport::planTask(
         });
     if (!resolved.ok()) return resolved;
 
-    if (request.length > endpoint_attr.max_transfer_bytes) {
+    if (request.length > endpoint_attr->max_transfer_bytes) {
         return Status::InvalidArgument(
             "HP TCP request exceeds remote endpoint capability" LOC_MARK);
     }
-    if (!RemotePermissionAllows(buffer_attr, request.opcode)) {
+    if (!RemotePermissionAllows(*buffer_attr, request.opcode)) {
         return Status::AddressNotRegistered(
             "HP TCP remote permission does not allow requested "
             "operation" LOC_MARK);
@@ -652,20 +679,20 @@ Status HighPerformanceTcpTransport::planTask(
                 endpoint_id +
                 (lane_sequence % lanes_for_endpoint) * endpoint_count);
         }
-        const auto& endpoint = endpoint_attr.endpoints[endpoint_id];
+        const auto& endpoint = endpoint_attr->endpoints[endpoint_id];
         const size_t owner_worker =
             workers_->affinityOwner(request.target_id, lane_id);
 
         HighPerformanceTcpClient::Operation operation;
         operation.peer_id = request.target_id;
-        operation.incarnation = endpoint_attr.incarnation;
+        operation.incarnation = endpoint_attr->incarnation;
         operation.host = endpoint.host;
         if (!params_.rail_addresses.empty()) {
             operation.local_host = params_.rail_addresses[endpoint_id];
         }
         operation.port = endpoint.port;
         operation.lane_id = lane_id;
-        operation.registration_id = buffer_attr.registration_id;
+        operation.registration_id = buffer_attr->registration_id;
         operation.remote_addr = request.target_offset + slice_offset;
         operation.local_addr =
             static_cast<uint8_t*>(request.source) + slice_offset;
