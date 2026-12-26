@@ -7,10 +7,9 @@ from typing import Generator, Iterable, Optional, Sequence, Union
 from uuid import uuid4
 
 from ...lifetime import (
-    AllocationTokenSet,
     AllocationLifetimeToken,
+    AllocationTokenSet,
     TerminalTransferState,
-    release_tokens_after_terminal,
 )
 from ..manifest import RuntimeBindingFragment, WeightRuntimeBindingManifest
 from .backend import StoreBackend
@@ -100,19 +99,26 @@ class StoreBufferRegistration:
                 raise WeightStoreError(
                     f"pending Store registration does not exist: {pending_registration_id}"
                 )
+            current.addresses.clear()
             tokens = current.tokens
             terminal_state = current.terminal_state
             current.tokens = ()
+        remaining = list(tokens)
         try:
-            release_tokens_after_terminal(tokens, terminal_state)
-        except Exception as error:
+            while remaining:
+                token = remaining[-1]
+                token.release_after_terminal(terminal_state)
+                remaining.pop()
+        except BaseException as error:
             with self._lock:
                 current = self._pending.get(pending_registration_id)
                 if current is not None:
-                    current.tokens = tokens
-            raise WeightStoreError(
-                f"pending Store allocation lifetime release failed: {error}"
-            ) from error
+                    current.tokens = tuple(remaining)
+            if isinstance(error, Exception):
+                raise WeightStoreError(
+                    f"pending Store allocation lifetime release failed: {error}"
+                ) from error
+            raise
         with self._lock:
             self._pending.pop(pending_registration_id, None)
 
@@ -122,10 +128,10 @@ class StoreBufferRegistration:
         fragments: Sequence[RuntimeBindingFragment],
         tokens: AllocationTokenSet,
     ) -> StoreRegistrationLease:
-        self._require_submission_allowed()
-        requests = _registration_requests(fragments)
         owned: list[int] = []
         try:
+            self._require_submission_allowed()
+            requests = _registration_requests(fragments)
             for address, nbytes in requests.items():
                 result = self.store.register_buffer(address, nbytes)
                 if result != 0:
@@ -244,8 +250,19 @@ class StoreBufferRegistration:
                 f"unregister_buffer failed: {failures}; allocation lifetime is "
                 f"quarantined as {pending_id}"
             )
-        lease._tokens.release_after_terminal(terminal_state)
+        # All buffers are already unregistered, so this lease cannot be reused
+        # even if releasing the framework allocation pin fails.
         lease._closed = True
+        try:
+            lease._tokens.release_after_terminal(terminal_state)
+        except BaseException as error:
+            pending_id = self._quarantine(set(), lease._tokens, terminal_state)
+            if isinstance(error, Exception):
+                raise WeightStoreError(
+                    f"allocation lifetime release failed: {error}; "
+                    f"allocation lifetime is quarantined as {pending_id}"
+                ) from error
+            raise
 
     def _require_submission_allowed(self) -> None:
         with self._lock:
