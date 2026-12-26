@@ -463,19 +463,27 @@ Status HylinkTransport::startAsyncTransfer(const TransferRequest& request,
         src = slice->source_addr;
         dst = (void*)slice->local.dest_addr;
     }
-    hipError_t err =
-        hipMemcpyAsync(dst, src, slice->length, hipMemcpyDefault, stream);
+    // Allocate the completion event before accepting any asynchronous copy.
+    hipEvent_t event = nullptr;
+    hipError_t err = hipEventCreateWithFlags(&event, hipEventDisableTiming);
+    if (!checkHip(err, "HylinkTransport: hipEventCreateWithFlags failed")) {
+        slice->markFailed();
+        return Status::Memory("HylinkTransport: failed to create event");
+    }
+
+    err = hipMemcpyAsync(dst, src, slice->length, hipMemcpyDefault, stream);
     if (!checkHip(err, "HylinkTransport: hipMemcpyAsync failed")) {
+        (void)hipEventDestroy(event);
         slice->markFailed();
         return Status::Memory("HylinkTransport: async memory copy failed");
     }
 
-    hipEvent_t event = nullptr;
-    err = hipEventCreateWithFlags(&event, hipEventDisableTiming);
-    if (err == hipSuccess) err = hipEventRecord(event, stream);
+    err = hipEventRecord(event, stream);
     if (!checkHip(err, "HylinkTransport: hipEventRecord failed")) {
+        // The copy was accepted; drain the stream before publishing failure.
+        (void)hipStreamSynchronize(stream);
+        (void)hipEventDestroy(event);
         slice->markFailed();
-        if (event) (void)hipEventDestroy(event);
         return Status::Memory("HylinkTransport: failed to record event");
     }
 
@@ -501,6 +509,20 @@ void HylinkTransport::synchronizePendingTransfers(
     }
 }
 
+// Match the RDMA partial-submit contract without adding a second failed
+// slice to tasks already settled by startAsyncTransfer.
+void HylinkTransport::failUnstartedTask(TransferTask& task) {
+    if (task.slice_count != 0) return;
+    Slice* slice = getSliceCache().allocate();
+    slice->source_addr = nullptr;
+    slice->length = 0;
+    slice->task = &task;
+    slice->status = Slice::PENDING;
+    task.slice_list.push_back(slice);
+    __sync_fetch_and_add(&task.slice_count, 1);
+    slice->markFailed();
+}
+
 Status HylinkTransport::submitTransfer(
     BatchID batch_id, const std::vector<TransferRequest>& entries) {
     auto& batch_desc = *((BatchDesc*)(batch_id));
@@ -518,13 +540,15 @@ Status HylinkTransport::submitTransfer(
 
     for (auto& request : entries) {
         TransferTask& task = batch_desc.task_list[task_id];
-        ++task_id;
         PendingTransfer pending;
         Status status = startAsyncTransfer(request, task, pending);
         if (!status.ok()) {
-            for (auto& pt : pending_transfers) (void)hipEventDestroy(pt.event);
+            synchronizePendingTransfers(pending_transfers);
+            for (size_t i = task_id; i < batch_desc.task_list.size(); ++i)
+                failUnstartedTask(batch_desc.task_list[i]);
             return status;
         }
+        ++task_id;
         pending_transfers.push_back(pending);
     }
     synchronizePendingTransfers(pending_transfers);
@@ -560,13 +584,15 @@ Status HylinkTransport::submitTransferTask(
     const std::vector<TransferTask*>& task_list) {
     std::vector<PendingTransfer> pending_transfers;
     pending_transfers.reserve(task_list.size());
-    for (auto* task_ptr : task_list) {
-        auto& task = *task_ptr;
+    for (size_t index = 0; index < task_list.size(); ++index) {
+        auto& task = *task_list[index];
         auto& request = *task.request;
         PendingTransfer pending;
         Status status = startAsyncTransfer(request, task, pending);
         if (!status.ok()) {
-            for (auto& pt : pending_transfers) (void)hipEventDestroy(pt.event);
+            synchronizePendingTransfers(pending_transfers);
+            for (size_t i = index; i < task_list.size(); ++i)
+                failUnstartedTask(*task_list[i]);
             return status;
         }
         pending_transfers.push_back(pending);
