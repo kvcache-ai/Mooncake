@@ -157,6 +157,13 @@ class ShmTransport : public Transport {
         size_t length = 0;
     };
 
+    int validateRegistrationRanges(
+        const std::vector<Transport::BufferEntry>& buffer_list);
+
+    int validateRegistrationEntryLocked(void* addr, size_t length,
+                                        std::string* shm_name = nullptr,
+                                        bool* exact_base = nullptr);
+
     using RelocateMap =
         std::unordered_map<uint64_t, std::shared_ptr<OpenedShmEntry>>;
     using PendingUnmap = std::vector<std::pair<void*, uint64_t>>;
